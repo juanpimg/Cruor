@@ -137,6 +137,12 @@ pub(crate) fn transform_text(text: &str, transform: TextTransform) -> Cow<'_, st
     match transform {
         TextTransform::None => Cow::Borrowed(text),
         TextTransform::Uppercase => {
+            if text.is_ascii() {
+                if !text.bytes().any(|b| b.is_ascii_lowercase()) {
+                    return Cow::Borrowed(text);
+                }
+                return Cow::Owned(text.to_ascii_uppercase());
+            }
             let mut out = String::with_capacity(text.len());
             for ch in text.chars() {
                 out.extend(ch.to_uppercase());
@@ -144,6 +150,12 @@ pub(crate) fn transform_text(text: &str, transform: TextTransform) -> Cow<'_, st
             Cow::Owned(out)
         }
         TextTransform::Lowercase => {
+            if text.is_ascii() {
+                if !text.bytes().any(|b| b.is_ascii_uppercase()) {
+                    return Cow::Borrowed(text);
+                }
+                return Cow::Owned(text.to_ascii_lowercase());
+            }
             let mut out = String::with_capacity(text.len());
             for ch in text.chars() {
                 out.extend(ch.to_lowercase());
@@ -151,6 +163,35 @@ pub(crate) fn transform_text(text: &str, transform: TextTransform) -> Cow<'_, st
             Cow::Owned(out)
         }
         TextTransform::Capitalize => {
+            if text.is_ascii() {
+                let mut at_word_start = true;
+                let mut needs_change = false;
+                for &b in text.as_bytes() {
+                    if b.is_ascii_whitespace() {
+                        at_word_start = true;
+                    } else if at_word_start && b.is_ascii_alphabetic() {
+                        if b.is_ascii_lowercase() {
+                            needs_change = true;
+                            break;
+                        }
+                        at_word_start = false;
+                    }
+                }
+                if !needs_change {
+                    return Cow::Borrowed(text);
+                }
+                let mut bytes = text.as_bytes().to_vec();
+                let mut at_word_start = true;
+                for b in &mut bytes {
+                    if b.is_ascii_whitespace() {
+                        at_word_start = true;
+                    } else if at_word_start && b.is_ascii_alphabetic() {
+                        *b = b.to_ascii_uppercase();
+                        at_word_start = false;
+                    }
+                }
+                return Cow::Owned(String::from_utf8(bytes).expect("valid ASCII"));
+            }
             let mut out = String::with_capacity(text.len());
             let mut at_word_start = true;
             for ch in text.chars() {

@@ -61,31 +61,40 @@ pub(crate) fn token_advance(
     }
 }
 
+#[inline]
+fn is_collapsible_space(token: &InlineToken) -> bool {
+    matches!(
+        token,
+        InlineToken::Space {
+            collapsible: true,
+            ..
+        }
+    )
+}
+
 fn trim_trailing_collapsible_spaces(line: &mut Vec<InlineToken>) {
     // Invisible box ends/soft-hyphen markers stay; drop trailing collapsible
     // spaces in one retain pass (back-removal was quadratic).
+    while line.last().is_some_and(is_collapsible_space) {
+        line.pop();
+    }
+    if matches!(
+        line.last(),
+        None | Some(InlineToken::Word { .. } | InlineToken::Atomic { .. })
+    ) {
+        return;
+    }
     let last_visible = line.iter().rposition(|token| {
-        !matches!(
-            token,
-            InlineToken::BoxEnd { .. }
-                | InlineToken::HyphenationPoint { .. }
-                | InlineToken::Space {
-                    collapsible: true,
-                    ..
-                }
-        )
+        !is_collapsible_space(token)
+            && !matches!(
+                token,
+                InlineToken::BoxEnd { .. } | InlineToken::HyphenationPoint { .. }
+            )
     });
     let start = last_visible.map_or(0, |index| index + 1);
     let mut index = 0;
     line.retain(|token| {
-        let keep = index < start
-            || !matches!(
-                token,
-                InlineToken::Space {
-                    collapsible: true,
-                    ..
-                }
-            );
+        let keep = index < start || !is_collapsible_space(token);
         index += 1;
         keep
     });
@@ -100,13 +109,7 @@ pub(crate) fn finalize_line(mut line: Vec<InlineToken>) -> Vec<InlineToken> {
     let leading = line
         .iter()
         .take_while(|token| {
-            matches!(
-                token,
-                InlineToken::Space {
-                    collapsible: true,
-                    ..
-                } | InlineToken::HyphenationPoint { .. }
-            )
+            is_collapsible_space(token) || matches!(token, InlineToken::HyphenationPoint { .. })
         })
         .count();
     line.drain(..leading);
