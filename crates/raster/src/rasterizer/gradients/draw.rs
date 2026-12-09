@@ -3,6 +3,57 @@
 #[allow(unused_imports)]
 use super::*;
 
+const GRADIENT_LUT_LEN: usize = 512;
+
+struct GradientLut {
+    colors: [Color; GRADIENT_LUT_LEN],
+    first: f32,
+    inv_len: f32,
+    repeating: bool,
+}
+
+impl GradientLut {
+    fn build(
+        resolved: &[(f32, Color)],
+        hints: &[Option<f32>],
+        repeating: bool,
+        interpolation: megi_display::InterpolationSpace,
+    ) -> Option<Self> {
+        let first = resolved.first()?.0;
+        let last = resolved.last()?.0;
+        let len = last - first;
+        if len <= 1e-6 {
+            return None;
+        }
+        let mut colors = [Color::TRANSPARENT; GRADIENT_LUT_LEN];
+        let max_idx = (GRADIENT_LUT_LEN - 1) as f32;
+        for (i, slot) in colors.iter_mut().enumerate() {
+            let t = first + (i as f32 / max_idx) * len;
+            *slot = sample_gradient(resolved, hints, false, t, interpolation);
+        }
+        Some(Self {
+            colors,
+            first,
+            inv_len: 1.0 / len,
+            repeating,
+        })
+    }
+
+    #[inline(always)]
+    fn sample(&self, t: f32) -> Color {
+        let max_idx = (GRADIENT_LUT_LEN - 1) as f32;
+        if self.repeating {
+            let phase = ((t - self.first) * self.inv_len).rem_euclid(1.0);
+            return self.colors[((phase * max_idx + 0.5) as usize).min(GRADIENT_LUT_LEN - 1)];
+        }
+        if !t.is_finite() {
+            return self.colors[GRADIENT_LUT_LEN - 1];
+        }
+        let phase = ((t - self.first) * self.inv_len).clamp(0.0, 1.0);
+        self.colors[(phase * max_idx + 0.5) as usize]
+    }
+}
+
 impl Pixmap {
     /// Rasterizes one CSS gradient tile with analytic edge antialiasing.
     ///
@@ -72,6 +123,18 @@ impl Pixmap {
             first_cov_x
         };
         let stride = self.width as usize;
+        let use_lut = (x1 - x0) as usize * (y1 - y0) as usize > 64;
+        let lut = if use_lut {
+            GradientLut::build(
+                &resolved,
+                &hints,
+                gradient.repeating,
+                gradient.interpolation,
+            )
+        } else {
+            None
+        };
+        let lut_ref = lut.as_ref();
         for y in y0..y1 {
             let py = y as f32 + 0.5;
             let coverage_y = overlap_coverage(rect.y.max(y as f32), rect_y1.min(y as f32 + 1.0));
@@ -149,25 +212,38 @@ impl Pixmap {
                 } else {
                     continue;
                 };
-                let color = sample_gradient(
-                    &resolved,
-                    &hints,
-                    gradient.repeating,
-                    t,
-                    gradient.interpolation,
-                );
-                let src = if full_row && coverage_x == 256 {
-                    color
+                let color = if let Some(lut) = lut_ref {
+                    lut.sample(t)
+                } else {
+                    sample_gradient(
+                        &resolved,
+                        &hints,
+                        gradient.repeating,
+                        t,
+                        gradient.interpolation,
+                    )
+                };
+                if color.a == 0 {
+                    continue;
+                }
+                if full_row && coverage_x == 256 {
+                    let slot = &mut self.pixels[row + x as usize];
+                    *slot = if color.a == 255 {
+                        color
+                    } else {
+                        blend_over(*slot, color)
+                    };
                 } else {
                     let coverage = (u32::from(coverage_x) * u32::from(coverage_y)) as f32 / 65536.0;
                     if coverage <= 0.0 {
                         continue;
                     }
                     let alpha = (f32::from(color.a) * coverage).round() as u8;
-                    Color::new(color.r, color.g, color.b, alpha)
-                };
-                let slot = &mut self.pixels[row + x as usize];
-                *slot = blend_over(*slot, src);
+                    if alpha > 0 {
+                        let slot = &mut self.pixels[row + x as usize];
+                        *slot = blend_over(*slot, Color::new(color.r, color.g, color.b, alpha));
+                    }
+                }
             }
         }
     }

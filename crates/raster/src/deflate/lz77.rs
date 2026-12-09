@@ -180,7 +180,7 @@ pub(crate) fn deflate_fixed(data: &[u8]) -> Vec<u8> {
                     writer.write_bits(extra_value, extra_bits);
                 }
                 let (distance_symbol, extra_bits, extra_value) = distance_code(best_distance);
-                writer.write_huffman(u32::from(distance_symbol), 5);
+                write_fixed_distance(&mut writer, distance_symbol);
                 if extra_bits > 0 {
                     writer.write_bits(extra_value, extra_bits);
                 }

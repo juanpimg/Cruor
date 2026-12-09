@@ -151,20 +151,53 @@ impl Pixmap {
         let y0 = rect.y.max(clip.y).floor().max(0.0) as i64;
         let x1 = ((rect.x + rect.width).min(clip.x + clip.width))
             .ceil()
-            .min(self.width as f32) as i64;
+            .clamp(0.0, self.width as f32) as i64;
         let y1 = ((rect.y + rect.height).min(clip.y + clip.height))
             .ceil()
-            .min(self.height as f32) as i64;
+            .clamp(0.0, self.height as f32) as i64;
+        if x0 >= x1 || y0 >= y1 {
+            return;
+        }
+        let has_inner = inner.width > 0.0 && inner.height > 0.0;
+        let outer_safe = RoundedSafeBox::new(rect, radii);
+        let inner_safe = RoundedSafeBox::new(inner, inner_radii);
+        let stride = self.width as usize;
+        let clip_x1 = clip.x + clip.width;
+        let clip_y1 = clip.y + clip.height;
+        let inner_bottom = inner.y + inner.height;
         for y in y0..y1 {
-            for x in x0..x1 {
+            let py = y as f32 + 0.5;
+            if py < clip.y || py >= clip_y1 {
+                continue;
+            }
+            let skip = if has_inner {
+                outer_safe
+                    .span_for_row(y)
+                    .zip(inner_safe.span_for_row(y))
+                    .and_then(|((ox0, ox1), (ix0, ix1))| {
+                        let lo = ox0.max(ix0).clamp(x0, x1);
+                        let hi = ox1.min(ix1).clamp(x0, x1);
+                        (lo < hi).then_some((lo, hi))
+                    })
+            } else {
+                None
+            };
+            let (edge_a, edge_b) = match skip {
+                Some((lo, hi)) => (x0..lo, hi..x1),
+                None => (x0..x1, 0..0),
+            };
+            let row = y as usize * stride;
+            for x in edge_a.chain(edge_b) {
                 let px = x as f32 + 0.5;
-                let py = y as f32 + 0.5;
-                let outer = rounded_rect_coverage(rect, radii, px, py);
+                if px < clip.x || px >= clip_x1 {
+                    continue;
+                }
+                let outer = rounded_rect_coverage_with_corners(rect, &outer_safe.corners, px, py);
                 if outer <= 0.0 {
                     continue;
                 }
-                let inner_coverage = if inner.width > 0.0 && inner.height > 0.0 {
-                    rounded_rect_coverage(inner, inner_radii, px, py)
+                let inner_coverage = if has_inner {
+                    rounded_rect_coverage_with_corners(inner, &inner_safe.corners, px, py)
                 } else {
                     0.0
                 };
@@ -174,14 +207,14 @@ impl Pixmap {
                 }
                 let color = if py < inner.y {
                     top.color
-                } else if py >= inner.y + inner.height {
+                } else if py >= inner_bottom {
                     bottom.color
                 } else if px < inner.x {
                     left.color
                 } else {
                     right.color
                 };
-                self.blend_coverage(x, y, color, ring);
+                blend_direct_coverage(&mut self.pixels[row + x as usize], color, ring);
             }
         }
     }
