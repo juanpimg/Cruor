@@ -118,6 +118,9 @@ pub(crate) fn deflate_fixed(data: &[u8]) -> Vec<u8> {
                 current_hash = hash;
                 let mut candidate = head[hash];
                 let mut budget = MAX_CHAIN;
+                let b0 = data[position];
+                let b1 = data[position + 1];
+                let b2 = data[position + 2];
                 while candidate != u32::MAX && budget > 0 {
                     let candidate_position = candidate as usize;
                     if candidate_position >= position {
@@ -127,12 +130,10 @@ pub(crate) fn deflate_fixed(data: &[u8]) -> Vec<u8> {
                     if distance > WINDOW_SIZE {
                         break;
                     }
-                    // Cheap rejection (R213): a candidate whose first MIN_MATCH bytes differ
-                    // cannot yield a match, so skip `match_length` for it. This preserves
-                    // the exact greedy parse (a <3-byte match never changes the output).
                     if best_length < MIN_MATCH
-                        && data[candidate_position..candidate_position + MIN_MATCH]
-                            != data[position..position + MIN_MATCH]
+                        && (data[candidate_position] != b0
+                            || data[candidate_position + 1] != b1
+                            || data[candidate_position + 2] != b2)
                     {
                         let next = prev[candidate_position & (WINDOW_SIZE - 1)];
                         if next == u32::MAX || next as usize >= candidate_position {
@@ -142,15 +143,12 @@ pub(crate) fn deflate_fixed(data: &[u8]) -> Vec<u8> {
                         budget -= 1;
                         continue;
                     }
-                    // Fast rejection: to beat `best_length` the candidate must match
-                    // through byte `best_length` as well. This preserves the exact
-                    // greedy parse (a shorter match would not change the output).
                     if best_length > 0
                         && (best_length >= max_length
                             || data[candidate_position + best_length]
                                 != data[position + best_length])
                     {
-                        let next = prev[candidate_position % WINDOW_SIZE];
+                        let next = prev[candidate_position & (WINDOW_SIZE - 1)];
                         if next == u32::MAX || next as usize >= candidate_position {
                             break;
                         }
@@ -166,8 +164,7 @@ pub(crate) fn deflate_fixed(data: &[u8]) -> Vec<u8> {
                             break;
                         }
                     }
-                    let next = prev[candidate_position % WINDOW_SIZE];
-                    // Defensive: a chain that does not strictly decrease would loop.
+                    let next = prev[candidate_position & (WINDOW_SIZE - 1)];
                     if next == u32::MAX || next as usize >= candidate_position {
                         break;
                     }
@@ -233,32 +230,16 @@ pub(crate) fn match_length(
     position: usize,
     max_length: usize,
 ) -> usize {
+    let a = &data[candidate..candidate + max_length];
+    let b = &data[position..position + max_length];
     let mut length = 0usize;
-    while length + 16 <= max_length {
-        let candidate_chunk: [u8; 16] = data[candidate + length..candidate + length + 16]
-            .try_into()
-            .expect("16-byte window");
-        let position_chunk: [u8; 16] = data[position + length..position + length + 16]
-            .try_into()
-            .expect("16-byte window");
-        if candidate_chunk != position_chunk {
-            break;
-        }
-        length += 16;
-    }
-    while length + 8 <= max_length {
-        let candidate_chunk: [u8; 8] = data[candidate + length..candidate + length + 8]
-            .try_into()
-            .expect("8-byte window");
-        let position_chunk: [u8; 8] = data[position + length..position + length + 8]
-            .try_into()
-            .expect("8-byte window");
-        if candidate_chunk != position_chunk {
+    for (ca, cb) in a.as_chunks::<8>().0.iter().zip(b.as_chunks::<8>().0.iter()) {
+        if ca != cb {
             break;
         }
         length += 8;
     }
-    while length < max_length && data[candidate + length] == data[position + length] {
+    while length < max_length && a[length] == b[length] {
         length += 1;
     }
     length

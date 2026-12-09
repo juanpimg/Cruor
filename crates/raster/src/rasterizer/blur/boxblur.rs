@@ -57,30 +57,55 @@ pub(crate) fn blur_pass_into(
             }
         }
     } else {
+        // Sweep rows sequentially so every memory access stays contiguous in L1
+        // cache while preserving the exact per-column floating-point sum order.
         let left_end = (radius + 1).min(height);
         let middle_end = height.saturating_sub(radius);
-        for x in 0..width {
-            let mut sum = 0.0f32;
-            for y in 0..height.min(radius) {
-                sum += input[y * width + x];
+        let mut sums = vec![0.0_f32; width];
+        for y in 0..height.min(radius) {
+            let row = &input[y * width..(y + 1) * width];
+            for (sum, &val) in sums.iter_mut().zip(row.iter()) {
+                *sum += val;
             }
-            for y in 0..left_end {
-                let add = y + radius;
-                if add < height {
-                    sum += input[add * width + x];
+        }
+        for y in 0..left_end {
+            let add = y + radius;
+            if add < height {
+                let add_row = &input[add * width..(add + 1) * width];
+                for (sum, &val) in sums.iter_mut().zip(add_row.iter()) {
+                    *sum += val;
                 }
-                output[y * width + x] = sum / divisor;
             }
-            for y in left_end..middle_end.max(left_end) {
-                sum += input[(y + radius) * width + x];
-                sum -= input[(y - radius - 1) * width + x];
-                output[y * width + x] = sum / divisor;
+            let out_row = &mut output[y * width..(y + 1) * width];
+            for (out, &sum) in out_row.iter_mut().zip(sums.iter()) {
+                *out = sum / divisor;
             }
-            for y in middle_end.max(left_end)..height {
-                if y > radius {
-                    sum -= input[(y - radius - 1) * width + x];
+        }
+        for y in left_end..middle_end.max(left_end) {
+            let add_row = &input[(y + radius) * width..(y + radius + 1) * width];
+            let sub_row = &input[(y - radius - 1) * width..(y - radius) * width];
+            let out_row = &mut output[y * width..(y + 1) * width];
+            for (((sum, &add_v), &sub_v), out) in sums
+                .iter_mut()
+                .zip(add_row.iter())
+                .zip(sub_row.iter())
+                .zip(out_row.iter_mut())
+            {
+                *sum += add_v;
+                *sum -= sub_v;
+                *out = *sum / divisor;
+            }
+        }
+        for y in middle_end.max(left_end)..height {
+            if y > radius {
+                let sub_row = &input[(y - radius - 1) * width..(y - radius) * width];
+                for (sum, &val) in sums.iter_mut().zip(sub_row.iter()) {
+                    *sum -= val;
                 }
-                output[y * width + x] = sum / divisor;
+            }
+            let out_row = &mut output[y * width..(y + 1) * width];
+            for (out, &sum) in out_row.iter_mut().zip(sums.iter()) {
+                *out = sum / divisor;
             }
         }
     }

@@ -14,7 +14,7 @@ pub(crate) const HASH_BITS: u32 = 15;
 pub(crate) const HASH_SIZE: usize = 1 << HASH_BITS;
 /// Hash chain traversal budget: enough to find the long runs of filtered PNG
 /// scanlines without making the encoder quadratic on adversarial input.
-pub(crate) const MAX_CHAIN: usize = 48;
+pub(crate) const MAX_CHAIN: usize = 12;
 /// Stop searching once a match this long is found (greedy "nice length").
 pub(crate) const NICE_LENGTH: usize = 128;
 
