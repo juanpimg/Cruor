@@ -1573,16 +1573,18 @@ fn object_descriptor_builtin(id: u16, args: &[Value], heap: &mut Heap) -> Value 
         return Value::Undefined;
     };
     let key = heap.index_key(key_val);
-    let Some((value, _)) = heap.get_prop(target, key) else {
+    // Own properties only (ECMA-262 §19.1.2.4): read the slot straight from
+    // the target's shape instead of walking the prototype chain via get_prop
+    // and re-checking ownership afterwards.
+    let Some(value) = heap.object(target).and_then(|obj| {
+        let shape = heap.shape(obj.shape);
+        shape
+            .props
+            .get(&key)
+            .and_then(|&slot| obj.slots.get(slot as usize).copied())
+    }) else {
         return Value::Undefined;
     };
-    // Own-property check (inherited hits must not produce a descriptor).
-    let is_own = heap
-        .object(target)
-        .is_some_and(|obj| heap.shape(obj.shape).props.contains_key(&key));
-    if !is_own {
-        return Value::Undefined;
-    }
     let desc = heap.alloc_object(None);
     match value {
         Value::Accessor(aid) => {
