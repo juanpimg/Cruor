@@ -244,6 +244,26 @@ Queda como siguiente palanca honesta atacar `scripting` en bundles reales
 constructores stub concretos a Rust, cada uno con medición release
 antes/después.
 
+### Perfil de la página pesada y del eval (release, nodejs_about)
+
+`execute` (44-56 ms) se descompone en setup ~32-41 ms, eval de scripts
+~7-10 ms (los tres bundles de ~80 KB suman ~6 ms) y lifecycle ~1 ms. El
+setup es ~85 % el eval del prelude (19-26 ms en rust; 27-34 ms aquí).
+Doble-eval en el mismo realm: frío 25,6-26,4 ms, caliente 12,7-15,1 ms;
+parse+compile puros del prelude (114 KB): parse 2,35 ms + compile a 2,64 ms
+totales. Es decir, compartir el chunk compilado ahorraría ~2,6 ms como
+mucho (<10 % del eval), muy por debajo del coste/riesgo del remapeo
+`StrId`/`FuncId`/`ChunkId`: descartado definitivamente. El drenado de
+microtareas tras cada script no aporta coste medible en esta página
+(experimento sin drenado: 42-56 ms, mismo rango), así que el fast-path de
+checkpoint vacío (`879c3eb4`) se queda como seguro sin regresión.
+
+El grupo de streams (`WritableStream`/`TransformStream` en
+`prelude_after`) mide ~40 líneas: ningún split acotado ahí mueve la aguja.
+La siguiente palanca con sentido sigue siendo migrar constructores stub
+concretos y calientes a Rust (patrón del puente Element) o atacar el
+scripting real de bundles, ambos con medición antes/después.
+
 ## Conclusión
 
 El hueco más grande es el rendimiento de JS en páginas reales, y la palanca
