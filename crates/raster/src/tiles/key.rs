@@ -30,7 +30,7 @@ pub struct TileKey {
 impl TileKey {
     /// Computes the key of `tile` for `list`.
     ///
-    /// Uses the list's required bleed (see [`tile_bleed`]) so the key covers
+    /// Uses the list's required bleed (see `tile_bleed`) so the key covers
     /// every item that may influence the tile; when the list needs more
     /// context than [`MAX_TILE_BLEED`] the maximum is used (rasterization falls
     /// back to the reference path in that case, so keys are diagnostics only).

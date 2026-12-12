@@ -8,13 +8,16 @@ use std::time::Instant;
 use megi_core::Document;
 
 use super::Vm;
+#[cfg(feature = "native-vm")]
 use super::dom_fetch::read_prop_str;
 use super::dom_host_state::{ListenerTarget, NativeHostState, prop_by_name};
 use super::value::{ObjId, Value};
 
 /// One async `send()` deferred to the microtask checkpoint (XHR §4.6):
 /// drains through the provider like a fetch, so `abort()` before the drain
-/// cancels without ever calling it.
+/// cancels without ever calling it. Without `native-vm` nothing queues or
+/// drains jobs, so the fields are never read.
+#[cfg_attr(not(feature = "native-vm"), allow(dead_code))]
 pub(super) struct PendingXhr {
     pub oid: ObjId,
     pub xid: u32,
@@ -92,6 +95,7 @@ pub(super) fn upload_of(vm: &mut Vm, oid: ObjId) -> Option<ObjId> {
 
 /// Response headers serialized for `getAllResponseHeaders()`: lowercase
 /// names, duplicates combined with `, `, CRLF terminators (XHR §4.5.7).
+#[cfg(feature = "native-vm")]
 fn combined_headers(headers: &[(String, String)]) -> String {
     let mut combined: Vec<(String, String)> = Vec::new();
     for (name, value) in headers {
@@ -111,6 +115,7 @@ fn combined_headers(headers: &[(String, String)]) -> String {
 
 /// Successful completion (XHR §4.6.3 async steps): response state, then
 /// readystatechange 2/3/4, upload load, progress, load, loadend.
+#[cfg(feature = "native-vm")]
 pub(super) fn complete_success(
     vm: &mut Vm,
     doc: &Arc<Mutex<Document>>,
@@ -188,6 +193,7 @@ pub(super) fn complete_success(
 
 /// Network-error/timeout completion: readyState DONE, the named event on
 /// the XHR (and its upload), then loadend; status resets to 0.
+#[cfg(feature = "native-vm")]
 pub(super) fn complete_failure(
     vm: &mut Vm,
     doc: &Arc<Mutex<Document>>,
