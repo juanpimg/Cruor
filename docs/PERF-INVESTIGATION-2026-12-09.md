@@ -161,17 +161,17 @@ parchea la interfaz ya creada.
 Resultados (release, medianas de 5): rust scripting 22,7 → **19,5 ms**,
 wikipedia 19,5 → **16,9 ms**, PNG md5 idénticos (`72b2f01a…` / `3951a411…`),
 suite `megi-js` completa verde y probe de media/MSE (instanceof, métodos,
-`MediaSource.isTypeSupported`) con 0 errores. Como refuerzo de fidelidad, el
-primer nodo media que se envuelve (`video`/`audio`/`source`) dispara la
-instalación desde Rust (`wrap_node_with_media_install`), para que los métodos
-de la interfaz no dependan de tocar antes un global media.
+`MediaSource.isTypeSupported`) con 0 errores.
 
-Hallazgo lateral (preexistente, idéntico con prelude eager): un elemento
-`<video>` obtenido sin tocar ningún global media no expone `play`/`pause`/
-`canPlayType` ni `duration`/`src`/`muted` (`typeof v.play === undefined`,
-`'play' in v === false`). La cadena llega a `HTMLVideoElement.prototype` pero
-los miembros de `HTMLMediaElement.prototype` no se resuelven en ese camino;
-queda anotado como gap de fidelidad, no como regresión del lazy.
+Fidelidad tras el lazy (corregido en paralelo, `49d6c595`): los instaladores
+solo corrían al tocar los globals media, así que un `<video>` obtenido por
+query/createElement no exponía `play`/`duration`. El host instala ahora: en
+`DomRuntime::new` si el documento parseado ya tiene media, en `createElement`
+para media creado dinámicamente, y como callback tras toda llamada que entrega
+un wrapper media a script (`ensure_media_for_result`; nunca vía `vm.eval`,
+que limpia frames/registers y corrompía el script en curso). Verificado en
+vivo: `play`/`canPlayType` funciones, `duration` NaN, `src`/`currentSrc`
+reflejados sin tocar ningún global media antes.
 
 ## Conclusión
 
