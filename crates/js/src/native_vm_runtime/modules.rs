@@ -335,14 +335,41 @@ fn drive_module_settlement(
                 st.now_ms = due;
             }
         }
+        // Bound each batch by the remaining timer-task budget: without the
+        // limit, one run_timers call drains every due timer (including
+        // unrelated page timers) past the module budget.
+        let fired_so_far = host_state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .timer_callbacks_fired
+            .saturating_sub(fired_before);
+        let previous_limit = {
+            let mut st = host_state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let previous = st.timer_task_limit;
+            st.timer_task_limit = budget.timer_tasks.saturating_sub(fired_so_far).max(1);
+            previous
+        };
         rt.run_timers();
+        {
+            let mut st = host_state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            st.timer_task_limit = previous_limit;
+        }
         spins += 1;
         let fired = host_state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .timer_callbacks_fired
             .saturating_sub(fired_before);
-        if fired > budget.timer_tasks || spins > budget.timer_tasks.saturating_add(64) {
+        if fired >= budget.timer_tasks && !registry_contains(rt, url) {
+            return Err(JsError::Runtime(format!(
+                "module `{url}` top-level await exceeded the timer-task budget"
+            )));
+        }
+        if spins > budget.timer_tasks.saturating_add(64) {
             return Err(JsError::Runtime(format!(
                 "module `{url}` top-level await exceeded the timer-task budget"
             )));
