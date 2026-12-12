@@ -3,6 +3,7 @@
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use super::exec::Vm;
+use super::heap::Heap;
 use super::exec_array::{array_builtin, array_callback_builtin};
 use super::exec_collections::{error_builtin, map_builtin, set_builtin};
 use super::exec_json::json_builtin;
@@ -666,6 +667,14 @@ impl Vm {
                 _ => String::new(),
             };
             return Value::Str(self.heap.intern(&format!("Symbol({description})")));
+        }
+        if id == 525 || id == 526 {
+            // Object.getOwnPropertyDescriptor / getOwnPropertyNames
+            // (ECMA-262 §19.1.2.4/§19.1.2.7): fast path here instead of the
+            // host fallthrough below, which routes every call through the
+            // full DOM host match (and returns Undefined today).
+            let owned = args.to_vec();
+            return object_descriptor_builtin(id, &owned, &mut self.heap);
         }
         if id == 522 {
             return object_builtin(id, this_val, args, &mut self.heap);
@@ -1544,4 +1553,58 @@ impl Vm {
             }
         }
     }
+}
+
+
+/// `Object.getOwnPropertyDescriptor(obj, key)` (525, §19.1.2.4) and
+/// `Object.getOwnPropertyNames(obj)` (526, §19.1.2.7) over own properties.
+fn object_descriptor_builtin(id: u16, args: &[Value], heap: &mut Heap) -> Value {
+    let Some(Value::Obj(target)) = args.first().copied() else {
+        return Value::Undefined;
+    };
+    if id == 526 {
+        let names = super::exec_object::own_properties(target, heap)
+            .into_iter()
+            .map(|(k, _)| Value::Str(heap.intern(&heap.get_str(k))))
+            .collect::<Vec<_>>();
+        return Value::Obj(heap.alloc_array(names));
+    }
+    let Some(key_val) = args.get(1).copied() else {
+        return Value::Undefined;
+    };
+    let key = heap.index_key(key_val);
+    let Some((value, _)) = heap.get_prop(target, key) else {
+        return Value::Undefined;
+    };
+    // Own-property check (inherited hits must not produce a descriptor).
+    let is_own = heap
+        .object(target)
+        .is_some_and(|obj| heap.shape(obj.shape).props.contains_key(&key));
+    if !is_own {
+        return Value::Undefined;
+    }
+    let desc = heap.alloc_object(None);
+    match value {
+        Value::Accessor(aid) => {
+            let acc = heap.accessor(aid).unwrap_or(super::value::Accessor { get: None, set: None });
+            for (name, v) in [
+                ("get", acc.get.unwrap_or(Value::Undefined)),
+                ("set", acc.set.unwrap_or(Value::Undefined)),
+            ] {
+                let k = heap.intern(name);
+                heap.set_prop(desc, k, v);
+            }
+        }
+        _ => {
+            let vk = heap.intern("value");
+            heap.set_prop(desc, vk, value);
+            let wk = heap.intern("writable");
+            heap.set_prop(desc, wk, Value::Bool(true));
+        }
+    }
+    let ek = heap.intern("enumerable");
+    heap.set_prop(desc, ek, Value::Bool(heap.is_enumerable(target, key)));
+    let ck = heap.intern("configurable");
+    heap.set_prop(desc, ck, Value::Bool(true));
+    Value::Obj(desc)
 }
