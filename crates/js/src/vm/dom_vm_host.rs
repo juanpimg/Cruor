@@ -400,6 +400,7 @@ impl VmHost for WebDomHost {
                 vm,
             ),
         };
+        super::dom_media_api::ensure_media_for_result(vm, &self.doc, &self.host_state, result);
         // WHATWG DOM §4.8.4: a mutation may redistribute slotted nodes, and
         // every changed slot gets a slotchange event.
         if super::slotchange::may_change_distribution(id) {

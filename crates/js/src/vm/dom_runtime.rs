@@ -199,6 +199,24 @@ impl DomRuntime {
         let _ = vm.eval(&format!(
             "try {{\n{MEDIA_PRELUDE}\n{MSE_PRELUDE}\n}} catch (e) {{}}"
         ));
+        // Pages that already contain media elements need the installer up
+        // front: scripts read videoWidth/duration through the media
+        // prelude's getters without ever touching its lazy globals.
+        let has_media = {
+            let guard = doc.lock().unwrap_or_else(PoisonError::into_inner);
+            guard.descendants(guard.root()).any(|nid| {
+                guard
+                    .try_node(nid)
+                    .and_then(|n| n.as_element())
+                    .is_some_and(|el| {
+                        el.namespace == megi_core::Namespace::Html
+                            && matches!(el.local_name.as_str(), "video" | "audio")
+                    })
+            })
+        };
+        if has_media {
+            super::dom_media_api::ensure_media_installed(&mut vm, &host_state);
+        }
         // Prelude installation parses above must not pollute the embedder-
         // visible script-cache accounting (parses/hits/len start at the
         // first user script).

@@ -254,6 +254,9 @@ pub struct NativeHostState {
     pub websocket: Option<crate::providers::WebSocketProvider>,
     #[cfg(feature = "native-vm")]
     pub(super) pending_fetches: Vec<PendingFetch>,
+    /// Lazy media prelude already installed by the host (see
+    /// `dom_media_api::ensure_media_installed`).
+    pub(super) media_installed: bool,
     /// Async XMLHttpRequest sends deferred to the microtask checkpoint.
     pub(super) pending_xhrs: Vec<super::dom_xhr_lifecycle::PendingXhr>,
     #[cfg(feature = "native-vm")]
@@ -373,6 +376,7 @@ impl NativeHostState {
             websocket: None,
             #[cfg(feature = "native-vm")]
             pending_fetches: Vec::new(),
+            media_installed: false,
             pending_xhrs: Vec::new(),
             #[cfg(feature = "native-vm")]
             pending_dynamic_imports: Vec::new(),
