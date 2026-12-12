@@ -484,11 +484,16 @@ if (typeof document !== 'undefined') {
   // feature-detect or instantiate `Range`/`document.createRange` keep running
   // instead of aborting with `ReferenceError: Range is not defined` (#audit).
   if (typeof Range === 'undefined') {
-    function Range() {
+    // Function expression, not a block declaration: this VM does not bind
+    // block-level declarations outside their block (the Blob block above
+    // documents the same pitfall), so `Range` used below (prototype setup,
+    // globalThis.Range, cloneRange's `new Range()`) threw ReferenceError
+    // and aborted the rest of this IIFE.
+    var Range = function Range() {
       this.startContainer = null; this.startOffset = 0;
       this.endContainer = null; this.endOffset = 0;
       this.collapsed = true; this.commonAncestorContainer = null;
-    }
+    };
     Range.prototype = {
       setStart: function (node, offset) { this.startContainer = node; this.startOffset = offset || 0; this.collapsed = false; return this; },
       setEnd: function (node, offset) { this.endContainer = node; this.endOffset = offset || 0; this.collapsed = false; return this; },
@@ -527,13 +532,16 @@ if (typeof document !== 'undefined') {
   // that feature-detect or instantiate them keep running instead of throwing
   // `ReferenceError: Highlight is not defined` (#audit).
   if (typeof Highlight === 'undefined') {
-    function Highlight() { this.size = 0; }
+    // Function expression for the same block-binding reason as Range above.
+    var Highlight = function Highlight() { this.size = 0; };
     Highlight.prototype = { add: function () {}, delete: function () { return false; }, clear: function () {}, has: function () { return false; }, entries: function () { return [][Symbol.iterator](); }, keys: function () { return [][Symbol.iterator](); }, values: function () { return [][Symbol.iterator](); }, forEach: function () {} };
     Highlight.prototype.constructor = Highlight;
     globalThis.Highlight = Highlight;
   }
   if (typeof CSS === 'undefined') { globalThis.CSS = {}; }
-  if (!CSS.highlights) {
+  // Belt-and-braces: never let this fill abort the rest of the IIFE.
+  try {
+    if (!CSS.highlights) {
     var __highlights = new Map();
     CSS.highlights = {
       set: function (name, h) { __highlights.set(name, h); return this; },
@@ -547,7 +555,8 @@ if (typeof document !== 'undefined') {
       forEach: function (cb) { __highlights.forEach(cb); },
       get size() { return __highlights.size; },
     };
-  }
+    }
+  } catch (_e) {}
   if (typeof HTMLCollection !== 'function') define('HTMLCollection', StubCtor('HTMLCollection'));
   if (typeof DOMTokenList !== 'function') define('DOMTokenList', StubCtor('DOMTokenList'));
   if (typeof NamedNodeMap !== 'function') define('NamedNodeMap', StubCtor('NamedNodeMap'));
