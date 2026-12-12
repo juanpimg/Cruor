@@ -229,6 +229,21 @@ constructores stub concretos a Rust (como ya se hizo con el puente
 Element) o aceptar el setup actual y atacar scripting real (bundles),
 que es donde el informe live muestra el grueso.
 
+### Diferir el eval del prelude al primer script: descartado
+
+Medido en release (mismo realm, dos intentos): mover el eval concatenado
+de `DomRuntime::new` a `ensure_gap_prelude` en el primer `eval` subió el
+`setup` de rust de ~41 ms a ~58 ms y el scripting mediano de ~30 ms a
+~64 ms, con PNG md5 idénticos y suite verde. La regresión viene de
+ejecutar el prelude (instala puentes sample-node) ya con la pila del
+primer script activa y con el heap caliente de otra forma. Revertido sin
+commitear; el setup eager actual (~41 ms) es el control.
+
+Queda como siguiente palanca honesta atacar `scripting` en bundles reales
+(`execute` en nodejs_about: ~54 ms de fase, ~16 ms de scripts) o migrar
+constructores stub concretos a Rust, cada uno con medición release
+antes/después.
+
 ## Conclusión
 
 El hueco más grande es el rendimiento de JS en páginas reales, y la palanca
