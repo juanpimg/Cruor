@@ -56,6 +56,19 @@ impl Vm {
             (404, "HEADERS_RECEIVED") => Value::Int(2),
             (404, "LOADING") => Value::Int(3),
             (404, "DONE") => Value::Int(4),
+            (1131, "imports") => Value::NativeFunc(1133),
+            (1131, "exports") => Value::NativeFunc(1134),
+            (id @ (1131 | 1132 | 1140), "prototype") => {
+                let key_name = match id {
+                    1131 => "__MegiWasmModuleProto",
+                    1132 => "__MegiWasmInstanceProto",
+                    _ => "__MegiWasmMemoryProto",
+                };
+                let key = self.heap.intern(key_name);
+                self.heap
+                    .get_prop(self.global_obj, key)
+                    .map_or(Value::Undefined, |(v, _)| v)
+            }
             (1116, "prototype") => {
                 let key = self.heap.intern("__MegiSheetProto");
                 self.heap
@@ -83,6 +96,9 @@ impl Vm {
                     91 => "TypeError",
                     92 => "RangeError",
                     261 => "ReferenceError",
+                    1137 => "CompileError",
+                    1138 => "LinkError",
+                    1139 => "RuntimeError",
                     _ => "",
                 };
                 if name.is_empty() {

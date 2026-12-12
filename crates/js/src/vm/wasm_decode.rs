@@ -88,7 +88,9 @@ impl<'a> Cursor<'a> {
         if code == -64 {
             Ok(Vec::new())
         } else if code < 0 {
-            Ok(vec![ValType::from_byte(code as u8)?])
+            // Negative codes are valtype bytes sign-extended from bit 6
+            // (i32 0x7f sleb-decodes to -1): recover the byte via & 0x7f.
+            Ok(vec![ValType::from_byte((code & 0x7f) as u8)?])
         } else {
             Err(format!("unsupported block type index {code}"))
         }
@@ -166,6 +168,7 @@ pub(super) fn decode_module(bytes: &[u8]) -> Result<Module, String> {
         imports: Vec::new(),
         func_types: Vec::new(),
         mem_min: 0,
+        mem_max: None,
         imported_memories: 0,
         globals: Vec::new(),
         imported_globals: Vec::new(),
@@ -246,8 +249,9 @@ pub(super) fn decode_module(bytes: &[u8]) -> Result<Module, String> {
             5 => {
                 let count = cur.uleb()?;
                 for _ in 0..count {
-                    let (min, _) = cur.limits()?;
+                    let (min, max) = cur.limits()?;
                     module.mem_min = min;
+                    module.mem_max = (max > 0).then_some(max);
                 }
             }
             6 => {
@@ -297,7 +301,7 @@ pub(super) fn decode_module(bytes: &[u8]) -> Result<Module, String> {
                         }
                         locals
                     };
-                    let ops = decode_ops(&mut cur)?;
+                    let ops = decode_ops(&mut cur, body_end)?;
                     if cur.pos != body_end {
                         return Err("code body size mismatch".to_owned());
                     }
@@ -337,7 +341,7 @@ pub(super) fn decode_module(bytes: &[u8]) -> Result<Module, String> {
     Ok(module)
 }
 
-fn decode_ops(cur: &mut Cursor<'_>) -> Result<Vec<Op>, String> {
+fn decode_ops(cur: &mut Cursor<'_>, body_end: usize) -> Result<Vec<Op>, String> {
     let mut ops: Vec<Op> = Vec::new();
     // Matching stack for block/loop/if: (op index, kind, else index)
     let mut blocks: Vec<(usize, u8, Option<usize>)> = Vec::new();
@@ -390,8 +394,10 @@ fn decode_ops(cur: &mut Cursor<'_>) -> Result<Vec<Op>, String> {
                         let _ = opcode;
                     }
                     None => {
-                        // Function-final end.
-                        if cur.pos >= cur.bytes.len() {
+                        // Function-final end: only at the body boundary
+                        // (the cursor spans the whole module, so the
+                        // next body size must not be read as an opcode).
+                        if cur.pos >= body_end {
                             return Ok(ops);
                         }
                     }
