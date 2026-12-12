@@ -46,6 +46,8 @@ fn array_from(args: &[Value], vm: &mut Vm) -> Value {
         Value::Obj(obj) => {
             if let Some(elements) = vm.heap.array_elements(obj) {
                 items.extend_from_slice(elements);
+            } else if let Some(iter_items) = drive_iterator(vm, source) {
+                items = iter_items;
             } else {
                 let len = length_of(obj, vm);
                 for index in 0..len {
@@ -74,6 +76,62 @@ fn array_from(args: &[Value], vm: &mut Vm) -> Value {
         }
     }
     Value::Obj(vm.heap.alloc_array(items))
+}
+
+/// Drives the `@@iterator` protocol (ECMA-262 §23.1.3.2): calls the
+/// `__megiIterator` method and drains `next()` (bounded). Returns `None`
+/// when the source exposes no callable iterator method.
+fn drive_iterator(vm: &mut Vm, source: Value) -> Option<Vec<Value>> {
+    let Value::Obj(obj) = source else {
+        return None;
+    };
+    let iterator = match vm.heap.find_prop_name(obj, "__megiIterator") {
+        Some(Value::Func(func)) => vm.call_callback_with_this(func, source, Vec::new()),
+        Some(Value::NativeFunc(id)) => vm.call_native(id, source, 0, 0),
+        // Already an iterator: drive its own next() (ECMA-262 GetIterator
+        // returns the object itself when @@iterator is absent but next is).
+        _ => source,
+    };
+    if vm.last_error.is_some() {
+        return Some(Vec::new());
+    }
+    let Value::Obj(iter_obj) = iterator else {
+        return Some(Vec::new());
+    };
+    let next_key = vm.heap.intern("next");
+    let next = vm.heap.get_prop(iter_obj, next_key).map(|(v, _)| v)?;
+    if !matches!(next, Value::Func(_) | Value::NativeFunc(_)) {
+        return Some(Vec::new());
+    }
+    let mut items = Vec::new();
+    for _ in 0..1_000_000 {
+        let step = match next {
+            Value::Func(func) => vm.call_callback_with_this(func, iterator, Vec::new()),
+            Value::NativeFunc(id) => vm.call_native(id, iterator, 0, 0),
+            _ => break,
+        };
+        if vm.last_error.is_some() {
+            break;
+        }
+        let Value::Obj(step_obj) = step else {
+            break;
+        };
+        let done_key = vm.heap.intern("done");
+        let done = vm
+            .heap
+            .get_prop(step_obj, done_key)
+            .is_some_and(|(v, _)| v.to_bool(&vm.heap));
+        if done {
+            break;
+        }
+        let value_key = vm.heap.intern("value");
+        let value = vm
+            .heap
+            .get_prop(step_obj, value_key)
+            .map_or(Value::Undefined, |(v, _)| v);
+        items.push(value);
+    }
+    Some(items)
 }
 
 fn length_of(obj: ObjId, vm: &mut Vm) -> usize {

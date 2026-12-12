@@ -231,18 +231,23 @@ fn call_node(
     let lock = || doc_mutex.lock().unwrap_or_else(PoisonError::into_inner);
     match id {
         471 => {
-            // HTML §7.2: the value IDL attribute reflects the value content.
-            let value = lock()
-                .try_node(nid)
-                .and_then(|node| node.as_element())
-                .and_then(|element| element.get_attribute("value"))
-                .unwrap_or_default();
-            Value::Str(heap.intern(&value))
+            // Current value via the validity module's control_value
+            // (script shadow wins; setter must not mutate the attribute,
+            // which is the default form.reset() restores).
+            let wrapper = match this_val {
+                Value::Obj(w) => Some(w),
+                _ => None,
+            };
+            let guard = lock();
+            let text = super::dom_validity::current_value(&guard, nid, wrapper, heap);
+            Value::Str(heap.intern(&text))
         }
         472 => {
             let value = args.first().map_or_else(String::new, |v| v.format(heap));
-            if let Some(element) = lock().try_node_mut(nid).and_then(|n| n.as_element_mut()) {
-                element.set_attribute(Attribute::new("value", &value), true);
+            if let Value::Obj(w) = this_val {
+                let shadow = heap.intern("__currentValue");
+                let stored = heap.intern(&value);
+                heap.set_prop(w, shadow, Value::Str(stored));
             }
             Value::Undefined
         }

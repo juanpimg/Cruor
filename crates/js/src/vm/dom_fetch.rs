@@ -137,7 +137,7 @@ pub(super) fn handle_fetch_native_bridge(
                 {
                     headers.push((
                         "content-type".to_owned(),
-                        "multipart/form-data; boundary=----megiformboundary".to_owned(),
+                        "multipart/form-data; boundary=----megiFormBoundary7f3e9a2c".to_owned(),
                     ));
                 }
                 Some(serialize_form_data(body_obj, &vm.heap))
@@ -275,7 +275,7 @@ pub(super) fn handle_fetch(
                         Some(bytes),
                         vec![(
                             "content-type".to_owned(),
-                            "multipart/form-data; boundary=----megiformboundary".to_owned(),
+                            "multipart/form-data; boundary=----megiFormBoundary7f3e9a2c".to_owned(),
                         )],
                     )
                 }

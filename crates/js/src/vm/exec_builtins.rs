@@ -1288,7 +1288,15 @@ impl Vm {
                         id, this_val, &owned, &state, &document, self,
                     );
                 }
-                if (1077..=1080).contains(&id)
+                if (1091..=1095).contains(&id) {
+                    // FormData iterators driven from Array.from while the
+                    // host is taken by the outer host call.
+                    let owned = args.to_vec();
+                    return super::dom_form_data::handle_form_data_method(
+                        id, this_val, &owned, self,
+                    );
+                }
+                if ((1077..=1080).contains(&id) || (1096..=1103).contains(&id))
                     && let Some((state, document)) = self.dom_state.clone()
                 {
                     let owned = args.to_vec();

@@ -28,6 +28,7 @@ mod dom_factories;
 mod dom_fetch;
 mod dom_fetch_headers;
 mod dom_font_parse;
+mod dom_form_api;
 mod dom_form_data;
 pub(crate) mod dom_frame_bridge;
 mod dom_frame_proxies;
