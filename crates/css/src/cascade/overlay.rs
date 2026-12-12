@@ -21,7 +21,7 @@ use super::*;
 
 /// A read-only overlay that resolves missing element styles on demand.
 ///
-/// See the [module docs](self) for the invalidation policy.
+/// See the module docs for the invalidation policy.
 #[derive(Debug)]
 pub struct StyleOverlay<'a> {
     committed: &'a HashMap<NodeId, crate::properties::ComputedStyle>,

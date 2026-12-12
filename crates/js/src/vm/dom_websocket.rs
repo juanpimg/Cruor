@@ -1,10 +1,15 @@
 //! `WebSocket` handlers for `DomRuntime` (split from `dom_xhr_ws` for
 //! the per-file size cap).
 
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex};
+
+#[cfg(feature = "native-vm")]
+use std::sync::PoisonError;
 
 use super::Vm;
-use super::dom_host_state::{NativeHostState, prop_by_name};
+use super::dom_host_state::NativeHostState;
+#[cfg(feature = "native-vm")]
+use super::dom_host_state::prop_by_name;
 use super::heap::Heap;
 use super::value::Value;
 

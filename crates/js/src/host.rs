@@ -5,7 +5,7 @@
 //! - **One realm per runtime/document.** [`crate::JsRuntime`] owns a [`megi_core::Document`] and a
 //!   Boa `Context`; a script mutates the document through native functions.
 //! - **Side table `NodeId` ↔ JS handle.** JS wrappers carry a numeric handle (index into
-//!   the host side table); the actual generation-checked [`NodeId`] stays in Rust. Every access
+//!   the host side table); the actual generation-checked [`megi_core::NodeId`] stays in Rust. Every access
 //!   revalidates it with [`megi_core::Document::try_node`], so stale/removed nodes raise a typed
 //!   JS error instead of panicking (handles are never dereferenced blindly).
 //! - **Context-installed host.** Boa native functions are plain `fn` pointers (no

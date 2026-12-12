@@ -16,7 +16,7 @@ use std::collections::HashSet;
 /// Bit set of restyle scopes a dirty element asks the driver to re-resolve.
 ///
 /// Directions are relative to the element that changed, mirroring
-/// [`Directions`](super::Directions): [`Self::SELF`] restyles the element,
+/// `Directions`: [`Self::SELF`] restyles the element,
 /// [`Self::DESCENDANTS`] its subtree, [`Self::LATER_SIBLINGS`] every following sibling
 /// subtree, [`Self::ANCESTORS`] the ancestors whose own style may flip because of `:has()`,
 /// and [`Self::PREV_SIBLINGS`] previous sibling subtrees (`:has(+ x)`). `PREV_SIBLINGS` is

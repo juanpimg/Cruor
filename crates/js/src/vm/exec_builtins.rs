@@ -3,7 +3,6 @@
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use super::exec::Vm;
-use super::heap::Heap;
 use super::exec_array::{array_builtin, array_callback_builtin};
 use super::exec_collections::{error_builtin, map_builtin, set_builtin};
 use super::exec_json::json_builtin;
@@ -13,6 +12,7 @@ use super::exec_promise::promise_builtin;
 use super::exec_regexp_builtin::regexp_builtin;
 use super::exec_string::string_builtin;
 use super::exec_uri::uri_builtin;
+use super::heap::Heap;
 use super::parse_numbers::{global_parse_float, global_parse_int};
 use super::value::{Accessor, Value};
 
@@ -1555,7 +1555,6 @@ impl Vm {
     }
 }
 
-
 /// `Object.getOwnPropertyDescriptor(obj, key)` (525, §19.1.2.4) and
 /// `Object.getOwnPropertyNames(obj)` (526, §19.1.2.7) over own properties.
 fn object_descriptor_builtin(id: u16, args: &[Value], heap: &mut Heap) -> Value {
@@ -1586,7 +1585,10 @@ fn object_descriptor_builtin(id: u16, args: &[Value], heap: &mut Heap) -> Value 
     let desc = heap.alloc_object(None);
     match value {
         Value::Accessor(aid) => {
-            let acc = heap.accessor(aid).unwrap_or(super::value::Accessor { get: None, set: None });
+            let acc = heap.accessor(aid).unwrap_or(super::value::Accessor {
+                get: None,
+                set: None,
+            });
             for (name, v) in [
                 ("get", acc.get.unwrap_or(Value::Undefined)),
                 ("set", acc.set.unwrap_or(Value::Undefined)),
