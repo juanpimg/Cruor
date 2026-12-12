@@ -173,6 +173,29 @@ que limpia frames/registers y corrompía el script en curso). Verificado en
 vivo: `play`/`canPlayType` funciones, `duration` NaN, `src`/`currentSrc`
 reflejados sin tocar ningún global media antes.
 
+## Perfil del setup en realm real (tras los splits perezosos)
+
+Desglose de `DomRuntime::new` (release, trazas `SET2`, rust.html):
+interfaces ~1,3-2,1 ms, web APIs ~0,6-0,8 ms, y el eval del prelude de gap
+APIs **19-26 ms** (~85 % del setup). Dentro del eval (segmentos en realm
+real, instrumento temporal ya retirado): prefix early+late ~4,1 ms; en
+`prelude_after`, lo más caro es el bloque de stubs completo (254..861) y,
+dentro de él, los puentes de prototipos que crean nodos de muestra vía el
+host (`createDocumentFragment`/`createElement` + copia de métodos,
+573..622 ≈ 7 ms debug / ~1,3 ms re-eval) y `getOwnPropertyDescriptor`
+(891..924 ≈ 5,7 ms debug). Dos optimizaciones aplicadas desde este perfil:
+lookup de descriptores directo por shape (§ anterior) y guard barato en
+`ensure_media_for_result`.
+
+Vías descartadas con mediciónreadlink: (1) split perezoso del bloque de
+stubs completo — regresión medida (scripting 74-86 ms) porque los bare
+identifiers internos (`Range`, `Document`, …) se resolvían contra accessors
+durante la propia instalación; (2) mixin `Element` perezoso — sin ganancia
+(setup idéntico eager/lazy dentro del ruido, ~16 ms). Compartir el chunk
+compilado entre realms sigue sin hacerse: parse+compile son ~2,7 ms del
+eval (~20 ms de ejecución), y los ids de string/shape son por-heap, así
+que exigiría remapeo completo para un ahorro menor.
+
 ## Conclusión
 
 El hueco más grande es el rendimiento de JS en páginas reales, y la palanca
