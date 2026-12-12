@@ -161,7 +161,17 @@ parchea la interfaz ya creada.
 Resultados (release, medianas de 5): rust scripting 22,7 → **19,5 ms**,
 wikipedia 19,5 → **16,9 ms**, PNG md5 idénticos (`72b2f01a…` / `3951a411…`),
 suite `megi-js` completa verde y probe de media/MSE (instanceof, métodos,
-`MediaSource.isTypeSupported`) con 0 errores.
+`MediaSource.isTypeSupported`) con 0 errores. Como refuerzo de fidelidad, el
+primer nodo media que se envuelve (`video`/`audio`/`source`) dispara la
+instalación desde Rust (`wrap_node_with_media_install`), para que los métodos
+de la interfaz no dependan de tocar antes un global media.
+
+Hallazgo lateral (preexistente, idéntico con prelude eager): un elemento
+`<video>` obtenido sin tocar ningún global media no expone `play`/`pause`/
+`canPlayType` ni `duration`/`src`/`muted` (`typeof v.play === undefined`,
+`'play' in v === false`). La cadena llega a `HTMLVideoElement.prototype` pero
+los miembros de `HTMLMediaElement.prototype` no se resuelven en ese camino;
+queda anotado como gap de fidelidad, no como regresión del lazy.
 
 ## Conclusión
 
