@@ -147,10 +147,19 @@ impl DomRuntime {
                     continue;
                 }
                 let key = vm.heap.intern(&name);
-                let unchanged = vm
-                    .heap
-                    .get_prop(vm.global_obj, key)
-                    .is_some_and(|(current, _)| current == value);
+                // Raw own-slot read instead of get_prop: get_prop on a
+                // lazy accessor global would invoke its getter (firing
+                // __megiInstallLateGap, which runs the whole late body)
+                // just to compare values. The shape read compares the
+                // stored slot directly and fires nothing.
+                let unchanged = vm.heap.object(vm.global_obj).is_some_and(|global| {
+                    let shape = vm.heap.shape(global.shape);
+                    shape
+                        .props
+                        .get(&key)
+                        .and_then(|&slot| global.slots.get(slot as usize).copied())
+                        .is_some_and(|current| current == value)
+                });
                 if !unchanged {
                     vm.heap.set_prop(vm.global_obj, key, value);
                 }
@@ -269,7 +278,10 @@ impl DomRuntime {
         // `vm.run_microtasks()` itself is cheap when its queue is empty,
         // but the pollers below take locks and touch the document.
         {
-            let st = self.host_state.lock().unwrap_or_else(PoisonError::into_inner);
+            let st = self
+                .host_state
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
             if st.mutation_registrations.is_empty()
                 && st.custom_reactions.is_empty()
                 && st.pending_fetches.is_empty()
