@@ -125,6 +125,22 @@ impl Heap {
         self.strings.get(id.0 as usize).map_or(&[], Vec::as_slice)
     }
 
+    /// Zero-allocation equality against an ASCII literal: true iff the
+    /// interned units are exactly the literal's ASCII bytes. Callers on
+    /// hot property paths compare names this way instead of allocating a
+    /// decoded `String` via `get_str` for a single `== "x"` check.
+    #[must_use]
+    pub fn str_eq_ascii(&self, id: StrId, lit: &str) -> bool {
+        let units = self.get_units(id);
+        if units.len() != lit.len() {
+            return false;
+        }
+        units
+            .iter()
+            .zip(lit.bytes())
+            .all(|(&u, b)| u32::from(u) == u32::from(b))
+    }
+
     /// Stores script source text and returns its `source_id`.
     pub fn push_source(&mut self, source: String) -> u32 {
         let id = self.sources.len() as u32;

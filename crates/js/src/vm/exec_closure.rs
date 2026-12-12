@@ -283,7 +283,7 @@ impl Vm {
                     }
                     cur = f.super_ctor;
                 }
-                if self.heap.get_str(key) == "toString" {
+                if self.heap.str_eq_ascii(key, "toString") {
                     Value::NativeFunc(523)
                 } else {
                     Value::Undefined
@@ -309,7 +309,7 @@ impl Vm {
     }
 
     pub(super) fn exec_set_func_prop(&mut self, func_id: FuncId, key: StrId, val: Value) {
-        if self.heap.get_str(key) == "prototype" {
+        if self.heap.str_eq_ascii(key, "prototype") {
             if let Value::Obj(oid) = val
                 && let Some(func) = self.heap.function_mut(func_id)
             {

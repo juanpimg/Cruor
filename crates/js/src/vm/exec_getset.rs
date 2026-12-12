@@ -109,7 +109,7 @@ impl Vm {
                         super::exec_typed_array::typed_array_method(&self.heap.get_str(key))
                 {
                     Value::NativeFunc(id)
-                } else if self.heap.get_str(key) == "buffer"
+                } else if self.heap.str_eq_ascii(key, "buffer")
                     && let Some(kind) = self.heap.object(obj_id).map(|o| o.bytes_kind)
                     && kind != super::typed_data::KIND_ARRAY_BUFFER
                     && let Some((root, _, _)) = self.heap.byte_view(obj_id)
@@ -131,19 +131,19 @@ impl Vm {
                         chunk.ic_slots[ic_idx as usize].slot = slot;
                     }
                     found
-                } else if self.heap.get_str(key) == "toString"
+                } else if self.heap.str_eq_ascii(key, "toString")
                     && self.heap.find_prop_name(obj_id, "__megiSymbol").is_some()
                 {
                     Value::NativeFunc(521)
-                } else if self.heap.get_str(key) == "toString"
+                } else if self.heap.str_eq_ascii(key, "toString")
                     && self.heap.find_prop_name(obj_id, "__megiDate").is_some()
                 {
                     Value::NativeFunc(528)
-                } else if self.heap.get_str(key) == "toString"
+                } else if self.heap.str_eq_ascii(key, "toString")
                     && self.heap.own_prop_count(obj_id) == 0
                 {
                     Value::NativeFunc(529)
-                } else if self.heap.get_str(key) == "hasOwnProperty" {
+                } else if self.heap.str_eq_ascii(key, "hasOwnProperty") {
                     Value::NativeFunc(517)
                 } else if let Some(found) = {
                     let name = self.heap.get_str(key);
