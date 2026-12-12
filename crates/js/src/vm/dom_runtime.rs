@@ -257,77 +257,6 @@ impl DomRuntime {
         Ok(value.format(&self.vm.heap))
     }
 
-    /// Runs queued timers, microtasks, and resolved `Promise` continuations.
-    /// Describes a VM error via the thrown object's `name`/`message` so the
-    /// embedder sees `TypeError: ...` instead of a heap handle (Test262 §5.2).
-    pub fn describe_error(&self, error: &VmError) -> String {
-        if let VmError::Thrown(Value::Obj(id)) = error {
-            let name = self
-                .vm
-                .heap
-                .find_prop_name(*id, "name")
-                .map(|value| value.format(&self.vm.heap))
-                .unwrap_or_else(|| "Error".to_owned());
-            let message = self
-                .vm
-                .heap
-                .find_prop_name(*id, "message")
-                .map(|value| value.format(&self.vm.heap));
-            return match message {
-                Some(message) if !message.is_empty() => format!("{name}: {message}"),
-                _ => name,
-            };
-        }
-        error.to_string()
-    }
-
-    /// HTML §8.1.3.7.6: an uncaught exception reaches `window.onerror`.
-    pub fn dispatch_uncaught_error(&mut self, message: &str) -> Result<(), VmError> {
-        let key = self.vm.heap.intern("onerror");
-        let handler = self
-            .vm
-            .heap
-            .get_prop(self.vm.global_obj, key)
-            .map(|(value, _)| value);
-        if let Some(Value::Func(func)) = handler {
-            let message_value = self.vm.heap.intern(message);
-            self.vm.call_callback_with_this(
-                func,
-                Value::Obj(self.vm.global_obj),
-                vec![Value::Str(message_value)],
-            );
-        }
-        Ok(())
-    }
-
-    /// Delivers queued WebSocket open errors to their JS `onerror` handlers.
-    pub fn drain_ws_errors(&mut self) -> Result<(), VmError> {
-        let errors = std::mem::take(
-            &mut self
-                .host_state
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .ws_errors,
-        );
-        for (object, message) in errors {
-            let key = self.vm.heap.intern("onerror");
-            let handler = self.vm.heap.get_prop(object, key).map(|(value, _)| value);
-            if let Some(Value::Func(func)) = handler {
-                let state_key = self.vm.heap.intern("readyState");
-                self.vm.heap.set_prop(object, state_key, Value::Int(3));
-                let event = self.vm.heap.alloc_object(None);
-                let message_key = self.vm.heap.intern("message");
-                let message_value = self.vm.heap.intern(&message);
-                self.vm
-                    .heap
-                    .set_prop(event, message_key, Value::Str(message_value));
-                self.vm
-                    .call_callback_with_this(func, Value::Obj(object), vec![Value::Obj(event)]);
-            }
-        }
-        Ok(())
-    }
-
     pub fn run_timers(&mut self) {
         self.vm.run_timers();
         // Deferred (AbortSignal) fetches settle at this checkpoint too.
@@ -375,17 +304,6 @@ impl DomRuntime {
         }
     }
 
-    /// Returns captured `console.log` lines (WTF-16 units).
-    #[must_use]
-    pub fn console_output(&self) -> &[Vec<u16>] {
-        self.vm.console_output()
-    }
-
-    /// Drains captured `console.log` lines (WTF-16 units).
-    pub fn drain_console(&mut self) -> Vec<Vec<u16>> {
-        self.vm.drain_console()
-    }
-
     /// Borrows the live document guard (ADR-002: Boa-free runtime).
     #[cfg_attr(not(feature = "native-vm"), allow(dead_code))]
     pub(crate) fn document_guard(&self) -> std::sync::MutexGuard<'_, Document> {
@@ -404,16 +322,6 @@ impl DomRuntime {
     pub fn replace_document(&mut self, new_doc: Document) -> Document {
         let mut guard = self.doc.lock().unwrap_or_else(PoisonError::into_inner);
         std::mem::replace(&mut *guard, new_doc)
-    }
-
-    /// Dispatches a synthetic DOM event from Rust (`None` targets `window`).
-    pub fn dispatch_event_from_host(
-        &mut self,
-        target: ListenerTarget,
-        event_type: &str,
-        bubbles: bool,
-    ) -> Result<bool, VmError> {
-        self.dispatch_ui_event_from_host(target, event_type, bubbles, true, &UiEventFields::Simple)
     }
 
     /// Dispatches a structured UI event from Rust to JS listeners.
@@ -437,15 +345,5 @@ impl DomRuntime {
                 extra: fields,
             },
         )
-    }
-
-    /// Consumes the runtime and returns the mutated [`Document`].
-    #[must_use]
-    pub fn into_document(self) -> Document {
-        drop(self.vm);
-        match Arc::try_unwrap(self.doc) {
-            Ok(mutex) => mutex.into_inner().unwrap_or_else(PoisonError::into_inner),
-            Err(arc) => arc.lock().unwrap_or_else(PoisonError::into_inner).clone(),
-        }
     }
 }
