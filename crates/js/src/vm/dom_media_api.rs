@@ -228,12 +228,25 @@ pub(super) fn ensure_media_for_result(
     if media_installed {
         return;
     }
+    // Fast reject: this runs after every host call, so results that cannot
+    // be node wrappers (non-objects, plain strings/numbers) skip the scan.
+    // Objects qualify only when they carry a __node anchor or are arrays;
+    // everything else (events, rects, style objects) cannot be media.
     let candidates: Vec<Value> = match result {
-        Value::Obj(obj) => match vm.heap.array_elements(obj) {
-            Some(elements) if elements.len() < 4096 => elements.to_vec(),
-            _ => vec![result],
-        },
-        _ => Vec::new(),
+        Value::Obj(obj) => {
+            if node_from(result, &vm.heap).is_some() {
+                vec![result]
+            } else if let Some(elements) = vm.heap.array_elements(obj) {
+                if elements.len() < 4096 {
+                    elements.to_vec()
+                } else {
+                    Vec::new()
+                }
+            } else {
+                return;
+            }
+        }
+        _ => return,
     };
     let touches_media = candidates.iter().any(|&candidate| {
         node_from(candidate, &vm.heap).is_some_and(|nid| {
