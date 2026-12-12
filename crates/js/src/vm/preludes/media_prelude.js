@@ -31,8 +31,8 @@ function __megiInstallMedia() {
 }
 function __megiMediaAccessor(name) {
   return {
-    get: function () { __megiInstallMedia(); return window[name]; },
-    set: function (v) { __megiInstallMedia(); window[name] = v; }
+    get: function () { __megiInstallMedia(); var __d = Object.getOwnPropertyDescriptor(window, name); return __d && 'value' in __d ? __d.value : undefined; },
+    set: function (v) { __megiInstallMedia(); Object.defineProperty(window, name, { value: v, writable: true, configurable: true, enumerable: true }); }
   };
 }
 (function () {
@@ -44,8 +44,8 @@ function __megiMediaAccessor(name) {
   if (typeof document !== "undefined" && document) {
     ["pictureInPictureEnabled", "pictureInPictureElement", "exitPictureInPicture"].forEach(function (p) {
       Object.defineProperty(document, p, {
-        get: function () { __megiInstallMedia(); return document[p]; },
-        set: function (v) { __megiInstallMedia(); document[p] = v; },
+        get: function () { __megiInstallMedia(); var __d = Object.getOwnPropertyDescriptor(document, p); return __d && 'value' in __d ? __d.value : undefined; },
+        set: function (v) { __megiInstallMedia(); Object.defineProperty(document, p, { value: v, writable: true, configurable: true, enumerable: true }); },
         configurable: true, enumerable: true
       });
     });
@@ -53,8 +53,8 @@ function __megiMediaAccessor(name) {
   if (typeof navigator === "object" && navigator) {
     ["mediaCapabilities", "requestMediaKeySystemAccess"].forEach(function (p) {
       Object.defineProperty(navigator, p, {
-        get: function () { __megiInstallMedia(); return navigator[p]; },
-        set: function (v) { __megiInstallMedia(); navigator[p] = v; },
+        get: function () { __megiInstallMedia(); var __d = Object.getOwnPropertyDescriptor(navigator, p); return __d && 'value' in __d ? __d.value : undefined; },
+        set: function (v) { __megiInstallMedia(); Object.defineProperty(navigator, p, { value: v, writable: true, configurable: true, enumerable: true }); },
         configurable: true, enumerable: true
       });
     });

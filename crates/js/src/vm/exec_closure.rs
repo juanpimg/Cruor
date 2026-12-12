@@ -397,6 +397,14 @@ impl Vm {
         self.regs[frame.base + dst as usize] = val;
     }
 
+    /// Host-side getter invocation for embedders outside the vm module
+    /// (module export reads in `native_vm_runtime`).
+    pub(crate) fn invoke_getter_for_host(&mut self, aid: AccessorId, this_val: Value) -> Value {
+        let value = self.invoke_getter(aid, this_val);
+        let _ = self.last_error.take();
+        value
+    }
+
     pub(super) fn invoke_getter(&mut self, aid: AccessorId, this_val: Value) -> Value {
         let Some(acc) = self.heap.accessor(aid) else {
             return Value::Undefined;

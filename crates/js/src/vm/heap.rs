@@ -23,15 +23,11 @@ pub struct JsObject {
     pub array_elements: Option<Vec<Value>>,
     pub bytes: Option<Vec<u8>>,
     pub bytes_kind: u8,
-    /// Byte-view link for TypedArrays: the object whose resolved storage
-    /// backs this view. `Some` only on views; owned storage (ArrayBuffer
-    /// roots) keeps `bytes` with `view_of == None` (ECMA-262 §23.2:
-    /// a TypedArray is a view over an ArrayBuffer).
+    /// Byte-view link (ECMA-262 23.2): views resolve through the root's
+    /// `bytes`; owned ArrayBuffer roots keep `view_of == None`.
     pub view_of: Option<ObjId>,
-    /// Byte offset of this view within the parent's resolved storage.
-    pub view_offset: usize,
-    /// Length of this view's window in bytes.
-    pub view_len: usize,
+    pub view_offset: usize, // within the parent's resolved storage
+    pub view_len: usize,    // window length in bytes
     pub marked: bool,
 }
 
@@ -76,8 +72,7 @@ pub struct Heap {
     pub(super) immutable_props: HashSet<(ObjId, StrId)>,
     /// Interface constructors with sealed `prototype` descriptors.
     pub(super) sealed_prototypes: HashSet<FuncId>,
-    /// Typed-array views over ArrayBuffers: (view, buffer, offset, length);
-    /// owners (e.g. WebGPU unmap) sync writes through this registry.
+    /// Typed-array views (view, buffer, offset, length) for write sync.
     pub(super) views: Vec<(ObjId, ObjId, usize, usize)>,
 }
 
@@ -151,11 +146,8 @@ impl Heap {
         self.alloc_bytes_raw(Some(bytes), bytes_kind, None, None)
     }
 
-    /// Allocates a TypedArray view of `kind` over the resolved storage of
-    /// `buffer` at byte `offset`, `len` bytes long (ECMA-262 §23.2.2):
-    /// reads and writes through the view hit the shared root storage.
-    /// Registers the view in `views` so GC keeps view and root alive
-    /// together. `buffer` must be the root (absolute `offset`).
+    /// TypedArray view (kind) over `buffer`'s storage at `offset`/`len`
+    /// (ECMA-262 23.2.2); registered in `views` so GC keeps both alive.
     pub fn alloc_typed_view(
         &mut self,
         buffer: ObjId,
@@ -495,6 +487,14 @@ impl Heap {
             }
             cur = next;
         }
+        // ECMA-262 7.3.19: integer indices first, ascending; rest keep order.
+        keys.sort_by_key(|&key| {
+            let text = self.get_str(key);
+            match text.parse::<u32>() {
+                Ok(v) if v < u32::MAX && text == v.to_string() => (0, v),
+                _ => (1, 0),
+            }
+        });
         keys
     }
 }

@@ -56,6 +56,12 @@ impl Vm {
             (404, "HEADERS_RECEIVED") => Value::Int(2),
             (404, "LOADING") => Value::Int(3),
             (404, "DONE") => Value::Int(4),
+            (1116, "prototype") => {
+                let key = self.heap.intern("__MegiSheetProto");
+                self.heap
+                    .get_prop(self.global_obj, key)
+                    .map_or(Value::Undefined, |(v, _)| v)
+            }
             (14, "isNaN") => Value::NativeFunc(96),
             (14, "isInteger") => Value::NativeFunc(94),
             (14, "isFinite") => Value::NativeFunc(95),

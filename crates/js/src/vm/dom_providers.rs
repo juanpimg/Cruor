@@ -294,23 +294,32 @@ fn build_computed_style(
         let kv = Value::Str(heap.intern(&k));
         heap.set_prop(obj, pk, vv);
         heap.set_prop(obj, ik, kv);
-        // CSSOM §6.2: dashed CSS names are also exposed as camelCase IDs.
+        // CSSOM 6.5.1: camelCase aliases exist but are not enumerable own
+        // keys (Object.keys yields indices + dashed names only, 6.6.1).
         let camel = camel_case(&k);
         if camel != k {
             let ck = heap.intern(&camel);
             let cv = heap.intern(&v);
             heap.set_prop(obj, ck, Value::Str(cv));
+            heap.set_enumerable(obj, ck, false);
         }
     }
+    // Interface members live non-enumerably on the declaration (6.6.1).
     let lk = heap.intern("length");
     heap.set_prop(obj, lk, Value::Int(len));
+    heap.set_enumerable(obj, lk, false);
     let ck = heap.intern("cssText");
     let cv = Value::Str(heap.intern(&css_text));
     heap.set_prop(obj, ck, cv);
+    heap.set_enumerable(obj, ck, false);
     for (m, fid) in [("getPropertyValue", 381_u16), ("item", 382)] {
         let mk = heap.intern(m);
         heap.set_prop(obj, mk, Value::NativeFunc(fid));
+        heap.set_enumerable(obj, mk, false);
     }
+    let marker = heap.intern("__megi_computed");
+    heap.set_prop(obj, marker, Value::Bool(true));
+    heap.set_enumerable(obj, marker, false);
     Value::Obj(obj)
 }
 

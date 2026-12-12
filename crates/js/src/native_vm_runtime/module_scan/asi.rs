@@ -108,6 +108,47 @@ pub(super) fn keyword_continues(word: &[u8]) -> bool {
     CONTINUATION_KEYWORDS.contains(&word)
 }
 
+/// Keywords that start a fresh statement after a closing brace (minified
+/// bundles glue them: `function f(){}export{…}`, `try{}catch{}export const…`).
+/// `else`/`catch`/`finally`/`while` are excluded: they continue the
+/// preceding construct (`do{}while`, `try{}catch`, `if{}else`).
+const STATEMENT_KEYWORDS: &[&[u8]] = &[
+    b"export",
+    b"import",
+    b"const",
+    b"let",
+    b"var",
+    b"function",
+    b"class",
+    b"return",
+    b"if",
+    b"for",
+    b"do",
+    b"switch",
+    b"try",
+    b"throw",
+    b"break",
+    b"continue",
+];
+
+/// Whether the next significant token at `from` begins a new statement
+/// (used after a top-level `}` with no terminator between statements).
+pub(super) fn statement_starts_at(source: &[u8], from: usize) -> bool {
+    let Some(index) = next_significant(source, from) else {
+        return false;
+    };
+    if !super::is_ident_start(source[index]) {
+        return false;
+    }
+    let mut end = index;
+    while end < source.len() && super::is_ident_continue(source[end]) {
+        end += 1;
+    }
+    STATEMENT_KEYWORDS
+        .iter()
+        .any(|kw| *kw == &source[index..end])
+}
+
 /// Index of the first byte at or after `from` that is not whitespace or comment trivia.
 fn next_significant(source: &[u8], from: usize) -> Option<usize> {
     let mut pos = from;

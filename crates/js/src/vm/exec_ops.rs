@@ -296,7 +296,25 @@ impl Vm {
                 if let Value::Obj(id) = self.regs[base + obj as usize] {
                     let i = self.regs[base + idx as usize];
                     let v = self.regs[base + val as usize];
-                    self.heap.set_index(id, i, v);
+                    // Accessor properties (module export getters) run their
+                    // setter instead of being overwritten by the write.
+                    let key = self.heap.index_key(i);
+                    match self.heap.get_prop(id, key) {
+                        Some((Value::Accessor(aid), _)) => {
+                            self.invoke_setter(aid, Value::Obj(id), v);
+                        }
+                        _ if self.style_decl_node(id).is_some()
+                            && let Some((_state, document)) = self.dom_state.clone()
+                            && let Some(nid) = self.style_decl_node(id) =>
+                        {
+                            let name = self.heap.get_str(key);
+                            let text = v.format(&self.heap);
+                            if !super::dom_style::style_dynamic_set(&document, nid, &name, &text) {
+                                self.heap.set_index(id, i, v);
+                            }
+                        }
+                        _ => self.heap.set_index(id, i, v),
+                    }
                 }
             }
             Op::Call {
