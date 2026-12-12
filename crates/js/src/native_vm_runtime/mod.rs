@@ -28,7 +28,9 @@ use crate::providers::{FrameLoader, ModuleLoader, ModuleResolver, WorkerLoader};
 use crate::vm::{DomRuntime, ListenerTarget, NativeHostState};
 
 pub use types::*;
-use types::{map_ui_event_kind, map_vm_error};
+use types::{
+    describe_vm_error, dispatch_uncaught_error, drain_ws_errors, map_ui_event_kind, map_vm_error,
+};
 
 /// Boa-free JavaScript runtime backed directly by Megi's safe-Rust VM.
 pub struct JsRuntime {
@@ -194,7 +196,7 @@ impl JsRuntime {
             Ok(out) => Ok(out),
             Err(err) => {
                 let mapped = if matches!(err, crate::vm::VmError::Thrown(_)) {
-                    JsError::Runtime(self.inner.describe_error(&err))
+                    JsError::Runtime(describe_vm_error(&self.inner.vm, &err))
                 } else {
                     map_vm_error(err)
                 };
@@ -236,7 +238,13 @@ impl JsRuntime {
     ) -> Result<bool, JsError> {
         let target = node.map_or(ListenerTarget::Window, ListenerTarget::Node);
         self.inner
-            .dispatch_event_from_host(target, event_type, bubbles)
+            .dispatch_ui_event_from_host(
+                target,
+                event_type,
+                bubbles,
+                true,
+                &crate::vm::UiEventFields::Simple,
+            )
             .map_err(|e| {
                 let mapped = map_vm_error(e);
                 self.last_event_error = Some(mapped.to_string());
@@ -256,7 +264,13 @@ impl JsRuntime {
             JsEventTarget::Node(n) => ListenerTarget::Node(n),
         };
         self.inner
-            .dispatch_event_from_host(lt, event_type, bubbles)
+            .dispatch_ui_event_from_host(
+                lt,
+                event_type,
+                bubbles,
+                true,
+                &crate::vm::UiEventFields::Simple,
+            )
             .map_err(|e| {
                 let mapped = map_vm_error(e);
                 self.last_event_error = Some(mapped.to_string());
@@ -318,7 +332,7 @@ impl JsRuntime {
                 break;
             }
         }
-        self.inner.drain_ws_errors().map_err(map_vm_error)?;
+        drain_ws_errors(&mut self.inner).map_err(map_vm_error)?;
         Ok(())
     }
 
@@ -351,11 +365,9 @@ impl JsRuntime {
             .unwrap_or_else(PoisonError::into_inner)
             .timer_callbacks_fired
             .saturating_sub(fired_before);
-        self.inner.drain_ws_errors().map_err(map_vm_error)?;
+        drain_ws_errors(&mut self.inner).map_err(map_vm_error)?;
         if let Some(message) = self.inner.vm.take_last_error_message() {
-            self.inner
-                .dispatch_uncaught_error(&message)
-                .map_err(map_vm_error)?;
+            dispatch_uncaught_error(&mut self.inner.vm, &message).map_err(map_vm_error)?;
             return Err(JsError::Runtime(message));
         }
         // Dedicated workers live in their own VMs; pump their messages too
@@ -434,13 +446,14 @@ impl JsRuntime {
 
     #[must_use]
     pub fn console_output(&self) -> &[Vec<u16>] {
-        self.inner.console_output()
+        self.inner.vm.console_output()
     }
 
     pub fn take_console(&mut self) -> Vec<ConsoleEntry> {
         const WARN_PREFIX: &[u16] = &[91, 119, 97, 114, 110, 93, 32];
         const ERROR_PREFIX: &[u16] = &[91, 101, 114, 114, 111, 114, 93, 32];
         self.inner
+            .vm
             .drain_console()
             .into_iter()
             .map(|message| {

@@ -2,13 +2,14 @@
 
 use std::collections::HashMap;
 use std::sync::Arc;
+use std::sync::PoisonError;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use megi_core::NodeId;
 
 use crate::ModuleOutcome;
 use crate::error::JsError;
-use crate::vm::{UiEventFields, VmError};
+use crate::vm::{DomRuntime, UiEventFields, Value, Vm, VmError};
 
 static EXTERNAL_CODECS: AtomicBool = AtomicBool::new(false);
 
@@ -331,4 +332,71 @@ pub(super) fn map_vm_error(err: VmError) -> JsError {
         VmError::Reference(msg) | VmError::Type(msg) => JsError::Runtime(msg),
         VmError::Thrown(value) => JsError::Runtime(format!("{value:?}")),
     }
+}
+
+/// Formats a thrown VM error as `Name: message` from the heap object
+/// (mirrors the former `DomRuntime::describe_error` method; error
+/// formatting for `JsError::Runtime` is the wrapper's concern).
+pub(super) fn describe_vm_error(vm: &Vm, error: &VmError) -> String {
+    if let VmError::Thrown(Value::Obj(id)) = error {
+        let name = vm
+            .heap
+            .find_prop_name(*id, "name")
+            .map(|value| value.format(&vm.heap))
+            .unwrap_or_else(|| "Error".to_owned());
+        let message = vm
+            .heap
+            .find_prop_name(*id, "message")
+            .map(|value| value.format(&vm.heap));
+        return match message {
+            Some(message) if !message.is_empty() => format!("{name}: {message}"),
+            _ => name,
+        };
+    }
+    error.to_string()
+}
+
+/// HTML §8.1.3.7.6: an uncaught exception reaches `window.onerror`.
+pub(super) fn dispatch_uncaught_error(vm: &mut Vm, message: &str) -> Result<(), VmError> {
+    let key = vm.heap.intern("onerror");
+    let handler = vm.heap.get_prop(vm.global_obj, key).map(|(value, _)| value);
+    if let Some(Value::Func(func)) = handler {
+        let message_value = vm.heap.intern(message);
+        vm.call_callback_with_this(
+            func,
+            Value::Obj(vm.global_obj),
+            vec![Value::Str(message_value)],
+        );
+    }
+    Ok(())
+}
+
+/// Delivers queued WebSocket open errors to their JS `onerror` handlers.
+pub(super) fn drain_ws_errors(inner: &mut DomRuntime) -> Result<(), VmError> {
+    let errors = std::mem::take(
+        &mut inner
+            .host_state()
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .ws_errors,
+    );
+    for (object, message) in errors {
+        let key = inner.vm.heap.intern("onerror");
+        let handler = inner.vm.heap.get_prop(object, key).map(|(value, _)| value);
+        if let Some(Value::Func(func)) = handler {
+            let state_key = inner.vm.heap.intern("readyState");
+            inner.vm.heap.set_prop(object, state_key, Value::Int(3));
+            let event = inner.vm.heap.alloc_object(None);
+            let message_key = inner.vm.heap.intern("message");
+            let message_value = inner.vm.heap.intern(&message);
+            inner
+                .vm
+                .heap
+                .set_prop(event, message_key, Value::Str(message_value));
+            inner
+                .vm
+                .call_callback_with_this(func, Value::Obj(object), vec![Value::Obj(event)]);
+        }
+    }
+    Ok(())
 }

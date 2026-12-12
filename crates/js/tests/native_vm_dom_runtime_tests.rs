@@ -55,7 +55,11 @@ fn dom_runtime_reads_and_mutates_real_properties() {
         .expect("dom runtime eval");
     assert_eq!(out, "Old:H1:a:Hello|https://example.test/|Updated!");
 
-    let mutated = rt.into_document();
+    let mutated = rt
+        .document()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .clone();
     let el = mutated.get_element_by_id("hero").expect("renamed id");
     assert_eq!(mutated.text_content(el), "Updated!");
     assert_eq!(

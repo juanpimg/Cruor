@@ -13,7 +13,7 @@ use super::load_sprite::is_empty_sprite;
 use super::sources::collect_responsive_image_sources_for_viewport;
 use super::types::{ImageLimits, LoadedImages};
 
-/// Like [`load_images`] but enforces CSP (`img-src`, #1526) and resolves responsive images
+/// Like [`super::api::load_images`] but enforces CSP (`img-src`, #1526) and resolves responsive images
 /// (`<picture>` / `srcset` / `sizes`) using `media` and `limits.device_pixel_ratio` (#1543).
 ///
 /// `layout` is a provisional box tree used to spend the `max_images` budget on the images
