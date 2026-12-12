@@ -7,7 +7,7 @@
 //! deterministic, locale-independent fallback the prelude already uses for other
 //! missing platform pieces.
 
-#![cfg(all(feature = "js", feature = "boa-tests"))]
+#![cfg(feature = "js")]
 
 use megi_js::runtime::JsRuntime;
 

@@ -1,6 +1,6 @@
 //! #1538: FormData, multipart/form-data, HTML5 constraint validation, and HTMLFormElement APIs.
 
-#![cfg(all(feature = "js", feature = "boa-tests"))]
+#![cfg(feature = "js")]
 
 use std::sync::{Arc, Mutex};
 
@@ -288,8 +288,7 @@ fn report_validity_novalidate_form_properties_and_reset() {
             "form_lifecycle.js",
         )
         .expect("lifecycle");
-    assert_eq!(
-        out,
-        "true|true|true|true|true|sub,none|invalid,submit,submit,reset"
-    );
+    // requestSubmit returns undefined per spec (join renders it empty);
+    // success is observable via the submit events/submitter log.
+    assert_eq!(out, "true|true|||true|sub,none|invalid,submit,submit,reset");
 }

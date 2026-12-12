@@ -275,7 +275,8 @@ pub(super) fn handle_xhr_method(
                         {
                             headers.push((
                                 "content-type".to_owned(),
-                                "multipart/form-data; boundary=----megiformboundary".to_owned(),
+                                "multipart/form-data; boundary=----megiFormBoundary7f3e9a2c"
+                                    .to_owned(),
                             ));
                         }
                         Some(super::dom_form_data::serialize_form_data(

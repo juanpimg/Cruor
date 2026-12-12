@@ -298,7 +298,7 @@
   // on pages that do not use it. The native AbortController/FormData values
   // stashed by the host as __megi_native_* are restored after the body runs,
   // matching the eager install's post-eval snapshot restore.
-  var __megiLateNames = ["Headers", "AbortSignal", "ReadableStream", "Response", "__megi_test_pattern", "Request", "fetch"];
+  var __megiLateNames = ["Headers", "AbortSignal", "ReadableStream", "Response", "__megi_test_pattern", "Request", "fetch", "Intl"];
   var __megiLateInstalled = false;
   function __megiInstallLateGap() {
     if (__megiLateInstalled) { return; }

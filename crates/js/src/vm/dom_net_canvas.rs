@@ -155,9 +155,9 @@ pub(super) fn handle_net_canvas_api(
             let _ = (specifier, base_url);
             Value::Obj(promise)
         }
-        626 => super::dom_form_data::create_form_data(args, doc, &mut vm.heap),
-        627..=632 => {
-            super::dom_form_data::handle_form_data_method(id, this_val, args, &mut vm.heap)
+        626 => super::dom_form_data::create_form_data(args, doc, vm),
+        627..=632 | 1091..=1095 => {
+            super::dom_form_data::handle_form_data_method(id, this_val, args, vm)
         }
         _ => Value::Undefined,
     }

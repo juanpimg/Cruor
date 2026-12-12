@@ -163,6 +163,16 @@ wikipedia 19,5 → **16,9 ms**, PNG md5 idénticos (`72b2f01a…` / `3951a411…
 suite `megi-js` completa verde y probe de media/MSE (instanceof, métodos,
 `MediaSource.isTypeSupported`) con 0 errores.
 
+Fidelidad tras el lazy (corregido en paralelo, `49d6c595`): los instaladores
+solo corrían al tocar los globals media, así que un `<video>` obtenido por
+query/createElement no exponía `play`/`duration`. El host instala ahora: en
+`DomRuntime::new` si el documento parseado ya tiene media, en `createElement`
+para media creado dinámicamente, y como callback tras toda llamada que entrega
+un wrapper media a script (`ensure_media_for_result`; nunca vía `vm.eval`,
+que limpia frames/registers y corrompía el script en curso). Verificado en
+vivo: `play`/`canPlayType` funciones, `duration` NaN, `src`/`currentSrc`
+reflejados sin tocar ningún global media antes.
+
 ## Conclusión
 
 El hueco más grande es el rendimiento de JS en páginas reales, y la palanca

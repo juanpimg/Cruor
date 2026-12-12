@@ -263,6 +263,27 @@ pub(super) fn array_builtin(id: u16, this_val: Value, args: &[Value], heap: &mut
 /// Dispatches callback-taking array methods (ids 48–51). These need a `Vm`
 /// reference because they call user functions synchronously via
 /// [`crate::vm::Vm::call_callback`].
+/// Invokes a JS or native callback with explicit `this` (ECMA-262 array
+/// methods accept any callable, e.g. `[true].every(Boolean)`).
+fn call_any(
+    vm: &mut super::exec::Vm,
+    callee: Value,
+    this_val: Value,
+    call_args: Vec<Value>,
+) -> Value {
+    match callee {
+        Value::Func(func) => vm.call_callback_with_this(func, this_val, call_args),
+        Value::NativeFunc(id) => {
+            let begin = vm.regs.len();
+            vm.regs.extend_from_slice(&call_args);
+            let result = vm.call_native(id, this_val, begin, call_args.len());
+            vm.regs.truncate(begin);
+            result
+        }
+        _ => Value::Undefined,
+    }
+}
+
 pub(super) fn array_callback_builtin(
     id: u16,
     this_val: Value,
@@ -273,9 +294,10 @@ pub(super) fn array_callback_builtin(
         return Value::Undefined;
     };
     let elements: Vec<Value> = vm.heap.array_elements(array_id).unwrap_or(&[]).to_vec();
-    let Some(&Value::Func(func)) = args.first() else {
+    let callee = args.first().copied().unwrap_or(Value::Undefined);
+    if !matches!(callee, Value::Func(_) | Value::NativeFunc(_)) {
         return Value::Undefined;
-    };
+    }
     // ECMA-262 §22.1.3: map/filter/forEach bind the callback's `this` to
     // the optional thisArg (second argument); absent, it stays undefined.
     let callback_this = args.get(1).copied().unwrap_or(Value::Undefined);
@@ -283,8 +305,9 @@ pub(super) fn array_callback_builtin(
         48 => {
             let mut out = Vec::with_capacity(elements.len());
             for (index, value) in elements.into_iter().enumerate() {
-                out.push(vm.call_callback_with_this(
-                    func,
+                out.push(call_any(
+                    vm,
+                    callee,
                     callback_this,
                     vec![value, Value::Int(index as i32), this_val],
                 ));
@@ -294,8 +317,9 @@ pub(super) fn array_callback_builtin(
         49 => {
             let mut out = Vec::new();
             for (index, value) in elements.into_iter().enumerate() {
-                let keep = vm.call_callback_with_this(
-                    func,
+                let keep = call_any(
+                    vm,
+                    callee,
                     callback_this,
                     vec![value, Value::Int(index as i32), this_val],
                 );
@@ -307,8 +331,9 @@ pub(super) fn array_callback_builtin(
         }
         50 => {
             for (index, value) in elements.into_iter().enumerate() {
-                vm.call_callback_with_this(
-                    func,
+                call_any(
+                    vm,
+                    callee,
                     callback_this,
                     vec![value, Value::Int(index as i32), this_val],
                 );
@@ -327,7 +352,12 @@ pub(super) fn array_callback_builtin(
                 }
             };
             for (index, value) in iter {
-                acc = vm.call_callback(func, vec![acc, value, Value::Int(index as i32), this_val]);
+                acc = call_any(
+                    vm,
+                    callee,
+                    Value::Undefined,
+                    vec![acc, value, Value::Int(index as i32), this_val],
+                );
             }
             acc
         }
@@ -343,21 +373,41 @@ pub(super) fn array_callback_builtin(
                 }
             };
             for (index, value) in iter {
-                acc = vm.call_callback(func, vec![acc, value, Value::Int(index as i32), this_val]);
+                acc = call_any(
+                    vm,
+                    callee,
+                    Value::Undefined,
+                    vec![acc, value, Value::Int(index as i32), this_val],
+                );
             }
             acc
         }
         77 => Value::Bool(elements.iter().enumerate().all(|(index, &value)| {
-            vm.call_callback(func, vec![value, Value::Int(index as i32), this_val])
-                .to_bool(&vm.heap)
+            call_any(
+                vm,
+                callee,
+                callback_this,
+                vec![value, Value::Int(index as i32), this_val],
+            )
+            .to_bool(&vm.heap)
         })),
         78 => Value::Bool(elements.iter().enumerate().any(|(index, &value)| {
-            vm.call_callback(func, vec![value, Value::Int(index as i32), this_val])
-                .to_bool(&vm.heap)
+            call_any(
+                vm,
+                callee,
+                callback_this,
+                vec![value, Value::Int(index as i32), this_val],
+            )
+            .to_bool(&vm.heap)
         })),
         79 => {
             for (index, &value) in elements.iter().enumerate() {
-                let keep = vm.call_callback(func, vec![value, Value::Int(index as i32), this_val]);
+                let keep = call_any(
+                    vm,
+                    callee,
+                    callback_this,
+                    vec![value, Value::Int(index as i32), this_val],
+                );
                 if keep.to_bool(&vm.heap) {
                     return value;
                 }
@@ -366,7 +416,12 @@ pub(super) fn array_callback_builtin(
         }
         80 => {
             for (index, &value) in elements.iter().enumerate() {
-                let keep = vm.call_callback(func, vec![value, Value::Int(index as i32), this_val]);
+                let keep = call_any(
+                    vm,
+                    callee,
+                    callback_this,
+                    vec![value, Value::Int(index as i32), this_val],
+                );
                 if keep.to_bool(&vm.heap) {
                     return Value::Int(index as i32);
                 }

@@ -243,7 +243,7 @@ pub(super) fn install_tag_accessors(heap: &mut Heap, tag_proto: ObjId, tag: &str
             install_accessor(heap, tag_proto, "naturalWidth", Some(1073), None);
             install_accessor(heap, tag_proto, "naturalHeight", Some(1074), None);
         }
-        "input" => {
+        "input" | "select" | "textarea" => {
             install_accessor(heap, tag_proto, "validity", Some(1077), None);
             for (name, id) in [("checkValidity", 1078_u16), ("setCustomValidity", 1079)] {
                 let key = heap.intern(name);
@@ -253,6 +253,15 @@ pub(super) fn install_tag_accessors(heap: &mut Heap, tag_proto: ObjId, tag: &str
         "form" => {
             let key = heap.intern("requestSubmit");
             heap.set_prop(tag_proto, key, Value::NativeFunc(1080));
+            install_accessor(heap, tag_proto, "action", Some(1096), None);
+            install_accessor(heap, tag_proto, "method", Some(1097), None);
+            install_accessor(heap, tag_proto, "enctype", Some(1098), None);
+            install_accessor(heap, tag_proto, "noValidate", Some(1099), Some(1100));
+            install_accessor(heap, tag_proto, "elements", Some(1101), None);
+            for (name, id) in [("reportValidity", 1102_u16), ("reset", 1103)] {
+                let key = heap.intern(name);
+                heap.set_prop(tag_proto, key, Value::NativeFunc(id));
+            }
         }
         _ => {}
     }

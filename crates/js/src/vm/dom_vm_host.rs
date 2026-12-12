@@ -180,7 +180,7 @@ impl VmHost for WebDomHost {
             | 645
             | 663..=669
             | 1081
-            | 1088..=1090) => super::dom_net_canvas::handle_net_canvas_api(
+            | 1088..=1095) => super::dom_net_canvas::handle_net_canvas_api(
                 id,
                 this_val,
                 args,
@@ -209,7 +209,7 @@ impl VmHost for WebDomHost {
                 }
                 Value::Undefined
             }
-            1077..=1080 => super::dom_validity::handle_validity(
+            1077..=1080 | 1096..=1103 => super::dom_validity::handle_validity(
                 id,
                 this_val,
                 args,

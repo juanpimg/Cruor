@@ -1,6 +1,6 @@
 //! #1523: Intl.NumberFormat and Intl.DateTimeFormat subsets — locale-aware grouping, fraction digits and date order.
 
-#![cfg(all(feature = "js", feature = "boa-tests"))]
+#![cfg(feature = "js")]
 
 use megi_js::runtime::JsRuntime;
 
