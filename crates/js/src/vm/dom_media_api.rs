@@ -188,6 +188,70 @@ fn apply_command(
 /// Extracts raw bytes from a BufferSource-shaped VM value (typed-array or
 /// ArrayBuffer bytes, or a plain array of numbers).
 /// Handles native ids `680..=695` (`__megi_media_*` / `__megi_mse_*` hooks).
+/// Installs the lazy media/MSE prelude on first host-side media touch
+/// (parsed or dynamically created <video>/<audio> reaching script).
+/// The JS installer guards re-entry itself; the host flag avoids
+/// re-parsing the trigger snippet on every touch.
+pub(super) fn ensure_media_installed(vm: &mut Vm, state: &Arc<Mutex<NativeHostState>>) {
+    {
+        let st = state.lock().unwrap_or_else(PoisonError::into_inner);
+        if st.media_installed {
+            return;
+        }
+    }
+    // Invoke the installer as a callback frame, never via `vm.eval`:
+    // eval clears frames/registers and would corrupt the script whose
+    // host call triggered the install.
+    let Some(Value::Func(func)) = prop_by_name(vm.global_obj, "__megiInstallMedia", &vm.heap)
+    else {
+        return;
+    };
+    vm.call_callback_with_this(func, Value::Obj(vm.global_obj), Vec::new());
+    let _ = vm.last_error.take();
+    let mut st = state.lock().unwrap_or_else(PoisonError::into_inner);
+    st.media_installed = true;
+}
+
+/// Installs the lazy media prelude when a host call hands script a
+/// <video>/<audio> wrapper (getElementById/querySelector on parsed or
+/// swapped-in documents), before properties are read through it.
+pub(super) fn ensure_media_for_result(
+    vm: &mut Vm,
+    doc: &Arc<Mutex<Document>>,
+    state: &Arc<Mutex<NativeHostState>>,
+    result: Value,
+) {
+    let media_installed = state
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .media_installed;
+    if media_installed {
+        return;
+    }
+    let candidates: Vec<Value> = match result {
+        Value::Obj(obj) => match vm.heap.array_elements(obj) {
+            Some(elements) if elements.len() < 4096 => elements.to_vec(),
+            _ => vec![result],
+        },
+        _ => Vec::new(),
+    };
+    let touches_media = candidates.iter().any(|&candidate| {
+        node_from(candidate, &vm.heap).is_some_and(|nid| {
+            let guard = doc.lock().unwrap_or_else(PoisonError::into_inner);
+            guard
+                .try_node(nid)
+                .and_then(|n| n.as_element())
+                .is_some_and(|el| {
+                    el.namespace == megi_core::Namespace::Html
+                        && matches!(el.local_name.as_str(), "video" | "audio")
+                })
+        })
+    });
+    if touches_media {
+        ensure_media_installed(vm, state);
+    }
+}
+
 pub(super) fn handle_media_api(
     id: u16,
     this_val: Value,

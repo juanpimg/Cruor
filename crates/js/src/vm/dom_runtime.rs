@@ -1,9 +1,6 @@
-//! Boa-free Web-standard DOM runtime built on [`super::Vm`] and [`megi_core::Document`].
-//!
-//! Unlike the legacy callback-style `DomHost` in `host.rs`, `DomRuntime` installs real
-//! ECMAScript property accessors (`textContent`, `innerHTML`, `outerHTML`, `id`,
-//! `className`, `tagName`, `children`, `parentNode`, `firstChild`, `nextSibling`,
-//! `document.body`, `document.head`, `document.title`) backed by `Value::Accessor`.
+//! Boa-free Web-standard DOM runtime on [`super::Vm`] + [`megi_core::Document`]:
+//! real ECMAScript accessors (`textContent`, `innerHTML`, `id`, ...) backed by
+//! `Value::Accessor`, unlike the legacy callback-style `DomHost` in `host.rs`.
 
 use std::sync::{Arc, Mutex, PoisonError};
 
@@ -120,11 +117,9 @@ impl DomRuntime {
         // into every VM realm (guarded per file so one bad section cannot
         // starve the defines that follow it).
         {
-            // Snapshot native globals: the prelude's define() calls replace
-            // some interface constructors (Node, FocusEvent, ...) with JS
-            // stubs that would break instanceof/prototype behaviour the
-            // native dispatch relies on. New globals from the prelude
-            // (URL, ReadableStream, Response, ...) are kept.
+            // Snapshot native globals: prelude define() calls replace some
+            // constructors (Node, FocusEvent, ...) with JS stubs that would
+            // break instanceof behaviour; new prelude globals are kept.
             let native_globals: Vec<(String, Value)> = {
                 let mut saved = Vec::new();
                 if let Some(global) = vm.heap.object(vm.global_obj) {
@@ -184,53 +179,43 @@ impl DomRuntime {
         // restore skip above): it normalizes Request/headers/bodies and
         // aborts, then delegates transport to the native bridge (664),
         // which validates headers and runs the provider synchronously.
-        // The prelude base64 helpers throw via a DOMException global the VM
-        // does not install; the native Latin-1 atob/btoa are correct here.
+        // Native Latin-1 atob/btoa win over the prelude helpers.
         for (name, mid) in [("atob", 350_u16), ("btoa", 351)] {
             let key = vm.heap.intern(name);
             vm.heap.set_prop(vm.global_obj, key, Value::NativeFunc(mid));
         }
-        // Minimal DOMException for the media/MSE preludes' error paths
-        // (the VM installs no native DOMException global).
+        // Minimal DOMException for media/MSE prelude error paths.
         let _ = vm.eval(
             "try { if (typeof DOMException === 'undefined') { \
              globalThis.DOMException = function (message, name) { \
                this.message = message ? String(message) : ''; \
                this.name = name ? String(name) : 'Error'; }; } } catch (e) {}",
         );
-        // Media element + MSE surfaces (media_prelude defines the element
-        // prototypes over the __megi_media_* hooks; mse_prelude patches
-        // duration/readyState/play for MediaSource-attached elements).
-        for prelude in [MEDIA_PRELUDE, MSE_PRELUDE] {
-            let wrapped = format!("try {{\n{prelude}\n}} catch (e) {{}}");
-            let _ = vm.eval(&wrapped);
-        }
-        // Wire the native <video>/<audio> tag prototypes into the prelude
-        // interface chains so wrappers satisfy instanceof checks and see
-        // HTMLMediaElement methods (wrapper -> tag proto -> HTMLVideo-
-        // Element.prototype -> HTMLMediaElement.prototype -> HTMLElement).
-        for (tag, ctor_name) in [("video", "HTMLVideoElement"), ("audio", "HTMLAudioElement")] {
-            let ctor_key = vm.heap.intern(ctor_name);
-            let ctor_proto = match vm.heap.get_prop(vm.global_obj, ctor_key) {
-                Some((Value::Func(fid), _)) => vm
-                    .heap
-                    .function(fid)
-                    .and_then(|function| function.prototype),
-                Some((Value::Obj(object), _)) => vm
-                    .heap
-                    .find_prop_name(object, "prototype")
-                    .and_then(|value| match value {
-                        Value::Obj(id) => Some(id),
-                        _ => None,
-                    }),
-                _ => None,
-            };
-            if let (Some(proto), Some(tag_proto)) = (
-                ctor_proto,
-                super::dom_interfaces::tag_prototype(&mut vm.heap, node_proto, tag),
-            ) {
-                vm.heap.set_proto(tag_proto, proto);
-            }
+        // Media element + MSE surfaces, lazy: each prelude is a function
+        // body behind `__megiInstallMedia`/`__megiInstallMse` (accessors on
+        // their globals and on the host objects they patch), so pages with
+        // no media skip their parse entirely. The installers wire the
+        // <video>/<audio> tag prototypes from JS once the media body runs.
+        let _ = vm.eval(&format!(
+            "try {{\n{MEDIA_PRELUDE}\n{MSE_PRELUDE}\n}} catch (e) {{}}"
+        ));
+        // Pages that already contain media elements need the installer up
+        // front: scripts read videoWidth/duration through the media
+        // prelude's getters without ever touching its lazy globals.
+        let has_media = {
+            let guard = doc.lock().unwrap_or_else(PoisonError::into_inner);
+            guard.descendants(guard.root()).any(|nid| {
+                guard
+                    .try_node(nid)
+                    .and_then(|n| n.as_element())
+                    .is_some_and(|el| {
+                        el.namespace == megi_core::Namespace::Html
+                            && matches!(el.local_name.as_str(), "video" | "audio")
+                    })
+            })
+        };
+        if has_media {
+            super::dom_media_api::ensure_media_installed(&mut vm, &host_state);
         }
         // Prelude installation parses above must not pollute the embedder-
         // visible script-cache accounting (parses/hits/len start at the
@@ -263,22 +248,29 @@ impl DomRuntime {
         if super::dom_fetch::drain_pending_fetches(&mut self.vm, &self.host_state) > 0 {
             self.vm.run_microtasks();
         }
+        if super::dom_xhr_lifecycle::drain_pending_xhrs(&mut self.vm, &self.doc, &self.host_state)
+            > 0
+        {
+            self.vm.run_microtasks();
+        }
         // Playing media clocks advance to the virtual now here.
         if super::dom_media_api::advance_and_queue(&mut self.vm, &self.doc, &self.host_state) > 0 {
             self.vm.run_microtasks();
         }
     }
 
-    /// Runs queued microtasks without advancing macrotask timers.
-    ///
-    /// MutationObserver delivery is part of the microtask checkpoint
-    /// (DOM §4.4.1): poll registrations after draining, queue their
-    /// callbacks, and repeat until a full round produces no records
-    /// (bounded so a self-triggering callback cannot spin forever).
+    /// Runs queued microtasks without advancing macrotask timers;
+    /// MutationObserver delivery rides the same checkpoint (DOM §4.4.1),
+    /// repeating until a full round produces no records (bounded).
     pub fn run_microtasks(&mut self) {
         for _ in 0..100 {
             self.vm.run_microtasks();
             let fetched = super::dom_fetch::drain_pending_fetches(&mut self.vm, &self.host_state);
+            let _ = super::dom_xhr_lifecycle::drain_pending_xhrs(
+                &mut self.vm,
+                &self.doc,
+                &self.host_state,
+            );
             let observed =
                 super::dom_observers::poll_and_queue(&mut self.vm, &self.doc, &self.host_state);
             let reacted =

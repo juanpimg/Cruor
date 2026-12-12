@@ -139,22 +139,35 @@ pub(super) fn call_dom(
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner)
                 .max_dom_nodes;
-            let mut doc = lock();
-            if cap.is_some_and(|limit| doc.len() >= limit) {
-                return Value::Null;
-            }
-            let nid = if id == 310 {
-                let text = args.first().map_or_else(String::new, |v| v.format(heap));
-                doc.create_element(Namespace::Html, &text, Vec::new())
-            } else {
-                let units: Vec<u16> = match args.first() {
-                    Some(Value::Str(sid)) => heap.get_units(*sid).to_vec(),
-                    Some(other) => other.format_units(heap),
-                    None => Vec::new(),
+            let tag_is_media = id == 310
+                && args.first().is_some_and(|v| {
+                    let tag = v.format(heap);
+                    tag.eq_ignore_ascii_case("video") || tag.eq_ignore_ascii_case("audio")
+                });
+            let wrapped = {
+                let mut doc = lock();
+                if cap.is_some_and(|limit| doc.len() >= limit) {
+                    return Value::Null;
+                }
+                let nid = if id == 310 {
+                    let text = args.first().map_or_else(String::new, |v| v.format(heap));
+                    doc.create_element(Namespace::Html, &text, Vec::new())
+                } else {
+                    let units: Vec<u16> = match args.first() {
+                        Some(Value::Str(sid)) => heap.get_units(*sid).to_vec(),
+                        Some(other) => other.format_units(heap),
+                        None => Vec::new(),
+                    };
+                    doc.create_text_node_units(&units)
                 };
-                doc.create_text_node_units(&units)
+                wrap_node_in(&doc, nid, node_proto, heap)
             };
-            wrap_node_in(&doc, nid, node_proto, heap)
+            // Dynamically created media elements need the lazy media
+            // prelude installed before scripts read their properties.
+            if tag_is_media {
+                super::dom_media_api::ensure_media_installed(vm, host_state);
+            }
+            wrapped
         }
         _ => call_node(id, this_val, args, node_proto, doc_mutex, host_state, heap),
     }

@@ -117,6 +117,10 @@ fn chrome_compact_band_is_explicit_and_default_stays_byte_identical() {
     // between cad2dfc4 and current HEAD (drift predates this restamp),
     // diff confined to text AA bands (1527 px of 76800). md5
     // 8b140c6e4b08d9422ab3fa99342ac464 -> 4b595def658255d429371ab9b76fd673.
+    // Restamped again after the parallel perf rounds (present at
+    // 4fa802ee without other local changes): PNG bytes drifted but the
+    // decoded image is pixel-identical (0 of 76800 px differ, PIL-verified).
+    // md5 4b595def658255d429371ab9b76fd673 -> e2bc932f78cfff87b220d32b3a8d453e.
     assert_eq!(compact.png, expected, "compact golden is byte-identical");
 }
 
