@@ -194,6 +194,7 @@ impl VmHost for WebDomHost {
                     .unwrap_or_else(PoisonError::into_inner)
                     .allow_eval,
             ),
+            id @ (1130..=1140) => super::wasm_api::handle_wasm_api(id, this_val, args, vm),
             1076 => super::dom_event_ctor::init_event(vm, this_val, args),
             1082 => super::dom_abort::handle_abort_api(id, this_val, args, &self.host_state, vm),
             1075 => {

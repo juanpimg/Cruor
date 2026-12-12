@@ -246,7 +246,11 @@ fn exec_body(
                 let delta = pop(&mut stack)?.as_i32_pub() as u32 as usize;
                 let memory = instance.memories.first_mut().ok_or("no memory")?;
                 let old_pages = memory.len() / 65_536;
-                if memory.len().checked_add(delta * 65_536).is_none() {
+                let over_max = instance
+                    .module
+                    .mem_max
+                    .is_some_and(|max| old_pages + delta > max as usize);
+                if over_max || memory.len().checked_add(delta * 65_536).is_none() {
                     stack.push(WasmValue::I32(-1));
                 } else {
                     memory.resize(memory.len() + delta * 65_536, 0);

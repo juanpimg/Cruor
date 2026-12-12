@@ -169,6 +169,7 @@ pub(super) struct Module {
     pub imports: Vec<ImportDesc>,
     pub func_types: Vec<u32>,
     pub mem_min: u32,
+    pub mem_max: Option<u32>,
     pub imported_memories: u32,
     pub globals: Vec<GlobalInit>,
     pub imported_globals: Vec<(ValType, bool)>,

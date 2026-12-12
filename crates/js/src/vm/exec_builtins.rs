@@ -3,6 +3,7 @@
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use super::exec::Vm;
+use super::heap::Heap;
 use super::exec_array::{array_builtin, array_callback_builtin};
 use super::exec_collections::{error_builtin, map_builtin, set_builtin};
 use super::exec_json::json_builtin;
@@ -179,6 +180,7 @@ impl Vm {
         let instantiate_key = self.heap.intern("instantiate");
         self.heap
             .set_prop(wasm_obj, instantiate_key, Value::NativeFunc(670));
+        super::wasm_api::install_namespace(self, wasm_obj);
         let wasm_key = self.heap.intern("WebAssembly");
         self.heap
             .set_prop(self.global_obj, wasm_key, Value::Obj(wasm_obj));
@@ -665,6 +667,14 @@ impl Vm {
                 _ => String::new(),
             };
             return Value::Str(self.heap.intern(&format!("Symbol({description})")));
+        }
+        if id == 525 || id == 526 {
+            // Object.getOwnPropertyDescriptor / getOwnPropertyNames
+            // (ECMA-262 §19.1.2.4/§19.1.2.7): fast path here instead of the
+            // host fallthrough below, which routes every call through the
+            // full DOM host match (and returns Undefined today).
+            let owned = args.to_vec();
+            return object_descriptor_builtin(id, &owned, &mut self.heap);
         }
         if id == 522 {
             return object_builtin(id, this_val, args, &mut self.heap);
@@ -1378,6 +1388,10 @@ impl Vm {
                     }
                     return Value::Undefined;
                 }
+                if (1130..=1140).contains(&id) {
+                    let owned = args.to_vec();
+                    return super::wasm_api::handle_wasm_api(id, this_val, &owned, self);
+                }
                 if id >= 52 {
                     let owned = args.to_vec();
                     let mut host = self.host.take();
@@ -1480,17 +1494,6 @@ impl Vm {
     }
 }
 
-fn wasm_reject(vm: &mut Vm, name: &str, message: &str) -> Value {
-    let message_value = Value::Str(vm.heap.intern(message));
-    let error = error_builtin(90, Value::Undefined, &[message_value], &mut vm.heap);
-    if let Value::Obj(object) = error {
-        let name_key = vm.heap.intern("name");
-        let name_id = vm.heap.intern(name);
-        vm.heap.set_prop(object, name_key, Value::Str(name_id));
-    }
-    super::exec_promise::rejected(error, &mut vm.heap)
-}
-
 impl Vm {
     /// `WebAssembly.instantiate(bytes, imports?)` (JS API §1): decodes the
     /// module, resolves imports against the given object, applies data
@@ -1498,148 +1501,7 @@ impl Vm {
     /// `{ module, instance }`. Failures reject with Compile/Link/Runtime
     /// error objects by name.
     pub(super) fn wasm_instantiate(&mut self, args: &[Value]) -> Value {
-        let bytes: Vec<u8> = match args.first().copied() {
-            Some(Value::Obj(id)) => {
-                if let Some((_, _, window)) = self.heap.typed_window(id) {
-                    window.to_vec()
-                } else if let Some(elements) = self.heap.array_elements(id) {
-                    elements
-                        .iter()
-                        .map(|v| v.to_f64(&self.heap) as u8)
-                        .collect()
-                } else {
-                    return wasm_reject(
-                        self,
-                        "TypeError",
-                        "WebAssembly.instantiate(): Argument 0 must be a BufferSource",
-                    );
-                }
-            }
-            _ => {
-                return wasm_reject(
-                    self,
-                    "TypeError",
-                    "WebAssembly.instantiate(): Argument 0 must be a BufferSource",
-                );
-            }
-        };
-        let module = match super::wasm_interp::decode_module(&bytes) {
-            Ok(module) => module,
-            Err(message) => return wasm_reject(self, "CompileError", &message),
-        };
-        let imports_obj = match args.get(1).copied() {
-            Some(Value::Obj(id)) => Some(id),
-            _ => None,
-        };
-        let mut import_funcs: Vec<Value> = Vec::new();
-        let mut import_globals: Vec<super::wasm_interp::WasmValue> = Vec::new();
-        for import in &module.imports {
-            let module_key = self.heap.intern(&import.module);
-            let module_value = imports_obj
-                .and_then(|obj| self.heap.get_prop(obj, module_key))
-                .and_then(|(v, _)| match v {
-                    Value::Obj(id) => Some(id),
-                    _ => None,
-                });
-            let Some(module_obj) = module_value else {
-                return wasm_reject(
-                    self,
-                    "TypeError",
-                    &format!(
-                        "Import #0 module=\"{}\": module not provided",
-                        import.module
-                    ),
-                );
-            };
-            let name_key = self.heap.intern(&import.name);
-            let Some((value, _)) = self.heap.get_prop(module_obj, name_key) else {
-                return wasm_reject(
-                    self,
-                    "TypeError",
-                    &format!(
-                        "Import #0 module=\"{}\": \"{}\" is not present",
-                        import.module, import.name
-                    ),
-                );
-            };
-            match import.kind {
-                super::wasm_interp::ImportKind::Func(_) => import_funcs.push(value),
-                super::wasm_interp::ImportKind::Global(ty, _) => {
-                    import_globals
-                        .push(super::wasm_interp::WasmValue::from_js(value, &self.heap).coerce(ty));
-                }
-                super::wasm_interp::ImportKind::Memory | super::wasm_interp::ImportKind::Table => {
-                    return wasm_reject(
-                        self,
-                        "TypeError",
-                        "WebAssembly.instantiate(): imported memories/tables are not supported",
-                    );
-                }
-            }
-        }
-        let instance =
-            match super::wasm_interp::instantiate(module.clone(), import_funcs, import_globals) {
-                Ok(instance) => instance,
-                Err(message) => return wasm_reject(self, "CompileError", &message),
-            };
-        // Wrapper objects: { module, instance: { exports } }.
-        let wrapper = self.heap.alloc_object(None);
-        let instance_obj = self.heap.alloc_object(None);
-        let exports_obj = self.heap.alloc_object(None);
-        for (name, kind) in &module.exports {
-            let value = match kind {
-                super::wasm_interp::ExportKind::Func(idx) => {
-                    let func_obj = self.heap.alloc_object(None);
-                    let inst_key = self.heap.intern("__wasmInstance");
-                    self.heap.set_prop(func_obj, inst_key, Value::Obj(wrapper));
-                    let idx_key = self.heap.intern("__wasmFuncIndex");
-                    self.heap
-                        .set_prop(func_obj, idx_key, Value::Int(*idx as i32));
-                    Value::Obj(func_obj)
-                }
-                super::wasm_interp::ExportKind::Global(idx) => instance
-                    .globals
-                    .get(*idx as usize)
-                    .map_or(Value::Undefined, |v| v.to_js()),
-                super::wasm_interp::ExportKind::Memory(index)
-                | super::wasm_interp::ExportKind::Table(index) => {
-                    let _ = index;
-                    Value::Obj(self.heap.alloc_object(None))
-                }
-            };
-            let key = self.heap.intern(name);
-            self.heap.set_prop(exports_obj, key, value);
-        }
-        let exports_key = self.heap.intern("exports");
-        self.heap
-            .set_prop(instance_obj, exports_key, Value::Obj(exports_obj));
-        let module_obj = self.heap.alloc_object(None);
-        let instance_key = self.heap.intern("instance");
-        self.heap
-            .set_prop(wrapper, instance_key, Value::Obj(instance_obj));
-        let module_key = self.heap.intern("module");
-        self.heap
-            .set_prop(wrapper, module_key, Value::Obj(module_obj));
-
-        let Some((state, _doc)) = self.dom_state.clone() else {
-            return wasm_reject(self, "TypeError", "no DOM host for wasm instance storage");
-        };
-        state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .wasm_instances
-            .insert(wrapper, instance);
-
-        if let Some(start_idx) = module.start {
-            match self.call_wasm_exported(wrapper, start_idx, Vec::new()) {
-                Ok(_) => {}
-                Err(error) => {
-                    let message = error.to_string();
-                    return wasm_reject(self, "RuntimeError", &message);
-                }
-            }
-        }
-        super::exec_promise::fulfilled(Value::Obj(wrapper), self)
+        super::wasm_api::instantiate_promise(self, args)
     }
 
     /// Calls an exported wasm function by (instance wrapper, function index).
@@ -1662,8 +1524,10 @@ impl Vm {
                 .remove(&instance_id)
                 .ok_or_else(|| super::token::VmError::Type("unknown wasm instance".to_owned()))?
         };
+        super::wasm_memory::sync_memory_in(self, instance_id, &mut instance);
         let result = super::wasm_exec::call_wasm(self, &mut instance, func_idx, args);
         let last_error = self.last_error.take();
+        super::wasm_memory::sync_memory_out(self, instance_id, &instance);
         state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -1689,4 +1553,58 @@ impl Vm {
             }
         }
     }
+}
+
+
+/// `Object.getOwnPropertyDescriptor(obj, key)` (525, §19.1.2.4) and
+/// `Object.getOwnPropertyNames(obj)` (526, §19.1.2.7) over own properties.
+fn object_descriptor_builtin(id: u16, args: &[Value], heap: &mut Heap) -> Value {
+    let Some(Value::Obj(target)) = args.first().copied() else {
+        return Value::Undefined;
+    };
+    if id == 526 {
+        let names = super::exec_object::own_properties(target, heap)
+            .into_iter()
+            .map(|(k, _)| Value::Str(heap.intern(&heap.get_str(k))))
+            .collect::<Vec<_>>();
+        return Value::Obj(heap.alloc_array(names));
+    }
+    let Some(key_val) = args.get(1).copied() else {
+        return Value::Undefined;
+    };
+    let key = heap.index_key(key_val);
+    let Some((value, _)) = heap.get_prop(target, key) else {
+        return Value::Undefined;
+    };
+    // Own-property check (inherited hits must not produce a descriptor).
+    let is_own = heap
+        .object(target)
+        .is_some_and(|obj| heap.shape(obj.shape).props.contains_key(&key));
+    if !is_own {
+        return Value::Undefined;
+    }
+    let desc = heap.alloc_object(None);
+    match value {
+        Value::Accessor(aid) => {
+            let acc = heap.accessor(aid).unwrap_or(super::value::Accessor { get: None, set: None });
+            for (name, v) in [
+                ("get", acc.get.unwrap_or(Value::Undefined)),
+                ("set", acc.set.unwrap_or(Value::Undefined)),
+            ] {
+                let k = heap.intern(name);
+                heap.set_prop(desc, k, v);
+            }
+        }
+        _ => {
+            let vk = heap.intern("value");
+            heap.set_prop(desc, vk, value);
+            let wk = heap.intern("writable");
+            heap.set_prop(desc, wk, Value::Bool(true));
+        }
+    }
+    let ek = heap.intern("enumerable");
+    heap.set_prop(desc, ek, Value::Bool(heap.is_enumerable(target, key)));
+    let ck = heap.intern("configurable");
+    heap.set_prop(desc, ck, Value::Bool(true));
+    Value::Obj(desc)
 }
