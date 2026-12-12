@@ -503,7 +503,7 @@ pub(super) fn install_interface(
     let func_id = heap.alloc_function(JsFunction {
         name: Some(name_id),
         params,
-        body: FuncBody::Compiled(body),
+        body: FuncBody::Compiled(body, None),
         captured_env: None,
         prototype: Some(proto),
         bound_this: None,

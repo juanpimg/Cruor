@@ -254,7 +254,7 @@ impl Vm {
         let func_id = self.heap.alloc_function(super::heap::JsFunction {
             name: None,
             params: Vec::new(),
-            body: FuncBody::Compiled(chunk_id),
+            body: FuncBody::Compiled(chunk_id, None),
             captured_env: None,
             prototype: None,
             bound_this: None,
@@ -350,20 +350,39 @@ impl Vm {
 
     pub(super) fn ensure_compiled(&mut self, func_id: FuncId) -> Result<ChunkId, VmError> {
         let (source_id, span, params) = match &self.heap.function(func_id).expect("func").body {
-            FuncBody::Compiled(id) => return Ok(*id),
+            FuncBody::Compiled(id, _) => return Ok(*id),
             FuncBody::Lazy { source_id, span } => (
                 *source_id,
                 *span,
                 self.heap.function(func_id).expect("func").params.clone(),
             ),
         };
+        // Reuse: a sibling clone of this same lazy body may already be
+        // compiled (prelude IIFEs run once as top-level chunks and again
+        // as lazy closures through their accessors). Params must match.
+        if let Some(existing) = self.heap.functions.iter().find_map(|other| {
+            if other.params == params
+                && let FuncBody::Compiled(id, Some((os, ospan))) = other.body
+                && os == source_id
+                && ospan.start == span.start
+                && ospan.end == span.end
+            {
+                return Some(id);
+            }
+            None
+        }) {
+            self.heap.function_mut(func_id).expect("func").body =
+                FuncBody::Compiled(existing, Some((source_id, span)));
+            return Ok(existing);
+        }
         let stmts = parse_function_body(self.heap.get_source(source_id), span, true)?;
         // Async bodies are parsed eagerly, so a lazy body is never async.
         let (chunk_id, summary) =
             compile_function(&mut self.heap, source_id, &params, &stmts, false)?;
         self.stats.lazy_functions_compiled += 1;
         self.stats.lazy_functions_skipped += summary.lazy_skipped;
-        self.heap.function_mut(func_id).expect("func").body = FuncBody::Compiled(chunk_id);
+        self.heap.function_mut(func_id).expect("func").body =
+            FuncBody::Compiled(chunk_id, Some((source_id, span)));
         // Closures cloned from this template (MakeClosure copies the Lazy
         // body) would otherwise each re-parse/re-compile the same body on
         // first call. Point every still-lazy clone of the same span at the
@@ -380,7 +399,7 @@ impl Vm {
                 && other_span.start == span.start
                 && other_span.end == span.end
             {
-                other.body = FuncBody::Compiled(chunk_id);
+                other.body = FuncBody::Compiled(chunk_id, Some((source_id, span)));
             }
         }
         Ok(chunk_id)

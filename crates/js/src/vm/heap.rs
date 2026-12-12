@@ -34,8 +34,15 @@ pub struct JsObject {
 /// Function body before or after lazy bytecode compilation.
 #[derive(Clone, Debug)]
 pub enum FuncBody {
-    Lazy { source_id: u32, span: Span },
-    Compiled(ChunkId),
+    Lazy {
+        source_id: u32,
+        span: Span,
+    },
+    /// Compiled chunk, plus the origin span when it came from a lazy body
+    /// (so `ensure_compiled` can reuse it for sibling clones of the same
+    /// body instead of re-parsing/re-compiling). `None` for bodies compiled
+    /// eagerly at parse time, which have no span to key on.
+    Compiled(ChunkId, Option<(u32, Span)>),
 }
 
 /// JavaScript function closure/metadata descriptor.
