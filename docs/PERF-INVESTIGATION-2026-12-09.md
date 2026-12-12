@@ -207,6 +207,28 @@ compilado entre realms sigue sin hacerse: parse+compile son ~2,7 ms del
 eval (~20 ms de ejecución), y los ids de string/shape son por-heap, así
 que exigiría remapeo completo para un ahorro menor.
 
+### Reuso del chunk compilado entre realms: descartado por ahora
+
+Medido en release (eval único vs doble eval en el mismo realm): la
+compilación (parse+compile) ronda ~12 ms de los ~28 ms del eval frío del
+prelude; el resto es ejecución. Compartir el `Chunk` compilado entre
+realms exigiría remapear `StrId` (intern por heap), `FuncId`, `ChunkId`
+(enlazados en cuerpos lazy todavia sin compilar) y reinstanciar cada
+`JsFunction` referenciada por `MakeClosure`: el remapeo completo cuesta
+del orden del ahorro (~2 ms netos optimistas) y arriesga corrección en
+cada `DomRuntime::new`. Se descarta hasta que el coste dominante baje por
+otra vía (p. ej. stubs nativos en Rust en vez de JS).
+
+El split perezoso acotado de stubs (accessors solo para defines sin
+referencias cruzadas) se intentó tras arreglar el aborto del IIFE y
+regresionó igual (setup 94-122 ms frente a ~41 ms limpio): instalar por
+accessor los 100+ nombres fuerza la instalación completa al primer toque
+de cualquier bundle real, y el coste de `defineProperty` por nombre x100
+en cada realm supera el ahorro. Siguiente palanca honesta: migrar
+constructores stub concretos a Rust (como ya se hizo con el puente
+Element) o aceptar el setup actual y atacar scripting real (bundles),
+que es donde el informe live muestra el grueso.
+
 ## Conclusión
 
 El hueco más grande es el rendimiento de JS en páginas reales, y la palanca
