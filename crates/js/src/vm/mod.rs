@@ -93,6 +93,7 @@ mod fused;
 pub mod heap;
 mod heap_alloc;
 pub mod host;
+mod intl_format;
 pub mod lexer;
 mod lexer_helpers;
 mod lexer_numbers;

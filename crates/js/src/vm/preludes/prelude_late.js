@@ -632,7 +632,15 @@
       var integer = parts[0];
       var frac = parts[1] || '';
       while (frac.length > this._minFrac && frac.charAt(frac.length - 1) === '0') { frac = frac.slice(0, -1); }
-      if (this._grouping) { integer = integer.replace(/\B(?=(\d{3})+(?!\d))/g, this._group); }
+      if (this._grouping) {
+        // Manual grouping (String.replace with a RegExp is not implemented).
+        var grouped = '';
+        for (var gi = integer.length; gi > 0; gi -= 3) {
+          var chunk = integer.slice(Math.max(0, gi - 3), gi);
+          grouped = grouped === '' ? chunk : chunk + this._group + grouped;
+        }
+        integer = grouped;
+      }
       return (negative ? '-' : '') + integer + (frac ? this._decimal + frac : '');
     };
     var intl = (typeof Intl === 'object' && Intl) ? Intl : {};
@@ -664,7 +672,7 @@
       return { locale: this._locale, date: this._date, time: this._time };
     };
     DateTimeFormat.prototype.format = function (date) {
-      var d = new Date(Number(date));
+      var d = new Date(date && typeof date.getTime === 'function' ? date.getTime() : Number(date));
       if (isNaN(d.getTime())) { return 'Invalid Date'; }
       var parts = {
         y: String(d.getFullYear()),
@@ -683,6 +691,93 @@
     };
     intl.DateTimeFormat = DateTimeFormat;
     define('Intl', intl);
+    // Intl.Segmenter (ECMA-402 section 18), defined with the lazy Intl install.
+// Intl.Segmenter (ECMA-402 §18). Boa 0.22 ships no ICU segmenter, so the constructor is
+// missing and module-scope feature probes like GitHub's
+// `"u" > typeof Intl ? new Intl.Segmenter : 0` throw `TypeError: not a constructor`,
+// which rejects the whole bundle. The fallback is deterministic and locale-independent:
+// graphemes are code points, words are maximal alphanumeric/whitespace/punctuation runs,
+// sentences end at terminal punctuation. It is enough for counters and initials, which is
+// all that sites use it for when ICU is unavailable.
+(function () {
+    function wordPattern() {
+      // Deterministic ASCII subset (the VM regexp engine has no \p classes).
+      return /[A-Za-z0-9_]+|\s+|[^A-Za-z0-9_\s]/g;
+    }
+    function wordLike(segment) {
+      return /[0-9A-Za-z_]/.test(segment.charAt(0));
+    }
+    function split(input, granularity) {
+      var out = [];
+      var index = 0;
+      if (granularity === 'grapheme') {
+        for (var ch of input) {
+          out.push({ segment: ch, index: index, input: input });
+          index += ch.length;
+        }
+        return out;
+      }
+      var pattern = granularity === 'word' ? wordPattern() : /[^.?!]+[.?!]*\s*|[.?!]+\s*/g;
+      var match;
+      while ((match = pattern.exec(input)) !== null) {
+        if (match[0] === '') {
+          pattern.lastIndex += 1;
+          continue;
+        }
+        var item = { segment: match[0], index: match.index, input: input };
+        if (granularity === 'word') {
+          item.isWordLike = wordLike(match[0]);
+        }
+        out.push(item);
+      }
+      return out;
+    }
+    class Segments {
+      constructor(input, granularity) {
+        this._items = split(String(input), granularity);
+        this._input = String(input);
+      }
+      containing(index) {
+        for (var i = 0; i < this._items.length; i += 1) {
+          var item = this._items[i];
+          if (index >= item.index && index < item.index + item.segment.length) {
+            return item;
+          }
+        }
+        return undefined;
+      }
+    }
+    // Assigned (not a computed class method: the VM class lowering does
+    // not register computed method names under the internal symbol key).
+    Segments.prototype[Symbol.iterator] = function () {
+      var items = this._items;
+      var i = 0;
+      return {
+        next: function () {
+          return i < items.length
+            ? { value: items[i++], done: false }
+            : { done: true };
+        }
+      };
+    };
+    Intl.Segmenter = class Segmenter {
+      constructor(locales, options) {
+        var granularity = options && options.granularity !== undefined ? String(options.granularity) : 'grapheme';
+        if (granularity !== 'grapheme' && granularity !== 'word' && granularity !== 'sentence') {
+          throw new RangeError('granularity must be "grapheme", "word" or "sentence"');
+        }
+        this._granularity = granularity;
+        var locale = locales && String(locales).length > 0 ? String(locales).split(',')[0] : 'en';
+        this._locale = locale;
+      }
+      resolvedOptions() {
+        return { locale: this._locale, granularity: this._granularity };
+      }
+      segment(input) {
+        return new Segments(input, this._granularity);
+      }
+    };
+  })();
     if (typeof Number === 'function' && Number.prototype) {
       Number.prototype.toLocaleString = function (locale, options) {
         return new NumberFormat(locale, options).format(this);

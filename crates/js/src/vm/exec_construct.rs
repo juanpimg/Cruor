@@ -365,6 +365,9 @@ impl Vm {
                     ("getUTCSeconds", 578),
                     ("getUTCMilliseconds", 579),
                     ("toISOString", 580),
+                    ("toLocaleString", 1105),
+                    ("toLocaleDateString", 1106),
+                    ("toLocaleTimeString", 1107),
                 ] {
                     let key = self.heap.intern(name);
                     self.heap.set_prop(id, key, Value::NativeFunc(getter));

@@ -151,6 +151,7 @@ impl Vm {
             },
             Value::Int(_) | Value::Num(_) => match &*self.heap.get_str(key) {
                 "toString" => Value::NativeFunc(639),
+                "toLocaleString" => Value::NativeFunc(1104),
                 "toFixed" => Value::NativeFunc(640),
                 "toPrecision" => Value::NativeFunc(641),
                 "toExponential" => Value::NativeFunc(642),

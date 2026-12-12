@@ -460,6 +460,9 @@ impl Vm {
         let isnan_key = self.heap.intern("isNaN");
         self.heap
             .set_prop(self.global_obj, isnan_key, Value::NativeFunc(9));
+        let isfinite_key = self.heap.intern("isFinite");
+        self.heap
+            .set_prop(self.global_obj, isfinite_key, Value::NativeFunc(1108));
         for (name, id) in [
             ("parseInt", 11_u16),
             ("parseFloat", 12),
@@ -599,6 +602,16 @@ impl Vm {
                 },
             };
             return Value::Str(self.heap.intern(&text));
+        }
+        if id == 1104 {
+            // Number.prototype.toLocaleString (native; no reachable
+            // Number.prototype object exists for the prelude to patch).
+            let owned = args.to_vec();
+            return super::intl_format::number_to_locale(this_val, &owned, self);
+        }
+        if (1105..=1107).contains(&id) {
+            let owned = args.to_vec();
+            return super::intl_format::date_to_locale(id, this_val, &owned, self);
         }
         if (563..=580).contains(&id) {
             // Date instance getters (ECMA-262 §21.4.4): read the epoch-ms
@@ -846,6 +859,13 @@ impl Vm {
                     .unwrap_or(Value::Undefined)
                     .to_f64(&self.heap)
                     .is_nan(),
+            ),
+            1108 => Value::Bool(
+                args.first()
+                    .copied()
+                    .unwrap_or(Value::Undefined)
+                    .to_f64(&self.heap)
+                    .is_finite(),
             ),
             10 => {
                 let pushed: Vec<Value> = args.to_vec();
