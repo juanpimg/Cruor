@@ -264,6 +264,20 @@ La siguiente palanca con sentido sigue siendo migrar constructores stub
 concretos y calientes a Rust (patrón del puente Element) o atacar el
 scripting real de bundles, ambos con medición antes/después.
 
+### Micro-optimización del bucle principal: sin ganancia medible
+
+El eval frío del prelude (~28-35 ms) es ~90 % ejecución (`run_loop`
+~35 ms medidos; parse+compile ~2,8 ms). Micro-benchmark en release
+(20k iteraciones, `Date.now` del realm): bucle simple 30-31 ms,
++propiedades 46-48 ms, +llamadas 55-58 ms (~258 ns/step con overhead de
+dispatch incluido). Se intentó optimizar `run_loop` (chunk cacheado por
+frame + contador de presupuesto por lotes de 64): suite verde y PNG
+md5 idénticos, pero el bench quedó igual (31/47/58 ms vs 30/48/55 ms de
+control) y las medianas dentro del ruido. Revertido sin commitear: el
+overhead fijo no está en el fetch/dispatch sino en el trabajo por-op
+(`exec_op` y helpers), y tocarlo sin perfilador (perf bloqueado por
+`perf_event_paranoid=3` en esta máquina) sería a ciegas.
+
 ## Conclusión
 
 El hueco más grande es el rendimiento de JS en páginas reales, y la palanca
