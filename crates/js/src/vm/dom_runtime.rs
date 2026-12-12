@@ -263,6 +263,24 @@ impl DomRuntime {
     /// MutationObserver delivery rides the same checkpoint (DOM §4.4.1),
     /// repeating until a full round produces no records (bounded).
     pub fn run_microtasks(&mut self) {
+        // Fast path: nothing queued anywhere (the common case after a
+        // classic script with no promise/microtask work). Avoids six
+        // host-state locks + observer/reaction polls per checkpoint.
+        // `vm.run_microtasks()` itself is cheap when its queue is empty,
+        // but the pollers below take locks and touch the document.
+        {
+            let st = self.host_state.lock().unwrap_or_else(PoisonError::into_inner);
+            if st.mutation_registrations.is_empty()
+                && st.custom_reactions.is_empty()
+                && st.pending_fetches.is_empty()
+                && st.pending_xhrs.is_empty()
+                && st.intersection_registrations.is_empty()
+                && st.pending_dialog_events.is_empty()
+                && self.vm.microtasks.is_empty()
+            {
+                return;
+            }
+        }
         for _ in 0..100 {
             self.vm.run_microtasks();
             let fetched = super::dom_fetch::drain_pending_fetches(&mut self.vm, &self.host_state);
