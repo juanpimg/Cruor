@@ -364,6 +364,25 @@ impl Vm {
         self.stats.lazy_functions_compiled += 1;
         self.stats.lazy_functions_skipped += summary.lazy_skipped;
         self.heap.function_mut(func_id).expect("func").body = FuncBody::Compiled(chunk_id);
+        // Closures cloned from this template (MakeClosure copies the Lazy
+        // body) would otherwise each re-parse/re-compile the same body on
+        // first call. Point every still-lazy clone of the same span at the
+        // chunk just built: the chunk is body-only (env comes from
+        // captured_env), so sharing it is safe. This only fires when a
+        // body is actually called, unlike forcing compilation at clone
+        // time, which regressed setup by ~15 ms (measured, reverted).
+        for other in &mut self.heap.functions {
+            if let FuncBody::Lazy {
+                source_id: other_source,
+                span: other_span,
+            } = &other.body
+                && *other_source == source_id
+                && other_span.start == span.start
+                && other_span.end == span.end
+            {
+                other.body = FuncBody::Compiled(chunk_id);
+            }
+        }
         Ok(chunk_id)
     }
 
