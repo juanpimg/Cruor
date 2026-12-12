@@ -41,6 +41,8 @@ pub(super) struct Parser<'a> {
     pub(super) no_in: bool,
     /// Inside an async function body, where `await` is an operator (§12.9).
     pub(super) in_async: bool,
+    /// Counter for synthesized destructuring temporaries (§13.3.3).
+    pub(super) destr_seq: usize,
 }
 
 impl<'a> Parser<'a> {
@@ -54,6 +56,7 @@ impl<'a> Parser<'a> {
             lazy,
             no_in: false,
             in_async: false,
+            destr_seq: 0,
         })
     }
 
@@ -167,14 +170,18 @@ impl<'a> Parser<'a> {
         self.advance()?;
         let mut decls = Vec::new();
         loop {
-            let name_tok = self.expect(TokenKind::Ident)?;
-            let name = self.slice(name_tok.span).to_owned();
-            let init = if self.eat(TokenKind::Eq)? {
-                Some(self.parse_expr(1)?)
+            if matches!(self.cur.kind, TokenKind::LBrace | TokenKind::LBracket) {
+                self.parse_destructuring_decl(&mut decls)?;
             } else {
-                None
-            };
-            decls.push(Stmt::VarDecl { name, init });
+                let name_tok = self.expect(TokenKind::Ident)?;
+                let name = self.slice(name_tok.span).to_owned();
+                let init = if self.eat(TokenKind::Eq)? {
+                    Some(self.parse_expr(1)?)
+                } else {
+                    None
+                };
+                decls.push(Stmt::VarDecl { name, init });
+            }
             if !self.eat(TokenKind::Comma)? {
                 break;
             }

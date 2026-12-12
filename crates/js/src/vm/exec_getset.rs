@@ -9,7 +9,10 @@ impl Vm {
         let val = match self.regs[base + obj as usize] {
             Value::Obj(id) => {
                 let i = self.regs[base + idx as usize];
-                self.heap.get_index(id, i)
+                match self.heap.get_index(id, i) {
+                    Value::Accessor(aid) => self.invoke_getter(aid, Value::Obj(id)),
+                    other => other,
+                }
             }
             Value::Func(func_id) => {
                 // Functions are objects: `fn[key]` reads prototype/name/props.

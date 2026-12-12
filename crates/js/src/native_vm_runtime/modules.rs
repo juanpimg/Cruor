@@ -9,7 +9,7 @@ use crate::import_map::ImportMap;
 use crate::vm::DomRuntime;
 use crate::vm::Value;
 
-use super::module_rewrite::{ParsedModule, quote_js, resolve_specifier, rewrite_module};
+use super::module_rewrite::{ParsedModule, quote_js, rewrite_module};
 
 pub(super) use super::module_dynamic::drain_dynamic_imports;
 
@@ -54,12 +54,17 @@ pub(super) fn eval_module_graph(
             other => JsError::Runtime(other.to_string()),
         })?;
     }
-    let entry_url = if base_url.is_empty() || base_url == source_name {
+    // `base_url` is the entry module's already-resolved identity (callers
+    // resolve it before evaluating); `source_name` is only its label.
+    // Re-resolving the label against it fails for synthetic bases such as
+    // `mem://main` whose resolver only knows real specifiers.
+    let entry_url = if base_url.is_empty() {
         source_name.to_owned()
     } else {
-        resolve_specifier(source_name, base_url, import_map, resolver)?
+        base_url.to_owned()
     };
     let mut states: HashMap<String, VisitState> = HashMap::new();
+    let mut exports_by_url: HashMap<String, Vec<String>> = HashMap::new();
     let mut order: Vec<ParsedModule> = Vec::new();
     let mut loaded_count = 1_usize;
 
@@ -69,6 +74,7 @@ pub(super) fn eval_module_graph(
         0,
         &mut loaded_count,
         &mut states,
+        &mut exports_by_url,
         &mut order,
         import_map,
         resolver,
@@ -81,12 +87,6 @@ pub(super) fn eval_module_graph(
     let last_idx = order.len().saturating_sub(1);
     let mut async_timer_tasks = 0_usize;
     for (idx, module) in order.into_iter().enumerate() {
-        let export_pairs = module
-            .exports
-            .iter()
-            .map(|(ext, loc)| format!("{}: {}", quote_js(ext), loc))
-            .collect::<Vec<_>>()
-            .join(", ");
         if idx == last_idx {
             entry_export_names = module.exports.iter().map(|(e, _)| e.clone()).collect();
         }
@@ -97,26 +97,31 @@ pub(super) fn eval_module_graph(
         if !is_entry && registry_contains(rt, &module.url) {
             continue;
         }
+        // The rewritten body ends with its own return (inside any
+        // live-binding `with` scope), so the wrappers only invoke it.
         let wrapped = if async_bodies {
             format!(
-                "let __megi_fn = async function() {{\n{}\nreturn {{ {} }};\n}};\n\
+                "let __megi_fn = async function() {{\n{}\n}};\n\
                  __megi_fn().then(function(__v) {{ __megi_mods[{}] = __v; }}, \
                  function(__e) {{ __megi_mods[{}] = {{ __megi_error: String(__e) }}; }});",
                 module.body_js,
-                export_pairs,
                 quote_js(&module.url),
                 quote_js(&module.url),
             )
         } else {
             format!(
-                "let __megi_fn = function() {{\n{}\nreturn {{ {} }};\n}};\n__megi_mods[{}] = __megi_fn();",
+                "let __megi_fn = function() {{\n{}\n}};\n__megi_mods[{}] = __megi_fn();",
                 module.body_js,
-                export_pairs,
                 quote_js(&module.url),
             )
         };
-        rt.eval(&wrapped)
-            .map_err(|e| JsError::Runtime(e.to_string()))?;
+        rt.eval(&wrapped).map_err(|e| match e {
+            crate::vm::token::VmError::BudgetExceeded(message) => {
+                JsError::Budget(message.to_string())
+            }
+            crate::vm::token::VmError::Syntax { message, .. } => JsError::Syntax(message),
+            other => JsError::Runtime(other.to_string()),
+        })?;
         if async_bodies {
             async_timer_tasks += drive_module_settlement(
                 rt,
@@ -179,6 +184,7 @@ fn visit_module(
     depth: usize,
     loaded_count: &mut usize,
     states: &mut HashMap<String, VisitState>,
+    exports_by_url: &mut HashMap<String, Vec<String>>,
     order: &mut Vec<ParsedModule>,
     import_map: Option<&ImportMap>,
     resolver: Option<&ModuleResolver>,
@@ -220,6 +226,14 @@ fn visit_module(
     };
 
     let parsed = rewrite_module(&source, url, import_map, resolver)?;
+    exports_by_url.insert(
+        url.to_owned(),
+        parsed
+            .exports
+            .iter()
+            .map(|(name, _)| name.clone())
+            .collect(),
+    );
     for dep in &parsed.deps {
         if !states.contains_key(dep) {
             *loaded_count += 1;
@@ -235,12 +249,24 @@ fn visit_module(
             depth + 1,
             loaded_count,
             states,
+            exports_by_url,
             order,
             import_map,
             resolver,
             loader,
             allow_cycles,
         )?;
+        // Link-time validation (ECMA-262 section 16.2.1.5): named and
+        // default imports must exist in the dependency's export set.
+        if let Some(dep_exports) = exports_by_url.get(dep) {
+            for (imp_dep, imp_name) in &parsed.imports {
+                if imp_dep == dep && !dep_exports.iter().any(|name| name == imp_name) {
+                    return Err(JsError::ModuleExport(format!(
+                        "module `{dep}` does not provide an export named '{imp_name}'"
+                    )));
+                }
+            }
+        }
     }
 
     states.insert(url.to_owned(), VisitState::Done);
@@ -358,7 +384,7 @@ pub(super) fn ensure_mod_registry(rt: &mut DomRuntime) {
 }
 
 fn read_exports_from_registry(
-    rt: &DomRuntime,
+    rt: &mut DomRuntime,
     url: &str,
     names: &[String],
 ) -> Vec<(String, String)> {
@@ -374,6 +400,12 @@ fn read_exports_from_registry(
         .iter()
         .filter_map(|name| {
             let val = crate::vm::prop_by_name(mobj, name, &rt.vm.heap)?;
+            let val = match val {
+                crate::vm::Value::Accessor(aid) => rt
+                    .vm
+                    .invoke_getter_for_host(aid, crate::vm::Value::Obj(mobj)),
+                other => other,
+            };
             Some((name.clone(), val.format(&rt.vm.heap)))
         })
         .collect()

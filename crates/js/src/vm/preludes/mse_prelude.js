@@ -8,8 +8,8 @@ function __megiInstallMse() {
 }
 function __megiMseAccessor(name) {
   return {
-    get: function () { __megiInstallMse(); return window[name]; },
-    set: function (v) { __megiInstallMse(); window[name] = v; }
+    get: function () { __megiInstallMse(); var __d = Object.getOwnPropertyDescriptor(window, name); return __d && 'value' in __d ? __d.value : undefined; },
+    set: function (v) { __megiInstallMse(); Object.defineProperty(window, name, { value: v, writable: true, configurable: true, enumerable: true }); }
   };
 }
 (function () {
@@ -21,8 +21,8 @@ function __megiMseAccessor(name) {
   if (typeof URL === "function") {
     ["createObjectURL", "revokeObjectURL"].forEach(function (p) {
       Object.defineProperty(URL, p, {
-        get: function () { __megiInstallMse(); return URL[p]; },
-        set: function (v) { __megiInstallMse(); URL[p] = v; },
+        get: function () { __megiInstallMse(); var __d = Object.getOwnPropertyDescriptor(URL, p); return __d && 'value' in __d ? __d.value : undefined; },
+        set: function (v) { __megiInstallMse(); Object.defineProperty(URL, p, { value: v, writable: true, configurable: true, enumerable: true }); },
         configurable: true, enumerable: true
       });
     });

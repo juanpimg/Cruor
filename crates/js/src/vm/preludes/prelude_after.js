@@ -1,8 +1,8 @@
   }
   function __megiMakeLazy(name) {
     return {
-      get: function () { __megiInstallLateGap(); return window[name]; },
-      set: function (v) { __megiInstallLateGap(); window[name] = v; }
+      get: function () { __megiInstallLateGap(); var __d = Object.getOwnPropertyDescriptor(window, name); return __d && 'value' in __d ? __d.value : undefined; },
+      set: function (v) { __megiInstallLateGap(); Object.defineProperty(window, name, { value: v, writable: true, configurable: true, enumerable: true }); }
     };
   }
   for (var __lazyIdx = 0; __lazyIdx < __megiLateNames.length; __lazyIdx++) {

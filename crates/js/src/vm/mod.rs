@@ -100,6 +100,7 @@ mod lexer_numbers;
 mod parse_numbers;
 pub mod parser;
 mod parser_async;
+mod parser_destructure;
 mod parser_es6;
 mod parser_expr;
 mod parser_expr_helpers;

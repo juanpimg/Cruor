@@ -14,6 +14,9 @@ pub(super) struct ParsedModule {
     pub(super) body_js: String,
     pub(super) exports: Vec<(String, String)>,
     pub(super) deps: Vec<String>,
+    /// Named/default imports as (dependency url, exported name) for
+    /// link-time validation against the dependency's exports.
+    pub(super) imports: Vec<(String, String)>,
 }
 
 pub(super) fn rewrite_module(
@@ -27,11 +30,17 @@ pub(super) fn rewrite_module(
     // so import/export declarations must be lifted by top-level statement
     // boundaries, never by physical lines. `import.meta.url` keeps the
     // textual replacement the previous rewriter used.
-    let flattened = super::module_scan::join_line_breaks_before_commas(source);
+    let flattened = super::module_scan::join_line_breaks_before_commas(
+        &super::module_scan::rewrite_import_meta(source),
+    );
     let mut body = String::with_capacity(source.len() + 128);
     let mut exports: Vec<(String, String)> = Vec::new();
     let mut deps: Vec<String> = Vec::new();
     let mut seen_deps = HashSet::new();
+    // Live import bindings: (local name, dependency url, exported name);
+    // exported "*" marks a namespace binding.
+    let mut bindings: Vec<(String, String, String)> = Vec::new();
+    let mut imports: Vec<(String, String)> = Vec::new();
     let mut reexport_seq = 0_usize;
 
     for statement in super::module_scan::statements(&flattened) {
@@ -53,8 +62,12 @@ pub(super) fn rewrite_module(
             if seen_deps.insert(dep_url.clone()) {
                 deps.push(dep_url.clone());
             }
-            body.push_str(&import_binding_code(&head, &dep_url));
-            body.push('\n');
+            for (local, exported) in parse_import_bindings(&head) {
+                if exported != "*" {
+                    imports.push((dep_url.clone(), exported.clone()));
+                }
+                bindings.push((local, dep_url.clone(), exported));
+            }
             continue;
         }
         if let Some(rest) = export_rest(trimmed) {
@@ -120,13 +133,33 @@ pub(super) fn rewrite_module(
         body.push('\n');
     }
 
-    let mut body = body.replace("import.meta.url", &quote_js(url));
     rewrite_dynamic_imports(&mut body, url)?;
+    // Live bindings (ECMA-262 section 16.2): imported identifiers are
+    // rewritten to registry member reads, and the export object carries
+    // getters (plus throwing setters) over the exporter locals, so later
+    // mutations are visible and assignment to an import throws.
+    let body = substitute_live_bindings(&body, &bindings);
+    // Live export object: getter/setter pairs via defineProperty (the
+    // parser rejects `get default()`), so importer member reads observe
+    // current exporter locals and assignment throws a TypeError.
+    let mut return_stmt = String::from("let __megi_exports = {};\n");
+    for (ext, loc) in &exports {
+        return_stmt.push_str(&format!(
+            "Object.defineProperty(__megi_exports, {}, {{ get: function () {{ return {loc}; }}, set: function () {{ throw new TypeError(\"Assignment to constant variable.\"); }}, enumerable: true, configurable: true }});\n",
+            quote_js(ext)
+        ));
+    }
+    return_stmt.push_str("return __megi_exports;\n");
+    let body_js = format!(
+        "var __megi_import_meta = {{ url: {} }};\n{body}{return_stmt}",
+        quote_js(url)
+    );
     Ok(ParsedModule {
         url: url.to_owned(),
-        body_js: body,
+        body_js,
         exports,
         deps,
+        imports,
     })
 }
 
@@ -223,43 +256,113 @@ fn split_named_list(rest: &str) -> (&str, &str) {
     }
 }
 
-/// Snapshot binding code for one import declaration against the registry.
-fn import_binding_code(head: &str, dep_url: &str) -> String {
-    let mod_ref = format!("__megi_mods[{}]", quote_js(dep_url));
+/// Rewrites imported identifiers in `body` to registry member reads.
+/// Tokenization runs on the literal-masked copy (same byte length), so
+/// strings/comments/templates are untouched; property names after `.`,
+/// object keys before `:`, and declaration names are left alone.
+fn substitute_live_bindings(body: &str, bindings: &[(String, String, String)]) -> String {
+    if bindings.is_empty() {
+        return body.to_owned();
+    }
+    let masked = super::module_scan::mask_js_literals(body);
+    let bytes = masked.as_bytes();
+    let is_ident_start = |b: u8| b.is_ascii_alphabetic() || b == b'_' || b == b'$' || b >= 0x80;
+    let is_ident_continue = |b: u8| is_ident_start(b) || b.is_ascii_digit();
+    let mut replacements: Vec<(usize, usize, String)> = Vec::new();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if !is_ident_start(bytes[i]) {
+            i += 1;
+            continue;
+        }
+        let start = i;
+        while i < bytes.len() && is_ident_continue(bytes[i]) {
+            i += 1;
+        }
+        let word = &masked[start..i];
+        let Some((_, dep_url, exported)) = bindings.iter().find(|(local, _, _)| local == word)
+        else {
+            continue;
+        };
+        let mut p = start;
+        while p > 0 && matches!(bytes[p - 1], b' ' | b'\t' | b'\n' | b'\r') {
+            p -= 1;
+        }
+        let prev = if p > 0 { Some(bytes[p - 1]) } else { None };
+        if prev == Some(b'.') {
+            continue;
+        }
+        // Declaration names (let/const/var/function/class <name>) stay.
+        let mut word_start = p;
+        while word_start > 0 && is_ident_continue(bytes[word_start - 1]) {
+            word_start -= 1;
+        }
+        let prev_word = &masked[word_start..p];
+        if matches!(prev_word, "let" | "const" | "var" | "function" | "class") {
+            continue;
+        }
+        let mut n = i;
+        while n < bytes.len() && matches!(bytes[n], b' ' | b'\t' | b'\n' | b'\r') {
+            n += 1;
+        }
+        let next = bytes.get(n).copied();
+        if next == Some(b':') {
+            continue;
+        }
+        let member = if exported == "*" {
+            format!("__megi_mods[{}]", quote_js(dep_url))
+        } else {
+            format!("__megi_mods[{}][{}]", quote_js(dep_url), quote_js(exported))
+        };
+        // Object shorthand `{count}` / `{.., count}` keeps its key.
+        let text =
+            if matches!(prev, Some(b'{') | Some(b',')) && matches!(next, Some(b',') | Some(b'}')) {
+                format!("{word}: {member}")
+            } else {
+                member
+            };
+        replacements.push((start, i, text));
+    }
+    let mut out = String::with_capacity(body.len());
+    let mut cursor = 0usize;
+    for (s, e, text) in replacements {
+        out.push_str(&body[cursor..s]);
+        out.push_str(&text);
+        cursor = e;
+    }
+    out.push_str(&body[cursor..]);
+    out
+}
+
+/// Parses an import head into (local, exported) bindings; exported is
+/// "*" for namespace imports. Default imports export "default".
+fn parse_import_bindings(head: &str) -> Vec<(String, String)> {
     let head = head.trim();
+    let mut out = Vec::new();
     if head.is_empty() {
-        return String::new();
+        return out;
     }
     if let Some(ns) = head
         .strip_prefix("* as ")
         .or_else(|| head.strip_prefix("*as "))
     {
-        return format!("let {} = {mod_ref};", ns.trim());
+        out.push((ns.trim().to_string(), "*".to_string()));
+        return out;
     }
     if head.starts_with('{') {
-        let mut out = String::new();
         // Pairs are (exported, local) for imports.
-        for (exported, local) in parse_named_list(head)
-            .iter()
-            .map(|(a, b)| (a.clone(), b.clone()))
-            .collect::<Vec<_>>()
-        {
-            // parse_named_list yields (written-first, written-second); for an
-            // import item `orig as alias` the exported name is the first.
-            out.push_str(&format!(
-                "let {} = {mod_ref}[{}]; ",
-                local,
-                quote_js(&exported)
-            ));
+        for (exported, local) in parse_named_list(head) {
+            out.push((local, exported));
         }
         return out;
     }
     if let Some((default_name, named)) = head.split_once(',') {
-        let mut out = format!("let {} = {mod_ref}[\"default\"]; ", default_name.trim());
-        out.push_str(&import_binding_code(named.trim(), dep_url));
+        out.push((default_name.trim().to_string(), "default".to_string()));
+        out.extend(parse_import_bindings(named.trim()));
         return out;
     }
-    format!("let {head} = {mod_ref}[\"default\"];")
+    out.push((head.to_string(), "default".to_string()));
+    out
 }
 
 /// Exported names of a declaration (`const`/`let`/`var` declarator list,

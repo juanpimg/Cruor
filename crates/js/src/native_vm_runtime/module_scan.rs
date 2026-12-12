@@ -176,6 +176,20 @@ fn scan(source: &str) -> Scan {
                             mode = Mode::Template;
                         } else {
                             brace = brace.saturating_sub(1);
+                            // Minified bundles glue the next statement to a
+                            // closing brace with neither `;` nor a newline
+                            // (`async function f(){}export{…}`): the brace
+                            // itself is the boundary when a statement keyword
+                            // follows at top level.
+                            if brace == 0
+                                && paren == 0
+                                && bracket == 0
+                                && template_braces.is_empty()
+                                && asi::statement_starts_at(src, pos + 1)
+                            {
+                                ends.push(pos + 1);
+                                start = pos + 1;
+                            }
                         }
                     }
                     _ => {}
