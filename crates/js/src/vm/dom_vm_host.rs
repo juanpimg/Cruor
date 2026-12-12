@@ -146,7 +146,7 @@ impl VmHost for WebDomHost {
                 sync_storage_after(id, map, &self.host_state);
                 out
             }
-            id @ (350..=375 | 501..=512 | 613 | 800..=861 | 1000..=1061) => {
+            id @ (350..=375 | 501..=512 | 613 | 800..=861 | 1000..=1061 | 1110 | 1111) => {
                 super::dom_web_apis::handle_web_api(
                     id,
                     this_val,
@@ -208,6 +208,10 @@ impl VmHost for WebDomHost {
                     list.retain(|entry| entry.signal_id != Some(signal_id));
                 }
                 Value::Undefined
+            }
+            1112..=1115 => super::dom_cssom::handle_adopted_api(id, this_val, args, &self.doc, vm),
+            id @ (1116..=1129) => {
+                super::dom_cssom::handle_sheet_api(id, this_val, args, &self.doc, vm)
             }
             1077..=1080 | 1096..=1103 => super::dom_validity::handle_validity(
                 id,

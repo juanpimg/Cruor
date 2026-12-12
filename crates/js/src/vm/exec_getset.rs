@@ -1,16 +1,42 @@
 //! Inline-cached property/index accessors for the VM dispatch loop.
 
 use super::bytecode::UNINIT_SHAPE;
+use super::dom_host_state::node_from;
 use super::exec::{CallFrame, Vm};
-use super::value::{StrId, Value};
+use super::value::{ObjId, StrId, Value};
 
 impl Vm {
+    /// CSSStyleDeclaration dynamic routing: objects marked
+    /// `__megiStyleDecl` resolve misses (and arbitrary dashed/camelCase
+    /// names) through the style attribute instead of a plain property.
+    pub(super) fn style_decl_node(&self, obj: ObjId) -> Option<megi_core::NodeId> {
+        if !matches!(
+            self.heap.find_prop_name(obj, "__megiStyleDecl"),
+            Some(Value::Bool(true))
+        ) {
+            return None;
+        }
+        node_from(Value::Obj(obj), &self.heap)
+    }
+
+    pub(super) fn style_dynamic_get(&mut self, obj: ObjId, name: &str) -> Option<Value> {
+        let nid = self.style_decl_node(obj)?;
+        let (_state, document) = self.dom_state.clone()?;
+        super::dom_style::style_dynamic_get(&document, &mut self.heap, nid, name)
+    }
+
     pub(super) fn exec_get_index(&mut self, base: usize, dst: u16, obj: u16, idx: u16) {
         let val = match self.regs[base + obj as usize] {
             Value::Obj(id) => {
                 let i = self.regs[base + idx as usize];
                 match self.heap.get_index(id, i) {
                     Value::Accessor(aid) => self.invoke_getter(aid, Value::Obj(id)),
+                    Value::Undefined => {
+                        let key = self.heap.index_key(i);
+                        let name = self.heap.get_str(key);
+                        self.style_dynamic_get(id, &name)
+                            .unwrap_or(Value::Undefined)
+                    }
                     other => other,
                 }
             }
@@ -119,6 +145,12 @@ impl Vm {
                     Value::NativeFunc(529)
                 } else if self.heap.get_str(key) == "hasOwnProperty" {
                     Value::NativeFunc(517)
+                } else if let Some(found) = {
+                    let name = self.heap.get_str(key);
+                    self.style_dynamic_get(obj_id, &name)
+                } {
+                    self.stats.ic_misses += 1;
+                    found
                 } else {
                     self.stats.ic_misses += 1;
                     Value::Undefined
@@ -206,6 +238,16 @@ impl Vm {
             if let Some((Value::Accessor(aid), _)) = self.heap.get_prop(obj_id, key) {
                 self.invoke_setter(aid, Value::Obj(obj_id), v);
                 return;
+            }
+            if self.style_decl_node(obj_id).is_some()
+                && let Some((_state, document)) = self.dom_state.clone()
+                && let Some(nid) = self.style_decl_node(obj_id)
+            {
+                let name = self.heap.get_str(key);
+                let text = v.format(&self.heap);
+                if super::dom_style::style_dynamic_set(&document, nid, &name, &text) {
+                    return;
+                }
             }
             let (shape, slot) = self.heap.set_prop(obj_id, key, v);
             if let Some(chunk) = self.heap.chunk_mut(frame.chunk) {

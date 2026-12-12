@@ -20,6 +20,8 @@ mod dom_abort;
 mod dom_browser_apis;
 mod dom_builtins;
 mod dom_canvas_ops;
+mod dom_cssom;
+mod dom_cssom_rules;
 mod dom_custom_elements;
 mod dom_event_ctor;
 mod dom_event_fields;

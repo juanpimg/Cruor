@@ -36,6 +36,7 @@ pub(super) fn install_web_apis(
     install_storage(heap, global_obj, "sessionStorage", 357);
     install_location(heap, global_obj, url);
 
+    super::dom_cssom::install_cssom(heap, global_obj, node_proto);
     let doc_obj = install_document_global(heap, global_obj, url);
     // HTML §7.3.3: `document.defaultView` is the realm's WindowProxy. Without
     // it, `ownerDocument.defaultView.getComputedStyle(...)` throws in scripts.
@@ -69,6 +70,8 @@ pub(super) fn install_web_apis(
             ("getPropertyValue", 371),
             ("setProperty", 372),
             ("removeProperty", 373),
+            ("getPropertyPriority", 1110),
+            ("item", 1111),
         ],
         Some(("cssText", 374, Some(375))),
     );
@@ -242,10 +245,16 @@ pub(super) fn handle_web_api(
             let obj = heap.alloc_object(proto);
             let k = heap.intern("__node");
             heap.set_prop(obj, k, Value::from_f64(f64::from(nid.get())));
+            if id == 365 {
+                // Marks element style objects for dynamic property routing
+                // in exec_getset (arbitrary dashed/camelCase names).
+                let mk = heap.intern("__megiStyleDecl");
+                heap.set_prop(obj, mk, Value::Bool(true));
+            }
             Value::Obj(obj)
         }
         366..=370 => handle_class_list(id, this_val, args, doc, heap),
-        371..=375 | 501..=512 | 613 | 800..=861 | 1000..=1061 => {
+        371..=375 | 501..=512 | 613 | 800..=861 | 1000..=1061 | 1110 | 1111 => {
             super::dom_style::handle_style(id, this_val, args, doc, heap)
         }
         _ => Value::Undefined,

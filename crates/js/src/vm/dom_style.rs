@@ -1,4 +1,4 @@
-//! `CSSStyleDeclaration` reflection for `element.style` (CSSOM §6):
+//! `CSSStyleDeclaration` reflection for `element.style` (CSSOM section 6):
 //! get/set/removeProperty plus the camelCase accessor surface serialized
 //! back into the `style` content attribute. Split from `dom_web_apis`.
 
@@ -84,6 +84,9 @@ pub(super) const STYLE_PROPS: &[&str] = &[
 // Getter range 800..=861 and setter range 1000..=1061 must cover the table.
 const _: () = assert!(STYLE_PROPS.len() <= 62);
 
+/// One parsed declaration: dashed name, value (priority stripped), flag.
+type Decl = (String, String, bool);
+
 fn style_prop_kebab(camel: &str) -> String {
     let mut out = String::with_capacity(camel.len() + 4);
     for ch in camel.chars() {
@@ -97,18 +100,128 @@ fn style_prop_kebab(camel: &str) -> String {
     out
 }
 
-/// (trailing semicolon included), which is what getAttribute('style') shows.
-fn serialize_decls(decls: &[(String, String)]) -> String {
+/// JS property name to dashed CSS name (CSSOM section 6.5): `cssFloat`
+/// maps to `float`, vendor prefixes gain a leading dash, already-dashed
+/// and custom (`--x`) names pass through (custom names keep their case).
+pub(super) fn style_name_to_dashed(name: &str) -> String {
+    if name == "cssFloat" {
+        return "float".to_owned();
+    }
+    if name.starts_with("--") {
+        return name.to_owned();
+    }
+    if name.contains('-') {
+        return name.to_ascii_lowercase();
+    }
+    let kebab = style_prop_kebab(name);
+    for prefix in ["webkit", "moz", "ms", "o"] {
+        if let Some(rest) = name.strip_prefix(prefix)
+            && rest.chars().next().is_some_and(|c| c.is_ascii_uppercase())
+        {
+            return format!("-{kebab}");
+        }
+    }
+    kebab
+}
+
+/// Normalizes a dashed property name for storage: standard names are
+/// ASCII-lowercased; custom properties (`--x`) are case-sensitive.
+fn normalize_dashed(name: &str) -> String {
+    let trimmed = name.trim();
+    if trimmed.starts_with("--") {
+        trimmed.to_owned()
+    } else {
+        trimmed.to_ascii_lowercase()
+    }
+}
+
+/// Whether a declaration value may be stored (CSSOM section 6.3.2: values
+/// containing `;`, `{` or `}` would corrupt the serialized attribute).
+fn valid_value(value: &str) -> bool {
+    !value.contains([';', '{', '}'])
+}
+
+/// Splits a trailing `!important` (any case, optional inner space) off a
+/// declaration value, returning (value, important).
+fn split_priority(value: &str) -> (String, bool) {
+    let trimmed = value.trim();
+    let lower = trimmed.to_ascii_lowercase();
+    if let Some(stripped) = lower.strip_suffix("!important") {
+        let cut = stripped.len();
+        return (trimmed[..cut].trim_end().to_owned(), true);
+    }
+    (trimmed.to_owned(), false)
+}
+
+fn parse_decls(raw: &str) -> Vec<Decl> {
+    raw.split(';')
+        .filter_map(|part| {
+            let (k, v) = part.split_once(':')?;
+            let k = normalize_dashed(k);
+            if k.is_empty() {
+                return None;
+            }
+            let (v, important) = split_priority(v);
+            Some((k, v, important))
+        })
+        .collect()
+}
+
+/// Serializes declarations with trailing semicolons (the form
+/// `getAttribute('style')` shows after style-object writes).
+fn serialize_decls(decls: &[Decl]) -> String {
     if decls.is_empty() {
         return String::new();
     }
     let mut css = decls
         .iter()
-        .map(|(k, v)| format!("{k}: {v}"))
+        .map(|(k, v, important)| {
+            if *important {
+                format!("{k}: {v} !important")
+            } else {
+                format!("{k}: {v}")
+            }
+        })
         .collect::<Vec<_>>()
         .join("; ");
     css.push(';');
     css
+}
+
+fn read_decls(doc: &mut Document, nid: NodeId) -> Vec<Decl> {
+    let raw = doc
+        .try_node(nid)
+        .and_then(|n| n.as_element())
+        .and_then(|e| e.get_attribute("style"))
+        .unwrap_or_default();
+    parse_decls(&raw)
+}
+
+fn write_decls(doc: &mut Document, nid: NodeId, decls: &[Decl]) {
+    let css = serialize_decls(decls);
+    set_attr(doc, nid, "style", &css);
+}
+
+/// Sets one declaration by dashed name; empty values remove it, invalid
+/// values (containing `;`/`{`/`}`) leave the declaration list untouched
+/// so the serialized attribute is not rewritten. Returns whether the
+/// list changed (callers skip the attribute write otherwise).
+fn set_decl(decls: &mut Vec<Decl>, property: &str, raw_value: &str, priority_arg: bool) -> bool {
+    let (value, parsed_important) = split_priority(raw_value);
+    if !value.is_empty() && !valid_value(&value) {
+        return false;
+    }
+    let existed = decls.iter().any(|(k, _, _)| k == property);
+    decls.retain(|(k, _, _)| k != property);
+    if value.is_empty() {
+        return existed;
+    }
+    decls.push((property.to_owned(), value, parsed_important || priority_arg));
+    true
+}
+
+fn find_decl<'a>(decls: &'a [Decl], property: &str) -> Option<&'a Decl> {
+    decls.iter().rev().find(|(k, _, _)| k == property)
 }
 
 pub(super) fn handle_style(
@@ -122,39 +235,25 @@ pub(super) fn handle_style(
         return Value::Undefined;
     };
     let mut guard = doc.lock().unwrap_or_else(PoisonError::into_inner);
-    let raw = guard
-        .try_node(nid)
-        .and_then(|n| n.as_element())
-        .and_then(|e| e.get_attribute("style"))
-        .unwrap_or_default();
-    let mut decls: Vec<(String, String)> = raw
-        .split(';')
-        .filter_map(|p| {
-            let (k, v) = p.split_once(':')?;
-            let (k, v) = (k.trim().to_ascii_lowercase(), v.trim().to_owned());
-            (!k.is_empty()).then_some((k, v))
-        })
-        .collect();
+    let mut decls = read_decls(&mut guard, nid);
     match id {
         613 => Value::Int(decls.len() as i32),
+        1111 => {
+            let index = args.first().map_or(0, |v| v.to_i32(heap)).max(0) as usize;
+            let name = decls.get(index).map_or("", |(k, _, _)| k.as_str());
+            Value::Str(heap.intern(name))
+        }
         800..=861 => {
             let property = style_prop_kebab(STYLE_PROPS[(id - 800) as usize]);
-            let found = decls
-                .iter()
-                .rev()
-                .find(|(key, _)| key == &property)
-                .map_or("", |(_, value)| value.as_str());
+            let found = find_decl(&decls, &property).map_or("", |(_, v, _)| v.as_str());
             Value::Str(heap.intern(found))
         }
         1000..=1061 => {
             let property = style_prop_kebab(STYLE_PROPS[(id - STYLE_SET_BASE) as usize]);
             let value = args.first().map_or_else(String::new, |v| v.format(heap));
-            decls.retain(|(key, _)| key != &property);
-            if !value.is_empty() {
-                decls.push((property, value));
+            if set_decl(&mut decls, &property, &value, false) {
+                write_decls(&mut guard, nid, &decls);
             }
-            let css = serialize_decls(&decls);
-            set_attr(&mut guard, nid, "style", &css);
             Value::Undefined
         }
         501 | 503 | 505 | 507 | 509 | 511 => {
@@ -166,11 +265,7 @@ pub(super) fn handle_style(
                 509 => "display",
                 _ => "opacity",
             };
-            let found = decls
-                .iter()
-                .rev()
-                .find(|(key, _)| key == property)
-                .map_or("", |(_, value)| value.as_str());
+            let found = find_decl(&decls, property).map_or("", |(_, v, _)| v.as_str());
             Value::Str(heap.intern(found))
         }
         502 | 504 | 506 | 508 | 510 | 512 => {
@@ -183,60 +278,95 @@ pub(super) fn handle_style(
                 _ => "opacity",
             };
             let value = args.first().map_or_else(String::new, |v| v.format(heap));
-            decls.retain(|(key, _)| key != property);
-            if !value.is_empty() {
-                decls.push((property.to_owned(), value));
+            if set_decl(&mut decls, property, &value, false) {
+                write_decls(&mut guard, nid, &decls);
             }
-            let css = serialize_decls(&decls);
-            set_attr(&mut guard, nid, "style", &css);
             Value::Undefined
         }
         371 => {
-            let prop = args
-                .first()
-                .map_or_else(String::new, |v| v.format(heap).to_ascii_lowercase());
-            let found = decls
-                .iter()
-                .rev()
-                .find(|(k, _)| k == &prop)
-                .map_or("", |(_, v)| v.as_str());
+            let prop = normalize_dashed(&args.first().map_or_else(String::new, |v| v.format(heap)));
+            let found = find_decl(&decls, &prop).map_or("", |(_, v, _)| v.as_str());
             Value::Str(heap.intern(found))
         }
+        1110 => {
+            let prop = normalize_dashed(&args.first().map_or_else(String::new, |v| v.format(heap)));
+            let priority = find_decl(&decls, &prop).is_some_and(|(_, _, important)| *important);
+            Value::Str(heap.intern(if priority { "important" } else { "" }))
+        }
         372 => {
-            let prop = args
-                .first()
-                .map_or_else(String::new, |v| v.format(heap).to_ascii_lowercase());
+            let prop = normalize_dashed(&args.first().map_or_else(String::new, |v| v.format(heap)));
             let val = args.get(1).map_or_else(String::new, |v| v.format(heap));
-            decls.retain(|(k, _)| k != &prop);
-            if !val.is_empty() {
-                decls.push((prop, val));
+            let priority = args
+                .get(2)
+                .is_some_and(|v| v.format(heap).trim().eq_ignore_ascii_case("important"));
+            if !prop.is_empty() && set_decl(&mut decls, &prop, &val, priority) {
+                write_decls(&mut guard, nid, &decls);
             }
-            let css = serialize_decls(&decls);
-            set_attr(&mut guard, nid, "style", &css);
             Value::Undefined
         }
         373 => {
-            let prop = args
-                .first()
-                .map_or_else(String::new, |v| v.format(heap).to_ascii_lowercase());
-            let old = decls
-                .iter()
-                .rev()
-                .find(|(k, _)| k == &prop)
-                .map_or_else(String::new, |(_, v)| v.clone());
-            decls.retain(|(k, _)| k != &prop);
-            let css = serialize_decls(&decls);
-            set_attr(&mut guard, nid, "style", &css);
+            let prop = normalize_dashed(&args.first().map_or_else(String::new, |v| v.format(heap)));
+            let old = find_decl(&decls, &prop).map_or_else(String::new, |(_, v, _)| v.clone());
+            decls.retain(|(k, _, _)| k != &prop);
+            write_decls(&mut guard, nid, &decls);
             Value::Str(heap.intern(&old))
         }
-        374 => Value::Str(heap.intern(&raw)),
+        374 => Value::Str(heap.intern(&serialize_decls(&decls))),
         375 => {
             let css = args.first().map_or_else(String::new, |v| v.format(heap));
+            let parsed = parse_decls(&css);
+            let css = serialize_decls(&parsed);
             set_attr(&mut guard, nid, "style", &css);
             Value::Undefined
         }
         _ => Value::Undefined,
     }
+}
+
+/// Dynamic read for arbitrary style property names (dashed, camelCase,
+/// vendor-prefixed, custom, or numeric index). Returns `None` when the
+/// name cannot be a style property (caller falls back to undefined).
+pub(super) fn style_dynamic_get(
+    doc: &Arc<Mutex<Document>>,
+    heap: &mut Heap,
+    nid: NodeId,
+    name: &str,
+) -> Option<Value> {
+    let mut guard = doc.lock().unwrap_or_else(PoisonError::into_inner);
+    let decls = read_decls(&mut guard, nid);
+    if let Ok(index) = name.parse::<usize>()
+        && name == index.to_string()
+    {
+        let found = decls.get(index).map_or("", |(k, _, _)| k.as_str());
+        return Some(Value::Str(heap.intern(found)));
+    }
+    let dashed = style_name_to_dashed(name);
+    let found = find_decl(&decls, &dashed).map_or("", |(_, v, _)| v.as_str());
+    Some(Value::Str(heap.intern(found)))
+}
+
+/// Dynamic write for arbitrary style property names. Returns false when
+/// the name/value cannot be a declaration (caller writes a plain prop).
+pub(super) fn style_dynamic_set(
+    doc: &Arc<Mutex<Document>>,
+    nid: NodeId,
+    name: &str,
+    value: &str,
+) -> bool {
+    if name.parse::<usize>().is_ok_and(|i| name == i.to_string()) {
+        return false;
+    }
+    let dashed = style_name_to_dashed(name);
+    let (value_trimmed, _) = split_priority(value);
+    if !value_trimmed.is_empty() && !valid_value(&value_trimmed) {
+        return false;
+    }
+    let mut guard = doc.lock().unwrap_or_else(PoisonError::into_inner);
+    let mut decls = read_decls(&mut guard, nid);
+    if set_decl(&mut decls, &dashed, value, false) {
+        write_decls(&mut guard, nid, &decls);
+    }
+    true
 }
 
 pub(super) fn set_attr(doc: &mut Document, nid: NodeId, name: &str, value: &str) {

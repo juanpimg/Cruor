@@ -850,6 +850,19 @@ impl Vm {
                             })
                             .map(|(_, key)| Value::Str(key)),
                     );
+                    // ECMA-262 7.3.19: integer indices first, ascending.
+                    keys.sort_by_key(|value| {
+                        let Value::Str(sid) = *value else {
+                            return (1, 0);
+                        };
+                        let text = self.heap.get_str(sid);
+                        match text.parse::<u32>() {
+                            Ok(index) if index < u32::MAX && text == index.to_string() => {
+                                (0, index)
+                            }
+                            _ => (1, 0),
+                        }
+                    });
                 }
                 Value::Obj(self.heap.alloc_array(keys))
             }
@@ -1299,6 +1312,16 @@ impl Vm {
                 {
                     let owned = args.to_vec();
                     return super::dom_abort::handle_abort_api(id, this_val, &owned, &state, self);
+                }
+                if (1112..=1129).contains(&id)
+                    && let Some((_state, document)) = self.dom_state.clone()
+                {
+                    let owned = args.to_vec();
+                    return if (1112..=1115).contains(&id) {
+                        super::dom_cssom::handle_adopted_api(id, this_val, &owned, &document, self)
+                    } else {
+                        super::dom_cssom::handle_sheet_api(id, this_val, &owned, &document, self)
+                    };
                 }
                 if (1088..=1090).contains(&id)
                     && let Some((state, document)) = self.dom_state.clone()

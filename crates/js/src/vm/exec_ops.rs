@@ -303,6 +303,16 @@ impl Vm {
                         Some((Value::Accessor(aid), _)) => {
                             self.invoke_setter(aid, Value::Obj(id), v);
                         }
+                        _ if self.style_decl_node(id).is_some()
+                            && let Some((_state, document)) = self.dom_state.clone()
+                            && let Some(nid) = self.style_decl_node(id) =>
+                        {
+                            let name = self.heap.get_str(key);
+                            let text = v.format(&self.heap);
+                            if !super::dom_style::style_dynamic_set(&document, nid, &name, &text) {
+                                self.heap.set_index(id, i, v);
+                            }
+                        }
                         _ => self.heap.set_index(id, i, v),
                     }
                 }
