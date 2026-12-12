@@ -187,7 +187,18 @@ host (`createDocumentFragment`/`createElement` + copia de métodos,
 lookup de descriptores directo por shape (§ anterior) y guard barato en
 `ensure_media_for_result`.
 
-Vías descartadas con mediciónreadlink: (1) split perezoso del bloque de
+Un hallazgo de fidelidad salió de este perfil: el IIFE de stubs de
+`prelude_after` abortaba en runtime (`ReferenceError: Range/Highlight is
+not defined`) porque declaraba `Range`/`Highlight` como declaraciones de
+función en bloque, que esta VM no liga fuera de su bloque. Todo lo que iba
+después en el IIFE (`getAnimations`, `escape`, `HTMLCollection`, …) nunca
+llegaba a instalarse. Arreglado convirtiéndolas en expresiones de función
+y guardando el relleno `CSS.highlights` con try/catch (`0b1c7364`);
+verificado en vivo (`Range`/`createRange`/`getAnimations`/`escape`
+presentes, PNG md5 idénticos). El coste ahora visible (~15 ms más de
+setup) es el trabajo que antes se saltaba por aborto, no una regresión.
+
+Vías descartadas con medición: (1) split perezoso del bloque de
 stubs completo — regresión medida (scripting 74-86 ms) porque los bare
 identifiers internos (`Range`, `Document`, …) se resolvían contra accessors
 durante la propia instalación; (2) mixin `Element` perezoso — sin ganancia
