@@ -2,7 +2,13 @@
 
 use super::*;
 
-use super::shape_metrics::{cached_glyph_metric, cached_notdef_metric};
+use super::shape_metrics::{cached_notdef_metric, fallback_advance};
+
+/// Per-round parsed faces by chain index, for unlocked glyph parsing.
+type ParsedFaces<'a> = std::collections::HashMap<usize, Option<ttf_parser::Face<'a>>>;
+
+/// `(chain font index, char)` → parsed `(glyph id, advance)` metric, if any.
+type ParsedGlyphs = Vec<((usize, char), Option<(u16, u16)>)>;
 
 impl FontDatabase {
     /// Rendering-facing font resolution: an unknown explicit family must fall back to the
@@ -228,64 +234,153 @@ impl FontDatabase {
         };
         // Cache glyph id and advance per face and character: parsing the sfnt bytes
         // dominated repeated measurement of unique table-cell words (#1899).
-        let mut cache = self
-            .glyph_cache
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let notdef = cached_notdef_metric(&mut cache, &chain[0]);
+        //
+        // The cache lock is only held for peek/insert rounds: face parses
+        // and fallback face scans (the expensive parts) run unlocked so
+        // parallel measurers don't serialize on them. Resolution order and
+        // cached values are exactly as the single-lock version: per char,
+        // the first chain face covering it with a glyph wins; a cached
+        // absent verdict moves to the next face; exhausted chains fall
+        // back to a database-wide face search, then to .notdef.
         let mut resolved: HashMap<char, (u16, u16)> = HashMap::new();
+        let mut seen: std::collections::HashSet<char> = std::collections::HashSet::new();
+        // (char, next chain font index to try) still awaiting a verdict.
+        let mut pending: Vec<(char, usize)> = Vec::new();
+        let notdef = {
+            let mut cache = self
+                .glyph_cache
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let notdef = cached_notdef_metric(&mut cache, &chain[0]);
+            for ch in text.chars() {
+                if !seen.insert(ch) {
+                    continue;
+                }
+                if ch.is_control() {
+                    // Line breaks and other control characters have no visible glyph:
+                    // scanning every system font for one cost seconds on real sites (#1899).
+                    // Ordinary spaces keep their real advance from the face chain.
+                    resolved.insert(ch, notdef);
+                } else {
+                    pending.push((ch, 0));
+                }
+            }
+            notdef
+        };
         // Fallback faces found for characters outside the chain. Kept only so a face
         // repeated across characters is deduplicated exactly as before; its metrics
         // are the ones the first occurrence resolved.
         let mut extras: Vec<Font> = Vec::new();
-        for ch in text.chars() {
-            if resolved.contains_key(&ch) {
-                continue;
-            }
-            if ch.is_control() {
-                // Line breaks and other control characters have no visible glyph:
-                // scanning every system font for one cost seconds on real sites (#1899).
-                // Ordinary spaces keep their real advance from the face chain.
-                resolved.insert(ch, notdef);
-                continue;
-            }
-            let mut found = None;
-            for font in chain.iter() {
-                if !font.covers_codepoint(ch) {
-                    continue;
+        while !pending.is_empty() {
+            // Round under the lock: resolve from cache, queue parses for
+            // uncached (face, char) pairs, collect exhausted chars.
+            let mut to_parse: Vec<(usize, char)> = Vec::new();
+            let mut fallback_chars: Vec<char> = Vec::new();
+            let mut still_pending: Vec<(char, usize)> = Vec::new();
+            {
+                let cache = self
+                    .glyph_cache
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                for &(ch, start_idx) in &pending {
+                    let mut state = 0u8; // 0 = exhausted, 1 = queued parse, 2 = resolved
+                    for (fi, font) in chain.iter().enumerate().skip(start_idx) {
+                        if !font.covers_codepoint(ch) {
+                            continue;
+                        }
+                        match cache.get(&font.glyph_cache_key(ch)) {
+                            Some(Some((_, advance))) => {
+                                resolved.insert(ch, (*advance, font.units_per_em));
+                                state = 2;
+                                break;
+                            }
+                            Some(None) => continue,
+                            None => {
+                                to_parse.push((fi, ch));
+                                still_pending.push((ch, fi + 1));
+                                state = 1;
+                                break;
+                            }
+                        }
+                    }
+                    if state == 1 {
+                        // queued above
+                    } else if state == 0 {
+                        fallback_chars.push(ch);
+                    }
                 }
-                if let Some((_, advance)) = cached_glyph_metric(&mut cache, font, ch) {
-                    found = Some((advance, font.units_per_em));
+            }
+            if to_parse.is_empty() {
+                // No parses queued: remaining work is only fallback chars.
+                pending = still_pending;
+                if pending.is_empty() {
+                    for ch in fallback_chars {
+                        let hit =
+                            self.find_fallback_face_for_char(ch, chain.as_slice(), weight, style);
+                        match hit {
+                            Some((font, gid)) => {
+                                let advance = fallback_advance(self, &font, ch, gid);
+                                let units_per_em =
+                                    match extras.iter().position(|existing| *existing == font) {
+                                        Some(position) => extras[position].units_per_em,
+                                        None => {
+                                            let units_per_em = font.units_per_em;
+                                            extras.push(font);
+                                            units_per_em
+                                        }
+                                    };
+                                resolved.insert(ch, (advance, units_per_em));
+                            }
+                            None => {
+                                resolved.insert(ch, notdef);
+                            }
+                        }
+                    }
                     break;
                 }
+                continue;
             }
-            if let Some(hit) = found {
-                resolved.insert(ch, hit);
-            } else if let Some((font, gid)) =
-                self.find_fallback_face_for_char(ch, chain.as_slice(), weight, style)
+            // Parse queued faces unlocked (one parse per distinct face).
+            let mut faces: ParsedFaces<'_> = std::collections::HashMap::new();
+            let mut parsed: ParsedGlyphs = Vec::with_capacity(to_parse.len());
+            for &(fi, ch) in &to_parse {
+                let face = faces.entry(fi).or_insert_with(|| chain[fi].ttf_face().ok());
+                let metric = face.as_ref().and_then(|face| {
+                    let gid = face.glyph_index(ch)?;
+                    Some((gid.0, face.glyph_hor_advance(gid).unwrap_or(0)))
+                });
+                parsed.push(((fi, ch), metric));
+            }
+            // Insert into the cache and resolve what the parses settled.
             {
-                let advance = cached_glyph_metric(&mut cache, &font, ch)
-                    .map(|(_, advance)| advance)
-                    .or_else(|| {
-                        font.ttf_face()
-                            .ok()
-                            .and_then(|face| face.glyph_hor_advance(ttf_parser::GlyphId(gid)))
-                    })
-                    .unwrap_or(0);
-                let units_per_em = match extras.iter().position(|existing| *existing == font) {
-                    Some(position) => extras[position].units_per_em,
-                    None => {
-                        let units_per_em = font.units_per_em;
-                        extras.push(font);
-                        units_per_em
+                let mut cache = self
+                    .glyph_cache
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                for &((fi, ch), metric) in &parsed {
+                    cache.entry(chain[fi].glyph_cache_key(ch)).or_insert(metric);
+                    if let Some((_, advance)) = metric {
+                        resolved.insert(ch, (advance, chain[fi].units_per_em));
                     }
-                };
-                resolved.insert(ch, (advance, units_per_em));
-            } else {
-                resolved.insert(ch, notdef);
+                }
             }
+            // Chars whose parse came back absent continue with the next
+            // chain font (their cursor already sits past the parsed face);
+            // chars the parse settled are done. Fallback chars from this
+            // round join the next round's exhausted set via still_pending
+            // cursors that reach the chain end.
+            pending = still_pending
+                .into_iter()
+                .filter(|&(ch, _)| !resolved.contains_key(&ch))
+                .collect();
+            // Chars that exhausted the chain without queueing a parse in
+            // this round are handled by the to_parse.is_empty() path next
+            // iteration only if still_pending carried them; exhausted ones
+            // went to fallback_chars above and are requeued here when no
+            // parses were queued. When parses were queued, exhausted chars
+            // wait one round (still_pending excludes them), so re-add them.
+            pending.extend(fallback_chars.into_iter().map(|ch| (ch, chain.len())));
         }
-        drop(cache);
         let mut width = 0.0f32;
         for ch in text.chars() {
             let (advance, units_per_em) = resolved[&ch];

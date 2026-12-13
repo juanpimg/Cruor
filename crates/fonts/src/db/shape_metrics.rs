@@ -40,23 +40,49 @@ impl FontDatabase {
             .then(|| Arc::clone(&entry.chain))
     }
 }
-/// Returns the cached `(glyph id, advance units)` for `ch` in `font`, parsing the
-/// face only on the first lookup.
-pub(super) fn cached_glyph_metric(
-    cache: &mut GlyphMetricCache,
-    font: &Font,
-    ch: char,
-) -> Option<(u16, u16)> {
+/// Advance for a fallback-resolved glyph, mirroring the original
+/// single-lock computation: trust a cached metric when present, else
+/// compute the glyph-index metric, else the search-provided glyph id's
+/// advance; a computed metric is inserted into the cache when absent.
+/// Runs unlocked except for short peek/insert rounds.
+pub(super) fn fallback_advance(db: &FontDatabase, font: &Font, ch: char, gid: u16) -> u16 {
     let key = font.glyph_cache_key(ch);
-    if let Some(entry) = cache.get(&key) {
-        return *entry;
+    let peeked = {
+        let cache = db
+            .glyph_cache
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        cache.get(&key).copied()
+    };
+    match peeked {
+        Some(Some((_, advance))) => advance,
+        Some(None) => font
+            .ttf_face()
+            .ok()
+            .and_then(|face| face.glyph_hor_advance(ttf_parser::GlyphId(gid)))
+            .unwrap_or(0),
+        None => {
+            let computed = font.ttf_face().ok().and_then(|face| {
+                let g = face.glyph_index(ch)?;
+                Some((g.0, face.glyph_hor_advance(g).unwrap_or(0)))
+            });
+            {
+                let mut cache = db
+                    .glyph_cache
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                cache.entry(key).or_insert(computed);
+            }
+            computed
+                .map(|(_, advance)| advance)
+                .or_else(|| {
+                    font.ttf_face()
+                        .ok()
+                        .and_then(|face| face.glyph_hor_advance(ttf_parser::GlyphId(gid)))
+                })
+                .unwrap_or(0)
+        }
     }
-    let entry = font.ttf_face().ok().and_then(|face| {
-        let gid = face.glyph_index(ch)?;
-        Some((gid.0, face.glyph_hor_advance(gid).unwrap_or(0)))
-    });
-    cache.insert(key, entry);
-    entry
 }
 
 /// Advance and em size of the face's `.notdef` glyph.
