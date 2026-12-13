@@ -492,6 +492,28 @@ El flip de default se revirtió sin commitear; queda como trabajo
 futuro localizar la etapa paralela que introduce la diferencia
 (layout/paint/raster) si se quiere el default rápido con identidad.
 
+### Resto sin perfilar del resolve secuencial: anatomía de `hints`
+
+Timers por segmento sobre wiki_tls_en (resolve secuencial 243 ms
+tras memoización; probes temporales retirados): el segmento
+inline+hints medía 18,5 ms, desglosado en parse de `style=` inline
+10,5 ms en solo 555 elementos (~19 µs/parse; resuelto con la caché
+de parseos inline) y `presentational_declarations` 9,0 ms sobre
+11754 elementos (~0,77 µs/elemento). Dos intentos sobre ese resto,
+ambos revertidos por neutros al medir el total: (1) matching de
+clases/id/`dir` sobre unidades UTF-16 sin decodificar (el
+`get_attribute` solo asigna cuando el atributo existe); (2) fusión
+de los tres walks de ancestros de celda (cellpadding/align/valign)
+en uno solo. La medición fina lo explica: `parse_list_of_declarations`
+acumula solo 0,42 ms en 66 llamadas en todo el pase — el coste de
+hints es difuso por elemento (gates por nombre de etiqueta, scans
+de atributos, walks cortos de 3-4 ancestros), sin un hotspot.
+`sharing.record()` sí pagó: su `build_context` eager costaba
+~14 ms; ahora el contexto se construye solo en el primer probe
+cross-parent (commit lazy-record). Quedan ~43 ms del driver
+(traversal, inserts en mapas, `insert_node_derived_key`) sin
+atribuir a un segmento único.
+
 ## Conclusión
 
 El hueco más grande es el rendimiento de JS en páginas reales, y la palanca
