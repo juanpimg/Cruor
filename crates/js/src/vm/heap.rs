@@ -132,6 +132,9 @@ impl Heap {
     #[must_use]
     pub fn str_eq_ascii(&self, id: StrId, lit: &str) -> bool {
         let units = self.get_units(id);
+        // O(1) length reject first: most property keys differ in length
+        // from the literal being tested, so this avoids the byte scan
+        // entirely on the common mismatch path.
         if units.len() != lit.len() {
             return false;
         }
@@ -365,6 +368,23 @@ impl Heap {
         let mut is_receiver = true;
         while let Some(obj_id) = cur {
             let obj = self.object(obj_id)?;
+            // Fast path: a real own slot wins over the synthetic
+            // array-length / typed-prop readings below (mirrors the
+            // previous order for named slots, which were checked after
+            // only those two special cases on the receiver).
+            if let Some(&slot) = self.shapes[obj.shape.0 as usize].props.get(&key) {
+                let val = obj
+                    .slots
+                    .get(slot as usize)
+                    .copied()
+                    .unwrap_or(Value::Undefined);
+                let cache_info = if is_receiver {
+                    Some((obj.shape, slot))
+                } else {
+                    None
+                };
+                return Some((val, cache_info));
+            }
             if is_receiver
                 && let Some(elems) = &obj.array_elements
                 && self.str_eq_ascii(key, "length")
