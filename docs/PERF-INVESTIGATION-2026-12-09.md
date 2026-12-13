@@ -625,6 +625,22 @@ ningún campo fuera — un campo olvidado = compartir estilos
 distintos en silencio. Riesgo desproporcionado para ~11 ms por
 página grande: se deja la verificación por igualdad exacta.
 
+### decode_parse: tokenize 52 % / tree-build 48 %, ambos difusos
+
+Re-batch de fases sobre el HEAD actual (100 fixtures): layout
+2222 ms, decode_parse 1956 ms, images 1950 ms, styles 1934 ms,
+scripting 1918 ms (sumas; total 15388 ms frente a 18473 ms del
+batch anterior). En wiki_tls_en (1,46 MB), test temporal
+tokenize-only vs parse completo: tokenize 68,8 ms (52 %) y
+tree-build ~64 ms (48 %) de ~133 ms. El tokenizer ya tiene fast
+path de corridas de texto (`consume_data_run`); el tree-build
+reparte su coste entre creación de elementos (~35k nodos),
+conversión de atributos a unidades WTF-16 y la maquinaria de
+modos de inserción por token, sin un hotspot único ≥3 ms
+identificado (los clones de valores de atributo en la inserción
+cuestan ~1-2 ms estimados). Se documenta el reparto y se cierra
+la línea sin cambios de código.
+
 ## Conclusión
 
 El hueco más grande es el rendimiento de JS en páginas reales, y la palanca
