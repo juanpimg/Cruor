@@ -135,15 +135,15 @@ pub fn replace_inline_svgs(
         replaced_elements: Vec::new(),
         warnings: Vec::new(),
     };
-    let candidates = collect_inline_svgs(document);
+    let (candidates, symbols) = collect_svgs_and_symbols(document);
     let candidate_count = candidates.len();
     // Resolve host styles (inherited `color` and the author's box) while the original SVG
     // nodes are still in the tree, before replacement, so the CSS cascade sees their real
     // parents and their type/descendant selectors still match.
     let host_styles = host_style::resolve(document, &candidates, styles);
-    // Symbols live in the document, not in the fragment: `<use href="#icon">` in one SVG
-    // points at a `<symbol>` of the sprite in another (SVG 2 §14.1).
-    let symbols = symbols::document_symbols(document);
+    // Symbols were collected alongside the candidates above (same pass):
+    // `<use href="#icon">` in one SVG points at a `<symbol>` of the sprite
+    // in another (SVG 2 §14.1).
     let cap = max_inline_svgs;
     let mut total_bytes = 0usize;
     let mut limit_warned = false;
@@ -162,7 +162,8 @@ pub fn replace_inline_svgs(
             report.skipped += 1;
             continue;
         }
-        if inline_svg_depth(document, node_id) > MAX_INLINE_SVG_DEPTH {
+        let (svg_depth, svg_nodes) = inline_svg_depth_and_count(document, node_id);
+        if svg_depth > MAX_INLINE_SVG_DEPTH {
             report.skipped += 1;
             report.warnings.push(format!(
                 "inline <svg> #{} left untouched: subtree depth exceeds {MAX_INLINE_SVG_DEPTH}",
@@ -170,7 +171,7 @@ pub fn replace_inline_svgs(
             ));
             continue;
         }
-        if inline_svg_node_count(document, node_id) > MAX_INLINE_SVG_NODES {
+        if svg_nodes > MAX_INLINE_SVG_NODES {
             report.skipped += 1;
             report.warnings.push(format!(
                 "inline <svg> #{} left untouched: subtree exceeds {MAX_INLINE_SVG_NODES} nodes",
@@ -236,60 +237,68 @@ pub fn replace_inline_svgs(
     report
 }
 
-/// Collects top-level inline SVGs (SVG namespace, not nested inside another `<svg>`).
-fn collect_inline_svgs(document: &Document) -> Vec<NodeId> {
+/// Collects top-level inline SVGs (SVG namespace, not nested inside another
+/// `<svg>`) and the document's `<symbol>` fragments in a single walk.
+/// `<use href="#id">` resolves against SVG elements in the document; an HTML
+/// element with an id cannot be a valid target and serializing its whole
+/// subtree made a separate scan O(document bytes) on pages with large ids.
+fn collect_svgs_and_symbols(
+    document: &Document,
+) -> (Vec<NodeId>, std::collections::HashMap<String, String>) {
     let mut candidates = Vec::new();
+    let mut symbols = std::collections::HashMap::new();
     for node_id in document.descendants(document.root()) {
         let Some(element) = document.node(node_id).as_element() else {
             continue;
         };
-        if element.namespace != Namespace::Svg || element.local_name != "svg" {
+        if element.namespace != Namespace::Svg {
             continue;
         }
-        let nested = document.ancestors(node_id).any(|ancestor| {
-            document
-                .node(ancestor)
-                .as_element()
-                .is_some_and(|el| el.namespace == Namespace::Svg)
-        });
-        if !nested {
-            candidates.push(node_id);
+        if element.local_name == "svg" {
+            let nested = document.ancestors(node_id).any(|ancestor| {
+                document
+                    .node(ancestor)
+                    .as_element()
+                    .is_some_and(|el| el.namespace == Namespace::Svg)
+            });
+            if !nested {
+                candidates.push(node_id);
+            }
+            continue;
+        }
+        let Some(id_attr) = element.attributes.iter().find(|a| a.local_name == "id") else {
+            continue;
+        };
+        let id = id_attr.value_str();
+        if symbols.contains_key(&id) {
+            continue;
+        }
+        let markup = megi_html::serialize_outer_html(document, node_id);
+        if markup.len() <= MAX_INLINE_SVG_BYTES {
+            symbols.insert(id, markup);
         }
     }
-    candidates
+    (candidates, symbols)
 }
 
-/// Number of DOM nodes in the subtree rooted at `root_id`, stopping one past the cap.
-fn inline_svg_node_count(document: &Document, root_id: NodeId) -> usize {
+/// Maximum nesting depth and node count of the subtree rooted at
+/// `root_id`, computed in one traversal (the caller checks both caps).
+fn inline_svg_depth_and_count(document: &Document, root_id: NodeId) -> (usize, usize) {
     let mut count = 0usize;
-    let mut stack = vec![root_id];
-    while let Some(node_id) = stack.pop() {
+    let mut maximum = 0usize;
+    let mut stack = vec![(root_id, 0usize)];
+    while let Some((node_id, depth)) = stack.pop() {
+        maximum = maximum.max(depth);
         count += 1;
-        if count > MAX_INLINE_SVG_NODES {
-            break;
-        }
         let mut child = document.try_node(node_id).and_then(|node| node.first_child);
         while let Some(child_id) = child {
-            stack.push(child_id);
+            stack.push((child_id, depth + 1));
             child = document
                 .try_node(child_id)
                 .and_then(|node| node.next_sibling);
         }
     }
-    count
-}
-
-/// Iterative maximum nesting depth of the subtree rooted at `root_id`.
-fn inline_svg_depth(document: &Document, root_id: NodeId) -> usize {
-    let mut maximum = 0usize;
-    let mut stack = vec![(root_id, 0usize)];
-    while let Some((node_id, depth)) = stack.pop() {
-        maximum = maximum.max(depth);
-        for child in document.children(node_id) {
-            stack.push((child, depth + 1));
-        }
-    }
-    maximum
+    (maximum, count)
 }
 
 /// Serializes the inline SVG to standalone SVG markup (repairing `xmlns` declarations and
