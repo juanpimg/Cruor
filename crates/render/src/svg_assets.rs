@@ -28,7 +28,7 @@
 //! `background-image: url(*.svg)` is rasterized at the intrinsic size too and then stretched
 //! into the element's padding box by paint (the same rule as PNG backgrounds).
 
-use megi_svg::{Limits, SvgError, SvgOptions};
+use megi_svg::{Limits, SvgError};
 
 /// Render-side cap on the rasterized SVG area: 16 Mpx (64 MiB of RGBA8). Intrinsic sizes
 /// above this are rejected with a warning rather than risking an allocation spike.
@@ -130,54 +130,16 @@ pub(crate) fn render(
     fonts: Option<&megi_fonts::FontDatabase>,
 ) -> Result<RenderedSvg, SvgError> {
     let limits = render_limits();
-    let started = std::time::Instant::now();
-    let intrinsic = megi_svg::intrinsic_size_with_limits(bytes, &limits)?;
-    let intrinsic_time = started.elapsed();
-    let mut width = intrinsic.0.ceil().max(1.0);
-    let mut height = intrinsic.1.ceil().max(1.0);
-    // Browser logos (e.g. WHATWG's browser-logos/*.svg) declare a huge viewBox
-    // but are displayed at ~11px. Rasterizing at the viewBox size blows the
-    // pixel cap and drops the image entirely (#1922). Clamp the raster to a
-    // bounded dimension while keeping `intrinsic` for layout: CSS width/height
-    // still stretches the bitmap to the real box.
+    // One parse+build pass yields both the intrinsic size (for layout) and
+    // the raster; the previous sequence parsed and built the whole SVG
+    // twice just to measure it first. Browser logos (e.g. WHATWG's
+    // browser-logos/*.svg) declare a huge viewBox but display at ~11px, so
+    // the raster dimension is clamped while `intrinsic` keeps the real
+    // size for layout stretched by CSS.
     const MAX_RASTER_DIMENSION: f32 = 1024.0;
-    if width > MAX_RASTER_DIMENSION || height > MAX_RASTER_DIMENSION {
-        let scale = MAX_RASTER_DIMENSION / width.max(height);
-        width = (width * scale).ceil().max(1.0);
-        height = (height * scale).ceil().max(1.0);
-    }
-    if !width.is_finite() || !height.is_finite() {
-        return Err(SvgError::Invalid("non-finite intrinsic size".to_owned()));
-    }
-    if width > limits.max_dimension as f32 || height > limits.max_height as f32 {
-        return Err(SvgError::Limit(format!(
-            "intrinsic size {width}x{height} px exceeds the raster limits"
-        )));
-    }
-    if u64::from(width as u32).saturating_mul(u64::from(height as u32)) > limits.max_pixels {
-        return Err(SvgError::Limit(format!(
-            "intrinsic size {width}x{height} px exceeds the {}-pixel render cap",
-            limits.max_pixels
-        )));
-    }
-    let render_started = std::time::Instant::now();
-    let raster = megi_svg::render_svg_with_limits_and_fonts(
-        bytes,
-        &SvgOptions {
-            width: Some(width as u32),
-            height: Some(height as u32),
-        },
-        &limits,
-        fonts,
-    )?
-    .into_rgba_image()?;
-    if std::env::var_os("MEGI_SVG_TRACE").is_some() {
-        eprintln!(
-            "svg_assets: intrinsic={:?} render={:?}",
-            intrinsic_time,
-            render_started.elapsed()
-        );
-    }
+    let (image, intrinsic) =
+        megi_svg::render_svg_with_intrinsic_clamped(bytes, &limits, fonts, MAX_RASTER_DIMENSION)?;
+    let raster = image.into_rgba_image()?;
     Ok(RenderedSvg { intrinsic, raster })
 }
 
