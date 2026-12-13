@@ -278,6 +278,19 @@ overhead fijo no está en el fetch/dispatch sino en el trabajo por-op
 (`exec_op` y helpers), y tocarlo sin perfilador (perf bloqueado por
 `perf_event_paranoid=3` en esta máquina) sería a ciegas.
 
+### `arguments` perezoso: descartado (eval directo)
+
+Se intentó materializar el array `arguments` solo cuando el cuerpo lo
+consume (flag `uses_arguments` en el chunk + detección en el compilador).
+Las variantes directas, anidadas, `typeof`, constructores y `bind/apply`
+pasaban, pero `eval("arguments.length")` dentro de una función seguía
+fallando con `ReferenceError: arguments is not defined` incluso
+restaurando limpio (es un gap preexistente de la ruta `eval_dynamic`,
+que corre con entorno vacío). Sin una ruta de eval que herede registros
+del llamante, el ahorro no compensa el riesgo de corrección. Revertido
+sin commitear; la superficie queda documentada en el probe
+`/tmp/opencode/args_probe_min.html` (solo falla la variante eval).
+
 ## Conclusión
 
 El hueco más grande es el rendimiento de JS en páginas reales, y la palanca
