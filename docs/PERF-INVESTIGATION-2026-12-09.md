@@ -601,6 +601,30 @@ tamaño de visualización (cambia el filtrado y rompe la identidad
 PNG) o un rasterizador SIMD/tramos analíticos con redondeo
 distinto al actual. Se deja el scanline como suelo aceptado.
 
+### Internado de estilos en el tree-build: fingerprint demasiado parcial para saltar el eq
+
+Medición dentro de `StyleCache::intern` (zig_learn: 19894
+llamadas, 19959 comparaciones, 10,9 ms — casi todas caen a la
+igualdad profunda porque `shares_allocation_with` rara vez
+acierta entre estilos calculados por elemento): la salida obvia
+sería confiar en la fingerprint como identidad (hay precedente:
+la caché de estilos de cascada ya confía en un hash u128 de
+declaraciones). Auditada `compute_fingerprint` contra los campos
+del struct, mezcla solo ~35 de ~85 campos: faltan `top/right/
+bottom/left`, `z_index`, `overflow_x/y` por separado,
+`border_color/style`, tablas, fondos y capas completas
+(`background_layers`, `mask_layers`, `box_shadows`, `filter`,
+`aspect_ratio`…), todo flex/grid, `calc_lengths` (salvo un flag),
+el contenido de `font_family` (solo su longitud),
+`custom_properties`, `line_height_factor`, `vertical_align`,
+`text_decoration`, `list_style_*`, `color_scheme`, outline,
+`transform(_origin)`, y el contenido de counters (solo
+longitudes). Ampliarla a cobertura total u128 exige auditar cada
+sub-estructura (capas, sombras, filtros, templates…) sin dejar
+ningún campo fuera — un campo olvidado = compartir estilos
+distintos en silencio. Riesgo desproporcionado para ~11 ms por
+página grande: se deja la verificación por igualdad exacta.
+
 ## Conclusión
 
 El hueco más grande es el rendimiento de JS en páginas reales, y la palanca
