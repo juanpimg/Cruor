@@ -366,6 +366,20 @@ hueco exacto restante: registrar los spans que contiene cada chunk de
 programa ya compilado (índice inverso chunk→spans) en `compile_program`,
 no solo poblar desde cuerpos individuales.
 
+### Índice inverso chunk→spans desde compile_program: sin consumidor
+
+Quinto intento sobre el mismo hueco, ahora en la dirección pedida:
+propagar el span a `FunctionBody::Eager` (parser con `prev_span`, async
+y sintéticos) y registrar el origen al compilar eager, para reutilizar
+el chunk top-level al invocar la closure. El contador de compilaciones
+lazy en realm real se mantuvo en 35: los IIFEs grandes no pasan por
+`ensure_compiled` como clones lazy en el momento de la re-invocación
+(entran como chunk de programa vía `eval`), así que el registro eager
+sigue sin consumidor en esta ruta. Revertido sin commitear (6 ficheros).
+El hueco exacto restante: registrar qué spans contiene cada chunk de
+programa ya compilado (índice inverso chunk→spans poblado en
+`compile_program` desde el AST completo, no desde cuerpos individuales).
+
 ## Conclusión
 
 El hueco más grande es el rendimiento de JS en páginas reales, y la palanca
