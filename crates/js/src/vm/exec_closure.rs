@@ -57,7 +57,12 @@ impl Vm {
         let mut scope = frame.env;
         let mut found = false;
         while let Some(env) = scope {
-            if self.heap.get_prop(env, name).is_some() {
+            // Own-only per level: this loop already walks the env chain,
+            // so a full get_prop per level re-walked every suffix
+            // (quadratic on a miss, the common `typeof` probe path).
+            // Env objects are plain (see exec_get_var), so own slots are
+            // the only readings the chain walk can resolve.
+            if self.heap.get_own_prop(env, name).is_some() {
                 found = true;
                 break;
             }
