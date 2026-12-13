@@ -641,6 +641,21 @@ identificado (los clones de valores de atributo en la inserción
 cuestan ~1-2 ms estimados). Se documenta el reparto y se cierra
 la línea sin cambios de código.
 
+### Layout tras el two-phase de fuentes: reparto actual
+
+Re-medición (zig_learn / wiki_tls_en, timers temporales):
+zig_learn tree 63,6 ms + block 215,7 ms (shaping: 61282 llamadas,
+372 ms CPU agregados entre workers — el lock de glifos ya no se
+mantiene durante parseos ni scans fallback, pero la máquina
+compartida con otros agentes varía ±20 % entre sesiones y no
+permite atribuir el delta con fiabilidad); wiki_tls_en final:
+tree 32,8 ms + block 151,6 ms (35103 llamadas, 129 ms).
+El tree-build (32-64 ms) se reparte entre internado de estilos
+(~11 ms de igualdades profundas en zig, ver auditoría de
+fingerprint), creación de cajas y fixups, sin un hotspot único
+restante. Se cierra la línea de layout sin más cambios: lo que
+queda es suelo por-elemento del pipeline.
+
 ## Conclusión
 
 El hueco más grande es el rendimiento de JS en páginas reales, y la palanca
