@@ -114,21 +114,20 @@ pub(super) fn unescape_string_units(raw: &str) -> Vec<u16> {
 /// `\uHHHH` pushes its unit verbatim, so surrogate pairs form naturally
 /// and lone halves survive.
 pub(super) fn decode_escapes(inner: &str) -> Vec<u16> {
-    let chars: Vec<char> = inner.chars().collect();
+    // Streaming over a peekable char iterator: the previous form first
+    // collected every char into a Vec (a full extra alloc + pass over
+    // multi-hundred-KB string literals). Semantics are unchanged.
+    let mut chars = inner.chars().peekable();
     let mut out: Vec<u16> = Vec::with_capacity(inner.len());
-    let mut i = 0_usize;
-    while i < chars.len() {
-        let c = chars[i];
-        i += 1;
+    while let Some(c) = chars.next() {
         if c != '\\' {
             let mut buf = [0u16; 2];
             out.extend_from_slice(c.encode_utf16(&mut buf));
             continue;
         }
-        let Some(esc) = chars.get(i).copied() else {
+        let Some(esc) = chars.next() else {
             break;
         };
-        i += 1;
         match esc {
             'n' => out.push(10),
             'r' => out.push(13),
@@ -144,10 +143,10 @@ pub(super) fn decode_escapes(inner: &str) -> Vec<u16> {
                 let mut value = esc.to_digit(8).unwrap_or(0);
                 let max_more = if value <= 3 { 2 } else { 1 };
                 for _ in 0..max_more {
-                    match chars.get(i) {
+                    match chars.peek() {
                         Some(&d @ '0'..='7') => {
                             value = value * 8 + d.to_digit(8).unwrap_or(0);
-                            i += 1;
+                            chars.next();
                         }
                         _ => break,
                     }
@@ -161,14 +160,13 @@ pub(super) fn decode_escapes(inner: &str) -> Vec<u16> {
             '$' => out.push(36),
             '\n' => {}
             '\r' => {
-                if chars.get(i) == Some(&'\n') {
-                    i += 1;
+                if chars.peek() == Some(&'\n') {
+                    chars.next();
                 }
             }
             'x' => {
-                let a = chars.get(i).copied();
-                let b = chars.get(i + 1).copied();
-                i += usize::from(a.is_some()) + usize::from(b.is_some());
+                let a = chars.next();
+                let b = chars.next();
                 if let (Some(a), Some(b)) = (a, b)
                     && let Ok(v) = u8::from_str_radix(&format!("{a}{b}"), 16)
                 {
@@ -178,18 +176,18 @@ pub(super) fn decode_escapes(inner: &str) -> Vec<u16> {
             // ECMA-262 §11.8.4: `\uHHHH` is one code unit (surrogate halves
             // preserved verbatim); `\u{...}` is one code point.
             'u' => {
-                if chars.get(i) == Some(&'{') {
-                    i += 1;
+                if chars.peek() == Some(&'{') {
+                    chars.next();
                     let mut hex = String::new();
-                    while let Some(&ch) = chars.get(i) {
+                    while let Some(&ch) = chars.peek() {
                         if ch == '}' {
                             break;
                         }
                         hex.push(ch);
-                        i += 1;
+                        chars.next();
                     }
-                    if chars.get(i) == Some(&'}') {
-                        i += 1;
+                    if chars.peek() == Some(&'}') {
+                        chars.next();
                     }
                     match u32::from_str_radix(&hex, 16).ok().and_then(char::from_u32) {
                         Some(character) => {
@@ -201,9 +199,8 @@ pub(super) fn decode_escapes(inner: &str) -> Vec<u16> {
                 } else {
                     let mut hex = String::with_capacity(4);
                     for _ in 0..4 {
-                        if let Some(digit) = chars.get(i).copied() {
+                        if let Some(digit) = chars.next() {
                             hex.push(digit);
-                            i += 1;
                         }
                     }
                     if let Ok(value) = u32::from_str_radix(&hex, 16) {
@@ -288,4 +285,166 @@ pub(super) fn parse_number(raw: &str) -> Option<f64> {
         return u128::from_str_radix(&cleaned, 8).ok().map(|v| v as f64);
     }
     cleaned.parse::<f64>().ok()
+}
+
+#[cfg(test)]
+mod decode_differential_tests {
+    /// Reference implementation: the pre-streaming algorithm (collect all
+    /// chars into a Vec, then index), kept verbatim for differential tests.
+    fn decode_escapes_old(inner: &str) -> Vec<u16> {
+        let chars: Vec<char> = inner.chars().collect();
+        let mut out: Vec<u16> = Vec::with_capacity(inner.len());
+        let mut i = 0_usize;
+        while i < chars.len() {
+            let c = chars[i];
+            i += 1;
+            if c != '\\' {
+                let mut buf = [0u16; 2];
+                out.extend_from_slice(c.encode_utf16(&mut buf));
+                continue;
+            }
+            let Some(esc) = chars.get(i).copied() else {
+                break;
+            };
+            i += 1;
+            match esc {
+                'n' => out.push(10),
+                'r' => out.push(13),
+                't' => out.push(9),
+                // ECMA-262 §12.9.3: \b U+0008, \f U+000C, \v U+000B.
+                'b' => out.push(8),
+                'f' => out.push(12),
+                'v' => out.push(11),
+                '0'..='7' => {
+                    // Annex B legacy octal escape: up to three octal digits
+                    // when the first is 0..3, two when it is 4..7. A `0`
+                    // followed by 8/9 stays NUL and leaves the digit literal.
+                    let mut value = esc.to_digit(8).unwrap_or(0);
+                    let max_more = if value <= 3 { 2 } else { 1 };
+                    for _ in 0..max_more {
+                        match chars.get(i) {
+                            Some(&d @ '0'..='7') => {
+                                value = value * 8 + d.to_digit(8).unwrap_or(0);
+                                i += 1;
+                            }
+                            _ => break,
+                        }
+                    }
+                    out.push(value as u16);
+                }
+                '\\' => out.push(92),
+                '\'' => out.push(39),
+                '"' => out.push(34),
+                '`' => out.push(96),
+                '$' => out.push(36),
+                '\n' => {}
+                '\r' => {
+                    if chars.get(i) == Some(&'\n') {
+                        i += 1;
+                    }
+                }
+                'x' => {
+                    let a = chars.get(i).copied();
+                    let b = chars.get(i + 1).copied();
+                    i += usize::from(a.is_some()) + usize::from(b.is_some());
+                    if let (Some(a), Some(b)) = (a, b)
+                        && let Ok(v) = u8::from_str_radix(&format!("{a}{b}"), 16)
+                    {
+                        out.push(u16::from(v));
+                    }
+                }
+                // ECMA-262 §11.8.4: `\uHHHH` is one code unit (surrogate halves
+                // preserved verbatim); `\u{...}` is one code point.
+                'u' => {
+                    if chars.get(i) == Some(&'{') {
+                        i += 1;
+                        let mut hex = String::new();
+                        while let Some(&ch) = chars.get(i) {
+                            if ch == '}' {
+                                break;
+                            }
+                            hex.push(ch);
+                            i += 1;
+                        }
+                        if chars.get(i) == Some(&'}') {
+                            i += 1;
+                        }
+                        match u32::from_str_radix(&hex, 16).ok().and_then(char::from_u32) {
+                            Some(character) => {
+                                let mut buf = [0u16; 2];
+                                out.extend_from_slice(character.encode_utf16(&mut buf));
+                            }
+                            None => out.push(0xFFFD),
+                        }
+                    } else {
+                        let mut hex = String::with_capacity(4);
+                        for _ in 0..4 {
+                            if let Some(digit) = chars.get(i).copied() {
+                                hex.push(digit);
+                                i += 1;
+                            }
+                        }
+                        if let Ok(value) = u32::from_str_radix(&hex, 16) {
+                            out.push(value as u16);
+                        }
+                    }
+                }
+                other => {
+                    let mut buf = [0u16; 2];
+                    out.extend_from_slice(other.encode_utf16(&mut buf));
+                }
+            }
+        }
+        out
+    }
+
+    fn giant_inner() -> String {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../tests/fixtures/real-sites/nodejs_about.html");
+        let html = std::fs::read(path).expect("fixture readable");
+        let text = String::from_utf8_lossy(&html).into_owned();
+        let needle = "push([1,\"";
+        let start = text.find(needle).expect("giant push found") + needle.len();
+        let bytes = text.as_bytes();
+        let mut i = start;
+        while i < bytes.len() {
+            match bytes[i] {
+                b'\\' => i += 2,
+                b'"' => break,
+                _ => i += 1,
+            }
+        }
+        text[start..i].to_owned()
+    }
+
+    #[test]
+    fn streaming_matches_reference_on_giant_and_edges() {
+        let mut cases: Vec<String> = vec![
+            String::new(),
+            "plain ascii text".into(),
+            r"a\nb\tc\rd".into(),
+            r#"\\ \' \" \` \$"#.into(),
+            r"\x41\x4a\xZZ\x4\x".into(),
+            r"\x+f".into(),
+            r"\101\777\400\0\8\9".into(),
+            r"\u0041\uD83D\uDE00\ud800x\u12".into(),
+            r"\u{1F600}\u{}\u{ZZ}\u{41}".into(),
+            "h\u{e9}llo\u{2192} \u{1F600}".into(),
+            "line\\\ncont".into(),
+            "\\\r\nx".into(),
+            "trailing\\".into(),
+            r"\a\b\f\v".into(),
+            "\u{85}\u{a0}ws".into(),
+        ];
+        cases.push(giant_inner());
+        for inner in &cases {
+            assert_eq!(
+                super::decode_escapes(inner),
+                decode_escapes_old(inner),
+                "mismatch on {} bytes starting {:?}",
+                inner.len(),
+                &inner[..inner.len().min(40)]
+            );
+        }
+    }
 }

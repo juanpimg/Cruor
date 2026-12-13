@@ -257,7 +257,9 @@ impl<'a> Lexer<'a> {
     fn scan_string(&mut self, quote: u8) -> Result<(), VmError> {
         let start = self.pos as u32;
         self.pos += 1;
-        while let Some(&b) = self.src.get(self.pos) {
+        let src = self.src;
+        while self.pos < src.len() {
+            let b = src[self.pos];
             if b == quote {
                 self.pos += 1;
                 return Ok(());
@@ -277,7 +279,9 @@ impl<'a> Lexer<'a> {
     fn scan_template_raw(&mut self) -> Result<(), VmError> {
         let start = self.pos as u32;
         self.pos += 1;
-        while let Some(&b) = self.src.get(self.pos) {
+        let src = self.src;
+        while self.pos < src.len() {
+            let b = src[self.pos];
             if b == b'`' {
                 self.pos += 1;
                 return Ok(());
@@ -286,7 +290,7 @@ impl<'a> Lexer<'a> {
                 self.pos += 2;
                 continue;
             }
-            if b == b'$' && self.src.get(self.pos + 1) == Some(&b'{') {
+            if b == b'$' && src.get(self.pos + 1) == Some(&b'{') {
                 self.pos += 1;
                 self.skip_braced_body()?;
                 continue;
