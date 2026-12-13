@@ -416,6 +416,23 @@ posterior (164 globales nativos, lectura cruda por shape) cuesta
 eager concatenado (~28-35 ms con 35 compilaciones lazy de cuerpos
 distintos invocados en setup), confirmado por traza de procedencia.
 
+### Reparto post-shapes y reescritura del bucle de skip: descartada
+
+Re-perfilado tras el cambio de shapes (probes temporales, retirados;
+run frío del prelude ≈14-17,5 ms según carga de la máquina):
+ensure 7,8-9,8 ms (parse 4,8-6,2 ms, compile 2,5-3,0 ms),
+subárbol callback 5,5-6,9 ms (ensures dentro ≈2,0-2,5 ms;
+transiciones ya dentro del exec puro: 1,41-1,84 ms, eran 3,4 ms).
+Descartes medidos en esta pasada: (1) fast-path de `intern` —
+solo 5339 llamadas en todo el setup, techo ≈0,2 ms; (2) parse
+cuadrático — tiempos por span proporcionales al tamaño sin
+superlinealidad (IIFE stubs 36 KB → 1,88 ms, outer 55 KB → 0,88 ms,
+late 36 KB → 0,72 ms; 8100 tokens y 338 skips en total);
+(3) reescritura del bucle de `skip_braced_body` (slice local +
+iteradores): A/B con el mismo instrumento, skip dentro del parse
+1583→~1587 µs en modo lento y 1246→~1223 µs en modo rápido —
+neutro, el compilador ya optimizaba el `get()` por byte. Revertida.
+
 ## Conclusión
 
 El hueco más grande es el rendimiento de JS en páginas reales, y la palanca
