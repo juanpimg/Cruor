@@ -141,6 +141,18 @@ impl Heap {
             .all(|(&u, b)| u32::from(u) == u32::from(b))
     }
 
+    /// Zero-allocation equality against a general literal (UTF-16 unit
+    /// comparison without decoding). ASCII literals take the cheaper
+    /// `str_eq_ascii` when known; this covers the rest.
+    #[must_use]
+    pub fn str_eq_str(&self, id: StrId, lit: &str) -> bool {
+        let units = self.get_units(id);
+        if units.len() != lit.encode_utf16().count() {
+            return false;
+        }
+        units.iter().copied().eq(lit.encode_utf16())
+    }
+
     /// Stores script source text and returns its `source_id`.
     pub fn push_source(&mut self, source: String) -> u32 {
         let id = self.sources.len() as u32;
@@ -339,7 +351,7 @@ impl Heap {
             let object = self.object(oid)?;
             let shape = self.shape(object.shape);
             for (&key, &slot) in &shape.props {
-                if self.get_str(key) == name {
+                if self.str_eq_str(key, name) {
                     return object.slots.get(slot as usize).copied();
                 }
             }
@@ -355,7 +367,7 @@ impl Heap {
             let obj = self.object(obj_id)?;
             if is_receiver
                 && let Some(elems) = &obj.array_elements
-                && self.get_str(key) == "length"
+                && self.str_eq_ascii(key, "length")
             {
                 return Some((Value::Int(elems.len() as i32), None));
             }

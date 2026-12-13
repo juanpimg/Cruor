@@ -260,34 +260,43 @@ impl Vm {
     }
 
     pub(super) fn exec_get_func_prop(&mut self, func_id: FuncId, key: StrId) -> Value {
-        match &*self.heap.get_str(key) {
-            "prototype" => Value::Obj(self.heap.ensure_function_prototype(func_id)),
-            "name" => self
+        // Name dispatch without allocating the decoded key string.
+        if self.heap.str_eq_ascii(key, "prototype") {
+            return Value::Obj(self.heap.ensure_function_prototype(func_id));
+        }
+        if self.heap.str_eq_ascii(key, "name") {
+            return self
                 .heap
                 .function(func_id)
                 .and_then(|func| func.name)
-                .map_or(Value::Undefined, Value::Str),
-            "call" => Value::NativeFunc(200),
-            "apply" => Value::NativeFunc(201),
-            "bind" => Value::NativeFunc(202),
-            _ => {
-                let mut cur = Some(func_id);
-                while let Some(fid) = cur {
-                    let Some(f) = self.heap.function(fid) else {
-                        break;
-                    };
-                    if let Some(props) = f.props
-                        && let Some((val, _)) = self.heap.get_prop(props, key)
-                    {
-                        return val;
-                    }
-                    cur = f.super_ctor;
+                .map_or(Value::Undefined, Value::Str);
+        }
+        if self.heap.str_eq_ascii(key, "call") {
+            return Value::NativeFunc(200);
+        }
+        if self.heap.str_eq_ascii(key, "apply") {
+            return Value::NativeFunc(201);
+        }
+        if self.heap.str_eq_ascii(key, "bind") {
+            return Value::NativeFunc(202);
+        }
+        {
+            let mut cur = Some(func_id);
+            while let Some(fid) = cur {
+                let Some(f) = self.heap.function(fid) else {
+                    break;
+                };
+                if let Some(props) = f.props
+                    && let Some((val, _)) = self.heap.get_prop(props, key)
+                {
+                    return val;
                 }
-                if self.heap.str_eq_ascii(key, "toString") {
-                    Value::NativeFunc(523)
-                } else {
-                    Value::Undefined
-                }
+                cur = f.super_ctor;
+            }
+            if self.heap.str_eq_ascii(key, "toString") {
+                Value::NativeFunc(523)
+            } else {
+                Value::Undefined
             }
         }
     }
