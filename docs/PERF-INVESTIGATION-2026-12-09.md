@@ -683,6 +683,20 @@ compute 31 + pseudo 21 ≈ 165 ms, segmentos ya atribuidos
 (pre-loop, finalize, overhead por elemento y distorsión de
 timers). Sin anomalía restante en scripting para esta página.
 
+### Stamp de trazos tras el scanline: suelo por píxel confirmado
+
+Desglose post-scanline (sqlite_create_tbl, timers temporales):
+stroke total ~430 ms agregados = stamp ~360 ms + mark/composite
+~81 ms; fill 12 ms, composite de fill 7 ms, device-points 2 ms.
+Tres intentos adicionales sobre el stamp, todos neutros al medir
+el proceso de imágenes (~200 ms en todos) y revertidos:
+dirty-range en fill/flush por fila, fast-path de intervalo
+idéntico ×4 entre sub-filas (los conectores son diagonales) y
+eliminar el clon de puntos por subpath en `stamp_stroke`. El
+coste restante es trabajo por píxel del supersampling 4×4 a
+tamaños de raster de hasta 1024 px sobre diagramas densos en
+curvas — inherente al algoritmo exacto actual.
+
 ## Conclusión
 
 El hueco más grande es el rendimiento de JS en páginas reales, y la palanca
