@@ -251,7 +251,12 @@ impl Pixmap {
                     // the vertical origin is rounded: rows are not subpixel-sampled.
                     let (origin_x, bucket) = subpixel_origin(origin_x);
                     let entry = cache.subpixel_mask(face_index, glyph_id, size_bits, bucket, &base);
-                    let origin_y = origin_y.round() as i32;
+                    // floor(x + 0.5), not round(): round-half-away-from-zero
+                    // is not invariant under the integer y-translation of
+                    // parallel raster bands — a glyph origin at an exact .5
+                    // lands one pixel off in band-local (negative) coords
+                    // versus the sequential full frame.
+                    let origin_y = (origin_y + 0.5).floor() as i32;
                     self.blend_glyph_mask(&entry, origin_x, origin_y, color, &lut, clip);
                     drawn = true;
                 }
@@ -343,7 +348,9 @@ impl Pixmap {
                     self.blend_rotated_glyph_mask(
                         &entry,
                         origin_x.round() as i32,
-                        pen_y.round() as i32,
+                        // floor(x + 0.5): see the band-translation note in
+                        // draw_text_cached_with_spacing.
+                        (pen_y + 0.5).floor() as i32,
                         color,
                         &lut,
                         clip,
@@ -433,7 +440,7 @@ impl Pixmap {
                     self.blend_rotated_180_glyph_mask(
                         &entry,
                         origin_x.round() as i32,
-                        origin_y.round() as i32,
+                        (origin_y + 0.5).floor() as i32,
                         color,
                         &lut,
                         clip,
