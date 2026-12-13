@@ -86,7 +86,7 @@ impl DomRuntime {
                     shape
                         .props
                         .iter()
-                        .filter_map(|(&key, &slot)| {
+                        .filter_map(|&(key, slot)| {
                             obj.slots
                                 .get(slot as usize)
                                 .copied()
@@ -124,7 +124,7 @@ impl DomRuntime {
                 let mut saved = Vec::new();
                 if let Some(global) = vm.heap.object(vm.global_obj) {
                     let shape = vm.heap.shape(global.shape);
-                    for (&key, &slot) in &shape.props {
+                    for &(key, slot) in &shape.props {
                         if let Some(value) = global.slots.get(slot as usize).copied() {
                             saved.push((vm.heap.get_str(key), value));
                         }
@@ -155,9 +155,8 @@ impl DomRuntime {
                 let unchanged = vm.heap.object(vm.global_obj).is_some_and(|global| {
                     let shape = vm.heap.shape(global.shape);
                     shape
-                        .props
-                        .get(&key)
-                        .and_then(|&slot| global.slots.get(slot as usize).copied())
+                        .slot_of(key)
+                        .and_then(|slot| global.slots.get(slot as usize).copied())
                         .is_some_and(|current| current == value)
                 });
                 if !unchanged {

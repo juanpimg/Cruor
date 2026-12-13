@@ -688,7 +688,7 @@ impl Vm {
             return Value::Bool(
                 self.heap
                     .object(object)
-                    .is_some_and(|obj| self.heap.shape(obj.shape).props.contains_key(&key)),
+                    .is_some_and(|obj| self.heap.shape(obj.shape).owns(key)),
             );
         }
         if id == 523 {
@@ -846,7 +846,7 @@ impl Vm {
                                 .shape(object.shape)
                                 .props
                                 .iter()
-                                .map(|(&key, &slot)| (slot, key))
+                                .map(|&(key, slot)| (slot, key))
                                 .collect()
                         })
                         .unwrap_or_default();
@@ -1578,9 +1578,8 @@ fn object_descriptor_builtin(id: u16, args: &[Value], heap: &mut Heap) -> Value 
     let Some(value) = heap.object(target).and_then(|obj| {
         let shape = heap.shape(obj.shape);
         shape
-            .props
-            .get(&key)
-            .and_then(|&slot| obj.slots.get(slot as usize).copied())
+            .slot_of(key)
+            .and_then(|slot| obj.slots.get(slot as usize).copied())
     }) else {
         return Value::Undefined;
     };

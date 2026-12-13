@@ -64,7 +64,7 @@ impl Vm {
         let own = self
             .heap
             .object(object)
-            .is_some_and(|obj| self.heap.shape(obj.shape).props.contains_key(&key));
+            .is_some_and(|obj| self.heap.shape(obj.shape).owns(key));
         Value::Bool(own && self.heap.is_enumerable(object, key))
     }
 
@@ -146,7 +146,7 @@ impl Vm {
         let Some(slot) = self
             .heap
             .object(object)
-            .and_then(|obj| self.heap.shape(obj.shape).props.get(&key).copied())
+            .and_then(|obj| self.heap.shape(obj.shape).slot_of(key))
         else {
             return Value::Undefined;
         };
@@ -224,7 +224,7 @@ impl Vm {
                         .shape(obj.shape)
                         .props
                         .iter()
-                        .map(|(&key, &slot)| (slot, key))
+                        .map(|&(key, slot)| (slot, key))
                         .collect()
                 })
                 .unwrap_or_default();

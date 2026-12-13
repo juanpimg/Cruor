@@ -226,7 +226,7 @@ pub(super) fn own_properties(id: ObjId, heap: &Heap) -> Vec<(StrId, Value)> {
     shape
         .props
         .iter()
-        .filter_map(|(&key, &slot)| {
+        .filter_map(|&(key, slot)| {
             obj.slots
                 .get(slot as usize)
                 .copied()

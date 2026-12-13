@@ -252,7 +252,7 @@ pub(super) fn array_builtin(id: u16, this_val: Value, args: &[Value], heap: &mut
             } else {
                 let key_id = heap.intern(&key_text);
                 heap.object(oid)
-                    .is_some_and(|object| heap.shape(object.shape).props.contains_key(&key_id))
+                    .is_some_and(|object| heap.shape(object.shape).owns(key_id))
             };
             Value::Bool(own)
         }

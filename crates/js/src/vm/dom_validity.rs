@@ -46,7 +46,7 @@ impl ValidityFlags {
 fn own_prop(heap: &mut Heap, obj: ObjId, name: &str) -> Option<Value> {
     let key = heap.intern(name);
     let object = heap.object(obj)?;
-    let slot = heap.shape(object.shape).props.get(&key).copied()?;
+    let slot = heap.shape(object.shape).slot_of(key)?;
     object.slots.get(slot as usize).copied()
 }
 

@@ -391,8 +391,8 @@ pub fn prop_by_name(obj: ObjId, name: &str, heap: &Heap) -> Option<Value> {
     shape
         .props
         .iter()
-        .find(|&(&k, _)| heap.get_str(k) == name)
-        .and_then(|(_, &slot)| object.slots.get(slot as usize).copied())
+        .find(|entry| heap.get_str(entry.0) == name)
+        .and_then(|&(_, slot)| object.slots.get(slot as usize).copied())
 }
 
 pub(super) fn resolve_listener_target(
