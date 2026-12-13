@@ -453,6 +453,24 @@ frío queda: ensure ≈10,0 ms (parse+compile+scans) + callback puro
 ya descontados. Sin bloque único >1 ms con mecanismo limpio
 restante en esta ruta.
 
+### Tightening de rutas calientes del lexer: neutro en A/B
+
+Tercer intento sobre el coste de parseo, ahora con A/B directo en
+las mismas condiciones (5 corridas por lado, medidor con guardas
+idénticas en ambos builds): pre-loop ASCII en
+`skip_ws_and_comments`, forma iterador en `skip_line_comment` y
+fast-path ASCII en `scan_ident`. Baseline: `next_token` mediano
+1,72 ms, parse 6,37 ms, skip-en-parse 1,24 ms. Tras el cambio:
+`next_token` 1,69 ms (−1,6 %, ~28 µs, menor que el spread entre
+corridas baseline 1,67-1,82 ms), parse 6,37 ms (sin cambio).
+Neutro a efectos prácticos, igual que la reescritura del bucle de
+skip de la ronda anterior: el compilador ya genera código bueno
+para estos bucles de bytes. Revertido sin commitear; el coste de
+lexer (~1,3-1,4 ms reales) y de parse/AST restante se considera
+suelo de esta implementación sin una reescritura mayor (lexer de
+una pasada sobre slices con tablas, o AST en arena), cuyo riesgo
+no se justifica frente a ganancias estimadas <1 ms por realm.
+
 ## Conclusión
 
 El hueco más grande es el rendimiento de JS en páginas reales, y la palanca
