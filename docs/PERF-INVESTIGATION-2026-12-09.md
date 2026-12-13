@@ -471,6 +471,27 @@ suelo de esta implementación sin una reescritura mayor (lexer de
 una pasada sobre slices con tablas, o AST en arena), cuyo riesgo
 no se justifica frente a ganancias estimadas <1 ms por realm.
 
+### Fase styles: resolve domina; el perfil paralelo no es byte-idéntico
+
+Batch por fases: styles suma 2960 ms (p90 56 ms, máx. ~407 ms) y es
+la fase no-scripting mayor. En wiki_tls_en/wiki_jpeg_xl el subfase
+`resolve` es 370-400 ms de ~425 ms (collection ~4-10 ms, inline_svg
+20-46 ms). El profiler interno de cascada (`MEGI_TRACE_PHASES=1`)
+reparte el resolve secuencial: match 153-195 ms (54-59 %),
+sharing 35-55 ms (666k probes en tls), compute 11-31 ms, pseudo
+24-76 ms, index 12-21 ms, resto ~86 ms en wiki_tls_en.
+
+El resolve paralelo (`--profile performance`) lo baja a ~207 ms
+(1,8×) y su salida es byte-idéntica en las wikis y en 8/10 sitios
+muestreados, pero NO en todos: rust difiere en 6 píxeles y
+nodejs_about en 1104/480000 (ambos estables entre corridas, modos
+deterministas por separado). Cambiar el default del CLI a
+Performance invalidaría snapshots byte-exactos pese al comentario
+«Produces byte-identical output» (corregido en `options.rs`).
+El flip de default se revirtió sin commitear; queda como trabajo
+futuro localizar la etapa paralela que introduce la diferencia
+(layout/paint/raster) si se quiere el default rápido con identidad.
+
 ## Conclusión
 
 El hueco más grande es el rendimiento de JS en páginas reales, y la palanca
