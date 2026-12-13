@@ -697,6 +697,18 @@ coste restante es trabajo por píxel del supersampling 4×4 a
 tamaños de raster de hasta 1024 px sobre diagramas densos en
 curvas — inherente al algoritmo exacto actual.
 
+### Tree-build del layout: intern ~20-35 %, resto difuso
+
+Timers raíz-vs-intern (probes temporales): zig_learn tree-build
+64,8 ms de los que el internado de estilos suma 13,3 ms (11 ms de
+igualdades profundas ya medidas); wiki_tls_en 43,5/35,9 ms por
+pasada con intern ~11 ms por pasada. El resto (~30-50 ms) se
+reparte entre el lookup de estilos por nodo (Mapi con SipHash),
+la creación de cajas y sus vectores de hijos, los fixups de
+hijos y la decodificación de nodos de texto — sin un mecanismo
+único ≥5 ms adicional identificado. Se cierra la línea de layout
+con el reparto documentado en las tres entradas de esta semana.
+
 ## Conclusión
 
 El hueco más grande es el rendimiento de JS en páginas reales, y la palanca
