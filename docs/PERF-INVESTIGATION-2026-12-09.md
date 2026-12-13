@@ -339,6 +339,19 @@ Cerrar ese hueco exige que el compilador top-level registre los spans
 de los IIFEs que ejecuta (medido sin efecto en el intento eager-span
 anterior porque esa ruta no pasa por `ensure_compiled`).
 
+### Span en cuerpos eager (tercer intento): tampoco movió el contador
+
+Se propagó el span a `FunctionBody::Eager` (parser con `prev_span`,
+async y sintéticos en `None`) para que el compilador registrara el
+origen y `ensure_compiled` reutilizara el chunk top-level. El contador
+de compilaciones lazy en realm real se mantuvo en 35: los IIFEs grandes
+no llegan a `ensure_compiled` como clones lazy, sino compilados una vez
+como chunk de programa, así que el registro eager no tiene consumidor
+en esta ruta. Revertido sin commitear. El hueco restante exacto es que
+el chunk top-level no guarda qué spans de función contiene; cerrarlo
+exige un índice span→chunk poblado por `compile_program`, no solo el
+span en el AST.
+
 ## Conclusión
 
 El hueco más grande es el rendimiento de JS en páginas reales, y la palanca
