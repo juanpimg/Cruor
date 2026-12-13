@@ -38,6 +38,19 @@ pub(super) fn install_browser_apis(heap: &mut Heap, global_obj: ObjId, doc_obj: 
     heap.set_prop(sw, rk, Value::NativeFunc(439));
 
     let nav = heap.alloc_object(None);
+    // Navigator identity (HTML §8.9): desktop Chrome-class UA matching
+    // the fetch layer's `WEB_UA`; without `userAgent`, ubiquitous
+    // mobile-detection snippets throw on `.toLowerCase()` (signal.org).
+    let ua = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
+    let ua_id = heap.intern(ua);
+    let app_version_id = heap.intern(ua.strip_prefix("Mozilla/").unwrap_or(ua));
+    let platform_id = heap.intern("Linux x86_64");
+    let ua_key = heap.intern("userAgent");
+    heap.set_prop(nav, ua_key, Value::Str(ua_id));
+    let app_version_key = heap.intern("appVersion");
+    heap.set_prop(nav, app_version_key, Value::Str(app_version_id));
+    let platform_key = heap.intern("platform");
+    heap.set_prop(nav, platform_key, Value::Str(platform_id));
     // Navigator.language/languages (HTML §8.9): the VM realm is en-US; a real
     // array so `navigator.languages.some(...)` works like in browsers.
     let lang_key = heap.intern("language");
@@ -57,6 +70,12 @@ pub(super) fn install_browser_apis(heap: &mut Heap, global_obj: ObjId, doc_obj: 
     let fonts = heap.alloc_object(None);
     let ck = heap.intern("check");
     heap.set_prop(fonts, ck, Value::NativeFunc(440));
+    // CSS Font Loading §3.3 `load()`: fonts resolve synchronously in
+    // this engine (see id 444 below) and the set holds no FontFace
+    // objects, so it fulfills with an empty array. Without it, sites
+    // calling `document.fonts.load(...)` throw synchronously.
+    let lk = heap.intern("load");
+    heap.set_prop(fonts, lk, Value::NativeFunc(445));
     install_accessor(heap, fonts, "size", Some(441), None);
     install_accessor(heap, fonts, "status", Some(444), None);
     let ready_p = fulfilled(Value::Obj(fonts), heap);
@@ -79,7 +98,7 @@ pub(super) fn install_browser_apis(heap: &mut Heap, global_obj: ObjId, doc_obj: 
     install_accessor(heap, doc_obj, "currentScript", Some(443), None);
 }
 
-/// Dispatches native ids `433..=444`.
+/// Dispatches native ids `433..=445`.
 pub(super) fn handle_browser_api(
     id: u16,
     this_val: Value,
@@ -145,6 +164,10 @@ pub(super) fn handle_browser_api(
         // pipeline stage, so an empty (or fully resolved) set is never pending
         // — `status` is "loaded" from construction, as is `fonts.ready`.
         444 => Value::Str(heap.intern("loaded")),
+        445 => {
+            let empty = heap.alloc_array(Vec::new());
+            fulfilled(Value::Obj(empty), heap)
+        }
         442 | 443 => {
             let (nid, node_proto) = {
                 let st = state.lock().unwrap_or_else(PoisonError::into_inner);
