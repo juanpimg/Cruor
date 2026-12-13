@@ -363,6 +363,22 @@ impl Heap {
         None
     }
 
+    /// Own-slot lookup only (no prototype walk, no synthetic readings):
+    /// for lexical-environment reads where the env chain itself is the
+    /// scope chain, so walking prototypes again would only re-check the
+    /// same levels `exec_get_var` already traverses via `env` links.
+    #[must_use]
+    pub fn get_own_prop(&self, id: ObjId, key: StrId) -> Option<Value> {
+        let obj = self.object(id)?;
+        let slot = *self.shapes[obj.shape.0 as usize].props.get(&key)?;
+        Some(
+            obj.slots
+                .get(slot as usize)
+                .copied()
+                .unwrap_or(Value::Undefined),
+        )
+    }
+
     pub fn get_prop(&self, id: ObjId, key: StrId) -> Option<(Value, Option<(ShapeId, u32)>)> {
         let mut cur = Some(id);
         let mut is_receiver = true;

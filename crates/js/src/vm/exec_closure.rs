@@ -84,7 +84,24 @@ impl Vm {
     pub(super) fn exec_get_var(&mut self, frame: CallFrame, dst: u16, name: StrId) {
         let mut val = None;
         if let Some(env) = frame.env {
-            val = self.heap.get_prop(env, name).map(|(v, _)| v);
+            // Own-only: the env chain is walked explicitly by following
+            // `proto` links below via get_prop on the global fallback;
+            // per-level prototype walks here duplicated that traversal
+            // (measured: ~2k reads with >=6 hops on a trivial realm).
+            val = self.heap.get_own_prop(env, name);
+            if val.is_none() {
+                // Fall through to the next env level via proto link.
+                let mut cur = self.heap.object(env).and_then(|o| o.proto);
+                while val.is_none() {
+                    match cur {
+                        Some(e) => {
+                            val = self.heap.get_own_prop(e, name);
+                            cur = self.heap.object(e).and_then(|o| o.proto);
+                        }
+                        None => break,
+                    }
+                }
+            }
         }
         let mut resolved = val.unwrap_or_else(|| {
             self.heap
