@@ -104,6 +104,23 @@ pub(crate) fn style_dom_signature(document: &Document) -> u128 {
         *h2 ^= 0xaa;
         *h2 = h2.wrapping_mul(0xbf58_476d_1ce4_e5b9);
     };
+    // Same mixing over raw WTF-16 units: avoids a lossy String decode (and
+    // its allocation) per attribute value / text node. The signature is
+    // only ever compared for equality against signatures computed by this
+    // same binary in-process, and unit mixing is strictly more precise
+    // (lone surrogates no longer collapse to U+FFFD).
+    let mix_units = |h1: &mut u64, h2: &mut u64, units: &[u16]| {
+        for &unit in units {
+            *h1 ^= u64::from(unit);
+            *h1 = h1.wrapping_mul(0x0000_0100_0000_01b3);
+            *h2 ^= u64::from(unit).wrapping_add(0x55);
+            *h2 = h2.wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        }
+        *h1 ^= 0xff;
+        *h1 = h1.wrapping_mul(0x0000_0100_0000_01b3);
+        *h2 ^= 0xaa;
+        *h2 = h2.wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    };
 
     let mut stack = vec![(document.root(), 0u32)];
     while let Some((node_id, depth)) = stack.pop() {
@@ -132,18 +149,18 @@ pub(crate) fn style_dom_signature(document: &Document) -> u128 {
                 mix_bytes(&mut h1, &mut h2, el.local_name.as_bytes());
                 for attr in &el.attributes {
                     mix_bytes(&mut h1, &mut h2, attr.local_name.as_bytes());
-                    mix_bytes(&mut h1, &mut h2, attr.value_str().as_bytes());
+                    mix_units(&mut h1, &mut h2, &attr.value);
                 }
             }
             megi_core::NodeKind::Text(text) => {
                 mix_bytes(&mut h1, &mut h2, b"X");
-                mix_bytes(&mut h1, &mut h2, String::from_utf16_lossy(text).as_bytes());
+                mix_units(&mut h1, &mut h2, text);
             }
             megi_core::NodeKind::Comment(_) => mix_bytes(&mut h1, &mut h2, b"C"),
             megi_core::NodeKind::ProcessingInstruction { target, data } => {
                 mix_bytes(&mut h1, &mut h2, b"P");
                 mix_bytes(&mut h1, &mut h2, target.as_bytes());
-                mix_bytes(&mut h1, &mut h2, String::from_utf16_lossy(data).as_bytes());
+                mix_units(&mut h1, &mut h2, data);
             }
         }
         let mut child = node.last_child;
