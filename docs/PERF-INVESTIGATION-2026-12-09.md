@@ -380,6 +380,21 @@ El hueco exacto restante: registrar qué spans contiene cada chunk de
 programa ya compilado (índice inverso chunk→spans poblado en
 `compile_program` desde el AST completo, no desde cuerpos individuales).
 
+### Traza de procedencia de las 35 compilaciones lazy
+
+Instrumentación temporal en `ensure_compiled` (caller chunk/pc/func,
+span, params, nombre) sobre un realm frío: las 35 compilaciones son
+llamadas internas durante la propia ejecución del prelude (IIFEs
+invocadas en setup: chunks 43/50/53/55/62/64/69/73/74/78), con cuerpos
+distintos anidados dentro de los IIFEs grandes (outer 55 KB, stubs
+36 KB, late 36 KB, geometry 6 KB, svg 4,7 KB). No hay duplicado
+top-level↔lazy que reutilizar: cada span se compila una vez, cuando su
+closure se invoca por primera vez. El coste restante es inherente al
+diseño lazy (compilar al primer toque) y al tamaño del prelude
+ejecutado en cada realm; reducirlo exige menos prelude ejecutado por
+realm (stubs nativos en Rust) o caché cross-realm con remapeo completo
+de ids, ambas descartadas o pendientes de una pasada dedicada.
+
 ## Conclusión
 
 El hueco más grande es el rendimiento de JS en páginas reales, y la palanca
