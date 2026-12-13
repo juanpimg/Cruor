@@ -323,6 +323,22 @@ contador (35 otra vez): esos cuerpos grandes no llegan a
 top-level, así que el span eager no tiene consumidor en esta ruta.
 Revertido sin commitear.
 
+### Coste por-op del rerun caliente: compilación lazy, no dispatch
+
+En realm real (probe temporal, ya retirado): el rerun del prelude
+concatenado ejecuta solo 7.417 steps pero tarda 46,7 ms (~6,3 µs/step),
+con 42 compilaciones lazy nuevas y 797 misses de IC, frente a 380.011
+steps de un bucle de llamadas en 47 ms (~124 ns/step). Es decir, el
+coste no es el dispatch ni el bucle simple: es compilar los 42 cuerpos
+lazy (parse+compile por invocación) más el trabajo por-op de esas
+opcodes concretas. El reuso por span entre clones (`637bfdcb`/
+`9c965066`) ya cubre clones del mismo cuerpo; el hueco restante son los
+cuerpos grandes compilados como chunk top-level y luego re-invocados
+como closure vía accessors, que no comparten span con los clones lazy.
+Cerrar ese hueco exige que el compilador top-level registre los spans
+de los IIFEs que ejecuta (medido sin efecto en el intento eager-span
+anterior porque esa ruta no pasa por `ensure_compiled`).
+
 ## Conclusión
 
 El hueco más grande es el rendimiento de JS en páginas reales, y la palanca
