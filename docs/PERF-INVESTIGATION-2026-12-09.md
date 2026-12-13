@@ -567,6 +567,19 @@ suelo de un intérprete de bytecode sin especializar el loop
 <1 ms con riesgo alto en el bucle más sensible del motor. Se deja
 documentado y se cierra la línea de micro-optimización del gap.
 
+### Nativas del gap contadas: sin palanca en handlers
+
+Conteo de llamadas nativas durante el eval del prelude (probe
+temporal en `exec_call`, retirado): 280 en total —
+`Object.defineProperty` 178 (≈0,6 ms por la medición de
+`define_one`), `Object.create` 61, descriptors 26, resto ≤9.
+Allocaciones del heap en setup+prelude: 513 objetos, 758
+funciones, 340 arrays. El exec puro restante (~8,7 ms, ~10k ops
+entre ambos bucles) no se concentra en ningún handler: reparte
+entre get/set/global/load/arith a ~0,5-1 µs por op caliente
+incluyendo dispatch, sin un mecanismo único ≥1 ms. Cerrar la
+línea de micro-optimización del gap sin tocar el loop principal.
+
 ## Conclusión
 
 El hueco más grande es el rendimiento de JS en páginas reales, y la palanca
