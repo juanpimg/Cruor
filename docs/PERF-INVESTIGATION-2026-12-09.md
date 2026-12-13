@@ -656,6 +656,18 @@ fingerprint), creación de cajas y fixups, sin un hotspot único
 restante. Se cierra la línea de layout sin más cambios: lo que
 queda es suelo por-elemento del pipeline.
 
+### Bloque de layout: IFC domina, sin hotspot único en el resto
+
+Timers agregados por subsistema sobre zig_learn / wiki_tls_en
+(probes temporales, con doble conteo por recursión y coste CPU
+entre workers): tabla 53/13-32 ms, flex/grid ~0, IFC 568/67-265 ms
+(dentro del cual el shaping ya medido: 372/129 ms CPU) y bloque
+total 2345/967-2694 ms agregados. El resto no-shaping del IFC
+(line-breaking sobre runs ya cacheados) y el despacho por hijo
+no muestran un mecanismo único ≥5 ms: es el suelo por-elemento
+de la pasada de layout. Se cierra la línea de layout con el
+reparto documentado.
+
 ## Conclusión
 
 El hueco más grande es el rendimiento de JS en páginas reales, y la palanca
