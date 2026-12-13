@@ -90,6 +90,11 @@ pub(crate) struct SharingCache {
     buckets: HashMap<(u128, u8), Vec<NodeId>, FastBuildHasher>,
     /// Global recency order (front = most recent) for bounded eviction.
     recency: Vec<NodeId>,
+    /// Subject/state computed by the most recent `lookup`, reused by the
+    /// `record` call that immediately follows it for the same node in
+    /// `resolve_single_element` (hashing every attribute twice per element
+    /// measurably costs several ms on large documents).
+    last_subject: Option<(NodeId, u128, u8)>,
     /// Revalidation results for context-only selectors, keyed by rule/selector and
     /// parent. Siblings with equal attributes share the ancestor context; only
     /// selectors with sibling combinators or positional subject pseudos opt out.
@@ -102,6 +107,7 @@ impl SharingCache {
             entries: HashMap::default(),
             buckets: HashMap::default(),
             recency: Vec::new(),
+            last_subject: None,
             context_matches: std::collections::HashSet::new(),
         }
     }
@@ -127,6 +133,7 @@ impl SharingCache {
     ) -> Option<NodeId> {
         let state = state_mask(doc, node);
         let subject = subject_key(doc, node, state);
+        self.last_subject = Some((node, subject, state));
         let mut lookup = Lookup::new(
             node,
             subject,
@@ -229,7 +236,15 @@ impl SharingCache {
         if !is_shareable(doc, node) {
             return;
         }
-        let state = state_mask(doc, node);
+        // Reuse the subject/state `lookup` just computed for this node
+        // when present (the resolve loop always pairs the two calls).
+        let (subject, state) = match self.last_subject {
+            Some((n, subject, state)) if n == node => (subject, state),
+            _ => {
+                let state = state_mask(doc, node);
+                (subject_key(doc, node, state), state)
+            }
+        };
         // The shadow flag is a cheap scan over the entry's rules, so it is
         // computed now; the context-dependent selector results are built
         // lazily on the first cross-parent probe (see `can_share`).
@@ -241,7 +256,7 @@ impl SharingCache {
         });
         self.insert_entry(SharingEntry {
             node,
-            subject: subject_key(doc, node, state),
+            subject,
             state,
             context_key: None,
             parent_key,
