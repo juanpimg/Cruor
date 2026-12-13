@@ -243,7 +243,7 @@ impl FontDatabase {
                 reason: "empty font data".to_string(),
             });
         }
-        let key = (data.len(), fnv1a_64(&data));
+        let key = (data.len(), font_key_hash(&data));
         if let Some(buckets) = self.loaded_hashes.get(&key) {
             let cache = self.cache_lock();
             for existing_ids in buckets {
