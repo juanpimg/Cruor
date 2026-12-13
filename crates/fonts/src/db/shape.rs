@@ -232,6 +232,57 @@ impl FontDatabase {
             });
             chain
         };
+        // Fast path: every character already resolved in the glyph cache
+        // (the warmed-up steady state for repeated words/layout passes).
+        // Mirrors the slow path's resolution order exactly — control chars
+        // take the primary face's .notdef advance, otherwise the first
+        // covering chain face with a cached glyph wins, a cached absent
+        // verdict moves to the next face — and bails to the slow path on
+        // the first cache miss or chain exhaustion (parse/fallback work).
+        // Skips the per-call HashMap/HashSet/Vec allocations and repeated
+        // lock rounds of the general path; the width sum keeps the same
+        // per-character order and arithmetic.
+        {
+            let mut cache = self
+                .glyph_cache
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let notdef = cached_notdef_metric(&mut cache, &chain[0]);
+            let mut width = 0.0f32;
+            let mut all_cached = true;
+            for ch in text.chars() {
+                if ch.is_control() {
+                    width += notdef.0 as f32 * (size_px / f32::from(notdef.1.max(1)));
+                    continue;
+                }
+                let mut resolved = None;
+                for font in chain.iter() {
+                    if !font.covers_codepoint(ch) {
+                        continue;
+                    }
+                    match cache.get(&font.glyph_cache_key(ch)) {
+                        Some(Some((_, advance))) => {
+                            resolved = Some((*advance, font.units_per_em));
+                            break;
+                        }
+                        Some(None) => continue,
+                        None => break,
+                    }
+                }
+                match resolved {
+                    Some((advance, units_per_em)) => {
+                        width += advance as f32 * (size_px / f32::from(units_per_em.max(1)));
+                    }
+                    None => {
+                        all_cached = false;
+                        break;
+                    }
+                }
+            }
+            if all_cached {
+                return Ok(width);
+            }
+        }
         // Cache glyph id and advance per face and character: parsing the sfnt bytes
         // dominated repeated measurement of unique table-cell words (#1899).
         //

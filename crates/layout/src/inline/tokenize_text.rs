@@ -114,6 +114,11 @@ pub(crate) fn tokenize_text(
 
     // Helper: CJK ideographs and kana are break opportunities per UAX #14.
     fn is_cjk_break(ch: char) -> bool {
+        // Cheapest reject for the dominant sub-CJK text (all ranges start
+        // at U+2E80): one comparison instead of the range tree.
+        if (ch as u32) < 0x2E80 {
+            return false;
+        }
         matches!(ch as u32,
             0x2E80..=0x2EFF |  // CJK Radicals Supplement
             0x2F00..=0x2FDF |  // Kangxi Radicals
