@@ -291,6 +291,17 @@ del llamante, el ahorro no compensa el riesgo de corrección. Revertido
 sin commitear; la superficie queda documentada en el probe
 `/tmp/opencode/args_probe_min.html` (solo falla la variante eval).
 
+### Optimización de la ruta de llamada (buffer de argumentos): descartada
+
+Se intentó copiar los argumentos de llamada vía buffer de pila en
+`exec_invoke` y evitar el clon de `bound_args` vacío en
+`push_plain_func_frame`. La primera versión truncaba a `param_len` y
+parecía ganar (call 55→44 ms) pero rompía `arguments` con overflow
+(test `arguments_stays_bound…` en rojo). Con `argc` completo y con solo
+el cambio de `bound_args`, el bench quedó en la baseline (call
+54-57 ms) y el control limpio tras revertir midió incluso mejor
+(45 ms) por ruido de máquina compartida. Revertido sin commitear.
+
 ## Conclusión
 
 El hueco más grande es el rendimiento de JS en páginas reales, y la palanca
