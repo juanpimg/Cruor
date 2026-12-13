@@ -312,6 +312,17 @@ lazy sino como chunks de programa, así que el span eager no tiene
 consumidor. Revertido sin commitear; el reuso vigente (`637bfdcb`,
 clones lazy por span) se queda como está.
 
+### Span en cuerpos eager (segundo intento): tampoco movió el contador
+
+Medido en release con contador de compilaciones lazy: el eval frío del
+prelude compila 35 cuerpos lazy (el mayor, el IIFE de 55 KB, ~2,2 ms de
+parse+compile) y el caliente repite 42. Propagar el span de origen a
+`FunctionBody::Eager` (parser + async, `prev_span` nuevo) no bajó el
+contador (35 otra vez): esos cuerpos grandes no llegan a
+`ensure_compiled` como clones lazy sino compilados una vez como chunk
+top-level, así que el span eager no tiene consumidor en esta ruta.
+Revertido sin commitear.
+
 ## Conclusión
 
 El hueco más grande es el rendimiento de JS en páginas reales, y la palanca
