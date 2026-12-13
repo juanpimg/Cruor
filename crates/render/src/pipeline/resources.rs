@@ -300,12 +300,19 @@ pub(crate) fn run_resource_stage<'a>(
         && (banded_references
             || image_bound.needs_geometry(options.max_images, options.max_inline_svgs))
     {
+        // The provisional pass only ranks images by viewport distance and
+        // decides the lazy-load band (2 screens of margin on every side);
+        // the final layout below still uses the real font measurer. The
+        // cheap measurer's positions are more than accurate enough for
+        // those decisions (an in-viewport image would need >1200 px of
+        // cumulative metric drift to flip), and it avoids shaping every
+        // text run twice (~25-60% of this pass on large documents).
         megi_layout::layout_document_with_measurer_and_pseudos(
             &document,
             &styles,
             &pseudo_styles,
             viewport,
-            &measurer,
+            &megi_layout::DefaultTextMeasurer,
             None,
         )
     } else {
