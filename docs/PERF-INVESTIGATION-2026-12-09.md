@@ -404,6 +404,18 @@ deja la suite verde, pero el contador de compilaciones lazy se mantuvo
 en 35 (esos accessors JS no disparan compilación lazy nueva). Revertido
 sin commitear: sin ganancia medible, no se deja superficie muerta paralela.
 
+### Restore de snapshot y disparo de `Intl`: descartados como cuello
+
+Dos hipótesis más sobre el eval frío (~28-35 ms), medidas y descartadas:
+(1) `__megiInstallLateGap` no se dispara durante el propio eval (marcador
+temporal `LATEFIRED`: 0 disparos, 1 entrada de consola por el propio
+marcador); el cuerpo late no corre en setup. (2) El restore de snapshot
+posterior (164 globales nativos, lectura cruda por shape) cuesta
+~0,13 ms. Las partes sueltas sin cerrar el IIFE exterior ejecutan
+0 steps (no-op sintáctico). El grueso restante es ejecutar el prelude
+eager concatenado (~28-35 ms con 35 compilaciones lazy de cuerpos
+distintos invocados en setup), confirmado por traza de procedencia.
+
 ## Conclusión
 
 El hueco más grande es el rendimiento de JS en páginas reales, y la palanca
