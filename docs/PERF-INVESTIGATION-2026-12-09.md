@@ -552,6 +552,21 @@ setup sin reescrituras estructurales (parse en arena, caché
 cross-realm de chunks) ya descartadas o desproporcionadas para
 procesos de un solo realm.
 
+### Re-histograma del gap tras las optimizaciones: sin palanca restante
+
+Histograma fino del run frío en el código actual (probe temporal,
+retirado): load 973, glob 966, set 516, get 479, arith 441, jmp 365,
+closenv 313, call 182 — el mismo reparto que antes de las
+optimizaciones de acceso (mismas ops, menos trabajo por op). La
+materialización de `arguments` por llamada quedó descartada como
+palanca: `alloc_array` se invoca 340 veces en todo el setup+prelude.
+`define_one` por sí solo: 0,41 ms en 121 llamadas. El exec puro del
+gap (~8,7 ms para ~10k ops despachadas entre ambos bucles) es el
+suelo de un intérprete de bytecode sin especializar el loop
+(cachés de chunks, dispatch por computed-goto) — ganancia estimada
+<1 ms con riesgo alto en el bucle más sensible del motor. Se deja
+documentado y se cierra la línea de micro-optimización del gap.
+
 ## Conclusión
 
 El hueco más grande es el rendimiento de JS en páginas reales, y la palanca
