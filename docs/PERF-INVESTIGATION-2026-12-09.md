@@ -433,6 +433,26 @@ iteradores): A/B con el mismo instrumento, skip dentro del parse
 1583→~1587 µs en modo lento y 1246→~1223 µs en modo rápido —
 neutro, el compilador ya optimizaba el `get()` por byte. Revertida.
 
+### Desglose fino del parse (span de stubs) y del callback puro
+
+Probes temporales (retirados) sobre el run frío, con timers por span
+y contadores. Span de stubs (`65276-101742`, el parse más caro):
+parse 2425 µs = skip 203 µs + tokenize/AST 2222 µs (3251 tokens);
+compile 1358 µs. Los demás spans grandes escanean proporcionalmente
+(outer: parse 1161 = skip 728 + 433; late: 926 = skip 457 + 469).
+Acumulado en `Lexer::next_token` (ns, incluye overhead de medición
+≈0,3-0,6 ms): 1,70-1,81 ms en todo el proceso hasta el fin del
+prelude — el lexer es ~1/3 del tokenize+AST (~4,7 ms en los spans
+grandes) y la lógica del parser/AST ~2/3, sin un coste cuadrático
+ni un único hotspot: es el suelo de un parser AST en Rust.
+Callback puro excluyendo ensure y transiciones (probe70):
+cb_outer 7074 − ensure_in_cb 2537 − trans_in_cb 981 = 3556 µs;
+exec main puro ≈3216 µs (transiciones en main ≈886 µs). El run
+frío queda: ensure ≈10,0 ms (parse+compile+scans) + callback puro
+≈3,6 ms + main puro ≈3,2 ms + transiciones ≈1,9 ms, con solapes
+ya descontados. Sin bloque único >1 ms con mecanismo limpio
+restante en esta ruta.
+
 ## Conclusión
 
 El hueco más grande es el rendimiento de JS en páginas reales, y la palanca
