@@ -64,10 +64,15 @@ struct SharingEntry {
     /// Hash of the `(rule, selector)` sequence. When a shared node has the same
     /// candidate list as its source, the context results can be moved verbatim.
     candidates_hash: u128,
-    /// Context-dependent candidates of this element and their match results.
-    /// Cross-parent revalidation must compare the union of both candidate lists,
-    /// because an ancestor key can be pruned on one side of the comparison.
-    context: ContextResults,
+    /// This element's candidate list, kept so the context results below can
+    /// be built lazily on the first cross-parent probe instead of eagerly
+    /// for every recorded element (same-parent sharing never reads them).
+    candidates: Box<[Candidate]>,
+    /// Context-dependent candidates of this element and their match results,
+    /// built on first cross-parent use. Cross-parent revalidation must
+    /// compare the union of both candidate lists, because an ancestor key
+    /// can be pruned on one side of the comparison.
+    context: Option<ContextResults>,
     /// A shadow-tree rule was part of the candidate list; cross-parent matching
     /// would evaluate it outside its origin, so such elements stay same-parent.
     shadowed: bool,
@@ -135,7 +140,7 @@ impl SharingCache {
         // Probe only the equal-(subject, state) bucket: `can_share`'s first
         // gate rejects every other entry, so the first match found here is
         // the same entry the previous whole-list scan returned.
-        let mut source = {
+        let source = {
             let SharingCache {
                 entries,
                 buckets,
@@ -145,7 +150,7 @@ impl SharingCache {
             let mut found: Option<SharingEntry> = None;
             if let Some(bucket) = buckets.get(&(subject, state)) {
                 for &candidate_node in bucket.iter() {
-                    let Some(entry) = entries.get(&candidate_node) else {
+                    let Some(entry) = entries.get_mut(&candidate_node) else {
                         continue;
                     };
                     if can_share(
@@ -179,17 +184,18 @@ impl SharingCache {
         // that only appear in the node's list were proven non-matching above.
         let build_started = crate::cascade::profile::enabled().then(std::time::Instant::now);
         let hash = candidates_hash(candidates);
-        let source_context = std::mem::take(&mut source.context);
+        let source_context = source.context;
         let (context, shadowed) = if hash == source.candidates_hash {
-            // Identical candidate lists: the proven results apply verbatim.
+            // Identical candidate lists: the proven results apply verbatim
+            // (still lazy when the source never built them).
             (source_context, source.shadowed)
         } else {
-            let Some(built) =
-                build_context(doc, collection, node, candidates, Some(&source_context))
+            let Some((built, shadowed)) =
+                build_context(doc, collection, node, candidates, source_context.as_deref())
             else {
                 return Some(hit);
             };
-            built
+            (Some(built), shadowed)
         };
         self.insert_entry(SharingEntry {
             node,
@@ -198,6 +204,7 @@ impl SharingCache {
             context_key: lookup.context,
             parent_key,
             candidates_hash: hash,
+            candidates: candidates.to_vec().into_boxed_slice(),
             context,
             shadowed,
         });
@@ -222,11 +229,16 @@ impl SharingCache {
         if !is_shareable(doc, node) {
             return;
         }
-        let Some((context, shadowed)) = build_context(doc, collection, node, candidates, None)
-        else {
-            return;
-        };
         let state = state_mask(doc, node);
+        // The shadow flag is a cheap scan over the entry's rules, so it is
+        // computed now; the context-dependent selector results are built
+        // lazily on the first cross-parent probe (see `can_share`).
+        let shadowed = candidates.iter().any(|candidate| {
+            collection
+                .rules
+                .get(candidate.rule as usize)
+                .is_some_and(|rule| rule.shadow.is_some())
+        });
         self.insert_entry(SharingEntry {
             node,
             subject: subject_key(doc, node, state),
@@ -234,7 +246,8 @@ impl SharingCache {
             context_key: None,
             parent_key,
             candidates_hash: candidates_hash(candidates),
-            context,
+            candidates: candidates.to_vec().into_boxed_slice(),
+            context: None,
             shadowed,
         });
     }
