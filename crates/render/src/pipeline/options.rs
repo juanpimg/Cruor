@@ -178,11 +178,10 @@ pub enum ExecutionProfile {
     #[default]
     Deterministic,
     /// Multi-threaded execution across independent subtrees and horizontal
-    /// raster bands using `std::thread::scope`. Cascade resolution matches
-    /// the sequential result byte-for-byte, but measured renders differ from
-    /// the deterministic profile by a handful of pixels on some pages
-    /// (rust: 6 px, nodejs_about: 1104 px of 480000), so output is
-    /// near-identical rather than guaranteed byte-identical.
+    /// raster bands using `std::thread::scope`. Produces byte-identical
+    /// output to the sequential profile (verified det-vs-perf across the
+    /// local fixture corpus after the band translation fixes in
+    /// `megi-raster`; see docs/PERF-INVESTIGATION-2026-12-09.md).
     Performance,
 }
 
