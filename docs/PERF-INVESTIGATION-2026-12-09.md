@@ -668,6 +668,21 @@ no muestran un mecanismo único ≥5 ms: es el suelo por-elemento
 de la pasada de layout. Se cierra la línea de layout con el
 reparto documentado.
 
+### Scripting de wiki_tls_en en régimen estacionario
+
+Re-medición tras las optimizaciones (setup con documento movido,
+3 corridas deterministas + 2 en perfil): setup 26-33 ms (el gap
+del prelude domina), eval 1,1 ms (scripts inline de 6 KB y 255 B),
+lifecycle 6,9-8,6 ms, teardown 0,26 ms. El lifecycle de 27 ms
+visto en una medición anterior era un pico de carga de la máquina
+compartida, no un coste del pipeline: no hay timers pendientes ni
+handlers caros en esta página. El resolve secuencial queda en
+~228 ms con substages index 21 + match 60 + sharing 32 +
+compute 31 + pseudo 21 ≈ 165 ms, segmentos ya atribuidos
+(hints/record/owned/contrev/clones ≈ 28 ms) y ~35 ms difusos
+(pre-loop, finalize, overhead por elemento y distorsión de
+timers). Sin anomalía restante en scripting para esta página.
+
 ## Conclusión
 
 El hueco más grande es el rendimiento de JS en páginas reales, y la palanca
