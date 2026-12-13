@@ -395,6 +395,15 @@ ejecutado en cada realm; reducirlo exige menos prelude ejecutado por
 realm (stubs nativos en Rust) o caché cross-realm con remapeo completo
 de ids, ambas descartadas o pendientes de una pasada dedicada.
 
+### Migración de offsets duplicados a nativo: sin efecto en el contador
+
+`offsetWidth`/`offsetHeight` ya tenían accessor nativo en
+`Node.prototype` (ids 384/385 en `dom_providers`); la copia JS en
+`prelude_after` solo añadía duplicados con guard de descriptor. Retirarla
+deja la suite verde, pero el contador de compilaciones lazy se mantuvo
+en 35 (esos accessors JS no disparan compilación lazy nueva). Revertido
+sin commitear: sin ganancia medible, no se deja superficie muerta paralela.
+
 ## Conclusión
 
 El hueco más grande es el rendimiento de JS en páginas reales, y la palanca
