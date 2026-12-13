@@ -123,12 +123,7 @@ impl Vm {
         let val = self.regs[frame.base + src as usize];
         let mut cur = frame.env;
         while let Some(env_id) = cur {
-            let has_own = self
-                .heap
-                .object(env_id)
-                .is_some_and(|o| self.heap.shape(o.shape).props.contains_key(&name));
-            if has_own {
-                self.heap.set_prop(env_id, name, val);
+            if self.heap.set_own_prop(env_id, name, val) {
                 return;
             }
             cur = self.heap.object(env_id).and_then(|o| o.proto);

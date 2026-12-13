@@ -379,6 +379,27 @@ impl Heap {
         )
     }
 
+    /// Writes `val` iff `id` already owns `key` (one shape lookup);
+    /// returns whether the write happened. For env-chain assignment,
+    /// where the caller currently does contains_key + set_prop
+    /// (two lookups on the hit level).
+    pub fn set_own_prop(&mut self, id: ObjId, key: StrId, val: Value) -> bool {
+        let Some(obj) = self.object(id) else {
+            return false;
+        };
+        let Some(&slot) = self.shapes[obj.shape.0 as usize].props.get(&key) else {
+            return false;
+        };
+        let Some(obj) = self.object_mut(id) else {
+            return false;
+        };
+        if obj.slots.len() <= slot as usize {
+            obj.slots.resize(slot as usize + 1, Value::Undefined);
+        }
+        obj.slots[slot as usize] = val;
+        true
+    }
+
     pub fn get_prop(&self, id: ObjId, key: StrId) -> Option<(Value, Option<(ShapeId, u32)>)> {
         let mut cur = Some(id);
         let mut is_receiver = true;
