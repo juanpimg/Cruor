@@ -302,6 +302,16 @@ el cambio de `bound_args`, el bench quedó en la baseline (call
 54-57 ms) y el control limpio tras revertir midió incluso mejor
 (45 ms) por ruido de máquina compartida. Revertido sin commitear.
 
+### Span en cuerpos eager para reuso de chunks: sin efecto medido
+
+Se propagó el span de origen a `FunctionBody::Eager` (parser + async)
+para que `ensure_compiled` reutilizara chunks de IIFEs ya compilados
+como top-level. El contador de compilaciones lazy no bajó (35, igual que
+antes): los IIFEs grandes no llegan a `ensure_compiled` como clones
+lazy sino como chunks de programa, así que el span eager no tiene
+consumidor. Revertido sin commitear; el reuso vigente (`637bfdcb`,
+clones lazy por span) se queda como está.
+
 ## Conclusión
 
 El hueco más grande es el rendimiento de JS en páginas reales, y la palanca
