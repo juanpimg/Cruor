@@ -580,6 +580,27 @@ entre get/set/global/load/arith a ~0,5-1 µs por op caliente
 incluyendo dispatch, sin un mecanismo único ≥1 ms. Cerrar la
 línea de micro-optimización del gap sin tocar el loop principal.
 
+### Suelo del stamp de trazos tras el scanline
+
+Re-medición tras la conversión scanline (sqlite_create_tbl,
+27 SVG, ~570 ms CPU agregados): stroke ~430 ms (stamp ~360 ms,
+mark+composite ~81 ms), fill ~12 ms, composite de fill ~7 ms,
+device-points ~2 ms, xml ~15 ms, modelo ~85 ms. Tres intentos
+sobre el stamp, todos neutros al medir el proceso de imágenes
+(~200 ms en los tres casos) y revertidos: (1) dirty-range para
+fill/flush por fila (los intervalos por fila ya son estrechos en
+trazo diagonal; el trabajo por píxel interior domina), (2)
+fast-path de intervalo idéntico entre sub-filas con peso ×4
+(los conectores de estos diagramas son diagonales, no
+ortogonales), (3) buffer de conteos reutilizado thread-local
+(las asignaciones ≤4 KiB ya salían por el fast path del malloc).
+El coste restante es trabajo por píxel inherente al
+supersampling 4×4 a tamaños de raster de hasta 1024 px sobre
+diagramas densos en curvas; bajarlo exigiría rasterizar al
+tamaño de visualización (cambia el filtrado y rompe la identidad
+PNG) o un rasterizador SIMD/tramos analíticos con redondeo
+distinto al actual. Se deja el scanline como suelo aceptado.
+
 ## Conclusión
 
 El hueco más grande es el rendimiento de JS en páginas reales, y la palanca
