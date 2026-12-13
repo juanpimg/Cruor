@@ -534,6 +534,24 @@ bajó de ~370 ms a ~228 ms entre memoización, sharing por bucket,
 caché inline y contexto perezoso, y lo que resta es el suelo
 por-elemento de la pasada.
 
+### Anatomía del setup tras las optimizaciones
+
+Segmentos de `DomRuntime::new` (timers temporales, nodejs_about):
+vm+array ~0 ms, node_proto 0,13 ms, interfaces+web-apis+custom
+1,04 ms, providers 0,17 ms, browser-apis 0,12 ms, media-hooks
+0,10 ms, pregap (snapshot/restore) 0,25 ms, **gap (eval del
+prelude) 15,9 ms** — el 75 % del setup. Del gap, con las probes
+previas ya descontadas (transiciones 3,4→1,4 ms, skip 1,8→1,6 ms,
+slots/get_var optimizados): parse ~4,5 ms + compile ~2,7 ms +
+exec puro ~8,7 ms (callbacks 3,6 + main 3,2 + transiciones dentro).
+El sospechoso obvio, `Object.define_one` (121 llamadas en setup),
+mide 0,41 ms en total: exonerado. Los instaladores son trabajo
+difuso de arena (allocs, transiciones de shape ya baratas,
+interns); no queda una palanca ≥1 ms con mecanismo limpio en el
+setup sin reescrituras estructurales (parse en arena, caché
+cross-realm de chunks) ya descartadas o desproporcionadas para
+procesos de un solo realm.
+
 ## Conclusión
 
 El hueco más grande es el rendimiento de JS en páginas reales, y la palanca
