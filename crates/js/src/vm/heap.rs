@@ -402,19 +402,6 @@ impl Heap {
             {
                 return Some((Value::Int(n), None));
             }
-            if let Some(&slot) = self.shapes[obj.shape.0 as usize].props.get(&key) {
-                let val = obj
-                    .slots
-                    .get(slot as usize)
-                    .copied()
-                    .unwrap_or(Value::Undefined);
-                let cache_info = if is_receiver {
-                    Some((obj.shape, slot))
-                } else {
-                    None
-                };
-                return Some((val, cache_info));
-            }
             cur = obj.proto;
             is_receiver = false;
         }
