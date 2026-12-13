@@ -352,6 +352,20 @@ el chunk top-level no guarda qué spans de función contiene; cerrarlo
 exige un índice span→chunk poblado por `compile_program`, no solo el
 span en el AST.
 
+### Índice span→chunk poblado en compilación: tampoco movió el contador
+
+Cuarto intento sobre el mismo hueco: además del span en el AST, se
+pobló un índice `(source_id, span, params) -> ChunkId` en el heap desde
+`compile_function_ast` (ruta eager) y desde `ensure_compiled` (lazy), y
+`ensure_compiled` lo consulta antes de recompilar. El contador de
+compilaciones lazy en realm real se mantuvo en 35: los IIFEs grandes no
+pasan por `compile_function_ast` como clones lazy en el momento de la
+re-invocación (entran como chunk de programa vía `eval`), así que el
+índice no tiene consumidor en esta ruta. Revertido sin commitear. El
+hueco exacto restante: registrar los spans que contiene cada chunk de
+programa ya compilado (índice inverso chunk→spans) en `compile_program`,
+no solo poblar desde cuerpos individuales.
+
 ## Conclusión
 
 El hueco más grande es el rendimiento de JS en páginas reales, y la palanca
