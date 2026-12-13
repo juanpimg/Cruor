@@ -514,6 +514,26 @@ cross-parent (commit lazy-record). Quedan ~43 ms del driver
 (traversal, inserts en mapas, `insert_node_derived_key`) sin
 atribuir a un segmento único.
 
+### Driver del documento: exonerado; el resto es difuso intra-elemento
+
+Timers sobre el driver secuencial (wiki_tls_en, probes retirados):
+bucle completo 212,0 ms de los que `resolve_single_element` suma
+208,5 ms — el traversal en sí cuesta ~3,5 ms. El clone del registro
+compartido en hits de sharing: 0,3 ms. `insert_node_derived_key`
+es un hash de 4 bytes. Dentro del elemento, tras index/match/
+sharing/compute/pseudo y los segmentos ya medidos (hints ~11 ms
+con la caché inline, record perezoso, owned/key 6,7 ms, contrev
+2,3 ms), quedan ~13 ms repartidos entre ~15 operaciones pequeñas
+por elemento (lookups de padre/root, inserts en los mapas de
+estilos, `is_modal`, gates por nombre) más la distorsión de los
+propios timers Instant (~6 pares por elemento); fuera del bucle,
+`finalize_resolved_styles` (escaneo de diálogos) y la colección
+pre-order previa suman ~2-3 ms medibles. No queda un mecanismo
+único ≥3-5 ms en el driver: el resolve secuencial de wiki_tls_en
+bajó de ~370 ms a ~228 ms entre memoización, sharing por bucket,
+caché inline y contexto perezoso, y lo que resta es el suelo
+por-elemento de la pasada.
+
 ## Conclusión
 
 El hueco más grande es el rendimiento de JS en páginas reales, y la palanca
