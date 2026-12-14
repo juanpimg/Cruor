@@ -205,12 +205,12 @@ impl ImageReferenceBound {
 /// dropped. Iterative; allocates only the traversal stack.
 pub fn image_reference_bound(document: &Document) -> ImageReferenceBound {
     let mut bound = ImageReferenceBound::default();
-    for node_id in document.descendants_inclusive(document.root()) {
+    crate::stylesheets::visit_nodes_in_document_order(document, |node_id| {
         let Some(element) = document.node(node_id).as_element() else {
-            continue;
+            return true;
         };
         if !element.local_name.eq_ignore_ascii_case("img") {
-            continue;
+            return true;
         }
         let in_picture = || {
             document
@@ -220,7 +220,7 @@ pub fn image_reference_bound(document: &Document) -> ImageReferenceBound {
                 .is_some_and(|parent| parent.local_name.eq_ignore_ascii_case("picture"))
         };
         if !element.has_attribute("src") && !element.has_attribute("srcset") && !in_picture() {
-            continue;
+            return true;
         }
         let synthetic = element.has_attribute(INLINE_SVG_MARKER)
             && element
@@ -231,7 +231,8 @@ pub fn image_reference_bound(document: &Document) -> ImageReferenceBound {
         } else {
             bound.real += 1;
         }
-    }
+        true
+    });
     bound
 }
 
@@ -308,12 +309,12 @@ fn collect_image_candidates(
     dpr: f32,
 ) -> Vec<ImageCandidate> {
     let mut candidates = Vec::new();
-    for node_id in document.descendants_inclusive(document.root()) {
+    crate::stylesheets::visit_nodes_in_document_order(document, |node_id| {
         let Some(element) = document.node(node_id).as_element() else {
-            continue;
+            return true;
         };
         if !element.local_name.eq_ignore_ascii_case("img") {
-            continue;
+            return true;
         }
         // Plain `<img src>` outside `<picture>` with no responsive attributes:
         // decide existence from the raw UTF-16 value without allocating a String.
@@ -327,21 +328,21 @@ fn collect_image_candidates(
             && !element.has_attribute(INLINE_SVG_MARKER)
         {
             let Some(units) = element.get_attribute_units("src") else {
-                continue;
+                return true;
             };
             if units.iter().all(|&unit| unit < 0x80) {
                 let only_ascii_whitespace = units
                     .iter()
                     .all(|&unit| matches!(unit, 0x09 | 0x0A | 0x0B | 0x0C | 0x0D | 0x20));
                 if only_ascii_whitespace {
-                    continue;
+                    return true;
                 }
                 candidates.push(ImageCandidate {
                     node: node_id,
                     doc_index: candidates.len() as u32,
                     synthetic: false,
                 });
-                continue;
+                return true;
             }
         }
         if let Some((src, _)) = resolve_element_image_source(document, node_id, media, dpr) {
@@ -351,7 +352,8 @@ fn collect_image_candidates(
                 synthetic: is_inline_svg_replacement(element, &src),
             });
         }
-    }
+        true
+    });
     candidates
 }
 

@@ -22,39 +22,37 @@ pub(super) fn attr(element: &megi_core::ElementData, name: &str) -> Option<Strin
         .map(|attribute| attribute.value_str())
 }
 
-/// Returns every node in document order (iterative pre-order traversal).
-pub(super) fn nodes_in_document_order(doc: &Document) -> Vec<NodeId> {
-    let mut order = Vec::new();
-    let mut stack: Vec<NodeId> = Vec::new();
-    let mut child = doc.node(doc.root()).first_child;
-    let mut root_children = Vec::new();
+/// Visits every node in document order (iterative pre-order traversal) without
+/// materializing a `Vec` of the whole tree or a temporary child list per node.
+/// Returning `false` from `visit` stops the walk early. The visited count is
+/// bounded by the live-node count so corrupted cyclic sibling chains terminate.
+pub(crate) fn visit_nodes_in_document_order(
+    doc: &Document,
+    mut visit: impl FnMut(NodeId) -> bool,
+) -> bool {
+    let mut stack: Vec<NodeId> = Vec::with_capacity(32);
+    let mut child = doc.node(doc.root()).last_child;
     while let Some(node_id) = child {
-        root_children.push(node_id);
-        child = doc.node(node_id).next_sibling;
-    }
-    for node_id in root_children.into_iter().rev() {
         stack.push(node_id);
+        child = doc.try_node(node_id).and_then(|node| node.prev_sibling);
     }
-    // Bound only by the arena size (cycle guard), not by an arbitrary 1024-node cap
-    // that hid late `<style>`/`<base>` elements (#1214). The stylesheet-source cap
-    // lives in `collect_stylesheets`.
     let max_nodes = doc.len();
+    let mut visited = 0usize;
     while let Some(node_id) = stack.pop() {
-        if order.len() >= max_nodes {
+        visited += 1;
+        if visited > max_nodes {
             break;
         }
-        order.push(node_id);
-        let mut children = Vec::new();
-        let mut child = doc.node(node_id).first_child;
-        while let Some(child_id) = child {
-            children.push(child_id);
-            child = doc.node(child_id).next_sibling;
+        if !visit(node_id) {
+            return false;
         }
-        for child_id in children.into_iter().rev() {
+        let mut child = doc.node(node_id).last_child;
+        while let Some(child_id) = child {
             stack.push(child_id);
+            child = doc.try_node(child_id).and_then(|node| node.prev_sibling);
         }
     }
-    order
+    true
 }
 
 /// Concatenated text descendants of `node_id` (used for `<style>` elements).

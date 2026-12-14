@@ -247,12 +247,12 @@ fn collect_svgs_and_symbols(
 ) -> (Vec<NodeId>, std::collections::HashMap<String, String>) {
     let mut candidates = Vec::new();
     let mut symbols = std::collections::HashMap::new();
-    for node_id in document.descendants(document.root()) {
+    crate::stylesheets::visit_nodes_in_document_order(document, |node_id| {
         let Some(element) = document.node(node_id).as_element() else {
-            continue;
+            return true;
         };
         if element.namespace != Namespace::Svg {
-            continue;
+            return true;
         }
         if element.local_name == "svg" {
             let nested = document.ancestors(node_id).any(|ancestor| {
@@ -264,20 +264,21 @@ fn collect_svgs_and_symbols(
             if !nested {
                 candidates.push(node_id);
             }
-            continue;
+            return true;
         }
         let Some(id_attr) = element.attributes.iter().find(|a| a.local_name == "id") else {
-            continue;
+            return true;
         };
         let id = id_attr.value_str();
         if symbols.contains_key(&id) {
-            continue;
+            return true;
         }
         let markup = megi_html::serialize_outer_html(document, node_id);
         if markup.len() <= MAX_INLINE_SVG_BYTES {
             symbols.insert(id, markup);
         }
-    }
+        true
+    });
     (candidates, symbols)
 }
 

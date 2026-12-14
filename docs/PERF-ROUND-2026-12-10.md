@@ -1909,6 +1909,35 @@ La primera pasada de IANA tuvo ruido externo en fases no tocadas (`total`
 en ambas. IANA y tokio mantienen md5 y píxeles idénticos; `megi-css --lib`:
 **258/258**, `megi-layout --lib`: **27/27**.
 
+### Ronda 61: render — recorridos DOM sin snapshots y hojas de estilo sin allocar nombres
+
+- `stylesheets_helpers::visit_nodes_in_document_order` recorre el DOM con una
+  pila de `NodeId` prestada al documento, sin construir el `Vec` de ~54k nodos
+  ni un `Vec` de hijos por nodo; lo usan `find_base_url`, `collect_stylesheets`,
+  `inline_svg::collect_svgs_and_symbols` y el escaneo de imágenes
+  (`image_reference_bound` y `collect_image_candidates`).
+- `collect_stylesheets` compara `style`/`link` sin `to_ascii_lowercase()` por
+  cada elemento HTML (27.977 `String` evitados en IANA).
+- `webfonts::load_webfonts_for_document` omite también `used_face_keys(styles)`
+  cuando no hay reglas `@font-face`, no solo el recorrido de codepoints.
+
+Dos pasadas A/B pareadas intercaladas contra `render-cssfast2`:
+
+| Medición | Antes | Ahora | Delta pareado |
+|---|---:|---:|---:|
+| Corpus 100: md5 distintos | — | **0/100** | — |
+| Corpus `styles` mediano (2 pasadas) | 9,9 / 8,3 ms | 9,5 / 8,4 ms | **−0,20 / −0,11 ms** |
+| Corpus `fonts` mediano | 8,6 / 8,8 ms | 8,4 / 8,7 ms | **−0,17 / −0,08 ms** |
+| Corpus total mediano | 118,0 / 113,7 ms | 123,5 / 116,4 ms | **−0,27 / +0,03 ms** (medio −3,90 / +9,42 con outliers) |
+| IANA `styles` | 142,7 / 145,0 ms | **135,5 / 138,1 ms** | **−6,79 / −6,68 ms** |
+| IANA total (pasada 1) | 848,3 ms | **823,7 ms** | **−26,03 / −24,16 ms** |
+| IANA total (pasada 2, ruido en fases no tocadas) | 848,4 ms | 850,5 ms | +0,26 ms mediana |
+| tokio total | 77,3 / 74,0 ms | **77,0 / 72,5 ms** | **−1,40 / −2,02 ms** (mediana) |
+
+La pasada 2 de IANA tuvo ruido en `decode_parse`/`layout`/`paint` (+2,4/+4,5/+3,9 ms
+mediana) ajenos a la ronda; `styles` bajó −6,7 ms en ambas. IANA y tokio mantienen
+md5 y píxeles idénticos. `megi-render --lib`: **196/196**.
+
 ## Límites
 
 - Las cifras live dependen de red/CDN; las de snapshots son deterministas.

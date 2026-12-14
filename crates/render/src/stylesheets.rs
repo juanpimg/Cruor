@@ -23,7 +23,8 @@ use crate::error::RenderError;
 
 #[path = "stylesheets_helpers.rs"]
 mod helpers;
-use helpers::{attr, html_element, nodes_in_document_order, text_content};
+pub(crate) use helpers::visit_nodes_in_document_order;
+use helpers::{attr, html_element, text_content};
 
 /// Maximum number of stylesheet sources collected from one document (#1214).
 const MAX_STYLESHEET_SOURCES: usize = 1024;
@@ -81,28 +82,30 @@ impl CollectedStyles {
 /// `document_url`; an unparsable/empty `href` is reported as a warning and ignored.
 pub fn find_base_url(doc: &Document, document_url: &Url) -> (Url, Vec<String>) {
     let mut warnings = Vec::new();
-    for node_id in nodes_in_document_order(doc) {
+    let mut resolved = None;
+    visit_nodes_in_document_order(doc, |node_id| {
         let Some(element) = html_element(doc, node_id) else {
-            continue;
+            return true;
         };
         if !element.local_name.eq_ignore_ascii_case("base") {
-            continue;
+            return true;
         }
         let Some(href) = attr(element, "href") else {
-            continue;
+            return true;
         };
         if href.trim().is_empty() {
-            break;
+            return false;
         }
-        return match document_url.join(href.trim()) {
-            Ok(base) => (base, warnings),
+        resolved = Some(match document_url.join(href.trim()) {
+            Ok(base) => base,
             Err(error) => {
                 warnings.push(format!("ignoring invalid <base href=\"{href}\">: {error}"));
-                (document_url.clone(), warnings)
+                document_url.clone()
             }
-        };
-    }
-    (document_url.clone(), warnings)
+        });
+        false
+    });
+    (resolved.unwrap_or_else(|| document_url.clone()), warnings)
 }
 
 /// Evaluates a `media` attribute against the render viewport.
@@ -130,11 +133,13 @@ pub fn collect_stylesheets(
     let mut seen_external = std::collections::HashSet::new();
 
     let mut limit_warned = false;
-    for node_id in nodes_in_document_order(doc) {
+    visit_nodes_in_document_order(doc, |node_id| {
         let Some(element) = html_element(doc, node_id) else {
-            continue;
+            return true;
         };
-        let name = element.local_name.to_ascii_lowercase();
+        let name = element.local_name.as_str();
+        let is_style = name.eq_ignore_ascii_case("style");
+        let is_link = !is_style && name.eq_ignore_ascii_case("link");
         // Bound collected sources (not the DOM walk) and report truncation (#1214).
         if collected.sources.len() >= MAX_STYLESHEET_SOURCES {
             if !limit_warned {
@@ -143,13 +148,13 @@ pub fn collect_stylesheets(
                 ));
                 limit_warned = true;
             }
-            continue;
+            return true;
         }
         // Only stylesheet sources carry a meaningful `media` attribute: evaluating
         // it on every element would wrongly skip (and warn about) unrelated
         // elements such as `<meta media=...>` or `<source media=...>`.
-        if name != "style" && name != "link" {
-            continue;
+        if !is_style && !is_link {
+            return true;
         }
         let media_attr = attr(element, "media").unwrap_or_default();
         if !media_matches(&media_attr, media) {
@@ -158,9 +163,9 @@ pub fn collect_stylesheets(
             // routine `media="print"` sheet would otherwise flag every page as degraded in
             // the real-site check, which treats any warning as a failure signal.
             collected.media_skipped += 1;
-            continue;
+            return true;
         }
-        if name == "style" {
+        if is_style {
             let nonce = attr(element, "nonce");
             collected.sources.push(CssSource::Inline {
                 text: text_content(doc, node_id),
@@ -168,19 +173,19 @@ pub fn collect_stylesheets(
                 nonce,
                 shadow: None,
             });
-        } else if name == "link" {
+        } else if is_link {
             let rel = attr(element, "rel")
                 .unwrap_or_default()
                 .to_ascii_lowercase();
             let relations: Vec<&str> = rel.split_ascii_whitespace().collect();
             if !relations.contains(&"stylesheet") || relations.contains(&"alternate") {
-                continue;
+                return true;
             }
             let Some(href) = attr(element, "href") else {
-                continue;
+                return true;
             };
             if href.trim().is_empty() {
-                continue;
+                return true;
             }
             match base_url.join(href.trim()) {
                 Ok(url) => {
@@ -199,7 +204,8 @@ pub fn collect_stylesheets(
                 )),
             }
         }
-    }
+        true
+    });
     // CSS Scoping Level 1 §3: a shadow tree's own stylesheets are scoped to it.
     // Shadow trees are not descendants of the document root, so they are walked
     // separately and tagged with their host.
