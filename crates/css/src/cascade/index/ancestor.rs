@@ -18,6 +18,30 @@ fn key_hash_bit(kind: u8, name: &str) -> u64 {
     1u64 << (hash & 63)
 }
 
+/// Same Bloom bit as [`key_hash_bit`] over the lossy UTF-8 encoding of UTF-16 units.
+fn key_hash_units_bit(kind: u8, units: &[u16]) -> u64 {
+    let mut hash = 0xcbf2_9ce4_8422_2325u64 ^ u64::from(kind).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+    for decoded in char::decode_utf16(units.iter().copied()) {
+        let ch = decoded.unwrap_or(char::REPLACEMENT_CHARACTER);
+        let mut buffer = [0u8; 4];
+        for byte in ch.encode_utf8(&mut buffer).bytes() {
+            hash ^= u64::from(byte.to_ascii_lowercase());
+            hash = hash.wrapping_mul(0x100_0000_01b3);
+        }
+    }
+    1u64 << (hash & 63)
+}
+
+/// One bit of the ancestor Bloom filter for a borrowed UTF-16 class token.
+pub(crate) fn class_units_hash_bit(units: &[u16]) -> u64 {
+    key_hash_units_bit(1, units)
+}
+
+/// One bit of the ancestor Bloom filter for a borrowed UTF-16 id value.
+pub(crate) fn id_units_hash_bit(units: &[u16]) -> u64 {
+    key_hash_units_bit(2, units)
+}
+
 /// One bit of the ancestor Bloom filter for `class`.
 pub(crate) fn class_hash_bit(class: &str) -> u64 {
     key_hash_bit(1, class)
@@ -62,12 +86,13 @@ pub(crate) fn ancestor_required_mask(selector: &ComplexSelector) -> u64 {
 /// Own Bloom keys of one element (id, classes and tag name).
 fn element_keys(element: &megi_core::ElementData) -> u64 {
     let mut mask = 0u64;
-    if let Some(id) = element.get_attribute("id") {
-        mask |= id_hash_bit(&id);
+    if let Some(id) = element.get_attribute_units("id") {
+        mask |= id_units_hash_bit(id);
     }
-    if let Some(classes) = element.get_attribute("class") {
-        for class in classes.split_ascii_whitespace() {
-            mask |= class_hash_bit(class);
+    if let Some(classes) = element.get_attribute_units("class") {
+        let mut cursor = 0usize;
+        while let Some(class) = super::next_class_token(classes, &mut cursor) {
+            mask |= class_units_hash_bit(class);
         }
     }
     mask | tag_hash_bit(&element.local_name)

@@ -96,8 +96,6 @@ pub(crate) use index::FastHasher;
 #[allow(unused_imports)]
 pub(crate) use index::RuleIndex;
 #[allow(unused_imports)]
-pub(crate) use index::RuleKey;
-#[allow(unused_imports)]
 #[cfg(test)]
 pub(crate) use index::ancestor_element_mask;
 #[allow(unused_imports)]
@@ -110,6 +108,8 @@ pub(crate) use index::id_hash_bit;
 pub(crate) use index::selector_key;
 #[allow(unused_imports)]
 pub(crate) use index::tag_hash_bit;
+#[allow(unused_imports)]
+pub(crate) use index::{RuleKey, class_units_hash_bit, id_units_hash_bit};
 #[allow(unused_imports)]
 pub(crate) use invalidation::Directions;
 #[allow(unused_imports)]

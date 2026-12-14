@@ -19,7 +19,7 @@ mod ancestor;
 #[allow(unused_imports)]
 pub(crate) use ancestor::{
     ancestor_element_mask, ancestor_element_mask_cached, ancestor_required_mask, class_hash_bit,
-    id_hash_bit, tag_hash_bit,
+    class_units_hash_bit, id_hash_bit, id_units_hash_bit, tag_hash_bit,
 };
 
 /// Fast non-cryptographic hasher for short CSS property names in the per-element cascade map.
@@ -98,8 +98,8 @@ pub(crate) struct Candidate {
 /// evaluated for every element: the buckets can only prune selectors, never change matching.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct Buckets {
-    pub(crate) by_id: HashMap<String, Vec<Candidate>>,
-    pub(crate) by_class: HashMap<String, Vec<Candidate>>,
+    pub(crate) by_id: HashMap<Vec<u16>, Vec<Candidate>>,
+    pub(crate) by_class: HashMap<Vec<u16>, Vec<Candidate>>,
     pub(crate) by_tag: HashMap<String, Vec<Candidate>>,
     /// Attribute-name buckets. Real-site sheets are full of `[hidden]`, `[data-*]` and
     /// `[aria-*]` selectors; keying them by the attribute they require keeps them out of the
@@ -154,13 +154,21 @@ impl RuleIndex {
                     crate::cascade::profile::count_indexed_rule(
                         crate::cascade::profile::BucketSource::Id,
                     );
-                    buckets.by_id.entry(id).or_default().push(candidate);
+                    buckets
+                        .by_id
+                        .entry(id.encode_utf16().collect())
+                        .or_default()
+                        .push(candidate);
                 }
                 Some(RuleKey::Class(class)) => {
                     crate::cascade::profile::count_indexed_rule(
                         crate::cascade::profile::BucketSource::Class,
                     );
-                    buckets.by_class.entry(class).or_default().push(candidate);
+                    buckets
+                        .by_class
+                        .entry(class.encode_utf16().collect())
+                        .or_default()
+                        .push(candidate);
                 }
                 Some(RuleKey::Tag(tag)) => {
                     crate::cascade::profile::count_indexed_rule(
@@ -234,6 +242,7 @@ impl Buckets {
     ) {
         out.clear();
         out.extend_from_slice(&self.slow);
+        let mut extensions = usize::from(!self.slow.is_empty());
         let trace = crate::cascade::profile::enabled();
         if trace {
             crate::cascade::profile::count_bucket(
@@ -242,28 +251,40 @@ impl Buckets {
             );
         }
         let Some(element) = doc.node(node_id).as_element() else {
-            out.sort_unstable();
             return;
         };
         let ancestor_mask = ancestor_element_mask_cached(doc, node_id, ancestor_masks);
 
-        if let Some(id) = element.get_attribute("id")
-            && let Some(rules) = self.by_id.get(&id)
+        if let Some(id) = element.get_attribute_units("id")
+            && let Some(rules) = self.by_id.get(id)
         {
-            if trace {
-                crate::cascade::profile::count_bucket(
-                    crate::cascade::profile::BucketSource::Id,
-                    rules.len(),
-                );
+            if !rules.is_empty() {
+                if trace {
+                    crate::cascade::profile::count_bucket(
+                        crate::cascade::profile::BucketSource::Id,
+                        rules.len(),
+                    );
+                }
+                out.extend_from_slice(rules);
+                extensions += 1;
             }
-            out.extend_from_slice(rules);
         }
 
-        if let Some(class_attribute) = element.get_attribute("class") {
+        if let Some(class_attribute) = element.get_attribute_units("class") {
             // Bucket keys keep the selector's own spelling, so the lookup is exact: folding
-            // here would route `.Foo` to elements whose class is `foo` (#682).
-            for class in class_attribute.split_ascii_whitespace() {
-                if let Some(rules) = self.by_class.get(class) {
+            // here would route `.Foo` to elements whose class is `foo` (#682). The
+            // borrowed UTF-16 value avoids decoding a temporary String per element.
+            let mut cursor = 0usize;
+            while let Some(class) = next_class_token(class_attribute, &mut cursor) {
+                let rules = if class.iter().any(|&unit| (0xD800..=0xDFFF).contains(&unit)) {
+                    let lossy: Vec<u16> = String::from_utf16_lossy(class).encode_utf16().collect();
+                    self.by_class.get(lossy.as_slice())
+                } else {
+                    self.by_class.get(class)
+                };
+                if let Some(rules) = rules
+                    && !rules.is_empty()
+                {
                     if trace {
                         crate::cascade::profile::count_bucket(
                             crate::cascade::profile::BucketSource::Class,
@@ -271,11 +292,14 @@ impl Buckets {
                         );
                     }
                     out.extend_from_slice(rules);
+                    extensions += 1;
                 }
             }
         }
 
-        self.extend_element_name(element, out, trace);
+        if self.extend_element_name(element, out, trace) {
+            extensions += 1;
+        }
 
         if !self.by_attribute.is_empty() {
             // Attribute buckets are keyed by the ASCII-lowercased name the selector requires;
@@ -290,13 +314,16 @@ impl Buckets {
                     name
                 };
                 if let Some(rules) = self.by_attribute.get(key) {
-                    if trace {
-                        crate::cascade::profile::count_bucket(
-                            crate::cascade::profile::BucketSource::Attribute,
-                            rules.len(),
-                        );
+                    if !rules.is_empty() {
+                        if trace {
+                            crate::cascade::profile::count_bucket(
+                                crate::cascade::profile::BucketSource::Attribute,
+                                rules.len(),
+                            );
+                        }
+                        out.extend_from_slice(rules);
+                        extensions += 1;
                     }
-                    out.extend_from_slice(rules);
                 }
             }
         }
@@ -306,8 +333,13 @@ impl Buckets {
         if ancestor_mask != 0 {
             out.retain(|candidate| candidate.ancestor_mask & !ancestor_mask == 0);
         }
-        out.sort_unstable();
-        out.dedup();
+        // Buckets are filled in source order and a single bucket has no duplicates.
+        // Only combining multiple bucket extensions (or repeating a class token) needs
+        // the merge sort + dedup pass.
+        if extensions > 1 {
+            out.sort_unstable();
+            out.dedup();
+        }
     }
 
     /// Extends `out` with the tag bucket for `element`, trying the verbatim name first.
@@ -316,7 +348,7 @@ impl Buckets {
         element: &megi_core::ElementData,
         out: &mut Vec<Candidate>,
         trace: bool,
-    ) {
+    ) -> bool {
         // `by_tag` keys are ASCII-lowercased (see `selector_key`). An element name that is
         // already lowercase hits the bucket directly; otherwise fold it (allocating only
         // for the rarer uppercase-element case) so `<DIV>` still finds a `div` rule.
@@ -328,7 +360,9 @@ impl Buckets {
         } else {
             local_name
         };
-        if let Some(rules) = self.by_tag.get(key) {
+        if let Some(rules) = self.by_tag.get(key)
+            && !rules.is_empty()
+        {
             if trace {
                 crate::cascade::profile::count_bucket(
                     crate::cascade::profile::BucketSource::Tag,
@@ -336,8 +370,26 @@ impl Buckets {
                 );
             }
             out.extend_from_slice(rules);
+            return true;
         }
+        false
     }
+}
+
+/// Iterates ASCII-whitespace-separated tokens of a UTF-16 class attribute.
+pub(crate) fn next_class_token<'a>(units: &'a [u16], cursor: &mut usize) -> Option<&'a [u16]> {
+    let is_space = |unit: u16| matches!(unit, 0x09 | 0x0A | 0x0C | 0x0D | 0x20);
+    while *cursor < units.len() && is_space(units[*cursor]) {
+        *cursor += 1;
+    }
+    if *cursor >= units.len() {
+        return None;
+    }
+    let start = *cursor;
+    while *cursor < units.len() && !is_space(units[*cursor]) {
+        *cursor += 1;
+    }
+    Some(&units[start..*cursor])
 }
 
 /// Returns the candidate key of the rightmost compound, or `None` when the compound has no
