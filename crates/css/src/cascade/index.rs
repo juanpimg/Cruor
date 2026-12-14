@@ -257,17 +257,16 @@ impl Buckets {
 
         if let Some(id) = element.get_attribute_units("id")
             && let Some(rules) = self.by_id.get(id)
+            && !rules.is_empty()
         {
-            if !rules.is_empty() {
-                if trace {
-                    crate::cascade::profile::count_bucket(
-                        crate::cascade::profile::BucketSource::Id,
-                        rules.len(),
-                    );
-                }
-                out.extend_from_slice(rules);
-                extensions += 1;
+            if trace {
+                crate::cascade::profile::count_bucket(
+                    crate::cascade::profile::BucketSource::Id,
+                    rules.len(),
+                );
             }
+            out.extend_from_slice(rules);
+            extensions += 1;
         }
 
         if let Some(class_attribute) = element.get_attribute_units("class") {
@@ -313,17 +312,17 @@ impl Buckets {
                 } else {
                     name
                 };
-                if let Some(rules) = self.by_attribute.get(key) {
-                    if !rules.is_empty() {
-                        if trace {
-                            crate::cascade::profile::count_bucket(
-                                crate::cascade::profile::BucketSource::Attribute,
-                                rules.len(),
-                            );
-                        }
-                        out.extend_from_slice(rules);
-                        extensions += 1;
+                if let Some(rules) = self.by_attribute.get(key)
+                    && !rules.is_empty()
+                {
+                    if trace {
+                        crate::cascade::profile::count_bucket(
+                            crate::cascade::profile::BucketSource::Attribute,
+                            rules.len(),
+                        );
                     }
+                    out.extend_from_slice(rules);
+                    extensions += 1;
                 }
             }
         }
