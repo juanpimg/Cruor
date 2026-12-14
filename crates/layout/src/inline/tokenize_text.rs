@@ -112,6 +112,102 @@ pub(crate) fn tokenize_text(
     let mut pending_collapsible_space = false;
     let mut collapsible_space_width: Option<f32> = None;
 
+    // Fast path for ASCII text with normal/nowrap whitespace collapsing: avoids
+    // per-char UTF-8 decoding, BIDI/CJK checks, and single-char `pool.push`.
+    if txt.is_ascii() && collapses_spaces && !break_on_newline {
+        let bytes = txt.as_bytes();
+        let mut i = 0;
+        while i < bytes.len() {
+            if matches!(bytes[i], b' ' | b'\t' | b'\r' | b'\n') {
+                flush_word(
+                    pool,
+                    word_start,
+                    style,
+                    style_id,
+                    (line_ascent, line_descent),
+                    measurer,
+                    tokens,
+                );
+                word_start = pool.len();
+                pending_collapsible_space = true;
+                while i < bytes.len() && matches!(bytes[i], b' ' | b'\t' | b'\r' | b'\n') {
+                    i += 1;
+                }
+                continue;
+            }
+            if pending_collapsible_space {
+                let width = *collapsible_space_width
+                    .get_or_insert_with(|| shaped_width(measurer, " ", style));
+                push_collapsible_space(
+                    style_id,
+                    width,
+                    line_ascent,
+                    line_descent,
+                    allow_wrap,
+                    tokens,
+                );
+                pending_collapsible_space = false;
+            }
+            let seg_start = i;
+            if allow_wrap {
+                while i < bytes.len() && !matches!(bytes[i], b' ' | b'\t' | b'\r' | b'\n' | b'-') {
+                    i += 1;
+                }
+                if i < bytes.len() && bytes[i] == b'-' {
+                    i += 1;
+                    pool.push_str(&txt[seg_start..i]);
+                    flush_word(
+                        pool,
+                        word_start,
+                        style,
+                        style_id,
+                        (line_ascent, line_descent),
+                        measurer,
+                        tokens,
+                    );
+                    word_start = pool.len();
+                    tokens.push(InlineToken::Space {
+                        text: '\0',
+                        width: 0.0,
+                        style: style_id,
+                        ascent: line_ascent,
+                        descent: line_descent,
+                        collapsible: false,
+                        allow_wrap: true,
+                    });
+                    continue;
+                }
+            } else {
+                while i < bytes.len() && !matches!(bytes[i], b' ' | b'\t' | b'\r' | b'\n') {
+                    i += 1;
+                }
+            }
+            pool.push_str(&txt[seg_start..i]);
+        }
+        flush_word(
+            pool,
+            word_start,
+            style,
+            style_id,
+            (line_ascent, line_descent),
+            measurer,
+            tokens,
+        );
+        if pending_collapsible_space {
+            let width =
+                *collapsible_space_width.get_or_insert_with(|| shaped_width(measurer, " ", style));
+            push_collapsible_space(
+                style_id,
+                width,
+                line_ascent,
+                line_descent,
+                allow_wrap,
+                tokens,
+            );
+        }
+        return;
+    }
+
     // Helper: CJK ideographs and kana are break opportunities per UAX #14.
     fn is_cjk_break(ch: char) -> bool {
         // Cheapest reject for the dominant sub-CJK text (all ranges start

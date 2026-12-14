@@ -308,6 +308,54 @@ pub(crate) fn shrink_radius(
     megi_display::Length::Px((px - width).max(0.0))
 }
 
+/// Precomputes the conservative interior `[safe_x0, safe_x1)` span (and safe Y bands)
+/// for a rounded rect where all 4x4 subsamples are strictly inside (`coverage == 1.0`).
+#[derive(Clone, Copy)]
+pub(crate) struct RoundedSafeBox {
+    pub corners: [(f32, f32); 4],
+    pub full_y0: i64,
+    pub full_y1: i64,
+    pub mid_y0: i64,
+    pub mid_y1: i64,
+    pub core_x0: i64,
+    pub core_x1: i64,
+    pub flat_x0: i64,
+    pub flat_x1: i64,
+}
+
+impl RoundedSafeBox {
+    pub(crate) fn new(rect: Rect, radii: BorderRadii) -> Self {
+        let corners = resolve_corner_radii(rect, radii);
+        let top_pad = corners[0].1.max(corners[1].1);
+        let bot_pad = corners[3].1.max(corners[2].1);
+        let left_pad = corners[0].0.max(corners[3].0);
+        let right_pad = corners[1].0.max(corners[2].0);
+        Self {
+            corners,
+            full_y0: (rect.y + 1.0).ceil() as i64,
+            full_y1: (rect.y + rect.height - 1.0).floor() as i64,
+            mid_y0: (rect.y + top_pad + 1.0).ceil() as i64,
+            mid_y1: (rect.y + rect.height - bot_pad - 1.0).floor() as i64,
+            core_x0: (rect.x + left_pad + 1.0).ceil() as i64,
+            core_x1: (rect.x + rect.width - right_pad - 1.0).floor() as i64,
+            flat_x0: (rect.x + 1.0).ceil() as i64,
+            flat_x1: (rect.x + rect.width - 1.0).floor() as i64,
+        }
+    }
+
+    #[inline]
+    pub(crate) fn span_for_row(&self, y: i64) -> Option<(i64, i64)> {
+        let span = if y >= self.mid_y0 && y < self.mid_y1 {
+            (self.flat_x0, self.flat_x1)
+        } else if y >= self.full_y0 && y < self.full_y1 {
+            (self.core_x0, self.core_x1)
+        } else {
+            return None;
+        };
+        (span.0 < span.1).then_some(span)
+    }
+}
+
 #[cfg(test)]
 mod bilinear_tests {
     use super::*;

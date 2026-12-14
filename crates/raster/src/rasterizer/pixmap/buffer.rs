@@ -105,20 +105,20 @@ impl Pixmap {
             return;
         }
 
-        // Horizontal coverage per column, in 1/256 units.
-        let columns = (ix1 - ix0) as usize;
-        let mut coverage_x = Vec::with_capacity(columns);
-        for column in 0..columns {
-            let px = ix0 as f32 + column as f32;
-            coverage_x.push(overlap_coverage(x0.max(px), x1.min(px + 1.0)));
-        }
-        // Contiguous range of fully covered columns; only the edges are partial.
-        let full_begin = coverage_x.iter().position(|&c| c == 256);
-        let full_end = coverage_x.iter().rposition(|&c| c == 256);
-        let (full_begin, full_end) = match (full_begin, full_end) {
-            (Some(begin), Some(end)) => (ix0 + begin as u32, ix0 + end as u32 + 1),
-            _ => (0, 0),
+        // Horizontal coverage: only the first and last covered columns can be
+        // partial; every strictly interior column has full coverage (256).
+        let columns = ix1 - ix0;
+        let first_cov = overlap_coverage(x0.max(ix0 as f32), x1.min(ix0 as f32 + 1.0));
+        let last_cov = if columns > 1 {
+            overlap_coverage(x0.max((ix1 - 1) as f32), x1.min(ix1 as f32))
+        } else {
+            first_cov
         };
+        let has_left_edge = first_cov != 256;
+        let has_right_edge = columns > 1 && last_cov != 256;
+        let full_begin = ix0 + u32::from(has_left_edge);
+        let full_end = ix1 - u32::from(has_right_edge);
+        let has_full = full_begin < full_end;
 
         let stride = self.width as usize;
         let src_alpha = u32::from(color.a);
@@ -129,47 +129,45 @@ impl Pixmap {
                 continue;
             }
             let row = y as usize * stride;
-            if coverage_y == 256 && full_begin < full_end {
-                // Fast path: a fully covered row that also contains at least one
-                // fully covered column. Interior spans are written directly and
-                // only the partial left/right edges are blended.
+            if coverage_y == 256 && has_full {
+                let slice = &mut self.pixels[row + full_begin as usize..row + full_end as usize];
                 if color.a == 255 {
-                    self.pixels[row + full_begin as usize..row + full_end as usize].fill(color);
+                    slice.fill(color);
                 } else {
-                    for x in full_begin..full_end {
-                        self.pixels[row + x as usize] =
-                            blend_over(self.pixels[row + x as usize], color);
+                    for dst in slice {
+                        *dst = blend_over(*dst, color);
                     }
                 }
-                for x in ix0..full_begin {
-                    let alpha = combine_coverage(src_alpha, coverage_x[(x - ix0) as usize], 256);
+                if has_left_edge {
+                    let alpha = combine_coverage(src_alpha, first_cov, 256);
                     if alpha > 0 {
                         let src = with_alpha(color, alpha);
-                        self.pixels[row + x as usize] =
-                            blend_over(self.pixels[row + x as usize], src);
+                        let slot = &mut self.pixels[row + ix0 as usize];
+                        *slot = blend_over(*slot, src);
                     }
                 }
-                for x in full_end..ix1 {
-                    let alpha = combine_coverage(src_alpha, coverage_x[(x - ix0) as usize], 256);
+                if has_right_edge {
+                    let alpha = combine_coverage(src_alpha, last_cov, 256);
                     if alpha > 0 {
                         let src = with_alpha(color, alpha);
-                        self.pixels[row + x as usize] =
-                            blend_over(self.pixels[row + x as usize], src);
+                        let slot = &mut self.pixels[row + (ix1 - 1) as usize];
+                        *slot = blend_over(*slot, src);
                     }
                 }
             } else {
-                // Generic path: partial rows, and full rows whose rectangle is
-                // narrower than one pixel (no fully covered column). Indexing is
-                // always relative to `ix0`, which keeps `x - ix0` valid for every
-                // column in `ix0..ix1` (regression test R46: this used to
-                // underflow and index out of bounds when `full_begin == full_end`).
                 for x in ix0..ix1 {
-                    let alpha =
-                        combine_coverage(src_alpha, coverage_x[(x - ix0) as usize], coverage_y);
+                    let cov_x = if x == ix0 {
+                        first_cov
+                    } else if x + 1 == ix1 {
+                        last_cov
+                    } else {
+                        256
+                    };
+                    let alpha = combine_coverage(src_alpha, cov_x, coverage_y);
                     if alpha > 0 {
                         let src = with_alpha(color, alpha);
-                        self.pixels[row + x as usize] =
-                            blend_over(self.pixels[row + x as usize], src);
+                        let slot = &mut self.pixels[row + x as usize];
+                        *slot = blend_over(*slot, src);
                     }
                 }
             }

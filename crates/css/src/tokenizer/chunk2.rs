@@ -83,18 +83,33 @@ impl CssTokenizer {
 
     /// Consumes an ident sequence per §4.3.12.
     pub(crate) fn consume_ident_sequence(&mut self) -> String {
-        let mut result = String::new();
-        while let Some(ch) = self.consume() {
+        let start = self.pos;
+        let mut end = start;
+        while let Some(&ch) = self.input.get(end) {
             if is_ident(ch) {
-                result.push(ch);
-            } else if is_valid_escape(Some(ch), self.peek()) {
-                result.push(self.consume_escaped_code_point());
+                end += 1;
             } else {
-                self.reconsume();
                 break;
             }
         }
-        result
+        self.pos = end;
+        if let Some(&ch) = self.input.get(end)
+            && is_valid_escape(Some(ch), self.input.get(end + 1).copied())
+        {
+            let mut result: String = self.input[start..end].iter().collect();
+            while let Some(ch) = self.consume() {
+                if is_ident(ch) {
+                    result.push(ch);
+                } else if is_valid_escape(Some(ch), self.peek()) {
+                    result.push(self.consume_escaped_code_point());
+                } else {
+                    self.reconsume();
+                    break;
+                }
+            }
+            return result;
+        }
+        self.input[start..end].iter().collect()
     }
 
     /// Consumes a number per §4.3.13.

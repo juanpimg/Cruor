@@ -181,7 +181,10 @@ fn run_inline_stack<'a>(
                 }
 
                 match &child.box_type {
-                    BoxType::TextNode(text) if !text.trim().is_empty() => {
+                    BoxType::TextNode(text)
+                        if text.bytes().any(|b| !b.is_ascii_whitespace())
+                            || !text.trim().is_empty() =>
+                    {
                         if !hidden {
                             paint_text_run(
                                 child,

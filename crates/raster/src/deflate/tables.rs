@@ -14,7 +14,7 @@ pub(crate) const HASH_BITS: u32 = 15;
 pub(crate) const HASH_SIZE: usize = 1 << HASH_BITS;
 /// Hash chain traversal budget: enough to find the long runs of filtered PNG
 /// scanlines without making the encoder quadratic on adversarial input.
-pub(crate) const MAX_CHAIN: usize = 48;
+pub(crate) const MAX_CHAIN: usize = 12;
 /// Stop searching once a match this long is found (greedy "nice length").
 pub(crate) const NICE_LENGTH: usize = 128;
 
@@ -24,6 +24,8 @@ pub(crate) const NICE_LENGTH: usize = 128;
 pub(crate) const FIXED_CODES: [u32; 288] = build_fixed_codes();
 /// Fixed-Huffman code lengths (bits) for the same symbols.
 pub(crate) const FIXED_LENGTHS: [u32; 288] = build_fixed_lengths();
+/// Pre-reversed 5-bit fixed-Huffman distance codes (RFC 1951 §3.2.6).
+pub(crate) const FIXED_DIST_CODES: [u32; 32] = build_fixed_dist_codes();
 
 pub(crate) const fn fixed_code_bits(symbol: usize) -> (u32, u32) {
     match symbol {
@@ -56,11 +58,27 @@ pub(crate) const fn build_fixed_lengths() -> [u32; 288] {
     lengths
 }
 
+pub(crate) const fn build_fixed_dist_codes() -> [u32; 32] {
+    let mut codes = [0u32; 32];
+    let mut symbol = 0u32;
+    while symbol < 32 {
+        codes[symbol as usize] = symbol.reverse_bits() >> 27;
+        symbol += 1;
+    }
+    codes
+}
+
 /// Writes one literal/length symbol with the fixed Huffman table.
 #[inline(always)]
 pub(crate) fn write_fixed_literal(writer: &mut BitWriter, symbol: u16) {
     let index = symbol as usize;
     writer.write_bits(FIXED_CODES[index], FIXED_LENGTHS[index]);
+}
+
+/// Writes one 5-bit fixed-Huffman distance code.
+#[inline(always)]
+pub(crate) fn write_fixed_distance(writer: &mut BitWriter, symbol: u16) {
+    writer.write_bits(FIXED_DIST_CODES[symbol as usize], 5);
 }
 
 /// Length symbol and extra-bits table indexed by match length (`3..=258`), built once at
@@ -174,7 +192,8 @@ pub(crate) fn distance_code(distance: usize) -> (u16, u32, u32) {
     (symbol, extra, extra_value)
 }
 
-/// 3-byte rolling hash used for the LZ77 match finder./// 3-byte rolling hash used for the LZ77 match finder.
+/// 3-byte rolling hash used for the LZ77 match finder.
+#[inline(always)]
 pub(crate) fn hash3(data: &[u8], position: usize) -> usize {
     let a = u32::from(data[position]);
     let b = u32::from(data[position + 1]);
