@@ -150,6 +150,16 @@ pub(super) fn can_share(
     if trace {
         crate::cascade::profile::bump(&crate::cascade::profile::SHARE_STRONG, 1);
     }
+    // With no context-dependent selector on either side, context hashing,
+    // lazy context building and revalidation are all no-ops: the subject and
+    // parent-key checks above already prove matching/cascade/compute inputs equal.
+    if !entry.has_context
+        && !candidates
+            .iter()
+            .any(|candidate| candidate.context_dependent)
+    {
+        return true;
+    }
     let node_context = if same_parent { 0 } else { lookup.context(doc) };
     let entry_context = if same_parent {
         0

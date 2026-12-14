@@ -68,6 +68,10 @@ struct SharingEntry {
     /// be built lazily on the first cross-parent probe instead of eagerly
     /// for every recorded element (same-parent sharing never reads them).
     candidates: Box<[Candidate]>,
+    /// Whether any of this element's candidates depends on context (ancestor,
+    /// sibling or structural state). When both sides are false, revalidation is
+    /// a no-op and `can_share` can return before computing ancestor keys.
+    has_context: bool,
     /// Context-dependent candidates of this element and their match results,
     /// built on first cross-parent use. Cross-parent revalidation must
     /// compare the union of both candidate lists, because an ancestor key
@@ -212,6 +216,9 @@ impl SharingCache {
             parent_key,
             candidates_hash: hash,
             candidates: candidates.to_vec().into_boxed_slice(),
+            has_context: candidates
+                .iter()
+                .any(|candidate| candidate.context_dependent),
             context,
             shadowed,
         });
@@ -262,6 +269,9 @@ impl SharingCache {
             parent_key,
             candidates_hash: candidates_hash(candidates),
             candidates: candidates.to_vec().into_boxed_slice(),
+            has_context: candidates
+                .iter()
+                .any(|candidate| candidate.context_dependent),
             context: None,
             shadowed,
         });

@@ -1312,6 +1312,39 @@ En IANA `layout` baja de 540,8 a **417,3 ms** (delta pareado −123,4 ms); el
 resto es el guard paralelo más los fast paths de línea/intrínsecos.
 Validación: `megi-layout --lib` 26/26, `fmt` y `diff --check` limpios.
 
+### Ronda 44: sharing sin revalidación inútil, índice de tags sin minúsculas y firma DOM opcional
+
+Tres mejoras byte-idénticas en la cascada y el pipeline de estilos:
+
+- **Sharing sin selectores de contexto**: `Candidate` precomputa
+  `context_dependent` (`selector.depends_on_context()`) y `SharingEntry` guarda
+  `has_context`. En `can_share`, si ni la entrada ni los candidatos del nodo
+  tienen selectores dependientes de contexto, se devuelve `true` justo después
+  de las comprobaciones de sujeto/parent_key/atributos, sin calcular
+  `context_key`, sin construir el contexto perezoso y sin entrar en `revalidate`.
+  Con `depends_on_context() == false` en ambos lados, `revalidate` ya devolvía
+  `true` sin evaluar selectores ni consumir presupuesto.
+- **Índice de tags**: `Buckets::extend_element_name` hacía
+  `local_name.to_ascii_lowercase()` para cada elemento aunque el nombre ya fuera
+  minúsculas (el caso común); ahora consulta el nombre prestado y solo asigna
+  si contiene mayúsculas ASCII.
+- **Firma DOM**: `resources.rs` calculaba `style_dom_signature(&document)`
+  siempre; ahora solo se calcula cuando hay una entrada cacheada que pueda
+  consumirla (en `--no-scripting` no existe).
+
+| Corpus 100 snapshots (2 rondas A/B pareadas) | Ronda 1 | Ronda 2 |
+|---|---:|---:|
+| md5 distintos | **0/100** | **0/100** |
+| total, delta pareado mediano | −0,41 ms | 0,00 ms |
+| `styles`, delta pareado mediano / medio | −0,76 / −0,49 ms | −0,25 / −1,34 ms |
+
+| Página (6 rondas alternadas) | md5 / píxeles | Total delta pareado mediano (r1 / r2) | Styles delta pareado mediano (r1 / r2) |
+|---|---|---|---:|
+| IANA local | idénticos | **−26,3 / −68,5 ms** | **−20,0 / −40,1 ms** |
+| tokio snapshot | idénticos | +1,0 / −1,0 ms (ruido) | +0,5 / −0,8 ms |
+
+Validación: `megi-css --lib` **258/258**, `fmt` y `diff --check` limpios.
+
 ## Límites
 
 - Las cifras live dependen de red/CDN; las de snapshots son deterministas.
