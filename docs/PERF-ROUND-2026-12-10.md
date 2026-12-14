@@ -1277,6 +1277,41 @@ Validación: `megi-layout --lib` 26/26, `fmt` y `diff --check` limpios. El
 objetivo 100× sigue lejos; esta ronda reduce el coste por token de la
 formación de líneas y el layout de IANA.
 
+### Ronda 43: evitar DFS paralelos inútiles, fast path de una línea y `Cow` en intrínsecos
+
+Tres mejoras byte-idénticas en `megi-layout`:
+
+1. **Guard paralelo**: `layout_block_children` llamaba a
+   `is_parallel_safe_subtree` (DFS completo, con `Vec` nuevo) para cada hijo
+   aunque el contenedor tuviera menos de `MIN_PARALLEL_BLOCK_CHILDREN` (16)
+   hijos restantes y nunca pudiera entrar en `run_parallel_slice`. En IANA los
+   ancestros de la tabla (~50k cajas) recorrían su subárbol completo 6–7 veces
+   antes de llegar a `layout_table`. El guard `total_children - index >= 16`
+   elimina esos recorridos.
+2. **`break_into_lines`**: fast path cuando no hay `ForcedBreak` y el ancho
+   acumulado nunca supera `container_width`: recorta la línea final con
+   `finalize_line(tokens)` directamente, sin `VecDeque` ni drenaje/conversión.
+3. **Intrínsecos de texto**: `collect_intrinsic_widths` usa `Cow` para no
+   asignar cuando el colapso de espacios es identidad y reutiliza
+   `max_content` como `min_content` cuando el texto tiene una sola palabra
+   completa, evitando una segunda medición idéntica.
+
+| Corpus 100 snapshots (A/B pareado) | Antes | Ahora |
+|---|---:|---:|
+| md5 distintos | — | **0/100** |
+| total, delta pareado mediano | — | **−0,64 ms/página** |
+| total, delta pareado medio | — | **−2,00 ms/página** |
+| `layout`, delta pareado mediano / medio | — | **−0,58 / −3,47 ms** |
+
+| Página (6 rondas alternadas) | md5 / píxeles | Total antes → ahora | Delta pareado mediano |
+|---|---|---|---:|
+| IANA local | idénticos | 1.393,1 → **1.266,8 ms** | **−133,1 ms** (medio −125,0) |
+| tokio snapshot | idénticos | 86,5 → 87,6 ms (ruido) | −0,6 ms |
+
+En IANA `layout` baja de 540,8 a **417,3 ms** (delta pareado −123,4 ms); el
+resto es el guard paralelo más los fast paths de línea/intrínsecos.
+Validación: `megi-layout --lib` 26/26, `fmt` y `diff --check` limpios.
+
 ## Límites
 
 - Las cifras live dependen de red/CDN; las de snapshots son deterministas.
