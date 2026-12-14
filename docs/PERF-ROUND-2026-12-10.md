@@ -1593,6 +1593,48 @@ veces: `paint` +0,02/+0,01 ms en corpus y +3,2/+3,4 ms en IANA, total +1,0/−0,
 en corpus; se revirtió sin commitear. El pase de bloques original ya usa el
 paralelismo y el recorrido secuencial mínimo no compensa.
 
+### Ronda 52: caché estructural de layout de celdas complejas repetidas
+
+La instrumentación temporal de IANA desglosó el layout final (374 ms):
+`tree_build` 91,7 ms, anchos intrínsecos de columnas 77,6 ms y layout de filas
+199,3 ms. Dentro de las filas, las IFC costaban 180,9 ms: 7.262 IFC, de ellas
+4.816 celdas complejas con `inline-flex` (estados/tipos `Active`, `Generic`,
+`Retired`…). 7.199 de las 11.236 celdas repiten exactamente su subárbol.
+
+- **Descartado**: caché de anchos intrínsecos. Las celdas únicas (4.029) siguen
+  costando 71,3 ms de medición y el sondeo estructural añade 17,5 ms; la caché
+  de avances de `FontTextMeasurer` ya abarata los textos repetidos, así que el
+  balance neto no compensa (se revirtió).
+- **Descartado**: extender la caché de celdas planas `<td>texto</td>`. El camino
+  de acierto (clonar línea + `calculate_block_height`) cuesta casi lo mismo que
+  maquetar una línea de texto simple; el layout de IANA subía ~+8–10 ms.
+- **Conservado**: `legacy/cache.rs` cachea solo celdas no planas y solo
+  materializa la plantilla cuando una clave estructural se repite por segunda
+  vez, de modo que las celdas únicas solo pagan un hash y no clonan/retienen
+  plantillas. La clave incluye punteros de estilo, ancho de contenido, wrap,
+  bordes verticales de la celda y el subárbol crudo (tipo, texto, flags,
+  `intrinsic_size`). En acierto se clonan los hijos relativos al origen, se
+  traducen a la celda actual, se remapean los `NodeId` de elementos en preorden
+  y se reutiliza la altura intrínseca ya calculada. Celdas con posición no
+  estática, floats, pseudos, stacking contexts o contenido no inline caen al
+  camino regular, igual que cerca del límite de profundidad de layout.
+
+| Corpus 100 snapshots (A/B pareado) | Resultado |
+|---|---:|
+| md5 distintos | **0/100** |
+| `layout` delta pareado mediano / medio | +0,01 / −0,56 ms |
+
+| IANA local (A/B pareado) | md5 / píxeles | Layout antes → ahora | Delta pareado |
+|---|---|---|---:|
+| 6 pares directos | idénticos | mediana 417,5 → **341,8 ms** | **−61,0 a −76,5 ms** (un par −140,0) |
+| `paired_iter` (6 rondas) | idénticos | 397,9 → **354,7 ms** | **−46,95 ms** mediana |
+
+El total de IANA en la máquina compartida tuvo ruido (±100 ms en esa ventana),
+pero el layout mejoró de forma consistente en todos los pares. tokio mantiene
+md5 y píxeles idénticos. `megi-layout --lib`: **27/27**. La ronda CSSOPT4
+(recorrido único de atributos en índice/ancestros/state_mask) se midió y se
+descartó: corpus +0,55 ms y `styles` de IANA +2,2 ms, revertida.
+
 ## Límites
 
 - Las cifras live dependen de red/CDN; las de snapshots son deterministas.

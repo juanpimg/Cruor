@@ -18,7 +18,9 @@ use megi_css::{BorderCollapse, CaptionSide, Length, Position, VerticalAlign};
 
 use super::DEFAULT_BORDER_SPACING;
 
+mod cache;
 mod columns;
+use cache::CellCache;
 use columns::*;
 
 /// Metadata of one table cell needed to compute column widths.
@@ -45,6 +47,7 @@ struct RowLayoutCtx<'a> {
     measurer: &'a dyn TextMeasurer,
     pos: PositioningContext<'a>,
     row_top: f32,
+    cells: &'a mut CellCache,
 }
 
 /// Lays out a `display: table` box (its content position/width were resolved by the
@@ -104,6 +107,7 @@ pub(super) fn layout_table(
     // ---- 2. Column widths: min/max content per column (§17.5.2) ----------------
     let (column_count, columns, percents) =
         compute_column_widths(table, available_width, measurer, pos.memo);
+    let mut cell_cache = CellCache::new();
     // `border-spacing` applies between columns *and* at the table edges (separate model).
     let outer_spacing = spacing_h * (column_count + 1) as f32;
     let sum_min: f32 = columns.iter().map(|column| column.0).sum::<f32>() + outer_spacing;
@@ -213,6 +217,7 @@ pub(super) fn layout_table(
         measurer,
         pos,
         row_top: y + spacing_v,
+        cells: &mut cell_cache,
     };
     for child in &mut table.children {
         if is_row(child) {
@@ -338,7 +343,9 @@ fn layout_row(ctx: &mut RowLayoutCtx<'_>, row: &mut LayoutBox) -> f32 {
             cell_x + cell.dimensions.border.left + cell.dimensions.padding.left;
         cell.dimensions.content.y =
             ctx.row_top + cell.dimensions.border.top + cell.dimensions.padding.top;
-        layout_box_contents(cell, None, false, ctx.measurer, ctx.pos);
+        let measurer = ctx.measurer;
+        let pos = ctx.pos;
+        ctx.cells.layout_cell(cell, measurer, pos);
         row_height = row_height.max(
             cell.dimensions.padding.top
                 + cell.dimensions.padding.bottom

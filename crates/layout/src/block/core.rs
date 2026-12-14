@@ -159,7 +159,12 @@ thread_local! {
     static LAYOUT_DEPTH: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
-const MAX_LAYOUT_DEPTH: usize = 256;
+pub(crate) const MAX_LAYOUT_DEPTH: usize = 256;
+
+/// Current recursion depth of `layout_box_contents` on this thread.
+pub(crate) fn current_layout_depth() -> usize {
+    LAYOUT_DEPTH.with(std::cell::Cell::get)
+}
 /// Lays out the contents of a block container and computes its used height.
 ///
 /// `cb_height` is the definite height of the box's containing block (used by percentage
