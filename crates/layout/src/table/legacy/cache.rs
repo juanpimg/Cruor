@@ -335,12 +335,11 @@ fn push_u64(out: &mut Vec<u8>, value: u64) {
 
 fn hash_key(bytes: &[u8]) -> u64 {
     let mut hash = 0u64;
-    let mut chunks = bytes.chunks_exact(8);
-    for chunk in &mut chunks {
-        let word = u64::from_le_bytes(chunk.try_into().expect("8-byte chunk"));
+    let (chunks, remainder) = bytes.as_chunks::<8>();
+    for chunk in chunks {
+        let word = u64::from_le_bytes(*chunk);
         hash = (hash.rotate_left(5) ^ word).wrapping_mul(0x517c_c1b7_2722_0a95);
     }
-    let remainder = chunks.remainder();
     if !remainder.is_empty() {
         let mut tail = [0u8; 8];
         tail[..remainder.len()].copy_from_slice(remainder);

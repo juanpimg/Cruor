@@ -63,6 +63,15 @@ pub(super) fn paint_inline_content(
     run_inline_stack(stack, context_width, list, skip, resources);
 }
 
+type ParallelInlineTask<'a> = (
+    &'a LayoutBox,
+    bool,
+    TextDecoration,
+    f32,
+    u32,
+    Option<megi_core::NodeId>,
+);
+
 #[allow(clippy::too_many_arguments)]
 fn try_parallel_inline_children(
     parent: &LayoutBox,
@@ -81,14 +90,7 @@ fn try_parallel_inline_children(
         return false;
     }
     let parent_decoration = inherited_decoration;
-    let mut tasks: Vec<(
-        &LayoutBox,
-        bool,
-        TextDecoration,
-        f32,
-        u32,
-        Option<megi_core::NodeId>,
-    )> = Vec::new();
+    let mut tasks: Vec<ParallelInlineTask<'_>> = Vec::new();
     let mut next_ordinal = 0u32;
     for child in &parent.children {
         if phase(child, resources.effects_present) != Phase::InFlow {

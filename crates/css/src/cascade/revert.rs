@@ -4,17 +4,6 @@
 #[allow(unused_imports)]
 use super::*;
 
-pub(crate) fn is_revert_layer(declaration: &Declaration) -> bool {
-    declaration
-        .raw_value
-        .trim()
-        .eq_ignore_ascii_case("revert-layer")
-}
-
-pub(crate) fn is_revert(declaration: &Declaration) -> bool {
-    declaration.raw_value.trim().eq_ignore_ascii_case("revert")
-}
-
 fn origin_of(origin_importance: CascadeOriginImportance) -> Origin {
     match origin_importance {
         // Presentational hints sit just above the UA sheet for `revert` purposes.
@@ -28,15 +17,6 @@ fn origin_of(origin_importance: CascadeOriginImportance) -> Origin {
             Origin::Author
         }
     }
-}
-
-pub(crate) fn is_important(origin_importance: CascadeOriginImportance) -> bool {
-    matches!(
-        origin_importance,
-        CascadeOriginImportance::AuthorImportant
-            | CascadeOriginImportance::UserImportant
-            | CascadeOriginImportance::UserAgentImportant
-    )
 }
 
 /// Applies `revert-layer`: the winner rolls back to the previous cascade layer (not the UA

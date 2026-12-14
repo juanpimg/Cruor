@@ -138,6 +138,12 @@ pub(crate) use chunk2::selector_matches;
 mod chunk3;
 mod revert;
 #[allow(unused_imports)]
+pub(crate) use chunk1::is_important;
+#[allow(unused_imports)]
+pub(crate) use chunk1::is_revert;
+#[allow(unused_imports)]
+pub(crate) use chunk1::is_revert_layer;
+#[allow(unused_imports)]
 pub(crate) use chunk3::merge_container_rules_for;
 #[allow(unused_imports)]
 pub(crate) use chunk3::owned_declarations;
@@ -157,12 +163,6 @@ pub(crate) use chunk3::resolve_pseudo_cascaded_with_candidates;
 #[allow(unused_imports)]
 pub(crate) use revert::apply_revert_for;
 pub(crate) use revert::apply_revert_layer_for;
-#[allow(unused_imports)]
-pub(crate) use revert::is_important;
-#[allow(unused_imports)]
-pub(crate) use revert::is_revert;
-#[allow(unused_imports)]
-pub(crate) use revert::is_revert_layer;
 mod chunk4;
 #[allow(unused_imports)]
 pub use chunk4::MAX_INLINE_STYLE_BYTES;
