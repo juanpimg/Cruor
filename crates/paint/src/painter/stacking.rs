@@ -76,7 +76,9 @@ pub(super) fn paint_stacking_context(
         // Depth guard: paint the remaining subtree as flat in-flow content
         // instead of recursing into further stacking contexts.
         paint_block_backgrounds(layout_box, list, skip, resources, hidden, 1.0);
-        paint_floats(layout_box, list, skip, resources, hidden, 1.0, depth);
+        if resources.has_floats {
+            paint_floats(layout_box, list, skip, resources, hidden, 1.0, depth);
+        }
         paint_inline_content(
             layout_box,
             list,
@@ -134,7 +136,9 @@ pub(super) fn paint_stacking_context(
 
     // Steps 4-6: in-flow block backgrounds, floats, inline content.
     paint_block_backgrounds(layout_box, list, skip, resources, hidden, 1.0);
-    paint_floats(layout_box, list, skip, resources, hidden, 1.0, depth);
+    if resources.has_floats {
+        paint_floats(layout_box, list, skip, resources, hidden, 1.0, depth);
+    }
     paint_inline_content(
         layout_box,
         list,

@@ -261,9 +261,13 @@ pub(crate) fn render_url_with_context(
         &effective_options.parse_options,
     );
     // #2285: expand declarative shadow roots so their content participates in
-    // layout/paint (MDN and other modern sites use <template shadowroot>).
-    let _ = crate::shadow_dom::expand_declarative_shadow_roots(&mut parse.document);
-    let source_mentions_svg = contains_ascii_case_insensitive(decoded.text.as_bytes(), b"<svg");
+    // layout/paint (MDN and other modern sites use <template shadowroot>). The
+    // source hint avoids a whole-DOM template walk when no `<template` exists.
+    let (source_mentions_svg, source_mentions_template) =
+        ascii_tag_mentions(decoded.text.as_bytes());
+    if source_mentions_template {
+        let _ = crate::shadow_dom::expand_declarative_shadow_roots(&mut parse.document);
+    }
     let decode_parse_time = decode_start.elapsed();
 
     // #1632/frame budget: reuse the shared budget threaded through the recursion instead of
@@ -416,17 +420,26 @@ fn load_document(
     }
 }
 
-/// ASCII case-insensitive substring search (used for the inline-SVG fast path).
-fn contains_ascii_case_insensitive(haystack: &[u8], needle: &[u8]) -> bool {
-    if needle.is_empty() || haystack.len() < needle.len() {
-        return false;
+/// Single-pass ASCII case-insensitive `<svg` / `<template` source hints.
+fn ascii_tag_mentions(haystack: &[u8]) -> (bool, bool) {
+    let mut mentions_svg = false;
+    let mut mentions_template = false;
+    let mut index = 0usize;
+    while index < haystack.len() && !(mentions_svg && mentions_template) {
+        let Some(offset) = haystack[index..].iter().position(|&byte| byte == b'<') else {
+            break;
+        };
+        index += offset;
+        let rest = &haystack[index..];
+        if !mentions_svg && rest.len() >= 4 && rest[..4].eq_ignore_ascii_case(b"<svg") {
+            mentions_svg = true;
+        }
+        if !mentions_template && rest.len() >= 9 && rest[..9].eq_ignore_ascii_case(b"<template") {
+            mentions_template = true;
+        }
+        index += 1;
     }
-    haystack.windows(needle.len()).any(|window| {
-        window
-            .iter()
-            .zip(needle)
-            .all(|(left, right)| left.eq_ignore_ascii_case(right))
-    })
+    (mentions_svg, mentions_template)
 }
 
 /// Returns `true` when the resource should be parsed as HTML.

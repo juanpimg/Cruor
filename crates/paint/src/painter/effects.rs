@@ -1,21 +1,44 @@
 use super::*;
 
-/// True when any box in the layout tree authors `filter`/`mix-blend-mode`.
+/// Tree-wide paint classification gathered in one cheap pre-pass.
 ///
-/// One cheap tree walk per paint pass; when false the painter takes the legacy
-/// (pre-R137) phase classification path without touching per-box styles,
-/// recovering the generic display-list overhead (R141).
-pub(super) fn tree_has_effects(root: &LayoutBox) -> bool {
+/// `effects` selects the legacy (pre-R137) phase path when false (R141);
+/// `has_floats` lets the painter skip the float passes entirely; and
+/// `has_stacking_contexts` lets the root-only case skip building the stacking
+/// context index (the root itself is always a context, but an index containing
+/// only the root has no buckets or top-layer entries).
+#[derive(Clone, Copy, Default)]
+pub(super) struct TreePaintFlags {
+    pub(super) effects: bool,
+    pub(super) has_floats: bool,
+    pub(super) has_stacking_contexts: bool,
+}
+
+pub(super) fn tree_paint_flags(root: &LayoutBox) -> TreePaintFlags {
+    let mut flags = TreePaintFlags::default();
     let mut stack = vec![root];
     while let Some(node) = stack.pop() {
-        if node.style.as_ref().is_some_and(|style| {
-            !style.filter.is_empty() || style.mix_blend_mode != megi_css::MixBlendMode::Normal
-        }) {
-            return true;
+        let effects = has_effects(node);
+        if effects {
+            flags.effects = true;
+        }
+        if node.is_float {
+            flags.has_floats = true;
+        }
+        let is_root = std::ptr::eq(node, root);
+        if (node.establishes_stacking_context && !is_root)
+            || node.is_top_layer
+            || node.position != megi_css::Position::Static
+            || effects
+        {
+            flags.has_stacking_contexts = true;
+        }
+        if flags.effects && flags.has_floats && flags.has_stacking_contexts {
+            break;
         }
         stack.extend(node.children.iter());
     }
-    false
+    flags
 }
 /// Rounded clip applied to a box's descendants when `overflow: hidden`/`clip`
 /// and `border-radius` are authored.

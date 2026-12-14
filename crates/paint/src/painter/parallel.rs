@@ -43,6 +43,7 @@ pub(crate) fn run_parallel_paint<T, F>(
     let backgrounds = resources.backgrounds;
     let viewport = resources.viewport;
     let effects_present = resources.effects_present;
+    let has_floats = resources.has_floats;
     let active_clip = resources
         .regions
         .and_then(|collector| collector.borrow().active_clip());
@@ -55,6 +56,7 @@ pub(crate) fn run_parallel_paint<T, F>(
             regions: resources.regions,
             viewport,
             effects_present,
+            has_floats,
             parallel_threads: 1,
             text_mask_collectors: AtomicUsize::new(
                 resources
@@ -88,6 +90,7 @@ pub(crate) fn run_parallel_paint<T, F>(
                     regions: collector.as_ref(),
                     viewport,
                     effects_present,
+                    has_floats,
                     // Workers execute their assigned subtrees sequentially.
                     parallel_threads: 1,
                     text_mask_collectors: AtomicUsize::new(0),

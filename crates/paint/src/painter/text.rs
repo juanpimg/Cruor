@@ -533,6 +533,7 @@ mod tests {
             regions: None,
             viewport: Rect::new(0.0, 0.0, 100.0, 100.0),
             effects_present: false,
+            has_floats: false,
             parallel_threads: 1,
             text_mask_collectors: AtomicUsize::new(0),
             alt_texts: None,

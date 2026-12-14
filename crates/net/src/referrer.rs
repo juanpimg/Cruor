@@ -103,12 +103,13 @@ impl ReferrerPolicy {
     /// `content` attribute may appear before or after `name`, with single or double quotes.
     /// A malformed/unknown policy yields `None` (the default policy applies).
     pub fn from_meta_html(html: &str) -> Option<Self> {
-        let lower = html.to_ascii_lowercase();
+        let bytes = html.as_bytes();
         let mut search_from = 0usize;
-        while let Some(meta_offset) = lower[search_from..].find("<meta") {
+        while let Some(meta_offset) = find_ascii_case_insensitive(&bytes[search_from..], b"<meta") {
             let meta_start = search_from + meta_offset;
-            let Some(meta_end) = lower[meta_start..]
-                .find('>')
+            let Some(meta_end) = bytes[meta_start..]
+                .iter()
+                .position(|&byte| byte == b'>')
                 .map(|offset| meta_start + offset)
             else {
                 // Unterminated trailing tag: nothing more can be scanned (and slicing at
@@ -244,6 +245,16 @@ fn full_referrer(url: &Url) -> Option<String> {
 }
 
 /// Extracts the quoted/unquoted value of `attribute` from a raw HTML start-tag string.
+/// Returns the first byte offset where `needle` matches `haystack` ASCII-case-insensitively.
+fn find_ascii_case_insensitive(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+    if needle.is_empty() || haystack.len() < needle.len() {
+        return None;
+    }
+    haystack
+        .windows(needle.len())
+        .position(|window| window.eq_ignore_ascii_case(needle))
+}
+
 fn attribute_value<'a>(tag: &'a str, attribute: &str) -> Option<&'a str> {
     let lower = tag.to_ascii_lowercase();
     let search = attribute.to_ascii_lowercase();

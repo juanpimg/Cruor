@@ -153,11 +153,13 @@ pub(super) fn paint_replaced_element(
             // are handled here; translate/scale are already in the layout AABB.
             let transform = layout_box.style.as_ref().and_then(|s| s.transform);
             let image = if let Some(t) = transform {
-                rotated_image(image, &t).unwrap_or_else(|| (**image).clone())
+                match rotated_image(image, &t) {
+                    Some(rotated) => std::sync::Arc::new(rotated),
+                    None => std::sync::Arc::clone(image),
+                }
             } else {
-                (**image).clone()
+                std::sync::Arc::clone(image)
             };
-            let image = std::sync::Arc::new(image);
             let start = list.len();
             let drawn =
                 object_fit_rect(rect, image.width as f32, image.height as f32, fit, position);

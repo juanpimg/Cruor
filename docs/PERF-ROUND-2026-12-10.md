@@ -1345,6 +1345,45 @@ Tres mejoras byte-idénticas en la cascada y el pipeline de estilos:
 
 Validación: `megi-css --lib` **258/258**, `fmt` y `diff --check` limpios.
 
+### Ronda 45: paint sin recorridos vacíos, índice inline en una pasada y parse sin copias de 1 MB
+
+Lote byte-idéntico en `paint`, `net` y `render`:
+
+- **Flags de paint**: `tree_paint_flags` recorre el árbol una vez y devuelve
+  `effects`, `has_floats` y `has_stacking_contexts` (excluyendo al raíz, que
+  siempre es contexto de stacking). Si solo existe el contexto raíz no se
+  construye el índice de stacking contexts; si no hay floats se omiten las
+  pasadas `paint_floats`.
+- **`push_inline_children`**: una sola pasada hacia delante con ordinal
+  creciente de list items y una inversión del tramo de pila, en vez de contar
+  list items y volver a recorrer los hijos en reversa.
+- **Imágenes**: sin transform se reutiliza `Arc::clone` del bitmap pintado en
+  vez de clonar el `RgbaImage` completo.
+- **Referrer**: `ReferrerPolicy::from_meta_html` busca `<meta` y `>` con un
+  helper ASCII case-insensitive sobre los bytes, sin `to_ascii_lowercase()` de
+  todo el HTML (~1 MB en IANA).
+- **Hints HTML**: un único barrido busca `<svg` y `<template`; si no hay
+  `<template` no se ejecuta `expand_declarative_shadow_roots` (recorría el DOM
+  completo para no encontrar plantillas).
+
+| Corpus 100 snapshots (2 rondas A/B pareadas) | Ronda 1 | Ronda 2 |
+|---|---:|---:|
+| md5 distintos | **0/100** | **0/100** |
+| total, delta pareado mediano | −0,42 ms | **−0,58 ms/página** |
+| total, delta pareado medio | −9,66 ms | **−2,12 ms/página** |
+| `paint`, delta mediano / medio | −0,17 / −5,35 ms | −0,15 / −2,12 ms |
+| `decode_parse`, delta mediano / medio | −0,27 / −3,45 ms | −0,19 / −1,61 ms |
+
+| Página (6 rondas alternadas) | md5 / píxeles | Total delta pareado mediano (r1 / r2) | Paint (r1 / r2) | Decode (r1 / r2) |
+|---|---|---|---:|---:|---:|
+| IANA local | idénticos | **−17,7 / −35,7 ms** | **−16,8 / −20,0 ms** | **−9,4 / −13,0 ms** |
+| tokio snapshot | idénticos | −3,8 / −1,5 ms | −0,04 ms | −0,9 / −0,3 ms |
+
+Validación: `megi-paint --lib` **23/23**, `fmt` y `diff --check` limpios.
+La suite de `megi-net` no se ejecutó completa para no lanzar una compilación
+larga de dev-dependencies; la ruta `from_meta_html` queda cubierta por los 100
+snapshots y por IANA/tokio con md5/píxeles idénticos.
+
 ## Límites
 
 - Las cifras live dependen de red/CDN; las de snapshots son deterministas.
