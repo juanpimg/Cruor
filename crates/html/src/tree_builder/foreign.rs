@@ -124,7 +124,7 @@ impl TreeBuilder {
                 ref name,
                 ref attributes,
                 ..
-            } if FOREIGN_BREAKOUT_TAGS.contains(&name.as_str())
+            } if is_foreign_breakout_tag(name)
                 || (name == "font"
                     && attributes
                         .iter()

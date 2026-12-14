@@ -135,12 +135,10 @@ impl TreeBuilder {
     pub(super) fn process_in_table_body(&mut self, token: Token) -> Option<TokenizerState> {
         match token {
             Token::StartTag {
-                ref name,
-                ref attributes,
-                ..
+                name, attributes, ..
             } if name == "tr" => {
                 self.clear_stack_back_to_table_body_context();
-                self.insert_html_element("tr", attributes);
+                self.insert_html_element_owned(name, attributes);
                 self.mode = InsertionMode::InRow;
                 None
             }
@@ -190,12 +188,10 @@ impl TreeBuilder {
     pub(super) fn process_in_row(&mut self, token: Token) -> Option<TokenizerState> {
         match token {
             Token::StartTag {
-                ref name,
-                ref attributes,
-                ..
+                name, attributes, ..
             } if matches!(name.as_str(), "th" | "td") => {
                 self.clear_stack_back_to_table_row_context();
-                self.insert_html_element(name, attributes);
+                self.insert_html_element_owned(name, attributes);
                 self.mode = InsertionMode::InCell;
                 self.active_formatting.push(FormattingEntry::Marker);
                 None

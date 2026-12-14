@@ -5,6 +5,28 @@ use super::*;
 use crate::input_stream::is_ascii_whitespace;
 
 impl Tokenizer {
+    /// Appends a run of already-validated ASCII code points to `dst`. `lowercase`
+    /// performs the ASCII lowercase folding of tag/attribute-name states.
+    fn append_ascii_run(dst: &mut String, units: &[u32], lowercase: bool) {
+        if units.is_empty() {
+            return;
+        }
+        dst.reserve(units.len());
+        let mut buffer = [0u8; 64];
+        for chunk in units.chunks(64) {
+            for (slot, &cp) in buffer.iter_mut().zip(chunk) {
+                let byte = cp as u8;
+                *slot = if lowercase {
+                    byte.to_ascii_lowercase()
+                } else {
+                    byte
+                };
+            }
+            let bytes = &buffer[..chunk.len()];
+            dst.push_str(std::str::from_utf8(bytes).expect("validated ASCII run"));
+        }
+    }
+
     /// Executes a single state transition of the 84-state HTML Tokenizer.
     /// Bulk-consumes the common character runs of tag/attribute tokenization.
     ///
@@ -18,7 +40,9 @@ impl Tokenizer {
     pub(super) fn fast_character_run(&mut self) -> bool {
         match self.state {
             TokenizerState::TagName => self.fast_tag_name_run(),
+            TokenizerState::BeforeAttributeName => self.fast_before_attribute_name_run(),
             TokenizerState::AttributeName => self.fast_attribute_name_run(),
+            TokenizerState::BeforeAttributeValue => self.fast_before_attribute_value_run(),
             TokenizerState::AttributeValueDoubleQuoted => self.fast_attribute_value_run(0x22),
             TokenizerState::AttributeValueSingleQuoted => self.fast_attribute_value_run(0x27),
             TokenizerState::TagOpen => self.fast_tag_open_run(false),
@@ -64,13 +88,27 @@ impl Tokenizer {
         let mut index = start;
         while index < self.input.len() {
             let cp = self.input[index];
-            if is_ascii_whitespace(cp) {
-                self.pos = index + 1;
-                self.current_cp = Some(cp);
-                self.state = TokenizerState::BeforeAttributeName;
-                return true;
+            if cp < 0x80 && !is_ascii_whitespace(cp) && !matches!(cp, 0x2F | 0x3E | 0x00) {
+                let run_start = index;
+                while index < self.input.len() {
+                    let cp = self.input[index];
+                    if cp >= 0x80 || is_ascii_whitespace(cp) || matches!(cp, 0x2F | 0x3E | 0x00) {
+                        break;
+                    }
+                    index += 1;
+                }
+                if let Some(tag) = self.pending_tag.as_mut() {
+                    Self::append_ascii_run(&mut tag.name, &self.input[run_start..index], true);
+                }
+                continue;
             }
             match cp {
+                cp if is_ascii_whitespace(cp) => {
+                    self.pos = index + 1;
+                    self.current_cp = Some(cp);
+                    self.state = TokenizerState::BeforeAttributeName;
+                    return true;
+                }
                 0x2F => {
                     self.pos = index + 1;
                     self.current_cp = Some(cp);
@@ -93,12 +131,6 @@ impl Tokenizer {
                     }
                     index += 1;
                 }
-                cp if (0x41..=0x5A).contains(&cp) => {
-                    if let Some(tag) = self.pending_tag.as_mut() {
-                        tag.name.push((cp + 0x20) as u8 as char);
-                    }
-                    index += 1;
-                }
                 cp => {
                     self.pos = index + 1;
                     self.current_cp = Some(cp);
@@ -110,7 +142,114 @@ impl Tokenizer {
             }
         }
         self.pos = index;
+        if index > start {
+            self.current_cp = self.input.get(index - 1).copied();
+        }
         index > start
+    }
+
+    /// Bulk `before attribute name`: skips whitespace and starts the next
+    /// attribute directly in the attribute-name fast path.
+    pub(super) fn fast_before_attribute_name_run(&mut self) -> bool {
+        let start = self.pos;
+        let mut index = start;
+        while index < self.input.len() && is_ascii_whitespace(self.input[index]) {
+            index += 1;
+        }
+        if index >= self.input.len() {
+            if index > start {
+                self.pos = index;
+                self.current_cp = self.input.get(index - 1).copied();
+                return true;
+            }
+            return false;
+        }
+        let cp = self.input[index];
+        self.pos = index + 1;
+        self.current_cp = Some(cp);
+        if matches!(cp, 0x2F | 0x3E) {
+            self.reconsume = true;
+            self.state = TokenizerState::AfterAttributeName;
+            return true;
+        }
+        if cp == 0x3D {
+            self.record_error(ParseErrorCode::UnexpectedEqualsSignBeforeAttributeName);
+            if let Some(tag) = self.pending_tag.as_mut() {
+                tag.start_new_attribute(&mut self.errors);
+                tag.current_attr_name.push('=');
+            }
+            self.state = TokenizerState::AttributeName;
+            return true;
+        }
+        if let Some(tag) = self.pending_tag.as_mut() {
+            tag.start_new_attribute(&mut self.errors);
+        }
+        match cp {
+            0x00 => {
+                self.record_error(ParseErrorCode::UnexpectedNullCharacter);
+                if let Some(tag) = self.pending_tag.as_mut() {
+                    tag.current_attr_name.push('\u{FFFD}');
+                }
+            }
+            cp @ (0x22 | 0x27 | 0x3C) => {
+                self.record_error(ParseErrorCode::UnexpectedCharacterInAttributeName);
+                if let Some(tag) = self.pending_tag.as_mut() {
+                    Self::push_cp_to_string(&mut tag.current_attr_name, cp);
+                }
+            }
+            cp if (0x41..=0x5A).contains(&cp) => {
+                if let Some(tag) = self.pending_tag.as_mut() {
+                    tag.current_attr_name.push((cp + 0x20) as u8 as char);
+                }
+            }
+            cp => {
+                if let Some(tag) = self.pending_tag.as_mut() {
+                    Self::push_cp_to_string(&mut tag.current_attr_name, cp);
+                }
+            }
+        }
+        self.state = TokenizerState::AttributeName;
+        let _ = self.fast_attribute_name_run();
+        true
+    }
+
+    /// Bulk `before attribute value`: skips whitespace and, for a quoted value,
+    /// consumes the opening quote and the value run in the same step.
+    pub(super) fn fast_before_attribute_value_run(&mut self) -> bool {
+        let start = self.pos;
+        let mut index = start;
+        while index < self.input.len() && is_ascii_whitespace(self.input[index]) {
+            index += 1;
+        }
+        if index >= self.input.len() {
+            if index > start {
+                self.pos = index;
+                self.current_cp = self.input.get(index - 1).copied();
+                return true;
+            }
+            return false;
+        }
+        let cp = self.input[index];
+        match cp {
+            0x22 | 0x27 => {
+                self.pos = index + 1;
+                self.current_cp = Some(cp);
+                self.state = if cp == 0x22 {
+                    TokenizerState::AttributeValueDoubleQuoted
+                } else {
+                    TokenizerState::AttributeValueSingleQuoted
+                };
+                let _ = self.fast_attribute_value_run(cp);
+                true
+            }
+            _ => {
+                if index > start {
+                    self.pos = index;
+                    self.current_cp = self.input.get(index - 1).copied();
+                }
+                false
+            }
+        }
     }
 
     pub(super) fn fast_attribute_name_run(&mut self) -> bool {
@@ -118,6 +257,30 @@ impl Tokenizer {
         let mut index = start;
         while index < self.input.len() {
             let cp = self.input[index];
+            if cp < 0x80
+                && !is_ascii_whitespace(cp)
+                && !matches!(cp, 0x2F | 0x3E | 0x3D | 0x00 | 0x22 | 0x27 | 0x3C)
+            {
+                let run_start = index;
+                while index < self.input.len() {
+                    let cp = self.input[index];
+                    if cp >= 0x80
+                        || is_ascii_whitespace(cp)
+                        || matches!(cp, 0x2F | 0x3E | 0x3D | 0x00 | 0x22 | 0x27 | 0x3C)
+                    {
+                        break;
+                    }
+                    index += 1;
+                }
+                if let Some(tag) = self.pending_tag.as_mut() {
+                    Self::append_ascii_run(
+                        &mut tag.current_attr_name,
+                        &self.input[run_start..index],
+                        true,
+                    );
+                }
+                continue;
+            }
             if is_ascii_whitespace(cp) || matches!(cp, 0x2F | 0x3E) {
                 self.pos = index + 1;
                 self.current_cp = Some(cp);
@@ -151,12 +314,6 @@ impl Tokenizer {
                     }
                     index += 1;
                 }
-                cp if (0x41..=0x5A).contains(&cp) => {
-                    if let Some(tag) = self.pending_tag.as_mut() {
-                        tag.current_attr_name.push((cp + 0x20) as u8 as char);
-                    }
-                    index += 1;
-                }
                 cp @ (0x22 | 0x27 | 0x3C) => {
                     self.pos = index + 1;
                     self.current_cp = Some(cp);
@@ -177,6 +334,9 @@ impl Tokenizer {
             }
         }
         self.pos = index;
+        if index > start {
+            self.current_cp = self.input.get(index - 1).copied();
+        }
         index > start
     }
 
@@ -185,14 +345,42 @@ impl Tokenizer {
         let mut index = start;
         while index < self.input.len() {
             let cp = self.input[index];
+            if cp < 0x80 && cp != quote && !matches!(cp, 0x26 | 0x00) {
+                let run_start = index;
+                while index < self.input.len() {
+                    let cp = self.input[index];
+                    if cp >= 0x80 || cp == quote || matches!(cp, 0x26 | 0x00) {
+                        break;
+                    }
+                    index += 1;
+                }
+                if let Some(tag) = self.pending_tag.as_mut() {
+                    Self::append_ascii_run(
+                        &mut tag.current_attr_value,
+                        &self.input[run_start..index],
+                        false,
+                    );
+                }
+                continue;
+            }
             if cp == quote {
-                if self.input.get(index + 1) == Some(&0x3E) {
+                let next = self.input.get(index + 1).copied();
+                if next == Some(0x3E) {
                     // Fuse quote + `>`: the AfterAttributeValueQuoted transition
                     // only consumes `>` and emits the tag.
                     self.pos = index + 2;
                     self.current_cp = Some(0x3E);
                     self.state = TokenizerState::Data;
                     self.emit_current_tag();
+                    return true;
+                }
+                if next.is_some_and(is_ascii_whitespace) {
+                    // Fuse quote + the whitespace consumed by
+                    // AfterAttributeValueQuoted; the next step starts the next
+                    // attribute (or tag end) directly.
+                    self.pos = index + 2;
+                    self.current_cp = next;
+                    self.state = TokenizerState::BeforeAttributeName;
                     return true;
                 }
                 self.pos = index + 1;
@@ -228,6 +416,9 @@ impl Tokenizer {
             }
         }
         self.pos = index;
+        if index > start {
+            self.current_cp = self.input.get(index - 1).copied();
+        }
         index > start
     }
 }

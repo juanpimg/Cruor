@@ -34,21 +34,17 @@ impl TreeBuilder {
             // Common inline tags: same rules as the generic/void fallbacks at the bottom,
             // checked first so the hot table/link/image paths skip the long guard chain.
             Token::StartTag {
-                ref name,
-                ref attributes,
-                ..
+                name, attributes, ..
             } if name == "span" => {
                 self.reconstruct_active_formatting_elements();
-                self.insert_html_element(name, attributes);
+                self.insert_html_element_owned(name, attributes);
                 None
             }
             Token::StartTag {
-                ref name,
-                ref attributes,
-                ..
+                name, attributes, ..
             } if name == "img" => {
                 self.reconstruct_active_formatting_elements();
-                self.insert_html_element(name, attributes);
+                self.insert_html_element_owned(name, attributes);
                 self.pop_open_element();
                 self.frameset_ok = false;
                 None
@@ -310,7 +306,7 @@ impl TreeBuilder {
                 ref name,
                 ref attributes,
                 ..
-            } if VOID_ELEMENTS.contains(&name.as_str()) => {
+            } if is_void_element(name) => {
                 if name == "hr" {
                     if self.has_element_in_button_scope("p") {
                         self.close_p_element();

@@ -46,6 +46,7 @@ pub use types::{
 // Internal re-exports: let sibling submodules use `super::*` for shared definitions.
 pub(crate) use fragment::*;
 pub(crate) use quirks::*;
+pub(crate) use scope::{OpenHtmlCounts, OpenNodeSet};
 pub(crate) use tables::*;
 pub(crate) use types::*;
 
@@ -79,12 +80,7 @@ mod robustness_regression_tests {
         );
         // Zero-count entries are retained as an allocation cache; only positive
         // counts are observable through open_html_count/has_open_html_element.
-        let active: HashMap<String, u32> = tb
-            .open_html_counts
-            .iter()
-            .filter(|(_, count)| **count > 0)
-            .map(|(name, count)| (name.clone(), *count))
-            .collect();
+        let active: HashMap<String, u32> = tb.open_html_counts.active_counts();
         assert_eq!(active, expected, "open_html_counts diverged from the stack");
     }
 

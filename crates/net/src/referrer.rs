@@ -250,9 +250,23 @@ fn find_ascii_case_insensitive(haystack: &[u8], needle: &[u8]) -> Option<usize> 
     if needle.is_empty() || haystack.len() < needle.len() {
         return None;
     }
-    haystack
-        .windows(needle.len())
-        .position(|window| window.eq_ignore_ascii_case(needle))
+    let first = needle[0];
+    let mut offset = 0usize;
+    while offset + needle.len() <= haystack.len() {
+        let window = &haystack[offset..];
+        let relative = window
+            .iter()
+            .position(|&byte| byte.eq_ignore_ascii_case(&first))?;
+        let start = offset + relative;
+        if start + needle.len() > haystack.len() {
+            return None;
+        }
+        if haystack[start..start + needle.len()].eq_ignore_ascii_case(needle) {
+            return Some(start);
+        }
+        offset = start + 1;
+    }
+    None
 }
 
 fn attribute_value<'a>(tag: &'a str, attribute: &str) -> Option<&'a str> {

@@ -140,7 +140,9 @@ impl Tokenizer {
     }
 
     pub(super) fn push_cp_to_string(buf: &mut String, cp: u32) {
-        if let Some(ch) = char::from_u32(cp) {
+        if cp < 0x80 {
+            buf.push(cp as u8 as char);
+        } else if let Some(ch) = char::from_u32(cp) {
             buf.push(ch);
         } else {
             buf.push('\u{FFFD}');

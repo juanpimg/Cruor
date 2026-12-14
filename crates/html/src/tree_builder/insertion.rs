@@ -292,6 +292,53 @@ impl TreeBuilder {
         self.insert_element(Namespace::Html, name, raw_attrs)
     }
 
+    /// Converts owned token attributes into [`Attribute`]s, moving each name
+    /// instead of cloning the token's `String`, and encodes the value to UTF-16.
+    pub(super) fn build_attributes_owned(
+        &mut self,
+        raw_attrs: Vec<(String, String)>,
+    ) -> Vec<Attribute> {
+        if raw_attrs.is_empty() {
+            return Vec::new();
+        }
+        let max = self.parse_options.max_attributes_per_element;
+        if raw_attrs.len() > max {
+            self.limit_violations.attributes_dropped += (raw_attrs.len() - max) as u64;
+        }
+        let mut out = Vec::with_capacity(raw_attrs.len().min(max));
+        for (name, value) in raw_attrs.into_iter().take(max) {
+            let units: Vec<u16> = if value.is_ascii() {
+                value.bytes().map(u16::from).collect()
+            } else {
+                value.encode_utf16().collect()
+            };
+            out.push(Attribute {
+                namespace: Namespace::None,
+                prefix: None,
+                local_name: name,
+                value: units,
+            });
+        }
+        out
+    }
+
+    /// Owned-token variant of [`TreeBuilder::insert_html_element`] for the hot
+    /// start-tag paths: skips cloning the tag name and attribute names.
+    pub(super) fn insert_html_element_owned(
+        &mut self,
+        name: String,
+        raw_attrs: Vec<(String, String)>,
+    ) -> NodeId {
+        if name == "select" {
+            self.has_select_element = true;
+        }
+        let attrs = self.build_attributes_owned(raw_attrs);
+        let el_id = self.doc.create_element(Namespace::Html, name, attrs);
+        self.insert_node_at_adjusted_location(el_id);
+        self.push_open_element(el_id);
+        el_id
+    }
+
     pub(super) fn create_html_element(
         &mut self,
         name: &str,

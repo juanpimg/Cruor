@@ -1838,6 +1838,43 @@ IANA y tokio mantienen md5 y píxeles idénticos; `megi-paint --lib`: **23/23**.
 
 IANA y tokio mantienen md5 y píxeles idénticos; `megi-net --lib`: **233/233**.
 
+### Ronda 59: parser HTML — fusionar estados, contadores O(1) y atributos propios
+
+- El tokenizer fusiona `BeforeAttributeName` + `AttributeName` y
+  `BeforeAttributeValue` + valor entrecomillado en el fast path ASCII, además
+  de copiar nombres/valores ASCII en bloques y absorber el espacio posterior a
+  la comilla; las etiquetas con atributos reducen sus pasos manteniendo
+  exactamente las transiciones, errores y posiciones de html5lib.
+- `process_text_mode_run` agrupa RCDATA/RAWTEXT/script/plaintext en una sola
+  inserción de texto (con la misma supresión del LF inicial) en vez de un
+  `append_text` por carácter.
+- El libro de elementos abiertos usa flags por slot (`OpenNodeSet`) y
+  contadores densos para etiquetas HTML frecuentes con mapa de respaldo
+  (`OpenHtmlCounts`); las listas de etiquetas de `InBody`/tablas/scope se
+  compilan a `match`.
+- Las rutas calientes `span`, `img`, `td`/`th` y `tr` consumen el token por
+  valor y mueven `name` y los atributos al DOM sin clonar sus `String`.
+- `megi-core`: codificación ASCII directa a UTF-16 en `Attribute::new_utf8` y
+  `append_text`/`insert_text_before`; `megi-fonts`: `GlyphMetricCache` con
+  hasher Fx y lectura perezosa de `.notdef`; `megi-net`: búsqueda de `<meta`
+  filtrando por `<`.
+
+| Medición (A/B pareado) | Antes | Ahora | Delta pareado |
+|---|---:|---:|---:|
+| Corpus 100: md5 distintos | — | **0/100** | — |
+| Corpus `decode_parse` mediano / medio | 6,8 ms | 6,5 ms | **−0,57 / −2,51 ms** |
+| Corpus `layout` mediano / medio | 8,7 ms | 8,1 ms | **−0,60 / −0,86 ms** |
+| Corpus total mediano / medio | 125,6 ms | 127,8 ms | **−1,69 / −5,40 ms** |
+| IANA `decode_parse` | 185,5 ms | **167,6 ms** | **−16,25 ms** |
+| IANA `layout` | 324,6 ms | **315,0 ms** | **−8,67 ms** |
+| IANA total | 879,6 ms | **847,3 ms** | **−35,94 / −36,68 ms** |
+| tokio `decode_parse` / total | 4,8 / 76,7 ms | **4,3 / 76,8 ms** | **−0,45 / −1,14 ms** (mediana pareada) |
+
+IANA y tokio mantienen md5 y píxeles idénticos. Tests: `megi-core` **95/95**,
+`megi-html` **65/65**, `megi-fonts` **33/33**, y el gate de conformance
+`closed_loop` **8/8** (7.050/7.050 tokenizer, 3.904/3.904 árbol, 2.779
+anotaciones de error, serializador y WPT CSS).
+
 ## Límites
 
 - Las cifras live dependen de red/CDN; las de snapshots son deterministas.

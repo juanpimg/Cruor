@@ -101,6 +101,27 @@ impl TreeBuilder {
         self.insert_text_run(text);
     }
 
+    /// Processes a run of characters in the `text` insertion mode (RCDATA / RAWTEXT /
+    /// script data / PLAINTEXT): the mode has no active-formatting or frameset side
+    /// effects, so the run is inserted in one `append_text` call with the same
+    /// leading-LF suppression as the per-token path.
+    pub(crate) fn process_text_mode_run(&mut self, bytes: &[u8]) {
+        let mut bytes = bytes;
+        if self.skip_next_lf {
+            self.skip_next_lf = false;
+            if bytes.first() == Some(&b'\n') {
+                bytes = &bytes[1..];
+            }
+        }
+        if bytes.is_empty() {
+            return;
+        }
+        let Ok(text) = std::str::from_utf8(bytes) else {
+            return;
+        };
+        self.insert_text_run(text);
+    }
+
     /// Inserts `text` at the appropriate insertion location (the multi-character version
     /// of [`TreeBuilder::insert_character`]).
     pub(super) fn insert_text_run(&mut self, text: &str) {

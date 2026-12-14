@@ -119,7 +119,11 @@ impl Attribute {
     /// UTF-16 directly without a temporary owned `String`.
     pub fn new_utf8(local_name: impl Into<String>, value: &str) -> Self {
         let mut units = Vec::with_capacity(value.len());
-        units.extend(value.encode_utf16());
+        if value.is_ascii() {
+            units.extend(value.bytes().map(u16::from));
+        } else {
+            units.extend(value.encode_utf16());
+        }
         Self {
             namespace: Namespace::None,
             prefix: None,

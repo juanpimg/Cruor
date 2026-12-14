@@ -12,7 +12,7 @@ impl TreeBuilder {
                 ref name,
                 ref attributes,
                 ..
-            } if P_CLOSING_BLOCK_ELEMENTS.contains(&name.as_str()) => {
+            } if is_p_closing_block_element(name) => {
                 if self.has_element_in_button_scope("p") {
                     self.close_p_element();
                 }
@@ -71,7 +71,7 @@ impl TreeBuilder {
                 ref name,
                 ref attributes,
                 ..
-            } if FORMATTING_ELEMENTS.contains(&name.as_str()) => {
+            } if is_formatting_element(name) => {
                 self.reconstruct_active_formatting_elements();
                 let id = self.insert_html_element(name, attributes);
                 self.push_active_formatting(id, name, attributes);
@@ -315,7 +315,7 @@ impl TreeBuilder {
                 }
                 None
             }
-            Token::EndTag { ref name, .. } if BLOCK_END_TAG_ELEMENTS.contains(&name.as_str()) => {
+            Token::EndTag { ref name, .. } if is_block_end_tag_element(name) => {
                 if !self.has_element_in_scope(name) {
                     return None;
                 }
@@ -349,7 +349,7 @@ impl TreeBuilder {
                 self.frameset_ok = false;
                 None
             }
-            Token::EndTag { ref name, .. } if FORMATTING_ELEMENTS.contains(&name.as_str()) => {
+            Token::EndTag { ref name, .. } if is_formatting_element(name) => {
                 self.run_adoption_agency_algorithm(name);
                 None
             }

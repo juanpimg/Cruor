@@ -2,15 +2,64 @@
 //! per-file size cap): parse a face at most once per (font, char) key.
 
 use std::collections::HashMap;
+use std::hash::{BuildHasherDefault, Hasher};
 use std::sync::Arc;
 
 use super::{Font, FontDatabase, FontStyle};
+
+/// Fast rotate-xor-multiply hasher for glyph cache keys (performance only:
+/// map equality still verifies collisions, so bucket placement is invisible).
+#[derive(Default)]
+pub(crate) struct GlyphKeyHasher(u64);
+
+impl GlyphKeyHasher {
+    #[inline]
+    fn add(&mut self, word: u64) {
+        self.0 = (self.0.rotate_left(5) ^ word).wrapping_mul(0x517c_c1b7_2722_0a95);
+    }
+}
+
+impl Hasher for GlyphKeyHasher {
+    #[inline]
+    fn finish(&self) -> u64 {
+        self.0
+    }
+
+    #[inline]
+    fn write(&mut self, bytes: &[u8]) {
+        let (chunks, remainder) = bytes.as_chunks::<8>();
+        for chunk in chunks {
+            self.add(u64::from_le_bytes(*chunk));
+        }
+        if !remainder.is_empty() {
+            let mut tail = [0u8; 8];
+            tail[..remainder.len()].copy_from_slice(remainder);
+            self.add(u64::from_le_bytes(tail));
+        }
+    }
+
+    #[inline]
+    fn write_u8(&mut self, value: u8) {
+        self.add(u64::from(value));
+    }
+
+    #[inline]
+    fn write_u32(&mut self, value: u32) {
+        self.add(u64::from(value));
+    }
+
+    #[inline]
+    fn write_usize(&mut self, value: usize) {
+        self.add(value as u64);
+    }
+}
 
 /// `(font bytes pointer, face index, char)` → `(glyph id, advance units)`.
 ///
 /// `None` records that the face has no glyph for the character, so later
 /// measurements skip it without parsing the face again.
-pub(crate) type GlyphMetricCache = HashMap<(usize, u32, char), Option<(u16, u16)>>;
+pub(crate) type GlyphMetricCache =
+    HashMap<(usize, u32, char), Option<(u16, u16)>, BuildHasherDefault<GlyphKeyHasher>>;
 
 /// Returns the last fallback chain when the family list, weight and style match.
 ///

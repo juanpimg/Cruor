@@ -148,7 +148,7 @@ impl FontDatabase {
             cache: Mutex::new(HashMap::new()),
             fallback_cache: Mutex::new(HashMap::new()),
             last_chain: Mutex::new(None),
-            glyph_cache: Mutex::new(HashMap::new()),
+            glyph_cache: Mutex::new(GlyphMetricCache::default()),
             order: Vec::new(),
             aliases: HashMap::new(),
             loaded_hashes: HashMap::new(),

@@ -1,6 +1,5 @@
 //! TreeBuilder construction and stack-of-open-elements bookkeeping.
 
-use crate::fast_hash::{FastMap, FastSet};
 use crate::scripting::ScriptExecutor;
 use crate::tokenizer::Token;
 use megi_core::{Document, MAX_SLOTS, Namespace, NodeId};
@@ -57,8 +56,8 @@ impl TreeBuilder {
             limit_violations: LimitViolations::default(),
             text_bytes: 0,
             has_select_element: false,
-            open_html_counts: FastMap::default(),
-            open_ids: FastSet::default(),
+            open_html_counts: OpenHtmlCounts::default(),
+            open_ids: OpenNodeSet::default(),
             open_foreign_count: 0,
             script_executor: None,
             pending_written_html: String::new(),
@@ -176,10 +175,7 @@ impl TreeBuilder {
                 if el.namespace != Namespace::Html {
                     self.open_foreign_count += 1;
                 } else {
-                    *self
-                        .open_html_counts
-                        .entry(el.local_name.to_owned())
-                        .or_insert(0) += 1;
+                    self.open_html_counts.increment(&el.local_name);
                 }
             }
         }
@@ -187,7 +183,7 @@ impl TreeBuilder {
 
     /// Returns the number of currently-open HTML-namespace elements with local name `name`.
     pub(super) fn open_html_count(&self, name: &str) -> u32 {
-        self.open_html_counts.get(name).copied().unwrap_or(0)
+        self.open_html_counts.get(name)
     }
 
     /// Returns `true` when an HTML-namespace element with local name `name` is open.
@@ -231,13 +227,9 @@ impl TreeBuilder {
         // then reuses the String key instead of cloning and freeing it per element.
         // `open_html_count` and `has_open_html_element` only observe positive counts.
         if delta > 0 {
-            if let Some(count) = self.open_html_counts.get_mut(el.local_name.as_str()) {
-                *count += 1;
-            } else {
-                self.open_html_counts.insert(el.local_name.clone(), 1);
-            }
-        } else if let Some(count) = self.open_html_counts.get_mut(el.local_name.as_str()) {
-            *count = count.saturating_sub(1);
+            self.open_html_counts.increment(&el.local_name);
+        } else {
+            self.open_html_counts.decrement(&el.local_name);
         }
     }
 

@@ -1,8 +1,9 @@
 //! Shared WHATWG tree-builder types and builder state.
 
-use crate::fast_hash::{FastMap, FastSet};
 use crate::scripting::ScriptExecutor;
 use megi_core::{Document, Namespace, NodeId};
+
+use super::scope::{OpenHtmlCounts, OpenNodeSet};
 
 /// All 21 insertion modes of the WHATWG HTML Living Standard (§13.2.6.4.1 – §13.2.6.4.21).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Default)]
@@ -268,10 +269,10 @@ pub struct TreeBuilder {
     /// Anti-quadratic fast path for §13.2.4.2 scope checks: number of currently-open
     /// HTML-namespace elements per local name (audit finding F2). "The tag is not open at
     /// all" answers `has_element_in_*_scope` in O(1) instead of scanning the whole stack.
-    pub(crate) open_html_counts: FastMap<String, u32>,
+    pub(crate) open_html_counts: OpenHtmlCounts,
     /// O(1) membership test for the stack of open elements (used by the active-formatting
     /// reconstruction, which previously scanned the stack once per character token).
-    pub(crate) open_ids: FastSet<NodeId>,
+    pub(crate) open_ids: OpenNodeSet,
     /// Number of currently-open non-HTML (SVG/MathML) elements. Allows the per-token
     /// foreign-content dispatch to skip all node lookups for HTML-only pages.
     pub(crate) open_foreign_count: u32,

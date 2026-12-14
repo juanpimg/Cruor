@@ -130,6 +130,8 @@ pub(crate) fn drive_tokenizer(tok: &mut Tokenizer, tb: &mut TreeBuilder) {
     let mut emitted: Vec<Token> = Vec::with_capacity(4);
     // Consecutive character tokens of the "in body" mode are processed as one run.
     let mut char_run: Vec<u8> = Vec::new();
+    // Characters of the "text" insertion mode (RCDATA/RAWTEXT/script/plaintext).
+    let mut text_run: Vec<u8> = Vec::new();
     // Mirrors whether the tokenizer's CDATA context was last synced as foreign.
     // HTML-only documents (the common case) skip the per-step sync entirely.
     let mut foreign_active = false;
@@ -146,6 +148,22 @@ pub(crate) fn drive_tokenizer(tok: &mut Tokenizer, tb: &mut TreeBuilder) {
                 continue;
             }
         }
+        if tb.mode == InsertionMode::Text
+            && matches!(
+                tok.state,
+                TokenizerState::Rcdata
+                    | TokenizerState::Rawtext
+                    | TokenizerState::ScriptData
+                    | TokenizerState::Plaintext
+            )
+            && tb.doc.len() < tb.parse_options.max_nodes
+            && !tb.may_have_foreign_content()
+        {
+            let consumed = tok.consume_rawtext_run(&mut text_run);
+            if consumed > 0 {
+                continue;
+            }
+        }
         sync_cdata_context(tok, tb, &mut foreign_active);
         let prev_len = tok.tokens.len();
         tok.step();
@@ -155,6 +173,13 @@ pub(crate) fn drive_tokenizer(tok: &mut Tokenizer, tb: &mut TreeBuilder) {
             let mut saw_eof = false;
             for token in emitted.drain(..) {
                 if let Token::Character(cp) = token {
+                    if tb.mode == InsertionMode::Text
+                        && tb.doc.len() < tb.parse_options.max_nodes
+                        && !tb.may_have_foreign_content()
+                    {
+                        push_codepoint_utf8(&mut text_run, cp);
+                        continue;
+                    }
                     if batches_character_runs(tb.mode)
                         && tb.doc.len() < tb.parse_options.max_nodes
                         && (!char_run.is_empty() || !tb.may_have_foreign_content())
@@ -162,19 +187,21 @@ pub(crate) fn drive_tokenizer(tok: &mut Tokenizer, tb: &mut TreeBuilder) {
                         push_codepoint_utf8(&mut char_run, cp);
                         continue;
                     }
-                    if !char_run.is_empty() {
-                        tb.process_character_run(&char_run);
-                        char_run.clear();
-                    }
+                }
+                if !char_run.is_empty() {
+                    tb.process_character_run(&char_run);
+                    char_run.clear();
+                }
+                if !text_run.is_empty() {
+                    tb.process_text_mode_run(&text_run);
+                    text_run.clear();
+                }
+                if let Token::Character(cp) = token {
                     if let Some(new_state) = tb.process_token(Token::Character(cp)) {
                         tok.state = new_state;
                     }
                     sync_cdata_context(tok, tb, &mut foreign_active);
                     continue;
-                }
-                if !char_run.is_empty() {
-                    tb.process_character_run(&char_run);
-                    char_run.clear();
                 }
                 if token == Token::Eof {
                     saw_eof = true;

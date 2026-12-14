@@ -58,12 +58,20 @@ impl FontDatabase {
                 .glyph_cache
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
-            let notdef = cached_notdef_metric(&mut cache, &chain[0]);
+            let mut notdef: Option<(u16, u16)> = None;
             let mut width = 0.0f32;
             let mut all_cached = true;
             for ch in text.chars() {
                 if ch.is_control() {
-                    width += notdef.0 as f32 * (size_px / f32::from(notdef.1.max(1)));
+                    let metric = match notdef {
+                        Some(metric) => metric,
+                        None => {
+                            let metric = cached_notdef_metric(&mut cache, &chain[0]);
+                            notdef = Some(metric);
+                            metric
+                        }
+                    };
+                    width += metric.0 as f32 * (size_px / f32::from(metric.1.max(1)));
                     continue;
                 }
                 let mut resolved = None;

@@ -235,12 +235,20 @@ impl Document {
             if existing.len().saturating_add(additional).saturating_mul(3)
                 <= Self::MAX_TEXT_CONTENT_BYTES
             {
-                existing.extend(text.encode_utf16());
+                if text.is_ascii() {
+                    existing.extend(text.bytes().map(u16::from));
+                } else {
+                    existing.extend(text.encode_utf16());
+                }
                 return Some(last_id);
             }
         }
         let mut units = Vec::with_capacity(text.len());
-        units.extend(text.encode_utf16());
+        if text.is_ascii() {
+            units.extend(text.bytes().map(u16::from));
+        } else {
+            units.extend(text.encode_utf16());
+        }
         let text_id = self.create_node(NodeKind::Text(units));
         if !self.append_child(parent_id, text_id) {
             self.remove_subtree(text_id);
@@ -293,12 +301,20 @@ impl Document {
             if existing.len().saturating_add(additional).saturating_mul(3)
                 <= Self::MAX_TEXT_CONTENT_BYTES
             {
-                existing.extend(text.encode_utf16());
+                if text.is_ascii() {
+                    existing.extend(text.bytes().map(u16::from));
+                } else {
+                    existing.extend(text.encode_utf16());
+                }
                 return Some(prev_id);
             }
         }
         let mut units = Vec::with_capacity(text.len());
-        units.extend(text.encode_utf16());
+        if text.is_ascii() {
+            units.extend(text.bytes().map(u16::from));
+        } else {
+            units.extend(text.encode_utf16());
+        }
         let text_id = self.create_node(NodeKind::Text(units));
         if !self.insert_before(reference_sibling_id, text_id) {
             self.remove_subtree(text_id);

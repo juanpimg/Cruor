@@ -136,6 +136,39 @@ impl Tokenizer {
         consumed
     }
 
+    /// Fast path for text-element states (`RCDATA`, `RAWTEXT`, script data and
+    /// `PLAINTEXT`): consumes consecutive ordinary code points into UTF-8 bytes.
+    /// Stops at the state's delimiters (`<`, `&`, NUL) so the state machine still
+    /// handles end tags, character references, NUL errors and state transitions.
+    pub(crate) fn consume_rawtext_run(&mut self, out: &mut Vec<u8>) -> usize {
+        if self.reconsume {
+            return 0;
+        }
+        let (stop_amp, stop_lt) = match self.state {
+            TokenizerState::Rcdata => (true, true),
+            TokenizerState::Rawtext | TokenizerState::ScriptData => (false, true),
+            TokenizerState::Plaintext => (false, false),
+            _ => return 0,
+        };
+        let mut consumed = 0usize;
+        while self.pos < self.input.len() {
+            let cp = self.input[self.pos];
+            if cp == 0x00 || (stop_amp && cp == 0x26) || (stop_lt && cp == 0x3C) {
+                break;
+            }
+            self.pos += 1;
+            self.current_cp = Some(cp);
+            if cp < 0x80 {
+                out.push(cp as u8);
+            } else if let Some(ch) = char::from_u32(cp) {
+                let mut buffer = [0u8; 4];
+                out.extend_from_slice(ch.encode_utf8(&mut buffer).as_bytes());
+            }
+            consumed += 1;
+        }
+        consumed
+    }
+
     /// WP-6.4: inserts `html` into the input stream at the tokenizer's current position.
     ///
     /// The tree builder calls this with the HTML written by `document.write` from a
