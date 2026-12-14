@@ -22,6 +22,9 @@ pub(super) fn install_browser_apis(heap: &mut Heap, global_obj: ObjId, doc_obj: 
         ("AbortController", 621_u16),
         ("FormData", 626),
         ("IntersectionObserver", 634),
+        ("RTCPeerConnection", 1147),
+        ("MediaStreamTrack", 1156),
+        ("MediaStream", 1157),
         ("__megiDynamicImport", 645),
         ("__megi_fetch_native", 664),
     ] {
@@ -63,6 +66,13 @@ pub(super) fn install_browser_apis(heap: &mut Heap, global_obj: ObjId, doc_obj: 
     heap.set_prop(nav, pk, Value::Obj(perms));
     let swk = heap.intern("serviceWorker");
     heap.set_prop(nav, swk, Value::Obj(sw));
+    let xr = heap.alloc_object(None);
+    for (name, id) in [("isSessionSupported", 1141_u16), ("requestSession", 1142)] {
+        let k = heap.intern(name);
+        heap.set_prop(xr, k, Value::NativeFunc(id));
+    }
+    let xrk = heap.intern("xr");
+    heap.set_prop(nav, xrk, Value::Obj(xr));
     let nk = heap.intern("navigator");
     heap.set_prop(global_obj, nk, Value::Obj(nav));
     super::webgpu_store::install_webgpu(heap, global_obj, nav);

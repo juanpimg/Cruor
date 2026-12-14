@@ -1,6 +1,6 @@
 //! M10#2 TDD tests for WebXR (`navigator.xr`) with host device adapter and `"unsupported"` degradation.
 
-#![cfg(all(feature = "js", feature = "boa-tests"))]
+#![cfg(feature = "js")]
 
 use std::sync::Arc;
 

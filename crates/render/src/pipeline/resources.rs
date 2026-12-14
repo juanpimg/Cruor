@@ -75,9 +75,7 @@ pub(crate) fn run_resource_stage<'a>(
     // the pair of traces separates document+DOM from stylesheets, fonts and images.
     super::final_stage::trace_phase("document");
 
-    // Build the cascade pool before serializing inline SVGs (see
-    // `resources_cascade`); style warnings are buffered so the original
-    // order (inline-SVG warnings first) is preserved.
+    // Build the cascade pool before inline SVGs; warnings keep order.
     let styles_start = Instant::now();
     let post_sheet_sig = stylesheet_signature(&document);
     let cascade =
@@ -135,12 +133,9 @@ pub(crate) fn run_resource_stage<'a>(
     warnings.extend(inline_svg_report.warnings.iter().cloned());
     warnings.extend(style_warnings);
     let inline_done = Instant::now();
-    // WHATWG DOM §4.8.6: shadow trees attached by scripts become regular
-    // children so the style/layout/paint passes below see them. No-op unless
-    // the document actually hosts a shadow root.
+    // WHATWG DOM 4.8.6: script-attached shadow trees become regular children.
     let _ = crate::shadow_compose::flatten_shadow_trees(&mut document);
-    // The DOM signature is only consumed by the post-style cache checks; without a
-    // cached entry (e.g. --no-scripting) the full-tree walk is pure overhead.
+    // DOM signature only feeds the post-style cache checks.
     let post_dom_sig = cached_entry
         .as_ref()
         .map(|_| style_dom_signature(&document));
@@ -212,9 +207,7 @@ pub(crate) fn run_resource_stage<'a>(
                 &mut pseudo_styles,
                 &damage,
             );
-            // The replaced `<svg>` subtree was detached; `restyle_document` keeps
-            // old entries for detached nodes harmless, but finalize/layout walk the
-            // map and must not see stale handles.
+            // Drop stale handles for the detached `<svg>` subtree.
             styles.retain(|node, _| document.try_node(*node).is_some());
             if std::env::var_os("MEGI_TRACE_PHASES").is_some() {
                 eprintln!(
@@ -304,13 +297,9 @@ pub(crate) fn run_resource_stage<'a>(
         && (banded_references
             || image_bound.needs_geometry(options.max_images, options.max_inline_svgs))
     {
-        // The provisional pass only ranks images by viewport distance and
-        // decides the lazy-load band (2 screens of margin on every side);
-        // the final layout below still uses the real font measurer. The
-        // cheap measurer's positions are more than accurate enough for
-        // those decisions (an in-viewport image would need >1200 px of
-        // cumulative metric drift to flip), and it avoids shaping every
-        // text run twice (~25-60% of this pass on large documents).
+        // Provisional layout only ranks images/decides the lazy-load band
+        // (cheap measurer avoids shaping every run twice); final layout below
+        // still uses the real font measurer.
         megi_layout::layout_document_with_measurer_and_pseudos(
             &document,
             &styles,

@@ -65,10 +65,8 @@ pub(crate) struct PendingDynamicImport {
     pub base_url: String,
 }
 
-/// A fetch deferred to the microtask checkpoint because it carries an
-/// AbortSignal: the provider call (and the aborted check) happens when the
-/// checkpoint drains, matching the Boa fetch wrapper's timing — an abort()
-/// issued synchronously after fetch() must reject the promise.
+/// Fetch deferred to the microtask checkpoint (carries an AbortSignal): an
+/// abort issued synchronously after fetch() must reject the promise.
 #[cfg(feature = "native-vm")]
 pub(super) struct PendingFetch {
     pub promise: ObjId,
@@ -87,9 +85,8 @@ pub(super) struct XhrEntry {
     pub method: String,
     pub url: String,
     pub headers: Vec<(String, String)>,
-    /// `open(..., async=false)`: a failed synchronous send throws a
-    /// NetworkError instead of firing `error` (XHR §4.6; the Boa prelude
-    /// propagated the native bridge error the same way).
+    /// `open(..., async=false)`: failures throw NetworkError instead of
+    /// firing `error` (XHR 4.6).
     pub sync: bool,
 }
 
@@ -162,7 +159,6 @@ pub struct NativeHostState {
     /// Opaque origin (sandboxed without allow-same-origin): location.origin
     /// reads "null" and storage access throws.
     pub opaque_origin: bool,
-    /// Child-to-parent inbox shared with the parent realm's frame entry.
     pub(crate) parent_inbox: Arc<Mutex<Vec<(String, String)>>>,
     /// AbortSignal `abort` listeners by signal object (native fallback path).
     pub(super) signal_listeners: HashMap<ObjId, Vec<FuncId>>,
@@ -174,6 +170,10 @@ pub struct NativeHostState {
     pub(crate) sw_pending_registrations: Vec<SwPendingRegistration>,
     /// Live WebAssembly instances keyed by their wrapper object id.
     pub(super) wasm_instances: HashMap<ObjId, super::wasm_interp::WasmInstance>,
+    /// Host WebXR device adapter plus queued frame callbacks and counter.
+    pub(crate) xr_adapter: Option<Arc<dyn crate::host::XrDeviceAdapter>>,
+    pub(super) xr_pending_frames: Vec<(ObjId, FuncId)>,
+    pub(super) xr_frame_counter: u64,
     /// HTMLMediaElement playback/metadata state (media bridge).
     pub(crate) media_store: super::dom_media::MediaStore,
     /// Decoded MSE payloads per media element.
@@ -187,11 +187,9 @@ pub struct NativeHostState {
     pub(crate) media_decode: Option<crate::native_vm_runtime::types::MediaDecodeProvider>,
     /// Live intrinsic image sizes from the host probe (`naturalWidth`/`naturalHeight`).
     pub(crate) image_sizes: Arc<Mutex<HashMap<NodeId, (f32, f32)>>>,
-    /// Max timer/rAF callbacks one `run_timers` batch may fire (embedder task
-    /// budget); `usize::MAX` when unbounded. Set per batch by the runtime.
+    /// Per-batch timer/rAF limit (usize::MAX = unbounded) and cumulative
+    /// fired count the runtime diffs per batch (#1221).
     pub timer_task_limit: usize,
-    /// Cumulative timer/rAF callbacks fired; the runtime diffs it per batch
-    /// so worker deliveries never inflate the timer-task count (#1221).
     pub timer_callbacks_fired: usize,
     /// window.postMessage queue drained as tasks by the event loop.
     pub message_queue: Vec<String>,
@@ -303,6 +301,9 @@ impl NativeHostState {
             signal_listeners: HashMap::new(),
             pending_dialog_events: Vec::new(),
             wasm_instances: HashMap::new(),
+            xr_adapter: None,
+            xr_pending_frames: Vec::new(),
+            xr_frame_counter: 0,
             media_store: super::dom_media::MediaStore::default(),
             mse_store: super::dom_mse_store::MseStore::default(),
             #[cfg(feature = "native-vm")]
@@ -403,10 +404,17 @@ pub(super) fn resolve_listener_target(
     if let Some(nid) = node_from(this_val, heap) {
         return ListenerTarget::Node(nid);
     }
-    // XMLHttpRequest instances/uploads are their own EventTargets (§3).
+    // XHR/upload, XR session and RTC objects are their own EventTargets.
     if let Value::Obj(obj) = this_val
-        && (prop_by_name(obj, "__xhr", heap).is_some()
-            || prop_by_name(obj, "__megiXhrUpload", heap).is_some())
+        && [
+            "__xhr",
+            "__megiXhrUpload",
+            "__megiXrSession",
+            "__rtcPc",
+            "__rtcDc",
+        ]
+        .iter()
+        .any(|marker| prop_by_name(obj, marker, heap).is_some())
     {
         return ListenerTarget::Object(obj);
     }

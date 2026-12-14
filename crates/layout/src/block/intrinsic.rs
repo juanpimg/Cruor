@@ -172,9 +172,8 @@ fn collect_intrinsic_widths(
             // disappears at the line edges). Measuring the raw `\n\t\t` string made
             // an inline whitespace node 76 px wide and inflated shrink-to-fit
             // boxes: Wikipedia's 22-px TOC toggle grew to 96 px.
-            let collapsed = if matches!(style.white_space, WhiteSpace::Pre | WhiteSpace::PreWrap) {
-                Cow::Borrowed(text)
-            } else if !needs_whitespace_collapse(text) {
+            let pre = matches!(style.white_space, WhiteSpace::Pre | WhiteSpace::PreWrap);
+            let collapsed = if pre || !needs_whitespace_collapse(text) {
                 Cow::Borrowed(text)
             } else {
                 // Collapse runs to one space but keep that space: an interior
