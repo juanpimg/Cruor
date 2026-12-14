@@ -1521,6 +1521,36 @@ Lote byte-idéntico en `crates/css`:
 En IANA el total baja −38,8 / −9,3 ms de mediana pareada. Validación:
 `megi-css --lib` **258/258**, `fmt` y `diff --check` limpios.
 
+### Ronda 50: merge de DisplayList en bloque y texto sin `chars().collect()`
+
+Dos micro-optimizaciones byte-idénticas en `display` y `paint`:
+
+- `DisplayList::merge`: si la lista del worker no contiene nodos espaciales ni
+  clips (`spatial_nodes`/`clip_nodes` vacíos), no hay nada que remapear; se
+  trunca al tope `MAX_DISPLAY_LIST_ITEMS` y se hace `append` del `Vec` completo
+  en vez de recorrer item a item con `remap_item_nodes` + `push`.
+- `paint_text_run`: para runs dentro de `MAX_TEXT_RUN_CHARS` se usa
+  `text.to_owned()` en vez de `text.chars().take(..).collect()`; los runs
+  truncados conservan el camino general.
+
+| Corpus 100 snapshots (3 rondas A/B pareadas) | R1 | R2 | R3 |
+|---|---:|---:|---:|
+| md5 distintos | **0/100** | **0/100** | **0/100** |
+| total, delta pareado mediano | +0,34 ms | −0,45 ms | **−0,90 ms** |
+| total, delta pareado medio | +1,78 ms | −4,16 ms | **−7,50 ms** |
+| `paint`, delta pareado mediano | −0,05 ms | −0,03 ms | −0,02 ms |
+
+| Página (6 rondas alternadas) | md5 / píxeles | Paint delta pareado mediano (r1/r2/r3) | Total delta pareado mediano |
+|---|---|---|---:|
+| IANA local | idénticos | −5,7 / −2,7 / +1,3 ms | +12,7 / +13,3 / **−8,4 ms** |
+| tokio snapshot | idénticos | −0,02 / −0,03 / −0,03 ms | +4,4 / +2,5 / +4,1 ms |
+
+La señal de `paint` es pequeña y el total de IANA queda dentro del ruido de la
+máquina (±13 ms); se conserva por reducir trabajo real en el merge paralelo y
+en la construcción de items de texto, con 0/100 md5 y píxeles idénticos.
+Validación: `megi-display --lib` **11/11**, `megi-paint --lib` **23/23**,
+`fmt` y `diff --check` limpios.
+
 ## Límites
 
 - Las cifras live dependen de red/CDN; las de snapshots son deterministas.
