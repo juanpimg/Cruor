@@ -22,10 +22,23 @@ pub fn resolve_element_image_source(
     dpr: f32,
 ) -> Option<(String, f32)> {
     let img_el = document.node(img_node).as_element()?;
+    // Fast path for the dominant plain `<img src>` (not inside `<picture>`, no
+    // `srcset`): avoid fetching `sizes` and building responsive candidates.
+    let in_picture = document
+        .node(img_node)
+        .parent
+        .and_then(|parent_id| document.node(parent_id).as_element())
+        .is_some_and(|parent_el| parent_el.local_name.eq_ignore_ascii_case("picture"));
+    if !in_picture && !img_el.has_attribute("srcset") {
+        let src = img_el.get_attribute("src")?;
+        let src = src.trim();
+        return (!src.is_empty()).then(|| (src.to_owned(), 1.0));
+    }
     let img_sizes = img_el.get_attribute("sizes");
 
     // Check enclosing `<picture>` for preceding matching `<source>` siblings.
-    if let Some(parent_id) = document.node(img_node).parent
+    if in_picture
+        && let Some(parent_id) = document.node(img_node).parent
         && let Some(parent_el) = document.node(parent_id).as_element()
         && parent_el.local_name.eq_ignore_ascii_case("picture")
     {
@@ -192,31 +205,31 @@ impl ImageReferenceBound {
 /// dropped. Iterative; allocates only the traversal stack.
 pub fn image_reference_bound(document: &Document) -> ImageReferenceBound {
     let mut bound = ImageReferenceBound::default();
-    let mut stack = vec![document.root()];
-    while let Some(node_id) = stack.pop() {
-        if let Some(element) = document.node(node_id).as_element()
-            && element.local_name.eq_ignore_ascii_case("img")
-            && (element.get_attribute("src").is_some()
-                || element.get_attribute("srcset").is_some()
-                || document
-                    .node(node_id)
-                    .parent
-                    .and_then(|parent| document.node(parent).as_element())
-                    .is_some_and(|parent| parent.local_name.eq_ignore_ascii_case("picture")))
-        {
-            let synthetic = element
+    for node_id in document.descendants_inclusive(document.root()) {
+        let Some(element) = document.node(node_id).as_element() else {
+            continue;
+        };
+        if !element.local_name.eq_ignore_ascii_case("img") {
+            continue;
+        }
+        let in_picture = || {
+            document
+                .node(node_id)
+                .parent
+                .and_then(|parent| document.node(parent).as_element())
+                .is_some_and(|parent| parent.local_name.eq_ignore_ascii_case("picture"))
+        };
+        if !element.has_attribute("src") && !element.has_attribute("srcset") && !in_picture() {
+            continue;
+        }
+        let synthetic = element.has_attribute(INLINE_SVG_MARKER)
+            && element
                 .get_attribute("src")
                 .is_some_and(|src| is_inline_svg_replacement(element, &src));
-            if synthetic {
-                bound.synthetic += 1;
-            } else {
-                bound.real += 1;
-            }
-        }
-        // Push children reversed so the stack pops them in document order.
-        let children: Vec<NodeId> = document.children(node_id).collect();
-        for child in children.into_iter().rev() {
-            stack.push(child);
+        if synthetic {
+            bound.synthetic += 1;
+        } else {
+            bound.real += 1;
         }
     }
     bound
@@ -295,23 +308,48 @@ fn collect_image_candidates(
     dpr: f32,
 ) -> Vec<ImageCandidate> {
     let mut candidates = Vec::new();
-    let mut stack = vec![document.root()];
-    while let Some(node_id) = stack.pop() {
-        let node = document.node(node_id);
-        if let Some(element) = node.as_element()
-            && element.local_name.eq_ignore_ascii_case("img")
-            && let Some((src, _)) = resolve_element_image_source(document, node_id, media, dpr)
+    for node_id in document.descendants_inclusive(document.root()) {
+        let Some(element) = document.node(node_id).as_element() else {
+            continue;
+        };
+        if !element.local_name.eq_ignore_ascii_case("img") {
+            continue;
+        }
+        // Plain `<img src>` outside `<picture>` with no responsive attributes:
+        // decide existence from the raw UTF-16 value without allocating a String.
+        let in_picture = document
+            .node(node_id)
+            .parent
+            .and_then(|parent_id| document.node(parent_id).as_element())
+            .is_some_and(|parent_el| parent_el.local_name.eq_ignore_ascii_case("picture"));
+        if !in_picture
+            && !element.has_attribute("srcset")
+            && !element.has_attribute(INLINE_SVG_MARKER)
         {
+            let Some(units) = element.get_attribute_units("src") else {
+                continue;
+            };
+            if units.iter().all(|&unit| unit < 0x80) {
+                let only_ascii_whitespace = units
+                    .iter()
+                    .all(|&unit| matches!(unit, 0x09 | 0x0A | 0x0B | 0x0C | 0x0D | 0x20));
+                if only_ascii_whitespace {
+                    continue;
+                }
+                candidates.push(ImageCandidate {
+                    node: node_id,
+                    doc_index: candidates.len() as u32,
+                    synthetic: false,
+                });
+                continue;
+            }
+        }
+        if let Some((src, _)) = resolve_element_image_source(document, node_id, media, dpr) {
             candidates.push(ImageCandidate {
                 node: node_id,
                 doc_index: candidates.len() as u32,
                 synthetic: is_inline_svg_replacement(element, &src),
             });
-        }
-        // Push children reversed so the stack pops them in document order.
-        let children: Vec<NodeId> = document.children(node_id).collect();
-        for child in children.into_iter().rev() {
-            stack.push(child);
         }
     }
     candidates

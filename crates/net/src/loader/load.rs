@@ -15,6 +15,69 @@ fn batch_concurrency(work_len: usize) -> usize {
     work_len.min(MAX_BATCH_CONCURRENCY)
 }
 
+/// Clones a load error when its payloads are clonable; `io::Error` variants return
+/// `None` so batch deduplication falls back to retrying those rare failures.
+fn try_clone_load_error(error: &LoadError) -> Option<LoadError> {
+    match error {
+        LoadError::Fetch(fetch) => try_clone_fetch_error(fetch).map(LoadError::Fetch),
+        LoadError::Url(_) => None,
+    }
+}
+
+/// Precondition: [`try_clone_load_error`] returned `Some` for `error`.
+fn clone_load_error(error: &LoadError) -> LoadError {
+    try_clone_load_error(error).expect("clonable load error")
+}
+
+fn try_clone_fetch_error(error: &FetchError) -> Option<FetchError> {
+    Some(match error {
+        FetchError::UnsupportedScheme(value) => FetchError::UnsupportedScheme(value.clone()),
+        FetchError::TlsUnsupported => FetchError::TlsUnsupported,
+        FetchError::Tls(value) => FetchError::Tls(value.clone()),
+        FetchError::Dns(value) => FetchError::Dns(value.clone()),
+        FetchError::Connect(_) => return None,
+        FetchError::Io(_) => return None,
+        FetchError::Timeout => FetchError::Timeout,
+        FetchError::InvalidResponse(value) => FetchError::InvalidResponse(value.clone()),
+        FetchError::Http2(value) => FetchError::Http2(value.clone()),
+        FetchError::Http3(value) => FetchError::Http3(value.clone()),
+        FetchError::RequestBodyTooLarge => FetchError::RequestBodyTooLarge,
+        FetchError::RequestBody(value) => FetchError::RequestBody(value.clone()),
+        FetchError::InvalidRequestHeader(value) => FetchError::InvalidRequestHeader(value.clone()),
+        FetchError::HeadersTooLarge => FetchError::HeadersTooLarge,
+        FetchError::ResponseTooLarge => FetchError::ResponseTooLarge,
+        FetchError::BodyIncomplete => FetchError::BodyIncomplete,
+        FetchError::TooManyRedirects => FetchError::TooManyRedirects,
+        FetchError::RedirectWithoutLocation => FetchError::RedirectWithoutLocation,
+        FetchError::InvalidRedirect(_) => return None,
+        FetchError::RedirectDisallowed(status) => FetchError::RedirectDisallowed(*status),
+        FetchError::HttpsDowngradeBlocked(url) => FetchError::HttpsDowngradeBlocked(url.clone()),
+        FetchError::FileNotFound(path) => FetchError::FileNotFound(path.clone()),
+        FetchError::FilePermissionDenied(path) => FetchError::FilePermissionDenied(path.clone()),
+        FetchError::FileNotRegular(path) => FetchError::FileNotRegular(path.clone()),
+        FetchError::FileIo(_) => return None,
+        FetchError::FileAccessBlocked => FetchError::FileAccessBlocked,
+        FetchError::MixedContentBlocked(url) => FetchError::MixedContentBlocked(url.clone()),
+        FetchError::UnsupportedFileHost(host) => FetchError::UnsupportedFileHost(host.clone()),
+        FetchError::InvalidDataUrl(reason) => FetchError::InvalidDataUrl(reason.clone()),
+        FetchError::InvalidRange(reason) => FetchError::InvalidRange(reason.clone()),
+        FetchError::UnconditionalNotModified => FetchError::UnconditionalNotModified,
+        FetchError::Cors(reason) => FetchError::Cors(reason.clone()),
+        FetchError::ContentEncoding(reason) => FetchError::ContentEncoding(reason.clone()),
+        FetchError::Decompression(reason) => FetchError::Decompression(reason.clone()),
+        FetchError::DecompressionLimit {
+            max_output,
+            max_ratio,
+        } => FetchError::DecompressionLimit {
+            max_output: *max_output,
+            max_ratio: *max_ratio,
+        },
+        FetchError::ProxyAuthRequired(proxy) => FetchError::ProxyAuthRequired(proxy.clone()),
+        FetchError::ProxyConnect(reason) => FetchError::ProxyConnect(reason.clone()),
+        FetchError::ProxyTunnel(reason) => FetchError::ProxyTunnel(reason.clone()),
+    })
+}
+
 impl ResourceLoader {
     /// Loads `url`, using the HTTP cache (fresh entry, revalidation or full fetch).
     pub fn load(&mut self, url: &Url) -> Result<Arc<Resource>, LoadError> {
@@ -158,14 +221,43 @@ impl ResourceLoader {
         // this same batch already fetched: duplicate `max-age=0` resources would
         // otherwise turn one transfer into N serial round trips.
         let mut warm_done: HashMap<(bool, String), Arc<Resource>> = HashMap::new();
+        // Non-HTTP targets (file:, data:, ...) are also deduplicated in one batch:
+        // a page repeating the same missing file or local icon must not open/format
+        // the same failed load once per reference. Errors that cannot be cloned
+        // (`io::Error` payloads) simply retry on the failure path.
+        let mut non_http_done: HashMap<(bool, String), Result<Arc<Resource>, LoadError>> =
+            HashMap::new();
 
         for (idx, &(url, use_cors)) in requests.iter().enumerate() {
             if !matches!(url.scheme(), Scheme::Http | Scheme::Https) {
-                results[idx] = Some(if use_cors {
+                let key = (use_cors, url.cache_key());
+                if let Some(previous) = non_http_done.get(&key) {
+                    match previous {
+                        Ok(resource) => {
+                            results[idx] = Some(Ok(Arc::clone(resource)));
+                            continue;
+                        }
+                        Err(error) => {
+                            if let Some(cloned) = try_clone_load_error(error) {
+                                results[idx] = Some(Err(cloned));
+                                continue;
+                            }
+                        }
+                    }
+                }
+                let loaded = if use_cors {
                     self.load(url)
                 } else {
                     self.load_no_cors(url)
-                });
+                };
+                if let Ok(resource) = &loaded {
+                    non_http_done.insert(key, Ok(Arc::clone(resource)));
+                } else if let Err(error) = &loaded
+                    && try_clone_load_error(error).is_some()
+                {
+                    non_http_done.insert(key, Err(clone_load_error(error)));
+                }
+                results[idx] = Some(loaded);
                 continue;
             }
             let key = url.cache_key();

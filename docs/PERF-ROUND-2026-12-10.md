@@ -1810,6 +1810,34 @@ diferencia. Documentado en `docs/VISUAL-PARITY.md`.
 
 IANA y tokio mantienen md5 y píxeles idénticos; `megi-paint --lib`: **23/23**.
 
+### Ronda 58: carga de imágenes — recorridos sin Vec por nodo, `<img src>` directo y deduplicación file:
+
+- `image_reference_bound` y `collect_image_candidates` recorrían el DOM
+  construyendo un `Vec<NodeId>` de hijos por cada nodo (dos asignaciones por
+  nodo, ~80k nodos en IANA). Ahora usan `Document::descendants_inclusive`,
+  `has_attribute` sin decodificar valores y para `<img src>` simple fuera de
+  `<picture>`/`srcset` deciden existencia y URL sin parsear `srcset` ni
+  asignar candidatos/respuestas intermedias.
+- `resolve_element_image_source` y `select_image_candidate` tienen un camino
+  directo para `<img src>` sin `srcset` (fuera de `<picture>`), que devuelve
+  el `src` recortado con densidad 1.0 sin construir `Vec` de candidatos,
+  ordenar ni clonar tuplas. Semántica idéntica a WHATWG HTML §4.8.4.3.5.
+- `ResourceLoader::load_many` también deduplica peticiones no HTTP de un lote
+  (`file:`, `data:`, ...): 513 referencias a 13 iconos locales ausentes se
+  convertían en 513 aperturas fallidas; ahora es una carga por URL única y los
+  duplicados reciben el recurso o el error clonado (los errores con `io::Error`
+  no clonable reintentan como antes).
+
+| Medición (A/B pareado) | Antes | Ahora | Delta pareado |
+|---|---:|---:|---:|
+| Corpus 100: md5 distintos | — | **0/100** | — |
+| Corpus `images` mediano / medio | 14,0 ms | 13,5 ms | **−0,29 / −0,24 ms** |
+| Corpus total mediano / medio | 126,3 ms | 129,7 ms | **−2,11 / −0,84 ms** |
+| IANA total (6 pares) | 901,7 ms | **875,4 ms** | **−32,30 / −29,19 ms** |
+| IANA fase imágenes (traza) | 47,9 ms | **25,5 ms** | **−22,4 ms** |
+
+IANA y tokio mantienen md5 y píxeles idénticos; `megi-net --lib`: **233/233**.
+
 ## Límites
 
 - Las cifras live dependen de red/CDN; las de snapshots son deterministas.

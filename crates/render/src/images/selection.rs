@@ -272,6 +272,13 @@ pub fn select_image_candidate(
     media: &megi_css::MediaContext,
     dpr: f32,
 ) -> Option<(String, f32)> {
+    // Plain `<img src>` with no responsive candidates: skip the srcset parser,
+    // candidate vectors, sort and clone; the selected URL is the trimmed `src`
+    // at the intrinsic 1x density (WHATWG HTML §4.8.4.3.5).
+    if srcset.is_none_or(|value| value.trim().is_empty()) {
+        let src = fallback_src?.trim();
+        return (!src.is_empty()).then(|| (src.to_owned(), 1.0));
+    }
     let dpr = sanitize_dpr(dpr);
     let mut candidates = srcset.map(parse_srcset).unwrap_or_default();
 
