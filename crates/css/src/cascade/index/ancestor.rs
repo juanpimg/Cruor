@@ -21,6 +21,14 @@ fn key_hash_bit(kind: u8, name: &str) -> u64 {
 /// Same Bloom bit as [`key_hash_bit`] over the lossy UTF-8 encoding of UTF-16 units.
 fn key_hash_units_bit(kind: u8, units: &[u16]) -> u64 {
     let mut hash = 0xcbf2_9ce4_8422_2325u64 ^ u64::from(kind).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+    if units.iter().all(|&unit| unit < 0x80) {
+        for &unit in units {
+            let byte = (unit as u8).to_ascii_lowercase();
+            hash ^= u64::from(byte);
+            hash = hash.wrapping_mul(0x100_0000_01b3);
+        }
+        return 1u64 << (hash & 63);
+    }
     for decoded in char::decode_utf16(units.iter().copied()) {
         let ch = decoded.unwrap_or(char::REPLACEMENT_CHARACTER);
         let mut buffer = [0u8; 4];

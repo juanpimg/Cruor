@@ -98,14 +98,14 @@ pub(crate) struct Candidate {
 /// evaluated for every element: the buckets can only prune selectors, never change matching.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct Buckets {
-    pub(crate) by_id: HashMap<Vec<u16>, Vec<Candidate>>,
-    pub(crate) by_class: HashMap<Vec<u16>, Vec<Candidate>>,
-    pub(crate) by_tag: HashMap<String, Vec<Candidate>>,
+    pub(crate) by_id: HashMap<Vec<u16>, Vec<Candidate>, FastBuildHasher>,
+    pub(crate) by_class: HashMap<Vec<u16>, Vec<Candidate>, FastBuildHasher>,
+    pub(crate) by_tag: HashMap<String, Vec<Candidate>, FastBuildHasher>,
     /// Attribute-name buckets. Real-site sheets are full of `[hidden]`, `[data-*]` and
     /// `[aria-*]` selectors; keying them by the attribute they require keeps them out of the
     /// always-evaluated `slow` bucket (they used to be 45 % of all candidate matches on
     /// github.com).
-    pub(crate) by_attribute: HashMap<String, Vec<Candidate>>,
+    pub(crate) by_attribute: HashMap<String, Vec<Candidate>, FastBuildHasher>,
     pub(crate) slow: Vec<Candidate>,
 }
 

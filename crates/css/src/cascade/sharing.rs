@@ -61,9 +61,6 @@ struct SharingEntry {
     /// keys mean equal inherited styles, so children of different parents can
     /// share only when these keys agree.
     parent_key: Option<u128>,
-    /// Hash of the `(rule, selector)` sequence. When a shared node has the same
-    /// candidate list as its source, the context results can be moved verbatim.
-    candidates_hash: u128,
     /// This element's candidate list, kept so the context results below can
     /// be built lazily on the first cross-parent probe instead of eagerly
     /// for every recorded element (same-parent sharing never reads them).
@@ -102,7 +99,7 @@ pub(crate) struct SharingCache {
     /// Revalidation results for context-only selectors, keyed by rule/selector and
     /// parent. Siblings with equal attributes share the ancestor context; only
     /// selectors with sibling combinators or positional subject pseudos opt out.
-    context_matches: std::collections::HashSet<(u32, u32, NodeId)>,
+    context_matches: std::collections::HashSet<(u32, u32, NodeId), FastBuildHasher>,
 }
 
 impl SharingCache {
@@ -112,7 +109,7 @@ impl SharingCache {
             buckets: HashMap::default(),
             recency: Vec::new(),
             last_subject: None,
-            context_matches: std::collections::HashSet::new(),
+            context_matches: std::collections::HashSet::with_hasher(FastBuildHasher),
         }
     }
 
@@ -194,19 +191,29 @@ impl SharingCache {
         // equivalence: overlapping selectors keep the source result and selectors
         // that only appear in the node's list were proven non-matching above.
         let build_started = crate::cascade::profile::enabled().then(std::time::Instant::now);
-        let hash = candidates_hash(candidates);
+        let has_context = candidates
+            .iter()
+            .any(|candidate| candidate.context_dependent);
         let source_context = source.context;
-        let (context, shadowed) = if hash == source.candidates_hash {
-            // Identical candidate lists: the proven results apply verbatim
-            // (still lazy when the source never built them).
-            (source_context, source.shadowed)
+        let (stored_candidates, context, shadowed) = if !has_context {
+            // No context selectors: revalidation is skipped by `can_share`, so the
+            // candidate list is never needed for this entry.
+            (Box::default(), None, is_shadowed(collection, candidates))
+        } else if source.candidates.as_ref() == candidates {
+            // Identical candidate lists: the proven results and stored list move
+            // verbatim (still lazy when the source never built them).
+            (source.candidates, source_context, source.shadowed)
         } else {
             let Some((built, shadowed)) =
                 build_context(doc, collection, node, candidates, source_context.as_deref())
             else {
                 return Some(hit);
             };
-            (Some(built), shadowed)
+            (
+                candidates.to_vec().into_boxed_slice(),
+                Some(built),
+                shadowed,
+            )
         };
         self.insert_entry(SharingEntry {
             node,
@@ -214,11 +221,8 @@ impl SharingCache {
             state,
             context_key: lookup.context,
             parent_key,
-            candidates_hash: hash,
-            candidates: candidates.to_vec().into_boxed_slice(),
-            has_context: candidates
-                .iter()
-                .any(|candidate| candidate.context_dependent),
+            candidates: stored_candidates,
+            has_context,
             context,
             shadowed,
         });
@@ -255,23 +259,23 @@ impl SharingCache {
         // The shadow flag is a cheap scan over the entry's rules, so it is
         // computed now; the context-dependent selector results are built
         // lazily on the first cross-parent probe (see `can_share`).
-        let shadowed = candidates.iter().any(|candidate| {
-            collection
-                .rules
-                .get(candidate.rule as usize)
-                .is_some_and(|rule| rule.shadow.is_some())
-        });
+        let has_context = candidates
+            .iter()
+            .any(|candidate| candidate.context_dependent);
+        let shadowed = is_shadowed(collection, candidates);
+        let stored_candidates = if has_context {
+            candidates.to_vec().into_boxed_slice()
+        } else {
+            Box::default()
+        };
         self.insert_entry(SharingEntry {
             node,
             subject,
             state,
             context_key: None,
             parent_key,
-            candidates_hash: candidates_hash(candidates),
-            candidates: candidates.to_vec().into_boxed_slice(),
-            has_context: candidates
-                .iter()
-                .any(|candidate| candidate.context_dependent),
+            candidates: stored_candidates,
+            has_context,
             context: None,
             shadowed,
         });
@@ -282,8 +286,14 @@ impl SharingCache {
         let node = entry.node;
         let key = (entry.subject, entry.state);
         if let Some(old) = self.entries.insert(node, entry) {
-            if let Some(bucket) = self.buckets.get_mut(&(old.subject, old.state)) {
+            let old_key = (old.subject, old.state);
+            let mut empty = false;
+            if let Some(bucket) = self.buckets.get_mut(&old_key) {
                 bucket.retain(|&n| n != node);
+                empty = bucket.is_empty();
+            }
+            if empty {
+                self.buckets.remove(&old_key);
             }
             if let Some(pos) = self.recency.iter().position(|&n| n == node) {
                 self.recency.remove(pos);
@@ -293,10 +303,16 @@ impl SharingCache {
         self.recency.insert(0, node);
         while self.recency.len() > MAX_SHARING_CANDIDATES {
             let evicted = self.recency.pop().expect("recency non-empty");
-            if let Some(old) = self.entries.remove(&evicted)
-                && let Some(bucket) = self.buckets.get_mut(&(old.subject, old.state))
-            {
-                bucket.retain(|&n| n != evicted);
+            if let Some(old) = self.entries.remove(&evicted) {
+                let old_key = (old.subject, old.state);
+                let mut empty = false;
+                if let Some(bucket) = self.buckets.get_mut(&old_key) {
+                    bucket.retain(|&n| n != evicted);
+                    empty = bucket.is_empty();
+                }
+                if empty {
+                    self.buckets.remove(&old_key);
+                }
             }
         }
     }
@@ -316,19 +332,14 @@ fn is_shareable(doc: &Document, node: NodeId) -> bool {
         && !crate::state::is_modal(doc, node)
 }
 
-/// Hash of the ordered `(rule, selector)` sequence.
-fn candidates_hash(candidates: &[Candidate]) -> u128 {
-    let mut low = 0xcbf2_9ce4_8422_2325u64;
-    let mut high = 0x9e37_79b9_7f4a_7c15u64;
-    for candidate in candidates {
-        let value = (u64::from(candidate.rule) << 32) | u64::from(candidate.selector);
-        low ^= value.wrapping_mul(0x100_0000_01b3);
-        low = low.rotate_left(27).wrapping_mul(0x9e37_79b9_7f4a_7c15);
-        high ^= value.wrapping_add(0x1656_67b1_9e37_79f9);
-        high = high.rotate_left(31).wrapping_mul(0x94d0_49bb_1331_11eb);
-    }
-    low ^= candidates.len() as u64;
-    (u128::from(high) << 64) | u128::from(low ^ high)
+/// Whether any candidate belongs to a shadow-tree rule.
+fn is_shadowed(collection: &StyleCollection, candidates: &[Candidate]) -> bool {
+    candidates.iter().any(|candidate| {
+        collection
+            .rules
+            .get(candidate.rule as usize)
+            .is_some_and(|rule| rule.shadow.is_some())
+    })
 }
 
 #[cfg(test)]

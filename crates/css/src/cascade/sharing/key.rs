@@ -73,6 +73,13 @@ fn text(first: &mut u64, second: &mut u64, value: &str) {
 
 /// Streaming equivalent of [`text`] over the lossy UTF-8 decoding of UTF-16 units.
 fn text_units(first: &mut u64, second: &mut u64, units: &[u16]) {
+    if units.iter().all(|&unit| unit < 0x80) {
+        for &unit in units {
+            mix(first, second, u64::from(unit as u8) + 1);
+        }
+        mix(first, second, 0xff);
+        return;
+    }
     for decoded in char::decode_utf16(units.iter().copied()) {
         let ch = decoded.unwrap_or(char::REPLACEMENT_CHARACTER);
         let mut buffer = [0u8; 4];
