@@ -293,7 +293,7 @@ impl Document {
     ) -> NodeId {
         let mut local_name = local_name.into();
         if namespace == Namespace::Html {
-            local_name = local_name.to_ascii_lowercase();
+            local_name.make_ascii_lowercase();
         }
         // #1733: `set_attribute` enforces anti-DoS caps, but embedders may bypass it by
         // passing a huge `Vec<Attribute>` here. Apply the same bounds on construction.

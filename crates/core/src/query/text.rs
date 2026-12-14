@@ -91,7 +91,7 @@ impl Document {
         PRECEDING
     }
 
-    pub(crate) const MAX_TEXT_CONTENT_BYTES: usize = 16 * 1024 * 1024;
+    pub const MAX_TEXT_CONTENT_BYTES: usize = 16 * 1024 * 1024;
 
     /// Returns the concatenated text of all descendant text nodes (DOM `textContent`).
     ///
