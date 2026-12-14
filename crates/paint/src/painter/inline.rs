@@ -344,6 +344,14 @@ fn push_inline_children<'a>(
     let start = stack.len();
     let mut ordinal = 0u32;
     for child in &parent.children {
+        // Whitespace-only text fragments and `<br>` produce no paint items and
+        // no hit regions (the inline visit skips them too); avoid the stack
+        // round-trip for them.
+        if matches!(child.box_type, BoxType::LineBreak)
+            || matches!(&child.box_type, BoxType::TextNode(text) if text.trim().is_empty())
+        {
+            continue;
+        }
         if phase(child, effects_present) != Phase::InFlow {
             continue;
         }

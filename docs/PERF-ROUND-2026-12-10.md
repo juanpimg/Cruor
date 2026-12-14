@@ -1690,6 +1690,33 @@ Megi vs Chrome 1,401, Megi vs Firefox 1,476, Chrome vs Firefox 0,856. Los dos
 tests `hn_visual_parity_tests` pasan (2/2). La cobertura sigue limitada a
 páginas autocontenidas, no a los 100 sitios live.
 
+### Ronda 54: paint — poda de hojas en los recorridos de bloques e inline
+
+El trazado de paint en IANA (53.089 items, 50.291 regiones de hit-test) midió
+~16 ms en `paint_text_run`, ~14 ms en `paint_background_border` y ~8 ms en
+`record`, sobre un total de ~88–90 ms; el resto era recorrido de tareas. Los
+dos recorridos iterativos visitaban hojas que nunca pintan:
+
+- `push_block_children` encolaba `TextNode` y `LineBreak` (hojas sin
+  background/border ni hijos) para que `run_block_stack` las descartara; ahora
+  no se apilan.
+- `push_inline_children` encolaba `LineBreak` y nodos de texto compuestos solo
+  de espacios, que la visita inline ya ignoraba (ni items ni regiones); ahora
+  se filtran antes de apilar.
+- `paint_text_run` usa `text.len()` como número de caracteres cuando el texto
+  es ASCII (evita un `chars().count()` extra por run).
+
+| Medición (A/B pareado) | Antes | Ahora | Delta pareado |
+|---|---:|---:|---:|
+| Corpus 100: md5 distintos | — | **0/100** | — |
+| Corpus `paint` mediano / medio | 1,4 ms | 1,4 ms | **−0,03 / −0,77 ms** |
+| Corpus total mediano / medio | 125,3 ms | 127,5 ms | **−0,24 / −3,41 ms** |
+| IANA paint | 90,4 ms | **83,8 ms** | **−5,59 ms** |
+| IANA total mediano | 927,6 ms | **911,3 ms** | **−16,00 ms** |
+| tokio total mediano | 74,8 ms | 74,6 ms | −0,86 ms |
+
+IANA y tokio mantienen md5 y píxeles idénticos; `megi-paint --lib`: **23/23**.
+
 ## Límites
 
 - Las cifras live dependen de red/CDN; las de snapshots son deterministas.

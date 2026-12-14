@@ -73,7 +73,11 @@ pub(super) fn paint_text_run(
 
     let letter_spacing = spacing_px(style.map_or(megi_css::Length::ZERO, |s| s.letter_spacing));
     let word_spacing = spacing_px(style.map_or(megi_css::Length::ZERO, |s| s.word_spacing));
-    let char_count = text.chars().count();
+    let char_count = if text.is_ascii() {
+        text.len()
+    } else {
+        text.chars().count()
+    };
     let measured_width = layout_box.dimensions.content.width;
     let advance = if char_count > 0 && measured_width > 0.0 {
         measured_width / char_count as f32

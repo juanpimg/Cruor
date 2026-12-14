@@ -138,7 +138,12 @@ fn push_block_children<'a>(
     effects_present: bool,
 ) {
     for child in parent.children.iter().rev() {
-        if phase(child, effects_present) != Phase::InFlow {
+        // Text fragments and forced breaks are leaves that this pass never
+        // paints (their text/decorations belong to the inline pass), so do not
+        // push them onto the block traversal stack.
+        if matches!(child.box_type, BoxType::TextNode(_) | BoxType::LineBreak)
+            || phase(child, effects_present) != Phase::InFlow
+        {
             continue;
         }
         stack.push(BlockTask::Visit {
