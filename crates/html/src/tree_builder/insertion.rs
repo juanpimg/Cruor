@@ -228,6 +228,9 @@ impl TreeBuilder {
     /// Converts raw `(name, value)` attribute pairs into [`Attribute`]s, enforcing
     /// [`ParseOptions::max_attributes_per_element`] and counting dropped attributes.
     pub(super) fn build_attributes(&mut self, raw_attrs: &[(String, String)]) -> Vec<Attribute> {
+        if raw_attrs.is_empty() {
+            return Vec::new();
+        }
         let kept = self.cap_attribute_slice(raw_attrs).len();
         raw_attrs[..kept]
             .iter()

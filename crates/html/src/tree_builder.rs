@@ -77,17 +77,15 @@ mod robustness_regression_tests {
             expected_ids.iter().all(|id| tb.open_ids.contains(id)),
             "open_ids diverged from the stack"
         );
-        assert_eq!(
-            tb.open_html_counts.len(),
-            expected.len(),
-            "open_html_counts diverged from the stack"
-        );
-        assert!(
-            expected
-                .iter()
-                .all(|(name, count)| tb.open_html_counts.get(name) == Some(count)),
-            "open_html_counts diverged from the stack"
-        );
+        // Zero-count entries are retained as an allocation cache; only positive
+        // counts are observable through open_html_count/has_open_html_element.
+        let active: HashMap<String, u32> = tb
+            .open_html_counts
+            .iter()
+            .filter(|(_, count)| **count > 0)
+            .map(|(name, count)| (name.clone(), *count))
+            .collect();
+        assert_eq!(active, expected, "open_html_counts diverged from the stack");
     }
 
     #[test]

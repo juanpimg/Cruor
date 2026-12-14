@@ -186,6 +186,15 @@ impl Tokenizer {
         while index < self.input.len() {
             let cp = self.input[index];
             if cp == quote {
+                if self.input.get(index + 1) == Some(&0x3E) {
+                    // Fuse quote + `>`: the AfterAttributeValueQuoted transition
+                    // only consumes `>` and emits the tag.
+                    self.pos = index + 2;
+                    self.current_cp = Some(0x3E);
+                    self.state = TokenizerState::Data;
+                    self.emit_current_tag();
+                    return true;
+                }
                 self.pos = index + 1;
                 self.current_cp = Some(cp);
                 self.state = TokenizerState::AfterAttributeValueQuoted;

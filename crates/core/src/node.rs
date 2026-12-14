@@ -104,22 +104,27 @@ pub struct Attribute {
 impl Attribute {
     /// Creates a standard attribute with no namespace or prefix.
     pub fn new(local_name: impl Into<String>, value: impl Into<String>) -> Self {
+        let value = value.into();
+        let mut units = Vec::with_capacity(value.len());
+        units.extend(value.encode_utf16());
         Self {
             namespace: Namespace::None,
             prefix: None,
             local_name: local_name.into(),
-            value: value.into().encode_utf16().collect(),
+            value: units,
         }
     }
 
     /// Creates a standard attribute from a borrowed UTF-8 value, encoding it to
     /// UTF-16 directly without a temporary owned `String`.
     pub fn new_utf8(local_name: impl Into<String>, value: &str) -> Self {
+        let mut units = Vec::with_capacity(value.len());
+        units.extend(value.encode_utf16());
         Self {
             namespace: Namespace::None,
             prefix: None,
             local_name: local_name.into(),
-            value: value.encode_utf16().collect(),
+            value: units,
         }
     }
 
@@ -130,11 +135,14 @@ impl Attribute {
         local_name: impl Into<String>,
         value: impl Into<String>,
     ) -> Self {
+        let value = value.into();
+        let mut units = Vec::with_capacity(value.len());
+        units.extend(value.encode_utf16());
         Self {
             namespace,
             prefix,
             local_name: local_name.into(),
-            value: value.into().encode_utf16().collect(),
+            value: units,
         }
     }
 

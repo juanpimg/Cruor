@@ -31,6 +31,28 @@ impl TreeBuilder {
                 None
             }
             Token::Doctype { .. } => None,
+            // Common inline tags: same rules as the generic/void fallbacks at the bottom,
+            // checked first so the hot table/link/image paths skip the long guard chain.
+            Token::StartTag {
+                ref name,
+                ref attributes,
+                ..
+            } if name == "span" => {
+                self.reconstruct_active_formatting_elements();
+                self.insert_html_element(name, attributes);
+                None
+            }
+            Token::StartTag {
+                ref name,
+                ref attributes,
+                ..
+            } if name == "img" => {
+                self.reconstruct_active_formatting_elements();
+                self.insert_html_element(name, attributes);
+                self.pop_open_element();
+                self.frameset_ok = false;
+                None
+            }
             Token::StartTag {
                 ref name,
                 ref attributes,

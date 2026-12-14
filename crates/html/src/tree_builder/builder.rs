@@ -109,6 +109,9 @@ impl TreeBuilder {
         let node_id = self.open_elements.pop()?;
         self.open_ids.remove(&node_id);
         self.adjust_open_html_count(node_id, -1);
+        if self.open_elements.is_empty() {
+            self.open_html_counts.clear();
+        }
         Some(node_id)
     }
 
@@ -118,6 +121,9 @@ impl TreeBuilder {
         let node_id = self.open_elements.remove(pos);
         self.open_ids.remove(&node_id);
         self.adjust_open_html_count(node_id, -1);
+        if self.open_elements.is_empty() {
+            self.open_html_counts.clear();
+        }
         node_id
     }
 
@@ -220,22 +226,18 @@ impl TreeBuilder {
             }
             return;
         }
+        // Zero-count entries are retained as a small tag-name allocation cache:
+        // opening/closing the same tag thousands of times (table cells, spans, img)
+        // then reuses the String key instead of cloning and freeing it per element.
+        // `open_html_count` and `has_open_html_element` only observe positive counts.
         if delta > 0 {
             if let Some(count) = self.open_html_counts.get_mut(el.local_name.as_str()) {
                 *count += 1;
             } else {
                 self.open_html_counts.insert(el.local_name.clone(), 1);
             }
-        } else {
-            let name = el.local_name.as_str();
-            let mut remove = false;
-            if let Some(count) = self.open_html_counts.get_mut(name) {
-                *count -= 1;
-                remove = *count == 0;
-            }
-            if remove {
-                self.open_html_counts.remove(name);
-            }
+        } else if let Some(count) = self.open_html_counts.get_mut(el.local_name.as_str()) {
+            *count = count.saturating_sub(1);
         }
     }
 

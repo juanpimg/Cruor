@@ -269,7 +269,26 @@ impl Tokenizer {
                     self.state = TokenizerState::CharacterReference;
                 }
                 Some(0x3C) => {
-                    self.state = TokenizerState::TagOpen;
+                    // Fuse `<name` and `</name` into the tag-name fast path: the
+                    // TagOpen/EndTagOpen intermediate states would each consume one
+                    // step before the bulk scan starts. Anything else (comments, `<?`,
+                    // invalid first characters) keeps the regular state machine.
+                    let next = self.input.get(self.pos).copied();
+                    if next.is_some_and(|cp| cp <= 0x7F && (cp as u8).is_ascii_alphabetic()) {
+                        self.state = TokenizerState::TagOpen;
+                        let _ = self.fast_tag_open_run(false);
+                    } else if next == Some(0x2F)
+                        && self
+                            .input
+                            .get(self.pos + 1)
+                            .is_some_and(|&cp| cp <= 0x7F && (cp as u8).is_ascii_alphabetic())
+                    {
+                        self.pos += 1;
+                        self.state = TokenizerState::EndTagOpen;
+                        let _ = self.fast_tag_open_run(true);
+                    } else {
+                        self.state = TokenizerState::TagOpen;
+                    }
                 }
                 Some(0x00) => {
                     self.record_error(ParseErrorCode::UnexpectedNullCharacter);

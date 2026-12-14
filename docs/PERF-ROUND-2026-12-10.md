@@ -1635,6 +1635,48 @@ md5 y píxeles idénticos. `megi-layout --lib`: **27/27**. La ronda CSSOPT4
 (recorrido único de atributos en índice/ancestros/state_mask) se midió y se
 descartó: corpus +0,55 ms y `styles` de IANA +2,2 ms, revertida.
 
+### Ronda 53: parser HTML — menos allocaciones y transiciones fusionadas
+
+El trazado de `decode_parse` en IANA mostró que el parse HTML puro costaba
+212,5 ms (de 222 ms totales de la fase): `Tokenizer::from_str_input` 7,8 ms,
+bucle de tokens ~264 ms con instrumentación (tok ~67 ms, árbol ~130 ms,
++fusión de caracteres/texto). Un benchmark aislado (`parse_bench` temporal,
+mediana de 21 ejecuciones sobre IANA en release) sirvió para medir cada lote.
+
+- `megi-core`: `Document::append_text` / `insert_text_before` codifican UTF-16
+  con capacidad reservada (`text.len()`) y extienden el nodo de texto existente
+  sin construir un `Vec<u16>` temporal; `Attribute::new`/`new_utf8`/
+  `with_namespace` reservan igual. Se eliminan los helpers `append_text_owned`
+  / `insert_text_owned_before` que quedaron sin uso.
+- `megi-html`: `open_html_counts` conserva las entradas con contador cero como
+  caché de nombres de etiqueta (se limpian cuando la pila queda vacía), de modo
+  que abrir/cerrar `td`, `span`, `img`… deja de clonar/liberar su `String` en
+  cada elemento; las consultas observables siguen mirando solo contadores > 0 y
+  el test interno de bookkeeping compara el mapa activo. `build_attributes`
+  retorna vacío sin recorrer nada cuando no hay atributos.
+- Tokenizer: desde el estado Data se fusionan `<name` y `</name` directamente
+  con el escaneo rápido de nombre de etiqueta (sin pasos intermedios
+  TagOpen/EndTagOpen), y una comilla de cierre seguida de `>` emite la etiqueta
+  en el acto. El bucle del parser omite `sync_cdata_context` en documentos
+  HTML sin contenido foráneo (manteniendo el estado al entrar/salir de SVG/
+  MathML).
+- InBody: guardas tempranas para `span` e `img` con las mismas reglas que sus
+  ramas genéricas/void, evitando recorrer la cadena larga de guardas en las
+  ~9.600 etiquetas más frecuentes de IANA.
+
+| Medición | Antes | Ahora | Cambio |
+|---|---:|---:|---:|
+| IANA parse aislado (mediana) | 171,3 ms | **129,3 ms** | **−42,0 ms (−24,5 %)** |
+| IANA decode_parse (A/B pareado) | 223,0 ms | **177,4 ms** | **−44,9 ms** |
+| IANA total (A/B pareado) | 953,6 ms | **901,2 ms** | **−44,5 ms** |
+| Corpus 100: md5 distintos | — | **0/100** | — |
+| Corpus total: delta pareado mediano / medio | — | **−4,37 / −4,86 ms** | — |
+| Corpus decode_parse: delta mediano | — | **−1,00 ms** | — |
+| tokio snapshot: md5 / píxeles | — | **idénticos** | decode_parse −0,51 ms |
+
+Validación: `megi-core --lib` **95/95**, `megi-html --lib` **65/65**; fmt y
+diff-check limpios.
+
 ## Límites
 
 - Las cifras live dependen de red/CDN; las de snapshots son deterministas.

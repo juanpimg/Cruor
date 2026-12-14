@@ -219,13 +219,6 @@ impl Document {
     /// Appends text to `parent_id`, coalescing with `parent_id`'s `last_child` if it is
     /// already a `NodeKind::Text` node (per WHATWG HTML §13.2.6.1 "insert a character").
     pub fn append_text(&mut self, parent_id: NodeId, text: &str) -> Option<NodeId> {
-        let units: Vec<u16> = text.encode_utf16().collect();
-        self.append_text_owned(parent_id, units)
-    }
-
-    /// [`Self::append_text`] consuming the encoded units without a second copy when a
-    /// new text node is created.
-    fn append_text_owned(&mut self, parent_id: NodeId, units: Vec<u16>) -> Option<NodeId> {
         self.try_node(parent_id)?;
         let parent_id = self.template_contents_target(parent_id);
         if !self.can_have_children(parent_id) {
@@ -233,12 +226,21 @@ impl Document {
         }
         if let Some(last_id) = self.node(parent_id).last_child
             && let NodeKind::Text(ref mut existing) = self.node_mut(last_id).kind
-            && existing.len().saturating_add(units.len()).saturating_mul(3)
-                <= Self::MAX_TEXT_CONTENT_BYTES
         {
-            existing.extend_from_slice(&units);
-            return Some(last_id);
+            let additional = if text.is_ascii() {
+                text.len()
+            } else {
+                text.encode_utf16().count()
+            };
+            if existing.len().saturating_add(additional).saturating_mul(3)
+                <= Self::MAX_TEXT_CONTENT_BYTES
+            {
+                existing.extend(text.encode_utf16());
+                return Some(last_id);
+            }
         }
+        let mut units = Vec::with_capacity(text.len());
+        units.extend(text.encode_utf16());
         let text_id = self.create_node(NodeKind::Text(units));
         if !self.append_child(parent_id, text_id) {
             self.remove_subtree(text_id);
@@ -279,26 +281,24 @@ impl Document {
         reference_sibling_id: NodeId,
         text: &str,
     ) -> Option<NodeId> {
-        let units: Vec<u16> = text.encode_utf16().collect();
-        self.insert_text_owned_before(reference_sibling_id, units)
-    }
-
-    /// [`Self::insert_text_before`] consuming the encoded units without a second copy
-    /// when a new text node is created.
-    fn insert_text_owned_before(
-        &mut self,
-        reference_sibling_id: NodeId,
-        units: Vec<u16>,
-    ) -> Option<NodeId> {
         self.try_node(reference_sibling_id)?;
         if let Some(prev_id) = self.node(reference_sibling_id).prev_sibling
             && let NodeKind::Text(ref mut existing) = self.node_mut(prev_id).kind
-            && existing.len().saturating_add(units.len()).saturating_mul(3)
-                <= Self::MAX_TEXT_CONTENT_BYTES
         {
-            existing.extend_from_slice(&units);
-            return Some(prev_id);
+            let additional = if text.is_ascii() {
+                text.len()
+            } else {
+                text.encode_utf16().count()
+            };
+            if existing.len().saturating_add(additional).saturating_mul(3)
+                <= Self::MAX_TEXT_CONTENT_BYTES
+            {
+                existing.extend(text.encode_utf16());
+                return Some(prev_id);
+            }
         }
+        let mut units = Vec::with_capacity(text.len());
+        units.extend(text.encode_utf16());
         let text_id = self.create_node(NodeKind::Text(units));
         if !self.insert_before(reference_sibling_id, text_id) {
             self.remove_subtree(text_id);

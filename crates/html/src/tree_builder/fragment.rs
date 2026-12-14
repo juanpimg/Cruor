@@ -130,6 +130,9 @@ pub(crate) fn drive_tokenizer(tok: &mut Tokenizer, tb: &mut TreeBuilder) {
     let mut emitted: Vec<Token> = Vec::with_capacity(4);
     // Consecutive character tokens of the "in body" mode are processed as one run.
     let mut char_run: Vec<u8> = Vec::new();
+    // Mirrors whether the tokenizer's CDATA context was last synced as foreign.
+    // HTML-only documents (the common case) skip the per-step sync entirely.
+    let mut foreign_active = false;
     loop {
         // Fast path: plain text in the "data" state can be consumed straight into the
         // character run without emitting/handling one `Token::Character` per code point.
@@ -143,10 +146,7 @@ pub(crate) fn drive_tokenizer(tok: &mut Tokenizer, tb: &mut TreeBuilder) {
                 continue;
             }
         }
-        tok.sync_cdata_context(
-            (tb.open_elements.len(), tb.current_node()),
-            tb.is_adjusted_current_node_foreign(),
-        );
+        sync_cdata_context(tok, tb, &mut foreign_active);
         let prev_len = tok.tokens.len();
         tok.step();
         if tok.tokens.len() > prev_len {
@@ -169,10 +169,7 @@ pub(crate) fn drive_tokenizer(tok: &mut Tokenizer, tb: &mut TreeBuilder) {
                     if let Some(new_state) = tb.process_token(Token::Character(cp)) {
                         tok.state = new_state;
                     }
-                    tok.sync_cdata_context(
-                        (tb.open_elements.len(), tb.current_node()),
-                        tb.is_adjusted_current_node_foreign(),
-                    );
+                    sync_cdata_context(tok, tb, &mut foreign_active);
                     continue;
                 }
                 if !char_run.is_empty() {
@@ -194,16 +191,28 @@ pub(crate) fn drive_tokenizer(tok: &mut Tokenizer, tb: &mut TreeBuilder) {
                     // the triggering token was EOF.
                     saw_eof = false;
                 }
-                tok.sync_cdata_context(
-                    (tb.open_elements.len(), tb.current_node()),
-                    tb.is_adjusted_current_node_foreign(),
-                );
+                sync_cdata_context(tok, tb, &mut foreign_active);
             }
             if saw_eof {
                 break;
             }
         }
     }
+}
+
+/// Keeps the tokenizer's CDATA allowance in sync with foreign-content nesting.
+///
+/// When no foreign element is open (and no fragment context exists) the adjusted
+/// current node is necessarily HTML, so the steady state is skipped unless the
+/// previous sync had enabled CDATA.
+fn sync_cdata_context(tok: &mut Tokenizer, tb: &TreeBuilder, foreign_active: &mut bool) {
+    let may_be_foreign = tb.may_have_foreign_content();
+    if !may_be_foreign && !*foreign_active {
+        return;
+    }
+    let is_foreign = may_be_foreign && tb.is_adjusted_current_node_foreign();
+    tok.sync_cdata_context((tb.open_elements.len(), tb.current_node()), is_foreign);
+    *foreign_active = is_foreign;
 }
 
 /// Truncates `input` to at most `max_bytes` bytes on a UTF-8 character boundary.
