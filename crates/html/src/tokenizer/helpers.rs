@@ -214,7 +214,12 @@ impl Tokenizer {
                         ParseErrorCode::NonVoidHtmlElementStartTagWithTrailingSolidus,
                     );
                 }
-                self.last_start_tag = Some(tag.name.clone());
+                if let Some(last) = self.last_start_tag.as_mut() {
+                    last.clear();
+                    last.push_str(&tag.name);
+                } else {
+                    self.last_start_tag = Some(tag.name.clone());
+                }
                 let attributes = if self.xml_coercion {
                     tag.attributes
                         .into_iter()

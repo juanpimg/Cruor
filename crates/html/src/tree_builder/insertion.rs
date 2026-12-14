@@ -231,7 +231,7 @@ impl TreeBuilder {
         let kept = self.cap_attribute_slice(raw_attrs).len();
         raw_attrs[..kept]
             .iter()
-            .map(|(k, v)| Attribute::new(k.clone(), v.clone()))
+            .map(|(k, v)| Attribute::new_utf8(k.clone(), v))
             .collect()
     }
 
@@ -342,7 +342,7 @@ impl TreeBuilder {
                     value: v.encode_utf16().collect(),
                 });
             } else {
-                attrs.push(Attribute::new(k, v.clone()));
+                attrs.push(Attribute::new_utf8(k, v));
             }
         }
 

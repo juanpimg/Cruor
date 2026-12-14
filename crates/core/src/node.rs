@@ -112,6 +112,17 @@ impl Attribute {
         }
     }
 
+    /// Creates a standard attribute from a borrowed UTF-8 value, encoding it to
+    /// UTF-16 directly without a temporary owned `String`.
+    pub fn new_utf8(local_name: impl Into<String>, value: &str) -> Self {
+        Self {
+            namespace: Namespace::None,
+            prefix: None,
+            local_name: local_name.into(),
+            value: value.encode_utf16().collect(),
+        }
+    }
+
     /// Creates a namespaced attribute (e.g., `xlink:href`, `xml:lang`, `xmlns:xlink`).
     pub fn with_namespace(
         namespace: Namespace,

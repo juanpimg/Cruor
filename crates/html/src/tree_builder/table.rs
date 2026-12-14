@@ -18,6 +18,46 @@ impl TreeBuilder {
         })
     }
 
+    /// True when a whitespace-only table text run can be appended with one
+    /// `append_text` call without changing how the 16 MiB per-text-node cap splits
+    /// the run into text nodes.
+    fn can_batch_table_whitespace(&self, count: usize) -> bool {
+        if self.foster_parenting || count == 0 {
+            return false;
+        }
+        let Some(current) = self.current_node() else {
+            return false;
+        };
+        let Some(element) = self.doc.node(current).as_element() else {
+            return false;
+        };
+        if element.namespace == Namespace::Html
+            && element.local_name == "template"
+            && element.template_contents.is_some()
+        {
+            return false;
+        }
+        let existing =
+            self.doc
+                .node(current)
+                .last_child
+                .and_then(|last| match &self.doc.node(last).kind {
+                    megi_core::NodeKind::Text(text) => Some(text.len()),
+                    _ => None,
+                });
+        let limit = megi_core::Document::MAX_TEXT_CONTENT_BYTES;
+        let units = count;
+        let fits_new = units.saturating_mul(3) <= limit;
+        match existing {
+            None => fits_new,
+            Some(len) => {
+                let fits_existing = len.saturating_add(units).saturating_mul(3) <= limit;
+                let no_room_first = len.saturating_add(1).saturating_mul(3) > limit;
+                fits_new && (fits_existing || no_room_first)
+            }
+        }
+    }
+
     pub(super) fn process_in_table_text(&mut self, token: Token) -> Option<TokenizerState> {
         match token {
             Token::Character(0x00) => None,
@@ -46,19 +86,29 @@ impl TreeBuilder {
                     .iter()
                     .any(|&c| !matches!(c, '\t' | '\n' | '\x0C' | '\r' | ' '));
 
-                let chars = std::mem::take(&mut self.pending_table_characters);
+                let mut chars = std::mem::take(&mut self.pending_table_characters);
                 self.pending_table_char_bytes = 0;
                 if has_non_whitespace {
                     let prev_fp = self.foster_parenting;
                     self.foster_parenting = true;
-                    for c in chars {
+                    for &c in &chars {
                         self.process_in_body(Token::Character(c as u32));
                     }
                     self.foster_parenting = prev_fp;
+                } else if self.can_batch_table_whitespace(chars.len()) {
+                    let mut text = String::with_capacity(chars.len());
+                    for &c in &chars {
+                        text.push(c);
+                    }
+                    self.insert_text_run(&text);
                 } else {
-                    for c in chars {
+                    for &c in &chars {
                         self.insert_character(c as u32);
                     }
+                }
+                if self.pending_table_characters.is_empty() {
+                    chars.clear();
+                    self.pending_table_characters = chars;
                 }
                 self.mode = self.original_mode;
                 self.process_token(other)

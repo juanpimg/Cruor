@@ -1454,6 +1454,41 @@ Lote byte-idéntico en `crates/css`:
 
 Validación: `megi-css --lib` **258/258**, `fmt` y `diff --check` limpios.
 
+### Ronda 48: parser HTML sin clones/copias por nodo y texto de tabla agrupado
+
+Lote byte-idéntico en `megi-core` y `megi-html`:
+
+- `Document::create_element` aplica `make_ascii_lowercase()` en sitio para
+  elementos HTML, en vez de asignar una `String` nueva por elemento.
+- `Attribute::new_utf8` codifica un valor `&str` directamente a UTF-16; lo usan
+  `build_attributes` y `create_foreign_element`, evitando clonar el `String` del
+  token y descartarlo.
+- `append_text`/`insert_text_before` consumen su `Vec<u16>` al crear un nodo de
+  texto nuevo, sin `to_vec()` adicional; las variantes `*_units` conservan su
+  API.
+- El tokenizador reutiliza el buffer de `last_start_tag` en cada start tag en
+  vez de asignar una `String` nueva.
+- `InTableText` conserva la capacidad de `pending_table_characters` entre runs
+  y agrupa los runs de whitespace ASCII en un único `insert_text_run` cuando
+  comprueba que el nodo de texto resultante y el límite de 16 MiB coinciden
+  con el bucle carácter a carácter; en caso contrario usa el camino original.
+
+| Corpus 100 snapshots (2 rondas A/B pareadas) | Ronda 1 | Ronda 2 |
+|---|---:|---:|
+| md5 distintos | **0/100** | **0/100** |
+| total, delta pareado mediano | **−4,04 ms/página** | −0,91 ms/página |
+| total, delta pareado medio | **−8,98 ms/página** | **−13,17 ms/página** |
+| `decode_parse`, delta mediano / medio | −0,96 / −2,70 ms | −0,21 / +0,07 ms |
+
+| Página (6 rondas alternadas) | md5 / píxeles | Decode antes → ahora | Decode delta pareado mediano (r1 / r2) |
+|---|---|---|---:|
+| IANA local | idénticos | 265,0 → **231,4 ms** (r1) / 250,1 → **230,8 ms** (r2) | **−20,7 / −16,2 ms** |
+| tokio snapshot | idénticos | 6,0 → 4,1 ms / 4,6 → 4,0 ms | −1,9 / −0,1 ms |
+
+En IANA el total baja −17,2 / −11,4 ms de mediana pareada. Validación:
+`megi-core --lib` **95/95**, `megi-html --lib` **65/65**, `fmt` y
+`diff --check` limpios.
+
 ## Límites
 
 - Las cifras live dependen de red/CDN; las de snapshots son deterministas.
