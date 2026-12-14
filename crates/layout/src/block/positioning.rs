@@ -217,7 +217,15 @@ pub(crate) fn apply_relative_offset(
 }
 /// Translates a box and its whole subtree by `(dx, dy)` in absolute coordinates.
 pub(crate) fn translate_box(layout_box: &mut LayoutBox, dx: f32, dy: f32) {
-    let mut stack = vec![layout_box];
+    layout_box.dimensions.content.x += dx;
+    layout_box.dimensions.content.y += dy;
+    if layout_box.children.is_empty() {
+        return;
+    }
+    let mut stack: Vec<&mut LayoutBox> = Vec::with_capacity(layout_box.children.len());
+    for child in layout_box.children.iter_mut().rev() {
+        stack.push(child);
+    }
     while let Some(current) = stack.pop() {
         current.dimensions.content.x += dx;
         current.dimensions.content.y += dy;

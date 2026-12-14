@@ -1239,6 +1239,44 @@ En IANA el parche reduce sobre todo `styles` (332,2 → 301,3 ms; delta pareado
 `render/pipeline/resources.rs`, `js/vm/dom_interfaces.rs`, `js/vm/heap.rs`);
 `crates/core/src/iter.rs` queda en 180 líneas.
 
+### Ronda 42: fusión de fragmentos de texto por identidad de estilo y `Cow` en elipsis
+
+El perfil interno de `format_line` en IANA (11.089 IFC, 17.526 llamadas a
+`format_line`, 45.724 tokens genéricos) repartió el coste de `format` (~102 ms):
+`text` 36,1 ms, `boxend` 13,7 ms, `simple` 8,2 ms, `close` 7,0 ms, `pass1`
+6,7 ms, `atomic` 6,3 ms, `setup` 4,7 ms, `boxstart` 1,9 ms.
+
+Dos causas byte-idénticas en la ruta caliente:
+
+- `push_text_fragment` comparaba `last.style.as_deref() == Some(style)`, una
+  igualdad profunda de `ComputedStyle` (~85 campos) por cada palabra/espacio
+  para decidir si fusionaba el fragmento. Ahora comprueba antes la identidad de
+  asignación (`shares_allocation_with`) y solo cae a la igualdad profunda si
+  las `Arc` son distintas; el resultado de la fusión es exactamente el mismo.
+- `ellipsize_text` devolvía `String` y asignaba `text.to_owned()` en cada token
+  aunque el contenedor no tuviera `text-overflow: ellipsis`. Ahora devuelve
+  `Cow<'a, str>`: los tokens que no necesitan elipsis no asignan, y solo se
+  construye el `String` del nodo de texto nuevo o del texto elidido.
+- `translate_box` traduce primero la raíz y evita asignar la pila para cajas
+  hoja; para cajas con hijos usa una pila con capacidad exacta.
+
+| Corpus 100 snapshots (2 rondas A/B pareadas) | Ronda 1 | Ronda 2 |
+|---|---:|---:|
+| md5 distintos | **0/100** | **0/100** |
+| delta pareado mediano | **−1,16 ms/página** | **−2,19 ms/página** |
+| delta pareado medio | **−6,19 ms/página** | **−7,19 ms/página** |
+| `layout` delta pareado mediano | −0,38 ms | −0,86 ms |
+| `layout` delta pareado medio | −1,46 ms | −3,25 ms |
+
+| Página (6 rondas alternadas) | md5 / píxeles | Total delta pareado mediano (r1 / r2) | Layout delta pareado mediano (r1 / r2) |
+|---|---|---|---:|
+| IANA local | idénticos | **−45,9 / −18,2 ms** | **−30,2 / −6,4 ms** |
+| tokio snapshot | idénticos | +0,4 / −1,6 ms (ruido) | −0,1 / +0,2 ms |
+
+Validación: `megi-layout --lib` 26/26, `fmt` y `diff --check` limpios. El
+objetivo 100× sigue lejos; esta ronda reduce el coste por token de la
+formación de líneas y el layout de IANA.
+
 ## Límites
 
 - Las cifras live dependen de red/CDN; las de snapshots son deterministas.
