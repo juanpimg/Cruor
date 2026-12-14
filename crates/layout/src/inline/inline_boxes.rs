@@ -104,6 +104,30 @@ pub(crate) fn ellipsize_text<'a>(
     )
 }
 
+/// [`ellipsize_text`] taking ownership of the assembled line so the common
+/// non-overflowing path moves the `String` into the text box instead of cloning it.
+fn ellipsize_text_owned(
+    text: String,
+    width: f32,
+    style: &ComputedStyle,
+    container_style: &ComputedStyle,
+    measurer: &dyn TextMeasurer,
+    available_width: f32,
+) -> (String, f32) {
+    let (result, width) = ellipsize_text(
+        &text,
+        width,
+        style,
+        container_style,
+        measurer,
+        available_width,
+    );
+    match result {
+        Cow::Borrowed(_) => (text, width),
+        Cow::Owned(truncated) => (truncated, width),
+    }
+}
+
 /// Fast path for a line made only of text from one text node (no inline boxes,
 /// atomic boxes, vertical alignment or justification).
 ///
@@ -197,8 +221,8 @@ pub(crate) fn try_format_simple_text_line(
     };
     let box_h = ascent + descent;
     let y = ctx.line_y + (max_ascent - ascent).clamp(0.0, (line_height - box_h).max(0.0));
-    let (text, width) = ellipsize_text(
-        &text,
+    let (text, width) = ellipsize_text_owned(
+        text,
         width,
         styles[style_id as usize].as_ref(),
         ctx.container_style,
@@ -206,7 +230,7 @@ pub(crate) fn try_format_simple_text_line(
         (ctx.container_width - align_offset).max(0.0),
     );
     let mut text_box = LayoutBox::with_shared_style(
-        BoxType::TextNode(text.into_owned()),
+        BoxType::TextNode(text),
         Some(styles[style_id as usize].clone()),
     );
     text_box.dimensions.content = Rect::new(ctx.container_x + align_offset, y, width, box_h);

@@ -193,11 +193,28 @@ fn measure_text_with_db(
         return entry.width;
     }
     let families = &cache.families[font_family].1;
-    let family_refs: Vec<&str> = families.iter().map(String::as_str).collect();
     let (weight, style) = FontTextMeasurer::weight_and_italic(font_weight, font_italic);
-    let width = match database.measure_text(&family_refs, weight, style, font_size, text) {
-        Ok(width) if width.is_finite() && width >= 0.0 => width,
-        _ => DefaultTextMeasurer.measure_text(text, font_family, font_size),
+    let width = if families.len() <= 8 {
+        let mut family_refs = [""; 8];
+        for (slot, family) in family_refs.iter_mut().zip(families) {
+            *slot = family.as_str();
+        }
+        match database.measure_text(
+            &family_refs[..families.len()],
+            weight,
+            style,
+            font_size,
+            text,
+        ) {
+            Ok(width) if width.is_finite() && width >= 0.0 => width,
+            _ => DefaultTextMeasurer.measure_text(text, font_family, font_size),
+        }
+    } else {
+        let family_refs: Vec<&str> = families.iter().map(String::as_str).collect();
+        match database.measure_text(&family_refs, weight, style, font_size, text) {
+            Ok(width) if width.is_finite() && width >= 0.0 => width,
+            _ => DefaultTextMeasurer.measure_text(text, font_family, font_size),
+        }
     };
     if cache.advance_bytes + text.len() > MAX_ADVANCE_CACHE_BYTES {
         cache.advances.clear();

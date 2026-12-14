@@ -1875,6 +1875,40 @@ IANA y tokio mantienen md5 y píxeles idénticos. Tests: `megi-core` **95/95**,
 `closed_loop` **8/8** (7.050/7.050 tokenizer, 3.904/3.904 árbol, 2.779
 anotaciones de error, serializador y WPT CSS).
 
+### Ronda 60: CSS/layout — estilos canónicos, hash de sharing y línea de texto
+
+- La caché de estilos computados de la cascada guarda cada conjunto de
+  declaraciones desde la primera aparición (límite 8192, eliminando
+  `style_seen`): los elementos posteriores con la misma clave comparten el mismo
+  `Arc` de `ComputedStyle`, de modo que el interning de layout acierta por
+  identidad de puntero en vez de comparar ~117 campos.
+- `subject_key`/`context_key` del sharing usan un hash por bloques de 8 bytes
+  (UTF-8) y de 4 unidades `u16` (UTF-16), manteniendo la comprobación exacta de
+  atributos y namespaces ante colisiones.
+- `StyleCache` de layout usa el hasher Fx de `text_cache`; la línea simple de
+  texto mueve el `String` ya construido en vez de clonarlo al pasar por
+  `ellipsize_text`; las referencias a familias de fuentes se montan en una pila
+  `[&str; 8]` en el camino de miss de avances; el debug por línea de flex
+  comprueba primero `row && items.len() == 9`.
+
+Dos pasadas A/B pareadas intercaladas contra `render-parsefast2`:
+
+| Medición | Antes | Ahora | Delta pareado |
+|---|---:|---:|---:|
+| Corpus 100: md5 distintos | — | **0/100** | — |
+| Corpus `styles` mediano (2 pasadas) | 10,8 / 9,7 ms | 9,9 / 8,8 ms | **−0,67 / −0,71 ms** (medio −2,29 / −3,09) |
+| Corpus `layout` mediano | 9,2 ms | 8,1 / 9,4 ms | **−0,25 / −0,15 ms** |
+| Corpus total mediano | 116,0 / 123,6 ms | 116,4 / 118,1 ms | **−1,58 / −1,45 ms** (medio −4,16 / −0,08) |
+| IANA `styles` (pasada limpia) | 151,8 ms | **144,1 ms** | **−6,46 ms** |
+| IANA `layout` | 324,4 ms | **320,3 ms** | **−4,32 ms** |
+| IANA total (pasada limpia) | 870,6 ms | **857,3 ms** | **−13,05 / −27,53 ms** |
+| tokio `styles` / total | 9,2 / 75,5 ms | **8,4 / 72,4 ms** | **−0,73 / −3,27 ms** |
+
+La primera pasada de IANA tuvo ruido externo en fases no tocadas (`total`
++4,17 ms con medio +53,6 ms), pero `styles` mejoró −4,87 ms y `layout` −0,59 ms
+en ambas. IANA y tokio mantienen md5 y píxeles idénticos; `megi-css --lib`:
+**258/258**, `megi-layout --lib`: **27/27**.
+
 ## Límites
 
 - Las cifras live dependen de red/CDN; las de snapshots son deterministas.

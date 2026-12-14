@@ -44,11 +44,12 @@ pub(super) fn subject_key(doc: &Document, node: NodeId, state: u8) -> u128 {
     (u128::from(high) << 64) | u128::from(second ^ (first >> 32))
 }
 
+#[inline]
 fn mix(first: &mut u64, second: &mut u64, value: u64) {
-    *first ^= value.wrapping_mul(0x100_0000_01b3);
-    *first = (*first).rotate_left(27).wrapping_mul(0x9e37_79b9_7f4a_7c15);
-    *second ^= value.wrapping_add(0x1656_67b1_9e37_79f9);
-    *second = (*second)
+    *first = (*first ^ value)
+        .rotate_left(27)
+        .wrapping_mul(0x9e37_79b9_7f4a_7c15);
+    *second = (*second ^ value.wrapping_add(0x1656_67b1_9e37_79f9))
         .rotate_left(31)
         .wrapping_mul(0x94d0_49bb_1331_11eb);
 }
@@ -64,28 +65,44 @@ fn attribute_hash_bit(name: &str) -> u64 {
     1u64 << (hash & 63)
 }
 
+/// Hashes `value` in 8-byte chunks (a deterministic Fx-style fingerprint; the
+/// hash is only a bucket selector — exact field equality still gates sharing).
 fn text(first: &mut u64, second: &mut u64, value: &str) {
-    for byte in value.bytes() {
-        mix(first, second, u64::from(byte) + 1);
+    let bytes = value.as_bytes();
+    let (chunks, remainder) = bytes.as_chunks::<8>();
+    for chunk in chunks {
+        mix(first, second, u64::from_le_bytes(*chunk));
+    }
+    if !remainder.is_empty() {
+        let mut tail = [0u8; 8];
+        tail[..remainder.len()].copy_from_slice(remainder);
+        mix(
+            first,
+            second,
+            u64::from_le_bytes(tail) ^ ((remainder.len() as u64) << 56),
+        );
     }
     mix(first, second, 0xff);
 }
 
-/// Streaming equivalent of [`text`] over the lossy UTF-8 decoding of UTF-16 units.
+/// Hashes raw UTF-16 attribute units in four-unit chunks. Attribute equality is
+/// verified exactly by `can_share`, so collisions only cost an extra comparison.
 fn text_units(first: &mut u64, second: &mut u64, units: &[u16]) {
-    if units.iter().all(|&unit| unit < 0x80) {
-        for &unit in units {
-            mix(first, second, u64::from(unit as u8) + 1);
-        }
-        mix(first, second, 0xff);
-        return;
+    let mut chunks = units.chunks_exact(4);
+    for chunk in &mut chunks {
+        let packed = u64::from(chunk[0])
+            | (u64::from(chunk[1]) << 16)
+            | (u64::from(chunk[2]) << 32)
+            | (u64::from(chunk[3]) << 48);
+        mix(first, second, packed);
     }
-    for decoded in char::decode_utf16(units.iter().copied()) {
-        let ch = decoded.unwrap_or(char::REPLACEMENT_CHARACTER);
-        let mut buffer = [0u8; 4];
-        for byte in ch.encode_utf8(&mut buffer).bytes() {
-            mix(first, second, u64::from(byte) + 1);
+    let remainder = chunks.remainder();
+    if !remainder.is_empty() {
+        let mut packed = 0u64;
+        for (index, &unit) in remainder.iter().enumerate() {
+            packed |= u64::from(unit) << (index * 16);
         }
+        mix(first, second, packed ^ ((remainder.len() as u64) << 56));
     }
     mix(first, second, 0xff);
 }

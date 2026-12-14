@@ -17,8 +17,8 @@ struct AnonymousStyle {
 
 #[derive(Default)]
 pub(super) struct StyleCache {
-    buckets: HashMap<u64, Vec<Arc<ComputedStyle>>>,
-    anonymous: HashMap<u64, Vec<AnonymousStyle>>,
+    buckets: HashMap<u64, Vec<Arc<ComputedStyle>>, crate::text_cache::FxBuildHasher>,
+    anonymous: HashMap<u64, Vec<AnonymousStyle>, crate::text_cache::FxBuildHasher>,
 }
 
 impl StyleCache {

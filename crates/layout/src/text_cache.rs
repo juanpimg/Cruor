@@ -11,7 +11,7 @@ use std::hash::{BuildHasherDefault, Hasher};
 /// Rotate-xor-multiply hasher (FxHash, as used by rustc): each word is
 /// folded in with `hash = (hash.rotate_left(5) ^ word) * K`.
 #[derive(Default)]
-pub(super) struct FxHasher {
+pub(crate) struct FxHasher {
     hash: u64,
 }
 
@@ -63,4 +63,4 @@ impl Hasher for FxHasher {
 }
 
 /// `BuildHasher` for the measurer cache tables.
-pub(super) type FxBuildHasher = BuildHasherDefault<FxHasher>;
+pub(crate) type FxBuildHasher = BuildHasherDefault<FxHasher>;

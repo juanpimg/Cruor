@@ -8,7 +8,6 @@ pub(crate) struct StyleResolutionScratch {
     pub(crate) styles: HashMap<NodeId, crate::properties::ComputedStyle>,
     pub(crate) pseudo_styles: PseudoStyles,
     pub(crate) style_cache: HashMap<u128, crate::properties::ComputedStyle, FastBuildHasher>,
-    pub(crate) style_seen: HashMap<u128, u8, FastBuildHasher>,
     pub(crate) style_keys: HashMap<NodeId, u128, FastBuildHasher>,
     /// Selector-read ancestor features for the sharing context projection.
     pub(crate) projection: Option<crate::cascade::sharing::ContextProjection>,
@@ -39,7 +38,6 @@ impl StyleResolutionScratch {
             styles: HashMap::new(),
             pseudo_styles: HashMap::new(),
             style_cache: HashMap::with_hasher(FastBuildHasher),
-            style_seen: HashMap::with_hasher(FastBuildHasher),
             style_keys: HashMap::with_hasher(FastBuildHasher),
             projection: None,
             context_keys: HashMap::with_hasher(FastBuildHasher),
@@ -271,15 +269,12 @@ pub(crate) fn resolve_single_element(
                         root_style,
                     ));
                 }
-                if cacheable {
-                    // Only repeated declaration sets are cached; unique elements pay a
-                    // cheap hash/counter instead of a full ComputedStyle clone, and the
-                    // miss path never clones (the computed value moves into `styles`).
-                    let seen = scratch.style_seen.entry(cache_key).or_insert(0);
-                    *seen = seen.saturating_add(1);
-                    if *seen >= 2 && scratch.style_cache.len() < 1024 {
-                        scratch.style_cache.insert(cache_key, computed.clone());
-                    }
+                if cacheable && scratch.style_cache.len() < 8192 {
+                    // Cache every computed declaration set (the handle clone is one
+                    // `Arc` increment, not a deep style copy). Later elements with
+                    // the same key inherit the exact same `Arc` payload, letting
+                    // layout's style interning hit its pointer-identity shortcut.
+                    scratch.style_cache.insert(cache_key, computed.clone());
                 }
                 scratch.styles.insert(node_id, computed);
                 if cacheable {
