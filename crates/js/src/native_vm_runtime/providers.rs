@@ -188,7 +188,12 @@ impl JsRuntime {
         self.media_decode = Some(p);
     }
 
-    pub fn set_xr_device_adapter(&mut self, _adapter: Arc<dyn XrDeviceAdapter>) {}
+    pub fn set_xr_device_adapter(&mut self, adapter: Arc<dyn XrDeviceAdapter>) {
+        self.host_lock()
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .xr_adapter = Some(adapter);
+    }
 
     pub fn set_permission_grants(&mut self, grants: Vec<PermissionGrant>) {
         self.host_lock()

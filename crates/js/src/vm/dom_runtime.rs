@@ -324,6 +324,9 @@ impl DomRuntime {
         {
             self.vm.run_microtasks();
         }
+        if super::dom_xr::drain_xr_frames(&mut self.vm, &self.doc, &self.host_state) > 0 {
+            self.vm.run_microtasks();
+        }
         // Playing media clocks advance to the virtual now here.
         if super::dom_media_api::advance_and_queue(&mut self.vm, &self.doc, &self.host_state) > 0 {
             self.vm.run_microtasks();
@@ -342,6 +345,7 @@ impl DomRuntime {
                 &self.doc,
                 &self.host_state,
             );
+            let _ = super::dom_xr::drain_xr_frames(&mut self.vm, &self.doc, &self.host_state);
             let observed =
                 super::dom_observers::poll_and_queue(&mut self.vm, &self.doc, &self.host_state);
             let reacted =

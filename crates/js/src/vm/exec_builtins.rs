@@ -1379,6 +1379,14 @@ impl Vm {
                     }
                     return Value::Undefined;
                 }
+                if (1141..=1146).contains(&id) {
+                    let owned = args.to_vec();
+                    return super::dom_xr::handle_xr_api(id, this_val, &owned, self);
+                }
+                if (1147..=1157).contains(&id) {
+                    let owned = args.to_vec();
+                    return super::dom_webrtc::handle_rtc_api(id, this_val, &owned, self);
+                }
                 if (1130..=1140).contains(&id) {
                     let owned = args.to_vec();
                     return super::wasm_api::handle_wasm_api(id, this_val, &owned, self);
