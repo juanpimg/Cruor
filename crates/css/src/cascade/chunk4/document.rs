@@ -223,18 +223,6 @@ pub(crate) fn resolve_single_element(
             );
             let max_width_from_ua = cascaded_from_ua(&best, "max-width");
 
-            let parent_style = parent_id.and_then(|p| {
-                scratch
-                    .styles
-                    .get(&p)
-                    .or_else(|| shared_styles.and_then(|s| s.get(&p)))
-            });
-            let root_style = root_element.and_then(|element| {
-                scratch
-                    .styles
-                    .get(&element)
-                    .or_else(|| shared_styles.and_then(|s| s.get(&element)))
-            });
             let parent_key = if use_style_cache {
                 parent_key_option.unwrap_or(0x9e37_79b9_7f4a_7c15)
             } else {
@@ -251,6 +239,18 @@ pub(crate) fn resolve_single_element(
                 scratch.styles.insert(node_id, cached.clone());
                 scratch.style_keys.insert(node_id, cache_key);
             } else {
+                let parent_style = parent_id.and_then(|p| {
+                    scratch
+                        .styles
+                        .get(&p)
+                        .or_else(|| shared_styles.and_then(|s| s.get(&p)))
+                });
+                let root_style = root_element.and_then(|element| {
+                    scratch
+                        .styles
+                        .get(&element)
+                        .or_else(|| shared_styles.and_then(|s| s.get(&element)))
+                });
                 let cascaded = owned_declarations(best);
                 let compute_started = trace.then(std::time::Instant::now);
                 let mut computed =

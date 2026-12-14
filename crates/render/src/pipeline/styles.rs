@@ -249,36 +249,40 @@ pub(crate) fn finalize_resolved_styles(
     transition_from: Option<&HashMap<NodeId, ComputedStyle>>,
 ) {
     // `#1546`: resolve the `::backdrop` color for modal dialogs after the main cascade, since
-    // the generic collector does not know about the HTML top layer.
-    let root = doc.root();
-    let backdrop_updates: Vec<(NodeId, Option<megi_css::Color>)> = styles
-        .keys()
-        .filter_map(|node_id| {
-            let element = doc.node(*node_id).as_element()?;
-            if element.namespace != megi_core::Namespace::Html
-                || !element.local_name.eq_ignore_ascii_case("dialog")
-                || element.get_attribute("open").is_none()
-                || element.get_attribute("data-megi-modal").is_none()
-            {
-                return None;
-            }
-            let parent_style = doc.node(*node_id).parent.and_then(|p| styles.get(&p));
-            let root_style = styles.get(&root);
-            Some((
-                *node_id,
-                megi_css::resolve_backdrop_color(
-                    doc,
+    // the generic collector does not know about the HTML top layer. Without any
+    // `::backdrop` rule every resolved value is `None`; skip the key scan over the
+    // whole style map.
+    if !collection.backdrop_rules.is_empty() {
+        let root = doc.root();
+        let backdrop_updates: Vec<(NodeId, Option<megi_css::Color>)> = styles
+            .keys()
+            .filter_map(|node_id| {
+                let element = doc.node(*node_id).as_element()?;
+                if element.namespace != megi_core::Namespace::Html
+                    || !element.local_name.eq_ignore_ascii_case("dialog")
+                    || element.get_attribute("open").is_none()
+                    || element.get_attribute("data-megi-modal").is_none()
+                {
+                    return None;
+                }
+                let parent_style = doc.node(*node_id).parent.and_then(|p| styles.get(&p));
+                let root_style = styles.get(&root);
+                Some((
                     *node_id,
-                    collection,
-                    parent_style,
-                    root_style,
-                ),
-            ))
-        })
-        .collect();
-    for (node_id, color) in backdrop_updates {
-        if let Some(computed) = styles.get_mut(&node_id) {
-            computed.set_backdrop_color(color);
+                    megi_css::resolve_backdrop_color(
+                        doc,
+                        *node_id,
+                        collection,
+                        parent_style,
+                        root_style,
+                    ),
+                ))
+            })
+            .collect();
+        for (node_id, color) in backdrop_updates {
+            if let Some(computed) = styles.get_mut(&node_id) {
+                computed.set_backdrop_color(color);
+            }
         }
     }
     if let Some(from_styles) = transition_from {

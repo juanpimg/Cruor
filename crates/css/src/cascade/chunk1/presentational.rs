@@ -27,7 +27,7 @@ pub(crate) fn presentational_declarations(doc: &Document, node_id: NodeId) -> Ve
     if element.namespace != megi_core::Namespace::Html {
         return Vec::new();
     }
-    let mut declarations = Vec::with_capacity(2);
+    let mut declarations = Vec::new();
     let colourable = matches!(
         element.local_name.as_str(),
         "body" | "table" | "thead" | "tbody" | "tfoot" | "tr" | "td" | "th"

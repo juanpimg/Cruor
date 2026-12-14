@@ -18,7 +18,10 @@ pub fn apply_animations_to_styles(
     collection: &StyleCollection,
     time_ms: f32,
 ) {
-    if collection.keyframes.is_empty() || !time_ms.is_finite() {
+    if collection.keyframes.is_empty()
+        || !time_ms.is_finite()
+        || !styles.values().any(|style| !style.animations.is_empty())
+    {
         return;
     }
     let mut animated: Vec<(NodeId, crate::properties::ComputedStyle)> = Vec::new();

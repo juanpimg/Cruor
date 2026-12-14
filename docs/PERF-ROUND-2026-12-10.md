@@ -1750,6 +1750,45 @@ Además de HN y example.com, se midieron cinco instantáneas versionadas a
 navegadores; `zig_learn` marca una brecha pendiente. Siguen siendo snapshots
 bajo `file://` sin CSS externo, no la paridad live de 100 sitios.
 
+### Ronda 56: cascada CSS — evitar allocaciones y recorridos por elemento
+
+- `presentational_declarations` creaba `Vec::with_capacity(2)` en cada elemento
+  HTML (27.978 allocaciones en IANA) aunque no hubiera pistas; ahora empieza
+  vacío y solo reserva al extender.
+- `StyleCollection` registra `has_revert`; `apply_revert_for` retorna sin
+  asignar `Vec` ni comparar todas las declaraciones ganadoras cuando ninguna
+  regla usa `revert` (con el chequeo de índice obsoleto como `revert-layer`).
+- `apply_animations_to_styles` comprueba si algún estilo tiene animaciones antes
+  de recorrer `doc.descendants` (54k nodos/allocación de Vec en IANA).
+- `finalize_resolved_styles` omite el escaneo de `styles.keys()` para
+  `::backdrop` cuando la colección no tiene reglas de backdrop.
+- `resolve_single_element` mueve las búsquedas de `parent_style`/`root_style`
+  al camino de miss de la caché de estilos (26k elementos compartidos ya no
+  hacen dos lookups al mapa).
+
+| Medición (A/B pareado) | Antes | Ahora | Delta pareado |
+|---|---:|---:|---:|
+| Corpus 100: md5 distintos | — | **0/100** | — |
+| Corpus `styles` mediano / medio | 10,9 ms | 9,3 ms | **−0,16 / −0,70 ms** |
+| Corpus total mediano / medio | 121,1 ms | 129,4 ms | **−0,89 / −2,53 ms** |
+| IANA `styles` | 152,2 ms | **147,2 ms** | **−4,97 ms** |
+| tokio `styles` / total | 12,4 / 87,4 ms | **9,9 / 78,9 ms** | **−1,50 / −5,71 ms** |
+
+IANA y tokio mantienen md5 y píxeles idénticos. El total de IANA en esa ronda
+tuvo ruido en `decode_parse` (+13,5 ms, fase no tocada); `styles` mejoró de
+forma consistente. `megi-css --lib`: **258/258**.
+
+### Paridad con CSS externo real (IANA servida por HTTP local)
+
+Se sirvió `iana.html` + `iana.css` reales mediante un servidor HTTP local
+mapeando `/static/css/iana_website…css` y se capturaron Chrome, Firefox y Megi
+a 1024×768 (3 s virtual time; Megi release `--no-scripting`). Resultados:
+Megi-Chrome **MAE 6,160** (11,98 % píxeles cambiados), Megi-Firefox
+**7,070** (13,27 %), Chrome-Firefox **4,210** (4,11 %). Es la primera medición
+con la hoja de estilos externa aplicada en ambos motores; los iconos/fuentes
+del snapshot no están disponibles en local y siguen explicando parte de la
+diferencia. Documentado en `docs/VISUAL-PARITY.md`.
+
 ## Límites
 
 - Las cifras live dependen de red/CDN; las de snapshots son deterministas.

@@ -400,6 +400,12 @@ pub(crate) fn apply_revert_for<'a>(
     candidates: &[Candidate],
     best: &mut HashMap<&'a str, MatchedDeclaration<'a>, FastBuildHasher>,
 ) {
+    // `revert` is rare: without any such declaration skip the per-element Vec
+    // allocation and string comparison over every winning declaration. A
+    // directly-mutated public `rules` vector keeps the always-correct scan.
+    if !collection.has_revert && collection.index.indexed_rules == collection.rules.len() {
+        return;
+    }
     let losers: Vec<&'a str> = best
         .iter()
         .filter(|(_, matched)| is_revert(matched.declaration))

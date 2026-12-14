@@ -10,6 +10,9 @@ impl StyleCollection {
             if is_revert_layer(decl) {
                 self.has_revert_layer = true;
             }
+            if crate::cascade::chunk3::is_revert(decl) {
+                self.has_revert = true;
+            }
             if decl.name == "animation" || decl.name.starts_with("animation-") {
                 self.has_animations = true;
             } else if decl.name == "transition" || decl.name.starts_with("transition-") {

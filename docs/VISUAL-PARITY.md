@@ -424,3 +424,24 @@ conocida (MAE ~8,0 frente a 4,27 entre los dos navegadores). Las instantáneas
 conservan rutas absolutas de subrecursos que fallan bajo `file://`, así que
 esta medición sigue siendo de páginas autocontenidas/sin CSS externo, no de
 paridad live de los 100 sitios (#2447).
+
+
+### IANA con CSS externo real servido en local (2026-12-14)
+
+Para cubrir una página con hoja de estilos externa aplicada de verdad, se
+sirvió `iana.html` y `iana.css` por HTTP local (mapeando la ruta
+`/static/css/iana_website*.css`) y se capturaron Chrome `--headless=new` y
+Firefox `--headless` a 1024×768 con 3 s de tiempo virtual; Megi con el binario
+release y `--no-scripting`:
+
+| Comparación | MAE RGB | Píxeles cambiados (>16) |
+|---|---:|---:|
+| Megi vs Chrome | **6,160** | 11,98 % |
+| Megi vs Firefox | **7,070** | 13,27 % |
+| Chrome vs Firefox | 4,210 | 4,11 % |
+
+Los iconos SVG y las fuentes web referenciados por la página no existen en
+el servidor local (404), así que ambos navegadores muestran marcadores ausentes;
+aun así la cascada, tabla, colores y tipografía de respaldo se ejercitan con el
+CSS real de 121 KB. Sigue siendo una validación local, no paridad live de los
+100 sitios.

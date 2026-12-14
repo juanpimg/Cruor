@@ -156,6 +156,9 @@ pub struct StyleCollection {
     /// Whether any compiled declaration uses the `revert-layer` value. When false (the
     /// common case) the per-element revert-layer scan is skipped entirely.
     pub(crate) has_revert_layer: bool,
+    /// Whether any compiled declaration uses the `revert` keyword. When false the
+    /// per-element revert scan is skipped entirely.
+    pub(crate) has_revert: bool,
     /// Whether any compiled selector targets a pseudo-element (`::before`/`::after`).
     pub(crate) has_pseudo_rules: bool,
     /// Whether any compiled rule declares an `animation*` property.
