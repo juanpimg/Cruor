@@ -25,10 +25,10 @@ pub(crate) fn parse_args(args: impl Iterator<Item = String>) -> Result<Args, Cli
     let mut max_script_bytes: Option<usize> = None;
     let mut parallel_threads: Option<usize> = None;
     let mut color_scheme = "light".to_string();
-    // Parallel stages are byte-identical to the sequential ones (see
-    // ExecutionProfile::Performance), so the CLI defaults to them;
-    // `--profile deterministic` restores single-threaded execution.
-    let mut execution_profile = ExecutionProfile::Performance;
+    // Sequential execution is the default: on 2-vCPU hosts the parallel
+    // cascade/paint profile measured slower than deterministic (paired A/B),
+    // while producing byte-identical output. `--profile performance` opts in.
+    let mut execution_profile = ExecutionProfile::Deterministic;
     let mut profile_explicit = false;
     let mut args = args;
     while let Some(argument) = args.next() {

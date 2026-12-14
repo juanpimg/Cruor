@@ -47,7 +47,7 @@ options:
   --json         print machine-readable metadata to stdout
   --script-budget small|real  JS budget profile (default: real; hard anti-DoS caps apply)
   --max-script-bytes N        Skip any script larger than N bytes (default: 16 MiB)
-  --profile deterministic|performance  execution profile (default: performance)
+  --profile deterministic|performance  execution profile (default: deterministic)
   -h, --help     print this help";
 
 #[derive(Debug)]
@@ -235,10 +235,9 @@ fn normalize_input(input: &str) -> Result<String, CliError> {
 }
 
 fn resolve_scripting_limits(args: &Args) -> ScriptingLimits {
-    // The default profile is Performance for its parallel stages, but
-    // the extended media budgets stay tied to an explicit
-    // `--profile performance` request so default CLI renders keep the
-    // exact real-site budgets they had under the deterministic default.
+    // The CLI defaults to deterministic execution; extended media budgets
+    // stay tied to an explicit `--profile performance` request so default
+    // CLI renders keep the exact real-site budgets.
     let limits = match (
         args.script_budget,
         args.execution_profile,
@@ -303,9 +302,9 @@ mod script_budget_cli_tests {
     }
 
     #[test]
-    fn profile_flag_defaults_to_performance_and_parses_both() {
+    fn profile_flag_defaults_to_deterministic_and_parses_both() {
         let base = parse_args(args(&["data:text/html,x", "/tmp/x.png"])).expect("default");
-        assert_eq!(base.execution_profile, ExecutionProfile::Performance);
+        assert_eq!(base.execution_profile, ExecutionProfile::Deterministic);
         assert!(!base.profile_explicit);
         let det = parse_args(args(&[
             "data:text/html,x",
@@ -324,6 +323,7 @@ mod script_budget_cli_tests {
         ]))
         .expect("performance");
         assert_eq!(perf.execution_profile, ExecutionProfile::Performance);
+        assert!(perf.profile_explicit);
         let err = parse_args(args(&[
             "data:text/html,x",
             "/tmp/x.png",
@@ -350,7 +350,7 @@ mod script_budget_cli_tests {
     #[test]
     fn default_profile_keeps_real_site_scripting_limits() {
         let base = parse_args(args(&["data:text/html,x", "/tmp/x.png"])).expect("default");
-        assert_eq!(base.execution_profile, ExecutionProfile::Performance);
+        assert_eq!(base.execution_profile, ExecutionProfile::Deterministic);
         assert_eq!(
             resolve_scripting_limits(&base),
             ScriptingLimits::for_real_sites().clamped()

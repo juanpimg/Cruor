@@ -1551,6 +1551,48 @@ en la construcción de items de texto, con 0/100 md5 y píxeles idénticos.
 Validación: `megi-display --lib` **11/11**, `megi-paint --lib` **23/23**,
 `fmt` y `diff --check` limpios.
 
+### Ronda 51: perfil determinista por defecto (el paralelo era más lento en 2 vCPU)
+
+Medición pareada en esta máquina de 2 vCPU con el mismo binario:
+
+| IANA local (perfil) | Determinista | Performance |
+|---|---:|---:|
+| `styles` (mediana de 4) | **166,3 ms** | 286,3 ms |
+| `paint` (mediana de 4) | **96,2 ms** | 134,2 ms |
+| total (mediana de 4) | **1.037,4 ms** | 1.282,6 ms |
+
+En 30 snapshots el total mediano también favorecía al determinista
+(**81,9 vs 102,1 ms**; delta pareado mediano −16,0 ms, medio −23,4 ms).
+La salida es byte-idéntica entre perfiles: **0/100 md5 distintos** en el corpus
+y md5/píxeles idénticos en IANA y tokio. Se restaura `ExecutionProfile::Deterministic`
+como default del CLI y `--profile performance` queda como opt-in explícito; los
+límites de scripting siguen ligados a un `--profile performance` explícito.
+
+| Corpus 100 snapshots (2 rondas A/B pareadas, default CLI) | Ronda 1 | Ronda 2 |
+|---|---:|---:|
+| md5 distintos | **0/100** | **0/100** |
+| total, delta pareado mediano | **−14,68 ms/página** | **−17,70 ms/página** |
+| total, delta pareado medio | **−19,01 ms/página** | **−22,65 ms/página** |
+| `styles` delta mediano | −2,51 ms | −3,02 ms |
+| `layout` delta mediano | −2,95 ms | −3,34 ms |
+| `paint` delta mediano | −3,30 ms | −3,52 ms |
+| `raster` delta mediano | −4,77 ms | −4,73 ms |
+
+| Página (6 rondas alternadas) | md5 / píxeles | Total antes → ahora | Delta pareado mediano (r1 / r2) |
+|---|---|---|---:|
+| IANA local | idénticos | 1.152,2 → **1.011,7 ms** / 1.150,8 → **1.012,6 ms** | **−136,4 / −144,0 ms** |
+| tokio snapshot | idénticos | 85,8 → **77,0 ms** / 83,4 → **74,0 ms** | **−10,0 / −9,8 ms** |
+
+Validación de fidelidad frente a Chromium: `hn_visual_parity_tests` pasa con
+**MAE 10,683** frente al límite de 18,0 usando la captura real
+`hn_chrome_reference.png`. Tests del binario `render`: **11/11**.
+
+**Descartado (Ronda 51b)**: pase rápido global de bloques de paint con
+`block_paint/clips/hidden` y recorrido mínimo de hit regions. Medido A/B dos
+veces: `paint` +0,02/+0,01 ms en corpus y +3,2/+3,4 ms en IANA, total +1,0/−0,3 ms
+en corpus; se revirtió sin commitear. El pase de bloques original ya usa el
+paralelismo y el recorrido secuencial mínimo no compensa.
+
 ## Límites
 
 - Las cifras live dependen de red/CDN; las de snapshots son deterministas.
