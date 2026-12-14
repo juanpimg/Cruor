@@ -68,7 +68,7 @@ pub(super) fn revalidate(
     entry_context: u128,
     same_position: bool,
     same_ancestor_positions: bool,
-    context_matches: &mut std::collections::HashSet<(u32, u32, NodeId)>,
+    context_matches: &mut std::collections::HashSet<(u32, u32, NodeId), FastBuildHasher>,
 ) -> bool {
     let _match_scope = crate::selector::match_scope();
     if !same_parent {

@@ -1489,6 +1489,38 @@ En IANA el total baja −17,2 / −11,4 ms de mediana pareada. Validación:
 `megi-core --lib` **95/95**, `megi-html --lib` **65/65**, `fmt` y
 `diff --check` limpios.
 
+### Ronda 49: sharing sin candidatos innecesarios, buckets podados y FastHash en CSS
+
+Lote byte-idéntico en `crates/css`:
+
+- `SharingEntry` ya no guarda `candidates_hash`: en `can_share` con listas sin
+  selectores de contexto se devuelve antes; en el resto, `lookup` compara
+  exactamente `source.candidates.as_ref() == candidates` y, si coinciden, mueve
+  la lista y el contexto ya probados sin asignar ni copiar. Las entradas sin
+  contexto guardan `Box::default()` y `context: None`.
+- `insert_entry` poda del mapa `buckets` las claves cuyo `Vec<NodeId>` queda
+  vacío al reemplazar o expulsar entradas (los `<a>` con subject único ya no
+  dejan ~1.700 buckets vacíos acumulados).
+- `context_matches` usa `FastBuildHasher`; los cuatro mapas de `Buckets`
+  (`by_id/by_class/by_tag/by_attribute`) también, manteniendo igualdad exacta.
+- Fast path ASCII (`unit < 0x80`) en los hashes UTF-16 de `subject_key`/
+  `ancestor_key` y del Bloom de ancestros, con la misma secuencia de bytes que
+  el decodificado lossy general.
+
+| Corpus 100 snapshots (2 rondas A/B pareadas) | Ronda 1 | Ronda 2 |
+|---|---:|---:|
+| md5 distintos | **0/100** | **0/100** |
+| total, delta pareado mediano | +0,04 ms | +0,34 ms (neutro) |
+| `styles`, delta mediano / medio | **−0,67 / −1,26 ms** | **−0,47 / −0,70 ms** |
+
+| Página (6 rondas alternadas) | md5 / píxeles | Styles antes → ahora | Styles delta pareado mediano (r1 / r2) |
+|---|---|---|---:|
+| IANA local | idénticos | 279,7 → **250,3 ms** (r1) / 261,8 → **252,8 ms** (r2) | **−20,8 / −10,6 ms** |
+| tokio snapshot | idénticos | 11,9 → 12,1 ms / 12,5 → 12,0 ms | −0,4 / −0,2 ms |
+
+En IANA el total baja −38,8 / −9,3 ms de mediana pareada. Validación:
+`megi-css --lib` **258/258**, `fmt` y `diff --check` limpios.
+
 ## Límites
 
 - Las cifras live dependen de red/CDN; las de snapshots son deterministas.

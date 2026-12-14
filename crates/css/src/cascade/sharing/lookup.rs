@@ -85,7 +85,7 @@ pub(super) fn can_share(
     entry: &mut SharingEntry,
     lookup: &mut Lookup<'_>,
     candidates: &[Candidate],
-    context_matches: &mut std::collections::HashSet<(u32, u32, NodeId)>,
+    context_matches: &mut std::collections::HashSet<(u32, u32, NodeId), FastBuildHasher>,
 ) -> bool {
     let trace = crate::cascade::profile::enabled();
     if trace {
