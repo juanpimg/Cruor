@@ -1,4 +1,4 @@
-//! Hacker News visual-parity regression (WP-USER-ui-gate / auto-round-55-hn-mae).
+//! Hacker News visual-parity regressions (WP-USER-ui-gate / auto-round-55-hn-mae).
 //!
 //! The window-UI gate measures the mean absolute channel difference (MAE) between a
 //! Megi screenshot and a real Chromium reference of the same saved HN snapshot. The
@@ -8,6 +8,11 @@
 //! not honour the legacy presentational hints, so the whole story list was larger
 //! and shifted. This test reproduces the gate measurement end-to-end (HTML → layout →
 //! raster → PNG) at the same 1000x700 viewport and asserts the approved limit.
+//!
+//! A second golden is a real headless Firefox 1000x700 capture of the same fixture.
+//! Chromium and Firefox disagree with each other on this page by MAE ~20.3 (font
+//! rasterization/metrics), so the Firefox gate uses 22.0: Megi must stay at least as
+//! close to Firefox as the two reference engines are to each other.
 //!
 //! WHATWG HTML §15.2 (presentational hints) and §15.3.8 (table rendering).
 
@@ -67,5 +72,24 @@ fn hn_snapshot_visual_parity_is_within_the_gate_limit() {
         value <= 18.0,
         "HN MAE {value:.3} exceeds the gate limit 18.0; \
          the legacy table typography/presentational hints regressed"
+    );
+}
+
+#[test]
+fn hn_snapshot_firefox_visual_parity_is_within_the_cross_browser_gate() {
+    // Real headless Firefox 1000x700 capture of the fixture (session-validated
+    // alongside the Chromium reference above). Cross-browser Chromium vs Firefox on
+    // this snapshot measures MAE ~20.3, so this gate allows a small margin over it.
+    let reference = decode_png(
+        include_bytes!("golden/hn_firefox_reference.png"),
+        &PngLimits::default(),
+    )
+    .expect("decode Firefox reference");
+    let screenshot = render_hn_snapshot();
+    let value = mae(&screenshot, &reference);
+    println!("HN Firefox MAE {value:.3} (gate 22.0)");
+    assert!(
+        value <= 22.0,
+        "HN Firefox MAE {value:.3} exceeds the cross-browser gate limit 22.0"
     );
 }

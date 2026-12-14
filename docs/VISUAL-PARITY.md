@@ -361,3 +361,42 @@ uno en `/tmp/live-parity/<id>-side.png`.
   reportar hallazgos, sin necesidad de `cargo build`.
 - Ejecutar los gates Python puros: `tools/check_arch.py`,
   `tools/check_docs_links.py`, `tools/audit_coverage.py --check --strict`.
+
+
+## Referencia cruzada Chrome + Firefox (2026-12-14)
+
+Se capturaron referencias reales en la misma máquina para las dos páginas
+versionadas autocontenidas, con el viewport indicado y sin scrollbar:
+
+```bash
+# Chrome (flags de la metodología de arriba)
+google-chrome --headless=new --no-sandbox --disable-gpu --hide-scrollbars \
+  --force-device-scale-factor=1 --window-size=1000,700 \
+  --virtual-time-budget=3000 --screenshot=hn_chrome.png \
+  file:///home/jp/Megi/tests/fixtures/real-sites/hn.html
+# Firefox
+firefox --headless --no-remote --profile /tmp/ffprofile \
+  --window-size=1000,700 --screenshot hn_firefox.png \
+  file:///home/jp/Megi/tests/fixtures/real-sites/hn.html
+```
+
+Comparación con el render determinista de Megi (`render` release,
+`--no-network --no-scripting`), MAE RGB / % de píxeles con
+`max(|ΔR|,|ΔG|,|ΔB|) > 16`:
+
+| Página | Megi vs Chrome | Megi vs Firefox | Chrome vs Firefox |
+|---|---:|---:|---:|
+| HN 1000×700 | **10,683** (golden; 17,06 %) / **10,317** (Chrome fresco; 14,96 %) | **19,671** (20,82 %) | 20,310 (18,29 %) |
+| example.com 1024×768 | **1,401** (1,18 %) | **1,476** (1,22 %) | 0,856 (0,74 %) |
+
+La captura de Firefox de HN queda versionada como
+`crates/render/tests/golden/hn_firefox_reference.png` y el test
+`hn_snapshot_firefox_visual_parity_is_within_the_cross_browser_gate` exige
+MAE ≤ 22,0 (Chrome y Firefox difieren entre sí ~20,3 en esa página por
+rasterización/métricas de fuente; Megi queda ligeramente más cerca de Firefox
+que Chrome). El golden de Chrome mantiene el límite 18,0 y el valor 10,683.
+Chrome fresco vs golden de Chrome difiere MAE 2,348 (versión de fuente/AA), por
+lo que las cifras exactas dependen de la versión del navegador de referencia.
+
+Esta validación cubre dos páginas autocontenidas; no sustituye la paridad live
+de 100 sitios, que sigue siendo una asignación pendiente (#2447).

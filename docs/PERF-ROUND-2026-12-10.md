@@ -1677,6 +1677,19 @@ mediana de 21 ejecuciones sobre IANA en release) sirvió para medir cada lote.
 Validación: `megi-core --lib` **95/95**, `megi-html --lib` **65/65**; fmt y
 diff-check limpios.
 
+### Validación de fidelidad Chrome/Firefox (2026-12-14)
+
+Referencias reales capturadas en local (ver `docs/VISUAL-PARITY.md`): en HN
+1000×700 Megi queda en MAE **10,683** contra el golden Chromium (límite 18,0),
+**10,317** contra Chromium fresco y **19,671** contra Firefox real; Chromium
+fresco contra Firefox difiere **20,310** en la misma página. Se versiona
+`hn_firefox_reference.png` y se añade
+`hn_snapshot_firefox_visual_parity_is_within_the_cross_browser_gate`
+(MAE ≤ 22,0), además del gate Chromium existente. En `example.com` 1024×768:
+Megi vs Chrome 1,401, Megi vs Firefox 1,476, Chrome vs Firefox 0,856. Los dos
+tests `hn_visual_parity_tests` pasan (2/2). La cobertura sigue limitada a
+páginas autocontenidas, no a los 100 sitios live.
+
 ## Límites
 
 - Las cifras live dependen de red/CDN; las de snapshots son deterministas.
