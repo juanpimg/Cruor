@@ -148,10 +148,18 @@ impl DisplayList {
     /// nodes deduplicate, so the merged tables match a sequential paint.
     pub fn merge(&mut self, other: DisplayList) {
         let DisplayList {
-            items,
+            mut items,
             spatial_nodes,
             clip_nodes,
         } = other;
+        if spatial_nodes.is_empty() && clip_nodes.is_empty() {
+            let remaining = MAX_DISPLAY_LIST_ITEMS.saturating_sub(self.items.len());
+            if items.len() > remaining {
+                items.truncate(remaining);
+            }
+            self.items.append(&mut items);
+            return;
+        }
         let spatial_remap: Vec<SpatialId> = spatial_nodes
             .into_iter()
             .map(|node| self.intern_spatial_unbounded(node))

@@ -207,6 +207,13 @@ pub(super) fn paint_text_run(
     // CSS Transforms 1: a pure 90/270 rotation on a text run is rendered with
     // rotated glyphs (reusing the RotatedText path) so the text follows the
     // transform instead of staying upright inside the rotated AABB (#1931-adjacent).
+    let display_text: String = if char_count <= megi_display::MAX_TEXT_RUN_CHARS {
+        text.to_owned()
+    } else {
+        text.chars()
+            .take(megi_display::MAX_TEXT_RUN_CHARS)
+            .collect()
+    };
     let transform = layout_box.style.as_ref().and_then(|s| s.transform);
     let eps = 1e-3;
     let pure_rotate_90 = transform.is_some_and(|t| {
@@ -233,10 +240,7 @@ pub(super) fn paint_text_run(
     });
     if pure_rotate_90 {
         list.push(DisplayItem::RotatedText {
-            text: text
-                .chars()
-                .take(megi_display::MAX_TEXT_RUN_CHARS)
-                .collect(),
+            text: display_text,
             rect: layout_box.dimensions.content,
             color,
             font_size,
@@ -250,10 +254,7 @@ pub(super) fn paint_text_run(
         });
     } else if pure_rotate_180 {
         list.push(DisplayItem::RotatedText180 {
-            text: text
-                .chars()
-                .take(megi_display::MAX_TEXT_RUN_CHARS)
-                .collect(),
+            text: display_text,
             rect: layout_box.dimensions.content,
             color,
             font_size,
@@ -267,10 +268,7 @@ pub(super) fn paint_text_run(
         });
     } else {
         list.push(DisplayItem::Text {
-            text: text
-                .chars()
-                .take(megi_display::MAX_TEXT_RUN_CHARS)
-                .collect(),
+            text: display_text,
             rect: layout_box.dimensions.content,
             color,
             font_size,
