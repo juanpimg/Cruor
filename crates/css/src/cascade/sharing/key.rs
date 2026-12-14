@@ -38,7 +38,7 @@ pub(super) fn subject_key(doc: &Document, node: NodeId, state: u8) -> u128 {
             attribute.namespace.uri().unwrap_or(""),
         );
         text(&mut first, &mut second, &attribute.local_name);
-        text(&mut first, &mut second, &attribute.value_str());
+        text_units(&mut first, &mut second, &attribute.value);
     }
     let high = first ^ (second >> 32);
     (u128::from(high) << 64) | u128::from(second ^ (first >> 32))
@@ -67,6 +67,18 @@ fn attribute_hash_bit(name: &str) -> u64 {
 fn text(first: &mut u64, second: &mut u64, value: &str) {
     for byte in value.bytes() {
         mix(first, second, u64::from(byte) + 1);
+    }
+    mix(first, second, 0xff);
+}
+
+/// Streaming equivalent of [`text`] over the lossy UTF-8 decoding of UTF-16 units.
+fn text_units(first: &mut u64, second: &mut u64, units: &[u16]) {
+    for decoded in char::decode_utf16(units.iter().copied()) {
+        let ch = decoded.unwrap_or(char::REPLACEMENT_CHARACTER);
+        let mut buffer = [0u8; 4];
+        for byte in ch.encode_utf8(&mut buffer).bytes() {
+            mix(first, second, u64::from(byte) + 1);
+        }
     }
     mix(first, second, 0xff);
 }
@@ -206,17 +218,22 @@ impl ContextProjection {
             u64::from(element.template_contents.is_some()),
         );
         mix(&mut first, &mut second, u64::from(state));
-        if let Some(classes) = element.get_attribute("class") {
-            for class in classes.split_ascii_whitespace() {
-                if projection.classes & class_hash_bit(class) != 0 {
-                    text(&mut first, &mut second, class);
+        if projection.classes != 0
+            && let Some(classes) = element.get_attribute_units("class")
+        {
+            let mut cursor = 0usize;
+            while let Some(class) = crate::cascade::index::next_class_token(classes, &mut cursor) {
+                let bit = crate::cascade::class_units_hash_bit(class);
+                if projection.classes & bit != 0 {
+                    text_units(&mut first, &mut second, class);
                 }
             }
         }
-        if let Some(id) = element.get_attribute("id")
-            && projection.ids & id_hash_bit(&id) != 0
+        if projection.ids != 0
+            && let Some(id) = element.get_attribute_units("id")
+            && projection.ids & crate::cascade::id_units_hash_bit(id) != 0
         {
-            text(&mut first, &mut second, &id);
+            text_units(&mut first, &mut second, id);
         }
         for attribute in &element.attributes {
             let folded;
@@ -232,12 +249,12 @@ impl ContextProjection {
             };
             if name.starts_with("data-megi-") {
                 text(&mut first, &mut second, name);
-            } else {
+            } else if projection.attributes != 0 {
                 let bit = attribute_hash_bit(name);
                 if projection.attributes & bit != 0 {
                     text(&mut first, &mut second, name);
                     if projection.attribute_values & bit != 0 {
-                        text(&mut first, &mut second, &attribute.value_str());
+                        text_units(&mut first, &mut second, &attribute.value);
                     }
                 }
             }
@@ -249,20 +266,33 @@ impl ContextProjection {
 
 /// Interaction-state bits the selector engine can read without an attribute.
 pub(super) fn state_mask(doc: &Document, node: NodeId) -> u8 {
-    let mut mask = 0;
-    if crate::state::is_focused(doc, node) {
-        mask |= 1;
-    }
-    if crate::state::is_focus_visible(doc, node) {
-        mask |= 2;
-    }
-    if crate::state::is_hovered(doc, node) {
-        mask |= 4;
-    }
-    if crate::state::is_active(doc, node) {
-        mask |= 8;
-    }
-    mask
+    let element = doc.node(node).as_element();
+    let has =
+        |name: &str| element.is_some_and(|element| element.get_attribute_units(name).is_some());
+    let state = crate::state::current();
+    let focused = match state.focused {
+        Some(focused) => focused == node,
+        None => has("data-megi-focused"),
+    };
+    let focus_visible = match state.focus_visible {
+        Some(visible) => visible == node,
+        None => match state.focused {
+            Some(focused) => focused == node,
+            None => has("data-megi-focus-visible") || focused,
+        },
+    };
+    let hovered = match state.hovered {
+        Some(hovered) => hovered == node,
+        None => has("data-megi-hover"),
+    };
+    let active = match state.active {
+        Some(active) => active == node,
+        None => has("data-megi-active"),
+    };
+    u8::from(focused)
+        | (u8::from(focus_visible) << 1)
+        | (u8::from(hovered) << 2)
+        | (u8::from(active) << 3)
 }
 
 /// Hashes the ancestor chain of `node` (excluding the node itself): namespace,

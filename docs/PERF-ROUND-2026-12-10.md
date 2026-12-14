@@ -1420,6 +1420,40 @@ una señal distinguible del ruido de la máquina en esta ronda (el ahorro se
 concentra en tablas con muchas celdas inline como IANA). Validación:
 `megi-layout --lib` **27/27**, `fmt` y `diff --check` limpios.
 
+### Ronda 47: índice CSS y sharing con claves UTF-16 prestadas
+
+Lote byte-idéntico en `crates/css`:
+
+- `Buckets::by_id`/`by_class` usan claves `Vec<u16>`; la consulta lee
+  `element.get_attribute_units("id"/"class")` prestado, sin decodificar un
+  `String` por elemento (~10k clases en IANA). Los tokens de `class` se separan
+  por whitespace ASCII exactamente como `split_ascii_whitespace`; cualquier
+  unidad sustituta aislada cae al decodificado lossy para conservar la
+  igualdad de `.�` con U+FFFD. `RuleIndex::insert` codifica la clave una sola
+  vez.
+- `collect_cached` cuenta las extensiones de buckets: solo hace
+  `sort_unstable()+dedup()` si hay más de una fuente (o un token de clase
+  repetido); un único bucket ya está en orden de fuente y sin duplicados.
+- El Bloom de ancestros y `subject_key`/`ancestor_key` hashean las unidades
+  UTF-16 en streaming con la misma secuencia UTF-8 lossy que antes, sin
+  `value_str()`; `ancestor_key` añade guardas por máscara (`classes/ids/
+  attributes != 0`).
+- `state_mask` lee una sola vez `StateContext` y usa `get_attribute_units`
+  para `data-megi-*`.
+
+| Corpus 100 snapshots (A/B pareado) | Antes | Ahora |
+|---|---:|---:|
+| md5 distintos | — | **0/100** |
+| total, delta pareado mediano / medio | — | −0,37 / −0,10 ms |
+| `styles`, delta pareado mediano / medio | — | **−0,22 / −0,28 ms** |
+
+| Página (6 rondas alternadas) | md5 / píxeles | Styles antes → ahora | Delta pareado mediano |
+|---|---|---|---:|
+| IANA local | idénticos | 287,4 → **260,0 ms** | Total **−42,3 ms**; styles **−26,5 ms** |
+| tokio snapshot | idénticos | 12,8 → **12,5 ms** | Total −2,8 ms |
+
+Validación: `megi-css --lib` **258/258**, `fmt` y `diff --check` limpios.
+
 ## Límites
 
 - Las cifras live dependen de red/CDN; las de snapshots son deterministas.
