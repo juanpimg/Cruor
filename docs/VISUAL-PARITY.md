@@ -445,3 +445,23 @@ el servidor local (404), así que ambos navegadores muestran marcadores ausentes
 aun así la cascada, tabla, colores y tipografía de respaldo se ejercitan con el
 CSS real de 121 KB. Sigue siendo una validación local, no paridad live de los
 100 sitios.
+
+
+### Paridad live ampliada con Chrome (2026-12-15)
+
+Medición con `tools/live_parity.py` (Chrome 159.0.8154.58 headless, Megi
+release `--system-fonts`, viewport 1024×768, 3 s de tiempo virtual) sobre tres
+URLs live del manifiesto:
+
+| Sitio | Píxeles cambiados (>16) | % | MAE RGB | Peor zona |
+|---|---:|---:|---:|---:|
+| `lobsters` | 84.323 | 10,72 % | **8,481** | (128, 512) 31,845 |
+| `httpbin_forms` | 54.082 | 6,88 % | **5,338** | (128, 0) 34,179 |
+| `sqlite_lang` | 135.923 | 17,28 % | **25,768** | (512, 0) 98,575 |
+
+Estas capturas sí cargan los recursos externos reales de cada página. La
+captura de Firefox headless falló en esta máquina (`RenderCompositorSWGL failed
+mapping default framebuffer`, timeout); se conservan las referencias Firefox
+versionadas anteriores y el gate `hn_visual_parity_tests` (Chrome+Firefox)
+sigue pasando 2/2. La cobertura live sigue siendo parcial (3 sitios nuevos,
+no los 100 del manifiesto).

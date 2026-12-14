@@ -1938,6 +1938,15 @@ La pasada 2 de IANA tuvo ruido en `decode_parse`/`layout`/`paint` (+2,4/+4,5/+3,
 mediana) ajenos a la ronda; `styles` bajó −6,7 ms en ambas. IANA y tokio mantienen
 md5 y píxeles idénticos. `megi-render --lib`: **196/196**.
 
+### Paridad live adicional (2026-12-15)
+
+`tools/live_parity.py` contra Chrome 159 en tres sitios live nuevos:
+`lobsters` MAE 8,481 (10,72 % píxeles), `httpbin_forms` 5,338 (6,88 %) y
+`sqlite_lang` 25,768 (17,28 %). Firefox headless no pudo capturar en esta
+máquina por fallo SWGL (`RenderCompositorSWGL failed mapping default
+framebuffer`); el gate versionado `hn_visual_parity_tests` (Chrome y Firefox)
+pasa 2/2. Detalle en `docs/VISUAL-PARITY.md`.
+
 ## Límites
 
 - Las cifras live dependen de red/CDN; las de snapshots son deterministas.
