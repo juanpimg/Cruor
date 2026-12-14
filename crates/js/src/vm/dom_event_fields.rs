@@ -238,6 +238,11 @@ pub(super) fn install_tag_accessors(heap: &mut Heap, tag_proto: ObjId, tag: &str
             install_accessor(heap, tag_proto, "text", Some(617), Some(618));
             install_accessor(heap, tag_proto, "noModule", Some(619), Some(620));
         }
+        "template" => {
+            // HTML 4.11.3: only <template> exposes its contents fragment;
+            // other elements treat `content` as an ordinary expando.
+            install_accessor(heap, tag_proto, "content", Some(987), None);
+        }
         "img" => {
             // accessors 1073/1074 = ID_IMG_NATURAL_WIDTH/HEIGHT_GET
             install_accessor(heap, tag_proto, "naturalWidth", Some(1073), None);

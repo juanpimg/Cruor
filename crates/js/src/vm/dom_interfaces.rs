@@ -17,7 +17,6 @@ use super::dom_interface_api::{
     ID_NODE_VALUE_GET, ID_NODE_VALUE_SET, ID_PREFIX_GET, ID_PROTO_GET, ID_PROTO_SET,
     ID_SHADOW_ACTIVE_ELEMENT_GET, ID_SHADOW_GET_ELEMENT_BY_ID, ID_SHADOW_HOST_GET,
     ID_SHADOW_MODE_GET, ID_SHADOW_ROOT_CTOR, ID_SLOT_NAME_GET, ID_SLOT_NAME_SET,
-    ID_TEMPLATE_CONTENT_GET,
 };
 use super::heap::Heap;
 use super::value::{ObjId, Value};
@@ -134,7 +133,6 @@ pub(super) fn install_interfaces(
         ("slot", Some(453), Some(454)),
         ("localName", Some(ID_LOCAL_NAME_GET), None),
         ("namespaceURI", Some(ID_NAMESPACE_GET), None),
-        ("content", Some(ID_TEMPLATE_CONTENT_GET), None),
         ("prefix", Some(ID_PREFIX_GET), None),
         ("lang", Some(608_u16), Some(609_u16)),
     ] {
