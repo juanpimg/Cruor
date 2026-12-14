@@ -288,9 +288,12 @@ impl DomRuntime {
                 && st.custom_reactions.is_empty()
                 && st.pending_fetches.is_empty()
                 && st.pending_xhrs.is_empty()
+                && st.xr_pending_frames.is_empty()
                 && st.intersection_registrations.is_empty()
                 && st.pending_dialog_events.is_empty()
+                && !st.media_store.any_active()
                 && self.vm.microtasks.is_empty()
+                && self.vm.pending_callbacks.is_empty()
             {
                 return;
             }

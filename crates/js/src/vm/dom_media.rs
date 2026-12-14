@@ -116,6 +116,13 @@ pub(crate) struct MediaStore {
 }
 
 impl MediaStore {
+    /// Whether any element is actively playing (needs clock advancement).
+    pub(crate) fn any_active(&self) -> bool {
+        self.elements
+            .values()
+            .any(|entry| !entry.paused && !entry.ended)
+    }
+
     pub(crate) fn seed_metadata(&mut self, node: NodeId, meta: MediaMetadata) {
         self.elements.entry(node).or_default().metadata = Some(meta);
     }
