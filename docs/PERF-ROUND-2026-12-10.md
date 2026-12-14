@@ -1789,6 +1789,27 @@ con la hoja de estilos externa aplicada en ambos motores; los iconos/fuentes
 del snapshot no están disponibles en local y siguen explicando parte de la
 diferencia. Documentado en `docs/VISUAL-PARITY.md`.
 
+### Ronda 57: pintura — menos lecturas de estilo y poda del pre-pase de efectos
+
+- `tree_paint_flags` (pre-pase de 13,5 ms en IANA) ya no inspecciona cajas
+  generadas por layout (`LineBox`, `AnonymousBlock`, `AnonymousTableRow/Cell`)
+  ni hojas de texto/salto: sus campos de posicionamiento/float/stacking son
+  siempre los de fábrica y los efectos de estilo sólo pueden venir de un
+  ancestro que ya se inspecciona; se siguen recorriendo sus hijos.
+- `InlineTask::Visit` guarda visibilidad y `text-decoration` ya combinados al
+  empujar cada tarea, evitando releer el estilo de cada caja en el bucle de
+  pintura inline (45,6 ms en IANA). El camino paralelo precalcula la
+  decoración antes de repartir tareas.
+
+| Medición (A/B pareado) | Antes | Ahora | Delta pareado |
+|---|---:|---:|---:|
+| Corpus 100: md5 distintos | — | **0/100** | — |
+| Corpus total mediano / medio | 121,6 ms | 118,8 ms | **−0,18 / −0,36 ms** |
+| IANA `paint` (10 pares alternos) | 86,9 ms | **86,0 ms** | **−0,75 ms** (medio −0,49) |
+| IANA total (10 pares alternos) | 904,5 ms | **901,6 ms** | **−1,63 / −4,96 ms** |
+
+IANA y tokio mantienen md5 y píxeles idénticos; `megi-paint --lib`: **23/23**.
+
 ## Límites
 
 - Las cifras live dependen de red/CDN; las de snapshots son deterministas.

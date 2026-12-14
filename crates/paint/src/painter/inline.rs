@@ -4,8 +4,10 @@ use super::*;
 enum InlineTask<'a> {
     Visit {
         layout_box: &'a LayoutBox,
-        inherited_hidden: bool,
-        inherited_decoration: TextDecoration,
+        /// Effective visibility for this box (already combined with its style).
+        hidden: bool,
+        /// Effective text-decoration for this box (already including its style).
+        decoration: TextDecoration,
         alpha: f32,
         ordinal: u32,
         /// Nearest element `NodeId` (for text/decoration hit regions).
@@ -29,13 +31,18 @@ pub(super) fn paint_inline_content(
 ) {
     let owner = layout_box.node_id();
     let context_width = layout_box.dimensions.content.width;
+    let parent_decoration = inherited_decoration
+        | layout_box
+            .style
+            .as_ref()
+            .map_or(TextDecoration::NONE, |style| style.text_decoration);
     if try_parallel_inline_children(
         layout_box,
         list,
         skip,
         resources,
         inherited_hidden,
-        inherited_decoration,
+        parent_decoration,
         alpha_scale,
         owner,
         context_width,
@@ -47,7 +54,7 @@ pub(super) fn paint_inline_content(
     push_inline_children(
         layout_box,
         inherited_hidden,
-        inherited_decoration,
+        parent_decoration,
         alpha_scale,
         owner,
         &mut stack,
@@ -73,12 +80,15 @@ fn try_parallel_inline_children(
     {
         return false;
     }
-    let parent_decoration = inherited_decoration
-        | parent
-            .style
-            .as_ref()
-            .map_or(TextDecoration::NONE, |style| style.text_decoration);
-    let mut tasks: Vec<(&LayoutBox, bool, f32, u32, Option<megi_core::NodeId>)> = Vec::new();
+    let parent_decoration = inherited_decoration;
+    let mut tasks: Vec<(
+        &LayoutBox,
+        bool,
+        TextDecoration,
+        f32,
+        u32,
+        Option<megi_core::NodeId>,
+    )> = Vec::new();
     let mut next_ordinal = 0u32;
     for child in &parent.children {
         if phase(child, resources.effects_present) != Phase::InFlow {
@@ -91,8 +101,20 @@ fn try_parallel_inline_children(
             0
         };
         let hidden = effective_hidden(child, inherited_hidden);
+        let decoration = parent_decoration
+            | child
+                .style
+                .as_ref()
+                .map_or(TextDecoration::NONE, |style| style.text_decoration);
         let alpha = alpha_scale * child.opacity.clamp(0.0, 1.0);
-        tasks.push((child, hidden, alpha, ordinal, child.node_id().or(owner)));
+        tasks.push((
+            child,
+            hidden,
+            decoration,
+            alpha,
+            ordinal,
+            child.node_id().or(owner),
+        ));
     }
     if tasks.len() < super::parallel::MIN_PARALLEL_PAINT_ITEMS {
         return false;
@@ -101,11 +123,11 @@ fn try_parallel_inline_children(
         &tasks,
         list,
         resources,
-        |&(child, hidden, alpha, ordinal, child_owner), wl, wr| {
+        |&(child, hidden, decoration, alpha, ordinal, child_owner), wl, wr| {
             let stack = vec![InlineTask::Visit {
                 layout_box: child,
-                inherited_hidden: hidden,
-                inherited_decoration: parent_decoration,
+                hidden,
+                decoration,
                 alpha,
                 ordinal,
                 owner: child_owner,
@@ -129,19 +151,12 @@ fn run_inline_stack<'a>(
             InlineTask::PopRoundedGroup => pop_rounded_group(list, resources),
             InlineTask::Visit {
                 layout_box: child,
-                inherited_hidden,
-                inherited_decoration,
+                hidden,
+                decoration: parent_decoration,
                 alpha,
                 ordinal,
-                owner,
+                owner: own_owner,
             } => {
-                let own_owner = child.node_id().or(owner);
-                let parent_decoration = inherited_decoration
-                    | child
-                        .style
-                        .as_ref()
-                        .map_or(TextDecoration::NONE, |style| style.text_decoration);
-                let hidden = effective_hidden(child, inherited_hidden);
                 // #1713: the box's own background/border is not clipped by its
                 // own overflow; emit it before the clip that restricts descendants.
                 if !hidden
@@ -179,14 +194,14 @@ fn run_inline_stack<'a>(
                             );
                             // `text-decoration` is empty for the vast majority of
                             // runs; skip the decoration helper entirely (R129).
-                            let decoration = parent_decoration
-                                | child
-                                    .style
-                                    .as_ref()
-                                    .map_or(TextDecoration::NONE, |style| style.text_decoration);
-                            if !decoration.is_empty() {
+                            if !parent_decoration.is_empty() {
                                 paint_text_decorations(
-                                    child, decoration, list, resources, own_owner, alpha,
+                                    child,
+                                    parent_decoration,
+                                    list,
+                                    resources,
+                                    own_owner,
+                                    alpha,
                                 );
                             }
                         }
@@ -328,17 +343,12 @@ fn run_inline_stack<'a>(
 fn push_inline_children<'a>(
     parent: &'a LayoutBox,
     inherited_hidden: bool,
-    inherited_decoration: TextDecoration,
+    parent_decoration: TextDecoration,
     alpha_scale: f32,
     owner: Option<megi_core::NodeId>,
     stack: &mut Vec<InlineTask<'a>>,
     effects_present: bool,
 ) {
-    let parent_decoration = inherited_decoration
-        | parent
-            .style
-            .as_ref()
-            .map_or(TextDecoration::NONE, |style| style.text_decoration);
     // Push in document order with increasing 1-based list-item ordinals, then
     // reverse the pushed slice so the LIFO stack pops children in tree order.
     let start = stack.len();
@@ -361,12 +371,22 @@ fn push_inline_children<'a>(
         } else {
             0
         };
-        let hidden = effective_hidden(child, inherited_hidden);
+        let child_style = child.style.as_ref();
+        let visibility = child_style.map(|style| style.visibility);
+        let hidden = match visibility {
+            Some(Visibility::Visible) => false,
+            _ => {
+                inherited_hidden
+                    || matches!(visibility, Some(Visibility::Hidden | Visibility::Collapse))
+            }
+        };
+        let decoration = parent_decoration
+            | child_style.map_or(TextDecoration::NONE, |style| style.text_decoration);
         let alpha = alpha_scale * child.opacity.clamp(0.0, 1.0);
         stack.push(InlineTask::Visit {
             layout_box: child,
-            inherited_hidden: hidden,
-            inherited_decoration: parent_decoration,
+            hidden,
+            decoration,
             alpha,
             ordinal: child_ordinal,
             owner: child.node_id().or(owner),

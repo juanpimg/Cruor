@@ -18,6 +18,19 @@ pub(super) fn tree_paint_flags(root: &LayoutBox) -> TreePaintFlags {
     let mut flags = TreePaintFlags::default();
     let mut stack = vec![root];
     while let Some(node) = stack.pop() {
+        // Layout-generated boxes never carry floats, positioning, effects or
+        // stacking contexts of their own; text and forced breaks are leaves.
+        match node.box_type {
+            BoxType::TextNode(_) | BoxType::LineBreak => continue,
+            BoxType::LineBox
+            | BoxType::AnonymousBlock
+            | BoxType::AnonymousTableRow
+            | BoxType::AnonymousTableCell => {
+                stack.extend(node.children.iter());
+                continue;
+            }
+            _ => {}
+        }
         let effects = has_effects(node);
         if effects {
             flags.effects = true;
