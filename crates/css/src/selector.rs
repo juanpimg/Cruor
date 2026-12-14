@@ -37,6 +37,8 @@ pub(crate) use chunk1::MATCH_DEPTH;
 #[allow(unused_imports)]
 pub(crate) use chunk1::MATCH_EXHAUSTED;
 #[allow(unused_imports)]
+pub(crate) use chunk1::MATCH_MEMO;
+#[allow(unused_imports)]
 pub(crate) use chunk1::MATCH_PASS_DEPTH;
 #[allow(unused_imports)]
 pub(crate) use chunk1::MATCH_STEPS;
@@ -69,6 +71,8 @@ pub(crate) use chunk1::SharingRisk;
 pub use chunk1::StylePassScope;
 #[allow(unused_imports)]
 pub(crate) use chunk1::match_budget_exhausted;
+#[allow(unused_imports)]
+pub(crate) use chunk1::match_memo_clear;
 #[allow(unused_imports)]
 pub(crate) use chunk1::match_scope;
 #[allow(unused_imports)]

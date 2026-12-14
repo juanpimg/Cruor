@@ -10,8 +10,45 @@ use super::value::{Accessor, ChunkId, FuncId, ObjId, ShapeId, StrId, Value};
 /// Hidden class mapping property keys (`StrId`) to dense slot indices and transition edges.
 #[derive(Debug, Default)]
 pub struct Shape {
-    pub props: HashMap<StrId, u32>,
+    /// `(key, slot)` pairs sorted ascending by key. Cloning a shape for
+    /// a transition is then a memcpy (measured: HashMap clones cost
+    /// ~3.4 ms per realm in ~2600 transitions during prelude setup);
+    /// lookups binary-search. Slot values keep append-order numbering.
+    pub props: Vec<(StrId, u32)>,
     pub transitions: HashMap<StrId, ShapeId>,
+}
+
+impl Shape {
+    /// Slot index for `key` if owned.
+    #[must_use]
+    pub fn slot_of(&self, key: StrId) -> Option<u32> {
+        self.props
+            .binary_search_by(|(k, _)| k.0.cmp(&key.0))
+            .ok()
+            .map(|i| self.props[i].1)
+    }
+
+    /// Whether `key` is an own property.
+    #[must_use]
+    pub fn owns(&self, key: StrId) -> bool {
+        self.slot_of(key).is_some()
+    }
+
+    /// Inserts `(key, slot)` keeping `props` sorted by key. The caller
+    /// guarantees `key` is absent; `slot` is the append-order index.
+    pub fn insert_property(&mut self, key: StrId, slot: u32) {
+        let pos = self.props.partition_point(|(k, _)| k.0 < key.0);
+        self.props.insert(pos, (key, slot));
+    }
+
+    /// Fresh shape with the same props and no transitions yet.
+    #[must_use]
+    pub fn clone_shape(&self) -> Self {
+        Self {
+            props: self.props.clone(),
+            transitions: HashMap::new(),
+        }
+    }
 }
 
 /// Arena-allocated JavaScript object (plain object or dense array).
@@ -34,8 +71,15 @@ pub struct JsObject {
 /// Function body before or after lazy bytecode compilation.
 #[derive(Clone, Debug)]
 pub enum FuncBody {
-    Lazy { source_id: u32, span: Span },
-    Compiled(ChunkId),
+    Lazy {
+        source_id: u32,
+        span: Span,
+    },
+    /// Compiled chunk, plus the origin span when it came from a lazy body
+    /// (so `ensure_compiled` can reuse it for sibling clones of the same
+    /// body instead of re-parsing/re-compiling). `None` for bodies compiled
+    /// eagerly at parse time, which have no span to key on.
+    Compiled(ChunkId, Option<(u32, Span)>),
 }
 
 /// JavaScript function closure/metadata descriptor.
@@ -116,6 +160,37 @@ impl Heap {
     #[must_use]
     pub fn get_units(&self, id: StrId) -> &[u16] {
         self.strings.get(id.0 as usize).map_or(&[], Vec::as_slice)
+    }
+
+    /// Zero-allocation equality against an ASCII literal: true iff the
+    /// interned units are exactly the literal's ASCII bytes. Callers on
+    /// hot property paths compare names this way instead of allocating a
+    /// decoded `String` via `get_str` for a single `== "x"` check.
+    #[must_use]
+    pub fn str_eq_ascii(&self, id: StrId, lit: &str) -> bool {
+        let units = self.get_units(id);
+        // O(1) length reject first: most property keys differ in length
+        // from the literal being tested, so this avoids the byte scan
+        // entirely on the common mismatch path.
+        if units.len() != lit.len() {
+            return false;
+        }
+        units
+            .iter()
+            .zip(lit.bytes())
+            .all(|(&u, b)| u32::from(u) == u32::from(b))
+    }
+
+    /// Zero-allocation equality against a general literal (UTF-16 unit
+    /// comparison without decoding). ASCII literals take the cheaper
+    /// `str_eq_ascii` when known; this covers the rest.
+    #[must_use]
+    pub fn str_eq_str(&self, id: StrId, lit: &str) -> bool {
+        let units = self.get_units(id);
+        if units.len() != lit.encode_utf16().count() {
+            return false;
+        }
+        units.iter().copied().eq(lit.encode_utf16())
     }
 
     /// Stores script source text and returns its `source_id`.
@@ -315,8 +390,8 @@ impl Heap {
         while let Some(oid) = current {
             let object = self.object(oid)?;
             let shape = self.shape(object.shape);
-            for (&key, &slot) in &shape.props {
-                if self.get_str(key) == name {
+            for &(key, slot) in &shape.props {
+                if self.str_eq_str(key, name) {
                     return object.slots.get(slot as usize).copied();
                 }
             }
@@ -325,14 +400,68 @@ impl Heap {
         None
     }
 
+    /// Own-slot lookup only (no prototype walk, no synthetic readings):
+    /// for lexical-environment reads where the env chain itself is the
+    /// scope chain, so walking prototypes again would only re-check the
+    /// same levels `exec_get_var` already traverses via `env` links.
+    #[must_use]
+    pub fn get_own_prop(&self, id: ObjId, key: StrId) -> Option<Value> {
+        let obj = self.object(id)?;
+        let slot = self.shapes[obj.shape.0 as usize].slot_of(key)?;
+        Some(
+            obj.slots
+                .get(slot as usize)
+                .copied()
+                .unwrap_or(Value::Undefined),
+        )
+    }
+
+    /// Writes `val` iff `id` already owns `key` (one shape lookup);
+    /// returns whether the write happened. For env-chain assignment,
+    /// where the caller currently does contains_key + set_prop
+    /// (two lookups on the hit level).
+    pub fn set_own_prop(&mut self, id: ObjId, key: StrId, val: Value) -> bool {
+        let Some(obj) = self.object(id) else {
+            return false;
+        };
+        let Some(slot) = self.shapes[obj.shape.0 as usize].slot_of(key) else {
+            return false;
+        };
+        let Some(obj) = self.object_mut(id) else {
+            return false;
+        };
+        if obj.slots.len() <= slot as usize {
+            obj.slots.resize(slot as usize + 1, Value::Undefined);
+        }
+        obj.slots[slot as usize] = val;
+        true
+    }
+
     pub fn get_prop(&self, id: ObjId, key: StrId) -> Option<(Value, Option<(ShapeId, u32)>)> {
         let mut cur = Some(id);
         let mut is_receiver = true;
         while let Some(obj_id) = cur {
             let obj = self.object(obj_id)?;
+            // Fast path: a real own slot wins over the synthetic
+            // array-length / typed-prop readings below (mirrors the
+            // previous order for named slots, which were checked after
+            // only those two special cases on the receiver).
+            if let Some(slot) = self.shapes[obj.shape.0 as usize].slot_of(key) {
+                let val = obj
+                    .slots
+                    .get(slot as usize)
+                    .copied()
+                    .unwrap_or(Value::Undefined);
+                let cache_info = if is_receiver {
+                    Some((obj.shape, slot))
+                } else {
+                    None
+                };
+                return Some((val, cache_info));
+            }
             if is_receiver
                 && let Some(elems) = &obj.array_elements
-                && self.get_str(key) == "length"
+                && self.str_eq_ascii(key, "length")
             {
                 return Some((Value::Int(elems.len() as i32), None));
             }
@@ -347,19 +476,6 @@ impl Heap {
             {
                 return Some((Value::Int(n), None));
             }
-            if let Some(&slot) = self.shapes[obj.shape.0 as usize].props.get(&key) {
-                let val = obj
-                    .slots
-                    .get(slot as usize)
-                    .copied()
-                    .unwrap_or(Value::Undefined);
-                let cache_info = if is_receiver {
-                    Some((obj.shape, slot))
-                } else {
-                    None
-                };
-                return Some((val, cache_info));
-            }
             cur = obj.proto;
             is_receiver = false;
         }
@@ -372,7 +488,7 @@ impl Heap {
         let Some(current_shape) = self.object(id).map(|o| o.shape) else {
             return (ShapeId(0), 0);
         };
-        if let Some(&slot) = self.shapes[current_shape.0 as usize].props.get(&key) {
+        if let Some(slot) = self.shapes[current_shape.0 as usize].slot_of(key) {
             if let Some(obj) = self.object_mut(id) {
                 if obj.slots.len() <= slot as usize {
                     obj.slots.resize(slot as usize + 1, Value::Undefined);
@@ -386,21 +502,20 @@ impl Heap {
             if let Some(&existing) = self.shapes[current_shape.0 as usize].transitions.get(&key) {
                 existing
             } else {
-                let mut props = self.shapes[current_shape.0 as usize].props.clone();
-                let slot = props.len() as u32;
-                props.insert(key, slot);
+                let mut next = self.shapes[current_shape.0 as usize].clone_shape();
+                let slot = next.props.len() as u32;
+                next.insert_property(key, slot);
                 let new_id = ShapeId(self.shapes.len() as u32);
-                self.shapes.push(Shape {
-                    props,
-                    transitions: HashMap::new(),
-                });
+                self.shapes.push(next);
                 self.shapes[current_shape.0 as usize]
                     .transitions
                     .insert(key, new_id);
                 new_id
             };
 
-        let slot = self.shapes[next_shape.0 as usize].props[&key];
+        let slot = self.shapes[next_shape.0 as usize]
+            .slot_of(key)
+            .expect("transitioned property");
         if let Some(obj) = self.object_mut(id) {
             obj.shape = next_shape;
             if obj.slots.len() <= slot as usize {
@@ -434,14 +549,14 @@ impl Heap {
         let Some(obj) = self.object(id) else {
             return true;
         };
-        if !self.shapes[obj.shape.0 as usize].props.contains_key(&key) {
+        if !self.shapes[obj.shape.0 as usize].owns(key) {
             return true;
         }
         let entries: Vec<(StrId, Value)> = self.shapes[obj.shape.0 as usize]
             .props
             .iter()
-            .filter(|&(&k, _)| k != key)
-            .filter_map(|(&k, &slot)| obj.slots.get(slot as usize).copied().map(|v| (k, v)))
+            .filter(|entry| entry.0 != key)
+            .filter_map(|&(k, slot)| obj.slots.get(slot as usize).copied().map(|v| (k, v)))
             .collect();
         if let Some(obj_mut) = self.object_mut(id) {
             obj_mut.shape = ShapeId(0);
@@ -477,7 +592,7 @@ impl Heap {
             let mut own: Vec<(u32, StrId)> = self.shapes[shape_id.0 as usize]
                 .props
                 .iter()
-                .map(|(&k, &slot)| (slot, k))
+                .map(|&(k, slot)| (slot, k))
                 .collect();
             own.sort_unstable_by_key(|(slot, _)| *slot);
             for (_, k) in own {

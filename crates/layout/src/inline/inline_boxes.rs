@@ -50,32 +50,32 @@ pub(crate) struct ActiveBoxFrame {
 /// the font engine through [`TextMeasurer`], so proportional faces keep their real
 /// glyph advances. The block container's `overflow` must not be `visible`: CSS
 /// `text-overflow` only affects content clipped by its container.
-pub(crate) fn ellipsize_text(
-    text: &str,
+pub(crate) fn ellipsize_text<'a>(
+    text: &'a str,
     width: f32,
     style: &ComputedStyle,
     container_style: &ComputedStyle,
     measurer: &dyn TextMeasurer,
     available_width: f32,
-) -> (String, f32) {
+) -> (Cow<'a, str>, f32) {
     let eligible = container_style.text_overflow == megi_css::TextOverflow::Ellipsis
         && container_style.white_space == WhiteSpace::Nowrap
         && container_style.clips()
         && available_width > 0.0
         && width > available_width;
     if !eligible {
-        return (text.to_owned(), width);
+        return (Cow::Borrowed(text), width);
     }
 
     let measure = |value: &str| super::shaped_width(measurer, value, style);
     let ellipsis_width = measure("…");
     if !ellipsis_width.is_finite() || ellipsis_width <= 0.0 {
-        return (text.to_owned(), width);
+        return (Cow::Borrowed(text), width);
     }
 
     let chars: Vec<char> = text.chars().collect();
     if chars.is_empty() {
-        return (text.to_owned(), width);
+        return (Cow::Borrowed(text), width);
     }
     // Keep the longest prefix whose measured advance (plus the measured ellipsis)
     // still fits the line. Binary search over UTF-8 char boundaries: advances are
@@ -95,7 +95,7 @@ pub(crate) fn ellipsize_text(
     out.push('…');
     let measured = measure(&out);
     (
-        out,
+        Cow::Owned(out),
         if measured.is_finite() {
             measured
         } else {
@@ -206,7 +206,7 @@ pub(crate) fn try_format_simple_text_line(
         (ctx.container_width - align_offset).max(0.0),
     );
     let mut text_box = LayoutBox::with_shared_style(
-        BoxType::TextNode(text),
+        BoxType::TextNode(text.into_owned()),
         Some(styles[style_id as usize].clone()),
     );
     text_box.dimensions.content = Rect::new(ctx.container_x + align_offset, y, width, box_h);
@@ -248,6 +248,7 @@ pub(crate) fn push_text_fragment(
     let available = (ctx.container_x + ctx.container_width - *curr_x).max(0.0);
     let (text, width) =
         ellipsize_text(text, width, style, ctx.container_style, measurer, available);
+    let rendered: &str = text.as_ref();
     let box_h = ascent + descent;
 
     // Vertical alignment comes from the innermost inline box; text runs themselves
@@ -291,18 +292,20 @@ pub(crate) fn push_text_fragment(
 
     if let Some(last) = target_list.last_mut()
         && let BoxType::TextNode(ref mut last_text) = last.box_type
-        && last.style.as_deref() == Some(style)
+        && last.style.as_deref().is_some_and(|last_style| {
+            last_style.shares_allocation_with(style) || last_style == style
+        })
         && (last.baseline - a_prime).abs() <= 0.01
         && (last.dimensions.content.y - y).abs() <= 0.01
     {
-        last_text.push_str(&text);
+        last_text.push_str(rendered);
         last.dimensions.content.width += width;
         *curr_x += width;
         return;
     }
 
     let mut text_box = LayoutBox::with_shared_style(
-        BoxType::TextNode(text),
+        BoxType::TextNode(text.into_owned()),
         Some(styles[style_id as usize].clone()),
     );
     text_box.dimensions.content.x = *curr_x;

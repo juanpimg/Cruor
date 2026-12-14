@@ -34,6 +34,11 @@ pub enum BidiClass {
 /// Returns `true` if `ch` is an RTL or explicit bidi formatting character.
 #[inline]
 pub fn is_rtl_or_bidi_char(ch: char) -> bool {
+    // Every RTL/bidi range starts at U+0590; one comparison rejects the
+    // (dominant) sub-U+0590 text without walking the range tree.
+    if (ch as u32) < 0x0590 {
+        return false;
+    }
     matches!(
         ch,
         '\u{0590}'..='\u{08FF}'
@@ -46,6 +51,10 @@ pub fn is_rtl_or_bidi_char(ch: char) -> bool {
 
 /// Explicit bidi formatting controls (LRM/RLM, LRE/RLE, LRO/RLO, LRI/RLI/PDI).
 pub fn is_bidi_control(ch: char) -> bool {
+    // Every bidi control is at or above U+200E.
+    if (ch as u32) < 0x200E {
+        return false;
+    }
     matches!(
         ch,
         '\u{200E}'..='\u{200F}'
@@ -70,6 +79,10 @@ pub fn forced_direction_from_controls(text: &str) -> Option<Direction> {
 /// Returns `true` if any character in `text` requires bidi processing.
 #[inline]
 pub fn contains_rtl_or_bidi(text: &str) -> bool {
+    // ASCII text contains no char >= U+0590, so skip the decode loop.
+    if text.is_ascii() {
+        return false;
+    }
     text.chars().any(is_rtl_or_bidi_char)
 }
 

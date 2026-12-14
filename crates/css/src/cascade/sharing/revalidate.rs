@@ -77,7 +77,7 @@ pub(super) fn revalidate(
             crate::cascade::profile::bump(&crate::cascade::profile::SHARE_CROSS, 1);
             crate::cascade::profile::bump(
                 &crate::cascade::profile::SHARE_CTX,
-                entry.context.len() as u64,
+                entry.context.as_ref().map_or(0, |c| c.len()) as u64,
             );
             crate::cascade::profile::bump(
                 &crate::cascade::profile::SHARE_CAND,
@@ -231,6 +231,11 @@ fn revalidate_cross_parent(
     same_position: bool,
     same_ancestor_positions: bool,
 ) -> bool {
+    // `can_share` builds the entry context before cross-parent revalidation.
+    let entry_context_results: &[ContextMatch] = entry
+        .context
+        .as_deref()
+        .expect("cross-parent revalidation requires built context");
     let trace = crate::cascade::profile::enabled();
     let same_ancestors = entry_context == node_context;
     if trace && !same_ancestors {
@@ -239,8 +244,7 @@ fn revalidate_cross_parent(
     for candidate in candidates {
         let pair = (candidate.rule, candidate.selector);
         // Pairs present in both lists are compared by the loop below.
-        if entry
-            .context
+        if entry_context_results
             .iter()
             .any(|&(rule, selector, _, _)| (rule, selector) == pair)
         {
@@ -278,7 +282,7 @@ fn revalidate_cross_parent(
             return false;
         }
     }
-    for &(rule, selector_index, source_matched, risk) in entry.context.iter() {
+    for &(rule, selector_index, source_matched, risk) in entry_context_results.iter() {
         let pair = (rule, selector_index);
         let in_node_list = candidates
             .iter()

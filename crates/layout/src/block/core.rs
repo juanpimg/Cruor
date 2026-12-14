@@ -245,12 +245,14 @@ pub(crate) fn layout_box_contents(
         is_root,
         children_layout.float_extent,
     );
-    layout_out_of_flow_children(
-        layout_box,
-        pos,
-        &children_layout.absolute_static_positions,
-        measurer,
-    );
+    if !children_layout.absolute_static_positions.is_empty() {
+        layout_out_of_flow_children(
+            layout_box,
+            pos,
+            &children_layout.absolute_static_positions,
+            measurer,
+        );
+    }
 }
 /// Layout results of a block container's children needed to finish the box.
 #[derive(Default)]
@@ -312,7 +314,13 @@ pub(crate) fn layout_block_children(
     let mut index = 0usize;
     while index < total_children {
         // Fan out contiguous runs of parallel-safe in-flow children once no float excludes them.
-        if parallel_workers > 1 && floats_bottom <= cb.y + flow {
+        // A container with fewer than MIN_PARALLEL_BLOCK_CHILDREN remaining children can
+        // never reach the fan-out threshold below, so skip the (potentially whole-subtree)
+        // parallel-safety scan in that case.
+        if parallel_workers > 1
+            && total_children - index >= super::parallel::MIN_PARALLEL_BLOCK_CHILDREN
+            && floats_bottom <= cb.y + flow
+        {
             let run_start = index;
             let mut run_end = run_start;
             while run_end < total_children {

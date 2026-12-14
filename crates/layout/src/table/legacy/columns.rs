@@ -1,5 +1,7 @@
 use super::*;
-use crate::block::IntrinsicMemo;
+use crate::block::{
+    IntrinsicMemo, intrinsic_content_widths, intrinsic_content_widths_uncached, is_inline_level,
+};
 
 /// Resolves the used `border-spacing` of a table box.
 ///
@@ -144,4 +146,21 @@ pub(super) fn compute_column_widths(
         }
     }
     (columns.len(), columns, percents)
+}
+
+/// Min/max content widths of a cell, including its own horizontal decoration.
+pub(super) fn cell_intrinsic_widths(
+    cell: &mut LayoutBox,
+    available_width: f32,
+    measurer: &dyn TextMeasurer,
+    memo: &IntrinsicMemo,
+) -> (f32, f32) {
+    resolve_horizontal_edges(cell, available_width);
+    let (minimum, maximum) = if cell.children.iter().all(is_inline_level) {
+        intrinsic_content_widths_uncached(cell, available_width, measurer)
+    } else {
+        intrinsic_content_widths(cell, available_width, measurer, memo)
+    };
+    // See the advanced path: an empty cell's intrinsic width is zero (#695).
+    crate::table::clamp_cell_max_width(cell, available_width, minimum.max(0.0), maximum.max(0.0))
 }

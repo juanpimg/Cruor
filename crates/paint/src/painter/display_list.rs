@@ -168,13 +168,15 @@ fn build_display_list_inner(
     parallel_threads: usize,
     alt_texts: Option<&HashMap<megi_core::NodeId, String>>,
 ) -> (DisplayList, Vec<HitRegion>) {
-    let effects_present = tree_has_effects(root);
+    let tree_flags = tree_paint_flags(root);
+    let effects_present = tree_flags.effects;
     let resources = PaintResources {
         images,
         backgrounds,
         regions,
         viewport,
         effects_present,
+        has_floats: tree_flags.has_floats,
         parallel_threads: parallel_threads.max(1),
         // Fresh budget per pass: no global static to reset or share (#2296).
         text_mask_collectors: AtomicUsize::new(0),
@@ -223,7 +225,11 @@ fn build_display_list_inner(
         // page background reports the root element.
         resources.record(viewport, root.node_id(), HitKind::Background);
     }
-    let (contexts, mut top_layer) = index_stacking_contexts(root, resources.effects_present);
+    let (contexts, mut top_layer) = if tree_flags.has_stacking_contexts {
+        index_stacking_contexts(root, resources.effects_present)
+    } else {
+        (HashMap::new(), Vec::new())
+    };
     paint_stacking_context(root, &mut list, skip, &resources, false, true, 0, &contexts);
     top_layer.sort_by_key(|dialog_box| dialog_box.top_layer_order);
     for dialog_box in top_layer {

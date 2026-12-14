@@ -4,8 +4,6 @@
 //! anything it references by `#id` has to be copied into it: SVG 2 §14.1 makes those
 //! references document-scoped, not fragment-local.
 
-use megi_core::Document;
-
 /// Copies the symbols a fragment references but does not define.
 ///
 /// SVG 2 §14.1 makes `#id` references document-scoped: a Bootstrap-style sprite
@@ -91,33 +89,6 @@ fn defined_ids(markup: &str) -> std::collections::HashSet<String> {
         index = start + len;
     }
     ids
-}
-
-/// Serialized markup of every element the document gives an `id`, for `<use>` resolution.
-pub(super) fn document_symbols(document: &Document) -> std::collections::HashMap<String, String> {
-    let mut symbols = std::collections::HashMap::new();
-    for node_id in document.descendants(document.root()) {
-        let Some(element) = document.node(node_id).as_element() else {
-            continue;
-        };
-        // `<use href="#id">` resolves against SVG elements in the document; an HTML
-        // element with an id cannot be a valid target and serializing its whole subtree
-        // made this scan O(document bytes) on pages with large ids (IANA table: 100 ms).
-        if element.namespace != megi_core::Namespace::Svg || element.local_name == "svg" {
-            continue;
-        }
-        let Some(id) = element.attributes.iter().find(|a| a.local_name == "id") else {
-            continue;
-        };
-        if symbols.contains_key(&id.value_str()) {
-            continue;
-        }
-        let markup = megi_html::serialize_outer_html(document, node_id);
-        if markup.len() <= super::MAX_INLINE_SVG_BYTES {
-            symbols.insert(id.value_str(), markup);
-        }
-    }
-    symbols
 }
 
 #[cfg(test)]

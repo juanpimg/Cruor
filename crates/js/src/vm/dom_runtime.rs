@@ -86,7 +86,7 @@ impl DomRuntime {
                     shape
                         .props
                         .iter()
-                        .filter_map(|(&key, &slot)| {
+                        .filter_map(|&(key, slot)| {
                             obj.slots
                                 .get(slot as usize)
                                 .copied()
@@ -124,7 +124,7 @@ impl DomRuntime {
                 let mut saved = Vec::new();
                 if let Some(global) = vm.heap.object(vm.global_obj) {
                     let shape = vm.heap.shape(global.shape);
-                    for (&key, &slot) in &shape.props {
+                    for &(key, slot) in &shape.props {
                         if let Some(value) = global.slots.get(slot as usize).copied() {
                             saved.push((vm.heap.get_str(key), value));
                         }
@@ -147,10 +147,18 @@ impl DomRuntime {
                     continue;
                 }
                 let key = vm.heap.intern(&name);
-                let unchanged = vm
-                    .heap
-                    .get_prop(vm.global_obj, key)
-                    .is_some_and(|(current, _)| current == value);
+                // Raw own-slot read instead of get_prop: get_prop on a
+                // lazy accessor global would invoke its getter (firing
+                // __megiInstallLateGap, which runs the whole late body)
+                // just to compare values. The shape read compares the
+                // stored slot directly and fires nothing.
+                let unchanged = vm.heap.object(vm.global_obj).is_some_and(|global| {
+                    let shape = vm.heap.shape(global.shape);
+                    shape
+                        .slot_of(key)
+                        .and_then(|slot| global.slots.get(slot as usize).copied())
+                        .is_some_and(|current| current == value)
+                });
                 if !unchanged {
                     vm.heap.set_prop(vm.global_obj, key, value);
                 }
@@ -242,77 +250,6 @@ impl DomRuntime {
         Ok(value.format(&self.vm.heap))
     }
 
-    /// Runs queued timers, microtasks, and resolved `Promise` continuations.
-    /// Describes a VM error via the thrown object's `name`/`message` so the
-    /// embedder sees `TypeError: ...` instead of a heap handle (Test262 §5.2).
-    pub fn describe_error(&self, error: &VmError) -> String {
-        if let VmError::Thrown(Value::Obj(id)) = error {
-            let name = self
-                .vm
-                .heap
-                .find_prop_name(*id, "name")
-                .map(|value| value.format(&self.vm.heap))
-                .unwrap_or_else(|| "Error".to_owned());
-            let message = self
-                .vm
-                .heap
-                .find_prop_name(*id, "message")
-                .map(|value| value.format(&self.vm.heap));
-            return match message {
-                Some(message) if !message.is_empty() => format!("{name}: {message}"),
-                _ => name,
-            };
-        }
-        error.to_string()
-    }
-
-    /// HTML §8.1.3.7.6: an uncaught exception reaches `window.onerror`.
-    pub fn dispatch_uncaught_error(&mut self, message: &str) -> Result<(), VmError> {
-        let key = self.vm.heap.intern("onerror");
-        let handler = self
-            .vm
-            .heap
-            .get_prop(self.vm.global_obj, key)
-            .map(|(value, _)| value);
-        if let Some(Value::Func(func)) = handler {
-            let message_value = self.vm.heap.intern(message);
-            self.vm.call_callback_with_this(
-                func,
-                Value::Obj(self.vm.global_obj),
-                vec![Value::Str(message_value)],
-            );
-        }
-        Ok(())
-    }
-
-    /// Delivers queued WebSocket open errors to their JS `onerror` handlers.
-    pub fn drain_ws_errors(&mut self) -> Result<(), VmError> {
-        let errors = std::mem::take(
-            &mut self
-                .host_state
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .ws_errors,
-        );
-        for (object, message) in errors {
-            let key = self.vm.heap.intern("onerror");
-            let handler = self.vm.heap.get_prop(object, key).map(|(value, _)| value);
-            if let Some(Value::Func(func)) = handler {
-                let state_key = self.vm.heap.intern("readyState");
-                self.vm.heap.set_prop(object, state_key, Value::Int(3));
-                let event = self.vm.heap.alloc_object(None);
-                let message_key = self.vm.heap.intern("message");
-                let message_value = self.vm.heap.intern(&message);
-                self.vm
-                    .heap
-                    .set_prop(event, message_key, Value::Str(message_value));
-                self.vm
-                    .call_callback_with_this(func, Value::Obj(object), vec![Value::Obj(event)]);
-            }
-        }
-        Ok(())
-    }
-
     pub fn run_timers(&mut self) {
         self.vm.run_timers();
         // Deferred (AbortSignal) fetches settle at this checkpoint too.
@@ -337,6 +274,27 @@ impl DomRuntime {
     /// MutationObserver delivery rides the same checkpoint (DOM §4.4.1),
     /// repeating until a full round produces no records (bounded).
     pub fn run_microtasks(&mut self) {
+        // Fast path: nothing queued anywhere (the common case after a
+        // classic script with no promise/microtask work). Avoids six
+        // host-state locks + observer/reaction polls per checkpoint.
+        // `vm.run_microtasks()` itself is cheap when its queue is empty,
+        // but the pollers below take locks and touch the document.
+        {
+            let st = self
+                .host_state
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            if st.mutation_registrations.is_empty()
+                && st.custom_reactions.is_empty()
+                && st.pending_fetches.is_empty()
+                && st.pending_xhrs.is_empty()
+                && st.intersection_registrations.is_empty()
+                && st.pending_dialog_events.is_empty()
+                && self.vm.microtasks.is_empty()
+            {
+                return;
+            }
+        }
         for _ in 0..100 {
             self.vm.run_microtasks();
             let fetched = super::dom_fetch::drain_pending_fetches(&mut self.vm, &self.host_state);
@@ -371,17 +329,6 @@ impl DomRuntime {
         }
     }
 
-    /// Returns captured `console.log` lines (WTF-16 units).
-    #[must_use]
-    pub fn console_output(&self) -> &[Vec<u16>] {
-        self.vm.console_output()
-    }
-
-    /// Drains captured `console.log` lines (WTF-16 units).
-    pub fn drain_console(&mut self) -> Vec<Vec<u16>> {
-        self.vm.drain_console()
-    }
-
     /// Borrows the live document guard (ADR-002: Boa-free runtime).
     #[cfg_attr(not(feature = "native-vm"), allow(dead_code))]
     pub(crate) fn document_guard(&self) -> std::sync::MutexGuard<'_, Document> {
@@ -400,16 +347,6 @@ impl DomRuntime {
     pub fn replace_document(&mut self, new_doc: Document) -> Document {
         let mut guard = self.doc.lock().unwrap_or_else(PoisonError::into_inner);
         std::mem::replace(&mut *guard, new_doc)
-    }
-
-    /// Dispatches a synthetic DOM event from Rust (`None` targets `window`).
-    pub fn dispatch_event_from_host(
-        &mut self,
-        target: ListenerTarget,
-        event_type: &str,
-        bubbles: bool,
-    ) -> Result<bool, VmError> {
-        self.dispatch_ui_event_from_host(target, event_type, bubbles, true, &UiEventFields::Simple)
     }
 
     /// Dispatches a structured UI event from Rust to JS listeners.
@@ -433,15 +370,5 @@ impl DomRuntime {
                 extra: fields,
             },
         )
-    }
-
-    /// Consumes the runtime and returns the mutated [`Document`].
-    #[must_use]
-    pub fn into_document(self) -> Document {
-        drop(self.vm);
-        match Arc::try_unwrap(self.doc) {
-            Ok(mutex) => mutex.into_inner().unwrap_or_else(PoisonError::into_inner),
-            Err(arc) => arc.lock().unwrap_or_else(PoisonError::into_inner).clone(),
-        }
     }
 }

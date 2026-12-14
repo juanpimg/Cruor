@@ -326,6 +326,17 @@ mod tests {
     }
 
     #[test]
+    fn uncached_probe_matches_memoized_widths() {
+        let measurer = CountingMeasurer::new();
+        let tree = nested_tree();
+        let memo = IntrinsicMemo::with_verify_flag(false);
+        let cached = intrinsic_content_widths(&tree, 320.0, &measurer, &memo);
+        let uncached = crate::block::intrinsic_content_widths_uncached(&tree, 320.0, &measurer);
+        assert_eq!(cached.0.to_bits(), uncached.0.to_bits());
+        assert_eq!(cached.1.to_bits(), uncached.1.to_bits());
+    }
+
+    #[test]
     fn a_probe_at_a_different_available_width_is_not_answered_by_the_memo() {
         let measurer = CountingMeasurer::new();
         // A percentage padding makes the contribution depend on the width.

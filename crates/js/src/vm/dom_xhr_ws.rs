@@ -2,6 +2,8 @@
 //! `dom_net_canvas` for the per-file size cap.
 
 use std::sync::{Arc, Mutex, PoisonError};
+
+#[cfg(feature = "native-vm")]
 use std::time::Instant;
 
 use megi_core::Document;

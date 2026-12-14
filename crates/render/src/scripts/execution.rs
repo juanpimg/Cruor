@@ -74,15 +74,24 @@ pub fn execute_scripts(
 
     let trace_phases = std::env::var_os("MEGI_TRACE_PHASES").is_some();
     let setup_started = std::time::Instant::now();
-    // Keep the original document so a runtime-construction failure is not fatal.
+    // Move (don't clone) the document into the runtime: the clone cost
+    // grows linearly with document size (~33 ms on wiki_tls_en's 11.7k
+    // elements). Nothing reads `execution.document` while scripting runs,
+    // and the runtime hands its (script-mutated) document back before
+    // this returns. Runtime construction is infallible today
+    // (`DomRuntime::new` cannot fail), so the error arm below only ever
+    // continues with the empty placeholder the take left behind.
     let document_url_string = document_url.as_str().to_owned();
     let runtime_result = match host.script_source_cache.as_ref() {
         Some(cache) => megi_js::JsRuntime::with_document_and_source_cache(
-            execution.document.clone(),
+            std::mem::take(&mut execution.document),
             document_url_string,
             Arc::clone(cache),
         ),
-        None => megi_js::JsRuntime::with_document(execution.document.clone(), document_url_string),
+        None => megi_js::JsRuntime::with_document(
+            std::mem::take(&mut execution.document),
+            document_url_string,
+        ),
     };
     let mut runtime = match runtime_result {
         Ok(runtime) => runtime,

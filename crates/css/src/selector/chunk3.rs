@@ -30,7 +30,34 @@ impl CompoundSelector {
         if self.pseudo_element.is_some() {
             return false;
         }
-        self.matches_inner(doc, node_id, false)
+        // Memoized for the current style pass (see MATCH_MEMO in chunk1):
+        // ancestor compounds repeat across the candidates of many
+        // elements. Only consult/populate the memo inside a match scope
+        // (a style pass or a budget-wrapped top-level match): direct
+        // callers may mutate the document between calls. Results computed
+        // under an exhausted match budget are unproven (`false` may mean
+        // "gave up") and are never cached.
+        let memo_active = MATCH_DEPTH.with(|depth| depth.get() > 0)
+            || MATCH_PASS_DEPTH.with(|depth| depth.get() > 0);
+        if !memo_active {
+            return self.matches_inner(doc, node_id, false);
+        }
+        let shadow = shadow_context();
+        let key = (
+            std::ptr::from_ref(self) as usize,
+            node_id,
+            shadow.host,
+            shadow.slot,
+            scope_root(),
+        );
+        if let Some(hit) = MATCH_MEMO.with(|memo| memo.borrow().get(&key).copied()) {
+            return hit;
+        }
+        let result = self.matches_inner(doc, node_id, false);
+        if !match_budget_exhausted() {
+            MATCH_MEMO.with(|memo| memo.borrow_mut().insert(key, result));
+        }
+        result
     }
 
     pub(crate) fn matches_for_backdrop(&self, doc: &Document, node_id: NodeId) -> bool {

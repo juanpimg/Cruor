@@ -254,7 +254,7 @@ impl Vm {
         let func_id = self.heap.alloc_function(super::heap::JsFunction {
             name: None,
             params: Vec::new(),
-            body: FuncBody::Compiled(chunk_id),
+            body: FuncBody::Compiled(chunk_id, None),
             captured_env: None,
             prototype: None,
             bound_this: None,
@@ -350,20 +350,80 @@ impl Vm {
 
     pub(super) fn ensure_compiled(&mut self, func_id: FuncId) -> Result<ChunkId, VmError> {
         let (source_id, span, params) = match &self.heap.function(func_id).expect("func").body {
-            FuncBody::Compiled(id) => return Ok(*id),
+            FuncBody::Compiled(id, _) => return Ok(*id),
             FuncBody::Lazy { source_id, span } => (
                 *source_id,
                 *span,
                 self.heap.function(func_id).expect("func").params.clone(),
             ),
         };
+        // One pass over the function arena collects both facts the old
+        // code looked up in two separate O(N) scans (and repeated for
+        // every lazy compile, so the cost grew with every closure the
+        // page had created):
+        // - `existing`: a sibling clone of this same lazy body may
+        //   already be compiled (prelude IIFEs run once as top-level
+        //   chunks and again as lazy closures through their accessors).
+        //   Params must match; the first match in arena order wins.
+        // - `lazy_clones`: still-lazy clones of this span, synced to
+        //   the chunk built below (see the sync loop after compile).
+        let mut existing: Option<ChunkId> = None;
+        let mut lazy_clones: Vec<FuncId> = Vec::new();
+        for (index, other) in self.heap.functions.iter().enumerate() {
+            match &other.body {
+                FuncBody::Lazy {
+                    source_id: os,
+                    span: ospan,
+                } if *os == source_id && *ospan == span => {
+                    lazy_clones.push(FuncId(index as u32));
+                }
+                FuncBody::Compiled(id, Some((os, ospan)))
+                    if existing.is_none()
+                        && *os == source_id
+                        && *ospan == span
+                        && other.params == params =>
+                {
+                    existing = Some(*id);
+                }
+                _ => {}
+            }
+        }
+        if let Some(existing) = existing {
+            self.heap.function_mut(func_id).expect("func").body =
+                FuncBody::Compiled(existing, Some((source_id, span)));
+            return Ok(existing);
+        }
         let stmts = parse_function_body(self.heap.get_source(source_id), span, true)?;
         // Async bodies are parsed eagerly, so a lazy body is never async.
         let (chunk_id, summary) =
             compile_function(&mut self.heap, source_id, &params, &stmts, false)?;
         self.stats.lazy_functions_compiled += 1;
         self.stats.lazy_functions_skipped += summary.lazy_skipped;
-        self.heap.function_mut(func_id).expect("func").body = FuncBody::Compiled(chunk_id);
+        self.heap.function_mut(func_id).expect("func").body =
+            FuncBody::Compiled(chunk_id, Some((source_id, span)));
+        // Closures cloned from this template (MakeClosure copies the Lazy
+        // body) would otherwise each re-parse/re-compile the same body on
+        // first call. Point every still-lazy clone of the same span at the
+        // chunk just built: the chunk is body-only (env comes from
+        // captured_env), so sharing it is safe. This only fires when a
+        // body is actually called, unlike forcing compilation at clone
+        // time, which regressed setup by ~15 ms (measured, reverted).
+        // `lazy_clones` was collected in the pass above; re-validate by
+        // body in case the arena changed during compilation.
+        for clone_id in lazy_clones {
+            if clone_id != func_id
+                && let Some(other) = self.heap.function_mut(clone_id)
+                && matches!(
+                    &other.body,
+                    FuncBody::Lazy {
+                        source_id: os,
+                        span: ospan,
+                    } if *os == source_id && *ospan == span
+                )
+            {
+                other.body = FuncBody::Compiled(chunk_id, Some((source_id, span)));
+            }
+        }
         Ok(chunk_id)
     }
 

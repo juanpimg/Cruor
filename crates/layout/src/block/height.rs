@@ -32,8 +32,8 @@ pub(crate) fn calculate_block_height(
 
     // CSS 2.2 §10.6.7: the height of a formatting context root encloses its floats.
     if definite_height.is_none()
-        && (is_root || establishes_independent_formatting_context(layout_box))
         && let Some(extent) = float_extent
+        && (is_root || establishes_independent_formatting_context(layout_box))
     {
         content_height = content_height.max(extent);
     }
@@ -75,19 +75,28 @@ pub(crate) fn intrinsic_content_height(layout_box: &LayoutBox, is_root: bool) ->
     // contribute to the parent's automatic height, and they must not hide the in-flow
     // content either (CSS 2.2 §10.6.3): Wikipedia's Vector 2022 tabs place an absolutely
     // positioned `::after` underline next to the line box of the label.
-    let in_flow: Vec<&LayoutBox> = layout_box
-        .children
-        .iter()
-        .filter(|child| is_in_flow(child))
-        .collect();
-    if in_flow.is_empty() {
+    let mut in_flow_count = 0usize;
+    let mut all_line_boxes = true;
+    let mut last_line_box: Option<&LayoutBox> = None;
+    for child in &layout_box.children {
+        if !is_in_flow(child) {
+            continue;
+        }
+        in_flow_count += 1;
+        if child.is_line_box() {
+            last_line_box = Some(child);
+        } else {
+            all_line_boxes = false;
+        }
+    }
+    if in_flow_count == 0 {
         return 0.0;
     }
 
     // Inline formatting context: the content height is the bottom edge of the last line
     // box (CSS 2.2 §10.6.3, last applicable case).
-    if in_flow.iter().all(|child| child.is_line_box()) {
-        let last = in_flow.last().expect("non-empty filtered above");
+    if all_line_boxes {
+        let last = last_line_box.expect("non-empty in-flow children above");
         return (last.dimensions.content.y + last.dimensions.content.height
             - layout_box.dimensions.content.y)
             .max(0.0);

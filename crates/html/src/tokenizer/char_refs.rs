@@ -5,6 +5,31 @@ use crate::input_stream::{is_control_character_in_stream, is_noncharacter, is_su
 
 use crate::entities::NAMED_ENTITIES;
 
+/// Name → code points lookup for named character references, built once
+/// from [`NAMED_ENTITIES`] (no duplicate names exist in the table), plus
+/// the longest entity name. Longest-prefix probing of this map replaces
+/// the previous linear scan over all 2,231 entries per `&` (issue #633's
+/// first-byte filter still visited every entry).
+fn named_entity_map() -> (
+    &'static std::collections::HashMap<&'static str, &'static [u32]>,
+    usize,
+) {
+    static MAP: std::sync::OnceLock<(
+        std::collections::HashMap<&'static str, &'static [u32]>,
+        usize,
+    )> = std::sync::OnceLock::new();
+    let (map, max_len) = MAP.get_or_init(|| {
+        let mut map = std::collections::HashMap::with_capacity(NAMED_ENTITIES.len());
+        let mut max_len = 0usize;
+        for &(name, cps) in NAMED_ENTITIES {
+            max_len = max_len.max(name.len());
+            map.entry(name).or_insert(cps);
+        }
+        (map, max_len)
+    });
+    (map, *max_len)
+}
+
 /// Windows-1252 replacement table for numeric character references `0x80..=0x9F` (§13.2.5.84).
 const NUMERIC_REPLACEMENT_TABLE: [(u32, u32); 27] = [
     (0x80, 0x20AC),
@@ -85,21 +110,42 @@ impl Tokenizer {
                 let start_pos = self.pos;
                 let mut best_match: Option<(&str, &[u32])> = None;
 
-                // First-byte dispatch (issue #633): only consider entities whose first
-                // byte matches the input's first byte after `&`, avoiding a full
-                // 2.2k-entry scan on every miss.
-                let first_byte = self.input.get(self.pos).copied();
-                for &(name, cps) in NAMED_ENTITIES {
-                    if let Some(fb) = first_byte
-                        && !name.is_empty()
-                        && name.as_bytes()[0] != fb as u8
-                    {
-                        continue;
+                // Longest-prefix match via the entity map: entity names are
+                // ASCII alphanumerics plus an optional trailing ';', so the
+                // longest candidate is bounded by the alnum run (plus ';')
+                // at the cursor. Probing lengths downward finds the same
+                // longest match the full table scan did.
+                let (entities, max_name_len) = named_entity_map();
+                let mut run_end = start_pos;
+                while run_end < self.input.len() && run_end - start_pos < max_name_len {
+                    let cp = self.input[run_end];
+                    if cp <= 0x7F && (cp as u8).is_ascii_alphanumeric() {
+                        run_end += 1;
+                    } else {
+                        break;
                     }
-                    if self.peek_slice_ascii_eq(name, false)
-                        && best_match.is_none_or(|(prev_name, _)| name.len() > prev_name.len())
+                }
+                let has_semi = self.input.get(run_end) == Some(&0x3B);
+                let max_try = (run_end - start_pos + usize::from(has_semi)).min(max_name_len);
+                if max_try > 0 {
+                    let mut key_buf = [0u8; 40];
+                    for (i, &cp) in self.input[start_pos..start_pos + max_try]
+                        .iter()
+                        .enumerate()
                     {
-                        best_match = Some((name, cps));
+                        key_buf[i] = cp as u8;
+                    }
+                    for len in (1..=max_try).rev() {
+                        // The run is ASCII alphanumerics plus at most one
+                        // trailing ';', so every prefix is valid UTF-8. The
+                        // canonical table name (from `get_key_value`) is
+                        // 'static and outlives the stack buffer.
+                        if let Ok(key) = std::str::from_utf8(&key_buf[..len])
+                            && let Some((&name, &cps)) = entities.get_key_value(key)
+                        {
+                            best_match = Some((name, cps));
+                            break;
+                        }
                     }
                 }
 

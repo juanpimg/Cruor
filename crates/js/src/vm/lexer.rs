@@ -107,7 +107,10 @@ impl<'a> Lexer<'a> {
         // expression. Without this, quantifier braces inside regexes
         // (`/{2,3}/`, `/[.{}]/`) corrupt the depth count.
         let mut prev_byte: Option<u8> = None;
-        let mut prev_word: Vec<u8> = Vec::new();
+        // Byte range of the last identifier word in `self.src` (fed to
+        // `regex_allowed_here` by slice instead of a scratch Vec pushed
+        // byte by byte; (0, 0) means no word, exactly like a cleared Vec).
+        let mut prev_word: (usize, usize) = (0, 0);
 
         while let Some(&b) = self.src.get(self.pos) {
             match b {
@@ -115,7 +118,7 @@ impl<'a> Lexer<'a> {
                     depth += 1;
                     self.pos += 1;
                     prev_byte = Some(b'{');
-                    prev_word.clear();
+                    prev_word = (0, 0);
                 }
                 b'}' => {
                     depth -= 1;
@@ -124,43 +127,43 @@ impl<'a> Lexer<'a> {
                         return Ok(Span::new(start, self.pos as u32));
                     }
                     prev_byte = Some(b'}');
-                    prev_word.clear();
+                    prev_word = (0, 0);
                 }
                 b'\'' | b'"' => {
                     self.scan_string(b)?;
                     prev_byte = Some(b'"');
-                    prev_word.clear();
+                    prev_word = (0, 0);
                 }
                 b'`' => {
                     self.scan_template_raw()?;
                     prev_byte = Some(b'`');
-                    prev_word.clear();
+                    prev_word = (0, 0);
                 }
                 b'/' if self.src.get(self.pos + 1) == Some(&b'/') => self.skip_line_comment(),
                 b'/' if self.src.get(self.pos + 1) == Some(&b'*') => {
                     self.skip_block_comment()?;
                 }
-                b'/' if regex_allowed_here(prev_byte, &prev_word) => {
+                b'/' if regex_allowed_here(prev_byte, &self.src[prev_word.0..prev_word.1]) => {
                     self.scan_regex_literal()?;
                     prev_byte = Some(b'/');
-                    prev_word.clear();
+                    prev_word = (0, 0);
                 }
                 b'/' => {
                     self.pos += 1;
                     prev_byte = Some(b'/');
-                    prev_word.clear();
+                    prev_word = (0, 0);
                 }
                 b'A'..=b'Z' | b'a'..=b'z' | b'_' | b'$' => {
-                    prev_word.clear();
+                    let word_start = self.pos;
                     while let Some(&c) = self.src.get(self.pos) {
                         if c.is_ascii_alphanumeric() || c == b'_' || c == b'$' {
-                            prev_word.push(c);
                             prev_byte = Some(c);
                             self.pos += 1;
                         } else {
                             break;
                         }
                     }
+                    prev_word = (word_start, self.pos);
                 }
                 b'0'..=b'9' => {
                     while let Some(&c) = self.src.get(self.pos) {
@@ -171,14 +174,14 @@ impl<'a> Lexer<'a> {
                             break;
                         }
                     }
-                    prev_word.clear();
+                    prev_word = (0, 0);
                 }
                 b' ' | b'\t' | b'\n' | b'\r' | 0x0B | 0x0C => {
                     self.pos += 1;
                 }
                 _ => {
                     prev_byte = Some(b);
-                    prev_word.clear();
+                    prev_word = (0, 0);
                     self.pos += 1;
                 }
             }
@@ -254,7 +257,9 @@ impl<'a> Lexer<'a> {
     fn scan_string(&mut self, quote: u8) -> Result<(), VmError> {
         let start = self.pos as u32;
         self.pos += 1;
-        while let Some(&b) = self.src.get(self.pos) {
+        let src = self.src;
+        while self.pos < src.len() {
+            let b = src[self.pos];
             if b == quote {
                 self.pos += 1;
                 return Ok(());
@@ -274,7 +279,9 @@ impl<'a> Lexer<'a> {
     fn scan_template_raw(&mut self) -> Result<(), VmError> {
         let start = self.pos as u32;
         self.pos += 1;
-        while let Some(&b) = self.src.get(self.pos) {
+        let src = self.src;
+        while self.pos < src.len() {
+            let b = src[self.pos];
             if b == b'`' {
                 self.pos += 1;
                 return Ok(());
@@ -283,7 +290,7 @@ impl<'a> Lexer<'a> {
                 self.pos += 2;
                 continue;
             }
-            if b == b'$' && self.src.get(self.pos + 1) == Some(&b'{') {
+            if b == b'$' && src.get(self.pos + 1) == Some(&b'{') {
                 self.pos += 1;
                 self.skip_braced_body()?;
                 continue;

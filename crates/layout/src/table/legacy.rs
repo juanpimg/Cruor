@@ -8,8 +8,8 @@
 use super::MAX_TABLE_COLUMNS;
 
 use crate::block::{
-    IntrinsicMemo, PositioningContext, intrinsic_content_widths, layout_box_contents,
-    resolve_horizontal_edges, resolve_vertical_edges, translate_box,
+    PositioningContext, layout_box_contents, resolve_horizontal_edges, resolve_vertical_edges,
+    translate_box,
 };
 use crate::box_tree::{BoxType, LayoutBox};
 use crate::inline::TextMeasurer;
@@ -41,6 +41,7 @@ struct RowLayoutCtx<'a> {
     grid_x: f32,
     grid_width: f32,
     table_content_width: f32,
+    reuse_cell_horizontal_edges: bool,
     measurer: &'a dyn TextMeasurer,
     pos: PositioningContext<'a>,
     row_top: f32,
@@ -199,6 +200,7 @@ pub(super) fn layout_table(
     table.dimensions.content.width = table_content_width;
 
     // ---- 4. Rows and cells -----------------------------------------------------
+    let reuse_cell_horizontal_edges = table_content_width.to_bits() == available_width.to_bits();
     let mut ctx = RowLayoutCtx {
         column_widths: &column_widths,
         column_count,
@@ -207,6 +209,7 @@ pub(super) fn layout_table(
         grid_x: table_x + spacing_h,
         grid_width: (table_content_width - 2.0 * spacing_h).max(0.0),
         table_content_width,
+        reuse_cell_horizontal_edges,
         measurer,
         pos,
         row_top: y + spacing_v,
@@ -323,7 +326,9 @@ fn layout_row(ctx: &mut RowLayoutCtx<'_>, row: &mut LayoutBox) -> f32 {
             + ctx.spacing_h * start as f32;
 
         resolve_vertical_edges(cell, ctx.table_content_width);
-        resolve_horizontal_edges(cell, ctx.table_content_width);
+        if !ctx.reuse_cell_horizontal_edges {
+            resolve_horizontal_edges(cell, ctx.table_content_width);
+        }
         let edges_h = cell.dimensions.padding.left
             + cell.dimensions.padding.right
             + cell.dimensions.border.left
@@ -362,6 +367,9 @@ fn layout_row(ctx: &mut RowLayoutCtx<'_>, row: &mut LayoutBox) -> f32 {
             + cell.dimensions.border.bottom;
         let content_height = (row_height - edges_v).max(0.0);
         let intrinsic_height = cell.dimensions.content.height;
+        if content_height.to_bits() == intrinsic_height.to_bits() {
+            continue;
+        }
         let offset = match cell
             .style
             .as_ref()
@@ -479,17 +487,4 @@ pub(super) fn count_rows(table: &LayoutBox) -> usize {
         }
     }
     count
-}
-
-/// Min/max content widths of a cell, including its own horizontal decoration.
-pub(super) fn cell_intrinsic_widths(
-    cell: &mut LayoutBox,
-    available_width: f32,
-    measurer: &dyn TextMeasurer,
-    memo: &IntrinsicMemo,
-) -> (f32, f32) {
-    resolve_horizontal_edges(cell, available_width);
-    let (minimum, maximum) = intrinsic_content_widths(cell, available_width, measurer, memo);
-    // See the advanced path: an empty cell's intrinsic width is zero (#695).
-    super::clamp_cell_max_width(cell, available_width, minimum.max(0.0), maximum.max(0.0))
 }

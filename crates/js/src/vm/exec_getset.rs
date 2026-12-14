@@ -109,7 +109,7 @@ impl Vm {
                         super::exec_typed_array::typed_array_method(&self.heap.get_str(key))
                 {
                     Value::NativeFunc(id)
-                } else if self.heap.get_str(key) == "buffer"
+                } else if self.heap.str_eq_ascii(key, "buffer")
                     && let Some(kind) = self.heap.object(obj_id).map(|o| o.bytes_kind)
                     && kind != super::typed_data::KIND_ARRAY_BUFFER
                     && let Some((root, _, _)) = self.heap.byte_view(obj_id)
@@ -131,19 +131,19 @@ impl Vm {
                         chunk.ic_slots[ic_idx as usize].slot = slot;
                     }
                     found
-                } else if self.heap.get_str(key) == "toString"
+                } else if self.heap.str_eq_ascii(key, "toString")
                     && self.heap.find_prop_name(obj_id, "__megiSymbol").is_some()
                 {
                     Value::NativeFunc(521)
-                } else if self.heap.get_str(key) == "toString"
+                } else if self.heap.str_eq_ascii(key, "toString")
                     && self.heap.find_prop_name(obj_id, "__megiDate").is_some()
                 {
                     Value::NativeFunc(528)
-                } else if self.heap.get_str(key) == "toString"
+                } else if self.heap.str_eq_ascii(key, "toString")
                     && self.heap.own_prop_count(obj_id) == 0
                 {
                     Value::NativeFunc(529)
-                } else if self.heap.get_str(key) == "hasOwnProperty" {
+                } else if self.heap.str_eq_ascii(key, "hasOwnProperty") {
                     Value::NativeFunc(517)
                 } else if let Some(found) = {
                     let name = self.heap.get_str(key);
@@ -158,46 +158,83 @@ impl Vm {
             }
             Value::NativeFunc(101) => self.promise_ctor_prop(key),
             Value::NativeFunc(fid) => self.native_func_prop(fid, key),
-            Value::Str(sid) => match &*self.heap.get_str(key) {
-                "length" => Value::Int(self.heap.get_units(sid).len() as i32),
-                "charAt" => Value::NativeFunc(20),
-                "slice" => Value::NativeFunc(21),
-                "indexOf" => Value::NativeFunc(22),
-                "lastIndexOf" => Value::NativeFunc(1083),
-                "toUpperCase" => Value::NativeFunc(23),
-                "toLowerCase" => Value::NativeFunc(24),
-                "trim" => Value::NativeFunc(25),
-                "includes" => Value::NativeFunc(26),
-                "split" => Value::NativeFunc(27),
-                "charCodeAt" => Value::NativeFunc(40),
-                "substring" => Value::NativeFunc(41),
-                "startsWith" => Value::NativeFunc(42),
-                "endsWith" => Value::NativeFunc(43),
-                "padStart" => Value::NativeFunc(44),
-                "replace" => Value::NativeFunc(45),
-                "match" => Value::NativeFunc(607),
-                "trimStart" => Value::NativeFunc(112),
-                "trimEnd" => Value::NativeFunc(113),
-                "repeat" => Value::NativeFunc(114),
-                "at" => Value::NativeFunc(116),
-                "padEnd" => Value::NativeFunc(115),
-                "valueOf" => Value::NativeFunc(643),
-                _ => Value::Undefined,
-            },
-            Value::Int(_) | Value::Num(_) => match &*self.heap.get_str(key) {
-                "toString" => Value::NativeFunc(639),
-                "toLocaleString" => Value::NativeFunc(1104),
-                "toFixed" => Value::NativeFunc(640),
-                "toPrecision" => Value::NativeFunc(641),
-                "toExponential" => Value::NativeFunc(642),
-                "valueOf" => Value::NativeFunc(643),
-                _ => Value::Undefined,
-            },
-            Value::Bool(_) => match &*self.heap.get_str(key) {
-                "toString" => Value::NativeFunc(639),
-                "valueOf" => Value::NativeFunc(643),
-                _ => Value::Undefined,
-            },
+            Value::Str(sid) => {
+                if self.heap.str_eq_ascii(key, "length") {
+                    Value::Int(self.heap.get_units(sid).len() as i32)
+                } else if self.heap.str_eq_ascii(key, "charAt") {
+                    Value::NativeFunc(20)
+                } else if self.heap.str_eq_ascii(key, "slice") {
+                    Value::NativeFunc(21)
+                } else if self.heap.str_eq_ascii(key, "indexOf") {
+                    Value::NativeFunc(22)
+                } else if self.heap.str_eq_ascii(key, "lastIndexOf") {
+                    Value::NativeFunc(1083)
+                } else if self.heap.str_eq_ascii(key, "toUpperCase") {
+                    Value::NativeFunc(23)
+                } else if self.heap.str_eq_ascii(key, "toLowerCase") {
+                    Value::NativeFunc(24)
+                } else if self.heap.str_eq_ascii(key, "trim") {
+                    Value::NativeFunc(25)
+                } else if self.heap.str_eq_ascii(key, "includes") {
+                    Value::NativeFunc(26)
+                } else if self.heap.str_eq_ascii(key, "split") {
+                    Value::NativeFunc(27)
+                } else if self.heap.str_eq_ascii(key, "charCodeAt") {
+                    Value::NativeFunc(40)
+                } else if self.heap.str_eq_ascii(key, "substring") {
+                    Value::NativeFunc(41)
+                } else if self.heap.str_eq_ascii(key, "startsWith") {
+                    Value::NativeFunc(42)
+                } else if self.heap.str_eq_ascii(key, "endsWith") {
+                    Value::NativeFunc(43)
+                } else if self.heap.str_eq_ascii(key, "padStart") {
+                    Value::NativeFunc(44)
+                } else if self.heap.str_eq_ascii(key, "replace") {
+                    Value::NativeFunc(45)
+                } else if self.heap.str_eq_ascii(key, "match") {
+                    Value::NativeFunc(607)
+                } else if self.heap.str_eq_ascii(key, "trimStart") {
+                    Value::NativeFunc(112)
+                } else if self.heap.str_eq_ascii(key, "trimEnd") {
+                    Value::NativeFunc(113)
+                } else if self.heap.str_eq_ascii(key, "repeat") {
+                    Value::NativeFunc(114)
+                } else if self.heap.str_eq_ascii(key, "at") {
+                    Value::NativeFunc(116)
+                } else if self.heap.str_eq_ascii(key, "padEnd") {
+                    Value::NativeFunc(115)
+                } else if self.heap.str_eq_ascii(key, "valueOf") {
+                    Value::NativeFunc(643)
+                } else {
+                    Value::Undefined
+                }
+            }
+            Value::Int(_) | Value::Num(_) => {
+                if self.heap.str_eq_ascii(key, "toString") {
+                    Value::NativeFunc(639)
+                } else if self.heap.str_eq_ascii(key, "toLocaleString") {
+                    Value::NativeFunc(1104)
+                } else if self.heap.str_eq_ascii(key, "toFixed") {
+                    Value::NativeFunc(640)
+                } else if self.heap.str_eq_ascii(key, "toPrecision") {
+                    Value::NativeFunc(641)
+                } else if self.heap.str_eq_ascii(key, "toExponential") {
+                    Value::NativeFunc(642)
+                } else if self.heap.str_eq_ascii(key, "valueOf") {
+                    Value::NativeFunc(643)
+                } else {
+                    Value::Undefined
+                }
+            }
+            Value::Bool(_) => {
+                if self.heap.str_eq_ascii(key, "toString") {
+                    Value::NativeFunc(639)
+                } else if self.heap.str_eq_ascii(key, "valueOf") {
+                    Value::NativeFunc(643)
+                } else {
+                    Value::Undefined
+                }
+            }
             Value::Func(fid) => self.exec_get_func_prop(fid, key),
             _ => Value::Undefined,
         };

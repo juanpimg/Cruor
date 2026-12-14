@@ -15,7 +15,7 @@ fn property(this_val: Value, name: &str, heap: &Heap) -> Option<Value> {
     };
     let obj = heap.object(id)?;
     let shape = heap.shape(obj.shape);
-    for (&key, &slot) in &shape.props {
+    for &(key, slot) in &shape.props {
         if heap.get_str(key) == name {
             return obj.slots.get(slot as usize).copied();
         }

@@ -85,6 +85,9 @@ pub(crate) struct Candidate {
     /// Structural inputs the selector reads beyond the subject's own state,
     /// precomputed when the index is built.
     pub(crate) risk: SharingRisk,
+    /// Whether the selector reads ancestor/sibling context and therefore needs
+    /// revalidation before a style-sharing record can be reused.
+    pub(crate) context_dependent: bool,
 }
 
 /// One set of selector buckets keyed by the rightmost compound.
@@ -139,6 +142,7 @@ impl RuleIndex {
                 selector: selector_index as u32,
                 ancestor_mask: ancestor_required_mask(selector),
                 risk: selector.sharing_risk(),
+                context_dependent: selector.depends_on_context(),
             };
             let buckets = if selector.pseudo_element().is_some() {
                 &mut self.pseudo
@@ -317,8 +321,14 @@ impl Buckets {
         // already lowercase hits the bucket directly; otherwise fold it (allocating only
         // for the rarer uppercase-element case) so `<DIV>` still finds a `div` rule.
         let local_name = element.local_name.as_str();
-        let folded = local_name.to_ascii_lowercase();
-        if let Some(rules) = self.by_tag.get(&folded) {
+        let folded;
+        let key = if local_name.bytes().any(|byte| byte.is_ascii_uppercase()) {
+            folded = local_name.to_ascii_lowercase();
+            folded.as_str()
+        } else {
+            local_name
+        };
+        if let Some(rules) = self.by_tag.get(key) {
             if trace {
                 crate::cascade::profile::count_bucket(
                     crate::cascade::profile::BucketSource::Tag,

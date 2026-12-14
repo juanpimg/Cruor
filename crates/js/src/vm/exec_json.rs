@@ -313,9 +313,9 @@ fn write_value(
                 true
             } else {
                 let mut props: BTreeMap<Vec<u16>, Value> = BTreeMap::new();
-                for (key, &slot) in &heap.shape(obj.shape).props {
+                for &(key, slot) in &heap.shape(obj.shape).props {
                     if let Some(&value) = obj.slots.get(slot as usize) {
-                        props.insert(heap.get_units(*key).to_vec(), value);
+                        props.insert(heap.get_units(key).to_vec(), value);
                     }
                 }
                 out.push('{');

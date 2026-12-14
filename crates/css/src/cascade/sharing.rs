@@ -64,19 +64,41 @@ struct SharingEntry {
     /// Hash of the `(rule, selector)` sequence. When a shared node has the same
     /// candidate list as its source, the context results can be moved verbatim.
     candidates_hash: u128,
-    /// Context-dependent candidates of this element and their match results.
-    /// Cross-parent revalidation must compare the union of both candidate lists,
-    /// because an ancestor key can be pruned on one side of the comparison.
-    context: ContextResults,
+    /// This element's candidate list, kept so the context results below can
+    /// be built lazily on the first cross-parent probe instead of eagerly
+    /// for every recorded element (same-parent sharing never reads them).
+    candidates: Box<[Candidate]>,
+    /// Whether any of this element's candidates depends on context (ancestor,
+    /// sibling or structural state). When both sides are false, revalidation is
+    /// a no-op and `can_share` can return before computing ancestor keys.
+    has_context: bool,
+    /// Context-dependent candidates of this element and their match results,
+    /// built on first cross-parent use. Cross-parent revalidation must
+    /// compare the union of both candidate lists, because an ancestor key
+    /// can be pruned on one side of the comparison.
+    context: Option<ContextResults>,
     /// A shadow-tree rule was part of the candidate list; cross-parent matching
     /// would evaluate it outside its origin, so such elements stay same-parent.
     shadowed: bool,
 }
 
-/// Move-to-front list of elements whose computed record can be reused.
+/// Move-to-front cache of elements whose computed record can be reused,
+/// bucketed by the `(subject, state)` key `can_share` gates on first.
 pub(crate) struct SharingCache {
-    /// Most recently used first; hits replace their entry with the shared node.
-    candidates: Vec<SharingEntry>,
+    /// Live entries by node.
+    entries: HashMap<NodeId, SharingEntry, FastBuildHasher>,
+    /// Node ids per `(subject, state)` bucket, most recently used first.
+    /// `can_share` rejects mismatched subjects/states without further
+    /// checks, so probing only the equal-key bucket finds the same first
+    /// match the old whole-list scan did, in the same order.
+    buckets: HashMap<(u128, u8), Vec<NodeId>, FastBuildHasher>,
+    /// Global recency order (front = most recent) for bounded eviction.
+    recency: Vec<NodeId>,
+    /// Subject/state computed by the most recent `lookup`, reused by the
+    /// `record` call that immediately follows it for the same node in
+    /// `resolve_single_element` (hashing every attribute twice per element
+    /// measurably costs several ms on large documents).
+    last_subject: Option<(NodeId, u128, u8)>,
     /// Revalidation results for context-only selectors, keyed by rule/selector and
     /// parent. Siblings with equal attributes share the ancestor context; only
     /// selectors with sibling combinators or positional subject pseudos opt out.
@@ -86,7 +108,10 @@ pub(crate) struct SharingCache {
 impl SharingCache {
     pub(crate) fn new() -> Self {
         Self {
-            candidates: Vec::new(),
+            entries: HashMap::default(),
+            buckets: HashMap::default(),
+            recency: Vec::new(),
+            last_subject: None,
             context_matches: std::collections::HashSet::new(),
         }
     }
@@ -112,6 +137,7 @@ impl SharingCache {
     ) -> Option<NodeId> {
         let state = state_mask(doc, node);
         let subject = subject_key(doc, node, state);
+        self.last_subject = Some((node, subject, state));
         let mut lookup = Lookup::new(
             node,
             subject,
@@ -122,21 +148,46 @@ impl SharingCache {
             ancestor_position_cache,
             position_cache,
         );
-        let context_matches = &mut self.context_matches;
-        let position = self.candidates.iter().position(|entry| {
-            can_share(
-                doc,
-                collection,
-                entry,
-                &mut lookup,
-                candidates,
+        // Probe only the equal-(subject, state) bucket: `can_share`'s first
+        // gate rejects every other entry, so the first match found here is
+        // the same entry the previous whole-list scan returned.
+        let source = {
+            let SharingCache {
+                entries,
+                buckets,
                 context_matches,
-            )
-        })?;
+                ..
+            } = self;
+            let mut found: Option<SharingEntry> = None;
+            if let Some(bucket) = buckets.get(&(subject, state)) {
+                for &candidate_node in bucket.iter() {
+                    let Some(entry) = entries.get_mut(&candidate_node) else {
+                        continue;
+                    };
+                    if can_share(
+                        doc,
+                        collection,
+                        entry,
+                        &mut lookup,
+                        candidates,
+                        context_matches,
+                    ) {
+                        found = entries.remove(&candidate_node);
+                        break;
+                    }
+                }
+            }
+            found?
+        };
         #[cfg(test)]
         SHARING_HITS.with(|hits| hits.set(hits.get() + 1));
-        let mut source = self.candidates.remove(position);
         let hit = source.node;
+        if let Some(bucket) = self.buckets.get_mut(&(source.subject, source.state)) {
+            bucket.retain(|&n| n != hit);
+        }
+        if let Some(pos) = self.recency.iter().position(|&n| n == hit) {
+            self.recency.remove(pos);
+        }
         // The shared node replaces the source entry: it is provably equivalent
         // and, being the latest sibling, is the cheapest candidate for the next
         // element in the same parent. Its context results follow from the proven
@@ -144,17 +195,18 @@ impl SharingCache {
         // that only appear in the node's list were proven non-matching above.
         let build_started = crate::cascade::profile::enabled().then(std::time::Instant::now);
         let hash = candidates_hash(candidates);
-        let source_context = std::mem::take(&mut source.context);
+        let source_context = source.context;
         let (context, shadowed) = if hash == source.candidates_hash {
-            // Identical candidate lists: the proven results apply verbatim.
+            // Identical candidate lists: the proven results apply verbatim
+            // (still lazy when the source never built them).
             (source_context, source.shadowed)
         } else {
-            let Some(built) =
-                build_context(doc, collection, node, candidates, Some(&source_context))
+            let Some((built, shadowed)) =
+                build_context(doc, collection, node, candidates, source_context.as_deref())
             else {
                 return Some(hit);
             };
-            built
+            (Some(built), shadowed)
         };
         self.insert_entry(SharingEntry {
             node,
@@ -163,6 +215,10 @@ impl SharingCache {
             context_key: lookup.context,
             parent_key,
             candidates_hash: hash,
+            candidates: candidates.to_vec().into_boxed_slice(),
+            has_context: candidates
+                .iter()
+                .any(|candidate| candidate.context_dependent),
             context,
             shadowed,
         });
@@ -187,30 +243,62 @@ impl SharingCache {
         if !is_shareable(doc, node) {
             return;
         }
-        let Some((context, shadowed)) = build_context(doc, collection, node, candidates, None)
-        else {
-            return;
+        // Reuse the subject/state `lookup` just computed for this node
+        // when present (the resolve loop always pairs the two calls).
+        let (subject, state) = match self.last_subject {
+            Some((n, subject, state)) if n == node => (subject, state),
+            _ => {
+                let state = state_mask(doc, node);
+                (subject_key(doc, node, state), state)
+            }
         };
-        let state = state_mask(doc, node);
+        // The shadow flag is a cheap scan over the entry's rules, so it is
+        // computed now; the context-dependent selector results are built
+        // lazily on the first cross-parent probe (see `can_share`).
+        let shadowed = candidates.iter().any(|candidate| {
+            collection
+                .rules
+                .get(candidate.rule as usize)
+                .is_some_and(|rule| rule.shadow.is_some())
+        });
         self.insert_entry(SharingEntry {
             node,
-            subject: subject_key(doc, node, state),
+            subject,
             state,
             context_key: None,
             parent_key,
             candidates_hash: candidates_hash(candidates),
-            context,
+            candidates: candidates.to_vec().into_boxed_slice(),
+            has_context: candidates
+                .iter()
+                .any(|candidate| candidate.context_dependent),
+            context: None,
             shadowed,
         });
     }
 
     /// Inserts at the front, replacing any prior entry for the same node.
     fn insert_entry(&mut self, entry: SharingEntry) {
-        if let Some(position) = self.candidates.iter().position(|c| c.node == entry.node) {
-            self.candidates.remove(position);
+        let node = entry.node;
+        let key = (entry.subject, entry.state);
+        if let Some(old) = self.entries.insert(node, entry) {
+            if let Some(bucket) = self.buckets.get_mut(&(old.subject, old.state)) {
+                bucket.retain(|&n| n != node);
+            }
+            if let Some(pos) = self.recency.iter().position(|&n| n == node) {
+                self.recency.remove(pos);
+            }
         }
-        self.candidates.insert(0, entry);
-        self.candidates.truncate(MAX_SHARING_CANDIDATES);
+        self.buckets.entry(key).or_default().insert(0, node);
+        self.recency.insert(0, node);
+        while self.recency.len() > MAX_SHARING_CANDIDATES {
+            let evicted = self.recency.pop().expect("recency non-empty");
+            if let Some(old) = self.entries.remove(&evicted)
+                && let Some(bucket) = self.buckets.get_mut(&(old.subject, old.state))
+            {
+                bucket.retain(|&n| n != evicted);
+            }
+        }
     }
 }
 
@@ -283,10 +371,10 @@ mod tests {
             cache.record(&doc, &collection, id, None, &[]);
         }
 
-        assert_eq!(cache.candidates.len(), MAX_SHARING_CANDIDATES);
-        assert_eq!(cache.candidates[0].node, *ids.last().expect("last span"));
+        assert_eq!(cache.recency.len(), MAX_SHARING_CANDIDATES);
+        assert_eq!(cache.recency[0], *ids.last().expect("last span"));
         assert!(
-            !cache.candidates.iter().any(|entry| entry.node == ids[0]),
+            !cache.entries.contains_key(&ids[0]),
             "the oldest candidate is evicted"
         );
     }

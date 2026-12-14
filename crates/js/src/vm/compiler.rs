@@ -318,7 +318,7 @@ impl<'a> Compiler<'a> {
                 let (chunk_id, nested) =
                     compile_function(self.heap, self.source_id, &params, stmts, func.is_async)?;
                 self.lazy_skipped += nested.lazy_skipped;
-                FuncBody::Compiled(chunk_id)
+                FuncBody::Compiled(chunk_id, None)
             }
         };
         Ok(self.heap.alloc_function(JsFunction {

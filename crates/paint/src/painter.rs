@@ -128,7 +128,7 @@ use backgrounds::{paint_background_border, paint_canvas_background};
 use blocks::{paint_block_backgrounds, paint_floats};
 use effects::{
     MAX_TEXT_MASK_COLLECTORS, collect_text_mask_runs, effect_padding, has_effects,
-    inline_filtered_solid, overflow_rounded_clip, tree_has_effects,
+    inline_filtered_solid, overflow_rounded_clip, tree_paint_flags,
 };
 use forms::paint_replaced_element;
 use hit_regions::{
@@ -179,6 +179,8 @@ struct PaintResources<'a> {
     /// Precomputed once per pass so the hot `phase()` classification can skip
     /// per-box style checks when the whole document has no effects (R141).
     effects_present: bool,
+    /// True when any box in the tree is a float; false skips the float passes.
+    has_floats: bool,
     /// Worker budget for parallel traversal passes (`1` = sequential).
     parallel_threads: usize,
     /// `background-clip: text` collector slots claimed by this pass (#2296).

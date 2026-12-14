@@ -76,58 +76,73 @@ fn push_str_units(out: &mut Vec<u16>, s: &str) {
 /// escapes in character data: `&` (as `&amp;`), U+00A0 (as `&nbsp;`), `<` (as `&lt;`) and `>`
 /// (as `&gt;`).
 fn escape_text(text: &[u16], out: &mut Vec<u16>) {
-    for &unit in text {
-        match unit {
-            38 => push_str_units(out, "&amp;"),
-            0xA0 => push_str_units(out, "&nbsp;"),
-            60 => push_str_units(out, "&lt;"),
-            62 => push_str_units(out, "&gt;"),
-            _ => out.push(unit),
-        }
+    // Bulk-copy clean runs between escapable units (the common case) and
+    // only pay the per-unit match at escape positions.
+    let mut start = 0usize;
+    for (i, &unit) in text.iter().enumerate() {
+        let escaped: &str = match unit {
+            38 => "&amp;",
+            0xA0 => "&nbsp;",
+            60 => "&lt;",
+            62 => "&gt;",
+            _ => continue,
+        };
+        out.extend_from_slice(&text[start..i]);
+        push_str_units(out, escaped);
+        start = i + 1;
     }
+    out.extend_from_slice(&text[start..]);
 }
 
 /// Appends an attribute value, escaping `&` (as `&amp;`), U+00A0 (as `&nbsp;`) and `"` (as
 /// `&quot;`), per WHATWG HTML §13.3 attribute serialization.
 fn escape_attribute(value: &[u16], out: &mut Vec<u16>) {
-    for &unit in value {
-        match unit {
-            38 => push_str_units(out, "&amp;"),
-            0xA0 => push_str_units(out, "&nbsp;"),
-            34 => push_str_units(out, "&quot;"),
-            _ => out.push(unit),
-        }
+    // Bulk-copy clean runs between escapable units (see escape_text).
+    let mut start = 0usize;
+    for (i, &unit) in value.iter().enumerate() {
+        let escaped: &str = match unit {
+            38 => "&amp;",
+            0xA0 => "&nbsp;",
+            34 => "&quot;",
+            _ => continue,
+        };
+        out.extend_from_slice(&value[start..i]);
+        push_str_units(out, escaped);
+        start = i + 1;
     }
+    out.extend_from_slice(&value[start..]);
 }
 
 /// Returns the tag name to serialize for an element: local name for HTML/MathML/SVG elements,
 /// qualified name otherwise (WHATWG HTML §13.3, "serializing HTML fragments", element step).
-fn element_tag_name(el: &megi_core::ElementData) -> String {
+fn element_tag_name(el: &megi_core::ElementData) -> std::borrow::Cow<'_, str> {
     match el.namespace {
-        Namespace::Html | Namespace::Svg | Namespace::MathMl => el.local_name.clone(),
+        Namespace::Html | Namespace::Svg | Namespace::MathMl => {
+            std::borrow::Cow::Borrowed(&el.local_name)
+        }
         _ => match &el.prefix {
-            Some(prefix) => format!("{prefix}:{}", el.local_name),
-            None => el.local_name.clone(),
+            Some(prefix) => std::borrow::Cow::Owned(format!("{prefix}:{}", el.local_name)),
+            None => std::borrow::Cow::Borrowed(&el.local_name),
         },
     }
 }
 
 /// Returns the serialized attribute name, mapping namespaces to their prefixes
 /// (WHATWG HTML §13.3 attribute step; `xmlns`, `xmlns:x`, `xml:*`, `xlink:*`).
-fn attribute_qualified_name(attr: &Attribute) -> String {
+fn attribute_qualified_name(attr: &Attribute) -> std::borrow::Cow<'_, str> {
     match attr.namespace {
         Namespace::Xmlns => {
             if attr.local_name == "xmlns" {
-                "xmlns".to_string()
+                std::borrow::Cow::Borrowed("xmlns")
             } else {
-                format!("xmlns:{}", attr.local_name)
+                std::borrow::Cow::Owned(format!("xmlns:{}", attr.local_name))
             }
         }
-        Namespace::Xml => format!("xml:{}", attr.local_name),
-        Namespace::XLink => format!("xlink:{}", attr.local_name),
+        Namespace::Xml => std::borrow::Cow::Owned(format!("xml:{}", attr.local_name)),
+        Namespace::XLink => std::borrow::Cow::Owned(format!("xlink:{}", attr.local_name)),
         _ => match &attr.prefix {
-            Some(prefix) => format!("{prefix}:{}", attr.local_name),
-            None => attr.local_name.clone(),
+            Some(prefix) => std::borrow::Cow::Owned(format!("{prefix}:{}", attr.local_name)),
+            None => std::borrow::Cow::Borrowed(&attr.local_name),
         },
     }
 }

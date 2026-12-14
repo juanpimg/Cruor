@@ -31,7 +31,7 @@ impl Vm {
     #[must_use]
     pub(crate) fn bound_native_target(&self, func_id: FuncId) -> Option<u16> {
         let function = self.heap.function(func_id)?;
-        if !matches!(function.body, FuncBody::Compiled(MARKER_CHUNK)) {
+        if !matches!(function.body, FuncBody::Compiled(MARKER_CHUNK, _)) {
             return None;
         }
         let marker = function.props?;
@@ -312,7 +312,7 @@ impl Vm {
                 let marker_id = self.heap.alloc_function(JsFunction {
                     name: None,
                     params: Vec::new(),
-                    body: FuncBody::Compiled(MARKER_CHUNK),
+                    body: FuncBody::Compiled(MARKER_CHUNK, None),
                     captured_env: None,
                     prototype: None,
                     bound_this: Some(this_arg),
@@ -343,7 +343,7 @@ impl Vm {
         let marker_id = self.heap.alloc_function(JsFunction {
             name: None,
             params: Vec::new(),
-            body: FuncBody::Compiled(MARKER_CHUNK),
+            body: FuncBody::Compiled(MARKER_CHUNK, None),
             captured_env: None,
             prototype: None,
             bound_this,

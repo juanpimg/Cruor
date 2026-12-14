@@ -460,7 +460,7 @@ impl JsRuntime {
                 .values()
                 .map(Vec::len)
                 .sum(),
-            console: self.inner.console_output().len(),
+            console: self.inner.vm.console_output().len(),
             ..HostUsage::default()
         }
     }

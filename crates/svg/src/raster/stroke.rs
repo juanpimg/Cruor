@@ -199,7 +199,88 @@ fn direction(a: (f32, f32), b: (f32, f32)) -> Option<(f32, f32)> {
     (length > 1e-6 && length.is_finite()).then(|| (dx / length, dy / length))
 }
 
-/// Stamps a convex polygon with 4×4 supersampling, unioned with `max`.
+/// Adds one sub-row's worth of inside-sample counts for the interval
+/// `[l, r)` (or `[l, r]` when `right_inclusive`) into per-pixel counts.
+/// Samples are at `px + (k + 0.5) / STAMP_SAMPLES` for k in 0..STAMP_SAMPLES;
+/// fully covered pixels take the fast path (all samples inside).
+#[inline]
+fn accumulate_interval(counts: &mut [u32], first_x: usize, l: f32, r: f32, right_inclusive: bool) {
+    let step = 1.0 / STAMP_SAMPLES as f32;
+    let first = (l.floor() as usize).max(first_x);
+    let last = (r.ceil() as usize).min(first_x + counts.len());
+    for px in first..last {
+        let base = px - first_x;
+        let sample0 = px as f32 + 0.5 * step;
+        let sample_last = px as f32 + (STAMP_SAMPLES as f32 - 0.5) * step;
+        let inside_last = if right_inclusive {
+            sample_last <= r
+        } else {
+            sample_last < r
+        };
+        if sample0 >= l && inside_last {
+            counts[base] += STAMP_SAMPLES;
+            continue;
+        }
+        for k in 0..STAMP_SAMPLES {
+            let sx = px as f32 + (k as f32 + 0.5) * step;
+            if sx >= l && (if right_inclusive { sx <= r } else { sx < r }) {
+                counts[base] += 1;
+            }
+        }
+    }
+}
+
+/// Whether `points` form a convex polygon (collinear vertices allowed).
+fn polygon_is_convex(points: &[(f32, f32)]) -> bool {
+    let n = points.len();
+    let mut sign = 0i32;
+    for i in 0..n {
+        let a = points[i];
+        let b = points[(i + 1) % n];
+        let c = points[(i + 2) % n];
+        let cross = (b.0 - a.0) * (c.1 - b.1) - (b.1 - a.1) * (c.0 - b.0);
+        if cross > 0.0 {
+            if sign < 0 {
+                return false;
+            }
+            sign = 1;
+        } else if cross < 0.0 {
+            if sign > 0 {
+                return false;
+            }
+            sign = -1;
+        }
+    }
+    true
+}
+
+/// Flushes one pixel row of accumulated sample counts into `coverage`
+/// (union by max, as the per-sample stamp did).
+#[inline]
+fn flush_stamp_row(
+    counts: &[u32],
+    first_x: usize,
+    pixel_y: usize,
+    width: usize,
+    coverage: &mut [f32],
+) {
+    let base = pixel_y * width + first_x;
+    for (offset, &count) in counts.iter().enumerate() {
+        if count > 0 {
+            let value = count as f32 / (STAMP_SAMPLES * STAMP_SAMPLES) as f32;
+            let index = base + offset;
+            if value > coverage[index] {
+                coverage[index] = value;
+            }
+        }
+    }
+}
+
+/// Stamps a convex polygon with 4×4 supersampling, unioned with `max`, via
+/// scanline intervals: per sub-row the polygon's x-interval(s) come from the
+/// same (yi>y)!=(yj>y) crossings the point test uses, and samples inside
+/// `[left, right)` are counted arithmetically. Non-convex inputs fall back
+/// to the per-sample point test.
 pub(crate) fn stamp_polygon(
     points: &[(f32, f32)],
     width: usize,
@@ -229,6 +310,57 @@ pub(crate) fn stamp_polygon(
     if first_x >= last_x || first_y >= last_y {
         return;
     }
+    if !polygon_is_convex(points) {
+        stamp_polygon_samples(points, first_x, last_x, first_y, last_y, width, coverage);
+        return;
+    }
+    let mut counts = vec![0u32; last_x - first_x];
+    let count = points.len();
+    for pixel_y in first_y..last_y {
+        counts.fill(0);
+        for sub_y in 0..STAMP_SAMPLES {
+            let y = pixel_y as f32 + (sub_y as f32 + 0.5) / STAMP_SAMPLES as f32;
+            // Crossings of the horizontal line at `y`, same half-open edge rule
+            // as `point_in_polygon`; a convex polygon yields 0 or 2 of them.
+            let mut crossings = [0f32; 2];
+            let mut n_cross = 0usize;
+            let mut previous = count - 1;
+            for current in 0..count {
+                let (xi, yi) = points[current];
+                let (xj, yj) = points[previous];
+                if (yi > y) != (yj > y) {
+                    let t = (y - yi) / (yj - yi);
+                    if n_cross < 2 {
+                        crossings[n_cross] = xi + t * (xj - xi);
+                    }
+                    n_cross += 1;
+                }
+                previous = current;
+            }
+            if n_cross != 2 {
+                continue;
+            }
+            let (l, r) = if crossings[0] <= crossings[1] {
+                (crossings[0], crossings[1])
+            } else {
+                (crossings[1], crossings[0])
+            };
+            accumulate_interval(&mut counts, first_x, l, r, false);
+        }
+        flush_stamp_row(&counts, first_x, pixel_y, width, coverage);
+    }
+}
+
+/// Per-sample point-test stamping (fallback for non-convex polygons).
+fn stamp_polygon_samples(
+    points: &[(f32, f32)],
+    first_x: usize,
+    last_x: usize,
+    first_y: usize,
+    last_y: usize,
+    width: usize,
+    coverage: &mut [f32],
+) {
     let samples = (STAMP_SAMPLES * STAMP_SAMPLES) as f32;
     for pixel_y in first_y..last_y {
         for pixel_x in first_x..last_x {
@@ -253,7 +385,9 @@ pub(crate) fn stamp_polygon(
     }
 }
 
-/// Stamps a filled disc with 4×4 supersampling, unioned with `max`.
+/// Stamps a filled disc with 4×4 supersampling, unioned with `max`. Per
+/// sub-row the disc is the interval `[cx - h, cx + h]` with
+/// `h = sqrt(r² - dy²)`, counted exactly like `stamp_polygon`'s intervals.
 pub(crate) fn stamp_disc(
     center: (f32, f32),
     radius: f32,
@@ -268,30 +402,24 @@ pub(crate) fn stamp_disc(
     let last_x = (((center.0 + radius).ceil().max(0.0) as usize).saturating_add(1)).min(width);
     let first_y = ((center.1 - radius).floor().max(0.0) as usize).min(height);
     let last_y = (((center.1 + radius).ceil().max(0.0) as usize).saturating_add(1)).min(height);
-    let samples = (STAMP_SAMPLES * STAMP_SAMPLES) as f32;
+    if first_x >= last_x || first_y >= last_y {
+        return;
+    }
+    let mut counts = vec![0u32; last_x - first_x];
     let radius_squared = radius * radius;
     for pixel_y in first_y..last_y {
-        for pixel_x in first_x..last_x {
-            let mut inside = 0u32;
-            for sub_y in 0..STAMP_SAMPLES {
-                let y = pixel_y as f32 + (sub_y as f32 + 0.5) / STAMP_SAMPLES as f32;
-                for sub_x in 0..STAMP_SAMPLES {
-                    let x = pixel_x as f32 + (sub_x as f32 + 0.5) / STAMP_SAMPLES as f32;
-                    let dx = x - center.0;
-                    let dy = y - center.1;
-                    if dx * dx + dy * dy <= radius_squared {
-                        inside += 1;
-                    }
-                }
+        counts.fill(0);
+        for sub_y in 0..STAMP_SAMPLES {
+            let y = pixel_y as f32 + (sub_y as f32 + 0.5) / STAMP_SAMPLES as f32;
+            let dy = y - center.1;
+            let h_squared = radius_squared - dy * dy;
+            if h_squared < 0.0 {
+                continue;
             }
-            if inside > 0 {
-                let index = pixel_y * width + pixel_x;
-                let value = inside as f32 / samples;
-                if value > coverage[index] {
-                    coverage[index] = value;
-                }
-            }
+            let h = h_squared.sqrt();
+            accumulate_interval(&mut counts, first_x, center.0 - h, center.0 + h, true);
         }
+        flush_stamp_row(&counts, first_x, pixel_y, width, coverage);
     }
 }
 

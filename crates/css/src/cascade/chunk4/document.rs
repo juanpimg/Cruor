@@ -26,6 +26,11 @@ pub(crate) struct StyleResolutionScratch {
     pub(crate) candidates: Vec<Candidate>,
     /// Candidates that may style `::before`/`::after` on the element being resolved.
     pub(crate) pseudo_candidates: Vec<Candidate>,
+    /// Parsed `style="..."` declarations by attribute value: real pages
+    /// repeat the same inline style on many elements (measured 555 parses
+    /// at ~19 us each on wiki_tls_en), each from scratch. Bounded like the
+    /// style cache; entries are immutable once parsed.
+    pub(crate) inline_style_cache: HashMap<String, std::sync::Arc<[Declaration]>>,
 }
 
 impl StyleResolutionScratch {
@@ -44,6 +49,7 @@ impl StyleResolutionScratch {
             ancestor_masks: HashMap::with_hasher(FastBuildHasher),
             candidates: Vec::new(),
             pseudo_candidates: Vec::new(),
+            inline_style_cache: HashMap::new(),
         }
     }
 }
@@ -165,7 +171,18 @@ pub(crate) fn resolve_single_element(
             None => insert_node_derived_key(&mut scratch.style_keys, node_id),
         }
     } else {
-        let inline_decls = el.get_attribute("style").map(|v| parse_inline_style(&v));
+        let inline_decls: Option<std::sync::Arc<[Declaration]>> =
+            el.get_attribute("style").map(|v| {
+                if let Some(cached) = scratch.inline_style_cache.get(&v) {
+                    return cached.clone();
+                }
+                let parsed: std::sync::Arc<[Declaration]> =
+                    std::sync::Arc::from(parse_inline_style(&v));
+                if scratch.inline_style_cache.len() < 1024 {
+                    scratch.inline_style_cache.insert(v, parsed.clone());
+                }
+                parsed
+            });
         let hints = presentational_declarations(doc, node_id);
         // Inline `style="..."` and presentational-hint declarations live in a
         // per-element buffer whose memory could be reused by the next element, so

@@ -72,7 +72,7 @@ impl DomHost {
         };
         let object = heap.object(obj)?;
         let shape = heap.shape(object.shape);
-        for (&key, &slot) in &shape.props {
+        for &(key, slot) in &shape.props {
             if heap.get_str(key) == "__node" {
                 // Packed handles can exceed i32::MAX (12-bit generation), so
                 // convert through f64 rather than ToInt32.

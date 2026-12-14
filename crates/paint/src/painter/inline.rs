@@ -339,24 +339,16 @@ fn push_inline_children<'a>(
             .style
             .as_ref()
             .map_or(TextDecoration::NONE, |style| style.text_decoration);
-    // 1-based ordinal of the last list item in this parent, decremented while
-    // walking the children backwards.
-    let mut next_ordinal = parent
-        .children
-        .iter()
-        .filter(|child| {
-            // Cheap flag first: `phase()` only needs to run for list items here.
-            is_list_item(child) && phase(child, effects_present) == Phase::InFlow
-        })
-        .count() as u32;
-
-    for child in parent.children.iter().rev() {
+    // Push in document order with increasing 1-based list-item ordinals, then
+    // reverse the pushed slice so the LIFO stack pops children in tree order.
+    let start = stack.len();
+    let mut ordinal = 0u32;
+    for child in &parent.children {
         if phase(child, effects_present) != Phase::InFlow {
             continue;
         }
-        let ordinal = if is_list_item(child) {
-            let ordinal = next_ordinal.max(1);
-            next_ordinal = next_ordinal.saturating_sub(1);
+        let child_ordinal = if is_list_item(child) {
+            ordinal += 1;
             ordinal
         } else {
             0
@@ -368,8 +360,9 @@ fn push_inline_children<'a>(
             inherited_hidden: hidden,
             inherited_decoration: parent_decoration,
             alpha,
-            ordinal,
+            ordinal: child_ordinal,
             owner: child.node_id().or(owner),
         });
     }
+    stack[start..].reverse();
 }

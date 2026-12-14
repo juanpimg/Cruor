@@ -218,7 +218,7 @@ pub(super) fn object_proto_builtin(id: u16, args: &[Value], heap: &mut Heap) -> 
     }
 }
 
-fn own_properties(id: ObjId, heap: &Heap) -> Vec<(StrId, Value)> {
+pub(super) fn own_properties(id: ObjId, heap: &Heap) -> Vec<(StrId, Value)> {
     let Some(obj) = heap.object(id) else {
         return Vec::new();
     };
@@ -226,7 +226,7 @@ fn own_properties(id: ObjId, heap: &Heap) -> Vec<(StrId, Value)> {
     shape
         .props
         .iter()
-        .filter_map(|(&key, &slot)| {
+        .filter_map(|&(key, slot)| {
             obj.slots
                 .get(slot as usize)
                 .copied()

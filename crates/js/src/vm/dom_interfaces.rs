@@ -102,6 +102,29 @@ pub(super) fn install_interfaces(
     // <video>/<audio> tag prototypes from JS once the media prelude runs.
     heap.set_prop(global_obj, map_key, Value::Obj(tag_protos));
 
+    // Bridge Element.prototype methods natively (formerly copied in JS via
+    // a sample createElement('div') in prelude_after): the ids already live
+    // on Node.prototype today; installing them on Element keeps the own/
+    // inherited surface identical without the sample-node run at startup.
+    // (`toggleAttribute`/`getBoundingClientRect`/`getClientRects` have no
+    // native handler; their absence matches the pre-change surface, where
+    // the sample-copy bridge never installed them either.)
+    for (name, id) in [
+        ("setAttribute", 327_u16),
+        ("getAttribute", 326),
+        ("hasAttribute", 329),
+        ("removeAttribute", 328),
+        ("querySelector", 347),
+        ("querySelectorAll", 348),
+        ("getElementsByTagName", 349),
+        ("getElementsByClassName", 464),
+        ("focus", ID_FOCUS),
+        ("blur", ID_BLUR),
+    ] {
+        let key = heap.intern(name);
+        heap.set_prop(element, key, Value::NativeFunc(id));
+    }
+
     // Slotable mixin: `assignedSlot` lives on Element and Text, not on Node.
     install_accessor(heap, element, "assignedSlot", Some(455), None);
     install_accessor(heap, text, "assignedSlot", Some(455), None);
@@ -480,7 +503,7 @@ pub(super) fn install_interface(
     let func_id = heap.alloc_function(JsFunction {
         name: Some(name_id),
         params,
-        body: FuncBody::Compiled(body),
+        body: FuncBody::Compiled(body, None),
         captured_env: None,
         prototype: Some(proto),
         bound_this: None,

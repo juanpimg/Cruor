@@ -57,7 +57,12 @@ impl Vm {
         let mut scope = frame.env;
         let mut found = false;
         while let Some(env) = scope {
-            if self.heap.get_prop(env, name).is_some() {
+            // Own-only per level: this loop already walks the env chain,
+            // so a full get_prop per level re-walked every suffix
+            // (quadratic on a miss, the common `typeof` probe path).
+            // Env objects are plain (see exec_get_var), so own slots are
+            // the only readings the chain walk can resolve.
+            if self.heap.get_own_prop(env, name).is_some() {
                 found = true;
                 break;
             }
@@ -84,7 +89,24 @@ impl Vm {
     pub(super) fn exec_get_var(&mut self, frame: CallFrame, dst: u16, name: StrId) {
         let mut val = None;
         if let Some(env) = frame.env {
-            val = self.heap.get_prop(env, name).map(|(v, _)| v);
+            // Own-only: the env chain is walked explicitly by following
+            // `proto` links below via get_prop on the global fallback;
+            // per-level prototype walks here duplicated that traversal
+            // (measured: ~2k reads with >=6 hops on a trivial realm).
+            val = self.heap.get_own_prop(env, name);
+            if val.is_none() {
+                // Fall through to the next env level via proto link.
+                let mut cur = self.heap.object(env).and_then(|o| o.proto);
+                while val.is_none() {
+                    match cur {
+                        Some(e) => {
+                            val = self.heap.get_own_prop(e, name);
+                            cur = self.heap.object(e).and_then(|o| o.proto);
+                        }
+                        None => break,
+                    }
+                }
+            }
         }
         let mut resolved = val.unwrap_or_else(|| {
             self.heap
@@ -101,12 +123,7 @@ impl Vm {
         let val = self.regs[frame.base + src as usize];
         let mut cur = frame.env;
         while let Some(env_id) = cur {
-            let has_own = self
-                .heap
-                .object(env_id)
-                .is_some_and(|o| self.heap.shape(o.shape).props.contains_key(&name));
-            if has_own {
-                self.heap.set_prop(env_id, name, val);
+            if self.heap.set_own_prop(env_id, name, val) {
                 return;
             }
             cur = self.heap.object(env_id).and_then(|o| o.proto);
@@ -260,34 +277,43 @@ impl Vm {
     }
 
     pub(super) fn exec_get_func_prop(&mut self, func_id: FuncId, key: StrId) -> Value {
-        match &*self.heap.get_str(key) {
-            "prototype" => Value::Obj(self.heap.ensure_function_prototype(func_id)),
-            "name" => self
+        // Name dispatch without allocating the decoded key string.
+        if self.heap.str_eq_ascii(key, "prototype") {
+            return Value::Obj(self.heap.ensure_function_prototype(func_id));
+        }
+        if self.heap.str_eq_ascii(key, "name") {
+            return self
                 .heap
                 .function(func_id)
                 .and_then(|func| func.name)
-                .map_or(Value::Undefined, Value::Str),
-            "call" => Value::NativeFunc(200),
-            "apply" => Value::NativeFunc(201),
-            "bind" => Value::NativeFunc(202),
-            _ => {
-                let mut cur = Some(func_id);
-                while let Some(fid) = cur {
-                    let Some(f) = self.heap.function(fid) else {
-                        break;
-                    };
-                    if let Some(props) = f.props
-                        && let Some((val, _)) = self.heap.get_prop(props, key)
-                    {
-                        return val;
-                    }
-                    cur = f.super_ctor;
+                .map_or(Value::Undefined, Value::Str);
+        }
+        if self.heap.str_eq_ascii(key, "call") {
+            return Value::NativeFunc(200);
+        }
+        if self.heap.str_eq_ascii(key, "apply") {
+            return Value::NativeFunc(201);
+        }
+        if self.heap.str_eq_ascii(key, "bind") {
+            return Value::NativeFunc(202);
+        }
+        {
+            let mut cur = Some(func_id);
+            while let Some(fid) = cur {
+                let Some(f) = self.heap.function(fid) else {
+                    break;
+                };
+                if let Some(props) = f.props
+                    && let Some((val, _)) = self.heap.get_prop(props, key)
+                {
+                    return val;
                 }
-                if self.heap.get_str(key) == "toString" {
-                    Value::NativeFunc(523)
-                } else {
-                    Value::Undefined
-                }
+                cur = f.super_ctor;
+            }
+            if self.heap.str_eq_ascii(key, "toString") {
+                Value::NativeFunc(523)
+            } else {
+                Value::Undefined
             }
         }
     }
@@ -309,7 +335,7 @@ impl Vm {
     }
 
     pub(super) fn exec_set_func_prop(&mut self, func_id: FuncId, key: StrId, val: Value) {
-        if self.heap.get_str(key) == "prototype" {
+        if self.heap.str_eq_ascii(key, "prototype") {
             if let Value::Obj(oid) = val
                 && let Some(func) = self.heap.function_mut(func_id)
             {
@@ -399,6 +425,7 @@ impl Vm {
 
     /// Host-side getter invocation for embedders outside the vm module
     /// (module export reads in `native_vm_runtime`).
+    #[cfg(feature = "native-vm")]
     pub(crate) fn invoke_getter_for_host(&mut self, aid: AccessorId, this_val: Value) -> Value {
         let value = self.invoke_getter(aid, this_val);
         let _ = self.last_error.take();

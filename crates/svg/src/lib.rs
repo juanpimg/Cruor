@@ -335,6 +335,57 @@ fn render_svg_inner(
     Ok(image)
 }
 
+/// Parses and rasterizes an SVG in a single parse+build pass, returning
+/// the raster together with the document's intrinsic size (CSS px,
+/// before clamping). The raster size is the intrinsic size clamped so
+/// its largest dimension does not exceed `max_raster_dimension`
+/// (aspect preserved), then checked against `limits` exactly as the
+/// previous two-pass intrinsic-then-render sequence did — but without
+/// parsing and building the document twice.
+pub fn render_svg_with_intrinsic_clamped(
+    bytes: &[u8],
+    limits: &Limits,
+    fonts: Option<&megi_fonts::FontDatabase>,
+    max_raster_dimension: f32,
+) -> Result<(SvgImage, (f32, f32)), SvgError> {
+    if bytes.is_empty() {
+        return Err(SvgError::Empty);
+    }
+    if bytes.len() > limits.max_input_bytes {
+        return Err(SvgError::Limit(format!(
+            "input is {} bytes (limit {})",
+            bytes.len(),
+            limits.max_input_bytes
+        )));
+    }
+    let root = xml::parse_document(bytes, limits)?;
+    let doc = document::Document::build(&root, limits, 0.0, fonts)?;
+    let intrinsic = (doc.width, doc.height);
+    let mut width = intrinsic.0.ceil().max(1.0);
+    let mut height = intrinsic.1.ceil().max(1.0);
+    if width > max_raster_dimension || height > max_raster_dimension {
+        let scale = max_raster_dimension / width.max(height);
+        width = (width * scale).ceil().max(1.0);
+        height = (height * scale).ceil().max(1.0);
+    }
+    if !width.is_finite() || !height.is_finite() {
+        return Err(SvgError::Invalid("non-finite intrinsic size".to_owned()));
+    }
+    if width > limits.max_dimension as f32 || height > limits.max_height as f32 {
+        return Err(SvgError::Limit(format!(
+            "intrinsic size {width}x{height} px exceeds the raster limits"
+        )));
+    }
+    if u64::from(width as u32).saturating_mul(u64::from(height as u32)) > limits.max_pixels {
+        return Err(SvgError::Limit(format!(
+            "intrinsic size {width}x{height} px exceeds the {}-pixel render cap",
+            limits.max_pixels
+        )));
+    }
+    let image = raster::rasterize(&doc, width as u32, height as u32, limits, fonts)?;
+    Ok((image, intrinsic))
+}
+
 /// Returns the intrinsic size of an SVG document in CSS pixels.
 pub fn intrinsic_size(bytes: &[u8]) -> Result<(f32, f32), SvgError> {
     intrinsic_size_with_limits(bytes, &Limits::default())

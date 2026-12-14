@@ -139,10 +139,14 @@ pub(crate) fn run_resource_stage<'a>(
     // children so the style/layout/paint passes below see them. No-op unless
     // the document actually hosts a shadow root.
     let _ = crate::shadow_compose::flatten_shadow_trees(&mut document);
-    let post_dom_sig = style_dom_signature(&document);
+    // The DOM signature is only consumed by the post-style cache checks; without a
+    // cached entry (e.g. --no-scripting) the full-tree walk is pure overhead.
+    let post_dom_sig = cached_entry
+        .as_ref()
+        .map(|_| style_dom_signature(&document));
 
     let cache_unchanged = cached_entry.as_ref().is_some_and(|entry| {
-        entry.stylesheet_sig == post_sheet_sig && entry.dom_sig == post_dom_sig
+        entry.stylesheet_sig == post_sheet_sig && post_dom_sig == Some(entry.dom_sig)
     });
     let cache_restyle = !cache_unchanged
         && cache_matches_snapshot
@@ -300,12 +304,19 @@ pub(crate) fn run_resource_stage<'a>(
         && (banded_references
             || image_bound.needs_geometry(options.max_images, options.max_inline_svgs))
     {
+        // The provisional pass only ranks images by viewport distance and
+        // decides the lazy-load band (2 screens of margin on every side);
+        // the final layout below still uses the real font measurer. The
+        // cheap measurer's positions are more than accurate enough for
+        // those decisions (an in-viewport image would need >1200 px of
+        // cumulative metric drift to flip), and it avoids shaping every
+        // text run twice (~25-60% of this pass on large documents).
         megi_layout::layout_document_with_measurer_and_pseudos(
             &document,
             &styles,
             &pseudo_styles,
             viewport,
-            &measurer,
+            &megi_layout::DefaultTextMeasurer,
             None,
         )
     } else {

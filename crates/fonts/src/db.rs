@@ -162,6 +162,27 @@ fn fnv1a_64(bytes: &[u8]) -> u64 {
     hash
 }
 
+/// Sampled content key for the loaded-faces dedup map.
+///
+/// Hashing every byte cost ~14 ms per render (3.7 MB of bundled faces
+/// at one FNV multiply per byte). The map is only a bucket pre-filter:
+/// `load_font_data_inner` confirms hits with a full slice-equality
+/// check, so a sampled digest is safe — identical bytes always sample
+/// identically (dedup still hits), and a collision between different
+/// faces just falls through the equality check and registers normally.
+fn font_key_hash(data: &[u8]) -> u64 {
+    const WINDOW: usize = 4096;
+    let mut hash = fnv1a_64(&data[..data.len().min(WINDOW)]);
+    hash ^= (data.len() as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+    if data.len() > 2 * WINDOW {
+        let mid = data.len() / 2 - WINDOW / 2;
+        hash ^= fnv1a_64(&data[mid..mid + WINDOW]).rotate_left(23);
+        let tail = data.len() - WINDOW;
+        hash ^= fnv1a_64(&data[tail..]).rotate_left(41);
+    }
+    hash
+}
+
 fn style_cache_key(style: FontStyle) -> u8 {
     match style {
         FontStyle::Normal => 0,
@@ -252,7 +273,7 @@ pub struct FontDatabase {
     /// regardless of the families in the font's own `name` table. Each entry keeps the
     /// rule's `unicode-range` so selection can filter faces per codepoint.
     aliases: HashMap<String, Vec<AliasFace>>,
-    /// Content-dedup map: `(byte_len, fnv1a_64)` → registered `fontdb::ID` lists (#497).
+    /// Content-dedup map: `(byte_len, sampled hash)` → registered `fontdb::ID` lists (#497).
     loaded_hashes: HashMap<(usize, u64), Vec<Vec<fontdb::ID>>>,
     loaded_bytes: usize,
     loaded_faces: usize,

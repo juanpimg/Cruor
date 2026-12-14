@@ -1,4 +1,4 @@
-//! Immutable host providers stored in the Boa [`boa_engine::Context`].
+//! Immutable host providers stored in the Boa `boa_engine::Context`.
 //!
 //! The bridge keeps the mutable `crate::host::Host` state and the *providers* in two
 //! separate slots. Providers are `Arc<dyn Fn…>` closures injected by the embedding host

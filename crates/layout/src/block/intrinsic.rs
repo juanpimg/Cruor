@@ -1,6 +1,8 @@
 //! Intrinsic width collection (CSS 2.2 §10.3.5).
 
 use super::*;
+use std::borrow::Cow;
+
 use crate::box_tree::{BoxType, LayoutBox};
 use crate::inline::TextMeasurer;
 use megi_css::{
@@ -18,7 +20,29 @@ pub(crate) fn intrinsic_content_widths(
     measurer: &dyn TextMeasurer,
     memo: &IntrinsicMemo,
 ) -> (f32, f32) {
-    measure_subtree(layout_box, cb_width, measurer, memo)
+    measure_subtree(layout_box, cb_width, measurer, Some(memo))
+}
+
+/// Same intrinsic-width calculation without touching a pass memo.
+///
+/// Used by the legacy table path for one-shot inline cells, where every box is
+/// probed once and the memo would only add locking/hashing overhead.
+pub(crate) fn intrinsic_content_widths_uncached(
+    layout_box: &LayoutBox,
+    cb_width: f32,
+    measurer: &dyn TextMeasurer,
+) -> (f32, f32) {
+    let mut minimum: f32 = 0.0;
+    let mut maximum: f32 = 0.0;
+    collect_intrinsic_widths(
+        layout_box,
+        cb_width,
+        measurer,
+        &mut minimum,
+        &mut maximum,
+        None,
+    );
+    (minimum, maximum)
 }
 
 /// Memoized local min/max contribution of one box's subtree.
@@ -29,8 +53,21 @@ fn measure_subtree(
     layout_box: &LayoutBox,
     cb_width: f32,
     measurer: &dyn TextMeasurer,
-    memo: &IntrinsicMemo,
+    memo: Option<&IntrinsicMemo>,
 ) -> (f32, f32) {
+    let Some(memo) = memo else {
+        let mut minimum: f32 = 0.0;
+        let mut maximum: f32 = 0.0;
+        collect_intrinsic_widths(
+            layout_box,
+            cb_width,
+            measurer,
+            &mut minimum,
+            &mut maximum,
+            None,
+        );
+        return (minimum, maximum);
+    };
     memo.measure(layout_box, cb_width, || {
         let mut minimum: f32 = 0.0;
         let mut maximum: f32 = 0.0;
@@ -40,7 +77,7 @@ fn measure_subtree(
             measurer,
             &mut minimum,
             &mut maximum,
-            memo,
+            Some(memo),
         );
         (minimum, maximum)
     })
@@ -94,13 +131,30 @@ fn contributing_child_range(layout_box: &LayoutBox) -> (usize, usize) {
     (first, last)
 }
 
+/// Whether the CSS whitespace-collapse loop would change `text`: every
+/// whitespace character must already be a single non-repeated ASCII space.
+fn needs_whitespace_collapse(text: &str) -> bool {
+    let mut previous_space = false;
+    for ch in text.chars() {
+        if ch.is_whitespace() {
+            if ch != ' ' || previous_space {
+                return true;
+            }
+            previous_space = true;
+        } else {
+            previous_space = false;
+        }
+    }
+    false
+}
+
 fn collect_intrinsic_widths(
     layout_box: &LayoutBox,
     cb_width: f32,
     measurer: &dyn TextMeasurer,
     minimum: &mut f32,
     maximum: &mut f32,
-    memo: &IntrinsicMemo,
+    memo: Option<&IntrinsicMemo>,
 ) {
     match &layout_box.box_type {
         BoxType::TextNode(text) => {
@@ -119,7 +173,9 @@ fn collect_intrinsic_widths(
             // an inline whitespace node 76 px wide and inflated shrink-to-fit
             // boxes: Wikipedia's 22-px TOC toggle grew to 96 px.
             let collapsed = if matches!(style.white_space, WhiteSpace::Pre | WhiteSpace::PreWrap) {
-                text.to_owned()
+                Cow::Borrowed(text)
+            } else if !needs_whitespace_collapse(text) {
+                Cow::Borrowed(text)
             } else {
                 // Collapse runs to one space but keep that space: an interior
                 // whitespace node between two inline elements is a real word
@@ -137,16 +193,28 @@ fn collect_intrinsic_widths(
                         in_space = false;
                     }
                 }
-                out
+                Cow::Owned(out)
             };
-            let max_content = crate::inline::measure_text_width(measurer, &collapsed, style);
+            let collapsed = collapsed.as_ref();
+            let max_content = crate::inline::measure_text_width(measurer, collapsed, style);
             let min_content = if matches!(style.white_space, WhiteSpace::Nowrap | WhiteSpace::Pre) {
                 max_content
             } else {
-                collapsed
-                    .split_whitespace()
-                    .map(|word| crate::inline::measure_text_width(measurer, word, style))
-                    .fold(0.0_f32, f32::max)
+                let mut words = collapsed.split_whitespace();
+                match (words.next(), words.next()) {
+                    (None, _) => 0.0,
+                    (Some(word), None) if word.len() == collapsed.len() => max_content,
+                    (Some(word), None) => crate::inline::measure_text_width(measurer, word, style),
+                    (Some(first), Some(second)) => {
+                        let mut maximum = crate::inline::measure_text_width(measurer, first, style)
+                            .max(crate::inline::measure_text_width(measurer, second, style));
+                        for word in words {
+                            maximum = maximum
+                                .max(crate::inline::measure_text_width(measurer, word, style));
+                        }
+                        maximum
+                    }
+                }
             };
             *minimum = minimum.max(min_content);
             *maximum = maximum.max(max_content);

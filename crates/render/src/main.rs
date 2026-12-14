@@ -44,7 +44,7 @@ options:
   --json         print machine-readable metadata to stdout
   --script-budget small|real  JS budget profile (default: real; hard anti-DoS caps apply)
   --max-script-bytes N        Skip any script larger than N bytes (default: 16 MiB)
-  --profile deterministic|performance  execution profile (default: deterministic)
+  --profile deterministic|performance  execution profile (default: performance)
   -h, --help     print this help";
 
 #[derive(Debug)]
@@ -66,6 +66,9 @@ pub(crate) struct Args {
     parallel_threads: Option<usize>,
     color_scheme: String,
     execution_profile: ExecutionProfile,
+    /// Whether `--profile` was passed explicitly (extended media
+    /// scripting budgets stay tied to an explicit performance request).
+    profile_explicit: bool,
     max_image_dim: Option<u32>,
     time_ms: Option<f64>,
 }
@@ -246,7 +249,11 @@ fn parse_args(args: impl Iterator<Item = String>) -> Result<Args, CliError> {
     let mut max_script_bytes: Option<usize> = None;
     let mut parallel_threads: Option<usize> = None;
     let mut color_scheme = "light".to_string();
-    let mut execution_profile = ExecutionProfile::Deterministic;
+    // Parallel stages are byte-identical to the sequential ones (see
+    // ExecutionProfile::Performance), so the CLI defaults to them;
+    // `--profile deterministic` restores single-threaded execution.
+    let mut execution_profile = ExecutionProfile::Performance;
+    let mut profile_explicit = false;
     let mut args = args;
     while let Some(argument) = args.next() {
         match argument.as_str() {
@@ -320,6 +327,7 @@ fn parse_args(args: impl Iterator<Item = String>) -> Result<Args, CliError> {
                         )));
                     }
                 };
+                profile_explicit = true;
             }
             "--cookies" => cookies = true,
             "--origin" => {
@@ -387,20 +395,27 @@ fn parse_args(args: impl Iterator<Item = String>) -> Result<Args, CliError> {
         parallel_threads,
         color_scheme,
         execution_profile,
+        profile_explicit,
         max_image_dim,
         time_ms,
     })
 }
 
 fn resolve_scripting_limits(args: &Args) -> ScriptingLimits {
-    let limits = match (args.script_budget, args.execution_profile) {
-        (ScriptBudgetProfile::Small, _) => ScriptingLimits::default().clamped(),
-        (ScriptBudgetProfile::Real, ExecutionProfile::Performance) => {
+    // The default profile is Performance for its parallel stages, but
+    // the extended media budgets stay tied to an explicit
+    // `--profile performance` request so default CLI renders keep the
+    // exact real-site budgets they had under the deterministic default.
+    let limits = match (
+        args.script_budget,
+        args.execution_profile,
+        args.profile_explicit,
+    ) {
+        (ScriptBudgetProfile::Small, _, _) => ScriptingLimits::default().clamped(),
+        (ScriptBudgetProfile::Real, ExecutionProfile::Performance, true) => {
             ScriptingLimits::for_performance().clamped()
         }
-        (ScriptBudgetProfile::Real, ExecutionProfile::Deterministic) => {
-            ScriptingLimits::for_real_sites().clamped()
-        }
+        (ScriptBudgetProfile::Real, _, _) => ScriptingLimits::for_real_sites().clamped(),
     };
     match args.max_script_bytes {
         Some(bytes) => ScriptingLimits {
@@ -464,9 +479,19 @@ mod script_budget_cli_tests {
     }
 
     #[test]
-    fn profile_flag_defaults_to_deterministic_and_parses_performance() {
+    fn profile_flag_defaults_to_performance_and_parses_both() {
         let base = parse_args(args(&["data:text/html,x", "/tmp/x.png"])).expect("default");
-        assert_eq!(base.execution_profile, ExecutionProfile::Deterministic);
+        assert_eq!(base.execution_profile, ExecutionProfile::Performance);
+        assert!(!base.profile_explicit);
+        let det = parse_args(args(&[
+            "data:text/html,x",
+            "/tmp/x.png",
+            "--profile",
+            "deterministic",
+        ]))
+        .expect("deterministic");
+        assert_eq!(det.execution_profile, ExecutionProfile::Deterministic);
+        assert!(det.profile_explicit);
         let perf = parse_args(args(&[
             "data:text/html,x",
             "/tmp/x.png",
@@ -496,5 +521,15 @@ mod script_budget_cli_tests {
         .expect("performance");
         let resolved = resolve_scripting_limits(&perf);
         assert_eq!(resolved, ScriptingLimits::for_performance().clamped());
+    }
+
+    #[test]
+    fn default_profile_keeps_real_site_scripting_limits() {
+        let base = parse_args(args(&["data:text/html,x", "/tmp/x.png"])).expect("default");
+        assert_eq!(base.execution_profile, ExecutionProfile::Performance);
+        assert_eq!(
+            resolve_scripting_limits(&base),
+            ScriptingLimits::for_real_sites().clamped()
+        );
     }
 }

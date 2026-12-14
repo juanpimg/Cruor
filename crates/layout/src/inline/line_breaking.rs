@@ -291,6 +291,34 @@ pub(crate) fn break_into_lines(
     if tokens.is_empty() {
         return lines;
     }
+    // Single-line fast path: when no forced break and the running width never
+    // overflows, the greedy breaker keeps every token on the final (unjustified)
+    // line. Trim it directly without allocating or draining a VecDeque.
+    if !wrap_long_words {
+        let mut width = 0.0_f32;
+        let mut single_line = true;
+        for token in &tokens {
+            if matches!(token, InlineToken::ForcedBreak) {
+                single_line = false;
+                break;
+            }
+            width += token_advance(token, styles, container_width);
+            if width > container_width {
+                single_line = false;
+                break;
+            }
+        }
+        if single_line {
+            let line_tokens = finalize_line(tokens);
+            if !line_tokens.is_empty() {
+                lines.push(Line {
+                    tokens: line_tokens,
+                    justified: false,
+                });
+            }
+            return lines;
+        }
+    }
     let tokens = if wrap_long_words {
         split_long_words(tokens, text_pool, styles, container_width, measurer)
     } else {

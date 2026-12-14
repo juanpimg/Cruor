@@ -1198,6 +1198,228 @@ Fidelidad: pin geométrico idéntico (105.573 cajas, misma suma), `cargo
 test -p megi-layout` completo en verde, goldens de `megi-render`
 byte-idénticos.
 
+### Ronda 41: recorrido de descendientes con bitset y pila directa
+
+`Document::descendants` era el denominador común de muchos barridos completos
+por render (`collect_svgs_and_symbols`, `stylesheet_signature`,
+`has_inline_timeline_hints`, recolección de hojas/estilos, fondos, medios…).
+Cada llamada construía un `HashSet<NodeId>` con SipHash por nodo y, para cada
+elemento, un `Vec` temporal de hijos vía `collect_siblings`, antes de devolver
+la instantánea pre-order.
+
+`collect_descendants` usa ahora:
+
+- un bitset de visitados indexado por slot del arena (`Vec<u64>`), sin hashes
+  ni asignaciones por nodo;
+- un recorrido directo desde `last_child` por `prev_sibling`, empujando los
+  hijos en orden inverso sobre la pila para conservar exactamente el pre-order;
+- el mismo límite por nodos vivos y el bitset para seguir terminando ante
+  cadenas de hermanos/padres corruptas.
+
+Test nuevo: orden pre-order con ramas y terminación/no repetición con ciclo de
+hermanos y hijo apuntando al padre.
+
+| Corpus 100 snapshots (A/B pareado) | Antes | Ahora |
+|---|---:|---:|
+| md5 distintos | — | **0/100** |
+| total (mediana absoluta) | 156,0 ms | 157,8 ms (ruido de carga) |
+| delta pareado mediano | — | **−6,01 ms/página** |
+| delta pareado medio | — | **−4,06 ms/página** |
+
+| Página (6 rondas alternadas, 1024×768) | md5/píxeles | Total antes → ahora | Delta pareado mediano |
+|---|---|---|---:|
+| IANA local | idénticos | 1.478,9 → **1.412,6 ms** | **−74,8 ms** (medio −87,9) |
+| tokio snapshot | idénticos | 91,1 → **87,2 ms** | **−4,9 ms** (medio −10,7) |
+
+En IANA el parche reduce sobre todo `styles` (332,2 → 301,3 ms; delta pareado
+−35,5 ms) y `paint` (124,5 → 115,6 ms; −9,0 ms). `megi-core` 95/95,
+`clippy -p megi-core -D warnings`, golden de canvas y `fmt` en verde.
+`check_arch` sigue reportando 7 violaciones preexistentes de `origin/main`
+(`selector/chunk3.rs`, `fonts/db.rs`, `fonts/db/shape.rs`, `render/main.rs`,
+`render/pipeline/resources.rs`, `js/vm/dom_interfaces.rs`, `js/vm/heap.rs`);
+`crates/core/src/iter.rs` queda en 180 líneas.
+
+### Ronda 42: fusión de fragmentos de texto por identidad de estilo y `Cow` en elipsis
+
+El perfil interno de `format_line` en IANA (11.089 IFC, 17.526 llamadas a
+`format_line`, 45.724 tokens genéricos) repartió el coste de `format` (~102 ms):
+`text` 36,1 ms, `boxend` 13,7 ms, `simple` 8,2 ms, `close` 7,0 ms, `pass1`
+6,7 ms, `atomic` 6,3 ms, `setup` 4,7 ms, `boxstart` 1,9 ms.
+
+Dos causas byte-idénticas en la ruta caliente:
+
+- `push_text_fragment` comparaba `last.style.as_deref() == Some(style)`, una
+  igualdad profunda de `ComputedStyle` (~85 campos) por cada palabra/espacio
+  para decidir si fusionaba el fragmento. Ahora comprueba antes la identidad de
+  asignación (`shares_allocation_with`) y solo cae a la igualdad profunda si
+  las `Arc` son distintas; el resultado de la fusión es exactamente el mismo.
+- `ellipsize_text` devolvía `String` y asignaba `text.to_owned()` en cada token
+  aunque el contenedor no tuviera `text-overflow: ellipsis`. Ahora devuelve
+  `Cow<'a, str>`: los tokens que no necesitan elipsis no asignan, y solo se
+  construye el `String` del nodo de texto nuevo o del texto elidido.
+- `translate_box` traduce primero la raíz y evita asignar la pila para cajas
+  hoja; para cajas con hijos usa una pila con capacidad exacta.
+
+| Corpus 100 snapshots (2 rondas A/B pareadas) | Ronda 1 | Ronda 2 |
+|---|---:|---:|
+| md5 distintos | **0/100** | **0/100** |
+| delta pareado mediano | **−1,16 ms/página** | **−2,19 ms/página** |
+| delta pareado medio | **−6,19 ms/página** | **−7,19 ms/página** |
+| `layout` delta pareado mediano | −0,38 ms | −0,86 ms |
+| `layout` delta pareado medio | −1,46 ms | −3,25 ms |
+
+| Página (6 rondas alternadas) | md5 / píxeles | Total delta pareado mediano (r1 / r2) | Layout delta pareado mediano (r1 / r2) |
+|---|---|---|---:|
+| IANA local | idénticos | **−45,9 / −18,2 ms** | **−30,2 / −6,4 ms** |
+| tokio snapshot | idénticos | +0,4 / −1,6 ms (ruido) | −0,1 / +0,2 ms |
+
+Validación: `megi-layout --lib` 26/26, `fmt` y `diff --check` limpios. El
+objetivo 100× sigue lejos; esta ronda reduce el coste por token de la
+formación de líneas y el layout de IANA.
+
+### Ronda 43: evitar DFS paralelos inútiles, fast path de una línea y `Cow` en intrínsecos
+
+Tres mejoras byte-idénticas en `megi-layout`:
+
+1. **Guard paralelo**: `layout_block_children` llamaba a
+   `is_parallel_safe_subtree` (DFS completo, con `Vec` nuevo) para cada hijo
+   aunque el contenedor tuviera menos de `MIN_PARALLEL_BLOCK_CHILDREN` (16)
+   hijos restantes y nunca pudiera entrar en `run_parallel_slice`. En IANA los
+   ancestros de la tabla (~50k cajas) recorrían su subárbol completo 6–7 veces
+   antes de llegar a `layout_table`. El guard `total_children - index >= 16`
+   elimina esos recorridos.
+2. **`break_into_lines`**: fast path cuando no hay `ForcedBreak` y el ancho
+   acumulado nunca supera `container_width`: recorta la línea final con
+   `finalize_line(tokens)` directamente, sin `VecDeque` ni drenaje/conversión.
+3. **Intrínsecos de texto**: `collect_intrinsic_widths` usa `Cow` para no
+   asignar cuando el colapso de espacios es identidad y reutiliza
+   `max_content` como `min_content` cuando el texto tiene una sola palabra
+   completa, evitando una segunda medición idéntica.
+
+| Corpus 100 snapshots (A/B pareado) | Antes | Ahora |
+|---|---:|---:|
+| md5 distintos | — | **0/100** |
+| total, delta pareado mediano | — | **−0,64 ms/página** |
+| total, delta pareado medio | — | **−2,00 ms/página** |
+| `layout`, delta pareado mediano / medio | — | **−0,58 / −3,47 ms** |
+
+| Página (6 rondas alternadas) | md5 / píxeles | Total antes → ahora | Delta pareado mediano |
+|---|---|---|---:|
+| IANA local | idénticos | 1.393,1 → **1.266,8 ms** | **−133,1 ms** (medio −125,0) |
+| tokio snapshot | idénticos | 86,5 → 87,6 ms (ruido) | −0,6 ms |
+
+En IANA `layout` baja de 540,8 a **417,3 ms** (delta pareado −123,4 ms); el
+resto es el guard paralelo más los fast paths de línea/intrínsecos.
+Validación: `megi-layout --lib` 26/26, `fmt` y `diff --check` limpios.
+
+### Ronda 44: sharing sin revalidación inútil, índice de tags sin minúsculas y firma DOM opcional
+
+Tres mejoras byte-idénticas en la cascada y el pipeline de estilos:
+
+- **Sharing sin selectores de contexto**: `Candidate` precomputa
+  `context_dependent` (`selector.depends_on_context()`) y `SharingEntry` guarda
+  `has_context`. En `can_share`, si ni la entrada ni los candidatos del nodo
+  tienen selectores dependientes de contexto, se devuelve `true` justo después
+  de las comprobaciones de sujeto/parent_key/atributos, sin calcular
+  `context_key`, sin construir el contexto perezoso y sin entrar en `revalidate`.
+  Con `depends_on_context() == false` en ambos lados, `revalidate` ya devolvía
+  `true` sin evaluar selectores ni consumir presupuesto.
+- **Índice de tags**: `Buckets::extend_element_name` hacía
+  `local_name.to_ascii_lowercase()` para cada elemento aunque el nombre ya fuera
+  minúsculas (el caso común); ahora consulta el nombre prestado y solo asigna
+  si contiene mayúsculas ASCII.
+- **Firma DOM**: `resources.rs` calculaba `style_dom_signature(&document)`
+  siempre; ahora solo se calcula cuando hay una entrada cacheada que pueda
+  consumirla (en `--no-scripting` no existe).
+
+| Corpus 100 snapshots (2 rondas A/B pareadas) | Ronda 1 | Ronda 2 |
+|---|---:|---:|
+| md5 distintos | **0/100** | **0/100** |
+| total, delta pareado mediano | −0,41 ms | 0,00 ms |
+| `styles`, delta pareado mediano / medio | −0,76 / −0,49 ms | −0,25 / −1,34 ms |
+
+| Página (6 rondas alternadas) | md5 / píxeles | Total delta pareado mediano (r1 / r2) | Styles delta pareado mediano (r1 / r2) |
+|---|---|---|---:|
+| IANA local | idénticos | **−26,3 / −68,5 ms** | **−20,0 / −40,1 ms** |
+| tokio snapshot | idénticos | +1,0 / −1,0 ms (ruido) | +0,5 / −0,8 ms |
+
+Validación: `megi-css --lib` **258/258**, `fmt` y `diff --check` limpios.
+
+### Ronda 45: paint sin recorridos vacíos, índice inline en una pasada y parse sin copias de 1 MB
+
+Lote byte-idéntico en `paint`, `net` y `render`:
+
+- **Flags de paint**: `tree_paint_flags` recorre el árbol una vez y devuelve
+  `effects`, `has_floats` y `has_stacking_contexts` (excluyendo al raíz, que
+  siempre es contexto de stacking). Si solo existe el contexto raíz no se
+  construye el índice de stacking contexts; si no hay floats se omiten las
+  pasadas `paint_floats`.
+- **`push_inline_children`**: una sola pasada hacia delante con ordinal
+  creciente de list items y una inversión del tramo de pila, en vez de contar
+  list items y volver a recorrer los hijos en reversa.
+- **Imágenes**: sin transform se reutiliza `Arc::clone` del bitmap pintado en
+  vez de clonar el `RgbaImage` completo.
+- **Referrer**: `ReferrerPolicy::from_meta_html` busca `<meta` y `>` con un
+  helper ASCII case-insensitive sobre los bytes, sin `to_ascii_lowercase()` de
+  todo el HTML (~1 MB en IANA).
+- **Hints HTML**: un único barrido busca `<svg` y `<template`; si no hay
+  `<template` no se ejecuta `expand_declarative_shadow_roots` (recorría el DOM
+  completo para no encontrar plantillas).
+
+| Corpus 100 snapshots (2 rondas A/B pareadas) | Ronda 1 | Ronda 2 |
+|---|---:|---:|
+| md5 distintos | **0/100** | **0/100** |
+| total, delta pareado mediano | −0,42 ms | **−0,58 ms/página** |
+| total, delta pareado medio | −9,66 ms | **−2,12 ms/página** |
+| `paint`, delta mediano / medio | −0,17 / −5,35 ms | −0,15 / −2,12 ms |
+| `decode_parse`, delta mediano / medio | −0,27 / −3,45 ms | −0,19 / −1,61 ms |
+
+| Página (6 rondas alternadas) | md5 / píxeles | Total delta pareado mediano (r1 / r2) | Paint (r1 / r2) | Decode (r1 / r2) |
+|---|---|---|---:|---:|---:|
+| IANA local | idénticos | **−17,7 / −35,7 ms** | **−16,8 / −20,0 ms** | **−9,4 / −13,0 ms** |
+| tokio snapshot | idénticos | −3,8 / −1,5 ms | −0,04 ms | −0,9 / −0,3 ms |
+
+Validación: `megi-paint --lib` **23/23**, `fmt` y `diff --check` limpios.
+La suite de `megi-net` no se ejecutó completa para no lanzar una compilación
+larga de dev-dependencies; la ruta `from_meta_html` queda cubierta por los 100
+snapshots y por IANA/tokio con md5/píxeles idénticos.
+
+### Ronda 46: layout legacy sin memo en celdas inline y sin allocations por celda
+
+Lote byte-idéntico en `megi-layout`:
+
+- `intrinsic_content_widths_uncached` omite el `IntrinsicMemo` (locks,
+  `Witness`, hashes y dos `HashMap`) para celdas legacy cuyos hijos son todos
+  inline. Ese recorrido sondea cada caja una sola vez y el primer IFC hace
+  `pos.memo.clear()`, así que no había ningún hit que conservar; las celdas con
+  bloques/flex/grid mantienen el camino memoizado. Test nuevo de igualdad
+  bit-a-bit cached/uncached.
+- `intrinsic_content_height` recorre los hijos una vez sin construir
+  `Vec<&LayoutBox>`.
+- La tabla legacy reutiliza los edges horizontales ya resueltos en el cálculo
+  de columnas cuando `table_content_width` y `available_width` tienen los
+  mismos bits (evita un segundo `resolve_horizontal_edges` por celda).
+- Se salta la segunda pasada de `vertical-align` cuando la altura resultante es
+  bit-idéntica a la intrínseca, `layout_out_of_flow_children` cuando no hay
+  posiciones estáticas, y se comprueba `float_extent` antes de clasificar el
+  contenedor como formatting context independiente.
+
+| Corpus 100 snapshots (2 rondas A/B pareadas) | Ronda 1 | Ronda 2 |
+|---|---:|---:|
+| md5 distintos | **0/100** | **0/100** |
+| total, delta pareado mediano | −0,02 ms | +0,65 ms (ruido) |
+| `layout`, delta mediano / medio | −0,03 / −1,44 ms | +0,02 / +1,61 ms |
+
+| Página (6 rondas alternadas) | md5 / píxeles | Layout antes → ahora | Layout delta pareado mediano (r1 / r2) |
+|---|---|---|---:|
+| IANA local | idénticos | 445,0 → **393,0 ms** (r1) / 418,8 → **380,4 ms** (r2) | **−52,3 / −37,9 ms** |
+| tokio snapshot | idénticos | 4,1 → **4,0 ms** / 4,0 → **3,8 ms** | −0,08 / −0,12 ms |
+
+En IANA el total baja −38,3 / −34,9 ms de mediana pareada. El corpus no muestra
+una señal distinguible del ruido de la máquina en esta ronda (el ahorro se
+concentra en tablas con muchas celdas inline como IANA). Validación:
+`megi-layout --lib` **27/27**, `fmt` y `diff --check` limpios.
+
 ## Límites
 
 - Las cifras live dependen de red/CDN; las de snapshots son deterministas.

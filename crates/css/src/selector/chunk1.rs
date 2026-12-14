@@ -39,6 +39,35 @@ thread_local! {
     pub(crate) static PARSER_NESTING: Cell<usize> = const { Cell::new(0) };
     /// Contextual reference element of `:scope` (Selectors Level 4 §3.5).
     pub(crate) static SCOPE_ROOT: Cell<Option<NodeId>> = const { Cell::new(None) };
+    /// Compound-match results memoized for the current style pass (or the
+    /// current top-level match outside a pass), keyed by
+    /// (compound identity, node, shadow host, shadow slot, scope root).
+    /// Ancestor compounds repeat across many candidates and elements, and
+    /// re-matching them at every descendant walk dominates cascade time on
+    /// large documents. Cleared when a pass or outermost match starts;
+    /// never populated from budget-exhausted (unproven) results.
+    pub(crate) static MATCH_MEMO: std::cell::RefCell<MatchMemo> =
+        const { std::cell::RefCell::new(MatchMemo::with_hasher(crate::hash::FastBuildHasher)) };
+}
+
+/// Memoized compound-match verdicts for the current style pass.
+pub(crate) type MatchMemo = std::collections::HashMap<
+    (
+        usize,
+        NodeId,
+        Option<NodeId>,
+        Option<NodeId>,
+        Option<NodeId>,
+    ),
+    bool,
+    crate::hash::FastBuildHasher,
+>;
+
+/// Drops every memoized compound-match result (pass/match entry points call
+/// this so a later pass never reads verdicts computed against another
+/// document state).
+pub(crate) fn match_memo_clear() {
+    MATCH_MEMO.with(|memo| memo.borrow_mut().clear());
 }
 
 /// Installs the contextual reference element that `:scope` matches (Selectors Level 4 §3.5:
@@ -115,6 +144,9 @@ pub(crate) fn with_match_budget(f: impl FnOnce() -> bool) -> bool {
     if outermost {
         MATCH_STEPS.with(|steps| steps.set(MAX_MATCH_STEPS));
         MATCH_EXHAUSTED.with(|flag| flag.set(false));
+        if MATCH_PASS_DEPTH.with(|depth| depth.get()) == 0 {
+            match_memo_clear();
+        }
     }
     let result = f();
     if outermost && MATCH_EXHAUSTED.with(|flag| flag.get()) {
@@ -128,12 +160,19 @@ pub(crate) struct MatchScope {
 }
 
 pub(crate) fn match_scope() -> MatchScope {
-    MATCH_DEPTH.with(|depth| depth.set(depth.get() + 1));
+    let was_outermost = MATCH_DEPTH.with(|depth| {
+        let current = depth.get();
+        depth.set(current + 1);
+        current == 0
+    });
     // Only reset the step budget outside a style pass: a per-element reset is exactly the
     // quadratic blow-up #1413 describes.
     if MATCH_PASS_DEPTH.with(|depth| depth.get()) == 0 {
         MATCH_STEPS.with(|steps| steps.set(MAX_MATCH_STEPS));
         MATCH_EXHAUSTED.with(|flag| flag.set(false));
+        if was_outermost {
+            match_memo_clear();
+        }
     }
     MatchScope {
         _guard: MatchDepthGuard,
@@ -168,6 +207,7 @@ pub fn style_pass_scope() -> StylePassScope {
     if outermost {
         MATCH_STEPS.with(|steps| steps.set(MAX_PASS_MATCH_STEPS));
         MATCH_EXHAUSTED.with(|flag| flag.set(false));
+        match_memo_clear();
     }
     StylePassScope {
         _guard: MatchPassGuard,

@@ -2,7 +2,7 @@
 
 use super::*;
 use key::{ancestor_position_key, context_key, position_key};
-use revalidate::revalidate;
+use revalidate::{build_context, revalidate};
 
 /// Per-lookup inputs: subject hash plus the lazily computed ancestor-chain key.
 pub(super) struct Lookup<'a> {
@@ -82,7 +82,7 @@ impl Lookup<'_> {
 pub(super) fn can_share(
     doc: &Document,
     collection: &StyleCollection,
-    entry: &SharingEntry,
+    entry: &mut SharingEntry,
     lookup: &mut Lookup<'_>,
     candidates: &[Candidate],
     context_matches: &mut std::collections::HashSet<(u32, u32, NodeId)>,
@@ -150,6 +150,16 @@ pub(super) fn can_share(
     if trace {
         crate::cascade::profile::bump(&crate::cascade::profile::SHARE_STRONG, 1);
     }
+    // With no context-dependent selector on either side, context hashing,
+    // lazy context building and revalidation are all no-ops: the subject and
+    // parent-key checks above already prove matching/cascade/compute inputs equal.
+    if !entry.has_context
+        && !candidates
+            .iter()
+            .any(|candidate| candidate.context_dependent)
+    {
+        return true;
+    }
     let node_context = if same_parent { 0 } else { lookup.context(doc) };
     let entry_context = if same_parent {
         0
@@ -164,10 +174,11 @@ pub(super) fn can_share(
         && (candidates
             .iter()
             .any(|candidate| candidate.risk == SharingRisk::AncestorPosition)
-            || entry
-                .context
-                .iter()
-                .any(|&(_, _, _, risk)| risk == SharingRisk::AncestorPosition));
+            || entry.context.as_deref().is_some_and(|results| {
+                results
+                    .iter()
+                    .any(|&(_, _, _, risk)| risk == SharingRisk::AncestorPosition)
+            }));
     let same_ancestor_positions = if same_ancestors && needs_ancestor_positions {
         let node_positions = lookup.ancestor_positions(doc, lookup.node);
         let entry_positions = lookup.ancestor_positions(doc, candidate);
@@ -189,6 +200,15 @@ pub(super) fn can_share(
     } else {
         false
     };
+    // Cross-parent revalidation reads the entry's context results; build
+    // them on first use instead of at record time (most recorded elements
+    // are only ever probed same-parent, which never reads them).
+    if !same_parent && entry.context.is_none() {
+        match build_context(doc, collection, entry.node, &entry.candidates, None) {
+            Some((built, _)) => entry.context = Some(built),
+            None => return false,
+        }
+    }
     let reval_started = trace.then(std::time::Instant::now);
     let shared = revalidate(
         doc,

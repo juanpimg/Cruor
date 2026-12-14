@@ -303,7 +303,7 @@ pub(super) fn extract_response(val: Value, vm: &Vm) -> SwNavigationResponse {
             && let Some(ho) = vm.heap.object(hobj)
         {
             let shape = vm.heap.shape(ho.shape);
-            for (&k, &slot) in &shape.props {
+            for &(k, slot) in &shape.props {
                 if let Some(v) = ho.slots.get(slot as usize) {
                     headers.push((vm.heap.get_str(k), v.format(&vm.heap)));
                 }

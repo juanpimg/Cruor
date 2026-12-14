@@ -41,7 +41,7 @@ impl Vm {
                                 .shape(object.shape)
                                 .props
                                 .iter()
-                                .filter_map(|(&key, &slot)| {
+                                .filter_map(|&(key, slot)| {
                                     object
                                         .slots
                                         .get(slot as usize)

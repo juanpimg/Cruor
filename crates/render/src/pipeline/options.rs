@@ -178,7 +178,10 @@ pub enum ExecutionProfile {
     #[default]
     Deterministic,
     /// Multi-threaded execution across independent subtrees and horizontal
-    /// raster bands using `std::thread::scope`. Produces byte-identical output.
+    /// raster bands using `std::thread::scope`. Produces byte-identical
+    /// output to the sequential profile (verified det-vs-perf across the
+    /// local fixture corpus after the band translation fixes in
+    /// `megi-raster`; see docs/PERF-INVESTIGATION-2026-12-09.md).
     Performance,
 }
 

@@ -281,11 +281,13 @@ impl StyleCollection {
             out.clear();
             for (rule_index, rule) in self.rules.iter().enumerate() {
                 for selector_index in 0..rule.selectors.selectors.len() {
+                    let selector = &rule.selectors.selectors[selector_index];
                     out.push(Candidate {
                         rule: rule_index as u32,
                         selector: selector_index as u32,
                         ancestor_mask: 0,
-                        risk: rule.selectors.selectors[selector_index].sharing_risk(),
+                        risk: selector.sharing_risk(),
+                        context_dependent: selector.depends_on_context(),
                     });
                 }
             }

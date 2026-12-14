@@ -5,7 +5,6 @@
 //! while iterating. Traversals stay iterative (no recursion) and cycle-bounded.
 
 use super::*;
-use std::collections::HashSet;
 
 impl Document {
     /// Collects at most `bound` siblings starting at `first` (cycle-bounded).
@@ -65,44 +64,68 @@ impl Iterator for DescendantsIter {
     }
 }
 
+/// Marks `id` in a compact slot-indexed visited bitset; returns `false` when already seen.
+fn mark_descendant_visited(visited: &mut [u64], id: NodeId) -> bool {
+    let index = id.index();
+    let word = index >> 6;
+    if word >= visited.len() {
+        return false;
+    }
+    let bit = 1u64 << (index & 63);
+    if visited[word] & bit != 0 {
+        return false;
+    }
+    visited[word] |= bit;
+    true
+}
+
 impl Document {
     /// Shared implementation of the cycle-bounded descendant walk.
+    ///
+    /// The visited set is a compact bitset indexed by arena slot (no SipHash per
+    /// node) and children are pushed straight from `last_child`/`prev_sibling`, so
+    /// one traversal does no per-node temporary allocation. Acyclic documents
+    /// produce exactly the same pre-order sequence as before; corrupted cycles
+    /// still terminate via the visited bitset and the live-node step bound.
     pub(super) fn collect_descendants(&self, node_id: NodeId) -> Vec<NodeId> {
+        let slot_count = self.nodes.len();
         let bound = self.len();
-        let mut visited = HashSet::new();
-        visited.insert(node_id);
-        let mut order = Vec::new();
-        if let Some(node) = self.try_node(node_id) {
-            for child in self.collect_siblings(node.first_child, bound) {
-                if visited.insert(child) {
-                    order.push(child);
-                }
-            }
+        let mut visited = vec![0u64; slot_count.div_ceil(64)];
+        let mut stack = Vec::new();
+        let mut result = Vec::new();
+        let root = match self.try_node(node_id) {
+            Some(root) => root,
+            None => return result,
+        };
+        if !mark_descendant_visited(&mut visited, node_id) {
+            return result;
         }
-        order.reverse(); // stack pops children in document order
-        let mut result = Vec::with_capacity(order.len());
-        let mut stack = order;
+        let mut push_children = |parent: &Node, stack: &mut Vec<NodeId>| {
+            let mut child = parent.last_child;
+            let mut steps = 0usize;
+            while let Some(id) = child {
+                steps += 1;
+                if steps > bound {
+                    break; // corrupted sibling cycle
+                }
+                if mark_descendant_visited(&mut visited, id) {
+                    stack.push(id);
+                }
+                child = self.try_node(id).and_then(|node| node.prev_sibling);
+            }
+        };
+        push_children(root, &mut stack);
         let mut steps = 0usize;
         while let Some(current) = stack.pop() {
             steps += 1;
             if steps > bound {
                 break; // corrupted cycle
             }
-            if self.try_node(current).is_none() {
+            let Some(node) = self.try_node(current) else {
                 continue;
-            }
+            };
             result.push(current);
-            if let Some(node) = self.try_node(current) {
-                for child in self
-                    .collect_siblings(node.first_child, bound)
-                    .into_iter()
-                    .rev()
-                {
-                    if visited.insert(child) {
-                        stack.push(child);
-                    }
-                }
-            }
+            push_children(node, &mut stack);
         }
         result
     }
@@ -115,6 +138,32 @@ mod owned_tests {
 
     /// Public iterators crossing the crate boundary must own their state (#1820):
     /// a borrowed `&Document` would make this mutation a compile error.
+    #[test]
+    fn descendants_keep_preorder_and_terminate_on_corrupted_sibling_cycles() {
+        let mut doc = Document::new();
+        let root = doc.root();
+        let a = doc.create_element(Namespace::Html, "a".to_owned(), vec![]);
+        let a1 = doc.create_element(Namespace::Html, "b".to_owned(), vec![]);
+        let a2 = doc.create_element(Namespace::Html, "c".to_owned(), vec![]);
+        let b = doc.create_element(Namespace::Html, "d".to_owned(), vec![]);
+        let b1 = doc.create_element(Namespace::Html, "e".to_owned(), vec![]);
+        doc.append_child(root, a);
+        doc.append_child(a, a1);
+        doc.append_child(a, a2);
+        doc.append_child(root, b);
+        doc.append_child(b, b1);
+        assert_eq!(
+            doc.descendants(root).collect::<Vec<_>>(),
+            vec![a, a1, a2, b, b1]
+        );
+        // Corrupt the sibling chain into a cycle and point a child back at the
+        // parent; the walk must terminate and never repeat a node.
+        doc.nodes[a2.index()].next_sibling = Some(a1);
+        doc.nodes[a.index()].first_child = Some(a);
+        let visited = doc.descendants(root).collect::<Vec<_>>();
+        assert!(visited.len() <= doc.len() + 1);
+    }
+
     #[test]
     fn descendant_iter_survives_document_mutation() {
         let mut doc = Document::new();
