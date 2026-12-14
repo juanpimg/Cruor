@@ -175,6 +175,26 @@ pub(crate) use presentational::apply_presentational_hints;
 #[allow(unused_imports)]
 pub(crate) use presentational::presentational_declarations;
 
+pub(crate) fn is_revert_layer(declaration: &Declaration) -> bool {
+    declaration
+        .raw_value
+        .trim()
+        .eq_ignore_ascii_case("revert-layer")
+}
+
+pub(crate) fn is_revert(declaration: &Declaration) -> bool {
+    declaration.raw_value.trim().eq_ignore_ascii_case("revert")
+}
+
+pub(crate) fn is_important(origin_importance: CascadeOriginImportance) -> bool {
+    matches!(
+        origin_importance,
+        CascadeOriginImportance::AuthorImportant
+            | CascadeOriginImportance::UserImportant
+            | CascadeOriginImportance::UserAgentImportant
+    )
+}
+
 /// Resolves the colour of `node_id`'s nearest ancestor `<body>` legacy link hint.
 ///
 /// `link` is the default for unvisited links, `vlink` applies to visited links and
