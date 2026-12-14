@@ -1198,6 +1198,47 @@ Fidelidad: pin geométrico idéntico (105.573 cajas, misma suma), `cargo
 test -p megi-layout` completo en verde, goldens de `megi-render`
 byte-idénticos.
 
+### Ronda 41: recorrido de descendientes con bitset y pila directa
+
+`Document::descendants` era el denominador común de muchos barridos completos
+por render (`collect_svgs_and_symbols`, `stylesheet_signature`,
+`has_inline_timeline_hints`, recolección de hojas/estilos, fondos, medios…).
+Cada llamada construía un `HashSet<NodeId>` con SipHash por nodo y, para cada
+elemento, un `Vec` temporal de hijos vía `collect_siblings`, antes de devolver
+la instantánea pre-order.
+
+`collect_descendants` usa ahora:
+
+- un bitset de visitados indexado por slot del arena (`Vec<u64>`), sin hashes
+  ni asignaciones por nodo;
+- un recorrido directo desde `last_child` por `prev_sibling`, empujando los
+  hijos en orden inverso sobre la pila para conservar exactamente el pre-order;
+- el mismo límite por nodos vivos y el bitset para seguir terminando ante
+  cadenas de hermanos/padres corruptas.
+
+Test nuevo: orden pre-order con ramas y terminación/no repetición con ciclo de
+hermanos y hijo apuntando al padre.
+
+| Corpus 100 snapshots (A/B pareado) | Antes | Ahora |
+|---|---:|---:|
+| md5 distintos | — | **0/100** |
+| total (mediana absoluta) | 156,0 ms | 157,8 ms (ruido de carga) |
+| delta pareado mediano | — | **−6,01 ms/página** |
+| delta pareado medio | — | **−4,06 ms/página** |
+
+| Página (6 rondas alternadas, 1024×768) | md5/píxeles | Total antes → ahora | Delta pareado mediano |
+|---|---|---|---:|
+| IANA local | idénticos | 1.478,9 → **1.412,6 ms** | **−74,8 ms** (medio −87,9) |
+| tokio snapshot | idénticos | 91,1 → **87,2 ms** | **−4,9 ms** (medio −10,7) |
+
+En IANA el parche reduce sobre todo `styles` (332,2 → 301,3 ms; delta pareado
+−35,5 ms) y `paint` (124,5 → 115,6 ms; −9,0 ms). `megi-core` 95/95,
+`clippy -p megi-core -D warnings`, golden de canvas y `fmt` en verde.
+`check_arch` sigue reportando 7 violaciones preexistentes de `origin/main`
+(`selector/chunk3.rs`, `fonts/db.rs`, `fonts/db/shape.rs`, `render/main.rs`,
+`render/pipeline/resources.rs`, `js/vm/dom_interfaces.rs`, `js/vm/heap.rs`);
+`crates/core/src/iter.rs` queda en 180 líneas.
+
 ## Límites
 
 - Las cifras live dependen de red/CDN; las de snapshots son deterministas.
