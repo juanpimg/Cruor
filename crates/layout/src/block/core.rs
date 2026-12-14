@@ -245,12 +245,14 @@ pub(crate) fn layout_box_contents(
         is_root,
         children_layout.float_extent,
     );
-    layout_out_of_flow_children(
-        layout_box,
-        pos,
-        &children_layout.absolute_static_positions,
-        measurer,
-    );
+    if !children_layout.absolute_static_positions.is_empty() {
+        layout_out_of_flow_children(
+            layout_box,
+            pos,
+            &children_layout.absolute_static_positions,
+            measurer,
+        );
+    }
 }
 /// Layout results of a block container's children needed to finish the box.
 #[derive(Default)]

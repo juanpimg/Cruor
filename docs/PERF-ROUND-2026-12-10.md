@@ -1384,6 +1384,42 @@ La suite de `megi-net` no se ejecutó completa para no lanzar una compilación
 larga de dev-dependencies; la ruta `from_meta_html` queda cubierta por los 100
 snapshots y por IANA/tokio con md5/píxeles idénticos.
 
+### Ronda 46: layout legacy sin memo en celdas inline y sin allocations por celda
+
+Lote byte-idéntico en `megi-layout`:
+
+- `intrinsic_content_widths_uncached` omite el `IntrinsicMemo` (locks,
+  `Witness`, hashes y dos `HashMap`) para celdas legacy cuyos hijos son todos
+  inline. Ese recorrido sondea cada caja una sola vez y el primer IFC hace
+  `pos.memo.clear()`, así que no había ningún hit que conservar; las celdas con
+  bloques/flex/grid mantienen el camino memoizado. Test nuevo de igualdad
+  bit-a-bit cached/uncached.
+- `intrinsic_content_height` recorre los hijos una vez sin construir
+  `Vec<&LayoutBox>`.
+- La tabla legacy reutiliza los edges horizontales ya resueltos en el cálculo
+  de columnas cuando `table_content_width` y `available_width` tienen los
+  mismos bits (evita un segundo `resolve_horizontal_edges` por celda).
+- Se salta la segunda pasada de `vertical-align` cuando la altura resultante es
+  bit-idéntica a la intrínseca, `layout_out_of_flow_children` cuando no hay
+  posiciones estáticas, y se comprueba `float_extent` antes de clasificar el
+  contenedor como formatting context independiente.
+
+| Corpus 100 snapshots (2 rondas A/B pareadas) | Ronda 1 | Ronda 2 |
+|---|---:|---:|
+| md5 distintos | **0/100** | **0/100** |
+| total, delta pareado mediano | −0,02 ms | +0,65 ms (ruido) |
+| `layout`, delta mediano / medio | −0,03 / −1,44 ms | +0,02 / +1,61 ms |
+
+| Página (6 rondas alternadas) | md5 / píxeles | Layout antes → ahora | Layout delta pareado mediano (r1 / r2) |
+|---|---|---|---:|
+| IANA local | idénticos | 445,0 → **393,0 ms** (r1) / 418,8 → **380,4 ms** (r2) | **−52,3 / −37,9 ms** |
+| tokio snapshot | idénticos | 4,1 → **4,0 ms** / 4,0 → **3,8 ms** | −0,08 / −0,12 ms |
+
+En IANA el total baja −38,3 / −34,9 ms de mediana pareada. El corpus no muestra
+una señal distinguible del ruido de la máquina en esta ronda (el ahorro se
+concentra en tablas con muchas celdas inline como IANA). Validación:
+`megi-layout --lib` **27/27**, `fmt` y `diff --check` limpios.
+
 ## Límites
 
 - Las cifras live dependen de red/CDN; las de snapshots son deterministas.

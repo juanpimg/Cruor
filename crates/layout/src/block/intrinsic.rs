@@ -20,7 +20,29 @@ pub(crate) fn intrinsic_content_widths(
     measurer: &dyn TextMeasurer,
     memo: &IntrinsicMemo,
 ) -> (f32, f32) {
-    measure_subtree(layout_box, cb_width, measurer, memo)
+    measure_subtree(layout_box, cb_width, measurer, Some(memo))
+}
+
+/// Same intrinsic-width calculation without touching a pass memo.
+///
+/// Used by the legacy table path for one-shot inline cells, where every box is
+/// probed once and the memo would only add locking/hashing overhead.
+pub(crate) fn intrinsic_content_widths_uncached(
+    layout_box: &LayoutBox,
+    cb_width: f32,
+    measurer: &dyn TextMeasurer,
+) -> (f32, f32) {
+    let mut minimum: f32 = 0.0;
+    let mut maximum: f32 = 0.0;
+    collect_intrinsic_widths(
+        layout_box,
+        cb_width,
+        measurer,
+        &mut minimum,
+        &mut maximum,
+        None,
+    );
+    (minimum, maximum)
 }
 
 /// Memoized local min/max contribution of one box's subtree.
@@ -31,8 +53,21 @@ fn measure_subtree(
     layout_box: &LayoutBox,
     cb_width: f32,
     measurer: &dyn TextMeasurer,
-    memo: &IntrinsicMemo,
+    memo: Option<&IntrinsicMemo>,
 ) -> (f32, f32) {
+    let Some(memo) = memo else {
+        let mut minimum: f32 = 0.0;
+        let mut maximum: f32 = 0.0;
+        collect_intrinsic_widths(
+            layout_box,
+            cb_width,
+            measurer,
+            &mut minimum,
+            &mut maximum,
+            None,
+        );
+        return (minimum, maximum);
+    };
     memo.measure(layout_box, cb_width, || {
         let mut minimum: f32 = 0.0;
         let mut maximum: f32 = 0.0;
@@ -42,7 +77,7 @@ fn measure_subtree(
             measurer,
             &mut minimum,
             &mut maximum,
-            memo,
+            Some(memo),
         );
         (minimum, maximum)
     })
@@ -119,7 +154,7 @@ fn collect_intrinsic_widths(
     measurer: &dyn TextMeasurer,
     minimum: &mut f32,
     maximum: &mut f32,
-    memo: &IntrinsicMemo,
+    memo: Option<&IntrinsicMemo>,
 ) {
     match &layout_box.box_type {
         BoxType::TextNode(text) => {
