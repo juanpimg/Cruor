@@ -181,9 +181,7 @@ impl SharingCache {
             found_slot
         };
         let slot = found_slot?;
-        let Some(mut entry) = self.slots[slot].take() else {
-            return None;
-        };
+        let mut entry = self.slots[slot].take()?;
         #[cfg(test)]
         SHARING_HITS.with(|hits| hits.set(hits.get() + 1));
         let hit = entry.node;
