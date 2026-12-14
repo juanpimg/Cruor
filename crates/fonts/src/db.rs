@@ -21,6 +21,7 @@ mod last_chain;
 mod load;
 mod query;
 mod shape;
+mod shape_measure;
 mod shape_metrics;
 
 mod fallback;
@@ -143,14 +144,13 @@ const GENERIC_MONOSPACE_FAMILY: &str = "DejaVu Sans Mono";
 const GENERIC_CURSIVE_FAMILY: &str = "Comic Sans MS";
 const GENERIC_FANTASY_FAMILY: &str = "Impact";
 
-/// Maximum number of same-weight faces added to the per-glyph fallback chain
-/// when the requested family list has a single entry.
+/// Max same-weight faces added to the per-glyph fallback chain (single family).
 const MAX_EXTRA_FALLBACKS: usize = 8;
 
-/// Maximum number of faces loaded via `load_font_data` / `load_font_data_family` (#497).
+/// Max faces loaded via `load_font_data` / `load_font_data_family` (#497).
 const MAX_LOADED_FONT_FACES: usize = 256;
 
-/// Maximum aggregate bytes loaded via `load_font_data` / `load_font_data_family` (#497).
+/// Max aggregate bytes loaded via `load_font_data` / `load_font_data_family` (#497).
 const MAX_LOADED_FONT_BYTES: usize = 64 * 1024 * 1024;
 
 fn fnv1a_64(bytes: &[u8]) -> u64 {
@@ -162,14 +162,8 @@ fn fnv1a_64(bytes: &[u8]) -> u64 {
     hash
 }
 
-/// Sampled content key for the loaded-faces dedup map.
-///
-/// Hashing every byte cost ~14 ms per render (3.7 MB of bundled faces
-/// at one FNV multiply per byte). The map is only a bucket pre-filter:
-/// `load_font_data_inner` confirms hits with a full slice-equality
-/// check, so a sampled digest is safe — identical bytes always sample
-/// identically (dedup still hits), and a collision between different
-/// faces just falls through the equality check and registers normally.
+/// Sampled content key for the loaded-faces dedup map: a bucket pre-filter
+/// (full slice equality confirms hits); hashing every byte cost ~14 ms/render.
 fn font_key_hash(data: &[u8]) -> u64 {
     const WINDOW: usize = 4096;
     let mut hash = fnv1a_64(&data[..data.len().min(WINDOW)]);
@@ -221,18 +215,14 @@ fn is_combining_mark(ch: char) -> bool {
     )
 }
 
-/// A face registered under a CSS `@font-face` family alias.
-///
-/// `unicode_ranges` is the parsed `unicode-range` descriptor of the same rule
-/// (CSS Fonts 4 §4.5); an empty slice means the face covers every codepoint.
+/// CSS `@font-face` family alias; empty `unicode_ranges` covers every codepoint.
 #[derive(Clone, Debug)]
 pub(crate) struct AliasFace {
     pub(crate) id: fontdb::ID,
     pub(crate) unicode_ranges: Arc<[(u32, u32)]>,
 }
 
-/// The `unicode-range` value for the initial descriptor `U+0-10FFFF`: the face
-/// covers every codepoint (used when the descriptor is absent or invalid).
+/// Initial `U+0-10FFFF` descriptor value (absent/invalid descriptor).
 pub(crate) fn all_codepoints() -> Arc<[(u32, u32)]> {
     Arc::from([])
 }
@@ -354,9 +344,8 @@ fn unmark_family(name: &str) -> &str {
     name.strip_prefix(QUOTED_FAMILY_PREFIX).unwrap_or(name)
 }
 
-/// Lazily-loaded system font database used for per-glyph fallback scripts
-/// (CJK, Arabic, emoji). Shared by the fallback scan and by `font_by_ref`, so a
-/// face selected during shaping can be rebuilt during rasterization (#1977).
+/// Lazily-loaded system font DB for per-glyph fallback (CJK, Arabic, emoji),
+/// shared by the fallback scan and `font_by_ref` so shaped faces rebuild (#1977).
 pub(crate) fn system_fallback_db() -> &'static FontDatabase {
     static SYSTEM_FALLBACK_DB: std::sync::OnceLock<FontDatabase> = std::sync::OnceLock::new();
     SYSTEM_FALLBACK_DB.get_or_init(FontDatabase::from_system)

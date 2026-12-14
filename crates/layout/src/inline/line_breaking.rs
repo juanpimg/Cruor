@@ -62,10 +62,8 @@ pub(crate) fn token_advance(
 }
 
 fn trim_trailing_collapsible_spaces(line: &mut Vec<InlineToken>) {
-    // Box ends and soft-hyphen markers are invisible and stay on the line; only
-    // collapsible spaces are removed. Removing them from the back one by one shifted the
-    // invisible suffix after every removal (quadratic on `word + (shy^n + space)^m`); find
-    // the last visible token and drop the trailing spaces in one retain pass.
+    // Invisible box ends/soft-hyphen markers stay; drop trailing collapsible
+    // spaces in one retain pass (back-removal was quadratic).
     let last_visible = line.iter().rposition(|token| {
         !matches!(
             token,
@@ -118,12 +116,8 @@ pub(crate) fn finalize_line(mut line: Vec<InlineToken>) -> Vec<InlineToken> {
 
 /// Finds the last soft wrap opportunity in `current` that leaves visible content on
 /// the line, returning `(token index, kind, style)`.
-/// Finds the last soft wrap opportunity in `current` that leaves visible content on
-/// the line, returning `(token index, kind)`.
-///
-/// `first_visible` is the index of the first token that produces visible content
-/// (word or atomic box), maintained incrementally by [`break_into_lines`], so the
-/// visible-content check is O(1) instead of rescanning the line prefix.
+/// Last soft wrap opportunity in `current` leaving visible content: (index, kind).
+/// `first_visible` (maintained by [`break_into_lines`]) keeps the check O(1).
 fn last_soft_wrap(
     current: &std::collections::VecDeque<InlineToken>,
     first_visible: Option<usize>,
@@ -160,13 +154,9 @@ fn first_visible_token(line: &std::collections::VecDeque<InlineToken>) -> Option
 }
 
 /// Breaks words that are wider than their container into chunks that fit, adding a
-/// zero-width soft wrap opportunity between chunks (CSS Text 3 §5.2, `overflow-wrap:
-/// break-word`; CSS Flexbox 1 §4.5 for the flex-item case where the used width can be
-/// smaller than the min-content width).
-///
-/// Each chunk is appended to `text_pool` and re-emitted as a `Word` token so the
-/// regular line breaker still owns all width accounting. Unbreakable text
-/// (`white-space: nowrap`/`pre`) and words that already fit are left untouched.
+/// Inserts zero-width break opportunities between chunks (CSS Text 3 5.2
+/// overflow-wrap: break-word; Flexbox 1 4.5) re-emitted as `Word` tokens; nowrap/pre
+/// and fitting words stay untouched.
 pub(crate) fn split_long_words(
     tokens: Vec<InlineToken>,
     text_pool: &mut String,
@@ -263,22 +253,10 @@ pub(crate) fn split_long_words(
     out
 }
 
-/// Splits the token stream into lines at soft wrap opportunities (CSS 2.2 §16.6.1).
-///
-/// A line break is only inserted where the content provides a break opportunity:
-/// collapsible/preserved spaces, explicit hyphens and soft hyphens. Word fragments
-/// coming from adjacent inline boxes (`<span>a</span><span>b</span>`) provide no
-/// opportunity by themselves, so they stay in the same line box even if that line
-/// overflows (audit finding F-09).
-///
-/// Soft hyphens are invisible until a line actually breaks at them; when that happens
-/// a rendered `-` is appended to the line and the next line continues after the
-/// hyphenation point (audit finding F-15).
-///
-/// The implementation is streaming: tokens are moved into the current line and, when a
-/// break happens, the line prefix is drained (no per-token clones). The current width
-/// and the first visible token index are maintained incrementally, so the whole pass
-/// is linear in the number of tokens.
+/// Splits tokens into lines at soft wrap opportunities (CSS 2.2 16.6.1): spaces,
+/// explicit hyphens and soft hyphens (rendered `-` on break, F-15). Adjacent inline
+/// box word fragments do not break (F-09). Streaming/linear: tokens move into the
+/// current line and only the drained prefix is removed.
 pub(crate) fn break_into_lines(
     tokens: Vec<InlineToken>,
     text_pool: &mut String,
@@ -441,18 +419,10 @@ pub(crate) fn break_into_lines(
     lines
 }
 
-/// Breaks `current` at the last soft wrap opportunity whose prefix fits `capacity`
-/// (used by the float-aware line breaker when a float narrows the line).
-///
-/// `container_width` is the formatting context's full content width: it only resolves
-/// percentage margins/padding of inline box edges, which are relative to the containing
-/// block and must not shrink with the line (CSS 2.2 §8.3, §10.3.7).
-///
-/// The returned line is finalized (leading/trailing collapsible spaces removed, a
-/// rendered `-` materialized for a soft-hyphen break) and `current` keeps the remaining
-/// tokens, which continue on the next line. When no opportunity fits, the last
-/// opportunity is used anyway so an over-long word cannot grow the line unboundedly;
-/// `None` means there is no opportunity at all and the caller must keep accumulating.
+/// Breaks `current` at the last soft wrap opportunity fitting `capacity` (float-aware
+/// breaker); `container_width` is the full content width for percentage margins/padding
+/// (CSS 2.2 8.3, 10.3.7). Returns the finalized line and keeps the rest in `current`;
+/// overlong words use the last opportunity, `None` means keep accumulating.
 pub(crate) fn break_line_to_fit(
     current: &mut Vec<InlineToken>,
     text_pool: &mut String,

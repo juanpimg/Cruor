@@ -19,7 +19,7 @@ use super::dom_interface_api::{
     ID_SHADOW_MODE_GET, ID_SHADOW_ROOT_CTOR, ID_SLOT_NAME_GET, ID_SLOT_NAME_SET,
     ID_TEMPLATE_CONTENT_GET,
 };
-use super::heap::{FuncBody, Heap, JsFunction};
+use super::heap::Heap;
 use super::value::{ObjId, Value};
 use super::{Vm, VmError};
 
@@ -282,14 +282,14 @@ pub(super) fn install_interfaces(
         ),
         ("Document", document, illegal),
     ] {
-        install_interface(heap, global_obj, name, proto, ctor);
+        super::dom_interface_install::install_interface(heap, global_obj, name, proto, ctor);
     }
     for &(tag, name) in TAG_INTERFACES {
         if tag == "slot" {
             continue;
         }
         let tag_proto = heap.alloc_object(Some(html_element));
-        install_interface(
+        super::dom_interface_install::install_interface(
             heap,
             global_obj,
             name,
@@ -478,42 +478,4 @@ fn store_protos(heap: &mut Heap, node_proto: ObjId, protos: &InterfaceProtos) {
         let key = heap.intern(name);
         heap.set_prop(node_proto, key, Value::Obj(proto));
     }
-}
-
-/// Creates one interface constructor (`Element`, `ShadowRoot`, …).
-pub(super) fn install_interface(
-    heap: &mut Heap,
-    global_obj: ObjId,
-    name: &str,
-    proto: ObjId,
-    ctor: Option<(u16, Option<&str>)>,
-) {
-    let body = super::dom_event_ctor::interface_body(heap, ctor);
-    let name_id = heap.intern(name);
-    // Pass-through constructors must receive caller arguments in their frame
-    // registers (the frame copier only copies up to `params.len()`), so they
-    // declare two placeholder params; the precompiled body forwards them.
-    let params = match ctor {
-        Some((_, None)) => vec![
-            heap.intern("__megi_ctor_arg0"),
-            heap.intern("__megi_ctor_arg1"),
-        ],
-        _ => Vec::new(),
-    };
-    let func_id = heap.alloc_function(JsFunction {
-        name: Some(name_id),
-        params,
-        body: FuncBody::Compiled(body, None),
-        captured_env: None,
-        prototype: Some(proto),
-        bound_this: None,
-        bound_args: Vec::new(),
-        super_ctor: None,
-        props: None,
-    });
-    heap.set_prop(global_obj, name_id, Value::Func(func_id));
-    let ctor_key = heap.intern("constructor");
-    heap.set_prop(proto, ctor_key, Value::Func(func_id));
-    // WebIDL interface constructors: `prototype` is non-writable/non-configurable.
-    heap.mark_sealed_prototype(func_id);
 }

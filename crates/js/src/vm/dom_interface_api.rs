@@ -6,7 +6,8 @@ use megi_core::{Document, Namespace, NodeId, NodeKind};
 
 use super::Vm;
 use super::dom_host_state::NativeHostState;
-use super::dom_interfaces::{HTML_NAMESPACE, install_interface, throw_named, wrap_node_in};
+use super::dom_interface_install::install_interface;
+use super::dom_interfaces::{HTML_NAMESPACE, throw_named, wrap_node_in};
 use super::heap::Heap;
 use super::value::{ObjId, Value};
 

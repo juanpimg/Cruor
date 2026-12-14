@@ -30,13 +30,8 @@ impl CompoundSelector {
         if self.pseudo_element.is_some() {
             return false;
         }
-        // Memoized for the current style pass (see MATCH_MEMO in chunk1):
-        // ancestor compounds repeat across the candidates of many
-        // elements. Only consult/populate the memo inside a match scope
-        // (a style pass or a budget-wrapped top-level match): direct
-        // callers may mutate the document between calls. Results computed
-        // under an exhausted match budget are unproven (`false` may mean
-        // "gave up") and are never cached.
+        // Memoized per style pass (MATCH_MEMO, chunk1); direct callers skip
+        // it, and results under an exhausted budget are never cached.
         let memo_active = MATCH_DEPTH.with(|depth| depth.get() > 0)
             || MATCH_PASS_DEPTH.with(|depth| depth.get() > 0);
         if !memo_active {
@@ -166,10 +161,7 @@ impl CompoundSelector {
 }
 
 impl CompoundSelector {
-    /// Whether matching this compound reads tree context around the subject.
-    ///
-    /// The compound's own tag/id/class/attribute tests only read the element, and a
-    /// trailing pseudo-element never matches an element; nested pseudo-classes decide.
+    /// Whether matching reads tree context (nested pseudo-classes decide).
     pub(crate) fn depends_on_context(&self) -> bool {
         self.pseudo_classes
             .iter()
@@ -292,10 +284,7 @@ impl ComplexSelector {
         spec
     }
 
-    /// What this selector reads beyond the subject's own name/attributes/state.
-    ///
-    /// Computed once when the rule index is built, so sharing revalidation never
-    /// walks the selector tree on every comparison.
+    /// Context the selector reads beyond the subject's own state (computed once).
     pub(crate) fn sharing_risk(&self) -> SharingRisk {
         let mut flags = RiskFlags::default();
         self.collect_sharing_risk(false, &mut flags);
@@ -448,11 +437,8 @@ pub struct RelativeSelector {
 }
 
 impl RelativeSelector {
-    /// Returns whether `anchor` has a descendant/child/sibling matching this relative selector.
-    ///
-    /// Limitation: the matcher only supports combinators *after* the first compound when they
-    /// are ordinary descendant/child/sibling combinators; it does not evaluate `:scope` and
-    /// does not implement the full relative-selector anchoring rules with backtracking budgets.
+    /// Whether `anchor` has a descendant/child/sibling matching this relative selector
+    /// (limited: no `:scope`, no full relative anchoring/backtracking budgets).
     pub fn matches(&self, doc: &Document, anchor: NodeId) -> bool {
         with_match_budget(|| self.matches_inner(doc, anchor))
     }
