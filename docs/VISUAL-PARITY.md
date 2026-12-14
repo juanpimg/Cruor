@@ -400,3 +400,27 @@ lo que las cifras exactas dependen de la versión del navegador de referencia.
 
 Esta validación cubre dos páginas autocontenidas; no sustituye la paridad live
 de 100 sitios, que sigue siendo una asignación pendiente (#2447).
+
+
+### Ampliación a cinco instantáneas versionadas (2026-12-14, 1024×768)
+
+Mismo procedimiento (Chrome `--headless=new` con `--hide-scrollbars
+--force-device-scale-factor=1 --virtual-time-budget=3000`; Firefox `--headless
+--no-remote --profile <tmp> --screenshot`; Megi release con
+`--width 1024 --height 768 --no-network --no-scripting`). MAE RGB y % de
+píxeles cambiados (`max(|ΔR|,|ΔG|,|ΔB|) > 16`):
+
+| Snapshot | Megi vs Chrome | Megi vs Firefox | Chrome vs Firefox |
+|---|---:|---:|---:|
+| `arch_wiki.html` | **4,134** / 3,82 % | **4,275** / 4,07 % | 4,525 / 3,90 % |
+| `frogfind.html` | **2,938** / 2,85 % | **3,497** / 3,03 % | 3,681 / 2,51 % |
+| `semver_org.html` | **4,846** / 5,08 % | **5,196** / 5,28 % | 5,211 / 4,63 % |
+| `zig_learn.html` | **7,995** / 6,58 % | **7,955** / 6,51 % | 4,272 / 3,79 % |
+| `wiki_css.html` | **5,335** / 4,89 % | **5,643** / 5,31 % | 5,823 / 4,91 % |
+
+En cuatro de las cinco páginas la distancia de Megi a cada navegador queda en
+el entorno de la dispersión Chrome–Firefox; `zig_learn.html` es una brecha
+conocida (MAE ~8,0 frente a 4,27 entre los dos navegadores). Las instantáneas
+conservan rutas absolutas de subrecursos que fallan bajo `file://`, así que
+esta medición sigue siendo de páginas autocontenidas/sin CSS externo, no de
+paridad live de los 100 sitios (#2447).

@@ -1717,6 +1717,39 @@ dos recorridos iterativos visitaban hojas que nunca pintan:
 
 IANA y tokio mantienen md5 y píxeles idénticos; `megi-paint --lib`: **23/23**.
 
+### Ronda 55: caché de sharing CSS con slots reutilizables
+
+La caché de style sharing usaba `HashMap<NodeId, SharingEntry>`, un bucket
+`HashMap<(u128,u8), Vec<NodeId>>` y una lista `recency`. Cada acierto (26.175 de
+27.978 elementos en IANA) hacía `remove` de la entrada, `retain` del bucket,
+`Vec::remove/insert(0)` en recency y reconstruía la entrada; el perfil CSS
+medía ~55 ms en `sharing`. Ahora las entradas viven en slots reutilizables:
+un acierto reemplaza solo `entry.node` en su slot (el bucket `(subject,state)`
+es el mismo por definición) y mueve el slot al frente de recency. Los slots
+fríos se reciclan desde una lista libre y la evicción limpia el bucket.
+
+| Medición (A/B pareado) | Antes | Ahora | Delta pareado |
+|---|---:|---:|---:|
+| Corpus 100: md5 distintos | — | **0/100** | — |
+| Corpus `styles` mediano / medio | 11,3 ms | 11,1 ms | **−0,00 / −0,05 ms** |
+| IANA `styles` | 157,9 ms | **149,7 ms** | **−7,78 ms** |
+| IANA total mediano / medio | 908,7 ms | **892,7 ms** | **−10,43 / −14,70 ms** |
+| tokio snapshot | idénticos md5/píxeles | — | total −1,51 ms mediano |
+
+`megi-css --lib`: **258/258**. Los tests de bookkeeping de la caché comprueban
+ahora el orden/evicción sobre los slots.
+
+### Paridad visual ampliada (5 snapshots más, Chrome + Firefox)
+
+Además de HN y example.com, se midieron cinco instantáneas versionadas a
+1024×768 contra Chrome y Firefox reales (tabla completa en
+`docs/VISUAL-PARITY.md`): `arch_wiki` (Megi-Chrome 4,134 / Megi-Firefox
+4,275; Chrome-Firefox 4,525), `frogfind` (2,938 / 3,497; 3,681), `semver_org`
+(4,846 / 5,196; 5,211), `zig_learn` (7,995 / 7,955; 4,272) y `wiki_css`
+(5,335 / 5,643; 5,823). En 4/5 Megi queda dentro de la dispersión entre
+navegadores; `zig_learn` marca una brecha pendiente. Siguen siendo snapshots
+bajo `file://` sin CSS externo, no la paridad live de 100 sitios.
+
 ## Límites
 
 - Las cifras live dependen de red/CDN; las de snapshots son deterministas.

@@ -81,16 +81,19 @@ struct SharingEntry {
 
 /// Move-to-front cache of elements whose computed record can be reused,
 /// bucketed by the `(subject, state)` key `can_share` gates on first.
+///
+/// Entries live in reusable slots rather than a `HashMap<NodeId, _>`: a sharing
+/// hit only replaces the slot's node and moves it to the front of the recency
+/// list. The bucket key (subject/state) is unchanged by definition, so no map
+/// removal/insertion, bucket rebuild or entry allocation happens on the hot
+/// reuse path (26k of 28k elements on large tables).
 pub(crate) struct SharingCache {
-    /// Live entries by node.
-    entries: HashMap<NodeId, SharingEntry, FastBuildHasher>,
-    /// Node ids per `(subject, state)` bucket, most recently used first.
-    /// `can_share` rejects mismatched subjects/states without further
-    /// checks, so probing only the equal-key bucket finds the same first
-    /// match the old whole-list scan did, in the same order.
-    buckets: HashMap<(u128, u8), Vec<NodeId>, FastBuildHasher>,
+    slots: Vec<Option<SharingEntry>>,
+    free_slots: Vec<usize>,
+    /// Slot ids per `(subject, state)` bucket, most recently used first.
+    buckets: HashMap<(u128, u8), Vec<usize>, FastBuildHasher>,
     /// Global recency order (front = most recent) for bounded eviction.
-    recency: Vec<NodeId>,
+    recency: Vec<usize>,
     /// Subject/state computed by the most recent `lookup`, reused by the
     /// `record` call that immediately follows it for the same node in
     /// `resolve_single_element` (hashing every attribute twice per element
@@ -105,7 +108,8 @@ pub(crate) struct SharingCache {
 impl SharingCache {
     pub(crate) fn new() -> Self {
         Self {
-            entries: HashMap::default(),
+            slots: Vec::new(),
+            free_slots: Vec::new(),
             buckets: HashMap::default(),
             recency: Vec::new(),
             last_subject: None,
@@ -148,17 +152,17 @@ impl SharingCache {
         // Probe only the equal-(subject, state) bucket: `can_share`'s first
         // gate rejects every other entry, so the first match found here is
         // the same entry the previous whole-list scan returned.
-        let source = {
+        let found_slot = {
             let SharingCache {
-                entries,
+                slots,
                 buckets,
                 context_matches,
                 ..
             } = self;
-            let mut found: Option<SharingEntry> = None;
+            let mut found_slot = None;
             if let Some(bucket) = buckets.get(&(subject, state)) {
-                for &candidate_node in bucket.iter() {
-                    let Some(entry) = entries.get_mut(&candidate_node) else {
+                for &slot in bucket.iter() {
+                    let Some(entry) = slots.get_mut(slot).and_then(|slot| slot.as_mut()) else {
                         continue;
                     };
                     if can_share(
@@ -169,22 +173,20 @@ impl SharingCache {
                         candidates,
                         context_matches,
                     ) {
-                        found = entries.remove(&candidate_node);
+                        found_slot = Some(slot);
                         break;
                     }
                 }
             }
-            found?
+            found_slot
+        };
+        let slot = found_slot?;
+        let Some(mut entry) = self.slots[slot].take() else {
+            return None;
         };
         #[cfg(test)]
         SHARING_HITS.with(|hits| hits.set(hits.get() + 1));
-        let hit = source.node;
-        if let Some(bucket) = self.buckets.get_mut(&(source.subject, source.state)) {
-            bucket.retain(|&n| n != hit);
-        }
-        if let Some(pos) = self.recency.iter().position(|&n| n == hit) {
-            self.recency.remove(pos);
-        }
+        let hit = entry.node;
         // The shared node replaces the source entry: it is provably equivalent
         // and, being the latest sibling, is the cheapest candidate for the next
         // element in the same parent. Its context results follow from the proven
@@ -194,19 +196,33 @@ impl SharingCache {
         let has_context = candidates
             .iter()
             .any(|candidate| candidate.context_dependent);
-        let source_context = source.context;
+        let source_context = entry.context.take();
         let (stored_candidates, context, shadowed) = if !has_context {
             // No context selectors: revalidation is skipped by `can_share`, so the
             // candidate list is never needed for this entry.
             (Box::default(), None, is_shadowed(collection, candidates))
-        } else if source.candidates.as_ref() == candidates {
+        } else if entry.candidates.as_ref() == candidates {
             // Identical candidate lists: the proven results and stored list move
             // verbatim (still lazy when the source never built them).
-            (source.candidates, source_context, source.shadowed)
+            (entry.candidates, source_context, entry.shadowed)
         } else {
             let Some((built, shadowed)) =
                 build_context(doc, collection, node, candidates, source_context.as_deref())
             else {
+                // Keep the cache consistent with the old early return: the
+                // source entry is not reinserted when context construction hits
+                // the match budget.
+                self.recency.retain(|&candidate| candidate != slot);
+                let key = (subject, state);
+                let mut empty = false;
+                if let Some(bucket) = self.buckets.get_mut(&key) {
+                    bucket.retain(|&candidate| candidate != slot);
+                    empty = bucket.is_empty();
+                }
+                if empty {
+                    self.buckets.remove(&key);
+                }
+                self.free_slots.push(slot);
                 return Some(hit);
             };
             (
@@ -215,7 +231,7 @@ impl SharingCache {
                 shadowed,
             )
         };
-        self.insert_entry(SharingEntry {
+        self.slots[slot] = Some(SharingEntry {
             node,
             subject,
             state,
@@ -226,6 +242,7 @@ impl SharingCache {
             context,
             shadowed,
         });
+        self.touch_slot(slot);
         if let Some(started) = build_started {
             crate::cascade::profile::add(
                 &crate::cascade::profile::SHARE_BUILD_NS,
@@ -256,6 +273,16 @@ impl SharingCache {
                 (subject_key(doc, node, state), state)
             }
         };
+        // Replacing a prior entry for the same node (tests / rare re-record)
+        // keeps the old contract without hashing every lookup hit.
+        if let Some(slot) = self
+            .slots
+            .iter()
+            .position(|slot| slot.as_ref().is_some_and(|entry| entry.node == node))
+        {
+            self.recency.retain(|&candidate| candidate != slot);
+            self.clear_slot(slot);
+        }
         // The shadow flag is a cheap scan over the entry's rules, so it is
         // computed now; the context-dependent selector results are built
         // lazily on the first cross-parent probe (see `can_share`).
@@ -268,7 +295,14 @@ impl SharingCache {
         } else {
             Box::default()
         };
-        self.insert_entry(SharingEntry {
+        let slot = match self.free_slots.pop() {
+            Some(slot) => slot,
+            None => {
+                self.slots.push(None);
+                self.slots.len() - 1
+            }
+        };
+        self.slots[slot] = Some(SharingEntry {
             node,
             subject,
             state,
@@ -279,42 +313,43 @@ impl SharingCache {
             context: None,
             shadowed,
         });
-    }
-
-    /// Inserts at the front, replacing any prior entry for the same node.
-    fn insert_entry(&mut self, entry: SharingEntry) {
-        let node = entry.node;
-        let key = (entry.subject, entry.state);
-        if let Some(old) = self.entries.insert(node, entry) {
-            let old_key = (old.subject, old.state);
-            let mut empty = false;
-            if let Some(bucket) = self.buckets.get_mut(&old_key) {
-                bucket.retain(|&n| n != node);
-                empty = bucket.is_empty();
-            }
-            if empty {
-                self.buckets.remove(&old_key);
-            }
-            if let Some(pos) = self.recency.iter().position(|&n| n == node) {
-                self.recency.remove(pos);
-            }
-        }
-        self.buckets.entry(key).or_default().insert(0, node);
-        self.recency.insert(0, node);
+        self.buckets
+            .entry((subject, state))
+            .or_default()
+            .insert(0, slot);
+        self.recency.insert(0, slot);
         while self.recency.len() > MAX_SHARING_CANDIDATES {
             let evicted = self.recency.pop().expect("recency non-empty");
-            if let Some(old) = self.entries.remove(&evicted) {
-                let old_key = (old.subject, old.state);
-                let mut empty = false;
-                if let Some(bucket) = self.buckets.get_mut(&old_key) {
-                    bucket.retain(|&n| n != evicted);
-                    empty = bucket.is_empty();
-                }
-                if empty {
-                    self.buckets.remove(&old_key);
-                }
-            }
+            self.clear_slot(evicted);
         }
+    }
+
+    /// Moves `slot` to the front of the recency list without touching the map.
+    fn touch_slot(&mut self, slot: usize) {
+        if self.recency.first() == Some(&slot) {
+            return;
+        }
+        if let Some(pos) = self.recency.iter().position(|&candidate| candidate == slot) {
+            self.recency.remove(pos);
+            self.recency.insert(0, slot);
+        }
+    }
+
+    /// Clears a slot and its bucket membership, returning it to the free list.
+    fn clear_slot(&mut self, slot: usize) {
+        let Some(entry) = self.slots[slot].take() else {
+            return;
+        };
+        let key = (entry.subject, entry.state);
+        let mut empty = false;
+        if let Some(bucket) = self.buckets.get_mut(&key) {
+            bucket.retain(|&candidate| candidate != slot);
+            empty = bucket.is_empty();
+        }
+        if empty {
+            self.buckets.remove(&key);
+        }
+        self.free_slots.push(slot);
     }
 }
 
@@ -383,10 +418,19 @@ mod tests {
         }
 
         assert_eq!(cache.recency.len(), MAX_SHARING_CANDIDATES);
-        assert_eq!(cache.recency[0], *ids.last().expect("last span"));
-        assert!(
-            !cache.entries.contains_key(&ids[0]),
-            "the oldest candidate is evicted"
-        );
+        let recent: Vec<NodeId> = cache
+            .recency
+            .iter()
+            .filter_map(|&slot| {
+                cache
+                    .slots
+                    .get(slot)
+                    .and_then(|slot| slot.as_ref())
+                    .map(|entry| entry.node)
+            })
+            .collect();
+        assert_eq!(recent.len(), MAX_SHARING_CANDIDATES);
+        assert_eq!(recent[0], *ids.last().expect("last span"));
+        assert!(!recent.contains(&ids[0]), "the oldest candidate is evicted");
     }
 }
