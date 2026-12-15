@@ -282,8 +282,9 @@ impl Document {
             units.extend(text.encode_utf16());
         }
         let text_id = self.create_node(NodeKind::Text(units));
-        let parent_slot = self.slot_of(parent_id)?;
-        let child_slot = self.slot_of(text_id)?;
+        // `parent_slot` stays valid across the allocation (indices do not
+        // move when the arena grows), and the fresh child's slot is its id.
+        let child_slot = text_id.index();
         let old_last = self.nodes[parent_slot].last_child;
         if let Some(last_id) = old_last {
             let last_slot = self

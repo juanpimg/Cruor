@@ -214,6 +214,7 @@ impl Document {
 
     /// Allocates a node from the free list (or grows the arena) and writes `kind` into it.
     fn alloc_slot(&mut self, kind: NodeKind) -> NodeId {
+        let mut fresh = false;
         let (slot, local_generation) = loop {
             match self.free_list.pop() {
                 Some(raw_slot) => {
@@ -232,16 +233,15 @@ impl Document {
                             "Document arena exhausted: at most {MAX_SLOTS} node slots are supported"
                         );
                     }
-                    let slot = self.nodes.len();
-                    self.nodes.push(tombstone_node(slot, 0));
-                    self.generations.push(0);
-                    self.occupied.push(false);
-                    break (slot, 0);
+                    // Grow the arena with the real node below instead of a
+                    // tombstone placeholder that is immediately overwritten.
+                    fresh = true;
+                    break (self.nodes.len(), 0);
                 }
             }
         };
         let id = NodeId::pack(slot, self.encode_generation(local_generation));
-        self.nodes[slot] = Node {
+        let node = Node {
             id,
             generation: local_generation,
             parent: None,
@@ -251,7 +251,15 @@ impl Document {
             next_sibling: None,
             kind,
         };
-        self.occupied[slot] = true;
+        if fresh {
+            debug_assert_eq!(slot, self.nodes.len());
+            self.nodes.push(node);
+            self.generations.push(local_generation);
+            self.occupied.push(true);
+        } else {
+            self.nodes[slot] = node;
+            self.occupied[slot] = true;
+        }
         self.live += 1;
         id
     }

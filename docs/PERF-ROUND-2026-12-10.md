@@ -2466,6 +2466,25 @@ distintos, corpus `layout` −0,10 ms mediana / −0,25 medio, IANA `layout`
 **29/29** (incluye el nuevo), `megi-render --lib` **197/197**;
 `check_arch.py` OK (helpers en `block/intrinsic/additive.rs`).
 
+### Ronda 83: core — arena sin nodos tumba y `append_text` sin re-resoluciones
+
+El flush de texto del parser (~21 ms en IANA) pagaba dos re-resoluciones de
+slot por nodo de texto nuevo y una escritura de nodo tumba por slot fresco:
+
+- `alloc_slot` empuja ahora el nodo real directamente cuando el slot es
+  fresco (antes empujaba una tumba y la sobrescribía en el acto); la ruta de
+  reutilización desde la free list no cambia.
+- `append_text` reutiliza el slot del padre ya resuelto tras crear el nodo
+  (los índices no se mueven al crecer la arena) y toma el slot del hijo de su
+  `NodeId`, en vez de dos `slot_of` adicionales por nodo de texto.
+
+Medición dedicada intercalada de 30 pares en IANA contra `render-r85`:
+`decode_parse` pareado **−2,44 ms** mediana / **−3,25** medio. Pasada de
+corpus contra `render-r85`: **0/100** píxeles distintos, corpus
+`decode_parse` −0,04 ms mediana / −1,53 medio, IANA `decode_parse` −2,37 ms
+mediana en esa pasada; IANA y tokio píxeles idénticos. Tests: `megi-core` y
+`megi-html` completos OK, `megi-render --lib` **197/197**; `check_arch.py` OK.
+
 ### Experimentos estructurales descartados (medidos y revertidos)
 
 - **Slot table de máscaras de ancestros en CSS**: regresión consistente de
