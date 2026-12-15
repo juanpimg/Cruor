@@ -4,7 +4,7 @@ use super::*;
 use crate::box_tree::{BoxType, LayoutBox};
 use crate::inline::TextMeasurer;
 use megi_core::geometry::{EdgeSizes, Rect};
-use megi_css::{BoxSizing, ComputedStyle};
+use megi_css::{BoxSizing, ComputedStyle, Length};
 
 /// Lays out a block-level replaced box (CSS 2.2 §10.3.4/§10.6.2): the used size comes
 /// from the CSS `width`/`height`, the intrinsic size (API/default) and the intrinsic
@@ -93,6 +93,26 @@ pub(crate) fn replaced_content_size(
         let intrinsic = layout_box.intrinsic_size.unwrap_or((300.0, 150.0));
         return intrinsic;
     };
+    // Fast path: nothing specified (the common replaced shape): the general
+    // computation below reduces to the intrinsic size with no clamps, since
+    // every specified/min/max resolution is `None` and no aspect ratio applies.
+    if style.width == Length::Auto
+        && style.height == Length::Auto
+        && style.calc_lengths.width.is_none()
+        && style.calc_lengths.height.is_none()
+        && style.min_width == Length::Auto
+        && style.max_width == Length::Auto
+        && style.min_height == Length::Auto
+        && style.max_height == Length::Auto
+        && style.calc_lengths.min_width.is_none()
+        && style.calc_lengths.max_width.is_none()
+        && style.calc_lengths.min_height.is_none()
+        && style.calc_lengths.max_height.is_none()
+        && style.aspect_ratio.is_none()
+    {
+        let intrinsic = layout_box.intrinsic_size.unwrap_or((300.0, 150.0));
+        return (intrinsic.0.max(0.0), intrinsic.1.max(0.0));
+    }
     let (intrinsic_width, intrinsic_height) = layout_box.intrinsic_size.unwrap_or((300.0, 150.0));
     let edges_h = layout_box.dimensions.padding.left
         + layout_box.dimensions.padding.right

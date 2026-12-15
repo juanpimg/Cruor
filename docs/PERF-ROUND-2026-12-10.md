@@ -2603,6 +2603,21 @@ idénticos; el diff contra Chrome/Firefox no cambia (iana 14,49%/15,15% de
 píxeles, salida idéntica a la captura Megi previa). Tests: `megi-core` y
 `megi-html` completos OK, `megi-render --lib` **197/197**; `check_arch.py` OK.
 
+### Ronda 90: layout — fast-exit en `replaced_content_size` sin nada especificado
+
+Para la forma replaced común (sin `width`/`height`/`min`/`max`/`calc` ni
+`aspect-ratio`), la computación general reducía a la talla intrínseca tras
+~15 resoluciones que devuelven `None`. Un fast-exit con exactamente esas
+condiciones devuelve la talla intrínseca directamente (mismos clamps
+finales `max(0)`), sin tocar el camino general. Es trabajo estrictamente
+menor por construcción y salida idéntica verificada.
+
+Medición dedicada intercalada de 30 pares en IANA: `layout` −0,16 ms
+mediana / +1,60 medio (primera muestra, dentro del ruido); en la pasada de
+corpus, IANA `layout` −2,23 ms mediana. Corpus **0/100** píxeles distintos,
+IANA/tokio idénticos. Tests: `megi-layout --lib` **29/29**,
+`megi-render --lib` **197/197**; `check_arch.py` OK.
+
 ### Experimentos estructurales descartados (medidos y revertidos)
 
 - **Slot table de máscaras de ancestros en CSS**: regresión consistente de
