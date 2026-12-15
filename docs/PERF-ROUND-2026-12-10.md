@@ -2479,6 +2479,13 @@ distintos, corpus `layout` −0,10 ms mediana / −0,25 medio, IANA `layout`
   además rompía píxeles (386 px) por no replicar el pivote `BoxStart` de
   `trim_trailing_collapsible_spaces`; corregido el pivote los píxeles quedaron
   idénticos pero la regresión de tiempo se mantuvo. Revertido.
+- **Reservas de buffers del tokenizer** (`PendingTag` con capacidades
+  iniciales para nombre/atributos y eliminación de stores muertos de
+  `current_cp` en los runs de datos): regresión consistente de
+  `decode_parse` en IANA (+5,6/+5,1 ms mediana pareada en dos muestras
+  dedicadas de 30 pares; píxeles idénticos) — las reservas asignan en cada
+  atributo/tag más de lo que ahorran en realocaciones de crecimiento.
+  Revertido.
 - **`format_line` fusionado a una pasada** (subconjunto baseline/sin anclas):
   píxeles idénticos en corpus (0/100) e IANA/tokio en ambas pasadas, pero el
   layout medido quedó dentro del ruido con signo mixto (IANA +0,73/+0,38 ms
