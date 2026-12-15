@@ -15,6 +15,7 @@ impl Parser<'_> {
     pub(super) fn parse_destructuring_decl(
         &mut self,
         decls: &mut Vec<Stmt>,
+        is_lexical: bool,
     ) -> Result<(), VmError> {
         let temp = format!("__megi_destr_{}", self.destr_seq);
         self.destr_seq += 1;
@@ -86,6 +87,7 @@ impl Parser<'_> {
         decls.push(Stmt::VarDecl {
             name: temp.clone(),
             init: Some(init),
+            is_lexical,
         });
         for (access, local) in binds {
             let base = Expr::Ident(temp.clone());
@@ -102,6 +104,7 @@ impl Parser<'_> {
             decls.push(Stmt::VarDecl {
                 name: local,
                 init: Some(access_expr),
+                is_lexical,
             });
         }
         Ok(())
@@ -131,7 +134,7 @@ impl Parser<'_> {
                 let hidden = format!("__megi_destr_param_{}", self.destr_seq);
                 self.destr_seq += 1;
                 params.push(hidden.clone());
-                self.desugar_binding(pattern, Expr::Ident(hidden), &mut prologue)?;
+                self.desugar_binding(pattern, Expr::Ident(hidden), &mut prologue, true)?;
             } else {
                 let tok = self.expect(TokenKind::Ident)?;
                 let name = self.slice(tok.span).to_owned();
@@ -259,17 +262,20 @@ impl Parser<'_> {
         pattern: BindingPattern,
         value: Expr,
         decls: &mut Vec<Stmt>,
+        is_lexical: bool,
     ) -> Result<(), VmError> {
         match pattern {
             BindingPattern::Ident(name) => decls.push(Stmt::VarDecl {
                 name,
                 init: Some(value),
+                is_lexical,
             }),
             BindingPattern::Default { pattern, default } => {
                 let tmp = self.binding_temp();
                 decls.push(Stmt::VarDecl {
                     name: tmp.clone(),
                     init: Some(value),
+                    is_lexical,
                 });
                 let cond = Expr::Conditional {
                     cond: Box::new(Expr::Binary {
@@ -280,7 +286,7 @@ impl Parser<'_> {
                     then_expr: Box::new(default),
                     else_expr: Box::new(Expr::Ident(tmp)),
                 };
-                self.desugar_binding(*pattern, cond, decls)?;
+                self.desugar_binding(*pattern, cond, decls, is_lexical)?;
             }
             BindingPattern::Array { elements, rest } => {
                 let rest_start = elements.len();
@@ -288,6 +294,7 @@ impl Parser<'_> {
                 decls.push(Stmt::VarDecl {
                     name: tmp.clone(),
                     init: Some(value),
+                    is_lexical,
                 });
                 let base = Expr::Ident(tmp);
                 for (index, element) in elements.into_iter().enumerate() {
@@ -296,7 +303,7 @@ impl Parser<'_> {
                             object: Box::new(base.clone()),
                             index: Box::new(Expr::Number(index as f64)),
                         };
-                        self.desugar_binding(pattern, access, decls)?;
+                        self.desugar_binding(pattern, access, decls, is_lexical)?;
                     }
                 }
                 if let Some(rest_pattern) = rest {
@@ -307,7 +314,7 @@ impl Parser<'_> {
                         }),
                         args: vec![Expr::Number(rest_start as f64)],
                     };
-                    self.desugar_binding(*rest_pattern, rest, decls)?;
+                    self.desugar_binding(*rest_pattern, rest, decls, is_lexical)?;
                 }
             }
             BindingPattern::Object(properties) => {
@@ -315,6 +322,7 @@ impl Parser<'_> {
                 decls.push(Stmt::VarDecl {
                     name: tmp.clone(),
                     init: Some(value),
+                    is_lexical,
                 });
                 let base = Expr::Ident(tmp);
                 for (key, pattern) in properties {
@@ -322,7 +330,7 @@ impl Parser<'_> {
                         object: Box::new(base.clone()),
                         prop: key,
                     };
-                    self.desugar_binding(pattern, access, decls)?;
+                    self.desugar_binding(pattern, access, decls, is_lexical)?;
                 }
             }
         }
@@ -341,7 +349,7 @@ impl Parser<'_> {
         let pattern = self.parse_binding_pattern()?;
         let temp = self.binding_temp();
         let mut decls = Vec::new();
-        self.desugar_binding(pattern, Expr::Ident(temp.clone()), &mut decls)?;
+        self.desugar_binding(pattern, Expr::Ident(temp.clone()), &mut decls, true)?;
         Ok((temp, decls))
     }
 }

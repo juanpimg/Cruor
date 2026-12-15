@@ -17,14 +17,21 @@ impl<'a> Compiler<'a> {
                 ctor,
                 methods,
             } => self.compile_class(name, super_class.as_ref(), ctor.as_ref(), methods, None)?,
-            Stmt::VarDecl { name, init } => {
+            Stmt::VarDecl {
+                name,
+                init,
+                is_lexical,
+            } => {
                 let tmp = self.alloc_temp();
                 if let Some(expr) = init {
                     self.compile_expr_into(expr, tmp)?;
                 } else {
                     self.chunk.emit(Op::LoadUndef(tmp));
                 }
-                if self.loop_lexical_env && !self.uses_env {
+                if *is_lexical
+                    && !self.uses_env
+                    && (self.loop_lexical_env || self.block_lexical_env)
+                {
                     let sid = self.heap.intern(name);
                     self.chunk.emit(Op::DefLex {
                         name: sid,
@@ -34,14 +41,36 @@ impl<'a> Compiler<'a> {
                     self.def_ident(name, tmp);
                 }
             }
+            Stmt::DeclList(stmts) => {
+                for s in stmts {
+                    self.compile_stmt(s)?;
+                }
+            }
             Stmt::Block(stmts) => {
                 // No hoisting here on purpose: braced-block function
                 // declarations binding into the enclosing scope broke WPT
                 // shadow-dom fixtures (the gap prelude's Blob stub uses
                 // function expressions instead). Try/case bodies and
                 // unbraced branches below do hoist.
-                for s in stmts {
-                    self.compile_stmt(s)?;
+                let needs_env =
+                    (self.uses_env || self.top_level) && stmts.iter().any(stmt_declares_lexically);
+                if needs_env {
+                    self.chunk.emit(Op::PushEnv);
+                    let previous = self.block_lexical_env;
+                    self.block_lexical_env = true;
+                    let result = (|| {
+                        for s in stmts {
+                            self.compile_stmt(s)?;
+                        }
+                        Ok(())
+                    })();
+                    self.block_lexical_env = previous;
+                    self.chunk.emit(Op::PopEnv);
+                    result?;
+                } else {
+                    for s in stmts {
+                        self.compile_stmt(s)?;
+                    }
                 }
             }
             Stmt::If {
@@ -447,6 +476,17 @@ impl<'a> Compiler<'a> {
             }
         }
         Ok(())
+    }
+}
+
+fn stmt_declares_lexically(stmt: &Stmt) -> bool {
+    match stmt {
+        Stmt::VarDecl {
+            is_lexical: true, ..
+        }
+        | Stmt::ClassDecl { .. } => true,
+        Stmt::DeclList(inner) => inner.iter().any(stmt_declares_lexically),
+        _ => false,
     }
 }
 

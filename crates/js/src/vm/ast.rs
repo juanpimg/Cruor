@@ -57,6 +57,8 @@ pub enum Stmt {
     VarDecl {
         name: String,
         init: Option<Expr>,
+        /// `let`/`const` declarations are block-scoped; `var` is function/global.
+        is_lexical: bool,
     },
     FuncDecl(FunctionAst),
     ClassDecl {
@@ -66,6 +68,9 @@ pub enum Stmt {
         methods: Vec<ClassMethod>,
     },
     Block(Vec<Stmt>),
+    /// A synthetic sequence of declarations without a lexical boundary
+    /// (multiple declarators in one statement, destructuring prologues).
+    DeclList(Vec<Stmt>),
     If {
         cond: Expr,
         then_branch: Box<Stmt>,

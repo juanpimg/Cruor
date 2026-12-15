@@ -192,11 +192,12 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_var_decl(&mut self) -> Result<Stmt, VmError> {
+        let is_lexical = matches!(self.cur.kind, TokenKind::Let | TokenKind::Const);
         self.advance()?;
         let mut decls = Vec::new();
         loop {
             if matches!(self.cur.kind, TokenKind::LBrace | TokenKind::LBracket) {
-                self.parse_destructuring_decl(&mut decls)?;
+                self.parse_destructuring_decl(&mut decls, is_lexical)?;
             } else {
                 let name_tok = self.expect(TokenKind::Ident)?;
                 let name = self.slice(name_tok.span).to_owned();
@@ -205,7 +206,11 @@ impl<'a> Parser<'a> {
                 } else {
                     None
                 };
-                decls.push(Stmt::VarDecl { name, init });
+                decls.push(Stmt::VarDecl {
+                    name,
+                    init,
+                    is_lexical,
+                });
             }
             if !self.eat(TokenKind::Comma)? {
                 break;
@@ -214,7 +219,7 @@ impl<'a> Parser<'a> {
         if decls.len() == 1 {
             Ok(decls.pop().expect("len == 1"))
         } else {
-            Ok(Stmt::Block(decls))
+            Ok(Stmt::DeclList(decls))
         }
     }
 
@@ -455,7 +460,7 @@ impl<'a> Parser<'a> {
                 Box::new(body_stmt)
             } else {
                 prologue.push(body_stmt);
-                Box::new(Stmt::Block(prologue))
+                Box::new(Stmt::DeclList(prologue))
             };
             return Ok(Some(Stmt::ForIn {
                 var_name,
@@ -474,7 +479,7 @@ impl<'a> Parser<'a> {
                 Box::new(body_stmt)
             } else {
                 prologue.push(body_stmt);
-                Box::new(Stmt::Block(prologue))
+                Box::new(Stmt::DeclList(prologue))
             };
             return Ok(Some(Stmt::ForOf {
                 var_name,

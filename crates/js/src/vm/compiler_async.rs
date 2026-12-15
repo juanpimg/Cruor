@@ -31,6 +31,7 @@ pub(super) fn collect_local_names(stmts: &[Stmt], out: &mut HashSet<String>) {
                 }
             }
             Stmt::Block(inner) => collect_local_names(inner, out),
+            Stmt::DeclList(inner) => collect_local_names(inner, out),
             Stmt::If {
                 then_branch,
                 else_branch,
