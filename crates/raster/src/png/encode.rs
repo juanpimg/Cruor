@@ -197,18 +197,14 @@ thread_local! {
 /// scan that previously dominated PNG encoding.
 pub(crate) fn filter_row(row: &[u8], stride: usize, filtered: &mut Vec<u8>) {
     filtered.push(1);
-    let start = filtered.len();
-    filtered.resize(start + stride, 0);
-    let out = &mut filtered[start..];
     let first = 4.min(stride);
-    out[..first].copy_from_slice(&row[..first]);
-    for (output, (&byte, &left)) in out[first..].iter_mut().zip(
+    filtered.extend_from_slice(&row[..first]);
+    filtered.extend(
         row[first..]
             .iter()
-            .zip(row[..stride.saturating_sub(4)].iter()),
-    ) {
-        *output = byte.wrapping_sub(left);
-    }
+            .zip(row[..stride.saturating_sub(4)].iter())
+            .map(|(&byte, &left)| byte.wrapping_sub(left)),
+    );
 }
 
 /// Encodes raw `rgba` bytes (row-major, 4 bytes per pixel) as a PNG file.

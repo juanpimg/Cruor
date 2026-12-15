@@ -103,6 +103,23 @@ fn deflate_runs(data: &[u8]) -> Vec<u8> {
             // the run that is already in the output.
             let previous = data[position - 1];
             let mut run = 1usize;
+            // Count the run in 8-byte SWAR chunks first (filtered scanlines
+            // are mostly long constant runs), then finish byte-wise. The
+            // resulting run length is identical to the scalar count.
+            let target = u64::from_le_bytes([previous; 8]);
+            while run < MAX_MATCH && position + run + 8 <= data.len() {
+                let chunk = u64::from_le_bytes(
+                    data[position + run..position + run + 8]
+                        .try_into()
+                        .expect("8-byte window"),
+                );
+                let equal = (chunk ^ target).trailing_zeros() as usize / 8;
+                run += equal;
+                if equal < 8 {
+                    break;
+                }
+            }
+            let mut run = run.min(MAX_MATCH);
             while run < MAX_MATCH && position + run < data.len() && data[position + run] == previous
             {
                 run += 1;

@@ -2564,6 +2564,25 @@ píxeles, tokio 16,92%/17,57%, example 1,33% en ambos — salida Megi idéntica
 a la captura previa). Tests: `megi-layout --lib` **29/29**, `megi-render
 --lib` **197/197**; `check_arch.py` OK.
 
+### Ronda 88: PNG — conteo de runs SWAR y filtro Sub sin zero-fill
+
+La codificación PNG (fuera del temporizador `raster` pero dentro del total)
+pagaba el conteo de runs byte a byte en `deflate_runs` y un `resize(0)`
+previo a cada fila en `filter_row` (memset de ~3 MB que luego se
+sobrescribía). Ahora el run se cuenta en chunks u64 comparados contra el
+byte repetido (`trailing_zeros` sobre el xor) con el mismo tope de 258, y el
+filtro Sub se escribe con `extend`+`map` sobre la capacidad ya reservada
+(mantiene la vectorización del bucle indexado; la variante con `push` por
+byte medía peor y se descartó en el proceso). La secuencia de matches y
+literales es idéntica: goldens byte-idénticos sin actualizar, PNG de IANA
+con el mismo md5, y salida de píxeles idéntica en corpus (0/100) e IANA/tokio.
+
+Medición dedicada intercalada de 30 pares en IANA (el efecto vive solo en el
+total): **−4,80 ms** mediana pareada en la primera muestra y **−3,69 ms** en
+la segunda (medias −1,59/−6,32), con las fases internas planas como se
+esperaba. Tests: `megi-raster` completo OK (incluidos goldens byte a byte),
+`megi-render --lib` **197/197**; `check_arch.py` OK.
+
 ### Experimentos estructurales descartados (medidos y revertidos)
 
 - **Slot table de máscaras de ancestros en CSS**: regresión consistente de
