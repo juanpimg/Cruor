@@ -278,6 +278,7 @@ pub(crate) fn push_text_fragment(
     measurer: &dyn TextMeasurer,
     line_height: f32,
     baseline_y_in_line: f32,
+    decoration_cache: &mut Option<(u32, Option<megi_fonts::TextDecorationMetrics>)>,
 ) {
     let style = styles[style_id as usize].as_ref();
     // `curr_x` is absolute; the line's right edge is `container_x + container_width`.
@@ -351,8 +352,16 @@ pub(crate) fn push_text_fragment(
     // Distance from the top of this fragment to the glyph baseline (paint places
     // glyphs at `content.y + baseline`).
     text_box.baseline = a_prime;
-    // #2369: decorate with the same face metrics that measured this run (cached).
-    text_box.text_decoration_metrics = metrics_styled(measurer, style).text_decoration;
+    // #2369: decorate with the same face metrics that measured this run (cached
+    // per style id by the caller: consecutive fragments of one text node share it).
+    text_box.text_decoration_metrics = match decoration_cache {
+        Some((cached_id, cached)) if *cached_id == style_id => *cached,
+        cache => {
+            let fetched = metrics_styled(measurer, style).text_decoration;
+            *cache = Some((style_id, fetched));
+            fetched
+        }
+    };
 
     *curr_x += width;
     push_child_box(target_list, text_box);

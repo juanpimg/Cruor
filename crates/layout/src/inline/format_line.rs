@@ -41,6 +41,7 @@ pub(crate) fn format_line(
     // can make the line box taller than the baseline-aligned content.
     let mut max_ascent = strut_ascent;
     let mut max_descent = strut_descent;
+    let mut box_metrics_cache: Option<(u32, FontMetrics)> = None;
     let mut frame_aligns: Vec<VerticalAlign> = Vec::new();
     // Open `top`/`bottom` aligned subtrees: (BoxStart index, is_top, ascent, descent).
     let mut open_anchors: Vec<(usize, bool, f32, f32)> = Vec::new();
@@ -54,8 +55,16 @@ pub(crate) fn format_line(
         }
         match token {
             InlineToken::BoxStart { style, .. } => {
-                let style = &styles[*style as usize];
-                let metrics = metrics_styled(measurer, style);
+                let style_id = *style;
+                let style = &styles[style_id as usize];
+                let metrics = match box_metrics_cache {
+                    Some((cached_id, cached)) if cached_id == style_id => cached,
+                    _ => {
+                        let fetched = metrics_styled(measurer, style);
+                        box_metrics_cache = Some((style_id, fetched));
+                        fetched
+                    }
+                };
                 let (ascent, descent) = line_box_extents(&metrics);
                 // The box itself always contributes to every open aligned subtree.
                 for anchor in &mut open_anchors {
@@ -192,6 +201,7 @@ pub(crate) fn format_line(
     let baseline_y_in_line = max_ascent;
 
     // 4. Fragment assembly using active boxes stack.
+    let mut decoration_cache: Option<(u32, Option<megi_fonts::TextDecorationMetrics>)> = None;
     let mut active_stack: Vec<ActiveBoxFrame> = Vec::with_capacity(incoming_active_boxes.len() + 2);
     let mut line_children: Vec<LayoutBox> = Vec::new();
     let mut curr_x = container_x + align_offset;
@@ -360,6 +370,7 @@ pub(crate) fn format_line(
                     measurer,
                     line_height,
                     baseline_y_in_line,
+                    &mut decoration_cache,
                 );
             }
             InlineToken::Space {
@@ -390,6 +401,7 @@ pub(crate) fn format_line(
                     measurer,
                     line_height,
                     baseline_y_in_line,
+                    &mut decoration_cache,
                 );
             }
             InlineToken::Atomic {

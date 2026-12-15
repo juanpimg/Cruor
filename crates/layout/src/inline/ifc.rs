@@ -73,20 +73,27 @@ fn try_plain_text_child(
     let child_style = child_style.clone();
 
     let bytes = text.as_bytes();
-    let mut line_text = String::with_capacity(text.len());
     let mut width = 0.0_f32;
     let mut untrimmed_width = 0.0_f32;
     let mut space_width: Option<f32> = None;
     let mut pending_space = false;
     let mut has_word = false;
+    // The collapsed line text equals the source text exactly when whitespace is
+    // already single spaces between words (no leading/trailing runs); then the
+    // original `String` is moved into the fragment instead of allocating a copy.
+    let mut identity = true;
     let mut index = 0usize;
     while index < bytes.len() {
         let byte = bytes[index];
         if matches!(byte, b' ' | b'\t' | b'\r' | b'\n') {
+            let run_start = index;
             pending_space = true;
             index += 1;
             while index < bytes.len() && matches!(bytes[index], b' ' | b'\t' | b'\r' | b'\n') {
                 index += 1;
+            }
+            if !has_word || index - run_start != 1 || byte != b' ' {
+                identity = false;
             }
             continue;
         }
@@ -95,7 +102,6 @@ fn try_plain_text_child(
                 *space_width.get_or_insert_with(|| measure_text_width(measurer, " ", &child_style));
             untrimmed_width += space;
             if has_word {
-                line_text.push(' ');
                 width += space;
             }
             pending_space = false;
@@ -108,10 +114,10 @@ fn try_plain_text_child(
         let segment_width = measure_text_width(measurer, segment, &child_style);
         untrimmed_width += segment_width;
         width += segment_width;
-        line_text.push_str(segment);
         has_word = true;
     }
     if pending_space {
+        identity = false;
         let space =
             *space_width.get_or_insert_with(|| measure_text_width(measurer, " ", &child_style));
         untrimmed_width += space;
@@ -163,6 +169,40 @@ fn try_plain_text_child(
     };
     let box_h = ascent + descent;
     let y = container_y + (max_ascent - ascent).clamp(0.0, (line_height - box_h).max(0.0));
+    let line_text = if identity {
+        match &mut layout_box.children[0].box_type {
+            BoxType::TextNode(original) => std::mem::take(original),
+            _ => return None,
+        }
+    } else {
+        // Rebuild the collapsed string (single spaces between words, trimmed at
+        // the edges) in a second walk that only copies segments.
+        let mut rebuilt = String::with_capacity(text.len());
+        let mut rebuilt_has_word = false;
+        let mut pending = false;
+        let mut i = 0usize;
+        while i < bytes.len() {
+            if matches!(bytes[i], b' ' | b'\t' | b'\r' | b'\n') {
+                pending = true;
+                i += 1;
+                while i < bytes.len() && matches!(bytes[i], b' ' | b'\t' | b'\r' | b'\n') {
+                    i += 1;
+                }
+                continue;
+            }
+            if pending && rebuilt_has_word {
+                rebuilt.push(' ');
+            }
+            pending = false;
+            let start = i;
+            while i < bytes.len() && !matches!(bytes[i], b' ' | b'\t' | b'\r' | b'\n') {
+                i += 1;
+            }
+            rebuilt.push_str(&text[start..i]);
+            rebuilt_has_word = true;
+        }
+        rebuilt
+    };
     let mut text_box =
         LayoutBox::with_shared_style(BoxType::TextNode(line_text), Some(child_style));
     text_box.dimensions.content = Rect::new(container_x + align_offset, y, width, box_h);

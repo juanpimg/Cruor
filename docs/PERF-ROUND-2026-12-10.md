@@ -2390,6 +2390,38 @@ IANA `decode_parse` **−6,49 ms** mediana en esa pasada; IANA y tokio píxeles
 idénticos. Tests: `megi-html` + `megi-core` completos OK, `megi-render --lib`
 **197/197**; `check_arch.py` OK.
 
+### Ronda 77: layout — menos locks de métricas y String de texto reutilizado
+
+- `FontTextMeasurer` conserva dos entradas de métricas recientes (la última y
+  la anterior): el camino de texto plano alterna estilo de hijo y de contenedor
+  (strut) por celda, así que una sola entrada fallaba siempre y caía al
+  `HashMap` de métricas en cada llamada.
+- `format_line` cachea las métricas de `BoxStart` y las de decoración de
+  fragmentos por style-id dentro de la línea (los fragmentos consecutivos de un
+  mismo nodo de texto comparten estilo), evitando el lock del measurer por
+  fragmento.
+- El camino rápido de texto plano en una línea detecta si el texto ya está
+  normalizado (espacios simples interiores, sin runs en los bordes) y mueve el
+  `String` original al fragmento en vez de asignar y copiar otro; el resto
+  reconstruye la cadena colapsada en un segundo paseo sin medir.
+- Los tests de `text.rs` se mueven a `text/tests.rs` por el límite de 500
+  líneas de `check_arch.py`.
+
+Medición dedicada intercalada de 30 pares en IANA contra `render-r76p`:
+
+| Medición | Antes | Ahora | Delta pareado |
+|---|---:|---:|---:|
+| IANA `layout` | 203,2 ms | 203,9 ms | +2,36 ms mediana / −0,23 medio (dentro del ruido) |
+| IANA total | 577,6 ms | 576,9 ms | +0,72 mediana / −3,80 medio |
+
+Pasada de corpus contra `render-r76p`: **0/100** píxeles distintos, corpus
+`layout` pareado +0,03 ms mediana / +0,02 medio, IANA `layout` −1,04 ms
+mediana en esa pasada; IANA y tokio píxeles idénticos. Es decir: sin cambios
+medibles sobre el ruido de la máquina, pero con estrictamente menos trabajo
+por construcción (menos locks del measurer y un `String` menos por celda
+plana). Tests: `megi-layout --lib` **28/28**, `megi-render --lib`
+**197/197**; `check_arch.py` OK.
+
 ## Límites
 
 - Las cifras live dependen de red/CDN; las de snapshots son deterministas.
