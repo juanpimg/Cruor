@@ -174,7 +174,13 @@ fn run() -> Result<(), CliError> {
             eprintln!("warning: {}", sanitize_terminal_text(warning));
         }
     }
-    Ok(())
+    // One-shot CLI: the output file and report are already flushed, so exit
+    // now and let the OS reclaim the arena instead of paying destructor
+    // teardown for the whole document/layout/font caches (tens of ms on
+    // large pages, measured wall-clock outside the render timings).
+    use std::io::Write as _;
+    let _ = std::io::stdout().flush();
+    std::process::exit(0)
 }
 
 #[cfg(feature = "js")]

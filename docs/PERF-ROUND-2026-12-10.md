@@ -2485,6 +2485,24 @@ corpus contra `render-r85`: **0/100** píxeles distintos, corpus
 mediana en esa pasada; IANA y tokio píxeles idénticos. Tests: `megi-core` y
 `megi-html` completos OK, `megi-render --lib` **197/197**; `check_arch.py` OK.
 
+### Ronda 84: CLI — salida inmediata tras escribir (sin teardown de destructores)
+
+El proceso pasaba ~64 ms en bajar el DOM, el árbol de layout, la display
+list y las cachés de fuentes al terminar una página grande (fuera del total
+interno cronometrado, dentro del wall-clock del CLI). El binario es de un
+solo uso: tras escribir el PNG y vaciar stdout, `run()` sale con
+`process::exit(0)` y deja que el sistema operativo recupere la memoria. Los
+errores conservan el camino normal con destructores. La salida (bytes) no
+cambia.
+
+Medición dedicada de wall-clock intercalada (30 pares, subproceso completo)
+contra `render-r85`: IANA **−63,62 ms** mediana pareada / **−67,69** medio
+(656,4 → 590,4 ms); tokio −0,23 ms (su teardown es ~2 ms; el resto del gap
+allí es arranque de proceso, ~8 ms medidos con `--help`). Pasada interna
+contra `render-r85`: **0/100** píxeles distintos en corpus, IANA/tokio
+idénticos, fases internas neutras como se esperaba. Tests:
+`megi-render --lib` **197/197** + binario 11/11; `check_arch.py` OK.
+
 ### Experimentos estructurales descartados (medidos y revertidos)
 
 - **Slot table de máscaras de ancestros en CSS**: regresión consistente de
