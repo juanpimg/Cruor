@@ -23,10 +23,11 @@ pub fn layout_inline_formatting_context_with_measurer(
 
 /// Fast path for a block container whose only child is one plain ASCII text
 /// node that fits on a single line (the common plain table-cell shape). It
-/// reproduces `tokenize_text` + `break_into_lines` single-line + `finalize_line`
-/// + `try_format_simple_text_line` byte-for-byte (including collapsible spaces,
-/// token width accumulation order, strut baseline math and text decoration),
-/// without allocating the token/style/line intermediate buffers.
+/// reproduces the `tokenize_text`, `break_into_lines` single-line,
+/// `finalize_line` and `try_format_simple_text_line` pipeline byte-for-byte
+/// (including collapsible spaces, token width accumulation order, strut
+/// baseline math and text decoration) without allocating the token/style/line
+/// intermediate buffers.
 fn try_plain_text_child(
     layout_box: &mut LayoutBox,
     measurer: &dyn TextMeasurer,

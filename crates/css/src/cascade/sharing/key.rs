@@ -88,15 +88,14 @@ fn text(first: &mut u64, second: &mut u64, value: &str) {
 /// Hashes raw UTF-16 attribute units in four-unit chunks. Attribute equality is
 /// verified exactly by `can_share`, so collisions only cost an extra comparison.
 fn text_units(first: &mut u64, second: &mut u64, units: &[u16]) {
-    let mut chunks = units.chunks_exact(4);
-    for chunk in &mut chunks {
+    let (chunks, remainder) = units.as_chunks::<4>();
+    for chunk in chunks {
         let packed = u64::from(chunk[0])
             | (u64::from(chunk[1]) << 16)
             | (u64::from(chunk[2]) << 32)
             | (u64::from(chunk[3]) << 48);
         mix(first, second, packed);
     }
-    let remainder = chunks.remainder();
     if !remainder.is_empty() {
         let mut packed = 0u64;
         for (index, &unit) in remainder.iter().enumerate() {
