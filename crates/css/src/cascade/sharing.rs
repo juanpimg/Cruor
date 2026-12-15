@@ -404,7 +404,6 @@ mod tests {
             ids.push(span);
         }
 
-        let collection = StyleCollection::default();
         let mut cache = SharingCache::new();
         for &id in &ids {
             cache.record(&doc, id, None, &[]);
