@@ -2618,6 +2618,25 @@ corpus, IANA `layout` −2,23 ms mediana. Corpus **0/100** píxeles distintos,
 IANA/tokio idénticos. Tests: `megi-layout --lib` **29/29**,
 `megi-render --lib` **197/197**; `check_arch.py` OK.
 
+### Ronda 91: raster — refresco LRU de la caché de máscaras con umbral
+
+`MaskCache::get` movía la entrada al frente del `BTreeMap` LRU (`remove` +
+`insert` + clonado de clave) en **cada** hit de glifo. Ahora la entrada guarda
+el tick bajo el que está indexada (`lru_tick`) y solo se refresca cuando ha
+quedado más de 256 ticks por detrás del global; `last_pass` (expiración por
+inactividad) se actualiza en cada hit como antes. El orden LRU pasa a ser
+aproximado dentro de esa ventana de ticks: solo afecta a la política de
+expulsión (una máscara expulsada se re-rasteriza en su próximo uso), nunca a
+los píxeles.
+
+Medición pareada en IANA (30 pares, dos muestras): fase `raster` mediana
+pareada −0,40 ms / media +0,25 ms en la segunda (la primera, por totales:
+mediana −0,01 ms, media −1,52 ms) — dentro del ruido; el coste del `BTreeMap`
+por hit estaba sobreestimado. Corpus **0/100** píxeles distintos, IANA/tokio
+idénticos. Se conserva como trabajo estrictamente menor por hit (sin
+`remove`/`insert`/clonado en el camino caliente), documentado como neutro.
+Tests `megi-raster --lib` (mask_cache) OK.
+
 ### Fidelidad frente a otros navegadores (medido, sin cambio de código)
 
 Capturas a 1024×768 de Megi, Chrome 159 y Firefox 153 ESR sobre iana/tokio/

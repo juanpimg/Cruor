@@ -106,11 +106,20 @@ impl Hash for FontIdentity {
 struct MaskEntry {
     mask: Arc<GlyphMaskEntry>,
     bytes: usize,
-    /// Monotonic use counter; [`MaskCache::by_use`] keeps this in LRU order.
-    last_used: u64,
+    /// Tick at which this entry sits in [`MaskCache::by_use`]. Hits refresh it
+    /// only once the entry has drifted [`LRU_REFRESH_TICKS`] behind the global
+    /// tick, so a hot glyph pays no `BTreeMap` remove+insert per use; the price
+    /// is LRU order approximate within that tick window (eviction policy only —
+    /// an evicted mask is simply re-rasterized on its next use).
+    lru_tick: u64,
     /// Paint pass that last used the mask, for idle expiry.
     last_pass: u64,
 }
+
+/// Hits may skip the `by_use` move while the entry is within this many global
+/// ticks of its indexed position. One tick is one `get`/`insert`, so 256 ticks
+/// is well inside a single text run's working set of hot glyphs.
+const LRU_REFRESH_TICKS: u64 = 256;
 
 /// Byte-budgeted LRU cache of rasterized glyph masks shared by every paint pass.
 pub(crate) struct MaskCache {
@@ -181,19 +190,25 @@ impl MaskCache {
         }
     }
 
-    /// Returns the cached mask for `key`, refreshing its LRU position.
+    /// Returns the cached mask for `key`, refreshing its LRU position when it
+    /// has drifted more than [`LRU_REFRESH_TICKS`] behind the current tick (the
+    /// paint pass is refreshed on every hit, and the entry stays findable in
+    /// `by_use` at its indexed tick either way).
     pub(crate) fn get(&mut self, key: &MaskKey) -> Option<Arc<GlyphMaskEntry>> {
         self.tick = self.tick.saturating_add(1);
         let tick = self.tick;
         let pass = self.pass;
         let entry = self.entries.get_mut(key)?;
-        let previous = entry.last_used;
-        entry.last_used = tick;
         entry.last_pass = pass;
-        let mask = Arc::clone(&entry.mask);
-        self.by_use.remove(&previous);
-        self.by_use.insert(tick, key.clone());
-        Some(mask)
+        if tick.saturating_sub(entry.lru_tick) > LRU_REFRESH_TICKS {
+            let previous = entry.lru_tick;
+            entry.lru_tick = tick;
+            let mask = Arc::clone(&entry.mask);
+            self.by_use.remove(&previous);
+            self.by_use.insert(tick, key.clone());
+            return Some(mask);
+        }
+        Some(Arc::clone(&entry.mask))
     }
 
     /// Inserts a rasterized mask, evicting least-recently-used entries until the
@@ -216,7 +231,7 @@ impl MaskCache {
             MaskEntry {
                 mask,
                 bytes,
-                last_used: tick,
+                lru_tick: tick,
                 last_pass: self.pass,
             },
         );
@@ -250,7 +265,7 @@ impl MaskCache {
 
     fn remove(&mut self, key: &MaskKey) {
         if let Some(entry) = self.entries.remove(key) {
-            self.by_use.remove(&entry.last_used);
+            self.by_use.remove(&entry.lru_tick);
             self.bytes = self.bytes.saturating_sub(entry.bytes);
         }
     }
@@ -364,10 +379,11 @@ mod tests {
         let mut cache = MaskCache::new(2 * one_mask_budget());
         cache.insert(key(1), entry(10, 10));
         cache.insert(key(2), entry(10, 10));
-        assert!(
-            cache.get(&key(1)).is_some(),
-            "face 1 becomes the most recent"
-        );
+        // A hit refreshes the indexed LRU position only after the entry has
+        // drifted past LRU_REFRESH_TICKS, so drive it past the threshold.
+        for _ in 0..=LRU_REFRESH_TICKS {
+            assert!(cache.get(&key(1)).is_some(), "face 1 becomes recent");
+        }
         cache.insert(key(3), entry(10, 10));
         assert!(cache.get(&key(1)).is_some());
         assert!(cache.get(&key(2)).is_none(), "face 2 is now the oldest");
