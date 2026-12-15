@@ -141,9 +141,9 @@ fn test_png_uses_real_deflate_compression() {
 }
 
 #[test]
-fn test_row_filters_are_valid_and_diverse() {
-    // A vertical gradient makes `Up`/`Paeth` attractive; the encoder must emit
-    // only valid PNG filter bytes (0..=4).
+fn test_row_filters_are_valid_and_deterministic() {
+    // The encoder emits the deterministic Sub filter on every row; each row
+    // must carry a valid PNG filter byte and decode to the source pixels.
     let mut pixmap = Pixmap::new(64, 64);
     for y in 0..64u32 {
         for x in 0..64u32 {
@@ -164,10 +164,7 @@ fn test_row_filters_are_valid_and_diverse() {
         rgba_from_scanlines(&parsed.raw, 64, 64),
         pixmap.to_rgba_bytes()
     );
-    assert!(
-        filters.len() >= 2,
-        "a vertical gradient should exercise more than one PNG filter, got {filters:?}"
-    );
+    assert_eq!(filters.into_iter().collect::<Vec<_>>(), vec![1]);
 }
 
 #[test]

@@ -15,8 +15,8 @@ struct CachedRow {
 }
 
 /// Incremental PNG encoder that reuses filtered scanlines from the previous
-/// frame and only re-filters the rows that changed (plus the row immediately
-/// below a changed row, whose PNG filter depends on its predecessor).
+/// frame and only re-filters the rows that changed. The `Sub` filter depends
+/// only on its own row, so a changed row never invalidates its neighbour.
 ///
 /// The DEFLATE stream still covers the whole image because PNG has one zlib
 /// stream; the output is therefore **byte-identical** to
@@ -82,8 +82,6 @@ impl PngRegionEncoder {
 
         let mut filtered = Vec::with_capacity(height as usize * (stride + 1));
         let mut row = vec![0u8; stride];
-        let mut previous = vec![0u8; stride];
-        let mut previous_changed = false;
         for (row_index, hint_changed) in dirty_rows.iter().copied().enumerate() {
             let start = row_index * stride;
             for (destination, pixel) in row
@@ -98,10 +96,9 @@ impl PngRegionEncoder {
                 Some(cached) => hint_changed || cached.unfiltered != row,
                 None => true,
             };
-            let affected = changed || previous_changed;
-            if affected || self.rows.len() <= row_index {
+            if changed || self.rows.len() <= row_index {
                 let filtered_start = filtered.len();
-                filter_row(&row, &previous, stride, &mut filtered);
+                filter_row(&row, stride, &mut filtered);
                 if row_index == self.rows.len() {
                     self.rows.push(CachedRow {
                         unfiltered: row.clone(),
@@ -117,8 +114,6 @@ impl PngRegionEncoder {
             } else {
                 filtered.extend_from_slice(&self.rows[row_index].filtered);
             }
-            previous.copy_from_slice(&row);
-            previous_changed = changed;
         }
         // Rows removed by a resize (unreachable: sizes are checked above).
         self.rows.truncate(height as usize);

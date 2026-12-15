@@ -2142,6 +2142,36 @@ IANA y tokio mantienen md5 y píxeles idénticos en ambas pasadas. Tests:
 `megi-css --lib` **258/258**, `megi-render --lib` **196/196**; `check_arch.py`
 OK y `check_parity_docs.py` OK.
 
+### Ronda 69: PNG — filtro `Sub` determinista sin scoring adaptativo
+
+El PNG costaba ~55–75 ms por página (medido como `total − suma de fases`):
+`filter_row` puntuaba los cinco filtros PNG (`None/Sub/Up/Average/Paeth`) en
+cada fila y aplicaba el ganador en una segunda pasada (≈22–25 ms solo de
+filtrado en 1024×768). Ahora todas las filas usan el filtro `Sub` (`tipo 1`,
+resta el byte una píxel a la izquierda), lineal y sin scoring; `encode_pixels`
+deja de mantener el buffer de fila anterior y `PngRegionEncoder` solo
+refiltra las filas cambiadas (el filtro `Sub` no depende de la fila previa).
+Los bytes del PNG cambian, pero los píxeles decodificados son idénticos:
+se verificó píxel a píxel (PIL, RGBA) en las 100 páginas del corpus, IANA,
+tokio y los 11 goldens versionados antes de actualizarlos (10 de render +
+`tests/fixtures/chrome/compact.png`).
+
+Dos pasadas A/B pareadas intercaladas contra `render-base69`, comparando
+píxeles decodificados en vez de md5 del PNG:
+
+| Medición | Antes | Ahora | Delta pareado |
+|---|---:|---:|---:|
+| Corpus 100: píxeles distintos | — | **0/100** (2 pasadas) | — |
+| Corpus total mediano | 118,2 / 118,5 ms | **90,3 / 97,8 ms** | **−17,84 / −18,49 ms**; medio −18,28 / −16,76 |
+| IANA total | 673,0 / 669,8 ms | **647,6 / 654,1 ms** | **−24,24 / −20,56 ms** (medio −16,74 / −27,36) |
+| tokio total | 80,2 / 74,4 ms | **63,3 / 64,1 ms** | **−16,40 / −11,21 ms** (medio −21,84 / −12,20) |
+
+IANA y tokio mantienen píxeles idénticos en ambas pasadas. Tests:
+`megi-raster --lib` **61/61**, `megi-paint` `png_format` **12/12** y
+`png_regions` **9/9**, `megi-render --lib` **196/196**, `forms` **28/28**,
+`import_media_tests` **13/13**, goldens de render (wiki/hn/dsd/rust/canvas/
+webgl) y `shell_tests content` **8/8**; `check_arch.py` OK.
+
 ## Límites
 
 - Las cifras live dependen de red/CDN; las de snapshots son deterministas.

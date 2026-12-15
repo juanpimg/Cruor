@@ -97,6 +97,7 @@ pub(crate) fn write_chunk(out: &mut Vec<u8>, kind: &[u8; 4], data: &[u8]) {
 
 /// PNG `Paeth` predictor (PNG spec §6.6) for one byte position.
 #[inline]
+#[cfg(test)]
 pub(crate) fn paeth_predictor(left: u8, above: u8, upper_left: u8) -> u8 {
     let p = i32::from(left) + i32::from(above) - i32::from(upper_left);
     let pa = (p - i32::from(left)).abs();
@@ -112,7 +113,11 @@ pub(crate) fn paeth_predictor(left: u8, above: u8, upper_left: u8) -> u8 {
 }
 
 /// Builds the filtered PNG image data (one filter byte + filtered row per
-/// scanline), choosing the cheapest of the five standard PNG filters per row.
+/// scanline) using the deterministic `Sub` filter (PNG spec §6.6).
+///
+/// Each byte subtracts the byte one pixel (four bytes) to its left, so flat
+/// colour runs become all-zero runs that the run encoder compresses directly.
+/// The pass is linear, deterministic and decodes to the original RGBA bytes.
 pub fn filter_scanlines(width: u32, height: u32, rgba: &[u8]) -> Vec<u8> {
     let Some(expected_len) = (width as usize)
         .checked_mul(height as usize)
@@ -125,11 +130,9 @@ pub fn filter_scanlines(width: u32, height: u32, rgba: &[u8]) -> Vec<u8> {
     }
     let stride = width as usize * 4;
     let mut filtered = Vec::with_capacity(height as usize * (stride + 1));
-    let mut previous = vec![0u8; stride];
     for row_index in 0..height as usize {
         let row = &rgba[row_index * stride..(row_index + 1) * stride];
-        filter_row(row, previous.as_slice(), stride, &mut filtered);
-        previous.copy_from_slice(row);
+        filter_row(row, stride, &mut filtered);
     }
     filtered
 }
@@ -150,24 +153,17 @@ pub fn encode_pixels(width: u32, height: u32, pixels: &[Color]) -> Vec<u8> {
     let stride = width as usize * 4;
     ENCODE_SCRATCH.with(|scratch| {
         let scratch = &mut *scratch.borrow_mut();
-        let EncodeScratch {
-            filtered,
-            row,
-            previous,
-        } = scratch;
+        let EncodeScratch { filtered, row } = scratch;
         filtered.clear();
         filtered.reserve(height as usize * (stride + 1));
         row.clear();
         row.resize(stride, 0);
-        previous.clear();
-        previous.resize(stride, 0);
         for chunk in pixels.chunks(width as usize) {
             let (row_pixels, _) = row.as_chunks_mut::<4>();
             for (destination, pixel) in row_pixels.iter_mut().zip(chunk) {
                 *destination = [pixel.r, pixel.g, pixel.b, pixel.a];
             }
-            filter_row(row, previous.as_slice(), stride, filtered);
-            previous.copy_from_slice(row);
+            filter_row(row, stride, filtered);
         }
         let out = finalize_png(width, height, filtered);
         const MAX_RETAINED_BYTES: usize = 4 * 1024 * 1024;
@@ -176,9 +172,6 @@ pub fn encode_pixels(width: u32, height: u32, pixels: &[Color]) -> Vec<u8> {
         }
         if row.capacity() > 64 * 1024 {
             *row = Vec::new();
-        }
-        if previous.capacity() > 64 * 1024 {
-            *previous = Vec::new();
         }
         out
     })
@@ -189,167 +182,32 @@ pub fn encode_pixels(width: u32, height: u32, pixels: &[Color]) -> Vec<u8> {
 pub(crate) struct EncodeScratch {
     filtered: Vec<u8>,
     row: Vec<u8>,
-    previous: Vec<u8>,
 }
 
 thread_local! {
     static ENCODE_SCRATCH: RefCell<EncodeScratch> = RefCell::new(EncodeScratch::default());
 }
 
-/// Filters one scanline and appends its filter byte + bytes to `filtered`.
-pub(crate) fn filter_row(row: &[u8], previous: &[u8], stride: usize, filtered: &mut Vec<u8>) {
-    // Fast path: an identical row makes the `Up` filter all-zero. For a
-    // non-zero row the heuristic then chooses `Up` without computing the
-    // remaining candidates (None/Sub have positive cost), and for an all-zero
-    // row `None` already has cost 0 and wins the index tie-break. Both cases
-    // produce exactly the same filter byte as the general path.
-    if row == previous {
-        if row.iter().all(|&byte| byte == 0) {
-            filtered.push(0);
-        } else {
-            filtered.push(2);
-        }
-        filtered.resize(filtered.len() + stride, 0);
-        return;
-    }
-    // Fast path: an all-zero row always wins the tie-break with filter `None` (cost 0,
-    // first in selection order), even when the previous row is not zero. Skipping the
-    // five-candidate score scan is byte-safe: the emitted filter byte is still 0.
-    if row.iter().all(|&byte| byte == 0) {
-        filtered.push(0);
-        filtered.resize(filtered.len() + stride, 0);
-        return;
-    }
-
-    // General path, pass 1: candidate costs in a single scan. Each score is
-    // accumulated with exactly the same per-byte operations and order as the
-    // separate `*_score` helpers, so the chosen filter byte is unchanged; only
-    // the number of scans over the row drops from five to one (R181).
-    let (none_score, sub_score, up_score, average_score, paeth_score) =
-        row_filter_scores(row, previous);
-    let mut best_filter = 0usize;
-    let mut best_score = none_score;
-    for (filter, score) in [
-        (1usize, sub_score),
-        (2, up_score),
-        (3, average_score),
-        (4, paeth_score),
-    ] {
-        if score < best_score {
-            best_score = score;
-            best_filter = filter;
-            if score == 0 {
-                break;
-            }
-        }
-    }
-    let _ = best_score;
-
-    // Pass 2: write the chosen filter byte + filtered row directly.
-    filtered.push(best_filter as u8);
+/// Filters one scanline with the `Sub` filter and appends its filter byte +
+/// filtered bytes to `filtered`.
+///
+/// Filter type 1 (`Sub`) subtracts the byte one pixel to the left (zero for
+/// the first pixel of the row); it is deterministic and decodes to the
+/// original RGBA bytes. A single fixed filter removes the adaptive five-score
+/// scan that previously dominated PNG encoding.
+pub(crate) fn filter_row(row: &[u8], stride: usize, filtered: &mut Vec<u8>) {
+    filtered.push(1);
     let start = filtered.len();
     filtered.resize(start + stride, 0);
-    apply_filter(best_filter, row, previous, &mut filtered[start..]);
-}
-
-/// Computes the five filter costs for one row in a single scan.
-///
-/// The per-byte contributions (including the first four bytes, where left/upper
-/// neighbours are zero) are identical to the separate score helpers, so the
-/// selected filter and the resulting PNG bytes do not change.
-#[inline]
-pub(crate) fn row_filter_scores(row: &[u8], previous: &[u8]) -> (u64, u64, u64, u64, u64) {
-    // u32 accumulators are enough (a row of 4-byte pixels times 127 is far below
-    // u32::MAX) and the split loops hoist the `x >= 4` left-pixel branch out of the
-    // hot loop (R213; the summed values and therefore the chosen filter are identical).
-    let mut none_score = 0u32;
-    let mut sub_score = 0u32;
-    let mut up_score = 0u32;
-    let mut average_score = 0u32;
-    let mut paeth_score = 0u32;
-    let stride = row.len();
-    let mut x = 0usize;
-    while x < stride.min(4) {
-        let byte = row[x];
-        let above = previous[x];
-        none_score += u32::from((byte as i8).unsigned_abs());
-        sub_score += u32::from((byte as i8).unsigned_abs());
-        up_score += u32::from((byte.wrapping_sub(above) as i8).unsigned_abs());
-        average_score += u32::from((byte.wrapping_sub(above / 2) as i8).unsigned_abs());
-        paeth_score += u32::from((byte.wrapping_sub(above) as i8).unsigned_abs());
-        x += 1;
-    }
-    while x < stride {
-        let byte = row[x];
-        let left = row[x - 4];
-        let above = previous[x];
-        let upper_left = previous[x - 4];
-        none_score += u32::from((byte as i8).unsigned_abs());
-        sub_score += u32::from((byte.wrapping_sub(left) as i8).unsigned_abs());
-        up_score += u32::from((byte.wrapping_sub(above) as i8).unsigned_abs());
-        let average = ((u16::from(left) + u16::from(above)) / 2) as u8;
-        average_score += u32::from((byte.wrapping_sub(average) as i8).unsigned_abs());
-        paeth_score += u32::from(
-            (byte.wrapping_sub(paeth_predictor(left, above, upper_left)) as i8).unsigned_abs(),
-        );
-        x += 1;
-    }
-    (
-        u64::from(none_score),
-        u64::from(sub_score),
-        u64::from(up_score),
-        u64::from(average_score),
-        u64::from(paeth_score),
-    )
-}
-
-/// Writes the filtered bytes of `filter` into `output` (same length as `row`).
-#[inline]
-pub(crate) fn apply_filter(filter: usize, row: &[u8], previous: &[u8], output: &mut [u8]) {
-    let stride = row.len();
+    let out = &mut filtered[start..];
     let first = 4.min(stride);
-    match filter {
-        0 => output.copy_from_slice(row),
-        1 => {
-            output[..first].copy_from_slice(&row[..first]);
-            for x in 4..stride {
-                output[x] = row[x].wrapping_sub(row[x - 4]);
-            }
-        }
-        2 => {
-            for (out, (&byte, &above)) in output.iter_mut().zip(row.iter().zip(previous.iter())) {
-                *out = byte.wrapping_sub(above);
-            }
-        }
-        3 => {
-            for (out, (&byte, &above)) in output
-                .iter_mut()
-                .zip(row.iter().zip(previous.iter()))
-                .take(first)
-            {
-                *out = byte.wrapping_sub(above / 2);
-            }
-            for x in 4..stride {
-                let left = row[x - 4];
-                let above = previous[x];
-                output[x] = row[x].wrapping_sub(((u16::from(left) + u16::from(above)) / 2) as u8);
-            }
-        }
-        _ => {
-            for (out, (&byte, &above)) in output
-                .iter_mut()
-                .zip(row.iter().zip(previous.iter()))
-                .take(first)
-            {
-                *out = byte.wrapping_sub(above);
-            }
-            for x in 4..stride {
-                let left = row[x - 4];
-                let above = previous[x];
-                let upper_left = previous[x - 4];
-                output[x] = row[x].wrapping_sub(paeth_predictor(left, above, upper_left));
-            }
-        }
+    out[..first].copy_from_slice(&row[..first]);
+    for (output, (&byte, &left)) in out[first..].iter_mut().zip(
+        row[first..]
+            .iter()
+            .zip(row[..stride.saturating_sub(4)].iter()),
+    ) {
+        *output = byte.wrapping_sub(left);
     }
 }
 

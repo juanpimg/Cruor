@@ -16,11 +16,11 @@
 //!   compression is required for versioned golden images.
 //! - **IEND**: empty terminator chunk.
 //!
-//! Scanlines are filtered adaptively (the classic libpng heuristic): for every
-//! row the encoder tries `None`, `Sub`, `Up`, `Average` and `Paeth`, scores each
-//! candidate with the sum of absolute signed deviations and keeps the cheapest.
-//! Filtered data is dominated by long runs of equal bytes, which the run encoder
-//! turns into one length/distance-1 pair per run.
+//! Scanlines use the deterministic `Sub` filter (PNG spec §6.6): every byte
+//! subtracts the byte one pixel to its left, so flat colour runs and white
+//! backgrounds become all-zero runs without per-row adaptive scoring. Filtered
+//! data is dominated by long runs of equal bytes, which the run encoder turns
+//! into one length/distance-1 pair per run.
 //!
 //! Every chunk carries a big-endian CRC-32 (IEEE 802.3 polynomial
 //! `0xEDB8_8320`) over its type and payload.
