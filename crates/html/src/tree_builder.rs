@@ -23,6 +23,7 @@ mod formatting;
 mod fragment;
 mod head;
 mod insertion;
+mod open_stack;
 mod quirks;
 mod scope;
 mod select;
@@ -45,8 +46,8 @@ pub use types::{
 
 // Internal re-exports: let sibling submodules use `super::*` for shared definitions.
 pub(crate) use fragment::*;
+pub(crate) use open_stack::{OpenHtmlCounts, OpenNodeSet};
 pub(crate) use quirks::*;
-pub(crate) use scope::{OpenHtmlCounts, OpenNodeSet};
 pub(crate) use tables::*;
 pub(crate) use types::*;
 

@@ -3,7 +3,7 @@
 use crate::scripting::ScriptExecutor;
 use megi_core::{Document, Namespace, NodeId};
 
-use super::scope::{OpenHtmlCounts, OpenNodeSet};
+use super::open_stack::{OpenHtmlCounts, OpenNodeSet};
 
 /// All 21 insertion modes of the WHATWG HTML Living Standard (§13.2.6.4.1 – §13.2.6.4.21).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Default)]
