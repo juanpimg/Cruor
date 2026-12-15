@@ -174,6 +174,8 @@ pub(super) struct LoopCtx {
     pub(super) break_jumps: Vec<u32>,
     pub(super) continue_jumps: Vec<u32>,
     pub(super) is_switch: bool,
+    pub(super) label: Option<String>,
+    pub(super) is_labeled_block: bool,
 }
 
 pub(super) struct Compiler<'a> {
@@ -187,6 +189,8 @@ pub(super) struct Compiler<'a> {
     pub(super) next_temp: u16,
     pub(super) max_regs: u16,
     pub(super) loops: Vec<LoopCtx>,
+    /// Label waiting to be attached to the loop being compiled next.
+    pub(super) pending_loop_label: Option<String>,
     pub(super) lazy_skipped: u64,
     /// Register holding "current optional chain aborted".
     pub(super) chain_guard: Option<u16>,
@@ -197,6 +201,10 @@ pub(super) struct Compiler<'a> {
     /// parameter named `arguments`): reads must then go through the env
     /// binding in env mode instead of the implicit register object.
     pub(super) arguments_rebound: bool,
+    /// True while compiling the body of a per-iteration lexical loop, where
+    /// declarations belong to that iteration's environment even in a
+    /// top-level script (whose `uses_env` is false).
+    pub(super) loop_lexical_env: bool,
 }
 
 impl<'a> Compiler<'a> {
@@ -212,11 +220,13 @@ impl<'a> Compiler<'a> {
             next_temp: 0,
             max_regs: 0,
             loops: Vec::new(),
+            pending_loop_label: None,
             lazy_skipped: 0,
             chain_guard: None,
             expr_depth: 0,
             async_promise: None,
             arguments_rebound: false,
+            loop_lexical_env: false,
         }
     }
 
@@ -348,6 +358,7 @@ impl<'a> Compiler<'a> {
             bound_this: None,
             bound_args: Vec::new(),
             super_ctor: None,
+            super_native: None,
             props: None,
         }))
     }

@@ -145,6 +145,9 @@ impl<'a> Compiler<'a> {
             Expr::Binary { op, lhs, rhs } => self.compile_binary(*op, lhs, rhs, dst)?,
             Expr::Logical { op, lhs, rhs } => self.compile_logical(*op, lhs, rhs, dst)?,
             Expr::Assign { target, op, value } => self.compile_assign(target, *op, value, dst)?,
+            Expr::DestructureAssign { target, value } => {
+                self.compile_destructure_assign(target, value, dst)?
+            }
             Expr::Update {
                 target,
                 increment,
@@ -257,7 +260,11 @@ impl<'a> Compiler<'a> {
             }
             Expr::Func(func) => {
                 let func_id = self.compile_function_ast(func)?;
-                self.chunk.emit(Op::MakeClosure { dst, func: func_id });
+                if func.is_arrow {
+                    self.chunk.emit(Op::MakeArrowClosure { dst, func: func_id });
+                } else {
+                    self.chunk.emit(Op::MakeClosure { dst, func: func_id });
+                }
             }
         }
         self.next_temp = saved;

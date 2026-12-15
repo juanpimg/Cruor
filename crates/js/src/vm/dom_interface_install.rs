@@ -33,6 +33,7 @@ pub(super) fn install_interface(
         bound_this: None,
         bound_args: Vec::new(),
         super_ctor: None,
+        super_native: None,
         props: None,
     });
     heap.set_prop(global_obj, name_id, Value::Func(func_id));

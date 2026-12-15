@@ -23,6 +23,8 @@ pub struct FunctionAst {
     pub body: FunctionBody,
     /// `async function` / `async () =>` (ES2017 §14.6): the body may `await`.
     pub is_async: bool,
+    /// Arrow functions bind `this` lexically (ECMA-262 §15.3).
+    pub is_arrow: bool,
 }
 
 /// Single `case <expr>:` or `default:` arm inside a `switch` statement.
@@ -103,8 +105,12 @@ pub enum Stmt {
         is_await: bool,
     },
     Return(Option<Expr>),
-    Break,
-    Continue,
+    Break(Option<String>),
+    Continue(Option<String>),
+    Labeled {
+        label: String,
+        body: Box<Stmt>,
+    },
     Throw(Expr),
     Try {
         body: Vec<Stmt>,
@@ -175,6 +181,10 @@ pub enum AssignOp {
     BitOrAssign,
     BitAndAssign,
     BitXorAssign,
+    ShlAssign,
+    ShrAssign,
+    UshrAssign,
+    PowAssign,
 }
 
 /// Assignable l-value targets.
@@ -216,6 +226,10 @@ pub enum Expr {
     Assign {
         target: AssignTarget,
         op: AssignOp,
+        value: Box<Expr>,
+    },
+    DestructureAssign {
+        target: Box<Expr>,
         value: Box<Expr>,
     },
     Update {

@@ -117,6 +117,16 @@ impl Vm {
                 return Value::Undefined;
             }
         };
+        // ECMA-262 §10.3.3: a bound function forwards its bound receiver and
+        // prepends its partial arguments whenever it is invoked, including
+        // accessor getters and host callbacks routed through this path.
+        let (bound_this, bound_args) = self
+            .heap
+            .function(func_id)
+            .map_or((None, Vec::new()), |f| (f.bound_this, f.bound_args.clone()));
+        let this_val = bound_this.unwrap_or(this_val);
+        let mut full_args = bound_args;
+        full_args.extend(args);
         let caller_depth = self.frames.len();
         if caller_depth >= self.budget.max_call_depth {
             self.last_error = Some(VmError::BudgetExceeded("call depth"));
@@ -131,8 +141,8 @@ impl Vm {
         };
         self.regs.resize(new_base + num_regs, Value::Undefined);
         self.regs[scratch] = Value::Undefined;
-        let arguments = self.heap.alloc_array(args.clone());
-        for (index, arg) in args.into_iter().enumerate() {
+        let arguments = self.heap.alloc_array(full_args.clone());
+        for (index, arg) in full_args.into_iter().enumerate() {
             if index < num_regs {
                 self.regs[new_base + index] = arg;
             }
@@ -143,7 +153,7 @@ impl Vm {
             pc: 0,
             base: new_base,
             this_val,
-            ret_dst: (scratch - caller_base) as u16,
+            ret_dst: scratch - caller_base,
             try_depth: self.try_stack.len(),
             env: captured_env,
             func_id: Some(func_id),
@@ -151,66 +161,125 @@ impl Vm {
             new_target: Value::Undefined,
             arguments: Some(arguments),
         });
-        while self.frames.len() > caller_depth {
-            let Some(&frame) = self.frames.last() else {
-                break;
-            };
-            let Some(op) = self
-                .heap
-                .chunk(frame.chunk)
-                .and_then(|c| c.code.get(frame.pc as usize).copied())
-            else {
-                let top = self.frames.pop().expect("frame");
-                self.regs.truncate(top.base.max(1));
-                continue;
-            };
-            self.frames.last_mut().expect("frame").pc += 1;
-            self.stats.steps += 1;
-            if self.stats.steps > self.budget.max_steps {
-                self.last_error = Some(VmError::BudgetExceeded("execution steps"));
-                return Value::Undefined;
-            }
-            // ECMA-262 §27.2.5.3: a throw escaping the callback rejects its
-            // promise (callers read `last_error`); a throw caught by a
-            // handler *inside* the callback transfers control there and
-            // execution continues, like the main dispatch loop. A handler in
-            // the caller frame below must not be consumed here: the caller
-            // (a builtin via `call_aborted`, or the dispatch loop) owns it.
-            if let Err(err) = self.exec_op(frame, op) {
-                let within = self
-                    .try_stack
-                    .last()
-                    .is_some_and(|handler| handler.frame_depth > caller_depth);
-                if within {
-                    match self.handle_runtime_error(err) {
-                        Ok(()) => continue,
-                        Err(escape) => {
-                            self.last_error = Some(escape);
-                            return Value::Undefined;
+        let result = 'run: {
+            while self.frames.len() > caller_depth {
+                let Some(&frame) = self.frames.last() else {
+                    break;
+                };
+                let Some(op) = self
+                    .heap
+                    .chunk(frame.chunk)
+                    .and_then(|c| c.code.get(frame.pc as usize).copied())
+                else {
+                    let top = self.frames.pop().expect("frame");
+                    self.regs.truncate(top.base.max(1));
+                    continue;
+                };
+                self.frames.last_mut().expect("frame").pc += 1;
+                self.stats.steps += 1;
+                if self.stats.steps > self.budget.max_steps {
+                    self.last_error = Some(VmError::BudgetExceeded("execution steps"));
+                    break 'run Value::Undefined;
+                }
+                // ECMA-262 §27.2.5.3: a throw escaping the callback rejects its
+                // promise (callers read `last_error`); a throw caught by a
+                // handler *inside* the callback transfers control there and
+                // execution continues, like the main dispatch loop. A handler in
+                // the caller frame below must not be consumed here: the caller
+                // (a builtin via `call_aborted`, or the dispatch loop) owns it.
+                if let Err(err) = self.exec_op(frame, op) {
+                    let within = self
+                        .try_stack
+                        .last()
+                        .is_some_and(|handler| handler.frame_depth > caller_depth);
+                    if within {
+                        match self.handle_runtime_error(err) {
+                            Ok(()) => continue,
+                            Err(escape) => {
+                                self.last_error = Some(escape);
+                                break 'run Value::Undefined;
+                            }
                         }
                     }
+                    self.last_error = Some(err);
+                    break 'run Value::Undefined;
                 }
-                self.last_error = Some(err);
-                return Value::Undefined;
-            }
-            if let Some(err) = self.last_error.take() {
-                let within = self
-                    .try_stack
-                    .last()
-                    .is_some_and(|handler| handler.frame_depth > caller_depth);
-                if within {
-                    match self.handle_runtime_error(err) {
-                        Ok(()) => continue,
-                        Err(escape) => {
-                            self.last_error = Some(escape);
-                            return Value::Undefined;
+                if let Some(err) = self.last_error.take() {
+                    let within = self
+                        .try_stack
+                        .last()
+                        .is_some_and(|handler| handler.frame_depth > caller_depth);
+                    if within {
+                        match self.handle_runtime_error(err) {
+                            Ok(()) => continue,
+                            Err(escape) => {
+                                self.last_error = Some(escape);
+                                break 'run Value::Undefined;
+                            }
                         }
                     }
+                    self.last_error = Some(err);
+                    break 'run Value::Undefined;
                 }
-                self.last_error = Some(err);
-                return Value::Undefined;
             }
+            self.regs.get(scratch).copied().unwrap_or(Value::Undefined)
+        };
+        self.regs.truncate(scratch);
+        self.frames.truncate(caller_depth);
+        self.try_stack
+            .retain(|handler| handler.frame_depth <= caller_depth);
+        result
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::exec::Vm;
+    use super::super::value::{FuncId, Value};
+
+    fn callback_func(vm: &mut Vm) -> FuncId {
+        match vm.eval("(function () { return 7; })").unwrap() {
+            Value::Func(id) => id,
+            other => panic!("expected function, got {other:?}"),
         }
-        self.regs.get(scratch).copied().unwrap_or(Value::Undefined)
+    }
+
+    #[test]
+    fn callback_restores_caller_registers() {
+        let mut vm = Vm::new();
+        let func = callback_func(&mut vm);
+        let before = vm.regs.len();
+        let value = vm.call_callback_with_this(func, Value::Undefined, Vec::new());
+        assert_eq!(value.to_i32(&vm.heap), 7);
+        assert_eq!(vm.regs.len(), before);
+    }
+
+    #[test]
+    fn callback_return_uses_full_width_offset() {
+        let mut vm = Vm::new();
+        let func = callback_func(&mut vm);
+        vm.regs.resize(65_536, Value::Undefined);
+        let value = vm.call_callback_with_this(func, Value::Undefined, Vec::new());
+        assert_eq!(value.to_i32(&vm.heap), 7);
+        assert_eq!(vm.regs.len(), 65_536);
+    }
+
+    #[test]
+    fn throwing_callback_restores_frames_and_handlers() {
+        let mut vm = Vm::new();
+        let func = match vm
+            .eval("(function () { throw new Error('callback failed'); })")
+            .unwrap()
+        {
+            Value::Func(id) => id,
+            other => panic!("expected function, got {other:?}"),
+        };
+        let frames = vm.frames.len();
+        let handlers = vm.try_stack.len();
+        let value = vm.call_callback_with_this(func, Value::Undefined, Vec::new());
+        assert!(matches!(value, Value::Undefined));
+        assert!(vm.last_error.take().is_some());
+        assert_eq!(vm.frames.len(), frames);
+        assert_eq!(vm.try_stack.len(), handlers);
     }
 }

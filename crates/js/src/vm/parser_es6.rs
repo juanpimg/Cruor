@@ -63,6 +63,7 @@ impl<'a> Parser<'a> {
                             params,
                             body,
                             is_async: false,
+                            is_arrow: false,
                         },
                         is_static,
                         kind,
@@ -96,6 +97,7 @@ impl<'a> Parser<'a> {
                             params,
                             body,
                             is_async,
+                            is_arrow: false,
                         },
                         is_static,
                         kind: super::ast::ClassMethodKind::Method,
@@ -146,6 +148,7 @@ impl<'a> Parser<'a> {
                 params,
                 body,
                 is_async,
+                is_arrow: false,
             };
             if !is_static
                 && method_name == "constructor"
@@ -204,14 +207,7 @@ impl<'a> Parser<'a> {
     pub(super) fn parse_super_expr(&mut self) -> Result<Expr, VmError> {
         let tok = self.advance()?;
         if self.eat(TokenKind::LParen)? {
-            let mut args = Vec::new();
-            while self.cur.kind != TokenKind::RParen && self.cur.kind != TokenKind::Eof {
-                args.push(self.parse_expr(1)?);
-                if !self.eat(TokenKind::Comma)? {
-                    break;
-                }
-            }
-            self.expect(TokenKind::RParen)?;
+            let args = self.parse_call_arguments(true)?;
             return Ok(Expr::SuperCall { args });
         }
         if self.eat(TokenKind::Dot)? {

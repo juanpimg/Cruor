@@ -11,6 +11,10 @@ pub struct Lexer<'a> {
     pub(super) line_before: bool,
     /// Previous token kind, used to distinguish `/regex/` from division.
     pub(super) prev: Option<TokenKind>,
+    /// For each open `(`, whether it follows a control-flow keyword.
+    pub(super) paren_control: Vec<bool>,
+    /// True when the previous token was the `)` of a control-flow condition.
+    pub(super) regex_after_paren: bool,
 }
 
 impl<'a> Lexer<'a> {
@@ -22,6 +26,8 @@ impl<'a> Lexer<'a> {
             pos: 0,
             line_before: false,
             prev: None,
+            paren_control: Vec::new(),
+            regex_after_paren: false,
         }
     }
 
@@ -33,6 +39,8 @@ impl<'a> Lexer<'a> {
             pos: offset.min(source.len()),
             line_before: true,
             prev: None,
+            paren_control: Vec::new(),
+            regex_after_paren: false,
         }
     }
 
@@ -56,6 +64,11 @@ impl<'a> Lexer<'a> {
             });
         };
 
+        let regex_allowed = match self.prev {
+            Some(TokenKind::RParen) => self.regex_after_paren,
+            Some(kind) => !is_operand_end(kind),
+            None => true,
+        };
         let kind = if b == b'\'' || b == b'"' {
             self.scan_string(b)?;
             TokenKind::String
@@ -64,7 +77,7 @@ impl<'a> Lexer<'a> {
             TokenKind::Template
         } else if b == b'/'
             && !matches!(self.src.get(self.pos + 1), Some(b'/' | b'*'))
-            && !self.prev.is_some_and(is_operand_end)
+            && regex_allowed
         {
             self.scan_regex_literal()?;
             TokenKind::RegExp
@@ -80,6 +93,26 @@ impl<'a> Lexer<'a> {
             self.scan_punct(b)?
         };
 
+        match kind {
+            TokenKind::LParen => {
+                let control = matches!(
+                    self.prev,
+                    Some(
+                        TokenKind::If
+                            | TokenKind::While
+                            | TokenKind::For
+                            | TokenKind::Switch
+                            | TokenKind::Catch
+                    )
+                );
+                self.paren_control.push(control);
+                self.regex_after_paren = false;
+            }
+            TokenKind::RParen => {
+                self.regex_after_paren = self.paren_control.pop().unwrap_or(false);
+            }
+            _ => self.regex_after_paren = false,
+        }
         self.prev = Some(kind);
         Ok(Token {
             kind,
@@ -107,6 +140,8 @@ impl<'a> Lexer<'a> {
         // expression. Without this, quantifier braces inside regexes
         // (`/{2,3}/`, `/[.{}]/`) corrupt the depth count.
         let mut prev_byte: Option<u8> = None;
+        let mut paren_control: Vec<bool> = Vec::new();
+        let mut after_control_paren = false;
         // Byte range of the last identifier word in `self.src` (fed to
         // `regex_allowed_here` by slice instead of a scratch Vec pushed
         // byte by byte; (0, 0) means no word, exactly like a cleared Vec).
@@ -143,10 +178,16 @@ impl<'a> Lexer<'a> {
                 b'/' if self.src.get(self.pos + 1) == Some(&b'*') => {
                     self.skip_block_comment()?;
                 }
-                b'/' if regex_allowed_here(prev_byte, &self.src[prev_word.0..prev_word.1]) => {
+                b'/' if regex_allowed_here(
+                    prev_byte,
+                    &self.src[prev_word.0..prev_word.1],
+                    after_control_paren,
+                ) =>
+                {
                     self.scan_regex_literal()?;
                     prev_byte = Some(b'/');
                     prev_word = (0, 0);
+                    after_control_paren = false;
                 }
                 b'/' => {
                     self.pos += 1;
@@ -164,6 +205,7 @@ impl<'a> Lexer<'a> {
                         }
                     }
                     prev_word = (word_start, self.pos);
+                    after_control_paren = false;
                 }
                 b'0'..=b'9' => {
                     while let Some(&c) = self.src.get(self.pos) {
@@ -175,13 +217,32 @@ impl<'a> Lexer<'a> {
                         }
                     }
                     prev_word = (0, 0);
+                    after_control_paren = false;
                 }
                 b' ' | b'\t' | b'\n' | b'\r' | 0x0B | 0x0C => {
+                    self.pos += 1;
+                }
+                b'(' => {
+                    let word = &self.src[prev_word.0..prev_word.1];
+                    paren_control.push(matches!(
+                        word,
+                        b"if" | b"while" | b"for" | b"switch" | b"catch"
+                    ));
+                    after_control_paren = false;
+                    prev_byte = Some(b'(');
+                    prev_word = (0, 0);
+                    self.pos += 1;
+                }
+                b')' => {
+                    after_control_paren = paren_control.pop().unwrap_or(false);
+                    prev_byte = Some(b')');
+                    prev_word = (0, 0);
                     self.pos += 1;
                 }
                 _ => {
                     prev_byte = Some(b);
                     prev_word = (0, 0);
+                    after_control_paren = false;
                     self.pos += 1;
                 }
             }
@@ -365,10 +426,20 @@ impl<'a> Lexer<'a> {
     fn scan_punct(&mut self, b: u8) -> Result<TokenKind, VmError> {
         let b1 = self.src.get(self.pos + 1).copied().unwrap_or(0);
         let b2 = self.src.get(self.pos + 2).copied().unwrap_or(0);
+        let b3 = self.src.get(self.pos + 3).copied().unwrap_or(0);
         let (kind, len) = match (b, b1, b2) {
             (b'=', b'=', b'=') => (TokenKind::EqEqEq, 3),
             (b'!', b'=', b'=') => (TokenKind::BangEqEq, 3),
-            (b'>', b'>', b'>') => (TokenKind::Ushr, 3),
+            (b'>', b'>', b'>') => {
+                if b3 == b'=' {
+                    (TokenKind::UshrEq, 4)
+                } else {
+                    (TokenKind::Ushr, 3)
+                }
+            }
+            (b'<', b'<', b'=') => (TokenKind::ShlEq, 3),
+            (b'>', b'>', b'=') => (TokenKind::ShrEq, 3),
+            (b'*', b'*', b'=') => (TokenKind::StarStarEq, 3),
             (b'=', b'=', _) => (TokenKind::EqEq, 2),
             (b'=', b'>', _) => (TokenKind::Arrow, 2),
             (b'!', b'=', _) => (TokenKind::BangEq, 2),

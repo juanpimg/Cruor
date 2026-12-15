@@ -368,7 +368,9 @@ fn convert_sequence(value: Value, vm: &mut Vm) -> Result<Vec<String>, SequenceEr
             };
             let caller = vm.frames.last().map(|frame| (frame.base, frame.pc));
             let iterator = vm.call_callback_with_this(method, Value::Obj(object), Vec::new());
-            if vm.frames.last().map(|frame| (frame.base, frame.pc)) != caller {
+            if vm.last_error.is_some()
+                || vm.frames.last().map(|frame| (frame.base, frame.pc)) != caller
+            {
                 return Err(SequenceError::Aborted);
             }
             let Value::Obj(iterator_obj) = iterator else {
@@ -386,7 +388,9 @@ fn convert_sequence(value: Value, vm: &mut Vm) -> Result<Vec<String>, SequenceEr
             for _ in 0..1_000_000 {
                 let caller = vm.frames.last().map(|frame| (frame.base, frame.pc));
                 let step = vm.call_callback_with_this(next, Value::Obj(iterator_obj), Vec::new());
-                if vm.frames.last().map(|frame| (frame.base, frame.pc)) != caller {
+                if vm.last_error.is_some()
+                    || vm.frames.last().map(|frame| (frame.base, frame.pc)) != caller
+                {
                     return Err(SequenceError::Aborted);
                 }
                 let Value::Obj(step_obj) = step else {
@@ -442,7 +446,9 @@ fn get_property_by_id(vm: &mut Vm, value: Value, key: StrId) -> Result<Value, ()
             let caller = vm.frames.last().map(|frame| (frame.base, frame.pc));
             let result =
                 vm.call_callback_with_this(trap, handler, vec![target, Value::Str(key), value]);
-            if vm.frames.last().map(|frame| (frame.base, frame.pc)) != caller {
+            if vm.last_error.is_some()
+                || vm.frames.last().map(|frame| (frame.base, frame.pc)) != caller
+            {
                 return Err(());
             }
             return Ok(result);

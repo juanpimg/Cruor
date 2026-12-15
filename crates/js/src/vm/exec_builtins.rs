@@ -14,6 +14,7 @@ use super::exec_string::string_builtin;
 use super::exec_uri::uri_builtin;
 use super::heap::Heap;
 use super::parse_numbers::{global_parse_float, global_parse_int};
+use super::token::VmError;
 use super::value::{Accessor, Value};
 
 // ToPrimitive and `+` coercion live in their own file (§4 file-size cap).
@@ -500,10 +501,10 @@ impl Vm {
         self.heap
             .set_prop(self.global_obj, reference_key, Value::NativeFunc(261));
 
-        // `window` and `globalThis` are the global object itself, so
+        // `window`, `self` and `globalThis` are the global object itself, so
         // `window.document` and `window.setTimeout` reach the same bindings as
         // the bare names (HTML §7.1.1, ECMA-262 §18.1).
-        for name in ["window", "globalThis"] {
+        for name in ["window", "self", "globalThis"] {
             let key = self.heap.intern(name);
             self.heap
                 .set_prop(self.global_obj, key, Value::Obj(self.global_obj));
@@ -542,6 +543,18 @@ impl Vm {
             return Value::Str(self.heap.intern(&text));
         }
         let args = &self.regs[args_begin..args_begin + argc];
+        if id == 1161 || (1162..=1177).contains(&id) {
+            return super::exec_data_view::data_view_builtin(
+                id,
+                this_val,
+                args,
+                &mut self.heap,
+                self.global_obj,
+            );
+        }
+        if (1178..=1182).contains(&id) {
+            return super::exec_text_codec::text_codec_builtin(id, this_val, args, &mut self.heap);
+        }
         if id == 515 || id == 516 {
             let value = self
                 .heap
@@ -1129,6 +1142,39 @@ impl Vm {
                         .iter()
                         .map(|value| value.to_f64(&self.heap) as u32 as u16)
                         .collect();
+                    return Value::Str(self.heap.intern_units(&units));
+                }
+                if id == 1183 {
+                    // String.fromCodePoint (ECMA-262 §21.1.2.2): ToNumber each
+                    // argument, require an integral code point in [0, 0x10FFFF],
+                    // and either emit one UTF-16 unit or a surrogate pair.
+                    let mut units = Vec::with_capacity(args.len() * 2);
+                    for value in args {
+                        let number = value.to_f64(&self.heap);
+                        if !number.is_finite()
+                            || number.fract() != 0.0
+                            || number < 0.0
+                            || number > 0x10_FFFF as f64
+                        {
+                            let message = Value::Str(self.heap.intern("Invalid code point"));
+                            let error = super::exec_collections::error_builtin(
+                                92,
+                                Value::Undefined,
+                                &[message],
+                                &mut self.heap,
+                            );
+                            self.last_error = Some(VmError::Thrown(error));
+                            return Value::Undefined;
+                        }
+                        let code_point = number as u32;
+                        if code_point <= 0xFFFF {
+                            units.push(code_point as u16);
+                        } else {
+                            let offset = code_point - 0x1_0000;
+                            units.push(0xD800 + (offset >> 10) as u16);
+                            units.push(0xDC00 + (offset & 0x3FF) as u16);
+                        }
+                    }
                     return Value::Str(self.heap.intern_units(&units));
                 }
                 if id == 1072 {

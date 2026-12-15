@@ -25,6 +25,22 @@ impl Vm {
         super::dom_style::style_dynamic_get(&document, &mut self.heap, nid, name)
     }
 
+    pub(super) fn dataset_object_node(&self, obj: ObjId) -> Option<megi_core::NodeId> {
+        if !matches!(
+            self.heap.find_prop_name(obj, "__megiDataset"),
+            Some(Value::Bool(true))
+        ) {
+            return None;
+        }
+        node_from(Value::Obj(obj), &self.heap)
+    }
+
+    pub(super) fn dataset_dynamic_get(&mut self, obj: ObjId, name: &str) -> Option<Value> {
+        let nid = self.dataset_object_node(obj)?;
+        let (_state, document) = self.dom_state.clone()?;
+        super::dom_style::dataset_dynamic_get(&document, &mut self.heap, nid, name)
+    }
+
     pub(super) fn exec_get_index(&mut self, base: usize, dst: u16, obj: u16, idx: u16) {
         let val = match self.regs[base + obj as usize] {
             Value::Obj(id) => {
@@ -35,6 +51,7 @@ impl Vm {
                         let key = self.heap.index_key(i);
                         let name = self.heap.get_str(key);
                         self.style_dynamic_get(id, &name)
+                            .or_else(|| self.dataset_dynamic_get(id, &name))
                             .unwrap_or(Value::Undefined)
                     }
                     other => other,
@@ -71,11 +88,11 @@ impl Vm {
         if self.frames.is_empty() {
             // call_callback invokes functions from the top level with a ret_dst
             // pointing at its scratch register; the program frame uses 0.
-            self.regs[popped.ret_dst as usize] = ret_val;
+            self.regs[popped.ret_dst] = ret_val;
         } else {
             self.regs.truncate(popped.base);
             let caller_base = self.frames.last().expect("caller").base;
-            self.regs[caller_base + popped.ret_dst as usize] = ret_val;
+            self.regs[caller_base + popped.ret_dst] = ret_val;
         }
     }
 
@@ -102,6 +119,14 @@ impl Vm {
                 }
                 if self.heap.array_elements(obj_id).is_some()
                     && let Some(id) = super::exec_array::array_method(&self.heap.get_str(key))
+                {
+                    Value::NativeFunc(id)
+                } else if self
+                    .heap
+                    .object(obj_id)
+                    .is_some_and(|o| o.bytes_kind == super::typed_data::KIND_DATA_VIEW)
+                    && let Some(id) =
+                        super::exec_data_view::data_view_method(&self.heap.get_str(key))
                 {
                     Value::NativeFunc(id)
                 } else if self.heap.is_byte_backed(obj_id)
@@ -148,6 +173,12 @@ impl Vm {
                 } else if let Some(found) = {
                     let name = self.heap.get_str(key);
                     self.style_dynamic_get(obj_id, &name)
+                } {
+                    self.stats.ic_misses += 1;
+                    found
+                } else if let Some(found) = {
+                    let name = self.heap.get_str(key);
+                    self.dataset_dynamic_get(obj_id, &name)
                 } {
                     self.stats.ic_misses += 1;
                     found
@@ -285,6 +316,21 @@ impl Vm {
                 let name = self.heap.get_str(key);
                 let text = v.format(&self.heap);
                 if super::dom_style::style_dynamic_set(&document, nid, &name, &text) {
+                    return;
+                }
+            }
+            if let Some(nid) = self.dataset_object_node(obj_id)
+                && let Some((_state, document)) = self.dom_state.clone()
+            {
+                let name = self.heap.get_str(key);
+                let text = v.format(&self.heap);
+                if super::dom_style::dataset_dynamic_set(&document, nid, &name, &text) {
+                    let stored = Value::Str(self.heap.intern(&text));
+                    let (shape, slot) = self.heap.set_prop(obj_id, key, stored);
+                    if let Some(chunk) = self.heap.chunk_mut(frame.chunk) {
+                        chunk.ic_slots[ic_idx as usize].shape = shape;
+                        chunk.ic_slots[ic_idx as usize].slot = slot;
+                    }
                     return;
                 }
             }

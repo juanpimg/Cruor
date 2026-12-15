@@ -5,15 +5,6 @@ use super::value::{FuncId, ShapeId, StrId};
 /// Sentinel value indicating an empty inline cache entry.
 pub const UNINIT_SHAPE: ShapeId = ShapeId(u32::MAX);
 
-/// Comparison kind for a fused compare-and-jump instruction.
-#[derive(Clone, Copy, Debug)]
-pub enum ImmCmp {
-    Lt,
-    Le,
-    Gt,
-    Ge,
-}
-
 /// Register-based bytecode instruction.
 #[derive(Clone, Copy, Debug)]
 pub enum Op {
@@ -445,6 +436,10 @@ pub enum Op {
         dst: u16,
         func: FuncId,
     },
+    MakeArrowClosure {
+        dst: u16,
+        func: FuncId,
+    },
     Construct {
         dst: u16,
         callee: u16,
@@ -484,6 +479,11 @@ pub enum Op {
         arg_start: u16,
         arg_count: u8,
     },
+    /// `super(...iterable)` with one array holding the expanded arguments.
+    SuperCallSpread {
+        dst: u16,
+        args: u16,
+    },
     SuperGet {
         dst: u16,
         key: StrId,
@@ -491,4 +491,4 @@ pub enum Op {
 }
 
 /// Compiled chunk storage and inline caches live in their own module.
-pub use super::bytecode_chunk::{Chunk, InlineCache};
+pub use super::bytecode_chunk::{Chunk, ImmCmp, InlineCache};

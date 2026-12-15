@@ -5,9 +5,8 @@ mod exec_extra_native;
 mod exec_function_native;
 
 use super::exec::{CallFrame, Vm};
-use super::heap::JsFunction;
 use super::token::VmError;
-use super::value::{AccessorId, FuncId, StrId, Value};
+use super::value::{AccessorId, StrId, Value};
 
 impl Vm {
     pub(super) fn exec_push_env(&mut self, frame: CallFrame) -> Result<(), VmError> {
@@ -135,25 +134,6 @@ impl Vm {
             cur = self.heap.object(env_id).and_then(|o| o.proto);
         }
         self.heap.set_prop(self.global_obj, name, val);
-    }
-
-    pub(super) fn exec_make_closure(&mut self, frame: CallFrame, dst: u16, func_id: FuncId) {
-        let base = frame.base;
-        let Some(env) = frame.env else {
-            self.regs[base + dst as usize] = Value::Func(func_id);
-            return;
-        };
-        let Some(template) = self.heap.function(func_id).cloned() else {
-            self.regs[base + dst as usize] = Value::Func(func_id);
-            return;
-        };
-        let closure = JsFunction {
-            captured_env: Some(env),
-            prototype: None,
-            ..template
-        };
-        let new_id = self.heap.alloc_function(closure);
-        self.regs[base + dst as usize] = Value::Func(new_id);
     }
 
     pub(super) fn exec_instanceof(&mut self, base: usize, dst: u16, lhs: u16, rhs: u16) {
@@ -304,13 +284,29 @@ impl Vm {
         ctor_reg: u16,
         super_reg: u16,
     ) -> Result<(), VmError> {
-        let (Value::Func(ctor_id), Value::Func(super_id)) = (
-            self.regs[base + ctor_reg as usize],
-            self.regs[base + super_reg as usize],
-        ) else {
+        let ctor = self.regs[base + ctor_reg as usize];
+        let super_value = self.regs[base + super_reg as usize];
+        let Value::Func(ctor_id) = ctor else {
             return Err(VmError::Type(
                 "extends target must be a constructor".to_owned(),
             ));
+        };
+        let Value::Func(super_id) = super_value else {
+            let Value::NativeFunc(native_id) = super_value else {
+                return Err(VmError::Type(
+                    "extends target must be a constructor".to_owned(),
+                ));
+            };
+            if !matches!(native_id, 90..=92 | 261) {
+                return Err(VmError::Type(
+                    "extends target must be a constructor".to_owned(),
+                ));
+            }
+            if let Some(ctor_fn) = self.heap.function_mut(ctor_id) {
+                ctor_fn.super_ctor = None;
+                ctor_fn.super_native = Some(native_id);
+            }
+            return Ok(());
         };
         let ctor_proto = self.heap.ensure_function_prototype(ctor_id);
         let super_proto = self.heap.ensure_function_prototype(super_id);
@@ -319,6 +315,7 @@ impl Vm {
         }
         if let Some(ctor_fn) = self.heap.function_mut(ctor_id) {
             ctor_fn.super_ctor = Some(super_id);
+            ctor_fn.super_native = None;
         }
         Ok(())
     }
@@ -330,10 +327,10 @@ impl Vm {
         arg_start: u16,
         arg_count: u8,
     ) -> Result<(), VmError> {
-        let Some(super_id) = frame
+        let Some((super_ctor, super_native)) = frame
             .func_id
             .and_then(|fid| self.heap.function(fid))
-            .and_then(|f| f.super_ctor)
+            .map(|f| (f.super_ctor, f.super_native))
         else {
             return Err(VmError::Type(
                 "super() has no parent constructor".to_owned(),
@@ -341,12 +338,83 @@ impl Vm {
         };
         let begin = frame.base + arg_start as usize;
         let args = self.regs[begin..begin + arg_count as usize].to_vec();
+        if let Some(native_id) = super_native {
+            return self.exec_native_super(frame, native_id, &args, dst);
+        }
+        let Some(super_id) = super_ctor else {
+            return Err(VmError::Type(
+                "super() has no parent constructor".to_owned(),
+            ));
+        };
         self.push_func_frame(frame.base, dst, super_id, frame.this_val, &args)?;
         // ECMA-262 §9.2.2: a `super()` call keeps the derived constructor's
         // `new.target` instead of replacing it with the parent constructor.
         if let Some(callee_frame) = self.frames.last_mut() {
             callee_frame.new_target = frame.new_target;
         }
+        Ok(())
+    }
+
+    pub(super) fn exec_super_call_spread(
+        &mut self,
+        frame: CallFrame,
+        dst: u16,
+        args_reg: u16,
+    ) -> Result<(), VmError> {
+        let Some((super_ctor, super_native)) = frame
+            .func_id
+            .and_then(|fid| self.heap.function(fid))
+            .map(|f| (f.super_ctor, f.super_native))
+        else {
+            return Err(VmError::Type(
+                "super() has no parent constructor".to_owned(),
+            ));
+        };
+        let begin = frame.base + args_reg as usize;
+        let args = match self.regs[begin] {
+            Value::Obj(id) => self.heap.array_elements(id).map(<[Value]>::to_vec),
+            _ => None,
+        }
+        .unwrap_or_default();
+        if let Some(native_id) = super_native {
+            return self.exec_native_super(frame, native_id, &args, dst);
+        }
+        let Some(super_id) = super_ctor else {
+            return Err(VmError::Type(
+                "super() has no parent constructor".to_owned(),
+            ));
+        };
+        self.push_func_frame(frame.base, dst, super_id, frame.this_val, &args)?;
+        if let Some(callee_frame) = self.frames.last_mut() {
+            callee_frame.new_target = frame.new_target;
+        }
+        Ok(())
+    }
+
+    fn exec_native_super(
+        &mut self,
+        frame: CallFrame,
+        native_id: u16,
+        args: &[Value],
+        dst: u16,
+    ) -> Result<(), VmError> {
+        let begin = self.regs.len();
+        self.regs.extend_from_slice(args);
+        let result = self.call_native(native_id, frame.this_val, begin, args.len());
+        self.regs.truncate(begin);
+        if let (Value::Obj(this_id), Value::Obj(src_id)) = (frame.this_val, result) {
+            let keys = self.heap.enum_keys(src_id);
+            let mut pairs = Vec::with_capacity(keys.len());
+            for key in keys {
+                if let Some(value) = self.heap.get_own_prop(src_id, key) {
+                    pairs.push((key, value));
+                }
+            }
+            for (key, value) in pairs {
+                self.heap.set_prop(this_id, key, value);
+            }
+        }
+        self.regs[frame.base + dst as usize] = frame.this_val;
         Ok(())
     }
 

@@ -34,6 +34,37 @@ fn object_define_property_value_and_getter_setter() {
 }
 
 #[test]
+fn canvas_context_exposes_prototype_methods_in_native_dom_runtime() {
+    let doc = megi_html::parse_document("<html><body></body></html>", false);
+    let mut rt = DomRuntime::new(doc, "https://example.test/");
+    rt.eval(
+        "var c = document.createElement('canvas'); \
+         document.body.appendChild(c);",
+    )
+    .expect("canvas element");
+    // The canvas context prototype lives only in host state until the first
+    // context is created, so collection must keep it alive (HTML §4.12.5).
+    rt.vm.collect_garbage();
+    let out = rt
+        .eval(
+            "var ctx = c.getContext('2d'); \
+             typeof ctx.resetTransform + '|' + typeof ctx.clearRect + '|' + typeof ctx.scale;",
+        )
+        .expect("canvas context methods");
+    assert_eq!(out, "function|function|function");
+}
+
+#[test]
+fn window_self_aliases_the_global_object() {
+    let doc = megi_html::parse_document("<html><body></body></html>", false);
+    let mut rt = DomRuntime::new(doc, "https://example.test/");
+    let out = rt
+        .eval("self === window && self === globalThis && window.self === window ? 'yes' : 'no'")
+        .expect("self must alias the global object (HTML §7.1.1)");
+    assert_eq!(out, "yes");
+}
+
+#[test]
 fn dom_runtime_reads_and_mutates_real_properties() {
     let doc = megi_html::parse_document(
         "<html><head><title>Old</title></head><body><h1 id='h' class='a'>Hello</h1></body></html>",
@@ -198,4 +229,24 @@ fn function_prototype_chain_supports_es5_inheritance() {
         )
         .expect("ES5 inheritance helper must work");
     assert_eq!(out, "true|true|true|42|true|true");
+}
+
+#[test]
+fn element_dataset_maps_data_attributes_to_camel_case_properties() {
+    let doc = megi_html::parse_document(
+        "<html><body><a data-cp=\"0041\" data-glyph-name=\"A\"></a></body></html>",
+        false,
+    );
+    let mut rt = DomRuntime::new(doc, "https://example.test/");
+    let out = rt
+        .eval(
+            "let el = document.querySelector('a'); \
+             let d = el.dataset; \
+             let base = d.cp + ':' + d.glyphName + ':' + typeof d.missing; \
+             d.cp = '0042'; \
+             base + '|' + el.getAttribute('data-cp') + ':' + d.cp + \
+                 '|' + (el.dataset.gridCell = 'x', el.getAttribute('data-grid-cell'));",
+        )
+        .expect("dataset reflects data-* attributes (HTML §3.2.6.6)");
+    assert_eq!(out, "0041:A:undefined|0042:0042|x");
 }

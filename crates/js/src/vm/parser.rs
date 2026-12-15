@@ -112,6 +112,19 @@ impl<'a> Parser<'a> {
         if self.at_async_function()? {
             return Ok(Stmt::FuncDecl(self.parse_async_function(false)?));
         }
+        if self.cur.kind == TokenKind::Ident {
+            let mut lookahead = self.lexer.clone();
+            if lookahead.next_token()?.kind == TokenKind::Colon {
+                let label = self.slice(self.cur.span).to_owned();
+                self.advance()?;
+                self.expect(TokenKind::Colon)?;
+                let body = self.parse_stmt()?;
+                return Ok(Stmt::Labeled {
+                    label,
+                    body: Box::new(body),
+                });
+            }
+        }
         match self.cur.kind {
             TokenKind::Semi => {
                 self.advance()?;
@@ -133,13 +146,25 @@ impl<'a> Parser<'a> {
             TokenKind::Return => self.parse_return(),
             TokenKind::Break => {
                 self.advance()?;
+                let label = if self.cur.kind == TokenKind::Ident && !self.cur.line_before {
+                    let tok = self.advance()?;
+                    Some(self.slice(tok.span).to_owned())
+                } else {
+                    None
+                };
                 self.eat_semi()?;
-                Ok(Stmt::Break)
+                Ok(Stmt::Break(label))
             }
             TokenKind::Continue => {
                 self.advance()?;
+                let label = if self.cur.kind == TokenKind::Ident && !self.cur.line_before {
+                    let tok = self.advance()?;
+                    Some(self.slice(tok.span).to_owned())
+                } else {
+                    None
+                };
                 self.eat_semi()?;
-                Ok(Stmt::Continue)
+                Ok(Stmt::Continue(label))
             }
             TokenKind::Throw => {
                 self.advance()?;
@@ -408,16 +433,30 @@ impl<'a> Parser<'a> {
         if is_decl {
             self.advance()?;
         }
-        if self.cur.kind != TokenKind::Ident {
-            *self = saved;
-            return Ok(None);
-        }
-        let var_tok = self.advance()?;
-        let var_name = self.slice(var_tok.span).to_owned();
+        let (var_name, mut prologue) =
+            if matches!(self.cur.kind, TokenKind::LBrace | TokenKind::LBracket) {
+                if !is_decl {
+                    *self = saved;
+                    return Ok(None);
+                }
+                self.parse_for_binding_pattern()?
+            } else if self.cur.kind == TokenKind::Ident {
+                let var_tok = self.advance()?;
+                (self.slice(var_tok.span).to_owned(), Vec::new())
+            } else {
+                *self = saved;
+                return Ok(None);
+            };
         if self.eat(TokenKind::In)? {
             let object = self.parse_comma_expr()?;
             self.expect(TokenKind::RParen)?;
-            let body = Box::new(self.parse_stmt()?);
+            let body_stmt = self.parse_stmt()?;
+            let body = if prologue.is_empty() {
+                Box::new(body_stmt)
+            } else {
+                prologue.push(body_stmt);
+                Box::new(Stmt::Block(prologue))
+            };
             return Ok(Some(Stmt::ForIn {
                 var_name,
                 is_decl,
@@ -430,7 +469,13 @@ impl<'a> Parser<'a> {
             self.advance()?;
             let iterable = self.parse_expr(0)?;
             self.expect(TokenKind::RParen)?;
-            let body = Box::new(self.parse_stmt()?);
+            let body_stmt = self.parse_stmt()?;
+            let body = if prologue.is_empty() {
+                Box::new(body_stmt)
+            } else {
+                prologue.push(body_stmt);
+                Box::new(Stmt::Block(prologue))
+            };
             return Ok(Some(Stmt::ForOf {
                 var_name,
                 is_decl,

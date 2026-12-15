@@ -8,6 +8,7 @@
 //! [`Vm::dispatch_call`] recognises the marker and forwards to the native.
 
 use super::super::exec::{CallFrame, Vm};
+use super::super::heap::JsFunction;
 use super::super::token::VmError;
 use super::super::value::{FuncId, StrId, Value};
 use super::exec_extra_native::{
@@ -27,7 +28,12 @@ impl Vm {
             (_, "apply") => Value::NativeFunc(201),
             (_, "bind") => Value::NativeFunc(202),
             (id @ (210..=214 | 724..=727), "prototype") => self.typed_array_ctor_proto(id),
+            (1161, "prototype") => {
+                super::super::exec_data_view::data_view_prototype(&mut self.heap, self.global_obj)
+                    .map_or(Value::Undefined, Value::Obj)
+            }
             (13, "fromCharCode") => Value::NativeFunc(530),
+            (13, "fromCodePoint") => Value::NativeFunc(1183),
             (210, "isView") => Value::NativeFunc(671),
             (404, "UNSENT") => Value::Int(0),
             (404, "OPENED") => Value::Int(1),
@@ -339,7 +345,7 @@ impl Vm {
             pc: 0,
             base: new_base,
             this_val: bound_this.unwrap_or(this_val),
-            ret_dst: dst,
+            ret_dst: usize::from(dst),
             try_depth: self.try_stack.len(),
             env: captured_env,
             func_id: Some(func_id),
@@ -404,5 +410,83 @@ impl Vm {
             }
             _ => Ok(()),
         }
+    }
+
+    pub(in crate::vm) fn exec_make_closure(&mut self, frame: CallFrame, dst: u16, func_id: FuncId) {
+        let base = frame.base;
+        let Some(env) = frame.env else {
+            self.regs[base + dst as usize] = Value::Func(func_id);
+            return;
+        };
+        let Some(template) = self.heap.function(func_id).cloned() else {
+            self.regs[base + dst as usize] = Value::Func(func_id);
+            return;
+        };
+        let closure = JsFunction {
+            captured_env: Some(env),
+            prototype: None,
+            ..template
+        };
+        let new_id = self.heap.alloc_function(closure);
+        self.regs[base + dst as usize] = Value::Func(new_id);
+    }
+
+    /// Arrow functions capture the creating frame's `this` lexically
+    /// (ECMA-262 §15.3.4) and ignore a receiver supplied at call time.
+    pub(in crate::vm) fn exec_make_arrow_closure(
+        &mut self,
+        frame: CallFrame,
+        dst: u16,
+        func_id: FuncId,
+    ) {
+        let base = frame.base;
+        let Some(template) = self.heap.function(func_id).cloned() else {
+            self.regs[base + dst as usize] = Value::Func(func_id);
+            return;
+        };
+        let closure = JsFunction {
+            captured_env: frame.env.or(template.captured_env),
+            prototype: None,
+            bound_this: Some(frame.this_val),
+            ..template
+        };
+        let new_id = self.heap.alloc_function(closure);
+        self.regs[base + dst as usize] = Value::Func(new_id);
+    }
+
+    /// ECMA-262 §12.5.6: built-in constructor objects report "function".
+    pub(in crate::vm) fn typeof_value(&mut self, value: Value) -> &'static str {
+        // ECMA-262 §28.2: typeof a Proxy matches the type of its target.
+        if let Value::Obj(id) = value
+            && let Some(target) = self.heap.find_prop_name(id, "proxy")
+        {
+            return self.typeof_value(target);
+        }
+        if let Value::Obj(id) = value {
+            for (marker, name) in [("__megiSymbol", "symbol"), ("__megiBigInt", "bigint")] {
+                let key = self.heap.intern(marker);
+                if self.heap.get_prop(id, key).is_some() {
+                    return name;
+                }
+            }
+        }
+        if self.marked_constructor(value).is_some() {
+            "function"
+        } else {
+            value.typeof_str()
+        }
+    }
+
+    pub(in crate::vm) fn marked_constructor(&mut self, object: Value) -> Option<u16> {
+        let Value::Obj(id) = object else {
+            return None;
+        };
+        let key = self.heap.intern("__megiCtor");
+        self.heap
+            .get_prop(id, key)
+            .and_then(|(value, _)| match value {
+                Value::NativeFunc(marker @ (241..=256)) => Some(marker),
+                _ => None,
+            })
     }
 }

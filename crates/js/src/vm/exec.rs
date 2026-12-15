@@ -67,7 +67,7 @@ pub(super) struct CallFrame {
     pub(super) pc: u32,
     pub(super) base: usize,
     pub(super) this_val: Value,
-    pub(super) ret_dst: u16,
+    pub(super) ret_dst: usize,
     pub(super) try_depth: usize,
     pub(super) env: Option<ObjId>,
     pub(super) func_id: Option<FuncId>,
@@ -159,6 +159,8 @@ impl Vm {
         vm.install_builtins();
         super::exec_object::install_proto_builtins(&mut vm.heap, vm.global_obj);
         super::exec_typed_array::install_typed_array_builtins(&mut vm.heap, vm.global_obj);
+        super::exec_data_view::install_data_view_builtin(&mut vm.heap, vm.global_obj);
+        super::exec_text_codec::install_text_codec_builtins(&mut vm.heap, vm.global_obj);
         vm
     }
 
@@ -260,6 +262,7 @@ impl Vm {
             bound_this: None,
             bound_args: Vec::new(),
             super_ctor: None,
+            super_native: None,
             props: None,
         });
         let val = self.call_callback_with_this(func_id, Value::Obj(self.global_obj), Vec::new());

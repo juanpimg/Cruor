@@ -374,3 +374,99 @@ pub(super) fn set_attr(doc: &mut Document, nid: NodeId, name: &str, value: &str)
         el.set_attribute(Attribute::new(name, value), true);
     }
 }
+
+/// HTML §3.2.6.6: DOMStringMap property names use camelCase over `data-*`
+/// attributes; this converts a JS property name to its attribute name.
+fn dataset_attr_name(name: &str) -> String {
+    let mut attr = String::with_capacity(name.len() + 5);
+    attr.push_str("data-");
+    for ch in name.chars() {
+        if ch.is_ascii_uppercase() {
+            attr.push('-');
+            attr.push(ch.to_ascii_lowercase());
+        } else {
+            attr.push(ch);
+        }
+    }
+    attr
+}
+
+/// HTML §3.2.6.6: converts a `data-*` attribute name to its DOMStringMap
+/// camelCase property name.
+fn dataset_property_name(attr: &str) -> Option<String> {
+    let rest = attr.strip_prefix("data-")?;
+    let mut name = String::with_capacity(rest.len());
+    let mut chars = rest.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch == '-'
+            && let Some(&next) = chars.peek()
+            && next.is_ascii_lowercase()
+        {
+            name.push(next.to_ascii_uppercase());
+            chars.next();
+            continue;
+        }
+        name.push(ch);
+    }
+    Some(name)
+}
+
+pub(super) fn dataset_snapshot(heap: &mut Heap, doc: &Arc<Mutex<Document>>, nid: NodeId) -> Value {
+    let entries: Vec<(String, String)> = {
+        let guard = doc.lock().unwrap_or_else(PoisonError::into_inner);
+        let Some(el) = guard.try_node(nid).and_then(|node| node.as_element()) else {
+            return Value::Undefined;
+        };
+        el.attribute_names()
+            .into_iter()
+            .filter_map(|attr| {
+                let name = dataset_property_name(&attr)?;
+                let value = el.get_attribute(&attr)?;
+                Some((name, value))
+            })
+            .collect()
+    };
+    let obj = heap.alloc_object(None);
+    let node_key = heap.intern("__node");
+    heap.set_prop(obj, node_key, Value::from_f64(f64::from(nid.get())));
+    let marker_key = heap.intern("__megiDataset");
+    heap.set_prop(obj, marker_key, Value::Bool(true));
+    for (name, value) in entries {
+        let key = heap.intern(&name);
+        let value = Value::Str(heap.intern(&value));
+        heap.set_prop(obj, key, value);
+    }
+    Value::Obj(obj)
+}
+
+pub(super) fn dataset_dynamic_get(
+    doc: &Arc<Mutex<Document>>,
+    heap: &mut Heap,
+    nid: NodeId,
+    name: &str,
+) -> Option<Value> {
+    let attr = dataset_attr_name(name);
+    let guard = doc.lock().unwrap_or_else(PoisonError::into_inner);
+    let el = guard.try_node(nid).and_then(|node| node.as_element())?;
+    el.get_attribute(&attr)
+        .map(|value| Value::Str(heap.intern(&value)))
+}
+
+pub(super) fn dataset_dynamic_set(
+    doc: &Arc<Mutex<Document>>,
+    nid: NodeId,
+    name: &str,
+    value: &str,
+) -> bool {
+    let attr = dataset_attr_name(name);
+    let mut guard = doc.lock().unwrap_or_else(PoisonError::into_inner);
+    if guard
+        .try_node(nid)
+        .and_then(|node| node.as_element())
+        .is_none()
+    {
+        return false;
+    }
+    set_attr(&mut guard, nid, &attr, value);
+    true
+}

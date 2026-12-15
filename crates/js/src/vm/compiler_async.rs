@@ -89,10 +89,11 @@ pub(super) fn collect_local_names(stmts: &[Stmt], out: &mut HashSet<String>) {
                     collect_local_names(fb, out);
                 }
             }
+            Stmt::Labeled { body, .. } => collect_local_names(std::slice::from_ref(body), out),
             Stmt::Empty
             | Stmt::Return(_)
-            | Stmt::Break
-            | Stmt::Continue
+            | Stmt::Break(_)
+            | Stmt::Continue(_)
             | Stmt::Throw(_)
             | Stmt::Expr(_) => {}
         }

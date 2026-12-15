@@ -6,6 +6,7 @@ use super::parser_expr_helpers::{
     build_infix, decode_identifier, expr_to_target, infix_bp, parse_number, token_to_assign_op,
     unescape_string_units,
 };
+use super::parser_pattern::validate_assign_pattern;
 use super::token::{TokenKind, VmError};
 
 impl<'a> Parser<'a> {
@@ -68,6 +69,22 @@ impl<'a> Parser<'a> {
                 if 2 < min_bp {
                     break;
                 }
+                if matches!(lhs, Expr::Array(_) | Expr::Object(_)) {
+                    if assign_op != super::ast::AssignOp::Assign {
+                        return Err(VmError::Syntax {
+                            message: "invalid assignment target".to_owned(),
+                            offset: self.cur.span.start,
+                        });
+                    }
+                    validate_assign_pattern(&lhs, self.cur.span.start)?;
+                    self.advance()?;
+                    let value = self.parse_expr(2)?;
+                    lhs = Expr::DestructureAssign {
+                        target: Box::new(lhs),
+                        value: Box::new(value),
+                    };
+                    continue;
+                }
                 let target = expr_to_target(lhs, self.cur.span.start)?;
                 self.advance()?;
                 let value = self.parse_expr(2)?;
@@ -109,7 +126,9 @@ impl<'a> Parser<'a> {
                 let inc = self.cur.kind == TokenKind::PlusPlus;
                 let off = self.cur.span.start;
                 self.advance()?;
-                let operand = self.parse_expr(15)?;
+                // ECMA-262 §12.4: the operand of a prefix update is a
+                // UnaryExpression, so relational operators bind outside it.
+                let operand = self.parse_expr(16)?;
                 Ok(Expr::Update {
                     target: expr_to_target(operand, off)?,
                     increment: inc,
@@ -184,7 +203,10 @@ impl<'a> Parser<'a> {
 
     /// Parses an argument list after `(`, including spread elements
     /// (`...expr`, ECMA-262 §13.3.6.1 ArgumentListEvaluation).
-    fn parse_call_arguments(&mut self, allow_spread: bool) -> Result<Vec<Expr>, VmError> {
+    pub(super) fn parse_call_arguments(
+        &mut self,
+        allow_spread: bool,
+    ) -> Result<Vec<Expr>, VmError> {
         let mut args = Vec::new();
         while self.cur.kind != TokenKind::RParen && self.cur.kind != TokenKind::Eof {
             if allow_spread

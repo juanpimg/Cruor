@@ -55,6 +55,7 @@ pub(super) fn install_web_apis(
 
     install_accessor(heap, node_proto, "classList", Some(364), None);
     install_accessor(heap, node_proto, "style", Some(365), None);
+    install_accessor(heap, node_proto, "dataset", Some(1184), None);
 
     let cl_proto = install_proto_obj(
         heap,
@@ -259,6 +260,12 @@ pub(super) fn handle_web_api(
             }
             Value::Obj(obj)
         }
+        1184 => {
+            let Some(nid) = node_from(this_val, heap) else {
+                return Value::Undefined;
+            };
+            super::dom_style::dataset_snapshot(heap, doc, nid)
+        }
         366..=370 => handle_class_list(id, this_val, args, doc, heap),
         371..=375 | 501..=512 | 613 | 800..=861 | 1000..=1061 | 1110 | 1111 => {
             super::dom_style::handle_style(id, this_val, args, doc, heap)
@@ -446,8 +453,8 @@ fn install_document_global(heap: &mut Heap, global_obj: ObjId, url: &str) -> Obj
     heap.set_prop(doc, url_key, Value::Str(url_val));
     let doc_key = heap.intern("document");
     heap.set_prop(global_obj, doc_key, Value::Obj(doc));
-    // HTML §7.1.1 / ECMA-262 §18.1: both names alias the global object.
-    for name in ["window", "globalThis"] {
+    // HTML §7.1.1 / ECMA-262 §18.1: these names alias the global object.
+    for name in ["window", "self", "globalThis"] {
         let key = heap.intern(name);
         heap.set_prop(global_obj, key, Value::Obj(global_obj));
     }

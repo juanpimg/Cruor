@@ -27,6 +27,10 @@ pub(super) fn token_to_assign_op(kind: TokenKind) -> Option<AssignOp> {
         TokenKind::PipeEq => Some(AssignOp::BitOrAssign),
         TokenKind::AmpEq => Some(AssignOp::BitAndAssign),
         TokenKind::CaretEq => Some(AssignOp::BitXorAssign),
+        TokenKind::ShlEq => Some(AssignOp::ShlAssign),
+        TokenKind::ShrEq => Some(AssignOp::ShrAssign),
+        TokenKind::UshrEq => Some(AssignOp::UshrAssign),
+        TokenKind::StarStarEq => Some(AssignOp::PowAssign),
         _ => None,
     }
 }

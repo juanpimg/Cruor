@@ -3,6 +3,15 @@
 use super::bytecode::{Op, UNINIT_SHAPE};
 use super::value::{ShapeId, Value};
 
+/// Comparison kind for a fused compare-and-jump instruction.
+#[derive(Clone, Copy, Debug)]
+pub enum ImmCmp {
+    Lt,
+    Le,
+    Gt,
+    Ge,
+}
+
 /// Monomorphic inline cache entry for `GetProp` / `SetProp`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct InlineCache {
