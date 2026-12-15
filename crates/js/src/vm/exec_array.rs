@@ -33,6 +33,7 @@ pub(super) const ARRAY_PROTOTYPE_METHODS: &[(&str, u16)] = &[
     ("find", 79),
     ("findIndex", 80),
     ("flat", 119),
+    ("flatMap", 1224),
     ("fill", 120),
     ("unshift", 121),
     ("lastIndexOf", 122),
@@ -352,6 +353,29 @@ pub(super) fn array_callback_builtin(
                 );
             }
             Value::Undefined
+        }
+        // ECMA-262 §23.1.3.14 Array.prototype.flatMap: map then flatten
+        // exactly one level; non-array callback results are appended as-is.
+        1224 => {
+            let mut out = Vec::new();
+            for (index, value) in elements.into_iter().enumerate() {
+                let mapped = call_any(
+                    vm,
+                    callee,
+                    callback_this,
+                    vec![value, Value::Int(index as i32), this_val],
+                );
+                if let Value::Obj(inner) = mapped {
+                    if let Some(nested) = vm.heap.array_elements(inner) {
+                        out.extend(nested.iter().copied());
+                    } else {
+                        out.push(mapped);
+                    }
+                } else {
+                    out.push(mapped);
+                }
+            }
+            Value::Obj(vm.heap.alloc_array(out))
         }
         51 => {
             let mut iter = elements.into_iter().enumerate();

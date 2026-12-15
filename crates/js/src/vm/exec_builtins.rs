@@ -1224,7 +1224,12 @@ impl Vm {
                     let owned = args.to_vec();
                     return promise_builtin(id, this_val, &owned, self);
                 }
-                if (48..=51).contains(&id) || (77..=80).contains(&id) || id == 107 || id == 123 {
+                if (48..=51).contains(&id)
+                    || (77..=80).contains(&id)
+                    || id == 107
+                    || id == 123
+                    || id == 1224
+                {
                     let owned = args.to_vec();
                     return array_callback_builtin(id, this_val, owned, self);
                 }
