@@ -3,6 +3,7 @@
 use super::ast::{BinOp, ClassMethod, Expr, FunctionAst, Stmt};
 use super::lexer::Lexer;
 use super::parser::{Parser, parse_program};
+use super::parser_destructure::ParsedParams;
 use super::parser_expr_helpers::decode_escapes;
 use super::token::{Span, TokenKind, VmError};
 
@@ -53,8 +54,8 @@ impl<'a> Parser<'a> {
             if self.cur.kind == TokenKind::Ident && self.slice(self.cur.span) == "async" {
                 self.advance()?;
                 if self.cur.kind == TokenKind::LParen {
-                    let params = self.parse_param_list()?;
-                    let body = self.parse_func_body_ctx(is_async)?;
+                    let ParsedParams { params, prologue } = self.parse_param_list()?;
+                    let body = self.parse_func_body_with_prologue(prologue, is_async)?;
                     methods.push(ClassMethod {
                         name: "async".to_owned(),
                         func: FunctionAst {
@@ -86,8 +87,8 @@ impl<'a> Parser<'a> {
                     };
                 } else {
                     // Method literally named get/set: synthesize its body here.
-                    let params = self.parse_param_list()?;
-                    let body = self.parse_func_body_ctx(is_async)?;
+                    let ParsedParams { params, prologue } = self.parse_param_list()?;
+                    let body = self.parse_func_body_with_prologue(prologue, is_async)?;
                     methods.push(ClassMethod {
                         name: prefix.clone(),
                         func: FunctionAst {
@@ -138,8 +139,8 @@ impl<'a> Parser<'a> {
                 let _ = self.eat(TokenKind::Semi);
                 continue;
             }
-            let params = self.parse_param_list()?;
-            let body = self.parse_func_body_ctx(is_async)?;
+            let ParsedParams { params, prologue } = self.parse_param_list()?;
+            let body = self.parse_func_body_with_prologue(prologue, is_async)?;
             let func = FunctionAst {
                 name: Some(method_name.clone()),
                 params,

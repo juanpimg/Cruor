@@ -14,11 +14,67 @@ impl Vm {
     }
 
     /// Drains any callbacks queued during a host call while `self.host` is live.
+    ///
+    /// Callback exceptions are reported as uncaught errors and must not leave
+    /// frames, registers, handlers or `last_error` behind: the next top-level
+    /// script would otherwise inherit them (WHATWG HTML "report an exception").
     pub(crate) fn drain_pending_callbacks(&mut self) {
         while !self.pending_callbacks.is_empty() {
             let batch = std::mem::take(&mut self.pending_callbacks);
             for (func_id, this_val, args) in batch {
+                let frames_before = self.frames.len();
+                let regs_before = self.regs.len();
+                let handlers_before = self.try_stack.len();
                 self.call_callback_with_this(func_id, this_val, args);
+                if let Some(err) = self.last_error.take() {
+                    self.frames.truncate(frames_before);
+                    self.regs.truncate(regs_before);
+                    self.try_stack.truncate(handlers_before);
+                    if matches!(err, VmError::BudgetExceeded(_)) {
+                        self.stats.steps = 0;
+                    }
+                    self.report_uncaught_callback_error(&err);
+                }
+            }
+        }
+    }
+
+    /// Reports an exception thrown by a queued callback without unwinding the
+    /// caller: logs it and invokes `window.onerror` when a handler is present.
+    fn report_uncaught_callback_error(&mut self, err: &VmError) {
+        let units: Vec<u16> = match err {
+            VmError::Thrown(Value::Obj(id)) => {
+                match super::dom_host_state::prop_by_name(*id, "message", &self.heap) {
+                    Some(Value::Str(sid)) => self.heap.get_units(sid).to_vec(),
+                    Some(other) => other.format_units(&self.heap),
+                    None => err.to_string().encode_utf16().collect(),
+                }
+            }
+            VmError::Thrown(value) => value.format_units(&self.heap),
+            other => other.to_string().encode_utf16().collect(),
+        };
+        let mut entry: Vec<u16> = vec![91, 101, 114, 114, 111, 114, 93, 32];
+        entry.extend_from_slice(&units);
+        if self.console_log.len() >= 4096 {
+            self.console_log.remove(0);
+        }
+        self.console_log.push(entry);
+
+        let key = self.heap.intern("onerror");
+        if let Some((Value::Func(func), _)) = self.heap.get_prop(self.global_obj, key) {
+            let message = self.heap.intern(&String::from_utf16_lossy(&units));
+            let frames_before = self.frames.len();
+            let regs_before = self.regs.len();
+            let handlers_before = self.try_stack.len();
+            self.call_callback_with_this(
+                func,
+                Value::Obj(self.global_obj),
+                vec![Value::Str(message)],
+            );
+            if let Some(_err) = self.last_error.take() {
+                self.frames.truncate(frames_before);
+                self.regs.truncate(regs_before);
+                self.try_stack.truncate(handlers_before);
             }
         }
     }

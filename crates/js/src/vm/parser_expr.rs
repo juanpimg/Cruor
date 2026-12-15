@@ -171,20 +171,40 @@ impl<'a> Parser<'a> {
                 break;
             }
         }
-        let mut args = Vec::new();
-        if self.eat(TokenKind::LParen)? {
-            while self.cur.kind != TokenKind::RParen && self.cur.kind != TokenKind::Eof {
-                args.push(self.parse_expr(1)?);
-                if !self.eat(TokenKind::Comma)? {
-                    break;
-                }
-            }
-            self.expect(TokenKind::RParen)?;
-        }
+        let args = if self.eat(TokenKind::LParen)? {
+            self.parse_call_arguments(false)?
+        } else {
+            Vec::new()
+        };
         Ok(Expr::New {
             callee: Box::new(callee),
             args,
         })
+    }
+
+    /// Parses an argument list after `(`, including spread elements
+    /// (`...expr`, ECMA-262 §13.3.6.1 ArgumentListEvaluation).
+    fn parse_call_arguments(&mut self, allow_spread: bool) -> Result<Vec<Expr>, VmError> {
+        let mut args = Vec::new();
+        while self.cur.kind != TokenKind::RParen && self.cur.kind != TokenKind::Eof {
+            if allow_spread
+                && self.cur.kind == TokenKind::Dot
+                && self.source[self.cur.span.start as usize..].starts_with("...")
+            {
+                self.advance()?;
+                self.advance()?;
+                self.advance()?;
+                let spread = self.parse_expr(1)?;
+                args.push(Expr::Spread(Box::new(spread)));
+            } else {
+                args.push(self.parse_expr(1)?);
+            }
+            if !self.eat(TokenKind::Comma)? {
+                break;
+            }
+        }
+        self.expect(TokenKind::RParen)?;
+        Ok(args)
     }
 
     fn try_postfix(&mut self, lhs: &Expr) -> Result<Option<Expr>, VmError> {
@@ -250,14 +270,7 @@ impl<'a> Parser<'a> {
         match self.cur.kind {
             TokenKind::LParen => {
                 self.advance()?;
-                let mut args = Vec::new();
-                while self.cur.kind != TokenKind::RParen && self.cur.kind != TokenKind::Eof {
-                    args.push(self.parse_expr(1)?);
-                    if !self.eat(TokenKind::Comma)? {
-                        break;
-                    }
-                }
-                self.expect(TokenKind::RParen)?;
+                let args = self.parse_call_arguments(true)?;
                 Ok(Some(Expr::Call {
                     callee: Box::new(lhs.clone()),
                     args,
@@ -419,7 +432,12 @@ impl<'a> Parser<'a> {
                 }
                 if self.cur.kind == TokenKind::Arrow && !self.cur.line_before {
                     self.advance()?;
-                    return Ok(Expr::Func(self.parse_arrow_body(vec![name])?));
+                    return Ok(Expr::Func(self.parse_arrow_body(
+                        super::parser_destructure::ParsedParams {
+                            params: vec![name],
+                            prologue: Vec::new(),
+                        },
+                    )?));
                 }
                 if name == "undefined" {
                     Ok(Expr::Undefined)

@@ -8,39 +8,17 @@
 //! [`Vm::dispatch_call`] recognises the marker and forwards to the native.
 
 use super::super::exec::{CallFrame, Vm};
-use super::super::heap::{FuncBody, JsFunction};
 use super::super::token::VmError;
-use super::super::value::{ChunkId, FuncId, StrId, Value};
+use super::super::value::{FuncId, StrId, Value};
 use super::exec_extra_native::{
     GET_OWN_PROPERTY_DESCRIPTOR, GET_OWN_PROPERTY_NAMES, PROPERTY_IS_ENUMERABLE,
     TYPED_ARRAY_BYTE_LENGTH,
 };
 
-/// Property on a marker closure's `props` object holding the bound native id.
-const BOUND_NATIVE_KEY: &str = "__megiBoundNative";
-
-/// Sentinel body for marker closures: never compiled or executed because
-/// `dispatch_call` intercepts the marker first.
-const MARKER_CHUNK: ChunkId = ChunkId(u32::MAX);
-
 /// Upper bound for call/apply/bind indirection (`f.call.call(...)` chains).
-const MAX_FORWARD_DEPTH: u32 = 32;
+pub(super) const MAX_FORWARD_DEPTH: u32 = 32;
 
 impl Vm {
-    /// Native id bound into a marker closure, if `func_id` is one.
-    #[must_use]
-    pub(crate) fn bound_native_target(&self, func_id: FuncId) -> Option<u16> {
-        let function = self.heap.function(func_id)?;
-        if !matches!(function.body, FuncBody::Compiled(MARKER_CHUNK, _)) {
-            return None;
-        }
-        let marker = function.props?;
-        match self.heap.find_prop_name(marker, BOUND_NATIVE_KEY)? {
-            Value::NativeFunc(id) => Some(id),
-            _ => None,
-        }
-    }
-
     /// Property lookup for `Value::NativeFunc` receivers. Every native
     /// function inherits `Function.prototype`'s `call`/`apply`/`bind`.
     pub(crate) fn native_func_prop(&mut self, id: u16, key: StrId) -> Value {
@@ -111,31 +89,12 @@ impl Vm {
         }
     }
 
-    /// Pushes a call frame for `func_id`, honouring bound receiver/arguments
-    /// and forwarding marker closures to their native target.
-    pub(crate) fn push_func_frame(
-        &mut self,
-        base: usize,
-        dst: u16,
-        func_id: FuncId,
-        this_val: Value,
-        call_args: &[Value],
-    ) -> Result<(), VmError> {
-        self.dispatch_call(
-            base,
-            dst,
-            Value::Func(func_id),
-            this_val,
-            call_args.to_vec(),
-        )
-    }
-
     /// Resolves `target` down to a JS function frame or a native result.
     ///
     /// `call`/`apply`/`bind` on either receiver kind rewrite the pending call,
     /// so `Function.prototype.call.bind(f)` ends up invoking `f` with the
     /// receiver supplied by the eventual call site (ECMA-262 §19.2.3.3).
-    fn dispatch_call(
+    pub(crate) fn dispatch_call(
         &mut self,
         base: usize,
         dst: u16,
@@ -189,6 +148,55 @@ impl Vm {
                         self.regs[base + dst as usize] = bound;
                         return Ok(());
                     }
+                    id @ (203..=206 | 210..=218) => {
+                        let begin = self.regs.len();
+                        self.regs.extend_from_slice(&args);
+                        let result = self.exec_native_func_method(
+                            id,
+                            base,
+                            dst,
+                            this_val,
+                            begin,
+                            args.len(),
+                        );
+                        self.regs.truncate(begin);
+                        return result;
+                    }
+                    420 => {
+                        let mut host = self.host.take();
+                        let allowed = host.as_mut().is_none_or(|h| {
+                            h.call(420, Value::Undefined, &[], self).to_bool(&self.heap)
+                        });
+                        self.host = host;
+                        if !allowed {
+                            super::super::dom_interfaces::throw_named(
+                                self,
+                                "EvalError",
+                                "Content-Security-Policy: 'unsafe-eval' is required for eval/Function",
+                            );
+                            let error = self.last_error.take().unwrap_or(VmError::Type(
+                                "Content-Security-Policy: 'unsafe-eval' is required for eval/Function"
+                                    .to_owned(),
+                            ));
+                            return Err(error);
+                        }
+                        let val = if let Some(src) = args.first() {
+                            let source = src.format(&self.heap);
+                            self.eval_dynamic(&source)?
+                        } else {
+                            Value::Undefined
+                        };
+                        self.regs[base + dst as usize] = val;
+                        self.drain_pending_callbacks();
+                        return Ok(());
+                    }
+                    262 => {
+                        return self.exec_reflect_construct_args(base, dst, &args);
+                    }
+                    super::super::exec_promise::PROMISE_REJECT => {
+                        self.call_promise_reject_args(base, dst, &args);
+                        return Ok(());
+                    }
                     PROPERTY_IS_ENUMERABLE => {
                         let result = self.property_is_enumerable(this_val, &args);
                         self.regs[base + dst as usize] = result;
@@ -204,14 +212,61 @@ impl Vm {
                         return Ok(());
                     }
                     _ => {
+                        let caller_depth = self.frames.len();
                         let begin = self.regs.len();
                         self.regs.extend_from_slice(&args);
                         let result = self.call_native(id, this_val, begin, args.len());
                         self.regs.truncate(begin);
+                        if self.frames.len() < caller_depth
+                            || self.frames.last().map(|frame| frame.base) != Some(base)
+                        {
+                            return Ok(());
+                        }
                         self.regs[base + dst as usize] = result;
+                        self.drain_pending_callbacks();
                         return Ok(());
                     }
                 },
+                Value::Obj(callee_obj) => {
+                    let wasm_index = self
+                        .heap
+                        .find_prop_name(callee_obj, "__wasmFuncIndex")
+                        .map(|v| v.to_i32(&self.heap));
+                    let wasm_instance = self
+                        .heap
+                        .find_prop_name(callee_obj, "__wasmInstance")
+                        .and_then(|v| match v {
+                            Value::Obj(id) => Some(id),
+                            _ => None,
+                        });
+                    if let (Some(func_idx), Some(instance_id)) = (wasm_index, wasm_instance) {
+                        let call_args: Vec<super::super::wasm_interp::WasmValue> = args
+                            .iter()
+                            .map(|v| super::super::wasm_interp::WasmValue::from_js(*v, &self.heap))
+                            .collect();
+                        let result =
+                            self.call_wasm_exported(instance_id, func_idx as u32, call_args);
+                        let value = result?;
+                        self.regs[base + dst as usize] = value;
+                        self.drain_pending_callbacks();
+                        return Ok(());
+                    }
+                    if let Some(marker) = self.marked_constructor(Value::Obj(callee_obj)) {
+                        let result = if marker == 245 {
+                            let begin = self.regs.len();
+                            self.regs.extend_from_slice(&args);
+                            let res = self.call_native(46, Value::Undefined, begin, args.len());
+                            self.regs.truncate(begin);
+                            res
+                        } else {
+                            self.construct_builtin(marker, &args)
+                        };
+                        self.regs[base + dst as usize] = result;
+                        self.drain_pending_callbacks();
+                        return Ok(());
+                    }
+                    return Err(VmError::Type("object is not a function".to_owned()));
+                }
                 _ => return Err(VmError::Type("call target is not a function".to_owned())),
             }
         }
@@ -220,8 +275,27 @@ impl Vm {
         ))
     }
 
+    /// Pushes a call frame for `func_id`, honouring bound receiver/arguments
+    /// and forwarding marker closures to their native target.
+    pub(crate) fn push_func_frame(
+        &mut self,
+        base: usize,
+        dst: u16,
+        func_id: FuncId,
+        this_val: Value,
+        call_args: &[Value],
+    ) -> Result<(), VmError> {
+        self.dispatch_call(
+            base,
+            dst,
+            Value::Func(func_id),
+            this_val,
+            call_args.to_vec(),
+        )
+    }
+
     /// Pushes a frame for an ordinary (possibly bound) JS function.
-    fn push_plain_func_frame(
+    pub(super) fn push_plain_func_frame(
         &mut self,
         _base: usize,
         dst: u16,
@@ -278,80 +352,6 @@ impl Vm {
             }),
         });
         Ok(())
-    }
-
-    /// Builds a bound function for `target` (§10.3.3), flattening an existing
-    /// bound receiver/argument list as the spec requires.
-    fn make_bound_function(
-        &mut self,
-        target: Value,
-        this_arg: Value,
-        partial: &[Value],
-    ) -> Result<Value, VmError> {
-        match target {
-            Value::Func(func_id) => {
-                let Some(template) = self.heap.function(func_id).cloned() else {
-                    return Ok(Value::Undefined);
-                };
-                let bound_this = template.bound_this.or(Some(this_arg));
-                let mut bound_args = template.bound_args;
-                bound_args.extend_from_slice(partial);
-                let bound_id = self.heap.alloc_function(JsFunction {
-                    prototype: None,
-                    bound_this,
-                    bound_args,
-                    ..template
-                });
-                Ok(Value::Func(bound_id))
-            }
-            Value::NativeFunc(native_id) => {
-                let marker = self.heap.alloc_object(None);
-                let key = self.heap.intern(BOUND_NATIVE_KEY);
-                self.heap
-                    .set_prop(marker, key, Value::NativeFunc(native_id));
-                let marker_id = self.heap.alloc_function(JsFunction {
-                    name: None,
-                    params: Vec::new(),
-                    body: FuncBody::Compiled(MARKER_CHUNK, None),
-                    captured_env: None,
-                    prototype: None,
-                    bound_this: Some(this_arg),
-                    bound_args: partial.to_vec(),
-                    super_ctor: None,
-                    props: Some(marker),
-                });
-                Ok(Value::Func(marker_id))
-            }
-            _ => Err(VmError::Type("bind target is not a function".to_owned())),
-        }
-    }
-
-    /// Wraps a native id as a callable marker closure with bound args,
-    /// for host-side callbacks that arrive as `Value::NativeFunc`
-    /// (promise resolve/reject, timer callbacks). Dispatch goes through
-    /// `bound_native_target` like `Function.prototype.bind` results.
-    pub(crate) fn wrap_native_bound(
-        &mut self,
-        native_id: u16,
-        bound_this: Option<Value>,
-        bound_args: Vec<Value>,
-    ) -> Value {
-        let marker = self.heap.alloc_object(None);
-        let key = self.heap.intern(BOUND_NATIVE_KEY);
-        self.heap
-            .set_prop(marker, key, Value::NativeFunc(native_id));
-        let marker_id = self.heap.alloc_function(JsFunction {
-            name: None,
-            params: Vec::new(),
-            body: FuncBody::Compiled(MARKER_CHUNK, None),
-            captured_env: None,
-            prototype: None,
-            bound_this,
-            bound_args,
-            super_ctor: None,
-            props: Some(marker),
-        });
-        Value::Func(marker_id)
     }
 
     /// Native ids 200..=206 and 210..=218 dispatched from `Op::Call`.

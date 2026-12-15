@@ -85,6 +85,22 @@ pub(super) fn object_builtin(id: u16, _this_val: Value, args: &[Value], heap: &m
             }
             return Value::Obj(heap.alloc_array(pairs));
         }
+        1158 => {
+            // Object.freeze (ECMA-262 §20.1.2.6): primitives are returned as-is.
+            let value = args.first().copied().unwrap_or(Value::Undefined);
+            if let Value::Obj(id) = value {
+                heap.freeze_object(id);
+            }
+            return value;
+        }
+        1159 => {
+            // Object.isFrozen (ECMA-262 §20.1.2.12): non-objects are frozen
+            // by definition; objects report whether they were frozen.
+            return Value::Bool(match args.first().copied() {
+                Some(Value::Obj(id)) => heap.is_frozen(id),
+                _ => true,
+            });
+        }
         _ => {}
     }
     if id != 39 {
@@ -110,6 +126,13 @@ pub(super) fn install_proto_builtins(heap: &mut Heap, global_obj: ObjId) {
     let Some((Value::Obj(obj_ctor), _)) = heap.get_prop(global_obj, obj_key) else {
         return;
     };
+    let function_key = heap.intern("Function");
+    if let Some((Value::Obj(function_ctor), _)) = heap.get_prop(global_obj, function_key) {
+        let prototype_key = heap.intern("prototype");
+        if let Some((Value::Obj(proto), _)) = heap.get_prop(function_ctor, prototype_key) {
+            heap.function_proto = Some(proto);
+        }
+    }
     for (name, id) in [
         ("create", 203_u16),
         ("getPrototypeOf", 204),
@@ -166,27 +189,49 @@ pub(super) fn object_proto_builtin(id: u16, args: &[Value], heap: &mut Heap) -> 
             };
             Value::Obj(heap.alloc_object(proto))
         }
-        204 => {
-            let Some(Value::Obj(oid)) = args.first().copied() else {
-                return Value::Null;
-            };
-            heap.object(oid)
-                .and_then(|o| o.proto)
-                .map_or(Value::Null, Value::Obj)
-        }
-        205 => {
-            let Some(Value::Obj(oid)) = args.first().copied() else {
-                return Value::Undefined;
-            };
-            let new_proto = match args.get(1).copied() {
-                Some(Value::Obj(p)) => Some(p),
-                _ => None,
-            };
-            if let Some(obj) = heap.object_mut(oid) {
-                obj.proto = new_proto;
+        204 => match args.first().copied() {
+            Some(Value::Func(fid)) => {
+                if let Some(super_id) = heap.function(fid).and_then(|f| f.super_ctor) {
+                    Value::Func(super_id)
+                } else {
+                    heap.function_proto.map_or(Value::Null, Value::Obj)
+                }
             }
-            Value::Obj(oid)
-        }
+            Some(Value::Obj(oid)) => heap
+                .object(oid)
+                .and_then(|o| o.proto)
+                .map_or(Value::Null, Value::Obj),
+            _ => Value::Null,
+        },
+        205 => match args.first().copied() {
+            Some(Value::Func(fid)) => match args.get(1).copied() {
+                Some(Value::Func(super_id)) => {
+                    if let Some(f) = heap.function_mut(fid) {
+                        f.super_ctor = Some(super_id);
+                    }
+                    Value::Func(fid)
+                }
+                Some(Value::Null) => {
+                    if let Some(f) = heap.function_mut(fid) {
+                        f.super_ctor = None;
+                    }
+                    Value::Func(fid)
+                }
+                Some(Value::Obj(_)) => Value::Func(fid),
+                _ => Value::Undefined,
+            },
+            Some(Value::Obj(oid)) => {
+                let new_proto = match args.get(1).copied() {
+                    Some(Value::Obj(p)) => Some(p),
+                    _ => None,
+                };
+                if let Some(obj) = heap.object_mut(oid) {
+                    obj.proto = new_proto;
+                }
+                Value::Obj(oid)
+            }
+            _ => Value::Undefined,
+        },
         206 => {
             let (Some(Value::Obj(oid)), Some(key_val), Some(Value::Obj(did))) = (
                 args.first().copied(),

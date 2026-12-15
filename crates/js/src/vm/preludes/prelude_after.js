@@ -944,6 +944,12 @@ if (typeof Element !== 'undefined' && Element.prototype) {
           forwardViewportScroll(this, Array.prototype.slice.call(arguments), name === 'scroll' ? 'scrollTo' : name);
         };
       });
+      // CSSOM View §7.1: scrollIntoView scrolls ancestor boxes to reveal the
+      // element. Without a layout viewport there is nothing to scroll, and a
+      // missing method aborts mdBook's sidebar scrollbox callback at load time.
+      if (typeof Element.prototype.scrollIntoView !== 'function') {
+        Element.prototype.scrollIntoView = function () {};
+      }
     }
     if (typeof Object.getOwnPropertyDescriptor(document, 'cookie') === 'undefined') {
       var cookieJar = {};

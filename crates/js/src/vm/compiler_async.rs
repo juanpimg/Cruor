@@ -6,10 +6,98 @@
 //! promise. `await` suspends the frame at runtime (see `exec_async`), so the
 //! compiler only emits the opcode plus the destination register.
 
+use std::collections::HashSet;
+
 use super::ast::{Expr, Stmt};
 use super::bytecode::{Chunk, Op};
 use super::compiler::Compiler;
 use super::token::VmError;
+
+/// Extracts the source binding name from an encoded parameter entry.
+pub(super) fn param_binding_name(raw: &str) -> &str {
+    raw.strip_prefix("\u{0}rest:")
+        .unwrap_or_else(|| raw.split('\u{0}').next().unwrap_or(raw))
+}
+
+pub(super) fn collect_local_names(stmts: &[Stmt], out: &mut HashSet<String>) {
+    for stmt in stmts {
+        match stmt {
+            Stmt::VarDecl { name, .. } | Stmt::ClassDecl { name, .. } => {
+                out.insert(name.clone());
+            }
+            Stmt::FuncDecl(f) => {
+                if let Some(name) = &f.name {
+                    out.insert(name.clone());
+                }
+            }
+            Stmt::Block(inner) => collect_local_names(inner, out),
+            Stmt::If {
+                then_branch,
+                else_branch,
+                ..
+            } => {
+                collect_local_names(std::slice::from_ref(then_branch), out);
+                if let Some(eb) = else_branch {
+                    collect_local_names(std::slice::from_ref(eb), out);
+                }
+            }
+            Stmt::While { body, .. } | Stmt::DoWhile { body, .. } => {
+                collect_local_names(std::slice::from_ref(body), out);
+            }
+            Stmt::Switch { cases, .. } => {
+                for c in cases {
+                    collect_local_names(&c.body, out);
+                }
+            }
+            Stmt::ForIn {
+                var_name,
+                is_decl,
+                body,
+                ..
+            }
+            | Stmt::ForOf {
+                var_name,
+                is_decl,
+                body,
+                ..
+            } => {
+                if *is_decl {
+                    out.insert(var_name.clone());
+                }
+                collect_local_names(std::slice::from_ref(body), out);
+            }
+            Stmt::For { init, body, .. } => {
+                if let Some(Stmt::VarDecl { name, .. }) = init.as_deref() {
+                    out.insert(name.clone());
+                }
+                collect_local_names(std::slice::from_ref(body), out);
+            }
+            Stmt::Try {
+                body,
+                catch_param,
+                catch_body,
+                finally_body,
+            } => {
+                collect_local_names(body, out);
+                if let Some(p) = catch_param {
+                    out.insert(p.clone());
+                }
+                if let Some(cb) = catch_body {
+                    collect_local_names(cb, out);
+                }
+                if let Some(fb) = finally_body {
+                    collect_local_names(fb, out);
+                }
+            }
+            Stmt::Empty
+            | Stmt::Return(_)
+            | Stmt::Break
+            | Stmt::Continue
+            | Stmt::Throw(_)
+            | Stmt::Expr(_) => {}
+        }
+    }
+}
 
 impl<'a> Compiler<'a> {
     /// Compiles an async function body after its locals are set up.

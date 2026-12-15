@@ -3,18 +3,19 @@
 
 use super::ast::{Expr, FunctionAst, FunctionBody, Stmt};
 use super::parser::Parser;
+use super::parser_destructure::ParsedParams;
 use super::parser_expr_helpers::{decode_identifier, unescape_string};
 use super::token::{TokenKind, VmError};
 
 impl<'a> Parser<'a> {
     pub(super) fn parse_paren_or_arrow(&mut self) -> Result<Expr, VmError> {
         let saved = self.clone();
-        if let Ok(params) = self.parse_param_list()
+        if let Ok(parsed) = self.parse_param_list()
             && self.cur.kind == TokenKind::Arrow
             && !self.cur.line_before
         {
             self.advance()?;
-            return Ok(Expr::Func(self.parse_arrow_body(params)?));
+            return Ok(Expr::Func(self.parse_arrow_body(parsed)?));
         }
         *self = saved;
         self.advance()?;
@@ -26,15 +27,21 @@ impl<'a> Parser<'a> {
         Ok(expr)
     }
 
-    pub(super) fn parse_arrow_body(&mut self, params: Vec<String>) -> Result<FunctionAst, VmError> {
+    pub(super) fn parse_arrow_body(
+        &mut self,
+        parsed: ParsedParams,
+    ) -> Result<FunctionAst, VmError> {
+        let ParsedParams { params, prologue } = parsed;
         let body = if self.cur.kind == TokenKind::LBrace {
-            self.parse_func_body_nested()?
+            self.parse_func_body_with_prologue(prologue, false)?
         } else {
             let saved_async = self.in_async;
             self.in_async = false;
             let expr = self.parse_expr(1);
             self.in_async = saved_async;
-            FunctionBody::Eager(vec![Stmt::Return(Some(expr?))])
+            let mut stmts = prologue;
+            stmts.push(Stmt::Return(Some(expr?)));
+            FunctionBody::Eager(stmts)
         };
         Ok(FunctionAst {
             name: None,
@@ -74,13 +81,18 @@ impl<'a> Parser<'a> {
         Ok(Expr::Array(items))
     }
 
-    /// Parses a comma sequence inside a computed member index (§12.3.1).
+    /// Parses an `Expression` with comma sequences (ECMA-262 §12.16).
     pub(super) fn parse_comma_expr(&mut self) -> Result<Expr, VmError> {
-        let mut expr = self.parse_expr(0)?;
+        let first = self.parse_expr(0)?;
+        let mut exprs = vec![first];
         while self.eat(TokenKind::Comma)? {
-            expr = self.parse_expr(0)?;
+            exprs.push(self.parse_expr(0)?);
         }
-        Ok(expr)
+        if exprs.len() == 1 {
+            Ok(exprs.pop().expect("one expression"))
+        } else {
+            Ok(Expr::Sequence(exprs))
+        }
     }
 
     pub(super) fn parse_object_literal(&mut self) -> Result<Expr, VmError> {
@@ -105,8 +117,8 @@ impl<'a> Parser<'a> {
                 let key = self.parse_expr(0)?;
                 self.expect(TokenKind::RBracket)?;
                 let value = if self.cur.kind == TokenKind::LParen {
-                    let params = self.parse_param_list()?;
-                    let body = self.parse_func_body()?;
+                    let ParsedParams { params, prologue } = self.parse_param_list()?;
+                    let body = self.parse_func_body_with_prologue(prologue, false)?;
                     Expr::Func(FunctionAst {
                         name: None,
                         params,
@@ -139,9 +151,9 @@ impl<'a> Parser<'a> {
                         let key_tok = self.advance()?;
                         let key = decode_identifier(self.slice(key_tok.span));
                         if self.cur.kind == TokenKind::LParen {
-                            let params = self.parse_param_list()?;
+                            let ParsedParams { params, prologue } = self.parse_param_list()?;
                             let params = if word == "get" { Vec::new() } else { params };
-                            let body = self.parse_func_body_nested()?;
+                            let body = self.parse_func_body_with_prologue(prologue, false)?;
                             let mut tagged = String::from("\u{0}");
                             tagged.push_str(word);
                             tagged.push(':');
@@ -222,8 +234,8 @@ impl<'a> Parser<'a> {
                 // ES2015 §14.3: concise method definition. The parser already
                 // has the key; parse the parameter list and function body here
                 // instead of emitting a shorthand identifier.
-                let params = self.parse_param_list()?;
-                let body = self.parse_func_body_nested()?;
+                let ParsedParams { params, prologue } = self.parse_param_list()?;
+                let body = self.parse_func_body_with_prologue(prologue, false)?;
                 Expr::Func(FunctionAst {
                     name: Some(key.clone()),
                     params,

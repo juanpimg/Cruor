@@ -177,6 +177,20 @@ impl Vm {
                     self.exec_call(base, dst, callee, this_reg, arg_start, arg_count)?;
                 }
             }
+            Op::CallSpread {
+                dst,
+                callee,
+                this_reg,
+                args,
+                guard,
+            } => {
+                if guard.is_some_and(|g| matches!(self.regs[base + g as usize], Value::Bool(true)))
+                {
+                    self.regs[base + dst as usize] = Value::Undefined;
+                } else {
+                    self.exec_call_spread(base, dst, callee, this_reg, args)?;
+                }
+            }
             _ => return Ok(false),
         }
         Ok(true)

@@ -275,6 +275,14 @@ pub enum Op {
         arg_start: u16,
         arg_count: u8,
     },
+    /// Spread call: `args` holds an array/iterable of arguments (§13.3.6.1).
+    CallSpread {
+        dst: u16,
+        callee: u16,
+        this_reg: u16,
+        args: u16,
+        guard: Option<u16>,
+    },
     Return(u16),
     /// Allocates the pending promise an async function returns (ES2017 §25.7).
     CreateAsyncPromise {
@@ -345,6 +353,12 @@ pub enum Op {
     /// Materialises the current frame's `arguments` object (§10.4.4).
     LoadFrameArguments {
         dst: u16,
+    },
+    /// Builds the array for a rest parameter from the frame arguments starting
+    /// at positional index `start` (ECMA-262 §9.2.2).
+    LoadRestArguments {
+        dst: u16,
+        start: u16,
     },
     /// Copies enumerable own properties from `src` into object `dst`.
     SpreadObject {

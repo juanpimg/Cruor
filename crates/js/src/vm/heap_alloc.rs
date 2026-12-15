@@ -135,6 +135,7 @@ impl Heap {
         let alive = |id: ObjId| self.objects.get(id.0 as usize).is_some_and(Option::is_some);
         self.non_enumerable.retain(|(id, _)| alive(*id));
         self.immutable_props.retain(|(id, _)| alive(*id));
+        self.frozen_objects.retain(|id| alive(*id));
         // Drop view links whose objects were reclaimed (ids get reused).
         self.views.retain(|&(view, buffer, _, _)| {
             self.objects
@@ -233,6 +234,29 @@ impl Heap {
     #[must_use]
     pub(crate) fn is_immutable(&self, id: ObjId, key: StrId) -> bool {
         self.immutable_props.contains(&(id, key))
+    }
+
+    /// Marks an object and every existing own property as non-writable and
+    /// non-extensible (`Object.freeze`, ECMA-262 §7.3.16).
+    pub(crate) fn freeze_object(&mut self, id: ObjId) {
+        let Some(shape) = self.object(id).map(|object| object.shape) else {
+            return;
+        };
+        let keys: Vec<StrId> = self
+            .shape(shape)
+            .props
+            .iter()
+            .map(|&(key, _)| key)
+            .collect();
+        for key in keys {
+            self.immutable_props.insert((id, key));
+        }
+        self.frozen_objects.insert(id);
+    }
+
+    #[must_use]
+    pub(crate) fn is_frozen(&self, id: ObjId) -> bool {
+        self.frozen_objects.contains(&id)
     }
 
     /// Marks a constructor's `prototype` property sealed (WebIDL).

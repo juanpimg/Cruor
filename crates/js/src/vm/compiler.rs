@@ -4,6 +4,7 @@ use std::collections::{HashMap, HashSet};
 
 use super::ast::{Expr, FunctionAst, FunctionBody, Program, Stmt, UnaryOp};
 use super::bytecode::{Chunk, Op};
+use super::compiler_async::{collect_local_names, param_binding_name};
 use super::compiler_es6::stmts_have_nested_func;
 use super::heap::{FuncBody, Heap, JsFunction};
 use super::token::VmError;
@@ -15,36 +16,12 @@ pub struct CompileSummary {
     pub lazy_skipped: u64,
 }
 
-/// Compiles a top-level program into a register [`Chunk`] registered in `heap`.
-pub fn compile_program(
-    heap: &mut Heap,
-    source_id: u32,
-    program: &Program,
-) -> Result<(ChunkId, CompileSummary), VmError> {
-    let mut compiler = Compiler::new(heap, source_id, true, false);
-    let result_reg = compiler.alloc_temp();
-    compiler.chunk.emit(Op::LoadUndef(result_reg));
-    compiler.hoist_functions(&program.stmts)?;
-    for stmt in &program.stmts {
-        if let Stmt::Expr(expr) = stmt {
-            compiler.compile_expr_into(expr, result_reg)?;
-        } else {
-            compiler.compile_stmt(stmt)?;
-        }
-    }
-    compiler.chunk.emit(Op::Return(result_reg));
-    compiler.chunk.num_regs = compiler.max_regs.max(compiler.next_temp);
-    let summary = CompileSummary {
-        lazy_skipped: compiler.lazy_skipped,
-    };
-    let id = compiler.heap.alloc_chunk(compiler.chunk);
-    Ok((id, summary))
-}
-
 /// Compiles a function body (either eager or lazily parsed on first call).
 ///
 /// `is_async` wraps the body in the ES2017 async machinery: a pending promise
 /// is created up front, `return` fulfils it and throws reject it (§25.7.5).
+/// Parameters are bound into registers/environment and the implicit
+/// `arguments` object is installed (ECMA-262 §10.2.11).
 pub fn compile_function(
     heap: &mut Heap,
     source_id: u32,
@@ -54,22 +31,25 @@ pub fn compile_function(
 ) -> Result<(ChunkId, CompileSummary), VmError> {
     let uses_env = stmts_have_nested_func(stmts);
     let mut compiler = Compiler::new(heap, source_id, false, uses_env);
-    // A user-declared `var arguments` (or a parameter of that name) rebinds
-    // the implicit arguments object: in env mode the binding lives in the
-    // environment, seeded with the implicit object so reads before the
-    // initializer still observe it.
+
     {
         let mut declared = HashSet::new();
         collect_local_names(stmts, &mut declared);
-        let param_named = params
-            .iter()
-            .any(|param| compiler.heap.get_str(*param).split('\u{0}').next() == Some("arguments"));
+        let param_named = params.iter().any(|param| {
+            let raw = compiler.heap.get_str(*param);
+            param_binding_name(&raw) == "arguments"
+        });
         compiler.arguments_rebound = param_named || declared.contains("arguments");
     }
     let mut defaults: Vec<(u16, f64)> = Vec::new();
+    let mut rest_params: Vec<(u16, StrId)> = Vec::new();
     for (idx, &param) in params.iter().enumerate() {
         let name = compiler.heap.get_str(param);
-        if let Some((plain, default)) = name.split_once('\u{0}') {
+        if let Some(rest_name) = name.strip_prefix("\u{0}rest:") {
+            let name_id = compiler.heap.intern(rest_name);
+            compiler.locals.insert(name_id, idx as u16);
+            rest_params.push((idx as u16, name_id));
+        } else if let Some((plain, default)) = name.split_once('\u{0}') {
             let plain_id = compiler.heap.intern(plain);
             compiler.locals.insert(plain_id, idx as u16);
             if let Ok(value) = default.trim_start_matches('=').parse::<f64>() {
@@ -129,6 +109,18 @@ pub fn compile_function(
     compiler
         .chunk
         .emit(Op::LoadFrameArguments { dst: arguments_reg });
+    for (register, name) in rest_params {
+        compiler.chunk.emit(Op::LoadRestArguments {
+            dst: register,
+            start: register,
+        });
+        if uses_env {
+            compiler.chunk.emit(Op::DefLex {
+                name,
+                src: register,
+            });
+        }
+    }
     compiler.next_temp = compiler.next_temp.max(compiler.local_count);
     compiler.max_regs = compiler.max_regs.max(compiler.local_count);
 
@@ -144,6 +136,32 @@ pub fn compile_function(
         compiler.chunk.emit(Op::LoadUndef(undef));
         compiler.chunk.emit(Op::Return(undef));
     }
+    compiler.chunk.num_regs = compiler.max_regs.max(compiler.next_temp);
+    let summary = CompileSummary {
+        lazy_skipped: compiler.lazy_skipped,
+    };
+    let id = compiler.heap.alloc_chunk(compiler.chunk);
+    Ok((id, summary))
+}
+
+/// Compiles a top-level program into a register [`Chunk`] registered in `heap`.
+pub fn compile_program(
+    heap: &mut Heap,
+    source_id: u32,
+    program: &Program,
+) -> Result<(ChunkId, CompileSummary), VmError> {
+    let mut compiler = Compiler::new(heap, source_id, true, false);
+    let result_reg = compiler.alloc_temp();
+    compiler.chunk.emit(Op::LoadUndef(result_reg));
+    compiler.hoist_functions(&program.stmts)?;
+    for stmt in &program.stmts {
+        if let Stmt::Expr(expr) = stmt {
+            compiler.compile_expr_into(expr, result_reg)?;
+        } else {
+            compiler.compile_stmt(stmt)?;
+        }
+    }
+    compiler.chunk.emit(Op::Return(result_reg));
     compiler.chunk.num_regs = compiler.max_regs.max(compiler.next_temp);
     let summary = CompileSummary {
         lazy_skipped: compiler.lazy_skipped,
@@ -408,85 +426,5 @@ impl<'a> Compiler<'a> {
         };
         self.chunk.emit(instr);
         Ok(())
-    }
-}
-
-fn collect_local_names(stmts: &[Stmt], out: &mut HashSet<String>) {
-    for stmt in stmts {
-        match stmt {
-            Stmt::VarDecl { name, .. } | Stmt::ClassDecl { name, .. } => {
-                out.insert(name.clone());
-            }
-            Stmt::FuncDecl(f) => {
-                if let Some(name) = &f.name {
-                    out.insert(name.clone());
-                }
-            }
-            Stmt::Block(inner) => collect_local_names(inner, out),
-            Stmt::If {
-                then_branch,
-                else_branch,
-                ..
-            } => {
-                collect_local_names(std::slice::from_ref(then_branch), out);
-                if let Some(eb) = else_branch {
-                    collect_local_names(std::slice::from_ref(eb), out);
-                }
-            }
-            Stmt::While { body, .. } | Stmt::DoWhile { body, .. } => {
-                collect_local_names(std::slice::from_ref(body), out);
-            }
-            Stmt::Switch { cases, .. } => {
-                for c in cases {
-                    collect_local_names(&c.body, out);
-                }
-            }
-            Stmt::ForIn {
-                var_name,
-                is_decl,
-                body,
-                ..
-            }
-            | Stmt::ForOf {
-                var_name,
-                is_decl,
-                body,
-                ..
-            } => {
-                if *is_decl {
-                    out.insert(var_name.clone());
-                }
-                collect_local_names(std::slice::from_ref(body), out);
-            }
-            Stmt::For { init, body, .. } => {
-                if let Some(Stmt::VarDecl { name, .. }) = init.as_deref() {
-                    out.insert(name.clone());
-                }
-                collect_local_names(std::slice::from_ref(body), out);
-            }
-            Stmt::Try {
-                body,
-                catch_param,
-                catch_body,
-                finally_body,
-            } => {
-                collect_local_names(body, out);
-                if let Some(p) = catch_param {
-                    out.insert(p.clone());
-                }
-                if let Some(cb) = catch_body {
-                    collect_local_names(cb, out);
-                }
-                if let Some(fb) = finally_body {
-                    collect_local_names(fb, out);
-                }
-            }
-            Stmt::Empty
-            | Stmt::Return(_)
-            | Stmt::Break
-            | Stmt::Continue
-            | Stmt::Throw(_)
-            | Stmt::Expr(_) => {}
-        }
     }
 }

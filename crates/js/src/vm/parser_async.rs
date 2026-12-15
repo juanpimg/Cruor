@@ -6,8 +6,9 @@
 //! the body of an async function, and `async function` is recognised by
 //! one-token lookahead with no line terminator in between.
 
-use super::ast::{FunctionAst, FunctionBody};
+use super::ast::{FunctionAst, FunctionBody, Stmt};
 use super::parser::Parser;
+use super::parser_destructure::ParsedParams;
 use super::token::{TokenKind, VmError};
 
 impl<'a> Parser<'a> {
@@ -53,8 +54,8 @@ impl<'a> Parser<'a> {
                 offset: self.cur.span.start,
             });
         };
-        let params = self.parse_param_list()?;
-        let body = self.parse_func_body_ctx(is_async)?;
+        let ParsedParams { params, prologue } = self.parse_param_list()?;
+        let body = self.parse_func_body_with_prologue(prologue, is_async)?;
         Ok(FunctionAst {
             name,
             params,
@@ -84,15 +85,26 @@ impl<'a> Parser<'a> {
         result
     }
 
-    /// Parses a non-async nested function/method/arrow body, clearing the
-    /// enclosing `await` context (ECMA-262 §14.6: `[+Await]` does not flow into
-    /// ordinary functions).
-    pub(super) fn parse_func_body_nested(&mut self) -> Result<FunctionBody, VmError> {
+    /// Parses a function body after its parameter prologue, forcing an eager
+    /// body when parameter destructuring synthesised prologue statements.
+    pub(super) fn parse_func_body_with_prologue(
+        &mut self,
+        prologue: Vec<Stmt>,
+        is_async: bool,
+    ) -> Result<FunctionBody, VmError> {
+        if prologue.is_empty() {
+            return self.parse_func_body_ctx(is_async);
+        }
         let saved_async = self.in_async;
-        self.in_async = false;
-        let result = self.parse_func_body();
+        let saved_lazy = self.lazy;
+        self.in_async = is_async;
+        self.lazy = false;
+        let mut stmts = self.parse_block_stmts()?;
         self.in_async = saved_async;
-        result
+        self.lazy = saved_lazy;
+        let mut body = prologue;
+        body.append(&mut stmts);
+        Ok(FunctionBody::Eager(body))
     }
 }
 

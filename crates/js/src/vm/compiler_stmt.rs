@@ -53,16 +53,18 @@ impl<'a> Compiler<'a> {
             Stmt::ForIn {
                 var_name,
                 is_decl,
+                is_lexical,
                 object,
                 body,
-            } => self.compile_for_in(var_name, *is_decl, object, body)?,
+            } => self.compile_for_in(var_name, *is_decl, *is_lexical, object, body)?,
             Stmt::ForOf {
                 var_name,
                 is_decl,
+                is_lexical,
                 iterable,
                 body,
                 is_await,
-            } => self.compile_for_of(var_name, *is_decl, iterable, body, *is_await)?,
+            } => self.compile_for_of(var_name, *is_decl, *is_lexical, iterable, body, *is_await)?,
             Stmt::Return(expr) => {
                 let reg = self.alloc_temp();
                 if let Some(e) = expr {
@@ -331,117 +333,6 @@ impl<'a> Compiler<'a> {
             .patch_jump(default_jmp, default_idx.map_or(end_pc, |i| case_pcs[i]));
         for bjmp in ctx.break_jumps {
             self.chunk.patch_jump(bjmp, end_pc);
-        }
-        Ok(())
-    }
-
-    fn compile_for_in(
-        &mut self,
-        var_name: &str,
-        is_decl: bool,
-        object: &Expr,
-        body: &Stmt,
-    ) -> Result<(), VmError> {
-        let obj_reg = self.alloc_temp();
-        self.compile_expr_into(object, obj_reg)?;
-        let list_reg = self.alloc_temp();
-        self.chunk.emit(Op::Keys {
-            dst: list_reg,
-            obj: obj_reg,
-        });
-        self.compile_indexed_loop(var_name, is_decl, list_reg, body)
-    }
-
-    fn compile_indexed_loop(
-        &mut self,
-        var_name: &str,
-        is_decl: bool,
-        list_reg: u16,
-        body: &Stmt,
-    ) -> Result<(), VmError> {
-        let idx_reg = self.alloc_temp();
-        let len_reg = self.alloc_temp();
-        let cond_reg = self.alloc_temp();
-        let one_reg = self.alloc_temp();
-        let val_reg = self.alloc_temp();
-        self.chunk.emit(Op::LoadInt {
-            dst: idx_reg,
-            val: 0,
-        });
-        self.chunk.emit(Op::LoadInt {
-            dst: one_reg,
-            val: 1,
-        });
-        let len_key = self.heap.intern("length");
-        let len_ic = self.chunk.alloc_ic();
-        self.chunk.emit(Op::GetProp {
-            dst: len_reg,
-            obj: list_reg,
-            key: len_key,
-            ic: len_ic,
-        });
-        let head_pc = self.chunk.code.len() as u32;
-        self.chunk.emit(Op::Lt {
-            dst: cond_reg,
-            lhs: idx_reg,
-            rhs: len_reg,
-        });
-        let jexit = self.chunk.emit(Op::JumpIfFalse {
-            cond: cond_reg,
-            target: 0,
-        });
-        self.chunk.emit(Op::GetIndex {
-            dst: val_reg,
-            obj: list_reg,
-            idx: idx_reg,
-        });
-        let per_iteration = is_decl
-            && (self.uses_env
-                || super::compiler_es6::stmts_have_nested_func(std::slice::from_ref(body)));
-        if is_decl {
-            if per_iteration {
-                self.chunk.emit(Op::PushEnv);
-                if self.uses_env {
-                    self.def_ident(var_name, val_reg);
-                } else {
-                    let name_id = self.heap.intern(var_name);
-                    self.chunk.emit(Op::DefLex {
-                        name: name_id,
-                        src: val_reg,
-                    });
-                }
-            } else {
-                self.def_ident(var_name, val_reg);
-            }
-        } else {
-            self.store_ident(var_name, val_reg);
-        }
-        self.loops.push(LoopCtx {
-            break_jumps: Vec::new(),
-            continue_jumps: Vec::new(),
-            is_switch: false,
-        });
-        self.compile_stmt(body)?;
-        let ctx = self.loops.pop().expect("pushed loop");
-        let step_pc = self.chunk.code.len() as u32;
-        for cjmp in ctx.continue_jumps {
-            self.chunk.patch_jump(cjmp, step_pc);
-        }
-        self.chunk.emit(Op::Add {
-            dst: idx_reg,
-            lhs: idx_reg,
-            rhs: one_reg,
-        });
-        self.chunk.emit(Op::Jump(head_pc));
-        let pop_pc = self.chunk.code.len() as u32;
-        if per_iteration {
-            self.chunk.emit(Op::PopEnv);
-        }
-        let end_pc = self.chunk.code.len() as u32;
-        let exit_pc = if per_iteration { pop_pc } else { end_pc };
-        self.chunk.patch_jump(jexit, exit_pc);
-        for bjmp in ctx.break_jumps {
-            self.chunk.patch_jump(bjmp, exit_pc);
         }
         Ok(())
     }
