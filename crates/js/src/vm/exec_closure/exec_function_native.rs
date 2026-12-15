@@ -11,10 +11,6 @@ use super::super::exec::{CallFrame, Vm};
 use super::super::heap::{FuncBody, JsFunction};
 use super::super::token::VmError;
 use super::super::value::{ChunkId, FuncId, StrId, Value};
-use super::exec_extra_native::{
-    GET_OWN_PROPERTY_DESCRIPTOR, GET_OWN_PROPERTY_NAMES, PROPERTY_IS_ENUMERABLE,
-    TYPED_ARRAY_BYTE_LENGTH,
-};
 
 /// Property on a marker closure's `props` object holding the bound native id.
 const BOUND_NATIVE_KEY: &str = "__megiBoundNative";
@@ -24,7 +20,7 @@ const BOUND_NATIVE_KEY: &str = "__megiBoundNative";
 const MARKER_CHUNK: ChunkId = ChunkId(u32::MAX);
 
 /// Upper bound for call/apply/bind indirection (`f.call.call(...)` chains).
-const MAX_FORWARD_DEPTH: u32 = 32;
+pub(super) const MAX_FORWARD_DEPTH: u32 = 32;
 
 impl Vm {
     /// Native id bound into a marker closure, if `func_id` is one.
@@ -130,98 +126,8 @@ impl Vm {
         )
     }
 
-    /// Resolves `target` down to a JS function frame or a native result.
-    ///
-    /// `call`/`apply`/`bind` on either receiver kind rewrite the pending call,
-    /// so `Function.prototype.call.bind(f)` ends up invoking `f` with the
-    /// receiver supplied by the eventual call site (ECMA-262 §19.2.3.3).
-    fn dispatch_call(
-        &mut self,
-        base: usize,
-        dst: u16,
-        mut target: Value,
-        mut this_val: Value,
-        mut args: Vec<Value>,
-    ) -> Result<(), VmError> {
-        for _ in 0..MAX_FORWARD_DEPTH {
-            match target {
-                Value::Func(func_id) => {
-                    let Some(native_id) = self.bound_native_target(func_id) else {
-                        return self.push_plain_func_frame(base, dst, func_id, this_val, &args);
-                    };
-                    let (bound_this, bound_args) = self
-                        .heap
-                        .function(func_id)
-                        .map_or((None, Vec::new()), |f| (f.bound_this, f.bound_args.clone()));
-                    if let Some(bound) = bound_this {
-                        this_val = bound;
-                    }
-                    let mut forwarded = bound_args;
-                    forwarded.extend_from_slice(&args);
-                    args = forwarded;
-                    target = Value::NativeFunc(native_id);
-                }
-                Value::NativeFunc(id) => match id {
-                    200 => {
-                        let next_this = args.first().copied().unwrap_or(Value::Undefined);
-                        let forwarded = args.get(1..).unwrap_or(&[]).to_vec();
-                        target = this_val;
-                        this_val = next_this;
-                        args = forwarded;
-                    }
-                    201 => {
-                        let next_this = args.first().copied().unwrap_or(Value::Undefined);
-                        let forwarded = match args.get(1).copied() {
-                            Some(Value::Obj(array)) => self
-                                .heap
-                                .array_elements(array)
-                                .map_or_else(Vec::new, <[Value]>::to_vec),
-                            _ => Vec::new(),
-                        };
-                        target = this_val;
-                        this_val = next_this;
-                        args = forwarded;
-                    }
-                    202 => {
-                        let this_arg = args.first().copied().unwrap_or(Value::Undefined);
-                        let partial = args.get(1..).unwrap_or(&[]);
-                        let bound = self.make_bound_function(this_val, this_arg, partial)?;
-                        self.regs[base + dst as usize] = bound;
-                        return Ok(());
-                    }
-                    PROPERTY_IS_ENUMERABLE => {
-                        let result = self.property_is_enumerable(this_val, &args);
-                        self.regs[base + dst as usize] = result;
-                        return Ok(());
-                    }
-                    id @ (GET_OWN_PROPERTY_DESCRIPTOR
-                    | GET_OWN_PROPERTY_NAMES
-                    | TYPED_ARRAY_BYTE_LENGTH) => {
-                        let begin = self.regs.len();
-                        self.regs.extend_from_slice(&args);
-                        self.exec_extra_native(id, base, dst, this_val, begin, args.len());
-                        self.regs.truncate(begin);
-                        return Ok(());
-                    }
-                    _ => {
-                        let begin = self.regs.len();
-                        self.regs.extend_from_slice(&args);
-                        let result = self.call_native(id, this_val, begin, args.len());
-                        self.regs.truncate(begin);
-                        self.regs[base + dst as usize] = result;
-                        return Ok(());
-                    }
-                },
-                _ => return Err(VmError::Type("call target is not a function".to_owned())),
-            }
-        }
-        Err(VmError::Type(
-            "call/apply/bind chain is too deep".to_owned(),
-        ))
-    }
-
     /// Pushes a frame for an ordinary (possibly bound) JS function.
-    fn push_plain_func_frame(
+    pub(super) fn push_plain_func_frame(
         &mut self,
         _base: usize,
         dst: u16,
@@ -282,7 +188,7 @@ impl Vm {
 
     /// Builds a bound function for `target` (§10.3.3), flattening an existing
     /// bound receiver/argument list as the spec requires.
-    fn make_bound_function(
+    pub(super) fn make_bound_function(
         &mut self,
         target: Value,
         this_arg: Value,

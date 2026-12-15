@@ -130,3 +130,72 @@ fn dom_runtime_events_closures_and_timers() {
         .expect("final text");
     assert_eq!(final_text, "click:1+timer+async");
 }
+
+#[test]
+fn dom_runtime_document_location_aliases_window_location() {
+    let doc = megi_html::parse_document("<html><body></body></html>", false);
+    let mut rt = DomRuntime::new(doc, "https://example.test/path?q=1#frag");
+    let out = rt
+        .eval("document.location.href.toString().split('#')[0] + '|' + (document.location === location)")
+        .expect("document.location");
+    assert_eq!(out, "https://example.test/path?q=1|true");
+}
+
+#[test]
+fn element_scroll_into_view_is_a_noop_function() {
+    let doc = megi_html::parse_document("<html><body><div id='target'></div></body></html>", false);
+    let mut rt = DomRuntime::new(doc, "https://example.test/");
+    let out = rt
+        .eval(
+            "let target = document.getElementById('target');\
+             target.scrollIntoView({ block: 'center' });\
+             typeof target.scrollIntoView",
+        )
+        .expect("scrollIntoView must be callable");
+    assert_eq!(out, "function");
+}
+
+#[test]
+fn throwing_connected_callback_does_not_poison_the_next_eval() {
+    let doc = megi_html::parse_document("<html><body><x-boom></x-boom></body></html>", false);
+    let mut rt = DomRuntime::new(doc, "https://example.test/");
+    rt.eval(
+        "customElements.define('x-boom', class extends HTMLElement {\
+             connectedCallback() { throw new Error('boom'); }\
+         });",
+    )
+    .expect("define must not throw for a throwing connectedCallback");
+    rt.run_microtasks();
+    assert_eq!(
+        rt.eval("1 + 1")
+            .expect("callback error must not poison the next eval"),
+        "2"
+    );
+}
+
+#[test]
+fn function_prototype_chain_supports_es5_inheritance() {
+    let doc = megi_html::parse_document("<html><body></body></html>", false);
+    let mut rt = DomRuntime::new(doc, "https://example.test/");
+    let out = rt
+        .eval(
+            r#"
+            function Base() { this.value = 41; }
+            Base.prototype.get = function () { return this.value + 1; };
+            function Derived() { Object.getPrototypeOf(Derived).call(this); }
+            Object.setPrototypeOf(Derived, Base);
+            Derived.prototype = Object.create(Base.prototype);
+            let obj = new Derived();
+            [
+                Object.getPrototypeOf(function () {}) === Function.prototype,
+                Object.getPrototypeOf(Derived) === Base,
+                Derived.__proto__ === Base,
+                obj.get(),
+                obj instanceof Derived,
+                obj instanceof Base,
+            ].join('|')
+            "#,
+        )
+        .expect("ES5 inheritance helper must work");
+    assert_eq!(out, "true|true|true|42|true|true");
+}

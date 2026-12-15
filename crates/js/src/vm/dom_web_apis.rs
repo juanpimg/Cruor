@@ -38,6 +38,12 @@ pub(super) fn install_web_apis(
 
     super::dom_cssom::install_cssom(heap, global_obj, node_proto);
     let doc_obj = install_document_global(heap, global_obj, url);
+    // HTML §7.1.1: `document.location` returns the same Location object as
+    // `window.location`; mdBook's table of contents reads it directly.
+    let location_key = heap.intern("location");
+    if let Some((loc, _)) = heap.get_prop(global_obj, location_key) {
+        heap.set_prop(doc_obj, location_key, loc);
+    }
     // HTML §7.3.3: `document.defaultView` is the realm's WindowProxy. Without
     // it, `ownerDocument.defaultView.getComputedStyle(...)` throws in scripts.
     let default_view = heap.intern("defaultView");

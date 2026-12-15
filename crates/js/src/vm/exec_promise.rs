@@ -274,6 +274,16 @@ impl Vm {
         } else {
             self.regs[args_begin]
         };
+        self.call_promise_reject_value(base, dst, value);
+    }
+
+    /// `Promise.reject` with arguments already collected (spread/forwarded).
+    pub(super) fn call_promise_reject_args(&mut self, base: usize, dst: u16, args: &[Value]) {
+        let value = args.first().copied().unwrap_or(Value::Undefined);
+        self.call_promise_reject_value(base, dst, value);
+    }
+
+    fn call_promise_reject_value(&mut self, base: usize, dst: u16, value: Value) {
         let promise = self.new_pending_promise();
         self.settle_promise(promise, value, true);
         self.regs[base + dst as usize] = Value::Obj(promise);

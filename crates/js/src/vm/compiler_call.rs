@@ -331,6 +331,39 @@ impl<'a> Compiler<'a> {
             self.chunk.emit(Op::LoadUndef(this_reg));
             self.compile_expr_into(callee, callee_reg)?;
         }
+        if args.iter().any(|arg| matches!(arg, Expr::Spread(_))) {
+            let args_reg = self.alloc_temp();
+            // ES2020 §13.3.9: argument evaluation is skipped after an aborted
+            // optional chain. The spread opcode itself checks the guard.
+            let skip = self.chain_guard.map(|guard| {
+                self.chunk.emit(Op::JumpIfTrue {
+                    cond: guard,
+                    target: 0,
+                })
+            });
+            self.compile_array_literal(args, args_reg)?;
+            let call_pc = if let Some(guard) = self.chain_guard {
+                self.chunk.emit(Op::CallSpread {
+                    dst,
+                    callee: callee_reg,
+                    this_reg,
+                    args: args_reg,
+                    guard: Some(guard),
+                })
+            } else {
+                self.chunk.emit(Op::CallSpread {
+                    dst,
+                    callee: callee_reg,
+                    this_reg,
+                    args: args_reg,
+                    guard: None,
+                })
+            };
+            if let Some(skip) = skip {
+                self.chunk.patch_jump(skip, call_pc);
+            }
+            return Ok(());
+        }
         let arg_count = args.len() as u16;
         let arg_start = self.alloc_consecutive(arg_count);
         // ES2020 §13.3.9: once an optional chain aborts, the rest of the

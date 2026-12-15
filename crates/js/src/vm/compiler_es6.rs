@@ -236,6 +236,7 @@ fn expr_has_nested_func(expr: &Expr) -> bool {
             expr_has_nested_func(object) || expr_has_nested_func(index)
         }
         Expr::Array(items) => items.iter().any(expr_has_nested_func),
+        Expr::Sequence(exprs) => exprs.iter().any(expr_has_nested_func),
         Expr::Object(entries) => entries.iter().any(|(_, v)| expr_has_nested_func(v)),
         Expr::Null
         | Expr::Undefined

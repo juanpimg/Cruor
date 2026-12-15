@@ -282,13 +282,21 @@ impl Vm {
         let has_own_fn = self.heap.intern("hasOwn");
         self.heap
             .set_prop(obj_ctor, has_own_fn, Value::NativeFunc(124));
+        for (name, id) in [("freeze", 1158_u16), ("isFrozen", 1159)] {
+            let k = self.heap.intern(name);
+            self.heap.set_prop(obj_ctor, k, Value::NativeFunc(id));
+        }
         let obj_key = self.heap.intern("Object");
         self.heap
             .set_prop(self.global_obj, obj_key, Value::Obj(obj_ctor));
         self.heap
             .set_prop(obj_ctor, ctor_key, Value::NativeFunc(241));
         let object_proto = self.heap.alloc_object(None);
-        for (name, id) in [("hasOwnProperty", 517_u16), ("propertyIsEnumerable", 524)] {
+        for (name, id) in [
+            ("hasOwnProperty", 517_u16),
+            ("propertyIsEnumerable", 524),
+            ("toString", 1160),
+        ] {
             let k = self.heap.intern(name);
             self.heap.set_prop(object_proto, k, Value::NativeFunc(id));
         }
@@ -509,6 +517,9 @@ impl Vm {
         args_begin: usize,
         argc: usize,
     ) -> Value {
+        if id == 1160 {
+            return super::exec_object_tag::object_to_string(self, this_val);
+        }
         let args = &self.regs[args_begin..args_begin + argc];
         if id == 515 || id == 516 {
             let value = self
@@ -678,6 +689,10 @@ impl Vm {
         }
         if id == 522 {
             return object_builtin(id, this_val, args, &mut self.heap);
+        }
+        if id == 1158 || id == 1159 {
+            let owned = args.to_vec();
+            return object_builtin(id, this_val, &owned, &mut self.heap);
         }
         if id == 517 {
             let Value::Obj(object) = this_val else {

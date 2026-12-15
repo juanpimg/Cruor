@@ -143,13 +143,13 @@ impl<'a> Parser<'a> {
             }
             TokenKind::Throw => {
                 self.advance()?;
-                let expr = self.parse_expr(0)?;
+                let expr = self.parse_comma_expr()?;
                 self.eat_semi()?;
                 Ok(Stmt::Throw(expr))
             }
             TokenKind::Try => self.parse_try(),
             _ => {
-                let expr = self.parse_expr(0)?;
+                let expr = self.parse_comma_expr()?;
                 self.eat_semi()?;
                 Ok(Stmt::Expr(expr))
             }
@@ -197,31 +197,6 @@ impl<'a> Parser<'a> {
         self.parse_function_inner(optional_name, false)
     }
 
-    pub(super) fn parse_param_list(&mut self) -> Result<Vec<String>, VmError> {
-        self.expect(TokenKind::LParen)?;
-        let mut params = Vec::new();
-        while self.cur.kind != TokenKind::RParen && self.cur.kind != TokenKind::Eof {
-            let tok = self.expect(TokenKind::Ident)?;
-            let name = self.slice(tok.span).to_owned();
-            if self.eat(TokenKind::Eq)? {
-                // ECMA-262 §14.1: default parameter initialiser. The value is
-                // parsed for syntax validation; the simple literal cases used
-                // here are materialised by the compiler prologue.
-                let raw_start = self.cur.span.start as usize;
-                self.parse_expr(1)?;
-                let raw = self.source[raw_start..self.cur.span.start as usize].trim();
-                params.push(format!("{name}\u{0}={raw}"));
-            } else {
-                params.push(name);
-            }
-            if !self.eat(TokenKind::Comma)? {
-                break;
-            }
-        }
-        self.expect(TokenKind::RParen)?;
-        Ok(params)
-    }
-
     pub(super) fn parse_func_body(&mut self) -> Result<FunctionBody, VmError> {
         if self.lazy {
             if self.cur.kind != TokenKind::LBrace {
@@ -243,7 +218,7 @@ impl<'a> Parser<'a> {
     fn parse_if(&mut self) -> Result<Stmt, VmError> {
         self.advance()?;
         self.expect(TokenKind::LParen)?;
-        let cond = self.parse_expr(0)?;
+        let cond = self.parse_comma_expr()?;
         self.expect(TokenKind::RParen)?;
         let then_branch = Box::new(self.parse_stmt()?);
         let else_branch = if self.eat(TokenKind::Else)? {
@@ -261,7 +236,7 @@ impl<'a> Parser<'a> {
     fn parse_while(&mut self) -> Result<Stmt, VmError> {
         self.advance()?;
         self.expect(TokenKind::LParen)?;
-        let cond = self.parse_expr(0)?;
+        let cond = self.parse_comma_expr()?;
         self.expect(TokenKind::RParen)?;
         let body = Box::new(self.parse_stmt()?);
         Ok(Stmt::While { cond, body })
@@ -272,7 +247,7 @@ impl<'a> Parser<'a> {
         let body = Box::new(self.parse_stmt()?);
         self.expect(TokenKind::While)?;
         self.expect(TokenKind::LParen)?;
-        let cond = self.parse_expr(0)?;
+        let cond = self.parse_comma_expr()?;
         self.expect(TokenKind::RParen)?;
         if self.cur.kind == TokenKind::Semi {
             self.advance()?;
@@ -283,13 +258,13 @@ impl<'a> Parser<'a> {
     fn parse_switch(&mut self) -> Result<Stmt, VmError> {
         self.advance()?;
         self.expect(TokenKind::LParen)?;
-        let disc = self.parse_expr(0)?;
+        let disc = self.parse_comma_expr()?;
         self.expect(TokenKind::RParen)?;
         self.expect(TokenKind::LBrace)?;
         let mut cases = Vec::new();
         while self.cur.kind != TokenKind::RBrace && self.cur.kind != TokenKind::Eof {
             let test = if self.eat(TokenKind::Case)? {
-                let expr = self.parse_expr(0)?;
+                let expr = self.parse_comma_expr()?;
                 self.expect(TokenKind::Colon)?;
                 Some(expr)
             } else {
@@ -336,7 +311,7 @@ impl<'a> Parser<'a> {
             self.expect(TokenKind::Semi)?;
             Some(Box::new(decl))
         } else {
-            let expr = self.parse_expr(0)?;
+            let expr = self.parse_comma_expr()?;
             if self.cur.kind == TokenKind::In {
                 return Err(VmError::Syntax {
                     message: "unparenthesised 'in' in for header".to_owned(),
@@ -349,7 +324,7 @@ impl<'a> Parser<'a> {
         let cond = if self.eat(TokenKind::Semi)? {
             None
         } else {
-            let expr = self.parse_expr(0)?;
+            let expr = self.parse_comma_expr()?;
             if self.cur.kind == TokenKind::In {
                 return Err(VmError::Syntax {
                     message: "unparenthesised 'in' in for header".to_owned(),
@@ -362,7 +337,7 @@ impl<'a> Parser<'a> {
         let update = if self.cur.kind == TokenKind::RParen {
             None
         } else {
-            let expr = self.parse_expr(0)?;
+            let expr = self.parse_comma_expr()?;
             if self.cur.kind == TokenKind::In {
                 return Err(VmError::Syntax {
                     message: "unparenthesised 'in' in for header".to_owned(),
@@ -393,7 +368,7 @@ impl<'a> Parser<'a> {
             self.eat(TokenKind::Semi)?;
             return Ok(Stmt::Return(None));
         }
-        let expr = self.parse_expr(0)?;
+        let expr = self.parse_comma_expr()?;
         self.eat_semi()?;
         Ok(Stmt::Return(Some(expr)))
     }
@@ -428,10 +403,8 @@ impl<'a> Parser<'a> {
 
     fn try_parse_for_in_of(&mut self, is_await: bool) -> Result<Option<Stmt>, VmError> {
         let saved = self.clone();
-        let is_decl = matches!(
-            self.cur.kind,
-            TokenKind::Var | TokenKind::Let | TokenKind::Const
-        );
+        let is_lexical = matches!(self.cur.kind, TokenKind::Let | TokenKind::Const);
+        let is_decl = is_lexical || self.cur.kind == TokenKind::Var;
         if is_decl {
             self.advance()?;
         }
@@ -442,12 +415,13 @@ impl<'a> Parser<'a> {
         let var_tok = self.advance()?;
         let var_name = self.slice(var_tok.span).to_owned();
         if self.eat(TokenKind::In)? {
-            let object = self.parse_expr(0)?;
+            let object = self.parse_comma_expr()?;
             self.expect(TokenKind::RParen)?;
             let body = Box::new(self.parse_stmt()?);
             return Ok(Some(Stmt::ForIn {
                 var_name,
                 is_decl,
+                is_lexical,
                 object,
                 body,
             }));
@@ -460,6 +434,7 @@ impl<'a> Parser<'a> {
             return Ok(Some(Stmt::ForOf {
                 var_name,
                 is_decl,
+                is_lexical,
                 iterable,
                 body,
                 is_await,

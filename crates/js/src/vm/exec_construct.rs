@@ -145,23 +145,30 @@ impl Vm {
     ) -> Result<(), VmError> {
         let args_begin = base + arg_start as usize;
         let argc = arg_count as usize;
-        let target = self
+        let caller_args = self
             .regs
-            .get(args_begin)
-            .copied()
-            .unwrap_or(Value::Undefined);
-        let args = match self.regs.get(args_begin + 1).copied() {
-            Some(Value::Obj(list)) if argc > 1 => self
+            .get(args_begin..args_begin + argc)
+            .map_or_else(Vec::new, <[Value]>::to_vec);
+        self.exec_reflect_construct_args(base, dst, &caller_args)
+    }
+
+    /// `Reflect.construct` with arguments already collected outside the
+    /// register window (spread calls and forwarded native calls).
+    pub(super) fn exec_reflect_construct_args(
+        &mut self,
+        base: usize,
+        dst: u16,
+        caller_args: &[Value],
+    ) -> Result<(), VmError> {
+        let target = caller_args.first().copied().unwrap_or(Value::Undefined);
+        let args = match caller_args.get(1).copied() {
+            Some(Value::Obj(list)) => self
                 .heap
                 .array_elements(list)
                 .map_or_else(Vec::new, <[Value]>::to_vec),
             _ => Vec::new(),
         };
-        let new_target = if argc > 2 {
-            self.regs[args_begin + 2]
-        } else {
-            target
-        };
+        let new_target = caller_args.get(2).copied().unwrap_or(target);
         let Value::Func(func_id) = target else {
             if let Some(marker) = self.marked_constructor(target) {
                 let result = self.construct_builtin(marker, &args);

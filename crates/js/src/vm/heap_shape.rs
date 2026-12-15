@@ -2,7 +2,8 @@
 
 use std::collections::HashMap;
 
-use super::value::{ShapeId, StrId};
+use super::heap::Heap;
+use super::value::{ObjId, ShapeId, StrId};
 
 /// Hidden class mapping property keys (`StrId`) to dense slot indices and transition edges.
 #[derive(Debug, Default)]
@@ -45,5 +46,52 @@ impl Shape {
             props: self.props.clone(),
             transitions: HashMap::new(),
         }
+    }
+}
+
+impl Heap {
+    /// Collects enumerable property keys across own + prototype chain (and array indices).
+    pub fn enum_keys(&mut self, id: ObjId) -> Vec<StrId> {
+        let mut keys = Vec::new();
+        let mut seen = std::collections::HashSet::new();
+        if let Some(elems) = self.array_elements(id) {
+            let len = elems.len();
+            for i in 0..len {
+                let s = i.to_string();
+                let sid = self.intern(&s);
+                if seen.insert(sid) {
+                    keys.push(sid);
+                }
+            }
+        }
+        let mut cur = Some(id);
+        while let Some(oid) = cur {
+            let Some(obj) = self.object(oid) else {
+                break;
+            };
+            let shape_id = obj.shape;
+            let next = obj.proto;
+            let mut own: Vec<(u32, StrId)> = self.shapes[shape_id.0 as usize]
+                .props
+                .iter()
+                .map(|&(k, slot)| (slot, k))
+                .collect();
+            own.sort_unstable_by_key(|(slot, _)| *slot);
+            for (_, k) in own {
+                if seen.insert(k) {
+                    keys.push(k);
+                }
+            }
+            cur = next;
+        }
+        // ECMA-262 7.3.19: integer indices first, ascending; rest keep order.
+        keys.sort_by_key(|&key| {
+            let text = self.get_str(key);
+            match text.parse::<u32>() {
+                Ok(v) if v < u32::MAX && text == v.to_string() => (0, v),
+                _ => (1, 0),
+            }
+        });
+        keys
     }
 }

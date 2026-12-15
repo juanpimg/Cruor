@@ -132,4 +132,26 @@ impl Vm {
             ))),
         }
     }
+    /// `f(...args)` / `o.m(...args)`: the argument array is expanded into the
+    /// call's argument vector (ECMA-262 §13.3.6.1). Bound functions and
+    /// native callables share the same forwarding path as ordinary calls.
+    pub(super) fn exec_call_spread(
+        &mut self,
+        base: usize,
+        dst: u16,
+        callee_reg: u16,
+        this_reg: u16,
+        args_reg: u16,
+    ) -> Result<(), VmError> {
+        let callee = self.regs[base + callee_reg as usize];
+        let this_val = self.regs[base + this_reg as usize];
+        let args = match self.regs[base + args_reg as usize] {
+            Value::Obj(id) => self
+                .heap
+                .array_elements(id)
+                .map_or_else(Vec::new, <[Value]>::to_vec),
+            _ => Vec::new(),
+        };
+        self.dispatch_call(base, dst, callee, this_val, args)
+    }
 }

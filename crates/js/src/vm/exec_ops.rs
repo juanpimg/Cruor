@@ -256,7 +256,9 @@ impl Vm {
                 let Value::Func(func) = self.regs[base + src as usize] else {
                     return Err(super::VmError::Type("invalid accessor".to_owned()));
                 };
-                if let Value::Obj(id) = self.regs[base + obj as usize] {
+                if let Value::Obj(id) = self.regs[base + obj as usize]
+                    && !self.heap.is_frozen(id)
+                {
                     let accessor_id = match self.heap.get_prop(id, key) {
                         Some((Value::Accessor(accessor_id), _)) => accessor_id,
                         _ => self.heap.alloc_accessor(super::value::Accessor {
@@ -288,6 +290,16 @@ impl Vm {
             Op::LoadFrameArguments { dst } => {
                 self.regs[base + dst as usize] =
                     frame.arguments.map_or(Value::Undefined, Value::Obj);
+            }
+            Op::LoadRestArguments { dst, start } => {
+                let values = frame
+                    .arguments
+                    .and_then(|arguments| self.heap.array_elements(arguments))
+                    .map_or_else(Vec::new, |elements| {
+                        elements.get(start as usize..).unwrap_or(&[]).to_vec()
+                    });
+                let array = self.heap.alloc_array(values);
+                self.regs[base + dst as usize] = Value::Obj(array);
             }
             Op::GetProp { dst, obj, key, ic } => self.exec_get_prop(frame, dst, obj, key, ic),
             Op::SetProp { obj, key, val, ic } => self.exec_set_prop(frame, obj, key, val, ic),

@@ -203,7 +203,9 @@ impl Vm {
                     Value::NativeFunc(116)
                 } else if self.heap.str_eq_ascii(key, "padEnd") {
                     Value::NativeFunc(115)
-                } else if self.heap.str_eq_ascii(key, "valueOf") {
+                } else if self.heap.str_eq_ascii(key, "valueOf")
+                    || self.heap.str_eq_ascii(key, "toString")
+                {
                     Value::NativeFunc(643)
                 } else {
                     Value::Undefined
@@ -258,7 +260,7 @@ impl Vm {
         if let Value::Obj(obj_id) = self.regs[base + obj as usize] {
             // WebIDL read-only attributes: JS assignment is silently ignored
             // (Rust-side internal updates use `heap.set_prop` directly).
-            if self.heap.is_immutable(obj_id, key) {
+            if self.heap.is_frozen(obj_id) || self.heap.is_immutable(obj_id, key) {
                 return;
             }
             let ic = self.heap.chunk(frame.chunk).expect("chunk").ic_slots[ic_idx as usize];

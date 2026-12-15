@@ -90,12 +90,14 @@ pub enum Stmt {
     ForIn {
         var_name: String,
         is_decl: bool,
+        is_lexical: bool,
         object: Expr,
         body: Box<Stmt>,
     },
     ForOf {
         var_name: String,
         is_decl: bool,
+        is_lexical: bool,
         iterable: Expr,
         body: Box<Stmt>,
         is_await: bool,
@@ -281,6 +283,8 @@ pub enum Expr {
     },
     /// `await expr` inside an async function (ES2017 §12.9).
     Await(Box<Expr>),
+    /// Comma expression (`a, b`), evaluating operands left-to-right (§12.16).
+    Sequence(Vec<Expr>),
     Object(Vec<(String, Expr)>),
     Func(FunctionAst),
 }

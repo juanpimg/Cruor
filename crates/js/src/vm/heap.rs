@@ -72,6 +72,10 @@ pub struct Heap {
     pub(super) non_enumerable: HashSet<(ObjId, StrId)>,
     /// Non-writable/non-configurable own props (WebIDL read-only attrs).
     pub(super) immutable_props: HashSet<(ObjId, StrId)>,
+    /// Objects marked non-extensible and fully immutable by `Object.freeze`.
+    pub(super) frozen_objects: HashSet<ObjId>,
+    /// Default `[[Prototype]]` returned for function values.
+    pub(super) function_proto: Option<ObjId>,
     /// Interface constructors with sealed `prototype` descriptors.
     pub(super) sealed_prototypes: HashSet<FuncId>,
     /// Typed-array views (view, buffer, offset, length) for write sync.
@@ -450,50 +454,5 @@ impl Heap {
             self.set_prop(id, k, v);
         }
         true
-    }
-
-    /// Collects enumerable property keys across own + prototype chain (and array indices).
-    pub fn enum_keys(&mut self, id: ObjId) -> Vec<StrId> {
-        let mut keys = Vec::new();
-        let mut seen = std::collections::HashSet::new();
-        if let Some(elems) = self.array_elements(id) {
-            let len = elems.len();
-            for i in 0..len {
-                let s = i.to_string();
-                let sid = self.intern(&s);
-                if seen.insert(sid) {
-                    keys.push(sid);
-                }
-            }
-        }
-        let mut cur = Some(id);
-        while let Some(oid) = cur {
-            let Some(obj) = self.object(oid) else {
-                break;
-            };
-            let shape_id = obj.shape;
-            let next = obj.proto;
-            let mut own: Vec<(u32, StrId)> = self.shapes[shape_id.0 as usize]
-                .props
-                .iter()
-                .map(|&(k, slot)| (slot, k))
-                .collect();
-            own.sort_unstable_by_key(|(slot, _)| *slot);
-            for (_, k) in own {
-                if seen.insert(k) {
-                    keys.push(k);
-                }
-            }
-            cur = next;
-        }
-        // ECMA-262 7.3.19: integer indices first, ascending; rest keep order.
-        keys.sort_by_key(|&key| {
-            let text = self.get_str(key);
-            match text.parse::<u32>() {
-                Ok(v) if v < u32::MAX && text == v.to_string() => (0, v),
-                _ => (1, 0),
-            }
-        });
-        keys
     }
 }
