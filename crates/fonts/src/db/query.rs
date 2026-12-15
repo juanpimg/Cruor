@@ -362,20 +362,7 @@ impl FontDatabase {
                 })
                 .collect();
         candidates.sort_by_key(|(score, _)| *score);
-        for (_, id) in candidates {
-            let Ok(font) = self.build_font_with_ranges(id, self.unicode_ranges_for_face(id)) else {
-                continue;
-            };
-            // A face registered with an explicit `unicode-range` must not serve
-            // codepoints outside it, even as a last-resort fallback (CSS Fonts 4 §4.5).
-            if !font.covers_codepoint(ch) {
-                continue;
-            }
-            if let Some(glyph_id) = font.glyph_id(ch) {
-                return Some((font, glyph_id));
-            }
-        }
-        None
+        self.find_covering_candidate(ch, &candidates)
     }
 
     /// Returns the cached fallback chain for a family list, when one exists.

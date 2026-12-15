@@ -178,13 +178,17 @@ impl CellCache {
                 .position(|seen| seen.as_slice() == key.as_slice())
         {
             bucket.swap_remove(position);
-            return Probe::Miss(PendingKey {
+            let pending = PendingKey {
                 hash,
-                key,
-                element_ids: ids,
-            });
+                key: key.clone(),
+                element_ids: ids.clone(),
+            };
+            self.key_scratch = key;
+            self.ids_scratch = ids;
+            return Probe::Miss(pending);
         }
-        self.seen.entry(hash).or_default().push(key);
+        self.seen.entry(hash).or_default().push(key.clone());
+        self.key_scratch = key;
         self.ids_scratch = ids;
         Probe::Skip
     }

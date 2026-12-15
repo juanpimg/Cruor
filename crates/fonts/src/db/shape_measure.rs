@@ -144,7 +144,7 @@ impl FontDatabase {
             let mut fallback_chars: Vec<char> = Vec::new();
             let mut still_pending: Vec<(char, usize)> = Vec::new();
             {
-                let cache = self
+                let mut cache = self
                     .glyph_cache
                     .lock()
                     .unwrap_or_else(|poisoned| poisoned.into_inner());
@@ -154,14 +154,19 @@ impl FontDatabase {
                         if !font.covers_codepoint(ch) {
                             continue;
                         }
-                        match cache.get(&font.glyph_cache_key(ch)) {
+                        let key = font.glyph_cache_key(ch);
+                        match cache.get(&key).copied() {
                             Some(Some((_, advance))) => {
-                                resolved.insert(ch, (*advance, font.units_per_em));
+                                resolved.insert(ch, (advance, font.units_per_em));
                                 state = 2;
                                 break;
                             }
                             Some(None) => continue,
                             None => {
+                                if !ch.is_ascii() && self.font_cmap_glyph(font, ch).is_none() {
+                                    cache.insert(key, None);
+                                    continue;
+                                }
                                 to_parse.push((fi, ch));
                                 still_pending.push((ch, fi + 1));
                                 state = 1;

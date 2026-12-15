@@ -217,22 +217,38 @@ pub(crate) fn apply_relative_offset(
 }
 /// Translates a box and its whole subtree by `(dx, dy)` in absolute coordinates.
 pub(crate) fn translate_box(layout_box: &mut LayoutBox, dx: f32, dy: f32) {
-    layout_box.dimensions.content.x += dx;
-    layout_box.dimensions.content.y += dy;
-    if layout_box.children.is_empty() {
-        return;
-    }
-    let mut stack: Vec<&mut LayoutBox> = Vec::with_capacity(layout_box.children.len());
-    for child in layout_box.children.iter_mut().rev() {
-        stack.push(child);
-    }
-    while let Some(current) = stack.pop() {
-        current.dimensions.content.x += dx;
-        current.dimensions.content.y += dy;
-        for child in current.children.iter_mut().rev() {
-            stack.push(child);
+    // Shallow trees (the overwhelming majority) use recursion with no heap
+    // allocation; subtrees below the cutoff switch to the iterative walker so
+    // deep documents cannot overflow the stack.
+    const RECURSIVE_DEPTH: usize = 16;
+    fn walk(node: &mut LayoutBox, dx: f32, dy: f32, depth: usize) {
+        node.dimensions.content.x += dx;
+        node.dimensions.content.y += dy;
+        if node.children.is_empty() {
+            return;
+        }
+        if depth >= RECURSIVE_DEPTH {
+            translate_descendants_iterative(node, dx, dy);
+            return;
+        }
+        for child in &mut node.children {
+            walk(child, dx, dy, depth + 1);
         }
     }
+    fn translate_descendants_iterative(node: &mut LayoutBox, dx: f32, dy: f32) {
+        let mut stack: Vec<&mut LayoutBox> = Vec::with_capacity(node.children.len());
+        for child in node.children.iter_mut().rev() {
+            stack.push(child);
+        }
+        while let Some(current) = stack.pop() {
+            current.dimensions.content.x += dx;
+            current.dimensions.content.y += dy;
+            for child in current.children.iter_mut().rev() {
+                stack.push(child);
+            }
+        }
+    }
+    walk(layout_box, dx, dy, 0);
 }
 /// Resolves a positioning offset (`top|right|bottom|left`) into pixels.
 ///

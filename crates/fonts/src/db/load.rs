@@ -2,10 +2,8 @@
 
 use super::*;
 
-/// Re-assert the deterministic coarse generic names. fontdb's `load_system_fonts()`
-/// reads fontconfig aliases and overwrites them with host-specific faces (e.g.
-/// "Nimbus Sans Narrow"); CSS Fonts 4 §5.2 requires a browser's own documented
-/// fallback instead. Call on construction and after every host font scan.
+/// Re-assert the deterministic coarse generic names after `load_system_fonts()`
+/// so host fontconfig aliases cannot replace the browser's documented fallbacks.
 pub(super) fn pin_generic_families(db: &mut Database) {
     db.set_sans_serif_family(GENERIC_SANS_FAMILY);
     db.set_serif_family(GENERIC_SERIF_FAMILY);
@@ -148,6 +146,7 @@ impl FontDatabase {
             last_chain: Mutex::new(None),
             glyph_cache: Mutex::new(GlyphMetricCache::default()),
             fallback_glyph_cache: Mutex::new(FallbackMetricCache::default()),
+            face_coverage: Mutex::new(FaceCmapCache::default()),
             order: Vec::new(),
             aliases: HashMap::new(),
             loaded_hashes: HashMap::new(),

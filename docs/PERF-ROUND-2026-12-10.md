@@ -2049,6 +2049,32 @@ IANA y tokio mantienen md5 y píxeles idénticos en ambas pasadas. `megi-layout 
 - Tests: `megi-css --lib` **258/258**, `megi-layout --lib` **28/28**,
   `megi-render --lib` **196/196**.
 
+### Ronda 66: caché de celdas sin reallocaciones, `translate_box` sin heap y `cmap` crudo de fuentes
+
+- `CellCache::probe_layout` conserva `key_scratch`/`ids_scratch` también en
+  `Skip` y `Miss` (clona solo al guardar la clave única), evitando reallocaciones
+  por fila al alternar celdas únicas y repetidas.
+- `translate_box` recorre recursivamente hasta 16 niveles sin asignar `Vec`;
+  solo las subtrees más profundas usan el walker iterativo (sin riesgo de pila).
+- `FontDatabase` localiza la tabla `cmap` una vez por cara (clave
+  `(data_ptr, face_index)` con el `Arc` retenido) y consulta directamente los
+  subtables Unicode en el mismo orden que `Face::glyph_index`. El escaneo de
+  fallback y la cadena evitan parsear caras candidatas ausentes; solo se
+  construye la cara ganadora. Se conserva la comprobación exacta de
+  `unicode-range` y del glifo.
+- **Evidencia A/B pareada contra `render-treeopt`**:
+  - Pasada 1: corpus 100 **0/100 md5 distintos**; `layout` 7,5 → **7,1 ms**
+    (pareado −0,10 mediana / −0,52 medio); total −0,35 mediana / −0,52 medio.
+    IANA **md5 y píxeles idénticos**: `layout` 216,8 → **203,2 ms**
+    (pareado **−13,88 ms**); total 731,2 → **715,6 ms** (pareado −19,83
+    mediana / −9,74 medio). tokio **md5 y píxeles idénticos**: `layout`
+    3,1 → 3,1 ms (+0,03).
+  - Pasada 2 (carga concurrente alta, absolutos inflados): corpus 0/100 md5;
+    pareado `layout` IANA **−25,51 ms**, corpus −0,02 mediana; total corpus
+    −0,23; IANA/tokio md5 y píxeles idénticos.
+- Tests: `megi-fonts --lib` **33/33**, `font_engine` **34/34**,
+  `megi-layout --lib` **28/28**, `megi-render --lib` **196/196**.
+
 ## Límites
 
 - Las cifras live dependen de red/CDN; las de snapshots son deterministas.

@@ -1,9 +1,7 @@
 //! Font discovery/selection database with CSS family fallback.
 //!
-//! [`FontDatabase`] wraps [`fontdb::Database`] (system fonts + byte/file-loaded
-//! fonts) and resolves CSS `font-family` lists with `font-weight`/`font-style`.
-//! It also implements the documented last-resort and per-glyph fallback rules
-//! used by the rest of Megi.
+//! [`FontDatabase`] wraps [`fontdb::Database`] and resolves CSS `font-family`
+//! lists with weight/style, including the documented last-resort and glyph fallback.
 
 use std::collections::{BTreeSet, HashMap};
 use std::path::Path;
@@ -247,7 +245,7 @@ type FallbackChainKey = (Vec<String>, u16, u8);
 type FallbackChainMap = HashMap<FallbackChainKey, Arc<Vec<Font>>>;
 
 pub(crate) use last_chain::LastFallbackChain;
-pub(crate) use shape_metrics::{FallbackMetricCache, GlyphMetricCache};
+pub(crate) use shape_metrics::{FaceCmapCache, FallbackMetricCache, GlyphMetricCache};
 
 pub struct FontDatabase {
     db: Database,
@@ -256,8 +254,9 @@ pub struct FontDatabase {
     last_chain: Mutex<Option<LastFallbackChain>>, // one-entry fallback fast path
     /// Per-face glyph advances (faces are immutable for this database's lifetime).
     glyph_cache: Mutex<GlyphMetricCache>,
-    /// Resolved database-wide fallback metrics per chain + char (see `shape_metrics`).
+    /// Resolved database-wide fallback metrics per chain + char, plus face coverage.
     fallback_glyph_cache: Mutex<FallbackMetricCache>,
+    face_coverage: Mutex<FaceCmapCache>,
     order: Vec<fontdb::ID>,
     /// CSS `@font-face` family aliases (lowercased) → faces registered under that name,
     /// regardless of the families in the font's own `name` table. Each entry keeps the
