@@ -245,6 +245,11 @@ impl Vm {
             Op::NewObject(dst) => {
                 self.ensure_heap_budget()?;
                 let id = self.heap.alloc_object(None);
+                let proto_key = self.heap.intern("__MegiObjectProto");
+                if let Some((Value::Obj(proto), _)) = self.heap.get_prop(self.global_obj, proto_key)
+                {
+                    self.heap.set_proto(id, proto);
+                }
                 self.regs[base + dst as usize] = Value::Obj(id);
             }
             Op::SetAccessor {
@@ -374,6 +379,7 @@ impl Vm {
                 self.try_stack.pop();
             }
             Op::PushEnv => self.exec_push_env(frame)?,
+            Op::PushBlockEnv => self.exec_push_block_env(frame)?,
             Op::PopEnv => self.exec_pop_env(),
             Op::DefLex { name, src } => self.exec_def_lex(frame, name, src),
             Op::MakeClosure { dst, func } => self.exec_make_closure(frame, dst, func),

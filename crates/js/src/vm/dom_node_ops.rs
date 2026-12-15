@@ -101,7 +101,7 @@ pub(super) fn call_dom(
             doc.head()
                 .map_or(Value::Null, |nid| wrap_node_in(&doc, nid, node_proto, heap))
         }
-        302 => {
+        302 | 1219 => {
             let doc = lock();
             doc.document_element()
                 .map_or(Value::Null, |nid| wrap_node_in(&doc, nid, node_proto, heap))
@@ -134,6 +134,16 @@ pub(super) fn call_dom(
             found.map_or(Value::Null, |nid| wrap_node_in(&doc, nid, node_proto, heap))
         }
         306..=309 => query_dom(id, args, node_proto, doc_mutex, heap),
+        1220 => {
+            let needle = args.first().map_or_else(String::new, |v| v.format(heap));
+            let doc = lock();
+            let wrapped = doc
+                .get_elements_by_name(&needle)
+                .into_iter()
+                .map(|nid| wrap_node_in(&doc, nid, node_proto, heap))
+                .collect();
+            Value::Obj(heap.alloc_array(wrapped))
+        }
         310 | 311 => {
             let cap = host_state
                 .lock()
@@ -209,24 +219,8 @@ fn call_node(
     host_state: &Arc<Mutex<NativeHostState>>,
     heap: &mut Heap,
 ) -> Value {
-    // The `document` object carries no `__node` anchor (setting one would
-    // change listener-target resolution), so Node.prototype accessors on
-    // it fall back to the document root here.
-    let nid = match node_from(this_val, heap) {
-        Some(nid) => nid,
-        None => {
-            let is_document = matches!(this_val, Value::Obj(obj) if {
-                let st = host_state.lock().unwrap_or_else(PoisonError::into_inner);
-                obj == st.doc_obj
-            });
-            if !is_document {
-                return Value::Undefined;
-            }
-            doc_mutex
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .root()
-        }
+    let Some(nid) = node_from(this_val, heap) else {
+        return Value::Undefined;
     };
     let lock = || doc_mutex.lock().unwrap_or_else(PoisonError::into_inner);
     match id {
@@ -285,11 +279,14 @@ fn call_node(
             Value::Undefined
         }
         316 => Value::Str(heap.intern_units(&megi_html::serialize_outer_html_units(&lock(), nid))),
-        317 | 319 | 334 | 336 => {
+        317 | 319 | 334 | 336 | 1202 | 1204 | 1211 => {
             let attr = match id {
                 317 => "id",
                 319 => "class",
                 334 => "src",
+                1202 => "name",
+                1204 => "content",
+                1211 => "href",
                 _ => "type",
             };
             let s = lock()
@@ -299,11 +296,14 @@ fn call_node(
                 .unwrap_or_default();
             Value::Str(heap.intern(&s))
         }
-        318 | 320 | 335 | 337 => {
+        318 | 320 | 335 | 337 | 1203 | 1205 | 1212 => {
             let attr = match id {
                 318 => "id",
                 320 => "class",
                 335 => "src",
+                1203 => "name",
+                1205 => "content",
+                1212 => "href",
                 _ => "type",
             };
             let val = args.first().map_or_else(String::new, |v| v.format(heap));

@@ -37,6 +37,15 @@ impl Vm {
         Ok(())
     }
 
+    pub(super) fn exec_push_block_env(&mut self, frame: CallFrame) -> Result<(), VmError> {
+        self.ensure_heap_budget()?;
+        let env = self.heap.alloc_object(frame.env);
+        if let Some(top) = self.frames.last_mut() {
+            top.env = Some(env);
+        }
+        Ok(())
+    }
+
     pub(super) fn exec_pop_env(&mut self) {
         if let Some(top) = self.frames.last_mut()
             && let Some(env) = top.env

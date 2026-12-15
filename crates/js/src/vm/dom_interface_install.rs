@@ -42,3 +42,25 @@ pub(super) fn install_interface(
     // WebIDL interface constructors: `prototype` is non-writable/non-configurable.
     heap.mark_sealed_prototype(func_id);
 }
+
+/// Installs the DOM `EventTarget` interface and makes it the base prototype
+/// of every Node wrapper (DOM §2.1, §2.9).
+pub(super) fn install_event_target(heap: &mut Heap, global_obj: ObjId, node_proto: ObjId) {
+    let proto = heap.alloc_object(None);
+    for (name, id) in [
+        ("addEventListener", 332_u16),
+        ("removeEventListener", 334),
+        ("dispatchEvent", 333),
+    ] {
+        let key = heap.intern(name);
+        heap.set_prop(proto, key, Value::NativeFunc(id));
+    }
+    install_interface(
+        heap,
+        global_obj,
+        "EventTarget",
+        proto,
+        Some((super::dom_interface_api::ID_EVENT_TARGET_CTOR, None)),
+    );
+    heap.set_proto(node_proto, proto);
+}

@@ -3,6 +3,7 @@
 use super::ast::{Expr, Stmt, SwitchCase};
 use super::bytecode::Op;
 use super::compiler::{Compiler, LoopCtx};
+use super::compiler_scope::{collect_direct_lexical_names, stmt_declares_lexically};
 use super::fused::{WithDstLhs, fused_jump_if_false, integer_literal};
 use super::token::VmError;
 
@@ -22,23 +23,29 @@ impl<'a> Compiler<'a> {
                 init,
                 is_lexical,
             } => {
-                let tmp = self.alloc_temp();
-                if let Some(expr) = init {
-                    self.compile_expr_into(expr, tmp)?;
+                if init.is_none() && !*is_lexical && !self.top_level {
+                    // Function-scoped `var` bindings are already instantiated
+                    // (env DefLex at function entry or a preallocated register);
+                    // a redeclaration without initializer must not reset them.
                 } else {
-                    self.chunk.emit(Op::LoadUndef(tmp));
-                }
-                if *is_lexical
-                    && !self.uses_env
-                    && (self.loop_lexical_env || self.block_lexical_env)
-                {
-                    let sid = self.heap.intern(name);
-                    self.chunk.emit(Op::DefLex {
-                        name: sid,
-                        src: tmp,
-                    });
-                } else {
-                    self.def_ident(name, tmp);
+                    let tmp = self.alloc_temp();
+                    if let Some(expr) = init {
+                        self.compile_expr_into(expr, tmp)?;
+                    } else {
+                        self.chunk.emit(Op::LoadUndef(tmp));
+                    }
+                    if *is_lexical
+                        && !self.uses_env
+                        && (self.loop_lexical_env || self.block_lexical_env)
+                    {
+                        let sid = self.heap.intern(name);
+                        self.chunk.emit(Op::DefLex {
+                            name: sid,
+                            src: tmp,
+                        });
+                    } else {
+                        self.def_ident(name, tmp);
+                    }
                 }
             }
             Stmt::DeclList(stmts) => {
@@ -55,7 +62,7 @@ impl<'a> Compiler<'a> {
                 let needs_env =
                     (self.uses_env || self.top_level) && stmts.iter().any(stmt_declares_lexically);
                 if needs_env {
-                    self.chunk.emit(Op::PushEnv);
+                    self.chunk.emit(Op::PushBlockEnv);
                     let previous = self.block_lexical_env;
                     self.block_lexical_env = true;
                     let result = (|| {
@@ -67,6 +74,42 @@ impl<'a> Compiler<'a> {
                     self.block_lexical_env = previous;
                     self.chunk.emit(Op::PopEnv);
                     result?;
+                } else if !self.uses_env && !self.top_level {
+                    // Register-mode functions still need block-scoped
+                    // lexical bindings to shadow parameters and outer locals
+                    // without clobbering their register slots (ECMA-262
+                    // §14.2.2 CreateBlockEnvironment).
+                    let mut names = Vec::new();
+                    for stmt in stmts {
+                        collect_direct_lexical_names(stmt, &mut names);
+                    }
+                    if names.is_empty() {
+                        for s in stmts {
+                            self.compile_stmt(s)?;
+                        }
+                    } else {
+                        let mut saved = Vec::with_capacity(names.len());
+                        for name in names {
+                            let sid = self.heap.intern(&name);
+                            let reg = self.alloc_temp();
+                            let previous = self.locals.insert(sid, reg);
+                            saved.push((sid, previous));
+                        }
+                        let result = (|| {
+                            for s in stmts {
+                                self.compile_stmt(s)?;
+                            }
+                            Ok(())
+                        })();
+                        for (sid, previous) in saved {
+                            if let Some(reg) = previous {
+                                self.locals.insert(sid, reg);
+                            } else {
+                                self.locals.remove(&sid);
+                            }
+                        }
+                        result?;
+                    }
                 } else {
                     for s in stmts {
                         self.compile_stmt(s)?;
@@ -248,7 +291,7 @@ impl<'a> Compiler<'a> {
 
     /// Emits a loop condition ending in an integer literal as a single
     /// compare-and-jump op, returning its patchable PC when possible.
-    fn compile_loop_condition(&mut self, cond: &Expr) -> Result<Option<u32>, VmError> {
+    pub(super) fn compile_loop_condition(&mut self, cond: &Expr) -> Result<Option<u32>, VmError> {
         if let Expr::Binary { op, lhs, rhs } = cond
             && let Some(val) = integer_literal(rhs)
             && let Some(op) = fused_jump_if_false(*op, val)
@@ -291,61 +334,6 @@ impl<'a> Compiler<'a> {
         self.chunk.emit(Op::Jump(head_pc));
         let end_pc = self.chunk.code.len() as u32;
         self.chunk.patch_jump(jexit, end_pc);
-        for bjmp in ctx.break_jumps {
-            self.chunk.patch_jump(bjmp, end_pc);
-        }
-        Ok(())
-    }
-
-    fn compile_for(
-        &mut self,
-        init: Option<&Stmt>,
-        cond: Option<&Expr>,
-        update: Option<&Expr>,
-        body: &Stmt,
-    ) -> Result<(), VmError> {
-        if let Some(init_stmt) = init {
-            self.compile_stmt(init_stmt)?;
-        }
-        let head_pc = self.chunk.code.len() as u32;
-        let mut jexit = None;
-        if let Some(c) = cond {
-            jexit = Some(if let Some(pc) = self.compile_loop_condition(c)? {
-                pc
-            } else {
-                let cond_reg = self.alloc_temp();
-                self.compile_expr_into(c, cond_reg)?;
-                let pc = self.chunk.emit(Op::JumpIfFalse {
-                    cond: cond_reg,
-                    target: 0,
-                });
-                self.next_temp = cond_reg;
-                pc
-            });
-        }
-        self.loops.push(LoopCtx {
-            break_jumps: Vec::new(),
-            continue_jumps: Vec::new(),
-            is_switch: false,
-            label: self.pending_loop_label.take(),
-            is_labeled_block: false,
-        });
-        self.compile_stmt(body)?;
-        let ctx = self.loops.pop().expect("pushed loop");
-        let cont_pc = self.chunk.code.len() as u32;
-        for cjmp in ctx.continue_jumps {
-            self.chunk.patch_jump(cjmp, cont_pc);
-        }
-        if let Some(upd) = update {
-            let tmp = self.alloc_temp();
-            self.compile_expr_into(upd, tmp)?;
-            self.next_temp = tmp;
-        }
-        self.chunk.emit(Op::Jump(head_pc));
-        let end_pc = self.chunk.code.len() as u32;
-        if let Some(je) = jexit {
-            self.chunk.patch_jump(je, end_pc);
-        }
         for bjmp in ctx.break_jumps {
             self.chunk.patch_jump(bjmp, end_pc);
         }
@@ -476,17 +464,6 @@ impl<'a> Compiler<'a> {
             }
         }
         Ok(())
-    }
-}
-
-fn stmt_declares_lexically(stmt: &Stmt) -> bool {
-    match stmt {
-        Stmt::VarDecl {
-            is_lexical: true, ..
-        }
-        | Stmt::ClassDecl { .. } => true,
-        Stmt::DeclList(inner) => inner.iter().any(stmt_declares_lexically),
-        _ => false,
     }
 }
 

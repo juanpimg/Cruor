@@ -1,5 +1,4 @@
 use super::*;
-use super::*;
 
 #[test]
 fn caches_stay_bounded_across_many_families_and_sizes() {

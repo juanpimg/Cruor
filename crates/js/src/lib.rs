@@ -195,8 +195,8 @@
 //! `MouseEvent`/`PointerEvent` with `relatedTarget`/`pointerId`, `atob`/`btoa`,
 //! `structuredClone` subset (plain objects/arrays/Date/Map/Set; no cycles/transferables).
 //!
-//! Remaining gaps (documented): `crypto.getRandomValues` (deliberately no real randomness),
-//! `innerText` block layout, `Range`, `URLSearchParams` relative-state sync and live `NodeList`.
+//! Remaining gaps (documented): `innerText` block layout, `Range`, `URLSearchParams`
+//! relative-state sync and live `NodeList`.
 //! `fetch`, `XMLHttpRequest` (with `upload`, `getAllResponseHeaders`, sync-mode rejection),
 //! `WebSocket`, and `getBoundingClientRect`/`offsetWidth`/`offsetHeight` (via the injected
 //! layout provider) are implemented; their limitations are documented in their modules.

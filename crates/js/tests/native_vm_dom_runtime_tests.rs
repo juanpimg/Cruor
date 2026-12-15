@@ -289,3 +289,68 @@ fn element_dataset_maps_data_attributes_to_camel_case_properties() {
         .expect("dataset reflects data-* attributes (HTML §3.2.6.6)");
     assert_eq!(out, "0041:A:undefined|0042:0042|x");
 }
+
+#[test]
+fn document_is_a_node_and_observable_with_mutation_observer() {
+    // WHATWG DOM §4.5: the global document is the root Document node, so
+    // Node methods, MutationObserver targets, and tree identity all work.
+    let doc = megi_html::parse_document("<html><body></body></html>", false);
+    let mut rt = DomRuntime::new(doc, "https://example.test/");
+    let out = rt
+        .eval(
+            "window.__records = 0; \
+             var obs = new MutationObserver(function (records) { \
+                 window.__records += records.length; \
+             }); \
+             obs.observe(document, { childList: true, subtree: true }); \
+             document.body.appendChild(document.createElement('div')); \
+             String([document.nodeType, \
+                     document.getRootNode() === document, \
+                     document.documentElement.parentNode === document].join('|'));",
+        )
+        .expect("document is a Node target for MutationObserver");
+    assert_eq!(out, "9|true|true");
+    rt.run_microtasks();
+    let count = rt
+        .eval("String(window.__records > 0)")
+        .expect("observer callback delivery");
+    assert_eq!(count, "true");
+}
+
+#[test]
+fn event_target_interface_and_meta_reflections_exist() {
+    let doc = megi_html::parse_document(
+        "<html><head><meta name=\"theme\" content=\"dark\"></head><body></body></html>",
+        false,
+    );
+    let mut rt = DomRuntime::new(doc, "https://example.test/");
+    let out = rt
+        .eval(
+            "let meta = document.querySelector('meta'); \
+             let t = new EventTarget(); \
+             let fired = 0; \
+             t.addEventListener('x', function () { fired += 1; }); \
+             t.dispatchEvent(new Event('x')); \
+             [typeof EventTarget, typeof t.addEventListener, \
+              document instanceof EventTarget, meta.name, meta.content, \
+              (meta.name = 'other', meta.getAttribute('name')), fired].join('|');",
+        )
+        .expect("EventTarget and meta reflection");
+    assert_eq!(out, "function|function|true|theme|dark|other|1");
+}
+
+#[test]
+fn link_href_reflects_its_attribute() {
+    let doc = megi_html::parse_document("<html><head></head><body></body></html>", false);
+    let mut rt = DomRuntime::new(doc, "https://example.test/");
+    let out = rt
+        .eval(
+            "let link = document.createElement('link'); \
+             link.setAttribute('href', '/a.svg'); \
+             let first = link.href; \
+             link.href = '/b.svg'; \
+             [first, link.getAttribute('href'), typeof link.href.indexOf].join('|');",
+        )
+        .expect("link href reflection");
+    assert_eq!(out, "/a.svg|/b.svg|function");
+}

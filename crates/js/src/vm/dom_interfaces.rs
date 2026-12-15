@@ -55,6 +55,7 @@ const TAG_INTERFACES: &[(&str, &str)] = &[
     ("html", "HTMLHtmlElement"),
     ("img", "HTMLImageElement"),
     ("input", "HTMLInputElement"),
+    ("meta", "HTMLMetaElement"),
     ("p", "HTMLParagraphElement"),
     ("slot", "HTMLSlotElement"),
     ("span", "HTMLSpanElement"),
@@ -91,6 +92,7 @@ pub(super) fn install_interfaces(
     let mutation_observer = heap.alloc_object(None);
     let document = heap.alloc_object(Some(node_proto));
     let html_unknown = heap.alloc_object(Some(html_element));
+    super::dom_interface_install::install_event_target(heap, global_obj, node_proto);
 
     let tag_protos = heap.alloc_object(None);
     let slot_key = heap.intern("slot");

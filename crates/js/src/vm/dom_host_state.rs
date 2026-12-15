@@ -401,6 +401,11 @@ pub(super) fn resolve_listener_target(
     st: &NativeHostState,
     heap: &Heap,
 ) -> ListenerTarget {
+    // Check the document wrapper first: it now carries the root node's
+    // `__node` anchor, but its listeners must stay on the Document target.
+    if this_val == Value::Obj(st.doc_obj) {
+        return ListenerTarget::Document;
+    }
     if let Some(nid) = node_from(this_val, heap) {
         return ListenerTarget::Node(nid);
     }
@@ -418,11 +423,7 @@ pub(super) fn resolve_listener_target(
     {
         return ListenerTarget::Object(obj);
     }
-    if this_val == Value::Obj(st.doc_obj) {
-        ListenerTarget::Document
-    } else {
-        ListenerTarget::Window
-    }
+    ListenerTarget::Window
 }
 
 pub(super) fn install_accessor(
@@ -440,61 +441,6 @@ pub(super) fn install_accessor(
     heap.set_prop(obj, key, Value::Accessor(aid));
 }
 
-pub(super) fn wrap_node(id: NodeId, node_proto: ObjId, heap: &mut Heap) -> Value {
-    wrap_node_with_proto(id, node_proto, node_proto, heap)
-}
-
-/// Like [`wrap_node`], but a fresh wrapper gets `proto` (the most specific DOM
-/// interface); the per-node identity registry still lives on `node_proto`.
-pub(super) fn wrap_node_with_proto(
-    id: NodeId,
-    proto: ObjId,
-    node_proto: ObjId,
-    heap: &mut Heap,
-) -> Value {
-    // WHATWG DOM §4.5: a node has exactly one wrapper object per realm, so
-    // `document.querySelector('p') === paragraph` holds. The registry lives on
-    // the node prototype (a heap object) to keep `wrap_node` free of host locks.
-    let registry_key = heap.intern("__megiNodeWrappers");
-    let registry = match heap.get_prop(node_proto, registry_key) {
-        Some((Value::Obj(registry), _)) => Some(registry),
-        _ => None,
-    };
-    // NodeId carries its slot generation, so a reused slot is a new key.
-    let id_key = heap.intern(&id.get().to_string());
-    if let Some(registry) = registry
-        && let Some((Value::Obj(wrapper), _)) = heap.get_prop(registry, id_key)
-    {
-        return Value::Obj(wrapper);
-    }
-    let obj = heap.alloc_object(Some(proto));
-    let key = heap.intern("__node");
-    heap.set_prop(obj, key, Value::from_f64(f64::from(id.get())));
-    let registry = match registry {
-        Some(registry) => registry,
-        None => {
-            let registry = heap.alloc_object(None);
-            heap.set_prop(node_proto, registry_key, Value::Obj(registry));
-            registry
-        }
-    };
-    heap.set_prop(registry, id_key, Value::Obj(obj));
-    Value::Obj(obj)
-}
-
-pub(super) fn node_from(value: Value, heap: &Heap) -> Option<NodeId> {
-    let Value::Obj(obj) = value else {
-        return None;
-    };
-    let key = prop_by_name(obj, "__node", heap)?;
-    // The packed handle carries a 12-bit generation above bit 20, so it can
-    // exceed i32::MAX; round-trip through f64 (which represents every u32
-    // exactly) instead of the lossy ToInt32 conversion.
-    let raw = key.to_f64(heap);
-    if !raw.is_finite() || raw < 0.0 || raw > f64::from(u32::MAX) {
-        return None;
-    }
-    NodeId::from_raw(raw as u32)
-}
+pub(super) use super::dom_node_handles::{node_from, wrap_node, wrap_node_with_proto};
 
 pub(super) use super::dom_host_query::{listener_gc_roots, query_selector};

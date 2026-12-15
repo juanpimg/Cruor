@@ -10,12 +10,17 @@ use super::value::Value;
 impl<'a> Compiler<'a> {
     pub(super) fn compile_expr_into(&mut self, expr: &Expr, dst: u16) -> Result<(), VmError> {
         let root = self.expr_depth == 0;
+        let root_temp = self.next_temp;
         self.expr_depth += 1;
         if root {
             self.chain_guard = None;
         }
         let result = self.compile_expr_inner(expr, dst);
         self.expr_depth -= 1;
+        if root {
+            self.chain_guard = None;
+            self.next_temp = root_temp;
+        }
         result
     }
 
@@ -267,7 +272,12 @@ impl<'a> Compiler<'a> {
                 }
             }
         }
+        // ES2020 §13.3.9: the chain-abort register is live for the whole
+        // enclosing expression; nested expressions must not reuse it.
         self.next_temp = saved;
+        if let Some(guard) = self.chain_guard {
+            self.next_temp = self.next_temp.max(guard + 1);
+        }
         Ok(())
     }
 

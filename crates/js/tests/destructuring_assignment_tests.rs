@@ -55,3 +55,27 @@ fn array_destructuring_assignment_rest_slices() {
         .expect("rest in array destructuring assignment");
     assert_eq!(result, Value::Str(vm.heap.intern("1:2,3")));
 }
+
+#[test]
+fn object_rest_in_binding_declaration_excludes_named_properties() {
+    let mut vm = Vm::new();
+    let result = vm
+        .eval(
+            "let {a, ...rest} = {a: 1, b: 2, c: 3}; \
+             a + ':' + rest.b + ':' + rest.c + ':' + (rest.a === undefined)",
+        )
+        .expect("object rest binding declaration");
+    assert_eq!(result, Value::Str(vm.heap.intern("1:2:3:true")));
+}
+
+#[test]
+fn object_binding_declarations_support_defaults_and_nested_patterns() {
+    let mut vm = Vm::new();
+    let result = vm
+        .eval(
+            "let {a: x = 5, b = 2, nested: {c = 3} = {}} = {a: undefined}; \
+             x + ':' + b + ':' + c",
+        )
+        .expect("binding defaults and nesting");
+    assert_eq!(result, Value::Str(vm.heap.intern("5:2:3")));
+}

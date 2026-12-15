@@ -22,6 +22,7 @@ pub(super) fn install_node_prototype(heap: &mut Heap, global_obj: ObjId) -> ObjI
         ("className", Some(319), Some(320)),
         ("classList", Some(446), None),
         ("src", Some(334), Some(335)),
+        ("href", Some(1211), Some(1212)),
         ("type", Some(336), Some(337)),
         ("tagName", Some(321), None),
         ("nodeName", Some(321), None),

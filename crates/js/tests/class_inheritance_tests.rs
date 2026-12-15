@@ -64,3 +64,22 @@ fn class_extends_native_error_with_formatter_apply_in_constructor() {
         .expect("class extending RangeError with apply formatter");
     assert_eq!(result, Value::Str(vm.heap.intern("bad oops")));
 }
+
+#[test]
+fn private_class_methods_and_fields_use_hash_properties() {
+    // ES2022 §15.7: private names are scoped to the class body; the VM
+    // lowers them to hash-prefixed property keys.
+    let mut vm = Vm::new();
+    let result = vm
+        .eval(
+            "class Box { \
+                 #value; \
+                 constructor(v) { this.#value = v; } \
+                 #double() { return this.#value * 2; } \
+                 value() { return this.#double(); } \
+             } \
+             new Box(21).value();",
+        )
+        .expect("private class members");
+    assert_eq!(result, Value::Int(42));
+}

@@ -270,6 +270,37 @@ impl Heap {
         self.object(id).and_then(|o| o.array_elements.as_deref())
     }
 
+    /// Finds array elements on `id` or the nearest array in its prototype
+    /// chain. Array methods are generic over array-like receivers
+    /// (ECMA-262 §23.1.3), e.g. `Object.create([1, 2]).slice(0)`.
+    pub fn array_like_elements(&self, id: ObjId) -> Option<&[Value]> {
+        let mut current = Some(id);
+        while let Some(oid) = current {
+            let object = self.object(oid)?;
+            if let Some(elements) = &object.array_elements {
+                return Some(elements);
+            }
+            current = object.proto;
+        }
+        None
+    }
+
+    /// Reads an indexed element from `id` or the nearest array in its
+    /// prototype chain.
+    pub fn array_like_index(&self, id: ObjId, index: usize) -> Option<Value> {
+        let mut current = Some(id);
+        while let Some(oid) = current {
+            let object = self.object(oid)?;
+            if let Some(elements) = &object.array_elements
+                && let Some(value) = elements.get(index)
+            {
+                return Some(*value);
+            }
+            current = object.proto;
+        }
+        None
+    }
+
     /// Looks up a named property via the object's shape + prototype chain.
     /// Returns `(value, receiver_shape, slot_index)` when found directly on `id`.
     #[must_use]
@@ -348,8 +379,7 @@ impl Heap {
                 };
                 return Some((val, cache_info));
             }
-            if is_receiver
-                && let Some(elems) = &obj.array_elements
+            if let Some(elems) = &obj.array_elements
                 && self.str_eq_ascii(key, "length")
             {
                 return Some((Value::Int(elems.len() as i32), None));

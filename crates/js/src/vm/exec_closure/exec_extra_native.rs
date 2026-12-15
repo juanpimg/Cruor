@@ -21,6 +21,9 @@ pub(crate) const GET_OWN_PROPERTY_NAMES: u16 = 526;
 /// `%TypedArray%.prototype.byteLength` getter's native id.
 pub(crate) const TYPED_ARRAY_BYTE_LENGTH: u16 = 527;
 
+/// `Object.getOwnPropertySymbols`'s native id.
+pub(crate) const GET_OWN_PROPERTY_SYMBOLS: u16 = 1194;
+
 impl Vm {
     /// `%TypedArray%` constructor `prototype` property: one stable object per
     /// constructor id, inheriting the shared `%TypedArray%.prototype`.
@@ -45,8 +48,17 @@ impl Vm {
         let Value::Obj(object) = this_val else {
             return Value::Bool(false);
         };
-        let key_text = self.key_text(args.first().copied().unwrap_or(Value::Undefined));
-        if self.heap.array_elements(object).is_some() {
+        let key_value = args.first().copied().unwrap_or(Value::Undefined);
+        let is_symbol = matches!(
+            key_value,
+            Value::Obj(id) if self.heap.find_prop_name(id, "__megiSymbol").is_some()
+        );
+        let key_text = if is_symbol {
+            String::new()
+        } else {
+            self.key_text(key_value)
+        };
+        if !is_symbol && self.heap.array_elements(object).is_some() {
             if key_text == "length" {
                 return Value::Bool(false);
             }
@@ -60,7 +72,11 @@ impl Vm {
                 return Value::Bool(in_bounds);
             }
         }
-        let key = self.heap.intern(&key_text);
+        let key = if is_symbol {
+            self.heap.index_key(key_value)
+        } else {
+            self.heap.intern(&key_text)
+        };
         let own = self
             .heap
             .object(object)
@@ -96,6 +112,9 @@ impl Vm {
             GET_OWN_PROPERTY_NAMES => {
                 self.own_property_names(args.first().copied().unwrap_or(Value::Undefined))
             }
+            GET_OWN_PROPERTY_SYMBOLS => {
+                self.own_property_symbols(args.first().copied().unwrap_or(Value::Undefined))
+            }
             TYPED_ARRAY_BYTE_LENGTH => self.typed_array_byte_length(this_val),
             _ => Value::Undefined,
         };
@@ -105,7 +124,15 @@ impl Vm {
     /// `Object.getOwnPropertyDescriptor(O, P)` (ECMA-262 §20.1.2.8) for the
     /// arena's dense arrays and named slots.
     fn own_property_descriptor(&mut self, target: Value, key_value: Value) -> Value {
-        let key_text = self.key_text(key_value);
+        let is_symbol = matches!(
+            key_value,
+            Value::Obj(id) if self.heap.find_prop_name(id, "__megiSymbol").is_some()
+        );
+        let key_text = if is_symbol {
+            String::new()
+        } else {
+            self.key_text(key_value)
+        };
         // Function `prototype`: ordinary functions get writable+non-configurable;
         // WebIDL interface constructors (marked sealed) get neither writable
         // nor configurable (#1972). XMLHttpRequest is a native interface
@@ -126,7 +153,7 @@ impl Vm {
             Value::Obj(object) => object,
             _ => return Value::Undefined,
         };
-        if self.heap.array_elements(object).is_some() {
+        if !is_symbol && self.heap.array_elements(object).is_some() {
             if key_text == "length" {
                 let len = self.heap.array_elements(object).map_or(0, <[Value]>::len);
                 return self.data_descriptor(Value::Int(len as i32), true, false, false);
@@ -142,7 +169,11 @@ impl Vm {
                 return self.data_descriptor(element, true, true, true);
             }
         }
-        let key = self.heap.intern(&key_text);
+        let key = if is_symbol {
+            self.heap.index_key(key_value)
+        } else {
+            self.heap.intern(&key_text)
+        };
         let Some(slot) = self
             .heap
             .object(object)
@@ -229,9 +260,62 @@ impl Vm {
                 })
                 .unwrap_or_default();
             props.sort_unstable_by_key(|(slot, _)| *slot);
-            keys.extend(props.into_iter().map(|(_, key)| Value::Str(key)));
+            keys.extend(
+                props
+                    .into_iter()
+                    .map(|(_, key)| key)
+                    .filter(|key| !is_symbol_key(&self.heap.get_str(*key)))
+                    .map(Value::Str),
+            );
         }
         Value::Obj(self.heap.alloc_array(keys))
+    }
+
+    /// `Object.getOwnPropertySymbols(O)` (ECMA-262 §20.1.2.9): own
+    /// symbol-keyed properties in insertion order.
+    fn own_property_symbols(&mut self, target: Value) -> Value {
+        let mut symbols = Vec::new();
+        if let Value::Obj(object) = target {
+            let mut props: Vec<(u32, StrId)> = self
+                .heap
+                .object(object)
+                .map(|obj| {
+                    self.heap
+                        .shape(obj.shape)
+                        .props
+                        .iter()
+                        .map(|&(key, slot)| (slot, key))
+                        .collect()
+                })
+                .unwrap_or_default();
+            props.sort_unstable_by_key(|(slot, _)| *slot);
+            let symbol_ctor = self.heap.find_prop_name(self.global_obj, "Symbol");
+            for (_, key) in props {
+                let name = self.heap.get_str(key);
+                if let Some(rest) = name.strip_prefix("\u{0}symbol:") {
+                    if let Ok(id) = rest.parse::<u32>()
+                        && self.heap.object(super::super::value::ObjId(id)).is_some()
+                        && self
+                            .heap
+                            .find_prop_name(super::super::value::ObjId(id), "__megiSymbol")
+                            .is_some()
+                    {
+                        symbols.push(Value::Obj(super::super::value::ObjId(id)));
+                    }
+                } else if let Some(Value::Obj(ctor)) = symbol_ctor
+                    && let Some(prop) = match name.as_str() {
+                        "__megiIterator" => Some("iterator"),
+                        "__megiAsyncIterator" => Some("asyncIterator"),
+                        "__megiToPrimitive" => Some("toPrimitive"),
+                        _ => None,
+                    }
+                    && let Some(value) = self.heap.find_prop_name(ctor, prop)
+                {
+                    symbols.push(value);
+                }
+            }
+        }
+        Value::Obj(self.heap.alloc_array(symbols))
     }
 
     /// `%TypedArray%.prototype.byteLength` (ECMA-262 §23.2.3.2) for byte-backed
@@ -245,4 +329,12 @@ impl Vm {
             .byte_view(object)
             .map_or(Value::Int(0), |(_, _, len)| Value::Int(len as i32))
     }
+}
+
+fn is_symbol_key(key: &str) -> bool {
+    key.starts_with('\u{0}')
+        || matches!(
+            key,
+            "__megiIterator" | "__megiAsyncIterator" | "__megiToPrimitive"
+        )
 }

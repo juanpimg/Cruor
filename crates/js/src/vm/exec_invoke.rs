@@ -63,7 +63,7 @@ impl Vm {
                 self.call_promise_reject(base, dst, args_begin, argc);
                 Ok(())
             }
-            Value::NativeFunc(id @ 524..=527) => {
+            Value::NativeFunc(id @ (524..=527 | 1194)) => {
                 self.exec_extra_native(id, base, dst, this_val, args_begin, argc);
                 Ok(())
             }

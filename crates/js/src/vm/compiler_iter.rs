@@ -6,6 +6,7 @@ use super::ast::{AssignOp, Expr, Stmt};
 use super::bytecode::Op;
 use super::compiler::{Compiler, LoopCtx};
 use super::token::VmError;
+use super::value::StrId;
 
 impl<'a> Compiler<'a> {
     pub(super) fn compile_for_of(
@@ -69,14 +70,14 @@ impl<'a> Compiler<'a> {
                     src: val_reg,
                 });
                 if per_iteration {
-                    self.chunk.emit(Op::PushEnv);
+                    self.chunk.emit(Op::PushBlockEnv);
                     self.chunk.emit(Op::DefLex {
                         name: name_id,
                         src: reg,
                     });
                 }
             } else if per_iteration {
-                self.chunk.emit(Op::PushEnv);
+                self.chunk.emit(Op::PushBlockEnv);
                 if self.uses_env {
                     self.def_ident(var_name, val_reg);
                 } else {
@@ -100,7 +101,9 @@ impl<'a> Compiler<'a> {
         });
         let previous_loop_env = self.loop_lexical_env;
         self.loop_lexical_env = previous_loop_env || per_iteration;
+        let saved_body_bindings = self.enter_register_lexical_slots(body, is_lexical);
         let body_result = self.compile_stmt(body);
+        self.leave_register_lexical_slots(saved_body_bindings);
         self.loop_lexical_env = previous_loop_env;
         body_result?;
         let ctx = self.loops.pop().expect("pushed loop");
@@ -223,14 +226,14 @@ impl<'a> Compiler<'a> {
                     src: val_reg,
                 });
                 if per_iteration {
-                    self.chunk.emit(Op::PushEnv);
+                    self.chunk.emit(Op::PushBlockEnv);
                     self.chunk.emit(Op::DefLex {
                         name: name_id,
                         src: reg,
                     });
                 }
             } else if per_iteration {
-                self.chunk.emit(Op::PushEnv);
+                self.chunk.emit(Op::PushBlockEnv);
                 if self.uses_env {
                     self.def_ident(var_name, val_reg);
                 } else {
@@ -254,7 +257,9 @@ impl<'a> Compiler<'a> {
         });
         let previous_loop_env = self.loop_lexical_env;
         self.loop_lexical_env = previous_loop_env || per_iteration;
+        let saved_body_bindings = self.enter_register_lexical_slots(body, is_lexical);
         let body_result = self.compile_stmt(body);
+        self.leave_register_lexical_slots(saved_body_bindings);
         self.loop_lexical_env = previous_loop_env;
         body_result?;
         let ctx = self.loops.pop().expect("pushed loop");
@@ -293,6 +298,41 @@ impl<'a> Compiler<'a> {
             self.chunk.patch_jump(bjmp, break_pc);
         }
         Ok(())
+    }
+
+    fn enter_register_lexical_slots(
+        &mut self,
+        body: &Stmt,
+        is_lexical: bool,
+    ) -> Vec<(StrId, Option<u16>)> {
+        if !is_lexical || self.uses_env || self.top_level {
+            return Vec::new();
+        }
+        let Stmt::DeclList(prologue) = body else {
+            return Vec::new();
+        };
+        let mut names = Vec::new();
+        for declaration in prologue {
+            super::compiler_scope::collect_direct_lexical_names(declaration, &mut names);
+        }
+        let mut saved = Vec::with_capacity(names.len());
+        for name in names {
+            let sid = self.heap.intern(&name);
+            let reg = self.alloc_temp();
+            let previous = self.locals.insert(sid, reg);
+            saved.push((sid, previous));
+        }
+        saved
+    }
+
+    fn leave_register_lexical_slots(&mut self, saved: Vec<(StrId, Option<u16>)>) {
+        for (sid, previous) in saved {
+            if let Some(reg) = previous {
+                self.locals.insert(sid, reg);
+            } else {
+                self.locals.remove(&sid);
+            }
+        }
     }
 
     pub(super) fn compile_destructure_assign(

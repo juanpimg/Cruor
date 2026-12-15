@@ -15,7 +15,7 @@ impl<'a> Parser<'a> {
             && !self.cur.line_before
         {
             self.advance()?;
-            return Ok(Expr::Func(self.parse_arrow_body(parsed)?));
+            return Ok(Expr::Func(self.parse_arrow_body(parsed, false)?));
         }
         *self = saved;
         self.advance()?;
@@ -30,13 +30,14 @@ impl<'a> Parser<'a> {
     pub(super) fn parse_arrow_body(
         &mut self,
         parsed: ParsedParams,
+        is_async: bool,
     ) -> Result<FunctionAst, VmError> {
         let ParsedParams { params, prologue } = parsed;
         let body = if self.cur.kind == TokenKind::LBrace {
-            self.parse_func_body_with_prologue(prologue, false)?
+            self.parse_func_body_with_prologue(prologue, is_async)?
         } else {
             let saved_async = self.in_async;
-            self.in_async = false;
+            self.in_async = is_async;
             let expr = self.parse_expr(1);
             self.in_async = saved_async;
             let mut stmts = prologue;
@@ -47,7 +48,7 @@ impl<'a> Parser<'a> {
             name: None,
             params,
             body,
-            is_async: false,
+            is_async,
             is_arrow: true,
         })
     }
@@ -113,6 +114,24 @@ impl<'a> Parser<'a> {
                 }
                 continue;
             }
+            // ES2017 §14.3.8: `async` method definitions. `async` is only a
+            // modifier when a method name (or `*`) follows on the same line;
+            // otherwise it is an ordinary property key.
+            let mut is_async = false;
+            if self.cur.kind == TokenKind::Ident && self.slice(self.cur.span) == "async" {
+                let saved = self.clone();
+                let async_tok = self.advance()?;
+                let same_line = !self.source
+                    [async_tok.span.end as usize..self.cur.span.start as usize]
+                    .contains(['\n', '\r']);
+                if same_line
+                    && (self.cur.kind == TokenKind::Star || is_property_key_token(self.cur.kind))
+                {
+                    is_async = true;
+                } else {
+                    *self = saved;
+                }
+            }
             // ES2015 §14.3: generator method definitions (`*name() {}`).
             // Generator semantics are lowered to a synchronous function by
             // this VM subset; the leading `*` still has to be accepted.
@@ -121,20 +140,24 @@ impl<'a> Parser<'a> {
                 self.advance()?;
                 let key = self.parse_expr(0)?;
                 self.expect(TokenKind::RBracket)?;
-                if is_generator && self.cur.kind != TokenKind::LParen {
+                if (is_generator || is_async) && self.cur.kind != TokenKind::LParen {
                     return Err(VmError::Syntax {
-                        message: "expected '(' after generator method name".to_owned(),
+                        message: if is_async {
+                            "expected '(' after async method name".to_owned()
+                        } else {
+                            "expected '(' after generator method name".to_owned()
+                        },
                         offset: self.cur.span.start,
                     });
                 }
                 let value = if self.cur.kind == TokenKind::LParen {
                     let ParsedParams { params, prologue } = self.parse_param_list()?;
-                    let body = self.parse_func_body_with_prologue(prologue, false)?;
+                    let body = self.parse_func_body_with_prologue(prologue, is_async)?;
                     Expr::Func(FunctionAst {
                         name: None,
                         params,
                         body,
-                        is_async: false,
+                        is_async,
                         is_arrow: false,
                     })
                 } else {
@@ -253,9 +276,13 @@ impl<'a> Parser<'a> {
                     });
                 }
             };
-            if is_generator && self.cur.kind != TokenKind::LParen {
+            if (is_generator || is_async) && self.cur.kind != TokenKind::LParen {
                 return Err(VmError::Syntax {
-                    message: "expected '(' after generator method name".to_owned(),
+                    message: if is_async {
+                        "expected '(' after async method name".to_owned()
+                    } else {
+                        "expected '(' after generator method name".to_owned()
+                    },
                     offset: self.cur.span.start,
                 });
             }
@@ -264,12 +291,12 @@ impl<'a> Parser<'a> {
                 // has the key; parse the parameter list and function body here
                 // instead of emitting a shorthand identifier.
                 let ParsedParams { params, prologue } = self.parse_param_list()?;
-                let body = self.parse_func_body_with_prologue(prologue, false)?;
+                let body = self.parse_func_body_with_prologue(prologue, is_async)?;
                 Expr::Func(FunctionAst {
                     name: Some(key.clone()),
                     params,
                     body,
-                    is_async: false,
+                    is_async,
                     is_arrow: false,
                 })
             } else if shorthand && self.cur.kind == TokenKind::Eq {
@@ -296,4 +323,46 @@ impl<'a> Parser<'a> {
         self.expect(TokenKind::RBrace)?;
         Ok(Expr::Object(entries))
     }
+}
+
+fn is_property_key_token(kind: TokenKind) -> bool {
+    matches!(
+        kind,
+        TokenKind::Ident
+            | TokenKind::String
+            | TokenKind::Number
+            | TokenKind::LBracket
+            | TokenKind::Var
+            | TokenKind::Let
+            | TokenKind::Const
+            | TokenKind::Function
+            | TokenKind::Return
+            | TokenKind::If
+            | TokenKind::Else
+            | TokenKind::While
+            | TokenKind::For
+            | TokenKind::Do
+            | TokenKind::Break
+            | TokenKind::Continue
+            | TokenKind::Try
+            | TokenKind::Catch
+            | TokenKind::Finally
+            | TokenKind::Throw
+            | TokenKind::New
+            | TokenKind::This
+            | TokenKind::TypeOf
+            | TokenKind::Void
+            | TokenKind::Delete
+            | TokenKind::In
+            | TokenKind::InstanceOf
+            | TokenKind::True
+            | TokenKind::False
+            | TokenKind::Null
+            | TokenKind::Switch
+            | TokenKind::Case
+            | TokenKind::Default
+            | TokenKind::Class
+            | TokenKind::Extends
+            | TokenKind::Super
+    )
 }

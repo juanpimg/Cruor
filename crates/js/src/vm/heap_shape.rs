@@ -76,6 +76,7 @@ impl Heap {
                 .iter()
                 .map(|&(k, slot)| (slot, k))
                 .collect();
+            own.retain(|&(_, k)| self.is_enumerable(oid, k));
             own.sort_unstable_by_key(|(slot, _)| *slot);
             for (_, k) in own {
                 if seen.insert(k) {

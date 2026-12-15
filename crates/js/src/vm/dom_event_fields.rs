@@ -85,8 +85,8 @@ pub(super) fn add_listener(
         .map_or_else(String::new, |v| v.format(&vm.heap));
     let (capture, passive, once, signal) = listener_options(args.get(2), &vm.heap);
     // WebIDL EventListener conversion: null/undefined are no-ops; a
-    // callable or an object with a callable `handleEvent` registers;
-    // anything else is a TypeError.
+    // callable or any object converts (objects without a callable
+    // `handleEvent` are inert); primitive values are a TypeError.
     let (func, this_obj) = match resolve_listener_callback(vm, args.get(1).copied()) {
         ListenerCallback::None => return Value::Undefined,
         ListenerCallback::Throw => {
@@ -196,15 +196,33 @@ enum ListenerCallback {
 }
 
 /// WebIDL `EventListener?` conversion shared by add/removeEventListener.
-fn resolve_listener_callback(vm: &Vm, callback: Option<Value>) -> ListenerCallback {
+fn resolve_listener_callback(vm: &mut Vm, callback: Option<Value>) -> ListenerCallback {
     match callback {
         None | Some(Value::Undefined | Value::Null) => ListenerCallback::None,
         Some(Value::Func(func)) => ListenerCallback::Call(func, None),
         Some(Value::Obj(obj)) => {
-            match super::dom_host_state::prop_by_name(obj, "handleEvent", &vm.heap) {
-                Some(Value::Func(func)) => ListenerCallback::Call(func, Some(obj)),
-                _ => ListenerCallback::Throw,
+            let mut current = Some(obj);
+            let mut found = None;
+            while let Some(target) = current {
+                if let Some(value) =
+                    super::dom_host_state::prop_by_name(target, "handleEvent", &vm.heap)
+                {
+                    found = Some(value);
+                    break;
+                }
+                current = vm.heap.object(target).and_then(|o| o.proto);
             }
+            let callable = match found {
+                Some(Value::Func(func)) => Some(func),
+                Some(Value::Accessor(aid)) => match vm.invoke_getter(aid, Value::Obj(obj)) {
+                    Value::Func(func) => Some(func),
+                    _ => None,
+                },
+                _ => None,
+            };
+            callable.map_or(ListenerCallback::None, |func| {
+                ListenerCallback::Call(func, Some(obj))
+            })
         }
         Some(_) => ListenerCallback::Throw,
     }
@@ -267,6 +285,11 @@ pub(super) fn install_tag_accessors(heap: &mut Heap, tag_proto: ObjId, tag: &str
                 let key = heap.intern(name);
                 heap.set_prop(tag_proto, key, Value::NativeFunc(id));
             }
+        }
+        "meta" => {
+            // HTML §4.2.5: `<meta>.name`/`.content` reflect their attributes.
+            install_accessor(heap, tag_proto, "name", Some(1202), Some(1203));
+            install_accessor(heap, tag_proto, "content", Some(1204), Some(1205));
         }
         _ => {}
     }

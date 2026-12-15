@@ -4,7 +4,9 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use super::exec::Vm;
 use super::exec_array::{array_builtin, array_callback_builtin};
-use super::exec_collections::{error_builtin, map_builtin, set_builtin};
+use super::exec_collections::{
+    error_builtin, iterator_builtin, map_builtin, set_builtin, weak_collections_builtin,
+};
 use super::exec_json::json_builtin;
 use super::exec_math::math_builtin;
 use super::exec_object::object_builtin;
@@ -12,7 +14,7 @@ use super::exec_promise::promise_builtin;
 use super::exec_regexp_builtin::regexp_builtin;
 use super::exec_string::string_builtin;
 use super::exec_uri::uri_builtin;
-use super::heap::Heap;
+use super::heap::{Heap, JsFunction};
 use super::parse_numbers::{global_parse_float, global_parse_int};
 use super::token::VmError;
 use super::value::{Accessor, Value};
@@ -255,13 +257,16 @@ impl Vm {
         let array_proto = self.heap.alloc_object(None);
         let mk = self.heap.intern("prototype");
         self.heap.set_prop(array_obj, mk, Value::Obj(array_proto));
-        let to_string_key = self.heap.intern("toString");
-        self.heap
-            .set_prop(array_proto, to_string_key, Value::NativeFunc(36));
-        for (name, id) in [("join", 30_u16), ("push", 10)] {
+        for &(name, id) in super::exec_array::ARRAY_PROTOTYPE_METHODS {
             let k = self.heap.intern(name);
             self.heap.set_prop(array_proto, k, Value::NativeFunc(id));
+            self.heap.set_enumerable(array_proto, k, false);
         }
+        let array_iterator_key = self.heap.intern("__megiIterator");
+        self.heap
+            .set_prop(array_proto, array_iterator_key, Value::NativeFunc(1217));
+        self.heap
+            .set_enumerable(array_proto, array_iterator_key, false);
         let array_proto_key = self.heap.intern("__MegiArrayProto");
         self.heap
             .set_prop(self.global_obj, array_proto_key, Value::Obj(array_proto));
@@ -278,6 +283,12 @@ impl Vm {
         let values_fn = self.heap.intern("values");
         self.heap
             .set_prop(obj_ctor, values_fn, Value::NativeFunc(118));
+        let entries_fn = self.heap.intern("entries");
+        self.heap
+            .set_prop(obj_ctor, entries_fn, Value::NativeFunc(117));
+        let from_entries_fn = self.heap.intern("fromEntries");
+        self.heap
+            .set_prop(obj_ctor, from_entries_fn, Value::NativeFunc(1210));
         let is_fn = self.heap.intern("is");
         self.heap.set_prop(obj_ctor, is_fn, Value::NativeFunc(522));
         let has_own_fn = self.heap.intern("hasOwn");
@@ -297,14 +308,21 @@ impl Vm {
             ("hasOwnProperty", 517_u16),
             ("propertyIsEnumerable", 524),
             ("toString", 1160),
+            ("isPrototypeOf", 1209),
         ] {
             let k = self.heap.intern(name);
             self.heap.set_prop(object_proto, k, Value::NativeFunc(id));
+            self.heap.set_enumerable(object_proto, k, false);
         }
         self.heap.set_prop(obj_ctor, mk, Value::Obj(object_proto));
+        self.heap.set_proto(array_proto, object_proto);
+        let object_proto_key = self.heap.intern("__MegiObjectProto");
+        self.heap
+            .set_prop(self.global_obj, object_proto_key, Value::Obj(object_proto));
         for (name, id) in [
             ("getOwnPropertyDescriptor", 525_u16),
             ("getOwnPropertyNames", 526),
+            ("getOwnPropertySymbols", 1194),
         ] {
             let k = self.heap.intern(name);
             self.heap.set_prop(obj_ctor, k, Value::NativeFunc(id));
@@ -379,6 +397,12 @@ impl Vm {
         let to_primitive_key = self.heap.intern("toPrimitive");
         self.heap
             .set_prop(symbol_obj, to_primitive_key, to_primitive);
+        let symbol_for_key = self.heap.intern("for");
+        self.heap
+            .set_prop(symbol_obj, symbol_for_key, Value::NativeFunc(1185));
+        let symbol_key_for_key = self.heap.intern("keyFor");
+        self.heap
+            .set_prop(symbol_obj, symbol_key_for_key, Value::NativeFunc(1186));
         let symbol_key = self.heap.intern("Symbol");
         self.heap
             .set_prop(self.global_obj, symbol_key, Value::Obj(symbol_obj));
@@ -395,6 +419,13 @@ impl Vm {
         let proxy_key = self.heap.intern("Proxy");
         self.heap
             .set_prop(self.global_obj, proxy_key, Value::Obj(proxy_obj));
+        // Internal hook used by the ES module wrapper to attach the module's
+        // live import bindings as the body function's outer environment.
+        let module_scope_key = self.heap.intern("__megiBindModuleScope");
+        self.heap
+            .set_prop(self.global_obj, module_scope_key, Value::NativeFunc(1187));
+        self.heap
+            .set_enumerable(self.global_obj, module_scope_key, false);
 
         let json = self.heap.alloc_object(None);
         for (name, id) in [("parse", 37_u16), ("stringify", 38)] {
@@ -408,6 +439,9 @@ impl Vm {
         let date = self.heap.alloc_object(None);
         let now_key = self.heap.intern("now");
         self.heap.set_prop(date, now_key, Value::NativeFunc(246));
+        let parse_date_key = self.heap.intern("parse");
+        self.heap
+            .set_prop(date, parse_date_key, Value::NativeFunc(1216));
         let date_key = self.heap.intern("Date");
         self.heap
             .set_prop(self.global_obj, date_key, Value::Obj(date));
@@ -440,6 +474,12 @@ impl Vm {
         let map_key = self.heap.intern("Map");
         self.heap
             .set_prop(self.global_obj, map_key, Value::NativeFunc(85));
+        let weak_map_key = self.heap.intern("WeakMap");
+        self.heap
+            .set_prop(self.global_obj, weak_map_key, Value::NativeFunc(1188));
+        let weak_set_key = self.heap.intern("WeakSet");
+        self.heap
+            .set_prop(self.global_obj, weak_set_key, Value::NativeFunc(1189));
         let microtask_key = self.heap.intern("queueMicrotask");
         self.heap
             .set_prop(self.global_obj, microtask_key, Value::NativeFunc(98));
@@ -691,6 +731,33 @@ impl Vm {
                 ))),
             };
         }
+        if id == 1221 || id == 1222 {
+            let ms = match this_val {
+                Value::Obj(object) => self
+                    .heap
+                    .find_prop_name(object, "__dateMs")
+                    .map_or(f64::NAN, |value| value.to_f64(&self.heap)),
+                _ => f64::NAN,
+            };
+            if id == 1222 {
+                // No timezone database is available; local time equals UTC.
+                return Value::Int(0);
+            }
+            if !ms.is_finite() {
+                return Value::Str(self.heap.intern("Invalid Date"));
+            }
+            let (year, month, day, hour, min, sec, _, weekday) =
+                super::date_calc::fields_from_epoch_ms(ms);
+            const WEEKDAYS: [&str; 7] = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
+            const MONTHS: [&str; 12] = [
+                "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+            ];
+            let weekday = WEEKDAYS[usize::try_from(weekday.rem_euclid(7)).unwrap_or(0)];
+            let month = MONTHS[usize::try_from(month.rem_euclid(12)).unwrap_or(0)];
+            return Value::Str(self.heap.intern(&format!(
+                "{weekday}, {day:02} {month} {year:04} {hour:02}:{min:02}:{sec:02} GMT"
+            )));
+        }
         if id == 528 {
             let text = match this_val {
                 Value::Obj(object) => self
@@ -785,6 +852,33 @@ impl Vm {
                 .duration_since(UNIX_EPOCH)
                 .map_or(0_u64, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX));
             return Value::from_f64(millis as f64);
+        }
+        if id == 1216 {
+            // ECMA-262 §21.4.3.2: Date.parse applies ToString, then parses.
+            let raw = args.first().copied().unwrap_or(Value::Undefined);
+            let text = match self.string_of_units(raw) {
+                Ok(units) => String::from_utf16_lossy(&units),
+                Err(error) => {
+                    self.last_error = Some(error);
+                    return Value::Undefined;
+                }
+            };
+            let parsed = super::date_calc::parse_iso_ms(&text)
+                .or_else(|| text.trim().parse::<f64>().ok())
+                .unwrap_or(f64::NAN);
+            return Value::from_f64(parsed);
+        }
+        if id == 1217 {
+            // ECMA-262 §23.1.3.34: Array.prototype[@@iterator] yields values.
+            let items = match this_val {
+                Value::Obj(oid) => self
+                    .heap
+                    .array_like_elements(oid)
+                    .map(<[Value]>::to_vec)
+                    .unwrap_or_default(),
+                _ => Vec::new(),
+            };
+            return super::exec_collections::make_iterator(items, &mut self.heap);
         }
         match id {
             46 => {
@@ -1051,6 +1145,8 @@ impl Vm {
                 Value::Undefined
             }
             85 => map_builtin(85, this_val, args, &mut self.heap),
+            1199 | 1200 => iterator_builtin(id, this_val, &mut self.heap),
+            1188..=1191 => weak_collections_builtin(id, this_val, args, &mut self.heap),
             90..=92 => error_builtin(id, this_val, args, &mut self.heap),
             96 => {
                 // Number.isNaN (ECMA-262 §21.1.2.3): no coercion — only the
@@ -1070,7 +1166,7 @@ impl Vm {
             _ => {
                 // Callback-taking Array.prototype ids live alongside host ids,
                 // so dispatch them explicitly before the generic host fallback.
-                if (82..=84).contains(&id) {
+                if (82..=84).contains(&id) || (1206..=1208).contains(&id) {
                     let owned = args.to_vec();
                     return set_builtin(id, this_val, &owned, &mut self.heap);
                 }
@@ -1092,11 +1188,19 @@ impl Vm {
                 if id == 124 {
                     return object_builtin(id, this_val, args, &mut self.heap);
                 }
-                if (118..=118).contains(&id) {
+                if id == 1209 {
                     let owned = args.to_vec();
                     return object_builtin(id, this_val, &owned, &mut self.heap);
                 }
-                if (86..=89).contains(&id) {
+                if (117..=118).contains(&id) {
+                    let owned = args.to_vec();
+                    return object_builtin(id, this_val, &owned, &mut self.heap);
+                }
+                if id == 1210 {
+                    let owned = args.to_vec();
+                    return object_builtin(id, this_val, &owned, &mut self.heap);
+                }
+                if (86..=89).contains(&id) || (1195..=1198).contains(&id) {
                     let owned = args.to_vec();
                     return map_builtin(id, this_val, &owned, &mut self.heap);
                 }
@@ -1108,7 +1212,7 @@ impl Vm {
                     let owned = args.to_vec();
                     return uri_builtin(id, &owned, self);
                 }
-                if (112..=116).contains(&id) || id == 607 || id == 1083 {
+                if (112..=116).contains(&id) || id == 607 || id == 1083 || id == 1213 {
                     let owned = args.to_vec();
                     return string_builtin(id, this_val, &owned, self);
                 }
@@ -1116,7 +1220,7 @@ impl Vm {
                     let owned = args.to_vec();
                     return regexp_builtin(id, this_val, &owned, &mut self.heap);
                 }
-                if (99..=101).contains(&id) || id == 111 || id == 500 {
+                if (99..=101).contains(&id) || id == 111 || id == 500 || id == 1218 {
                     let owned = args.to_vec();
                     return promise_builtin(id, this_val, &owned, self);
                 }
@@ -1176,6 +1280,104 @@ impl Vm {
                         }
                     }
                     return Value::Str(self.heap.intern_units(&units));
+                }
+                if id == 1185 {
+                    // Symbol.for (ECMA-262 §20.4.2.2): the global symbol
+                    // registry keys symbols by their string description.
+                    let key = args
+                        .first()
+                        .copied()
+                        .unwrap_or(Value::Undefined)
+                        .format(&self.heap);
+                    let registry_key = "__megiSymbolRegistry";
+                    let registry = match self.heap.find_prop_name(self.global_obj, registry_key) {
+                        Some(Value::Obj(id)) => id,
+                        _ => {
+                            let registry = self.heap.alloc_object(None);
+                            let name = self.heap.intern(registry_key);
+                            self.heap
+                                .set_prop(self.global_obj, name, Value::Obj(registry));
+                            registry
+                        }
+                    };
+                    if let Some(existing) = self.heap.find_prop_name(registry, &key) {
+                        return existing;
+                    }
+                    let description = Value::Str(self.heap.intern(&key));
+                    let symbol = self.construct_builtin(255, &[description]);
+                    if let Value::Obj(symbol_id) = symbol {
+                        let symbol_key_marker = self.heap.intern("__megiSymbolKey");
+                        self.heap
+                            .set_prop(symbol_id, symbol_key_marker, description);
+                    }
+                    let key_id = self.heap.intern(&key);
+                    self.heap.set_prop(registry, key_id, symbol);
+                    return symbol;
+                }
+                if id == 1186 {
+                    // Symbol.keyFor (ECMA-262 §20.4.2.5): only symbols
+                    // created through Symbol.for have a registry key.
+                    let argument = args.first().copied().unwrap_or(Value::Undefined);
+                    if let Value::Obj(symbol_id) = argument {
+                        let is_symbol = self
+                            .heap
+                            .find_prop_name(symbol_id, "__megiSymbol")
+                            .is_some();
+                        if !is_symbol {
+                            let message =
+                                Value::Str(self.heap.intern("Symbol.keyFor requires a symbol"));
+                            let error = super::exec_collections::error_builtin(
+                                91,
+                                Value::Undefined,
+                                &[message],
+                                &mut self.heap,
+                            );
+                            self.last_error = Some(VmError::Thrown(error));
+                            return Value::Undefined;
+                        }
+                        if let Some(key) = self.heap.find_prop_name(symbol_id, "__megiSymbolKey") {
+                            return key;
+                        }
+                        return Value::Undefined;
+                    }
+                    let message = Value::Str(self.heap.intern("Symbol.keyFor requires a symbol"));
+                    let error = super::exec_collections::error_builtin(
+                        91,
+                        Value::Undefined,
+                        &[message],
+                        &mut self.heap,
+                    );
+                    self.last_error = Some(VmError::Thrown(error));
+                    return Value::Undefined;
+                }
+                if id == 1187 {
+                    // Internal module hook: attaches the live import-binding
+                    // environment to a function literal, so lexical shadowing
+                    // (parameters, locals, nested functions) resolves through
+                    // the VM's normal environment chain instead of source
+                    // rewriting (ECMA-262 §16.2.1.6.2).
+                    let function = args.first().copied().unwrap_or(Value::Undefined);
+                    let scope = args.get(1).copied().unwrap_or(Value::Undefined);
+                    let (Value::Func(func_id), Value::Obj(scope_id)) = (function, scope) else {
+                        let message = Value::Str(self.heap.intern("Invalid module scope binding"));
+                        let error = super::exec_collections::error_builtin(
+                            91,
+                            Value::Undefined,
+                            &[message],
+                            &mut self.heap,
+                        );
+                        self.last_error = Some(VmError::Thrown(error));
+                        return Value::Undefined;
+                    };
+                    let Some(template) = self.heap.function(func_id).cloned() else {
+                        return Value::Undefined;
+                    };
+                    let closure = JsFunction {
+                        captured_env: Some(scope_id),
+                        prototype: None,
+                        ..template
+                    };
+                    return Value::Func(self.heap.alloc_function(closure));
                 }
                 if id == 1072 {
                     // `reportError` (WHATWG HTML §8.1.3.7.6): report the
@@ -1652,10 +1854,20 @@ fn object_descriptor_builtin(id: u16, args: &[Value], heap: &mut Heap) -> Value 
         return Value::Undefined;
     };
     if id == 526 {
-        let names = super::exec_object::own_properties(target, heap)
-            .into_iter()
-            .map(|(k, _)| Value::Str(heap.intern(&heap.get_str(k))))
-            .collect::<Vec<_>>();
+        let props = super::exec_object::own_properties(target, heap);
+        let mut names = Vec::with_capacity(props.len());
+        for (k, _) in props {
+            let key = heap.get_str(k);
+            if key.starts_with('\u{0}')
+                || matches!(
+                    key.as_str(),
+                    "__megiIterator" | "__megiAsyncIterator" | "__megiToPrimitive"
+                )
+            {
+                continue;
+            }
+            names.push(Value::Str(heap.intern(&key)));
+        }
         return Value::Obj(heap.alloc_array(names));
     }
     let Some(key_val) = args.get(1).copied() else {

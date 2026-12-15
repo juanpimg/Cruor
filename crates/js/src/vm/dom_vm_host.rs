@@ -156,6 +156,9 @@ impl VmHost for WebDomHost {
                     &mut vm.heap,
                 )
             }
+            id @ (1214 | 1215) => {
+                super::dom_domain::handle_domain_api(id, &mut self.web_apis, args, vm)
+            }
             id @ (380..=400 | 421..=426 | 470) => super::dom_providers::handle_provider_api(
                 id,
                 this_val,
@@ -247,6 +250,7 @@ impl VmHost for WebDomHost {
                 }
                 Value::Undefined
             }
+            1223 => super::dom_browser_apis::service_worker_registrations(vm),
             439 => {
                 // navigator.serviceWorker.register(): defer evaluation of
                 // the worker script to the microtask checkpoint (the
@@ -319,6 +323,7 @@ impl VmHost for WebDomHost {
                 &self.doc,
                 &mut vm.heap,
             ),
+            1192 | 1193 => super::dom_crypto::handle_crypto_api(id, args, vm),
             451 => super::dom_shadow::attach_shadow(this_val, args, self.node_proto, &self.doc, vm),
             id @ (646..=661) => super::dom_frame_bridge::handle_frame_bridge_api(
                 id,
@@ -361,7 +366,7 @@ impl VmHost for WebDomHost {
                 &self.doc,
                 vm,
             ),
-            id @ (960..=974 | 979..=984 | 987..=989 | 1071 | 1073 | 1074) => {
+            id @ (960..=974 | 979..=984 | 987..=989 | 1071 | 1073 | 1074 | 1201) => {
                 super::dom_interface_api::handle_interface_api(
                     id,
                     this_val,

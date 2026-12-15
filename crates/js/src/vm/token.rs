@@ -152,6 +152,9 @@ pub enum TokenKind {
     CaretEq,
     Arrow,
     QuestionQuestion,
+    AmpAmpEq,
+    PipePipeEq,
+    QuestionQuestionEq,
     Eof,
 }
 

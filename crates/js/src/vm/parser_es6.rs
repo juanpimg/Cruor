@@ -2,7 +2,7 @@
 
 use super::ast::{BinOp, ClassMethod, Expr, FunctionAst, Stmt};
 use super::lexer::Lexer;
-use super::parser::{Parser, parse_program};
+use super::parser::Parser;
 use super::parser_destructure::ParsedParams;
 use super::parser_expr_helpers::decode_escapes;
 use super::token::{Span, TokenKind, VmError};
@@ -255,16 +255,14 @@ impl<'a> Parser<'a> {
                     .source
                     .get(brace_span.start as usize + 1..brace_span.end as usize - 1)
                     .unwrap_or("");
-                let mut sub = parse_program(expr_src, self.lazy)?;
-                let expr = match sub.stmts.pop() {
-                    Some(Stmt::Expr(e)) if sub.stmts.is_empty() => e,
-                    _ => {
-                        return Err(VmError::Syntax {
-                            message: "invalid expression inside template interpolation".to_owned(),
-                            offset: brace_span.start,
-                        });
-                    }
-                };
+                let mut sub = Parser::new(expr_src, 0, self.lazy)?;
+                let expr = sub.parse_expr(0)?;
+                if sub.cur.kind != TokenKind::Eof {
+                    return Err(VmError::Syntax {
+                        message: "invalid expression inside template interpolation".to_owned(),
+                        offset: brace_span.start,
+                    });
+                }
                 parts.push(expr);
                 i = (brace_span.end as usize).saturating_sub(inner_start);
                 chunk_start = i;

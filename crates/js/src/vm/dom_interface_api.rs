@@ -39,6 +39,7 @@ pub(super) const ID_BLUR: u16 = 984;
 pub(super) const ID_TEMPLATE_CONTENT_GET: u16 = 987;
 pub(super) const ID_PREFIX_GET: u16 = 988;
 pub(super) const ID_MUTATION_OBSERVER_CTOR: u16 = 989;
+pub(super) const ID_EVENT_TARGET_CTOR: u16 = 1201;
 
 /// Dispatches native ids `960..=974` (interface constructors and members).
 pub(super) fn handle_interface_api(
@@ -50,6 +51,7 @@ pub(super) fn handle_interface_api(
     vm: &mut Vm,
 ) -> Value {
     match id {
+        ID_EVENT_TARGET_CTOR => Value::Undefined,
         ID_SHADOW_ROOT_CTOR | ID_CE_CTOR => throw_named(vm, "TypeError", "Illegal constructor"),
         ID_HTML_ELEMENT_CTOR => {
             let tag = args

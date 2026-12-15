@@ -29,6 +29,7 @@ pub(super) fn install_provider_apis(
         ("cancelAnimationFrame", 419),
         ("eval", 420),
         ("addEventListener", 332),
+        ("removeEventListener", 334),
         ("dispatchEvent", 333),
     ] {
         let k = heap.intern(name);
@@ -54,7 +55,11 @@ pub(super) fn install_provider_apis(
 
     install_accessor(heap, doc_obj, "cookie", Some(424), Some(425));
     install_accessor(heap, doc_obj, "readyState", Some(426), None);
-    for (name, id) in [("addEventListener", 332_u16), ("dispatchEvent", 333)] {
+    for (name, id) in [
+        ("addEventListener", 332_u16),
+        ("removeEventListener", 334),
+        ("dispatchEvent", 333),
+    ] {
         let k = heap.intern(name);
         heap.set_prop(doc_obj, k, Value::NativeFunc(id));
     }

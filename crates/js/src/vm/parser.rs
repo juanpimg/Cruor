@@ -1,35 +1,11 @@
 //! Recursive-descent statement parser with lazy function-body skipping.
 
-use super::ast::{FunctionAst, FunctionBody, Program, Stmt, SwitchCase};
+use super::ast::{FunctionAst, FunctionBody, Stmt, SwitchCase};
 use super::lexer::Lexer;
 use super::token::{Span, Token, TokenKind, VmError};
 
-/// Parses a full top-level JavaScript program. When `lazy` is `true`, function
-/// bodies remain unparsed `Span`s until first invocation.
-pub fn parse_program(source: &str, lazy: bool) -> Result<Program, VmError> {
-    let mut parser = Parser::new(source, 0, lazy)?;
-    let mut stmts = Vec::new();
-    while parser.cur.kind != TokenKind::Eof {
-        stmts.push(parser.parse_stmt()?);
-    }
-    Ok(Program { stmts })
-}
-
-/// Parses the body inside `{ ... }` (inclusive `Span` returned by lazy parsing).
-pub fn parse_function_body(
-    source: &str,
-    body_span: Span,
-    lazy: bool,
-) -> Result<Vec<Stmt>, VmError> {
-    let mut parser = Parser::new(source, body_span.start as usize, lazy)?;
-    parser.expect(TokenKind::LBrace)?;
-    let mut stmts = Vec::new();
-    while parser.cur.kind != TokenKind::RBrace && parser.cur.kind != TokenKind::Eof {
-        stmts.push(parser.parse_stmt()?);
-    }
-    parser.expect(TokenKind::RBrace)?;
-    Ok(stmts)
-}
+pub(super) use super::parser_entry::parse_expression_source;
+pub use super::parser_entry::{parse_function_body, parse_program};
 
 #[derive(Clone)]
 pub(super) struct Parser<'a> {
@@ -46,7 +22,7 @@ pub(super) struct Parser<'a> {
 }
 
 impl<'a> Parser<'a> {
-    fn new(source: &'a str, offset: usize, lazy: bool) -> Result<Self, VmError> {
+    pub(super) fn new(source: &'a str, offset: usize, lazy: bool) -> Result<Self, VmError> {
         let mut lexer = Lexer::at_offset(source, offset);
         let cur = lexer.next_token()?;
         Ok(Self {
