@@ -55,6 +55,16 @@ fn canvas_context_exposes_prototype_methods_in_native_dom_runtime() {
 }
 
 #[test]
+fn window_self_aliases_the_global_object() {
+    let doc = megi_html::parse_document("<html><body></body></html>", false);
+    let mut rt = DomRuntime::new(doc, "https://example.test/");
+    let out = rt
+        .eval("self === window && self === globalThis && window.self === window ? 'yes' : 'no'")
+        .expect("self must alias the global object (HTML §7.1.1)");
+    assert_eq!(out, "yes");
+}
+
+#[test]
 fn dom_runtime_reads_and_mutates_real_properties() {
     let doc = megi_html::parse_document(
         "<html><head><title>Old</title></head><body><h1 id='h' class='a'>Hello</h1></body></html>",
