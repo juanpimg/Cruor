@@ -16,16 +16,15 @@ pub fn collect_background_references(
     styles: &HashMap<NodeId, ComputedStyle>,
 ) -> Vec<BackgroundReference> {
     let mut references = Vec::new();
-    for node_id in document.descendants(document.root()) {
+    crate::stylesheets::visit_nodes_in_document_order(document, |node_id| {
         // Text nodes never carry computed styles: skip them before the hash lookup.
-        if document.node(node_id).as_element().is_none() {
-            continue;
+        if document.node(node_id).as_element().is_some()
+            && let Some(style) = styles.get(&node_id)
+        {
+            push_style_background_references(node_id, style, false, &mut references);
         }
-        let Some(style) = styles.get(&node_id) else {
-            continue;
-        };
-        push_style_background_references(node_id, style, false, &mut references);
-    }
+        true
+    });
     references
 }
 

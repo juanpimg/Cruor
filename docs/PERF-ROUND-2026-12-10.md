@@ -2202,6 +2202,33 @@ IANA y tokio mantienen píxeles idénticos. Tests: `megi-render --lib`
 **196/196**, `csp_tests` **7/7**, `media_render_tests` **2/2**,
 `media_preload_tests` **1/1**; `check_arch.py` OK.
 
+### Ronda 71: recorridos DOM — visitante de una sola resolución por nodo
+
+`visit_nodes_in_document_order` resolvía cada nodo dos veces en la arena
+(`slot_of` para leer el siguiente hermano al apilar y otra vez al desapilar) y
+mantenía la lista de pendientes con dos recorridos por nivel. Ahora desciende
+al primer hijo empujando el siguiente hermano pendiente y lo recupera al
+terminar el subárbol, con una sola resolución de arena por nodo visitado, el
+mismo orden pre-order y el mismo límite por `doc.len()` ante cadenas cíclicas.
+El visitante lo usan firma de hojas, colección de hojas, metadatos de
+documento, `inline-svg`, `alt_texts`, medios, límites/fuentes de imágenes y
+`backgrounds::collect`, que además deja de materializar `Document::descendants`.
+
+Dos pasadas A/B pareadas intercaladas contra `render-r70`:
+
+| Medición | Antes | Ahora | Delta pareado |
+|---|---:|---:|---:|
+| Corpus 100: píxeles distintos | — | **0/100** (2 pasadas) | — |
+| Corpus total mediano | 94,4 / 93,1 ms | 98,4 / 97,1 ms | **−0,47 / +0,05 ms**; medio **−1,76 / −1,01** |
+| IANA `styles` | 111,2 / 111,2 ms | **104,0 / 102,1 ms** | **−7,84 / −9,26 ms** |
+| IANA `paint` | 69,7 / 67,8 ms | **64,8 / 66,4 ms** | **−5,72 / −2,97 ms** |
+| IANA total | 614,6 / 619,0 ms | **593,3 / 592,4 ms** | **−23,90 / −25,15 ms** (medio −19,45 / −25,90) |
+| tokio total | 63,5 / 62,7 ms | 63,6 / 61,6 ms | +1,69 (ruido) / −1,68 ms |
+
+IANA y tokio mantienen píxeles idénticos. Tests: nuevo test unitario del
+visitante frente a `Document::descendants`, `megi-render --lib` (incluye el test
+nuevo) y `backgrounds_tests`; `check_arch.py` OK.
+
 ## Límites
 
 - Las cifras live dependen de red/CDN; las de snapshots son deterministas.
