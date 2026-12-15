@@ -7,52 +7,9 @@
 //! equality check. The context hash is used only for selectors that read
 //! ancestor attributes/tags.
 
+use super::subject::{mix, text, text_units};
 use super::*;
 use crate::selector::{CompoundSelector, PseudoClass};
-
-/// Hashes the subject inputs that style sharing compares: namespace, local name,
-/// every attribute and the interaction state.
-pub(super) fn subject_key(doc: &Document, node: NodeId, state: u8) -> u128 {
-    let Some(element) = doc.node(node).as_element() else {
-        return 0;
-    };
-    let mut first = 0xcbf2_9ce4_8422_2325;
-    let mut second = 0x9e37_79b9_7f4a_7c15;
-    text(
-        &mut first,
-        &mut second,
-        element.namespace.uri().unwrap_or(""),
-    );
-    text(&mut first, &mut second, &element.local_name);
-    mix(
-        &mut first,
-        &mut second,
-        u64::from(element.template_contents.is_some()),
-    );
-    mix(&mut first, &mut second, u64::from(state));
-    mix(&mut first, &mut second, element.attributes.len() as u64);
-    for attribute in &element.attributes {
-        text(
-            &mut first,
-            &mut second,
-            attribute.namespace.uri().unwrap_or(""),
-        );
-        text(&mut first, &mut second, &attribute.local_name);
-        text_units(&mut first, &mut second, &attribute.value);
-    }
-    let high = first ^ (second >> 32);
-    (u128::from(high) << 64) | u128::from(second ^ (first >> 32))
-}
-
-#[inline]
-fn mix(first: &mut u64, second: &mut u64, value: u64) {
-    *first = (*first ^ value)
-        .rotate_left(27)
-        .wrapping_mul(0x9e37_79b9_7f4a_7c15);
-    *second = (*second ^ value.wrapping_add(0x1656_67b1_9e37_79f9))
-        .rotate_left(31)
-        .wrapping_mul(0x94d0_49bb_1331_11eb);
-}
 
 /// One bit of the context projection for an attribute name (ASCII-folded, like
 /// attribute-name matching).
@@ -63,47 +20,6 @@ fn attribute_hash_bit(name: &str) -> u64 {
         hash = hash.wrapping_mul(0x100_0000_01b3);
     }
     1u64 << (hash & 63)
-}
-
-/// Hashes `value` in 8-byte chunks (a deterministic Fx-style fingerprint; the
-/// hash is only a bucket selector — exact field equality still gates sharing).
-fn text(first: &mut u64, second: &mut u64, value: &str) {
-    let bytes = value.as_bytes();
-    let (chunks, remainder) = bytes.as_chunks::<8>();
-    for chunk in chunks {
-        mix(first, second, u64::from_le_bytes(*chunk));
-    }
-    if !remainder.is_empty() {
-        let mut tail = [0u8; 8];
-        tail[..remainder.len()].copy_from_slice(remainder);
-        mix(
-            first,
-            second,
-            u64::from_le_bytes(tail) ^ ((remainder.len() as u64) << 56),
-        );
-    }
-    mix(first, second, 0xff);
-}
-
-/// Hashes raw UTF-16 attribute units in four-unit chunks. Attribute equality is
-/// verified exactly by `can_share`, so collisions only cost an extra comparison.
-fn text_units(first: &mut u64, second: &mut u64, units: &[u16]) {
-    let (chunks, remainder) = units.as_chunks::<4>();
-    for chunk in chunks {
-        let packed = u64::from(chunk[0])
-            | (u64::from(chunk[1]) << 16)
-            | (u64::from(chunk[2]) << 32)
-            | (u64::from(chunk[3]) << 48);
-        mix(first, second, packed);
-    }
-    if !remainder.is_empty() {
-        let mut packed = 0u64;
-        for (index, &unit) in remainder.iter().enumerate() {
-            packed |= u64::from(unit) << (index * 16);
-        }
-        mix(first, second, packed ^ ((remainder.len() as u64) << 56));
-    }
-    mix(first, second, 0xff);
 }
 
 /// Selector features read on *ancestor* compounds, used to project the ancestor
@@ -285,37 +201,6 @@ impl ContextProjection {
         let high = first ^ (second >> 32);
         (u128::from(high) << 64) | u128::from(second ^ (first >> 32))
     }
-}
-
-/// Interaction-state bits the selector engine can read without an attribute.
-pub(super) fn state_mask(doc: &Document, node: NodeId) -> u8 {
-    let element = doc.node(node).as_element();
-    let has =
-        |name: &str| element.is_some_and(|element| element.get_attribute_units(name).is_some());
-    let state = crate::state::current();
-    let focused = match state.focused {
-        Some(focused) => focused == node,
-        None => has("data-megi-focused"),
-    };
-    let focus_visible = match state.focus_visible {
-        Some(visible) => visible == node,
-        None => match state.focused {
-            Some(focused) => focused == node,
-            None => has("data-megi-focus-visible") || focused,
-        },
-    };
-    let hovered = match state.hovered {
-        Some(hovered) => hovered == node,
-        None => has("data-megi-hover"),
-    };
-    let active = match state.active {
-        Some(active) => active == node,
-        None => has("data-megi-active"),
-    };
-    u8::from(focused)
-        | (u8::from(focus_visible) << 1)
-        | (u8::from(hovered) << 2)
-        | (u8::from(active) << 3)
 }
 
 /// Hashes the ancestor chain of `node` (excluding the node itself): namespace,

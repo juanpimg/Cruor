@@ -23,11 +23,12 @@ use super::*;
 mod key;
 mod lookup;
 mod revalidate;
+mod subject;
 
 pub(crate) use key::ContextProjection;
-use key::{state_mask, subject_key};
 use lookup::{Lookup, can_share};
 use revalidate::build_context;
+use subject::{state_mask, subject_key};
 
 /// Maximum number of sharing candidates kept in one resolution scratch.
 ///
@@ -198,7 +199,7 @@ impl SharingCache {
         let (stored_candidates, context, shadowed) = if !has_context {
             // No context selectors: revalidation is skipped by `can_share`, so the
             // candidate list is never needed for this entry.
-            (Box::default(), None, is_shadowed(collection, candidates))
+            (Box::default(), None, is_shadowed(candidates))
         } else if entry.candidates.as_ref() == candidates {
             // Identical candidate lists: the proven results and stored list move
             // verbatim (still lazy when the source never built them).
@@ -254,7 +255,6 @@ impl SharingCache {
     pub(crate) fn record(
         &mut self,
         doc: &Document,
-        collection: &StyleCollection,
         node: NodeId,
         parent_key: Option<u128>,
         candidates: &[Candidate],
@@ -287,7 +287,7 @@ impl SharingCache {
         let has_context = candidates
             .iter()
             .any(|candidate| candidate.context_dependent);
-        let shadowed = is_shadowed(collection, candidates);
+        let shadowed = is_shadowed(candidates);
         let stored_candidates = if has_context {
             candidates.to_vec().into_boxed_slice()
         } else {
@@ -366,13 +366,8 @@ fn is_shareable(doc: &Document, node: NodeId) -> bool {
 }
 
 /// Whether any candidate belongs to a shadow-tree rule.
-fn is_shadowed(collection: &StyleCollection, candidates: &[Candidate]) -> bool {
-    candidates.iter().any(|candidate| {
-        collection
-            .rules
-            .get(candidate.rule as usize)
-            .is_some_and(|rule| rule.shadow.is_some())
-    })
+fn is_shadowed(candidates: &[Candidate]) -> bool {
+    candidates.iter().any(|candidate| candidate.shadowed)
 }
 
 #[cfg(test)]
@@ -412,7 +407,7 @@ mod tests {
         let collection = StyleCollection::default();
         let mut cache = SharingCache::new();
         for &id in &ids {
-            cache.record(&doc, &collection, id, None, &[]);
+            cache.record(&doc, id, None, &[]);
         }
 
         assert_eq!(cache.recency.len(), MAX_SHARING_CANDIDATES);

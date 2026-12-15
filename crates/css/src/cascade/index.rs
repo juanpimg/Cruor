@@ -88,6 +88,8 @@ pub(crate) struct Candidate {
     /// Whether the selector reads ancestor/sibling context and therefore needs
     /// revalidation before a style-sharing record can be reused.
     pub(crate) context_dependent: bool,
+    /// Whether the selector's rule belongs to a shadow tree.
+    pub(crate) shadowed: bool,
 }
 
 /// One set of selector buckets keyed by the rightmost compound.
@@ -134,7 +136,7 @@ pub(crate) struct RuleIndex {
 
 impl RuleIndex {
     /// Adds the selectors of `rule` to the buckets for their rightmost-compound key.
-    pub(crate) fn insert(&mut self, rule: u32, selectors: &SelectorList) {
+    pub(crate) fn insert(&mut self, rule: u32, selectors: &SelectorList, shadowed: bool) {
         for (selector_index, selector) in selectors.selectors.iter().enumerate() {
             self.invalidation.record(selector);
             let candidate = Candidate {
@@ -143,6 +145,7 @@ impl RuleIndex {
                 ancestor_mask: ancestor_required_mask(selector),
                 risk: selector.sharing_risk(),
                 context_dependent: selector.depends_on_context(),
+                shadowed,
             };
             let buckets = if selector.pseudo_element().is_some() {
                 &mut self.pseudo
@@ -253,7 +256,6 @@ impl Buckets {
         let Some(element) = doc.node(node_id).as_element() else {
             return;
         };
-        let ancestor_mask = ancestor_element_mask_cached(doc, node_id, ancestor_masks);
 
         if let Some(id) = element.get_attribute_units("id")
             && let Some(rules) = self.by_id.get(id)
@@ -329,8 +331,13 @@ impl Buckets {
 
         // Prune descendant-selector candidates whose required ancestor keys are not on
         // this element's ancestor chain (a cheap Bloom test before the full match).
-        if ancestor_mask != 0 {
-            out.retain(|candidate| candidate.ancestor_mask & !ancestor_mask == 0);
+        // Most elements only pick up leaf selectors with a zero required mask; skip the
+        // ancestor-mask cache lookup and key hashing entirely in that common case.
+        if out.iter().any(|candidate| candidate.ancestor_mask != 0) {
+            let ancestor_mask = ancestor_element_mask_cached(doc, node_id, ancestor_masks);
+            if ancestor_mask != 0 {
+                out.retain(|candidate| candidate.ancestor_mask & !ancestor_mask == 0);
+            }
         }
         // Buckets are filled in source order and a single bucket has no duplicates.
         // Only combining multiple bucket extensions (or repeating a class token) needs

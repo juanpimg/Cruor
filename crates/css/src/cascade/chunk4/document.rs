@@ -284,13 +284,9 @@ pub(crate) fn resolve_single_element(
                 }
             }
             if use_style_cache {
-                scratch.sharing.record(
-                    doc,
-                    collection,
-                    node_id,
-                    parent_key_option,
-                    &scratch.candidates,
-                );
+                scratch
+                    .sharing
+                    .record(doc, node_id, parent_key_option, &scratch.candidates);
             }
         }
     }

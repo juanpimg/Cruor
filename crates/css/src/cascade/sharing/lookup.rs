@@ -111,14 +111,7 @@ pub(super) fn can_share(
         if entry.parent_key != Some(key) {
             return false;
         }
-        if entry.shadowed
-            || candidates.iter().any(|candidate| {
-                collection
-                    .rules
-                    .get(candidate.rule as usize)
-                    .is_some_and(|rule| rule.shadow.is_some())
-            })
-        {
+        if entry.shadowed || candidates.iter().any(|candidate| candidate.shadowed) {
             return false;
         }
     }

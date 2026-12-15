@@ -288,6 +288,7 @@ impl StyleCollection {
                         ancestor_mask: 0,
                         risk: selector.sharing_risk(),
                         context_dependent: selector.depends_on_context(),
+                        shadowed: rule.shadow.is_some(),
                     });
                 }
             }

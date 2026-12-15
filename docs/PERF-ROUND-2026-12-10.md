@@ -2106,6 +2106,42 @@ IANA y tokio mantienen md5 y píxeles idénticos en ambas pasadas. `megi-layout 
   **2/2** (14 ficheros exactos + errores) y tree-construction **62 suites**
   exactas.
 
+### Ronda 68: pipeline de estilos — eliminar recorridos DOM innecesarios y podar sharing/index
+
+- `resources_cascade::resolve_transition_baseline`: el escaneo de estilos inline
+  (`has_inline_timeline_hints`) se ejecutaba siempre bajo `feature = "js"` aunque
+  no hubiera snapshot pre-script ni transición que resolver (≈9,9 ms de recorrido
+  DOM en IANA sin scripting). Ahora solo corre cuando todas las comprobaciones
+  baratas previas pasan y la colección no tiene reglas `transition*`.
+- `has_inline_timeline_hints` y `stylesheet_signature` usan el visitante sin
+  asignación `visit_nodes_in_document_order` en vez de materializar `Vec<NodeId>`
+  con `Document::descendants(root)` (este último también reservaba un bitset de
+  visitados por recorrido).
+- CSS sharing: `state_mask` lee los cuatro atributos `data-megi-*` en un único
+  recorrido de atributos con rechazo rápido por primera letra; `Candidate` lleva
+  el flag `shadowed` precomputado al indexar la regla, evitando releer
+  `collection.rules[rule].shadow` en cada hit/registro/búsqueda cross-parent.
+- Índice de selectores: `Buckets::collect_cached` omite la consulta/hash de la
+  máscara Bloom de ancestros cuando ninguno de los candidatos recogidos para el
+  elemento requiere claves de ancestro (la mayoría de celdas `td`/`tr`/enlaces
+  solo recogen selectores de hoja).
+
+Dos pasadas A/B pareadas intercaladas contra `render-base68`:
+
+| Medición | Antes | Ahora | Delta pareado |
+|---|---:|---:|---:|
+| Corpus 100: md5 distintos | — | **0/100** (2 pasadas) | — |
+| Corpus total mediano | 124,8 / 111,0 ms | 119,5 / 112,1 ms | **−5,97 / −0,30 ms**; medio −1,25 / −0,11 |
+| Corpus `styles` mediano | 9,1 / 9,1 ms | 8,4 / 8,0 ms | −0,45 / −0,58 ms (medio −1,25 / −1,32) |
+| IANA `styles` | 137,4 / 137,2 ms | **111,1 / 110,9 ms** | **−26,51 / −26,21 ms** |
+| IANA total | 685,5 / 686,9 ms | **667,5 / 665,1 ms** | **−26,53 / −25,97 ms** (medio −24,08 / −29,43) |
+| tokio `styles` | 10,7 / 10,4 ms | 10,1 / 10,0 ms | −0,66 / −0,49 ms |
+| tokio total | 75,3 / 74,7 ms | 74,7 / 73,5 ms | −1,37 / −1,13 ms |
+
+IANA y tokio mantienen md5 y píxeles idénticos en ambas pasadas. Tests:
+`megi-css --lib` **258/258**, `megi-render --lib` **196/196**; `check_arch.py`
+OK y `check_parity_docs.py` OK.
+
 ## Límites
 
 - Las cifras live dependen de red/CDN; las de snapshots son deterministas.

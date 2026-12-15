@@ -220,9 +220,9 @@ fn contains_ascii_icase(haystack: &[u8], needle: &[u8]) -> bool {
 pub(crate) fn has_inline_timeline_hints(document: &Document) -> (bool, bool) {
     let mut anim = false;
     let mut trans = false;
-    for node_id in document.descendants(document.root()) {
+    crate::stylesheets::visit_nodes_in_document_order(document, |node_id| {
         let Some(el) = document.node(node_id).as_element() else {
-            continue;
+            return true;
         };
         if let Some(style) = el.get_attribute("style") {
             let bytes = style.as_bytes();
@@ -233,10 +233,11 @@ pub(crate) fn has_inline_timeline_hints(document: &Document) -> (bool, bool) {
                 trans = true;
             }
             if anim && trans {
-                break;
+                return false;
             }
         }
-    }
+        true
+    });
     (anim, trans)
 }
 

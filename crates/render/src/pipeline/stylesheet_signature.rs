@@ -24,12 +24,12 @@ pub(crate) fn stylesheet_signature(document: &Document) -> u64 {
         *hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
     };
 
-    for node_id in document.descendants(document.root()) {
+    crate::stylesheets::visit_nodes_in_document_order(document, |node_id| {
         let Some(element) = document.node(node_id).as_element() else {
-            continue;
+            return true;
         };
         if element.namespace != megi_core::Namespace::Html {
-            continue;
+            return true;
         }
         let local = element.local_name.as_str();
         if local.eq_ignore_ascii_case("base") {
@@ -67,7 +67,8 @@ pub(crate) fn stylesheet_signature(document: &Document) -> u64 {
                 }
             }
         }
-    }
+        true
+    });
     for sheet in document.adopted_style_sheets() {
         mix(&mut hash, b"A");
         mix(&mut hash, sheet.css_text().as_bytes());

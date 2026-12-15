@@ -133,7 +133,8 @@ impl StyleCollection {
             compiled.selectors.selectors = normal_selectors;
         }
         let rule_index = self.rules.len() as u32;
-        self.index.insert(rule_index, &compiled.selectors);
+        self.index
+            .insert(rule_index, &compiled.selectors, compiled.shadow.is_some());
         self.record_rule_flags(&compiled);
         self.rules.push(compiled);
     }
