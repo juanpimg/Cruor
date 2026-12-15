@@ -2503,6 +2503,28 @@ contra `render-r85`: **0/100** píxeles distintos en corpus, IANA/tokio
 idénticos, fases internas neutras como se esperaba. Tests:
 `megi-render --lib` **197/197** + binario 11/11; `check_arch.py` OK.
 
+### Ronda 85: measurer — tabla abierta de avances (un probe por hit)
+
+El caché de avances del measurer era un `HashMap<String, Vec<AdvanceEntry>>`:
+cada hit pagaba hash de la palabra + probe + desreferencia del `String` de la
+clave (dos misses de caché), y es el lookup más caliente de layout (intrínsecos
+e IFC miden cada palabra). Se sustituye por una tabla abierta propia
+(`text/advance.rs`): array de slots potencia de dos con probing lineal,
+indexado por un hash u64 de (texto, familia, tamaño, peso, italic) con
+avalancha splitmix; el hit verifica hash + campos + texto exactos antes de
+servir el ancho, así que las colisiones no pueden aliasar. La cota de bytes
+y la limpieza al desalojar familias se conservan (la tabla retiene capacidad
+al limpiar). Semántica idéntica: mismos hits, mismos anchos bit a bit.
+
+Medición dedicada intercalada de 30 pares en IANA contra el binario del HEAD
+anterior: `layout` pareado **−2,55 ms** mediana / **−3,25** medio, total
+−5,58 ms mediana. Pasada de corpus: **0/100** píxeles distintos, corpus
+`layout` −0,10 ms mediana (páginas pequeñas miden poco), IANA `layout`
+−2,69 ms mediana en esa pasada; tokio píxeles idénticos. Tests:
+`megi-layout --lib` **29/29**, `megi-render --lib` **197/197**;
+`check_arch.py` OK. De paso se retira un import sin uso en
+`block/intrinsic.rs` arrastrado de la Ronda 82.
+
 ### Experimentos estructurales descartados (medidos y revertidos)
 
 - **Slot table de máscaras de ancestros en CSS**: regresión consistente de

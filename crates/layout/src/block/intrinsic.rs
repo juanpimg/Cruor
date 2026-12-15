@@ -11,10 +11,7 @@ use megi_css::{
 };
 
 mod additive;
-use additive::{
-    additive_text_widths, contributing_child_range, is_collapsible_whitespace,
-    needs_whitespace_collapse,
-};
+use additive::{additive_text_widths, contributing_child_range, needs_whitespace_collapse};
 
 /// Approximate intrinsic content widths: `(preferred minimum, preferred maximum)`.
 ///

@@ -63,16 +63,6 @@ struct MetricsEntry {
     metrics: FontMetrics,
 }
 
-/// One cached text advance (keyed by text + font family + style fields that affect it).
-#[derive(Clone, Copy)]
-struct AdvanceEntry {
-    family_id: u64,
-    font_size: u32,
-    weight: u16,
-    italic: bool,
-    width: f32,
-}
-
 /// Memoisation tables for [`FontTextMeasurer`].
 #[derive(Default)]
 struct MeasurerCache {
@@ -82,9 +72,13 @@ struct MeasurerCache {
     next_family_id: u64,
     /// Metrics per family string; the inner list has one entry per style signature.
     metrics: HashMap<String, Vec<MetricsEntry>, FxBuildHasher>,
-    /// Advances per text; the inner list has one entry per (family, style) signature.
-    advances: HashMap<String, Vec<AdvanceEntry>, FxBuildHasher>,
-    /// Total `String` bytes currently stored as advance-cache keys.
+    /// Advance cache: open-addressing table (power-of-two slots, linear
+    /// probing) keyed by [`advance_hash`]. One slot probe replaces the old
+    /// `HashMap<String, Vec<…>>` lookup (hash + bucket + key dereference).
+    advance_slots: Vec<Option<AdvanceSlot>>,
+    /// Live entries in `advance_slots` (load-factor bound for growth).
+    advance_count: usize,
+    /// Total `String` bytes currently stored in the advance table.
     advance_bytes: usize,
     /// Last family lookup, compared by `==` before hashing the (often long) stack.
     last_family: Option<(String, u64)>,
@@ -109,8 +103,7 @@ impl MeasurerCache {
         }
         if self.families.len() >= MAX_FAMILY_CACHE_ENTRIES {
             self.families.clear();
-            self.advances.clear();
-            self.advance_bytes = 0;
+            self.clear_advances();
             self.last_family = None;
         }
         let id = self.next_family_id;
@@ -185,15 +178,8 @@ fn measure_text_with_db(
         .unwrap_or_else(|poisoned| poisoned.into_inner());
     let family_id = cache.ensure_family(font_family);
     let size_bits = font_size.to_bits();
-    if let Some(entries) = cache.advances.get(text)
-        && let Some(entry) = entries.iter().find(|entry| {
-            entry.family_id == family_id
-                && entry.font_size == size_bits
-                && entry.weight == font_weight
-                && entry.italic == font_italic
-        })
-    {
-        return entry.width;
+    if let Some(width) = cache.advance_get(text, family_id, size_bits, font_weight, font_italic) {
+        return width;
     }
     let families = &cache.families[font_family].1;
     let (weight, style) = FontTextMeasurer::weight_and_italic(font_weight, font_italic);
@@ -219,24 +205,14 @@ fn measure_text_with_db(
             _ => DefaultTextMeasurer.measure_text(text, font_family, font_size),
         }
     };
-    if cache.advance_bytes + text.len() > MAX_ADVANCE_CACHE_BYTES {
-        cache.advances.clear();
-        cache.advance_bytes = 0;
-    }
-    let entry = AdvanceEntry {
+    cache.advance_insert(
+        text.to_owned(),
         family_id,
-        font_size: size_bits,
-        weight: font_weight,
-        italic: font_italic,
+        size_bits,
+        font_weight,
+        font_italic,
         width,
-    };
-    match cache.advances.get_mut(text) {
-        Some(entries) => entries.push(entry),
-        None => {
-            cache.advance_bytes += text.len();
-            cache.advances.insert(text.to_owned(), vec![entry]);
-        }
-    }
+    );
     width
 }
 
@@ -464,6 +440,9 @@ impl std::fmt::Debug for FontTextMeasurer {
             .finish()
     }
 }
+
+mod advance;
+use advance::AdvanceSlot;
 
 #[cfg(test)]
 mod tests;
