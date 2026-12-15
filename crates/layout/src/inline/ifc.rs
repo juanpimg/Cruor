@@ -124,19 +124,16 @@ fn try_plain_text_child(
             layout_box.children.clear();
             return Some(ChildrenLayout::default());
         }
-        let line_boxes = {
-            let line_boxes = try_plain_wrapped_text_child(
-                text,
-                measurer,
-                &child_style,
-                &container_style,
-                container_width,
-                layout_box.dimensions.content.x,
-                layout_box.dimensions.content.y,
-                wrap_long_words,
-            )?;
-            line_boxes
-        };
+        let line_boxes = try_plain_wrapped_text_child(
+            text,
+            measurer,
+            &child_style,
+            &container_style,
+            container_width,
+            layout_box.dimensions.content.x,
+            layout_box.dimensions.content.y,
+            wrap_long_words,
+        )?;
         layout_box.children = line_boxes;
         return Some(ChildrenLayout::default());
     }
