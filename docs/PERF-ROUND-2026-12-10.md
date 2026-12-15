@@ -2637,6 +2637,14 @@ tres páginas. El perfil por bandas y la búsqueda de desplazamiento (±4 px)
 descartan un offset sistemático: el resto es rasterización/shaping de texto
 y regiones temáticas, la brecha de fidelidad real a cerrar.
 
+Refinamiento posterior (blur y máscara de texto): difuminar ambas capturas
+con box blur 3×3/5×5 no reduce el diff (el % con error >16 incluso sube al
+extenderse la diferencia a píxeles vecinos; la media apenas baja, p. ej.
+tokio 20,46 → 18,76), así que no es AA en bordes de glifo. Enmascarando por
+píxeles oscuros de texto, el 98,7% (iana) y 98,6% (tokio) de ellos difieren
+>16/255: prácticamente todo el texto se rasteriza distinto (cobertura y
+posiciones de glifo), la brecha dominante.
+
 ### Experimentos estructurales descartados (medidos y revertidos)
 
 - **Slot table de máscaras de ancestros en CSS**: regresión consistente de
@@ -2650,6 +2658,10 @@ y regiones temáticas, la brecha de fidelidad real a cerrar.
   además rompía píxeles (386 px) por no replicar el pivote `BoxStart` de
   `trim_trailing_collapsible_spaces`; corregido el pivote los píxeles quedaron
   idénticos pero la regresión de tiempo se mantuvo. Revertido.
+- **`append_ascii_run` con `extend` directo para valores (sin lowercase)**:
+  mediana pareada de `decode_parse` exactamente 0,00 ms en 30 pares (el
+  staging por buffer de 64 B + `push_str` ya era óptimo); píxeles idénticos.
+  Revertido por no ganar.
 - **Caché de extents por allocation en `tokenize_text`**: sin ganancia
   demostrable (layout pareado +1,29/+2,14 ms mediana en dos muestras
   dedicadas/de corpus; píxeles idénticos): el probe al `HashMap` por nodo
