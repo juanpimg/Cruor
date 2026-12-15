@@ -2422,6 +2422,26 @@ por construcción (menos locks del measurer y un `String` menos por celda
 plana). Tests: `megi-layout --lib` **28/28**, `megi-render --lib`
 **197/197**; `check_arch.py` OK.
 
+### Experimentos estructurales descartados (medidos y revertidos)
+
+- **Slot table de máscaras de ancestros en CSS**: regresión consistente de
+  `styles` en IANA (+4,5/+4,7 ms mediana en dos muestras emparejadas; corpus
+  neutro). Revertido.
+- **Fast path IFC de una línea para inline anidado** (celdas típicas de tabla):
+  con `--no-network` los iconos SVG del snapshot no decodifican (intrínseco
+  300×150 por defecto), el contenido desborda la celda y el camino general
+  envuelve a dos líneas; solo 210/1942 IFCs eran elegibles y el prescan
+  costaba más de lo que ahorraba (layout pareado +8/+9 ms). Primera versión
+  además rompía píxeles (386 px) por no replicar el pivote `BoxStart` de
+  `trim_trailing_collapsible_spaces`; corregido el pivote los píxeles quedaron
+  idénticos pero la regresión de tiempo se mantuvo. Revertido.
+- **Filas de tabla legacy en paralelo** (modo Performance, patrón
+  provisional+traducción de los hijos de bloque): píxeles idénticos en
+  secuencial y en paralelo, pero el layout empeoró +35 ms medianos pareados
+  en modo performance (contención en los mutex de `FontDatabase` al medir
+  texto con 2 workers; en este host incluso el resolver CSS paralelo ya
+  medía ~2× peor que el secuencial). Revertido.
+
 ## Límites
 
 - Las cifras live dependen de red/CDN; las de snapshots son deterministas.
