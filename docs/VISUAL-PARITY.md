@@ -465,3 +465,21 @@ mapping default framebuffer`, timeout); se conservan las referencias Firefox
 versionadas anteriores y el gate `hn_visual_parity_tests` (Chrome+Firefox)
 sigue pasando 2/2. La cobertura live sigue siendo parcial (3 sitios nuevos,
 no los 100 del manifiesto).
+
+### Paridad live ampliada con Chrome (2026-12-15, commit `70c0dd213`)
+
+Nueva pasada de `tools/live_parity.py` con **Chrome 159.0.8154.58** headless,
+Megi release con `--system-fonts`, 1024×768 y el mismo presupuesto de 3 s
+(`--site example --site tokio_rs --site suckless`; capturas temporales en
+`/tmp/opencode/live-r68/`):
+
+| Sitio | Píxeles cambiados (>16) | % | MAE RGB | Peor zona |
+|---|---:|---:|---:|---:|
+| `example` (live) | 53.539 | 6,81 % | **6,007** | (384, 384) 24,082 |
+| `tokio_rs` (live) | 69.152 | 8,79 % | **13,239** | (640, 128) 46,589 |
+| `suckless` (live) | 126.536 | 16,09 % | **20,273** | (256, 0) 78,564 |
+
+La cobertura live queda en 6 sitios medidos con Chrome vivo (estos tres más
+`lobsters`, `httpbin_forms` y `sqlite_lang`), todos con recursos externos
+reales. Son métricas de render de página publicada, no benchmarks de
+conformidad; Firefox headless sigue bloqueado por el fallo SWGL descrito.
