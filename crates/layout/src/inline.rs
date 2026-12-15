@@ -55,6 +55,9 @@ pub(crate) use inline_boxes::{
 pub(crate) use line_breaking::{
     break_into_lines, break_line_to_fit, finalize_line, split_long_words, token_advance,
 };
-pub(crate) use text::{measure_text_width, metrics_styled, shaped_width, transform_text};
+pub(crate) use text::{
+    measure_text_width, metrics_styled, shaped_width, shaped_width_with_spacing, spacing_px,
+    transform_text,
+};
 pub(crate) use token::InlineToken;
 pub(crate) use tokens::{atomic_token, collect_inline_tokens, resolve_length};

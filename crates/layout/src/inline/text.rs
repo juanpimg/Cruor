@@ -133,7 +133,7 @@ fn measure_styled(measurer: &dyn TextMeasurer, text: &str, style: &ComputedStyle
 /// Percentages resolve against the element `font-size` (a Megi extension: CSS only allows
 /// lengths, but the parser stores a [`Length`]); `auto`/`normal` are zero.
 #[inline]
-fn spacing_px(length: Length, font_size: f32) -> f32 {
+pub(crate) fn spacing_px(length: Length, font_size: f32) -> f32 {
     crate::calc::length(length, None, font_size)
 }
 
@@ -227,10 +227,28 @@ pub(crate) fn transform_text(text: &str, transform: TextTransform) -> Cow<'_, st
 /// space tokens.
 #[inline]
 pub(crate) fn shaped_width(measurer: &dyn TextMeasurer, text: &str, style: &ComputedStyle) -> f32 {
+    shaped_width_with_spacing(
+        measurer,
+        text,
+        style,
+        spacing_px(style.letter_spacing, style.font_size),
+        spacing_px(style.word_spacing, style.font_size),
+    )
+}
+
+/// [`shaped_width`] with the style's letter/word spacing already resolved, for
+/// callers that measure many runs of one style (tokenization, plain-text fast
+/// paths, intrinsic widths): resolving the spacing once per style instead of
+/// per word is a pure hoist — same inputs, same result bit for bit.
+pub(crate) fn shaped_width_with_spacing(
+    measurer: &dyn TextMeasurer,
+    text: &str,
+    style: &ComputedStyle,
+    letter_spacing: f32,
+    word_spacing: f32,
+) -> f32 {
     let base = measure_styled(measurer, text, style);
     // Fast path: no spacing overrides (the common case) skips the character scan.
-    let letter_spacing = spacing_px(style.letter_spacing, style.font_size);
-    let word_spacing = spacing_px(style.word_spacing, style.font_size);
     if letter_spacing == 0.0 && word_spacing == 0.0 {
         return base;
     }

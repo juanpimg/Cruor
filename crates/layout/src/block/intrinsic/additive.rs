@@ -11,6 +11,8 @@ pub(super) fn additive_text_widths(
     collapsed: &str,
     style: &ComputedStyle,
 ) -> (f32, f32) {
+    let letter_spacing = crate::inline::spacing_px(style.letter_spacing, style.font_size);
+    let word_spacing = crate::inline::spacing_px(style.word_spacing, style.font_size);
     let mut total = 0.0f32;
     let mut widest_word = 0.0f32;
     let mut space_width: Option<f32> = None;
@@ -19,8 +21,15 @@ pub(super) fn additive_text_widths(
     let mut index = 0usize;
     while index < bytes.len() {
         if bytes[index] == b' ' {
-            let width = *space_width
-                .get_or_insert_with(|| crate::inline::measure_text_width(measurer, " ", style));
+            let width = *space_width.get_or_insert_with(|| {
+                crate::inline::shaped_width_with_spacing(
+                    measurer,
+                    " ",
+                    style,
+                    letter_spacing,
+                    word_spacing,
+                )
+            });
             total += width;
             index += 1;
             continue;
@@ -29,7 +38,13 @@ pub(super) fn additive_text_widths(
         while index < bytes.len() && bytes[index] != b' ' {
             index += 1;
         }
-        let width = crate::inline::measure_text_width(measurer, &collapsed[start..index], style);
+        let width = crate::inline::shaped_width_with_spacing(
+            measurer,
+            &collapsed[start..index],
+            style,
+            letter_spacing,
+            word_spacing,
+        );
         total += width;
         widest_word = widest_word.max(width);
         has_word = true;

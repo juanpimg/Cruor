@@ -2525,6 +2525,23 @@ anterior: `layout` pareado **−2,55 ms** mediana / **−3,25** medio, total
 `check_arch.py` OK. De paso se retira un import sin uso en
 `block/intrinsic.rs` arrastrado de la Ronda 82.
 
+### Ronda 86: layout — spacing resuelto una vez por estilo en la medición por palabras
+
+`shaped_width` resolvía `letter-spacing`/`word-spacing` (dos `calc::length`)
+en cada palabra medida, aunque el estilo es el mismo para todo el run. Nueva
+`shaped_width_with_spacing` (la antigua delega en ella): tokenización,
+texto plano, wrap, división de palabras largas e intrínsecos aditivos
+resuelven el spacing una vez por estilo/nodo y lo pasan a cada medida. Es un
+hoist puro —mismos valores, mismas operaciones `f32`, salida bit-idéntica—
+así que el riesgo es nulo por construcción; el ahorro esperado (~1 ms de
+layout) queda dentro del ruido de la máquina: dedicada de 30 pares en IANA
+`layout` −0,53 ms mediana / −1,68 medio; pasada de corpus **0/100** píxeles
+distintos con layout plano (−0,04/+0,08) e IANA/tokio idénticos. Se conserva
+por ser estrictamente menos trabajo por medida sin cambio semántico. Tests:
+`megi-layout --lib` **29/29**, `megi-render --lib` **197/197**;
+`check_arch.py` OK (`split_long_words` se mueve a
+`inline/line_breaking/split_words.rs` por el límite de líneas).
+
 ### Experimentos estructurales descartados (medidos y revertidos)
 
 - **Slot table de máscaras de ancestros en CSS**: regresión consistente de

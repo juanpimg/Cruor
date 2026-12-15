@@ -17,12 +17,15 @@ pub(super) fn try_plain_wrapped_text_child(
     wrap_long_words: bool,
 ) -> Option<Vec<LayoutBox>> {
     if wrap_long_words
+        || child_style.text_transform != TextTransform::None
         || child_style.white_space != WhiteSpace::Normal
         || container_style.text_align == TextAlign::Justify
         || container_style.text_overflow == megi_css::TextOverflow::Ellipsis
     {
         return None;
     }
+    let letter_spacing = spacing_px(child_style.letter_spacing, child_style.font_size);
+    let word_spacing = spacing_px(child_style.word_spacing, child_style.font_size);
     struct FastToken {
         start: usize,
         end: usize,
@@ -44,8 +47,9 @@ pub(super) fn try_plain_wrapped_text_child(
             continue;
         }
         if pending_space {
-            let width =
-                *space_width.get_or_insert_with(|| measure_text_width(measurer, " ", child_style));
+            let width = *space_width.get_or_insert_with(|| {
+                shaped_width_with_spacing(measurer, " ", child_style, letter_spacing, word_spacing)
+            });
             tokens.push(FastToken {
                 start: 0,
                 end: 0,
@@ -58,7 +62,13 @@ pub(super) fn try_plain_wrapped_text_child(
         while index < bytes.len() && !matches!(bytes[index], b' ' | b'\t' | b'\r' | b'\n') {
             index += 1;
         }
-        let width = measure_text_width(measurer, &text[start..index], child_style);
+        let width = shaped_width_with_spacing(
+            measurer,
+            &text[start..index],
+            child_style,
+            letter_spacing,
+            word_spacing,
+        );
         tokens.push(FastToken {
             start,
             end: index,
@@ -67,8 +77,9 @@ pub(super) fn try_plain_wrapped_text_child(
         });
     }
     if pending_space {
-        let width =
-            *space_width.get_or_insert_with(|| measure_text_width(measurer, " ", child_style));
+        let width = *space_width.get_or_insert_with(|| {
+            shaped_width_with_spacing(measurer, " ", child_style, letter_spacing, word_spacing)
+        });
         tokens.push(FastToken {
             start: 0,
             end: 0,

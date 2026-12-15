@@ -12,13 +12,21 @@ fn flush_word(
     style_id: u32,
     line_metrics: (f32, f32),
     measurer: &dyn TextMeasurer,
+    letter_spacing: f32,
+    word_spacing: f32,
     tokens: &mut Vec<InlineToken>,
 ) {
     let (ascent, descent) = line_metrics;
     if word_start >= pool.len() {
         return;
     }
-    let width = shaped_width(measurer, &pool[word_start..], style);
+    let width = shaped_width_with_spacing(
+        measurer,
+        &pool[word_start..],
+        style,
+        letter_spacing,
+        word_spacing,
+    );
     tokens.push(InlineToken::Word {
         start: word_start,
         end: pool.len(),
@@ -74,6 +82,8 @@ pub(crate) fn tokenize_text(
     let transformed = transform_text(txt, style.text_transform);
     let txt: &str = &transformed;
     let (line_ascent, line_descent) = line_box_extents(&metrics_styled(measurer, style));
+    let letter_spacing = spacing_px(style.letter_spacing, style.font_size);
+    let word_spacing = spacing_px(style.word_spacing, style.font_size);
 
     // `pre`: no wrapping, no space collapsing. Each newline-separated run is preserved
     // verbatim (spaces included) and soft hyphens stay invisible.
@@ -89,7 +99,13 @@ pub(crate) fn tokenize_text(
                 }
             }
             if start < pool.len() {
-                let width = shaped_width(measurer, &pool[start..], style);
+                let width = shaped_width_with_spacing(
+                    measurer,
+                    &pool[start..],
+                    style,
+                    letter_spacing,
+                    word_spacing,
+                );
                 tokens.push(InlineToken::Word {
                     start,
                     end: pool.len(),
@@ -126,6 +142,8 @@ pub(crate) fn tokenize_text(
                     style_id,
                     (line_ascent, line_descent),
                     measurer,
+                    letter_spacing,
+                    word_spacing,
                     tokens,
                 );
                 word_start = pool.len();
@@ -136,8 +154,9 @@ pub(crate) fn tokenize_text(
                 continue;
             }
             if pending_collapsible_space {
-                let width = *collapsible_space_width
-                    .get_or_insert_with(|| shaped_width(measurer, " ", style));
+                let width = *collapsible_space_width.get_or_insert_with(|| {
+                    shaped_width_with_spacing(measurer, " ", style, letter_spacing, word_spacing)
+                });
                 push_collapsible_space(
                     style_id,
                     width,
@@ -163,6 +182,8 @@ pub(crate) fn tokenize_text(
                         style_id,
                         (line_ascent, line_descent),
                         measurer,
+                        letter_spacing,
+                        word_spacing,
                         tokens,
                     );
                     word_start = pool.len();
@@ -191,11 +212,14 @@ pub(crate) fn tokenize_text(
             style_id,
             (line_ascent, line_descent),
             measurer,
+            letter_spacing,
+            word_spacing,
             tokens,
         );
         if pending_collapsible_space {
-            let width =
-                *collapsible_space_width.get_or_insert_with(|| shaped_width(measurer, " ", style));
+            let width = *collapsible_space_width.get_or_insert_with(|| {
+                shaped_width_with_spacing(measurer, " ", style, letter_spacing, word_spacing)
+            });
             push_collapsible_space(
                 style_id,
                 width,
@@ -259,6 +283,8 @@ pub(crate) fn tokenize_text(
                 style_id,
                 (line_ascent, line_descent),
                 measurer,
+                letter_spacing,
+                word_spacing,
                 tokens,
             );
             word_start = pool.len();
@@ -273,6 +299,8 @@ pub(crate) fn tokenize_text(
                     style_id,
                     (line_ascent, line_descent),
                     measurer,
+                    letter_spacing,
+                    word_spacing,
                     tokens,
                 );
                 word_start = pool.len();
@@ -288,6 +316,8 @@ pub(crate) fn tokenize_text(
                     style_id,
                     (line_ascent, line_descent),
                     measurer,
+                    letter_spacing,
+                    word_spacing,
                     tokens,
                 );
                 word_start = pool.len();
@@ -296,7 +326,13 @@ pub(crate) fn tokenize_text(
                 } else {
                     let mut buf = [0u8; 4];
                     let text: &str = ch.encode_utf8(&mut buf);
-                    let width = shaped_width(measurer, text, style);
+                    let width = shaped_width_with_spacing(
+                        measurer,
+                        text,
+                        style,
+                        letter_spacing,
+                        word_spacing,
+                    );
                     tokens.push(InlineToken::Space {
                         text: ch,
                         width,
@@ -319,6 +355,8 @@ pub(crate) fn tokenize_text(
                     style_id,
                     (line_ascent, line_descent),
                     measurer,
+                    letter_spacing,
+                    word_spacing,
                     tokens,
                 );
                 word_start = pool.len();
@@ -334,12 +372,21 @@ pub(crate) fn tokenize_text(
                         style_id,
                         (line_ascent, line_descent),
                         measurer,
+                        letter_spacing,
+                        word_spacing,
                         tokens,
                     );
                     word_start = pool.len();
                     if pending_collapsible_space {
-                        let width = *collapsible_space_width
-                            .get_or_insert_with(|| shaped_width(measurer, " ", style));
+                        let width = *collapsible_space_width.get_or_insert_with(|| {
+                            shaped_width_with_spacing(
+                                measurer,
+                                " ",
+                                style,
+                                letter_spacing,
+                                word_spacing,
+                            )
+                        });
                         push_collapsible_space(
                             style_id,
                             width,
@@ -355,8 +402,15 @@ pub(crate) fn tokenize_text(
             }
             _ => {
                 if pending_collapsible_space {
-                    let width = *collapsible_space_width
-                        .get_or_insert_with(|| shaped_width(measurer, " ", style));
+                    let width = *collapsible_space_width.get_or_insert_with(|| {
+                        shaped_width_with_spacing(
+                            measurer,
+                            " ",
+                            style,
+                            letter_spacing,
+                            word_spacing,
+                        )
+                    });
                     push_collapsible_space(
                         style_id,
                         width,
@@ -378,6 +432,8 @@ pub(crate) fn tokenize_text(
                         style_id,
                         (line_ascent, line_descent),
                         measurer,
+                        letter_spacing,
+                        word_spacing,
                         tokens,
                     );
                     word_start = pool.len();
@@ -402,11 +458,14 @@ pub(crate) fn tokenize_text(
         style_id,
         (line_ascent, line_descent),
         measurer,
+        letter_spacing,
+        word_spacing,
         tokens,
     );
     if pending_collapsible_space {
-        let width =
-            *collapsible_space_width.get_or_insert_with(|| shaped_width(measurer, " ", style));
+        let width = *collapsible_space_width.get_or_insert_with(|| {
+            shaped_width_with_spacing(measurer, " ", style, letter_spacing, word_spacing)
+        });
         push_collapsible_space(
             style_id,
             width,

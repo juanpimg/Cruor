@@ -71,6 +71,8 @@ fn try_plain_text_child(
     }
     let container_style = container_style.clone();
     let child_style = child_style.clone();
+    let letter_spacing = spacing_px(child_style.letter_spacing, child_style.font_size);
+    let word_spacing = spacing_px(child_style.word_spacing, child_style.font_size);
 
     let bytes = text.as_bytes();
     let mut width = 0.0_f32;
@@ -98,8 +100,9 @@ fn try_plain_text_child(
             continue;
         }
         if pending_space {
-            let space =
-                *space_width.get_or_insert_with(|| measure_text_width(measurer, " ", &child_style));
+            let space = *space_width.get_or_insert_with(|| {
+                shaped_width_with_spacing(measurer, " ", &child_style, letter_spacing, word_spacing)
+            });
             untrimmed_width += space;
             if has_word {
                 width += space;
@@ -111,15 +114,22 @@ fn try_plain_text_child(
             index += 1;
         }
         let segment = &text[start..index];
-        let segment_width = measure_text_width(measurer, segment, &child_style);
+        let segment_width = shaped_width_with_spacing(
+            measurer,
+            segment,
+            &child_style,
+            letter_spacing,
+            word_spacing,
+        );
         untrimmed_width += segment_width;
         width += segment_width;
         has_word = true;
     }
     if pending_space {
         identity = false;
-        let space =
-            *space_width.get_or_insert_with(|| measure_text_width(measurer, " ", &child_style));
+        let space = *space_width.get_or_insert_with(|| {
+            shaped_width_with_spacing(measurer, " ", &child_style, letter_spacing, word_spacing)
+        });
         untrimmed_width += space;
     }
     if !untrimmed_width.is_finite() {
