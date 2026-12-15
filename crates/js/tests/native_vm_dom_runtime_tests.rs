@@ -65,6 +65,27 @@ fn window_self_aliases_the_global_object() {
 }
 
 #[test]
+fn performance_user_timing_entries_are_observable_in_native_dom_runtime() {
+    let doc = megi_html::parse_document("<html><body></body></html>", false);
+    let mut rt = DomRuntime::new(doc, "https://example.test/");
+    let out = rt
+        .eval(
+            "performance.mark('a');
+             performance.mark('b');
+             performance.measure('span', 'a', 'b');
+             var marks = performance.getEntriesByType('mark');
+             var measures = performance.getEntriesByName('span');
+             String([marks.length, marks[0].name, marks[0].entryType,
+                     measures.length, measures[0].entryType,
+                     typeof measures[0].duration,
+                     performance.getEntries().length,
+                     Array.isArray(performance.getEntriesByType('resource'))].join('|'));",
+        )
+        .expect("User Timing Level 2 API");
+    assert_eq!(out, "2|a|mark|1|measure|number|3|true");
+}
+
+#[test]
 fn dom_runtime_reads_and_mutates_real_properties() {
     let doc = megi_html::parse_document(
         "<html><head><title>Old</title></head><body><h1 id='h' class='a'>Hello</h1></body></html>",

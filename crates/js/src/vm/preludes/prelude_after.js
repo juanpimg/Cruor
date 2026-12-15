@@ -417,6 +417,83 @@ if (typeof document !== 'undefined') {
     Performance.prototype = { now: function () { return (typeof performance !== 'undefined' && performance.now) ? performance.now() : Date.now(); }, toJSON: function () { return {}; } };
     Performance.prototype.constructor = Performance;
   }
+  // W3C User Timing Level 2 §3: performance.mark/measure and the
+  // getEntries* accessors. Site bundles call mark() during bootstrap even when
+  // they do not inspect the entries, so missing functions abort the script.
+  if (typeof performance !== 'undefined' && typeof performance.now === 'function' &&
+      typeof performance.mark !== 'function') {
+    var userTimingEntries = [];
+    var userTimingEntry = function (name, entryType, startTime, duration, detail) {
+      var entry = {
+        name: String(name),
+        entryType: entryType,
+        startTime: startTime,
+        duration: duration
+      };
+      if (detail !== undefined) entry.detail = detail;
+      entry.toJSON = function () {
+        return { name: entry.name, entryType: entry.entryType, startTime: entry.startTime, duration: entry.duration };
+      };
+      return entry;
+    };
+    var userTimingFindMark = function (name) {
+      for (var i = userTimingEntries.length - 1; i >= 0; i -= 1) {
+        if (userTimingEntries[i].entryType === 'mark' && userTimingEntries[i].name === String(name)) {
+          return userTimingEntries[i];
+        }
+      }
+      return null;
+    };
+    var userTimingTime = function (value, fallback) {
+      if (typeof value === 'number') return value;
+      if (typeof value === 'string') {
+        var mark = userTimingFindMark(value);
+        if (mark) return mark.startTime;
+      }
+      return fallback;
+    };
+    performance.mark = function (name, options) {
+      var startTime = performance.now();
+      if (options && typeof options.startTime === 'number') startTime = options.startTime;
+      var entry = userTimingEntry(name, 'mark', startTime, 0, options && options.detail);
+      userTimingEntries.push(entry);
+      return entry;
+    };
+    performance.measure = function (name, startOrOptions, endMark) {
+      var options = startOrOptions && typeof startOrOptions === 'object' ? startOrOptions : null;
+      var now = performance.now();
+      var start = options ? userTimingTime(options.start, undefined) : userTimingTime(startOrOptions, 0);
+      var end = options ? userTimingTime(options.end, undefined) : userTimingTime(endMark, now);
+      if (start === undefined) start = 0;
+      if (end === undefined) end = start + (typeof (options && options.duration) === 'number' ? options.duration : 0);
+      if (!options && typeof startOrOptions === 'undefined' && typeof endMark === 'undefined') {
+        start = 0;
+        end = now;
+      }
+      var entry = userTimingEntry(name, 'measure', start, Math.max(0, end - start), options && options.detail);
+      userTimingEntries.push(entry);
+      return entry;
+    };
+    performance.clearMarks = function (name) {
+      userTimingEntries = userTimingEntries.filter(function (entry) {
+        return entry.entryType !== 'mark' || (typeof name !== 'undefined' && entry.name !== String(name));
+      });
+    };
+    performance.clearMeasures = function (name) {
+      userTimingEntries = userTimingEntries.filter(function (entry) {
+        return entry.entryType !== 'measure' || (typeof name !== 'undefined' && entry.name !== String(name));
+      });
+    };
+    performance.getEntries = function () { return userTimingEntries.slice(); };
+    performance.getEntriesByType = function (type) {
+      return userTimingEntries.filter(function (entry) { return entry.entryType === type; });
+    };
+    performance.getEntriesByName = function (name, type) {
+      return userTimingEntries.filter(function (entry) {
+        return entry.name === String(name) && (typeof type === 'undefined' || entry.entryType === type);
+      });
+    };
+  }
   if (typeof WritableStream === 'undefined') {
     globalThis.WritableStream = class WritableStream {
       constructor() { this.locked = false; }
