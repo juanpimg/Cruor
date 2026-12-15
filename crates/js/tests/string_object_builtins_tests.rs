@@ -61,3 +61,22 @@ fn object_prototype_to_string_tags_common_values() {
         "[object Null]|[object Undefined]|[object Boolean]|[object Number]|[object String]|[object Array]|[object Object]|[object Function]"
     );
 }
+
+#[test]
+fn string_from_code_point_encodes_code_points_and_rejects_invalid_values() {
+    let mut vm = Vm::new();
+    let result = vm
+        .eval(
+            "let invalid = []; \
+             for (const value of [-1, 1.5, 0x110000, Infinity, NaN]) { \
+                 try { String.fromCodePoint(value); } catch (e) { invalid.push(e.name); } \
+             } \
+             String.fromCodePoint(65, 0x1F600) + ':' + String.fromCodePoint(0x1F600).length \
+                 + '|' + invalid.join(',');",
+        )
+        .expect("String.fromCodePoint (ECMA-262 §21.1.2.2)");
+    assert_eq!(
+        result.format(&vm.heap),
+        "A😀:2|RangeError,RangeError,RangeError,RangeError,RangeError"
+    );
+}

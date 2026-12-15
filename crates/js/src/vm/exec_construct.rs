@@ -37,6 +37,29 @@ impl Vm {
                 self.regs[base + dst as usize] = res;
                 Ok(())
             }
+            Value::NativeFunc(1161) => {
+                let args = self.regs[args_begin..args_begin + argc].to_vec();
+                let res = super::exec_data_view::data_view_builtin(
+                    1161,
+                    Value::Undefined,
+                    &args,
+                    &mut self.heap,
+                    self.global_obj,
+                );
+                self.regs[base + dst as usize] = res;
+                Ok(())
+            }
+            Value::NativeFunc(id @ (1178 | 1179)) => {
+                let args = self.regs[args_begin..args_begin + argc].to_vec();
+                let res = super::exec_text_codec::text_codec_builtin(
+                    id,
+                    Value::Undefined,
+                    &args,
+                    &mut self.heap,
+                );
+                self.regs[base + dst as usize] = res;
+                Ok(())
+            }
             Value::NativeFunc(id @ (13 | 14 | 15 | 46)) => {
                 // `new String/Number/Boolean(x)` returns a wrapper object.
                 let primitive = self.call_native(id, Value::Undefined, args_begin, argc);
@@ -102,7 +125,7 @@ impl Vm {
                     pc: 0,
                     base: new_base,
                     this_val: Value::Obj(this_obj),
-                    ret_dst: dst,
+                    ret_dst: usize::from(dst),
                     try_depth: self.try_stack.len(),
                     env: captured_env,
                     func_id: Some(func_id),
@@ -452,41 +475,5 @@ impl Vm {
             }
             _ => Value::Undefined,
         }
-    }
-
-    /// ECMA-262 §12.5.6: built-in constructor objects report "function".
-    pub(super) fn typeof_value(&mut self, value: Value) -> &'static str {
-        // ECMA-262 §28.2: typeof a Proxy matches the type of its target.
-        if let Value::Obj(id) = value
-            && let Some(target) = self.heap.find_prop_name(id, "proxy")
-        {
-            return self.typeof_value(target);
-        }
-        if let Value::Obj(id) = value {
-            for (marker, name) in [("__megiSymbol", "symbol"), ("__megiBigInt", "bigint")] {
-                let key = self.heap.intern(marker);
-                if self.heap.get_prop(id, key).is_some() {
-                    return name;
-                }
-            }
-        }
-        if self.marked_constructor(value).is_some() {
-            "function"
-        } else {
-            value.typeof_str()
-        }
-    }
-
-    pub(super) fn marked_constructor(&mut self, object: Value) -> Option<u16> {
-        let Value::Obj(id) = object else {
-            return None;
-        };
-        let key = self.heap.intern("__megiCtor");
-        self.heap
-            .get_prop(id, key)
-            .and_then(|(value, _)| match value {
-                Value::NativeFunc(marker @ (241..=256)) => Some(marker),
-                _ => None,
-            })
     }
 }

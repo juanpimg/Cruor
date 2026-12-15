@@ -35,6 +35,9 @@ pub(super) fn listener_gc_roots(st: &NativeHostState, roots: &mut Vec<Value>) {
     if let Some(proto) = st.class_list_proto {
         roots.push(Value::Obj(proto));
     }
+    if let Some(proto) = st.canvas_ctx_proto {
+        roots.push(Value::Obj(proto));
+    }
     for funcs in st.listeners.values() {
         roots.extend(funcs.iter().map(|entry| Value::Func(entry.func)));
         roots.extend(

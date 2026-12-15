@@ -147,6 +147,10 @@ impl<'a> Compiler<'a> {
             AssignOp::BitOrAssign => Op::BitOr { dst, lhs: cur, rhs },
             AssignOp::BitAndAssign => Op::BitAnd { dst, lhs: cur, rhs },
             AssignOp::BitXorAssign => Op::BitXor { dst, lhs: cur, rhs },
+            AssignOp::ShlAssign => Op::Shl { dst, lhs: cur, rhs },
+            AssignOp::ShrAssign => Op::Shr { dst, lhs: cur, rhs },
+            AssignOp::UshrAssign => Op::Ushr { dst, lhs: cur, rhs },
+            AssignOp::PowAssign => Op::Pow { dst, lhs: cur, rhs },
             AssignOp::Assign => unreachable!(),
         };
         self.chunk.emit(compound);
@@ -261,6 +265,40 @@ impl<'a> Compiler<'a> {
         }
     }
 
+    pub(super) fn assign_target_from(
+        &mut self,
+        target: &AssignTarget,
+        src: u16,
+    ) -> Result<(), VmError> {
+        let reference = self.eval_target_ref(target)?;
+        self.write_ref(&reference, src)
+    }
+
+    pub(super) fn assign_expression_target_from(
+        &mut self,
+        target: &Expr,
+        src: u16,
+    ) -> Result<(), VmError> {
+        let target = match target {
+            Expr::Ident(name) => AssignTarget::Ident(name.clone()),
+            Expr::Member { object, prop } => AssignTarget::Member {
+                object: object.clone(),
+                prop: prop.clone(),
+            },
+            Expr::Index { object, index } => AssignTarget::Index {
+                object: object.clone(),
+                index: index.clone(),
+            },
+            _ => {
+                return Err(VmError::Syntax {
+                    message: "invalid assignment target".to_owned(),
+                    offset: 0,
+                });
+            }
+        };
+        self.assign_target_from(&target, src)
+    }
+
     pub(super) fn compile_call(
         &mut self,
         callee: &Expr,
@@ -320,6 +358,17 @@ impl<'a> Compiler<'a> {
             self.chunk.emit(Op::LoadUndef(callee_reg));
             let after = self.chunk.code.len() as u32;
             self.chunk.patch_jump(done, after);
+        } else if let Expr::Index { object, index } = callee {
+            // ECMA-262 §13.3.2: `base[key]()` calls with `base` as the
+            // `this` value, just like a dotted member call.
+            self.compile_expr_into(object, this_reg)?;
+            let idx_reg = self.alloc_temp();
+            self.compile_expr_into(index, idx_reg)?;
+            self.chunk.emit(Op::GetIndex {
+                dst: callee_reg,
+                obj: this_reg,
+                idx: idx_reg,
+            });
         } else if let Expr::SuperMember { prop } = callee {
             self.chunk.emit(Op::LoadThis(this_reg));
             let key = self.heap.intern(prop);

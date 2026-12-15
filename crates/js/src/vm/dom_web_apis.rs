@@ -55,6 +55,7 @@ pub(super) fn install_web_apis(
 
     install_accessor(heap, node_proto, "classList", Some(364), None);
     install_accessor(heap, node_proto, "style", Some(365), None);
+    install_accessor(heap, node_proto, "dataset", Some(1184), None);
 
     let cl_proto = install_proto_obj(
         heap,
@@ -258,6 +259,12 @@ pub(super) fn handle_web_api(
                 heap.set_prop(obj, mk, Value::Bool(true));
             }
             Value::Obj(obj)
+        }
+        1184 => {
+            let Some(nid) = node_from(this_val, heap) else {
+                return Value::Undefined;
+            };
+            super::dom_style::dataset_snapshot(heap, doc, nid)
         }
         366..=370 => handle_class_list(id, this_val, args, doc, heap),
         371..=375 | 501..=512 | 613 | 800..=861 | 1000..=1061 | 1110 | 1111 => {

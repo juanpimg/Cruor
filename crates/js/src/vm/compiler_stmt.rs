@@ -24,7 +24,15 @@ impl<'a> Compiler<'a> {
                 } else {
                     self.chunk.emit(Op::LoadUndef(tmp));
                 }
-                self.def_ident(name, tmp);
+                if self.loop_lexical_env && !self.uses_env {
+                    let sid = self.heap.intern(name);
+                    self.chunk.emit(Op::DefLex {
+                        name: sid,
+                        src: tmp,
+                    });
+                } else {
+                    self.def_ident(name, tmp);
+                }
             }
             Stmt::Block(stmts) => {
                 // No hoisting here on purpose: braced-block function
@@ -74,25 +82,47 @@ impl<'a> Compiler<'a> {
                 }
                 self.chunk.emit(Op::Return(reg));
             }
-            Stmt::Break => {
+            Stmt::Labeled { label, body } => self.compile_labeled(label, body)?,
+            Stmt::Break(label) => {
                 let jmp = self.chunk.emit(Op::Jump(0));
-                let loop_ctx = self.loops.last_mut().ok_or_else(|| VmError::Syntax {
-                    message: "'break' outside loop".to_owned(),
+                let loop_ctx = if let Some(label) = label {
+                    self.loops
+                        .iter_mut()
+                        .rev()
+                        .find(|ctx| ctx.label.as_deref() == Some(label.as_str()))
+                } else {
+                    self.loops
+                        .iter_mut()
+                        .rev()
+                        .find(|ctx| !ctx.is_labeled_block)
+                }
+                .ok_or_else(|| VmError::Syntax {
+                    message: match label {
+                        Some(label) => format!("undefined label '{label}'"),
+                        None => "'break' outside loop".to_owned(),
+                    },
                     offset: 0,
                 })?;
                 loop_ctx.break_jumps.push(jmp);
             }
-            Stmt::Continue => {
+            Stmt::Continue(label) => {
                 let jmp = self.chunk.emit(Op::Jump(0));
-                let loop_ctx = self
-                    .loops
-                    .iter_mut()
-                    .rev()
-                    .find(|ctx| !ctx.is_switch)
-                    .ok_or_else(|| VmError::Syntax {
-                        message: "'continue' outside loop".to_owned(),
-                        offset: 0,
-                    })?;
+                let loop_ctx = if let Some(label) = label {
+                    self.loops.iter_mut().rev().find(|ctx| {
+                        !ctx.is_switch
+                            && !ctx.is_labeled_block
+                            && ctx.label.as_deref() == Some(label.as_str())
+                    })
+                } else {
+                    self.loops.iter_mut().rev().find(|ctx| !ctx.is_switch)
+                }
+                .ok_or_else(|| VmError::Syntax {
+                    message: match label {
+                        Some(label) => format!("undefined label '{label}'"),
+                        None => "'continue' outside loop".to_owned(),
+                    },
+                    offset: 0,
+                })?;
                 loop_ctx.continue_jumps.push(jmp);
             }
             Stmt::Throw(expr) => {
@@ -118,6 +148,37 @@ impl<'a> Compiler<'a> {
         }
         self.next_temp = saved;
         Ok(())
+    }
+
+    fn compile_labeled(&mut self, label: &str, body: &Stmt) -> Result<(), VmError> {
+        let is_loop = matches!(
+            body,
+            Stmt::While { .. }
+                | Stmt::DoWhile { .. }
+                | Stmt::For { .. }
+                | Stmt::ForIn { .. }
+                | Stmt::ForOf { .. }
+        );
+        if is_loop {
+            let previous = self.pending_loop_label.replace(label.to_owned());
+            let result = self.compile_stmt(body);
+            self.pending_loop_label = previous;
+            return result;
+        }
+        self.loops.push(LoopCtx {
+            break_jumps: Vec::new(),
+            continue_jumps: Vec::new(),
+            is_switch: true,
+            label: Some(label.to_owned()),
+            is_labeled_block: true,
+        });
+        let result = self.compile_stmt(body);
+        let ctx = self.loops.pop().expect("pushed label");
+        let end_pc = self.chunk.code.len() as u32;
+        for jmp in ctx.break_jumps {
+            self.chunk.patch_jump(jmp, end_pc);
+        }
+        result
     }
 
     fn compile_if(
@@ -190,6 +251,8 @@ impl<'a> Compiler<'a> {
             break_jumps: Vec::new(),
             continue_jumps: Vec::new(),
             is_switch: false,
+            label: self.pending_loop_label.take(),
+            is_labeled_block: false,
         });
         self.compile_stmt(body)?;
         let ctx = self.loops.pop().expect("pushed loop");
@@ -235,6 +298,8 @@ impl<'a> Compiler<'a> {
             break_jumps: Vec::new(),
             continue_jumps: Vec::new(),
             is_switch: false,
+            label: self.pending_loop_label.take(),
+            is_labeled_block: false,
         });
         self.compile_stmt(body)?;
         let ctx = self.loops.pop().expect("pushed loop");
@@ -264,6 +329,8 @@ impl<'a> Compiler<'a> {
             break_jumps: Vec::new(),
             continue_jumps: Vec::new(),
             is_switch: false,
+            label: self.pending_loop_label.take(),
+            is_labeled_block: false,
         });
         self.compile_stmt(body)?;
         let ctx = self.loops.pop().expect("pushed loop");
@@ -315,6 +382,8 @@ impl<'a> Compiler<'a> {
             break_jumps: Vec::new(),
             continue_jumps: Vec::new(),
             is_switch: true,
+            label: None,
+            is_labeled_block: false,
         });
         let mut case_pcs = Vec::with_capacity(cases.len());
         for case in cases {

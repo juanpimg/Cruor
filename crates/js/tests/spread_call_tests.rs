@@ -37,3 +37,16 @@ fn spread_call_works_with_native_arguments() {
         .expect("spread call expands into a native function");
     assert_eq!(result, Value::Int(5));
 }
+
+#[test]
+fn super_call_accepts_spread_arguments() {
+    let mut vm = megi_js::vm::Vm::new();
+    let result = vm
+        .eval(
+            "class Base { constructor(...xs) { this.args = xs; } } \
+             class Child extends Base { constructor(...xs) { super(...xs); } } \
+             let c = new Child(1, 2, 3); c.args.join(',');",
+        )
+        .expect("spread in super() call");
+    assert_eq!(result, megi_js::vm::Value::Str(vm.heap.intern("1,2,3")));
+}

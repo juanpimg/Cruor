@@ -74,6 +74,7 @@ impl Vm {
                     bound_this: Some(this_arg),
                     bound_args: partial.to_vec(),
                     super_ctor: None,
+                    super_native: None,
                     props: Some(marker),
                 });
                 Ok(Value::Func(marker_id))
@@ -105,6 +106,7 @@ impl Vm {
             bound_this,
             bound_args,
             super_ctor: None,
+            super_native: None,
             props: Some(marker),
         });
         Value::Func(marker_id)

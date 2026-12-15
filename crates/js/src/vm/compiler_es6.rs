@@ -24,6 +24,7 @@ impl<'a> Compiler<'a> {
                 params,
                 body: FunctionBody::Eager(vec![Stmt::Expr(Expr::SuperCall { args })]),
                 is_async: false,
+                is_arrow: false,
             }
         } else {
             FunctionAst {
@@ -31,6 +32,7 @@ impl<'a> Compiler<'a> {
                 params: Vec::new(),
                 body: FunctionBody::Eager(Vec::new()),
                 is_async: false,
+                is_arrow: false,
             }
         };
 
@@ -112,6 +114,15 @@ impl<'a> Compiler<'a> {
     }
 
     pub(super) fn compile_super_call(&mut self, args: &[Expr], dst: u16) -> Result<(), VmError> {
+        if args.iter().any(|arg| matches!(arg, Expr::Spread(_))) {
+            let args_reg = self.alloc_temp();
+            self.compile_array_literal(args, args_reg)?;
+            self.chunk.emit(Op::SuperCallSpread {
+                dst,
+                args: args_reg,
+            });
+            return Ok(());
+        }
         let arg_count = args.len() as u16;
         let arg_start = self.alloc_consecutive(arg_count);
         for (i, arg) in args.iter().enumerate() {
@@ -191,10 +202,11 @@ pub(super) fn stmts_have_nested_func(stmts: &[Stmt]) -> bool {
                 || catch_body.as_deref().is_some_and(stmts_have_nested_func)
                 || finally_body.as_deref().is_some_and(stmts_have_nested_func)
         }
+        Stmt::Labeled { body, .. } => stmts_have_nested_func(std::slice::from_ref(body)),
         Stmt::VarDecl { init: None, .. }
         | Stmt::Return(None)
-        | Stmt::Break
-        | Stmt::Continue
+        | Stmt::Break(_)
+        | Stmt::Continue(_)
         | Stmt::Empty => false,
     })
 }
@@ -218,6 +230,9 @@ fn expr_has_nested_func(expr: &Expr) -> bool {
             expr_has_nested_func(lhs) || expr_has_nested_func(rhs)
         }
         Expr::Assign { value, .. } => expr_has_nested_func(value),
+        Expr::DestructureAssign { target, value } => {
+            expr_has_nested_func(value) || expr_has_nested_func(target)
+        }
         Expr::Conditional {
             cond,
             then_expr,

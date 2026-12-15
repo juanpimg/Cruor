@@ -334,6 +334,16 @@ impl Parser<'_> {
         self.destr_seq += 1;
         name
     }
+
+    /// Parses the binding pattern of a `for (let [a] of xs)` header and
+    /// desugars it to a hidden binding plus per-iteration body declarations.
+    pub(super) fn parse_for_binding_pattern(&mut self) -> Result<(String, Vec<Stmt>), VmError> {
+        let pattern = self.parse_binding_pattern()?;
+        let temp = self.binding_temp();
+        let mut decls = Vec::new();
+        self.desugar_binding(pattern, Expr::Ident(temp.clone()), &mut decls)?;
+        Ok((temp, decls))
+    }
 }
 
 /// Formal parameters plus the binding-pattern initialisers that must run

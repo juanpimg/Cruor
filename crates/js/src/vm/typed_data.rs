@@ -10,6 +10,7 @@ pub(super) const KIND_UINT16: u8 = 5;
 pub(super) const KIND_INT16: u8 = 6;
 pub(super) const KIND_UINT32: u8 = 7;
 pub(super) const KIND_INT8: u8 = 8;
+pub(super) const KIND_DATA_VIEW: u8 = 9;
 
 /// Numeric value read from a `TypedArray` slot.
 #[derive(Clone, Copy, Debug)]
@@ -47,7 +48,7 @@ pub(super) fn typed_prop(bytes: &[u8], kind: u8, name: &str, byte_offset: i32) -
     if name == "byteLength" {
         return Some(bytes.len() as i32);
     }
-    if name == "length" && kind != KIND_ARRAY_BUFFER {
+    if name == "length" && kind != KIND_ARRAY_BUFFER && kind != KIND_DATA_VIEW {
         return Some((bytes.len() / elem_size(kind)) as i32);
     }
     if name == "byteOffset" && kind != KIND_ARRAY_BUFFER {

@@ -1,10 +1,10 @@
 //! Primary-expression parsing (parens/arrows, arrays, objects) for the
 //! native JS VM. Split from `parser_expr` for the per-file size cap.
 
-use super::ast::{Expr, FunctionAst, FunctionBody, Stmt};
+use super::ast::{AssignOp, AssignTarget, Expr, FunctionAst, FunctionBody, Stmt};
 use super::parser::Parser;
 use super::parser_destructure::ParsedParams;
-use super::parser_expr_helpers::{decode_identifier, unescape_string};
+use super::parser_expr_helpers::{decode_identifier, parse_number, unescape_string};
 use super::token::{TokenKind, VmError};
 
 impl<'a> Parser<'a> {
@@ -48,6 +48,7 @@ impl<'a> Parser<'a> {
             params,
             body,
             is_async: false,
+            is_arrow: true,
         })
     }
 
@@ -112,10 +113,20 @@ impl<'a> Parser<'a> {
                 }
                 continue;
             }
+            // ES2015 §14.3: generator method definitions (`*name() {}`).
+            // Generator semantics are lowered to a synchronous function by
+            // this VM subset; the leading `*` still has to be accepted.
+            let is_generator = self.eat(TokenKind::Star)?;
             if self.cur.kind == TokenKind::LBracket {
                 self.advance()?;
                 let key = self.parse_expr(0)?;
                 self.expect(TokenKind::RBracket)?;
+                if is_generator && self.cur.kind != TokenKind::LParen {
+                    return Err(VmError::Syntax {
+                        message: "expected '(' after generator method name".to_owned(),
+                        offset: self.cur.span.start,
+                    });
+                }
                 let value = if self.cur.kind == TokenKind::LParen {
                     let ParsedParams { params, prologue } = self.parse_param_list()?;
                     let body = self.parse_func_body_with_prologue(prologue, false)?;
@@ -124,6 +135,7 @@ impl<'a> Parser<'a> {
                         params,
                         body,
                         is_async: false,
+                        is_arrow: false,
                     })
                 } else {
                     self.expect(TokenKind::Colon)?;
@@ -165,6 +177,7 @@ impl<'a> Parser<'a> {
                                     params,
                                     body,
                                     is_async: false,
+                                    is_arrow: false,
                                 }),
                             ));
                             if !self.eat(TokenKind::Comma)? {
@@ -186,6 +199,16 @@ impl<'a> Parser<'a> {
                 TokenKind::String => {
                     let tok = self.advance()?;
                     (unescape_string(self.slice(tok.span)), false)
+                }
+                TokenKind::Number => {
+                    let tok = self.advance()?;
+                    let raw = self.slice(tok.span);
+                    let raw = raw.strip_suffix('n').unwrap_or(raw);
+                    let value = parse_number(raw).ok_or_else(|| VmError::Syntax {
+                        message: "invalid number".to_owned(),
+                        offset: tok.span.start,
+                    })?;
+                    (format!("{value}"), false)
                 }
                 // ES2020 §12.2.1: keywords are valid property names.
                 TokenKind::Var
@@ -230,7 +253,13 @@ impl<'a> Parser<'a> {
                     });
                 }
             };
-            let val = if shorthand && self.cur.kind == TokenKind::LParen {
+            if is_generator && self.cur.kind != TokenKind::LParen {
+                return Err(VmError::Syntax {
+                    message: "expected '(' after generator method name".to_owned(),
+                    offset: self.cur.span.start,
+                });
+            }
+            let val = if self.cur.kind == TokenKind::LParen {
                 // ES2015 §14.3: concise method definition. The parser already
                 // has the key; parse the parameter list and function body here
                 // instead of emitting a shorthand identifier.
@@ -241,7 +270,18 @@ impl<'a> Parser<'a> {
                     params,
                     body,
                     is_async: false,
+                    is_arrow: false,
                 })
+            } else if shorthand && self.cur.kind == TokenKind::Eq {
+                // Assignment-pattern default (`{a = 1}`), valid only when the
+                // object literal is later used as a destructuring target.
+                self.advance()?;
+                let default = self.parse_expr(1)?;
+                Expr::Assign {
+                    target: AssignTarget::Ident(key.clone()),
+                    op: AssignOp::Assign,
+                    value: Box::new(default),
+                }
             } else if shorthand {
                 Expr::Ident(key.clone())
             } else {

@@ -267,9 +267,9 @@ impl Vm {
         if let Some(caller) = self.frames.last() {
             let caller_base = caller.base;
             self.regs.truncate(popped.base);
-            self.regs[caller_base + popped.ret_dst as usize] = promise;
+            self.regs[caller_base + popped.ret_dst] = promise;
         } else {
-            self.set_reg(popped.ret_dst as usize, promise);
+            self.set_reg(popped.ret_dst, promise);
         }
         let mut continuation = AsyncContinuation {
             frame: CallFrame {

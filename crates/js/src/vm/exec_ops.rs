@@ -377,6 +377,7 @@ impl Vm {
             Op::PopEnv => self.exec_pop_env(),
             Op::DefLex { name, src } => self.exec_def_lex(frame, name, src),
             Op::MakeClosure { dst, func } => self.exec_make_closure(frame, dst, func),
+            Op::MakeArrowClosure { dst, func } => self.exec_make_arrow_closure(frame, dst, func),
             Op::Construct {
                 dst,
                 callee,
@@ -396,6 +397,7 @@ impl Vm {
                 arg_start,
                 arg_count,
             } => self.exec_super_call(frame, dst, arg_start, arg_count)?,
+            Op::SuperCallSpread { dst, args } => self.exec_super_call_spread(frame, dst, args)?,
             Op::SuperGet { dst, key } => self.exec_super_get(frame, dst, key),
             _ => unreachable!("extracted opcode group must be dispatched above"),
         }

@@ -61,6 +61,7 @@ impl<'a> Parser<'a> {
             params,
             body,
             is_async,
+            is_arrow: false,
         })
     }
 

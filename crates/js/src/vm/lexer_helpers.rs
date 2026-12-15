@@ -22,7 +22,14 @@ pub(super) fn is_operand_end(kind: TokenKind) -> bool {
 
 /// Whether a `/` at this point of a skipped body opens a regex literal:
 /// true unless the previous significant token clearly ends an expression.
-pub(super) fn regex_allowed_here(prev_byte: Option<u8>, prev_word: &[u8]) -> bool {
+pub(super) fn regex_allowed_here(
+    prev_byte: Option<u8>,
+    prev_word: &[u8],
+    after_control_paren: bool,
+) -> bool {
+    if after_control_paren {
+        return true;
+    }
     match prev_byte {
         None => true,
         Some(b) if b.is_ascii_alphanumeric() || b == b'_' || b == b'$' => matches!(

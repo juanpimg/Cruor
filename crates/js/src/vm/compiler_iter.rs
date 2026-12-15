@@ -2,7 +2,7 @@
 //!
 //! Split out of `compiler_stmt.rs` to respect the AGENTS.md §4 size cap.
 
-use super::ast::{Expr, Stmt};
+use super::ast::{AssignOp, Expr, Stmt};
 use super::bytecode::Op;
 use super::compiler::{Compiler, LoopCtx};
 use super::token::VmError;
@@ -95,8 +95,14 @@ impl<'a> Compiler<'a> {
             break_jumps: Vec::new(),
             continue_jumps: Vec::new(),
             is_switch: false,
+            label: self.pending_loop_label.take(),
+            is_labeled_block: false,
         });
-        self.compile_stmt(body)?;
+        let previous_loop_env = self.loop_lexical_env;
+        self.loop_lexical_env = previous_loop_env || per_iteration;
+        let body_result = self.compile_stmt(body);
+        self.loop_lexical_env = previous_loop_env;
+        body_result?;
         let ctx = self.loops.pop().expect("pushed loop");
         if let Some((_, previous)) = local_loop_reg {
             match previous {
@@ -243,8 +249,14 @@ impl<'a> Compiler<'a> {
             break_jumps: Vec::new(),
             continue_jumps: Vec::new(),
             is_switch: false,
+            label: self.pending_loop_label.take(),
+            is_labeled_block: false,
         });
-        self.compile_stmt(body)?;
+        let previous_loop_env = self.loop_lexical_env;
+        self.loop_lexical_env = previous_loop_env || per_iteration;
+        let body_result = self.compile_stmt(body);
+        self.loop_lexical_env = previous_loop_env;
+        body_result?;
         let ctx = self.loops.pop().expect("pushed loop");
         if let Some((_, previous)) = local_loop_reg {
             match previous {
@@ -281,5 +293,146 @@ impl<'a> Compiler<'a> {
             self.chunk.patch_jump(bjmp, break_pc);
         }
         Ok(())
+    }
+
+    pub(super) fn compile_destructure_assign(
+        &mut self,
+        target: &Expr,
+        value: &Expr,
+        dst: u16,
+    ) -> Result<(), VmError> {
+        let src = self.alloc_temp();
+        self.compile_expr_into(value, src)?;
+        if dst != src {
+            self.chunk.emit(Op::Move { dst, src });
+        }
+        self.compile_pattern_binding(target, src)
+    }
+
+    fn compile_pattern_binding(&mut self, pattern: &Expr, src: u16) -> Result<(), VmError> {
+        match pattern {
+            Expr::Ident(_) | Expr::Member { .. } | Expr::Index { .. } => {
+                self.assign_expression_target_from(pattern, src)
+            }
+            Expr::Assign {
+                target,
+                op: AssignOp::Assign,
+                value,
+            } => {
+                let chosen = self.compile_pattern_default(src, value)?;
+                self.assign_target_from(target, chosen)
+            }
+            Expr::DestructureAssign { target, value } => {
+                let chosen = self.compile_pattern_default(src, value)?;
+                self.compile_pattern_binding(target, chosen)
+            }
+            Expr::Array(items) => {
+                let index = self.alloc_temp();
+                let one = self.alloc_temp();
+                self.chunk.emit(Op::LoadInt { dst: index, val: 0 });
+                self.chunk.emit(Op::LoadInt { dst: one, val: 1 });
+                for item in items {
+                    if let Expr::Spread(inner) = item {
+                        let rest = self.compile_array_slice(src, index);
+                        self.compile_pattern_binding(inner, rest)?;
+                        continue;
+                    }
+                    if !matches!(item, Expr::Undefined) {
+                        let value = self.alloc_temp();
+                        self.chunk.emit(Op::GetIndex {
+                            dst: value,
+                            obj: src,
+                            idx: index,
+                        });
+                        self.compile_pattern_binding(item, value)?;
+                    }
+                    self.chunk.emit(Op::Add {
+                        dst: index,
+                        lhs: index,
+                        rhs: one,
+                    });
+                }
+                Ok(())
+            }
+            Expr::Object(entries) => {
+                for (key, pattern) in entries {
+                    if key == "\u{0}spread" {
+                        return Err(VmError::Type(
+                            "object rest in assignment pattern is not supported".to_owned(),
+                        ));
+                    }
+                    if key == "\u{0}computed" {
+                        return Err(VmError::Type(
+                            "computed property in assignment pattern is not supported".to_owned(),
+                        ));
+                    }
+                    let value = self.alloc_temp();
+                    let prop = self.heap.intern(key);
+                    let ic = self.chunk.alloc_ic();
+                    self.chunk.emit(Op::GetProp {
+                        dst: value,
+                        obj: src,
+                        key: prop,
+                        ic,
+                    });
+                    self.compile_pattern_binding(pattern, value)?;
+                }
+                Ok(())
+            }
+            _ => Err(VmError::Syntax {
+                message: "invalid assignment target".to_owned(),
+                offset: 0,
+            }),
+        }
+    }
+
+    fn compile_pattern_default(&mut self, src: u16, default: &Expr) -> Result<u16, VmError> {
+        let undefined = self.alloc_temp();
+        self.chunk.emit(Op::LoadUndef(undefined));
+        let is_undefined = self.alloc_temp();
+        self.chunk.emit(Op::StrictEq {
+            dst: is_undefined,
+            lhs: src,
+            rhs: undefined,
+        });
+        let defined_jump = self.chunk.emit(Op::JumpIfFalse {
+            cond: is_undefined,
+            target: 0,
+        });
+        let chosen = self.alloc_temp();
+        self.compile_expr_into(default, chosen)?;
+        let end_jump = self.chunk.emit(Op::Jump(0));
+        let defined_pc = self.chunk.code.len() as u32;
+        self.chunk.patch_jump(defined_jump, defined_pc);
+        self.chunk.emit(Op::Move { dst: chosen, src });
+        let end_pc = self.chunk.code.len() as u32;
+        self.chunk.patch_jump(end_jump, end_pc);
+        Ok(chosen)
+    }
+
+    fn compile_array_slice(&mut self, src: u16, index: u16) -> u16 {
+        let callee = self.alloc_temp();
+        let key = self.heap.intern("slice");
+        let ic = self.chunk.alloc_ic();
+        self.chunk.emit(Op::GetProp {
+            dst: callee,
+            obj: src,
+            key,
+            ic,
+        });
+        let arg_start = self.alloc_temp();
+        self.chunk.emit(Op::Move {
+            dst: arg_start,
+            src: index,
+        });
+        let dst = self.alloc_temp();
+        self.chunk.emit(Op::Call {
+            dst,
+            callee,
+            this_reg: src,
+            arg_start,
+            arg_count: 1,
+        });
+        dst
     }
 }

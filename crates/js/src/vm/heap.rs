@@ -51,6 +51,7 @@ pub struct JsFunction {
     pub bound_this: Option<Value>,
     pub bound_args: Vec<Value>,
     pub super_ctor: Option<FuncId>,
+    pub super_native: Option<u16>,
     pub props: Option<ObjId>,
 }
 
