@@ -61,6 +61,7 @@ pub(crate) fn run_resource_stage<'a>(
         pre_script_lazy,
         pre_scripted_frames,
         scripts_executed,
+        has_media,
         #[cfg_attr(not(feature = "js"), allow(unused_mut))]
         mut predecoded_media,
         #[cfg(feature = "js")]
@@ -377,6 +378,7 @@ pub(crate) fn run_resource_stage<'a>(
         &mut loader,
         options.no_network,
         csp.as_ref(),
+        has_media,
         &mut loaded_images,
         &mut warnings,
     );

@@ -26,13 +26,19 @@ pub struct LoadedMediaEntry {
 /// Decoded media entries keyed by `<video>` or `<audio>` DOM node id.
 pub type LoadedMediaMap = HashMap<NodeId, LoadedMediaEntry>;
 
-fn has_media_elements(document: &Document) -> bool {
-    document.descendants(document.root()).any(|id| {
-        document
+fn media_nodes(document: &Document) -> Vec<NodeId> {
+    let mut nodes = Vec::new();
+    crate::stylesheets::visit_nodes_in_document_order(document, |id| {
+        if document
             .node(id)
             .as_element()
             .is_some_and(|el| el.local_name == "video" || el.local_name == "audio")
-    })
+        {
+            nodes.push(id);
+        }
+        true
+    });
+    nodes
 }
 
 fn resolve_media_source(document: &Document, node: NodeId, el: &ElementData) -> String {
@@ -173,28 +179,20 @@ fn decode_single_media_node(
     }
 }
 
-/// Scans `document` for `<video>`/`<audio>` elements and decodes free-codec payloads once.
-pub(crate) fn load_media_elements(
+/// Decodes free-codec payloads for the given `<video>`/`<audio>` nodes once.
+pub(crate) fn load_media_nodes(
     document: &Document,
+    nodes: Vec<NodeId>,
     base_url: &Url,
     loader: &mut ResourceLoader,
     no_network: bool,
     csp: Option<&ContentSecurityPolicy>,
     warnings: &mut Vec<String>,
 ) -> LoadedMediaMap {
-    if !has_media_elements(document) {
-        return HashMap::new();
-    }
     let mut out = HashMap::new();
-    let nodes: Vec<NodeId> = document
-        .descendants(document.root())
-        .filter(|&id| {
-            document
-                .node(id)
-                .as_element()
-                .is_some_and(|el| el.local_name == "video" || el.local_name == "audio")
-        })
-        .collect();
+    if nodes.is_empty() {
+        return out;
+    }
     let mut ctx = MediaFetch {
         base_url,
         loader,
@@ -290,21 +288,17 @@ pub(crate) fn composite_media_elements(
     loader: &mut ResourceLoader,
     no_network: bool,
     csp: Option<&ContentSecurityPolicy>,
+    has_media: bool,
     loaded_images: &mut crate::images::LoadedImages,
     warnings: &mut Vec<String>,
 ) {
-    if !has_media_elements(document) {
+    if !has_media {
         return;
     }
-    let nodes: Vec<NodeId> = document
-        .descendants(document.root())
-        .filter(|&id| {
-            document
-                .node(id)
-                .as_element()
-                .is_some_and(|el| el.local_name == "video" || el.local_name == "audio")
-        })
-        .collect();
+    let nodes = media_nodes(document);
+    if nodes.is_empty() {
+        return;
+    }
 
     let mut ctx = MediaFetch {
         base_url,

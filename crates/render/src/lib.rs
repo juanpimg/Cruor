@@ -255,6 +255,9 @@ mod budget;
 /// Absolutizes relative `url(...)` references in an external stylesheet.
 #[path = "pipeline/css_urls.rs"]
 mod css_urls;
+/// One-pass document metadata scan (base URL, CSP, media nodes).
+#[path = "pipeline/document_meta.rs"]
+mod document_meta;
 /// Layout/paint/raster and stage orchestration.
 #[path = "pipeline/final_stage.rs"]
 mod final_stage;

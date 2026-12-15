@@ -29,39 +29,6 @@ pub(crate) struct StyleSummary {
     pub(crate) external_sheets: super::imports::ExternalSheetCache,
 }
 
-/// Combines HTTP `Content-Security-Policy` headers with any `<meta http-equiv="Content-Security-Policy">`
-/// elements in `document` via CSP Level 3 policy intersection.
-pub(crate) fn document_csp(
-    headers: &[(String, String)],
-    document: &Document,
-) -> Option<megi_net::csp::ContentSecurityPolicy> {
-    let mut combined =
-        megi_net::csp::ContentSecurityPolicy::from_headers(headers).unwrap_or_default();
-    for node_id in document.descendants(document.root()) {
-        let Some(element) = document.node(node_id).as_element() else {
-            continue;
-        };
-        if element.namespace != megi_core::Namespace::Html
-            || !element.local_name.eq_ignore_ascii_case("meta")
-        {
-            continue;
-        }
-        let is_csp = element
-            .get_attribute("http-equiv")
-            .is_some_and(|equiv| equiv.trim().eq_ignore_ascii_case("content-security-policy"));
-        if !is_csp {
-            continue;
-        }
-        if let Some(content) = element.get_attribute("content") {
-            let parsed = megi_net::csp::ContentSecurityPolicy::parse(&content);
-            if !parsed.is_empty() {
-                combined.merge(parsed);
-            }
-        }
-    }
-    (!combined.is_empty()).then_some(combined)
-}
-
 /// Builds the author [`megi_css::StyleCollection`] in cascade order, resolving `@import`
 /// directives recursively (depth-limited, deduplicated, media-gated, non-fatal errors).
 /// Collects the author stylesheets and builds the cascade collection for `document`.

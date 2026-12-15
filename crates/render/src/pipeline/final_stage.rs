@@ -279,21 +279,19 @@ fn finish_render(
     // display-list items, so the rasterized pixels/PNG are byte-identical.
     // Broken images keep their `alt` text for the placeholder: paint has no document
     // of its own, so hand it a small side table keyed by node id (#2390).
-    let alt_texts: HashMap<NodeId, String> = document
-        .descendants(document.root())
-        .filter_map(|node_id| {
-            let element = document.node(node_id).as_element()?;
-            if !element.local_name.eq_ignore_ascii_case("img") {
-                return None;
-            }
-            let alt_owned = element.get_attribute("alt")?;
+    let mut alt_texts: HashMap<NodeId, String> = HashMap::new();
+    crate::stylesheets::visit_nodes_in_document_order(&document, |node_id| {
+        if let Some(element) = document.node(node_id).as_element()
+            && element.local_name.eq_ignore_ascii_case("img")
+            && let Some(alt_owned) = element.get_attribute("alt")
+        {
             let alt = alt_owned.trim();
-            if alt.is_empty() {
-                return None;
+            if !alt.is_empty() {
+                alt_texts.insert(node_id, alt.to_owned());
             }
-            Some((node_id, alt.to_owned()))
-        })
-        .collect();
+        }
+        true
+    });
     let alt_texts = if alt_texts.is_empty() {
         None
     } else {

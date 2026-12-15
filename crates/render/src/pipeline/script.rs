@@ -10,9 +10,8 @@ use std::time::{Duration, Instant};
 use megi_core::NodeId;
 
 use super::state::{ParsedDocumentInput, ScriptContext, ScriptStats};
-use super::styles::document_csp;
 use crate::{RenderError, ScriptingMode};
-use crate::{frames, scripts, stylesheets};
+use crate::{frames, scripts};
 
 #[allow(unused_variables)]
 // input fields are threaded unchanged to the next stage
@@ -61,13 +60,14 @@ pub(crate) fn run_script_stage<'a>(
         Some(base) => Some(document_url.join(base).map_err(RenderError::Url)?),
         None => None,
     };
-    let (mut base_url, base_warnings) =
-        stylesheets::find_base_url(&document, override_base.as_ref().unwrap_or(&document_url));
-    warnings.extend(base_warnings);
+    let fallback_base = override_base.as_ref().unwrap_or(&document_url);
+    let meta = super::document_meta::scan_document_meta(&document, fallback_base, document_headers);
+    let mut base_url = meta.base_url.unwrap_or_else(|| fallback_base.clone());
+    warnings.extend(meta.base_warnings);
     if override_base.is_some() && base_url == document_url {
         base_url = override_base.clone().unwrap_or(document_url.clone());
     }
-    let csp = document_csp(document_headers, &document);
+    let csp = meta.csp;
     let media_context = megi_css::MediaContext::with_viewport(
         options.viewport.width as f32,
         options.viewport.height as f32,
@@ -104,8 +104,10 @@ pub(crate) fn run_script_stage<'a>(
     let reusable_stylesheets = pre.reusable_stylesheets;
     let cached_post_styles = pre.cached_post_styles;
 
-    let predecoded_media = crate::media::load_media_elements(
+    let has_media_nodes = !meta.media_nodes.is_empty();
+    let predecoded_media = crate::media::load_media_nodes(
         &document,
+        meta.media_nodes,
         &base_url,
         &mut loader,
         options.no_network,
@@ -441,6 +443,7 @@ pub(crate) fn run_script_stage<'a>(
             pre_script_lazy,
             pre_scripted_frames,
             scripts_executed,
+            has_media: has_media_nodes || scripts_executed > 0,
             predecoded_media,
             #[cfg(feature = "js")]
             media_positions,

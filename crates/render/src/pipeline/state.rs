@@ -79,6 +79,8 @@ pub(crate) struct ScriptContext {
     pub(crate) pre_script_lazy: Option<Arc<dyn crate::scripts::LazyStyleSnapshot>>,
     pub(crate) pre_scripted_frames: frames::PreScriptedFrameMap,
     pub(crate) scripts_executed: usize,
+    /// Whether media elements exist or scripts may have added any (skip media scan otherwise).
+    pub(crate) has_media: bool,
     pub(crate) predecoded_media: crate::media::LoadedMediaMap,
     #[cfg(feature = "js")]
     pub(crate) media_positions: HashMap<NodeId, f64>,

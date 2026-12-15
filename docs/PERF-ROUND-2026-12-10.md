@@ -2172,6 +2172,36 @@ IANA y tokio mantienen píxeles idénticos en ambas pasadas. Tests:
 `import_media_tests` **13/13**, goldens de render (wiki/hn/dsd/rust/canvas/
 webgl) y `shell_tests content` **8/8**; `check_arch.py` OK.
 
+### Ronda 70: pipeline — un solo recorrido DOM para metadatos y medios
+
+- Nuevo `pipeline/document_meta.rs`: un único visitante sin asignación
+  (`visit_nodes_in_document_order`) recoge en orden de documento la primera
+  `<base href>` (con las mismas advertencias/fallback que `find_base_url`), los
+  `<meta http-equiv="Content-Security-Policy">` combinados con las cabeceras
+  igual que `document_csp`, y los nodos `<video>`/`<audio>`. Sustituye las tres
+  pasadas completas del DOM que hacía la etapa de scripting (IANA: ~20 ms de
+  recorridos y `Vec<NodeId>` de `Document::descendants`).
+- `media`: `load_media_nodes` consume los nodos ya recogidos; `media_nodes` usa
+  el visitante sin asignación; `composite_media_elements` recibe `has_media`
+  (nodos pre-script o scripts ejecutados) y evita por completo el recorrido
+  cuando no hay medios, además de no recorrer dos veces cuando los hay.
+- `final_stage`: la tabla de `alt_texts` de imágenes rotas usa el visitante sin
+  asignación en vez de materializar `Document::descendants(root)`.
+
+Dos pasadas A/B pareadas intercaladas contra `render-base70` comparando píxeles
+decodificados (más una pasada dedicada de 20 pares en tokio y 10 en IANA):
+
+| Medición | Antes | Ahora | Delta pareado |
+|---|---:|---:|---:|
+| Corpus 100: píxeles distintos | — | **0/100** | — |
+| Corpus total mediano | 91,5 / 93,2 ms | 92,6 / 98,6 ms | **−0,76 / −0,34 ms** (medio −0,47 / +1,21, ruido de carga) |
+| IANA total | 650,4 / 649,4 ms | **611,8 / 619,5 ms** | **−31,37 / −33,47 ms** (medio −38,33 / −32,47) |
+| tokio total (pasada dedicada 20 pares) | 59,7 ms | 59,7 ms | **+0,04 ms** mediana / **−0,30 ms** medio |
+
+IANA y tokio mantienen píxeles idénticos. Tests: `megi-render --lib`
+**196/196**, `csp_tests` **7/7**, `media_render_tests` **2/2**,
+`media_preload_tests` **1/1**; `check_arch.py` OK.
+
 ## Límites
 
 - Las cifras live dependen de red/CDN; las de snapshots son deterministas.
