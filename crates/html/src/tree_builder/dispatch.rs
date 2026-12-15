@@ -107,11 +107,9 @@ impl TreeBuilder {
                 }
                 Token::Character(0x09 | 0x0A | 0x0C | 0x0D | 0x20) => None,
                 Token::StartTag {
-                    ref name,
-                    ref attributes,
-                    ..
+                    name, attributes, ..
                 } if name == "html" => {
-                    self.insert_html_element("html", attributes);
+                    self.insert_html_element_owned(name, attributes);
                     self.html_element_seen = true;
                     self.mode = InsertionMode::BeforeHead;
                     None
@@ -146,11 +144,9 @@ impl TreeBuilder {
                     ..
                 } if name == "html" => self.process_in_body(token),
                 Token::StartTag {
-                    ref name,
-                    ref attributes,
-                    ..
+                    name, attributes, ..
                 } if name == "head" => {
-                    let head_id = self.insert_html_element("head", attributes);
+                    let head_id = self.insert_html_element_owned(name, attributes);
                     self.head_element = Some(head_id);
                     self.mode = InsertionMode::InHead;
                     None
@@ -224,21 +220,17 @@ impl TreeBuilder {
                 Token::Doctype { .. } => None,
                 Token::StartTag { ref name, .. } if name == "html" => self.process_in_body(token),
                 Token::StartTag {
-                    ref name,
-                    ref attributes,
-                    ..
+                    name, attributes, ..
                 } if name == "body" => {
-                    self.insert_html_element("body", attributes);
+                    self.insert_html_element_owned(name, attributes);
                     self.frameset_ok = false;
                     self.mode = InsertionMode::InBody;
                     None
                 }
                 Token::StartTag {
-                    ref name,
-                    ref attributes,
-                    ..
+                    name, attributes, ..
                 } if name == "frameset" => {
-                    self.insert_html_element("frameset", attributes);
+                    self.insert_html_element_owned(name, attributes);
                     self.mode = InsertionMode::InFrameset;
                     None
                 }

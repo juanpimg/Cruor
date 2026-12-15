@@ -98,11 +98,9 @@ impl TreeBuilder {
                 None
             }
             Token::StartTag {
-                ref name,
-                ref attributes,
-                ..
+                name, attributes, ..
             } if name == "col" => {
-                self.insert_html_element("col", attributes);
+                self.insert_html_element_owned(name, attributes);
                 self.pop_open_element();
                 None
             }

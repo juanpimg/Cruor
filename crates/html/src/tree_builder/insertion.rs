@@ -84,7 +84,7 @@ impl TreeBuilder {
 
         // If adjusted insertion location is inside a `<template>` element, redirect to its template_contents.
         // No open template (nor fragment context) means no element can be a template contents wrapper here.
-        if (self.open_html_count("template") > 0 || self.fragment_context_node.is_some())
+        if (self.open_html_counts.template_count() > 0 || self.fragment_context_node.is_some())
             && let Some(el) = self.doc.node(loc.parent).as_element()
             && el.namespace == Namespace::Html
             && el.local_name == "template"
@@ -211,6 +211,20 @@ impl TreeBuilder {
     }
 
     pub(super) fn insert_node_at_adjusted_location(&mut self, node_id: NodeId) {
+        // Fast path: with foster parenting off, no open `<template>` and no fragment
+        // context, the adjusted location is exactly the current node (the only
+        // redirect `appropriate_place_for_inserting_node` can still apply needs an
+        // open template or fragment context), so append there directly instead of
+        // recomputing the location (and its template-count lookup) per element.
+        if !self.foster_parenting
+            && self.fragment_context_node.is_none()
+            && self.open_html_counts.template_count() == 0
+            && let Some(current) = self.current_node()
+            && current != self.doc.root()
+        {
+            self.doc.append_child(current, node_id);
+            return;
+        }
         let loc = self.appropriate_place_for_inserting_node(None);
         // §13.2.6 inserts at the adjusted location, but once a script has detached the
         // document element the location can be the Document node itself. Browsers drop such
@@ -267,7 +281,16 @@ impl TreeBuilder {
         let el_id = self.doc.create_element(namespace, name, attrs);
         self.insert_node_at_adjusted_location(el_id);
         if namespace == Namespace::Html {
-            self.push_open_html_element(el_id, name);
+            // Same hot-tag shortcut as `insert_html_element_owned`: the dense
+            // counter slot is resolved once here instead of again inside
+            // `push_open_html_element`.
+            if let Some(index) = super::open_stack::hot_html_tag_index(name) {
+                self.open_elements.push(el_id);
+                self.open_ids.insert(el_id);
+                self.open_html_counts.increment_hot(index);
+            } else {
+                self.push_open_html_element(el_id, name);
+            }
         } else {
             self.push_open_element(el_id);
         }

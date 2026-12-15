@@ -76,18 +76,19 @@ impl Document {
         let Some(child_slot) = self.slot_of(child_id) else {
             return false;
         };
-        let parent_id = match &self.nodes[parent_slot].kind {
+        let (parent_id, parent_slot) = match &self.nodes[parent_slot].kind {
             NodeKind::Element(el)
                 if el.namespace == crate::Namespace::Html
                     && el.local_name.eq_ignore_ascii_case("template")
                     && el.template_contents.is_some() =>
             {
-                el.template_contents.expect("checked above")
+                let frag = el.template_contents.expect("checked above");
+                let Some(frag_slot) = self.slot_of(frag) else {
+                    return false;
+                };
+                (frag, frag_slot)
             }
-            _ => parent_id,
-        };
-        let Some(parent_slot) = self.slot_of(parent_id) else {
-            return false;
+            _ => (parent_id, parent_slot),
         };
         if parent_id == child_id {
             return false;
@@ -236,17 +237,17 @@ impl Document {
     /// already a `NodeKind::Text` node (per WHATWG HTML §13.2.6.1 "insert a character").
     pub fn append_text(&mut self, parent_id: NodeId, text: &str) -> Option<NodeId> {
         let parent_slot = self.slot_of(parent_id)?;
-        let parent_id = match &self.nodes[parent_slot].kind {
+        let (parent_id, parent_slot) = match &self.nodes[parent_slot].kind {
             NodeKind::Element(el)
                 if el.namespace == crate::Namespace::Html
                     && el.local_name.eq_ignore_ascii_case("template")
                     && el.template_contents.is_some() =>
             {
-                el.template_contents.expect("checked above")
+                let frag = el.template_contents.expect("checked above");
+                (frag, self.slot_of(frag)?)
             }
-            _ => parent_id,
+            _ => (parent_id, parent_slot),
         };
-        let parent_slot = self.slot_of(parent_id)?;
         if !matches!(
             self.nodes[parent_slot].kind,
             NodeKind::Document | NodeKind::Element(_) | NodeKind::DocumentFragment

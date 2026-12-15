@@ -202,15 +202,18 @@ impl Tokenizer {
                     Self::push_cp_to_string(&mut tag.current_attr_name, cp);
                 }
             }
-            cp if (0x41..=0x5A).contains(&cp) => {
-                if let Some(tag) = self.pending_tag.as_mut() {
-                    tag.current_attr_name.push((cp + 0x20) as u8 as char);
-                }
-            }
-            cp => {
-                if let Some(tag) = self.pending_tag.as_mut() {
-                    Self::push_cp_to_string(&mut tag.current_attr_name, cp);
-                }
+            // Ordinary first character: leave `pos` on it and let the bulk
+            // attribute-name run append the whole name (including this
+            // character, with ASCII lowercasing) in one reserved copy instead
+            // of a single-char push followed by a growing reserve. The bulk
+            // run applies the identical transitions for the delimiter that
+            // ends the name.
+            _ => {
+                self.pos = index;
+                self.current_cp = Some(cp);
+                self.state = TokenizerState::AttributeName;
+                let _ = self.fast_attribute_name_run();
+                return true;
             }
         }
         self.state = TokenizerState::AttributeName;

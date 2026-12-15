@@ -92,6 +92,9 @@ impl OpenNodeSet {
 
 const HOT_HTML_TAG_COUNT: usize = 64;
 
+/// Dense slot of `"template"` in `hot_html_tag_index` (kept in sync with the arm there).
+pub(super) const TEMPLATE_HOT_INDEX: usize = 52;
+
 /// Compiles the hot HTML tag names to dense counter slots; all other names use
 /// the fallback map, so arbitrary/custom elements keep exact counts.
 pub(super) fn hot_html_tag_index(name: &str) -> Option<usize> {
@@ -148,7 +151,7 @@ pub(super) fn hot_html_tag_index(name: &str) -> Option<usize> {
         "aside" => 49,
         "title" => 50,
         "textarea" => 51,
-        "template" => 52,
+        "template" => TEMPLATE_HOT_INDEX,
         "iframe" => 53,
         "canvas" => 54,
         "video" => 55,
@@ -205,6 +208,12 @@ impl OpenHtmlCounts {
             Some(index) => self.hot[index] += 1,
             None => *self.other.entry(name.to_owned()).or_insert(0) += 1,
         }
+    }
+
+    /// Open `<template>` count without re-matching the tag name (hot slot 52).
+    #[inline]
+    pub(crate) fn template_count(&self) -> u32 {
+        self.hot[TEMPLATE_HOT_INDEX]
     }
 
     #[inline]

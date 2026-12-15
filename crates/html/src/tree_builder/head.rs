@@ -22,55 +22,45 @@ impl TreeBuilder {
             Token::Doctype { .. } => None,
             Token::StartTag { ref name, .. } if name == "html" => self.process_in_body(token),
             Token::StartTag {
-                ref name,
-                ref attributes,
-                ..
+                name, attributes, ..
             } if matches!(
                 name.as_str(),
                 "base" | "basefont" | "bgsound" | "link" | "meta"
             ) =>
             {
-                self.insert_html_element(name, attributes);
+                self.insert_html_element_owned(name, attributes);
                 self.pop_open_element();
                 None
             }
             Token::StartTag {
-                ref name,
-                ref attributes,
-                ..
+                name, attributes, ..
             } if name == "title" => {
-                self.insert_html_element("title", attributes);
+                self.insert_html_element_owned(name, attributes);
                 self.original_mode = self.mode;
                 self.mode = InsertionMode::Text;
                 Some(TokenizerState::Rcdata)
             }
             Token::StartTag {
-                ref name,
-                ref attributes,
-                ..
+                name, attributes, ..
             } if (name == "noscript" && self.scripting_enabled)
                 || matches!(name.as_str(), "noframes" | "style") =>
             {
-                self.insert_html_element(name, attributes);
+                self.insert_html_element_owned(name, attributes);
                 self.original_mode = self.mode;
                 self.mode = InsertionMode::Text;
                 Some(TokenizerState::Rawtext)
             }
             Token::StartTag {
-                ref name,
-                ref attributes,
-                ..
+                name, attributes, ..
             } if name == "noscript" && !self.scripting_enabled => {
-                self.insert_html_element("noscript", attributes);
+                self.insert_html_element_owned(name, attributes);
                 self.mode = InsertionMode::InHeadNoscript;
                 None
             }
             Token::StartTag {
-                ref name,
-                ref attributes,
-                ..
+                name, attributes, ..
             } if name == "script" => {
-                self.insert_html_element("script", attributes);
+                self.insert_html_element_owned(name, attributes);
                 self.original_mode = self.mode;
                 self.mode = InsertionMode::Text;
                 Some(TokenizerState::ScriptData)
@@ -86,11 +76,9 @@ impl TreeBuilder {
                 self.process_token(token)
             }
             Token::StartTag {
-                ref name,
-                ref attributes,
-                ..
+                name, attributes, ..
             } if name == "template" => {
-                self.insert_html_element("template", attributes);
+                self.insert_html_element_owned(name, attributes);
                 self.active_formatting.push(FormattingEntry::Marker);
                 self.mode = InsertionMode::InTemplate;
                 self.template_modes.push(InsertionMode::InTemplate);

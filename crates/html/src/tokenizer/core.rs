@@ -265,31 +265,115 @@ impl Tokenizer {
         if !self.reconsume && self.fast_character_run() {
             return;
         }
-        if self.step_data_states() {
-            return;
+        // Dispatch once on the state: each variant belongs to exactly one handler
+        // below, so the previous chain of up to eight `step_*` calls (each
+        // re-matching the same state) is replaced by a single jump. The match is
+        // exhaustive over `TokenizerState`, so a future state cannot silently fall
+        // through to the wrong handler.
+        match self.state {
+            TokenizerState::Data
+            | TokenizerState::Rcdata
+            | TokenizerState::Rawtext
+            | TokenizerState::ScriptData
+            | TokenizerState::Plaintext => {
+                self.step_data_states();
+            }
+            TokenizerState::TagOpen
+            | TokenizerState::EndTagOpen
+            | TokenizerState::TagName
+            | TokenizerState::MarkupDeclarationOpen
+            | TokenizerState::BogusComment => {
+                self.step_tag_states();
+            }
+            TokenizerState::RcdataLessThanSign
+            | TokenizerState::RcdataEndTagOpen
+            | TokenizerState::RcdataEndTagName
+            | TokenizerState::RawtextLessThanSign
+            | TokenizerState::RawtextEndTagOpen
+            | TokenizerState::RawtextEndTagName
+            | TokenizerState::ScriptDataLessThanSign
+            | TokenizerState::ScriptDataEndTagOpen
+            | TokenizerState::ScriptDataEndTagName
+            | TokenizerState::ScriptDataEscapeStart
+            | TokenizerState::ScriptDataEscapeStartDash
+            | TokenizerState::ScriptDataEscaped
+            | TokenizerState::ScriptDataEscapedDash
+            | TokenizerState::ScriptDataEscapedDashDash
+            | TokenizerState::ScriptDataEscapedLessThanSign
+            | TokenizerState::ScriptDataEscapedEndTagOpen
+            | TokenizerState::ScriptDataEscapedEndTagName
+            | TokenizerState::ScriptDataDoubleEscapeStart
+            | TokenizerState::ScriptDataDoubleEscaped
+            | TokenizerState::ScriptDataDoubleEscapedDash
+            | TokenizerState::ScriptDataDoubleEscapedDashDash
+            | TokenizerState::ScriptDataDoubleEscapedLessThanSign
+            | TokenizerState::ScriptDataDoubleEscapeEnd => {
+                self.step_rawtext_states();
+            }
+            TokenizerState::BeforeAttributeName
+            | TokenizerState::AttributeName
+            | TokenizerState::AfterAttributeName
+            | TokenizerState::BeforeAttributeValue
+            | TokenizerState::AttributeValueDoubleQuoted
+            | TokenizerState::AttributeValueSingleQuoted
+            | TokenizerState::AttributeValueUnquoted
+            | TokenizerState::AfterAttributeValueQuoted
+            | TokenizerState::SelfClosingStartTag => {
+                self.step_attribute_states();
+            }
+            TokenizerState::CommentStart
+            | TokenizerState::CommentStartDash
+            | TokenizerState::Comment
+            | TokenizerState::CommentLessThanSign
+            | TokenizerState::CommentLessThanSignBang
+            | TokenizerState::CommentLessThanSignBangDash
+            | TokenizerState::CommentLessThanSignBangDashDash
+            | TokenizerState::CommentEndDash
+            | TokenizerState::CommentEnd
+            | TokenizerState::CommentEndBang => {
+                self.step_comment_states();
+            }
+            TokenizerState::Doctype
+            | TokenizerState::BeforeDoctypeName
+            | TokenizerState::DoctypeName
+            | TokenizerState::AfterDoctypeName
+            | TokenizerState::AfterDoctypePublicKeyword
+            | TokenizerState::BeforeDoctypePublicIdentifier
+            | TokenizerState::DoctypePublicIdentifierDoubleQuoted
+            | TokenizerState::DoctypePublicIdentifierSingleQuoted => {
+                self.step_doctype_states();
+            }
+            TokenizerState::AfterDoctypePublicIdentifier
+            | TokenizerState::BetweenDoctypePublicAndSystemIdentifiers
+            | TokenizerState::DoctypeSystemIdentifierDoubleQuoted
+            | TokenizerState::DoctypeSystemIdentifierSingleQuoted
+            | TokenizerState::AfterDoctypeSystemIdentifier
+            | TokenizerState::AfterDoctypeSystemKeyword
+            | TokenizerState::BeforeDoctypeSystemIdentifier
+            | TokenizerState::BogusDoctype => {
+                self.step_doctype_end_states();
+            }
+            TokenizerState::CdataSection
+            | TokenizerState::CdataSectionBracket
+            | TokenizerState::CdataSectionEnd
+            | TokenizerState::ProcessingInstructionOpen
+            | TokenizerState::ProcessingInstructionTarget
+            | TokenizerState::AfterProcessingInstructionTarget
+            | TokenizerState::ProcessingInstructionData
+            | TokenizerState::ProcessingInstructionQuestionable => {
+                self.step_markup_states();
+            }
+            TokenizerState::CharacterReference
+            | TokenizerState::NamedCharacterReference
+            | TokenizerState::AmbiguousAmpersand
+            | TokenizerState::NumericCharacterReference
+            | TokenizerState::HexadecimalCharacterReferenceStart
+            | TokenizerState::HexadecimalCharacterReference
+            | TokenizerState::DecimalCharacterReference
+            | TokenizerState::NumericCharacterReferenceEnd => {
+                self.step_char_ref_states();
+            }
         }
-        if self.step_tag_states() {
-            return;
-        }
-        if self.step_rawtext_states() {
-            return;
-        }
-        if self.step_attribute_states() {
-            return;
-        }
-        if self.step_comment_states() {
-            return;
-        }
-        if self.step_doctype_states() {
-            return;
-        }
-        if self.step_doctype_end_states() {
-            return;
-        }
-        if self.step_markup_states() {
-            return;
-        }
-        self.step_char_ref_states();
     }
 
     /// Data, RCDATA, RAWTEXT, script data and PLAINTEXT states (§13.2.5.1–5).

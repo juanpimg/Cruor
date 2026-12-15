@@ -9,14 +9,12 @@ impl TreeBuilder {
     pub(super) fn process_in_body_tail(&mut self, token: Token) -> Option<TokenizerState> {
         match token {
             Token::StartTag {
-                ref name,
-                ref attributes,
-                ..
-            } if is_p_closing_block_element(name) => {
+                name, attributes, ..
+            } if is_p_closing_block_element(&name) => {
                 if self.has_element_in_button_scope("p") {
                     self.close_p_element();
                 }
-                self.insert_html_element(name, attributes);
+                self.insert_html_element_owned(name, attributes);
                 None
             }
             Token::StartTag {
@@ -76,8 +74,8 @@ impl TreeBuilder {
                 None
             }
             Token::StartTag {
-                ref name,
-                ref attributes,
+                name,
+                attributes,
                 self_closing,
             } if name == "svg" || name == "math" => {
                 let ns = if name == "svg" {
@@ -86,7 +84,7 @@ impl TreeBuilder {
                     Namespace::MathMl
                 };
                 self.reconstruct_active_formatting_elements();
-                self.insert_foreign_element(ns, name.clone(), attributes);
+                self.insert_foreign_element(ns, name, &attributes);
                 if self_closing {
                     self.pop_open_element();
                 }
@@ -102,11 +100,9 @@ impl TreeBuilder {
                 self_closing,
             }),
             Token::StartTag {
-                ref name,
-                ref attributes,
-                ..
+                name, attributes, ..
             } if name == "textarea" => {
-                self.insert_html_element("textarea", attributes);
+                self.insert_html_element_owned(name, attributes);
                 self.skip_next_lf = true;
                 self.original_mode = self.mode;
                 self.frameset_ok = false;
@@ -114,55 +110,45 @@ impl TreeBuilder {
                 Some(TokenizerState::Rcdata)
             }
             Token::StartTag {
-                ref name,
-                ref attributes,
-                ..
+                name, attributes, ..
             } if name == "xmp" => {
                 if self.has_element_in_button_scope("p") {
                     self.close_p_element();
                 }
                 self.reconstruct_active_formatting_elements();
                 self.frameset_ok = false;
-                self.insert_html_element("xmp", attributes);
+                self.insert_html_element_owned(name, attributes);
                 self.original_mode = self.mode;
                 self.mode = InsertionMode::Text;
                 Some(TokenizerState::Rawtext)
             }
             Token::StartTag {
-                ref name,
-                ref attributes,
-                ..
+                name, attributes, ..
             } if name == "iframe" => {
                 self.frameset_ok = false;
-                self.insert_html_element("iframe", attributes);
+                self.insert_html_element_owned(name, attributes);
                 self.original_mode = self.mode;
                 self.mode = InsertionMode::Text;
                 Some(TokenizerState::Rawtext)
             }
             Token::StartTag {
-                ref name,
-                ref attributes,
-                ..
+                name, attributes, ..
             } if name == "noembed" => {
-                self.insert_html_element("noembed", attributes);
+                self.insert_html_element_owned(name, attributes);
                 self.original_mode = self.mode;
                 self.mode = InsertionMode::Text;
                 Some(TokenizerState::Rawtext)
             }
             Token::StartTag {
-                ref name,
-                ref attributes,
-                ..
+                name, attributes, ..
             } if name == "noscript" && self.scripting_enabled => {
-                self.insert_html_element("noscript", attributes);
+                self.insert_html_element_owned(name, attributes);
                 self.original_mode = self.mode;
                 self.mode = InsertionMode::Text;
                 Some(TokenizerState::Rawtext)
             }
             Token::StartTag {
-                ref name,
-                ref attributes,
-                ..
+                name, attributes, ..
             } if name == "select" => {
                 if let Some((_, ref ctx_name)) = self.fragment_context
                     && ctx_name == "select"
@@ -177,15 +163,13 @@ impl TreeBuilder {
                     }
                 } else {
                     self.reconstruct_active_formatting_elements();
-                    self.insert_html_element("select", attributes);
+                    self.insert_html_element_owned(name, attributes);
                     self.frameset_ok = false;
                 }
                 None
             }
             Token::StartTag {
-                ref name,
-                ref attributes,
-                ..
+                name, attributes, ..
             } if name == "optgroup" => {
                 if self.has_element_in_scope("select") {
                     self.generate_implied_end_tags(None);
@@ -195,13 +179,11 @@ impl TreeBuilder {
                     self.pop_open_element();
                 }
                 self.reconstruct_active_formatting_elements();
-                self.insert_html_element("optgroup", attributes);
+                self.insert_html_element_owned(name, attributes);
                 None
             }
             Token::StartTag {
-                ref name,
-                ref attributes,
-                ..
+                name, attributes, ..
             } if name == "option" => {
                 if self.has_element_in_scope("select") {
                     self.generate_implied_end_tags(Some("optgroup"));
@@ -211,16 +193,14 @@ impl TreeBuilder {
                     self.pop_open_element();
                 }
                 self.reconstruct_active_formatting_elements();
-                self.insert_html_element("option", attributes);
+                self.insert_html_element_owned(name, attributes);
                 None
             }
             Token::StartTag {
-                ref name,
-                ref attributes,
-                ..
+                name, attributes, ..
             } => {
                 self.reconstruct_active_formatting_elements();
-                self.insert_html_element(name, attributes);
+                self.insert_html_element_owned(name, attributes);
                 None
             }
             Token::EndTag { ref name, .. } if name == "body" => {

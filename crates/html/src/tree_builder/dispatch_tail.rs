@@ -139,11 +139,9 @@ impl TreeBuilder {
                     None
                 }
                 Token::StartTag {
-                    ref name,
-                    ref attributes,
-                    ..
+                    name, attributes, ..
                 } if name == "frameset" => {
-                    self.insert_html_element("frameset", attributes);
+                    self.insert_html_element_owned(name, attributes);
                     None
                 }
                 Token::EndTag { ref name, .. } if name == "frameset" => {
@@ -161,11 +159,9 @@ impl TreeBuilder {
                     None
                 }
                 Token::StartTag {
-                    ref name,
-                    ref attributes,
-                    ..
+                    name, attributes, ..
                 } if name == "frame" => {
-                    self.insert_html_element("frame", attributes);
+                    self.insert_html_element_owned(name, attributes);
                     self.pop_open_element();
                     None
                 }

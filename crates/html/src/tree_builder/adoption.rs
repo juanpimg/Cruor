@@ -46,12 +46,16 @@ impl TreeBuilder {
                 return;
             };
 
-            let (fmt_node_id, fmt_name, fmt_attrs) = match &self.active_formatting[fmt_idx] {
+            // Borrow rather than clone: the common path (no furthest block below)
+            // only needs the node id and the tag name for the scope check, so the
+            // attribute list is cloned only once a furthest block actually exists.
+            let (fmt_node_id, fmt_name_ref, fmt_attrs_ref) = match &self.active_formatting[fmt_idx]
+            {
                 FormattingEntry::Element {
                     node_id,
                     tag_name,
                     attributes,
-                } => (*node_id, tag_name.clone(), attributes.clone()),
+                } => (*node_id, tag_name.as_str(), attributes),
                 FormattingEntry::Marker => unreachable!(),
             };
 
@@ -61,7 +65,7 @@ impl TreeBuilder {
                 return;
             };
 
-            if !self.has_element_in_scope(&fmt_name) {
+            if !self.has_element_in_scope(fmt_name_ref) {
                 return;
             }
 
@@ -84,6 +88,8 @@ impl TreeBuilder {
                 return;
             };
 
+            let fmt_name = fmt_name_ref.to_owned();
+            let fmt_attrs = fmt_attrs_ref.clone();
             let furthest_block_id = self.open_elements[furthest_block_pos];
             // `fmt_stack_pos == 0` cannot happen for trees built by the parser (the
             // formatted element is never the bottom-most open element), but a manually

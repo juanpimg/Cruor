@@ -104,22 +104,18 @@ impl TreeBuilder {
                 None
             }
             Token::StartTag {
-                ref name,
-                ref attributes,
-                ..
+                name, attributes, ..
             } if matches!(name.as_str(), "pre" | "listing") => {
                 if self.has_element_in_button_scope("p") {
                     self.close_p_element();
                 }
-                self.insert_html_element(name, attributes);
+                self.insert_html_element_owned(name, attributes);
                 self.skip_next_lf = true;
                 self.frameset_ok = false;
                 None
             }
             Token::StartTag {
-                ref name,
-                ref attributes,
-                ..
+                name, attributes, ..
             } if matches!(name.as_str(), "h1" | "h2" | "h3" | "h4" | "h5" | "h6") => {
                 if self.has_element_in_button_scope("p") {
                     self.close_p_element();
@@ -135,13 +131,11 @@ impl TreeBuilder {
                 {
                     self.pop_open_element();
                 }
-                self.insert_html_element(name, attributes);
+                self.insert_html_element_owned(name, attributes);
                 None
             }
             Token::StartTag {
-                ref name,
-                ref attributes,
-                ..
+                name, attributes, ..
             } if name == "li" => {
                 self.frameset_ok = false;
                 for &node_id in self.open_elements.clone().iter().rev() {
@@ -169,13 +163,11 @@ impl TreeBuilder {
                 if self.has_element_in_button_scope("p") {
                     self.close_p_element();
                 }
-                self.insert_html_element("li", attributes);
+                self.insert_html_element_owned(name, attributes);
                 None
             }
             Token::StartTag {
-                ref name,
-                ref attributes,
-                ..
+                name, attributes, ..
             } if matches!(name.as_str(), "dd" | "dt") => {
                 self.frameset_ok = false;
                 for &node_id in self.open_elements.clone().iter().rev() {
@@ -206,39 +198,33 @@ impl TreeBuilder {
                 if self.has_element_in_button_scope("p") {
                     self.close_p_element();
                 }
-                self.insert_html_element(name, attributes);
+                self.insert_html_element_owned(name, attributes);
                 None
             }
             Token::StartTag {
-                ref name,
-                ref attributes,
-                ..
+                name, attributes, ..
             } if name == "table" => {
                 if self.doc.quirks_mode != QuirksMode::Quirks
                     && self.has_element_in_button_scope("p")
                 {
                     self.close_p_element();
                 }
-                self.insert_html_element("table", attributes);
+                self.insert_html_element_owned(name, attributes);
                 self.frameset_ok = false;
                 self.mode = InsertionMode::InTable;
                 None
             }
             Token::StartTag {
-                ref name,
-                ref attributes,
-                ..
+                name, attributes, ..
             } if name == "plaintext" => {
                 if self.has_element_in_button_scope("p") {
                     self.close_p_element();
                 }
-                self.insert_html_element("plaintext", attributes);
+                self.insert_html_element_owned(name, attributes);
                 Some(TokenizerState::Plaintext)
             }
             Token::StartTag {
-                ref name,
-                ref attributes,
-                ..
+                name, attributes, ..
             } if name == "frameset" => {
                 if self.open_elements.len() <= 1
                     || !self.node_in_html(self.open_elements[1], "body")
@@ -251,7 +237,7 @@ impl TreeBuilder {
                 while self.open_elements.len() > 1 {
                     self.pop_open_element();
                 }
-                self.insert_html_element("frameset", attributes);
+                self.insert_html_element_owned(name, attributes);
                 self.mode = InsertionMode::InFrameset;
                 None
             }
@@ -275,9 +261,7 @@ impl TreeBuilder {
                 None
             }
             Token::StartTag {
-                ref name,
-                ref attributes,
-                ..
+                name, attributes, ..
             } if name == "input" => {
                 if let Some((_, ref ctx_name)) = self.fragment_context
                     && ctx_name == "select"
@@ -291,22 +275,20 @@ impl TreeBuilder {
                         }
                     }
                 }
-                self.reconstruct_active_formatting_elements();
-                self.insert_html_element("input", attributes);
-                self.pop_open_element();
                 let is_hidden = attributes.iter().any(|(k, v)| {
                     k.eq_ignore_ascii_case("type") && v.eq_ignore_ascii_case("hidden")
                 });
+                self.reconstruct_active_formatting_elements();
+                self.insert_html_element_owned(name, attributes);
+                self.pop_open_element();
                 if !is_hidden {
                     self.frameset_ok = false;
                 }
                 None
             }
             Token::StartTag {
-                ref name,
-                ref attributes,
-                ..
-            } if is_void_element(name) => {
+                name, attributes, ..
+            } if is_void_element(&name) => {
                 if name == "hr" {
                     if self.has_element_in_button_scope("p") {
                         self.close_p_element();
@@ -317,33 +299,30 @@ impl TreeBuilder {
                 } else {
                     self.reconstruct_active_formatting_elements();
                 }
-                self.insert_html_element(name, attributes);
+                let keeps_frameset_ok = matches!(name.as_str(), "param" | "source" | "track");
+                self.insert_html_element_owned(name, attributes);
                 self.pop_open_element();
-                if !matches!(name.as_str(), "param" | "source" | "track") {
+                if !keeps_frameset_ok {
                     self.frameset_ok = false;
                 }
                 None
             }
             Token::StartTag {
-                ref name,
-                ref attributes,
-                ..
+                name, attributes, ..
             } if matches!(name.as_str(), "applet" | "marquee" | "object") => {
                 self.reconstruct_active_formatting_elements();
-                self.insert_html_element(name, attributes);
+                self.insert_html_element_owned(name, attributes);
                 self.active_formatting.push(FormattingEntry::Marker);
                 self.frameset_ok = false;
                 None
             }
             Token::StartTag {
-                ref name,
-                ref attributes,
-                ..
+                name, attributes, ..
             } if matches!(name.as_str(), "rb" | "rtc") => {
                 if self.has_element_in_scope("ruby") {
                     self.generate_implied_end_tags(None);
                 }
-                self.insert_html_element(name, attributes);
+                self.insert_html_element_owned(name, attributes);
                 None
             }
             Token::StartTag {
@@ -358,9 +337,7 @@ impl TreeBuilder {
                 None
             }
             Token::StartTag {
-                ref name,
-                ref attributes,
-                ..
+                name, attributes, ..
             } if name == "form" => {
                 let parsing_template =
                     !self.template_modes.is_empty() || self.has_open_html_element("template");
@@ -370,16 +347,14 @@ impl TreeBuilder {
                 if self.has_element_in_button_scope("p") {
                     self.close_p_element();
                 }
-                let form_id = self.insert_html_element("form", attributes);
+                let form_id = self.insert_html_element_owned(name, attributes);
                 if !parsing_template {
                     self.form_element = Some(form_id);
                 }
                 None
             }
             Token::StartTag {
-                ref name,
-                ref attributes,
-                ..
+                name, attributes, ..
             } if name == "button" => {
                 if self.has_element_in_scope("button") {
                     self.generate_implied_end_tags(None);
@@ -390,7 +365,7 @@ impl TreeBuilder {
                     }
                 }
                 self.reconstruct_active_formatting_elements();
-                self.insert_html_element("button", attributes);
+                self.insert_html_element_owned(name, attributes);
                 self.frameset_ok = false;
                 None
             }

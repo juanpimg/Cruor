@@ -135,23 +135,19 @@ impl TreeBuilder {
             }
             Token::Doctype { .. } => None,
             Token::StartTag {
-                ref name,
-                ref attributes,
-                ..
+                name, attributes, ..
             } if name == "caption" => {
                 self.clear_stack_back_to_table_context();
                 self.active_formatting.push(FormattingEntry::Marker);
-                self.insert_html_element("caption", attributes);
+                self.insert_html_element_owned(name, attributes);
                 self.mode = InsertionMode::InCaption;
                 None
             }
             Token::StartTag {
-                ref name,
-                ref attributes,
-                ..
+                name, attributes, ..
             } if name == "colgroup" => {
                 self.clear_stack_back_to_table_context();
-                self.insert_html_element("colgroup", attributes);
+                self.insert_html_element_owned(name, attributes);
                 self.mode = InsertionMode::InColumnGroup;
                 None
             }
@@ -162,12 +158,10 @@ impl TreeBuilder {
                 self.process_token(token)
             }
             Token::StartTag {
-                ref name,
-                ref attributes,
-                ..
+                name, attributes, ..
             } if matches!(name.as_str(), "tbody" | "tfoot" | "thead") => {
                 self.clear_stack_back_to_table_context();
-                self.insert_html_element(name, attributes);
+                self.insert_html_element_owned(name, attributes);
                 self.mode = InsertionMode::InTableBody;
                 None
             }
@@ -201,15 +195,13 @@ impl TreeBuilder {
                 None
             }
             Token::StartTag {
-                ref name,
-                ref attributes,
-                ..
+                name, attributes, ..
             } if name == "form" => {
                 let parsing_template = self.has_open_html_element("template");
                 if self.form_element.is_some() && !parsing_template {
                     return None;
                 }
-                let form_id = self.insert_html_element("form", attributes);
+                let form_id = self.insert_html_element_owned(name, attributes);
                 if !parsing_template {
                     self.form_element = Some(form_id);
                 }
@@ -217,15 +209,13 @@ impl TreeBuilder {
                 None
             }
             Token::StartTag {
-                ref name,
-                ref attributes,
-                ..
+                name, attributes, ..
             } if name == "input"
                 && attributes.iter().any(|(k, v)| {
                     k.eq_ignore_ascii_case("type") && v.eq_ignore_ascii_case("hidden")
                 }) =>
             {
-                self.insert_html_element("input", attributes);
+                self.insert_html_element_owned(name, attributes);
                 self.pop_open_element();
                 None
             }

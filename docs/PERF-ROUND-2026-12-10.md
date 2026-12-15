@@ -2344,6 +2344,52 @@ decodificados:
 IANA y tokio mantienen píxeles idénticos. Tests: `megi-css --lib`
 **258/258**, `megi-render --lib` **197/197**; `check_arch.py` OK.
 
+### Ronda 76: parser HTML — dispatch por estado, inserción owned y menos lookups DOM
+
+Perfilado fino de `drive_tokenizer` sobre IANA (temporizadores retirados tras
+medir): start tags 50,1 ms, end tags 16,8 ms, `step` del tokenizer ~65 ms
+(`fast` 28,1 + Data 33,1, que incluye el escaneo `fast_tag_open` lanzado desde
+el brazo `<`), flush de texto 30,8 ms (insertar 21,0 + reconstruir
+formatting 2,4).
+
+- `Tokenizer::step` despacha una sola vez por `match self.state` al handler
+  correcto (match exhaustivo sobre los 84 estados; el compilador garantiza la
+  cobertura) en vez de probar hasta ocho `step_*`.
+- `fast_before_attribute_name_run` delega el primer carácter ordinario al
+  escaneo bulk de nombre de atributo (una copia reservada) en vez de un push
+  de un carácter más crecimiento.
+- Los brazos calientes de start-tag en `in body`/`in head`/tablas/dispatch
+  (div/p y demás bloques, headings, li/dd/dt, table, plaintext, frameset,
+  input —con `hidden` calculado antes del move—, void, applet/marquee/object,
+  rb/rtc, form, button, textarea/xmp/iframe/noembed/noscript, select/
+  optgroup/option, genérico, base/link/meta/title/script/style/template,
+  html/head/body, caption/colgroup/tbody/col/frame y el `input` oculto de
+  tabla) usan `insert_html_element_owned`: sin clonar nombre de tag ni
+  nombres de atributo. `<a>` mantiene el camino anterior (el registro de
+  formatting necesita los pares originales y clonar valores saldría más caro).
+- `insert_node_at_adjusted_location` tiene fast path sin foster parenting ni
+  template abierto ni contexto de fragmento (append directo al nodo actual), y
+  `insert_element` reutiliza el índice hot de tag ya resuelto. El conteo de
+  `<template>` abiertos se lee del slot denso 52 sin re-matching de string.
+- El adoption agency clona nombre/atributos del elemento de formatting solo
+  cuando existe bloque furthest (el camino común solo necesita id y nombre).
+- `Document::append_child`/`append_text` reutilizan el slot del padre cuando
+  no hay redirección a contenido de `<template>`.
+
+Medición dedicada intercalada de 20 pares en IANA contra `render-r77`:
+
+| Medición | Antes | Ahora | Delta pareado |
+|---|---:|---:|---:|
+| IANA `decode_parse` | 155,5 ms | **150,9 ms** | **−3,66 ms** mediana (medio +6,53 por picos de carga) |
+| IANA total | 589,0 ms | 578,0 ms | −6,43 ms mediana (medio +7,51 por picos) |
+
+Pasada completa intercalada contra `render-r77` comparando píxeles
+decodificados: corpus **0/100** píxeles distintos, corpus `decode_parse`
+pareado **−0,20 ms** mediana / −0,86 medio, total corpus −1,09 ms mediana;
+IANA `decode_parse` **−6,49 ms** mediana en esa pasada; IANA y tokio píxeles
+idénticos. Tests: `megi-html` + `megi-core` completos OK, `megi-render --lib`
+**197/197**; `check_arch.py` OK.
+
 ## Límites
 
 - Las cifras live dependen de red/CDN; las de snapshots son deterministas.
