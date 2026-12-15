@@ -21,6 +21,140 @@ pub fn layout_inline_formatting_context_with_measurer(
     layout_inline_formatting_context_with_measurer_and_pos(layout_box, None, measurer, pos);
 }
 
+/// Fast path for a block container whose only child is one plain ASCII text
+/// node that fits on a single line (the common plain table-cell shape). It
+/// reproduces `tokenize_text` + `break_into_lines` single-line + `finalize_line`
+/// + `try_format_simple_text_line` byte-for-byte (including collapsible spaces,
+/// token width accumulation order, strut baseline math and text decoration),
+/// without allocating the token/style/line intermediate buffers.
+fn try_plain_text_child(
+    layout_box: &mut LayoutBox,
+    measurer: &dyn TextMeasurer,
+) -> Option<ChildrenLayout> {
+    if layout_box.children.len() != 1 {
+        return None;
+    }
+    let child = &layout_box.children[0];
+    if child.is_float
+        || child
+            .style
+            .as_ref()
+            .is_some_and(|style| style.position != megi_css::Position::Static)
+    {
+        return None;
+    }
+    let BoxType::TextNode(text) = &child.box_type else {
+        return None;
+    };
+    let child_style = child.style.as_ref()?;
+    let container_style = layout_box.style.as_ref()?;
+    if !matches!(
+        child_style.white_space,
+        megi_css::WhiteSpace::Normal | megi_css::WhiteSpace::Nowrap
+    ) || child_style.text_transform != megi_css::TextTransform::None
+        || container_style.direction != megi_css::Direction::Ltr
+        || container_style.unicode_bidi != megi_css::UnicodeBidi::Normal
+    {
+        return None;
+    }
+    // ASCII only (no bidi controls/CJK/soft hyphens); hyphens introduce extra
+    // zero-width break tokens, so let the general path handle them.
+    if !text.is_ascii() || text.as_bytes().contains(&b'-') {
+        return None;
+    }
+    let container_width = layout_box.dimensions.content.width;
+    if !container_width.is_finite() || container_width < 0.0 {
+        return None;
+    }
+    let container_style = container_style.clone();
+    let child_style = child_style.clone();
+
+    let bytes = text.as_bytes();
+    let mut line_text = String::with_capacity(text.len());
+    let mut width = 0.0_f32;
+    let mut untrimmed_width = 0.0_f32;
+    let mut space_width: Option<f32> = None;
+    let mut pending_space = false;
+    let mut has_word = false;
+    let mut index = 0usize;
+    while index < bytes.len() {
+        let byte = bytes[index];
+        if matches!(byte, b' ' | b'\t' | b'\r' | b'\n') {
+            pending_space = true;
+            index += 1;
+            while index < bytes.len() && matches!(bytes[index], b' ' | b'\t' | b'\r' | b'\n') {
+                index += 1;
+            }
+            continue;
+        }
+        if pending_space {
+            let space =
+                *space_width.get_or_insert_with(|| measure_text_width(measurer, " ", &child_style));
+            untrimmed_width += space;
+            if has_word {
+                line_text.push(' ');
+                width += space;
+            }
+            pending_space = false;
+        }
+        let start = index;
+        while index < bytes.len() && !matches!(bytes[index], b' ' | b'\t' | b'\r' | b'\n') {
+            index += 1;
+        }
+        let segment = &text[start..index];
+        let segment_width = measure_text_width(measurer, segment, &child_style);
+        untrimmed_width += segment_width;
+        width += segment_width;
+        line_text.push_str(segment);
+        has_word = true;
+    }
+    if pending_space {
+        let space =
+            *space_width.get_or_insert_with(|| measure_text_width(measurer, " ", &child_style));
+        untrimmed_width += space;
+    }
+    if !untrimmed_width.is_finite() || untrimmed_width > container_width {
+        return None;
+    }
+    let result = ChildrenLayout::default();
+    if !has_word {
+        layout_box.children.clear();
+        return Some(result);
+    }
+
+    let child_metrics = metrics_styled(measurer, &child_style);
+    let (ascent, descent) = line_box_extents(&child_metrics);
+    let strut_metrics = metrics_styled(measurer, &container_style);
+    let strut_leading = strut_metrics.line_height - (strut_metrics.ascent + strut_metrics.descent);
+    let strut_ascent = strut_metrics.ascent + strut_leading / 2.0;
+    let strut_descent = strut_metrics.descent + strut_leading / 2.0;
+    let max_ascent = strut_ascent.max(ascent);
+    let max_descent = strut_descent.max(descent);
+    let line_height = max_ascent + max_descent;
+    let container_width = layout_box.dimensions.content.width;
+    let container_x = layout_box.dimensions.content.x;
+    let container_y = layout_box.dimensions.content.y;
+    let remaining_width = (container_width - width).max(0.0);
+    let align_offset = match container_style.text_align {
+        megi_css::TextAlign::Left | megi_css::TextAlign::Justify => 0.0,
+        megi_css::TextAlign::Right => remaining_width,
+        megi_css::TextAlign::Center => remaining_width / 2.0,
+    };
+    let box_h = ascent + descent;
+    let y = container_y + (max_ascent - ascent).clamp(0.0, (line_height - box_h).max(0.0));
+    let mut text_box =
+        LayoutBox::with_shared_style(BoxType::TextNode(line_text), Some(child_style));
+    text_box.dimensions.content = Rect::new(container_x + align_offset, y, width, box_h);
+    text_box.baseline = ascent;
+    text_box.text_decoration_metrics = child_metrics.text_decoration;
+    let mut line_box = LayoutBox::new(BoxType::LineBox, None);
+    line_box.dimensions.content = Rect::new(container_x, container_y, container_width, line_height);
+    line_box.baseline = max_ascent;
+    line_box.children = vec![text_box];
+    layout_box.children = vec![line_box];
+    Some(result)
+}
+
 pub(crate) fn layout_inline_formatting_context_with_measurer_and_pos(
     layout_box: &mut LayoutBox,
     definite_height: Option<f32>,
@@ -31,6 +165,9 @@ pub(crate) fn layout_inline_formatting_context_with_measurer_and_pos(
     // builds fresh line boxes, so addresses and structure seen by earlier
     // intrinsic probes no longer describe the tree: drop the pass memo.
     pos.memo.clear();
+    if let Some(result) = try_plain_text_child(layout_box, measurer) {
+        return result;
+    }
     let mut result = ChildrenLayout::default();
     let container_width = layout_box.dimensions.content.width;
     let container_x = layout_box.dimensions.content.x;

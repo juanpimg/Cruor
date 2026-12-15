@@ -1947,6 +1947,35 @@ máquina por fallo SWGL (`RenderCompositorSWGL failed mapping default
 framebuffer`); el gate versionado `hn_visual_parity_tests` (Chrome y Firefox)
 pasa 2/2. Detalle en `docs/VISUAL-PARITY.md`.
 
+### Ronda 62: IFC — camino rápido para celdas de texto plano en una línea
+
+- `layout_inline_formatting_context_with_measurer_and_pos` reconoce el caso de
+  un contenedor con un único hijo `TextNode` ASCII, `white-space: normal|nowrap`,
+  sin transformación, bidi ni guiones, cuya anchura sin recortar cabe en la
+  línea. Reproduce exactamente `tokenize_text` + fast path de una línea +
+  `finalize_line` + `try_format_simple_text_line` (colapso de espacios,
+  acumulación f32 de anchos en orden de tokens, strut/baseline,
+  `text-decoration`, alineación y caja de línea) sin asignar los buffers
+  intermedios de tokens/estilos/líneas. Cualquier caso no elegible cae al IFC
+  general sin cambios.
+- **Descartado**: caché estructural de anchos intrínsecos por celda. Medía
+  7.199 aciertos de 11.228 celdas, pero el coste de hash+igualdad exacta era
+  7,9 ms y el ahorro de medición ~8 ms (neto ≈0); revertido.
+
+Dos pasadas A/B pareadas intercaladas contra `render-base3`:
+
+| Medición | Antes | Ahora | Delta pareado |
+|---|---:|---:|---:|
+| Corpus 100: md5 distintos | — | **0/100** | — |
+| Corpus `layout` mediano | 8,0 ms | 7,8–8,8 ms | −0,03 / −0,07 ms (medio ruidoso) |
+| Corpus total mediano | 124,6 / 116,5 ms | 125,8 / 115,8 ms | +0,05 / −0,41 ms |
+| IANA `layout` | 313,6 / 314,7 ms | **292,8 / 294,7 ms** | **−21,23 / −20,88 ms** |
+| IANA total | 823,8 / 829,6 ms | **796,9 / 801,0 ms** | **−32,22 / −30,71 ms** (medio −31,78 / −26,68) |
+| tokio `layout` | 3,2 ms | 3,2 ms | −0,04 / +0,01 ms |
+
+IANA y tokio mantienen md5 y píxeles idénticos en ambas pasadas. `megi-layout --lib`:
+**27/27**.
+
 ## Límites
 
 - Las cifras live dependen de red/CDN; las de snapshots son deterministas.
