@@ -78,11 +78,12 @@ pub(crate) fn build_layout_tree_internal(
     let mut style_cache = StyleCache::default();
     let mut counters = CounterScope::default();
     let active_pseudos = pseudo_styles.filter(|map| !map.is_empty());
+    let style_table = contents::StyleTable::new(doc, styles);
     let root = build_box_for_node(
         doc,
         root_node_id,
-        styles,
-        styles.get(&root_node_id),
+        &style_table,
+        style_table.get(root_node_id),
         active_pseudos,
         None,
         replaced_sizes,

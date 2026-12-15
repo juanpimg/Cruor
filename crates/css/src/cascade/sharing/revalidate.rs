@@ -33,9 +33,14 @@ pub(super) fn build_context(
         let Some(rule) = collection.rules.get(entry.rule as usize) else {
             continue;
         };
-        let Some(selector) = rule.selectors.selectors.get(entry.selector as usize) else {
+        if rule
+            .selectors
+            .selectors
+            .get(entry.selector as usize)
+            .is_none()
+        {
             continue;
-        };
+        }
         let matched = if let Some(source) = source {
             source
                 .iter()

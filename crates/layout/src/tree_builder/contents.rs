@@ -11,6 +11,43 @@
 
 use super::*;
 
+/// Slot-indexed view of the per-element computed styles used while building the
+/// box tree. The public layout entry points receive a `HashMap<NodeId, ComputedStyle>`;
+/// looking every element child up in that map costs ~10 ms on large documents, so the
+/// tree builder indexes it once per pass and then does O(1) array lookups. Entries whose
+/// arena slot is out of range or belongs to a different generation fall back to the map,
+/// preserving exact key semantics.
+pub(super) struct StyleTable<'a> {
+    slots: Vec<Option<(NodeId, &'a ComputedStyle)>>,
+    fallback: &'a HashMap<NodeId, ComputedStyle>,
+}
+
+impl<'a> StyleTable<'a> {
+    pub(super) fn new(doc: &Document, styles: &'a HashMap<NodeId, ComputedStyle>) -> Self {
+        let mut slots: Vec<Option<(NodeId, &'a ComputedStyle)>> = vec![None; doc.len()];
+        for (&id, style) in styles {
+            let index = id.index();
+            if index < slots.len() {
+                slots[index] = Some((id, style));
+            }
+        }
+        Self {
+            slots,
+            fallback: styles,
+        }
+    }
+
+    #[inline]
+    pub(super) fn get(&self, node_id: NodeId) -> Option<&'a ComputedStyle> {
+        if let Some(Some((id, style))) = self.slots.get(node_id.index())
+            && *id == node_id
+        {
+            return Some(*style);
+        }
+        self.fallback.get(&node_id)
+    }
+}
+
 /// Visits every box-generating child of `node_id` in tree order, hoisting the
 /// children of `display: contents` elements in their place.
 ///
@@ -31,7 +68,7 @@ use super::*;
 pub(super) fn visit_hoisted_children(
     doc: &Document,
     node_id: NodeId,
-    styles: &HashMap<NodeId, ComputedStyle>,
+    styles: &StyleTable<'_>,
     visit: &mut impl FnMut(NodeId),
 ) {
     let first = doc.node(node_id).first_child;
@@ -58,7 +95,7 @@ pub(super) fn visit_hoisted_children(
 
 fn siblings_contain_contents(
     doc: &Document,
-    styles: &HashMap<NodeId, ComputedStyle>,
+    styles: &StyleTable<'_>,
     first: Option<NodeId>,
 ) -> bool {
     let mut child = first;
@@ -71,9 +108,9 @@ fn siblings_contain_contents(
     false
 }
 
-pub(super) fn is_contents(styles: &HashMap<NodeId, ComputedStyle>, node_id: NodeId) -> bool {
+pub(super) fn is_contents(styles: &StyleTable<'_>, node_id: NodeId) -> bool {
     styles
-        .get(&node_id)
+        .get(node_id)
         .is_some_and(|style| style.display == Display::Contents)
 }
 

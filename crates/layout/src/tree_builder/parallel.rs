@@ -2,7 +2,7 @@
 //!
 //! Leaf module over `box_for_node`, `cache`, and `fixups` (no cycle).
 
-use super::contents::visit_hoisted_children;
+use super::contents::{StyleTable, visit_hoisted_children};
 use super::fixups::normalize_block_children;
 use super::*;
 
@@ -16,7 +16,7 @@ const MAX_PARALLEL_WORKERS: usize = 8;
 fn collect_flattened_children(
     doc: &Document,
     node_id: NodeId,
-    styles: &HashMap<NodeId, ComputedStyle>,
+    styles: &StyleTable<'_>,
 ) -> Vec<NodeId> {
     let mut ids = Vec::new();
     visit_hoisted_children(doc, node_id, styles, &mut |child_id| ids.push(child_id));
@@ -25,15 +25,15 @@ fn collect_flattened_children(
 
 /// Shared read-only context passed into parallel tree building workers.
 #[derive(Clone, Copy)]
-struct TreeBuildCtx<'a> {
+struct TreeBuildCtx<'a, 'b> {
     doc: &'a Document,
-    styles: &'a HashMap<NodeId, ComputedStyle>,
+    styles: &'b StyleTable<'a>,
     replaced_sizes: Option<&'a HashMap<NodeId, (f32, f32)>>,
 }
 
 /// Splits `child_ids` across worker threads, building subtrees sequentially per worker.
 fn build_children_parallel(
-    ctx: TreeBuildCtx<'_>,
+    ctx: TreeBuildCtx<'_, '_>,
     child_ids: &[NodeId],
     inherited_style: Option<&Arc<ComputedStyle>>,
     depth: usize,
@@ -50,7 +50,7 @@ fn build_children_parallel(
                 ctx.doc,
                 cid,
                 ctx.styles,
-                ctx.styles.get(&cid),
+                ctx.styles.get(cid),
                 None,
                 inherited_style,
                 ctx.replaced_sizes,
@@ -79,7 +79,7 @@ fn build_children_parallel(
                         ctx.doc,
                         cid,
                         ctx.styles,
-                        ctx.styles.get(&cid),
+                        ctx.styles.get(cid),
                         None,
                         inherited_style,
                         ctx.replaced_sizes,
@@ -136,13 +136,14 @@ pub(crate) fn build_layout_tree_internal_parallel(
         curr = doc.node(child_id).next_sibling;
     }
     let root_node_id = root_el_id?;
+    let style_table = StyleTable::new(doc, styles);
     let mut has_overflow_clip = false;
     let mut style_cache = StyleCache::default();
     let mut counters = CounterScope::default();
     let boxed = build_wide_or_seq(
         doc,
         root_node_id,
-        styles,
+        &style_table,
         None,
         replaced_sizes,
         &mut has_overflow_clip,
@@ -158,7 +159,7 @@ pub(crate) fn build_layout_tree_internal_parallel(
 fn build_wide_or_seq(
     doc: &Document,
     node_id: NodeId,
-    styles: &HashMap<NodeId, ComputedStyle>,
+    styles: &StyleTable<'_>,
     inherited_style: Option<&Arc<ComputedStyle>>,
     replaced_sizes: Option<&HashMap<NodeId, (f32, f32)>>,
     has_overflow_clip: &mut bool,
@@ -173,7 +174,7 @@ fn build_wide_or_seq(
     // Only descend sequentially through single/few-child block containers (`html`, `body`)
     // until we hit a wide block container or fall back cleanly to `build_box_for_node`.
     if depth <= 6
-        && let Some(style) = styles.get(&node_id)
+        && let Some(style) = styles.get(node_id)
         && style.display == Display::Block
         && style.float == Float::None
         && !matches!(style.position, Position::Absolute | Position::Fixed)
@@ -285,7 +286,7 @@ fn build_wide_or_seq(
         doc,
         node_id,
         styles,
-        styles.get(&node_id),
+        styles.get(node_id),
         None,
         inherited_style,
         replaced_sizes,

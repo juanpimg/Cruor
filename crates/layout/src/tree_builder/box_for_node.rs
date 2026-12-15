@@ -1,6 +1,6 @@
 use super::*;
 
-use super::contents::push_children_reversed;
+use super::contents::{StyleTable, push_children_reversed};
 use super::fixups::{
     normalize_block_children, row_fixup_children, row_group_fixup_children,
     split_blocks_out_of_inlines, table_fixup_children,
@@ -17,7 +17,7 @@ use element_boxes::{
 pub(super) fn build_box_for_node(
     doc: &Document,
     node_id: NodeId,
-    styles: &HashMap<NodeId, ComputedStyle>,
+    styles: &StyleTable<'_>,
     // The caller's already-fetched style for this node (`styles.get` done
     // once by the parent loop, where the same lookup also answers the
     // `display: contents` and inherited-style presence checks).
@@ -232,7 +232,7 @@ pub(super) fn build_box_for_node(
                 // here, and is passed to the callee as its fetched style
                 // (previously three lookups of the same key per element).
                 let child_fetched_style = match &child.kind {
-                    NodeKind::Element(_) => styles.get(&child_id),
+                    NodeKind::Element(_) => styles.get(child_id),
                     _ => None,
                 };
                 if child_fetched_style.is_some_and(|style| style.display == Display::Contents) {

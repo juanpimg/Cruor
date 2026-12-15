@@ -2286,6 +2286,32 @@ IANA y tokio mantienen píxeles idénticos en ambas pasadas. Tests:
 `megi-css --lib` **258/258**, `megi-render --lib` **197/197**;
 `check_arch.py` OK.
 
+### Ronda 74: layout — índice por slot de estilos en la construcción del árbol
+
+La construcción del árbol de cajas consultaba `styles.get(&child_id)` en el
+`HashMap<NodeId, ComputedStyle>` (hasher SipHash por defecto) una vez por cada
+hijo elemento; el perfilado lo situaba en ~10 ms en IANA. `StyleTable` indexa
+el mapa una sola vez por pasada en un `Vec` por slot de arena (con el `NodeId`
+completo para verificar generación y fallback exacto al mapa si el slot queda
+fuera de rango), y el constructor secuencial, el paralelo y el aplanado de
+`display: contents` hacen lookups O(1). Se elimina además un binding `selector`
+sin uso en `build_context` de CSS (warning del compilador).
+
+Dos pasadas A/B pareadas intercaladas contra `render-r75` comparando píxeles
+decodificados:
+
+| Medición | Antes | Ahora | Delta pareado |
+|---|---:|---:|---:|
+| Corpus 100: píxeles distintos | — | **0/100** (2 pasadas) | — |
+| Corpus `layout` | 8,0 / 7,6 ms | 7,7 / 8,1 ms | −0,04 / −0,01 ms mediana (medio −0,88 / +1,00) |
+| Corpus total | 106,3 / 87,5 ms | 104,7 / 94,4 ms | −2,15 / +0,15 ms mediana (medio −6,44 / +2,83, carga) |
+| IANA `layout` | 206,3 / 205,6 ms | **204,0 / 203,8 ms** | **−3,74 / −3,99 ms** |
+| IANA total | 584,2 / 587,1 ms | 590,0 / 585,1 ms | +3,07 (pico de `decode_parse` en pasada 1) / −5,26 ms mediana; medio +59,96 / +2,63 |
+| tokio total | 61,6 / 60,9 ms | 62,7 / 61,4 ms | +0,78 / +0,74 ms (ruido) |
+
+IANA y tokio mantienen píxeles idénticos. Tests: `megi-layout --lib`
+**28/28**, `megi-render --lib` **197/197**; `check_arch.py` OK.
+
 ## Límites
 
 - Las cifras live dependen de red/CDN; las de snapshots son deterministas.
