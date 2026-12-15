@@ -1976,6 +1976,27 @@ Dos pasadas A/B pareadas intercaladas contra `render-base3`:
 IANA y tokio mantienen md5 y píxeles idénticos en ambas pasadas. `megi-layout --lib`:
 **27/27**.
 
+### Ronda 63: caché de métricas de fallback por cadena + carácter
+
+- `FontDatabase::measure_text` resolvía cada carácter fuera de la cadena de
+  fallback (CJK, árabe, índico, etc.) volviendo a recorrer y puntuar todas las
+  caras de la base en cada palabra única, aunque el glifo ya estuviera resuelto.
+  Ahora `cached_fallback_metric` memoiza `(advance, units_per_em)` por hash de
+  cadena + verificación exacta de identidades de cadena, peso, estilo y carácter.
+  La caché se invalida al cargar fuentes/alias o cambiar
+  `allow_system_fallback`, y conserva exactamente la métrica `.notdef` cuando no
+  hay cara de fallback.
+- **Evidencia A/B pareada (2 pasadas intercaladas contra `render-base4`)**:
+  - Corpus 100: **0/100 md5 distintos** en ambas pasadas; `layout` pareado
+    −0,01 / −0,03 ms mediano; total +0,87 ms (ruido) / −0,13 ms.
+  - IANA: **md5 y píxeles idénticos**; `layout` 293,5 → **255,4 ms**
+    (−37,42 mediana) y 298,6 → **264,9 ms** (−35,05 mediana);
+    total 795,2 → **765,9 ms** (−26,46) y 818,8 → **781,7 ms** (−42,93).
+  - tokio: **md5 y píxeles idénticos**; `layout` 3,2 → 3,2 ms (sin cambio).
+- Tests: `megi-fonts` lib **33/33** + integración `font_engine` **34/34**
+  (incluye test nuevo de consistencia e invalidación al cargar fuentes),
+  `megi-layout --lib` **27/27**, `megi-render --lib` OK.
+
 ## Límites
 
 - Las cifras live dependen de red/CDN; las de snapshots son deterministas.

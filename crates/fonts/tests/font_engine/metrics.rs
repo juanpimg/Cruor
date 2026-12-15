@@ -181,3 +181,48 @@ fn last_fallback_chain_cache_does_not_leak_between_inputs() {
         "weight must select a different face"
     );
 }
+
+#[test]
+fn fallback_metric_cache_is_consistent_and_invalidated_on_font_load() {
+    let mut db = FontDatabase::new();
+    db.set_allow_system_fallback(false);
+    // Primary face restricted to 'a' only, so 'W' needs database-wide fallback.
+    db.load_font_data_family_with_unicode_ranges(
+        "Restricted",
+        DEJAVU_SANS.to_vec(),
+        vec![('a' as u32, 'a' as u32)],
+    )
+    .expect("load restricted face");
+    let before = db
+        .measure_text(&["Restricted"], 400, FontStyle::Normal, 16.0, "W")
+        .expect("measure uncovered W");
+    let before_again = db
+        .measure_text(&["Restricted"], 400, FontStyle::Normal, 16.0, "W")
+        .expect("measure uncovered W cached");
+    assert_eq!(before.to_bits(), before_again.to_bits());
+
+    // Loading a face that covers W must invalidate the cached missing-glyph
+    // fallback verdict and produce the same width as a fresh database.
+    db.load_font_data(DEJAVU_SANS_BOLD.to_vec())
+        .expect("load bold face");
+    let after = db
+        .measure_text(&["Restricted"], 400, FontStyle::Normal, 16.0, "W")
+        .expect("measure W after load");
+    let mut fresh = FontDatabase::new();
+    fresh.set_allow_system_fallback(false);
+    fresh
+        .load_font_data_family_with_unicode_ranges(
+            "Restricted",
+            DEJAVU_SANS.to_vec(),
+            vec![('a' as u32, 'a' as u32)],
+        )
+        .expect("load restricted face");
+    fresh
+        .load_font_data(DEJAVU_SANS_BOLD.to_vec())
+        .expect("load bold face");
+    let expected = fresh
+        .measure_text(&["Restricted"], 400, FontStyle::Normal, 16.0, "W")
+        .expect("fresh measurement");
+    assert_eq!(after.to_bits(), expected.to_bits());
+    assert_ne!(after.to_bits(), before.to_bits());
+}

@@ -1,7 +1,7 @@
 //! Unshaped text measurement (split from `shape` for the per-file size cap).
 
 use super::shape::{ParsedFaces, ParsedGlyphs};
-use super::shape_metrics::{cached_notdef_metric, fallback_advance};
+use super::shape_metrics::cached_notdef_metric;
 use super::*;
 
 impl FontDatabase {
@@ -137,10 +137,6 @@ impl FontDatabase {
             }
             notdef
         };
-        // Fallback faces found for characters outside the chain. Kept only so a face
-        // repeated across characters is deduplicated exactly as before; its metrics
-        // are the ones the first occurrence resolved.
-        let mut extras: Vec<Font> = Vec::new();
         while !pending.is_empty() {
             // Round under the lock: resolve from cache, queue parses for
             // uncached (face, char) pairs, collect exhausted chars.
@@ -185,26 +181,14 @@ impl FontDatabase {
                 pending = still_pending;
                 if pending.is_empty() {
                     for ch in fallback_chars {
-                        let hit =
-                            self.find_fallback_face_for_char(ch, chain.as_slice(), weight, style);
-                        match hit {
-                            Some((font, gid)) => {
-                                let advance = fallback_advance(self, &font, ch, gid);
-                                let units_per_em =
-                                    match extras.iter().position(|existing| *existing == font) {
-                                        Some(position) => extras[position].units_per_em,
-                                        None => {
-                                            let units_per_em = font.units_per_em;
-                                            extras.push(font);
-                                            units_per_em
-                                        }
-                                    };
-                                resolved.insert(ch, (advance, units_per_em));
-                            }
-                            None => {
-                                resolved.insert(ch, notdef);
-                            }
-                        }
+                        let metric = self.cached_fallback_metric(
+                            ch,
+                            chain.as_slice(),
+                            weight,
+                            style,
+                            notdef,
+                        );
+                        resolved.insert(ch, metric);
                     }
                     break;
                 }

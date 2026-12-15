@@ -5,7 +5,7 @@ use std::collections::HashMap;
 use std::hash::{BuildHasherDefault, Hasher};
 use std::sync::Arc;
 
-use super::{Font, FontDatabase, FontStyle};
+use super::{Font, FontDatabase, FontStyle, style_cache_key};
 
 /// Fast rotate-xor-multiply hasher for glyph cache keys (performance only:
 /// map equality still verifies collisions, so bucket placement is invisible).
@@ -61,6 +61,34 @@ impl Hasher for GlyphKeyHasher {
 pub(crate) type GlyphMetricCache =
     HashMap<(usize, u32, char), Option<(u16, u16)>, BuildHasherDefault<GlyphKeyHasher>>;
 
+/// Cache key for a database-wide fallback lookup: the chain hash disambiguates
+/// the common case, and the stored chain identity list verifies it exactly.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) struct FallbackMetricKey {
+    chain_hash: u64,
+    weight: u16,
+    style: u8,
+    ch: char,
+}
+
+pub(crate) struct FallbackMetricEntry {
+    chain: Vec<(usize, usize)>,
+    metric: (u16, u16),
+}
+
+pub(crate) type FallbackMetricCache =
+    HashMap<FallbackMetricKey, FallbackMetricEntry, BuildHasherDefault<GlyphKeyHasher>>;
+
+fn chain_metric_hash(chain: &[Font]) -> u64 {
+    let mut hasher = GlyphKeyHasher::default();
+    for font in chain {
+        let (data, ranges) = font.chain_identity();
+        hasher.write_usize(data);
+        hasher.write_usize(ranges);
+    }
+    hasher.finish()
+}
+
 /// Returns the last fallback chain when the family list, weight and style match.
 ///
 /// The comparison is allocation-free; the general fallback cache key lowercases
@@ -87,6 +115,65 @@ impl FontDatabase {
             .zip(families)
             .all(|(stored, incoming)| stored.eq_ignore_ascii_case(incoming))
             .then(|| Arc::clone(&entry.chain))
+    }
+
+    /// Database-wide fallback advance/em-size for `ch`, memoized per exact
+    /// fallback chain, weight, style and codepoint. Without this, every unique
+    /// string containing a script outside the chain re-scanned/parsed every face
+    /// in the database for the same codepoints.
+    pub(super) fn cached_fallback_metric(
+        &self,
+        ch: char,
+        chain: &[Font],
+        weight: u16,
+        style: FontStyle,
+        notdef: (u16, u16),
+    ) -> (u16, u16) {
+        let key = FallbackMetricKey {
+            chain_hash: chain_metric_hash(chain),
+            weight,
+            style: style_cache_key(style),
+            ch,
+        };
+        {
+            let cache = self
+                .fallback_glyph_cache
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if let Some(entry) = cache.get(&key)
+                && entry.chain.len() == chain.len()
+                && entry
+                    .chain
+                    .iter()
+                    .zip(chain)
+                    .all(|(&(data, ranges), font)| {
+                        let (font_data, font_ranges) = font.chain_identity();
+                        data == font_data && ranges == font_ranges
+                    })
+            {
+                return entry.metric;
+            }
+        }
+        let metric = match self.find_fallback_face_for_char(ch, chain, weight, style) {
+            Some((font, gid)) => {
+                let advance = fallback_advance(self, &font, ch, gid);
+                (advance, font.units_per_em)
+            }
+            None => notdef,
+        };
+        let chain_ids: Vec<(usize, usize)> = chain.iter().map(Font::chain_identity).collect();
+        let mut cache = self
+            .fallback_glyph_cache
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        cache.insert(
+            key,
+            FallbackMetricEntry {
+                chain: chain_ids,
+                metric,
+            },
+        );
+        metric
     }
 }
 /// Advance for a fallback-resolved glyph, mirroring the original

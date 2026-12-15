@@ -16,6 +16,12 @@ impl FontDatabase {
     /// need stable metrics turn it off. The rasterizer keeps the shared database
     /// for per-glyph fallback either way (CSS Fonts 4 §5.2).
     pub fn set_allow_system_fallback(&mut self, allow: bool) {
-        self.allow_system_fallback = allow;
+        if self.allow_system_fallback != allow {
+            self.allow_system_fallback = allow;
+            self.fallback_glyph_cache
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .clear();
+        }
     }
 }

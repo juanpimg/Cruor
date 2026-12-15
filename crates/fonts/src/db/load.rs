@@ -2,11 +2,10 @@
 
 use super::*;
 
-/// Re-assert the deterministic coarse generic names. fontdb's
-/// `load_system_fonts()` reads fontconfig aliases and overwrites them with
-/// host-specific faces ("Nimbus Sans Narrow", "Standard Symbols PS" on
-/// CachyOS); CSS Fonts 4 §5.2 requires a browser's own documented fallback
-/// instead. Call on construction and after every host font scan.
+/// Re-assert the deterministic coarse generic names. fontdb's `load_system_fonts()`
+/// reads fontconfig aliases and overwrites them with host-specific faces (e.g.
+/// "Nimbus Sans Narrow"); CSS Fonts 4 §5.2 requires a browser's own documented
+/// fallback instead. Call on construction and after every host font scan.
 pub(super) fn pin_generic_families(db: &mut Database) {
     db.set_sans_serif_family(GENERIC_SANS_FAMILY);
     db.set_serif_family(GENERIC_SERIF_FAMILY);
@@ -29,11 +28,10 @@ pub(super) const IDENTITY_WINDOWS: usize = 24;
 ///
 /// The digest keys the render layout cache, so it has to answer "which face
 /// files are loaded" — it is an identity fingerprint, not a checksum. Hashing
-/// every byte of every system face costs seconds on a host with ~1 200 faces
-/// (`layout` measured 4 096,5 ms with 18,2 ms of honest work), so faces above
-/// [`IDENTITY_FULL_BYTES`] contribute their length plus [`IDENTITY_WINDOWS`]
-/// windows of [`IDENTITY_WINDOW_BYTES`] spread evenly from the first byte to the
-/// last. Small faces (the bundled ones) keep the full-bytes guarantee.
+/// Hashing every system face costs seconds on hosts with ~1 200 faces, so faces
+/// above [`IDENTITY_FULL_BYTES`] contribute their length plus [`IDENTITY_WINDOWS`]
+/// windows of [`IDENTITY_WINDOW_BYTES`] spread evenly from first to last byte;
+/// small faces (the bundled ones) keep the full-bytes guarantee.
 pub(super) fn identity_sample(len: usize, out: &mut Vec<usize>) -> usize {
     out.clear();
     if len <= IDENTITY_FULL_BYTES {
@@ -149,6 +147,7 @@ impl FontDatabase {
             fallback_cache: Mutex::new(HashMap::new()),
             last_chain: Mutex::new(None),
             glyph_cache: Mutex::new(GlyphMetricCache::default()),
+            fallback_glyph_cache: Mutex::new(FallbackMetricCache::default()),
             order: Vec::new(),
             aliases: HashMap::new(),
             loaded_hashes: HashMap::new(),
@@ -190,6 +189,7 @@ impl FontDatabase {
             self.system_loaded = true;
             self.refresh_order();
             self.fallback_cache_lock().clear();
+            self.clear_fallback_glyph_cache();
             return;
         }
         self.db.load_system_fonts();
@@ -199,6 +199,7 @@ impl FontDatabase {
         self.system_loaded = true;
         self.refresh_order();
         self.fallback_cache_lock().clear();
+        self.clear_fallback_glyph_cache();
         if let Some(path) = cache_path.as_deref() {
             let faces: Vec<_> = self.db.faces().cloned().collect();
             let roots = super::font_cache::cache_roots(faces.iter().cloned());
@@ -294,6 +295,7 @@ impl FontDatabase {
         self.loaded_faces = self.loaded_faces.saturating_add(ids.len());
         self.loaded_hashes.entry(key).or_default().push(ids.clone());
         self.fallback_cache_lock().clear();
+        self.clear_fallback_glyph_cache();
         Ok(ids)
     }
 
@@ -366,6 +368,7 @@ impl FontDatabase {
                 unicode_ranges: unicode_ranges.clone(),
             }));
         self.fallback_cache_lock().clear();
+        self.clear_fallback_glyph_cache();
         Ok(())
     }
 
@@ -425,6 +428,13 @@ impl FontDatabase {
             // the cache itself is still consistent, so reuse the data.
             Err(poisoned) => poisoned.into_inner(),
         }
+    }
+
+    fn clear_fallback_glyph_cache(&self) {
+        self.fallback_glyph_cache
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clear();
     }
 
     pub(crate) fn fallback_cache_lock(&self) -> std::sync::MutexGuard<'_, FallbackChainMap> {

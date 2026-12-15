@@ -247,17 +247,17 @@ type FallbackChainKey = (Vec<String>, u16, u8);
 type FallbackChainMap = HashMap<FallbackChainKey, Arc<Vec<Font>>>;
 
 pub(crate) use last_chain::LastFallbackChain;
-pub(crate) use shape_metrics::GlyphMetricCache;
+pub(crate) use shape_metrics::{FallbackMetricCache, GlyphMetricCache};
 
 pub struct FontDatabase {
     db: Database,
     cache: Mutex<HashMap<fontdb::ID, Arc<Vec<u8>>>>,
     fallback_cache: Mutex<FallbackChainMap>,
     last_chain: Mutex<Option<LastFallbackChain>>, // one-entry fallback fast path
-    /// Per-face glyph advances. Parsing `ttf_parser::Face` per measured word made
-    /// 5k unique table-cell words cost 168 ms; faces are immutable, so the mapping
-    /// from a character to `(glyph id, advance)` is stable for the database lifetime.
+    /// Per-face glyph advances (faces are immutable for this database's lifetime).
     glyph_cache: Mutex<GlyphMetricCache>,
+    /// Resolved database-wide fallback metrics per chain + char (see `shape_metrics`).
+    fallback_glyph_cache: Mutex<FallbackMetricCache>,
     order: Vec<fontdb::ID>,
     /// CSS `@font-face` family aliases (lowercased) → faces registered under that name,
     /// regardless of the families in the font's own `name` table. Each entry keeps the
