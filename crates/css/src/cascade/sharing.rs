@@ -54,9 +54,9 @@ struct SharingEntry {
     style: crate::properties::ComputedStyle,
     /// Declaration-set cache key of `style`, reused as the new node's key.
     style_key: u128,
-    /// 128-bit hash of the subject inputs compared for sharing: namespace, local
-    /// name, every attribute and the interaction-state mask.
-    subject: u128,
+    /// 64-bit bucket hash of the subject inputs compared for sharing: namespace,
+    /// local name, every attribute and the interaction-state mask.
+    subject: u64,
     /// Interaction state (hover/focus/...) used for the exact comparison.
     state: u8,
     /// Ancestor-chain key used to skip context-selector evaluation: equal keys
@@ -106,14 +106,14 @@ pub(crate) struct SharingCache {
     slots: Vec<Option<SharingEntry>>,
     free_slots: Vec<usize>,
     /// Slot ids per `(subject, state)` bucket, most recently used first.
-    buckets: HashMap<(u128, u8), Vec<usize>, FastBuildHasher>,
+    buckets: HashMap<(u64, u8), Vec<usize>, FastBuildHasher>,
     /// Global recency order (front = most recent) for bounded eviction.
     recency: Vec<usize>,
     /// Subject/state computed by the most recent `lookup`, reused by the
     /// `record` call that immediately follows it for the same node in
     /// `resolve_single_element` (hashing every attribute twice per element
     /// measurably costs several ms on large documents).
-    last_subject: Option<(NodeId, u128, u8)>,
+    last_subject: Option<(NodeId, u64, u8)>,
     /// Revalidation results for context-only selectors, keyed by rule/selector and
     /// parent. Siblings with equal attributes share the ancestor context; only
     /// selectors with sibling combinators or positional subject pseudos opt out.

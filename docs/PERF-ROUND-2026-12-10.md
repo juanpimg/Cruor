@@ -2312,6 +2312,38 @@ decodificados:
 IANA y tokio mantienen píxeles idénticos. Tests: `megi-layout --lib`
 **28/28**, `megi-render --lib` **197/197**; `check_arch.py` OK.
 
+### Ronda 75: CSS — hash de sujeto 64 bits, índice en un solo recorrido y reservas
+
+- `subject_key` pasa de dos flujos de mezcla de 128 bits a un hash de 64 bits
+  (el hash solo elige bucket; `can_share` sigue verificando igualdad exacta de
+  namespace, nombre y atributos) y mezcla el discriminante de `Namespace` en
+  vez de volver a hashear su URI en cada elemento y atributo.
+- `Buckets::collect_cached` recorre los atributos una sola vez para buckets de
+  `id`, `class` y `[attr]` (respetando el primer `id`/`class` con prefijo nulo
+  y la comparación HTML case-insensitive), en vez de escanear tres veces; las
+  extensiones múltiples mantienen el `sort_unstable` + `dedup` y una sola
+  extensión conserva el orden de su bucket.
+- `can_share` compara primero las listas de atributos y evita el segundo
+  escaneo de `id`/modalidad cuando son idénticas (solo comprueba `dialog` si el
+  nombre local coincide).
+- El scratch del cascade reserva una vez `styles` (`doc.len()`) y `style_keys`
+  (`doc.len()/2 + 16`) para no rehashear las ~28k inserciones.
+
+Dos pasadas A/B pareadas intercaladas contra `render-r76` comparando píxeles
+decodificados:
+
+| Medición | Antes | Ahora | Delta pareado |
+|---|---:|---:|---:|
+| Corpus 100: píxeles distintos | — | **0/100** (2 pasadas) | — |
+| Corpus `styles` | 13,3 / 10,8 ms | 10,8 / 10,2 ms | **−0,27 / −0,26 ms** mediana (medio −0,80 / −0,58) |
+| Corpus total | 107,7 / 94,7 ms | 101,4 / 96,2 ms | +0,95 / −0,55 ms mediana (medio +6,06 / +0,77, ruido) |
+| IANA `styles` | 97,2 / 97,4 ms | **91,4 / 91,5 ms** | **−5,37 / −6,30 ms** |
+| IANA total | 583,6 / 580,9 ms | 577,1 / 590,5 ms | −4,51 mediana / −4,47 medio; +7,15 mediana / +6,55 medio (pico aislado de `decode_parse` +8,10 ms) |
+| tokio total | 66,7 / 63,9 ms | 66,1 / 62,8 ms | −3,19 / −0,74 ms mediana (medio −0,29 / −1,85) |
+
+IANA y tokio mantienen píxeles idénticos. Tests: `megi-css --lib`
+**258/258**, `megi-render --lib` **197/197**; `check_arch.py` OK.
+
 ## Límites
 
 - Las cifras live dependen de red/CDN; las de snapshots son deterministas.

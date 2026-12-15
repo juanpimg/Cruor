@@ -7,37 +7,68 @@
 use super::*;
 
 /// Hashes the subject inputs that style sharing compares: namespace, local name,
-/// every attribute and the interaction state.
-pub(super) fn subject_key(doc: &Document, node: NodeId, state: u8) -> u128 {
+/// every attribute and the interaction state. The hash is only a bucket selector
+/// (`can_share` still verifies exact namespace/name/attribute equality), so a fast
+/// 64-bit single-stream mix is sufficient.
+pub(super) fn subject_key(doc: &Document, node: NodeId, state: u8) -> u64 {
     let Some(element) = doc.node(node).as_element() else {
         return 0;
     };
-    let mut first = 0xcbf2_9ce4_8422_2325;
-    let mut second = 0x9e37_79b9_7f4a_7c15;
-    text(
-        &mut first,
-        &mut second,
-        element.namespace.uri().unwrap_or(""),
-    );
-    text(&mut first, &mut second, &element.local_name);
-    mix(
-        &mut first,
-        &mut second,
-        u64::from(element.template_contents.is_some()),
-    );
-    mix(&mut first, &mut second, u64::from(state));
-    mix(&mut first, &mut second, element.attributes.len() as u64);
+    let mut hash = 0xcbf2_9ce4_8422_2325u64;
+    subject_mix(&mut hash, element.namespace as u64);
+    subject_text(&mut hash, &element.local_name);
+    subject_mix(&mut hash, u64::from(element.template_contents.is_some()));
+    subject_mix(&mut hash, u64::from(state));
+    subject_mix(&mut hash, element.attributes.len() as u64);
     for attribute in &element.attributes {
-        text(
-            &mut first,
-            &mut second,
-            attribute.namespace.uri().unwrap_or(""),
-        );
-        text(&mut first, &mut second, &attribute.local_name);
-        text_units(&mut first, &mut second, &attribute.value);
+        subject_mix(&mut hash, attribute.namespace as u64);
+        subject_text(&mut hash, &attribute.local_name);
+        subject_units(&mut hash, &attribute.value);
     }
-    let high = first ^ (second >> 32);
-    (u128::from(high) << 64) | u128::from(second ^ (first >> 32))
+    hash
+}
+
+#[inline]
+fn subject_mix(hash: &mut u64, word: u64) {
+    *hash = (*hash ^ word)
+        .rotate_left(27)
+        .wrapping_mul(0x9e37_79b9_7f4a_7c15);
+}
+
+fn subject_text(hash: &mut u64, value: &str) {
+    let bytes = value.as_bytes();
+    let (chunks, remainder) = bytes.as_chunks::<8>();
+    for chunk in chunks {
+        subject_mix(hash, u64::from_le_bytes(*chunk));
+    }
+    if !remainder.is_empty() {
+        let mut tail = [0u8; 8];
+        tail[..remainder.len()].copy_from_slice(remainder);
+        subject_mix(
+            hash,
+            u64::from_le_bytes(tail) ^ ((remainder.len() as u64) << 56),
+        );
+    }
+    subject_mix(hash, 0xff);
+}
+
+fn subject_units(hash: &mut u64, units: &[u16]) {
+    let (chunks, remainder) = units.as_chunks::<4>();
+    for chunk in chunks {
+        let packed = u64::from(chunk[0])
+            | (u64::from(chunk[1]) << 16)
+            | (u64::from(chunk[2]) << 32)
+            | (u64::from(chunk[3]) << 48);
+        subject_mix(hash, packed);
+    }
+    if !remainder.is_empty() {
+        let mut packed = 0u64;
+        for (index, &unit) in remainder.iter().enumerate() {
+            packed |= u64::from(unit) << (index * 16);
+        }
+        subject_mix(hash, packed ^ ((remainder.len() as u64) << 56));
+    }
+    subject_mix(hash, 0xff);
 }
 
 #[inline]

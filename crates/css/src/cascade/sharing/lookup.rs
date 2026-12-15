@@ -7,7 +7,7 @@ use revalidate::{build_context, revalidate};
 /// Per-lookup inputs: subject hash plus the lazily computed ancestor-chain key.
 pub(super) struct Lookup<'a> {
     pub(super) node: NodeId,
-    pub(super) subject: u128,
+    pub(super) subject: u64,
     pub(super) state: u8,
     pub(super) parent_key: Option<u128>,
     projection: &'a ContextProjection,
@@ -21,7 +21,7 @@ impl<'a> Lookup<'a> {
     #[allow(clippy::too_many_arguments)]
     pub(super) fn new(
         node: NodeId,
-        subject: u128,
+        subject: u64,
         state: u8,
         parent_key: Option<u128>,
         projection: &'a ContextProjection,
@@ -126,18 +126,22 @@ pub(super) fn can_share(
     if element.namespace != other.namespace || element.local_name != other.local_name {
         return false;
     }
-    // An id makes the element a unique match target (Servo/Gecko never share ids).
-    if element.get_attribute("id").is_some() || other.get_attribute("id").is_some() {
-        return false;
-    }
     if element.template_contents.is_some() || other.template_contents.is_some() {
         return false;
     }
     if element.attributes != other.attributes {
         return false;
     }
+    // Identical attribute lists make the second id/modal scan redundant.
+    // An id makes the element a unique match target (Servo/Gecko never share ids).
+    if element.get_attribute("id").is_some() {
+        return false;
+    }
     // Modal dialogs also compute a `::backdrop` colour outside the record.
-    if crate::state::is_modal(doc, lookup.node) || crate::state::is_modal(doc, candidate) {
+    if element.namespace == megi_core::Namespace::Html
+        && element.local_name.eq_ignore_ascii_case("dialog")
+        && (crate::state::is_modal(doc, lookup.node) || crate::state::is_modal(doc, candidate))
+    {
         return false;
     }
     if trace {

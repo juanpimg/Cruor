@@ -364,6 +364,10 @@ pub(crate) fn resolve_document_styles_from_collection_inner_with_cache(
     crate::cascade::profile::start();
 
     let mut scratch = StyleResolutionScratch::new();
+    // One pre-order pass inserts nearly every element into these maps; reserving once
+    // avoids repeated rehashes while resolving large tables.
+    scratch.styles.reserve(doc.len());
+    scratch.style_keys.reserve(doc.len() / 2 + 16);
     let check_pseudos = include_pseudos && collection.may_have_pseudo_rules();
     let root = doc.root();
     // `rem` resolves against the document element, not the Document node (#rem-root).

@@ -257,38 +257,31 @@ impl Buckets {
             return;
         };
 
-        if let Some(id) = element.get_attribute_units("id")
-            && let Some(rules) = self.by_id.get(id)
-            && !rules.is_empty()
-        {
-            if trace {
-                crate::cascade::profile::count_bucket(
-                    crate::cascade::profile::BucketSource::Id,
-                    rules.len(),
-                );
+        // Walk the attribute list once: id, class list and attribute-name buckets all
+        // read the same small set of attributes. Bucket order only matters when a single
+        // extension matched (in which case it is that bucket's order); multiple extensions
+        // are sorted and deduplicated below as before.
+        let html = element.namespace == megi_core::Namespace::Html;
+        let name_matches = |actual: &str, wanted: &str| {
+            if html {
+                actual.eq_ignore_ascii_case(wanted)
+            } else {
+                actual == wanted
             }
-            out.extend_from_slice(rules);
-            extensions += 1;
-        }
-
-        if let Some(class_attribute) = element.get_attribute_units("class") {
-            // Bucket keys keep the selector's own spelling, so the lookup is exact: folding
-            // here would route `.Foo` to elements whose class is `foo` (#682). The
-            // borrowed UTF-16 value avoids decoding a temporary String per element.
-            let mut cursor = 0usize;
-            while let Some(class) = next_class_token(class_attribute, &mut cursor) {
-                let rules = if class.iter().any(|&unit| (0xD800..=0xDFFF).contains(&unit)) {
-                    let lossy: Vec<u16> = String::from_utf16_lossy(class).encode_utf16().collect();
-                    self.by_class.get(lossy.as_slice())
-                } else {
-                    self.by_class.get(class)
-                };
-                if let Some(rules) = rules
+        };
+        let lookup_attributes = !self.by_attribute.is_empty();
+        let mut id_seen = false;
+        let mut class_seen = false;
+        for attribute in &element.attributes {
+            let name = attribute.local_name.as_str();
+            if !id_seen && attribute.prefix.is_none() && name_matches(name, "id") {
+                id_seen = true;
+                if let Some(rules) = self.by_id.get(attribute.value.as_slice())
                     && !rules.is_empty()
                 {
                     if trace {
                         crate::cascade::profile::count_bucket(
-                            crate::cascade::profile::BucketSource::Class,
+                            crate::cascade::profile::BucketSource::Id,
                             rules.len(),
                         );
                     }
@@ -296,17 +289,39 @@ impl Buckets {
                     extensions += 1;
                 }
             }
-        }
-
-        if self.extend_element_name(element, out, trace) {
-            extensions += 1;
-        }
-
-        if !self.by_attribute.is_empty() {
-            // Attribute buckets are keyed by the ASCII-lowercased name the selector requires;
-            // an element only carries so many attributes, so this stays a handful of lookups.
-            for attribute in &element.attributes {
-                let name = attribute.local_name.as_str();
+            if !class_seen && attribute.prefix.is_none() && name_matches(name, "class") {
+                class_seen = true;
+                // Bucket keys keep the selector's own spelling, so the lookup is exact:
+                // folding here would route `.Foo` to elements whose class is `foo` (#682).
+                // The borrowed UTF-16 value avoids decoding a temporary String per element.
+                let class_attribute = attribute.value.as_slice();
+                let mut cursor = 0usize;
+                while let Some(class) = next_class_token(class_attribute, &mut cursor) {
+                    let rules = if class.iter().any(|&unit| (0xD800..=0xDFFF).contains(&unit)) {
+                        let lossy: Vec<u16> =
+                            String::from_utf16_lossy(class).encode_utf16().collect();
+                        self.by_class.get(lossy.as_slice())
+                    } else {
+                        self.by_class.get(class)
+                    };
+                    if let Some(rules) = rules
+                        && !rules.is_empty()
+                    {
+                        if trace {
+                            crate::cascade::profile::count_bucket(
+                                crate::cascade::profile::BucketSource::Class,
+                                rules.len(),
+                            );
+                        }
+                        out.extend_from_slice(rules);
+                        extensions += 1;
+                    }
+                }
+            }
+            if lookup_attributes {
+                // Attribute buckets are keyed by the ASCII-lowercased name the selector
+                // requires; an element only carries so many attributes, so this stays a
+                // handful of lookups.
                 let folded;
                 let key = if name.bytes().any(|byte| byte.is_ascii_uppercase()) {
                     folded = name.to_ascii_lowercase();
@@ -327,6 +342,10 @@ impl Buckets {
                     extensions += 1;
                 }
             }
+        }
+
+        if self.extend_element_name(element, out, trace) {
+            extensions += 1;
         }
 
         // Prune descendant-selector candidates whose required ancestor keys are not on
