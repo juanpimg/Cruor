@@ -2439,6 +2439,33 @@ mediana / −0,29 medio; IANA y tokio píxeles idénticos. Tests: `megi-fonts`
 completo OK, `megi-layout --lib` **28/28**, `megi-render --lib` **197/197**;
 `check_arch.py` OK.
 
+### Ronda 82: layout — anchos intrínsecos aditivos (medir cada palabra una vez)
+
+El cálculo intrínseco de texto medía el run completo para el max-content y
+después cada palabra para el min-content: dos mediciones caras por nodo
+(la del run completo además pobla la caché de avances con la clave larga).
+`TextMeasurer::measure_is_additive()` (default `false`) declara los measurers
+cuyo ancho es la suma secuencial de avances independientes por carácter —el
+backend de fuentes real y su variante por worker (sumas sin kerning)— y la
+rama de texto intrínseco los usa: mide cada palabra una vez, suma los avances
+en orden de tokens (los espacios una sola vez por nodo) y deriva min/max con
+la misma semántica. La puerta excluye `text-transform` y whitespace
+preservado (`pre`/`pre-wrap`), que quedan en la medición exacta anterior;
+measurers personalizados conservan su contrato sin cambios. El mínimo sale
+de las mismas llamadas por palabra (bits idénticos); el máximo puede diferir
+en ULPs de `f32` por la asociación de la suma, validados sin cambios de
+píxeles en corpus/IANA/tokio. Nuevo test `additive_measurer_intrinsic_...`
+que compara ambas vías (min exacto, max a <0,01 px).
+
+Medición dedicada intercalada de 30 pares en IANA contra `render-r84`
+(solo RwLock): `layout` pareado **−6,42 ms** mediana / **−9,73** medio,
+total −6,93 mediana. Pasada de corpus contra `render-r84`: **0/100** píxeles
+distintos, corpus `layout` −0,10 ms mediana / −0,25 medio, IANA `layout`
+−6,36 ms mediana y total −14,47 ms en esa pasada; Tokio píxeles idénticos
+(tiempos con ruido al alza en esa pasada). Tests: `megi-layout --lib`
+**29/29** (incluye el nuevo), `megi-render --lib` **197/197**;
+`check_arch.py` OK (helpers en `block/intrinsic/additive.rs`).
+
 ### Experimentos estructurales descartados (medidos y revertidos)
 
 - **Slot table de máscaras de ancestros en CSS**: regresión consistente de

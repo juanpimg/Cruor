@@ -1,0 +1,92 @@
+//! Additive text-width measurement for intrinsic sizing.
+
+use super::*;
+
+/// `(minimum, maximum)` widths of one collapsed text run for an additive
+/// measurer: each word measured once (the minimum is the widest word, or the
+/// total for `nowrap`), spaces measured once and reused. Collapsed runs hold
+/// only single-space separators, so a byte scan for `b' '` tokenizes exactly.
+pub(super) fn additive_text_widths(
+    measurer: &dyn TextMeasurer,
+    collapsed: &str,
+    style: &ComputedStyle,
+) -> (f32, f32) {
+    let mut total = 0.0f32;
+    let mut widest_word = 0.0f32;
+    let mut space_width: Option<f32> = None;
+    let mut has_word = false;
+    let bytes = collapsed.as_bytes();
+    let mut index = 0usize;
+    while index < bytes.len() {
+        if bytes[index] == b' ' {
+            let width = *space_width
+                .get_or_insert_with(|| crate::inline::measure_text_width(measurer, " ", style));
+            total += width;
+            index += 1;
+            continue;
+        }
+        let start = index;
+        while index < bytes.len() && bytes[index] != b' ' {
+            index += 1;
+        }
+        let width = crate::inline::measure_text_width(measurer, &collapsed[start..index], style);
+        total += width;
+        widest_word = widest_word.max(width);
+        has_word = true;
+    }
+    if !has_word {
+        return (0.0, total);
+    }
+    let min_content = if matches!(style.white_space, WhiteSpace::Nowrap) {
+        total
+    } else {
+        widest_word
+    };
+    (min_content, total)
+}
+
+/// CSS Text 1 §4.1.1: a collapsible whitespace-only run at the start or end of
+/// an inline formatting context is removed. It carries no word separation, so
+/// counting it in max-content widths inflates inline wrappers such as
+/// `<a>\n  <img>\n</a>`.
+pub(super) fn is_collapsible_whitespace(box_: &LayoutBox) -> bool {
+    let BoxType::TextNode(text) = &box_.box_type else {
+        return false;
+    };
+    let preserved = box_
+        .style
+        .as_ref()
+        .is_some_and(|style| matches!(style.white_space, WhiteSpace::Pre | WhiteSpace::PreWrap));
+    !preserved && text.chars().all(char::is_whitespace)
+}
+
+/// Indices of the first and last children that contribute to intrinsic widths.
+pub(super) fn contributing_child_range(layout_box: &LayoutBox) -> (usize, usize) {
+    let children = &layout_box.children;
+    let first = children
+        .iter()
+        .position(|child| !is_collapsible_whitespace(child))
+        .unwrap_or(children.len());
+    let last = children
+        .iter()
+        .rposition(|child| !is_collapsible_whitespace(child))
+        .unwrap_or(0);
+    (first, last)
+}
+
+/// Whether the CSS whitespace-collapse loop would change `text`: every
+/// whitespace character must already be a single non-repeated ASCII space.
+pub(super) fn needs_whitespace_collapse(text: &str) -> bool {
+    let mut previous_space = false;
+    for ch in text.chars() {
+        if ch.is_whitespace() {
+            if ch != ' ' || previous_space {
+                return true;
+            }
+            previous_space = true;
+        } else {
+            previous_space = false;
+        }
+    }
+    false
+}

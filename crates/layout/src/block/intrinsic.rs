@@ -6,7 +6,14 @@ use std::borrow::Cow;
 use crate::box_tree::{BoxType, LayoutBox};
 use crate::inline::TextMeasurer;
 use megi_css::{
-    BoxSizing, ComputedStyle, Display, FlexDirection, FlexWrap, Length, Position, WhiteSpace,
+    BoxSizing, ComputedStyle, Display, FlexDirection, FlexWrap, Length, Position, TextTransform,
+    WhiteSpace,
+};
+
+mod additive;
+use additive::{
+    additive_text_widths, contributing_child_range, is_collapsible_whitespace,
+    needs_whitespace_collapse,
 };
 
 /// Approximate intrinsic content widths: `(preferred minimum, preferred maximum)`.
@@ -102,52 +109,6 @@ fn intrinsic_width(style: &ComputedStyle) -> Option<f32> {
     }
 }
 
-/// CSS Text 1 §4.1.1: a collapsible whitespace-only run at the start or end of
-/// an inline formatting context is removed. It carries no word separation, so
-/// counting it in max-content widths inflates inline wrappers such as
-/// `<a>\n  <img>\n</a>`.
-fn is_collapsible_whitespace(box_: &LayoutBox) -> bool {
-    let BoxType::TextNode(text) = &box_.box_type else {
-        return false;
-    };
-    let preserved = box_
-        .style
-        .as_ref()
-        .is_some_and(|style| matches!(style.white_space, WhiteSpace::Pre | WhiteSpace::PreWrap));
-    !preserved && text.chars().all(char::is_whitespace)
-}
-
-/// Indices of the first and last children that contribute to intrinsic widths.
-fn contributing_child_range(layout_box: &LayoutBox) -> (usize, usize) {
-    let children = &layout_box.children;
-    let first = children
-        .iter()
-        .position(|child| !is_collapsible_whitespace(child))
-        .unwrap_or(children.len());
-    let last = children
-        .iter()
-        .rposition(|child| !is_collapsible_whitespace(child))
-        .unwrap_or(0);
-    (first, last)
-}
-
-/// Whether the CSS whitespace-collapse loop would change `text`: every
-/// whitespace character must already be a single non-repeated ASCII space.
-fn needs_whitespace_collapse(text: &str) -> bool {
-    let mut previous_space = false;
-    for ch in text.chars() {
-        if ch.is_whitespace() {
-            if ch != ' ' || previous_space {
-                return true;
-            }
-            previous_space = true;
-        } else {
-            previous_space = false;
-        }
-    }
-    false
-}
-
 fn collect_intrinsic_widths(
     layout_box: &LayoutBox,
     cb_width: f32,
@@ -195,25 +156,45 @@ fn collect_intrinsic_widths(
                 Cow::Owned(out)
             };
             let collapsed = collapsed.as_ref();
-            let max_content = crate::inline::measure_text_width(measurer, collapsed, style);
-            let min_content = if matches!(style.white_space, WhiteSpace::Nowrap | WhiteSpace::Pre) {
-                max_content
+            // Additive measurers (the production font backend) sum independent
+            // per-character advances, so measuring each word once and adding
+            // the results sequentially gives the same min/max-content as the
+            // whole-run measure below without paying for both. The gate keeps
+            // transform/preserved-whitespace runs on the exact legacy path.
+            let (min_content, max_content) = if !pre
+                && matches!(style.white_space, WhiteSpace::Normal | WhiteSpace::Nowrap)
+                && style.text_transform == TextTransform::None
+                && measurer.measure_is_additive()
+            {
+                additive_text_widths(measurer, collapsed, style)
             } else {
-                let mut words = collapsed.split_whitespace();
-                match (words.next(), words.next()) {
-                    (None, _) => 0.0,
-                    (Some(word), None) if word.len() == collapsed.len() => max_content,
-                    (Some(word), None) => crate::inline::measure_text_width(measurer, word, style),
-                    (Some(first), Some(second)) => {
-                        let mut maximum = crate::inline::measure_text_width(measurer, first, style)
-                            .max(crate::inline::measure_text_width(measurer, second, style));
-                        for word in words {
-                            maximum = maximum
-                                .max(crate::inline::measure_text_width(measurer, word, style));
+                let max_content = crate::inline::measure_text_width(measurer, collapsed, style);
+                let min_content =
+                    if matches!(style.white_space, WhiteSpace::Nowrap | WhiteSpace::Pre) {
+                        max_content
+                    } else {
+                        let mut words = collapsed.split_whitespace();
+                        match (words.next(), words.next()) {
+                            (None, _) => 0.0,
+                            (Some(word), None) if word.len() == collapsed.len() => max_content,
+                            (Some(word), None) => {
+                                crate::inline::measure_text_width(measurer, word, style)
+                            }
+                            (Some(first), Some(second)) => {
+                                let mut maximum = crate::inline::measure_text_width(
+                                    measurer, first, style,
+                                )
+                                .max(crate::inline::measure_text_width(measurer, second, style));
+                                for word in words {
+                                    maximum = maximum.max(crate::inline::measure_text_width(
+                                        measurer, word, style,
+                                    ));
+                                }
+                                maximum
+                            }
                         }
-                        maximum
-                    }
-                }
+                    };
+                (min_content, max_content)
             };
             *minimum = minimum.max(min_content);
             *maximum = maximum.max(max_content);

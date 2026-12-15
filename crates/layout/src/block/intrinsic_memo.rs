@@ -376,6 +376,67 @@ mod tests {
         );
     }
 
+    /// Per-character additive measurer (sequential sum, no context effects);
+    /// the `additive` flag toggles only the trait opt-in so the test can
+    /// compare the additive intrinsic path against whole-run measurement.
+    struct AdditiveMeasurer {
+        additive: bool,
+    }
+
+    impl TextMeasurer for AdditiveMeasurer {
+        fn measure_text(&self, text: &str, _font_family: &str, font_size: f32) -> f32 {
+            text.chars().fold(0.0f32, |acc, ch| {
+                let factor = match ch {
+                    'i' | 'l' | ' ' => 0.25,
+                    'W' | 'M' => 0.9,
+                    _ => 0.5,
+                };
+                acc + factor * font_size
+            })
+        }
+
+        fn font_metrics(
+            &self,
+            _font_family: &str,
+            font_size: f32,
+            line_height: Option<f32>,
+        ) -> FontMetrics {
+            FontMetrics::new(font_size, line_height)
+        }
+
+        fn measure_is_additive(&self) -> bool {
+            self.additive
+        }
+    }
+
+    #[test]
+    fn additive_measurer_intrinsic_matches_whole_run_measurement() {
+        let tree = block(vec![
+            block(vec![text_box("hello world from megi")]),
+            block(vec![text_box("  leading and trailing  ")]),
+            block(vec![text_box("single")]),
+        ]);
+        let additive = AdditiveMeasurer { additive: true };
+        let plain = AdditiveMeasurer { additive: false };
+        let memo_add = IntrinsicMemo::with_verify_flag(false);
+        let memo_plain = IntrinsicMemo::with_verify_flag(false);
+        let add = intrinsic_content_widths(&tree, 320.0, &additive, &memo_add);
+        let whole = intrinsic_content_widths(&tree, 320.0, &plain, &memo_plain);
+        assert_eq!(
+            add.0.to_bits(),
+            whole.0.to_bits(),
+            "min-content must match exactly: {} vs {}",
+            add.0,
+            whole.0
+        );
+        assert!(
+            (add.1 - whole.1).abs() < 0.01,
+            "max-content additive {} vs whole-run {}",
+            add.1,
+            whole.1
+        );
+    }
+
     #[test]
     fn verification_mode_re_measures_cold_and_agrees() {
         let measurer = CountingMeasurer::new();

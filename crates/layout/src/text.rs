@@ -337,6 +337,10 @@ struct WorkerFontMeasurer<'a> {
 }
 
 impl TextMeasurer for WorkerFontMeasurer<'_> {
+    fn measure_is_additive(&self) -> bool {
+        true
+    }
+
     fn measure_text(&self, text: &str, font_family: &str, font_size: f32) -> f32 {
         self.measure_text_styled(text, font_family, font_size, 400, false)
     }
@@ -390,6 +394,10 @@ impl TextMeasurer for WorkerFontMeasurer<'_> {
 }
 
 impl TextMeasurer for FontTextMeasurer {
+    fn measure_is_additive(&self) -> bool {
+        true
+    }
+
     fn measure_text(&self, text: &str, font_family: &str, font_size: f32) -> f32 {
         self.measure_text_styled(text, font_family, font_size, 400, false)
     }

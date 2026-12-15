@@ -77,6 +77,16 @@ pub trait TextMeasurer: Sync {
         self.measure_text(text, font_family, font_size)
     }
 
+    /// Whether this measurer's width for a string is the sequential sum of
+    /// independent per-character advances (no kerning, ligatures or other
+    /// context effects), so intrinsic sizing may measure each word once and
+    /// add the results instead of measuring the whole run plus every word.
+    /// The production font measurer qualifies (its advances are unshaped
+    /// sums); custom measurers keep the exact whole-run measurement.
+    fn measure_is_additive(&self) -> bool {
+        false
+    }
+
     /// Weight- and style-aware variant of [`TextMeasurer::font_metrics`].
     ///
     /// Defaults to [`TextMeasurer::font_metrics`] (weight/style ignored).
