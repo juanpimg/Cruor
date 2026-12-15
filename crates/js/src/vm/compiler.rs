@@ -1,11 +1,11 @@
 //! Core compiler infrastructure and statement lowering into register bytecode.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use super::ast::{Expr, FunctionAst, FunctionBody, Program, Stmt, UnaryOp};
 use super::bytecode::{Chunk, Op};
+use super::compiler_async::{collect_local_names, param_binding_name};
 use super::compiler_es6::stmts_have_nested_func;
-use super::compiler_params::setup_function_parameters;
 use super::heap::{FuncBody, Heap, JsFunction};
 use super::token::VmError;
 use super::value::{ChunkId, FuncId, StrId};
@@ -14,6 +14,134 @@ use super::value::{ChunkId, FuncId, StrId};
 #[derive(Clone, Copy, Debug, Default)]
 pub struct CompileSummary {
     pub lazy_skipped: u64,
+}
+
+/// Compiles a function body (either eager or lazily parsed on first call).
+///
+/// `is_async` wraps the body in the ES2017 async machinery: a pending promise
+/// is created up front, `return` fulfils it and throws reject it (§25.7.5).
+/// Parameters are bound into registers/environment and the implicit
+/// `arguments` object is installed (ECMA-262 §10.2.11).
+pub fn compile_function(
+    heap: &mut Heap,
+    source_id: u32,
+    params: &[StrId],
+    stmts: &[Stmt],
+    is_async: bool,
+) -> Result<(ChunkId, CompileSummary), VmError> {
+    let uses_env = stmts_have_nested_func(stmts);
+    let mut compiler = Compiler::new(heap, source_id, false, uses_env);
+
+    {
+        let mut declared = HashSet::new();
+        collect_local_names(stmts, &mut declared);
+        let param_named = params.iter().any(|param| {
+            let raw = compiler.heap.get_str(*param);
+            param_binding_name(&raw) == "arguments"
+        });
+        compiler.arguments_rebound = param_named || declared.contains("arguments");
+    }
+    let mut defaults: Vec<(u16, f64)> = Vec::new();
+    let mut rest_params: Vec<(u16, StrId)> = Vec::new();
+    for (idx, &param) in params.iter().enumerate() {
+        let name = compiler.heap.get_str(param);
+        if let Some(rest_name) = name.strip_prefix("\u{0}rest:") {
+            let name_id = compiler.heap.intern(rest_name);
+            compiler.locals.insert(name_id, idx as u16);
+            rest_params.push((idx as u16, name_id));
+        } else if let Some((plain, default)) = name.split_once('\u{0}') {
+            let plain_id = compiler.heap.intern(plain);
+            compiler.locals.insert(plain_id, idx as u16);
+            if let Ok(value) = default.trim_start_matches('=').parse::<f64>() {
+                defaults.push((idx as u16, value));
+            }
+        } else {
+            compiler.locals.insert(param, idx as u16);
+        }
+    }
+    compiler.next_temp = params.len() as u16 + 1;
+    compiler.max_regs = compiler.next_temp;
+    for (register, value) in defaults {
+        let undef = compiler.alloc_temp();
+        let cond = compiler.alloc_temp();
+        compiler.chunk.emit(Op::LoadUndef(undef));
+        compiler.chunk.emit(Op::Eq {
+            dst: cond,
+            lhs: register,
+            rhs: undef,
+        });
+        let skip = compiler.chunk.emit(Op::JumpIfFalse { cond, target: 0 });
+        let idx = compiler
+            .chunk
+            .add_const(super::value::Value::from_f64(value));
+        compiler.chunk.emit(Op::LoadConst { dst: register, idx });
+        let end = compiler.chunk.code.len() as u32;
+        compiler.chunk.patch_jump(skip, end);
+    }
+    compiler.local_count = params.len() as u16;
+    let arguments_key = compiler.heap.intern("arguments");
+    let arguments_reg = compiler.local_count;
+    compiler.local_count += 1;
+    compiler.locals.insert(arguments_key, arguments_reg);
+    if uses_env {
+        compiler.chunk.emit(Op::PushEnv);
+        compiler
+            .chunk
+            .emit(Op::LoadFrameArguments { dst: arguments_reg });
+        if compiler.arguments_rebound {
+            compiler.chunk.emit(Op::DefLex {
+                name: arguments_key,
+                src: arguments_reg,
+            });
+        }
+    } else {
+        let mut seen = HashSet::new();
+        collect_local_names(stmts, &mut seen);
+        for name in seen {
+            let sid = compiler.heap.intern(&name);
+            compiler.locals.entry(sid).or_insert_with(|| {
+                let r = compiler.local_count;
+                compiler.local_count += 1;
+                r
+            });
+        }
+    }
+    compiler
+        .chunk
+        .emit(Op::LoadFrameArguments { dst: arguments_reg });
+    for (register, name) in rest_params {
+        compiler.chunk.emit(Op::LoadRestArguments {
+            dst: register,
+            start: register,
+        });
+        if uses_env {
+            compiler.chunk.emit(Op::DefLex {
+                name,
+                src: register,
+            });
+        }
+    }
+    compiler.next_temp = compiler.next_temp.max(compiler.local_count);
+    compiler.max_regs = compiler.max_regs.max(compiler.local_count);
+
+    if is_async {
+        compiler.async_promise = Some(compiler.alloc_temp());
+        compiler.compile_async_body(stmts)?;
+    } else {
+        compiler.hoist_functions(stmts)?;
+        for stmt in stmts {
+            compiler.compile_stmt(stmt)?;
+        }
+        let undef = compiler.alloc_temp();
+        compiler.chunk.emit(Op::LoadUndef(undef));
+        compiler.chunk.emit(Op::Return(undef));
+    }
+    compiler.chunk.num_regs = compiler.max_regs.max(compiler.next_temp);
+    let summary = CompileSummary {
+        lazy_skipped: compiler.lazy_skipped,
+    };
+    let id = compiler.heap.alloc_chunk(compiler.chunk);
+    Ok((id, summary))
 }
 
 /// Compiles a top-level program into a register [`Chunk`] registered in `heap`.
@@ -34,41 +162,6 @@ pub fn compile_program(
         }
     }
     compiler.chunk.emit(Op::Return(result_reg));
-    compiler.chunk.num_regs = compiler.max_regs.max(compiler.next_temp);
-    let summary = CompileSummary {
-        lazy_skipped: compiler.lazy_skipped,
-    };
-    let id = compiler.heap.alloc_chunk(compiler.chunk);
-    Ok((id, summary))
-}
-
-/// Compiles a function body (either eager or lazily parsed on first call).
-///
-/// `is_async` wraps the body in the ES2017 async machinery: a pending promise
-/// is created up front, `return` fulfils it and throws reject it (§25.7.5).
-pub fn compile_function(
-    heap: &mut Heap,
-    source_id: u32,
-    params: &[StrId],
-    stmts: &[Stmt],
-    is_async: bool,
-) -> Result<(ChunkId, CompileSummary), VmError> {
-    let uses_env = stmts_have_nested_func(stmts);
-    let mut compiler = Compiler::new(heap, source_id, false, uses_env);
-    setup_function_parameters(&mut compiler, params, stmts, uses_env)?;
-
-    if is_async {
-        compiler.async_promise = Some(compiler.alloc_temp());
-        compiler.compile_async_body(stmts)?;
-    } else {
-        compiler.hoist_functions(stmts)?;
-        for stmt in stmts {
-            compiler.compile_stmt(stmt)?;
-        }
-        let undef = compiler.alloc_temp();
-        compiler.chunk.emit(Op::LoadUndef(undef));
-        compiler.chunk.emit(Op::Return(undef));
-    }
     compiler.chunk.num_regs = compiler.max_regs.max(compiler.next_temp);
     let summary = CompileSummary {
         lazy_skipped: compiler.lazy_skipped,

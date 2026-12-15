@@ -1,6 +1,6 @@
 //! Lexical closures, constructors (`new`), `prototype`, `instanceof`, `in`, and `delete`.
 
-mod exec_call_dispatch;
+mod exec_bound;
 mod exec_extra_native;
 mod exec_function_native;
 

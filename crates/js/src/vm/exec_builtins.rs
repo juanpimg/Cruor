@@ -518,7 +518,28 @@ impl Vm {
         argc: usize,
     ) -> Value {
         if id == 1160 {
-            return super::exec_object_tag::object_to_string(self, this_val);
+            let tag = match this_val {
+                Value::Undefined => "Undefined",
+                Value::Null => "Null",
+                Value::Bool(_) => "Boolean",
+                Value::Int(_) | Value::Num(_) => "Number",
+                Value::Str(_) => "String",
+                Value::Func(_) | Value::NativeFunc(_) => "Function",
+                Value::Accessor(_) => "Undefined",
+                Value::Obj(oid) => {
+                    if self.heap.array_elements(oid).is_some() {
+                        "Array"
+                    } else if self.heap.find_prop_name(oid, "__megiBigInt").is_some()
+                        || self.heap.find_prop_name(oid, "__bigintWrapper").is_some()
+                    {
+                        "BigInt"
+                    } else {
+                        "Object"
+                    }
+                }
+            };
+            let text = format!("[object {tag}]");
+            return Value::Str(self.heap.intern(&text));
         }
         let args = &self.regs[args_begin..args_begin + argc];
         if id == 515 || id == 516 {
