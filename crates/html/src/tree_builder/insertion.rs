@@ -222,7 +222,7 @@ impl TreeBuilder {
             && let Some(current) = self.current_node()
             && current != self.doc.root()
         {
-            self.doc.append_child(current, node_id);
+            self.doc.append_fresh_child(current, node_id);
             return;
         }
         let loc = self.appropriate_place_for_inserting_node(None);

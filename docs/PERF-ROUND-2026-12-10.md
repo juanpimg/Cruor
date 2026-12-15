@@ -2583,6 +2583,26 @@ la segunda (medias −1,59/−6,32), con las fases internas planas como se
 esperaba. Tests: `megi-raster` completo OK (incluidos goldens byte a byte),
 `megi-render --lib` **197/197**; `check_arch.py` OK.
 
+### Ronda 89: core/parser — `append_fresh_child` para inserciones del tree builder
+
+Cada elemento creado pagaba en `append_child` la validación completa de un
+handle arbitrario (slot del hijo, kind, raíz, escaneo de ciclo, detach) sobre
+un nodo recién alocado que no puede violar ninguna. Nuevo
+`Document::append_fresh_child(parent, child)`: conserva la redirección de
+`<template>` y el chequeo de kind del padre (también en release) y omite solo
+la validación del lado del hijo, con debug_asserts del contrato (slot vivo,
+sin padre, sin hijos). El fast path de `insert_node_at_adjusted_location`
+lo usa para toda inserción ordinaria; foster parenting, adoption agency y
+template siguen por `append_child`/`insert_before`.
+
+Medición dedicada intercalada de 30 pares en IANA: `decode_parse` pareado
+**−1,50 ms** mediana / −2,32 medio; en la pasada de corpus, IANA
+`decode_parse` −7,73 ms mediana y **0/100** píxeles distintos (corpus plano:
+las páginas pequeñas insertan pocos elementos). IANA/tokio píxeles
+idénticos; el diff contra Chrome/Firefox no cambia (iana 14,49%/15,15% de
+píxeles, salida idéntica a la captura Megi previa). Tests: `megi-core` y
+`megi-html` completos OK, `megi-render --lib` **197/197**; `check_arch.py` OK.
+
 ### Experimentos estructurales descartados (medidos y revertidos)
 
 - **Slot table de máscaras de ancestros en CSS**: regresión consistente de

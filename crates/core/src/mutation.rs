@@ -134,6 +134,60 @@ impl Document {
         true
     }
 
+    /// Appends a freshly created, still-detached `child_id` as the last child
+    /// of `parent_id` in O(1) time.
+    ///
+    /// Contract: `child_id` was just allocated by this arena and has never
+    /// been attached (no parent, no children), so the child-side validation
+    /// [`Self::append_child`] pays for arbitrary handles (slot/kind checks,
+    /// cycle scan, detach) cannot fail and is skipped; violations are
+    /// debug-asserted. Parent template redirection and the container-kind
+    /// check match `append_child`. Returns `false` for an invalid parent.
+    pub fn append_fresh_child(&mut self, parent_id: NodeId, child_id: NodeId) -> bool {
+        let Some(parent_slot) = self.slot_of(parent_id) else {
+            return false;
+        };
+        let (parent_id, parent_slot) = match &self.nodes[parent_slot].kind {
+            NodeKind::Element(el)
+                if el.namespace == crate::Namespace::Html
+                    && el.local_name.eq_ignore_ascii_case("template")
+                    && el.template_contents.is_some() =>
+            {
+                let frag = el.template_contents.expect("checked above");
+                let Some(frag_slot) = self.slot_of(frag) else {
+                    return false;
+                };
+                (frag, frag_slot)
+            }
+            _ => (parent_id, parent_slot),
+        };
+        if !matches!(
+            self.nodes[parent_slot].kind,
+            NodeKind::Document | NodeKind::Element(_) | NodeKind::DocumentFragment
+        ) {
+            return false;
+        }
+        debug_assert_eq!(self.slot_of(child_id), Some(child_id.index()));
+        debug_assert!(self.nodes[child_id.index()].parent.is_none());
+        debug_assert!(self.nodes[child_id.index()].first_child.is_none());
+        let child_slot = child_id.index();
+        let old_last = self.nodes[parent_slot].last_child;
+        if let Some(last_id) = old_last {
+            let last_slot = self
+                .slot_of(last_id)
+                .expect("parent last_child must be a live node");
+            self.nodes[last_slot].next_sibling = Some(child_id);
+        } else {
+            self.nodes[parent_slot].first_child = Some(child_id);
+        }
+        self.nodes[parent_slot].last_child = Some(child_id);
+        let child = &mut self.nodes[child_slot];
+        child.parent = Some(parent_id);
+        child.prev_sibling = old_last;
+        child.next_sibling = None;
+        true
+    }
+
     /// Inserts `new_node_id` immediately before `reference_sibling_id` in `O(1)` time.
     /// Used heavily by foster parenting and the Adoption Agency Algorithm.
     ///
