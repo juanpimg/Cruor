@@ -307,7 +307,7 @@ pub(crate) fn break_into_lines(
     };
 
     let mut current: std::collections::VecDeque<InlineToken> =
-        std::collections::VecDeque::with_capacity(32);
+        std::collections::VecDeque::with_capacity(tokens.len());
     let mut current_width = 0.0_f32;
     let mut first_visible: Option<usize> = None;
 

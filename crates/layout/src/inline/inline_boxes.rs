@@ -249,6 +249,18 @@ pub(crate) fn try_format_simple_text_line(
     Some(line_box)
 }
 
+/// Pushes a child into an inline frame/line list. The first push allocates a
+/// one-element buffer instead of the default four-element `Vec::push` growth,
+/// saving three `LayoutBox` slots per single-child inline box.
+#[inline]
+pub(crate) fn push_child_box(list: &mut Vec<LayoutBox>, child: LayoutBox) {
+    if list.is_empty() {
+        *list = vec![child];
+    } else {
+        list.push(child);
+    }
+}
+
 /// Positions a text run on the line and appends it to the innermost active box (or to
 /// the line itself), merging with the previous fragment when possible.
 #[allow(clippy::too_many_arguments)]
@@ -343,7 +355,7 @@ pub(crate) fn push_text_fragment(
     text_box.text_decoration_metrics = metrics_styled(measurer, style).text_decoration;
 
     *curr_x += width;
-    target_list.push(text_box);
+    push_child_box(target_list, text_box);
 }
 
 /// Closes the inline boxes still open at a line break (split across lines).
@@ -414,9 +426,9 @@ pub(crate) fn close_remaining_boxes(
         });
 
         if let Some(parent) = active_stack.last_mut() {
-            parent.children.push(inline_box);
+            push_child_box(&mut parent.children, inline_box);
         } else {
-            line_children.push(inline_box);
+            push_child_box(line_children, inline_box);
         }
     }
     outgoing_active.reverse();

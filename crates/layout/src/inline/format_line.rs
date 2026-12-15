@@ -193,7 +193,7 @@ pub(crate) fn format_line(
 
     // 4. Fragment assembly using active boxes stack.
     let mut active_stack: Vec<ActiveBoxFrame> = Vec::with_capacity(incoming_active_boxes.len() + 2);
-    let mut line_children: Vec<LayoutBox> = Vec::with_capacity(tokens.len() / 2 + 1);
+    let mut line_children: Vec<LayoutBox> = Vec::new();
     let mut curr_x = container_x + align_offset;
 
     // Reopen boxes that were split from previous lines.
@@ -332,9 +332,9 @@ pub(crate) fn format_line(
                     inline_box.children = frame.children;
 
                     if let Some(parent_frame) = active_stack.last_mut() {
-                        parent_frame.children.push(inline_box);
+                        push_child_box(&mut parent_frame.children, inline_box);
                     } else {
-                        line_children.push(inline_box);
+                        push_child_box(&mut line_children, inline_box);
                     }
                 }
             }
@@ -454,7 +454,7 @@ pub(crate) fn format_line(
                 } else {
                     &mut line_children
                 };
-                target_list.push(*layout_box);
+                push_child_box(target_list, *layout_box);
                 curr_x += width;
             }
             InlineToken::HyphenationPoint { .. }

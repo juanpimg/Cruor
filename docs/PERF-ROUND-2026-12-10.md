@@ -1997,6 +1997,32 @@ IANA y tokio mantienen md5 y píxeles idénticos en ambas pasadas. `megi-layout 
   (incluye test nuevo de consistencia e invalidación al cargar fuentes),
   `megi-layout --lib` **27/27**, `megi-render --lib` OK.
 
+### Ronda 64: IFC — camino rápido de texto ASCII con salto de línea y menos reservas
+
+- `plain_wrap.rs`: el camino rápido de un único nodo de texto ASCII se extiende
+  a texto que envuelve en varias líneas por espacios (`white-space: normal`,
+  sin guiones, bidi, justificación ni ellipsis). Reproduce exactamente
+  `tokenize_text` + `break_into_lines` (incluido el algoritmo voraz, los anchos
+  f32 acumulados/restando y las líneas justificadas) + `try_format_simple_text_line`,
+  y cae al camino general ante cualquier caso no elegible. Test unitario compara
+  árbol completo fast vs general en anchos y alineaciones distintos.
+- Camino genérico IFC: estimación recursiva de tokens/texto para reservar una
+  vez `tokens`, `text_pool` y `styles`; `VecDeque` del breaker dimensionado al
+  número real de tokens en vez de 32; `push_child_box` asigna capacidad 1 en el
+  primer hijo de cajas inline en lugar de la capacidad 4 de `Vec::push`, y
+  `line_children` deja de sobre-reservar `tokens.len()/2+1`.
+- **Evidencia A/B pareada (2 pasadas intercaladas contra `render-fallbackcache2`)**:
+  - Corpus 100: **0/100 md5 distintos** en ambas pasadas; `layout` pareado
+    −0,11 / −0,17 ms mediano (medio −0,73 / −0,89); total −1,40 / −1,76 ms
+    mediano (medio −3,36 / −2,97); `images` también baja (el layout provisional
+    se cronometra dentro de esa fase).
+  - IANA: **md5 y píxeles idénticos**; `layout` 267,3 → **243,5 ms** (−23,20) y
+    258,6 → **240,1 ms** (−18,52); total 795,6 → **760,4 ms** (−31,13) y
+    774,4 → **755,0 ms** (−18,82 mediana / −17,80 medio).
+  - tokio: **md5 y píxeles idénticos**; `layout` 3,3 → 3,1 / 3,2 ms.
+- Tests: `megi-layout --lib` **28/28** (nuevo test fast vs general),
+  `megi-render --lib` **196/196**.
+
 ## Límites
 
 - Las cifras live dependen de red/CDN; las de snapshots son deterministas.

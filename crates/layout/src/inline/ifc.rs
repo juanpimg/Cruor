@@ -1,4 +1,5 @@
 //! Inline formatting context entry points (CSS 2.2 §9.4.2).
+use super::plain_wrap::try_plain_wrapped_text_child;
 use super::*;
 use crate::block::ChildrenLayout;
 
@@ -30,6 +31,7 @@ pub fn layout_inline_formatting_context_with_measurer(
 fn try_plain_text_child(
     layout_box: &mut LayoutBox,
     measurer: &dyn TextMeasurer,
+    wrap_long_words: bool,
 ) -> Option<ChildrenLayout> {
     if layout_box.children.len() != 1 {
         return None;
@@ -113,8 +115,29 @@ fn try_plain_text_child(
             *space_width.get_or_insert_with(|| measure_text_width(measurer, " ", &child_style));
         untrimmed_width += space;
     }
-    if !untrimmed_width.is_finite() || untrimmed_width > container_width {
+    if !untrimmed_width.is_finite() {
         return None;
+    }
+    if untrimmed_width > container_width {
+        if !has_word {
+            layout_box.children.clear();
+            return Some(ChildrenLayout::default());
+        }
+        let line_boxes = {
+            let line_boxes = try_plain_wrapped_text_child(
+                text,
+                measurer,
+                &child_style,
+                &container_style,
+                container_width,
+                layout_box.dimensions.content.x,
+                layout_box.dimensions.content.y,
+                wrap_long_words,
+            )?;
+            line_boxes
+        };
+        layout_box.children = line_boxes;
+        return Some(ChildrenLayout::default());
     }
     let result = ChildrenLayout::default();
     if !has_word {
@@ -165,7 +188,7 @@ pub(crate) fn layout_inline_formatting_context_with_measurer_and_pos(
     // builds fresh line boxes, so addresses and structure seen by earlier
     // intrinsic probes no longer describe the tree: drop the pass memo.
     pos.memo.clear();
-    if let Some(result) = try_plain_text_child(layout_box, measurer) {
+    if let Some(result) = try_plain_text_child(layout_box, measurer, pos.wrap_long_words) {
         return result;
     }
     let mut result = ChildrenLayout::default();
@@ -187,22 +210,34 @@ pub(crate) fn layout_inline_formatting_context_with_measurer_and_pos(
     let mut estimated_tokens = 2usize;
     let mut estimated_text = 0usize;
     let mut control_direction = None;
+    fn estimate(boxes: &[LayoutBox], tokens: &mut usize, text: &mut usize) {
+        for child in boxes {
+            match &child.box_type {
+                BoxType::TextNode(txt) => {
+                    *text += txt.len();
+                    *tokens += txt.len() / 5 + 3;
+                }
+                BoxType::InlineNode(_) => {
+                    *tokens += 2;
+                    estimate(&child.children, tokens, text);
+                }
+                _ => *tokens += 1,
+            }
+        }
+    }
     for child in &layout_box.children {
         if control_direction.is_none() {
             control_direction = bidi_control_direction(child);
         }
-        match &child.box_type {
-            BoxType::TextNode(txt) => {
-                estimated_text += txt.len();
-                estimated_tokens += txt.len() / 5 + 3;
-            }
-            BoxType::InlineNode(_) => estimated_tokens += 8,
-            _ => estimated_tokens += 1,
-        }
     }
+    estimate(
+        &layout_box.children,
+        &mut estimated_tokens,
+        &mut estimated_text,
+    );
     let mut tokens = Vec::with_capacity(estimated_tokens);
-    let mut text_pool = String::with_capacity(estimated_text + estimated_text / 4);
-    let mut styles: Vec<Arc<ComputedStyle>> = Vec::new();
+    let mut text_pool = String::with_capacity(estimated_text + 64);
+    let mut styles: Vec<Arc<ComputedStyle>> = Vec::with_capacity(16);
     let mut inline_children = std::mem::take(&mut layout_box.children);
     let mut out_of_flow = Vec::new();
     let mut floats: Vec<LayoutBox> = Vec::new();

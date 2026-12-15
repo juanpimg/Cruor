@@ -32,6 +32,7 @@ mod format_line;
 mod ifc;
 mod inline_boxes;
 mod line_breaking;
+mod plain_wrap;
 mod text;
 mod token;
 mod tokenize_text;
@@ -48,8 +49,8 @@ pub(crate) use float_flow::{FloatFlow, FloatLineBreaker};
 pub(crate) use format_line::format_line;
 pub(crate) use ifc::layout_inline_formatting_context_with_measurer_and_pos;
 pub(crate) use inline_boxes::{
-    ActiveBoxFrame, ActiveBoxInfo, LineContext, close_remaining_boxes, push_text_fragment,
-    try_format_simple_text_line,
+    ActiveBoxFrame, ActiveBoxInfo, LineContext, close_remaining_boxes, push_child_box,
+    push_text_fragment, try_format_simple_text_line,
 };
 pub(crate) use line_breaking::{
     break_into_lines, break_line_to_fit, finalize_line, split_long_words, token_advance,
