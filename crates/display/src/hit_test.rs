@@ -156,6 +156,12 @@ impl RegionCollector {
         self.current_clip()
     }
 
+    /// Reserves room for `additional` hit regions so a large paint pass does not
+    /// repeatedly reallocate its region vector.
+    pub fn reserve(&mut self, additional: usize) {
+        self.regions.reserve(additional);
+    }
+
     /// Appends pre-clipped regions collected by a worker in order.
     pub fn extend_regions(&mut self, regions: impl IntoIterator<Item = HitRegion>) {
         self.regions.extend(regions);

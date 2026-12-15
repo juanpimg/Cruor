@@ -12,12 +12,15 @@ pub(super) struct TreePaintFlags {
     pub(super) effects: bool,
     pub(super) has_floats: bool,
     pub(super) has_stacking_contexts: bool,
+    /// Number of boxes visited, used to size the display list and hit-region buffers.
+    pub(super) boxes: usize,
 }
 
 pub(super) fn tree_paint_flags(root: &LayoutBox) -> TreePaintFlags {
     let mut flags = TreePaintFlags::default();
     let mut stack = vec![root];
     while let Some(node) = stack.pop() {
+        flags.boxes += 1;
         // Layout-generated boxes never carry floats, positioning, effects or
         // stacking contexts of their own; text and forced breaks are leaves.
         match node.box_type {

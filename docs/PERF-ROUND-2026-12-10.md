@@ -2229,6 +2229,29 @@ IANA y tokio mantienen píxeles idénticos. Tests: nuevo test unitario del
 visitante frente a `Document::descendants`, `megi-render --lib` (incluye el test
 nuevo) y `backgrounds_tests`; `check_arch.py` OK.
 
+### Ronda 72: paint — reservar display list y regiones según el árbol
+
+`TreePaintFlags` (pre-paso que ya recorría el árbol de cajas) cuenta ahora las
+cajas; `build_display_list_inner` usa ese recuento para dimensionar la
+`DisplayList` (en vez de reservar siempre 20.480 items, incluso en páginas
+diminutas) y `RegionCollector::reserve` para las regiones de hit-test. Evita
+reallocaciones grandes en páginas con decenas de miles de items y reduce la
+reserva fija en el corpus. Salida verificada píxel a píxel idéntica.
+
+Pasada A/B dedicada intercalada de 12 pares en IANA contra `render-r71`:
+
+| Medición | Antes | Ahora | Delta pareado |
+|---|---:|---:|---:|
+| IANA `paint` | 71,08 ms | **66,19 ms** | **−4,74 ms** mediana / **−4,85** medio |
+| IANA `raster` | 18,36 ms | 20,51 ms | +2,11 ms (variación de pila/código) |
+| IANA total | 599,69 ms | **596,05 ms** | **−4,68 ms** mediana / **−6,53** medio |
+
+Dos pasadas completas intercaladas contra `render-r71`: corpus 100 **0/100**
+píxeles distintos, `paint` pareado −0,03 / −0,06 ms y total −0,41 ms en la
+pasada 2 (+0,36 mediana en la pasada 1 con ruido de carga); IANA y tokio
+mantienen píxeles idénticos. Tests: `megi-display --lib`, `megi-paint --lib` y
+`megi-render --lib` **197/197**; `check_arch.py` OK.
+
 ## Límites
 
 - Las cifras live dependen de red/CDN; las de snapshots son deterministas.

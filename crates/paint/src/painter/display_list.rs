@@ -183,10 +183,14 @@ fn build_display_list_inner(
         alt_texts,
     };
     let canvas = canvas_background(root, effects_present);
-    // Reserve a modest starting capacity: the painter emits roughly one item per
-    // text run plus one per painted box, and `DisplayItem` is a large enum, so a
-    // few reallocations are expensive on text-heavy pages (R129).
-    let mut list = DisplayList::with_capacity(20480);
+    // Size the pre-reserved buffers from the tree pre-pass: text-heavy pages
+    // emit roughly one item and one hit region per box, while small pages stop
+    // paying for a large fixed display-list allocation.
+    let estimated = tree_flags.boxes.saturating_mul(2).max(16);
+    let mut list = DisplayList::with_capacity(estimated);
+    if let Some(collector) = regions {
+        collector.borrow_mut().reserve(estimated);
+    }
 
     match canvas {
         CanvasBackground::None => {}
