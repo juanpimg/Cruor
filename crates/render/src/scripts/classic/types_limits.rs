@@ -17,7 +17,10 @@ impl ScriptingLimits {
             max_event_loop_wall_ms: 4_000,
             max_scripting_wall_ms: 10_000,
             budget: ScriptBudget {
-                loop_iterations: 100_000,
+                // Font-decoding libraries such as fontkit can need several
+                // million loop steps in one bundle; the total budget still
+                // caps the render as a whole.
+                loop_iterations: 5_000_000,
                 recursion_limit: 1024,
                 stack_size_limit: 20_480,
             },

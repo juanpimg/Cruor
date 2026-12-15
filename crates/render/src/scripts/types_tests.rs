@@ -20,6 +20,10 @@ fn real_site_budget_exceeds_the_conservative_default_but_respects_hard_caps() {
     // #2376: only the real-site profile opts into a WebSocket settle window.
     assert_eq!(real.websocket_settle_ms, REAL_SITE_WEBSOCKET_SETTLE_MS);
     assert_eq!(conservative.websocket_settle_ms, 0);
+    // Real-site font decoders (rsms.me/inter) exceed the conservative
+    // per-script step budget while staying within the total loop cap.
+    assert!(real.budget.loop_iterations >= 5_000_000);
+    assert!(real.budget.loop_iterations <= real.total_loop_iterations);
 }
 
 #[test]
