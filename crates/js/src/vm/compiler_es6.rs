@@ -44,6 +44,12 @@ impl<'a> Compiler<'a> {
         });
         if let Some(dst) = target {
             self.chunk.emit(Op::Move { dst, src: ctor_reg });
+        } else if !self.uses_env && (self.block_lexical_env || self.loop_lexical_env) {
+            let sid = self.heap.intern(name);
+            self.chunk.emit(Op::DefLex {
+                name: sid,
+                src: ctor_reg,
+            });
         } else {
             self.def_ident(name, ctor_reg);
         }
@@ -151,6 +157,7 @@ pub(super) fn stmts_have_nested_func(stmts: &[Stmt]) -> bool {
         }
         Stmt::Return(Some(e)) => expr_has_nested_func(e),
         Stmt::Block(inner) => stmts_have_nested_func(inner),
+        Stmt::DeclList(inner) => stmts_have_nested_func(inner),
         Stmt::If {
             cond,
             then_branch,

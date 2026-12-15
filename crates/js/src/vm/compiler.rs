@@ -205,6 +205,9 @@ pub(super) struct Compiler<'a> {
     /// declarations belong to that iteration's environment even in a
     /// top-level script (whose `uses_env` is false).
     pub(super) loop_lexical_env: bool,
+    /// True while compiling a braced block with its own lexical environment
+    /// in a top-level script (ECMA-262 §14.2.3).
+    pub(super) block_lexical_env: bool,
 }
 
 impl<'a> Compiler<'a> {
@@ -227,6 +230,7 @@ impl<'a> Compiler<'a> {
             async_promise: None,
             arguments_rebound: false,
             loop_lexical_env: false,
+            block_lexical_env: false,
         }
     }
 

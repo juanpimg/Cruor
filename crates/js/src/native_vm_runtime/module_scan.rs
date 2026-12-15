@@ -363,7 +363,7 @@ pub(crate) fn rewrite_import_meta(source: &str) -> String {
     let mut emitted = 0usize;
     let mut pos = 0usize;
     while pos < src.len() {
-        if !scan.is_code(pos) || !source[pos..].starts_with("import") {
+        if !scan.is_code(pos) || !src[pos..].starts_with(b"import") {
             pos += 1;
             continue;
         }
@@ -450,6 +450,15 @@ mod tests {
         assert_eq!(
             rewrite_import_meta(source),
             "const a = __megi_import_meta . url;\nconst b = \"import.meta\";"
+        );
+    }
+
+    #[test]
+    fn import_meta_rewrite_handles_multibyte_text() {
+        let source = "const á = import.meta.url;\nconst ƒ = 1;";
+        assert_eq!(
+            rewrite_import_meta(source),
+            "const á = __megi_import_meta.url;\nconst ƒ = 1;"
         );
     }
 
