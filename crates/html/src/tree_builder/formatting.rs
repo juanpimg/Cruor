@@ -57,27 +57,7 @@ impl TreeBuilder {
         }
     }
 
-    pub(super) fn push_active_formatting(
-        &mut self,
-        node_id: NodeId,
-        name: &str,
-        attrs: &[(String, String)],
-    ) {
-        // A hostile document can grow the list with distinct `(tag, attributes)` pairs, which
-        // the Noah's Ark clause never removes; reconstruction then clones every entry on each
-        // character run (#643). Past the cap the element still enters the tree — only the
-        // formatting bookkeeping is dropped.
-        if self.active_formatting.len() >= self.parse_options.max_active_formatting {
-            self.limit_violations.formatting_dropped =
-                self.limit_violations.formatting_dropped.saturating_add(1);
-            return;
-        }
-        // Noah's Ark clause: at most 3 identical elements after the last marker. Only the
-        // earliest of the matches is removed when a fourth appears, so a forward scan that
-        // keeps the first match and stops at the third is equivalent to the old reverse
-        // scan that collected every match (audit finding F2: that scan was O(active list)
-        // per formatting element). The common cases (fewer than three entries after the
-        // last marker, or no identical triple) no longer allocate or scan at all.
+    fn trim_noah_ark(&mut self, name: &str, attrs: &[(String, String)]) {
         let region_start = self
             .active_formatting
             .iter()
@@ -109,10 +89,49 @@ impl TreeBuilder {
                 }
             }
         }
+    }
+
+    fn formatting_cap_reached(&mut self) -> bool {
+        if self.active_formatting.len() >= self.parse_options.max_active_formatting {
+            self.limit_violations.formatting_dropped =
+                self.limit_violations.formatting_dropped.saturating_add(1);
+            true
+        } else {
+            false
+        }
+    }
+
+    pub(super) fn push_active_formatting(
+        &mut self,
+        node_id: NodeId,
+        name: &str,
+        attrs: &[(String, String)],
+    ) {
+        if self.formatting_cap_reached() {
+            return;
+        }
+        self.trim_noah_ark(name, attrs);
         self.active_formatting.push(FormattingEntry::Element {
             node_id,
             tag_name: name.to_owned(),
             attributes: attrs.to_vec(),
+        });
+    }
+
+    pub(super) fn push_active_formatting_owned(
+        &mut self,
+        node_id: NodeId,
+        name: String,
+        attributes: Vec<(String, String)>,
+    ) {
+        if self.formatting_cap_reached() {
+            return;
+        }
+        self.trim_noah_ark(&name, &attributes);
+        self.active_formatting.push(FormattingEntry::Element {
+            node_id,
+            tag_name: name,
+            attributes,
         });
     }
 

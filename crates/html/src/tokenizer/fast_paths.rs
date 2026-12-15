@@ -167,9 +167,13 @@ impl Tokenizer {
         let cp = self.input[index];
         self.pos = index + 1;
         self.current_cp = Some(cp);
-        if matches!(cp, 0x2F | 0x3E) {
-            self.reconsume = true;
-            self.state = TokenizerState::AfterAttributeName;
+        if cp == 0x2F {
+            self.state = TokenizerState::SelfClosingStartTag;
+            return true;
+        }
+        if cp == 0x3E {
+            self.state = TokenizerState::Data;
+            self.emit_current_tag();
             return true;
         }
         if cp == 0x3D {
@@ -179,6 +183,7 @@ impl Tokenizer {
                 tag.current_attr_name.push('=');
             }
             self.state = TokenizerState::AttributeName;
+            let _ = self.fast_attribute_name_run();
             return true;
         }
         if let Some(tag) = self.pending_tag.as_mut() {
@@ -289,9 +294,71 @@ impl Tokenizer {
                     tag.name_end_line = line;
                     tag.name_end_col = col;
                 }
-                self.reconsume = true;
-                self.state = TokenizerState::AfterAttributeName;
-                return true;
+                if cp == 0x2F {
+                    self.state = TokenizerState::SelfClosingStartTag;
+                    return true;
+                }
+                if cp == 0x3E {
+                    self.state = TokenizerState::Data;
+                    self.emit_current_tag();
+                    return true;
+                }
+                let mut next = index + 1;
+                while next < self.input.len() && is_ascii_whitespace(self.input[next]) {
+                    next += 1;
+                }
+                if next >= self.input.len() {
+                    self.reconsume = true;
+                    self.state = TokenizerState::AfterAttributeName;
+                    return true;
+                }
+                let next_cp = self.input[next];
+                match next_cp {
+                    0x3E => {
+                        self.pos = next + 1;
+                        self.current_cp = Some(0x3E);
+                        self.state = TokenizerState::Data;
+                        self.emit_current_tag();
+                        return true;
+                    }
+                    0x2F => {
+                        self.pos = next + 1;
+                        self.current_cp = Some(0x2F);
+                        self.state = TokenizerState::SelfClosingStartTag;
+                        return true;
+                    }
+                    0x3D => {
+                        self.pos = next + 1;
+                        self.current_cp = Some(0x3D);
+                        self.state = TokenizerState::BeforeAttributeValue;
+                        let _ = self.fast_before_attribute_value_run();
+                        return true;
+                    }
+                    0x00 | 0x22 | 0x27 | 0x3C => {
+                        self.pos = next;
+                        self.current_cp = None;
+                        self.reconsume = false;
+                        self.state = TokenizerState::BeforeAttributeName;
+                        return true;
+                    }
+                    next_cp => {
+                        if let Some(tag) = self.pending_tag.as_mut() {
+                            tag.start_new_attribute(&mut self.errors);
+                        }
+                        self.pos = next + 1;
+                        self.current_cp = Some(next_cp);
+                        self.state = TokenizerState::AttributeName;
+                        if let Some(tag) = self.pending_tag.as_mut() {
+                            if (0x41..=0x5A).contains(&next_cp) {
+                                tag.current_attr_name.push((next_cp + 0x20) as u8 as char);
+                            } else {
+                                Self::push_cp_to_string(&mut tag.current_attr_name, next_cp);
+                            }
+                        }
+                        index = next + 1;
+                        continue;
+                    }
+                }
             }
             match cp {
                 0x3D => {
@@ -303,6 +370,7 @@ impl Tokenizer {
                         tag.name_end_col = col;
                     }
                     self.state = TokenizerState::BeforeAttributeValue;
+                    let _ = self.fast_before_attribute_value_run();
                     return true;
                 }
                 0x00 => {

@@ -82,8 +82,10 @@ impl TreeBuilder {
             }
         };
 
-        // If adjusted insertion location is inside a `<template>` element, redirect to its template_contents
-        if let Some(el) = self.doc.node(loc.parent).as_element()
+        // If adjusted insertion location is inside a `<template>` element, redirect to its template_contents.
+        // No open template (nor fragment context) means no element can be a template contents wrapper here.
+        if (self.open_html_count("template") > 0 || self.fragment_context_node.is_some())
+            && let Some(el) = self.doc.node(loc.parent).as_element()
             && el.namespace == Namespace::Html
             && el.local_name == "template"
             && let Some(frag_id) = el.template_contents
@@ -264,7 +266,11 @@ impl TreeBuilder {
         let attrs = self.build_attributes(raw_attrs);
         let el_id = self.doc.create_element(namespace, name, attrs);
         self.insert_node_at_adjusted_location(el_id);
-        self.push_open_element(el_id);
+        if namespace == Namespace::Html {
+            self.push_open_html_element(el_id, name);
+        } else {
+            self.push_open_element(el_id);
+        }
         el_id
     }
 
@@ -332,10 +338,17 @@ impl TreeBuilder {
         if name == "select" {
             self.has_select_element = true;
         }
+        let hot_index = super::open_stack::hot_html_tag_index(&name);
         let attrs = self.build_attributes_owned(raw_attrs);
         let el_id = self.doc.create_element(Namespace::Html, name, attrs);
         self.insert_node_at_adjusted_location(el_id);
-        self.push_open_element(el_id);
+        if let Some(index) = hot_index {
+            self.open_elements.push(el_id);
+            self.open_ids.insert(el_id);
+            self.open_html_counts.increment_hot(index);
+        } else {
+            self.push_open_element(el_id);
+        }
         el_id
     }
 

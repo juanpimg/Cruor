@@ -97,6 +97,12 @@ impl TreeBuilder {
 
     /// Pushes `node_id` onto the stack of open elements, keeping the O(1) scope-check
     /// bookkeeping (`open_html_counts`, `open_ids`) in sync.
+    pub(super) fn push_open_html_element(&mut self, node_id: NodeId, name: &str) {
+        self.open_elements.push(node_id);
+        self.open_ids.insert(node_id);
+        self.open_html_counts.increment(name);
+    }
+
     pub(super) fn push_open_element(&mut self, node_id: NodeId) {
         self.open_elements.push(node_id);
         self.open_ids.insert(node_id);

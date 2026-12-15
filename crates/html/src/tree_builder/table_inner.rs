@@ -137,7 +137,13 @@ impl TreeBuilder {
             Token::StartTag {
                 name, attributes, ..
             } if name == "tr" => {
-                self.clear_stack_back_to_table_body_context();
+                if !self.current_node().is_some_and(|id| {
+                    self.node_in_html(id, "tbody")
+                        || self.node_in_html(id, "thead")
+                        || self.node_in_html(id, "tfoot")
+                }) {
+                    self.clear_stack_back_to_table_body_context();
+                }
                 self.insert_html_element_owned(name, attributes);
                 self.mode = InsertionMode::InRow;
                 None
@@ -151,7 +157,13 @@ impl TreeBuilder {
             Token::EndTag { ref name, .. }
                 if matches!(name.as_str(), "tbody" | "tfoot" | "thead") =>
             {
-                if self.has_element_in_table_scope(name) {
+                if self
+                    .current_node()
+                    .is_some_and(|id| self.node_in_html(id, name))
+                {
+                    self.pop_open_element();
+                    self.mode = InsertionMode::InTable;
+                } else if self.has_element_in_table_scope(name) {
                     self.clear_stack_back_to_table_body_context();
                     self.pop_open_element();
                     self.mode = InsertionMode::InTable;
@@ -190,14 +202,25 @@ impl TreeBuilder {
             Token::StartTag {
                 name, attributes, ..
             } if matches!(name.as_str(), "th" | "td") => {
-                self.clear_stack_back_to_table_row_context();
+                if !self
+                    .current_node()
+                    .is_some_and(|id| self.node_in_html(id, "tr"))
+                {
+                    self.clear_stack_back_to_table_row_context();
+                }
                 self.insert_html_element_owned(name, attributes);
                 self.mode = InsertionMode::InCell;
                 self.active_formatting.push(FormattingEntry::Marker);
                 None
             }
             Token::EndTag { ref name, .. } if name == "tr" => {
-                if self.has_element_in_table_scope("tr") {
+                if self
+                    .current_node()
+                    .is_some_and(|id| self.node_in_html(id, "tr"))
+                {
+                    self.pop_open_element();
+                    self.mode = InsertionMode::InTableBody;
+                } else if self.has_element_in_table_scope("tr") {
                     self.clear_stack_back_to_table_row_context();
                     self.pop_open_element();
                     self.mode = InsertionMode::InTableBody;
@@ -260,7 +283,18 @@ impl TreeBuilder {
     pub(super) fn process_in_cell(&mut self, token: Token) -> Option<TokenizerState> {
         match token {
             Token::EndTag { ref name, .. } if matches!(name.as_str(), "td" | "th") => {
-                if self.has_element_in_table_scope(name) {
+                if self
+                    .current_node()
+                    .is_some_and(|id| self.node_in_html(id, name))
+                {
+                    self.pop_open_element();
+                    while let Some(entry) = self.active_formatting.pop() {
+                        if entry == FormattingEntry::Marker {
+                            break;
+                        }
+                    }
+                    self.mode = InsertionMode::InRow;
+                } else if self.has_element_in_table_scope(name) {
                     self.close_cell();
                 }
                 None

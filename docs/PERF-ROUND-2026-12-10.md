@@ -2075,6 +2075,37 @@ IANA y tokio mantienen md5 y píxeles idénticos en ambas pasadas. `megi-layout 
 - Tests: `megi-fonts --lib` **33/33**, `font_engine` **34/34**,
   `megi-layout --lib` **28/28**, `megi-render --lib` **196/196**.
 
+### Ronda 67: parser HTML — fusión de atributos, mutaciones directas y caminos de tabla
+
+- Tokenizer: `AttributeName` fusiona `=` + `BeforeAttributeValue` + valor
+  entrecomillado en el mismo paso; tras el espacio de un nombre de atributo se
+  consume el espacio restante y se enlaza directamente el siguiente atributo,
+  `>`, `/` o `=` sin pasar por `AfterAttributeName`; `BeforeAttributeName`
+  fusiona `>`/`/`. Se conservan posiciones de error y transiciones (gate
+  html5lib exacto).
+- `megi-core`: `append_child`/`append_text` validan y enlazan usando slots
+  resueltos una vez (en lugar de repetidos `try_node`/`node_mut`), manteniendo
+  las mismas comprobaciones de ciclos, plantillas, doctype y root.
+- `megi-html` tree builder: `push_active_formatting_owned` evita clonar de
+  nuevo nombre/atributos de `<a>`; `push_open_html_element`/índice caliente
+  actualizan contadores sin releer el nodo; la redirección de `<template>` se
+  omite si no hay plantilla abierta; caminos rápidos por nodo actual para
+  `</td>/</th>`, `<tr>`, `</tr>` y `</tbody>/…`.
+- **Evidencia A/B pareada contra `render-cmap`**:
+  - Pasada 1: corpus 100 **0/100 md5 distintos**; `decode_parse` 5,9 → 6,1 ms
+    (pareado −0,11 mediana / −0,45 medio); total −0,05 mediana / −1,69 medio.
+    IANA **md5 y píxeles idénticos**: `decode_parse` 166,3 → **150,3 ms**
+    (pareado **−16,18 ms**); total 696,3 → **687,0 ms** (pareado −5,74
+    mediana / −9,70 medio). tokio **md5 y píxeles idénticos**: `decode_parse`
+    4,2 → 4,2 ms (−0,24 pareado); total 76,3 → 75,4 ms (−1,17).
+  - Pasada 2 (carga concurrente alta, absolutos distorsionados): corpus
+    0/100 md5; `decode_parse` pareado −0,20 mediana / −2,45 medio; IANA
+    `decode_parse` pareado −6,25 ms; IANA/tokio md5 y píxeles idénticos.
+- Tests: `megi-core --lib` **95/95**, `megi-html --lib` **65/65**,
+  `megi-render --lib` **196/196**; conformance `closed_loop` tokenizer
+  **2/2** (14 ficheros exactos + errores) y tree-construction **62 suites**
+  exactas.
+
 ## Límites
 
 - Las cifras live dependen de red/CDN; las de snapshots son deterministas.

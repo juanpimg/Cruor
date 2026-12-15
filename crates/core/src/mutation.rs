@@ -70,47 +70,63 @@ impl Document {
     /// `child_id` is an ancestor of `parent_id`. This is enforced in release builds
     /// too, not just via `debug_assert!`.
     pub fn append_child(&mut self, parent_id: NodeId, child_id: NodeId) -> bool {
-        // Guard against stale/foreign handles (issue #676).
-        if self.try_node(parent_id).is_none() || self.try_node(child_id).is_none() {
+        let Some(parent_slot) = self.slot_of(parent_id) else {
             return false;
-        }
-        let parent_id = self.template_contents_target(parent_id);
+        };
+        let Some(child_slot) = self.slot_of(child_id) else {
+            return false;
+        };
+        let parent_id = match &self.nodes[parent_slot].kind {
+            NodeKind::Element(el)
+                if el.namespace == crate::Namespace::Html
+                    && el.local_name.eq_ignore_ascii_case("template")
+                    && el.template_contents.is_some() =>
+            {
+                el.template_contents.expect("checked above")
+            }
+            _ => parent_id,
+        };
+        let Some(parent_slot) = self.slot_of(parent_id) else {
+            return false;
+        };
         if parent_id == child_id {
             return false;
         }
-        // Reject children under non-container nodes (Text, Comment, Doctype, PI)
-        // and reject reparenting the document root.
-        if !self.can_have_children(parent_id) {
+        if !matches!(
+            self.nodes[parent_slot].kind,
+            NodeKind::Document | NodeKind::Element(_) | NodeKind::DocumentFragment
+        ) {
             return false;
         }
         if child_id == self.root() {
             return false;
         }
-        match self.node(child_id).kind {
+        match &self.nodes[child_slot].kind {
             NodeKind::Document | NodeKind::DocumentFragment => return false,
             NodeKind::Doctype { .. } if parent_id != self.root() => return false,
             _ => {}
         }
-        // A node with no children cannot be an ancestor of another node, which keeps
-        // the overwhelmingly common parser append path branch-free of the walk.
-        if self.node(child_id).first_child.is_some()
+        if self.nodes[child_slot].first_child.is_some()
             && self.is_self_or_ancestor_of(child_id, parent_id)
         {
             return false;
         }
-        if self.node(child_id).parent.is_some() {
+        if self.nodes[child_slot].parent.is_some() {
             self.detach(child_id);
         }
 
-        let old_last = self.node(parent_id).last_child;
+        let old_last = self.nodes[parent_slot].last_child;
         if let Some(last_id) = old_last {
-            self.node_mut(last_id).next_sibling = Some(child_id);
+            let last_slot = self
+                .slot_of(last_id)
+                .expect("parent last_child must be a live node");
+            self.nodes[last_slot].next_sibling = Some(child_id);
         } else {
-            self.node_mut(parent_id).first_child = Some(child_id);
+            self.nodes[parent_slot].first_child = Some(child_id);
         }
-        self.node_mut(parent_id).last_child = Some(child_id);
+        self.nodes[parent_slot].last_child = Some(child_id);
 
-        let child = self.node_mut(child_id);
+        let child = &mut self.nodes[child_slot];
         child.parent = Some(parent_id);
         child.prev_sibling = old_last;
         child.next_sibling = None;
@@ -219,15 +235,30 @@ impl Document {
     /// Appends text to `parent_id`, coalescing with `parent_id`'s `last_child` if it is
     /// already a `NodeKind::Text` node (per WHATWG HTML §13.2.6.1 "insert a character").
     pub fn append_text(&mut self, parent_id: NodeId, text: &str) -> Option<NodeId> {
-        self.try_node(parent_id)?;
-        let parent_id = self.template_contents_target(parent_id);
-        if !self.can_have_children(parent_id) {
+        let parent_slot = self.slot_of(parent_id)?;
+        let parent_id = match &self.nodes[parent_slot].kind {
+            NodeKind::Element(el)
+                if el.namespace == crate::Namespace::Html
+                    && el.local_name.eq_ignore_ascii_case("template")
+                    && el.template_contents.is_some() =>
+            {
+                el.template_contents.expect("checked above")
+            }
+            _ => parent_id,
+        };
+        let parent_slot = self.slot_of(parent_id)?;
+        if !matches!(
+            self.nodes[parent_slot].kind,
+            NodeKind::Document | NodeKind::Element(_) | NodeKind::DocumentFragment
+        ) {
             return None;
         }
-        if let Some(last_id) = self.node(parent_id).last_child
-            && let NodeKind::Text(ref mut existing) = self.node_mut(last_id).kind
+        let is_ascii = text.is_ascii();
+        if let Some(last_id) = self.nodes[parent_slot].last_child
+            && let Some(last_slot) = self.slot_of(last_id)
+            && let NodeKind::Text(ref mut existing) = self.nodes[last_slot].kind
         {
-            let additional = if text.is_ascii() {
+            let additional = if is_ascii {
                 text.len()
             } else {
                 text.encode_utf16().count()
@@ -235,7 +266,7 @@ impl Document {
             if existing.len().saturating_add(additional).saturating_mul(3)
                 <= Self::MAX_TEXT_CONTENT_BYTES
             {
-                if text.is_ascii() {
+                if is_ascii {
                     existing.extend(text.bytes().map(u16::from));
                 } else {
                     existing.extend(text.encode_utf16());
@@ -244,16 +275,28 @@ impl Document {
             }
         }
         let mut units = Vec::with_capacity(text.len());
-        if text.is_ascii() {
+        if is_ascii {
             units.extend(text.bytes().map(u16::from));
         } else {
             units.extend(text.encode_utf16());
         }
         let text_id = self.create_node(NodeKind::Text(units));
-        if !self.append_child(parent_id, text_id) {
-            self.remove_subtree(text_id);
-            return None;
+        let parent_slot = self.slot_of(parent_id)?;
+        let child_slot = self.slot_of(text_id)?;
+        let old_last = self.nodes[parent_slot].last_child;
+        if let Some(last_id) = old_last {
+            let last_slot = self
+                .slot_of(last_id)
+                .expect("parent last_child must be a live node");
+            self.nodes[last_slot].next_sibling = Some(text_id);
+        } else {
+            self.nodes[parent_slot].first_child = Some(text_id);
         }
+        self.nodes[parent_slot].last_child = Some(text_id);
+        let child = &mut self.nodes[child_slot];
+        child.parent = Some(parent_id);
+        child.prev_sibling = old_last;
+        child.next_sibling = None;
         Some(text_id)
     }
 

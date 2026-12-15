@@ -20,9 +20,7 @@ impl TreeBuilder {
                 None
             }
             Token::StartTag {
-                ref name,
-                ref attributes,
-                ..
+                name, attributes, ..
             } if name == "a" => {
                 let mut existing_a = None;
                 for entry in self.active_formatting.iter().rev() {
@@ -49,8 +47,8 @@ impl TreeBuilder {
                     }
                 }
                 self.reconstruct_active_formatting_elements();
-                let id = self.insert_html_element(name, attributes);
-                self.push_active_formatting(id, name, attributes);
+                let id = self.insert_html_element(&name, &attributes);
+                self.push_active_formatting_owned(id, name, attributes);
                 None
             }
             Token::StartTag {
