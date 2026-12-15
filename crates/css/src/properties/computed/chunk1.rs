@@ -342,6 +342,13 @@ impl ComputedStyle {
     pub fn shares_allocation_with(&self, other: &Self) -> bool {
         std::sync::Arc::ptr_eq(&self.inner, &other.inner)
     }
+
+    /// Stable pointer identity of the shared style payload while any handle
+    /// (or a cached clone keeping it alive) exists.
+    #[inline]
+    pub fn allocation_id(&self) -> usize {
+        std::sync::Arc::as_ptr(&self.inner) as usize
+    }
 }
 
 /// Looks up the cascaded declaration of `name` for one element.

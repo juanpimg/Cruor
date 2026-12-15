@@ -53,10 +53,9 @@ pub(super) fn intrinsic_size(
     // HTML §4.10.5.3.5: a single-line text field is 20 characters wide unless
     // `size` says otherwise, so an `<input>` with only a placeholder gets a
     // field the text fits in. The 20x20 default is the checkbox/radio box.
-    let type_ = input_type(element);
     let text_field = tag == "input"
         && matches!(
-            type_.as_str(),
+            input_type(element).as_str(),
             "" | "text" | "search" | "email" | "password" | "url" | "tel"
         );
     let text_field_width = text_field.then_some(20.0 * 8.0);

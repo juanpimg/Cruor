@@ -453,10 +453,22 @@ pub(super) fn build_box_for_node(
             // properties, never the parent's margins/borders/background (F-02). The
             // anonymous style is computed once per parent element and shared (`Arc`).
             Some(LayoutBox::with_shared_style(
-                BoxType::TextNode(String::from_utf16_lossy(txt)),
+                BoxType::TextNode(text_from_utf16(txt)),
                 inherited_style.cloned(),
             ))
         }
         _ => None,
     }
+}
+
+/// Converts WTF-16 text efficiently for the common all-ASCII case, preserving
+/// the exact lossy conversion semantics for lone surrogates and non-ASCII text.
+fn text_from_utf16(units: &[u16]) -> String {
+    if units.iter().all(|&unit| unit < 0x80) {
+        let bytes: Vec<u8> = units.iter().map(|&unit| unit as u8).collect();
+        if let Ok(text) = String::from_utf8(bytes) {
+            return text;
+        }
+    }
+    String::from_utf16_lossy(units)
 }

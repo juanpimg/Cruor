@@ -2023,6 +2023,32 @@ IANA y tokio mantienen md5 y píxeles idénticos en ambas pasadas. `megi-layout 
 - Tests: `megi-layout --lib` **28/28** (nuevo test fast vs general),
   `megi-render --lib` **196/196**.
 
+### Ronda 65: construcción del árbol de cajas — identidad exacta de estilos, texto ASCII y controles
+
+- `StyleCache` usa `ComputedStyle::allocation_id()` (puntero de la carga interna)
+  para un atajo exacto de identidad antes de hashear/recorrer buckets, tanto en
+  `intern` como en `anonymous_for`. La caché guarda un handle que mantiene viva
+  la carga mientras dura la pasada, así que un puntero no puede reutilizarse
+  para otro estilo. Por perfilado, `intern` hacía 16.502 comparaciones profundas
+  de `ComputedStyle` (≈16 ms en IANA) para valores iguales con asignaciones
+  internas distintas; el atajo las evita.
+- `text_from_utf16` convierte nodos de texto todo-ASCII con una ruta directa
+  (`Vec<u8>` → `String`) y conserva `from_utf16_lossy` para el resto.
+- `replaced_size::intrinsic_size` solo parsea/minúscula el atributo `type` para
+  `<input>` (antes asignaba un `String` por cada `<img>`/replaced).
+- **Evidencia A/B pareada contra `render-head64`**:
+  - Pasada 1: corpus 100 **0/100 md5 distintos**; `layout` 8,6 → **7,5 ms**
+    (pareado −0,22 mediana / −0,91 medio); total −6,06 ms medio (mediana
+    +1,93 por ruido). IANA **md5 y píxeles idénticos**: `layout` 237,6 →
+    **214,0 ms** (pareado **−24,39 ms**); total 741,5 → **721,9 ms** (−19,14
+    mediana / −11,89 medio). tokio **md5 y píxeles idénticos**: `layout`
+    3,3 → **3,0 ms** (−0,26).
+  - Pasada 2 (máquina con carga concurrente, absolutos inflados): pareado
+    `layout` IANA **−28,11 ms**, corpus −0,16 ms, total corpus −0,50 ms;
+    IANA/tokio md5 y píxeles idénticos.
+- Tests: `megi-css --lib` **258/258**, `megi-layout --lib` **28/28**,
+  `megi-render --lib` **196/196**.
+
 ## Límites
 
 - Las cifras live dependen de red/CDN; las de snapshots son deterministas.

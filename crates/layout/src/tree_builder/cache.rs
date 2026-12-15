@@ -19,10 +19,20 @@ struct AnonymousStyle {
 pub(super) struct StyleCache {
     buckets: HashMap<u64, Vec<Arc<ComputedStyle>>, crate::text_cache::FxBuildHasher>,
     anonymous: HashMap<u64, Vec<AnonymousStyle>, crate::text_cache::FxBuildHasher>,
+    /// Exact pointer-identity shortcut for styles whose inner allocation stays
+    /// alive for the pass (the stored handle prevents address reuse).
+    inner_styles:
+        HashMap<usize, (ComputedStyle, Arc<ComputedStyle>), crate::text_cache::FxBuildHasher>,
+    inner_anonymous:
+        HashMap<usize, (Arc<ComputedStyle>, Arc<ComputedStyle>), crate::text_cache::FxBuildHasher>,
 }
 
 impl StyleCache {
     pub(super) fn intern(&mut self, style: &ComputedStyle) -> Arc<ComputedStyle> {
+        let allocation = style.allocation_id();
+        if let Some((_, cached)) = self.inner_styles.get(&allocation) {
+            return Arc::clone(cached);
+        }
         // Styles produced by the cascade carry their value fingerprint (computed once in
         // `ComputedStyle::compute`), so interning does not re-hash the whole style per
         // element. Hand-built styles (tests, `initial()`: fingerprint `0`) fall back to
@@ -40,18 +50,26 @@ impl StyleCache {
                 // equality without the deep comparison (which the
                 // fingerprint alone cannot replace — it is partial).
                 if candidate.shares_allocation_with(style) || candidate.as_ref() == style {
+                    self.inner_styles
+                        .insert(allocation, (style.clone(), Arc::clone(candidate)));
                     return Arc::clone(candidate);
                 }
             }
         }
         let arc = Arc::new(style.clone());
         self.buckets.entry(key).or_default().push(Arc::clone(&arc));
+        self.inner_styles
+            .insert(allocation, (style.clone(), Arc::clone(&arc)));
         arc
     }
 
     /// Anonymous (generated-box) style derived from a parent style. Parents that
     /// share an interned style share the derived anonymous style too.
     pub(super) fn anonymous_for(&mut self, parent: &Arc<ComputedStyle>) -> Arc<ComputedStyle> {
+        let allocation = parent.allocation_id();
+        if let Some((_, cached)) = self.inner_anonymous.get(&allocation) {
+            return Arc::clone(cached);
+        }
         // Key by the parent's value fingerprint, not its Arc address (#1156): distinct
         // allocations with equal styles must share the derived anonymous style. Equality
         // is checked on a bucket hit, so a fingerprint collision cannot change semantics.
@@ -64,6 +82,8 @@ impl StyleCache {
         if let Some(bucket) = self.anonymous.get(&key) {
             for entry in bucket {
                 if Arc::ptr_eq(&entry.parent, parent) || entry.parent.as_ref() == parent.as_ref() {
+                    self.inner_anonymous
+                        .insert(allocation, (Arc::clone(parent), Arc::clone(&entry.derived)));
                     return Arc::clone(&entry.derived);
                 }
             }
@@ -73,6 +93,8 @@ impl StyleCache {
             parent: Arc::clone(parent),
             derived: Arc::clone(&derived),
         });
+        self.inner_anonymous
+            .insert(allocation, (Arc::clone(parent), Arc::clone(&derived)));
         derived
     }
 }
