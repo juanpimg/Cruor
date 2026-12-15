@@ -372,7 +372,7 @@ impl FontDatabase {
         {
             let cache = self
                 .face_coverage
-                .lock()
+                .read()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
             if let Some((held, range)) = cache.get(&key)
                 && Arc::ptr_eq(held, &data)
@@ -383,7 +383,7 @@ impl FontDatabase {
         let range = cmap_range(&data, index);
         let mut cache = self
             .face_coverage
-            .lock()
+            .write()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         cache.insert(key, (data, range));
         range

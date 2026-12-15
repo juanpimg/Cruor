@@ -67,13 +67,11 @@ fn mix_file_identity(mix: &mut impl FnMut(u64), path: &std::path::Path) {
 impl FontDatabase {
     /// Deterministic digest of all loaded faces (identities plus sampled face bytes). Used by
     /// the render layout cache to avoid reusing metrics computed with different fonts (#1218).
-    ///
-    /// File-backed faces contribute their path and `(len, mtime)` metadata instead of their
-    /// contents. [`fontdb::Source::with_data`] mmaps a file for every face, so calling it for
-    /// all ~1 200 system faces opened/mapped the whole 776 MB font tree on each digest: the
-    /// trivial-page `layout` stage spent seconds before doing any layout. Font files do not
-    /// change during a browser session; the metadata is enough to tell two loaded sets apart
-    /// (the sampled-byte window remains in place for in-memory faces).
+    /// File-backed faces contribute path and `(len, mtime)` metadata instead of contents:
+    /// [`fontdb::Source::with_data`] mmaps every face, so reading all ~1 200 system faces
+    /// (~776 MB) on each digest made trivial pages spend seconds before layout. Font files
+    /// do not change during a browser session; metadata suffices (sampled-byte window
+    /// remains for in-memory faces).
     pub fn identity_digest(&self) -> u64 {
         let mut hash = 0xcbf2_9ce4_8422_2325u64;
         let mut mix = |value: u64| {
@@ -121,7 +119,6 @@ impl FontDatabase {
     ///
     /// This is the recommended constructor for **reproducible rendering and
     /// tests**: results do not depend on which fonts are installed on the host.
-    /// No system font is loaded.
     pub fn load_bundled() -> Result<Self, FontError> {
         let mut database = Self::new();
         for (_name, bytes) in BUNDLED_FONTS {
@@ -143,10 +140,10 @@ impl FontDatabase {
             db,
             cache: Mutex::new(HashMap::new()),
             fallback_cache: Mutex::new(HashMap::new()),
-            last_chain: Mutex::new(None),
-            glyph_cache: Mutex::new(GlyphMetricCache::default()),
-            fallback_glyph_cache: Mutex::new(FallbackMetricCache::default()),
-            face_coverage: Mutex::new(FaceCmapCache::default()),
+            last_chain: RwLock::new(None),
+            glyph_cache: RwLock::new(GlyphMetricCache::default()),
+            fallback_glyph_cache: RwLock::new(FallbackMetricCache::default()),
+            face_coverage: RwLock::new(FaceCmapCache::default()),
             order: Vec::new(),
             aliases: HashMap::new(),
             loaded_hashes: HashMap::new(),
@@ -431,7 +428,7 @@ impl FontDatabase {
 
     fn clear_fallback_glyph_cache(&self) {
         self.fallback_glyph_cache
-            .lock()
+            .write()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .clear();
     }

@@ -34,7 +34,7 @@ impl FontDatabase {
             };
             *self
                 .last_chain
-                .lock()
+                .write()
                 .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(LastFallbackChain {
                 families: families.iter().map(|family| (*family).to_owned()).collect(),
                 weight,
@@ -54,9 +54,13 @@ impl FontDatabase {
         // lock rounds of the general path; the width sum keeps the same
         // per-character order and arithmetic.
         {
-            let mut cache = self
+            // Read lock: the fast path only reads the glyph cache, so parallel
+            // measurers proceed concurrently. A missing `.notdef` entry (the
+            // only write the old path could need here) bails to the slow path,
+            // which inserts it under the write lock.
+            let cache = self
                 .glyph_cache
-                .lock()
+                .read()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
             let mut notdef: Option<(u16, u16)> = None;
             let mut width = 0.0f32;
@@ -65,11 +69,20 @@ impl FontDatabase {
                 if ch.is_control() {
                     let metric = match notdef {
                         Some(metric) => metric,
-                        None => {
-                            let metric = cached_notdef_metric(&mut cache, &chain[0]);
-                            notdef = Some(metric);
-                            metric
-                        }
+                        None => match cache.get(&chain[0].glyph_cache_key('\0')) {
+                            Some(entry) => {
+                                let metric = (
+                                    entry.map_or(0, |(_, advance)| advance),
+                                    chain[0].units_per_em,
+                                );
+                                notdef = Some(metric);
+                                metric
+                            }
+                            None => {
+                                all_cached = false;
+                                break;
+                            }
+                        },
                     };
                     width += metric.0 as f32 * (size_px / f32::from(metric.1.max(1)));
                     continue;
@@ -119,7 +132,7 @@ impl FontDatabase {
         let notdef = {
             let mut cache = self
                 .glyph_cache
-                .lock()
+                .write()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
             let notdef = cached_notdef_metric(&mut cache, &chain[0]);
             for ch in text.chars() {
@@ -146,7 +159,7 @@ impl FontDatabase {
             {
                 let mut cache = self
                     .glyph_cache
-                    .lock()
+                    .write()
                     .unwrap_or_else(|poisoned| poisoned.into_inner());
                 for &(ch, start_idx) in &pending {
                     let mut state = 0u8; // 0 = exhausted, 1 = queued parse, 2 = resolved
@@ -214,7 +227,7 @@ impl FontDatabase {
             {
                 let mut cache = self
                     .glyph_cache
-                    .lock()
+                    .write()
                     .unwrap_or_else(|poisoned| poisoned.into_inner());
                 for &((fi, ch), metric) in &parsed {
                     cache.entry(chain[fi].glyph_cache_key(ch)).or_insert(metric);

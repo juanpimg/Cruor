@@ -5,7 +5,7 @@
 
 use std::collections::{BTreeSet, HashMap};
 use std::path::Path;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, RwLock};
 
 use fontdb::{Database, Family, Query, Source, Stretch, Style as DbStyle, Weight};
 
@@ -251,12 +251,12 @@ pub struct FontDatabase {
     db: Database,
     cache: Mutex<HashMap<fontdb::ID, Arc<Vec<u8>>>>,
     fallback_cache: Mutex<FallbackChainMap>,
-    last_chain: Mutex<Option<LastFallbackChain>>, // one-entry fallback fast path
+    last_chain: RwLock<Option<LastFallbackChain>>, // one-entry fallback fast path
     /// Per-face glyph advances (faces are immutable for this database's lifetime).
-    glyph_cache: Mutex<GlyphMetricCache>,
+    glyph_cache: RwLock<GlyphMetricCache>,
     /// Resolved database-wide fallback metrics per chain + char, plus face coverage.
-    fallback_glyph_cache: Mutex<FallbackMetricCache>,
-    face_coverage: Mutex<FaceCmapCache>,
+    fallback_glyph_cache: RwLock<FallbackMetricCache>,
+    face_coverage: RwLock<FaceCmapCache>,
     order: Vec<fontdb::ID>,
     /// CSS `@font-face` family aliases (lowercased) → faces registered under that name,
     /// regardless of the families in the font's own `name` table. Each entry keeps the

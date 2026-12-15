@@ -2422,6 +2422,23 @@ por construcción (menos locks del measurer y un `String` menos por celda
 plana). Tests: `megi-layout --lib` **28/28**, `megi-render --lib`
 **197/197**; `check_arch.py` OK.
 
+### Ronda 81: fuentes — cachés de glifos en `RwLock` (lectura en el camino caliente)
+
+`FontDatabase::measure_text` bloqueaba un `Mutex` exclusivo por palabra medida
+incluso en el fast path de solo lectura. Las cuatro cachés calientes
+(`glyph_cache`, `last_chain`, `fallback_glyph_cache`, `face_coverage`) pasan a
+`RwLock`: el fast path toma lectura compartida (y si falta la entrada `.notdef`
+—la única escritura que podía necesitar— delega al camino lento, que inserta
+con write lock), los redondeles de inserción existentes toman escritura, y la
+invalidación al cargar fuentes se mantiene. Salida byte-idéntica verificada.
+
+Medición dedicada intercalada de 30 pares en IANA contra el binario anterior:
+`layout` pareado **−1,04 ms** mediana / −2,77 medio, total −4,11 ms mediana.
+Pasada de corpus: **0/100** píxeles distintos, corpus `layout` −0,03 ms
+mediana / −0,29 medio; IANA y tokio píxeles idénticos. Tests: `megi-fonts`
+completo OK, `megi-layout --lib` **28/28**, `megi-render --lib` **197/197**;
+`check_arch.py` OK.
+
 ### Experimentos estructurales descartados (medidos y revertidos)
 
 - **Slot table de máscaras de ancestros en CSS**: regresión consistente de
@@ -2438,9 +2455,13 @@ plana). Tests: `megi-layout --lib` **28/28**, `megi-render --lib`
 - **Filas de tabla legacy en paralelo** (modo Performance, patrón
   provisional+traducción de los hijos de bloque): píxeles idénticos en
   secuencial y en paralelo, pero el layout empeoró +35 ms medianos pareados
-  en modo performance (contención en los mutex de `FontDatabase` al medir
-  texto con 2 workers; en este host incluso el resolver CSS paralelo ya
-  medía ~2× peor que el secuencial). Revertido.
+  en modo performance. Se reintentó sobre la Ronda 81 (`RwLock`) y con un
+  espejo thread-local de la caché de glifos (sin locks en el fast path):
+  seguía en +39 ms —en este host (Celeron N3060, 2 núcleos) todo el
+  paralelismo pierde, incluido el resolver CSS paralelo preexistente
+  (~2× peor que el secuencial). El espejo thread-local por sí solo fue
+  neutro en secuencial (+0,58 ms mediana) y también se revirtió.
+  Revertido en ambos casos.
 
 ## Límites
 

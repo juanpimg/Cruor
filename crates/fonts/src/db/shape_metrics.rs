@@ -107,7 +107,7 @@ impl FontDatabase {
     ) -> Option<Arc<Vec<Font>>> {
         let last = self
             .last_chain
-            .lock()
+            .read()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         let entry = last.as_ref()?;
         if entry.weight != weight || entry.style != style || entry.families.len() != families.len()
@@ -143,7 +143,7 @@ impl FontDatabase {
         {
             let cache = self
                 .fallback_glyph_cache
-                .lock()
+                .read()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
             if let Some(entry) = cache.get(&key)
                 && entry.chain.len() == chain.len()
@@ -169,7 +169,7 @@ impl FontDatabase {
         let chain_ids: Vec<(usize, usize)> = chain.iter().map(Font::chain_identity).collect();
         let mut cache = self
             .fallback_glyph_cache
-            .lock()
+            .write()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         cache.insert(
             key,
@@ -191,7 +191,7 @@ pub(super) fn fallback_advance(db: &FontDatabase, font: &Font, ch: char, gid: u1
     let peeked = {
         let cache = db
             .glyph_cache
-            .lock()
+            .read()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         cache.get(&key).copied()
     };
@@ -210,7 +210,7 @@ pub(super) fn fallback_advance(db: &FontDatabase, font: &Font, ch: char, gid: u1
             {
                 let mut cache = db
                     .glyph_cache
-                    .lock()
+                    .write()
                     .unwrap_or_else(|poisoned| poisoned.into_inner());
                 cache.entry(key).or_insert(computed);
             }

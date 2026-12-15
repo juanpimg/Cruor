@@ -19,7 +19,7 @@ impl FontDatabase {
         if self.allow_system_fallback != allow {
             self.allow_system_fallback = allow;
             self.fallback_glyph_cache
-                .lock()
+                .write()
                 .unwrap_or_else(|poisoned| poisoned.into_inner())
                 .clear();
         }
