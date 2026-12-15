@@ -18,7 +18,7 @@
 use super::*;
 use crate::block::{MAX_LAYOUT_DEPTH, current_layout_depth, layout_box_contents};
 use megi_core::NodeId;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::hash::{BuildHasherDefault, Hasher};
 
 const MAX_LAYOUT_ENTRIES: usize = 8192;
@@ -80,8 +80,9 @@ enum Probe {
 pub(super) struct CellCache {
     key_scratch: Vec<u8>,
     ids_scratch: Vec<NodeId>,
-    /// Keys seen once; the second sighting lets `layout_cell` build a template.
-    seen: FastMap<Vec<Vec<u8>>>,
+    /// Hashes of signatures seen once; the second sighting lets `layout_cell`
+    /// build a template. Full keys are built lazily when a hash repeats.
+    seen: HashSet<u64, BuildHasherDefault<U64Hasher>>,
     layouts: FastMap<Vec<LayoutEntry>>,
     layout_count: usize,
 }
@@ -91,7 +92,7 @@ impl CellCache {
         Self {
             key_scratch: Vec::new(),
             ids_scratch: Vec::new(),
-            seen: FastMap::default(),
+            seen: HashSet::default(),
             layouts: FastMap::default(),
             layout_count: 0,
         }
@@ -145,39 +146,62 @@ impl CellCache {
         if current_layout_depth() + DEPTH_MARGIN >= MAX_LAYOUT_DEPTH {
             return Probe::Skip;
         }
-        let mut key = std::mem::take(&mut self.key_scratch);
-        let mut ids = std::mem::take(&mut self.ids_scratch);
-        key.clear();
-        ids.clear();
         let width_bits = cell.dimensions.content.width.to_bits();
-        if build_signature(cell, width_bits, wrap_long_words, &mut key, &mut ids).is_none() {
-            self.key_scratch = key;
-            self.ids_scratch = ids;
+        // Phase 1: streaming signature hash. Unique cells (the majority on
+        // large tables) stop here: no key bytes are built, stored or cloned,
+        // and no element-id list is collected.
+        let Some(hash) = hash_signature(cell, width_bits, wrap_long_words) else {
             return Probe::Skip;
+        };
+        // Phase 2 (known hash only): build the exact key + ids.
+        let mut scratch: Option<(Vec<u8>, Vec<NodeId>)> = None;
+        if self.layouts.contains_key(&hash) {
+            let mut key = std::mem::take(&mut self.key_scratch);
+            let mut ids = std::mem::take(&mut self.ids_scratch);
+            key.clear();
+            ids.clear();
+            if build_signature(cell, width_bits, wrap_long_words, &mut key, &mut ids).is_none() {
+                self.key_scratch = key;
+                self.ids_scratch = ids;
+                return Probe::Skip;
+            }
+            let hit = self.layouts.get(&hash).and_then(|bucket| {
+                let entry = bucket
+                    .iter()
+                    .find(|entry| entry.key.as_slice() == key.as_slice())?;
+                Some((
+                    clone_remapped(&entry.children, &entry.element_ids, &ids)?,
+                    entry.content_height,
+                ))
+            });
+            if let Some((children, height)) = hit {
+                self.key_scratch = key;
+                self.ids_scratch = ids;
+                return Probe::Hit(children, height);
+            }
+            // Hash collision: fall through with the built key in hand.
+            scratch = Some((key, ids));
         }
-        let hash = hash_key(&key);
-        let hit = self.layouts.get(&hash).and_then(|bucket| {
-            let entry = bucket
-                .iter()
-                .find(|entry| entry.key.as_slice() == key.as_slice())?;
-            Some((
-                clone_remapped(&entry.children, &entry.element_ids, &ids)?,
-                entry.content_height,
-            ))
-        });
-        if let Some((children, height)) = hit {
-            self.key_scratch = key;
-            self.ids_scratch = ids;
-            return Probe::Hit(children, height);
-        }
-        // Delay template materialization until a key repeats: unique cells only
-        // pay the structural hash and do not clone or retain a layout template.
-        if let Some(bucket) = self.seen.get_mut(&hash)
-            && let Some(position) = bucket
-                .iter()
-                .position(|seen| seen.as_slice() == key.as_slice())
-        {
-            bucket.swap_remove(position);
+        // Delay template materialization until a signature repeats: unique
+        // cells only pay the streaming hash above.
+        if self.seen.remove(&hash) {
+            let (key, ids) = match scratch {
+                Some(pair) => pair,
+                None => {
+                    let mut key = std::mem::take(&mut self.key_scratch);
+                    let mut ids = std::mem::take(&mut self.ids_scratch);
+                    key.clear();
+                    ids.clear();
+                    if build_signature(cell, width_bits, wrap_long_words, &mut key, &mut ids)
+                        .is_none()
+                    {
+                        self.key_scratch = key;
+                        self.ids_scratch = ids;
+                        return Probe::Skip;
+                    }
+                    (key, ids)
+                }
+            };
             let pending = PendingKey {
                 hash,
                 key: key.clone(),
@@ -187,12 +211,13 @@ impl CellCache {
             self.ids_scratch = ids;
             return Probe::Miss(pending);
         }
-        self.seen.entry(hash).or_default().push(key.clone());
-        self.key_scratch = key;
-        self.ids_scratch = ids;
+        self.seen.insert(hash);
+        if let Some((key, ids)) = scratch {
+            self.key_scratch = key;
+            self.ids_scratch = ids;
+        }
         Probe::Skip
     }
-
     fn insert_layout(&mut self, pending: PendingKey, children: Vec<LayoutBox>, height: f32) {
         if let Some(bucket) = self.layouts.get_mut(&pending.hash)
             && let Some(entry) = bucket
@@ -218,6 +243,97 @@ impl CellCache {
                 content_height: height,
             });
     }
+}
+/// Folds one 64-bit word into a signature hash (same rotate-xor-multiply
+/// family as `hash_key` below).
+#[inline]
+fn mix_hash(hash: &mut u64, word: u64) {
+    *hash = (*hash ^ word)
+        .rotate_left(5)
+        .wrapping_mul(0x517c_c1b7_2722_0a95);
+}
+/// Streaming equivalent of the prefix `build_signature` writes for the cell
+/// itself, folded into a hash instead of bytes.
+fn hash_signature(cell: &LayoutBox, width_bits: u32, wrap_long_words: bool) -> Option<u64> {
+    let mut hash = 0xcbf2_9ce4_8422_2325u64;
+    mix_hash(&mut hash, style_key(cell));
+    mix_hash(&mut hash, u64::from(width_bits));
+    mix_hash(&mut hash, u64::from(wrap_long_words));
+    for edge in [
+        cell.dimensions.padding.top,
+        cell.dimensions.padding.bottom,
+        cell.dimensions.border.top,
+        cell.dimensions.border.bottom,
+    ] {
+        mix_hash(&mut hash, u64::from(edge.to_bits()));
+    }
+    mix_hash(&mut hash, cell.children.len() as u64);
+    for child in &cell.children {
+        hash_box(child, &mut hash, 0)?;
+    }
+    Some(hash)
+}
+
+/// Streaming twin of `encode_box`: same fields in the same order, folded
+/// into `hash` instead of appended to a byte key. Used only to decide
+/// whether building the exact key is worthwhile; equality still gates on
+/// the full key, so a divergence here can only cost a missed template.
+fn hash_box(layout_box: &LayoutBox, hash: &mut u64, depth: usize) -> Option<()> {
+    if depth > MAX_SIGNATURE_DEPTH || !is_cacheable(layout_box) {
+        return None;
+    }
+    match &layout_box.box_type {
+        BoxType::TextNode(text) => {
+            mix_hash(hash, 1);
+            mix_hash(hash, style_key(layout_box));
+            mix_hash(hash, text.len() as u64);
+            let bytes = text.as_bytes();
+            let (chunks, remainder) = bytes.as_chunks::<8>();
+            for chunk in chunks {
+                mix_hash(hash, u64::from_le_bytes(*chunk));
+            }
+            if !remainder.is_empty() {
+                let mut tail = [0u8; 8];
+                tail[..remainder.len()].copy_from_slice(remainder);
+                mix_hash(
+                    hash,
+                    u64::from_le_bytes(tail) ^ ((remainder.len() as u64) << 56),
+                );
+            }
+        }
+        BoxType::InlineNode(_) => {
+            mix_hash(hash, 2);
+            mix_hash(hash, style_key(layout_box));
+        }
+        BoxType::InlineBlock(_) => {
+            mix_hash(hash, 3);
+            mix_hash(hash, style_key(layout_box));
+        }
+        BoxType::Replaced(_) => {
+            mix_hash(hash, 4);
+            mix_hash(hash, style_key(layout_box));
+            match layout_box.intrinsic_size {
+                Some((width, height)) => {
+                    mix_hash(hash, 1);
+                    mix_hash(hash, u64::from(width.to_bits()));
+                    mix_hash(hash, u64::from(height.to_bits()));
+                }
+                None => mix_hash(hash, 0),
+            }
+        }
+        BoxType::LineBreak => {
+            mix_hash(hash, 5);
+            mix_hash(hash, style_key(layout_box));
+        }
+        _ => return None,
+    }
+    mix_hash(hash, u64::from(layout_box.colspan));
+    mix_hash(hash, u64::from(layout_box.rowspan));
+    mix_hash(hash, layout_box.children.len() as u64);
+    for child in &layout_box.children {
+        hash_box(child, hash, depth + 1)?;
+    }
+    Some(())
 }
 
 /// Appends a structural cell signature to `out` and collects raw element ids.
@@ -335,22 +451,6 @@ fn encode_intrinsic_size(out: &mut Vec<u8>, size: Option<(f32, f32)>) {
 
 fn push_u64(out: &mut Vec<u8>, value: u64) {
     out.extend_from_slice(&value.to_le_bytes());
-}
-
-fn hash_key(bytes: &[u8]) -> u64 {
-    let mut hash = 0u64;
-    let (chunks, remainder) = bytes.as_chunks::<8>();
-    for chunk in chunks {
-        let word = u64::from_le_bytes(*chunk);
-        hash = (hash.rotate_left(5) ^ word).wrapping_mul(0x517c_c1b7_2722_0a95);
-    }
-    if !remainder.is_empty() {
-        let mut tail = [0u8; 8];
-        tail[..remainder.len()].copy_from_slice(remainder);
-        let word = u64::from_le_bytes(tail);
-        hash = (hash.rotate_left(5) ^ word).wrapping_mul(0x517c_c1b7_2722_0a95);
-    }
-    hash
 }
 
 fn clone_remapped(

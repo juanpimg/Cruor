@@ -2542,6 +2542,28 @@ por ser estrictamente menos trabajo por medida sin cambio semántico. Tests:
 `check_arch.py` OK (`split_long_words` se mueve a
 `inline/line_breaking/split_words.rs` por el límite de líneas).
 
+### Ronda 87: tabla — probe de `CellCache` en dos fases (hash streaming primero)
+
+El probe de cada celda no trivial construía la clave de firma completa
+(bytes + ids), la hasheaba recorriéndola y, si era única, clonaba la clave
+para guardarla en `seen` — pagando construcción+hash+clonación por cada
+celda distinta antes de saber si repetiría. Ahora la fase 1 pliega la misma
+información en un hash streaming (`hash_signature`/`hash_box`, espejo de
+`encode_box`) sin construir bytes ni ids; solo si el hash ya existe en
+`layouts` (posible hit) o en `seen` (posible miss) se construye la clave
+exacta para comparar y remapear. `seen` pasa de claves completas a un
+`HashSet` de hashes u64. La igualdad exacta sigue decidiendo: una
+divergencia del hash solo costaría una plantilla perdida, nunca geometría.
+
+Medición dedicada intercalada de 30 pares en IANA contra el binario del HEAD
+anterior: `layout` pareado **−3,53 ms** mediana / −2,00 medio. Pasada de
+corpus: **0/100** píxeles distintos, IANA `layout` −6,33 ms mediana en esa
+pasada, corpus plano (páginas pequeñas apenas usan el caché); tokio
+idéntico. El diff contra Chrome/Firefox no cambia (iana 14,49%/15,15% de
+píxeles, tokio 16,92%/17,57%, example 1,33% en ambos — salida Megi idéntica
+a la captura previa). Tests: `megi-layout --lib` **29/29**, `megi-render
+--lib` **197/197**; `check_arch.py` OK.
+
 ### Experimentos estructurales descartados (medidos y revertidos)
 
 - **Slot table de máscaras de ancestros en CSS**: regresión consistente de
