@@ -16,6 +16,7 @@ use super::value::{ObjId, Value};
 pub(super) struct WebApiState {
     pub local_storage: HashMap<String, String>,
     pub session_storage: HashMap<String, String>,
+    pub domain: String,
     class_list_proto: Option<ObjId>,
     style_proto: Option<ObjId>,
 }
@@ -109,6 +110,7 @@ pub(super) fn install_web_apis(
         WebApiState {
             local_storage: HashMap::new(),
             session_storage: HashMap::new(),
+            domain: super::dom_domain::effective_domain(url),
             class_list_proto: Some(cl_proto),
             style_proto: Some(st_proto),
         },
@@ -427,7 +429,9 @@ fn install_document_global(heap: &mut Heap, global_obj: ObjId, url: &str) -> Obj
         ("body", Some(300_u16), None),
         ("head", Some(301), None),
         ("documentElement", Some(302), None),
+        ("firstElementChild", Some(1219), None),
         ("title", Some(303), Some(304)),
+        ("domain", Some(1214), Some(1215)),
     ] {
         install_accessor(heap, doc, name, get_id, set_id);
     }
@@ -435,6 +439,7 @@ fn install_document_global(heap: &mut Heap, global_obj: ObjId, url: &str) -> Obj
         ("getElementById", 305_u16),
         ("getElementsByTagName", 306),
         ("getElementsByClassName", 307),
+        ("getElementsByName", 1220),
         ("querySelector", 308),
         ("querySelectorAll", 309),
         ("createElement", 310),
@@ -443,6 +448,7 @@ fn install_document_global(heap: &mut Heap, global_obj: ObjId, url: &str) -> Obj
         ("createDocumentFragment", 463),
         // WHATWG DOM §2.9: document is an EventTarget like window and nodes.
         ("addEventListener", 332),
+        ("removeEventListener", 334),
         ("dispatchEvent", 333),
     ] {
         let key = heap.intern(name);

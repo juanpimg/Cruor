@@ -9,42 +9,51 @@
 use super::heap::Heap;
 use super::value::Value;
 
-/// Native function id for an array method name, including the pre-existing
-/// `push` (id 10). `exec_get_prop` uses this before the inline cache so method
-/// lookups never get confused with ordinary named slots.
+/// Native function ids installed as own properties of `Array.prototype`
+/// (ECMA-262 §23.1.3). `Format`/`isArray` are not included because they are
+/// either inherited from `Object.prototype` or static on the constructor.
+pub(super) const ARRAY_PROTOTYPE_METHODS: &[(&str, u16)] = &[
+    ("push", 10),
+    ("pop", 28),
+    ("shift", 29),
+    ("join", 30),
+    ("indexOf", 31),
+    ("includes", 32),
+    ("slice", 33),
+    ("reverse", 34),
+    ("concat", 35),
+    ("toString", 36),
+    ("map", 48),
+    ("filter", 49),
+    ("forEach", 50),
+    ("reduce", 51),
+    ("reduceRight", 123),
+    ("every", 77),
+    ("some", 78),
+    ("find", 79),
+    ("findIndex", 80),
+    ("flat", 119),
+    ("fill", 120),
+    ("unshift", 121),
+    ("lastIndexOf", 122),
+    ("sort", 107),
+];
+
+/// Native function id for an array method name. `exec_get_prop` uses this
+/// before the inline cache so direct array receivers still resolve methods
+/// that are installed on `Array.prototype` for inherited receivers.
 pub(super) fn array_method(name: &str) -> Option<u16> {
-    match name {
-        "push" => Some(10),
-        "pop" => Some(28),
-        "shift" => Some(29),
-        "join" => Some(30),
-        "indexOf" => Some(31),
-        "includes" => Some(32),
-        "slice" => Some(33),
-        "reverse" => Some(34),
-        "concat" => Some(35),
-        "toString" => Some(36),
-        "map" => Some(48),
-        "filter" => Some(49),
-        "forEach" => Some(50),
-        "reduce" => Some(51),
-        "reduceRight" => Some(123),
-        "every" => Some(77),
-        "some" => Some(78),
-        "find" => Some(79),
-        "findIndex" => Some(80),
-        "flat" => Some(119),
-        "fill" => Some(120),
-        "unshift" => Some(121),
-        "lastIndexOf" => Some(122),
-        "sort" => Some(107),
-        // `Object.prototype.hasOwnProperty`, reachable when the receiver is an
-        // array. Id 37 is `JSON.parse`'s native id: `array_builtin` only acts
-        // on it for array receivers, and `JSON.parse` is never invoked with an
-        // array as `this`.
-        "hasOwnProperty" => Some(37),
-        _ => None,
+    // `Object.prototype.hasOwnProperty`, reachable when the receiver is an
+    // array. Id 37 is `JSON.parse`'s native id: `array_builtin` only acts on it
+    // for array receivers, and `JSON.parse` is never invoked with an array as
+    // `this`.
+    if name == "hasOwnProperty" {
+        return Some(37);
     }
+    ARRAY_PROTOTYPE_METHODS
+        .iter()
+        .find(|(method, _)| *method == name)
+        .map(|(_, id)| *id)
 }
 
 /// `ToString` for an array element: ES `Array.prototype.join` turns `null` and
@@ -68,29 +77,21 @@ pub(super) fn array_builtin(id: u16, this_val: Value, args: &[Value], heap: &mut
     let Value::Obj(oid) = this_val else {
         return Value::Undefined;
     };
-    if heap.array_elements(oid).is_none() {
+    if heap.array_like_elements(oid).is_none() && heap.array_elements(oid).is_none() {
         return Value::Undefined;
     }
 
     match id {
         // Array.prototype.pop
-        28 => {
-            let obj = heap.object_mut(oid).expect("array");
-            obj.array_elements
-                .as_mut()
-                .and_then(Vec::pop)
-                .unwrap_or(Value::Undefined)
-        }
+        28 => heap
+            .array_elements_mut(oid)
+            .and_then(Vec::pop)
+            .unwrap_or(Value::Undefined),
         // Array.prototype.shift
-        29 => {
-            let obj = heap.object_mut(oid).expect("array");
-            let elems = obj.array_elements.as_mut().expect("array elements");
-            if elems.is_empty() {
-                Value::Undefined
-            } else {
-                elems.remove(0)
-            }
-        }
+        29 => match heap.array_elements_mut(oid) {
+            Some(elems) if !elems.is_empty() => elems.remove(0),
+            _ => Value::Undefined,
+        },
         // Array.prototype.join / toString
         30 | 36 => {
             let separator: Vec<u16> = if id == 30 {
@@ -103,8 +104,8 @@ pub(super) fn array_builtin(id: u16, this_val: Value, args: &[Value], heap: &mut
                 vec![44]
             };
             let parts: Vec<Vec<u16>> = heap
-                .array_elements(oid)
-                .expect("array elements")
+                .array_like_elements(oid)
+                .unwrap_or(&[])
                 .iter()
                 .map(|&v| join_part_units(v, heap))
                 .collect();
@@ -120,8 +121,8 @@ pub(super) fn array_builtin(id: u16, this_val: Value, args: &[Value], heap: &mut
         // Array.prototype.indexOf
         31 => {
             let needle = args.first().copied().unwrap_or(Value::Undefined);
-            heap.array_elements(oid)
-                .expect("array elements")
+            heap.array_like_elements(oid)
+                .unwrap_or(&[])
                 .iter()
                 .position(|&v| v.strict_eq(needle))
                 .map_or(Value::Int(-1), |i| Value::Int(i as i32))
@@ -130,8 +131,8 @@ pub(super) fn array_builtin(id: u16, this_val: Value, args: &[Value], heap: &mut
         32 => {
             let needle = args.first().copied().unwrap_or(Value::Undefined);
             Value::Bool(
-                heap.array_elements(oid)
-                    .expect("array elements")
+                heap.array_like_elements(oid)
+                    .unwrap_or(&[])
                     .iter()
                     .any(|&v| v.strict_eq(needle)),
             )
@@ -141,7 +142,7 @@ pub(super) fn array_builtin(id: u16, this_val: Value, args: &[Value], heap: &mut
             let start = args.first().map_or(0, |v| v.to_i32(heap));
             let end = args.get(1).map(|v| v.to_i32(heap));
             let copied = {
-                let elems = heap.array_elements(oid).expect("array elements");
+                let elems = heap.array_like_elements(oid).unwrap_or(&[]);
                 let len = elems.len();
                 let start = resolve_index(start, len);
                 let end = end.map_or(len, |v| resolve_index(v, len));
@@ -155,16 +156,14 @@ pub(super) fn array_builtin(id: u16, this_val: Value, args: &[Value], heap: &mut
         }
         // Array.prototype.reverse, in place.
         34 => {
-            let obj = heap.object_mut(oid).expect("array");
-            obj.array_elements
-                .as_mut()
-                .expect("array elements")
-                .reverse();
+            if let Some(elements) = heap.array_elements_mut(oid) {
+                elements.reverse();
+            }
             this_val
         }
         // Array.prototype.concat: spread array arguments, append other values.
         35 => {
-            let mut copied = heap.array_elements(oid).expect("array elements").to_vec();
+            let mut copied = heap.array_like_elements(oid).unwrap_or(&[]).to_vec();
             for &arg in args {
                 match arg {
                     Value::Obj(other) => {
@@ -183,7 +182,7 @@ pub(super) fn array_builtin(id: u16, this_val: Value, args: &[Value], heap: &mut
         119 => {
             let mut out = Vec::new();
             if let Value::Obj(id) = this_val
-                && let Some(values) = heap.array_elements(id)
+                && let Some(values) = heap.array_like_elements(id)
             {
                 for value in values.iter().copied() {
                     if let Value::Obj(inner) = value
@@ -213,7 +212,9 @@ pub(super) fn array_builtin(id: u16, this_val: Value, args: &[Value], heap: &mut
             let Value::Obj(id) = this_val else {
                 return Value::Undefined;
             };
-            let mut values = heap.array_elements(id).unwrap_or(&[]).to_vec();
+            let Some(mut values) = heap.array_elements(id).map(<[Value]>::to_vec) else {
+                return Value::Undefined;
+            };
             for (offset, value) in args.iter().copied().enumerate() {
                 values.insert(offset, value);
             }
@@ -227,7 +228,7 @@ pub(super) fn array_builtin(id: u16, this_val: Value, args: &[Value], heap: &mut
             let needle = args.first().copied().unwrap_or(Value::Undefined);
             let found = match this_val {
                 Value::Obj(id) => heap
-                    .array_elements(id)
+                    .array_like_elements(id)
                     .and_then(|values| values.iter().rposition(|v| v.strict_eq(needle))),
                 _ => None,
             };
@@ -265,7 +266,7 @@ pub(super) fn array_builtin(id: u16, this_val: Value, args: &[Value], heap: &mut
 /// [`crate::vm::Vm::call_callback`].
 /// Invokes a JS or native callback with explicit `this` (ECMA-262 array
 /// methods accept any callable, e.g. `[true].every(Boolean)`).
-fn call_any(
+pub(super) fn call_any(
     vm: &mut super::exec::Vm,
     callee: Value,
     this_val: Value,
@@ -293,7 +294,19 @@ pub(super) fn array_callback_builtin(
     let Value::Obj(array_id) = this_val else {
         return Value::Undefined;
     };
-    let elements: Vec<Value> = vm.heap.array_elements(array_id).unwrap_or(&[]).to_vec();
+    let mut elements: Vec<Value> = vm
+        .heap
+        .array_like_elements(array_id)
+        .unwrap_or(&[])
+        .to_vec();
+    if id == 107 {
+        let comparator = args.first().copied();
+        super::exec_array_sort::stable_sort_values(vm, &mut elements, comparator);
+        if let Some(slots) = vm.heap.array_elements_mut(array_id) {
+            *slots = elements;
+        }
+        return Value::Obj(array_id);
+    }
     let callee = args.first().copied().unwrap_or(Value::Undefined);
     if !matches!(callee, Value::Func(_) | Value::NativeFunc(_)) {
         return Value::Undefined;

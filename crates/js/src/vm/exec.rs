@@ -396,7 +396,10 @@ impl Vm {
                 FuncBody::Compiled(existing, Some((source_id, span)));
             return Ok(existing);
         }
-        let stmts = parse_function_body(self.heap.get_source(source_id), span, true)?;
+        let stmts = {
+            let source = self.heap.get_source(source_id);
+            parse_function_body(source, span, true)?
+        };
         // Async bodies are parsed eagerly, so a lazy body is never async.
         let (chunk_id, summary) =
             compile_function(&mut self.heap, source_id, &params, &stmts, false)?;

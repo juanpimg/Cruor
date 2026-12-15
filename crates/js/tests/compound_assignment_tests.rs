@@ -32,3 +32,34 @@ fn exponentiation_compound_assignment() {
         Value::Int(8)
     );
 }
+
+#[test]
+fn logical_assignments_short_circuit_and_evaluate_target_once() {
+    let mut vm = Vm::new();
+    let values = vm
+        .eval(
+            "let a = 0; a ||= 5; \
+             let b = 1; b ||= 7; \
+             let c = 0; c &&= 9; \
+             let d = 2; d &&= 4; \
+             let e = null; e ??= 6; \
+             let f = 0; f ??= 8; \
+             [a, b, c, d, e, f].join(',')",
+        )
+        .expect("logical assignments");
+    assert_eq!(values.format(&vm.heap), "5,1,0,4,6,0");
+
+    let side_effects = vm
+        .eval(
+            "let log = []; \
+             let o = { _v: 0, get x() { log.push('get'); return this._v; }, \
+                       set x(v) { log.push('set'); this._v = v; } }; \
+             o.x ||= 5; \
+             let p = { get x() { log.push('get2'); return 1; }, \
+                       set x(v) { log.push('set2'); } }; \
+             p.x ??= 9; \
+             log.join(',') + ':' + o._v",
+        )
+        .expect("logical assignment side effects");
+    assert_eq!(side_effects.format(&vm.heap), "get,set,get2:5");
+}

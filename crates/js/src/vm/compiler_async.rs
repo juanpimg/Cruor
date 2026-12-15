@@ -30,72 +30,259 @@ pub(super) fn collect_local_names(stmts: &[Stmt], out: &mut HashSet<String>) {
                     out.insert(name.clone());
                 }
             }
-            Stmt::Block(inner) => collect_local_names(inner, out),
+            Stmt::Block(inner) => collect_nested_var_names(inner, out),
             Stmt::DeclList(inner) => collect_local_names(inner, out),
             Stmt::If {
                 then_branch,
                 else_branch,
                 ..
             } => {
-                collect_local_names(std::slice::from_ref(then_branch), out);
+                collect_nested_var_names(std::slice::from_ref(then_branch), out);
                 if let Some(eb) = else_branch {
-                    collect_local_names(std::slice::from_ref(eb), out);
+                    collect_nested_var_names(std::slice::from_ref(eb), out);
                 }
             }
             Stmt::While { body, .. } | Stmt::DoWhile { body, .. } => {
-                collect_local_names(std::slice::from_ref(body), out);
+                collect_nested_var_names(std::slice::from_ref(body), out);
             }
             Stmt::Switch { cases, .. } => {
                 for c in cases {
-                    collect_local_names(&c.body, out);
+                    collect_nested_var_names(&c.body, out);
                 }
             }
             Stmt::ForIn {
                 var_name,
                 is_decl,
+                is_lexical,
                 body,
                 ..
             }
             | Stmt::ForOf {
                 var_name,
                 is_decl,
+                is_lexical,
+                body,
+                ..
+            } => {
+                if *is_decl && !*is_lexical {
+                    out.insert(var_name.clone());
+                }
+                collect_nested_var_names(std::slice::from_ref(body), out);
+            }
+            Stmt::For { init, body, .. } => {
+                if let Some(Stmt::VarDecl {
+                    name,
+                    is_lexical: false,
+                    ..
+                }) = init.as_deref()
+                {
+                    out.insert(name.clone());
+                }
+                collect_nested_var_names(std::slice::from_ref(body), out);
+            }
+            Stmt::Try {
+                body,
+                catch_body,
+                finally_body,
+                ..
+            } => {
+                collect_nested_var_names(body, out);
+                if let Some(cb) = catch_body {
+                    collect_nested_var_names(cb, out);
+                }
+                if let Some(fb) = finally_body {
+                    collect_nested_var_names(fb, out);
+                }
+            }
+            Stmt::Labeled { body, .. } => {
+                collect_nested_var_names(std::slice::from_ref(body), out);
+            }
+            Stmt::Empty
+            | Stmt::Return(_)
+            | Stmt::Break(_)
+            | Stmt::Continue(_)
+            | Stmt::Throw(_)
+            | Stmt::Expr(_) => {}
+        }
+    }
+}
+
+/// Collects only function-scoped `var` names from nested statements. Lexical
+/// bindings inside blocks, loops, switch cases and catch clauses get isolated
+/// register slots when their own statement is compiled.
+fn collect_nested_var_names(stmts: &[Stmt], out: &mut HashSet<String>) {
+    for stmt in stmts {
+        match stmt {
+            Stmt::VarDecl {
+                name,
+                is_lexical: false,
+                ..
+            } => {
+                out.insert(name.clone());
+            }
+            Stmt::Block(inner) | Stmt::DeclList(inner) => {
+                collect_nested_var_names(inner, out);
+            }
+            Stmt::If {
+                then_branch,
+                else_branch,
+                ..
+            } => {
+                collect_nested_var_names(std::slice::from_ref(then_branch), out);
+                if let Some(eb) = else_branch {
+                    collect_nested_var_names(std::slice::from_ref(eb), out);
+                }
+            }
+            Stmt::While { body, .. } | Stmt::DoWhile { body, .. } => {
+                collect_nested_var_names(std::slice::from_ref(body), out);
+            }
+            Stmt::Switch { cases, .. } => {
+                for c in cases {
+                    collect_nested_var_names(&c.body, out);
+                }
+            }
+            Stmt::ForIn {
+                var_name,
+                is_decl,
+                is_lexical: false,
+                body,
+                ..
+            }
+            | Stmt::ForOf {
+                var_name,
+                is_decl,
+                is_lexical: false,
                 body,
                 ..
             } => {
                 if *is_decl {
                     out.insert(var_name.clone());
                 }
-                collect_local_names(std::slice::from_ref(body), out);
+                collect_nested_var_names(std::slice::from_ref(body), out);
+            }
+            Stmt::ForIn { body, .. } | Stmt::ForOf { body, .. } => {
+                collect_nested_var_names(std::slice::from_ref(body), out);
             }
             Stmt::For { init, body, .. } => {
-                if let Some(Stmt::VarDecl { name, .. }) = init.as_deref() {
+                if let Some(Stmt::VarDecl {
+                    name,
+                    is_lexical: false,
+                    ..
+                }) = init.as_deref()
+                {
                     out.insert(name.clone());
                 }
-                collect_local_names(std::slice::from_ref(body), out);
+                collect_nested_var_names(std::slice::from_ref(body), out);
             }
             Stmt::Try {
                 body,
-                catch_param,
                 catch_body,
                 finally_body,
+                ..
             } => {
-                collect_local_names(body, out);
-                if let Some(p) = catch_param {
-                    out.insert(p.clone());
-                }
+                collect_nested_var_names(body, out);
                 if let Some(cb) = catch_body {
-                    collect_local_names(cb, out);
+                    collect_nested_var_names(cb, out);
                 }
                 if let Some(fb) = finally_body {
-                    collect_local_names(fb, out);
+                    collect_nested_var_names(fb, out);
                 }
             }
-            Stmt::Labeled { body, .. } => collect_local_names(std::slice::from_ref(body), out),
-            Stmt::Empty
+            Stmt::Labeled { body, .. } => {
+                collect_nested_var_names(std::slice::from_ref(body), out);
+            }
+            Stmt::FuncDecl(_)
+            | Stmt::ClassDecl { .. }
+            | Stmt::VarDecl { .. }
             | Stmt::Return(_)
             | Stmt::Break(_)
             | Stmt::Continue(_)
             | Stmt::Throw(_)
+            | Stmt::Expr(_)
+            | Stmt::Empty => {}
+        }
+    }
+}
+
+/// Collects function-scoped `var` bindings in source order, without entering
+/// nested functions or classes (ECMA-262 §14.1.15 VarDeclaredNames).
+pub(super) fn collect_var_names(stmts: &[Stmt], out: &mut Vec<String>) {
+    for stmt in stmts {
+        match stmt {
+            Stmt::VarDecl {
+                name,
+                is_lexical: false,
+                ..
+            } => out.push(name.clone()),
+            Stmt::DeclList(inner) | Stmt::Block(inner) => collect_var_names(inner, out),
+            Stmt::If {
+                then_branch,
+                else_branch,
+                ..
+            } => {
+                collect_var_names(std::slice::from_ref(then_branch), out);
+                if let Some(eb) = else_branch {
+                    collect_var_names(std::slice::from_ref(eb), out);
+                }
+            }
+            Stmt::While { body, .. } | Stmt::DoWhile { body, .. } | Stmt::Labeled { body, .. } => {
+                collect_var_names(std::slice::from_ref(body), out);
+            }
+            Stmt::Switch { cases, .. } => {
+                for case in cases {
+                    collect_var_names(&case.body, out);
+                }
+            }
+            Stmt::For { init, body, .. } => {
+                if let Some(init) = init {
+                    collect_var_names(std::slice::from_ref(init), out);
+                }
+                collect_var_names(std::slice::from_ref(body), out);
+            }
+            Stmt::ForIn {
+                var_name,
+                is_decl: true,
+                is_lexical: false,
+                body,
+                ..
+            }
+            | Stmt::ForOf {
+                var_name,
+                is_decl: true,
+                is_lexical: false,
+                body,
+                ..
+            } => {
+                out.push(var_name.clone());
+                collect_var_names(std::slice::from_ref(body), out);
+            }
+            Stmt::ForIn { body, .. } | Stmt::ForOf { body, .. } => {
+                collect_var_names(std::slice::from_ref(body), out);
+            }
+            Stmt::Try {
+                body,
+                catch_body,
+                finally_body,
+                ..
+            } => {
+                collect_var_names(body, out);
+                if let Some(cb) = catch_body {
+                    collect_var_names(cb, out);
+                }
+                if let Some(fb) = finally_body {
+                    collect_var_names(fb, out);
+                }
+            }
+            Stmt::VarDecl {
+                is_lexical: true, ..
+            }
+            | Stmt::FuncDecl(_)
+            | Stmt::ClassDecl { .. }
+            | Stmt::Return(_)
+            | Stmt::Break(_)
+            | Stmt::Continue(_)
+            | Stmt::Throw(_)
+            | Stmt::Empty
             | Stmt::Expr(_) => {}
         }
     }

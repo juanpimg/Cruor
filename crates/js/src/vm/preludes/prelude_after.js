@@ -35,7 +35,7 @@ if (typeof String.prototype.substr !== 'function') {
 // Element.prototype navigation/mutation helpers (#1915/#1876). The low-level
 // wrappers expose children/querySelector/insertAdjacentHTML; derive the rest.
 if (typeof globalThis.Window !== 'function') {
-  function Window() { throw new TypeError('Illegal constructor'); }
+  var Window = function Window() { throw new TypeError('Illegal constructor'); };
   if (typeof EventTarget === 'function' && EventTarget.prototype) {
     Window.prototype = Object.create(EventTarget.prototype);
     Window.prototype.constructor = Window;
@@ -214,7 +214,7 @@ if (typeof ResizeObserver !== 'function') {
   };
 }
 if (typeof globalThis.Window !== 'function') {
-  function Window() { throw new TypeError('Illegal constructor'); }
+  var Window = function Window() { throw new TypeError('Illegal constructor'); };
   if (typeof EventTarget === 'function' && EventTarget.prototype) {
     Window.prototype = Object.create(EventTarget.prototype);
     Window.prototype.constructor = Window;
@@ -950,7 +950,7 @@ if (typeof document !== 'undefined') {
 // cancellation from real-site probes (#1944/#1945/#1947/#1952/#1965/#1970/#1971).
 (function () {
   if (typeof globalThis.Window !== 'function') {
-  function Window() { throw new TypeError('Illegal constructor'); }
+  var Window = function Window() { throw new TypeError('Illegal constructor'); };
   if (typeof EventTarget === 'function' && EventTarget.prototype) {
     Window.prototype = Object.create(EventTarget.prototype);
     Window.prototype.constructor = Window;
@@ -1000,7 +1000,7 @@ if (typeof Element !== 'undefined' && Element.prototype) {
     // viewport forwards to them and every other box is a silent no-op — which is what
     // the spec asks of a box with nothing to scroll — instead of a TypeError.
     if (typeof globalThis.Window !== 'function') {
-  function Window() { throw new TypeError('Illegal constructor'); }
+  var Window = function Window() { throw new TypeError('Illegal constructor'); };
   if (typeof EventTarget === 'function' && EventTarget.prototype) {
     Window.prototype = Object.create(EventTarget.prototype);
     Window.prototype.constructor = Window;

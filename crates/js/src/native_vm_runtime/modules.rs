@@ -101,27 +101,37 @@ pub(super) fn eval_module_graph(
         // live-binding `with` scope), so the wrappers only invoke it.
         let wrapped = if async_bodies {
             format!(
-                "let __megi_fn = async function() {{\n{}\n}};\n\
-                 __megi_fn().then(function(__v) {{ __megi_mods[{}] = __v; }}, \
+                "{}\nlet __megi_fn = __megiBindModuleScope(async function(__megi_exports) {{\n{}\n}}, __megi_scope);\n\
+                 let __megi_exports = {{}};\n\
+                 __megi_fn(__megi_exports).then(function(__v) {{ __megi_mods[{}] = __v; }}, \
                  function(__e) {{ __megi_mods[{}] = {{ __megi_error: String(__e) }}; }});",
+                module.scope_js,
                 module.body_js,
                 quote_js(&module.url),
                 quote_js(&module.url),
             )
         } else {
             format!(
-                "let __megi_fn = function() {{\n{}\n}};\n__megi_mods[{}] = __megi_fn();",
+                "{}\nlet __megi_fn = __megiBindModuleScope(function(__megi_exports) {{\n{}\n}}, __megi_scope);\n\
+                 let __megi_exports = {{}};\n\
+                 __megi_mods[{}] = __megi_exports;\n\
+                 try {{ __megi_fn(__megi_exports); }} catch (__megi_error) {{ \
+                 delete __megi_mods[{}]; throw __megi_error; }}",
+                module.scope_js,
                 module.body_js,
+                quote_js(&module.url),
                 quote_js(&module.url),
             )
         };
-        rt.eval(&wrapped).map_err(|e| match e {
-            crate::vm::token::VmError::BudgetExceeded(message) => {
-                JsError::Budget(message.to_string())
-            }
-            crate::vm::token::VmError::Syntax { message, .. } => JsError::Syntax(message),
-            other => JsError::Runtime(other.to_string()),
-        })?;
+        if let Err(e) = rt.eval(&wrapped) {
+            return Err(match e {
+                crate::vm::token::VmError::BudgetExceeded(message) => {
+                    JsError::Budget(message.to_string())
+                }
+                crate::vm::token::VmError::Syntax { message, .. } => JsError::Syntax(message),
+                other => JsError::Runtime(other.to_string()),
+            });
+        }
         if async_bodies {
             async_timer_tasks += drive_module_settlement(
                 rt,
@@ -243,19 +253,25 @@ fn visit_module(
                 )));
             }
         }
-        visit_module(
-            dep,
-            None,
-            depth + 1,
-            loaded_count,
-            states,
-            exports_by_url,
-            order,
-            import_map,
-            resolver,
-            loader,
-            allow_cycles,
-        )?;
+        // Bundlers emit self-imports for namespace self-registration
+        // (rspack/webpack core chunks do this). A self-edge adds no
+        // dependency work: the namespace object is registered before the
+        // body runs, so live getters observe this module's own bindings.
+        if dep != url {
+            visit_module(
+                dep,
+                None,
+                depth + 1,
+                loaded_count,
+                states,
+                exports_by_url,
+                order,
+                import_map,
+                resolver,
+                loader,
+                allow_cycles,
+            )?;
+        }
         // Link-time validation (ECMA-262 section 16.2.1.5): named and
         // default imports must exist in the dependency's export set.
         if let Some(dep_exports) = exports_by_url.get(dep) {

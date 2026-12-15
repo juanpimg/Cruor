@@ -80,3 +80,15 @@ fn string_from_code_point_encodes_code_points_and_rejects_invalid_values() {
         "A😀:2|RangeError,RangeError,RangeError,RangeError,RangeError"
     );
 }
+
+#[test]
+fn string_substr_takes_start_and_length() {
+    let mut vm = Vm::new();
+    let result = vm
+        .eval(
+            "'abcdef'.substr(1, 3) + '|' + 'abcdef'.substr(-2) + '|' \
+             + 'abcdef'.substr(2, 0) + '|' + 'abcdef'.substr(-10, 2);",
+        )
+        .expect("String.prototype.substr (ECMA-262 Annex B.2.3.1)");
+    assert_eq!(result.format(&vm.heap), "bcd|ef||ab");
+}

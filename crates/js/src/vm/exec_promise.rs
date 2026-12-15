@@ -17,7 +17,7 @@ use super::value::{ObjId, StrId, Value};
 pub(super) const PROMISE_REJECT: u16 = 0xFFF0;
 
 /// Dispatches ids 99 (`Promise.resolve`), 100 (`then`), 101 (executor
-/// factory), 111 (`Promise.all`) and 500 (`catch`).
+/// factory), 111 (`Promise.all`), 1218 (`Promise.race`) and 500 (`catch`).
 pub(super) fn promise_builtin(id: u16, this_val: Value, args: &[Value], vm: &mut Vm) -> Value {
     match id {
         99 => fulfilled(args.first().copied().unwrap_or(Value::Undefined), vm),
@@ -54,6 +54,7 @@ pub(super) fn promise_builtin(id: u16, this_val: Value, args: &[Value], vm: &mut
             let array = vm.heap.alloc_array(values);
             fulfilled(Value::Obj(array), vm)
         }
+        1218 => promise_race(args, vm),
         500 => promise_then(
             this_val,
             Value::Undefined,
@@ -68,6 +69,40 @@ pub(super) fn promise_builtin(id: u16, this_val: Value, args: &[Value], vm: &mut
         ),
         _ => Value::Undefined,
     }
+}
+
+/// `Promise.race(iterable)` (ECMA-262 §27.2.4.5): settle the result with the
+/// first input promise (or plain value) to settle, ignoring later outcomes.
+fn promise_race(args: &[Value], vm: &mut Vm) -> Value {
+    let result = vm.new_pending_promise();
+    let Some(Value::Obj(source)) = args.first().copied() else {
+        return Value::Obj(result);
+    };
+    let Some(elements) = vm.heap.array_like_elements(source).map(<[Value]>::to_vec) else {
+        return Value::Obj(result);
+    };
+    for value in elements {
+        if let Value::Obj(id) = value {
+            if let Some((inner, rejected)) = promise_state(&vm.heap, id) {
+                vm.settle_promise(result, inner, rejected);
+                break;
+            }
+            if is_pending_our_promise(&vm.heap, id) {
+                vm.promise_subscribers
+                    .entry(id)
+                    .or_default()
+                    .push(PromiseSubscriber::Then {
+                        on_fulfilled: Value::Undefined,
+                        on_rejected: Value::Undefined,
+                        child: result,
+                    });
+                continue;
+            }
+        }
+        vm.settle_promise(result, value, false);
+        break;
+    }
+    Value::Obj(result)
 }
 
 /// ECMA-262 §27.2.5.4/§27.2.5.7: `then` and `catch` both return a child

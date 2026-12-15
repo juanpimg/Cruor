@@ -49,6 +49,11 @@ impl DomRuntime {
             node_proto,
             &url_str,
         );
+        // WHATWG DOM §4.5: the global `document` object is the Node wrapper
+        // for the Document's root node, so tree identity, Node methods and
+        // MutationObserver targets all resolve to that same object.
+        let root = doc.lock().unwrap_or_else(PoisonError::into_inner).root();
+        super::dom_events::register_wrapper(root, doc_obj, node_proto, &mut vm.heap);
         vm.heap.set_proto(doc_obj, interfaces.document);
         for (name, id) in [
             ("createProcessingInstruction", 985_u16),

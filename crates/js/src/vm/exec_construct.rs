@@ -395,6 +395,8 @@ impl Vm {
                     ("getUTCSeconds", 578),
                     ("getUTCMilliseconds", 579),
                     ("toISOString", 580),
+                    ("toUTCString", 1221),
+                    ("getTimezoneOffset", 1222),
                     ("toLocaleString", 1105),
                     ("toLocaleDateString", 1106),
                     ("toLocaleTimeString", 1107),

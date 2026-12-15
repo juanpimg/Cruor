@@ -28,8 +28,12 @@
 
 mod asi;
 mod comma_break;
+mod import_meta;
+mod top_level;
 
 pub(crate) use comma_break::join_line_breaks_before_commas;
+pub(crate) use import_meta::rewrite_import_meta;
+pub(crate) use top_level::split_top_level_commas;
 
 /// Keywords after which a `/` starts a regular expression literal, not a division.
 const REGEX_KEYWORDS: &[&[u8]] = &[
@@ -77,6 +81,7 @@ enum Mode {
 struct Scan {
     code: Vec<bool>,
     ends: Vec<usize>,
+    top_level_commas: Vec<usize>,
     /// Comment spans as `(start, end, is_block)`; `end` is exclusive, and for a line
     /// comment it is the index of the terminating line feed.
     comments: Vec<(usize, usize, bool)>,
@@ -92,6 +97,7 @@ fn scan(source: &str) -> Scan {
     let src = source.as_bytes();
     let mut code = vec![false; src.len()];
     let mut ends = Vec::new();
+    let mut top_level_commas = Vec::new();
     let mut comments: Vec<(usize, usize, bool)> = Vec::new();
     let mut comment_start: Option<usize> = None;
     let mut mode = Mode::Code;
@@ -153,6 +159,9 @@ fn scan(source: &str) -> Scan {
                     continue;
                 }
                 code[pos] = true;
+                if top_level && byte == b',' {
+                    top_level_commas.push(pos);
+                }
                 if pos > 0 && top_level {
                     if byte == b';' {
                         ends.push(pos + 1);
@@ -301,6 +310,7 @@ fn scan(source: &str) -> Scan {
     Scan {
         code,
         ends,
+        top_level_commas,
         comments,
     }
 }
@@ -350,64 +360,6 @@ pub(crate) fn statements(source: &str) -> Vec<&str> {
         out.push(&source[start..]);
     }
     out
-}
-
-/// Replaces the `import.meta` meta-property (ECMA-262 §13.3.12) — including the whitespace
-/// the grammar allows around the dot — with the prelude binding that carries the host's
-/// import-meta object. Text inside strings, templates, regexes and comments is left alone.
-#[allow(dead_code)]
-pub(crate) fn rewrite_import_meta(source: &str) -> String {
-    let scan = scan(source);
-    let src = source.as_bytes();
-    let mut out = String::with_capacity(source.len());
-    let mut emitted = 0usize;
-    let mut pos = 0usize;
-    while pos < src.len() {
-        if !scan.is_code(pos) || !src[pos..].starts_with(b"import") {
-            pos += 1;
-            continue;
-        }
-        let previous = pos.checked_sub(1).filter(|index| scan.is_code(*index));
-        if previous.is_some_and(|index| is_ident_continue(src[index]) || src[index] == b'.') {
-            pos += 1;
-            continue;
-        }
-        let Some(meta_end) = import_meta_end(src, pos + "import".len()) else {
-            pos += 1;
-            continue;
-        };
-        out.push_str(&source[emitted..pos]);
-        out.push_str("__megi_import_meta");
-        emitted = meta_end;
-        pos = meta_end;
-        continue;
-    }
-    out.push_str(&source[emitted..]);
-    out
-}
-
-/// End offset of `import` + trivia + `.` + trivia + `meta` starting at `from`.
-#[allow(dead_code)]
-fn import_meta_end(src: &[u8], from: usize) -> Option<usize> {
-    let mut index = from;
-    while src.get(index).is_some_and(|byte| is_whitespace(*byte)) {
-        index += 1;
-    }
-    if src.get(index) != Some(&b'.') {
-        return None;
-    }
-    index += 1;
-    while src.get(index).is_some_and(|byte| is_whitespace(*byte)) {
-        index += 1;
-    }
-    if !src.get(index..)?.starts_with(b"meta") {
-        return None;
-    }
-    let end = index + "meta".len();
-    if src.get(end).is_some_and(|byte| is_ident_continue(*byte)) {
-        return None;
-    }
-    Some(end)
 }
 
 /// Replaces the contents of strings, template literals, regex literals and comments with

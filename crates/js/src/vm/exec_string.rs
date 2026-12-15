@@ -229,6 +229,23 @@ pub(super) fn string_builtin(id: u16, this_val: Value, args: &[Value], vm: &mut 
             let (lo, hi) = (start.min(end) as usize, start.max(end) as usize);
             Value::Str(heap.intern_units(&units[lo..hi]))
         }
+        // Annex B.2.3.1 String.prototype.substr: negative start counts from
+        // the end and the second argument is a maximum length.
+        1213 => {
+            let len = units.len() as i64;
+            let raw_start = args.first().map_or(0, |v| v.to_i32(heap)) as i64;
+            let start = if raw_start < 0 {
+                (len + raw_start).max(0)
+            } else {
+                raw_start.min(len)
+            } as usize;
+            let remaining = len - start as i64;
+            let count = args
+                .get(1)
+                .map_or(remaining, |v| i64::from(v.to_i32(heap)).min(remaining))
+                .max(0) as usize;
+            Value::Str(heap.intern_units(&units[start..start + count]))
+        }
         // String.prototype.startsWith / endsWith
         42 => {
             let needle = args.first().map_or_else(Vec::new, |v| arg_units(heap, v));

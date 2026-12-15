@@ -182,11 +182,12 @@ impl Heap {
     pub fn get_index(&mut self, id: ObjId, idx: Value) -> Value {
         if let Value::Int(i) = idx
             && i >= 0
-            && let Some(obj) = self.object(id)
         {
-            if let Some(elems) = &obj.array_elements {
-                return elems.get(i as usize).copied().unwrap_or(Value::Undefined);
-            } else if let Some((_, _, window)) = self.typed_window(id) {
+            if let Some(value) = self.array_like_index(id, i as usize) {
+                return value;
+            }
+            if let Some((_, _, window)) = self.typed_window(id) {
+                let obj = self.object(id).expect("typed array");
                 return match typed_get(window, obj.bytes_kind, i as usize) {
                     Some(TypedElem::Int(n)) => Value::Int(n),
                     Some(TypedElem::Float(f)) => Value::from_f64(f),

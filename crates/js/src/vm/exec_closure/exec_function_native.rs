@@ -12,8 +12,8 @@ use super::super::heap::JsFunction;
 use super::super::token::VmError;
 use super::super::value::{FuncId, StrId, Value};
 use super::exec_extra_native::{
-    GET_OWN_PROPERTY_DESCRIPTOR, GET_OWN_PROPERTY_NAMES, PROPERTY_IS_ENUMERABLE,
-    TYPED_ARRAY_BYTE_LENGTH,
+    GET_OWN_PROPERTY_DESCRIPTOR, GET_OWN_PROPERTY_NAMES, GET_OWN_PROPERTY_SYMBOLS,
+    PROPERTY_IS_ENUMERABLE, TYPED_ARRAY_BYTE_LENGTH,
 };
 
 /// Upper bound for call/apply/bind indirection (`f.call.call(...)` chains).
@@ -72,6 +72,7 @@ impl Vm {
             (14, "EPSILON") => Value::from_f64(f64::EPSILON),
             (101, "resolve") => Value::NativeFunc(99),
             (101, "all") => Value::NativeFunc(111),
+            (101, "race") => Value::NativeFunc(1218),
             (101, "prototype") => Value::Obj(self.promise_prototype()),
             (_, "toString") => Value::NativeFunc(523),
             (id, "name") => {
@@ -210,6 +211,7 @@ impl Vm {
                     }
                     id @ (GET_OWN_PROPERTY_DESCRIPTOR
                     | GET_OWN_PROPERTY_NAMES
+                    | GET_OWN_PROPERTY_SYMBOLS
                     | TYPED_ARRAY_BYTE_LENGTH) => {
                         let begin = self.regs.len();
                         self.regs.extend_from_slice(&args);

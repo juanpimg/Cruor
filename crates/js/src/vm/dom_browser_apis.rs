@@ -65,6 +65,8 @@ pub(super) fn install_browser_apis(heap: &mut Heap, global_obj: ObjId, doc_obj: 
     let pk = heap.intern("permissions");
     heap.set_prop(nav, pk, Value::Obj(perms));
     let swk = heap.intern("serviceWorker");
+    let sw_get_key = heap.intern("getRegistrations");
+    heap.set_prop(sw, sw_get_key, Value::NativeFunc(1223));
     heap.set_prop(nav, swk, Value::Obj(sw));
     let xr = heap.alloc_object(None);
     for (name, id) in [("isSessionSupported", 1141_u16), ("requestSession", 1142)] {
@@ -106,6 +108,7 @@ pub(super) fn install_browser_apis(heap: &mut Heap, global_obj: ObjId, doc_obj: 
 
     install_accessor(heap, doc_obj, "activeElement", Some(442), None);
     install_accessor(heap, doc_obj, "currentScript", Some(443), None);
+    super::dom_crypto::install_crypto(heap, global_obj);
 }
 
 /// Dispatches native ids `433..=445`.
@@ -386,6 +389,13 @@ fn font_count(state: &Arc<Mutex<NativeHostState>>) -> Value {
         0
     };
     Value::Int(count)
+}
+
+/// `navigator.serviceWorker.getRegistrations()`: the native runtime has no
+/// service-worker registry, so the promise fulfills with an empty list.
+pub(super) fn service_worker_registrations(vm: &mut super::exec::Vm) -> Value {
+    let items = vm.heap.alloc_array(Vec::new());
+    super::exec_promise::fulfilled(Value::Obj(items), vm)
 }
 
 #[cfg(all(test, feature = "native-vm"))]

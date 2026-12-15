@@ -24,6 +24,46 @@ impl<'a> Parser<'a> {
         Ok(is_async)
     }
 
+    /// Parses an `async` arrow function (ECMA-262 §15.8.1): `async x => ...`
+    /// or `async (x, y) => ...`, with no line terminator after `async` or
+    /// before `=>`. Returns `None` without consuming tokens when the
+    /// lookahead is not an arrow, leaving `async` as an ordinary identifier.
+    pub(super) fn parse_async_arrow(&mut self) -> Result<Option<FunctionAst>, VmError> {
+        if self.cur.kind != TokenKind::Ident || self.slice(self.cur.span) != "async" {
+            return Ok(None);
+        }
+        let saved = self.clone();
+        self.advance()?;
+        if self.cur.line_before {
+            *self = saved;
+            return Ok(None);
+        }
+        let parsed = if self.cur.kind == TokenKind::LParen {
+            match self.parse_param_list() {
+                Ok(params) => params,
+                Err(_) => {
+                    *self = saved;
+                    return Ok(None);
+                }
+            }
+        } else if self.cur.kind == TokenKind::Ident {
+            let tok = self.advance()?;
+            ParsedParams {
+                params: vec![self.slice(tok.span).to_owned()],
+                prologue: Vec::new(),
+            }
+        } else {
+            *self = saved;
+            return Ok(None);
+        };
+        if self.cur.kind != TokenKind::Arrow || self.cur.line_before {
+            *self = saved;
+            return Ok(None);
+        }
+        self.advance()?;
+        Ok(Some(self.parse_arrow_body(parsed, true)?))
+    }
+
     /// Parses `async function ...`; the caller has confirmed the lookahead.
     pub(super) fn parse_async_function(
         &mut self,

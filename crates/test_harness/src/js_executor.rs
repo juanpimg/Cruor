@@ -49,9 +49,11 @@ const PRELUDE: &str = r#"
       });
     } catch (e) { globalThis.__megi_document_element_error = String(e); }
   }
-  try {
-    document.appendChild = function (node) { return document_node.appendChild(node); };
-  } catch (e) { globalThis.__megi_append_child_error = String(e); }
+  if (typeof document.appendChild !== "function") {
+    try {
+      document.appendChild = function (node) { return document_node.appendChild(node); };
+    } catch (e) { globalThis.__megi_append_child_error = String(e); }
+  }
 })();
 "#;
 

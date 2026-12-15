@@ -673,6 +673,23 @@ fn optional_index_is_not_evaluated_when_base_is_nullish() {
 }
 
 #[test]
+fn repeated_optional_chain_calls_keep_their_arguments() {
+    // ECMA-262 §13.3.9: each optional call in a comma expression must
+    // receive its own argument list; the chain-abort guard is internal
+    // state and must not alias an argument register.
+    let mut runtime = megi_js::JsRuntime::new().expect("runtime");
+    let script = "var log = []; \
+        var obj = { target: { on: function (type, fn) { log.push(type + ':' + typeof fn); } } }; \
+        var src = { START: 'start', END: 'end' }; \
+        obj.target?.on(src.START, function () {}), obj.target?.on(src.END, function () {}); \
+        log.join(',');";
+    assert_eq!(
+        runtime.eval(script, "t").expect("optional calls script"),
+        "start:function,end:function"
+    );
+}
+
+#[test]
 fn compound_assignment_evaluates_target_reference_once() {
     // ECMA-262 §13.15.2/§13.15.3: the LHS reference (base + key) is
     // evaluated once, before the RHS, for both plain and compound

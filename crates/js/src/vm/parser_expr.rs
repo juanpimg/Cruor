@@ -307,7 +307,7 @@ impl<'a> Parser<'a> {
                 if name.is_empty()
                     || !name
                         .chars()
-                        .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '$')
+                        .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '$' || c == '#')
                 {
                     return Err(VmError::Syntax {
                         message: "expected property name".to_owned(),
@@ -434,6 +434,9 @@ impl<'a> Parser<'a> {
                 Ok(Expr::Yield(value))
             }
             TokenKind::Ident => {
+                if let Some(function) = self.parse_async_arrow()? {
+                    return Ok(Expr::Func(function));
+                }
                 if self.at_async_function()? {
                     return Ok(Expr::Func(self.parse_async_function(true)?));
                 }
@@ -459,6 +462,7 @@ impl<'a> Parser<'a> {
                             params: vec![name],
                             prologue: Vec::new(),
                         },
+                        false,
                     )?));
                 }
                 if name == "undefined" {

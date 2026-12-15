@@ -4,7 +4,7 @@ use std::collections::{HashMap, HashSet};
 
 use super::ast::{Expr, FunctionAst, FunctionBody, Program, Stmt, UnaryOp};
 use super::bytecode::{Chunk, Op};
-use super::compiler_async::{collect_local_names, param_binding_name};
+use super::compiler_async::{collect_local_names, collect_var_names, param_binding_name};
 use super::compiler_es6::stmts_have_nested_func;
 use super::heap::{FuncBody, Heap, JsFunction};
 use super::token::VmError;
@@ -41,10 +41,12 @@ pub fn compile_function(
         });
         compiler.arguments_rebound = param_named || declared.contains("arguments");
     }
-    let mut defaults: Vec<(u16, f64)> = Vec::new();
+    let mut defaults: Vec<(u16, String)> = Vec::new();
     let mut rest_params: Vec<(u16, StrId)> = Vec::new();
+    let mut param_names = HashSet::new();
     for (idx, &param) in params.iter().enumerate() {
         let name = compiler.heap.get_str(param);
+        param_names.insert(param_binding_name(&name).to_owned());
         if let Some(rest_name) = name.strip_prefix("\u{0}rest:") {
             let name_id = compiler.heap.intern(rest_name);
             compiler.locals.insert(name_id, idx as u16);
@@ -52,16 +54,14 @@ pub fn compile_function(
         } else if let Some((plain, default)) = name.split_once('\u{0}') {
             let plain_id = compiler.heap.intern(plain);
             compiler.locals.insert(plain_id, idx as u16);
-            if let Ok(value) = default.trim_start_matches('=').parse::<f64>() {
-                defaults.push((idx as u16, value));
-            }
+            defaults.push((idx as u16, default.trim_start_matches('=').to_owned()));
         } else {
             compiler.locals.insert(param, idx as u16);
         }
     }
     compiler.next_temp = params.len() as u16 + 1;
     compiler.max_regs = compiler.next_temp;
-    for (register, value) in defaults {
+    for (register, default) in defaults {
         let undef = compiler.alloc_temp();
         let cond = compiler.alloc_temp();
         compiler.chunk.emit(Op::LoadUndef(undef));
@@ -71,10 +71,8 @@ pub fn compile_function(
             rhs: undef,
         });
         let skip = compiler.chunk.emit(Op::JumpIfFalse { cond, target: 0 });
-        let idx = compiler
-            .chunk
-            .add_const(super::value::Value::from_f64(value));
-        compiler.chunk.emit(Op::LoadConst { dst: register, idx });
+        let expr = super::parser::parse_expression_source(&default)?;
+        compiler.compile_expr_into(&expr, register)?;
         let end = compiler.chunk.code.len() as u32;
         compiler.chunk.patch_jump(skip, end);
     }
@@ -119,6 +117,32 @@ pub fn compile_function(
                 name,
                 src: register,
             });
+        }
+    }
+    if uses_env {
+        // ECMA-262 §10.2.11: body `var` bindings are instantiated before
+        // statement execution, so functions (and module wrappers) can read
+        // them before their declaration is reached.
+        let mut var_names = Vec::new();
+        collect_var_names(stmts, &mut var_names);
+        let mut seen = HashSet::new();
+        let mut hoisted = Vec::new();
+        for name in var_names {
+            if name == "arguments" || param_names.contains(&name) || !seen.insert(name.clone()) {
+                continue;
+            }
+            hoisted.push(name);
+        }
+        if !hoisted.is_empty() {
+            let undef = compiler.alloc_temp();
+            compiler.chunk.emit(Op::LoadUndef(undef));
+            for name in hoisted {
+                let sid = compiler.heap.intern(&name);
+                compiler.chunk.emit(Op::DefLex {
+                    name: sid,
+                    src: undef,
+                });
+            }
         }
     }
     compiler.next_temp = compiler.next_temp.max(compiler.local_count);

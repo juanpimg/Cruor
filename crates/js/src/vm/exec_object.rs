@@ -22,7 +22,7 @@ pub(super) fn object_builtin(id: u16, _this_val: Value, args: &[Value], heap: &m
             };
             return Value::Bool(same);
         }
-        116 => {
+        1210 => {
             let obj = heap.alloc_object(None);
             let pairs: Vec<(String, Value)> = if let Some(Value::Obj(entries)) =
                 args.first().copied()
@@ -100,6 +100,27 @@ pub(super) fn object_builtin(id: u16, _this_val: Value, args: &[Value], heap: &m
                 Some(Value::Obj(id)) => heap.is_frozen(id),
                 _ => true,
             });
+        }
+        1209 => {
+            // Object.prototype.isPrototypeOf (ECMA-262 §20.1.3.4).
+            let Value::Obj(prototype) = _this_val else {
+                return Value::Bool(false);
+            };
+            let Some(Value::Obj(mut current)) = args.first().copied() else {
+                return Value::Bool(false);
+            };
+            loop {
+                if current == prototype {
+                    return Value::Bool(true);
+                }
+                let Some(next) = heap.object(current).and_then(|object| object.proto) else {
+                    return Value::Bool(false);
+                };
+                if next == current {
+                    return Value::Bool(false);
+                }
+                current = next;
+            }
         }
         _ => {}
     }

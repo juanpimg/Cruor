@@ -190,6 +190,9 @@ pub enum AssignOp {
     ShrAssign,
     UshrAssign,
     PowAssign,
+    AndAssign,
+    OrAssign,
+    NullishAssign,
 }
 
 /// Assignable l-value targets.

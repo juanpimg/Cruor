@@ -55,3 +55,14 @@ fn for_in_const_shadow_restores_rest_parameter_with_callback() {
         .expect("rest parameter must survive shadowing loops with a nested callback");
     assert_eq!(result, Value::Int(2));
 }
+
+#[test]
+fn default_parameters_accept_strings_globals_and_earlier_parameters() {
+    let mut vm = Vm::new();
+    let result = vm
+        .eval(
+            "var registry = 'custom'; function f(a = 'copy', b = registry, c = a + '!') { return [a, b, c].join(':'); } f();",
+        )
+        .expect("non-numeric default parameter expressions");
+    assert_eq!(result.format(&vm.heap), "copy:custom:copy!");
+}

@@ -214,6 +214,8 @@ impl Vm {
                     Value::NativeFunc(40)
                 } else if self.heap.str_eq_ascii(key, "substring") {
                     Value::NativeFunc(41)
+                } else if self.heap.str_eq_ascii(key, "substr") {
+                    Value::NativeFunc(1213)
                 } else if self.heap.str_eq_ascii(key, "startsWith") {
                     Value::NativeFunc(42)
                 } else if self.heap.str_eq_ascii(key, "endsWith") {
