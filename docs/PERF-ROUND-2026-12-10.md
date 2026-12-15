@@ -2618,6 +2618,25 @@ corpus, IANA `layout` −2,23 ms mediana. Corpus **0/100** píxeles distintos,
 IANA/tokio idénticos. Tests: `megi-layout --lib` **29/29**,
 `megi-render --lib` **197/197**; `check_arch.py` OK.
 
+### Fidelidad frente a otros navegadores (medido, sin cambio de código)
+
+Capturas a 1024×768 de Megi, Chrome 159 y Firefox 153 ESR sobre iana/tokio/
+example (sin red útil: los subrecursos externos fallan en ambos motores), y
+tiempos in-page de Chrome vía CDP (excluyen el arranque del proceso):
+
+| Página | Megi vs Chrome | Megi vs Firefox | Chrome loadEnd | Chrome first-paint | Megi interno |
+|---|---:|---:|---:|---:|---:|
+| iana | 14,49% difieren | 15,15% | 4 730 ms | 936 ms | ~575 ms |
+| tokio | 16,92% | 17,57% | 625 ms | — | ~62 ms |
+| example | 1,33% | 1,35% | 237 ms | — | ~36 ms |
+
+Experimentos que acotan la causa: `--system-fonts` en Megi no cambia iana/
+tokio (0,00% vs bundled) y mejora example (1,33% → 1,05% vs Chrome); Chrome
+con `--disable-javascript` es idéntico pixel a pixel a Chrome con JS en las
+tres páginas. El perfil por bandas y la búsqueda de desplazamiento (±4 px)
+descartan un offset sistemático: el resto es rasterización/shaping de texto
+y regiones temáticas, la brecha de fidelidad real a cerrar.
+
 ### Experimentos estructurales descartados (medidos y revertidos)
 
 - **Slot table de máscaras de ancestros en CSS**: regresión consistente de
@@ -2631,6 +2650,10 @@ IANA/tokio idénticos. Tests: `megi-layout --lib` **29/29**,
   además rompía píxeles (386 px) por no replicar el pivote `BoxStart` de
   `trim_trailing_collapsible_spaces`; corregido el pivote los píxeles quedaron
   idénticos pero la regresión de tiempo se mantuvo. Revertido.
+- **Caché de extents por allocation en `tokenize_text`**: sin ganancia
+  demostrable (layout pareado +1,29/+2,14 ms mediana en dos muestras
+  dedicadas/de corpus; píxeles idénticos): el probe al `HashMap` por nodo
+  iguala al lock+compare del measurer que ahorraba. Revertido.
 - **Reservas de buffers del tokenizer** (`PendingTag` con capacidades
   iniciales para nombre/atributos y eliminación de stores muertos de
   `current_cp` en los runs de datos): regresión consistente de
