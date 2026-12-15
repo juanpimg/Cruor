@@ -48,6 +48,12 @@ type ContextResults = Box<[ContextMatch]>;
 /// cross-parent reuse checkable.
 struct SharingEntry {
     node: NodeId,
+    /// Computed style payload of `node` (shared handle; cloning is a refcount bump).
+    /// Stored on the entry so a reuse hit does not have to look the source style up
+    /// in the per-pass `styles` map again before installing it for the new node.
+    style: crate::properties::ComputedStyle,
+    /// Declaration-set cache key of `style`, reused as the new node's key.
+    style_key: u128,
     /// 128-bit hash of the subject inputs compared for sharing: namespace, local
     /// name, every attribute and the interaction-state mask.
     subject: u128,
@@ -78,6 +84,14 @@ struct SharingEntry {
     /// A shadow-tree rule was part of the candidate list; cross-parent matching
     /// would evaluate it outside its origin, so such elements stay same-parent.
     shadowed: bool,
+}
+
+/// A proven style-sharing hit: the source node plus the style payload and
+/// declaration key to install for the node being resolved.
+pub(crate) struct SharedRecord {
+    pub(crate) node: NodeId,
+    pub(crate) style: crate::properties::ComputedStyle,
+    pub(crate) style_key: u128,
 }
 
 /// Move-to-front cache of elements whose computed record can be reused,
@@ -136,7 +150,7 @@ impl SharingCache {
         context_cache: &mut HashMap<NodeId, u128, FastBuildHasher>,
         ancestor_position_cache: &mut HashMap<NodeId, u128, FastBuildHasher>,
         position_cache: &mut HashMap<NodeId, Option<u128>, FastBuildHasher>,
-    ) -> Option<NodeId> {
+    ) -> Option<SharedRecord> {
         let state = state_mask(doc, node);
         let subject = subject_key(doc, node, state);
         self.last_subject = Some((node, subject, state));
@@ -182,73 +196,104 @@ impl SharingCache {
             found_slot
         };
         let slot = found_slot?;
-        let mut entry = self.slots[slot].take()?;
+        let hit = self.slots.get(slot)?.as_ref()?.node;
         #[cfg(test)]
         SHARING_HITS.with(|hits| hits.set(hits.get() + 1));
-        let hit = entry.node;
         // The shared node replaces the source entry: it is provably equivalent
         // and, being the latest sibling, is the cheapest candidate for the next
         // element in the same parent. Its context results follow from the proven
         // equivalence: overlapping selectors keep the source result and selectors
         // that only appear in the node's list were proven non-matching above.
-        let build_started = crate::cascade::profile::enabled().then(std::time::Instant::now);
         let has_context = candidates
             .iter()
             .any(|candidate| candidate.context_dependent);
-        let source_context = entry.context.take();
-        let (stored_candidates, context, shadowed) = if !has_context {
-            // No context selectors: revalidation is skipped by `can_share`, so the
-            // candidate list is never needed for this entry.
-            (Box::default(), None, is_shadowed(candidates))
-        } else if entry.candidates.as_ref() == candidates {
-            // Identical candidate lists: the proven results and stored list move
-            // verbatim (still lazy when the source never built them).
-            (entry.candidates, source_context, entry.shadowed)
-        } else {
-            let Some((built, shadowed)) =
-                build_context(doc, collection, node, candidates, source_context.as_deref())
-            else {
-                // Keep the cache consistent with the old early return: the
-                // source entry is not reinserted when context construction hits
-                // the match budget.
-                self.recency.retain(|&candidate| candidate != slot);
-                let key = (subject, state);
-                let mut empty = false;
-                if let Some(bucket) = self.buckets.get_mut(&key) {
-                    bucket.retain(|&candidate| candidate != slot);
-                    empty = bucket.is_empty();
-                }
-                if empty {
-                    self.buckets.remove(&key);
-                }
-                self.free_slots.push(slot);
-                return Some(hit);
-            };
-            (
-                candidates.to_vec().into_boxed_slice(),
-                Some(built),
-                shadowed,
-            )
+        let (style, style_key) = {
+            let entry = self.slots.get(slot)?.as_ref()?;
+            (entry.style.clone(), entry.style_key)
         };
-        self.slots[slot] = Some(SharingEntry {
-            node,
-            subject,
-            state,
-            context_key: lookup.context,
-            parent_key,
-            candidates: stored_candidates,
-            has_context,
-            context,
-            shadowed,
-        });
-        self.touch_slot(slot);
-        if let Some(started) = build_started {
-            crate::cascade::profile::add(
-                &crate::cascade::profile::SHARE_BUILD_NS,
-                started.elapsed(),
-            );
+        let context_key = lookup.context;
+        if !has_context {
+            // No context selectors: revalidation is skipped by `can_share`, so the
+            // candidate list is never needed for this entry. Mutate the slot in place
+            // instead of moving the whole entry out and back in.
+            let entry = self.slots.get_mut(slot)?.as_mut()?;
+            entry.node = node;
+            entry.subject = subject;
+            entry.state = state;
+            entry.context_key = context_key;
+            entry.parent_key = parent_key;
+            entry.candidates = Box::default();
+            entry.has_context = false;
+            entry.context = None;
+            entry.shadowed = is_shadowed(candidates);
+        } else {
+            let same_candidates = self
+                .slots
+                .get(slot)
+                .and_then(|slot| slot.as_ref())
+                .is_some_and(|entry| entry.candidates.as_ref() == candidates);
+            if same_candidates {
+                let entry = self.slots.get_mut(slot)?.as_mut()?;
+                entry.node = node;
+                entry.subject = subject;
+                entry.state = state;
+                entry.context_key = context_key;
+                entry.parent_key = parent_key;
+            } else {
+                let build_started =
+                    crate::cascade::profile::enabled().then(std::time::Instant::now);
+                let mut entry = self.slots[slot].take()?;
+                let source_context = entry.context.take();
+                let Some((built, shadowed)) =
+                    build_context(doc, collection, node, candidates, source_context.as_deref())
+                else {
+                    // Keep the cache consistent with the old early return: the
+                    // source entry is not reinserted when context construction hits
+                    // the match budget.
+                    self.recency.retain(|&candidate| candidate != slot);
+                    let key = (subject, state);
+                    let mut empty = false;
+                    if let Some(bucket) = self.buckets.get_mut(&key) {
+                        bucket.retain(|&candidate| candidate != slot);
+                        empty = bucket.is_empty();
+                    }
+                    if empty {
+                        self.buckets.remove(&key);
+                    }
+                    self.free_slots.push(slot);
+                    return Some(SharedRecord {
+                        node: hit,
+                        style,
+                        style_key,
+                    });
+                };
+                if let Some(started) = build_started {
+                    crate::cascade::profile::add(
+                        &crate::cascade::profile::SHARE_BUILD_NS,
+                        started.elapsed(),
+                    );
+                }
+                self.slots[slot] = Some(SharingEntry {
+                    node,
+                    style: entry.style,
+                    style_key: entry.style_key,
+                    subject,
+                    state,
+                    context_key,
+                    parent_key,
+                    candidates: candidates.to_vec().into_boxed_slice(),
+                    has_context: true,
+                    context: Some(built),
+                    shadowed,
+                });
+            }
         }
-        Some(hit)
+        self.touch_slot(slot);
+        Some(SharedRecord {
+            node: hit,
+            style,
+            style_key,
+        })
     }
 
     /// Records a cold-resolved `node` as a candidate for later elements.
@@ -258,6 +303,8 @@ impl SharingCache {
         node: NodeId,
         parent_key: Option<u128>,
         candidates: &[Candidate],
+        style: crate::properties::ComputedStyle,
+        style_key: u128,
     ) {
         if !is_shareable(doc, node) {
             return;
@@ -302,6 +349,8 @@ impl SharingCache {
         };
         self.slots[slot] = Some(SharingEntry {
             node,
+            style,
+            style_key,
             subject,
             state,
             context_key: None,
@@ -406,7 +455,14 @@ mod tests {
 
         let mut cache = SharingCache::new();
         for &id in &ids {
-            cache.record(&doc, id, None, &[]);
+            cache.record(
+                &doc,
+                id,
+                None,
+                &[],
+                crate::properties::ComputedStyle::initial(),
+                0,
+            );
         }
 
         assert_eq!(cache.recency.len(), MAX_SHARING_CANDIDATES);

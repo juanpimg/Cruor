@@ -2252,6 +2252,40 @@ pasada 2 (+0,36 mediana en la pasada 1 con ruido de carga); IANA y tokio
 mantienen píxeles idénticos. Tests: `megi-display --lib`, `megi-paint --lib` y
 `megi-render --lib` **197/197**; `check_arch.py` OK.
 
+### Ronda 73: CSS — revalidación de sharing sin trabajo redundante
+
+El perfilado por subetapas del cascade mostró que, de los ~28k elementos de
+IANA, 26 175 reutilizan estilo y que `SharingCache::lookup` gastaba tiempo en
+tres frentes evitables:
+
+- La revalidación (`revalidate`, `revalidate_cross_parent`) y la construcción
+  perezosa de contexto (`build_context`) volvían a buscar regla/selector y a
+  recorrer el árbol de selector con `depends_on_context()` para cada candidato,
+  aunque el índice ya guarda `Candidate.context_dependent`; ahora se filtra por
+  ese bit antes de resolver la regla y, en el bucle de contexto, se comprueba
+  la equivalencia antes de buscar el selector.
+- Cada acierto de sharing volvía a buscar el estilo fuente y su clave en
+  `scratch.styles` y `scratch.style_keys`; `SharingEntry` conserva ahora el
+  handle `ComputedStyle` y la clave, y el acierto los devuelve directamente.
+- El camino caliente sin selectores de contexto muta la entrada en su sitio en
+  vez de sacarla/moverla/reinsertarla en la tabla de slots.
+
+Dos pasadas A/B pareadas intercaladas contra `render-r72paint` comparando
+píxeles decodificados:
+
+| Medición | Antes | Ahora | Delta pareado |
+|---|---:|---:|---:|
+| Corpus 100: píxeles distintos | — | **0/100** (2 pasadas) | — |
+| Corpus total mediano | 109,6 / 93,2 ms | 107,1 / 95,4 ms | +2,65 / −0,67 ms (medio −3,42 / −1,31, ruido) |
+| Corpus `styles` | 13,0 / 11,3 ms | 11,4 / 10,5 ms | −0,02 / −0,09 ms |
+| IANA `styles` | 101,8 / 103,5 ms | **97,7 / 98,7 ms** | **−4,05 / −4,73 ms** |
+| IANA total | 587,4 / 581,1 ms | 580,7 / 585,2 ms | −3,87 mediana / −5,90 medio; +0,94 mediana / −2,42 medio (carga) |
+| tokio total | 63,9 / 64,6 ms | 63,8 / 63,3 ms | +0,09 / −0,50 ms (medio −0,08 / −5,32) |
+
+IANA y tokio mantienen píxeles idénticos en ambas pasadas. Tests:
+`megi-css --lib` **258/258**, `megi-render --lib` **197/197**;
+`check_arch.py` OK.
+
 ## Límites
 
 - Las cifras live dependen de red/CDN; las de snapshots son deterministas.

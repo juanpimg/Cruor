@@ -23,20 +23,19 @@ pub(super) fn build_context(
     source: Option<&[ContextMatch]>,
 ) -> Option<(ContextResults, bool)> {
     let mut context = Vec::new();
-    let mut shadowed = false;
+    let shadowed = candidates.iter().any(|entry| entry.shadowed);
     for entry in candidates {
+        // `context_dependent` is precomputed in the index; avoid refetching the
+        // rule/selector and walking the selector tree for ordinary selectors.
+        if !entry.context_dependent {
+            continue;
+        }
         let Some(rule) = collection.rules.get(entry.rule as usize) else {
             continue;
         };
-        if rule.shadow.is_some() {
-            shadowed = true;
-        }
         let Some(selector) = rule.selectors.selectors.get(entry.selector as usize) else {
             continue;
         };
-        if !selector.depends_on_context() {
-            continue;
-        }
         let matched = if let Some(source) = source {
             source
                 .iter()
@@ -98,15 +97,15 @@ pub(super) fn revalidate(
     }
     let parent = doc.node(node).parent.unwrap_or(node);
     for candidate in candidates {
+        if !candidate.context_dependent {
+            continue;
+        }
         let Some(rule) = collection.rules.get(candidate.rule as usize) else {
             continue;
         };
         let Some(selector) = rule.selectors.selectors.get(candidate.selector as usize) else {
             continue;
         };
-        if !selector.depends_on_context() {
-            continue;
-        }
         // Equal siblings with the same parent see the same ancestor/sibling context
         // for selectors without sibling combinators or positional subject pseudos;
         // evaluate once per (selector, parent) instead of twice per sibling pair.
@@ -242,6 +241,9 @@ fn revalidate_cross_parent(
         count_context_diff(doc, node, entry.node);
     }
     for candidate in candidates {
+        if !candidate.context_dependent {
+            continue;
+        }
         let pair = (candidate.rule, candidate.selector);
         // Pairs present in both lists are compared by the loop below.
         if entry_context_results
@@ -253,9 +255,6 @@ fn revalidate_cross_parent(
         let Some(selector) = selector_at(collection, pair) else {
             continue;
         };
-        if !selector.depends_on_context() {
-            continue;
-        }
         if skip_for_equivalence(
             candidate.risk,
             same_ancestors,
@@ -288,15 +287,15 @@ fn revalidate_cross_parent(
             .iter()
             .any(|candidate| candidate.rule == rule && candidate.selector == selector_index);
         let node_matched = if in_node_list {
-            let Some(selector) = selector_at(collection, pair) else {
-                continue;
-            };
             if skip_for_equivalence(risk, same_ancestors, same_position, same_ancestor_positions) {
                 if trace {
                     crate::cascade::profile::bump(&crate::cascade::profile::SHARE_SKIP, 1);
                 }
                 continue;
             }
+            let Some(selector) = selector_at(collection, pair) else {
+                continue;
+            };
             if trace {
                 if same_ancestors {
                     crate::cascade::profile::bump(&crate::cascade::profile::SHARE_EVAL_UNSAFE, 1);

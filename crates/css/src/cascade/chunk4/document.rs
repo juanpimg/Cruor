@@ -145,29 +145,19 @@ pub(crate) fn resolve_single_element(
     if let Some(started) = sharing_started {
         crate::cascade::profile::add(&crate::cascade::profile::SHARING_NS, started.elapsed());
     }
-    if let Some(shared) = shared
-        && let Some(shared_style) = scratch.styles.get(&shared).cloned()
-    {
+    if let Some(shared) = shared {
         if trace {
             crate::cascade::profile::count_shared();
-            if doc.node(node_id).parent != doc.node(shared).parent {
+            if doc.node(node_id).parent != doc.node(shared.node).parent {
                 crate::cascade::profile::count_cross_shared();
             }
         }
         // The record already embeds inheritance from the (identical) parent;
-        // its key identifies the same declaration set for descendants.
-        let shared_key = scratch
-            .style_keys
-            .get(&shared)
-            .copied()
-            .or_else(|| shared_keys.and_then(|keys| keys.get(&shared).copied()));
-        scratch.styles.insert(node_id, shared_style);
-        match shared_key {
-            Some(key) => {
-                scratch.style_keys.insert(node_id, key);
-            }
-            None => insert_node_derived_key(&mut scratch.style_keys, node_id),
-        }
+        // its key identifies the same declaration set for descendants. Both the
+        // style handle and key travel with the sharing hit, avoiding two map
+        // lookups on the hot reuse path.
+        scratch.styles.insert(node_id, shared.style);
+        scratch.style_keys.insert(node_id, shared.style_key);
     } else {
         let inline_decls: Option<std::sync::Arc<[Declaration]>> =
             el.get_attribute("style").map(|v| {
@@ -233,9 +223,13 @@ pub(crate) fn resolve_single_element(
             } else {
                 0
             };
+            let mut style_key = cache_key;
+            let recorded_style;
             if cacheable && let Some(cached) = scratch.style_cache.get(&cache_key) {
-                scratch.styles.insert(node_id, cached.clone());
+                let style = cached.clone();
+                scratch.styles.insert(node_id, style.clone());
                 scratch.style_keys.insert(node_id, cache_key);
+                recorded_style = style;
             } else {
                 let parent_style = parent_id.and_then(|p| {
                     scratch
@@ -276,17 +270,23 @@ pub(crate) fn resolve_single_element(
                     // layout's style interning hit its pointer-identity shortcut.
                     scratch.style_cache.insert(cache_key, computed.clone());
                 }
+                recorded_style = computed.clone();
                 scratch.styles.insert(node_id, computed);
                 if cacheable {
                     scratch.style_keys.insert(node_id, cache_key);
                 } else if use_style_cache {
-                    insert_node_derived_key(&mut scratch.style_keys, node_id);
+                    style_key = insert_node_derived_key(&mut scratch.style_keys, node_id);
                 }
             }
             if use_style_cache {
-                scratch
-                    .sharing
-                    .record(doc, node_id, parent_key_option, &scratch.candidates);
+                scratch.sharing.record(
+                    doc,
+                    node_id,
+                    parent_key_option,
+                    &scratch.candidates,
+                    recorded_style,
+                    style_key,
+                );
             }
         }
     }
@@ -404,11 +404,16 @@ pub(crate) fn resolve_document_styles_from_collection_inner_with_cache(
 /// Inserts a unique per-node key for elements whose declaration set is not
 /// cacheable (inline style, presentational hints or modal backdrop), keeping
 /// descendants from aliasing another element's cached inheritance context.
-fn insert_node_derived_key(keys: &mut HashMap<NodeId, u128, FastBuildHasher>, node_id: NodeId) {
+fn insert_node_derived_key(
+    keys: &mut HashMap<NodeId, u128, FastBuildHasher>,
+    node_id: NodeId,
+) -> u128 {
     let mut hash = 0xcbf2_9ce4_8422_2325u64;
     for &byte in node_id.get().to_le_bytes().iter() {
         hash ^= u64::from(byte);
         hash = hash.wrapping_mul(0x100_0000_01b3);
     }
-    keys.insert(node_id, u128::from(hash) << 64 | u128::from(hash ^ 0xa5a5));
+    let key = u128::from(hash) << 64 | u128::from(hash ^ 0xa5a5);
+    keys.insert(node_id, key);
+    key
 }
