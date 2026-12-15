@@ -366,6 +366,98 @@ impl FontDatabase {
     ) -> Result<Font, FontError> {
         self.font(families, weight, style, Stretch::Normal)
     }
+
+    fn cached_face_cmap(&self, data: Arc<Vec<u8>>, index: u32) -> Option<(usize, usize)> {
+        let key = (Arc::as_ptr(&data) as usize, index);
+        {
+            let cache = self
+                .face_coverage
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if let Some((held, range)) = cache.get(&key)
+                && Arc::ptr_eq(held, &data)
+            {
+                return *range;
+            }
+        }
+        let range = cmap_range(&data, index);
+        let mut cache = self
+            .face_coverage
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        cache.insert(key, (data, range));
+        range
+    }
+
+    fn face_cmap_glyph(&self, data: Arc<Vec<u8>>, index: u32, ch: char) -> Option<u16> {
+        let range = self.cached_face_cmap(Arc::clone(&data), index);
+        raw_cmap_glyph(&data, range, ch)
+    }
+
+    /// Cheap raw-cmap glyph lookup on a chain font, avoiding a full
+    /// `ttf_parser::Face::parse` when the face has no glyph for `ch`.
+    pub(super) fn font_cmap_glyph(&self, font: &Font, ch: char) -> Option<u16> {
+        self.face_cmap_glyph(Arc::clone(&font.data), font.index, ch)
+    }
+
+    /// Finds the first scored candidate face covering `ch`, preserving the exact
+    /// candidate order and `unicode-range` semantics. Cmap lookups avoid parsing
+    /// every candidate face while scanning; only the winning face is built.
+    pub(super) fn find_covering_candidate(
+        &self,
+        ch: char,
+        candidates: &[(u32, fontdb::ID)],
+    ) -> Option<(Font, u16)> {
+        for &(_, id) in candidates {
+            let ranges = self.unicode_ranges_for_face(id);
+            if !ranges_cover(&ranges, ch as u32, true) {
+                continue;
+            }
+            let Ok(data) = self.face_data(id) else {
+                continue;
+            };
+            let index = self.db.face(id).map_or(0, |face| face.index);
+            let Some(glyph_id) = self.face_cmap_glyph(data, index, ch) else {
+                continue;
+            };
+            let Ok(font) = self.build_font_with_ranges(id, ranges) else {
+                continue;
+            };
+            if font.covers_codepoint(ch) && font.glyph_id(ch).is_some() {
+                return Some((font, glyph_id));
+            }
+        }
+        None
+    }
+}
+
+fn ranges_cover(ranges: &[(u32, u32)], cp: u32, empty_is_all: bool) -> bool {
+    if ranges.is_empty() {
+        return empty_is_all;
+    }
+    let index = ranges.partition_point(|&(start, _)| start <= cp);
+    index > 0 && cp <= ranges[index - 1].1
+}
+
+fn cmap_range(data: &[u8], index: u32) -> Option<(usize, usize)> {
+    let raw = ttf_parser::RawFace::parse(data, index).ok()?;
+    let bytes = raw.table(ttf_parser::Tag(u32::from_be_bytes(*b"cmap")))?;
+    let start = (bytes.as_ptr() as usize).checked_sub(data.as_ptr() as usize)?;
+    Some((start, bytes.len()))
+}
+
+fn raw_cmap_glyph(data: &[u8], range: Option<(usize, usize)>, ch: char) -> Option<u16> {
+    let (start, len) = range?;
+    let bytes = data.get(start..start.checked_add(len)?)?;
+    let table = ttf_parser::cmap::Table::parse(bytes)?;
+    for subtable in table.subtables {
+        if subtable.is_unicode()
+            && let Some(glyph) = subtable.glyph_index(ch as u32)
+        {
+            return Some(glyph.0);
+        }
+    }
+    None
 }
 
 #[cfg(test)]
