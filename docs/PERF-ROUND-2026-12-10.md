@@ -2479,6 +2479,13 @@ distintos, corpus `layout` −0,10 ms mediana / −0,25 medio, IANA `layout`
   además rompía píxeles (386 px) por no replicar el pivote `BoxStart` de
   `trim_trailing_collapsible_spaces`; corregido el pivote los píxeles quedaron
   idénticos pero la regresión de tiempo se mantuvo. Revertido.
+- **`format_line` fusionado a una pasada** (subconjunto baseline/sin anclas):
+  píxeles idénticos en corpus (0/100) e IANA/tokio en ambas pasadas, pero el
+  layout medido quedó dentro del ruido con signo mixto (IANA +0,73/+0,38 ms
+  mediana pareada en dos muestras; corpus −0,18 mediana / −0,45 medio): el
+  escaneo de elegibilidad y la duplicación de la lógica de placement
+  cancelaban el ahorro de la segunda pasada. Revertido por no ganar de forma
+  demostrable.
 - **Filas de tabla legacy en paralelo** (modo Performance, patrón
   provisional+traducción de los hijos de bloque): píxeles idénticos en
   secuencial y en paralelo, pero el layout empeoró +35 ms medianos pareados
