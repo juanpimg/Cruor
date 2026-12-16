@@ -3107,6 +3107,36 @@ con suelo comparable al de Firefox-vs-Chrome (19,1% de píxeles oscuros).
   neutro en secuencial (+0,58 ms mediana) y también se revirtió.
   Revertido en ambos casos.
 
+### Próximos pasos estructurales (plan, pendiente de decisión)
+
+Las rondas acotadas restantes están agotadas con datos. Quedan dos rediseños
+con mecanismo demostrado para mover las métricas, ambos de varios días:
+
+1. **Rasterizador con hinting propio (fidelidad).** Evidencia de dónde
+   está el residual: con el binario actual (R105) y las capturas Chrome
+   existentes a 1024×768, el mejor desplazamiento global por página solo
+   explica una parte pequeña de la diferencia: tokio (0,−4) 12,48%→9,90%
+   (oscuro >16: 11,53%→8,04%), iana (0,2) 13,93%→13,92%, example (0,0)
+   0,88%→0,88%. Es decir, el grueso no es offset de métricas sino la
+   rasterización de glifos (ab_glyph no hace hinting; FreeType de Chrome sí).
+   Primer incremento acotado: snapping vertical de stems horizontales
+   (autohint Y) en `rasterize_glyph_frac` como variante opt-in, validado con
+   diffs vs Chrome en tokio/iana/example y goldens regenerados solo si mejora.
+   Sin FFI ni `unsafe` (veto §2): intérprete/autohint en Rust seguro.
+2. **Nombres de atributo internados (`NameId`) con pool del documento
+   alcanzable desde `ElementData` (velocidad).** Es la única vía que elimina
+   el hashing de nombres de atributo (la memo por cadena fue medida y
+   descartada: techo de 2,10 ms). Requiere rediseñar la API de
+   `Attribute`/`ElementData` (~318 sitios de construcción): pool `Arc` en el
+   elemento o métodos que reciban el documento. Primer incremento: pool
+   inmutable compartido + `Attribute.local_name: NameId` en un crate piloto
+   con las comparaciones por id, validado con dos muestras pareadas en IANA
+   y corpus 0/100. Esperable unos pocos ms de `styles` (la R105 de elementos
+   dio −2/−3 ms), lejos de 100× por sí solo.
+
+Ninguno de los dos se puede completar en una ronda; requieren decisión de
+prioridad del dueño del proyecto.
+
 ## Límites
 
 - Las cifras live dependen de red/CDN; las de snapshots son deterministas.
