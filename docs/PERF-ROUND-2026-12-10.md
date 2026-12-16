@@ -2949,6 +2949,23 @@ con suelo comparable al de Firefox-vs-Chrome (19,1% de píxeles oscuros).
 
 ### Experimentos estructurales descartados (medidos y revertidos)
 
+- **SSO en `Attribute`/`ElementData` (SmallString ≤22B)**: se introdujo
+  `megi_core::SmallString` (inline ≤22B, heap en caso contrario) para
+  `local_name` de elemento/atributo y los buffers de nombre del tokenizer
+  (`PendingTag.name`/`current_attr_name`, `Token.name`), con
+  comparaciones por bytes sin validación en los sitios calientes
+  (`subject_key`, `context_key`, matching de selectores,
+  `hot_html_tag_index` sobre bytes). Resultado medido: **regresión** de
+  `decode_parse` +28/+34 ms medianas pareadas en dos muestras de 30
+  pares (y +5ms en styles), pese a eliminar ~56k asignaciones de nombres
+  por página. El desglose por etapas no cambió (step ~51ms, process
+  ~73–80ms en ambos árboles): el sobrecoste está en el uso generalizado
+  de `Deref<str>` (validación UTF-8 por coerción en sitios calientes
+  dispersos) y en llamadas cross-crate no inlinadas de los métodos del
+  tipo nuevo, que superan el ahorro de asignaciones en este host.
+  Revertido por completo tras la medición; el diseño queda descartado
+  salvo que se cambie la representación sin pasar por `&str` (p. ej.
+  ids internados de nombre en el arena, cambio mucho mayor).
 - **Rasterización fraccional vertical (Y)**: se extendió la R103 al eje Y
   (buckets de cuarto de pixel también en vertical, con filas extra al
   cruzar el borde). Resultado mixto medido contra Chrome: tokio/iana
