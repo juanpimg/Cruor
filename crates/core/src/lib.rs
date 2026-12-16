@@ -366,17 +366,10 @@ pub struct Document {
     /// Distribution snapshot (slotable -> slot) kept after shadow trees are
     /// materialized, so selector matching can still resolve `::slotted()`.
     slot_records: std::collections::HashMap<NodeId, NodeId>,
-    /// Interned element names: `names[id]` is the name for `NameId(id)`
-    /// (id 0 is the empty name). ElementData stores only the id, so the
-    /// thousands of repeated tag names in a document share one allocation
-    /// and compare by integer equality.
-    names: Vec<String>,
-    name_ids: std::collections::HashMap<String, u32, crate::document::NameHasherBuilder>,
-    /// Most-recently-used interned ids, most-recent first. Element creation
-    /// repeats a small working set of tag names (consecutive table cells,
-    /// spans, list items), so this bypasses the hash table on the hot path.
-    recent_name_ids: [u32; 8],
-    recent_name_count: u8,
+    /// Interned element names: `ElementData` stores only a [`NameId`], so
+    /// the thousands of repeated tag names in a document share one
+    /// allocation and compare by integer equality.
+    name_pool: crate::document::name_pool::NamePool,
     pub quirks_mode: QuirksMode,
 }
 

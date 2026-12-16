@@ -31,41 +31,101 @@ impl std::hash::Hasher for NameHasher {
 
 pub(crate) type NameHasherBuilder = std::hash::BuildHasherDefault<NameHasher>;
 
-impl Document {
-    /// Interns an element name in this document's pool, returning its id.
-    ///
-    /// Repeated names (the norm: tags recur thousands of times) resolve
-    /// through a small most-recently-used cache first, then the pool hash
-    /// table; only first sightings allocate.
-    pub fn intern_name(&mut self, name: &str) -> NameId {
-        let count = self.recent_name_count as usize;
-        if let Some(pos) = self.recent_name_ids[..count]
+/// Append-only intern table mapping names to compact [`NameId`]s.
+///
+/// The owning document is the single source of ids: `NameId`s are only
+/// meaningful against the pool that minted them (a cloned document carries an
+/// identical pool, so its ids stay valid). Attribute-name interning reuses the
+/// same table once the `Attribute` API exposes it.
+#[derive(Clone, Debug)]
+pub(crate) struct NamePool {
+    /// `names[id]` is the name for `NameId(id)`; id 0 is the empty name.
+    names: Vec<String>,
+    ids: std::collections::HashMap<String, u32, NameHasherBuilder>,
+    /// Most-recently-used ids, most recent first: element creation repeats a
+    /// small working set of names (consecutive cells, spans, list items), so
+    /// this bypasses the hash table on the hot path.
+    recent: [u32; 8],
+    recent_count: u8,
+}
+
+impl NamePool {
+    pub(crate) fn new() -> Self {
+        let mut ids = std::collections::HashMap::with_hasher(NameHasherBuilder::default());
+        ids.insert(String::new(), 0);
+        Self {
+            names: vec![String::new()],
+            ids,
+            recent: [0; 8],
+            recent_count: 0,
+        }
+    }
+
+    /// Interns `name`, returning its id. Repeated names resolve through the
+    /// MRU cache first, then the hash table; only first sightings allocate.
+    #[inline]
+    pub(crate) fn intern(&mut self, name: &str) -> NameId {
+        let count = self.recent_count as usize;
+        if let Some(pos) = self.recent[..count]
             .iter()
             .position(|&id| self.names[id as usize] == name)
         {
-            let id = self.recent_name_ids[pos];
-            self.recent_name_ids[..count].copy_within(0..pos, 1);
-            self.recent_name_ids[0] = id;
+            let id = self.recent[pos];
+            self.recent[..count].copy_within(0..pos, 1);
+            self.recent[0] = id;
             return NameId(id);
         }
-        let id = if let Some(&id) = self.name_ids.get(name) {
+        let id = if let Some(&id) = self.ids.get(name) {
             id
         } else {
             let id = self.names.len() as u32;
             self.names.push(name.to_owned());
-            self.name_ids.insert(name.to_owned(), id);
+            self.ids.insert(name.to_owned(), id);
             id
         };
         let count = if count < 8 { count + 1 } else { count };
-        self.recent_name_ids[..count].copy_within(0..count - 1, 1);
-        self.recent_name_ids[0] = id;
-        self.recent_name_count = count as u8;
+        self.recent[..count].copy_within(0..count - 1, 1);
+        self.recent[0] = id;
+        self.recent_count = count as u8;
         NameId(id)
     }
 
     /// Looks up an interned name without inserting it.
+    #[inline]
+    pub(crate) fn get(&self, name: &str) -> Option<NameId> {
+        self.ids.get(name).map(|&id| NameId(id))
+    }
+
+    /// Resolves an id to its name.
+    ///
+    /// # Panics
+    ///
+    /// Panics when `id` was not minted by this pool.
+    #[inline]
+    pub(crate) fn resolve(&self, id: NameId) -> &str {
+        &self.names[id.0 as usize]
+    }
+
+    /// Heap bytes owned by the pool (names plus the id table).
+    pub(crate) fn estimate_bytes(&self) -> usize {
+        std::mem::size_of::<Self>()
+            + self.names.capacity() * std::mem::size_of::<String>()
+            + self.names.iter().map(|name| name.capacity()).sum::<usize>()
+            + self.ids.capacity() * (std::mem::size_of::<String>() + 8)
+    }
+}
+
+impl Document {
+    /// Interns an element name in this document's pool, returning its id.
+    #[inline]
+    pub fn intern_name(&mut self, name: &str) -> NameId {
+        self.name_pool.intern(name)
+    }
+
+    /// Looks up an interned name without inserting it.
+    #[inline]
     pub fn name_id(&self, name: &str) -> Option<NameId> {
-        self.name_ids.get(name).map(|&id| NameId(id))
+        self.name_pool.get(name)
     }
 
     /// Resolves an interned name id to its string.
@@ -75,7 +135,7 @@ impl Document {
     /// Panics when `id` was not minted by this document's pool.
     #[inline]
     pub fn name_str(&self, id: NameId) -> &str {
-        &self.names[id.0 as usize]
+        self.name_pool.resolve(id)
     }
 
     /// Returns the DOM `tagName` for `element`: uppercased local name for
@@ -87,5 +147,40 @@ impl Document {
         } else {
             self.name_str(element.local_name).to_owned()
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn interning_deduplicates_and_resolves() {
+        let mut pool = NamePool::new();
+        let div = pool.intern("div");
+        let span = pool.intern("span");
+        assert_eq!(pool.intern("div"), div, "repeated names reuse the id");
+        assert_ne!(div, span);
+        assert_eq!(pool.resolve(div), "div");
+        assert_eq!(pool.resolve(span), "span");
+        assert_eq!(pool.resolve(NameId(0)), "", "id 0 is the empty name");
+        assert_eq!(pool.get("span"), Some(span));
+        assert_eq!(pool.get("missing"), None);
+    }
+
+    #[test]
+    fn mru_cache_keeps_every_name_reachable() {
+        // More distinct names than the MRU capacity: eviction must never
+        // lose an id (the hash table is the source of truth).
+        let mut pool = NamePool::new();
+        let ids: Vec<NameId> = (0..32)
+            .map(|index| pool.intern(&format!("tag-{index}")))
+            .collect();
+        for (index, &id) in ids.iter().enumerate() {
+            assert_eq!(pool.get(&format!("tag-{index}")), Some(id));
+            assert_eq!(pool.resolve(id), format!("tag-{index}"));
+        }
+        // Re-interning an evicted name returns the original id.
+        assert_eq!(pool.intern("tag-0"), ids[0]);
     }
 }

@@ -42,14 +42,7 @@ impl Document {
             shadow_roots: std::collections::HashMap::new(),
             manual_slot_assignment: std::collections::HashMap::new(),
             slot_records: std::collections::HashMap::new(),
-            names: vec![String::new()],
-            name_ids: {
-                let mut map = std::collections::HashMap::with_hasher(NameHasherBuilder::default());
-                map.insert(String::new(), 0);
-                map
-            },
-            recent_name_ids: [0; 8],
-            recent_name_count: 0,
+            name_pool: crate::document::name_pool::NamePool::new(),
             quirks_mode: QuirksMode::NoQuirks,
         }
     }
@@ -166,9 +159,7 @@ impl Document {
                 .iter()
                 .map(|name| name.capacity() + std::mem::size_of::<String>())
                 .sum::<usize>()
-            + self.names.capacity() * std::mem::size_of::<String>()
-            + self.names.iter().map(|name| name.capacity()).sum::<usize>()
-            + self.name_ids.capacity() * (std::mem::size_of::<String>() + 8);
+            + self.name_pool.estimate_bytes();
         for (slot, node) in self.nodes.iter().enumerate() {
             if self.occupied[slot] {
                 total += node_payload_bytes(node);
