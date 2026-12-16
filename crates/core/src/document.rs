@@ -283,6 +283,18 @@ impl Document {
         self.free_list.push(slot as u32);
     }
 
+    /// Reserves arena capacity for at least `additional` more node slots.
+    ///
+    /// Capacity hint only: slot assignment, generations and observable
+    /// behavior are unchanged; it merely avoids repeated doubling growth
+    /// (and the associated node copies) when the caller knows the document
+    /// size up front, as the HTML parser does from its input length.
+    pub fn reserve_nodes(&mut self, additional: usize) {
+        self.nodes.reserve(additional);
+        self.generations.reserve(additional);
+        self.occupied.reserve(additional);
+    }
+
     /// Allocates a new detached node in the arena and returns its [`NodeId`].
     ///
     /// Reuses a free slot when available (see [`Document::free_slots`]).

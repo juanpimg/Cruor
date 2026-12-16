@@ -2809,6 +2809,25 @@ subconjunto ahorraría como mucho ~15µs/celda (~24 ms) pero debe replicar
 exactos — el intento genérico R62 rompió 386px por ahí; solo merece la
 pena con puertas muy estrechas y los gates de píxeles actuales.
 
+### Ronda 100: core/html — reserva anticipada del arena de nodos al parsear
+
+Desglose medido de `decode_parse` (~145 ms en IANA): data-run 5,9 ms,
+`tok.step` (tokenizer) ~53 ms, proceso del tree builder ~80 ms (start
+tags ~41,5 ms, flushes de texto batched ~19–25 ms, end tags ~13 ms).
+Dentro del start-tag, `build_attributes_owned` ≈14,8 ms y
+`create_element` ≈9,9 ms (25k llamadas). El arena crecía por duplicación
+(`nodes`/`generations`/`occupied`) copiando ~2× el tamaño final en cada
+nivel. `Document::reserve_nodes` pre-dimensiona las tres vecs desde la
+longitud de entrada (≈1 nodo/12 bytes, clampado a `max_nodes`) en los
+dos entry points de parseo. Solo capacidad: asignación de slots e ids
+idénticos por construcción.
+
+Medición pareada en IANA (30 pares, tres muestras): `decode_parse`
+mediana pareada **−5,59 / +1,33 / −6,25 ms** (la intermedia coincide con
+un pico de carga del host; medias −5,67/+1,82/−7,75). Corpus 0/100
+píxeles distintos, IANA/tokio idénticos. Tests `megi-core` (95) y
+`megi-html --lib` OK.
+
 ### Fidelidad frente a otros navegadores (medido, sin cambio de código)
 
 Capturas a 1024×768 de Megi, Chrome 159 y Firefox 153 ESR sobre iana/tokio/

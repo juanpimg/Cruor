@@ -43,6 +43,11 @@ pub fn parse_document_with_options_and_executor(
     let (input, input_truncated) = truncate_input(input, options.max_input_bytes);
     let mut tok = Tokenizer::from_str_input(input, TokenizerConfig::default());
     let mut tb = TreeBuilder::with_options(scripting_enabled, *options);
+    // Pre-size the node arena from the input length (roughly one node per
+    // 12 input bytes on tag-dense pages): avoids repeated doubling growth
+    // and node copies while building large documents. Capacity only.
+    let estimated_nodes = (input.len() / 12 + 256).min(options.max_nodes);
+    tb.doc.reserve_nodes(estimated_nodes);
     tb.limit_violations.input_truncated = input_truncated;
     tb.script_executor = script_executor;
 
@@ -147,7 +152,9 @@ pub fn parse_fragment_with_options(
     scripting_enabled: bool,
     options: &ParseOptions,
 ) -> ParseOutcome {
-    let tb = TreeBuilder::with_options(scripting_enabled, *options);
+    let mut tb = TreeBuilder::with_options(scripting_enabled, *options);
+    tb.doc
+        .reserve_nodes((input.len() / 12 + 256).min(options.max_nodes));
     let tb = run_fragment_parser(
         tb,
         input,
