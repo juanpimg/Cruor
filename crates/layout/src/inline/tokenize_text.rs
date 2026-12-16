@@ -5,6 +5,7 @@ use super::*;
 
 /// Flushes the pending word (`[word_start, pool.len())`) into an
 /// [`InlineToken::Word`] backed by the per-IFC text pool.
+#[allow(clippy::too_many_arguments)]
 fn flush_word(
     pool: &str,
     word_start: usize,

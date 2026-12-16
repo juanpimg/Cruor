@@ -27,6 +27,7 @@ pub(crate) fn self_positioning_context<'a>(
         abs_cb_height: definite,
         viewport: inherited.viewport,
         wrap_long_words: inherited.wrap_long_words,
+        quirks: inherited.quirks,
         memo: inherited.memo,
     }
 }

@@ -119,8 +119,9 @@ pub(crate) fn intrinsic_content_height(layout_box: &LayoutBox, is_root: bool) ->
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{BoxType, ComputedStyle, Position};
+    use crate::{BoxType, ComputedStyle};
     use megi_core::geometry::Rect;
+    use megi_css::Position;
 
     fn anonymous(y: f32, height: f32) -> LayoutBox {
         let style = ComputedStyle::initial();

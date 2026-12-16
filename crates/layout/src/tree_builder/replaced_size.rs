@@ -11,7 +11,7 @@ use megi_core::ElementData;
 use super::cache::replaced_default_size;
 
 /// Reads a non-negative CSS pixel attribute, tolerating a `px` suffix.
-fn attribute_number(element: Option<&ElementData>, name: &str) -> Option<f32> {
+pub(super) fn attribute_number(element: Option<&ElementData>, name: &str) -> Option<f32> {
     element
         .and_then(|el| el.get_attribute(name))
         .and_then(|value| value.trim().trim_end_matches("px").parse::<f32>().ok())

@@ -1,6 +1,8 @@
 //! Line formatting: baseline, line box height and fragment assembly (CSS 2.2 §10.8).
 use super::*;
 
+mod extents;
+
 /// Formats a single line into a [`BoxType::LineBox`] [`LayoutBox`].
 pub(crate) fn format_line(
     tokens: Vec<InlineToken>,
@@ -19,6 +21,8 @@ pub(crate) fn format_line(
         strut_ascent,
         strut_descent,
         justify,
+        ends_with_forced_break,
+        quirks,
     } = *ctx;
 
     // Plain single-text-node lines skip the generic two-pass bookkeeping.
@@ -29,148 +33,25 @@ pub(crate) fn format_line(
         return (line_box, incoming_active_boxes);
     }
 
-    // 1. Baseline and line box height (CSS 2.2 §10.8.1), while also accumulating the
-    // line content width needed by text-align/justify (single pass over the tokens).
-    let mut line_content_width = 0.0_f32;
-    let mut justify_space_count = 0usize;
-    //
-    // Baseline-aligned content (baseline/sub/super/length/middle/text-top/text-bottom)
-    // determines the line box ascent and descent. `vertical-align: top|bottom` boxes
-    // are collected as *aligned subtrees*: their extents are measured over all their
-    // baseline-aligned descendants and they are anchored to the line box edges, which
-    // can make the line box taller than the baseline-aligned content.
-    let mut max_ascent = strut_ascent;
-    let mut max_descent = strut_descent;
-    let mut box_metrics_cache: Option<(u32, FontMetrics)> = None;
-    let mut frame_aligns: Vec<VerticalAlign> = Vec::new();
-    // Open `top`/`bottom` aligned subtrees: (BoxStart index, is_top, ascent, descent).
-    let mut open_anchors: Vec<(usize, bool, f32, f32)> = Vec::new();
-    // Aligned-subtree extents keyed by the index of their `BoxStart` token.
-    let mut anchor_extents: Vec<(usize, bool, f32, f32)> = Vec::new();
-
-    for (index, token) in tokens.iter().enumerate() {
-        line_content_width += token_advance(token, styles, container_width);
-        if justify && matches!(token, InlineToken::Space { text, .. } if *text != '\0') {
-            justify_space_count += 1;
-        }
-        match token {
-            InlineToken::BoxStart { style, .. } => {
-                let style_id = *style;
-                let style = &styles[style_id as usize];
-                let metrics = match box_metrics_cache {
-                    Some((cached_id, cached)) if cached_id == style_id => cached,
-                    _ => {
-                        let fetched = metrics_styled(measurer, style);
-                        box_metrics_cache = Some((style_id, fetched));
-                        fetched
-                    }
-                };
-                let (ascent, descent) = line_box_extents(&metrics);
-                // The box itself always contributes to every open aligned subtree.
-                for anchor in &mut open_anchors {
-                    anchor.2 = anchor.2.max(ascent);
-                    anchor.3 = anchor.3.max(descent);
-                }
-                let is_top = matches!(style.vertical_align, VerticalAlign::Top);
-                let is_bottom = matches!(style.vertical_align, VerticalAlign::Bottom);
-                if open_anchors.is_empty() && !is_top && !is_bottom {
-                    let (a, d) = align_extents(
-                        style.vertical_align,
-                        ascent,
-                        descent,
-                        container_style.font_size,
-                        strut_ascent,
-                        strut_descent,
-                    );
-                    max_ascent = max_ascent.max(a);
-                    max_descent = max_descent.max(d);
-                }
-                if is_top || is_bottom {
-                    open_anchors.push((index, is_top, ascent, descent));
-                }
-                frame_aligns.push(style.vertical_align);
-            }
-            InlineToken::BoxEnd { .. } => {
-                if let Some(vertical_align) = frame_aligns.pop()
-                    && matches!(vertical_align, VerticalAlign::Top | VerticalAlign::Bottom)
-                    && let Some((start, is_top, ascent, descent)) = open_anchors.pop()
-                {
-                    anchor_extents.push((start, is_top, ascent, descent));
-                }
-            }
-            InlineToken::Word {
-                ascent, descent, ..
-            }
-            | InlineToken::Space {
-                ascent, descent, ..
-            } => {
-                let (ascent, descent) = (*ascent, *descent);
-                if !open_anchors.is_empty() {
-                    // Inside a top/bottom aligned subtree: only the subtree extent grows.
-                    for anchor in &mut open_anchors {
-                        anchor.2 = anchor.2.max(ascent);
-                        anchor.3 = anchor.3.max(descent);
-                    }
-                } else {
-                    let vertical_align = frame_aligns
-                        .last()
-                        .copied()
-                        .unwrap_or(VerticalAlign::Baseline);
-                    let (a, d) = align_extents(
-                        vertical_align,
-                        ascent,
-                        descent,
-                        container_style.font_size,
-                        strut_ascent,
-                        strut_descent,
-                    );
-                    max_ascent = max_ascent.max(a);
-                    max_descent = max_descent.max(d);
-                }
-            }
-            InlineToken::Atomic {
-                baseline,
-                height,
-                vertical_align,
-                ..
-            } => {
-                let ascent = *baseline;
-                let descent = (*height - *baseline).max(0.0);
-                if !open_anchors.is_empty() {
-                    for anchor in &mut open_anchors {
-                        anchor.2 = anchor.2.max(ascent);
-                        anchor.3 = anchor.3.max(descent);
-                    }
-                } else if matches!(vertical_align, VerticalAlign::Top | VerticalAlign::Bottom) {
-                    anchor_extents.push((
-                        index,
-                        *vertical_align == VerticalAlign::Top,
-                        ascent,
-                        descent,
-                    ));
-                } else {
-                    let (a, d) = align_extents(
-                        *vertical_align,
-                        ascent,
-                        descent,
-                        container_style.font_size,
-                        strut_ascent,
-                        strut_descent,
-                    );
-                    max_ascent = max_ascent.max(a);
-                    max_descent = max_descent.max(d);
-                }
-            }
-            InlineToken::HyphenationPoint { .. }
-            | InlineToken::ForcedBreak
-            | InlineToken::Float => {}
-        }
-    }
-    // Boxes still open at the end of the line are split across lines; their aligned
-    // subtree still contributes to this line box.
-    while let Some((start, is_top, ascent, descent)) = open_anchors.pop() {
-        anchor_extents.push((start, is_top, ascent, descent));
-    }
+    // 1. Baseline and line box height (CSS 2.2 §10.8.1): the participant
+    // maxima and the strut selection live in the extents submodule.
+    let extents = extents::compute_line_extents(
+        &tokens,
+        styles,
+        container_width,
+        container_style.font_size,
+        strut_ascent,
+        strut_descent,
+        justify,
+        quirks,
+        ends_with_forced_break,
+        measurer,
+    );
+    let line_height = extents.line_height;
+    let baseline_y_in_line = extents.baseline_y_in_line;
+    let anchor_extents = extents.anchor_extents;
+    let line_content_width = extents.line_content_width;
+    let justify_space_count = extents.justify_space_count;
 
     // 2. Horizontal text-align offset and justify distribution (CSS 2.2 §16.2).
     let remaining_width = (container_width - line_content_width).max(0.0);
@@ -184,21 +65,6 @@ pub(crate) fn format_line(
     } else {
         0.0
     };
-
-    let mut max_top_height: f32 = 0.0;
-    let mut max_bottom_height: f32 = 0.0;
-    for (_, is_top, ascent, descent) in &anchor_extents {
-        let height = ascent + descent;
-        if *is_top {
-            max_top_height = max_top_height.max(height);
-        } else {
-            max_bottom_height = max_bottom_height.max(height);
-        }
-    }
-    let line_height = (max_ascent + max_descent)
-        .max(max_top_height)
-        .max(max_bottom_height);
-    let baseline_y_in_line = max_ascent;
 
     // 4. Fragment assembly using active boxes stack.
     let mut decoration_cache: Option<(u32, Option<megi_fonts::TextDecorationMetrics>)> = None;

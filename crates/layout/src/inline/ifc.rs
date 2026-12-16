@@ -391,6 +391,8 @@ pub(crate) fn layout_inline_formatting_context_with_measurer_and_pos(
                 strut_ascent,
                 strut_descent,
                 justify: line.justified && container_style.text_align == TextAlign::Justify,
+                ends_with_forced_break: line.ends_with_forced_break,
+                quirks: pos.quirks,
             };
             let (line_box, new_active) = format_line(
                 line.tokens,
@@ -442,6 +444,8 @@ pub(crate) fn layout_inline_formatting_context_with_measurer_and_pos(
                 strut_ascent,
                 strut_descent,
                 justify: line.justified && container_style.text_align == TextAlign::Justify,
+                ends_with_forced_break: line.ends_with_forced_break,
+                quirks: pos.quirks,
             };
             let (line_box, new_active) = format_line(
                 line.tokens,

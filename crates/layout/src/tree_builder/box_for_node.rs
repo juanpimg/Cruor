@@ -86,9 +86,16 @@ pub(super) fn build_box_for_node(
             let blockified = (style.float != Float::None && !is_replaced_tag)
                 || matches!(style.position, Position::Absolute | Position::Fixed);
 
-            // A failed `<img>` is an inline box with alt text, not a replaced box.
-            let broken_image = is_replaced_tag
+            // A failed `<img>` with visible alt text is an inline box carrying
+            // the text, not a replaced box. Without visible alt text it stays
+            // replaced with the 16 px icon intrinsic size (0×0 for `alt=""`),
+            // exactly Chrome's used geometry for a broken image.
+            let broken_failure = is_replaced_tag
                 && super::broken_image::is_broken_image(node_id, &tag, replaced_sizes);
+            let broken_icon_size = broken_failure
+                .then(|| super::broken_image::broken_icon_intrinsic(node))
+                .flatten();
+            let broken_image = broken_failure && broken_icon_size.is_none();
 
             // CSS 2.1 §17: table parts. `display` is authoritative; the HTML tag is a
             // fallback for documents whose UA stylesheet is incomplete (or for styles
@@ -441,6 +448,9 @@ pub(super) fn build_box_for_node(
                 layout_box.intrinsic_size = Some(from_api.unwrap_or_else(|| {
                     super::replaced_size::intrinsic_size(&tag, element, label_width)
                 }));
+                if let Some(icon_size) = broken_icon_size {
+                    layout_box.intrinsic_size = Some(icon_size);
+                }
             }
             Some(layout_box)
         }

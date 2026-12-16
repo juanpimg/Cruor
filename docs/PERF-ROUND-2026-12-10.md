@@ -2637,6 +2637,50 @@ idénticos. Se conserva como trabajo estrictamente menor por hit (sin
 `remove`/`insert`/clonado en el camino caliente), documentado como neutro.
 Tests `megi-raster --lib` (mask_cache) OK.
 
+### Ronda 92: layout — imagen rota como replaced 16×16 y strut por modo de documento
+
+Dos diferencias de layout frente a Chrome medidas con repros mínimos
+capturados en ambos motores (bandas de tinta a ±1px):
+
+1. **Imagen rota sin texto `alt`** visible: Chrome la deja como elemento
+   replaced con intrínseco de 16×16 (su icono de imagen rota, de tamaño fijo);
+   con `alt=""` exacto el intrínseco es 0×0; con `width`/`height` de atributo
+   se pliega a ese tamaño con el ratio 1:1 del icono (`width="40"` → 40×40).
+   CSS especificado sigue ganando vía el sizing replaced normal. Megi la
+   convertía en caja inline con un espacio-em como sustituto del icono
+   (línea de strut, ~18px a 16px de fuente, ignorando atributos y CSS). Con
+   texto `alt` visible se mantiene la caja inline con la etiqueta actual
+   (verificado igual que Chrome).
+2. **Altura de línea del strut según el modo**: en standards el strut y las
+   extents de las cajas inline participantes siempre cuentan (una imagen de
+   16px en contenedor de 16px hace una línea de ~20px: icono sobre la
+   baseline, descenso del strut debajo); en quirks (`BackCompat`) una línea
+   solo-replaced se dimensiona solo con los ítems (la misma imagen hace
+   16px, y 10px en un contenedor de 40px). Una línea sin ningún participante
+   (span vacío, fragmento final tras un `<br>`) vale 0 en ambos modos; una
+   línea vacía terminada en salto forzado toma max(strut, extents de la caja
+   propietaria) en standards y solo las extents de la caja en quirks. El
+   breaker consume el token `<br>` al cortar, así que la terminación viaja
+   ahora explícita (`Line::ends_with_forced_break` → `LineContext`), y el
+   modo quirks baja por `PositioningContext` desde `doc.quirks_mode`.
+
+Verificación: la batería de repros (imagen válida/rota, inline-block,
+`<br>` en span, spans vacíos, `<pre>` con líneas vacías) reproduce las
+bandas de Chrome al píxel en standards y quirks. Impacto medido contra las
+capturas de Chrome 159: **tokio 16,92% → 13,28%** de píxeles distintos
+(dy residual −16px → −4px: queda el redondeo de métricas verticales de
+Blink, ~0,5px por línea de icono × 8 floats); iana 14,49% → 14,68%
+(+0,19%: jitter de layout por el icono fijo frente al espacio-em variable,
+con la brecha de fuente serif dominando); example idéntico (0,00%).
+Corpus: 51/100 páginas cambian píxeles por diseño (iconos rotos en todas
+partes); tiempos neutros (layout pareado +0,03 ms mediana). Tests:
+`megi-layout` completo y `megi-render --lib` **197/197** OK;
+`check_arch.py` OK (la primera pasada de `format_line` se extrajo a
+`inline/format_line/extents.rs` y `finalize_layout_metadata` a
+`metadata.rs` para cumplir el tope de 500 líneas). Limitación conocida:
+el icono roto se pinta como placeholder genérico, no como el glifo exacto
+de Chrome (área de 16×16).
+
 ### Fidelidad frente a otros navegadores (medido, sin cambio de código)
 
 Capturas a 1024×768 de Megi, Chrome 159 y Firefox 153 ESR sobre iana/tokio/

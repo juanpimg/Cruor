@@ -459,6 +459,7 @@ pub(super) fn out_of_flow_data<'a>(
         abs_cb_height: Some(padding_box.height),
         viewport: padding_box,
         wrap_long_words: false,
+        quirks: false,
         memo,
     };
     (static_positions, pos)

@@ -28,6 +28,13 @@ pub(crate) struct LineContext<'a> {
     /// `text-align: justify` paragraph; the last line and lines before forced breaks
     /// are never justified, CSS 2.2 §16.2).
     pub(crate) justify: bool,
+    /// `true` when the breaker terminated this line with a forced break: the
+    /// break token is consumed upstream, but empty forced-break lines still
+    /// take their owning box's font extents in the reference engines.
+    pub(crate) ends_with_forced_break: bool,
+    /// Quirks-mode document: replaced-only lines then drop the strut and
+    /// inline-box extents (Chromium's measured `BackCompat` behaviour).
+    pub(crate) quirks: bool,
 }
 
 /// An inline box fragment being assembled while formatting a line.

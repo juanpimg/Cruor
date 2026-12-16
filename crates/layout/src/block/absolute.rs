@@ -242,6 +242,7 @@ pub(crate) fn layout_absolutely_positioned(
             abs_cb_height: cb_height,
             viewport: pos.viewport,
             wrap_long_words: pos.wrap_long_words,
+            quirks: pos.quirks,
             memo: pos.memo,
         },
     );

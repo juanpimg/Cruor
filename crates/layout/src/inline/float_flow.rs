@@ -119,6 +119,9 @@ impl<'a> FloatFlow<'a> {
 pub(crate) struct PendingLine {
     pub(crate) tokens: Vec<InlineToken>,
     pub(crate) justified: bool,
+    /// `true` when terminated by a forced break (consumed by the breaker);
+    /// `format_line` sizes the empty forced-break line from it.
+    pub(crate) ends_with_forced_break: bool,
     /// Absolute x of the line's left edge (the content edge plus any left float).
     pub(crate) left: f32,
     /// Width of the interval the line was broken against.
@@ -169,6 +172,7 @@ impl FloatLineBreaker {
                 return Some(PendingLine {
                     tokens: finalize_line(current),
                     justified: false,
+                    ends_with_forced_break: false,
                     left,
                     width,
                 });
@@ -197,6 +201,7 @@ impl FloatLineBreaker {
                                 return Some(PendingLine {
                                     tokens: line.tokens,
                                     justified: line.justified,
+                                    ends_with_forced_break: line.ends_with_forced_break,
                                     left,
                                     width,
                                 });
@@ -220,6 +225,7 @@ impl FloatLineBreaker {
                     return Some(PendingLine {
                         tokens: finalize_line(current),
                         justified: false,
+                        ends_with_forced_break: true,
                         left,
                         width,
                     });
@@ -241,6 +247,7 @@ impl FloatLineBreaker {
                         return Some(PendingLine {
                             tokens: line.tokens,
                             justified: line.justified,
+                            ends_with_forced_break: line.ends_with_forced_break,
                             left,
                             width,
                         });

@@ -22,6 +22,10 @@ pub(crate) struct PositioningContext<'a> {
     /// resolves to zero, so the item can shrink below its min-content width and its
     /// inline content must wrap inside the shrunken box).
     pub(crate) wrap_long_words: bool,
+    /// Whether the document is in quirks mode (`BackCompat`): line boxes with
+    /// only replaced/inline-block content then drop the strut (Chromium's
+    /// measured quirks line-height behaviour; see `inline/format_line.rs`).
+    pub(crate) quirks: bool,
     /// Per-layout-pass intrinsic sizing memo shared by every probe in the pass.
     pub(crate) memo: &'a IntrinsicMemo,
 }
@@ -35,6 +39,7 @@ impl<'a> PositioningContext<'a> {
             abs_cb_height: Some(content.height),
             viewport: content,
             wrap_long_words: false,
+            quirks: false,
             memo,
         }
     }
@@ -58,10 +63,11 @@ pub(crate) fn layout_block_with_viewport_parallel(
     containing_block: &Dimensions,
     measurer: &dyn TextMeasurer,
     viewport: Rect,
+    quirks: bool,
     threads: usize,
 ) {
     super::parallel::with_parallel_threads(threads, || {
-        layout_block_with_viewport(layout_box, containing_block, measurer, viewport);
+        layout_block_with_viewport(layout_box, containing_block, measurer, viewport, quirks);
     });
 }
 
@@ -81,6 +87,7 @@ pub fn layout_block_with_measurer(
         containing_block,
         measurer,
         containing_block.content,
+        false,
     );
 }
 
@@ -91,6 +98,7 @@ pub(crate) fn layout_block_with_viewport(
     containing_block: &Dimensions,
     measurer: &dyn TextMeasurer,
     viewport: Rect,
+    quirks: bool,
 ) {
     let cb = containing_block.content;
     calculate_block_width(layout_box, cb.width);
@@ -109,6 +117,7 @@ pub(crate) fn layout_block_with_viewport(
         abs_cb_height: Some(cb.height),
         viewport,
         wrap_long_words: false,
+        quirks,
         memo: &memo,
     };
     let self_pos = self_positioning_context(layout_box, root_pos);

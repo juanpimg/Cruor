@@ -1,11 +1,10 @@
 //! Broken `<img>` layout (WHATWG HTML §4.8.4.3, "updating the image data").
 //!
 //! A browser renders an image it could not fetch, decode or allow as a *broken
-//! image*: an inline box whose content is the `alt` text (plus a 16 px icon) or
-//! nothing at all, never a replaced element with the guessed 300×150 box. The
-//! `render` image stage marks the failure with `megi_layout::BROKEN_IMAGE_SIZE`,
-//! and the box tree turns the element into an ordinary inline box carrying the
-//! `alt` text so the surrounding line flows exactly like Chrome's.
+//! image*: with visible `alt` text an inline box flowing that text; without any
+//! a replaced box carrying Chrome's 16 px broken-image icon as its intrinsic
+//! size (0×0 for `alt=""`) — never the guessed 300×150 box. The `render` image
+//! stage marks the failure with `megi_layout::BROKEN_IMAGE_SIZE`.
 
 use std::collections::HashMap;
 
@@ -24,6 +23,13 @@ fn block_style() -> ComputedStyle {
 
 /// `html > body > p > img`, with the img styled `display: inline` like the UA sheet.
 fn setup(alt: Option<&str>) -> (Document, HashMap<NodeId, ComputedStyle>, NodeId) {
+    setup_with(alt, &[])
+}
+
+fn setup_with(
+    alt: Option<&str>,
+    extra_attrs: &[(&str, &str)],
+) -> (Document, HashMap<NodeId, ComputedStyle>, NodeId) {
     let mut doc = Document::new();
     let html = doc.create_element(Namespace::Html, "html", vec![]);
     let body = doc.create_element(Namespace::Html, "body", vec![]);
@@ -31,6 +37,9 @@ fn setup(alt: Option<&str>) -> (Document, HashMap<NodeId, ComputedStyle>, NodeId
     let mut attributes = vec![Attribute::new("src", "missing.png")];
     if let Some(alt) = alt {
         attributes.push(Attribute::new("alt", alt));
+    }
+    for &(name, value) in extra_attrs {
+        attributes.push(Attribute::new(name, value));
     }
     let img = doc.create_element(Namespace::Html, "img", attributes);
     doc.append_child(doc.root(), html);
@@ -84,6 +93,15 @@ fn find_inline_box(root: &LayoutBox, id: NodeId) -> Option<&LayoutBox> {
         .find_map(|child| find_inline_box(child, id))
 }
 
+fn find_replaced_box(root: &LayoutBox, id: NodeId) -> Option<&LayoutBox> {
+    if matches!(root.box_type, BoxType::Replaced(node) if node == id) {
+        return Some(root);
+    }
+    root.children
+        .iter()
+        .find_map(|child| find_replaced_box(child, id))
+}
+
 #[test]
 fn broken_image_flows_its_alt_text_instead_of_reserving_a_box() {
     let (doc, styles, img) = setup(Some("Rust Logo"));
@@ -114,11 +132,14 @@ fn empty_alt_renders_nothing() {
     sizes.insert(img, BROKEN_IMAGE_SIZE);
 
     let tree = layout(&doc, &styles, &sizes);
-    let inline = find_inline_box(&tree, img).expect("broken image is an inline box");
+    // Exactly-empty alt suppresses Chrome's icon: a 0x0 replaced box.
+    let replaced = find_replaced_box(&tree, img).expect("alt=\"\" stays a replaced box");
+    assert_eq!(replaced.intrinsic_size, Some((0.0, 0.0)));
+    assert_eq!(replaced.dimensions.content.width, 0.0);
+    assert_eq!(replaced.dimensions.content.height, 0.0);
     let mut texts = Vec::new();
-    collect_text(inline, &mut texts);
+    collect_text(&tree, &mut texts);
     assert!(texts.is_empty(), "explicit alt=\"\" paints no content");
-    assert_eq!(inline.dimensions.content.width, 0.0);
 }
 
 #[test]
@@ -128,18 +149,32 @@ fn missing_alt_still_reserves_the_broken_image_icon() {
     sizes.insert(img, BROKEN_IMAGE_SIZE);
 
     let tree = layout(&doc, &styles, &sizes);
-    let inline = find_inline_box(&tree, img).expect("broken image is an inline box");
-    let mut texts = Vec::new();
-    collect_text(inline, &mut texts);
-    assert_eq!(texts, vec!["\u{2003}".to_owned()]);
-    // The em space advances one em; the fallback measurer used by layout tests
-    // reports half an em per character, so only require a positive advance here
-    // (with real fonts the reserved width is the 16 px Chrome uses for the icon).
-    assert!(
-        inline.dimensions.content.width > 0.0,
-        "the icon still occupies space, got {}",
-        inline.dimensions.content.width
-    );
+    // Chrome paints a fixed 16x16 broken-image icon (not em-relative): the box
+    // stays replaced with that intrinsic size.
+    let replaced = find_replaced_box(&tree, img).expect("missing alt stays a replaced box");
+    assert_eq!(replaced.intrinsic_size, Some((16.0, 16.0)));
+    assert_eq!(replaced.dimensions.content.width, 16.0);
+    assert_eq!(replaced.dimensions.content.height, 16.0);
+}
+
+#[test]
+fn broken_icon_folds_size_attributes_at_square_ratio() {
+    // Chrome: width-only 40 -> 40x40 (the icon's 1:1 ratio), both -> exact.
+    let (doc, styles, img) = setup_with(None, &[("width", "40")]);
+    let mut sizes = HashMap::new();
+    sizes.insert(img, BROKEN_IMAGE_SIZE);
+    let tree = layout(&doc, &styles, &sizes);
+    let replaced = find_replaced_box(&tree, img).expect("broken image is a replaced box");
+    assert_eq!(replaced.intrinsic_size, Some((40.0, 40.0)));
+
+    let (doc, styles, img) = setup_with(None, &[("width", "40"), ("height", "30")]);
+    let mut sizes = HashMap::new();
+    sizes.insert(img, BROKEN_IMAGE_SIZE);
+    let tree = layout(&doc, &styles, &sizes);
+    let replaced = find_replaced_box(&tree, img).expect("broken image is a replaced box");
+    assert_eq!(replaced.intrinsic_size, Some((40.0, 30.0)));
+    assert_eq!(replaced.dimensions.content.width, 40.0);
+    assert_eq!(replaced.dimensions.content.height, 30.0);
 }
 
 #[test]

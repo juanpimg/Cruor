@@ -19,9 +19,7 @@ pub(super) struct AdvanceSlot {
 
 impl MeasurerCache {
     pub(super) fn clear_advances(&mut self) {
-        for slot in &mut self.advance_slots {
-            *slot = None;
-        }
+        self.advance_slots.fill(None);
         self.advance_count = 0;
         self.advance_bytes = 0;
     }
@@ -41,21 +39,19 @@ impl MeasurerCache {
         let mask = self.advance_slots.len() - 1;
         let mut index = (hash as usize) & mask;
         loop {
-            match &self.advance_slots[index] {
-                None => return None,
-                Some(slot) => {
-                    if slot.hash == hash
-                        && slot.family_id == family_id
-                        && slot.font_size == font_size
-                        && slot.weight == weight
-                        && slot.italic == italic
-                        && slot.text == text
-                    {
-                        return Some(slot.width);
-                    }
-                    index = (index + 1) & mask;
-                }
+            let Some(slot) = &self.advance_slots[index] else {
+                return None;
+            };
+            if slot.hash == hash
+                && slot.family_id == family_id
+                && slot.font_size == font_size
+                && slot.weight == weight
+                && slot.italic == italic
+                && slot.text == text
+            {
+                return Some(slot.width);
             }
+            index = (index + 1) & mask;
         }
     }
 

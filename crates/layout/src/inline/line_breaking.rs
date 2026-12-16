@@ -14,6 +14,11 @@ pub(crate) struct Line {
     /// candidate for `text-align: justify`; the last line and lines before a forced
     /// break are never justified, CSS 2.2 §16.2).
     pub(crate) justified: bool,
+    /// `true` when this line was terminated by a forced break (`<br>` or a
+    /// preserved newline). The break token itself is consumed by the breaker,
+    /// but `format_line` needs the fact: an empty forced-break line takes its
+    /// owning box's font extents (or the container strut), not zero height.
+    pub(crate) ends_with_forced_break: bool,
 }
 
 /// How a soft wrap opportunity materializes when the line is broken.
@@ -199,6 +204,7 @@ pub(crate) fn break_into_lines(
                 lines.push(Line {
                     tokens: line_tokens,
                     justified: false,
+                    ends_with_forced_break: false,
                 });
             }
             return lines;
@@ -222,6 +228,7 @@ pub(crate) fn break_into_lines(
             lines.push(Line {
                 tokens: line_tokens,
                 justified: false,
+                ends_with_forced_break: true,
             });
             current_width = 0.0;
             first_visible = None;
@@ -299,6 +306,7 @@ pub(crate) fn break_into_lines(
             lines.push(Line {
                 tokens: line_tokens,
                 justified: true,
+                ends_with_forced_break: false,
             });
             // Update the first visible token index after removing `break_index + 1`
             // tokens from the front of `current`.
@@ -319,6 +327,7 @@ pub(crate) fn break_into_lines(
             lines.push(Line {
                 tokens: line_tokens,
                 justified: false,
+                ends_with_forced_break: false,
             });
         }
     }
@@ -392,5 +401,6 @@ pub(crate) fn break_line_to_fit(
     Some(Line {
         tokens: finalize_line(line_tokens),
         justified: true,
+        ends_with_forced_break: false,
     })
 }
