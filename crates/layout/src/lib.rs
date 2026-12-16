@@ -10,6 +10,8 @@ pub mod block;
 pub mod box_tree;
 mod calc;
 mod flex;
+mod fragment;
+mod fragment_layout;
 mod grid;
 pub mod inline;
 mod metadata;
@@ -265,7 +267,11 @@ fn layout_document_with_measurer_and_pseudos_inner(
         );
     }
     if has_overflow_clip {
-        finalize_layout_metadata(&mut root_box, None, None, true);
+        // Servo Book: Layout 2020: box tree → fragment tree → display list.
+        // The metadata pass (layout's paint contract) consumes the fragment
+        // tree, so both the serial and the parallel route share one producer.
+        let fragments = fragment_layout::build(&root_box);
+        finalize_layout_metadata(&mut root_box, &fragments, true);
     } else {
         // No box clips: the only missing metadata is the root stacking context.
         root_box.establishes_stacking_context = true;
