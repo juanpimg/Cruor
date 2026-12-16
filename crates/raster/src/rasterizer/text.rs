@@ -5,15 +5,12 @@ use std::sync::Mutex;
 
 use super::*;
 
-/// Key of a cached shaped run.
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
-pub(crate) struct ShapeKey {
-    pub(crate) text: String,
-    pub(crate) family: String,
-    pub(crate) weight: u16,
-    pub(crate) italic: bool,
-    pub(crate) size_bits: u32,
-}
+/// Shaped-run cache key: a 128-bit dual-stream fingerprint of
+/// (text, family, weight, italic, size bits). Fingerprint equality is
+/// treated as proof of identical shaping inputs, the same trust the CSS
+/// sharing context keys already use (`cascade::sharing`): a collision
+/// would need a 128-bit hash collision over one pass's distinct runs.
+pub(crate) type ShapeKey = u128;
 
 /// One cached glyph mask, trimmed to its inked bounding box.
 pub(crate) struct GlyphMaskEntry {
@@ -41,8 +38,9 @@ pub(crate) const MAX_FACES: usize = 64;
 /// struct only keeps the per-pass face resolution and shaping caches.
 pub(crate) struct TextCache {
     pub(crate) faces: Vec<Font>,
-    /// `post_script_name` → index into `faces` (`u32::MAX` = resolution failed).
-    pub(crate) face_ids: HashMap<String, u32>,
+    /// Face fingerprint (face key + postscript name) → index into `faces`
+    /// (`u32::MAX` = resolution failed).
+    pub(crate) face_ids: HashMap<u128, u32>,
     /// Process-stable mask-cache face id per entry in `faces`; `None` when the
     /// interner is full and that face bypasses the shared cache.
     pub(crate) face_mask_ids: Vec<Option<u32>>,

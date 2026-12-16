@@ -34,6 +34,69 @@ impl GlyphMaskEntry {
     }
 }
 
+/// One step of the dual-stream fingerprint used for the shaped-run and face
+/// caches: two independent 64-bit mixes over the same value stream.
+fn fingerprint_mix(first: &mut u64, second: &mut u64, value: u64) {
+    *first = (*first ^ value)
+        .rotate_left(27)
+        .wrapping_mul(0x9e37_79b9_7f4a_7c15);
+    *second = (*second ^ value.wrapping_add(0x1656_67b1_9e37_79f9))
+        .rotate_left(31)
+        .wrapping_mul(0x94d0_49bb_1331_11eb);
+}
+
+fn fingerprint_text(first: &mut u64, second: &mut u64, value: &str) {
+    let bytes = value.as_bytes();
+    let (chunks, remainder) = bytes.as_chunks::<8>();
+    for chunk in chunks {
+        fingerprint_mix(first, second, u64::from_le_bytes(*chunk));
+    }
+    if !remainder.is_empty() {
+        let mut tail = [0u8; 8];
+        tail[..remainder.len()].copy_from_slice(remainder);
+        fingerprint_mix(
+            first,
+            second,
+            u64::from_le_bytes(tail) ^ ((remainder.len() as u64) << 56),
+        );
+    }
+    fingerprint_mix(first, second, 0xff);
+}
+
+/// Fingerprint of one shaped run's inputs (see [`ShapeKey`]).
+fn shape_fingerprint(
+    text: &str,
+    family: &str,
+    weight: u16,
+    italic: bool,
+    size_bits: u32,
+) -> ShapeKey {
+    let mut first = 0xcbf2_9ce4_8422_2325u64;
+    let mut second = 0x8422_2325_cbf2_9ce4u64;
+    fingerprint_text(&mut first, &mut second, text);
+    fingerprint_text(&mut first, &mut second, family);
+    fingerprint_mix(
+        &mut first,
+        &mut second,
+        u64::from(weight) | (u64::from(italic) << 32) | (u64::from(size_bits) << 33),
+    );
+    (first as u128) << 64 | second as u128
+}
+
+/// Fingerprint of one shaped face reference (database face key + postscript
+/// name); the two fields are length-separated by the mix terminators.
+fn face_fingerprint(info: &megi_fonts::FontRefInfo) -> u128 {
+    let mut first = 0xcbf2_9ce4_8422_2325u64;
+    let mut second = 0x8422_2325_cbf2_9ce4u64;
+    fingerprint_text(
+        &mut first,
+        &mut second,
+        info.face_key.as_deref().unwrap_or(""),
+    );
+    fingerprint_text(&mut first, &mut second, &info.post_script_name);
+    (first as u128) << 64 | second as u128
+}
+
 impl TextCache {
     /// Resolves (and caches) the face of a shaped-run font reference.
     pub(crate) fn face_index(
@@ -46,10 +109,7 @@ impl TextCache {
         // ordering their glyphs differently, so caching by name handed a run
         // shaped from one subset the masks of another (CSS Fonts 4 §4.5). The
         // database face key disambiguates them.
-        let key = match &info.face_key {
-            Some(face_key) => format!("{face_key}|{}", info.post_script_name),
-            None => info.post_script_name.clone(),
-        };
+        let key = face_fingerprint(info);
         if let Some(&index) = self.face_ids.get(&key) {
             return (index != u32::MAX).then_some(index);
         }
@@ -88,13 +148,13 @@ impl TextCache {
         font_italic: bool,
         font_size: f32,
     ) -> Option<Arc<ShapedRun>> {
-        let key = ShapeKey {
-            text: text.to_string(),
-            family: font_family.to_string(),
-            weight: font_weight,
-            italic: font_italic,
-            size_bits: font_size.to_bits(),
-        };
+        let key = shape_fingerprint(
+            text,
+            font_family,
+            font_weight,
+            font_italic,
+            font_size.to_bits(),
+        );
         if let Some(run) = self.shaped.get(&key) {
             self.stats.shaped_run_hits += 1;
             return Some(Arc::clone(run));
@@ -105,19 +165,23 @@ impl TextCache {
             // letting distinct family strings grow without bound (#656).
             self.families.clear();
         }
-        let families = self
-            .families
-            .entry(font_family.to_string())
-            .or_insert_with(|| {
-                let mut families = megi_fonts::db::parse_font_families(font_family);
-                // CSS Fonts §5.2: an unavailable explicit family falls back to the
-                // UA default face instead of the 8x8 bitmap stub (#1976). Blink's
-                // default is "Times New Roman"; an authored generic still wins.
-                megi_fonts::db::ensure_chrome_default_fallback(&mut families);
-                megi_fonts::db::ensure_generic_fallback(&mut families);
-                families
-            })
-            .clone();
+        // Borrow the parsed family list in place: the previous entry-API
+        // shape allocated the key string on every call and cloned the whole
+        // family list on every miss.
+        let families = if let Some(existing) = self.families.get_mut(font_family) {
+            existing
+        } else {
+            let mut parsed = megi_fonts::db::parse_font_families(font_family);
+            // CSS Fonts §5.2: an unavailable explicit family falls back to the
+            // UA default face instead of the 8x8 bitmap stub (#1976). Blink's
+            // default is "Times New Roman"; an authored generic still wins.
+            megi_fonts::db::ensure_chrome_default_fallback(&mut parsed);
+            megi_fonts::db::ensure_generic_fallback(&mut parsed);
+            self.families.insert(font_family.to_string(), parsed);
+            self.families
+                .get_mut(font_family)
+                .expect("family list just inserted")
+        };
         let family_refs: Vec<&str> = families.iter().map(String::as_str).collect();
         let style = if font_italic {
             FontsFontStyle::Italic

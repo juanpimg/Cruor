@@ -2702,6 +2702,24 @@ más al arrancar); total pareado neutro dentro del ruido. Tests:
 `megi-fonts`, `megi-layout --lib`, `megi-render --lib` (197/197) y los de
 paridad visual HN/rust_launch OK; `check_arch.py` OK.
 
+### Ronda 94: raster — claves fingerprint u128 en las cachés de texto
+
+`TextCache::shape` construía dos `String` por llamada (texto y familia) y
+hasheaba ambas con SipHash antes de sondear; en miss además clonaba la
+lista de familias entera, y `face_index` hacía un `format!` por run. Las
+dos cachés pasan a clave fingerprint u128 de doble stream sobre las
+mismas entradas (con la misma confianza que las claves de contexto del
+sharing CSS: igualdad de fingerprint = mismas entradas de shaping), y la
+lista de familias se toma prestada in-place con `get_mut` (sin clon por
+miss ni alloc de clave por llamada).
+
+Medición pareada en IANA (30 pares, dos muestras): fase `raster` mediana
+pareada **−0,33/−0,42 ms** y media −0,39/−0,52 ms en ambas (dirección
+consistente); corpus raster −0,14/−0,30 ms. Corpus **0/100** píxeles
+distintos, IANA/tokio idénticos. Es una ganancia pequeña pero repetida en
+tres pasadas, más la eliminación de ~12k allocs por render. Tests
+`megi-raster --lib` OK; clippy limpio.
+
 ### Fidelidad frente a otros navegadores (medido, sin cambio de código)
 
 Capturas a 1024×768 de Megi, Chrome 159 y Firefox 153 ESR sobre iana/tokio/
@@ -2749,6 +2767,12 @@ con suelo comparable al de Firefox-vs-Chrome (19,1% de píxeles oscuros).
 
 ### Experimentos estructurales descartados (medidos y revertidos)
 
+- **Adler-32 SWAR en el encoder PNG**: micro-benchmark en el mismo binario
+  (3,15 MB, 300 iteraciones × 3): la implementación actual por iteradores
+  desenrollados tarda 2,78 ms; las variantes con carga `u64` y extracción
+  por shifts, 4,11 ms (8 bytes/iter) y 4,69 ms (32 bytes/iter). LLVM ya
+  genera buen código desde la forma por iteradores; el SWAR manual es más
+  lento en este host. Descartado sin cambio.
 - **Memoización de candidatos CSS por fingerprint del sujeto**: se medía la
   lista pre-prune de `collect_cached` por fingerprint dual-stream (namespace,
   tag, atributos en orden con presencia de prefijo) y se podaba por elemento
