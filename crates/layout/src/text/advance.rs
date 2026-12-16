@@ -9,12 +9,43 @@ use std::hash::Hasher;
 #[derive(Clone)]
 pub(super) struct AdvanceSlot {
     hash: u64,
-    text: String,
+    text: AdvanceText,
     family_id: u64,
     font_size: u32,
     weight: u16,
     italic: bool,
     width: f32,
+}
+
+/// Slot text storage: words are short, so texts up to 24 bytes live inline
+/// in the slot (probe comparisons then read the slot itself instead of
+/// chasing a heap allocation per hit); longer texts stay heap-owned.
+#[derive(Clone)]
+enum AdvanceText {
+    Inline { len: u8, bytes: [u8; 24] },
+    Heap(String),
+}
+
+impl AdvanceText {
+    fn from_owned(text: String) -> Self {
+        if text.len() <= 24 {
+            let mut bytes = [0u8; 24];
+            bytes[..text.len()].copy_from_slice(text.as_bytes());
+            AdvanceText::Inline {
+                len: text.len() as u8,
+                bytes,
+            }
+        } else {
+            AdvanceText::Heap(text)
+        }
+    }
+
+    fn matches(&self, text: &str) -> bool {
+        match self {
+            AdvanceText::Inline { len, bytes } => &bytes[..*len as usize] == text.as_bytes(),
+            AdvanceText::Heap(heap) => heap == text,
+        }
+    }
 }
 
 impl MeasurerCache {
@@ -47,7 +78,7 @@ impl MeasurerCache {
                 && slot.font_size == font_size
                 && slot.weight == weight
                 && slot.italic == italic
-                && slot.text == text
+                && slot.text.matches(text)
             {
                 return Some(slot.width);
             }
@@ -90,7 +121,7 @@ impl MeasurerCache {
                 None => {
                     self.advance_slots[index] = Some(AdvanceSlot {
                         hash,
-                        text,
+                        text: AdvanceText::from_owned(text),
                         family_id,
                         font_size,
                         weight,
@@ -107,7 +138,7 @@ impl MeasurerCache {
                         && slot.font_size == font_size
                         && slot.weight == weight
                         && slot.italic == italic
-                        && slot.text == text =>
+                        && slot.text.matches(&text) =>
                 {
                     slot.width = width;
                     return;
@@ -133,4 +164,27 @@ fn advance_hash(text: &str, family_id: u64, font_size: u32, weight: u16, italic:
     hash = hash.wrapping_mul(0xbf58_476d_1ce4_e5b9);
     hash ^= hash >> 32;
     hash
+}
+
+#[cfg(test)]
+mod tests {
+    use super::AdvanceText;
+
+    #[test]
+    fn inline_text_matches_at_and_below_the_boundary() {
+        let short = AdvanceText::from_owned("overflow-wrap".to_string());
+        assert!(short.matches("overflow-wrap"));
+        assert!(!short.matches("overflow-wrapx"));
+        assert!(!short.matches("overflow-wra"));
+
+        let exact = AdvanceText::from_owned("a".repeat(24));
+        assert!(matches!(exact, AdvanceText::Inline { len: 24, .. }));
+        assert!(exact.matches(&"a".repeat(24)));
+        assert!(!exact.matches(&"a".repeat(23)));
+
+        let long = AdvanceText::from_owned("a".repeat(25));
+        assert!(matches!(long, AdvanceText::Heap(_)));
+        assert!(long.matches(&"a".repeat(25)));
+        assert!(!long.matches(&"a".repeat(24)));
+    }
 }

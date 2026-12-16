@@ -2720,6 +2720,21 @@ distintos, IANA/tokio idénticos. Es una ganancia pequeña pero repetida en
 tres pasadas, más la eliminación de ~12k allocs por render. Tests
 `megi-raster --lib` OK; clippy limpio.
 
+### Ronda 95: layout — texto inline (≤24B) en las slots de la caché de advances
+
+Cada probe del measurer comparaba contra un `String` heap-allocated
+dereferenciado desde su slot. Los textos de hasta 24 bytes (la inmensa
+mayoría de palabras/filas) viven ahora inline en la propia slot
+(`AdvanceText::Inline`), con fallback heap para textos largos; la
+comparación sigue siendo exacta byte a byte y los anchos cacheados son
+idénticos por construcción.
+
+Medición pareada en IANA (30 pares, dos muestras): fase `layout` mediana
+pareada **−1,80/−0,91 ms** y media −7,90/−2,77 ms (dirección consistente;
+la magnitud exacta queda dentro del ruido del host). Corpus **0/100**
+píxeles distintos, IANA/tokio idénticos. Tests `megi-layout --lib` OK
+(incluye test de frontera 24/25 bytes); clippy limpio.
+
 ### Fidelidad frente a otros navegadores (medido, sin cambio de código)
 
 Capturas a 1024×768 de Megi, Chrome 159 y Firefox 153 ESR sobre iana/tokio/
