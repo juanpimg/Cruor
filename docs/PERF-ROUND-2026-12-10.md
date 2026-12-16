@@ -2847,6 +2847,22 @@ mediana pareada **−5,24/−6,08 ms** (medias −7,31/−6,15). Corpus **0/100*
 píxeles distintos, IANA/tokio idénticos. Tests `megi-html` completos y
 `megi-core` OK; clippy limpio en ambos crates.
 
+### Ronda 102: html — reserva inicial del vector de atributos en start tags
+
+Desglose medido del tokenizer `step` (~53 ms): `BeforeAttributeName`
+26,5 ms (16.760 llamadas, incluye el run fusionado de nombre y el
+`finish_attribute` anterior) y `Data` 25,2 ms (50.980 llamadas ≈ tags,
+con la apertura fusionada). El vector de atributos de cada start tag
+crecía 1→2→4 con reallocaciones por tag; `PendingTag::new_start` ahora
+lo reserva con capacidad 4 (los tags típicos llevan 1–4 atributos). Solo
+capacidad: el contenido y el orden no cambian.
+
+Medición pareada en IANA (30 pares, dos muestras): `decode_parse`
+mediana pareada **−0,87/−1,97 ms** (medias −2,06/−3,75). Corpus **0/100**
+píxeles distintos, IANA/tokio idénticos. Es una ganancia pequeña pero
+repetida en ambas muestras, a costa de una asignación para los tags sin
+atributos. Tests `megi-html` completos OK.
+
 ### Fidelidad frente a otros navegadores (medido, sin cambio de código)
 
 Capturas a 1024×768 de Megi, Chrome 159 y Firefox 153 ESR sobre iana/tokio/

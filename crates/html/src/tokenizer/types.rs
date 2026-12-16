@@ -268,7 +268,9 @@ impl PendingTag {
             is_end_tag: false,
             name: String::new(),
             self_closing: false,
-            attributes: Vec::new(),
+            // Typical tags carry 1-4 attributes; reserving once avoids the
+            // 1->2->4 growth reallocations of the attributes vector.
+            attributes: Vec::with_capacity(4),
             attribute_names: None,
             current_attr_name: String::new(),
             current_attr_value: Vec::new(),
