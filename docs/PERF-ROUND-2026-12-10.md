@@ -2997,6 +2997,16 @@ el único que empeora). Neto mejor que R106 y que R107. Desactivada la
 variable, la salida sigue byte-idéntica (md5), goldens intactos;
 `megi-fonts` 36 tests en verde, clippy limpio, `check_arch` OK.
 
+R109: blue zones completas y métricas cacheadas. Se añaden baseline y
+descendente a las filas alineadas (antes solo x-height y cap-height) y las
+métricas OS/2 se parsean una sola vez por font (`Arc<OnceLock>` compartido
+entre clones) en vez de por glifo. Nuevos diffs vs Chrome: example 0,8582%
+(0,6016), iana **13,4369%** (9,9227), tokio 12,4363% (11,5721). Suma neta
+mejor que R108 (26,73 vs 26,80) pero example y tokio empeoran ligeramente
+y iana mejora 0,11 pp; se mantiene por la regla de mejora neta,
+documentando el reparto desigual. Desactivada la variable, la salida
+sigue byte-idéntica (md5), goldens intactos.
+
 ### Fidelidad frente a otros navegadores (medido, sin cambio de código)
 
 Capturas a 1024×768 de Megi, Chrome 159 y Firefox 153 ESR sobre iana/tokio/

@@ -28,6 +28,10 @@ pub struct Font {
     /// Empty means the descriptor was absent or invalid, which is the initial
     /// value `U+0-10FFFF`: the face covers every codepoint.
     unicode_ranges: Arc<[(u32, u32)]>,
+    /// OS/2 blue-zone heights (baseline, x-height, cap-height, descender) in
+    /// font units, parsed once per face on first use by the experimental Y
+    /// autohint. Shared through `Arc` so clones inherit the cached values.
+    blue_heights: Arc<std::sync::OnceLock<[Option<f32>; 4]>>,
 }
 
 impl std::fmt::Debug for Font {
@@ -83,6 +87,7 @@ impl Font {
             info,
             units_per_em,
             unicode_ranges,
+            blue_heights: Arc::new(std::sync::OnceLock::new()),
         })
     }
 
@@ -570,7 +575,8 @@ impl Font {
             let scale_factor = scaled.scale_factor();
             let position = ab_glyph::point(frac_x, 0.0);
             let blue_heights = self.blue_heights();
-            if crate::autohint::snap_y(&mut outline, scale_factor, position, bounds, blue_heights) {
+            if crate::autohint::snap_y(&mut outline, scale_factor, position, bounds, &blue_heights)
+            {
                 crate::autohint::rasterize(
                     &outline,
                     scale_factor,
@@ -607,16 +613,21 @@ impl Font {
 }
 
 impl Font {
-    /// OS/2 x-height and cap-height in font units (blue-zone candidates for
-    /// the experimental Y autohint). `None` when the font lacks them.
-    fn blue_heights(&self) -> (Option<f32>, Option<f32>) {
-        let Ok(face) = TtfFace::parse(&self.data, self.index) else {
-            return (None, None);
-        };
-        (
-            face.x_height().map(f32::from),
-            face.capital_height().map(f32::from),
-        )
+    /// Baseline, x-height, cap-height and descender in font units: the
+    /// blue-zone rows the experimental Y autohint aligns. Parsed once per
+    /// face and shared across clones; entries the font lacks stay `None`.
+    fn blue_heights(&self) -> [Option<f32>; 4] {
+        *self.blue_heights.get_or_init(|| {
+            let Ok(face) = TtfFace::parse(&self.data, self.index) else {
+                return [None; 4];
+            };
+            [
+                Some(0.0),
+                face.x_height().map(f32::from),
+                face.capital_height().map(f32::from),
+                Some(f32::from(face.descender())),
+            ]
+        })
     }
 }
 

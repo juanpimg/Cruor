@@ -53,7 +53,7 @@ pub(crate) fn snap_y(
     scale: ab_glyph::PxScaleFactor,
     position: Point,
     px_bounds: Rect,
-    blue_heights: (Option<f32>, Option<f32>),
+    blue_heights: &[Option<f32>],
 ) -> bool {
     let v_factor = -scale.vertical;
     if !v_factor.is_finite() || v_factor == 0.0 {
@@ -131,8 +131,8 @@ pub(crate) fn snap_y(
     // does the same with its blue zones). Stem constraints are then inserted
     // only where they keep the map monotone.
     let mut monotone: Vec<(f32, f32)> = Vec::with_capacity(constraints.len() + 2);
-    for height in [blue_heights.0, blue_heights.1].into_iter().flatten() {
-        let old = to_px(height);
+    for height in blue_heights.iter().flatten() {
+        let old = to_px(*height);
         let new = old.round();
         if (old - new).abs() > 0.02 {
             insert_monotone(&mut monotone, (old, new));
@@ -322,7 +322,7 @@ mod tests {
             min: Point { x: 0.0, y: 10.0 },
             max: Point { x: 10.0, y: 12.0 },
         };
-        assert!(snap_y(&mut outline, scale, position, bounds, (None, None)));
+        assert!(snap_y(&mut outline, scale, position, bounds, &[]));
         let ys: Vec<f32> = outline
             .curves
             .iter()
@@ -370,6 +370,6 @@ mod tests {
             min: Point { x: 0.0, y: 10.0 },
             max: Point { x: 10.0, y: 11.0 },
         };
-        assert!(!snap_y(&mut outline, scale, position, bounds, (None, None)));
+        assert!(!snap_y(&mut outline, scale, position, bounds, &[]));
     }
 }
