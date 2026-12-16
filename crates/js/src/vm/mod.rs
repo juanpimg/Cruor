@@ -114,6 +114,7 @@ pub mod lexer;
 mod lexer_helpers;
 mod lexer_numbers;
 mod lexer_punct;
+pub mod native_ids;
 mod parse_numbers;
 pub mod parser;
 mod parser_async;
