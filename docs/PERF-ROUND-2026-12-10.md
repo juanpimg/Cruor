@@ -2934,6 +2934,17 @@ con suelo comparable al de Firefox-vs-Chrome (19,1% de píxeles oscuros).
 
 ### Experimentos estructurales descartados (medidos y revertidos)
 
+- **Helper intrínseco especializado para celdas inline-chain (fase A)**:
+  desglose medido del walk genérico (~15ms): texto ~5ms, edges ~1,4ms,
+  replaced ~1,2ms, resto en el overhead del brazo InlineNode
+  (contributing-range, dispatch, acumulación). Se implementó un helper
+  que replica la agregación genérica para la forma
+  `cell > span > (span > img, texto)` delegando las hojas en
+  `measure_subtree`: correcto (corpus **0/100**, IANA idéntico) pero sin
+  ganancia demostrable en dos muestras pareadas de 30 pares (`layout`
+  +1,16/+0,69 ms medianas): el walk genérico ya ejecuta las hojas por la
+  misma ruta y el overhead de dispatch ahorrado queda bajo el ruido del
+  host. Revertido tras la medición.
 - **Fast path de una línea para celdas col0 (builder directo)**: se
   implementó un builder estrecho que reutiliza `collect_inline_tokens`,
   `finalize_line`, `compute_line_extents` y `push_text_fragment` reales y
