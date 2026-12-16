@@ -53,7 +53,7 @@ pub(crate) fn build_form_submission(
         let Some(name) = el.get_attribute("name").filter(|n| !n.is_empty()) else {
             continue;
         };
-        match el.local_name.as_str() {
+        match doc.name_str(el.local_name) {
             "input" => {
                 let ty = input_type(doc, id);
                 if matches!(
@@ -84,7 +84,7 @@ pub(crate) fn build_form_submission(
                 let mut first_val = None;
                 for child in doc.children_ids(id) {
                     if let Some(opt) = doc.node(child).as_element()
-                        && opt.local_name == "option"
+                        && doc.name_str(opt.local_name) == "option"
                     {
                         let v = opt
                             .get_attribute("value")

@@ -97,7 +97,7 @@ fn heading_level(document: &Document, node: NodeId) -> Option<u8> {
     let tag = document
         .try_node(node)
         .and_then(|node| node.as_element())
-        .map(|element| element.local_name.as_str())?;
+        .map(|element| document.name_str(element.local_name))?;
     match tag {
         "h1" => Some(1),
         "h2" => Some(2),

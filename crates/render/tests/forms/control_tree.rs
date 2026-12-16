@@ -47,7 +47,7 @@ fn replaced_for_tag<'a>(
                 .document
                 .node(*id)
                 .as_element()
-                .is_some_and(|el| el.local_name == tag) =>
+                .is_some_and(|el| out.document.name_str(el.local_name) == tag) =>
         {
             return Some(node);
         }
@@ -89,7 +89,7 @@ fn select_label_stays_unmarked_and_unrelated_controls_generate_no_text() {
         .iter()
         .filter(|box_| {
             matches!(box_.box_type, BoxType::Replaced(id)
-                if out.document.node(id).as_element().is_some_and(|el| el.local_name == "input"))
+                if out.document.node(id).as_element().is_some_and(|el| out.document.name_str(el.local_name) == "input"))
         })
         .collect();
     assert_eq!(inputs.len(), 3, "three input boxes in the tree");
@@ -117,7 +117,8 @@ fn replaced_input_by_id<'a>(
 ) -> Option<&'a LayoutBox> {
     if let BoxType::Replaced(node_id) = node.box_type
         && out.document.node(node_id).as_element().is_some_and(|el| {
-            el.local_name == "input" && el.get_attribute("id").as_deref() == Some(id)
+            out.document.name_str(el.local_name) == "input"
+                && el.get_attribute("id").as_deref() == Some(id)
         })
     {
         return Some(node);

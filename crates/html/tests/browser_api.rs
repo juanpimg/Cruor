@@ -17,7 +17,7 @@ fn element_names(doc: &Document, parent: megi_html::NodeId) -> Vec<String> {
         .filter_map(|child| {
             doc.node(child)
                 .as_element()
-                .map(|element| element.local_name.clone())
+                .map(|element| doc.name_str(element.local_name).to_owned())
         })
         .collect()
 }

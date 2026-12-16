@@ -268,15 +268,13 @@ pub(super) fn handle_interface_api(
         ID_LOCAL_NAME_GET => {
             let name = node_from_value(this_val, &vm.heap)
                 .and_then(|nid| {
-                    doc.lock()
-                        .unwrap_or_else(PoisonError::into_inner)
-                        .try_node(nid)
-                        .map(|node| match &node.kind {
-                            NodeKind::Element(element) => element.local_name.clone(),
-                            NodeKind::Text(_) => "#text".to_owned(),
-                            NodeKind::Comment(_) => "#comment".to_owned(),
-                            _ => String::new(),
-                        })
+                    let guard = doc.lock().unwrap_or_else(PoisonError::into_inner);
+                    guard.try_node(nid).map(|node| match &node.kind {
+                        NodeKind::Element(element) => guard.name_str(element.local_name).to_owned(),
+                        NodeKind::Text(_) => "#text".to_owned(),
+                        NodeKind::Comment(_) => "#comment".to_owned(),
+                        _ => String::new(),
+                    })
                 })
                 .unwrap_or_default();
             Value::Str(vm.heap.intern(&name))
@@ -403,7 +401,7 @@ fn upgrade_incumbent(
         let guard = doc.lock().unwrap_or_else(PoisonError::into_inner);
         match guard.try_node(nid).and_then(|node| node.as_element()) {
             Some(element) => (
-                element.local_name.to_ascii_lowercase(),
+                guard.name_str(element.local_name).to_ascii_lowercase(),
                 element.get_attribute("is"),
             ),
             None => return throw_named(vm, "TypeError", "Illegal constructor"),

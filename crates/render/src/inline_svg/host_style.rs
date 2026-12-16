@@ -99,7 +99,9 @@ fn standalone_collection(document: &Document) -> megi_css::StyleCollection {
         let Some(element) = document.node(node_id).as_element() else {
             continue;
         };
-        if element.namespace != megi_core::Namespace::Html || element.local_name != "style" {
+        if element.namespace != megi_core::Namespace::Html
+            || document.name_str(element.local_name) != "style"
+        {
             continue;
         }
         style_elements += 1;

@@ -244,7 +244,7 @@ mod tests {
         let doc = build_document();
         let html = query_selector(&doc, "html").expect("html");
         assert_eq!(
-            doc.node(html).as_element().expect("element").local_name,
+            doc.name_str(doc.node(html).as_element().expect("element").local_name),
             "html"
         );
 

@@ -69,7 +69,10 @@ impl Document {
     /// Returns `None` when `slot` is not an HTML `<slot>`.
     pub fn slot_name(&self, slot: NodeId) -> Option<String> {
         let element = self.try_node(slot)?.as_element()?;
-        if element.namespace != Namespace::Html || !element.local_name.eq_ignore_ascii_case("slot")
+        if element.namespace != Namespace::Html
+            || !self
+                .name_str(element.local_name)
+                .eq_ignore_ascii_case("slot")
         {
             return None;
         }

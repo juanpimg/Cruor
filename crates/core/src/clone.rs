@@ -136,9 +136,9 @@ impl Document {
     /// fragment: WHATWG HTML §13.2.6.4 gives every cloned HTML `<template>` its own.
     /// Shared with the budget precheck so the two cannot diverge (#2299).
     fn clone_needs_contents_slot(&self, node_id: NodeId) -> bool {
-        self.node(node_id)
-            .as_element()
-            .is_some_and(|el| el.namespace == Namespace::Html && el.local_name == "template")
+        self.node(node_id).as_element().is_some_and(|el| {
+            el.namespace == Namespace::Html && self.name_str(el.local_name) == "template"
+        })
     }
 
     /// Allocates a shallow clone of `node_id` (no children) in `O(1)` arena allocations.

@@ -56,6 +56,10 @@ pub fn patch_control_node(
     focus: bool,
     active: bool,
 ) -> bool {
+    let is_textarea_name = document
+        .try_node(node_id)
+        .and_then(|n| n.as_element())
+        .is_some_and(|el| document.name_str(el.local_name) == "textarea");
     let (changed, is_textarea) = {
         let Some(node) = document.try_node_mut(node_id) else {
             return false;
@@ -91,7 +95,7 @@ pub fn patch_control_node(
                 changed = true;
             }
         }
-        (changed, element.local_name == "textarea")
+        (changed, is_textarea_name)
     };
     let mut total_changed = changed;
     if is_textarea && let Some(val) = value {

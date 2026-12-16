@@ -79,7 +79,9 @@ impl Document {
         let (parent_id, parent_slot) = match &self.nodes[parent_slot].kind {
             NodeKind::Element(el)
                 if el.namespace == crate::Namespace::Html
-                    && el.local_name.eq_ignore_ascii_case("template")
+                    && self
+                        .name_str(el.local_name)
+                        .eq_ignore_ascii_case("template")
                     && el.template_contents.is_some() =>
             {
                 let frag = el.template_contents.expect("checked above");
@@ -150,7 +152,9 @@ impl Document {
         let (parent_id, parent_slot) = match &self.nodes[parent_slot].kind {
             NodeKind::Element(el)
                 if el.namespace == crate::Namespace::Html
-                    && el.local_name.eq_ignore_ascii_case("template")
+                    && self
+                        .name_str(el.local_name)
+                        .eq_ignore_ascii_case("template")
                     && el.template_contents.is_some() =>
             {
                 let frag = el.template_contents.expect("checked above");
@@ -294,7 +298,9 @@ impl Document {
         let (parent_id, parent_slot) = match &self.nodes[parent_slot].kind {
             NodeKind::Element(el)
                 if el.namespace == crate::Namespace::Html
-                    && el.local_name.eq_ignore_ascii_case("template")
+                    && self
+                        .name_str(el.local_name)
+                        .eq_ignore_ascii_case("template")
                     && el.template_contents.is_some() =>
             {
                 let frag = el.template_contents.expect("checked above");

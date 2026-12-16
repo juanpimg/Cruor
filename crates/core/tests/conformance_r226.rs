@@ -54,7 +54,7 @@ fn insert_before_child_preserves_order() {
             document
                 .node(id)
                 .as_element()
-                .map(|e| e.local_name.as_str())
+                .map(|e| document.name_str(e.local_name))
         })
         .collect();
     assert_eq!(order, vec!["a", "c", "b"]);

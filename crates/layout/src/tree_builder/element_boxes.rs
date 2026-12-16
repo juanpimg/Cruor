@@ -9,9 +9,9 @@ use super::super::*;
 use super::super::cache::{CounterScope, StyleCache};
 
 /// Returns `true` if the node is an HTML `<br>` element.
-pub(super) fn is_html_br(node: &megi_core::Node) -> bool {
+pub(super) fn is_html_br(doc: &Document, node: &megi_core::Node) -> bool {
     node.as_element().is_some_and(|el| {
-        el.namespace == Namespace::Html && el.local_name.eq_ignore_ascii_case("br")
+        el.namespace == Namespace::Html && doc.name_str(el.local_name).eq_ignore_ascii_case("br")
     })
 }
 
@@ -28,7 +28,8 @@ pub(super) fn select_control_content(doc: &Document, select_id: NodeId) -> (Stri
     while let Some(id) = option_id {
         let option = doc.node(id);
         let is_option = option.as_element().is_some_and(|el| {
-            el.namespace == Namespace::Html && el.local_name.eq_ignore_ascii_case("option")
+            el.namespace == Namespace::Html
+                && doc.name_str(el.local_name).eq_ignore_ascii_case("option")
         });
         if is_option {
             let mut label = String::new();
@@ -74,7 +75,11 @@ const PLACEHOLDER_MARKER: char = '\u{E001}';
 /// layout tree, not the document.
 pub(super) fn input_control_text(doc: &Document, input_id: NodeId) -> Option<String> {
     let element = doc.node(input_id).as_element()?;
-    if element.namespace != Namespace::Html || !element.local_name.eq_ignore_ascii_case("input") {
+    if element.namespace != Namespace::Html
+        || !doc
+            .name_str(element.local_name)
+            .eq_ignore_ascii_case("input")
+    {
         return None;
     }
     let type_attribute = element

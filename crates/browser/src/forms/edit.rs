@@ -390,7 +390,7 @@ pub fn patch_control(
         && document
             .node(target)
             .as_element()
-            .is_some_and(|element| element.local_name == "textarea")
+            .is_some_and(|element| document.name_str(element.local_name) == "textarea")
     {
         changed |= set_text_content(document, target, value);
     }

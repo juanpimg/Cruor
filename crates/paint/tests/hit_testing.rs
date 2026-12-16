@@ -235,7 +235,7 @@ fn test_find_link_at_span_inside_anchor() {
         let mut found = None;
         while let Some(node) = stack.pop() {
             if let Some(element) = document.node(node).as_element()
-                && element.local_name == "a"
+                && document.name_str(element.local_name) == "a"
             {
                 found = Some(node);
                 break;

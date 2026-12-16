@@ -83,10 +83,10 @@ pub(crate) fn is_text_input(doc: &Document, id: NodeId) -> bool {
     let Some(el) = doc.node(id).as_element() else {
         return false;
     };
-    if el.local_name == "textarea" {
+    if doc.name_str(el.local_name) == "textarea" {
         return true;
     }
-    if el.local_name != "input" {
+    if doc.name_str(el.local_name) != "input" {
         return false;
     }
     let ty = el
@@ -126,7 +126,7 @@ pub(crate) fn cursor_for_node(doc: &Document, start: NodeId) -> CursorKind {
                 return CursorKind::Text;
             }
             if matches!(
-                el.local_name.as_str(),
+                doc.name_str(el.local_name),
                 "a" | "button" | "select" | "input" | "label"
             ) || el.get_attribute("onclick").is_some()
                 || el.get_attribute("role").as_deref() == Some("button")
@@ -143,7 +143,7 @@ pub(crate) fn find_ancestor_tag(doc: &Document, start: NodeId, tags: &[&str]) ->
     let mut cur = Some(start);
     while let Some(id) = cur {
         if let Some(el) = doc.node(id).as_element()
-            && tags.contains(&el.local_name.as_str())
+            && tags.contains(&doc.name_str(el.local_name))
         {
             return Some(id);
         }
@@ -165,7 +165,7 @@ pub(crate) fn resolve_label_control(doc: &Document, label_id: NodeId) -> Option<
     while let Some(id) = stack.pop() {
         if let Some(el) = doc.node(id).as_element()
             && matches!(
-                el.local_name.as_str(),
+                doc.name_str(el.local_name),
                 "input" | "textarea" | "select" | "button"
             )
         {
@@ -221,7 +221,7 @@ pub(crate) fn select_radio(doc: &mut Document, target: NodeId) {
         let form = find_ancestor_tag(doc, target, &["form"]);
         for id in all_elements(doc) {
             let same_group = doc.node(id).as_element().is_some_and(|el| {
-                el.local_name == "input"
+                doc.name_str(el.local_name) == "input"
                     && input_type(doc, id) == "radio"
                     && el.get_attribute("name").as_deref() == Some(group.as_str())
             });
@@ -246,7 +246,7 @@ pub(crate) fn cycle_select(doc: &mut Document, select_id: NodeId) -> bool {
         if doc
             .node(id)
             .as_element()
-            .is_some_and(|el| el.local_name == "option")
+            .is_some_and(|el| doc.name_str(el.local_name) == "option")
         {
             options.push(id);
         } else {
@@ -281,10 +281,10 @@ pub(crate) fn cycle_select(doc: &mut Document, select_id: NodeId) -> bool {
 }
 
 pub(crate) fn append_text(doc: &mut Document, id: NodeId, text: &str) -> bool {
-    let Some(tag) = doc.node(id).as_element().map(|el| el.local_name.clone()) else {
+    let Some(tag) = doc.node(id).as_element().map(|el| el.local_name) else {
         return false;
     };
-    if tag == "input" {
+    if doc.name_str(tag) == "input" {
         let mut val = doc
             .node(id)
             .as_element()
@@ -295,7 +295,7 @@ pub(crate) fn append_text(doc: &mut Document, id: NodeId, text: &str) -> bool {
             el.set_attribute(Attribute::new("value", val), true);
             return true;
         }
-    } else if tag == "textarea" {
+    } else if doc.name_str(tag) == "textarea" {
         let mut current = doc.text_content(id);
         current.push_str(text);
         replace_element_text(doc, id, &current);
@@ -305,10 +305,10 @@ pub(crate) fn append_text(doc: &mut Document, id: NodeId, text: &str) -> bool {
 }
 
 pub(crate) fn backspace_text(doc: &mut Document, id: NodeId) -> bool {
-    let Some(tag) = doc.node(id).as_element().map(|el| el.local_name.clone()) else {
+    let Some(tag) = doc.node(id).as_element().map(|el| el.local_name) else {
         return false;
     };
-    if tag == "input" {
+    if doc.name_str(tag) == "input" {
         let mut val = doc
             .node(id)
             .as_element()
@@ -321,7 +321,7 @@ pub(crate) fn backspace_text(doc: &mut Document, id: NodeId) -> bool {
             el.set_attribute(Attribute::new("value", val), true);
             return true;
         }
-    } else if tag == "textarea" {
+    } else if doc.name_str(tag) == "textarea" {
         let mut current = doc.text_content(id);
         if current.pop().is_none() {
             return false;
@@ -347,12 +347,12 @@ pub(crate) fn reset_form(doc: &mut Document, form_id: NodeId) {
             continue;
         }
         if is_text_input(doc, id) {
-            let tag = doc.node(id).as_element().map(|el| el.local_name.clone());
-            if tag.as_deref() == Some("input")
+            let tag = doc.node(id).as_element().map(|el| el.local_name);
+            if tag.is_some_and(|t| doc.name_str(t) == "input")
                 && let Some(el) = doc.node_mut(id).as_element_mut()
             {
                 el.set_attribute(Attribute::new("value", ""), true);
-            } else if tag.as_deref() == Some("textarea") {
+            } else if tag.is_some_and(|t| doc.name_str(t) == "textarea") {
                 replace_element_text(doc, id, "");
             }
         } else if matches!(input_type(doc, id).as_str(), "checkbox" | "radio")

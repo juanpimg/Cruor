@@ -92,7 +92,7 @@ mod tests {
         document
             .node(node)
             .as_element()
-            .map(|element| element.local_name.clone())
+            .map(|element| document.name_str(element.local_name).to_owned())
             .unwrap_or_default()
     }
 

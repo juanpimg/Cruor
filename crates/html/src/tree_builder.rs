@@ -67,7 +67,9 @@ mod robustness_regression_tests {
             if let Some(el) = tb.doc.node(node_id).as_element()
                 && el.namespace == Namespace::Html
             {
-                *expected.entry(el.local_name.clone()).or_insert(0) += 1;
+                *expected
+                    .entry(tb.doc.name_str(el.local_name).to_owned())
+                    .or_insert(0) += 1;
             }
         }
         assert_eq!(
@@ -202,17 +204,20 @@ mod robustness_regression_tests {
         }
 
         let default_boundary =
-            |el: &megi_core::ElementData| scope_boundary(el, DEFAULT_SCOPE_ELEMENTS, &[]);
-        let button_boundary =
-            |el: &megi_core::ElementData| scope_boundary(el, DEFAULT_SCOPE_ELEMENTS, &["button"]);
-        let list_boundary =
-            |el: &megi_core::ElementData| scope_boundary(el, DEFAULT_SCOPE_ELEMENTS, &["ol", "ul"]);
+            |el: &megi_core::ElementData| scope_boundary(&tb.doc, el, DEFAULT_SCOPE_ELEMENTS, &[]);
+        let button_boundary = |el: &megi_core::ElementData| {
+            scope_boundary(&tb.doc, el, DEFAULT_SCOPE_ELEMENTS, &["button"])
+        };
+        let list_boundary = |el: &megi_core::ElementData| {
+            scope_boundary(&tb.doc, el, DEFAULT_SCOPE_ELEMENTS, &["ol", "ul"])
+        };
         let table_scope: &[(&str, Namespace)] = &[
             ("html", Namespace::Html),
             ("table", Namespace::Html),
             ("template", Namespace::Html),
         ];
-        let table_boundary = |el: &megi_core::ElementData| scope_boundary(el, table_scope, &[]);
+        let table_boundary =
+            |el: &megi_core::ElementData| scope_boundary(&tb.doc, el, table_scope, &[]);
 
         for target in ["p", "div", "table", "li", "select", "html"] {
             assert_eq!(
@@ -239,15 +244,16 @@ mod robustness_regression_tests {
     }
 
     fn scope_boundary(
+        doc: &megi_core::Document,
         el: &megi_core::ElementData,
         scope_list: &[(&str, Namespace)],
         extra_html_tags: &[&str],
     ) -> bool {
         scope_list
             .iter()
-            .any(|&(name, ns)| el.namespace == ns && el.local_name == name)
+            .any(|&(name, ns)| el.namespace == ns && doc.name_str(el.local_name) == name)
             || (el.namespace == Namespace::Html
-                && extra_html_tags.contains(&el.local_name.as_str()))
+                && extra_html_tags.contains(&doc.name_str(el.local_name)))
     }
 
     /// Independent reference implementation of "has element in scope" (§13.2.4.2).
@@ -260,7 +266,7 @@ mod robustness_regression_tests {
             let Some(el) = tb.doc.node(node_id).as_element() else {
                 continue;
             };
-            if el.namespace == Namespace::Html && el.local_name == target_name {
+            if el.namespace == Namespace::Html && tb.doc.name_str(el.local_name) == target_name {
                 return true;
             }
             if is_boundary(el) {
@@ -442,7 +448,7 @@ mod fragment_panic_isolation_tests {
         assert_eq!(
             doc.node(first)
                 .as_element()
-                .map(|el| el.local_name.as_str()),
+                .map(|el| doc.name_str(el.local_name)),
             Some("p")
         );
     }

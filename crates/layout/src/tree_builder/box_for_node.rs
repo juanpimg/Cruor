@@ -47,7 +47,7 @@ pub(super) fn build_box_for_node(
             // `<br>` is a forced line break: a formatting artifact with no box decoration.
             // It is handled before requiring a resolved style so a missing style entry
             // cannot silently drop an explicit line break.
-            if is_html_br(node) {
+            if is_html_br(doc, node) {
                 return Some(LayoutBox::new(BoxType::LineBreak, None));
             }
 
@@ -55,7 +55,7 @@ pub(super) fn build_box_for_node(
 
             let tag = node
                 .as_element()
-                .map(|el| el.local_name.as_str())
+                .map(|el| doc.name_str(el.local_name))
                 .unwrap_or_default();
             // HTML parser lowercases tag names already; only allocate when a hand-built
             // DOM has uppercase ASCII in the element name.
@@ -392,7 +392,9 @@ pub(super) fn build_box_for_node(
                 || (style.position != Position::Static && style.z_index.is_some());
             if let Some(element) = node.as_element()
                 && element.namespace == Namespace::Html
-                && element.local_name.eq_ignore_ascii_case("dialog")
+                && doc
+                    .name_str(element.local_name)
+                    .eq_ignore_ascii_case("dialog")
                 && element.get_attribute("open").is_some()
                 && let Some(modal_attr) = element.get_attribute("data-megi-modal")
             {

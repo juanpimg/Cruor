@@ -257,7 +257,7 @@ impl TreeBuilder {
                         if self.doc.node(popped).as_element().is_some_and(|el| {
                             el.namespace == Namespace::Html
                                 && matches!(
-                                    el.local_name.as_str(),
+                                    self.doc.name_str(el.local_name),
                                     "h1" | "h2" | "h3" | "h4" | "h5" | "h6"
                                 )
                         }) {

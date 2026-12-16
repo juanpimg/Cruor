@@ -219,7 +219,10 @@ fn fragment_context(
         .ok_or(DomError::UnknownNode(element))?
         .as_element()
         .ok_or(DomError::NotAnElement(element))?;
-    Ok((element_data.namespace, element_data.local_name.clone()))
+    Ok((
+        element_data.namespace,
+        doc.name_str(element_data.local_name).to_owned(),
+    ))
 }
 
 /// Returns the node that holds the element's content: the inert contents fragment for HTML
@@ -229,7 +232,7 @@ fn content_target(doc: &Document, element: NodeId) -> NodeId {
         .and_then(|node| node.as_element())
         .and_then(|element_data| {
             (element_data.namespace == megi_core::Namespace::Html
-                && element_data.local_name == "template")
+                && doc.name_str(element_data.local_name) == "template")
                 .then_some(element_data.template_contents)
                 .flatten()
         })
@@ -291,7 +294,7 @@ mod unit_tests {
             .filter_map(|child| {
                 doc.node(child)
                     .as_element()
-                    .map(|element| element.local_name.as_str())
+                    .map(|element| doc.name_str(element.local_name))
             })
             .collect();
         assert_eq!(children, vec!["p", "span"]);
@@ -342,7 +345,7 @@ mod unit_tests {
             .filter_map(|child| {
                 doc.node(child)
                     .as_element()
-                    .map(|element| element.local_name.as_str())
+                    .map(|element| doc.name_str(element.local_name))
             })
             .collect();
         assert_eq!(children, vec!["p", "p", "p"]);

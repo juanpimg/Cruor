@@ -254,7 +254,7 @@ fn collect_svgs_and_symbols(
         if element.namespace != Namespace::Svg {
             return true;
         }
-        if element.local_name == "svg" {
+        if document.name_str(element.local_name) == "svg" {
             let nested = document.ancestors(node_id).any(|ancestor| {
                 document
                     .node(ancestor)

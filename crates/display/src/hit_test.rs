@@ -224,7 +224,7 @@ pub fn find_link_at(doc: &Document, regions: &[HitRegion], x: f32, y: f32) -> Op
     let mut node = hit_test(regions, x, y)?;
     loop {
         if let Some(element) = doc.node(node).as_element()
-            && element.local_name.eq_ignore_ascii_case("a")
+            && doc.name_str(element.local_name).eq_ignore_ascii_case("a")
             && element.namespace == megi_core::Namespace::Html
             && let Some(href) = element
                 .get_attribute("href")

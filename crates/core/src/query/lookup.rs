@@ -32,7 +32,9 @@ impl Document {
             self.try_node(child).is_some_and(|node| {
                 node.as_element().is_some_and(|element| {
                     element.namespace == Namespace::Html
-                        && element.local_name.eq_ignore_ascii_case(local_name)
+                        && self
+                            .name_str(element.local_name)
+                            .eq_ignore_ascii_case(local_name)
                 })
             })
         })
@@ -66,9 +68,10 @@ impl Document {
                         if wildcard {
                             true
                         } else if element.namespace == Namespace::Html {
-                            element.local_name.eq_ignore_ascii_case(tag_name)
+                            self.name_str(element.local_name)
+                                .eq_ignore_ascii_case(tag_name)
                         } else {
-                            element.local_name == tag_name
+                            self.name_str(element.local_name) == tag_name
                         }
                     })
                 })

@@ -215,7 +215,7 @@ fn test_document_element_head_body_and_lookups() {
         nav_element.get_attribute("class"),
         Some("top primary".to_owned())
     );
-    let mut probe = ElementData::new(Namespace::Html, "div");
+    let mut probe = ElementData::new(Namespace::Html, NameId(0));
     probe.attributes.push(Attribute::new("id", "lower"));
     // `set_attribute` returns true when it inserted, false when it overwrote.
     assert!(!probe.set_attribute(Attribute::new("id", "lower"), true));
@@ -255,7 +255,7 @@ fn test_attribute_helpers_and_tag_name() {
 
     {
         let element = doc.node(div).as_element().expect("div element");
-        assert_eq!(element.tag_name(), "DIV");
+        assert_eq!(doc.tag_name(element), "DIV");
         assert!(
             element.has_attribute("ID"),
             "HTML attribute names are case-insensitive"
@@ -267,7 +267,7 @@ fn test_attribute_helpers_and_tag_name() {
             vec!["id".to_string(), "Class".to_string(), "data-n".to_string()]
         );
         let foreign = doc.node(svg).as_element().expect("svg element");
-        assert_eq!(foreign.tag_name(), "linearGradient");
+        assert_eq!(doc.tag_name(foreign), "linearGradient");
         assert!(!foreign.has_attribute("lineargradient"));
     }
     let removed = doc

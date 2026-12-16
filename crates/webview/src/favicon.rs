@@ -53,7 +53,7 @@ pub fn icon_url(document: &Document, page: &crate::net::Url) -> Option<crate::ne
         let Some(element) = document.node(node_id).as_element() else {
             continue;
         };
-        if element.local_name != "link" {
+        if document.name_str(element.local_name) != "link" {
             continue;
         }
         let Some(rel) = element.get_attribute("rel") else {

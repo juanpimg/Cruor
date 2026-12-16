@@ -188,12 +188,18 @@ pub const MAX_ATTRIBUTES_PER_ELEMENT: usize = 256;
 /// ships 50 KiB pikchr diagrams). Values above this bound are still dropped/truncated.
 pub const MAX_ATTRIBUTE_VALUE_BYTES: usize = 2 * 1024 * 1024;
 
+/// Interned element-name id: index into the owning [`Document`](crate::Document)'s
+/// name pool. Ids are only meaningful within the document that minted them
+/// (a cloned document carries an identical pool, so its ids stay valid).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct NameId(pub u32);
+
 /// Payload specific to `NodeKind::Element`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ElementData {
     pub namespace: Namespace,
     pub prefix: Option<String>,
-    pub local_name: String,
+    pub local_name: NameId,
     pub attributes: Vec<Attribute>,
     /// For `<template>` elements in the HTML namespace, holds the [`NodeId`] of its
     /// inert `DocumentFragment` allocated within the same `Document` arena.
@@ -201,23 +207,13 @@ pub struct ElementData {
 }
 
 impl ElementData {
-    pub fn new(namespace: Namespace, local_name: impl Into<String>) -> Self {
+    pub fn new(namespace: Namespace, local_name: NameId) -> Self {
         Self {
             namespace,
             prefix: None,
-            local_name: local_name.into(),
+            local_name,
             attributes: Vec::new(),
             template_contents: None,
-        }
-    }
-
-    /// Returns the DOM `tagName`: uppercased local name for HTML elements, unchanged for
-    /// foreign (SVG/MathML) elements, matching WHATWG DOM §4.4 "element tag name".
-    pub fn tag_name(&self) -> String {
-        if self.namespace == Namespace::Html {
-            self.local_name.to_ascii_uppercase()
-        } else {
-            self.local_name.clone()
         }
     }
 

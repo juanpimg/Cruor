@@ -80,7 +80,7 @@ fn attribute_limit_truncates_element_attributes() {
     while let Some(current) = stack.pop() {
         for child in doc.children(current) {
             if let Some(el) = doc.node(child).as_element()
-                && el.local_name == "a"
+                && doc.name_str(el.local_name) == "a"
             {
                 anchor_attributes = Some(el.attributes.clone());
             }

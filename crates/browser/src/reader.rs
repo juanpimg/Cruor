@@ -57,7 +57,7 @@ fn collect_text(document: &Document, node: NodeId, out: &mut String) {
             continue;
         };
         if let Some(element) = data.as_element()
-            && is_skipped(&element.local_name)
+            && is_skipped(document.name_str(element.local_name))
         {
             continue;
         }
@@ -111,7 +111,7 @@ fn all_text_lengths(document: &Document, body: NodeId) -> std::collections::Hash
         if document
             .try_node(node)
             .and_then(|n| n.as_element())
-            .is_some_and(|element| is_skipped(&element.local_name))
+            .is_some_and(|element| is_skipped(document.name_str(element.local_name)))
         {
             stats.insert(node, own);
             continue;
@@ -126,7 +126,7 @@ fn all_text_lengths(document: &Document, body: NodeId) -> std::collections::Hash
                 if document
                     .try_node(child)
                     .and_then(|n| n.as_element())
-                    .is_some_and(|element| is_skipped(&element.local_name))
+                    .is_some_and(|element| is_skipped(document.name_str(element.local_name)))
                 {
                     continue;
                 }
@@ -157,7 +157,9 @@ pub fn extract(document: &Document) -> Option<Article> {
         let Some(element) = document.try_node(node).and_then(|node| node.as_element()) else {
             continue;
         };
-        if is_skipped(&element.local_name) || !CONTAINERS.contains(&element.local_name.as_str()) {
+        if is_skipped(document.name_str(element.local_name))
+            || !CONTAINERS.contains(&document.name_str(element.local_name))
+        {
             continue;
         }
         let length = lengths.get(&node).copied().unwrap_or(0);
@@ -175,7 +177,7 @@ pub fn extract(document: &Document) -> Option<Article> {
         let Some(element) = document.try_node(node).and_then(|node| node.as_element()) else {
             continue;
         };
-        let name = element.local_name.as_str();
+        let name = document.name_str(element.local_name);
         if is_skipped(name) || !BLOCKS.contains(&name) {
             continue;
         }

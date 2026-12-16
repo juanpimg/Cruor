@@ -99,7 +99,7 @@ pub(crate) fn has_attribute(doc: &Document, node: NodeId, name: &str) -> bool {
 fn element_name(doc: &Document, node: NodeId) -> Option<&str> {
     doc.node(node)
         .as_element()
-        .map(|element| element.local_name.as_str())
+        .map(|element| doc.name_str(element.local_name))
 }
 
 pub(crate) fn is_form_control(doc: &Document, node: NodeId) -> bool {
@@ -250,7 +250,7 @@ pub(crate) fn is_modal(doc: &Document, node: NodeId) -> bool {
         return false;
     };
     el.namespace == megi_core::Namespace::Html
-        && el.local_name.eq_ignore_ascii_case("dialog")
+        && doc.name_str(el.local_name).eq_ignore_ascii_case("dialog")
         && el.get_attribute("open").is_some()
         && el.get_attribute("data-megi-modal").is_some()
 }

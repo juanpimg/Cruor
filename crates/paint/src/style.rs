@@ -78,7 +78,9 @@ pub fn collect_style_text(doc: &Document) -> String {
         let node = doc.node(node_id);
 
         if let Some(element) = node.as_element()
-            && element.local_name.eq_ignore_ascii_case("style")
+            && doc
+                .name_str(element.local_name)
+                .eq_ignore_ascii_case("style")
         {
             collect_text_content(doc, node_id, &mut css);
             if css.len() > MAX_STYLE_TEXT_BYTES {

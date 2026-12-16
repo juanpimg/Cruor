@@ -282,7 +282,9 @@ fn finish_render(
     let mut alt_texts: HashMap<NodeId, String> = HashMap::new();
     crate::stylesheets::visit_nodes_in_document_order(&document, |node_id| {
         if let Some(element) = document.node(node_id).as_element()
-            && element.local_name.eq_ignore_ascii_case("img")
+            && document
+                .name_str(element.local_name)
+                .eq_ignore_ascii_case("img")
             && let Some(alt_owned) = element.get_attribute("alt")
         {
             let alt = alt_owned.trim();

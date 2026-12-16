@@ -43,7 +43,7 @@ pub fn collect_image_regions(
     while let Some(layout_box) = stack.pop() {
         if let Some(node_id) = layout_box.node_id()
             && let Some(element) = document.node(node_id).as_element()
-            && element.local_name == "img"
+            && document.name_str(element.local_name) == "img"
             && let Some(src) = megi_webview::render::images::resolve_img_source(
                 document,
                 node_id,

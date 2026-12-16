@@ -24,7 +24,9 @@ pub(crate) fn meta_refresh_target(frame: &WebFrame) -> Option<String> {
         let Some(element) = doc.node(id).as_element() else {
             continue;
         };
-        if !element.local_name.eq_ignore_ascii_case("meta")
+        if !doc
+            .name_str(element.local_name)
+            .eq_ignore_ascii_case("meta")
             || !element
                 .get_attribute("http-equiv")
                 .is_some_and(|value| value.trim().eq_ignore_ascii_case("refresh"))

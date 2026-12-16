@@ -24,16 +24,16 @@ impl TreeBuilder {
             let Some(el) = self.doc.node(node_id).as_element() else {
                 continue;
             };
-            if el.namespace == Namespace::Html && el.local_name == target_name {
+            if el.namespace == Namespace::Html && self.doc.name_str(el.local_name) == target_name {
                 return true;
             }
-            if scope_list
-                .iter()
-                .any(|&(s_name, s_ns)| el.namespace == s_ns && el.local_name == s_name)
-            {
+            if scope_list.iter().any(|&(s_name, s_ns)| {
+                el.namespace == s_ns && self.doc.name_str(el.local_name) == s_name
+            }) {
                 return false;
             }
-            if el.namespace == Namespace::Html && extra_html_tags.contains(&el.local_name.as_str())
+            if el.namespace == Namespace::Html
+                && extra_html_tags.contains(&self.doc.name_str(el.local_name))
             {
                 return false;
             }
@@ -53,13 +53,14 @@ impl TreeBuilder {
             let Some(el) = self.doc.node(node_id).as_element() else {
                 continue;
             };
-            if el.namespace == Namespace::Html && el.local_name == target_name {
+            if el.namespace == Namespace::Html && self.doc.name_str(el.local_name) == target_name {
                 return true;
             }
-            if is_default_scope_boundary(el.namespace, &el.local_name) {
+            if is_default_scope_boundary(el.namespace, self.doc.name_str(el.local_name)) {
                 return false;
             }
-            if el.namespace == Namespace::Html && extra_html_tags.contains(&el.local_name.as_str())
+            if el.namespace == Namespace::Html
+                && extra_html_tags.contains(&self.doc.name_str(el.local_name))
             {
                 return false;
             }
@@ -81,7 +82,7 @@ impl TreeBuilder {
                 return true;
             }
             if let Some(el) = self.doc.node(node_id).as_element()
-                && is_default_scope_boundary(el.namespace, &el.local_name)
+                && is_default_scope_boundary(el.namespace, self.doc.name_str(el.local_name))
             {
                 return false;
             }
@@ -105,11 +106,14 @@ impl TreeBuilder {
             let Some(el) = self.doc.node(node_id).as_element() else {
                 continue;
             };
-            if el.namespace == Namespace::Html && el.local_name == target_name {
+            if el.namespace == Namespace::Html && self.doc.name_str(el.local_name) == target_name {
                 return true;
             }
             if el.namespace == Namespace::Html
-                && matches!(el.local_name.as_str(), "html" | "table" | "template")
+                && matches!(
+                    self.doc.name_str(el.local_name),
+                    "html" | "table" | "template"
+                )
             {
                 return false;
             }
@@ -127,8 +131,8 @@ impl TreeBuilder {
         while let Some(curr) = self.current_node() {
             let should_pop = self.doc.node(curr).as_element().is_some_and(|el| {
                 el.namespace == Namespace::Html
-                    && is_implied_end_tag_element(&el.local_name)
-                    && Some(el.local_name.as_str()) != except
+                    && is_implied_end_tag_element(self.doc.name_str(el.local_name))
+                    && Some(self.doc.name_str(el.local_name)) != except
             });
             if should_pop {
                 self.pop_open_element();

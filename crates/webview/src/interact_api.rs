@@ -110,10 +110,10 @@ impl WebView {
         let tag = doc
             .node(ctrl_id)
             .as_element()
-            .map(|el| el.local_name.clone())
+            .map(|el| el.local_name)
             .unwrap_or_default();
 
-        if tag == "select" {
+        if doc.name_str(tag) == "select" {
             set_focus_marker(doc, Some(ctrl_id));
             cycle_select(doc, ctrl_id);
             let events = vec![
@@ -127,7 +127,7 @@ impl WebView {
             return Ok(ClickOutcome::Updated);
         }
 
-        if tag == "input" {
+        if doc.name_str(tag) == "input" {
             let ty = input_type(doc, ctrl_id);
             match ty.as_str() {
                 "checkbox" => {
@@ -187,7 +187,7 @@ impl WebView {
             }
         }
 
-        if tag == "textarea" {
+        if doc.name_str(tag) == "textarea" {
             set_focus_marker(doc, Some(ctrl_id));
             let events = vec![
                 simple_dom_event("focus", false),
@@ -293,7 +293,7 @@ impl WebView {
         let tag = doc
             .node(focused)
             .as_element()
-            .map(|el| el.local_name.clone())
+            .map(|el| el.local_name)
             .unwrap_or_default();
 
         match key {
@@ -314,7 +314,7 @@ impl WebView {
                 let _ = self.commit_snapshot(&doc, &base_url, events)?;
                 Ok(KeyOutcome::Updated)
             }
-            "Enter" if editable && tag == "textarea" => {
+            "Enter" if editable && doc.name_str(tag) == "textarea" => {
                 append_text(&mut doc, focused, "\n");
                 let events = vec![
                     keyboard_dom_event(key, code, ctrl, shift, alt, meta),

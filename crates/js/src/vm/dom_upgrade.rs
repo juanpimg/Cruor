@@ -89,10 +89,10 @@ fn collect_candidates(
     if let Some(element) = doc.try_node(node).and_then(|n| n.as_element()) {
         let matches = match extends {
             Some(ext) => {
-                element.local_name.eq_ignore_ascii_case(ext)
+                doc.name_str(element.local_name).eq_ignore_ascii_case(ext)
                     && element.get_attribute("is").as_deref() == Some(name)
             }
-            None => element.local_name == name,
+            None => doc.name_str(element.local_name) == name,
         };
         if matches {
             out.push(node);
@@ -131,10 +131,12 @@ fn definition_matches(
     };
     match &definition.extends {
         Some(base) => {
-            element.local_name.eq_ignore_ascii_case(base)
+            doc.name_str(element.local_name).eq_ignore_ascii_case(base)
                 && element.get_attribute("is").as_deref() == Some(definition.name.as_str())
         }
-        None => element.local_name.eq_ignore_ascii_case(&definition.name),
+        None => doc
+            .name_str(element.local_name)
+            .eq_ignore_ascii_case(&definition.name),
     }
 }
 

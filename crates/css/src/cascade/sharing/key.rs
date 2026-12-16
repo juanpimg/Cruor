@@ -150,7 +150,7 @@ impl ContextProjection {
             &mut second,
             element.namespace.uri().unwrap_or(""),
         );
-        text(&mut first, &mut second, &element.local_name);
+        mix(&mut first, &mut second, u64::from(element.local_name.0));
         mix(
             &mut first,
             &mut second,

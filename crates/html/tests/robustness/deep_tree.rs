@@ -56,7 +56,7 @@ fn selectedcontent_fixup_still_populates_selected_option_content() {
     while let Some(current) = stack.pop() {
         for child in doc.children(current) {
             if let Some(el) = doc.node(child).as_element()
-                && el.local_name == "selectedcontent"
+                && doc.name_str(el.local_name) == "selectedcontent"
             {
                 selected_content_text = doc
                     .children(child)

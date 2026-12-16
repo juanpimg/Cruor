@@ -234,7 +234,9 @@ impl Document {
             .and_then(|node| node.as_element())
             .and_then(|element| {
                 (element.namespace == Namespace::Html
-                    && element.local_name.eq_ignore_ascii_case("template")
+                    && self
+                        .name_str(element.local_name)
+                        .eq_ignore_ascii_case("template")
                     && element.template_contents.is_some())
                 .then_some(element.template_contents)
                 .flatten()

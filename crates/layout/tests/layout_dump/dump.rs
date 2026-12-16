@@ -97,7 +97,7 @@ fn label(doc: &Document, node: &LayoutBox) -> String {
         _ => node
             .node_id()
             .and_then(|id| doc.node(id).as_element())
-            .map(|element| element.local_name.clone())
+            .map(|element| doc.name_str(element.local_name).to_owned())
             .unwrap_or_else(|| "unknown".to_string()),
     }
 }

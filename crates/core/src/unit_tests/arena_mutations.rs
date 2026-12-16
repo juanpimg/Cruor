@@ -256,7 +256,7 @@ fn test_clone_node_into_another_document() {
             target
                 .node(id)
                 .as_element()
-                .is_some_and(|el| el.local_name == "template")
+                .is_some_and(|el| target.name_str(el.local_name) == "template")
         })
         .expect("imported template");
     let imported_contents = target
@@ -281,7 +281,7 @@ fn test_clone_node_into_another_document() {
             source
                 .node(id)
                 .as_element()
-                .is_some_and(|el| el.local_name == "template")
+                .is_some_and(|el| source.name_str(el.local_name) == "template")
         })
         .expect("source template");
     assert_eq!(source.text_content(source_template), "");

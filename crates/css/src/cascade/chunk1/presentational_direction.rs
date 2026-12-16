@@ -23,7 +23,7 @@ pub(super) fn auto_direction(doc: &Document, node_id: NodeId) -> Option<&'static
         let Some(element) = node.as_element() else {
             continue;
         };
-        let name = element.local_name.as_str();
+        let name = doc.name_str(element.local_name);
         let skip = element.get_attribute("dir").is_some()
             || matches!(
                 name,

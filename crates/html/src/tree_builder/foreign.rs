@@ -12,7 +12,7 @@ impl TreeBuilder {
             let (ns, name) = if last && let Some((ref f_ns, ref f_name)) = self.fragment_context {
                 (*f_ns, f_name.as_str())
             } else if let Some(el) = self.doc.node(node_id).as_element() {
-                (el.namespace, el.local_name.as_str())
+                (el.namespace, self.doc.name_str(el.local_name))
             } else {
                 continue;
             };
@@ -174,9 +174,12 @@ impl TreeBuilder {
                 // before entering the loop.
                 if let Some(current_id) = self.current_node()
                     && let Some(current_el) = self.doc.node(current_id).as_element()
-                    && !current_el.local_name.eq_ignore_ascii_case(&name_lower)
+                    && !self
+                        .doc
+                        .name_str(current_el.local_name)
+                        .eq_ignore_ascii_case(&name_lower)
                 {
-                    let expected = current_el.local_name.clone();
+                    let expected = self.doc.name_str(current_el.local_name).to_owned();
                     self.record_error(format!(
                         "foreign-end-tag-mismatch: expected </{expected}>, got </{name_lower}>"
                     ));
@@ -188,7 +191,11 @@ impl TreeBuilder {
                     }
                     let node_id = self.open_elements[current_idx];
                     let el = self.doc.node(node_id).as_element()?;
-                    if el.local_name.eq_ignore_ascii_case(&name_lower) {
+                    if self
+                        .doc
+                        .name_str(el.local_name)
+                        .eq_ignore_ascii_case(&name_lower)
+                    {
                         while self.open_elements.len() > current_idx {
                             self.pop_open_element();
                         }

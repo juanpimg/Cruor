@@ -19,7 +19,7 @@ fn mse_store_unit_attach_frame_pcm_and_detach() {
         .find(|&id| {
             doc.try_node(id)
                 .and_then(|n| n.as_element())
-                .is_some_and(|e| e.local_name == "video")
+                .is_some_and(|e| doc.name_str(e.local_name) == "video")
         })
         .expect("video node");
 
@@ -88,7 +88,7 @@ fn video_element_reads_dimensions_duration_and_frames_from_mse_store() {
         .find(|&id| {
             doc.try_node(id)
                 .and_then(|n| n.as_element())
-                .is_some_and(|e| e.local_name == "video")
+                .is_some_and(|e| doc.name_str(e.local_name) == "video")
         })
         .expect("video node");
     *rt.document_mut() = doc;

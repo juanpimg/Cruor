@@ -123,7 +123,9 @@ pub(super) fn call_extended(
                 .filter(|&candidate| {
                     doc.try_node(candidate)
                         .and_then(|n| n.as_element())
-                        .is_some_and(|element| element.local_name.eq_ignore_ascii_case(&tag))
+                        .is_some_and(|element| {
+                            doc.name_str(element.local_name).eq_ignore_ascii_case(&tag)
+                        })
                 })
                 .collect();
             drop(doc);

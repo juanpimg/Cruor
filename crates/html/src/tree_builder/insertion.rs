@@ -20,7 +20,7 @@ impl TreeBuilder {
             && self.doc.node(target).as_element().is_some_and(|el| {
                 el.namespace == Namespace::Html
                     && matches!(
-                        el.local_name.as_str(),
+                        self.doc.name_str(el.local_name),
                         "table" | "tbody" | "tfoot" | "thead" | "tr"
                     )
             });
@@ -87,7 +87,7 @@ impl TreeBuilder {
         if (self.open_html_counts.template_count() > 0 || self.fragment_context_node.is_some())
             && let Some(el) = self.doc.node(loc.parent).as_element()
             && el.namespace == Namespace::Html
-            && el.local_name == "template"
+            && self.doc.name_str(el.local_name) == "template"
             && let Some(frag_id) = el.template_contents
         {
             loc.parent = frag_id;
@@ -104,7 +104,8 @@ impl TreeBuilder {
             .node(current)
             .as_element()
             .filter(|element| {
-                element.namespace == Namespace::Html && element.local_name == "script"
+                element.namespace == Namespace::Html
+                    && self.doc.name_str(element.local_name) == "script"
             })
             .map(|_| current)
     }

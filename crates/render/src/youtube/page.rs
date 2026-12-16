@@ -303,7 +303,7 @@ fn find_video_element_id(doc: &megi_core::Document) -> Option<NodeId> {
         doc.descendants(doc.root()).find(|&id| {
             doc.node(id)
                 .as_element()
-                .is_some_and(|el| el.local_name == "video")
+                .is_some_and(|el| doc.name_str(el.local_name) == "video")
         })
     })
 }

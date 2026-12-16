@@ -3,6 +3,8 @@
 #[allow(unused_imports)]
 use super::*;
 
+mod sibling_table;
+
 impl PseudoClass {
     /// Whether this pseudo-class on the **subject** compound can differ between
     /// siblings with equal attributes (position, descendants, shadow distribution,
@@ -206,7 +208,12 @@ pub(crate) fn same_element_type(doc: &Document, a: NodeId, b: NodeId) -> bool {
     };
     a.namespace == b.namespace
         && if a.namespace == Namespace::Html {
-            a.local_name.eq_ignore_ascii_case(&b.local_name)
+            // Id fast path (the common case: parsed HTML names are interned
+            // lowercased); fall back to case-insensitive compare for raw nodes.
+            a.local_name == b.local_name
+                || doc
+                    .name_str(a.local_name)
+                    .eq_ignore_ascii_case(doc.name_str(b.local_name))
         } else {
             a.local_name == b.local_name
         }
@@ -240,45 +247,6 @@ pub(crate) struct SiblingTable {
     /// For each element child: (index from start, index from end, same-type index from
     /// start, same-type index from end); all 1-based.
     pub(crate) entries: HashMap<NodeId, (usize, usize, usize, usize)>,
-}
-
-impl SiblingTable {
-    pub(crate) fn build(doc: &Document, parent: NodeId) -> Self {
-        #[cfg(test)]
-        SIBLING_TABLES_BUILT.with(|count| count.set(count.get() + 1));
-        let mut elements: Vec<(NodeId, (Namespace, String))> = Vec::new();
-        let mut totals: HashMap<(Namespace, String), usize> = HashMap::new();
-        for child in doc.children(parent) {
-            if let Some(element) = doc.node(child).as_element() {
-                let name = if element.namespace == Namespace::Html {
-                    element.local_name.to_ascii_lowercase()
-                } else {
-                    element.local_name.clone()
-                };
-                let key = (element.namespace, name);
-                *totals.entry(key.clone()).or_default() += 1;
-                elements.push((child, key));
-            }
-        }
-        let mut seen: HashMap<(Namespace, String), usize> = HashMap::new();
-        let mut entries = HashMap::with_capacity(elements.len());
-        let total = elements.len();
-        for (position, (node, key)) in elements.iter().enumerate() {
-            let count = seen.entry(key.clone()).or_default();
-            *count += 1;
-            let type_total = totals.get(key).copied().unwrap_or(0);
-            entries.insert(
-                *node,
-                (
-                    position + 1,
-                    total - position,
-                    *count,
-                    type_total - *count + 1,
-                ),
-            );
-        }
-        Self { entries }
-    }
 }
 
 /// Opens a document-wide sibling-index cache for one style resolution pass.

@@ -18,7 +18,10 @@ fn body_tag(runtime: &JsRuntime) -> String {
     let body = document.body().expect("body");
     document
         .try_node(body)
-        .and_then(|node| node.as_element().map(|element| element.local_name.clone()))
+        .and_then(|node| {
+            node.as_element()
+                .map(|element| document.name_str(element.local_name).to_owned())
+        })
         .unwrap_or_default()
 }
 
@@ -136,7 +139,7 @@ fn mutates_dom_with_get_element_by_id_and_attributes() {
         let element = node.as_element().expect("element");
         (
             parent_exists,
-            element.local_name.clone(),
+            document.name_str(element.local_name).to_owned(),
             element.get_attribute("id"),
             element.get_attribute("class"),
             element.get_attribute("data-kind"),

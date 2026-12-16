@@ -220,7 +220,10 @@ fn print_node(doc: &megi_core::Document, id: NodeId, depth: usize, max_depth: us
                 .iter()
                 .find(|a| a.local_name == "class")
                 .map_or_else(String::new, |a| a.value_str());
-            format!("<{} id={id_attr} class={class}>", el.local_name)
+            format!(
+                "<{} id={id_attr} class={class}>",
+                doc.name_str(el.local_name)
+            )
         }
         None => format!("{:?}", node.kind),
     };

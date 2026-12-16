@@ -256,7 +256,7 @@ pub(super) fn ensure_media_for_result(
                 .and_then(|n| n.as_element())
                 .is_some_and(|el| {
                     el.namespace == megi_core::Namespace::Html
-                        && matches!(el.local_name.as_str(), "video" | "audio")
+                        && matches!(guard.name_str(el.local_name), "video" | "audio")
                 })
         })
     });
@@ -373,7 +373,7 @@ pub(super) fn handle_media_api(
                     let Some(el) = guard.try_node(child).and_then(|n| n.as_element()) else {
                         continue;
                     };
-                    if !el.local_name.eq_ignore_ascii_case("source") {
+                    if !guard.name_str(el.local_name).eq_ignore_ascii_case("source") {
                         continue;
                     }
                     let src = el.get_attribute("src").unwrap_or_default();
@@ -463,7 +463,10 @@ pub(super) fn img_natural_size(
         let is_img = doc_guard
             .try_node(nid)
             .and_then(|n| n.as_element())
-            .is_some_and(|el| el.namespace == megi_core::Namespace::Html && el.local_name == "img");
+            .is_some_and(|el| {
+                el.namespace == megi_core::Namespace::Html
+                    && doc_guard.name_str(el.local_name) == "img"
+            });
         if !is_img {
             return None;
         }

@@ -242,7 +242,7 @@ pub fn run_wpt_declarations_trim_whitespace(wpt_dir: &Path) -> Result<Vec<CssTes
     let mut stack = vec![doc.root()];
     while let Some(node_id) = stack.pop() {
         if let Some(el) = doc.node(node_id).as_element()
-            && el.local_name == "style"
+            && doc.name_str(el.local_name) == "style"
         {
             let mut child = doc.node(node_id).first_child;
             while let Some(c) = child {

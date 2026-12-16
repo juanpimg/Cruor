@@ -81,10 +81,11 @@ fn element_named(document: &megi_core::Document, local_name: &str) -> NodeId {
     document
         .descendants(document.root())
         .find(|&node| {
-            document
-                .node(node)
-                .as_element()
-                .is_some_and(|el| el.local_name.eq_ignore_ascii_case(local_name))
+            document.node(node).as_element().is_some_and(|el| {
+                document
+                    .name_str(el.local_name)
+                    .eq_ignore_ascii_case(local_name)
+            })
         })
         .unwrap_or_else(|| panic!("no <{local_name}> element"))
 }

@@ -12,9 +12,9 @@ pub fn assign_form_ids(document: &mut Document) -> u32 {
         let Some(element) = document.node(node_id).as_element() else {
             continue;
         };
-        let tag = element.local_name.clone();
+        let tag = element.local_name;
         let type_attr = element.get_attribute("type");
-        if FormControlKind::from_element(&tag, type_attr.as_deref()).is_none() {
+        if FormControlKind::from_element(document.name_str(tag), type_attr.as_deref()).is_none() {
             continue;
         }
         // Page content controls these attributes: an id of `u32::MAX` used to overflow
@@ -103,7 +103,7 @@ pub fn collect_controls(document: &Document, layout: &LayoutBox) -> Vec<FormCont
         if let Some(node_id) = layout_box.node_id()
             && let Some(element) = document.node(node_id).as_element()
             && let Some(kind) = FormControlKind::from_element(
-                &element.local_name,
+                document.name_str(element.local_name),
                 element.get_attribute("type").as_deref(),
             )
         {
@@ -167,12 +167,12 @@ pub(crate) fn option_group_label(document: &Document, option_id: NodeId) -> Opti
     while let Some(node_id) = parent {
         let node = document.node(node_id);
         if let Some(element) = node.as_element() {
-            if element.local_name == "optgroup" {
+            if document.name_str(element.local_name) == "optgroup" {
                 return element
                     .get_attribute("label")
                     .filter(|label| !label.trim().is_empty());
             }
-            if element.local_name == "select" {
+            if document.name_str(element.local_name) == "select" {
                 return None;
             }
         }
@@ -193,7 +193,7 @@ pub(crate) fn select_options(document: &Document, select_id: NodeId) -> Vec<Sele
     while let Some(node_id) = stack.pop() {
         let node = document.node(node_id);
         if let Some(element) = node.as_element()
-            && element.local_name == "option"
+            && document.name_str(element.local_name) == "option"
         {
             let label = text_content(document, node_id);
             let value = element
@@ -381,7 +381,7 @@ pub(crate) fn option_nodes(document: &Document, select_id: NodeId) -> Vec<NodeId
         let node = document.node(node_id);
         if node
             .as_element()
-            .is_some_and(|element| element.local_name == "option")
+            .is_some_and(|element| document.name_str(element.local_name) == "option")
         {
             out.push(node_id);
         }

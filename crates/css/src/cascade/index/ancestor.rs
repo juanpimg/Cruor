@@ -92,7 +92,7 @@ pub(crate) fn ancestor_required_mask(selector: &ComplexSelector) -> u64 {
 }
 
 /// Own Bloom keys of one element (id, classes and tag name).
-fn element_keys(element: &megi_core::ElementData) -> u64 {
+fn element_keys(doc: &Document, element: &megi_core::ElementData) -> u64 {
     let mut mask = 0u64;
     if let Some(id) = element.get_attribute_units("id") {
         mask |= id_units_hash_bit(id);
@@ -103,7 +103,7 @@ fn element_keys(element: &megi_core::ElementData) -> u64 {
             mask |= class_units_hash_bit(class);
         }
     }
-    mask | tag_hash_bit(&element.local_name)
+    mask | tag_hash_bit(doc.name_str(element.local_name))
 }
 
 /// [`ancestor_element_mask`] with a per-pass prefix cache.
@@ -129,7 +129,7 @@ pub(crate) fn ancestor_element_mask_cached(
     }
     for &ancestor in chain.iter().rev() {
         if let Some(element) = doc.node(ancestor).as_element() {
-            mask |= element_keys(element);
+            mask |= element_keys(doc, element);
         }
         cache.insert(ancestor, mask);
     }
@@ -151,7 +151,7 @@ pub(crate) fn ancestor_element_mask(doc: &Document, node_id: NodeId) -> u64 {
                     mask |= class_hash_bit(class);
                 }
             }
-            mask |= tag_hash_bit(&element.local_name);
+            mask |= tag_hash_bit(doc.name_str(element.local_name));
         }
         current = doc.node(ancestor).parent;
     }

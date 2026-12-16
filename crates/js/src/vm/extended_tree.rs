@@ -78,7 +78,8 @@ fn simple_matches(doc: &Document, node: NodeId, selector: &str) -> bool {
             None => element.get_attribute(inner.trim()).is_some(),
         }
     } else {
-        element.local_name.eq_ignore_ascii_case(selector)
+        doc.name_str(element.local_name)
+            .eq_ignore_ascii_case(selector)
     }
 }
 
@@ -127,7 +128,7 @@ pub(super) fn call_extended_tree(
                     doc.try_node(inserted)
                         .and_then(|n| n.as_element())
                         .filter(|el| {
-                            el.local_name.eq_ignore_ascii_case("script")
+                            doc.name_str(el.local_name).eq_ignore_ascii_case("script")
                                 && el.get_attribute("nomodule").is_none()
                         })
                         .map(|el| {

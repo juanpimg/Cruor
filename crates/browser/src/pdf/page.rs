@@ -55,7 +55,10 @@ pub(super) fn geometry_from_document(document: &Document, width: u32, height: u3
         let Some(element) = document.node(node).as_element() else {
             continue;
         };
-        if !element.local_name.eq_ignore_ascii_case("style") {
+        if !document
+            .name_str(element.local_name)
+            .eq_ignore_ascii_case("style")
+        {
             continue;
         }
         if let Some(geometry) = from_css(&document.text_content(node), width, height) {

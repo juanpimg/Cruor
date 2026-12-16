@@ -42,7 +42,7 @@ pub(crate) fn dom_summary(document: &Document) -> (usize, String) {
                 .parent
                 .and_then(|parent| document.try_node(parent))
                 .and_then(|parent| parent.as_element())
-                .is_some_and(|el| matches!(el.local_name.as_str(), "script" | "style"));
+                .is_some_and(|el| matches!(document.name_str(el.local_name), "script" | "style"));
             if is_non_rendered {
                 continue;
             }

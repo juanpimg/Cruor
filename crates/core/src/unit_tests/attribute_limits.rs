@@ -6,7 +6,7 @@ use crate::*;
 fn set_attribute_overwrite_respects_value_byte_cap() {
     // Regression test for #1106: the overwrite path used by scripted setters
     // bypassed MAX_ATTRIBUTE_VALUE_BYTES.
-    let mut element = ElementData::new(Namespace::Html, "div");
+    let mut element = ElementData::new(Namespace::Html, NameId(0));
     assert!(element.set_attribute(Attribute::new("id", "x"), false));
     assert!(
         !element.set_attribute(

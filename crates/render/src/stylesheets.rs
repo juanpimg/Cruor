@@ -87,7 +87,10 @@ pub fn find_base_url(doc: &Document, document_url: &Url) -> (Url, Vec<String>) {
         let Some(element) = html_element(doc, node_id) else {
             return true;
         };
-        if !element.local_name.eq_ignore_ascii_case("base") {
+        if !doc
+            .name_str(element.local_name)
+            .eq_ignore_ascii_case("base")
+        {
             return true;
         }
         let Some(href) = attr(element, "href") else {
@@ -137,7 +140,7 @@ pub fn collect_stylesheets(
         let Some(element) = html_element(doc, node_id) else {
             return true;
         };
-        let name = element.local_name.as_str();
+        let name = doc.name_str(element.local_name);
         let is_style = name.eq_ignore_ascii_case("style");
         let is_link = !is_style && name.eq_ignore_ascii_case("link");
         // Bound collected sources (not the DOM walk) and report truncation (#1214).
@@ -218,7 +221,10 @@ pub fn collect_stylesheets(
             let Some(element) = html_element(doc, node_id) else {
                 continue;
             };
-            if !element.local_name.eq_ignore_ascii_case("style") {
+            if !doc
+                .name_str(element.local_name)
+                .eq_ignore_ascii_case("style")
+            {
                 continue;
             }
             if collected.sources.len() >= MAX_STYLESHEET_SOURCES {

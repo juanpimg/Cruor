@@ -29,11 +29,10 @@ pub type LoadedMediaMap = HashMap<NodeId, LoadedMediaEntry>;
 fn media_nodes(document: &Document) -> Vec<NodeId> {
     let mut nodes = Vec::new();
     crate::stylesheets::visit_nodes_in_document_order(document, |id| {
-        if document
-            .node(id)
-            .as_element()
-            .is_some_and(|el| el.local_name == "video" || el.local_name == "audio")
-        {
+        if document.node(id).as_element().is_some_and(|el| {
+            document.name_str(el.local_name) == "video"
+                || document.name_str(el.local_name) == "audio"
+        }) {
             nodes.push(id);
         }
         true
@@ -51,7 +50,7 @@ fn resolve_media_source(document: &Document, node: NodeId, el: &ElementData) -> 
         let Some(c) = document.node(child).as_element() else {
             continue;
         };
-        if c.local_name != "source" {
+        if document.name_str(c.local_name) != "source" {
             continue;
         }
         let Some(src) = c.get_attribute("src") else {
@@ -122,7 +121,7 @@ fn decode_single_media_node(
     el: &ElementData,
     ctx: &mut MediaFetch<'_>,
 ) -> Option<LoadedMediaEntry> {
-    let is_audio = el.local_name == "audio";
+    let is_audio = document.name_str(el.local_name) == "audio";
     let src = resolve_media_source(document, node, el);
     let mut resolved_url = String::new();
     let mut decoded = None;

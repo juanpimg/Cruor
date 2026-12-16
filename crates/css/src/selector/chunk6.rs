@@ -34,8 +34,8 @@ pub(crate) fn is_hyperlink(doc: &Document, node_id: NodeId) -> bool {
         return false;
     };
     let named = match element.namespace {
-        Namespace::Html => matches!(element.local_name.as_str(), "a" | "area"),
-        Namespace::Svg => element.local_name == "a",
+        Namespace::Html => matches!(doc.name_str(element.local_name), "a" | "area"),
+        Namespace::Svg => doc.name_str(element.local_name) == "a",
         _ => return false,
     };
     named
@@ -56,10 +56,10 @@ pub(crate) fn is_defined_element(doc: &Document, node_id: NodeId) -> bool {
     let Some(element) = doc.node(node_id).as_element() else {
         return false;
     };
-    if element.namespace != Namespace::Html || !element.local_name.contains('-') {
+    if element.namespace != Namespace::Html || !doc.name_str(element.local_name).contains('-') {
         return true;
     }
-    doc.is_custom_element_defined(&element.local_name)
+    doc.is_custom_element_defined(doc.name_str(element.local_name))
 }
 
 pub(crate) fn parse_selector_argument(argument: &Option<String>) -> Option<SelectorList> {

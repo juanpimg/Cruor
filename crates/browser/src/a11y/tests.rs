@@ -41,7 +41,7 @@ fn names_hidden_and_disabled_states() {
                 && document
                     .try_node(*node)
                     .and_then(|n| n.as_element())
-                    .is_some_and(|e| e.local_name == "p")
+                    .is_some_and(|e| document.name_str(e.local_name) == "p")
         })
         .expect("p");
     assert!(is_hidden(&document, hidden));

@@ -36,7 +36,7 @@ pub(crate) fn scan_document_meta(
         let Some(element) = document.node(node_id).as_element() else {
             return true;
         };
-        let name = element.local_name.as_str();
+        let name = document.name_str(element.local_name);
         // Media detection historically matches any namespace and exact lowercase
         // names; keep that predicate before the HTML-only base/CSP checks.
         if name == "video" || name == "audio" {

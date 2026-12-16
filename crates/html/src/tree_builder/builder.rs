@@ -181,7 +181,8 @@ impl TreeBuilder {
                 if el.namespace != Namespace::Html {
                     self.open_foreign_count += 1;
                 } else {
-                    self.open_html_counts.increment(&el.local_name);
+                    self.open_html_counts
+                        .increment(self.doc.name_str(el.local_name));
                 }
             }
         }
@@ -233,9 +234,11 @@ impl TreeBuilder {
         // then reuses the String key instead of cloning and freeing it per element.
         // `open_html_count` and `has_open_html_element` only observe positive counts.
         if delta > 0 {
-            self.open_html_counts.increment(&el.local_name);
+            self.open_html_counts
+                .increment(self.doc.name_str(el.local_name));
         } else {
-            self.open_html_counts.decrement(&el.local_name);
+            self.open_html_counts
+                .decrement(self.doc.name_str(el.local_name));
         }
     }
 
@@ -248,7 +251,7 @@ impl TreeBuilder {
         self.doc
             .node(node_id)
             .as_element()
-            .is_some_and(|el| el.namespace == ns && el.local_name == name)
+            .is_some_and(|el| el.namespace == ns && self.doc.name_str(el.local_name) == name)
     }
 
     pub(super) fn node_in_html(&self, node_id: NodeId, name: &str) -> bool {
@@ -259,7 +262,7 @@ impl TreeBuilder {
         self.doc
             .node(node_id)
             .as_element()
-            .is_some_and(|el| is_special_category(el.namespace, &el.local_name))
+            .is_some_and(|el| is_special_category(el.namespace, self.doc.name_str(el.local_name)))
     }
 
     pub fn adjusted_current_node(&self) -> Option<NodeId> {
@@ -289,7 +292,10 @@ impl TreeBuilder {
     pub fn is_mathml_text_integration_point(&self, node_id: NodeId) -> bool {
         self.doc.node(node_id).as_element().is_some_and(|el| {
             el.namespace == Namespace::MathMl
-                && matches!(el.local_name.as_str(), "mi" | "mo" | "mn" | "ms" | "mtext")
+                && matches!(
+                    self.doc.name_str(el.local_name),
+                    "mi" | "mo" | "mn" | "ms" | "mtext"
+                )
         })
     }
 
@@ -298,7 +304,7 @@ impl TreeBuilder {
             .node(node_id)
             .as_element()
             .is_some_and(|el| match el.namespace {
-                Namespace::MathMl if el.local_name == "annotation-xml" => {
+                Namespace::MathMl if self.doc.name_str(el.local_name) == "annotation-xml" => {
                     el.attributes.iter().any(|attr| {
                         attr.local_name == "encoding"
                             && (attr.value_str().eq_ignore_ascii_case("text/html")
@@ -308,7 +314,10 @@ impl TreeBuilder {
                     })
                 }
                 Namespace::Svg => {
-                    matches!(el.local_name.as_str(), "foreignObject" | "desc" | "title")
+                    matches!(
+                        self.doc.name_str(el.local_name),
+                        "foreignObject" | "desc" | "title"
+                    )
                 }
                 _ => false,
             })
@@ -365,7 +374,7 @@ impl TreeBuilder {
         }
 
         if el.namespace == Namespace::MathMl
-            && el.local_name == "annotation-xml"
+            && self.doc.name_str(el.local_name) == "annotation-xml"
             && let Token::StartTag { name, .. } = token
             && name == "svg"
         {

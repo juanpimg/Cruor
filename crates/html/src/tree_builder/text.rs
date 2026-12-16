@@ -45,7 +45,7 @@ impl TreeBuilder {
             && let Some(current) = self.current_node()
             && let Some(element) = self.doc.node(current).as_element()
             && !(element.namespace == Namespace::Html
-                && element.local_name == "template"
+                && self.doc.name_str(element.local_name) == "template"
                 && element.template_contents.is_some())
         {
             let _ = self.doc.append_text(current, s);
@@ -132,7 +132,7 @@ impl TreeBuilder {
             && let Some(current) = self.current_node()
             && let Some(element) = self.doc.node(current).as_element()
             && !(element.namespace == Namespace::Html
-                && element.local_name == "template"
+                && self.doc.name_str(element.local_name) == "template"
                 && element.template_contents.is_some())
         {
             let _ = self.doc.append_text(current, text);

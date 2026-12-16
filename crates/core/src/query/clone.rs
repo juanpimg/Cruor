@@ -91,10 +91,16 @@ impl Document {
     /// new template-contents fragments); children are cloned by the caller.
     pub(super) fn import_shallow(&mut self, source: &Document, source_id: NodeId) -> NodeId {
         let source_node = source.node(source_id);
-        let cloned = self.create_node(source_node.kind.clone());
+        let mut kind = source_node.kind.clone();
+        // NameIds are pool-relative: remap into this arena's pool.
+        if let NodeKind::Element(element) = &mut kind {
+            let source_name = element.local_name;
+            element.local_name = self.intern_name(source.name_str(source_name));
+        }
+        let cloned = self.create_node(kind);
         if let Some(element) = self.try_node(cloned).and_then(|node| node.as_element())
             && element.namespace == Namespace::Html
-            && element.local_name == "template"
+            && self.name_str(element.local_name) == "template"
         {
             let fragment = self.create_document_fragment();
             if let Some(element) = self.node_mut(cloned).as_element_mut() {

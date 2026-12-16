@@ -28,7 +28,11 @@ pub fn resolve_element_image_source(
         .node(img_node)
         .parent
         .and_then(|parent_id| document.node(parent_id).as_element())
-        .is_some_and(|parent_el| parent_el.local_name.eq_ignore_ascii_case("picture"));
+        .is_some_and(|parent_el| {
+            document
+                .name_str(parent_el.local_name)
+                .eq_ignore_ascii_case("picture")
+        });
     if !in_picture && !img_el.has_attribute("srcset") {
         let src = img_el.get_attribute("src")?;
         let src = src.trim();
@@ -40,7 +44,9 @@ pub fn resolve_element_image_source(
     if in_picture
         && let Some(parent_id) = document.node(img_node).parent
         && let Some(parent_el) = document.node(parent_id).as_element()
-        && parent_el.local_name.eq_ignore_ascii_case("picture")
+        && document
+            .name_str(parent_el.local_name)
+            .eq_ignore_ascii_case("picture")
     {
         for sibling_id in document.children(parent_id) {
             if sibling_id == img_node {
@@ -49,7 +55,10 @@ pub fn resolve_element_image_source(
             let Some(source_el) = document.node(sibling_id).as_element() else {
                 continue;
             };
-            if !source_el.local_name.eq_ignore_ascii_case("source") {
+            if !document
+                .name_str(source_el.local_name)
+                .eq_ignore_ascii_case("source")
+            {
                 continue;
             }
             if let Some(media_attr) = source_el
@@ -209,7 +218,10 @@ pub fn image_reference_bound(document: &Document) -> ImageReferenceBound {
         let Some(element) = document.node(node_id).as_element() else {
             return true;
         };
-        if !element.local_name.eq_ignore_ascii_case("img") {
+        if !document
+            .name_str(element.local_name)
+            .eq_ignore_ascii_case("img")
+        {
             return true;
         }
         let in_picture = || {
@@ -217,7 +229,11 @@ pub fn image_reference_bound(document: &Document) -> ImageReferenceBound {
                 .node(node_id)
                 .parent
                 .and_then(|parent| document.node(parent).as_element())
-                .is_some_and(|parent| parent.local_name.eq_ignore_ascii_case("picture"))
+                .is_some_and(|parent| {
+                    document
+                        .name_str(parent.local_name)
+                        .eq_ignore_ascii_case("picture")
+                })
         };
         if !element.has_attribute("src") && !element.has_attribute("srcset") && !in_picture() {
             return true;
@@ -313,7 +329,10 @@ fn collect_image_candidates(
         let Some(element) = document.node(node_id).as_element() else {
             return true;
         };
-        if !element.local_name.eq_ignore_ascii_case("img") {
+        if !document
+            .name_str(element.local_name)
+            .eq_ignore_ascii_case("img")
+        {
             return true;
         }
         // Plain `<img src>` outside `<picture>` with no responsive attributes:
@@ -322,7 +341,11 @@ fn collect_image_candidates(
             .node(node_id)
             .parent
             .and_then(|parent_id| document.node(parent_id).as_element())
-            .is_some_and(|parent_el| parent_el.local_name.eq_ignore_ascii_case("picture"));
+            .is_some_and(|parent_el| {
+                document
+                    .name_str(parent_el.local_name)
+                    .eq_ignore_ascii_case("picture")
+            });
         if !in_picture
             && !element.has_attribute("srcset")
             && !element.has_attribute(INLINE_SVG_MARKER)

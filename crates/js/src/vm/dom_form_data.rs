@@ -74,7 +74,9 @@ fn ancestors(doc: &Document, nid: megi_core::NodeId) -> Vec<megi_core::NodeId> {
 fn local_name(doc: &Document, nid: megi_core::NodeId) -> String {
     doc.try_node(nid)
         .and_then(|n| n.as_element())
-        .map_or_else(String::new, |el| el.local_name.to_ascii_lowercase())
+        .map_or_else(String::new, |el| {
+            doc.name_str(el.local_name).to_ascii_lowercase()
+        })
 }
 
 /// Disabled-fieldset barring (HTML successful controls): a control under a
@@ -158,7 +160,7 @@ pub(super) fn create_form_data(
             .and_then(|n| n.as_element())
             .is_some_and(|el| {
                 el.namespace == megi_core::Namespace::Html
-                    && el.local_name.eq_ignore_ascii_case("form")
+                    && guard.name_str(el.local_name).eq_ignore_ascii_case("form")
             });
         if !is_form {
             drop(guard);
@@ -173,7 +175,7 @@ pub(super) fn create_form_data(
             let Some(el) = guard.try_node(nid).and_then(|n| n.as_element()) else {
                 continue;
             };
-            let tag = el.local_name.to_ascii_lowercase();
+            let tag = guard.name_str(el.local_name).to_ascii_lowercase();
             let is_submitter = Some(nid) == submitter;
             if is_submitter && matches!(tag.as_str(), "button" | "input") {
                 if let Some(name) = el.get_attribute("name").filter(|n| !n.is_empty()) {

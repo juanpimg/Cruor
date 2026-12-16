@@ -16,7 +16,7 @@ fn video_node(doc: &megi_core::Document) -> megi_core::NodeId {
         .find(|&id| {
             doc.try_node(id)
                 .and_then(|n| n.as_element())
-                .is_some_and(|e| e.local_name == "video")
+                .is_some_and(|e| doc.name_str(e.local_name) == "video")
         })
         .expect("video node")
 }

@@ -318,7 +318,7 @@ fn call_node(
             let name = doc.try_node(nid).map_or_else(
                 || "#text".to_owned(),
                 |node| match &node.kind {
-                    NodeKind::Element(element) => element.local_name.to_uppercase(),
+                    NodeKind::Element(element) => doc.name_str(element.local_name).to_uppercase(),
                     NodeKind::Text(_) => "#text".to_owned(),
                     NodeKind::Comment(_) => "#comment".to_owned(),
                     NodeKind::Document => "#document".to_owned(),
@@ -436,7 +436,7 @@ fn call_node(
                 let tag = doc
                     .try_node(cid)
                     .and_then(|node| node.as_element())
-                    .map(|element| element.local_name.to_ascii_lowercase());
+                    .map(|element| doc.name_str(element.local_name).to_ascii_lowercase());
                 if let Some(tag) = tag
                     && let Some(proto) =
                         super::dom_interfaces::tag_prototype(heap, node_proto, &tag)
@@ -450,7 +450,7 @@ fn call_node(
                 super::dom_upgrade::queue_connected(&doc, &roots, host_state);
                 #[cfg(feature = "native-vm")]
                 if let Some(el) = doc.try_node(cid).and_then(|n| n.as_element())
-                    && el.local_name.eq_ignore_ascii_case("script")
+                    && doc.name_str(el.local_name).eq_ignore_ascii_case("script")
                     && el.get_attribute("nomodule").is_none()
                 {
                     let src = el.get_attribute("src");

@@ -80,9 +80,9 @@ fn serialize_node(
         }
         NodeKind::Element(el) => {
             let tag_str = match el.namespace {
-                Namespace::Svg => format!("svg {}", el.local_name),
-                Namespace::MathMl => format!("math {}", el.local_name),
-                _ => el.local_name.clone(),
+                Namespace::Svg => format!("svg {}", doc.name_str(el.local_name)),
+                Namespace::MathMl => format!("math {}", doc.name_str(el.local_name)),
+                _ => doc.name_str(el.local_name).to_owned(),
             };
             out.push_str(&format!("| {indent}<{tag_str}>\n"));
 
@@ -104,7 +104,7 @@ fn serialize_node(
             // popped before them.
             push_child_list(stack, node.first_child, depth + 1);
             if el.namespace == Namespace::Html
-                && el.local_name == "template"
+                && doc.name_str(el.local_name) == "template"
                 && let Some(frag_id) = el.template_contents
             {
                 out.push_str(&format!("| {attr_indent}content\n"));

@@ -48,12 +48,15 @@ pub(super) fn attach_shadow(
         return throw_named(vm, "TypeError", "Illegal invocation");
     };
     let lock = || doc_mutex.lock().unwrap_or_else(PoisonError::into_inner);
-    let tag = lock()
-        .try_node(nid)
-        .and_then(|node| node.as_element())
-        .map_or_else(String::new, |element| {
-            element.local_name.to_ascii_lowercase()
-        });
+    let tag = {
+        let guard = lock();
+        guard
+            .try_node(nid)
+            .and_then(|node| node.as_element())
+            .map_or_else(String::new, |element| {
+                guard.name_str(element.local_name).to_ascii_lowercase()
+            })
+    };
     if !(SHADOW_HOST_SAFELIST.contains(&tag.as_str()) || tag.contains('-')) {
         return throw_named(
             vm,

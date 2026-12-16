@@ -57,7 +57,11 @@ pub fn form_submission(
             document
                 .try_node(id)
                 .and_then(|node| node.as_element())
-                .is_some_and(|element| element.local_name.eq_ignore_ascii_case("form"))
+                .is_some_and(|element| {
+                    document
+                        .name_str(element.local_name)
+                        .eq_ignore_ascii_case("form")
+                })
         })
         .collect();
     let form_id = *form_elements.first()?;

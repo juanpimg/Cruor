@@ -148,7 +148,7 @@ pub(crate) fn collect_link_regions_from_layout(
         if let Some(node_id) = layout_box.node_id()
             && let Some(element) = output.document.node(node_id).as_element()
             && element.namespace == Namespace::Html
-            && element.local_name == "a"
+            && output.document.name_str(element.local_name) == "a"
             && let Some(href) = element.get_attribute("href")
             && !href.trim().is_empty()
         {

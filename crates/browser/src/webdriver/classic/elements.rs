@@ -94,7 +94,7 @@ pub(super) fn route_element(
             let name = document
                 .node(node)
                 .as_element()
-                .map(|element| element.tag_name())
+                .map(|element| document.tag_name(element))
                 .unwrap_or_default();
             Value::String(name)
         }),

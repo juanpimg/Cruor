@@ -58,7 +58,7 @@ fn find_element_by_name(input: &str, local_name: &str) -> bool {
     while let Some(current) = stack.pop() {
         for child in doc.children(current) {
             if let Some(el) = doc.node(child).as_element()
-                && el.local_name == local_name
+                && doc.name_str(el.local_name) == local_name
             {
                 return true;
             }

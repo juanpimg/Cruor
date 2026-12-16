@@ -223,7 +223,7 @@ impl DomRuntime {
                     .and_then(|n| n.as_element())
                     .is_some_and(|el| {
                         el.namespace == megi_core::Namespace::Html
-                            && matches!(el.local_name.as_str(), "video" | "audio")
+                            && matches!(guard.name_str(el.local_name), "video" | "audio")
                     })
             })
         };

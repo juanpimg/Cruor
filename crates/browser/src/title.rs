@@ -97,7 +97,7 @@ pub fn document_title(doc: &Document) -> Option<String> {
         let node = doc.node(id);
         if let Some(element) = node.as_element()
             && element.namespace == Namespace::Html
-            && element.local_name == "title"
+            && doc.name_str(element.local_name) == "title"
         {
             let text = collapse_whitespace(&text_content(doc, id));
             if text.is_empty() {

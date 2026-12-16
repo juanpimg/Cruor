@@ -226,7 +226,9 @@ pub(crate) fn finalize_resolved_styles(
             .filter_map(|node_id| {
                 let element = doc.node(*node_id).as_element()?;
                 if element.namespace != megi_core::Namespace::Html
-                    || !element.local_name.eq_ignore_ascii_case("dialog")
+                    || !doc
+                        .name_str(element.local_name)
+                        .eq_ignore_ascii_case("dialog")
                     || element.get_attribute("open").is_none()
                     || element.get_attribute("data-megi-modal").is_none()
                 {

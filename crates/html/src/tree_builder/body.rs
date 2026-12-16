@@ -124,7 +124,7 @@ impl TreeBuilder {
                     && self.doc.node(curr).as_element().is_some_and(|el| {
                         el.namespace == Namespace::Html
                             && matches!(
-                                el.local_name.as_str(),
+                                self.doc.name_str(el.local_name),
                                 "h1" | "h2" | "h3" | "h4" | "h5" | "h6"
                             )
                     })
@@ -153,7 +153,7 @@ impl TreeBuilder {
                             self.doc
                                 .node(node_id)
                                 .as_element()
-                                .map(|el| (el.namespace, el.local_name.as_str())),
+                                .map(|el| (el.namespace, self.doc.name_str(el.local_name))),
                             Some((Namespace::Html, "address" | "div" | "p"))
                         )
                     {
@@ -188,7 +188,7 @@ impl TreeBuilder {
                             self.doc
                                 .node(node_id)
                                 .as_element()
-                                .map(|el| (el.namespace, el.local_name.as_str())),
+                                .map(|el| (el.namespace, self.doc.name_str(el.local_name))),
                             Some((Namespace::Html, "address" | "div" | "p"))
                         )
                     {

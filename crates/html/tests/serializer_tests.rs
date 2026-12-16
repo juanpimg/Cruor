@@ -11,7 +11,7 @@ fn find_first(doc: &megi_html::Document, local_name: &str) -> Option<megi_html::
     doc.descendants(doc.root()).find(|id| {
         doc.node(*id)
             .as_element()
-            .is_some_and(|e| e.local_name == local_name)
+            .is_some_and(|e| doc.name_str(e.local_name) == local_name)
     })
 }
 

@@ -1,10 +1,10 @@
 //! #2317: DOM attribute getters must see namespaced attributes by qualified name.
 
-use megi_core::{Attribute, ElementData, Namespace};
+use megi_core::{Attribute, ElementData, NameId, Namespace};
 
 #[test]
 fn namespaced_attribute_is_visible_by_qualified_name() {
-    let mut element = ElementData::new(Namespace::Svg, "use");
+    let mut element = ElementData::new(Namespace::Svg, NameId(0));
     assert!(element.set_attribute(
         Attribute::with_namespace(Namespace::XLink, Some("xlink".to_owned()), "href", "#icon",),
         true
@@ -27,7 +27,7 @@ fn namespaced_attribute_is_visible_by_qualified_name() {
 
 #[test]
 fn namespaced_attribute_does_not_match_its_local_name() {
-    let mut element = ElementData::new(Namespace::Svg, "use");
+    let mut element = ElementData::new(Namespace::Svg, NameId(0));
     assert!(element.set_attribute(
         Attribute::with_namespace(Namespace::XLink, Some("xlink".to_owned()), "href", "#icon",),
         true
@@ -39,7 +39,7 @@ fn namespaced_attribute_does_not_match_its_local_name() {
 
 #[test]
 fn html_attribute_case_insensitivity_is_preserved() {
-    let mut element = ElementData::new(Namespace::Html, "div");
+    let mut element = ElementData::new(Namespace::Html, NameId(0));
     assert!(element.set_attribute(Attribute::new("ID", "main"), true));
     // HTML elements compare attribute names ASCII case-insensitively (#686).
     assert_eq!(element.get_attribute("id"), Some("main".to_owned()));

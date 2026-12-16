@@ -162,11 +162,11 @@ fn collect_slots(node: NodeId, document: &Document, out: &mut Vec<NodeId>) {
         // A nested shadow host owns its own slots; their distribution is its own pass.
         return;
     }
-    if document
-        .node(node)
-        .as_element()
-        .is_some_and(|element| element.local_name.eq_ignore_ascii_case("slot"))
-    {
+    if document.node(node).as_element().is_some_and(|element| {
+        document
+            .name_str(element.local_name)
+            .eq_ignore_ascii_case("slot")
+    }) {
         out.push(node);
     }
     for child in document.children(node) {
@@ -195,11 +195,11 @@ fn child_slot_name(document: &Document, child: NodeId) -> String {
 }
 
 fn collect_templates(node: NodeId, document: &Document, out: &mut Vec<NodeId>) {
-    if document
-        .node(node)
-        .as_element()
-        .is_some_and(|el| el.local_name.eq_ignore_ascii_case("template"))
-    {
+    if document.node(node).as_element().is_some_and(|el| {
+        document
+            .name_str(el.local_name)
+            .eq_ignore_ascii_case("template")
+    }) {
         out.push(node);
     }
     for child in document.children(node) {
@@ -220,10 +220,11 @@ mod tests {
         document
             .descendants(document.root())
             .find(|&node| {
-                document
-                    .node(node)
-                    .as_element()
-                    .is_some_and(|el| el.local_name.eq_ignore_ascii_case(local_name))
+                document.node(node).as_element().is_some_and(|el| {
+                    document
+                        .name_str(el.local_name)
+                        .eq_ignore_ascii_case(local_name)
+                })
             })
             .unwrap_or_else(|| panic!("no <{local_name}> in document"))
     }
@@ -235,7 +236,7 @@ mod tests {
                 document
                     .node(child)
                     .as_element()
-                    .map(|el| el.local_name.clone())
+                    .map(|el| document.name_str(el.local_name).to_owned())
             })
             .collect()
     }
@@ -313,7 +314,7 @@ mod tests {
                 document
                     .node(child)
                     .as_element()
-                    .is_some_and(|el| el.local_name == "slot")
+                    .is_some_and(|el| document.name_str(el.local_name) == "slot")
             })
             .collect();
         assert_eq!(slots.len(), 2);

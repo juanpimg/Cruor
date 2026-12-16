@@ -128,7 +128,7 @@ mod parser_script_executor_tests {
 
     fn child_is_html(document: &Document, id: NodeId) -> bool {
         document.node(id).as_element().is_some_and(|element| {
-            element.namespace == Namespace::Html && element.local_name == "html"
+            element.namespace == Namespace::Html && document.name_str(element.local_name) == "html"
         })
     }
 

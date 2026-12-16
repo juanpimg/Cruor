@@ -102,7 +102,7 @@ mod tests {
             let Some(element) = document.node(node).as_element() else {
                 continue;
             };
-            if element.local_name != "img" {
+            if document.name_str(element.local_name) != "img" {
                 continue;
             }
             let Some(source) = element.attributes.iter().find(|a| a.local_name == "src") else {

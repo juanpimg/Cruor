@@ -29,7 +29,7 @@ pub(crate) fn presentational_declarations(doc: &Document, node_id: NodeId) -> Ve
     }
     let mut declarations = Vec::new();
     let colourable = matches!(
-        element.local_name.as_str(),
+        doc.name_str(element.local_name),
         "body" | "table" | "thead" | "tbody" | "tfoot" | "tr" | "td" | "th"
     );
     if colourable
@@ -49,7 +49,7 @@ pub(crate) fn presentational_declarations(doc: &Document, node_id: NodeId) -> Ve
     // 1996-era pages paint themselves — spacejam.com/1996 carries its starfield only in
     // `<body background="img/bg_stars.gif">` — and CSS Backgrounds §2.11.2 then propagates
     // the body's background to the canvas, so the image fills the viewport.
-    if element.local_name == "body" {
+    if doc.name_str(element.local_name) == "body" {
         if let Some(value) = element
             .get_attribute("background")
             .map(|v| v.trim().to_owned())
@@ -77,7 +77,7 @@ pub(crate) fn presentational_declarations(doc: &Document, node_id: NodeId) -> Ve
     // resolves the hint against its nearest ancestor `<body>`. `vlink`/`alink` need
     // visited/active state that the cascade does not track yet and are left as a
     // follow-up.
-    if element.local_name == "a"
+    if doc.name_str(element.local_name) == "a"
         && let Some(colour) = body_link_color(doc, node_id)
     {
         let css = format!("color: #{:02x}{:02x}{:02x}", colour.r, colour.g, colour.b);
@@ -87,7 +87,7 @@ pub(crate) fn presentational_declarations(doc: &Document, node_id: NodeId) -> Ve
     // `width` property. Cells matter for the automatic table layout: `<td width="25%">`
     // reserves a quarter of the table (§17.5.2.2).
     if matches!(
-        element.local_name.as_str(),
+        doc.name_str(element.local_name),
         "table" | "td" | "th" | "col" | "colgroup"
     ) && let Some(value) = element.get_attribute("width")
         && let Some(css_value) = presentational_length(&value)
@@ -97,7 +97,7 @@ pub(crate) fn presentational_declarations(doc: &Document, node_id: NodeId) -> Ve
     }
     // WHATWG HTML §15.2.1/§15.3: `hspace`/`vspace` on replaced elements map to
     // horizontal/vertical margins (pixels).
-    if matches!(element.local_name.as_str(), "applet" | "object") {
+    if matches!(doc.name_str(element.local_name), "applet" | "object") {
         for (name, properties) in [
             ("hspace", ["margin-left", "margin-right"]),
             ("vspace", ["margin-top", "margin-bottom"]),
@@ -119,7 +119,7 @@ pub(crate) fn presentational_declarations(doc: &Document, node_id: NodeId) -> Ve
     // Applying them in the cascade keeps the author's `width:100%` / `height:auto`
     // winning (0-specificity hints sit below author rules); treating an explicit
     // `height: auto` as "unset" in a post-cascade pass distorted aspect ratios.
-    if element.local_name == "img" {
+    if doc.name_str(element.local_name) == "img" {
         for name in ["width", "height"] {
             if let Some(value) = element.get_attribute(name)
                 && let Some(pixels) = presentational_pixels(&value)
@@ -184,7 +184,7 @@ pub(crate) fn presentational_declarations(doc: &Document, node_id: NodeId) -> Ve
     let auto = dir_attribute
         .as_deref()
         .is_some_and(|value| value.eq_ignore_ascii_case("auto"))
-        || (element.local_name == "bdi" && dir_attribute.is_none());
+        || (doc.name_str(element.local_name) == "bdi" && dir_attribute.is_none());
     if auto && let Some(direction) = auto_direction(doc, node_id) {
         let css = format!("direction: {direction}");
         declarations.extend(crate::parser::parse_list_of_declarations(&css));
@@ -194,7 +194,7 @@ pub(crate) fn presentational_declarations(doc: &Document, node_id: NodeId) -> Ve
     // keywords. Pages from the table-layout era (68k.news, Hacker News mirrors,
     // personal home pages) carry their only typography this way, so without the
     // hints the same text renders at the initial 16px black.
-    if element.local_name == "font" {
+    if doc.name_str(element.local_name) == "font" {
         if let Some(colour) = element
             .get_attribute("color")
             .and_then(|v| crate::properties::Color::parse(&v))
@@ -218,7 +218,7 @@ pub(crate) fn presentational_declarations(doc: &Document, node_id: NodeId) -> Ve
         }
     }
     // WHATWG HTML §15.2.3: `cellspacing` maps to `border-spacing` on the table box.
-    if element.local_name == "table"
+    if doc.name_str(element.local_name) == "table"
         && let Some(value) = element.get_attribute("cellspacing")
         && let Some(pixels) = presentational_pixels(&value)
     {
@@ -228,7 +228,7 @@ pub(crate) fn presentational_declarations(doc: &Document, node_id: NodeId) -> Ve
     // WHATWG HTML §15.2.4: `cellpadding` maps to `padding` on the `td`/`th` elements that
     // belong to the table. A cell resolves the hint against its *nearest* ancestor table,
     // so a nested table without the attribute keeps the UA padding.
-    if matches!(element.local_name.as_str(), "td" | "th")
+    if matches!(doc.name_str(element.local_name), "td" | "th")
         && let Some(pixels) = cellpadding_from_ancestor_table(doc, node_id)
     {
         let css = format!("padding: {pixels}px");
@@ -241,10 +241,10 @@ pub(crate) fn presentational_declarations(doc: &Document, node_id: NodeId) -> Ve
     // `align` takes the hint from its nearest ancestor row or row group; a row or group
     // only honours its own attribute.
     if matches!(
-        element.local_name.as_str(),
+        doc.name_str(element.local_name),
         "td" | "th" | "tr" | "thead" | "tbody" | "tfoot"
     ) {
-        let is_cell = matches!(element.local_name.as_str(), "td" | "th");
+        let is_cell = matches!(doc.name_str(element.local_name), "td" | "th");
         let align = element
             .get_attribute("align")
             .and_then(|v| presentational_align(&v))
@@ -263,7 +263,7 @@ pub(crate) fn presentational_declarations(doc: &Document, node_id: NodeId) -> Ve
     // WHATWG HTML §15.3.4: legacy `bordercolor` on table parts maps to
     // `border-color` (colour validation reuses the same parser as `bgcolor`).
     if matches!(
-        element.local_name.as_str(),
+        doc.name_str(element.local_name),
         "table" | "tr" | "thead" | "tbody" | "tfoot" | "td" | "th"
     ) && let Some(value) = element.get_attribute("bordercolor")
         && let Some(colour) = crate::properties::Color::parse(&value)
@@ -279,7 +279,7 @@ pub(crate) fn presentational_declarations(doc: &Document, node_id: NodeId) -> Ve
     // WHATWG HTML §15.3.8: legacy `border` on `<table>` sets its border width.
     // Browsers paint it as a solid border, so the shorthand is used instead of
     // `border-width` alone (which would keep the UA `border-style: none`).
-    if element.local_name == "table"
+    if doc.name_str(element.local_name) == "table"
         && let Some(value) = element.get_attribute("border")
         && let Some(pixels) = presentational_pixels(&value)
         && pixels >= 0.0
@@ -294,10 +294,10 @@ pub(crate) fn presentational_declarations(doc: &Document, node_id: NodeId) -> Ve
     // nearest ancestor row or row group; rows and groups only honour their own
     // attribute, and a nested table stops the walk.
     if matches!(
-        element.local_name.as_str(),
+        doc.name_str(element.local_name),
         "td" | "th" | "tr" | "thead" | "tbody" | "tfoot"
     ) {
-        let is_cell = matches!(element.local_name.as_str(), "td" | "th");
+        let is_cell = matches!(doc.name_str(element.local_name), "td" | "th");
         let valign = element
             .get_attribute("valign")
             .and_then(|v| presentational_valign(&v))

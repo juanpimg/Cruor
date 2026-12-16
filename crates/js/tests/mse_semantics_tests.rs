@@ -21,7 +21,7 @@ fn mse_timestamp_offset_remove_split_and_append_window_clipping() {
         .find(|&id| {
             doc.try_node(id)
                 .and_then(|n| n.as_element())
-                .is_some_and(|e| e.local_name == "video")
+                .is_some_and(|e| doc.name_str(e.local_name) == "video")
         })
         .expect("video node");
     *rt.document_mut() = doc;

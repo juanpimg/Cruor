@@ -8,6 +8,10 @@ use crate::{
 
 mod shadow;
 
+pub(crate) mod name_pool;
+
+pub(crate) use name_pool::NameHasherBuilder;
+
 impl Document {
     /// Creates a new `Document` with its root `NodeKind::Document` node at arena slot 0.
     pub fn new() -> Self {
@@ -38,6 +42,14 @@ impl Document {
             shadow_roots: std::collections::HashMap::new(),
             manual_slot_assignment: std::collections::HashMap::new(),
             slot_records: std::collections::HashMap::new(),
+            names: vec![String::new()],
+            name_ids: {
+                let mut map = std::collections::HashMap::with_hasher(NameHasherBuilder::default());
+                map.insert(String::new(), 0);
+                map
+            },
+            recent_name_ids: [0; 8],
+            recent_name_count: 0,
             quirks_mode: QuirksMode::NoQuirks,
         }
     }
@@ -153,7 +165,10 @@ impl Document {
                 .defined_custom_elements
                 .iter()
                 .map(|name| name.capacity() + std::mem::size_of::<String>())
-                .sum::<usize>();
+                .sum::<usize>()
+            + self.names.capacity() * std::mem::size_of::<String>()
+            + self.names.iter().map(|name| name.capacity()).sum::<usize>()
+            + self.name_ids.capacity() * (std::mem::size_of::<String>() + 8);
         for (slot, node) in self.nodes.iter().enumerate() {
             if self.occupied[slot] {
                 total += node_payload_bytes(node);
@@ -331,6 +346,7 @@ impl Document {
         } else {
             None
         };
+        let local_name = self.intern_name(&local_name);
         self.create_node(NodeKind::Element(ElementData {
             namespace,
             prefix: None,

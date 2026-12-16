@@ -325,7 +325,7 @@ fn proto_for_node(doc: &Document, id: NodeId, node_proto: ObjId, heap: &mut Heap
             if element.namespace != megi_core::Namespace::Html {
                 return proto_on(heap, node_proto, "__megiProtoElement").unwrap_or(node_proto);
             }
-            let tag = element.local_name.to_ascii_lowercase();
+            let tag = doc.name_str(element.local_name).to_ascii_lowercase();
             tag_prototype(heap, node_proto, &tag)
                 .or_else(|| proto_on(heap, node_proto, "__megiProtoHTMLElement"))
                 .unwrap_or(node_proto)

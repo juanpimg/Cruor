@@ -73,7 +73,7 @@ fn collect_style_text(doc: &Document) -> String {
     while let Some(id) = stack.pop() {
         if let Some(element) = doc.node(id).as_element()
             && element.namespace == Namespace::Html
-            && element.local_name == "style"
+            && doc.name_str(element.local_name) == "style"
         {
             for child in doc.children(id) {
                 if let Some(text) = doc.node(child).as_text() {

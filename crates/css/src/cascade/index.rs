@@ -344,7 +344,7 @@ impl Buckets {
             }
         }
 
-        if self.extend_element_name(element, out, trace) {
+        if self.extend_element_name(doc, element, out, trace) {
             extensions += 1;
         }
 
@@ -370,6 +370,7 @@ impl Buckets {
     /// Extends `out` with the tag bucket for `element`, trying the verbatim name first.
     fn extend_element_name(
         &self,
+        doc: &Document,
         element: &megi_core::ElementData,
         out: &mut Vec<Candidate>,
         trace: bool,
@@ -377,7 +378,7 @@ impl Buckets {
         // `by_tag` keys are ASCII-lowercased (see `selector_key`). An element name that is
         // already lowercase hits the bucket directly; otherwise fold it (allocating only
         // for the rarer uppercase-element case) so `<DIV>` still finds a `div` rule.
-        let local_name = element.local_name.as_str();
+        let local_name = doc.name_str(element.local_name);
         let folded;
         let key = if local_name.bytes().any(|byte| byte.is_ascii_uppercase()) {
             folded = local_name.to_ascii_lowercase();

@@ -45,7 +45,7 @@ pub(super) fn cell_align_from_ancestor_row(
         if element.namespace != megi_core::Namespace::Html {
             continue;
         }
-        match element.local_name.as_str() {
+        match doc.name_str(element.local_name) {
             "tr" | "thead" | "tbody" | "tfoot" => {
                 if let Some(align) = element
                     .get_attribute("align")
@@ -110,7 +110,9 @@ pub(super) fn cellpadding_from_ancestor_table(doc: &Document, node_id: NodeId) -
         let Some(element) = node.as_element() else {
             continue;
         };
-        if element.namespace == megi_core::Namespace::Html && element.local_name == "table" {
+        if element.namespace == megi_core::Namespace::Html
+            && doc.name_str(element.local_name) == "table"
+        {
             return element
                 .get_attribute("cellpadding")
                 .and_then(|v| presentational_pixels(&v));

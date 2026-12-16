@@ -115,14 +115,19 @@ fn escape_attribute(value: &[u16], out: &mut Vec<u16>) {
 
 /// Returns the tag name to serialize for an element: local name for HTML/MathML/SVG elements,
 /// qualified name otherwise (WHATWG HTML §13.3, "serializing HTML fragments", element step).
-fn element_tag_name(el: &megi_core::ElementData) -> std::borrow::Cow<'_, str> {
+fn element_tag_name<'a>(
+    doc: &'a Document,
+    el: &megi_core::ElementData,
+) -> std::borrow::Cow<'a, str> {
     match el.namespace {
         Namespace::Html | Namespace::Svg | Namespace::MathMl => {
-            std::borrow::Cow::Borrowed(&el.local_name)
+            std::borrow::Cow::Borrowed(doc.name_str(el.local_name))
         }
         _ => match &el.prefix {
-            Some(prefix) => std::borrow::Cow::Owned(format!("{prefix}:{}", el.local_name)),
-            None => std::borrow::Cow::Borrowed(&el.local_name),
+            Some(prefix) => {
+                std::borrow::Cow::Owned(format!("{prefix}:{}", doc.name_str(el.local_name)))
+            }
+            None => std::borrow::Cow::Borrowed(doc.name_str(el.local_name)),
         },
     }
 }
@@ -147,18 +152,22 @@ fn attribute_qualified_name(attr: &Attribute) -> std::borrow::Cow<'_, str> {
     }
 }
 
-fn is_void_html_element(el: &megi_core::ElementData) -> bool {
-    el.namespace == Namespace::Html && HTML_VOID_ELEMENTS.contains(&el.local_name.as_str())
+fn is_void_html_element(doc: &Document, el: &megi_core::ElementData) -> bool {
+    el.namespace == Namespace::Html && HTML_VOID_ELEMENTS.contains(&doc.name_str(el.local_name))
 }
 
-fn is_rawtext_element(el: &megi_core::ElementData, options: HtmlSerializeOptions) -> bool {
+fn is_rawtext_element(
+    doc: &Document,
+    el: &megi_core::ElementData,
+    options: HtmlSerializeOptions,
+) -> bool {
     if el.namespace != Namespace::Html {
         return false;
     }
-    if HTML_RAWTEXT_ELEMENTS.contains(&el.local_name.as_str()) {
+    if HTML_RAWTEXT_ELEMENTS.contains(&doc.name_str(el.local_name)) {
         return true;
     }
-    el.local_name == "noscript" && options.scripting_enabled
+    doc.name_str(el.local_name) == "noscript" && options.scripting_enabled
 }
 
 /// Appends a single text node, escaping unless the parent is a raw-text element.
@@ -211,7 +220,7 @@ fn serialize_children(
     let child_root = doc
         .node(parent_id)
         .as_element()
-        .filter(|el| el.namespace == Namespace::Html && el.local_name == "template")
+        .filter(|el| el.namespace == Namespace::Html && doc.name_str(el.local_name) == "template")
         .and_then(|el| el.template_contents)
         .unwrap_or(parent_id);
     let stack = vec![HtmlSerializeWork::ChildList {
@@ -267,7 +276,7 @@ pub fn serialize_fragment_units_with_options(
 fn is_rawtext_element_node(doc: &Document, node_id: NodeId, options: HtmlSerializeOptions) -> bool {
     doc.try_node(node_id)
         .and_then(|node| node.as_element())
-        .is_some_and(|el| is_rawtext_element(el, options))
+        .is_some_and(|el| is_rawtext_element(doc, el, options))
 }
 
 /// Runs the explicit-work-stack traversal. The stack keeps the serializer iterative so deeply
@@ -308,10 +317,10 @@ fn run_serialization(
             }
             HtmlSerializeWork::CloseElement { node_id } => {
                 if let Some(el) = doc.try_node(node_id).and_then(|node| node.as_element())
-                    && !is_void_html_element(el)
+                    && !is_void_html_element(doc, el)
                 {
                     push_str_units(out, "</");
-                    push_str_units(out, &element_tag_name(el));
+                    push_str_units(out, &element_tag_name(doc, el));
                     out.push(62);
                 }
             }
@@ -428,7 +437,7 @@ fn serialize_node_into(
         }
         NodeKind::Element(el) => {
             out.push(60);
-            push_str_units(out, &element_tag_name(el));
+            push_str_units(out, &element_tag_name(doc, el));
             for attr in &el.attributes {
                 out.push(32);
                 push_str_units(out, &attribute_qualified_name(attr));
@@ -437,16 +446,18 @@ fn serialize_node_into(
                 out.push(34);
             }
             out.push(62);
-            if !is_void_html_element(el) {
+            if !is_void_html_element(doc, el) {
                 stack.push(HtmlSerializeWork::CloseElement { node_id });
-                let child_root = if el.namespace == Namespace::Html && el.local_name == "template" {
+                let child_root = if el.namespace == Namespace::Html
+                    && doc.name_str(el.local_name) == "template"
+                {
                     el.template_contents.unwrap_or(node_id)
                 } else {
                     node_id
                 };
                 stack.push(HtmlSerializeWork::ChildList {
                     next: doc.try_node(child_root).and_then(|node| node.first_child),
-                    rawtext_context: is_rawtext_element(el, options),
+                    rawtext_context: is_rawtext_element(doc, el, options),
                 });
             }
         }

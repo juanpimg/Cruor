@@ -139,7 +139,9 @@ pub(super) fn can_share(
     }
     // Modal dialogs also compute a `::backdrop` colour outside the record.
     if element.namespace == megi_core::Namespace::Html
-        && element.local_name.eq_ignore_ascii_case("dialog")
+        && doc
+            .name_str(element.local_name)
+            .eq_ignore_ascii_case("dialog")
         && (crate::state::is_modal(doc, lookup.node) || crate::state::is_modal(doc, candidate))
     {
         return false;

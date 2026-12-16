@@ -85,7 +85,7 @@ fn is_element_named(layout_box: &LayoutBox, doc: &Document, name: &str) -> bool 
     layout_box.node_id().is_some_and(|node_id| {
         doc.try_node(node_id)
             .and_then(|node| node.as_element())
-            .is_some_and(|element| element.local_name == name)
+            .is_some_and(|element| doc.name_str(element.local_name) == name)
     })
 }
 

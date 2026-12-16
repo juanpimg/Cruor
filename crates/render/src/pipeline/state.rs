@@ -148,7 +148,10 @@ pub(crate) fn style_dom_signature(document: &Document) -> u128 {
                     megi_core::Namespace::None => 7u8,
                 };
                 mix_bytes(&mut h1, &mut h2, &[ns_tag]);
-                mix_bytes(&mut h1, &mut h2, el.local_name.as_bytes());
+                // Interned ids are unique per name within this document and the
+                // signature only ever compares states of the same document,
+                // so mixing the id is equivalent to mixing the name bytes.
+                mix_bytes(&mut h1, &mut h2, &el.local_name.0.to_le_bytes());
                 for attr in &el.attributes {
                     mix_bytes(&mut h1, &mut h2, attr.local_name.as_bytes());
                     mix_units(&mut h1, &mut h2, &attr.value);
@@ -196,13 +199,15 @@ pub(crate) fn needs_pre_script_finalization(
         if el.namespace != megi_core::Namespace::Html {
             continue;
         }
-        if el.local_name.eq_ignore_ascii_case("dialog")
+        if document
+            .name_str(el.local_name)
+            .eq_ignore_ascii_case("dialog")
             && el.get_attribute("open").is_some()
             && el.get_attribute("data-megi-modal").is_some()
         {
             return true;
         }
-        if el.local_name.eq_ignore_ascii_case("img")
+        if document.name_str(el.local_name).eq_ignore_ascii_case("img")
             && (el.get_attribute("width").is_some() || el.get_attribute("height").is_some())
         {
             return true;

@@ -13,7 +13,7 @@ fn stage(document: &megi_core::Document) -> String {
             return;
         };
         if let NodeKind::Element(element) = &node.kind
-            && element.local_name == "body"
+            && document.name_str(element.local_name) == "body"
         {
             *found = element
                 .attributes

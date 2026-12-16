@@ -31,7 +31,7 @@ pub(crate) fn stylesheet_signature(document: &Document) -> u64 {
         if element.namespace != megi_core::Namespace::Html {
             return true;
         }
-        let local = element.local_name.as_str();
+        let local = document.name_str(element.local_name);
         if local.eq_ignore_ascii_case("base") {
             mix(&mut hash, b"B");
             if let Some(href) = element.get_attribute("href") {

@@ -16,7 +16,10 @@ pub(super) fn subject_key(doc: &Document, node: NodeId, state: u8) -> u64 {
     };
     let mut hash = 0xcbf2_9ce4_8422_2325u64;
     subject_mix(&mut hash, element.namespace as u64);
-    subject_text(&mut hash, &element.local_name);
+    // Element names are interned in the document pool: hashing the id is
+    // equivalent to hashing the name (ids are unique per name within one
+    // document) and avoids touching the string bytes.
+    subject_mix(&mut hash, u64::from(element.local_name.0));
     subject_mix(&mut hash, u64::from(element.template_contents.is_some()));
     subject_mix(&mut hash, u64::from(state));
     subject_mix(&mut hash, element.attributes.len() as u64);

@@ -11,7 +11,7 @@ impl TreeBuilder {
             self.doc.node(id).as_element().is_some_and(|el| {
                 el.namespace == Namespace::Html
                     && matches!(
-                        el.local_name.as_str(),
+                        self.doc.name_str(el.local_name),
                         "table" | "tbody" | "template" | "tfoot" | "thead" | "tr"
                     )
             })
@@ -32,7 +32,7 @@ impl TreeBuilder {
             return false;
         };
         if element.namespace == Namespace::Html
-            && element.local_name == "template"
+            && self.doc.name_str(element.local_name) == "template"
             && element.template_contents.is_some()
         {
             return false;

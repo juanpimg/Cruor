@@ -128,7 +128,10 @@ fn computed_styles_reflect_the_dynamic_states() {
     let mut input_backgrounds = Vec::new();
     for (node_id, style) in &output.styles {
         if let Some(element) = output.document.node(*node_id).as_element()
-            && element.local_name.eq_ignore_ascii_case("input")
+            && output
+                .document
+                .name_str(element.local_name)
+                .eq_ignore_ascii_case("input")
         {
             input_backgrounds.push(style.background_color);
         }

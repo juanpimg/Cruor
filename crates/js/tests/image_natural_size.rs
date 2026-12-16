@@ -44,7 +44,7 @@ fn the_natural_size_comes_from_the_published_table() {
             document
                 .node(*node)
                 .as_element()
-                .is_some_and(|element| element.local_name == "img")
+                .is_some_and(|element| document.name_str(element.local_name) == "img")
         })
         .expect("img element");
     let _replaced = runtime.install_document(document);

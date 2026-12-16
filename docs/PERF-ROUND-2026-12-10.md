@@ -2902,6 +2902,33 @@ pareada **−0,54/−1,43 ms**; `styles`/`layout` dentro del ruido.
 Corpus **0/100** píxeles distintos, IANA/tokio idénticos. Tests de
 css/layout/paint/display/raster/render en verde.
 
+### Ronda 105: core/css — nombres de elemento internados (`NameId`)
+
+`ElementData.local_name` pasó de `String` a `NameId(u32)`: índice al pool
+de nombres del propio `Document` (`names` + `name_ids` con hasher FNV-1a,
+en `document/name_pool.rs`). Cada nombre distinto se asigna una sola vez
+por documento; el clonado/copia de elementos y la igualdad pasan a ser
+por entero, y `tag_name()` se movió a `Document` (resuelve el pool).
+Rutas calientes con comparación/hash por id: `subject_key` y
+`ancestor_key` del sharing de estilos, `same_element_type` (fast-path por
+id con fallback case-insensitive para nodos crudos) y la tabla de
+hermanos, que ya no asigna el nombre plegado por hijo. Los nombres de
+atributo quedan como `String` (alcance acotado). `import_shallow`
+remapea el id al pool destino al clonar entre documentos.
+
+La sonda de interning al crear elementos costó al principio
+`decode_parse` +2,4/+2,0 ms (mediana pareada, dos muestras de 30 pares);
+una caché MRU de 8 ids recientes en el pool (la creación repite un
+conjunto pequeño de etiquetas) lo eliminó: **−0,17/−2,23 ms**. `styles`
+mejoró de forma consistente: **−1,82/−3,23 ms** de mediana pareada.
+`layout` dentro del ruido (+2,02/+0,82 ms) y `total` −4,55/−10,00 ms de
+mediana (medias +0,93/−7,03). Corpus **0/100** píxeles distintos e
+IANA/tokio byte-idénticos; difs contra las capturas Chrome existentes
+sin cambios (tokio 12,48%, iana 13,93%, example 0,88%), como corresponde
+a una salida píxel-idéntica. Suites core/html/css/layout/paint/display/
+raster/render/js/browser/webview en verde; `check_arch` sin violaciones
+tras extraer `name_pool.rs` y `selector/chunk2/sibling_table.rs`.
+
 ### Fidelidad frente a otros navegadores (medido, sin cambio de código)
 
 Capturas a 1024×768 de Megi, Chrome 159 y Firefox 153 ESR sobre iana/tokio/

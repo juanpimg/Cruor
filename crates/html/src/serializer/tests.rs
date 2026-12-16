@@ -29,7 +29,7 @@ fn find_element(doc: &Document, local_name: &str) -> NodeId {
     let mut stack = vec![doc.root()];
     while let Some(id) = stack.pop() {
         if let Some(el) = doc.try_node(id).and_then(|node| node.as_element())
-            && el.local_name == local_name
+            && doc.name_str(el.local_name) == local_name
         {
             return id;
         }

@@ -293,7 +293,10 @@ impl DomHost {
                     .doc
                     .try_node(id)
                     .and_then(|node| node.as_element())
-                    .map_or_else(|| "#text".to_owned(), |e| e.local_name.to_uppercase());
+                    .map_or_else(
+                        || "#text".to_owned(),
+                        |e| self.doc.name_str(e.local_name).to_uppercase(),
+                    );
                 Value::Str(heap.intern(&name))
             }),
             // Node.appendChild

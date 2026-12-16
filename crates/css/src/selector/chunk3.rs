@@ -113,9 +113,9 @@ impl CompoundSelector {
             && tag != "*"
         {
             let name_matches = if el.namespace == Namespace::Html {
-                el.local_name.eq_ignore_ascii_case(tag)
+                doc.name_str(el.local_name).eq_ignore_ascii_case(tag)
             } else {
-                el.local_name == tag
+                doc.name_str(el.local_name) == tag
             };
             if !name_matches {
                 return false;

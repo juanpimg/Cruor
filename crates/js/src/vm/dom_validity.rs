@@ -63,7 +63,9 @@ pub(super) fn has_attr(doc: &Document, nid: NodeId, name: &str) -> bool {
 pub(super) fn element_tag(doc: &Document, nid: NodeId) -> String {
     doc.try_node(nid)
         .and_then(|n| n.as_element())
-        .map_or_else(String::new, |el| el.local_name.to_ascii_lowercase())
+        .map_or_else(String::new, |el| {
+            doc.name_str(el.local_name).to_ascii_lowercase()
+        })
 }
 
 fn input_type(doc: &Document, nid: NodeId) -> String {

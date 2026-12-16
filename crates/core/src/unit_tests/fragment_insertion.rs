@@ -6,7 +6,7 @@ fn container_children(document: &Document, parent: NodeId) -> Vec<String> {
     document
         .children(parent)
         .filter_map(|child| match &document.node(child).kind {
-            NodeKind::Element(element) => Some(element.local_name.clone()),
+            NodeKind::Element(element) => Some(document.name_str(element.local_name).to_owned()),
             NodeKind::Text(units) => Some(format!("#text:{}", String::from_utf16_lossy(units))),
             _ => None,
         })

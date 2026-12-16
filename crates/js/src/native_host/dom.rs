@@ -265,14 +265,16 @@ pub(crate) fn call(state: &mut RealmState, id: u32, this: &Value, args: &[Value]
             let node = node_of(state, this)?;
             let node = state.document.try_node(node)?;
             let element = node.as_element()?;
-            Some(Value::String(if element.local_name == "textarea" {
-                state.document.text_content(node.id)
-            } else {
-                element
-                    .get_attribute("value")
-                    .unwrap_or_default()
-                    .to_owned()
-            }))
+            Some(Value::String(
+                if state.document.name_str(element.local_name) == "textarea" {
+                    state.document.text_content(node.id)
+                } else {
+                    element
+                        .get_attribute("value")
+                        .unwrap_or_default()
+                        .to_owned()
+                },
+            ))
         }
         VALUE_SET => {
             let node = node_of(state, this)?;

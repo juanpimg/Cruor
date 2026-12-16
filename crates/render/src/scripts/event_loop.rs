@@ -101,7 +101,11 @@ pub(crate) fn resolve_host_dom_target(
                     document
                         .try_node(id)
                         .and_then(|node| node.as_element())
-                        .is_some_and(|el| el.local_name.eq_ignore_ascii_case("form"))
+                        .is_some_and(|el| {
+                            document
+                                .name_str(el.local_name)
+                                .eq_ignore_ascii_case("form")
+                        })
                 })
                 .map_or(
                     megi_js::JsEventTarget::Node(control_node),

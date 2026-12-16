@@ -49,7 +49,7 @@ pub fn role(document: &Document, node: NodeId) -> Option<String> {
     let tag = document
         .try_node(node)
         .and_then(|node| node.as_element())
-        .map(|element| element.local_name.clone())?;
+        .map(|element| document.name_str(element.local_name))?;
     let kind = attribute(document, node, "type").unwrap_or_default();
     if tag == "input" {
         return Some(
@@ -75,7 +75,7 @@ pub fn role(document: &Document, node: NodeId) -> Option<String> {
     }
     attribute(document, node, "role")
         .filter(|role| !role.trim().is_empty())
-        .or_else(|| implicit_role(&tag).map(str::to_owned))
+        .or_else(|| implicit_role(tag).map(str::to_owned))
 }
 
 /// Accessible name: `aria-label`, then the first `aria-labelledby` target's text, then the
@@ -137,7 +137,9 @@ pub(crate) fn is_closed_dialog(document: &Document, node: NodeId) -> bool {
         .and_then(|n| n.as_element())
         .is_some_and(|el| {
             el.namespace == megi_webview::core::Namespace::Html
-                && el.local_name.eq_ignore_ascii_case("dialog")
+                && document
+                    .name_str(el.local_name)
+                    .eq_ignore_ascii_case("dialog")
                 && el.get_attribute("open").is_none()
         })
 }
@@ -145,7 +147,9 @@ pub(crate) fn is_closed_dialog(document: &Document, node: NodeId) -> bool {
 pub(crate) fn modal_dialog_order(document: &Document, node: NodeId) -> Option<u32> {
     let el = document.try_node(node)?.as_element()?;
     if el.namespace == megi_webview::core::Namespace::Html
-        && el.local_name.eq_ignore_ascii_case("dialog")
+        && document
+            .name_str(el.local_name)
+            .eq_ignore_ascii_case("dialog")
         && el.get_attribute("open").is_some()
         && let Some(order) = el.get_attribute("data-megi-modal")
     {

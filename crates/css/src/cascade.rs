@@ -47,7 +47,7 @@ pub(crate) fn document_element_id(doc: &Document) -> Option<NodeId> {
     let mut child = doc.node(doc.root()).first_child;
     while let Some(id) = child {
         if let Some(el) = doc.node(id).as_element()
-            && el.local_name.eq_ignore_ascii_case("html")
+            && doc.name_str(el.local_name).eq_ignore_ascii_case("html")
         {
             return Some(id);
         }

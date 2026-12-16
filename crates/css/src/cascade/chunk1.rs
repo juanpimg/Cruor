@@ -212,7 +212,7 @@ pub(crate) fn body_link_color(doc: &Document, node_id: NodeId) -> Option<crate::
         if element.namespace != megi_core::Namespace::Html {
             continue;
         }
-        if element.local_name == "body" {
+        if doc.name_str(element.local_name) == "body" {
             let visited = crate::state::is_visited(doc, node_id);
             let active = crate::state::is_active(doc, node_id);
             if active
@@ -276,7 +276,7 @@ pub(crate) fn cell_valign_from_ancestor_row(
         if element.namespace != megi_core::Namespace::Html {
             continue;
         }
-        match element.local_name.as_str() {
+        match doc.name_str(element.local_name) {
             "tr" | "thead" | "tbody" | "tfoot" => {
                 if let Some(valign) = element
                     .get_attribute("valign")

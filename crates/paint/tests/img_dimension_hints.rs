@@ -11,7 +11,7 @@ fn img_style(attributes: &str) -> megi_css::ComputedStyle {
         .find(|id| {
             doc.node(*id)
                 .as_element()
-                .is_some_and(|element| element.local_name == "img")
+                .is_some_and(|element| doc.name_str(element.local_name) == "img")
         })
         .expect("img element");
     styles.get(&img).expect("img style").clone()
