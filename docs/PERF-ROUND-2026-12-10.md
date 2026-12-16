@@ -3007,6 +3007,12 @@ y iana mejora 0,11 pp; se mantiene por la regla de mejora neta,
 documentando el reparto desigual. Desactivada la variable, la salida
 sigue byte-idéntica (md5), goldens intactos.
 
+R111 probado y descartado: stem fitting ponderado (los pares de stem se
+insertan por peso = longitud de arista mínima y error de redondeo, en vez
+de en orden vertical). Diffs vs Chrome: example 0,8556% (0,5993), iana
+13,4366% (9,9219), tokio 12,4424% (11,5793); suma neta 26,735 frente a
+26,731 de la R109: sin mejora neta, revertido.
+
 ### Fidelidad frente a otros navegadores (medido, sin cambio de código)
 
 Capturas a 1024×768 de Megi, Chrome 159 y Firefox 153 ESR sobre iana/tokio/
