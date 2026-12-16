@@ -7,6 +7,8 @@ use megi_core::Document;
 
 use super::dom_host_state::NativeHostState;
 
+pub use super::exec_async::CheckpointSource;
+
 use super::compiler::{compile_function, compile_program};
 use super::exec_async::{Microtask, PromiseSubscriber};
 use super::heap::{FuncBody, Heap};
@@ -112,6 +114,8 @@ pub struct Vm {
     pub(super) fetch_response_body: Option<String>,
     /// Fulfilled Promise callbacks waiting for `run_timers`.
     pub(super) microtasks: std::collections::VecDeque<Microtask>,
+    /// Anti-reentrancy flag for the microtask checkpoint (Servo `MicroTaskQueue`).
+    checkpoint_running: bool,
     /// Callbacks and async continuations waiting for a pending promise.
     pub(super) promise_subscribers: HashMap<ObjId, Vec<PromiseSubscriber>>,
     /// Shared `Promise.prototype` object, created on first access.
@@ -151,6 +155,7 @@ impl Vm {
             pending_callbacks: Vec::new(),
             fetch_response_body: None,
             microtasks: std::collections::VecDeque::new(),
+            checkpoint_running: false,
             promise_subscribers: HashMap::new(),
             promise_proto: None,
             host: None,
@@ -274,11 +279,24 @@ impl Vm {
 
     /// Drains queued promise microtasks without firing macrotask timers.
     pub fn run_microtasks(&mut self) {
+        self.run_microtasks_with_checkpoint();
+    }
+
+    /// Drains the microtask queue once, refusing re-entrant checkpoints.
+    ///
+    /// // Servo Book: MicroTaskQueue: a checkpoint requested from inside a
+    /// running checkpoint returns immediately; the outer drain continues.
+    pub fn run_microtasks_with_checkpoint(&mut self) {
+        if self.checkpoint_running {
+            return;
+        }
+        self.checkpoint_running = true;
         self.drain_pending_callbacks();
         while let Some(task) = self.microtasks.pop_front() {
             self.run_microtask(task);
             self.drain_pending_callbacks();
         }
+        self.checkpoint_running = false;
     }
 
     /// Triggers mark-and-sweep GC over all reachable objects from globals, stack, and constants.
@@ -336,11 +354,7 @@ impl Vm {
             host.run_timers(self);
         }
         self.host = host;
-        self.drain_pending_callbacks();
-        while let Some(task) = self.microtasks.pop_front() {
-            self.run_microtask(task);
-            self.drain_pending_callbacks();
-        }
+        self.run_microtasks_with_checkpoint();
     }
 
     /// Queues a host-triggered callback to execute once `self.host` is restored.

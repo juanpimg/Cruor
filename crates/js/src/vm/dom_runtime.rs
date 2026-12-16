@@ -8,10 +8,15 @@ use megi_core::Document;
 
 use super::dom_events::{UiDispatch, UiEventFields, dispatch_ui_event_from_state};
 use super::dom_host_state::{ListenerTarget, NativeHostState};
+use super::exec_async::CheckpointSource;
 use super::value::Value;
 use super::{Vm, VmError};
 
 mod node_prototype;
+
+/// Checkpoint rounds per call: a round that drained nothing stops the loop,
+/// so a source that keeps requeueing work cannot hang the page.
+const MAX_CHECKPOINT_ROUNDS: usize = 100;
 
 /// Gap APIs prelude parts (URL, streams, fetch, Intl subsets), shared
 /// verbatim with the former Boa realm install path. The late part (fetch,
@@ -277,62 +282,81 @@ impl DomRuntime {
 
     /// Runs queued microtasks without advancing macrotask timers;
     /// MutationObserver delivery rides the same checkpoint (DOM §4.4.1),
-    /// repeating until a full round produces no records (bounded).
+    /// repeating until a full round produces nothing (bounded).
     pub fn run_microtasks(&mut self) {
         // Fast path: nothing queued anywhere (the common case after a
-        // classic script with no promise/microtask work). Avoids six
-        // host-state locks + observer/reaction polls per checkpoint.
-        // `vm.run_microtasks()` itself is cheap when its queue is empty,
-        // but the pollers below take locks and touch the document.
+        // classic script with no promise/microtask work). The condition is
+        // derived from `checkpoint_sources()`, never hand-listed, so no
+        // queue can be omitted (regression 879c3eb4: `pending_callbacks`
+        // and XR frames were skipped and iframe messaging broke).
         {
             let st = self
                 .host_state
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner);
-            if st.mutation_registrations.is_empty()
-                && st.custom_reactions.is_empty()
-                && st.pending_fetches.is_empty()
-                && st.pending_xhrs.is_empty()
-                && st.xr_pending_frames.is_empty()
-                && st.intersection_registrations.is_empty()
-                && st.pending_dialog_events.is_empty()
-                && !st.media_store.any_active()
-                && self.vm.microtasks.is_empty()
-                && self.vm.pending_callbacks.is_empty()
-            {
+            if !self.checkpoint_has_work(&st) {
                 return;
             }
         }
-        for _ in 0..100 {
-            self.vm.run_microtasks();
-            let fetched = super::dom_fetch::drain_pending_fetches(&mut self.vm, &self.host_state);
-            let _ = super::dom_xhr_lifecycle::drain_pending_xhrs(
-                &mut self.vm,
-                &self.doc,
-                &self.host_state,
-            );
-            let _ = super::dom_xr::drain_xr_frames(&mut self.vm, &self.doc, &self.host_state);
-            let observed =
-                super::dom_observers::poll_and_queue(&mut self.vm, &self.doc, &self.host_state);
-            let reacted =
-                super::dom_upgrade::drain_reactions(&mut self.vm, &self.doc, &self.host_state);
-            let intersected = super::dom_intersection_poll::poll_and_queue_intersection(
-                &mut self.vm,
-                &self.doc,
-                &self.host_state,
-            );
-            let dialogued =
-                super::dom_events::drain_dialog_events(&mut self.vm, &self.doc, &self.host_state);
-            let media =
-                super::dom_media_api::advance_and_queue(&mut self.vm, &self.doc, &self.host_state);
-            if fetched == 0
-                && observed == 0
-                && reacted == 0
-                && intersected == 0
-                && dialogued == 0
-                && media == 0
-            {
+        for _ in 0..MAX_CHECKPOINT_ROUNDS {
+            let mut drained = 0;
+            let sources = self.vm.checkpoint_sources();
+            for &source in sources {
+                drained += self.drain_checkpoint_source(source);
+            }
+            if drained == 0 {
                 break;
+            }
+        }
+    }
+
+    /// Fast-path condition, derived from [`Vm::checkpoint_sources`].
+    fn checkpoint_has_work(&self, st: &NativeHostState) -> bool {
+        self.vm
+            .has_checkpoint_work(|source| host_has_pending(st, source))
+    }
+
+    /// Drains one source and returns how many host jobs it took.
+    ///
+    /// Exhaustive on purpose: a new [`CheckpointSource`] fails to compile
+    /// until its drain is wired here and its queue in `host_has_pending`.
+    fn drain_checkpoint_source(&mut self, source: CheckpointSource) -> usize {
+        match source {
+            CheckpointSource::VmMicrotasks => {
+                self.vm.run_microtasks();
+                0
+            }
+            // The checkpoint above drains deferred host callbacks too.
+            CheckpointSource::HostCallbacks => 0,
+            CheckpointSource::PendingFetch => {
+                super::dom_fetch::drain_pending_fetches(&mut self.vm, &self.host_state)
+            }
+            CheckpointSource::PendingXhr => super::dom_xhr_lifecycle::drain_pending_xhrs(
+                &mut self.vm,
+                &self.doc,
+                &self.host_state,
+            ),
+            CheckpointSource::XrFrames => {
+                super::dom_xr::drain_xr_frames(&mut self.vm, &self.doc, &self.host_state)
+            }
+            CheckpointSource::MutationObserver => {
+                super::dom_observers::poll_and_queue(&mut self.vm, &self.doc, &self.host_state)
+            }
+            CheckpointSource::CustomReactions => {
+                super::dom_upgrade::drain_reactions(&mut self.vm, &self.doc, &self.host_state)
+            }
+            CheckpointSource::Intersection => {
+                super::dom_intersection_poll::poll_and_queue_intersection(
+                    &mut self.vm,
+                    &self.doc,
+                    &self.host_state,
+                )
+            }
+            CheckpointSource::Dialog => {
+                super::dom_events::drain_dialog_events(&mut self.vm, &self.doc, &self.host_state)
+            }
+            CheckpointSource::Media => {
+                super::dom_media_api::advance_and_queue(&mut self.vm, &self.doc, &self.host_state)
             }
         }
     }
@@ -378,5 +402,51 @@ impl DomRuntime {
                 extra: fields,
             },
         )
+    }
+}
+
+/// Host-backed checkpoint queues: whether `source` has pending work.
+///
+/// One arm per source, no wildcard: a new [`CheckpointSource`] fails to
+/// compile until it is classified here.
+fn host_has_pending(st: &NativeHostState, source: CheckpointSource) -> bool {
+    match source {
+        // VM-local queues are inspected by `Vm::has_checkpoint_work`.
+        CheckpointSource::VmMicrotasks | CheckpointSource::HostCallbacks => false,
+        CheckpointSource::PendingFetch => !st.pending_fetches.is_empty(),
+        CheckpointSource::PendingXhr => !st.pending_xhrs.is_empty(),
+        CheckpointSource::XrFrames => !st.xr_pending_frames.is_empty(),
+        CheckpointSource::MutationObserver => !st.mutation_registrations.is_empty(),
+        CheckpointSource::CustomReactions => !st.custom_reactions.is_empty(),
+        CheckpointSource::Intersection => !st.intersection_registrations.is_empty(),
+        CheckpointSource::Dialog => !st.pending_dialog_events.is_empty(),
+        CheckpointSource::Media => st.media_store.any_active(),
+    }
+}
+
+impl Vm {
+    /// Fast-path predicate: true when any checkpoint source has pending work.
+    ///
+    /// `host_pending` answers for the DOM-host queues; VM-local sources are
+    /// read here. The match is exhaustive on purpose: a new source forces a
+    /// decision instead of being silently skipped.
+    pub fn has_checkpoint_work(
+        &self,
+        mut host_pending: impl FnMut(CheckpointSource) -> bool,
+    ) -> bool {
+        self.checkpoint_sources()
+            .iter()
+            .any(|&source| match source {
+                CheckpointSource::VmMicrotasks => !self.microtasks.is_empty(),
+                CheckpointSource::HostCallbacks => !self.pending_callbacks.is_empty(),
+                CheckpointSource::PendingFetch
+                | CheckpointSource::PendingXhr
+                | CheckpointSource::XrFrames
+                | CheckpointSource::MutationObserver
+                | CheckpointSource::CustomReactions
+                | CheckpointSource::Intersection
+                | CheckpointSource::Dialog
+                | CheckpointSource::Media => host_pending(source),
+            })
     }
 }

@@ -437,3 +437,47 @@ impl Vm {
         }
     }
 }
+
+/// Every queue a microtask checkpoint must consult, in drain order: VM promise
+/// jobs and deferred host callbacks; DOM-host fetches, XHR sends, XR frames,
+/// MutationObserver deliveries, custom-element reactions, IntersectionObserver
+/// deliveries, dialog events and media clocks.
+///
+/// // Servo Book: MicroTaskQueue: one queue per event loop, a flag against
+/// re-entrant checkpoints and checkpoints only at spec-defined points.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum CheckpointSource {
+    VmMicrotasks,
+    HostCallbacks,
+    PendingFetch,
+    PendingXhr,
+    XrFrames,
+    MutationObserver,
+    CustomReactions,
+    Intersection,
+    Dialog,
+    Media,
+}
+
+impl CheckpointSource {
+    /// Every source, in the order the checkpoint drains them.
+    pub const ALL: &'static [Self] = &[
+        Self::VmMicrotasks,
+        Self::HostCallbacks,
+        Self::PendingFetch,
+        Self::PendingXhr,
+        Self::XrFrames,
+        Self::MutationObserver,
+        Self::CustomReactions,
+        Self::Intersection,
+        Self::Dialog,
+        Self::Media,
+    ];
+}
+
+impl Vm {
+    /// Every checkpoint source, in drain order.
+    pub fn checkpoint_sources(&self) -> &'static [CheckpointSource] {
+        CheckpointSource::ALL
+    }
+}
