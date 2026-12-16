@@ -2856,6 +2856,19 @@ con suelo comparable al de Firefox-vs-Chrome (19,1% de píxeles oscuros).
 
 ### Experimentos estructurales descartados (medidos y revertidos)
 
+- **Fast path de una línea para celdas col0 (builder directo)**: se
+  implementó un builder estrecho que reutiliza `collect_inline_tokens`,
+  `finalize_line`, `compute_line_extents` y `push_text_fragment` reales y
+  sustituye break+assembly de `format_line` en el subconjunto gated
+  (tokens balanceados, sin floats/breaks, cajas baseline sin bordes,
+  ancho en una línea), con declinación a tokens intactos. Geometría
+  correcta: IANA/tokio idénticos y corpus **0/100**. Pero las tres
+  muestras pareadas de 30 pares difieren en `layout` en
+  **+0,80/+1,53/+0,41 ms** medianas (sin ganancia): el coste del bucket
+  skip (47,7 ms) vive en collect/tokenize (~4µs), el despacho de
+  `layout_box_contents` y el propio assembly con `push_text_fragment`,
+  que el builder también paga, más el impuesto de puertas en las celdas
+  que declinan. Revertido tras la medición, sin tocar el path general.
 - **Adler-32 SWAR en el encoder PNG**: micro-benchmark en el mismo binario
   (3,15 MB, 300 iteraciones × 3): la implementación actual por iteradores
   desenrollados tarda 2,78 ms; las variantes con carga `u64` y extracción
