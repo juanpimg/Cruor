@@ -115,6 +115,17 @@ impl Attribute {
         }
     }
 
+    /// Creates a standard attribute from already-encoded UTF-16 units,
+    /// moving the value buffer instead of re-encoding it.
+    pub fn with_units(local_name: impl Into<String>, value: Vec<u16>) -> Self {
+        Self {
+            namespace: Namespace::None,
+            prefix: None,
+            local_name: local_name.into(),
+            value,
+        }
+    }
+
     /// Creates a standard attribute from a borrowed UTF-8 value, encoding it to
     /// UTF-16 directly without a temporary owned `String`.
     pub fn new_utf8(local_name: impl Into<String>, value: &str) -> Self {

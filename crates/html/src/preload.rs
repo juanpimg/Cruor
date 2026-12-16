@@ -161,7 +161,7 @@ impl PreloadScanner {
     fn start_tag_resource(
         &mut self,
         name: &str,
-        attributes: &[(String, String)],
+        attributes: &[(String, Vec<u16>)],
     ) -> Option<PreloadResource> {
         match name {
             // §4.2.4: only the first `<base href>` sets the document base URL.
@@ -183,27 +183,28 @@ impl PreloadScanner {
                     .any(|(attr_name, _)| attr_name.eq_ignore_ascii_case("crossorigin"));
                 // Module scripts are fetched in CORS mode even without the attribute.
                 let is_module = attributes.iter().any(|(attr_name, value)| {
-                    attr_name.eq_ignore_ascii_case("type") && value.eq_ignore_ascii_case("module")
+                    attr_name.eq_ignore_ascii_case("type")
+                        && units_eq_ignore_ascii_case(value, "module")
                 });
-                self.discover(PreloadResourceKind::Script, src, explicit || is_module)
+                self.discover(PreloadResourceKind::Script, &src, explicit || is_module)
             }),
             "link" => {
                 let stylesheet = attributes.iter().any(|(attr_name, value)| {
                     attr_name.eq_ignore_ascii_case("rel")
-                        && value
+                        && String::from_utf16_lossy(value)
                             .split_ascii_whitespace()
                             .any(|token| token.eq_ignore_ascii_case("stylesheet"))
                 });
                 if stylesheet {
                     attribute(attributes, "href").and_then(|href| {
-                        self.discover(PreloadResourceKind::Stylesheet, href, false)
+                        self.discover(PreloadResourceKind::Stylesheet, &href, false)
                     })
                 } else {
                     None
                 }
             }
             "img" => attribute(attributes, "src")
-                .and_then(|src| self.discover(PreloadResourceKind::Image, src, false)),
+                .and_then(|src| self.discover(PreloadResourceKind::Image, &src, false)),
             _ => None,
         }
     }
@@ -250,11 +251,21 @@ impl PreloadScanner {
 
 /// First attribute with `name`, ASCII case-insensitively (the tokenizer already
 /// lowercases attribute names; this keeps the scanner correct if that changes).
-fn attribute<'a>(attributes: &'a [(String, String)], name: &str) -> Option<&'a str> {
+fn attribute(attributes: &[(String, Vec<u16>)], name: &str) -> Option<String> {
     attributes
         .iter()
         .find(|(attr_name, _)| attr_name.eq_ignore_ascii_case(name))
-        .map(|(_, value)| value.as_str())
+        .map(|(_, value)| String::from_utf16_lossy(value))
+}
+
+/// ASCII-case-insensitive equality of UTF-16 attribute units against an
+/// ASCII literal, without decoding the value.
+fn units_eq_ignore_ascii_case(units: &[u16], expected: &str) -> bool {
+    units.len() == expected.len()
+        && units
+            .iter()
+            .zip(expected.bytes())
+            .all(|(&unit, byte)| unit < 0x80 && (unit as u8).eq_ignore_ascii_case(&byte))
 }
 
 impl Iterator for PreloadScanner {

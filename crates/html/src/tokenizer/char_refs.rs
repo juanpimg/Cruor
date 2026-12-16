@@ -185,7 +185,7 @@ impl Tokenizer {
                 Some(cp) if (cp as u8).is_ascii_alphanumeric() && cp <= 0x7F => {
                     if self.return_state.is_attribute_value_state() {
                         if let Some(ref mut tag) = self.pending_tag {
-                            Self::push_cp_to_string(&mut tag.current_attr_value, cp);
+                            Self::push_cp_to_utf16(&mut tag.current_attr_value, cp);
                         }
                     } else {
                         self.emit_char(cp);

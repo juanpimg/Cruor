@@ -51,8 +51,8 @@ fn tokenizer_still_reports_duplicate_attributes_and_keeps_the_first() {
     assert_eq!(
         attributes,
         vec![
-            ("x".to_string(), "1".to_string()),
-            ("y".to_string(), "3".to_string())
+            ("x".to_string(), "1".encode_utf16().collect()),
+            ("y".to_string(), "3".encode_utf16().collect())
         ]
     );
     assert!(

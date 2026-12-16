@@ -57,7 +57,7 @@ impl TreeBuilder {
         }
     }
 
-    fn trim_noah_ark(&mut self, name: &str, attrs: &[(String, String)]) {
+    fn trim_noah_ark(&mut self, name: &str, attrs: &[(String, Vec<u16>)]) {
         let region_start = self
             .active_formatting
             .iter()
@@ -105,7 +105,7 @@ impl TreeBuilder {
         &mut self,
         node_id: NodeId,
         name: &str,
-        attrs: &[(String, String)],
+        attrs: &[(String, Vec<u16>)],
     ) {
         if self.formatting_cap_reached() {
             return;
@@ -122,7 +122,7 @@ impl TreeBuilder {
         &mut self,
         node_id: NodeId,
         name: String,
-        attributes: Vec<(String, String)>,
+        attributes: Vec<(String, Vec<u16>)>,
     ) {
         if self.formatting_cap_reached() {
             return;

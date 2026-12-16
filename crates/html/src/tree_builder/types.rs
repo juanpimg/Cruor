@@ -60,7 +60,7 @@ pub enum FormattingEntry {
     Element {
         node_id: NodeId,
         tag_name: String,
-        attributes: Vec<(String, String)>,
+        attributes: Vec<(String, Vec<u16>)>,
     },
 }
 

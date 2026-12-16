@@ -136,7 +136,7 @@ impl Tokenizer {
                 Some(0x00) => {
                     self.record_error(ParseErrorCode::UnexpectedNullCharacter);
                     if let Some(ref mut tag) = self.pending_tag {
-                        tag.current_attr_value.push('\u{FFFD}');
+                        tag.current_attr_value.push(0xFFFD);
                     }
                 }
                 None => {
@@ -145,7 +145,7 @@ impl Tokenizer {
                 }
                 Some(cp) => {
                     if let Some(ref mut tag) = self.pending_tag {
-                        Self::push_cp_to_string(&mut tag.current_attr_value, cp);
+                        Self::push_cp_to_utf16(&mut tag.current_attr_value, cp);
                     }
                 }
             },
@@ -162,7 +162,7 @@ impl Tokenizer {
                 Some(0x00) => {
                     self.record_error(ParseErrorCode::UnexpectedNullCharacter);
                     if let Some(ref mut tag) = self.pending_tag {
-                        tag.current_attr_value.push('\u{FFFD}');
+                        tag.current_attr_value.push(0xFFFD);
                     }
                 }
                 None => {
@@ -171,7 +171,7 @@ impl Tokenizer {
                 }
                 Some(cp) => {
                     if let Some(ref mut tag) = self.pending_tag {
-                        Self::push_cp_to_string(&mut tag.current_attr_value, cp);
+                        Self::push_cp_to_utf16(&mut tag.current_attr_value, cp);
                     }
                 }
             },
@@ -192,13 +192,13 @@ impl Tokenizer {
                 Some(0x00) => {
                     self.record_error(ParseErrorCode::UnexpectedNullCharacter);
                     if let Some(ref mut tag) = self.pending_tag {
-                        tag.current_attr_value.push('\u{FFFD}');
+                        tag.current_attr_value.push(0xFFFD);
                     }
                 }
                 Some(cp @ (0x22 | 0x27 | 0x3C | 0x3D | 0x60)) => {
                     self.record_error(ParseErrorCode::UnexpectedCharacterInUnquotedAttributeValue);
                     if let Some(ref mut tag) = self.pending_tag {
-                        Self::push_cp_to_string(&mut tag.current_attr_value, cp);
+                        Self::push_cp_to_utf16(&mut tag.current_attr_value, cp);
                     }
                 }
                 None => {
@@ -207,7 +207,7 @@ impl Tokenizer {
                 }
                 Some(cp) => {
                     if let Some(ref mut tag) = self.pending_tag {
-                        Self::push_cp_to_string(&mut tag.current_attr_value, cp);
+                        Self::push_cp_to_utf16(&mut tag.current_attr_value, cp);
                     }
                 }
             },

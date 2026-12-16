@@ -149,6 +149,19 @@ impl Tokenizer {
         }
     }
 
+    /// UTF-16 twin of [`Tokenizer::push_cp_to_string`] for attribute values,
+    /// which the DOM stores as UTF-16 units directly.
+    pub(super) fn push_cp_to_utf16(buf: &mut Vec<u16>, cp: u32) {
+        if cp < 0x80 {
+            buf.push(cp as u16);
+        } else if let Some(ch) = char::from_u32(cp) {
+            let mut tmp = [0u16; 2];
+            buf.extend_from_slice(ch.encode_utf16(&mut tmp));
+        } else {
+            buf.push(0xFFFD);
+        }
+    }
+
     /// Appends to `temp_buffer` while enforcing [`Tokenizer::max_token_bytes`] (#636).
     pub(super) fn push_temp(&mut self, cp: u32) {
         // #1736: `temp_buffer` holds u32 code points (4 bytes each) while `max_token_bytes`
@@ -165,6 +178,39 @@ impl Tokenizer {
     }
 
     /// Truncates a finished token value to [`Tokenizer::max_token_bytes`] on a char boundary.
+    /// UTF-16 twin of [`Tokenizer::truncate_token_value`]: caps the value at
+    /// `max_token_bytes` of UTF-8 length, never splitting a surrogate pair.
+    pub(super) fn truncate_token_value_u16(&mut self, value: &mut Vec<u16>) {
+        fn unit_utf8_len(unit: u16) -> usize {
+            match unit {
+                0xDC00..=0xDFFF => 4,
+                0xD800..=0xDBFF => 0,
+                0x00..=0x7F => 1,
+                0x80..=0x7FF => 2,
+                _ => 3,
+            }
+        }
+        let limit = self.max_token_bytes;
+        let mut bytes: usize = value.iter().map(|&unit| unit_utf8_len(unit)).sum();
+        if bytes <= limit {
+            return;
+        }
+        let total = bytes;
+        while bytes > limit {
+            let Some(last) = value.pop() else { break };
+            bytes -= unit_utf8_len(last);
+            if (0xDC00..=0xDFFF).contains(&last)
+                && matches!(value.last(), Some(unit) if (0xD800..=0xDBFF).contains(unit))
+            {
+                // Remove the dangling high-surrogate partner (0 UTF-8 bytes).
+                value.pop();
+            }
+        }
+        self.token_bytes_dropped = self
+            .token_bytes_dropped
+            .saturating_add((total - bytes) as u64);
+    }
+
     pub(super) fn truncate_token_value(&mut self, value: &mut String) {
         let limit = self.max_token_bytes;
         if value.len() <= limit {
@@ -190,7 +236,7 @@ impl Tokenizer {
             tag.name = name;
             for (attr_name, attr_value) in &mut tag.attributes {
                 self.truncate_token_value(attr_name);
-                self.truncate_token_value(attr_value);
+                self.truncate_token_value_u16(attr_value);
             }
             if tag.is_end_tag {
                 if !tag.attributes.is_empty() {
@@ -225,7 +271,14 @@ impl Tokenizer {
                 let attributes = if self.xml_coercion {
                     tag.attributes
                         .into_iter()
-                        .map(|(name, value)| (name, xml_coerce_text(&value)))
+                        .map(|(name, value)| {
+                            (
+                                name,
+                                xml_coerce_text(&String::from_utf16_lossy(&value))
+                                    .encode_utf16()
+                                    .collect(),
+                            )
+                        })
                         .collect()
                 } else {
                     tag.attributes
@@ -312,7 +365,7 @@ impl Tokenizer {
         if self.return_state.is_attribute_value_state() {
             if let Some(ref mut tag) = self.pending_tag {
                 for cp in buf {
-                    Self::push_cp_to_string(&mut tag.current_attr_value, cp);
+                    Self::push_cp_to_utf16(&mut tag.current_attr_value, cp);
                 }
             }
         } else {

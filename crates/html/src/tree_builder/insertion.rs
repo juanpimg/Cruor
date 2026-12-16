@@ -243,22 +243,27 @@ impl TreeBuilder {
 
     /// Converts raw `(name, value)` attribute pairs into [`Attribute`]s, enforcing
     /// [`ParseOptions::max_attributes_per_element`] and counting dropped attributes.
-    pub(super) fn build_attributes(&mut self, raw_attrs: &[(String, String)]) -> Vec<Attribute> {
+    pub(super) fn build_attributes(&mut self, raw_attrs: &[(String, Vec<u16>)]) -> Vec<Attribute> {
         if raw_attrs.is_empty() {
             return Vec::new();
         }
         let kept = self.cap_attribute_slice(raw_attrs).len();
         raw_attrs[..kept]
             .iter()
-            .map(|(k, v)| Attribute::new_utf8(k.clone(), v))
+            .map(|(k, v)| Attribute {
+                namespace: Namespace::None,
+                prefix: None,
+                local_name: k.clone(),
+                value: v.clone(),
+            })
             .collect()
     }
 
     /// Truncates `raw_attrs` to the configured per-element limit, counting violations.
     pub(super) fn cap_attribute_slice<'a>(
         &mut self,
-        raw_attrs: &'a [(String, String)],
-    ) -> &'a [(String, String)] {
+        raw_attrs: &'a [(String, Vec<u16>)],
+    ) -> &'a [(String, Vec<u16>)] {
         let max = self.parse_options.max_attributes_per_element;
         if raw_attrs.len() > max {
             self.limit_violations.attributes_dropped += (raw_attrs.len() - max) as u64;
@@ -272,7 +277,7 @@ impl TreeBuilder {
         &mut self,
         namespace: Namespace,
         name: &str,
-        raw_attrs: &[(String, String)],
+        raw_attrs: &[(String, Vec<u16>)],
     ) -> NodeId {
         if namespace == Namespace::Html && name == "select" {
             self.has_select_element = true;
@@ -316,16 +321,17 @@ impl TreeBuilder {
     pub(super) fn insert_html_element(
         &mut self,
         name: &str,
-        raw_attrs: &[(String, String)],
+        raw_attrs: &[(String, Vec<u16>)],
     ) -> NodeId {
         self.insert_element(Namespace::Html, name, raw_attrs)
     }
 
     /// Converts owned token attributes into [`Attribute`]s, moving each name
-    /// instead of cloning the token's `String`, and encodes the value to UTF-16.
+    /// and value instead of cloning or re-encoding them (values arrive as
+    /// UTF-16 units straight from the tokenizer).
     pub(super) fn build_attributes_owned(
         &mut self,
-        raw_attrs: Vec<(String, String)>,
+        raw_attrs: Vec<(String, Vec<u16>)>,
     ) -> Vec<Attribute> {
         if raw_attrs.is_empty() {
             return Vec::new();
@@ -336,16 +342,11 @@ impl TreeBuilder {
         }
         let mut out = Vec::with_capacity(raw_attrs.len().min(max));
         for (name, value) in raw_attrs.into_iter().take(max) {
-            let units: Vec<u16> = if value.is_ascii() {
-                value.bytes().map(u16::from).collect()
-            } else {
-                value.encode_utf16().collect()
-            };
             out.push(Attribute {
                 namespace: Namespace::None,
                 prefix: None,
                 local_name: name,
-                value: units,
+                value,
             });
         }
         out
@@ -356,7 +357,7 @@ impl TreeBuilder {
     pub(super) fn insert_html_element_owned(
         &mut self,
         name: String,
-        raw_attrs: Vec<(String, String)>,
+        raw_attrs: Vec<(String, Vec<u16>)>,
     ) -> NodeId {
         if name == "select" {
             self.has_select_element = true;
@@ -378,7 +379,7 @@ impl TreeBuilder {
     pub(super) fn create_html_element(
         &mut self,
         name: &str,
-        raw_attrs: &[(String, String)],
+        raw_attrs: &[(String, Vec<u16>)],
     ) -> NodeId {
         let attrs = self.build_attributes(raw_attrs);
         self.doc.create_element(Namespace::Html, name, attrs)
@@ -388,7 +389,7 @@ impl TreeBuilder {
         &mut self,
         ns: Namespace,
         mut name: String,
-        raw_attrs: &[(String, String)],
+        raw_attrs: &[(String, Vec<u16>)],
     ) -> NodeId {
         if ns == Namespace::Svg {
             let name_lower = name.to_ascii_lowercase();
@@ -425,10 +426,15 @@ impl TreeBuilder {
                     namespace: attr_ns,
                     prefix: prefix.map(str::to_owned),
                     local_name: local.to_owned(),
-                    value: v.encode_utf16().collect(),
+                    value: v.clone(),
                 });
             } else {
-                attrs.push(Attribute::new_utf8(k, v));
+                attrs.push(Attribute {
+                    namespace: Namespace::None,
+                    prefix: None,
+                    local_name: k,
+                    value: v.clone(),
+                });
             }
         }
 
@@ -439,7 +445,7 @@ impl TreeBuilder {
         &mut self,
         ns: Namespace,
         name: String,
-        raw_attrs: &[(String, String)],
+        raw_attrs: &[(String, Vec<u16>)],
     ) -> NodeId {
         let el_id = self.create_foreign_element(ns, name, raw_attrs);
         self.insert_node_at_adjusted_location(el_id);

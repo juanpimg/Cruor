@@ -212,7 +212,8 @@ impl TreeBuilder {
                 name, attributes, ..
             } if name == "input"
                 && attributes.iter().any(|(k, v)| {
-                    k.eq_ignore_ascii_case("type") && v.eq_ignore_ascii_case("hidden")
+                    k.eq_ignore_ascii_case("type")
+                        && String::from_utf16_lossy(v).eq_ignore_ascii_case("hidden")
                 }) =>
             {
                 self.insert_html_element_owned(name, attributes);

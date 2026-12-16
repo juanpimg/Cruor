@@ -213,12 +213,15 @@ pub enum Token {
     StartTag {
         name: String,
         self_closing: bool,
-        attributes: Vec<(String, String)>,
+        /// Attribute values as UTF-16 units: the DOM stores values in
+        /// exactly this form, so the tree builder moves them instead of
+        /// re-encoding a String per attribute.
+        attributes: Vec<(String, Vec<u16>)>,
     },
     EndTag {
         name: String,
         self_closing: bool,
-        attributes: Vec<(String, String)>,
+        attributes: Vec<(String, Vec<u16>)>,
     },
     Comment(String),
     ProcessingInstruction {
@@ -242,7 +245,7 @@ pub(super) struct PendingTag {
     pub(super) is_end_tag: bool,
     pub(super) name: String,
     pub(super) self_closing: bool,
-    pub(super) attributes: Vec<(String, String)>,
+    pub(super) attributes: Vec<(String, Vec<u16>)>,
     /// Lazily-created set of attribute names, only for tags with many attributes.
     ///
     /// Real pages have a handful of attributes per tag: a linear scan over the few
@@ -251,7 +254,7 @@ pub(super) struct PendingTag {
     /// with tens of thousands of attributes stays amortized `O(1)` (anti-DoS).
     pub(super) attribute_names: Option<HashSet<String>>,
     pub(super) current_attr_name: String,
-    pub(super) current_attr_value: String,
+    pub(super) current_attr_value: Vec<u16>,
     pub(super) has_current_attr: bool,
     /// 1-based `(line, col)` where the current attribute name ended (used for the
     /// `duplicate-attribute` position, matching html5lib-tests expectations).
@@ -268,7 +271,7 @@ impl PendingTag {
             attributes: Vec::new(),
             attribute_names: None,
             current_attr_name: String::new(),
-            current_attr_value: String::new(),
+            current_attr_value: Vec::new(),
             has_current_attr: false,
             name_end_line: 1,
             name_end_col: 1,
@@ -283,7 +286,7 @@ impl PendingTag {
             attributes: Vec::new(),
             attribute_names: None,
             current_attr_name: String::new(),
-            current_attr_value: String::new(),
+            current_attr_value: Vec::new(),
             has_current_attr: false,
             name_end_line: 1,
             name_end_col: 1,

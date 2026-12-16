@@ -192,9 +192,9 @@ mod tests {
                 name: "div".into(),
                 self_closing: false,
                 attributes: vec![
-                    ("id".into(), "main".into()),
-                    ("class".into(), "box".into()),
-                    ("disabled".into(), "".into()),
+                    ("id".into(), "main".encode_utf16().collect()),
+                    ("class".into(), "box".encode_utf16().collect()),
+                    ("disabled".into(), Vec::new()),
                 ],
             }
         );

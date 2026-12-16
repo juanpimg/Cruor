@@ -7,6 +7,12 @@ use crate::input_stream::is_ascii_whitespace;
 impl Tokenizer {
     /// Appends a run of already-validated ASCII code points to `dst`. `lowercase`
     /// performs the ASCII lowercase folding of tag/attribute-name states.
+    /// UTF-16 twin of `append_ascii_run` for attribute values.
+    fn append_ascii_run_u16(dst: &mut Vec<u16>, units: &[u32]) {
+        dst.reserve(units.len());
+        dst.extend(units.iter().map(|&cp| cp as u16));
+    }
+
     fn append_ascii_run(dst: &mut String, units: &[u32], lowercase: bool) {
         if units.is_empty() {
             return;
@@ -426,10 +432,9 @@ impl Tokenizer {
                     index += 1;
                 }
                 if let Some(tag) = self.pending_tag.as_mut() {
-                    Self::append_ascii_run(
+                    Self::append_ascii_run_u16(
                         &mut tag.current_attr_value,
                         &self.input[run_start..index],
-                        false,
                     );
                 }
                 continue;
@@ -472,7 +477,7 @@ impl Tokenizer {
                     self.current_cp = Some(cp);
                     self.record_error(ParseErrorCode::UnexpectedNullCharacter);
                     if let Some(tag) = self.pending_tag.as_mut() {
-                        tag.current_attr_value.push('\u{FFFD}');
+                        tag.current_attr_value.push(0xFFFD);
                     }
                     index += 1;
                 }
@@ -480,7 +485,7 @@ impl Tokenizer {
                     self.pos = index + 1;
                     self.current_cp = Some(cp);
                     if let Some(tag) = self.pending_tag.as_mut() {
-                        Self::push_cp_to_string(&mut tag.current_attr_value, cp);
+                        Self::push_cp_to_utf16(&mut tag.current_attr_value, cp);
                     }
                     index += 1;
                 }

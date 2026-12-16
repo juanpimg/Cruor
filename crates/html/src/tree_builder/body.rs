@@ -59,7 +59,7 @@ impl TreeBuilder {
                     && let Some(el) = self.doc.node_mut(html_id).as_element_mut()
                 {
                     for (k, v) in attributes {
-                        el.set_attribute(Attribute::new(k.clone(), v.clone()), false);
+                        el.set_attribute(Attribute::with_units(k.clone(), v.clone()), false);
                     }
                 }
                 None
@@ -97,7 +97,7 @@ impl TreeBuilder {
                     {
                         self.frameset_ok = false;
                         for (k, v) in attributes {
-                            el.set_attribute(Attribute::new(k.clone(), v.clone()), false);
+                            el.set_attribute(Attribute::with_units(k.clone(), v.clone()), false);
                         }
                     }
                 }
@@ -276,7 +276,8 @@ impl TreeBuilder {
                     }
                 }
                 let is_hidden = attributes.iter().any(|(k, v)| {
-                    k.eq_ignore_ascii_case("type") && v.eq_ignore_ascii_case("hidden")
+                    k.eq_ignore_ascii_case("type")
+                        && String::from_utf16_lossy(v).eq_ignore_ascii_case("hidden")
                 });
                 self.reconstruct_active_formatting_elements();
                 self.insert_html_element_owned(name, attributes);

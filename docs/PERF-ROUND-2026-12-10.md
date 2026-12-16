@@ -2828,6 +2828,25 @@ un pico de carga del host; medias −5,67/+1,82/−7,75). Corpus 0/100
 píxeles distintos, IANA/tokio idénticos. Tests `megi-core` (95) y
 `megi-html --lib` OK.
 
+### Ronda 101: html — valores de atributo en UTF-16 directo desde el tokenizer
+
+Cada atributo pagaba dos asignaciones y una copia: el tokenizer
+acumulaba el valor en un `String` y el tree builder lo re-codificaba a
+`Vec<u16>` (la forma nativa del DOM) en `build_attributes_owned`
+(~14,8 ms en 25k llamadas medidas). Ahora `PendingTag.current_attr_value`
+es `Vec<u16>` desde el inicio (runs ASCII vía `append_ascii_run_u16`,
+char-refs vía `push_cp_to_utf16`, `FFFD` como unidad), `Token::StartTag/
+EndTag.attributes` lleva `Vec<(String, Vec<u16>)>` y el builder mueve
+los valores sin re-codificar. El truncado anti-DoS tiene gemelo UTF-16
+con longitud en bytes UTF-8 y corte seguro ante parejas surrogadas; la
+coerción XML decodifica→coerciona→re-codifica solo en documentos XML.
+Semántica idéntica: mismas unidades, mismo orden, mismos límites.
+
+Medición pareada en IANA (30 pares, dos muestras): `decode_parse`
+mediana pareada **−5,24/−6,08 ms** (medias −7,31/−6,15). Corpus **0/100**
+píxeles distintos, IANA/tokio idénticos. Tests `megi-html` completos y
+`megi-core` OK; clippy limpio en ambos crates.
+
 ### Fidelidad frente a otros navegadores (medido, sin cambio de código)
 
 Capturas a 1024×768 de Megi, Chrome 159 y Firefox 153 ESR sobre iana/tokio/
