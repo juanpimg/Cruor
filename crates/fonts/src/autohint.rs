@@ -77,9 +77,6 @@ pub(crate) fn snap_y(
             }
         }
     }
-    if edges.len() < 2 {
-        return false;
-    }
     edges.sort_by(|a, b| a.y.partial_cmp(&b.y).unwrap_or(std::cmp::Ordering::Equal));
 
     // Pair consecutive edges into stems: nearest edge below within the stem
@@ -128,9 +125,6 @@ pub(crate) fn snap_y(
         let top = edges[i].y.round();
         constraints.push((edges[i].y, top));
         constraints.push((edges[j].y, top + snapped_height));
-    }
-    if constraints.is_empty() {
-        return false;
     }
     // Blue zones first: the font's x-height and cap-height rows align to the
     // pixel grid consistently across every glyph (FreeType's light autohint
@@ -340,6 +334,27 @@ mod tests {
         assert!(
             ys.iter().all(|y| y.fract() == 0.0),
             "stem edges must land on integer rows: {ys:?}"
+        );
+    }
+
+    #[test]
+    fn round_letter_mask_changes_when_hinted() {
+        use crate::FontDatabase;
+        use crate::types::FontStyle;
+        use fontdb::Stretch;
+        let db = FontDatabase::new_with_bundled_fonts();
+        let font = db
+            .font(&["sans-serif"], 400, FontStyle::Normal, Stretch::Normal)
+            .expect("bundled sans-serif");
+        let gid = u32::from(font.glyph_id('o').expect("glyph for 'o'"));
+        let plain = font.rasterize_glyph_frac(16.0, gid, 0.0).expect("plain");
+        let hinted = font
+            .rasterize_glyph_frac_with_hint(16.0, gid, 0.0, true)
+            .expect("hinted");
+        assert_eq!((plain.width, plain.height), (hinted.width, hinted.height));
+        assert!(
+            plain.data != hinted.data,
+            "the Y autohint must change the mask of a round letter"
         );
     }
 

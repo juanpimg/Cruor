@@ -2985,6 +2985,18 @@ Las métricas OS/2 se parsean por glifo solo cuando la variable está activa
 (si se promoviera habría que cachearlas). `megi-fonts` 35 tests en verde,
 clippy limpio, `check_arch` OK.
 
+Corrección posterior (R108): un test de integración a nivel de glifo
+(`round_letter_mask_changes_when_hinted`: la máscara de la «o» debe cambiar
+con el hint) reveló que las blue zones no se aplicaban a letras sin stems
+rectos: los early-returns de «sin aristas» y «sin constraints» ocurrían
+antes de insertarlas. Corregido el orden y añadida una variante de test
+`rasterize_glyph_frac_with_hint` (solo tests) con el hint inyectable.
+Nuevos diffs vs Chrome: example **0,8416%** (oscuro 0,5984), iana
+**13,5466%** (9,9743), tokio 12,4163% (11,5663; +0,03 pp frente a la R106,
+el único que empeora). Neto mejor que R106 y que R107. Desactivada la
+variable, la salida sigue byte-idéntica (md5), goldens intactos;
+`megi-fonts` 36 tests en verde, clippy limpio, `check_arch` OK.
+
 ### Fidelidad frente a otros navegadores (medido, sin cambio de código)
 
 Capturas a 1024×768 de Megi, Chrome 159 y Firefox 153 ESR sobre iana/tokio/

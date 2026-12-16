@@ -457,6 +457,29 @@ impl Font {
         glyph_id: u32,
         frac_x: f32,
     ) -> Result<GlyphMask, FontError> {
+        self.rasterize_glyph_frac_impl(size_px, glyph_id, frac_x, autohint_y_enabled())
+    }
+
+    /// [`Self::rasterize_glyph_frac`] with the experimental Y autohint forced
+    /// on or off (tests need both variants in one process).
+    #[cfg(test)]
+    pub(crate) fn rasterize_glyph_frac_with_hint(
+        &self,
+        size_px: f32,
+        glyph_id: u32,
+        frac_x: f32,
+        autohint: bool,
+    ) -> Result<GlyphMask, FontError> {
+        self.rasterize_glyph_frac_impl(size_px, glyph_id, frac_x, autohint)
+    }
+
+    fn rasterize_glyph_frac_impl(
+        &self,
+        size_px: f32,
+        glyph_id: u32,
+        frac_x: f32,
+        autohint: bool,
+    ) -> Result<GlyphMask, FontError> {
         let frac_x = if frac_x.is_finite() && frac_x > 0.0 && frac_x < 1.0 {
             frac_x
         } else {
@@ -543,9 +566,7 @@ impl Font {
         // Opt-in experimental Y autohint (MEGI_AUTOHINT_Y): rasterize a
         // stem-snapped copy of the same outline into the same pixel grid.
         let mut hinted = false;
-        if autohint_y_enabled()
-            && let Some(mut outline) = font.outline(ab_id)
-        {
+        if autohint && let Some(mut outline) = font.outline(ab_id) {
             let scale_factor = scaled.scale_factor();
             let position = ab_glyph::point(frac_x, 0.0);
             let blue_heights = self.blue_heights();
