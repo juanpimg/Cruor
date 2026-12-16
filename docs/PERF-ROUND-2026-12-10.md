@@ -2681,6 +2681,27 @@ partes); tiempos neutros (layout pareado +0,03 ms mediana). Tests:
 el icono roto se pinta como placeholder genérico, no como el glifo exacto
 de Chrome (área de 16×16).
 
+### Ronda 93: fonts — Noto Sans empaquetado para `system-ui`
+
+Chrome en Linux resuelve `system-ui` a Noto Sans (ya primero en
+`SYSTEM_UI_FALLBACKS`), pero el bundle determinista no traía Noto y la
+resolución caía a DejaVu Sans (+7% de avance en example.com). Se
+empaquetan `NotoSans-Regular.ttf`/`-Bold.ttf` (SIL OFL 1.1, texto completo
+en `assets/LICENSE-Noto.txt`) en `BUNDLED_FONTS` (movido a `db/bundled.rs`
+para el tope de 500 líneas de `db.rs`). `sans-serif` no cambia: sigue
+Arial→Liberation, como el Chrome de este host.
+
+Medido contra las capturas de Chrome: example **1,33% → 1,05%**
+de píxeles distintos (idéntico a `--system-fonts`, anchos de tinta
+377/413px exactos; píxeles oscuros >16: 92,9% → 80,4%, dominado ahora por
+el rasterizado sin hinting a 16px); iana/tokio sin cambio (0,00% adicional).
+Corpus: solo 2/100 páginas cambian píxeles (`example.html`,
+`zig_learn.html`, ambas con pilas `system-ui`). Coste: la fase `fonts`
+sube ~+2,4 ms medianos en páginas pequeñas del corpus (parseo de dos caras
+más al arrancar); total pareado neutro dentro del ruido. Tests:
+`megi-fonts`, `megi-layout --lib`, `megi-render --lib` (197/197) y los de
+paridad visual HN/rust_launch OK; `check_arch.py` OK.
+
 ### Fidelidad frente a otros navegadores (medido, sin cambio de código)
 
 Capturas a 1024×768 de Megi, Chrome 159 y Firefox 153 ESR sobre iana/tokio/

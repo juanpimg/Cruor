@@ -14,6 +14,7 @@ use crate::font::Font;
 use crate::types::{FontMetrics, FontRefInfo, FontStyle, GlyphMask, ShapedRun};
 
 mod bundled;
+pub use bundled::BUNDLED_FONTS;
 mod font_cache;
 mod last_chain;
 mod load;
@@ -284,54 +285,6 @@ impl Default for FontDatabase {
         Self::new()
     }
 }
-
-/// Bundled deterministic fonts used for reproducible rendering and tests:
-/// `(file_name, bytes)` for DejaVu Sans regular + bold (Bitstream Vera / DejaVu
-/// license in `assets/LICENSE-DejaVu.txt`).
-pub const BUNDLED_FONTS: &[(&str, &[u8])] = &[
-    ("DejaVuSans.ttf", include_bytes!("../assets/DejaVuSans.ttf")),
-    (
-        "DejaVuSans-Bold.ttf",
-        include_bytes!("../assets/DejaVuSans-Bold.ttf"),
-    ),
-    // Chromium's Linux standard font is "Times New Roman", which fontconfig
-    // resolves to Liberation Serif; the CSS initial `font-family` therefore asks
-    // for a serif face on every page that authors no typography. Bundled-only
-    // renders used to answer with the sans last resort, which is measurably wider
-    // and wrong for exactly those legacy pages (the HN visual-parity gate exists
-    // for that regression). Liberation Serif is metric-compatible with Times New
-    // Roman and is what a system-fonts render picks anyway (#parity).
-    (
-        "LiberationSerif-Regular.ttf",
-        include_bytes!("../assets/LiberationSerif-Regular.ttf"),
-    ),
-    (
-        "LiberationSerif-Bold.ttf",
-        include_bytes!("../assets/LiberationSerif-Bold.ttf"),
-    ),
-    // Chrome's Linux `sans-serif` is Arial, substituted by fontconfig with the
-    // metric-compatible Liberation Sans; without it the bundled generic fell
-    // through to DejaVu Sans, which is measurably wider (#live-parity).
-    (
-        "LiberationSans-Regular.ttf",
-        include_bytes!("../assets/LiberationSans-Regular.ttf"),
-    ),
-    (
-        "LiberationSans-Bold.ttf",
-        include_bytes!("../assets/LiberationSans-Bold.ttf"),
-    ),
-    // Chrome's Linux `monospace` is DejaVu Sans Mono; without a bundled face the
-    // `pre`/`code` UA style degraded to the proportional sans last resort, so code
-    // blocks on documentation pages were painted in the wrong font class.
-    (
-        "DejaVuSansMono.ttf",
-        include_bytes!("../assets/DejaVuSansMono.ttf"),
-    ),
-    (
-        "DejaVuSansMono-Bold.ttf",
-        include_bytes!("../assets/DejaVuSansMono-Bold.ttf"),
-    ),
-];
 
 /// Internal marker prepended to family names that were quoted in the source. Quoted
 /// names are always literal family names, never generic keywords (#1239); the marker
