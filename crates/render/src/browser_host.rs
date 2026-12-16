@@ -45,7 +45,7 @@ pub fn computed_style_pairs(style: &ComputedStyle) -> Vec<(String, String)> {
     push("color", color_css(&style.color));
     push("background-color", color_css(&style.background_color));
     push("font-size", px_css(style.font_size));
-    push("font-family", style.font_family.clone());
+    push("font-family", style.font_family.to_string());
     push("font-weight", style.font_weight.to_string());
     push("font-style", font_style_css(style.font_style).to_owned());
     push("width", length_css(style.width));

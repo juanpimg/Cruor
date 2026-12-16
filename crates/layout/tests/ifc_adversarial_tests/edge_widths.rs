@@ -5,7 +5,7 @@ fn test_adversarial_zero_width_container_wrapping() {
     // If container width is 0.0px, what does line breaker do with multiple words?
     let text = "word1 word2 word3";
     let mut p_style = make_block_style(Length::Px(0.0), Length::Auto);
-    p_style.font_family = "monospace".to_string();
+    p_style.font_family = std::sync::Arc::from("monospace");
     p_style.font_size = 10.0;
     p_style.line_height = Some(20.0);
 

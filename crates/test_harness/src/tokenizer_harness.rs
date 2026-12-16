@@ -337,7 +337,7 @@ pub fn normalize_engine_tokens(tokens: &[Token]) -> Vec<NormalizedToken> {
             } => {
                 let mut attr_map = BTreeMap::new();
                 for (k, v) in attributes {
-                    attr_map.insert(str_to_cps(k), str_to_cps(v));
+                    attr_map.insert(str_to_cps(k), str_to_cps(&String::from_utf16_lossy(v)));
                 }
                 raw.push(NormalizedToken::StartTag {
                     name: str_to_cps(name),

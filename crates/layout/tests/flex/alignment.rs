@@ -24,14 +24,14 @@ fn test_baseline_alignment_uses_line_boxes() {
     let mut first_style = item_style(Length::Px(50.0), Length::Auto);
     first_style.font_size = 10.0;
     first_style.line_height = Some(12.0);
-    first_style.font_family = "monospace".to_string();
+    first_style.font_family = std::sync::Arc::from("monospace");
     let first = add_element(&mut doc, container_id, &mut styles, first_style);
     doc.append_text(first, "a");
 
     let mut second_style = item_style(Length::Px(50.0), Length::Auto);
     second_style.font_size = 30.0;
     second_style.line_height = Some(36.0);
-    second_style.font_family = "monospace".to_string();
+    second_style.font_family = std::sync::Arc::from("monospace");
     let second = add_element(&mut doc, container_id, &mut styles, second_style);
     doc.append_text(second, "a");
 

@@ -102,7 +102,7 @@ fn test_inline_block_baseline_is_last_line_baseline() {
     doc.append_child(p, ib);
     doc.append_text(ib, "aa bb cc");
     let mut ib_style = inline_block_style();
-    ib_style.font_family = "monospace".to_string();
+    ib_style.font_family = std::sync::Arc::from("monospace");
     ib_style.font_size = 10.0;
     ib_style.line_height = Some(20.0);
     ib_style.width = Length::Px(40.0);

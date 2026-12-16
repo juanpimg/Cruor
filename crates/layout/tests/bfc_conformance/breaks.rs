@@ -13,7 +13,7 @@ fn test_br_generates_forced_line_break() {
     doc.append_text(p, "line2");
 
     let mut p_style = make_block_style(Length::Px(400.0), Length::Auto);
-    p_style.font_family = "monospace".to_string();
+    p_style.font_family = std::sync::Arc::from("monospace");
     p_style.font_size = 10.0;
     p_style.line_height = Some(20.0);
     styles.insert(p, p_style);

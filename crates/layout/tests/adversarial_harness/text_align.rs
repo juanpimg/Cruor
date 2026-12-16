@@ -23,13 +23,13 @@ fn test_adversarial_text_align_right_center_fractional_multiline() {
     // Let's make container width = 50.5px so "AAAA" (24px) fits, but "AAAA BBBB" (54px) wraps!
     let mut right_style = make_block_style(Length::Px(50.5), Length::Auto);
     right_style.text_align = TextAlign::Right;
-    right_style.font_family = "monospace".to_string();
+    right_style.font_family = std::sync::Arc::from("monospace");
     right_style.font_size = 10.0;
     right_style.line_height = Some(15.0);
 
     let mut center_style = make_block_style(Length::Px(50.5), Length::Auto);
     center_style.text_align = TextAlign::Center;
-    center_style.font_family = "monospace".to_string();
+    center_style.font_family = std::sync::Arc::from("monospace");
     center_style.font_size = 10.0;
     center_style.line_height = Some(15.0);
 
@@ -96,12 +96,12 @@ fn test_adversarial_text_align_right_with_styled_span() {
     // Right border edge = 150 + 30 + 20 = 200.0px (flush with right container edge).
     let mut p_style = make_block_style(Length::Px(200.0), Length::Auto);
     p_style.text_align = TextAlign::Right;
-    p_style.font_family = "monospace".to_string();
+    p_style.font_family = std::sync::Arc::from("monospace");
     p_style.font_size = 10.0;
     p_style.line_height = Some(20.0);
 
     let mut span_style = make_inline_style();
-    span_style.font_family = "monospace".to_string();
+    span_style.font_family = std::sync::Arc::from("monospace");
     span_style.font_size = 10.0;
     span_style.border_width.left = 10.0;
     span_style.border_width.right = 20.0;
@@ -157,12 +157,12 @@ fn test_adversarial_text_align_right_nested_styled_spans() {
 
     let mut p_style = make_block_style(Length::Px(200.0), Length::Auto);
     p_style.text_align = TextAlign::Right;
-    p_style.font_family = "monospace".to_string();
+    p_style.font_family = std::sync::Arc::from("monospace");
     p_style.font_size = 10.0;
     p_style.line_height = Some(20.0);
 
     let mut outer_style = make_inline_style();
-    outer_style.font_family = "monospace".to_string();
+    outer_style.font_family = std::sync::Arc::from("monospace");
     outer_style.font_size = 10.0;
     outer_style.margin.left = Length::Px(5.0);
     outer_style.margin.right = Length::Px(5.0);
@@ -172,7 +172,7 @@ fn test_adversarial_text_align_right_nested_styled_spans() {
     outer_style.padding.right = Length::Px(7.0); // outer edges = 15.0 left, 15.0 right
 
     let mut inner_style = make_inline_style();
-    inner_style.font_family = "monospace".to_string();
+    inner_style.font_family = std::sync::Arc::from("monospace");
     inner_style.font_size = 10.0;
     inner_style.margin.left = Length::Px(4.0);
     inner_style.margin.right = Length::Px(4.0);

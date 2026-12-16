@@ -10,7 +10,7 @@ fn test_adversarial_boundary_breaks_punctuation_and_hyphens() {
     // "test" is 4 chars (24px <= 40px).
     let text = "auto-test";
     let mut p_style = make_block_style(Length::Px(40.0), Length::Auto);
-    p_style.font_family = "monospace".to_string();
+    p_style.font_family = std::sync::Arc::from("monospace");
     p_style.font_size = 10.0;
     p_style.line_height = Some(20.0);
 
@@ -38,7 +38,7 @@ fn test_adversarial_soft_hyphen_wrap_opportunity() {
     // Container width 40px fits max 6 chars (36px).
     // "super" + hyphen is 6 chars (36px <= 40px), "cali" is 4 chars (24px <= 40px).
     let mut p_style = make_block_style(Length::Px(40.0), Length::Auto);
-    p_style.font_family = "monospace".to_string();
+    p_style.font_family = std::sync::Arc::from("monospace");
     p_style.font_size = 10.0;
     p_style.line_height = Some(20.0);
 
@@ -59,7 +59,7 @@ fn test_adversarial_zero_width_container_with_hyphens_and_shy() {
     // Zero-width container with hyphens and soft hyphens
     let text = "alpha-beta\u{00AD}gamma";
     let mut p_style = make_block_style(Length::Px(0.0), Length::Auto);
-    p_style.font_family = "monospace".to_string();
+    p_style.font_family = std::sync::Arc::from("monospace");
     p_style.font_size = 10.0;
     p_style.line_height = Some(20.0);
 
@@ -85,7 +85,7 @@ fn test_adversarial_hyphen_nowrap_mode_preserves_compound() {
     // Under WhiteSpace::Nowrap, hyphens must NOT allow line wrapping
     let text = "auto-test-compound-word";
     let mut p_style = make_block_style(Length::Px(40.0), Length::Auto);
-    p_style.font_family = "monospace".to_string();
+    p_style.font_family = std::sync::Arc::from("monospace");
     p_style.font_size = 10.0;
     p_style.line_height = Some(20.0);
     p_style.white_space = WhiteSpace::Nowrap;
@@ -108,7 +108,7 @@ fn test_adversarial_hyphen_unbroken_when_sufficient_width() {
     // When container width is ample, hyphenated words must stay on 1 line and coalesce
     let text = "auto-test";
     let mut p_style = make_block_style(Length::Px(200.0), Length::Auto);
-    p_style.font_family = "monospace".to_string();
+    p_style.font_family = std::sync::Arc::from("monospace");
     p_style.font_size = 10.0;
     p_style.line_height = Some(20.0);
 

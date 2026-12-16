@@ -77,12 +77,12 @@ impl ComputedStyle {
         let font_family = match find_declaration(&entries, "font-family") {
             Some(decl) if decl.raw_value.trim().eq_ignore_ascii_case("inherit") => parent
                 .map_or_else(
-                    || INITIAL_FONT_FAMILY.to_string(),
+                    || std::sync::Arc::from(INITIAL_FONT_FAMILY),
                     |p| p.font_family.clone(),
                 ),
-            Some(decl) => decl.raw_value.clone(),
+            Some(decl) => std::sync::Arc::from(decl.raw_value.as_str()),
             None => parent.map_or_else(
-                || INITIAL_FONT_FAMILY.to_string(),
+                || std::sync::Arc::from(INITIAL_FONT_FAMILY),
                 |p| p.font_family.clone(),
             ),
         };

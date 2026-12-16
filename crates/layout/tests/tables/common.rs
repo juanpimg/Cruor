@@ -34,7 +34,7 @@ pub(crate) fn row_style() -> ComputedStyle {
 pub(crate) fn cell_style() -> ComputedStyle {
     let mut style = ComputedStyle::initial();
     style.display = Display::TableCell;
-    style.font_family = "monospace".to_string();
+    style.font_family = std::sync::Arc::from("monospace");
     style.font_size = 10.0;
     style.line_height = Some(20.0);
     style

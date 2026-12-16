@@ -6,7 +6,7 @@ fn test_adversarial_pathological_whitespace_normal_collapsing() {
     let pathological_text = "   \t\r\n   Alpha     \t\t\t\n\r   Beta   \n\r\t   Gamma   \t\n\r   ";
 
     let mut p_style = make_block_style(Length::Px(400.0), Length::Auto);
-    p_style.font_family = "monospace".to_string(); // 10px * 0.6 = 6px per char
+    p_style.font_family = std::sync::Arc::from("monospace"); // 10px * 0.6 = 6px per char
     p_style.font_size = 10.0;
     p_style.line_height = Some(20.0);
     p_style.white_space = WhiteSpace::Normal;
@@ -74,7 +74,7 @@ fn test_adversarial_pre_consecutive_newlines_and_spaces() {
     // 3 consecutive newlines with spaces on some lines
     let pre_text = "Line 1\n\n\n   Indented Line 4   ";
     let mut p_style = make_block_style(Length::Px(400.0), Length::Auto);
-    p_style.font_family = "monospace".to_string();
+    p_style.font_family = std::sync::Arc::from("monospace");
     p_style.font_size = 10.0;
     p_style.line_height = Some(20.0);
     p_style.white_space = WhiteSpace::Pre;
@@ -105,7 +105,7 @@ fn test_adversarial_pre_wrap_space_preservation_and_soft_wrap() {
     // Under pre-wrap, consecutive spaces are preserved but words can wrap
     let pre_wrap_text = "One     Two     Three";
     let mut p_style = make_block_style(Length::Px(100.0), Length::Auto);
-    p_style.font_family = "monospace".to_string(); // 10px * 0.6 = 6px per char
+    p_style.font_family = std::sync::Arc::from("monospace"); // 10px * 0.6 = 6px per char
     p_style.font_size = 10.0;
     p_style.line_height = Some(20.0);
     p_style.white_space = WhiteSpace::PreWrap;

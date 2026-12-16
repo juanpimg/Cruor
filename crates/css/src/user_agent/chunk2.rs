@@ -67,7 +67,7 @@ pub(crate) mod tests {
                 "{id:?} must inherit the authored font-size"
             );
             assert_eq!(
-                control.font_family, "serif",
+                &*control.font_family, "serif",
                 "{id:?} must inherit the authored font-family"
             );
         }

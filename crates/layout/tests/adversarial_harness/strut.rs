@@ -15,7 +15,7 @@ fn test_adversarial_strut_empty_line_boxes_in_pre() {
 
     let mut pre_style = make_block_style(Length::Px(400.0), Length::Auto);
     pre_style.white_space = WhiteSpace::Pre;
-    pre_style.font_family = "monospace".to_string();
+    pre_style.font_family = std::sync::Arc::from("monospace");
     pre_style.font_size = 10.0;
     pre_style.line_height = Some(20.0);
 

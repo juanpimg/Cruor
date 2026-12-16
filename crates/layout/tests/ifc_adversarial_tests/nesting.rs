@@ -18,7 +18,7 @@ fn test_adversarial_deeply_nested_inline_spans() {
     styles.insert(body, make_block_style(Length::Auto, Length::Auto));
 
     let mut p_style = make_block_style(Length::Px(50.0), Length::Auto);
-    p_style.font_family = "monospace".to_string();
+    p_style.font_family = std::sync::Arc::from("monospace");
     p_style.font_size = 10.0;
     p_style.line_height = Some(20.0);
     styles.insert(p, p_style);
@@ -66,12 +66,12 @@ fn test_adversarial_trailing_space_inside_inline_span() {
     // Container width = 40px, monospace 10px (6px per char).
     // "First" = 30px <= 40px. "Second" = 36px > 40px - 30px, so "Second" wraps to Line 2!
     let mut p_style = make_block_style(Length::Px(40.0), Length::Auto);
-    p_style.font_family = "monospace".to_string();
+    p_style.font_family = std::sync::Arc::from("monospace");
     p_style.font_size = 10.0;
     p_style.line_height = Some(20.0);
 
     let mut span_style = make_inline_style();
-    span_style.font_family = "monospace".to_string();
+    span_style.font_family = std::sync::Arc::from("monospace");
     span_style.font_size = 10.0;
 
     let mut styles = HashMap::new();
@@ -125,12 +125,12 @@ fn test_adversarial_trailing_space_multilevel_nested_box_end() {
     // "Deeply spaced" = 13 chars * 6 = 78px <= 90px.
     // "Second" = 6 chars * 6 = 36px -> 78 + 36 = 114px > 90px, wraps to line 2.
     let mut p_style = make_block_style(Length::Px(90.0), Length::Auto);
-    p_style.font_family = "monospace".to_string();
+    p_style.font_family = std::sync::Arc::from("monospace");
     p_style.font_size = 10.0;
     p_style.line_height = Some(20.0);
 
     let mut span_style = make_inline_style();
-    span_style.font_family = "monospace".to_string();
+    span_style.font_family = std::sync::Arc::from("monospace");
     span_style.font_size = 10.0;
     let mut styles = HashMap::new();
     styles.insert(html, make_block_style(Length::Auto, Length::Auto));
@@ -181,7 +181,7 @@ fn test_adversarial_deeply_nested_spans_in_zero_width_container() {
     styles.insert(body, make_block_style(Length::Auto, Length::Auto));
 
     let mut p_style = make_block_style(Length::Px(0.0), Length::Auto);
-    p_style.font_family = "monospace".to_string();
+    p_style.font_family = std::sync::Arc::from("monospace");
     p_style.font_size = 10.0;
     p_style.line_height = Some(20.0);
     styles.insert(p, p_style);
@@ -190,7 +190,7 @@ fn test_adversarial_deeply_nested_spans_in_zero_width_container() {
         let span = doc.create_element(Namespace::Html, "span", vec![]);
         doc.append_child(current_parent, span);
         let mut span_style = make_inline_style();
-        span_style.font_family = "monospace".to_string();
+        span_style.font_family = std::sync::Arc::from("monospace");
         span_style.font_size = 10.0;
         styles.insert(span, span_style);
         current_parent = span;

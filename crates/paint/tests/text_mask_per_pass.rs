@@ -61,7 +61,7 @@ fn clip_text_stress_tree(node: megi_core::NodeId) -> LayoutBox {
     text_style.display = Display::Inline;
     text_style.color = Color::TRANSPARENT;
     text_style.font_size = 32.0;
-    text_style.font_family = "DejaVu Sans".to_string();
+    text_style.font_family = std::sync::Arc::from("DejaVu Sans");
     text_style.text_decoration = TextDecoration::NONE;
     container.children = (0..128)
         .map(|index| {

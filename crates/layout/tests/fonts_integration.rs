@@ -25,7 +25,7 @@ fn text_doc(text: &str, font_size: f32) -> (Document, HashMap<megi_core::NodeId,
 
     let mut body_style = ComputedStyle::initial();
     body_style.display = Display::Block;
-    body_style.font_family = "sans-serif".to_string();
+    body_style.font_family = std::sync::Arc::from("sans-serif");
     body_style.font_size = font_size;
 
     let mut html_style = body_style.clone();
@@ -37,7 +37,7 @@ fn text_doc(text: &str, font_size: f32) -> (Document, HashMap<megi_core::NodeId,
     styles.insert(p, {
         let mut style = ComputedStyle::initial();
         style.display = Display::Block;
-        style.font_family = "sans-serif".to_string();
+        style.font_family = std::sync::Arc::from("sans-serif");
         style.font_size = font_size;
         style
     });

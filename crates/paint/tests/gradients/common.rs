@@ -83,7 +83,7 @@ pub(crate) fn transparent_text(text: &str, rect: Rect, baseline: f32) -> LayoutB
     style.display = Display::Inline;
     style.color = Color::TRANSPARENT;
     style.font_size = 32.0;
-    style.font_family = "DejaVu Sans".to_string();
+    style.font_family = std::sync::Arc::from("DejaVu Sans");
     let mut text_box = LayoutBox::new(BoxType::TextNode(text.to_string()), Some(style));
     text_box.dimensions = Dimensions {
         content: rect,

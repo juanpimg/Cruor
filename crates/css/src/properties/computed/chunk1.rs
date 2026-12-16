@@ -211,7 +211,7 @@ pub struct ComputedStyleInner {
     pub font_size: f32,
     pub font_weight: u16,
     pub font_style: FontStyle,
-    pub font_family: String,
+    pub font_family: std::sync::Arc<str>,
     /// Custom properties (`--x`) computed/inherited for this element, as raw token values.
     ///
     /// Lazy copy-on-write: `None` when neither this element nor its ancestors declare any

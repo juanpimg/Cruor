@@ -230,7 +230,7 @@ mod tests {
             rect: Rect::new(20.0, 20.0, 20.0, 20.0),
             color: Color::BLUE,
             font_size: 16.0,
-            font_family: "monospace".to_string(),
+            font_family: std::sync::Arc::from("monospace"),
             font_weight: 400,
             font_italic: false,
             advance: 20.0,

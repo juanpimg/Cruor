@@ -246,7 +246,7 @@ fn test_overflow_hidden_radius_clips_text() {
     let mut text_style = block_style();
     text_style.display = Display::Inline;
     text_style.font_size = 40.0;
-    text_style.font_family = "DejaVu Sans".to_string();
+    text_style.font_family = std::sync::Arc::from("DejaVu Sans");
     text_style.color = Color::BLACK;
     let mut text_box = sized_box(
         BoxType::TextNode("M".to_string()),
@@ -288,7 +288,7 @@ fn transparent_text_box(rect: Rect, text: &str) -> LayoutBox {
     style.display = Display::Inline;
     style.color = Color::TRANSPARENT;
     style.font_size = 32.0;
-    style.font_family = "DejaVu Sans".to_string();
+    style.font_family = std::sync::Arc::from("DejaVu Sans");
     style.text_decoration = TextDecoration::NONE;
     let mut text_box = sized_box(BoxType::TextNode(text.to_string()), style, rect);
     text_box.baseline = 26.0;

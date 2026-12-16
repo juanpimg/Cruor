@@ -43,7 +43,7 @@ fn mono_style(is_block: bool, width: Length) -> ComputedStyle {
     } else {
         make_inline_style()
     };
-    style.font_family = "monospace".to_string();
+    style.font_family = std::sync::Arc::from("monospace");
     style.font_size = 10.0;
     style.line_height = Some(20.0);
     style

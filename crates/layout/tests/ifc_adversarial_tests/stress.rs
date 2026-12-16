@@ -6,7 +6,7 @@ fn test_adversarial_massive_single_word_unbreakable() {
     // Correctness matters; wall-clock budgets are flaky under load (see #1383).
     let massive_word = "A".repeat(10_000);
     let mut p_style = make_block_style(Length::Px(100.0), Length::Auto);
-    p_style.font_family = "monospace".to_string();
+    p_style.font_family = std::sync::Arc::from("monospace");
     p_style.font_size = 10.0;
     p_style.line_height = Some(20.0);
 
@@ -36,7 +36,7 @@ fn test_adversarial_massive_document_5000_words() {
     let text = words.join(" ");
 
     let mut p_style = make_block_style(Length::Px(100.0), Length::Auto);
-    p_style.font_family = "monospace".to_string();
+    p_style.font_family = std::sync::Arc::from("monospace");
     p_style.font_size = 10.0;
     p_style.line_height = Some(15.0);
 
@@ -56,7 +56,7 @@ fn test_adversarial_massive_hyphenated_document_linear_scaling() {
     let massive_text = segment.repeat(500); // 22 * 500 = 11,000 chars, ~2,000 hyphen wrap opportunities
 
     let mut p_style = make_block_style(Length::Px(60.0), Length::Auto);
-    p_style.font_family = "monospace".to_string();
+    p_style.font_family = std::sync::Arc::from("monospace");
     p_style.font_size = 10.0;
     p_style.line_height = Some(15.0);
 
@@ -76,7 +76,7 @@ fn test_adversarial_consecutive_hyphen_train_wrapping() {
     // 50 consecutive hyphens in a 12px container (monospace 10px -> 6px/char, fits exactly 2 chars per line)
     let text = "-".repeat(50);
     let mut p_style = make_block_style(Length::Px(12.0), Length::Auto);
-    p_style.font_family = "monospace".to_string();
+    p_style.font_family = std::sync::Arc::from("monospace");
     p_style.font_size = 10.0;
     p_style.line_height = Some(20.0);
 
@@ -102,7 +102,7 @@ fn test_adversarial_massive_document_20000_words_linear_time() {
     let text = words.join(" ");
 
     let mut p_style = make_block_style(Length::Px(100.0), Length::Auto);
-    p_style.font_family = "monospace".to_string();
+    p_style.font_family = std::sync::Arc::from("monospace");
     p_style.font_size = 10.0;
     p_style.line_height = Some(15.0);
 
@@ -123,7 +123,7 @@ fn test_adversarial_single_word_50000_chars_unbreakable() {
     // Correctness matters; wall-clock budgets are flaky under load (see #1383).
     let massive_word = "Z".repeat(50_000);
     let mut p_style = make_block_style(Length::Px(100.0), Length::Auto);
-    p_style.font_family = "monospace".to_string();
+    p_style.font_family = std::sync::Arc::from("monospace");
     p_style.font_size = 10.0;
     p_style.line_height = Some(20.0);
 
@@ -149,7 +149,7 @@ fn test_adversarial_long_leading_soft_hyphen_run_terminates() {
     // the token vector one by one moved ~160 GB (quadratic). Draining the run once is O(n).
     let text = "\u{00AD}".repeat(100_000);
     let mut p_style = make_block_style(Length::Px(400.0), Length::Auto);
-    p_style.font_family = "monospace".to_string();
+    p_style.font_family = std::sync::Arc::from("monospace");
     p_style.font_size = 10.0;
     let (doc, styles) = setup_simple_doc(&text, p_style);
     let viewport = Rect::new(0.0, 0.0, 800.0, 600.0);
@@ -171,7 +171,7 @@ fn test_adversarial_long_trailing_space_hyphen_runs_terminate() {
     // pass keeps the cost linear.
     let text = format!("word{}", ("\u{00AD}".repeat(100) + " ").repeat(5_000));
     let mut p_style = make_block_style(Length::Px(400.0), Length::Auto);
-    p_style.font_family = "monospace".to_string();
+    p_style.font_family = std::sync::Arc::from("monospace");
     p_style.font_size = 10.0;
     let (doc, styles) = setup_simple_doc(&text, p_style);
     let viewport = Rect::new(0.0, 0.0, 800.0, 600.0);

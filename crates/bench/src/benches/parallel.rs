@@ -64,7 +64,7 @@ fn build_dense_raster_display_list(
             rect: Rect::new(x + 18.0, y + 2.0, (cell_w - 28.0).max(16.0), 12.0),
             color: megi_css::Color::new(15, 23, 42, 255),
             font_size: 11.0,
-            font_family: "sans-serif".to_owned(),
+            font_family: std::sync::Arc::from("sans-serif"),
             font_weight: 400,
             font_italic: false,
             advance: 132.0,

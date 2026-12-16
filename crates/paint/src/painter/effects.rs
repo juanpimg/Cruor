@@ -159,7 +159,7 @@ pub(super) fn collect_text_mask_runs(layout_box: &LayoutBox) -> Vec<TextMaskRun>
                 rect: child.dimensions.content,
                 font_size,
                 font_family: child.style.as_ref().map_or_else(
-                    || "sans-serif".to_string(),
+                    || std::sync::Arc::from("sans-serif"),
                     |style| style.font_family.clone(),
                 ),
                 font_weight: child.style.as_ref().map_or(400, |style| style.font_weight),

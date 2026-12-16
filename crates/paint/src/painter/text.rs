@@ -36,7 +36,7 @@ fn push_text_shadows(
             rect,
             color: scaled(shadow.color, alpha_scale),
             font_size,
-            font_family: font_family.to_string(),
+            font_family: std::sync::Arc::from(font_family),
             font_weight,
             font_italic,
             advance,
@@ -61,7 +61,7 @@ pub(super) fn paint_text_run(
     let (color, font_size, font_family) = if let Some(style) = style {
         (style.color, style.font_size, style.font_family.clone())
     } else {
-        (Color::BLACK, 16.0, "serif".to_string())
+        (Color::BLACK, 16.0, std::sync::Arc::from("serif"))
     };
 
     let font_size = clamp_font_size(font_size);

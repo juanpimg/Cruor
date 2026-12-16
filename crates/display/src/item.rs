@@ -77,7 +77,7 @@ pub struct TextMaskRun {
     /// Font size in CSS px.
     pub font_size: f32,
     /// Font family list.
-    pub font_family: String,
+    pub font_family: std::sync::Arc<str>,
     /// Font weight.
     pub font_weight: u16,
     /// Italic/oblique flag.
@@ -116,7 +116,7 @@ pub enum DisplayItem {
         rect: Rect,
         color: Color,
         font_size: f32,
-        font_family: String,
+        font_family: std::sync::Arc<str>,
         font_weight: u16,
         font_italic: bool,
         advance: f32,
@@ -134,7 +134,7 @@ pub enum DisplayItem {
         rect: Rect,
         color: Color,
         font_size: f32,
-        font_family: String,
+        font_family: std::sync::Arc<str>,
         font_weight: u16,
         font_italic: bool,
         advance: f32,
@@ -148,7 +148,7 @@ pub enum DisplayItem {
         rect: Rect,
         color: Color,
         font_size: f32,
-        font_family: String,
+        font_family: std::sync::Arc<str>,
         font_weight: u16,
         font_italic: bool,
         advance: f32,
@@ -258,7 +258,7 @@ pub enum DisplayItem {
         rect: Rect,
         color: Color,
         font_size: f32,
-        font_family: String,
+        font_family: std::sync::Arc<str>,
         font_weight: u16,
         font_italic: bool,
         advance: f32,

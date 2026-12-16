@@ -17,7 +17,7 @@ fn block_style() -> ComputedStyle {
     style.display = Display::Block;
     style.width = Length::Auto;
     style.font_size = 16.0;
-    style.font_family = "sans-serif".to_owned(); // proportional: 8px per char
+    style.font_family = std::sync::Arc::from("sans-serif"); // proportional: 8px per char
     style.line_height = Some(20.0);
     style
 }

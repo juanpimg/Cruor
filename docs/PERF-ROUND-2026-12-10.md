@@ -2887,6 +2887,21 @@ goldens. Sigue sin hinting: el techo restante es el snap de stems de
 Skia, inalcanzable sin un rasterizador con hinting (ab_glyph no lo
 provee).
 
+### Ronda 104: css/display — `font_family` como `Arc<str>` (clones sin asignación)
+
+`ComputedStyle.font_family` y los campos homónimos de `DisplayItem`
+pasaron de `String` a `Arc<str>`: clonar un estilo o un item de texto ya
+no copia la cadena (cada run de paint clonaba la familia con asignación
++ copia). Igualdad y hash por contenido (la unidad es `str`), herencia y
+cascada intactas. De paso se regeneró `tests/fixtures/phase4/basic.rgba`,
+desactualizado desde la R103 (2,38% de píxeles difieren, máximo 88: solo
+texto fraccionario).
+
+Medición pareada en IANA (30 pares, dos muestras): fase `paint` mediana
+pareada **−0,54/−1,43 ms**; `styles`/`layout` dentro del ruido.
+Corpus **0/100** píxeles distintos, IANA/tokio idénticos. Tests de
+css/layout/paint/display/raster/render en verde.
+
 ### Fidelidad frente a otros navegadores (medido, sin cambio de código)
 
 Capturas a 1024×768 de Megi, Chrome 159 y Firefox 153 ESR sobre iana/tokio/

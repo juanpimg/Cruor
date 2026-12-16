@@ -233,7 +233,7 @@ pub(crate) mod tests_part1 {
 
         // Paragraph inherits color and font-family from body
         assert_eq!(p_style.color, Color::new(0, 128, 0, 255));
-        assert_eq!(p_style.font_family, "Arial");
+        assert_eq!(&*p_style.font_family, "Arial");
         // Paragraph from UA has display: block
         assert_eq!(p_style.display, Display::Block);
     }
@@ -265,7 +265,7 @@ pub(crate) mod tests_part1 {
         // Author rule on body inherits to pre, BUT UA rule on pre is directly targeted at pre!
         let pre_style = styles.get(&pre).expect("pre style");
         assert_eq!(pre_style.white_space, WhiteSpace::Pre);
-        assert_eq!(pre_style.font_family, "monospace");
+        assert_eq!(&*pre_style.font_family, "monospace");
 
         // Span inside pre inherits white-space: pre from pre
         let span_style = styles.get(&span).expect("span style");

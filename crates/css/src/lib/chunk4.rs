@@ -240,7 +240,7 @@ pub(crate) mod tests_part3 {
         let reset = style_with_inline("span", "font-weight: bold; font: 12px serif;");
         assert_eq!(reset.font_weight, 400);
         assert_eq!(reset.font_size, 12.0);
-        assert_eq!(reset.font_family, "serif");
+        assert_eq!(&*reset.font_family, "serif");
         assert!((reset.line_height.expect("line height") - 12.0 * 1.2).abs() < 0.01);
 
         // A `font` shorthand with a length line-height.
@@ -276,7 +276,7 @@ pub(crate) mod tests_part3 {
         let child_style = styles.get(&child).expect("child style");
         assert_eq!(child_style.font_size, 12.0);
         assert_eq!(child_style.font_weight, 400);
-        assert_eq!(child_style.font_family, "serif");
+        assert_eq!(&*child_style.font_family, "serif");
     }
 
     #[test]

@@ -33,7 +33,7 @@ fn test_single_line_text_layout_exact_box_width_and_height() {
 
     let mut p_style = make_block_style(Length::Px(400.0), Length::Auto);
     p_style.font_size = 16.0;
-    p_style.font_family = "sans-serif".to_string(); // proportional: 0.5 * 16 = 8px per char
+    p_style.font_family = std::sync::Arc::from("sans-serif"); // proportional: 0.5 * 16 = 8px per char
     p_style.line_height = Some(20.0);
 
     let mut styles = HashMap::new();
@@ -76,7 +76,7 @@ fn test_multiline_text_wrapping_exceeding_container() {
     doc.append_text(p, "word1 word2 word3");
 
     let mut p_style = make_block_style(Length::Px(60.0), Length::Auto);
-    p_style.font_family = "monospace".to_string(); // 0.6 * 10 = 6px per char
+    p_style.font_family = std::sync::Arc::from("monospace"); // 0.6 * 10 = 6px per char
     p_style.font_size = 10.0;
     p_style.line_height = Some(15.0);
     // Container width = 60.0px: fits 10 chars per line (60px).
@@ -125,7 +125,7 @@ fn test_white_space_nowrap_and_pre() {
 
     let mut pre_style = make_block_style(Length::Px(400.0), Length::Auto);
     pre_style.white_space = WhiteSpace::Pre;
-    pre_style.font_family = "monospace".to_string();
+    pre_style.font_family = std::sync::Arc::from("monospace");
     pre_style.font_size = 10.0;
     pre_style.line_height = Some(15.0);
 
@@ -169,12 +169,12 @@ fn test_inline_box_splitting_with_borders_and_padding() {
     // "First" = 30px + left border 5px + left padding 10px = 45px <= 60px.
     // "Second" cannot fit on line 1, so span splits across line 1 and line 2!
     let mut p_style = make_block_style(Length::Px(60.0), Length::Auto);
-    p_style.font_family = "monospace".to_string();
+    p_style.font_family = std::sync::Arc::from("monospace");
     p_style.font_size = 10.0;
     p_style.line_height = Some(20.0);
 
     let mut span_style = make_inline_style();
-    span_style.font_family = "monospace".to_string();
+    span_style.font_family = std::sync::Arc::from("monospace");
     span_style.font_size = 10.0;
     span_style.border_width.left = 5.0;
     span_style.border_width.right = 8.0;
@@ -240,13 +240,13 @@ fn test_text_align_center_and_right() {
 
     let mut center_style = make_block_style(Length::Px(200.0), Length::Auto);
     center_style.text_align = TextAlign::Center;
-    center_style.font_family = "monospace".to_string();
+    center_style.font_family = std::sync::Arc::from("monospace");
     center_style.font_size = 10.0;
     center_style.line_height = Some(20.0);
 
     let mut right_style = make_block_style(Length::Px(200.0), Length::Auto);
     right_style.text_align = TextAlign::Right;
-    right_style.font_family = "monospace".to_string();
+    right_style.font_family = std::sync::Arc::from("monospace");
     right_style.font_size = 10.0;
     right_style.line_height = Some(20.0);
 
@@ -389,7 +389,7 @@ fn text_overflow_ellipsis_truncates_nowrap_text() {
 
     let mut div_style = make_block_style(Length::Px(60.0), Length::Auto);
     div_style.font_size = 16.0;
-    div_style.font_family = "sans-serif".to_string();
+    div_style.font_family = std::sync::Arc::from("sans-serif");
     div_style.white_space = WhiteSpace::Nowrap;
     div_style.overflow_x = Overflow::Hidden;
     div_style.overflow_y = Overflow::Hidden;

@@ -86,7 +86,10 @@ pub(super) fn paint_input(
         rect,
         color: scaled(color, alpha_scale),
         font_size,
-        font_family: style.map_or_else(|| "serif".to_owned(), |style| style.font_family.clone()),
+        font_family: style.map_or_else(
+            || std::sync::Arc::from("serif"),
+            |style| style.font_family.clone(),
+        ),
         font_weight: style.map_or(400, |style| style.font_weight),
         font_italic: style.is_some_and(|style| {
             matches!(

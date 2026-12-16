@@ -31,12 +31,12 @@ fn test_adversarial_deeply_nested_box_splitting_across_lines() {
     // word3 cannot fit on line 2 -> wraps to line 3.
     // word4 cannot fit on line 3 -> wraps to line 4.
     let mut p_style = make_block_style(Length::Px(60.0), Length::Auto);
-    p_style.font_family = "monospace".to_string();
+    p_style.font_family = std::sync::Arc::from("monospace");
     p_style.font_size = 10.0;
     p_style.line_height = Some(15.0);
 
     let mut span_style = make_inline_style();
-    span_style.font_family = "monospace".to_string();
+    span_style.font_family = std::sync::Arc::from("monospace");
     span_style.font_size = 10.0;
     span_style.margin.left = Length::Px(2.0);
     span_style.margin.right = Length::Px(5.0);
@@ -46,7 +46,7 @@ fn test_adversarial_deeply_nested_box_splitting_across_lines() {
     span_style.padding.right = Length::Px(6.0);
 
     let mut b_style = make_inline_style();
-    b_style.font_family = "monospace".to_string();
+    b_style.font_family = std::sync::Arc::from("monospace");
     b_style.font_size = 10.0;
     b_style.margin.left = Length::Px(1.0);
     b_style.margin.right = Length::Px(2.0);
@@ -56,7 +56,7 @@ fn test_adversarial_deeply_nested_box_splitting_across_lines() {
     b_style.padding.right = Length::Px(4.0);
 
     let mut i_style = make_inline_style();
-    i_style.font_family = "monospace".to_string();
+    i_style.font_family = std::sync::Arc::from("monospace");
     i_style.font_size = 10.0;
     i_style.margin.left = Length::Px(1.0);
     i_style.margin.right = Length::Px(1.0);
@@ -184,12 +184,12 @@ fn test_adversarial_text_align_right_multiline_box_splitting_edges() {
     // With space (6px) + "BBB" (18px) + border-right (20px), total = 72px > 45px -> wraps to Line 2!
     let mut p_style = make_block_style(Length::Px(45.0), Length::Auto);
     p_style.text_align = TextAlign::Right;
-    p_style.font_family = "monospace".to_string();
+    p_style.font_family = std::sync::Arc::from("monospace");
     p_style.font_size = 10.0;
     p_style.line_height = Some(20.0);
 
     let mut span_style = make_inline_style();
-    span_style.font_family = "monospace".to_string();
+    span_style.font_family = std::sync::Arc::from("monospace");
     span_style.font_size = 10.0;
     span_style.border_width.left = 10.0;
     span_style.border_width.right = 20.0;

@@ -143,20 +143,20 @@ fn test_vertical_align_top_and_bottom_aligned_subtrees() {
     doc.append_text(bottom_span, "B");
 
     let mut p_style = mono_style(true, Length::Px(400.0));
-    p_style.font_family = "sans-serif".to_string();
+    p_style.font_family = std::sync::Arc::from("sans-serif");
     p_style.font_size = 10.0;
     p_style.line_height = Some(20.0);
     styles.insert(p, p_style);
 
     let mut top_style = make_inline_style();
-    top_style.font_family = "sans-serif".to_string();
+    top_style.font_family = std::sync::Arc::from("sans-serif");
     top_style.font_size = 40.0;
     top_style.line_height = Some(40.0);
     top_style.vertical_align = VerticalAlign::Top;
     styles.insert(top_span, top_style);
 
     let mut bottom_style = make_inline_style();
-    bottom_style.font_family = "sans-serif".to_string();
+    bottom_style.font_family = std::sync::Arc::from("sans-serif");
     bottom_style.font_size = 20.0;
     bottom_style.line_height = Some(20.0);
     bottom_style.vertical_align = VerticalAlign::Bottom;
@@ -236,20 +236,20 @@ fn test_vertical_align_top_taller_subtree_wins() {
     doc.append_text(tall, "T");
 
     let mut p_style = make_block_style(Length::Px(400.0), Length::Auto);
-    p_style.font_family = "sans-serif".to_string();
+    p_style.font_family = std::sync::Arc::from("sans-serif");
     p_style.font_size = 10.0;
     p_style.line_height = Some(20.0);
     styles.insert(p, p_style);
 
     let mut small_style = make_inline_style();
-    small_style.font_family = "sans-serif".to_string();
+    small_style.font_family = std::sync::Arc::from("sans-serif");
     small_style.font_size = 20.0;
     small_style.line_height = Some(20.0);
     small_style.vertical_align = VerticalAlign::Top;
     styles.insert(small, small_style);
 
     let mut tall_style = make_inline_style();
-    tall_style.font_family = "sans-serif".to_string();
+    tall_style.font_family = std::sync::Arc::from("sans-serif");
     tall_style.font_size = 50.0;
     tall_style.line_height = Some(50.0);
     tall_style.vertical_align = VerticalAlign::Top;

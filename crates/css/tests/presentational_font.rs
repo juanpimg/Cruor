@@ -64,8 +64,8 @@ fn presentational_font_colour_and_face_map_to_css() {
     assert_eq!(styles[&green].color, Color::new(0, 128, 0, 255));
     assert_eq!(styles[&named].color, Color::new(255, 0, 0, 255));
     assert_eq!(styles[&invalid].color, Color::BLACK);
-    assert_eq!(styles[&face].font_family, "Arial, Helvetica");
-    assert_eq!(styles[&hostile].font_family, "Times New Roman");
+    assert_eq!(&*styles[&face].font_family, "Arial, Helvetica");
+    assert_eq!(&*styles[&hostile].font_family, "Times New Roman");
 }
 
 /// Presentational hints sit below author rules: author CSS and inline styles still win.

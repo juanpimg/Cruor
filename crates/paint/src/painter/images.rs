@@ -277,7 +277,7 @@ pub(super) fn paint_replaced_element(
                         ),
                         color: scaled(Color::new(0x40, 0x40, 0x40, 255), alpha_scale),
                         font_size,
-                        font_family: "sans-serif".to_owned(),
+                        font_family: std::sync::Arc::from("sans-serif"),
                         font_weight: 400,
                         font_italic: false,
                         advance: font_size * 0.5,

@@ -72,7 +72,8 @@ fn paint_select(
             rect: text_rect,
             color: scaled(style.map_or(Color::BLACK, |style| style.color), alpha_scale),
             font_size,
-            font_family: style.map_or_else(|| "serif".to_owned(), |s| s.font_family.clone()),
+            font_family: style
+                .map_or_else(|| std::sync::Arc::from("serif"), |s| s.font_family.clone()),
             font_weight: style.map_or(400, |style| style.font_weight),
             font_italic: style.is_some_and(|style| {
                 matches!(

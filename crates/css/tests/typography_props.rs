@@ -93,7 +93,7 @@ fn font_family_inherit_uses_parent_family() {
          select { font-family: inherit; }",
     );
     assert_eq!(
-        styles[&body].font_family,
+        &*styles[&body].font_family,
         "\"Fira Sans\", Helvetica, Arial, sans-serif"
     );
     assert_eq!(
@@ -130,21 +130,21 @@ fn initial_font_family_is_the_chromium_standard_font() {
     let (doc, body, p) = setup();
     let styles = compute_styles(&doc, "");
     assert_eq!(
-        styles[&body].font_family, "Times New Roman",
+        &*styles[&body].font_family, "Times New Roman",
         "body must inherit the initial standard-font family"
     );
     assert_eq!(
-        styles[&p].font_family, "Times New Roman",
+        &*styles[&p].font_family, "Times New Roman",
         "descendants inherit the standard-font family"
     );
 
     // An authored family still wins, and `font: initial` restores the standard font
     // instead of leaving the previous family in place.
     let styles = compute_styles(&doc, "body { font-family: Georgia, serif; }");
-    assert_eq!(styles[&p].font_family, "Georgia, serif");
+    assert_eq!(&*styles[&p].font_family, "Georgia, serif");
     let styles = compute_styles(&doc, "p { font-family: initial; }");
     assert_eq!(
-        styles[&p].font_family, "Times New Roman",
+        &*styles[&p].font_family, "Times New Roman",
         "`initial` on a non-inherited property cannot keep the parent family"
     );
 }
