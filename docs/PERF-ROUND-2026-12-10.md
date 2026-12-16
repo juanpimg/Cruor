@@ -2976,6 +2976,17 @@ con suelo comparable al de Firefox-vs-Chrome (19,1% de píxeles oscuros).
 
 ### Experimentos estructurales descartados (medidos y revertidos)
 
+- **Memo por documento del hash de nombres de atributo** (en
+  `subject_key`/`ancestor_key`/`attribute_hash_bit`): medido antes de
+  implementarlo con contadores temporales del perfilador de cascada sobre
+  IANA: el hashing de nombres de atributo en sharing suma **2,10 ms**
+  (cota superior: el timer de `ancestor_key` envuelve el bucle completo de
+  atributos) sobre un sharing total de 35,5 ms. Una memo indexada por la
+  propia cadena del nombre paga el mismo hashing para buscar la entrada
+  más sonda y comparación, así que no puede recuperar más que una
+  fracción de esos 2 ms — por debajo del ruido del host (±2–6 ms) y muy
+  lejos del objetivo. Descartado sin implementar; solo un `NameId` real
+  (rediseño de la API de `Attribute`) eliminaría el hashing.
 - **SSO en `Attribute`/`ElementData` (SmallString ≤22B)**: se introdujo
   `megi_core::SmallString` (inline ≤22B, heap en caso contrario) para
   `local_name` de elemento/atributo y los buffers de nombre del tokenizer
