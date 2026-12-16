@@ -2929,6 +2929,33 @@ a una salida píxel-idéntica. Suites core/html/css/layout/paint/display/
 raster/render/js/browser/webview en verde; `check_arch` sin violaciones
 tras extraer `name_pool.rs` y `selector/chunk2/sibling_table.rs`.
 
+### Ronda 106: fonts — Y-autohint ópt-in de stems horizontales (`MEGI_AUTOHINT_Y`)
+
+Primer incremento del rasterizador con hinting, en Rust seguro (sin FFI):
+`crates/fonts/src/autohint.rs` detecta aristas casi-horizontales del contorno
+en espacio de píxel, las empareja en stems y deforma todos los puntos con un
+mapa monótono lineal a trozos para llevar cada borde de stem a filas enteras
+(conservando la altura redondeada del stem). La rasterización replica
+exactamente la de `OutlinedGlyph::draw` con `ab_glyph_rasterizer` (ya en el
+árbol como dependencia transitiva de `ab_glyph`; ahora directa en
+`megi-fonts`). Opt-in: sin la variable, la ruta es la original y los goldens
+quedan byte-idénticos.
+
+Validación vs capturas Chrome (1024×768, sin red/scripts):
+
+| Página | off | on (autohint) |
+|---|---:|---:|
+| example | 0,877% (oscuro 0,634) | **0,859% (0,614)** |
+| iana | 13,935% (10,365) | **13,729% (10,175)** |
+| tokio | 12,476% (11,529) | **12,386% (11,507)** |
+
+Mejora consistente pero pequeña (~0,1–0,2 pp). Coste medido en IANA
+(10 pares): fase `raster` **+0,89 ms** de mediana. Decisión: se mantiene
+**opt-in**, no por defecto: la ganancia no compensa ~1 ms de raster ni el
+cambio masivo de goldens que exigiría activarlo. Tests de `megi-fonts`
+(35, dos nuevos: snapping de un stem fraccional y no-op con stem alineado)
+y `megi-render` (197) en verde; clippy limpio; `check_arch` OK.
+
 ### Fidelidad frente a otros navegadores (medido, sin cambio de código)
 
 Capturas a 1024×768 de Megi, Chrome 159 y Firefox 153 ESR sobre iana/tokio/

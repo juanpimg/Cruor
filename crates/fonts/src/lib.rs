@@ -62,6 +62,7 @@
 
 #![forbid(unsafe_code)]
 
+mod autohint;
 pub mod db;
 pub mod decoration;
 pub mod error;

@@ -540,12 +540,35 @@ impl Font {
         }
         let mut data = vec![0u8; pixels];
         let col_offset = if prepend { 1usize } else { 0usize };
-        outlined.draw(|x, y, coverage| {
-            let index = y as usize * final_width as usize + x as usize + col_offset;
-            if let Some(slot) = data.get_mut(index) {
-                *slot = (coverage.clamp(0.0, 1.0) * 255.0).round() as u8;
+        // Opt-in experimental Y autohint (MEGI_AUTOHINT_Y): rasterize a
+        // stem-snapped copy of the same outline into the same pixel grid.
+        let mut hinted = false;
+        if autohint_y_enabled()
+            && let Some(mut outline) = font.outline(ab_id)
+        {
+            let scale_factor = scaled.scale_factor();
+            let position = ab_glyph::point(frac_x, 0.0);
+            if crate::autohint::snap_y(&mut outline, scale_factor, position, bounds) {
+                crate::autohint::rasterize(
+                    &outline,
+                    scale_factor,
+                    position,
+                    bounds,
+                    &mut data,
+                    final_width as usize,
+                    col_offset,
+                );
+                hinted = true;
             }
-        });
+        }
+        if !hinted {
+            outlined.draw(|x, y, coverage| {
+                let index = y as usize * final_width as usize + x as usize + col_offset;
+                if let Some(slot) = data.get_mut(index) {
+                    *slot = (coverage.clamp(0.0, 1.0) * 255.0).round() as u8;
+                }
+            });
+        }
         let (left, top) = match int_bounds {
             Some(ib) => (ib.min.x, ib.min.y),
             None => (bounds.min.x, bounds.min.y),
@@ -559,6 +582,13 @@ impl Font {
             data,
         })
     }
+}
+
+/// Whether the opt-in experimental Y autohint is enabled (`MEGI_AUTOHINT_Y`),
+/// read once per process: it changes glyph pixels, never layout metrics.
+fn autohint_y_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| std::env::var_os("MEGI_AUTOHINT_Y").is_some())
 }
 
 /// Test-only counter of raw sfnt parses; `measure_text` must not re-parse a face per glyph.
