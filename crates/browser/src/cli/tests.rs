@@ -439,3 +439,41 @@ fn window_flag_selects_window_mode_and_conflicts_with_screenshot() {
     .expect_err("--window conflicts with --screenshot");
     assert!(matches!(err, ShellError::Usage(_)));
 }
+
+#[test]
+fn experimental_web_platform_features_flag_is_opt_in() {
+    // PENDING_VERIFY: cargo test -p megi-browser --lib cli::tests::experimental_web_platform_features_flag_is_opt_in
+    let default = parse_cli(args(&["data:,x"])).expect("parse");
+    assert!(
+        !default.enable_experimental_web_platform_features,
+        "experimental features stay off without the flag"
+    );
+
+    let enabled = parse_cli(args(&[
+        "data:,x",
+        "--enable-experimental-web-platform-features",
+    ]))
+    .expect("parse");
+    assert!(
+        enabled.enable_experimental_web_platform_features,
+        "the flag must opt in"
+    );
+
+    // Boolean flag: it never consumes the following argument.
+    let flag_first = parse_cli(args(&[
+        "--enable-experimental-web-platform-features",
+        "data:,x",
+    ]))
+    .expect("parse");
+    assert!(flag_first.enable_experimental_web_platform_features);
+    assert_eq!(flag_first.input, "data:,x");
+
+    // The raw parse carries it too, before defaults are applied.
+    let raw = parse_args(args(&[
+        "data:,x",
+        "--enable-experimental-web-platform-features",
+    ]))
+    .expect("raw parse");
+    assert!(raw.enable_experimental_web_platform_features);
+    assert!(USAGE.contains("--enable-experimental-web-platform-features"));
+}

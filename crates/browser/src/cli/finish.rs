@@ -191,6 +191,8 @@ pub fn finish_args(raw: RawArgs) -> Result<CliArgs, ShellError> {
             compact: raw.compact,
             reduced_motion: raw.reduced_motion,
             reader: raw.reader,
+            enable_experimental_web_platform_features: raw
+                .enable_experimental_web_platform_features,
             ipc_render: raw.ipc_render,
             remote_debugging_port: raw.remote_debugging_port,
             webdriver_bidi_port: raw.webdriver_bidi_port,
@@ -224,6 +226,7 @@ pub fn finish_args(raw: RawArgs) -> Result<CliArgs, ShellError> {
         compact: raw.compact,
         reduced_motion: raw.reduced_motion,
         reader: raw.reader,
+        enable_experimental_web_platform_features: raw.enable_experimental_web_platform_features,
         ipc_render: raw.ipc_render,
         remote_debugging_port: raw.remote_debugging_port,
         webdriver_bidi_port: raw.webdriver_bidi_port,

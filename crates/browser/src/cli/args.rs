@@ -53,6 +53,9 @@ options:
   --chrome-menu       with --chrome, also draw a deterministic open context menu (tests)
   --reader            render the deterministic reader-mode extraction of the page
                       (headless; window: Ctrl+Shift+R)
+  --enable-experimental-web-platform-features
+                      enable every experimental web-platform feature (off by default;
+                      the list is `EXPERIMENTAL_FEATURES` in megi-js)
   --no-session        do not load/save the persistent session
   --session-file PATH session JSON path (default: $XDG_DATA_HOME/megi/session.json)
   --download-dir PATH directory for Ctrl+S PNG / Ctrl+Shift+S HTML downloads
@@ -136,6 +139,13 @@ pub struct CliArgs {
     pub reduced_motion: bool,
     /// Render the extracted reader page instead of the raw page (`--reader`).
     pub reader: bool,
+    /// Enable every experimental web-platform feature
+    /// (`--enable-experimental-web-platform-features`).
+    ///
+    /// Mirrors Servo's flag of the same name: it only flips prefs that are off
+    /// by default (`megi_js::EXPERIMENTAL_FEATURES`), never a gate value.
+    /// // Servo Book: config/prefs
+    pub enable_experimental_web_platform_features: bool,
     /// Disable session persistence (`--no-session`).
     pub no_session: bool,
     /// Explicit session file (`--session-file`).
@@ -201,6 +211,8 @@ pub struct RawArgs {
     pub reduced_motion: bool,
     /// `--reader` was passed.
     pub reader: bool,
+    /// `--enable-experimental-web-platform-features` was passed.
+    pub enable_experimental_web_platform_features: bool,
     /// `--no-session` was passed.
     pub no_session: bool,
     /// `--session-file` value.

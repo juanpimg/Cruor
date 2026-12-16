@@ -72,20 +72,8 @@ impl Viewport {
         }
         Ok(Self { width, height })
     }
-}
 
-impl Default for Viewport {
-    fn default() -> Self {
-        Self {
-            width: 800,
-            height: 600,
-        }
-    }
-}
-
-impl Viewport {
     /// Physical raster dimensions for an owned [`RasterScale`].
-    ///
     /// The CSS viewport itself is never changed: this is only the size of the
     /// pixmap/display-list raster pass. The physical area is capped by the same
     /// [`MAX_VIEWPORT_AREA`] budget so a hostile scale cannot allocate a giant
@@ -99,6 +87,15 @@ impl Viewport {
             return Err(RenderError::InvalidViewport { width, height });
         }
         Ok((width, height))
+    }
+}
+
+impl Default for Viewport {
+    fn default() -> Self {
+        Self {
+            width: 800,
+            height: 600,
+        }
     }
 }
 
@@ -274,6 +271,9 @@ pub struct RenderOptions {
     pub scripting: ScriptingMode,
     /// Script discovery/loading caps and execution budgets.
     pub scripting_limits: ScriptingLimits,
+    /// Runtime web-platform prefs (`megi_js::Prefs`); empty = all experimental features off.
+    #[cfg(feature = "js")]
+    pub prefs: megi_js::Prefs,
     /// HTML parser anti-DoS limits (depth/nodes/attributes/input size).
     pub parse_options: megi_html::ParseOptions,
     /// Networking options (timeouts, caps, TLS configuration, user agent).
@@ -434,6 +434,8 @@ impl Default for RenderOptions {
             time_ms: 0.0,
             scripting: ScriptingMode::default(),
             scripting_limits: ScriptingLimits::default(),
+            #[cfg(feature = "js")]
+            prefs: megi_js::Prefs::default(),
             enable_workers: true,
             encode_png: true,
             parse_options: megi_html::ParseOptions::DEFAULT,

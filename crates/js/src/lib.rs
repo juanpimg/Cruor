@@ -213,6 +213,7 @@ pub mod native;
 pub mod native_host;
 #[cfg(feature = "native-vm")]
 mod native_vm_runtime;
+pub mod prefs;
 #[cfg(feature = "native-vm")]
 pub mod providers;
 #[cfg(feature = "native-js")]
@@ -240,6 +241,7 @@ pub use host::{
     XrSessionMode, XrViewSpec,
 };
 pub use import_map::ImportMap;
+pub use prefs::{EXPERIMENTAL_FEATURES, Prefs};
 #[cfg(feature = "native-vm")]
 pub use providers::{
     ComputedStyleProvider, CookieGetFn, CookieSetFn, FetchProvider, FontFaceDescriptor,

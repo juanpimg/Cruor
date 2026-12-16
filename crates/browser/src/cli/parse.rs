@@ -50,6 +50,14 @@ pub fn parse_args(args: impl Iterator<Item = String>) -> Result<RawArgs, ShellEr
             "--compact" => raw.compact = true,
             "--reduced-motion" => raw.reduced_motion = true,
             "--reader" => raw.reader = true,
+            // Every experimental web-platform feature is off by default; the flag
+            // flips exactly the prefs listed in `megi_js::EXPERIMENTAL_FEATURES`
+            // (never a conformance gate). Known limitation: the IPC renderer does
+            // not transport `RenderOptions.prefs` yet, so `--ipc-render` renders
+            // with all of them off (see `ipc/options.rs`, ADR-004).
+            "--enable-experimental-web-platform-features" => {
+                raw.enable_experimental_web_platform_features = true;
+            }
             "--ipc-render" => raw.ipc_render = true,
             "--remote-debugging-port" => {
                 let value = next_value(&arguments, &mut index, "--remote-debugging-port")?;

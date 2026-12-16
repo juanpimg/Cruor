@@ -19,23 +19,44 @@ use megi_browser::{
     CliArgs, LaunchMode, ShellError, finish_args, parse_args, sanitize_terminal_text, zoom,
 };
 
+/// Applies `--enable-experimental-web-platform-features` to the runtime prefs.
+///
+/// The `prefs` field only exists when `megi-render` is built with `js`, which this
+/// crate's `full` feature enables through `megi-webview/full` (a `js` cfg here would
+/// name a feature of another crate and never be true). Mutating the default value in
+/// place avoids naming `megi_js::Prefs`, which `megi-browser` does not depend on.
+#[cfg(feature = "full")]
+fn apply_experimental_prefs(options: &mut megi_webview::render::RenderOptions, enabled: bool) {
+    if enabled {
+        options.prefs.enable_experimental_all();
+    }
+}
+
+/// Without `megi-render/js` there are no runtime prefs to flip.
+#[cfg(not(feature = "full"))]
+fn apply_experimental_prefs(_options: &mut megi_webview::render::RenderOptions, _enabled: bool) {}
+
 /// Builds the render options for one CLI invocation.
 ///
 /// `--cookies` installs a **session** cookie jar shared by every render of the process
 /// (document, subresources, redirects and later navigations in window mode).
 /// `--origin` overrides the CORS `Origin` used for subresource fetches (otherwise the
 /// document's own origin is used automatically by `render`).
+/// `--enable-experimental-web-platform-features` turns on every pref listed in
+/// `megi_js::EXPERIMENTAL_FEATURES`, all off by default, so it never changes a gate.
 fn render_options(args: &CliArgs) -> megi_webview::render::RenderOptions {
     let cookie_jar = args
         .cookies
         .then(|| Arc::new(Mutex::new(megi_webview::net::CookieJar::new())));
-    megi_webview::render::RenderOptions {
+    let mut options = megi_webview::render::RenderOptions {
         cookie_jar,
         origin: args.origin.clone(),
         time_ms: args.time_ms,
         scripting_limits: megi_webview::render::ScriptingLimits::for_real_sites().clamped(),
         ..megi_webview::render::RenderOptions::default()
-    }
+    };
+    apply_experimental_prefs(&mut options, args.enable_experimental_web_platform_features);
+    options
 }
 
 fn main() -> ExitCode {
