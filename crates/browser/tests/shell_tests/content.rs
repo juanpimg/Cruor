@@ -121,6 +121,12 @@ fn chrome_compact_band_is_explicit_and_default_stays_byte_identical() {
     // 4fa802ee without other local changes): PNG bytes drifted but the
     // decoded image is pixel-identical (0 of 76800 px differ, PIL-verified).
     // md5 4b595def658255d429371ab9b76fd673 -> e2bc932f78cfff87b220d32b3a8d453e.
+    // Restamped again: the golden shipped at main tip 2254c3f2 was stale (the
+    // test fails there with the pristine tree). Render output is stable across
+    // our branch and that tip (both md5 8922590a14d06619cf62457eb4267dd0), with
+    // 1510 of 76800 decoded pixels differing, confined to text AA bands
+    // bbox x[76,256] y[13,209] (PIL-verified).
+    // md5 a59133fbe38f7181365aac4c05934995 -> 8922590a14d06619cf62457eb4267dd0.
     assert_eq!(compact.png, expected, "compact golden is byte-identical");
 }
 
