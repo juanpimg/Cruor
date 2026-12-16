@@ -12,77 +12,65 @@ use super::value::Value;
 
 /// Camel-case CSS properties reflected onto the style object beyond the six
 /// legacy accessors (ids 501..=512). Getter id = 800 + index, setter =
-/// 1000 + index (960..=989 is the interface-constructor range, so setters
-/// cannot live at 900 + index for a 62-entry table); `handle_style`
-/// converts the name to kebab-case for the attribute.
+/// [`STYLE_SET_BASE`] + index (960..=989 is the interface-constructor range,
+/// so setters cannot live at 900 + index for a 62-entry table); `handle_style`
+/// reads the dashed name from the canonical metadata table.
+#[cfg_attr(not(feature = "native-vm"), allow(dead_code))]
 pub(super) const STYLE_SET_BASE: u16 = 1000;
-pub(super) const STYLE_PROPS: &[&str] = &[
-    "marginTop",
-    "marginRight",
-    "marginBottom",
-    "marginLeft",
-    "paddingTop",
-    "paddingRight",
-    "paddingBottom",
-    "paddingLeft",
-    "fontSize",
-    "fontWeight",
-    "fontStyle",
-    "fontFamily",
-    "lineHeight",
-    "letterSpacing",
-    "textAlign",
-    "textDecoration",
-    "textTransform",
-    "verticalAlign",
-    "position",
-    "top",
-    "right",
-    "bottom",
-    "left",
-    "visibility",
-    "zIndex",
-    "overflow",
-    "overflowX",
-    "overflowY",
-    "float",
-    "clear",
-    "cursor",
-    "pointerEvents",
-    "userSelect",
-    "whiteSpace",
-    "wordBreak",
-    "boxSizing",
-    "maxWidth",
-    "maxHeight",
-    "minWidth",
-    "minHeight",
-    "background",
-    "backgroundImage",
-    "border",
-    "borderRadius",
-    "borderWidth",
-    "borderColor",
-    "boxShadow",
-    "transform",
-    "transition",
-    "animation",
-    "flex",
-    "flexDirection",
-    "flexWrap",
-    "justifyContent",
-    "alignItems",
-    "alignContent",
-    "alignSelf",
-    "gap",
-    "gridTemplateColumns",
-    "gridTemplateRows",
-    "objectFit",
-    "outline",
-];
+
+/// Native accessors cover the prefix of the canonical table in `megi-css`
+/// (Servo Book: style/properties keeps one metadata list per property):
+/// index `i` is getter `800 + i` and setter [`STYLE_SET_BASE`] + `i`.
+#[cfg(feature = "native-vm")]
+const NATIVE_ACCESSORS: usize = megi_css::properties::NATIVE_STYLE_PROPERTY_COUNT;
+
+#[cfg(feature = "native-vm")]
+const fn native_js_names() -> [&'static str; NATIVE_ACCESSORS] {
+    let mut names = [""; NATIVE_ACCESSORS];
+    let mut index = 0;
+    while index < NATIVE_ACCESSORS {
+        names[index] = megi_css::properties::STYLE_PROPERTIES[index].js_name;
+        index += 1;
+    }
+    names
+}
+
+#[cfg(feature = "native-vm")]
+const NATIVE_NAMES: [&str; NATIVE_ACCESSORS] = native_js_names();
+
+/// JS names of the id-addressed accessors, in id order; `dom_web_apis`
+/// installs them by index. Without the native engine the style surface is
+/// driven by the dynamic path (`__megiStyleDecl` plus [`style_name_to_dashed`]),
+/// so no accessors are installed and `megi-css` is not a dependency.
+#[cfg(feature = "native-vm")]
+pub(super) const STYLE_PROPS: &[&str] = &NATIVE_NAMES;
+#[cfg(not(feature = "native-vm"))]
+pub(super) const STYLE_PROPS: &[&str] = &[];
 
 // Getter range 800..=861 and setter range 1000..=1061 must cover the table.
-const _: () = assert!(STYLE_PROPS.len() <= 62);
+#[cfg(feature = "native-vm")]
+const _: () = assert!(NATIVE_ACCESSORS <= 62);
+#[cfg(feature = "native-vm")]
+const _: () = assert!(megi_css::properties::STYLE_PROPERTIES.len() >= NATIVE_ACCESSORS);
+
+/// Dashed CSS name of a native accessor id (`800..=861` reads,
+/// `1000..=1061` writes).
+fn native_property(id: u16) -> &'static str {
+    #[cfg(feature = "native-vm")]
+    {
+        let index = if id >= STYLE_SET_BASE {
+            (id - STYLE_SET_BASE) as usize
+        } else {
+            (id - 800) as usize
+        };
+        megi_css::properties::STYLE_PROPERTIES[index].dashed_name
+    }
+    #[cfg(not(feature = "native-vm"))]
+    {
+        let _ = id;
+        ""
+    }
+}
 
 /// One parsed declaration: dashed name, value (priority stripped), flag.
 type Decl = (String, String, bool);
@@ -100,15 +88,23 @@ fn style_prop_kebab(camel: &str) -> String {
     out
 }
 
-/// JS property name to dashed CSS name (CSSOM section 6.5): `cssFloat`
-/// maps to `float`, vendor prefixes gain a leading dash, already-dashed
-/// and custom (`--x`) names pass through (custom names keep their case).
+/// JS property name to dashed CSS name (CSSOM section 6.5): the canonical
+/// metadata table resolves known names (`cssFloat` -> `float`,
+/// `webkitMaskImage` -> `-webkit-mask-image`), vendor prefixes gain a leading
+/// dash, already-dashed names are lowercased and custom (`--x`) names pass
+/// through unchanged (custom names keep their case).
 pub(super) fn style_name_to_dashed(name: &str) -> String {
-    if name == "cssFloat" {
-        return "float".to_owned();
-    }
     if name.starts_with("--") {
         return name.to_owned();
+    }
+    #[cfg(feature = "native-vm")]
+    {
+        if let Some(dashed) = megi_css::properties::style_property_for(name) {
+            return dashed.to_owned();
+        }
+    }
+    if name == "cssFloat" {
+        return "float".to_owned();
     }
     if name.contains('-') {
         return name.to_ascii_lowercase();
@@ -244,14 +240,14 @@ pub(super) fn handle_style(
             Value::Str(heap.intern(name))
         }
         800..=861 => {
-            let property = style_prop_kebab(STYLE_PROPS[(id - 800) as usize]);
-            let found = find_decl(&decls, &property).map_or("", |(_, v, _)| v.as_str());
+            let property = native_property(id);
+            let found = find_decl(&decls, property).map_or("", |(_, v, _)| v.as_str());
             Value::Str(heap.intern(found))
         }
         1000..=1061 => {
-            let property = style_prop_kebab(STYLE_PROPS[(id - STYLE_SET_BASE) as usize]);
+            let property = native_property(id);
             let value = args.first().map_or_else(String::new, |v| v.format(heap));
-            if set_decl(&mut decls, &property, &value, false) {
+            if set_decl(&mut decls, property, &value, false) {
                 write_decls(&mut guard, nid, &decls);
             }
             Value::Undefined
