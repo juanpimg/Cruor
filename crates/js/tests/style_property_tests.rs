@@ -10,17 +10,29 @@ use megi_css::properties::{NATIVE_STYLE_PROPERTY_COUNT, STYLE_PROPERTIES, style_
 #[test]
 fn canonical_table_maps_js_names_to_dashed_names() {
     // CSSOM §6.5.1: camelCase attributes.
-    assert_eq!(style_property_for("webkitMaskImage"), Some("-webkit-mask-image"));
+    assert_eq!(
+        style_property_for("webkitMaskImage"),
+        Some("-webkit-mask-image")
+    );
     // CSSOM §6.5: the `cssFloat` legacy exception.
     assert_eq!(style_property_for("cssFloat"), Some("float"));
-    assert_eq!(style_property_for("borderTopLeftRadius"), Some("border-top-left-radius"));
+    assert_eq!(
+        style_property_for("borderTopLeftRadius"),
+        Some("border-top-left-radius")
+    );
     assert_eq!(style_property_for("marginTop"), Some("margin-top"));
 }
 
 #[test]
 fn dashed_names_pass_through_intact() {
-    assert_eq!(style_property_for("border-top-left-radius"), Some("border-top-left-radius"));
-    assert_eq!(style_property_for("-webkit-mask-image"), Some("-webkit-mask-image"));
+    assert_eq!(
+        style_property_for("border-top-left-radius"),
+        Some("border-top-left-radius")
+    );
+    assert_eq!(
+        style_property_for("-webkit-mask-image"),
+        Some("-webkit-mask-image")
+    );
     assert_eq!(style_property_for("margin-top"), Some("margin-top"));
     assert_eq!(style_property_for("float"), Some("float"));
 }

@@ -65,71 +65,266 @@ pub struct StyleProperty {
 /// Regenerate with `python3 tools/gen_css_properties.py`; never edit the
 /// table by hand.
 pub const STYLE_PROPERTIES: &[StyleProperty] = &[
-    StyleProperty { js_name: "marginTop", dashed_name: "margin-top" },
-    StyleProperty { js_name: "marginRight", dashed_name: "margin-right" },
-    StyleProperty { js_name: "marginBottom", dashed_name: "margin-bottom" },
-    StyleProperty { js_name: "marginLeft", dashed_name: "margin-left" },
-    StyleProperty { js_name: "paddingTop", dashed_name: "padding-top" },
-    StyleProperty { js_name: "paddingRight", dashed_name: "padding-right" },
-    StyleProperty { js_name: "paddingBottom", dashed_name: "padding-bottom" },
-    StyleProperty { js_name: "paddingLeft", dashed_name: "padding-left" },
-    StyleProperty { js_name: "fontSize", dashed_name: "font-size" },
-    StyleProperty { js_name: "fontWeight", dashed_name: "font-weight" },
-    StyleProperty { js_name: "fontStyle", dashed_name: "font-style" },
-    StyleProperty { js_name: "fontFamily", dashed_name: "font-family" },
-    StyleProperty { js_name: "lineHeight", dashed_name: "line-height" },
-    StyleProperty { js_name: "letterSpacing", dashed_name: "letter-spacing" },
-    StyleProperty { js_name: "textAlign", dashed_name: "text-align" },
-    StyleProperty { js_name: "textDecoration", dashed_name: "text-decoration" },
-    StyleProperty { js_name: "textTransform", dashed_name: "text-transform" },
-    StyleProperty { js_name: "verticalAlign", dashed_name: "vertical-align" },
-    StyleProperty { js_name: "position", dashed_name: "position" },
-    StyleProperty { js_name: "top", dashed_name: "top" },
-    StyleProperty { js_name: "right", dashed_name: "right" },
-    StyleProperty { js_name: "bottom", dashed_name: "bottom" },
-    StyleProperty { js_name: "left", dashed_name: "left" },
-    StyleProperty { js_name: "visibility", dashed_name: "visibility" },
-    StyleProperty { js_name: "zIndex", dashed_name: "z-index" },
-    StyleProperty { js_name: "overflow", dashed_name: "overflow" },
-    StyleProperty { js_name: "overflowX", dashed_name: "overflow-x" },
-    StyleProperty { js_name: "overflowY", dashed_name: "overflow-y" },
-    StyleProperty { js_name: "float", dashed_name: "float" },
-    StyleProperty { js_name: "clear", dashed_name: "clear" },
-    StyleProperty { js_name: "cursor", dashed_name: "cursor" },
-    StyleProperty { js_name: "pointerEvents", dashed_name: "pointer-events" },
-    StyleProperty { js_name: "userSelect", dashed_name: "user-select" },
-    StyleProperty { js_name: "whiteSpace", dashed_name: "white-space" },
-    StyleProperty { js_name: "wordBreak", dashed_name: "word-break" },
-    StyleProperty { js_name: "boxSizing", dashed_name: "box-sizing" },
-    StyleProperty { js_name: "maxWidth", dashed_name: "max-width" },
-    StyleProperty { js_name: "maxHeight", dashed_name: "max-height" },
-    StyleProperty { js_name: "minWidth", dashed_name: "min-width" },
-    StyleProperty { js_name: "minHeight", dashed_name: "min-height" },
-    StyleProperty { js_name: "background", dashed_name: "background" },
-    StyleProperty { js_name: "backgroundImage", dashed_name: "background-image" },
-    StyleProperty { js_name: "border", dashed_name: "border" },
-    StyleProperty { js_name: "borderRadius", dashed_name: "border-radius" },
-    StyleProperty { js_name: "borderWidth", dashed_name: "border-width" },
-    StyleProperty { js_name: "borderColor", dashed_name: "border-color" },
-    StyleProperty { js_name: "boxShadow", dashed_name: "box-shadow" },
-    StyleProperty { js_name: "transform", dashed_name: "transform" },
-    StyleProperty { js_name: "transition", dashed_name: "transition" },
-    StyleProperty { js_name: "animation", dashed_name: "animation" },
-    StyleProperty { js_name: "flex", dashed_name: "flex" },
-    StyleProperty { js_name: "flexDirection", dashed_name: "flex-direction" },
-    StyleProperty { js_name: "flexWrap", dashed_name: "flex-wrap" },
-    StyleProperty { js_name: "justifyContent", dashed_name: "justify-content" },
-    StyleProperty { js_name: "alignItems", dashed_name: "align-items" },
-    StyleProperty { js_name: "alignContent", dashed_name: "align-content" },
-    StyleProperty { js_name: "alignSelf", dashed_name: "align-self" },
-    StyleProperty { js_name: "gap", dashed_name: "gap" },
-    StyleProperty { js_name: "gridTemplateColumns", dashed_name: "grid-template-columns" },
-    StyleProperty { js_name: "gridTemplateRows", dashed_name: "grid-template-rows" },
-    StyleProperty { js_name: "objectFit", dashed_name: "object-fit" },
-    StyleProperty { js_name: "outline", dashed_name: "outline" },
-    StyleProperty { js_name: "cssFloat", dashed_name: "float" },
-    StyleProperty { js_name: "webkitMaskImage", dashed_name: "-webkit-mask-image" },
-    StyleProperty { js_name: "borderTopLeftRadius", dashed_name: "border-top-left-radius" },
+    StyleProperty {
+        js_name: "marginTop",
+        dashed_name: "margin-top",
+    },
+    StyleProperty {
+        js_name: "marginRight",
+        dashed_name: "margin-right",
+    },
+    StyleProperty {
+        js_name: "marginBottom",
+        dashed_name: "margin-bottom",
+    },
+    StyleProperty {
+        js_name: "marginLeft",
+        dashed_name: "margin-left",
+    },
+    StyleProperty {
+        js_name: "paddingTop",
+        dashed_name: "padding-top",
+    },
+    StyleProperty {
+        js_name: "paddingRight",
+        dashed_name: "padding-right",
+    },
+    StyleProperty {
+        js_name: "paddingBottom",
+        dashed_name: "padding-bottom",
+    },
+    StyleProperty {
+        js_name: "paddingLeft",
+        dashed_name: "padding-left",
+    },
+    StyleProperty {
+        js_name: "fontSize",
+        dashed_name: "font-size",
+    },
+    StyleProperty {
+        js_name: "fontWeight",
+        dashed_name: "font-weight",
+    },
+    StyleProperty {
+        js_name: "fontStyle",
+        dashed_name: "font-style",
+    },
+    StyleProperty {
+        js_name: "fontFamily",
+        dashed_name: "font-family",
+    },
+    StyleProperty {
+        js_name: "lineHeight",
+        dashed_name: "line-height",
+    },
+    StyleProperty {
+        js_name: "letterSpacing",
+        dashed_name: "letter-spacing",
+    },
+    StyleProperty {
+        js_name: "textAlign",
+        dashed_name: "text-align",
+    },
+    StyleProperty {
+        js_name: "textDecoration",
+        dashed_name: "text-decoration",
+    },
+    StyleProperty {
+        js_name: "textTransform",
+        dashed_name: "text-transform",
+    },
+    StyleProperty {
+        js_name: "verticalAlign",
+        dashed_name: "vertical-align",
+    },
+    StyleProperty {
+        js_name: "position",
+        dashed_name: "position",
+    },
+    StyleProperty {
+        js_name: "top",
+        dashed_name: "top",
+    },
+    StyleProperty {
+        js_name: "right",
+        dashed_name: "right",
+    },
+    StyleProperty {
+        js_name: "bottom",
+        dashed_name: "bottom",
+    },
+    StyleProperty {
+        js_name: "left",
+        dashed_name: "left",
+    },
+    StyleProperty {
+        js_name: "visibility",
+        dashed_name: "visibility",
+    },
+    StyleProperty {
+        js_name: "zIndex",
+        dashed_name: "z-index",
+    },
+    StyleProperty {
+        js_name: "overflow",
+        dashed_name: "overflow",
+    },
+    StyleProperty {
+        js_name: "overflowX",
+        dashed_name: "overflow-x",
+    },
+    StyleProperty {
+        js_name: "overflowY",
+        dashed_name: "overflow-y",
+    },
+    StyleProperty {
+        js_name: "float",
+        dashed_name: "float",
+    },
+    StyleProperty {
+        js_name: "clear",
+        dashed_name: "clear",
+    },
+    StyleProperty {
+        js_name: "cursor",
+        dashed_name: "cursor",
+    },
+    StyleProperty {
+        js_name: "pointerEvents",
+        dashed_name: "pointer-events",
+    },
+    StyleProperty {
+        js_name: "userSelect",
+        dashed_name: "user-select",
+    },
+    StyleProperty {
+        js_name: "whiteSpace",
+        dashed_name: "white-space",
+    },
+    StyleProperty {
+        js_name: "wordBreak",
+        dashed_name: "word-break",
+    },
+    StyleProperty {
+        js_name: "boxSizing",
+        dashed_name: "box-sizing",
+    },
+    StyleProperty {
+        js_name: "maxWidth",
+        dashed_name: "max-width",
+    },
+    StyleProperty {
+        js_name: "maxHeight",
+        dashed_name: "max-height",
+    },
+    StyleProperty {
+        js_name: "minWidth",
+        dashed_name: "min-width",
+    },
+    StyleProperty {
+        js_name: "minHeight",
+        dashed_name: "min-height",
+    },
+    StyleProperty {
+        js_name: "background",
+        dashed_name: "background",
+    },
+    StyleProperty {
+        js_name: "backgroundImage",
+        dashed_name: "background-image",
+    },
+    StyleProperty {
+        js_name: "border",
+        dashed_name: "border",
+    },
+    StyleProperty {
+        js_name: "borderRadius",
+        dashed_name: "border-radius",
+    },
+    StyleProperty {
+        js_name: "borderWidth",
+        dashed_name: "border-width",
+    },
+    StyleProperty {
+        js_name: "borderColor",
+        dashed_name: "border-color",
+    },
+    StyleProperty {
+        js_name: "boxShadow",
+        dashed_name: "box-shadow",
+    },
+    StyleProperty {
+        js_name: "transform",
+        dashed_name: "transform",
+    },
+    StyleProperty {
+        js_name: "transition",
+        dashed_name: "transition",
+    },
+    StyleProperty {
+        js_name: "animation",
+        dashed_name: "animation",
+    },
+    StyleProperty {
+        js_name: "flex",
+        dashed_name: "flex",
+    },
+    StyleProperty {
+        js_name: "flexDirection",
+        dashed_name: "flex-direction",
+    },
+    StyleProperty {
+        js_name: "flexWrap",
+        dashed_name: "flex-wrap",
+    },
+    StyleProperty {
+        js_name: "justifyContent",
+        dashed_name: "justify-content",
+    },
+    StyleProperty {
+        js_name: "alignItems",
+        dashed_name: "align-items",
+    },
+    StyleProperty {
+        js_name: "alignContent",
+        dashed_name: "align-content",
+    },
+    StyleProperty {
+        js_name: "alignSelf",
+        dashed_name: "align-self",
+    },
+    StyleProperty {
+        js_name: "gap",
+        dashed_name: "gap",
+    },
+    StyleProperty {
+        js_name: "gridTemplateColumns",
+        dashed_name: "grid-template-columns",
+    },
+    StyleProperty {
+        js_name: "gridTemplateRows",
+        dashed_name: "grid-template-rows",
+    },
+    StyleProperty {
+        js_name: "objectFit",
+        dashed_name: "object-fit",
+    },
+    StyleProperty {
+        js_name: "outline",
+        dashed_name: "outline",
+    },
+    StyleProperty {
+        js_name: "cssFloat",
+        dashed_name: "float",
+    },
+    StyleProperty {
+        js_name: "webkitMaskImage",
+        dashed_name: "-webkit-mask-image",
+    },
+    StyleProperty {
+        js_name: "borderTopLeftRadius",
+        dashed_name: "border-top-left-radius",
+    },
 ];
 
 /// Number of leading [`STYLE_PROPERTIES`] entries with native accessor ids.

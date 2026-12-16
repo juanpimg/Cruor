@@ -156,8 +156,13 @@ def render() -> str:
         "pub const STYLE_PROPERTIES: &[StyleProperty] = &[",
     ]
     for js_name, dashed_name in NATIVE_PROPERTIES + ALIAS_PROPERTIES:
-        lines.append(
-            f'    StyleProperty {{ js_name: "{js_name}", dashed_name: "{dashed_name}" }},'
+        lines.extend(
+            [
+                "    StyleProperty {",
+                f'        js_name: "{js_name}",',
+                f'        dashed_name: "{dashed_name}",',
+                "    },",
+            ]
         )
     lines.extend(
         [
