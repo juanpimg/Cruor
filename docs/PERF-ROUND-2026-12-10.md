@@ -2708,6 +2708,24 @@ píxeles oscuros de texto, el 98,7% (iana) y 98,6% (tokio) de ellos difieren
 >16/255: prácticamente todo el texto se rasteriza distinto (cobertura y
 posiciones de glifo), la brecha dominante.
 
+Corrección posterior (diagnóstico por bandas y probes mínimos, Ronda 92):
+la banda del h1 de iana mide 265px de tinta en Chrome y 266px en Megi
+(Liberation Serif Bold en ambos, verificado con un probe UA mínimo) — la
+cifra de 300px era una medición errónea de otra banda. La diferencia real
+en iana es vertical: el h1 está 69px más abajo en Megi porque con
+`--no-scripting` Megi renderiza el banner del `<noscript>` de la página y
+Chrome headless no lo renderiza ni con `--disable-javascript` (captura
+idéntica, 0,00%); con scripting activado en Megi (scripts externos
+bloqueados por `--no-network`) el diff baja a 13,04%. La causa dominante
+del 98% de píxeles oscuros distintos en tokio era el desplazamiento dy
+de −16px por las líneas de imagen rota (Ronda 92: dy residual −4px) y en
+example la cara DejaVu vs Noto de `system-ui` (bundled sin Noto;
+`--system-fonts` lo clava: anchos de tinta 377/413px exactos); en iana
+domina el desplazamiento por el banner y el layout de la tabla con
+miles de iconos. El residual tras alinear (MAD ~7, IoU 0,945 en tokio) es
+el rasterizado sin hinting y el resampling subpixel por columnas enteras,
+con suelo comparable al de Firefox-vs-Chrome (19,1% de píxeles oscuros).
+
 ### Experimentos estructurales descartados (medidos y revertidos)
 
 - **Memoización de candidatos CSS por fingerprint del sujeto**: se medía la
