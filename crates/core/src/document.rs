@@ -10,8 +10,6 @@ mod shadow;
 
 pub(crate) mod name_pool;
 
-pub(crate) use name_pool::NameHasherBuilder;
-
 impl Document {
     /// Creates a new `Document` with its root `NodeKind::Document` node at arena slot 0.
     pub fn new() -> Self {
