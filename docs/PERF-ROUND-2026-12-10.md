@@ -2956,6 +2956,11 @@ cambio masivo de goldens que exigiría activarlo. Tests de `megi-fonts`
 (35, dos nuevos: snapping de un stem fraccional y no-op con stem alineado)
 y `megi-render` (197) en verde; clippy limpio; `check_arch` OK.
 
+Extensión probada y descartada: incluir también los extremos horizontales
+de curvas Quad/Cubic como aristas de stem. Medidos los diffs vs Chrome en
+tokio/iana/example, son idénticos al dígito a la R106 (12,386/13,729/
+0,859%): no cambia ningún píxel, así que se revirtió.
+
 ### Fidelidad frente a otros navegadores (medido, sin cambio de código)
 
 Capturas a 1024×768 de Megi, Chrome 159 y Firefox 153 ESR sobre iana/tokio/
