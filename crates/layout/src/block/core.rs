@@ -7,6 +7,21 @@ use crate::inline::{DefaultTextMeasurer, TextMeasurer};
 use megi_core::geometry::{Dimensions, Rect};
 use megi_css::{Clear, Display, Float, Length, Position};
 
+/// Word widths for one plain table cell, measured during the column
+/// intrinsic pass and reused by the final layout of that same cell (see
+/// `table::legacy::columns::plain_cell_intrinsic`). `text_len` is a cheap
+/// sanity witness for the cursor alignment between the two passes.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct PlainHint {
+    pub(crate) text_len: usize,
+    /// Width with leading/trailing spaces removed (the plain fast path's
+    /// `width`), bit-identical to re-measuring every word.
+    pub(crate) width: f32,
+    /// Width including edge spaces (the plain fast path's
+    /// `untrimmed_width`).
+    pub(crate) untrimmed_width: f32,
+}
+
 /// Positioning context inherited down the box tree (CSS 2.2 §9.6, §10.1).
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct PositioningContext<'a> {
@@ -26,6 +41,9 @@ pub(crate) struct PositioningContext<'a> {
     /// only replaced/inline-block content then drop the strut (Chromium's
     /// measured quirks line-height behaviour; see `inline/format_line.rs`).
     pub(crate) quirks: bool,
+    /// Plain-cell word widths measured in the table intrinsic pass, consumed
+    /// only by the cell's own direct IFC (reset for descendants).
+    pub(crate) plain_hint: Option<PlainHint>,
     /// Per-layout-pass intrinsic sizing memo shared by every probe in the pass.
     pub(crate) memo: &'a IntrinsicMemo,
 }
@@ -40,6 +58,7 @@ impl<'a> PositioningContext<'a> {
             viewport: content,
             wrap_long_words: false,
             quirks: false,
+            plain_hint: None,
             memo,
         }
     }
@@ -118,6 +137,7 @@ pub(crate) fn layout_block_with_viewport(
         viewport,
         wrap_long_words: false,
         quirks,
+        plain_hint: None,
         memo: &memo,
     };
     let self_pos = self_positioning_context(layout_box, root_pos);

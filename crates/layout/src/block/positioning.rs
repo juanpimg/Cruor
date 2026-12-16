@@ -28,6 +28,8 @@ pub(crate) fn self_positioning_context<'a>(
         viewport: inherited.viewport,
         wrap_long_words: inherited.wrap_long_words,
         quirks: inherited.quirks,
+        // A plain-cell hint belongs to the cell's own direct IFC only.
+        plain_hint: None,
         memo: inherited.memo,
     }
 }

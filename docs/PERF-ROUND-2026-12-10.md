@@ -2735,6 +2735,34 @@ la magnitud exacta queda dentro del ruido del host). Corpus **0/100**
 píxeles distintos, IANA/tokio idénticos. Tests `megi-layout --lib` OK
 (incluye test de frontera 24/25 bytes); clippy limpio.
 
+### Ronda 96: layout — hints de ancho de palabras de la fase intrínseca para celdas planas
+
+En tablas legacy, la fase de anchos de columna ya medía palabra a palabra
+cada celda de texto plano, y la fase de filas repetía exactamente las
+mismas sondas (vía la caché de advances ya caliente). Ahora
+`plain_cell_intrinsic` (mismas puertas que el path aditivo genérico y que
+`try_plain_text_child`: celda simple de un nodo de texto estático no
+flotante, ASCII sin `-`, sin colapso de espacios pendiente, dirección
+LTR/bidi normal, measurer aditivo) calcula el `(min, max)` genérico de
+forma bit-idéntica — mismos edges desde `dimensions` ya resueltos y misma
+agrupación de sumas — y devuelve además un `PlainHint`
+`(text_len, width, untrimmed_width)` con el acumulado recortado en el
+orden exacto de `try_plain`. Los hints viajan en paralelo a las celdas
+por orden de recorrido y `try_plain` los consume saltándose las sondas
+(el testigo `text_len` + las puertas existentes protegen cualquier
+desalineación); cualquier duda → `None` y el path genérico intacto.
+
+Medición pareada en IANA (30 pares, dos muestras): fase `layout` mediana
+pareada **−0,36/−0,31 ms** (medias −0,69/+0,16; la pasada de corpus marca
+−4,37 ms en una sola muestra por página). El análisis estático esperaba
+4–7 ms, pero la fase A ya calienta la caché de advances, así que las
+sondas de la fase B eran hits baratos: la ganancia real es ~0,3–1 ms,
+consistente en mediana. Corpus **0/100** píxeles distintos (los anchos
+reutilizados son bit-idénticos en las 100 páginas), IANA/tokio idénticos.
+Se conserva como trabajo estrictamente menor con salida idéntica
+verificada. Tests `megi-layout` completo y `megi-render --lib` 197/197
+OK; `check_arch.py` OK (captions extraídas a `legacy/captions.rs`).
+
 ### Fidelidad frente a otros navegadores (medido, sin cambio de código)
 
 Capturas a 1024×768 de Megi, Chrome 159 y Firefox 153 ESR sobre iana/tokio/

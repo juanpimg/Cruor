@@ -2,20 +2,27 @@
 
 use super::*;
 
-/// `(minimum, maximum)` widths of one collapsed text run for an additive
-/// measurer: each word measured once (the minimum is the widest word, or the
-/// total for `nowrap`), spaces measured once and reused. Collapsed runs hold
-/// only single-space separators, so a byte scan for `b' '` tokenizes exactly.
-pub(super) fn additive_text_widths(
+/// `(minimum, maximum, trimmed)` widths of one collapsed text run for an
+/// additive measurer: each word measured once (the minimum is the widest
+/// word, or the total for `nowrap`), spaces measured once and reused.
+/// Collapsed runs hold only single-space separators, so a byte scan for
+/// `b' '` tokenizes exactly. `trimmed` is the width with leading/trailing
+/// spaces removed, accumulated in the same addition order the plain-text
+/// fast path (`try_plain_text_child`) uses, so table layout can reuse it
+/// bit-identically instead of re-measuring every word (see
+/// `table::legacy::columns::plain_cell_intrinsic`).
+pub(crate) fn additive_text_widths(
     measurer: &dyn TextMeasurer,
     collapsed: &str,
     style: &ComputedStyle,
-) -> (f32, f32) {
+) -> (f32, f32, f32) {
     let letter_spacing = crate::inline::spacing_px(style.letter_spacing, style.font_size);
     let word_spacing = crate::inline::spacing_px(style.word_spacing, style.font_size);
     let mut total = 0.0f32;
+    let mut trimmed = 0.0f32;
     let mut widest_word = 0.0f32;
     let mut space_width: Option<f32> = None;
+    let mut pending_space: Option<f32> = None;
     let mut has_word = false;
     let bytes = collapsed.as_bytes();
     let mut index = 0usize;
@@ -31,6 +38,7 @@ pub(super) fn additive_text_widths(
                 )
             });
             total += width;
+            pending_space = Some(width);
             index += 1;
             continue;
         }
@@ -46,18 +54,26 @@ pub(super) fn additive_text_widths(
             word_spacing,
         );
         total += width;
+        if has_word {
+            if let Some(space) = pending_space.take() {
+                trimmed += space;
+            }
+        } else {
+            pending_space = None;
+        }
+        trimmed += width;
         widest_word = widest_word.max(width);
         has_word = true;
     }
     if !has_word {
-        return (0.0, total);
+        return (0.0, total, trimmed);
     }
     let min_content = if matches!(style.white_space, WhiteSpace::Nowrap) {
         total
     } else {
         widest_word
     };
-    (min_content, total)
+    (min_content, total, trimmed)
 }
 
 /// CSS Text 1 §4.1.1: a collapsible whitespace-only run at the start or end of
@@ -91,7 +107,7 @@ pub(super) fn contributing_child_range(layout_box: &LayoutBox) -> (usize, usize)
 
 /// Whether the CSS whitespace-collapse loop would change `text`: every
 /// whitespace character must already be a single non-repeated ASCII space.
-pub(super) fn needs_whitespace_collapse(text: &str) -> bool {
+pub(crate) fn needs_whitespace_collapse(text: &str) -> bool {
     let mut previous_space = false;
     for ch in text.chars() {
         if ch.is_whitespace() {

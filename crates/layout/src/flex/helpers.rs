@@ -460,6 +460,7 @@ pub(super) fn out_of_flow_data<'a>(
         viewport: padding_box,
         wrap_long_words: false,
         quirks: false,
+        plain_hint: None,
         memo,
     };
     (static_positions, pos)

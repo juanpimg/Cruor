@@ -33,6 +33,7 @@ fn try_plain_text_child(
     layout_box: &mut LayoutBox,
     measurer: &dyn TextMeasurer,
     wrap_long_words: bool,
+    plain_hint: Option<crate::block::PlainHint>,
 ) -> Option<ChildrenLayout> {
     if layout_box.children.len() != 1 {
         return None;
@@ -73,11 +74,24 @@ fn try_plain_text_child(
     let child_style = child_style.clone();
     let letter_spacing = spacing_px(child_style.letter_spacing, child_style.font_size);
     let word_spacing = spacing_px(child_style.word_spacing, child_style.font_size);
+    // Table plain-cell hint: word widths already measured (bit-identically)
+    // in the column intrinsic pass; the byte scan still computes
+    // `identity`/`has_word` exactly as before.
+    let hint = plain_hint.filter(|hint| hint.text_len == text.len());
 
     let bytes = text.as_bytes();
     let mut width = 0.0_f32;
     let mut untrimmed_width = 0.0_f32;
     let mut space_width: Option<f32> = None;
+    let mut probe_space = || -> f32 {
+        if hint.is_some() {
+            0.0
+        } else {
+            *space_width.get_or_insert_with(|| {
+                shaped_width_with_spacing(measurer, " ", &child_style, letter_spacing, word_spacing)
+            })
+        }
+    };
     let mut pending_space = false;
     let mut has_word = false;
     // The collapsed line text equals the source text exactly when whitespace is
@@ -100,9 +114,7 @@ fn try_plain_text_child(
             continue;
         }
         if pending_space {
-            let space = *space_width.get_or_insert_with(|| {
-                shaped_width_with_spacing(measurer, " ", &child_style, letter_spacing, word_spacing)
-            });
+            let space = probe_space();
             untrimmed_width += space;
             if has_word {
                 width += space;
@@ -114,23 +126,28 @@ fn try_plain_text_child(
             index += 1;
         }
         let segment = &text[start..index];
-        let segment_width = shaped_width_with_spacing(
-            measurer,
-            segment,
-            &child_style,
-            letter_spacing,
-            word_spacing,
-        );
+        let segment_width = if hint.is_some() {
+            0.0
+        } else {
+            shaped_width_with_spacing(
+                measurer,
+                segment,
+                &child_style,
+                letter_spacing,
+                word_spacing,
+            )
+        };
         untrimmed_width += segment_width;
         width += segment_width;
         has_word = true;
     }
     if pending_space {
         identity = false;
-        let space = *space_width.get_or_insert_with(|| {
-            shaped_width_with_spacing(measurer, " ", &child_style, letter_spacing, word_spacing)
-        });
-        untrimmed_width += space;
+        untrimmed_width += probe_space();
+    }
+    if let Some(hint) = hint {
+        width = hint.width;
+        untrimmed_width = hint.untrimmed_width;
     }
     if !untrimmed_width.is_finite() {
         return None;
@@ -236,7 +253,9 @@ pub(crate) fn layout_inline_formatting_context_with_measurer_and_pos(
     // builds fresh line boxes, so addresses and structure seen by earlier
     // intrinsic probes no longer describe the tree: drop the pass memo.
     pos.memo.clear();
-    if let Some(result) = try_plain_text_child(layout_box, measurer, pos.wrap_long_words) {
+    if let Some(result) =
+        try_plain_text_child(layout_box, measurer, pos.wrap_long_words, pos.plain_hint)
+    {
         return result;
     }
     let mut result = ChildrenLayout::default();

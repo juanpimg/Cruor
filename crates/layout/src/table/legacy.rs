@@ -19,6 +19,8 @@ use megi_css::{BorderCollapse, CaptionSide, Length, Position, VerticalAlign};
 use super::DEFAULT_BORDER_SPACING;
 
 mod cache;
+mod captions;
+use captions::layout_captions;
 mod columns;
 use cache::CellCache;
 use columns::*;
@@ -48,6 +50,10 @@ struct RowLayoutCtx<'a> {
     pos: PositioningContext<'a>,
     row_top: f32,
     cells: &'a mut CellCache,
+    /// Plain-cell hints from the column intrinsic pass, parallel to the
+    /// cells in traversal order; `plain_hint_cursor` advances once per cell.
+    plain_hints: &'a [Option<crate::block::PlainHint>],
+    plain_hint_cursor: usize,
 }
 
 /// Lays out a `display: table` box (its content position/width were resolved by the
@@ -105,7 +111,7 @@ pub(super) fn layout_table(
     }
 
     // ---- 2. Column widths: min/max content per column (§17.5.2) ----------------
-    let (column_count, columns, percents) =
+    let (column_count, columns, percents, plain_hints) =
         compute_column_widths(table, available_width, measurer, pos.memo);
     let mut cell_cache = CellCache::new();
     // `border-spacing` applies between columns *and* at the table edges (separate model).
@@ -218,6 +224,8 @@ pub(super) fn layout_table(
         pos,
         row_top: y + spacing_v,
         cells: &mut cell_cache,
+        plain_hints: &plain_hints,
+        plain_hint_cursor: 0,
     };
     for child in &mut table.children {
         if is_row(child) {
@@ -264,48 +272,6 @@ pub(super) fn layout_table(
     layout_absolutely_positioned_table_children(table, pos, measurer);
 }
 
-/// Lays out the captions of a table box starting at `y`, returning the height used.
-fn layout_captions(
-    table: &mut LayoutBox,
-    x: f32,
-    y: f32,
-    width: f32,
-    measurer: &dyn TextMeasurer,
-    pos: PositioningContext<'_>,
-) -> f32 {
-    let mut total = 0.0;
-    let mut current_y = y;
-    for child in &mut table.children {
-        if !matches!(child.box_type, BoxType::TableCaption(_)) {
-            continue;
-        }
-        resolve_vertical_edges(child, width);
-        resolve_horizontal_edges(child, width);
-        // #1708: shrink-to-fit caption centered over the table (CSS 2.1 §17.4).
-        crate::block::calculate_shrink_to_fit_width(child, width, width, measurer, pos.memo);
-        let edges_h = child.dimensions.padding.left
-            + child.dimensions.padding.right
-            + child.dimensions.border.left
-            + child.dimensions.border.right;
-        let caption_outer = child.dimensions.content.width + edges_h;
-        child.dimensions.content.x = x
-            + (width - caption_outer).max(0.0) / 2.0
-            + child.dimensions.border.left
-            + child.dimensions.padding.left;
-        child.dimensions.content.y =
-            current_y + child.dimensions.border.top + child.dimensions.padding.top;
-        layout_box_contents(child, None, false, measurer, pos);
-        let height = child.dimensions.padding.top
-            + child.dimensions.padding.bottom
-            + child.dimensions.border.top
-            + child.dimensions.border.bottom
-            + child.dimensions.content.height;
-        current_y += height;
-        total += height;
-    }
-    total
-}
-
 /// Lays out one row (cells, row height, cell vertical alignment) and returns the next
 /// row top (including the vertical border spacing).
 fn layout_row(ctx: &mut RowLayoutCtx<'_>, row: &mut LayoutBox) -> f32 {
@@ -344,7 +310,13 @@ fn layout_row(ctx: &mut RowLayoutCtx<'_>, row: &mut LayoutBox) -> f32 {
         cell.dimensions.content.y =
             ctx.row_top + cell.dimensions.border.top + cell.dimensions.padding.top;
         let measurer = ctx.measurer;
-        let pos = ctx.pos;
+        let mut pos = ctx.pos;
+        pos.plain_hint = ctx
+            .plain_hints
+            .get(ctx.plain_hint_cursor)
+            .copied()
+            .flatten();
+        ctx.plain_hint_cursor += 1;
         ctx.cells.layout_cell(cell, measurer, pos);
         row_height = row_height.max(
             cell.dimensions.padding.top

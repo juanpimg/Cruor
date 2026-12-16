@@ -11,7 +11,8 @@ use megi_css::{
 };
 
 mod additive;
-use additive::{additive_text_widths, contributing_child_range, needs_whitespace_collapse};
+use additive::contributing_child_range;
+pub(crate) use additive::{additive_text_widths, needs_whitespace_collapse};
 
 /// Approximate intrinsic content widths: `(preferred minimum, preferred maximum)`.
 ///
@@ -163,7 +164,9 @@ fn collect_intrinsic_widths(
                 && style.text_transform == TextTransform::None
                 && measurer.measure_is_additive()
             {
-                additive_text_widths(measurer, collapsed, style)
+                let (min_content, max_content, _) =
+                    additive_text_widths(measurer, collapsed, style);
+                (min_content, max_content)
             } else {
                 let max_content = crate::inline::measure_text_width(measurer, collapsed, style);
                 let min_content =

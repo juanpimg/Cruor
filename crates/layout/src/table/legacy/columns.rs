@@ -1,6 +1,7 @@
 use super::*;
 use crate::block::{
-    IntrinsicMemo, intrinsic_content_widths, intrinsic_content_widths_uncached, is_inline_level,
+    IntrinsicMemo, PlainHint, additive_text_widths, intrinsic_content_widths,
+    intrinsic_content_widths_uncached, is_inline_level, needs_whitespace_collapse,
 };
 
 /// Resolves the used `border-spacing` of a table box.
@@ -21,6 +22,7 @@ pub(super) fn border_spacing(style: &megi_css::ComputedStyle) -> (f32, f32) {
 pub(super) fn collect_row_cell_metrics(
     row: &mut LayoutBox,
     cells: &mut Vec<CellMetrics>,
+    hints: &mut Vec<Option<PlainHint>>,
     column_count: &mut usize,
     available_width: f32,
     measurer: &dyn TextMeasurer,
@@ -33,7 +35,9 @@ pub(super) fn collect_row_cell_metrics(
         }
         let colspan = usize::from(cell.colspan.max(1))
             .min(MAX_TABLE_COLUMNS.saturating_sub(next_column).max(1));
-        let (min_width, max_width) = cell_intrinsic_widths(cell, available_width, measurer, memo);
+        let (min_width, max_width, hint) =
+            cell_intrinsic_widths(cell, available_width, measurer, memo);
+        hints.push(hint);
         // CSS 2.1 §17.5.2.2: a percentage `width` on a cell that spans one column
         // reserves that share of the table; spanning cells keep content sizing.
         let percent = if colspan == 1 {
@@ -58,13 +62,23 @@ pub(super) fn collect_row_cell_metrics(
     }
 }
 
+/// `(column_count, per-column (min, max) widths, per-column percent shares,
+/// per-cell plain hints in traversal order)` from [`compute_column_widths`].
+pub(super) type ColumnWidths = (
+    usize,
+    Vec<(f32, f32)>,
+    Vec<Option<f32>>,
+    Vec<Option<PlainHint>>,
+);
+
 pub(super) fn compute_column_widths(
     table: &mut LayoutBox,
     available_width: f32,
     measurer: &dyn TextMeasurer,
     memo: &IntrinsicMemo,
-) -> (usize, Vec<(f32, f32)>, Vec<Option<f32>>) {
+) -> ColumnWidths {
     let mut cells: Vec<CellMetrics> = Vec::with_capacity(8);
+    let mut hints: Vec<Option<PlainHint>> = Vec::with_capacity(8);
     let mut column_count = 0usize;
     // Direct iteration over rows/row-groups: the old `rows_of_mut` helper allocated a
     // boxed `dyn Iterator` per table child.
@@ -73,6 +87,7 @@ pub(super) fn compute_column_widths(
             collect_row_cell_metrics(
                 child,
                 &mut cells,
+                &mut hints,
                 &mut column_count,
                 available_width,
                 measurer,
@@ -84,6 +99,7 @@ pub(super) fn compute_column_widths(
                     collect_row_cell_metrics(
                         row,
                         &mut cells,
+                        &mut hints,
                         &mut column_count,
                         available_width,
                         measurer,
@@ -145,22 +161,113 @@ pub(super) fn compute_column_widths(
             }
         }
     }
-    (columns.len(), columns, percents)
+    (columns.len(), columns, percents, hints)
 }
 
-/// Min/max content widths of a cell, including its own horizontal decoration.
+/// Min/max content widths of a cell, including its own horizontal decoration,
+/// plus the plain-text hint for cells shaped exactly like the final-layout
+/// plain fast path (`try_plain_text_child`): word widths measured here are
+/// handed to that cell's layout instead of being re-measured word by word.
 pub(super) fn cell_intrinsic_widths(
     cell: &mut LayoutBox,
     available_width: f32,
     measurer: &dyn TextMeasurer,
     memo: &IntrinsicMemo,
-) -> (f32, f32) {
+) -> (f32, f32, Option<PlainHint>) {
     resolve_horizontal_edges(cell, available_width);
+    if let Some((minimum, maximum, hint)) = plain_cell_intrinsic(cell, measurer) {
+        // See the advanced path: an empty cell's intrinsic width is zero (#695).
+        let clamped = crate::table::clamp_cell_max_width(cell, available_width, minimum, maximum);
+        return (clamped.0, clamped.1, Some(hint));
+    }
     let (minimum, maximum) = if cell.children.iter().all(is_inline_level) {
         intrinsic_content_widths_uncached(cell, available_width, measurer)
     } else {
         intrinsic_content_widths(cell, available_width, measurer, memo)
     };
     // See the advanced path: an empty cell's intrinsic width is zero (#695).
-    crate::table::clamp_cell_max_width(cell, available_width, minimum.max(0.0), maximum.max(0.0))
+    let clamped = crate::table::clamp_cell_max_width(
+        cell,
+        available_width,
+        minimum.max(0.0),
+        maximum.max(0.0),
+    );
+    (clamped.0, clamped.1, None)
+}
+
+/// Intrinsic widths of a plain single-text cell, bit-identical to the generic
+/// collect for that shape, plus the word-width hint for final layout.
+///
+/// Gates mirror both sides exactly: the generic additive path (Normal/Nowrap,
+/// no transform, additive measurer, text already in collapsed form so the
+/// collapsed text is the raw text) and `try_plain_text_child` (single static
+/// non-float text child, ASCII without `-`, LTR/normal-bidi container).
+/// Any doubt returns `None` and the generic walk runs unchanged.
+fn plain_cell_intrinsic(
+    cell: &LayoutBox,
+    measurer: &dyn TextMeasurer,
+) -> Option<(f32, f32, PlainHint)> {
+    if !matches!(
+        cell.box_type,
+        BoxType::TableCell(_) | BoxType::AnonymousTableCell
+    ) || cell.children.len() != 1
+    {
+        return None;
+    }
+    let child = &cell.children[0];
+    if child.is_float {
+        return None;
+    }
+    let BoxType::TextNode(text) = &child.box_type else {
+        return None;
+    };
+    let child_style = child.style.as_ref()?;
+    let cell_style = cell.style.as_ref()?;
+    if child_style.position != megi_css::Position::Static
+        || !matches!(
+            child_style.white_space,
+            megi_css::WhiteSpace::Normal | megi_css::WhiteSpace::Nowrap
+        )
+        || child_style.text_transform != megi_css::TextTransform::None
+        || cell_style.direction != megi_css::Direction::Ltr
+        || cell_style.unicode_bidi != megi_css::UnicodeBidi::Normal
+    {
+        return None;
+    }
+    if !text.is_ascii() || text.as_bytes().contains(&b'-') || needs_whitespace_collapse(text) {
+        return None;
+    }
+    if !measurer.measure_is_additive() || !text.bytes().any(|byte| byte != b' ') {
+        return None;
+    }
+    let (min_content, max_content, trimmed) = additive_text_widths(measurer, text, child_style);
+    if !trimmed.is_finite() || !max_content.is_finite() {
+        return None;
+    }
+    // The generic collect's edges for this cell, grouped exactly as
+    // `measure_subtree` groups them (margins, then border+padding), from the
+    // dimensions `resolve_horizontal_edges` just resolved off the same style.
+    let dimensions = &cell.dimensions;
+    let margins = dimensions.margin.left + dimensions.margin.right;
+    let decoration = dimensions.border.left
+        + dimensions.border.right
+        + dimensions.padding.left
+        + dimensions.padding.right;
+    let edges = margins + decoration;
+    // Mirror the generic accumulation for a single inline child exactly:
+    // inner bounds start at zero and max/sum the child's, then the outer
+    // bounds max against zero after edges are added.
+    let inner_min = 0.0f32.max(min_content);
+    let inner_max = 0.0f32 + max_content;
+    let minimum = 0.0f32.max(inner_min + edges);
+    let maximum = 0.0f32.max(inner_max + edges);
+    Some((
+        minimum,
+        maximum,
+        PlainHint {
+            text_len: text.len(),
+            width: trimmed,
+            untrimmed_width: max_content,
+        },
+    ))
 }
