@@ -1,7 +1,9 @@
 //! WebXR surface (`navigator.xr`, sessions, reference spaces, frames)
-//! for the native VM, backed by the host `XrDeviceAdapter` (WebXR
-//! Device API sections 3-8). Without an adapter every mode is
-//! unsupported: `isSessionSupported` resolves false and
+//! for the native VM (WebXR Device API sections 3-8). Discovery follows the
+//! Servo Book pattern (<https://book.servo.org/design-documentation/webxr.html>):
+//! one [`XrDiscovery`] object per backend, iterated by `requestSession`.
+//! Production registers only the host `XrDeviceAdapter`; without an adapter
+//! every mode is unsupported: `isSessionSupported` resolves false and
 //! `requestSession` rejects with `NotSupportedError`.
 
 use std::sync::{Arc, Mutex, PoisonError};
@@ -53,6 +55,87 @@ fn adapter(state: &Arc<Mutex<NativeHostState>>) -> Option<Arc<dyn crate::host::X
         .unwrap_or_else(PoisonError::into_inner)
         .xr_adapter
         .clone()
+}
+
+/// One WebXR discovery object (Servo Book: WebXR discovery objects).
+///
+/// Servo registers one discovery object per backend (headless, glwindow,
+/// OpenXR) in the compositor. Megi keeps the same shape: each backend
+/// advertises the session modes it can serve and samples frames for them.
+pub(super) trait XrDiscovery: Send + Sync {
+    /// Stable backend name, mirrored on sessions as `__xrBackend`.
+    fn backend(&self) -> &'static str;
+    fn supports_mode(&self, mode: XrSessionMode) -> bool;
+    fn next_frame(&self, mode: XrSessionMode, frame_index: u64) -> Option<XrFrameData>;
+}
+
+/// Host backend: the injected [`crate::host::XrDeviceAdapter`].
+struct HostXrDiscovery {
+    adapter: Arc<dyn crate::host::XrDeviceAdapter>,
+}
+
+impl XrDiscovery for HostXrDiscovery {
+    fn backend(&self) -> &'static str {
+        "host"
+    }
+    fn supports_mode(&self, mode: XrSessionMode) -> bool {
+        self.adapter.supports_mode(mode)
+    }
+    fn next_frame(&self, mode: XrSessionMode, frame_index: u64) -> Option<XrFrameData> {
+        self.adapter.next_frame(mode, frame_index)
+    }
+}
+
+/// Deterministic headless backend for tests: fixed 60 Hz clock, identity
+/// poses and no hardware or adapter.
+#[cfg(test)]
+struct HeadlessXrDiscovery;
+
+#[cfg(test)]
+impl XrDiscovery for HeadlessXrDiscovery {
+    fn backend(&self) -> &'static str {
+        "headless"
+    }
+    fn supports_mode(&self, _mode: XrSessionMode) -> bool {
+        true
+    }
+    fn next_frame(&self, _mode: XrSessionMode, frame_index: u64) -> Option<XrFrameData> {
+        Some(XrFrameData {
+            time_ms: 16.0 * (frame_index as f64 + 1.0),
+            viewer_pose: XrPose::default(),
+            views: Vec::new(),
+        })
+    }
+}
+
+/// Discovery objects for the current host configuration.
+///
+/// Production registers only the host backend, so no adapter still means
+/// "every mode unsupported" (`WebXR Device API` §3.4). Headless objects are
+/// built explicitly by tests through `headless_discoveries`.
+fn discoveries(
+    adapter: Option<Arc<dyn crate::host::XrDeviceAdapter>>,
+) -> Vec<Box<dyn XrDiscovery>> {
+    match adapter {
+        Some(adapter) => vec![Box::new(HostXrDiscovery { adapter })],
+        None => Vec::new(),
+    }
+}
+
+#[cfg(test)]
+fn headless_discoveries() -> Vec<Box<dyn XrDiscovery>> {
+    vec![Box::new(HeadlessXrDiscovery)]
+}
+
+/// First discovery object that can serve `mode` (`requestSession` iteration).
+fn select_discovery(
+    discoveries: &[Box<dyn XrDiscovery>],
+    mode: XrSessionMode,
+) -> Option<&dyn XrDiscovery> {
+    discoveries
+        .iter()
+        .find(|discovery| discovery.supports_mode(mode))
+        .map(|discovery| &**discovery)
 }
 
 fn point(vm: &mut Vm, x: f64, y: f64, z: f64, w: f64) -> Value {
@@ -113,10 +196,11 @@ fn make_frame(vm: &mut Vm, frame: &XrFrameData) -> ObjId {
     frame_obj
 }
 
-fn make_session(vm: &mut Vm, mode: XrSessionMode) -> ObjId {
+fn make_session(vm: &mut Vm, mode: XrSessionMode, backend: &'static str) -> ObjId {
     let obj = vm.heap.alloc_object(None);
     set_val(vm, obj, "__megiXrSession", Value::Bool(true));
     set_val(vm, obj, "__xrEnded", Value::Bool(false));
+    set_str(vm, obj, "__xrBackend", backend);
     set_str(vm, obj, "mode", mode.as_js_name());
     for (name, id) in [
         ("end", 1143_u16),
@@ -144,7 +228,8 @@ pub(super) fn handle_xr_api(id: u16, this_val: Value, args: &[Value], vm: &mut V
             let Some(mode) = XrSessionMode::from_js_name(&mode_text) else {
                 return rejected(vm, "TypeError", "invalid XR session mode");
             };
-            let supported = adapter(&state).is_some_and(|a| a.supports_mode(mode));
+            let discovery_list = discoveries(adapter(&state));
+            let supported = select_discovery(&discovery_list, mode).is_some();
             fulfilled(vm, Value::Bool(supported))
         }
         1142 => {
@@ -154,12 +239,13 @@ pub(super) fn handle_xr_api(id: u16, this_val: Value, args: &[Value], vm: &mut V
             let Some(mode) = XrSessionMode::from_js_name(&mode_text) else {
                 return rejected(vm, "TypeError", "invalid XR session mode");
             };
-            match adapter(&state) {
-                Some(a) if a.supports_mode(mode) => {
-                    let session = make_session(vm, mode);
+            let discovery_list = discoveries(adapter(&state));
+            match select_discovery(&discovery_list, mode) {
+                Some(discovery) => {
+                    let session = make_session(vm, mode, discovery.backend());
                     fulfilled(vm, Value::Obj(session))
                 }
-                _ => rejected(vm, "NotSupportedError", "XR session mode is not supported"),
+                None => rejected(vm, "NotSupportedError", "XR session mode is not supported"),
             }
         }
         1143 => {
@@ -218,7 +304,8 @@ pub(super) fn handle_xr_api(id: u16, this_val: Value, args: &[Value], vm: &mut V
 }
 
 /// Delivers queued XR frame callbacks at the microtask checkpoint:
-/// samples the adapter per callback and invokes it with (time, frame).
+/// samples the registered discovery objects per callback and invokes it
+/// with (time, frame).
 pub(super) fn drain_xr_frames(
     vm: &mut Vm,
     doc: &Arc<Mutex<Document>>,
@@ -234,6 +321,7 @@ pub(super) fn drain_xr_frames(
             return 0;
         }
         let count = pending.len();
+        let discovery_list = discoveries(adapter(state));
         for (session, func) in pending {
             let ended = matches!(
                 prop_by_name(session, "__xrEnded", &vm.heap),
@@ -247,16 +335,16 @@ pub(super) fn drain_xr_frames(
             let Some(mode) = XrSessionMode::from_js_name(&mode_text) else {
                 continue;
             };
-            let Some(adapter) = adapter(state) else {
-                continue;
-            };
             let frame_index = {
                 let mut st = state.lock().unwrap_or_else(PoisonError::into_inner);
                 let index = st.xr_frame_counter;
                 st.xr_frame_counter += 1;
                 index
             };
-            let Some(frame_data) = adapter.next_frame(mode, frame_index) else {
+            let Some(frame_data) = discovery_list
+                .iter()
+                .find_map(|discovery| discovery.next_frame(mode, frame_index))
+            else {
                 continue;
             };
             let frame_obj = make_frame(vm, &frame_data);
@@ -274,5 +362,34 @@ pub(super) fn drain_xr_frames(
     {
         let _ = (vm, doc, state);
         0
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // PENDING_VERIFY: cargo test -p megi-js dom_xr
+    #[test]
+    fn headless_discovery_serves_a_deterministic_session_without_an_adapter() {
+        let discovery_list = headless_discoveries();
+        let selected = select_discovery(&discovery_list, XrSessionMode::ImmersiveVr)
+            .expect("headless supports immersive-vr");
+        assert_eq!(selected.backend(), "headless");
+        let frame = selected
+            .next_frame(XrSessionMode::ImmersiveVr, 0)
+            .expect("frame 0");
+        let repeated = selected
+            .next_frame(XrSessionMode::ImmersiveVr, 0)
+            .expect("frame 0 repeated");
+        assert_eq!(frame, repeated);
+        assert_eq!(frame.time_ms, 16.0);
+        assert_eq!(frame.viewer_pose, XrPose::default());
+    }
+
+    // PENDING_VERIFY: cargo test -p megi-js dom_xr
+    #[test]
+    fn without_a_host_adapter_no_discovery_object_is_registered() {
+        assert!(discoveries(None).is_empty());
     }
 }

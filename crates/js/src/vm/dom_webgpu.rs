@@ -9,7 +9,7 @@ use super::dom_host_state::{NativeHostState, prop_by_name};
 use super::dom_interfaces::throw_named;
 use super::heap::Heap;
 use super::value::Value;
-use super::webgpu_store::{RecordedCommand, make_device, set_method, set_num};
+use super::webgpu_store::{RecordedCommand, WgpuCommand, make_device, set_method, set_num};
 
 pub(super) fn handle_of(value: Value, prop: &str, heap: &Heap) -> Option<usize> {
     let Value::Obj(object) = value else {
@@ -81,6 +81,7 @@ pub(super) fn handle_webgpu_api(
                 .map_or(0, |v| v.to_i32(&vm.heap).max(0)) as u32;
             let mapped = prop_by_name(desc, "mappedAtCreation", &vm.heap)
                 .is_some_and(|v| v.to_bool(&vm.heap));
+            // Legacy wrapper: builds `WgpuCommand::CreateBuffer` and runs the device.
             let created = {
                 let mut st = state.lock().unwrap_or_else(PoisonError::into_inner);
                 st.webgpu.create_buffer(size, usage, mapped)
@@ -117,14 +118,13 @@ pub(super) fn handle_webgpu_api(
             };
             let code = prop_by_name(desc, "code", &vm.heap)
                 .map_or_else(String::new, |v| v.format(&vm.heap));
-            match super::webgpu_wgsl::parse_wgsl(&code) {
-                Ok(program) => {
-                    let shader_id = {
-                        let mut st = state.lock().unwrap_or_else(PoisonError::into_inner);
-                        let id = st.webgpu.shaders.len();
-                        st.webgpu.shaders.push(program);
-                        id
-                    };
+            let shader = {
+                let mut st = state.lock().unwrap_or_else(PoisonError::into_inner);
+                st.webgpu
+                    .call(|reply| WgpuCommand::CreateShader { code, reply })
+            };
+            match shader {
+                Ok(shader_id) => {
                     let obj = vm.heap.alloc_object(None);
                     set_num(&mut vm.heap, obj, "__gpu_shader", shader_id);
                     Value::Obj(obj)
@@ -155,9 +155,15 @@ pub(super) fn handle_webgpu_api(
                 .map_or_else(String::new, |v| v.format(&vm.heap));
             let pid = {
                 let mut st = state.lock().unwrap_or_else(PoisonError::into_inner);
-                let id = st.webgpu.pipelines.len();
-                st.webgpu.pipelines.push((shader_id, entry_point));
-                id
+                st.webgpu.call(|reply| WgpuCommand::CreatePipeline {
+                    shader_id,
+                    entry_point,
+                    reply,
+                })
+            };
+            let Ok(pid) = pid else {
+                throw_named(vm, "TypeError", "WebGPU device rejected the pipeline");
+                return Value::Undefined;
             };
             let obj = vm.heap.alloc_object(None);
             set_num(&mut vm.heap, obj, "__gpu_pipe", pid);
@@ -201,9 +207,12 @@ pub(super) fn handle_webgpu_api(
             }
             let bg_id = {
                 let mut st = state.lock().unwrap_or_else(PoisonError::into_inner);
-                let id = st.webgpu.bind_groups.len();
-                st.webgpu.bind_groups.push(bindings);
-                id
+                st.webgpu
+                    .call(|reply| WgpuCommand::CreateBindGroup { bindings, reply })
+            };
+            let Ok(bg_id) = bg_id else {
+                throw_named(vm, "TypeError", "WebGPU device rejected the bind group");
+                return Value::Undefined;
             };
             let obj = vm.heap.alloc_object(None);
             set_num(&mut vm.heap, obj, "__gpu_bg", bg_id);
@@ -212,9 +221,11 @@ pub(super) fn handle_webgpu_api(
         700 => {
             let enc_id = {
                 let mut st = state.lock().unwrap_or_else(PoisonError::into_inner);
-                let id = st.webgpu.encoders.len();
-                st.webgpu.encoders.push(Vec::new());
-                id
+                st.webgpu.call(|reply| WgpuCommand::CreateEncoder { reply })
+            };
+            let Ok(enc_id) = enc_id else {
+                throw_named(vm, "TypeError", "WebGPU device rejected the encoder");
+                return Value::Undefined;
             };
             let enc = vm.heap.alloc_object(None);
             set_num(&mut vm.heap, enc, "__gpu_enc", enc_id);
@@ -325,15 +336,16 @@ pub(super) fn handle_webgpu_api(
                 }
             }
             let mut st = state.lock().unwrap_or_else(PoisonError::into_inner);
-            if let Some(commands) = st.webgpu.encoders.get_mut(enc_id) {
-                commands.push(RecordedCommand::Dispatch {
+            st.webgpu.send(WgpuCommand::Record(
+                enc_id,
+                RecordedCommand::Dispatch {
                     pipeline_id: pipe_id as usize,
                     bind_groups,
                     x,
                     y,
                     z,
-                });
-            }
+                },
+            ));
             Value::Undefined
         }
         707 => Value::Undefined,
@@ -353,15 +365,16 @@ pub(super) fn handle_webgpu_api(
                 return Value::Undefined;
             };
             let mut st = state.lock().unwrap_or_else(PoisonError::into_inner);
-            if let Some(commands) = st.webgpu.encoders.get_mut(enc_id) {
-                commands.push(RecordedCommand::CopyBuffer {
+            st.webgpu.send(WgpuCommand::Record(
+                enc_id,
+                RecordedCommand::CopyBuffer {
                     src_id,
                     src_offset: arg_u32(1, &vm.heap) as usize,
                     dst_id,
                     dst_offset: arg_u32(3, &vm.heap) as usize,
                     size: arg_u32(4, &vm.heap) as usize,
-                });
-            }
+                },
+            ));
             Value::Undefined
         }
         703 => {
@@ -371,14 +384,14 @@ pub(super) fn handle_webgpu_api(
             };
             let cb_id = {
                 let mut st = state.lock().unwrap_or_else(PoisonError::into_inner);
-                let commands = st
-                    .webgpu
-                    .encoders
-                    .get_mut(enc_id)
-                    .map_or_else(Vec::new, std::mem::take);
-                let id = st.webgpu.command_buffers.len();
-                st.webgpu.command_buffers.push(commands);
-                id
+                st.webgpu.call(|reply| WgpuCommand::FinishEncoder {
+                    encoder_id: enc_id,
+                    reply,
+                })
+            };
+            let Ok(cb_id) = cb_id else {
+                throw_named(vm, "TypeError", "WebGPU device rejected the command buffer");
+                return Value::Undefined;
             };
             let obj = vm.heap.alloc_object(None);
             set_num(&mut vm.heap, obj, "__gpu_cb", cb_id);
@@ -396,6 +409,7 @@ pub(super) fn handle_webgpu_api(
                         .filter_map(|v| handle_of(*v, "__gpu_cb", &vm.heap))
                         .collect()
                 });
+            // Legacy wrapper: builds `WgpuCommand::Submit` and runs the device.
             let result = {
                 let mut st = state.lock().unwrap_or_else(PoisonError::into_inner);
                 st.webgpu.submit(&ids)
@@ -406,5 +420,63 @@ pub(super) fn handle_webgpu_api(
             }
         }
         _ => Value::Undefined,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::webgpu_store::{BufferDesc, WebGpuStore, WgpuDevice};
+    use super::*;
+
+    // PENDING_VERIFY: cargo test -p megi-js dom_webgpu
+    #[test]
+    fn facade_command_mutates_device_state_only_when_the_device_drains() {
+        let mut store = WebGpuStore::default();
+        let (reply, answer) = std::sync::mpsc::channel();
+        store
+            .enqueue(WgpuCommand::CreateBuffer {
+                desc: BufferDesc {
+                    size: 16,
+                    usage: 128,
+                    mapped_at_creation: false,
+                },
+                reply,
+            })
+            .expect("enqueue");
+        // The facade built a message; the device arena is untouched.
+        assert!(store.buffers.is_empty());
+        WgpuDevice::drain(&mut store);
+        let id = answer.try_recv().expect("reply").expect("buffer");
+        assert_eq!(store.buffers[id].bytes.len(), 16);
+    }
+
+    // PENDING_VERIFY: cargo test -p megi-js dom_webgpu
+    #[test]
+    fn legacy_wrappers_record_and_submit_through_the_device() {
+        let mut store = WebGpuStore::default();
+        let src = store.create_buffer(4, 128, false).expect("src");
+        let dst = store.create_buffer(4, 128, false).expect("dst");
+        store.write_buffer(src, 0, &[1, 2, 3, 4]).expect("write");
+        let encoder = store
+            .call(|reply| WgpuCommand::CreateEncoder { reply })
+            .expect("encoder");
+        store.send(WgpuCommand::Record(
+            encoder,
+            RecordedCommand::CopyBuffer {
+                src_id: src,
+                src_offset: 0,
+                dst_id: dst,
+                dst_offset: 0,
+                size: 4,
+            },
+        ));
+        let command_buffer = store
+            .call(|reply| WgpuCommand::FinishEncoder {
+                encoder_id: encoder,
+                reply,
+            })
+            .expect("finish");
+        store.submit(&[command_buffer]).expect("submit");
+        assert_eq!(store.buffers[dst].bytes, vec![1, 2, 3, 4]);
     }
 }
