@@ -2934,6 +2934,14 @@ con suelo comparable al de Firefox-vs-Chrome (19,1% de píxeles oscuros).
 
 ### Experimentos estructurales descartados (medidos y revertidos)
 
+- **Rasterización fraccional vertical (Y)**: se extendió la R103 al eje Y
+  (buckets de cuarto de pixel también en vertical, con filas extra al
+  cruzar el borde). Resultado mixto medido contra Chrome: tokio/iana
+  prácticamente neutros (12,48%→12,41% y 13,93%→13,90%) pero example
+  empeora (0,88%→0,90% global; píxeles oscuros >16 del 63,2% al 70,2%):
+  con hinting slight, Chrome snapea la Y a la rejilla entera, así que la
+  Y fraccional se aleja de Chrome en texto pequeño. Revertido a la R103
+  (X fraccional + Y entera) tras la medición.
 - **Helper intrínseco especializado para celdas inline-chain (fase A)**:
   desglose medido del walk genérico (~15ms): texto ~5ms, edges ~1,4ms,
   replaced ~1,2ms, resto en el overhead del brazo InlineNode
