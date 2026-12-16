@@ -2863,6 +2863,30 @@ píxeles distintos, IANA/tokio idénticos. Es una ganancia pequeña pero
 repetida en ambas muestras, a costa de una asignación para los tags sin
 atributos. Tests `megi-html` completos OK.
 
+### Ronda 103: raster — rasterización fraccional real de glifos (fin del resampling lineal)
+
+Las variantes subpixel (buckets de cuarto de pixel) se derivaban
+resampleando linealmente las columnas de la máscara entera, lo que
+difumina los stems de 1px sobre dos píxeles. Ahora cada bucket se
+rasteriza con el outline desplazado en fracción real
+(`Font::rasterize_glyph_frac`, vía `Glyph::with_scale_and_position` de
+ab_glyph), alineado a la rejilla del bucket 0 (una columna extra cuando
+el desplazamiento cruza el borde de píxel; `left`/`top` intactos), con el
+resampling clásico como fallback si la cara no rasteriza. El bucket 0 no
+cambia (misma ruta de código con fracción 0).
+
+Medido contra las capturas de Chrome 159: example **1,05% → 0,88%**
+(píxeles oscuros >16: 80,4% → 63,2%), tokio 13,28% → **12,48%** (oscuros
+>16: 60,2%), iana 14,68% → **13,93%**. Coste: la fase `raster` de IANA
+sube ~+2,9ms medianos (hasta 4 rasterizaciones por glifo/tamaño frente a
+1 + resamples; la caché de máscaras de proceso las amortiza entre
+frames). Corpus: las 100 páginas cambian píxeles por diseño (todo el
+texto con orígenes fraccionarios). Tests `megi-fonts`, `megi-raster
+--lib`, `megi-render --lib` (197/197) y paridad visual HN OK sin tocar
+goldens. Sigue sin hinting: el techo restante es el snap de stems de
+Skia, inalcanzable sin un rasterizador con hinting (ab_glyph no lo
+provee).
+
 ### Fidelidad frente a otros navegadores (medido, sin cambio de código)
 
 Capturas a 1024×768 de Megi, Chrome 159 y Firefox 153 ESR sobre iana/tokio/

@@ -438,6 +438,30 @@ impl Font {
     /// Glyphs without an outline (e.g. spaces) return an empty mask with the
     /// correct `advance`.
     pub fn rasterize_glyph(&self, size_px: f32, glyph_id: u32) -> Result<GlyphMask, FontError> {
+        self.rasterize_glyph_frac(size_px, glyph_id, 0.0)
+    }
+
+    /// Rasterizes `glyph_id` shifted horizontally by `frac_x` pixels
+    /// (subpixel positioning, `0.0 <= frac_x < 1.0`): the outline itself is
+    /// rasterized at the fractional offset instead of resampling the
+    /// integer mask afterwards, which smears stems across two pixels.
+    ///
+    /// The returned mask shares the integer mask's pixel grid
+    /// (`left`/`top` are the unshifted bounds, width grows by one column
+    /// when the shift crosses a pixel boundary), so callers can place it
+    /// at the same quantized origin as the unshifted mask. Out-of-range
+    /// fractions fall back to the integer rasterization.
+    pub fn rasterize_glyph_frac(
+        &self,
+        size_px: f32,
+        glyph_id: u32,
+        frac_x: f32,
+    ) -> Result<GlyphMask, FontError> {
+        let frac_x = if frac_x.is_finite() && frac_x > 0.0 && frac_x < 1.0 {
+            frac_x
+        } else {
+            0.0
+        };
         if !size_px.is_finite() || size_px <= 0.0 || size_px > MAX_RASTERIZE_SIZE_PX {
             return Err(FontError::InvalidSize { size_px });
         }
@@ -461,7 +485,7 @@ impl Font {
         let scaled = font.as_scaled(scale);
         let ab_id = AbGlyphId(glyph_id);
         let advance = scaled.h_advance(ab_id);
-        let ab_glyph = ab_id.with_scale(scale);
+        let ab_glyph = ab_id.with_scale_and_position(scale, ab_glyph::point(frac_x, 0.0));
         let Some(outlined) = font.outline_glyph(ab_glyph) else {
             return Ok(GlyphMask {
                 width: 0,
@@ -479,6 +503,15 @@ impl Font {
                 height: 0,
             });
         }
+        // Integer-grid bounds for the same outline: keeps the fractional
+        // mask on the unshifted pixel grid (one extra leading column when
+        // the shift crosses into the next pixel).
+        let int_bounds = if frac_x > 0.0 {
+            font.outline_glyph(ab_id.with_scale(scale))
+                .map(|outlined| outlined.px_bounds())
+        } else {
+            None
+        };
         let width = bounds.width().ceil() as u32;
         let height = bounds.height().ceil() as u32;
         if width == 0 || height == 0 {
@@ -491,24 +524,37 @@ impl Font {
                 data: Vec::new(),
             });
         }
-        let pixels = (width as usize)
-            .checked_mul(height as usize)
-            .ok_or(FontError::GlyphTooLarge { width, height })?;
+        let prepend = matches!(int_bounds, Some(ib) if (bounds.min.x - ib.min.x) == 1.0);
+        let final_width = width + u32::from(prepend);
+        let pixels = (final_width as usize).checked_mul(height as usize).ok_or(
+            FontError::GlyphTooLarge {
+                width: final_width,
+                height,
+            },
+        )?;
         if pixels > MAX_GLYPH_MASK_PIXELS {
-            return Err(FontError::GlyphTooLarge { width, height });
+            return Err(FontError::GlyphTooLarge {
+                width: final_width,
+                height,
+            });
         }
         let mut data = vec![0u8; pixels];
+        let col_offset = if prepend { 1usize } else { 0usize };
         outlined.draw(|x, y, coverage| {
-            let index = y as usize * width as usize + x as usize;
+            let index = y as usize * final_width as usize + x as usize + col_offset;
             if let Some(slot) = data.get_mut(index) {
                 *slot = (coverage.clamp(0.0, 1.0) * 255.0).round() as u8;
             }
         });
+        let (left, top) = match int_bounds {
+            Some(ib) => (ib.min.x, ib.min.y),
+            None => (bounds.min.x, bounds.min.y),
+        };
         Ok(GlyphMask {
-            width,
+            width: final_width,
             height,
-            left: bounds.min.x,
-            top: bounds.min.y,
+            left,
+            top,
             advance,
             data,
         })

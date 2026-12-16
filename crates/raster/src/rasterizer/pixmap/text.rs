@@ -250,7 +250,8 @@ impl Pixmap {
                     // fraction; bucket 0 is the unshifted integer fast path. Only
                     // the vertical origin is rounded: rows are not subpixel-sampled.
                     let (origin_x, bucket) = subpixel_origin(origin_x);
-                    let entry = cache.subpixel_mask(face_index, glyph_id, size_bits, bucket, &base);
+                    let entry = cache
+                        .subpixel_mask(face_index, glyph_id, size_bits, font_size, bucket, &base);
                     // floor(x + 0.5), not round(): round-half-away-from-zero
                     // is not invariant under the integer y-translation of
                     // parallel raster bands — a glyph origin at an exact .5

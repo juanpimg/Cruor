@@ -229,8 +229,8 @@ impl TextCache {
     /// by an earlier pass (e.g. the previous animation frame) is reused; the
     /// byte budget bounds memory and evicts least-recently-used masks instead
     /// of clearing the whole map (issue #656). This returns the unshifted
-    /// (bucket 0) mask; [`Self::subpixel_mask`] derives horizontally shifted
-    /// variants for fractional origins.
+    /// (bucket 0) mask; [`Self::subpixel_mask`] rasterizes the fractionally
+    /// shifted variants for fractional origins.
     pub(crate) fn mask(
         &mut self,
         face_index: u32,
@@ -260,19 +260,22 @@ impl TextCache {
         Some(entry)
     }
 
-    /// Returns the mask shifted right by `bucket` quarter pixels, deriving and
-    /// caching it from the unshifted `base` mask on first use.
+    /// Returns the mask for the glyph origin's horizontal subpixel bucket,
+    /// rasterizing the outline at the true fractional offset on first use.
     ///
     /// `bucket` is the nearest horizontal subpixel bucket of the glyph origin
-    /// ([`subpixel_origin`]); bucket 0 returns `base` unchanged. The shifted
-    /// mask is a linear resampling of the coverage columns, not a new outline
-    /// rasterization, so a `(face, glyph, size)` triple costs at most one
-    /// rasterization no matter how many buckets it visits.
+    /// ([`subpixel_origin`]); bucket 0 returns `base` unchanged. Bucketed
+    /// masks are rasterized at the fractional offset (see
+    /// `Font::rasterize_glyph_frac`) rather than derived by linearly
+    /// resampling the integer mask, which smeared stems across two pixels;
+    /// the resampled derivation remains as a fallback if the face cannot
+    /// rasterize the shifted outline.
     pub(crate) fn subpixel_mask(
         &mut self,
         face_index: u32,
         glyph_id: u16,
         size_bits: u32,
+        font_size: f32,
         bucket: u8,
         base: &Arc<GlyphMaskEntry>,
     ) -> Arc<GlyphMaskEntry> {
@@ -286,7 +289,16 @@ impl TextCache {
             self.stats.glyph_mask_hits += 1;
             return entry;
         }
-        let shifted = Arc::new(GlyphMaskEntry::new(shift_mask_x(&base.mask, bucket)));
+        let frac = f32::from(bucket) / f32::from(SUBPIXEL_X_BUCKETS);
+        let shifted = self
+            .faces
+            .get(face_index as usize)
+            .and_then(|font| {
+                font.rasterize_glyph_frac(font_size, u32::from(glyph_id), frac)
+                    .ok()
+            })
+            .map(|mask| Arc::new(GlyphMaskEntry::new(mask)))
+            .unwrap_or_else(|| Arc::new(GlyphMaskEntry::new(shift_mask_x(&base.mask, bucket))));
         if let Some(key) = key {
             lock_mask_cache(self.masks).insert(key, Arc::clone(&shifted));
         }
