@@ -2710,6 +2710,18 @@ posiciones de glifo), la brecha dominante.
 
 ### Experimentos estructurales descartados (medidos y revertidos)
 
+- **Memoización de candidatos CSS por fingerprint del sujeto**: se medía la
+  lista pre-prune de `collect_cached` por fingerprint dual-stream (namespace,
+  tag, atributos en orden con presencia de prefijo) y se podaba por elemento
+  tras el hit. Píxeles idénticos en IANA, pero `styles` empeoró **+3,57/+4,54 ms**
+  medianas pareadas en dos muestras de 30 pares: el fingerprint hashea todos
+  los valores de atributos (hrefs/srcs largos que el collect nunca lee) y ese
+  pase extra cuesta más que el walk de buckets ahorrado en los hits (el coste
+  «index» trazado estaba inflado por la instrumentación). Una variante
+  «lean» (solo id/class/valores de nombre) quedaría dentro del ruido con
+  riesgo semántico de orden. Revertido.
+
+
 - **Slot table de máscaras de ancestros en CSS**: regresión consistente de
   `styles` en IANA (+4,5/+4,7 ms mediana en dos muestras emparejadas; corpus
   neutro). Revertido.
