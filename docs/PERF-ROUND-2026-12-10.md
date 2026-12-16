@@ -2785,6 +2785,30 @@ Siguiente palanca en la misma tabla, ya medida: el bucket skip/col0
 replicando `tokenize`+`format_line` en el subconjunto (riesgo alto: el
 intento genérico R62 rompió 386px por el pivote de espacios finales).
 
+### Ronda 98: layout — el merge de fragmentos ya no compara el ComputedStyle entero
+
+`push_text_fragment` comprobaba `last_style == style` (igualdad profunda
+de todo el `ComputedStyle`) cuando los `Arc` diferían. Los estilos de
+fragmentos vienen del caché de estilos del tree builder, así que estilos
+computados iguales ya comparten allocation (`shares_allocation_with`):
+el fallback profundo casi nunca fusionaba y costaba el walk completo por
+comprobación. Se elimina; el merge queda solo por identidad de `Arc`.
+
+Medición pareada en IANA (30 pares, dos muestras): fase `layout` mediana
+pareada **−1,06/−0,52 ms** (medias −2,09/+0,25). Corpus **0/100** píxeles
+distintos, IANA/tokio idénticos (los fragmentos que ya no se fusionan se
+pintan en las mismas posiciones). Tests `megi-layout` completo OK.
+
+Contexto medido para la siguiente palanca (sin cambio de código): el
+bucket skip/col0 de la fase B (1619 celdas, 47,7 ms) se reparte por
+etapas del IFC general en ~0,8µs de entrada, ~4µs de collect (tokenize),
+~2,7µs de break y ~11µs de format por llamada (extents ~0,65µs/línea,
+assembly ~2,7µs/línea en 4000 llamadas). Un builder directo para ese
+subconjunto ahorraría como mucho ~15µs/celda (~24 ms) pero debe replicar
+`finalize_line` (recorte de espacios finales) y el pivote `BoxStart`
+exactos — el intento genérico R62 rompió 386px por ahí; solo merece la
+pena con puertas muy estrechas y los gates de píxeles actuales.
+
 ### Fidelidad frente a otros navegadores (medido, sin cambio de código)
 
 Capturas a 1024×768 de Megi, Chrome 159 y Firefox 153 ESR sobre iana/tokio/

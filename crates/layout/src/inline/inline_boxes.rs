@@ -336,9 +336,14 @@ pub(crate) fn push_text_fragment(
 
     if let Some(last) = target_list.last_mut()
         && let BoxType::TextNode(ref mut last_text) = last.box_type
-        && last.style.as_deref().is_some_and(|last_style| {
-            last_style.shares_allocation_with(style) || last_style == style
-        })
+        // Merge only on shared style allocation: fragment styles come from the
+        // tree-builder style cache, so equal computed styles already share one
+        // Arc; the previous deep `==` fallback over the whole ComputedStyle
+        // almost never merged and cost a full struct walk per check.
+        && last
+            .style
+            .as_deref()
+            .is_some_and(|last_style| last_style.shares_allocation_with(style))
         && (last.baseline - a_prime).abs() <= 0.01
         && (last.dimensions.content.y - y).abs() <= 0.01
     {
