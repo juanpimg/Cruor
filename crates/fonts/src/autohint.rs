@@ -19,6 +19,23 @@ const MIN_STEM_PX: f32 = 0.4;
 /// Stems thinner than this are left alone (hairlines would disappear).
 const MIN_SNAPPED_PX: f32 = 0.75;
 
+/// Inserts `(old, new)` into a sorted monotone map if it preserves both orders.
+fn insert_monotone(map: &mut Vec<(f32, f32)>, (old, new): (f32, f32)) {
+    let position = map.partition_point(|&(o, _)| o < old);
+    if position > 0 {
+        let (prev_old, prev_new) = map[position - 1];
+        if old <= prev_old + 0.05 || new <= prev_new + 0.05 {
+            return;
+        }
+    }
+    if let Some(&(next_old, next_new)) = map.get(position)
+        && (old >= next_old - 0.05 || new >= next_new - 0.05)
+    {
+        return;
+    }
+    map.insert(position, (old, new));
+}
+
 /// One nearly-horizontal edge of the outline in pixel space.
 struct Edge {
     y: f32,
@@ -36,6 +53,7 @@ pub(crate) fn snap_y(
     scale: ab_glyph::PxScaleFactor,
     position: Point,
     px_bounds: Rect,
+    blue_heights: (Option<f32>, Option<f32>),
 ) -> bool {
     let v_factor = -scale.vertical;
     if !v_factor.is_finite() || v_factor == 0.0 {
@@ -114,16 +132,21 @@ pub(crate) fn snap_y(
     if constraints.is_empty() {
         return false;
     }
-    constraints.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
-    // Keep the map monotone: drop constraints that would invert it.
-    let mut monotone: Vec<(f32, f32)> = Vec::with_capacity(constraints.len());
-    for (old, new) in constraints {
-        if let Some(&(prev_old, prev_new)) = monotone.last()
-            && (old <= prev_old + 0.05 || new <= prev_new + 0.05)
-        {
-            continue;
+    // Blue zones first: the font's x-height and cap-height rows align to the
+    // pixel grid consistently across every glyph (FreeType's light autohint
+    // does the same with its blue zones). Stem constraints are then inserted
+    // only where they keep the map monotone.
+    let mut monotone: Vec<(f32, f32)> = Vec::with_capacity(constraints.len() + 2);
+    for height in [blue_heights.0, blue_heights.1].into_iter().flatten() {
+        let old = to_px(height);
+        let new = old.round();
+        if (old - new).abs() > 0.02 {
+            insert_monotone(&mut monotone, (old, new));
         }
-        monotone.push((old, new));
+    }
+    constraints.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
+    for constraint in constraints {
+        insert_monotone(&mut monotone, constraint);
     }
     if monotone.is_empty() {
         return false;
@@ -305,7 +328,7 @@ mod tests {
             min: Point { x: 0.0, y: 10.0 },
             max: Point { x: 10.0, y: 12.0 },
         };
-        assert!(snap_y(&mut outline, scale, position, bounds));
+        assert!(snap_y(&mut outline, scale, position, bounds, (None, None)));
         let ys: Vec<f32> = outline
             .curves
             .iter()
@@ -332,6 +355,6 @@ mod tests {
             min: Point { x: 0.0, y: 10.0 },
             max: Point { x: 10.0, y: 11.0 },
         };
-        assert!(!snap_y(&mut outline, scale, position, bounds));
+        assert!(!snap_y(&mut outline, scale, position, bounds, (None, None)));
     }
 }

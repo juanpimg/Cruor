@@ -2961,6 +2961,30 @@ de curvas Quad/Cubic como aristas de stem. Medidos los diffs vs Chrome en
 tokio/iana/example, son idénticos al dígito a la R106 (12,386/13,729/
 0,859%): no cambia ningún píxel, así que se revirtió.
 
+### Ronda 107: fonts — blue zones (x-height/cap-height) en el Y-autohint opt-in
+
+Sobre la R106: las filas de x-height y cap-height del font (OS/2 vía
+`ttf_parser`, en unidades de fuente) se añaden al mapa de deformación como
+restricciones prioritarias, redondeadas a fila entera, de modo que todas
+las letras alinean esas líneas igual (el mismo papel que las blue zones del
+autohint ligero de FreeType). Los stems se insertan después solo si
+mantienen la monotonía del mapa.
+
+Diffs vs Chrome (1024×768, sin red/scripts; oscuro >16 entre paréntesis):
+
+| Página | R106 (stems) | R107 (+ blue zones) |
+|---|---:|---:|
+| example | 0,8593% (0,6137) | **0,8563% (0,6120)** |
+| iana | 13,7295% (10,1746) | **13,6241% (10,0666)** |
+| tokio | 12,3859% (11,5067) | 12,3922% (11,5233) |
+
+Mejora neta (2 de 3 páginas; tokio +0,006 pp, ~50 píxeles, dentro del
+ruido de cuantización). Se mantiene **opt-in**: con la variable desactivada
+la salida es byte-idéntica a la R106 (md5 verificado), goldens intactos.
+Las métricas OS/2 se parsean por glifo solo cuando la variable está activa
+(si se promoviera habría que cachearlas). `megi-fonts` 35 tests en verde,
+clippy limpio, `check_arch` OK.
+
 ### Fidelidad frente a otros navegadores (medido, sin cambio de código)
 
 Capturas a 1024×768 de Megi, Chrome 159 y Firefox 153 ESR sobre iana/tokio/

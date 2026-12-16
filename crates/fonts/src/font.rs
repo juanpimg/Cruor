@@ -548,7 +548,8 @@ impl Font {
         {
             let scale_factor = scaled.scale_factor();
             let position = ab_glyph::point(frac_x, 0.0);
-            if crate::autohint::snap_y(&mut outline, scale_factor, position, bounds) {
+            let blue_heights = self.blue_heights();
+            if crate::autohint::snap_y(&mut outline, scale_factor, position, bounds, blue_heights) {
                 crate::autohint::rasterize(
                     &outline,
                     scale_factor,
@@ -581,6 +582,20 @@ impl Font {
             advance,
             data,
         })
+    }
+}
+
+impl Font {
+    /// OS/2 x-height and cap-height in font units (blue-zone candidates for
+    /// the experimental Y autohint). `None` when the font lacks them.
+    fn blue_heights(&self) -> (Option<f32>, Option<f32>) {
+        let Ok(face) = TtfFace::parse(&self.data, self.index) else {
+            return (None, None);
+        };
+        (
+            face.x_height().map(f32::from),
+            face.capital_height().map(f32::from),
+        )
     }
 }
 
