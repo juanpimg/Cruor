@@ -23,5 +23,7 @@ mod nodes;
 pub use nodes::*;
 mod snapshot;
 pub use snapshot::*;
+mod update;
+pub use update::*;
 #[cfg(test)]
 mod tests;
