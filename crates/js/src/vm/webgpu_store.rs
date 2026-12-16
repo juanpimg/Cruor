@@ -243,7 +243,7 @@ impl WebGpuStore {
         WgpuDevice::drain(self);
         answer
             .try_recv()
-            .map_err(|_| "WebGPU device did not answer".to_owned())
+            .map_err(|_| "WebGPU device did not answer".to_owned())?
     }
 
     /// Queues a command without a reply, then runs the device.
