@@ -2763,6 +2763,28 @@ Se conserva como trabajo estrictamente menor con salida idéntica
 verificada. Tests `megi-layout` completo y `megi-render --lib` 197/197
 OK; `check_arch.py` OK (captions extraídas a `legacy/captions.rs`).
 
+### Ronda 97: layout — hit de CellCache en una sola caminata con fingerprint u128
+
+Desglose medido de la tabla principal de IANA (instrumentación temporal,
+ya retirada): fase A (intrínsecos) ~26 ms; fase B (filas) ~92 ms de los
+cuales skip de primera vista/col0 47,7 ms (1619 celdas × 29µs, el IFC
+general completo), hits 28,7 ms (3178 × 9µs), plain 12,8 ms. El hit
+pagaba tres caminatas (hash, encode de clave exacta, clone+remap) más la
+traducción. Ahora una sola caminata hace fingerprint u128 de doble
+stream sobre los mismos campos que serializaba `encode_box` (misma
+confianza que las claves de contexto CSS: igualdad = mismas entradas) y
+recolecta los ids en preorder; en hit, clone+remap+translate se fusionan
+en una caminata. Desaparecen `build_signature`/`encode_box` y la clave en
+bytes.
+
+Medición pareada en IANA (30 pares, dos muestras): fase `layout` mediana
+pareada **−2,71/−3,33 ms** y media −3,40/−6,17 ms. Corpus **0/100**
+píxeles distintos, IANA/tokio idénticos. Tests `megi-layout` completo OK.
+Siguiente palanca en la misma tabla, ya medida: el bucket skip/col0
+(47,7 ms) — un fast path estrecho para celdas anidadas de una línea
+replicando `tokenize`+`format_line` en el subconjunto (riesgo alto: el
+intento genérico R62 rompió 386px por el pivote de espacios finales).
+
 ### Fidelidad frente a otros navegadores (medido, sin cambio de código)
 
 Capturas a 1024×768 de Megi, Chrome 159 y Firefox 153 ESR sobre iana/tokio/
