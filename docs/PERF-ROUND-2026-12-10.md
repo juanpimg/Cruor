@@ -2869,6 +2869,15 @@ con suelo comparable al de Firefox-vs-Chrome (19,1% de píxeles oscuros).
   `layout_box_contents` y el propio assembly con `push_text_fragment`,
   que el builder también paga, más el impuesto de puertas en las celdas
   que declinan. Revertido tras la medición, sin tocar el path general.
+  Desglose por etapas medido después (timers temporales retirados):
+  por IFC de celda general ≈ entrada 0,8µs, collect 4,0µs, break
+  2,7µs, format ~11µs por IFC (≈2,7 líneas de media; extents ~0,65µs/
+  línea y assembly ~2,7µs/línea en 4000 llamadas a `format_line`), y el
+  resto hasta los 29µs/celda del bucket skip está en el probe de la
+  CellCache, el despacho de `layout_box_contents` y el cierre. No queda
+  ningún hunk individual >2ms en collect: son ~3 tokenize con
+  `metrics_styled` hit + anchos hit por la caché de advances, un
+  `layout_atomic_inline` de la imagen rota y walks de estimación.
 - **Adler-32 SWAR en el encoder PNG**: micro-benchmark en el mismo binario
   (3,15 MB, 300 iteraciones × 3): la implementación actual por iteradores
   desenrollados tarda 2,78 ms; las variantes con carga `u64` y extracción
