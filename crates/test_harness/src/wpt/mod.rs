@@ -8,8 +8,13 @@
 //! are adopted and how many subtests each one declares.
 
 pub mod manifest;
+pub mod result;
 #[cfg(feature = "js")]
 pub mod runner;
+#[cfg(feature = "js")]
+pub mod session;
+#[cfg(all(test, feature = "js"))]
+mod session_tests;
 pub mod shim;
 #[cfg(feature = "js")]
 pub mod summary;

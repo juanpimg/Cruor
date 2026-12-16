@@ -2,27 +2,9 @@
 
 use megi_js::{Budget, JsRuntime};
 
+pub use super::result::WptResult;
+use super::session::{InProcessSession, SessionPrefs, TestOutcome, TestSession};
 use super::{manifest, shim};
-
-/// One `test()` outcome from a vendored fixture.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct WptResult {
-    /// Fixture path relative to `tests/wpt/`.
-    pub fixture: String,
-    /// Subtest name as declared by the fixture.
-    pub name: String,
-    /// `PASS`, `FAIL`, `TIMEOUT`, `NOTRUN` or `harness_error`.
-    pub status: String,
-    /// Assertion message (empty on PASS).
-    pub message: String,
-}
-
-impl WptResult {
-    /// Unambiguous name used by the harness output and the generated report.
-    pub fn display_name(&self) -> String {
-        format!("{}::{}", self.fixture, self.name)
-    }
-}
 
 #[derive(serde::Deserialize)]
 struct RawResult {
@@ -36,18 +18,35 @@ struct RawResult {
 ///
 /// Each fixture gets a fresh realm over its parsed document. Scripts with an
 /// external `src` are ignored: `testharness.js` is replaced by the local shim.
+/// The per-test lifecycle (pref reset and result classification) goes through
+/// [`TestSession`], mirroring Servo's servodriver executor.
 pub fn run_wpt_dir(root: &std::path::Path, dir: &str) -> Result<Vec<WptResult>, String> {
     let fixtures = manifest::adopted_fixtures(root, dir)?;
     let base = manifest::wpt_root(root);
     let resources = manifest::support_resources(root)?;
-    let mut results = Vec::new();
+    // The session owns the state between tests: it resets prefs before every
+    // fixture and classifies each outcome. A WebDriver BiDi backend replaces
+    // the in-process executor later without changing this loop.
+    let mut session = InProcessSession::new(
+        |fixture: &str, _prefs: &SessionPrefs| -> Result<Vec<WptResult>, String> {
+            let path = base.join(fixture);
+            let html = std::fs::read_to_string(&path)
+                .map_err(|error| format!("cannot read {}: {error}", path.display()))?;
+            run_fixture(root, fixture, &html, &resources)
+        },
+    );
+    let mut collected = Vec::new();
     for fixture in fixtures {
-        let path = base.join(&fixture);
-        let html = std::fs::read_to_string(&path)
-            .map_err(|error| format!("cannot read {}: {error}", path.display()))?;
-        results.extend(run_fixture(root, &fixture, &html, &resources)?);
+        // Servo servodriver pattern: no preference may leak into the next test.
+        session.reset();
+        match session.run_test(&fixture) {
+            TestOutcome::NotRun(message) => return Err(message),
+            TestOutcome::Pass(subtests)
+            | TestOutcome::Fail(subtests)
+            | TestOutcome::HarnessError(subtests) => collected.extend(subtests),
+        }
     }
-    Ok(results)
+    Ok(collected)
 }
 
 fn run_fixture(
