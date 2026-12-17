@@ -12,15 +12,19 @@
 
 use ab_glyph::{Outline, OutlineCurve, Point, Rect};
 
+mod x;
+
+pub(crate) use x::snap_x;
+
 /// Maximum stem height considered for snapping, in pixels.
-const MAX_STEM_PX: f32 = 4.0;
+pub(super) const MAX_STEM_PX: f32 = 4.0;
 /// Minimum stem height considered for snapping, in pixels.
-const MIN_STEM_PX: f32 = 0.4;
+pub(super) const MIN_STEM_PX: f32 = 0.4;
 /// Stems thinner than this are left alone (hairlines would disappear).
-const MIN_SNAPPED_PX: f32 = 0.75;
+pub(super) const MIN_SNAPPED_PX: f32 = 0.75;
 
 /// Inserts `(old, new)` into a sorted monotone map if it preserves both orders.
-fn insert_monotone(map: &mut Vec<(f32, f32)>, (old, new): (f32, f32)) {
+pub(super) fn insert_monotone(map: &mut Vec<(f32, f32)>, (old, new): (f32, f32)) {
     let position = map.partition_point(|&(o, _)| o < old);
     if position > 0 {
         let (prev_old, prev_new) = map[position - 1];

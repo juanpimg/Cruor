@@ -3031,6 +3031,27 @@ byte-idénticos; dos muestras pareadas de IANA contra la R109:
 neutro), `layout`/`paint` dentro del ruido. Los difs contra las capturas
 Chrome no cambian (salida píxel-idéntica).
 
+### Ronda 113: fonts — X-stem snapping en el hinting opt-in
+
+Contrapartida horizontal del snapping Y: en `autohint/x.rs` (submódulo para
+respetar el tope de líneas) se emparejan aristas verticales de segmentos
+rectos y se deforma la coordenada x con el mismo mapa monótono, de modo que
+el ancho de los stems verticales pasa a píxeles enteros. Se aplica junto al
+Y bajo la misma variable `MEGI_AUTOHINT_Y`.
+
+Diffs vs Chrome (1024×768; oscuro >16 entre paréntesis):
+
+| Página | R109 (solo Y) | R113 (Y + X) |
+|---|---:|---:|
+| example | 0,8582% (0,6016) | 0,8807% (0,6997) |
+| iana | 13,4369% (9,9227) | **12,9623% (9,5170)** |
+| tokio | 12,4363% (11,5721) | 12,3816% (11,8197) |
+
+Suma neta 26,22 vs 26,73: mejora clara, concentrada en iana (−0,47 pp);
+example empeora (+0,02 pp) y en tokio mejora el total pero empeora el
+oscuro, documentado. Desactivada la variable, la salida es byte-idéntica
+(md5 verificado), goldens intactos. `megi-fonts` 36 tests en verde.
+
 ### Fidelidad frente a otros navegadores (medido, sin cambio de código)
 
 Capturas a 1024×768 de Megi, Chrome 159 y Firefox 153 ESR sobre iana/tokio/

@@ -53,8 +53,7 @@ mod unit_tests {
         );
         let mut warnings = Vec::new();
         let candidates = discover_scripts(&doc, &mut warnings, MAX_DISCOVERED_SCRIPTS);
-        // Classic scripts + the inline module are candidates; `application/json`,
-        // `nomodule` and unsupported types are skipped.
+        // Classic + inline module are candidates; json/nomodule/unsupported skip.
         assert_eq!(candidates.len(), 4);
         assert_eq!(candidates[0].src.as_deref(), Some("a.js"));
         assert_eq!(candidates[1].inline_text.as_deref(), Some("x()"));

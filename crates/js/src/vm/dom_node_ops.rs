@@ -172,8 +172,7 @@ pub(super) fn call_dom(
                 };
                 wrap_node_in(&doc, nid, node_proto, heap)
             };
-            // Dynamically created media elements need the lazy media
-            // prelude installed before scripts read their properties.
+            // Lazy media prelude before scripts read media properties.
             if tag_is_media {
                 super::dom_media_api::ensure_media_installed(vm, host_state);
             }
@@ -225,9 +224,7 @@ fn call_node(
     let lock = || doc_mutex.lock().unwrap_or_else(PoisonError::into_inner);
     match id {
         471 => {
-            // Current value via the validity module's control_value
-            // (script shadow wins; setter must not mutate the attribute,
-            // which is the default form.reset() restores).
+            // Validity's control_value (script shadow wins; no attribute write).
             let wrapper = match this_val {
                 Value::Obj(w) => Some(w),
                 _ => None,
@@ -262,8 +259,7 @@ fn call_node(
             if doc.try_node(nid).and_then(|n| n.as_element()).is_some() {
                 let _ = megi_html::set_inner_html(&mut doc, nid, &html);
             } else {
-                // WHATWG HTML §4.8.3: ShadowRoot/DocumentFragment innerHTML parses
-                // in an HTML context and replaces the fragment's children.
+                // WHATWG HTML §4.8.3: fragment innerHTML replaces its children.
                 let context = doc.create_element(Namespace::Html, "div", Vec::new());
                 let _ = megi_html::set_inner_html(&mut doc, context, &html);
                 let parsed: Vec<NodeId> = doc.children_ids(context).collect();
@@ -322,7 +318,7 @@ fn call_node(
             Value::Undefined
         }
         321 => {
-            // DOM §3.2 nodeName by node kind.
+            // DOM §3.2 nodeName.
             let doc = lock();
             let name = doc.try_node(nid).map_or_else(
                 || "#text".to_owned(),
@@ -424,8 +420,7 @@ fn call_node(
             };
             if let Some(cid) = node_from(child_val, heap) {
                 let mut doc = lock();
-                // Fragment insertions move the children, not the fragment:
-                // capture the real roots before they are reparented.
+                // Fragment insertions move children: capture roots first.
                 let roots: Vec<NodeId> = if matches!(
                     doc.try_node(cid).map(|n| &n.kind),
                     Some(megi_core::NodeKind::DocumentFragment)
@@ -434,11 +429,10 @@ fn call_node(
                 } else {
                     vec![cid]
                 };
-                // WHATWG DOM §4.2.3: appendChild is "pre-insert node into parent
-                // before null", so a DocumentFragment inserts its children.
+                // WHATWG DOM §4.2.3: appendChild pre-inserts before null, so a
+                // DocumentFragment inserts its children.
                 let _ = doc.insert_node(nid, cid, None);
-                // Upgrading candidates: an element whose tag now has a custom
-                // element prototype adopts it when it is inserted (HTML §4.13.5).
+                // Upgrading candidates adopt their prototype on insert (§4.13.5).
                 let tag = doc
                     .try_node(cid)
                     .and_then(|node| node.as_element())
