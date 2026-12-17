@@ -22,13 +22,12 @@ const VIEWPORT: Rect = Rect {
     height: 600.0,
 };
 
-fn attr(name: &str, value: impl Into<String>) -> Attribute {
-    Attribute {
-        namespace: Namespace::None,
-        prefix: None,
-        local_name: name.into(),
-        value: value.into().encode_utf16().collect(),
-    }
+fn attr(doc: &mut Document, name: &str, value: impl Into<String>) -> Attribute {
+    Attribute::with_units(
+        doc.name_pool_mut(),
+        name,
+        value.into().encode_utf16().collect(),
+    )
 }
 
 fn elem(doc: &mut Document, parent: NodeId, tag: &str, attrs: Vec<Attribute>) -> NodeId {
@@ -47,7 +46,8 @@ fn paragraph_document(
     let root = doc.root();
     let html = elem(&mut doc, root, "html", Vec::new());
     let body = elem(&mut doc, html, "body", Vec::new());
-    let p = elem(&mut doc, body, "p", vec![attr("class", "para")]);
+    let hoisted_attr_1 = attr(&mut doc, "class", "para");
+    let p = elem(&mut doc, body, "p", vec![hoisted_attr_1]);
     build(&mut doc, p);
     let (styles, _pseudos) = megi_css::resolve_document_styles_with_pseudos(
         &doc,
@@ -237,9 +237,12 @@ fn block_float_that_ends_before_the_paragraph_leaves_every_line_full_width() {
     let html = elem(&mut doc, root, "html", Vec::new());
     let body = elem(&mut doc, html, "body", Vec::new());
     let outer = elem(&mut doc, body, "div", Vec::new());
-    let _float = elem(&mut doc, outer, "div", vec![attr("class", "floater")]);
-    let _spacer = elem(&mut doc, outer, "div", vec![attr("class", "spacer")]);
-    let para = elem(&mut doc, outer, "p", vec![attr("class", "para")]);
+    let floater_class = attr(&mut doc, "class", "floater");
+    let _float = elem(&mut doc, outer, "div", vec![floater_class]);
+    let spacer_class = attr(&mut doc, "class", "spacer");
+    let _spacer = elem(&mut doc, outer, "div", vec![spacer_class]);
+    let hoisted_attr_2 = attr(&mut doc, "class", "para");
+    let para = elem(&mut doc, outer, "p", vec![hoisted_attr_2]);
     doc.append_text(para, &long_text());
     let css = "body { margin: 0; } .para { width: 200px; margin: 0; } \
                .floater { float: left; width: 50px; height: 10px; } \
@@ -345,12 +348,12 @@ fn many_paragraphs_document() -> (Document, HashMap<NodeId, ComputedStyle>) {
     let html = elem(&mut doc, root, "html", Vec::new());
     let body = elem(&mut doc, html, "body", Vec::new());
     for index in 0..24 {
-        let p = elem(
+        let side = attr(
             &mut doc,
-            body,
-            "p",
-            vec![attr("class", if index % 2 == 0 { "left" } else { "right" })],
+            "class",
+            if index % 2 == 0 { "left" } else { "right" },
         );
+        let p = elem(&mut doc, body, "p", vec![side]);
         let _img = elem(&mut doc, p, "img", Vec::new());
         doc.append_text(p, &long_text());
         doc.append_text(p, " and some follow-up words to wrap below the image");

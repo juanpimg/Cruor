@@ -160,7 +160,7 @@ pub(crate) fn resolve_single_element(
         scratch.style_keys.insert(node_id, shared.style_key);
     } else {
         let inline_decls: Option<std::sync::Arc<[Declaration]>> =
-            el.get_attribute("style").map(|v| {
+            el.get_attribute(doc, "style").map(|v| {
                 if let Some(cached) = scratch.inline_style_cache.get(&v) {
                     return cached.clone();
                 }

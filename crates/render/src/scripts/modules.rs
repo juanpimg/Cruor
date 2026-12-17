@@ -25,7 +25,7 @@ pub(crate) fn import_map_source(
         };
         if document.name_str(element.local_name) != "script"
             || element
-                .get_attribute("type")
+                .get_attribute(document, "type")
                 .is_none_or(|kind| !kind.eq_ignore_ascii_case("importmap"))
         {
             continue;

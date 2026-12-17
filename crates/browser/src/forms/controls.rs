@@ -13,7 +13,7 @@ pub fn assign_form_ids(document: &mut Document) -> u32 {
             continue;
         };
         let tag = element.local_name;
-        let type_attr = element.get_attribute("type");
+        let type_attr = element.get_attribute(document, "type");
         if FormControlKind::from_element(document.name_str(tag), type_attr.as_deref()).is_none() {
             continue;
         }
@@ -21,7 +21,7 @@ pub fn assign_form_ids(document: &mut Document) -> u32 {
         // `id + 1`, and duplicate ids made controls ambiguous. Keep a usable existing id
         // (unique so far) and renumber the rest from a counter that skips used ids.
         let existing = element
-            .get_attribute(FORM_ID_ATTR)
+            .get_attribute(document, FORM_ID_ATTR)
             .and_then(|value| value.parse::<u32>().ok())
             .filter(|id| !used.contains(id));
         let _id = match existing {
@@ -38,11 +38,9 @@ pub fn assign_form_ids(document: &mut Document) -> u32 {
                         break candidate;
                     }
                 };
-                let element = document
-                    .node_mut(node_id)
-                    .as_element_mut()
-                    .expect("element node");
-                element.set_attribute(Attribute::new(FORM_ID_ATTR, id.to_string()), true);
+                let attribute =
+                    Attribute::new(document.name_pool_mut(), FORM_ID_ATTR, id.to_string());
+                document.set_attribute(node_id, attribute, true);
                 id
             }
         };
@@ -104,13 +102,13 @@ pub fn collect_controls(document: &Document, layout: &LayoutBox) -> Vec<FormCont
             && let Some(element) = document.node(node_id).as_element()
             && let Some(kind) = FormControlKind::from_element(
                 document.name_str(element.local_name),
-                element.get_attribute("type").as_deref(),
+                element.get_attribute(document, "type").as_deref(),
             )
         {
             let rect = layout_box.dimensions.border_box();
             if rect.width > 0.0 && rect.height > 0.0 {
                 let form_id = element
-                    .get_attribute(FORM_ID_ATTR)
+                    .get_attribute(document, FORM_ID_ATTR)
                     .and_then(|value| value.parse::<u32>().ok())
                     .unwrap_or(u32::MAX);
                 let (value, options) = match kind {
@@ -127,7 +125,7 @@ pub fn collect_controls(document: &Document, layout: &LayoutBox) -> Vec<FormCont
                     }
                     _ => (
                         element
-                            .get_attribute("value")
+                            .get_attribute(document, "value")
                             .unwrap_or_default()
                             .to_owned(),
                         Vec::new(),
@@ -135,15 +133,18 @@ pub fn collect_controls(document: &Document, layout: &LayoutBox) -> Vec<FormCont
                 };
                 controls.push(FormControl {
                     form_id,
-                    name: element.get_attribute("name").unwrap_or_default().to_owned(),
+                    name: element
+                        .get_attribute(document, "name")
+                        .unwrap_or_default()
+                        .to_owned(),
                     node_id,
                     kind,
                     rect: CssRect::new(rect.x, rect.y, rect.width, rect.height),
                     value,
-                    checked: element.get_attribute("checked").is_some(),
-                    disabled: element.get_attribute("disabled").is_some(),
+                    checked: element.get_attribute(document, "checked").is_some(),
+                    disabled: element.get_attribute(document, "disabled").is_some(),
                     options,
-                    multiple: element.get_attribute("multiple").is_some(),
+                    multiple: element.get_attribute(document, "multiple").is_some(),
                 });
             }
         }
@@ -169,7 +170,7 @@ pub(crate) fn option_group_label(document: &Document, option_id: NodeId) -> Opti
         if let Some(element) = node.as_element() {
             if document.name_str(element.local_name) == "optgroup" {
                 return element
-                    .get_attribute("label")
+                    .get_attribute(document, "label")
                     .filter(|label| !label.trim().is_empty());
             }
             if document.name_str(element.local_name) == "select" {
@@ -197,12 +198,16 @@ pub(crate) fn select_options(document: &Document, select_id: NodeId) -> Vec<Sele
         {
             let label = text_content(document, node_id);
             let value = element
-                .get_attribute("value")
+                .get_attribute(document, "value")
                 .unwrap_or_else(|| label.clone());
             let group = option_group_label(document, node_id);
             options.push(
-                SelectOption::new(label, value, element.get_attribute("selected").is_some())
-                    .with_group(group),
+                SelectOption::new(
+                    label,
+                    value,
+                    element.get_attribute(document, "selected").is_some(),
+                )
+                .with_group(group),
             );
         }
         let mut child = node.last_child;
@@ -268,7 +273,7 @@ pub fn patch_multi_select(document: &mut Document, form_id: u32, selected: &[usi
         document
             .node(*node_id)
             .as_element()
-            .and_then(|element| element.get_attribute(FORM_ID_ATTR))
+            .and_then(|element| element.get_attribute(document, FORM_ID_ATTR))
             .and_then(|value| value.parse::<u32>().ok())
             == Some(form_id)
     });
@@ -283,21 +288,15 @@ pub fn patch_multi_select(document: &mut Document, form_id: u32, selected: &[usi
             .as_element()
             .expect("option node")
             .clone();
-        let has = element.get_attribute("selected").is_some();
+        let has = element.get_attribute(document, "selected").is_some();
         let wanted = selected.contains(&index);
         if has != wanted {
-            let mut updated = element;
             if wanted {
-                updated.set_attribute(Attribute::new("selected", ""), true);
+                let attribute = Attribute::new(document.name_pool_mut(), "selected", "");
+                document.set_attribute(node_id, attribute, true);
             } else {
-                updated
-                    .attributes
-                    .retain(|attr| attr.local_name != "selected");
+                document.remove_attribute(node_id, "selected");
             }
-            *document
-                .node_mut(node_id)
-                .as_element_mut()
-                .expect("element") = updated;
             changed = true;
         }
     }
@@ -329,7 +328,7 @@ pub fn patch_select(document: &mut Document, form_id: u32, option_index: usize) 
         document
             .node(*node_id)
             .as_element()
-            .and_then(|element| element.get_attribute(FORM_ID_ATTR))
+            .and_then(|element| element.get_attribute(document, FORM_ID_ATTR))
             .and_then(|value| value.parse::<u32>().ok())
             == Some(form_id)
     });
@@ -347,21 +346,15 @@ pub fn patch_select(document: &mut Document, form_id: u32, option_index: usize) 
             .as_element()
             .expect("option node")
             .clone();
-        let has = element.get_attribute("selected").is_some();
+        let has = element.get_attribute(document, "selected").is_some();
         let wanted = index == option_index;
         if has != wanted {
-            let mut updated = element;
             if wanted {
-                updated.set_attribute(Attribute::new("selected", ""), true);
+                let attribute = Attribute::new(document.name_pool_mut(), "selected", "");
+                document.set_attribute(node_id, attribute, true);
             } else {
-                updated
-                    .attributes
-                    .retain(|attr| attr.local_name != "selected");
+                document.remove_attribute(node_id, "selected");
             }
-            *document
-                .node_mut(node_id)
-                .as_element_mut()
-                .expect("element") = updated;
             changed = true;
         }
     }

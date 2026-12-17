@@ -90,7 +90,7 @@ pub(crate) fn is_text_input(doc: &Document, id: NodeId) -> bool {
         return false;
     }
     let ty = el
-        .get_attribute("type")
+        .get_attribute(doc, "type")
         .unwrap_or_else(|| "text".to_owned())
         .trim()
         .to_ascii_lowercase();
@@ -112,7 +112,7 @@ pub(crate) fn is_text_input(doc: &Document, id: NodeId) -> bool {
 pub(crate) fn input_type(doc: &Document, id: NodeId) -> String {
     doc.node(id)
         .as_element()
-        .and_then(|el| el.get_attribute("type"))
+        .and_then(|el| el.get_attribute(doc, "type"))
         .unwrap_or_else(|| "text".to_owned())
         .trim()
         .to_ascii_lowercase()
@@ -128,8 +128,8 @@ pub(crate) fn cursor_for_node(doc: &Document, start: NodeId) -> CursorKind {
             if matches!(
                 doc.name_str(el.local_name),
                 "a" | "button" | "select" | "input" | "label"
-            ) || el.get_attribute("onclick").is_some()
-                || el.get_attribute("role").as_deref() == Some("button")
+            ) || el.get_attribute(doc, "onclick").is_some()
+                || el.get_attribute(doc, "role").as_deref() == Some("button")
             {
                 return CursorKind::Pointer;
             }
@@ -156,7 +156,7 @@ pub(crate) fn resolve_label_control(doc: &Document, label_id: NodeId) -> Option<
     if let Some(for_id) = doc
         .node(label_id)
         .as_element()
-        .and_then(|el| el.get_attribute("for"))
+        .and_then(|el| el.get_attribute(doc, "for"))
         && !for_id.is_empty()
     {
         return doc.get_element_by_id(&for_id);
@@ -183,30 +183,26 @@ pub(crate) fn find_focused(doc: &Document) -> Option<NodeId> {
     all_elements(doc).into_iter().find(|&id| {
         doc.node(id)
             .as_element()
-            .is_some_and(|el| el.get_attribute(FOCUS_ATTR).is_some())
+            .is_some_and(|el| el.get_attribute(doc, FOCUS_ATTR).is_some())
     })
 }
 
 pub(crate) fn set_focus_marker(doc: &mut Document, target: Option<NodeId>) {
     for id in all_elements(doc) {
-        if let Some(el) = doc.node_mut(id).as_element_mut() {
-            el.remove_attribute(FOCUS_ATTR);
-        }
+        doc.remove_attribute(id, FOCUS_ATTR);
     }
-    if let Some(id) = target
-        && let Some(el) = doc.node_mut(id).as_element_mut()
-    {
-        el.set_attribute(Attribute::new(FOCUS_ATTR, "true"), true);
+    if let Some(id) = target {
+        let attr = Attribute::new(doc.name_pool_mut(), FOCUS_ATTR, "true");
+        doc.set_attribute(id, attr, true);
     }
 }
 
 pub(crate) fn toggle_checkbox(doc: &mut Document, id: NodeId) {
-    if let Some(el) = doc.node_mut(id).as_element_mut() {
-        if el.get_attribute("checked").is_some() {
-            el.remove_attribute("checked");
-        } else {
-            el.set_attribute(Attribute::new("checked", ""), true);
-        }
+    if doc.has_attribute(id, "checked") {
+        doc.remove_attribute(id, "checked");
+    } else {
+        let attr = Attribute::new(doc.name_pool_mut(), "checked", "");
+        doc.set_attribute(id, attr, true);
     }
 }
 
@@ -214,7 +210,7 @@ pub(crate) fn select_radio(doc: &mut Document, target: NodeId) {
     let name = doc
         .node(target)
         .as_element()
-        .and_then(|el| el.get_attribute("name"));
+        .and_then(|el| el.get_attribute(doc, "name"));
     if let Some(group) = name
         && !group.is_empty()
     {
@@ -223,19 +219,15 @@ pub(crate) fn select_radio(doc: &mut Document, target: NodeId) {
             let same_group = doc.node(id).as_element().is_some_and(|el| {
                 doc.name_str(el.local_name) == "input"
                     && input_type(doc, id) == "radio"
-                    && el.get_attribute("name").as_deref() == Some(group.as_str())
+                    && el.get_attribute(doc, "name").as_deref() == Some(group.as_str())
             });
-            if same_group
-                && find_ancestor_tag(doc, id, &["form"]) == form
-                && let Some(el) = doc.node_mut(id).as_element_mut()
-            {
-                el.remove_attribute("checked");
+            if same_group && find_ancestor_tag(doc, id, &["form"]) == form {
+                doc.remove_attribute(id, "checked");
             }
         }
     }
-    if let Some(el) = doc.node_mut(target).as_element_mut() {
-        el.set_attribute(Attribute::new("checked", ""), true);
-    }
+    let checked = Attribute::new(doc.name_pool_mut(), "checked", "");
+    doc.set_attribute(target, checked, true);
 }
 
 pub(crate) fn cycle_select(doc: &mut Document, select_id: NodeId) -> bool {
@@ -264,17 +256,16 @@ pub(crate) fn cycle_select(doc: &mut Document, select_id: NodeId) -> bool {
         .position(|&id| {
             doc.node(id)
                 .as_element()
-                .is_some_and(|el| el.get_attribute("selected").is_some())
+                .is_some_and(|el| el.get_attribute(doc, "selected").is_some())
         })
         .unwrap_or(0);
     let next = (current + 1) % options.len();
     for (idx, &opt_id) in options.iter().enumerate() {
-        if let Some(el) = doc.node_mut(opt_id).as_element_mut() {
-            if idx == next {
-                el.set_attribute(Attribute::new("selected", ""), true);
-            } else {
-                el.remove_attribute("selected");
-            }
+        if idx == next {
+            let selected = Attribute::new(doc.name_pool_mut(), "selected", "");
+            doc.set_attribute(opt_id, selected, true);
+        } else {
+            doc.remove_attribute(opt_id, "selected");
         }
     }
     true
@@ -288,13 +279,12 @@ pub(crate) fn append_text(doc: &mut Document, id: NodeId, text: &str) -> bool {
         let mut val = doc
             .node(id)
             .as_element()
-            .and_then(|el| el.get_attribute("value"))
+            .and_then(|el| el.get_attribute(doc, "value"))
             .unwrap_or_default();
         val.push_str(text);
-        if let Some(el) = doc.node_mut(id).as_element_mut() {
-            el.set_attribute(Attribute::new("value", val), true);
-            return true;
-        }
+        let value = Attribute::new(doc.name_pool_mut(), "value", val);
+        doc.set_attribute(id, value, true);
+        return true;
     } else if doc.name_str(tag) == "textarea" {
         let mut current = doc.text_content(id);
         current.push_str(text);
@@ -312,15 +302,14 @@ pub(crate) fn backspace_text(doc: &mut Document, id: NodeId) -> bool {
         let mut val = doc
             .node(id)
             .as_element()
-            .and_then(|el| el.get_attribute("value"))
+            .and_then(|el| el.get_attribute(doc, "value"))
             .unwrap_or_default();
         if val.pop().is_none() {
             return false;
         }
-        if let Some(el) = doc.node_mut(id).as_element_mut() {
-            el.set_attribute(Attribute::new("value", val), true);
-            return true;
-        }
+        let value = Attribute::new(doc.name_pool_mut(), "value", val);
+        doc.set_attribute(id, value, true);
+        return true;
     } else if doc.name_str(tag) == "textarea" {
         let mut current = doc.text_content(id);
         if current.pop().is_none() {
@@ -348,17 +337,14 @@ pub(crate) fn reset_form(doc: &mut Document, form_id: NodeId) {
         }
         if is_text_input(doc, id) {
             let tag = doc.node(id).as_element().map(|el| el.local_name);
-            if tag.is_some_and(|t| doc.name_str(t) == "input")
-                && let Some(el) = doc.node_mut(id).as_element_mut()
-            {
-                el.set_attribute(Attribute::new("value", ""), true);
+            if tag.is_some_and(|t| doc.name_str(t) == "input") {
+                let value = Attribute::new(doc.name_pool_mut(), "value", "");
+                doc.set_attribute(id, value, true);
             } else if tag.is_some_and(|t| doc.name_str(t) == "textarea") {
                 replace_element_text(doc, id, "");
             }
-        } else if matches!(input_type(doc, id).as_str(), "checkbox" | "radio")
-            && let Some(el) = doc.node_mut(id).as_element_mut()
-        {
-            el.remove_attribute("checked");
+        } else if matches!(input_type(doc, id).as_str(), "checkbox" | "radio") {
+            doc.remove_attribute(id, "checked");
         }
     }
 }

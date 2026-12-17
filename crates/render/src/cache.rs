@@ -330,7 +330,7 @@ pub fn layout_fingerprint_with_pseudos(
                 mix_str(&mut hash, document.name_str(el.local_name));
                 mix_u64(&mut hash, el.attributes.len() as u64);
                 for attr in &el.attributes {
-                    mix_str(&mut hash, &attr.local_name);
+                    mix_str(&mut hash, document.name_str(attr.local_name));
                     mix_str(&mut hash, &attr.value_str());
                 }
                 if let Some(style) = styles.get(&id) {

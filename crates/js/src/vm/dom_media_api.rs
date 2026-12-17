@@ -75,7 +75,11 @@ fn element_has_loop(doc: &Arc<Mutex<Document>>, node: NodeId) -> bool {
     guard
         .try_node(node)
         .and_then(|n| n.as_element())
-        .is_some_and(|el| el.attributes.iter().any(|a| a.local_name == "loop"))
+        .is_some_and(|el| {
+            el.attributes
+                .iter()
+                .any(|a| guard.name_str(a.local_name) == "loop")
+        })
 }
 
 pub(super) fn set_prop(heap: &mut Heap, obj: ObjId, name: &str, value: Value) {
@@ -376,11 +380,11 @@ pub(super) fn handle_media_api(
                     if !guard.name_str(el.local_name).eq_ignore_ascii_case("source") {
                         continue;
                     }
-                    let src = el.get_attribute("src").unwrap_or_default();
+                    let src = el.get_attribute(&guard, "src").unwrap_or_default();
                     if src.is_empty() {
                         continue;
                     }
-                    let mime = el.get_attribute("type").unwrap_or_default();
+                    let mime = el.get_attribute(&guard, "type").unwrap_or_default();
                     if mime.is_empty()
                         || !can_play_type_mime_with(&mime, external_codecs(state)).is_empty()
                     {

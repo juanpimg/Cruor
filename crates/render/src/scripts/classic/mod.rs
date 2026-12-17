@@ -75,18 +75,18 @@ pub fn discover_scripts(
         let Some(data) = document.node(element).as_element() else {
             continue;
         };
-        let type_attr = data.get_attribute("type");
+        let type_attr = data.get_attribute(document, "type");
         let is_module = is_module_script(type_attr.as_deref());
         if !is_module && !is_classic_script_type(type_attr.as_deref()) {
             // JSON data blocks, templates and other non-JS types are ignored silently.
             continue;
         }
-        if !is_module && data.has_attribute("nomodule") {
+        if !is_module && data.has_attribute(document, "nomodule") {
             // `nomodule` only affects classic scripts; module scripts ignore it.
             continue;
         }
         let src = data
-            .get_attribute("src")
+            .get_attribute(document, "src")
             .map(|v| v.trim().to_owned())
             .filter(|src| !src.is_empty());
         // Skip third-party consent/CMP scripts that recurse beyond the budget
@@ -111,13 +111,13 @@ pub fn discover_scripts(
             element,
             inline_text,
             src,
-            deferred: data.has_attribute("defer"),
-            is_async: data.has_attribute("async"),
+            deferred: data.has_attribute(document, "defer"),
+            is_async: data.has_attribute(document, "async"),
             is_module,
-            integrity: data.get_attribute("integrity"),
-            nonce: data.get_attribute("nonce"),
-            crossorigin: data.has_attribute("crossorigin"),
-            charset: data.get_attribute("charset"),
+            integrity: data.get_attribute(document, "integrity"),
+            nonce: data.get_attribute(document, "nonce"),
+            crossorigin: data.has_attribute(document, "crossorigin"),
+            charset: data.get_attribute(document, "charset"),
         });
     }
     candidates

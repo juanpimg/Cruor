@@ -153,7 +153,7 @@ pub(crate) fn style_dom_signature(document: &Document) -> u128 {
                 // so mixing the id is equivalent to mixing the name bytes.
                 mix_bytes(&mut h1, &mut h2, &el.local_name.0.to_le_bytes());
                 for attr in &el.attributes {
-                    mix_bytes(&mut h1, &mut h2, attr.local_name.as_bytes());
+                    mix_bytes(&mut h1, &mut h2, &attr.local_name.0.to_le_bytes());
                     mix_units(&mut h1, &mut h2, &attr.value);
                 }
             }
@@ -202,13 +202,14 @@ pub(crate) fn needs_pre_script_finalization(
         if document
             .name_str(el.local_name)
             .eq_ignore_ascii_case("dialog")
-            && el.get_attribute("open").is_some()
-            && el.get_attribute("data-megi-modal").is_some()
+            && el.get_attribute(document, "open").is_some()
+            && el.get_attribute(document, "data-megi-modal").is_some()
         {
             return true;
         }
         if document.name_str(el.local_name).eq_ignore_ascii_case("img")
-            && (el.get_attribute("width").is_some() || el.get_attribute("height").is_some())
+            && (el.get_attribute(document, "width").is_some()
+                || el.get_attribute(document, "height").is_some())
         {
             return true;
         }
@@ -231,7 +232,7 @@ pub(crate) fn has_inline_timeline_hints(document: &Document) -> (bool, bool) {
         let Some(el) = document.node(node_id).as_element() else {
             return true;
         };
-        if let Some(style) = el.get_attribute("style") {
+        if let Some(style) = el.get_attribute(document, "style") {
             let bytes = style.as_bytes();
             if !anim && contains_ascii_icase(bytes, b"animation") {
                 anim = true;

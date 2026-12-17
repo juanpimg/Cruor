@@ -205,11 +205,8 @@ pub(crate) mod tests_part2 {
         // Selectors Level 4 §3.6.1 / WHATWG HTML §15.3.2: `:link` and `:any-link`
         // match hyperlinks (elements with an href), so UA and author link styles apply.
         let mut doc = Document::new();
-        let link = doc.create_element(
-            Namespace::Html,
-            "a",
-            vec![Attribute::new("href", "https://example.test/")],
-        );
+        let href = Attribute::new(doc.name_pool_mut(), "href", "https://example.test/");
+        let link = doc.create_element(Namespace::Html, "a", vec![href]);
         let plain = doc.create_element(Namespace::Html, "a", vec![]);
         doc.append_child(doc.root(), link);
         doc.append_child(doc.root(), plain);
@@ -230,19 +227,12 @@ pub(crate) mod tests_part2 {
         // has in its history. Headless renders model that state with `data-megi-visited`,
         // the same way `data-megi-focused` models `:focus`.
         let mut doc = Document::new();
-        let visited = doc.create_element(
-            Namespace::Html,
-            "a",
-            vec![
-                Attribute::new("href", "https://example.test/visited"),
-                Attribute::new("data-megi-visited", ""),
-            ],
-        );
-        let plain = doc.create_element(
-            Namespace::Html,
-            "a",
-            vec![Attribute::new("href", "https://example.test/new")],
-        );
+        let visited_href =
+            Attribute::new(doc.name_pool_mut(), "href", "https://example.test/visited");
+        let visited_marker = Attribute::new(doc.name_pool_mut(), "data-megi-visited", "");
+        let visited = doc.create_element(Namespace::Html, "a", vec![visited_href, visited_marker]);
+        let new_href = Attribute::new(doc.name_pool_mut(), "href", "https://example.test/new");
+        let plain = doc.create_element(Namespace::Html, "a", vec![new_href]);
         doc.append_child(doc.root(), visited);
         doc.append_child(doc.root(), plain);
 
@@ -261,11 +251,8 @@ pub(crate) mod tests_part2 {
     #[test]
     fn test_dynamic_pseudo_classes_never_match() {
         let mut doc = Document::new();
-        let a = doc.create_element(
-            Namespace::Html,
-            "a",
-            vec![Attribute::new("href", "https://example.test/")],
-        );
+        let href = Attribute::new(doc.name_pool_mut(), "href", "https://example.test/");
+        let a = doc.create_element(Namespace::Html, "a", vec![href]);
         doc.append_child(doc.root(), a);
 
         for selector in [
@@ -324,11 +311,8 @@ pub(crate) mod tests_part2 {
     #[test]
     fn test_attribute_selector_with_comma_inside_value() {
         let mut doc = Document::new();
-        let p = doc.create_element(
-            Namespace::Html,
-            "p",
-            vec![Attribute::new("title", "Hello, world")],
-        );
+        let title = Attribute::new(doc.name_pool_mut(), "title", "Hello, world");
+        let p = doc.create_element(Namespace::Html, "p", vec![title]);
         doc.append_child(doc.root(), p);
 
         // F15: the comma inside the quoted value must not split the selector list.
@@ -358,11 +342,8 @@ pub(crate) mod tests_part2 {
     fn test_selector_matches_svg_and_mathml() {
         let mut doc = Document::new();
         let svg = doc.create_element(Namespace::Svg, "svg", vec![]);
-        let circle = doc.create_element(
-            Namespace::Svg,
-            "circle",
-            vec![Attribute::new("class", "dot")],
-        );
+        let dot = Attribute::new(doc.name_pool_mut(), "class", "dot");
+        let circle = doc.create_element(Namespace::Svg, "circle", vec![dot]);
         let path = doc.create_element(Namespace::Svg, "path", vec![]);
         let math = doc.create_element(Namespace::MathMl, "math", vec![]);
         let mi = doc.create_element(Namespace::MathMl, "mi", vec![]);

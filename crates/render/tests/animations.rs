@@ -140,7 +140,7 @@ box.className = 'visible';
             t0.document
                 .node(id)
                 .as_element()
-                .and_then(|e| e.get_attribute("id"))
+                .and_then(|e| e.get_attribute(&t0.document, "id"))
                 .as_deref()
                 == Some("log")
         })
@@ -170,7 +170,7 @@ box.className = 'visible';
                 .document
                 .node(id)
                 .as_element()
-                .and_then(|e| e.get_attribute("id"))
+                .and_then(|e| e.get_attribute(&t0.document, "id"))
                 .as_deref()
                 == Some("log")
         })

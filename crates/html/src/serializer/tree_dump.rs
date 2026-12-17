@@ -18,12 +18,12 @@ enum Work {
     ChildList { next: Option<NodeId>, depth: usize },
 }
 
-fn format_attr_name(attr: &Attribute) -> String {
+fn format_attr_name(doc: &Document, attr: &Attribute) -> String {
     match attr.namespace {
-        Namespace::XLink => format!("xlink {}", attr.local_name),
-        Namespace::Xml => format!("xml {}", attr.local_name),
-        Namespace::Xmlns => format!("xmlns {}", attr.local_name),
-        _ => attr.local_name.clone(),
+        Namespace::XLink => format!("xlink {}", doc.name_str(attr.local_name)),
+        Namespace::Xml => format!("xml {}", doc.name_str(attr.local_name)),
+        Namespace::Xmlns => format!("xmlns {}", doc.name_str(attr.local_name)),
+        _ => doc.name_str(attr.local_name).to_owned(),
     }
 }
 
@@ -90,7 +90,7 @@ fn serialize_node(
             let mut sorted_attrs: Vec<(String, String)> = el
                 .attributes
                 .iter()
-                .map(|a| (format_attr_name(a), a.value_str()))
+                .map(|a| (format_attr_name(doc, a), a.value_str()))
                 .collect();
             sorted_attrs.sort_by(|a, b| a.0.cmp(&b.0));
 

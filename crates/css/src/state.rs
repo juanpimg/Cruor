@@ -89,7 +89,7 @@ impl Drop for StateGuard {
 fn attribute(doc: &Document, node: NodeId, name: &str) -> Option<String> {
     doc.node(node)
         .as_element()
-        .and_then(|element| element.get_attribute(name))
+        .and_then(|element| element.get_attribute(doc, name))
 }
 
 pub(crate) fn has_attribute(doc: &Document, node: NodeId, name: &str) -> bool {
@@ -197,8 +197,11 @@ pub(crate) fn is_active(doc: &Document, node: NodeId) -> bool {
 pub(crate) fn is_visited(doc: &Document, node: NodeId) -> bool {
     let is_link = doc.node(node).as_element().is_some_and(|el| {
         el.attributes.iter().any(|attribute| {
-            attribute.local_name.eq_ignore_ascii_case("href")
-                || attribute.local_name.eq_ignore_ascii_case("xlink:href")
+            doc.name_str(attribute.local_name)
+                .eq_ignore_ascii_case("href")
+                || doc
+                    .name_str(attribute.local_name)
+                    .eq_ignore_ascii_case("xlink:href")
         })
     });
     is_link && has_attribute(doc, node, "data-megi-visited")
@@ -251,6 +254,6 @@ pub(crate) fn is_modal(doc: &Document, node: NodeId) -> bool {
     };
     el.namespace == megi_core::Namespace::Html
         && doc.name_str(el.local_name).eq_ignore_ascii_case("dialog")
-        && el.get_attribute("open").is_some()
-        && el.get_attribute("data-megi-modal").is_some()
+        && el.get_attribute(doc, "open").is_some()
+        && el.get_attribute(doc, "data-megi-modal").is_some()
 }

@@ -127,8 +127,8 @@ pub fn collect_frames_with_context(
         let (width, height) = frame_size(
             styles.get(&element),
             options.viewport,
-            data.get_attribute("width").as_deref(),
-            data.get_attribute("height").as_deref(),
+            data.get_attribute(document, "width").as_deref(),
+            data.get_attribute(document, "height").as_deref(),
         );
         if u64::from(width) * u64::from(height) > MAX_FRAME_PIXELS {
             warnings.push(format!("skipping iframe {element:?}: viewport too large"));
@@ -161,7 +161,7 @@ pub fn collect_frames_with_context(
 
         #[cfg(feature = "js")]
         let sandbox_flags = data
-            .get_attribute("sandbox")
+            .get_attribute(document, "sandbox")
             .map(|v| megi_js::SandboxFlags::from_attribute(&v));
         #[cfg(feature = "js")]
         if let Some(flags) = sandbox_flags {
@@ -176,7 +176,7 @@ pub fn collect_frames_with_context(
             }
         }
         #[cfg(not(feature = "js"))]
-        if let Some(tokens) = data.get_attribute("sandbox") {
+        if let Some(tokens) = data.get_attribute(document, "sandbox") {
             let allows_scripts = tokens
                 .split_ascii_whitespace()
                 .any(|token| token.eq_ignore_ascii_case("allow-scripts"));
@@ -197,9 +197,9 @@ pub fn collect_frames_with_context(
         #[cfg(feature = "js")]
         if let Some((child_doc, child_sandbox, child_url)) = pre_scripted.get(&element) {
             // Check CSP for external `src` even when pre-initialized in JS.
-            if data.get_attribute("srcdoc").is_none()
+            if data.get_attribute(document, "srcdoc").is_none()
                 && let Some(src) = data
-                    .get_attribute("src")
+                    .get_attribute(document, "src")
                     .map(|v| v.trim().to_owned())
                     .filter(|s| !s.is_empty())
                 && !src.eq_ignore_ascii_case("about:blank")
@@ -254,13 +254,13 @@ pub fn collect_frames_with_context(
         #[cfg(not(feature = "js"))]
         let _ = pre_scripted;
 
-        let child_input = if let Some(srcdoc) = data.get_attribute("srcdoc") {
+        let child_input = if let Some(srcdoc) = data.get_attribute(document, "srcdoc") {
             format!(
                 "data:text/html;base64,{}",
                 megi_net::base64_encode(srcdoc.as_bytes())
             )
         } else if let Some(src) = data
-            .get_attribute("src")
+            .get_attribute(document, "src")
             .map(|v| v.trim().to_owned())
             .filter(|s| !s.is_empty())
         {

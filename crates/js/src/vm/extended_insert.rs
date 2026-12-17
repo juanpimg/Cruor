@@ -120,22 +120,23 @@ pub(super) fn call_extended_insert(
         }
         608 => {
             // HTMLElement.lang reflects the lang content attribute.
-            let value = lock()
+            let guard = lock();
+            let value = guard
                 .try_node(nid)
                 .and_then(|n| n.as_element())
-                .and_then(|e| e.get_attribute("lang"))
+                .and_then(|e| e.get_attribute(&guard, "lang"))
                 .unwrap_or_default()
                 .to_owned();
             Value::Str(heap.intern(&value))
         }
         609 => {
             let value = args.first().map_or_else(String::new, |v| v.format(heap));
-            if let Some(element) = lock().try_node_mut(nid).and_then(|n| n.as_element_mut()) {
-                if value.is_empty() {
-                    element.remove_attribute("lang");
-                } else {
-                    element.set_attribute(Attribute::new("lang", &value), true);
-                }
+            let mut guard = lock();
+            if value.is_empty() {
+                guard.remove_attribute(nid, "lang");
+            } else {
+                let attr = Attribute::new(guard.name_pool_mut(), "lang", &value);
+                guard.set_attribute(nid, attr, true);
             }
             Value::Undefined
         }
@@ -151,20 +152,21 @@ pub(super) fn call_extended_insert(
             let _ = lock().set_text_content(nid, &value);
             Value::Undefined
         }
-        619 => Value::Bool(
-            lock()
+        619 => Value::Bool({
+            let guard = lock();
+            guard
                 .try_node(nid)
                 .and_then(|n| n.as_element())
-                .is_some_and(|e| e.get_attribute("nomodule").is_some()),
-        ),
+                .is_some_and(|e| e.get_attribute(&guard, "nomodule").is_some())
+        }),
         620 => {
             let present = args.first().is_some_and(|v| v.to_bool(heap));
-            if let Some(element) = lock().try_node_mut(nid).and_then(|n| n.as_element_mut()) {
-                if present {
-                    element.set_attribute(Attribute::new("nomodule", ""), true);
-                } else {
-                    element.remove_attribute("nomodule");
-                }
+            let mut guard = lock();
+            if present {
+                let attr = Attribute::new(guard.name_pool_mut(), "nomodule", "");
+                guard.set_attribute(nid, attr, true);
+            } else {
+                guard.remove_attribute(nid, "nomodule");
             }
             Value::Undefined
         }
@@ -179,7 +181,7 @@ pub(super) fn call_extended_insert(
                 guard
                     .try_node(nid)
                     .and_then(|n| n.as_element())
-                    .is_some_and(|e| e.get_attribute("open").is_some())
+                    .is_some_and(|e| e.get_attribute(&guard, "open").is_some())
             };
             if was_open {
                 return Some(throw_named(
@@ -190,11 +192,11 @@ pub(super) fn call_extended_insert(
             }
             {
                 let mut guard = lock();
-                if let Some(element) = guard.try_node_mut(nid).and_then(|n| n.as_element_mut()) {
-                    element.set_attribute(Attribute::new("open", ""), true);
-                    if id == 729 {
-                        element.set_attribute(Attribute::new("data-megi-modal", ""), true);
-                    }
+                let open = Attribute::new(guard.name_pool_mut(), "open", "");
+                guard.set_attribute(nid, open, true);
+                if id == 729 {
+                    let modal = Attribute::new(guard.name_pool_mut(), "data-megi-modal", "");
+                    guard.set_attribute(nid, modal, true);
                 }
             }
             queue_dialog_event(host_state, nid, "toggle");
@@ -208,7 +210,7 @@ pub(super) fn call_extended_insert(
                 guard
                     .try_node(nid)
                     .and_then(|n| n.as_element())
-                    .is_some_and(|e| e.get_attribute("open").is_some())
+                    .is_some_and(|e| e.get_attribute(&guard, "open").is_some())
             };
             if !was_open {
                 return Some(throw_named(
@@ -220,24 +222,25 @@ pub(super) fn call_extended_insert(
             let return_value = args.first().map_or_else(String::new, |v| v.format(heap));
             {
                 let mut guard = lock();
-                if let Some(element) = guard.try_node_mut(nid).and_then(|n| n.as_element_mut()) {
-                    element.remove_attribute("open");
-                    element.remove_attribute("data-megi-modal");
-                    element.set_attribute(
-                        Attribute::new("data-megi-return-value", &return_value),
-                        true,
-                    );
-                }
+                guard.remove_attribute(nid, "open");
+                guard.remove_attribute(nid, "data-megi-modal");
+                let attr = Attribute::new(
+                    guard.name_pool_mut(),
+                    "data-megi-return-value",
+                    &return_value,
+                );
+                guard.set_attribute(nid, attr, true);
             }
             queue_dialog_event(host_state, nid, "toggle");
             queue_dialog_event(host_state, nid, "close");
             Value::Undefined
         }
         731 => {
-            let value = lock()
+            let guard = lock();
+            let value = guard
                 .try_node(nid)
                 .and_then(|n| n.as_element())
-                .and_then(|e| e.get_attribute("data-megi-return-value"))
+                .and_then(|e| e.get_attribute(&guard, "data-megi-return-value"))
                 .unwrap_or_default()
                 .to_owned();
             Value::Str(heap.intern(&value))

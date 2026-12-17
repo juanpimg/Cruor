@@ -46,7 +46,8 @@ fn test_table_colspan_cell_spans_columns() {
     // Row 1: a single cell spanning both columns.
     let row0 = mk(&mut doc, table, "tr");
     styles.insert(row0, row_style());
-    let spanning = doc.create_element(Namespace::Html, "td", vec![Attribute::new("colspan", "2")]);
+    let colspan = Attribute::new(doc.name_pool_mut(), "colspan", "2");
+    let spanning = doc.create_element(Namespace::Html, "td", vec![colspan]);
     doc.append_child(row0, spanning);
     styles.insert(spanning, cell_style());
     doc.append_text(spanning, "x");

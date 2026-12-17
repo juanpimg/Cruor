@@ -203,7 +203,7 @@ impl WebView {
         let btn_type = doc
             .node(ctrl_id)
             .as_element()
-            .and_then(|el| el.get_attribute("type"))
+            .and_then(|el| el.get_attribute(doc, "type"))
             .unwrap_or_else(|| "submit".to_owned())
             .trim()
             .to_ascii_lowercase();

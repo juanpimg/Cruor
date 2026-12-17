@@ -108,11 +108,8 @@ fn test_stats_and_estimate_bytes() {
 
     let mut ids = Vec::new();
     for index in 0..32 {
-        let element = doc.create_element(
-            Namespace::Html,
-            "div",
-            vec![Attribute::new("id", format!("n{index}"))],
-        );
+        let id_attr = Attribute::new(doc.name_pool_mut(), "id", format!("n{index}"));
+        let element = doc.create_element(Namespace::Html, "div", vec![id_attr]);
         doc.append_child(root, element);
         ids.push(element);
     }
@@ -166,14 +163,9 @@ fn test_document_element_head_body_and_lookups() {
     doc.append_child(root, html);
     doc.append_child(html, head);
     doc.append_child(html, body);
-    let nav = doc.create_element(
-        Namespace::Html,
-        "nav",
-        vec![
-            Attribute::new("id", "main-nav"),
-            Attribute::new("class", "top primary"),
-        ],
-    );
+    let nav_id = Attribute::new(doc.name_pool_mut(), "id", "main-nav");
+    let nav_class = Attribute::new(doc.name_pool_mut(), "class", "top primary");
+    let nav = doc.create_element(Namespace::Html, "nav", vec![nav_id, nav_class]);
     let p = doc.create_element(Namespace::Html, "p", vec![]);
     let svg = doc.create_element(Namespace::Svg, "circle", vec![]);
     doc.append_child(body, nav);
@@ -209,29 +201,38 @@ fn test_document_element_head_body_and_lookups() {
     // Attribute names are ASCII case-insensitive on HTML elements for every operation
     // (#686): get/has/remove/set must agree, and set must not create duplicates.
     let nav_element = doc.node(nav).as_element().expect("nav element");
-    assert_eq!(nav_element.get_attribute("ID"), Some("main-nav".to_owned()));
-    assert!(nav_element.has_attribute("Id"));
     assert_eq!(
-        nav_element.get_attribute("class"),
+        nav_element.get_attribute(&doc, "ID"),
+        Some("main-nav".to_owned())
+    );
+    assert!(nav_element.has_attribute(&doc, "Id"));
+    assert_eq!(
+        nav_element.get_attribute(&doc, "class"),
         Some("top primary".to_owned())
     );
     let mut probe = ElementData::new(Namespace::Html, NameId(0));
-    probe.attributes.push(Attribute::new("id", "lower"));
+    let lower = Attribute::new(doc.name_pool_mut(), "id", "lower");
+    probe.attributes.push(lower);
     // `set_attribute` returns true when it inserted, false when it overwrote.
-    assert!(!probe.set_attribute(Attribute::new("id", "lower"), true));
+    let lower = Attribute::new(doc.name_pool_mut(), "id", "lower");
+    assert!(!probe.set_attribute(&doc, lower, true));
+    let upper = Attribute::new(doc.name_pool_mut(), "ID", "upper");
     assert!(
-        !probe.set_attribute(Attribute::new("ID", "upper"), true),
+        !probe.set_attribute(&doc, upper, true),
         "setAttribute with a different case must reuse the existing slot"
     );
     assert_eq!(
-        probe.attribute_names(),
+        probe.attribute_names(&doc),
         vec!["id".to_string()],
         "setAttribute must not duplicate an attribute that differs only in case"
     );
-    assert_eq!(probe.get_attribute("id"), Some("upper".to_owned()));
-    assert_eq!(probe.get_attribute("Id"), Some("upper".to_owned()));
-    assert_eq!(probe.remove_attribute("iD"), Some("upper".to_string()));
-    assert_eq!(probe.get_attribute("id"), None);
+    assert_eq!(probe.get_attribute(&doc, "id"), Some("upper".to_owned()));
+    assert_eq!(probe.get_attribute(&doc, "Id"), Some("upper".to_owned()));
+    assert_eq!(
+        probe.remove_attribute(&doc, "iD"),
+        Some("upper".to_string())
+    );
+    assert_eq!(probe.get_attribute(&doc, "id"), None);
 
     assert_eq!(doc.get_elements_by_class_name("primary"), vec![nav]);
     assert_eq!(doc.get_elements_by_class_name("top primary"), vec![nav]);
@@ -242,45 +243,36 @@ fn test_document_element_head_body_and_lookups() {
 #[test]
 fn test_attribute_helpers_and_tag_name() {
     let mut doc = Document::new();
-    let div = doc.create_element(
-        Namespace::Html,
-        "div",
-        vec![
-            Attribute::new("id", "x"),
-            Attribute::new("Class", "a"),
-            Attribute::new("data-n", "1"),
-        ],
-    );
+    let id_attr = Attribute::new(doc.name_pool_mut(), "id", "x");
+    let class_attr = Attribute::new(doc.name_pool_mut(), "Class", "a");
+    let data_attr = Attribute::new(doc.name_pool_mut(), "data-n", "1");
+    let div = doc.create_element(Namespace::Html, "div", vec![id_attr, class_attr, data_attr]);
     let svg = doc.create_element(Namespace::Svg, "linearGradient", vec![]);
 
     {
         let element = doc.node(div).as_element().expect("div element");
         assert_eq!(doc.tag_name(element), "DIV");
         assert!(
-            element.has_attribute("ID"),
+            element.has_attribute(&doc, "ID"),
             "HTML attribute names are case-insensitive"
         );
-        assert!(element.has_attribute("class"));
-        assert!(!element.has_attribute("missing"));
+        assert!(element.has_attribute(&doc, "class"));
+        assert!(!element.has_attribute(&doc, "missing"));
         assert_eq!(
-            element.attribute_names(),
+            element.attribute_names(&doc),
             vec!["id".to_string(), "Class".to_string(), "data-n".to_string()]
         );
         let foreign = doc.node(svg).as_element().expect("svg element");
         assert_eq!(doc.tag_name(foreign), "linearGradient");
-        assert!(!foreign.has_attribute("lineargradient"));
+        assert!(!foreign.has_attribute(&doc, "lineargradient"));
     }
-    let removed = doc
-        .node_mut(div)
-        .as_element_mut()
-        .expect("div element")
-        .remove_attribute("class");
+    let removed = doc.remove_attribute(div, "class");
     assert_eq!(removed.as_deref(), Some("a"));
     assert_eq!(
         doc.node(div)
             .as_element()
             .expect("div element")
-            .attribute_names(),
+            .attribute_names(&doc),
         vec!["id".to_string(), "data-n".to_string()]
     );
 }

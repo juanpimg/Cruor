@@ -8,7 +8,8 @@ fn test_rowspan_distributes_row_heights() {
 
     // Row 0: tall cell with rowspan=3 plus a normal cell.
     let row0 = add_row(&mut doc, &mut styles, table);
-    let tall = doc.create_element(Namespace::Html, "td", vec![Attribute::new("rowspan", "3")]);
+    let hoisted_attr_6 = Attribute::new(doc.name_pool_mut(), "rowspan", "3");
+    let tall = doc.create_element(Namespace::Html, "td", vec![hoisted_attr_6]);
     doc.append_child(row0, tall);
     let mut tall_style = cell_style();
     tall_style.height = Length::Px(100.0);
@@ -62,14 +63,9 @@ fn test_colspan_and_rowspan_combined_cell() {
     let table = mk(&mut doc, body, "table");
     styles.insert(table, table_style(Length::Px(200.0)));
     let row0 = add_row(&mut doc, &mut styles, table);
-    let cell = doc.create_element(
-        Namespace::Html,
-        "td",
-        vec![
-            Attribute::new("colspan", "2"),
-            Attribute::new("rowspan", "2"),
-        ],
-    );
+    let colspan = Attribute::new(doc.name_pool_mut(), "colspan", "2");
+    let rowspan = Attribute::new(doc.name_pool_mut(), "rowspan", "2");
+    let cell = doc.create_element(Namespace::Html, "td", vec![colspan, rowspan]);
     doc.append_child(row0, cell);
     styles.insert(cell, cell_style());
     doc.append_text(cell, "x");

@@ -41,7 +41,9 @@ pub(super) fn select_control_content(doc: &Document, select_id: NodeId) -> (Stri
                 child_id = doc.node(child).next_sibling;
             }
             if label.is_empty()
-                && let Some(value) = option.as_element().and_then(|el| el.get_attribute("label"))
+                && let Some(value) = option
+                    .as_element()
+                    .and_then(|el| el.get_attribute(doc, "label"))
             {
                 label.push_str(&value);
             }
@@ -51,7 +53,7 @@ pub(super) fn select_control_content(doc: &Document, select_id: NodeId) -> (Stri
             }
             let is_selected = option
                 .as_element()
-                .is_some_and(|el| el.get_attribute("selected").is_some());
+                .is_some_and(|el| el.get_attribute(doc, "selected").is_some());
             if is_selected && selected.is_none() {
                 selected = Some(label);
             }
@@ -83,7 +85,7 @@ pub(super) fn input_control_text(doc: &Document, input_id: NodeId) -> Option<Str
         return None;
     }
     let type_attribute = element
-        .get_attribute("type")
+        .get_attribute(doc, "type")
         .unwrap_or_default()
         .trim()
         .to_ascii_lowercase();
@@ -95,7 +97,7 @@ pub(super) fn input_control_text(doc: &Document, input_id: NodeId) -> Option<Str
     // HTML §4.10.5.1: submit/reset inputs paint their value as the label, with
     // "Submit"/"Reset" as the defaults; button labels come from `value` only (#2247).
     if matches!(type_, "submit" | "reset" | "button") {
-        let label = match element.get_attribute("value") {
+        let label = match element.get_attribute(doc, "value") {
             Some(value) => value,
             None if type_ == "submit" => "Submit".to_owned(),
             None if type_ == "reset" => "Reset".to_owned(),
@@ -106,7 +108,7 @@ pub(super) fn input_control_text(doc: &Document, input_id: NodeId) -> Option<Str
     if !matches!(type_, "text" | "search" | "email" | "password") {
         return None;
     }
-    let value = element.get_attribute("value").unwrap_or_default();
+    let value = element.get_attribute(doc, "value").unwrap_or_default();
     if !value.is_empty() {
         let shown = if type_ == "password" {
             "•".repeat(value.chars().count())
@@ -115,7 +117,9 @@ pub(super) fn input_control_text(doc: &Document, input_id: NodeId) -> Option<Str
         };
         return Some(format!("{VALUE_MARKER}{shown}"));
     }
-    let placeholder = element.get_attribute("placeholder").unwrap_or_default();
+    let placeholder = element
+        .get_attribute(doc, "placeholder")
+        .unwrap_or_default();
     if placeholder.is_empty() {
         None
     } else {

@@ -6,10 +6,8 @@ use super::*;
 fn uppercase_inline_property_names_apply() {
     let mut doc = build_document();
     let target = doc.get_element_by_id("target").expect("target");
-    doc.node_mut(target)
-        .as_element_mut()
-        .expect("element")
-        .set_attribute(Attribute::new("style", "COLOR: rgb(255, 0, 0)"), true);
+    let style_attr = Attribute::new(doc.name_pool_mut(), "style", "COLOR: rgb(255, 0, 0)");
+    doc.set_attribute(target, style_attr, true);
     let collection = collection_with("");
     let styles = resolve_indexed(&doc, &collection);
     let style = styles.get(&target).expect("computed style");
@@ -122,7 +120,8 @@ fn oversized_inline_style_with_multibyte_char_at_cap_does_not_panic() {
 
     let mut doc = Document::new();
     let html = doc.create_element(Namespace::Html, "html", vec![]);
-    let target = doc.create_element(Namespace::Html, "div", vec![Attribute::new("style", style)]);
+    let hoisted_attr_1 = Attribute::new(doc.name_pool_mut(), "style", style);
+    let target = doc.create_element(Namespace::Html, "div", vec![hoisted_attr_1]);
     doc.append_child(doc.root(), html);
     doc.append_child(html, target);
 
@@ -155,8 +154,8 @@ fn parse_inline_style_handles_four_byte_char_at_cap_and_container_base() {
 
     let mut doc = Document::new();
     let html = doc.create_element(Namespace::Html, "html", vec![]);
-    let container =
-        doc.create_element(Namespace::Html, "div", vec![Attribute::new("style", style)]);
+    let hoisted_attr_2 = Attribute::new(doc.name_pool_mut(), "style", style);
+    let container = doc.create_element(Namespace::Html, "div", vec![hoisted_attr_2]);
     let child = doc.create_element(Namespace::Html, "span", vec![]);
     doc.append_child(doc.root(), html);
     doc.append_child(html, container);
@@ -206,7 +205,8 @@ fn supports_recognises_outline_longhands() {
     doc.append_child(doc.root(), body);
     let mut ids = Vec::new();
     for id in ["a", "b", "c", "d", "e"] {
-        let target = doc.create_element(Namespace::Html, "div", vec![Attribute::new("id", id)]);
+        let hoisted_attr_3 = Attribute::new(doc.name_pool_mut(), "id", id);
+        let target = doc.create_element(Namespace::Html, "div", vec![hoisted_attr_3]);
         doc.append_child(body, target);
         ids.push(target);
     }

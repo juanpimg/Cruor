@@ -34,12 +34,12 @@ fn setup_with(
     let html = doc.create_element(Namespace::Html, "html", vec![]);
     let body = doc.create_element(Namespace::Html, "body", vec![]);
     let p = doc.create_element(Namespace::Html, "p", vec![]);
-    let mut attributes = vec![Attribute::new("src", "missing.png")];
+    let mut attributes = vec![Attribute::new(doc.name_pool_mut(), "src", "missing.png")];
     if let Some(alt) = alt {
-        attributes.push(Attribute::new("alt", alt));
+        attributes.push(Attribute::new(doc.name_pool_mut(), "alt", alt));
     }
     for &(name, value) in extra_attrs {
-        attributes.push(Attribute::new(name, value));
+        attributes.push(Attribute::new(doc.name_pool_mut(), name, value));
     }
     let img = doc.create_element(Namespace::Html, "img", attributes);
     doc.append_child(doc.root(), html);

@@ -18,7 +18,7 @@ fn stage(document: &megi_core::Document) -> String {
             *found = element
                 .attributes
                 .iter()
-                .find(|attribute| attribute.local_name == "data-stage")
+                .find(|attribute| document.name_str(attribute.local_name) == "data-stage")
                 .map(|attribute| attribute.value_str());
         }
         let mut child = node.first_child;

@@ -11,13 +11,12 @@ use megi_css::{
     with_calc_viewport, with_state,
 };
 
-fn attr(name: &str, value: impl Into<String>) -> Attribute {
-    Attribute {
-        namespace: Namespace::None,
-        prefix: None,
-        local_name: name.into(),
-        value: value.into().encode_utf16().collect(),
-    }
+fn attr(doc: &mut Document, name: &str, value: impl Into<String>) -> Attribute {
+    Attribute::with_units(
+        doc.name_pool_mut(),
+        name,
+        value.into().encode_utf16().collect(),
+    )
 }
 
 fn build_rich_document(section_count: usize) -> (Document, StyleCollection) {
@@ -45,15 +44,18 @@ fn build_rich_document(section_count: usize) -> (Document, StyleCollection) {
     let mut doc = Document::new();
     let html = doc.create_element(Namespace::Html, "html", Vec::new());
     assert!(doc.append_child(doc.root(), html));
-    let body = doc.create_element(Namespace::Html, "body", vec![attr("bgcolor", "#fafafa")]);
+    let bgcolor = attr(&mut doc, "bgcolor", "#fafafa");
+    let body = doc.create_element(Namespace::Html, "body", vec![bgcolor]);
     assert!(doc.append_child(html, body));
-    let app = doc.create_element(Namespace::Html, "div", vec![attr("id", "app")]);
+    let app_id = attr(&mut doc, "id", "app");
+    let app = doc.create_element(Namespace::Html, "div", vec![app_id]);
     assert!(doc.append_child(body, app));
 
     for i in 0..section_count {
-        let mut attrs = vec![attr("class", format!("card theme-{}", i % 32))];
+        let card = attr(&mut doc, "class", format!("card theme-{}", i % 32));
+        let mut attrs = vec![card];
         if i % 7 == 0 {
-            attrs.push(attr("style", "padding-top: 12px;"));
+            attrs.push(attr(&mut doc, "style", "padding-top: 12px;"));
         }
         let section = doc.create_element(Namespace::Html, "section", attrs);
         assert!(doc.append_child(app, section));
@@ -65,10 +67,12 @@ fn build_rich_document(section_count: usize) -> (Document, StyleCollection) {
 
         let p = doc.create_element(Namespace::Html, "p", Vec::new());
         let p_text = doc.create_text_node("Body copy ");
-        let link = doc.create_element(Namespace::Html, "a", vec![attr("id", format!("link-{i}"))]);
+        let link_id = attr(&mut doc, "id", format!("link-{i}"));
+        let link = doc.create_element(Namespace::Html, "a", vec![link_id]);
         let link_text = doc.create_text_node("click");
         assert!(doc.append_child(link, link_text));
-        let badge = doc.create_element(Namespace::Html, "span", vec![attr("class", "badge")]);
+        let badge_class = attr(&mut doc, "class", "badge");
+        let badge = doc.create_element(Namespace::Html, "span", vec![badge_class]);
         assert!(doc.append_child(p, p_text));
         assert!(doc.append_child(p, link));
         assert!(doc.append_child(p, badge));
@@ -85,7 +89,7 @@ fn find_by_id(doc: &Document, id_attr: &str) -> Option<NodeId> {
     doc.descendants(doc.root()).into_iter().find(|&node| {
         doc.node(node)
             .as_element()
-            .is_some_and(|el| el.get_attribute("id").as_deref() == Some(id_attr))
+            .is_some_and(|el| el.get_attribute(doc, "id").as_deref() == Some(id_attr))
     })
 }
 

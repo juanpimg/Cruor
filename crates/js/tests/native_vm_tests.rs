@@ -1405,7 +1405,8 @@ fn dom_host_bridge_reads_real_core_dom() {
 
     let mut doc = Document::new();
     let html = doc.create_element(Namespace::Html, "html", Vec::new());
-    let heading = doc.create_element(Namespace::Html, "h1", vec![Attribute::new("id", "title")]);
+    let title_id = Attribute::new(doc.name_pool_mut(), "id", "title");
+    let heading = doc.create_element(Namespace::Html, "h1", vec![title_id]);
     doc.set_text_content(heading, "Hello")
         .expect("text content");
     doc.append_child(html, heading);
@@ -1425,11 +1426,10 @@ fn dom_host_bridge_collections_and_attributes() {
     let mut doc = Document::new();
     let html = doc.create_element(Namespace::Html, "html", Vec::new());
     let body = doc.create_element(Namespace::Html, "body", Vec::new());
-    let heading = doc.create_element(Namespace::Html, "h1", vec![Attribute::new("id", "title")]);
-    doc.node_mut(heading)
-        .as_element_mut()
-        .expect("element")
-        .set_attribute(Attribute::new("class", "hero"), true);
+    let title_id = Attribute::new(doc.name_pool_mut(), "id", "title");
+    let heading = doc.create_element(Namespace::Html, "h1", vec![title_id]);
+    let hero_class = Attribute::new(doc.name_pool_mut(), "class", "hero");
+    doc.set_attribute(heading, hero_class, true);
     doc.set_text_content(heading, "Hello")
         .expect("text content");
     doc.append_child(body, heading);
@@ -1485,11 +1485,10 @@ fn dom_host_bridge_query_selector() {
     let mut doc = Document::new();
     let html = doc.create_element(Namespace::Html, "html", Vec::new());
     let body = doc.create_element(Namespace::Html, "body", Vec::new());
-    let heading = doc.create_element(Namespace::Html, "h1", vec![Attribute::new("id", "title")]);
-    doc.node_mut(heading)
-        .as_element_mut()
-        .expect("element")
-        .set_attribute(Attribute::new("class", "hero"), true);
+    let title_id = Attribute::new(doc.name_pool_mut(), "id", "title");
+    let heading = doc.create_element(Namespace::Html, "h1", vec![title_id]);
+    let hero_class = Attribute::new(doc.name_pool_mut(), "class", "hero");
+    doc.set_attribute(heading, hero_class, true);
     doc.set_text_content(heading, "Hello").expect("text");
     doc.append_child(body, heading);
     doc.append_child(html, body);
@@ -1507,7 +1506,8 @@ fn dom_host_bridge_window_alias() {
     let mut doc = Document::new();
     let html = doc.create_element(Namespace::Html, "html", Vec::new());
     doc.append_child(doc.root(), html);
-    let title = doc.create_element(Namespace::Html, "h1", vec![Attribute::new("id", "title")]);
+    let title_id = Attribute::new(doc.name_pool_mut(), "id", "title");
+    let title = doc.create_element(Namespace::Html, "h1", vec![title_id]);
     doc.set_text_content(title, "Hello").ok();
     doc.append_child(html, title);
 
@@ -1529,14 +1529,9 @@ fn dom_host_bridge_serializes_inner_html() {
     let body = doc.create_element(Namespace::Html, "body", Vec::new());
     doc.append_child(html, body);
     doc.append_child(doc.root(), html);
-    let p = doc.create_element(
-        Namespace::Html,
-        "p",
-        vec![
-            Attribute::new("class", "hero"),
-            Attribute::new("id", "title"),
-        ],
-    );
+    let hero_class = Attribute::new(doc.name_pool_mut(), "class", "hero");
+    let title_id = Attribute::new(doc.name_pool_mut(), "id", "title");
+    let p = doc.create_element(Namespace::Html, "p", vec![hero_class, title_id]);
     doc.append_child(body, p);
     doc.set_text_content(p, "Hello").unwrap();
 

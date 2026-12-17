@@ -306,7 +306,7 @@ impl TreeBuilder {
             .is_some_and(|el| match el.namespace {
                 Namespace::MathMl if self.doc.name_str(el.local_name) == "annotation-xml" => {
                     el.attributes.iter().any(|attr| {
-                        attr.local_name == "encoding"
+                        self.doc.name_str(attr.local_name) == "encoding"
                             && (attr.value_str().eq_ignore_ascii_case("text/html")
                                 || attr
                                     .value_str()

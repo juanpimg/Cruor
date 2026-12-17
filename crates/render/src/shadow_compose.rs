@@ -110,11 +110,8 @@ mod tests {
         doc.append_child(root, slot);
         let slotted = element(&mut doc, "span");
         // Requests a slot nobody provides, so it is not distributed.
-        let unassigned = doc.create_element(
-            Namespace::Html,
-            "i",
-            vec![megi_core::Attribute::new("slot", "missing")],
-        );
+        let slot_missing = megi_core::Attribute::new(doc.name_pool_mut(), "slot", "missing");
+        let unassigned = doc.create_element(Namespace::Html, "i", vec![slot_missing]);
         doc.append_child(host, slotted);
         doc.append_child(host, unassigned);
 

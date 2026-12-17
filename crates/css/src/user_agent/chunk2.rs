@@ -18,7 +18,7 @@ pub(crate) mod tests {
     ) -> NodeId {
         let attrs = attributes
             .iter()
-            .map(|(name, value)| Attribute::new(*name, *value))
+            .map(|(name, value)| Attribute::new(doc.name_pool_mut(), *name, *value))
             .collect::<Vec<_>>();
         let id = doc.create_element(Namespace::Html, name, attrs);
         assert!(doc.append_child(parent, id));

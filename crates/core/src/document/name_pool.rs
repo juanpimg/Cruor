@@ -38,7 +38,7 @@ pub(crate) type NameHasherBuilder = std::hash::BuildHasherDefault<NameHasher>;
 /// identical pool, so its ids stay valid). Attribute-name interning reuses the
 /// same table once the `Attribute` API exposes it.
 #[derive(Clone, Debug)]
-pub(crate) struct NamePool {
+pub struct NamePool {
     /// `names[id]` is the name for `NameId(id)`; id 0 is the empty name.
     names: Vec<String>,
     ids: std::collections::HashMap<String, u32, NameHasherBuilder>,
@@ -50,7 +50,8 @@ pub(crate) struct NamePool {
 }
 
 impl NamePool {
-    pub(crate) fn new() -> Self {
+    /// Creates an empty pool (the empty name is id 0).
+    pub fn new() -> Self {
         let mut ids = std::collections::HashMap::with_hasher(NameHasherBuilder::default());
         ids.insert(String::new(), 0);
         Self {
@@ -64,7 +65,7 @@ impl NamePool {
     /// Interns `name`, returning its id. Repeated names resolve through the
     /// MRU cache first, then the hash table; only first sightings allocate.
     #[inline]
-    pub(crate) fn intern(&mut self, name: &str) -> NameId {
+    pub fn intern(&mut self, name: &str) -> NameId {
         let count = self.recent_count as usize;
         if let Some(pos) = self.recent[..count]
             .iter()
@@ -92,7 +93,7 @@ impl NamePool {
 
     /// Looks up an interned name without inserting it.
     #[inline]
-    pub(crate) fn get(&self, name: &str) -> Option<NameId> {
+    pub fn get(&self, name: &str) -> Option<NameId> {
         self.ids.get(name).map(|&id| NameId(id))
     }
 
@@ -102,7 +103,7 @@ impl NamePool {
     ///
     /// Panics when `id` was not minted by this pool.
     #[inline]
-    pub(crate) fn resolve(&self, id: NameId) -> &str {
+    pub fn resolve(&self, id: NameId) -> &str {
         &self.names[id.0 as usize]
     }
 
@@ -116,6 +117,12 @@ impl NamePool {
 }
 
 impl Document {
+    /// Mutable access to this document's name pool (attribute construction).
+    #[inline]
+    pub fn name_pool_mut(&mut self) -> &mut NamePool {
+        &mut self.name_pool
+    }
+
     /// Interns an element name in this document's pool, returning its id.
     #[inline]
     pub fn intern_name(&mut self, name: &str) -> NameId {

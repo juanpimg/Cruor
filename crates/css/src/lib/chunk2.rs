@@ -14,14 +14,9 @@ pub(crate) mod tests_part1 {
     #[test]
     fn test_simple_selector_matches_dom_element() {
         let mut doc = Document::new();
-        let div = doc.create_element(
-            Namespace::Html,
-            "div",
-            vec![
-                Attribute::new("id", "main"),
-                Attribute::new("class", "container active"),
-            ],
-        );
+        let main_id = Attribute::new(doc.name_pool_mut(), "id", "main");
+        let container_class = Attribute::new(doc.name_pool_mut(), "class", "container active");
+        let div = doc.create_element(Namespace::Html, "div", vec![main_id, container_class]);
         doc.append_child(doc.root(), div);
 
         let sel = SimpleSelector {
@@ -119,14 +114,13 @@ pub(crate) mod tests_part1 {
     fn test_complex_selector_and_attribute_matching() {
         let mut doc = Document::new();
         let body = doc.create_element(Namespace::Html, "body", vec![]);
+        let container_id = Attribute::new(doc.name_pool_mut(), "id", "container");
+        let box_class = Attribute::new(doc.name_pool_mut(), "class", "box active");
+        let data_mode = Attribute::new(doc.name_pool_mut(), "data-mode", "test-case");
         let div = doc.create_element(
             Namespace::Html,
             "div",
-            vec![
-                Attribute::new("id", "container"),
-                Attribute::new("class", "box active"),
-                Attribute::new("data-mode", "test-case"),
-            ],
+            vec![container_id, box_class, data_mode],
         );
         let span = doc.create_element(Namespace::Html, "span", vec![]);
         doc.append_child(doc.root(), body);
@@ -182,14 +176,13 @@ pub(crate) mod tests_part1 {
     fn test_cascade_origin_and_importance() {
         let mut doc = Document::new();
         let body = doc.create_element(Namespace::Html, "body", vec![]);
+        let heading_id = Attribute::new(doc.name_pool_mut(), "id", "heading");
+        let title_class = Attribute::new(doc.name_pool_mut(), "class", "title main");
+        let h1_style = Attribute::new(doc.name_pool_mut(), "style", "color: red;");
         let h1 = doc.create_element(
             Namespace::Html,
             "h1",
-            vec![
-                Attribute::new("id", "heading"),
-                Attribute::new("class", "title main"),
-                Attribute::new("style", "color: red;"),
-            ],
+            vec![heading_id, title_class, h1_style],
         );
         doc.append_child(doc.root(), body);
         doc.append_child(body, h1);

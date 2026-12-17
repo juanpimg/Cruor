@@ -47,9 +47,8 @@ pub(super) fn handle_child_proxy_op(
             ) {
                 let value = args.get(1).map_or_else(String::new, |v| v.format(&vm.heap));
                 let mut guard = child_doc.lock().unwrap_or_else(PoisonError::into_inner);
-                if let Some(el) = guard.try_node_mut(node).and_then(|n| n.as_element_mut()) {
-                    el.set_attribute(Attribute::new(&name, &value), true);
-                }
+                let attr = Attribute::new(guard.name_pool_mut(), &name, &value);
+                guard.set_attribute(node, attr, true);
             }
             Value::Undefined
         }
@@ -62,7 +61,7 @@ pub(super) fn handle_child_proxy_op(
                 guard
                     .try_node(node)
                     .and_then(|n| n.as_element())
-                    .and_then(|e| e.get_attribute(&name))
+                    .and_then(|e| e.get_attribute(&guard, &name))
             });
             value.map_or(Value::Null, |v| Value::Str(vm.heap.intern(&v)))
         }

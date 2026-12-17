@@ -44,8 +44,11 @@ pub(crate) fn dom_outline(frame: &WebFrame) -> Vec<DomNode> {
         let node = doc.node(id);
         if let Some(element) = node.as_element() {
             let tag = doc.name_str(element.local_name).to_ascii_lowercase();
-            let mut label = element.get_attribute("id").unwrap_or_default().to_owned();
-            if let Some(class) = element.get_attribute("class")
+            let mut label = element
+                .get_attribute(doc, "id")
+                .unwrap_or_default()
+                .to_owned();
+            if let Some(class) = element.get_attribute(doc, "class")
                 && !class.trim().is_empty()
             {
                 if !label.is_empty() {

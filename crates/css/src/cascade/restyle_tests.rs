@@ -61,25 +61,22 @@ fn fixture() -> Fixture {
     let mut doc = Document::new();
     let html = doc.create_element(Namespace::Html, "html", vec![]);
     let body = doc.create_element(Namespace::Html, "body", vec![]);
-    let one = doc.create_element(
-        Namespace::Html,
-        "div",
-        vec![
-            Attribute::new("id", "one"),
-            Attribute::new("class", "a"),
-            Attribute::new("data-x", "1"),
-        ],
-    );
-    let inner = doc.create_element(
-        Namespace::Html,
-        "p",
-        vec![Attribute::new("id", "id"), Attribute::new("class", "b")],
-    );
-    let span = doc.create_element(Namespace::Html, "span", vec![Attribute::new("class", "b")]);
-    let two = doc.create_element(Namespace::Html, "div", vec![Attribute::new("id", "two")]);
-    let two_p = doc.create_element(Namespace::Html, "p", vec![Attribute::new("class", "a")]);
+    let one_id = Attribute::new(doc.name_pool_mut(), "id", "one");
+    let one_class = Attribute::new(doc.name_pool_mut(), "class", "a");
+    let one_data = Attribute::new(doc.name_pool_mut(), "data-x", "1");
+    let one = doc.create_element(Namespace::Html, "div", vec![one_id, one_class, one_data]);
+    let inner_id = Attribute::new(doc.name_pool_mut(), "id", "id");
+    let inner_class = Attribute::new(doc.name_pool_mut(), "class", "b");
+    let inner = doc.create_element(Namespace::Html, "p", vec![inner_id, inner_class]);
+    let span_class = Attribute::new(doc.name_pool_mut(), "class", "b");
+    let span = doc.create_element(Namespace::Html, "span", vec![span_class]);
+    let two_id = Attribute::new(doc.name_pool_mut(), "id", "two");
+    let two = doc.create_element(Namespace::Html, "div", vec![two_id]);
+    let two_p_class = Attribute::new(doc.name_pool_mut(), "class", "a");
+    let two_p = doc.create_element(Namespace::Html, "p", vec![two_p_class]);
     let section = doc.create_element(Namespace::Html, "section", vec![]);
-    let section_p = doc.create_element(Namespace::Html, "p", vec![Attribute::new("class", "b")]);
+    let section_p_class = Attribute::new(doc.name_pool_mut(), "class", "b");
+    let section_p = doc.create_element(Namespace::Html, "p", vec![section_p_class]);
     doc.append_child(doc.root(), html);
     doc.append_child(html, body);
     doc.append_child(body, one);
@@ -187,21 +184,16 @@ fn old_attribute(fixture: &Fixture, node: NodeId, name: &str) -> Option<String> 
         .doc
         .node(node)
         .as_element()
-        .and_then(|element| element.get_attribute(name))
+        .and_then(|element| element.get_attribute(&fixture.doc, name))
 }
 
 fn set_attr(doc: &mut Document, node: NodeId, name: &str, value: &str) {
-    doc.node_mut(node)
-        .as_element_mut()
-        .expect("fixture target is an element")
-        .set_attribute(Attribute::new(name, value), true);
+    let attr = Attribute::new(doc.name_pool_mut(), name, value);
+    doc.set_attribute(node, attr, true);
 }
 
 fn remove_attr(doc: &mut Document, node: NodeId, name: &str) {
-    doc.node_mut(node)
-        .as_element_mut()
-        .expect("fixture target is an element")
-        .remove_attribute(name);
+    doc.remove_attribute(node, name);
 }
 
 fn apply_edit(fixture: &mut Fixture, collection: &StyleCollection, edit: Edit) -> RestyleDamage {
@@ -225,11 +217,10 @@ fn apply_edit(fixture: &mut Fixture, collection: &StyleCollection, edit: Edit) -
         }
         Edit::AppendChild { target } => {
             let parent = fixture.node(target);
-            let child = fixture.doc.create_element(
-                Namespace::Html,
-                "p",
-                vec![Attribute::new("class", "b")],
-            );
+            let class_b = Attribute::new(fixture.doc.name_pool_mut(), "class", "b");
+            let child = fixture
+                .doc
+                .create_element(Namespace::Html, "p", vec![class_b]);
             fixture.doc.append_child(parent, child);
             damage.children_changed(collection, parent);
         }
@@ -287,11 +278,8 @@ fn deep_change_restyles_far_less_than_the_document() {
     doc.append_child(html, body);
     let mut deep = None;
     for row in 0..200 {
-        let div = doc.create_element(
-            Namespace::Html,
-            "div",
-            vec![Attribute::new("class", format!("row-{row}"))],
-        );
+        let row_class = Attribute::new(doc.name_pool_mut(), "class", format!("row-{row}"));
+        let div = doc.create_element(Namespace::Html, "div", vec![row_class]);
         let p = doc.create_element(Namespace::Html, "p", vec![]);
         let span = doc.create_element(Namespace::Html, "span", vec![]);
         doc.append_child(body, div);
@@ -327,8 +315,10 @@ fn sibling_combinators_restyle_later_siblings() {
     let html = doc.create_element(Namespace::Html, "html", vec![]);
     let body = doc.create_element(Namespace::Html, "body", vec![]);
     let first = doc.create_element(Namespace::Html, "div", vec![]);
-    let second = doc.create_element(Namespace::Html, "p", vec![Attribute::new("class", "b")]);
-    let third = doc.create_element(Namespace::Html, "p", vec![Attribute::new("class", "b")]);
+    let second_class = Attribute::new(doc.name_pool_mut(), "class", "b");
+    let second = doc.create_element(Namespace::Html, "p", vec![second_class]);
+    let third_class = Attribute::new(doc.name_pool_mut(), "class", "b");
+    let third = doc.create_element(Namespace::Html, "p", vec![third_class]);
     doc.append_child(doc.root(), html);
     doc.append_child(html, body);
     doc.append_child(body, first);

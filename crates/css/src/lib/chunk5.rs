@@ -64,21 +64,16 @@ pub(crate) mod tests_part4 {
         doc.append_child(html, body);
 
         // Inline `!important` beats an author `!important` declaration (inline specificity).
-        let important = doc.create_element(
-            Namespace::Html,
-            "div",
-            vec![Attribute::new("style", "color: red !important;")],
-        );
+        let important_style =
+            Attribute::new(doc.name_pool_mut(), "style", "color: red !important;");
+        let important = doc.create_element(Namespace::Html, "div", vec![important_style]);
         doc.append_child(body, important);
         let styles = resolve_document_styles(&doc, Some("div { color: blue !important; }"));
         assert_eq!(styles.get(&important).expect("style").color, Color::RED);
 
         // A normal inline declaration loses against an author `!important` declaration.
-        let normal = doc.create_element(
-            Namespace::Html,
-            "div",
-            vec![Attribute::new("style", "color: red;")],
-        );
+        let normal_style = Attribute::new(doc.name_pool_mut(), "style", "color: red;");
+        let normal = doc.create_element(Namespace::Html, "div", vec![normal_style]);
         doc.append_child(body, normal);
         let styles = resolve_document_styles(&doc, Some("div { color: blue !important; }"));
         assert_eq!(styles.get(&normal).expect("style").color, Color::BLUE);
@@ -95,17 +90,13 @@ pub(crate) mod tests_part4 {
         );
 
         // Attribute selectors: `~=`, `|=`, `^=`, `$=` and `*=` beyond the `=` already covered.
-        let element = doc.create_element(
-            Namespace::Html,
-            "p",
-            vec![
-                Attribute::new("data-words", "alpha beta"),
-                Attribute::new("lang", "en-US"),
-                Attribute::new("data-prefix", "megi-core"),
-                Attribute::new("data-suffix", "engine.css"),
-                Attribute::new("data-sub", "x-megi-y"),
-            ],
-        );
+        let words = Attribute::new(doc.name_pool_mut(), "data-words", "alpha beta");
+        let lang = Attribute::new(doc.name_pool_mut(), "lang", "en-US");
+        let prefix = Attribute::new(doc.name_pool_mut(), "data-prefix", "megi-core");
+        let suffix = Attribute::new(doc.name_pool_mut(), "data-suffix", "engine.css");
+        let sub = Attribute::new(doc.name_pool_mut(), "data-sub", "x-megi-y");
+        let element =
+            doc.create_element(Namespace::Html, "p", vec![words, lang, prefix, suffix, sub]);
         doc.append_child(body, element);
         for selector in [
             "[data-words~=\"beta\"]",

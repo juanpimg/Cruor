@@ -3013,6 +3013,24 @@ de en orden vertical). Diffs vs Chrome: example 0,8556% (0,5993), iana
 13,4366% (9,9219), tokio 12,4424% (11,5793); suma neta 26,735 frente a
 26,731 de la R109: sin mejora neta, revertido.
 
+### Ronda 112: core y consumidores — nombres de atributo internados (`NameId`)
+
+`Attribute.local_name` pasa de `String` a `NameId` contra el `NamePool`
+del documento (el mismo de la R105 para elementos). `ElementData` recibe
+`&Document` en sus lookups de atributo y las mutaciones se hacen con
+`Document::{get,set,remove}_attribute` (evitan el doble préstamo de
+`node_mut` + pool). Migrados core, html, css, layout, paint, display, js,
+render, webview, browser, rune y los harness. `import_shallow` remapea
+elemento y atributos al pool destino.
+
+Validación en la rama `attr-nameid-migration`: `cargo check --workspace
+--all-targets` **0 errores**; `cargo test --workspace --lib` sin fallos (18
+crates en verde); corpus **0/100** píxeles distintos e IANA/tokio
+byte-idénticos; dos muestras pareadas de IANA contra la R109:
+`decode_parse` −3,54/−2,65 ms de mediana, `styles` −1,44/+0,84 ms (neto
+neutro), `layout`/`paint` dentro del ruido. Los difs contra las capturas
+Chrome no cambian (salida píxel-idéntica).
+
 ### Fidelidad frente a otros navegadores (medido, sin cambio de código)
 
 Capturas a 1024×768 de Megi, Chrome 159 y Firefox 153 ESR sobre iana/tokio/

@@ -13,7 +13,7 @@ use megi_css::ComputedStyle;
 fn append(doc: &mut Document, parent: NodeId, name: &str, attrs: &[(&str, &str)]) -> NodeId {
     let attributes = attrs
         .iter()
-        .map(|(key, value)| Attribute::new(*key, *value))
+        .map(|(key, value)| Attribute::new(doc.name_pool_mut(), *key, *value))
         .collect();
     let id = doc.create_element(Namespace::Html, name, attributes);
     doc.append_child(parent, id);

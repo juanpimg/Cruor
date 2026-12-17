@@ -33,12 +33,12 @@ pub fn resolve_element_image_source(
                 .name_str(parent_el.local_name)
                 .eq_ignore_ascii_case("picture")
         });
-    if !in_picture && !img_el.has_attribute("srcset") {
-        let src = img_el.get_attribute("src")?;
+    if !in_picture && !img_el.has_attribute(document, "srcset") {
+        let src = img_el.get_attribute(document, "src")?;
         let src = src.trim();
         return (!src.is_empty()).then(|| (src.to_owned(), 1.0));
     }
-    let img_sizes = img_el.get_attribute("sizes");
+    let img_sizes = img_el.get_attribute(document, "sizes");
 
     // Check enclosing `<picture>` for preceding matching `<source>` siblings.
     if in_picture
@@ -62,7 +62,7 @@ pub fn resolve_element_image_source(
                 continue;
             }
             if let Some(media_attr) = source_el
-                .get_attribute("media")
+                .get_attribute(document, "media")
                 .map(|v| v.trim().to_owned())
                 && !media_attr.is_empty()
             {
@@ -71,21 +71,23 @@ pub fn resolve_element_image_source(
                     continue;
                 }
             }
-            if let Some(type_attr) = source_el.get_attribute("type").map(|v| v.trim().to_owned())
+            if let Some(type_attr) = source_el
+                .get_attribute(document, "type")
+                .map(|v| v.trim().to_owned())
                 && !type_attr.is_empty()
                 && !is_supported_image_mime(&type_attr)
             {
                 continue;
             }
             let Some(source_srcset) = source_el
-                .get_attribute("srcset")
+                .get_attribute(document, "srcset")
                 .map(|v| v.trim().to_owned())
                 .filter(|s| !s.is_empty())
             else {
                 continue;
             };
             let sizes = source_el
-                .get_attribute("sizes")
+                .get_attribute(document, "sizes")
                 .or_else(|| img_sizes.clone());
             if let Some(chosen) =
                 select_image_candidate(Some(&source_srcset), None, sizes.as_deref(), media, dpr)
@@ -96,8 +98,8 @@ pub fn resolve_element_image_source(
     }
 
     select_image_candidate(
-        img_el.get_attribute("srcset").as_deref(),
-        img_el.get_attribute("src").as_deref(),
+        img_el.get_attribute(document, "srcset").as_deref(),
+        img_el.get_attribute(document, "src").as_deref(),
         img_sizes.as_deref(),
         media,
         dpr,
@@ -168,8 +170,9 @@ struct ImageCandidate {
 ///
 /// Requires both the marker the inline-SVG pass sets and the SVG data-URL shape, so page
 /// authors cannot spoof the marker on a real image to escape the `max_images` budget (#2250).
-fn is_inline_svg_replacement(element: &ElementData, src: &str) -> bool {
-    element.get_attribute(INLINE_SVG_MARKER).is_some() && src.starts_with(INLINE_SVG_DATA_PREFIX)
+fn is_inline_svg_replacement(document: &Document, element: &ElementData, src: &str) -> bool {
+    element.get_attribute(document, INLINE_SVG_MARKER).is_some()
+        && src.starts_with(INLINE_SVG_DATA_PREFIX)
 }
 
 /// Real and synthetic image-reference counts for one document.
@@ -235,13 +238,16 @@ pub fn image_reference_bound(document: &Document) -> ImageReferenceBound {
                         .eq_ignore_ascii_case("picture")
                 })
         };
-        if !element.has_attribute("src") && !element.has_attribute("srcset") && !in_picture() {
+        if !element.has_attribute(document, "src")
+            && !element.has_attribute(document, "srcset")
+            && !in_picture()
+        {
             return true;
         }
-        let synthetic = element.has_attribute(INLINE_SVG_MARKER)
+        let synthetic = element.has_attribute(document, INLINE_SVG_MARKER)
             && element
-                .get_attribute("src")
-                .is_some_and(|src| is_inline_svg_replacement(element, &src));
+                .get_attribute(document, "src")
+                .is_some_and(|src| is_inline_svg_replacement(document, element, &src));
         if synthetic {
             bound.synthetic += 1;
         } else {
@@ -347,10 +353,10 @@ fn collect_image_candidates(
                     .eq_ignore_ascii_case("picture")
             });
         if !in_picture
-            && !element.has_attribute("srcset")
-            && !element.has_attribute(INLINE_SVG_MARKER)
+            && !element.has_attribute(document, "srcset")
+            && !element.has_attribute(document, INLINE_SVG_MARKER)
         {
-            let Some(units) = element.get_attribute_units("src") else {
+            let Some(units) = element.get_attribute_units(document, "src") else {
                 return true;
             };
             if units.iter().all(|&unit| unit < 0x80) {
@@ -372,7 +378,7 @@ fn collect_image_candidates(
             candidates.push(ImageCandidate {
                 node: node_id,
                 doc_index: candidates.len() as u32,
-                synthetic: is_inline_svg_replacement(element, &src),
+                synthetic: is_inline_svg_replacement(document, element, &src),
             });
         }
         true

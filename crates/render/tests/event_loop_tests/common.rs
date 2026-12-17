@@ -61,7 +61,7 @@ pub(crate) fn element_text(doc: &Document, wanted_id: &str) -> String {
     while let Some(node_id) = stack.pop() {
         let node = doc.node(node_id);
         if let Some(element) = node.as_element()
-            && element.get_attribute("id").as_deref() == Some(wanted_id)
+            && element.get_attribute(doc, "id").as_deref() == Some(wanted_id)
         {
             return collect_text(doc, node_id).trim().to_string();
         }

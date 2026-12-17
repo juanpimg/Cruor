@@ -99,7 +99,7 @@ fn select_label_stays_unmarked_and_unrelated_controls_generate_no_text() {
         };
         let el = out.document.node(id).as_element().expect("input element");
         let type_ = el
-            .get_attribute("type")
+            .get_attribute(&out.document, "type")
             .unwrap_or_else(|| "text".to_owned());
         assert!(
             box_.children.is_empty(),
@@ -118,7 +118,7 @@ fn replaced_input_by_id<'a>(
     if let BoxType::Replaced(node_id) = node.box_type
         && out.document.node(node_id).as_element().is_some_and(|el| {
             out.document.name_str(el.local_name) == "input"
-                && el.get_attribute("id").as_deref() == Some(id)
+                && el.get_attribute(&out.document, "id").as_deref() == Some(id)
         })
     {
         return Some(node);

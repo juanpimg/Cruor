@@ -224,8 +224,8 @@ fn test_clone_node_into_another_document() {
     let mut source = Document::new();
     let source_body = source.create_element(Namespace::Html, "body", vec![]);
     source.append_child(source.root(), source_body);
-    let source_div =
-        source.create_element(Namespace::Html, "div", vec![Attribute::new("id", "cloned")]);
+    let cloned_id_attr = Attribute::new(source.name_pool_mut(), "id", "cloned");
+    let source_div = source.create_element(Namespace::Html, "div", vec![cloned_id_attr]);
     let template = source.create_element(Namespace::Html, "template", vec![]);
     source.append_child(source_body, source_div);
     source.append_child(source_div, template);
@@ -244,7 +244,7 @@ fn test_clone_node_into_another_document() {
             .node(imported)
             .as_element()
             .unwrap()
-            .get_attribute("id"),
+            .get_attribute(&target, "id"),
         Some("cloned".to_owned())
     );
     target.append_child(target.root(), imported);

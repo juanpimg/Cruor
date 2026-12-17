@@ -271,7 +271,7 @@ impl AttributeSelector {
         let attr_val = el
             .attributes
             .iter()
-            .find(|a| a.local_name.eq_ignore_ascii_case(&self.name))
+            .find(|a| doc.name_str(a.local_name).eq_ignore_ascii_case(&self.name))
             .map(|a| a.value_str());
 
         let Some(val) = attr_val else {

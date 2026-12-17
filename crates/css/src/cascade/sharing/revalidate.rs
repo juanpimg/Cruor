@@ -154,14 +154,14 @@ fn count_context_diff(doc: &Document, node: NodeId, candidate: NodeId) {
                     crate::cascade::profile::bump(&crate::cascade::profile::SHARE_DIFF_TAG, 1);
                     return;
                 }
-                let class_a = ea.get_attribute("class");
-                let class_b = eb.get_attribute("class");
+                let class_a = ea.get_attribute(doc, "class");
+                let class_b = eb.get_attribute(doc, "class");
                 if class_a != class_b {
                     crate::cascade::profile::bump(&crate::cascade::profile::SHARE_DIFF_CLASS, 1);
                     return;
                 }
-                let id_a = ea.get_attribute("id");
-                let id_b = eb.get_attribute("id");
+                let id_a = ea.get_attribute(doc, "id");
+                let id_b = eb.get_attribute(doc, "id");
                 if id_a != id_b {
                     crate::cascade::profile::bump(&crate::cascade::profile::SHARE_DIFF_ID, 1);
                     return;

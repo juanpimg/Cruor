@@ -6,13 +6,12 @@ use megi_core::{Attribute, Document, Namespace, NodeId};
 use megi_css::{ComputedStyle, Display, Float, Length};
 use megi_layout::{BoxType, LayoutBox, Rect, layout_document};
 
-fn attr(name: &str, value: impl Into<String>) -> Attribute {
-    Attribute {
-        namespace: Namespace::None,
-        prefix: None,
-        local_name: name.into(),
-        value: value.into().encode_utf16().collect(),
-    }
+fn attr(doc: &mut Document, name: &str, value: impl Into<String>) -> Attribute {
+    Attribute::with_units(
+        doc.name_pool_mut(),
+        name,
+        value.into().encode_utf16().collect(),
+    )
 }
 
 fn block_style() -> ComputedStyle {
@@ -60,7 +59,8 @@ fn find(root: &LayoutBox, node: NodeId) -> Option<&LayoutBox> {
 fn a_floated_table_shrinks_to_its_cell_and_anchors_to_the_right_edge() {
     let (mut doc, mut styles, body) = setup();
 
-    let figure = element(&mut doc, body, "figure", vec![attr("id", "figure")]);
+    let figure_id = attr(&mut doc, "id", "figure");
+    let figure = element(&mut doc, body, "figure", vec![figure_id]);
     let mut figure_style = block_style();
     figure_style.display = Display::Table;
     figure_style.float = Float::Right;
@@ -76,12 +76,9 @@ fn a_floated_table_shrinks_to_its_cell_and_anchors_to_the_right_edge() {
     anchor_style.display = Display::Block;
     styles.insert(anchor, anchor_style);
 
-    let img = element(
-        &mut doc,
-        anchor,
-        "img",
-        vec![attr("width", "250"), attr("height", "246")],
-    );
+    let img_width = attr(&mut doc, "width", "250");
+    let img_height = attr(&mut doc, "height", "246");
+    let img = element(&mut doc, anchor, "img", vec![img_width, img_height]);
     let mut img_style = ComputedStyle::initial();
     img_style.display = Display::Inline;
     styles.insert(img, img_style);
@@ -96,7 +93,8 @@ fn a_floated_table_shrinks_to_its_cell_and_anchors_to_the_right_edge() {
         "Una ilustración de un mapa de la época con una leyenda larga que debería envolver.",
     );
 
-    let paragraph = element(&mut doc, body, "p", vec![attr("id", "paragraph")]);
+    let paragraph_id = attr(&mut doc, "id", "paragraph");
+    let paragraph = element(&mut doc, body, "p", vec![paragraph_id]);
     styles.insert(paragraph, block_style());
     doc.append_text(
         paragraph,

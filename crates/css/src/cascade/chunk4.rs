@@ -359,27 +359,22 @@ mod subset_resolution_tests {
         let mut doc = Document::new();
         let html = doc.create_element(megi_core::Namespace::Html, "html", vec![]);
         let body = doc.create_element(megi_core::Namespace::Html, "body", vec![]);
+        let wrap_class = megi_core::Attribute::new(doc.name_pool_mut(), "class", "wrap");
+        let wrap_style = megi_core::Attribute::new(
+            doc.name_pool_mut(),
+            "style",
+            "color: rgb(1, 2, 3); font-size: 2rem",
+        );
         let wrap = doc.create_element(
             megi_core::Namespace::Html,
             "div",
-            vec![
-                megi_core::Attribute::new("class", "wrap"),
-                megi_core::Attribute::new("style", "color: rgb(1, 2, 3); font-size: 2rem"),
-            ],
+            vec![wrap_class, wrap_style],
         );
-        let svg = doc.create_element(
-            megi_core::Namespace::Svg,
-            "svg",
-            vec![
-                megi_core::Attribute::new("class", "icon"),
-                megi_core::Attribute::new("width", "16"),
-            ],
-        );
-        let unrelated = doc.create_element(
-            megi_core::Namespace::Html,
-            "p",
-            vec![megi_core::Attribute::new("class", "other")],
-        );
+        let svg_class = megi_core::Attribute::new(doc.name_pool_mut(), "class", "icon");
+        let svg_width = megi_core::Attribute::new(doc.name_pool_mut(), "width", "16");
+        let svg = doc.create_element(megi_core::Namespace::Svg, "svg", vec![svg_class, svg_width]);
+        let other_class = megi_core::Attribute::new(doc.name_pool_mut(), "class", "other");
+        let unrelated = doc.create_element(megi_core::Namespace::Html, "p", vec![other_class]);
         doc.append_child(doc.root(), html);
         doc.append_child(html, body);
         doc.append_child(body, wrap);

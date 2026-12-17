@@ -337,15 +337,13 @@ fn test_css_parsed_filter_and_blend_render_end_to_end() {
     let mut document = Document::new();
     let html = document.create_element(Namespace::Html, "html", vec![]);
     let body = document.create_element(Namespace::Html, "body", vec![]);
-    let node = document.create_element(
-        Namespace::Html,
-        "div",
-        vec![Attribute::new(
-            "style",
-            "width: 20px; height: 20px; background-color: #ff0000; \
-             filter: grayscale(1); mix-blend-mode: normal;",
-        )],
+    let style = Attribute::new(
+        document.name_pool_mut(),
+        "style",
+        "width: 20px; height: 20px; background-color: #ff0000; \
+         filter: grayscale(1); mix-blend-mode: normal;",
     );
+    let node = document.create_element(Namespace::Html, "div", vec![style]);
     document.append_child(document.root(), html);
     document.append_child(html, body);
     document.append_child(body, node);

@@ -114,24 +114,27 @@ pub(super) fn handle_shadow_api(
             })
         }
         453 => {
-            let slot = lock()
-                .try_node(nid)
-                .and_then(|node| node.as_element())
-                .and_then(|element| element.get_attribute("slot"))
-                .unwrap_or_default()
-                .to_owned();
+            let slot = {
+                let guard = lock();
+                guard
+                    .try_node(nid)
+                    .and_then(|node| node.as_element())
+                    .and_then(|element| element.get_attribute(&guard, "slot"))
+                    .unwrap_or_default()
+                    .to_owned()
+            };
             Value::Str(heap.intern(&slot))
         }
         454 => {
             let value = args
                 .first()
                 .map_or_else(String::new, |arg| arg.format(heap));
-            if let Some(element) = lock().try_node_mut(nid).and_then(|n| n.as_element_mut()) {
-                if value.is_empty() {
-                    element.remove_attribute("slot");
-                } else {
-                    element.set_attribute(Attribute::new("slot", &value), true);
-                }
+            let mut guard = lock();
+            if value.is_empty() {
+                guard.remove_attribute(nid, "slot");
+            } else {
+                let attr = Attribute::new(guard.name_pool_mut(), "slot", &value);
+                guard.set_attribute(nid, attr, true);
             }
             Value::Undefined
         }

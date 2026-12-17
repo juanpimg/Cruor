@@ -59,6 +59,7 @@ mod validation;
 #[cfg(test)]
 mod unit_tests;
 
+pub use document::name_pool::NamePool;
 pub use geometry::{Dimensions, EdgeSizes, Rect};
 pub use iter::{AncestorsIter, ChildrenIter, DescendantsIter};
 pub use node::{
@@ -251,8 +252,7 @@ fn node_payload_bytes(node: &Node) -> usize {
                 + element.prefix.as_ref().map_or(0, String::capacity)
                 + element.attributes.capacity() * std::mem::size_of::<Attribute>();
             for attribute in &element.attributes {
-                bytes += attribute.local_name.capacity()
-                    + attribute.value.capacity()
+                bytes += attribute.value.capacity()
                     + attribute.prefix.as_ref().map_or(0, String::capacity);
             }
             bytes

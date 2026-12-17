@@ -134,7 +134,7 @@ pub(super) fn can_share(
     }
     // Identical attribute lists make the second id/modal scan redundant.
     // An id makes the element a unique match target (Servo/Gecko never share ids).
-    if element.get_attribute("id").is_some() {
+    if element.get_attribute(doc, "id").is_some() {
         return false;
     }
     // Modal dialogs also compute a `::backdrop` colour outside the record.

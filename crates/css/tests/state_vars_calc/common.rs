@@ -13,7 +13,7 @@ pub(crate) fn append(
 ) -> NodeId {
     let attributes = attrs
         .iter()
-        .map(|(key, value)| Attribute::new(*key, *value))
+        .map(|(key, value)| Attribute::new(doc.name_pool_mut(), *key, *value))
         .collect();
     let id = doc.create_element(Namespace::Html, name, attributes);
     doc.append_child(parent, id);
@@ -37,7 +37,7 @@ pub(crate) fn find_id(doc: &Document, id: &str) -> NodeId {
         .find(|node| {
             doc.node(*node)
                 .as_element()
-                .and_then(|element| element.get_attribute("id"))
+                .and_then(|element| element.get_attribute(doc, "id"))
                 == Some(id.to_owned())
         })
         .expect("element id")

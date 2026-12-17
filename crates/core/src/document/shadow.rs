@@ -76,7 +76,12 @@ impl Document {
         {
             return None;
         }
-        Some(element.get_attribute("name").unwrap_or_default().to_owned())
+        Some(
+            element
+                .get_attribute(self, "name")
+                .unwrap_or_default()
+                .to_owned(),
+        )
     }
 
     /// Root of the tree containing `node` (the document root or a shadow root).
@@ -101,9 +106,12 @@ impl Document {
     /// Slot name requested by a slotable node (element or text) through `slot`.
     fn slotable_requested_name(&self, node: NodeId) -> Option<String> {
         match &self.try_node(node)?.kind {
-            NodeKind::Element(element) => {
-                Some(element.get_attribute("slot").unwrap_or_default().to_owned())
-            }
+            NodeKind::Element(element) => Some(
+                element
+                    .get_attribute(self, "slot")
+                    .unwrap_or_default()
+                    .to_owned(),
+            ),
             NodeKind::Text(_) => Some(String::new()),
             _ => None,
         }

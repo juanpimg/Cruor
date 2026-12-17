@@ -41,7 +41,7 @@ fn attribute(output: &megi_render::RenderOutput, id: &str, name: &str) -> Option
     document
         .try_node(node)
         .and_then(|node| node.as_element())
-        .and_then(|element| element.get_attribute(name))
+        .and_then(|element| element.get_attribute(document, name))
 }
 
 /// Dark pixels in the top band, i.e. the glyphs of the hero heading.
@@ -91,7 +91,7 @@ fn defining_a_custom_element_upgrades_the_incumbent_and_reveals_the_hero() {
             document
                 .try_node(*node)
                 .and_then(|node| node.as_element())
-                .and_then(|element| element.get_attribute("data-content").map(|_| ()))
+                .and_then(|element| element.get_attribute(document, "data-content").map(|_| ()))
                 .is_some()
         })
         .count();
@@ -140,7 +140,7 @@ fn a_connected_custom_element_added_later_also_starts() {
         .and_then(|host| output.document.children(host).next())
         .and_then(|child| output.document.try_node(child))
         .and_then(|node| node.as_element())
-        .and_then(|element| element.get_attribute("data-started"));
+        .and_then(|element| element.get_attribute(&output.document, "data-started"));
     assert_eq!(
         started,
         Some("1".to_owned()),
@@ -197,10 +197,10 @@ fn reactions_queue_drains_after_a_nested_insertion() {
         let Some(element) = document.try_node(child).and_then(|node| node.as_element()) else {
             continue;
         };
-        if element.has_attribute("data-outer") {
+        if element.has_attribute(document, "data-outer") {
             outers += 1;
         }
-        if element.has_attribute("data-inner") {
+        if element.has_attribute(document, "data-inner") {
             inners += 1;
         }
     }

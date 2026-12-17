@@ -90,7 +90,7 @@ fn collect_candidates(
         let matches = match extends {
             Some(ext) => {
                 doc.name_str(element.local_name).eq_ignore_ascii_case(ext)
-                    && element.get_attribute("is").as_deref() == Some(name)
+                    && element.get_attribute(doc, "is").as_deref() == Some(name)
             }
             None => doc.name_str(element.local_name) == name,
         };
@@ -132,7 +132,7 @@ fn definition_matches(
     match &definition.extends {
         Some(base) => {
             doc.name_str(element.local_name).eq_ignore_ascii_case(base)
-                && element.get_attribute("is").as_deref() == Some(definition.name.as_str())
+                && element.get_attribute(doc, "is").as_deref() == Some(definition.name.as_str())
         }
         None => doc
             .name_str(element.local_name)

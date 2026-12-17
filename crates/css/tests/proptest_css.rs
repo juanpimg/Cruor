@@ -13,14 +13,9 @@ fn sample_document() -> Document {
     let mut doc = Document::new();
     let html = doc.create_element(Namespace::Html, "html", vec![]);
     let body = doc.create_element(Namespace::Html, "body", vec![]);
-    let div = doc.create_element(
-        Namespace::Html,
-        "div",
-        vec![
-            Attribute::new("id", "main"),
-            Attribute::new("class", "box active"),
-        ],
-    );
+    let div_id = Attribute::new(doc.name_pool_mut(), "id", "main");
+    let div_class = Attribute::new(doc.name_pool_mut(), "class", "box active");
+    let div = doc.create_element(Namespace::Html, "div", vec![div_id, div_class]);
     let span = doc.create_element(Namespace::Html, "span", vec![]);
     doc.append_child(doc.root(), html);
     doc.append_child(html, body);

@@ -27,14 +27,9 @@ fn doc_with_p(style_attr: &str, text: &str) -> (Document, megi_core::NodeId) {
     let mut doc = Document::new();
     let html = doc.create_element(Namespace::Html, "html", vec![]);
     let body = doc.create_element(Namespace::Html, "body", vec![]);
-    let p = doc.create_element(
-        Namespace::Html,
-        "p",
-        vec![
-            Attribute::new("id", "target"),
-            Attribute::new("style", style_attr),
-        ],
-    );
+    let target_id = Attribute::new(doc.name_pool_mut(), "id", "target");
+    let target_style = Attribute::new(doc.name_pool_mut(), "style", style_attr);
+    let p = doc.create_element(Namespace::Html, "p", vec![target_id, target_style]);
     let txt = doc.create_text_node(text);
     doc.append_child(doc.root(), html);
     doc.append_child(html, body);
@@ -48,8 +43,10 @@ fn css_direction_rtl_inherits_and_resolves_start_end_text_align() {
     let mut doc = Document::new();
     let html = doc.create_element(Namespace::Html, "html", vec![]);
     let body = doc.create_element(Namespace::Html, "body", vec![]);
-    let parent = doc.create_element(Namespace::Html, "div", vec![Attribute::new("id", "parent")]);
-    let child = doc.create_element(Namespace::Html, "span", vec![Attribute::new("id", "child")]);
+    let hoisted_attr_3 = Attribute::new(doc.name_pool_mut(), "id", "parent");
+    let parent = doc.create_element(Namespace::Html, "div", vec![hoisted_attr_3]);
+    let hoisted_attr_4 = Attribute::new(doc.name_pool_mut(), "id", "child");
+    let child = doc.create_element(Namespace::Html, "span", vec![hoisted_attr_4]);
     doc.append_child(doc.root(), html);
     doc.append_child(html, body);
     doc.append_child(body, parent);

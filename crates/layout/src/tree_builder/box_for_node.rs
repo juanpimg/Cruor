@@ -93,7 +93,7 @@ pub(super) fn build_box_for_node(
             let broken_failure = is_replaced_tag
                 && super::broken_image::is_broken_image(node_id, &tag, replaced_sizes);
             let broken_icon_size = broken_failure
-                .then(|| super::broken_image::broken_icon_intrinsic(node))
+                .then(|| super::broken_image::broken_icon_intrinsic(doc, node))
                 .flatten();
             let broken_image = broken_failure && broken_icon_size.is_none();
 
@@ -294,7 +294,7 @@ pub(super) fn build_box_for_node(
 
             // The broken-image label reserves Chrome's 16 px icon as an em space.
             if broken_image {
-                let label = super::broken_image::broken_image_label(node);
+                let label = super::broken_image::broken_image_label(doc, node);
                 if !label.is_empty() {
                     raw_children.push(generated_text_box(
                         &label,
@@ -395,8 +395,8 @@ pub(super) fn build_box_for_node(
                 && doc
                     .name_str(element.local_name)
                     .eq_ignore_ascii_case("dialog")
-                && element.get_attribute("open").is_some()
-                && let Some(modal_attr) = element.get_attribute("data-megi-modal")
+                && element.get_attribute(doc, "open").is_some()
+                && let Some(modal_attr) = element.get_attribute(doc, "data-megi-modal")
             {
                 layout_box.is_top_layer = true;
                 layout_box.top_layer_order = modal_attr.trim().parse::<u32>().unwrap_or(0);
@@ -413,13 +413,13 @@ pub(super) fn build_box_for_node(
                     .filter(|element| !element.attributes.is_empty())
                 {
                     layout_box.colspan = element
-                        .get_attribute("colspan")
+                        .get_attribute(doc, "colspan")
                         .and_then(|value| value.trim().parse::<usize>().ok())
                         .unwrap_or(1)
                         .clamp(1, 1000) as u16;
                     // HTML §table.attr.rowspan: 0 is treated as 1; upper bound 65534.
                     layout_box.rowspan = element
-                        .get_attribute("rowspan")
+                        .get_attribute(doc, "rowspan")
                         .and_then(|value| value.trim().parse::<usize>().ok())
                         .map_or(1, |value| value.clamp(1, 65534) as u16);
                 }
@@ -435,7 +435,7 @@ pub(super) fn build_box_for_node(
                 // the intrinsic width must fit the label or it clips (#2247).
                 let label_width = element
                     .map(|el| {
-                        el.get_attribute("type")
+                        el.get_attribute(doc, "type")
                             .unwrap_or_default()
                             .trim()
                             .to_ascii_lowercase()
@@ -448,7 +448,7 @@ pub(super) fn build_box_for_node(
                     })
                     .or_else(|| select_content.as_ref().map(|(_, width)| *width));
                 layout_box.intrinsic_size = Some(from_api.unwrap_or_else(|| {
-                    super::replaced_size::intrinsic_size(&tag, element, label_width)
+                    super::replaced_size::intrinsic_size(doc, &tag, element, label_width)
                 }));
                 if let Some(icon_size) = broken_icon_size {
                     layout_box.intrinsic_size = Some(icon_size);

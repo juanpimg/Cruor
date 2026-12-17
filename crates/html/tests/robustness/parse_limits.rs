@@ -89,7 +89,7 @@ fn attribute_limit_truncates_element_attributes() {
     }
     let anchor_attributes = anchor_attributes.expect("anchor element must exist");
     assert_eq!(anchor_attributes.len(), 8);
-    assert_eq!(anchor_attributes[0].local_name, "b0");
+    assert_eq!(doc.name_str(anchor_attributes[0].local_name), "b0");
 }
 
 #[test]

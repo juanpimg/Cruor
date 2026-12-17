@@ -44,21 +44,16 @@ fn distributes_light_children_to_matching_slots() {
     let host = doc.create_element(Namespace::Html, "div", vec![]);
     let root = doc.attach_shadow(host, ShadowRootMode::Open).unwrap();
     let default_slot = doc.create_element(Namespace::Html, "slot", vec![]);
-    let title_slot = doc.create_element(
-        Namespace::Html,
-        "slot",
-        vec![Attribute::new("name", "title")],
-    );
+    let name_title = Attribute::new(doc.name_pool_mut(), "name", "title");
+    let title_slot = doc.create_element(Namespace::Html, "slot", vec![name_title]);
     doc.append_child(root, default_slot);
     doc.append_child(root, title_slot);
     let span = doc.create_element(Namespace::Html, "span", vec![]);
     let text = doc.create_text_node("hello");
-    let named = doc.create_element(Namespace::Html, "b", vec![Attribute::new("slot", "title")]);
-    let unmatched = doc.create_element(
-        Namespace::Html,
-        "i",
-        vec![Attribute::new("slot", "unknown")],
-    );
+    let slot_title = Attribute::new(doc.name_pool_mut(), "slot", "title");
+    let named = doc.create_element(Namespace::Html, "b", vec![slot_title]);
+    let slot_unknown = Attribute::new(doc.name_pool_mut(), "slot", "unknown");
+    let unmatched = doc.create_element(Namespace::Html, "i", vec![slot_unknown]);
     for child in [span, text, named, unmatched] {
         doc.append_child(host, child);
     }
@@ -155,16 +150,14 @@ fn manual_slot_assignment_overrides_automatic_distribution() {
     let mut doc = Document::new();
     let host = doc.create_element(Namespace::Html, "div", vec![]);
     let root = doc.attach_shadow(host, ShadowRootMode::Open).unwrap();
-    let named = doc.create_element(
-        Namespace::Html,
-        "slot",
-        vec![Attribute::new("name", "title")],
-    );
+    let name_title = Attribute::new(doc.name_pool_mut(), "name", "title");
+    let named = doc.create_element(Namespace::Html, "slot", vec![name_title]);
     let default_slot = doc.create_element(Namespace::Html, "slot", vec![]);
     doc.append_child(root, named);
     doc.append_child(root, default_slot);
     let span = doc.create_element(Namespace::Html, "span", vec![]);
-    let bold = doc.create_element(Namespace::Html, "b", vec![Attribute::new("slot", "title")]);
+    let slot_title = Attribute::new(doc.name_pool_mut(), "slot", "title");
+    let bold = doc.create_element(Namespace::Html, "b", vec![slot_title]);
     doc.append_child(host, span);
     doc.append_child(host, bold);
     // `named.assign(span)` claims the span before automatic distribution.
@@ -228,11 +221,8 @@ fn composed_children_keep_unassigned_light_children_out_and_use_fallback() {
     let mut doc = Document::new();
     let host = doc.create_element(Namespace::Html, "div", vec![]);
     let root = doc.attach_shadow(host, ShadowRootMode::Open).unwrap();
-    let slot = doc.create_element(
-        Namespace::Html,
-        "slot",
-        vec![Attribute::new("name", "named")],
-    );
+    let name_named = Attribute::new(doc.name_pool_mut(), "name", "named");
+    let slot = doc.create_element(Namespace::Html, "slot", vec![name_named]);
     doc.append_child(root, slot);
     let fallback = doc.create_element(Namespace::Html, "b", vec![]);
     doc.append_child(slot, fallback);

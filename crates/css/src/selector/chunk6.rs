@@ -9,7 +9,7 @@ pub(crate) fn matches_language(doc: &Document, node_id: NodeId, ranges: &[String
     let mut current = Some(node_id);
     while let Some(id) = current {
         if let Some(element) = doc.node(id).as_element()
-            && let Some(lang) = element.get_attribute("lang")
+            && let Some(lang) = element.get_attribute(doc, "lang")
         {
             let language = lang.trim().to_ascii_lowercase();
             return ranges.iter().any(|range| {
@@ -39,10 +39,10 @@ pub(crate) fn is_hyperlink(doc: &Document, node_id: NodeId) -> bool {
         _ => return false,
     };
     named
-        && element
-            .attributes
-            .iter()
-            .any(|attribute| attribute.local_name.eq_ignore_ascii_case("href"))
+        && element.attributes.iter().any(|attribute| {
+            doc.name_str(attribute.local_name)
+                .eq_ignore_ascii_case("href")
+        })
 }
 
 /// Selectors Level 4 §5.4 with WHATWG HTML §4.13.5: returns whether the element is *defined*.
@@ -262,7 +262,8 @@ pub(crate) mod id_list_tests {
         let mut doc = Document::new();
         let html = doc.create_element(Namespace::Html, "html", Vec::new());
         doc.append_child(doc.root(), html);
-        let div = doc.create_element(Namespace::Html, "div", vec![Attribute::new("id", id)]);
+        let id_attr = Attribute::new(doc.name_pool_mut(), "id", id);
+        let div = doc.create_element(Namespace::Html, "div", vec![id_attr]);
         doc.append_child(html, div);
         (doc, div)
     }
@@ -433,11 +434,8 @@ mod slotted_tests {
         let host = doc.create_element(Namespace::Html, "div", Vec::new());
         doc.append_child(html, host);
         let root = doc.attach_shadow(host, mode).unwrap();
-        let slot = doc.create_element(
-            Namespace::Html,
-            "slot",
-            vec![Attribute::new("class", "named")],
-        );
+        let named_class = Attribute::new(doc.name_pool_mut(), "class", "named");
+        let slot = doc.create_element(Namespace::Html, "slot", vec![named_class]);
         doc.append_child(root, slot);
         let span = doc.create_element(Namespace::Html, "span", Vec::new());
         let bold = doc.create_element(Namespace::Html, "b", Vec::new());

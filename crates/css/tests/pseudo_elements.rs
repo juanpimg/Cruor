@@ -104,14 +104,9 @@ fn pseudo_element_cascade_inheritance_specificity_and_layers() {
     let mut doc = Document::new();
     let html = doc.create_element(Namespace::Html, "html", vec![]);
     let body = doc.create_element(Namespace::Html, "body", vec![]);
-    let box_el = doc.create_element(
-        Namespace::Html,
-        "div",
-        vec![
-            Attribute::new("class", "card"),
-            Attribute::new("data-badge", "NEW"),
-        ],
-    );
+    let class_card = Attribute::new(doc.name_pool_mut(), "class", "card");
+    let data_badge = Attribute::new(doc.name_pool_mut(), "data-badge", "NEW");
+    let box_el = doc.create_element(Namespace::Html, "div", vec![class_card, data_badge]);
     let plain_span = doc.create_element(Namespace::Html, "span", vec![]);
     doc.append_child(doc.root(), html);
     doc.append_child(html, body);

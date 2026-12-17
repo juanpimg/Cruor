@@ -129,10 +129,10 @@ pub(super) fn call_extended_tree(
                         .and_then(|n| n.as_element())
                         .filter(|el| {
                             doc.name_str(el.local_name).eq_ignore_ascii_case("script")
-                                && el.get_attribute("nomodule").is_none()
+                                && el.get_attribute(&doc, "nomodule").is_none()
                         })
                         .map(|el| {
-                            let src = el.get_attribute("src");
+                            let src = el.get_attribute(&doc, "src");
                             let text = if src.is_none() {
                                 doc.text_content(inserted)
                             } else {
@@ -143,9 +143,9 @@ pub(super) fn call_extended_tree(
                                 src,
                                 text,
                                 is_module: el
-                                    .get_attribute("type")
+                                    .get_attribute(&doc, "type")
                                     .is_some_and(|t| t.eq_ignore_ascii_case("module")),
-                                integrity: el.get_attribute("integrity"),
+                                integrity: el.get_attribute(&doc, "integrity"),
                             }
                         })
                 };

@@ -289,11 +289,14 @@ fn call_node(
                 1211 => "href",
                 _ => "type",
             };
-            let s = lock()
-                .try_node(nid)
-                .and_then(|n| n.as_element())
-                .and_then(|e| e.get_attribute(attr))
-                .unwrap_or_default();
+            let s = {
+                let guard = lock();
+                guard
+                    .try_node(nid)
+                    .and_then(|n| n.as_element())
+                    .and_then(|e| e.get_attribute(&guard, attr))
+                    .unwrap_or_default()
+            };
             Value::Str(heap.intern(&s))
         }
         318 | 320 | 335 | 337 | 1203 | 1205 | 1212 => {
@@ -307,9 +310,15 @@ fn call_node(
                 _ => "type",
             };
             let val = args.first().map_or_else(String::new, |v| v.format(heap));
-            if let Some(el) = lock().try_node_mut(nid).and_then(|n| n.as_element_mut()) {
-                el.set_attribute(Attribute::new(attr, &val), true);
-            }
+            let mut guard = lock();
+            let name = guard.name_pool_mut().intern(attr);
+            let attribute = Attribute {
+                namespace: megi_core::Namespace::None,
+                prefix: None,
+                local_name: name,
+                value: val.encode_utf16().collect(),
+            };
+            guard.set_attribute(nid, attribute, true);
             Value::Undefined
         }
         321 => {
@@ -351,10 +360,10 @@ fn call_node(
             let Some(attr) = args.first().map(|v| v.format(heap)) else {
                 return Value::Null;
             };
-            lock()
-                .try_node(nid)
+            let doc = lock();
+            doc.try_node(nid)
                 .and_then(|n| n.as_element())
-                .and_then(|e| e.get_attribute_units(&attr))
+                .and_then(|e| e.get_attribute_units(&doc, &attr))
                 .map_or(Value::Null, |units| Value::Str(heap.intern_units(units)))
         }
         327 => {
@@ -368,10 +377,9 @@ fn call_node(
                 let old = doc
                     .try_node(nid)
                     .and_then(|n| n.as_element())
-                    .and_then(|e| e.get_attribute_units(&k).map(<[u16]>::to_vec));
-                if let Some(el) = doc.try_node_mut(nid).and_then(|n| n.as_element_mut()) {
-                    el.set_attribute(Attribute::new_units(&k, &v_units), true);
-                }
+                    .and_then(|e| e.get_attribute_units(&doc, &k).map(<[u16]>::to_vec));
+                let attribute = Attribute::with_units(doc.name_pool_mut(), &k, v_units.clone());
+                doc.set_attribute(nid, attribute, true);
                 super::dom_upgrade::queue_attribute_changed(
                     &doc,
                     nid,
@@ -390,10 +398,8 @@ fn call_node(
                 let old = doc
                     .try_node(nid)
                     .and_then(|n| n.as_element())
-                    .and_then(|e| e.get_attribute_units(&k).map(<[u16]>::to_vec));
-                if let Some(el) = doc.try_node_mut(nid).and_then(|n| n.as_element_mut()) {
-                    el.remove_attribute(&k);
-                }
+                    .and_then(|e| e.get_attribute_units(&doc, &k).map(<[u16]>::to_vec));
+                doc.remove_attribute(nid, &k);
                 super::dom_upgrade::queue_attribute_changed(
                     &doc,
                     nid,
@@ -407,10 +413,10 @@ fn call_node(
             Value::Undefined
         }
         329 => Value::Bool(args.first().map(|v| v.format(heap)).is_some_and(|k| {
-            lock()
-                .try_node(nid)
+            let doc = lock();
+            doc.try_node(nid)
                 .and_then(|n| n.as_element())
-                .is_some_and(|e| e.get_attribute(&k).is_some())
+                .is_some_and(|e| e.get_attribute(&doc, &k).is_some())
         })),
         330 => {
             let Some(child_val) = args.first().copied() else {
@@ -451,13 +457,13 @@ fn call_node(
                 #[cfg(feature = "native-vm")]
                 if let Some(el) = doc.try_node(cid).and_then(|n| n.as_element())
                     && doc.name_str(el.local_name).eq_ignore_ascii_case("script")
-                    && el.get_attribute("nomodule").is_none()
+                    && el.get_attribute(&doc, "nomodule").is_none()
                 {
-                    let src = el.get_attribute("src");
+                    let src = el.get_attribute(&doc, "src");
                     let is_module = el
-                        .get_attribute("type")
+                        .get_attribute(&doc, "type")
                         .is_some_and(|t| t.eq_ignore_ascii_case("module"));
-                    let integrity = el.get_attribute("integrity");
+                    let integrity = el.get_attribute(&doc, "integrity");
                     let text = if src.is_none() {
                         doc.text_content(cid)
                     } else {

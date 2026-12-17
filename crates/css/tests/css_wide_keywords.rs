@@ -13,7 +13,7 @@ fn rgb(r: u8, g: u8, b: u8) -> Color {
 fn element(doc: &mut Document, parent: NodeId, name: &str, attrs: &[(&str, &str)]) -> NodeId {
     let attributes = attrs
         .iter()
-        .map(|(key, value)| Attribute::new(*key, *value))
+        .map(|(key, value)| Attribute::new(doc.name_pool_mut(), *key, *value))
         .collect();
     let node = doc.create_element(Namespace::Html, name, attributes);
     doc.append_child(parent, node);

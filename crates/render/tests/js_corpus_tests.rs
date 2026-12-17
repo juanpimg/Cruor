@@ -138,7 +138,7 @@ fn result_text(output: &RenderOutput, id: &str) -> String {
             document
                 .node(*node_id)
                 .as_element()
-                .is_some_and(|element| element.get_attribute("id").as_deref() == Some(id))
+                .is_some_and(|element| element.get_attribute(document, "id").as_deref() == Some(id))
         })
         .unwrap_or_else(|| panic!("corpus fixture element #{id} missing"));
     document.text_content(node)

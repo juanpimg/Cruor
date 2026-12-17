@@ -123,13 +123,13 @@ impl CompoundSelector {
         }
 
         if let Some(expected_id) = self.id.as_deref()
-            && el.get_attribute("id").as_deref() != Some(expected_id)
+            && el.get_attribute(doc, "id").as_deref() != Some(expected_id)
         {
             return false;
         }
 
         if !self.classes.is_empty() {
-            let Some(class_attr) = el.get_attribute("class") else {
+            let Some(class_attr) = el.get_attribute(doc, "class") else {
                 return false;
             };
             // Class names are case-sensitive, HTML included (Selectors 4 §6.6): only

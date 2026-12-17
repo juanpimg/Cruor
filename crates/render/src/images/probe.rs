@@ -56,7 +56,7 @@ pub(crate) fn collect_probe_requests(
         let use_cors = document
             .try_node(node_id)
             .and_then(|node| node.as_element())
-            .is_some_and(|element| element.has_attribute("crossorigin"));
+            .is_some_and(|element| element.has_attribute(document, "crossorigin"));
         requests.push((node_id, url, density, use_cors));
     }
     requests.truncate(limits.max_images);

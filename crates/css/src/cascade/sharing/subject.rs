@@ -25,7 +25,7 @@ pub(super) fn subject_key(doc: &Document, node: NodeId, state: u8) -> u64 {
     subject_mix(&mut hash, element.attributes.len() as u64);
     for attribute in &element.attributes {
         subject_mix(&mut hash, attribute.namespace as u64);
-        subject_text(&mut hash, &attribute.local_name);
+        subject_mix(&mut hash, u64::from(attribute.local_name.0));
         subject_units(&mut hash, &attribute.value);
     }
     hash
@@ -142,7 +142,7 @@ pub(super) fn state_mask(doc: &Document, node: NodeId) -> u8 {
             if attribute.prefix.is_some() {
                 continue;
             }
-            let name = attribute.local_name.as_str();
+            let name = doc.name_str(attribute.local_name);
             if !name
                 .as_bytes()
                 .first()

@@ -48,7 +48,7 @@ impl Document {
         self.descendants(self.root).find(|&node_id| {
             self.try_node(node_id).is_some_and(|node| {
                 node.as_element()
-                    .and_then(|element| element.get_attribute("id"))
+                    .and_then(|element| element.get_attribute(self, "id"))
                     .is_some_and(|value| value == id)
             })
         })
@@ -92,7 +92,7 @@ impl Document {
             .filter(|&node_id| {
                 self.try_node(node_id).is_some_and(|node| {
                     node.as_element()
-                        .and_then(|element| element.get_attribute("class"))
+                        .and_then(|element| element.get_attribute(self, "class"))
                         .is_some_and(|classes| {
                             let available: Vec<&str> = classes.split_ascii_whitespace().collect();
                             wanted.iter().all(|class| available.contains(class))
@@ -114,7 +114,7 @@ impl Document {
                     node.as_element().is_some_and(|element| {
                         element.namespace == Namespace::Html
                             && element
-                                .get_attribute("name")
+                                .get_attribute(self, "name")
                                 .is_some_and(|value| value == name)
                     })
                 })

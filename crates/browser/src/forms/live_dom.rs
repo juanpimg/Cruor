@@ -12,18 +12,16 @@ fn set_bool_attr_in_place(
     attr: &str,
     wanted: bool,
 ) -> bool {
-    let Some(node) = document.try_node_mut(node_id) else {
-        return false;
-    };
-    let Some(element) = node.as_element_mut() else {
-        return false;
-    };
-    let has = element.get_attribute(attr).is_some();
+    let has = document
+        .try_node(node_id)
+        .and_then(|node| node.as_element())
+        .is_some_and(|element| element.get_attribute(document, attr).is_some());
     if wanted && !has {
-        element.set_attribute(Attribute::new(attr, ""), true);
+        let attribute = Attribute::new(document.name_pool_mut(), attr, "");
+        document.set_attribute(node_id, attribute, true);
         true
     } else if !wanted && has {
-        element.attributes.retain(|a| a.local_name != attr);
+        document.remove_attribute(node_id, attr);
         true
     } else {
         false
@@ -60,43 +58,38 @@ pub fn patch_control_node(
         .try_node(node_id)
         .and_then(|n| n.as_element())
         .is_some_and(|el| document.name_str(el.local_name) == "textarea");
-    let (changed, is_textarea) = {
-        let Some(node) = document.try_node_mut(node_id) else {
-            return false;
-        };
-        let Some(element) = node.as_element_mut() else {
-            return false;
-        };
-        let mut changed = false;
-        if let Some(val) = value
-            && element.get_attribute("value").as_deref() != Some(val)
-        {
-            element.set_attribute(Attribute::new("value", val), true);
+    let mut changed = false;
+    if let Some(val) = value
+        && document.get_attribute(node_id, "value").as_deref() != Some(val)
+    {
+        let attribute = Attribute::new(document.name_pool_mut(), "value", val);
+        document.set_attribute(node_id, attribute, true);
+        changed = true;
+    }
+    if let Some(is_checked) = checked {
+        let has = document.has_attribute(node_id, "checked");
+        if has != is_checked {
+            if is_checked {
+                let attribute = Attribute::new(document.name_pool_mut(), "checked", "");
+                document.set_attribute(node_id, attribute, true);
+            } else {
+                document.remove_attribute(node_id, "checked");
+            }
             changed = true;
         }
-        if let Some(is_checked) = checked {
-            let has = element.get_attribute("checked").is_some();
-            if has != is_checked {
-                if is_checked {
-                    element.set_attribute(Attribute::new("checked", ""), true);
-                } else {
-                    element.attributes.retain(|a| a.local_name != "checked");
-                }
-                changed = true;
-            }
+    }
+    for (attr, wanted) in [(FOCUS_ATTR, focus), (ACTIVE_ATTR, active)] {
+        let has = document.has_attribute(node_id, attr);
+        if wanted && !has {
+            let attribute = Attribute::new(document.name_pool_mut(), attr, "");
+            document.set_attribute(node_id, attribute, true);
+            changed = true;
+        } else if !wanted && has {
+            document.remove_attribute(node_id, attr);
+            changed = true;
         }
-        for (attr, wanted) in [(FOCUS_ATTR, focus), (ACTIVE_ATTR, active)] {
-            let has = element.get_attribute(attr).is_some();
-            if wanted && !has {
-                element.set_attribute(Attribute::new(attr, ""), true);
-                changed = true;
-            } else if !wanted && has {
-                element.attributes.retain(|a| a.local_name != attr);
-                changed = true;
-            }
-        }
-        (changed, is_textarea_name)
-    };
+    }
+    let is_textarea = is_textarea_name;
     let mut total_changed = changed;
     if is_textarea && let Some(val) = value {
         total_changed |= set_text_content(document, node_id, val);

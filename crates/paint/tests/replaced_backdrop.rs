@@ -375,15 +375,13 @@ fn test_object_fit_from_css_resolution() {
     let mut document = Document::new();
     let html = document.create_element(Namespace::Html, "html", vec![]);
     let body = document.create_element(Namespace::Html, "body", vec![]);
-    let node = document.create_element(
-        Namespace::Html,
-        "img",
-        vec![Attribute::new(
-            "style",
-            "width: 40px; height: 20px; object-fit: contain; object-position: left center; \
-             backdrop-filter: brightness(0.5);",
-        )],
+    let style = Attribute::new(
+        document.name_pool_mut(),
+        "style",
+        "width: 40px; height: 20px; object-fit: contain; object-position: left center; \
+         backdrop-filter: brightness(0.5);",
     );
+    let node = document.create_element(Namespace::Html, "img", vec![style]);
     document.append_child(document.root(), html);
     document.append_child(html, body);
     document.append_child(body, node);

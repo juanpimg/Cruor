@@ -22,7 +22,7 @@ fn document_with_spans(classes: &[Option<&str>]) -> (Document, Vec<NodeId>) {
     let mut ids = Vec::new();
     for class in classes {
         let attributes = class
-            .map(|class| vec![Attribute::new("class", class)])
+            .map(|class| vec![Attribute::new(doc.name_pool_mut(), "class", class)])
             .unwrap_or_default();
         let span = doc.create_element(Namespace::Html, "span", attributes);
         doc.append_child(body, span);
@@ -115,7 +115,7 @@ fn host_interaction_state_blocks_sharing() {
 }
 
 /// Two levels of identical rows, each holding `count` identical `span.item` cells.
-fn document_with_rows(rows: &[(Vec<Attribute>, usize)]) -> (Document, Vec<Vec<NodeId>>) {
+fn document_with_rows(rows: &[(&[(&str, &str)], usize)]) -> (Document, Vec<Vec<NodeId>>) {
     let mut doc = Document::new();
     let html = doc.create_element(Namespace::Html, "html", vec![]);
     let body = doc.create_element(Namespace::Html, "body", vec![]);
@@ -123,15 +123,16 @@ fn document_with_rows(rows: &[(Vec<Attribute>, usize)]) -> (Document, Vec<Vec<No
     doc.append_child(html, body);
     let mut cells = Vec::new();
     for (attributes, count) in rows {
-        let row = doc.create_element(Namespace::Html, "div", attributes.clone());
+        let attributes = attributes
+            .iter()
+            .map(|&(name, value)| Attribute::new(doc.name_pool_mut(), name, value))
+            .collect();
+        let row = doc.create_element(Namespace::Html, "div", attributes);
         doc.append_child(body, row);
         let mut row_cells = Vec::new();
         for _ in 0..*count {
-            let span = doc.create_element(
-                Namespace::Html,
-                "span",
-                vec![Attribute::new("class", "item")],
-            );
+            let item_class = Attribute::new(doc.name_pool_mut(), "class", "item");
+            let span = doc.create_element(Namespace::Html, "span", vec![item_class]);
             doc.append_child(row, span);
             row_cells.push(span);
         }
@@ -142,7 +143,7 @@ fn document_with_rows(rows: &[(Vec<Attribute>, usize)]) -> (Document, Vec<Vec<No
 
 #[test]
 fn equal_parent_styles_share_cells_across_rows() {
-    let (doc, rows) = document_with_rows(&[(vec![], 2), (vec![], 2), (vec![], 2)]);
+    let (doc, rows) = document_with_rows(&[(&[], 2), (&[], 2), (&[], 2)]);
     let collection = collection_with("span.item { color: rgb(1, 2, 3); }");
 
     crate::cascade::reset_sharing_hits();
@@ -170,7 +171,7 @@ fn equal_ancestor_chains_reuse_descendant_selector_results() {
     // `body .item` depends on an ancestor but only reads ancestor tags and
     // attributes, so equal ancestor chains let cross-parent sharing skip its
     // re-evaluation while still matching a cold pass.
-    let (doc, rows) = document_with_rows(&[(vec![], 2), (vec![], 2)]);
+    let (doc, rows) = document_with_rows(&[(&[], 2), (&[], 2)]);
     let collection = collection_with("body .item { color: rgb(3, 4, 5); }");
 
     crate::cascade::reset_sharing_hits();
@@ -197,10 +198,7 @@ fn equal_ancestor_chains_reuse_descendant_selector_results() {
 fn subject_language_revalidation_uses_ancestor_lang() {
     // Same parent style, same subject attributes, but different ancestor `lang`:
     // a subject `:lang(en)` selector must not reuse the other row's record.
-    let (doc, rows) = document_with_rows(&[
-        (vec![Attribute::new("lang", "en")], 2),
-        (vec![Attribute::new("lang", "fr")], 2),
-    ]);
+    let (doc, rows) = document_with_rows(&[(&[("lang", "en")], 2), (&[("lang", "fr")], 2)]);
     let collection = collection_with(
         "span.item:lang(en) { color: rgb(7, 0, 0); } \
          span.item { color: rgb(0, 7, 0); }",
@@ -223,10 +221,7 @@ fn subject_language_revalidation_uses_ancestor_lang() {
 
 #[test]
 fn different_parent_styles_block_cross_parent_sharing() {
-    let (doc, rows) = document_with_rows(&[
-        (vec![Attribute::new("class", "a")], 2),
-        (vec![Attribute::new("class", "b")], 2),
-    ]);
+    let (doc, rows) = document_with_rows(&[(&[("class", "a")], 2), (&[("class", "b")], 2)]);
     let collection = collection_with(
         ".a { color: rgb(1, 0, 0); } .b { color: rgb(0, 0, 1); } \
          span.item { color: inherit; }",
@@ -255,8 +250,7 @@ fn pruned_ancestor_selectors_are_revalidated_for_cross_parent_sharing() {
     // both parents keep the same style key. The non-muted row's candidate list
     // prunes `.muted span`; the union revalidation must still see it in the
     // muted record and refuse to reuse that record.
-    let (doc, rows) =
-        document_with_rows(&[(vec![Attribute::new("class", "muted")], 2), (vec![], 2)]);
+    let (doc, rows) = document_with_rows(&[(&[("class", "muted")], 2), (&[], 2)]);
     let collection = collection_with(
         ".muted span.item { color: rgb(9, 0, 0); } span.item { color: rgb(1, 2, 3); }",
     );
@@ -278,7 +272,7 @@ fn pruned_ancestor_selectors_are_revalidated_for_cross_parent_sharing() {
 
 #[test]
 fn positional_pseudos_are_revalidated_across_parents() {
-    let (doc, rows) = document_with_rows(&[(vec![], 2), (vec![], 2)]);
+    let (doc, rows) = document_with_rows(&[(&[], 2), (&[], 2)]);
     let collection = collection_with(
         "span.item:nth-child(2) { color: rgb(2, 0, 0); } span.item { color: rgb(0, 2, 0); }",
     );
@@ -307,7 +301,7 @@ fn ancestor_positional_pseudos_are_revalidated_across_parents() {
     // The positional pseudo-class sits on the row (ancestor), not the cell:
     // identical cells in different rows must not share when `:nth-child` on
     // the row makes the selector match only some of them (Selectors 4 §6.4).
-    let (doc, rows) = document_with_rows(&[(vec![], 1), (vec![], 1), (vec![], 1)]);
+    let (doc, rows) = document_with_rows(&[(&[], 1), (&[], 1), (&[], 1)]);
     let collection = collection_with(
         "div:nth-child(2n) span.item { color: rgb(2, 0, 0); } \
          span.item { color: rgb(0, 2, 0); }",
@@ -340,19 +334,18 @@ fn ancestor_positional_pseudos_are_revalidated_across_parents() {
 /// structural / relational / language selectors read.
 fn rich_document() -> Document {
     let mut doc = Document::new();
-    let html = doc.create_element(Namespace::Html, "html", vec![Attribute::new("lang", "en")]);
+    let lang_en = Attribute::new(doc.name_pool_mut(), "lang", "en");
+    let html = doc.create_element(Namespace::Html, "html", vec![lang_en]);
     let body = doc.create_element(Namespace::Html, "body", vec![]);
     doc.append_child(doc.root(), html);
     doc.append_child(html, body);
 
-    let section = doc.create_element(
-        Namespace::Html,
-        "section",
-        vec![Attribute::new("id", "main")],
-    );
+    let main_id = Attribute::new(doc.name_pool_mut(), "id", "main");
+    let section = doc.create_element(Namespace::Html, "section", vec![main_id]);
     doc.append_child(body, section);
     for text in ["one", "two", "three"] {
-        let p = doc.create_element(Namespace::Html, "p", vec![Attribute::new("class", "para")]);
+        let para_class = Attribute::new(doc.name_pool_mut(), "class", "para");
+        let p = doc.create_element(Namespace::Html, "p", vec![para_class]);
         doc.append_text(p, text);
         doc.append_child(section, p);
     }
@@ -360,33 +353,23 @@ fn rich_document() -> Document {
     let list = doc.create_element(Namespace::Html, "ul", vec![]);
     doc.append_child(section, list);
     for _ in 0..3 {
-        let li = doc.create_element(Namespace::Html, "li", vec![Attribute::new("class", "item")]);
+        let item_class = Attribute::new(doc.name_pool_mut(), "class", "item");
+        let li = doc.create_element(Namespace::Html, "li", vec![item_class]);
         doc.append_text(li, "x");
         doc.append_child(list, li);
     }
 
-    let wrap = doc.create_element(
-        Namespace::Html,
-        "div",
-        vec![Attribute::new("class", "wrap")],
-    );
+    let hoisted_attr_101 = Attribute::new(doc.name_pool_mut(), "class", "wrap");
+    let wrap = doc.create_element(Namespace::Html, "div", vec![hoisted_attr_101]);
     doc.append_child(section, wrap);
     for _ in 0..3 {
-        let span = doc.create_element(
-            Namespace::Html,
-            "span",
-            vec![Attribute::new("class", "tag")],
-        );
+        let hoisted_attr_102 = Attribute::new(doc.name_pool_mut(), "class", "tag");
+        let span = doc.create_element(Namespace::Html, "span", vec![hoisted_attr_102]);
         doc.append_child(wrap, span);
     }
-    let styled = doc.create_element(
-        Namespace::Html,
-        "span",
-        vec![
-            Attribute::new("class", "tag"),
-            Attribute::new("style", "color: rgb(9, 8, 7)"),
-        ],
-    );
+    let tag_class = Attribute::new(doc.name_pool_mut(), "class", "tag");
+    let styled_style = Attribute::new(doc.name_pool_mut(), "style", "color: rgb(9, 8, 7)");
+    let styled = doc.create_element(Namespace::Html, "span", vec![tag_class, styled_style]);
     doc.append_child(wrap, styled);
     doc
 }

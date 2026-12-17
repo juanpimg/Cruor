@@ -113,7 +113,9 @@ fn patched_dom_snapshot_re_renders_edited_values() {
                 .document
                 .node(*id)
                 .as_element()
-                .is_some_and(|element| element.get_attribute(megi_browser::FOCUS_ATTR).is_some()))
+                .is_some_and(|element| element
+                    .get_attribute(&patched.document, megi_browser::FOCUS_ATTR)
+                    .is_some()))
     );
     // The focus ring is a UA-style border (`[data-megi-focused]`, asserted by the css tests);
     // the widget-less rasterizer paints no form text, so the visible state of the frame is

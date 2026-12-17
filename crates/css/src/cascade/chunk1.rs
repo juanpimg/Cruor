@@ -217,20 +217,20 @@ pub(crate) fn body_link_color(doc: &Document, node_id: NodeId) -> Option<crate::
             let active = crate::state::is_active(doc, node_id);
             if active
                 && let Some(colour) = element
-                    .get_attribute("alink")
+                    .get_attribute(doc, "alink")
                     .and_then(|v| crate::properties::Color::parse(&v))
             {
                 return Some(colour);
             }
             if visited
                 && let Some(colour) = element
-                    .get_attribute("vlink")
+                    .get_attribute(doc, "vlink")
                     .and_then(|v| crate::properties::Color::parse(&v))
             {
                 return Some(colour);
             }
             return element
-                .get_attribute("link")
+                .get_attribute(doc, "link")
                 .and_then(|v| crate::properties::Color::parse(&v));
         }
     }
@@ -279,7 +279,7 @@ pub(crate) fn cell_valign_from_ancestor_row(
         match doc.name_str(element.local_name) {
             "tr" | "thead" | "tbody" | "tfoot" => {
                 if let Some(valign) = element
-                    .get_attribute("valign")
+                    .get_attribute(doc, "valign")
                     .and_then(|v| presentational_valign(&v))
                 {
                     return Some(valign);

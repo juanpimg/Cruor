@@ -134,14 +134,9 @@ fn test_replaced_css_width_uses_intrinsic_aspect_ratio() {
 #[test]
 fn test_replaced_attribute_size_is_intrinsic_fallback() {
     let (mut doc, mut styles, p) = setup();
-    let img = doc.create_element(
-        Namespace::Html,
-        "img",
-        vec![
-            Attribute::new("width", "100"),
-            Attribute::new("height", "50"),
-        ],
-    );
+    let width = Attribute::new(doc.name_pool_mut(), "width", "100");
+    let height = Attribute::new(doc.name_pool_mut(), "height", "50");
+    let img = doc.create_element(Namespace::Html, "img", vec![width, height]);
     doc.append_child(p, img);
     styles.insert(img, ComputedStyle::initial());
 
@@ -156,11 +151,8 @@ fn test_other_replaced_defaults() {
     let (mut doc, mut styles, p) = setup();
     // HTML §4.10.5.3.5: a text field defaults to 20 characters wide, not the 20x20
     // replaced square. A checkbox still uses that square.
-    let input = doc.create_element(
-        Namespace::Html,
-        "input",
-        vec![megi_core::Attribute::new("type", "checkbox")],
-    );
+    let type_attr = megi_core::Attribute::new(doc.name_pool_mut(), "type", "checkbox");
+    let input = doc.create_element(Namespace::Html, "input", vec![type_attr]);
     doc.append_child(p, input);
     styles.insert(input, ComputedStyle::initial());
 
@@ -200,14 +192,9 @@ fn test_block_level_replaced_box() {
 #[test]
 fn test_inline_block_replaced_keeps_intrinsic_size() {
     let (mut doc, mut styles, p) = setup();
-    let img = doc.create_element(
-        Namespace::Html,
-        "img",
-        vec![
-            Attribute::new("width", "90"),
-            Attribute::new("height", "45"),
-        ],
-    );
+    let width = Attribute::new(doc.name_pool_mut(), "width", "90");
+    let height = Attribute::new(doc.name_pool_mut(), "height", "45");
+    let img = doc.create_element(Namespace::Html, "img", vec![width, height]);
     doc.append_child(p, img);
     let mut img_style = ComputedStyle::initial();
     img_style.display = Display::InlineBlock;
@@ -230,14 +217,9 @@ fn test_replaced_sizes_api_rejects_invalid_numbers() {
         (10_001.0, 50.0),
     ] {
         let (mut doc, mut styles, p) = setup();
-        let img = doc.create_element(
-            Namespace::Html,
-            "img",
-            vec![
-                Attribute::new("width", "70"),
-                Attribute::new("height", "35"),
-            ],
-        );
+        let width = Attribute::new(doc.name_pool_mut(), "width", "70");
+        let height = Attribute::new(doc.name_pool_mut(), "height", "35");
+        let img = doc.create_element(Namespace::Html, "img", vec![width, height]);
         doc.append_child(p, img);
         styles.insert(img, ComputedStyle::initial());
         let mut sizes = HashMap::new();
@@ -261,11 +243,8 @@ fn test_replaced_sizes_api_rejects_invalid_numbers() {
 #[test]
 fn test_input_size_attribute_sets_intrinsic_width() {
     let (mut doc, mut styles, p) = setup();
-    let input = doc.create_element(
-        Namespace::Html,
-        "input",
-        vec![Attribute::new("size".to_owned(), "57".to_owned())],
-    );
+    let hoisted_attr_5 = Attribute::new(doc.name_pool_mut(), "size".to_owned(), "57".to_owned());
+    let input = doc.create_element(Namespace::Html, "input", vec![hoisted_attr_5]);
     doc.append_child(p, input);
     styles.insert(input, ComputedStyle::initial());
 

@@ -2,7 +2,7 @@
 
 use std::fmt;
 
-use crate::NodeId;
+use crate::{Document, NamePool, NodeId};
 
 /// Document compatibility / quirks mode per WHATWG DOM §4.5 & HTML §13.2.6.4.1.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
@@ -96,39 +96,41 @@ impl std::error::Error for DomError {}
 pub struct Attribute {
     pub namespace: Namespace,
     pub prefix: Option<String>,
-    pub local_name: String,
+    /// Interned in the owning document's [`NamePool`].
+    pub local_name: NameId,
     /// WTF-16 units: lone surrogates from JS crossings are preserved.
     pub value: Vec<u16>,
 }
 
 impl Attribute {
-    /// Creates a standard attribute with no namespace or prefix.
-    pub fn new(local_name: impl Into<String>, value: impl Into<String>) -> Self {
+    /// Creates a standard attribute with no namespace or prefix, interning
+    /// its name in `pool`.
+    pub fn new(pool: &mut NamePool, local_name: impl AsRef<str>, value: impl Into<String>) -> Self {
         let value = value.into();
         let mut units = Vec::with_capacity(value.len());
         units.extend(value.encode_utf16());
         Self {
             namespace: Namespace::None,
             prefix: None,
-            local_name: local_name.into(),
+            local_name: pool.intern(local_name.as_ref()),
             value: units,
         }
     }
 
     /// Creates a standard attribute from already-encoded UTF-16 units,
     /// moving the value buffer instead of re-encoding it.
-    pub fn with_units(local_name: impl Into<String>, value: Vec<u16>) -> Self {
+    pub fn with_units(pool: &mut NamePool, local_name: impl AsRef<str>, value: Vec<u16>) -> Self {
         Self {
             namespace: Namespace::None,
             prefix: None,
-            local_name: local_name.into(),
+            local_name: pool.intern(local_name.as_ref()),
             value,
         }
     }
 
     /// Creates a standard attribute from a borrowed UTF-8 value, encoding it to
     /// UTF-16 directly without a temporary owned `String`.
-    pub fn new_utf8(local_name: impl Into<String>, value: &str) -> Self {
+    pub fn new_utf8(pool: &mut NamePool, local_name: impl AsRef<str>, value: &str) -> Self {
         let mut units = Vec::with_capacity(value.len());
         if value.is_ascii() {
             units.extend(value.bytes().map(u16::from));
@@ -138,16 +140,17 @@ impl Attribute {
         Self {
             namespace: Namespace::None,
             prefix: None,
-            local_name: local_name.into(),
+            local_name: pool.intern(local_name.as_ref()),
             value: units,
         }
     }
 
     /// Creates a namespaced attribute (e.g., `xlink:href`, `xml:lang`, `xmlns:xlink`).
     pub fn with_namespace(
+        pool: &mut NamePool,
         namespace: Namespace,
         prefix: Option<String>,
-        local_name: impl Into<String>,
+        local_name: impl AsRef<str>,
         value: impl Into<String>,
     ) -> Self {
         let value = value.into();
@@ -156,17 +159,21 @@ impl Attribute {
         Self {
             namespace,
             prefix,
-            local_name: local_name.into(),
+            local_name: pool.intern(local_name.as_ref()),
             value: units,
         }
     }
 
     /// Creates a standard attribute from raw WTF-16 value units.
-    pub fn new_units(local_name: impl Into<String>, value_units: &[u16]) -> Self {
+    pub fn new_units(
+        pool: &mut NamePool,
+        local_name: impl AsRef<str>,
+        value_units: &[u16],
+    ) -> Self {
         Self {
             namespace: Namespace::None,
             prefix: None,
-            local_name: local_name.into(),
+            local_name: pool.intern(local_name.as_ref()),
             value: value_units.to_vec(),
         }
     }
@@ -221,23 +228,23 @@ impl ElementData {
     ///
     /// HTML elements compare names ASCII case-insensitively (DOM behaviour); foreign
     /// elements compare exactly.
-    pub fn has_attribute(&self, name: &str) -> bool {
-        self.attribute_position(name).is_some()
+    pub fn has_attribute(&self, doc: &Document, name: &str) -> bool {
+        self.attribute_position(doc, name).is_some()
     }
 
     /// Removes the attribute named `name`, returning its previous value (DOM
     /// `removeAttribute` semantics). HTML elements compare names ASCII
     /// case-insensitively; foreign elements compare exactly.
-    pub fn remove_attribute(&mut self, name: &str) -> Option<String> {
-        let position = self.attribute_position(name)?;
+    pub fn remove_attribute(&mut self, doc: &Document, name: &str) -> Option<String> {
+        let position = self.attribute_position(doc, name)?;
         Some(self.attributes.remove(position).value_str())
     }
 
     /// Returns the names of all attributes, in insertion order.
-    pub fn attribute_names(&self) -> Vec<String> {
+    pub fn attribute_names(&self, doc: &Document) -> Vec<String> {
         self.attributes
             .iter()
-            .map(|attribute| attribute.local_name.clone())
+            .map(|attribute| doc.name_str(attribute.local_name).to_owned())
             .collect()
     }
 
@@ -245,7 +252,8 @@ impl ElementData {
     ///
     /// HTML elements treat attribute names ASCII case-insensitively for every operation
     /// (get/set/has/remove); foreign elements compare exactly.
-    fn attribute_name_matches(&self, attribute_name: &str, name: &str) -> bool {
+    fn attribute_name_matches(&self, doc: &Document, attribute_name: NameId, name: &str) -> bool {
+        let attribute_name = doc.name_str(attribute_name);
         if self.namespace == Namespace::Html {
             attribute_name.eq_ignore_ascii_case(name)
         } else {
@@ -259,7 +267,7 @@ impl ElementData {
     /// qualified name (`prefix:localName` when a prefix is present, otherwise `localName`),
     /// independent of the attribute's namespace. HTML elements lowercase the whole
     /// qualified name before comparing (#686); foreign elements compare exactly.
-    fn qualified_name_matches(&self, attribute: &Attribute, name: &str) -> bool {
+    fn qualified_name_matches(&self, doc: &Document, attribute: &Attribute, name: &str) -> bool {
         match &attribute.prefix {
             Some(prefix) => {
                 let mut parts = name.splitn(2, ':');
@@ -267,19 +275,19 @@ impl ElementData {
                 let Some(given_local) = parts.next() else {
                     return false;
                 };
-                self.attribute_name_matches(prefix, given_prefix)
-                    && self.attribute_name_matches(&attribute.local_name, given_local)
+                prefix.eq_ignore_ascii_case(given_prefix)
+                    && self.attribute_name_matches(doc, attribute.local_name, given_local)
             }
-            None => self.attribute_name_matches(&attribute.local_name, name),
+            None => self.attribute_name_matches(doc, attribute.local_name, name),
         }
     }
 
     /// Finds the position of the attribute whose qualified name is `name`
     /// (see [`ElementData::has_attribute`]).
-    fn attribute_position(&self, name: &str) -> Option<usize> {
+    pub(crate) fn attribute_position(&self, doc: &Document, name: &str) -> Option<usize> {
         self.attributes
             .iter()
-            .position(|attribute| self.qualified_name_matches(attribute, name))
+            .position(|attribute| self.qualified_name_matches(doc, attribute, name))
     }
 
     /// Looks up an attribute value by qualified name (`prefix:localName` for namespaced
@@ -287,15 +295,15 @@ impl ElementData {
     ///
     /// HTML elements match the name ASCII case-insensitively, like `has_attribute`,
     /// `remove_attribute` and `set_attribute` (#686).
-    pub fn get_attribute(&self, name: &str) -> Option<String> {
-        self.attribute_position(name)
+    pub fn get_attribute(&self, doc: &Document, name: &str) -> Option<String> {
+        self.attribute_position(doc, name)
             .and_then(|position| self.attributes.get(position))
             .map(|attribute| attribute.value_str())
     }
 
     /// Raw WTF-16 units of an attribute value.
-    pub fn get_attribute_units(&self, name: &str) -> Option<&[u16]> {
-        self.attribute_position(name)
+    pub fn get_attribute_units(&self, doc: &Document, name: &str) -> Option<&[u16]> {
+        self.attribute_position(doc, name)
             .and_then(|position| self.attributes.get(position))
             .map(|attribute| attribute.value.as_slice())
     }
@@ -305,15 +313,29 @@ impl ElementData {
     ///
     /// The "already present" test uses the same case rules as lookup, so `set_attribute("ID")`
     /// overwrites an existing `id` instead of introducing a duplicate (#686).
-    pub fn set_attribute(&mut self, attr: Attribute, overwrite: bool) -> bool {
-        let position = self.attributes.iter().position(|existing| {
+    /// Position of the attribute slot `attr` would occupy (same case rules
+    /// as lookup). Shared with [`Document::set_attribute`](crate::Document).
+    pub(crate) fn attribute_match_position(
+        &self,
+        doc: &Document,
+        attr: &Attribute,
+    ) -> Option<usize> {
+        self.attributes.iter().position(|existing| {
             existing.namespace == attr.namespace
                 && if attr.namespace == Namespace::None {
-                    self.attribute_name_matches(&existing.local_name, &attr.local_name)
+                    self.attribute_name_matches(
+                        doc,
+                        existing.local_name,
+                        doc.name_str(attr.local_name),
+                    )
                 } else {
                     existing.local_name == attr.local_name
                 }
-        });
+        })
+    }
+
+    pub fn set_attribute(&mut self, doc: &Document, attr: Attribute, overwrite: bool) -> bool {
+        let position = self.attribute_match_position(doc, &attr);
         match position {
             Some(position) => {
                 if overwrite {

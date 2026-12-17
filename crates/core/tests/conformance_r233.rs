@@ -14,11 +14,8 @@ fn el(
 fn clone_node_copies_attributes_and_children() {
     let mut document = Document::new();
     let root = document.root();
-    let parent = el(
-        &mut document,
-        "div",
-        vec![megi_core::Attribute::new("data-x", "1")],
-    );
+    let attribute = megi_core::Attribute::new(document.name_pool_mut(), "data-x", "1");
+    let parent = el(&mut document, "div", vec![attribute]);
     assert!(document.append_child(root, parent));
     let child = el(&mut document, "span", vec![]);
     assert!(document.append_child(parent, child));
@@ -28,7 +25,7 @@ fn clone_node_copies_attributes_and_children() {
         document
             .node(deep)
             .as_element()
-            .and_then(|e| e.get_attribute("data-x")),
+            .and_then(|e| e.get_attribute(&document, "data-x")),
         Some("1".to_owned())
     );
     let child_clone = document.children_ids(deep).next().expect("child");

@@ -285,7 +285,7 @@ fn finish_render(
             && document
                 .name_str(element.local_name)
                 .eq_ignore_ascii_case("img")
-            && let Some(alt_owned) = element.get_attribute("alt")
+            && let Some(alt_owned) = element.get_attribute(&document, "alt")
         {
             let alt = alt_owned.trim();
             if !alt.is_empty() {

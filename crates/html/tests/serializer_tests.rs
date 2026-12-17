@@ -130,11 +130,8 @@ fn leaf_root_respects_max_output_bytes() {
     let big = "a".repeat(2048);
     let text_id = doc.create_text_node(&big);
     let comment_id = doc.create_comment(&big);
-    let void_id = doc.create_element(
-        megi_core::Namespace::Html,
-        "img",
-        vec![megi_core::Attribute::new("alt", &big)],
-    );
+    let alt = megi_core::Attribute::new(doc.name_pool_mut(), "alt", &big);
+    let void_id = doc.create_element(megi_core::Namespace::Html, "img", vec![alt]);
     let opts = megi_html::HtmlSerializeOptions::scripting_disabled().with_max_output_bytes(128);
     for id in [text_id, comment_id, void_id] {
         let out = megi_html::serialize_outer_html_with_options(&doc, id, opts);

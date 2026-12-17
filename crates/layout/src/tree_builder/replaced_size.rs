@@ -6,23 +6,28 @@
 //! caller has already resolved whatever the layout of the substitute produced
 //! (`width`/`height` attributes and, for `<select>`, the option label).
 
+use megi_core::Document;
 use megi_core::ElementData;
 
 use super::cache::replaced_default_size;
 
 /// Reads a non-negative CSS pixel attribute, tolerating a `px` suffix.
-pub(super) fn attribute_number(element: Option<&ElementData>, name: &str) -> Option<f32> {
+pub(super) fn attribute_number(
+    doc: &Document,
+    element: Option<&ElementData>,
+    name: &str,
+) -> Option<f32> {
     element
-        .and_then(|el| el.get_attribute(name))
+        .and_then(|el| el.get_attribute(doc, name))
         .and_then(|value| value.trim().trim_end_matches("px").parse::<f32>().ok())
         .filter(|value| value.is_finite() && *value >= 0.0 && *value <= 10000.0)
 }
 
 /// The `type` of an `<input>`, lowercased and trimmed.
-fn input_type(element: Option<&ElementData>) -> String {
+fn input_type(doc: &Document, element: Option<&ElementData>) -> String {
     element
         .map(|el| {
-            el.get_attribute("type")
+            el.get_attribute(doc, "type")
                 .unwrap_or_default()
                 .trim()
                 .to_ascii_lowercase()
@@ -35,18 +40,19 @@ fn input_type(element: Option<&ElementData>) -> String {
 /// `label_width` carries the text width of a `<select>` label or of a
 /// button-like input's label; both are measured by the caller.
 pub(super) fn intrinsic_size(
+    doc: &Document,
     tag: &str,
     element: Option<&ElementData>,
     label_width: Option<f32>,
 ) -> (f32, f32) {
     let (default_width, default_height) = replaced_default_size(tag);
-    let attribute_width = attribute_number(element, "width");
-    let attribute_height = attribute_number(element, "height");
+    let attribute_width = attribute_number(doc, element, "width");
+    let attribute_height = attribute_number(doc, element, "height");
     // HTML §15.4: <input size=N> sizes a text field to roughly N average
     // character advances (~8px at the default font). google.com's search box
     // uses size=57 (#2247).
     let size_width = if tag == "input" {
-        attribute_number(element, "size").map(|size| (size * 8.0).max(20.0))
+        attribute_number(doc, element, "size").map(|size| (size * 8.0).max(20.0))
     } else {
         None
     };
@@ -55,7 +61,7 @@ pub(super) fn intrinsic_size(
     // field the text fits in. The 20x20 default is the checkbox/radio box.
     let text_field = tag == "input"
         && matches!(
-            input_type(element).as_str(),
+            input_type(doc, element).as_str(),
             "" | "text" | "search" | "email" | "password" | "url" | "tel"
         );
     let text_field_width = text_field.then_some(20.0 * 8.0);

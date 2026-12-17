@@ -28,12 +28,12 @@ pub(crate) fn meta_refresh_target(frame: &WebFrame) -> Option<String> {
             .name_str(element.local_name)
             .eq_ignore_ascii_case("meta")
             || !element
-                .get_attribute("http-equiv")
+                .get_attribute(doc, "http-equiv")
                 .is_some_and(|value| value.trim().eq_ignore_ascii_case("refresh"))
         {
             continue;
         }
-        let content = element.get_attribute("content")?;
+        let content = element.get_attribute(doc, "content")?;
         let (delay, target) = parse_refresh_content(&content)?;
         if delay > 2.0 {
             continue;

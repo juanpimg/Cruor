@@ -7,17 +7,15 @@ fn test_modern_colors_in_properties() {
     use megi_core::{Attribute, Document, Namespace};
     let mut document = Document::new();
     let body = document.create_element(Namespace::Html, "body", vec![]);
-    let element = document.create_element(
-        Namespace::Html,
-        "div",
-        vec![Attribute::new(
-            "style",
-            "background-color: lab(50 0 0); color: color(display-p3 1 0 0); \
-             border: 2px solid oklab(0.5 0 0); \
-             background-image: linear-gradient(color(srgb 1 0 0), color(srgb 0 0 1)); \
-             text-shadow: 1px 1px 0 color(srgb 0 1 0);",
-        )],
+    let style_attr = Attribute::new(
+        document.name_pool_mut(),
+        "style",
+        "background-color: lab(50 0 0); color: color(display-p3 1 0 0); \
+         border: 2px solid oklab(0.5 0 0); \
+         background-image: linear-gradient(color(srgb 1 0 0), color(srgb 0 0 1)); \
+         text-shadow: 1px 1px 0 color(srgb 0 1 0);",
     );
+    let element = document.create_element(Namespace::Html, "div", vec![style_attr]);
     document.append_child(document.root(), body);
     document.append_child(body, element);
     let styles = megi_css::resolve_document_styles(&document, None);
@@ -54,14 +52,12 @@ fn test_modern_colors_in_filter_and_drop_shadow() {
     use megi_core::{Attribute, Document, Namespace};
     let mut document = Document::new();
     let body = document.create_element(Namespace::Html, "body", vec![]);
-    let element = document.create_element(
-        Namespace::Html,
-        "div",
-        vec![Attribute::new(
-            "style",
-            "filter: drop-shadow(1px 1px 0 color(srgb 0 1 0));",
-        )],
+    let style_attr = Attribute::new(
+        document.name_pool_mut(),
+        "style",
+        "filter: drop-shadow(1px 1px 0 color(srgb 0 1 0));",
     );
+    let element = document.create_element(Namespace::Html, "div", vec![style_attr]);
     document.append_child(document.root(), body);
     document.append_child(body, element);
     let styles = megi_css::resolve_document_styles(&document, None);
@@ -79,15 +75,13 @@ fn test_modern_colors_in_conic_gradient_stops() {
     use megi_core::{Attribute, Document, Namespace};
     let mut document = Document::new();
     let body = document.create_element(Namespace::Html, "body", vec![]);
-    let element = document.create_element(
-        Namespace::Html,
-        "div",
-        vec![Attribute::new(
-            "style",
-            "background-image: conic-gradient(color-mix(in srgb, red, blue) 0deg, \
-             color(srgb 1 1 1) 180deg);",
-        )],
+    let style_attr = Attribute::new(
+        document.name_pool_mut(),
+        "style",
+        "background-image: conic-gradient(color-mix(in srgb, red, blue) 0deg, \
+         color(srgb 1 1 1) 180deg);",
     );
+    let element = document.create_element(Namespace::Html, "div", vec![style_attr]);
     document.append_child(document.root(), body);
     document.append_child(body, element);
     let styles = megi_css::resolve_document_styles(&document, None);
@@ -118,11 +112,8 @@ fn shadow_list_rejects_entire_declaration_when_any_layer_is_invalid() {
     let check = |style_attr: &str| -> megi_css::ComputedStyle {
         let mut document = Document::new();
         let body = document.create_element(Namespace::Html, "body", vec![]);
-        let element = document.create_element(
-            Namespace::Html,
-            "div",
-            vec![Attribute::new("style", style_attr)],
-        );
+        let attr = Attribute::new(document.name_pool_mut(), "style", style_attr);
+        let element = document.create_element(Namespace::Html, "div", vec![attr]);
         document.append_child(document.root(), body);
         document.append_child(body, element);
         let styles = megi_css::resolve_document_styles(&document, None);

@@ -56,11 +56,8 @@ fn test_attribute_selectors_are_not_candidates_for_every_element() {
     let html = doc.create_element(Namespace::Html, "html", vec![]);
     let body = doc.create_element(Namespace::Html, "body", vec![]);
     let plain = doc.create_element(Namespace::Html, "p", vec![]);
-    let knob = doc.create_element(
-        Namespace::Html,
-        "p",
-        vec![Attribute::new("data-knob-7", "on")],
-    );
+    let knob_attr = Attribute::new(doc.name_pool_mut(), "data-knob-7", "on");
+    let knob = doc.create_element(Namespace::Html, "p", vec![knob_attr]);
     doc.append_child(doc.root(), html);
     doc.append_child(html, body);
     doc.append_child(body, plain);

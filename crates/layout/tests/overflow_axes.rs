@@ -10,7 +10,8 @@ fn element(
     name: &str,
     id: &str,
 ) -> megi_core::NodeId {
-    let node = doc.create_element(Namespace::Html, name, vec![Attribute::new("id", id)]);
+    let id_attr = Attribute::new(doc.name_pool_mut(), "id", id);
+    let node = doc.create_element(Namespace::Html, name, vec![id_attr]);
     doc.append_child(parent, node);
     node
 }

@@ -93,9 +93,9 @@ mod parser_script_executor_tests {
             }
             if let Some((old_id, new_id)) = self.mutate_id
                 && let Some(node) = document.get_element_by_id(old_id)
-                && let Some(element) = document.node_mut(node).as_element_mut()
             {
-                element.set_attribute(Attribute::new("id", new_id), true);
+                let attr = Attribute::new(document.name_pool_mut(), "id", new_id);
+                document.set_attribute(node, attr, true);
             }
             let index = self.seen.len().saturating_sub(1);
             ScriptExecution {

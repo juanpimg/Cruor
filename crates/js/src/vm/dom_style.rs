@@ -189,11 +189,12 @@ fn serialize_decls(decls: &[Decl]) -> String {
 }
 
 fn read_decls(doc: &mut Document, nid: NodeId) -> Vec<Decl> {
-    let raw = doc
-        .try_node(nid)
-        .and_then(|n| n.as_element())
-        .and_then(|e| e.get_attribute("style"))
-        .unwrap_or_default();
+    let raw = {
+        let element = doc.try_node(nid).and_then(|n| n.as_element());
+        element
+            .and_then(|e| e.get_attribute(doc, "style"))
+            .unwrap_or_default()
+    };
     parse_decls(&raw)
 }
 
@@ -370,9 +371,8 @@ pub(super) fn style_dynamic_set(
 }
 
 pub(super) fn set_attr(doc: &mut Document, nid: NodeId, name: &str, value: &str) {
-    if let Some(el) = doc.try_node_mut(nid).and_then(|n| n.as_element_mut()) {
-        el.set_attribute(Attribute::new(name, value), true);
-    }
+    let attr = Attribute::new(doc.name_pool_mut(), name, value);
+    doc.set_attribute(nid, attr, true);
 }
 
 /// HTML §3.2.6.6: DOMStringMap property names use camelCase over `data-*`
@@ -417,11 +417,11 @@ pub(super) fn dataset_snapshot(heap: &mut Heap, doc: &Arc<Mutex<Document>>, nid:
         let Some(el) = guard.try_node(nid).and_then(|node| node.as_element()) else {
             return Value::Undefined;
         };
-        el.attribute_names()
+        el.attribute_names(&guard)
             .into_iter()
             .filter_map(|attr| {
                 let name = dataset_property_name(&attr)?;
-                let value = el.get_attribute(&attr)?;
+                let value = el.get_attribute(&guard, &attr)?;
                 Some((name, value))
             })
             .collect()
@@ -448,7 +448,7 @@ pub(super) fn dataset_dynamic_get(
     let attr = dataset_attr_name(name);
     let guard = doc.lock().unwrap_or_else(PoisonError::into_inner);
     let el = guard.try_node(nid).and_then(|node| node.as_element())?;
-    el.get_attribute(&attr)
+    el.get_attribute(&guard, &attr)
         .map(|value| Value::Str(heap.intern(&value)))
 }
 

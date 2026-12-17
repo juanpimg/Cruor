@@ -130,7 +130,7 @@ impl TreeBuilder {
             .doc
             .node(script_id)
             .as_element()
-            .is_some_and(|element| element.get_attribute("src").is_some());
+            .is_some_and(|element| element.get_attribute(&self.doc, "src").is_some());
         if has_src {
             return;
         }
@@ -251,12 +251,7 @@ impl TreeBuilder {
         let kept = self.cap_attribute_slice(raw_attrs).len();
         raw_attrs[..kept]
             .iter()
-            .map(|(k, v)| Attribute {
-                namespace: Namespace::None,
-                prefix: None,
-                local_name: k.clone(),
-                value: v.clone(),
-            })
+            .map(|(k, v)| Attribute::with_units(self.doc.name_pool_mut(), k.clone(), v.clone()))
             .collect()
     }
 
@@ -343,12 +338,7 @@ impl TreeBuilder {
         }
         let mut out = Vec::with_capacity(raw_attrs.len().min(max));
         for (name, value) in raw_attrs.into_iter().take(max) {
-            out.push(Attribute {
-                namespace: Namespace::None,
-                prefix: None,
-                local_name: name,
-                value,
-            });
+            out.push(Attribute::with_units(self.doc.name_pool_mut(), name, value));
         }
         out
     }
@@ -423,17 +413,19 @@ impl TreeBuilder {
                 .iter()
                 .find(|&&(orig, _, _, _)| orig == k)
             {
+                let name = self.doc.name_pool_mut().intern(local);
                 attrs.push(Attribute {
                     namespace: attr_ns,
                     prefix: prefix.map(str::to_owned),
-                    local_name: local.to_owned(),
+                    local_name: name,
                     value: v.clone(),
                 });
             } else {
+                let name = self.doc.name_pool_mut().intern(&k);
                 attrs.push(Attribute {
                     namespace: Namespace::None,
                     prefix: None,
-                    local_name: k,
+                    local_name: name,
                     value: v.clone(),
                 });
             }

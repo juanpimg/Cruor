@@ -43,7 +43,7 @@ fn element_with_id(document: &Document, id: &str) -> megi_core::NodeId {
             document
                 .node(*node_id)
                 .as_element()
-                .is_some_and(|element| element.get_attribute("id").as_deref() == Some(id))
+                .is_some_and(|element| element.get_attribute(document, "id").as_deref() == Some(id))
         })
         .unwrap_or_else(|| panic!("fixture element #{id} missing"))
 }
@@ -178,7 +178,7 @@ fn mutation_observer_chain_reaches_the_dom_and_png() {
         .document
         .node(observed)
         .as_element()
-        .and_then(|element| element.get_attribute("style"))
+        .and_then(|element| element.get_attribute(&output.document, "style"))
         .unwrap_or_default()
         .to_owned();
     assert!(
@@ -191,7 +191,7 @@ fn mutation_observer_chain_reaches_the_dom_and_png() {
         .document
         .node(second)
         .as_element()
-        .and_then(|element| element.get_attribute("style"))
+        .and_then(|element| element.get_attribute(&output.document, "style"))
         .unwrap_or_default()
         .to_owned();
     assert!(

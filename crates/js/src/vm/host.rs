@@ -220,13 +220,8 @@ impl DomHost {
                 };
                 let name = name.format(heap);
                 let value = args.get(1).map_or_else(String::new, |v| v.format(heap));
-                let ok = self
-                    .doc
-                    .node_mut(id)
-                    .as_element_mut()
-                    .is_some_and(|element| {
-                        element.set_attribute(Attribute::new(&name, &value), true)
-                    });
+                let attr = Attribute::new(self.doc.name_pool_mut(), &name, &value);
+                let ok = self.doc.set_attribute(id, attr, true);
                 Value::Bool(ok)
             }
             // document.body
@@ -272,7 +267,7 @@ impl DomHost {
                 self.doc
                     .node(id)
                     .as_element()
-                    .and_then(|element| element.get_attribute(&name))
+                    .and_then(|element| element.get_attribute(&self.doc, &name))
                     .map_or(Value::Null, |value| Value::Str(heap.intern(&value)))
             }
             // Node.children

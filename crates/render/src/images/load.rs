@@ -162,17 +162,17 @@ pub fn load_images_with_context(
         // Synthetic inline-SVG images are exempt: their data URL costs no connection and
         // skipping them would hide a corrupt-SVG decode failure (WP-5.11).
         let zero_area_spacer = element.is_some_and(|el| {
-            el.get_attribute(crate::inline_svg::INLINE_SVG_MARKER)
+            el.get_attribute(document, crate::inline_svg::INLINE_SVG_MARKER)
                 .is_none()
                 && {
                     let zero_hint = |name: &str| {
-                        el.get_attribute(name)
+                        el.get_attribute(document, name)
                             .and_then(|value| value.trim().parse::<f32>().ok())
                             .is_some_and(|value| value == 0.0)
                     };
                     (zero_hint("width") || zero_hint("height"))
                         && el
-                            .get_attribute("alt")
+                            .get_attribute(document, "alt")
                             .is_none_or(|alt| alt.trim().is_empty())
                 }
         });
@@ -180,7 +180,7 @@ pub fn load_images_with_context(
             continue;
         }
         let use_cors =
-            element.is_some_and(|element| element.get_attribute("crossorigin").is_some());
+            element.is_some_and(|element| element.get_attribute(document, "crossorigin").is_some());
         resolved.push((node_id, url, use_cors, density));
     }
 

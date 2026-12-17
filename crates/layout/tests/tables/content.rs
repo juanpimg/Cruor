@@ -232,7 +232,8 @@ fn test_rowspan_cell_keeps_the_next_row_in_the_second_column() {
     let table = mk(&mut doc, body, "table");
     styles.insert(table, table_style(Length::Px(1000.0)));
     let first = add_row(&mut doc, &mut styles, table);
-    let logo = doc.create_element(Namespace::Html, "td", vec![Attribute::new("rowspan", "2")]);
+    let rowspan = Attribute::new(doc.name_pool_mut(), "rowspan", "2");
+    let logo = doc.create_element(Namespace::Html, "td", vec![rowspan]);
     let mut wide = cell_style();
     wide.width = Length::Px(300.0);
     styles.insert(logo, wide);
@@ -270,7 +271,8 @@ fn test_nested_table_in_a_rowspanned_cell_takes_the_first_column() {
         table_style(Length::Px(1000.0)),
     );
     let first = add_row(&mut doc, &mut styles, outer);
-    let logo_cell = doc.create_element(Namespace::Html, "td", vec![Attribute::new("rowspan", "2")]);
+    let rowspan = Attribute::new(doc.name_pool_mut(), "rowspan", "2");
+    let logo_cell = doc.create_element(Namespace::Html, "td", vec![rowspan]);
     st(&mut doc, &mut styles, logo_cell, cell_style());
     doc.append_child(first, logo_cell);
     let inner = mk(&mut doc, logo_cell, "table");
@@ -304,24 +306,13 @@ fn anonymous_cells_contribute_their_replaced_child_width() {
     let table = mk(&mut doc, body, "table");
     styles.insert(table, table_style(Length::Auto));
 
-    let img = doc.create_element(
-        Namespace::Html,
-        "img",
-        vec![
-            Attribute {
-                namespace: Namespace::None,
-                prefix: None,
-                local_name: "width".to_owned(),
-                value: "250".encode_utf16().collect(),
-            },
-            Attribute {
-                namespace: Namespace::None,
-                prefix: None,
-                local_name: "height".to_owned(),
-                value: "246".encode_utf16().collect(),
-            },
-        ],
+    let width = Attribute::with_units(doc.name_pool_mut(), "width", "250".encode_utf16().collect());
+    let height = Attribute::with_units(
+        doc.name_pool_mut(),
+        "height",
+        "246".encode_utf16().collect(),
     );
+    let img = doc.create_element(Namespace::Html, "img", vec![width, height]);
     doc.append_child(table, img);
     let mut img_style = ComputedStyle::initial();
     img_style.display = Display::Inline;

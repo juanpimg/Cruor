@@ -165,7 +165,7 @@ fn id_color(output: &megi_render::RenderOutput, wanted: &str) -> megi_css::Color
                 .document
                 .node(*id)
                 .as_element()
-                .and_then(|element| element.get_attribute("id"))
+                .and_then(|element| element.get_attribute(&output.document, "id"))
                 .as_deref()
                 == Some(wanted)
         })

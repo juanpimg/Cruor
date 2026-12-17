@@ -93,7 +93,7 @@ pub fn find_base_url(doc: &Document, document_url: &Url) -> (Url, Vec<String>) {
         {
             return true;
         }
-        let Some(href) = attr(element, "href") else {
+        let Some(href) = attr(doc, element, "href") else {
             return true;
         };
         if href.trim().is_empty() {
@@ -159,7 +159,7 @@ pub fn collect_stylesheets(
         if !is_style && !is_link {
             return true;
         }
-        let media_attr = attr(element, "media").unwrap_or_default();
+        let media_attr = attr(doc, element, "media").unwrap_or_default();
         if !media_matches(&media_attr, media) {
             // Counted, not warned: not applying a sheet whose media query excludes this
             // viewport is the outcome the author asked for (CSS Media Queries §3), and a
@@ -169,7 +169,7 @@ pub fn collect_stylesheets(
             return true;
         }
         if is_style {
-            let nonce = attr(element, "nonce");
+            let nonce = attr(doc, element, "nonce");
             collected.sources.push(CssSource::Inline {
                 text: text_content(doc, node_id),
                 media: media_attr,
@@ -177,14 +177,14 @@ pub fn collect_stylesheets(
                 shadow: None,
             });
         } else if is_link {
-            let rel = attr(element, "rel")
+            let rel = attr(doc, element, "rel")
                 .unwrap_or_default()
                 .to_ascii_lowercase();
             let relations: Vec<&str> = rel.split_ascii_whitespace().collect();
             if !relations.contains(&"stylesheet") || relations.contains(&"alternate") {
                 return true;
             }
-            let Some(href) = attr(element, "href") else {
+            let Some(href) = attr(doc, element, "href") else {
                 return true;
             };
             if href.trim().is_empty() {
@@ -196,8 +196,8 @@ pub fn collect_stylesheets(
                         collected.sources.push(CssSource::External {
                             url,
                             media: media_attr,
-                            crossorigin: attr(element, "crossorigin").is_some(),
-                            integrity: attr(element, "integrity"),
+                            crossorigin: attr(doc, element, "crossorigin").is_some(),
+                            integrity: attr(doc, element, "integrity"),
                             shadow: None,
                         });
                     }
@@ -236,7 +236,7 @@ pub fn collect_stylesheets(
                 }
                 continue;
             }
-            let media_attr = attr(element, "media").unwrap_or_default();
+            let media_attr = attr(doc, element, "media").unwrap_or_default();
             if !media_matches(&media_attr, media) {
                 collected.media_skipped += 1;
                 continue;
@@ -244,7 +244,7 @@ pub fn collect_stylesheets(
             collected.sources.push(CssSource::Inline {
                 text: text_content(doc, node_id),
                 media: media_attr,
-                nonce: attr(element, "nonce"),
+                nonce: attr(doc, element, "nonce"),
                 shadow: Some(shadow),
             });
         }
@@ -354,28 +354,23 @@ mod unit_tests {
         let mut doc = Document::new();
         let html = doc.create_element(Namespace::Html, "html", vec![]);
         let head = doc.create_element(Namespace::Html, "head", vec![]);
-        let base = doc.create_element(
-            Namespace::Html,
-            "base",
-            vec![megi_core::Attribute::new("href", "/assets/")],
-        );
+        let hoisted_attr_1 = megi_core::Attribute::new(doc.name_pool_mut(), "href", "/assets/");
+        let base = doc.create_element(Namespace::Html, "base", vec![hoisted_attr_1]);
         let style = doc.create_element(Namespace::Html, "style", vec![]);
+        let hoisted_attr_2 = megi_core::Attribute::new(doc.name_pool_mut(), "rel", "stylesheet");
+        let hoisted_attr_3 = megi_core::Attribute::new(doc.name_pool_mut(), "href", "theme.css");
         let link = doc.create_element(
             Namespace::Html,
             "link",
-            vec![
-                megi_core::Attribute::new("rel", "stylesheet"),
-                megi_core::Attribute::new("href", "theme.css"),
-            ],
+            vec![hoisted_attr_2, hoisted_attr_3],
         );
+        let hoisted_attr_4 = megi_core::Attribute::new(doc.name_pool_mut(), "rel", "stylesheet");
+        let hoisted_attr_5 = megi_core::Attribute::new(doc.name_pool_mut(), "href", "print.css");
+        let hoisted_attr_6 = megi_core::Attribute::new(doc.name_pool_mut(), "media", "print");
         let print_link = doc.create_element(
             Namespace::Html,
             "link",
-            vec![
-                megi_core::Attribute::new("rel", "stylesheet"),
-                megi_core::Attribute::new("href", "print.css"),
-                megi_core::Attribute::new("media", "print"),
-            ],
+            vec![hoisted_attr_4, hoisted_attr_5, hoisted_attr_6],
         );
         doc.append_child(doc.root(), html);
         doc.append_child(html, head);
@@ -410,14 +405,14 @@ mod unit_tests {
         let mut doc = Document::new();
         let html = doc.create_element(Namespace::Html, "html", vec![]);
         let head = doc.create_element(Namespace::Html, "head", vec![]);
+        let hoisted_attr_7 = megi_core::Attribute::new(doc.name_pool_mut(), "rel", "stylesheet");
+        let hoisted_attr_8 = megi_core::Attribute::new(doc.name_pool_mut(), "href", "wide.css");
+        let hoisted_attr_9 =
+            megi_core::Attribute::new(doc.name_pool_mut(), "media", "(min-width: 900px)");
         let link = doc.create_element(
             Namespace::Html,
             "link",
-            vec![
-                megi_core::Attribute::new("rel", "stylesheet"),
-                megi_core::Attribute::new("href", "wide.css"),
-                megi_core::Attribute::new("media", "(min-width: 900px)"),
-            ],
+            vec![hoisted_attr_7, hoisted_attr_8, hoisted_attr_9],
         );
         doc.append_child(doc.root(), html);
         doc.append_child(html, head);

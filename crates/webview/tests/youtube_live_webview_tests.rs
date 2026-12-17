@@ -45,7 +45,7 @@ fn live_youtube_home_search_and_watch_playback_work_end_to_end() {
                 .document
                 .node(id)
                 .as_element()
-                .and_then(|el| el.get_attribute("href"))
+                .and_then(|el| el.get_attribute(&search.document, "href"))
                 .is_some_and(|h| h.contains("/watch?v="))
         });
     assert!(has_watch_link, "expected /watch?v= links in search results");

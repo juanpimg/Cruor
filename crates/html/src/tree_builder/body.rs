@@ -56,10 +56,11 @@ impl TreeBuilder {
             } if name == "html" => {
                 if !self.has_open_html_element("template")
                     && let Some(&html_id) = self.open_elements.first()
-                    && let Some(el) = self.doc.node_mut(html_id).as_element_mut()
                 {
                     for (k, v) in attributes {
-                        el.set_attribute(Attribute::with_units(k.clone(), v.clone()), false);
+                        let attr =
+                            Attribute::with_units(self.doc.name_pool_mut(), k.clone(), v.clone());
+                        self.doc.set_attribute(html_id, attr, false);
                     }
                 }
                 None
@@ -92,12 +93,15 @@ impl TreeBuilder {
             } if name == "body" => {
                 if self.open_elements.len() >= 2 && !self.has_open_html_element("template") {
                     let body_id = self.open_elements[1];
-                    if self.node_in_html(body_id, "body")
-                        && let Some(el) = self.doc.node_mut(body_id).as_element_mut()
-                    {
+                    if self.node_in_html(body_id, "body") {
                         self.frameset_ok = false;
                         for (k, v) in attributes {
-                            el.set_attribute(Attribute::with_units(k.clone(), v.clone()), false);
+                            let attr = Attribute::with_units(
+                                self.doc.name_pool_mut(),
+                                k.clone(),
+                                v.clone(),
+                            );
+                            self.doc.set_attribute(body_id, attr, false);
                         }
                     }
                 }

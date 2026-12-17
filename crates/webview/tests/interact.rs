@@ -50,7 +50,7 @@ fn value_of(view: &WebView, id: &str) -> String {
         let node = doc.get_element_by_id(id).expect("element exists");
         doc.node(node)
             .as_element()
-            .and_then(|el| el.get_attribute("value"))
+            .and_then(|el| el.get_attribute(doc, "value"))
             .unwrap_or_default()
     })
     .expect("a frame is loaded")
@@ -75,7 +75,7 @@ fn click_checkbox_toggles_checked_attribute() {
             let cb = doc.get_element_by_id("cb").expect("checkbox #cb exists");
             doc.node(cb)
                 .as_element()
-                .is_some_and(|el| el.get_attribute("checked").is_some())
+                .is_some_and(|el| el.get_attribute(doc, "checked").is_some())
         })
         .expect("a frame is loaded")
     };
