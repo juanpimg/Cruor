@@ -3052,6 +3052,12 @@ example empeora (+0,02 pp) y en tokio mejora el total pero empeora el
 oscuro, documentado. Desactivada la variable, la salida es byte-idéntica
 (md5 verificado), goldens intactos. `megi-fonts` 36 tests en verde.
 
+R114 probado y descartado: emparejamiento de stems por winding number
+(intervalos donde la dirección acumulada deja cero y vuelve) en lugar del
+vecino más cercano. Diffs vs Chrome: example 0,8845% (0,7038), iana
+12,9913% (9,5572), tokio 12,5050% (11,9174); suma neta 26,38 frente a
+26,22 de la R113: peor en las tres páginas, revertido.
+
 ### Fidelidad frente a otros navegadores (medido, sin cambio de código)
 
 Capturas a 1024×768 de Megi, Chrome 159 y Firefox 153 ESR sobre iana/tokio/
