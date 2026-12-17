@@ -3058,6 +3058,15 @@ vecino más cercano. Diffs vs Chrome: example 0,8845% (0,7038), iana
 12,9913% (9,5572), tokio 12,5050% (11,9174); suma neta 26,38 frente a
 26,22 de la R113: peor en las tres páginas, revertido.
 
+R115 probado y descartado: overshoot de blue zones con extremos de curva
+como testigos (las formas redondas se ajustan a su propia fila entera en
+vez de heredar el desplazamiento de la fila plana). Diffs vs Chrome
+idénticos al dígito a la R113 (example 0,8807%, iana 12,9623%, tokio
+12,3816%): no cambia ningún píxel, revertido. Junto a la R114, confirma
+que el modelo de warp monótono sobre stems ya está en su punto fijo para
+estas tres páginas: más fidelidad exige un autohint distinto (bytecode
+TrueType o fitting con métricas de fuente), no más constraints.
+
 ### Fidelidad frente a otros navegadores (medido, sin cambio de código)
 
 Capturas a 1024×768 de Megi, Chrome 159 y Firefox 153 ESR sobre iana/tokio/
