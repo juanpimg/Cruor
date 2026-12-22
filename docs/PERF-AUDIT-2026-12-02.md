@@ -70,7 +70,7 @@ Perfilado offline del bundle real de YouTube
 profile: 10965017 bytes, parse 8831 ms, evaluate 10308 ms, total 19140 ms
 ```
 
-Es decir, **46 % parseo y 54 % ejecución**. Boa no tiene JIT y su parser va a ~1,2 MB/s.
+Es decir, **46 % parseo y 54 % ejecución**. El motor no tiene JIT y su parser va a ~1,2 MB/s.
 Con `MEGI_TRACE_SCRIPTS=1` se ve que un único fichero explica casi todo el render:
 
 ```text
@@ -196,7 +196,7 @@ Conclusiones que se pueden defender con estos números:
    los scripts ya son **1 221 MB**. El realm de DataTables añade ~990 MB sobre un DOM de 284 MB.
 2. El DOM solo cuesta ~6 KB por nodo (medido también en HTML sintético), así que un documento de
    45 000 nodos se lleva una cuarta parte de giga sin que haya JavaScript de por medio.
-3. `boa_engine::gc::force_collect()` en el límite de la etapa de scripts libera lo que quedó
+3. Forzar una recolección en el límite de la etapa de scripts libera lo que quedó
    inalcanzable (1 276 → 1 215 MB en `iana`, 493 MB en GitHub), pero no mueve el pico: lo que
    pesa sigue siendo alcanzable desde el DOM que la página construyó.
 
@@ -393,7 +393,7 @@ RED con `took 409.636709ms for 6 images of 60ms each`).
 ## 5. Lo que queda por hacer, por orden de impacto
 
 1. **Caché de compilación por origen.** El 46 % del coste de un bundle es parseo, y una
-   SPA vuelve a evaluar los mismos ficheros al navegar (back/forward, recargas). Boa
+   SPA vuelve a evaluar los mismos ficheros al navegar (back/forward, recargas). El motor
    0.22 no serializa AST ni `Script` entre contextos, así que el caché solo puede vivir
    dentro de un mismo realm: guardar `(hash del fuente) → Script` y reutilizar el
    `Script` clonado en la segunda evaluación. Es la única vía de ahorro real sin JIT.

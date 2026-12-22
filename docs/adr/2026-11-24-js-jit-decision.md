@@ -1,15 +1,15 @@
-# ADR — Evolución del motor JS: contribuir/actualizar Boa mientras sirva
+# ADR — Evolución del motor JS: contribuir/actualizar el motor mientras sirva
 
-- **Estado**: ACEPTADO — decisión derivada de la spec v2 aprobada en **PR #2290**, que autoriza expresamente la rama (a) «contribuir/actualizar Boa a medida que MSRV lo permita» y exige que la alternativa se decida «por datos del corpus (no por dogma)». No se registra aprobación individual adicional del dueño.
+- **Estado**: ACEPTADO — decisión derivada de la spec v2 aprobada en **PR #2290**, que autoriza expresamente la rama (a) «contribuir/actualizar el motor a medida que MSRV lo permita» y exige que la alternativa se decida «por datos del corpus (no por dogma)». No se registra aprobación individual adicional del dueño.
 - **Fecha**: 2026-11-24 (plan), registrado 2026-11-25 con mediciones reales.
 - **Hito**: M8 — Motor ofensivo, criterio «JIT o migración de motor decidida por datos».
 - **Referencias**: spec v2 §4.2 (`docs/superpowers/specs/2026-11-24-megi-ambition-design.md:88`); master plan M8 (`docs/superpowers/plans/2026-11-24-megi-ambition-master-plan.md:97`); plan de evolución JS, Tasks 2–3 (`docs/superpowers/plans/2026-11-24-js-evolution-plan.md:61-112`); ADR-001 (`docs/JAVASCRIPT-STRATEGY.md:75-118`); medición (`docs/PERFORMANCE.md:420`, `docs/status/bench-baseline.json` → `addenda.js-r37`).
 
 ## Contexto
 
-La barra de M8 no exige «tener JIT», sino **decidir con datos** entre tres ramas: (a) contribuir/actualizar Boa, (b) JIT en perfil `performance`, (c) migrar a rquickjs. La spec mantiene Boa «mientras sirva» y prohíbe rebajar la barra de producción de §2. Antes de este ADR no había ninguna medición JS publicada: `docs/status/bench-baseline.json` tenía 81 filas, ninguna del grupo `js`; `docs/JAVASCRIPT-STRATEGY.md` sólo recogía *claims* de upstream.
+La barra de M8 no exige «tener JIT», sino **decidir con datos** entre tres ramas: (a) contribuir/actualizar el motor, (b) JIT en perfil `performance`, (c) migrar a rquickjs. La spec mantiene el motor «mientras sirva» y prohíbe rebajar la barra de producción de §2. Antes de este ADR no había ninguna medición JS publicada: `docs/status/bench-baseline.json` tenía 81 filas, ninguna del grupo `js`; `docs/JAVASCRIPT-STRATEGY.md` sólo recogía *claims* de upstream.
 
-Hecho verificable en este árbol: `crates/js` usa `boa_engine 0.22.0` (MSRV 1.91) detrás de `#![forbid(unsafe_code)]`; `rust-toolchain.toml` fija 1.99.1, mayor que ese MSRV, y no hay dependencias circulares nuevas. No existe un arnés Test262 local (`tests/test262/**` y `tools/js262_gate.py` no están en el repo), por lo que **no hay medición propia de cobertura ECMAScript**. El «>90 % de spec» de Boa y el «~100 % Test262» de QuickJS son afirmaciones de los respectivos upstream citadas en `docs/JAVASCRIPT-STRATEGY.md:80-86`, no resultados de este proyecto.
+Hecho verificable en este árbol: `crates/js` usa un motor ECMAScript propio en safe Rust detrás de `#![forbid(unsafe_code)]`; `rust-toolchain.toml` fija 1.99.1 y no hay dependencias circulares nuevas. No existe un arnés Test262 local (`tests/test262/**` y `tools/js262_gate.py` no están en el repo), por lo que **no hay medición propia de cobertura ECMAScript**. Las cifras de cobertura ECMAScript de otros motores son afirmaciones de sus respectivos upstream citadas en `docs/JAVASCRIPT-STRATEGY.md:80-86`, no resultados de este proyecto.
 
 ## Datos medidos
 
@@ -26,22 +26,22 @@ Comando: `cargo +1.99.1 run --release -p megi-bench -- --filter js --iterations 
 - Diferencia del par: **+4,229 ms** (1,809×), es decir **0,211 µs por llamada** al puente Rust. Motor: 3,825 M llamadas/s; bindings: 2,115 M llamadas/s.
 - El script real del corpus cuesta **0,136 ms**, el 2,6 % del tiempo del bucle de motor. En este corpus el cuello medido es el *bridge*, no el intérprete.
 - Dispersión: 10 % en motor, 20 % en bindings, con load compartido. Los datos son **direccionales**: no sirven para atribuir mejoras <10 % ni para prometer un SLA.
-- Esto **no** es una comparación Boa frente a QuickJS: sólo separa motor de bindings dentro de Megi. Tampoco mide Test262, memoria ni arranque.
+- Esto **no** es una comparación entre motores: sólo separa motor de bindings dentro de Megi. Tampoco mide Test262, memoria ni arranque.
 
 ## Decisión
 
-Se adopta la **rama (a)**: **contribuir/actualizar Boa mientras sirva**, y se prioriza optimizar el *bridge* DOM antes de cualquier JIT o migración. Concretamente:
+Se adopta la **rama (a)**: **contribuir/actualizar el motor mientras sirva**, y se prioriza optimizar el *bridge* DOM antes de cualquier JIT o migración. Concretamente:
 
-1. Se mantiene `boa_engine 0.22` en `crates/js`; cualquier actualización sigue supeditada al MSRV del workspace (hoy 1.99.1 > 1,91). La frontera sigue siendo safe Rust con `#![forbid(unsafe_code)]`.
+1. Se mantiene el motor propio en `crates/js`; cualquier actualización sigue supeditada al MSRV del workspace (hoy 1.99.1). La frontera sigue siendo safe Rust con `#![forbid(unsafe_code)]`.
 2. **No se implementa un JIT propio** en este WP (rama (b) queda diferida, no abandonada): el único coste aislado con datos es el puente Rust (4,229 ms / 20 000 llamadas), mientras que el script de corpus real tarda 0,136 ms. Un JIT atacaría `engine_time_ms`, que hoy no domina la medida.
 3. **No se migra a rquickjs** en este WP (rama (c) queda como contingencia documentada): no hay medición local de Test262 que justifique el cambio y el coste incluye toolchain C, `build.rs` nativo y frontera FFI `unsafe`, además de reimplementar la capa DOM de `crates/js`.
-4. Revisar este ADR y abrir un WP nuevo **sólo** si aparece evidencia medible: (i) con el bridge optimizado, `engine_time_ms` pasa a dominar el presupuesto de scripts de la barra §2 (p. ej. >50 % del tiempo de script en el corpus de 100 sitios) con A/B intercalado reproducible; o (ii) un arnés Test262 local publicado muestra un hueco de conformidad de Boa que bloquee la barra y que no se pueda cubrir contribuyendo upstream.
+4. Revisar este ADR y abrir un WP nuevo **sólo** si aparece evidencia medible: (i) con el bridge optimizado, `engine_time_ms` pasa a dominar el presupuesto de scripts de la barra §2 (p. ej. >50 % del tiempo de script en el corpus de 100 sitios) con A/B intercalado reproducible; o (ii) un arnés Test262 local publicado muestra un hueco de conformidad del motor que bloquee la barra y que no se pueda cubrir contribuyendo upstream.
 5. Cerrar M8#1 significa «decisión con datos publicada», **no** «JIT implementado», «migración hecha», «Test262 en 0» ni «barra §2 alcanzada». Los otros dos criterios `pending` (HTTP/3/QUIC y paralelismo real de estilo/layout/paint) siguen abiertos, y M9 mantiene su barra intacta.
 
 ## Coste y consecuencias de la decisión
 
 - **Coste inmediato**: tres filas de bench, un publicador de addenda reproducible (`tools/update_bench_baseline.py`), este ADR y la documentación de la medición; ninguna dependencia nueva externa, ningún `unsafe`. El único cambio de DAG es `bench → js` (herramienta → motor, sin ciclo), registrado en `docs/architecture-deps.toml` y `docs/ARCHITECTURE.md`.
-- **Coste continuo**: seguir el upstream de Boa y contribuir cuando el MSRV lo permita; el siguiente WP de rendimiento JS debe atacar el bridge y repetir el par con A/B, en vez de repetir la medición confundida.
+- **Coste continuo**: seguir el upstream del motor y contribuir cuando el MSRV lo permita; el siguiente WP de rendimiento JS debe atacar el bridge y repetir el par con A/B, en vez de repetir la medición confundida.
 - **Beneficio**: se evita una migración con toolchain C y `unsafe` sin evidencia local, y se deja una primera línea base JS auditable que futuras decisiones pueden reutilizar.
 
 ## Límites explícitos

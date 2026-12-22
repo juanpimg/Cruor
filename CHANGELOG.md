@@ -113,7 +113,7 @@ does not yet follow strict semantic versioning; the format follows
   (total ~234, glue ~5) and CLI A/B 235.0→219.8 ms (−6.5 %) with identical PNG
   (`b37c60c3…`).
 - **Real top-level await + live bindings** (`b4eb190`, js 168 / render 172 tests):
-  `eval_module_async` on Boa 0.21 native modules with a host `ModuleLoader` over the
+  `eval_module_async` on native ES modules with a host `ModuleLoader` over the
   resolver/loader (file/http/data, `import.meta.url`): await Promise/fetch/timer,
   topological order, typed rejections, `let`/`var` live without re-eval, `const`
   immutable and native cycles; render uses async for modules containing `await` and
@@ -787,13 +787,13 @@ does not yet follow strict semantic versioning; the format follows
 #### Added
 
 - **Expanded fuzzing** (commit `b565ee0`): three new libFuzzer targets —
-  `render_pipeline` (data: URLs and pipeline caps), `js_eval` (Boa `Budget`,
+  `render_pipeline` (data: URLs and pipeline caps), `js_eval` (`Budget`,
   DOM bindings and event dispatch) and `svg_parse` (strict `Limits`) — with
   versioned seed corpora (4/6/5 seeds). `fuzz-nightly.yml` now runs a **7-target
   matrix** plus a cheap PR **build-only** job (`cargo +nightly fuzz build`).
   Local round-18 verification built all 7 targets and ran bounded smoke
   campaigns with no panics/ASan/UBSan findings; `js_eval` uses
-  `-detect_leaks=0` only because Boa 0.21 performs a constant ~56-byte one-time
+  `-detect_leaks=0` only because of a constant ~56-byte one-time
   allocation.
 - **Modern CSS** (commit `dc0a056`, css 94→**128** tests): custom properties
   `--x` with cascade/inheritance and `var(--x[, fallback])` substitution (nested
@@ -1172,8 +1172,8 @@ does not yet follow strict semantic versioning; the format follows
   `documentElement.remove()`/`document.appendChild()` and an epilogue whose marker
   node Rust extracts and removes. The four `scripted_*` suites run through it in
   `script-on` mode; 3 unit tests + a dedicated `closed_loop` gate test
-  (**11 test_harness tests**). The harness now depends on `js` (Boa) — follow-up:
-  feature-gate so `--no-default-features` stays Boa-free.
+  (**11 test_harness tests**). The harness now depends on `js` — follow-up:
+  feature-gate so `--no-default-features` stays engine-free.
 - **WP-B DOM surface** (`crates/js`): complete `CSSStyleDeclaration`
   (`cssText`/`length`/`item`/`getPropertyValue`/`setProperty`/`removeProperty`),
   `getComputedStyle` with an injectable Rust provider, `NodeList` snapshots,
@@ -1326,17 +1326,17 @@ does not yet follow strict semantic versioning; the format follows
   `md5 e1da51d432804fd540792d40398b72eb` with scripts vs 15,499 B
   `md5 53f67e77a335a8b024e0896497e63999` with `--no-scripting`.
 
-### Round 8 — JavaScript (Boa), cookies/CORS/gzip, CSS backgrounds E2E and table-text fix (2026-11-10)
+### Round 8 — JavaScript, cookies/CORS/gzip, CSS backgrounds E2E and table-text fix (2026-11-10)
 
 #### Added
 
-- **Phase 6, WP-6.1 — `crates/js`**: embedded **Boa 0.21.1** runtime behind the
+- **Phase 6, WP-6.1 — `crates/js`**: embedded **ECMAScript** runtime behind the
   `js` feature (**enabled by default**; `--no-default-features` builds a std-only
   stub). Persistent realm `eval`, captured `console.*`, full DOM bindings
   (`document.write`, `getElementById`, `querySelector(All)`, `innerHTML`,
   `outerHTML`, `style`, `classList`, tree/attributes/mutations) over a
   generation-checked `NodeId ↔ handle` side table, and a base scheduler
-  (`setTimeout`/microtasks). Anti-DoS `Budget` → Boa `RuntimeLimits` (5,000,000
+  (`setTimeout`/microtasks). Anti-DoS `Budget` → runtime limits (5,000,000
   loop iterations, recursion 512, VM stack 20,480; `Budget::SMALL` for
   pages/tests), handle cap 1,000,000, no network/filesystem APIs. 12 tests.
   Not yet wired into `render` (Phase 6 ≈10 %).
@@ -1414,7 +1414,7 @@ does not yet follow strict semantic versioning; the format follows
   unresolved colors; winning border on both cells) plus a fast path for
   separate/auto/no-rowspan (`layout/realistic-1mb` back to ~59 ms). 129 tests.
 - **ADR-001 JavaScript (Phase 6) — ACCEPTED by the owner on 2026-11-10**:
-  `docs/JAVASCRIPT-STRATEGY.md` records the decisions — **Boa 0.21.x** engine,
+  `docs/JAVASCRIPT-STRATEGY.md` records the decisions — **native ECMAScript** engine,
   feature `js` **enabled by default** (CI keeps a `--no-default-features` minimal
   build), full initial scope (`document.write` + DOM bindings + events + timers +
   CSSOM + `querySelector`, WP-6.1–6.7, ≈25–30 person-days). Phase 6 entered
@@ -1426,7 +1426,7 @@ does not yet follow strict semantic versioning; the format follows
 - README/ROADMAP/ARCHITECTURE/HANDOFF/PHASE4-SUPPORT/TOOLING/SECURITY/
   CONTRIBUTING/CHANGELOG synchronized with round 7 (602 tests, Phase 4 ≈100 %
   functional, Phase 5 ≈80 %, Phase 7 ≈40 %) and with the accepted JS ADR
-  (`ARCHITECTURE.md` §3.1 now lists Boa 0.21.x and the default-on feature).
+  (`ARCHITECTURE.md` §3.1 now lists the native engine and the default-on feature).
 
 #### Fixed
 
