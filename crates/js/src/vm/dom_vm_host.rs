@@ -42,8 +42,7 @@ impl VmHost for WebDomHost {
             332 => super::dom_event_fields::add_listener(vm, &self.host_state, this_val, args),
             334 => super::dom_event_fields::remove_listener(vm, &self.host_state, this_val, args),
             333 => {
-                // dispatchEvent(event): phased dispatch with capture, at
-                // target, and bubble listeners (DOM §2.9).
+                // dispatchEvent: capture/at-target/bubble (DOM §2.9).
                 if let Some(Value::Obj(ev_oid)) = args.first().copied()
                     && !super::dom_event_ctor::is_dispatchable_object(vm, ev_oid)
                 {
@@ -72,8 +71,7 @@ impl VmHost for WebDomHost {
                                     .is_some_and(|v| v.to_bool(&vm.heap));
                             Some((target, ev_oid, ty, bubbles))
                         }
-                        // Legacy string form dispatchEvent("click"):
-                        // synthesize a minimal non-bubbling event object.
+                        // Legacy string form: synthesize a minimal event.
                         other => {
                             let ty = other.map_or_else(String::new, |v| v.format(&vm.heap));
                             if ty.is_empty() {
@@ -207,8 +205,7 @@ impl VmHost for WebDomHost {
             1076 => super::dom_event_ctor::init_event(vm, this_val, args),
             1082 => super::dom_abort::handle_abort_api(id, this_val, args, &self.host_state, vm),
             1075 => {
-                // Prelude AbortSignal._abort hook: drop listeners tagged
-                // with this prelude signal id (DOM 4.1 removal).
+                // AbortSignal._abort hook: drop listeners of this id.
                 let signal_id = args.first().map_or(0, |v| v.to_i32(&vm.heap)) as u32;
                 let mut st = self
                     .host_state
@@ -258,9 +255,7 @@ impl VmHost for WebDomHost {
             }
             1223 => super::dom_browser_apis::service_worker_registrations(vm),
             439 => {
-                // navigator.serviceWorker.register(): defer evaluation of
-                // the worker script to the microtask checkpoint (the
-                // drain runs the install event and settles this promise).
+                // serviceWorker.register(): evaluate at the checkpoint.
                 let raw_url = args
                     .first()
                     .map_or_else(String::new, |v| v.format(&vm.heap));
@@ -417,8 +412,7 @@ impl VmHost for WebDomHost {
             ),
         };
         super::dom_media_api::ensure_media_for_result(vm, &self.doc, &self.host_state, result);
-        // WHATWG DOM §4.8.4: a mutation may redistribute slotted nodes, and
-        // every changed slot gets a slotchange event.
+        // WHATWG DOM §4.8.4: redistributed slots get slotchange.
         if super::slotchange::may_change_distribution(id) {
             super::slotchange::queue_slotchange_events(
                 vm,
@@ -455,9 +449,7 @@ impl VmHost for WebDomHost {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .now_ms;
-        // Fire at most `limit` due callbacks in this batch; the rest stay
-        // pending for the embedder's next spin (their side effects must not
-        // run past the task budget just because they were counted loosely).
+        // Fire at most `limit` due callbacks; the rest stay pending.
         let mut fired = 0_usize;
         for (id, due, interval, func) in pending {
             if due <= now && fired < limit {
@@ -490,9 +482,7 @@ impl VmHost for WebDomHost {
                     .lock()
                     .unwrap_or_else(PoisonError::into_inner)
                     .timer_callbacks_fired += 1;
-                // rAF timestamps come from the virtual clock: successive
-                // batches (after the embedder advances time) must observe
-                // increasing values or progress-based tweens never finish.
+                // rAF timestamps come from the virtual clock and increase.
                 vm.queue_callback(func, Value::Undefined, vec![Value::from_f64(now as f64)]);
             } else {
                 let mut st = self
