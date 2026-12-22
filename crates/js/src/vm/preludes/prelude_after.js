@@ -1054,6 +1054,43 @@ if (typeof HTMLInputElement === 'function' && HTMLInputElement.prototype &&
     return i >= 0 && i < order.length ? order[i] : null;
   };
 });
+// F7-A11Y (partial): deterministic accessibility snapshot for embedders.
+// Roles and accessible names for the common HTML semantics; the browser
+// crate's AccessKit backend consumes its own richer tree.
+if (typeof globalThis.__megiAccessibilityTree !== 'function') {
+  globalThis.__megiAccessibilityTree = function (root) {
+    var start = root || (typeof document !== 'undefined' ? document.body : null);
+    var out = [];
+    if (!start) { return out; }
+    var roles = {
+      h1: 'heading', h2: 'heading', h3: 'heading', h4: 'heading', h5: 'heading', h6: 'heading',
+      img: 'img', button: 'button', a: 'link', input: 'textbox', select: 'combobox',
+      textarea: 'textbox', p: 'paragraph', nav: 'navigation', main: 'main',
+      ul: 'list', ol: 'list', li: 'listitem', form: 'form', table: 'table'
+    };
+    function roleOf(el) {
+      var explicit = el.getAttribute && el.getAttribute('role');
+      if (explicit) { return explicit; }
+      return roles[(el.tagName || '').toLowerCase()] || '';
+    }
+    function nameOf(el, role) {
+      var label = el.getAttribute && (el.getAttribute('aria-label') || el.getAttribute('alt') || el.getAttribute('title'));
+      if (label) { return label; }
+      if (role === 'img') { return ''; }
+      var text = (el.textContent || '').replace(/\s+/g, ' ').trim();
+      return role === 'paragraph' ? text.slice(0, 80) : text;
+    }
+    function walk(el) {
+      if (!el || el.nodeType !== 1) { return; }
+      var role = roleOf(el);
+      if (role) { out.push({ role: role, name: nameOf(el, role), element: el }); }
+      var kids = el.children || [];
+      for (var i = 0; i < kids.length; i += 1) { walk(kids[i]); }
+    }
+    walk(start);
+    return out;
+  };
+}
 if (typeof Element !== 'undefined' && Element.prototype) {
     ['offsetTop','offsetLeft','scrollTop','scrollLeft'].forEach(function (p) {
       if (typeof Object.getOwnPropertyDescriptor(Element.prototype, p) === 'undefined') {

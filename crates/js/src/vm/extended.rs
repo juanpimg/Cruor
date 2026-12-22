@@ -30,7 +30,32 @@ pub(super) fn call_extended(
     {
         return Some(value);
     }
+    if id == 1244 {
+        // Debug mirror of the live listener table (the Boa-era
+        // __megi_listeners array): one entry per registered callback.
+        let mut funcs: Vec<Value> = Vec::new();
+        {
+            let st = host_state.lock().unwrap_or_else(PoisonError::into_inner);
+            for entries in st.listeners.values() {
+                for entry in entries {
+                    funcs.push(Value::Func(entry.func));
+                }
+            }
+            for entries in st.worker_listeners.values() {
+                for (_, func) in entries {
+                    funcs.push(Value::Func(*func));
+                }
+            }
+        }
+        let array = vm.heap.alloc_array(funcs);
+        return Some(Value::Obj(array));
+    }
     let nid = node_from(this_val, &vm.heap)?;
+    if id == 340 {
+        return Some(super::extended_tree::clone_node_checked(
+            nid, args, node_proto, doc_mutex, host_state, vm,
+        ));
+    }
     let lock = || doc_mutex.lock().unwrap_or_else(PoisonError::into_inner);
     if let Some(value) = super::extended_tree::call_extended_tree(
         id,

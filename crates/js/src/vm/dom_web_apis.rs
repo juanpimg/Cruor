@@ -69,6 +69,7 @@ pub(super) fn install_web_apis(
         heap.set_prop(doc_obj, k, Value::NativeFunc(id));
     }
 
+    install_accessor(heap, global_obj, "__megi_listeners", Some(1244), None);
     install_accessor(heap, node_proto, "classList", Some(364), None);
     install_accessor(heap, node_proto, "style", Some(365), None);
     install_accessor(heap, node_proto, "dataset", Some(1184), None);

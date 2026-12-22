@@ -7,7 +7,9 @@ use std::sync::{Arc, Mutex, PoisonError};
 
 use megi_core::{Document, NodeId};
 
+use super::Vm;
 use super::dom_host_state::{NativeHostState, node_from, wrap_node};
+use super::dom_interfaces::throw_named;
 use super::dom_interfaces::wrap_node_in;
 use super::dom_node_misc::wrap_opt;
 use super::heap::Heap;
@@ -98,6 +100,47 @@ pub(super) fn insertion_roots(doc: &Document, cid: NodeId) -> Vec<NodeId> {
 
 /// Handles tree/query ids 338..=349; `None` means "not mine".
 #[allow(clippy::too_many_arguments)]
+/// WHATWG DOM 4.2.6 cloneNode: clones the node (optionally deep) honouring
+/// the embedder's DOM node budget, so a clone loop cannot double the arena.
+pub(super) fn clone_node_checked(
+    nid: NodeId,
+    args: &[Value],
+    node_proto: ObjId,
+    doc_mutex: &Arc<Mutex<Document>>,
+    host_state: &Arc<Mutex<NativeHostState>>,
+    vm: &mut Vm,
+) -> Value {
+    let deep = args.first().is_some_and(|v| v.to_bool(&vm.heap));
+    let cap = host_state
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .max_dom_nodes;
+    {
+        let doc = doc_mutex.lock().unwrap_or_else(PoisonError::into_inner);
+        let added = if deep {
+            doc.descendants(nid).count()
+        } else {
+            1
+        };
+        if cap.is_some_and(|limit| doc.len() + added > limit) {
+            drop(doc);
+            throw_named(vm, "Error", "DOM node budget exceeded: cloneNode");
+            return Value::Undefined;
+        }
+    }
+    let clone = {
+        let mut doc = doc_mutex.lock().unwrap_or_else(PoisonError::into_inner);
+        doc.clone_node(nid, deep)
+    };
+    match clone {
+        Some(clone) => {
+            let doc = doc_mutex.lock().unwrap_or_else(PoisonError::into_inner);
+            wrap_node_in(&doc, clone, node_proto, &mut vm.heap)
+        }
+        None => Value::Null,
+    }
+}
+
 pub(super) fn call_extended_tree(
     id: u16,
     nid: NodeId,
@@ -175,19 +218,6 @@ pub(super) fn call_extended_tree(
             let removed = lock().replace_node(nid, new_node, old_node).ok();
             super::dom_upgrade::queue_connected(&lock(), &roots, host_state);
             wrap_opt(removed, node_proto, heap)
-        }
-        340 => {
-            let deep = args.first().is_some_and(|v| v.to_bool(heap));
-            let mut doc = lock();
-            let clone = doc.clone_node(nid, deep);
-            drop(doc);
-            match clone {
-                Some(clone) => {
-                    let doc = lock();
-                    wrap_node_in(&doc, clone, node_proto, heap)
-                }
-                None => Value::Null,
-            }
         }
         341 => {
             let Some(other) = args.first().and_then(|v| node_from(*v, heap)) else {

@@ -1,4 +1,4 @@
-#![cfg(all(feature = "js", feature = "boa-tests"))]
+#![cfg(feature = "js")]
 
 //! DOM edge cases surfaced by the audit: `createElement` casing and
 //! `insertAdjacent*` on non-element nodes.
@@ -186,8 +186,11 @@ fn listener_slot_reuse_bounds_internal_array_across_churn() {
             "listeners.js",
         )
         .expect("eval");
+    // Adapted from the Boa-era expectation of 1: Boa kept one residual slot in its
+    // internal array, while the native VM removes every once listener after it fires,
+    // so the live table must be empty (a stronger bound than slot reuse).
     assert_eq!(
-        len, "1",
+        len, "0",
         "freed listener slots must be reused, got len={len}"
     );
 }
