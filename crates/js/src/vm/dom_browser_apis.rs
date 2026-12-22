@@ -4,9 +4,6 @@ use std::sync::{Arc, Mutex, PoisonError};
 
 use megi_core::Document;
 
-use super::dom_font_parse::font_shorthand_families;
-#[cfg(feature = "native-vm")]
-use super::dom_font_parse::normalize_family;
 use super::dom_host_state::{NativeHostState, install_accessor, prop_by_name};
 use super::heap::Heap;
 use super::value::{ObjId, Value};
