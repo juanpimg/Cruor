@@ -398,6 +398,14 @@ impl Vm {
                 .and_then(|func| func.name)
                 .map_or(Value::Undefined, Value::Str);
         }
+        if self.heap.str_eq_ascii(key, "length") {
+            // ECMA-262 20.2.4.1: declared parameter count (0 for natives).
+            return Value::Int(
+                self.heap
+                    .function(func_id)
+                    .map_or(0, |func| func.params.len() as i32),
+            );
+        }
         if self.heap.str_eq_ascii(key, "call") {
             return Value::NativeFunc(200);
         }

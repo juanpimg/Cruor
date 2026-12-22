@@ -504,6 +504,21 @@ fn for_in_array_indices_read_and_write_elements() {
 }
 
 #[test]
+fn function_length_is_the_declared_parameter_count() {
+    // ECMA-262 20.2.4.1: libraries (underscore) compute arity from fn.length.
+    let mut runtime = runtime();
+    assert_eq!(
+        runtime
+            .eval(
+                "[(function (a, b) {}).length, (function () {}).length, Math.max.length].join(',')",
+                "flen.js"
+            )
+            .expect("function length"),
+        "2,0,0"
+    );
+}
+
+#[test]
 fn toggle_attribute_flips_presence_and_honours_force() {
     // DOM 4.9: toggleAttribute flips presence (or obeys force) and returns
     // the final presence; omitted force means "flip".
