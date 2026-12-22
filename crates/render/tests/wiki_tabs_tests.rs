@@ -142,6 +142,9 @@ fn wiki_tabs_do_not_overlap_or_cross_the_border() {
 /// cad2dfc4 and current HEAD (drift predates this restamp), geometry tests
 /// green, diff confined to header/tab text AA bands (0.297% px, mean 0.056).
 /// md5 bddc57c0f7fce8a7cc81ac5dcad4523c -> 63ef30b575edf1e39e07b59ad1025521.
+/// Restamped 2026-12-22 after later glyph-rasterization work: md5
+/// fcfdc3e70e0e8e92eacc4995f8f5d2a2 -> 82c5f9c148915d5c7cb5d6a56f2edee5, 2340 of
+/// 786432 px (0.297%) differ, header/tab text band bbox x[17,1012] y[16,69].
 #[test]
 fn wiki_tabs_png_is_byte_identical() {
     let output = render_wiki_tabs();
