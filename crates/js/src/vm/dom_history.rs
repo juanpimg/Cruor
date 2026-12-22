@@ -130,7 +130,9 @@ pub(super) fn handle_location_action(
     let target = args.first().map_or_else(String::new, |v| v.format(heap));
     let mut st = state.lock().unwrap_or_else(PoisonError::into_inner);
     if id != 423 && !target.is_empty() {
-        st.url = target.clone();
+        // Relative navigation resolves against the current URL (HTML 7.1.4).
+        let base = st.url.clone();
+        st.url = crate::host::resolve_url_against(&base, &target);
     }
     #[cfg(feature = "native-vm")]
     if let Some(lp) = st.location.clone() {

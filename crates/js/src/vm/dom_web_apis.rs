@@ -35,7 +35,7 @@ pub(super) fn install_web_apis(
     }
     install_storage(heap, global_obj, "localStorage", 352);
     install_storage(heap, global_obj, "sessionStorage", 357);
-    install_location(heap, global_obj, url);
+    super::dom_location::install_location(heap, global_obj, url);
 
     super::dom_cssom::install_cssom(heap, global_obj, node_proto);
     let doc_obj = install_document_global(heap, global_obj, url);
@@ -168,60 +168,6 @@ fn install_storage(heap: &mut Heap, global_obj: ObjId, name: &str, base: u16) {
     install_accessor(heap, obj, "length", Some(base + 4), None);
     let k = heap.intern(name);
     heap.set_prop(global_obj, k, Value::Obj(obj));
-}
-
-fn install_location(heap: &mut Heap, global_obj: ObjId, url: &str) {
-    let loc = heap.alloc_object(None);
-    let (protocol, after_scheme) = url
-        .split_once("://")
-        .map_or(("", url), |(p, rest)| (p, rest));
-    let proto_str = if protocol.is_empty() {
-        String::new()
-    } else {
-        format!("{protocol}:")
-    };
-    let (host, rest) = after_scheme
-        .split_once('/')
-        .map_or((after_scheme, ""), |(h, r)| (h, r));
-    let path_full = if protocol.is_empty() {
-        url.to_owned()
-    } else {
-        format!("/{rest}")
-    };
-    let (path_no_hash, hash) = path_full
-        .split_once('#')
-        .map_or((path_full.as_str(), String::new()), |(a, b)| {
-            (a, format!("#{b}"))
-        });
-    let (pathname, search) = path_no_hash
-        .split_once('?')
-        .map_or((path_no_hash, String::new()), |(a, b)| (a, format!("?{b}")));
-    let origin = if protocol.is_empty() || host.is_empty() {
-        "null".to_owned()
-    } else {
-        format!("{protocol}://{host}")
-    };
-    for (k, v) in [
-        ("href", url),
-        ("protocol", &proto_str),
-        ("host", host),
-        ("hostname", host.split(':').next().unwrap_or(host)),
-        ("pathname", pathname),
-        ("search", &search),
-        ("hash", &hash),
-        ("origin", &origin),
-    ] {
-        let key = heap.intern(k);
-        let val = heap.intern(v);
-        heap.set_prop(loc, key, Value::Str(val));
-    }
-    // HTML 7.1.4: String(location) is its href (sites do `new URL(location)`).
-    for name in ["toString", "valueOf"] {
-        let key = heap.intern(name);
-        heap.set_prop(loc, key, Value::NativeFunc(470));
-    }
-    let k = heap.intern("location");
-    heap.set_prop(global_obj, k, Value::Obj(loc));
 }
 
 /// Dispatches Web API ids `350..=375`.

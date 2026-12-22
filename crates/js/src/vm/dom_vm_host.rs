@@ -167,6 +167,9 @@ impl VmHost for WebDomHost {
             id @ (1214 | 1215) => {
                 super::dom_domain::handle_domain_api(id, &mut self.web_apis, args, vm)
             }
+            id @ 1245..=1251 => {
+                super::dom_location::handle_location_component(id, &self.host_state, &mut vm.heap)
+            }
             id @ (380..=400 | 421..=426 | 470) => super::dom_providers::handle_provider_api(
                 id,
                 this_val,
