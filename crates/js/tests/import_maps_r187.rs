@@ -132,12 +132,12 @@ fn dynamic_import_literal_returns_a_promise_and_mutates_the_dom() {
         )
         .expect("module");
     let _ = runtime.run_microtasks();
-    let attribute = runtime.document().body().and_then(|body| {
-        runtime
-            .document()
+    let doc_guard = runtime.document();
+    let attribute = doc_guard.body().and_then(|body| {
+        doc_guard
             .try_node(body)
             .and_then(|node| node.as_element())
-            .and_then(|element| element.get_attribute("data-dyn"))
+            .and_then(|element| element.get_attribute(&doc_guard, "data-dyn"))
     });
     assert_eq!(attribute.as_deref(), Some("dynamic"));
 }
@@ -161,12 +161,12 @@ fn dynamic_import_non_literal_resolves_at_runtime() {
         )
         .expect("non-literal import specifier must be accepted");
     let _ = runtime.run_microtasks();
-    let attribute = runtime.document().body().and_then(|body| {
-        runtime
-            .document()
+    let doc_guard = runtime.document();
+    let attribute = doc_guard.body().and_then(|body| {
+        doc_guard
             .try_node(body)
             .and_then(|node| node.as_element())
-            .and_then(|element| element.get_attribute("data-dyn"))
+            .and_then(|element| element.get_attribute(&doc_guard, "data-dyn"))
     });
     assert_eq!(attribute.as_deref(), Some("runtime"));
 }

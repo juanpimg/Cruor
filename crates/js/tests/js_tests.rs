@@ -140,9 +140,9 @@ fn mutates_dom_with_get_element_by_id_and_attributes() {
         (
             parent_exists,
             document.name_str(element.local_name).to_owned(),
-            element.get_attribute("id"),
-            element.get_attribute("class"),
-            element.get_attribute("data-kind"),
+            element.get_attribute(&document, "id"),
+            element.get_attribute(&document, "class"),
+            element.get_attribute(&document, "data-kind"),
             document.text_content(root),
         )
     };
@@ -247,14 +247,14 @@ fn style_property_updates_inline_attribute_and_css_parses_it() {
             document
                 .try_node(*node)
                 .and_then(|node| node.as_element())
-                .and_then(|element| element.get_attribute("style"))
+                .and_then(|element| element.get_attribute(&document, "style"))
                 .is_some()
         })
         .expect("styled box");
     let style = document
         .try_node(box_id)
         .and_then(|node| node.as_element())
-        .and_then(|element| element.get_attribute("style"))
+        .and_then(|element| element.get_attribute(&document, "style"))
         .expect("style attribute");
     assert!(style.contains("color: red"), "style attribute: {style}");
     assert!(style.contains("width: 120px"), "style attribute: {style}");
