@@ -134,4 +134,5 @@ Evitar: reescribir el parser por pureza de spec, optimizar sin perfil, restampar
   - `fn[key] = v` sobre objetos funcion se descartaba (SetIndex solo manejaba objetos): rompia `jQuery.extend`, que asigna sus estaticos asi.
   - `x["0"]` (claves string que produce `for-in`) no llegaba a los elementos del array en lectura ni escritura.
   - Faltaban APIs de plataforma: `RegExp.prototype.source/flags/global...`, `String.prototype.concat`, `document.implementation.createHTMLDocument/hasFeature`, `Element.firstElementChild` y `Node.compareDocumentPosition`.
+- **B1 mas**: `Function.length` (arity) implementado: underscore.js pasa de `RangeError: Invalid array length` a cargar y funcionar. `location` se convierte a su href (arregla `Invalid URL: [object Object]`).
 - **Pendiente**: corrida live (la barra `real_sites_100` exige modo live con 0 warnings) relanzada tras los arreglos; `sandbox_3os_enforced` sigue bloqueado por falta de runners macOS/Windows reales.
