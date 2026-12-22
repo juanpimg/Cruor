@@ -1564,6 +1564,53 @@ if (typeof document !== 'undefined' && typeof document.children !== 'undefined')
   document.getRootNode = function () { return document; };
   document.isSameNode = function (other) { return other === document; };
 }
+// HTML 4.10.7/4.10.9: option.selected is a stateful boolean (attribute as
+// default) and select.selectedIndex derives from the options.
+if (typeof Element !== 'undefined' && Element.prototype &&
+    !Object.getOwnPropertyDescriptor(Element.prototype, 'selected')) {
+  Object.defineProperty(Element.prototype, 'selected', {
+    configurable: true,
+    get: function () {
+      if (Object.prototype.hasOwnProperty.call(this, '__selected')) { return !!this.__selected; }
+      return this.hasAttribute('selected');
+    },
+    set: function (value) { this.__selected = !!value; }
+  });
+}
+if (typeof HTMLSelectElement === 'function' && HTMLSelectElement.prototype &&
+    !Object.getOwnPropertyDescriptor(HTMLSelectElement.prototype, 'options')) {
+  // HTML 4.10.9: options is the list of descendant option elements
+  // (optgroups included).
+  Object.defineProperty(HTMLSelectElement.prototype, 'options', {
+    configurable: true,
+    get: function () {
+      var out = [];
+      var walk = function (node) {
+        for (var c = node.firstElementChild; c; c = c.nextElementSibling) {
+          if (String(c.tagName).toUpperCase() === 'OPTION') { out.push(c); }
+          else { walk(c); }
+        }
+      };
+      walk(this);
+      return out;
+    }
+  });
+}
+if (typeof HTMLSelectElement === 'function' && HTMLSelectElement.prototype &&
+    !Object.getOwnPropertyDescriptor(HTMLSelectElement.prototype, 'selectedIndex')) {
+  Object.defineProperty(HTMLSelectElement.prototype, 'selectedIndex', {
+    configurable: true,
+    get: function () {
+      var opts = this.options || [];
+      for (var i = 0; i < opts.length; i += 1) { if (opts[i].selected) { return i; } }
+      return -1;
+    },
+    set: function (index) {
+      var opts = this.options || [];
+      for (var i = 0; i < opts.length; i += 1) { opts[i].selected = i === index; }
+    }
+  });
+}
 // F7-A11Y (partial): deterministic accessibility snapshot for embedders.
 // Roles and accessible names for the common HTML semantics; the browser
 // crate's AccessKit backend consumes its own richer tree.

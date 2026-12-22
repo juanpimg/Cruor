@@ -159,8 +159,13 @@ pub(super) fn call_extended_tree(
             };
             let reference = args.get(1).and_then(|v| node_from(*v, heap));
             let roots = insertion_roots(&lock(), new_node);
+            // insert_node is fragment-aware (a DocumentFragment moves its
+            // children in order); insert_before_child would link the fragment
+            // itself and lose them.
             let inserted = lock()
-                .insert_before_child(nid, new_node, reference)
+                .insert_node(nid, new_node, reference)
+                .ok()
+                .and_then(|moved| moved.first().copied())
                 .unwrap_or(new_node);
             super::dom_upgrade::queue_connected(&lock(), &roots, host_state);
             // Script insertion steps (HTML §4.12.1) apply to insertBefore too.
