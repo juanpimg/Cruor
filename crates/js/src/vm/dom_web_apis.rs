@@ -39,16 +39,19 @@ pub(super) fn install_web_apis(
 
     super::dom_cssom::install_cssom(heap, global_obj, node_proto);
     let doc_obj = install_document_global(heap, global_obj, url);
-    // HTML §7.1.1: `document.location` returns the same Location object as
-    // `window.location`; mdBook's table of contents reads it directly.
+    // HTML 7.1.1: document.location is window.location (mdBook reads it).
     let location_key = heap.intern("location");
     if let Some((loc, _)) = heap.get_prop(global_obj, location_key) {
         heap.set_prop(doc_obj, location_key, loc);
     }
-    // HTML §7.3.3: `document.defaultView` is the realm's WindowProxy. Without
-    // it, `ownerDocument.defaultView.getComputedStyle(...)` throws in scripts.
+    // HTML 7.3.3: document.defaultView is the WindowProxy.
     let default_view = heap.intern("defaultView");
     heap.set_prop(doc_obj, default_view, Value::Obj(global_obj));
+    // HTML 7.3.3: String(document) is its URL (470 reads the host url).
+    for name in ["toString", "valueOf"] {
+        let k = heap.intern(name);
+        heap.set_prop(doc_obj, k, Value::NativeFunc(470));
+    }
     // HTML 6.3: Document.implementation. jQuery's support detection calls
     // implementation.createHTMLDocument("").body unguarded at load.
     let implementation = heap.alloc_object(None);
@@ -59,9 +62,8 @@ pub(super) fn install_web_apis(
     heap.set_prop(implementation, has_feature_key, Value::NativeFunc(1229));
     let impl_key = heap.intern("implementation");
     heap.set_prop(doc_obj, impl_key, Value::Obj(implementation));
-    // HTML 7.3.2 DocumentStream: close() is a no-op here (parsing is
-    // host-driven), and it owns the name on Document so the dialog
-    // close() installed on Node.prototype does not shadow it.
+    // HTML 7.3.2 DocumentStream: close() is a no-op (host-driven parsing)
+    // and owns the name so the Node dialog close does not shadow it.
     for (name, id) in [("write", 362_u16), ("writeln", 363), ("close", 1224)] {
         let k = heap.intern(name);
         heap.set_prop(doc_obj, k, Value::NativeFunc(id));
@@ -109,9 +111,8 @@ pub(super) fn install_web_apis(
     ] {
         install_accessor(heap, st_proto, name, Some(get_id), Some(set_id));
     }
-    // Wider camelCase surface (CSSOM §6.5.1): scripts such as GSAP write
-    // `style.marginTop`, `style.transform`, ... Getter ids are 800+index,
-    // setter ids 1000+index into STYLE_PROPS; handle_style maps them back.
+    // Wider camelCase surface (CSSOM 6.5.1): getter 800+index, setter
+    // 1000+index into STYLE_PROPS; handle_style maps them back.
     install_accessor(heap, st_proto, "length", Some(613), None);
     for (idx, name) in STYLE_PROPS.iter().enumerate() {
         install_accessor(
@@ -243,8 +244,7 @@ pub(super) fn handle_web_api(
         }
         352..=356 => handle_storage(id - 352, args, &mut state.local_storage, heap),
         357..=361 => handle_storage(id - 357, args, &mut state.session_storage, heap),
-        // document.close(): closing an already-closed stream is a no-op
-        // (the throw-on-dynamic-markup-insertion counter is never set here).
+        // document.close(): no-op (the insertion counter is never set).
         1224 => Value::Undefined,
         362 | 363 => {
             let mut html = args

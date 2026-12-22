@@ -124,7 +124,8 @@ pub(super) fn call_extended(
                     doc.try_node(candidate)
                         .and_then(|n| n.as_element())
                         .is_some_and(|element| {
-                            doc.name_str(element.local_name).eq_ignore_ascii_case(&tag)
+                            tag == "*"
+                                || doc.name_str(element.local_name).eq_ignore_ascii_case(&tag)
                         })
                 })
                 .collect();
