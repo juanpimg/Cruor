@@ -1091,6 +1091,19 @@ if (typeof HTMLInputElement === 'function' && HTMLInputElement.prototype &&
   history.pushState = pushChecked;
   history.replaceState = replaceChecked;
 })();
+// CSS Font Loading 4: document.fonts is a FontFaceSet, which is an
+// EventTarget (its ready/loading events need addEventListener).
+if (typeof document !== 'undefined' && document.fonts && typeof EventTarget === 'function') {
+  if (typeof globalThis.FontFaceSet !== 'function') {
+    var __FontFaceSet = function () { throw new TypeError('Illegal constructor'); };
+    __FontFaceSet.prototype = Object.create(EventTarget.prototype);
+    __FontFaceSet.prototype.constructor = __FontFaceSet;
+    globalThis.FontFaceSet = __FontFaceSet;
+  }
+  if (!(document.fonts instanceof FontFaceSet)) {
+    try { Object.setPrototypeOf(document.fonts, FontFaceSet.prototype); } catch (_e) {}
+  }
+}
 // F7-A11Y (partial): deterministic accessibility snapshot for embedders.
 // Roles and accessible names for the common HTML semantics; the browser
 // crate's AccessKit backend consumes its own richer tree.
