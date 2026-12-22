@@ -4,6 +4,9 @@
 
 use std::sync::{Arc, Mutex, PoisonError};
 
+use super::dom_font_parse::font_shorthand_families;
+#[cfg(feature = "native-vm")]
+use super::dom_font_parse::normalize_family;
 use super::dom_host_state::NativeHostState;
 use super::heap::Heap;
 use super::value::Value;
@@ -62,4 +65,69 @@ pub(super) fn font_available(
         .font
         .clone();
     Value::Bool(provider.is_some_and(|provider| (provider.available)(&family)))
+}
+
+pub(super) fn check_font(
+    args: &[Value],
+    state: &Arc<Mutex<NativeHostState>>,
+    heap: &Heap,
+) -> Value {
+    let spec = args.first().map_or_else(String::new, |v| v.format(heap));
+    let families = font_shorthand_families(&spec);
+    // The second argument restricts the check to the given text: a face whose
+    // unicode-range does not cover it is dropped, so the fallback answers.
+    let text = args.get(1).map_or_else(String::new, |v| v.format(heap));
+    #[cfg(feature = "native-vm")]
+    let ok = {
+        // CSS Font Loading §3.4 `check()`: true when no font in the list is
+        // still loading. A family that was never declared with @font-face is
+        // not pending (browsers return true for unknown families); a declared
+        // family that did not become available is.
+        let fp = state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .font
+            .clone();
+        fp.is_none_or(|p| {
+            let declared = (p.declared)();
+            families.iter().all(|family| {
+                (p.available)(family)
+                    || !declared.iter().any(|d| {
+                        normalize_family(&d.family).eq_ignore_ascii_case(family)
+                            && (text.is_empty()
+                                || d.unicode_ranges.is_empty()
+                                || text.chars().any(|ch| {
+                                    let code = ch as u32;
+                                    d.unicode_ranges
+                                        .iter()
+                                        .any(|(start, end)| code >= *start && code <= *end)
+                                }))
+                    })
+            })
+        })
+    };
+    #[cfg(not(feature = "native-vm"))]
+    let ok = {
+        let _ = (state, &families);
+        false
+    };
+    Value::Bool(ok)
+}
+
+pub(super) fn font_count(state: &Arc<Mutex<NativeHostState>>) -> Value {
+    #[cfg(feature = "native-vm")]
+    let count = {
+        let fp = state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .font
+            .clone();
+        fp.map_or(0, |p| (p.declared)().len() as i32)
+    };
+    #[cfg(not(feature = "native-vm"))]
+    let count = {
+        let _ = state;
+        0
+    };
+    Value::Int(count)
 }
