@@ -256,6 +256,10 @@ fn build_computed_style(
     heap: &mut Heap,
 ) -> Value {
     let obj = heap.alloc_object(None);
+    // CSSOM 6.6.1: indexed getter -> %Symbol.iterator% (indexed_iterator).
+    let iter_key = heap.intern("__megiIterator");
+    heap.set_prop(obj, iter_key, Value::NativeFunc(1233));
+    heap.set_enumerable(obj, iter_key, false);
     let Some(nid) = arg.and_then(|v| node_from(v, heap)) else {
         return Value::Obj(obj);
     };

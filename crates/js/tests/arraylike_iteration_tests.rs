@@ -24,7 +24,7 @@
 //! The objects must stay platform objects, not Arrays: `Array.isArray` is `false` in
 //! browsers, so "return an Array instead" is not an acceptable fix.
 
-#![cfg(all(feature = "js", feature = "boa-tests"))]
+#![cfg(feature = "js")]
 
 use std::sync::Arc;
 

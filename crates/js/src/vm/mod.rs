@@ -47,6 +47,7 @@ mod dom_interface_install;
 mod dom_interfaces;
 mod dom_intersection;
 mod dom_intersection_poll;
+mod dom_iterables;
 pub(crate) mod dom_media;
 mod dom_media_api;
 mod dom_media_inspect;

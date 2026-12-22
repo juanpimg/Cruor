@@ -1172,7 +1172,7 @@ impl Vm {
                     let owned = args.to_vec();
                     return set_builtin(id, this_val, &owned, &mut self.heap);
                 }
-                if id == 122 {
+                if id == 122 || id == 1231 {
                     return array_builtin(id, this_val, args, &mut self.heap);
                 }
                 if id == 121 {
@@ -1674,6 +1674,9 @@ impl Vm {
                         }
                     }
                     return Value::Undefined;
+                }
+                if (1233..=1234).contains(&id) {
+                    return super::dom_iterables::indexed_iterator(id, this_val, self);
                 }
                 if (1141..=1146).contains(&id) {
                     let owned = args.to_vec();

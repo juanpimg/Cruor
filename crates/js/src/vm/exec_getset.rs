@@ -20,6 +20,11 @@ impl Vm {
     }
 
     pub(super) fn style_dynamic_get(&mut self, obj: ObjId, name: &str) -> Option<Value> {
+        // Symbol keys are interned as "\u{{0}}symbol:…" and are never CSS
+        // property names: answering them would fake typeof results.
+        if name.starts_with('\u{0}') {
+            return None;
+        }
         let nid = self.style_decl_node(obj)?;
         let (_state, document) = self.dom_state.clone()?;
         super::dom_style::style_dynamic_get(&document, &mut self.heap, nid, name)
@@ -41,21 +46,41 @@ impl Vm {
         super::dom_style::dataset_dynamic_get(&document, &mut self.heap, nid, name)
     }
 
+    /// Indexed read on an object: own elements/slots, style & dataset
+    /// dynamic routing, then the WebIDL indexed getter (`item(index)`).
+    pub(super) fn indexed_value(&mut self, id: ObjId, i: Value) -> Value {
+        match self.heap.get_index(id, i) {
+            Value::Accessor(aid) => self.invoke_getter(aid, Value::Obj(id)),
+            Value::Undefined => {
+                let key = self.heap.index_key(i);
+                let name = self.heap.get_str(key);
+                if let Some(found) = self
+                    .style_dynamic_get(id, &name)
+                    .or_else(|| self.dataset_dynamic_get(id, &name))
+                {
+                    found
+                } else {
+                    match self.heap.find_prop_name(id, "item") {
+                        Some(Value::NativeFunc(item_id)) => {
+                            let begin = self.regs.len();
+                            self.regs.push(i);
+                            let out = self.call_native(item_id, Value::Obj(id), begin, 1);
+                            self.regs.truncate(begin);
+                            out
+                        }
+                        _ => Value::Undefined,
+                    }
+                }
+            }
+            other => other,
+        }
+    }
+
     pub(super) fn exec_get_index(&mut self, base: usize, dst: u16, obj: u16, idx: u16) {
         let val = match self.regs[base + obj as usize] {
             Value::Obj(id) => {
                 let i = self.regs[base + idx as usize];
-                match self.heap.get_index(id, i) {
-                    Value::Accessor(aid) => self.invoke_getter(aid, Value::Obj(id)),
-                    Value::Undefined => {
-                        let key = self.heap.index_key(i);
-                        let name = self.heap.get_str(key);
-                        self.style_dynamic_get(id, &name)
-                            .or_else(|| self.dataset_dynamic_get(id, &name))
-                            .unwrap_or(Value::Undefined)
-                    }
-                    other => other,
-                }
+                self.indexed_value(id, i)
             }
             Value::Func(func_id) => {
                 // Functions are objects: `fn[key]` reads prototype/name/props.

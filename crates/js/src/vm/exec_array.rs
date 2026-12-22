@@ -37,6 +37,9 @@ pub(super) const ARRAY_PROTOTYPE_METHODS: &[(&str, u16)] = &[
     ("unshift", 121),
     ("lastIndexOf", 122),
     ("sort", 107),
+    // NodeList compatibility: NodeList results are arrays here, and WebIDL
+    // NodeList exposes item(index) (HTML 2.7.2).
+    ("item", 1231),
 ];
 
 /// Native function id for an array method name. `exec_get_prop` uses this
@@ -77,6 +80,14 @@ pub(super) fn array_builtin(id: u16, this_val: Value, args: &[Value], heap: &mut
     let Value::Obj(oid) = this_val else {
         return Value::Undefined;
     };
+    if id == 1231 {
+        // NodeList.item (HTML 2.7.2): element or null.
+        let index = args.first().map_or(0, |v| v.to_i32(heap)).max(0) as usize;
+        return heap
+            .array_like_elements(oid)
+            .and_then(|elements| elements.get(index).copied())
+            .unwrap_or(Value::Null);
+    }
     if heap.array_like_elements(oid).is_none() && heap.array_elements(oid).is_none() {
         return Value::Undefined;
     }
@@ -299,6 +310,19 @@ pub(super) fn array_callback_builtin(
         .array_like_elements(array_id)
         .unwrap_or(&[])
         .to_vec();
+    if vm.heap.array_elements(array_id).is_none() {
+        // Generic Array.prototype methods (ECMA-262 23.1.3.18): for any
+        // other array-like, read LengthOfArrayLike then Get(O, k), so DOM
+        // collections with indexed getters work under .call.
+        let length = match vm.get_prop_value(Value::Obj(array_id), "length") {
+            Ok(value) => value.to_i32(&vm.heap).max(0) as usize,
+            Err(_) => 0,
+        };
+        elements.clear();
+        for index in 0..length {
+            elements.push(vm.indexed_value(array_id, Value::Int(index as i32)));
+        }
+    }
     if id == 107 {
         let comparator = args.first().copied();
         super::exec_array_sort::stable_sort_values(vm, &mut elements, comparator);

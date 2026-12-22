@@ -958,6 +958,38 @@ if (typeof document !== 'undefined') {
   try { Object.setPrototypeOf(globalThis, Window.prototype); } catch (_e) {}
   globalThis.Window = Window;
 }
+// DOM 7.1: DOMTokenList value-iterator members (iterable<DOMString>).
+if (typeof __MegiClassListProto !== 'undefined') {
+  var __tokenProto = __MegiClassListProto;
+  if (typeof __tokenProto.forEach !== 'function') {
+    __tokenProto.forEach = function (callback, thisArg) {
+      for (var i = 0, n = this.length; i < n; i += 1) {
+        callback.call(thisArg, this.item(i), i, this);
+      }
+    };
+  }
+  if (typeof __tokenProto.entries !== 'function') {
+    __tokenProto.entries = function () {
+      var self = this, i = 0;
+      var it = { next: function () {
+        return i < self.length
+          ? { value: [i, self.item(i++)], done: false }
+          : { value: undefined, done: true };
+      } };
+      it[Symbol.iterator] = function () { return this; };
+      return it;
+    };
+  }
+  if (typeof __tokenProto.keys !== 'function') {
+    __tokenProto.keys = function () {
+      var self = this, i = 0;
+      return { next: function () { return i < self.length ? { value: i++, done: false } : { value: undefined, done: true }; } };
+    };
+  }
+  if (typeof __tokenProto.values !== 'function') {
+    __tokenProto.values = function () { return this[Symbol.iterator](); };
+  }
+}
 if (typeof Element !== 'undefined' && Element.prototype) {
     ['offsetTop','offsetLeft','scrollTop','scrollLeft'].forEach(function (p) {
       if (typeof Object.getOwnPropertyDescriptor(Element.prototype, p) === 'undefined') {

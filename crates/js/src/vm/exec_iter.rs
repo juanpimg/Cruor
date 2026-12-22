@@ -231,7 +231,7 @@ impl Vm {
     }
 
     /// Property read with accessor resolution, mirroring `exec_get_prop`.
-    fn get_prop_value(&mut self, value: Value, name: &str) -> Result<Value, VmError> {
+    pub(super) fn get_prop_value(&mut self, value: Value, name: &str) -> Result<Value, VmError> {
         let key = self.heap.intern(name);
         let found = match value {
             Value::Obj(id) => self.heap.get_prop(id, key),

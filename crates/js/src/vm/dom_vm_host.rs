@@ -152,7 +152,8 @@ impl VmHost for WebDomHost {
             | 1110
             | 1111
             | 1184
-            | 1224) => super::dom_web_apis::handle_web_api(
+            | 1224
+            | 1232) => super::dom_web_apis::handle_web_api(
                 id,
                 this_val,
                 args,

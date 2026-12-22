@@ -80,6 +80,8 @@ pub(super) fn install_web_apis(
             ("remove", 367),
             ("contains", 368),
             ("toggle", 369),
+            ("item", 1232), // WebIDL 3.7.9: indexed getter + iterable
+            ("__megiIterator", 1233),
         ],
         Some(("length", 370, None)),
     );
@@ -93,6 +95,7 @@ pub(super) fn install_web_apis(
             ("removeProperty", 373),
             ("getPropertyPriority", 1110),
             ("item", 1111),
+            ("__megiIterator", 1233), // CSSOM 6.6.1 indexed getter
         ],
         Some(("cssText", 374, Some(375))),
     );
@@ -289,7 +292,7 @@ pub(super) fn handle_web_api(
             };
             super::dom_style::dataset_snapshot(heap, doc, nid)
         }
-        366..=370 => handle_class_list(id, this_val, args, doc, heap),
+        366..=370 | 1232 => handle_class_list(id, this_val, args, doc, heap),
         371..=375 | 501..=512 | 613 | 800..=861 | 1000..=1061 | 1110 | 1111 => {
             super::dom_style::handle_style(id, this_val, args, doc, heap)
         }
@@ -349,6 +352,14 @@ fn handle_class_list(
         });
     let arg_names: Vec<String> = args.iter().map(|v| v.format(heap)).collect();
     match id {
+        // DOM 7.1 DOMTokenList.item(index): token or null.
+        1232 => {
+            let index = args.first().map_or(0, |v| v.to_i32(heap)).max(0) as usize;
+            classes.get(index).map_or(Value::Null, |token| {
+                let interned = heap.intern(token);
+                Value::Str(interned)
+            })
+        }
         366 => {
             for c in arg_names {
                 if !c.is_empty() && !classes.contains(&c) {

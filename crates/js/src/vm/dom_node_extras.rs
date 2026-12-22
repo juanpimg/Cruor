@@ -91,6 +91,10 @@ pub(super) fn handle_client_rect_api(
             heap.set_prop(list, length_key, Value::Int(length));
             let item = heap.intern("item");
             heap.set_prop(list, item, Value::NativeFunc(561));
+            // Geometry 4: indexed getter -> %Symbol.iterator%.
+            let iter_key = heap.intern("__megiIterator");
+            heap.set_prop(list, iter_key, Value::NativeFunc(1233));
+            heap.set_enumerable(list, iter_key, false);
             Value::Obj(list)
         }
         561 => {
