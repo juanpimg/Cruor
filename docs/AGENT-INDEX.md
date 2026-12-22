@@ -60,6 +60,7 @@ Todos en `docs/superpowers/plans/`:
 - `2026-12-02-rune-ui-polish-plan.md` — pulido del shell Rune
 - `2026-12-02-youtube-playback-plan.md` — reproducción YouTube (MSE, DASH, audio, DRM)
 - `2026-12-03-performance-audit-plan.md` — auditoría de rendimiento y latencia de navegación
+- `2026-12-22-practical-production-browser.md` — plan práctico hacia el navegador 100 % funcional (sitios reales, JS de webs, suites archivadas, interactividad, estabilidad, rendimiento, distribución)
 
 Los planes de subsistema de 2026-11-24 se completaron y se retiraron tras cerrar M0–M12; su contenido sigue en el historial de git.
 
