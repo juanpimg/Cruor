@@ -45,9 +45,6 @@ pub(super) fn install_browser_apis(heap: &mut Heap, global_obj: ObjId, doc_obj: 
     heap.set_prop(sw, rk, Value::NativeFunc(439));
 
     let nav = heap.alloc_object(None);
-    // Navigator identity (HTML §8.9): desktop Chrome-class UA matching
-    // the fetch layer's `WEB_UA`; without `userAgent`, ubiquitous
-    // mobile-detection snippets throw on `.toLowerCase()` (signal.org).
     let ua = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
     let ua_id = heap.intern(ua);
     let app_version_id = heap.intern(ua.strip_prefix("Mozilla/").unwrap_or(ua));

@@ -19,8 +19,6 @@ impl Vm {
     }
 
     pub(super) fn style_dynamic_get(&mut self, obj: ObjId, name: &str) -> Option<Value> {
-        // Symbol keys are interned as "\u{{0}}symbol:…" and are never CSS
-        // property names: answering them would fake typeof results.
         if name.starts_with('\u{0}') {
             return None;
         }
@@ -53,7 +51,6 @@ impl Vm {
             Value::Undefined => {
                 let key = self.heap.index_key(i);
                 let name = self.heap.get_str(key);
-                // Computed access to an array method (c[Symbol.iterator]).
                 if self.heap.array_elements(id).is_some()
                     && let Some(method) = super::exec_array::array_method(&name)
                 {
@@ -87,7 +84,6 @@ impl Vm {
                 self.indexed_value(id, i)
             }
             Value::Func(func_id) => {
-                // Functions are objects: `fn[key]` reads prototype/name/props.
                 let i = self.regs[base + idx as usize];
                 let key = self.heap.index_key(i);
                 self.exec_get_func_prop(func_id, key)
