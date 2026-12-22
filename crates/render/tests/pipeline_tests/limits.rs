@@ -74,12 +74,16 @@ fn failing_stylesheet_is_a_warning_not_a_fatal_error() {
     let server = TestServer::spawn(routes, 1);
     let output = render_url(&server.url("/page.html"), &options(200, 100)).expect("render");
     assert_eq!(output.stats.external_stylesheets, 1);
-    assert_eq!(
-        output.stats.warnings.len(),
-        1,
-        "{:?}",
-        output.stats.warnings
-    );
+    // Peak RSS is process-wide (VmHWM never decreases), so sibling tests in
+    // this binary can raise it above the budget; this test only owns the
+    // stylesheet warning.
+    let style_warnings: Vec<&String> = output
+        .stats
+        .warnings
+        .iter()
+        .filter(|warning| !warning.starts_with("performance budget: peak RSS"))
+        .collect();
+    assert_eq!(style_warnings.len(), 1, "{:?}", output.stats.warnings);
     server.join();
 }
 
