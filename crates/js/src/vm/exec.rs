@@ -98,6 +98,7 @@ pub struct Vm {
     pub(super) frames: Vec<CallFrame>,
     pub(super) try_stack: Vec<TryHandler>,
     pub(super) console_log: Vec<Vec<u16>>,
+    // (console capture lives here; see record_console_error)
     pub budget: VmBudget,
     pub stats: VmStats,
     /// Source text to compiled chunk, so repeated `eval` calls skip lexing,
@@ -221,6 +222,15 @@ impl Vm {
     /// Drains captured `console.log` lines (WTF-16 units).
     pub fn drain_console(&mut self) -> Vec<Vec<u16>> {
         std::mem::take(&mut self.console_log)
+    }
+
+    /// Records an uncaught error the way `console.error` does, so embedders
+    /// reading the console capture see it (the `[error] ` prefix is the
+    /// level marker `take_console` parses).
+    pub fn record_console_error(&mut self, message: &str) {
+        let mut entry: Vec<u16> = "[error] ".encode_utf16().collect();
+        entry.extend(message.encode_utf16());
+        self.console_log.push(entry);
     }
 
     /// Drops every compiled-script cache entry (counters stay cumulative).

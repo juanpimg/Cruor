@@ -161,11 +161,10 @@ pub(super) fn handle_browser_api(
                 && let Some(wid_v) = prop_by_name(oid, "__wid", heap)
             {
                 let wid = wid_v.to_i32(heap) as u32;
-                state
-                    .lock()
-                    .unwrap_or_else(PoisonError::into_inner)
-                    .terminated_workers
-                    .insert(wid);
+                let mut st = state.lock().unwrap_or_else(PoisonError::into_inner);
+                if st.terminated_workers.insert(wid) {
+                    st.worker_count = st.worker_count.saturating_sub(1);
+                }
             }
             Value::Undefined
         }
@@ -249,6 +248,37 @@ fn create_notification(
     Value::Obj(obj)
 }
 
+/// `new Worker(url)` with the constructor checks of HTML 10.2: a worker
+/// loader must exist and the live-worker cap applies; both throw
+/// synchronously instead of failing the later task pump.
+pub(super) fn create_worker_checked(
+    args: &[Value],
+    state: &Arc<Mutex<NativeHostState>>,
+    vm: &mut super::Vm,
+) -> Value {
+    let (available, count, max) = {
+        let st = state.lock().unwrap_or_else(PoisonError::into_inner);
+        (st.worker_loader_available, st.worker_count, st.max_workers)
+    };
+    if !available {
+        super::dom_interfaces::throw_named(
+            vm,
+            "Error",
+            "Worker scripts are not available in this context",
+        );
+        return Value::Undefined;
+    }
+    if count >= max {
+        super::dom_interfaces::throw_named(
+            vm,
+            "Error",
+            "Failed to construct 'Worker': too many workers are already running",
+        );
+        return Value::Undefined;
+    }
+    create_worker(args, state, &mut vm.heap)
+}
+
 fn create_worker(args: &[Value], state: &Arc<Mutex<NativeHostState>>, heap: &mut Heap) -> Value {
     let raw_url = args.first().map_or_else(String::new, |v| v.format(heap));
     let url = {
@@ -270,11 +300,17 @@ fn create_worker(args: &[Value], state: &Arc<Mutex<NativeHostState>>, heap: &mut
     let mut st = state.lock().unwrap_or_else(PoisonError::into_inner);
     let wid = st.next_worker;
     st.next_worker = st.next_worker.saturating_add(1);
+    st.worker_count = st.worker_count.saturating_add(1);
     st.worker_requests.push((wid, url, obj));
     drop(st);
 
     let wk = heap.intern("__wid");
     heap.set_prop(obj, wk, Value::Int(wid as i32));
+    // Public handle id: scripts read it, but cannot forge it (#1742).
+    let public_id = heap.intern("__megi_worker");
+    heap.set_prop(obj, public_id, Value::Int(wid as i32));
+    heap.mark_immutable(obj, public_id);
+    heap.mark_immutable(obj, wk);
     for (m, id) in [
         ("postMessage", 436_u16),
         ("terminate", 437),

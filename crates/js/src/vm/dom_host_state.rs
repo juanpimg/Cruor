@@ -214,6 +214,11 @@ pub struct NativeHostState {
     pub worker_requests: Vec<(u32, String, ObjId)>,
     pub next_worker: u32,
     pub worker_inboxes: HashMap<u32, Vec<String>>,
+    /// Live dedicated workers (created minus terminated), capped by
+    /// `max_workers`; `worker_loader_available` gates construction.
+    pub worker_count: usize,
+    pub max_workers: usize,
+    pub worker_loader_available: bool,
     pub terminated_workers: HashSet<u32>,
     pub canvas_ctx_proto: Option<ObjId>,
     #[cfg(feature = "native-vm")]
@@ -337,8 +342,11 @@ impl NativeHostState {
             print_requests: 0,
             sw_registrations: Vec::new(),
             worker_requests: Vec::new(),
-            next_worker: 1,
+            next_worker: 0,
             worker_inboxes: HashMap::new(),
+            worker_count: 0,
+            max_workers: 8,
+            worker_loader_available: false,
             terminated_workers: HashSet::new(),
             canvas_ctx_proto: None,
             #[cfg(feature = "native-vm")]

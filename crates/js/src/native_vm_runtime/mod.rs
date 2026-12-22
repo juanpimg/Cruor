@@ -339,6 +339,9 @@ impl JsRuntime {
                 break;
             }
         }
+        // Worker message round-trips are part of the checkpoint in this
+        // engine (their replies settle promises); the pump is bounded.
+        let _ = self.run_worker_tasks(10_000)?;
         drain_ws_errors(&mut self.inner).map_err(map_vm_error)?;
         Ok(())
     }

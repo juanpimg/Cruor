@@ -169,6 +169,10 @@ impl JsRuntime {
 
     pub fn set_worker_loader(&mut self, loader: WorkerLoader) {
         self.worker_loader = Some(loader);
+        self.host_lock()
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .worker_loader_available = true;
     }
 
     /// Publishes decoded intrinsic image sizes (shared live map filled by

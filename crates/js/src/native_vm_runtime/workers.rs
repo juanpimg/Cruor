@@ -87,11 +87,16 @@ pub(super) fn run_worker_tasks(
             std::mem::take(&mut st.terminated_workers),
         )
     };
-    for tid in terminated {
+    let terminated_set: std::collections::HashSet<u32> = terminated.into_iter().collect();
+    for &tid in &terminated_set {
         workers.remove(&tid);
     }
 
     for (wid, url, main_obj) in requests {
+        if terminated_set.contains(&wid) {
+            // Terminated before the task pump instantiated it: drop it.
+            continue;
+        }
         let Some(loader) = worker_loader else {
             return Err(JsError::Runtime(format!(
                 "no WorkerLoader installed for `{url}`"
@@ -107,6 +112,10 @@ pub(super) fn run_worker_tasks(
         let self_k = vm.heap.intern("self");
         vm.heap
             .set_prop(vm.global_obj, self_k, Value::Obj(vm.global_obj));
+        // WorkerGlobalScope has no `window` (HTML 10.2): Vm::new aliases it
+        // to the global for classic scripts, so the worker realm removes it.
+        let window_k = vm.heap.intern("window");
+        vm.heap.delete_prop(vm.global_obj, window_k);
         let pm_k = vm.heap.intern("postMessage");
         vm.heap
             .set_prop(vm.global_obj, pm_k, Value::NativeFunc(445));
@@ -254,6 +263,14 @@ pub(super) fn run_worker_tasks(
                     vec![Value::Obj(ev)],
                 );
                 main_rt.vm.drain_pending_callbacks();
+                if let Some(error) = main_rt.vm.take_last_error() {
+                    // An exception in the page's reply handler is reported,
+                    // not lost (HTML 8.1.3.7.6).
+                    let units = error_message_units(&main_rt.vm, &error);
+                    main_rt
+                        .vm
+                        .record_console_error(&String::from_utf16_lossy(&units));
+                }
                 delivered = delivered.saturating_add(1);
             }
         }
@@ -397,6 +414,13 @@ mod listener_tests {
     fn worker_messages_reach_main_thread_add_event_listeners() {
         let doc = megi_html::parse_document("<html><body></body></html>", false);
         let mut main_rt = DomRuntime::new(doc, "https://x.test/");
+        // These tests drive the pump with a loader directly; declare that a
+        // loader exists so the Worker constructor accepts the request.
+        main_rt
+            .host_state()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .worker_loader_available = true;
         main_rt
             .vm
             .eval(
@@ -427,6 +451,13 @@ mod listener_tests {
         // surrogate string echoes back with its unit intact.
         let doc = megi_html::parse_document("<html><body></body></html>", false);
         let mut main_rt = DomRuntime::new(doc, "https://x.test/");
+        // These tests drive the pump with a loader directly; declare that a
+        // loader exists so the Worker constructor accepts the request.
+        main_rt
+            .host_state()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .worker_loader_available = true;
         main_rt
             .vm
             .eval(
@@ -457,6 +488,13 @@ mod listener_tests {
         // thrown Error's message in WTF-16 units (no lossy decode).
         let doc = megi_html::parse_document("<html><body></body></html>", false);
         let mut main_rt = DomRuntime::new(doc, "https://x.test/");
+        // These tests drive the pump with a loader directly; declare that a
+        // loader exists so the Worker constructor accepts the request.
+        main_rt
+            .host_state()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .worker_loader_available = true;
         main_rt
             .vm
             .eval(
