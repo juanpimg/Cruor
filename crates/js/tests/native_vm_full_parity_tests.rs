@@ -215,7 +215,7 @@ fn host_providers_cssom_layout_viewport_media_storage_nav_and_cookies() {
         [("token".into(), "next".into())]
     );
     // pushState observes the JSON-serialized state and the URL resolved
-    // against the document URL, matching the Boa history binding.
+    // against the document URL, matching the history binding.
     assert_eq!(
         nav_log.lock().unwrap().as_slice(),
         [

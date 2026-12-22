@@ -58,10 +58,10 @@ pub fn execute_scripts(
     if scripts.is_empty() {
         return execution;
     }
-    // The native engine wins on script-heavy documents (measured live A/B: tokio
-    // 24.7 s vs Boa 27.5 s) and loses on light ones (its realm setup is not
-    // free), so the payload size decides. 128 KiB covers Next.js-scale bundles
-    // while a trivial page stays on Boa.
+    // The native engine wins on script-heavy documents (measured live A/B) and
+    // loses on light ones (its realm setup is not free), so the payload size
+    // decides. 128 KiB covers Next.js-scale bundles while a trivial page keeps
+    // the lightweight path.
     const NATIVE_ENGINE_MIN_SCRIPT_BYTES: usize = 128 * 1024;
     let script_bytes: usize = scripts.iter().map(|script| script.bytes).sum();
     let prefer_native =
@@ -149,9 +149,8 @@ pub fn execute_scripts(
 
     runtime.set_ready_state("loading");
 
-    // The native realm does not share globals with Boa, so one document runs
-    // entirely on one engine. Opt into the native engine only when every script
-    // is native-safe; modules always need Boa's loader (#1189).
+    // One document runs entirely on one engine. Opt into the native engine only
+    // when every script is native-safe; modules always need the module loader (#1189).
     let native_safe = scripts.iter().all(|script| {
         !script.is_module && megi_js::script_runs_natively(&script.text, &script.source_name)
     });
@@ -191,13 +190,13 @@ pub fn execute_scripts(
             );
             break;
         }
-        remaining_loops -= grant;
         let budget = megi_js::Budget {
             loop_iterations: grant,
             recursion_limit: limits.budget.recursion_limit,
             stack_size_limit: limits.budget.stack_size_limit,
         };
         runtime.set_budget(budget);
+        let steps_before = runtime.steps_used();
         // `MEGI_TRACE_SCRIPTS=1` reports what each script costs, which is the only way to tell a
         // slow engine from one pathological bundle.
         let trace_started = std::time::Instant::now();
@@ -225,7 +224,7 @@ pub fn execute_scripts(
             // The scanner is a heuristic; a miss only costs one synchronous evaluation, since
             // `eval_module` below reports `TopLevelAwait`/`DynamicImport` and is retried async.
             if needs_native_module_path(&script.text) {
-                // Real top-level await and native dynamic `import(expr)`: native Boa modules
+                // Real top-level await and native dynamic `import(expr)`: native ES modules
                 // (live bindings included). The deterministic host loop drives microtasks/timers
                 // to completion within the page budget.
                 let module_budget = megi_js::ModuleAsyncBudget {
@@ -272,6 +271,7 @@ pub fn execute_scripts(
                 .map(|_| None)
         };
         runtime.set_current_script(None);
+        let hit_loop_budget = matches!(&result, Err(megi_js::JsError::Budget(_)));
         match result {
             Ok(Some(evaluated)) => {
                 execution.executed += 1;
@@ -297,6 +297,18 @@ pub fn execute_scripts(
         }
         // Promise jobs scheduled by the script (microtask checkpoint).
         event_loop::drain_microtasks(&mut runtime, warnings);
+        // Charge the allowance actually consumed rather than the full per-script
+        // grant; each VM step is 1/16 of a loop-iteration budget unit.
+        let consumed_loops = if hit_loop_budget {
+            grant
+        } else {
+            runtime
+                .steps_used()
+                .saturating_sub(steps_before)
+                .div_ceil(16)
+                .min(grant)
+        };
+        remaining_loops = remaining_loops.saturating_sub(consumed_loops);
         if std::env::var_os("MEGI_TRACE_SCRIPTS").is_some() {
             eprintln!(
                 "trace: {:>8} B {:>8} ms {} {}",

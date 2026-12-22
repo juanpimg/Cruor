@@ -1,4 +1,4 @@
-//! W3C WebDriver endpoint backed by real renders, Boa JS realms and shell input.
+//! W3C WebDriver endpoint backed by real renders, native JS realms and shell input.
 //!
 //! Exposes a loopback-only HTTP `/status` endpoint and an RFC 6455 WebSocket channel at
 //! `/session` (or `/session/<id>`) implementing BiDi `session`, `browsingContext`,

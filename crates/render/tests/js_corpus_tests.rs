@@ -6,7 +6,7 @@
 //! The plan predicted "2 FAIL with current code", but that prediction was made from
 //! the stale 2026-11-16 report. With the current bindings both archived scripts are
 //! green; this corpus is therefore a safety net, not a pending fix. Failures are
-//! still classified into host-binding vs engine-semantic so the Boa/rquickjs gate
+//! still classified into host-binding vs engine-semantic so the cross-engine gate
 //! remains measurable when a future regression appears.
 //!
 //! WHATWG HTML §13.2.6: a script error is reported and must not abort the document;
@@ -23,7 +23,7 @@ use megi_render::{ConsoleMessage, RenderOptions, RenderOutput, Viewport, render_
 pub enum FailureKind {
     /// Missing or incorrect host binding: DOM API absent, wrong value or wrong host object.
     Binding,
-    /// Boa language/runtime semantics: parser, evaluation order or typed engine error.
+    /// Engine language/runtime semantics: parser, evaluation order or typed engine error.
     EngineSemantic,
 }
 
@@ -50,7 +50,7 @@ impl CorpusReport {
     }
 }
 
-/// Markers of a missing/incorrect binding, as surfaced by Boa's error strings.
+/// Markers of a missing/incorrect binding, as surfaced by the engine's error strings.
 const BINDING_MARKERS: &[&str] = &[
     "is not defined",
     "not a function",
@@ -251,6 +251,6 @@ fn corpus_report_classifies_failures() {
     assert_eq!(report.failure_count(), 0, "{report:?}");
     assert!(
         report.engine_semantic_ratio() <= 0.10,
-        "Boa/rquickjs gate tripped: {report:?}"
+        "cross-engine gate tripped: {report:?}"
     );
 }

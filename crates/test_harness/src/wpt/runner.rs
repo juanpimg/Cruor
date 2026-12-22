@@ -1,4 +1,4 @@
-//! Execute vendored WPT component fixtures with Boa and the offline shim.
+//! Execute vendored WPT component fixtures with the native engine and the offline shim.
 
 use megi_js::{Budget, JsRuntime};
 

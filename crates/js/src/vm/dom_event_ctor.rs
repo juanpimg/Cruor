@@ -139,7 +139,7 @@ pub(super) fn init_event(vm: &mut Vm, this_val: Value, args: &[Value]) -> Value 
 
 /// Whether `ev` may be dispatched: a genuine event (internal marker) or,
 /// for legacy plain-object dispatches, an object with a non-empty string
-/// `type` (the Boa-era dispatch path accepted those; `{}` still rejects).
+/// `type` (the legacy dispatch path accepted those; `{}` still rejects).
 pub(super) fn is_dispatchable_object(vm: &mut Vm, ev: ObjId) -> bool {
     if is_event_object(vm, ev) {
         return true;

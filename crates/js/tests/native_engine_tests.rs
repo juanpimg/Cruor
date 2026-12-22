@@ -136,7 +136,7 @@ fn promises_and_async_functions_run_natively() {
         )
         .expect("async/await must be native");
     assert_eq!(value, "42", "microtasks drain before eval returns");
-    assert_eq!(runtime.native_fallbacks(), 0, "no Boa fallback allowed");
+    assert_eq!(runtime.native_fallbacks(), 0, "no engine fallback allowed");
     assert!(runtime.native_evaluations() > 0);
 }
 
@@ -160,7 +160,7 @@ fn advanced_ecmascript_runs_natively() {
             "modern.js",
         )
         .expect("modern ECMAScript must be native");
-    assert_eq!(runtime.native_fallbacks(), 0, "no Boa fallback allowed");
+    assert_eq!(runtime.native_fallbacks(), 0, "no engine fallback allowed");
     assert_eq!(value, "21,child,true,boom!,2,2,2,8");
     assert!(runtime.native_evaluations() > 0);
 }
@@ -197,7 +197,7 @@ fn object_statics_run_natively() {
             "objects.js",
         )
         .expect("object statics must be native");
-    assert_eq!(runtime.native_fallbacks(), 0, "no Boa fallback allowed");
+    assert_eq!(runtime.native_fallbacks(), 0, "no engine fallback allowed");
     assert_eq!(value, "a:1,b:2|1,2|2|truetrue");
 }
 
@@ -210,7 +210,7 @@ fn math_helpers_run_natively() {
             "math.js",
         )
         .expect("math helpers must be native");
-    assert_eq!(runtime.native_fallbacks(), 0, "no Boa fallback allowed");
+    assert_eq!(runtime.native_fallbacks(), 0, "no engine fallback allowed");
     assert_eq!(value, "1031");
 }
 
@@ -229,7 +229,7 @@ fn standard_library_helpers_run_natively() {
             "stdlib.js",
         )
         .expect("standard library helpers must be native");
-    assert_eq!(runtime.native_fallbacks(), 0, "no Boa fallback allowed");
+    assert_eq!(runtime.native_fallbacks(), 0, "no engine fallback allowed");
     assert_eq!(value, "a-b-c|2,4|abc|x-b-x|truefalsetruetrue|Error: oops");
 }
 
@@ -251,7 +251,7 @@ fn host_bridges_run_natively() {
             "bridges.js",
         )
         .expect("host bridges must be native");
-    assert_eq!(runtime.native_fallbacks(), 0, "no Boa fallback allowed");
+    assert_eq!(runtime.native_fallbacks(), 0, "no engine fallback allowed");
     assert_eq!(value, "h\u{00e9}|1|2|2|4|v|w|true");
 }
 
@@ -282,7 +282,7 @@ fn dom_and_events_run_natively() {
             "dom.js",
         )
         .expect("DOM and events must be native");
-    assert_eq!(runtime.native_fallbacks(), 0, "no Boa fallback allowed");
+    assert_eq!(runtime.native_fallbacks(), 0, "no engine fallback allowed");
     assert_eq!(
         value,
         "hello|true|ok|function|click|keydown|true|true|true|true|2|1,234.5"
@@ -337,7 +337,7 @@ fn policies_gate_the_native_engine() {
     ));
     assert!(!script_runs_natively("MediaSource;", "a.js"));
 
-    // Without opt-in the runtime stays on Boa even for pure scripts.
+    // Without opt-in the runtime does not use the native evaluator even for pure scripts.
     let mut runtime = JsRuntime::new().expect("runtime");
     runtime.eval("var a = 1;", "a.js").expect("eval");
     assert_eq!(runtime.native_evaluations(), 0);
@@ -346,7 +346,7 @@ fn policies_gate_the_native_engine() {
 #[test]
 fn native_engine_reports_error_name_and_message() {
     // ECMA-262 §9.2.2 / §20.5.1: an uncaught thrown Error surfaces as
-    // `Name: message`, matching the Boa realm's reporting.
+    // `Name: message`, matching the realm's reporting.
     let error = eval_native("throw new TypeError('bad thing')", Budget::default())
         .expect_err("the script must throw");
     let message = error.to_string();

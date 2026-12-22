@@ -1,6 +1,6 @@
 //! Cross-render normalized-script-source cache owned by one [`super::WebView`].
 //!
-//! Boa compiled scripts are realm-bound, so each render still parses its own AST.
+//! Compiled scripts are realm-bound, so each render still parses its own AST.
 //! Sharing the normalized source avoids repeating preprocess work on same-URL
 //! re-renders (viewport → full page → scroll bands). A navigation clears it.
 

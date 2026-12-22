@@ -12,7 +12,7 @@ pub enum JsError {
     /// A JavaScript exception escaped `eval`.
     Runtime(String),
     /// The configured anti-DoS budget was exhausted (loop iterations, recursion or
-    /// Boa runtime limits).
+    /// runtime limits).
     Budget(String),
     /// A DOM operation failed (stale `NodeId`, hierarchy violation, ...).
     Dom(String),

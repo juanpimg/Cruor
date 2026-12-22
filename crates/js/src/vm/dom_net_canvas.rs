@@ -1,5 +1,5 @@
 //! Network (`fetch`, `XMLHttpRequest`, `WebSocket`), Canvas 2D, and `requestAnimationFrame`
-//! handlers for `DomRuntime`. Zero `boa_engine`, zero `unsafe`.
+//! handlers for `DomRuntime`. Zero third-party engine, zero `unsafe`.
 
 use std::sync::{Arc, Mutex, PoisonError};
 
@@ -216,7 +216,7 @@ fn handle_webgl_op(
             669 => {
                 // drawArrays(mode, first, count): TRIANGLES only; vertices
                 // come from the `gl.vertices` convenience array (the same
-                // software path the Boa binding feeds).
+                // software path the former binding feeds).
                 let mode = farg(0) as i32;
                 let first = farg(1).max(0.0) as usize;
                 let count = farg(2).max(0.0) as usize;
@@ -367,7 +367,7 @@ fn handle_get_context(
             // HTMLCanvasElement width/height reflect the content attributes,
             // but scripts commonly assign the JS properties before calling
             // getContext (`stamp.width = 8`); the reflected property wins
-            // when present, matching the Boa binding's behaviour.
+            // when present, matching the former binding's behaviour.
             let parse_dim = |attr: &str, def: u32| {
                 if let Value::Obj(wrapper) = this_val
                     && let Some(v) = prop_by_name(wrapper, attr, heap)

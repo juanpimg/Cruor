@@ -1,6 +1,6 @@
 //! Browser Web APIs for [`super::dom_runtime::DomRuntime`]: `localStorage`,
 //! `sessionStorage`, `location`, `atob`/`btoa`, `document.write`/`writeln`,
-//! `element.classList`, and `element.style`. Zero `boa_engine`, zero `unsafe`.
+//! `element.classList`, and `element.style`. Zero third-party engine, zero `unsafe`.
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, PoisonError};

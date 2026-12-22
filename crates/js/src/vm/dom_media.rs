@@ -1,6 +1,6 @@
 //! Backing state for `<video>`/`<audio>` elements and MSE stores in the
 //! native VM (WHATWG HTML media elements / W3C MSE). Pure logic ported from
-//! the former Boa `runtime/media` state modules; the JS-facing handlers live
+//! the former `runtime/media` state modules; the JS-facing handlers live
 //! in `dom_media_api`.
 
 use std::collections::HashMap;

@@ -400,7 +400,7 @@ impl Vm {
 
     /// WHATWG HTML §8.3.1 `atob`/`btoa` failure: an `InvalidCharacterError`
     /// DOMException — `name` must be the exception name (tests check
-    /// `e.name`), so build a plain Error and rename it, like the Boa path.
+    /// `e.name`), so build a plain Error and rename it, like the former path.
     pub(super) fn invalid_character_error(&mut self) -> VmError {
         let message = Value::Str(self.heap.intern("InvalidCharacterError"));
         let error = error_builtin(90, Value::Undefined, &[message], &mut self.heap);

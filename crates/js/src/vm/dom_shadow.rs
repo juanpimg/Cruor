@@ -1,6 +1,6 @@
 //! Shadow DOM APIs for the native VM: `attachShadow`, `shadowRoot`, slotting.
 //!
-//! Split from `extended.rs` (AGENTS.md §4) while porting the Boa-era
+//! Split from `extended.rs` (AGENTS.md §4) while porting the legacy
 //! `gap_apis/slots.rs` behaviour onto `megi_core::Document`.
 
 use std::collections::HashSet;

@@ -7,7 +7,7 @@
 //!
 //! Documented host gaps: `$262.createRealm`, `$262.detachArrayBuffer`,
 //! `$262.gc`, `$262.agent`, `$262.AbstractModuleSource` and `$262.IsHTMLDDA`
-//! are not provided (the Boa-backed realm exposes no such hooks), so tests that
+//! are not provided (the realm exposes no such hooks), so tests that
 //! need them are skipped with a reason instead of being reported as passing.
 
 use std::path::{Path, PathBuf};

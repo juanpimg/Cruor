@@ -145,7 +145,7 @@ pub(crate) fn ensure_child_frame(
                 None::<Arc<dyn Fn(&str) -> Result<(String, String), String> + Send + Sync>>
             }
         };
-        // The render loader expects an absolute URL: resolve like the Boa
+        // The render loader expects an absolute URL: resolve like the former
         // frame bridge did (host.resolve_url against the document URL).
         let resolved_src = {
             #[cfg(feature = "native-vm")]

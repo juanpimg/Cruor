@@ -326,7 +326,7 @@ pub struct RenderOptions {
     pub storage: Option<Arc<Mutex<RenderStorage>>>,
     /// Shared normalized-script-source cache across renders of one WebView.
     ///
-    /// Boa compiled scripts are realm-bound, so each render still parses its own AST.
+    /// Compiled scripts are realm-bound, so each render still parses its own AST.
     /// Passing the same handle to successive renders avoids re-normalizing the bytes;
     /// clear it at a navigation boundary. `None` (default) keeps it per render.
     #[cfg(feature = "js")]

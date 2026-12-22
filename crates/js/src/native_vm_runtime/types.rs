@@ -1,4 +1,4 @@
-//! Public compatibility types matching the `js` feature API without `boa_engine`.
+//! Public compatibility types matching the `js` feature API without an embedded engine.
 
 use std::collections::HashMap;
 use std::sync::Arc;

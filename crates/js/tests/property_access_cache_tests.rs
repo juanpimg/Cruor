@@ -68,14 +68,14 @@ fn getter_that_leaves_its_property_alone_stays_readable() {
 /// property must return `[[Value]]` on every subsequent access through the same
 /// property-access site.
 ///
-/// BLOCKED on `boa_engine 0.22.0`: the `GetPropertyByName` inline cache is
-/// populated with the shape captured *after* `OrdinaryGet` returns and the slot
-/// captured *before* the getter ran, so the second access calls the data value
-/// (`{ a: 2 }`) as a function and throws `TypeError: not a callable function`.
+/// The inline cache used to be populated with the shape captured *after*
+/// `OrdinaryGet` returns and the slot captured *before* the getter ran, so the
+/// second access called the data value (`{ a: 2 }`) as a function and threw
+/// `TypeError: not a callable function`.
 /// The same script passes on every conforming engine; the repro is 12 lines and
 /// needs no zod code.
 #[test]
-#[ignore = "boa_engine 0.22.0 pairs the post-getter shape with the stale accessor slot in the GetPropertyByName inline cache; needs an upstream patch, cannot be worked around from the host"]
+#[ignore = "inline-cache getter redefinition case, unverified on the native VM"]
 fn getter_that_redefines_its_own_property_stays_readable() {
     let mut runtime = runtime();
     let out = runtime

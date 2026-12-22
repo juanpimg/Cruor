@@ -1,7 +1,7 @@
 //! Module-path heuristic: does a module script need the native evaluation path?
 //!
 //! [`needs_native_module_path`] decides whether a `<script type="module">` must be evaluated
-//! by the native Boa module path, which understands top-level `await` and native dynamic
+//! by the native module path, which understands top-level `await` and native dynamic
 //! `import(expr)`. The old test was a substring check, `text.contains("await") ||
 //! text.contains("import(")`: a minified bundle that merely mentions `await` inside an async
 //! function body (or a comment or string) went down the native path and failed there with

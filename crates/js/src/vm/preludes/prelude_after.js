@@ -13,7 +13,7 @@
 })();
 
 // ECMA-262 Annex B.1.3 String.prototype.substr (legacy, used by WHATWG site scripts).
-// Boa 0.22 does not expose Annex B methods by default; #1923.
+// Annex B methods are not exposed by default; #1923.
 if (typeof String.prototype.substr !== 'function') {
   Object.defineProperty(String.prototype, 'substr', {
     configurable: true,

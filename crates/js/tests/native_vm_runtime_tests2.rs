@@ -1,4 +1,4 @@
-//! Additional smoke tests for the Boa-free `JsRuntime` (split from
+//! Additional smoke tests for the native `JsRuntime` (split from
 //! `native_vm_runtime_tests` for the per-file size cap).
 
 #![cfg(all(not(feature = "js"), feature = "native-vm"))]

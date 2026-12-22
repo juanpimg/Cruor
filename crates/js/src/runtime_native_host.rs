@@ -5,7 +5,7 @@
 //!
 //! Host callbacks are `Send + Sync`; the mutable realm state lives behind a
 //! mutex. `JsRuntime::eval` copies the document in before evaluation and
-//! mirrors writes back to the Boa-side host afterwards.
+//! mirrors writes back to the native host afterwards.
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
@@ -257,15 +257,13 @@ pub(crate) struct NativeRuntimeState {
     /// DOMTokenList handle -> owning element (WHATWG DOM §7.1).
     pub class_list_owners: Vec<(u32, NodeId)>,
     pub next_snapshot: usize,
-    /// Once a realm needs Boa (workers, uncaught errors), stay in that realm.
-    pub force_boa: bool,
     /// Set once the native realm has executed a script; guards host sync-back.
     pub native_active: bool,
     /// Scripts executed by the native realm (migration observability, #1189).
     pub native_evaluations: u64,
-    /// Scripts the native parser could not handle and Boa took over (#1189).
+    /// Scripts the native parser could not handle (migration observability, #1189).
     pub native_fallbacks: u64,
-    /// Layout geometry provider shared with the Boa host.
+    /// Layout geometry provider shared with the native host.
     pub layout_provider: Option<crate::providers::LayoutProvider>,
     /// Rect returned by the last getBoundingClientRect call.
     pub current_rect: Option<crate::host::LayoutRect>,
@@ -282,7 +280,7 @@ pub(crate) struct NativeRuntimeState {
     pub style_declarations: Vec<(u32, Vec<(String, String)>)>,
     /// Pool of CSSStyleDeclaration wrappers returned by `getComputedStyle`.
     pub computed_style_objects: Vec<u32>,
-    /// Viewport mirrored from the Boa host for the duration of an evaluation.
+    /// Viewport mirrored from the host for the duration of an evaluation.
     pub viewport_width: f64,
     pub viewport_height: f64,
     pub device_pixel_ratio: f64,
@@ -290,9 +288,9 @@ pub(crate) struct NativeRuntimeState {
     pub scroll_x: f64,
     pub scroll_y: f64,
     pub ready_state: String,
-    /// Media query evaluator mirrored from the Boa host.
+    /// Media query evaluator mirrored from the host.
     pub media_provider: Option<crate::providers::MediaProvider>,
-    /// Computed-style provider mirrored from the Boa host.
+    /// Computed-style provider mirrored from the host.
     pub computed_style_provider: Option<crate::providers::ComputedStyleProvider>,
     /// Console entries captured by host-level console methods.
     pub console_entries: Vec<(String, String)>,
@@ -302,7 +300,7 @@ pub(crate) struct NativeRuntimeState {
     pub opaque_origin: bool,
     /// Virtual clock at evaluation time, for cookie expiry.
     pub now_ms: u64,
-    /// Fallback cookie jar synced with the Boa host around every evaluation.
+    /// Fallback cookie jar synced with the host around every evaluation.
     pub cookies_fallback: Vec<crate::host::FallbackCookie>,
     pub cookie_provider: Option<crate::host::CookieProvider>,
 }

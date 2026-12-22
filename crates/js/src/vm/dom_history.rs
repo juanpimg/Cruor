@@ -16,7 +16,7 @@ pub(super) fn handle_history(
     match id {
         394 | 395 => {
             // History state is stored structured-cloned; the host provider
-            // observes its JSON serialization (mirrors the Boa binding).
+            // observes its JSON serialization (mirrors the former binding).
             let st_json = match args.first().copied() {
                 None | Some(Value::Undefined) => "null".to_owned(),
                 Some(v @ (Value::Obj(_) | Value::Str(_) | Value::Int(_) | Value::Num(_))) => {

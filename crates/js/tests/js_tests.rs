@@ -1,4 +1,4 @@
-//! Offline integration tests for the embedded Boa runtime and the DOM bindings.
+//! Offline integration tests for the embedded JS runtime and the DOM bindings.
 //!
 //! These tests never touch the network or filesystem; each test builds its own runtime
 //! (one realm per thread) and asserts both JS behaviour and the resulting DOM state.
@@ -127,7 +127,7 @@ fn mutates_dom_with_get_element_by_id_and_attributes() {
         .expect("dom script");
     // Collect everything through one document guard, then drop it before
     // `body_tag` borrows the document again (the native guard is not
-    // re-entrant, unlike the former Boa cloned-document accessor).
+    // re-entrant, unlike the former cloned-document accessor).
     let (parent_exists, local_name, id_attr, class_attr, kind_attr, text) = {
         let document = runtime.document();
         let root = document.get_element_by_id("root").expect("root exists");
@@ -341,7 +341,7 @@ fn syntax_error_is_typed() {
 
 #[test]
 fn detached_node_wrapper_remains_usable_after_inner_html_clear() {
-    // The former Boa bridge threw "stale DOM node handle" (#1375) because its
+    // The former bridge threw "stale DOM node handle" (#1375) because its
     // side-table handles were freed with the subtree. Native wrappers carry
     // generation-checked `NodeId`s: after the subtree slots are freed the
     // stale wrapper reads as empty and can never alias a reused slot.

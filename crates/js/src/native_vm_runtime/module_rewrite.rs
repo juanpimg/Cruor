@@ -28,7 +28,7 @@ pub(super) fn rewrite_module(
     import_map: Option<&ImportMap>,
     resolver: Option<&ModuleResolver>,
 ) -> Result<ParsedModule, JsError> {
-    // Statement-aware rewrite (ported from the Boa preprocessor): bundlers
+    // Statement-aware rewrite (ported from the former preprocessor): bundlers
     // emit several statements per line and template literals spanning lines,
     // so import/export declarations must be lifted by top-level statement
     // boundaries, never by physical lines. `import.meta.url` keeps the

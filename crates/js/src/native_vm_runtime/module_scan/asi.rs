@@ -18,9 +18,9 @@
 //! Splitting at the first line terminator would leave `,{is:n,...}=Object...` as a
 //! statement of its own, which is a syntax error in the evaluated script.
 //!
-//! Keeping the statement whole is not enough for Boa: its parser also rejects a line
-//! terminator before `,` inside a `const`/`let` declaration, even when the declaration
-//! is evaluated as one statement. [`super::comma_break`] therefore flattens those
+//! Keeping the statement whole is not enough: a line terminator before `,` inside
+//! a `const`/`let` declaration is still rejected, even when the declaration is
+//! evaluated as one statement. [`super::comma_break`] therefore flattens those
 //! breaks before the body reaches `eval_module`.
 //!
 //! # Supported subset

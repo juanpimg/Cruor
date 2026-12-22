@@ -1,8 +1,8 @@
 //! Renaming of `function`-expression bindings that use contextual reserved words.
 //!
-//! Boa 0.22 rejects `function using(…)` / `function let(…)`, which ECMA-262 §14.1.2 allows
-//! as function-expression names in sloppy code (#1969). Only the binding name of such
-//! function expressions is rewritten; jQuery UI depends on the rewrite.
+//! Some ECMAScript parsers reject `function using(…)` / `function let(…)`, which
+//! ECMA-262 §14.1.2 allows as function-expression names in sloppy code (#1969). Only the
+//! binding name of such function expressions is rewritten; jQuery UI depends on the rewrite.
 
 fn needs_sanitization(source: &str) -> bool {
     source.contains("function") && (source.contains("using") || source.contains("let"))
@@ -16,9 +16,10 @@ pub(crate) fn sanitize_reserved_function_names_owned(source: String) -> String {
     sanitize_reserved_function_names(&source)
 }
 
-/// Boa 0.22 rejects `function using(...)` / `function let(...)` (contextual reserved words)
-/// even though ECMA-262 allows them as function-expression names in sloppy code (#1969).
-/// Rename only the binding name of such function expressions; jQuery UI relies on this.
+/// Some parsers reject `function using(...)` / `function let(...)` (contextual reserved
+/// words) even though ECMA-262 allows them as function-expression names in sloppy code
+/// (#1969). Rename only the binding name of such function expressions; jQuery UI relies
+/// on this.
 pub(crate) fn sanitize_reserved_function_names(source: &str) -> String {
     if !needs_sanitization(source) {
         return source.to_owned();

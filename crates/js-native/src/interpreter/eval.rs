@@ -6,7 +6,7 @@ use super::*;
 impl Interpreter {
     pub(super) fn evaluate(&mut self, expr: &Expr, env: u32) -> Result<Value, JsError> {
         // Budget is charged per loop iteration in `charge_loop`, not per AST
-        // node. Charging every node made the hot path ~7x slower than Boa.
+        // node. Charging every node made the hot path ~7x slower.
         match expr {
             Expr::Spread(_) => Ok(Value::Undefined),
             Expr::Literal(value) => Ok(value.clone()),

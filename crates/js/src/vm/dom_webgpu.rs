@@ -1,6 +1,6 @@
 //! WebGPU bindings for the native VM (`navigator.gpu`, compute pipeline):
 //! a deterministic CPU executor over the ported WGSL subset, gated on the
-//! performance profile exactly like the former Boa binding.
+//! performance profile exactly like the former binding.
 
 use std::sync::{Arc, Mutex, PoisonError};
 

@@ -692,7 +692,7 @@
     intl.DateTimeFormat = DateTimeFormat;
     define('Intl', intl);
     // Intl.Segmenter (ECMA-402 section 18), defined with the lazy Intl install.
-// Intl.Segmenter (ECMA-402 §18). Boa 0.22 ships no ICU segmenter, so the constructor is
+// Intl.Segmenter (ECMA-402 §18). The engine ships no ICU segmenter, so the constructor is
 // missing and module-scope feature probes like GitHub's
 // `"u" > typeof Intl ? new Intl.Segmenter : 0` throw `TypeError: not a constructor`,
 // which rejects the whole bundle. The fallback is deterministic and locale-independent:

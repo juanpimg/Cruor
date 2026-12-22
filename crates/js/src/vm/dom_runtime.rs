@@ -1,4 +1,4 @@
-//! Boa-free Web-standard DOM runtime on [`super::Vm`] + [`megi_core::Document`]:
+//! Native Web-standard DOM runtime on [`super::Vm`] + [`megi_core::Document`]:
 //! real ECMAScript accessors (`textContent`, `innerHTML`, `id`, ...) backed by
 //! `Value::Accessor`, unlike the legacy callback-style `DomHost` in `host.rs`.
 
@@ -14,7 +14,7 @@ use super::{Vm, VmError};
 mod node_prototype;
 
 /// Gap APIs prelude parts (URL, streams, fetch, Intl subsets), shared
-/// verbatim with the former Boa realm install path. The late part (fetch,
+/// verbatim with the former realm install path. The late part (fetch,
 /// Headers, Response, ...) is concatenated inside a host-defined installer
 /// function in the early part so the VM's lazy function-body parsing skips
 /// it until a page first touches one of those globals; the after part
@@ -25,7 +25,7 @@ const GAP_PRELUDE_AFTER: &str = include_str!("preludes/prelude_after.js");
 const MEDIA_PRELUDE: &str = include_str!("preludes/media_prelude.js");
 const MSE_PRELUDE: &str = include_str!("preludes/mse_prelude.js");
 
-/// Self-contained, `boa_engine`-free JS runtime bound to a `megi_core::Document`.
+/// Self-contained JS runtime bound to a `megi_core::Document`.
 pub struct DomRuntime {
     pub vm: Vm,
     doc: Arc<Mutex<Document>>,
@@ -118,7 +118,7 @@ impl DomRuntime {
             web_apis,
         )));
         // Gap-API prelude (URL, fetch/Response, streams, Intl subsets):
-        // pure-JS surface the Boa realm installed at startup, now evaluated
+        // pure-JS surface the former realm installed at startup, now evaluated
         // into every VM realm (guarded per file so one bad section cannot
         // starve the defines that follow it).
         {
@@ -337,7 +337,7 @@ impl DomRuntime {
         }
     }
 
-    /// Borrows the live document guard (ADR-002: Boa-free runtime).
+    /// Borrows the live document guard (ADR-002: native runtime).
     #[cfg_attr(not(feature = "native-vm"), allow(dead_code))]
     pub(crate) fn document_guard(&self) -> std::sync::MutexGuard<'_, Document> {
         self.doc

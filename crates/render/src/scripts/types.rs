@@ -11,9 +11,10 @@ use megi_css::ComputedStyle;
 
 /// Default maximum size of one script source (2 MiB).
 ///
-/// The cap is a latency budget, not a correctness one: Boa parses ~1 MB/s and interprets about
-/// as fast, so a 11 MB bundle costs ~20 s of wall time before the first paint. Skipping it keeps
-/// the other 40 scripts and paints YouTube in 4 s instead of 25 s (#perf-audit).
+/// The cap is a latency budget, not a correctness one: the engine parses ~1 MB/s and
+/// interprets about as fast, so a 11 MB bundle costs ~20 s of wall time before the first
+/// paint. Skipping it keeps the other 40 scripts and paints YouTube in 4 s instead of 25 s
+/// (#perf-audit).
 pub const DEFAULT_MAX_SCRIPT_BYTES: usize = 2 * 1024 * 1024;
 /// Default total script byte budget per page (32 MiB).
 pub const DEFAULT_MAX_TOTAL_SCRIPT_BYTES: usize = 32 * 1024 * 1024;
@@ -75,7 +76,7 @@ pub struct ScriptBudget {
     pub loop_iterations: u64,
     /// Maximum JS call recursion depth.
     pub recursion_limit: usize,
-    /// Boa VM stack-size limit (abstract units).
+    /// VM stack-size limit (abstract units).
     pub stack_size_limit: usize,
 }
 

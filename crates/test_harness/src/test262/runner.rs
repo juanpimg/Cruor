@@ -1,4 +1,4 @@
-//! Execute Test262 cases against the Boa-backed [`JsRuntime`].
+//! Execute Test262 cases against the native [`JsRuntime`].
 //!
 //! Semantics follow INTERPRETING.md: fresh realm per case, harness includes in
 //! order, strict-mode double execution unless a flag says otherwise, `async`
@@ -15,7 +15,7 @@ use super::tree::Tree;
 
 pub use super::result::{CaseResult, Outcome};
 
-/// Test262 features the Boa-backed host cannot provide, with the reason.
+/// Test262 features the host cannot provide, with the reason.
 const UNSUPPORTED_FEATURES: &[(&str, &str)] = &[
     ("cross-realm", "the host has no $262.createRealm"),
     ("host-gc-required", "the host exposes no GC hook to Test262"),
@@ -35,7 +35,7 @@ const UNSUPPORTED_FEATURES: &[(&str, &str)] = &[
     ("agent", "the host runs a single agent"),
     (
         "Temporal",
-        "the Boa-backed runtime has no Temporal implementation",
+        "the runtime has no Temporal implementation",
     ),
     (
         "tail-call-optimization",

@@ -1,7 +1,7 @@
 //! `Intl.Segmenter` — ECMA-402 §18 (Unicode locale-aware segmentation).
 //!
 //! GitHub's landing-pages bundle builds one at module scope
-//! (`"u" > typeof Intl ? new Intl.Segmenter : 0`); Boa 0.22 ships no ICU segmenter, so the
+//! (`"u" > typeof Intl ? new Intl.Segmenter : 0`); the engine ships no ICU segmenter, so the
 //! missing constructor rejects the whole module graph with
 //! `TypeError: not a constructor` and the page stays blank. The gap API provides the
 //! deterministic, locale-independent fallback the prelude already uses for other

@@ -27,7 +27,7 @@ fn evaluating_the_same_source_twice_reuses_the_parsed_script() {
 #[test]
 fn the_same_source_shares_the_entry_regardless_of_name() {
     // The native compiled-script cache keys on source text (chunks do
-    // not embed the realm name), unlike the former Boa (name, source) key.
+    // not embed the realm name), unlike the former (name, source) key.
     let mut runtime = JsRuntime::new().expect("runtime");
     let source = "globalThis.cache_runs = (globalThis.cache_runs || 0) + 1;";
     runtime.eval(source, "one.js").expect("first name");
@@ -81,7 +81,7 @@ fn shared_source_cache_survives_a_new_realm() {
         1,
         "the second realm hits the shared source cache"
     );
-    // Boa's compiled Script is realm-bound: only the normalized source is shared.
+    // A compiled Script is realm-bound: only the normalized source is shared.
     assert_eq!(first.script_parses(), 1);
     assert_eq!(second.script_parses(), 1);
     assert_eq!(second.script_cache_hits(), 0);

@@ -1,4 +1,4 @@
-//! Drop-in `boa_engine`-free [`JsRuntime`] implementation enabled by
+//! Drop-in [`JsRuntime`] implementation enabled by
 //! `--no-default-features --features native-vm`.
 
 mod frames;
@@ -32,7 +32,7 @@ use types::{
     describe_vm_error, dispatch_uncaught_error, drain_ws_errors, map_ui_event_kind, map_vm_error,
 };
 
-/// Boa-free JavaScript runtime backed directly by Megi's safe-Rust VM.
+/// Native JavaScript runtime backed directly by Megi's safe-Rust VM.
 pub struct JsRuntime {
     inner: DomRuntime,
     budget: Budget,
@@ -43,6 +43,7 @@ pub struct JsRuntime {
     sw_caches: service_worker::SwCaches,
     sw_realms: service_worker::SwRealms,
     virtual_now_ms: u64,
+    spent_steps: u64,
     last_error: Option<String>,
     last_event_error: Option<String>,
     media_metadata: HashMap<NodeId, MediaMetadata>,
@@ -58,7 +59,7 @@ pub struct JsRuntime {
 impl JsRuntime {
     /// Creates a runtime over an empty document (`about:blank`).
     pub fn new() -> Result<Self, JsError> {
-        // WHATWG HTML §13.2.4: like the Boa runtime, `about:blank` has the
+        // WHATWG HTML §13.2.4: like the previous runtime, `about:blank` has the
         // html/head/body shell so `document.body` is never null.
         let mut document = Document::new();
         let html = document.create_element(megi_core::Namespace::Html, "html", Vec::new());
@@ -94,6 +95,7 @@ impl JsRuntime {
             module_resolver: None,
             module_loader: None,
             virtual_now_ms: 0,
+            spent_steps: 0,
             last_error: None,
             last_event_error: None,
             media_metadata: HashMap::new(),
@@ -119,7 +121,7 @@ impl JsRuntime {
         self.inner.vm.clear_script_cache();
     }
 
-    /// ADR-002 cutover: this runtime is always the native engine; the Boa-only
+    /// ADR-002 cutover: this runtime is always the native engine; the legacy
     /// selectors are no-ops kept so embedders compile unchanged.
     pub fn set_native_engine(&mut self, _enabled: bool) {}
     pub fn set_allow_native_engine(&mut self, _allow: bool) {}
@@ -181,9 +183,20 @@ impl JsRuntime {
     /// batch): a timer callback must never inherit the tiny loop grant left
     /// over from the inline script that scheduled it (#1215).
     fn sync_budget(&mut self) {
+        self.spent_steps = self.spent_steps.saturating_add(self.inner.vm.stats.steps);
         self.inner.vm.budget.max_steps = self.budget.loop_iterations.saturating_mul(16);
         self.inner.vm.budget.max_call_depth = self.budget.recursion_limit.max(64);
         self.inner.vm.stats.steps = 0;
+    }
+
+    /// Returns the VM instruction steps executed since this runtime was created.
+    ///
+    /// The counter spans every top-level task, including microtask checkpoints
+    /// that reset the per-task step counter, so callers can charge only the
+    /// budget a script actually consumed.
+    #[must_use]
+    pub fn steps_used(&self) -> u64 {
+        self.spent_steps.saturating_add(self.inner.vm.stats.steps)
     }
 
     /// Evaluates a classic script against the persistent realm and DOM document.

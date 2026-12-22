@@ -1,4 +1,4 @@
-//! Web Worker execution loop (`run_worker_tasks`) for Boa-free [`JsRuntime`].
+//! Web Worker execution loop (`run_worker_tasks`) for the native [`JsRuntime`].
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, PoisonError};

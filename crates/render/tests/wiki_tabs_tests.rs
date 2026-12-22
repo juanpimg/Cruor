@@ -138,7 +138,7 @@ fn wiki_tabs_do_not_overlap_or_cross_the_border() {
 /// 0.945 to 0.771. Headless Chromium measures the same labels at 73.94 / 108.19 / 51.36 /
 /// 47.47 / 60.70 / 28.03 / 36.58 / 73.16 px with `sans-serif` 14px, matching the engine
 /// to within a pixel.
-/// Restamped after the Boa->VM cut: render verified byte-identical between
+/// Restamped after the engine cutover: render verified byte-identical between
 /// cad2dfc4 and current HEAD (drift predates this restamp), geometry tests
 /// green, diff confined to header/tab text AA bands (0.297% px, mean 0.056).
 /// md5 bddc57c0f7fce8a7cc81ac5dcad4523c -> 63ef30b575edf1e39e07b59ad1025521.

@@ -77,7 +77,7 @@ const EPILOGUE: &str = r#"
 })();
 "#;
 
-/// Executes parser-inserted scripts for the conformance harness using Boa.
+/// Executes parser-inserted scripts for the conformance harness using the native engine.
 #[derive(Debug, Default)]
 pub struct JsScriptExecutor {
     budget: Budget,

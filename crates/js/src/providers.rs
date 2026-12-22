@@ -1,4 +1,4 @@
-//! Immutable host providers stored in the Boa `boa_engine::Context`.
+//! Immutable host providers stored in the runtime host state.
 //!
 //! The bridge keeps the mutable `crate::host::Host` state and the *providers* in two
 //! separate slots. Providers are `Arc<dyn Fn…>` closures injected by the embedding host
@@ -133,7 +133,7 @@ pub type CookieGetFn = Arc<dyn Fn(&str) -> String + Send + Sync>;
 /// Writes one `Set-Cookie`-style string for a document URL.
 pub type CookieSetFn = Arc<dyn Fn(&str, &str) + Send + Sync>;
 
-/// The full set of host-provided callbacks, stored in the [`boa_engine::Context`] next to the host cell.
+/// The full set of host-provided callbacks, stored in the runtime next to the host cell.
 ///
 /// Every field is optional: a missing provider leaves the corresponding web API at its
 /// documented fallback/no-op behaviour. All callbacks are immutable `Arc` closures so they

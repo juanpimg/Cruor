@@ -1,5 +1,5 @@
 //! Tests for `ArrayBuffer`/`TypedArray`, Web APIs (`localStorage`, `sessionStorage`,
-//! `location`, `atob`/`btoa`, `classList`, `style`, `document.write`), and Boa-free
+//! `location`, `atob`/`btoa`, `classList`, `style`, `document.write`), and native
 //! `megi_js::JsRuntime` (`--no-default-features --features native-vm`).
 
 use megi_js::vm::{DomRuntime, Value, Vm};
@@ -225,7 +225,7 @@ fn dom_runtime_web_apis_storage_location_base64_classlist_style_and_write() {
 
 #[cfg(all(not(feature = "js"), feature = "native-vm"))]
 #[test]
-fn boa_free_js_runtime_evaluates_and_mutates_dom() {
+fn native_js_runtime_evaluates_and_mutates_dom() {
     let mut doc =
         megi_html::parse_document("<html><body><p id='msg'>init</p></body></html>", false);
     megi_js::JsRuntime::eval_on_document(
@@ -236,13 +236,13 @@ fn boa_free_js_runtime_evaluates_and_mutates_dom() {
             greet() { return `Hello ${this.name}`; }
         }
         let p = document.getElementById("msg");
-        p.textContent = new Greeter("NoBoa").greet();
+        p.textContent = new Greeter("Native").greet();
         p.classList.add("ready");
         "#,
         "https://megi.local/",
         &megi_js::Budget::SMALL,
     )
-    .expect("eval_on_document without boa");
+    .expect("eval_on_document without an embedded engine");
     let el = doc.get_element_by_id("msg").expect("msg");
-    assert_eq!(doc.text_content(el), "Hello NoBoa");
+    assert_eq!(doc.text_content(el), "Hello Native");
 }

@@ -1,5 +1,5 @@
-//! Tests for `Value::Accessor`, `Object.defineProperty`, and the Boa-free `DomRuntime`.
-//! Runs completely without `boa_engine` (`--no-default-features`).
+//! Tests for `Value::Accessor`, `Object.defineProperty`, and the native `DomRuntime`.
+//! Runs completely without an embedded engine (`--no-default-features`).
 
 use megi_js::vm::DomRuntime;
 use megi_js::vm::Vm;

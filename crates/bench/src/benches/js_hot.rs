@@ -7,7 +7,7 @@
 //! `js/hot-engine` (`engine_time_ms`) and real DOM wrappers in
 //! `js/hot-bindings` (`binding_time_ms` + engine). The delta isolates the
 //! Rust bridge; it is computed in `docs/PERFORMANCE.md`, never claimed as a
-//! Boa/QuickJS comparison. A third row evaluates the unmodified inline
+//! cross-engine comparison. A third row evaluates the unmodified inline
 //! script of the committed `wikipedia_null` corpus fixture.
 
 use super::*;

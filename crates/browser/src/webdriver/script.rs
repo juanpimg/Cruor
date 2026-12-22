@@ -1,4 +1,4 @@
-//! W3C WebDriver BiDi `script` domain backed by Boa on the context's live DOM.
+//! W3C WebDriver BiDi `script` domain backed by the native engine on the context's live DOM.
 
 use megi_webview::render::{evaluate_expression, evaluate_on_document};
 use serde_json::{Value, json};

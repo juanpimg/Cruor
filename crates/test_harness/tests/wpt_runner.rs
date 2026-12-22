@@ -1,7 +1,7 @@
 //! Integration coverage for the vendored WPT component runner.
 //!
 //! The assertions come from real `testharness`-style JavaScript executed through
-//! Boa in `crates/test_harness/src/wpt/runner.rs`; no result is synthesized in Rust.
+//! the native engine in `crates/test_harness/src/wpt/runner.rs`; no result is synthesized in Rust.
 #![cfg(feature = "js")]
 
 use std::path::Path;

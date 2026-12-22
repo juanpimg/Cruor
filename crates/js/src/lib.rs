@@ -1,6 +1,6 @@
 //! # Megi JavaScript (`js`) — embedded runtime with minimal DOM bindings
 //!
-//! Phase 6 (WP-6.1 + base of WP-6.2): an embedded **Boa 0.21** ECMAScript runtime bound to
+//! Phase 6 (WP-6.1 + base of WP-6.2): a native ECMAScript runtime bound to
 //! one [`megi_core::Document`], with a small, auditable DOM bridge and anti-DoS budgets.
 //!
 //! ## What works today
@@ -16,7 +16,7 @@
 //!   `appendChild`/`insertBefore`/`removeChild`/`replaceChild`, `children`,
 //!   `parentNode`/`firstChild`/`nextSibling`, `style` (common CSS properties) and
 //!   `classList` (`add`/`remove`/`contains`/`toggle`/`length`).
-//! - Budgets: Boa runtime limits (loop iterations, recursion, VM stack) applied per
+//! - Budgets: runtime limits (loop iterations, recursion, VM stack) applied per
 //!   `eval`; violations map to [`JsError::Budget`]. No network, filesystem, timers-with-
 //!   wall-clock or event APIs are exposed.
 //! - **EventTarget (WP-A)**: `addEventListener`/`removeEventListener`/`dispatchEvent` on
@@ -29,7 +29,7 @@
 //!   `(due, insertion id)`. [`JsRuntime::run_tasks`] executes what the real clock made due,
 //!   while [`JsRuntime::advance`] / [`JsRuntime::run_until`] move the virtual clock and run
 //!   what became due (deterministic tests); [`JsRuntime::pending_timers`] reports the queue.
-//!   [`JsRuntime::run_microtasks`] runs Boa promise jobs.
+//!   [`JsRuntime::run_microtasks`] runs promise jobs.
 //!
 //! ## Rust-facing APIs (block 0, used by the HTML harness)
 //!
@@ -122,8 +122,8 @@
 //!   (documented limitation; call `event.preventDefault()` instead).
 //! - `document.close()` is a documented no-op (parsing is host-driven).
 //! - `JsRuntime::estimated_heap_bytes()` returns a **rough** estimate of host-side memory
-//!   (DOM nodes, wrapper tables, listeners, timers, console capture, strings); Boa 0.21 does
-//!   not expose JS-heap statistics, which is a documented limitation.
+//!   (DOM nodes, wrapper tables, listeners, timers, console capture, strings); the VM
+//!   does not expose JS-heap statistics, which is a documented limitation.
 //! - Dispatch robustness: `dispatchEvent` rejects non-`Event` arguments with a `TypeError`;
 //!   ordinary exceptions thrown by listeners are reported to the console capture
 //!   (`take_console`) and via `JsRuntime::last_event_error()` without interrupting the
@@ -132,11 +132,11 @@
 //!
 //! ## Host bridge
 //!
-//! There is no thread-local "current host". Each [`JsRuntime`] installs its shared
-//! host cell in the Boa `Context`'s `HostDefined` data at construction; every native
-//! binding borrows it from the `Context` it receives. Nested iframe/worker realms
-//! therefore always resolve their own document/providers, even while a parent realm
-//! is suspended inside a bridged call. The host cell is the only owner of that state.
+//! There is no thread-local "current host". Each [`JsRuntime`] owns its shared
+//! host cell; every native binding borrows it from the runtime it receives.
+//! Nested iframe/worker realms therefore always resolve their own
+//! document/providers, even while a parent realm is suspended inside a bridged
+//! call. The host cell is the only owner of that state.
 //!
 //! ## Feature layout
 //!
@@ -180,7 +180,7 @@
 //!   entry URL and stringified exports. The host supplies all module text (docs/FUZZING).
 //! - **Cycle semantics (#1372):** this is a deliberate gap of the line-based synchronous
 //!   evaluator, which snapshots bindings in topological order. Use
-//!   [`JsRuntime::eval_module_async`] (native Boa modules with live bindings) when the graph
+//!   [`JsRuntime::eval_module_async`] (native ES modules with live bindings) when the graph
 //!   may contain cycles; both paths are covered by tests in `crates/js/tests`.
 //! ## Round 27 DOM/JS gap APIs
 //!
@@ -247,7 +247,7 @@ pub use providers::{
     ModuleLoader, ModuleResolver, StorageLoadFn, StorageSaveFn, ViewportProvider,
     WebSocketProvider, WorkerLoader,
 };
-/// The Boa-free runtime runs every script natively: no engine allowlist (#1189).
+/// The native runtime runs every script: no engine allowlist (#1189).
 #[cfg(feature = "native-vm")]
 pub fn script_runs_natively(_script: &str, _source_name: &str) -> bool {
     true
@@ -264,7 +264,7 @@ pub use native_vm_runtime::{
     SwNavigationResponse, set_external_media_codecs,
 };
 
-/// Compatibility module matching the former Boa `runtime::` paths under `native-vm`.
+/// Compatibility module matching the former `runtime::` paths under `native-vm`.
 #[cfg(feature = "native-vm")]
 pub mod runtime {
     pub use crate::native_vm_runtime::{Budget, JsRuntime, MediaMetadata, ModuleAsyncBudget};
@@ -396,6 +396,11 @@ impl JsRuntime {
     /// Always fails: the engine was compiled out.
     pub fn eval(&mut self, _script: &str, _source_name: &str) -> Result<String, JsError> {
         Err(JsError::FeatureDisabled)
+    }
+
+    /// Returns the step counter for the disabled runtime.
+    pub fn steps_used(&self) -> u64 {
+        0
     }
 
     /// Always fails: ES modules are compiled out with `--no-default-features`.

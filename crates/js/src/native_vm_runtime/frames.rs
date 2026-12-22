@@ -1,5 +1,5 @@
 //! Multi-frame `<iframe>` execution (`init_connected_frames`, `run_frame_tasks`,
-//! `snapshot_frame_documents`) for Boa-free [`JsRuntime`].
+//! `snapshot_frame_documents`) for the native [`JsRuntime`].
 //!
 //! Child realms live in the parent `NativeHostState` (`child_frames`) so the
 //! VM's `contentDocument`/`contentWindow` accessors can reach them during

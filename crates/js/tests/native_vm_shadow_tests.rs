@@ -1,4 +1,4 @@
-//! Shadow DOM, slots and classList smoke tests for the Boa-free runtime.
+//! Shadow DOM, slots and classList smoke tests for the native runtime.
 //!
 //! Split from `native_vm_runtime_tests.rs` to stay within the per-file cap.
 

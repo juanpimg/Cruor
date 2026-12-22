@@ -162,11 +162,11 @@ fn budgets_stop_loops_inside_listeners_and_report_to_console_without_propagating
          el.dispatchEvent(new Event('spin'));",
         "budget-listener.js",
     );
-    // Boa 0.22 reports the listener budget error to the console instead of propagating
+    // The engine reports the listener budget error to the console instead of propagating
     // it out of dispatchEvent, so eval succeeds but the console records the budget error.
     assert!(
         result.is_ok(),
-        "Boa 0.22 reports listener budget errors to the console instead of propagating them: {result:?}"
+        "listener budget errors are reported to the console instead of propagating them: {result:?}"
     );
     let console = runtime.take_console();
     assert!(

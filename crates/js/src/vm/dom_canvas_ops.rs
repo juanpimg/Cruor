@@ -69,7 +69,7 @@ pub(super) fn handle_canvas_op(
         // Paint resolution: a CanvasGradient object carries its surface-local
         // gradient id; anything else is parsed as a CSS color string. Applied
         // before every op so `ctx.fillStyle = grad` takes effect on the next
-        // draw, mirroring the Boa binding (set_paint_style).
+        // draw, mirroring the former binding (set_paint_style).
         let paint = |name: &str, heap: &Heap| match prop_by_name(oid, name, heap) {
             Some(Value::Obj(grad)) => prop_by_name(grad, "__megi_gradient_id", heap)
                 .filter(|v| v.to_f64(heap) >= 0.0)

@@ -1,6 +1,6 @@
 //! DOM interface object graph for the native VM.
 //!
-//! The Boa-backed runtime got its interface objects from Boa's realm. The
+//! The former runtime got its interface objects from the engine realm. The
 //! native VM has no realm, so this module builds the standard prototype graph
 //! by hand (`Node` → `Element` → `HTMLElement` → `HTMLSlotElement`, …), picks
 //! the most specific prototype for each node wrapper, and provides `__proto__`

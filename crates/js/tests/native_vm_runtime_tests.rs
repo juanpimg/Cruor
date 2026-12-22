@@ -1,4 +1,4 @@
-//! Smoke tests for the Boa-free `JsRuntime` backed by Megi's own VM.
+//! Smoke tests for the native `JsRuntime` backed by Megi's own VM.
 //!
 //! Runs with `cargo test -p megi-js --no-default-features --features native-vm`.
 

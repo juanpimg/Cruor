@@ -1,4 +1,4 @@
-//! Round 32: real top-level await and live module bindings (native Boa modules).
+//! Round 32: real top-level await and live module bindings (native ES modules).
 
 #![cfg(feature = "js")]
 
@@ -240,7 +240,7 @@ fn import_meta_url_available_in_native_modules() {
 }
 
 /// A minified Stencil bundle ends with `export{...}` without a trailing semicolon.
-/// Boa 0.22's module parser reports `abrupt end` for that valid ASI form (#1919).
+/// The module parser used to report `abrupt end` for that valid ASI form (#1919).
 #[test]
 fn export_list_without_trailing_semicolon_parses() {
     let mut runtime = runtime_with(&[]);

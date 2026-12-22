@@ -1,7 +1,7 @@
-//! Joins the line terminators that Boa's parser rejects in front of a comma (#2246).
+//! Joins the line terminators that the parser rejects in front of a comma (#2246).
 //!
 //! ECMA-262 §12.10 never inserts a semicolon before a `,`, so a line terminator in
-//! front of one is insignificant trivia. Boa, however, rejects a line terminator
+//! front of one is insignificant trivia. The parser, however, rejects a line terminator
 //! before `,` inside a `const`/`let` declaration with `unexpected token ','`, even
 //! when the break sits inside a comment. Minified bundles put the license header of
 //! a dependency between two declarators, which triggers it:

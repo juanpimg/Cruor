@@ -1,10 +1,10 @@
 //! Thread-safe, bounded cache of normalized classic-script source text.
 //!
-//! A parsed Boa [`Script`](boa_engine::Script) carries its realm and compiled code block,
-//! so it cannot be moved into the next navigation's fresh `Context`. The normalized
-//! source can: one WebView owns this cache, each render's `JsRuntime` borrows the same
-//! `Arc`, and navigating clears it. This removes repeated preprocessing/allocation even
-//! when the AST itself has to be rebuilt in the new realm.
+//! A parsed script carries its realm and compiled code block, so it cannot be
+//! moved into the next navigation's fresh realm. The normalized source can: one
+//! WebView owns this cache, each render's `JsRuntime` borrows the same `Arc`, and
+//! navigating clears it. This removes repeated preprocessing/allocation even when
+//! the AST itself has to be rebuilt in the new realm.
 
 use std::collections::HashMap;
 use std::hash::{Hash, Hasher};

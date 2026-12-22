@@ -118,7 +118,7 @@ fn repeated_dynamic_import_of_one_url_evaluates_it_once() {
 
 #[test]
 fn native_module_path_shares_one_record_per_resolved_url() {
-    // Real top-level `await` selects Boa's native module path, whose loader used to cache
+    // Real top-level `await` selects the native module path, whose loader used to cache
     // parsed records per (referrer, specifier). Two importers in different files then parsed
     // the same URL twice and the dependency ran twice - on `https://github.com/` that split
     // React's internals across four extra copies of the `react` package.

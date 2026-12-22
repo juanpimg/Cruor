@@ -1,8 +1,8 @@
 //! Additive bridge to Megi's own ECMAScript interpreter.
 //!
-//! Boa remains the default while the WPT/Test262 gate is green. Feature
-//! `native-js` exposes the owned runtime so the two engines can be compared
-//! on identical sources before the final cutover (docs/JAVASCRIPT-STRATEGY.md).
+//! The native engine is the only engine. Feature `native-js` exposes the
+//! owned runtime, kept for A/B comparison on identical sources
+//! (docs/JAVASCRIPT-STRATEGY.md).
 
 use crate::JsError;
 
@@ -34,7 +34,7 @@ pub fn eval_native(source: &str, budget: Budget) -> Result<String, JsError> {
     }
 }
 
-/// Maps a native error preserving what the Boa realm reports: the thrown
+/// Maps a native error preserving what the JS realm reports: the thrown
 /// value's `Name: message` (ECMA-262 §20.5.1) and the source line of a
 /// syntax error.
 pub(crate) fn map_native_error(

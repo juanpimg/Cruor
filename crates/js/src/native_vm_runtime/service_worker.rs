@@ -1,5 +1,5 @@
 //! Service Worker registration and navigation interception for the
-//! Boa-free [`JsRuntime`] (Service Workers §5, Cache API §5.4 subsets).
+//! native [`JsRuntime`] (Service Workers §5, Cache API §5.4 subsets).
 //!
 //! Worker scripts run in a bare `Vm` whose host implements
 //! `addEventListener`, `Response`, `caches` (open/match/put over a store

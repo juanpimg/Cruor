@@ -1,8 +1,7 @@
 //! DevTools Protocol `Runtime.evaluate` bridges (M7).
 //!
 //! Both helpers return completion values as text so the protocol layer can map primitive
-//! results to JSON. The realm is Megi's safe-Rust VM: Boa is no longer part of the build
-//! after ADR-002 F4.
+//! results to JSON. The realm is Megi's safe-Rust VM (ADR-002 F4).
 
 use std::collections::HashMap;
 

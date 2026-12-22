@@ -1,7 +1,7 @@
 //! A dependency-free ECMAScript subset interpreter owned by Megi.
 //!
 //! Every type is owned, `Send + Sync`, and free of lifetimes and `Rc`, so the
-//! state can cross the DevTools accept thread while Boa's `Rc<RefCell<Host>>`
+//! state can cross the DevTools accept thread while `Rc<RefCell<Host>>`
 //! cannot (docs/JAVASCRIPT-STRATEGY.md, ADR-001 successor).
 
 #![forbid(unsafe_code)]

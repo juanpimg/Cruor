@@ -1,6 +1,6 @@
 //! `CustomElementRegistry` for the native VM (WHATWG HTML §4.13).
 //!
-//! The Boa runtime implemented the registry partly in Rust and partly in a JS
+//! The former runtime implemented the registry partly in Rust and partly in a JS
 //! prelude. This is a native port: `define` performs the spec's validation in
 //! order, stores the definition in [`NativeHostState`], and resolves pending
 //! `whenDefined` promises. Element upgrade is driven from the DOM operations.
@@ -233,6 +233,36 @@ fn define_inner(
             Ok(value) => value,
             Err(()) => return Value::Undefined,
         };
+        if std::env::var_os("MEGI_DEBUG_MODULE").is_some() {
+            eprintln!(
+                "OBSERVED ctor={constructor:?} value={value:?} fmt={}",
+                value.format(&vm.heap)
+            );
+            if let Value::Func(fid) = constructor
+                && let Some(function) = vm.heap.function(fid)
+            {
+                eprintln!(
+                    "OBSERVED func name={:?} body={:?} props={:?}",
+                    function.name, function.body, function.props
+                );
+                if let Some(props) = function.props {
+                    for key in vm.heap.enum_keys(props) {
+                        if vm.heap.str_eq_ascii(key, "observedAttributes") {
+                            eprintln!(
+                                "OBSERVED own={:?}",
+                                vm.heap.get_prop(props, key)
+                            );
+                        }
+                    }
+                    if let Some(value) = vm.heap.find_prop_name(props, "observedAttributes") {
+                        eprintln!(
+                            "OBSERVED find={value:?} fmt={}",
+                            value.format(&vm.heap)
+                        );
+                    }
+                }
+            }
+        }
         match convert_sequence(value, vm) {
             Ok(list) => observed = list,
             Err(SequenceError::NotIterable) => {
@@ -273,7 +303,7 @@ fn define_inner(
         .map(|index| state.when_defined.remove(index).1);
     drop(state);
     // Mirror the name into the Document so `:defined` (Selectors §5.4) sees
-    // the definition during style matching, exactly as the Boa binding did.
+    // the definition during style matching, exactly as the former binding did.
     doc.lock()
         .unwrap_or_else(PoisonError::into_inner)
         .define_custom_element(&name);
@@ -456,19 +486,12 @@ fn get_property_by_id(vm: &mut Vm, value: Value, key: StrId) -> Result<Value, ()
         return get_property_by_id(vm, target, key);
     }
     Ok(match value {
-        Value::Func(func) => {
-            if vm.heap.get_str(key) == "prototype" {
-                return Ok(Value::Obj(vm.heap.ensure_function_prototype(func)));
-            }
-            let props = vm.heap.function(func).and_then(|function| function.props);
-            props
-                .and_then(|props| vm.heap.get_prop(props, key))
-                .map_or(Value::Undefined, |(prop, _)| prop)
-        }
-        Value::Obj(object) => vm
-            .heap
-            .get_prop(object, key)
-            .map_or(Value::Undefined, |(prop, _)| prop),
+        Value::Func(func) => vm.exec_get_func_prop(func, key),
+        Value::Obj(object) => match vm.heap.get_prop(object, key) {
+            Some((Value::Accessor(aid), _)) => vm.invoke_getter(aid, Value::Obj(object)),
+            Some((prop, _)) => prop,
+            None => Value::Undefined,
+        },
         _ => Value::Undefined,
     })
 }

@@ -1,6 +1,6 @@
 //! JS-facing media bridge for the native VM: `__megi_media_*` and
 //! `__megi_mse_*` native hooks consumed by `media_prelude.js`/`mse_prelude.js`
-//! (ported from the Boa `runtime/media` bridge, same object shapes).
+//! (ported from the legacy `runtime/media` bridge, same object shapes).
 
 use std::sync::{Arc, Mutex, PoisonError};
 
