@@ -452,7 +452,7 @@ exactamente un Module Record por URL resuelto):
 
 - el evaluador síncrono creaba su mapa `done` **por llamada**, así que cada
   `<script type="module">` reevaluaba todas sus dependencias;
-- el cargador nativo de Boa cacheaba los `Module` por `(referente, especificador)`
+- el cargador nativo cacheaba los `Module` por `(referente, especificador)`
   y hacía `cache.clear()` al llenarse, de modo que dos importadores del mismo
   archivo recibían Module Records distintos.
 

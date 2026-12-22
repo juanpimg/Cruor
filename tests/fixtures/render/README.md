@@ -83,7 +83,7 @@ magenta list markers, the green fallback for the missing image, the color-only b
 renders the `svg_*.html` fixtures offline and checks the
 painted pixels (`<img>` shape/colour, viewBox scaling, 300×150 default, background SVG,
 corrupt/oversized warnings, Content-Type + sniffing over loopback HTTP, direct SVG
-navigation and determinism). `crates/render/tests/scripting_tests.rs` renders these fixtures with the embedded Boa
+navigation and determinism). `crates/render/tests/scripting_tests.rs` renders these fixtures with the embedded JS
 runtime (`megi_render::ScriptingMode::Enabled`, default with the `js` feature) and checks the
 mutated pixels, external `src` loading (`file:` and loopback HTTP), `document.write`,
 `--no-network`, console capture, exception/budget warnings and determinism. Scripts execute

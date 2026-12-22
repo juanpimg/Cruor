@@ -145,7 +145,7 @@ done
 ```
 
 Notes:
-- `js_eval` and `js_module` need `-detect_leaks=0` because of a constant third-party Boa
+- `js_eval` and `js_module` need `-detect_leaks=0` because of a constant third-party
   one-time allocation (not a host leak that grows per iteration); this does not suppress
   ASan/UBSan signals for actual bugs.
 - `render_pipeline` is expensive (full layout+raster+PNG per iteration): prefer
@@ -223,7 +223,7 @@ When libFuzzer finds a crash it writes the reproducer to
 - **UBSan (UndefinedBehaviorSanitizer):** a dedicated `fuzz-ubsan` smoke matrix runs
   UB checks (120 s) on representative parser/decoder targets
   (`html_parse, css_parse, selectors, net_url, image_decode, hpack_decode, svg_parse,
-  webp, container_queries, text_boundary`), excluding Boa-embedding JS targets with known
+  webp, container_queries, text_boundary`), excluding JS-engine targets with known
   third-party leak/compat constraints under sanitizers. cargo-fuzz 0.13.2 has no
   `undefined` sanitizer value, so the jobs pass `--sanitizer none` and enable UB checks
   with `RUSTFLAGS="-Zub-checks=yes -Cdebug-assertions=on"` (the `fuzz-nightly.yml`
@@ -234,7 +234,7 @@ When libFuzzer finds a crash it writes the reproducer to
   values above U+10FFFF, CR/CRLF, control characters) is covered instead by the bytes-native
   `text_boundary` target (#711), so a fix in `megi_html::input_stream` cannot hide behind lossy
   decoding.
-- **LSan/leaks:** `js_eval` and `js_module` pass `-detect_leaks=0` for the constant Boa
+- **LSan/leaks:** `js_eval` and `js_module` pass `-detect_leaks=0` for the constant
   one-time allocation noted above; this does not suppress ASan/UBSan bug signals.
 - **Triage:** sanitizer failures upload `fuzz/artifacts/` and corpus snapshots as workflow
   artifacts. Reproduce locally with `cargo +nightly fuzz run <target> <artifact>` (for UB
@@ -256,7 +256,7 @@ Known non-crashes (do not report): the 3 `xmlViolation` tokenizer failures are d
   `fuzz/**`, `.github/workflows/fuzz-nightly.yml`, engine crates, or root manifests change;
 - **ASan matrix** (`fuzz`): per-target budgets and flags are defined in the `strategy.matrix`
   of `.github/workflows/fuzz-nightly.yml` (the single source of truth); all targets use
-  `-rss_limit_mb=2048 -timeout=25`, with `-detect_leaks=0` for the Boa-embedding targets;
+  `-rss_limit_mb=2048 -timeout=25`, with `-detect_leaks=0` for the JS-engine targets;
 - **UBSan smoke** (`fuzz-ubsan`, 10 targets): 120 s with UB checks enabled via
   `RUSTFLAGS="-Zub-checks=yes -Cdebug-assertions=on"` and `--sanitizer none` on
   representative targets (see Sanitizers above);
@@ -304,11 +304,11 @@ get that:
   `--targets "html_parse css_parse"`, `--out target/soak`. It keeps
   `fuzz/corpus/<target>` between rotations, mirrors any libFuzzer artifact into
   `target/soak/crashes/<target>/`, and exits non-zero if a target run failed.
-  `js_eval`/`js_module` run with `-detect_leaks=0` for the Boa reason above.
+  `js_eval`/`js_module` run with `-detect_leaks=0` for the reason above.
 
 Memory/runtime signals during a soak: libFuzzer already aborts on
 `-rss_limit_mb=4096` and `-timeout=25`, so a runaway allocation or an infinite loop
-shows up as a normal artifact to triage. Leak detection stays on for the non-Boa
+shows up as a normal artifact to triage. Leak detection stays on for the other
 targets; `valgrind`/`heaptrack` on a single reproducer is the next step when an
 artifact looks like a leak rather than a crash:
 

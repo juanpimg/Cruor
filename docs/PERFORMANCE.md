@@ -163,7 +163,7 @@ publica la **baseline de rendimiento vigente**.
   render_row fast paths y unfiltro especializado).
 - `343f75c perf(render)`: **skip de scans de imágenes/SVG** cuando el documento
   no puede necesitarlos.
-- `b4eb190 feat(js,render)`: **top-level await y live module bindings** (Boa).
+- `b4eb190 feat(js,render)`: **top-level await y live module bindings** (motor nativo).
 - `5296cab feat(net)`: **h1 streaming incremental real** y **prioridad de push**.
 - `a477061 perf(paint)`: **PNG encode byte-safe 17–28 % más rápido**.
 - `76e1678 test(bench)`: filas de fases PNG, decode-scaled y WebP lossy.
@@ -460,7 +460,7 @@ en `docs/adr/2026-11-24-js-jit-decision.md`.
 - El par da **+4.229 ms** de puente Rust sobre el mismo trabajo JS
   (**1,809×**, 0,211 µs por `getAttribute`); motor 3,825 M llamadas/s, bindings
   2,115 M llamadas/s. Es una medida del *bridge* del arnés, **no** una
-  comparación Boa/QuickJS ni una predicción de JIT.
+  comparación entre motores ni una predicción de JIT.
 - El script real del corpus tarda **0,136 ms**, el 2,6 % del tiempo de motor del
   bucle sintético: en este corpus el cuello no está en el intérprete. Con load
   compartido y dispersión del 10 % (motor) / 20 % (bindings), los deltas <10 %

@@ -12,7 +12,7 @@
   logical-and,optional-chaining,strict-equals,typeof}` and `language/export`,
   plus the complete upstream `harness/` directory.
 - **Execution:** `megi-test-harness --test262` runs the cases through the real
-  upstream harness in a Boa-backed `megi_js` realm. Results are published by
+  upstream harness in a native `megi_js` realm. Results are published by
   `tools/test262_report.py`; `tools/test262_gate.py` enforces the baseline and
   the documented allowlist. The full upstream tree is not vendored: set
   `MEGI_TEST262_ROOT` to a checkout to run it.

@@ -46,7 +46,7 @@ Para construir un motor web robusto sin perderse en la complejidad de la web mod
 ### 1.6 Política de MSRV
 
 - La MSRV vive **solo** en `Cargo.toml` (`rust-version`); los crates la heredan con `rust-version.workspace = true`. No se declara una MSRV distinta por crate.
-- Hoy es **1.91**, y no es una elección libre: `boa_engine` 0.22 exige 1.91 (`cargo +1.88 check` falla con *"rustc 1.88.0 is not supported"*). Si se sube Boa, la MSRV sube con él.
+- Hoy es **1.91**; si una dependencia del workspace exige más, la MSRV sube con ella (`cargo +1.88 check` falla con *"rustc 1.88.0 is not supported"*).
 - El job `msrv` de CI instala un toolchain **fijado** (`1.91.0`, no `stable`) y ejecuta `cargo check --workspace --all-targets --locked` **y** el build sin JS (`-p megi-js`, `-p megi-render` con `--no-default-features`).
 - Se usa `--locked` a propósito: la MSRV se valida contra el lockfile versionado, que es exactamente lo que compilan los contribuyentes y los usuarios de `cargo install --locked`.
 - **No** se ejecuta `-Z minimal-versions` en CI: exigiría un árbol de dependencias mínimo irreal y produce rojos que nadie reproduce. La política es la contraria: el lockfile es la fuente de verdad y, si una actualización de dependencia rompe la MSRV, el propio job falla con el nombre del crate culpable; se resuelve fijando la versión anterior o subiendo `rust-version` de forma explícita (con su nota en `CHANGELOG.md`).
@@ -71,7 +71,7 @@ crates/
 ├── image/         # Decodificadores PNG/JPEG/GIF/WebP e inflate propios.
 ├── svg/           # Parser SVG, modelo, path y rasterizador vectorial AA.
 ├── net/           # URL, HTTP/1.1+HTTP/2, TLS, caché, cookies, CORS, loader, WebSocket.
-├── js/            # Boa 0.22 + bindings DOM, providers Arc y event loop; estado en Context (sin TLS).
+├── js/            # Motor ECMAScript nativo + bindings DOM, providers Arc y event loop; estado en el runtime (sin TLS).
 ├── render/        # Pipeline URL → PNG con scripts, event loop, imágenes y fuentes.
 ├── webview/       # API embebible sin ventana (load/frame/eventos/hit-test). Depende de render.
 ├── browser/       # Shell nativo: winit+softbuffer, chrome, pestañas, sesión. Solo depende de webview y sandbox.
@@ -81,7 +81,7 @@ crates/
 
 Reglas: DAG unidireccional verificado por tools/check_arch.py; .rs <= 500 líneas
 (objetivo 400); #![forbid(unsafe_code)] en los 18 crates; sin Rc<RefCell> salvo el
-ContextHost de Boa; TDD y gates antes de cada commit (ver AGENTS.md).
+ContextHost del runtime; TDD y gates antes de cada commit (ver AGENTS.md).
 ```
 
 ---
@@ -174,7 +174,7 @@ cargo fmt
 
 # Comprobaciones individuales útiles
 cargo test --workspace                         # suite completa (con JS por defecto; recuento en docs/status/badge-tests.svg)
-cargo test -p megi-js --no-default-features         # stub del motor sin Boa (CI)
+cargo test -p megi-js --no-default-features         # stub del motor sin JS (CI)
 cargo test -p megi-render --no-default-features     # render sin scripts (CI)
 cargo +1.91 check --workspace --all-targets
 cargo run -p megi-test-harness -- --summary          # gate 4 suites: PASS, exit 0
@@ -196,7 +196,7 @@ python3 tools/png_check.py /tmp/basic.png
 # Red, render y JS (comandos históricos de las antiguas Fases 5–6; tests offline)
 cargo test -p megi-net -p megi-render -p megi-image
 cargo test -p megi-js
-cargo test -p megi-js --no-default-features   # stub mínimo sin Boa
+cargo test -p megi-js --no-default-features   # stub mínimo sin JS
 cargo test -p megi-js                                # 58 tests (eventos avanzados)
 cargo test -p megi-svg                               # crate SVG (73 tests)
 cargo test -p megi-render --test svg_tests            # SVG E2E en render (11 tests)
@@ -231,7 +231,7 @@ cargo install cargo-fuzz --locked
 cd fuzz && cargo +nightly fuzz run html_parse -- -max_total_time=30
 ```
 
-Si `./tools/dev.sh all` reporta `==> All checks passed!`, tu código está listo para ser revisado. La CI remota (`.github/workflows/ci.yml`) ejecuta los mismos pasos y además `docs`, `wpt`, `package`, `security`, `unsafe-audit` y `toolchain-drift`: `quality` (fmt, clippy, tests, doc), `conformance` (gate `--summary`), `wpt` (conformidad WPT), `msrv` (`cargo check` con Rust 1.91 en el build por defecto y en el JS-free), `minimal` (clippy y tests de `js`/`render` con `--no-default-features`), `package`, `security`, `unsafe-audit`, `workflow-lint` (actionlint + shellcheck), `secret-scan` (gitleaks con `.gitleaks.toml`), `docs-links` (`python3 tools/check_docs_links.py`) y `toolchain-drift`; `release`/`check` y el workflow `bench` comparan cada fila contra `docs/status/bench-baseline.json` con `tools/bench_compare.py` (#963). El build sin JS se comprueba **por crate**: `shell` y `test_harness` enlazan Boa aunque se pase `--no-default-features` al workspace, así que ese comando no produce un build sin motor.
+Si `./tools/dev.sh all` reporta `==> All checks passed!`, tu código está listo para ser revisado. La CI remota (`.github/workflows/ci.yml`) ejecuta los mismos pasos y además `docs`, `wpt`, `package`, `security`, `unsafe-audit` y `toolchain-drift`: `quality` (fmt, clippy, tests, doc), `conformance` (gate `--summary`), `wpt` (conformidad WPT), `msrv` (`cargo check` con Rust 1.91 en el build por defecto y en el JS-free), `minimal` (clippy y tests de `js`/`render` con `--no-default-features`), `package`, `security`, `unsafe-audit`, `workflow-lint` (actionlint + shellcheck), `secret-scan` (gitleaks con `.gitleaks.toml`), `docs-links` (`python3 tools/check_docs_links.py`) y `toolchain-drift`; `release`/`check` y el workflow `bench` comparan cada fila contra `docs/status/bench-baseline.json` con `tools/bench_compare.py` (#963). El build sin JS se comprueba **por crate**: `shell` y `test_harness` enlazan el motor JS aunque se pase `--no-default-features` al workspace, así que ese comando no produce un build sin motor.
 - **CI (ronda 12)**: los jobs instalan en el runner los paquetes de sistema Wayland/X11/xcb (`libwayland-dev`, `libxkbcommon*`, `libx11*`, `libxcb*`) que necesitan `winit`/`softbuffer`; los 3 jobs están en verde y `main`/`feature` sincronizadas.
 
 ---

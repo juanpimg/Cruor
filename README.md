@@ -49,7 +49,7 @@ El estado vivo —tests, hitos cerrados y pendientes— está en **[`PROGRESS.md
 
 ## Empieza en 60 segundos
 
-Requisitos: **Rust Edición 2024** (MSRV 1.91+; lo exige `boa_engine` 0.22). Para la ventana gráfica, X11 o Wayland.
+Requisitos: **Rust Edición 2024** (MSRV 1.91+). Para la ventana gráfica, X11 o Wayland.
 
 ```bash
 # Shell Rune (UI por defecto): abre la ventana y usa la barra de direcciones
@@ -87,7 +87,7 @@ graph TD
     render --> raster["crates/raster (Rasterizador & PNG)"]
     render --> paint["crates/paint (Construcción de Display List)"]
     render --> net["crates/net (HTTP/2, TLS & Cache)"]
-    render --> js["crates/js (Boa Runtime & DOM Bindings)"]
+    render --> js["crates/js (JS Runtime & DOM Bindings)"]
     render --> fonts["crates/fonts (Tipografía & WOFF2)"]
     render --> image["crates/image (PNG, JPEG, GIF, WebP)"]
     render --> svg["crates/svg (Parser & Rasterizer)"]
@@ -116,7 +116,7 @@ graph TD
 | [`crates/fonts`](crates/fonts) | Shaping de texto, fuentes del sistema y WOFF2. | `#![forbid(unsafe_code)]` |
 | [`crates/svg`](crates/svg) | Parser XML de SVG y rasterizador vectorial analítico scanline. | `#![forbid(unsafe_code)]` |
 | [`crates/net`](crates/net) | URL WHATWG, HTTP/1.1, HTTP/2 multiplexado y TLS puro. | `#![forbid(unsafe_code)]` |
-| [`crates/js`](crates/js) | Motor ECMAScript con Boa, bindings DOM y Web Workers. | `#![forbid(unsafe_code)]` |
+| [`crates/js`](crates/js) | Motor ECMAScript nativo, bindings DOM y Web Workers. | `#![forbid(unsafe_code)]` |
 | [`crates/render`](crates/render) | Orquestador del pipeline completo de renderizado. | `#![forbid(unsafe_code)]` |
 | [`crates/browser`](crates/browser) | Aplicación de escritorio con pestañas, address bar y hotkeys. | `#![forbid(unsafe_code)]` |
 | [`crates/sandbox`](crates/sandbox) | Aislamiento del renderer (Landlock), hoja del DAG. | `#![forbid(unsafe_code)]` |
@@ -133,7 +133,7 @@ graph TD
 - **HTML5 100 %**: tokenizador (7.050/7.050), árbol DOM (3.904/3.904) y serializador (230/230) verificados contra `html5lib-tests`.
 - **CSS**: CSS Syntax WPT (30/30), Selectors L4 con Bloom pruning, Cascade Layers (`@layer`) y Container Queries (`@container`).
 - **Red**: HTTP/1.0/1.1 y HTTP/2 multiplexado, TLS 1.2/1.3 (`rustls` + `webpki-roots`), caché HTTP (RFC 9111), cookies (RFC 6265), CORS, Range y proxies HTTP/HTTPS/SOCKS5. PAC/WPAD es opt-in (`feature = "pac"`).
-- **JavaScript**: Boa 0.22, bindings de DOM, eventos, temporizadores y Web Workers cooperativos.
+- **JavaScript**: motor ECMAScript nativo, bindings de DOM, eventos, temporizadores y Web Workers cooperativos.
 - **Render**: arena DOM con `NodeId` generacional, rasterizado CPU con AA, codificador PNG propio, pipeline determinista y bajo consumo.
 - **Shell**: ventana nativa X11/Wayland (`winit`), pestañas, zoom, historial y modo screenshot headless.
 

@@ -3,7 +3,7 @@
 
 Checks the production crate DAG, forbidden ownership patterns and file-size limits.
 Dev-dependencies are intentionally excluded (e.g. `megi-net` uses `megi-js` only
-in PAC tests), so "no Boa in the light build" means `cargo tree -e normal`.
+in PAC tests), so "no JS engine in the light build" means `cargo tree -e normal`.
 Anything recorded in docs/architecture-baseline.json is reported as `legacy`
 (informational); anything new is a violation (exit 1).
 """

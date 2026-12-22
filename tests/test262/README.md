@@ -27,7 +27,7 @@ Without `MEGI_TEST262_ROOT` the harness runs the vendored `tree/`; an explicit
 
 ## Harness behaviour
 
-Each case runs in a fresh Boa realm with a per-case budget. The frontmatter drives:
+Each case runs in a fresh realm with a per-case budget. The frontmatter drives:
 
 - `flags: [module]` → ES module evaluation (relative imports resolve against the test
   directory); `raw` → no harness includes and a single run; `noStrict`/`onlyStrict` →

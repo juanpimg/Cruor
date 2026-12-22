@@ -225,7 +225,7 @@ def build_report(root: Path, output: str | None = None) -> dict:
             "scope": manifest["scope"],
         },
         "run_info": {
-            "harness": "megi-test-harness --test262 (Boa realm + upstream harness)",
+            "harness": "megi-test-harness --test262 (native realm + upstream harness)",
             "scope": manifest["scope"],
             "source": manifest["repository"],
             "revision": manifest["revision"],

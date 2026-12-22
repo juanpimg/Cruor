@@ -45,7 +45,7 @@ El índice operativo es `docs/AGENT-INDEX.md`.
 - Cero `Rc<`, `Rc<RefCell<`, `Weak<` en código nuevo. Usa `NodeId` + arena,
   `Arc<T>` solo para payload inmutable `Send + Sync`, o `mpsc` para mutación.
   Excepción documentada: el `ContextHost` (`Rc<RefCell<Host>>`) guardado en el
-  `HostDefined` de Boa es el único dueño del estado JS; no es estado TLS ni global.
+  `HostDefined` del runtime es el único dueño del estado JS; no es estado TLS ni global.
 - Cero lifetimes propios ('a) en tipos públicos que crucen crates. Préstamos
   cortos dentro de un módulo están bien.
 - Cero dependencias que implementen parseo HTML/CSS, layout o pintado

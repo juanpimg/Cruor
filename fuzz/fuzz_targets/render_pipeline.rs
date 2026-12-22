@@ -74,7 +74,7 @@ fuzz_target!(|data: &[u8]| {
         options
     };
 
-    // Scripting integration only for cheap documents: Boa is the expensive part and
+    // Scripting integration only for cheap documents: scripting is the expensive part and
     // `js_eval`/`js_module` already fuzz the engine itself.
     if cheap && flag(2) & 1 == 1 {
         options.scripting = megi_render::ScriptingMode::Enabled;

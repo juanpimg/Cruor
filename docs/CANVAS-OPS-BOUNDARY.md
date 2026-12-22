@@ -24,7 +24,7 @@ miembro nuevo. El plan anterior (commit `48358513`) ya había documentado que
 ## Decisión
 
 Se introduce una capa inferior, `crate::canvas::ops`, que guarda en el
-`HostDefined` de Boa un conjunto **copiable y sin lifetimes** de punteros a
+`HostDefined` del runtime un conjunto **copiable y sin lifetimes** de punteros a
 función (`CanvasOps`): resolución de handles, dimensiones del elemento,
 creación de superficie, `handle_for`, mutación/lectura de superficie y snapshot.
 
