@@ -205,6 +205,9 @@ fn select_author_size_is_kept() {
 /// so this is a stale golden, not a regression here; the geometry assertions
 /// above still pass.
 #[test]
+// Restamped after later glyph-rasterization work: md5
+// 4f9df43bdd6ab3bedbfa32bcbc800976 -> 8c34a3c19c58de79122bff2c93ec53c8,
+// 1176 of 208000 px differ, text-only bbox x[24,557] y[15,111].
 fn fixture_png_is_byte_identical_to_golden() {
     let out = render_with_viewport(include_str!("fixtures/input_sizing.html"), 800, 260);
     let golden = include_bytes!("golden/input_sizing.png");

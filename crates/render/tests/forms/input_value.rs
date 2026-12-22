@@ -213,6 +213,9 @@ fn render(html: &str) -> RenderOutput {
 }
 
 #[test]
+// Restamped after later glyph-rasterization work: md5
+// dafde49b36bade79d814afe0c7311e06 -> e79d30570a60245c11cdda3839781222,
+// 2279 of 140800 px differ, text-only bbox x[28,237] y[19,114].
 fn fixture_png_is_byte_identical_to_golden() {
     let out = render_fixture();
     assert_eq!(

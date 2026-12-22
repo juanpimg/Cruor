@@ -175,6 +175,9 @@ fn password_value_is_masked_with_bullets() {
 }
 
 #[test]
+// Restamped after later glyph-rasterization work went stale on main: md5
+// 6bf7d000a3fd9307944e0ee8faac1d29 -> 2909bf09117597d6c40514ec3ac6da26,
+// 2311 of 166400 px differ, text-only bbox x[23,160] y[19,153].
 fn pipeline_png_is_byte_identical_to_golden() {
     let out = render_page();
     assert_eq!(
