@@ -240,6 +240,26 @@ pub(super) fn call_dom(
             }
             wrapped
         }
+        // Deprecated feature probe kept by Modernizr-style bundles.
+        1229 => Value::Bool(true),
+        1226 => {
+            // HTML 6.3 implementation.createHTMLDocument(title): script only
+            // needs a document-like object with title/body, so a detached
+            // body element stands in (no browsing context is created).
+            let title = args.first().map_or_else(String::new, |v| v.format(heap));
+            let body_node = lock().create_element(Namespace::Html, "body", Vec::new());
+            let body = {
+                let doc = lock();
+                wrap_node_in(&doc, body_node, node_proto, heap)
+            };
+            let obj = heap.alloc_object(None);
+            let title_key = heap.intern("title");
+            let title_val = heap.intern(&title);
+            heap.set_prop(obj, title_key, Value::Str(title_val));
+            let body_key = heap.intern("body");
+            heap.set_prop(obj, body_key, body);
+            Value::Obj(obj)
+        }
         _ => call_node(id, this_val, args, node_proto, doc_mutex, host_state, heap),
     }
 }
@@ -395,6 +415,20 @@ fn call_node(
                 },
             );
             Value::Str(heap.intern(&name))
+        }
+        1227 => {
+            let doc = lock();
+            doc.children_ids(nid)
+                .find(|&cid| doc.try_node(cid).and_then(|n| n.as_element()).is_some())
+                .map_or(Value::Null, |cid| wrap_node_in(&doc, cid, node_proto, heap))
+        }
+        1228 => {
+            // WHATWG DOM 4.4: bitmask of document position relative to other.
+            let Some(other) = args.first().and_then(|v| node_from(*v, heap)) else {
+                return Value::Int(1); // disconnected
+            };
+            let doc = lock();
+            Value::Int(i32::from(doc.compare_document_position(nid, other)))
         }
         322 => {
             let doc = lock();

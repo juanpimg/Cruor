@@ -210,6 +210,8 @@ impl Vm {
                     Value::NativeFunc(26)
                 } else if self.heap.str_eq_ascii(key, "split") {
                     Value::NativeFunc(27)
+                } else if self.heap.str_eq_ascii(key, "concat") {
+                    Value::NativeFunc(1230)
                 } else if self.heap.str_eq_ascii(key, "charCodeAt") {
                     Value::NativeFunc(40)
                 } else if self.heap.str_eq_ascii(key, "substring") {

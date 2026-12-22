@@ -1212,7 +1212,8 @@ impl Vm {
                     let owned = args.to_vec();
                     return uri_builtin(id, &owned, self);
                 }
-                if (112..=116).contains(&id) || id == 607 || id == 1083 || id == 1213 {
+                if (112..=116).contains(&id) || id == 607 || id == 1083 || id == 1213 || id == 1230
+                {
                     let owned = args.to_vec();
                     return string_builtin(id, this_val, &owned, self);
                 }

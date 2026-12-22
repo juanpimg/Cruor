@@ -49,6 +49,16 @@ pub(super) fn install_web_apis(
     // it, `ownerDocument.defaultView.getComputedStyle(...)` throws in scripts.
     let default_view = heap.intern("defaultView");
     heap.set_prop(doc_obj, default_view, Value::Obj(global_obj));
+    // HTML 6.3: Document.implementation. jQuery's support detection calls
+    // implementation.createHTMLDocument("").body unguarded at load.
+    let implementation = heap.alloc_object(None);
+    let create_key = heap.intern("createHTMLDocument");
+    heap.set_prop(implementation, create_key, Value::NativeFunc(1226));
+    // Deprecated but still probed by libraries; modern browsers answer true.
+    let has_feature_key = heap.intern("hasFeature");
+    heap.set_prop(implementation, has_feature_key, Value::NativeFunc(1229));
+    let impl_key = heap.intern("implementation");
+    heap.set_prop(doc_obj, impl_key, Value::Obj(implementation));
     // HTML 7.3.2 DocumentStream: close() is a no-op here (parsing is
     // host-driven), and it owns the name on Document so the dialog
     // close() installed on Node.prototype does not shadow it.

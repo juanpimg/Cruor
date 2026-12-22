@@ -43,6 +43,27 @@ pub(super) fn regexp_builtin(id: u16, this_val: Value, args: &[Value], heap: &mu
             let key = heap.intern("__flags");
             let flags_id = heap.intern(&flags);
             heap.set_prop(obj, key, Value::Str(flags_id));
+            // ECMA-262 22.2.6: instance accessors read from the pattern/flags.
+            let source_text = if pattern_units.is_empty() {
+                "(?:)".to_owned()
+            } else {
+                String::from_utf16_lossy(&pattern_units)
+            };
+            let source_key = heap.intern("source");
+            let source_id = heap.intern(&source_text);
+            heap.set_prop(obj, source_key, Value::Str(source_id));
+            let flags_key = heap.intern("flags");
+            heap.set_prop(obj, flags_key, Value::Str(flags_id));
+            for (name, letter) in [
+                ("global", 'g'),
+                ("ignoreCase", 'i'),
+                ("multiline", 'm'),
+                ("sticky", 'y'),
+                ("unicode", 'u'),
+            ] {
+                let prop = heap.intern(name);
+                heap.set_prop(obj, prop, Value::Bool(flags.contains(letter)));
+            }
             let key = heap.intern("lastIndex");
             heap.set_prop(obj, key, Value::Int(0));
             let key = heap.intern("test");
