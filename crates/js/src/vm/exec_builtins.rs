@@ -1678,6 +1678,12 @@ impl Vm {
                 if (1233..=1234).contains(&id) {
                     return super::dom_iterables::indexed_iterator(id, this_val, self);
                 }
+                if (1254..=1255).contains(&id)
+                    && let Some((state, _document)) = self.dom_state.clone()
+                {
+                    let owned = args.to_vec();
+                    return super::dom_fonts_api::font_hook(id, &owned, &state, self);
+                }
                 if (1141..=1146).contains(&id) {
                     let owned = args.to_vec();
                     return super::dom_xr::handle_xr_api(id, this_val, &owned, self);

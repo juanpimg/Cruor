@@ -7,9 +7,24 @@ use std::sync::{Arc, Mutex, PoisonError};
 use super::dom_font_parse::font_shorthand_families;
 #[cfg(feature = "native-vm")]
 use super::dom_font_parse::normalize_family;
+use super::Vm;
 use super::dom_host_state::NativeHostState;
 use super::heap::Heap;
 use super::value::Value;
+
+/// VM-local dispatch for the font hooks: a nested native call made while the
+/// host is taken (inside an Array.from callback) still answers.
+pub(super) fn font_hook(
+    id: u16,
+    args: &[Value],
+    state: &Arc<Mutex<NativeHostState>>,
+    vm: &mut Vm,
+) -> Value {
+    match id {
+        1254 => declared_fonts(state, &mut vm.heap),
+        _ => font_available(args, state, &mut vm.heap),
+    }
+}
 
 pub(super) fn declared_fonts(state: &Arc<Mutex<NativeHostState>>, heap: &mut Heap) -> Value {
     // FontFaceSet declared faces: the provider's descriptors in
