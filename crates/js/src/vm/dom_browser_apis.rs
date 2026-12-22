@@ -406,10 +406,10 @@ mod tests {
 
     use crate::providers::{FontFaceDescriptor, FontProvider};
 
+    use super::super::dom_fonts_api::check_font;
     use super::super::dom_host_state::NativeHostState;
     use super::super::heap::Heap;
     use super::super::value::Value;
-    use super::dom_fonts_api::check_font;
 
     #[test]
     fn check_font_matches_quoted_and_multiword_families() {
