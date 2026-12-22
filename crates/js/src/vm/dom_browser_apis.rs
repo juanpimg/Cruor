@@ -31,6 +31,8 @@ pub(super) fn install_browser_apis(heap: &mut Heap, global_obj: ObjId, doc_obj: 
         ("MediaStream", 1157),
         ("__megiDynamicImport", 645),
         ("__megi_fetch_native", 664),
+        ("__megiDeclaredFonts", 1254),
+        ("__megiFontAvailable", 1255),
     ] {
         let k = heap.intern(name);
         heap.set_prop(global_obj, k, Value::NativeFunc(id));
@@ -171,6 +173,58 @@ pub(super) fn handle_browser_api(
         438 => query_permission(args, state, heap),
         439 => register_service_worker(args, state, heap),
         440 => check_font(args, state, heap),
+        1254 => {
+            // FontFaceSet declared faces: the provider's descriptors in
+            // document order, as plain JS objects (CSS Font Loading 4).
+            let declared = state
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .font
+                .clone()
+                .map_or_else(Vec::new, |provider| (provider.declared)());
+            let entries: Vec<Value> = declared
+                .iter()
+                .map(|descriptor| {
+                    let obj = heap.alloc_object(None);
+                    for (name, text) in [
+                        ("family", descriptor.family.clone()),
+                        ("source", descriptor.source.clone()),
+                        ("weight", descriptor.weight.clone()),
+                        ("style", descriptor.style.clone()),
+                    ] {
+                        let key = heap.intern(name);
+                        let value = heap.intern(&text);
+                        heap.set_prop(obj, key, Value::Str(value));
+                    }
+                    let ranges: Vec<Value> = descriptor
+                        .unicode_ranges
+                        .iter()
+                        .map(|(start, end)| {
+                            let pair = heap.alloc_array(vec![
+                                Value::Int(*start as i32),
+                                Value::Int(*end as i32),
+                            ]);
+                            Value::Obj(pair)
+                        })
+                        .collect();
+                    let range_key = heap.intern("unicode_ranges");
+                    let range_array = heap.alloc_array(ranges);
+                    heap.set_prop(obj, range_key, Value::Obj(range_array));
+                    Value::Obj(obj)
+                })
+                .collect();
+            Value::Obj(heap.alloc_array(entries))
+        }
+        1255 => {
+            // Whether the engine can actually provide a family.
+            let family = args.first().map_or_else(String::new, |v| v.format(heap));
+            let provider = state
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .font
+                .clone();
+            Value::Bool(provider.is_some_and(|provider| (provider.available)(&family)))
+        }
         441 => font_count(state),
         // CSS Font Loading §3.4: this engine loads fonts synchronously on the
         // pipeline stage, so an empty (or fully resolved) set is never pending

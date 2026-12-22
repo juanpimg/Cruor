@@ -1117,16 +1117,25 @@ if (typeof document !== 'undefined' && document.fonts && typeof EventTarget === 
       }
       this.family = String(family);
       this.source = String(source);
+      this.style = descriptors && descriptors.style ? String(descriptors.style) : 'normal';
+      this.weight = descriptors && descriptors.weight ? String(descriptors.weight) : 'normal';
       this.status = 'unloaded';
       this.__descriptors = descriptors || {};
       this.loaded = Promise.resolve(this);
     };
     FontFace.prototype.load = function () {
       var face = this;
-      var local = /^local\((['"]?)(.*)\1\)$/.exec(this.source);
-      var available = local !== null &&
+      var localFamily = null;
+      if (this.source.slice(0, 6) === 'local(' && this.source.charAt(this.source.length - 1) === ')') {
+        localFamily = this.source.slice(6, -1).trim();
+        if (localFamily.length > 1 &&
+            (localFamily.charAt(0) === '"' || localFamily.charAt(0) === "'")) {
+          localFamily = localFamily.slice(1, -1);
+        }
+      }
+      var available = localFamily !== null &&
         typeof __megiFontAvailable === 'function' &&
-        __megiFontAvailable(local[2]);
+        __megiFontAvailable(localFamily);
       if (available) {
         this.status = 'loaded';
         this.loaded = Promise.resolve(this);
@@ -1227,7 +1236,9 @@ if (typeof document !== 'undefined' && document.fonts && typeof EventTarget === 
     if (typeof nativeLoad === 'function') { nativeLoad.call(fonts, font); }
     dispatch('loadingdone', []);
     if (failed.length) { dispatch('loadingerror', failed); }
-    return Promise.resolve([]);
+    return Promise.resolve(matching.filter(function (face) {
+      return face.status === 'loaded';
+    }));
   };
 
   var nativeCheck = fonts.check;

@@ -320,7 +320,7 @@ impl VmHost for WebDomHost {
                     Value::Undefined
                 }
             }
-            id @ 433..=444 => super::dom_browser_apis::dispatch_browser_api(
+            id @ (433..=444 | 1254..=1255) => super::dom_browser_apis::dispatch_browser_api(
                 id,
                 this_val,
                 args,
