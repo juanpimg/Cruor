@@ -218,6 +218,69 @@ class BlankDomGateTests(unittest.TestCase):
         self.assertEqual(result["body_text"], "")
 
 
+class TriageTests(unittest.TestCase):
+    """A triage groups non-PASS results by the first actionable cause."""
+
+    def _item(self, name: str, result: str, **extra) -> dict:
+        base = {
+            "id": name,
+            "name": name,
+            "result": result,
+            "error": "",
+            "display_items": 10,
+            "warnings": [],
+            "console_errors": 0,
+            "images_failed": 0,
+            "scripts_failed": 0,
+            "status": 200,
+        }
+        base.update(extra)
+        return base
+
+    def test_console_errors_outrank_warnings(self) -> None:
+        item = self._item("a", "DEGRADADO", console_errors=2, warnings=["w"])
+        self.assertEqual(real_site_check.triage_cause(item), "CONSOLE_ERROR")
+
+    def test_blank_page_has_its_own_bucket(self) -> None:
+        item = self._item("a", "PÁGINA EN BLANCO")
+        self.assertEqual(real_site_check.triage_cause(item), "BLANK")
+
+    def test_timeout_is_detected_from_the_error_text(self) -> None:
+        item = self._item("a", "ERROR", error="timeout al renderizar")
+        self.assertEqual(real_site_check.triage_cause(item), "TIMEOUT")
+
+    def test_http_status_ranks_before_generic_warning(self) -> None:
+        item = self._item("a", "DEGRADADO", status=404)
+        self.assertEqual(real_site_check.triage_cause(item), "HTTP_STATUS")
+
+    def test_summary_sorts_failures_by_count_and_keeps_pass_last(self) -> None:
+        results = [
+            self._item("p1", "PASS"),
+            self._item("p2", "PASS"),
+            self._item("c1", "DEGRADADO", console_errors=1),
+            self._item("c2", "DEGRADADO", console_errors=1),
+            self._item("c3", "DEGRADADO", console_errors=1),
+            self._item("b1", "PÁGINA EN BLANCO"),
+        ]
+        summary = real_site_check.triage_summary(results)
+        self.assertEqual(summary[0]["cause"], "CONSOLE_ERROR")
+        self.assertEqual(summary[0]["count"], 3)
+        self.assertEqual(summary[0]["sites"], ["c1", "c2", "c3"])
+        self.assertEqual(summary[-1]["cause"], "PASS")
+        self.assertEqual(summary[-1]["count"], 2)
+
+    def test_markdown_lists_causes_and_site_names(self) -> None:
+        results = [
+            self._item("p1", "PASS"),
+            self._item("blank-one", "PÁGINA EN BLANCO"),
+        ]
+        text = real_site_check.render_triage(results, "2026-12-22", "snapshot")
+        self.assertIn("# Real-site triage", text)
+        self.assertIn("BLANK", text)
+        self.assertIn("blank-one", text)
+        self.assertIn("2 sites", text)
+
+
 class PathTests(unittest.TestCase):
     def test_png_path_is_relative_to_report(self) -> None:
         from pathlib import Path
