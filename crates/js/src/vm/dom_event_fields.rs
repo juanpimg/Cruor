@@ -84,9 +84,9 @@ pub(super) fn add_listener(
         .first()
         .map_or_else(String::new, |v| v.format(&vm.heap));
     let (capture, passive, once, signal) = listener_options(args.get(2), &vm.heap);
-    // WebIDL EventListener conversion: null/undefined are no-ops; a
-    // callable or any object converts (objects without a callable
-    // `handleEvent` are inert); primitive values are a TypeError.
+    // WebIDL EventListener conversion: null/undefined are no-ops; objects
+    // convert (a missing `handleEvent` is inert at dispatch); primitives
+    // that are not callable are a TypeError.
     let (func, this_obj) = match resolve_listener_callback(vm, args.get(1).copied()) {
         ListenerCallback::None => return Value::Undefined,
         ListenerCallback::Throw => {
@@ -220,6 +220,8 @@ fn resolve_listener_callback(vm: &mut Vm, callback: Option<Value>) -> ListenerCa
                 },
                 _ => None,
             };
+            // WebIDL callback interface (EventListener): any object converts;
+            // a missing handleEvent only makes invocation a no-op.
             callable.map_or(ListenerCallback::None, |func| {
                 ListenerCallback::Call(func, Some(obj))
             })
