@@ -4,10 +4,10 @@
 
 use std::sync::{Arc, Mutex, PoisonError};
 
+use super::Vm;
 use super::dom_font_parse::font_shorthand_families;
 #[cfg(feature = "native-vm")]
 use super::dom_font_parse::normalize_family;
-use super::Vm;
 use super::dom_host_state::NativeHostState;
 use super::heap::Heap;
 use super::value::Value;
