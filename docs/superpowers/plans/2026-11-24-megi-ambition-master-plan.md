@@ -6,7 +6,7 @@
 
 **Architecture:** Trece hitos (M0–M12) organizados por dependencias lógicas, sin fechas. Cada hito se cierra con una barra de aceptación medible. Los planes de subsistema se completaron y retiraron al cerrar los hitos; este documento conserva el encadenamiento y las barras de cierre. El motor de WPs (`tools/wp_generate.py`) regenera la cola a partir de siete fuentes automáticas.
 
-**Tech Stack:** Rust 1.91 / 17+ crates / Boa 0.22; Python 3.11 stdlib; GitHub Actions; cosign; Landlock/rustix; wasmi; quinn/h3; symphonia; software WebGL; DevTools protocol.
+**Tech Stack:** Rust 1.91 / 17+ crates / el motor anterior 0.22; Python 3.11 stdlib; GitHub Actions; cosign; Landlock/rustix; wasmi; quinn/h3; symphonia; software WebGL; DevTools protocol.
 
 **Spec:** `docs/superpowers/specs/2026-11-24-megi-ambition-design.md` (v2)
 

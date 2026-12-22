@@ -4,9 +4,9 @@
 
 **Goal:** Reproducir vídeos de YouTube de forma completa en Megi: primer frame, audio, seek, pausa, cambio de calidad, fullscreen y degradación honesta, con una suite E2E offline y un gate manual sobre URLs reales.
 
-**Architecture:** El shim MSE de Boa acumula segmentos fMP4/WebM y llama a un `MediaDecodeProvider` del host, que hoy usa el backend aislado `ffmpeg`/`ffprobe` de `megi-image` y mañana podrá ser un decoder Rust puro. El proveedor devuelve frames RGBA + PCM a un `MseMediaStore` por elemento; el pipeline de render compone el frame de `currentTime` y el shell reproduce el PCM por `AudioSink`, sincronizado con `AvMasterClock`. Un parser MPD/ABR pide los segmentos por HTTP Range. Las tablas `canPlayType`/`isTypeSupported` solo anuncian códecs que el host puede decodificar.
+**Architecture:** El shim MSE del motor anterior acumula segmentos fMP4/WebM y llama a un `MediaDecodeProvider` del host, que hoy usa el backend aislado `ffmpeg`/`ffprobe` de `megi-image` y mañana podrá ser un decoder Rust puro. El proveedor devuelve frames RGBA + PCM a un `MseMediaStore` por elemento; el pipeline de render compone el frame de `currentTime` y el shell reproduce el PCM por `AudioSink`, sincronizado con `AvMasterClock`. Un parser MPD/ABR pide los segmentos por HTTP Range. Las tablas `canPlayType`/`isTypeSupported` solo anuncian códecs que el host puede decodificar.
 
-**Tech Stack:** Rust 1.91, Boa 0.22, `std::process` (`ffmpeg`/`ffprobe`, opcional), MSE/fMP4/`StreamingMediaBuffer`, `VideoLayerCompositor`, `AudioSink`, `AvMasterClock`, HTTP Range existente.
+**Tech Stack:** Rust 1.91, el motor anterior 0.22, `std::process` (`ffmpeg`/`ffprobe`, opcional), MSE/fMP4/`StreamingMediaBuffer`, `VideoLayerCompositor`, `AudioSink`, `AvMasterClock`, HTTP Range existente.
 
 **Spec:** `docs/superpowers/specs/2026-11-24-megi-ambition-design.md` (M6, M10), `docs/audit/COMPLETE-AUDIT-2026-12.md`, `docs/WEBRTC-STRATEGY.md` (precedente de proceso aislado).
 

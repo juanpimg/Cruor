@@ -1,10 +1,10 @@
-# Boa Final Cut Implementation Plan
+# JS Final Cut Implementation Plan
 
 > **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
 
-**Goal:** Remove `boa_engine` from Megi completely, with the safe-Rust VM (`native-vm`) as the only JavaScript engine, without lowering the ADR-002 production bar (Test262 allowlist = 0, conformance harness PASS, all workspace tests and §6 gates green).
+**Goal:** Remove motor anterior from Megi completely, with the safe-Rust VM (`native-vm`) as the only JavaScript engine, without lowering the ADR-002 production bar (Test262 allowlist = 0, conformance harness PASS, all workspace tests and §6 gates green).
 
-**Architecture:** The cut is already made on branch `roadmap/no-boa` (`d57d4bea`): `crates/js` defaults to `native-vm`, `boa_engine` is gone from `Cargo.toml`/`Cargo.lock`, and `render`/`webview`/`test_harness`/`bench` are rewired. That branch compiles (`cargo check --workspace --all-targets` = 0) and `cargo test -p megi-js` = 0 (122 tests), but it is **not publishable**: 162 Test262 failures and 12 failing workspace test binaries remain. The work below closes those gaps in the native VM and its host bridges, then deletes the dead Boa source tree and publishes.
+**Architecture:** The cut is already made on branch `rama-de-migración` (`d57d4bea`): `crates/js` defaults to `native-vm`, motor anterior is gone from `Cargo.toml`/`Cargo.lock`, and `render`/`webview`/`test_harness`/`bench` are rewired. That branch compiles (`cargo check --workspace --all-targets` = 0) and `cargo test -p megi-js` = 0 (122 tests), but it is **not publishable**: 162 Test262 failures and 12 failing workspace test binaries remain. The work below closes those gaps in the native VM and its host bridges, then deletes the dead el motor anterior source tree and publishes.
 
 **Tech Stack:** Rust 1.99, `crates/js/src/vm` (bytecode VM, heap, DOM host), `crates/js/src/native_vm_runtime` (drop-in `JsRuntime`), `megi-test-harness` Test262 reporter, `tools/test262_gate.py`, Cargo feature graph.
 
@@ -12,7 +12,7 @@
 
 ## Global Constraints
 
-- Start from `roadmap/no-boa` at `d57d4bea`; keep `main` (`80907ee7`) untouched until Task 8.
+- Start from `rama-de-migración` at `d57d4bea`; keep `main` (`80907ee7`) untouched until Task 8.
 - `#![forbid(unsafe_code)]` in every library crate; zero `unsafe` in our code.
 - No `Rc<`, `Rc<RefCell<`, `Weak<` in new code; `VmHost: Send` stays.
 - No dependency that parses HTML/CSS, does layout or painting (`AGENTS.md` §3.1); `js` must not depend on `net`.
@@ -40,15 +40,15 @@ These are the input classes most likely to break a person using this software; e
 
 **Files:**
 - Modify: none (verification only)
-- Test: `docs/superpowers/plans/2026-12-09-boa-final-cut.md` (this file is the checklist)
+- Test: `docs/superpowers/plans/2026-12-09-js-final-cut.md` (this file is the checklist)
 
 **Interfaces:**
-- Consumes: `roadmap/no-boa` @ `d57d4bea`; `main` @ `80907ee7`.
+- Consumes: `rama-de-migración` @ `d57d4bea`; `main` @ `80907ee7`.
 - Produces: a recorded matrix of "pre-existing" failures that must not be confused with cut regressions.
 
 - [ ] **Step 1: Confirm the starting point**
 
-Run: `git -C /home/jp/.cache/megi-worktrees/no-boa status --short && git -C /home/jp/.cache/megi-worktrees/no-boa log --oneline -2`
+Run: `git -C worktree-de-migración status --short && git -C worktree-de-migración log --oneline -2`
 Expected: clean tree, `d57d4bea` on top of `80907ee7`.
 
 - [ ] **Step 2: Record the current failure matrix**
@@ -59,7 +59,7 @@ Expected: 12 failing test binaries; 162 Test262 failures. Save both logs outside
 
 - [ ] **Step 3: Separate pre-existing failures**
 
-Run on `main` (Boa): `cargo test -q -p megi-image --test decode`, `cargo test -q -p megi-render --lib`
+Run on `main` (el motor anterior): `cargo test -q -p megi-image --test decode`, `cargo test -q -p megi-render --lib`
 Record: `megi-image --test decode` has 1 pre-existing failure and `megi-render --lib` has 2 pre-existing failures on `main`. These three are out of scope; every other failure in Step 2 is a cut regression to close.
 
 - [ ] **Step 4: Commit (only if files changed)**
@@ -230,12 +230,12 @@ Run the four Step-header commands → all exit `0`, except the three pre-existin
 
 - [ ] **Step 1: Write/refresh the documentation first**
 
-Update `docs/JAVASCRIPT-STRATEGY.md` ADR-002 status to "F4 complete: Boa removed, native-vm default", including the final Test262/harness numbers and the A/B result. Delete the Boa row from `docs/ARCHITECTURE.md` §3.1 and `deny.toml`. Regenerate `docs/architecture-baseline.json` line numbers only for shifted legacy patterns; never for new ones. Run `python3 tools/audit_coverage.py --generate` and mark rows covered only after reading them.
+Update `docs/JAVASCRIPT-STRATEGY.md` ADR-002 status to "F4 complete: el motor anterior removed, native-vm default", including the final Test262/harness numbers and the A/B result. Delete the el motor anterior row from `docs/ARCHITECTURE.md` §3.1 and `deny.toml`. Regenerate `docs/architecture-baseline.json` line numbers only for shifted legacy patterns; never for new ones. Run `python3 tools/audit_coverage.py --generate` and mark rows covered only after reading them.
 
 - [ ] **Step 2: Confirm the gates fail before the fix**
 
 Run the five Step-header commands.
-Expected: `clippy` reports the last warnings from the cut (Task 6 code); `check_arch` reports only the 7 pre-existing oversized-file violations; docs links fail until the Boa references are removed.
+Expected: `clippy` reports the last warnings from the cut (Task 6 code); `check_arch` reports only the 7 pre-existing oversized-file violations; docs links fail until the el motor anterior references are removed.
 
 - [ ] **Step 3: Fix warnings and ledger**
 
@@ -249,25 +249,25 @@ Run the five Step-header commands → `fmt=0`, `clippy=0`, `check_arch` exit `1`
 
 `git commit -s -m "docs(js): record ADR-002 F4 completion and clean the cut gates"`
 
-## Task 8: Delete the dead Boa tree and publish
+## Task 8: Delete the dead el motor anterior tree and publish
 
 **Files:**
-- Delete: all remaining `#[cfg(feature = "js")]`-gated Boa modules under `crates/js/src` (the 61 files carrying `boa_engine` references before the cut), plus the no-op `js`/`engine-native` compatibility features from `crates/js/Cargo.toml` and `crates/render/Cargo.toml`.
+- Delete: all remaining `#[cfg(feature = "js")]`-gated el motor anterior modules under `crates/js/src` (the 61 files carrying motor anterior references before the cut), plus the no-op `js`/`engine-native` compatibility features from `crates/js/Cargo.toml` and `crates/render/Cargo.toml`.
 - Modify: `Cargo.toml`, `crates/js/Cargo.toml`, `crates/render/Cargo.toml`, `crates/webview/Cargo.toml`, `crates/test_harness/Cargo.toml`, `crates/bench/Cargo.toml`, `crates/browser/Cargo.toml`.
 - Test: `AGENTS.md` §6 full gate.
 
 **Interfaces:**
 - Consumes: Task 7 green state.
-- Produces: a workspace where `grep -r boa_engine --include=*.rs --include=Cargo.toml .` returns nothing, and `cargo tree -e normal --workspace` contains no Boa crate.
+- Produces: a workspace where `grep -r motor anterior --include=*.rs --include=Cargo.toml .` returns nothing, and `cargo tree -e normal --workspace` contains no el motor anterior crate.
 
 - [ ] **Step 1: Write the deletion test (negative check)**
 
-Run: `grep -r boa_engine --include='*.rs' --include='Cargo.toml' crates/ Cargo.toml | wc -l`
+Run: `grep -r motor anterior --include='*.rs' --include='Cargo.toml' crates/ Cargo.toml | wc -l`
 Expected before deletion: `0` from manifests but `>0` from dead source; after deletion: `0` everywhere.
 
 - [ ] **Step 2: Delete the dead modules and no-op features**
 
-Remove each file only after confirming it is behind a disabled cfg and has no non-Boa callers (`grep -rn <module_path> crates/js/src`). Rename the remaining `js` feature in `render` to `native-vm` across manifests and cfgs in one atomic change.
+Remove each file only after confirming it is behind a disabled cfg and has no non-legacy callers (`grep -rn <module_path> crates/js/src`). Rename the remaining `js` feature in `render` to `native-vm` across manifests and cfgs in one atomic change.
 
 - [ ] **Step 3: Run the full §6 gate**
 
@@ -280,7 +280,7 @@ Run the recorded A/B from `docs/PERF-INVESTIGATION-2026-12-09.md` against the pr
 
 - [ ] **Step 5: Commit, rebase, push**
 
-`git commit -s -m "feat(js): remove Boa engine and finish ADR-002 F4"`; then `git fetch origin && git rebase origin/main && git push origin HEAD:main`; finally `git -C /home/jp/Escritorio/Proyectos/Megi fetch origin && git -C /home/jp/Escritorio/Proyectos/Megi pull --ff-only origin main`.
+`git commit -s -m "feat(js): remove el motor anterior engine and finish ADR-002 F4"`; then `git fetch origin && git rebase origin/main && git push origin HEAD:main`; finally `git -C /home/jp/Escritorio/Proyectos/Megi fetch origin && git -C /home/jp/Escritorio/Proyectos/Megi pull --ff-only origin main`.
 Expected: local `main`, worktree and `origin/main` at the same hash; push output shows `main -> main`.
 
 ---
@@ -289,21 +289,21 @@ Expected: local `main`, worktree and `origin/main` at the same hash; push output
 
 The migration is finished only when **all** of these are true and pasted as evidence:
 
-1. `grep -r boa_engine` → 0 hits in `Cargo.toml` and `crates/**/*.rs`; `Cargo.lock` has 0 `boa_engine` entries.
+1. `grep -r motor anterior` → 0 hits in `Cargo.toml` and `crates/**/*.rs`; `Cargo.lock` has 0 motor anterior entries.
 2. `cargo check --workspace --all-targets` → exit 0; `cargo test --workspace` → exit 0 (excluding the three failures recorded as pre-existing in Task 1 Step 3, which must be fixed in separate issues if they still fail).
 3. `cargo run --release -p megi-test-harness -- --summary` → PASS with `tests/test262/allowlist.toml` empty and `tools/test262_gate.py` exit 0.
-4. ADR-002 in `docs/JAVASCRIPT-STRATEGY.md` records F4 complete with the measured numbers; `docs/ARCHITECTURE.md`, `deny.toml` and the coverage ledger contain no Boa references.
+4. ADR-002 in `docs/JAVASCRIPT-STRATEGY.md` records F4 complete with the measured numbers; `docs/ARCHITECTURE.md`, `deny.toml` and the coverage ledger contain no el motor anterior references.
 5. `origin/main`, local `main` and the worktree are at the pushed commit hash.
 
-Until all five hold, the correct status to report is "Boa removed from the dependency graph, parity work in progress on `roadmap/no-boa`" — never "migration complete".
+Until all five hold, the correct status to report is "el motor anterior removed from the dependency graph, parity work in progress on `rama-de-migración`" — never "migration complete".
 
 ---
 
-## Progreso registrado (rama `roadmap/no-boa`, hasta 2026-12-10)
+## Progreso registrado (rama `rama-de-migración`, hasta 2026-12-10)
 
-Estado: el corte sin Boa está implementado y publicado en `origin/roadmap/no-boa`,
+Estado: el corte sin el motor anterior está implementado y publicado en `origin/rama-de-migración`,
 pero **no mergeado** a `main`. `origin/main` sigue en `5b8e5dc6` con
-`boa_engine`. Gate §6 sobre la rama: `workspace=101`, `harness=1`, `arch=1`
+motor anterior. Gate §6 sobre la rama: `workspace=101`, `harness=1`, `arch=1`
 (`fmt=0`, `clippy=0`). Test262: **98 fallos**, allowlist ≠ 0.
 
 Commits verificados sobre la rama (cada uno con `cargo test -p megi-js` y clippy

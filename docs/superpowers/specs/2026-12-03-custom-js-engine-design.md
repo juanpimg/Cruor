@@ -1,4 +1,4 @@
-# Spec: Abandono de Boa y motor JavaScript propio (`megi-js`)
+# Spec: Abandono del motor anterior y motor JavaScript propio (`megi-js`)
 
 **Fecha:** 2026-12-03  
 **Estado:** Aprobado — listo para ejecución inmediata  
@@ -8,9 +8,9 @@
 
 ## 1. Decisión
 
-Megi **abandona `boa_engine`** como runtime JavaScript y migra a una **implementación propia 100 % Rust desde cero** dentro de `crates/js`.
+Megi **abandona motor anterior** como runtime JavaScript y migra a una **implementación propia 100 % Rust desde cero** dentro de `crates/js`.
 
-Ninguna nueva funcionalidad de rendimiento o arquitectura debe acoplarse a internos de Boa; todo el trabajo en `crates/js` se orienta a aislar Boa primero y sustituirlo progresivamente hasta eliminarlo de `Cargo.toml`.
+Ninguna nueva funcionalidad de rendimiento o arquitectura debe acoplarse a internos del motor anterior; todo el trabajo en `crates/js` se orienta a aislar el motor anterior primero y sustituirlo progresivamente hasta eliminarlo de `Cargo.toml`.
 
 ---
 
@@ -25,9 +25,9 @@ En el benchmark en vivo de YouTube Watch (`https://www.youtube.com/watch?v=jNQXA
 | `event_loop` | `5.85 s` | `1,957` spins |
 | `styles` | `808.8 ms` | `styles_pre_script: 232.0 ms` |
 | `layout + paint + raster` | **`5.08 ms`** | Motor propio ya es ~6,000x más rápido que el scripting |
-| `peak_rss` | `1,352 MiB` | Fuerte presión de heap/AST/objetos en Boa |
+| `peak_rss` | `1,352 MiB` | Fuerte presión de heap/AST/objetos en el motor anterior |
 
-Boa carece de *lazy parsing* real para bundles gigantes y su modelo de ejecución/GC en heap impide controlar la memoria y la latencia fría en SPAs modernas.
+el motor anterior carece de *lazy parsing* real para bundles gigantes y su modelo de ejecución/GC en heap impide controlar la memoria y la latencia fría en SPAs modernas.
 
 ---
 
@@ -48,7 +48,7 @@ Boa carece de *lazy parsing* real para bundles gigantes y su modelo de ejecució
 2. **VM de bytecode por registros**:
    - Instrucciones compactas sobre registros virtuales + **Inline Caching (IC)** por *hidden class / shape* para acceso a propiedades y llamadas a métodos.
 3. **GC en arenas**:
-   - Heap por arenas con recolección *mark-and-sweep* / generacional sin `Rc`/`RefCell`, reduciendo drásticamente el RSS frente a Boa.
+   - Heap por arenas con recolección *mark-and-sweep* / generacional sin `Rc`/`RefCell`, reduciendo drásticamente el RSS frente al motor anterior.
 4. **Builtins ES + Bridge DOM/Web**:
    - Builtins estándar (`Object`, `Array`, `Function`, `String`, `Number`, `Boolean`, `Promise` + cola de microtasks, `Map`, `Set`, `RegExp`, `TypedArray`/`ArrayBuffer`, `JSON`, `Math`, `Date`, `Error`).
    - Bridge directo contra las arenas de `megi-html` / host providers sin round-trips innecesarios.

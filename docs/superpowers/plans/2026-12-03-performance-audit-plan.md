@@ -6,7 +6,7 @@
 
 **Architecture:** Dos carriles que comparten la misma instrumentación. El carril de medición añade un timeline de navegación (clic → primer frame → página completa), RSS pico, benchmarks de fixtures reales y un gate de regresión. El carril de producto cambia el render de `ViewportFirst`: el primer frame visible se pinta sin esperar al documento completo, el worker completa el resto solo si la navegación sigue siendo la vigente, y el scroll usa bandas bajo demanda en lugar de rasterizar hasta 8192 px de una vez. El perfil determinista de tests se conserva; el perfil live es opt-in y nunca decide un golden.
 
-**Tech Stack:** Rust 1.91, Boa 0.22, `megi-webview`, `megi-render`, `megi-bench`, `std::time::Instant`, Python 3 para el gate (sin dependencias nuevas).
+**Tech Stack:** Rust 1.91, el motor anterior 0.22, `megi-webview`, `megi-render`, `megi-bench`, `std::time::Instant`, Python 3 para el gate (sin dependencias nuevas).
 
 **Spec:** `docs/superpowers/specs/2026-11-24-megi-ambition-design.md` §2 (p95 de render frío ≤250 ms en el corpus, sitios reales <2,5 s, RSS ≤100 MB), `docs/PERF-AUDIT-2026-12-02.md` (baseline de sitios reales), `docs/REAL-SITE-STYLE-BUDGET.md` (mediciones de CSS), `docs/PERFORMANCE.md` (metodología del bench).
 
@@ -252,13 +252,13 @@ Cada línea tiene su test en la tarea que posee el código.
 - Test: `crates/js/tests/script_cache_tests.rs`
 
 **Interfaces:**
-- Produces: `ScriptCache { entries: HashMap<u64, (String, boa_engine::Script)> }`; `ScriptCache::parse(&mut self, context, source, name) -> JsResult<Script>`; clave por longitud + hash, comparación de fuente en el hit para evitar colisiones.
+- Produces: `ScriptCache { entries: HashMap<u64, (String, motor anterior::Script)> }`; `ScriptCache::parse(&mut self, context, source, name) -> JsResult<Script>`; clave por longitud + hash, comparación de fuente en el hit para evitar colisiones.
 - Consumes: `JsRuntime::eval` y `eval_module` (el cache es por realm, no global).
 - Produces: `RenderStats.scripts_parsed` y `scripts_reused` (o `script_cache_hits`).
 
 - [ ] **Step 1: Write the failing test** — evalúa dos veces el mismo fuente; `script_cache_hits == 1` y la segunda evaluación no incrementa `scripts_parsed`; dos fuentes distintas no comparten entrada.
 - [ ] **Step 2: Run** `cargo test -p megi-js script_cache`; expected FAIL.
-- [ ] **Step 3: Implement** el cache y los contadores; `Script` es `Clone` en Boa 0.22, pero el cache retiene la fuente para la comprobación exacta.
+- [ ] **Step 3: Implement** el cache y los contadores; `Script` es `Clone` en el motor anterior 0.22, pero el cache retiene la fuente para la comprobación exacta.
 - [ ] **Step 4: Run**; expected PASS; añade una fila `js/reparse-1mb` al bench.
 - [ ] **Step 5: Commit** `perf(js): reuse parsed scripts within a realm`.
 

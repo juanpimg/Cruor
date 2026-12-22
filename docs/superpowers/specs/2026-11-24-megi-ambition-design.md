@@ -85,7 +85,7 @@ Los hitos **no se abandonan**: los que antes eran anti-objetivos ahora están en
 
 ### 4.2 Decisiones que se mantienen (con matices)
 
-- **Boa se conserva mientras sirva**, con dos vías-ofensivas: (a) contribuir/actualizar Boa a medida que MSRV lo permita; (b) **JIT o migración a rquickjs en M8**, decidido por datos del corpus (no por dogma).
+- **el motor anterior se conserva mientras sirva**, con dos vías-ofensivas: (a) contribuir/actualizar el motor anterior a medida que MSRV lo permita; (b) **JIT o migración a rquickjs en M8**, decidido por datos del corpus (no por dogma).
 - **WebGL entra en M6** por software, sin GPU y sin FFI en código propio; se evalúan implementaciones Rust puras y ejecución WASM de implementaciones existentes.
 - **Vídeo/audio entran en M6** con códecs Rust (`symphonia`, `rav1e`/`dav1d` evaluados como procesos aislados); nunca FFmpeg enlazado en el motor.
 - **Service Workers completos entran en M4–M5** (push y background sync con integración OS y permisos).
@@ -129,7 +129,7 @@ Reglas del motor:
 
 ### 4.5 WPT: denominador creciente sin techo
 
-(se mantiene el método: shim JS sobre Boa, pin por SHA, allowlist monotónica por época, métrica `P/T` con distribución completa; se elimina el objetivo de 25.000 como techo: **las épocas continúan hasta cubrir el árbol WPT completo**, y el denominador nunca se reduce)
+(se mantiene el método: shim JS sobre el motor anterior, pin por SHA, allowlist monotónica por época, métrica `P/T` con distribución completa; se elimina el objetivo de 25.000 como techo: **las épocas continúan hasta cubrir el árbol WPT completo**, y el denominador nunca se reduce)
 
 ---
 
@@ -154,7 +154,7 @@ Para ser un navegador de producción hace falta algo más que código:
 | Agentes producen código que nadie entiende | TDD obligatorio, revisión humana, WPs atómicos ≤400 líneas, `check_arch.py` |
 | JIT/GPU rompen determinismo | perfiles `deterministic` y `performance` separados, declarados y testados |
 | FFI en código propio | `forbid(unsafe_code)` salvo workspace separado con revisión dedicada; `cargo-geiger` público |
-| Boa insuficiente | datos del corpus deciden migración única en M8 |
+| el motor anterior insuficiente | datos del corpus deciden migración única en M8 |
 | Ladybird sigue avanzando | no perseguir su número: perseguir la barra de producción de §2 y publicar el método |
 | Burnout del mantenedor | los agentes producen, el humano revisa; gobernanza con plusieurs maintainers |
 
