@@ -32,6 +32,30 @@ enum VisitState {
 /// `async_bodies` wraps each module in an `async function` and drives
 /// microtasks/timers until it settles, giving top-level await real semantics.
 #[allow(clippy::too_many_arguments)]
+/// Maps a module wrapper failure to the typed JS error.
+///
+/// A syntax error in the module body is raised lazily when the wrapper
+/// function is first called, so the wrapper's own `try/catch` (which only
+/// exists to unschedule the module on failure) catches it and rethrows its
+/// string form ("SyntaxError@offset: message"). Module parse errors happen
+/// before evaluation in a browser, so they must surface as
+/// [`JsError::Syntax`], not as a runtime exception.
+fn module_eval_error(rt: &DomRuntime, error: crate::vm::token::VmError) -> JsError {
+    use crate::vm::token::VmError;
+    match error {
+        VmError::BudgetExceeded(message) => JsError::Budget(message.to_string()),
+        VmError::Syntax { message, .. } => JsError::Syntax(message),
+        VmError::Thrown(Value::Str(sid)) => {
+            let text = rt.vm.heap.get_str(sid);
+            match text.strip_prefix("SyntaxError@") {
+                Some(rest) => JsError::Syntax(rest.to_owned()),
+                None => JsError::Runtime(format!("Uncaught: {text}")),
+            }
+        }
+        other => JsError::Runtime(other.to_string()),
+    }
+}
+
 pub(super) fn eval_module_graph(
     rt: &mut DomRuntime,
     source: &str,
@@ -124,13 +148,7 @@ pub(super) fn eval_module_graph(
             )
         };
         if let Err(e) = rt.eval(&wrapped) {
-            return Err(match e {
-                crate::vm::token::VmError::BudgetExceeded(message) => {
-                    JsError::Budget(message.to_string())
-                }
-                crate::vm::token::VmError::Syntax { message, .. } => JsError::Syntax(message),
-                other => JsError::Runtime(other.to_string()),
-            });
+            return Err(module_eval_error(rt, e));
         }
         if async_bodies {
             async_timer_tasks += drive_module_settlement(
