@@ -86,9 +86,11 @@ fn mutation_observer_character_data() {
             "t",
         )
         .expect("observe");
-    // Observe before the mutation so the record is queued.
+    // Observe before the mutation so the record is queued. Element.textContent
+    // replaces children (a childList mutation, DOM 4.9), so mutate the Text
+    // node's data to exercise the characterData record this test names.
     runtime
-        .eval("p.textContent = 'world'", "t")
+        .eval("p.firstChild.data = 'world'", "t")
         .expect("mutate");
     runtime.run_microtasks().expect("microtasks");
     assert_eq!(
