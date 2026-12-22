@@ -130,4 +130,8 @@ Evitar: reescribir el parser por pureza de spec, optimizar sin perfil, restampar
 - **A2 en curso, dos causas raiz cerradas**:
   - El presupuesto JS por pagina se cargaba por *grant* de cada script en vez de por uso real: 41 sitios avisaban "loop-iteration budget exhausted". Corregido (`charged_loops`, `JsRuntime::steps_used`): **58 -> 99 PASS**.
   - Falta `Element.toggleAttribute` (DOM §4.9), que rompia el script de cabecera de nixos.org: implementado con test. **Snapshot: 100/100 PASS**.
-- **Pendiente**: corrida live (la barra `real_sites_100` exige modo live con 0 warnings) en marcha; `sandbox_3os_enforced` sigue bloqueado por falta de runners macOS/Windows reales.
+- **B1 avanzado, jQuery 3.5.1 compatible (10/10, suite desarchivada)**: tres bugs de nucleo corregidos
+  - `fn[key] = v` sobre objetos funcion se descartaba (SetIndex solo manejaba objetos): rompia `jQuery.extend`, que asigna sus estaticos asi.
+  - `x["0"]` (claves string que produce `for-in`) no llegaba a los elementos del array en lectura ni escritura.
+  - Faltaban APIs de plataforma: `RegExp.prototype.source/flags/global...`, `String.prototype.concat`, `document.implementation.createHTMLDocument/hasFeature`, `Element.firstElementChild` y `Node.compareDocumentPosition`.
+- **Pendiente**: corrida live (la barra `real_sites_100` exige modo live con 0 warnings) relanzada tras los arreglos; `sandbox_3os_enforced` sigue bloqueado por falta de runners macOS/Windows reales.
