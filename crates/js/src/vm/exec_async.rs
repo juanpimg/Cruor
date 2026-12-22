@@ -62,6 +62,13 @@ pub(super) enum PromiseSubscriber {
     Resume(Box<AsyncContinuation>),
     /// `target` adopts the parent's settlement (promise-returning `return`).
     Adopt(ObjId),
+    /// One input of `Promise.all`: record the value at `index` and settle
+    /// `result` when the last slot arrives (rejection forwards at once).
+    AllSlot {
+        values: ObjId,
+        index: i32,
+        result: ObjId,
+    },
 }
 
 impl PromiseSubscriber {
@@ -79,6 +86,10 @@ impl PromiseSubscriber {
             }
             Self::Resume(continuation) => continuation.push_roots(roots),
             Self::Adopt(target) => roots.push(Value::Obj(*target)),
+            Self::AllSlot { values, result, .. } => {
+                roots.push(Value::Obj(*values));
+                roots.push(Value::Obj(*result));
+            }
         }
     }
 }

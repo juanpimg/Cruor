@@ -71,8 +71,7 @@ pub(super) fn dispatch_ui_event_from_state(
         (st.global_obj, st.doc_obj, st.node_proto)
     };
 
-    // The event object carries the interface prototype for its kind so
-    // `e instanceof KeyboardEvent` (etc.) holds in listeners.
+    // The event carries its interface prototype: e instanceof KeyboardEvent.
     let ev_proto_name = match extra {
         UiEventFields::Keyboard { .. } => "KeyboardEvent",
         UiEventFields::Input { .. } => "InputEvent",
@@ -142,9 +141,8 @@ fn propagation_path(doc: &Arc<Mutex<Document>>, target: ListenerTarget) -> Vec<L
         // each node enters the path at most once.
         let mut seen: std::collections::HashSet<NodeId> = std::collections::HashSet::new();
         seen.insert(cur);
-        // DOM §2.9 (#1743): Document/Window join the path only when the
-        // ancestor chain actually reaches the document root; a detached
-        // subtree's path ends at its topmost ancestor.
+        // DOM §2.9 (#1743): Document/Window join only when the chain
+        // reaches the root; a detached subtree ends at its top ancestor.
         let mut reached_document = false;
         loop {
             match guard.try_node(cur).and_then(|n| n.parent) {
@@ -210,6 +208,10 @@ pub(super) fn dispatch_existing_event(
     }
     let path = propagation_path(doc, target);
     let result = fire_phases(vm, doc, state, &path, target, ev, event_type, bubbles);
+    // Subscribed workers receive it over their message channel (HTML 10.2).
+    if let ListenerTarget::Node(nid) = target {
+        super::dom_worker_proxy::forward_dom_event(vm, state, nid, event_type);
+    }
     // DOM §2.9: currentTarget/eventPhase reset once dispatch completes.
     let cur_k = vm.heap.intern("currentTarget");
     vm.heap.set_prop(ev, cur_k, Value::Null);
@@ -349,9 +351,7 @@ fn fire_phases(
             vm.heap.set_prop(ev, passive_k, Value::Bool(false));
             // Listener exceptions are reported, never propagated (DOM §2.9
             // report-an-exception): remaining listeners still run. A budget
-            // exhaustion also restores a fresh step quota for what follows
-            // (each listener invocation is its own task), and frames left
-            // behind by the aborted callback are unwound.
+            // Exhaustion restores a fresh quota; aborted frames unwind.
             if let Some(err) = vm.last_error.take() {
                 vm.frames.truncate(depth_before);
                 vm.regs.truncate(regs_before);

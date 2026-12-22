@@ -42,18 +42,7 @@ pub(super) fn promise_builtin(id: u16, this_val: Value, args: &[Value], vm: &mut
             }
             Value::Obj(promise)
         }
-        111 => {
-            let mut values = Vec::new();
-            if let Some(Value::Obj(source)) = args.first().copied()
-                && let Some(elements) = vm.heap.array_elements(source)
-            {
-                for value in elements {
-                    values.push(property(*value, "__value", &vm.heap).unwrap_or(Value::Undefined));
-                }
-            }
-            let array = vm.heap.alloc_array(values);
-            fulfilled(Value::Obj(array), vm)
-        }
+        111 => promise_all(args, vm),
         1218 => promise_race(args, vm),
         500 => promise_then(
             this_val,
@@ -69,6 +58,82 @@ pub(super) fn promise_builtin(id: u16, this_val: Value, args: &[Value], vm: &mut
         ),
         _ => Value::Undefined,
     }
+}
+
+/// Records one settled input of `Promise.all` and settles the result when
+/// the last one arrives (ECMA-262 §27.2.4.1.1); a rejection forwards at once.
+fn all_slot(vm: &mut Vm, values: ObjId, index: i32, result: ObjId, value: Value, rejected: bool) {
+    if rejected {
+        vm.settle_promise(result, value, true);
+        return;
+    }
+    if let Some(slots) = vm.heap.array_elements_mut(values)
+        && let Some(slot) = slots.get_mut(index.max(0) as usize)
+    {
+        *slot = value;
+    }
+    let key = vm.heap.intern("__allRemaining");
+    let remaining = match property(Value::Obj(result), "__allRemaining", &vm.heap) {
+        Some(Value::Int(n)) => n - 1,
+        _ => 0,
+    };
+    vm.heap.set_prop(result, key, Value::Int(remaining));
+    if remaining <= 0 {
+        vm.settle_promise(result, Value::Obj(values), false);
+    }
+}
+
+/// `Promise.all(iterable)` (ECMA-262 §27.2.4.1): resolves with the array of
+/// input values once every input fulfils, rejects on the first rejection.
+fn promise_all(args: &[Value], vm: &mut Vm) -> Value {
+    let result = vm.new_pending_promise();
+    let Some(Value::Obj(source)) = args.first().copied() else {
+        vm.settle_promise(result, Value::Undefined, true);
+        return Value::Obj(result);
+    };
+    let Some(elements) = vm.heap.array_like_elements(source).map(<[Value]>::to_vec) else {
+        vm.settle_promise(result, Value::Undefined, true);
+        return Value::Obj(result);
+    };
+    let values = vm.heap.alloc_array(vec![Value::Undefined; elements.len()]);
+    let remaining_key = vm.heap.intern("__allRemaining");
+    vm.heap
+        .set_prop(result, remaining_key, Value::Int(elements.len() as i32));
+    if elements.is_empty() {
+        vm.settle_promise(result, Value::Obj(values), false);
+        return Value::Obj(result);
+    }
+    for (index, value) in elements.into_iter().enumerate() {
+        let index = index as i32;
+        // Promise.resolve(input): reuse a promise, wrap a plain value.
+        let promise = match value {
+            Value::Obj(id)
+                if promise_state(&vm.heap, id).is_some()
+                    || is_pending_our_promise(&vm.heap, id) =>
+            {
+                id
+            }
+            other => {
+                let wrapped = vm.new_pending_promise();
+                vm.settle_promise(wrapped, other, false);
+                wrapped
+            }
+        };
+        match promise_state(&vm.heap, promise) {
+            Some((inner, rejected)) => all_slot(vm, values, index, result, inner, rejected),
+            None if is_pending_our_promise(&vm.heap, promise) => {
+                vm.promise_subscribers.entry(promise).or_default().push(
+                    PromiseSubscriber::AllSlot {
+                        values,
+                        index,
+                        result,
+                    },
+                );
+            }
+            None => all_slot(vm, values, index, result, value, false),
+        }
+    }
+    Value::Obj(result)
 }
 
 /// `Promise.race(iterable)` (ECMA-262 §27.2.4.5): settle the result with the
@@ -271,6 +336,13 @@ impl Vm {
                 }
                 PromiseSubscriber::Adopt(target) => {
                     self.settle_promise(target, value, rejected);
+                }
+                PromiseSubscriber::AllSlot {
+                    values,
+                    index,
+                    result,
+                } => {
+                    all_slot(self, values, index, result, value, rejected);
                 }
             }
         }

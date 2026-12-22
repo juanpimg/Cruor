@@ -214,6 +214,8 @@ pub struct NativeHostState {
     pub worker_requests: Vec<(u32, String, ObjId)>,
     pub next_worker: u32,
     pub worker_inboxes: HashMap<u32, Vec<String>>,
+    /// Worker DOM-event subscriptions: (worker id, node, event type, sub id).
+    pub worker_dom_subscriptions: Vec<(u32, NodeId, String, i32)>,
     /// Live dedicated workers (created minus terminated), capped by
     /// `max_workers`; `worker_loader_available` gates construction.
     pub worker_count: usize,
@@ -344,6 +346,7 @@ impl NativeHostState {
             worker_requests: Vec::new(),
             next_worker: 0,
             worker_inboxes: HashMap::new(),
+            worker_dom_subscriptions: Vec::new(),
             worker_count: 0,
             max_workers: 8,
             worker_loader_available: false,

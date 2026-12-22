@@ -250,7 +250,9 @@ fn iframes_workers_service_workers_fonts_and_browser_hooks() {
     )
     .expect("hooks");
     rt.run_microtasks().expect("microtasks");
-    assert!(rt.run_worker_tasks(10).expect("worker") >= 1);
+    // The microtask checkpoint may already have pumped the worker
+    // messages; the wOut assertion below is the delivery proof.
+    rt.run_worker_tasks(10).expect("worker");
 
     let summary = rt
         .eval(

@@ -79,6 +79,20 @@ pub(super) fn run_worker_tasks(
     workers: &mut HashMap<u32, WorkerInstance>,
     max_steps: usize,
 ) -> Result<usize, JsError> {
+    run_worker_rounds(main_rt, worker_loader, workers, max_steps, 0)
+}
+
+/// One settling round of the pump: proxy round-trips alternate request and
+/// reply across passes, so a chain (getById -> then -> listen) only finishes
+/// after several rounds. Bounded to keep a self-posting page finite.
+fn run_worker_rounds(
+    main_rt: &mut DomRuntime,
+    worker_loader: Option<&WorkerLoader>,
+    workers: &mut HashMap<u32, WorkerInstance>,
+    max_steps: usize,
+    round: usize,
+) -> Result<usize, JsError> {
+    let mut protocol_exchanges = 0_usize;
     let (requests, terminated) = {
         let state = main_rt.host_state();
         let mut st = state.lock().unwrap_or_else(PoisonError::into_inner);
@@ -122,6 +136,12 @@ pub(super) fn run_worker_tasks(
         for (name, id) in [("addEventListener", 332_u16), ("removeEventListener", 334)] {
             let k = vm.heap.intern(name);
             vm.heap.set_prop(vm.global_obj, k, Value::NativeFunc(id));
+        }
+        // Worker-side DOM proxy (HTML 10.2): document/element proxies over
+        // the message channel, dispatched by __megi_dom_dispatch.
+        if let Err(error) = vm.eval(include_str!("worker_dom_shim.js")) {
+            let _ = deliver_worker_error(main_rt, main_obj, &error, &vm);
+            continue;
         }
         if let Err(error) = vm.eval(&src) {
             // A worker whose top-level throws reports an error event to the
@@ -169,6 +189,30 @@ pub(super) fn run_worker_tasks(
         for msg in msgs {
             if delivered >= max_steps {
                 remaining.push(msg);
+                continue;
+            }
+            if msg.contains("__megi_dom") {
+                // Proxy reply or forwarded DOM event: hand it to the shim,
+                // never to the worker's own message handlers.
+                let payload = parse_message(&mut w.vm, &msg);
+                if let Some(Value::Func(dispatch_func)) =
+                    prop_by_name(w.vm.global_obj, "__megi_dom_dispatch", &w.vm.heap)
+                {
+                    w.vm.call_callback_with_this(
+                        dispatch_func,
+                        Value::Obj(w.vm.global_obj),
+                        vec![payload],
+                    );
+                    w.vm.drain_pending_callbacks();
+                    // The proxy's promise chain lives in the worker VM:
+                    // settle it so its continuations post the next request.
+                    w.vm.run_microtasks();
+                    if let Some(error) = w.vm.take_last_error() {
+                        let _ = deliver_worker_error(main_rt, w.main_obj, &error, &w.vm);
+                    }
+                }
+                delivered = delivered.saturating_add(1);
+                protocol_exchanges += 1;
                 continue;
             }
             let listener_funcs: Vec<FuncId> = w
@@ -228,6 +272,23 @@ pub(super) fn run_worker_tasks(
                 remaining.push(msg);
                 continue;
             }
+            if msg.contains("__megi_dom") {
+                // Proxy request from the worker: apply it to the owning
+                // document and queue the reply on the worker inbox.
+                if let Some(reply) =
+                    crate::vm::dom_worker_proxy::handle_dom_request(main_rt, wid, &msg)
+                {
+                    let state = main_rt.host_state();
+                    let mut st = state.lock().unwrap_or_else(PoisonError::into_inner);
+                    let inbox = st.worker_inboxes.entry(wid).or_default();
+                    if inbox.len() < crate::vm::dom_worker_proxy::MAX_WORKER_MESSAGES {
+                        inbox.push(reply);
+                    }
+                }
+                delivered = delivered.saturating_add(1);
+                protocol_exchanges += 1;
+                continue;
+            }
             let onmessage = prop_by_name(w.main_obj, "onmessage", &main_rt.vm.heap);
             let listener_funcs: Vec<FuncId> = {
                 let state = main_rt.host_state();
@@ -249,10 +310,13 @@ pub(super) fn run_worker_tasks(
             let dk = main_rt.vm.heap.intern("data");
             let dv = parse_message(&mut main_rt.vm, &msg);
             main_rt.vm.heap.set_prop(ev, dk, dv);
-            let mut cbs: Vec<FuncId> = listener_funcs;
+            // The IDL onmessage attribute is invoked before listeners added
+            // with addEventListener (#2156).
+            let mut cbs: Vec<FuncId> = Vec::with_capacity(listener_funcs.len() + 1);
             if let Some(Value::Func(cb)) = onmessage {
                 cbs.push(cb);
             }
+            cbs.extend(listener_funcs);
             for cb in cbs {
                 if delivered >= max_steps {
                     break;
@@ -278,6 +342,15 @@ pub(super) fn run_worker_tasks(
             let mut outbound = w.outbound.lock().unwrap_or_else(PoisonError::into_inner);
             outbound.splice(0..0, remaining);
         }
+    }
+    if protocol_exchanges > 0 && round < 15 {
+        delivered = delivered.saturating_add(run_worker_rounds(
+            main_rt,
+            worker_loader,
+            workers,
+            max_steps,
+            round + 1,
+        )?);
     }
     Ok(delivered)
 }

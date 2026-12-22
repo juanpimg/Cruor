@@ -73,6 +73,7 @@ mod dom_webgpu;
 mod dom_webgpu_queue;
 mod dom_webrtc;
 mod dom_websocket;
+pub(crate) mod dom_worker_proxy;
 mod dom_xhr_lifecycle;
 mod dom_xhr_ws;
 mod dom_xr;

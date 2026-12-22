@@ -335,13 +335,13 @@ impl JsRuntime {
                 &self.sw_caches,
                 &mut self.sw_realms,
             );
-            if drained == 0 && sw_drained == 0 {
+            // Worker message round-trips splice DOM-proxy promise chains:
+            // keep pumping while they deliver something.
+            let worker_delivered = self.run_worker_tasks(10_000)?;
+            if drained == 0 && sw_drained == 0 && worker_delivered == 0 {
                 break;
             }
         }
-        // Worker message round-trips are part of the checkpoint in this
-        // engine (their replies settle promises); the pump is bounded.
-        let _ = self.run_worker_tasks(10_000)?;
         drain_ws_errors(&mut self.inner).map_err(map_vm_error)?;
         Ok(())
     }
