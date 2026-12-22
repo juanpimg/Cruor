@@ -1182,12 +1182,12 @@ if (typeof document !== 'undefined' && document.fonts && typeof EventTarget === 
     get: function () { return allFaces().length; }
   });
   fonts.add = function (face) {
-    if (!face || !face.__isFace) { throw new TypeError('add() expects a FontFace'); }
-    if (face.__cssConnected) {
+    if (face && face.__cssConnected) {
       var error = new Error('InvalidModificationError: CSS-connected faces cannot be modified');
       error.name = 'InvalidModificationError';
       throw error;
     }
+    if (!face || !face.__isFace) { throw new TypeError('add() expects a FontFace'); }
     if (findFace(face) < 0) { userFaces.push(face); }
     return fonts;
   };
@@ -1195,10 +1195,16 @@ if (typeof document !== 'undefined' && document.fonts && typeof EventTarget === 
     if (face && face.__cssConnected) { return false; }
     var at = findFace(face);
     if (at < 0) { return false; }
-    userFaces.splice(at, 1);
+    // No Array.prototype.splice in this VM: rebuild in place.
+    var kept = [];
+    for (var i = 0; i < userFaces.length; i += 1) {
+      if (i !== at) { kept.push(userFaces[i]); }
+    }
+    while (userFaces.length > 0) { userFaces.pop(); }
+    for (i = 0; i < kept.length; i += 1) { userFaces.push(kept[i]); }
     return true;
   };
-  fonts.clear = function () { userFaces.length = 0; };
+  fonts.clear = function () { while (userFaces.length > 0) { userFaces.pop(); } };
   fonts.has = function (face) {
     return findFace(face) >= 0 || (face && face.__cssConnected === true);
   };

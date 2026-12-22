@@ -396,6 +396,9 @@ fn register_service_worker(
 fn check_font(args: &[Value], state: &Arc<Mutex<NativeHostState>>, heap: &Heap) -> Value {
     let spec = args.first().map_or_else(String::new, |v| v.format(heap));
     let families = font_shorthand_families(&spec);
+    // The second argument restricts the check to the given text: a face whose
+    // unicode-range does not cover it is dropped, so the fallback answers.
+    let text = args.get(1).map_or_else(String::new, |v| v.format(heap));
     #[cfg(feature = "native-vm")]
     let ok = {
         // CSS Font Loading §3.4 `check()`: true when no font in the list is
@@ -411,9 +414,17 @@ fn check_font(args: &[Value], state: &Arc<Mutex<NativeHostState>>, heap: &Heap) 
             let declared = (p.declared)();
             families.iter().all(|family| {
                 (p.available)(family)
-                    || !declared
-                        .iter()
-                        .any(|d| normalize_family(&d.family).eq_ignore_ascii_case(family))
+                    || !declared.iter().any(|d| {
+                        normalize_family(&d.family).eq_ignore_ascii_case(family)
+                            && (text.is_empty()
+                                || d.unicode_ranges.is_empty()
+                                || text.chars().any(|ch| {
+                                    let code = ch as u32;
+                                    d.unicode_ranges
+                                        .iter()
+                                        .any(|(start, end)| code >= *start && code <= *end)
+                                }))
+                    })
             })
         })
     };
