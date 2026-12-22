@@ -209,7 +209,6 @@ impl VmHost for WebDomHost {
             1076 => super::dom_event_ctor::init_event(vm, this_val, args),
             1082 => super::dom_abort::handle_abort_api(id, this_val, args, &self.host_state, vm),
             1075 => {
-                // AbortSignal._abort hook: drop listeners of this id.
                 let signal_id = args.first().map_or(0, |v| v.to_i32(&vm.heap)) as u32;
                 let mut st = self
                     .host_state
@@ -259,7 +258,6 @@ impl VmHost for WebDomHost {
             }
             1223 => super::dom_browser_apis::service_worker_registrations(vm),
             439 => {
-                // serviceWorker.register(): evaluate at the checkpoint.
                 let raw_url = args
                     .first()
                     .map_or_else(String::new, |v| v.format(&vm.heap));
