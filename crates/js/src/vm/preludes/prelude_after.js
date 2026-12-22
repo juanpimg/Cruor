@@ -1260,6 +1260,39 @@ if (typeof document !== 'undefined' && document.fonts && typeof EventTarget === 
     return typeof nativeCheck === 'function' ? nativeCheck.call(fonts, font, text) : true;
   };
 })();
+// HTML 4.5.1 HTMLHyperlinkElementUtils: anchor/area expose the URL
+// components of their href (absolute when the attribute is relative).
+if (typeof HTMLAnchorElement === 'function' && HTMLAnchorElement.prototype) {
+  (function () {
+    var names = ['origin', 'protocol', 'username', 'password', 'host', 'hostname', 'port', 'pathname', 'search', 'hash'];
+    var protos = [HTMLAnchorElement.prototype];
+    if (typeof HTMLAreaElement === 'function' && HTMLAreaElement.prototype) {
+      protos.push(HTMLAreaElement.prototype);
+    }
+    protos.forEach(function (proto) {
+      Object.defineProperty(proto, 'href', {
+        configurable: true,
+        get: function () {
+          if (!this.hasAttribute || !this.hasAttribute('href')) { return ''; }
+          var base = typeof location !== 'undefined' ? String(location.href) : 'about:blank';
+          return new URL(String(this.getAttribute('href')), base).href;
+        },
+        set: function (value) { this.setAttribute('href', String(value)); }
+      });
+      names.forEach(function (name) {
+        if (Object.getOwnPropertyDescriptor(proto, name)) { return; }
+        Object.defineProperty(proto, name, {
+          configurable: true,
+          get: function () {
+            if (!this.hasAttribute || !this.hasAttribute('href')) { return ''; }
+            var base = typeof location !== 'undefined' ? String(location.href) : 'about:blank';
+            return new URL(String(this.getAttribute('href')), base)[name];
+          }
+        });
+      });
+    });
+  })();
+}
 // F7-A11Y (partial): deterministic accessibility snapshot for embedders.
 // Roles and accessible names for the common HTML semantics; the browser
 // crate's AccessKit backend consumes its own richer tree.
