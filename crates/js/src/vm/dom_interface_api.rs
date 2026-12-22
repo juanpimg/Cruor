@@ -11,7 +11,6 @@ use super::dom_interfaces::{HTML_NAMESPACE, throw_named, wrap_node_in};
 use super::heap::Heap;
 use super::value::{ObjId, Value};
 
-// Native ids owned by this module (see `handle_interface_api`).
 pub(super) const ID_SHADOW_ROOT_CTOR: u16 = 960;
 pub(super) const ID_HTML_ELEMENT_CTOR: u16 = 961;
 pub(super) const ID_EVENT_CTOR: u16 = 962;
@@ -61,8 +60,6 @@ pub(super) fn handle_interface_api(
         }
         ID_EVENT_CTOR => super::dom_event_ctor::event_constructor(vm, this_val, args, host_state),
         ID_MUTATION_OBSERVER_CTOR => {
-            // DOM §4.4.1: the callback must be callable; it is stored per
-            // observer object and invoked by the microtask checkpoint.
             let Value::Obj(observer) = this_val else {
                 return Value::Undefined;
             };
