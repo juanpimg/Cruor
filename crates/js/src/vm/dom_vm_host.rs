@@ -437,7 +437,7 @@ impl VmHost for WebDomHost {
     }
 
     fn run_timers(&mut self, vm: &mut Vm) {
-        let (pending, rafs, limit) = {
+        let (mut pending, rafs, limit) = {
             let mut st = self
                 .host_state
                 .lock()
@@ -453,6 +453,8 @@ impl VmHost for WebDomHost {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .now_ms;
+        // HTML 8.1.5: fire in due order, insertion order breaking ties.
+        pending.sort_by_key(|(id, due, _, _)| (*due, *id));
         // Fire at most `limit` due callbacks; the rest stay pending.
         let mut fired = 0_usize;
         for (id, due, interval, func) in pending {
