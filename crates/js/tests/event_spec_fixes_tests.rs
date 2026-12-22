@@ -446,17 +446,22 @@ fn object_listeners_are_invoked_through_handle_event() {
 
 #[test]
 fn non_callable_listeners_throw_a_type_error() {
+    // WebIDL EventListener is a callback interface: objects always convert
+    // (a missing handleEvent is only inert at dispatch, as in browsers),
+    // while non-callable primitives throw a TypeError.
     let mut runtime = JsRuntime::new().expect("runtime");
     let out = runtime
         .eval(
             "var name;
              try { window.addEventListener('ping', { notHandleEvent: 1 }); }
+             catch (e) { name = 'object-threw'; }
+             try { window.addEventListener('ping', 42); }
              catch (e) { name = e.name; }
              String(name);",
             "bad-listener.js",
         )
         .expect("eval");
-    assert_eq!(out, "TypeError", "non-callable listener must throw");
+    assert_eq!(out, "TypeError", "non-callable primitive must throw");
 }
 
 // #2333: DOM §2.2 — `Event.timeStamp` and `initEvent()`.
