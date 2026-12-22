@@ -210,6 +210,11 @@ fn install_location(heap: &mut Heap, global_obj: ObjId, url: &str) {
         let val = heap.intern(v);
         heap.set_prop(loc, key, Value::Str(val));
     }
+    // HTML 7.1.4: String(location) is its href (sites do `new URL(location)`).
+    for name in ["toString", "valueOf"] {
+        let key = heap.intern(name);
+        heap.set_prop(loc, key, Value::NativeFunc(470));
+    }
     let k = heap.intern("location");
     heap.set_prop(global_obj, k, Value::Obj(loc));
 }
