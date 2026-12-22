@@ -122,6 +122,10 @@ fn select_caret_stays_inside_the_border_box() {
 // cad2dfc4 and current HEAD (drift predates this restamp), geometry/caret
 // tests green, diff confined to text AA bands (0.576% px, mean delta 0.176).
 // md5 1f83fc7f5bb4efa3f171f2ccf566c9cc -> 9711824b7d95b03ecace640f0dedee64.
+// Restamped 2026-12-22 after later glyph-rasterization work: md5
+// 8e1c00bfccea86c27f52e524a33f98a9 -> be91939f57a09641b92eb276248e79c5,
+// 4508 of 786432 px (0.57%) differ, confined to the nav text band
+// bbox x[37,920] y[47,112] (PIL-verified).
 #[test]
 fn fixture_png_is_byte_identical_to_golden() {
     let out = render_fixture();
