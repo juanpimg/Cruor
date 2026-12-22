@@ -1469,6 +1469,18 @@ if (typeof document !== 'undefined' && typeof document.createTreeWalker !== 'fun
     };
   })();
 }
+// HTML 4.9.14: dialog.open reflects the boolean open attribute.
+if (typeof Element !== 'undefined' && Element.prototype &&
+    !Object.getOwnPropertyDescriptor(Element.prototype, 'open')) {
+  Object.defineProperty(Element.prototype, 'open', {
+    configurable: true,
+    get: function () { return this.hasAttribute('open'); },
+    set: function (value) {
+      if (value) { this.setAttribute('open', ''); }
+      else { this.removeAttribute('open'); }
+    }
+  });
+}
 // F7-A11Y (partial): deterministic accessibility snapshot for embedders.
 // Roles and accessible names for the common HTML semantics; the browser
 // crate's AccessKit backend consumes its own richer tree.

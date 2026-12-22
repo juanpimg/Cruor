@@ -1,6 +1,6 @@
 //! #1546: HTMLDialogElement show/showModal/close and the `open` / `returnValue` API.
 
-#![cfg(all(feature = "js", feature = "boa-tests"))]
+#![cfg(feature = "js")]
 
 use megi_js::runtime::JsRuntime;
 
@@ -11,21 +11,34 @@ fn runtime() -> JsRuntime {
 #[test]
 fn dialog_show_and_close_toggle_open_and_fire_events() {
     let mut runtime = runtime();
-    let out = runtime
+    // HTML 4.9.14 queues toggle/close events as tasks, so the test pumps the
+    // event loop between the lifecycle steps instead of reading them in the
+    // same script (the synchronous read only ever saw empty lists).
+    runtime
         .eval(
             "var d = document.createElement('dialog'); document.body.appendChild(d); \
              var events = []; \
              d.addEventListener('toggle', function () { events.push('toggle'); }); \
              d.addEventListener('close', function () { events.push('close'); }); \
              var initial = d.open; \
-             d.show(); var afterShow = d.open; \
-             d.close('done'); var afterClose = d.open; \
-             String([initial, afterShow, afterClose, d.returnValue, events.join(',')].join('|')) ;",
+             d.show(); var afterShow = d.open;",
             "t",
         )
-        .expect("dialog lifecycle");
+        .expect("dialog show");
+    runtime.run_microtasks().expect("toggle task");
+    runtime
+        .eval("d.close('done'); var afterClose = d.open;", "t")
+        .expect("dialog close");
+    runtime.run_microtasks().expect("close tasks");
+    let out = runtime
+        .eval(
+            "String([initial, afterShow, afterClose, d.returnValue, events.join(',')].join('|'))",
+            "t",
+        )
+        .expect("dialog summary");
+    // HTML 4.9.14: show() queues one toggle; close() queues toggle and close.
     assert_eq!(
-        out, "false|true|false|done|toggle,close",
+        out, "false|true|false|done|toggle,toggle,close",
         "dialog lifecycle: {out}"
     );
 }
