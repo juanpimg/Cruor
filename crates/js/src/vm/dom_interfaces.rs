@@ -48,6 +48,7 @@ pub(super) struct InterfaceProtos {
 /// Tags with a dedicated HTML interface in the adopted WPT subset.
 const TAG_INTERFACES: &[(&str, &str)] = &[
     ("a", "HTMLAnchorElement"),
+    ("area", "HTMLAreaElement"),
     ("body", "HTMLBodyElement"),
     ("button", "HTMLButtonElement"),
     ("div", "HTMLDivElement"),
