@@ -1,6 +1,6 @@
 //! WHATWG DOM §6.1: `document.createTreeWalker` and `NodeFilter`.
 
-#![cfg(all(feature = "js", feature = "boa-tests"))]
+#![cfg(feature = "js")]
 
 use megi_js::runtime::JsRuntime;
 

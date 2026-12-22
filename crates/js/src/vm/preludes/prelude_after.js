@@ -1357,6 +1357,118 @@ if (typeof HTMLAnchorElement === 'function' && HTMLAnchorElement.prototype) {
     });
   })();
 }
+// WHATWG DOM 6.1: NodeFilter constants and document.createTreeWalker.
+if (typeof globalThis.NodeFilter !== 'function') {
+  var NodeFilter = function NodeFilter() {};
+  NodeFilter.FILTER_ACCEPT = 1;
+  NodeFilter.FILTER_REJECT = 2;
+  NodeFilter.FILTER_SKIP = 3;
+  NodeFilter.SHOW_ALL = 0xFFFFFFFF;
+  NodeFilter.SHOW_ELEMENT = 0x1;
+  NodeFilter.SHOW_ATTRIBUTE = 0x2;
+  NodeFilter.SHOW_TEXT = 0x4;
+  NodeFilter.SHOW_CDATA_SECTION = 0x8;
+  NodeFilter.SHOW_PROCESSING_INSTRUCTION = 0x40;
+  NodeFilter.SHOW_COMMENT = 0x80;
+  NodeFilter.SHOW_DOCUMENT = 0x100;
+  NodeFilter.SHOW_DOCUMENT_TYPE = 0x200;
+  NodeFilter.SHOW_DOCUMENT_FRAGMENT = 0x400;
+  globalThis.NodeFilter = NodeFilter;
+}
+if (typeof document !== 'undefined' && typeof document.createTreeWalker !== 'function') {
+  (function () {
+    function show(node, mask) {
+      return (mask & (1 << (node.nodeType - 1))) !== 0;
+    }
+    function accept(walker, node) {
+      if (!show(node, walker.whatToShow)) { return 3; }
+      var filter = walker.filter;
+      if (filter === null || filter === undefined) { return 1; }
+      var result = typeof filter === 'function' ? filter(node) : filter.acceptNode(node);
+      if (result === true) { return 1; }
+      if (result === false) { return 3; }
+      result = Number(result);
+      return result === 1 || result === 2 ? result : 3;
+    }
+    function nextNode(node, root) {
+      if (node.firstChild) { return node.firstChild; }
+      while (node && node !== root) {
+        if (node.nextSibling) { return node.nextSibling; }
+        node = node.parentNode;
+      }
+      return null;
+    }
+    function previousNode(node, root) {
+      if (node === root) { return null; }
+      if (node.previousSibling) {
+        node = node.previousSibling;
+        while (node.lastChild) { node = node.lastChild; }
+        return node;
+      }
+      return node.parentNode;
+    }
+    document.createTreeWalker = function (root, whatToShow, filter) {
+      if (!root || typeof root !== 'object') {
+        throw new TypeError("Failed to execute 'createTreeWalker': parameter 1 is not of type 'Node'.");
+      }
+      var walker = {
+        root: root,
+        whatToShow: whatToShow === undefined ? 0xFFFFFFFF : whatToShow >>> 0,
+        filter: filter === undefined ? null : filter,
+        currentNode: root,
+        nextNode: function () {
+          var node = this.currentNode;
+          while (true) {
+            node = nextNode(node, this.root);
+            if (!node) { return false; }
+            var verdict = accept(this, node);
+            if (verdict === 1) { this.currentNode = node; return true; }
+            if (verdict === 2) { node = skipChildren(node, this.root); if (!node) { return false; } }
+          }
+        },
+        previousNode: function () {
+          var node = this.currentNode;
+          while (true) {
+            node = previousNode(node, this.root);
+            if (!node) { return false; }
+            if (accept(this, node) === 1) { this.currentNode = node; return true; }
+          }
+        },
+        parentNode: function () {
+          var node = this.currentNode;
+          while (node && node !== this.root) {
+            node = node.parentNode;
+            if (node && accept(this, node) === 1) { this.currentNode = node; return true; }
+          }
+          return false;
+        },
+        firstChild: function () {
+          var node = this.currentNode;
+          while ((node = node.firstChild)) {
+            if (accept(this, node) === 1) { this.currentNode = node; return true; }
+            if (accept(this, node) === 2) { continue; }
+          }
+          return false;
+        },
+        lastChild: function () {
+          var node = this.currentNode;
+          while ((node = node.lastChild)) {
+            if (accept(this, node) === 1) { this.currentNode = node; return true; }
+          }
+          return false;
+        }
+      };
+      function skipChildren(node, root) {
+        while (node && node !== root) {
+          if (node.nextSibling) { return node.nextSibling; }
+          node = node.parentNode;
+        }
+        return null;
+      }
+      return walker;
+    };
+  })();
+}
 // F7-A11Y (partial): deterministic accessibility snapshot for embedders.
 // Roles and accessible names for the common HTML semantics; the browser
 // crate's AccessKit backend consumes its own richer tree.
