@@ -52,6 +52,8 @@ pub(super) fn install_provider_apis(
     super::dom_node_extras::install_node_extras(heap, node_proto);
     install_accessor(heap, node_proto, "offsetWidth", Some(384), None);
     install_accessor(heap, node_proto, "offsetHeight", Some(385), None);
+    install_accessor(heap, node_proto, "__clientWidth", Some(1257), None);
+    install_accessor(heap, node_proto, "__clientHeight", Some(1258), None);
 
     install_accessor(heap, doc_obj, "cookie", Some(424), Some(425));
     install_accessor(heap, doc_obj, "readyState", Some(426), None);
@@ -102,15 +104,34 @@ pub(super) fn handle_provider_api(
     heap: &mut Heap,
 ) -> Value {
     match id {
+        1257 | 1258 => {
+            #[cfg(feature = "native-vm")]
+            if let Some(nid) = node_from(this_val, heap)
+                && let Some(provider) = state
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .layout
+                    .clone()
+            {
+                let guard = doc.lock().unwrap_or_else(PoisonError::into_inner);
+                if let Some(box_) = provider(&guard, nid) {
+                    let value = if id == 1257 {
+                        box_.content_box.2
+                    } else {
+                        box_.content_box.3
+                    };
+                    return Value::from_f64(f64::from(value));
+                }
+            }
+            let _ = (this_val, args);
+            Value::Int(0)
+        }
         380 => build_computed_style(args.first().copied(), state, doc, heap),
         381 => {
             let prop = args.first().map_or_else(String::new, |v| v.format(heap));
             let Value::Obj(oid) = this_val else {
                 return Value::Str(heap.intern(""));
             };
-            // Only string-valued own declarations are CSS properties:
-            // interface members (length: Int, getPropertyValue/toString:
-            // functions) must not leak through the getter.
             let pk = heap.intern(&prop);
             match heap.get_own_prop(oid, pk) {
                 Some(value @ Value::Str(_)) => value,
@@ -207,7 +228,6 @@ fn upsert_cookie(stored: &str, set_cookie: &str) -> String {
         .filter(|entry| !entry.is_empty())
         .map(ToOwned::to_owned)
         .collect();
-    // Replace in place (position preserved) or append when new.
     let existing = entries
         .iter()
         .position(|entry| entry.split('=').next().map(str::trim) == Some(name));
@@ -293,6 +313,30 @@ fn build_computed_style(
         for decl in raw.split(';').filter(|s| !s.trim().is_empty()) {
             if let Some((k, v)) = decl.split_once(':') {
                 pairs.push((k.trim().to_ascii_lowercase(), v.trim().to_owned()));
+            }
+        }
+    }
+    // CSSOM 6.6.1: width/height resolve to used values, never "auto".
+    #[cfg(feature = "native-vm")]
+    if let Some(provider) = state
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .layout
+        .clone()
+    {
+        let guard = doc.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(box_) = provider(&guard, nid) {
+            for (name, value) in &mut pairs {
+                if value == "auto" {
+                    let px = match name.as_str() {
+                        "width" => Some(box_.content_box.2),
+                        "height" => Some(box_.content_box.3),
+                        _ => None,
+                    };
+                    if let Some(px) = px {
+                        *value = format!("{px}px");
+                    }
+                }
             }
         }
     }

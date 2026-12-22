@@ -77,6 +77,7 @@ pub(super) fn install_node_prototype(heap: &mut Heap, global_obj: ObjId) -> ObjI
         ("insertAdjacentText", 1235),
         ("insertAdjacentElement", 1236),
         ("hasAttributes", 1237),
+        ("normalize", 1256),
         ("getAttributeNames", 1238),
         ("prepend", 603),
         ("append", 604),

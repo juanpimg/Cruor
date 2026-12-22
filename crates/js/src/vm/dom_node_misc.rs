@@ -6,7 +6,8 @@ use std::sync::{Arc, Mutex, PoisonError};
 use megi_core::{Attribute, Document, NodeId, NodeKind};
 
 use super::Vm;
-use super::dom_host_state::{NativeHostState, node_from, wrap_node};
+use super::dom_host_state::{NativeHostState, node_from, prop_by_name, wrap_node};
+use super::dom_interfaces::throw_named;
 use super::heap::Heap;
 use super::value::{ObjId, Value};
 
@@ -113,5 +114,83 @@ pub(super) fn pi_target(this_val: Value, doc: &Arc<Mutex<Document>>, vm: &mut Vm
     match target {
         Some(target) => Value::Str(vm.heap.intern(&target)),
         None => Value::Str(vm.heap.intern("")),
+    }
+}
+
+/// NamedNodeMap methods of the attributes snapshot (DOM 4.9): they run on
+/// the array, not on a node, so they are dispatched before node resolution.
+pub(super) fn named_node_map_method(
+    id: u16,
+    this_val: Value,
+    args: &[Value],
+    doc_mutex: &Arc<Mutex<Document>>,
+    vm: &mut super::Vm,
+) -> Option<Value> {
+    let lock = || doc_mutex.lock().unwrap_or_else(PoisonError::into_inner);
+    let heap = &mut vm.heap;
+    match id {
+        1259 => {
+            // DOM 4.9 NamedNodeMap.removeNamedItem(name): the removed Attr.
+            let name = args.first().map_or_else(String::new, |v| v.format(heap));
+            let attr_obj = match this_val {
+                Value::Obj(obj) => obj,
+                _ => return Some(Value::Null),
+            };
+            let owner = prop_by_name(attr_obj, "__owner", heap).and_then(|v| node_from(v, heap));
+            let Some(owner) = owner else {
+                return Some(Value::Null);
+            };
+            let mut doc = lock();
+            let value = doc
+                .try_node(owner)
+                .and_then(|n| n.as_element())
+                .and_then(|e| e.get_attribute(&doc, &name));
+            let Some(value) = value else {
+                drop(doc);
+                throw_named(vm, "NotFoundError", "The attribute is not present");
+                return Some(Value::Undefined);
+            };
+            doc.remove_attribute(owner, &name);
+            drop(doc);
+            let attr = heap.alloc_object(None);
+            let name_key = heap.intern("name");
+            let name_val = heap.intern(&name);
+            heap.set_prop(attr, name_key, Value::Str(name_val));
+            let value_key = heap.intern("value");
+            let value_val = heap.intern(&value);
+            heap.set_prop(attr, value_key, Value::Str(value_val));
+            Some(Value::Obj(attr))
+        }
+        1260 => {
+            // DOM 4.9 NamedNodeMap.getNamedItem(name): Attr or null.
+            let name = args.first().map_or_else(String::new, |v| v.format(heap));
+            let attr_obj = match this_val {
+                Value::Obj(obj) => obj,
+                _ => return Some(Value::Null),
+            };
+            let Some(owner) =
+                prop_by_name(attr_obj, "__owner", heap).and_then(|v| node_from(v, heap))
+            else {
+                return Some(Value::Null);
+            };
+            let value = {
+                let doc = lock();
+                doc.try_node(owner)
+                    .and_then(|n| n.as_element())
+                    .and_then(|e| e.get_attribute(&doc, &name))
+            };
+            let Some(value) = value else {
+                return Some(Value::Null);
+            };
+            let attr = heap.alloc_object(None);
+            let name_key = heap.intern("name");
+            let name_val = heap.intern(&name);
+            heap.set_prop(attr, name_key, Value::Str(name_val));
+            let value_key = heap.intern("value");
+            let value_val = heap.intern(&value);
+            heap.set_prop(attr, value_key, Value::Str(value_val));
+            Some(Value::Obj(attr))
+        }
+        _ => None,
     }
 }

@@ -14,6 +14,33 @@ use super::dom_node_misc::wrap_opt;
 use super::heap::Heap;
 use super::value::{ObjId, Value};
 
+/// Merges adjacent Text children of `nid` (and recursively its subtrees),
+/// removing empty Text nodes (DOM 4.4 normalize).
+fn normalize_subtree(doc: &mut Document, nid: NodeId) {
+    let children: Vec<NodeId> = doc.children_ids(nid).collect();
+    let mut last_text: Option<NodeId> = None;
+    for child in children {
+        match doc.try_node(child).map(|n| n.kind.clone()) {
+            Some(NodeKind::Text(units)) => {
+                if units.is_empty() {
+                    let _ = doc.remove_child(nid, child);
+                } else if let Some(prev) = last_text {
+                    let mut merged = doc.text_content_units(prev);
+                    merged.extend_from_slice(&units);
+                    let _ = doc.set_text_content_units(prev, &merged);
+                    let _ = doc.remove_child(nid, child);
+                } else {
+                    last_text = Some(child);
+                }
+            }
+            _ => {
+                last_text = None;
+                normalize_subtree(doc, child);
+            }
+        }
+    }
+}
+
 /// Handles the ids owned by this module; `None` means "not mine".
 #[allow(clippy::too_many_arguments)]
 pub(super) fn call_extended(
@@ -51,6 +78,9 @@ pub(super) fn call_extended(
         }
         let array = vm.heap.alloc_array(funcs);
         return Some(Value::Obj(array));
+    }
+    if matches!(id, 1259 | 1260) {
+        return super::dom_node_misc::named_node_map_method(id, this_val, args, doc_mutex, vm);
     }
     let nid = node_from(this_val, &vm.heap)?;
     if id == 340 {
@@ -167,7 +197,30 @@ pub(super) fn call_extended(
                     })
                     .unwrap_or_default()
             };
-            Value::Obj(heap.alloc_array(entries))
+            let array = heap.alloc_array(entries);
+            // NamedNodeMap.removeNamedItem needs the owning element: keep it
+            // on the snapshot (non-enumerable) and remove the real attribute.
+            let owner = {
+                let doc = lock();
+                wrap_node_in(&doc, nid, node_proto, heap)
+            };
+            let owner_key = heap.intern("__owner");
+            heap.set_prop(array, owner_key, owner);
+            heap.set_enumerable(array, owner_key, false);
+            let remove_key = heap.intern("removeNamedItem");
+            heap.set_prop(array, remove_key, Value::NativeFunc(1259));
+            heap.set_enumerable(array, remove_key, false);
+            let get_key = heap.intern("getNamedItem");
+            heap.set_prop(array, get_key, Value::NativeFunc(1260));
+            heap.set_enumerable(array, get_key, false);
+            Value::Obj(array)
+        }
+        1256 => {
+            // DOM 4.4 Node.normalize(): merge adjacent Text children and
+            // drop empty ones, recursively.
+            let mut doc = lock();
+            normalize_subtree(&mut doc, nid);
+            Value::Undefined
         }
         1252 | 1253 => {
             // DOM 4.9 getAttributeNode/removeAttributeNode: Attr is a plain

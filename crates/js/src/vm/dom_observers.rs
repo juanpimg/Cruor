@@ -286,8 +286,23 @@ pub(super) fn handle_observer_method(
     };
     match id {
         614 => {
-            // observe(target, options)
-            let Some(target) = args.first().and_then(|v| node_from(*v, &vm.heap)) else {
+            // observe(target, options). WHATWG DOM: document is a Node, so
+            // observing it watches its root (real sites pass document).
+            let mut target = None;
+            if let Some(Value::Obj(obj)) = args.first().copied() {
+                let doc_obj = state.lock().unwrap_or_else(PoisonError::into_inner).doc_obj;
+                if obj == doc_obj {
+                    let root = doc.lock().unwrap_or_else(PoisonError::into_inner).root();
+                    let key = vm.heap.intern("__megi_node");
+                    vm.heap
+                        .set_prop(obj, key, Value::from_f64(f64::from(root.get())));
+                    target = Some(root);
+                }
+            }
+            if target.is_none() {
+                target = args.first().and_then(|v| node_from(*v, &vm.heap));
+            }
+            let Some(target) = target else {
                 throw_named(
                     vm,
                     "TypeError",

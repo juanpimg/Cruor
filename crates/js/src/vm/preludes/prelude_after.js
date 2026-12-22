@@ -89,29 +89,37 @@ if (typeof Element !== 'undefined' && Element.prototype) {
     }
     return nodes;
   }
+  // Each body is self-contained: a captured helper was resolving as
+  // undefined when the closure was invoked from a later task.
   if (typeof Element.prototype.before !== 'function') {
     Element.prototype.before = function () {
       var parent = this.parentNode;
       if (!parent) return;
-      var nodes = toChildNodes(arguments);
-      for (var i = 0; i < nodes.length; i++) parent.insertBefore(nodes[i], this);
+      for (var i = 0; i < arguments.length; i++) {
+        var v = arguments[i];
+        parent.insertBefore(typeof v === 'string' ? document.createTextNode(v) : v, this);
+      }
     };
   }
   if (typeof Element.prototype.after !== 'function') {
     Element.prototype.after = function () {
       var parent = this.parentNode;
       if (!parent) return;
-      var nodes = toChildNodes(arguments);
       var ref = this.nextSibling;
-      for (var i = 0; i < nodes.length; i++) parent.insertBefore(nodes[i], ref);
+      for (var i = 0; i < arguments.length; i++) {
+        var v = arguments[i];
+        parent.insertBefore(typeof v === 'string' ? document.createTextNode(v) : v, ref);
+      }
     };
   }
   if (typeof Element.prototype.replaceWith !== 'function') {
     Element.prototype.replaceWith = function () {
       var parent = this.parentNode;
       if (!parent) return;
-      var nodes = toChildNodes(arguments);
-      for (var i = 0; i < nodes.length; i++) parent.insertBefore(nodes[i], this);
+      for (var i = 0; i < arguments.length; i++) {
+        var v = arguments[i];
+        parent.insertBefore(typeof v === 'string' ? document.createTextNode(v) : v, this);
+      }
       parent.removeChild(this);
     };
   }
@@ -1481,6 +1489,56 @@ if (typeof Element !== 'undefined' && Element.prototype &&
     }
   });
 }
+// HTML 4.4.2 innerText: rendered-text approximation over textContent.
+if (typeof Element !== 'undefined' && Element.prototype &&
+    !Object.getOwnPropertyDescriptor(Element.prototype, 'innerText')) {
+  Object.defineProperty(Element.prototype, 'innerText', {
+    configurable: true,
+    get: function () { return this.textContent; },
+    set: function (value) { this.textContent = String(value); }
+  });
+}
+globalThis.__elementAtPrelude = typeof Element;
+// DOM 4.4 Node.normalize(): merge adjacent Text nodes, drop empty ones.
+if (typeof Node !== 'undefined' && Node.prototype && typeof Node.prototype.normalize !== 'function') {
+  Node.prototype.normalize = function () {
+    var kids = [];
+    var child = this.firstChild;
+    while (child) { kids.push(child); child = child.nextSibling; }
+    var lastText = null;
+    for (var i = 0; i < kids.length; i += 1) {
+      var k = kids[i];
+      if (k.nodeType === 3) {
+        if (k.data === '') {
+          this.removeChild(k);
+        } else if (lastText) {
+          lastText.data = lastText.data + k.data;
+          this.removeChild(k);
+        } else {
+          lastText = k;
+        }
+      } else {
+        lastText = null;
+        if (typeof k.normalize === 'function') { k.normalize(); }
+      }
+    }
+  };
+}
+// DOM 4.2.6 ParentNode.replaceWith(...nodes): insert before this, then drop it.
+if (typeof Element !== 'undefined' && Element.prototype &&
+    typeof Element.prototype.replaceWith !== 'function') {
+  Element.prototype.replaceWith = function () {
+    var parent = this.parentNode;
+    if (!parent) { return; }
+    var doc = this.ownerDocument || document;
+    for (var i = 0; i < arguments.length; i += 1) {
+      var arg = arguments[i];
+      var node = arg && arg.nodeType ? arg : doc.createTextNode(String(arg));
+      parent.insertBefore(node, this);
+    }
+    parent.removeChild(this);
+  };
+}
 // F7-A11Y (partial): deterministic accessibility snapshot for embedders.
 // Roles and accessible names for the common HTML semantics; the browser
 // crate's AccessKit backend consumes its own richer tree.
@@ -1527,7 +1585,12 @@ if (typeof Element !== 'undefined' && Element.prototype) {
     ['offsetWidth','offsetHeight','scrollWidth','scrollHeight','clientWidth','clientHeight'].forEach(function (p) {
       if (typeof Object.getOwnPropertyDescriptor(Element.prototype, p) === 'undefined') {
         Object.defineProperty(Element.prototype, p, {
-          get: function () { var r = this.getBoundingClientRect ? this.getBoundingClientRect() : { width: 0, height: 0 }; return p.indexOf('Width') >= 0 ? r.width : r.height; },
+          get: function () {
+            var native = p === 'clientWidth' ? this.__clientWidth : (p === 'clientHeight' ? this.__clientHeight : undefined);
+            if (typeof native === 'number') { return native; }
+            var r = this.getBoundingClientRect ? this.getBoundingClientRect() : { width: 0, height: 0 };
+            return p.indexOf('Width') >= 0 ? r.width : r.height;
+          },
           configurable: true
         });
       }

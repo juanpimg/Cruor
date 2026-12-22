@@ -457,11 +457,7 @@ pub(super) fn dataset_dynamic_get(
 }
 
 /// Removes the data-* attribute behind a delete on the dataset map.
-pub(super) fn dataset_dynamic_delete(
-    doc: &Arc<Mutex<Document>>,
-    nid: NodeId,
-    name: &str,
-) -> bool {
+pub(super) fn dataset_dynamic_delete(doc: &Arc<Mutex<Document>>, nid: NodeId, name: &str) -> bool {
     let attr = dataset_attr_name(name);
     let mut guard = doc.lock().unwrap_or_else(PoisonError::into_inner);
     guard.remove_attribute(nid, &attr);

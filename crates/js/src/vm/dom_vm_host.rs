@@ -167,14 +167,16 @@ impl VmHost for WebDomHost {
             id @ 1245..=1251 => {
                 super::dom_location::handle_location_component(id, &self.host_state, &mut vm.heap)
             }
-            id @ (380..=400 | 421..=426 | 470) => super::dom_providers::handle_provider_api(
-                id,
-                this_val,
-                args,
-                &self.host_state,
-                &self.doc,
-                &mut vm.heap,
-            ),
+            id @ (380..=400 | 421..=426 | 470 | 1257..=1258) => {
+                super::dom_providers::handle_provider_api(
+                    id,
+                    this_val,
+                    args,
+                    &self.host_state,
+                    &self.doc,
+                    &mut vm.heap,
+                )
+            }
             id @ (560..=562) => super::dom_node_extras::handle_client_rect_api(
                 id,
                 this_val,
@@ -396,7 +398,6 @@ impl VmHost for WebDomHost {
                     .is_some()
             }) =>
             {
-                // WHATWG DOM §4.4.6: cloning a ShadowRoot is a NotSupportedError.
                 super::dom_interfaces::throw_named(
                     vm,
                     "NotSupportedError",
@@ -414,7 +415,6 @@ impl VmHost for WebDomHost {
             ),
         };
         super::dom_media_api::ensure_media_for_result(vm, &self.doc, &self.host_state, result);
-        // WHATWG DOM §4.8.4: redistributed slots get slotchange.
         if super::slotchange::may_change_distribution(id) {
             super::slotchange::queue_slotchange_events(
                 vm,
