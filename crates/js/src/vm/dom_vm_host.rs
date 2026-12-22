@@ -42,7 +42,6 @@ impl VmHost for WebDomHost {
             332 => super::dom_event_fields::add_listener(vm, &self.host_state, this_val, args),
             334 => super::dom_event_fields::remove_listener(vm, &self.host_state, this_val, args),
             333 => {
-                // dispatchEvent: capture/at-target/bubble (DOM §2.9).
                 if let Some(Value::Obj(ev_oid)) = args.first().copied()
                     && !super::dom_event_ctor::is_dispatchable_object(vm, ev_oid)
                 {
@@ -71,7 +70,6 @@ impl VmHost for WebDomHost {
                                     .is_some_and(|v| v.to_bool(&vm.heap));
                             Some((target, ev_oid, ty, bubbles))
                         }
-                        // Legacy string form: synthesize a minimal event.
                         other => {
                             let ty = other.map_or_else(String::new, |v| v.format(&vm.heap));
                             if ty.is_empty() {
@@ -105,7 +103,6 @@ impl VmHost for WebDomHost {
                 }
             }
             352..=361 => {
-                // Sandboxed opaque-origin documents cannot access storage.
                 if self
                     .host_state
                     .lock()
