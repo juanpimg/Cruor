@@ -1104,6 +1104,145 @@ if (typeof document !== 'undefined' && document.fonts && typeof EventTarget === 
     try { Object.setPrototypeOf(document.fonts, FontFaceSet.prototype); } catch (_e) {}
   }
 }
+// CSS Font Loading 2-4: FontFace and the FontFaceSet collection surface.
+(function () {
+  if (typeof document === 'undefined' || !document.fonts) { return; }
+  var fonts = document.fonts;
+  var userFaces = [];
+
+  if (typeof globalThis.FontFace !== 'function' || !globalThis.FontFace.prototype.__isFace) {
+    var FontFace = function (family, source, descriptors) {
+      if (!(this instanceof FontFace)) {
+        throw new TypeError("Constructor FontFace requires 'new'");
+      }
+      this.family = String(family);
+      this.source = String(source);
+      this.status = 'unloaded';
+      this.__descriptors = descriptors || {};
+      this.loaded = Promise.resolve(this);
+    };
+    FontFace.prototype.load = function () {
+      var face = this;
+      var local = /^local\((['"]?)(.*)\1\)$/.exec(this.source);
+      var available = local !== null &&
+        typeof __megiFontAvailable === 'function' &&
+        __megiFontAvailable(local[2]);
+      if (available) {
+        this.status = 'loaded';
+        this.loaded = Promise.resolve(this);
+      } else {
+        this.status = 'error';
+        var error = new Error('NetworkError: the font source could not be loaded');
+        error.name = 'NetworkError';
+        this.loaded = Promise.reject(error);
+      }
+      return this.loaded.then(function (value) { return value; }, function (reason) {
+        var rejected = new Error(String(reason && reason.message || reason));
+        rejected.name = 'NetworkError';
+        throw rejected;
+      });
+    };
+    FontFace.prototype.__isFace = true;
+    globalThis.FontFace = FontFace;
+  }
+
+  function cssFaces() {
+    if (typeof __megiDeclaredFonts !== 'function') { return []; }
+    var out = [];
+    var declared = __megiDeclaredFonts();
+    for (var i = 0; i < declared.length; i += 1) {
+      var d = declared[i];
+      var face = new FontFace(d.family, d.source);
+      face.status = 'unloaded';
+      face.__cssConnected = true;
+      face.__unicodeRanges = d.unicode_ranges || [];
+      out.push(face);
+    }
+    return out;
+  }
+  function allFaces() { return cssFaces().concat(userFaces); }
+  function findFace(face) {
+    for (var i = 0; i < userFaces.length; i += 1) {
+      if (userFaces[i] === face) { return i; }
+    }
+    return -1;
+  }
+
+  Object.defineProperty(fonts, 'size', {
+    configurable: true,
+    get: function () { return allFaces().length; }
+  });
+  fonts.add = function (face) {
+    if (!face || !face.__isFace) { throw new TypeError('add() expects a FontFace'); }
+    if (face.__cssConnected) {
+      var error = new Error('InvalidModificationError: CSS-connected faces cannot be modified');
+      error.name = 'InvalidModificationError';
+      throw error;
+    }
+    if (findFace(face) < 0) { userFaces.push(face); }
+    return fonts;
+  };
+  fonts.delete = function (face) {
+    if (face && face.__cssConnected) { return false; }
+    var at = findFace(face);
+    if (at < 0) { return false; }
+    userFaces.splice(at, 1);
+    return true;
+  };
+  fonts.clear = function () { userFaces.length = 0; };
+  fonts.has = function (face) {
+    return findFace(face) >= 0 || (face && face.__cssConnected === true);
+  };
+  fonts.forEach = function (callback, thisArg) {
+    var faces = allFaces();
+    for (var i = 0; i < faces.length; i += 1) {
+      callback.call(thisArg, faces[i], faces[i], fonts);
+    }
+  };
+  fonts.values = function () { return allFaces()[Symbol.iterator](); };
+  fonts.keys = function () { return allFaces()[Symbol.iterator](); };
+  fonts.entries = function () { return allFaces().map(function (f) { return [f, f]; })[Symbol.iterator](); };
+  fonts[Symbol.iterator] = function () { return allFaces()[Symbol.iterator](); };
+
+  function dispatch(type, faces) {
+    var event = { type: type, fontfaces: faces, target: fonts };
+    fonts.dispatchEvent(event);
+    var handler = fonts['on' + type];
+    if (typeof handler === 'function') { handler.call(fonts, event); }
+  }
+  fonts.onloading = null;
+  fonts.onloadingdone = null;
+  fonts.onloadingerror = null;
+  var nativeLoad = fonts.load;
+  fonts.load = function (font) {
+    var matching = allFaces();
+    var failed = [];
+    for (var i = 0; i < matching.length; i += 1) {
+      var face = matching[i];
+      if (face.status === 'unloaded' && typeof face.load === 'function') {
+        face.load().then(function () {}, function () {});
+      }
+      if (face.status === 'error') { failed.push(face); }
+    }
+    if (typeof nativeLoad === 'function') { nativeLoad.call(fonts, font); }
+    dispatch('loadingdone', []);
+    if (failed.length) { dispatch('loadingerror', failed); }
+    return Promise.resolve([]);
+  };
+
+  var nativeCheck = fonts.check;
+  fonts.check = function (font, text) {
+    var shorthand = String(font == null ? '' : font).trim();
+    // A font shorthand needs a size token; 'not a font' has none (CSS Fonts 3 2).
+    if (!/(^|[\s])(italic|oblique|small-caps|bold|bolder|lighter|[1-9]00)([\s]|$)/.test(shorthand) &&
+        !/(^|[\s])[0-9.]+([a-z%]*)([\s/]|$)/.test(shorthand)) {
+      var error = new Error('SyntaxError: could not parse font shorthand');
+      error.name = 'SyntaxError';
+      throw error;
+    }
+    return typeof nativeCheck === 'function' ? nativeCheck.call(fonts, font, text) : true;
+  };
+})();
 // F7-A11Y (partial): deterministic accessibility snapshot for embedders.
 // Roles and accessible names for the common HTML semantics; the browser
 // crate's AccessKit backend consumes its own richer tree.
