@@ -25,11 +25,8 @@ mod slotted_tests {
         let host = doc.create_element(Namespace::Html, "div", Vec::new());
         doc.append_child(html, host);
         let root = doc.attach_shadow(host, mode).unwrap();
-        let slot = doc.create_element(
-            Namespace::Html,
-            "slot",
-            vec![Attribute::new("class", "named")],
-        );
+        let named_class = Attribute::new(doc.name_pool_mut(), "class", "named");
+        let slot = doc.create_element(Namespace::Html, "slot", vec![named_class]);
         doc.append_child(root, slot);
         let span = doc.create_element(Namespace::Html, "span", Vec::new());
         let bold = doc.create_element(Namespace::Html, "b", Vec::new());

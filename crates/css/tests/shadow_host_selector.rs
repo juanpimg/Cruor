@@ -9,14 +9,16 @@
 use megi_core::{Attribute, Document, Namespace, NodeId};
 use megi_css::{Specificity, parse_selectors};
 
-fn shadow_host_marker() -> Attribute {
-    Attribute::new("data-megi-shadow-host".to_owned(), "open".to_owned())
-}
+const SHADOW_HOST_MARKER: (&str, &str) = ("data-megi-shadow-host", "open");
 
-fn document_with(element_name: &str, attributes: Vec<Attribute>) -> (Document, NodeId) {
+fn document_with(element_name: &str, attributes: &[(&str, &str)]) -> (Document, NodeId) {
     let mut doc = Document::new();
     let html = doc.create_element(Namespace::Html, "html".to_owned(), vec![]);
     let body = doc.create_element(Namespace::Html, "body".to_owned(), vec![]);
+    let attributes = attributes
+        .iter()
+        .map(|&(name, value)| Attribute::new(doc.name_pool_mut(), name, value))
+        .collect();
     let element = doc.create_element(Namespace::Html, element_name.to_owned(), attributes);
     doc.append_child(doc.root(), html);
     doc.append_child(html, body);
@@ -37,8 +39,8 @@ fn host_pseudo_class_parses_with_pseudo_class_specificity() {
 
 #[test]
 fn host_matches_only_marked_shadow_hosts() {
-    let (doc, host) = document_with("my-widget", vec![shadow_host_marker()]);
-    let (plain_doc, plain) = document_with("my-widget", vec![]);
+    let (doc, host) = document_with("my-widget", &[SHADOW_HOST_MARKER]);
+    let (plain_doc, plain) = document_with("my-widget", &[]);
     let selector = parse_selectors(":host");
     assert!(
         selector.matches(&doc, host),
@@ -52,14 +54,8 @@ fn host_matches_only_marked_shadow_hosts() {
 
 #[test]
 fn host_functional_argument_filters_the_host() {
-    let (doc, host) = document_with(
-        "my-widget",
-        vec![
-            shadow_host_marker(),
-            Attribute::new("class".to_owned(), "card wide".to_owned()),
-        ],
-    );
-    let (plain_doc, plain) = document_with("my-widget", vec![shadow_host_marker()]);
+    let (doc, host) = document_with("my-widget", &[SHADOW_HOST_MARKER, ("class", "card wide")]);
+    let (plain_doc, plain) = document_with("my-widget", &[SHADOW_HOST_MARKER]);
     let matching = parse_selectors(":host(.card)");
     assert!(matching.matches(&doc, host));
     assert!(!matching.matches(&plain_doc, plain));

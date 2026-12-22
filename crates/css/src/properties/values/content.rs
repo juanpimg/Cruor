@@ -231,7 +231,7 @@ impl Content {
                 ContentItem::String(s) => out.push_str(s),
                 ContentItem::Attr(name) => {
                     if let Some(el) = element
-                        && let Some(val) = el.get_attribute(name)
+                        && let Some(val) = el.get_attribute(doc, name)
                     {
                         out.push_str(&val);
                     }

@@ -52,7 +52,7 @@ fn node_id_for_id(out: &RenderOutput, wanted: &str) -> megi_core::NodeId {
             out.document
                 .node(*id)
                 .as_element()
-                .and_then(|el| el.get_attribute("id"))
+                .and_then(|el| el.get_attribute(&out.document, "id"))
                 .is_some_and(|id| id == wanted)
         })
         .unwrap_or_else(|| panic!("no element with id {wanted}"))

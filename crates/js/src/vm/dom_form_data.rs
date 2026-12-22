@@ -95,7 +95,7 @@ fn is_barred(doc: &Document, nid: megi_core::NodeId) -> bool {
         let Some(fieldset) = doc.try_node(anc).and_then(|n| n.as_element()) else {
             continue;
         };
-        if fieldset.get_attribute("disabled").is_none() {
+        if fieldset.get_attribute(doc, "disabled").is_none() {
             continue;
         }
         // First legend element child of this fieldset.
@@ -178,10 +178,10 @@ pub(super) fn create_form_data(
             let tag = guard.name_str(el.local_name).to_ascii_lowercase();
             let is_submitter = Some(nid) == submitter;
             if is_submitter && matches!(tag.as_str(), "button" | "input") {
-                if let Some(name) = el.get_attribute("name").filter(|n| !n.is_empty()) {
+                if let Some(name) = el.get_attribute(&guard, "name").filter(|n| !n.is_empty()) {
                     entries.push((
                         name.to_owned(),
-                        el.get_attribute("value").unwrap_or_default(),
+                        el.get_attribute(&guard, "value").unwrap_or_default(),
                     ));
                 }
                 continue;
@@ -189,11 +189,11 @@ pub(super) fn create_form_data(
             if !matches!(tag.as_str(), "input" | "textarea" | "select") {
                 continue;
             }
-            let Some(name) = el.get_attribute("name").filter(|n| !n.is_empty()) else {
+            let Some(name) = el.get_attribute(&guard, "name").filter(|n| !n.is_empty()) else {
                 continue;
             };
             let name = name.to_owned();
-            if el.get_attribute("disabled").is_some() || is_barred(&guard, nid) {
+            if el.get_attribute(&guard, "disabled").is_some() || is_barred(&guard, nid) {
                 continue;
             }
             // Script-set current value/checkedness (wrapper shadows) win
@@ -220,17 +220,17 @@ pub(super) fn create_form_data(
                     entries.push((name, current_value.unwrap()));
                 }
                 "select" => {
-                    let multiple = el.get_attribute("multiple").is_some();
+                    let multiple = el.get_attribute(&guard, "multiple").is_some();
                     let options: Vec<(String, bool)> = guard
                         .descendants(nid)
                         .filter(|&child| local_name(&guard, child) == "option")
                         .map(|child| {
                             let opt = guard.try_node(child).and_then(|n| n.as_element());
                             let value = opt
-                                .and_then(|o| o.get_attribute("value"))
+                                .and_then(|o| o.get_attribute(&guard, "value"))
                                 .unwrap_or_else(|| guard.text_content(child));
                             let selected =
-                                opt.is_some_and(|o| o.get_attribute("selected").is_some());
+                                opt.is_some_and(|o| o.get_attribute(&guard, "selected").is_some());
                             (value, selected)
                         })
                         .collect();
@@ -246,28 +246,30 @@ pub(super) fn create_form_data(
                 }
                 _ => {
                     let ty = el
-                        .get_attribute("type")
+                        .get_attribute(&guard, "type")
                         .unwrap_or_else(|| "text".to_owned())
                         .to_ascii_lowercase();
                     match ty.as_str() {
                         "submit" | "button" | "reset" | "file" | "image" => continue,
                         "checkbox" | "radio" => {
                             let checked = current_checked
-                                .unwrap_or_else(|| el.get_attribute("checked").is_some());
+                                .unwrap_or_else(|| el.get_attribute(&guard, "checked").is_some());
                             if !checked {
                                 continue;
                             }
                             entries.push((
                                 name,
                                 current_value.unwrap_or_else(|| {
-                                    el.get_attribute("value").unwrap_or_else(|| "on".to_owned())
+                                    el.get_attribute(&guard, "value")
+                                        .unwrap_or_else(|| "on".to_owned())
                                 }),
                             ));
                         }
                         _ => entries.push((
                             name,
-                            current_value
-                                .unwrap_or_else(|| el.get_attribute("value").unwrap_or_default()),
+                            current_value.unwrap_or_else(|| {
+                                el.get_attribute(&guard, "value").unwrap_or_default()
+                            }),
                         )),
                     }
                 }

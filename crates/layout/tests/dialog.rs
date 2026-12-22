@@ -7,7 +7,7 @@ use megi_layout::{LayoutBox, Rect, layout_document};
 fn elem(doc: &mut Document, parent: NodeId, tag: &str, attrs: &[(&str, &str)]) -> NodeId {
     let attrs = attrs
         .iter()
-        .map(|(name, value)| Attribute::new(*name, *value))
+        .map(|(name, value)| Attribute::new(doc.name_pool_mut(), *name, *value))
         .collect();
     let id = doc.create_element(Namespace::Html, tag, attrs);
     doc.append_child(parent, id);

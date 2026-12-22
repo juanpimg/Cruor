@@ -259,7 +259,7 @@ impl<'a> BaseStyles<'a> {
             }
             let element = self.doc.node(id).as_element().unwrap();
             let inline = element
-                .get_attribute("style")
+                .get_attribute(self.doc, "style")
                 .map(|v| crate::parse_inline_style(&v));
             let cascaded = crate::cascade::resolve_cascaded_properties_base(
                 self.doc,

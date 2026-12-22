@@ -40,26 +40,14 @@ fn fixture() -> Fixture {
     let mut doc = Document::new();
     let html = doc.create_element(Namespace::Html, "html", vec![]);
     let body = doc.create_element(Namespace::Html, "body", vec![]);
-    let hidden = doc.create_element(
-        Namespace::Html,
-        "div",
-        vec![Attribute::new("class", "hidden")],
-    );
-    let hidden_p = doc.create_element(
-        Namespace::Html,
-        "p",
-        vec![Attribute::new("class", "target")],
-    );
-    let hidden_span = doc.create_element(
-        Namespace::Html,
-        "span",
-        vec![Attribute::new("class", "deep")],
-    );
-    let visible = doc.create_element(
-        Namespace::Html,
-        "p",
-        vec![Attribute::new("class", "visible")],
-    );
+    let class_hidden = Attribute::new(doc.name_pool_mut(), "class", "hidden");
+    let hidden = doc.create_element(Namespace::Html, "div", vec![class_hidden]);
+    let class_target = Attribute::new(doc.name_pool_mut(), "class", "target");
+    let hidden_p = doc.create_element(Namespace::Html, "p", vec![class_target]);
+    let class_deep = Attribute::new(doc.name_pool_mut(), "class", "deep");
+    let hidden_span = doc.create_element(Namespace::Html, "span", vec![class_deep]);
+    let class_visible = Attribute::new(doc.name_pool_mut(), "class", "visible");
+    let visible = doc.create_element(Namespace::Html, "p", vec![class_visible]);
     doc.append_child(doc.root(), html);
     doc.append_child(html, body);
     doc.append_child(body, hidden);

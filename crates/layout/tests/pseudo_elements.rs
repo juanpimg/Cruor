@@ -9,12 +9,7 @@ use megi_layout::{
 fn elem(doc: &mut Document, parent: NodeId, tag: &str, attrs: Vec<(&str, &str)>) -> NodeId {
     let attrs = attrs
         .into_iter()
-        .map(|(k, v)| Attribute {
-            namespace: Namespace::None,
-            prefix: None,
-            local_name: k.to_string(),
-            value: v.encode_utf16().collect(),
-        })
+        .map(|(k, v)| Attribute::with_units(doc.name_pool_mut(), k, v.encode_utf16().collect()))
         .collect();
     let id = doc.create_element(Namespace::Html, tag, attrs);
     doc.append_child(parent, id);

@@ -275,11 +275,12 @@ pub fn clear_focus_markers(document: &mut Document) -> bool {
         else {
             continue;
         };
-        if !element.get_attribute(FOCUS_ATTR).is_some() {
+        if !element.get_attribute(document, FOCUS_ATTR).is_some() {
             continue;
         }
         let mut next = element.clone();
-        next.attributes.retain(|attr| attr.local_name != FOCUS_ATTR);
+        next.attributes
+            .retain(|attr| document.name_str(attr.local_name) != FOCUS_ATTR);
         *document
             .node_mut(node_id)
             .as_element_mut()
@@ -303,11 +304,13 @@ pub fn patch_focus_node(document: &mut Document, node_id: NodeId, focus: bool) -
         return false;
     };
     let mut next = element;
-    let has = next.get_attribute(FOCUS_ATTR).is_some();
+    let has = next.get_attribute(document, FOCUS_ATTR).is_some();
     if focus && !has {
-        next.set_attribute(Attribute::new(FOCUS_ATTR, ""), true);
+        let attr = Attribute::new(document.name_pool_mut(), FOCUS_ATTR, "");
+        next.set_attribute(document, attr, true);
     } else if !focus && has {
-        next.attributes.retain(|attr| attr.local_name != FOCUS_ATTR);
+        next.attributes
+            .retain(|attr| document.name_str(attr.local_name) != FOCUS_ATTR);
     } else {
         return false;
     }
@@ -338,7 +341,7 @@ pub fn patch_control(
             .as_element()
             .expect("element node from element_ids");
         let is_target = element
-            .get_attribute(FORM_ID_ATTR)
+            .get_attribute(document, FORM_ID_ATTR)
             .and_then(|value| value.parse::<u32>().ok())
             == Some(form_id);
         if is_target {
@@ -348,18 +351,21 @@ pub fn patch_control(
         let mut element_changed = false;
         if is_target {
             if let Some(value) = value
-                && next.get_attribute("value").as_deref() != Some(value)
+                && next.get_attribute(document, "value").as_deref() != Some(value)
             {
-                next.set_attribute(Attribute::new("value", value), true);
+                let attr = Attribute::new(document.name_pool_mut(), "value", value);
+                next.set_attribute(document, attr, true);
                 element_changed = true;
             }
             if let Some(checked) = checked {
-                let has = next.get_attribute("checked").is_some();
+                let has = next.get_attribute(document, "checked").is_some();
                 if has != checked {
                     if checked {
-                        next.set_attribute(Attribute::new("checked", ""), true);
+                        let attr = Attribute::new(document.name_pool_mut(), "checked", "");
+                        next.set_attribute(document, attr, true);
                     } else {
-                        next.attributes.retain(|attr| attr.local_name != "checked");
+                        next.attributes
+                            .retain(|attr| document.name_str(attr.local_name) != "checked");
                     }
                     element_changed = true;
                 }
@@ -368,12 +374,14 @@ pub fn patch_control(
         let should_focus = is_target && focus;
         let should_be_active = is_target && active;
         for (attribute, wanted) in [(FOCUS_ATTR, should_focus), (ACTIVE_ATTR, should_be_active)] {
-            let has = next.get_attribute(attribute).is_some();
+            let has = next.get_attribute(document, attribute).is_some();
             if wanted && !has {
-                next.set_attribute(Attribute::new(attribute, ""), true);
+                let attr = Attribute::new(document.name_pool_mut(), attribute, "");
+                next.set_attribute(document, attr, true);
                 element_changed = true;
             } else if !wanted && has {
-                next.attributes.retain(|attr| attr.local_name != attribute);
+                next.attributes
+                    .retain(|attr| document.name_str(attr.local_name) != attribute);
                 element_changed = true;
             }
         }

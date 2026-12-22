@@ -102,7 +102,7 @@ pub(super) fn route_element(
             document
                 .node(node)
                 .as_element()
-                .and_then(|element| element.get_attribute(name))
+                .and_then(|element| element.get_attribute(document, name))
                 .map(|value| Value::String(value.to_owned()))
                 .unwrap_or(Value::Null)
         }),
@@ -132,12 +132,13 @@ pub(super) fn route_element(
             let disabled = document
                 .node(node)
                 .as_element()
-                .is_some_and(|element| element.has_attribute("disabled"));
+                .is_some_and(|element| element.has_attribute(document, "disabled"));
             Value::Bool(!disabled)
         }),
         ("GET", ["selected"]) => read(session, element_id, |document, node| {
             let selected = document.node(node).as_element().is_some_and(|element| {
-                element.has_attribute("selected") || element.has_attribute("checked")
+                element.has_attribute(document, "selected")
+                    || element.has_attribute(document, "checked")
             });
             Value::Bool(selected)
         }),
@@ -166,15 +167,15 @@ fn property(document: &Document, node: NodeId, name: &str) -> Value {
     };
     match name {
         "value" => element
-            .get_attribute("value")
+            .get_attribute(document, "value")
             .map(|value| Value::String(value.to_owned()))
             .unwrap_or_else(|| Value::String(document.text_content(node))),
-        "checked" => Value::Bool(element.has_attribute("checked")),
-        "selected" => Value::Bool(element.has_attribute("selected")),
-        "disabled" => Value::Bool(element.has_attribute("disabled")),
+        "checked" => Value::Bool(element.has_attribute(document, "checked")),
+        "selected" => Value::Bool(element.has_attribute(document, "selected")),
+        "disabled" => Value::Bool(element.has_attribute(document, "disabled")),
         "textContent" => Value::String(document.text_content(node)),
         _ => element
-            .get_attribute(name)
+            .get_attribute(document, name)
             .map(|value| Value::String(value.to_owned()))
             .unwrap_or(Value::Null),
     }

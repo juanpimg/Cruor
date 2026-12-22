@@ -41,7 +41,7 @@ fn media_nodes(document: &Document) -> Vec<NodeId> {
 }
 
 fn resolve_media_source(document: &Document, node: NodeId, el: &ElementData) -> String {
-    if let Some(src) = el.get_attribute("src")
+    if let Some(src) = el.get_attribute(document, "src")
         && !src.trim().is_empty()
     {
         return src.trim().to_owned();
@@ -53,13 +53,13 @@ fn resolve_media_source(document: &Document, node: NodeId, el: &ElementData) -> 
         if document.name_str(c.local_name) != "source" {
             continue;
         }
-        let Some(src) = c.get_attribute("src") else {
+        let Some(src) = c.get_attribute(document, "src") else {
             continue;
         };
         if src.trim().is_empty() {
             continue;
         }
-        let mime = c.get_attribute("type").unwrap_or_default();
+        let mime = c.get_attribute(document, "type").unwrap_or_default();
         if mime.trim().is_empty() || !can_play_type(&mime).is_empty() {
             return src.trim().to_owned();
         }
@@ -110,8 +110,8 @@ fn fetch_bytes(url_str: &str, ctx: &mut MediaFetch<'_>) -> Option<(String, Vec<u
 /// so the resource is not fetched. The keyword is an ASCII case-insensitive match and
 /// surrounding whitespace is ignored; a missing attribute or any other value keeps the
 /// eager fetch this engine performs to seed `duration`/`readyState`.
-fn preloads_nothing(el: &ElementData) -> bool {
-    el.get_attribute("preload")
+fn preloads_nothing(document: &Document, el: &ElementData) -> bool {
+    el.get_attribute(document, "preload")
         .is_some_and(|value| value.trim().eq_ignore_ascii_case("none"))
 }
 
@@ -128,7 +128,7 @@ fn decode_single_media_node(
     if !src.is_empty() {
         if src.starts_with("blob:megi/mse-") {
             resolved_url = src;
-        } else if preloads_nothing(el) {
+        } else if preloads_nothing(document, el) {
             // `preload="none"`: still resolve `currentSrc` so scripts observe the author's
             // URL, but leave the bytes on the server (a podcast MP3 is tens of MB).
             match ctx.base_url.join(&src) {
@@ -150,7 +150,7 @@ fn decode_single_media_node(
 
     let mut poster = None;
     if !is_audio
-        && let Some(poster_src) = el.get_attribute("poster")
+        && let Some(poster_src) = el.get_attribute(document, "poster")
         && !poster_src.trim().is_empty()
         && let Ok(poster_url) = ctx.base_url.join(poster_src.trim())
     {
@@ -255,8 +255,8 @@ pub(crate) fn build_media_metadata(
         .collect()
 }
 
-fn attr_dim(el: &ElementData, name: &str) -> Option<u32> {
-    el.get_attribute(name)
+fn attr_dim(document: &Document, el: &ElementData, name: &str) -> Option<u32> {
+    el.get_attribute(document, name)
         .and_then(|v| v.trim().parse::<u32>().ok())
         .filter(|&n| n > 0 && n <= 4096)
 }
@@ -320,7 +320,7 @@ pub(crate) fn composite_media_elements(
             continue;
         };
 
-        let controls = el.get_attribute("controls").is_some();
+        let controls = el.get_attribute(document, "controls").is_some();
         let cur_t = positions.get(&node).copied().unwrap_or(0.0);
         let duration = entry
             .decoded
@@ -338,8 +338,8 @@ pub(crate) fn composite_media_elements(
             if !controls {
                 continue;
             }
-            let w = attr_dim(&el, "width").unwrap_or(300);
-            let h = attr_dim(&el, "height").unwrap_or(30);
+            let w = attr_dim(document, &el, "width").unwrap_or(300);
+            let h = attr_dim(document, &el, "height").unwrap_or(30);
             let mut pixels = vec![0u8; (w as usize) * (h as usize) * 4];
             draw_controls_bar(&mut pixels, w, h, progress, true);
             if let Ok(rgba) = RgbaImage::new(w, h, pixels) {
@@ -360,7 +360,7 @@ pub(crate) fn composite_media_elements(
                     .and_then(|frames| mse_frame_at(frames, cur_t).map(|f| &f.image))
             })
             .or(entry.poster.as_ref());
-        let w = attr_dim(&el, "width")
+        let w = attr_dim(document, &el, "width")
             .or_else(|| {
                 entry
                     .decoded
@@ -370,7 +370,7 @@ pub(crate) fn composite_media_elements(
             })
             .or((entry.mse_width > 0).then_some(entry.mse_width))
             .unwrap_or(300);
-        let h = attr_dim(&el, "height")
+        let h = attr_dim(document, &el, "height")
             .or_else(|| {
                 entry
                     .decoded

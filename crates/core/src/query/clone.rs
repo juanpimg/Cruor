@@ -92,10 +92,15 @@ impl Document {
     pub(super) fn import_shallow(&mut self, source: &Document, source_id: NodeId) -> NodeId {
         let source_node = source.node(source_id);
         let mut kind = source_node.kind.clone();
-        // NameIds are pool-relative: remap into this arena's pool.
+        // NameIds are pool-relative: remap the element and every attribute
+        // name into this arena's pool.
         if let NodeKind::Element(element) = &mut kind {
             let source_name = element.local_name;
             element.local_name = self.intern_name(source.name_str(source_name));
+            for attribute in &mut element.attributes {
+                let attribute_name = attribute.local_name;
+                attribute.local_name = self.intern_name(source.name_str(attribute_name));
+            }
         }
         let cloned = self.create_node(kind);
         if let Some(element) = self.try_node(cloned).and_then(|node| node.as_element())

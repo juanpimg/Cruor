@@ -40,8 +40,8 @@ pub(crate) mod lib_tests_helpers {
     pub(crate) fn style_with_inline(tag: &str, inline: &str) -> ComputedStyle {
         let mut doc = Document::new();
         let body = doc.create_element(Namespace::Html, "body", vec![]);
-        let element =
-            doc.create_element(Namespace::Html, tag, vec![Attribute::new("style", inline)]);
+        let style_attr = Attribute::new(doc.name_pool_mut(), "style", inline);
+        let element = doc.create_element(Namespace::Html, tag, vec![style_attr]);
         doc.append_child(doc.root(), body);
         doc.append_child(body, element);
         let styles = resolve_document_styles(&doc, None);
@@ -55,16 +55,10 @@ pub(crate) mod lib_tests_helpers {
     ) -> (ComputedStyle, ComputedStyle) {
         let mut doc = Document::new();
         let body = doc.create_element(Namespace::Html, "body", vec![]);
-        let parent = doc.create_element(
-            Namespace::Html,
-            "div",
-            vec![Attribute::new("style", parent_inline)],
-        );
-        let child = doc.create_element(
-            Namespace::Html,
-            "p",
-            vec![Attribute::new("style", child_inline)],
-        );
+        let parent_style = Attribute::new(doc.name_pool_mut(), "style", parent_inline);
+        let parent = doc.create_element(Namespace::Html, "div", vec![parent_style]);
+        let child_style = Attribute::new(doc.name_pool_mut(), "style", child_inline);
+        let child = doc.create_element(Namespace::Html, "p", vec![child_style]);
         doc.append_child(doc.root(), body);
         doc.append_child(body, parent);
         doc.append_child(parent, child);

@@ -36,7 +36,7 @@ fn element_with_id(document: &Document, id: &str) -> NodeId {
             document
                 .node(*node_id)
                 .as_element()
-                .is_some_and(|element| element.get_attribute("id").as_deref() == Some(id))
+                .is_some_and(|element| element.get_attribute(document, "id").as_deref() == Some(id))
         })
         .unwrap_or_else(|| panic!("fixture element #{id} missing"))
 }
@@ -47,7 +47,7 @@ fn attribute(output: &megi_render::RenderOutput, id: &str, name: &str) -> String
         .document
         .node(node_id)
         .as_element()
-        .and_then(|element| element.get_attribute(name))
+        .and_then(|element| element.get_attribute(&output.document, name))
         .unwrap_or_else(|| panic!("element #{id} has no attribute {name}"))
         .to_owned()
 }

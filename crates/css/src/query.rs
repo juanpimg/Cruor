@@ -206,27 +206,16 @@ mod tests {
         let mut doc = Document::new();
         let html = doc.create_element(Namespace::Html, "html", vec![]);
         let body = doc.create_element(Namespace::Html, "body", vec![]);
-        let main = doc.create_element(
-            Namespace::Html,
-            "div",
-            vec![
-                Attribute::new("id", "main"),
-                Attribute::new("class", "app layout"),
-            ],
-        );
-        let first =
-            doc.create_element(Namespace::Html, "p", vec![Attribute::new("class", "first")]);
-        let second = doc.create_element(
-            Namespace::Html,
-            "p",
-            vec![Attribute::new("class", "second")],
-        );
+        let main_id = Attribute::new(doc.name_pool_mut(), "id", "main");
+        let main_class = Attribute::new(doc.name_pool_mut(), "class", "app layout");
+        let main = doc.create_element(Namespace::Html, "div", vec![main_id, main_class]);
+        let first_class = Attribute::new(doc.name_pool_mut(), "class", "first");
+        let first = doc.create_element(Namespace::Html, "p", vec![first_class]);
+        let second_class = Attribute::new(doc.name_pool_mut(), "class", "second");
+        let second = doc.create_element(Namespace::Html, "p", vec![second_class]);
         let span = doc.create_element(Namespace::Html, "span", vec![]);
-        let nested = doc.create_element(
-            Namespace::Html,
-            "div",
-            vec![Attribute::new("class", "panel")],
-        );
+        let panel_class = Attribute::new(doc.name_pool_mut(), "class", "panel");
+        let nested = doc.create_element(Namespace::Html, "div", vec![panel_class]);
         let nested_p = doc.create_element(Namespace::Html, "p", vec![]);
         doc.append_child(doc.root(), html);
         doc.append_child(html, body);
@@ -260,7 +249,7 @@ mod tests {
             doc.node(first_p)
                 .as_element()
                 .expect("element")
-                .get_attribute("class"),
+                .get_attribute(&doc, "class"),
             Some("first".to_owned())
         );
         // Nested descendant selector.
@@ -291,7 +280,7 @@ mod tests {
                 doc.node(node)
                     .as_element()
                     .expect("element")
-                    .get_attribute("class")
+                    .get_attribute(&doc, "class")
             })
             .collect();
         assert_eq!(

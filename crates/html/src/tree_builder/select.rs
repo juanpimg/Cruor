@@ -82,7 +82,9 @@ impl TreeBuilder {
                 .copied()
                 .rfind(|&opt_id| {
                     if let Some(el) = self.doc.node(opt_id).as_element() {
-                        el.attributes.iter().any(|a| a.local_name == "selected")
+                        el.attributes
+                            .iter()
+                            .any(|a| self.doc.name_str(a.local_name) == "selected")
                     } else {
                         false
                     }

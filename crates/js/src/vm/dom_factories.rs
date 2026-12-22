@@ -109,7 +109,7 @@ pub(super) fn call_factory(
                 doc.descendants(root).find(|&candidate| {
                     doc.try_node(candidate)
                         .and_then(|node| node.as_element())
-                        .and_then(|element| element.get_attribute("id"))
+                        .and_then(|element| element.get_attribute(&doc, "id"))
                         .as_deref()
                         == Some(wanted.as_str())
                 })

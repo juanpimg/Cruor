@@ -8,7 +8,8 @@ fn dialog_display(open: bool) -> Display {
     let html = doc.create_element(Namespace::Html, "html", vec![]);
     doc.append_child(doc.root(), html);
     let dialog = if open {
-        doc.create_element(Namespace::Html, "dialog", vec![Attribute::new("open", "")])
+        let open_attr = Attribute::new(doc.name_pool_mut(), "open", "");
+        doc.create_element(Namespace::Html, "dialog", vec![open_attr])
     } else {
         doc.create_element(Namespace::Html, "dialog", vec![])
     };

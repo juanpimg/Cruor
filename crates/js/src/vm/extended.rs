@@ -100,7 +100,7 @@ pub(super) fn call_extended(
                         .and_then(|n| n.as_element())
                         .is_some_and(|element| {
                             !requested.is_empty()
-                                && element.get_attribute("class").is_some_and(|value| {
+                                && element.get_attribute(&doc, "class").is_some_and(|value| {
                                     let tokens: Vec<&str> =
                                         value.split_ascii_whitespace().collect();
                                     requested.iter().all(|wanted| tokens.contains(wanted))
@@ -138,10 +138,11 @@ pub(super) fn call_extended(
         446 => {
             // WHATWG DOM §7.1: classList is a DOMTokenList over the class
             // attribute. The list object shares one prototype (like browsers).
-            let tokens: Vec<String> = lock()
+            let guard = lock();
+            let tokens: Vec<String> = guard
                 .try_node(nid)
                 .and_then(|n| n.as_element())
-                .and_then(|e| e.get_attribute("class"))
+                .and_then(|e| e.get_attribute(&guard, "class"))
                 .unwrap_or_default()
                 .split_whitespace()
                 .map(str::to_owned)
@@ -259,7 +260,7 @@ fn mutate_class_list(
     let mut tokens: Vec<String> = doc
         .try_node(nid)
         .and_then(|n| n.as_element())
-        .and_then(|e| e.get_attribute("class"))
+        .and_then(|e| e.get_attribute(&doc, "class"))
         .unwrap_or_default()
         .split_whitespace()
         .map(str::to_owned)
@@ -288,9 +289,8 @@ fn mutate_class_list(
             }
         }
     }
-    if let Some(element) = doc.try_node_mut(nid).and_then(|n| n.as_element_mut()) {
-        element.set_attribute(Attribute::new("class", tokens.join(" ")), true);
-    }
+    let attr = Attribute::new(doc.name_pool_mut(), "class", tokens.join(" "));
+    doc.set_attribute(nid, attr, true);
     drop(doc);
     let Value::Obj(list) = this_val else {
         return Value::Undefined;

@@ -235,7 +235,7 @@ fn fallback_style_pairs(
     let mut pairs = document
         .try_node(node_id)
         .and_then(|node| node.as_element())
-        .and_then(|element| element.get_attribute("style"))
+        .and_then(|element| element.get_attribute(document, "style"))
         .map(|inline| {
             megi_css::parse_inline_declarations(&inline)
                 .into_iter()
@@ -409,7 +409,8 @@ mod tests {
         assert!(!style.is_char_boundary(megi_css::MAX_INLINE_STYLE_BYTES));
 
         let mut doc = Document::new();
-        let div = doc.create_element(Namespace::Html, "div", vec![Attribute::new("style", style)]);
+        let style_attr = Attribute::new(doc.name_pool_mut(), "style", style);
+        let div = doc.create_element(Namespace::Html, "div", vec![style_attr]);
         doc.append_child(doc.root(), div);
 
         let pairs = computed_style_for(&HashMap::new(), &doc, div, None);
@@ -460,7 +461,8 @@ mod style_cache_tests {
         // must serialize a node once and reuse the result for repeated reads.
         let mut doc = Document::new();
         let html = doc.create_element(Namespace::Html, "html", vec![]);
-        let div = doc.create_element(Namespace::Html, "div", vec![Attribute::new("id", "x")]);
+        let id_attr = Attribute::new(doc.name_pool_mut(), "id", "x");
+        let div = doc.create_element(Namespace::Html, "div", vec![id_attr]);
         assert!(doc.append_child(doc.root(), html));
         assert!(doc.append_child(html, div));
         let mut styles = HashMap::new();
@@ -485,11 +487,8 @@ mod style_cache_tests {
     #[test]
     fn computed_style_cache_falls_back_for_nodes_outside_the_snapshot() {
         let mut doc = Document::new();
-        let div = doc.create_element(
-            Namespace::Html,
-            "div",
-            vec![Attribute::new("style", "color:red")],
-        );
+        let style_attr = Attribute::new(doc.name_pool_mut(), "style", "color:red");
+        let div = doc.create_element(Namespace::Html, "div", vec![style_attr]);
         assert!(doc.append_child(doc.root(), div));
         let cache = ComputedStyleCache::new(Arc::new(HashMap::new()), None);
         let pairs = cache.get(&doc, div);

@@ -94,10 +94,10 @@ pub(crate) fn ancestor_required_mask(selector: &ComplexSelector) -> u64 {
 /// Own Bloom keys of one element (id, classes and tag name).
 fn element_keys(doc: &Document, element: &megi_core::ElementData) -> u64 {
     let mut mask = 0u64;
-    if let Some(id) = element.get_attribute_units("id") {
+    if let Some(id) = element.get_attribute_units(doc, "id") {
         mask |= id_units_hash_bit(id);
     }
-    if let Some(classes) = element.get_attribute_units("class") {
+    if let Some(classes) = element.get_attribute_units(doc, "class") {
         let mut cursor = 0usize;
         while let Some(class) = super::next_class_token(classes, &mut cursor) {
             mask |= class_units_hash_bit(class);
@@ -143,10 +143,10 @@ pub(crate) fn ancestor_element_mask(doc: &Document, node_id: NodeId) -> u64 {
     let mut current = doc.node(node_id).parent;
     while let Some(ancestor) = current {
         if let Some(element) = doc.node(ancestor).as_element() {
-            if let Some(id) = element.get_attribute("id") {
+            if let Some(id) = element.get_attribute(doc, "id") {
                 mask |= id_hash_bit(&id);
             }
-            if let Some(classes) = element.get_attribute("class") {
+            if let Some(classes) = element.get_attribute(doc, "class") {
                 for class in classes.split_ascii_whitespace() {
                     mask |= class_hash_bit(class);
                 }
@@ -170,25 +170,14 @@ mod ancestor_mask_tests {
         let mut doc = Document::new();
         let html = doc.create_element(Namespace::Html, "html", vec![]);
         let body = doc.create_element(Namespace::Html, "body", vec![]);
-        let outer = doc.create_element(
-            Namespace::Html,
-            "div",
-            vec![
-                Attribute::new("id", "outer"),
-                Attribute::new("class", "card"),
-            ],
-        );
+        let outer_id = Attribute::new(doc.name_pool_mut(), "id", "outer");
+        let outer_class = Attribute::new(doc.name_pool_mut(), "class", "card");
+        let outer = doc.create_element(Namespace::Html, "div", vec![outer_id, outer_class]);
         let section = doc.create_element(Namespace::Html, "section", vec![]);
-        let target = doc.create_element(
-            Namespace::Html,
-            "p",
-            vec![Attribute::new("class", "target")],
-        );
-        let aside = doc.create_element(
-            Namespace::Html,
-            "aside",
-            vec![Attribute::new("id", "aside")],
-        );
+        let target_class = Attribute::new(doc.name_pool_mut(), "class", "target");
+        let target = doc.create_element(Namespace::Html, "p", vec![target_class]);
+        let aside_id = Attribute::new(doc.name_pool_mut(), "id", "aside");
+        let aside = doc.create_element(Namespace::Html, "aside", vec![aside_id]);
         doc.append_child(doc.root(), html);
         doc.append_child(html, body);
         doc.append_child(body, outer);

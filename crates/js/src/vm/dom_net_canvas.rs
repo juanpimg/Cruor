@@ -288,7 +288,7 @@ fn handle_get_context(
                             return n as u32;
                         }
                     }
-                    el.and_then(|e| e.get_attribute(attr))
+                    el.and_then(|e| e.get_attribute(&d, attr))
                         .and_then(|v| v.trim().parse::<u32>().ok())
                         .filter(|&n| n > 0)
                         .unwrap_or(def)
@@ -377,7 +377,7 @@ fn handle_get_context(
                         return n as u32;
                     }
                 }
-                el.and_then(|e| e.get_attribute(attr))
+                el.and_then(|e| e.get_attribute(&d, attr))
                     .and_then(|v| v.trim().parse::<u32>().ok())
                     .filter(|&n| n > 0)
                     .unwrap_or(def)

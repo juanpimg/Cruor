@@ -121,16 +121,16 @@ pub(crate) fn ensure_child_frame(
         return false;
     };
     let sandbox = element
-        .get_attribute("sandbox")
+        .get_attribute(parent_doc, "sandbox")
         .map_or_else(crate::host::SandboxFlags::default, |v| {
             crate::host::SandboxFlags::from_attribute(&v)
         });
-    let (url, child_doc) = if let Some(srcdoc) = element.get_attribute("srcdoc") {
+    let (url, child_doc) = if let Some(srcdoc) = element.get_attribute(parent_doc, "srcdoc") {
         (
             "about:srcdoc".to_owned(),
             megi_html::parse_document(&srcdoc, false),
         )
-    } else if let Some(src) = element.get_attribute("src") {
+    } else if let Some(src) = element.get_attribute(parent_doc, "src") {
         let loader = {
             #[cfg(feature = "native-vm")]
             {

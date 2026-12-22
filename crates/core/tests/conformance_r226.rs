@@ -14,11 +14,8 @@ fn element(
 fn clone_node_deep_and_shallow_preserve_attributes() {
     let mut document = Document::new();
     let root = document.root();
-    let parent = element(
-        &mut document,
-        "div",
-        vec![megi_core::Attribute::new("id", "p")],
-    );
+    let attribute = megi_core::Attribute::new(document.name_pool_mut(), "id", "p");
+    let parent = element(&mut document, "div", vec![attribute]);
     assert!(document.append_child(root, parent));
     let child = element(&mut document, "span", vec![]);
     assert!(document.append_child(parent, child));
@@ -30,7 +27,7 @@ fn clone_node_deep_and_shallow_preserve_attributes() {
         document
             .node(deep)
             .as_element()
-            .and_then(|e| e.get_attribute("id")),
+            .and_then(|e| e.get_attribute(&document, "id")),
         Some("p".to_owned())
     );
     assert_ne!(deep, parent);

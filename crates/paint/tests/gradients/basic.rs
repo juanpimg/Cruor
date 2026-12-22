@@ -324,14 +324,12 @@ fn test_css_parsed_gradient_renders_when_loaded_through_resolution() {
     let mut document = Document::new();
     let html = document.create_element(Namespace::Html, "html", vec![]);
     let body = document.create_element(Namespace::Html, "body", vec![]);
-    let node = document.create_element(
-        Namespace::Html,
-        "div",
-        vec![Attribute::new(
-            "style",
-            "width: 20px; height: 10px; background-image: linear-gradient(to right, red, blue);",
-        )],
+    let style = Attribute::new(
+        document.name_pool_mut(),
+        "style",
+        "width: 20px; height: 10px; background-image: linear-gradient(to right, red, blue);",
     );
+    let node = document.create_element(Namespace::Html, "div", vec![style]);
     document.append_child(document.root(), html);
     document.append_child(html, body);
     document.append_child(body, node);

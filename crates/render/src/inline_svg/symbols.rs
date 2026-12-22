@@ -105,7 +105,11 @@ mod tests {
             if document.name_str(element.local_name) != "img" {
                 continue;
             }
-            let Some(source) = element.attributes.iter().find(|a| a.local_name == "src") else {
+            let Some(source) = element
+                .attributes
+                .iter()
+                .find(|a| document.name_str(a.local_name) == "src")
+            else {
                 continue;
             };
             let value_str = source.value_str();

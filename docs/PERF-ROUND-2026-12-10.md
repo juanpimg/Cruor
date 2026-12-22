@@ -3013,6 +3013,60 @@ de en orden vertical). Diffs vs Chrome: example 0,8556% (0,5993), iana
 13,4366% (9,9219), tokio 12,4424% (11,5793); suma neta 26,735 frente a
 26,731 de la R109: sin mejora neta, revertido.
 
+### Ronda 112: core y consumidores — nombres de atributo internados (`NameId`)
+
+`Attribute.local_name` pasa de `String` a `NameId` contra el `NamePool`
+del documento (el mismo de la R105 para elementos). `ElementData` recibe
+`&Document` en sus lookups de atributo y las mutaciones se hacen con
+`Document::{get,set,remove}_attribute` (evitan el doble préstamo de
+`node_mut` + pool). Migrados core, html, css, layout, paint, display, js,
+render, webview, browser, rune y los harness. `import_shallow` remapea
+elemento y atributos al pool destino.
+
+Validación en la rama `attr-nameid-migration`: `cargo check --workspace
+--all-targets` **0 errores**; `cargo test --workspace --lib` sin fallos (18
+crates en verde); corpus **0/100** píxeles distintos e IANA/tokio
+byte-idénticos; dos muestras pareadas de IANA contra la R109:
+`decode_parse` −3,54/−2,65 ms de mediana, `styles` −1,44/+0,84 ms (neto
+neutro), `layout`/`paint` dentro del ruido. Los difs contra las capturas
+Chrome no cambian (salida píxel-idéntica).
+
+### Ronda 113: fonts — X-stem snapping en el hinting opt-in
+
+Contrapartida horizontal del snapping Y: en `autohint/x.rs` (submódulo para
+respetar el tope de líneas) se emparejan aristas verticales de segmentos
+rectos y se deforma la coordenada x con el mismo mapa monótono, de modo que
+el ancho de los stems verticales pasa a píxeles enteros. Se aplica junto al
+Y bajo la misma variable `MEGI_AUTOHINT_Y`.
+
+Diffs vs Chrome (1024×768; oscuro >16 entre paréntesis):
+
+| Página | R109 (solo Y) | R113 (Y + X) |
+|---|---:|---:|
+| example | 0,8582% (0,6016) | 0,8807% (0,6997) |
+| iana | 13,4369% (9,9227) | **12,9623% (9,5170)** |
+| tokio | 12,4363% (11,5721) | 12,3816% (11,8197) |
+
+Suma neta 26,22 vs 26,73: mejora clara, concentrada en iana (−0,47 pp);
+example empeora (+0,02 pp) y en tokio mejora el total pero empeora el
+oscuro, documentado. Desactivada la variable, la salida es byte-idéntica
+(md5 verificado), goldens intactos. `megi-fonts` 36 tests en verde.
+
+R114 probado y descartado: emparejamiento de stems por winding number
+(intervalos donde la dirección acumulada deja cero y vuelve) en lugar del
+vecino más cercano. Diffs vs Chrome: example 0,8845% (0,7038), iana
+12,9913% (9,5572), tokio 12,5050% (11,9174); suma neta 26,38 frente a
+26,22 de la R113: peor en las tres páginas, revertido.
+
+R115 probado y descartado: overshoot de blue zones con extremos de curva
+como testigos (las formas redondas se ajustan a su propia fila entera en
+vez de heredar el desplazamiento de la fila plana). Diffs vs Chrome
+idénticos al dígito a la R113 (example 0,8807%, iana 12,9623%, tokio
+12,3816%): no cambia ningún píxel, revertido. Junto a la R114, confirma
+que el modelo de warp monótono sobre stems ya está en su punto fijo para
+estas tres páginas: más fidelidad exige un autohint distinto (bytecode
+TrueType o fitting con métricas de fuente), no más constraints.
+
 ### Fidelidad frente a otros navegadores (medido, sin cambio de código)
 
 Capturas a 1024×768 de Megi, Chrome 159 y Firefox 153 ESR sobre iana/tokio/

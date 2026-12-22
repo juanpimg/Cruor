@@ -24,7 +24,7 @@ pub(super) fn auto_direction(doc: &Document, node_id: NodeId) -> Option<&'static
             continue;
         };
         let name = doc.name_str(element.local_name);
-        let skip = element.get_attribute("dir").is_some()
+        let skip = element.get_attribute(doc, "dir").is_some()
             || matches!(
                 name,
                 "bdi" | "script" | "style" | "template" | "textarea" | "svg" | "math"

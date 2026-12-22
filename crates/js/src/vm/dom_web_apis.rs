@@ -322,7 +322,7 @@ fn handle_class_list(
     let mut classes: Vec<String> = guard
         .try_node(nid)
         .and_then(|n| n.as_element())
-        .and_then(|e| e.get_attribute("class"))
+        .and_then(|e| e.get_attribute(&guard, "class"))
         .map_or_else(Vec::new, |s| {
             s.split_whitespace().map(str::to_owned).collect()
         });

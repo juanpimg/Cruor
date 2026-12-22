@@ -8,15 +8,11 @@ fn element_replacement_matches_a_cold_pass() {
     let mut doc = Document::new();
     let html = doc.create_element(Namespace::Html, "html", vec![]);
     let body = doc.create_element(Namespace::Html, "body", vec![]);
-    let old = doc.create_element(
-        Namespace::Html,
-        "span",
-        vec![
-            Attribute::new("data-role", "icon"),
-            Attribute::new("class", "icon"),
-        ],
-    );
-    let sibling = doc.create_element(Namespace::Html, "p", vec![Attribute::new("class", "sib")]);
+    let data_role = Attribute::new(doc.name_pool_mut(), "data-role", "icon");
+    let icon_class = Attribute::new(doc.name_pool_mut(), "class", "icon");
+    let old = doc.create_element(Namespace::Html, "span", vec![data_role, icon_class]);
+    let sib_class = Attribute::new(doc.name_pool_mut(), "class", "sib");
+    let sibling = doc.create_element(Namespace::Html, "p", vec![sib_class]);
     doc.append_child(doc.root(), html);
     doc.append_child(html, body);
     doc.append_child(body, old);
@@ -31,11 +27,8 @@ fn element_replacement_matches_a_cold_pass() {
     );
     let (mut styles, mut pseudos) = cold(&doc, &collection);
 
-    let image = doc.create_element(
-        Namespace::Html,
-        "img",
-        vec![Attribute::new("src", "data:image/svg+xml;base64,AA==")],
-    );
+    let src = Attribute::new(doc.name_pool_mut(), "src", "data:image/svg+xml;base64,AA==");
+    let image = doc.create_element(Namespace::Html, "img", vec![src]);
     doc.insert_before(old, image);
     doc.remove_subtree(old);
     let mut damage = RestyleDamage::default();

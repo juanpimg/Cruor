@@ -70,7 +70,7 @@ fn element_with_class(document: &megi_core::Document, class: &str) -> NodeId {
         .descendants(document.root())
         .find(|&node| {
             document.node(node).as_element().is_some_and(|el| {
-                el.get_attribute("class")
+                el.get_attribute(document, "class")
                     .is_some_and(|value| value.split_ascii_whitespace().any(|c| c == class))
             })
         })

@@ -134,20 +134,24 @@ fn element_tag_name<'a>(
 
 /// Returns the serialized attribute name, mapping namespaces to their prefixes
 /// (WHATWG HTML §13.3 attribute step; `xmlns`, `xmlns:x`, `xml:*`, `xlink:*`).
-fn attribute_qualified_name(attr: &Attribute) -> std::borrow::Cow<'_, str> {
+fn attribute_qualified_name<'a>(doc: &'a Document, attr: &Attribute) -> std::borrow::Cow<'a, str> {
     match attr.namespace {
         Namespace::Xmlns => {
-            if attr.local_name == "xmlns" {
+            if doc.name_str(attr.local_name) == "xmlns" {
                 std::borrow::Cow::Borrowed("xmlns")
             } else {
-                std::borrow::Cow::Owned(format!("xmlns:{}", attr.local_name))
+                std::borrow::Cow::Owned(format!("xmlns:{}", doc.name_str(attr.local_name)))
             }
         }
-        Namespace::Xml => std::borrow::Cow::Owned(format!("xml:{}", attr.local_name)),
-        Namespace::XLink => std::borrow::Cow::Owned(format!("xlink:{}", attr.local_name)),
+        Namespace::Xml => std::borrow::Cow::Owned(format!("xml:{}", doc.name_str(attr.local_name))),
+        Namespace::XLink => {
+            std::borrow::Cow::Owned(format!("xlink:{}", doc.name_str(attr.local_name)))
+        }
         _ => match &attr.prefix {
-            Some(prefix) => std::borrow::Cow::Owned(format!("{prefix}:{}", attr.local_name)),
-            None => std::borrow::Cow::Borrowed(&attr.local_name),
+            Some(prefix) => {
+                std::borrow::Cow::Owned(format!("{prefix}:{}", doc.name_str(attr.local_name)))
+            }
+            None => std::borrow::Cow::Borrowed(doc.name_str(attr.local_name)),
         },
     }
 }
@@ -440,7 +444,7 @@ fn serialize_node_into(
             push_str_units(out, &element_tag_name(doc, el));
             for attr in &el.attributes {
                 out.push(32);
-                push_str_units(out, &attribute_qualified_name(attr));
+                push_str_units(out, &attribute_qualified_name(doc, attr));
                 push_str_units(out, "=\"");
                 escape_attribute(&attr.value, out);
                 out.push(34);

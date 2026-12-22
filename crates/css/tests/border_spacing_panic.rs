@@ -10,7 +10,8 @@ fn spacing(css: &str) -> (f32, f32) {
     let root = doc.root();
     let html = doc.create_element(Namespace::Html, "html", vec![]);
     doc.append_child(root, html);
-    let table = doc.create_element(Namespace::Html, "table", vec![Attribute::new("id", "t")]);
+    let id_attr = Attribute::new(doc.name_pool_mut(), "id", "t");
+    let table = doc.create_element(Namespace::Html, "table", vec![id_attr]);
     doc.append_child(html, table);
     let styles = resolve_document_styles(&doc, Some(css));
     styles.get(&table).expect("computed style").border_spacing

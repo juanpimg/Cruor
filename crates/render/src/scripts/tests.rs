@@ -53,8 +53,7 @@ mod unit_tests {
         );
         let mut warnings = Vec::new();
         let candidates = discover_scripts(&doc, &mut warnings, MAX_DISCOVERED_SCRIPTS);
-        // Classic scripts + the inline module are candidates; `application/json`,
-        // `nomodule` and unsupported types are skipped.
+        // Classic + inline module are candidates; json/nomodule/unsupported skip.
         assert_eq!(candidates.len(), 4);
         assert_eq!(candidates[0].src.as_deref(), Some("a.js"));
         assert_eq!(candidates[1].inline_text.as_deref(), Some("x()"));
@@ -390,12 +389,15 @@ mod websocket_policy_tests {
             .try_node(body)
             .and_then(|node| node.as_element())
             .expect("element");
-        assert_eq!(elem.get_attribute("data-state"), Some("3".to_owned()));
+        assert_eq!(
+            elem.get_attribute(&execution.document, "data-state"),
+            Some("3".to_owned())
+        );
         assert!(
-            elem.get_attribute("data-msg")
+            elem.get_attribute(&execution.document, "data-msg")
                 .is_some_and(|msg| msg.contains("Mixed content")),
             "expected mixed content block, got {:?}",
-            elem.get_attribute("data-msg")
+            elem.get_attribute(&execution.document, "data-msg")
         );
     }
 
@@ -435,12 +437,15 @@ mod websocket_policy_tests {
             .try_node(body)
             .and_then(|node| node.as_element())
             .expect("element");
-        assert_eq!(elem.get_attribute("data-state"), Some("3".to_owned()));
+        assert_eq!(
+            elem.get_attribute(&execution.document, "data-state"),
+            Some("3".to_owned())
+        );
         assert!(
-            elem.get_attribute("data-msg")
+            elem.get_attribute(&execution.document, "data-msg")
                 .is_some_and(|msg| msg.contains("whitespace")),
             "expected whitespace rejection, got {:?}",
-            elem.get_attribute("data-msg")
+            elem.get_attribute(&execution.document, "data-msg")
         );
     }
 }
@@ -488,7 +493,7 @@ mod current_script_tests {
                 .node(body)
                 .as_element()
                 .unwrap()
-                .get_attribute("data-current"),
+                .get_attribute(&execution.document, "data-current"),
             Some("ok".to_owned())
         );
     }

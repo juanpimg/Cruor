@@ -21,10 +21,10 @@ pub(crate) fn build_form_submission(
     base_url: &str,
 ) -> Option<FormSubmission> {
     let form_el = doc.node(form_id).as_element()?;
-    let action_owned = form_el.get_attribute("action").unwrap_or_default();
+    let action_owned = form_el.get_attribute(doc, "action").unwrap_or_default();
     let action = action_owned.trim();
     let method = form_el
-        .get_attribute("method")
+        .get_attribute(doc, "method")
         .unwrap_or_else(|| "get".to_owned())
         .trim()
         .to_ascii_lowercase();
@@ -47,10 +47,10 @@ pub(crate) fn build_form_submission(
         let Some(el) = doc.node(id).as_element() else {
             continue;
         };
-        if el.get_attribute("disabled").is_some() {
+        if el.get_attribute(doc, "disabled").is_some() {
             continue;
         }
-        let Some(name) = el.get_attribute("name").filter(|n| !n.is_empty()) else {
+        let Some(name) = el.get_attribute(doc, "name").filter(|n| !n.is_empty()) else {
             continue;
         };
         match doc.name_str(el.local_name) {
@@ -63,11 +63,11 @@ pub(crate) fn build_form_submission(
                     continue;
                 }
                 if matches!(ty.as_str(), "checkbox" | "radio")
-                    && el.get_attribute("checked").is_none()
+                    && el.get_attribute(doc, "checked").is_none()
                 {
                     continue;
                 }
-                let val = el.get_attribute("value").unwrap_or_else(|| {
+                let val = el.get_attribute(doc, "value").unwrap_or_else(|| {
                     if matches!(ty.as_str(), "checkbox" | "radio") {
                         "on".to_owned()
                     } else {
@@ -87,12 +87,12 @@ pub(crate) fn build_form_submission(
                         && doc.name_str(opt.local_name) == "option"
                     {
                         let v = opt
-                            .get_attribute("value")
+                            .get_attribute(doc, "value")
                             .unwrap_or_else(|| doc.text_content(child));
                         if first_val.is_none() {
                             first_val = Some(v.clone());
                         }
-                        if opt.get_attribute("selected").is_some() {
+                        if opt.get_attribute(doc, "selected").is_some() {
                             selected_val = Some(v);
                             break;
                         }

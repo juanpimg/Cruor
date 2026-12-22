@@ -72,7 +72,7 @@ fn expand_template(
 ) -> Option<ShadowRoot> {
     let (host, fragment, mode) = {
         let element = document.node(template).as_element()?;
-        let mode = shadow_root_mode(element)?;
+        let mode = shadow_root_mode(document, element)?;
         let host = document.node(template).parent?;
         document.node(host).as_element()?;
         (host, element.template_contents?, mode)
@@ -101,10 +101,13 @@ fn expand_template(
 ///
 /// `shadowrootmode` is the standard attribute (WHATWG HTML §13.3.1); `shadowroot` is the
 /// earlier spelling that live sites still send, sometimes next to the standard one.
-fn shadow_root_mode(element: &megi_core::ElementData) -> Option<&'static str> {
+fn shadow_root_mode(
+    document: &megi_core::Document,
+    element: &megi_core::ElementData,
+) -> Option<&'static str> {
     let declared = element
-        .get_attribute("shadowrootmode")
-        .or_else(|| element.get_attribute("shadowroot"))?;
+        .get_attribute(document, "shadowrootmode")
+        .or_else(|| element.get_attribute(document, "shadowroot"))?;
     if declared.eq_ignore_ascii_case("open") {
         Some("open")
     } else if declared.eq_ignore_ascii_case("closed") {
@@ -116,12 +119,8 @@ fn shadow_root_mode(element: &megi_core::ElementData) -> Option<&'static str> {
 
 /// Marks `host` as the owner of a shadow root so `:host` matches it (CSS Scoping Level 1 §3).
 fn mark_host(document: &mut Document, host: NodeId, mode: &'static str) {
-    if let Some(element) = document.node_mut(host).as_element_mut() {
-        element.set_attribute(
-            Attribute::new(SHADOW_HOST_ATTRIBUTE.to_owned(), mode.to_owned()),
-            true,
-        );
-    }
+    let attribute = Attribute::new(document.name_pool_mut(), SHADOW_HOST_ATTRIBUTE, mode);
+    document.set_attribute(host, attribute, true);
 }
 
 /// Distributes `root`'s light DOM into the `<slot>` elements of its shadow tree.
@@ -154,10 +153,11 @@ fn distribute_slots(document: &mut Document, root: &ShadowRoot) {
 }
 
 fn collect_slots(node: NodeId, document: &Document, out: &mut Vec<NodeId>) {
-    let is_host = document
-        .node(node)
-        .as_element()
-        .is_some_and(|element| element.get_attribute(SHADOW_HOST_ATTRIBUTE).is_some());
+    let is_host = document.node(node).as_element().is_some_and(|element| {
+        element
+            .get_attribute(document, SHADOW_HOST_ATTRIBUTE)
+            .is_some()
+    });
     if is_host {
         // A nested shadow host owns its own slots; their distribution is its own pass.
         return;
@@ -179,7 +179,7 @@ fn slot_name(document: &Document, slot: NodeId) -> String {
     document
         .node(slot)
         .as_element()
-        .and_then(|element| element.get_attribute("name"))
+        .and_then(|element| element.get_attribute(document, "name"))
         .unwrap_or_default()
         .to_owned()
 }
@@ -189,7 +189,7 @@ fn child_slot_name(document: &Document, child: NodeId) -> String {
     document
         .node(child)
         .as_element()
-        .and_then(|element| element.get_attribute("slot"))
+        .and_then(|element| element.get_attribute(document, "slot"))
         .unwrap_or_default()
         .to_owned()
 }
@@ -264,7 +264,7 @@ mod tests {
             document
                 .node(widget)
                 .as_element()
-                .and_then(|el| el.get_attribute(SHADOW_HOST_ATTRIBUTE)),
+                .and_then(|el| el.get_attribute(&document, SHADOW_HOST_ATTRIBUTE)),
             Some("open".to_owned()),
             "the host must be marked for `:host` (CSS Scoping Level 1 §3)"
         );
@@ -351,7 +351,7 @@ mod tests {
             document
                 .node(widget)
                 .as_element()
-                .and_then(|el| el.get_attribute(SHADOW_HOST_ATTRIBUTE)),
+                .and_then(|el| el.get_attribute(&document, SHADOW_HOST_ATTRIBUTE)),
             Some("closed".to_owned())
         );
     }
@@ -361,14 +361,8 @@ mod tests {
         let mut doc = Document::new();
         let host = doc.create_element(Namespace::Html, "my-widget".to_owned(), vec![]);
         doc.append_child(doc.root(), host);
-        let template = doc.create_element(
-            Namespace::Html,
-            "template".to_owned(),
-            vec![megi_core::Attribute::new(
-                "shadowroot".to_owned(),
-                "open".to_owned(),
-            )],
-        );
+        let shadowroot = megi_core::Attribute::new(doc.name_pool_mut(), "shadowroot", "open");
+        let template = doc.create_element(Namespace::Html, "template".to_owned(), vec![shadowroot]);
         doc.append_child(host, template);
         let p = doc.create_element(Namespace::Html, "p".to_owned(), vec![]);
         // The parser would put p in template_contents; emulate by appending to template

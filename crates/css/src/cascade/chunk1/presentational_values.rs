@@ -48,7 +48,7 @@ pub(super) fn cell_align_from_ancestor_row(
         match doc.name_str(element.local_name) {
             "tr" | "thead" | "tbody" | "tfoot" => {
                 if let Some(align) = element
-                    .get_attribute("align")
+                    .get_attribute(doc, "align")
                     .and_then(|v| presentational_align(&v))
                 {
                     return Some(align);
@@ -114,7 +114,7 @@ pub(super) fn cellpadding_from_ancestor_table(doc: &Document, node_id: NodeId) -
             && doc.name_str(element.local_name) == "table"
         {
             return element
-                .get_attribute("cellpadding")
+                .get_attribute(doc, "cellpadding")
                 .and_then(|v| presentational_pixels(&v));
         }
     }

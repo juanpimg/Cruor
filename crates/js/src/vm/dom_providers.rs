@@ -273,12 +273,13 @@ fn build_computed_style(
     #[cfg(not(feature = "native-vm"))]
     let _ = state;
     if pairs.is_empty()
-        && let Some(raw) = doc
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .try_node(nid)
-            .and_then(|n| n.as_element())
-            .and_then(|e| e.get_attribute("style"))
+        && let Some(raw) = {
+            let guard = doc.lock().unwrap_or_else(PoisonError::into_inner);
+            guard
+                .try_node(nid)
+                .and_then(|n| n.as_element())
+                .and_then(|e| e.get_attribute(&guard, "style"))
+        }
     {
         for decl in raw.split(';').filter(|s| !s.trim().is_empty()) {
             if let Some((k, v)) = decl.split_once(':') {

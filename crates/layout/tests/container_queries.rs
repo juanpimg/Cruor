@@ -21,8 +21,10 @@ fn page(css: &str) -> Page {
     let mut doc = Document::new();
     let html = element(&mut doc, "html", vec![]);
     let body = element(&mut doc, "body", vec![]);
-    let container = element(&mut doc, "div", vec![Attribute::new("class", "box")]);
-    let child = element(&mut doc, "div", vec![Attribute::new("class", "child")]);
+    let hoisted_attr_1 = Attribute::new(doc.name_pool_mut(), "class", "box");
+    let container = element(&mut doc, "div", vec![hoisted_attr_1]);
+    let hoisted_attr_2 = Attribute::new(doc.name_pool_mut(), "class", "child");
+    let child = element(&mut doc, "div", vec![hoisted_attr_2]);
     doc.append_child(doc.root(), html);
     doc.append_child(html, body);
     doc.append_child(body, container);
@@ -132,9 +134,12 @@ fn nested_containers_use_the_nearest_eligible_one() {
     let mut doc = Document::new();
     let html = element(&mut doc, "html", vec![]);
     let body = element(&mut doc, "body", vec![]);
-    let outer = element(&mut doc, "div", vec![Attribute::new("class", "outer")]);
-    let inner = element(&mut doc, "div", vec![Attribute::new("class", "inner")]);
-    let child = element(&mut doc, "div", vec![Attribute::new("class", "child")]);
+    let hoisted_attr_3 = Attribute::new(doc.name_pool_mut(), "class", "outer");
+    let outer = element(&mut doc, "div", vec![hoisted_attr_3]);
+    let hoisted_attr_4 = Attribute::new(doc.name_pool_mut(), "class", "inner");
+    let inner = element(&mut doc, "div", vec![hoisted_attr_4]);
+    let hoisted_attr_5 = Attribute::new(doc.name_pool_mut(), "class", "child");
+    let child = element(&mut doc, "div", vec![hoisted_attr_5]);
     doc.append_child(doc.root(), html);
     doc.append_child(html, body);
     doc.append_child(body, outer);

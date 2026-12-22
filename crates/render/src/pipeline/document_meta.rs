@@ -46,7 +46,7 @@ pub(crate) fn scan_document_meta(
             return true;
         }
         if !base_done && name.eq_ignore_ascii_case("base") {
-            if let Some(href) = element.get_attribute("href") {
+            if let Some(href) = element.get_attribute(document, "href") {
                 base_done = true;
                 if !href.trim().is_empty() {
                     base_url = Some(match document_url.join(href.trim()) {
@@ -61,9 +61,9 @@ pub(crate) fn scan_document_meta(
             }
         } else if name.eq_ignore_ascii_case("meta") {
             let is_csp = element
-                .get_attribute("http-equiv")
+                .get_attribute(document, "http-equiv")
                 .is_some_and(|equiv| equiv.trim().eq_ignore_ascii_case("content-security-policy"));
-            if is_csp && let Some(content) = element.get_attribute("content") {
+            if is_csp && let Some(content) = element.get_attribute(document, "content") {
                 let parsed = ContentSecurityPolicy::parse(&content);
                 if !parsed.is_empty() {
                     combined.merge(parsed);

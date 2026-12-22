@@ -10,11 +10,8 @@ use megi_css::{BackgroundClip, resolve_document_styles};
 fn computed_style(css_text: &str, inline: &str) -> megi_css::ComputedStyle {
     let mut document = Document::new();
     let body = document.create_element(Namespace::Html, "body", vec![]);
-    let element = document.create_element(
-        Namespace::Html,
-        "div",
-        vec![Attribute::new("style", inline)],
-    );
+    let hoisted_attr_1 = Attribute::new(document.name_pool_mut(), "style", inline);
+    let element = document.create_element(Namespace::Html, "div", vec![hoisted_attr_1]);
     document.append_child(document.root(), body);
     document.append_child(body, element);
     let resolved = resolve_document_styles(&document, Some(css_text));

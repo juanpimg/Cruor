@@ -203,11 +203,11 @@ fn has_own_color(document: &Document, svg_id: NodeId) -> bool {
     let Some(element) = document.node(svg_id).as_element() else {
         return true;
     };
-    if element.get_attribute("color").is_some() {
+    if element.get_attribute(document, "color").is_some() {
         return true;
     }
     element
-        .get_attribute("style")
+        .get_attribute(document, "style")
         .is_some_and(|s| style_declares_color(&s))
 }
 

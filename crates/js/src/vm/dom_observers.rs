@@ -53,8 +53,11 @@ fn capture_attrs(doc: &Document, node: NodeId, filter: &[String]) -> Vec<(String
     let mut attrs: Vec<(String, String)> = element
         .attributes
         .iter()
-        .filter(|attr| filter.is_empty() || filter.iter().any(|f| f == &attr.local_name))
-        .map(|attr| (attr.local_name.clone(), attr.value_str()))
+        .filter_map(|attr| {
+            let name = doc.name_str(attr.local_name);
+            (filter.is_empty() || filter.iter().any(|f| f == name))
+                .then(|| (name.to_owned(), attr.value_str()))
+        })
         .collect();
     attrs.sort();
     attrs

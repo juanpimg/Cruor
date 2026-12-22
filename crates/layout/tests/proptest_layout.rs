@@ -65,11 +65,8 @@ fn build_random_dom(specs: &[(u8, bool)]) -> (Document, Vec<NodeId>) {
             4 => "img",
             _ => "section",
         };
-        let el = doc.create_element(
-            Namespace::Html,
-            tag,
-            vec![Attribute::new("id", format!("n{idx}"))],
-        );
+        let id_attr = Attribute::new(doc.name_pool_mut(), "id", format!("n{idx}"));
+        let el = doc.create_element(Namespace::Html, tag, vec![id_attr]);
         let parent = parents[idx % parents.len()];
         doc.append_child(parent, el);
         if *has_text && tag != "img" {
@@ -238,7 +235,8 @@ proptest! {
         let mut doc = Document::new();
         let html = doc.create_element(Namespace::Html, "html", vec![]);
         let body = doc.create_element(Namespace::Html, "body", vec![]);
-        let div = doc.create_element(Namespace::Html, "div", vec![Attribute::new("id", "b")]);
+        let hoisted_attr_1 = Attribute::new(doc.name_pool_mut(), "id", "b");
+        let div = doc.create_element(Namespace::Html, "div", vec![hoisted_attr_1]);
         doc.append_child(doc.root(), html);
         doc.append_child(html, body);
         doc.append_child(body, div);
@@ -266,7 +264,8 @@ proptest! {
         let mut doc = Document::new();
         let html = doc.create_element(Namespace::Html, "html", vec![]);
         let body = doc.create_element(Namespace::Html, "body", vec![]);
-        let div = doc.create_element(Namespace::Html, "div", vec![Attribute::new("id", "p")]);
+        let hoisted_attr_2 = Attribute::new(doc.name_pool_mut(), "id", "p");
+        let div = doc.create_element(Namespace::Html, "div", vec![hoisted_attr_2]);
         doc.append_child(doc.root(), html);
         doc.append_child(html, body);
         doc.append_child(body, div);

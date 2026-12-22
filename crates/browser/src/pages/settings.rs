@@ -65,11 +65,16 @@ impl ShellSettingsState {
 pub(crate) fn setting_for_form_id(document: &Document, form_id: u32) -> Option<ShellSetting> {
     element_ids(document).into_iter().find_map(|node| {
         let element = document.node(node).as_element()?;
-        if element.get_attribute(FORM_ID_ATTR)?.parse::<u32>().ok() != Some(form_id) {
+        if element
+            .get_attribute(document, FORM_ID_ATTR)?
+            .parse::<u32>()
+            .ok()
+            != Some(form_id)
+        {
             return None;
         }
         element
-            .get_attribute("data-megi-setting")
+            .get_attribute(document, "data-megi-setting")
             .and_then(|v| ShellSetting::from_attribute(&v))
     })
 }

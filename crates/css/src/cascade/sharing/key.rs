@@ -158,7 +158,7 @@ impl ContextProjection {
         );
         mix(&mut first, &mut second, u64::from(state));
         if projection.classes != 0
-            && let Some(classes) = element.get_attribute_units("class")
+            && let Some(classes) = element.get_attribute_units(doc, "class")
         {
             let mut cursor = 0usize;
             while let Some(class) = crate::cascade::index::next_class_token(classes, &mut cursor) {
@@ -169,22 +169,19 @@ impl ContextProjection {
             }
         }
         if projection.ids != 0
-            && let Some(id) = element.get_attribute_units("id")
+            && let Some(id) = element.get_attribute_units(doc, "id")
             && projection.ids & crate::cascade::id_units_hash_bit(id) != 0
         {
             text_units(&mut first, &mut second, id);
         }
         for attribute in &element.attributes {
             let folded;
-            let name = if attribute
-                .local_name
-                .bytes()
-                .any(|byte| byte.is_ascii_uppercase())
-            {
-                folded = attribute.local_name.to_ascii_lowercase();
+            let raw_name = doc.name_str(attribute.local_name);
+            let name = if raw_name.bytes().any(|byte| byte.is_ascii_uppercase()) {
+                folded = raw_name.to_ascii_lowercase();
                 folded.as_str()
             } else {
-                attribute.local_name.as_str()
+                raw_name
             };
             if name.starts_with("data-megi-") {
                 text(&mut first, &mut second, name);

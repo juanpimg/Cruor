@@ -53,7 +53,7 @@ fn own_prop(heap: &mut Heap, obj: ObjId, name: &str) -> Option<Value> {
 pub(super) fn attr(doc: &Document, nid: NodeId, name: &str) -> Option<String> {
     doc.try_node(nid)
         .and_then(|n| n.as_element())
-        .and_then(|el| el.get_attribute(name))
+        .and_then(|el| el.get_attribute(doc, name))
 }
 
 pub(super) fn has_attr(doc: &Document, nid: NodeId, name: &str) -> bool {

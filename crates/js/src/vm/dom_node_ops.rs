@@ -172,8 +172,7 @@ pub(super) fn call_dom(
                 };
                 wrap_node_in(&doc, nid, node_proto, heap)
             };
-            // Dynamically created media elements need the lazy media
-            // prelude installed before scripts read their properties.
+            // Lazy media prelude before scripts read media properties.
             if tag_is_media {
                 super::dom_media_api::ensure_media_installed(vm, host_state);
             }
@@ -225,9 +224,7 @@ fn call_node(
     let lock = || doc_mutex.lock().unwrap_or_else(PoisonError::into_inner);
     match id {
         471 => {
-            // Current value via the validity module's control_value
-            // (script shadow wins; setter must not mutate the attribute,
-            // which is the default form.reset() restores).
+            // Validity's control_value (script shadow wins; no attribute write).
             let wrapper = match this_val {
                 Value::Obj(w) => Some(w),
                 _ => None,
@@ -262,8 +259,7 @@ fn call_node(
             if doc.try_node(nid).and_then(|n| n.as_element()).is_some() {
                 let _ = megi_html::set_inner_html(&mut doc, nid, &html);
             } else {
-                // WHATWG HTML §4.8.3: ShadowRoot/DocumentFragment innerHTML parses
-                // in an HTML context and replaces the fragment's children.
+                // WHATWG HTML §4.8.3: fragment innerHTML replaces its children.
                 let context = doc.create_element(Namespace::Html, "div", Vec::new());
                 let _ = megi_html::set_inner_html(&mut doc, context, &html);
                 let parsed: Vec<NodeId> = doc.children_ids(context).collect();
@@ -289,11 +285,14 @@ fn call_node(
                 1211 => "href",
                 _ => "type",
             };
-            let s = lock()
-                .try_node(nid)
-                .and_then(|n| n.as_element())
-                .and_then(|e| e.get_attribute(attr))
-                .unwrap_or_default();
+            let s = {
+                let guard = lock();
+                guard
+                    .try_node(nid)
+                    .and_then(|n| n.as_element())
+                    .and_then(|e| e.get_attribute(&guard, attr))
+                    .unwrap_or_default()
+            };
             Value::Str(heap.intern(&s))
         }
         318 | 320 | 335 | 337 | 1203 | 1205 | 1212 => {
@@ -307,13 +306,19 @@ fn call_node(
                 _ => "type",
             };
             let val = args.first().map_or_else(String::new, |v| v.format(heap));
-            if let Some(el) = lock().try_node_mut(nid).and_then(|n| n.as_element_mut()) {
-                el.set_attribute(Attribute::new(attr, &val), true);
-            }
+            let mut guard = lock();
+            let name = guard.name_pool_mut().intern(attr);
+            let attribute = Attribute {
+                namespace: megi_core::Namespace::None,
+                prefix: None,
+                local_name: name,
+                value: val.encode_utf16().collect(),
+            };
+            guard.set_attribute(nid, attribute, true);
             Value::Undefined
         }
         321 => {
-            // DOM §3.2 nodeName by node kind.
+            // DOM §3.2 nodeName.
             let doc = lock();
             let name = doc.try_node(nid).map_or_else(
                 || "#text".to_owned(),
@@ -351,10 +356,10 @@ fn call_node(
             let Some(attr) = args.first().map(|v| v.format(heap)) else {
                 return Value::Null;
             };
-            lock()
-                .try_node(nid)
+            let doc = lock();
+            doc.try_node(nid)
                 .and_then(|n| n.as_element())
-                .and_then(|e| e.get_attribute_units(&attr))
+                .and_then(|e| e.get_attribute_units(&doc, &attr))
                 .map_or(Value::Null, |units| Value::Str(heap.intern_units(units)))
         }
         327 => {
@@ -368,10 +373,9 @@ fn call_node(
                 let old = doc
                     .try_node(nid)
                     .and_then(|n| n.as_element())
-                    .and_then(|e| e.get_attribute_units(&k).map(<[u16]>::to_vec));
-                if let Some(el) = doc.try_node_mut(nid).and_then(|n| n.as_element_mut()) {
-                    el.set_attribute(Attribute::new_units(&k, &v_units), true);
-                }
+                    .and_then(|e| e.get_attribute_units(&doc, &k).map(<[u16]>::to_vec));
+                let attribute = Attribute::with_units(doc.name_pool_mut(), &k, v_units.clone());
+                doc.set_attribute(nid, attribute, true);
                 super::dom_upgrade::queue_attribute_changed(
                     &doc,
                     nid,
@@ -390,10 +394,8 @@ fn call_node(
                 let old = doc
                     .try_node(nid)
                     .and_then(|n| n.as_element())
-                    .and_then(|e| e.get_attribute_units(&k).map(<[u16]>::to_vec));
-                if let Some(el) = doc.try_node_mut(nid).and_then(|n| n.as_element_mut()) {
-                    el.remove_attribute(&k);
-                }
+                    .and_then(|e| e.get_attribute_units(&doc, &k).map(<[u16]>::to_vec));
+                doc.remove_attribute(nid, &k);
                 super::dom_upgrade::queue_attribute_changed(
                     &doc,
                     nid,
@@ -407,10 +409,10 @@ fn call_node(
             Value::Undefined
         }
         329 => Value::Bool(args.first().map(|v| v.format(heap)).is_some_and(|k| {
-            lock()
-                .try_node(nid)
+            let doc = lock();
+            doc.try_node(nid)
                 .and_then(|n| n.as_element())
-                .is_some_and(|e| e.get_attribute(&k).is_some())
+                .is_some_and(|e| e.get_attribute(&doc, &k).is_some())
         })),
         330 => {
             let Some(child_val) = args.first().copied() else {
@@ -418,8 +420,7 @@ fn call_node(
             };
             if let Some(cid) = node_from(child_val, heap) {
                 let mut doc = lock();
-                // Fragment insertions move the children, not the fragment:
-                // capture the real roots before they are reparented.
+                // Fragment insertions move children: capture roots first.
                 let roots: Vec<NodeId> = if matches!(
                     doc.try_node(cid).map(|n| &n.kind),
                     Some(megi_core::NodeKind::DocumentFragment)
@@ -428,11 +429,10 @@ fn call_node(
                 } else {
                     vec![cid]
                 };
-                // WHATWG DOM §4.2.3: appendChild is "pre-insert node into parent
-                // before null", so a DocumentFragment inserts its children.
+                // WHATWG DOM §4.2.3: appendChild pre-inserts before null, so a
+                // DocumentFragment inserts its children.
                 let _ = doc.insert_node(nid, cid, None);
-                // Upgrading candidates: an element whose tag now has a custom
-                // element prototype adopts it when it is inserted (HTML §4.13.5).
+                // Upgrading candidates adopt their prototype on insert (§4.13.5).
                 let tag = doc
                     .try_node(cid)
                     .and_then(|node| node.as_element())
@@ -451,13 +451,13 @@ fn call_node(
                 #[cfg(feature = "native-vm")]
                 if let Some(el) = doc.try_node(cid).and_then(|n| n.as_element())
                     && doc.name_str(el.local_name).eq_ignore_ascii_case("script")
-                    && el.get_attribute("nomodule").is_none()
+                    && el.get_attribute(&doc, "nomodule").is_none()
                 {
-                    let src = el.get_attribute("src");
+                    let src = el.get_attribute(&doc, "src");
                     let is_module = el
-                        .get_attribute("type")
+                        .get_attribute(&doc, "type")
                         .is_some_and(|t| t.eq_ignore_ascii_case("module"));
-                    let integrity = el.get_attribute("integrity");
+                    let integrity = el.get_attribute(&doc, "integrity");
                     let text = if src.is_none() {
                         doc.text_content(cid)
                     } else {

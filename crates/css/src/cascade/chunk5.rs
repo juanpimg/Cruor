@@ -40,7 +40,7 @@ pub(crate) mod tests {
     fn expanded_inline(doc: &Document, node_id: NodeId) -> Option<Vec<Declaration>> {
         let element = doc.node(node_id).as_element()?;
         element
-            .get_attribute("style")
+            .get_attribute(doc, "style")
             .map(|v| parse_inline_style(&v))
     }
 
@@ -123,25 +123,25 @@ pub(crate) mod tests {
         let html = doc.create_element(Namespace::Html, "html", vec![]);
         let body = doc.create_element(Namespace::Html, "body", vec![]);
         let section = doc.create_element(Namespace::Html, "section", vec![]);
+        let target_id = Attribute::new(doc.name_pool_mut(), "id", "target");
+        let target_class = Attribute::new(doc.name_pool_mut(), "class", "a b");
+        let target_role = Attribute::new(doc.name_pool_mut(), "data-role", "note");
         let target = doc.create_element(
             Namespace::Html,
             "div",
-            vec![
-                Attribute::new("id", "target"),
-                Attribute::new("class", "a b"),
-                Attribute::new("data-role", "note"),
-            ],
+            vec![target_id, target_class, target_role],
         );
-        let span1 = doc.create_element(Namespace::Html, "span", vec![Attribute::new("class", "a")]);
-        let span2 = doc.create_element(
-            Namespace::Html,
-            "span",
-            vec![
-                Attribute::new("class", "b"),
-                Attribute::new("style", "color: red !important; margin-block: 3px;"),
-            ],
+        let span1_class = Attribute::new(doc.name_pool_mut(), "class", "a");
+        let span1 = doc.create_element(Namespace::Html, "span", vec![span1_class]);
+        let span2_class = Attribute::new(doc.name_pool_mut(), "class", "b");
+        let span2_style = Attribute::new(
+            doc.name_pool_mut(),
+            "style",
+            "color: red !important; margin-block: 3px;",
         );
-        let p = doc.create_element(Namespace::Html, "p", vec![Attribute::new("class", "a")]);
+        let span2 = doc.create_element(Namespace::Html, "span", vec![span2_class, span2_style]);
+        let p_class = Attribute::new(doc.name_pool_mut(), "class", "a");
+        let p = doc.create_element(Namespace::Html, "p", vec![p_class]);
         let list = doc.create_element(Namespace::Html, "ul", vec![]);
         let item = doc.create_element(Namespace::Html, "li", vec![]);
         doc.append_child(doc.root(), html);
@@ -244,11 +244,8 @@ pub(crate) mod tests {
         let span = doc.create_element(Namespace::Html, "span", vec![]);
         doc.append_child(host, span);
         // Requests a slot nobody provides, so it is not distributed.
-        let unslotted = doc.create_element(
-            Namespace::Html,
-            "i",
-            vec![Attribute::new("slot", "missing")],
-        );
+        let slot_missing = Attribute::new(doc.name_pool_mut(), "slot", "missing");
+        let unslotted = doc.create_element(Namespace::Html, "i", vec![slot_missing]);
         doc.append_child(host, unslotted);
         // Outside the shadow tree entirely.
         let outside = doc.create_element(Namespace::Html, "div", vec![]);
@@ -299,7 +296,8 @@ pub(crate) mod tests {
         );
         let mut doc = Document::new();
         let body = doc.create_element(Namespace::Html, "body", vec![]);
-        let div = doc.create_element(Namespace::Html, "div", vec![Attribute::new("class", "hit")]);
+        let hoisted_attr_6 = Attribute::new(doc.name_pool_mut(), "class", "hit");
+        let div = doc.create_element(Namespace::Html, "div", vec![hoisted_attr_6]);
         doc.append_child(doc.root(), body);
         doc.append_child(body, div);
 
@@ -374,22 +372,14 @@ pub(crate) mod tests {
         // style is `none` and `auto` is the native focus ring (painted solid here).
         let mut doc = Document::new();
         let body = doc.create_element(Namespace::Html, "body", vec![]);
-        let shorthand = doc.create_element(
-            Namespace::Html,
-            "div",
-            vec![Attribute::new("id", "shorthand")],
-        );
-        let longhands = doc.create_element(
-            Namespace::Html,
-            "div",
-            vec![Attribute::new("id", "longhands")],
-        );
-        let auto = doc.create_element(Namespace::Html, "div", vec![Attribute::new("id", "auto")]);
-        let no_style = doc.create_element(
-            Namespace::Html,
-            "div",
-            vec![Attribute::new("id", "no-style")],
-        );
+        let hoisted_attr_1 = Attribute::new(doc.name_pool_mut(), "id", "shorthand");
+        let shorthand = doc.create_element(Namespace::Html, "div", vec![hoisted_attr_1]);
+        let hoisted_attr_2 = Attribute::new(doc.name_pool_mut(), "id", "longhands");
+        let longhands = doc.create_element(Namespace::Html, "div", vec![hoisted_attr_2]);
+        let hoisted_attr_7 = Attribute::new(doc.name_pool_mut(), "id", "auto");
+        let auto = doc.create_element(Namespace::Html, "div", vec![hoisted_attr_7]);
+        let hoisted_attr_3 = Attribute::new(doc.name_pool_mut(), "id", "no-style");
+        let no_style = doc.create_element(Namespace::Html, "div", vec![hoisted_attr_3]);
         doc.append_child(doc.root(), body);
         doc.append_child(body, shorthand);
         doc.append_child(body, longhands);
@@ -436,18 +426,12 @@ pub(crate) mod tests {
         // is zero when the style is `none`, and an omitted colour is `currentcolor`.
         let mut doc = Document::new();
         let body = doc.create_element(Namespace::Html, "body", vec![]);
-        let parent =
-            doc.create_element(Namespace::Html, "div", vec![Attribute::new("id", "parent")]);
-        let child_inherit = doc.create_element(
-            Namespace::Html,
-            "span",
-            vec![Attribute::new("id", "child-inherit")],
-        );
-        let child_initial = doc.create_element(
-            Namespace::Html,
-            "span",
-            vec![Attribute::new("id", "child-initial")],
-        );
+        let hoisted_attr_8 = Attribute::new(doc.name_pool_mut(), "id", "parent");
+        let parent = doc.create_element(Namespace::Html, "div", vec![hoisted_attr_8]);
+        let hoisted_attr_4 = Attribute::new(doc.name_pool_mut(), "id", "child-inherit");
+        let child_inherit = doc.create_element(Namespace::Html, "span", vec![hoisted_attr_4]);
+        let hoisted_attr_5 = Attribute::new(doc.name_pool_mut(), "id", "child-initial");
+        let child_initial = doc.create_element(Namespace::Html, "span", vec![hoisted_attr_5]);
         doc.append_child(doc.root(), body);
         doc.append_child(body, parent);
         doc.append_child(parent, child_inherit);

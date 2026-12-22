@@ -24,14 +24,9 @@ fn live_form_typing_avoids_dom_clones_and_renders_across_60_keystrokes() {
         assert!(doc.append_child(p, txt));
         assert!(doc.append_child(body, p));
     }
-    let input_node = doc.create_element(
-        Namespace::Html,
-        "input",
-        vec![
-            Attribute::new("type", "text"),
-            Attribute::new(FORM_ID_ATTR, "7"),
-        ],
-    );
+    let type_attr = Attribute::new(doc.name_pool_mut(), "type", "text");
+    let form_id_attr = Attribute::new(doc.name_pool_mut(), FORM_ID_ATTR, "7");
+    let input_node = doc.create_element(Namespace::Html, "input", vec![type_attr, form_id_attr]);
     assert!(doc.append_child(body, input_node));
 
     let frame = RenderFrame {
@@ -124,7 +119,7 @@ fn live_form_typing_avoids_dom_clones_and_renders_across_60_keystrokes() {
             .node(input_node)
             .as_element()
             .expect("input element")
-            .get_attribute("value"),
+            .get_attribute(&doc_arc, "value"),
         Some(typed.clone())
     );
     assert_eq!(patcher.dirty_forms(), &[7]);
@@ -134,11 +129,8 @@ fn live_form_typing_avoids_dom_clones_and_renders_across_60_keystrokes() {
 fn live_form_typing_coalesces_js_events_without_cloning_dom() {
     let mut doc = Document::new();
     let body = doc.create_element(Namespace::Html, "body", Vec::new());
-    let input_node = doc.create_element(
-        Namespace::Html,
-        "input",
-        vec![Attribute::new(FORM_ID_ATTR, "3")],
-    );
+    let form_id = Attribute::new(doc.name_pool_mut(), FORM_ID_ATTR, "3");
+    let input_node = doc.create_element(Namespace::Html, "input", vec![form_id]);
     assert!(doc.append_child(doc.root(), body));
     assert!(doc.append_child(body, input_node));
     let mut doc_arc = Arc::new(doc);
@@ -204,26 +196,15 @@ fn live_form_typing_coalesces_js_events_without_cloning_dom() {
 fn live_select_and_focus_blur_patch_in_place_without_dom_clones() {
     let mut doc = Document::new();
     let body = doc.create_element(Namespace::Html, "body", Vec::new());
-    let input_a = doc.create_element(
-        Namespace::Html,
-        "input",
-        vec![Attribute::new(FORM_ID_ATTR, "1")],
-    );
-    let select = doc.create_element(
-        Namespace::Html,
-        "select",
-        vec![Attribute::new(FORM_ID_ATTR, "2")],
-    );
-    let opt0 = doc.create_element(
-        Namespace::Html,
-        "option",
-        vec![Attribute::new("value", "a"), Attribute::new("selected", "")],
-    );
-    let opt1 = doc.create_element(
-        Namespace::Html,
-        "option",
-        vec![Attribute::new("value", "b")],
-    );
+    let a_id = Attribute::new(doc.name_pool_mut(), FORM_ID_ATTR, "1");
+    let input_a = doc.create_element(Namespace::Html, "input", vec![a_id]);
+    let select_id = Attribute::new(doc.name_pool_mut(), FORM_ID_ATTR, "2");
+    let select = doc.create_element(Namespace::Html, "select", vec![select_id]);
+    let opt0_val = Attribute::new(doc.name_pool_mut(), "value", "a");
+    let opt0_sel = Attribute::new(doc.name_pool_mut(), "selected", "");
+    let opt0 = doc.create_element(Namespace::Html, "option", vec![opt0_val, opt0_sel]);
+    let opt1_val = Attribute::new(doc.name_pool_mut(), "value", "b");
+    let opt1 = doc.create_element(Namespace::Html, "option", vec![opt1_val]);
     assert!(doc.append_child(doc.root(), body));
     assert!(doc.append_child(body, input_a));
     assert!(doc.append_child(body, select));
@@ -310,7 +291,7 @@ fn live_select_and_focus_blur_patch_in_place_without_dom_clones() {
             .node(input_a)
             .as_element()
             .expect("input_a")
-            .get_attribute(FOCUS_ATTR)
+            .get_attribute(&doc_arc, FOCUS_ATTR)
             .is_none()
     );
     assert!(
@@ -318,7 +299,7 @@ fn live_select_and_focus_blur_patch_in_place_without_dom_clones() {
             .node(select)
             .as_element()
             .expect("select")
-            .get_attribute(FOCUS_ATTR)
+            .get_attribute(&doc_arc, FOCUS_ATTR)
             .is_some()
     );
 
@@ -331,7 +312,7 @@ fn live_select_and_focus_blur_patch_in_place_without_dom_clones() {
             .node(opt0)
             .as_element()
             .expect("opt0")
-            .get_attribute("selected")
+            .get_attribute(&doc_arc, "selected")
             .is_none()
     );
     assert!(
@@ -339,7 +320,7 @@ fn live_select_and_focus_blur_patch_in_place_without_dom_clones() {
             .node(opt1)
             .as_element()
             .expect("opt1")
-            .get_attribute("selected")
+            .get_attribute(&doc_arc, "selected")
             .is_some()
     );
 }

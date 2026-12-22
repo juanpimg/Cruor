@@ -30,23 +30,13 @@ fn form_submission_reads_action_method_and_serializes_controls() {
     document.append_child(document.root(), html);
     let body = document.create_element(Namespace::Html, "body", vec![]);
     document.append_child(html, body);
-    let form = document.create_element(
-        Namespace::Html,
-        "form",
-        vec![
-            Attribute::new("action", "/login"),
-            Attribute::new("method", "POST"),
-        ],
-    );
+    let action = Attribute::new(document.name_pool_mut(), "action", "/login");
+    let method = Attribute::new(document.name_pool_mut(), "method", "POST");
+    let form = document.create_element(Namespace::Html, "form", vec![action, method]);
     document.append_child(body, form);
-    let user = document.create_element(
-        Namespace::Html,
-        "input",
-        vec![
-            Attribute::new("name", "user"),
-            Attribute::new("value", "alice"),
-        ],
-    );
+    let user_name = Attribute::new(document.name_pool_mut(), "name", "user");
+    let user_value = Attribute::new(document.name_pool_mut(), "value", "alice");
+    let user = document.create_element(Namespace::Html, "input", vec![user_name, user_value]);
     document.append_child(form, user);
     let mut user_control = control(1, FormControlKind::TextInput, "alice");
     user_control.node_id = user;
@@ -312,7 +302,7 @@ fn extraction_and_patching_roundtrip_through_a_rendered_page() {
         document
             .node(*id)
             .as_element()
-            .is_some_and(|element| element.get_attribute(FOCUS_ATTR).is_some())
+            .is_some_and(|element| element.get_attribute(&document, FOCUS_ATTR).is_some())
     }));
     // Checkbox toggle through the DOM attribute.
     let checkbox_id = controls[1].form_id;
@@ -437,7 +427,7 @@ fn form_ids_survive_hostile_page_values() {
     let mut ids = Vec::new();
     for node_id in element_ids(&document) {
         if let Some(element) = document.node(node_id).as_element()
-            && let Some(value) = element.get_attribute(FORM_ID_ATTR)
+            && let Some(value) = element.get_attribute(&document, FORM_ID_ATTR)
         {
             ids.push(value.parse::<u32>().expect("numeric form id"));
         }

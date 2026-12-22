@@ -136,7 +136,7 @@ fn dom_runtime_reads_and_mutates_real_properties() {
         mutated
             .node(el)
             .as_element()
-            .and_then(|e| e.get_attribute("class")),
+            .and_then(|e| e.get_attribute(&mutated, "class")),
         Some("b c".to_owned())
     );
 }

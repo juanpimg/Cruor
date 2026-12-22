@@ -16,7 +16,7 @@ pub(crate) fn attribute(document: &Document, node: NodeId, name: &str) -> Option
     document
         .try_node(node)
         .and_then(|node| node.as_element())
-        .and_then(|element| element.get_attribute(name))
+        .and_then(|element| element.get_attribute(document, name))
 }
 
 /// Implicit ARIA role of a tag (subset relevant to the shell's controls and content).
@@ -140,7 +140,7 @@ pub(crate) fn is_closed_dialog(document: &Document, node: NodeId) -> bool {
                 && document
                     .name_str(el.local_name)
                     .eq_ignore_ascii_case("dialog")
-                && el.get_attribute("open").is_none()
+                && el.get_attribute(document, "open").is_none()
         })
 }
 
@@ -150,8 +150,8 @@ pub(crate) fn modal_dialog_order(document: &Document, node: NodeId) -> Option<u3
         && document
             .name_str(el.local_name)
             .eq_ignore_ascii_case("dialog")
-        && el.get_attribute("open").is_some()
-        && let Some(order) = el.get_attribute("data-megi-modal")
+        && el.get_attribute(document, "open").is_some()
+        && let Some(order) = el.get_attribute(document, "data-megi-modal")
     {
         return Some(order.trim().parse::<u32>().unwrap_or(0));
     }

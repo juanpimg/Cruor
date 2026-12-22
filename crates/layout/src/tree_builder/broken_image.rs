@@ -15,6 +15,7 @@
 //! icon is fixed-size, not em-relative), `alt=""` contributes 0, `width="40"`
 //! alone gives 40×40, and `width="40" height="30"` gives exactly 40×30.
 
+use megi_core::Document;
 use std::collections::HashMap;
 
 use megi_core::{Node, NodeId};
@@ -41,16 +42,16 @@ pub(super) fn is_broken_image(
 /// `width`/`height` attributes fold in as a specified size over the icon's 1:1
 /// ratio (`width` alone → square of that width), matching Chrome's used size
 /// for broken images; CSS-specified sizes still override via replaced sizing.
-pub(super) fn broken_icon_intrinsic(node: &Node) -> Option<(f32, f32)> {
+pub(super) fn broken_icon_intrinsic(doc: &Document, node: &Node) -> Option<(f32, f32)> {
     let element = node.as_element()?;
-    let base = match element.get_attribute("alt") {
+    let base = match element.get_attribute(doc, "alt") {
         None => (16.0, 16.0),
         Some(alt) if alt.is_empty() => (0.0, 0.0),
         Some(alt) if alt.trim().is_empty() => (16.0, 16.0),
         Some(_) => return None,
     };
-    let attr_width = super::replaced_size::attribute_number(Some(element), "width");
-    let attr_height = super::replaced_size::attribute_number(Some(element), "height");
+    let attr_width = super::replaced_size::attribute_number(doc, Some(element), "width");
+    let attr_height = super::replaced_size::attribute_number(doc, Some(element), "height");
     Some(match (attr_width, attr_height) {
         (Some(width), Some(height)) => (width, height),
         (Some(width), None) => (width, width),
@@ -62,10 +63,10 @@ pub(super) fn broken_icon_intrinsic(node: &Node) -> Option<(f32, f32)> {
 /// Text content of a broken image with visible alt text, replacing the 16 px
 /// icon Chrome paints before the text with an em space (paint has no glyph for
 /// the icon inline in a text run).
-pub(super) fn broken_image_label(node: &Node) -> String {
+pub(super) fn broken_image_label(doc: &Document, node: &Node) -> String {
     match node
         .as_element()
-        .and_then(|element| element.get_attribute("alt"))
+        .and_then(|element| element.get_attribute(doc, "alt"))
     {
         Some(alt) if !alt.trim().is_empty() => format!("\u{2003}{}", alt.trim()),
         Some(_) => String::new(),

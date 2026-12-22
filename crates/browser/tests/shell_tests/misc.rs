@@ -99,7 +99,7 @@ fn worker_render_dispatches_host_popstate_before_the_final_frame() {
         .document
         .try_node(b)
         .and_then(|node| node.as_element())
-        .and_then(|el| el.get_attribute("style"))
+        .and_then(|el| el.get_attribute(&with.document, "style"))
         .unwrap_or_default();
     assert!(
         style.contains("0000ff") || style.contains("rgb(0, 0, 255)"),

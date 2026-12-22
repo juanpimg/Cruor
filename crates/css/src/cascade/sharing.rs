@@ -409,7 +409,7 @@ fn is_shareable(doc: &Document, node: NodeId) -> bool {
     let Some(element) = doc.node(node).as_element() else {
         return false;
     };
-    element.get_attribute("id").is_none()
+    element.get_attribute(doc, "id").is_none()
         && element.template_contents.is_none()
         && !crate::state::is_modal(doc, node)
 }
@@ -447,8 +447,8 @@ mod tests {
         doc.append_child(doc.root(), body);
         let mut ids = Vec::new();
         for _ in 0..(MAX_SHARING_CANDIDATES + 10) {
-            let span =
-                doc.create_element(Namespace::Html, "span", vec![Attribute::new("class", "x")]);
+            let class_x = Attribute::new(doc.name_pool_mut(), "class", "x");
+            let span = doc.create_element(Namespace::Html, "span", vec![class_x]);
             doc.append_child(body, span);
             ids.push(span);
         }

@@ -229,8 +229,8 @@ pub(crate) fn finalize_resolved_styles(
                     || !doc
                         .name_str(element.local_name)
                         .eq_ignore_ascii_case("dialog")
-                    || element.get_attribute("open").is_none()
-                    || element.get_attribute("data-megi-modal").is_none()
+                    || element.get_attribute(doc, "open").is_none()
+                    || element.get_attribute(doc, "data-megi-modal").is_none()
                 {
                     return None;
                 }

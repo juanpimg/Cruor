@@ -10,7 +10,8 @@ fn page(css: &str) -> (Document, HashMap<NodeId, ComputedStyle>, NodeId) {
     let mut doc = Document::new();
     let html = doc.create_element(Namespace::Html, "html", vec![]);
     let body = doc.create_element(Namespace::Html, "body", vec![]);
-    let target = doc.create_element(Namespace::Html, "div", vec![Attribute::new("class", "x")]);
+    let class_x = Attribute::new(doc.name_pool_mut(), "class", "x");
+    let target = doc.create_element(Namespace::Html, "div", vec![class_x]);
     doc.append_child(doc.root(), html);
     doc.append_child(html, body);
     doc.append_child(body, target);
@@ -178,14 +179,9 @@ fn revert_layer_in_important_rolls_forward_again() {
 fn inline_style_wins_over_layers() {
     let mut doc = Document::new();
     let html = doc.create_element(Namespace::Html, "html", vec![]);
-    let target = doc.create_element(
-        Namespace::Html,
-        "div",
-        vec![
-            Attribute::new("class", "x"),
-            Attribute::new("style", "width: 30px"),
-        ],
-    );
+    let class_x = Attribute::new(doc.name_pool_mut(), "class", "x");
+    let style_width = Attribute::new(doc.name_pool_mut(), "style", "width: 30px");
+    let target = doc.create_element(Namespace::Html, "div", vec![class_x, style_width]);
     doc.append_child(doc.root(), html);
     doc.append_child(html, target);
     let styles = megi_css::resolve_document_styles_with_viewport(
@@ -221,9 +217,10 @@ fn container_rules_inside_a_layer_keep_the_layer_order() {
     let mut doc = Document::new();
     let html = doc.create_element(Namespace::Html, "html", vec![]);
     let body = doc.create_element(Namespace::Html, "body", vec![]);
-    let container =
-        doc.create_element(Namespace::Html, "div", vec![Attribute::new("class", "box")]);
-    let target = doc.create_element(Namespace::Html, "div", vec![Attribute::new("class", "x")]);
+    let class_box = Attribute::new(doc.name_pool_mut(), "class", "box");
+    let container = doc.create_element(Namespace::Html, "div", vec![class_box]);
+    let class_x = Attribute::new(doc.name_pool_mut(), "class", "x");
+    let target = doc.create_element(Namespace::Html, "div", vec![class_x]);
     doc.append_child(doc.root(), html);
     doc.append_child(html, body);
     doc.append_child(body, container);

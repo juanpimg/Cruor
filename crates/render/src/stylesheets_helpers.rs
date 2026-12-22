@@ -11,13 +11,19 @@ pub(super) fn html_element(doc: &Document, node_id: NodeId) -> Option<&megi_core
 }
 
 /// Case-insensitive attribute lookup by local name in the null namespace.
-pub(super) fn attr(element: &megi_core::ElementData, name: &str) -> Option<String> {
+pub(super) fn attr(
+    document: &megi_core::Document,
+    element: &megi_core::ElementData,
+    name: &str,
+) -> Option<String> {
     element
         .attributes
         .iter()
         .find(|attribute| {
             attribute.namespace == Namespace::None
-                && attribute.local_name.eq_ignore_ascii_case(name)
+                && document
+                    .name_str(attribute.local_name)
+                    .eq_ignore_ascii_case(name)
         })
         .map(|attribute| attribute.value_str())
 }
@@ -99,7 +105,8 @@ mod tests {
         let mut doc = Document::new();
         let html = doc.create_element(Namespace::Html, "html", vec![]);
         let body = doc.create_element(Namespace::Html, "body", vec![]);
-        let a = doc.create_element(Namespace::Html, "div", vec![Attribute::new("id", "a")]);
+        let id_a = Attribute::new(doc.name_pool_mut(), "id", "a");
+        let a = doc.create_element(Namespace::Html, "div", vec![id_a]);
         let a1 = doc.create_element(Namespace::Html, "span", vec![]);
         let a2 = doc.create_element(Namespace::Html, "p", vec![]);
         let b = doc.create_element(Namespace::Html, "section", vec![]);

@@ -48,12 +48,12 @@ fn find_element_with_attr(
             if let Some(element) = node.as_element() {
                 match expected {
                     Some(target_val) => {
-                        if element.get_attribute(attr).as_deref() == Some(target_val) {
+                        if element.get_attribute(document, attr).as_deref() == Some(target_val) {
                             return Some(id);
                         }
                     }
                     None => {
-                        if element.has_attribute(attr) {
+                        if element.has_attribute(document, attr) {
                             return Some(id);
                         }
                     }

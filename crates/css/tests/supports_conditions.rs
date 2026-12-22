@@ -7,7 +7,8 @@ fn color(css: &str) -> Color {
     let mut doc = Document::new();
     let html = doc.create_element(Namespace::Html, "html", vec![]);
     let body = doc.create_element(Namespace::Html, "body", vec![]);
-    let target = doc.create_element(Namespace::Html, "div", vec![Attribute::new("class", "x")]);
+    let class_attr = Attribute::new(doc.name_pool_mut(), "class", "x");
+    let target = doc.create_element(Namespace::Html, "div", vec![class_attr]);
     doc.append_child(doc.root(), html);
     doc.append_child(html, body);
     doc.append_child(body, target);

@@ -7,11 +7,8 @@ fn style_for(css: &str, reduced: bool) -> ComputedStyle {
     let mut doc = Document::new();
     let html = doc.create_element(Namespace::Html, "html".to_owned(), vec![]);
     doc.append_child(doc.root(), html);
-    let target = doc.create_element(
-        Namespace::Html,
-        "div".to_owned(),
-        vec![megi_core::Attribute::new("id".to_owned(), "x".to_owned())],
-    );
+    let id_attr = megi_core::Attribute::new(doc.name_pool_mut(), "id", "x");
+    let target = doc.create_element(Namespace::Html, "div".to_owned(), vec![id_attr]);
     doc.append_child(html, target);
     let mut ctx = MediaContext::with_viewport(800.0, 600.0);
     ctx.reduced_motion = reduced;

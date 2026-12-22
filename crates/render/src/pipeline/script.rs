@@ -228,10 +228,10 @@ pub(crate) fn run_script_stage<'a>(
             let Some(data) = document.try_node(iframe).and_then(|n| n.as_element()) else {
                 continue;
             };
-            if data.has_attribute("sandbox") {
+            if data.has_attribute(&document, "sandbox") {
                 continue;
             }
-            if let Some(srcdoc) = data.get_attribute("srcdoc") {
+            if let Some(srcdoc) = data.get_attribute(&document, "srcdoc") {
                 host_context
                     .frame_documents
                     .push((iframe, megi_html::parse_document(&srcdoc, false)));

@@ -66,9 +66,14 @@ pub fn form_submission(
         .collect();
     let form_id = *form_elements.first()?;
     let element = document.try_node(form_id)?.as_element()?;
-    let action = resolve_action(base, &element.get_attribute("action").unwrap_or_default())?;
+    let action = resolve_action(
+        base,
+        &element
+            .get_attribute(document, "action")
+            .unwrap_or_default(),
+    )?;
     let method = element
-        .get_attribute("method")
+        .get_attribute(document, "method")
         .unwrap_or_else(|| "get".to_owned())
         .to_ascii_lowercase();
     let method = if method == "post" { "post" } else { "get" }.to_owned();

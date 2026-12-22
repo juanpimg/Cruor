@@ -56,7 +56,7 @@ pub fn icon_url(document: &Document, page: &crate::net::Url) -> Option<crate::ne
         if document.name_str(element.local_name) != "link" {
             continue;
         }
-        let Some(rel) = element.get_attribute("rel") else {
+        let Some(rel) = element.get_attribute(document, "rel") else {
             continue;
         };
         let is_icon = rel
@@ -65,7 +65,7 @@ pub fn icon_url(document: &Document, page: &crate::net::Url) -> Option<crate::ne
         if !is_icon {
             continue;
         }
-        let Some(href) = element.get_attribute("href") else {
+        let Some(href) = element.get_attribute(document, "href") else {
             continue;
         };
         if let Ok(url) = page.join(&href) {

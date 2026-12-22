@@ -34,13 +34,13 @@ pub(crate) fn stylesheet_signature(document: &Document) -> u64 {
         let local = document.name_str(element.local_name);
         if local.eq_ignore_ascii_case("base") {
             mix(&mut hash, b"B");
-            if let Some(href) = element.get_attribute("href") {
+            if let Some(href) = element.get_attribute(document, "href") {
                 mix(&mut hash, href.as_bytes());
             }
         } else if local.eq_ignore_ascii_case("style") {
             mix(&mut hash, b"S");
             for attr_name in ["media", "type", "disabled", "nonce"] {
-                if let Some(val) = element.get_attribute(attr_name) {
+                if let Some(val) = element.get_attribute(document, attr_name) {
                     mix(&mut hash, attr_name.as_bytes());
                     mix(&mut hash, val.as_bytes());
                 }
@@ -61,7 +61,7 @@ pub(crate) fn stylesheet_signature(document: &Document) -> u64 {
                 "crossorigin",
                 "integrity",
             ] {
-                if let Some(val) = element.get_attribute(attr_name) {
+                if let Some(val) = element.get_attribute(document, attr_name) {
                     mix(&mut hash, attr_name.as_bytes());
                     mix(&mut hash, val.as_bytes());
                 }

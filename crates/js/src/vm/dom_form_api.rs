@@ -115,12 +115,11 @@ pub(super) fn handle_form_api(
         1100 => {
             let enabled = args.first().is_some_and(|v| v.to_bool(&vm.heap));
             let mut guard = doc.lock().unwrap_or_else(PoisonError::into_inner);
-            if let Some(node) = guard.node_mut(nid).as_element_mut() {
-                if enabled {
-                    node.set_attribute(Attribute::new("novalidate", ""), true);
-                } else {
-                    node.remove_attribute("novalidate");
-                }
+            if enabled {
+                let attr = Attribute::new(guard.name_pool_mut(), "novalidate", "");
+                guard.set_attribute(nid, attr, true);
+            } else {
+                guard.remove_attribute(nid, "novalidate");
             }
             Value::Undefined
         }

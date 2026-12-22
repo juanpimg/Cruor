@@ -6,6 +6,7 @@ use crate::{
     next_arena_id, node_payload_bytes, tombstone_node,
 };
 
+mod attributes;
 mod shadow;
 
 pub(crate) mod name_pool;

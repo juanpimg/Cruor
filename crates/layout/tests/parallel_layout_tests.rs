@@ -10,13 +10,12 @@ use megi_layout::{
     layout_document_with_measurer_and_pseudos, layout_document_with_measurer_and_pseudos_parallel,
 };
 
-fn attr(name: &str, value: impl Into<String>) -> Attribute {
-    Attribute {
-        namespace: Namespace::None,
-        prefix: None,
-        local_name: name.into(),
-        value: value.into().encode_utf16().collect(),
-    }
+fn attr(doc: &mut Document, name: &str, value: impl Into<String>) -> Attribute {
+    Attribute::with_units(
+        doc.name_pool_mut(),
+        name,
+        value.into().encode_utf16().collect(),
+    )
 }
 
 fn elem(doc: &mut Document, parent: NodeId, tag: &str, attrs: Vec<Attribute>) -> NodeId {
@@ -64,35 +63,32 @@ fn build_large_html_doc(
     let doc_root = doc.root();
     let html = elem(&mut doc, doc_root, "html", Vec::new());
     let body = elem(&mut doc, html, "body", Vec::new());
-    let app = elem(&mut doc, body, "div", vec![attr("id", "app")]);
+    let hoisted_attr_1 = attr(&mut doc, "id", "app");
+    let app = elem(&mut doc, body, "div", vec![hoisted_attr_1]);
 
     if with_edge_cases {
-        elem_text(&mut doc, app, "div", vec![attr("class", "floated")], "F");
+        let hoisted_attr_2 = attr(&mut doc, "class", "floated");
+        elem_text(&mut doc, app, "div", vec![hoisted_attr_2], "F");
         elem_text(&mut doc, app, "div", Vec::new(), "After float");
-        elem_text(
-            &mut doc,
-            app,
-            "div",
-            vec![attr("style", "clear:both")],
-            "Cleared",
-        );
+        let hoisted_attr_3 = attr(&mut doc, "style", "clear:both");
+        elem_text(&mut doc, app, "div", vec![hoisted_attr_3], "Cleared");
     }
 
     for i in 0..section_count {
+        let hoisted_attr_4 = attr(&mut doc, "id", format!("s-{i}"));
+        let hoisted_attr_5 = attr(&mut doc, "class", format!("c{}", i % 16));
         let sec = elem(
             &mut doc,
             app,
             "section",
-            vec![
-                attr("id", format!("s-{i}")),
-                attr("class", format!("c{}", i % 16)),
-            ],
+            vec![hoisted_attr_4, hoisted_attr_5],
         );
+        let hoisted_attr_6 = attr(&mut doc, "class", "sticky-hdr");
         elem_text(
             &mut doc,
             sec,
             "h2",
-            vec![attr("class", "sticky-hdr")],
+            vec![hoisted_attr_6],
             &format!("Section {i}"),
         );
         let p = elem(&mut doc, sec, "p", Vec::new());
@@ -101,13 +97,8 @@ fn build_large_html_doc(
         elem_text(&mut doc, p, "b", Vec::new(), "world");
         let t2 = doc.create_text_node(" and ");
         assert!(doc.append_child(p, t2));
-        elem_text(
-            &mut doc,
-            p,
-            "a",
-            vec![attr("href", format!("/p/{i}"))],
-            &format!("link {i}"),
-        );
+        let hoisted_attr_7 = attr(&mut doc, "href", format!("/p/{i}"));
+        elem_text(&mut doc, p, "a", vec![hoisted_attr_7], &format!("link {i}"));
 
         let ul = elem(&mut doc, sec, "ul", Vec::new());
         elem_text(&mut doc, ul, "li", Vec::new(), "One");
@@ -119,33 +110,27 @@ fn build_large_html_doc(
         elem_text(&mut doc, tr, "td", Vec::new(), "r0c1");
 
         if with_edge_cases && i % 5 == 0 {
-            let flex = elem(&mut doc, sec, "div", vec![attr("class", "flex-row")]);
+            let hoisted_attr_8 = attr(&mut doc, "class", "flex-row");
+            let flex = elem(&mut doc, sec, "div", vec![hoisted_attr_8]);
             elem_text(&mut doc, flex, "span", Vec::new(), "A");
             elem_text(&mut doc, flex, "span", Vec::new(), "B");
 
-            let grid = elem(&mut doc, sec, "div", vec![attr("class", "grid-box")]);
+            let hoisted_attr_9 = attr(&mut doc, "class", "grid-box");
+            let grid = elem(&mut doc, sec, "div", vec![hoisted_attr_9]);
             elem_text(&mut doc, grid, "div", Vec::new(), "G1");
             elem_text(&mut doc, grid, "div", Vec::new(), "G2");
 
-            let clipped = elem(&mut doc, sec, "div", vec![attr("class", "clipped")]);
+            let hoisted_attr_10 = attr(&mut doc, "class", "clipped");
+            let clipped = elem(&mut doc, sec, "div", vec![hoisted_attr_10]);
             elem_text(&mut doc, clipped, "p", Vec::new(), "Overflow line");
 
-            let abs_host = elem(&mut doc, sec, "div", vec![attr("class", "abs-host")]);
-            elem_text(
-                &mut doc,
-                abs_host,
-                "span",
-                vec![attr("class", "abs-child")],
-                "X",
-            );
+            let hoisted_attr_11 = attr(&mut doc, "class", "abs-host");
+            let abs_host = elem(&mut doc, sec, "div", vec![hoisted_attr_11]);
+            let hoisted_attr_12 = attr(&mut doc, "class", "abs-child");
+            elem_text(&mut doc, abs_host, "span", vec![hoisted_attr_12], "X");
 
-            elem_text(
-                &mut doc,
-                sec,
-                "div",
-                vec![attr("class", "shifted")],
-                "Moved",
-            );
+            let hoisted_attr_13 = attr(&mut doc, "class", "shifted");
+            elem_text(&mut doc, sec, "div", vec![hoisted_attr_13], "Moved");
         }
     }
 
@@ -226,16 +211,19 @@ fn build_nested_contents_doc(
     let html = elem(&mut doc, doc_root, "html", Vec::new());
     let body = elem(&mut doc, html, "body", Vec::new());
     for i in 0..flat_siblings {
+        let hoisted_attr_14 = attr(&mut doc, "class", "row");
         elem_text(
             &mut doc,
             body,
             "div",
-            vec![attr("class", "row")],
+            vec![hoisted_attr_14],
             &format!("r{i}"),
         );
     }
-    let outer = elem(&mut doc, body, "div", vec![attr("class", "contents")]);
-    let inner = elem(&mut doc, outer, "div", vec![attr("class", "contents")]);
+    let hoisted_attr_15 = attr(&mut doc, "class", "contents");
+    let outer = elem(&mut doc, body, "div", vec![hoisted_attr_15]);
+    let hoisted_attr_16 = attr(&mut doc, "class", "contents");
+    let inner = elem(&mut doc, outer, "div", vec![hoisted_attr_16]);
     let leaf = elem_text(&mut doc, inner, "p", Vec::new(), "leaf");
     let css = "body { margin: 0; }\n\
                .row { height: 10px; }\n\
@@ -330,7 +318,8 @@ fn build_long_contents_chain(depth: usize) -> (Document, HashMap<NodeId, Compute
     let body = elem(&mut doc, html, "body", Vec::new());
     let mut parent = body;
     for _ in 0..depth {
-        parent = elem(&mut doc, parent, "div", vec![attr("class", "contents")]);
+        let hoisted_attr_17 = attr(&mut doc, "class", "contents");
+        parent = elem(&mut doc, parent, "div", vec![hoisted_attr_17]);
     }
     let leaf = elem_text(&mut doc, parent, "p", Vec::new(), "leaf");
     let css = "body { margin: 0; }\n\
@@ -411,11 +400,12 @@ fn parallel_builder_hoists_a_long_contents_chain_beside_wide_siblings() {
     let (mut doc, _leaf_styles, leaf) = build_long_contents_chain(300);
     let body = doc.body().expect("body");
     for i in 0..20 {
+        let hoisted_attr_18 = attr(&mut doc, "class", "row");
         elem_text(
             &mut doc,
             body,
             "div",
-            vec![attr("class", "row")],
+            vec![hoisted_attr_18],
             &format!("r{i}"),
         );
     }

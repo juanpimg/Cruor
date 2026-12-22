@@ -224,7 +224,7 @@ pub(crate) fn same_element_type(doc: &Document, a: NodeId, b: NodeId) -> bool {
 pub(crate) fn is_shadow_host(doc: &Document, node_id: NodeId) -> bool {
     doc.node(node_id)
         .as_element()
-        .is_some_and(|element| element.get_attribute(SHADOW_HOST_ATTRIBUTE).is_some())
+        .is_some_and(|element| element.get_attribute(doc, SHADOW_HOST_ATTRIBUTE).is_some())
 }
 
 thread_local! {

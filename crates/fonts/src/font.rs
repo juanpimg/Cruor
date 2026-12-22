@@ -575,8 +575,15 @@ impl Font {
             let scale_factor = scaled.scale_factor();
             let position = ab_glyph::point(frac_x, 0.0);
             let blue_heights = self.blue_heights();
-            if crate::autohint::snap_y(&mut outline, scale_factor, position, bounds, &blue_heights)
-            {
+            let y_changed = crate::autohint::snap_y(
+                &mut outline,
+                scale_factor,
+                position,
+                bounds,
+                &blue_heights,
+            );
+            let x_changed = crate::autohint::snap_x(&mut outline, scale_factor, position, bounds);
+            if y_changed || x_changed {
                 crate::autohint::rasterize(
                     &outline,
                     scale_factor,

@@ -8,11 +8,8 @@ fn style_for(css_text: &str) -> megi_css::ComputedStyle {
     let mut doc = Document::new();
     let html = doc.create_element(Namespace::Html, "html", vec![]);
     doc.append_child(doc.root(), html);
-    let div = doc.create_element(
-        Namespace::Html,
-        "div",
-        vec![megi_core::Attribute::new("id", "target")],
-    );
+    let id_attr = megi_core::Attribute::new(doc.name_pool_mut(), "id", "target");
+    let div = doc.create_element(Namespace::Html, "div", vec![id_attr]);
     doc.append_child(html, div);
     let styles = resolve_document_styles(&doc, Some(css_text));
     styles.get(&div).cloned().expect("target style is resolved")

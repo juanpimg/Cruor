@@ -145,21 +145,29 @@ pub fn select_files_for_input(
 /// Reflects chosen files into an `<input type=file>` DOM element without exposing host paths
 /// (WHATWG HTML §4.10.5.3.4 `C:\fakepath\<name>`).
 pub fn apply_file_selection_to_dom(doc: &mut Document, input_id: NodeId, files: &[SelectedFile]) {
-    let Some(el) = doc.node_mut(input_id).as_element_mut() else {
+    if doc
+        .try_node(input_id)
+        .and_then(|n| n.as_element())
+        .is_none()
+    {
         return;
-    };
+    }
     if let Some(first) = files.first() {
-        el.set_attribute(
-            Attribute::new("value", format!(r"C:\fakepath\{}", first.file_name)),
-            true,
+        let value = Attribute::new(
+            doc.name_pool_mut(),
+            "value",
+            format!(r"C:\fakepath\{}", first.file_name),
         );
-        el.set_attribute(
-            Attribute::new("data-megi-file-count", files.len().to_string()),
-            true,
+        doc.set_attribute(input_id, value, true);
+        let count = Attribute::new(
+            doc.name_pool_mut(),
+            "data-megi-file-count",
+            files.len().to_string(),
         );
+        doc.set_attribute(input_id, count, true);
     } else {
-        el.remove_attribute("value");
-        el.remove_attribute("data-megi-file-count");
+        doc.remove_attribute(input_id, "value");
+        doc.remove_attribute(input_id, "data-megi-file-count");
     }
 }
 

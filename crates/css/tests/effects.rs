@@ -6,11 +6,8 @@ use megi_css::{FilterFunction, MAX_FILTER_FUNCTIONS, MixBlendMode, resolve_docum
 fn computed_style(css_text: &str, inline: &str) -> megi_css::ComputedStyle {
     let mut document = Document::new();
     let body = document.create_element(Namespace::Html, "body", vec![]);
-    let element = document.create_element(
-        Namespace::Html,
-        "div",
-        vec![Attribute::new("style", inline)],
-    );
+    let style_attr = Attribute::new(document.name_pool_mut(), "style", inline);
+    let element = document.create_element(Namespace::Html, "div", vec![style_attr]);
     document.append_child(document.root(), body);
     document.append_child(body, element);
     let resolved = resolve_document_styles(&document, Some(css_text));
@@ -159,14 +156,12 @@ fn test_mix_blend_mode_values() {
 fn test_effects_are_not_inherited() {
     let mut document = Document::new();
     let body = document.create_element(Namespace::Html, "body", vec![]);
-    let parent = document.create_element(
-        Namespace::Html,
-        "div",
-        vec![Attribute::new(
-            "style",
-            "filter: grayscale(1); mix-blend-mode: multiply;",
-        )],
+    let style_attr = Attribute::new(
+        document.name_pool_mut(),
+        "style",
+        "filter: grayscale(1); mix-blend-mode: multiply;",
     );
+    let parent = document.create_element(Namespace::Html, "div", vec![style_attr]);
     let child = document.create_element(Namespace::Html, "p", vec![]);
     document.append_child(document.root(), body);
     document.append_child(body, parent);

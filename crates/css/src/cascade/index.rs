@@ -273,7 +273,7 @@ impl Buckets {
         let mut id_seen = false;
         let mut class_seen = false;
         for attribute in &element.attributes {
-            let name = attribute.local_name.as_str();
+            let name = doc.name_str(attribute.local_name);
             if !id_seen && attribute.prefix.is_none() && name_matches(name, "id") {
                 id_seen = true;
                 if let Some(rules) = self.by_id.get(attribute.value.as_slice())

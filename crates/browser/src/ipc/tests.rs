@@ -57,11 +57,8 @@ fn dom_patch_carries_a_data_url_and_base() {
 #[test]
 fn restore_document_recovers_the_serialized_dom() {
     let mut document = megi_webview::core::Document::new();
-    let element = document.create_element(
-        megi_webview::core::Namespace::Html,
-        "p",
-        vec![megi_webview::core::Attribute::new("id", "target")],
-    );
+    let id_attr = megi_webview::core::Attribute::new(document.name_pool_mut(), "id", "target");
+    let element = document.create_element(megi_webview::core::Namespace::Html, "p", vec![id_attr]);
     document
         .set_text_content(element, "round trip")
         .expect("text");
@@ -348,14 +345,9 @@ fn indexed_region_translation_maps_large_dom_linearly_with_parity() {
     let mut document = megi_webview::core::Document::new();
     let mut link_nodes = Vec::with_capacity(5_000);
     for idx in 0..5_000 {
-        let el = document.create_element(
-            megi_webview::core::Namespace::Html,
-            "a",
-            vec![megi_webview::core::Attribute::new(
-                "href",
-                format!("/{idx}"),
-            )],
-        );
+        let href =
+            megi_webview::core::Attribute::new(document.name_pool_mut(), "href", format!("/{idx}"));
+        let el = document.create_element(megi_webview::core::Namespace::Html, "a", vec![href]);
         let text = document.create_text_node(&format!("L{idx}"));
         assert!(document.append_child(el, text));
         assert!(document.append_child(document.root(), el));

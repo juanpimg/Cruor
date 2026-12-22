@@ -10,13 +10,12 @@ use megi_paint::{
     build_display_list_with_hit_regions, build_display_list_with_hit_regions_parallel,
 };
 
-fn attr(name: &str, value: impl Into<String>) -> Attribute {
-    Attribute {
-        namespace: Namespace::None,
-        prefix: None,
-        local_name: name.into(),
-        value: value.into().encode_utf16().collect(),
-    }
+fn attr(doc: &mut Document, name: &str, value: impl Into<String>) -> Attribute {
+    Attribute::with_units(
+        doc.name_pool_mut(),
+        name,
+        value.into().encode_utf16().collect(),
+    )
 }
 
 fn elem(doc: &mut Document, parent: NodeId, tag: &str, attrs: Vec<Attribute>) -> NodeId {
@@ -55,14 +54,18 @@ fn build_paint_tree(section_count: usize, with_stacking: bool) -> (LayoutBox, Re
     let root = doc.root();
     let html = elem(&mut doc, root, "html", Vec::new());
     let body = elem(&mut doc, html, "body", Vec::new());
-    let app = elem(&mut doc, body, "div", vec![attr("id", "app")]);
+    let hoisted_attr_1 = attr(&mut doc, "id", "app");
+    let app = elem(&mut doc, body, "div", vec![hoisted_attr_1]);
 
     for i in 0..section_count {
-        let mut attrs = vec![attr("class", format!("b{}", i % 8))];
+        let hoisted_attr_2 = attr(&mut doc, "class", format!("b{}", i % 8));
+        let mut attrs = vec![hoisted_attr_2];
         if with_stacking && i % 5 == 0 {
-            attrs.push(attr("class", "zpos"));
+            let hoisted_attr_3 = attr(&mut doc, "class", "zpos");
+            attrs.push(hoisted_attr_3);
         } else if with_stacking && i % 7 == 0 {
-            attrs.push(attr("class", "zneg fade"));
+            let hoisted_attr_4 = attr(&mut doc, "class", "zneg fade");
+            attrs.push(hoisted_attr_4);
         }
         let sec = elem(&mut doc, app, "section", attrs);
         elem_text(&mut doc, sec, "h2", Vec::new(), &format!("Title {i}"));
@@ -70,13 +73,8 @@ fn build_paint_tree(section_count: usize, with_stacking: bool) -> (LayoutBox, Re
         elem_text(&mut doc, ol, "li", Vec::new(), "First item");
         elem_text(&mut doc, ol, "li", Vec::new(), "Second item");
         let p = elem(&mut doc, sec, "p", Vec::new());
-        elem_text(
-            &mut doc,
-            p,
-            "a",
-            vec![attr("href", format!("/item/{i}"))],
-            "Open",
-        );
+        let hoisted_attr_5 = attr(&mut doc, "href", format!("/item/{i}"));
+        elem_text(&mut doc, p, "a", vec![hoisted_attr_5], "Open");
     }
 
     let styles = resolve_document_styles_with_media(

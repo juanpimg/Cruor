@@ -114,7 +114,7 @@ fn result_text(output: &RenderOutput) -> String {
             document
                 .node(*node_id)
                 .as_element()
-                .and_then(|element| element.get_attribute("id"))
+                .and_then(|element| element.get_attribute(document, "id"))
                 .as_deref()
                 == Some("result")
         })

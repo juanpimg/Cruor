@@ -103,11 +103,11 @@ pub(super) fn handle_interface_api(
         ID_SLOT_NAME_GET => {
             let name = node_from_value(this_val, &vm.heap)
                 .and_then(|nid| {
-                    doc.lock()
-                        .unwrap_or_else(PoisonError::into_inner)
+                    let guard = doc.lock().unwrap_or_else(PoisonError::into_inner);
+                    guard
                         .try_node(nid)
                         .and_then(|node| node.as_element())
-                        .and_then(|element| element.get_attribute("name"))
+                        .and_then(|element| element.get_attribute(&guard, "name"))
                 })
                 .unwrap_or_default();
             Value::Str(vm.heap.intern(&name))
@@ -118,15 +118,11 @@ pub(super) fn handle_interface_api(
                     .first()
                     .map_or_else(String::new, |arg| arg.format(&vm.heap));
                 let mut guard = doc.lock().unwrap_or_else(PoisonError::into_inner);
-                if let Some(element) = guard
-                    .try_node_mut(nid)
-                    .and_then(|node| node.as_element_mut())
-                {
-                    if value.is_empty() {
-                        element.remove_attribute("name");
-                    } else {
-                        element.set_attribute(megi_core::Attribute::new("name", &value), true);
-                    }
+                if value.is_empty() {
+                    guard.remove_attribute(nid, "name");
+                } else {
+                    let attr = megi_core::Attribute::new(guard.name_pool_mut(), "name", &value);
+                    guard.set_attribute(nid, attr, true);
                 }
             }
             Value::Undefined
@@ -237,7 +233,7 @@ pub(super) fn handle_interface_api(
                         .try_node(candidate)
                         .and_then(|node| node.as_element())
                         .is_some_and(|element| {
-                            element.get_attribute("id").as_deref() == Some(wanted.as_str())
+                            element.get_attribute(&guard, "id").as_deref() == Some(wanted.as_str())
                         })
                 })
             });
@@ -375,10 +371,9 @@ fn html_element_constructor(
     let node = {
         let mut guard = doc.lock().unwrap_or_else(PoisonError::into_inner);
         let node = guard.create_element(Namespace::Html, &local_name, Vec::new());
-        if definition.extends.is_some()
-            && let Some(element) = guard.try_node_mut(node).and_then(|n| n.as_element_mut())
-        {
-            element.set_attribute(megi_core::Attribute::new("is", &definition.name), true);
+        if definition.extends.is_some() {
+            let attr = megi_core::Attribute::new(guard.name_pool_mut(), "is", &definition.name);
+            guard.set_attribute(node, attr, true);
         }
         node
     };
@@ -402,7 +397,7 @@ fn upgrade_incumbent(
         match guard.try_node(nid).and_then(|node| node.as_element()) {
             Some(element) => (
                 guard.name_str(element.local_name).to_ascii_lowercase(),
-                element.get_attribute("is"),
+                element.get_attribute(&guard, "is"),
             ),
             None => return throw_named(vm, "TypeError", "Illegal constructor"),
         }

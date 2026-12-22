@@ -163,11 +163,8 @@ pub(crate) fn layout_single_colspan(colspan: &str) -> (f32, f32, f32) {
     styles.insert(table, table_style(Length::Auto));
     let row = mk(&mut doc, table, "tr");
     styles.insert(row, row_style());
-    let cell = doc.create_element(
-        Namespace::Html,
-        "td",
-        vec![Attribute::new("colspan", colspan)],
-    );
+    let colspan = Attribute::new(doc.name_pool_mut(), "colspan", colspan.to_string());
+    let cell = doc.create_element(Namespace::Html, "td", vec![colspan]);
     doc.append_child(row, cell);
     styles.insert(cell, cell_style());
     doc.append_text(cell, "x");

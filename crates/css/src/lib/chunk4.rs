@@ -15,12 +15,10 @@ pub(crate) mod tests_part3 {
     fn test_is_where_not_matching_and_specificity() {
         let mut doc = Document::new();
         let body = doc.create_element(Namespace::Html, "body", vec![]);
-        let div = doc.create_element(
-            Namespace::Html,
-            "div",
-            vec![Attribute::new("class", "card")],
-        );
-        let p = doc.create_element(Namespace::Html, "p", vec![Attribute::new("class", "note")]);
+        let card = Attribute::new(doc.name_pool_mut(), "class", "card");
+        let div = doc.create_element(Namespace::Html, "div", vec![card]);
+        let note = Attribute::new(doc.name_pool_mut(), "class", "note");
+        let p = doc.create_element(Namespace::Html, "p", vec![note]);
         let span = doc.create_element(Namespace::Html, "span", vec![]);
         doc.append_child(doc.root(), body);
         doc.append_child(body, div);
@@ -63,8 +61,10 @@ pub(crate) mod tests_part3 {
     fn test_has_relative_selectors() {
         let mut doc = Document::new();
         let body = doc.create_element(Namespace::Html, "body", vec![]);
-        let div = doc.create_element(Namespace::Html, "div", vec![Attribute::new("id", "anchor")]);
-        let p = doc.create_element(Namespace::Html, "p", vec![Attribute::new("class", "note")]);
+        let anchor = Attribute::new(doc.name_pool_mut(), "id", "anchor");
+        let div = doc.create_element(Namespace::Html, "div", vec![anchor]);
+        let note = Attribute::new(doc.name_pool_mut(), "class", "note");
+        let p = doc.create_element(Namespace::Html, "p", vec![note]);
         let span = doc.create_element(Namespace::Html, "span", vec![]);
         let em = doc.create_element(Namespace::Html, "em", vec![]);
         let aside = doc.create_element(Namespace::Html, "aside", vec![]);
@@ -101,7 +101,7 @@ pub(crate) mod tests_part3 {
         let mut parent = div;
         for i in 0..10_005 {
             let attrs = if i == 10_004 {
-                vec![Attribute::new("class", "target")]
+                vec![Attribute::new(doc.name_pool_mut(), "class", "target")]
             } else {
                 vec![]
             };
@@ -256,19 +256,14 @@ pub(crate) mod tests_part3 {
     fn test_font_shorthand_in_cascade_beats_inherited() {
         let mut doc = Document::new();
         let body = doc.create_element(Namespace::Html, "body", vec![]);
-        let parent = doc.create_element(
-            Namespace::Html,
-            "div",
-            vec![Attribute::new(
-                "style",
-                "font-weight: bold; font-size: 20px;",
-            )],
+        let parent_style = Attribute::new(
+            doc.name_pool_mut(),
+            "style",
+            "font-weight: bold; font-size: 20px;",
         );
-        let child = doc.create_element(
-            Namespace::Html,
-            "p",
-            vec![Attribute::new("style", "font: 12px serif;")],
-        );
+        let parent = doc.create_element(Namespace::Html, "div", vec![parent_style]);
+        let child_style = Attribute::new(doc.name_pool_mut(), "style", "font: 12px serif;");
+        let child = doc.create_element(Namespace::Html, "p", vec![child_style]);
         doc.append_child(doc.root(), body);
         doc.append_child(body, parent);
         doc.append_child(parent, child);

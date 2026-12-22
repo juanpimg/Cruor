@@ -185,11 +185,8 @@ pub(crate) mod background_geometry_tests {
     fn style_with_inline(inline: &str) -> ComputedStyle {
         let mut doc = Document::new();
         let body = doc.create_element(Namespace::Html, "body", vec![]);
-        let element = doc.create_element(
-            Namespace::Html,
-            "div",
-            vec![Attribute::new("style", inline)],
-        );
+        let style_attr = Attribute::new(doc.name_pool_mut(), "style", inline);
+        let element = doc.create_element(Namespace::Html, "div", vec![style_attr]);
         doc.append_child(doc.root(), body);
         doc.append_child(body, element);
         let styles = resolve_document_styles(&doc, None);

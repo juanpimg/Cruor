@@ -211,15 +211,16 @@ pub fn replace_inline_svgs(
         );
         let mut attribute_names: Vec<String> = attributes
             .iter()
-            .map(|attribute| attribute.local_name.clone())
+            .map(|attribute| document.name_str(attribute.local_name).to_owned())
             .collect();
         if let Some(element) = document.node(node_id).as_element() {
             for attribute in &element.attributes {
+                let name = document.name_str(attribute.local_name);
                 if !attribute_names
                     .iter()
-                    .any(|name| name.eq_ignore_ascii_case(&attribute.local_name))
+                    .any(|known| known.eq_ignore_ascii_case(name))
                 {
-                    attribute_names.push(attribute.local_name.clone());
+                    attribute_names.push(name.to_owned());
                 }
             }
         }
@@ -266,7 +267,11 @@ fn collect_svgs_and_symbols(
             }
             return true;
         }
-        let Some(id_attr) = element.attributes.iter().find(|a| a.local_name == "id") else {
+        let Some(id_attr) = element
+            .attributes
+            .iter()
+            .find(|a| document.name_str(a.local_name) == "id")
+        else {
             return true;
         };
         let id = id_attr.value_str();
@@ -315,12 +320,12 @@ fn svg_markup(
     let has_xmlns = element.is_some_and(|el| {
         el.attributes
             .iter()
-            .any(|attribute| attribute.local_name == "xmlns")
+            .any(|attribute| document.name_str(attribute.local_name) == "xmlns")
     });
     let has_xlink = element.is_some_and(|el| {
         el.attributes
             .iter()
-            .any(|attribute| attribute.local_name == "xlink")
+            .any(|attribute| document.name_str(attribute.local_name) == "xlink")
     });
     if !serialized.starts_with("<svg") {
         return serialized;
@@ -331,9 +336,10 @@ fn svg_markup(
     // fragment rasterizes at the size the page will stretch it to. Only without a
     // `viewBox`: with one, the intrinsic rasterization followed by the box stretch is
     // already the right mapping, and forcing the box would rescale the content instead.
-    let scalable = element.is_some_and(|el| el.get_attribute("viewBox").is_none());
-    let missing =
-        |name: &str| scalable && element.is_some_and(|el| el.get_attribute(name).is_none());
+    let scalable = element.is_some_and(|el| el.get_attribute(document, "viewBox").is_none());
+    let missing = |name: &str| {
+        scalable && element.is_some_and(|el| el.get_attribute(document, name).is_none())
+    };
     if missing("width")
         && let Some(width) = host.and_then(|host| host.width)
     {
@@ -363,7 +369,7 @@ fn svg_markup(
 /// Attributes of the synthetic `<img>`: `src`, the relevant presentation/identity ones and
 /// the author's box (`box_declarations`, already formatted as inline declarations).
 fn synthetic_img_attributes(
-    document: &Document,
+    document: &mut Document,
     svg_id: NodeId,
     data_url: &str,
     box_declarations: Option<&str>,
@@ -382,41 +388,61 @@ fn synthetic_img_attributes(
         if let Some(value) = document
             .node(svg_id)
             .as_element()
-            .and_then(|element| element.get_attribute(name))
+            .and_then(|element| element.get_attribute(document, name))
         {
-            attributes.push(Attribute::new(name.to_owned(), value.to_owned()));
+            attributes.push(Attribute::new(
+                document.name_pool_mut(),
+                name,
+                value.to_owned(),
+            ));
         }
     }
-    if let Some(element) = document.node(svg_id).as_element() {
-        for attribute in &element.attributes {
-            let name = attribute.local_name.as_str();
-            if name.starts_with("aria-") || name.starts_with("data-") {
-                attributes.push(Attribute::new(name.to_owned(), attribute.value_str()));
-            }
-        }
+    let copied: Vec<(String, String)> = match document.node(svg_id).as_element() {
+        Some(element) => element
+            .attributes
+            .iter()
+            .filter_map(|attribute| {
+                let name = document.name_str(attribute.local_name);
+                (name.starts_with("aria-") || name.starts_with("data-"))
+                    .then(|| (name.to_owned(), attribute.value_str()))
+            })
+            .collect(),
+        None => Vec::new(),
+    };
+    for (name, value) in copied {
+        attributes.push(Attribute::new(document.name_pool_mut(), name, value));
     }
-    attributes.push(Attribute::new("src", data_url.to_owned()));
-    attributes.push(Attribute::new(INLINE_SVG_MARKER.to_owned(), "1".to_owned()));
+    attributes.push(Attribute::new(
+        document.name_pool_mut(),
+        "src",
+        data_url.to_owned(),
+    ));
+    attributes.push(Attribute::new(
+        document.name_pool_mut(),
+        INLINE_SVG_MARKER,
+        "1",
+    ));
     attributes
 }
 
 /// The `style` attribute of the synthetic `<img>`: the SVG's own declarations followed by
 /// the box the cascade computed for it, or `None` when neither exists.
 fn style_attribute(
-    document: &Document,
+    document: &mut Document,
     svg_id: NodeId,
     box_declarations: Option<&str>,
 ) -> Option<Attribute> {
     let author = document
         .node(svg_id)
         .as_element()
-        .and_then(|element| element.get_attribute("style"))
+        .and_then(|element| element.get_attribute(document, "style"))
         .unwrap_or_default();
     let declarations = box_declarations.unwrap_or("");
-    match (author.is_empty(), declarations.is_empty()) {
-        (true, true) => None,
-        (false, true) => Some(Attribute::new("style", author.to_owned())),
-        (true, false) => Some(Attribute::new("style", declarations.to_owned())),
-        (false, false) => Some(Attribute::new("style", format!("{author};{declarations}"))),
-    }
+    let value = match (author.is_empty(), declarations.is_empty()) {
+        (true, true) => return None,
+        (false, true) => author,
+        (true, false) => declarations.to_owned(),
+        (false, false) => format!("{author};{declarations}"),
+    };
+    Some(Attribute::new(document.name_pool_mut(), "style", value))
 }
