@@ -57,7 +57,6 @@ pub(super) fn install_browser_apis(heap: &mut Heap, global_obj: ObjId, doc_obj: 
     heap.set_prop(nav, app_version_key, Value::Str(app_version_id));
     let platform_key = heap.intern("platform");
     heap.set_prop(nav, platform_key, Value::Str(platform_id));
-    // Navigator.language/languages (HTML 8.9): en-US as a real array.
     let lang_key = heap.intern("language");
     let en_us = heap.intern("en-US");
     heap.set_prop(nav, lang_key, Value::Str(en_us));
@@ -84,9 +83,6 @@ pub(super) fn install_browser_apis(heap: &mut Heap, global_obj: ObjId, doc_obj: 
     let fonts = heap.alloc_object(None);
     let ck = heap.intern("check");
     heap.set_prop(fonts, ck, Value::NativeFunc(440));
-    // CSS Font Loading §3.3 `load()`: fonts resolve synchronously in
-    // this engine (see id 444 below) and the set holds no FontFace
-    // objects, so it fulfills with an empty array. Without it, sites
     // calling `document.fonts.load(...)` throw synchronously.
     let lk = heap.intern("load");
     heap.set_prop(fonts, lk, Value::NativeFunc(445));
@@ -175,6 +171,15 @@ pub(super) fn handle_browser_api(
         440 => check_font(args, state, heap),
         1254 => super::dom_fonts_api::declared_fonts(state, heap),
         1255 => super::dom_fonts_api::font_available(args, state, heap),
+        441 => font_count(state),
+        // CSS Font Loading §3.4: this engine loads fonts synchronously on the
+        // pipeline stage, so an empty (or fully resolved) set is never pending
+        // — `status` is "loaded" from construction, as is `fonts.ready`.
+        444 => Value::Str(heap.intern("loaded")),
+        445 => {
+            let empty = heap.alloc_array(Vec::new());
+            fulfilled(Value::Obj(empty), heap)
+        }
         442 | 443 => {
             let (nid, node_proto) = {
                 let st = state.lock().unwrap_or_else(PoisonError::into_inner);
