@@ -466,6 +466,44 @@ fn string_replace_supports_regexp_patterns_and_function_replacements() {
 }
 
 #[test]
+fn function_object_properties_are_writable_by_computed_key() {
+    // jQuery assigns its statics through `w.extend({...})`, i.e. fn[key] = v:
+    // Op::SetIndex must reach a function's props object like reads do.
+    let mut runtime = runtime();
+    assert_eq!(
+        runtime
+            .eval(
+                "var w = function () {}; \
+                 w.extend = function () { var t, n = arguments[0] || {}; for (t in n) this[t] = n[t]; return this; }; \
+                 w.extend({ each: function () { return 'ok'; } }); \
+                 typeof w.each + ':' + w.each();",
+                "fn-set.js"
+            )
+            .expect("function property set"),
+        "function:ok"
+    );
+}
+
+#[test]
+fn for_in_array_indices_read_and_write_elements() {
+    // for-in yields string keys ("0"): heap get_index/set_index must treat
+    // canonical numeric strings as array indices.
+    let mut runtime = runtime();
+    assert_eq!(
+        runtime
+            .eval(
+                "var x = ['A', 'B']; var out = []; \
+                 for (var k in x) out.push(k + '=' + x[k]); \
+                 for (k in x) x[k] = x[k] + '!'; \
+                 out.join(',') + '|' + x.join(',');",
+                "forin-index.js"
+            )
+            .expect("for-in index"),
+        "0=A,1=B|A!,B!"
+    );
+}
+
+#[test]
 fn toggle_attribute_flips_presence_and_honours_force() {
     // DOM 4.9: toggleAttribute flips presence (or obeys force) and returns
     // the final presence; omitted force means "flip".

@@ -179,16 +179,32 @@ impl Heap {
         self.intern(&text)
     }
 
+    /// Canonical array-index of `idx` (Int, Num, or a canonical numeric
+    /// string such as the keys `for-in` yields), when it is one.
+    fn index_of(&mut self, idx: Value) -> Option<usize> {
+        let value = match idx {
+            Value::Int(i) if i >= 0 => i as f64,
+            Value::Num(n) => n,
+            Value::Str(sid) => {
+                let text = self.get_str(sid);
+                let parsed: usize = text.parse().ok()?;
+                // Reject non-canonical spellings ("01", " 1", "1.5").
+                return (parsed.to_string() == text).then_some(parsed);
+            }
+            _ => return None,
+        };
+        (value >= 0.0 && value.fract() == 0.0 && value <= usize::MAX as f64)
+            .then_some(value as usize)
+    }
+
     pub fn get_index(&mut self, id: ObjId, idx: Value) -> Value {
-        if let Value::Int(i) = idx
-            && i >= 0
-        {
-            if let Some(value) = self.array_like_index(id, i as usize) {
+        if let Some(i) = self.index_of(idx) {
+            if let Some(value) = self.array_like_index(id, i) {
                 return value;
             }
             if let Some((_, _, window)) = self.typed_window(id) {
                 let obj = self.object(id).expect("typed array");
-                return match typed_get(window, obj.bytes_kind, i as usize) {
+                return match typed_get(window, obj.bytes_kind, i) {
                     Some(TypedElem::Int(n)) => Value::Int(n),
                     Some(TypedElem::Float(f)) => Value::from_f64(f),
                     None => Value::Undefined,
@@ -201,9 +217,8 @@ impl Heap {
 
     /// Writes an array element or property by index `Value`.
     pub fn set_index(&mut self, id: ObjId, idx: Value, val: Value) {
-        if let Value::Int(i) = idx
-            && i >= 0
-        {
+        if let Some(i) = self.index_of(idx) {
+            let i = i as i32;
             let num = val.to_f64(self);
             // Byte-backed writes go through the resolved window so views
             // write into their shared root storage.

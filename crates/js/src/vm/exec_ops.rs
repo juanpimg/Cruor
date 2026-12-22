@@ -310,7 +310,15 @@ impl Vm {
             Op::SetProp { obj, key, val, ic } => self.exec_set_prop(frame, obj, key, val, ic),
             Op::GetIndex { dst, obj, idx } => self.exec_get_index(base, dst, obj, idx),
             Op::SetIndex { obj, idx, val } => {
-                if let Value::Obj(id) = self.regs[base + obj as usize] {
+                // Functions are objects: `fn[key] = v` must reach their props
+                // object (reads already do via exec_get_func_prop). Dropping it
+                // silently broke jQuery's `w.extend({...})` statics.
+                if let Value::Func(fid) = self.regs[base + obj as usize] {
+                    let i = self.regs[base + idx as usize];
+                    let key = self.heap.index_key(i);
+                    let value = self.regs[base + val as usize];
+                    self.exec_set_func_prop(fid, key, value);
+                } else if let Value::Obj(id) = self.regs[base + obj as usize] {
                     let i = self.regs[base + idx as usize];
                     let v = self.regs[base + val as usize];
                     // Accessor properties (module export getters) run their
