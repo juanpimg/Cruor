@@ -446,8 +446,7 @@ fn object_listeners_are_invoked_through_handle_event() {
 
 #[test]
 fn non_callable_listeners_throw_a_type_error() {
-    // WebIDL EventListener: objects convert (missing handleEvent is inert);
-    // non-callable primitives throw TypeError.
+    // WebIDL EventListener: objects convert (missing handleEvent is inert); primitives throw.
     let mut runtime = JsRuntime::new().expect("runtime");
     let out = runtime
         .eval(
