@@ -137,6 +137,8 @@ pub(super) fn call_extended_insert(
                     }
                     super::dom_upgrade::queue_connected(&doc, &children, host_state);
                 }
+                // The context element was only a parse container.
+                doc.discard_subtree(context);
             }
             Value::Undefined
         }

@@ -135,6 +135,26 @@ impl Document {
         self.free_list.len()
     }
 
+    /// Frees a detached subtree, reclaiming its arena slots.
+    ///
+    /// The root must have no parent: an attached subtree is left untouched
+    /// (detach it first). Intended for temporary parse containers.
+    pub fn discard_subtree(&mut self, root: NodeId) {
+        if self.try_node(root).and_then(|node| node.parent).is_some() {
+            return;
+        }
+        let mut stack = vec![root];
+        let mut seen = std::collections::HashSet::new();
+        while let Some(id) = stack.pop() {
+            if !seen.insert(id) {
+                continue;
+            }
+            let children: Vec<NodeId> = self.children_ids(id).collect();
+            stack.extend(children);
+            self.free_slot(id.index());
+        }
+    }
+
     /// Returns a rough estimate of the memory owned by this document, in bytes.
     ///
     /// It sums the arena arrays (at their capacity) plus heap payloads (`String`s and

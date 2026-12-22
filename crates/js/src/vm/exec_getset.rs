@@ -6,9 +6,8 @@ use super::exec::{CallFrame, Vm};
 use super::value::{FuncId, ObjId, StrId, Value};
 
 impl Vm {
-    /// CSSStyleDeclaration dynamic routing: objects marked
-    /// `__megiStyleDecl` resolve misses (and arbitrary dashed/camelCase
-    /// names) through the style attribute instead of a plain property.
+    /// CSSStyleDeclaration routing marker (`__megiStyleDecl`): resolves
+    /// through the style attribute instead of plain properties.
     pub(super) fn style_decl_node(&self, obj: ObjId) -> Option<megi_core::NodeId> {
         if !matches!(
             self.heap.find_prop_name(obj, "__megiStyleDecl"),
@@ -54,7 +53,12 @@ impl Vm {
             Value::Undefined => {
                 let key = self.heap.index_key(i);
                 let name = self.heap.get_str(key);
-                if let Some(found) = self
+                // Computed access to an array method (c[Symbol.iterator]).
+                if self.heap.array_elements(id).is_some()
+                    && let Some(method) = super::exec_array::array_method(&name)
+                {
+                    Value::NativeFunc(method)
+                } else if let Some(found) = self
                     .style_dynamic_get(id, &name)
                     .or_else(|| self.dataset_dynamic_get(id, &name))
                 {

@@ -53,6 +53,12 @@ pub(super) fn array_method(name: &str) -> Option<u16> {
     if name == "hasOwnProperty" {
         return Some(37);
     }
+    if name == "__megiIterator" {
+        // %Symbol.iterator% for every array receiver, including the ones
+        // allocated by the host (querySelectorAll, children, ...) whose
+        // prototype is not the realm's Array.prototype.
+        return Some(1233);
+    }
     ARRAY_PROTOTYPE_METHODS
         .iter()
         .find(|(method, _)| *method == name)

@@ -108,11 +108,14 @@ pub(super) fn handle_provider_api(
             let Value::Obj(oid) = this_val else {
                 return Value::Str(heap.intern(""));
             };
-            // Own declarations only: the prototype's members are not CSS
-            // properties and must not leak through the getter.
+            // Only string-valued own declarations are CSS properties:
+            // interface members (length: Int, getPropertyValue/toString:
+            // functions) must not leak through the getter.
             let pk = heap.intern(&prop);
-            heap.get_own_prop(oid, pk)
-                .unwrap_or_else(|| Value::Str(heap.intern("")))
+            match heap.get_own_prop(oid, pk) {
+                Some(value @ Value::Str(_)) => value,
+                _ => Value::Str(heap.intern("")),
+            }
         }
         382 => {
             let idx = args.first().map_or(0, |v| v.to_i32(heap));

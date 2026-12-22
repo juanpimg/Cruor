@@ -1,5 +1,4 @@
-//! Browser-surface Web APIs (`print`, `Notification`, `Worker`, `navigator.permissions`,
-//! `navigator.serviceWorker`, `document.fonts`, `activeElement`, `currentScript`) for `DomRuntime`.
+//! Browser-surface Web APIs (Worker, Notification, navigator, fonts, ...).
 
 use std::sync::{Arc, Mutex, PoisonError};
 
@@ -14,7 +13,12 @@ use super::value::{ObjId, Value};
 
 /// Installs `print`, `Notification`, `Worker`, `navigator`, `document.fonts`, `activeElement`, `currentScript`.
 pub(super) fn install_browser_apis(heap: &mut Heap, global_obj: ObjId, doc_obj: ObjId) {
-    for (name, id) in [("print", 433_u16), ("Notification", 434), ("Worker", 435)] {
+    for (name, id) in [
+        ("print", 433_u16),
+        ("Notification", 434),
+        ("Worker", 435),
+        ("Image", 1239),
+    ] {
         let k = heap.intern(name);
         heap.set_prop(global_obj, k, Value::NativeFunc(id));
     }
@@ -54,8 +58,7 @@ pub(super) fn install_browser_apis(heap: &mut Heap, global_obj: ObjId, doc_obj: 
     heap.set_prop(nav, app_version_key, Value::Str(app_version_id));
     let platform_key = heap.intern("platform");
     heap.set_prop(nav, platform_key, Value::Str(platform_id));
-    // Navigator.language/languages (HTML §8.9): the VM realm is en-US; a real
-    // array so `navigator.languages.some(...)` works like in browsers.
+    // Navigator.language/languages (HTML 8.9): en-US as a real array.
     let lang_key = heap.intern("language");
     let en_us = heap.intern("en-US");
     heap.set_prop(nav, lang_key, Value::Str(en_us));

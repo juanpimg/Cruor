@@ -98,6 +98,27 @@ pub(super) fn call_dom(
                 .collect();
             Value::Obj(heap.alloc_array(wrapped))
         }
+        1239 => {
+            // HTML 4.8.2: new Image(width?, height?) creates an <img>.
+            let width = args
+                .first()
+                .map(|v| v.format(heap))
+                .filter(|v| !v.is_empty());
+            let height = args
+                .get(1)
+                .map(|v| v.format(heap))
+                .filter(|v| !v.is_empty());
+            let mut doc = lock();
+            let mut attrs = Vec::new();
+            if let Some(width) = width {
+                attrs.push(Attribute::new(doc.name_pool_mut(), "width", width));
+            }
+            if let Some(height) = height {
+                attrs.push(Attribute::new(doc.name_pool_mut(), "height", height));
+            }
+            let nid = doc.create_element(Namespace::Html, "img", attrs);
+            wrap_node_in(&doc, nid, node_proto, heap)
+        }
         310 | 311 => {
             let cap = host_state
                 .lock()
