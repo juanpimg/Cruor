@@ -66,6 +66,17 @@ pub(super) fn handle_interface_api(
             let Value::Obj(observer) = this_val else {
                 return Value::Undefined;
             };
+            // DOM 4.4.1: a bounded number of live observers (matching the
+            // per-observer target cap); exceeding it is a RangeError.
+            let live_observers = host_state
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .mutation_callbacks
+                .len();
+            if live_observers >= 1024 {
+                throw_named(vm, "RangeError", "MutationObserver limit exceeded");
+                return Value::Undefined;
+            }
             match args.first().copied() {
                 Some(Value::Func(callback)) => {
                     host_state

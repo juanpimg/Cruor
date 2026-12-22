@@ -336,6 +336,18 @@ pub(super) fn handle_observer_method(
                 return Value::Undefined;
             };
             let subtree = opt_bool("subtree").unwrap_or(false);
+            // DOM 4.4.1: one observer may watch a bounded number of targets.
+            let registered = state
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .mutation_registrations
+                .iter()
+                .filter(|existing| existing.observer == observer)
+                .count();
+            if registered >= 1024 {
+                throw_named(vm, "RangeError", "MutationObserver target limit exceeded");
+                return Value::Undefined;
+            }
             let mut reg = MutationRegistration {
                 observer,
                 callback,
