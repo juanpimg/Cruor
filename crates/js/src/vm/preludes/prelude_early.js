@@ -45,6 +45,10 @@
     return out;
   }
   function urlBuild(protocol, userinfo, hostname, port, path, search, hash) {
+    // WHATWG URL: a port equal to the scheme default is omitted.
+    if ((protocol === "http:" && port === "80") || (protocol === "https:" && port === "443")) {
+      port = "";
+    }
     var hasAuthority = hostname !== "";
     var pathname = path === "" ? (hasAuthority ? "/" : "") : path;
     if (hasAuthority || pathname.charAt(0) === "/") { pathname = urlNormalizePath(pathname); }
