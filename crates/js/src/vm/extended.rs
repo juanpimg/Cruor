@@ -8,7 +8,7 @@ use megi_core::{Attribute, Document, NodeId, NodeKind};
 
 use super::dom_host_state::{NativeHostState, install_accessor, node_from, wrap_node};
 use super::dom_interfaces::wrap_node_in;
-use super::dom_node_ops::wrap_opt;
+use super::dom_node_misc::wrap_opt;
 use super::heap::Heap;
 use super::value::{ObjId, Value};
 

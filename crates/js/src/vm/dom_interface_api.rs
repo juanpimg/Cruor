@@ -275,12 +275,12 @@ pub(super) fn handle_interface_api(
                 .unwrap_or_default();
             Value::Str(vm.heap.intern(&name))
         }
-        ID_PI_TARGET_GET => super::dom_node_ops::pi_target(this_val, doc, vm),
+        ID_PI_TARGET_GET => super::dom_node_misc::pi_target(this_val, doc, vm),
         ID_IMG_NATURAL_WIDTH_GET | ID_IMG_NATURAL_HEIGHT_GET => {
             super::dom_media_api::img_natural_size(id, this_val, host_state, doc, vm)
         }
         ID_DATA_GET | ID_NODE_VALUE_GET => {
-            super::dom_node_ops::character_data_value(id, this_val, doc, vm)
+            super::dom_node_misc::character_data_value(id, this_val, doc, vm)
         }
         ID_DATA_SET | ID_NODE_VALUE_SET => {
             if let Some(nid) = node_from_value(this_val, &vm.heap) {

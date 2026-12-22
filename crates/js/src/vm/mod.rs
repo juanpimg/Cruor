@@ -55,6 +55,7 @@ pub(crate) mod dom_mse_store;
 mod dom_net_canvas;
 mod dom_node_extras;
 mod dom_node_handles;
+mod dom_node_misc;
 mod dom_node_ops;
 mod dom_observers;
 mod dom_providers;
