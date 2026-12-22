@@ -6,7 +6,9 @@ use std::sync::{Arc, Mutex, PoisonError};
 
 use megi_core::{Attribute, Document, NodeId, NodeKind};
 
-use super::dom_host_state::{NativeHostState, install_accessor, node_from, wrap_node};
+use super::dom_host_state::{
+    NativeHostState, install_accessor, node_from, prop_by_name, wrap_node,
+};
 use super::dom_interfaces::wrap_node_in;
 use super::dom_node_misc::wrap_opt;
 use super::heap::Heap;
@@ -166,6 +168,40 @@ pub(super) fn call_extended(
                     .unwrap_or_default()
             };
             Value::Obj(heap.alloc_array(entries))
+        }
+        1252 | 1253 => {
+            // DOM 4.9 getAttributeNode/removeAttributeNode: Attr is a plain
+            // { name, value, nodeType } object (no live Attr node exists).
+            let name = match args.first().copied() {
+                Some(Value::Obj(attr)) => {
+                    prop_by_name(attr, "name", heap).map_or_else(String::new, |v| v.format(heap))
+                }
+                other => other.map_or_else(String::new, |v| v.format(heap)),
+            };
+            let mut doc = lock();
+            let value = doc
+                .try_node(nid)
+                .and_then(|n| n.as_element())
+                .and_then(|e| e.get_attribute(&doc, &name));
+            if id == 1253 {
+                doc.remove_attribute(nid, &name);
+            }
+            drop(doc);
+            match value {
+                Some(value) => {
+                    let attr = heap.alloc_object(None);
+                    let name_key = heap.intern("name");
+                    let name_val = heap.intern(&name);
+                    heap.set_prop(attr, name_key, Value::Str(name_val));
+                    let value_key = heap.intern("value");
+                    let value_val = heap.intern(&value);
+                    heap.set_prop(attr, value_key, Value::Str(value_val));
+                    let type_key = heap.intern("nodeType");
+                    heap.set_prop(attr, type_key, Value::Int(2));
+                    Value::Obj(attr)
+                }
+                None => Value::Null,
+            }
         }
         1237 => Value::Bool({
             let doc = lock();

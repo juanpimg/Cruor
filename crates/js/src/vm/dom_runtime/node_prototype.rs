@@ -48,6 +48,8 @@ pub(super) fn install_node_prototype(heap: &mut Heap, global_obj: ObjId) -> ObjI
         ("toggleAttribute", 1225),
         ("compareDocumentPosition", 1228),
         ("removeAttribute", 328),
+        ("getAttributeNode", 1252),
+        ("removeAttributeNode", 1253),
         ("hasAttribute", 329),
         ("appendChild", 330),
         ("removeChild", 331),
