@@ -1,6 +1,14 @@
 use super::*;
 
 #[test]
+fn a_script_is_charged_by_actual_use_not_its_grant() {
+    // 16 VM steps = 1 loop iteration; the charge never exceeds the grant.
+    assert_eq!(super::charged_loops(5_000_000, 160), 10);
+    assert_eq!(super::charged_loops(100, 16 * 1_000), 100);
+    assert_eq!(super::charged_loops(0, 0), 0);
+}
+
+#[test]
 fn default_module_fetch_cap_allows_modern_bundles() {
     // #1896: qwant.com's SPA needs more than 256 small ES modules to initialise.
     const { assert!(DEFAULT_MAX_MODULE_FETCHES >= 1024) };

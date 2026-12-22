@@ -207,7 +207,7 @@ pub(crate) fn run_pending_scripts(
             runtime.set_current_script(None);
             // Charge actual use, not the whole grant (see execute_scripts).
             *remaining_loops = remaining_loops
-                .saturating_sub(super::execution::charged_loops(grant, runtime.steps_used()));
+                .saturating_sub(super::types::charged_loops(grant, runtime.steps_used()));
             if trace {
                 eprintln!(
                     "trace: {:>8} B {:>8} ms dynamic {} {}",

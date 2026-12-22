@@ -37,6 +37,14 @@ pub const DEFAULT_MAX_TOTAL_LOOP_ITERATIONS: u64 = 1_000_000;
 pub const DEFAULT_MAX_TASKS: usize = 10_000;
 /// Default virtual-time budget of the event loop (milliseconds).
 pub const DEFAULT_MAX_VIRTUAL_TIME_MS: u64 = 1_000;
+/// Loops to charge for one script: its actual step usage (the VM counts 16
+/// steps per loop iteration), never more than the grant. Charging the grant
+/// instead made two light scripts exhaust the page total.
+#[cfg(feature = "js")]
+pub(super) fn charged_loops(grant: u64, steps: u64) -> u64 {
+    steps.div_ceil(16).min(grant)
+}
+
 /// Hard anti-DoS ceilings for real-site budgets (#1881). `for_real_sites()` and caller-supplied
 /// limits are clamped to these regardless of how large a site's scripts request.
 pub const HARD_MAX_TOTAL_LOOP_ITERATIONS: u64 = 50_000_000;

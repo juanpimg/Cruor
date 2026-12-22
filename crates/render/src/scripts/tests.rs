@@ -27,18 +27,6 @@ mod unit_tests {
 
     #[cfg(feature = "js")]
     #[test]
-    fn a_script_is_charged_by_actual_use_not_its_grant() {
-        // 16 VM steps = 1 loop iteration; the charge never exceeds the grant.
-        assert_eq!(crate::scripts::execution::charged_loops(5_000_000, 160), 10);
-        assert_eq!(
-            crate::scripts::execution::charged_loops(100, 16 * 1_000),
-            100
-        );
-        assert_eq!(crate::scripts::execution::charged_loops(0, 0), 0);
-    }
-
-    #[cfg(feature = "js")]
-    #[test]
     fn oversized_import_maps_are_ignored() {
         let document = document_with(
             "<body><script type='importmap'>{\"imports\":{\"a\":\"b\"}}</script></body>",
