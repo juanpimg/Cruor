@@ -123,3 +123,11 @@
 4. Cada lote: gate completo antes de pushear a `main`.
 
 Evitar: reescribir el parser por pureza de spec, optimizar sin perfil, restampar goldens sin diff de pixeles.
+
+## Estado 2026-12-22
+
+- **A1 hecho**: `--triage` en `tools/real_site_check.py` con tests; informe en `docs/status/real-sites-triage.md`.
+- **A2 en curso, dos causas raiz cerradas**:
+  - El presupuesto JS por pagina se cargaba por *grant* de cada script en vez de por uso real: 41 sitios avisaban "loop-iteration budget exhausted". Corregido (`charged_loops`, `JsRuntime::steps_used`): **58 -> 99 PASS**.
+  - Falta `Element.toggleAttribute` (DOM §4.9), que rompia el script de cabecera de nixos.org: implementado con test. **Snapshot: 100/100 PASS**.
+- **Pendiente**: corrida live (la barra `real_sites_100` exige modo live con 0 warnings) en marcha; `sandbox_3os_enforced` sigue bloqueado por falta de runners macOS/Windows reales.
