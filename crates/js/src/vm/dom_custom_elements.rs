@@ -328,7 +328,7 @@ fn is_constructor(value: Value, heap: &Heap) -> bool {
         // Proxy objects are plain objects in this VM but stand in for a
         // constructor in the fixtures; `__megiCtor` marks built-in ctor objects.
         Value::Obj(obj) => {
-            heap.find_prop_name(obj, "proxy").is_some()
+            heap.find_prop_name(obj, "__megiProxy").is_some()
                 || heap.find_prop_name(obj, "__megiCtor").is_some()
         }
         _ => false,
@@ -431,6 +431,7 @@ pub(super) fn get_property(vm: &mut Vm, value: Value, key: &str) -> Result<Value
 
 fn get_property_by_id(vm: &mut Vm, value: Value, key: StrId) -> Result<Value, ()> {
     if let Value::Obj(object) = value
+        && vm.heap.find_prop_name(object, "__megiProxy").is_some()
         && let Some(target) = vm.heap.find_prop_name(object, "proxy")
     {
         let handler = vm

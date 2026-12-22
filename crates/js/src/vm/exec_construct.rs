@@ -466,6 +466,10 @@ impl Vm {
                 let target = args.first().copied().unwrap_or(Value::Undefined);
                 let handler = args.get(1).copied().unwrap_or(Value::Undefined);
                 let proxy = self.heap.alloc_object(None);
+                // Explicit marker: an ordinary object may own a "proxy" prop
+                // (jQuery does), and typeof must not treat it as a Proxy.
+                let marker_key = self.heap.intern("__megiProxy");
+                self.heap.set_prop(proxy, marker_key, Value::Bool(true));
                 let proxy_key = self.heap.intern("proxy");
                 self.heap.set_prop(proxy, proxy_key, target);
                 let handler_key = self.heap.intern("handler");

@@ -461,6 +461,7 @@ impl Vm {
     pub(in crate::vm) fn typeof_value(&mut self, value: Value) -> &'static str {
         // ECMA-262 §28.2: typeof a Proxy matches the type of its target.
         if let Value::Obj(id) = value
+            && self.heap.find_prop_name(id, "__megiProxy").is_some()
             && let Some(target) = self.heap.find_prop_name(id, "proxy")
         {
             return self.typeof_value(target);

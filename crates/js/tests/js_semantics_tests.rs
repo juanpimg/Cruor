@@ -51,6 +51,23 @@ fn function_length_is_the_declared_parameter_count() {
 }
 
 #[test]
+fn typeof_does_not_treat_ordinary_proxy_named_properties_as_proxies() {
+    // jQuery defines $.proxy on its function objects; a "proxy" property
+    // alone must not change typeof (only real Proxy objects delegate).
+    let mut runtime = runtime();
+    assert_eq!(
+        runtime
+            .eval(
+                "var o = { proxy: function () {} };
+                 [typeof o, typeof {}, typeof new Proxy({}, {}), typeof new Proxy(function () {}, {})].join(',')",
+                "proxy-marker.js"
+            )
+            .expect("typeof"),
+        "object,object,object,function"
+    );
+}
+
+#[test]
 fn toggle_attribute_flips_presence_and_honours_force() {
     // DOM 4.9: toggleAttribute flips presence (or obeys force) and returns
     // the final presence; omitted force means "flip".

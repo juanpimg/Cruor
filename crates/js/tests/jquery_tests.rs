@@ -62,6 +62,26 @@ fn jquery_351_initializes() {
         .unwrap();
 }
 
+/// jQuery 2.2.0 (still shipped by older sites) must also initialize: its
+/// `$.proxy` function property used to make `typeof` report "function" for
+/// the extend source object and abort the factory.
+#[test]
+fn jquery_220_initializes() {
+    std::thread::Builder::new()
+        .stack_size(64 * 1024 * 1024)
+        .spawn(|| {
+            let mut runtime = runtime();
+            let source = include_str!("fixtures/jquery-2.2.0.min.js");
+            let out = runtime.eval(source, "jquery-2.2.0.min.js");
+            assert!(out.is_ok(), "jQuery 2.2.0 failed: {:?}", out.err());
+            let version = runtime.eval("jQuery.fn.jquery", "check.js").unwrap();
+            assert_eq!(version, "2.2.0");
+        })
+        .unwrap()
+        .join()
+        .unwrap();
+}
+
 /// `notifyWith` must stay callable through jQuery's `Deferred.then` progress path:
 /// CentralNotice's banner bundle hit "not a callable function" there on Wikipedia.
 #[test]

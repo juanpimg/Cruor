@@ -820,6 +820,8 @@ impl Vm {
         if id == 257 {
             let owned = self.regs[args_begin..args_begin + argc].to_vec();
             let result = self.heap.alloc_object(None);
+            let marker_key = self.heap.intern("__megiProxy");
+            self.heap.set_prop(result, marker_key, Value::Bool(true));
             let proxy_key = self.heap.intern("proxy");
             self.heap.set_prop(
                 result,
