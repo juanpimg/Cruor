@@ -71,11 +71,6 @@ impl Vm {
         let mut scope = frame.env;
         let mut found = false;
         while let Some(env) = scope {
-            // Own-only per level: this loop already walks the env chain,
-            // so a full get_prop per level re-walked every suffix
-            // (quadratic on a miss, the common `typeof` probe path).
-            // Env objects are plain (see exec_get_var), so own slots are
-            // the only readings the chain walk can resolve.
             if self.heap.get_own_prop(env, name).is_some() {
                 found = true;
                 break;
@@ -103,13 +98,8 @@ impl Vm {
     pub(super) fn exec_get_var(&mut self, frame: CallFrame, dst: u16, name: StrId) {
         let mut val = None;
         if let Some(env) = frame.env {
-            // Own-only: the env chain is walked explicitly by following
-            // `proto` links below via get_prop on the global fallback;
-            // per-level prototype walks here duplicated that traversal
-            // (measured: ~2k reads with >=6 hops on a trivial realm).
             val = self.heap.get_own_prop(env, name);
             if val.is_none() {
-                // Fall through to the next env level via proto link.
                 let mut cur = self.heap.object(env).and_then(|o| o.proto);
                 while val.is_none() {
                     match cur {
@@ -137,8 +127,6 @@ impl Vm {
         let val = self.regs[frame.base + src as usize];
         let mut cur = frame.env;
         while let Some(env_id) = cur {
-            // Existing bindings keep their descriptor semantics: module
-            // live bindings are accessors whose setter throws, so invoke it
             // instead of overwriting the accessor with the value.
             match self.heap.get_own_prop(env_id, name) {
                 Some(Value::Accessor(aid)) => {
