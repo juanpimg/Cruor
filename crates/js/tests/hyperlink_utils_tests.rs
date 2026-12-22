@@ -16,7 +16,7 @@
 //! `document.createElement('a')` + `a.href = url` + `a.protocol.replace(…)` —
 //! threw `TypeError` and the whole book search died.
 
-#![cfg(all(feature = "js", feature = "boa-tests"))]
+#![cfg(feature = "js")]
 
 use megi_html::parse_document;
 use megi_js::runtime::JsRuntime;

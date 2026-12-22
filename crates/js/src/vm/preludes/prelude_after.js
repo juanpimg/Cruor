@@ -1311,6 +1311,12 @@ if (typeof HTMLAnchorElement === 'function' && HTMLAnchorElement.prototype) {
                   ? head + tail + text
                   : head + text + parts.hash;
               }
+            } else if (name === 'username' || name === 'password') {
+              var uName = name === 'username' ? text : parts.username;
+              var uPass = name === 'password' ? text : parts.password;
+              var uCreds = uName ? uName + (uPass ? ':' + uPass : '') + '@' : '';
+              out = parts.protocol + '//' + uCreds + parts.hostname +
+                (parts.port ? ':' + parts.port : '') + parts.pathname + parts.search + parts.hash;
             } else if (name === 'pathname') {
               var pre = parts.origin === 'null' ? parts.protocol : parts.origin;
               out = pre + (text.charAt(0) === '/' ? text : '/' + text) + parts.search + parts.hash;
