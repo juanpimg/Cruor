@@ -82,6 +82,21 @@ fn array_from(args: &[Value], vm: &mut Vm) -> Value {
 /// `__megiIterator` method and drains `next()` (bounded). Returns `None`
 /// when the source exposes no callable iterator method.
 fn drive_iterator(vm: &mut Vm, source: Value) -> Option<Vec<Value>> {
+    // Use the VM's own GetIterator/IteratorNext (the path spread takes) so
+    // Array.from and [...x] agree on every iterable.
+    if let Ok(record) = vm.get_iterator(source) {
+        let mut items = Vec::new();
+        for _ in 0..1_000_000 {
+            let Ok((value, done)) = vm.iterator_next(record) else {
+                return Some(items);
+            };
+            if done {
+                break;
+            }
+            items.push(value);
+        }
+        return Some(items);
+    }
     let Value::Obj(obj) = source else {
         return None;
     };

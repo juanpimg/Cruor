@@ -67,7 +67,7 @@ impl Vm {
     /// array-like: the engine's DOM collections are platform objects that only
     /// expose `length` and indexed getters so far, and this keeps them
     /// iterable exactly as the previous length-based `for...of` did.
-    fn get_iterator(&mut self, source: Value) -> Result<Value, VmError> {
+    pub(super) fn get_iterator(&mut self, source: Value) -> Result<Value, VmError> {
         if matches!(source, Value::Undefined | Value::Null) {
             return Err(self.not_iterable(source));
         }
@@ -123,7 +123,7 @@ impl Vm {
     }
 
     /// `IteratorNext` + `IteratorComplete`/`IteratorValue` (§7.4.4–§7.4.5).
-    fn iterator_next(&mut self, record: Value) -> Result<(Value, bool), VmError> {
+    pub(super) fn iterator_next(&mut self, record: Value) -> Result<(Value, bool), VmError> {
         let Value::Obj(id) = record else {
             return Err(self.type_error("Iterator record is not an object"));
         };
