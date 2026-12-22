@@ -137,8 +137,19 @@ impl Vm {
         let val = self.regs[frame.base + src as usize];
         let mut cur = frame.env;
         while let Some(env_id) = cur {
-            if self.heap.set_own_prop(env_id, name, val) {
-                return;
+            // Existing bindings keep their descriptor semantics: module
+            // live bindings are accessors whose setter throws, so invoke it
+            // instead of overwriting the accessor with the value.
+            match self.heap.get_own_prop(env_id, name) {
+                Some(Value::Accessor(aid)) => {
+                    self.invoke_setter(aid, Value::Obj(env_id), val);
+                    return;
+                }
+                Some(_) => {
+                    let _ = self.heap.set_own_prop(env_id, name, val);
+                    return;
+                }
+                None => {}
             }
             cur = self.heap.object(env_id).and_then(|o| o.proto);
         }
