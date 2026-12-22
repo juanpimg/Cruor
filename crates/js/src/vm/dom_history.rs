@@ -41,6 +41,12 @@ pub(super) fn handle_history(
             #[cfg(not(feature = "native-vm"))]
             let next_url = formatted_url;
             let mut st = state.lock().unwrap_or_else(PoisonError::into_inner);
+            // Without a history provider the session history is not
+            // navigable: pushState/replaceState are no-ops (length and
+            // state stay at their initial values).
+            if st.history.is_none() {
+                return Value::Undefined;
+            }
             let target_url = next_url.clone().unwrap_or_else(|| st.url.clone());
             if id == 394 {
                 let next_idx = st.history_index + 1;
