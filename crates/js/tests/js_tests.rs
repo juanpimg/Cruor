@@ -444,6 +444,28 @@ fn string_last_index_of_searches_backwards() {
 }
 
 #[test]
+fn string_replace_supports_regexp_patterns_and_function_replacements() {
+    // ECMA-262 22.1.3.15: replace(search, replacement) with a RegExp
+    // search (global, captures, named groups, $&) and a callback.
+    let mut runtime = runtime();
+    assert_eq!(
+        runtime
+            .eval(
+                "['a1b2c3'.replace(/\\d/g, '#'), \
+                  '2026-12-16'.replace(/(\\d+)-(\\d+)-(\\d+)/, '$3/$2/$1'), \
+                  'abc'.replace(/b/, '[$&]'), \
+                  'hello world'.replace(/o/g, function (m) { return m.toUpperCase(); }), \
+                  'x=1'.replace(/(?<k>\\w)=(?<v>\\d)/, '$<v>=$<k>'), \
+                  'abc'.replace('b', '$1'), \
+                  'nomatch'.replace(/z/, 'y')].join('|')",
+                "replace.js"
+            )
+            .expect("replace"),
+        "a#b#c#|16/12/2026|a[b]c|hellO wOrld|1=x|a$1c|nomatch"
+    );
+}
+
+#[test]
 fn uri_codec_functions_round_trip() {
     // ECMA-262 §19.2.5: the URI family was missing entirely, which broke
     // URLSearchParams (and therefore URL parsing with a query string).

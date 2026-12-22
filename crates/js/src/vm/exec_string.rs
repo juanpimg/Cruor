@@ -99,6 +99,11 @@ fn throw_range(vm: &mut Vm, message: &str) -> Value {
 }
 
 pub(super) fn string_builtin(id: u16, this_val: Value, args: &[Value], vm: &mut Vm) -> Value {
+    // replace needs the VM (callback replacements), so it lives in its own
+    // module rather than the heap-only arms below.
+    if id == 45 {
+        return super::exec_string_replace::string_replace(this_val, args, vm);
+    }
     let heap = &mut vm.heap;
     let Value::Str(sid) = this_val else {
         return Value::Undefined;
@@ -276,54 +281,6 @@ pub(super) fn string_builtin(id: u16, this_val: Value, args: &[Value], vm: &mut 
             Value::Str(heap.intern_units(&out))
         }
         // String.prototype.replace with a string pattern and literal replacement.
-        45 => {
-            let needle = args.first().map_or_else(Vec::new, |v| arg_units(heap, v));
-            let replacement = args.get(1).map_or_else(Vec::new, |v| arg_units(heap, v));
-            let at = if needle.is_empty() {
-                0
-            } else {
-                match find_units(&units, &needle, 0) {
-                    Some(at) => at,
-                    None => return Value::Str(sid),
-                }
-            };
-            // GetSubstitution for a string pattern (no capture groups):
-            // $$, $&, $`, $' expand; other $x stay literal.
-            let mut out: Vec<u16> = Vec::new();
-            out.extend_from_slice(&units[..at]);
-            let mut i = 0;
-            while i < replacement.len() {
-                if replacement[i] == 36 && i + 1 < replacement.len() {
-                    match replacement[i + 1] {
-                        36 => {
-                            out.push(36);
-                            i += 2;
-                        }
-                        38 => {
-                            out.extend_from_slice(&units[at..at + needle.len()]);
-                            i += 2;
-                        }
-                        96 => {
-                            out.extend_from_slice(&units[..at]);
-                            i += 2;
-                        }
-                        39 => {
-                            out.extend_from_slice(&units[at + needle.len()..]);
-                            i += 2;
-                        }
-                        _ => {
-                            out.push(replacement[i]);
-                            i += 1;
-                        }
-                    }
-                } else {
-                    out.push(replacement[i]);
-                    i += 1;
-                }
-            }
-            out.extend_from_slice(&units[at + needle.len()..]);
-            Value::Str(heap.intern_units(&out))
-        }
         // String.prototype.match (ECMA-262 §22.1.3.13): the argument is a
         // RegExp (or stringified pattern); returns null or a match array
         // carrying captures plus `index`/`input`.
