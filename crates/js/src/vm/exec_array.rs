@@ -87,11 +87,14 @@ pub(super) fn array_builtin(id: u16, this_val: Value, args: &[Value], heap: &mut
         return Value::Undefined;
     };
     if id == 1231 {
-        // NodeList.item (HTML 2.7.2): element or null.
-        let index = args.first().map_or(0, |v| v.to_i32(heap)).max(0) as usize;
+        // NodeList.item (HTML 2.7.2): element or null (negative is null).
+        let raw = args.first().map_or(0, |v| v.to_i32(heap));
+        if raw < 0 {
+            return Value::Null;
+        }
         return heap
             .array_like_elements(oid)
-            .and_then(|elements| elements.get(index).copied())
+            .and_then(|elements| elements.get(raw as usize).copied())
             .unwrap_or(Value::Null);
     }
     if heap.array_like_elements(oid).is_none() && heap.array_elements(oid).is_none() {

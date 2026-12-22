@@ -93,15 +93,16 @@ pub(super) fn handle_class_list(
             let Some(name) = arg_names.first() else {
                 return Value::Bool(false);
             };
-            let present = if let Some(pos) = classes.iter().position(|x| x == name) {
-                classes.remove(pos);
-                false
-            } else {
+            let present = classes.iter().any(|x| x == name);
+            // DOM 7.1 toggle(token, force): force wins when given.
+            let target = args.get(1).map_or(!present, |force| force.to_bool(heap));
+            if target && !present {
                 classes.push(name.clone());
-                true
-            };
+            } else if !target && present {
+                classes.retain(|x| x != name);
+            }
             set_attr(&mut guard, nid, "class", &classes.join(" "));
-            Value::Bool(present)
+            Value::Bool(target)
         }
         370 => Value::Int(classes.len() as i32),
         _ => Value::Undefined,
