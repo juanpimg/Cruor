@@ -254,7 +254,19 @@ impl Vm {
     }
 
     pub(super) fn exec_delete_prop(&mut self, base: usize, dst: u16, obj_reg: u16, key: StrId) {
-        let ok = !matches!(self.regs[base + obj_reg as usize], Value::Obj(id) if !self.heap.delete_prop(id, key));
+        let ok = match self.regs[base + obj_reg as usize] {
+            Value::Obj(id) => {
+                // A delete on the dataset map also drops the data-* attribute.
+                if let Some(nid) = self.dataset_object_node(id) {
+                    let name = self.heap.get_str(key);
+                    if let Some((_state, document)) = self.dom_state.clone() {
+                        super::dom_style::dataset_dynamic_delete(&document, nid, &name);
+                    }
+                }
+                self.heap.delete_prop(id, key)
+            }
+            _ => true,
+        };
         self.regs[base + dst as usize] = Value::Bool(ok);
     }
 

@@ -1,4 +1,4 @@
-#![cfg(all(feature = "js", feature = "boa-tests"))]
+#![cfg(feature = "js")]
 
 //! `element.dataset` as a live `DOMStringMap` (WHATWG HTML §3.2.6.6).
 //!

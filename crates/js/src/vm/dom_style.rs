@@ -431,8 +431,10 @@ pub(super) fn dataset_snapshot(heap: &mut Heap, doc: &Arc<Mutex<Document>>, nid:
     let obj = heap.alloc_object(None);
     let node_key = heap.intern("__node");
     heap.set_prop(obj, node_key, Value::from_f64(f64::from(nid.get())));
+    heap.set_enumerable(obj, node_key, false);
     let marker_key = heap.intern("__megiDataset");
     heap.set_prop(obj, marker_key, Value::Bool(true));
+    heap.set_enumerable(obj, marker_key, false);
     for (name, value) in entries {
         let key = heap.intern(&name);
         let value = Value::Str(heap.intern(&value));
@@ -452,6 +454,18 @@ pub(super) fn dataset_dynamic_get(
     let el = guard.try_node(nid).and_then(|node| node.as_element())?;
     el.get_attribute(&guard, &attr)
         .map(|value| Value::Str(heap.intern(&value)))
+}
+
+/// Removes the data-* attribute behind a delete on the dataset map.
+pub(super) fn dataset_dynamic_delete(
+    doc: &Arc<Mutex<Document>>,
+    nid: NodeId,
+    name: &str,
+) -> bool {
+    let attr = dataset_attr_name(name);
+    let mut guard = doc.lock().unwrap_or_else(PoisonError::into_inner);
+    guard.remove_attribute(nid, &attr);
+    true
 }
 
 pub(super) fn dataset_dynamic_set(
