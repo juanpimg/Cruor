@@ -73,6 +73,21 @@ pub(super) fn install_browser_apis(heap: &mut Heap, global_obj: ObjId, doc_obj: 
     }
     let xrk = heap.intern("xr");
     heap.set_prop(nav, xrk, Value::Obj(xr));
+    // HTML 8.1.1 NavigatorID: legacy sniffing members must exist as strings
+    // (ace.js and jQuery UI call navigator.appName.indexOf directly).
+    for (name, text) in [
+        ("appName", "Netscape"),
+        ("appCodeName", "Mozilla"),
+        ("vendor", ""),
+        ("product", "Gecko"),
+        ("appVersion", "5.0 (X11; Linux x86_64) AppleWebKit/537.36"),
+    ] {
+        if heap.find_prop_name(nav, name).is_none() {
+            let key = heap.intern(name);
+            let value = heap.intern(text);
+            heap.set_prop(nav, key, Value::Str(value));
+        }
+    }
     let nk = heap.intern("navigator");
     heap.set_prop(global_obj, nk, Value::Obj(nav));
     super::webgpu_store::install_webgpu(heap, global_obj, nav);
