@@ -350,8 +350,11 @@ pub(super) fn string_builtin(id: u16, this_val: Value, args: &[Value], vm: &mut 
                 return Value::Str(sid);
             }
             // Lengths are code units; cap the product so a hostile count
-            // cannot allocate without bound (RangeError past the cap).
-            if units.len() as f64 * count > 1_000_000.0 {
+            // cannot allocate without bound (RangeError past the cap). The
+            // ceiling matches the script-size limit: real bundles and
+            // storage-sized payloads legitimately build multi-MiB strings.
+            const MAX_REPEAT_UNITS: f64 = 16.0 * 1024.0 * 1024.0;
+            if units.len() as f64 * count > MAX_REPEAT_UNITS {
                 return throw_range(vm, "Invalid string length");
             }
             let mut out = Vec::with_capacity(units.len() * count as usize);

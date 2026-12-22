@@ -56,9 +56,14 @@ pub(super) fn url_parts(url: &str) -> UrlParts {
 /// live host URL, so navigation (assign/replace/reload) is visible at once.
 pub(super) fn install_location(heap: &mut Heap, global_obj: ObjId, url: &str) {
     let loc = heap.alloc_object(None);
+    // href is live too (getter 470 reads the host URL).
     let href = heap.intern("href");
-    let href_val = heap.intern(url);
-    heap.set_prop(loc, href, Value::Str(href_val));
+    let href_aid = heap.alloc_accessor(super::value::Accessor {
+        get: Some(Value::NativeFunc(470)),
+        set: None,
+    });
+    heap.set_prop(loc, href, Value::Accessor(href_aid));
+    let _ = url;
     for (name, id) in [
         ("protocol", 1245_u16),
         ("host", 1246),

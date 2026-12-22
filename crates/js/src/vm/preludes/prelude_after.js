@@ -1054,6 +1054,43 @@ if (typeof HTMLInputElement === 'function' && HTMLInputElement.prototype &&
     return i >= 0 && i < order.length ? order[i] : null;
   };
 });
+// HTML 7.8.1: pushState/replaceState validate before touching the entry:
+// the URL must be same-origin and the state is capped like storage.
+(function () {
+  if (typeof history === 'undefined' || typeof history.pushState !== 'function' ||
+      history.pushState.__megiChecked) { return; }
+  var push = history.pushState;
+  var replace = history.replaceState;
+  var MAX_STATE = 1024 * 1024;
+  function checked(original, args) {
+    var url = args.length > 2 && args[2] != null ? String(args[2]) : '';
+    if (url !== '' && typeof location !== 'undefined') {
+      var resolved = url;
+      try { resolved = new URL(url, String(location.href)).href; } catch (e) { resolved = url; }
+      var origin = String(location.origin);
+      if (origin !== 'null' && resolved.indexOf(origin + '/') !== 0 && resolved !== origin) {
+        var security = new Error('SecurityError: the history URL is not same-origin');
+        security.name = 'SecurityError';
+        throw security;
+      }
+    }
+    var state = args.length > 0 ? args[0] : null;
+    var json = '';
+    try { json = JSON.stringify(state); } catch (e) { json = ''; }
+    if (json && json.length > MAX_STATE) {
+      var quota = new Error('QuotaExceededError: the history state is too large');
+      quota.name = 'QuotaExceededError';
+      throw quota;
+    }
+    return original.apply(history, args);
+  }
+  var pushChecked = function () { return checked(push, arguments); };
+  pushChecked.__megiChecked = true;
+  var replaceChecked = function () { return checked(replace, arguments); };
+  replaceChecked.__megiChecked = true;
+  history.pushState = pushChecked;
+  history.replaceState = replaceChecked;
+})();
 // F7-A11Y (partial): deterministic accessibility snapshot for embedders.
 // Roles and accessible names for the common HTML semantics; the browser
 // crate's AccessKit backend consumes its own richer tree.

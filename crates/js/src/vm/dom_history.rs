@@ -48,6 +48,8 @@ pub(super) fn handle_history(
                 return Value::Undefined;
             }
             let target_url = next_url.clone().unwrap_or_else(|| st.url.clone());
+            // Navigation of the current entry is visible through location.
+            st.url = target_url.clone();
             if id == 394 {
                 let next_idx = st.history_index + 1;
                 st.history_stack.truncate(next_idx);
