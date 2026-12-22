@@ -8,7 +8,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 use megi_core::{Document, Namespace, NodeId};
 
 use super::dom_host_state::{install_accessor, node_from};
-use super::dom_style::{STYLE_PROPS, set_attr};
+use super::dom_style::STYLE_PROPS;
 use super::heap::Heap;
 use super::value::{ObjId, Value};
 
@@ -292,7 +292,7 @@ pub(super) fn handle_web_api(
             };
             super::dom_style::dataset_snapshot(heap, doc, nid)
         }
-        366..=370 | 1232 => handle_class_list(id, this_val, args, doc, heap),
+        366..=370 | 1232 => super::dom_class_list::handle_class_list(id, this_val, args, doc, heap),
         371..=375 | 501..=512 | 613 | 800..=861 | 1000..=1061 | 1110 | 1111 => {
             super::dom_style::handle_style(id, this_val, args, doc, heap)
         }
@@ -328,72 +328,6 @@ fn handle_storage(
             Value::Undefined
         }
         4 => Value::Int(map.len() as i32),
-        _ => Value::Undefined,
-    }
-}
-
-fn handle_class_list(
-    id: u16,
-    this_val: Value,
-    args: &[Value],
-    doc: &Arc<Mutex<Document>>,
-    heap: &mut Heap,
-) -> Value {
-    let Some(nid) = node_from(this_val, heap) else {
-        return Value::Undefined;
-    };
-    let mut guard = doc.lock().unwrap_or_else(PoisonError::into_inner);
-    let mut classes: Vec<String> = guard
-        .try_node(nid)
-        .and_then(|n| n.as_element())
-        .and_then(|e| e.get_attribute(&guard, "class"))
-        .map_or_else(Vec::new, |s| {
-            s.split_whitespace().map(str::to_owned).collect()
-        });
-    let arg_names: Vec<String> = args.iter().map(|v| v.format(heap)).collect();
-    match id {
-        // DOM 7.1 DOMTokenList.item(index): token or null.
-        1232 => {
-            let index = args.first().map_or(0, |v| v.to_i32(heap)).max(0) as usize;
-            classes.get(index).map_or(Value::Null, |token| {
-                let interned = heap.intern(token);
-                Value::Str(interned)
-            })
-        }
-        366 => {
-            for c in arg_names {
-                if !c.is_empty() && !classes.contains(&c) {
-                    classes.push(c);
-                }
-            }
-            set_attr(&mut guard, nid, "class", &classes.join(" "));
-            Value::Undefined
-        }
-        367 => {
-            classes.retain(|c| !arg_names.contains(c));
-            set_attr(&mut guard, nid, "class", &classes.join(" "));
-            Value::Undefined
-        }
-        368 => Value::Bool(
-            arg_names
-                .first()
-                .is_some_and(|c| classes.iter().any(|x| x == c)),
-        ),
-        369 => {
-            let Some(name) = arg_names.first() else {
-                return Value::Bool(false);
-            };
-            let present = if let Some(pos) = classes.iter().position(|x| x == name) {
-                classes.remove(pos);
-                false
-            } else {
-                classes.push(name.clone());
-                true
-            };
-            set_attr(&mut guard, nid, "class", &classes.join(" "));
-            Value::Bool(present)
-        }
-        370 => Value::Int(classes.len() as i32),
         _ => Value::Undefined,
     }
 }

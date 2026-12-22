@@ -144,6 +144,9 @@ impl VmHost for WebDomHost {
                 sync_storage_after(id, map, &self.host_state);
                 out
             }
+            id @ 366..=370 => {
+                super::dom_class_list::handle_class_list_checked(id, this_val, args, &self.doc, vm)
+            }
             id @ (350..=375
             | 501..=512
             | 613

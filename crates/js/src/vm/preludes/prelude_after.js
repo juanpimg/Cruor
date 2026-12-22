@@ -990,6 +990,27 @@ if (typeof __MegiClassListProto !== 'undefined') {
     __tokenProto.values = function () { return this[Symbol.iterator](); };
   }
 }
+// HTML 4.8.1: createElement validates its tag name (InvalidCharacterError).
+if (typeof document !== 'undefined' && typeof document.createElement === 'function' && !document.createElement.__megiValidated) {
+  (function () {
+    var original = document.createElement;
+    var validated = function (name) {
+      var tag = String(name);
+      var valid = tag.length > 0 && /[A-Za-z]/.test(tag.charAt(0));
+      for (var i = 0; valid && i < tag.length; i += 1) {
+        if (!/[A-Za-z0-9._:-]/.test(tag.charAt(i))) { valid = false; }
+      }
+      if (!valid) {
+        var error = new Error('InvalidCharacterError: "' + tag + '" is not a valid tag name');
+        error.name = 'InvalidCharacterError';
+        throw error;
+      }
+      return original.call(document, tag);
+    };
+    validated.__megiValidated = true;
+    document.createElement = validated;
+  })();
+}
 if (typeof Element !== 'undefined' && Element.prototype) {
     ['offsetTop','offsetLeft','scrollTop','scrollLeft'].forEach(function (p) {
       if (typeof Object.getOwnPropertyDescriptor(Element.prototype, p) === 'undefined') {

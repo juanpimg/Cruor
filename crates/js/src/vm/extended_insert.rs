@@ -22,6 +22,79 @@ fn queue_dialog_event(host_state: &Arc<Mutex<NativeHostState>>, nid: NodeId, ty:
         .push((nid, ty));
 }
 
+/// Resolves one of the four adjacent positions (case-insensitive, no
+/// trimming) to `(parent, reference child)`; beforebegin/afterend need a
+/// parent. Shared by insertAdjacentHTML/Text/Element (DOM 4.2.7-4.2.9).
+fn adjacent_placement(
+    doc: &Document,
+    nid: NodeId,
+    position: &str,
+) -> Option<(NodeId, Option<NodeId>)> {
+    match position {
+        "afterbegin" => Some((nid, doc.children_ids(nid).next())),
+        "beforeend" => Some((nid, None)),
+        "beforebegin" => doc
+            .try_node(nid)
+            .and_then(|n| n.parent)
+            .map(|parent| (parent, Some(nid))),
+        "afterend" => doc
+            .try_node(nid)
+            .and_then(|n| n.parent)
+            .map(|parent| (parent, doc.try_node(nid).and_then(|n| n.next_sibling))),
+        _ => None,
+    }
+}
+
+/// Validates the insertAdjacent* preconditions (element only, known
+/// position, parent for beforebegin/afterend). Returns true when the caller
+/// must stop (an exception was raised).
+fn adjacent_rejected(
+    nid: NodeId,
+    args: &[Value],
+    doc_mutex: &Arc<Mutex<Document>>,
+    vm: &mut Vm,
+) -> bool {
+    let position = args
+        .first()
+        .map_or_else(String::new, |v| v.format(&vm.heap))
+        .to_ascii_lowercase();
+    let doc = doc_mutex.lock().unwrap_or_else(PoisonError::into_inner);
+    let is_element = doc.try_node(nid).is_some_and(|n| n.as_element().is_some());
+    if !is_element {
+        drop(doc);
+        throw_named(
+            vm,
+            "NoModificationAllowedError",
+            "The node is not an element",
+        );
+        return true;
+    }
+    if !matches!(
+        position.as_str(),
+        "beforebegin" | "afterbegin" | "beforeend" | "afterend"
+    ) {
+        drop(doc);
+        throw_named(
+            vm,
+            "SyntaxError",
+            "The position is not a valid adjacent position",
+        );
+        return true;
+    }
+    if matches!(position.as_str(), "beforebegin" | "afterend")
+        && doc.try_node(nid).and_then(|n| n.parent).is_none()
+    {
+        drop(doc);
+        throw_named(
+            vm,
+            "NoModificationAllowedError",
+            "The element has no parent",
+        );
+        return true;
+    }
+    false
+}
+
 /// Handles insertion ids 602..=620, 633 and dialog ids 728..=731;
 /// `None` means "not mine".
 pub(super) fn call_extended_insert(
@@ -32,13 +105,16 @@ pub(super) fn call_extended_insert(
     host_state: &Arc<Mutex<NativeHostState>>,
     vm: &mut Vm,
 ) -> Option<Value> {
+    if matches!(id, 602 | 1235 | 1236) && adjacent_rejected(nid, args, doc_mutex, vm) {
+        return Some(Value::Undefined);
+    }
     let lock = || doc_mutex.lock().unwrap_or_else(PoisonError::into_inner);
     let heap = &mut vm.heap;
     Some(match id {
         602 => {
             // DOM §4.2.8 insertAdjacentHTML(position, text): parse the markup
             // in a detached context element, then move its children to the
-            // requested position.
+            // requested position (the position was validated above).
             let position = args
                 .first()
                 .map_or_else(String::new, |v| v.format(heap))
@@ -49,19 +125,7 @@ pub(super) fn call_extended_insert(
                 let context = doc.create_element(megi_core::Namespace::Html, "div", Vec::new());
                 let _ = megi_html::set_inner_html(&mut doc, context, &markup);
                 let children: Vec<NodeId> = doc.children_ids(context).collect();
-                let node = doc.try_node(nid);
-                let placement = match position.as_str() {
-                    "afterbegin" => Some((nid, doc.children_ids(nid).next())),
-                    "beforeend" => Some((nid, None)),
-                    "beforebegin" => node
-                        .and_then(|n| n.parent)
-                        .map(|parent| (parent, Some(nid))),
-                    "afterend" => node
-                        .and_then(|n| n.parent)
-                        .map(|parent| (parent, doc.try_node(nid).and_then(|n| n.next_sibling))),
-                    _ => None,
-                };
-                if let Some((parent, reference)) = placement {
+                if let Some((parent, reference)) = adjacent_placement(&doc, nid, &position) {
                     for child in &children {
                         let _ = doc.insert_node(parent, *child, reference);
                     }
@@ -69,6 +133,52 @@ pub(super) fn call_extended_insert(
                 }
             }
             Value::Undefined
+        }
+        1235 => {
+            // DOM 4.2.9 insertAdjacentText(position, data).
+            let position = args
+                .first()
+                .map_or_else(String::new, |v| v.format(heap))
+                .to_ascii_lowercase();
+            let text: Vec<u16> = match args.get(1) {
+                Some(Value::Str(sid)) => heap.get_units(*sid).to_vec(),
+                Some(other) => other.format_units(heap),
+                None => Vec::new(),
+            };
+            let mut doc = lock();
+            let text_node = doc.create_text_node_units(&text);
+            if let Some((parent, reference)) = adjacent_placement(&doc, nid, &position) {
+                let _ = doc.insert_node(parent, text_node, reference);
+                super::dom_upgrade::queue_connected(&doc, &[text_node], host_state);
+            }
+            Value::Undefined
+        }
+        1236 => {
+            // DOM 4.2.7 insertAdjacentElement(position, element): returns the
+            // inserted element or null; hierarchy failures propagate.
+            let position = args
+                .first()
+                .map_or_else(String::new, |v| v.format(heap))
+                .to_ascii_lowercase();
+            let element = args.get(1).copied().unwrap_or(Value::Undefined);
+            let Some(child) = node_from(element, heap) else {
+                return Some(Value::Null);
+            };
+            let mut doc = lock();
+            if let Some((parent, reference)) = adjacent_placement(&doc, nid, &position) {
+                match doc.insert_node(parent, child, reference) {
+                    Ok(_inserted) => {
+                        super::dom_upgrade::queue_connected(&doc, &[child], host_state);
+                        return Some(element);
+                    }
+                    Err(error) => {
+                        drop(doc);
+                        throw_named(vm, "HierarchyRequestError", &error.to_string());
+                        return Some(Value::Undefined);
+                    }
+                }
+            }
+            Value::Null
         }
         603 | 604 => {
             // DOM §4.2.6 ChildNode/ParentNode variadic insertion: strings

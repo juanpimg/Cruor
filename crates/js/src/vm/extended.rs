@@ -115,6 +115,30 @@ pub(super) fn call_extended(
                 .collect();
             Value::Obj(heap.alloc_array(wrapped))
         }
+        1237 => Value::Bool({
+            let doc = lock();
+            doc.try_node(nid)
+                .and_then(|n| n.as_element())
+                .is_some_and(|e| !e.attributes.is_empty())
+        }),
+        1238 => {
+            let names: Vec<Value> = {
+                let doc = lock();
+                doc.try_node(nid)
+                    .and_then(|n| n.as_element())
+                    .map(|e| {
+                        e.attributes
+                            .iter()
+                            .map(|a| {
+                                let name = doc.name_str(a.local_name).to_owned();
+                                Value::Str(heap.intern(&name))
+                            })
+                            .collect()
+                    })
+                    .unwrap_or_default()
+            };
+            Value::Obj(heap.alloc_array(names))
+        }
         349 => {
             let tag = args.first().map_or_else(String::new, |v| v.format(heap));
             let doc = lock();

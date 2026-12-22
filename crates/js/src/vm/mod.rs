@@ -23,6 +23,7 @@ mod dom_abort;
 mod dom_browser_apis;
 mod dom_builtins;
 mod dom_canvas_ops;
+mod dom_class_list;
 mod dom_crypto;
 mod dom_cssom;
 mod dom_cssom_rules;
