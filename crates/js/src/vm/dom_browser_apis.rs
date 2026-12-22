@@ -248,6 +248,22 @@ fn create_notification(
     Value::Obj(obj)
 }
 
+/// Dispatches browser-surface ids 433..=444: the Worker constructor is
+/// checked here (it needs the VM to throw), everything else delegates.
+pub(super) fn dispatch_browser_api(
+    id: u16,
+    this_val: Value,
+    args: &[Value],
+    state: &Arc<Mutex<NativeHostState>>,
+    doc: &Arc<Mutex<Document>>,
+    vm: &mut super::Vm,
+) -> Value {
+    if id == 435 {
+        return create_worker_checked(args, state, vm);
+    }
+    handle_browser_api(id, this_val, args, state, doc, &mut vm.heap)
+}
+
 /// `new Worker(url)` with the constructor checks of HTML 10.2: a worker
 /// loader must exist and the live-worker cap applies; both throw
 /// synchronously instead of failing the later task pump.

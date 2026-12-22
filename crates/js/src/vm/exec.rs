@@ -224,15 +224,6 @@ impl Vm {
         std::mem::take(&mut self.console_log)
     }
 
-    /// Records an uncaught error the way `console.error` does, so embedders
-    /// reading the console capture see it (the `[error] ` prefix is the
-    /// level marker `take_console` parses).
-    pub fn record_console_error(&mut self, message: &str) {
-        let mut entry: Vec<u16> = "[error] ".encode_utf16().collect();
-        entry.extend(message.encode_utf16());
-        self.console_log.push(entry);
-    }
-
     /// Drops every compiled-script cache entry (counters stay cumulative).
     pub fn clear_script_cache(&mut self) {
         self.compiled_scripts.clear();

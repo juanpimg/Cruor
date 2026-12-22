@@ -317,23 +317,14 @@ impl VmHost for WebDomHost {
                     Value::Undefined
                 }
             }
-            id @ 433..=444 => {
-                if id == 435 {
-                    return super::dom_browser_apis::create_worker_checked(
-                        args,
-                        &self.host_state,
-                        vm,
-                    );
-                }
-                super::dom_browser_apis::handle_browser_api(
-                    id,
-                    this_val,
-                    args,
-                    &self.host_state,
-                    &self.doc,
-                    &mut vm.heap,
-                )
-            }
+            id @ 433..=444 => super::dom_browser_apis::dispatch_browser_api(
+                id,
+                this_val,
+                args,
+                &self.host_state,
+                &self.doc,
+                vm,
+            ),
             1192 | 1193 => super::dom_crypto::handle_crypto_api(id, args, vm),
             451 => super::dom_shadow::attach_shadow(this_val, args, self.node_proto, &self.doc, vm),
             id @ (646..=661) => super::dom_frame_bridge::handle_frame_bridge_api(
