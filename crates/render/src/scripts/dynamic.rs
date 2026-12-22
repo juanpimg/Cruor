@@ -169,7 +169,7 @@ pub(crate) fn run_pending_scripts(
                 );
                 return;
             }
-            *remaining_loops -= grant;
+
             let budget = megi_js::Budget {
                 loop_iterations: grant,
                 recursion_limit: limits.budget.recursion_limit,
@@ -205,6 +205,9 @@ pub(crate) fn run_pending_scripts(
                 runtime.eval(&text, &source_name).map(|_| ())
             };
             runtime.set_current_script(None);
+            // Charge actual use, not the whole grant (see execute_scripts).
+            *remaining_loops = remaining_loops
+                .saturating_sub(super::execution::charged_loops(grant, runtime.steps_used()));
             if trace {
                 eprintln!(
                     "trace: {:>8} B {:>8} ms dynamic {} {}",

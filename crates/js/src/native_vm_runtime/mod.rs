@@ -186,6 +186,13 @@ impl JsRuntime {
         self.inner.vm.stats.steps = 0;
     }
 
+    /// Steps executed by the last top-level task (the VM counts 16 steps per
+    /// loop iteration); the renderer charges the page budget by actual use.
+    #[must_use]
+    pub fn steps_used(&self) -> u64 {
+        self.inner.vm.stats.steps
+    }
+
     /// Evaluates a classic script against the persistent realm and DOM document.
     pub fn eval(&mut self, script: &str, source_name: &str) -> Result<String, JsError> {
         // Retain the normalized source in the shared cross-realm cache

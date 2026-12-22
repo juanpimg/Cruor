@@ -18,6 +18,14 @@ use super::{VIRTUAL_EPOCH_MS, dynamic, event_loop, lifecycle, modules, network, 
 /// evaluates every script with the configured budgets, drains promise microtasks and a
 /// bounded number of timer callbacks, captures `console` output, and hands the document
 /// back. Without the feature it is a no-op that reports the scripts as skipped.
+/// Loops to charge for one script: its actual step usage (the VM counts 16
+/// steps per loop iteration), never more than the grant. Charging the grant
+/// instead made two light scripts exhaust the page total.
+#[cfg(feature = "js")]
+pub(super) fn charged_loops(grant: u64, steps: u64) -> u64 {
+    steps.div_ceil(16).min(grant)
+}
+
 #[cfg(feature = "js")]
 pub fn execute_scripts(
     document: Document,
@@ -191,7 +199,7 @@ pub fn execute_scripts(
             );
             break;
         }
-        remaining_loops -= grant;
+
         let budget = megi_js::Budget {
             loop_iterations: grant,
             recursion_limit: limits.budget.recursion_limit,
@@ -272,6 +280,11 @@ pub fn execute_scripts(
                 .map(|_| None)
         };
         runtime.set_current_script(None);
+        // Charge what the script actually used, not its whole grant: a light
+        // script must not consume the page total reserved for later ones
+        // (the per-script grant stays the anti-DoS bound).
+        remaining_loops =
+            remaining_loops.saturating_sub(charged_loops(grant, runtime.steps_used()));
         match result {
             Ok(Some(evaluated)) => {
                 execution.executed += 1;
