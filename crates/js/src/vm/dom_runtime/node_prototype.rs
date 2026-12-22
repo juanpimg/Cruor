@@ -43,6 +43,7 @@ pub(super) fn install_node_prototype(heap: &mut Heap, global_obj: ObjId) -> ObjI
     for (k, id) in [
         ("getAttribute", 326_u16),
         ("setAttribute", 327),
+        ("toggleAttribute", 1225),
         ("removeAttribute", 328),
         ("hasAttribute", 329),
         ("appendChild", 330),

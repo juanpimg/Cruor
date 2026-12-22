@@ -74,6 +74,65 @@ pub(super) fn wrap_opt(id: Option<NodeId>, node_proto: ObjId, heap: &mut Heap) -
     id.map_or(Value::Null, |nid| wrap_node(nid, node_proto, heap))
 }
 
+/// DOM §4.9 `Element.toggleAttribute(name, force?)`: flips presence (or
+/// obeys `force`) and returns the final presence, queuing the custom
+/// element reaction like the set/remove attribute paths.
+fn toggle_attribute(
+    this_val: Value,
+    args: &[Value],
+    doc_mutex: &Arc<Mutex<Document>>,
+    host_state: &Arc<Mutex<NativeHostState>>,
+    vm: &mut Vm,
+) -> Value {
+    let Some(nid) = node_from(this_val, &vm.heap) else {
+        return Value::Undefined;
+    };
+    let Some(name) = args.first().map(|v| v.format(&vm.heap)) else {
+        return Value::Undefined;
+    };
+    if name.is_empty() || name.chars().any(|c| c.is_whitespace() || c == '>') {
+        super::dom_interfaces::throw_named(
+            vm,
+            "InvalidCharacterError",
+            "The attribute name is invalid.",
+        );
+        return Value::Undefined;
+    }
+    let force = args.get(1).map(|v| v.to_bool(&vm.heap));
+    let mut doc = doc_mutex.lock().unwrap_or_else(PoisonError::into_inner);
+    let old = doc
+        .try_node(nid)
+        .and_then(|n| n.as_element())
+        .and_then(|e| e.get_attribute_units(&doc, &name).map(<[u16]>::to_vec));
+    let present = old.is_some();
+    let target = force.unwrap_or(!present);
+    if target && !present {
+        let attribute = Attribute::new(doc.name_pool_mut(), &name, "");
+        doc.set_attribute(nid, attribute, true);
+        super::dom_upgrade::queue_attribute_changed(
+            &doc,
+            nid,
+            &name,
+            None,
+            Some(&[]),
+            &mut vm.heap,
+            host_state,
+        );
+    } else if !target && present {
+        doc.remove_attribute(nid, &name);
+        super::dom_upgrade::queue_attribute_changed(
+            &doc,
+            nid,
+            &name,
+            old.as_deref(),
+            None,
+            &mut vm.heap,
+            host_state,
+        );
+    }
+    Value::Bool(target)
+}
+
 pub(super) fn call_dom(
     id: u16,
     this_val: Value,
@@ -87,6 +146,9 @@ pub(super) fn call_dom(
         super::extended::call_extended(id, this_val, args, node_proto, doc_mutex, host_state, vm)
     {
         return value;
+    }
+    if id == 1225 {
+        return toggle_attribute(this_val, args, doc_mutex, host_state, vm);
     }
     let heap = &mut vm.heap;
     let lock = || doc_mutex.lock().unwrap_or_else(PoisonError::into_inner);

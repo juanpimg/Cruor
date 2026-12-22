@@ -466,6 +466,27 @@ fn string_replace_supports_regexp_patterns_and_function_replacements() {
 }
 
 #[test]
+fn toggle_attribute_flips_presence_and_honours_force() {
+    // DOM 4.9: toggleAttribute flips presence (or obeys force) and returns
+    // the final presence; omitted force means "flip".
+    let mut runtime = runtime();
+    assert_eq!(
+        runtime
+            .eval(
+                "var d = document.createElement('div');
+                 [d.toggleAttribute('hidden'), d.hasAttribute('hidden'),
+                  d.toggleAttribute('hidden'), d.hasAttribute('hidden'),
+                  d.toggleAttribute('hidden', true), d.toggleAttribute('hidden', true),
+                  d.getAttribute('hidden'),
+                  d.toggleAttribute('hidden', false), d.hasAttribute('hidden')].join(',')",
+                "toggle.js"
+            )
+            .expect("toggleAttribute"),
+        "true,true,false,false,true,true,,false,false"
+    );
+}
+
+#[test]
 fn uri_codec_functions_round_trip() {
     // ECMA-262 §19.2.5: the URI family was missing entirely, which broke
     // URLSearchParams (and therefore URL parsing with a query string).
