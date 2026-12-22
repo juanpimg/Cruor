@@ -49,7 +49,10 @@ pub(super) fn install_web_apis(
     // it, `ownerDocument.defaultView.getComputedStyle(...)` throws in scripts.
     let default_view = heap.intern("defaultView");
     heap.set_prop(doc_obj, default_view, Value::Obj(global_obj));
-    for (name, id) in [("write", 362_u16), ("writeln", 363)] {
+    // HTML 7.3.2 DocumentStream: close() is a no-op here (parsing is
+    // host-driven), and it owns the name on Document so the dialog
+    // close() installed on Node.prototype does not shadow it.
+    for (name, id) in [("write", 362_u16), ("writeln", 363), ("close", 1224)] {
         let k = heap.intern(name);
         heap.set_prop(doc_obj, k, Value::NativeFunc(id));
     }
@@ -222,6 +225,9 @@ pub(super) fn handle_web_api(
         }
         352..=356 => handle_storage(id - 352, args, &mut state.local_storage, heap),
         357..=361 => handle_storage(id - 357, args, &mut state.session_storage, heap),
+        // document.close(): closing an already-closed stream is a no-op
+        // (the throw-on-dynamic-markup-insertion counter is never set here).
+        1224 => Value::Undefined,
         362 | 363 => {
             let mut html = args
                 .iter()

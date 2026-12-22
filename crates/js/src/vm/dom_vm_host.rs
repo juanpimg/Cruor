@@ -146,16 +146,22 @@ impl VmHost for WebDomHost {
                 sync_storage_after(id, map, &self.host_state);
                 out
             }
-            id @ (350..=375 | 501..=512 | 613 | 800..=861 | 1000..=1061 | 1110 | 1111 | 1184) => {
-                super::dom_web_apis::handle_web_api(
-                    id,
-                    this_val,
-                    args,
-                    &mut self.web_apis,
-                    &self.doc,
-                    &mut vm.heap,
-                )
-            }
+            id @ (350..=375
+            | 501..=512
+            | 613
+            | 800..=861
+            | 1000..=1061
+            | 1110
+            | 1111
+            | 1184
+            | 1224) => super::dom_web_apis::handle_web_api(
+                id,
+                this_val,
+                args,
+                &mut self.web_apis,
+                &self.doc,
+                &mut vm.heap,
+            ),
             id @ (1214 | 1215) => {
                 super::dom_domain::handle_domain_api(id, &mut self.web_apis, args, vm)
             }
