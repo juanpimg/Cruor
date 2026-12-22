@@ -14,33 +14,6 @@ use super::dom_node_misc::wrap_opt;
 use super::heap::Heap;
 use super::value::{ObjId, Value};
 
-/// Merges adjacent Text children of `nid` (and recursively its subtrees),
-/// removing empty Text nodes (DOM 4.4 normalize).
-fn normalize_subtree(doc: &mut Document, nid: NodeId) {
-    let children: Vec<NodeId> = doc.children_ids(nid).collect();
-    let mut last_text: Option<NodeId> = None;
-    for child in children {
-        match doc.try_node(child).map(|n| n.kind.clone()) {
-            Some(NodeKind::Text(units)) => {
-                if units.is_empty() {
-                    let _ = doc.remove_child(nid, child);
-                } else if let Some(prev) = last_text {
-                    let mut merged = doc.text_content_units(prev);
-                    merged.extend_from_slice(&units);
-                    let _ = doc.set_text_content_units(prev, &merged);
-                    let _ = doc.remove_child(nid, child);
-                } else {
-                    last_text = Some(child);
-                }
-            }
-            _ => {
-                last_text = None;
-                normalize_subtree(doc, child);
-            }
-        }
-    }
-}
-
 /// Handles the ids owned by this module; `None` means "not mine".
 #[allow(clippy::too_many_arguments)]
 pub(super) fn call_extended(
@@ -52,16 +25,12 @@ pub(super) fn call_extended(
     host_state: &Arc<Mutex<NativeHostState>>,
     vm: &mut super::Vm,
 ) -> Option<Value> {
-    // Document-level factories do not need a node receiver (the document
-    // object is not a wrapped node in this VM).
     if let Some(value) =
         super::dom_factories::call_factory(id, this_val, args, node_proto, doc_mutex, &mut vm.heap)
     {
         return Some(value);
     }
     if id == 1244 {
-        // Debug mirror of the live listener table (the Boa-era
-        // __megi_listeners array): one entry per registered callback.
         let mut funcs: Vec<Value> = Vec::new();
         {
             let st = host_state.lock().unwrap_or_else(PoisonError::into_inner);
@@ -107,7 +76,48 @@ pub(super) fn call_extended(
     }
     let heap = &mut vm.heap;
     Some(match id {
-        377 | 378 | 379 | 460 | 461 => {
+        1261 => {
+            let doc = lock();
+            if doc.try_node(nid).is_some_and(|n| {
+                matches!(
+                    n.kind,
+                    NodeKind::Text(_)
+                        | NodeKind::Comment(_)
+                        | NodeKind::ProcessingInstruction { .. }
+                )
+            }) {
+                return Some(Value::Undefined);
+            }
+            let count = doc
+                .children_ids(nid)
+                .filter(|&cid| doc.try_node(cid).and_then(|n| n.as_element()).is_some())
+                .count();
+            Value::Int(count as i32)
+        }
+        1262 => {
+            let doc = lock();
+            if doc.try_node(nid).is_some_and(|n| {
+                matches!(
+                    n.kind,
+                    NodeKind::Text(_)
+                        | NodeKind::Comment(_)
+                        | NodeKind::ProcessingInstruction { .. }
+                )
+            }) {
+                return Some(Value::Undefined);
+            }
+            let last = doc
+                .children_ids(nid)
+                .filter(|&cid| doc.try_node(cid).and_then(|n| n.as_element()).is_some())
+                .last();
+            wrap_opt(last, node_proto, heap)
+        }
+        1265 => {
+            // DOM 4.4 isSameNode(other): identity of the underlying node.
+            let other = args.first().and_then(|v| node_from(*v, heap));
+            Value::Bool(other == Some(nid))
+        }
+        377 | 378 | 379 | 460 | 461 | 1263 | 1264 => {
             // WHATWG DOM §4.4: sibling/parent accessors, with the element-only
             // variants skipping text and comment nodes.
             let doc = lock();
@@ -117,7 +127,7 @@ pub(super) fn call_extended(
                 379 => node
                     .parent
                     .filter(|&parent| doc.try_node(parent).and_then(|n| n.as_element()).is_some()),
-                460 => next_element_sibling(&doc, nid),
+                460 | 1263 => next_element_sibling(&doc, nid),
                 _ => previous_element_sibling(&doc, nid),
             });
             drop(doc);
@@ -191,6 +201,12 @@ pub(super) fn call_extended(
                                 let value_key = heap.intern("value");
                                 let value_val = heap.intern(&a.value_str());
                                 heap.set_prop(entry, value_key, Value::Str(value_val));
+                                // DOM 4.9: Attr is a node (type 2) whose
+                                // localName is its name.
+                                let type_key = heap.intern("nodeType");
+                                heap.set_prop(entry, type_key, Value::Int(2));
+                                let local_key = heap.intern("localName");
+                                heap.set_prop(entry, local_key, Value::Str(name_val));
                                 Value::Obj(entry)
                             })
                             .collect()
@@ -219,7 +235,7 @@ pub(super) fn call_extended(
             // DOM 4.4 Node.normalize(): merge adjacent Text children and
             // drop empty ones, recursively.
             let mut doc = lock();
-            normalize_subtree(&mut doc, nid);
+            super::dom_node_misc::normalize_subtree(&mut doc, nid);
             Value::Undefined
         }
         1252 | 1253 => {
@@ -251,6 +267,8 @@ pub(super) fn call_extended(
                     heap.set_prop(attr, value_key, Value::Str(value_val));
                     let type_key = heap.intern("nodeType");
                     heap.set_prop(attr, type_key, Value::Int(2));
+                    let local_key = heap.intern("localName");
+                    heap.set_prop(attr, local_key, Value::Str(name_val));
                     Value::Obj(attr)
                 }
                 None => Value::Null,

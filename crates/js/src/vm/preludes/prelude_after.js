@@ -1539,6 +1539,31 @@ if (typeof Element !== 'undefined' && Element.prototype &&
     parent.removeChild(this);
   };
 }
+// Document-level ParentNode/Node members the plain document object lacks:
+// children already exists, so the rest derives from it.
+if (typeof document !== 'undefined' && typeof document.children !== 'undefined') {
+  if (typeof document.childElementCount === 'undefined') {
+    Object.defineProperty(document, 'childElementCount', {
+      configurable: true,
+      get: function () { return this.children.length; }
+    });
+  }
+  if (typeof document.lastElementChild === 'undefined') {
+    Object.defineProperty(document, 'lastElementChild', {
+      configurable: true,
+      get: function () {
+        var kids = this.children;
+        return kids.length ? kids[kids.length - 1] : null;
+      }
+    });
+  }
+  // Document does not implement NonDocumentTypeChildNode: the element
+  // sibling accessors must not resolve on it at all.
+  Object.defineProperty(document, 'nextElementSibling', { value: undefined, configurable: true });
+  Object.defineProperty(document, 'previousElementSibling', { value: undefined, configurable: true });
+  document.getRootNode = function () { return document; };
+  document.isSameNode = function (other) { return other === document; };
+}
 // F7-A11Y (partial): deterministic accessibility snapshot for embedders.
 // Roles and accessible names for the common HTML semantics; the browser
 // crate's AccessKit backend consumes its own richer tree.

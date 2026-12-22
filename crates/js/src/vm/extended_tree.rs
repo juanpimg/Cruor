@@ -8,7 +8,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 use megi_core::{Document, NodeId};
 
 use super::Vm;
-use super::dom_host_state::{NativeHostState, node_from, wrap_node};
+use super::dom_host_state::{NativeHostState, node_from, prop_by_name, wrap_node};
 use super::dom_interfaces::throw_named;
 use super::dom_interfaces::wrap_node_in;
 use super::dom_node_misc::wrap_opt;
@@ -234,10 +234,24 @@ pub(super) fn call_extended_tree(
             Value::Undefined
         }
         344 => {
+            // DOM 4.4 getRootNode(options): stop at a shadow root unless
+            // composed, in which case the walk crosses to its host.
+            let composed = match args.first().copied() {
+                Some(Value::Obj(opts)) => {
+                    prop_by_name(opts, "composed", heap).is_some_and(|v| v.to_bool(heap))
+                }
+                _ => false,
+            };
             let doc = lock();
             let mut root = nid;
-            while let Some(parent) = doc.try_node(root).and_then(|n| n.parent) {
-                root = parent;
+            loop {
+                if let Some(parent) = doc.try_node(root).and_then(|n| n.parent) {
+                    root = parent;
+                } else if composed && let Some(host) = doc.shadow_host(root) {
+                    root = host;
+                } else {
+                    break;
+                }
             }
             wrap_node_in(&doc, root, node_proto, heap)
         }

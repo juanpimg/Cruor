@@ -345,6 +345,18 @@ fn call_node(
         }
         322 => {
             let doc = lock();
+            // ParentNode is implemented by Element, Document, DocumentFragment
+            // and ShadowRoot only: Text/Comment expose no `children`.
+            if doc.try_node(nid).is_some_and(|n| {
+                matches!(
+                    n.kind,
+                    NodeKind::Text(_)
+                        | NodeKind::Comment(_)
+                        | NodeKind::ProcessingInstruction { .. }
+                )
+            }) {
+                return Value::Undefined;
+            }
             let children: Vec<Value> = doc
                 .children_ids(nid)
                 .filter(|&cid| doc.try_node(cid).and_then(|n| n.as_element()).is_some())

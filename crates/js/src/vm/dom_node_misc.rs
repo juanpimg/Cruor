@@ -194,3 +194,30 @@ pub(super) fn named_node_map_method(
         _ => None,
     }
 }
+
+/// Merges adjacent Text children of `nid` (and recursively its subtrees),
+/// removing empty Text nodes (DOM 4.4 normalize).
+pub(super) fn normalize_subtree(doc: &mut Document, nid: NodeId) {
+    let children: Vec<NodeId> = doc.children_ids(nid).collect();
+    let mut last_text: Option<NodeId> = None;
+    for child in children {
+        match doc.try_node(child).map(|n| n.kind.clone()) {
+            Some(NodeKind::Text(units)) => {
+                if units.is_empty() {
+                    let _ = doc.remove_child(nid, child);
+                } else if let Some(prev) = last_text {
+                    let mut merged = doc.text_content_units(prev);
+                    merged.extend_from_slice(&units);
+                    let _ = doc.set_text_content_units(prev, &merged);
+                    let _ = doc.remove_child(nid, child);
+                } else {
+                    last_text = Some(child);
+                }
+            }
+            _ => {
+                last_text = None;
+                normalize_subtree(doc, child);
+            }
+        }
+    }
+}
