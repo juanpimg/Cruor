@@ -8,7 +8,9 @@
 //!
 //! Golden regenerated on 2026-12-03 after rounding vertical font metrics to whole CSS
 //! pixels like Chromium; against headless Chrome the mean difference improved from
-//! 1.912 to 1.004.
+//! 1.912 to 1.004. Restamped 2026-12-22 after later glyph-rasterization work: md5
+//! d389c45a7365dbe846c07eb9f9b10712 -> ed5274aa641091a3b12a441bfa4ca292, 8686 of
+//! 786432 px differ, text-only bbox x[76,693] y[3,74].
 
 use std::path::Path;
 
