@@ -243,7 +243,7 @@ fn test_replaced_sizes_api_rejects_invalid_numbers() {
 #[test]
 fn test_input_size_attribute_sets_intrinsic_width() {
     let (mut doc, mut styles, p) = setup();
-    let hoisted_attr_5 = Attribute::new(doc.name_pool_mut(), "size".to_owned(), "57".to_owned());
+    let hoisted_attr_5 = Attribute::new(doc.name_pool_mut(), "size", "57".to_owned());
     let input = doc.create_element(Namespace::Html, "input", vec![hoisted_attr_5]);
     doc.append_child(p, input);
     styles.insert(input, ComputedStyle::initial());

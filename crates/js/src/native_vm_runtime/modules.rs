@@ -56,6 +56,7 @@ fn module_eval_error(rt: &DomRuntime, error: crate::vm::token::VmError) -> JsErr
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) fn eval_module_graph(
     rt: &mut DomRuntime,
     source: &str,

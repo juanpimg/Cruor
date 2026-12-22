@@ -49,6 +49,12 @@ pub struct NamePool {
     recent_count: u8,
 }
 
+impl Default for NamePool {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl NamePool {
     /// Creates an empty pool (the empty name is id 0).
     pub fn new() -> Self {

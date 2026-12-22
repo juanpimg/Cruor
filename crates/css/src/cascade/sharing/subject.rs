@@ -38,23 +38,6 @@ fn subject_mix(hash: &mut u64, word: u64) {
         .wrapping_mul(0x9e37_79b9_7f4a_7c15);
 }
 
-fn subject_text(hash: &mut u64, value: &str) {
-    let bytes = value.as_bytes();
-    let (chunks, remainder) = bytes.as_chunks::<8>();
-    for chunk in chunks {
-        subject_mix(hash, u64::from_le_bytes(*chunk));
-    }
-    if !remainder.is_empty() {
-        let mut tail = [0u8; 8];
-        tail[..remainder.len()].copy_from_slice(remainder);
-        subject_mix(
-            hash,
-            u64::from_le_bytes(tail) ^ ((remainder.len() as u64) << 56),
-        );
-    }
-    subject_mix(hash, 0xff);
-}
-
 fn subject_units(hash: &mut u64, units: &[u16]) {
     let (chunks, remainder) = units.as_chunks::<4>();
     for chunk in chunks {
