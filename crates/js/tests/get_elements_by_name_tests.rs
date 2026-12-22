@@ -13,7 +13,7 @@
 //! `https://github.com/#…` load evaluates the `||` branch; with the method absent Boa
 //! raises `TypeError: not a callable function` and the caller's promise rejects.
 
-#![cfg(all(feature = "js", feature = "boa-tests"))]
+#![cfg(feature = "js")]
 
 use megi_core::{Attribute, Document, Namespace};
 
@@ -25,30 +25,29 @@ use megi_js::runtime::JsRuntime;
 /// (the HTML §3.1.7 algorithm only collects HTML elements).
 fn runtime_with_named_controls() -> JsRuntime {
     let mut document = Document::new();
+    // Attribute names live in the document's NamePool (#INTERN), so each
+    // attribute is built before the element borrow starts.
+    fn attr(document: &mut Document, name: &str, value: &str) -> Attribute {
+        Attribute::new(document.name_pool_mut(), name, value)
+    }
     let html = document.create_element(Namespace::Html, "html", vec![]);
     let body = document.create_element(Namespace::Html, "body", vec![]);
-    let first = document.create_element(
-        Namespace::Html,
-        "input",
-        vec![Attribute::new("name", "q"), Attribute::new("value", "one")],
-    );
-    let second = document.create_element(
-        Namespace::Html,
-        "input",
-        vec![Attribute::new("name", "q"), Attribute::new("value", "two")],
-    );
-    let solo = document.create_element(
-        Namespace::Html,
-        "input",
-        vec![Attribute::new("name", "solo")],
-    );
-    let upper =
-        document.create_element(Namespace::Html, "input", vec![Attribute::new("name", "Q")]);
-    let foreign = document.create_element(
-        Namespace::Svg,
-        "linearGradient",
-        vec![Attribute::new("name", "q")],
-    );
+    let first_attrs = vec![
+        attr(&mut document, "name", "q"),
+        attr(&mut document, "value", "one"),
+    ];
+    let first = document.create_element(Namespace::Html, "input", first_attrs);
+    let second_attrs = vec![
+        attr(&mut document, "name", "q"),
+        attr(&mut document, "value", "two"),
+    ];
+    let second = document.create_element(Namespace::Html, "input", second_attrs);
+    let solo_attrs = vec![attr(&mut document, "name", "solo")];
+    let solo = document.create_element(Namespace::Html, "input", solo_attrs);
+    let upper_attrs = vec![attr(&mut document, "name", "Q")];
+    let upper = document.create_element(Namespace::Html, "input", upper_attrs);
+    let foreign_attrs = vec![attr(&mut document, "name", "q")];
+    let foreign = document.create_element(Namespace::Svg, "linearGradient", foreign_attrs);
     document.append_child(document.root(), html);
     document.append_child(html, body);
     for node in [first, second, solo, upper, foreign] {
