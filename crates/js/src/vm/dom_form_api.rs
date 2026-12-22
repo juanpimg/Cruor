@@ -192,7 +192,7 @@ pub(super) fn handle_form_api(
                 let vv = vm.heap.intern(&default_value);
                 vm.heap.set_prop(wobj, vk, Value::Str(vv));
                 if tag == "input" {
-                    let ck = vm.heap.intern("checked");
+                    let ck = vm.heap.intern("__checked");
                     let checked = has_attr(&guard, child, "checked");
                     vm.heap.set_prop(wobj, ck, Value::Bool(checked));
                 }

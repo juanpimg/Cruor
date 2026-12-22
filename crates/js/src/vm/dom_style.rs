@@ -236,9 +236,15 @@ pub(super) fn handle_style(
     match id {
         613 => Value::Int(decls.len() as i32),
         1111 => {
-            let index = args.first().map_or(0, |v| v.to_i32(heap)).max(0) as usize;
-            let name = decls.get(index).map_or("", |(k, _, _)| k.as_str());
-            Value::Str(heap.intern(name))
+            // CSSOM 6.6.1 item(index): null outside [0, length).
+            let raw = args.first().map_or(0, |v| v.to_i32(heap));
+            if raw < 0 {
+                return Value::Null;
+            }
+            match decls.get(raw as usize) {
+                Some((k, _, _)) => Value::Str(heap.intern(k)),
+                None => Value::Null,
+            }
         }
         800..=861 => {
             let property = native_property(id);

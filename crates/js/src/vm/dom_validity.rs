@@ -78,7 +78,8 @@ fn input_type(doc: &Document, nid: NodeId) -> String {
 /// content attribute (script assignment does not reflect to attributes).
 fn checked_state(doc: &Document, nid: NodeId, wrapper: Option<ObjId>, heap: &mut Heap) -> bool {
     if let Some(obj) = wrapper
-        && let Some(value) = own_prop(heap, obj, "checked")
+        && let Some(value) =
+            own_prop(heap, obj, "__checked").or_else(|| own_prop(heap, obj, "checked"))
     {
         return value.to_bool(heap);
     }

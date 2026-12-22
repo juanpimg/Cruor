@@ -1011,6 +1011,49 @@ if (typeof document !== 'undefined' && typeof document.createElement === 'functi
     document.createElement = validated;
   })();
 }
+// WebIDL boolean reflection: input.checked coerces to boolean and keeps a
+// shadow (__checked) so the content attribute stays the default.
+if (typeof HTMLInputElement === 'function' && HTMLInputElement.prototype &&
+    typeof Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'checked') === 'undefined') {
+  Object.defineProperty(HTMLInputElement.prototype, 'checked', {
+    configurable: true,
+    get: function () {
+      return Object.prototype.hasOwnProperty.call(this, '__checked')
+        ? !!this.__checked
+        : this.hasAttribute('checked');
+    },
+    set: function (value) { this.__checked = !!value; }
+  });
+}
+// Storage key(index): the map has no order, so insertion order is mirrored
+// here by wrapping the mutators (HTML 12.2).
+['localStorage', 'sessionStorage'].forEach(function (name) {
+  var storage = typeof globalThis[name] !== 'undefined' ? globalThis[name] : null;
+  if (!storage || typeof storage.key === 'function') { return; }
+  var order = [];
+  var set = storage.setItem;
+  var remove = storage.removeItem;
+  var clear = storage.clear;
+  storage.setItem = function (key, value) {
+    var k = String(key);
+    if (order.indexOf(k) < 0) { order.push(k); }
+    return set.call(storage, k, value);
+  };
+  storage.removeItem = function (key) {
+    var k = String(key);
+    var at = order.indexOf(k);
+    if (at >= 0) { order.splice(at, 1); }
+    return remove.call(storage, k);
+  };
+  storage.clear = function () {
+    order.length = 0;
+    return clear.call(storage);
+  };
+  storage.key = function (index) {
+    var i = Number(index) | 0;
+    return i >= 0 && i < order.length ? order[i] : null;
+  };
+});
 if (typeof Element !== 'undefined' && Element.prototype) {
     ['offsetTop','offsetLeft','scrollTop','scrollLeft'].forEach(function (p) {
       if (typeof Object.getOwnPropertyDescriptor(Element.prototype, p) === 'undefined') {

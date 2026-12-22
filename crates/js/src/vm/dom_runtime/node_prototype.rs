@@ -28,6 +28,7 @@ pub(super) fn install_node_prototype(heap: &mut Heap, global_obj: ObjId) -> ObjI
         ("nodeName", Some(321), None),
         ("nodeType", Some(376), None),
         ("children", Some(322), None),
+        ("attributes", Some(1242), None),
         ("parentNode", Some(323), None),
         ("firstChild", Some(324), None),
         ("nextSibling", Some(325), None),

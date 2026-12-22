@@ -115,6 +115,33 @@ pub(super) fn call_extended(
                 .collect();
             Value::Obj(heap.alloc_array(wrapped))
         }
+        1242 => {
+            // Element.attributes as a snapshot NamedNodeMap: an array of
+            // {name, value} entries (arrays expose length/item/index/iterator).
+            let entries: Vec<Value> = {
+                let doc = lock();
+                doc.try_node(nid)
+                    .and_then(|n| n.as_element())
+                    .map(|e| {
+                        e.attributes
+                            .iter()
+                            .map(|a| {
+                                let entry = heap.alloc_object(None);
+                                let name = doc.name_str(a.local_name).to_owned();
+                                let name_key = heap.intern("name");
+                                let name_val = heap.intern(&name);
+                                heap.set_prop(entry, name_key, Value::Str(name_val));
+                                let value_key = heap.intern("value");
+                                let value_val = heap.intern(&a.value_str());
+                                heap.set_prop(entry, value_key, Value::Str(value_val));
+                                Value::Obj(entry)
+                            })
+                            .collect()
+                    })
+                    .unwrap_or_default()
+            };
+            Value::Obj(heap.alloc_array(entries))
+        }
         1237 => Value::Bool({
             let doc = lock();
             doc.try_node(nid)

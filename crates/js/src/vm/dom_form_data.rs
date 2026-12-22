@@ -209,7 +209,10 @@ pub(super) fn create_form_data(
                 .and_then(|obj| prop_by_name(obj, "__currentValue", heap))
                 .map(|v| v.format(heap));
             let current_checked = wrapped_obj
-                .and_then(|obj| prop_by_name(obj, "checked", heap))
+                .and_then(|obj| {
+                    prop_by_name(obj, "__checked", heap)
+                        .or_else(|| prop_by_name(obj, "checked", heap))
+                })
                 .map(|v| v.to_bool(heap));
             match tag.as_str() {
                 "textarea" => entries.push((
