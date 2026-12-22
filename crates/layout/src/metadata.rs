@@ -24,7 +24,7 @@ pub(crate) fn finalize_layout_metadata(
     fragments: &FragmentTree,
     is_root: bool,
 ) {
-    let Some(fragment) = fragments.nodes().first() else {
+    let Some(fragment) = fragments.root() else {
         // No fragment tree (empty document): the root still owns the stacking
         // context paint starts from.
         root.establishes_stacking_context = is_root;

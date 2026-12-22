@@ -223,8 +223,8 @@ impl FragmentTree {
     }
 
     /// In-flow root fragments.
-    pub(crate) fn nodes(&self) -> &[Fragment] {
-        &self.nodes
+    pub(crate) fn root(&self) -> Option<&Fragment> {
+        self.nodes.first()
     }
 
     /// Hoisted out-of-flow fragments, in the pre-order they were laid out.

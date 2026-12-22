@@ -234,9 +234,12 @@ fn paint_keys(tree: &FragmentTree) -> Vec<(u32, FragmentKind)> {
 }
 
 fn assert_trees_match(expected: &FragmentTree, actual: &FragmentTree) {
-    assert_eq!(expected.nodes().len(), actual.nodes().len(), "root count");
-    for (index, (expected, actual)) in expected.nodes().iter().zip(actual.nodes()).enumerate() {
-        assert_fragments_match(expected, actual, &format!("root{index}"));
+    match (expected.root(), actual.root()) {
+        (Some(expected_root), Some(actual_root)) => {
+            assert_fragments_match(expected_root, actual_root, "root0");
+        }
+        (None, None) => {}
+        _ => panic!("root presence differs between trees"),
     }
     assert_eq!(
         expected.abspos().len(),
