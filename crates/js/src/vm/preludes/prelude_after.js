@@ -1287,6 +1287,64 @@ if (typeof HTMLAnchorElement === 'function' && HTMLAnchorElement.prototype) {
             if (!this.hasAttribute || !this.hasAttribute('href')) { return ''; }
             var base = typeof location !== 'undefined' ? String(location.href) : 'about:blank';
             return new URL(String(this.getAttribute('href')), base)[name];
+          },
+          set: function (value) {
+            var base = typeof location !== 'undefined' ? String(location.href) : 'about:blank';
+            if (!this.hasAttribute || !this.hasAttribute('href')) { return; }
+            var parts = new URL(String(this.getAttribute('href')), base);
+            var text = String(value);
+            var out = parts.href;
+            if (name === 'hash' || name === 'search') {
+              var marker = name === 'hash' ? '#' : '?';
+              var hash_at = out.indexOf('#');
+              var search_at = out.indexOf('?');
+              var cut = name === 'hash'
+                ? (hash_at < 0 ? out.length : hash_at)
+                : (search_at < 0 ? (hash_at < 0 ? out.length : hash_at) : search_at);
+              var head = out.substring(0, cut);
+              var tail = name === 'hash' ? parts.search : '';
+              if (name === 'hash' && search_at >= 0 && hash_at >= 0) { tail = parts.search; }
+              if (text === '') { out = head + (name === 'search' ? parts.hash : ''); }
+              else {
+                if (text.charAt(0) !== marker) { text = marker + text; }
+                out = name === 'hash'
+                  ? head + tail + text
+                  : head + text + parts.hash;
+              }
+            } else if (name === 'pathname') {
+              var pre = parts.origin === 'null' ? parts.protocol : parts.origin;
+              out = pre + (text.charAt(0) === '/' ? text : '/' + text) + parts.search + parts.hash;
+            } else {
+              var protocol = name === 'protocol' ? text : parts.protocol;
+              if (protocol.charAt(protocol.length - 1) !== ':') { protocol += ':'; }
+              var hostname = parts.hostname;
+              var port = parts.port;
+              if (name === 'hostname') { hostname = text.toLowerCase(); }
+              if (name === 'host') {
+                var bits = text.toLowerCase().split(':');
+                hostname = bits[0];
+                port = bits.length > 1 ? bits[1] : '';
+              }
+              if (name === 'port') { port = text; }
+              if ((protocol === 'http:' && port === '80') ||
+                  (protocol === 'https:' && port === '443')) { port = ''; }
+              // Keep the original userinfo verbatim: the parser may not
+              // expose it in href or username/password for every input.
+              var credentials = '';
+              if (parts.username) {
+                credentials = parts.username + (parts.password ? ':' + parts.password : '') + '@';
+              } else {
+                var source = String(this.getAttribute('href'));
+                var scheme_at = source.indexOf('//');
+                var at_sign = source.indexOf('@');
+                if (scheme_at >= 0 && at_sign > scheme_at) {
+                  credentials = source.substring(scheme_at + 2, at_sign + 1);
+                }
+              }
+              out = protocol + '//' + credentials + hostname + (port ? ':' + port : '') +
+                parts.pathname + parts.search + parts.hash;
+            }
+            this.setAttribute('href', out);
           }
         });
       });
