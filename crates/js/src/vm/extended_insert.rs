@@ -11,7 +11,7 @@ use super::Vm;
 use super::dom_host_state::{NativeHostState, node_from};
 use super::dom_interfaces::throw_named;
 use super::extended_tree::insertion_roots;
-use super::value::Value;
+use super::value::{ObjId, Value};
 
 /// `Vm` handle to queue callbacks directly).
 fn queue_dialog_event(host_state: &Arc<Mutex<NativeHostState>>, nid: NodeId, ty: &'static str) {
@@ -101,12 +101,18 @@ pub(super) fn call_extended_insert(
     id: u16,
     nid: NodeId,
     args: &[Value],
+    node_proto: ObjId,
     doc_mutex: &Arc<Mutex<Document>>,
     host_state: &Arc<Mutex<NativeHostState>>,
     vm: &mut Vm,
 ) -> Option<Value> {
     if matches!(id, 602 | 1235 | 1236) && adjacent_rejected(nid, args, doc_mutex, vm) {
         return Some(Value::Undefined);
+    }
+    if id == 330 {
+        return Some(append_child(
+            nid, args, node_proto, doc_mutex, host_state, vm,
+        ));
     }
     let lock = || doc_mutex.lock().unwrap_or_else(PoisonError::into_inner);
     let heap = &mut vm.heap;
@@ -357,4 +363,88 @@ pub(super) fn call_extended_insert(
         }
         _ => return None,
     })
+}
+
+/// WHATWG DOM 4.2.3 appendChild: pre-inserts child (a fragment moves its
+/// children), upgrades the wrapper prototype and queues connected callbacks;
+/// hierarchy failures are thrown instead of silently dropped.
+fn append_child(
+    nid: NodeId,
+    args: &[Value],
+    node_proto: ObjId,
+    doc_mutex: &Arc<Mutex<Document>>,
+    host_state: &Arc<Mutex<NativeHostState>>,
+    vm: &mut Vm,
+) -> Value {
+    let lock = || doc_mutex.lock().unwrap_or_else(PoisonError::into_inner);
+    let heap = &mut vm.heap;
+    let Some(child_val) = args.first().copied() else {
+        return Value::Undefined;
+    };
+    if let Some(cid) = node_from(child_val, heap) {
+        let mut doc = lock();
+        // Fragment insertions move children: capture roots first.
+        let roots: Vec<NodeId> = if matches!(
+            doc.try_node(cid).map(|n| &n.kind),
+            Some(megi_core::NodeKind::DocumentFragment)
+        ) {
+            doc.children_ids(cid).collect()
+        } else {
+            vec![cid]
+        };
+        // WHATWG DOM §4.2.3: appendChild pre-inserts before null, so a
+        // DocumentFragment inserts its children. Hierarchy failures must
+        // reach the caller (a caught exception), never be dropped.
+        if let Err(error) = doc.insert_node(nid, cid, None) {
+            drop(doc);
+            throw_named(vm, "HierarchyRequestError", &error.to_string());
+            return Value::Undefined;
+        }
+        // Upgrading candidates adopt their prototype on insert (§4.13.5).
+        let tag = doc
+            .try_node(cid)
+            .and_then(|node| node.as_element())
+            .map(|element| doc.name_str(element.local_name).to_ascii_lowercase());
+        if let Some(tag) = tag
+            && let Some(proto) = super::dom_interfaces::tag_prototype(heap, node_proto, &tag)
+            && let Value::Obj(wrapper) =
+                super::dom_interfaces::wrap_node_in(&doc, cid, node_proto, heap)
+            && heap.object(wrapper).and_then(|object| object.proto) != Some(proto)
+            && let Some(object) = heap.object_mut(wrapper)
+        {
+            object.proto = Some(proto);
+        }
+        super::dom_upgrade::queue_connected(&doc, &roots, host_state);
+        #[cfg(feature = "native-vm")]
+        if let Some(el) = doc.try_node(cid).and_then(|n| n.as_element())
+            && doc.name_str(el.local_name).eq_ignore_ascii_case("script")
+            && el.get_attribute(&doc, "nomodule").is_none()
+        {
+            let src = el.get_attribute(&doc, "src");
+            let is_module = el
+                .get_attribute(&doc, "type")
+                .is_some_and(|t| t.eq_ignore_ascii_case("module"));
+            let integrity = el.get_attribute(&doc, "integrity");
+            let text = if src.is_none() {
+                doc.text_content(cid)
+            } else {
+                String::new()
+            };
+            drop(doc);
+            host_state
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .pending_scripts
+                .push(crate::host::PendingScript {
+                    node: cid,
+                    src,
+                    text,
+                    is_module,
+                    integrity,
+                });
+        }
+    }
+    #[cfg(not(feature = "native-vm"))]
+    let _ = host_state;
+    child_val
 }

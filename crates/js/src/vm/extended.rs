@@ -43,9 +43,9 @@ pub(super) fn call_extended(
     ) {
         return Some(value);
     }
-    if let Some(value) =
-        super::extended_insert::call_extended_insert(id, nid, args, doc_mutex, host_state, vm)
-    {
+    if let Some(value) = super::extended_insert::call_extended_insert(
+        id, nid, args, node_proto, doc_mutex, host_state, vm,
+    ) {
         return Some(value);
     }
     let heap = &mut vm.heap;
