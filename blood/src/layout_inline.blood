@@ -29,8 +29,11 @@ fn push_space(mut tokens: Vec<Token>, style: Style, group: u64) {
 
 fn tokenize_text(text: str, style: Style, group: u64, dy: i64, mut tokens: Vec<Token>) {
     let flat = text.replace("\r", " ").replace("\n", " ").replace("\t", " ")
+    // text-transform is applied before measurement, so wrapping, run widths
+    // and painting all see the same transformed text.
+    let shown = transform_text(flat, style.text_transform)
     let pending = false
-    for part in flat.split(" ") {
+    for part in shown.split(" ") {
         if part.len() == 0 {
             pending = true
             continue
@@ -44,7 +47,7 @@ fn tokenize_text(text: str, style: Style, group: u64, dy: i64, mut tokens: Vec<T
         // the space. Trailing whitespace is handled after the loop.
         pending = true
     }
-    if pending && flat.ends_with(" ") {
+    if pending && shown.ends_with(" ") {
         push_space(mut tokens, style, group)
     }
 }
@@ -55,8 +58,33 @@ fn inline_chrome(st: Style) -> bool {
         || st.border.horizontal() > 0 || st.border.vertical() > 0
 }
 
-fn collect_tokens(d: Dom, styles: Vec<Style>, node: u64, group: u64, dy: i64, shrink: bool, mut groups: Vec<Style>, mut tokens: Vec<Token>) {
-    let st = styles[node]
+// Number of <q> elements on the path to `node`, including itself: 1 for the
+// outermost quote, 2 for one nested inside it, ... CSS `quotes` defaults.
+fn quote_depth(d: Dom, node: u64) -> u64 {
+    let n: u64 = 0
+    let p = node
+    while p != NO_PARENT {
+        if d.kind(p) == .Element && d.tag(p) == "q" {
+            n += 1
+        }
+        p = d.parent(p)
+    }
+    n
+}
+
+fn quote_token(mut tokens: Vec<Token>, open: bool, depth: u64, st: Style, group: u64) {
+    let text = if depth % 2 == 1 {
+        if open { "\u{201C}" } else { "\u{201D}" }
+    } else if open {
+        "\u{2018}"
+    } else {
+        "\u{2019}"
+    }
+    tokens.push(Token { text, style: st, group, dy: 0, extra: 0, atom: NO_BOX })
+}
+
+fn collect_tokens(d: Dom, styles: Vec<Style>, node: u64, group: u64, dy: i64, shrink: bool, cb_width: u64, mut groups: Vec<Style>, mut tokens: Vec<Token>) {
+    let st = Style.resolve(styles[node], cb_width)
     if d.kind(node) == .Text {
         let ts = st
         if shrink {
@@ -94,6 +122,8 @@ fn collect_tokens(d: Dom, styles: Vec<Style>, node: u64, group: u64, dy: i64, sh
     }
     let next_dy = dy
     let next_shrink = shrink
+    let is_q = d.kind(node) == .Element && d.tag(node) == "q"
+    let q_depth = if is_q { quote_depth(d, node) } else { 0 }
     if d.kind(node) == .Element {
         let tag = d.tag(node)
         if tag == "sup" {
@@ -108,8 +138,15 @@ fn collect_tokens(d: Dom, styles: Vec<Style>, node: u64, group: u64, dy: i64, sh
     if d.kind(node) == .Element && !is_block_level(st) && st.margin.left > 0 {
         tokens.push(Token { text: "", style: st, group, dy: 0, extra: st.margin.left, atom: NO_BOX })
     }
+    // <q> generates its opening quote as inline content before its children.
+    if is_q {
+        quote_token(mut tokens, true, q_depth, st, next_group)
+    }
     for i in 0..d.child_count(node) {
-        collect_tokens(d, styles, d.child(node, i), next_group, next_dy, next_shrink, mut groups, mut tokens)
+        collect_tokens(d, styles, d.child(node, i), next_group, next_dy, next_shrink, cb_width, mut groups, mut tokens)
+    }
+    if is_q {
+        quote_token(mut tokens, false, q_depth, st, next_group)
     }
     if d.kind(node) == .Element && !is_block_level(st) && st.margin.right > 0 {
         tokens.push(Token { text: "", style: st, group, dy: 0, extra: st.margin.right, atom: NO_BOX })
@@ -200,7 +237,7 @@ fn content_extent(d: Dom, styles: Vec<Style>, node: u64, avail: u64, res: Resour
 // Shrink-to-fit: min(max(min-content, available), max-content); the second
 // value is the containing-block width to pass to layout_node.
 fn inline_block_metrics(d: Dom, styles: Vec<Style>, node: u64, avail: u64, res: Resources) -> (u64, u64) {
-    let st = styles[node]
+    let st = Style.resolve(styles[node], avail)
     let pad_border = st.padding.horizontal() + st.border.horizontal()
     let chrome = st.margin.horizontal() + pad_border
     if st.width > 0 {
@@ -264,7 +301,7 @@ fn layout_lines(mut l: Layout, d: Dom, styles: Vec<Style>, parent_box: u64, toke
         }
         if t_atom != NO_BOX {
             if d.kind(t_atom) == .Element && d.tag(t_atom) == "img" {
-                let ist = styles[t_atom]
+                let ist = Style.resolve(styles[t_atom], max_w)
                 let natural = image_atom_outer(l, d, t_atom, ist)
                 if !no_wrap && cur_x > x && cur_x + natural > x + limit {
                     if cur_group > 0 {
@@ -289,8 +326,8 @@ fn layout_lines(mut l: Layout, d: Dom, styles: Vec<Style>, parent_box: u64, toke
                 if ih > line_h { line_h = ih }
                 continue
             }
-            let ast = styles[t_atom]
             let avail = if no_wrap { 1000000 } else if x + limit > cur_x { x + limit - cur_x } else { 1 }
+            let ast = Style.resolve(styles[t_atom], avail)
             let outer = inline_block_width(d, styles, t_atom, avail, l.res)
             if !no_wrap && cur_x > x && cur_x + outer > x + limit {
                 if cur_group > 0 {
