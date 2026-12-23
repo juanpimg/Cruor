@@ -29,5 +29,9 @@ cutover; nothing here compiles Rust.
 ```sh
 tools/blood1 load .
 tools/blood1 test
+tools/blood1 build -o out
 tools/blood1 run -- fixtures/01-simple-article.html out.png 800
 ```
+
+The gate is both `blood test` and `blood build`; a green test run alone does
+not prove the binary builds.
