@@ -16,7 +16,7 @@ Líneas = `.rs` contadas en `crates/<crate>`. Dificultad: baja / media / alta / 
 | `display` | 2.175 | Contrato de display list | ninguna | baja: tipos owned `Copy` | 0 | 1 | tests de contrato |
 | `js-native` | 8.594 | Hoja sin deps del motor JS | ninguna | baja: `std` puro | 0 | 2-3 por módulo (números, bigint, regexp, texto) | suite propia de `js-native` |
 | `test_harness` | 6.624 | Gate de conformidad (html5lib, WPT CSS) | serde, serde_json | baja: reemplazar serde por codec propio | 0 | 2: runner / reporter y corpus | gate PASS actual |
-| `bench` | 3.925 | Benchmarks de parseo, estilo, layout, paint, PNG, JS | ninguna | baja | 0 | 1 | filas de `bench` y presupuestos |
+| `bench` | 3.925 | Benchmarks de parseo, estilo, layout, paint, PNG, JS | ninguna | **cerrado** (Blood) | 0 | 1 | filas de `bench` y presupuestos |
 | `html` | 17.015 | Tokenizer de 84 estados, tree builder de 21 modos, serializador | ninguna | baja: `std` puro y corpus cerrado | 1 | 4: tokenizer / tree builder / serializador / scripting y `document.write` | html5lib-tests (tokenizer y árbol 3.904/3.904) |
 | `css` | 42.518 | Tokenizer/parser CSS, selectores, cascada, `ComputedStyle`, colores, gradientes | ninguna (proptest en dev) | media: `std` puro, pero enorme y muchos subsistemas | 1 | 5: tokenizer/parser / selectores y especificidad / cascada y caché / valores y color / media, container y layers | WPT CSS Syntax y goldens de estilo |
 | `layout` | 31.315 | Box tree, BFC/IFC, tablas, flex, grid, floats, sticky | ninguna (proptest en dev) | media: `std` puro, algoritmos entrelazados | 1 | 5: box tree + block / inline (IFC) / tablas / flex / grid + posicionamiento | goldens de layout y A/B de geometría |
