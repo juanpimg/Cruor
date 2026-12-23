@@ -1,0 +1,364 @@
+namespace megi_css
+
+// RGBA color value and its CSS parser.
+// Ported from crates/css/src/properties/values/color.rs.
+//
+// Deferred: the oracle falls back to `crate::color::parse_modern` for modern
+// color functions (lab(), oklch(), color(), ...). The `color` module is not
+// ported yet, so those values currently fall through to named colors
+// (NOTES.md). Legacy forms (#hex, rgb(), rgba(), named) are complete.
+
+// RGBA Color representation (sRGB).
+@derive(Copy, Eq)
+pub struct Color {
+    pub r: u8,
+    pub g: u8,
+    pub b: u8,
+    pub a: u8,
+}
+
+pub fn Color.transparent() -> Color { Color.new(0, 0, 0, 0) }
+pub fn Color.black() -> Color { Color.new(0, 0, 0, 255) }
+pub fn Color.white() -> Color { Color.new(255, 255, 255, 255) }
+pub fn Color.red() -> Color { Color.new(255, 0, 0, 255) }
+pub fn Color.green() -> Color { Color.new(0, 128, 0, 255) }
+pub fn Color.blue() -> Color { Color.new(0, 0, 255, 255) }
+
+pub fn Color.new(r: u8, g: u8, b: u8, a: u8) -> Color {
+    Color { r, g, b, a }
+}
+
+// Parses a CSS color string (#rgb, #rrggbb, #rgba, #rrggbbaa, rgb(), named).
+pub fn Color.parse(s: str) -> Option<Color> {
+    let trimmed = s.trim()
+    if trimmed.is_empty() {
+        return .None
+    }
+    if starts_with(trimmed, "#") {
+        return Color.from_hex(own_slice(trimmed, 1, trimmed.len()))
+    }
+    // ASCII-only prefix comparison, so hostile multi-byte input cannot split a
+    // code point (the oracle's `get(..n)` guards).
+    if trimmed.len() >= 5 && region_eq_ignore_ascii_case(trimmed, 0, "rgb(") && ends_with(trimmed, ")") {
+        return Color.from_rgb_fn(own_slice(trimmed, 4, trimmed.len() - 1))
+    }
+    if trimmed.len() >= 6 && region_eq_ignore_ascii_case(trimmed, 0, "rgba(") && ends_with(trimmed, ")") {
+        return Color.from_rgb_fn(own_slice(trimmed, 5, trimmed.len() - 1))
+    }
+    // Pending: crate::color::parse_modern (see the file header).
+    Color.from_named(trimmed)
+}
+
+fn color_from_hex_pair(s: str) -> Option<u8> {
+    let v = std.num.parse_u64_radix(s, 16) catch { _ => return .None }
+    if v > 255 {
+        return .None
+    }
+    .Some(v.to_u8())
+}
+
+pub fn Color.from_hex(hex: str) -> Option<Color> {
+    // Hex digits are ASCII (CSS Color 4 section 5.2); checking before slicing
+    // keeps a value like `aé` from splitting a UTF-8 code point.
+    for i in 0..hex.len() {
+        if !is_ascii_hexdigit(hex.byte(i).to_u32()) {
+            return .None
+        }
+    }
+    if hex.len() == 3 {
+        let r = color_from_hex_pair(std.text.repeat(own_slice(hex, 0, 1), 2))?
+        let g = color_from_hex_pair(std.text.repeat(own_slice(hex, 1, 2), 2))?
+        let b = color_from_hex_pair(std.text.repeat(own_slice(hex, 2, 3), 2))?
+        .Some(Color.new(r, g, b, 255))
+    } else if hex.len() == 4 {
+        let r = color_from_hex_pair(std.text.repeat(own_slice(hex, 0, 1), 2))?
+        let g = color_from_hex_pair(std.text.repeat(own_slice(hex, 1, 2), 2))?
+        let b = color_from_hex_pair(std.text.repeat(own_slice(hex, 2, 3), 2))?
+        let a = color_from_hex_pair(std.text.repeat(own_slice(hex, 3, 4), 2))?
+        .Some(Color.new(r, g, b, a))
+    } else if hex.len() == 6 {
+        let r = color_from_hex_pair(own_slice(hex, 0, 2))?
+        let g = color_from_hex_pair(own_slice(hex, 2, 4))?
+        let b = color_from_hex_pair(own_slice(hex, 4, 6))?
+        .Some(Color.new(r, g, b, 255))
+    } else if hex.len() == 8 {
+        let r = color_from_hex_pair(own_slice(hex, 0, 2))?
+        let g = color_from_hex_pair(own_slice(hex, 2, 4))?
+        let b = color_from_hex_pair(own_slice(hex, 4, 6))?
+        let a = color_from_hex_pair(own_slice(hex, 6, 8))?
+        .Some(Color.new(r, g, b, a))
+    } else {
+        .None
+    }
+}
+
+// First occurrence of `sep`, as (before, after); None when absent.
+pub fn split_once(s: str, sep: str) -> Option<(str, str)> {
+    match (try s.find(sep)) {
+        .Ok(index) => .Some((own_slice(s, 0, index), own_slice(s, index + sep.len(), s.len()))),
+        .Err(_) => .None,
+    }
+}
+
+// One rgb()/rgba() channel: percentage or 0-255 number, clamped and rounded.
+fn parse_channel(p: str) -> Option<u8> {
+    match (try p.strip_suffix("%")) {
+        .Ok(pct) => {
+            let val: f32 = match (try std.num.parse_f32(pct.trim())) {
+                .Ok(v) => v,
+                .Err(_) => return .None,
+            }
+            if !val.is_finite() {
+                return .None
+            }
+            .Some((std.f32.clamp(val, 0.0, 100.0) / 100.0 * 255.0).round().to_u8())
+        }
+        .Err(_) => {
+            let val: f32 = match (try std.num.parse_f32(p)) {
+                .Ok(v) => v,
+                .Err(_) => return .None,
+            }
+            if !val.is_finite() {
+                return .None
+            }
+            .Some(std.f32.clamp(val, 0.0, 255.0).round().to_u8())
+        }
+    }
+}
+
+// Alpha channel: percentage or 0-1 number.
+fn parse_alpha(p: str) -> Option<u8> {
+    match (try p.strip_suffix("%")) {
+        .Ok(pct) => {
+            let val: f32 = match (try std.num.parse_f32(pct.trim())) {
+                .Ok(v) => v,
+                .Err(_) => return .None,
+            }
+            if !val.is_finite() {
+                return .None
+            }
+            .Some((std.f32.clamp(val, 0.0, 100.0) / 100.0 * 255.0).round().to_u8())
+        }
+        .Err(_) => {
+            let val: f32 = match (try std.num.parse_f32(p)) {
+                .Ok(v) => v,
+                .Err(_) => return .None,
+            }
+            if !val.is_finite() {
+                return .None
+            }
+            .Some((std.f32.clamp(val, 0.0, 1.0) * 255.0).round().to_u8())
+        }
+    }
+}
+
+pub fn Color.from_rgb_fn(inner: str) -> Option<Color> {
+    let rgb_parts: Vec<str> = []
+    let alpha_part: Option<str> = .None
+    if contains(inner, ",") {
+        if contains(inner, "/") {
+            return .None
+        }
+        for p in inner.split(",") {
+            rgb_parts.push(own(p.trim()))
+        }
+        if rgb_parts.len() == 3 {
+            alpha_part = .None
+        } else if rgb_parts.len() == 4 {
+            alpha_part = .Some(rgb_parts[3].clone())
+            rgb_parts.truncate(3)
+        } else {
+            return .None
+        }
+    } else if split_once(inner, "/") is .Some(pair) {
+        let (left, right) = pair
+        if contains(right, "/") {
+            return .None
+        }
+        for p in split_ascii_whitespace(left) {
+            rgb_parts.push(p.clone())
+        }
+        let alpha = split_ascii_whitespace(right)
+        if rgb_parts.len() != 3 || alpha.len() != 1 {
+            return .None
+        }
+        alpha_part = .Some(alpha[0].clone())
+    } else {
+        for p in split_ascii_whitespace(inner) {
+            rgb_parts.push(p.clone())
+        }
+        if rgb_parts.len() != 3 {
+            return .None
+        }
+        alpha_part = .None
+    }
+
+    let r = parse_channel(rgb_parts[0])?
+    let g = parse_channel(rgb_parts[1])?
+    let b = parse_channel(rgb_parts[2])?
+    let a: u8 = match alpha_part {
+        .Some(p) => parse_alpha(p)?,
+        .None => 255,
+    }
+    .Some(Color.new(r, g, b, a))
+}
+
+pub fn Color.from_named(name: str) -> Option<Color> {
+    let lower = to_ascii_lowercase(name)
+    match lower {
+        "aliceblue" => .Some(Color.new(240, 248, 255, 255)),
+        "antiquewhite" => .Some(Color.new(250, 235, 215, 255)),
+        "aqua" => .Some(Color.new(0, 255, 255, 255)),
+        "aquamarine" => .Some(Color.new(127, 255, 212, 255)),
+        "azure" => .Some(Color.new(240, 255, 255, 255)),
+        "beige" => .Some(Color.new(245, 245, 220, 255)),
+        "bisque" => .Some(Color.new(255, 228, 196, 255)),
+        "black" => .Some(Color.new(0, 0, 0, 255)),
+        "blanchedalmond" => .Some(Color.new(255, 235, 205, 255)),
+        "blue" => .Some(Color.new(0, 0, 255, 255)),
+        "blueviolet" => .Some(Color.new(138, 43, 226, 255)),
+        "brown" => .Some(Color.new(165, 42, 42, 255)),
+        "burlywood" => .Some(Color.new(222, 184, 135, 255)),
+        "cadetblue" => .Some(Color.new(95, 158, 160, 255)),
+        "chartreuse" => .Some(Color.new(127, 255, 0, 255)),
+        "chocolate" => .Some(Color.new(210, 105, 30, 255)),
+        "coral" => .Some(Color.new(255, 127, 80, 255)),
+        "cornflowerblue" => .Some(Color.new(100, 149, 237, 255)),
+        "cornsilk" => .Some(Color.new(255, 248, 220, 255)),
+        "crimson" => .Some(Color.new(220, 20, 60, 255)),
+        "cyan" => .Some(Color.new(0, 255, 255, 255)),
+        "darkblue" => .Some(Color.new(0, 0, 139, 255)),
+        "darkcyan" => .Some(Color.new(0, 139, 139, 255)),
+        "darkgoldenrod" => .Some(Color.new(184, 134, 11, 255)),
+        "darkgray" => .Some(Color.new(169, 169, 169, 255)),
+        "darkgreen" => .Some(Color.new(0, 100, 0, 255)),
+        "darkgrey" => .Some(Color.new(169, 169, 169, 255)),
+        "darkkhaki" => .Some(Color.new(189, 183, 107, 255)),
+        "darkmagenta" => .Some(Color.new(139, 0, 139, 255)),
+        "darkolivegreen" => .Some(Color.new(85, 107, 47, 255)),
+        "darkorange" => .Some(Color.new(255, 140, 0, 255)),
+        "darkorchid" => .Some(Color.new(153, 50, 204, 255)),
+        "darkred" => .Some(Color.new(139, 0, 0, 255)),
+        "darksalmon" => .Some(Color.new(233, 150, 122, 255)),
+        "darkseagreen" => .Some(Color.new(143, 188, 143, 255)),
+        "darkslateblue" => .Some(Color.new(72, 61, 139, 255)),
+        "darkslategray" => .Some(Color.new(47, 79, 79, 255)),
+        "darkslategrey" => .Some(Color.new(47, 79, 79, 255)),
+        "darkturquoise" => .Some(Color.new(0, 206, 209, 255)),
+        "darkviolet" => .Some(Color.new(148, 0, 211, 255)),
+        "deeppink" => .Some(Color.new(255, 20, 147, 255)),
+        "deepskyblue" => .Some(Color.new(0, 191, 255, 255)),
+        "dimgray" => .Some(Color.new(105, 105, 105, 255)),
+        "dimgrey" => .Some(Color.new(105, 105, 105, 255)),
+        "dodgerblue" => .Some(Color.new(30, 144, 255, 255)),
+        "firebrick" => .Some(Color.new(178, 34, 34, 255)),
+        "floralwhite" => .Some(Color.new(255, 250, 240, 255)),
+        "forestgreen" => .Some(Color.new(34, 139, 34, 255)),
+        "fuchsia" => .Some(Color.new(255, 0, 255, 255)),
+        "gainsboro" => .Some(Color.new(220, 220, 220, 255)),
+        "ghostwhite" => .Some(Color.new(248, 248, 255, 255)),
+        "gold" => .Some(Color.new(255, 215, 0, 255)),
+        "goldenrod" => .Some(Color.new(218, 165, 32, 255)),
+        "gray" => .Some(Color.new(128, 128, 128, 255)),
+        "green" => .Some(Color.new(0, 128, 0, 255)),
+        "greenyellow" => .Some(Color.new(173, 255, 47, 255)),
+        "grey" => .Some(Color.new(128, 128, 128, 255)),
+        "honeydew" => .Some(Color.new(240, 255, 240, 255)),
+        "hotpink" => .Some(Color.new(255, 105, 180, 255)),
+        "indianred" => .Some(Color.new(205, 92, 92, 255)),
+        "indigo" => .Some(Color.new(75, 0, 130, 255)),
+        "ivory" => .Some(Color.new(255, 255, 240, 255)),
+        "khaki" => .Some(Color.new(240, 230, 140, 255)),
+        "lavender" => .Some(Color.new(230, 230, 250, 255)),
+        "lavenderblush" => .Some(Color.new(255, 240, 245, 255)),
+        "lawngreen" => .Some(Color.new(124, 252, 0, 255)),
+        "lemonchiffon" => .Some(Color.new(255, 250, 205, 255)),
+        "lightblue" => .Some(Color.new(173, 216, 230, 255)),
+        "lightcoral" => .Some(Color.new(240, 128, 128, 255)),
+        "lightcyan" => .Some(Color.new(224, 255, 255, 255)),
+        "lightgoldenrodyellow" => .Some(Color.new(250, 250, 210, 255)),
+        "lightgray" => .Some(Color.new(211, 211, 211, 255)),
+        "lightgreen" => .Some(Color.new(144, 238, 144, 255)),
+        "lightgrey" => .Some(Color.new(211, 211, 211, 255)),
+        "lightpink" => .Some(Color.new(255, 182, 193, 255)),
+        "lightsalmon" => .Some(Color.new(255, 160, 122, 255)),
+        "lightseagreen" => .Some(Color.new(32, 178, 170, 255)),
+        "lightskyblue" => .Some(Color.new(135, 206, 250, 255)),
+        "lightslategray" => .Some(Color.new(119, 136, 153, 255)),
+        "lightslategrey" => .Some(Color.new(119, 136, 153, 255)),
+        "lightsteelblue" => .Some(Color.new(176, 196, 222, 255)),
+        "lightyellow" => .Some(Color.new(255, 255, 224, 255)),
+        "lime" => .Some(Color.new(0, 255, 0, 255)),
+        "limegreen" => .Some(Color.new(50, 205, 50, 255)),
+        "linen" => .Some(Color.new(250, 240, 230, 255)),
+        "magenta" => .Some(Color.new(255, 0, 255, 255)),
+        "maroon" => .Some(Color.new(128, 0, 0, 255)),
+        "mediumaquamarine" => .Some(Color.new(102, 205, 170, 255)),
+        "mediumblue" => .Some(Color.new(0, 0, 205, 255)),
+        "mediumorchid" => .Some(Color.new(186, 85, 211, 255)),
+        "mediumpurple" => .Some(Color.new(147, 112, 219, 255)),
+        "mediumseagreen" => .Some(Color.new(60, 179, 113, 255)),
+        "mediumslateblue" => .Some(Color.new(123, 104, 238, 255)),
+        "mediumspringgreen" => .Some(Color.new(0, 250, 154, 255)),
+        "mediumturquoise" => .Some(Color.new(72, 209, 204, 255)),
+        "mediumvioletred" => .Some(Color.new(199, 21, 133, 255)),
+        "midnightblue" => .Some(Color.new(25, 25, 112, 255)),
+        "mintcream" => .Some(Color.new(245, 255, 250, 255)),
+        "mistyrose" => .Some(Color.new(255, 228, 225, 255)),
+        "moccasin" => .Some(Color.new(255, 228, 181, 255)),
+        "navajowhite" => .Some(Color.new(255, 222, 173, 255)),
+        "navy" => .Some(Color.new(0, 0, 128, 255)),
+        "oldlace" => .Some(Color.new(253, 245, 230, 255)),
+        "olive" => .Some(Color.new(128, 128, 0, 255)),
+        "olivedrab" => .Some(Color.new(107, 142, 35, 255)),
+        "orange" => .Some(Color.new(255, 165, 0, 255)),
+        "orangered" => .Some(Color.new(255, 69, 0, 255)),
+        "orchid" => .Some(Color.new(218, 112, 214, 255)),
+        "palegoldenrod" => .Some(Color.new(238, 232, 170, 255)),
+        "palegreen" => .Some(Color.new(152, 251, 152, 255)),
+        "paleturquoise" => .Some(Color.new(175, 238, 238, 255)),
+        "palevioletred" => .Some(Color.new(219, 112, 147, 255)),
+        "papayawhip" => .Some(Color.new(255, 239, 213, 255)),
+        "peachpuff" => .Some(Color.new(255, 218, 185, 255)),
+        "peru" => .Some(Color.new(205, 133, 63, 255)),
+        "pink" => .Some(Color.new(255, 192, 203, 255)),
+        "plum" => .Some(Color.new(221, 160, 221, 255)),
+        "powderblue" => .Some(Color.new(176, 224, 230, 255)),
+        "purple" => .Some(Color.new(128, 0, 128, 255)),
+        "rebeccapurple" => .Some(Color.new(102, 51, 153, 255)),
+        "red" => .Some(Color.new(255, 0, 0, 255)),
+        "rosybrown" => .Some(Color.new(188, 143, 143, 255)),
+        "royalblue" => .Some(Color.new(65, 105, 225, 255)),
+        "saddlebrown" => .Some(Color.new(139, 69, 19, 255)),
+        "salmon" => .Some(Color.new(250, 128, 114, 255)),
+        "sandybrown" => .Some(Color.new(244, 164, 96, 255)),
+        "seagreen" => .Some(Color.new(46, 139, 87, 255)),
+        "seashell" => .Some(Color.new(255, 245, 238, 255)),
+        "sienna" => .Some(Color.new(160, 82, 45, 255)),
+        "silver" => .Some(Color.new(192, 192, 192, 255)),
+        "skyblue" => .Some(Color.new(135, 206, 235, 255)),
+        "slateblue" => .Some(Color.new(106, 90, 205, 255)),
+        "slategray" => .Some(Color.new(112, 128, 144, 255)),
+        "slategrey" => .Some(Color.new(112, 128, 144, 255)),
+        "snow" => .Some(Color.new(255, 250, 250, 255)),
+        "springgreen" => .Some(Color.new(0, 255, 127, 255)),
+        "steelblue" => .Some(Color.new(70, 130, 180, 255)),
+        "tan" => .Some(Color.new(210, 180, 140, 255)),
+        "teal" => .Some(Color.new(0, 128, 128, 255)),
+        "thistle" => .Some(Color.new(216, 191, 216, 255)),
+        "tomato" => .Some(Color.new(255, 99, 71, 255)),
+        "turquoise" => .Some(Color.new(64, 224, 208, 255)),
+        "violet" => .Some(Color.new(238, 130, 238, 255)),
+        "webgray" => .Some(Color.new(128, 128, 128, 255)),
+        "webgreen" => .Some(Color.new(0, 128, 0, 255)),
+        "webmaroon" => .Some(Color.new(128, 0, 0, 255)),
+        "webpurple" => .Some(Color.new(128, 0, 128, 255)),
+        "wheat" => .Some(Color.new(245, 222, 179, 255)),
+        "white" => .Some(Color.new(255, 255, 255, 255)),
+        "whitesmoke" => .Some(Color.new(240, 240, 240, 255)),
+        "yellow" => .Some(Color.new(255, 255, 0, 255)),
+        "yellowgreen" => .Some(Color.new(154, 205, 50, 255)),
+        "transparent" => .Some(Color.transparent()),
+        _ => .None,
+    }
+}

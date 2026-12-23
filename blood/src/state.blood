@@ -1,0 +1,251 @@
+namespace megi_css
+
+// Interaction/document state for dynamic pseudo-classes (`:focus`, `:hover`,
+// `:checked`, ...). Ported from crates/css/src/state.rs.
+//
+// Blood redesign: the oracle keeps the StateContext in a thread-local
+// (`current()` / `with_state()` / `StateGuard`). Blood has no global mutable
+// state, so every predicate takes the `StateContext` explicitly; callers build
+// one and pass it into selector matching through `MatchEnv`.
+//
+// | pseudo-class | host model |
+// |---|---|
+// | `:focus`, `:focus-visible` | `data-megi-focused` / `data-megi-focus-visible` (or context) |
+// | `:hover`, `:active` | `data-megi-hover` / `data-megi-active` (or context) |
+// | `:checked` | `checked` attribute on `input`/`option`, or `data-megi-checked` |
+// | `:disabled`/`:enabled` | form control + `disabled`/`data-megi-disabled` attribute |
+// | `:read-only`/`:read-write` | form control + `readonly`/`data-megi-readonly` attribute |
+// | `:required` | form control + `required` attribute |
+// | `:placeholder-shown` | `input`/`textarea` + `placeholder` and empty value |
+// | `:visited` | hyperlink with `data-megi-visited` (host history state) |
+
+// Interaction state supplied by the host for dynamic pseudo-class matching.
+@derive(Copy, Eq)
+pub struct StateContext {
+    // Element that currently has focus (`:focus`).
+    pub focused: Option<megi_core.NodeId>,
+    // Element that should show a focus ring (`:focus-visible`; falls back to focused).
+    pub focus_visible: Option<megi_core.NodeId>,
+    // Element under the pointer (`:hover`); None in headless rendering.
+    pub hovered: Option<megi_core.NodeId>,
+    // Element being pressed (`:active`); None in headless rendering.
+    pub active: Option<megi_core.NodeId>,
+}
+
+// Empty state (no element is focused/hovered/active).
+pub fn StateContext.new() -> StateContext {
+    StateContext { focused: .None, focus_visible: .None, hovered: .None, active: .None }
+}
+
+pub fn StateContext.default() -> StateContext {
+    StateContext.new()
+}
+
+fn attribute(doc: megi_core.Document, node: megi_core.NodeId, name: str) -> Option<str> {
+    match megi_core.Document.node(doc, node).as_element() {
+        .Some(element) => megi_core.ElementData.get_attribute(element, name),
+        .None => .None,
+    }
+}
+
+pub fn has_attribute(doc: megi_core.Document, node: megi_core.NodeId, name: str) -> bool {
+    attribute(doc, node, name).is_some()
+}
+
+fn element_name(doc: megi_core.Document, node: megi_core.NodeId) -> Option<str> {
+    match megi_core.Document.node(doc, node).as_element() {
+        .Some(element) => .Some(element.local_name.clone()),
+        .None => .None,
+    }
+}
+
+pub fn is_form_control(doc: megi_core.Document, node: megi_core.NodeId) -> bool {
+    match element_name(doc, node) {
+        .Some(name) => {
+            let lower = to_ascii_lowercase(name)
+            lower == "input"
+                || lower == "button"
+                || lower == "select"
+                || lower == "textarea"
+                || lower == "option"
+                || lower == "optgroup"
+                || lower == "fieldset"
+        }
+        .None => false,
+    }
+}
+
+fn is_disabled_attr(doc: megi_core.Document, node: megi_core.NodeId) -> bool {
+    if has_attribute(doc, node, "disabled") || has_attribute(doc, node, "data-megi-disabled") {
+        return true
+    }
+    let parent = megi_core.Document.node(doc, node).parent
+    match parent {
+        .Some(parent_id) => {
+            let parent_is_fieldset = match element_name(doc, parent_id) {
+                .Some(name) => eq_ignore_ascii_case(name, "fieldset"),
+                .None => false,
+            }
+            parent_is_fieldset && has_attribute(doc, parent_id, "disabled")
+        }
+        .None => false,
+    }
+}
+
+fn editable_control(doc: megi_core.Document, node: megi_core.NodeId) -> bool {
+    match element_name(doc, node) {
+        .Some(name) => {
+            let lower = to_ascii_lowercase(name)
+            lower == "input" || lower == "textarea"
+        }
+        .None => false,
+    }
+}
+
+fn read_only_attr(doc: megi_core.Document, node: megi_core.NodeId) -> bool {
+    if has_attribute(doc, node, "readonly") || has_attribute(doc, node, "data-megi-readonly") {
+        return true
+    }
+    match attribute(doc, node, "contenteditable") {
+        .Some(v) => eq_ignore_ascii_case(v, "false"),
+        .None => false,
+    }
+}
+
+fn required_attr(doc: megi_core.Document, node: megi_core.NodeId) -> bool {
+    has_attribute(doc, node, "required") || has_attribute(doc, node, "data-megi-required")
+}
+
+fn checked_attr(doc: megi_core.Document, node: megi_core.NodeId) -> bool {
+    if has_attribute(doc, node, "checked") || has_attribute(doc, node, "data-megi-checked") {
+        return true
+    }
+    match attribute(doc, node, "aria-checked") {
+        .Some(value) => eq_ignore_ascii_case(value, "true"),
+        .None => false,
+    }
+}
+
+fn placeholder_shown(doc: megi_core.Document, node: megi_core.NodeId) -> bool {
+    if has_attribute(doc, node, "data-megi-placeholder-shown") {
+        return true
+    }
+    if !editable_control(doc, node) || !has_attribute(doc, node, "placeholder") {
+        return false
+    }
+    let value: Option<str> = match attribute(doc, node, "value") {
+        .Some(v) => .Some(v),
+        .None => attribute(doc, node, "data-value"),
+    }
+    match value {
+        .Some(v) => v.is_empty(),
+        .None => true,
+    }
+}
+
+// `:focus`
+pub fn is_focused(doc: megi_core.Document, node: megi_core.NodeId, state: StateContext) -> bool {
+    match state.focused {
+        // An explicit host focus is authoritative; attributes model state in static docs.
+        .Some(focused) => focused == node,
+        .None => has_attribute(doc, node, "data-megi-focused"),
+    }
+}
+
+// `:focus-visible` (falls back to `:focus`).
+pub fn is_focus_visible(doc: megi_core.Document, node: megi_core.NodeId, state: StateContext) -> bool {
+    match state.focus_visible {
+        .Some(visible) => visible == node,
+        .None => match state.focused {
+            .Some(focused) => focused == node,
+            .None => has_attribute(doc, node, "data-megi-focus-visible") || is_focused(doc, node, state),
+        },
+    }
+}
+
+// `:hover` - no pointer in headless rendering; host marks `data-megi-hover`/context.
+pub fn is_hovered(doc: megi_core.Document, node: megi_core.NodeId, state: StateContext) -> bool {
+    match state.hovered {
+        .Some(hovered) => hovered == node,
+        .None => has_attribute(doc, node, "data-megi-hover"),
+    }
+}
+
+// `:active` - no pointer in headless rendering; host marks `data-megi-active`/context.
+pub fn is_active(doc: megi_core.Document, node: megi_core.NodeId, state: StateContext) -> bool {
+    match state.active {
+        .Some(active) => active == node,
+        .None => has_attribute(doc, node, "data-megi-active"),
+    }
+}
+
+// `:visited` - Selectors 4 §3.6.2. Headless renders have no browsing history,
+// so the host marks visited hyperlinks with `data-megi-visited`.
+pub fn is_visited(doc: megi_core.Document, node: megi_core.NodeId) -> bool {
+    let is_link = match megi_core.Document.node(doc, node).as_element() {
+        .Some(el) => {
+            let found = false
+            for i in 0..el.attributes.len() {
+                let name = el.attributes[i].local_name.clone()
+                if eq_ignore_ascii_case(name, "href") || eq_ignore_ascii_case(name, "xlink:href") {
+                    found = true
+                }
+            }
+            found
+        }
+        .None => false,
+    }
+    is_link && has_attribute(doc, node, "data-megi-visited")
+}
+
+// `:checked`
+pub fn is_checked(doc: megi_core.Document, node: megi_core.NodeId) -> bool {
+    checked_attr(doc, node)
+}
+
+// `:disabled`
+pub fn is_disabled(doc: megi_core.Document, node: megi_core.NodeId) -> bool {
+    is_form_control(doc, node) && is_disabled_attr(doc, node)
+}
+
+// `:enabled`
+pub fn is_enabled(doc: megi_core.Document, node: megi_core.NodeId) -> bool {
+    is_form_control(doc, node) && !is_disabled_attr(doc, node)
+}
+
+// `:read-only`
+pub fn is_read_only(doc: megi_core.Document, node: megi_core.NodeId) -> bool {
+    if editable_control(doc, node) {
+        read_only_attr(doc, node)
+    } else {
+        // Non-editable elements are read-only by definition (Selectors 4 §9.4).
+        !has_attribute(doc, node, "contenteditable")
+    }
+}
+
+// `:read-write`
+pub fn is_read_write(doc: megi_core.Document, node: megi_core.NodeId) -> bool {
+    editable_control(doc, node) && !read_only_attr(doc, node)
+}
+
+// `:required`
+pub fn is_required(doc: megi_core.Document, node: megi_core.NodeId) -> bool {
+    is_form_control(doc, node) && required_attr(doc, node)
+}
+
+// `:placeholder-shown`
+pub fn is_placeholder_shown(doc: megi_core.Document, node: megi_core.NodeId) -> bool {
+    placeholder_shown(doc, node)
+}
+
+// `:modal` - HTML `<dialog open>` opened in the top layer via showModal().
+pub fn is_modal(doc: megi_core.Document, node: megi_core.NodeId) -> bool {
+    let el = match megi_core.Document.node(doc, node).as_element() {
+        .Some(e) => e,
+        .None => return false,
+    }
+    el.namespace == megi_core.Namespace.Html
+        && eq_ignore_ascii_case(el.local_name, "dialog")
+        && el.get_attribute("open").is_some()
+        && el.get_attribute("data-megi-modal").is_some()
+}

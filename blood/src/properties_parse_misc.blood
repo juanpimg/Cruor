@@ -1,0 +1,467 @@
+namespace megi_css
+
+// Property value parsers: border spacing, image-set, aspect-ratio, filters,
+// angles, border widths/styles/colors, border shorthand and outline.
+// Ported from crates/css/src/properties/parse/chunk3.rs and chunk5.rs.
+
+// Parses `border-spacing`: `<length> | <length> <length>` (horizontal, vertical).
+// Percentages, auto and negative lengths are invalid (CSS 2.1 section 17.6.1).
+pub fn parse_border_spacing(value: str, font_size: f32, root_font_size: f32) -> Option<(f32, f32)> {
+    let components = split_components(value)
+    let lengths: [f32; 2] = [0.0, 0.0]
+    let count: u64 = 0
+    for component in components {
+        // w3-css-001: reject a third length BEFORE indexing `lengths`.
+        if count >= 2 {
+            return .None
+        }
+        match Length.parse(component, font_size, root_font_size) {
+            .Some(.Px(px)) => if px >= 0.0 { lengths[count] = px } else { return .None },
+            _ => return .None,
+        }
+        count += 1
+    }
+    if count == 0 {
+        .None
+    } else if count == 1 {
+        .Some((lengths[0], lengths[0]))
+    } else {
+        .Some((lengths[0], lengths[1]))
+    }
+}
+
+// Selects the URL of an `image-set()` value: the smallest resolution (1x
+// preferred), ties keeping source order. Gradient candidates are skipped.
+pub fn parse_image_set_url(value: str, prefix_len: u64) -> Option<str> {
+    if !ends_with(own_slice(value, prefix_len - 1, value.len()), ")") {
+        return .None
+    }
+    let inner = own_slice(value, prefix_len, value.len() - 1).trim()
+    let best: Option<(f32, str)> = .None
+    for candidate in split_css_commas(inner) {
+        let resolution: f32 = 1.0
+        let url: Option<str> = .None
+        for component in split_components(candidate) {
+            let c = component.trim()
+            match parse_url_component(c) {
+                .Some(url_value) => {
+                    url = .Some(url_value)
+                    continue
+                }
+                .None => {}
+            }
+            match strip_quoted_string(c) {
+                .Some(candidate_url) => {
+                    url = .Some(candidate_url)
+                    continue
+                }
+                .None => {}
+            }
+            let lower = to_ascii_lowercase(c)
+            if ends_with(lower, "x") {
+                let number = own_slice(lower, 0, lower.len() - 1)
+                match (try std.num.parse_f32(number.trim())) {
+                    .Ok(parsed) => if parsed > 0.0 { resolution = parsed },
+                    .Err(_) => {}
+                }
+            }
+        }
+        match url {
+            .Some(u) => {
+                let better = match best {
+                    .Some((best_res, _)) => resolution < best_res,
+                    .None => true,
+                }
+                if better {
+                    best = .Some((resolution, u))
+                }
+            }
+            .None => {}
+        }
+    }
+    match best {
+        .Some((_, url)) => .Some(url),
+        .None => .None,
+    }
+}
+
+// Strips a leading/trailing single or double quote from a string token.
+pub fn strip_quoted_string(component: str) -> Option<str> {
+    if component.len() < 2 {
+        return .None
+    }
+    let quote = component.byte(0)
+    if (quote == '"' || quote == '\'') && component.byte(component.len() - 1) == quote {
+        return .Some(own_slice(component, 1, component.len() - 1))
+    }
+    .None
+}
+
+// Parses `aspect-ratio: auto || <ratio>` (CSS Box Sizing 4 section 5).
+pub fn parse_aspect_ratio(value: str) -> Option<AspectRatio> {
+    let tokens = split_components(value)
+    if tokens.is_empty() {
+        return .None
+    }
+    let auto = false
+    if eq_ignore_ascii_case(tokens[0].trim(), "auto") {
+        auto = true
+        let _ = try tokens.remove(0)
+        if tokens.is_empty() {
+            // `auto` alone means no preferred ratio.
+            return .None
+        }
+    }
+    // `<ratio>` = `<number> [ / <number> ]?`; a single number is n/1.
+    let ratio_token: str = if tokens.len() == 1 {
+        own(tokens[0].trim())
+    } else if tokens.len() == 3 && tokens[1].trim() == "/" {
+        "${tokens[0].trim()}/${tokens[2].trim()}"
+    } else {
+        return .None
+    }
+    let (width_text, height_text): (str, str) = match split_once(ratio_token.clone(), "/") {
+        .Some(pair) => pair,
+        .None => (ratio_token.clone(), "1"),
+    }
+    let width: f32 = match (try std.num.parse_f32(width_text.trim())) {
+        .Ok(v) => v,
+        .Err(_) => return .None,
+    }
+    let height: f32 = match (try std.num.parse_f32(height_text.trim())) {
+        .Ok(v) => v,
+        .Err(_) => return .None,
+    }
+    if !width.is_finite() || !height.is_finite() || width <= 0.0 || height <= 0.0 {
+        return .None
+    }
+    .Some(AspectRatio { auto, ratio: width / height })
+}
+
+// Parses a `filter` function list; invalid values produce an empty list.
+pub fn parse_filter_list(
+    value: str,
+    font_size: f32,
+    root_font_size: f32,
+    current_color: Color,
+) -> Vec<FilterFunction> {
+    let trimmed = value.trim()
+    if trimmed.is_empty() || eq_ignore_ascii_case(trimmed, "none") {
+        return []
+    }
+    let filters: Vec<FilterFunction> = []
+    for component in split_components(trimmed) {
+        let (name, args) = match split_function_token(component) {
+            .Some(pair) => pair,
+            .None => return [],
+        }
+        let filter = match parse_filter_function(name, args, font_size, root_font_size, current_color)
+        {
+            .Some(f) => f,
+            .None => return [],
+        }
+        filters.push(filter)
+        if filters.len() >= MAX_FILTER_FUNCTIONS {
+            break
+        }
+    }
+    filters
+}
+
+// Splits `name(args)` into the lowercase function name and inner argument text.
+pub fn split_function_token(token: str) -> Option<(str, str)> {
+    let t = token.trim()
+    let open = match (try t.find("(")) {
+        .Ok(i) => i,
+        .Err(_) => return .None,
+    }
+    if !ends_with(t, ")") || open == 0 {
+        return .None
+    }
+    let name = to_ascii_lowercase(own_slice(t, 0, open).trim())
+    let args = own_slice(t, open + 1, t.len() - 1).trim()
+    .Some((name, args))
+}
+
+// A number or a percentage (divided by 100); non-finite values are rejected.
+pub fn parse_number_or_percent(value: str) -> Option<f32> {
+    let v = value.trim()
+    let number: Option<f32> = if ends_with(v, "%") {
+        match (try std.num.parse_f32(own_slice(v, 0, v.len() - 1).trim())) {
+            .Ok(pct) => .Some(pct / 100.0),
+            .Err(_) => .None,
+        }
+    } else {
+        match (try std.num.parse_f32(v)) {
+            .Ok(n) => .Some(n),
+            .Err(_) => .None,
+        }
+    }
+    match number {
+        .Some(n) => if n.is_finite() { .Some(n) } else { .None },
+        .None => .None,
+    }
+}
+
+// Parses a non-negative filter length (px/em/...; percentages invalid).
+pub fn parse_filter_length(value: str, font_size: f32, root_font_size: f32) -> Option<f32> {
+    match Length.parse(value, font_size, root_font_size)? {
+        .Px(px) => if px >= 0.0 { .Some(px) } else { .None },
+        _ => .None,
+    }
+}
+
+// Parses one filter function.
+pub fn parse_filter_function(
+    name: str,
+    args: str,
+    font_size: f32,
+    root_font_size: f32,
+    current_color: Color,
+) -> Option<FilterFunction> {
+    if name == "blur" {
+        .Some(.Blur(parse_filter_length(args, font_size, root_font_size)?))
+    } else if name == "brightness" {
+        .Some(.Brightness(std.f32.max(parse_number_or_percent(args)?, 0.0)))
+    } else if name == "contrast" {
+        .Some(.Contrast(std.f32.max(parse_number_or_percent(args)?, 0.0)))
+    } else if name == "grayscale" {
+        .Some(.Grayscale(std.f32.max(parse_number_or_percent(args)?, 0.0)))
+    } else if name == "invert" {
+        .Some(.Invert(std.f32.max(parse_number_or_percent(args)?, 0.0)))
+    } else if name == "opacity" {
+        .Some(.Opacity(std.f32.max(parse_number_or_percent(args)?, 0.0)))
+    } else if name == "sepia" {
+        .Some(.Sepia(std.f32.max(parse_number_or_percent(args)?, 0.0)))
+    } else if name == "saturate" {
+        .Some(.Saturate(std.f32.max(parse_number_or_percent(args)?, 0.0)))
+    } else if name == "hue-rotate" {
+        .Some(.HueRotate(parse_angle_degrees(args)?))
+    } else if name == "drop-shadow" {
+        let color: Option<Color> = .None
+        let lengths: Vec<f32> = []
+        for component in split_components(args) {
+            let c = component.trim()
+            if color.is_none()
+                && (Color.parse(c).is_some() || eq_ignore_ascii_case(c, "currentcolor"))
+            {
+                color = parse_color_component(c, current_color)
+                continue
+            }
+            if lengths.len() < 3 {
+                match parse_filter_length(c, font_size, root_font_size) {
+                    .Some(length) => {
+                        lengths.push(length)
+                        continue
+                    }
+                    .None => {}
+                }
+            }
+        }
+        if lengths.len() < 2 {
+            return .None
+        }
+        let blur: f32 = if lengths.len() > 2 { std.f32.max(lengths[2], 0.0) } else { 0.0 }
+        .Some(.DropShadow {
+            offset_x: lengths[0],
+            offset_y: lengths[1],
+            blur,
+            color: match color {
+                .Some(c) => c,
+                .None => current_color,
+            },
+        })
+    } else {
+        .None
+    }
+}
+
+// Parses a CSS angle (deg, grad, rad, turn) into degrees; non-finite rejected.
+pub fn parse_angle_degrees(value: str) -> Option<f32> {
+    let v = to_ascii_lowercase(value.trim())
+    let degrees: Option<f32> = if ends_with(v, "deg") {
+        match (try std.num.parse_f32(own_slice(v, 0, v.len() - 3).trim())) {
+            .Ok(n) => .Some(n),
+            .Err(_) => .None,
+        }
+    } else if ends_with(v, "grad") {
+        match (try std.num.parse_f32(own_slice(v, 0, v.len() - 4).trim())) {
+            .Ok(grad) => .Some(grad * 0.9),
+            .Err(_) => .None,
+        }
+    } else if ends_with(v, "rad") {
+        match (try std.num.parse_f32(own_slice(v, 0, v.len() - 3).trim())) {
+            .Ok(rad) => .Some(to_degrees(rad)),
+            .Err(_) => .None,
+        }
+    } else if ends_with(v, "turn") {
+        match (try std.num.parse_f32(own_slice(v, 0, v.len() - 4).trim())) {
+            .Ok(turn) => .Some(turn * 360.0),
+            .Err(_) => .None,
+        }
+    } else {
+        .None
+    }
+    match degrees {
+        .Some(angle) => if angle.is_finite() { .Some(angle) } else { .None },
+        .None => .None,
+    }
+}
+
+// Parses a color component, resolving `currentcolor`.
+pub fn parse_color_component(component: str, current_color: Color) -> Option<Color> {
+    let c = component.trim()
+    if eq_ignore_ascii_case(c, "currentcolor") {
+        .Some(current_color)
+    } else {
+        Color.parse(c)
+    }
+}
+
+// Parses a `<line-width>` (length, thin/medium/thick or zero). Percentages,
+// `auto` and negative values are invalid (CSS 2.2 section 8.5.1).
+pub fn parse_border_width(component: str, font_size: f32, root_font_size: f32) -> Option<f32> {
+    let lower = to_ascii_lowercase(component.trim())
+    if lower == "thin" {
+        .Some(1.0)
+    } else if lower == "medium" {
+        .Some(3.0)
+    } else if lower == "thick" {
+        .Some(5.0)
+    } else {
+        match Length.parse(component, font_size, root_font_size) {
+            .Some(.Px(px)) => if px >= 0.0 { .Some(px) } else { .None },
+            _ => .None,
+        }
+    }
+}
+
+// Expands one to four values into top/right/bottom/left (CSS 2.2 section 8.5).
+pub fn expand_four<T: Copy>(values: [T]) -> Option<RectEdges<T>> {
+    if values.len() == 1 {
+        .Some(RectEdges.all(values[0]))
+    } else if values.len() == 2 {
+        .Some(RectEdges {
+            top: values[0],
+            right: values[1],
+            bottom: values[0],
+            left: values[1],
+        })
+    } else if values.len() == 3 {
+        .Some(RectEdges {
+            top: values[0],
+            right: values[1],
+            bottom: values[2],
+            left: values[1],
+        })
+    } else if values.len() == 4 {
+        .Some(RectEdges {
+            top: values[0],
+            right: values[1],
+            bottom: values[2],
+            left: values[3],
+        })
+    } else {
+        .None
+    }
+}
+
+pub fn parse_border_width_edges(
+    value: str,
+    font_size: f32,
+    root_font_size: f32,
+) -> Option<RectEdges<f32>> {
+    let widths: Vec<f32> = []
+    for component in split_components(value) {
+        widths.push(parse_border_width(component, font_size, root_font_size)?)
+    }
+    expand_four(widths)
+}
+
+pub fn parse_border_style_edges(value: str) -> Option<RectEdges<BorderStyle>> {
+    let styles: Vec<BorderStyle> = []
+    for component in split_components(value) {
+        styles.push(BorderStyle.parse(component)?)
+    }
+    expand_four(styles)
+}
+
+pub fn parse_border_color_edges(value: str, current_color: Color) -> Option<RectEdges<Color>> {
+    let colors: Vec<Color> = []
+    for component in split_components(value) {
+        colors.push(parse_color_component(component, current_color)?)
+    }
+    expand_four(colors)
+}
+
+// Partially specified border side from a `border`/`border-{side}` shorthand.
+@derive(Copy)
+pub struct BorderSpec {
+    pub width: Option<f32>,
+    pub style: Option<BorderStyle>,
+    pub color: Option<Color>,
+}
+
+pub fn BorderSpec.default() -> BorderSpec {
+    BorderSpec { width: .None, style: .None, color: .None }
+}
+
+// Parses `<width> || <style> || <color>` in any order (CSS 2.2 section 8.5.4).
+// A component that fits no slot, or a second one in a filled slot, invalidates.
+pub fn parse_border_shorthand(
+    value: str,
+    font_size: f32,
+    root_font_size: f32,
+    current_color: Color,
+) -> Option<BorderSpec> {
+    let components = split_components(value)
+    if components.is_empty() {
+        return .None
+    }
+    let spec = BorderSpec.default()
+    for component in components {
+        match BorderStyle.parse(component.clone()) {
+            .Some(style) => {
+                match spec.style {
+                    .Some(_) => return .None,
+                    .None => spec.style = .Some(style),
+                }
+                continue
+            }
+            .None => {}
+        }
+        match parse_border_width(component.clone(), font_size, root_font_size) {
+            .Some(width) => {
+                match spec.width {
+                    .Some(_) => return .None,
+                    .None => spec.width = .Some(width),
+                }
+                continue
+            }
+            .None => {}
+        }
+        let color = parse_color_component(component, current_color)?
+        match spec.color {
+            .Some(_) => return .None,
+            .None => spec.color = .Some(color),
+        }
+    }
+    .Some(spec)
+}
+
+// Rewrites native focus-ring spellings for `outline`: auto -> solid,
+// -webkit-focus-ring-color -> currentcolor (CSS UI 4 section 3).
+pub fn normalize_outline_value(value: str) -> str {
+    let out: Vec<str> = []
+    for component in split_components(value) {
+        let lower = to_ascii_lowercase(component.trim())
+        if lower == "auto" {
+            out.push("solid")
+        } else if lower == "-webkit-focus-ring-color" {
+            out.push("currentcolor")
+        } else {
+            out.push(own(component.trim()))
+        }
+    }
+    std.text.join(out, " ")
+}

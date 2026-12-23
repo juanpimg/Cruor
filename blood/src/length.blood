@@ -1,0 +1,157 @@
+namespace megi_css
+
+// CSS `<length>` value type and its parser.
+// Ported from crates/css/src/properties/values/length.rs.
+//
+// Blood redesign: the oracle reads a thread-local viewport for `vw`/`vh`
+// units; here the viewport is an explicit argument (`parse_in`), and `parse`
+// uses the same initial viewport (1280x720) the oracle's thread-local starts
+// with (NOTES.md).
+
+// Anti-DoS magnitude ceiling shared across plain lengths and calc() (#1669).
+pub const MAX_LENGTH_MAGNITUDE: f32 = 1e6
+
+// CSS Length dimension.
+@derive(Copy)
+pub enum Length {
+    Px(f32),
+    Percent(f32),
+    Auto,
+}
+
+pub fn Length.zero() -> Length {
+    .Px(0.0)
+}
+
+pub fn Length.is_auto(l: Length) -> bool {
+    l is .Auto
+}
+
+// Longest unit first so `rem` wins over `em`, `vmin` over `in`, `mm` over `m`.
+pub fn length_units() -> Vec<str> {
+    [
+        "vmin", "vmax", "dvh", "svh", "lvh", "dvw", "svw", "lvw", "rlh", "rem", "cap", "ch", "cm",
+        "em", "ex", "ic", "in", "lh", "mm", "pc", "pt", "px", "q", "vh", "vw",
+    ]
+}
+
+// Returns the px value of one unit (CSS Values 4 section 5.1-5.2, #2325).
+// Font-relative units are approximated from the font size; container units
+// are unsupported.
+pub fn unit_factor(
+    unit: str,
+    font_size: f32,
+    root_font_size: f32,
+    viewport_width: f32,
+    viewport_height: f32,
+) -> Option<f32> {
+    if unit == "px" {
+        .Some(1.0)
+    } else if unit == "pt" {
+        .Some(96.0 / 72.0)
+    } else if unit == "pc" {
+        .Some(16.0)
+    } else if unit == "in" {
+        .Some(96.0)
+    } else if unit == "cm" {
+        .Some(96.0 / 2.54)
+    } else if unit == "mm" {
+        .Some(96.0 / 25.4)
+    } else if unit == "q" {
+        .Some(96.0 / 101.6)
+    } else if unit == "em" {
+        .Some(font_size)
+    } else if unit == "rem" {
+        .Some(root_font_size)
+    } else if unit == "ex" || unit == "ch" {
+        .Some(font_size * 0.5)
+    } else if unit == "cap" {
+        .Some(font_size * 0.7)
+    } else if unit == "ic" {
+        .Some(font_size)
+    } else if unit == "lh" {
+        .Some(font_size * 1.2)
+    } else if unit == "rlh" {
+        .Some(root_font_size * 1.2)
+    } else if unit == "vw" || unit == "dvw" || unit == "svw" || unit == "lvw" {
+        .Some(viewport_width / 100.0)
+    } else if unit == "vh" || unit == "dvh" || unit == "svh" || unit == "lvh" {
+        .Some(viewport_height / 100.0)
+    } else if unit == "vmin" {
+        .Some(std.f32.min(viewport_width, viewport_height) / 100.0)
+    } else if unit == "vmax" {
+        .Some(std.f32.max(viewport_width, viewport_height) / 100.0)
+    } else {
+        .None
+    }
+}
+
+fn scaled_px(raw: str, mul: f32, div: f32) -> Option<Length> {
+    let value: f32 = match (try std.num.parse_f32(raw.trim())) {
+        .Ok(v) => v,
+        .Err(_) => return .None,
+    }
+    if !value.is_finite() || std.f32.abs(value) > MAX_LENGTH_MAGNITUDE {
+        return .None
+    }
+    let px = value * mul / div
+    if px.is_finite() && std.f32.abs(px) <= MAX_LENGTH_MAGNITUDE {
+        .Some(.Px(px))
+    } else {
+        .None
+    }
+}
+
+pub fn Length.parse(s: str, font_size: f32, root_font_size: f32) -> Option<Length> {
+    Length.parse_in(s, font_size, root_font_size, 1280.0, 720.0)
+}
+
+pub fn Length.parse_in(
+    s: str,
+    font_size: f32,
+    root_font_size: f32,
+    viewport_width: f32,
+    viewport_height: f32,
+) -> Option<Length> {
+    let lower = to_ascii_lowercase(s.trim())
+    // CSS Values 4 section 11: calc()/min()/max()/clamp() are <length> math functions.
+    if starts_with(lower, "calc(")
+        || starts_with(lower, "min(")
+        || starts_with(lower, "max(")
+        || starts_with(lower, "clamp(")
+    {
+        return evaluate_length_with(lower, font_size, root_font_size, viewport_width, viewport_height)
+    }
+    if lower == "auto" {
+        return .Some(.Auto)
+    }
+    if lower == "0" {
+        return .Some(.Px(0.0))
+    }
+    // Non-finite numbers are invalid CSS values; the unit table is longest-first.
+    for unit in length_units() {
+        if ends_with(lower, unit) {
+            let raw = own_slice(lower, 0, lower.len() - unit.len())
+            match unit_factor(unit, font_size, root_font_size, viewport_width, viewport_height) {
+                .Some(factor) => return scaled_px(raw, factor, 1.0),
+                .None => {}
+            }
+        }
+    }
+    if ends_with(lower, "%") {
+        let raw = own_slice(lower, 0, lower.len() - 1)
+        let pct: f32 = match (try std.num.parse_f32(raw.trim())) {
+            .Ok(v) => v,
+            .Err(_) => return .None,
+        }
+        if !pct.is_finite() || std.f32.abs(pct) > MAX_LENGTH_MAGNITUDE {
+            return .None
+        }
+        return .Some(.Percent(pct))
+    }
+    // Raw number without unit: only 0 is valid (CSS Values 3/4).
+    match (try std.num.parse_f32(lower)) {
+        .Ok(px) => if px == 0.0 { .Some(.Px(0.0)) } else { .None },
+        .Err(_) => .None,
+    }
+}

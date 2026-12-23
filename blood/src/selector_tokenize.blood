@@ -1,0 +1,243 @@
+namespace megi_css
+
+// Selectors Level 4: splitting selector text into compound/combinator parts.
+// Ported from crates/css/src/selector/chunk4.rs and chunk5.rs.
+//
+// Blood redesign: Rust iterates `Peekable<Chars>`; Blood has no peekable
+// iterator over `str`, so a small `CharCursor` over `Vec<u32>` code points
+// provides peek/next (same Unicode scalar sequence).
+
+// Anti-DoS caps for a single selector.
+pub const MAX_SELECTOR_BYTES: u64 = 8 * 1024
+pub const MAX_SELECTOR_PARTS: u64 = 64
+
+// Forward-only cursor over the code points of a string.
+pub struct CharCursor {
+    pub chars: Vec<u32>,
+    pub pos: u64,
+}
+
+pub fn CharCursor.new(s: str) -> CharCursor {
+    CharCursor { chars: codepoints(s), pos: 0 }
+}
+
+pub fn CharCursor.peek(c: CharCursor) -> Option<u32> {
+    if c.pos < c.chars.len() { .Some(c.chars[c.pos]) } else { .None }
+}
+
+pub fn CharCursor.next(mut c: CharCursor) -> Option<u32> {
+    let ch = CharCursor.peek(c)
+    if ch.is_some() {
+        c.pos += 1
+    }
+    ch
+}
+
+// Forward-only cursor over selector parts.
+pub struct SelectorTokens {
+    pub parts: Vec<str>,
+    pub pos: u64,
+}
+
+pub fn SelectorTokens.new(move parts: Vec<str>) -> SelectorTokens {
+    SelectorTokens { parts, pos: 0 }
+}
+
+pub fn SelectorTokens.is_empty(t: SelectorTokens) -> bool {
+    t.pos >= t.parts.len()
+}
+
+pub fn SelectorTokens.next_part(mut t: SelectorTokens) -> Option<str> {
+    if t.pos >= t.parts.len() {
+        return .None
+    }
+    let part = t.parts[t.pos].clone()
+    t.pos += 1
+    .Some(part)
+}
+
+// Appends the accumulated selector chunk to `parts` if not blank, then clears it.
+pub fn push_selector_chunk(mut parts: Vec<str>, mut current: str) {
+    let trimmed = current.trim()
+    if !trimmed.is_empty() {
+        let owned = own(trimmed)
+        parts.push(owned)
+        current.clear()
+    } else {
+        current.clear()
+    }
+}
+
+// Splits a complex selector into compound-selector chunks and combinator tokens.
+// Whitespace becomes an explicit " " descendant token; `>`, `+` and `~` become
+// combinator tokens. Whitespace/combinators nested in `[...]`, `(...)` or
+// strings stay inside their chunk (F15).
+pub fn tokenize_selector_parts(input: str) -> Vec<str> {
+    if input.len() > MAX_SELECTOR_BYTES {
+        return []
+    }
+    let parts: Vec<str> = []
+    let current: str = ""
+    let cursor = CharCursor.new(input)
+
+    while cursor.pos < cursor.chars.len() {
+        let ch = CharCursor.next(mut cursor) ?? 0
+        if ch == '\\' {
+            // A CSS escape is part of the current compound; never a combinator
+            // or separator. Copy verbatim so `read_identifier` decodes it later.
+            std.text.push_scalar(mut current, ch)
+            match CharCursor.peek(cursor) {
+                .Some(h) if is_ascii_hexdigit(h) => {
+                    let digits: u64 = 0
+                    while digits < 6 {
+                        match CharCursor.peek(cursor) {
+                            .Some(h2) if is_ascii_hexdigit(h2) => {
+                                std.text.push_scalar(mut current, h2)
+                                let _ = CharCursor.next(mut cursor)
+                                digits += 1
+                            }
+                            _ => break,
+                        }
+                    }
+                    match CharCursor.peek(cursor) {
+                        .Some(ws) if is_unicode_whitespace(ws) => {
+                            std.text.push_scalar(mut current, ws)
+                            let _ = CharCursor.next(mut cursor)
+                        }
+                        _ => {}
+                    }
+                }
+                .Some(next) => {
+                    std.text.push_scalar(mut current, next)
+                    let _ = CharCursor.next(mut cursor)
+                }
+                .None => {}
+            }
+            continue
+        }
+        if ch == '>' || ch == '+' || ch == '~' {
+            push_selector_chunk(mut parts, mut current)
+            parts.push(std.text.from_scalar(ch))
+        } else if is_unicode_whitespace(ch) {
+            push_selector_chunk(mut parts, mut current)
+            while CharCursor.peek(cursor) is .Some(c) && is_unicode_whitespace(c) {
+                let _ = CharCursor.next(mut cursor)
+            }
+            let next = CharCursor.peek(cursor)
+            let prev_is_combinator = {
+                if parts.len() == 0 {
+                    false
+                } else {
+                    let last = parts[parts.len() - 1].clone()
+                    last == ">" || last == "+" || last == "~"
+                }
+            }
+            let next_is_combinator = match next {
+                .Some(c) => c == '>' || c == '+' || c == '~',
+                .None => false,
+            }
+            if next.is_some() && !next_is_combinator && parts.len() > 0 && !prev_is_combinator {
+                parts.push(" ")
+            }
+        } else if ch == '[' || ch == '(' {
+            let open: u32 = if ch == '[' { '[' } else { '(' }
+            let close: u32 = if ch == '[' { ']' } else { ')' }
+            std.text.push_scalar(mut current, open)
+            let depth: u64 = 1
+            let quote: Option<u32> = .None
+            let escaped = false
+            while CharCursor.next(mut cursor) is .Some(inner) {
+                if escaped {
+                    std.text.push_scalar(mut current, inner)
+                    escaped = false
+                    continue
+                }
+                match quote {
+                    .Some(q) => {
+                        std.text.push_scalar(mut current, inner)
+                        if inner == '\\' {
+                            escaped = true
+                        } else if inner == q {
+                            quote = .None
+                        }
+                        continue
+                    }
+                    .None => {}
+                }
+                if inner == '"' || inner == '\'' {
+                    quote = .Some(inner)
+                    std.text.push_scalar(mut current, inner)
+                } else if inner == open {
+                    depth += 1
+                    std.text.push_scalar(mut current, inner)
+                } else if inner == close {
+                    depth -= 1
+                    std.text.push_scalar(mut current, inner)
+                    if depth == 0 {
+                        break
+                    }
+                } else {
+                    std.text.push_scalar(mut current, inner)
+                }
+            }
+        } else {
+            std.text.push_scalar(mut current, ch)
+        }
+        if parts.len() > MAX_SELECTOR_PARTS {
+            return []
+        }
+    }
+    if !current.trim().is_empty() {
+        parts.push(own(current.trim()))
+    }
+    parts
+}
+
+// Splits a selector list on top-level commas, ignoring commas nested in
+// blocks or strings.
+pub fn split_selector_top_level_commas(input: str) -> Vec<str> {
+    let parts: Vec<str> = []
+    let current: str = ""
+    let depth: u64 = 0
+    let quote: Option<u32> = .None
+    let escaped = false
+    for ch in input.chars() {
+        let c: u32 = ch
+        if escaped {
+            std.text.push_scalar(mut current, c)
+            escaped = false
+            continue
+        }
+        match quote {
+            .Some(q) => {
+                std.text.push_scalar(mut current, c)
+                if c == '\\' {
+                    escaped = true
+                } else if c == q {
+                    quote = .None
+                }
+                continue
+            }
+            .None => {}
+        }
+        if c == '"' || c == '\'' {
+            quote = .Some(c)
+            std.text.push_scalar(mut current, c)
+        } else if c == '(' || c == '[' {
+            depth += 1
+            std.text.push_scalar(mut current, c)
+        } else if c == ')' || c == ']' {
+            if depth > 0 { depth -= 1 }
+            std.text.push_scalar(mut current, c)
+        } else if c == ',' && depth == 0 {
+            parts.push(own(current))
+            current.clear()
+        } else {
+            std.text.push_scalar(mut current, c)
+        }
+    }
+    if !current.is_empty() || parts.len() > 0 {
+        parts.push(own(current))
+    }
+    parts
+}

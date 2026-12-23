@@ -1,0 +1,604 @@
+namespace megi_css
+
+// Selectors Level 4: combinators, complex selectors, relative selectors,
+// selector lists and the matching driver.
+// Ported from crates/css/src/selector/chunk3.rs, chunk4.rs and chunk6.rs.
+//
+// Blood redesign: the thread-local match budget is the explicit `MatchEnv`
+// threaded through every function (NOTES.md).
+
+// Combinator joining two compound selectors.
+@derive(Copy, Eq)
+pub enum Combinator {
+    // Descendant combinator (space)
+    Descendant,
+    // Child combinator (`>`)
+    Child,
+    // Next-sibling combinator (`+`)
+    NextSibling,
+    // Subsequent-sibling combinator (`~`)
+    SubsequentSibling,
+}
+
+// A complex selector chain (e.g. `body > div.main p + span`).
+pub struct ComplexSelector {
+    // Compound selectors from left to right with their following combinators.
+    // The last compound has `None` and matches the target element.
+    pub compounds: Vec<(CompoundSelector, Option<Combinator>)>,
+}
+
+pub fn ComplexSelector.default() -> ComplexSelector {
+    ComplexSelector { compounds: [] }
+}
+
+// Whether this selector targets the `::backdrop` pseudo-element on its subject.
+pub fn ComplexSelector.has_backdrop(s: ComplexSelector) -> bool {
+    let n = s.compounds.len()
+    if n == 0 {
+        return false
+    }
+    for pseudo in s.compounds[n - 1].0.pseudo_classes {
+        if pseudo is .Backdrop {
+            return true
+        }
+    }
+    false
+}
+
+// Matches the `::backdrop` pseudo-element whose originating element is `node_id`.
+pub fn ComplexSelector.matches_backdrop(
+    s: ComplexSelector,
+    doc: megi_core.Document,
+    node_id: megi_core.NodeId,
+    mut env: MatchEnv,
+) -> bool {
+    let outermost = MatchEnv.enter_match(mut env)
+    let result = ComplexSelector.matches_backdrop_inner(s, doc, node_id, mut env)
+    MatchEnv.exit_match(mut env)
+    if outermost && MatchEnv.budget_exhausted(env) {
+        return false
+    }
+    result
+}
+
+pub fn ComplexSelector.matches_backdrop_inner(
+    s: ComplexSelector,
+    doc: megi_core.Document,
+    node_id: megi_core.NodeId,
+    mut env: MatchEnv,
+) -> bool {
+    if s.compounds.len() == 0 || !ComplexSelector.has_backdrop(s) {
+        return false
+    }
+    let last_idx = s.compounds.len() - 1
+    if !CompoundSelector.matches_for_backdrop(s.compounds[last_idx].0, doc, node_id, mut env) {
+        return false
+    }
+    ComplexSelector.matches_from_right(s, doc, node_id, last_idx, mut env)
+}
+
+// Returns the pseudo-element targeted by this selector, if any.
+pub fn ComplexSelector.pseudo_element(s: ComplexSelector) -> Option<PseudoElement> {
+    let n = s.compounds.len()
+    if n == 0 {
+        return .None
+    }
+    s.compounds[n - 1].0.pseudo_element
+}
+
+// Matches the target element `node_id` against this complex selector.
+pub fn ComplexSelector.matches(
+    s: ComplexSelector,
+    doc: megi_core.Document,
+    node_id: megi_core.NodeId,
+    mut env: MatchEnv,
+) -> bool {
+    let outermost = MatchEnv.enter_match(mut env)
+    let result = ComplexSelector.matches_inner(s, doc, node_id, mut env)
+    MatchEnv.exit_match(mut env)
+    if outermost && MatchEnv.budget_exhausted(env) {
+        return false
+    }
+    result
+}
+
+// Matches the `pseudo` pseudo-element of `originating` against this selector.
+pub fn ComplexSelector.matches_for_pseudo(
+    s: ComplexSelector,
+    doc: megi_core.Document,
+    originating: megi_core.NodeId,
+    pseudo: PseudoElement,
+    mut env: MatchEnv,
+) -> bool {
+    let outermost = MatchEnv.enter_match(mut env)
+    let result = ComplexSelector.matches_for_pseudo_inner(s, doc, originating, pseudo, mut env)
+    MatchEnv.exit_match(mut env)
+    if outermost && MatchEnv.budget_exhausted(env) {
+        return false
+    }
+    result
+}
+
+pub fn ComplexSelector.matches_inner(
+    s: ComplexSelector,
+    doc: megi_core.Document,
+    node_id: megi_core.NodeId,
+    mut env: MatchEnv,
+) -> bool {
+    if s.compounds.len() == 0 {
+        return false
+    }
+    // Rightmost compound must match node_id.
+    let last_idx = s.compounds.len() - 1
+    if !CompoundSelector.matches(s.compounds[last_idx].0, doc, node_id, mut env) {
+        return false
+    }
+    ComplexSelector.matches_from_right(s, doc, node_id, last_idx, mut env)
+}
+
+pub fn ComplexSelector.matches_for_pseudo_inner(
+    s: ComplexSelector,
+    doc: megi_core.Document,
+    originating: megi_core.NodeId,
+    pseudo: PseudoElement,
+    mut env: MatchEnv,
+) -> bool {
+    if s.compounds.len() == 0 {
+        return false
+    }
+    let last_idx = s.compounds.len() - 1
+    if !CompoundSelector.matches_for_pseudo(
+        s.compounds[last_idx].0,
+        doc,
+        originating,
+        pseudo,
+        mut env,
+    ) {
+        return false
+    }
+    ComplexSelector.matches_from_right(s, doc, originating, last_idx, mut env)
+}
+
+// Total specificity of this selector chain (section 16).
+pub fn ComplexSelector.specificity(s: ComplexSelector) -> Specificity {
+    let spec = Specificity.zero()
+    for entry in s.compounds {
+        spec = Specificity.add(spec, CompoundSelector.specificity(entry.0))
+    }
+    spec
+}
+
+// Context the selector reads beyond the subject's own state.
+pub fn ComplexSelector.sharing_risk(s: ComplexSelector) -> SharingRisk {
+    let flags = RiskFlags.default()
+    ComplexSelector.collect_sharing_risk(s, false, mut flags)
+    if flags.sibling {
+        .Sibling
+    } else if flags.tree {
+        .Tree
+    } else if flags.ancestor_position {
+        .AncestorPosition
+    } else if flags.subject_position {
+        .SubjectPosition
+    } else {
+        .Safe
+    }
+}
+
+// Collects structural inputs; `as_ancestor` marks selectors nested in a
+// pseudo-class that sits on an ancestor compound.
+pub fn ComplexSelector.collect_sharing_risk(
+    s: ComplexSelector,
+    as_ancestor: bool,
+    mut flags: RiskFlags,
+) {
+    if ComplexSelector.has_sibling_combinator(s) {
+        flags.sibling = true
+    }
+    let last = s.compounds.len()
+    if last > 0 {
+        last -= 1
+    }
+    for index in 0..s.compounds.len() {
+        let on_subject = !as_ancestor && index == last
+        for pseudo in s.compounds[index].0.pseudo_classes {
+            collect_pseudo_risk(pseudo, on_subject, mut flags)
+        }
+    }
+}
+
+// Whether the chain contains `+` or `~`.
+pub fn ComplexSelector.has_sibling_combinator(s: ComplexSelector) -> bool {
+    for entry in s.compounds {
+        match entry.1 {
+            .Some(.NextSibling) => return true,
+            .Some(.SubsequentSibling) => return true,
+            _ => {}
+        }
+    }
+    false
+}
+
+// Whether the subject compound can differ between equal-attribute siblings.
+pub fn ComplexSelector.subject_depends_on_position(s: ComplexSelector) -> bool {
+    let n = s.compounds.len()
+    if n == 0 {
+        return false
+    }
+    for pseudo in s.compounds[n - 1].0.pseudo_classes {
+        if PseudoClass.subject_depends_on_position(pseudo) {
+            return true
+        }
+    }
+    false
+}
+
+// Whether matching can change without any change to the subject's own name,
+// attributes or interaction state.
+pub fn ComplexSelector.depends_on_context(s: ComplexSelector) -> bool {
+    if s.compounds.len() > 1 {
+        return true
+    }
+    for entry in s.compounds {
+        if CompoundSelector.depends_on_context(entry.0) {
+            return true
+        }
+    }
+    false
+}
+
+// Walks one compound to the left of `current_node`, recursing through the combinator.
+pub fn ComplexSelector.matches_from_right(
+    s: ComplexSelector,
+    doc: megi_core.Document,
+    current_node: megi_core.NodeId,
+    index: u64,
+    mut env: MatchEnv,
+) -> bool {
+    if !MatchEnv.spend(mut env) {
+        return false
+    }
+    if index == 0 {
+        return true
+    }
+    let prev_index = index - 1
+    let combinator = match s.compounds[prev_index].1 {
+        .Some(c) => c,
+        .None => return false,
+    }
+    let prev_compound = s.compounds[prev_index].0.clone()
+    match combinator {
+        .Child => {
+            let parent_id = match megi_core.Document.node(doc, current_node).parent {
+                .Some(p) => p,
+                .None => return false,
+            }
+            if CompoundSelector.matches(prev_compound, doc, parent_id, mut env) {
+                ComplexSelector.matches_from_right(s, doc, parent_id, prev_index, mut env)
+            } else {
+                false
+            }
+        }
+        .Descendant => {
+            let ancestor = megi_core.Document.node(doc, current_node).parent
+            while ancestor is .Some(anc_id) {
+                if CompoundSelector.matches(prev_compound.clone(), doc, anc_id, mut env)
+                    && ComplexSelector.matches_from_right(s, doc, anc_id, prev_index, mut env)
+                {
+                    return true
+                }
+                ancestor = megi_core.Document.node(doc, anc_id).parent
+            }
+            false
+        }
+        .NextSibling => {
+            let prev = megi_core.Document.node(doc, current_node).prev_sibling
+            while prev is .Some(prev_id) {
+                if megi_core.Document.node(doc, prev_id).as_element().is_some() {
+                    return if CompoundSelector.matches(prev_compound, doc, prev_id, mut env) {
+                        ComplexSelector.matches_from_right(s, doc, prev_id, prev_index, mut env)
+                    } else {
+                        false
+                    }
+                }
+                prev = megi_core.Document.node(doc, prev_id).prev_sibling
+            }
+            false
+        }
+        .SubsequentSibling => {
+            let prev = megi_core.Document.node(doc, current_node).prev_sibling
+            while prev is .Some(prev_id) {
+                if megi_core.Document.node(doc, prev_id).as_element().is_some()
+                    && CompoundSelector.matches(prev_compound.clone(), doc, prev_id, mut env)
+                    && ComplexSelector.matches_from_right(s, doc, prev_id, prev_index, mut env)
+                {
+                    return true
+                }
+                prev = megi_core.Document.node(doc, prev_id).prev_sibling
+            }
+            false
+        }
+    }
+}
+
+// A relative selector as accepted by `:has()`: a combinator from the anchor
+// element followed by a complex selector (Selectors Level 4 section 4.2).
+pub struct RelativeSelector {
+    // Combinator between the anchor and the first compound (Descendant by default).
+    pub leading: Combinator,
+    // Complex selector whose subject must be reachable from the anchor.
+    pub selector: ComplexSelector,
+}
+
+// Whether `anchor` has a descendant/child/sibling matching this relative selector.
+pub fn RelativeSelector.matches(
+    r: RelativeSelector,
+    doc: megi_core.Document,
+    anchor: megi_core.NodeId,
+    mut env: MatchEnv,
+) -> bool {
+    let outermost = MatchEnv.enter_match(mut env)
+    let result = RelativeSelector.matches_inner(r, doc, anchor, mut env)
+    MatchEnv.exit_match(mut env)
+    if outermost && MatchEnv.budget_exhausted(env) {
+        return false
+    }
+    result
+}
+
+pub fn RelativeSelector.matches_inner(
+    r: RelativeSelector,
+    doc: megi_core.Document,
+    anchor: megi_core.NodeId,
+    mut env: MatchEnv,
+) -> bool {
+    if r.selector.compounds.len() == 0 {
+        return false
+    }
+    relative_chain_matches(doc, anchor, r.selector.compounds, 0, r.leading, mut env)
+}
+
+// Tests one candidate against `compounds[index]`, recursing forward.
+pub fn relative_check(
+    doc: megi_core.Document,
+    candidate: megi_core.NodeId,
+    compounds: [(CompoundSelector, Option<Combinator>)],
+    index: u64,
+    mut env: MatchEnv,
+) -> bool {
+    if !MatchEnv.spend(mut env) {
+        return false
+    }
+    let entry = compounds[index].clone()
+    let (compound, next) = entry
+    let is_last = index + 1 == compounds.len()
+    if !CompoundSelector.matches(compound, doc, candidate, mut env) {
+        return false
+    }
+    if is_last {
+        return true
+    }
+    match next {
+        .Some(next_combinator) =>
+            relative_chain_matches(doc, candidate, compounds, index + 1, next_combinator, mut env),
+        .None => false,
+    }
+}
+
+// Matches `compounds[index]` relative to `current` through `combinator`, recursing forward.
+pub fn relative_chain_matches(
+    doc: megi_core.Document,
+    current: megi_core.NodeId,
+    compounds: [(CompoundSelector, Option<Combinator>)],
+    index: u64,
+    combinator: Combinator,
+    mut env: MatchEnv,
+) -> bool {
+    if !MatchEnv.spend(mut env) {
+        return false
+    }
+    // Test each candidate as visited (lazy DFS): the budget is spent once per
+    // candidate, and there is no fixed node cut that would silently produce
+    // false negatives on large documents (#1133).
+    match combinator {
+        .Child => {
+            for child_id in megi_core.Document.children(doc, current) {
+                if relative_check(doc, child_id, compounds, index, mut env) {
+                    return true
+                }
+                if MatchEnv.budget_exhausted(env) {
+                    return false
+                }
+            }
+        }
+        .Descendant => {
+            let stack: Vec<megi_core.NodeId> = []
+            for child_id in megi_core.Document.children(doc, current) {
+                stack.push(child_id)
+            }
+            while stack.len() > 0 {
+                let candidate = stack[stack.len() - 1]
+                stack.truncate(stack.len() - 1)
+                if relative_check(doc, candidate, compounds, index, mut env) {
+                    return true
+                }
+                if MatchEnv.budget_exhausted(env) {
+                    return false
+                }
+                for child_id in megi_core.Document.children(doc, candidate) {
+                    stack.push(child_id)
+                }
+            }
+        }
+        .NextSibling => {
+            let sibling = megi_core.Document.node(doc, current).next_sibling
+            while sibling is .Some(sibling_id) {
+                if MatchEnv.budget_exhausted(env) {
+                    return false
+                }
+                if megi_core.Document.node(doc, sibling_id).as_element().is_some()
+                    && relative_check(doc, sibling_id, compounds, index, mut env)
+                {
+                    return true
+                }
+                sibling = megi_core.Document.node(doc, sibling_id).next_sibling
+            }
+        }
+        .SubsequentSibling => {
+            let sibling = megi_core.Document.node(doc, current).next_sibling
+            while sibling is .Some(sibling_id) {
+                if MatchEnv.budget_exhausted(env) {
+                    return false
+                }
+                if megi_core.Document.node(doc, sibling_id).as_element().is_some()
+                    && relative_check(doc, sibling_id, compounds, index, mut env)
+                {
+                    return true
+                }
+                sibling = megi_core.Document.node(doc, sibling_id).next_sibling
+            }
+        }
+    }
+    false
+}
+
+// A comma-separated list of complex selectors (`h1, h2, .title`).
+pub struct SelectorList {
+    pub selectors: Vec<ComplexSelector>,
+}
+
+pub fn SelectorList.default() -> SelectorList {
+    SelectorList { selectors: [] }
+}
+
+pub fn SelectorList.matches(
+    list: SelectorList,
+    doc: megi_core.Document,
+    node_id: megi_core.NodeId,
+    mut env: MatchEnv,
+) -> bool {
+    let outermost = MatchEnv.enter_match(mut env)
+    let result = SelectorList.matches_inner(list, doc, node_id, mut env)
+    MatchEnv.exit_match(mut env)
+    if outermost && MatchEnv.budget_exhausted(env) {
+        return false
+    }
+    result
+}
+
+pub fn SelectorList.matches_inner(
+    list: SelectorList,
+    doc: megi_core.Document,
+    node_id: megi_core.NodeId,
+    mut env: MatchEnv,
+) -> bool {
+    for selector in list.selectors {
+        if ComplexSelector.matches(selector, doc, node_id, mut env) {
+            return true
+        }
+    }
+    false
+}
+
+// Whether any selector in the list reads tree context around the subject.
+pub fn SelectorList.depends_on_context(list: SelectorList) -> bool {
+    for selector in list.selectors {
+        if ComplexSelector.depends_on_context(selector) {
+            return true
+        }
+    }
+    false
+}
+
+// Maximum specificity among the selectors of the list that match `node_id`.
+pub fn SelectorList.matching_specificity(
+    list: SelectorList,
+    doc: megi_core.Document,
+    node_id: megi_core.NodeId,
+    mut env: MatchEnv,
+) -> Option<Specificity> {
+    // Share one budget across the alternative selectors of the list.
+    MatchEnv.enter_scope(mut env)
+    let best: Option<Specificity> = .None
+    for selector in list.selectors {
+        if ComplexSelector.matches(selector.clone(), doc, node_id, mut env) {
+            let sp = ComplexSelector.specificity(selector)
+            best = match best {
+                .Some(b) => if sp > b { .Some(sp) } else { .Some(b) },
+                .None => .Some(sp),
+            }
+        }
+    }
+    MatchEnv.exit_scope(mut env)
+    best
+}
+
+// Maximum specificity among all selectors in the list.
+pub fn SelectorList.max_specificity(list: SelectorList) -> Specificity {
+    let best = Specificity.zero()
+    for selector in list.selectors {
+        let sp = ComplexSelector.specificity(selector)
+        if sp > best {
+            best = sp
+        }
+    }
+    best
+}
+
+// What a selector reads beyond the subject's own name/attributes/state.
+@derive(Copy, Eq, Ord)
+pub enum SharingRisk {
+    // Ancestor tags/attributes/state and descendant/child relations only.
+    Safe,
+    // Also reads the subject's sibling/type position.
+    SubjectPosition,
+    // Also reads an ancestor's sibling/type position.
+    AncestorPosition,
+    // Reads a sibling combinator.
+    Sibling,
+    // Reads tree structure (`:empty`, `:has`, shadow context, ...).
+    Tree,
+}
+
+pub struct RiskFlags {
+    pub sibling: bool,
+    pub tree: bool,
+    pub subject_position: bool,
+    pub ancestor_position: bool,
+}
+
+pub fn RiskFlags.default() -> RiskFlags {
+    RiskFlags { sibling: false, tree: false, subject_position: false, ancestor_position: false }
+}
+
+pub fn collect_pseudo_risk(pseudo: PseudoClass, on_subject: bool, mut flags: RiskFlags) {
+    match pseudo {
+        .FirstChild
+        | .LastChild
+        | .OnlyChild
+        | .NthChild(_)
+        | .FirstOfType
+        | .LastOfType
+        | .OnlyOfType
+        | .NthOfType(_)
+        | .NthLastChild(_)
+        | .NthLastOfType(_) => {
+            if on_subject {
+                flags.subject_position = true
+            } else {
+                flags.ancestor_position = true
+            }
+            return
+        }
+        _ => {}
+    }
+    match pseudo {
+        .Empty | .Scope | .Has(_) | .Host(_) | .Slotted(_) | .Backdrop => flags.tree = true,
+        .Is(list) | .Where(list) | .Not(list) => {
+            for inner in list.selectors {
+                ComplexSelector.collect_sharing_risk(inner, !on_subject, mut flags)
+            }
+        }
+        _ => {}
+    }
+}
