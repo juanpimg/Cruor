@@ -1,7 +1,7 @@
 # Empezar con Cruor
 
-Cruor es un motor de navegación web escrito desde cero en **Blood**. No hay Rust en
-el proyecto: el código vive en `blood/src` y los ports por capa en `blood/lanes`.
+Cruor es un motor de navegación web escrito desde cero en **Blood**: el código
+vive en `blood/src` y los ports por capa en `blood/lanes`.
 
 ## Requisitos
 
@@ -72,7 +72,6 @@ blood/            el motor y la UI, en Blood
 docs/             especificaciones, arquitectura y planes
   blood-port/     informe de migración, paridad, rendimiento y hoja de ruta
 tests/            corpus de conformidad (html5lib, WPT, test262, fixtures)
-crates/_retired/  árbol Rust archivado (solo referencia histórica)
 ```
 
 ## Siguientes pasos

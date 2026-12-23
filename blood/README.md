@@ -1,8 +1,7 @@
 # Cruor in Blood
 
-The engine, written in Blood. There is no Rust tree: the code lives in
-`src/` (engine modules) and `lanes/*-port` (complete ports, one lane per
-historical crate). Nothing here compiles Rust.
+The engine, written in Blood. The code lives in `src/` (engine modules) and
+`lanes/*-port` (complete ports, one lane per subsystem).
 
 ## Working rules on this machine
 

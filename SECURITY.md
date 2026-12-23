@@ -61,8 +61,8 @@ These are open, tracked limitations — not fixed behavior:
 - **TLS/cripto sin auditar** (`pkg/http`, `pkg/tls`): pre-alpha.
 - **Sin sandbox del renderer**: no Landlock/seccomp isolation yet; the shell
   runs with the user's full capabilities.
-- **Sin fuzzing continuo**: the Rust-era fuzz targets were retired with the
-  Rust tree; new Blood targets are pending.
+- **Sin fuzzing continuo**: the previous fuzz targets were retired with the
+  engine rewrite; new Blood targets are pending.
 - **Fuentes web**: no WOFF2 support yet, so no font-decoder attack surface, but
   also no protection guarantees for future implementations.
 - **AVIF/JPEG-XL**: not implemented (no attack surface, no support).
