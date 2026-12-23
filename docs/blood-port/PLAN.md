@@ -61,7 +61,7 @@ cerradas sobre el total:
 - El trabajo parcial **no** suma al %: se informa aparte (por ejemplo, paridad
   visual del motor nuevo), para no inflar el número.
 
-Estado: **0 %** (0 de 20 piezas cerradas). El motor nuevo en Blood ya
+Estado: **~1 %** (1 de 20 piezas cerradas: `bench`). El motor nuevo en Blood ya
 funciona y se mide con Chrome, pero todavía no sustituye a ninguna pieza de
 Megi.
 
