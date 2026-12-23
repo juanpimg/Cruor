@@ -1,0 +1,293 @@
+namespace js
+
+// UTF-16 code-unit semantics for JavaScript strings.
+//
+// JavaScript strings are sequences of UTF-16 code units: `.length` counts
+// units, indices address units, and an astral character occupies two units
+// (a surrogate pair). Blood's `str` is UTF-8, so these helpers convert on
+// demand. A lone surrogate cannot be stored in UTF-8: wherever a conversion
+// would produce one it becomes U+FFFD (documented limitation).
+
+const UNIT_HIGH_MIN: u32 = 55296
+const UNIT_HIGH_MAX: u32 = 56319
+const UNIT_LOW_MIN: u32 = 56320
+const UNIT_LOW_MAX: u32 = 57343
+const UNIT_REPLACEMENT: u32 = 65533
+
+pub fn is_surrogate_unit(cp: u32) -> bool {
+    cp >= UNIT_HIGH_MIN && cp <= UNIT_LOW_MAX
+}
+
+// Number of UTF-16 code units in `s`.
+pub fn utf16_len(s: str) -> u64 {
+    let n = 0
+    for c in s.chars() {
+        if c > 65535 {
+            n += 2
+        } else {
+            n += 1
+        }
+    }
+    n
+}
+
+// UTF-16 code units of `s`.
+pub fn utf16_units(s: str) -> Vec<u16> {
+    let out: Vec<u16> = []
+    for c in s.chars() {
+        if c > 65535 {
+            let v = c - 65536
+            out.push((55296 + (v >> 10)).to_u16())
+            out.push((56320 + (v & 1023)).to_u16())
+        } else {
+            out.push(c.to_u16())
+        }
+    }
+    out
+}
+
+// Inverse of utf16_units: pairs combine into scalars, lone surrogate units
+// become U+FFFD.
+pub fn from_utf16(move units: Vec<u16>) -> str {
+    let out = ""
+    let i = 0
+    while i < units.len() {
+        let u = units[i].to_u32()
+        if u >= UNIT_HIGH_MIN && u <= UNIT_HIGH_MAX && i + 1 < units.len() {
+            let lo = units[i + 1].to_u32()
+            if lo >= UNIT_LOW_MIN && lo <= UNIT_LOW_MAX {
+                let cp = 65536 + ((u - UNIT_HIGH_MIN) << 10) + (lo - UNIT_LOW_MIN)
+                out.push(std.text.from_scalar(cp))
+                i += 2
+                continue
+            }
+        }
+        let shown = if is_surrogate_unit(u) { UNIT_REPLACEMENT } else { u }
+        out.push(std.text.from_scalar(shown))
+        i += 1
+    }
+    out
+}
+
+// Unit at index `n` rendered as a string ("" past the end).
+pub fn utf16_char_at(s: str, n: u64) -> str {
+    let units = utf16_units(s)
+    if n >= units.len() {
+        return ""
+    }
+    let one: Vec<u16> = []
+    one.push(units[n])
+    from_utf16(one)
+}
+
+pub fn utf16_code_unit(s: str, n: u64) -> Option<u16> {
+    let units = utf16_units(s)
+    if n < units.len() {
+        Option.Some(units[n])
+    } else {
+        Option.None
+    }
+}
+
+pub fn utf16_code_point_at(s: str, n: u64) -> Option<u32> {
+    let units = utf16_units(s)
+    if n >= units.len() {
+        return Option.None
+    }
+    let u = units[n].to_u32()
+    if u >= UNIT_HIGH_MIN && u <= UNIT_HIGH_MAX && n + 1 < units.len() {
+        let lo = units[n + 1].to_u32()
+        if lo >= UNIT_LOW_MIN && lo <= UNIT_LOW_MAX {
+            return Option.Some(65536 + ((u - UNIT_HIGH_MIN) << 10) + (lo - UNIT_LOW_MIN))
+        }
+    }
+    Option.Some(u)
+}
+
+// Units [start, end), clamped.
+pub fn utf16_slice(s: str, start: u64, end: u64) -> str {
+    let units = utf16_units(s)
+    let len = units.len()
+    let a = if start > len { len } else { start }
+    let b = if end > len { len } else { end }
+    if a >= b {
+        return ""
+    }
+    from_utf16(units.slice(a, b))
+}
+
+// Code-unit index of `needle` at or after `from`, or -1.
+pub fn utf16_index_of(s: str, needle: str, from: u64) -> f64 {
+    let hay = utf16_units(s)
+    let pin = utf16_units(needle)
+    let len = hay.len()
+    let start = if from > len { len } else { from }
+    if pin.len() == 0 {
+        return start.to_f64()
+    }
+    if pin.len() > len {
+        return -1.0
+    }
+    let i = start
+    while i + pin.len() <= len {
+        let j = 0
+        let ok = true
+        while j < pin.len() {
+            if hay[i + j] != pin[j] {
+                ok = false
+                break
+            }
+            j += 1
+        }
+        if ok {
+            return i.to_f64()
+        }
+        i += 1
+    }
+    -1.0
+}
+
+// --- escapes --------------------------------------------------------------
+
+pub fn hex_digit(b: u8) -> Option<u32> {
+    if b >= 48 && b <= 57 {
+        Option.Some((b - 48).to_u32())
+    } else if b >= 97 && b <= 102 {
+        Option.Some((b - 87).to_u32())
+    } else if b >= 65 && b <= 70 {
+        Option.Some((b - 55).to_u32())
+    } else {
+        Option.None
+    }
+}
+
+// `n` hex digits starting at byte `at`.
+pub fn hex_value(src: str, at: u64, n: u64) -> Option<u32> {
+    let v: u32 = 0
+    let i = 0
+    while i < n {
+        if at + i >= src.len() {
+            return Option.None
+        }
+        match hex_digit(src.byte(at + i)) {
+            .Some(d) => v = (v << 4) | d,
+            .None => return Option.None,
+        }
+        i += 1
+    }
+    Option.Some(v)
+}
+
+// Cook the escape sequences of a template literal chunk. Surrogate pairs
+// written as two \uXXXX escapes combine; lone surrogates become U+FFFD.
+pub fn unescape_js(raw: str) -> str {
+    let out = ""
+    let i = 0
+    while i < raw.len() {
+        let b = raw.byte(i)
+        if b != 92 {
+            let w = char_len_at(raw, i)
+            out.push(raw[i..i + w])
+            i += w
+            continue
+        }
+        i += 1
+        if i >= raw.len() {
+            break
+        }
+        let e = raw.byte(i)
+        if e == 110 {
+            out.push("\n")
+            i += 1
+        } else if e == 116 {
+            out.push("\t")
+            i += 1
+        } else if e == 114 {
+            out.push("\r")
+            i += 1
+        } else if e == 117 {
+            match hex_value(raw, i + 1, 4) {
+                .Some(cp) => {
+                    i += 5
+                    let scalar = if cp >= UNIT_HIGH_MIN && cp <= UNIT_HIGH_MAX && i + 1 < raw.len() && raw.byte(i) == 92 && raw.byte(i + 1) == 117 {
+                        match hex_value(raw, i + 2, 4) {
+                            .Some(lo) => {
+                                if lo >= UNIT_LOW_MIN && lo <= UNIT_LOW_MAX {
+                                    i += 6
+                                    65536 + ((cp - UNIT_HIGH_MIN) << 10) + (lo - UNIT_LOW_MIN)
+                                } else {
+                                    cp
+                                }
+                            },
+                            .None => cp,
+                        }
+                    } else {
+                        cp
+                    }
+                    let shown = if is_surrogate_unit(scalar) { UNIT_REPLACEMENT } else { scalar }
+                    out.push(std.text.from_scalar(shown))
+                },
+                .None => {
+                    out.push("u")
+                    i += 1
+                },
+            }
+        } else {
+            let w = char_len_at(raw, i)
+            out.push(raw[i..i + w])
+            i += w
+        }
+    }
+    out
+}
+
+// --- string helpers -------------------------------------------------------
+
+// Byte width of the UTF-8 scalar starting at byte `i`.
+pub fn char_len_at(s: str, i: u64) -> u64 {
+    let end = i + 1
+    while end < s.len() && !s.is_char_boundary(end) {
+        end += 1
+    }
+    end - i
+}
+
+pub fn str_index_of(s: str, needle: str, from: u64) -> f64 {
+    let start = if from > s.len() { s.len() } else { from }
+    if needle.len() == 0 {
+        return start.to_f64()
+    }
+    if start >= s.len() {
+        return -1.0
+    }
+    let at: Option<u64> = try {
+        Option.Some(s.find_from(needle, start)?)
+    } catch {
+        std.NotFound { .. } => Option.None,
+    }
+    match at {
+        .Some(i) => i.to_f64(),
+        .None => -1.0,
+    }
+}
+
+// ASCII-only case mapping; other scalars are copied unchanged.
+pub fn ascii_case(s: str, upper: bool) -> str {
+    let out = ""
+    let i = 0
+    while i < s.len() {
+        let b = s.byte(i)
+        let w = char_len_at(s, i)
+        let is_lower = b >= 97 && b <= 122
+        let is_upper = b >= 65 && b <= 90
+        if w == 1 && upper && is_lower {
+            out.push(std.text.from_scalar(b.to_u32() - 32))
+        } else if w == 1 && !upper && is_upper {
+            out.push(std.text.from_scalar(b.to_u32() + 32))
+        } else {
+            out.push(s[i..i + w])
+        }
+        i += w
+    }
+    out
+}

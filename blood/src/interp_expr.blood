@@ -28,20 +28,34 @@ pub fn Interp.eval(mut ix: Interp, move expr: Expr) -> Value fails { JsError } {
             Value.Obj(h)
         },
         .Object(entries) => {
-            let out: Vec<(str, Value)> = []
+            let out: Vec<Prop> = []
             for entry in move entries {
                 let k = entry.0
                 let e = entry.1
                 let v = ix.eval(e)?
-                out.push((k, v))
+                out.push(new_data_prop(k, v))
             }
             let h = ix.alloc_object(Option.Some(OBJECT_PROTO))
             ix.heap[h].props = out
             Value.Obj(h)
         },
         .Unary(op, e) => {
-            let v = ix.eval(e)?
-            ix.unary(op, v)
+            if op == .Delete {
+                match e {
+                    .Member(obj, key) => {
+                        let o = ix.eval(obj)?
+                        let k = ix.eval(key)?
+                        ix.delete_member(o, k)
+                    },
+                    other => {
+                        let _ = ix.eval(other)?
+                        Value.Bool(true)
+                    },
+                }
+            } else {
+                let v = ix.eval(e)?
+                ix.unary(op, v)
+            }
         },
         .Binary(op, l, r) => {
             let a = ix.eval(l)?
@@ -90,10 +104,10 @@ pub fn Interp.eval(mut ix: Interp, move expr: Expr) -> Value fails { JsError } {
                 .Member(obj, key) => {
                     let o = ix.eval(obj)?
                     let k = ix.eval(key)?
-                    let old = ix.get_member(o, k)
+                    let old = ix.get_member(o, k)?
                     let rhs = ix.eval(e)?
                     let v = ix.binary(op, old, rhs)
-                    ix.set_member(o, k, v.clone())
+                    ix.set_member(o, k, v.clone())?
                     v
                 },
             }
@@ -109,9 +123,9 @@ pub fn Interp.eval(mut ix: Interp, move expr: Expr) -> Value fails { JsError } {
                 .Member(obj, key) => {
                     let o = ix.eval(obj)?
                     let k = ix.eval(key)?
-                    let old = ix.to_number(ix.get_member(o, k))
+                    let old = ix.to_number(ix.get_member(o, k)?)
                     let v = step_number(old, increment)
-                    ix.set_member(o, k, v.clone())
+                    ix.set_member(o, k, v.clone())?
                     if prefix { v } else { Value.Number(old) }
                 },
             }
@@ -119,21 +133,31 @@ pub fn Interp.eval(mut ix: Interp, move expr: Expr) -> Value fails { JsError } {
         .Member(obj, key) => {
             let o = ix.eval(obj)?
             let k = ix.eval(key)?
-            ix.get_member(o, k)
+            ix.get_member(o, k)?
         },
         .Call(callee, arg_exprs) => {
+            let callee_is_super = expr_is_ident(callee, "super")
             match callee {
                 .Member(obj, key) => {
+                    let is_super_member = expr_is_ident(obj, "super")
                     let base = ix.eval(obj)?
                     let k = ix.eval(key)?
-                    let f = ix.get_member(base, k)
+                    let f = ix.get_member(base, k)?
                     let args = ix.eval_args(arg_exprs)?
-                    ix.call(f, base, args)?
+                    if is_super_member {
+                        // super.m(): the method runs with the current `this`.
+                        let recv = ix.lookup("this")
+                        ix.call(f, recv, args)?
+                    } else {
+                        ix.call(f, base, args)?
+                    }
                 },
                 other => {
                     let f = ix.eval(other)?
                     let args = ix.eval_args(arg_exprs)?
-                    ix.call(f, Value.Undefined, args)?
+                    // super(...) applies the parent constructor to `this`.
+                    let recv = if callee_is_super { ix.lookup("this") } else { Value.Undefined }
+                    ix.call(f, recv, args)?
                 },
             }
         },
@@ -143,6 +167,29 @@ pub fn Interp.eval(mut ix: Interp, move expr: Expr) -> Value fails { JsError } {
             ix.construct(c, args)?
         },
         .Func(params, body) => ix.make_function(params, body, ""),
+        .Arrow(params, body) => {
+            let f = ix.make_function(params, body, "")
+            match f {
+                .Obj(h) => ix.heap[h].arrow = true,
+                _ => {},
+            }
+            f
+        },
+        .Template(parts) => {
+            let out = ""
+            for part in move parts {
+                let v = ix.eval(part)?
+                out.push(ix.to_js_string(v))
+            }
+            Value.Str(out)
+        },
+    }
+}
+
+fn expr_is_ident(e: Expr, name: str) -> bool {
+    match e.clone() {
+        .Ident(n) => n == name,
+        _ => false,
     }
 }
 
@@ -160,7 +207,7 @@ fn Interp.assign_target(mut ix: Interp, move target: AssignTarget, move v: Value
         .Member(obj, key) => {
             let o = ix.eval(obj)?
             let k = ix.eval(key)?
-            ix.set_member(o, k, v)
+            ix.set_member(o, k, v)?
         },
     }
 }
@@ -189,7 +236,16 @@ pub fn Interp.call(mut ix: Interp, move callee: Value, move this_v: Value, args:
                     ix.frames[id].vars.push(Binding { name, value: a })
                     i += 1
                 }
-                ix.frames[id].vars.push(Binding { name: "this", value: this_v })
+                // Arrow functions are transparent for `this` and `arguments`.
+                if !ix.heap[h].arrow {
+                    ix.frames[id].vars.push(Binding { name: "this", value: this_v })
+                    let args_arr = ix.alloc_array(args.clone())
+                    ix.frames[id].vars.push(Binding { name: "arguments", value: Value.Obj(args_arr) })
+                }
+                match ix.heap[h].super_val.clone() {
+                    .Some(sv) => ix.frames[id].vars.push(Binding { name: "super", value: sv }),
+                    .None => {},
+                }
                 let body = ix.heap[h].body.clone()
                 Outcome.Flow(ix.exec_block(body)?)
             } catch {
@@ -204,7 +260,7 @@ pub fn Interp.call(mut ix: Interp, move callee: Value, move this_v: Value, args:
                 .Thrown(v) => fail JsError.Thrown { value: v },
             }
         },
-        .Builtin(b) => ix.call_builtin(b, this_v, args),
+        .Builtin(b) => ix.call_builtin(b, this_v, args)?,
         _ => Value.Undefined,
     }
 }
@@ -217,13 +273,22 @@ pub fn Interp.construct(mut ix: Interp, move callee: Value, args: Vec<Value>) ->
             if ix.heap[h].tag != .Func {
                 return Value.Undefined
             }
-            let proto = ix.lookup_prop(h, "prototype")
+            let proto = ix.lookup_prop_data(h, "prototype")
             let proto_h = match proto {
                 .Obj(ph) => ph,
                 _ => OBJECT_PROTO,
             }
             let inst = ix.alloc_object(Option.Some(proto_h))
             let this_v = Value.Obj(inst)
+            // A derived class without a constructor forwards to its parent.
+            if ix.heap[h].default_ctor {
+                match ix.heap[h].super_val.clone() {
+                    .Some(pv) => {
+                        let _ = ix.call(pv, this_v.clone(), args)?
+                    },
+                    .None => {},
+                }
+            }
             let f = Value.Obj(h)
             let r = ix.call(f, this_v.clone(), args)?
             match r {
@@ -231,7 +296,7 @@ pub fn Interp.construct(mut ix: Interp, move callee: Value, args: Vec<Value>) ->
                 _ => this_v,
             }
         },
-        .Builtin(b) => ix.call_builtin(b, Value.Undefined, args),
+        .Builtin(b) => ix.call_builtin(b, Value.Undefined, args)?,
         _ => Value.Undefined,
     }
 }
@@ -242,6 +307,9 @@ pub fn Interp.unary(ix: Interp, op: UnaryOp, v: Value) -> Value {
         .Plus => Value.Number(ix.to_number(v)),
         .Not => Value.Bool(!Value.truthy(v)),
         .Typeof => Value.Str(ix.type_of(v)),
+        // `delete` is handled on member expressions in eval; anything else
+        // deletes nothing and reports success.
+        .Delete => Value.Bool(true),
     }
 }
 
@@ -291,5 +359,51 @@ pub fn Interp.binary(ix: Interp, op: BinaryOp, a: Value, b: Value) -> Value {
             .Some((x, y)) => Value.Bool(x >= y),
             .None => Value.Bool(ix.to_number(a) >= ix.to_number(b)),
         },
+        .In => Value.Bool(ix.contains_key(b, a)),
+        .InstanceOf => Value.Bool(ix.instance_of(a, b)),
+    }
+}
+
+// `key in obj`: walks the prototype chain.
+fn Interp.contains_key(ix: Interp, obj: Value, key: Value) -> bool {
+    let k = ix.key_of(key)
+    match obj {
+        .Obj(h) => ix.has_prop(h, k),
+        _ => false,
+    }
+}
+
+// `obj instanceof ctor`: ctor.prototype appears in obj's prototype chain.
+fn Interp.instance_of(ix: Interp, obj: Value, ctor: Value) -> bool {
+    match obj {
+        .Obj(h) => match ctor {
+            .Obj(ch) => {
+                if ix.heap[ch].tag != .Func {
+                    return false
+                }
+                match ix.lookup_prop_data(ch, "prototype") {
+                    .Obj(want) => {
+                        let cur: Option<u64> = ix.heap[h].proto
+                        let depth: u64 = 0
+                        while depth < 64 {
+                            match cur {
+                                .Some(ph) => {
+                                    if ph == want {
+                                        return true
+                                    }
+                                    cur = ix.heap[ph].proto
+                                },
+                                .None => return false,
+                            }
+                            depth += 1
+                        }
+                        false
+                    },
+                    _ => false,
+                }
+            },
+            _ => false,
+        },
+        _ => false,
     }
 }

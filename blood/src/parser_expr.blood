@@ -82,7 +82,73 @@ fn Parser.parse_expression(mut p: Parser) -> Expr {
     out
 }
 
+// Lookahead helpers for arrow recognition: `x =>` and `( params ) =>`.
+fn Parser.peek_kind(p: Parser, off: u64) -> TokenKind {
+    let i = p.pos + off
+    if i < p.tokens.len() {
+        p.tokens[i].kind
+    } else {
+        .Eof
+    }
+}
+
+fn Parser.matching_paren(p: Parser) -> u64 {
+    let depth: u64 = 0
+    let i = p.pos
+    while i < p.tokens.len() {
+        let k = p.tokens[i].kind
+        if k == .LParen {
+            depth += 1
+        } else if k == .RParen {
+            depth -= 1
+            if depth == 0 {
+                return i
+            }
+        } else if k == .Eof {
+            return i
+        }
+        i += 1
+    }
+    p.tokens.len()
+}
+
+fn Parser.try_arrow(mut p: Parser) -> Option<Expr> {
+    if p.kind() == .Ident && p.peek_kind(1) == .Arrow {
+        let name = p.text()
+        p.pos += 2
+        let params: Vec<str> = []
+        params.push(name)
+        return Option.Some(p.arrow_body(params))
+    }
+    if p.kind() == .LParen {
+        let close = p.matching_paren()
+        if close + 1 < p.tokens.len() && p.tokens[close + 1].kind == .Arrow {
+            let params = p.parse_params()
+            p.eat(.Arrow)
+            return Option.Some(p.arrow_body(params))
+        }
+    }
+    Option.None
+}
+
+// Expression bodies become `return expr` so both forms execute the same way.
+fn Parser.arrow_body(mut p: Parser, move params: Vec<str>) -> Expr {
+    if p.check(.LBrace) {
+        let body = p.parse_block()
+        Expr.Arrow(params, body)
+    } else {
+        let e = p.parse_assignment()
+        let body: Vec<Stmt> = []
+        body.push(Stmt.Return(Option.Some(e)))
+        Expr.Arrow(params, body)
+    }
+}
+
 fn Parser.parse_assignment(mut p: Parser) -> Expr {
+    match p.try_arrow() {
+        .Some(a) => return a,
+        .None => {},
+    }
     let left = p.parse_ternary()
     if p.eat(.Assign) {
         let right = p.parse_assignment()
@@ -121,15 +187,39 @@ fn Parser.parse_binary(mut p: Parser, min_prec: u64) -> Expr {
     let left = p.parse_unary()
     while true {
         let k = p.kind()
-        let prec = precedence(k)
+        let prec = p.binary_precedence()
         if prec == 0 || prec < min_prec {
             break
         }
+        let word = if k == .Ident { p.text() } else { "" }
         p.pos += 1
         let right = p.parse_binary(prec + 1)
-        left = make_binary(k, move left, move right)
+        left = combine_binary(k, word, move left, move right)
     }
     left
+}
+
+// `in` and `instanceof` are keyword operators at relational precedence.
+fn Parser.binary_precedence(p: Parser) -> u64 {
+    let k = p.kind()
+    if k == .Ident {
+        let w = p.text()
+        if w == "in" || w == "instanceof" {
+            return 4
+        }
+        return 0
+    }
+    precedence(k)
+}
+
+fn combine_binary(k: TokenKind, word: str, move left: Expr, move right: Expr) -> Expr {
+    if k == .Ident {
+        if word == "in" {
+            return Expr.Binary(.In, left, right)
+        }
+        return Expr.Binary(.InstanceOf, left, right)
+    }
+    make_binary(k, left, right)
 }
 
 fn Parser.parse_unary(mut p: Parser) -> Expr {
@@ -150,6 +240,9 @@ fn Parser.parse_unary(mut p: Parser) -> Expr {
     }
     if p.eat_word("typeof") {
         return Expr.Unary(.Typeof, p.parse_unary())
+    }
+    if p.eat_word("delete") {
+        return Expr.Unary(.Delete, p.parse_unary())
     }
     p.parse_postfix()
 }
@@ -291,8 +384,15 @@ fn Parser.parse_object_literal(mut p: Parser) -> Expr {
             p.pos += 1
             k
         }
-        p.eat(.Colon)
-        let value = p.parse_assignment()
+        let value = if p.check(.LParen) {
+            // Method shorthand: { f(a) { ... } } is a function property.
+            let params = p.parse_params()
+            let body = p.parse_block()
+            Expr.Func(params, body)
+        } else {
+            p.eat(.Colon)
+            p.parse_assignment()
+        }
         entries.push((key, value))
         let more = p.eat(.Comma)
         if !more {
@@ -347,6 +447,11 @@ fn Parser.parse_primary(mut p: Parser) -> Expr {
         },
         .LBracket => p.parse_array_literal(),
         .LBrace => p.parse_object_literal(),
+        .Template => {
+            let raw: str = p.tokens[p.pos].text.clone()
+            p.pos += 1
+            parse_template(raw)
+        },
         _ => {
             p.pos += 1
             Expr.Undefined

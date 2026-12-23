@@ -5,10 +5,19 @@ namespace js
 //
 // Garbage collection: none yet. Entries are never reclaimed for the lifetime
 // of the interpreter. Environments (frames) have the same story. This is fine
-// for short scripts and tests; a real engine would add a mark-and-sweep pass.
+// for short scripts and tests; the README sketches a mark-and-sweep design.
 
 @derive(Copy, Eq)
 pub enum ObjTag { Array, Object, Func }
+
+// One property slot. Data properties carry `value`; accessor properties
+// (Object.defineProperty) carry `getter`/`setter` instead.
+pub struct Prop {
+    pub key: str,
+    pub value: Value,
+    pub getter: Option<Value>,
+    pub setter: Option<Value>,
+}
 
 // One heap entry. The fields are a flat record rather than an enum payload so
 // property mutation (`ix.heap[h].items.push(..)`) writes in place without
@@ -16,12 +25,19 @@ pub enum ObjTag { Array, Object, Func }
 pub struct HeapObj {
     pub tag: ObjTag,
     pub proto: Option<u64>,
-    pub props: Vec<(str, Value)>,
+    pub props: Vec<Prop>,
     pub items: Vec<Value>,
     pub params: Vec<str>,
     pub body: Vec<Stmt>,
     pub env: u64,
     pub name: str,
+    // Arrow functions keep `this`/`arguments` lexical: calls do not bind them.
+    pub arrow: bool,
+    // A derived class with no explicit constructor forwards `new` to its parent.
+    pub default_ctor: bool,
+    // What `super` means inside this function: parent constructor for a
+    // constructor, parent prototype for a method.
+    pub super_val: Option<Value>,
 }
 
 // Prototype handles are allocated first by Interp.install_prototypes.
@@ -55,6 +71,10 @@ pub fn parse_index(k: str) -> Option<u64> {
     }
 }
 
+pub fn new_data_prop(key: str, move value: Value) -> Prop {
+    Prop { key: key.clone(), value, getter: Option.None, setter: Option.None }
+}
+
 fn blank(tag: ObjTag, proto: Option<u64>) -> HeapObj {
     HeapObj {
         tag,
@@ -65,6 +85,9 @@ fn blank(tag: ObjTag, proto: Option<u64>) -> HeapObj {
         body: [],
         env: 0,
         name: "",
+        arrow: false,
+        default_ctor: false,
+        super_val: Option.None,
     }
 }
 
@@ -97,47 +120,103 @@ pub fn Interp.alloc_function(mut ix: Interp, move params: Vec<str>, move body: V
 pub fn Interp.make_function(mut ix: Interp, move params: Vec<str>, move body: Vec<Stmt>, name: str) -> Value {
     let h = ix.alloc_function(params, body, name.clone())
     let ph = ix.alloc_object(Option.Some(OBJECT_PROTO))
-    ix.heap[ph].props.push(("constructor", Value.Obj(h)))
-    ix.heap[h].props.push(("prototype", Value.Obj(ph)))
-    ix.heap[h].props.push(("name", Value.Str(name.clone())))
+    ix.heap[ph].props.push(new_data_prop("constructor", Value.Obj(h)))
+    ix.heap[h].props.push(new_data_prop("prototype", Value.Obj(ph)))
+    ix.heap[h].props.push(new_data_prop("name", Value.Str(name.clone())))
     Value.Obj(h)
 }
 
 pub fn Interp.push_prop(mut ix: Interp, h: u64, key: str, item: Value) {
-    ix.heap[h].props.push((key.clone(), item.clone()))
+    ix.heap[h].props.push(new_data_prop(key, item.clone()))
 }
 
-// Own property lookup: array index and length are virtual, then the property
-// list. Returns None when the handle does not carry the key itself.
-pub fn Interp.own_prop(ix: Interp, h: u64, k: str) -> Option<Value> {
+// Replace (or create) an own data property without accessor semantics.
+pub fn Interp.define_data(mut ix: Interp, h: u64, key: str, move value: Value) {
+    for i in 0..ix.heap[h].props.len() {
+        if ix.heap[h].props[i].key == key {
+            ix.heap[h].props[i].value = value.clone()
+            ix.heap[h].props[i].getter = Option.None
+            ix.heap[h].props[i].setter = Option.None
+            return
+        }
+    }
+    ix.heap[h].props.push(new_data_prop(key, value))
+}
+
+pub fn Interp.define_accessor(mut ix: Interp, h: u64, key: str, getter: Option<Value>, setter: Option<Value>) {
+    for i in 0..ix.heap[h].props.len() {
+        if ix.heap[h].props[i].key == key {
+            ix.heap[h].props[i].getter = getter.clone()
+            ix.heap[h].props[i].setter = setter.clone()
+            return
+        }
+    }
+    ix.heap[h].props.push(Prop { key: key.clone(), value: Value.Undefined, getter: getter.clone(), setter: setter.clone() })
+}
+
+// Own slot: array index and length are virtual, then the property list.
+pub fn Interp.own_slot(ix: Interp, h: u64, k: str) -> Option<Prop> {
     if ix.heap[h].tag == .Array {
         if k == "length" {
-            return Option.Some(Value.Number(ix.heap[h].items.len().to_f64()))
+            return Option.Some(new_data_prop("length", Value.Number(ix.heap[h].items.len().to_f64())))
         }
         match parse_index(k) {
             .Some(idx) => {
                 if idx < ix.heap[h].items.len() {
-                    return Option.Some(ix.heap[h].items[idx].clone())
+                    return Option.Some(new_data_prop(k, ix.heap[h].items[idx].clone()))
                 }
             },
             .None => {},
         }
     }
     for i in 0..ix.heap[h].props.len() {
-        if ix.heap[h].props[i].0 == k {
-            return Option.Some(ix.heap[h].props[i].1.clone())
+        if ix.heap[h].props[i].key == k {
+            return Option.Some(ix.heap[h].props[i].clone())
         }
     }
     Option.None
 }
 
-// Property read walking the prototype chain (depth-limited against cycles).
-pub fn Interp.lookup_prop(ix: Interp, h: u64, k: str) -> Value {
+// Own data value (getters are not invoked; accessors read as undefined).
+pub fn Interp.own_prop(ix: Interp, h: u64, k: str) -> Option<Value> {
+    match ix.own_slot(h, k) {
+        .Some(prop) => Option.Some(prop.value),
+        .None => Option.None,
+    }
+}
+
+// Property read walking the prototype chain, invoking getters with the
+// original receiver as `this`.
+pub fn Interp.lookup_prop(mut ix: Interp, start: u64, receiver: u64, k: str) -> Value fails { JsError } {
+    let cur = start
+    let depth: u64 = 0
+    while depth < 64 {
+        match ix.own_slot(cur, k) {
+            .Some(prop) => {
+                match prop.getter.clone() {
+                    .Some(g) => return ix.call(g, Value.Obj(receiver), [])?,
+                    .None => return prop.value.clone(),
+                }
+            },
+            .None => {},
+        }
+        match ix.heap[cur].proto {
+            .Some(parent) => cur = parent,
+            .None => break,
+        }
+        depth += 1
+    }
+    Value.Undefined
+}
+
+// Data-only lookup: ignores getters/setters (used by the class machinery and
+// internal reads such as `prototype`).
+pub fn Interp.lookup_prop_data(ix: Interp, h: u64, k: str) -> Value {
     let cur = h
     let depth: u64 = 0
     while depth < 64 {
-        match ix.own_prop(cur, k) {
-            .Some(v) => return v,
+        match ix.own_slot(cur, k) {
+            .Some(prop) => return prop.value,
             .None => {},
         }
         match ix.heap[cur].proto {
@@ -150,13 +229,30 @@ pub fn Interp.lookup_prop(ix: Interp, h: u64, k: str) -> Value {
 }
 
 pub fn Interp.has_own_prop(ix: Interp, h: u64, k: str) -> bool {
-    ix.own_prop(h, k).is_some()
+    ix.own_slot(h, k).is_some()
+}
+
+pub fn Interp.has_prop(ix: Interp, h: u64, k: str) -> bool {
+    let cur = h
+    let depth: u64 = 0
+    while depth < 64 {
+        if ix.own_slot(cur, k).is_some() {
+            return true
+        }
+        match ix.heap[cur].proto {
+            .Some(parent) => cur = parent,
+            .None => break,
+        }
+        depth += 1
+    }
+    false
 }
 
 // Property write, in place: arrays grow with `undefined` holes, `length`
-// truncates or extends, object keys are appended when new. Writing an
-// inherited key creates an own property (no setters in this subset).
-pub fn Interp.set_member(mut ix: Interp, base: Value, key: Value, move item: Value) {
+// truncates or extends, data keys are appended when new, and accessor
+// properties call their setter (on the object that owns the accessor, with
+// the original object as `this`).
+pub fn Interp.set_member(mut ix: Interp, base: Value, key: Value, move item: Value) -> () fails { JsError } {
     match base {
         .Obj(h) => {
             let k = ix.key_of(key)
@@ -191,13 +287,65 @@ pub fn Interp.set_member(mut ix: Interp, base: Value, key: Value, move item: Val
                     .None => {},
                 }
             }
-            for i in 0..ix.heap[h].props.len() {
-                if ix.heap[h].props[i].0 == k {
-                    ix.heap[h].props[i].1 = item
+            match ix.own_slot(h, k) {
+                .Some(prop) => {
+                    match prop.setter.clone() {
+                        .Some(s) => {
+                            let args: Vec<Value> = []
+                            args.push(item.clone())
+                            let _ = ix.call(s, Value.Obj(h), args)?
+                            return
+                        },
+                        .None => {},
+                    }
+                    if prop.getter.is_some() {
+                        return
+                    }
+                    for i in 0..ix.heap[h].props.len() {
+                        if ix.heap[h].props[i].key == k {
+                            ix.heap[h].props[i].value = item.clone()
+                            return
+                        }
+                    }
                     return
-                }
+                },
+                .None => {},
             }
-            ix.heap[h].props.push((k, item))
+            let cur = match ix.heap[h].proto {
+                .Some(parent) => parent,
+                .None => {
+                    ix.heap[h].props.push(new_data_prop(k, item))
+                    return
+                },
+            }
+            let depth: u64 = 0
+            while depth < 64 {
+                match ix.own_slot(cur, k) {
+                    .Some(prop) => {
+                        match prop.setter.clone() {
+                            .Some(s) => {
+                                let args: Vec<Value> = []
+                                args.push(item.clone())
+                                let _ = ix.call(s, Value.Obj(h), args)?
+                                return
+                            },
+                            .None => {
+                                if prop.getter.is_some() {
+                                    return
+                                }
+                                break
+                            },
+                        }
+                    },
+                    .None => {},
+                }
+                match ix.heap[cur].proto {
+                    .Some(parent) => cur = parent,
+                    .None => break,
+                }
+                depth += 1
+            }
+            ix.heap[h].props.push(new_data_prop(k, item))
         },
         _ => {},
     }
@@ -205,12 +353,42 @@ pub fn Interp.set_member(mut ix: Interp, base: Value, key: Value, move item: Val
 
 // Property read by value key. Strings answer `length` and their methods
 // directly; everything else goes through the heap.
-pub fn Interp.get_member(ix: Interp, v: Value, key: Value) -> Value {
+pub fn Interp.get_member(mut ix: Interp, v: Value, key: Value) -> Value fails { JsError } {
     let k = ix.key_of(key)
     match v {
         .Str(s) => string_member(s, k),
-        .Obj(h) => ix.lookup_prop(h, k),
+        .Obj(h) => ix.lookup_prop(h, h, k)?,
         _ => Value.Undefined,
+    }
+}
+
+// `delete obj[key]`: array slots become holes (length is kept), object
+// properties are removed. Always reports success like JavaScript's sloppy mode.
+pub fn Interp.delete_member(mut ix: Interp, base: Value, key: Value) -> Value {
+    match base {
+        .Obj(h) => {
+            let k = ix.key_of(key)
+            if ix.heap[h].tag == .Array {
+                match parse_index(k) {
+                    .Some(idx) => {
+                        if idx < ix.heap[h].items.len() {
+                            ix.heap[h].items[idx] = Value.Undefined
+                        }
+                        return Value.Bool(true)
+                    },
+                    .None => {},
+                }
+            }
+            let kept: Vec<Prop> = []
+            for i in 0..ix.heap[h].props.len() {
+                if ix.heap[h].props[i].key != k {
+                    kept.push(ix.heap[h].props[i].clone())
+                }
+            }
+            ix.heap[h].props = kept
+            Value.Bool(true)
+        },
+        _ => Value.Bool(true),
     }
 }
 
@@ -223,17 +401,17 @@ pub fn Interp.key_of(ix: Interp, v: Value) -> str {
     }
 }
 
-// String members: `length` plus the method set, returned as builtins that
-// receive the string as `this`.
+// String members: `length` (in UTF-16 code units) plus the method set,
+// returned as builtins that receive the string as `this`.
 fn string_member(s: str, k: str) -> Value {
     if k == "length" {
-        return Value.Number(s.len().to_f64())
+        return Value.Number(utf16_len(s).to_f64())
     }
     if is_index_text(k) {
         match parse_index(k) {
             .Some(idx) => {
-                if str_byte_offset(s, idx) < s.len() {
-                    return Value.Str(str_char_at(s, idx))
+                if idx < utf16_len(s) {
+                    return Value.Str(utf16_char_at(s, idx))
                 }
                 return Value.Undefined
             },
@@ -242,10 +420,22 @@ fn string_member(s: str, k: str) -> Value {
     }
     if k == "charAt" {
         Value.Builtin(.StrCharAt)
+    } else if k == "charCodeAt" {
+        Value.Builtin(.StrCharCodeAt)
+    } else if k == "codePointAt" {
+        Value.Builtin(.StrCodePointAt)
     } else if k == "indexOf" {
         Value.Builtin(.StrIndexOf)
     } else if k == "slice" {
         Value.Builtin(.StrSlice)
+    } else if k == "substring" {
+        Value.Builtin(.StrSubstring)
+    } else if k == "replace" {
+        Value.Builtin(.StrReplace)
+    } else if k == "padStart" {
+        Value.Builtin(.StrPadStart)
+    } else if k == "padEnd" {
+        Value.Builtin(.StrPadEnd)
     } else if k == "toUpperCase" {
         Value.Builtin(.StrUpper)
     } else if k == "toLowerCase" {
@@ -261,91 +451,4 @@ fn string_member(s: str, k: str) -> Value {
     } else {
         Value.Undefined
     }
-}
-
-// --- string helpers -------------------------------------------------------
-
-// The character starting at byte `i` (UTF-8 aware; JS would count UTF-16
-// code units, this subset assumes one code unit per scalar).
-pub fn char_len_at(s: str, i: u64) -> u64 {
-    let end = i + 1
-    while end < s.len() && !s.is_char_boundary(end) {
-        end += 1
-    }
-    end - i
-}
-
-// Character at scalar index n, "" past the end.
-pub fn str_char_at(s: str, n: u64) -> str {
-    let i = 0
-    let seen = 0
-    while i < s.len() {
-        let w = char_len_at(s, i)
-        if seen == n {
-            return s[i..i + w].clone()
-        }
-        i += w
-        seen += 1
-    }
-    ""
-}
-
-// Byte offset of scalar index n (clamped to the end).
-pub fn str_byte_offset(s: str, n: u64) -> u64 {
-    let i = 0
-    let seen = 0
-    while i < s.len() && seen < n {
-        i += char_len_at(s, i)
-        seen += 1
-    }
-    i
-}
-
-// Largest char boundary <= i (clamped to the string length).
-pub fn char_boundary_floor(s: str, i: u64) -> u64 {
-    if i >= s.len() {
-        s.len()
-    } else {
-        s.floor_char_boundary(i)
-    }
-}
-
-pub fn str_index_of(s: str, needle: str, from: u64) -> f64 {
-    let start = if from > s.len() { s.len() } else { from }
-    if needle.len() == 0 {
-        return start.to_f64()
-    }
-    if start >= s.len() {
-        return -1.0
-    }
-    let at: Option<u64> = try {
-        Option.Some(s.find_from(needle, start)?)
-    } catch {
-        std.NotFound { .. } => Option.None,
-    }
-    match at {
-        .Some(i) => i.to_f64(),
-        .None => -1.0,
-    }
-}
-
-// ASCII-only case mapping; other scalars are copied unchanged.
-pub fn ascii_case(s: str, upper: bool) -> str {
-    let out = ""
-    let i = 0
-    while i < s.len() {
-        let b = s.byte(i)
-        let w = char_len_at(s, i)
-        let is_lower = b >= 97 && b <= 122
-        let is_upper = b >= 65 && b <= 90
-        if w == 1 && upper && is_lower {
-            out.push(std.text.from_scalar(b.to_u32() - 32))
-        } else if w == 1 && !upper && is_upper {
-            out.push(std.text.from_scalar(b.to_u32() + 32))
-        } else {
-            out.push(s[i..i + w])
-        }
-        i += w
-    }
-    out
 }
