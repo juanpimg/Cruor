@@ -10,6 +10,9 @@ the fixture families (measured with canvas measureText in headless Chrome):
     serif   LiberationSerif-Regular.ttf   LiberationSerif-Bold.ttf  (Georgia/serif)
     mono    NotoSansMono-Regular.ttf      NotoSansMono-Bold.ttf     (monospace)
 
+plus one regular-weight italic atlas per face (Liberation Sans/Serif/Mono
+Italic; Noto Sans Mono has no italic). Bold italic stays synthetic.
+
 Chrome maps both `Georgia` and the generic `serif` to Liberation Serif
 (Times New Roman metrics), not to fontconfig's `fc-match serif` (Noto Serif):
 using Noto Serif made every serif run ~19 % wider than Chrome.
@@ -36,7 +39,7 @@ faces use the face name as prefix (SERIF_ADVANCES_HEX, ATLAS_SERIF, ...).
 
 All atlases share the same codepoint order and glyph_index(), so only the
 per-face advances and glyph streams are stored: the metadata is not repeated.
-Italic is not a separate atlas: the runtime shears the selected face.
+Italic has its own atlas and advance table per face.
 
 Each atlas is a single byte stream emitted as a static `[u8; N] = b"..."`
 constant (printable ASCII verbatim, everything else escaped). Per glyph, in
@@ -78,6 +81,7 @@ DEFAULT_OUT = "font_data.blood"
 # Last-resort glyph source for codepoints the selected face does not cover.
 FALLBACK_REGULAR = "/usr/share/fonts/TTF/DejaVuSans.ttf"
 FALLBACK_BOLD = "/usr/share/fonts/TTF/DejaVuSans-Bold.ttf"
+FALLBACK_ITALIC = "/usr/share/fonts/TTF/DejaVuSans-Oblique.ttf"
 
 # Face whose hhea metrics define the normal line height. The mono atlas is
 # Noto Sans Mono, but the pages (and Chrome's code/pre) ask for "Courier New",
@@ -88,35 +92,46 @@ LINE_HEIGHT_FONT = {
     "MONO_": "/usr/share/fonts/liberation/LiberationMono-Regular.ttf",
 }
 
-# name, regular font, bold font, advances const, bold advances const,
-# atlas const, bold atlas const. The empty name is the historical sans default.
+# name, regular font, bold font, italic font, advances const, bold advances
+# const, italic advances const, atlas const, bold atlas const, italic atlas
+# const. The empty name is the historical sans default.
 FACES = [
     (
         "",
         "/usr/share/fonts/liberation/LiberationSans-Regular.ttf",
         "/usr/share/fonts/liberation/LiberationSans-Bold.ttf",
+        "/usr/share/fonts/liberation/LiberationSans-Italic.ttf",
         "ADVANCES_HEX",
         "BOLD_ADVANCES_HEX",
+        "ITALIC_ADVANCES_HEX",
         "ATLAS_SANS",
         "ATLAS_SANS_BOLD",
+        "ATLAS_SANS_ITALIC",
     ),
     (
         "SERIF_",
         "/usr/share/fonts/liberation/LiberationSerif-Regular.ttf",
         "/usr/share/fonts/liberation/LiberationSerif-Bold.ttf",
+        "/usr/share/fonts/liberation/LiberationSerif-Italic.ttf",
         "SERIF_ADVANCES_HEX",
         "BOLD_SERIF_ADVANCES_HEX",
+        "SERIF_ITALIC_ADVANCES_HEX",
         "ATLAS_SERIF",
         "ATLAS_SERIF_BOLD",
+        "ATLAS_SERIF_ITALIC",
     ),
     (
         "MONO_",
         "/usr/share/fonts/noto/NotoSansMono-Regular.ttf",
         "/usr/share/fonts/noto/NotoSansMono-Bold.ttf",
+        # Noto Sans Mono has no italic; Liberation Mono is Chrome's monospace.
+        "/usr/share/fonts/liberation/LiberationMono-Italic.ttf",
         "MONO_ADVANCES_HEX",
         "BOLD_MONO_ADVANCES_HEX",
+        "MONO_ITALIC_ADVANCES_HEX",
         "ATLAS_MONO",
         "ATLAS_MONO_BOLD",
+        "ATLAS_MONO_ITALIC",
     ),
 ]
 
@@ -258,32 +273,38 @@ def main():
     ascent = descent = 0
     line_heights = []
     ascents = []
-    for name, regular_path, bold_path, adv_name, bold_adv_name, atlas_fn, bold_atlas_fn in FACES:
+    for name, regular_path, bold_path, italic_path, adv_name, bold_adv_name, italic_adv_name, atlas_fn, bold_atlas_fn, italic_atlas_fn in FACES:
         regular = ImageFont.truetype(regular_path, PX)
         # The bold face is rendered on the regular baseline so both atlases of
         # a family share the same line box even if the faces report different
         # metrics.
         face_ascent, face_descent = regular.getmetrics()
         bold = ImageFont.truetype(bold_path, PX)
+        italic = ImageFont.truetype(italic_path, PX)
         fallback = ImageFont.truetype(FALLBACK_REGULAR, PX)
         fallback_bold = ImageFont.truetype(FALLBACK_BOLD, PX)
+        fallback_italic = ImageFont.truetype(FALLBACK_ITALIC, PX)
         reg_data, reg_adv = build_atlas(regular, face_ascent, fallback, coverage(regular_path))
         bold_data, bold_adv = build_atlas(bold, face_ascent, fallback_bold, coverage(bold_path))
+        it_data, it_adv = build_atlas(italic, face_ascent, fallback_italic, coverage(italic_path))
         if not built:
             # The legacy integer aliases describe the default (sans) face.
             ascent, descent = face_ascent, face_descent
         upm, lh_units = font_metrics(LINE_HEIGHT_FONT.get(name, regular_path))
         line_heights.append((lh_units * PX * ADV_UNITS + upm // 2) // upm)
         ascents.append(face_ascent)
-        built.append((name, reg_data, reg_adv, bold_data, bold_adv, adv_name, bold_adv_name, atlas_fn, bold_atlas_fn))
+        built.append((name, reg_data, reg_adv, bold_data, bold_adv, it_data, it_adv,
+                      adv_name, bold_adv_name, italic_adv_name,
+                      atlas_fn, bold_atlas_fn, italic_atlas_fn))
 
     lines = []
     lines.append("namespace megi")
     lines.append("")
     lines.append("// Generated by gen_font.py at 16 px: sans Liberation Sans")
     lines.append("// (bold: Liberation Sans Bold), serif Liberation Serif, mono Noto")
-    lines.append("// Sans Mono, regular and bold; uncovered glyphs come from DejaVu.")
-    lines.append("// Do not edit by hand: rerun the script instead.")
+    lines.append("// Sans Mono, regular and bold, plus a regular italic atlas per face;")
+    lines.append("// uncovered glyphs come from DejaVu. Do not edit by hand: rerun the")
+    lines.append("// script instead.")
     lines.append(f"pub const FONT_PX: u64 = {PX}")
     lines.append(f"pub const FONT_ADV_UNITS: u64 = {ADV_UNITS}")
     lines.append(f"pub const FONT_ASCENT: u64 = {ascent}")
@@ -312,17 +333,19 @@ def main():
     lines.append("")
     lines.append("// Advance width per glyph (two bytes, big-endian, 1/FONT_ADV_UNITS px),")
     lines.append("// in glyph order.")
-    for name, reg_data, reg_adv, bold_data, bold_adv, adv_name, bold_adv_name, atlas_fn, bold_atlas_fn in built:
+    for name, reg_data, reg_adv, bold_data, bold_adv, it_data, it_adv, adv_name, bold_adv_name, italic_adv_name, atlas_fn, bold_atlas_fn, italic_atlas_fn in built:
         if name:
             lines.append(f"// {name[:-1].lower()} advances, same glyph order as ADVANCES_HEX.")
         lines.append(f'pub const {adv_name}: str = "{reg_adv.hex()}"')
         lines.append(f'pub const {bold_adv_name}: str = "{bold_adv.hex()}"')
+        lines.append(f'pub const {italic_adv_name}: str = "{it_adv.hex()}"')
     lines.append("")
-    for name, reg_data, reg_adv, bold_data, bold_adv, adv_name, bold_adv_name, atlas_name, bold_atlas_name in built:
+    for name, reg_data, reg_adv, bold_data, bold_adv, it_data, it_adv, adv_name, bold_adv_name, italic_adv_name, atlas_name, bold_atlas_name, italic_atlas_name in built:
         label = f"{name[:-1].lower()} " if name else ""
         emit_atlas(lines, atlas_name, reg_data)
         emit_atlas(lines, bold_atlas_name, bold_data)
-        print(f"{label or 'sans '}regular {len(reg_data)} bytes, bold {len(bold_data)} bytes")
+        emit_atlas(lines, italic_atlas_name, it_data)
+        print(f"{label or 'sans '}regular {len(reg_data)} bytes, bold {len(bold_data)} bytes, italic {len(it_data)} bytes")
 
     with open(out_path, "w", encoding="utf-8") as f:
         f.write("\n".join(lines))
