@@ -1,0 +1,291 @@
+namespace js
+
+// Runtime values of the JavaScript subset and the operations on them.
+//
+// Arrays and objects are value types here (deep-copied on assignment), not
+// references: `var b = a` gives `b` its own copy. See js_tests / README notes.
+
+pub enum Value {
+    Undefined,
+    Null,
+    Bool(bool),
+    Number(f64),
+    Str(str),
+    Array(Vec<Value>),
+    Object(Vec<(str, Value)>),
+    Func(FuncValue),
+    Builtin(Builtin),
+}
+
+@derive(Copy, Eq)
+pub enum Builtin {
+    Print,
+    MathFloor,
+    MathAbs,
+    ToString,
+    ToNumber,
+}
+
+pub fn Value.type_name(v: Value) -> str {
+    match v {
+        .Undefined => "undefined",
+        .Null => "object",
+        .Bool(_) => "boolean",
+        .Number(_) => "number",
+        .Str(_) => "string",
+        .Array(_) => "object",
+        .Object(_) => "object",
+        .Func(_) => "function",
+        .Builtin(_) => "function",
+    }
+}
+
+pub fn Value.is_string(v: Value) -> bool {
+    match v {
+        .Str(_) => true,
+        _ => false,
+    }
+}
+
+pub fn Value.truthy(v: Value) -> bool {
+    match v {
+        .Undefined => false,
+        .Null => false,
+        .Bool(b) => b,
+        .Number(n) => n != 0.0,
+        .Str(s) => s.len() > 0,
+        _ => true,
+    }
+}
+
+pub fn Value.to_number(v: Value) -> f64 {
+    match v {
+        .Undefined => 0.0,
+        .Null => 0.0,
+        .Bool(b) => if b { 1.0 } else { 0.0 },
+        .Number(n) => n,
+        .Str(s) => std.num.parse_f64(s) ?? 0.0,
+        .Array(items) => {
+            if items.len() == 1 {
+                Value.to_number(items[0].clone())
+            } else {
+                0.0
+            }
+        },
+        _ => 0.0,
+    }
+}
+
+pub fn Value.to_display(v: Value) -> str {
+    match v {
+        .Undefined => "undefined",
+        .Null => "null",
+        .Bool(b) => if b { "true" } else { "false" },
+        .Number(n) => format_number(n),
+        .Str(s) => s.clone(),
+        .Array(items) => {
+            let out = "["
+            for i in 0..items.len() {
+                if i > 0 {
+                    out.push(", ")
+                }
+                let piece = Value.to_display(items[i].clone())
+                out.push(piece)
+            }
+            out.push("]")
+            out
+        },
+        .Object(_) => "[object Object]",
+        .Func(_) => "function",
+        .Builtin(_) => "function",
+    }
+}
+
+pub fn Value.key_string(v: Value) -> str {
+    match v {
+        .Str(s) => s.clone(),
+        .Number(n) => format_number(n),
+        .Bool(b) => if b { "true" } else { "false" },
+        .Null => "null",
+        .Undefined => "undefined",
+        _ => "[object Object]",
+    }
+}
+
+// Property read: arrays support numeric indices and `length`, strings support
+// `length`, objects a linear key scan.
+pub fn Value.get_member(v: Value, key: Value) -> Value {
+    let k = Value.key_string(key)
+    match v {
+        .Array(items) => {
+            if k == "length" {
+                return Value.Number(items.len().to_f64())
+            }
+            if is_index_text(k) {
+                let idx = std.num.parse_u64(k) ?? 0
+                if idx < items.len() {
+                    return items[idx].clone()
+                }
+            }
+            Value.Undefined
+        },
+        .Str(s) => {
+            if k == "length" {
+                return Value.Number(s.len().to_f64())
+            }
+            Value.Undefined
+        },
+        .Object(props) => {
+            for i in 0..props.len() {
+                if props[i].0 == k {
+                    return props[i].1.clone()
+                }
+            }
+            Value.Undefined
+        },
+        _ => Value.Undefined,
+    }
+}
+
+// Property write, returning the updated value. Arrays grow with holes filled by
+// `undefined`; object keys are appended when new.
+pub fn Value.set_member(move v: Value, key: Value, move item: Value) -> Value {
+    let k = Value.key_string(key)
+    match move v {
+        .Array(items) => {
+            let out = items
+            if is_index_text(k) {
+                let idx = std.num.parse_u64(k) ?? 0
+                if idx < out.len() {
+                    out[idx] = item
+                } else {
+                    let holes = idx - out.len()
+                    for i in 0..holes {
+                        out.push(Value.Undefined)
+                    }
+                    out.push(item)
+                }
+            }
+            Value.Array(out)
+        },
+        .Object(props) => {
+            let out = props
+            let at: Option<u64> = Option.None
+            for i in 0..out.len() {
+                if out[i].0 == k {
+                    at = Option.Some(i)
+                }
+            }
+            if at is .Some(i) {
+                out[i].1 = item
+            } else {
+                out.push((k, item))
+            }
+            Value.Object(out)
+        },
+        other => other,
+    }
+}
+
+pub fn Value.strict_eq(a: Value, b: Value) -> bool {
+    match a {
+        .Undefined => match b {
+            .Undefined => true,
+            _ => false,
+        },
+        .Null => match b {
+            .Null => true,
+            _ => false,
+        },
+        .Bool(x) => match b {
+            .Bool(y) => x == y,
+            _ => false,
+        },
+        .Number(x) => match b {
+            .Number(y) => x == y,
+            _ => false,
+        },
+        .Str(x) => match b {
+            .Str(y) => x == y,
+            _ => false,
+        },
+        _ => false,
+    }
+}
+
+// Approximate `==`: like JS for null/undefined, numbers, strings and booleans;
+// objects and arrays always compare unequal (they have no identity here).
+pub fn Value.loose_eq(a: Value, b: Value) -> bool {
+    if Value.strict_eq(a, b) {
+        return true
+    }
+    match a {
+        .Null => match b {
+            .Undefined => true,
+            _ => false,
+        },
+        .Undefined => match b {
+            .Null => true,
+            _ => false,
+        },
+        .Number(x) => x == Value.to_number(b),
+        .Bool(_) => Value.to_number(a) == Value.to_number(b),
+        .Str(_) => Value.to_number(a) == Value.to_number(b),
+        _ => false,
+    }
+}
+
+// Decimal rendering: integers exactly, fractions with up to 10 significant
+// digits and trailing zeros trimmed. Very large values and NaN/Infinity are
+// approximations (see limitations).
+pub fn format_number(n: f64) -> str {
+    if n != n {
+        return "NaN"
+    }
+    if n < 0.0 {
+        let negated = 0.0 - n
+        let out = "-"
+        out.push(format_number(negated))
+        return out
+    }
+    let whole = n.to_i64()
+    let out = ""
+    std.text.push_i64(mut out, whole)
+    let frac = n - whole.to_f64()
+    if frac < 0.000000001 {
+        return out
+    }
+    let digits = ""
+    let f = frac
+    for i in 0..10 {
+        if f < 0.000000001 {
+            break
+        }
+        f = f * 10.0
+        let d = f.to_i64()
+        std.text.push_i64(mut digits, d)
+        f = f - d.to_f64()
+    }
+    let end = digits.len()
+    while end > 0 && digits.byte(end - 1) == 48 {
+        end -= 1
+    }
+    if end > 0 {
+        out.push(".")
+        out.push(digits[0..end])
+    }
+    out
+}
+
+pub fn is_index_text(s: str) -> bool {
+    if s.len() == 0 {
+        return false
+    }
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b < 48 || b > 57 {
+            return false
+        }
+    }
+    true
+}
