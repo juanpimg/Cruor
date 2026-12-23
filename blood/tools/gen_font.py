@@ -2,12 +2,23 @@
 """Generate font_data.blood: 16 px antialiased bitmap atlases for ASCII,
 Latin-1 and a set of common punctuation/symbol glyphs.
 
-Six atlases are emitted, two per face, from the DejaVu family:
+Six atlases are emitted, two per face, from the faces fontconfig resolves
+for what Chrome renders:
 
-    face    regular                    bold
-    sans    DejaVuSans.ttf             DejaVuSans-Bold.ttf
-    serif   DejaVuSerif.ttf            DejaVuSerif-Bold.ttf
-    mono    DejaVuSansMono.ttf         DejaVuSansMono-Bold.ttf
+    face    regular                      bold
+    sans    LiberationSans-Regular.ttf    NotoSans-Bold.ttf         (Arial)
+    serif   NotoSerif-Regular.ttf         NotoSerif-Bold.ttf        (Georgia/serif)
+    mono    NotoSansMono-Regular.ttf      NotoSansMono-Bold.ttf     (monospace)
+
+The sans pair mixes families on purpose: Liberation Sans matches Arial's
+regular metrics, but Liberation Sans Bold keeps Arial Bold's advances, so
+bold "M"/"W" are no wider than regular and the engine's bold-advance
+contract (layout_metrics_tests) fails. Noto Sans Bold keeps that contract
+and measured the same parity mean (91.63 vs 91.67 over the 15 fixtures).
+
+Codepoints a face does not cover fall back to the DejaVu face of the same
+weight (DejaVu has the widest coverage of the installed families), so the
+nested-list marker and the arrows keep real ink instead of .notdef boxes.
 
 The sans pair is the historical default and keeps its names
 (ADVANCES_HEX/BOLD_ADVANCES_HEX, ATLAS_SANS/ATLAS_SANS_BOLD). The other
@@ -31,6 +42,7 @@ constant as a slice and walks it once per draw call to build a glyph table.
 Usage: python3 gen_font.py [out.blood]
 """
 
+import subprocess
 import sys
 
 from PIL import Image, ImageDraw, ImageFont
@@ -40,13 +52,17 @@ PX = 16
 LEFT_BIAS = 8
 DEFAULT_OUT = "font_data.blood"
 
+# Last-resort glyph source for codepoints the selected face does not cover.
+FALLBACK_REGULAR = "/usr/share/fonts/TTF/DejaVuSans.ttf"
+FALLBACK_BOLD = "/usr/share/fonts/TTF/DejaVuSans-Bold.ttf"
+
 # name, regular font, bold font, advances const, bold advances const,
 # atlas const, bold atlas const. The empty name is the historical sans default.
 FACES = [
     (
         "",
-        "/usr/share/fonts/TTF/DejaVuSans.ttf",
-        "/usr/share/fonts/TTF/DejaVuSans-Bold.ttf",
+        "/usr/share/fonts/liberation/LiberationSans-Regular.ttf",
+        "/usr/share/fonts/noto/NotoSans-Bold.ttf",
         "ADVANCES_HEX",
         "BOLD_ADVANCES_HEX",
         "ATLAS_SANS",
@@ -54,8 +70,8 @@ FACES = [
     ),
     (
         "SERIF_",
-        "/usr/share/fonts/TTF/DejaVuSerif.ttf",
-        "/usr/share/fonts/TTF/DejaVuSerif-Bold.ttf",
+        "/usr/share/fonts/noto/NotoSerif-Regular.ttf",
+        "/usr/share/fonts/noto/NotoSerif-Bold.ttf",
         "SERIF_ADVANCES_HEX",
         "BOLD_SERIF_ADVANCES_HEX",
         "ATLAS_SERIF",
@@ -63,8 +79,8 @@ FACES = [
     ),
     (
         "MONO_",
-        "/usr/share/fonts/TTF/DejaVuSansMono.ttf",
-        "/usr/share/fonts/TTF/DejaVuSansMono-Bold.ttf",
+        "/usr/share/fonts/noto/NotoSansMono-Regular.ttf",
+        "/usr/share/fonts/noto/NotoSansMono-Bold.ttf",
         "MONO_ADVANCES_HEX",
         "BOLD_MONO_ADVANCES_HEX",
         "ATLAS_MONO",
@@ -89,6 +105,26 @@ EXTRA_CODEPOINTS = [
 ALL_CODEPOINTS = CODEPOINTS + EXTRA_CODEPOINTS
 EXTRA_BASE = len(CODEPOINTS)
 
+_COVERAGE_CACHE: dict = {}
+
+
+def coverage(path):
+    """Set of codepoints a font file covers, per fontconfig's charset."""
+    if path not in _COVERAGE_CACHE:
+        charset = subprocess.run(
+            ["fc-query", "-f", "%{charset}", path],
+            capture_output=True, text=True, check=True,
+        ).stdout
+        covered = set()
+        for token in charset.split():
+            if "-" in token:
+                first, last = token.split("-")
+                covered.update(range(int(first, 16), int(last, 16) + 1))
+            else:
+                covered.add(int(token, 16))
+        _COVERAGE_CACHE[path] = covered
+    return _COVERAGE_CACHE[path]
+
 
 def render_glyph(font, ascent, ch):
     # Draw on a roomy canvas with the origin at the baseline, then crop to ink.
@@ -108,12 +144,17 @@ def render_glyph(font, ascent, ch):
     return advance, left - PX, top, right - left, bottom - top, alpha
 
 
-def build_atlas(font, ascent):
-    """Per-glyph metadata + ink for every codepoint, in codepoint order."""
+def build_atlas(font, ascent, fallback, covered):
+    """Per-glyph metadata + ink for every codepoint, in codepoint order.
+
+    A codepoint the primary face does not cover (`covered`) is drawn with
+    `fallback` (same weight, wider coverage) instead of its .notdef box.
+    """
     data = bytearray()
     advances = bytearray()
     for cp in ALL_CODEPOINTS:
-        advance, left, top, w, h, alpha = render_glyph(font, ascent, chr(cp))
+        source = font if cp in covered else fallback
+        advance, left, top, w, h, alpha = render_glyph(source, ascent, chr(cp))
         for v in (advance, left + LEFT_BIAS, top, w, h):
             if v > 255:
                 raise SystemExit(f"glyph U+{cp:04X}: value {v} does not fit a byte")
@@ -162,8 +203,10 @@ def main():
         # metrics.
         face_ascent, face_descent = regular.getmetrics()
         bold = ImageFont.truetype(bold_path, PX)
-        reg_data, reg_adv = build_atlas(regular, face_ascent)
-        bold_data, bold_adv = build_atlas(bold, face_ascent)
+        fallback = ImageFont.truetype(FALLBACK_REGULAR, PX)
+        fallback_bold = ImageFont.truetype(FALLBACK_BOLD, PX)
+        reg_data, reg_adv = build_atlas(regular, face_ascent, fallback, coverage(regular_path))
+        bold_data, bold_adv = build_atlas(bold, face_ascent, fallback_bold, coverage(bold_path))
         if not built:
             # The shared line box comes from the default (sans) face.
             ascent, descent = face_ascent, face_descent
@@ -172,9 +215,10 @@ def main():
     lines = []
     lines.append("namespace megi")
     lines.append("")
-    lines.append("// Generated by gen_font.py from the DejaVu family at 16 px:")
-    lines.append("// sans (DejaVuSans), serif (DejaVuSerif), mono (DejaVuSansMono),")
-    lines.append("// regular and bold. Do not edit by hand: rerun the script instead.")
+    lines.append("// Generated by gen_font.py at 16 px: sans Liberation Sans")
+    lines.append("// (bold: Noto Sans Bold, see gen_font.py), serif Noto Serif,")
+    lines.append("// mono Noto Sans Mono, regular and bold; uncovered glyphs come")
+    lines.append("// from DejaVu. Do not edit by hand: rerun the script instead.")
     lines.append(f"pub const FONT_PX: u64 = {PX}")
     lines.append(f"pub const FONT_ASCENT: u64 = {ascent}")
     lines.append(f"pub const FONT_LINE_HEIGHT: u64 = {ascent + descent}")
