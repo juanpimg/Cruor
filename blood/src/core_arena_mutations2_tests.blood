@@ -1,0 +1,199 @@
+namespace megi_core
+
+// Ports src/unit_tests/arena_mutations.rs (second half): browser-style child
+// mutation, cross-arena cloning and corrupt-chain termination.
+
+fn mutation_template_contents(doc: Document, node: NodeId) -> NodeId {
+    match doc.node(node).as_element() {
+        .Some(element) => match element.template_contents {
+            .Some(fragment) => fragment,
+            .None => {
+                assert false
+                NodeId.from_index(0)
+            }
+        },
+        .None => {
+            assert false
+            NodeId.from_index(0)
+        }
+    }
+}
+
+fn mutation_first_template_child(doc: Document, parent: NodeId) -> NodeId {
+    for id in doc.children(parent) {
+        match doc.node(id).as_element() {
+            .Some(el) => {
+                if el.local_name == "template" {
+                    return id
+                }
+            }
+            .None => {}
+        }
+    }
+    assert false
+    NodeId.from_index(0)
+}
+
+test "template text content excludes inert contents" {
+    let doc = Document.new()
+    let template = doc.create_element(Namespace.Html, "template", [])
+    let fragment = mutation_template_contents(doc, template)
+    expect_unit(doc.set_text_content(template, "inert"))
+    // #2320 / WHATWG DOM §4.4: the inert fragment is not a child of the
+    // template, so the template's own textContent is empty.
+    assert doc.text_content(template) == ""
+    assert doc.text_content(fragment) == "inert"
+    assert doc.children(fragment).len() == 1
+    assert doc.validate_invariants().is_ok()
+}
+
+test "remove insert and replace children" {
+    let doc = Document.new()
+    let root = doc.root()
+    let div = doc.create_element(Namespace.Html, "div", [])
+    let a = doc.create_element(Namespace.Html, "span", [])
+    let b = doc.create_element(Namespace.Html, "em", [])
+    let c = doc.create_element(Namespace.Html, "i", [])
+    let _ = doc.append_child(root, div)
+    let _ = doc.append_child(div, a)
+    let _ = doc.append_child(div, b)
+
+    // insertBefore with a valid reference.
+    let _ = expect_node(doc.insert_before_child(div, c, .Some(b)))
+    assert doc.children(div) == [a, c, b]
+    // Appending moves the node.
+    let _ = expect_node(doc.insert_before_child(div, a, .None))
+    assert doc.children(div) == [c, b, a]
+    // Invalid reference is rejected.
+    expect_not_a_child(doc.insert_before_child(div, c, .Some(div)))
+    // removeChild detaches but keeps the node alive.
+    assert doc.remove_child(div, c) == .Ok(c)
+    assert doc.node(c).parent == .None
+    assert doc.owns(c)
+    expect_not_a_child(doc.remove_child(div, c))
+    // replaceChildren detaches the old children and keeps them alive.
+    let d = doc.create_element(Namespace.Html, "u", [])
+    expect_unit(doc.replace_all_children(div, [d]))
+    assert doc.children(div) == [d]
+    assert doc.owns(a) && doc.owns(b)
+    assert doc.node(a).parent == .None
+    assert doc.validate_invariants().is_ok()
+}
+
+test "append text node coalesces" {
+    let doc = Document.new()
+    let body = doc.create_element(Namespace.Html, "body", [])
+    let first = expect_node(doc.append_text_node(body, "Hello"))
+    let second = expect_node(doc.append_text_node(body, " world"))
+    assert first == second
+    assert doc.children(body).len() == 1
+    assert doc.text_content(body) == "Hello world"
+}
+
+test "clone node into another document" {
+    // Distinct arena identities: Blood has no process-wide counter, so the
+    // ids are explicit and a handle from one document is rejected by the
+    // other (NOTES.md).
+    let source = Document.with_arena_id(1)
+    let source_body = source.create_element(Namespace.Html, "body", [])
+    let _ = source.append_child(source.root(), source_body)
+    let source_div =
+        source.create_element(Namespace.Html, "div", [Attribute.new("id", "cloned")])
+    let template = source.create_element(Namespace.Html, "template", [])
+    let _ = source.append_child(source_body, source_div)
+    let _ = source.append_child(source_div, template)
+    expect_unit(source.set_text_content(template, "inert text"))
+
+    let target = Document.with_arena_id(2)
+    let imported = expect_node(target.clone_node_into(source, source_div, true))
+    assert target.owns(imported)
+    assert imported != source_div
+    let id_attr: Option<str> = match target.node(imported).as_element() {
+        .Some(el) => el.get_attribute("id"),
+        .None => .None,
+    }
+    assert id_attr == .Some("cloned")
+    let _ = target.append_child(target.root(), imported)
+    // DOM tree traversal does not descend into inert <template> contents.
+    assert target.text_content(imported) == ""
+    let imported_template = mutation_first_template_child(target, imported)
+    let imported_contents = mutation_template_contents(target, imported_template)
+    assert target.owns(imported_contents)
+    assert !source.owns(imported_contents)
+    assert target.children(imported_contents).len() == 1
+    // #2320: the imported template's textContent excludes its inert contents,
+    // but the fragment itself still holds the cloned text.
+    assert target.text_content(imported_template) == ""
+    assert target.text_content(imported_contents) == "inert text"
+    assert target.validate_invariants().is_ok()
+    assert source.validate_invariants().is_ok()
+    // The source tree is untouched.
+    assert source.text_content(source_div) == ""
+    let source_template = mutation_first_template_child(source, source_div)
+    assert source.text_content(source_template) == ""
+}
+
+test "browser api respects stale handles" {
+    let doc = Document.new()
+    let root = doc.root()
+    let html = doc.create_element(Namespace.Html, "html", [])
+    let body = doc.create_element(Namespace.Html, "body", [])
+    let _ = doc.append_child(root, html)
+    let _ = doc.append_child(html, body)
+    let victim = doc.create_element(Namespace.Html, "div", [])
+    let _ = doc.append_child(body, victim)
+    let removed = doc.remove_subtree(victim)
+    assert removed == 1
+    assert !doc.owns(victim)
+    match doc.remove_child(body, victim) {
+        .Err(.UnknownNode(_)) => {}
+        _ => assert false,
+    }
+    match doc.insert_before_child(body, victim, .None) {
+        .Err(.UnknownNode(_)) => {}
+        _ => assert false,
+    }
+    // Lookups keep working after removals.
+    assert doc.body() == .Some(body)
+    assert doc.get_elements_by_tag_name("div").is_empty()
+    assert doc.validate_invariants().is_ok()
+}
+
+test "remove subtree terminates on cyclic siblings" {
+    // #1730: a corrupt arena with a cyclic sibling chain must not hang.
+    let doc = Document.new()
+    let root = doc.root()
+    let parent = doc.create_element(Namespace.Html, "div", [])
+    let a = doc.create_element(Namespace.Html, "span", [])
+    let b = doc.create_element(Namespace.Html, "em", [])
+    let _ = doc.append_child(root, parent)
+    let _ = doc.append_child(parent, a)
+    let _ = doc.append_child(parent, b)
+    // Make b's next_sibling point back to a (cycle).
+    doc.nodes[b.index()].next_sibling = .Some(a)
+    // Must terminate and free at most the number of live nodes.
+    let freed = doc.remove_subtree(parent)
+    assert freed >= 1 && freed <= 4
+    assert doc.try_node(parent).is_none()
+}
+
+test "clone node into terminates on cyclic siblings in source" {
+    // #1730: a corrupt source arena must be rejected, not loop forever.
+    let source = Document.new()
+    let parent = source.create_element(Namespace.Html, "div", [])
+    let a = source.create_element(Namespace.Html, "span", [])
+    let b = source.create_element(Namespace.Html, "em", [])
+    let _ = source.append_child(source.root(), parent)
+    let _ = source.append_child(parent, a)
+    let _ = source.append_child(parent, b)
+    source.nodes[b.index()].next_sibling = .Some(a)
+
+    let dest = Document.new()
+    let result = dest.clone_node_into(source, parent, true)
+    // Either an error or a bounded clone is acceptable: the key is termination.
+    let bounded = match result {
+        .Ok(id) => dest.subtree_size(id) <= MAX_CLONE_NODES,
+        .Err(_) => true,
+    }
+    assert bounded
+}

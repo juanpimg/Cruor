@@ -1,0 +1,172 @@
+namespace megi_core
+
+// Ports src/unit_tests/arena_traversal.rs (second half): text content,
+// truncation, cyclic chains and coalescing caps.
+
+fn traversal_cyclic_text_children(mut doc: Document, parent: NodeId) {
+    let a = doc.append_text(parent, "a") ?? NodeId.from_index(0)
+    let b = doc.append_text(parent, "b") ?? NodeId.from_index(0)
+    let ai = a.index()
+    let bi = b.index()
+    doc.nodes[ai].next_sibling = .Some(b)
+    doc.nodes[bi].next_sibling = .Some(a)
+}
+
+test "text content and set text content" {
+    let doc = Document.new()
+    let root = doc.root()
+    let body = doc.create_element(Namespace.Html, "body", [])
+    let div = doc.create_element(Namespace.Html, "div", [])
+    let text = doc.create_text_node("Hello ")
+    let bold = doc.create_element(Namespace.Html, "b", [])
+    let bold_text = doc.create_text_node("world")
+    let _ = doc.append_child(root, body)
+    let _ = doc.append_child(body, div)
+    let _ = doc.append_child(div, text)
+    let _ = doc.append_child(div, bold)
+    let _ = doc.append_child(bold, bold_text)
+    let comment = doc.create_comment("ignored")
+    let _ = doc.append_child(div, comment)
+
+    assert doc.text_content(div) == "Hello world"
+    assert doc.text_content(text) == "Hello "
+    assert doc.text_content(doc.root()) == ""
+    expect_unit(doc.set_text_content(div, "replaced"))
+    assert doc.text_content(div) == "replaced"
+    assert doc.children(div).len() == 1
+    // Removed children stay alive: DOM-style removal is detach-only.
+    assert doc.owns(text)
+    assert doc.owns(bold)
+    expect_unit(doc.set_text_content(text, "updated"))
+    assert doc.node(text).as_text() == .Some("updated")
+    // #1729: setting textContent on Document is a no-op (DOM §4.4).
+    expect_unit(doc.set_text_content(doc.root(), "x"))
+    assert doc.validate_invariants().is_ok()
+}
+
+test "text content character data and noop setters" {
+    // #1729 / DOM §4.4: textContent is data for CharacterData (Text, Comment,
+    // PI), and setting it on Document/Doctype is a no-op (not an error).
+    let doc = Document.new()
+    let comment = doc.create_comment("a comment")
+    let pi = doc.create_node(move NodeKind.ProcessingInstruction {
+        target: "xml-stylesheet",
+        data: utf16_units("href=style.xsl"),
+    })
+    let doctype = doc.create_node(move NodeKind.Doctype {
+        name: "html",
+        public_id: "",
+        system_id: "",
+    })
+    // A Doctype must be a direct child of the Document to keep invariants valid.
+    let _ = doc.append_child(doc.root(), doctype)
+
+    assert doc.text_content(comment) == "a comment"
+    assert doc.text_content(pi) == "href=style.xsl"
+    expect_unit(doc.set_text_content(comment, "changed comment"))
+    assert doc.text_content(comment) == "changed comment"
+    expect_unit(doc.set_text_content(pi, "href=new.xsl"))
+    assert doc.text_content(pi) == "href=new.xsl"
+
+    // Document and Doctype setters are silent no-ops.
+    expect_unit(doc.set_text_content(doc.root(), "ignored"))
+    expect_unit(doc.set_text_content(doctype, "ignored"))
+    assert doc.text_content(doc.root()) == ""
+    assert doc.validate_invariants().is_ok()
+}
+
+test "text content truncates on utf8 boundary" {
+    // Regression test: byte-count truncation could slice a multi-byte code
+    // point and panic (#1105).
+    let doc = Document.new()
+    let div = doc.create_element(Namespace.Html, "div", [])
+    let _ = doc.append_child(doc.root(), div)
+    let _ = doc.append_text(div, "a") // shift `remaining` to an odd byte offset
+    let span = doc.create_element(Namespace.Html, "span", [])
+    let _ = doc.append_child(div, span)
+    let big = ""
+    while big.len() <= Document.MAX_TEXT_CONTENT_BYTES {
+        big.push(std.text.from_scalar(233))
+    }
+    let _ = doc.append_text(span, big)
+
+    let text = doc.text_content(div)
+    assert text.len() <= Document.MAX_TEXT_CONTENT_BYTES
+    assert text[0..1] == "a"
+    let last = 0u32
+    for c: u32 in text.chars() {
+        last = c
+    }
+    assert last == 233
+}
+
+test "text content returns on cyclic sibling chain" {
+    let doc = Document.new()
+    let div = doc.create_element(Namespace.Html, "div", [])
+    let _ = doc.append_child(doc.root(), div)
+    traversal_cyclic_text_children(mut doc, div)
+    // Before the fix this hung forever on the cyclic sibling chain (#1107).
+    // The walk is cycle-bounded, so it terminates with a bounded result.
+    let text = doc.text_content(div)
+    assert text.len() <= 4
+}
+
+test "normalize returns on cyclic child chain" {
+    let doc = Document.new()
+    let div = doc.create_element(Namespace.Html, "div", [])
+    let _ = doc.append_child(doc.root(), div)
+    traversal_cyclic_text_children(mut doc, div)
+    // Before the fix this hung forever (#1108).
+    assert doc.normalize(div) == 0
+}
+
+test "remove node returns on cyclic child chain" {
+    let doc = Document.new()
+    let div = doc.create_element(Namespace.Html, "div", [])
+    let _ = doc.append_child(doc.root(), div)
+    traversal_cyclic_text_children(mut doc, div)
+    // Before the fix this hung forever (#1109).
+    assert doc.remove_node(div)
+}
+
+test "reparent children returns on cyclic parent chain" {
+    let doc = Document.new()
+    let a = doc.create_element(Namespace.Html, "div", [])
+    let b = doc.create_element(Namespace.Html, "span", [])
+    let c = doc.create_element(Namespace.Html, "p", [])
+    let _ = doc.append_child(doc.root(), a)
+    let _ = doc.append_child(a, b)
+    let _ = doc.append_child(doc.root(), c)
+    let d = doc.create_text_node("d")
+    let _ = doc.append_child(c, d)
+    let ai = a.index()
+    let bi = b.index()
+    doc.nodes[ai].parent = .Some(b)
+    doc.nodes[bi].parent = .Some(a)
+    // Before the fix is_ancestor_of(d, a) looped forever here (#1110).
+    assert !doc.reparent_children(c, a)
+}
+
+test "append text and insert text before cap coalescing" {
+    let doc = Document.new()
+    let div = doc.create_element(Namespace.Html, "div", [])
+    let _ = doc.append_child(doc.root(), div)
+    let chunk = "a".repeat(1024 * 1024)
+    let id: Option<NodeId> = .None
+    for _ in 0..20 {
+        id = doc.append_text(div, chunk)
+    }
+    match doc.node(id ?? NodeId.from_index(0)).kind {
+        .Text(data) => assert data.len() <= Document.MAX_TEXT_CONTENT_BYTES,
+        _ => assert false,
+    }
+    let marker = doc.create_element(Namespace.Html, "span", [])
+    let _ = doc.append_child(div, marker)
+    for _ in 0..20 {
+        id = doc.insert_text_before(marker, chunk)
+    }
+    match doc.node(id ?? NodeId.from_index(0)).kind {
+        .Text(data) => assert data.len() <= Document.MAX_TEXT_CONTENT_BYTES,
+        _ => assert false,
+    }
+}

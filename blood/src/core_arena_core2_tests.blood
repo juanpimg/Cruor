@@ -1,0 +1,218 @@
+namespace megi_core
+
+// Ports src/unit_tests/arena_core.rs (second half): cloning, slot reuse,
+// removal and handle encoding.
+
+test "clone node template gets independent contents" {
+    let doc = Document.new()
+    let tmpl = doc.create_element(Namespace.Html, "template", [])
+    let original_frag = match doc.node(tmpl).as_element() {
+        .Some(el) => match el.template_contents {
+            .Some(frag) => frag,
+            .None => {
+                assert false
+                NodeId.from_index(0)
+            }
+        },
+        .None => {
+            assert false
+            NodeId.from_index(0)
+        }
+    }
+    let span = doc.create_element(Namespace.Html, "span", [])
+    let _ = doc.append_child(original_frag, span)
+    let _ = doc.append_text(span, "Inert")
+    let cloned = doc.clone_node(tmpl, false) ?? NodeId.from_index(0)
+    assert cloned != tmpl
+    let cloned_frag = match doc.node(cloned).as_element() {
+        .Some(el) => match el.template_contents {
+            .Some(frag) => frag,
+            .None => {
+                assert false
+                NodeId.from_index(0)
+            }
+        },
+        .None => {
+            assert false
+            NodeId.from_index(0)
+        }
+    }
+    assert cloned_frag != original_frag
+    // A shallow clone creates an empty inert fragment (#1111).
+    assert doc.children(cloned_frag).len() == 0
+    // The original template is untouched.
+    assert doc.children(original_frag) == [span]
+}
+
+test "try node is fallible for out of range ids" {
+    let doc = Document.new()
+    let out_of_range = NodeId.from_index(9999)
+    assert doc.try_node(out_of_range).is_none()
+    assert doc.try_node(doc.root()).is_some()
+}
+
+test "cross document handle is rejected" {
+    // Rust derives arena identity from a process-wide counter; Blood has no
+    // global mutable state, so the ids are explicit (NOTES.md).
+    let doc_a = Document.with_arena_id(1)
+    let doc_b = Document.with_arena_id(2)
+    assert doc_a.arena_id() != doc_b.arena_id()
+    let a = doc_a.create_element(Namespace.Html, "div", [])
+    let b = doc_b.create_element(Namespace.Html, "div", [])
+    assert doc_a.owns(a)
+    assert !doc_a.owns(b)
+    assert doc_a.try_node(b).is_none()
+    // Rust also asserts `doc_a.node(b)` panics with "does not belong to this
+    // Document"; Blood traps are not catchable in-process, so that half is
+    // not expressible (NOTES.md).
+    assert doc_a.node(a).id == a
+}
+
+test "slot reuse invalidates stale handles" {
+    let doc = Document.new()
+    let root = doc.root()
+    let first = doc.create_node(move NodeKind.Text(utf16_units("old")))
+    let _ = doc.append_child(root, first)
+    assert doc.generation(first) == .Some(0)
+    assert doc.remove_node(first)
+    assert doc.try_node(first).is_none()
+    assert !doc.owns(first)
+    let reused = doc.create_node(move NodeKind.Text(utf16_units("new")))
+    assert reused.index() == first.index()
+    assert reused != first
+    assert doc.generation(reused) == .Some(1)
+    assert doc.try_node(first).is_none()
+    let reused_text: Option<str> = match doc.try_node(reused) {
+        .Some(node) => node.as_text(),
+        .None => .None,
+    }
+    assert reused_text == .Some("new")
+    assert doc.validate_invariants().is_ok()
+}
+
+test "remove node reattaches children in place" {
+    let doc = Document.new()
+    let root = doc.root()
+    let wrapper = doc.create_element(Namespace.Html, "div", [])
+    let a = doc.create_element(Namespace.Html, "span", [])
+    let b = doc.create_element(Namespace.Html, "span", [])
+    let sibling = doc.create_element(Namespace.Html, "p", [])
+    let _ = doc.append_child(root, wrapper)
+    let _ = doc.append_child(wrapper, a)
+    let _ = doc.append_child(wrapper, b)
+    let _ = doc.append_child(root, sibling)
+    assert doc.remove_node(wrapper)
+    assert doc.try_node(wrapper).is_none()
+    assert doc.children(root) == [a, b, sibling]
+    assert doc.node(a).parent == .Some(root)
+    assert doc.node(b).parent == .Some(root)
+    assert doc.len() == 4
+    assert doc.validate_invariants().is_ok()
+}
+
+test "remove subtree frees all descendants and reuses slots" {
+    let doc = Document.new()
+    let root = doc.root()
+    let chain: Vec<NodeId> = []
+    let parent = root
+    for _ in 0..1000 {
+        let element = doc.create_element(Namespace.Html, "div", [])
+        let _ = doc.append_child(parent, element)
+        chain.push(element)
+        parent = element
+    }
+    let allocated_before = doc.allocated()
+    assert doc.len() == 1001
+    assert doc.remove_subtree(chain[0]) == 1000
+    assert doc.len() == 1
+    assert doc.free_slots() == 1000
+    assert doc.allocated() == allocated_before
+    for id in chain {
+        assert doc.try_node(id).is_none()
+    }
+    assert doc.validate_invariants().is_ok()
+    // Free slots are reused instead of growing the arena again.
+    for _ in 0..1000 {
+        let element = doc.create_element(Namespace.Html, "div", [])
+        let _ = doc.append_child(root, element)
+    }
+    assert doc.len() == 1001
+    assert doc.allocated() == allocated_before
+    assert doc.free_slots() == 0
+    assert doc.validate_invariants().is_ok()
+}
+
+test "remove template frees inert contents" {
+    let doc = Document.new()
+    let root = doc.root()
+    let template = doc.create_element(Namespace.Html, "template", [])
+    let fragment = match doc.node(template).as_element() {
+        .Some(element) => match element.template_contents {
+            .Some(fragment) => fragment,
+            .None => {
+                assert false
+                NodeId.from_index(0)
+            }
+        },
+        .None => {
+            assert false
+            NodeId.from_index(0)
+        }
+    }
+    let inner = doc.create_element(Namespace.Html, "span", [])
+    let _ = doc.append_child(fragment, inner)
+    let _ = doc.append_child(root, template)
+    assert doc.remove_node(template)
+    assert doc.try_node(template).is_none()
+    assert doc.try_node(fragment).is_none()
+    assert doc.try_node(inner).is_none()
+    assert doc.len() == 1
+    assert doc.validate_invariants().is_ok()
+}
+
+test "remove root is rejected" {
+    let doc = Document.new()
+    let root = doc.root()
+    assert !doc.remove_node(root)
+    assert doc.remove_subtree(root) == 0
+    assert doc.owns(root)
+    assert doc.validate_invariants().is_ok()
+}
+
+test "from index out of range never panics and does not resolve" {
+    // #1732: indices congruent to MAX_SLOTS wrapped to the zero handle.
+    let invalid: Vec<u64> = [MAX_SLOTS, 2 * MAX_SLOTS - 1, std.u64.MAX]
+    let doc = Document.new()
+    for idx in invalid {
+        let id = NodeId.from_index(idx)
+        assert id != NodeId.from_index(0)
+        assert doc.try_node(id).is_none()
+    }
+    // The highest representable slot still round-trips.
+    assert NodeId.from_index(MAX_SLOTS - 1).index() == MAX_SLOTS - 1
+}
+
+test "raw handle roundtrip preserves generation" {
+    // #2136: AccessKit publishes a NodeId's raw packed value (which carries
+    // the generation in its high bits); reconstructing via `from_index`
+    // corrupts it. A raw roundtrip must preserve the exact handle.
+    let doc = Document.new()
+    let root = doc.create_element(Namespace.Html, "html", [])
+    let temp = doc.create_element(Namespace.Html, "head", [])
+    let raw = temp.get()
+    assert NodeId.from_raw(raw).is_some()
+    assert NodeId.from_raw(raw) == .Some(temp)
+    assert match NodeId.from_raw(raw) {
+        .Some(id) => id.index(),
+        .None => std.u64.MAX,
+    } == temp.index()
+    assert match NodeId.from_raw(raw) {
+        .Some(id) => id.generation(),
+        .None => 0,
+    } == temp.generation()
+    assert doc.owns(temp)
+    // The zero handle cannot be reconstructed.
+    assert NodeId.from_raw(0) == .None
+    // Root with its own generation also roundtrips.
+    assert NodeId.from_raw(root.get()) == .Some(root)
+}

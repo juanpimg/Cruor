@@ -1,0 +1,139 @@
+namespace megi_core
+
+// Ports src/unit_tests/arena_mutations.rs (first half): corrupt-arena guards
+// and cloning.
+
+test "shallow clone of oversized template stays bounded" {
+    let doc = Document.new()
+    let template = doc.create_element(Namespace.Html, "template", [])
+    let _ = doc.append_child(doc.root(), template)
+    let contents = doc.template_contents_target(template)
+    // Separate nodes: append_text would coalesce them into one text node.
+    for _ in 0..=MAX_CLONE_NODES {
+        let text = doc.create_text_node("x")
+        let _ = doc.append_child(contents, text)
+    }
+    let clone = doc.clone_node(template, false) ?? NodeId.from_index(0)
+    let clone_contents = match doc.node(clone).as_element() {
+        .Some(el) => match el.template_contents {
+            .Some(frag) => frag,
+            .None => {
+                assert false
+                NodeId.from_index(0)
+            }
+        },
+        .None => {
+            assert false
+            NodeId.from_index(0)
+        }
+    }
+    // The oversized contents are skipped instead of cloned without a cap (#1111).
+    assert doc.node(clone_contents).first_child == .None
+}
+
+test "text content terminates on parent child and self template cycles" {
+    // Parent-child cycle must terminate cleanly.
+    let doc = Document.new()
+    let outer = doc.create_element(Namespace.Html, "div", [])
+    let inner = doc.create_element(Namespace.Html, "span", [])
+    let _ = doc.append_child(outer, inner)
+    doc.nodes[inner.index()].first_child = .Some(outer)
+    // Terminates and yields no text: the parent-child cycle is never text.
+    assert doc.text_content(outer) == ""
+
+    // Self-referential <template> contents must not recurse forever.
+    let tmpl_doc = Document.new()
+    let tmpl = tmpl_doc.create_element(Namespace.Html, "template", [])
+    tmpl_doc.set_template_contents(tmpl, .Some(tmpl))
+    // Terminates: the self-referential contents are not walked as light children.
+    assert tmpl_doc.text_content(tmpl) == ""
+}
+
+test "normalize rejects cycles without mutating corrupted siblings" {
+    let doc = Document.new()
+    let container = doc.create_element(Namespace.Html, "div", [])
+    let t1 = doc.create_text_node("a")
+    let t2 = doc.create_text_node("b")
+    let _ = doc.append_child(container, t1)
+    let _ = doc.append_child(container, t2)
+    doc.nodes[t2.index()].next_sibling = .Some(t1)
+    assert doc.normalize(container) == 0
+    assert doc.node(t1).as_text() == .Some("a")
+
+    // Parent-child cycle must also terminate cleanly.
+    let cycle_doc = Document.new()
+    let outer = cycle_doc.create_element(Namespace.Html, "div", [])
+    let inner = cycle_doc.create_element(Namespace.Html, "span", [])
+    let _ = cycle_doc.append_child(outer, inner)
+    cycle_doc.nodes[inner.index()].first_child = .Some(outer)
+    assert cycle_doc.normalize(outer) == 0
+}
+
+test "remove node terminates on cyclic child chain with following sibling" {
+    for variant in 0..2 {
+        let with_following_sibling = variant == 1
+        let doc = Document.new()
+        let root = doc.root()
+        let wrapper = doc.create_element(Namespace.Html, "div", [])
+        let sibling = doc.create_element(Namespace.Html, "p", [])
+        let a = doc.create_element(Namespace.Html, "span", [])
+        let b = doc.create_element(Namespace.Html, "em", [])
+        let _ = doc.append_child(root, wrapper)
+        if with_following_sibling {
+            let _ = doc.append_child(root, sibling)
+        }
+        let _ = doc.append_child(wrapper, a)
+        let _ = doc.append_child(wrapper, b)
+        doc.nodes[b.index()].next_sibling = .Some(a)
+        doc.nodes[a.index()].prev_sibling = .Some(b)
+        assert doc.remove_node(wrapper)
+        assert doc.try_node(wrapper).is_none()
+    }
+}
+
+test "compare document position terminates on cyclic siblings" {
+    let doc = Document.new()
+    let common = doc.create_element(Namespace.Html, "div", [])
+    let c1 = doc.create_element(Namespace.Html, "span", [])
+    let c2 = doc.create_element(Namespace.Html, "em", [])
+    let orphan_a = doc.create_element(Namespace.Html, "a", [])
+    let orphan_b = doc.create_element(Namespace.Html, "b", [])
+    let _ = doc.append_child(doc.root(), common)
+    let _ = doc.append_child(common, c1)
+    let _ = doc.append_child(common, c2)
+    // Point orphans' parent at common without linking them into the chain,
+    // and turn c1 <-> c2 into a sibling cycle.
+    doc.nodes[orphan_a.index()].parent = .Some(common)
+    doc.nodes[orphan_b.index()].parent = .Some(common)
+    doc.nodes[c2.index()].next_sibling = .Some(c1)
+    // Terminates; the result only ever carries the defined flag bits.
+    let position = doc.compare_document_position(orphan_a, orphan_b)
+    assert position <= 63
+}
+
+test "clone node invalid handle returns none" {
+    let doc = Document.new()
+    let victim = doc.create_element(Namespace.Html, "div", [])
+    let _ = doc.append_child(doc.root(), victim)
+    assert doc.remove_node(victim)
+    assert doc.clone_node(victim, true) == .None
+    assert doc.clone_node(victim, false) == .None
+}
+
+test "clone document root preserves single document invariant" {
+    // Nightly fuzz artifact crash-aa6559: clone_node(root) allocated a second
+    // NodeKind::Document in the same arena.
+    let doc = Document.new()
+    let root = doc.root()
+    let clone = doc.clone_node(root, false)
+    assert doc.validate_invariants().is_ok()
+    assert clone == .None
+}
+
+test "clone node into rejects document source" {
+    // WHATWG DOM §4.4 importNode: a Document cannot be imported.
+    let source = Document.new()
+    let target = Document.new()
+    expect_hierarchy_node(target.clone_node_into(source, source.root(), false))
+    assert target.validate_invariants().is_ok()
+}
