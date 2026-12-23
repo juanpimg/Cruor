@@ -10,34 +10,31 @@
 </p>
 
 <p align="center">
-  <a href="https://www.rust-lang.org/"><img src="https://img.shields.io/badge/Rust-Edition%202024%20(MSRV%201.91%2B)-orange.svg?logo=rust" alt="Rust"></a>
-  <a href="https://github.com/juanpimg/Cruor/actions/workflows/ci.yml"><img src="https://github.com/juanpimg/Cruor/actions/workflows/ci.yml/badge.svg" alt="CI"></a>
+  <a href="https://github.com/anomalyco/blood"><img src="https://img.shields.io/badge/Blood-0.0.19-crimson.svg" alt="Blood"></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT%20OR%20Apache--2.0-blue.svg" alt="License"></a>
   <a href="PROGRESS.md"><img src="docs/status/badge-tests.svg" alt="Tests"></a>
   <a href="PROGRESS.md"><img src="docs/status/badge-conformance.svg" alt="Conformance"></a>
   <a href="PROGRESS.md"><img src="docs/status/badge-crates.svg" alt="Crates"></a>
   <a href="PROGRESS.md"><img src="docs/status/badge-unsafe.svg" alt="unsafe"></a>
-  <a href="https://github.com/juanpimg/Cruor/actions/workflows/fuzz-nightly.yml"><img src="https://github.com/juanpimg/Cruor/actions/workflows/fuzz-nightly.yml/badge.svg" alt="Fuzz nightly"></a>
 </p>
 
 <p align="center">
   <a href="PROGRESS.md"><strong>Estado vivo</strong></a> ·
   <a href="docs/GETTING-STARTED.md"><strong>Empezar</strong></a> ·
   <a href="docs/ARCHITECTURE.md"><strong>Arquitectura</strong></a> ·
-  <a href="docs/AGENT-INDEX.md"><strong>Hoja de ruta</strong></a> ·
-  <a href="https://juanpimg.github.io/Cruor-web/"><strong>Web del proyecto</strong></a>
+  <a href="docs/AGENT-INDEX.md"><strong>Hoja de ruta</strong></a>
 </p>
 
-> **Pre-Alpha `v0.1.0`** · **18 crates** (18/18 con `#![forbid(unsafe_code)]`) · gate de conformidad **PASS** (4 suites).
+> **Pre-Alpha `v0.1.0`** · **20 paquetes Blood** · motor verde (`blood check`, `blood build`, `blood test` 1895/1895).
 > La estrategia vigente es **M0–M12**; las cifras antiguas (Q1–Q4, «anti-objetivos», «12 meses», topes de subtests) no son válidas. Todo número publicado es **conseguido** y verificable en [`PROGRESS.md`](PROGRESS.md).
 
 ## ¿Qué es Cruor?
 
-Cruor es un motor de navegación web moderno, open source e independiente, construido desde cero en **Rust (Edición 2024)**. No es un fork: implementa el pipeline completo —HTML, CSS, layout, paint, raster, red, JavaScript y shell de escritorio— con las especificaciones **WHATWG/W3C** como contrato y **WPT / `html5lib-tests`** como verificación continua.
+Cruor es un motor de navegación web moderno, open source e independiente, construido desde cero en **Blood**. No es un fork: implementa el pipeline completo —HTML, CSS, layout, paint, raster, red, JavaScript y shell de escritorio— con las especificaciones **WHATWG/W3C** como contrato y **WPT / `html5lib-tests`** como verificación continua.
 
 - **Motor completo**: del tokenizador HTML al rasterizado, sin motores ajenos.
 - **Conformidad medible**: HTML5 100 % (4 suites), CSS Syntax WPT 30/30, gate PASS.
-- **Base sólida**: 18 crates, cero `unsafe`, DAG acíclico y pruebas deterministas.
+- **Base sólida**: 20 paquetes Blood, cero `unsafe`, DAG acíclico y pruebas deterministas.
 
 ## Estado del proyecto
 
@@ -80,53 +77,53 @@ Render determinista de una página compleja: CSS externo con `@import` y media q
 
 ## Arquitectura
 
-El workspace es un **DAG acíclico de 18 crates** especializados. Cada capa tiene un contrato estrecho y se verifica de forma independiente.
+El workspace es un **DAG acíclico de paquetes Blood** especializados. Cada capa tiene un contrato estrecho y se verifica de forma independiente; el código vive en `blood/src` y los ports por capa en `blood/lanes`.
 
 ```mermaid
 graph TD
-    render["crates/render (Pipeline Orquestador)"]
-    render --> html["crates/html (Parser WHATWG)"]
-    render --> css["crates/css (Syntax, Cascade & Layers)"]
-    render --> layout["crates/layout (BFC, IFC, Grid & Tables)"]
-    render --> display["crates/display (Contrato de Display List)"]
-    render --> raster["crates/raster (Rasterizador & PNG)"]
-    render --> paint["crates/paint (Construcción de Display List)"]
-    render --> net["crates/net (HTTP/2, TLS & Cache)"]
-    render --> js["crates/js (JS Runtime & DOM Bindings)"]
-    render --> fonts["crates/fonts (Tipografía & WOFF2)"]
-    render --> image["crates/image (PNG, JPEG, GIF, WebP)"]
-    render --> svg["crates/svg (Parser & Rasterizer)"]
+    render["blood/src (pipeline) (Pipeline Orquestador)"]
+    render --> html["blood/src/html (Parser WHATWG)"]
+    render --> css["blood/src/css (Syntax, Cascade & Layers)"]
+    render --> layout["blood/src/layout (BFC, IFC, Grid & Tables)"]
+    render --> display["blood/src/display (Contrato de Display List)"]
+    render --> raster["blood/src/raster (Rasterizador & PNG)"]
+    render --> paint["blood/src/paint (Construcción de Display List)"]
+    render --> net["blood/src/net (HTTP/2, TLS & Cache)"]
+    render --> js["blood/src/js (JS Runtime & DOM Bindings)"]
+    render --> fonts["blood/src/fonts (Tipografía & WOFF2)"]
+    render --> image["blood/src/image (PNG, JPEG, GIF, WebP)"]
+    render --> svg["blood/src/svg (Parser & Rasterizer)"]
 
-    webview["crates/webview (API embebible)"] --> render
-    browser["crates/browser (UI & Ventana)"] --> webview & sandbox["crates/sandbox (Aislamiento del renderer)"]
-    html --> dom["crates/core (Arena de Nodos)"]
+    webview["blood/src/webview (API embebible)"] --> render
+    browser["blood/src/browser (UI & Ventana)"] --> webview & sandbox["blood/src/sandbox (Aislamiento del renderer)"]
+    html --> dom["blood/src/core (Arena de Nodos)"]
     layout --> dom
     paint --> image
 ```
 
 <details>
-<summary><strong>Ver los 18 crates y sus responsabilidades</strong></summary>
+<summary><strong>Ver los paquetes y sus responsabilidades</strong></summary>
 
-| Crate | Responsabilidad | Concurrencia / Seguridad |
+| Paquete | Responsabilidad | Seguridad |
 |---|---|:---:|
-| [`crates/core`](crates/core) | Arena de nodos DOM contigua con `NodeId` generacional libre de ciclos. | `#![forbid(unsafe_code)]` |
-| [`crates/html`](crates/html) | Tokenizador y árbol WHATWG HTML5 con conformidad 100 %. | `#![forbid(unsafe_code)]` |
-| [`crates/css`](crates/css) | Parser CSS Syntax L3, Cascade Layers, Selectors L4 y Bloom pruning. | `#![forbid(unsafe_code)]` |
-| [`crates/layout`](crates/layout) | Árbol de cajas, BFC, IFC, CSS Grid, Flexbox y Container Queries. | `#![forbid(unsafe_code)]` |
-| [`crates/display`](crates/display) | Contrato puro de DisplayList compartido por paint y raster. | `#![forbid(unsafe_code)]` |
-| [`crates/paint`](crates/paint) | Construcción de DisplayList y orden de pintado CSS 2.2. | `#![forbid(unsafe_code)]` |
-| [`crates/raster`](crates/raster) | Rasterizado 2D AA y codificación PNG determinista. | `#![forbid(unsafe_code)]` |
-| [`crates/webview`](crates/webview) | API embebible sin ventana: load/frame/eventos/hit-test. | `#![forbid(unsafe_code)]` |
-| [`crates/image`](crates/image) | Decodificadores y codificador PNG, JPEG, GIF y WebP deterministas. | `#![forbid(unsafe_code)]` |
-| [`crates/fonts`](crates/fonts) | Shaping de texto, fuentes del sistema y WOFF2. | `#![forbid(unsafe_code)]` |
-| [`crates/svg`](crates/svg) | Parser XML de SVG y rasterizador vectorial analítico scanline. | `#![forbid(unsafe_code)]` |
-| [`crates/net`](crates/net) | URL WHATWG, HTTP/1.1, HTTP/2 multiplexado y TLS puro. | `#![forbid(unsafe_code)]` |
-| [`crates/js`](crates/js) | Motor ECMAScript nativo, bindings DOM y Web Workers. | `#![forbid(unsafe_code)]` |
-| [`crates/render`](crates/render) | Orquestador del pipeline completo de renderizado. | `#![forbid(unsafe_code)]` |
-| [`crates/browser`](crates/browser) | Aplicación de escritorio con pestañas, address bar y hotkeys. | `#![forbid(unsafe_code)]` |
-| [`crates/sandbox`](crates/sandbox) | Aislamiento del renderer (Landlock), hoja del DAG. | `#![forbid(unsafe_code)]` |
-| [`crates/bench`](crates/bench) | Benchmarks reproducibles del pipeline. | `#![forbid(unsafe_code)]` |
-| [`crates/test_harness`](crates/test_harness) | Runner de conformidad frente a WPT. | `#![forbid(unsafe_code)]` |
+| `blood/src/core` | Arena de nodos DOM contigua con `NodeId` generacional libre de ciclos. | cero `unsafe` |
+| `blood/src/html` | Tokenizador y árbol WHATWG HTML5 con conformidad 100 %. | cero `unsafe` |
+| `blood/src/css` | Parser CSS Syntax L3, Cascade Layers, Selectors L4 y Bloom pruning. | cero `unsafe` |
+| `blood/src/layout` | Árbol de cajas, BFC, IFC, CSS Grid, Flexbox y Container Queries. | cero `unsafe` |
+| `blood/src/display` | Contrato puro de DisplayList compartido por paint y raster. | cero `unsafe` |
+| `blood/src/paint` | Construcción de DisplayList y orden de pintado CSS 2.2. | cero `unsafe` |
+| `blood/src/raster` | Rasterizado 2D AA y codificación PNG determinista. | cero `unsafe` |
+| `blood/src/webview` | API embebible sin ventana: load/frame/eventos/hit-test. | cero `unsafe` |
+| `blood/src/image` | Decodificadores y codificador PNG, JPEG, GIF y WebP deterministas. | cero `unsafe` |
+| `blood/src/fonts` | Shaping de texto, fuentes del sistema y WOFF2. | cero `unsafe` |
+| `blood/src/svg` | Parser XML de SVG y rasterizador vectorial analítico scanline. | cero `unsafe` |
+| `blood/src/net` | URL WHATWG, HTTP/1.1, HTTP/2 multiplexado y TLS puro. | cero `unsafe` |
+| `blood/src/js` | Motor ECMAScript nativo, bindings DOM y Web Workers. | cero `unsafe` |
+| `blood/src/main.blood` | Orquestador del pipeline completo de renderizado. | cero `unsafe` |
+| `blood/src/browser` | Aplicación de escritorio con pestañas, address bar y hotkeys. | cero `unsafe` |
+| `blood/src/sandbox` | Aislamiento del renderer (Landlock), hoja del DAG. | cero `unsafe` |
+| `blood/lanes/bench-port` | Benchmarks reproducibles del pipeline. | cero `unsafe` |
+| `blood/lanes/harness-port` | Runner de conformidad frente a WPT. | cero `unsafe` |
 
 </details>
 
@@ -191,4 +188,4 @@ Cruor se distribuye bajo doble licencia, a tu elección:
 - **MIT** — [`LICENSE-MIT`](LICENSE-MIT)
 - **Apache 2.0** — [`LICENSE-APACHE`](LICENSE-APACHE)
 
-*(La fuente DejaVu Sans incluida en los recursos de pruebas conserva su propia licencia en `crates/fonts/tests/fixtures/LICENSE-DejaVu.txt`).*
+*(La fuente DejaVu Sans incluida en los recursos de pruebas conserva su propia licencia en `blood/src/fonts/tests/fixtures/LICENSE-DejaVu.txt`).*

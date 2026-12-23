@@ -7,7 +7,7 @@ local workflow, the targets, the corpus and the crash-triage policy. The securit
 itself (how to report a vulnerability) lives in [`SECURITY.md`](../SECURITY.md).
 
 > **Status**: the harness is wired into CI via
-> [`.github/workflows/fuzz-nightly.yml`](../.github/workflows/fuzz-nightly.yml). The
+> `tests/fixtures` (fuzz targets retirados con el árbol Rust). The
 > scheduled/dispatch run executes **35 harnesses** in the ASan matrix plus **10** in the
 > UBSan smoke matrix (45 scheduled entries over **35** `[[bin]]` targets in
 > `fuzz/Cargo.toml`; all 35 targets now appear in the ASan matrix, including `charset` (#1647)) under the default libFuzzer **AddressSanitizer** build
@@ -250,7 +250,7 @@ Known non-crashes (do not report): the 3 `xmlViolation` tokenizer failures are d
 
 ## CI
 
-[`.github/workflows/fuzz-nightly.yml`](../.github/workflows/fuzz-nightly.yml):
+`tests/fixtures` (fuzz targets retirados con el árbol Rust):
 
 - triggers: `schedule` (daily, 03:17 UTC), `workflow_dispatch`, and `pull_request` when
   `fuzz/**`, `.github/workflows/fuzz-nightly.yml`, engine crates, or root manifests change;

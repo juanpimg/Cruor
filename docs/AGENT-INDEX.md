@@ -1,5 +1,12 @@
 # Índice operativo para agentes de IA
 
+> **Aviso de estado (2026-12).** Cruor es **100 % Blood**: el código vive en
+> `blood/src` (+ ports en `blood/lanes/*-port`) y el árbol Rust está archivado en
+> `crates/_retired/`. Este índice y los documentos que cita son el **registro
+> histórico** de la etapa Rust. Para el estado vigente usa
+> `docs/blood-port/` (PLAN, BROWSER-ROADMAP, PARITY-*, PERF-*) y los gates
+> `cd blood && tools/blood1 check|test|build`.
+
 > **Empieza aquí.** Punto único de entrada para cualquier agente que trabaje en Cruor. Si este índice y un documento histórico difieren, manda este índice y el roadmap aprobado (PR #2290).
 
 ## Orden de lectura (obligatorio)

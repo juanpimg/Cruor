@@ -1,3 +1,36 @@
+# Arquitectura de Cruor
+
+> **Estado**: el proyecto es **100 % Blood**. El árbol Rust histórico vive archivado
+> en `crates/_retired/` y no se compila ni se distribuye; las secciones de este
+> documento que describen crates Rust son **registro histórico** de la ronda en que
+> se escribieron, no el diseño vigente.
+
+## Diseño vigente
+
+El código vive en un paquete Blood (`blood/package.blood`, entry `cruor.main`) con
+módulos por capa en `blood/src`, y los ports completos por crate histórico en
+`blood/lanes/*-port`. El DAG se mantiene: `core → html, css, net, js, image, fonts`,
+`css+fonts → layout → paint → raster → render`, `render → webview`, `webview → browser`,
+`browser → sandbox/ui`. Las reglas de importación están en `AGENTS.md` §3 y en
+`docs/architecture-deps.toml`.
+
+- **Motor**: HTML (tokenizer de 84 estados + tree builder), CSS (syntax, selectores,
+  cascada, valores), layout (block, inline, tablas, flex, grid, floats, sticky),
+  paint, raster, PNG, decodificadores de imagen, SVG, fuentes.
+- **JavaScript**: intérprete ECMAScript con bridge DOM, eventos, timers y módulos.
+- **Red**: `pkg/http` (HTTP/1.1, HTTP/2, TLS 1.3 de `pkg/tls`) sobre `std.sys`.
+- **UI**: `pkg/ui` (ventana nativa con wgpu-native) para el shell de Cruor.
+- **Verificación**: `tools/blood1 check|test|build`; corpus html5lib/WPT/test262 en
+  `tests/`.
+
+## Registro histórico (rondas 1–32, motor en Rust)
+
+El resto del documento es el registro de las rondas de desarrollo del motor original
+en Rust. Se conserva por trazabilidad técnica (decisiones, presupuestos de rendimiento,
+hallazgos) y **no describe el código actual**.
+
+---
+
 # Arquitectura Maestra del Motor de Navegación Web Cruor (`docs/ARCHITECTURE.md`)
 
 > **ESTADO ACTUAL (2026-11-19) — ARQUITECTURA MODULAR**

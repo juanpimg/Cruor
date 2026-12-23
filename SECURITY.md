@@ -78,7 +78,7 @@ after a fix is available.
   lives in the standalone `fuzz/` workspace (nightly + ASan/UBSan) and is **not** a
   dependency of the engine crates.
 - **CI dev environment**: the quality/conformance/MSRV jobs install only the Wayland/X11/xcb **development** packages (`libwayland-dev`, `libxkbcommon*`, `libx11*`, `libxcb*`) that `winit`/`softbuffer` need to compile in the runner; they are build/test dependencies, never shipped or linked into the engine at runtime.
-- **Wired into CI**: [`.github/workflows/fuzz-nightly.yml`](.github/workflows/fuzz-nightly.yml)
+- **Wired into CI**: `tests/fixtures` (fuzz targets retirados con el árbol Rust)
   runs scheduled ASan campaigns (10 critical targets for 600 s, 25 secondary for 300 s)
   plus a 120 s UBSan smoke matrix on representative targets, and on demand; pull requests
   and pushes touching `fuzz/**`, engine crates, or root manifests run a build-only job

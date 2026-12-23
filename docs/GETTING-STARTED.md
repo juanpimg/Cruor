@@ -1,98 +1,82 @@
-# Getting Started with Cruor
+# Empezar con Cruor
 
-This guide helps you build, test, and run Cruor locally.
+Cruor es un motor de navegación web escrito desde cero en **Blood**. No hay Rust en
+el proyecto: el código vive en `blood/src` y los ports por capa en `blood/lanes`.
 
-## Prerequisites
+## Requisitos
 
-- **Rust** 1.91+ (Edition 2024). Install via [rustup](https://rustup.rs/):
-  ```bash
-  rustup toolchain install stable
-  rustup default stable
-  rustc --version
-  ```
-- **Git** for cloning the repository.
-- **Linux (for the graphical shell)**: `winit`/`softbuffer` require X11/Wayland development packages. On Debian/Ubuntu:
-  ```bash
-  sudo apt-get update
-  sudo apt-get install -y --no-install-recommends \
-    pkg-config libwayland-dev libxkbcommon-dev libxkbcommon-x11-dev \
-    libx11-dev libx11-xcb-dev libxcursor-dev libxi-dev libxrandr-dev \
-    libxcb1-dev libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev \
-    libxcb-shm0-dev libxcb-randr0-dev
-  ```
-  The Rune shell (`cruor-rune`) needs these system libraries. The rest of the workspace (parsers, layout, paint, net, image, js, svg, render, tests) can be built/tested without them by excluding `cruor-rune` where needed; `cruor-browser` is now a headless/native library.
+- **Blood 0.0.19+** (`blood` en `PATH`, o `BLOOD_BIN=/ruta/a/blood`).
+- Linux con X11 o Wayland para la ventana; sin display funciona el modo headless.
+- Opcional: `clang` con ensamblador GNU habilitado y `libwgpu_native.so` para la UI
+  de escritorio (ver «UI de escritorio»).
 
-## Clone
+## Compilar y probar
 
 ```bash
-git clone https://github.com/juanpimg/Cruor.git
-cd Cruor
+cd blood
+
+# typecheck + ownership
+tools/blood1 check
+
+# tests (1895 bloques `test`)
+tools/blood1 test
+
+# binario
+tools/blood1 build -o out
 ```
 
-## Build
+`tools/blood1` fija `BLOOD_JOBS=1` y limita cada compilación a 5 GB en su propio
+cgroup: una compilación a la vez.
+
+## Renderizar a PNG (headless)
 
 ```bash
-# Check the full workspace
-cargo check --workspace
-
-# Build release binaries (recommended for rendering/shell)
-cargo build --release -p cruor-render -p cruor-rune -p cruor-test-harness
+tools/blood1 run -- fixtures/01-simple-article.html out.png 800
 ```
 
-## Run the browser shell
+Ancho en píxeles CSS; la altura se deriva del layout. `--dump` imprime el árbol de
+cajas en lugar de pintar.
+
+## UI de escritorio
 
 ```bash
-# Rune shell (default UI): open the window and use the address bar
-cargo run --release -p cruor-rune
+# compilar con el wrapper de clang (habilita GNU inline asm) y las libs de la UI
+BLOOD_CC=/home/jp/.cache/cruor-deps/clang-wrap tools/blood1 build
 
-# Headless screenshot (no window server required; headless CLI)
-cargo run --release -p cruor-native -- https://example.com --screenshot output.png --width 1024 --height 768
+# abrir la ventana
+./cruor --ui
 ```
 
-## Render HTML to PNG (pipeline)
+La ventana tiene barra de direcciones, Go/Quit y la página con scroll.
 
-```bash
-cargo run --release -p cruor-render -- tests/fixtures/render/basic.html /tmp/render.png --width 800 --height 600
-cargo run --release -p cruor-render -- tests/fixtures/render/basic.html /tmp/render.png --json
+## Paquetes Blood
+
+El paquete principal es `blood/package.blood` (entry `cruor.main`). Depende de:
+
+- `http` (red real: HTTP/1.1, HTTP/2, TLS 1.3) — fuente `.Blood`.
+- `ui` y `ui.app` (ventana nativa) — vendorizados en `blood/third_party` para poder
+  incluir las cabeceras WebGPU y `libwgpu_native.so`.
+
+Las capas del motor (`core`, `html`, `css`, `layout`, `display`, `paint`, `raster`,
+`image`, `svg`, `fonts`, `net`, `js`, `browser`, `sandbox`) están en `blood/src`
+con sus ports completos en `blood/lanes/*-port`.
+
+## Estructura del repositorio
+
+```
+blood/            el motor y la UI, en Blood
+  src/            módulos del motor
+  lanes/          ports por capa (una lane por crate histórico)
+  third_party/    paquetes ui.* vendorizados + webgpu
+  tools/          blood1, check_sizes.sh, harness
+docs/             especificaciones, arquitectura y planes
+  blood-port/     informe de migración, paridad, rendimiento y hoja de ruta
+tests/            corpus de conformidad (html5lib, WPT, test262, fixtures)
+crates/_retired/  árbol Rust archivado (solo referencia histórica)
 ```
 
-## Test
+## Siguientes pasos
 
-```bash
-# All workspace tests
-cargo test --workspace
-
-# Format, lint, tests, docs and conformance gate (recommended before commits)
-./tools/dev.sh all
-
-# Conformance gate only
-cargo run -p cruor-test-harness -- --summary
-cargo run -p cruor-test-harness -- --summary --strict
-
-# JS-free builds (minimal engine/renderer)
-cargo test -p cruor-js --no-default-features
-cargo test -p cruor-render --no-default-features
-```
-
-## Performance and fuzzing
-
-```bash
-# Benchmarks (release; baseline in docs/PERFORMANCE.md)
-./tools/bench.sh --scale 0.25
-
-# Fuzzing (requires nightly + cargo-fuzz)
-rustup toolchain install nightly --profile minimal
-cargo install cargo-fuzz --locked
-cd fuzz && cargo +nightly fuzz build
-```
-
-## Useful documentation
-
-- [README.md](../README.md) — project overview
-- [docs/ARCHITECTURE.md](ARCHITECTURE.md) — crate layout and design
-- [PROGRESS.md](../PROGRESS.md) — hitos, criterios y estado medido
-- [CONTRIBUTING.md](../CONTRIBUTING.md) — contribution workflow, commits, DCO, PR process
-- [SECURITY.md](../SECURITY.md) — security model and vulnerability reporting
-- [docs/FUZZING.md](FUZZING.md) — fuzz targets and triage
-- [docs/PERFORMANCE.md](PERFORMANCE.md) — benchmarks and budgets
-- [PROGRESS.md](../PROGRESS.md) — current metrics and conformance status
+La hoja de ruta para convertirlo en un navegador completo está en
+[`docs/blood-port/BROWSER-ROADMAP.md`](blood-port/BROWSER-ROADMAP.md): red por URL,
+pintado en ventana, interacción (enlaces y scroll), historial y pestañas.

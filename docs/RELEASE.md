@@ -9,7 +9,7 @@ This document describes how Cruor releases are versioned and published.
 - Cruor follows **Semantic Versioning** in the `0.x.y` pre-1.0 range:
   - `0.x.0`: breaking changes or major feature milestones.
   - `0.x.y` (`y > 0`): fixes, hardening, and backward-compatible improvements.
-- The canonical workspace version lives in `[workspace.package].version` in [`Cargo.toml`](../Cargo.toml).
+- The canonical workspace version lives in `[workspace.package].version` in `blood/package.blood`.
   Crate `version` fields and path-dependency versions must stay in sync with it.
 
 ## Release checklist
@@ -26,7 +26,7 @@ This document describes how Cruor releases are versioned and published.
 3. **Tag and publish**
    - Create an annotated tag: `git tag -a v0.x.y -m "Cruor v0.x.y"`.
    - Push the commit and tag: `git push origin main && git push origin v0.x.y`.
-   - The [Release workflow](../.github/workflows/release.yml) builds binaries, generates checksums and a CycloneDX SBOM, and publishes/updates the GitHub Release for the tag.
+   - The release workflow (retirado con el árbol Rust; ver `docs/blood-port/PLAN.md`) builds binaries, generates checksums and a CycloneDX SBOM, and publishes/updates the GitHub Release for the tag.
 4. **Post-release**
    - Verify release assets: platform archives, `.sha256` files, and SBOM artifacts.
    - If needed, create a `release/v0.x` maintenance branch from the tag for backports.
