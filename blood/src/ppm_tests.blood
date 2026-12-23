@@ -1,0 +1,139 @@
+namespace megi
+
+// Netpbm fixtures are handcrafted. ASCII formats (P1-P3) are written as plain
+// text; binary formats (P4-P6) are hex streams holding the header text followed
+// by raw raster bytes. Expected pixels are RGBA8, row-major, top-left origin.
+
+priv fn ppm_hex_nibble(b: u8) -> u64 {
+    if b >= '0' && b <= '9' {
+        (b - '0').to_u64()
+    } else if b >= 'a' && b <= 'f' {
+        (b - 'a').to_u64() + 10
+    } else {
+        (b - 'A').to_u64() + 10
+    }
+}
+
+priv fn ppm_hex_bytes(s: str) -> Vec<u8> {
+    let out = Vec.with_capacity(s.len() / 2)
+    let i: u64 = 0
+    while i + 1 < s.len() {
+        out.push((ppm_hex_nibble(s.byte(i)) * 16 + ppm_hex_nibble(s.byte(i + 1))).to_u8())
+        i += 2
+    }
+    out
+}
+
+// ASCII fixture: every character is one byte.
+priv fn ppm_ascii(s: str) -> Vec<u8> {
+    let out = Vec.with_capacity(s.len())
+    let i: u64 = 0
+    while i < s.len() {
+        out.push(s.byte(i))
+        i += 1
+    }
+    out
+}
+
+priv fn ppm_expect_rgba(img: Image, want: [u8]) {
+    assert img.pixels.len() == want.len()
+    let i: u64 = 0
+    while i < want.len() {
+        assert img.pixels[i] == want[i]
+        i += 1
+    }
+}
+
+// Decoding `d` must fail with Bad (never trap).
+priv fn ppm_expect_bad(d: [u8]) {
+    let caught = false
+    try {
+        let _ = ppm_decode(d)?
+    } catch { Bad { .. } => caught = true }
+    assert caught
+}
+
+test "ppm p6 2x1 rgb" {
+    // "P6\n2 1\n255\n" then red and green.
+    let img = ppm_decode(ppm_hex_bytes("50360a3220310a3235350aff000000ff00"))?
+    assert Image.width(img) == 2
+    assert Image.height(img) == 1
+    ppm_expect_rgba(img, [255, 0, 0, 255, 0, 255, 0, 255])
+}
+
+test "ppm p5 grayscale" {
+    // "P5\n2 1\n255\n" then samples 0 and 128.
+    let img = ppm_decode(ppm_hex_bytes("50350a3220310a3235350a0080"))?
+    ppm_expect_rgba(img, [0, 0, 0, 255, 128, 128, 128, 255])
+}
+
+test "ppm p3 ascii" {
+    let img = ppm_decode(ppm_ascii("P3\n1 1\n255\n255 0 0\n"))?
+    ppm_expect_rgba(img, [255, 0, 0, 255])
+}
+
+test "ppm p2 gray ascii" {
+    let img = ppm_decode(ppm_ascii("P2\n2 1\n15\n0 15\n"))?
+    ppm_expect_rgba(img, [0, 0, 0, 255, 255, 255, 255, 255])
+}
+
+test "ppm p1 bitmap bits" {
+    // Four bits; the last two are written without a separator.
+    let img = ppm_decode(ppm_ascii("P1\n4 1\n1 0 10\n"))?
+    ppm_expect_rgba(img, [0, 0, 0, 255, 255, 255, 255, 255, 0, 0, 0, 255, 255, 255, 255, 255])
+}
+
+test "ppm p4 binary bits" {
+    // "P4\n3 2\n": row 0 is 101 (0xA0), row 1 is 011 (0x60); the low padding
+    // bits of each byte are ignored.
+    let img = ppm_decode(ppm_hex_bytes("50340a3320320aa060"))?
+    assert Image.width(img) == 3
+    assert Image.height(img) == 2
+    ppm_expect_rgba(img, [0, 0, 0, 255, 255, 255, 255, 255, 0, 0, 0, 255, 255, 255, 255, 255, 0, 0, 0, 255, 0, 0, 0, 255])
+}
+
+test "ppm header comments" {
+    // Comments before the dimensions, after them and inside the ASCII raster.
+    let img = ppm_decode(ppm_ascii("P3\n# lead\n2\t1 # size\n255\n# pixels\n0 0 0 255 255 255\n"))?
+    ppm_expect_rgba(img, [0, 0, 0, 255, 255, 255, 255, 255])
+}
+
+test "ppm maxval 15 scales to bytes" {
+    // maxval 15: (15, 0, 8) -> (255, 0, 136) and (1, 7, 15) -> (17, 119, 255).
+    let img = ppm_decode(ppm_hex_bytes("50360a3220310a31350a0f000801070f"))?
+    ppm_expect_rgba(img, [255, 0, 136, 255, 17, 119, 255, 255])
+}
+
+test "ppm p5 16-bit sample" {
+    // maxval 1000 needs two bytes per sample; 0x03E8 = 1000 -> 255.
+    let img = ppm_decode(ppm_hex_bytes("50350a3120310a313030300a03e8"))?
+    ppm_expect_rgba(img, [255, 255, 255, 255])
+}
+
+test "ppm bad magic" {
+    ppm_expect_bad(ppm_ascii("P7\n1 1\n255\n0 0 0\n"))
+    ppm_expect_bad(ppm_ascii("X6\n1 1\n255\n0 0 0\n"))
+    ppm_expect_bad(ppm_ascii("P"))
+}
+
+test "ppm truncated input is bad" {
+    // Header only, half a pixel, no height, and short ASCII rasters.
+    ppm_expect_bad(ppm_hex_bytes("50360a3220310a3235350a"))
+    ppm_expect_bad(ppm_hex_bytes("50360a3120310a3235350aff00"))
+    ppm_expect_bad(ppm_ascii("P6\n1"))
+    ppm_expect_bad(ppm_ascii("P3\n1 1\n255\n10 20"))
+    ppm_expect_bad(ppm_ascii("P1\n2 1\n1"))
+    // P4 9x1 needs two raster bytes, only one is present.
+    ppm_expect_bad(ppm_hex_bytes("50340a3920310a00"))
+}
+
+test "ppm invalid header values are bad" {
+    ppm_expect_bad(ppm_ascii("P6\n0 1\n255\n"))
+    ppm_expect_bad(ppm_ascii("P6\n1 1\n0\n"))
+    // 16 Mi + 1 pixels exceeds the cap.
+    ppm_expect_bad(ppm_ascii("P6\n16777217 1\n255\n"))
+    // A sample above maxval is invalid.
+    ppm_expect_bad(ppm_ascii("P2\n1 1\n15\n16\n"))
+    // A binary raster must be separated from the header by one whitespace.
+    ppm_expect_bad(ppm_hex_bytes("50360a3120310a323535ff0000"))
+}

@@ -1,0 +1,149 @@
+namespace megi
+
+// Gzip fixtures are handcrafted hex byte streams. The full members were
+// generated offline with Python's gzip/zlib (deflate of "hello") and pasted
+// here; the headers with FNAME / FEXTRA / FCOMMENT / FHCRC were assembled by
+// hand. Tests are not run by the toolchain in this task (see NOTES.md).
+
+priv fn gzip_hex_nibble(b: u8) -> u64 {
+    if b >= '0' && b <= '9' {
+        (b - '0').to_u64()
+    } else if b >= 'a' && b <= 'f' {
+        (b - 'a').to_u64() + 10
+    } else {
+        (b - 'A').to_u64() + 10
+    }
+}
+
+priv fn gzip_hex_bytes(s: str) -> Vec<u8> {
+    let out = Vec.with_capacity(s.len() / 2)
+    let i: u64 = 0
+    while i + 1 < s.len() {
+        out.push((gzip_hex_nibble(s.byte(i)) * 16 + gzip_hex_nibble(s.byte(i + 1))).to_u8())
+        i += 2
+    }
+    out
+}
+
+priv fn gzip_expect_bytes(got: Vec<u8>, want: [u8]) {
+    assert got.len() == want.len()
+    let i: u64 = 0
+    while i < want.len() {
+        assert got[i] == want[i]
+        i += 1
+    }
+}
+
+test "gzip magic sniff" {
+    assert gzip_is_gzip(gzip_hex_bytes("1f8b"))
+    assert gzip_is_gzip(gzip_hex_bytes("1f8b0800"))
+    assert !gzip_is_gzip(gzip_hex_bytes("1f8c"))
+    assert !gzip_is_gzip(gzip_hex_bytes("1f"))
+    assert !gzip_is_gzip(gzip_hex_bytes(""))
+}
+
+test "gzip base header is ten bytes" {
+    // magic, method 8, no flags, MTIME 0, XFL 0, OS 3 (Unix).
+    assert gzip_header_len(gzip_hex_bytes("1f8b0800000000000003")) == Option.Some(10)
+}
+
+test "gzip ftext flag does not grow the header" {
+    assert gzip_header_len(gzip_hex_bytes("1f8b0801000000000003")) == Option.Some(10)
+}
+
+test "gzip fname header length" {
+    // Base header + "hello.txt" + NUL: 10 + 10 = 20.
+    assert gzip_header_len(gzip_hex_bytes("1f8b080800000000000368656c6c6f2e74787400")) == Option.Some(20)
+}
+
+test "gzip extra comment and hcrc header length" {
+    // Flags 0x16 = FHCRC | FEXTRA | FCOMMENT; XLEN 4 with "ab\0\0", the
+    // comment "note\0" and two header-CRC bytes: 10 + 2 + 4 + 5 + 2 = 23.
+    assert gzip_header_len(gzip_hex_bytes("1f8b08160000000000030400616200006e6f746500419c")) == Option.Some(23)
+}
+
+test "gzip invalid headers return none" {
+    // Wrong magic.
+    assert gzip_header_len(gzip_hex_bytes("1e8b0800000000000003")) is Option.None
+    // Compression method other than 8 (deflate).
+    assert gzip_header_len(gzip_hex_bytes("1f8b0700000000000003")) is Option.None
+    // Reserved flag bit 5 set.
+    assert gzip_header_len(gzip_hex_bytes("1f8b0820000000000003")) is Option.None
+    // Shorter than the 10-byte base header.
+    assert gzip_header_len(gzip_hex_bytes("1f8b08000000")) is Option.None
+    // FEXTRA whose XLEN (4) runs past the end of the input.
+    assert gzip_header_len(gzip_hex_bytes("1f8b0804000000000003040061")) is Option.None
+    // FNAME with no terminating NUL.
+    assert gzip_header_len(gzip_hex_bytes("1f8b0808000000000003616263")) is Option.None
+    // FHCRC missing its two bytes.
+    assert gzip_header_len(gzip_hex_bytes("1f8b080200000000000300")) is Option.None
+}
+
+test "gzip crc of known strings" {
+    // CRC-32 IEEE as stored in the gzip trailer: crc32("hello") = 0x3610A686,
+    // crc32("abc") = 0x352441C2, crc32("") = 0.
+    assert gzip_crc(gzip_hex_bytes("68656c6c6f")) == 0x3610A686
+    assert gzip_crc(gzip_hex_bytes("616263")) == 0x352441C2
+    assert gzip_crc(b"") == 0
+}
+
+test "gzip inflate hello" {
+    // gzip member of "hello": 10-byte header, 7-byte raw deflate
+    // (cb48cdc9c90700), 8-byte trailer (CRC 86a61036, ISIZE 05000000).
+    let out = gzip_inflate(gzip_hex_bytes("1f8b08000000000002ffcb48cdc9c9070086a6103605000000"))?
+    gzip_expect_bytes(out, b"hello")
+}
+
+test "gzip inflate hello with fname" {
+    // Same payload behind a header carrying FNAME "hello.txt".
+    let out = gzip_inflate(gzip_hex_bytes("1f8b080800000000000368656c6c6f2e74787400cb48cdc9c9070086a6103605000000"))?
+    gzip_expect_bytes(out, b"hello")
+}
+
+test "gzip inflate hello with extra comment and hcrc" {
+    // The 23-byte header above, the same deflate payload and trailer.
+    let out = gzip_inflate(gzip_hex_bytes("1f8b08160000000000030400616200006e6f746500419ccb48cdc9c9070086a6103605000000"))?
+    gzip_expect_bytes(out, b"hello")
+}
+
+test "gzip trailer stores the ieee crc little endian" {
+    let stream = gzip_hex_bytes("1f8b08000000000002ffcb48cdc9c9070086a6103605000000")
+    let at = stream.len() - 8
+    let stored: u32 = stream[at].to_u32() | stream[at + 1].to_u32() << 8 | stream[at + 2].to_u32() << 16 | stream[at + 3].to_u32() << 24
+    assert stored == gzip_crc(b"hello")
+    // ISIZE is the uncompressed length, modulo 2^32.
+    assert stream[at + 4].to_u32() == 5
+}
+
+test "gzip inflate bad magic is bad" {
+    let caught = false
+    try {
+        let _ = gzip_inflate(gzip_hex_bytes("1e8b0800000000000003"))?
+    } catch { Bad { .. } => caught = true }
+    assert caught
+}
+
+test "gzip inflate truncated header is bad" {
+    let caught = false
+    try {
+        let _ = gzip_inflate(gzip_hex_bytes("1f8b"))?
+    } catch { Bad { .. } => caught = true }
+    assert caught
+}
+
+test "gzip inflate header without payload is bad" {
+    let caught = false
+    try {
+        let _ = gzip_inflate(gzip_hex_bytes("1f8b0800000000000003"))?
+    } catch { Bad { .. } => caught = true }
+    assert caught
+}
+
+test "gzip inflate corrupt deflate is bad" {
+    // 0xff starts a final block with BTYPE 3, which DEFLATE reserves.
+    let caught = false
+    try {
+        let _ = gzip_inflate(gzip_hex_bytes("1f8b08000000000002ffffffffffff"))?
+    } catch { Bad { .. } => caught = true }
+    assert caught
+}

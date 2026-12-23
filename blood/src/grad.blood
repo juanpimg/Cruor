@@ -1,0 +1,264 @@
+namespace megi
+
+// Gradient fills for the software raster surface (raster.blood: Canvas, Color).
+//
+// Stops carry an offset in 0..100; offsets outside that range are clamped to
+// the ends. Each pixel is sampled between the two stops surrounding its
+// position, source-over blended into the canvas and written through
+// Canvas.set.
+//
+// Geometry is integer-only: the direction comes from a cos table in
+// millionths, so there is no floating point and no libm dependency. The angle
+// is in degrees clockwise from the +x axis with y growing down, so
+// 0 = left to right, 90 = top to bottom, 180 = right to left.
+//
+// The rectangle is clipped to the canvas first and the gradient geometry is
+// computed over the visible part, so a partially visible rect shows the
+// gradient of what remains. Radial fills cover the whole canvas: distance is
+// clamped at `r`, so pixels past the radius get the last stop.
+//
+// Assumptions and decisions: NOTES.md.
+
+@derive(Copy)
+pub struct GradStop { offset: u64, color: Color }
+
+pub fn GradStop.new(offset: u64, color: Color) -> GradStop {
+    GradStop { offset, color }
+}
+
+// cos(d degrees) * 1e6 for d in 0..=90; sin(d) = cos(90 - d).
+const GradCos90: [u64; 91] = [
+    1000000, 999848, 999391, 998630, 997564, 996195, 994522, 992546, 990268,
+    987688, 984808, 981627, 978148, 974370, 970296, 965926, 961262, 956305,
+    951057, 945519, 939693, 933580, 927184, 920505, 913545, 906308, 898794,
+    891007, 882948, 874620, 866025, 857167, 848048, 838671, 829038, 819152,
+    809017, 798636, 788011, 777146, 766044, 754710, 743145, 731354, 719340,
+    707107, 694658, 681998, 669131, 656059, 642788, 629320, 615661, 601815,
+    587785, 573576, 559193, 544639, 529919, 515038, 500000, 484810, 469472,
+    453990, 438371, 422618, 406737, 390731, 374607, 358368, 342020, 325568,
+    309017, 292372, 275637, 258819, 241922, 224951, 207912, 190809, 173648,
+    156434, 139173, 121869, 104528, 87156, 69756, 52336, 34899, 17452, 0
+]
+
+// Linear gradient over the rect (x, y, w, h). The gradient line runs through
+// the rect centre along `angle_deg` and spans the rect's projection on that
+// direction, so offset 0 touches one edge and offset 100 the opposite one.
+pub fn grad_fill_linear(mut c: Canvas, x: u64, y: u64, w: u64, h: u64, angle_deg: u64, stops: Vec<GradStop>) {
+    if stops.len() == 0 || w == 0 || h == 0 {
+        return
+    }
+    let cw = Canvas.width(c)
+    let ch = Canvas.height(c)
+    if x >= cw || y >= ch {
+        return
+    }
+    let x_end = if w > cw - x { cw } else { x + w }
+    let y_end = if h > ch - y { ch } else { y + h }
+    let rw = x_end - x
+    let rh = y_end - y
+    let (dx, dy) = grad_direction(angle_deg)
+    let extent = rw * grad_abs(dx) + rh * grad_abs(dy)
+    let j = 0
+    while j < rh {
+        let oy = (j * 2 + 1).to_i64() - rh.to_i64()
+        let i = 0
+        while i < rw {
+            let ox = (i * 2 + 1).to_i64() - rw.to_i64()
+            let proj = ox * dx + oy * dy
+            let src = grad_sample(stops, grad_ratio(proj, extent))
+            grad_put(mut c, x + i, y + j, src)
+            i += 1
+        }
+        j += 1
+    }
+}
+
+// Radial gradient centred at (cx, cy) whose colour ramp reaches the last stop
+// at distance `r`. The whole canvas is painted; distance past `r` clamps.
+pub fn grad_fill_radial(mut c: Canvas, cx: u64, cy: u64, r: u64, stops: Vec<GradStop>) {
+    if stops.len() == 0 {
+        return
+    }
+    let cw = Canvas.width(c)
+    let ch = Canvas.height(c)
+    // Distances are squared below; cap each axis at floor(sqrt(max u64 / 2))
+    // so the sum can never overflow for absurd centre coordinates.
+    let cap: u64 = 3037000499
+    let py = 0
+    while py < ch {
+        let raw_dy = if py > cy { py - cy } else { cy - py }
+        let ddy = if raw_dy > cap { cap } else { raw_dy }
+        let px = 0
+        while px < cw {
+            let raw_dx = if px > cx { px - cx } else { cx - px }
+            let ddx = if raw_dx > cap { cap } else { raw_dx }
+            let dist = grad_isqrt(ddx * ddx + ddy * ddy)
+            let t = if r == 0 {
+                if dist == 0 { 0 } else { 10000 }
+            } else if dist >= r {
+                10000
+            } else {
+                dist * 10000 / r
+            }
+            grad_put(mut c, px, py, grad_sample(stops, t))
+            px += 1
+        }
+        py += 1
+    }
+}
+
+// Unit direction in millionths for an angle in degrees.
+fn grad_direction(angle_deg: u64) -> (i64, i64) {
+    let a = angle_deg % 360
+    if a <= 90 {
+        (GradCos90[a].to_i64(), GradCos90[90 - a].to_i64())
+    } else if a <= 180 {
+        (0 - GradCos90[180 - a].to_i64(), GradCos90[a - 90].to_i64())
+    } else if a <= 270 {
+        (0 - GradCos90[a - 180].to_i64(), 0 - GradCos90[270 - a].to_i64())
+    } else {
+        (GradCos90[360 - a].to_i64(), 0 - GradCos90[a - 270].to_i64())
+    }
+}
+
+fn grad_abs(v: i64) -> u64 {
+    if v < 0 {
+        (0 - v).to_u64()
+    } else {
+        v.to_u64()
+    }
+}
+
+// Map a signed projection (half-pixel units) onto 0..10000.
+fn grad_ratio(proj: i64, extent: u64) -> u64 {
+    if extent == 0 {
+        return 0
+    }
+    let total = extent.to_i64()
+    let num = proj + (extent / 2).to_i64()
+    if num <= 0 {
+        return 0
+    }
+    if num >= total {
+        return 10000
+    }
+    (num * 10000 / total).to_u64()
+}
+
+fn grad_isqrt(n: u64) -> u64 {
+    if n == 0 {
+        return 0
+    }
+    let x = n
+    let y = (x + 1) / 2
+    while y < x {
+        x = y
+        y = (x + n / x) / 2
+    }
+    x
+}
+
+// Stop offset scaled to the 0..10000 sampling range.
+fn grad_stop_off(s: GradStop) -> u64 {
+    if s.offset > 100 {
+        10000
+    } else {
+        s.offset * 100
+    }
+}
+
+// Colour at position t (0..10000). Stops need not be sorted: the nearest stop
+// below and above t are found by a scan, so any order gives the same ramp.
+fn grad_sample(stops: Vec<GradStop>, t: u64) -> Color {
+    // Seed lo/hi with the extreme stops so an unsorted list still clamps to
+    // the right colours outside the ramp.
+    let lo = stops[0]
+    let hi = stops[0]
+    let i = 0
+    while i < stops.len() {
+        let s = stops[i]
+        let o = grad_stop_off(s)
+        if o < grad_stop_off(lo) {
+            lo = s
+        }
+        if o > grad_stop_off(hi) {
+            hi = s
+        }
+        i += 1
+    }
+    // Narrow to the nearest stops below and above t.
+    let k = 0
+    while k < stops.len() {
+        let s = stops[k]
+        let o = grad_stop_off(s)
+        let lo_off = grad_stop_off(lo)
+        let hi_off = grad_stop_off(hi)
+        if o <= t && (lo_off > t || o > lo_off) {
+            lo = s
+        }
+        if o >= t && (hi_off < t || o < hi_off) {
+            hi = s
+        }
+        k += 1
+    }
+    let lo_off = grad_stop_off(lo)
+    let hi_off = grad_stop_off(hi)
+    if t <= lo_off {
+        return lo.color
+    }
+    if t >= hi_off {
+        return hi.color
+    }
+    let f = (t - lo_off) * 256 / (hi_off - lo_off)
+    grad_lerp(lo.color, hi.color, f)
+}
+
+// f runs 0..255, so the endpoints land on the exact stop colours.
+fn grad_lerp(a: Color, b: Color, f: u64) -> Color {
+    let inv = 256 - f
+    Color.rgba(
+        ((a.r.to_u64() * inv + b.r.to_u64() * f) / 256).to_u8(),
+        ((a.g.to_u64() * inv + b.g.to_u64() * f) / 256).to_u8(),
+        ((a.b.to_u64() * inv + b.b.to_u64() * f) / 256).to_u8(),
+        ((a.a.to_u64() * inv + b.a.to_u64() * f) / 256).to_u8()
+    )
+}
+
+fn grad_get(c: Canvas, x: u64, y: u64) -> Color {
+    let i = (y * Canvas.width(c) + x) * 4
+    let px = Canvas.view(c)
+    Color.rgba(px[i], px[i + 1], px[i + 2], px[i + 3])
+}
+
+// Source-over compositing, straight alpha.
+fn grad_blend(dst: Color, src: Color) -> Color {
+    let sa = src.a.to_u64()
+    let da = dst.a.to_u64()
+    let out_a = sa + da * (255 - sa) / 255
+    if out_a == 0 {
+        return Color.rgba(0, 0, 0, 0)
+    }
+    let dr = dst.r.to_u64() * da * (255 - sa) / 255
+    let dg = dst.g.to_u64() * da * (255 - sa) / 255
+    let db = dst.b.to_u64() * da * (255 - sa) / 255
+    Color.rgba(
+        ((src.r.to_u64() * sa + dr) / out_a).to_u8(),
+        ((src.g.to_u64() * sa + dg) / out_a).to_u8(),
+        ((src.b.to_u64() * sa + db) / out_a).to_u8(),
+        out_a.to_u8()
+    )
+}
+
+fn grad_put(mut c: Canvas, x: u64, y: u64, src: Color) {
+    if src.a == 0 {
+        return
+    }
+    if src.a == 255 {
+        c.set(x, y, src)
+        return
+    }
+    // Read and write in separate statements: the destination borrow ends
+    // before Canvas.set mutates the canvas.
+    let mixed = grad_blend(grad_get(c, x, y), src)
+    c.set(x, y, mixed)
+}
