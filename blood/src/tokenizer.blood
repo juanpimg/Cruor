@@ -1,0 +1,374 @@
+namespace megi_html
+
+// WHATWG HTML §13.2.5 tokenization: shared types and the Tokenizer struct.
+// Ported from crates/html/src/tokenizer.rs.
+//
+// The Oracle's fast-path modules (fast_paths.rs) and fast_hash.rs are pure
+// performance optimizations with identical observable output; this port keeps
+// the per-code-point state machine only (NOTES.md).
+
+// Attribute count at which duplicate checks switch from a linear scan to a set.
+const MANY_ATTRIBUTES: u64 = 8
+// Maximum retained parse errors per tokenization pass (#634).
+pub const MAX_PARSE_ERRORS: u64 = 1024
+// Maximum attributes materialized per tag (anti-DoS, #560).
+pub const MAX_TOKENIZER_ATTRIBUTES: u64 = 4096
+// Maximum bytes accumulated in one processing-instruction data buffer (#557).
+pub const MAX_PI_DATA_BYTES: u64 = 1048576
+// Maximum significant digits folded into `char_ref_code` (#638).
+const MAX_CHAR_REF_DIGITS: u32 = 8
+// Per-value byte cap for token buffers (#636).
+pub const MAX_TOKEN_BYTES: u64 = 1048576
+
+pub struct Tokenizer {
+    pub input: Vec<u32>,
+    pub pos: u64,
+    pub reconsume: bool,
+    pub current_cp: Option<u32>,
+    pub state: TokenizerState,
+    pub return_state: TokenizerState,
+    pub last_start_tag: Option<str>,
+    pub temp_buffer: Vec<u32>,
+    pub pending_tag: PendingTag,
+    pub pending_comment: str,
+    pub pending_doctype: PendingDoctype,
+    pub pending_pi_target: str,
+    pub pending_pi_data: str,
+    pub char_ref_code: u32,
+    pub char_ref_digits: u32,
+    pub char_ref_overflowed: bool,
+    pub max_token_bytes: u64,
+    pub token_bytes_dropped: u64,
+    pub allow_cdata: bool,
+    // Rust `Option<(usize, Option<NodeId>)>`; NodeId is Copy.
+    pub cdata_key: Option<(u64, Option<megi_core.NodeId>)>,
+    pub tokens: Vec<Token>,
+    pub errors: Vec<ParseError>,
+    pub line_starts: Vec<u32>,
+    // Prefix sums of non-BMP code points; empty means "input is all BMP".
+    pub wide_prefix: Vec<u32>,
+    pub pi_data_start: Option<(u64, u64)>,
+    pub numeric_end_mode: ErrorPositionMode,
+    pub xml_coercion: bool,
+}
+
+// Creates a tokenizer from raw code points (§13.2.3.5 preprocessing).
+pub fn Tokenizer.new(raw_code_points: [u32], config: TokenizerConfig) -> Tokenizer {
+    let (input, errors, line_starts, has_wide) = preprocess_stream(raw_code_points)
+    Tokenizer.from_parts(input, errors, line_starts, has_wide, config)
+}
+
+// Creates a tokenizer from a UTF-8 str in a single preprocessing pass.
+pub fn Tokenizer.from_str_input(input: str, config: TokenizerConfig) -> Tokenizer {
+    let (input, errors, line_starts, has_wide) = preprocess_str_with_line_starts(input)
+    Tokenizer.from_parts(input, errors, line_starts, has_wide, config)
+}
+
+pub fn Tokenizer.from_parts(
+    input: Vec<u32>,
+    errors: Vec<ParseError>,
+    line_starts: Vec<u32>,
+    has_wide: bool,
+    config: TokenizerConfig,
+) -> Tokenizer {
+    let wide_prefix: Vec<u32> = []
+    if has_wide {
+        wide_prefix.push(0)
+        for cp in input.view_of() {
+            let previous = wide_prefix[wide_prefix.len() - 1]
+            wide_prefix.push(previous + if cp > 0xFFFF { 1 } else { 0 })
+        }
+    }
+    let last_start_tag: Option<str> = match config.last_start_tag.clone() {
+        .Some(s) => .Some(std.text.ascii_lower_str(s)),
+        .None => .None,
+    }
+    Tokenizer {
+        input: input.clone(),
+        pos: 0,
+        reconsume: false,
+        current_cp: .None,
+        state: config.initial_state,
+        return_state: .Data,
+        last_start_tag: last_start_tag,
+        temp_buffer: [],
+        pending_tag: PendingTag.inactive(),
+        pending_comment: "",
+        pending_doctype: PendingDoctype.default(),
+        pending_pi_target: "",
+        pending_pi_data: "",
+        char_ref_code: 0,
+        char_ref_digits: 0,
+        char_ref_overflowed: false,
+        max_token_bytes: MAX_TOKEN_BYTES,
+        token_bytes_dropped: 0,
+        allow_cdata: false,
+        cdata_key: .None,
+        tokens: [],
+        errors: errors.clone(),
+        line_starts: line_starts.clone(),
+        wide_prefix: wide_prefix,
+        pi_data_start: .None,
+        numeric_end_mode: .Next,
+        xml_coercion: false,
+    }
+}
+
+// Enables §13.2.9 XML infoset coercion for emitted tokens.
+pub fn Tokenizer.enable_xml_coercion(mut t: Tokenizer) {
+    t.xml_coercion = true
+}
+
+pub fn Tokenizer.xml_coercion_enabled(t: Tokenizer) -> bool {
+    t.xml_coercion
+}
+
+// Runs until Token.Eof is emitted.
+pub fn Tokenizer.run(mut t: Tokenizer) {
+    while !t.at_eof() {
+        t.step()
+    }
+    // §13.2.2: errors are tied to the input character that caused them; the
+    // preprocessing ones were recorded eagerly, so sort stably by (line, col).
+    sort_errors(mut t.errors)
+}
+
+pub fn Tokenizer.at_eof(t: Tokenizer) -> bool {
+    t.tokens.len() > 0 && t.tokens[t.tokens.len() - 1] == Token.Eof
+}
+
+// Stable insertion sort by (line, col); the error list is capped at
+// MAX_PARSE_ERRORS, so O(n^2) worst case is bounded (the oracle uses sort_by_key).
+fn sort_errors(mut errors: Vec<ParseError>) {
+    let i = 1
+    while i < errors.len() {
+        let current = errors[i].clone()
+        let j = i
+        while j > 0 && errors_after(errors[j - 1], current) {
+            errors[j] = errors[j - 1].clone()
+            j -= 1
+        }
+        errors[j] = current
+        i += 1
+    }
+}
+
+fn errors_after(a: ParseError, b: ParseError) -> bool {
+    a.line > b.line || (a.line == b.line && a.col > b.col)
+}
+
+// Executes one state transition of the 84-state tokenizer (§13.2.5).
+pub fn Tokenizer.step(mut t: Tokenizer) {
+    let _ = match t.state {
+        .Data
+        | .Rcdata
+        | .Rawtext
+        | .ScriptData
+        | .Plaintext => t.step_data_states(),
+        .TagOpen
+        | .EndTagOpen
+        | .TagName
+        | .MarkupDeclarationOpen
+        | .BogusComment => t.step_tag_states(),
+        .RcdataLessThanSign
+        | .RcdataEndTagOpen
+        | .RcdataEndTagName
+        | .RawtextLessThanSign
+        | .RawtextEndTagOpen
+        | .RawtextEndTagName
+        | .ScriptDataLessThanSign
+        | .ScriptDataEndTagOpen
+        | .ScriptDataEndTagName
+        | .ScriptDataEscapeStart
+        | .ScriptDataEscapeStartDash
+        | .ScriptDataEscaped
+        | .ScriptDataEscapedDash
+        | .ScriptDataEscapedDashDash
+        | .ScriptDataEscapedLessThanSign
+        | .ScriptDataEscapedEndTagOpen
+        | .ScriptDataEscapedEndTagName
+        | .ScriptDataDoubleEscapeStart
+        | .ScriptDataDoubleEscaped
+        | .ScriptDataDoubleEscapedDash
+        | .ScriptDataDoubleEscapedDashDash
+        | .ScriptDataDoubleEscapedLessThanSign
+        | .ScriptDataDoubleEscapeEnd => t.step_rawtext_states(),
+        .BeforeAttributeName
+        | .AttributeName
+        | .AfterAttributeName
+        | .BeforeAttributeValue
+        | .AttributeValueDoubleQuoted
+        | .AttributeValueSingleQuoted
+        | .AttributeValueUnquoted
+        | .AfterAttributeValueQuoted
+        | .SelfClosingStartTag => t.step_attribute_states(),
+        .CommentStart
+        | .CommentStartDash
+        | .Comment
+        | .CommentLessThanSign
+        | .CommentLessThanSignBang
+        | .CommentLessThanSignBangDash
+        | .CommentLessThanSignBangDashDash
+        | .CommentEndDash
+        | .CommentEnd
+        | .CommentEndBang => t.step_comment_states(),
+        .Doctype
+        | .BeforeDoctypeName
+        | .DoctypeName
+        | .AfterDoctypeName
+        | .AfterDoctypePublicKeyword
+        | .BeforeDoctypePublicIdentifier
+        | .DoctypePublicIdentifierDoubleQuoted
+        | .DoctypePublicIdentifierSingleQuoted => t.step_doctype_states(),
+        .AfterDoctypePublicIdentifier
+        | .BetweenDoctypePublicAndSystemIdentifiers
+        | .DoctypeSystemIdentifierDoubleQuoted
+        | .DoctypeSystemIdentifierSingleQuoted
+        | .AfterDoctypeSystemIdentifier
+        | .AfterDoctypeSystemKeyword
+        | .BeforeDoctypeSystemIdentifier
+        | .BogusDoctype => t.step_doctype_end_states(),
+        .CdataSection
+        | .CdataSectionBracket
+        | .CdataSectionEnd
+        | .ProcessingInstructionOpen
+        | .ProcessingInstructionTarget
+        | .AfterProcessingInstructionTarget
+        | .ProcessingInstructionData
+        | .ProcessingInstructionQuestionable => t.step_markup_states(),
+        .CharacterReference
+        | .NamedCharacterReference
+        | .AmbiguousAmpersand
+        | .NumericCharacterReference
+        | .HexadecimalCharacterReferenceStart
+        | .HexadecimalCharacterReference
+        | .DecimalCharacterReference
+        | .NumericCharacterReferenceEnd => t.step_char_ref_states(),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Tests (ports src/tokenizer.rs mod tests).
+// ---------------------------------------------------------------------------
+
+test "tokenizer: line starts stay correct after insert input" {
+    // #1680: after document.write merges inserted line starts, lookups stay correct.
+    let tok = Tokenizer.from_str_input("<p>one\ntwo</p>", TokenizerConfig.default())
+    assert tok.line_starts == [0, 7]
+    tok.insert_input("<div>\ninserted</div>")
+    assert tok.line_starts.len() >= 2
+    let sorted = true
+    let i = 1
+    while i < tok.line_starts.len() {
+        if !(tok.line_starts[i - 1] < tok.line_starts[i]) {
+            sorted = false
+        }
+        i += 1
+    }
+    assert sorted
+    for start in tok.line_starts.view_of() {
+        assert start.to_u64() < tok.input.len() + 1
+    }
+    let last = tok.input.len()
+    if last > 0 {
+        let (line, col) = tok.line_col_at(last - 1)
+        assert line >= 1 && col >= 1
+    }
+}
+
+test "tokenizer: insert input at start preserves line zero and eof line" {
+    // #2298
+    let tok = Tokenizer.from_str_input("b\n", TokenizerConfig.default())
+    assert tok.line_starts == [0, 2]
+    tok.insert_input("a\n")
+    assert tok.line_starts == [0, 2, 4]
+    assert tok.line_col_at(0) == (1, 1)
+    assert tok.line_col_at(tok.input.len()) == (3, 1)
+}
+
+test "tokenizer: insert input at eof after lf keeps trailing line start" {
+    // #2298
+    let tok = Tokenizer.from_str_input("a\n", TokenizerConfig.default())
+    tok.run()
+    assert tok.line_starts == [0, 2]
+    tok.insert_input("b")
+    assert tok.line_starts == [0, 2]
+    assert tok.line_col_at(tok.input.len()) == (2, 2)
+}
+
+test "tokenizer: basic tags and attributes" {
+    let tok = Tokenizer.from_str_input(
+        "<!DOCTYPE html><div id=\"main\" class='box' disabled><br/>Hi &amp; &#x41;</div>",
+        TokenizerConfig.default(),
+    )
+    tok.run()
+    assert tok.tokens[0]
+        == Token.Doctype {
+            name: .Some("html"),
+            public_id: .None,
+            system_id: .None,
+            force_quirks: false,
+        }
+    assert tok.tokens[1]
+        == Token.StartTag {
+            name: "div",
+            self_closing: false,
+            attributes: [("id", "main"), ("class", "box"), ("disabled", "")],
+        }
+    assert tok.tokens[2]
+        == Token.StartTag { name: "br", self_closing: true, attributes: [] }
+}
+
+test "tokenizer: cdata context sync controls declaration handling" {
+    // WHATWG HTML §13.2.5.42 / #2301
+    let foreign = Tokenizer.from_str_input("<![CDATA[foo]]>", TokenizerConfig.default())
+    foreign.sync_cdata_context((1, .None), true)
+    foreign.run()
+    assert foreign.tokens == [
+        Token.Character(0x66),
+        Token.Character(0x6F),
+        Token.Character(0x6F),
+        Token.Eof,
+    ]
+    let no_cdata_error = true
+    for e in foreign.errors.view_of() {
+        if e.code == ParseErrorCode.CdataInHtmlContent {
+            no_cdata_error = false
+        }
+    }
+    assert no_cdata_error
+
+    let html = Tokenizer.from_str_input("<![CDATA[foo]]>", TokenizerConfig.default())
+    html.sync_cdata_context((1, .None), false)
+    html.run()
+    assert html.tokens == [Token.Comment("[CDATA[foo]]"), Token.Eof]
+    let cdata_error = false
+    for e in html.errors.view_of() {
+        if e.code == ParseErrorCode.CdataInHtmlContent {
+            cdata_error = true
+        }
+    }
+    assert cdata_error
+
+    // An unchanged key reuses the cached decision; a different key refreshes it.
+    let cached = Tokenizer.from_str_input("<![CDATA[foo]]>", TokenizerConfig.default())
+    cached.sync_cdata_context((1, .None), true)
+    cached.sync_cdata_context((1, .None), false)
+    cached.run()
+    assert cached.tokens.len() > 0 && cached.tokens[0] == Token.Character(0x66)
+
+    let refreshed = Tokenizer.from_str_input("<![CDATA[foo]]>", TokenizerConfig.default())
+    refreshed.sync_cdata_context((1, .None), true)
+    refreshed.sync_cdata_context((2, .None), false)
+    refreshed.run()
+    assert refreshed.tokens == [Token.Comment("[CDATA[foo]]"), Token.Eof]
+}
+
+test "tokenizer: processing instruction states" {
+    let tok =
+        Tokenizer.from_str_input("<?foo bar?><?xml disallow?>", TokenizerConfig.default())
+    tok.run()
+    assert tok.tokens[0]
+        == Token.ProcessingInstruction { target: "foo", data: "bar" }
+    assert tok.tokens[1] == Token.Comment("?xml disallow?")
+}

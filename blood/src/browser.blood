@@ -1,0 +1,226 @@
+namespace megi_html
+
+// Browser-style HTML mutation APIs: innerHTML/outerHTML setters and a minimal
+// document.write. Ported from crates/html/src/browser.rs.
+//
+// Rust returns `Result<LimitViolations, DomError>`; Blood uses a `fails` row
+// with the same error type.
+
+pub fn set_inner_html(
+    mut doc: megi_core.Document,
+    element: megi_core.NodeId,
+    html: str,
+) -> LimitViolations fails { megi_core.DomError } {
+    set_inner_html_with_options(mut doc, element, html, ParseOptions.default())?
+}
+
+pub fn set_inner_html_with_options(
+    mut doc: megi_core.Document,
+    element: megi_core.NodeId,
+    html: str,
+    options: ParseOptions,
+) -> LimitViolations fails { megi_core.DomError } {
+    let context = fragment_context(doc, element)?
+    let ns = context.0
+    let local_name = context.1
+    let target = content_target(doc, element)
+
+    let marker: Option<megi_core.NodeId> = match doc.try_node(doc.root()) {
+        .Some(root) => root.last_child,
+        .None => Option.None,
+    }
+    let violations = parse_fragment_into(
+        mut doc,
+        html,
+        ns,
+        local_name,
+        false,
+        options,
+    )
+    let new_children = new_root_children(doc, marker)
+
+    // A parser that hit a limit produced a partial tree: refuse the write (#646).
+    if !violations.is_empty() {
+        for child in new_children {
+            doc.remove_subtree(child)
+        }
+        return violations
+    }
+
+    let old_children = doc.children(target)
+    for child in old_children {
+        doc.remove_subtree(child)
+    }
+    move_children_under(mut doc, target, new_children)?
+    violations
+}
+
+pub fn set_outer_html(
+    mut doc: megi_core.Document,
+    element: megi_core.NodeId,
+    html: str,
+) -> LimitViolations fails { megi_core.DomError } {
+    set_outer_html_with_options(mut doc, element, html, ParseOptions.default())?
+}
+
+pub fn set_outer_html_with_options(
+    mut doc: megi_core.Document,
+    element: megi_core.NodeId,
+    html: str,
+    options: ParseOptions,
+) -> LimitViolations fails { megi_core.DomError } {
+    let context = fragment_context(doc, element)?
+    let ns = context.0
+    let local_name = context.1
+    // Refuse replacing skeleton elements (#562).
+    if local_name == "html" || local_name == "head" || local_name == "body" {
+        let parent = match doc.try_node(element) {
+            .Some(n) => match n.parent {
+                .Some(p) => p,
+                .None => element,
+            },
+            .None => element,
+        }
+        fail megi_core.DomError.HierarchyRequest { parent: parent, child: element }
+    }
+    let parent = match doc.try_node(element) {
+        .Some(node) => match node.parent {
+            .Some(p) => p,
+            .None => fail megi_core.DomError.DetachedNode(element),
+        },
+        .None => fail megi_core.DomError.DetachedNode(element),
+    }
+
+    let marker: Option<megi_core.NodeId> = match doc.try_node(doc.root()) {
+        .Some(root) => root.last_child,
+        .None => Option.None,
+    }
+    let violations = parse_fragment_into(
+        mut doc,
+        html,
+        ns,
+        local_name,
+        false,
+        options,
+    )
+    let new_children = new_root_children(doc, marker)
+    if !violations.is_empty() {
+        for child in new_children {
+            doc.remove_subtree(child)
+        }
+        return violations
+    }
+    let inserted: Vec<megi_core.NodeId> = []
+    for child in new_children {
+        if !doc.insert_before(element, child) {
+            let i = inserted.len()
+            while i > 0 {
+                i -= 1
+                doc.remove_subtree(inserted[i])
+            }
+            fail megi_core.DomError.HierarchyRequest { parent: parent, child: child }
+        }
+        inserted.push(child)
+    }
+    doc.remove_subtree(element)
+    violations
+}
+
+pub fn document_write(mut doc: megi_core.Document, html: str) -> LimitViolations {
+    document_write_with_options(mut doc, html, false, ParseOptions.default())
+}
+
+pub fn document_write_with_options(
+    mut doc: megi_core.Document,
+    html: str,
+    scripting_enabled: bool,
+    options: ParseOptions,
+) -> LimitViolations {
+    let body = match doc.body() {
+        .Some(body) => body,
+        .None => return LimitViolations.default(),
+    }
+    let marker: Option<megi_core.NodeId> = match doc.try_node(doc.root()) {
+        .Some(root) => root.last_child,
+        .None => Option.None,
+    }
+    let violations = parse_fragment_into(
+        mut doc,
+        html,
+        megi_core.Namespace.Html,
+        "body",
+        scripting_enabled,
+        options,
+    )
+    let new_children = new_root_children(doc, marker)
+    for child in new_children {
+        if !doc.append_child(body, child) {
+            doc.remove_subtree(child)
+        }
+    }
+    violations
+}
+
+fn fragment_context(
+    doc: megi_core.Document,
+    element: megi_core.NodeId,
+) -> (megi_core.Namespace, str) fails { megi_core.DomError } {
+    let node = match doc.try_node(element) {
+        .Some(node) => node,
+        .None => fail megi_core.DomError.UnknownNode(element),
+    }
+    match node.as_element() {
+        .Some(element_data) => (element_data.r#namespace, element_data.local_name),
+        .None => fail megi_core.DomError.NotAnElement(element),
+    }
+}
+
+fn content_target(doc: megi_core.Document, element: megi_core.NodeId) -> megi_core.NodeId {
+    match doc.try_node(element) {
+        .Some(node) => match node.as_element() {
+            .Some(element_data) => {
+                let is_template = element_data.r#namespace == megi_core.Namespace.Html
+                    && element_data.local_name == "template"
+                if is_template {
+                    match element_data.template_contents {
+                        .Some(frag) => frag,
+                        .None => element,
+                    }
+                } else {
+                    element
+                }
+            }
+            .None => element,
+        },
+        .None => element,
+    }
+}
+
+// Children appended to the document root after `marker`.
+fn new_root_children(
+    doc: megi_core.Document,
+    marker: Option<megi_core.NodeId>,
+) -> Vec<megi_core.NodeId> {
+    let children: Vec<megi_core.NodeId> = []
+    let current = match marker {
+        .Some(marker_id) => doc.next_sibling_of(marker_id),
+        .None => doc.first_child_of(doc.root()),
+    }
+    while current is .Some(child_id) {
+        children.push(child_id)
+        current = doc.next_sibling_of(child_id)
+    }
+    children
+}
+
+fn move_children_under(
+    mut doc: megi_core.Document,
+    target: megi_core.NodeId,
+    children: Vec<megi_core.NodeId>,
+) -> () fails { megi_core.DomError } {
+    for child in children {
+        if !doc.append_child(target, child) {
+            fail megi_core.DomError.HierarchyRequest { parent: target, child: child }
+        }
+    }
+}

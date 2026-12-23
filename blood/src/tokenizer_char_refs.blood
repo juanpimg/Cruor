@@ -1,0 +1,369 @@
+namespace megi_html
+
+// Named and numeric character reference states (§13.2.5.77–§13.2.5.84).
+// Ported from crates/html/src/tokenizer/char_refs.rs.
+//
+// The oracle builds a HashMap from the entity table once; Blood has no global
+// mutable cache, so this port binary-searches the sorted const table instead
+// (same longest-prefix result, see entities.blood).
+
+// Windows-1252 replacement for numeric references 0x80..=0x9F (§13.2.5.84).
+fn numeric_replacement(code: u32) -> Option<u32> {
+    if code == 0x80 {
+        .Some(0x20AC)
+    } else if code == 0x82 {
+        .Some(0x201A)
+    } else if code == 0x83 {
+        .Some(0x0192)
+    } else if code == 0x84 {
+        .Some(0x201E)
+    } else if code == 0x85 {
+        .Some(0x2026)
+    } else if code == 0x86 {
+        .Some(0x2020)
+    } else if code == 0x87 {
+        .Some(0x2021)
+    } else if code == 0x88 {
+        .Some(0x02C6)
+    } else if code == 0x89 {
+        .Some(0x2030)
+    } else if code == 0x8A {
+        .Some(0x0160)
+    } else if code == 0x8B {
+        .Some(0x2039)
+    } else if code == 0x8C {
+        .Some(0x0152)
+    } else if code == 0x8E {
+        .Some(0x017D)
+    } else if code == 0x91 {
+        .Some(0x2018)
+    } else if code == 0x92 {
+        .Some(0x2019)
+    } else if code == 0x93 {
+        .Some(0x201C)
+    } else if code == 0x94 {
+        .Some(0x201D)
+    } else if code == 0x95 {
+        .Some(0x2022)
+    } else if code == 0x96 {
+        .Some(0x2013)
+    } else if code == 0x97 {
+        .Some(0x2014)
+    } else if code == 0x98 {
+        .Some(0x02DC)
+    } else if code == 0x99 {
+        .Some(0x2122)
+    } else if code == 0x9A {
+        .Some(0x0161)
+    } else if code == 0x9B {
+        .Some(0x203A)
+    } else if code == 0x9C {
+        .Some(0x0153)
+    } else if code == 0x9E {
+        .Some(0x017E)
+    } else if code == 0x9F {
+        .Some(0x0178)
+    } else {
+        .None
+    }
+}
+
+fn sat_mul_u32(a: u32, b: u32) -> u32 {
+    if a == 0 || b == 0 {
+        0
+    } else if a > std.u32.MAX / b {
+        std.u32.MAX
+    } else {
+        a * b
+    }
+}
+
+fn sat_add_u32(a: u32, b: u32) -> u32 {
+    if a > std.u32.MAX - b { std.u32.MAX } else { a + b }
+}
+
+// Folds one digit into char_ref_code, ignoring digits past MAX_CHAR_REF_DIGITS.
+pub fn Tokenizer.accumulate_char_ref_digit(mut t: Tokenizer, radix: u32, digit: u32) {
+    if t.char_ref_code == 0 && digit == 0 {
+        return
+    }
+    if t.char_ref_digits >= MAX_CHAR_REF_DIGITS {
+        t.char_ref_overflowed = true
+        return
+    }
+    t.char_ref_digits += 1
+    t.char_ref_code = sat_add_u32(sat_mul_u32(t.char_ref_code, radix), digit)
+}
+
+pub fn Tokenizer.step_char_ref_states(mut t: Tokenizer) -> bool {
+    match t.state {
+        // 13.2.5.77 Character reference state
+        .CharacterReference => {
+            t.temp_buffer.clear()
+            t.temp_buffer.push(0x26)
+            match t.consume_next() {
+                .Some(cp) if is_ascii_alnum_cp(cp) => {
+                    t.reconsume = false
+                    t.pos -= 1
+                    t.state = .NamedCharacterReference
+                }
+                .Some(cp) if cp == 0x23 => {
+                    t.temp_buffer.push(0x23)
+                    t.state = .NumericCharacterReference
+                }
+                _ => {
+                    t.flush_code_points_consumed_as_char_ref()
+                    t.reconsume = true
+                    t.state = t.return_state
+                }
+            }
+        }
+
+        // 13.2.5.78 Named character reference state
+        .NamedCharacterReference => {
+            let start_pos = t.pos
+            let best: Option<Entity> = .None
+
+            // Longest-prefix match: candidate lengths are bounded by the
+            // alnum run (plus an optional ';') and the longest table name.
+            let run_end = start_pos
+            while run_end < t.input.len() && run_end - start_pos < MAX_ENTITY_NAME_LEN {
+                let cp = t.input[run_end]
+                if is_ascii_alnum_cp(cp) {
+                    run_end += 1
+                } else {
+                    break
+                }
+            }
+            let has_semi = run_end < t.input.len() && t.input[run_end] == 0x3B
+            let max_try = megi_core.min_u64(
+                run_end - start_pos + if has_semi { 1 } else { 0 },
+                MAX_ENTITY_NAME_LEN,
+            )
+            if max_try > 0 {
+                let len = max_try
+                while len > 0 {
+                    let key = ""
+                    let j = 0
+                    while j < len {
+                        key.push(cp_to_str(t.input[start_pos + j]))
+                        j += 1
+                    }
+                    match find_entity(key) {
+                        .Some(e) => {
+                            best = .Some(e)
+                            break
+                        }
+                        .None => {}
+                    }
+                    len -= 1
+                }
+            }
+
+            match best {
+                .Some(e) => {
+                    let i = 0
+                    while i < e.name.len() {
+                        t.temp_buffer.push(e.name.byte(i).to_u32())
+                        i += 1
+                    }
+                    t.pos = start_pos + e.name.len()
+                    let ends_with_semi = e.name.len() > 0 && e.name.byte(e.name.len() - 1) == 0x3B
+                    let next_cp: Option<u32> =
+                        if t.pos < t.input.len() { .Some(t.input[t.pos]) } else { .None }
+
+                    if t.return_state.is_attribute_value_state() && !ends_with_semi {
+                        match next_cp {
+                            .Some(nc) => {
+                                if nc == 0x3D || is_ascii_alnum_cp(nc) {
+                                    t.flush_code_points_consumed_as_char_ref()
+                                    t.state = t.return_state
+                                    return true
+                                }
+                            }
+                            .None => {}
+                        }
+                    }
+
+                    if !ends_with_semi {
+                        t.record_error(ParseErrorCode.MissingSemicolonAfterCharacterReference)
+                    }
+                    t.temp_buffer.clear()
+                    let k = 0
+                    while k < e.len.to_u64() && k < 2 {
+                        t.temp_buffer.push(e.cps[k])
+                        k += 1
+                    }
+                    t.flush_code_points_consumed_as_char_ref()
+                    t.state = t.return_state
+                }
+                .None => {
+                    t.flush_code_points_consumed_as_char_ref()
+                    t.state = .AmbiguousAmpersand
+                }
+            }
+        }
+
+        // 13.2.5.79 Ambiguous ampersand state
+        .AmbiguousAmpersand => match t.consume_next() {
+            .Some(cp) if is_ascii_alnum_cp(cp) => {
+                if t.return_state.is_attribute_value_state() {
+                    push_cp(mut t.pending_tag.current_attr_value, cp)
+                } else {
+                    t.emit_char(cp)
+                }
+            }
+            .Some(cp) if cp == 0x3B => {
+                t.record_error(ParseErrorCode.UnknownNamedCharacterReference)
+                t.reconsume = true
+                t.state = t.return_state
+            }
+            _ => {
+                t.reconsume = true
+                t.state = t.return_state
+            }
+        },
+
+        // 13.2.5.80 Numeric character reference state
+        .NumericCharacterReference => {
+            t.char_ref_code = 0
+            t.char_ref_digits = 0
+            t.char_ref_overflowed = false
+            match t.consume_next() {
+                .Some(cp) if cp == 0x78 || cp == 0x58 => {
+                    t.push_temp(cp)
+                    t.state = .HexadecimalCharacterReferenceStart
+                }
+                _ => {
+                    t.reconsume = true
+                    t.state = .DecimalCharacterReference
+                }
+            }
+        }
+
+        // 13.2.5.81 Hexadecimal character reference start state
+        .HexadecimalCharacterReferenceStart => match t.consume_next() {
+            .Some(cp) if is_ascii_hexdigit_cp(cp) => {
+                t.reconsume = true
+                t.state = .HexadecimalCharacterReference
+            }
+            .None => {
+                t.record_error_at_next(ParseErrorCode.AbsenceOfDigitsInNumericCharacterReference)
+                t.flush_code_points_consumed_as_char_ref()
+                t.reconsume = true
+                t.state = t.return_state
+            }
+            _ => {
+                t.record_error_at_current(ParseErrorCode.AbsenceOfDigitsInNumericCharacterReference)
+                t.flush_code_points_consumed_as_char_ref()
+                t.reconsume = true
+                t.state = t.return_state
+            }
+        },
+
+        // 13.2.5.82 Hexadecimal character reference state
+        .HexadecimalCharacterReference => match t.consume_next() {
+            .Some(cp) if cp >= 0x30 && cp <= 0x39 => t.accumulate_char_ref_digit(16, cp - 0x30),
+            .Some(cp) if cp >= 0x41 && cp <= 0x46 => t.accumulate_char_ref_digit(16, cp - 0x37),
+            .Some(cp) if cp >= 0x61 && cp <= 0x66 => t.accumulate_char_ref_digit(16, cp - 0x57),
+            .Some(cp) if cp == 0x3B => {
+                t.numeric_end_mode = .Next
+                t.state = .NumericCharacterReferenceEnd
+            }
+            .None => {
+                t.numeric_end_mode = .Next
+                t.record_error_at_next(ParseErrorCode.MissingSemicolonAfterCharacterReference)
+                t.reconsume = true
+                t.state = .NumericCharacterReferenceEnd
+            }
+            _ => {
+                t.numeric_end_mode = .Current
+                t.record_error_at_current(ParseErrorCode.MissingSemicolonAfterCharacterReference)
+                t.reconsume = true
+                t.state = .NumericCharacterReferenceEnd
+            }
+        },
+
+        // 13.2.5.83 Decimal character reference state
+        .DecimalCharacterReference => {
+            // First digit after `&#` when entered directly from NumericCharacterReference.
+            if t.temp_buffer.len() == 2 && t.char_ref_code == 0 {
+                match t.consume_next() {
+                    .Some(cp) if cp >= 0x30 && cp <= 0x39 => {
+                        t.push_temp(cp)
+                        t.char_ref_code = cp - 0x30
+                    }
+                    .None => {
+                        t.record_error_at_next(
+                            ParseErrorCode.AbsenceOfDigitsInNumericCharacterReference,
+                        )
+                        t.flush_code_points_consumed_as_char_ref()
+                        t.reconsume = true
+                        t.state = t.return_state
+                    }
+                    _ => {
+                        t.record_error_at_current(
+                            ParseErrorCode.AbsenceOfDigitsInNumericCharacterReference,
+                        )
+                        t.flush_code_points_consumed_as_char_ref()
+                        t.reconsume = true
+                        t.state = t.return_state
+                    }
+                }
+                return true
+            }
+
+            match t.consume_next() {
+                .Some(cp) if cp >= 0x30 && cp <= 0x39 => t.accumulate_char_ref_digit(10, cp - 0x30),
+                .Some(cp) if cp == 0x3B => {
+                    t.numeric_end_mode = .Next
+                    t.state = .NumericCharacterReferenceEnd
+                }
+                .None => {
+                    t.numeric_end_mode = .Next
+                    t.record_error_at_next(ParseErrorCode.MissingSemicolonAfterCharacterReference)
+                    t.reconsume = true
+                    t.state = .NumericCharacterReferenceEnd
+                }
+                _ => {
+                    t.numeric_end_mode = .Current
+                    t.record_error_at_current(ParseErrorCode.MissingSemicolonAfterCharacterReference)
+                    t.reconsume = true
+                    t.state = .NumericCharacterReferenceEnd
+                }
+            }
+        }
+
+        // 13.2.5.84 Numeric character reference end state
+        .NumericCharacterReferenceEnd => {
+            let code = t.char_ref_code
+            if t.char_ref_overflowed {
+                t.record_error_in_numeric_end(ParseErrorCode.CharacterReferenceOutsideUnicodeRange)
+                code = 0xFFFD
+            } else if code == 0x00 {
+                t.record_error_in_numeric_end(ParseErrorCode.NullCharacterReference)
+                code = 0xFFFD
+            } else if code > 0x10FFFF {
+                t.record_error_in_numeric_end(ParseErrorCode.CharacterReferenceOutsideUnicodeRange)
+                code = 0xFFFD
+            } else if is_surrogate(code) {
+                t.record_error_in_numeric_end(ParseErrorCode.SurrogateCharacterReference)
+                code = 0xFFFD
+            } else if is_noncharacter(code) {
+                t.record_error_in_numeric_end(ParseErrorCode.NoncharacterCharacterReference)
+            } else if code == 0x0D || is_control_character_in_stream(code) {
+                t.record_error_in_numeric_end(ParseErrorCode.ControlCharacterReference)
+                match numeric_replacement(code) {
+                    .Some(mapped) => code = mapped,
+                    .None => {}
+                }
+            }
+            t.temp_buffer.clear()
+            t.temp_buffer.push(code)
+            t.flush_code_points_consumed_as_char_ref()
+            t.state = t.return_state
+        }
+        _ => return false,
+    }
+    true
+}

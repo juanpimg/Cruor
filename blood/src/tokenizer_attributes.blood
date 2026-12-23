@@ -1,0 +1,202 @@
+namespace megi_html
+
+// Attribute name/value states (§13.2.5.32–§13.2.5.40).
+// Ported from crates/html/src/tokenizer/attributes.rs.
+
+pub fn Tokenizer.step_attribute_states(mut t: Tokenizer) -> bool {
+    match t.state {
+        // 13.2.5.32 Before attribute name state
+        .BeforeAttributeName => match t.consume_next() {
+            .Some(cp) if is_ascii_whitespace(cp) => {}
+            .Some(cp) if cp == 0x2F || cp == 0x3E => {
+                t.reconsume = true
+                t.state = .AfterAttributeName
+            }
+            .None => {
+                t.reconsume = true
+                t.state = .AfterAttributeName
+            }
+            .Some(cp) if cp == 0x3D => {
+                t.record_error(ParseErrorCode.UnexpectedEqualsSignBeforeAttributeName)
+                t.pending_tag.start_new_attribute(mut t.errors)
+                t.pending_tag.current_attr_name.push("=")
+                t.state = .AttributeName
+            }
+            .Some(_) => {
+                t.pending_tag.start_new_attribute(mut t.errors)
+                t.reconsume = true
+                t.state = .AttributeName
+            }
+        },
+
+        // 13.2.5.33 Attribute name state
+        .AttributeName => match t.consume_next() {
+            .Some(cp) if is_ascii_whitespace(cp) || cp == 0x2F || cp == 0x3E => {
+                let (line, col) = t.current_position()
+                t.pending_tag.name_end_line = line
+                t.pending_tag.name_end_col = col
+                t.reconsume = true
+                t.state = .AfterAttributeName
+            }
+            .None => {
+                t.reconsume = true
+                t.state = .AfterAttributeName
+            }
+            .Some(cp) if cp == 0x3D => {
+                let (line, col) = t.current_position()
+                t.pending_tag.name_end_line = line
+                t.pending_tag.name_end_col = col
+                t.state = .BeforeAttributeValue
+            }
+            .Some(cp) if cp >= 0x41 && cp <= 0x5A => {
+                t.pending_tag.current_attr_name.push(cp_to_str(cp + 0x20))
+            }
+            .Some(cp) if cp == 0x00 => {
+                t.record_error(ParseErrorCode.UnexpectedNullCharacter)
+                t.pending_tag.current_attr_name.push(cp_to_str(0xFFFD))
+            }
+            .Some(cp) if cp == 0x22 || cp == 0x27 || cp == 0x3C => {
+                t.record_error(ParseErrorCode.UnexpectedCharacterInAttributeName)
+                t.pending_tag.current_attr_name.push(cp_to_str(cp))
+            }
+            .Some(cp) => t.pending_tag.current_attr_name.push(cp_to_str(cp)),
+        },
+
+        // 13.2.5.34 After attribute name state
+        .AfterAttributeName => match t.consume_next() {
+            .Some(cp) if is_ascii_whitespace(cp) => {}
+            .Some(cp) if cp == 0x2F => t.state = .SelfClosingStartTag,
+            .Some(cp) if cp == 0x3D => t.state = .BeforeAttributeValue,
+            .Some(cp) if cp == 0x3E => {
+                t.state = .Data
+                t.emit_current_tag()
+            }
+            .None => {
+                t.record_error(ParseErrorCode.EofInTag)
+                t.tokens.push(Token.Eof)
+            }
+            .Some(_) => {
+                t.pending_tag.start_new_attribute(mut t.errors)
+                t.reconsume = true
+                t.state = .AttributeName
+            }
+        },
+
+        // 13.2.5.35 Before attribute value state
+        .BeforeAttributeValue => match t.consume_next() {
+            .Some(cp) if is_ascii_whitespace(cp) => {}
+            .Some(cp) if cp == 0x22 => t.state = .AttributeValueDoubleQuoted,
+            .Some(cp) if cp == 0x27 => t.state = .AttributeValueSingleQuoted,
+            .Some(cp) if cp == 0x3E => {
+                t.record_error(ParseErrorCode.MissingAttributeValue)
+                t.state = .Data
+                t.emit_current_tag()
+            }
+            _ => {
+                t.reconsume = true
+                t.state = .AttributeValueUnquoted
+            }
+        },
+
+        // 13.2.5.36 Attribute value (double-quoted) state
+        .AttributeValueDoubleQuoted => match t.consume_next() {
+            .Some(cp) if cp == 0x22 => t.state = .AfterAttributeValueQuoted,
+            .Some(cp) if cp == 0x26 => {
+                t.return_state = .AttributeValueDoubleQuoted
+                t.state = .CharacterReference
+            }
+            .Some(cp) if cp == 0x00 => {
+                t.record_error(ParseErrorCode.UnexpectedNullCharacter)
+                t.pending_tag.current_attr_value.push(cp_to_str(0xFFFD))
+            }
+            .None => {
+                t.record_error(ParseErrorCode.EofInTag)
+                t.tokens.push(Token.Eof)
+            }
+            .Some(cp) => t.pending_tag.current_attr_value.push(cp_to_str(cp)),
+        },
+
+        // 13.2.5.37 Attribute value (single-quoted) state
+        .AttributeValueSingleQuoted => match t.consume_next() {
+            .Some(cp) if cp == 0x27 => t.state = .AfterAttributeValueQuoted,
+            .Some(cp) if cp == 0x26 => {
+                t.return_state = .AttributeValueSingleQuoted
+                t.state = .CharacterReference
+            }
+            .Some(cp) if cp == 0x00 => {
+                t.record_error(ParseErrorCode.UnexpectedNullCharacter)
+                t.pending_tag.current_attr_value.push(cp_to_str(0xFFFD))
+            }
+            .None => {
+                t.record_error(ParseErrorCode.EofInTag)
+                t.tokens.push(Token.Eof)
+            }
+            .Some(cp) => t.pending_tag.current_attr_value.push(cp_to_str(cp)),
+        },
+
+        // 13.2.5.38 Attribute value (unquoted) state
+        .AttributeValueUnquoted => match t.consume_next() {
+            .Some(cp) if is_ascii_whitespace(cp) => t.state = .BeforeAttributeName,
+            .Some(cp) if cp == 0x26 => {
+                t.return_state = .AttributeValueUnquoted
+                t.state = .CharacterReference
+            }
+            .Some(cp) if cp == 0x3E => {
+                t.state = .Data
+                t.emit_current_tag()
+            }
+            .Some(cp) if cp == 0x00 => {
+                t.record_error(ParseErrorCode.UnexpectedNullCharacter)
+                t.pending_tag.current_attr_value.push(cp_to_str(0xFFFD))
+            }
+            .Some(cp) if cp == 0x22 || cp == 0x27 || cp == 0x3C || cp == 0x3D || cp == 0x60 => {
+                t.record_error(ParseErrorCode.UnexpectedCharacterInUnquotedAttributeValue)
+                t.pending_tag.current_attr_value.push(cp_to_str(cp))
+            }
+            .None => {
+                t.record_error(ParseErrorCode.EofInTag)
+                t.tokens.push(Token.Eof)
+            }
+            .Some(cp) => t.pending_tag.current_attr_value.push(cp_to_str(cp)),
+        },
+
+        // 13.2.5.39 After attribute value (quoted) state
+        .AfterAttributeValueQuoted => match t.consume_next() {
+            .Some(cp) if is_ascii_whitespace(cp) => t.state = .BeforeAttributeName,
+            .Some(cp) if cp == 0x2F => t.state = .SelfClosingStartTag,
+            .Some(cp) if cp == 0x3E => {
+                t.state = .Data
+                t.emit_current_tag()
+            }
+            .None => {
+                t.record_error(ParseErrorCode.EofInTag)
+                t.tokens.push(Token.Eof)
+            }
+            .Some(_) => {
+                t.record_error(ParseErrorCode.MissingWhitespaceBetweenAttributes)
+                t.reconsume = true
+                t.state = .BeforeAttributeName
+            }
+        },
+
+        // 13.2.5.40 Self-closing start tag state
+        .SelfClosingStartTag => match t.consume_next() {
+            .Some(cp) if cp == 0x3E => {
+                t.pending_tag.self_closing = true
+                t.state = .Data
+                t.emit_current_tag()
+            }
+            .None => {
+                t.record_error(ParseErrorCode.EofInTag)
+                t.tokens.push(Token.Eof)
+            }
+            .Some(_) => {
+                t.record_error(ParseErrorCode.UnexpectedSolidusInTag)
+                t.reconsume = true
+                t.state = .BeforeAttributeName
+            }
+        },
+        _ => return false,
+    }
+    true
+}

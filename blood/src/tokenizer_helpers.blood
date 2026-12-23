@@ -1,0 +1,425 @@
+namespace megi_html
+
+// Low-level tokenizer helpers: input consumption, positions, errors, emission
+// and buffer maintenance. Ported from crates/html/src/tokenizer/helpers.rs.
+
+pub fn Tokenizer.consume_next(mut t: Tokenizer) -> Option<u32> {
+    if t.reconsume {
+        t.reconsume = false
+        return t.current_cp
+    }
+    if t.pos < t.input.len() {
+        let cp = t.input[t.pos]
+        t.pos += 1
+        t.current_cp = .Some(cp)
+        .Some(cp)
+    } else {
+        t.current_cp = .None
+        .None
+    }
+}
+
+pub fn Tokenizer.peek_slice_ascii_eq(t: Tokenizer, target: str, ignore_case: bool) -> bool {
+    if t.pos + target.len() > t.input.len() {
+        return false
+    }
+    let i = 0
+    while i < target.len() {
+        let cp = t.input[t.pos + i]
+        if cp > 0x7F {
+            return false
+        }
+        let b = target.byte(i)
+        if ignore_case {
+            if !byte_eq_ignore_ascii_case(cp.to_u8(), b) {
+                return false
+            }
+        } else if cp.to_u8() != b {
+            return false
+        }
+        i += 1
+    }
+    true
+}
+
+fn byte_eq_ignore_ascii_case(a: u8, b: u8) -> bool {
+    lower_byte(a) == lower_byte(b)
+}
+
+fn lower_byte(b: u8) -> u8 {
+    if b >= 65 && b <= 90 { b + 32 } else { b }
+}
+
+// Number of entries in `starts` that are <= `index` (Rust `partition_point`).
+fn partition_point_le(starts: [u32], index: u64) -> u64 {
+    let low = 0
+    let high = starts.len()
+    let at = index
+    while low < high {
+        let mid = low + (high - low) / 2
+        if starts[mid].to_u64() <= at {
+            low = mid + 1
+        } else {
+            high = mid
+        }
+    }
+    low
+}
+
+// 1-based (line, col) of the code point at 0-based `index`; `input.len()` maps
+// to the EOF position. Columns count UTF-16 code units like html5lib-tests.
+pub fn Tokenizer.line_col_at(t: Tokenizer, index: u64) -> (u64, u64) {
+    if t.input.is_empty() {
+        return (1, 1)
+    }
+    if index < t.input.len() {
+        let line = partition_point_le(t.line_starts.view_of(), index)
+        let line_start = t.line_starts[line - 1].to_u64()
+        let wide_units = if t.wide_prefix.is_empty() {
+            0
+        } else {
+            t.wide_prefix[index].to_u64() - t.wide_prefix[line_start].to_u64()
+        }
+        (line, index - line_start + 1 + wide_units)
+    } else if t.input[t.input.len() - 1] == 0x0A {
+        (t.line_starts.len(), 1)
+    } else {
+        let last = t.input[t.input.len() - 1]
+        let (line, col) = t.line_col_at(t.input.len() - 1)
+        (line, col + if last > 0xFFFF { 2 } else { 1 })
+    }
+}
+
+// Position of the most recently consumed code point (1-based).
+pub fn Tokenizer.current_position(t: Tokenizer) -> (u64, u64) {
+    if t.pos == 0 { (1, 1) } else { t.line_col_at(t.pos - 1) }
+}
+
+// Position of the next code point to consume (1-based).
+pub fn Tokenizer.next_position(t: Tokenizer) -> (u64, u64) {
+    t.line_col_at(t.pos)
+}
+
+pub fn Tokenizer.record_error_at_current(mut t: Tokenizer, code: ParseErrorCode) {
+    if t.errors.len() >= MAX_PARSE_ERRORS {
+        return
+    }
+    let (line, col) = t.current_position()
+    t.errors.push(ParseError { code: code, line: line, col: col })
+}
+
+pub fn Tokenizer.record_error_at_next(mut t: Tokenizer, code: ParseErrorCode) {
+    if t.errors.len() >= MAX_PARSE_ERRORS {
+        return
+    }
+    let (line, col) = t.next_position()
+    t.errors.push(ParseError { code: code, line: line, col: col })
+}
+
+// Error raised in the numeric-character-reference end state.
+pub fn Tokenizer.record_error_in_numeric_end(mut t: Tokenizer, code: ParseErrorCode) {
+    if t.errors.len() >= MAX_PARSE_ERRORS {
+        return
+    }
+    let (line, col) = match t.numeric_end_mode {
+        .Current => t.current_position(),
+        .Next => t.next_position(),
+    }
+    t.errors.push(ParseError { code: code, line: line, col: col })
+}
+
+pub fn Tokenizer.record_error(mut t: Tokenizer, code: ParseErrorCode) {
+    let (line, col) = if code == ParseErrorCode.EofInProcessingInstruction {
+        match t.pi_data_start {
+            .Some(pos) => pos,
+            .None => t.next_position(),
+        }
+    } else {
+        match error_position_mode(code) {
+            .Current => t.current_position(),
+            .Next => t.next_position(),
+        }
+    }
+    if t.errors.len() < MAX_PARSE_ERRORS {
+        t.errors.push(ParseError { code: code, line: line, col: col })
+    }
+}
+
+pub fn Tokenizer.emit_char(mut t: Tokenizer, cp: u32) {
+    let cp = if t.xml_coercion { xml_coerce_codepoint(cp) } else { cp }
+    t.tokens.push(Token.Character(cp))
+}
+
+// Appends to temp_buffer while enforcing max_token_bytes (#636, #1736):
+// temp_buffer holds u32 code points (4 bytes each).
+pub fn Tokenizer.push_temp(mut t: Tokenizer, cp: u32) {
+    let bytes = megi_core.sat_mul(t.temp_buffer.len(), 4)
+    if bytes < t.max_token_bytes {
+        t.temp_buffer.push(cp)
+    } else {
+        t.token_bytes_dropped = megi_core.sat_add(t.token_bytes_dropped, 1)
+    }
+}
+
+// Truncates a finished token value to max_token_bytes on a char boundary.
+pub fn Tokenizer.truncate_token_value(mut t: Tokenizer, mut value: str) {
+    let limit = t.max_token_bytes
+    if value.len() <= limit {
+        return
+    }
+    let end = limit
+    while end > 0 && !value.is_char_boundary(end) {
+        end -= 1
+    }
+    t.token_bytes_dropped = megi_core.sat_add(t.token_bytes_dropped, value.len() - end)
+    value = value[0..end].clone()
+}
+
+fn is_tokenizer_void_element(name: str) -> bool {
+    name == "area"
+        || name == "base"
+        || name == "basefont"
+        || name == "bgsound"
+        || name == "br"
+        || name == "col"
+        || name == "embed"
+        || name == "frame"
+        || name == "hr"
+        || name == "img"
+        || name == "input"
+        || name == "keygen"
+        || name == "link"
+        || name == "meta"
+        || name == "param"
+        || name == "source"
+        || name == "track"
+        || name == "wbr"
+}
+
+pub fn Tokenizer.emit_current_tag(mut t: Tokenizer) {
+    if !t.pending_tag.active {
+        return
+    }
+    // Take the pending tag out (Rust `Option::take`), then operate on a local.
+    let tag = t.pending_tag.clone()
+    t.pending_tag.active = false
+    tag.finish_attribute(mut t.errors)
+    let name = tag.name.clone()
+    t.truncate_token_value(mut name)
+    tag.name = name
+    for i in 0..tag.attributes.len() {
+        let attr_name = tag.attributes[i].0.clone()
+        let attr_value = tag.attributes[i].1.clone()
+        t.truncate_token_value(mut attr_name)
+        t.truncate_token_value(mut attr_value)
+        tag.attributes[i] = (attr_name, attr_value)
+    }
+    if tag.is_end_tag {
+        if !tag.attributes.is_empty() {
+            t.record_error(ParseErrorCode.EndTagWithAttributes)
+        }
+        if tag.self_closing {
+            t.record_error(ParseErrorCode.EndTagWithTrailingSolidus)
+        }
+        t.tokens.push(Token.EndTag {
+            name: tag.name,
+            self_closing: tag.self_closing,
+            attributes: [],
+        })
+    } else {
+        // #1735: trailing solidus on a non-void HTML element reports an error.
+        if tag.self_closing && !is_tokenizer_void_element(tag.name) {
+            t.record_error(ParseErrorCode.NonVoidHtmlElementStartTagWithTrailingSolidus)
+        }
+        let existing = t.last_start_tag.clone()
+        match existing {
+            .Some(last) => {
+                last.clear()
+                last.push(tag.name.clone())
+                t.last_start_tag = .Some(last)
+            }
+            .None => t.last_start_tag = .Some(tag.name.clone()),
+        }
+        let attributes = if t.xml_coercion {
+            let coerced: Vec<(str, str)> = []
+            for i in 0..tag.attributes.len() {
+                coerced.push((
+                    tag.attributes[i].0.clone(),
+                    xml_coerce_text(tag.attributes[i].1.clone()),
+                ))
+            }
+            coerced
+        } else {
+            tag.attributes.clone()
+        }
+        t.tokens.push(Token.StartTag {
+            name: tag.name,
+            self_closing: tag.self_closing,
+            attributes: attributes,
+        })
+    }
+}
+
+pub fn Tokenizer.emit_current_comment(mut t: Tokenizer) {
+    let data = t.pending_comment.clone()
+    t.pending_comment.clear()
+    t.truncate_token_value(mut data)
+    let data = if t.xml_coercion { xml_coerce_comment(data) } else { data }
+    t.tokens.push(Token.Comment(data))
+}
+
+pub fn Tokenizer.emit_current_doctype(mut t: Tokenizer) {
+    if !t.pending_doctype.active {
+        return
+    }
+    t.pending_doctype.active = false
+    match t.pending_doctype.name.clone() {
+        .Some(name) => {
+            t.truncate_token_value(mut name)
+            t.pending_doctype.name = .Some(name)
+        }
+        .None => {}
+    }
+    match t.pending_doctype.public_id.clone() {
+        .Some(public_id) => {
+            t.truncate_token_value(mut public_id)
+            t.pending_doctype.public_id = .Some(public_id)
+        }
+        .None => {}
+    }
+    match t.pending_doctype.system_id.clone() {
+        .Some(system_id) => {
+            t.truncate_token_value(mut system_id)
+            t.pending_doctype.system_id = .Some(system_id)
+        }
+        .None => {}
+    }
+    let doctype = t.pending_doctype.clone()
+    t.tokens.push(Token.Doctype {
+        name: doctype.name,
+        public_id: doctype.public_id,
+        system_id: doctype.system_id,
+        force_quirks: doctype.force_quirks,
+    })
+}
+
+pub fn Tokenizer.emit_current_pi(mut t: Tokenizer) {
+    let target = t.pending_pi_target.clone()
+    let data = t.pending_pi_data.clone()
+    t.pending_pi_target.clear()
+    t.pending_pi_data.clear()
+    t.truncate_token_value(mut target)
+    t.truncate_token_value(mut data)
+    t.tokens.push(Token.ProcessingInstruction { target: target, data: data })
+}
+
+pub fn Tokenizer.convert_temp_buffer_to_comment(mut t: Tokenizer) {
+    let s = "?"
+    for i in 0..t.temp_buffer.len() {
+        s.push(cp_to_str(t.temp_buffer[i]))
+    }
+    t.pending_comment = s
+}
+
+pub fn Tokenizer.is_appropriate_end_tag(t: Tokenizer) -> bool {
+    match t.last_start_tag.clone() {
+        .Some(last) => t.pending_tag.name == last,
+        .None => false,
+    }
+}
+
+pub fn Tokenizer.flush_temp_buffer_as_end_tag_fallback(
+    mut t: Tokenizer,
+    return_to: TokenizerState,
+) {
+    t.emit_char(0x3C)
+    t.emit_char(0x2F)
+    let buf = t.temp_buffer.clone()
+    for i in 0..buf.len() {
+        t.emit_char(buf[i])
+    }
+    t.pending_tag.active = false
+    t.reconsume = true
+    t.state = return_to
+}
+
+pub fn Tokenizer.flush_code_points_consumed_as_char_ref(mut t: Tokenizer) {
+    let buf = t.temp_buffer.clone()
+    if t.return_state.is_attribute_value_state() {
+        for i in 0..buf.len() {
+            push_cp(mut t.pending_tag.current_attr_value, buf[i])
+        }
+    } else {
+        for i in 0..buf.len() {
+            t.emit_char(buf[i])
+        }
+    }
+}
+
+// Fast path for the "data" state: consumes ordinary characters into UTF-8
+// bytes, stopping at `&`, `<` and NUL. Returns how many were consumed.
+pub fn Tokenizer.consume_data_run(mut t: Tokenizer, mut out: Vec<u8>) -> u64 {
+    if t.state != TokenizerState.Data || t.reconsume {
+        return 0
+    }
+    let consumed = 0
+    while t.pos < t.input.len() {
+        let cp = t.input[t.pos]
+        if cp == 0x26 || cp == 0x3C || cp == 0x00 {
+            break
+        }
+        t.pos += 1
+        t.current_cp = .Some(cp)
+        if is_scalar(cp) {
+            out.push_str(cp_to_str(cp))
+        }
+        consumed += 1
+    }
+    consumed
+}
+
+// Fast path for text-element states (RCDATA, RAWTEXT, script data, PLAINTEXT).
+pub fn Tokenizer.consume_rawtext_run(mut t: Tokenizer, mut out: Vec<u8>) -> u64 {
+    if t.reconsume {
+        return 0
+    }
+    let flags = match t.state {
+        .Rcdata => (true, true),
+        .Rawtext | .ScriptData => (false, true),
+        .Plaintext => (false, false),
+        _ => return 0,
+    }
+    let stop_amp = flags.0
+    let stop_lt = flags.1
+    let consumed = 0
+    while t.pos < t.input.len() {
+        let cp = t.input[t.pos]
+        if cp == 0x00 || (stop_amp && cp == 0x26) || (stop_lt && cp == 0x3C) {
+            break
+        }
+        t.pos += 1
+        t.current_cp = .Some(cp)
+        if is_scalar(cp) {
+            out.push_str(cp_to_str(cp))
+        }
+        consumed += 1
+    }
+    consumed
+}
+
+// Synchronizes the CDATA allowance with the tree builder's adjusted current
+// node (§13.2.6.4.7, #2301).
+pub fn Tokenizer.sync_cdata_context(
+    mut t: Tokenizer,
+    key: (u64, Option<megi_core.NodeId>),
+    is_foreign: bool,
+) {
+    let differs = match t.cdata_key {
+        .Some(cached) => cached != key,
+        .None => true,
+    }
+    if differs {
+        t.allow_cdata = is_foreign
+        t.cdata_key = .Some(key)
+    }
+}
