@@ -1,0 +1,188 @@
+namespace cruor
+
+// Tests for H6: HTTP cache policy, cookie jar and frame budget.
+
+fn test_entry(url: str, etag: str, max_age: u64, stored_at: u64) -> CacheEntry {
+    CacheEntry {
+        url: url.clone(),
+        etag: etag.clone(),
+        last_modified: "".clone(),
+        body: b"body",
+        stored_at,
+        max_age,
+        no_store: false,
+        no_cache: false,
+    }
+}
+
+test "cache: a fresh entry is reusable" {
+    let e = test_entry("https://a.test/x", "\"v1\"", 60, 1000)
+    assert entry_fresh(e.clone(), 1030)
+}
+
+test "cache: an entry goes stale after max-age" {
+    let e = test_entry("https://a.test/x", "\"v1\"", 60, 1000)
+    assert !entry_fresh(e.clone(), 1060)
+    assert !entry_fresh(e.clone(), 2000)
+}
+
+test "cache: unknown clock never serves a body" {
+    let e = test_entry("https://a.test/x", "\"v1\"", 600, 0)
+    assert !entry_fresh(e.clone(), 1000)
+    let e2 = test_entry("https://a.test/x", "\"v1\"", 600, 1000)
+    assert !entry_fresh(e2.clone(), 0)
+}
+
+test "cache: no-store and no-cache force revalidation" {
+    let e = test_entry("https://a.test/x", "\"v1\"", 600, 1000)
+    let stored = CacheEntry { url: e.url.clone(), etag: e.etag.clone(),
+        last_modified: "".clone(), body: b"b", stored_at: 1000, max_age: 600,
+        no_store: true, no_cache: false }
+    assert !entry_fresh(stored.clone(), 1010)
+    let nocache = CacheEntry { url: e.url.clone(), etag: e.etag.clone(),
+        last_modified: "".clone(), body: b"b", stored_at: 1000, max_age: 600,
+        no_store: false, no_cache: true }
+    assert !entry_fresh(nocache.clone(), 1010)
+}
+
+test "cache: max-age directive wins over Expires" {
+    let (age, ns, nc) = freshness_from_headers("public, max-age=120", "", 1000)
+    assert age == 120
+    assert !ns && !nc
+    let (age2, _, _) = freshness_from_headers("max-age=30, must-revalidate", "", 1000)
+    assert age2 == 30
+}
+
+test "cache: no-store and no-cache are reported" {
+    let (_, ns, nc) = freshness_from_headers("no-store", "", 1000)
+    assert ns && !nc
+    let (_, ns2, nc2) = freshness_from_headers("no-cache, max-age=0", "", 1000)
+    assert !ns2 && nc2
+}
+
+test "cache: Expires gives a lifetime when max-age is absent" {
+    // Sun, 06 Nov 1994 08:49:37 GMT == 784111777
+    let (age, _, _) = freshness_from_headers("", "Sun, 06 Nov 1994 08:49:37 GMT", 784111000)
+    assert age > 0
+}
+
+test "cache: validators build conditional request values" {
+    let e = test_entry("https://a.test/x", "\"abc\"", 60, 1000)
+    assert conditional_etag(e.clone()) == "\"abc\""
+    assert conditional_last_modified(e.clone()) == ""
+    assert revalidated(304)
+    assert !revalidated(200)
+}
+
+test "cache: eviction respects the byte budget" {
+    let a = test_entry("a", "", 0, 0)
+    let b = test_entry("b", "", 0, 0)
+    let c = test_entry("c", "", 0, 0)
+    let all: Vec<CacheEntry> = [a.clone(), b.clone(), c.clone()]
+    // Each body is 4 bytes; a 9-byte budget keeps at most two (oldest dropped).
+    let kept = evict_to_fit(all.clone(), 9, 10)
+    assert kept.len() == 2
+    assert kept[1].url == "c"
+    let bycount = evict_to_fit(all.clone(), 1000, 1)
+    assert bycount.len() == 1
+    assert bycount[0].url == "c"
+}
+
+// --- cookie jar ---
+
+fn test_cookie(name: str, value: str, domain: str) -> JarCookie {
+    JarCookie { name: name.clone(), value: value.clone(), domain: domain.clone(), path: "/".clone(), secure: false, http_only: false, expires_at: 0 }
+}
+
+test "cookies: header only carries matching domains" {
+    let j = CookieJar.new()
+    let j = CookieJar.store(j, test_cookie("a", "1", "example.com"))
+    let j = CookieJar.store(j, test_cookie("b", "2", "other.test"))
+    let h = CookieJar.header_for(j.clone(), "www.example.com", "/", false, 0)
+    assert h == "a=1"
+}
+
+test "cookies: lookalike domains do not match" {
+    let j = CookieJar.new()
+    let j = CookieJar.store(j, test_cookie("a", "1", "example.com"))
+    let h = CookieJar.header_for(j.clone(), "notexample.com", "/", false, 0)
+    assert h == ""
+    let h2 = CookieJar.header_for(j.clone(), "evil-example.com", "/", false, 0)
+    assert h2 == ""
+}
+
+test "cookies: secure cookies stay off http" {
+    let j = CookieJar.new()
+    let plain = JarCookie { name: "s".clone(), value: "1".clone(), domain: "example.com".clone(),
+        path: "/".clone(), secure: true, http_only: false, expires_at: 0 }
+    let j = CookieJar.store(j, plain)
+    assert CookieJar.header_for(j.clone(), "example.com", "/", false, 0) == ""
+    assert CookieJar.header_for(j.clone(), "example.com", "/", true, 0) == "s=1"
+}
+
+test "cookies: storing the same name replaces it" {
+    let j = CookieJar.new()
+    let j = CookieJar.store(j, test_cookie("k", "1", "example.com"))
+    let j = CookieJar.store(j, test_cookie("k", "2", "example.com"))
+    assert CookieJar.count_for(j.clone(), "example.com") == 1
+    assert CookieJar.header_for(j.clone(), "example.com", "/", false, 0) == "k=2"
+}
+
+test "cookies: path scoping" {
+    let j = CookieJar.new()
+    let scoped = JarCookie { name: "p".clone(), value: "1".clone(), domain: "example.com".clone(),
+        path: "/admin".clone(), secure: false, http_only: false, expires_at: 0 }
+    let j = CookieJar.store(j, scoped)
+    assert CookieJar.header_for(j.clone(), "example.com", "/admin/x", false, 0) == "p=1"
+    assert CookieJar.header_for(j.clone(), "example.com", "/public", false, 0) == ""
+}
+
+test "cookies: expired cookies are skipped" {
+    let j = CookieJar.new()
+    let old = JarCookie { name: "o".clone(), value: "1".clone(), domain: "example.com".clone(),
+        path: "/".clone(), secure: false, http_only: false, expires_at: 100 }
+    let j = CookieJar.store(j, old)
+    assert CookieJar.header_for(j.clone(), "example.com", "/", false, 200) == ""
+    assert CookieJar.header_for(j.clone(), "example.com", "/", false, 50) == "o=1"
+}
+
+// --- frame budget ---
+
+test "frames: an unchanged frame is skipped" {
+    let b = FrameBudget.new()
+    let key = frame_key("https://a.test/", 800, 600, 0)
+    let (b, action, upload) = FrameBudget.begin(b, key.clone())
+    assert action is .Repaint
+    assert upload
+    let (b, action2, upload2) = FrameBudget.begin(b.clone(), key.clone())
+    assert action2 is .Skipped
+    assert !upload2
+    assert b.frames == 2
+    assert b.repaints == 1
+    assert b.skipped == 1
+}
+
+test "frames: scroll changes the key and repaints" {
+    let b = FrameBudget.new()
+    let k0 = frame_key("https://a.test/", 800, 900, 0)
+    let (b, a1, _) = FrameBudget.begin(b, k0)
+    assert a1 is .Repaint
+    let k1 = frame_key("https://a.test/", 800, 900, 120)
+    let (b, a2, up) = FrameBudget.begin(b.clone(), k1.clone())
+    assert a2 is .Repaint
+    assert up
+    let (b, a3, _) = FrameBudget.begin(b.clone(), k1)
+    assert a3 is .Skipped
+}
+
+test "frames: invalidate forces one repaint" {
+    let b = FrameBudget.new()
+    let key = frame_key("u", 10, 10, 0)
+    let (b, _, _) = FrameBudget.begin(b, key.clone())
+    let dirty = FrameBudget.invalidate(b.clone())
+    let (b2, action, _) = FrameBudget.begin(dirty.clone(), key.clone())
+    assert action is .Repaint
+    let (b3, action2, _) = FrameBudget.begin(b2.clone(), key)
+    assert action2 is .Skipped
+    assert b3.repaint_pct() < 100
+}

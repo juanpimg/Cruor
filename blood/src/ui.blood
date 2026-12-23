@@ -1,7 +1,7 @@
 namespace cruor
 
-// The Cruor browser window: address bar, navigation, and the page painted into
-// the window as a bitmap image.
+// The Cruor browser window: address bar, navigation, scrolling and the page
+// painted into the window.
 
 @derive(Eq)
 pub enum Msg {
@@ -11,12 +11,19 @@ pub enum Msg {
     Forward,
     Reload,
     Quit,
+    Click(f32, f32),
+    Wheel(f32),
+    ScrollTo(i64),
 }
+
+pub const VIEW_H: u64 = 560
 
 pub struct State {
     pub url: str,
     pub history: History,
     pub status: str,
+    pub title: str,
+    pub loading: bool,
     pub doc_url: str,
     pub width: u64,
     pub height: u64,
@@ -25,6 +32,8 @@ pub struct State {
     pub page_image: ui.ImageId,
     pub needs_upload: bool,
     pub pending: Option<str>,
+    pub scroll: u64,
+    pub budget: FrameBudget,
 }
 
 pub fn State.empty() -> State {
@@ -32,6 +41,8 @@ pub fn State.empty() -> State {
         url: "".clone(),
         history: History.new(),
         status: "ready".clone(),
+        title: "Cruor".clone(),
+        loading: false,
         doc_url: "".clone(),
         width: 0,
         height: 0,
@@ -40,6 +51,8 @@ pub fn State.empty() -> State {
         page_image: ui.ImageId.none(),
         needs_upload: false,
         pending: .None,
+        scroll: 0,
+        budget: FrameBudget.new(),
     }
 }
 
@@ -51,14 +64,13 @@ pub struct Rendered {
     pub pixels: Vec<u8>,
     pub links: Vec<PageLink>,
     pub base: str,
+    pub title: str,
+    pub has_scripts: bool,
 }
 
-/// Lays out and paints `html` at `width` CSS px with the document's own
-/// stylesheets (inline, linked and remote-cached) and images.
+/// Pure render: no filesystem, so inline styles and CSS from the document only.
 ///
-/// `base` resolves relative references; links are joined against it.
-/// Pure render: no filesystem, so inline styles and CSS from the document
-/// only (external images/stylesheets are skipped). Tests and headless use.
+/// Used by tests and by callers that already have the document bytes.
 pub fn render_document_pure(html: str, width: u64, base: str) -> Rendered {
     let d = parse(html)
     let rules = parse_stylesheet(collect_inline_styles(d))
@@ -76,9 +88,13 @@ pub fn render_document_pure(html: str, width: u64, base: str) -> Rendered {
         pixels: std.bytes.Bytes.into_vec(move buf),
         links: page_links(d, tree),
         base: base.clone(),
+        title: document_title(d),
+        has_scripts: document_has_scripts(d),
     }
 }
 
+/// Lays out and paints `html` at `width` CSS px with the document's own
+/// stylesheets (inline, linked and remote-cached) and images.
 pub fn render_document(html: str, width: u64, base: str) -> Rendered needs { std.sys.Fs } {
     let d = parse(html)
     let rules = parse_stylesheet(collect_stylesheets(d, base.clone()))
@@ -97,7 +113,33 @@ pub fn render_document(html: str, width: u64, base: str) -> Rendered needs { std
         pixels: std.bytes.Bytes.into_vec(move buf),
         links: page_links(d, tree),
         base: base.clone(),
+        title: document_title(d),
+        has_scripts: document_has_scripts(d),
     }
+}
+
+/// Text of the first `<title>` in document order, or "Cruor" when absent.
+pub fn document_title(d: Dom) -> str {
+    for i in 0..d.len() {
+        if d.kind(i) == .Element && d.tag(i) == "title" {
+            let text = ""
+            for c in 0..d.child_count(i) {
+                let ch = d.child(i, c)
+                if d.kind(ch) == .Text { text.push(d.text(ch)) }
+            }
+            let trimmed = text.trim().clone()
+            if trimmed.len() > 0 { return trimmed }
+        }
+    }
+    "Cruor".clone()
+}
+
+/// Whether the document carries at least one `<script>` element.
+pub fn document_has_scripts(d: Dom) -> bool {
+    for i in 0..d.len() {
+        if d.kind(i) == .Element && d.tag(i) == "script" { return true }
+    }
+    false
 }
 
 // --- view ---
@@ -112,29 +154,65 @@ pub fn ui_draw(s: State, mut v: ui.View<Msg>) {
             v.button("go", "Go", Msg.Go)
             v.button("quit", "Quit", Msg.Quit)
         }
-        v.label(s.status.clone())
-        v.scroll("page", ui.Box { h: ui.Sizing.Fill }) { mut v =>
+        v.label(s.status_line())
+        v.scroll("page", ui.Box { h: ui.Sizing.Fixed { pt: VIEW_H.to_f32() } }) { mut v =>
             if s.width > 0 && s.height > 0 && !s.page_image.is_none() {
-                v.image("page", ui.Size { w: s.width.to_f32(), h: s.height.to_f32() }, s.page_image)
+                let rows = visible_rows(s.height, VIEW_H, s.scroll)
+                v.image("page", ui.Size { w: s.width.to_f32(), h: rows.to_f32() }, s.page_image)
             } else {
                 v.label("Nothing loaded yet".clone())
             }
         }
+        // Window-level shortcuts and wheel/keyboard scrolling.
+        v.key(ui.KeyIn.Char { ch: 108u32 }, ui.Mods { ctrl: true }, Msg.Go)
+        v.key(ui.KeyIn.Enter, ui.Mods {}, Msg.Go)
+        v.key(ui.KeyIn.PageDown, ui.Mods {}, Msg.Wheel(VIEW_H.to_f32()))
+        v.key(ui.KeyIn.PageUp, ui.Mods {}, Msg.Wheel(0.0 - VIEW_H.to_f32()))
+        v.key(ui.KeyIn.Down, ui.Mods {}, Msg.Wheel(60.0))
+        v.key(ui.KeyIn.Up, ui.Mods {}, Msg.Wheel(0.0 - 60.0))
+        v.key(ui.KeyIn.Space, ui.Mods {}, Msg.Wheel(VIEW_H.to_f32()))
+        // Pointer events on the page area: clicks resolve links, wheel scrolls.
+        v.stack("page-input", ui.Box { h: ui.Sizing.Fixed { pt: VIEW_H.to_f32() } }, |mut v| {
+            v.rect("page-hit", ui.Box { w: ui.Sizing.Fill, h: ui.Sizing.Fixed { pt: VIEW_H.to_f32() } })
+            v.on_input(|move e| page_input(s, move e))
+        })
     }
 }
 
-/// Uploads the current page bitmap to the window when it changed.
-///
-/// Called from the draw closure's host step (see `main`), where `WindowHost`
-/// is available; the state carries `needs_upload` so the upload happens once
-/// per navigation instead of once per frame.
+/// Routes a raw input event on the page area to a message.
+fn page_input(s: State, move e: ui.InputEvent) -> ui.Reply<Msg> {
+    match e.kind {
+        .Down { button, .. } => {
+            if button is .Left { .Send(Msg.Click(e.x, e.y)) } else { .Pass }
+        }
+        .Wheel { dy, .. } => .Send(Msg.Wheel(dy)),
+        _ => .Pass,
+    }
+}
+
+pub fn State.status_line(s: State) -> str {
+    if s.loading { return "...".clone() }
+    if s.status.len() > 0 { return s.status.clone() }
+    "ready".clone()
+}
+
+/// Page coordinate of a viewport click and the link under it, if any.
+pub fn State.link_at_point(s: State, x: f32, y: f32) -> Option<str> {
+    let (px, py) = page_point(x, y, s.scroll)
+    link_at(s.links.clone(), px, py)
+}
+
+/// Uploads the visible band of the page bitmap to the window.
 pub fn sync_page_image(mut s: State, mut w: ui.Window) -> () needs { ui.WindowHost } {
     if !s.needs_upload { return }
     if s.width == 0 || s.height == 0 || s.pixels.len() == 0 {
         s.needs_upload = false
         return
     }
-    s.page_image = w.replace_image(s.page_image, s.pixels.view_of(), s.width, s.height)
+    let rows = visible_rows(s.height, VIEW_H, s.scroll)
+    let band = crop_rows(s.pixels.clone(), s.width, s.height, s.scroll, rows)
+    if band.len() == 0 { return }
+    s.page_image = w.replace_image(s.page_image, band.view_of(), s.width, rows)
     s.needs_upload = false
 }
 

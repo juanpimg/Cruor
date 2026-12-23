@@ -18,8 +18,19 @@ pub fn main() needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Net, std.s
         }
         return
     }
+    if args.len() > 0 && args[0] == "--frame-probe" {
+        frame_probe()?
+        return
+    }
+    if args.len() > 0 && args[0] == "--cache-probe" {
+        let target: str = if args.len() > 1 { args[1].clone() } else { "http://127.0.0.1:8765/".clone() }
+        provide { http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }), http.DnsLookup } {
+            cache_probe(target)?
+        }
+        return
+    }
     if args.len() < 1 {
-        std.sys.Stdio.eprintln("usage: cruor page.html [out.png] [width] | --dump page.html | --ui [url]")
+        std.sys.Stdio.eprintln("usage: cruor page.html [out.png] [width] | --dump page.html | --ui [url] | --frame-probe")
         return
     }
     if args[0] == "--dump" {
@@ -52,6 +63,8 @@ pub fn run_browser(start: str) needs { std.sys.Fs, std.sys.Stdio, std.sys.Net, s
         url: first.url.clone(),
         history: h,
         status: first.status,
+        title: first.title.clone(),
+        loading: false,
         doc_url: first.base.clone(),
         width: first.width,
         height: first.height,
@@ -60,11 +73,15 @@ pub fn run_browser(start: str) needs { std.sys.Fs, std.sys.Stdio, std.sys.Net, s
         page_image: ui.ImageId.none(),
         needs_upload: true,
         pending: .None,
+        scroll: 0,
+        budget: FrameBudget.new(),
     }
-    let code = provide { ui.WindowHost } {
+    let outcome = provide { ui.WindowHost } {
         browser_loop(move state)
     }
-    std.sys.Stdio.eprintln("ui exited with code ${code}")
+    let code = outcome.0
+    let budget = outcome.1
+    std.sys.Stdio.eprintln("ui exit ${code} · frames=${budget.frames} repaints=${budget.repaints} skipped=${budget.skipped} (${budget.repaint_pct()}%)")
 }
 
 // One loaded document, already laid out and painted.
@@ -72,6 +89,8 @@ struct Loaded {
     url: str,
     base: str,
     status: str,
+    title: str,
+    scripted: bool,
     width: u64,
     height: u64,
     pixels: Vec<u8>,
@@ -88,6 +107,8 @@ fn load_target(target: str) -> Loaded needs { std.sys.Fs, http.Client } {
                 url: target.clone(),
                 base: target.clone(),
                 status: page.error.clone(),
+                title: "Cruor".clone(),
+                scripted: false,
                 width: 0, height: 0, pixels: [], links: [],
             }
         }
@@ -96,7 +117,9 @@ fn load_target(target: str) -> Loaded needs { std.sys.Fs, http.Client } {
         return Loaded {
             url: target.clone(),
             base,
-            status: "loaded ${target} (${rendered.height}px)".clone(),
+            status: load_status(target.clone(), rendered, page.status),
+            title: rendered.title.clone(),
+            scripted: rendered.has_scripts,
             width: rendered.width,
             height: rendered.height,
             pixels: rendered.pixels,
@@ -109,6 +132,8 @@ fn load_target(target: str) -> Loaded needs { std.sys.Fs, http.Client } {
             url: target.clone(),
             base: target.clone(),
             status: "could not read ${target}".clone(),
+            title: "Cruor".clone(),
+            scripted: false,
             width: 0, height: 0, pixels: [], links: [],
         }
     }
@@ -116,12 +141,21 @@ fn load_target(target: str) -> Loaded needs { std.sys.Fs, http.Client } {
     Loaded {
         url: target.clone(),
         base: target.clone(),
-        status: "loaded ${target} (${rendered.height}px)".clone(),
+        status: load_status(target.clone(), rendered, 200),
+        title: rendered.title.clone(),
+        scripted: rendered.has_scripts,
         width: rendered.width,
         height: rendered.height,
         pixels: rendered.pixels,
         links: rendered.links,
     }
+}
+
+/// Human status for a finished load: size, link count and whether the page
+/// carries scripts (which the shell does not execute yet).
+fn load_status(target: str, r: Rendered, status: u64) -> str {
+    let note = if r.has_scripts { " · scripts not executed" } else { "" }
+    "loaded ${target} · ${status} · ${r.width}x${r.height} · ${r.links.len()} links${note}".clone()
 }
 
 /// Reads a document by path; "" when it cannot be read.
@@ -135,7 +169,10 @@ fn read_document(path: str) -> str needs { std.sys.Fs } {
 
 /// Navigates the window state to `target`, recording it in history.
 fn navigate(mut s: State, target: str) needs { std.sys.Fs, http.Client } {
+    s.loading = true
+    s.status = "loading ${target}...".clone()
     let loaded = load_target(target)
+    s.loading = false
     if loaded.width == 0 && loaded.height == 0 {
         s.status = loaded.status
         return
@@ -143,6 +180,8 @@ fn navigate(mut s: State, target: str) needs { std.sys.Fs, http.Client } {
     s.url = loaded.url.clone()
     s.doc_url = loaded.base.clone()
     s.status = loaded.status
+    s.title = loaded.title
+    s.scroll = 0
     s.width = loaded.width
     s.height = loaded.height
     s.pixels = loaded.pixels
@@ -240,7 +279,7 @@ pub fn render_page_online(in_path: str, width: u64) -> Canvas needs { std.sys.Fs
 
 /// Drives the window: draws the page, uploads the bitmap once per navigation
 /// and routes messages. Mirrors `ui.app.run`, adding the image upload step.
-fn browser_loop(move state: State) -> u8 needs { ui.WindowHost, std.sys.Fs, http.Client } {
+fn browser_loop(move state: State) -> (u8, FrameBudget) needs { ui.WindowHost, std.sys.Fs, http.Client } {
     let r = ui.app.Runner.open<ui.app.Main, Msg>()
     defer r.close()
     let s = move state
@@ -250,11 +289,11 @@ fn browser_loop(move state: State) -> u8 needs { ui.WindowHost, std.sys.Fs, http
     while !r.should_exit() {
         clean = false
         r.sh.clear()
-        r.sh.window(ui.app.MAIN, "Cruor", 1000.0, 760.0)
+        r.sh.window(ui.app.MAIN, s.title.clone(), 1000.0, 760.0)
         r.reconcile_windows()
         flush_pending(mut s)
         if !opened {
-            if !r.is_open(ui.app.MAIN) { clean = true; return 2u8 }
+            if !r.is_open(ui.app.MAIN) { clean = true; return (2u8, s.budget.clone()) }
             opened = true
         }
         let pump = r.begin_pre_shell()
@@ -262,7 +301,7 @@ fn browser_loop(move state: State) -> u8 needs { ui.WindowHost, std.sys.Fs, http
             match move pump {
                 .Done => {
                     if r.is_post_route() { break }
-                    if r.check_quit_after_step() { clean = true; return 0u8 }
+                    if r.check_quit_after_step() { clean = true; return (0u8, s.budget.clone()) }
                     let qp = r.maybe_queue_quit()
                     if !(qp is .Done) {
                         pump = move qp
@@ -276,7 +315,14 @@ fn browser_loop(move state: State) -> u8 needs { ui.WindowHost, std.sys.Fs, http
                     let leased = r.take_slot(slot)
                     if move leased is .Some(lw) {
                         defer r.restore_slot(slot, move lw)
-                        sync_page_image(mut s, mut lw.sh)
+                        // Frame budget: only upload and repaint when the visible
+                        // content actually changed (H6 no-redundant-repaint proof).
+                        let key = frame_key(s.doc_url.clone(), s.width, s.height, s.scroll)
+                        let stepped = FrameBudget.begin(s.budget.clone(), key)
+                        s.budget = stepped.0
+                        if stepped.2 {
+                            sync_page_image(mut s, mut lw.sh)
+                        }
                         ui_draw(s, mut lw.session.scene.draft)
                     }
                     pump = r.after_draw()
@@ -293,7 +339,7 @@ fn browser_loop(move state: State) -> u8 needs { ui.WindowHost, std.sys.Fs, http
         }
         clean = true
     }
-    0u8
+    (0u8, s.budget.clone())
 }
 
 /// Applies one message to the browser state.
@@ -316,6 +362,20 @@ fn browser_update(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
             }
         }
         Msg.Reload => { s.pending = .Some(s.url.clone()) }
+        Msg.Click(x, y) => {
+            match s.link_at_point(x, y) {
+                .Some(href) => { s.pending = .Some(resolve_nav_url(s.doc_url.clone(), href)) }
+                .None => { s.status = "no link here".clone() }
+            }
+        }
+        Msg.Wheel(dy) => {
+            s.scroll = scroll_by(s.height, VIEW_H, s.scroll, dy)
+            s.needs_upload = true
+        }
+        Msg.ScrollTo(top) => {
+            s.scroll = clamp_scroll(s.height, VIEW_H, top)
+            s.needs_upload = true
+        }
         Msg.Quit => { cmds.quit() }
     }
 }
@@ -329,4 +389,71 @@ fn flush_pending(mut s: State) needs { std.sys.Fs, http.Client } {
     }
     s.pending = .None
     navigate(mut s, target)
+}
+
+// Prints the frame-budget decisions for a representative shell session: load,
+/// two idle frames, a scroll, an idle frame, a reload and an idle frame.
+fn frame_probe() needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let url = "https://example.test/page".clone()
+    let budget = FrameBudget.new()
+    // 1. First load: dirty, so it repaints.
+    let k0 = frame_key(url.clone(), 1000, 2000, 0)
+    let (budget, a0, u0) = FrameBudget.begin(budget, k0.clone())
+    // 2. Two idle frames at the same content: skipped.
+    let (budget, a1, u1) = FrameBudget.begin(budget, k0.clone())
+    let (budget, a2, u2) = FrameBudget.begin(budget, k0.clone())
+    // 3. Scroll by 400 points: the key changes, so it repaints.
+    let k1 = frame_key(url.clone(), 1000, 2000, 400)
+    let (budget, a3, u3) = FrameBudget.begin(budget, k1.clone())
+    // 4. Idle again: skipped.
+    let (budget, a4, u4) = FrameBudget.begin(budget, k1.clone())
+    // 5. Reload: invalidate forces exactly one repaint.
+    let dirty = FrameBudget.invalidate(budget.clone())
+    let (budget, a5, u5) = FrameBudget.begin(dirty, k1.clone())
+    let (budget, a6, u6) = FrameBudget.begin(budget, k1)
+    std.sys.Stdio.write_out("frame-probe: frames=${budget.frames} repaints=${budget.repaints} skipped=${budget.skipped} ratio=${budget.repaint_pct()}%\n")?
+    std.sys.Stdio.write_out("  load=${show_action(a0)} upload=${u0}\n")?
+    std.sys.Stdio.write_out("  idle1=${show_action(a1)} upload=${u1}\n")?
+    std.sys.Stdio.write_out("  idle2=${show_action(a2)} upload=${u2}\n")?
+    std.sys.Stdio.write_out("  scroll=${show_action(a3)} upload=${u3}\n")?
+    std.sys.Stdio.write_out("  idle3=${show_action(a4)} upload=${u4}\n")?
+    std.sys.Stdio.write_out("  reload=${show_action(a5)} upload=${u5}\n")?
+    std.sys.Stdio.write_out("  idle4=${show_action(a6)} upload=${u6}\n")?
+}
+
+fn show_action(a: FrameAction) -> str {
+    match a {
+        .Repaint => "repaint".clone(),
+        .Skipped => "skipped".clone(),
+    }
+}
+
+/// Exercises the real fetch path twice against `target`, printing what the
+// server answered and whether the second request revalidated the cache.
+fn cache_probe(target: str) -> () needs { http.Client, std.sys.Stdio, std.sys.Clock } fails { std.sys.IoError } {
+    let now: u64 = 0
+    let first = fetch_page_cached(target.clone(), .None, now)
+    std.sys.Stdio.write_out("first:  status=${first.status} from_cache=${first.from_cache} bytes=${first.html.len()} etag=${first.etag} cc=${first.cache_control}\n")?
+    if first.status != 200 { return }
+    let (max_age, _, _) = freshness_from_headers(first.cache_control.clone(), "".clone(), now)
+    let entry = CacheEntry {
+        url: target.clone(),
+        etag: first.etag.clone(),
+        last_modified: "".clone(),
+        body: std.bytes.of_str(first.html.clone()),
+        stored_at: 1,
+        max_age,
+        no_store: false,
+        no_cache: false,
+    }
+    // A fresh entry must not hit the network at all.
+    let second = fetch_page_cached(target.clone(), .Some(entry.clone()), 2)
+    std.sys.Stdio.write_out("fresh:  status=${second.status} from_cache=${second.from_cache} bytes=${second.html.len()}\n")?
+    // A stale entry must revalidate; a 304 keeps the cached body.
+    let stale = CacheEntry { url: entry.url.clone(), etag: entry.etag.clone(),
+        last_modified: "".clone(), body: entry.body.clone(), stored_at: 1,
+        max_age: 0, no_store: false, no_cache: false }
+    let third = fetch_page_cached(target.clone(), .Some(stale), now)
+    let verdict = if third.from_cache { "cache hit (304)" } else { "fresh body (200)" }
+    std.sys.Stdio.write_out("stale:  status=${third.status} ${verdict} bytes=${third.html.len()}\n")?
 }

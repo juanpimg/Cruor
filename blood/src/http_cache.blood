@@ -1,0 +1,136 @@
+namespace cruor
+
+// HTTP caching policy (RFC 9111 subset) for the document and subresources.
+//
+// The cache keeps a body plus its validators (`ETag`, `Last-Modified`) and a
+// freshness lifetime derived from `Cache-Control: max-age` / `Expires`. A
+// response is reusable without revalidation while fresh; once stale, a
+// conditional request (`If-None-Match` / `If-Modified-Since`) may turn a `304`
+// into a cache hit.
+//
+// This module is pure: it parses and decides, never touches the network.
+
+pub const CACHE_MAX_AGE_DEFAULT: u64 = 0
+pub const CACHE_MAX_ENTRIES: u64 = 512
+pub const CACHE_MAX_BYTES: u64 = 64_000_000
+
+/// A stored response.
+pub struct CacheEntry {
+    /// Absolute URL this body answers.
+    pub url: str,
+    /// Validator for `If-None-Match` ("" when absent).
+    pub etag: str,
+    /// Validator for `If-Modified-Since` ("" when absent).
+    pub last_modified: str,
+    /// Body bytes.
+    pub body: Vec<u8>,
+    /// Wall-clock (seconds) when the entry was stored; 0 means "unknown".
+    pub stored_at: u64,
+    /// Freshness lifetime in seconds (0 = must revalidate).
+    pub max_age: u64,
+    /// `no-store`: never keep the body.
+    pub no_store: bool,
+    /// `no-cache`: keep the body but always revalidate.
+    pub no_cache: bool,
+}
+
+/// Whether a stored entry can be served without asking the server.
+///
+/// `now` and `stored_at` are epoch seconds from the same clock; when either is
+/// 0 (clock unavailable) the entry is treated as stale, so a missing clock can
+/// never serve a body forever.
+pub fn entry_fresh(e: CacheEntry, now: u64) -> bool {
+    if e.no_store || e.no_cache || e.max_age == 0 { return false }
+    if e.stored_at == 0 || now == 0 { return false }
+    if now < e.stored_at { return false }
+    now - e.stored_at < e.max_age
+}
+
+/// The `If-None-Match` value for `e`, or "" when there is nothing to send.
+pub fn conditional_etag(e: CacheEntry) -> str {
+    if e.etag.len() == 0 { return "" }
+    e.etag.clone()
+}
+
+/// The `If-Modified-Since` value for `e`, or "" when there is nothing to send.
+pub fn conditional_last_modified(e: CacheEntry) -> str {
+    if e.last_modified.len() == 0 { return "" }
+    e.last_modified.clone()
+}
+
+/// Whether a revalidation may reuse the stored body: a 304 with no change.
+pub fn revalidated(status: u64) -> bool {
+    status == 304
+}
+
+/// Parses the freshness lifetime of a response from its `Cache-Control` and
+/// `Expires` header values.
+///
+/// `Cache-Control: max-age=N` wins over `Expires`. `no-store` and `no-cache`
+/// are reported separately so the caller can keep or drop the body.
+pub fn freshness_from_headers(cache_control: str, expires: str, now: u64) -> (u64, bool, bool) {
+    let max_age: u64 = CACHE_MAX_AGE_DEFAULT
+    let no_store = false
+    let no_cache = false
+    if cache_control.len() > 0 {
+        for raw in cache_control.split(",") {
+            let directive = raw.trim().clone()
+            let lower = cache_directive_lower(directive.clone())
+            if lower == "no-store" {
+                no_store = true
+            } else if lower == "no-cache" {
+                no_cache = true
+            } else if lower.starts_with("max-age=") {
+                let value = directive[8..directive.len()].trim().clone()
+                let parsed: Option<u64> = try std.num.parse_u64(value)
+                match parsed {
+                    .Some(n) => { max_age = n }
+                    .None => {}
+                }
+            }
+        }
+    }
+    if max_age == 0 && expires.len() > 0 && now > 0 {
+        match httpdate_parse(expires.clone()) {
+            .Some(at) => {
+                let at_u = if at > 0 { at.to_u64() } else { 0 }
+                if at_u > now { max_age = at_u - now }
+            }
+            .None => {}
+        }
+    }
+    (max_age, no_store, no_cache)
+}
+
+fn cache_directive_lower(d: str) -> str {
+    let out = std.bytes.Bytes.new()
+    for i in 0..d.len() {
+        let b = d.byte(i)
+        if b >= 65 && b <= 90 { out.push_byte(b + 32) } else { out.push_byte(b) }
+    }
+    out.to_str() ?? ""
+}
+
+/// Total bytes of a cache, used to evict when the budget is exceeded.
+pub fn cache_bytes(entries: Vec<CacheEntry>) -> u64 {
+    let total: u64 = 0
+    for e in entries {
+        total += e.body.len()
+    }
+    total
+}
+
+/// Drops oldest entries until the cache fits `max_bytes` and `max_entries`.
+///
+/// Returns the kept entries, oldest-first order preserved (the caller keeps
+/// insertion order so eviction is least-recently-stored first).
+pub fn evict_to_fit(entries: Vec<CacheEntry>, max_bytes: u64, max_entries: u64) -> Vec<CacheEntry> {
+    let out = entries.clone()
+    while out.len() > max_entries {
+        let _ = try out.remove(0)
+    }
+    while cache_bytes(out.clone()) > max_bytes && out.len() > 0 {
+        let _ = try out.remove(0)
+    }
+    out
+}

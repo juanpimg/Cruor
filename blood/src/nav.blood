@@ -13,6 +13,12 @@ pub struct FetchedPage {
     pub html: str,
     pub status: u64,
     pub error: str,
+    /// ETag the server returned ("" when absent), for the next revalidation.
+    pub etag: str,
+    /// Cache-Control the server returned ("" when absent).
+    pub cache_control: str,
+    /// True when the body came from the cache (a 304 was revalidated).
+    pub from_cache: bool,
 }
 
 /// Failure codes surfaced to the UI. Kept as text so the shell can show them
@@ -47,7 +53,7 @@ pub fn is_navigable_url(input: str) -> bool {
 pub fn fetch_page(url: str) -> FetchedPage needs { http.Client } {
     let target = url.trim().clone()
     if !is_navigable_url(target) {
-        return FetchedPage { url: target, html: "", status: 0, error: "not an http(s) url".clone() }
+        return FetchedPage { url: target, html: "", status: 0, error: "not an http(s) url".clone(), etag: "".clone(), cache_control: "".clone(), from_cache: false }
     }
     let req = http.ClientRequest.get(target.clone())
         .with_timeout(nav_timeout())
@@ -56,7 +62,7 @@ pub fn fetch_page(url: str) -> FetchedPage needs { http.Client } {
     let resp = match result {
         .Ok(r) => r,
         .Err(_) => {
-            return FetchedPage { url: target, html: "", status: 0, error: "fetch failed".clone() }
+            return FetchedPage { url: target, html: "", status: 0, error: "fetch failed".clone(), etag: "".clone(), cache_control: "".clone(), from_cache: false }
         }
     }
     if resp.status < 200 || resp.status >= 300 {
@@ -65,15 +71,20 @@ pub fn fetch_page(url: str) -> FetchedPage needs { http.Client } {
             html: "",
             status: resp.status.to_u64(),
             error: "http ${resp.status}".clone(),
+            etag: "".clone(),
+            cache_control: "".clone(),
+            from_cache: false,
         }
     }
     let raw = http.ClientResponse.bytes(resp)
     let utf8 = charset_convert(raw, "")
     let html = try { std.text.from_utf8(utf8)? } catch { std.Malformed { .. } => "" }
     if html.len() == 0 {
-        return FetchedPage { url: target, html: "", status: 200, error: "undecodable body".clone() }
+        return FetchedPage { url: target, html: "", status: 200, error: "undecodable body".clone(), etag: "".clone(), cache_control: "".clone(), from_cache: false }
     }
-    FetchedPage { url: target, html, status: 200, error: "" }
+    let etag = header_or_empty(resp.headers.clone(), "ETag")
+    let cc = header_or_empty(resp.headers.clone(), "Cache-Control")
+    FetchedPage { url: target, html, status: 200, error: "", etag, cache_control: cc, from_cache: false }
 }
 
 /// Resolves a possibly-relative reference against the page URL: absolute
@@ -119,4 +130,83 @@ fn nav_last_slash(url: str, from: u64) -> u64 {
         i -= 1
     }
     0
+}
+// Case-insensitive header read; "" when absent.
+fn header_or_empty(h: http.ClientHeaders, name: str) -> str {
+    match h.get(name) {
+        .Some(v) => v.trim().clone(),
+        .None => "".clone(),
+    }
+}
+
+/// Fetches `url` revalidating the cached entry `cached` (if any).
+///
+/// Sends `If-None-Match` with the stored ETag; a `304` answers from the cache
+/// (no body transfer), a `200` replaces the entry. Freshness is decided by
+/// `http_cache.entry_fresh`, so a still-fresh body is served without any
+/// network round trip.
+pub fn fetch_page_cached(url: str, cached: Option<CacheEntry>, now: u64) -> FetchedPage needs { http.Client } {
+    let target = url.trim().clone()
+    if !is_navigable_url(target) {
+        return FetchedPage { url: target, html: "", status: 0, error: "not an http(s) url".clone(), etag: "".clone(), cache_control: "".clone(), from_cache: false }
+    }
+    // Fresh entry: no request at all.
+    match cached {
+        .Some(e) => {
+            if entry_fresh(e.clone(), now) {
+                let html = try { std.text.from_utf8(e.body.clone())? } catch { std.Malformed { .. } => "" }
+                return FetchedPage { url: target, html, status: 200, error: "".clone(), etag: e.etag.clone(), cache_control: "max-age=${e.max_age}".clone(), from_cache: true }
+            }
+        }
+        .None => {}
+    }
+    let base_req = http.ClientRequest.get(target.clone())
+        .with_timeout(nav_timeout())
+        .with_max_response_bytes(NAV_MAX_HTML_BYTES)
+    let req = base_req
+    match cached {
+        .Some(e) => {
+            let etag = conditional_etag(e.clone())
+            if etag.len() > 0 {
+                let tagged = req.clone()
+                req = try { tagged.with_header("If-None-Match", etag)? } catch { _ => req.clone() }
+            }
+        }
+        .None => {}
+    }
+    let result: Result<http.ClientResponse, http.ClientError> = try { http.execute_with_redirects(req, nav_redirects())? }
+    let resp = match result {
+        .Ok(r) => r,
+        .Err(_) => {
+            return FetchedPage { url: target, html: "", status: 0, error: "fetch failed".clone(), etag: "".clone(), cache_control: "".clone(), from_cache: false }
+        }
+    }
+    if revalidated(resp.status.to_u64()) {
+        match cached {
+            .Some(e) => {
+                let html = try { std.text.from_utf8(e.body.clone())? } catch { std.Malformed { .. } => "" }
+                return FetchedPage { url: target, html, status: 304, error: "".clone(), etag: e.etag.clone(), cache_control: "max-age=${e.max_age}".clone(), from_cache: true }
+            }
+            .None => {
+                return FetchedPage { url: target, html: "", status: 304, error: "304 without cache".clone(), etag: "".clone(), cache_control: "".clone(), from_cache: false }
+            }
+        }
+    }
+    if resp.status < 200 || resp.status >= 300 {
+        return FetchedPage {
+            url: target,
+            html: "",
+            status: resp.status.to_u64(),
+            error: "http ${resp.status}".clone(),
+            etag: "".clone(),
+            cache_control: "".clone(),
+            from_cache: false,
+        }
+    }
+    let raw = http.ClientResponse.bytes(resp.clone())
+    let utf8 = charset_convert(raw, "")
+    let html = try { std.text.from_utf8(utf8)? } catch { std.Malformed { .. } => "" }
+    let etag = header_or_empty(resp.headers.clone(), "ETag")
+    let cc = header_or_empty(resp.headers.clone(), "Cache-Control")
+    FetchedPage { url: target, html, status: 200, error: "", etag, cache_control: cc, from_cache: false }
 }
