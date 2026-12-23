@@ -1,0 +1,398 @@
+namespace megi
+
+// CSS animations data model: @keyframes parsing, the `animation` shorthand and
+// per-property value sampling. Integer arithmetic only, no floats.
+//
+// Incubator module: it reuses the CSS lane's package-level helpers from
+// css_scan.blood (is_space, ascii_lower, eq_ignore_ascii_case, skip_ws,
+// strip_comments, matching_brace, scan_to_brace) and css_decl.blood
+// (parse_declarations), plus Decl from css.blood, the same way grad.blood
+// reuses the raster surface. Every symbol introduced here is Kf/kf_-prefixed.
+//
+// Assumptions and decisions: NOTES.md.
+
+// Easing is a code, not a curve: 0 linear, 1 ease, 2 ease-in, 3 ease-out,
+// 4 ease-in-out. Anything fancier (cubic-bezier, steps) degrades to linear.
+pub const Kf_EASE_LINEAR: u64 = 0
+pub const Kf_EASE: u64 = 1
+pub const Kf_EASE_IN: u64 = 2
+pub const Kf_EASE_OUT: u64 = 3
+pub const Kf_EASE_IN_OUT: u64 = 4
+
+// `animation-iteration-count: infinite` is encoded as u64::MAX, which no real
+// iteration count can reach.
+pub const Kf_INFINITE: u64 = 18446744073709551615
+
+// One keyframe stop: an offset in 0..100 and the declarations of its block.
+pub struct KfStop { offset: u64, decls: Vec<Decl> }
+
+// One @keyframes rule: the animation name and its stops in source order.
+pub struct KfAnim { name: str, stops: Vec<KfStop> }
+
+// The first animation of an `animation` shorthand. Durations and delay are in
+// milliseconds; easing is a Kf_EASE_* code; iterations is Kf_INFINITE or a
+// whole count.
+pub struct KfShorthand { name: str, duration: u64, delay: u64, iterations: u64, easing: u64 }
+
+// ---------- offsets ----------
+
+// End of the ident run starting at `from` (at-rule names, animation names).
+priv fn kf_ident_end(s: str, from: u64) -> u64 {
+    let i = from
+    while i < s.len() {
+        let b = s.byte(i)
+        if (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || (b >= 48 && b <= 57) || b == 45 || b == 95 {
+            i = i + 1
+        } else {
+            return i
+        }
+    }
+    i
+}
+
+// A selector is a valid keyframe offset when it is from/to, a number or a
+// percentage. Used to skip malformed stops (kf_offset itself is total).
+priv fn kf_offset_ok(value: str) -> bool {
+    let t = ascii_lower(value.trim())
+    if t == "from" || t == "to" { return true }
+    if kf_parse_num(t) is .Some(v) { return v.value >= 0 && (v.unit == "" || v.unit == "%") }
+    false
+}
+
+// "from" = 0, "to" = 100, "50%" = 50. Clamped to 0..100; decimals are
+// truncated and anything unparseable reads as 0.
+pub fn kf_offset(value: str) -> u64 {
+    let t = ascii_lower(value.trim())
+    if t == "from" { return 0 }
+    if t == "to" { return 100 }
+    let n = kf_parse_num(t)
+    if n is .Some(v) {
+        if v.value <= 0 { return 0 }
+        let p = (v.value / 1000).to_u64()
+        if p > 100 { return 100 }
+        return p
+    }
+    0
+}
+
+// ---------- @keyframes ----------
+
+pub fn kf_parse_keyframes(css: str) -> Vec<KfAnim> {
+    let s = strip_comments(css)
+    let anims: Vec<KfAnim> = []
+    let i: u64 = 0
+    while i < s.len() {
+        if s.byte(i) != 64 {
+            i = i + 1
+            continue
+        }
+        let name_end = kf_ident_end(s, i + 1)
+        let at = ascii_lower(s[i + 1..name_end])
+        if at != "keyframes" && at != "-webkit-keyframes" {
+            i = i + 1
+            continue
+        }
+        let name_start = skip_ws(s, name_end)
+        let open = scan_to_brace(s, name_start)
+        if open >= s.len() || s.byte(open) != 123 {
+            i = open + 1
+            continue
+        }
+        let name = kf_anim_name(s[name_start..open])
+        let close = matching_brace(s, open)
+        let inner_end = if close < s.len() { close } else { s.len() }
+        if name.len() > 0 {
+            anims.push(KfAnim { name, stops: kf_parse_stops(s[open + 1..inner_end]) })
+        }
+        i = if close < s.len() { close + 1 } else { s.len() }
+    }
+    anims
+}
+
+// The optional surrounding quotes of `@keyframes "name"` are dropped.
+priv fn kf_anim_name(s: str) -> str {
+    let t = s.trim()
+    let first = if t.len() >= 2 { t.byte(0) } else { 0 }
+    let last = if t.len() >= 2 { t.byte(t.len() - 1) } else { 0 }
+    if (first == 34 && last == 34) || (first == 39 && last == 39) { return t[1..t.len() - 1].trim().clone() }
+    t.clone()
+}
+
+// Stops are `selector[, selector]* { decls }`. A stop with no declarations, an
+// invalid selector or an unclosed block is skipped.
+priv fn kf_parse_stops(block: str) -> Vec<KfStop> {
+    let stops: Vec<KfStop> = []
+    let i: u64 = 0
+    while i < block.len() {
+        while i < block.len() && (is_space(block.byte(i)) || block.byte(i) == 125) { i = i + 1 }
+        if i >= block.len() { break }
+        let sel_start = i
+        let open = scan_to_brace(block, i)
+        if open >= block.len() { break }
+        if block.byte(open) == 125 {
+            i = open + 1
+            continue
+        }
+        let sel = block[sel_start..open].clone()
+        let close = matching_brace(block, open)
+        let inner_end = if close < block.len() { close } else { block.len() }
+        let decls = parse_declarations(block[open + 1..inner_end].clone())
+        if decls.len() > 0 {
+            for part in sel.split(",") {
+                if kf_offset_ok(part) {
+                    stops.push(KfStop { offset: kf_offset(part), decls: decls.clone() })
+                }
+            }
+        }
+        i = if close < block.len() { close + 1 } else { block.len() }
+    }
+    stops
+}
+
+// ---------- values ----------
+
+// A numeric token: the value in thousandths (1.5 -> 1500) plus its unit.
+struct KfNum { value: i64, unit: str }
+
+// "1.5px" -> KfNum { value: 1500, unit: "px" }; "red" -> None. At most three
+// fraction digits are kept.
+priv fn kf_parse_num(t: str) -> Option<KfNum> {
+    let s = t.trim()
+    if s.len() == 0 { return .None }
+    let i: u64 = 0
+    let neg = false
+    if s.byte(0) == 45 {
+        neg = true
+        i = 1
+    } else if s.byte(0) == 43 {
+        i = 1
+    }
+    let whole: i64 = 0
+    let frac: i64 = 0
+    let scale: i64 = 1
+    let digits: u64 = 0
+    let dot = false
+    while i < s.len() {
+        let b = s.byte(i)
+        if b >= 48 && b <= 57 {
+            let d = (b - 48).to_i64()
+            if dot {
+                if scale < 1000 {
+                    frac = frac * 10 + d
+                    scale = scale * 10
+                }
+            } else {
+                whole = whole * 10 + d
+            }
+            digits = digits + 1
+        } else if b == 46 && !dot {
+            dot = true
+        } else {
+            break
+        }
+        i = i + 1
+    }
+    if digits == 0 { return .None }
+    let v = whole * 1000 + frac * 1000 / scale
+    .Some(KfNum { value: if neg { 0 - v } else { v }, unit: s[i..s.len()].trim().clone() })
+}
+
+// Last declaration wins, matching the cascade inside one block.
+priv fn kf_decl_value(decls: Vec<Decl>, prop: str) -> Option<str> {
+    let found: Option<str> = .None
+    for d in decls {
+        if eq_ignore_ascii_case(d.name, prop) { found = .Some(d.value.clone()) }
+    }
+    found
+}
+
+// Samples `prop` at `progress` (0..100).
+//
+// Stops that declare the property are located regardless of source order; the
+// nearest one at or below and the nearest one at or above bracket the value.
+// Numeric values with the same unit interpolate linearly, everything else
+// holds the lower stop's value until the next stop (a step).
+pub fn kf_value_at(anim: KfAnim, prop: str, progress: u64) -> Option<str> {
+    let p = if progress > 100 { 100 } else { progress }
+    let lo_off: u64 = 0
+    let lo_val = ""
+    let lo_ok = false
+    let hi_off: u64 = 0
+    let hi_val = ""
+    let hi_ok = false
+    for stop in anim.stops {
+        let v = kf_decl_value(stop.decls, prop)
+        if v is .Some(s) {
+            if stop.offset <= p && (!lo_ok || stop.offset >= lo_off) {
+                lo_off = stop.offset
+                lo_val = s.clone()
+                lo_ok = true
+            }
+            if stop.offset >= p && (!hi_ok || stop.offset <= hi_off) {
+                hi_off = stop.offset
+                hi_val = s.clone()
+                hi_ok = true
+            }
+        }
+    }
+    if !lo_ok && !hi_ok { return .None }
+    if !lo_ok { return .Some(hi_val) }
+    if !hi_ok { return .Some(lo_val) }
+    // At an exact offset the later stop wins, so prefer the lower candidate.
+    if lo_off >= hi_off { return .Some(lo_val) }
+    kf_interpolate(lo_val, hi_val, p - lo_off, hi_off - lo_off)
+}
+
+priv fn kf_interpolate(a: str, b: str, t: u64, span: u64) -> Option<str> {
+    let na = kf_parse_num(a)
+    let nb = kf_parse_num(b)
+    if na is .Some(x) {
+        if nb is .Some(y) {
+            if eq_ignore_ascii_case(x.unit, y.unit) {
+                let delta = y.value - x.value
+                let span_i = span.to_i64()
+                let q = delta / span_i
+                let r = delta % span_i
+                let step = t.to_i64()
+                let v = x.value + q * step + r * step / span_i
+                return .Some(kf_num_str(KfNum { value: v, unit: x.unit.clone() }))
+            }
+        }
+    }
+    .Some(a.clone())
+}
+
+priv fn kf_num_str(n: KfNum) -> str {
+    let out = std.bytes.Bytes.new()
+    kf_push_fixed(mut out, n.value)
+    let u = n.unit
+    let i: u64 = 0
+    while i < u.len() {
+        out.push_byte(u.byte(i))
+        i = i + 1
+    }
+    out.to_str() ?? ""
+}
+
+priv fn kf_push_u64(mut out: std.bytes.Bytes, n: u64) {
+    if n == 0 {
+        out.push_byte(48)
+        return
+    }
+    let digits: Vec<u8> = []
+    let v = n
+    while v > 0 {
+        digits.push((v % 10).to_u8())
+        v = v / 10
+    }
+    let i = digits.len()
+    while i > 0 {
+        i = i - 1
+        out.push_byte(48 + digits[i])
+    }
+}
+
+// Fixed point in thousandths, trailing fraction zeros trimmed: 1500 -> "1.5".
+priv fn kf_push_fixed(mut out: std.bytes.Bytes, v: i64) {
+    let neg = v < 0
+    let a = if neg { 0 - v } else { v }
+    if neg { out.push_byte(45) }
+    kf_push_u64(mut out, (a / 1000).to_u64())
+    let frac = a % 1000
+    if frac > 0 {
+        out.push_byte(46)
+        let d3 = (frac / 100).to_u8()
+        let d2 = (frac / 10 % 10).to_u8()
+        let d1 = (frac % 10).to_u8()
+        out.push_byte(48 + d3)
+        if d2 > 0 || d1 > 0 { out.push_byte(48 + d2) }
+        if d1 > 0 { out.push_byte(48 + d1) }
+    }
+}
+
+// ---------- animation shorthand ----------
+
+// "spin 2s linear 1s infinite" -> name spin, 2000 ms, 1000 ms delay, infinite
+// iterations, linear easing. Only the first animation of a comma-separated list
+// is read. Defaults follow CSS: 0s, 0s, 1 iteration, `ease`.
+pub fn kf_parse_shorthand(value: str) -> KfShorthand {
+    let name = ""
+    let duration: u64 = 0
+    let delay: u64 = 0
+    let iterations: u64 = 1
+    let easing: u64 = Kf_EASE
+    let have_duration = false
+    let have_delay = false
+    let comma = value.find(",") ?? value.len()
+    for raw in value[0..comma].clone().split(" ") {
+        let t = ascii_lower(raw.trim())
+        if t == "" {
+            continue
+        }
+        if t == "infinite" {
+            iterations = Kf_INFINITE
+        } else if kf_ease_code(t) is .Some(e) {
+            easing = e
+        } else if kf_time_ms(t) is .Some(ms) {
+            if !have_duration {
+                duration = ms
+                have_duration = true
+            } else if !have_delay {
+                delay = ms
+                have_delay = true
+            }
+        } else if kf_count(t) is .Some(c) {
+            iterations = c
+        } else if kf_is_ignored_word(t) {
+            // direction, fill mode and play state are not modelled here
+        } else if t == "none" {
+            name = ""
+        } else if name == "" {
+            name = t
+        }
+    }
+    KfShorthand { name, duration, delay, iterations, easing }
+}
+
+priv fn kf_ease_code(t: str) -> Option<u64> {
+    if t == "linear" { return .Some(Kf_EASE_LINEAR) }
+    if t == "ease" { return .Some(Kf_EASE) }
+    if t == "ease-in" { return .Some(Kf_EASE_IN) }
+    if t == "ease-out" { return .Some(Kf_EASE_OUT) }
+    if t == "ease-in-out" { return .Some(Kf_EASE_IN_OUT) }
+    .None
+}
+
+// A time token in milliseconds ("2s" -> 2000, "250ms" -> 250); negative
+// times clamp to 0.
+priv fn kf_time_ms(t: str) -> Option<u64> {
+    let n = kf_parse_num(t)
+    if n is .Some(v) {
+        let u = ascii_lower(v.unit)
+        if u == "s" {
+            if v.value < 0 { return .Some(0) }
+            return .Some(v.value.to_u64())
+        }
+        if u == "ms" {
+            if v.value < 0 { return .Some(0) }
+            return .Some((v.value / 1000).to_u64())
+        }
+    }
+    .None
+}
+
+// A unitless non-negative number as a whole iteration count (fractions are
+// truncated toward zero).
+priv fn kf_count(t: str) -> Option<u64> {
+    let n = kf_parse_num(t)
+    if n is .Some(v) {
+        if v.unit == "" && v.value >= 0 {
+            return .Some((v.value / 1000).to_u64())
+        }
+    }
+    .None
+}
+
+priv fn kf_is_ignored_word(t: str) -> bool {
+    t == "normal" || t == "reverse" || t == "alternate" || t == "alternate-reverse" || t == "forwards" || t == "backwards" || t == "both" || t == "running" || t == "paused"
+}

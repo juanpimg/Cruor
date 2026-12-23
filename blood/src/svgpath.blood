@@ -1,0 +1,500 @@
+namespace megi
+
+// SVG path data (`d`) parser and flattener: every command of SVG 1.1
+// section 8.3 (M L H V C S Q T A Z, absolute and relative) with implicit
+// repetitions, compact numbers and smooth S/T reflection.
+//
+// Geometry is integer fixed point (SvgPath_ONE sub-units per user unit), with
+// exact integer curve polynomials and arcs split by vector bisection. Parsing
+// never traps: junk is skipped and an incomplete command ends the path.
+const SvgPath_ONE: i64 = 256
+const SvgPath_STEPS: i64 = 16
+const SvgPath_DIR: i64 = 65536
+const SvgPath_PROP: i64 = 1048576
+const SvgPath_COORD_LIMIT: i64 = 1000000
+const SvgPath_ARG_LIMIT: i64 = 16777216
+const SvgPath_FIXED_LIMIT: i64 = 256000000
+@derive(Copy)
+pub struct SvgSeg { x0: i64, y0: i64, x1: i64, y1: i64 }
+// One coordinate pair read from the path data; ok is false when a number is
+// missing at the cursor.
+struct SvgPathArg { x: i64, y: i64, ok: bool }
+// Cursor plus the drawing state SVG keeps between commands: current point,
+// subpath start, last control point (for S/T reflection), last command letter
+// and the arc centre/radii while an arc is being flattened.
+struct SvgPathParser {
+    d: str,
+    i: u64,
+    cx: i64,
+    cy: i64,
+    sx: i64,
+    sy: i64,
+    lcx: i64,
+    lcy: i64,
+    last: u8,
+    arc_cx: i64,
+    arc_cy: i64,
+    arc_rx: i64,
+    arc_ry: i64,
+    segs: Vec<SvgSeg>,
+    cmds: u64,
+}
+fn SvgPathParser.new(d: str) -> SvgPathParser {
+    let segs: Vec<SvgSeg> = []
+    SvgPathParser {
+        d: d.clone(), i: 0, cx: 0, cy: 0, sx: 0, sy: 0, lcx: 0, lcy: 0, last: 0,
+        arc_cx: 0, arc_cy: 0, arc_rx: 0, arc_ry: 0, segs, cmds: 0,
+    }
+}
+fn svgpath_is_digit(b: u8) -> bool {
+    b >= 48 && b <= 57
+}
+fn svgpath_abs(v: i64) -> i64 {
+    if v < 0 { 0 - v } else { v }
+}
+fn svgpath_clamp(v: i64, lim: i64) -> i64 {
+    if v > lim { lim } else if v < 0 - lim { 0 - lim } else { v }
+}
+// Integer square root (Newton). Negative input yields 0.
+fn svgpath_isqrt(v: i64) -> i64 {
+    if v <= 0 { return 0 }
+    let x = v
+    let y = (x + 1) / 2
+    while y < x {
+        x = y
+        y = (x + v / x) / 2
+    }
+    x
+}
+// Fixed point to user units, rounding halves away from zero.
+fn svgpath_round(v: i64) -> i64 {
+    if v >= 0 {
+        (v + SvgPath_ONE / 2) / SvgPath_ONE
+    } else {
+        0 - ((0 - v + SvgPath_ONE / 2) / SvgPath_ONE)
+    }
+}
+// Normalises a direction vector to length SvgPath_DIR.
+fn svgpath_normalize(x: i64, y: i64) -> (i64, i64) {
+    let len = svgpath_isqrt(x * x + y * y)
+    if len < 1 { return (SvgPath_DIR, 0) }
+    (x * SvgPath_DIR / len, y * SvgPath_DIR / len)
+}
+// Skips SVG separators: ASCII white space and commas.
+fn SvgPathParser.skip_sep(mut p: SvgPathParser) {
+    while p.i < p.d.len() {
+        let b = p.d.byte(p.i)
+        if !((b == 32 || b == 9 || b == 10 || b == 12 || b == 13) || b == 44) { return }
+        p.i += 1
+    }
+}
+// Reads an SVG number at the cursor as fixed point:
+// [+-]? ( digits ( '.' digits? )? | '.' digits ) ( [eE] [+-]? digits )?
+// Returns (value, ok). ok is false and nothing is consumed when the cursor
+// does not hold a number. Out-of-range values saturate instead of trapping.
+fn SvgPathParser.read_number(mut p: SvgPathParser) -> (i64, bool) {
+    p.skip_sep()
+    let n = p.d.len()
+    let start = p.i
+    let neg = false
+    if p.i < n && (p.d.byte(p.i) == 45 || p.d.byte(p.i) == 43) {
+        neg = p.d.byte(p.i) == 45
+        p.i += 1
+    }
+    let mant: i64 = 0
+    let dec: i64 = 0
+    let seen = false
+    while p.i < n && svgpath_is_digit(p.d.byte(p.i)) {
+        if mant < SvgPath_COORD_LIMIT {
+            mant = mant * 10 + (p.d.byte(p.i) - 48).to_i64()
+        }
+        p.i += 1
+        seen = true
+    }
+    if p.i < n && p.d.byte(p.i) == 46 {
+        p.i += 1
+        while p.i < n && svgpath_is_digit(p.d.byte(p.i)) {
+            if mant < SvgPath_COORD_LIMIT {
+                mant = mant * 10 + (p.d.byte(p.i) - 48).to_i64()
+                dec += 1
+            }
+            p.i += 1
+            seen = true
+        }
+    }
+    if !seen {
+        p.i = start
+        return (0, false)
+    }
+    if p.i < n && (p.d.byte(p.i) == 101 || p.d.byte(p.i) == 69) {
+        let epos = p.i
+        p.i += 1
+        let eneg = false
+        if p.i < n && (p.d.byte(p.i) == 45 || p.d.byte(p.i) == 43) {
+            eneg = p.d.byte(p.i) == 45
+            p.i += 1
+        }
+        let e: i64 = 0
+        let edigits: u64 = 0
+        while p.i < n && svgpath_is_digit(p.d.byte(p.i)) {
+            if e < 100 { e = e * 10 + (p.d.byte(p.i) - 48).to_i64() }
+            p.i += 1
+            edigits += 1
+        }
+        if edigits == 0 {
+            // "1e" is a plain 1 followed by junk: leave the 'e' in place.
+            p.i = epos
+        } else if eneg {
+            dec += e
+        } else {
+            dec -= e
+        }
+    }
+    let cap = SvgPath_COORD_LIMIT * SvgPath_ONE
+    let v = mant * SvgPath_ONE
+    if dec >= 0 {
+        let k = dec
+        while k > 0 {
+            v /= 10
+            k -= 1
+        }
+    } else {
+        let k = 0 - dec
+        while k > 0 {
+            if v > cap { break }
+            v *= 10
+            k -= 1
+        }
+    }
+    if v > cap { v = cap }
+    if neg { v = 0 - v }
+    (v, true)
+}
+// Reads an (x, y) pair, offset by the current point when rel is set; ok is
+// false when either number is missing.
+fn SvgPathParser.read_xy(mut p: SvgPathParser, rel: bool) -> SvgPathArg {
+    let ax = p.read_number()
+    if !ax.1 { return SvgPathArg { x: 0, y: 0, ok: false } }
+    let ay = p.read_number()
+    if !ay.1 { return SvgPathArg { x: 0, y: 0, ok: false } }
+    if !rel { return SvgPathArg { x: ax.0, y: ay.0, ok: true } }
+    SvgPathArg { x: p.cx + ax.0, y: p.cy + ay.0, ok: true }
+}
+// Reads one arc flag: a single 0 or 1, possibly glued to the next number.
+fn SvgPathParser.read_flag(mut p: SvgPathParser) -> (bool, bool) {
+    p.skip_sep()
+    if p.i < p.d.len() {
+        let b = p.d.byte(p.i)
+        if b == 48 || b == 49 {
+            p.i += 1
+            return (b == 49, true)
+        }
+    }
+    (false, false)
+}
+// Emits one segment (fixed point in, rounded user units out). Zero length
+// segments are dropped, as they never contribute geometry.
+fn SvgPathParser.emit(mut p: SvgPathParser, x0: i64, y0: i64, x1: i64, y1: i64) {
+    let ax = svgpath_round(x0)
+    let ay = svgpath_round(y0)
+    let bx = svgpath_round(x1)
+    let by = svgpath_round(y1)
+    if ax == bx && ay == by { return }
+    let seg = SvgSeg { x0: ax, y0: ay, x1: bx, y1: by }
+    p.segs.push(seg)
+}
+fn SvgPathParser.line_to(mut p: SvgPathParser, x: i64, y: i64) {
+    p.emit(p.cx, p.cy, x, y)
+    p.cx = x
+    p.cy = y
+}
+// Quadratic curve flattened into 16 lines, evaluated in 1/256 units:
+// ((16-k)^2 P0 + 2(16-k)k Q + k^2 P1) / 256.
+fn SvgPathParser.flatten_quad(mut p: SvgPathParser, x0: i64, y0: i64, qx: i64, qy: i64, x1: i64, y1: i64) {
+    let lx = x0
+    let ly = y0
+    for k: i64 in 1..=SvgPath_STEPS {
+        let u = SvgPath_STEPS - k
+        let px = (u * u * x0 + 2 * u * k * qx + k * k * x1) / (SvgPath_STEPS * SvgPath_STEPS)
+        let py = (u * u * y0 + 2 * u * k * qy + k * k * y1) / (SvgPath_STEPS * SvgPath_STEPS)
+        p.emit(lx, ly, px, py)
+        lx = px
+        ly = py
+    }
+}
+// Cubic curve flattened into 16 lines, evaluated in 1/4096 units:
+// ((16-k)^3 P0 + 3(16-k)^2 k C1 + 3(16-k)k^2 C2 + k^3 P1) / 4096.
+fn SvgPathParser.flatten_cubic(mut p: SvgPathParser, x0: i64, y0: i64, ax: i64, ay: i64, bx: i64, by: i64, x1: i64, y1: i64) {
+    let lx = x0
+    let ly = y0
+    let den = SvgPath_STEPS * SvgPath_STEPS * SvgPath_STEPS
+    for k: i64 in 1..=SvgPath_STEPS {
+        let u = SvgPath_STEPS - k
+        let a3 = u * u * u
+        let b3 = 3 * u * u * k
+        let c3 = 3 * u * k * k
+        let d3 = k * k * k
+        let px = (a3 * x0 + b3 * ax + c3 * bx + d3 * x1) / den
+        let py = (a3 * y0 + b3 * ay + c3 * by + d3 * y1) / den
+        p.emit(lx, ly, px, py)
+        lx = px
+        ly = py
+    }
+}
+// Midpoint direction of the arc from u to v. A large arc is split at the
+// antipode of u, which always lies on it, so both halves are at most a half
+// turn. A half circle has no bisector from the sum, so it falls back to the
+// perpendicular chosen by the sweep flag.
+fn svgpath_arc_mid(ux: i64, uy: i64, vx: i64, vy: i64, large: bool, sweep: bool) -> (i64, i64) {
+    if large { return (0 - ux, 0 - uy) }
+    let mx = ux + vx
+    let my = uy + vy
+    let len = svgpath_isqrt(mx * mx + my * my)
+    if len < SvgPath_DIR / 4 {
+        if sweep { return (0 - uy, ux) }
+        return (uy, 0 - ux)
+    }
+    (mx * SvgPath_DIR / len, my * SvgPath_DIR / len)
+}
+// Elliptical arc from the current point to (x, y), following SVG 1.1 F.6.
+// The x-axis-rotation is ignored (NOTES.md). The ellipse is split into 8
+// cubic pieces by bisection and each piece is flattened by flatten_cubic.
+fn SvgPathParser.arc_to(mut p: SvgPathParser, rx: i64, ry: i64, large: bool, sweep: bool, x: i64, y: i64) {
+    let x0 = p.cx
+    let y0 = p.cy
+    if x0 == x && y0 == y { return }
+    if rx == 0 || ry == 0 {
+        p.line_to(x, y)
+        return
+    }
+    p.arc_rx = svgpath_clamp(rx, SvgPath_FIXED_LIMIT)
+    p.arc_ry = svgpath_clamp(ry, SvgPath_FIXED_LIMIT)
+    let dx = (x0 - x) / 2
+    let dy = (y0 - y) / 2
+    let ux = svgpath_clamp(dx * SvgPath_PROP / p.arc_rx, SvgPath_ARG_LIMIT)
+    let uy = svgpath_clamp(dy * SvgPath_PROP / p.arc_ry, SvgPath_ARG_LIMIT)
+    let lam = (ux * ux + uy * uy) / SvgPath_PROP
+    if lam >= SvgPath_PROP {
+        // F.6.6: radii too small; grow them so the ellipse reaches the chord.
+        let scale = svgpath_isqrt(lam * SvgPath_PROP)
+        p.arc_rx = svgpath_clamp(p.arc_rx * scale / SvgPath_PROP, SvgPath_FIXED_LIMIT)
+        p.arc_ry = svgpath_clamp(p.arc_ry * scale / SvgPath_PROP, SvgPath_FIXED_LIMIT)
+        if p.arc_rx < 1 { p.arc_rx = 1 }
+        if p.arc_ry < 1 { p.arc_ry = 1 }
+    }
+    // F.6.5: centre offset from the chord midpoint, sqrt((1-lambda)/lambda).
+    let ldiv = if lam < 1 { 1 } else { lam }
+    let f = if lam >= SvgPath_PROP { 0 } else { svgpath_isqrt((SvgPath_PROP - lam) * SvgPath_PROP / ldiv * SvgPath_PROP) }
+    let sign: i64 = if large { if sweep { 0 - 1 } else { 1 } } else { if sweep { 1 } else { 0 - 1 } }
+    let mx = (x0 + x) / 2
+    let my = (y0 + y) / 2
+    let offx = sign * p.arc_rx * uy / SvgPath_PROP * f / SvgPath_PROP
+    let offy = sign * p.arc_ry * ux / SvgPath_PROP * f / SvgPath_PROP
+    p.arc_cx = svgpath_clamp(mx + offx, SvgPath_FIXED_LIMIT)
+    p.arc_cy = svgpath_clamp(my - offy, SvgPath_FIXED_LIMIT)
+    let ux1 = svgpath_clamp((x0 - p.arc_cx) * SvgPath_PROP / p.arc_rx, SvgPath_ARG_LIMIT)
+    let uy1 = svgpath_clamp((y0 - p.arc_cy) * SvgPath_PROP / p.arc_ry, SvgPath_ARG_LIMIT)
+    let vx1 = svgpath_clamp((x - p.arc_cx) * SvgPath_PROP / p.arc_rx, SvgPath_ARG_LIMIT)
+    let vy1 = svgpath_clamp((y - p.arc_cy) * SvgPath_PROP / p.arc_ry, SvgPath_ARG_LIMIT)
+    let u = svgpath_normalize(ux1, uy1)
+    let v = svgpath_normalize(vx1, vy1)
+    p.arc_piece(u.0, u.1, v.0, v.1, large, sweep, 3)
+}
+// Splits one arc into 2^depth cubic pieces; only the first split needs the
+// large-arc flag (both halves are then at most half a turn).
+fn SvgPathParser.arc_piece(mut p: SvgPathParser, ux: i64, uy: i64, vx: i64, vy: i64, large: bool, sweep: bool, depth: u64) {
+    if depth == 0 {
+        p.arc_cubic(ux, uy, vx, vy)
+        return
+    }
+    let m = svgpath_arc_mid(ux, uy, vx, vy, large, sweep)
+    p.arc_piece(ux, uy, m.0, m.1, false, sweep, depth - 1)
+    p.arc_piece(m.0, m.1, vx, vy, false, sweep, depth - 1)
+}
+// One cubic approximating the circular arc from u to v (at most a quarter
+// turn). The control offset is the standard (4/3) tan(theta/4), computed from
+// the dot and cross products of u and the half-arc midpoint.
+fn SvgPathParser.arc_cubic(mut p: SvgPathParser, ux: i64, uy: i64, vx: i64, vy: i64) {
+    let wx = ux + vx
+    let wy = uy + vy
+    let wlen = svgpath_isqrt(wx * wx + wy * wy)
+    if wlen < 1 { return }
+    let mx = wx * SvgPath_DIR / wlen
+    let my = wy * SvgPath_DIR / wlen
+    let cross = ux * my - uy * mx
+    let dot = ux * mx + uy * my
+    let den = 3 * (SvgPath_DIR * SvgPath_DIR + dot)
+    if den <= 0 { return }
+    let alpha = 4 * cross * SvgPath_DIR / den
+    // A piece close to a half turn drives the tangent factor to infinity;
+    // the clamp keeps the arithmetic in range and the shape bounded.
+    if alpha > 4 * SvgPath_DIR { alpha = 4 * SvgPath_DIR }
+    if alpha < 0 - 4 * SvgPath_DIR { alpha = 0 - 4 * SvgPath_DIR }
+    let c1x = ux + alpha * (0 - uy) / SvgPath_DIR
+    let c1y = uy + alpha * ux / SvgPath_DIR
+    let c2x = vx - alpha * (0 - vy) / SvgPath_DIR
+    let c2y = vy - alpha * vx / SvgPath_DIR
+    let x0 = p.arc_map(p.arc_cx, p.arc_rx, ux)
+    let y0 = p.arc_map(p.arc_cy, p.arc_ry, uy)
+    let ax = p.arc_map(p.arc_cx, p.arc_rx, c1x)
+    let ay = p.arc_map(p.arc_cy, p.arc_ry, c1y)
+    let bx = p.arc_map(p.arc_cx, p.arc_rx, c2x)
+    let by = p.arc_map(p.arc_cy, p.arc_ry, c2y)
+    let x1 = p.arc_map(p.arc_cx, p.arc_rx, vx)
+    let y1 = p.arc_map(p.arc_cy, p.arc_ry, vy)
+    p.flatten_cubic(x0, y0, ax, ay, bx, by, x1, y1)
+}
+fn SvgPathParser.arc_map(p: SvgPathParser, base: i64, radius: i64, v: i64) -> i64 {
+    svgpath_clamp(base + radius * v / SvgPath_DIR, SvgPath_FIXED_LIMIT)
+}
+// Executes one argument group of `cmd`; false when the group is incomplete,
+// which ends the command. M handles the first (moveto) group only: run folds
+// later ones into L.
+fn SvgPathParser.group(mut p: SvgPathParser, cmd: u8, rel: bool) -> bool {
+    if cmd == 77 {
+        let a = p.read_xy(rel)
+        if !a.ok { return false }
+        p.cx = a.x
+        p.cy = a.y
+        p.sx = a.x
+        p.sy = a.y
+        p.last = 77
+        return true
+    }
+    if cmd == 76 {
+        let a = p.read_xy(rel)
+        if !a.ok { return false }
+        p.line_to(a.x, a.y)
+        p.last = 76
+        return true
+    }
+    if cmd == 72 || cmd == 86 {
+        let a = p.read_number()
+        if !a.1 { return false }
+        if cmd == 72 {
+            let x = if rel { p.cx + a.0 } else { a.0 }
+            p.line_to(x, p.cy)
+        } else {
+            let y = if rel { p.cy + a.0 } else { a.0 }
+            p.line_to(p.cx, y)
+        }
+        p.last = cmd
+        return true
+    }
+    if cmd == 67 {
+        let a = p.read_xy(rel)
+        let b = p.read_xy(rel)
+        let c = p.read_xy(rel)
+        if !a.ok || !b.ok || !c.ok { return false }
+        p.flatten_cubic(p.cx, p.cy, a.x, a.y, b.x, b.y, c.x, c.y)
+        p.cx = c.x
+        p.cy = c.y
+        p.lcx = b.x
+        p.lcy = b.y
+        p.last = 67
+        return true
+    }
+    if cmd == 83 {
+        let b = p.read_xy(rel)
+        let c = p.read_xy(rel)
+        if !b.ok || !c.ok { return false }
+        let x1 = if p.last == 67 || p.last == 83 { 2 * p.cx - p.lcx } else { p.cx }
+        let y1 = if p.last == 67 || p.last == 83 { 2 * p.cy - p.lcy } else { p.cy }
+        p.flatten_cubic(p.cx, p.cy, x1, y1, b.x, b.y, c.x, c.y)
+        p.cx = c.x
+        p.cy = c.y
+        p.lcx = b.x
+        p.lcy = b.y
+        p.last = 83
+        return true
+    }
+    if cmd == 81 {
+        let a = p.read_xy(rel)
+        let b = p.read_xy(rel)
+        if !a.ok || !b.ok { return false }
+        p.flatten_quad(p.cx, p.cy, a.x, a.y, b.x, b.y)
+        p.cx = b.x
+        p.cy = b.y
+        p.lcx = a.x
+        p.lcy = a.y
+        p.last = 81
+        return true
+    }
+    if cmd == 84 {
+        let a = p.read_xy(rel)
+        if !a.ok { return false }
+        let qx = if p.last == 81 || p.last == 84 { 2 * p.cx - p.lcx } else { p.cx }
+        let qy = if p.last == 81 || p.last == 84 { 2 * p.cy - p.lcy } else { p.cy }
+        p.flatten_quad(p.cx, p.cy, qx, qy, a.x, a.y)
+        p.cx = a.x
+        p.cy = a.y
+        p.lcx = qx
+        p.lcy = qy
+        p.last = 84
+        return true
+    }
+    // Remaining known command: A (Z is handled by run).
+    let r = p.read_xy(false)
+    let rot = p.read_number()
+    let la = p.read_flag()
+    let sw = p.read_flag()
+    let e = p.read_xy(rel)
+    if !r.ok || !rot.1 || !la.1 || !sw.1 || !e.ok { return false }
+    // rot.0 (x-axis-rotation) is deliberately ignored; see NOTES.md.
+    p.arc_to(svgpath_abs(r.x), svgpath_abs(r.y), la.0, sw.0, e.x, e.y)
+    p.cx = e.x
+    p.cy = e.y
+    p.last = 65
+    true
+}
+// Z/z: closes the subpath and leaves the current point at its start.
+fn SvgPathParser.cmd_close(mut p: SvgPathParser) {
+    p.emit(p.cx, p.cy, p.sx, p.sy)
+    p.cx = p.sx
+    p.cy = p.sy
+    p.last = 90
+}
+// Parses commands until the end of the data. Unknown bytes are skipped and
+// an incomplete command simply stops repeating.
+fn SvgPathParser.run(mut p: SvgPathParser) {
+    while p.i < p.d.len() {
+        p.skip_sep()
+        if p.i >= p.d.len() { return }
+        let b = p.d.byte(p.i)
+        if !((b >= 65 && b <= 90) || (b >= 97 && b <= 122)) {
+            p.i += 1
+            continue
+        }
+        p.i += 1
+        let cmd = if b >= 97 { b - 32 } else { b }
+        let known = cmd == 77 || cmd == 76 || cmd == 72 || cmd == 86 || cmd == 67 || cmd == 83 || cmd == 81 || cmd == 84 || cmd == 65 || cmd == 90
+        if !known {
+            p.last = 0
+            continue
+        }
+        p.cmds += 1
+        if cmd == 90 {
+            p.cmd_close()
+            continue
+        }
+        let rel = b >= 97
+        let cur = cmd
+        while p.group(cur, rel) {
+            if cur == 77 { cur = 76 }
+        }
+    }
+}
+// Parses SVG path data into flattened line segments. Junk and empty input
+// yield an empty (or partial) list; nothing traps.
+pub fn svgpath_parse(d: str) -> Vec<SvgSeg> {
+    let p = SvgPathParser.new(d)
+    p.run()
+    p.segs
+}
+// Number of explicit command letters in the path data (implicit repeated
+// argument groups do not add one; unknown letters are not commands).
+pub fn svgpath_commands(d: str) -> u64 {
+    let p = SvgPathParser.new(d)
+    p.run()
+    p.cmds
+}

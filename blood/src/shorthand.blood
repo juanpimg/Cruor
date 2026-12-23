@@ -1,0 +1,497 @@
+namespace megi
+
+// CSS shorthand expansion over the engine Decl (css.blood).
+//
+// sh_expand maps each known shorthand to its longhands in source order and
+// passes every other declaration through unchanged. A shorthand is expanded
+// only when its value is well formed: an empty, over-long or unclassifiable
+// value is kept as-is, so no input can trap. Values are split, never validated:
+// the layout lane still parses each longhand value.
+//
+// sh_split_values splits on ASCII whitespace while keeping quoted strings and
+// parenthesised functions (`url("a b")`, `calc(1px + 2px)`) in one piece.
+
+// ---------- small helpers ----------
+
+fn sh_is_space(b: u8) -> bool { b == 32 || b == 9 || b == 10 || b == 13 }
+fn sh_is_digit(b: u8) -> bool { b >= 48 && b <= 57 }
+fn sh_lower_byte(b: u8) -> u8 {
+    if b >= 65 && b <= 90 { b + 32 } else { b }
+}
+
+fn sh_lower(s: str) -> str {
+    let out = std.bytes.Bytes.new()
+    let i = 0
+    while i < s.len() {
+        out.push_byte(sh_lower_byte(s.byte(i)))
+        i = i + 1
+    }
+    (out.to_str() catch { std.Malformed { .. } => "" }).clone()
+}
+
+fn sh_starts_ci(s: str, prefix: str) -> bool {
+    if s.len() < prefix.len() { return false }
+    let i = 0
+    while i < prefix.len() {
+        if sh_lower_byte(s.byte(i)) != sh_lower_byte(prefix.byte(i)) { return false }
+        i = i + 1
+    }
+    true
+}
+
+// a + " " + b, built with str.push (no concatenation operator).
+fn sh_append(a: str, b: str) -> str {
+    if a.len() == 0 { return b.clone() }
+    let s = a.clone()
+    s.push(" ")
+    s.push(b)
+    s
+}
+
+fn sh_join(a: str, b: str) -> str {
+    let s = a.clone()
+    s.push(b)
+    s
+}
+
+fn sh_decl(name: str, value: str) -> Decl {
+    Decl { name: name.clone(), value: value.clone() }
+}
+
+fn sh_is_number(t: str) -> bool {
+    if t.len() == 0 { return false }
+    let b = t.byte(0)
+    if sh_is_digit(b) { return true }
+    (b == 45 || b == 43 || b == 46) && t.len() > 1 && sh_is_digit(t.byte(1))
+}
+
+fn sh_has_unit(t: str) -> bool {
+    t.ends_with("%") || t.ends_with("px") || t.ends_with("em") || t.ends_with("rem")
+        || t.ends_with("pt") || t.ends_with("pc") || t.ends_with("in") || t.ends_with("cm")
+        || t.ends_with("mm") || t.ends_with("ex") || t.ends_with("ch") || t.ends_with("vw")
+        || t.ends_with("vh") || t.ends_with("vmin") || t.ends_with("vmax")
+}
+
+fn sh_is_time(t: str) -> bool {
+    let l = sh_lower(t)
+    l.ends_with("ms") || l.ends_with("s")
+}
+
+// CSS-wide keywords apply to every longhand; expanding them partially would be
+// wrong, so the whole declaration is kept.
+fn sh_is_wide(v: str) -> bool {
+    v == "inherit" || v == "initial" || v == "unset" || v == "revert"
+}
+
+// ---------- value splitting ----------
+
+// Whitespace split that respects quotes (with backslash escapes) and
+// parentheses, so `url("a b")` and `calc(1px + 2px)` stay whole.
+pub fn sh_split_values(value: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let n = value.len()
+    let i: u64 = 0
+    let start: u64 = 0
+    let depth: u64 = 0
+    let quote: u8 = 0
+    let started = false
+    while i < n {
+        let b = value.byte(i)
+        if quote != 0 {
+            if b == 92 {
+                i = i + 1
+            } else if b == quote {
+                quote = 0
+            }
+        } else if b == 34 || b == 39 {
+            quote = b
+            if !started {
+                started = true
+                start = i
+            }
+        } else if b == 40 {
+            depth = depth + 1
+            if !started {
+                started = true
+                start = i
+            }
+        } else if b == 41 {
+            if depth > 0 { depth = depth - 1 }
+        } else if sh_is_space(b) && depth == 0 {
+            if started {
+                out.push(value[start..i].clone())
+                started = false
+            }
+            start = i + 1
+        } else if !sh_is_space(b) && !started {
+            started = true
+            start = i
+        }
+        i = i + 1
+    }
+    if started { out.push(value[start..n].clone()) }
+    out
+}
+
+// ---------- 1-to-4 edge shorthands ----------
+
+fn sh_edge_name(prop: str, side: str) -> str {
+    if prop == "inset" { return side.clone() }
+    if prop == "margin" || prop == "padding" { return sh_join(sh_join(prop, "-"), side) }
+    let kind = if prop == "border-width" { "width" } else if prop == "border-color" { "color" } else { "style" }
+    sh_join(sh_join(sh_join("border-", side), "-"), kind)
+}
+
+// margin/padding/border-{width,color,style}/inset: top, right, bottom, left,
+// with the CSS 1/2/3/4-value fallbacks. More than four values is malformed.
+fn sh_edges(prop: str, value: str) -> Vec<Decl> {
+    let vals = sh_split_values(value)
+    if vals.len() == 0 || vals.len() > 4 { return [sh_decl(prop, value)] }
+    let t = vals[0].clone()
+    let r = if vals.len() > 1 { vals[1].clone() } else { t.clone() }
+    let b = if vals.len() > 2 { vals[2].clone() } else { t.clone() }
+    let l = if vals.len() > 3 { vals[3].clone() } else { r.clone() }
+    [sh_decl(sh_edge_name(prop, "top"), t), sh_decl(sh_edge_name(prop, "right"), r), sh_decl(sh_edge_name(prop, "bottom"), b), sh_decl(sh_edge_name(prop, "left"), l)]
+}
+
+// A one-or-two-value shorthand: gap, overflow.
+fn sh_pair(value: str, name: str, first: str, second: str) -> Vec<Decl> {
+    let vals = sh_split_values(value)
+    if vals.len() == 0 || vals.len() > 2 { return [sh_decl(name, value)] }
+    let a = vals[0].clone()
+    let b = if vals.len() > 1 { vals[1].clone() } else { a.clone() }
+    [sh_decl(first, a), sh_decl(second, b)]
+}
+
+fn sh_gap(value: str) -> Vec<Decl> { sh_pair(value, "gap", "row-gap", "column-gap") }
+fn sh_overflow(value: str) -> Vec<Decl> { sh_pair(value, "overflow", "overflow-x", "overflow-y") }
+
+// ---------- background ----------
+
+fn sh_bg_is_repeat(l: str) -> bool {
+    l == "repeat" || l == "repeat-x" || l == "repeat-y" || l == "no-repeat" || l == "space" || l == "round"
+}
+
+fn sh_bg_is_skip(l: str) -> bool {
+    l == "scroll" || l == "fixed" || l == "local" || l == "cover" || l == "contain" || l == "/"
+}
+
+fn sh_bg_is_image(l: str) -> bool {
+    sh_starts_ci(l, "url(") || l == "none" || l.contains("gradient(")
+}
+
+fn sh_bg_pos_tok(t: str) -> bool {
+    let l = sh_lower(t)
+    if l == "left" || l == "right" || l == "top" || l == "bottom" || l == "center" { return true }
+    if l == "auto" { return true }
+    if t.len() == 0 { return false }
+    let b = t.byte(0)
+    if sh_is_digit(b) { return true }
+    (b == 45 || b == 43) && t.len() > 1 && sh_is_digit(t.byte(1))
+}
+
+// Keeps the colour, image, repeat and position parts; size, attachment and
+// origin are dropped (they have no longhand in this incubator's scope).
+fn sh_background(value: str) -> Vec<Decl> {
+    let vals = sh_split_values(value)
+    let color = ""
+    let image = ""
+    let repeat = ""
+    let pos = ""
+    for v in vals {
+        let l = sh_lower(v)
+        if sh_bg_is_repeat(l) { repeat = sh_append(repeat, v) }
+        else if sh_bg_is_image(l) { image = v.clone() }
+        else if sh_bg_pos_tok(v) { pos = sh_append(pos, v) }
+        else if !sh_bg_is_skip(l) && color.len() == 0 { color = v.clone() }
+        else if !sh_bg_is_skip(l) { return [sh_decl("background", value)] }
+    }
+    if color.len() == 0 && image.len() == 0 && repeat.len() == 0 && pos.len() == 0 {
+        return [sh_decl("background", value)]
+    }
+    let out: Vec<Decl> = []
+    if color.len() > 0 { out.push(sh_decl("background-color", color)) }
+    if image.len() > 0 { out.push(sh_decl("background-image", image)) }
+    if repeat.len() > 0 { out.push(sh_decl("background-repeat", repeat)) }
+    if pos.len() > 0 { out.push(sh_decl("background-position", pos)) }
+    out
+}
+
+// ---------- font ----------
+
+fn sh_size_keyword(t: str) -> bool {
+    let l = sh_lower(t)
+    l == "xx-small" || l == "x-small" || l == "small" || l == "medium" || l == "large"
+        || l == "x-large" || l == "xx-large" || l == "xxx-large" || l == "smaller" || l == "larger"
+}
+
+fn sh_font_size_tok(t: str) -> bool {
+    let npos = 0xFFFFFFFFFFFFFFFF
+    let slash = t.find("/") ?? npos
+    let base = if slash == npos { t } else { t[0..slash] }
+    if sh_size_keyword(base) { return true }
+    if base.len() == 0 { return false }
+    if sh_is_number(base) { return slash != npos || sh_has_unit(base) || base == "0" }
+    false
+}
+
+fn sh_font_style_tok(l: str) -> bool { l == "italic" || l == "oblique" || l == "normal" }
+
+fn sh_font_weight_tok(l: str) -> bool {
+    if l == "bold" || l == "bolder" || l == "lighter" || l == "normal" { return true }
+    l.len() == 3 && sh_is_digit(l.byte(0)) && sh_is_digit(l.byte(1)) && sh_is_digit(l.byte(2))
+}
+
+// [style] [variant] [weight] [stretch] size[/line-height] family. Variant and
+// stretch are dropped; a missing size or family is malformed and passes through.
+fn sh_font(value: str) -> Vec<Decl> {
+    let vals = sh_split_values(value)
+    let k = 0
+    while k < vals.len() && !sh_font_size_tok(vals[k]) {
+        k = k + 1
+    }
+    if k == vals.len() { return [sh_decl("font", value)] }
+    let style = ""
+    let weight = ""
+    for j in 0..k {
+        let l = sh_lower(vals[j])
+        if sh_font_style_tok(l) { style = l.clone() } else if sh_font_weight_tok(l) { weight = l.clone() }
+    }
+    let size_tok = vals[k]
+    let npos = 0xFFFFFFFFFFFFFFFF
+    let slash = size_tok.find("/") ?? npos
+    let size_part = if slash == npos { size_tok } else { size_tok[0..slash] }
+    let family = ""
+    for j in k + 1..vals.len() {
+        family = sh_append(family, vals[j])
+    }
+    if family.len() == 0 { return [sh_decl("font", value)] }
+    let out: Vec<Decl> = []
+    if style.len() > 0 { out.push(sh_decl("font-style", style)) }
+    if weight.len() > 0 { out.push(sh_decl("font-weight", weight)) }
+    out.push(sh_decl("font-size", size_part.clone()))
+    if slash != npos { out.push(sh_decl("line-height", size_tok[slash + 1..].clone())) }
+    out.push(sh_decl("font-family", family))
+    out
+}
+
+// ---------- list-style ----------
+
+fn sh_list_style(value: str) -> Vec<Decl> {
+    let vals = sh_split_values(value)
+    if vals.len() == 0 { return [sh_decl("list-style", value)] }
+    let kind = ""
+    let pos = ""
+    let image = ""
+    for v in vals {
+        let l = sh_lower(v)
+        if l == "inside" || l == "outside" { pos = l.clone() }
+        else if sh_starts_ci(l, "url(") { image = v.clone() }
+        else if l == "none" {
+            kind = "none"
+            image = "none"
+        } else if kind.len() == 0 { kind = v.clone() }
+        else { return [sh_decl("list-style", value)] }
+    }
+    let out: Vec<Decl> = []
+    if kind.len() > 0 { out.push(sh_decl("list-style-type", kind)) }
+    if pos.len() > 0 { out.push(sh_decl("list-style-position", pos)) }
+    if image.len() > 0 { out.push(sh_decl("list-style-image", image)) }
+    out
+}
+
+// ---------- flex / flex-flow ----------
+
+// grow [shrink] [basis], plus none/auto/initial. Omitted parts use the CSS
+// defaults (shrink 1, basis 0%).
+fn sh_flex(value: str) -> Vec<Decl> {
+    let vals = sh_split_values(value)
+    if vals.len() == 0 || vals.len() > 3 { return [sh_decl("flex", value)] }
+    let first = sh_lower(vals[0])
+    if vals.len() == 1 && first == "none" { return [sh_decl("flex-grow", "0"), sh_decl("flex-shrink", "0"), sh_decl("flex-basis", "auto")] }
+    if vals.len() == 1 && first == "auto" { return [sh_decl("flex-grow", "1"), sh_decl("flex-shrink", "1"), sh_decl("flex-basis", "auto")] }
+    if vals.len() == 1 && first == "initial" { return [sh_decl("flex-grow", "0"), sh_decl("flex-shrink", "1"), sh_decl("flex-basis", "auto")] }
+    let grow = ""
+    let shrink = ""
+    let basis = ""
+    let nums: u64 = 0
+    for v in vals {
+        if sh_is_number(v) && nums < 2 {
+            if nums == 0 { grow = v.clone() } else { shrink = v.clone() }
+            nums = nums + 1
+        } else if basis.len() == 0 { basis = v.clone() }
+        else { return [sh_decl("flex", value)] }
+    }
+    if grow.len() == 0 { grow = "0" }
+    if shrink.len() == 0 { shrink = "1" }
+    if basis.len() == 0 { basis = "0%" }
+    [sh_decl("flex-grow", grow), sh_decl("flex-shrink", shrink), sh_decl("flex-basis", basis)]
+}
+
+fn sh_is_direction(l: str) -> bool {
+    l == "row" || l == "row-reverse" || l == "column" || l == "column-reverse"
+}
+
+fn sh_is_wrap(l: str) -> bool { l == "wrap" || l == "nowrap" || l == "wrap-reverse" }
+
+fn sh_flex_flow(value: str) -> Vec<Decl> {
+    let vals = sh_split_values(value)
+    let dir = ""
+    let wrap = ""
+    for v in vals {
+        let l = sh_lower(v)
+        if sh_is_direction(l) && dir.len() == 0 { dir = l.clone() }
+        else if sh_is_wrap(l) && wrap.len() == 0 { wrap = l.clone() }
+        else { return [sh_decl("flex-flow", value)] }
+    }
+    if dir.len() == 0 && wrap.len() == 0 { return [sh_decl("flex-flow", value)] }
+    let out: Vec<Decl> = []
+    if dir.len() > 0 { out.push(sh_decl("flex-direction", dir)) }
+    if wrap.len() > 0 { out.push(sh_decl("flex-wrap", wrap)) }
+    out
+}
+
+// ---------- text-decoration ----------
+
+fn sh_td_line(l: str) -> bool {
+    l == "none" || l == "underline" || l == "overline" || l == "line-through" || l == "blink"
+}
+
+fn sh_td_style(l: str) -> bool {
+    l == "solid" || l == "double" || l == "dotted" || l == "dashed" || l == "wavy"
+}
+
+fn sh_text_decoration(value: str) -> Vec<Decl> {
+    let vals = sh_split_values(value)
+    let line = ""
+    let style = ""
+    let color = ""
+    for v in vals {
+        let l = sh_lower(v)
+        if sh_td_line(l) { line = sh_append(line, l) }
+        else if sh_td_style(l) { style = l.clone() }
+        else { color = v.clone() }
+    }
+    if line.len() == 0 && style.len() == 0 && color.len() == 0 { return [sh_decl("text-decoration", value)] }
+    let out: Vec<Decl> = []
+    if line.len() > 0 { out.push(sh_decl("text-decoration-line", line)) }
+    if style.len() > 0 { out.push(sh_decl("text-decoration-style", style)) }
+    if color.len() > 0 { out.push(sh_decl("text-decoration-color", color)) }
+    out
+}
+
+// ---------- transition / animation ----------
+
+fn sh_timing_tok(l: str) -> bool {
+    l == "ease" || l == "linear" || l == "ease-in" || l == "ease-out" || l == "ease-in-out"
+        || l == "step-start" || l == "step-end" || sh_starts_ci(l, "steps(") || sh_starts_ci(l, "cubic-bezier(")
+}
+
+// Comma-separated transition lists are not expanded (each longhand would need
+// its own list); such a value passes through unchanged.
+fn sh_transition(value: str) -> Vec<Decl> {
+    if value.contains(",") { return [sh_decl("transition", value)] }
+    let vals = sh_split_values(value)
+    let prop = ""
+    let dur = ""
+    let timing = ""
+    let delay = ""
+    for v in vals {
+        let l = sh_lower(v)
+        if sh_is_time(l) {
+            if dur.len() == 0 { dur = v.clone() }
+            else if delay.len() == 0 { delay = v.clone() }
+            else { return [sh_decl("transition", value)] }
+        } else if sh_timing_tok(l) { timing = v.clone() }
+        else if prop.len() == 0 { prop = v.clone() }
+        else { return [sh_decl("transition", value)] }
+    }
+    if prop.len() == 0 && dur.len() == 0 && timing.len() == 0 && delay.len() == 0 { return [sh_decl("transition", value)] }
+    if prop.len() == 0 { prop = "all" }
+    if dur.len() == 0 { dur = "0s" }
+    let out: Vec<Decl> = []
+    out.push(sh_decl("transition-property", prop))
+    out.push(sh_decl("transition-duration", dur))
+    if timing.len() > 0 { out.push(sh_decl("transition-timing-function", timing)) }
+    if delay.len() > 0 { out.push(sh_decl("transition-delay", delay)) }
+    out
+}
+
+fn sh_anim_direction(l: str) -> bool {
+    l == "normal" || l == "reverse" || l == "alternate" || l == "alternate-reverse"
+}
+
+fn sh_anim_fill(l: str) -> bool { l == "none" || l == "forwards" || l == "backwards" || l == "both" }
+fn sh_anim_play(l: str) -> bool { l == "running" || l == "paused" }
+
+// One animation, classified by token shape. Lists with a comma pass through.
+fn sh_animation(value: str) -> Vec<Decl> {
+    if value.contains(",") { return [sh_decl("animation", value)] }
+    let vals = sh_split_values(value)
+    let name = ""
+    let dur = ""
+    let timing = ""
+    let delay = ""
+    let count = ""
+    let dir = ""
+    let fill = ""
+    let play = ""
+    for v in vals {
+        let l = sh_lower(v)
+        if sh_is_time(l) {
+            if dur.len() == 0 { dur = v.clone() }
+            else if delay.len() == 0 { delay = v.clone() }
+            else { return [sh_decl("animation", value)] }
+        } else if sh_timing_tok(l) { timing = v.clone() }
+        else if l == "infinite" || sh_is_number(l) { count = v.clone() }
+        else if sh_anim_direction(l) { dir = l.clone() }
+        else if l == "none" && name.len() == 0 { name = v.clone() }
+        else if sh_anim_fill(l) { fill = l.clone() }
+        else if sh_anim_play(l) { play = l.clone() }
+        else if name.len() == 0 { name = v.clone() }
+        else { return [sh_decl("animation", value)] }
+    }
+    let any = name.len() > 0 || dur.len() > 0 || timing.len() > 0 || delay.len() > 0 || count.len() > 0 || dir.len() > 0 || fill.len() > 0 || play.len() > 0
+    if !any { return [sh_decl("animation", value)] }
+    let out: Vec<Decl> = []
+    if name.len() > 0 { out.push(sh_decl("animation-name", name)) }
+    if dur.len() > 0 { out.push(sh_decl("animation-duration", dur)) }
+    if timing.len() > 0 { out.push(sh_decl("animation-timing-function", timing)) }
+    if delay.len() > 0 { out.push(sh_decl("animation-delay", delay)) }
+    if count.len() > 0 { out.push(sh_decl("animation-iteration-count", count)) }
+    if dir.len() > 0 { out.push(sh_decl("animation-direction", dir)) }
+    if fill.len() > 0 { out.push(sh_decl("animation-fill-mode", fill)) }
+    if play.len() > 0 { out.push(sh_decl("animation-play-state", play)) }
+    out
+}
+
+// ---------- entry point ----------
+
+fn sh_one(d: Decl) -> Vec<Decl> {
+    let name = d.name.clone()
+    let value = d.value.clone()
+    if sh_is_wide(value) { [sh_decl(name, value)] }
+    else if name == "margin" || name == "padding" || name == "border-width" || name == "border-color" || name == "border-style" || name == "inset" { sh_edges(name, value) }
+    else if name == "gap" { sh_gap(value) }
+    else if name == "overflow" { sh_overflow(value) }
+    else if name == "background" { sh_background(value) }
+    else if name == "font" { sh_font(value) }
+    else if name == "list-style" { sh_list_style(value) }
+    else if name == "flex" { sh_flex(value) }
+    else if name == "flex-flow" { sh_flex_flow(value) }
+    else if name == "text-decoration" { sh_text_decoration(value) }
+    else if name == "transition" { sh_transition(value) }
+    else if name == "animation" { sh_animation(value) }
+    else { [sh_decl(name, value)] }
+}
+
+pub fn sh_expand(decls: Vec<Decl>) -> Vec<Decl> {
+    let out: Vec<Decl> = []
+    for d in decls {
+        let expanded = sh_one(d)
+        for e in move expanded {
+            out.push(e)
+        }
+    }
+    out
+}

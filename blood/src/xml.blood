@@ -1,0 +1,400 @@
+namespace megi
+
+// Tolerant XML subset parser producing the engine Dom (src/dom.blood).
+// Handles the prolog, elements, quoted/unquoted attributes, entities, CDATA,
+// comments, declarations, processing instructions, self-closing tags,
+// mismatched end tags (nearest match closes, strays ignored) and raw
+// <script>/<style>. Nothing traps: scans are bounded and slices land on ASCII
+// delimiters only. The result always has a Document at index 0 holding every
+// top-level element and text run. See NOTES.md for documented deviations.
+
+// Longest character reference body accepted between `&` and `;`.
+const xml_max_entity: u64 = 32
+
+fn xml_is_space(b: u8) -> bool {
+    b == ' ' || b == '\t' || b == '\n' || b == '\r'
+}
+
+fn xml_lower_byte(b: u8) -> u8 {
+    if b >= 'A' && b <= 'Z' { b + 32 } else { b }
+}
+
+// Bytes that continue a tag or attribute name. Excluding every delimiter means
+// non-ASCII bytes (>= 0x80) are kept whole inside a name.
+fn xml_is_name_byte(b: u8) -> bool {
+    if xml_is_space(b) { return false }
+    b != '<' && b != '>' && b != '/' && b != '=' && b != '!' && b != '?'
+        && b != '"' && b != '\'' && b != '&' && b != ';'
+}
+
+// Case-insensitive ASCII comparison of `name` against a lower-case literal.
+fn xml_name_is(name: str, lower: str) -> bool {
+    if name.len() != lower.len() { return false }
+    let i = 0
+    while i < name.len() {
+        if xml_lower_byte(name.byte(i)) != lower.byte(i) { return false }
+        i += 1
+    }
+    true
+}
+
+// Cursor over the input plus parallel stacks of open element ids and tag
+// names. Index 0 is always the Document node (tag ""), so a mismatched end tag
+// can never close the document.
+struct XmlParser {
+    src: str,
+    pos: u64,
+    nodes: Vec<u64>,
+    tags: Vec<str>,
+}
+
+fn XmlParser.new(src: str, doc: u64) -> XmlParser {
+    let nodes: Vec<u64> = [doc]
+    let tags: Vec<str> = [""]
+    XmlParser { src: src.clone(), pos: 0, nodes, tags }
+}
+
+fn XmlParser.at_end(p: XmlParser) -> bool {
+    p.pos >= p.src.len()
+}
+
+// Current byte, or NUL past the end (callers guard with `at_end`).
+fn XmlParser.peek(p: XmlParser) -> u8 {
+    if p.pos < p.src.len() { p.src.byte(p.pos) } else { 0 }
+}
+
+fn XmlParser.peek_at(p: XmlParser, off: u64) -> u8 {
+    if off >= p.src.len() - p.pos { return 0 }
+    p.src.byte(p.pos + off)
+}
+
+// Byte-wise prefix test: never slices, so a multi-byte scalar cannot be split.
+fn XmlParser.starts_at(p: XmlParser, s: str) -> bool {
+    if s.len() > p.src.len() - p.pos { return false }
+    let i = 0
+    while i < s.len() {
+        if p.src.byte(p.pos + i) != s.byte(i) { return false }
+        i += 1
+    }
+    true
+}
+
+fn XmlParser.skip_ws(mut p: XmlParser) {
+    while !p.at_end() && xml_is_space(p.peek()) {
+        p.pos += 1
+    }
+}
+
+fn XmlParser.current(p: XmlParser) -> u64 {
+    p.nodes[p.nodes.len() - 1]
+}
+
+// Close the nearest open element named `name`, ignoring strays. The document
+// at index 0 is never closed.
+fn XmlParser.close(mut p: XmlParser, name: str) {
+    let i = p.tags.len()
+    while i > 1 {
+        i -= 1
+        if p.tags[i] == name {
+            while p.tags.len() > i {
+                let _ = p.nodes.pop() ?? 0
+                let _ = p.tags.pop() ?? ""
+            }
+            return
+        }
+    }
+}
+
+fn XmlParser.read_name(mut p: XmlParser) -> str {
+    let start = p.pos
+    while !p.at_end() && xml_is_name_byte(p.peek()) {
+        p.pos += 1
+    }
+    p.src[start..p.pos].clone()
+}
+
+fn XmlParser.skip_until_byte(mut p: XmlParser, b: u8) {
+    while !p.at_end() {
+        let c = p.peek()
+        p.pos += 1
+        if c == b { return }
+    }
+}
+
+fn XmlParser.skip_comment(mut p: XmlParser) {
+    p.pos += 4
+    while !p.at_end() {
+        if p.starts_at("-->") {
+            p.pos += 3
+            return
+        }
+        p.pos += 1
+    }
+}
+
+fn XmlParser.skip_pi(mut p: XmlParser) {
+    p.pos += 2
+    while !p.at_end() {
+        if p.starts_at("?>") {
+            p.pos += 2
+            return
+        }
+        p.pos += 1
+    }
+}
+
+fn XmlParser.parse_text(mut p: XmlParser, mut d: Dom) {
+    let start = p.pos
+    while !p.at_end() && p.peek() != '<' {
+        p.pos += 1
+    }
+    if p.pos == start { return }
+    let text = xml_decode_entities(p.src[start..p.pos])
+    if text.len() > 0 {
+        let _ = Dom.add_text(mut d, text, p.current())
+    }
+}
+
+fn XmlParser.parse_cdata(mut p: XmlParser, mut d: Dom) {
+    p.pos += 9
+    let start = p.pos
+    while !p.at_end() && !p.starts_at("]]>") {
+        p.pos += 1
+    }
+    if p.pos > start {
+        let _ = Dom.add_text(mut d, p.src[start..p.pos].clone(), p.current())
+    }
+    if p.starts_at("]]>") {
+        p.pos += 3
+    }
+}
+
+// Parse attributes until `>` (returns false: the element stays open) or `/>`
+// (returns true: the element is closed). EOF also returns true so nothing is
+// left open. Missing values, stray bytes and unquoted values are tolerated.
+fn XmlParser.parse_attrs(mut p: XmlParser, mut d: Dom, id: u64) -> bool {
+    while !p.at_end() {
+        p.skip_ws()
+        if p.at_end() { return true }
+        if p.peek() == '>' {
+            p.pos += 1
+            return false
+        }
+        if p.starts_at("/>") {
+            p.pos += 2
+            return true
+        }
+        let name = p.read_name()
+        if name.len() == 0 {
+            p.pos += 1
+            continue
+        }
+        p.skip_ws()
+        let value = ""
+        if !p.at_end() && p.peek() == '=' {
+            p.pos += 1
+            p.skip_ws()
+            value = p.read_attr_value()
+        }
+        Dom.set_attr(mut d, id, name, value)
+    }
+    true
+}
+
+fn XmlParser.read_attr_value(mut p: XmlParser) -> str {
+    if p.at_end() { return "" }
+    let q = p.peek()
+    if q == '"' || q == '\'' {
+        p.pos += 1
+        let start = p.pos
+        while !p.at_end() && p.peek() != q {
+            p.pos += 1
+        }
+        let raw = p.src[start..p.pos]
+        if !p.at_end() { p.pos += 1 }
+        return xml_decode_entities(raw)
+    }
+    let start = p.pos
+    while !p.at_end() && !xml_is_space(p.peek()) && p.peek() != '>' && !p.starts_at("/>") {
+        p.pos += 1
+    }
+    xml_decode_entities(p.src[start..p.pos])
+}
+
+fn XmlParser.parse_start_tag(mut p: XmlParser, mut d: Dom) {
+    p.pos += 1
+    let name = p.read_name()
+    if name.len() == 0 {
+        // A stray `<`: keep it as text and move on.
+        let _ = Dom.add_text(mut d, "<", p.current())
+        return
+    }
+    let id = Dom.add(mut d, .Element, name.clone(), p.current())
+    if p.parse_attrs(mut d, id) { return }
+    p.nodes.push(id)
+    p.tags.push(name.clone())
+    if xml_name_is(name, "script") || xml_name_is(name, "style") {
+        p.parse_raw(mut d, name, id)
+    }
+}
+
+fn XmlParser.parse_end_tag(mut p: XmlParser) {
+    p.pos += 2
+    p.skip_ws()
+    let name = p.read_name()
+    p.skip_until_byte('>')
+    if name.len() > 0 {
+        p.close(name)
+    }
+}
+
+// True when the cursor sits on the end tag matching `name` (case-insensitive,
+// followed by white space, `>` or `/`).
+fn XmlParser.at_raw_end(p: XmlParser, name: str) -> bool {
+    if !p.starts_at("</") { return false }
+    let i = 0
+    while i < name.len() {
+        if xml_lower_byte(p.peek_at(i + 2)) != xml_lower_byte(name.byte(i)) { return false }
+        i += 1
+    }
+    let after = p.peek_at(name.len() + 2)
+    xml_is_space(after) || after == '>' || after == '/'
+}
+
+// Raw text for <script>/<style>: everything up to the matching end tag becomes
+// one text node, with no entity decoding. An unterminated element keeps the
+// rest of the input as text.
+fn XmlParser.parse_raw(mut p: XmlParser, mut d: Dom, name: str, id: u64) {
+    let start = p.pos
+    while !p.at_end() && !p.at_raw_end(name) {
+        p.pos += 1
+    }
+    if p.pos > start {
+        let _ = Dom.add_text(mut d, p.src[start..p.pos].clone(), id)
+    }
+}
+
+fn XmlParser.parse_node(mut p: XmlParser, mut d: Dom) {
+    if p.peek() != '<' {
+        p.parse_text(mut d)
+        return
+    }
+    if p.starts_at("<!--") {
+        p.skip_comment()
+        return
+    }
+    if p.starts_at("<![CDATA[") {
+        p.parse_cdata(mut d)
+        return
+    }
+    if p.starts_at("<!") {
+        p.skip_until_byte('>')
+        return
+    }
+    if p.starts_at("<?") {
+        p.skip_pi()
+        return
+    }
+    if p.starts_at("</") {
+        p.parse_end_tag()
+        return
+    }
+    p.parse_start_tag(mut d)
+}
+
+fn xml_digit(b: u8) -> u64 {
+    if b >= '0' && b <= '9' { return (b - '0').to_u64() }
+    if b >= 'a' && b <= 'f' { return (b - 'a').to_u64() + 10 }
+    if b >= 'A' && b <= 'F' { return (b - 'A').to_u64() + 10 }
+    16
+}
+
+// Position of the `;` ending a reference that starts at `from`, or 0 when the
+// run is too long or hits a delimiter first.
+fn xml_find_semi(s: str, from: u64) -> u64 {
+    let i = from
+    while i < s.len() && i - from < xml_max_entity {
+        let b = s.byte(i)
+        if b == ';' { return i }
+        if xml_is_space(b) || b == '&' || b == '<' { return 0 }
+        i += 1
+    }
+    0
+}
+
+// Digits in `radix`; the digit cap keeps the accumulator far from overflow.
+fn xml_parse_radix(v: str, radix: u64, max_digits: u64) -> Option<u64> {
+    if v.len() == 0 || v.len() > max_digits { return .None }
+    let n: u64 = 0
+    let i = 0
+    while i < v.len() {
+        let d = xml_digit(v.byte(i))
+        if d >= radix { return .None }
+        n = n * radix + d
+        i += 1
+    }
+    .Some(n)
+}
+
+// Decode one reference body (the text between `&` and `;`).
+fn xml_entity(ent: str) -> Option<str> {
+    if ent == "amp" { return .Some("&") }
+    if ent == "lt" { return .Some("<") }
+    if ent == "gt" { return .Some(">") }
+    if ent == "quot" { return .Some("\"") }
+    if ent == "apos" { return .Some("'") }
+    if ent.starts_with("#") {
+        let cp: Option<u64> = if ent.len() > 1 && (ent.byte(1) == 'x' || ent.byte(1) == 'X') {
+            xml_parse_radix(ent[2..], 16, 6)
+        } else {
+            xml_parse_radix(ent[1..], 10, 8)
+        }
+        // Valid scalar: non-zero, at most U+10FFFF and not a surrogate.
+        if cp is .Some(n) {
+            if n > 0 && n <= 0x10FFFF && (n < 0xD800 || n > 0xDFFF) {
+                return .Some(std.text.from_scalar(n.to_u32()))
+            }
+        }
+    }
+    .None
+}
+
+// Decode the five predefined entities plus `&#N;`/`&#xN;` in `s`. Unknown or
+// invalid references are kept verbatim. Runs are copied whole, so multi-byte
+// UTF-8 scalars are never split.
+fn xml_decode_entities(s: str) -> str {
+    let out = ""
+    let start = 0
+    let i = 0
+    while i < s.len() {
+        if s.byte(i) != '&' {
+            i += 1
+            continue
+        }
+        let semi = xml_find_semi(s, i + 1)
+        let decoded: Option<str> = if semi == 0 { .None } else { xml_entity(s[i + 1..semi]) }
+        if decoded is .Some(v) {
+            out.push(s[start..i].clone())
+            out.push(v)
+            i = semi + 1
+            start = i
+        } else {
+            i += 1
+        }
+    }
+    out.push(s[start..].clone())
+    out
+}
+
+// Parse `input` into a fresh Dom. The root is a Document node (index 0); every
+// top-level element and text run is attached to it, so several roots are all
+// kept. Never traps: malformed input just yields fewer nodes.
+pub fn xml_parse(input: str) -> Dom {
+    let d = Dom.new()
+    let doc = Dom.add(mut d, .Document, "", NO_PARENT)
+    let p = XmlParser.new(input, doc)
+    while !p.at_end() {
+        p.parse_node(mut d)
+    }
+    d
+}
