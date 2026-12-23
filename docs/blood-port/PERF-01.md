@@ -1,6 +1,6 @@
 # PERF-01 · Rendimiento del motor Blood
 
-**Fecha:** 2026-12-23 · **Binario:** `/tmp/opencode/megi-perf` (un solo `tools/blood1 build -o`) · **Máquina:** 20 núcleos, 15 GB.
+**Fecha:** 2026-12-23 · **Binario:** `/tmp/opencode/cruor-perf` (un solo `tools/blood1 build -o`) · **Máquina:** 20 núcleos, 15 GB.
 
 **Método.** 8 fixtures de `blood/fixtures`, 1 calentamiento + 5 ejecuciones por (fixture, ancho). Tiempo de pared con `perf_counter`; RSS pico con `getrusage(RUSAGE_CHILDREN).ru_maxrss` (`/usr/bin/time` no existe aquí). `--dump` (parse + CSS + layout + volcado de cajas) se usa como descomposición del front-end.
 

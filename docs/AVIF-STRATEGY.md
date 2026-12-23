@@ -8,7 +8,7 @@
 Autorizar **`avif-rust` 0.3** (MIT, Rust puro, `rust-version = 1.88` ≤ MSRV 1.91, sin C/FFI) **únicamente como decodificador de imagen AVIF de bajo nivel** en `crates/image`.
 
 - La dependencia expone `decode_bytes(&[u8]) -> ImageBuffer { width, height, rgba }` y se usa **sólo** para convertir el contenedor HEIF/AVIF + AV1 en píxeles RGBA8.
-- Megi conserva la propiedad de: detección por firma (`ftyp` + marca `avif`/`avis`), límites anti-DoS propios (bytes de entrada, píxeles totales, dimensiones), errores tipados (`ImageError`), integración con `RgbaImage`, `detect_format`, el pipeline de `<img>`/`background-image` y el reporte de warnings.
+- Cruor conserva la propiedad de: detección por firma (`ftyp` + marca `avif`/`avis`), límites anti-DoS propios (bytes de entrada, píxeles totales, dimensiones), errores tipados (`ImageError`), integración con `RgbaImage`, `detect_format`, el pipeline de `<img>`/`background-image` y el reporte de warnings.
 - El resto de formatos siguen deconstruyéndose desde cero; esta ADR **no** autoriza dependencias para PNG/JPEG/GIF/WebP ni para codificación AVIF.
 - Feature-gate: ninguno. Es codificación de formato de imagen, no una capacidad opcional del motor.
 

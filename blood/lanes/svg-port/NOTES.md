@@ -1,10 +1,10 @@
-# svg-port: Rust `megi-svg` -> Blood
+# svg-port: Rust `cruor-svg` -> Blood
 
-Namespace: **`megi_svg`** (the oracle crate is `megi-svg`; the lane package is
-`megi_svg_port`). Files live at the lane root, like the other
+Namespace: **`cruor_svg`** (the oracle crate is `cruor-svg`; the lane package is
+`cruor_svg_port`). Files live at the lane root, like the other
 `blood/lanes/*` packages. The lane has no package dependencies: the XML, CSS,
 path, colour, gradient, pattern and raster layers are self-contained, and the
-two workspace dependencies of the oracle (`megi-fonts`, `megi-image`) are
+two workspace dependencies of the oracle (`cruor-fonts`, `cruor-image`) are
 replaced by local contracts (`fonts.blood`, the `RgbaImage` contract in
 `lib.blood`).
 
@@ -48,7 +48,7 @@ expected values, except where a deviation is documented below.
 | `raster_paint.blood` | `src/raster/paint.rs` |
 | `raster_text.blood` | `src/raster/text.rs` |
 | `raster_tests.blood`, `raster_shape_tests.blood` | `src/raster/tests.rs`, `src/raster/shape_tests.rs` |
-| `fonts.blood`, `math.blood`, `text_units.blood` | new: stand-ins for `megi-fonts`, `f32`/`std::f32` and `char`/`str`/`usize` facilities |
+| `fonts.blood`, `math.blood`, `text_units.blood` | new: stand-ins for `cruor-fonts`, `f32`/`std::f32` and `char`/`str`/`usize` facilities |
 | `fixtures.blood`, `test_support.blood`, `*_tests.blood` | `tests/` (fixtures inlined as constants; shared helpers prefixed `ts_`) |
 
 `document_build.blood`, `document_shapes.blood`, `document_style.blood` and the
@@ -133,20 +133,20 @@ exists.
   depends on the image crate; this lane produces `SvgImage`/`RgbaImage`
   buffers only.
 - **Timing/tracing is not ported.** `render_svg_inner` drops the
-  `std::time::Instant` measurements and the `MEGI_SVG_TRACE` environment
+  `std::time::Instant` measurements and the `CRUOR_SVG_TRACE` environment
   variable (no environment access in this lane).
 - **`std::error::Error` is not implemented.** `SvgError.describe` reproduces
   the `Display` text.
 - **Invalid UTF-8 cannot be reported.** The oracle rejects non-UTF-8 bytes in
   `xml::parse_document`; Blood `str` input is valid UTF-8 by construction.
-- **Fonts are a deterministic fallback.** `megi-fonts` is replaced by the
+- **Fonts are a deterministic fallback.** `cruor-fonts` is replaced by the
   contract in `fonts.blood`: `rasterize_char` paints a solid rectangle and
   `shape` returns advance-only metrics (`FontDatabase.advance_ratio`). Text
   layout and rasterization are ported, but exact glyph shapes differ from the
   oracle. The `tests/font_parameter.rs` integration tests (caller-supplied
   font database, bundled-family stability) are therefore not ported: they
   assert real font metrics that the fallback cannot reproduce.
-- **`megi-image` is a local contract.** `RgbaImage::new` validates the buffer
+- **`cruor-image` is a local contract.** `RgbaImage::new` validates the buffer
   length and `SvgImage.into_rgba_image` maps failure to
   `SvgError.Internal`; the oracle delegates to the image crate.
 - **SMIL value application takes a snapshot.** The Rust oracle reads the

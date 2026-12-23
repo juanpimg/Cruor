@@ -1,19 +1,19 @@
 #!/usr/bin/env python3
-"""Measure visual parity between Megi and a reference engine on *live* URLs.
+"""Measure visual parity between Cruor and a reference engine on *live* URLs.
 
 The versioned snapshots under ``tests/fixtures/real-sites/`` keep the absolute
 resource paths of the pages they were captured from (``/static/styles/app_*.css``),
 so under ``file://`` those stylesheets resolve outside the tree and neither engine
 loads them: a snapshot comparison measures two *unstyled* renders. This tool
 compares the live pages instead, where every resource resolves, so the metric means
-"how close is Megi to Chrome on the page as published".
+"how close is Cruor to Chrome on the page as published".
 
 Usage:
     python3 tools/live_parity.py --out /tmp/live-parity            # whole manifest
     python3 tools/live_parity.py --out DIR --site hn --site rust   # a few ids
     python3 tools/live_parity.py --out DIR --json DIR/report.json --markdown DIR/report.md
 
-Megi renders with ``--system-fonts`` by default so both engines resolve the same
+Cruor renders with ``--system-fonts`` by default so both engines resolve the same
 families; ``--bundled-fonts`` measures the hermetic font database instead (the two
 numbers answer different questions and are not comparable).
 
@@ -60,14 +60,14 @@ def sites(manifest: Path) -> list[dict]:
     return [site for site in document.get("site", []) if site.get("url")]
 
 
-def tile_heat(megi: Path, chrome: Path) -> list[dict]:
+def tile_heat(cruor: Path, chrome: Path) -> list[dict]:
     """Mean absolute difference per tile, worst first.
 
     The page is cut into ``TILE_COLUMNS`` x ``TILE_ROWS`` cells and each cell gets
     the mean ``max(|dR|, |dG|, |dB|)`` over its pixels, so a report points at the
     region that diverges instead of only saying "12 % of the page differs".
     """
-    with Image.open(megi) as left, Image.open(chrome) as right:
+    with Image.open(cruor) as left, Image.open(chrome) as right:
         a = left.convert("RGB")
         b = right.convert("RGB")
     if a.size != b.size:
@@ -101,8 +101,8 @@ def tile_heat(megi: Path, chrome: Path) -> list[dict]:
     return tiles
 
 
-def megi_capture(source: str, destination: Path, system_fonts: bool = True) -> dict:
-    """Render ``source`` with Megi's release binary and return its ``--json`` payload."""
+def cruor_capture(source: str, destination: Path, system_fonts: bool = True) -> dict:
+    """Render ``source`` with Cruor's release binary and return its ``--json`` payload."""
     destination.parent.mkdir(parents=True, exist_ok=True)
     command = [
         str(RENDER),
@@ -114,7 +114,7 @@ def megi_capture(source: str, destination: Path, system_fonts: bool = True) -> d
         str(HEIGHT),
         "--json",
         # Chrome loads the pages with a cookie jar, so the reference capture sees
-        # the consent banners and personalisation a fresh profile would get. Megi's
+        # the consent banners and personalisation a fresh profile would get. Cruor's
         # jar is per render and starts empty, which is the same starting state.
         "--cookies",
     ]
@@ -130,7 +130,7 @@ def megi_capture(source: str, destination: Path, system_fonts: bool = True) -> d
     )
     if not destination.is_file():
         raise RuntimeError(
-            f"megi render produced no PNG (exit {process.returncode}): "
+            f"cruor render produced no PNG (exit {process.returncode}): "
             f"{process.stderr.strip()[:400]}"
         )
     try:
@@ -170,7 +170,7 @@ def chrome_capture(source: str, destination: Path, chrome: str) -> None:
 
 
 #: Markers of a bot wall in the reference browser. Chrome headless gets challenged where a
-#: normal visit does not (phoronix.com served a Cloudflare interstitial, so Megi's faithful
+#: normal visit does not (phoronix.com served a Cloudflare interstitial, so Cruor's faithful
 #: render scored 23 % "wrong" against a page that was never the real one). A site whose
 #: reference capture is a challenge cannot measure parity and is reported as skipped.
 CHALLENGE_MARKERS = (
@@ -185,7 +185,7 @@ CHALLENGE_MARKERS = (
     "cf-challenge",
     "captcha-delivery.com",
     # Anubis (Techaro) proof-of-work wall: docs.fedoraproject.org and
-    # wiki.archlinux.org answer Chrome with it while Megi gets the real page.
+    # wiki.archlinux.org answer Chrome with it while Cruor gets the real page.
     "acceso denegado",
     "access denied: error code",
     "anubis from techaro",
@@ -222,9 +222,9 @@ def measure(site: dict, out: Path, chrome: str, threshold: int, system_fonts: bo
     """Capture both engines for one site and return its parity entry."""
     site_id = str(site["id"])
     source = str(site["url"])
-    megi_png = out / f"{site_id}-megi.png"
+    cruor_png = out / f"{site_id}-cruor.png"
     chrome_png = out / f"{site_id}-chrome.png"
-    payload = megi_capture(source, megi_png, system_fonts)
+    payload = cruor_capture(source, cruor_png, system_fonts)
     chrome_capture(source, chrome_png, chrome)
     blocked = challenge_page(source, chrome)
     if blocked is not None:
@@ -238,10 +238,10 @@ def measure(site: dict, out: Path, chrome: str, threshold: int, system_fonts: bo
     entry = {
         "id": site_id,
         "url": source,
-        **compare_images(megi_png, chrome_png, threshold),
+        **compare_images(cruor_png, chrome_png, threshold),
     }
-    side_by_side(megi_png, chrome_png, out / f"{site_id}-side.png")
-    entry["worst_tiles"] = tile_heat(megi_png, chrome_png)[:4]
+    side_by_side(cruor_png, chrome_png, out / f"{site_id}-side.png")
+    entry["worst_tiles"] = tile_heat(cruor_png, chrome_png)[:4]
     entry["display_items"] = payload.get("display_items")
     entry["warnings"] = len(payload.get("warnings", []) or [])
     return entry
@@ -287,7 +287,7 @@ def main(argv: list[str]) -> int:
     args = parser.parse_args(argv)
 
     if not RENDER.is_file():
-        print(f"live_parity: missing {RENDER} (cargo build --release -p megi-render)", file=sys.stderr)
+        print(f"live_parity: missing {RENDER} (cargo build --release -p cruor-render)", file=sys.stderr)
         return 2
     if shutil.which(args.chrome) is None:
         print(f"live_parity: no reference browser named {args.chrome!r}", file=sys.stderr)

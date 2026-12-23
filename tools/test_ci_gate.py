@@ -57,7 +57,7 @@ class CargoTreeGateTests(unittest.TestCase):
         # No command line may negate a piped `cargo tree` (comments explaining
         # the old failure mode are fine).
         self.assertNotRegex(text, r"(?m)^\s*!\s*cargo tree\b")
-        self.assertIn('tree="$(cargo tree -p megi-webview --no-default-features -e normal)"', text)
+        self.assertIn('tree="$(cargo tree -p cruor-webview --no-default-features -e normal)"', text)
         self.assertIn("set -o pipefail", text)
         # The grep that enforces the policy must read the captured output, not a pipe.
         self.assertRegex(

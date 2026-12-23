@@ -1,7 +1,7 @@
-# fonts-port: Rust `megi-fonts` -> Blood
+# fonts-port: Rust `cruor-fonts` -> Blood
 
-Namespace: **`megi_fonts`** (the oracle crate is `megi-fonts`; the lane package
-is `megi_fonts_port`). Files live at the lane root, like the other
+Namespace: **`cruor_fonts`** (the oracle crate is `cruor-fonts`; the lane package
+is `cruor_fonts_port`). Files live at the lane root, like the other
 `blood/lanes/*` packages.
 
 Scope: the font engine that does not belong to a blocked dependency - the
@@ -52,7 +52,7 @@ types and a native Blood implementation where the engine needs it:
 | `fallback_chain.blood` | `db/query.rs` (`fallback_chain`, `cached_fallback_chain`) + `LastFallbackChain` |
 | `identity.blood` | `db/load.rs` (`identity_sample`, `identity_digest`, file identity) |
 | `font_tree.blood` | `db/font_cache.rs` (paths, `dedup_roots`, `cache_roots`, `fingerprint`, `standard_roots`, file classification) |
-| `font_cache.blood` | `db/font_cache.rs` (`MEGIFNT2` reader/writer, `load`, `store`, `default_path`) |
+| `font_cache.blood` | `db/font_cache.rs` (`CRUORFNT2` reader/writer, `load`, `store`, `default_path`) |
 | `font.blood` | `font.rs` (`Font`, size/metrics/glyph/measure, direction runs) |
 | `shape.blood` | `db/shape.rs` (`font`, `font_by_ref`, `metrics`, `shape`, `rasterize_*`, `resolve`, decoration) + `font.rs` `shape`/`shape_segment` |
 | `outline.blood` | outline geometry stand-in (flattening, bounds) |

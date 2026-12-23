@@ -9,7 +9,7 @@ edit or depend on any private helper of the image module.
 
 | File | Lines | Contents |
 | --- | --- | --- |
-| `qoi.blood` | 141 | The decoder, namespace `megi`. |
+| `qoi.blood` | 141 | The decoder, namespace `cruor`. |
 | `qoi_tests.blood` | 99 | `test` blocks with handcrafted hex fixtures. |
 | `NOTES.md` | this file | Decisions and assumptions. |
 

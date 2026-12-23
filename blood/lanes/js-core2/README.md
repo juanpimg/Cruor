@@ -1,7 +1,7 @@
 # js-core2: JavaScript subset interpreter in Blood
 
 A tree-walking interpreter for a useful subset of JavaScript, written in
-Blood as part of the Megi-to-Blood migration. It is a library package: the
+Blood as part of the Cruor-to-Blood migration. It is a library package: the
 host embeds it through `run(src) -> Interp` and reads `Interp.printed` (host
 output), `Interp.last` (last expression value) and `Interp.error` (uncaught
 throw). Convenience entry points are `eval_value`, `eval_number`, `eval_text`

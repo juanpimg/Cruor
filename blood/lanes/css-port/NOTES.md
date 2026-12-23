@@ -1,6 +1,6 @@
-# css-port: Rust `megi-css` -> Blood
+# css-port: Rust `cruor-css` -> Blood
 
-Namespace: **`megi_css`**. Lane package `megi_css_port` (files at the lane root).
+Namespace: **`cruor_css`**. Lane package `cruor_css_port` (files at the lane root).
 
 Rust oracle: `crates/css` (183 `.rs` files, ~42.9k lines including tests).
 Every Rust unit test of a ported module is ported 1:1 with the same cases
@@ -110,12 +110,12 @@ tests).
 
 ## Vendored core DOM
 
-`selector`, `query` and `state` operate over `megi_core::Document`/`NodeId`.
+`selector`, `query` and `state` operate over `cruor_core::Document`/`NodeId`.
 The library files of the completed core port (21 `.blood` files, no tests) are
-copied into this lane unmodified, under their `megi_core` namespace, exactly
+copied into this lane unmodified, under their `cruor_core` namespace, exactly
 like `html-port` does. They are upstream copies, not part of this port's size
 accounting; `core-port` keeps its own 120-test suite. Main-engine files
-qualify them as `megi_core.Document` etc. (Blood has no `use` imports).
+qualify them as `cruor_core.Document` etc. (Blood has no `use` imports).
 
 ## Ownership-model changes (forced by Blood)
 

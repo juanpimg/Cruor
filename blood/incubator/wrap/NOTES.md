@@ -1,7 +1,7 @@
 # wrap: pure line-breaking helpers
 
 Greedy line breaking and break opportunities over plain widths and `str`
-bytes. Blood 0.0.19, namespace `megi`. No Canvas, no Dom, no imports.
+bytes. Blood 0.0.19, namespace `cruor`. No Canvas, no Dom, no imports.
 
 ## Files
 

@@ -1,7 +1,7 @@
-# bench-port: Rust `megi-bench` -> Blood
+# bench-port: Rust `cruor-bench` -> Blood
 
-Namespace: **`megi_bench`** (the oracle crate is `megi-bench`; the lane package
-is `megi_bench_port`). Files live at the lane root, like the other
+Namespace: **`cruor_bench`** (the oracle crate is `cruor-bench`; the lane package
+is `cruor_bench_port`). Files live at the lane root, like the other
 `blood/lanes/*` packages.
 
 Rust oracle: `crates/bench` (a binary crate: CLI, runner, report, fixture
@@ -49,7 +49,7 @@ generators and one registry module per workload family).
 `main.rs` (process args + `ExitCode`), `build.rs` (rustc banner) and the
 `benches/{backdrop,effects,fonts,image,parallel,real_sites}.rs` registries are
 not part of this lane: the first two are process concerns, the rest build
-engine types (`DisplayItem`, `Pixmap`, `FontDatabase`, threads, `megi_render`)
+engine types (`DisplayItem`, `Pixmap`, `FontDatabase`, threads, `cruor_render`)
 that live in their own crates. `docs/PERFORMANCE.md` rows for them stay with
 those subsystems.
 
@@ -127,7 +127,7 @@ directly.
    runtime is a separate engine crate.
 3. `png.rs` `committed_image_fixtures_decode_to_rgba` and
    `webp_lossy_bench_fixtures_decode_deterministically`: decode committed
-   image fixtures through `megi-image`; no decoder or fixtures in this lane.
+   image fixtures through `cruor-image`; no decoder or fixtures in this lane.
 4. `parallel.rs` `parallel_benchmark_paths_match_sequential_outputs` (and
    the whole parallel registry): threads and the parallel plan are outside
    the requested groups.

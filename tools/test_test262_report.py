@@ -25,7 +25,7 @@ def make_report(status: str = "PASS") -> dict:
     counts = {field: 0 for field in ("pass", "fail", "timeout", "notrun", "skip", "error")}
     counts[test262_report.COUNT_FIELD[status]] = 1
     return {
-        "schema": "megi-test262-report/1",
+        "schema": "cruor-test262-report/1",
         "epoch": {"manifest_sha256": "a" * 64, "scope": SCOPE},
         "run_info": {"harness": "stub", "scope": SCOPE, "source": "stub",
                      "revision": "b0f0d0972a66d8d35665c16edba725889faef15b",

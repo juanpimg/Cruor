@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Build a Markdown/JSON parity report from *-megi.png / *-chrome.png pairs.
+"""Build a Markdown/JSON parity report from *-cruor.png / *-chrome.png pairs.
 
 No Rust compilation and no browser automation: it consumes captures produced
 separately (see docs/VISUAL-PARITY.md) and reuses tools/visual_parity.py.
@@ -21,34 +21,34 @@ except ModuleNotFoundError:  # imported as tools.visual_parity_report from the r
     sys.path.insert(0, str(Path(__file__).resolve().parent))
     from visual_parity import compare_images
 
-SUFFIXES = ("megi", "chrome")
+SUFFIXES = ("cruor", "chrome")
 
 
 def discover(directory: Path, sites: list[str] | None = None) -> list[tuple[str, Path, Path]]:
-    """Return (site, megi_png, chrome_png) pairs found in ``directory``."""
+    """Return (site, cruor_png, chrome_png) pairs found in ``directory``."""
     if not directory.is_dir():
         raise ValueError(f"not a directory: {directory}")
     pairs: list[tuple[str, Path, Path]] = []
     names = sites or sorted(
-        path.name[: -len("-megi.png")]
-        for path in directory.glob("*-megi.png")
+        path.name[: -len("-cruor.png")]
+        for path in directory.glob("*-cruor.png")
     )
     for site in names:
-        megi = directory / f"{site}-megi.png"
+        cruor = directory / f"{site}-cruor.png"
         chrome = directory / f"{site}-chrome.png"
-        if not megi.is_file() or not chrome.is_file():
-            raise ValueError(f"missing capture pair for {site}: {megi.name} / {chrome.name}")
-        pairs.append((site, megi, chrome))
+        if not cruor.is_file() or not chrome.is_file():
+            raise ValueError(f"missing capture pair for {site}: {cruor.name} / {chrome.name}")
+        pairs.append((site, cruor, chrome))
     if not pairs:
-        raise ValueError(f"no *-megi.png captures in {directory}")
+        raise ValueError(f"no *-cruor.png captures in {directory}")
     return pairs
 
 
 def build_report(directory: Path, sites: list[str] | None = None, threshold: int = 16) -> dict:
     """Compute the metrics for every discovered capture pair."""
     report: dict[str, dict] = {}
-    for site, megi, chrome in discover(directory, sites):
-        report[site] = compare_images(megi, chrome, threshold)
+    for site, cruor, chrome in discover(directory, sites):
+        report[site] = compare_images(cruor, chrome, threshold)
     return report
 
 
@@ -70,7 +70,7 @@ def markdown(report: dict) -> str:
 
 def main(argv: list[str]) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("directory", type=Path, help="directory with *-megi.png / *-chrome.png")
+    parser.add_argument("directory", type=Path, help="directory with *-cruor.png / *-chrome.png")
     parser.add_argument("--site", action="append", help="site name (may be repeated)")
     parser.add_argument("--threshold", type=int, default=16)
     parser.add_argument("--json", type=Path, help="write JSON report")

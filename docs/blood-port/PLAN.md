@@ -1,4 +1,4 @@
-# Megi en Blood: plan maestro y workflow
+# Cruor en Blood: plan maestro y workflow
 
 Este documento es el índice operativo del proyecto. La rama de trabajo es
 `blood-port` (worktree aislado); `main` y la rama `blood` del remoto son lo
@@ -6,7 +6,7 @@ Este documento es el índice operativo del proyecto. La rama de trabajo es
 
 ## Destino
 
-1. Las 20 piezas de Megi como paquetes Blood con el mismo DAG.
+1. Las 20 piezas de Cruor como paquetes Blood con el mismo DAG.
 2. El puente con Rust apagado y borrado.
 3. Misma conformidad: html5lib, WPT (allowlist 0), test262, 100/100 sitios.
 4. Rendimiento igual o mejor que la línea base Rust, medido.
@@ -18,7 +18,7 @@ Este documento es el índice operativo del proyecto. La rama de trabajo es
 | Ola | Contenido | Puerta |
 |---|---|---|
 | 0 | Cimientos: workspace, puente ABI, arnés oráculo, CI, registro | Puente y vertical funcionando |
-| 1 | Núcleo: `core`, `display`, `sandbox`, `test_harness`, `bench`, `fonts` | Megi construye con el núcleo Blood |
+| 1 | Núcleo: `core`, `display`, `sandbox`, `test_harness`, `bench`, `fonts` | Cruor construye con el núcleo Blood |
 | 2 | Analizadores y datos: `html`, `css`, `svg`, `image` | html5lib y suite CSS al nivel del oráculo |
 | 3 | Motor: `layout`, `paint`, `raster`, `render` | PNG dorados idénticos o justificados |
 | 4 | Anfitrión: `net`, `js`, `js-native`, `webview`, `browser`, shell | test262 y WPT |
@@ -65,7 +65,7 @@ Estado: **100 %** (20 de 20 piezas cerradas). El motor Blood es el único motor;
 el árbol Rust se ha retirado a `crates/_retired/`. Verificación: `blood check` + `blood build` + `blood test` (1895/1895) verdes.
 el árbol Rust se ha retirado a `crates/_retired/`.
 funciona y se mide con Chrome, pero todavía no sustituye a ninguna pieza de
-Megi.
+Cruor.
 
 ## Documentos
 

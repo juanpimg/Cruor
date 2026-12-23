@@ -6,7 +6,7 @@ values. All traversals are iterative.
 
 ## Files
 
-- `gc.blood` - the module (namespace `megi`).
+- `gc.blood` - the module (namespace `cruor`).
 - `gc_tests.blood` - `test` blocks (not run; see "Verification").
 - `NOTES.md` - this note.
 

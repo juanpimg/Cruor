@@ -2,7 +2,7 @@
 
 Fecha: 2026-12-23. Motor: Blood (`blood/`) compilado una sola vez con
 `tools/blood1 build`. Referencia: Chrome headless (`--headless=new`, 800x1400,
-recorte de filas uniformes con PIL). Nuestro render: `/tmp/opencode/megi-blood
+recorte de filas uniformes con PIL). Nuestro render: `/tmp/opencode/cruor-blood
 <fixture> out.png 800`. Comparación: `blood/tools/harness/compare.py
 --tolerance 8`; hojas lado a lado en `/tmp/opencode/sheets/sheet-<n>.png`.
 

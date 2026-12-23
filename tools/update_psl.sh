@@ -38,7 +38,7 @@ fi
 out="$(mktemp -t psl.XXXXXX)"
 trap 'rm -f "${tmp}" "${out}"' EXIT
 {
-    printf '// Megi vendored snapshot: %s (publicsuffix.org/list/public_suffix_list.dat)\n' "${snapshot}"
+    printf '// Cruor vendored snapshot: %s (publicsuffix.org/list/public_suffix_list.dat)\n' "${snapshot}"
     cat "${tmp}"
 } > "${out}"
 if [ "$(wc -l < "${out}")" -lt 10000 ]; then
@@ -52,4 +52,4 @@ mv -f "${out}" "${target}"
 echo "wrote ${target} (${lines} lines, snapshot ${snapshot})"
 
 cd "${repo_root}"
-cargo test -p megi-net psl
+cargo test -p cruor-net psl

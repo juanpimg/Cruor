@@ -17,8 +17,8 @@ _spec.loader.exec_module(checker)
 
 VALID = """# comment
 
-field-leak megi_core::Document::field
-module-cycle megi_core::a,megi_core::b
+field-leak cruor_core::Document::field
+module-cycle cruor_core::a,cruor_core::b
 """
 
 
@@ -39,7 +39,7 @@ class ValidateTests(unittest.TestCase):
         self.assertTrue(any("expected '<rule> <key>'" in p for p in problems))
 
     def test_duplicate_entry_is_reported(self) -> None:
-        problems = checker.validate(VALID + "field-leak megi_core::Document::field\n")
+        problems = checker.validate(VALID + "field-leak cruor_core::Document::field\n")
         self.assertTrue(any("duplicate of line 3" in p for p in problems))
 
     def test_empty_allowlist_is_reported(self) -> None:

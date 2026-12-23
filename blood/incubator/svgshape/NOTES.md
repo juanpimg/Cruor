@@ -1,6 +1,6 @@
 # svgshape: SVG shape attributes to geometry
 
-Blood 0.0.19 module for the SVG side of the engine (`namespace megi`).
+Blood 0.0.19 module for the SVG side of the engine (`namespace cruor`).
 
 ## Files
 

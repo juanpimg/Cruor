@@ -1,8 +1,8 @@
 # PERF-02 · Rendimiento del motor Blood (12 fixtures)
 
-**Fecha:** 2026-12-23 · **Binario:** `/tmp/opencode/megi-perf3` · **Máquina:** 20 núcleos, 15 GB · **Worktree:** `blood-port`.
+**Fecha:** 2026-12-23 · **Binario:** `/tmp/opencode/cruor-perf3` · **Máquina:** 20 núcleos, 15 GB · **Worktree:** `blood-port`.
 
-**Método.** Un solo build (`./tools/blood1 build -o /tmp/opencode/megi-perf3`). 1 calentamiento + 5 ejecuciones por (fixture, ancho); tiempo de pared con `perf_counter`. No existe `/usr/bin/time -v` en esta máquina: el RSS pico es `VmHWM` leído de `/proc/<pid>/status` cada 0.5 ms (PERF-01 usó `getrusage`, el RSS no es comparable entre informes). `--dump` (ancho fijo 1024) descompone el front-end.
+**Método.** Un solo build (`./tools/blood1 build -o /tmp/opencode/cruor-perf3`). 1 calentamiento + 5 ejecuciones por (fixture, ancho); tiempo de pared con `perf_counter`. No existe `/usr/bin/time -v` en esta máquina: el RSS pico es `VmHWM` leído de `/proc/<pid>/status` cada 0.5 ms (PERF-01 usó `getrusage`, el RSS no es comparable entre informes). `--dump` (ancho fijo 1024) descompone el front-end.
 
 ## Build
 | medida | valor |

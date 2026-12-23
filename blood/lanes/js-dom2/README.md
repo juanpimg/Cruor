@@ -1,7 +1,7 @@
 # js-dom2: the JavaScript DOM bridge in Blood
 
 The JS interpreter (from the js-core lanes) plus the bridge to the engine's
-DOM, HTML parser and CSS selector matcher. Scripts run against a `megi.Dom`
+DOM, HTML parser and CSS selector matcher. Scripts run against a `cruor.Dom`
 arena through `run_scripts`, and the DOM globals are installed on the
 interpreter as `document` and per-node wrapper objects.
 
@@ -20,8 +20,8 @@ BLOOD_DB=/tmp/opencode/db-js-dom2 BLOOD_JOBS=1 blood test
 | File | Role |
 |---|---|
 | `dom.blood`, `dom_extra.blood`, `dom_ops.blood` | Arena DOM: nodes by index, parent/children, attributes, reparenting |
-| `html*.blood` | Tolerant WHATWG-style HTML parser (`megi.parse`) |
-| `css*.blood`, `css_query.blood` | Selector/declaration parser, specificity and matching (`megi.matches`) |
+| `html*.blood` | Tolerant WHATWG-style HTML parser (`cruor.parse`) |
+| `css*.blood`, `css_query.blood` | Selector/declaration parser, specificity and matching (`cruor.matches`) |
 | `js_dom.blood` | Host bridge: `run_scripts`, `install_dom`, script ordering |
 | `js_dom_nodes.blood` | Wrapper objects (one per arena node) and element accessors |
 | `js_dom_query.blood` | `querySelector(All)`, `getElementsByTagName`, `getElementById`, `document.body`/`documentElement`, NodeList collections |
@@ -56,7 +56,7 @@ BLOOD_DB=/tmp/opencode/db-js-dom2 BLOOD_JOBS=1 blood test
 ## Selector support
 
 `querySelector(All)` compiles the selector text with the engine's CSS selector
-parser and matches with `megi.matches`, so comma lists, descendant/child/
+parser and matches with `cruor.matches`, so comma lists, descendant/child/
 adjacent/sibling combinators, tag/id/class, attribute selectors and structural
 pseudo-classes (`:first-child`, `:nth-child(An+B)`, `:not(...)`, ...) work.
 Dynamic pseudo-classes (`:hover`, `:focus`, ...) never match in a static

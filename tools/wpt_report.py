@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Generate the honest WPT P/T report from the real test_harness summary.
 
-The numbers are parsed from `megi-test-harness --summary` (no hand-written P/T), the epoch comes
+The numbers are parsed from `cruor-test-harness --summary` (no hand-written P/T), the epoch comes
 from the SHA-pinned WPT revision plus the byte hash of the manifest, and each subtest carries the
 canonical key `sha256(test + NUL + subtest)`. The report covers all vendored fixtures actually
 executed by the harness (CSS Syntax extractor plus the offline JavaScript component runner);
@@ -99,7 +99,7 @@ def load_report(path: Path) -> dict:
     during rendering (#2290).
     """
     data = json.loads(path.read_text(encoding="utf-8"))
-    if not isinstance(data, dict) or data.get("schema") != "megi-wpt-report/1":
+    if not isinstance(data, dict) or data.get("schema") != "cruor-wpt-report/1":
         raise ValueError(f"unsupported WPT report schema in {path}")
 
     def need(condition: bool, message: str) -> None:
@@ -142,12 +142,12 @@ def build_report(root: Path, output: str | None = None) -> dict:
         raise ValueError("WPT-REVISION.json has no 40-hex pinned commit")
     if output is None:
         completed = subprocess.run(
-            ["cargo", "run", "-q", "-p", "megi-test-harness", "--", "--summary"],
+            ["cargo", "run", "-q", "-p", "cruor-test-harness", "--", "--summary"],
             cwd=root, capture_output=True, text=True, timeout=900, check=False,
         )
         output = completed.stdout + completed.stderr
         if completed.returncode != 0:
-            raise ValueError(f"megi-test-harness --summary exited {completed.returncode}")
+            raise ValueError(f"cruor-test-harness --summary exited {completed.returncode}")
     names, passed, total = parse_summary(output)
     expected = {
         entry["path"]: entry
@@ -177,7 +177,7 @@ def build_report(root: Path, output: str | None = None) -> dict:
     for result in results:
         counts[COUNT_FIELD[result["status"]]] += 1
     dirs = sorted({str(Path(r["test"]).parent) for r in results})
-    harness = "megi-test-harness --summary (CSS Syntax extractor + offline JS component runner)"
+    harness = "cruor-test-harness --summary (CSS Syntax extractor + offline JS component runner)"
     # #2432: publish the excluded denominator next to the P/T numbers. A 596/596
     # headline is only honest when readers can see what was never executed.
     kinds = Counter(entry.get("kind") for entry in manifest if isinstance(entry, dict))
@@ -195,7 +195,7 @@ def build_report(root: Path, output: str | None = None) -> dict:
         f"{kinds['support']} support, {kinds['seed']} seeds); NOT full WPT conformance"
     )
     return {
-        "schema": "megi-wpt-report/1",
+        "schema": "cruor-wpt-report/1",
         "epoch": {
             "wpt_revision": pin,
             "manifest_sha256": hashlib.sha256(manifest_bytes).hexdigest(),

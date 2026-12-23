@@ -1,4 +1,4 @@
-# Spec: Abandono del motor anterior y motor JavaScript propio (`megi-js`)
+# Spec: Abandono del motor anterior y motor JavaScript propio (`cruor-js`)
 
 **Fecha:** 2026-12-03  
 **Estado:** Aprobado — listo para ejecución inmediata  
@@ -8,7 +8,7 @@
 
 ## 1. Decisión
 
-Megi **abandona motor anterior** como runtime JavaScript y migra a una **implementación propia 100 % Rust desde cero** dentro de `crates/js`.
+Cruor **abandona motor anterior** como runtime JavaScript y migra a una **implementación propia 100 % Rust desde cero** dentro de `crates/js`.
 
 Ninguna nueva funcionalidad de rendimiento o arquitectura debe acoplarse a internos del motor anterior; todo el trabajo en `crates/js` se orienta a aislar el motor anterior primero y sustituirlo progresivamente hasta eliminarlo de `Cargo.toml`.
 
@@ -51,4 +51,4 @@ el motor anterior carece de *lazy parsing* real para bundles gigantes y su model
    - Heap por arenas con recolección *mark-and-sweep* / generacional sin `Rc`/`RefCell`, reduciendo drásticamente el RSS frente al motor anterior.
 4. **Builtins ES + Bridge DOM/Web**:
    - Builtins estándar (`Object`, `Array`, `Function`, `String`, `Number`, `Boolean`, `Promise` + cola de microtasks, `Map`, `Set`, `RegExp`, `TypedArray`/`ArrayBuffer`, `JSON`, `Math`, `Date`, `Error`).
-   - Bridge directo contra las arenas de `megi-html` / host providers sin round-trips innecesarios.
+   - Bridge directo contra las arenas de `cruor-html` / host providers sin round-trips innecesarios.

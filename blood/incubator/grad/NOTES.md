@@ -1,7 +1,7 @@
 # grad - assumptions and decisions
 
 Blood port of a gradient fill for the software raster surface. `grad.blood`
-uses `Canvas` and `Color` from `src/raster.blood` (same `namespace megi`), so
+uses `Canvas` and `Color` from `src/raster.blood` (same `namespace cruor`), so
 it is meant to be integrated into the main package later. Nothing was
 compiled or run here: no `blood`/`cargo` invocation, per the task rules.
 

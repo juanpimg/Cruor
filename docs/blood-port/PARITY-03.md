@@ -1,9 +1,9 @@
 # PARITY-03 · Paridad visual de los 15 fixtures
 
 Fecha: 2026-12-23. Motor: Blood (`blood/`), compilado una sola vez con
-`tools/blood1 build` (BLOOD_JOBS=1, binario `/tmp/opencode/megi-parity3`).
+`tools/blood1 build` (BLOOD_JOBS=1, binario `/tmp/opencode/cruor-parity3`).
 Referencia: Chrome headless (`--headless=new`, ventana 800x2600, recorte de
-filas uniformes finales con PIL). Nuestro render: `megi-parity3 <fixture>
+filas uniformes finales con PIL). Nuestro render: `cruor-parity3 <fixture>
 out.png 800`. Comparación: `blood/tools/harness/compare.py --tolerance 8`;
 hojas lado a lado en `/tmp/opencode/sheets-p3/sheet-<n>.png`. Ningún render ni
 captura agotó su tiempo (timeout 60 s por comando, todos salieron con 0).

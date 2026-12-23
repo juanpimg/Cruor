@@ -1,6 +1,6 @@
 # httprange
 
-HTTP byte-range handling in pure Blood (namespace `megi`, no imports): parse a
+HTTP byte-range handling in pure Blood (namespace `cruor`, no imports): parse a
 `Range` field value, serialize a range, format `Content-Range`, and clamp a
 range to a representation of known length. Reference: RFC 9110 section 14.
 

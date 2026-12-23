@@ -1,9 +1,9 @@
 # REAL-SITES-01 · Seis páginas reales
 
 Fecha: 2026-12-23. Motor Blood compilado una sola vez
-(`blood/tools/blood1 build -o /tmp/opencode/megi-real`). Referencia: Chrome
+(`blood/tools/blood1 build -o /tmp/opencode/cruor-real`). Referencia: Chrome
 headless (`--headless=new`, `--window-size=800,2400`, recorte de filas uniformes
-con PIL). Nuestro render: `/tmp/opencode/megi-real <fichero> ours.png 800`
+con PIL). Nuestro render: `/tmp/opencode/cruor-real <fichero> ours.png 800`
 (página completa). Comparación: `blood/tools/harness/compare.py` por defecto
 (tolerancia 10); hojas en `/tmp/opencode/real/sheet-<n>.png`.
 

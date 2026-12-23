@@ -1,7 +1,7 @@
 ## Progreso de ejecución (actualizado 2026-12-02)
 
 ### Completado
-- **1.1 Tokens de diseño**: ✅ `crates/megi-rune/src/view/tokens.rs` con paleta oscuro/claro, espaciado, radios, tipografía, motion y `ThemeMode`. Refactorizado `view.rs`, `content.rs`, `menus.rs`.
+- **1.1 Tokens de diseño**: ✅ `crates/cruor-rune/src/view/tokens.rs` con paleta oscuro/claro, espaciado, radios, tipografía, motion y `ThemeMode`. Refactorizado `view.rs`, `content.rs`, `menus.rs`.
 - **1.6 Estados**: ✅ Banner de error tipificado por causa (`NetworkErrorKind`: sin conexión, certificado TLS, timeout, otros), toast de feedback y estado vacío `"Nueva pestaña"` con enlaces rápidos.
 - **2.1 Find-in-page**: ✅ Barra de búsqueda overlay con input editable, botones prev/next/cerrar, atajo `Ctrl+F`, cierre con `Esc`.
 - **2.2 Zoom**: ✅ `Ctrl++`/`Ctrl+-`/`Ctrl+0`, persistencia por host (`Settings::site_zooms`) e indicador clicable en la toolbar (clic restablece al 100 %).
@@ -16,8 +16,8 @@
 - **5.4 Documentación**: ✅ `docs/RUNE-UI.md` y `docs/KEYBOARD-SHORTCUTS.md` actualizados al estado real.
 
 ### Verificación
-- `cargo test -p megi-rune -- --test-threads=1`: 141 passed, 0 failed (incluyendo `a11y_audit`, `a11y_contrast`, persistencia, reintentos y stress tests).
-- `cargo clippy --no-deps -p megi-rune --all-targets -- -D warnings`: 0 advertencias.
+- `cargo test -p cruor-rune -- --test-threads=1`: 141 passed, 0 failed (incluyendo `a11y_audit`, `a11y_contrast`, persistencia, reintentos y stress tests).
+- `cargo clippy --no-deps -p cruor-rune --all-targets -- -D warnings`: 0 advertencias.
 - `python3 tools/check_arch.py` y `python3 tools/check_docs_links.py`: OK.
 
 ### Estado
@@ -32,7 +32,7 @@ la paridad de Rune.
 >
 > **Fuente de verdad visual**: `docs/UI-TARGET.md` + `docs/images/ui-target.jpg` (Zen Browser inspiración). El shell es oscuro; el acento solo para foco/pestaña activa/carga.
 >
-> **Alcance**: `crates/megi-rune/` (UI Rune). Sin dependencias externas de UI. Todo en Rust, `#![forbid(unsafe_code)]`.
+> **Alcance**: `crates/cruor-rune/` (UI Rune). Sin dependencias externas de UI. Todo en Rust, `#![forbid(unsafe_code)]`.
 
 ---
 
@@ -64,7 +64,7 @@ la paridad de Rune.
 | Múltiples ventanas | ✅ | Ctrl+N abre otra ventana con tabs propios; estado persistido compartido |
 | Impresión | ❌ | Sin print dialog |
 | Tema claro/oscuro | ⚠️ | Solo oscuro hardcodeado |
-| Reducción de movimiento | ✅ | `state/prefs.rs` sondea `MEGI_REDUCED_MOTION` / `GTK_ANIMATIONS` / `gsettings` y la cromática usa `MOTION_INSTANT` |
+| Reducción de movimiento | ✅ | `state/prefs.rs` sondea `CRUOR_REDUCED_MOTION` / `GTK_ANIMATIONS` / `gsettings` y la cromática usa `MOTION_INSTANT` |
 | Accesibilidad | ⚠️ | Árbol accesskit lo genera Rune; la shell ya nombra todos sus controles y anuncia cambios de página. Faltan Tab orden lógico, skip-link y auditoría de contraste |
 | Estados vacíos/carga | ⚠️ | Página en blanco sin placeholder, tabs sin favicon |
 | Favicons | ❌ | Sin favicon en pestañas |
@@ -110,8 +110,8 @@ la paridad de Rune.
 - [x] Tooltips: `El::help` + `help_keys` en la toolbar, con la sombra del runtime de Rune.
 - [x] Focus ring: `0 0 0 2px var(--focus)` (anillo accesible).
 ### 1.5 Animaciones
-- [x] Respetar `prefers-reduced-motion`: `crates/megi-rune/src/state/prefs.rs` lee
-      `MEGI_REDUCED_MOTION`, `GTK_ANIMATIONS` y `gsettings enable-animations` (en ese orden,
+- [x] Respetar `prefers-reduced-motion`: `crates/cruor-rune/src/state/prefs.rs` lee
+      `CRUOR_REDUCED_MOTION`, `GTK_ANIMATIONS` y `gsettings enable-animations` (en ese orden,
       cacheado en un `OnceLock`) y la cromática usa `MOTION_INSTANT` cuando está activo.: si activo, duración 0ms.
 - [x] Hover: transición de fondo 120ms ease-out (spring `MOTION_SNAPPY`).
 - [x] Tab activa: transición de color 150ms (spring heredado del nodo raíz).
@@ -131,7 +131,7 @@ la paridad de Rune.
 
 ### 1.7 Favicons
 - [x] Extraer favicon del documento (`link rel=icon` / `/favicon.ico`):
-      `megi_webview::favicon` (movido desde `crates/browser` porque `browser` ya depende de
+      `cruor_webview::favicon` (movido desde `crates/browser` porque `browser` ya depende de
       `rune` y el shell no puede importarlo) con `for_page(document, url, options)`.
 - [x] Mostrar en la pestaña: `WebView::favicon()` → `NavResult::favicon` →
       `Tab::set_favicon` → `pixels_fit(..., SurfaceFit::Fill)` a 16 px en la tira.
@@ -141,7 +141,7 @@ la paridad de Rune.
       `WebView`, así que recargar o cambiar de pestaña no repite el fetch;
       `crates/webview/tests/favicon_cache_tests.rs` cuenta las peticiones reales.
 
-**Verificación Fase 1**: `cargo test -p megi-rune` verde, stress tests pasan, captura visual comparada con UI-TARGET.md.
+**Verificación Fase 1**: `cargo test -p cruor-rune` verde, stress tests pasan, captura visual comparada con UI-TARGET.md.
 
 ---
 
@@ -151,14 +151,14 @@ la paridad de Rune.
 - [x] Barra de búsqueda (Ctrl+F) que aparece sobre la página. ✅
 - [x] Resaltado de coincidencias en la página (overlay amarillo). ✅ `view/content.rs` pinta los rects de `WebView::find`.
 - [x] Contador "X de Y", botones siguiente/anterior, Esc para cerrar. ✅ (`state/find.rs`, `find_counter`).
-- [x] Búsqueda case-insensitive y whole-word opcional. ✅ case-insensitive en `megi-webview/src/find.rs`; whole-word sigue pendiente.
+- [x] Búsqueda case-insensitive y whole-word opcional. ✅ case-insensitive en `cruor-webview/src/find.rs`; whole-word sigue pendiente.
 
 ### 2.2 Zoom
 - [x] Ctrl++ / Ctrl+- / Ctrl+0 (reset 100%). ✅
 - [x] Indicador de zoom clicable en la barra (`zoom-indicator`, resetea al 100 %).
 - [x] Aplicar zoom al WebView: el viewport CSS se divide por `zoom` (`State::on_page_layout`)
       y el frame se pinta con `fit`, así que el contenido crece en la misma caja. Test
-      `zoom_tests` en `crates/megi-rune/src/state.rs` y `crates/webview/tests/resize_tests.rs`.
+      `zoom_tests` en `crates/cruor-rune/src/state.rs` y `crates/webview/tests/resize_tests.rs`.
 - [x] Persistir zoom por sitio (`Settings::site_zooms` + `apply_host_zoom`).
 
 ### 2.3 Descargas
@@ -220,7 +220,7 @@ la paridad de Rune.
 - [x] Estado compartido en disco: historial, marcadores, descargas y ajustes usan los mismos archivos; no hay sincronización en vivo entre ventanas.
 - [x] Cada ventana con su propio conjunto de pestañas (cada una tiene su `State`).
 
-**Verificación Fase 2**: cada feature con test de stress correspondiente; `cargo test -p megi-rune` verde.
+**Verificación Fase 2**: cada feature con test de stress correspondiente; `cargo test -p cruor-rune` verde.
 
 ---
 
@@ -230,7 +230,7 @@ la paridad de Rune.
 - [x] Cablear `accesskit_winit` en Rune: el runtime de Rune publica el árbol de accesibilidad al SO; la shell lo consume y lo audita (`a11y_audit.rs`).
 - [x] Generar `accesskit::Node` desde el árbol de Rune (roles, nombres, estados, foco): lo hace `accessibility_json` del runtime; la auditoría comprueba que no haya controles sin nombre.
 - [x] Todo componente interactivo con `role` y `name` accesibles (`label_for` en `view.rs`, nombres en los 7 botones de icono).
-- [x] Test: ningún nodo interactivo sin nombre (`crates/megi-rune/src/a11y_audit.rs`, audita barra y los 5 paneles sobre `accessibility_json`).
+- [x] Test: ningún nodo interactivo sin nombre (`crates/cruor-rune/src/a11y_audit.rs`, audita barra y los 5 paneles sobre `accessibility_json`).
 
 ### 3.2 Navegación por teclado
 - [x] Tab/Shift+Tab recorre todos los controles interactivos en orden lógico: los botones de icono no eran focusables (Tab solo alternaba barra de URL y página); ahora todos llevan `focusable(true)` y el test recorre `back→forward→reload→bookmark→share→menu`.
@@ -247,7 +247,7 @@ la paridad de Rune.
 - [x] Labels descriptivos en todos los controles: `a11y_audit` falla si un `button`/`link`/`textbox`/`tab`/`menuitem` no tiene nombre.
 
 ### 3.4 Contraste y tamaño
-- [x] Verificar contraste WCAG AA (4.5:1 texto normal, 3:1 texto grande): `crates/megi-rune/src/a11y_contrast.rs` compone cada token de texto sobre cada superficie y aplica la fórmula WCAG 2.2; ambos temas pasan. Arregló `muted_dim` (2,75 → 5,03 en claro), el borde claro (1,10 → 1,42) y el toast, que ahora usa texto oscuro sobre el acento (3,78 → 5,56).
+- [x] Verificar contraste WCAG AA (4.5:1 texto normal, 3:1 texto grande): `crates/cruor-rune/src/a11y_contrast.rs` compone cada token de texto sobre cada superficie y aplica la fórmula WCAG 2.2; ambos temas pasan. Arregló `muted_dim` (2,75 → 5,03 en claro), el borde claro (1,10 → 1,42) y el toast, que ahora usa texto oscuro sobre el acento (3,78 → 5,56).
 - [x] Soporte de zoom de texto del sistema: Rune aplica `system_text_scale` al árbol retenido (`set_system_text_scale` + preset de plataforma) y el shell lo hereda.
 - [x] Tamaño mínimo de hit target 24×24 CSS px: toolbar 30×30 y cierres de pestaña/paneles 24×24.
 
@@ -263,7 +263,7 @@ la paridad de Rune.
 - [x] Cache de text shaping: Rune conserva el layout y reutiliza el shaping del texto entre commits (`runtime/commit/text_layout.rs`); el shell no re-shapea por frame.
 - [x] Hot path acotado: el shell solo re-ejecuta la vista cuando cambia el estado; 2000 frames de scroll no hacen crecer el RSS (`scrolling_does_not_accumulate_memory`) y el frame queda por debajo de 1 ms.
 - [x] Lazy loading de pestañas inactivas: cada pestaña tiene su `WebView`, pero solo la activa recibe renders; una pestaña nueva reutiliza el frame de inicio prerenderizado.
-- [x] Perfilado: `MEGI_PROFILE=1` muestrea cada frame y publica p50/p95/max/fps (`state/profile.rs`, test de percentiles); `--snap` imprime el frame timing del runtime. `cargo-flamegraph`/`perf` no están instalados en este entorno.
+- [x] Perfilado: `CRUOR_PROFILE=1` muestrea cada frame y publica p50/p95/max/fps (`state/profile.rs`, test de percentiles); `--snap` imprime el frame timing del runtime. `cargo-flamegraph`/`perf` no están instalados en este entorno.
 
 ### 4.2 Robustez
 - [x] Manejo de resize extremo (`clamp_viewport` `160..=7680` × `120..=4320` en `state/viewport.rs`).
@@ -325,8 +325,8 @@ Fase 1 (fundamentos) → Fase 2 (funcionalidad) → Fase 3 (a11y) → Fase 4 (pe
 
 Cada fase termina con:
 1. `cargo fmt --all`
-2. `cargo clippy -p megi-rune --all-targets -- -D warnings`
-3. `cargo test -p megi-rune`
+2. `cargo clippy -p cruor-rune --all-targets -- -D warnings`
+3. `cargo test -p cruor-rune`
 4. `python3 tools/check_arch.py`
 5. Commit con la captura actualizada (si aplica)
 6. Push a origin
@@ -352,12 +352,12 @@ Cada fase termina con:
 | Regresiones visuales | Captura de referencia `docs/images/rune-shell.png`; sin gate de goldens (decisión del dueño) |
 | Performance de UI cada frame | Dirty flag + layout incremental; perfilar antes de optimizar |
 | Accesibilidad degradada | Árbol accesskit generado automáticamente; test de nombres obligatorios |
-| Tamaño del crate | Objetivo ≤ 15.000 líneas; si crece, escindir `megi-rune-*` |
+| Tamaño del crate | Objetivo ≤ 15.000 líneas; si crece, escindir `cruor-rune-*` |
 
 ## Referencias
 
 - `docs/UI-TARGET.md` + `docs/images/ui-target.jpg` (referencia visual obligatoria).
-- `docs/superpowers/specs/2026-12-01-ui-framework-design.md` (framework megi-ui, si se decide migrar).
-- `crates/megi-rune/src/view.rs`, `content.rs`, `menus.rs` (estado actual).
+- `docs/superpowers/specs/2026-12-01-ui-framework-design.md` (framework cruor-ui, si se decide migrar).
+- `crates/cruor-rune/src/view.rs`, `content.rs`, `menus.rs` (estado actual).
 - Zen Browser: ideas de diseño, sin vendorizar.
 - `AGENTS.md` §2 (vetos), §3 (DAG), §4 (tamaños), §5 (TDD), §7 (entrega).

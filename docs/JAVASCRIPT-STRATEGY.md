@@ -1,15 +1,15 @@
-# Estrategia JavaScript de Megi (`docs/JAVASCRIPT-STRATEGY.md`)
+# Estrategia JavaScript de Cruor (`docs/JAVASCRIPT-STRATEGY.md`)
 
 ## ADR-002 — Motor JavaScript propio (decisión vigente, 2026-12-03)
 
-- **Estado**: **ACEPTADO**. El dueño ordenó migrar de el motor anterior a la implementación propia de Megi.
-- **Corte escalonado autorizado (2026-12-10)**: el dueño autorizó explícitamente mergear a `main` el motor propio sin el motor anterior, con regresiones documentadas, rebajando temporalmente la barra de §0. el motor anterior sale del workspace y del grafo de dependencias; el motor activo es el VM seguro de `crates/js/src/vm`. Gate medido en el corte: `cargo fmt --all -- --check`=0, `cargo clippy --workspace --all-targets -- -D warnings`=0, `cargo check --workspace --all-targets`=0, `cargo test --workspace`=101, `python3 tools/check_arch.py`=1 (violaciones de tamaño preexistentes), `cargo run --release -p megi-test-harness -- --summary`=1. Test262: 0 fallos (allowlist vacío; 98 al autorizarse el corte), `tests/test262/allowlist.toml` **no está a 0**. Limitaciones conocidas por nombre: `async`/`await` con promesas reales, `new.target` léxico en arrows/eval, coerción de `this` en sloppy mode, `for-of` con optional chains, `ReferenceError` en operandos, coerción avanzada (`ToPrimitive`/Symbol) y casos avanzados de `array`. Seguir cerrándolas es trabajo pendiente de F4; este merge no afirma paridad ni barra verde. ADR-001 queda como registro histórico: su recomendación de no reimplementar el lenguaje ha sido superada por una decisión explícita del dueño.
-- **Motor**: `megi-js-native` (crate hoja, `std` puro, `#![forbid(unsafe_code)]`, sin dependencias ni lifetimes, `Send + Sync`).
+- **Estado**: **ACEPTADO**. El dueño ordenó migrar de el motor anterior a la implementación propia de Cruor.
+- **Corte escalonado autorizado (2026-12-10)**: el dueño autorizó explícitamente mergear a `main` el motor propio sin el motor anterior, con regresiones documentadas, rebajando temporalmente la barra de §0. el motor anterior sale del workspace y del grafo de dependencias; el motor activo es el VM seguro de `crates/js/src/vm`. Gate medido en el corte: `cargo fmt --all -- --check`=0, `cargo clippy --workspace --all-targets -- -D warnings`=0, `cargo check --workspace --all-targets`=0, `cargo test --workspace`=101, `python3 tools/check_arch.py`=1 (violaciones de tamaño preexistentes), `cargo run --release -p cruor-test-harness -- --summary`=1. Test262: 0 fallos (allowlist vacío; 98 al autorizarse el corte), `tests/test262/allowlist.toml` **no está a 0**. Limitaciones conocidas por nombre: `async`/`await` con promesas reales, `new.target` léxico en arrows/eval, coerción de `this` en sloppy mode, `for-of` con optional chains, `ReferenceError` en operandos, coerción avanzada (`ToPrimitive`/Symbol) y casos avanzados de `array`. Seguir cerrándolas es trabajo pendiente de F4; este merge no afirma paridad ni barra verde. ADR-001 queda como registro histórico: su recomendación de no reimplementar el lenguaje ha sido superada por una decisión explícita del dueño.
+- **Motor**: `cruor-js-native` (crate hoja, `std` puro, `#![forbid(unsafe_code)]`, sin dependencias ni lifetimes, `Send + Sync`).
 - **Integración**: feature aditiva `native-js` en `crates/js`; el motor anterior permanece como motor por defecto hasta que la nueva implementación pase los mismos gates. El corte final elimina el motor anterior y la feature de compatibilidad.
 - **Fases**: F1 parser/intérprete del subconjunto ES5 de los preludes (hecho, commit `bdfa3495`); F2 built-ins y bridge de host; F3 módulos/Promise/TLA/import maps; F4 conmutación del caller real, eliminación del motor anterior y gates completos.
 - **Reglas**: se mantienen `#![forbid(unsafe_code)]`, cero `Rc`/`RefCell`/`Weak`, cero dependencias de parseo JS y contratos owned entre crates. Cualquier regresión de WPT/Test262/suites `scripted_*` bloquea la conmutación.
 - **Verificación**: cada fase se mergea en `main` con TDD y la batería de gates de `AGENTS.md` §6; la fase final incluye A/B de rendimiento frente a la línea base registrada en `PROGRESS.md`.
-- **Estado actual (2026-12-07)**: el motor anterior sigue siendo el motor por defecto. La ruta nativa existe detrás de `engine-native`/`native-js`, pero `JsRuntime` mantiene hoy `force_boa` global: retirándolo en un experimento local, `cargo test -p megi-js --features engine-native --no-fail-fast` da **353 pasados / 539 fallidos / 4 ignorados** frente a **892 / 0 / 4** con el motor anterior (264/627 al empezar la migración del bridge). Los fallos por `NodeId` ajeno u obsoleto entre documentos son ya **0** (antes 19): al reemplazar el documento desde `document_mut`, el realm nativo reasigna sus tablas de handles al nuevo arena. Buckets restantes por callee ausente (246 en total): `exec` 31 (RegExp.exec), `getContext` 26, `define` 13, `XMLHttpRequest` 13, `Uint8Array` 10, `WebSocket` 8, `FontFace` 6, `addEventListener` 6, `IntersectionObserver` 6, `register` 6, `CSSStyleSheet` 5. El bridge nativo ganó en esta ronda: reasignación de identidad de nodos, `classList.add/remove/toggle/contains/item` (WHATWG DOM §7.1), `compareDocumentPosition` (§4.4), `style.setProperty/getPropertyValue` (CSSOM §6.6.1), `clearTimeout`/`clearInterval`, `querySelector` de nodo y reutilización del preludio gap-apis existente (URL, Blob, Intl, TextEncoder, queueMicrotask…) dentro del realm nativo. `megi-js-native` sigue en **71/71**. Motivos restantes del fallback: cobertura del bridge de host (canvas, red, custom elements, observers, typed arrays, `RegExp.exec`), scheduler de `Worker`, reporte de errores del motor anterior y presupuestos agotados. El corte final no se ha realizado.
+- **Estado actual (2026-12-07)**: el motor anterior sigue siendo el motor por defecto. La ruta nativa existe detrás de `engine-native`/`native-js`, pero `JsRuntime` mantiene hoy `force_boa` global: retirándolo en un experimento local, `cargo test -p cruor-js --features engine-native --no-fail-fast` da **353 pasados / 539 fallidos / 4 ignorados** frente a **892 / 0 / 4** con el motor anterior (264/627 al empezar la migración del bridge). Los fallos por `NodeId` ajeno u obsoleto entre documentos son ya **0** (antes 19): al reemplazar el documento desde `document_mut`, el realm nativo reasigna sus tablas de handles al nuevo arena. Buckets restantes por callee ausente (246 en total): `exec` 31 (RegExp.exec), `getContext` 26, `define` 13, `XMLHttpRequest` 13, `Uint8Array` 10, `WebSocket` 8, `FontFace` 6, `addEventListener` 6, `IntersectionObserver` 6, `register` 6, `CSSStyleSheet` 5. El bridge nativo ganó en esta ronda: reasignación de identidad de nodos, `classList.add/remove/toggle/contains/item` (WHATWG DOM §7.1), `compareDocumentPosition` (§4.4), `style.setProperty/getPropertyValue` (CSSOM §6.6.1), `clearTimeout`/`clearInterval`, `querySelector` de nodo y reutilización del preludio gap-apis existente (URL, Blob, Intl, TextEncoder, queueMicrotask…) dentro del realm nativo. `cruor-js-native` sigue en **71/71**. Motivos restantes del fallback: cobertura del bridge de host (canvas, red, custom elements, observers, typed arrays, `RegExp.exec`), scheduler de `Worker`, reporte de errores del motor anterior y presupuestos agotados. El corte final no se ha realizado.
 
 ---
 
@@ -27,9 +27,9 @@
 
 ## 1. Contexto
 
-Megi ha cerrado funcionalmente la Fase 4 (renderizado) y tiene un pipeline de navegador real en la Fase 5 (`crates/render`: URL → net → HTML → CSS externo → layout → imagen `<img>` → PNG). La **Fase 6 (JS) es la última decisión estratégica grande**: ejecutar scripts de terceros dentro de un motor de navegador propio implica elegir un motor ECMAScript, definir una frontera DOM↔JS segura y mantener los invariantes del proyecto.
+Cruor ha cerrado funcionalmente la Fase 4 (renderizado) y tiene un pipeline de navegador real en la Fase 5 (`crates/render`: URL → net → HTML → CSS externo → layout → imagen `<img>` → PNG). La **Fase 6 (JS) es la última decisión estratégica grande**: ejecutar scripts de terceros dentro de un motor de navegador propio implica elegir un motor ECMAScript, definir una frontera DOM↔JS segura y mantener los invariantes del proyecto.
 
-### 1.1 Qué necesita Megi de JavaScript (alcance mínimo verificable)
+### 1.1 Qué necesita Cruor de JavaScript (alcance mínimo verificable)
 
 1. **`document.write` durante el parseo** para cerrar los **4 suites `scripted_*`** (6 mode-runs: `scripted_adoption01.dat` 1, `scripted_ark.dat` 1, `scripted_foster01.dat` 2, `scripted_webkit01.dat` 2). **Resuelto en la ronda 11 con WP-6.4**: el parser ejecuta los scripts parser-inserted y re-tokeniza `document.write`; el gate pasa con **3.904/3.904 (100 %)** y la allowlist de tree está vacía.
 2. **DOM bindings**: exponer a JS el árbol DOM que ya existe (`Document`, `Element`, `Text`, atributos, `innerHTML`/`textContent`) con wrappers estables y GC-friendly.
@@ -46,7 +46,7 @@ Megi ha cerrado funcionalmente la Fase 4 (renderizado) y tiene un pipeline de na
 ### 1.3 Por qué es una decisión estratégica
 
 - **Esfuerzo**: un motor ECMAScript completo es un proyecto de años; el objetivo es integrar uno existente, no reimplementarlo.
-- **Licencias**: Megi se distribuye como `MIT OR Apache-2.0`; el motor elegido debe ser compatible y declarado.
+- **Licencias**: Cruor se distribuye como `MIT OR Apache-2.0`; el motor elegido debe ser compatible y declarado.
 - **Tamaño y compilación**: afecta al build por defecto, al MSRV (1.91, exigido por el motor anterior 0.22) y al CI (el proyecto exige `cargo +1.91 check --workspace --all-targets`; el antiguo job `+1.88` ya no compila, ver `CONTRIBUTING.md`).
 - **Política del repo** ([`ARCHITECTURE.md`](ARCHITECTURE.md) §3): prohibido delegar el **núcleo** (HTML/CSS/layout/pintado) a motores de terceros; un motor JS es un **componente** distinto y puede ser delegado, pero la decisión debe ser explícita.
 - **Seguridad**: ejecutar JS no confiable es la mayor superficie de ataque del navegador; requiere frontera, presupuestos y fuzzing desde el primer WP.
@@ -87,12 +87,12 @@ Megi ha cerrado funcionalmente la Fase 4 (renderizado) y tiene un pipeline de na
 #### B1. **Motor anterior** (pure Rust)
 
 - Repo: (evaluación histórica; proyecto retirado)
-- **Versión evaluada**: `0.21.1` — **MSRV Rust 1.88.0**, exactamente el MSRV de Megi en ese momento. (`0.22.0` ya exige Rust 1.91.0: si se sube la MSRV, se puede actualizar.) *(evaluación inicial de la ADR, superada por 0.22/MSRV 1.91)*
-- **Licencia**: **Unlicense OR MIT** (`LICENSE-MIT` + `LICENSE-UNLICENSE` en el repo; crates.io lo declara `Unlicense OR MIT`). Compatible con la doble licencia de Megi eligiendo MIT, pero la opción Unlicense debe declararse en la política §3.1.
+- **Versión evaluada**: `0.21.1` — **MSRV Rust 1.88.0**, exactamente el MSRV de Cruor en ese momento. (`0.22.0` ya exige Rust 1.91.0: si se sube la MSRV, se puede actualizar.) *(evaluación inicial de la ADR, superada por 0.22/MSRV 1.91)*
+- **Licencia**: **Unlicense OR MIT** (`LICENSE-MIT` + `LICENSE-UNLICENSE` en el repo; crates.io lo declara `Unlicense OR MIT`). Compatible con la doble licencia de Cruor eligiendo MIT, pero la opción Unlicense debe declararse en la política §3.1.
 - **Madurez/cobertura**: motor *experimental* pero activo, **>90 % de la última spec ECMAScript** según su README; conformance pública en (conformidad histórica); ast/engine/string/gc separados (componentes separados).
 - **Tamaño/compilación**: pure Rust, sin toolchain C/C++ ni binarios precompilados; añade árbol de crates (componentes auxiliares, icu, etc.) y tiempo de compilación, pero es **reproducible offline** una vez en el registry y no requiere *link-time* de librerías del sistema.
-- **`unsafe`**: el crate usa `unsafe` internamente; Megi encapsulal motor anterior en `crates/js` con `#![forbid(unsafe_code)]` en nuestro código. La frontera es *safe Rust*.
-- **Event loop**: el motor anterior expone cola de *jobs* para promesas/microtareas (`JobQueue`/`run_jobs`); las macrotareas (timers, eventos) las aporta Megi.
+- **`unsafe`**: el crate usa `unsafe` internamente; Cruor encapsulal motor anterior en `crates/js` con `#![forbid(unsafe_code)]` en nuestro código. La frontera es *safe Rust*.
+- **Event loop**: el motor anterior expone cola de *jobs* para promesas/microtareas (`JobQueue`/`run_jobs`); las macrotareas (timers, eventos) las aporta Cruor.
 - **Encaje**: el mejor equilibrio para el objetivo; sin FFI C, licencia laxa, MSRV exacta y pure Rust.
 
 #### B2. **QuickJS** vía `rquickjs` (C con FFI)
@@ -143,7 +143,7 @@ La opción recomendada en este ADR fue **aprobada literalmente** por el dueño. 
 
 Fundamento (contexto de la recomendación original):
 
-- **Encaje con la filosofía**: Megi sigue implementando desde cero el núcleo del navegador (DOM/HTML/CSS/layout/paint/render/shell). El motor ECMAScript es un **componente de lenguaje**, no el núcleo; usar un motor existente evita años de trabajo y es coherente con §3.1 (componentes de bajo nivel).
+- **Encaje con la filosofía**: Cruor sigue implementando desde cero el núcleo del navegador (DOM/HTML/CSS/layout/paint/render/shell). El motor ECMAScript es un **componente de lenguaje**, no el núcleo; usar un motor existente evita años de trabajo y es coherente con §3.1 (componentes de bajo nivel).
 - **Pure Rust y `#![forbid(unsafe_code)]`**: sin toolchain C ni FFI en nuestro código.
 - **Licencia**: Unlicense OR MIT, compatible con `MIT OR Apache-2.0` eligiendo MIT; declarada en §3.1.
 - **MSRV**: el motor anterior 0.21.1 declaraba **Rust 1.88.0**, exactamente el MSRV del workspace en ese momento; fijar `0.21.x` hasta que se decida subir la MSRV (0.22 exige 1.91). *(evaluación inicial de la ADR, superada por 0.22/MSRV 1.91)*
@@ -160,7 +160,7 @@ Fundamento (contexto de la recomendación original):
 
 - **Crate nuevo `crates/js`** con `#![forbid(unsafe_code)]` y el motor anterior 0.21.x como dependencia de la feature `js` (default ON); `render`/`shell` la consumen con la feature y ofrecen build mínimo sin ella.
 - **Feature `js` encendida por defecto** (decisión): `cargo test --workspace` y el gate compilan con el motor anterior; CI añade un job **`--no-default-features`** que verifica el build mínimo std-only. El job MSRV se ejecuta en ambas configuraciones (`default` y `--no-default-features`).
-- **Registrar en `ARCHITECTURE.md` §3.1** una fila nueva: *Motor JS (Fase 6): el motor anterior (Unlicense OR MIT, pure Rust)*; y actualizar la lista de lo que Megi implementa desde cero (bindings, event loop, política de ejecución y sandbox lógica).
+- **Registrar en `ARCHITECTURE.md` §3.1** una fila nueva: *Motor JS (Fase 6): el motor anterior (Unlicense OR MIT, pure Rust)*; y actualizar la lista de lo que Cruor implementa desde cero (bindings, event loop, política de ejecución y sandbox lógica).
 - **Sin snapshots ni binarios precompilados**; todo compilado desde el registry, reproducible en CI offline tras el primer `cargo fetch`.
 - **Revisión de `unsafe`**: el motor anterior usa `unsafe` internamente; nuestro crate se mantiene libre de `unsafe` y la frontera es la API safe de el motor anterior. Documentarlo en `SECURITY.md`.
 - **Determinismo**: el motor no debe introducir `Date`/`Math.random` en golden tests; los tests de bindings usan scripts deterministas y el render con JS queda fuera de los goldens por ahora.
@@ -199,9 +199,9 @@ Fundamento (contexto de la recomendación original):
 
 ### 5.3 Modelo de ejecución y `document.write`
 
-- **Scripts parser-inserted**: al encontrar `<script>` en `crates/html`, el *tree builder* pausa, el `render`/`shell` llama al realm y, si el script ejecuta `document.write`, el HTML generado se inserta en el punto del parser usando `megi_html::parse_fragment_into`/la API existente (respetando los contextos `table`/`select`/`template`/`rawtext` que ya implementa el parser). Al terminar, el parser continúa.
+- **Scripts parser-inserted**: al encontrar `<script>` en `crates/html`, el *tree builder* pausa, el `render`/`shell` llama al realm y, si el script ejecuta `document.write`, el HTML generado se inserta en el punto del parser usando `cruor_html::parse_fragment_into`/la API existente (respetando los contextos `table`/`select`/`template`/`rawtext` que ya implementa el parser). Al terminar, el parser continúa.
 - `document.write` fuera de parseo reemplaza el documento (semántica de la spec) o se ignora con warning en el primer WP; decisión documentada.
-- **Microtareas**: ejecutar la cola de *jobs* del motor anterior tras cada tarea; **macrotareas** (timers/eventos) las gestiona el event loop de Megi (`render`/`shell`), no el motor.
+- **Microtareas**: ejecutar la cola de *jobs* del motor anterior tras cada tarea; **macrotareas** (timers/eventos) las gestiona el event loop de Cruor (`render`/`shell`), no el motor.
 - **`defer`/`async`**: post-parse en orden de documento/cola; el primer WP puede limitarse a síncronos + `document.write`.
 
 ### 5.4 Frontera de seguridad (anti-DoS)
@@ -219,13 +219,13 @@ Estimaciones en días de un agente full-time, con tests y revisión; dependencia
 
 | WP | Objetivo | Dep. | Días | Criterio de aceptación |
 |---|---|---|---:|---|
-| **WP-6.1** | Crate `crates/js` + feature `js` **default ON**; realm del motor anterior (`Context`), `console` mínimo, presupuesto de instrucciones y errores tipados; CI con JS por defecto + job `--no-default-features` | — | 3 | `cargo test -p megi-js`; `cargo test --workspace` (con JS) y `cargo test --workspace --no-default-features` (mínimo) verdes; MSRV 1.88 en ambas configuraciones (evaluación inicial de la ADR, superada por 0.22/MSRV 1.91) |
+| **WP-6.1** | Crate `crates/js` + feature `js` **default ON**; realm del motor anterior (`Context`), `console` mínimo, presupuesto de instrucciones y errores tipados; CI con JS por defecto + job `--no-default-features` | — | 3 | `cargo test -p cruor-js`; `cargo test --workspace` (con JS) y `cargo test --workspace --no-default-features` (mínimo) verdes; MSRV 1.88 en ambas configuraciones (evaluación inicial de la ADR, superada por 0.22/MSRV 1.91) |
 | **WP-6.2** | Bindings DOM core: tabla lateral por realm, wrappers `Node`/`Document`/`Element`/`Text`, generación/stale, `DomError`→excepción JS | 6.1 | 6 | Micro-tests JS↔DOM (get/set `id`, atributos, `textContent`, hijos); wrappers invalidados tras `remove_node`; sin `unsafe` en `crates/js` |
-| **WP-6.3** | Ejecución de `<script>` parser-inserted + `document.write`/`innerHTML` usando la API existente | 6.2 | 5 | **`cargo run -p megi-test-harness -- --summary`**: suites `scripted_*` dejan de estar en la allowlist; árbol **3.904/3.904**; gate PASS con allowlist sólo de tokenizer |
+| **WP-6.3** | Ejecución de `<script>` parser-inserted + `document.write`/`innerHTML` usando la API existente | 6.2 | 5 | **`cargo run -p cruor-test-harness -- --summary`**: suites `scripted_*` dejan de estar en la allowlist; árbol **3.904/3.904**; gate PASS con allowlist sólo de tokenizer |
 | **WP-6.4** | `EventTarget` mínimo + timers/microtareas + integración con el event loop de `render`/`shell` | 6.2, 6.3 | 5 | `setTimeout`/`Promise` ordenados; tests de eventos sintéticos; un script con timer acaba en el pixel esperado |
 | **WP-6.5** | `querySelector`/`querySelectorAll` (reutiliza el motor de selectores de `css`), `classList`/`style` (CSSOM básico) | 6.2 | 6 | Tests de selector JS; estilos aplicados tras mutación DOM (render cambia) |
 | **WP-6.6** | Endurecimiento: presupuestos de tiempo/memoria, fuzz de bindings, aislamiento entre realms | 6.3–6.5 | 3 | Fuzz target de bindings en CI; script malicioso (bucle/alloc) interrumpido sin tumbar el proceso |
-| **WP-6.7** | Integración con `shell` (ventana con JS) y documentación final de Fase 6 | 6.4–6.6 | 3 | `megi` ejecuta una página con JS en ventana y en `--screenshot`; docs + gate verdes |
+| **WP-6.7** | Integración con `shell` (ventana con JS) y documentación final de Fase 6 | 6.4–6.6 | 3 | `cruor` ejecuta una página con JS en ventana y en `--screenshot`; docs + gate verdes |
 
 **Total: 25–30 días-persona** (alcance completo aceptado: WP-6.1–6.7). Hito intermedio: `scripted_*` verdes al cerrar WP-6.3 (≈14 días desde el inicio). El motor anterior 0.21.x (evaluación inicial de la ADR, superada por 0.22/MSRV 1.91); no aplica la variante QuickJS, que queda sólo como plan de migración.
 
@@ -245,14 +245,14 @@ Estimaciones en días de un agente full-time, con tests y revisión; dependencia
 
 | Proyecto | Cómo integra JS | Datos verificados / enlaces |
 |---|---|---|
-| **Servo** | Embebe **SpiderMonkey** mediante el crate `mozjs` mantenido por el equipo de Servo (bindings `mozjs-sys` + `mozjs`; sigue `mozilla-esr153`/SpiderMonkey 153) | <https://github.com/servo/mozjs> · <https://github.com/servo/servo> · crate `mozjs` 0.26.14, **MPL-2.0** (crates.io). Megi no copia código de Servo; sólo se cita como referencia. |
-| **Ladybird** | Motor **LibJS propio en C++** dentro del navegador (su árbol `Libraries/LibJS` incluye parser, runtime y realms; p. ej. `Libraries/LibJS/Runtime/Realm.cpp`) | <https://github.com/LadybirdBrowser/ladybird> (rutas `Libraries/LibJS/CMakeLists.txt` y `Libraries/LibJS/Runtime/Realm.cpp` verificadas HTTP 200). Megi **no** copia su código. |
+| **Servo** | Embebe **SpiderMonkey** mediante el crate `mozjs` mantenido por el equipo de Servo (bindings `mozjs-sys` + `mozjs`; sigue `mozilla-esr153`/SpiderMonkey 153) | <https://github.com/servo/mozjs> · <https://github.com/servo/servo> · crate `mozjs` 0.26.14, **MPL-2.0** (crates.io). Cruor no copia código de Servo; sólo se cita como referencia. |
+| **Ladybird** | Motor **LibJS propio en C++** dentro del navegador (su árbol `Libraries/LibJS` incluye parser, runtime y realms; p. ej. `Libraries/LibJS/Runtime/Realm.cpp`) | <https://github.com/LadybirdBrowser/ladybird> (rutas `Libraries/LibJS/CMakeLists.txt` y `Libraries/LibJS/Runtime/Realm.cpp` verificadas HTTP 200). Cruor **no** copia su código. |
 | **Blitz** (DioxusLabs) | Renderizador HTML/CSS modular; su README indica que **aún no tiene bindings JS** («We don't yet have Blitz bindings for other languages (JavaScript, Python, etc.) but would accept contributions») | <https://github.com/DioxusLabs/blitz> (README verificado). No hay `packages/blitz-script` en `main` (404). Se cita como referencia de render; no se usa. |
 | **Anterior** | Motor ECMAScript pure Rust, >90 % de la spec actual, experimental y activo; usado por otros proyectos Rust como librería embebida | (conformidad histórica), crate 0.21.1 MSRV 1.88 (crates.io; evaluación inicial de la ADR, superada por 0.22/MSRV 1.91). |
 | **QuickJS** | Motor C pequeño y embebible, casi 100 % Test262, licencia MIT (~620 KB de tarball fuente) | <https://bellard.org/quickjs/>, <https://github.com/bellard/quickjs>; bindings `rquickjs` 0.14, MIT, MSRV 1.87. |
 | **V8** | Runtime C++ de Chromium; integrable vía `deno_core` (wrapper MIT, V8 BSD) | <https://github.com/v8/v8>, <https://github.com/denoland/deno>, crate `deno_core` 0.413.0. |
 
-**Nota de política**: ninguna opción copia código de Servo, Ladybird ni Blitz. Se usan componentes externos permitidos (el motor anterior o QuickJS como motores de lenguaje) o desarrollo propio (bindings, event loop, DOM), manteniendo el núcleo del navegador implementado en Megi.
+**Nota de política**: ninguna opción copia código de Servo, Ladybird ni Blitz. Se usan componentes externos permitidos (el motor anterior o QuickJS como motores de lenguaje) o desarrollo propio (bindings, event loop, DOM), manteniendo el núcleo del navegador implementado en Cruor.
 
 ---
 

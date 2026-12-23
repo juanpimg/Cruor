@@ -2,7 +2,7 @@
 """Render a curated list of real websites and produce a visual report.
 
 Default mode renders versioned HTML snapshots (deterministic, no network). Pass --live to
-fetch the real URLs through Megi's own `render` pipeline (TLS, CSS, images, JS included).
+fetch the real URLs through Cruor's own `render` pipeline (TLS, CSS, images, JS included).
 Live runs use the release profile by default: the performance budget is a production
 metric and debug timings are not comparable. `--debug` forces a debug diagnostic run.
 
@@ -38,7 +38,7 @@ except ModuleNotFoundError:  # pragma: no cover
 STATUS_DIR = Path("docs/status")
 SITES_MANIFEST = STATUS_DIR / "real_sites.toml"
 SNAPSHOT_DIR = Path("tests/fixtures/real-sites")
-ISSUE_BASE = "https://github.com/juanpimg/Megi/issues/"
+ISSUE_BASE = "https://github.com/juanpimg/Cruor/issues/"
 
 
 def png_relative(site_id: str) -> Path:
@@ -201,7 +201,7 @@ def render_command(source: str, png_path: Path, release: bool = False) -> list[s
         [
             "-q",
             "-p",
-            "megi-render",
+            "cruor-render",
             "--",
             source,
             str(png_path),
@@ -362,14 +362,14 @@ def render_html(
         else ""
     )
     return f"""<!DOCTYPE html>
-<html lang="es"><head><meta charset="utf-8"><title>Megi — render en webs reales</title>
+<html lang="es"><head><meta charset="utf-8"><title>Cruor — render en webs reales</title>
 <style>
 body{{font:14px/1.5 -apple-system,Segoe UI,Helvetica,Arial,sans-serif;color:#1f2328;max-width:1200px;margin:2rem auto;padding:0 1rem}}
 h1{{font-size:26px}} table{{border-collapse:collapse;width:100%}} th,td{{border:1px solid #d0d7de;padding:8px;text-align:left;vertical-align:top}}
 th{{background:#f6f8fa}} .meta{{color:#57606a;font-size:12px}}
 .note{{background:#fff8c5;border-left:4px solid #d29922;padding:10px 14px;margin:1rem 0}}
 </style></head><body>
-<h1>Megi — prueba real de render</h1>
+<h1>Cruor — prueba real de render</h1>
 <p class="meta">Modo: <b>{html.escape(mode)}</b>{' (' + html.escape(profile) + ')' if profile else ''}{' · capturado el ' + html.escape(generated_at) if generated_at else ''} · {summary} ·
 generado por <code>tools/real_site_check.py</code> desde <code>docs/status/real_sites.toml</code>.
 Refrescar con <code>python3 tools/real_site_check.py --live</code> (red) o sin flags (instantáneas).</p>
@@ -478,7 +478,7 @@ def refresh_hashes(root: Path) -> int:
 
 
 def main(argv: list[str]) -> int:
-    parser = argparse.ArgumentParser(description="Real-site render check for Megi.")
+    parser = argparse.ArgumentParser(description="Real-site render check for Cruor.")
     parser.add_argument("--live", action="store_true", help="fetch real URLs instead of snapshots")
     parser.add_argument("--offline", action="store_true", help="use versioned snapshots (default)")
     parser.add_argument(

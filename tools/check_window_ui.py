@@ -1,12 +1,12 @@
 #!/usr/bin/env python3
-"""Compile-free visual parity gate for the Megi window shell (Pillow only).
+"""Compile-free visual parity gate for the Cruor window shell (Pillow only).
 
 Two modes:
 
 * ``--compare A.png B.png --max-mae N`` prints ``MAE=...`` and exits 0 when the
   mean absolute channel difference is at most N, 1 otherwise.
 * ``--check [--captures DIR]`` compares the three Chromium references in
-  ``tests/fixtures/chrome/ui/`` against Megi captures (default:
+  ``tests/fixtures/chrome/ui/`` against Cruor captures (default:
   ``target/ui-captures/``) with the per-site thresholds below. Missing or
   invalid inputs are errors: this tool never synthesizes a reference, a
   capture or a measurement.

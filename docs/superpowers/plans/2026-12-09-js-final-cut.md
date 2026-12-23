@@ -2,13 +2,13 @@
 
 > **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
 
-**Goal:** Remove motor anterior from Megi completely, with the safe-Rust VM (`native-vm`) as the only JavaScript engine, without lowering the ADR-002 production bar (Test262 allowlist = 0, conformance harness PASS, all workspace tests and §6 gates green).
+**Goal:** Remove motor anterior from Cruor completely, with the safe-Rust VM (`native-vm`) as the only JavaScript engine, without lowering the ADR-002 production bar (Test262 allowlist = 0, conformance harness PASS, all workspace tests and §6 gates green).
 
-**Architecture:** The cut is already made on branch `rama-de-migración` (`d57d4bea`): `crates/js` defaults to `native-vm`, motor anterior is gone from `Cargo.toml`/`Cargo.lock`, and `render`/`webview`/`test_harness`/`bench` are rewired. That branch compiles (`cargo check --workspace --all-targets` = 0) and `cargo test -p megi-js` = 0 (122 tests), but it is **not publishable**: 162 Test262 failures and 12 failing workspace test binaries remain. The work below closes those gaps in the native VM and its host bridges, then deletes the dead el motor anterior source tree and publishes.
+**Architecture:** The cut is already made on branch `rama-de-migración` (`d57d4bea`): `crates/js` defaults to `native-vm`, motor anterior is gone from `Cargo.toml`/`Cargo.lock`, and `render`/`webview`/`test_harness`/`bench` are rewired. That branch compiles (`cargo check --workspace --all-targets` = 0) and `cargo test -p cruor-js` = 0 (122 tests), but it is **not publishable**: 162 Test262 failures and 12 failing workspace test binaries remain. The work below closes those gaps in the native VM and its host bridges, then deletes the dead el motor anterior source tree and publishes.
 
-**Tech Stack:** Rust 1.99, `crates/js/src/vm` (bytecode VM, heap, DOM host), `crates/js/src/native_vm_runtime` (drop-in `JsRuntime`), `megi-test-harness` Test262 reporter, `tools/test262_gate.py`, Cargo feature graph.
+**Tech Stack:** Rust 1.99, `crates/js/src/vm` (bytecode VM, heap, DOM host), `crates/js/src/native_vm_runtime` (drop-in `JsRuntime`), `cruor-test-harness` Test262 reporter, `tools/test262_gate.py`, Cargo feature graph.
 
-**Spec:** `docs/JAVASCRIPT-STRATEGY.md` (ADR-002, especially F3/F4 and the "no regression" rule), `docs/superpowers/specs/2026-11-24-megi-ambition-design.md` §2, `docs/superpowers/plans/2026-11-24-megi-ambition-master-plan.md`, `AGENTS.md`.
+**Spec:** `docs/JAVASCRIPT-STRATEGY.md` (ADR-002, especially F3/F4 and the "no regression" rule), `docs/superpowers/specs/2026-11-24-cruor-ambition-design.md` §2, `docs/superpowers/plans/2026-11-24-cruor-ambition-master-plan.md`, `AGENTS.md`.
 
 ## Global Constraints
 
@@ -54,13 +54,13 @@ Expected: clean tree, `d57d4bea` on top of `80907ee7`.
 - [ ] **Step 2: Record the current failure matrix**
 
 Run (from the worktree): `cargo test --workspace --no-fail-fast > /tmp/opencode/cut-baseline-tests.log 2>&1; echo $?`
-Run: `cargo run -p megi-test-harness -- --test262 --test262-full > /tmp/opencode/cut-baseline-test262.log 2>&1; echo $?`
+Run: `cargo run -p cruor-test-harness -- --test262 --test262-full > /tmp/opencode/cut-baseline-test262.log 2>&1; echo $?`
 Expected: 12 failing test binaries; 162 Test262 failures. Save both logs outside the repo.
 
 - [ ] **Step 3: Separate pre-existing failures**
 
-Run on `main` (el motor anterior): `cargo test -q -p megi-image --test decode`, `cargo test -q -p megi-render --lib`
-Record: `megi-image --test decode` has 1 pre-existing failure and `megi-render --lib` has 2 pre-existing failures on `main`. These three are out of scope; every other failure in Step 2 is a cut regression to close.
+Run on `main` (el motor anterior): `cargo test -q -p cruor-image --test decode`, `cargo test -q -p cruor-render --lib`
+Record: `cruor-image --test decode` has 1 pre-existing failure and `cruor-render --lib` has 2 pre-existing failures on `main`. These three are out of scope; every other failure in Step 2 is a cut regression to close.
 
 - [ ] **Step 4: Commit (only if files changed)**
 
@@ -70,10 +70,10 @@ No code changes; no commit. Continue on the same branch.
 
 **Files:**
 - Modify: `crates/js/src/vm/parser.rs`, `crates/js/src/vm/parser_es6.rs`, `crates/js/src/vm/exec_ops.rs`, `crates/js/src/vm/exec_builtins.rs`
-- Test: `cargo run -p megi-test-harness -- --test262 --test262-filter <filter>`
+- Test: `cargo run -p cruor-test-harness -- --test262 --test262-filter <filter>`
 
 **Interfaces:**
-- Consumes: `megi_js::vm::Value`, `Vm::eval` (native VM).
+- Consumes: `cruor_js::vm::Value`, `Vm::eval` (native VM).
 - Produces: correct `TypeError` for BigInt/Symbol coercion and correct `typeof` strings; no parser acceptance of invalid BigInt literal syntax.
 
 - [ ] **Step 1: Write the failing tests**
@@ -82,7 +82,7 @@ No new Rust test file: the pinned Test262 cases are the tests. Add a comment in 
 
 - [ ] **Step 2: Confirm the failures**
 
-Run: `for f in addition typeof symbol bigint; do cargo run -q -p megi-test-harness -- --test262 --test262-filter "$f" | grep -c FAIL; done`
+Run: `for f in addition typeof symbol bigint; do cargo run -q -p cruor-test-harness -- --test262 --test262-filter "$f" | grep -c FAIL; done`
 Expected: non-zero counts (162 total in the unfiltered run).
 
 - [ ] **Step 3: Implement the coercion/error rules**
@@ -91,7 +91,7 @@ In `exec_ops.rs` implement ECMA-262 §12.8.3 `ToPrimitive` ordering: Symbol/BigI
 
 - [ ] **Step 4: Verify green**
 
-Run: `cargo run -q -p megi-test-harness -- --test262 --test262-filter addition | grep -c FAIL` → expected `0`; repeat for `typeof`, `symbol`, `bigint`.
+Run: `cargo run -q -p cruor-test-harness -- --test262 --test262-filter addition | grep -c FAIL` → expected `0`; repeat for `typeof`, `symbol`, `bigint`.
 
 - [ ] **Step 5: Commit**
 
@@ -101,7 +101,7 @@ Run: `cargo run -q -p megi-test-harness -- --test262 --test262-filter addition |
 
 **Files:**
 - Modify: `crates/js/src/native_vm_runtime/modules.rs`, `crates/js/src/vm/compiler_es6.rs`
-- Test: `cargo run -p megi-test-harness -- --test262 --test262-filter export`
+- Test: `cargo run -p cruor-test-harness -- --test262 --test262-filter export`
 
 **Interfaces:**
 - Consumes: `ModuleResolver`/`ModuleLoader` from `crate::providers`.
@@ -109,7 +109,7 @@ Run: `cargo run -q -p megi-test-harness -- --test262 --test262-filter addition |
 
 - [ ] **Step 1: Write the failing test**
 
-Run: `cargo run -q -p megi-test-harness -- --test262 --test262-filter export`
+Run: `cargo run -q -p cruor-test-harness -- --test262 --test262-filter export`
 Expected FAIL for `language/export/escaped-as-export-specifier.js`, `escaped-default.js`, `escaped-from.js` with "module not found" instead of SyntaxError.
 
 - [ ] **Step 2: Implement parse-phase validation**
@@ -128,7 +128,7 @@ Run the Step 1 command → expected `0` FAIL lines for the three cases.
 
 **Files:**
 - Modify: `crates/js/src/native_vm_runtime/mod.rs` (`advance`, `run_until_with_budget`, timer queue), `crates/render/src/scripts/event_loop.rs`
-- Test: `cargo test -p megi-render --lib scripts::event_loop::tests`
+- Test: `cargo test -p cruor-render --lib scripts::event_loop::tests`
 
 **Interfaces:**
 - Consumes: `JsRuntime::advance(Duration)`, `run_until_with_budget(deadline_ms, max_timers)`, `take_document`.
@@ -141,7 +141,7 @@ Use the existing tests in `crates/render/src/scripts/event_loop.rs`:
 
 - [ ] **Step 2: Confirm the failures**
 
-Run: `cargo test -p megi-render --lib scripts::event_loop::tests -- --nocapture`
+Run: `cargo test -p cruor-render --lib scripts::event_loop::tests -- --nocapture`
 Expected: `distant_timer_jumps_directly_without_empty_spins` fails with `left: 1000000, right: 1005000` (the cut baseline).
 
 - [ ] **Step 3: Implement deadline jumping**
@@ -160,10 +160,10 @@ Run the Step 2 command → all six tests pass.
 
 **Files:**
 - Modify: `crates/js/src/vm/dom_net_canvas.rs` (`resolve_fetch_url`, `handle_fetch`, XHR/WebSocket host calls), `crates/render/src/scripts/network.rs`, `crates/net/src/pac.rs`
-- Test: `cargo test -p megi-render --lib scripts::network`, `cargo test -p megi-net`, `cargo test -p megi-render --test document_cookie_tests`
+- Test: `cargo test -p cruor-render --lib scripts::network`, `cargo test -p cruor-net`, `cargo test -p cruor-render --test document_cookie_tests`
 
 **Interfaces:**
-- Consumes: `FetchProvider`, `WebSocketProvider` (owned closures, `Send + Sync`), `megi_js::host::FetchRequest`.
+- Consumes: `FetchProvider`, `WebSocketProvider` (owned closures, `Send + Sync`), `cruor_js::host::FetchRequest`.
 - Produces: relative URLs resolved against the document base; caps enforced before provider invocation; CORS preflight errors mapped to promise rejection; PAC scripts evaluate with the native VM parser.
 
 - [ ] **Step 1: Write the failing tests**
@@ -172,7 +172,7 @@ Use existing tests: `websocket_provider_installed_when_workers_disabled`, `webso
 
 - [ ] **Step 2: Confirm the failures**
 
-Run: `cargo test -p megi-render --lib scripts::network -- --nocapture`, `cargo test -p megi-net --lib`, `cargo test -p megi-render --test document_cookie_tests`
+Run: `cargo test -p cruor-render --lib scripts::network -- --nocapture`, `cargo test -p cruor-net --lib`, `cargo test -p cruor-render --test document_cookie_tests`
 Expected: caps report `0` provider calls where `1` is expected; PAC fails with `SyntaxError: unexpected token Slash`; the cookie test passes (already fixed on this branch — keep it green).
 
 - [ ] **Step 3: Implement the bridges**
@@ -191,7 +191,7 @@ Run the three Step 2 commands → all exit `0`.
 
 **Files:**
 - Modify: `crates/js/src/vm/dom_web_apis.rs`, `crates/js/src/native_vm_runtime/mod.rs`, `crates/render/src/devtools.rs`, `crates/browser/src/webdriver.rs`
-- Test: `cargo test -p megi-render --test animations`, `cargo test -p megi-render --test browser_api_tests`, `cargo test -p megi-browser --test webdriver_classic_commands`, `cargo test -p megi-browser --test webdriver_bidi`, `cargo test -p megi-browser --test webdriver_dom_events`
+- Test: `cargo test -p cruor-render --test animations`, `cargo test -p cruor-render --test browser_api_tests`, `cargo test -p cruor-browser --test webdriver_classic_commands`, `cargo test -p cruor-browser --test webdriver_bidi`, `cargo test -p cruor-browser --test webdriver_dom_events`
 
 **Interfaces:**
 - Consumes: `DocumentRealm` (now `#[derive(Default)]`, methods `bind_document_with_url`, `is_bound`, `sync_document`, `eval`, `run_until`, `dispatch_event`), `ComputedStyleProvider`.
@@ -271,7 +271,7 @@ Remove each file only after confirming it is behind a disabled cfg and has no no
 
 - [ ] **Step 3: Run the full §6 gate**
 
-Run: `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo check --workspace --all-targets`, `cargo check --workspace --no-default-features`, `cargo test --workspace`, `cargo test -p megi-js --no-default-features`, `cargo run --release -p megi-test-harness -- --summary`, `python3 tools/check_arch.py`, `python3 tools/check_docs_links.py`, `python3 tools/update_progress.py --check`, `python3 tools/update_coverage.py --check`, `python3 tools/audit_coverage.py --check --strict`, `python3 tools/check_conformance_freshness.py`, `python3 tools/check_no_compile_gates.py`, `deslop-please --allow .deslop-please.allow`.
+Run: `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo check --workspace --all-targets`, `cargo check --workspace --no-default-features`, `cargo test --workspace`, `cargo test -p cruor-js --no-default-features`, `cargo run --release -p cruor-test-harness -- --summary`, `python3 tools/check_arch.py`, `python3 tools/check_docs_links.py`, `python3 tools/update_progress.py --check`, `python3 tools/update_coverage.py --check`, `python3 tools/audit_coverage.py --check --strict`, `python3 tools/check_conformance_freshness.py`, `python3 tools/check_no_compile_gates.py`, `deslop-please --allow .deslop-please.allow`.
 Expected: every command exit `0` except the documented pre-existing `check_arch` legacy violations; no new warnings; harness says PASS with empty allowlist.
 
 - [ ] **Step 4: A/B and freshness**
@@ -280,7 +280,7 @@ Run the recorded A/B from `docs/PERF-INVESTIGATION-2026-12-09.md` against the pr
 
 - [ ] **Step 5: Commit, rebase, push**
 
-`git commit -s -m "feat(js): remove el motor anterior engine and finish ADR-002 F4"`; then `git fetch origin && git rebase origin/main && git push origin HEAD:main`; finally `git -C /home/jp/Escritorio/Proyectos/Megi fetch origin && git -C /home/jp/Escritorio/Proyectos/Megi pull --ff-only origin main`.
+`git commit -s -m "feat(js): remove el motor anterior engine and finish ADR-002 F4"`; then `git fetch origin && git rebase origin/main && git push origin HEAD:main`; finally `git -C /home/jp/Escritorio/Proyectos/Cruor fetch origin && git -C /home/jp/Escritorio/Proyectos/Cruor pull --ff-only origin main`.
 Expected: local `main`, worktree and `origin/main` at the same hash; push output shows `main -> main`.
 
 ---
@@ -291,7 +291,7 @@ The migration is finished only when **all** of these are true and pasted as evid
 
 1. `grep -r motor anterior` → 0 hits in `Cargo.toml` and `crates/**/*.rs`; `Cargo.lock` has 0 motor anterior entries.
 2. `cargo check --workspace --all-targets` → exit 0; `cargo test --workspace` → exit 0 (excluding the three failures recorded as pre-existing in Task 1 Step 3, which must be fixed in separate issues if they still fail).
-3. `cargo run --release -p megi-test-harness -- --summary` → PASS with `tests/test262/allowlist.toml` empty and `tools/test262_gate.py` exit 0.
+3. `cargo run --release -p cruor-test-harness -- --summary` → PASS with `tests/test262/allowlist.toml` empty and `tools/test262_gate.py` exit 0.
 4. ADR-002 in `docs/JAVASCRIPT-STRATEGY.md` records F4 complete with the measured numbers; `docs/ARCHITECTURE.md`, `deny.toml` and the coverage ledger contain no el motor anterior references.
 5. `origin/main`, local `main` and the worktree are at the pushed commit hash.
 
@@ -306,7 +306,7 @@ pero **no mergeado** a `main`. `origin/main` sigue en `5b8e5dc6` con
 motor anterior. Gate §6 sobre la rama: `workspace=101`, `harness=1`, `arch=1`
 (`fmt=0`, `clippy=0`). Test262: **98 fallos**, allowlist ≠ 0.
 
-Commits verificados sobre la rama (cada uno con `cargo test -p megi-js` y clippy
+Commits verificados sobre la rama (cada uno con `cargo test -p cruor-js` y clippy
 en verde; recuentos de Test262 medidos con `--test262 --test262-full`):
 
 - `d23ee04` Math namespace (typeof 4/16 → 5/16).

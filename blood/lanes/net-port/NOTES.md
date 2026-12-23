@@ -1,7 +1,7 @@
-# net-port: Rust `megi-net` -> Blood
+# net-port: Rust `cruor-net` -> Blood
 
-Namespace: **`megi_net`** (the oracle crate is `megi-net`; the lane package is
-`megi_net_port`). Files live at the lane root, like the other `blood/lanes/*`
+Namespace: **`cruor_net`** (the oracle crate is `cruor-net`; the lane package is
+`cruor_net_port`). Files live at the lane root, like the other `blood/lanes/*`
 packages. Nothing here was compiled or run: the instructions for this batch
 forbid invoking the Blood toolchain.
 

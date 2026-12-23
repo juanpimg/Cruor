@@ -1,7 +1,7 @@
 # datefmt
 
 Proleptic Gregorian date math over milliseconds since the Unix epoch, in UTC.
-Pure Blood, no imports, namespace `megi`. Intended as a reusable engine
+Pure Blood, no imports, namespace `cruor`. Intended as a reusable engine
 utility (Date builtins, HTTP dates, logs, parsers).
 
 ## Files

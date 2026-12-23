@@ -1,7 +1,7 @@
-# core-port: Rust `megi-core` -> Blood
+# core-port: Rust `cruor-core` -> Blood
 
-Namespace: **`megi_core`** (the oracle crate is `megi-core`; the lane package is
-`megi_core_port`). Files live at the lane root, like the other `blood/lanes/*`
+Namespace: **`cruor_core`** (the oracle crate is `cruor-core`; the lane package is
+`cruor_core_port`). Files live at the lane root, like the other `blood/lanes/*`
 packages.
 
 ## What was ported

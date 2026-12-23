@@ -1,14 +1,14 @@
-# Engine probe (`megi_probe`)
+# Engine probe (`cruor_probe`)
 
-`megi_probe` is a line-oriented, scriptable harness for talking to the real
+`cruor_probe` is a line-oriented, scriptable harness for talking to the real
 engine instead of guessing from screenshots. It drives a real `WebView`, prints
 the navigation timeline, `RenderStats` (per-phase timings, scripts, console,
 warnings, network events), body text, a DOM tree, hit-test regions and PNG
 output. Links clicked through it navigate exactly as the shell would.
 
 ```bash
-cargo build -p megi-webview --features full --bin megi_probe
-./target/debug/megi_probe <<'EOF'
+cargo build -p cruor-webview --features full --bin cruor_probe
+./target/debug/cruor_probe <<'EOF'
 viewport https://www.youtube.com/watch?v=dQw4w9WgXcQ
 links
 hit 400 300
@@ -32,7 +32,7 @@ inspecting the final DOM.
 
 Every `load`/`full` prints `timeline.*` and `timing.*` in milliseconds. This is
 how the 20 s watchdog was localized: `scripting_ms` dominated the total while
-`fetch_ms` stayed near 1 s. Set `MEGI_TRACE_SCRIPTS=1` with the `render` binary
+`fetch_ms` stayed near 1 s. Set `CRUOR_TRACE_SCRIPTS=1` with the `render` binary
 for a per-script byte/time breakdown.
 
 ## First-paint script budget

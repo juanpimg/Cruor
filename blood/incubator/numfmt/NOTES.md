@@ -5,7 +5,7 @@ One self-contained Blood module for ECMA-262 `Number::toString` (radix 10) and
 
 ## Files
 
-- `numfmt.blood` - the module (`namespace megi`).
+- `numfmt.blood` - the module (`namespace cruor`).
 - `numfmt_tests.blood` - `test` blocks; written but **not run** (this task
   forbids compilation).
 - `NOTES.md` - this document.

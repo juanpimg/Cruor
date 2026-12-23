@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Production acceptance gate and status dashboard for Megi (M9).
+"""Production acceptance gate and status dashboard for Cruor (M9).
 
 Reads every metric exclusively from generated repository artifacts — never
 estimates or hardcodes counts. Exits non-zero under ``--strict`` whenever
@@ -289,7 +289,7 @@ def evaluate(root: Path) -> dict[str, Any]:
     missing = [b["name"] for b in bars if not b["ok"]]
     passed_count = len(bars) - len(missing)
     return {
-        "schema": "megi-production-gate/1",
+        "schema": "cruor-production-gate/1",
         "overall_ready": len(missing) == 0,
         "passed_bars": passed_count,
         "total_bars": len(bars),
@@ -329,7 +329,7 @@ def render_dashboard(report: dict[str, Any]) -> str:
         "<html lang=\"en\">\n"
         "<head>\n"
         "  <meta charset=\"utf-8\">\n"
-        "  <title>Megi Production Acceptance Gate</title>\n"
+        "  <title>Cruor Production Acceptance Gate</title>\n"
         "  <style>\n"
         "    body { font-family: system-ui, sans-serif; max-width: 980px; margin: 2rem auto; padding: 0 1rem; color: #1f2328; }\n"
         "    .badge { display: inline-block; padding: 0.35rem 0.75rem; border-radius: 6px; color: #fff; font-weight: 700; }\n"
@@ -339,7 +339,7 @@ def render_dashboard(report: dict[str, Any]) -> str:
         "  </style>\n"
         "</head>\n"
         "<body>\n"
-        "  <h1>Megi Production Acceptance Gate</h1>\n"
+        "  <h1>Cruor Production Acceptance Gate</h1>\n"
         f"  <p><span class=\"badge\" style=\"background:{badge_bg}\">{html.escape(verdict)}</span></p>\n"
         f"  <p>{html.escape(missing_line)}</p>\n"
         "  <table>\n"

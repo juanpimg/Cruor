@@ -1,7 +1,7 @@
-# browser-port: Rust `megi-browser` (headless slices) -> Blood
+# browser-port: Rust `cruor-browser` (headless slices) -> Blood
 
-Namespace: **`megi_browser`** (the oracle crate is `megi-browser`; the lane
-package is `megi_browser_port`). Files live at the lane root, like the other
+Namespace: **`cruor_browser`** (the oracle crate is `cruor-browser`; the lane
+package is `cruor_browser_port`). Files live at the lane root, like the other
 `blood/lanes/*` packages.
 
 Scope: the headless parts of `crates/browser` - the headless screenshot API,
@@ -98,7 +98,7 @@ tests.
 
 - **Headless rendering.** `render_target`, `render_target_with_options`,
   `reader_url`, `render_target_with_find`, `render_target_with_chrome*` and the
-  corresponding `screenshot*` entry points call `megi_webview::render`,
+  corresponding `screenshot*` entry points call `cruor_webview::render`,
   `reader`, `find`, `chrome`, `favicon`, `title` and `pages`, none of which
   live in this lane. What is ported is the pure half: viewport validation and
   folding into `RenderOptions` (`render_plan*`), the `RenderOutput` fields the
@@ -108,7 +108,7 @@ tests.
   concern; only the band-sizing arithmetic would be portable and it reads the
   chrome layout contract of another lane, so it is not reproduced here.
 - **Accessibility tests** parse their fixtures with
-  `megi_html.parse_document(html, true)` (the `lanes/html-port` contract).
+  `cruor_html.parse_document(html, true)` (the `lanes/html-port` contract).
 - **`headless_convert`** uses the webview lane's `Pixmap`/`Color` geometry
   contract; `pixmap_to_0rgb` and `expected_buffer_len` are pure.
 - **`session_platform.blood`** reproduces exactly the slice of tabs,

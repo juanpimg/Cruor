@@ -21,13 +21,13 @@ _spec.loader.exec_module(bench_compare)
 
 def bench_doc(rows: dict[str, float]) -> dict:
     return {
-        "schema": "megi-bench-v1",
+        "schema": "cruor-bench-v1",
         "results": [{"name": name, "median_ms": ms} for name, ms in rows.items()],
     }
 
 
 def baseline_doc(rows: dict[str, float]) -> dict:
-    return {"schema": "megi-bench-baseline-v1", "rows": [
+    return {"schema": "cruor-bench-baseline-v1", "rows": [
         {"name": name, "median_ms": ms, "group": "x"} for name, ms in rows.items()
     ]}
 

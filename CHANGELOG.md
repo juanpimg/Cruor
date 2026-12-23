@@ -1,6 +1,6 @@
 # Changelog
 
-All notable changes to Megi are documented here. The project is pre-1.0 and
+All notable changes to Cruor are documented here. The project is pre-1.0 and
 does not yet follow strict semantic versioning; the format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
@@ -24,9 +24,9 @@ does not yet follow strict semantic versioning; the format follows
 - **Column flex auto-height layout** (`crates/layout/src/flex.rs`, `#696`): made
   `outer_main`/`outer_cross` direction-aware and preserved measured content height for
   auto-height column flex items.
-- **Release packaging workflow** (`.github/workflows/release.yml`): package the `megi`
+- **Release packaging workflow** (`.github/workflows/release.yml`): package the `cruor`
   binary (`crates/shell`) instead of non-existent `shell`.
-- **Tooling and script hardening** (`b245e49`): `tools/dev.sh`, `tools/megi.sh`,
+- **Tooling and script hardening** (`b245e49`): `tools/dev.sh`, `tools/cruor.sh`,
   `tools/update_psl.sh`, `tools/render_fixture.sh`, `tools/png_check.py`, and
   `tools/whatwg_spec.py`.
 
@@ -57,7 +57,7 @@ does not yet follow strict semantic versioning; the format follows
   `<use>`; without those elements the existing fixtures stay byte-identical.
 - **Shell downloads, reader mode and per-site zoom** (`30c27b3`, shell 253 tests):
   deterministic download progress in the status bar (`guardando… <name>` → final name,
-  last download per tab), `reader.rs` extractor with `about:reader`/`megi://reader`,
+  last download per tab), `reader.rs` extractor with `about:reader`/`cruor://reader`,
   `Ctrl+Shift+R` and `--reader` (combinable with `--chrome`/`--find`), and per-origin zoom
   persisted in `session.json` (`siteZooms`, cap 64, tolerant parsing, `--no-session`
   respected).
@@ -757,7 +757,7 @@ does not yet follow strict semantic versioning; the format follows
   `RenderStats.referrer_policy` is exposed in `--json`; six loopback tests. The
   resolver now runs under `css::state::with_state` both pre- and post-script, so
   `:checked/:disabled/:enabled/:read-only/:required/:placeholder-shown` derive
-  from the live DOM and `data-megi-*` (`data-megi-focused` from the shell);
+  from the live DOM and `data-cruor-*` (`data-cruor-focused` from the shell);
   fixture `css_state.html` and five tests prove visible borders/backgrounds in
   the PNG. Two extra gradient integration tests (fixtures, no I/O, pixels and
   clip:text). Limits: per-render snapshot, no hover/active, approximated
@@ -803,7 +803,7 @@ does not yet follow strict semantic versioning; the format follows
   representable and becomes invalid, documented), real state pseudo-classes
   (`:focus`, `:focus-visible`, `:hover`, `:active`, `:checked`, `:disabled`,
   `:enabled`, `:read-only`, `:read-write`, `:required`, `:placeholder-shown`)
-  through `StateContext`/`data-megi-*` plus
+  through `StateContext`/`data-cruor-*` plus
   `matches_with_state`/`with_state`/`resolve_document_styles_with_media_and_state`,
   grid parsing (`grid-template-*` tracks fixed/%/fr/auto/repeat, 1,024 cap),
   and `-webkit-background-clip` as a `background-clip` alias (5 tests).
@@ -872,9 +872,9 @@ does not yet follow strict semantic versioning; the format follows
 - **UA form styles and editable forms** (commit `082f52d` + `67f7c57`):
   approximate UA rules for text/search/email/password/number/file/date inputs,
   submit/button/reset, checkbox/radio (`[checked]`, 13 px), textarea, select,
-  label/fieldset/legend, `[disabled]`/`[readonly]`, `[data-megi-focused]` and
-  `[data-megi-active]`; the shell adds `src/forms.rs` with a stable
-  `data-megi-form-id`, `FocusState`, UTF-8 `TextEdit` with caret, value/checked/
+  label/fieldset/legend, `[disabled]`/`[readonly]`, `[data-cruor-focused]` and
+  `[data-cruor-active]`; the shell adds `src/forms.rs` with a stable
+  `data-cruor-form-id`, `FocusState`, UTF-8 `TextEdit` with caret, value/checked/
   focus/active patching, a bounded `data:` snapshot re-render, click-to-focus
   (taking precedence over links), typing/Backspace/Tab/Esc, checkbox/radio
   toggles and a button flash; **Enter never submits** and scripts stay disabled
@@ -1303,7 +1303,7 @@ does not yet follow strict semantic versioning; the format follows
   truncation, same-URL no-op, failures keep the entry). Shortcuts:
   Alt+Left/Backspace/`b` back, Alt+Right/`n` forward, `r` reload, `q`/Esc quit,
   full scroll and HiDPI. Dynamic title `<title>` + short URL + scroll % +
-  `[recortado]`, error titles `Megi — error: …`; hit regions and title come from
+  `[recortado]`, error titles `Cruor — error: …`; hit regions and title come from
   the **same render as the pixels**; HTTP redirects replace the history entry.
   34 new tests → **80** shell. Follow-up: adopt `paint::find_link_at` once
   `render::RenderOutput` exposes `hit_regions` (one-function change; PNG/golden
@@ -1472,7 +1472,7 @@ does not yet follow strict semantic versioning; the format follows
 - **`crates/shell` (Phase 7 start)**: `winit` 0.30.13 + `softbuffer` 0.4.8
   window (X11/Wayland `dlopen`, `0RGB` presentation, resize debounce, q/Esc/r
   keys, error frame) and a headless `--screenshot` mode without `EventLoop`;
-  `megi` CLI and `tools/megi.sh`; 20 tests. Screenshot 640×400
+  `cruor` CLI and `tools/cruor.sh`; 20 tests. Screenshot 640×400
   `md5 7324e851…`, identical to the render pipeline.
 - `docs/images/images-e2e.png`: capture of the image pipeline fixture
   (15,625 B) added to the documentation.

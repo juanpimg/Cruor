@@ -6,7 +6,7 @@ running `blood`, `cargo` or the test suite). The code follows the style of
 
 ## Files
 
-- `pfilter.blood` (namespace `megi`, 102 lines) - the module.
+- `pfilter.blood` (namespace `cruor`, 102 lines) - the module.
 - `pfilter_tests.blood` - `test` blocks plus `pf_`-prefixed helpers. Not wired
   into the package and never run.
 - `NOTES.md` - this file.

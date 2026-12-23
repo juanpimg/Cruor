@@ -1,7 +1,7 @@
-# layout-port: Rust `megi-layout` -> Blood
+# layout-port: Rust `cruor-layout` -> Blood
 
-Namespace: **`megi_layout`** (the oracle crate is `megi-layout`; the lane package
-is `megi_lane_layout_port`). Files live at the lane root, like the other
+Namespace: **`cruor_layout`** (the oracle crate is `cruor-layout`; the lane package
+is `cruor_lane_layout_port`). Files live at the lane root, like the other
 `blood/lanes/*` packages: 53 Blood modules plus `package.blood`, 9,230 lines,
 264 `test` blocks.
 
@@ -43,7 +43,7 @@ blocks are written but not executed.
 | `ifc.blood` | `inline/baseline.rs` (CSS 2.2 §10.8.1 half-leading, vertical-align, anchors) |
 | `line_breaking.blood` | `inline/line_breaking.rs` (soft wrap search, line trimming, long-word chunking) |
 | `bidi.blood` | `bidi.rs` (simplified UAX #9) |
-| `calc.blood` | `calc.rs` + `megi_css::calc` evaluation |
+| `calc.blood` | `calc.rs` + `cruor_css::calc` evaluation |
 | `columns.blood` | multi-column balancing (CSS Multi-column 1 §5-§7); no direct Rust layout file |
 | `clip.blood` | rectangular overflow clip stack (layout/paint contract; shared with `incubator/clip`) |
 | `text_cache.blood` | `text_cache.rs` (measurement memo; the hasher is Blood's `Map`) |
@@ -86,7 +86,7 @@ blocks are written but not executed.
 
 ## Integration gaps (style/dom contract)
 
-The Blood computed style is a subset of `megi_css::ComputedStyle`. These
+The Blood computed style is a subset of `cruor_css::ComputedStyle`. These
 properties have no Blood field yet, so the modules that need them are algorithm
 ports with explicit inputs, not wired into `layout()`:
 
@@ -155,7 +155,7 @@ ports with explicit inputs, not wired into `layout()`:
   itself has no Blood counterpart because `Map` owns hashing.
 - The lane's `layout.blood`, `layout_tests.blood`, `layout_adv_tests.blood`
   and `layout_units_tests.blood` differ from their integrated `src/` copies
-  only by the namespace declaration (`megi_layout` here, `megi` there) and
+  only by the namespace declaration (`cruor_layout` here, `cruor` there) and
   the lane's package context.
 
 ## Test deviations (exact reasons)

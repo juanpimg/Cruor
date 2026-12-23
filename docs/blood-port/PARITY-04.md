@@ -1,11 +1,11 @@
 # PARITY-04 · Paridad visual de los 15 fixtures
 
 Fecha: 2026-12-23. Motor: Blood (`blood/`), compilado **una sola vez** con
-`./tools/blood1 build -o /tmp/opencode/megi-parity4` (BLOOD_JOBS=1, 19 s,
+`./tools/blood1 build -o /tmp/opencode/cruor-parity4` (BLOOD_JOBS=1, 19 s,
 salida 0). Referencia: Chrome headless (`--headless=new --disable-gpu
 --hide-scrollbars --window-size=800,2600`, perfil reutilizado, capturas de
 800x2600 recortadas con PIL por filas uniformes finales). Nuestro render:
-`megi-parity4 <fixture> out.png 800`. Comparación:
+`cruor-parity4 <fixture> out.png 800`. Comparación:
 `blood/tools/harness/compare.py --tolerance 8` (redimensiona ambos al tamaño
 de la referencia); hojas en `/tmp/opencode/sheets-p4/sheet-<nn>.png`.
 Ningún render, captura ni comparación agotó su tiempo: los 15 con código 0

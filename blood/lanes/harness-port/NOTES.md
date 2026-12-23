@@ -1,7 +1,7 @@
-# harness-port: Rust `megi-test-harness` -> Blood
+# harness-port: Rust `cruor-test-harness` -> Blood
 
-Namespace: **`megi_harness`** (the oracle crate is `megi-test-harness`; the lane
-package is `megi_harness_port`). Files live at the lane root, like the other
+Namespace: **`cruor_harness`** (the oracle crate is `cruor-test-harness`; the lane
+package is `cruor_harness_port`). Files live at the lane root, like the other
 `blood/lanes/*` packages. Nothing in this lane was compiled or run: the task
 forbids invoking the Blood compiler.
 
@@ -73,8 +73,8 @@ engine.
 
 ## What is not ported (engine seams)
 
-This lane is a standalone package, so it cannot import `megi_html`,
-`megi_css`, `megi_js` or `megi_core`. The parts of the harness that call those
+This lane is a standalone package, so it cannot import `cruor_html`,
+`cruor_css`, `cruor_js` or `cruor_core`. The parts of the harness that call those
 engines are represented by a **plan** (pure fixture work) plus an **evaluate**
 function (takes the engine output), so an adapter from the corresponding Blood
 lane can plug in without rewriting the harness:
@@ -136,7 +136,7 @@ loud errors the `serde` derive would have produced.
   parent, extension, stem, normalization, relative paths and traversal checks
   as POSIX string operations (every fixture path is `/`-separated).
 - **No environment access in this lane.** `workspace_root()` takes the root
-  and `Test262Tree::discover` takes the already-read `MEGI_TEST262_ROOT` as
+  and `Test262Tree::discover` takes the already-read `CRUOR_TEST262_ROOT` as
   `from_env`; the CLI adapter reads the environment.
 - **`usize` -> `u64`** everywhere (indices, counts, slots), like `core-port`.
 - **`Result<_, String>` -> `fails { HarnessError, std.sys.IoError }`** (or
@@ -180,7 +180,7 @@ loud errors the `serde` derive would have produced.
    `vendored_async_case_completes_through_done`, async runtime tests,
    module loader tests) need the JS runtime; the policy/verdict/resolver
    halves are covered.
-3. WPT component runner tests need `megi_html` + `megi_js`; the extraction
+3. WPT component runner tests need `cruor_html` + `cruor_js`; the extraction
    and result-shaping halves are covered.
 4. Serializer fixture totals (230 cases, 5 suites) need the vendored
    `tests/html5lib-tests/serializer` files; the pipeline itself is complete

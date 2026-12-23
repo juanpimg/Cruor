@@ -1,4 +1,4 @@
-# Mapa de migración Megi: Rust → Blood
+# Mapa de migración Cruor: Rust → Blood
 
 > Estado: mapa inicial (no ejecutable como plan). Fuente de verdad del código: el
 > árbol Rust de este repo (~405.000 líneas `.rs` en 20 crates). Cada crate portado
@@ -31,7 +31,7 @@ Líneas = `.rs` contadas en `crates/<crate>`. Dificultad: baja / media / alta / 
 | `js` | 72.694 | Runtime ECMAScript + bindings DOM, eventos, módulos, workers, fetch | getrandom | alta: el crate más grande y una VM propia | 4 | 7: lexer/parser / bytecode y VM / builtins / DOM y eventos / módulos / workers / fetch y providers | suite de `js` y conformidad propia |
 | `browser` | 42.881 | Librería headless/native, PDF, WebDriver BiDi, DevTools, IPC, sesiones | serde, serde_json | alta: plataforma, IPC y serialización | 4 | 6: API headless / PDF / WebDriver BiDi / DevTools / IPC renderer / sesiones, descargas, a11y | tests de `browser` y capturas |
 | `sandbox` | 1.316 | Política de aislamiento del renderer (Landlock) | landlock, rustix | bloqueado: syscalls Linux y FFI del SO | 4 | 1 | tests de política en Linux |
-| `megi-rune` | 12.833 | Shell interactivo por defecto | rune (taffy + wgpu + winit) | bloqueado: UI externa con GPU | 4 | 3: ventana y chrome / entrada y atajos / pestañas, menús y sesión | tests del shell (100+) |
+| `cruor-rune` | 12.833 | Shell interactivo por defecto | rune (taffy + wgpu + winit) | bloqueado: UI externa con GPU | 4 | 3: ventana y chrome / entrada y atajos / pestañas, menús y sesión | tests del shell (100+) |
 
 ## Olas
 
@@ -44,7 +44,7 @@ Líneas = `.rs` contadas en `crates/<crate>`. Dificultad: baja / media / alta / 
   tipografía y red. Aquí viven los bloqueos de terceros.
 - **Ola 3 — Motor de render.** `raster`, `paint`, `render`, `webview`: del display
   list al PNG y la API embebible.
-- **Ola 4 — Host y JavaScript.** `js`, `browser`, `sandbox`, `megi-rune`.
+- **Ola 4 — Host y JavaScript.** `js`, `browser`, `sandbox`, `cruor-rune`.
 - **Ola 5 — Cutover.** El shell usa `webview` en Blood, se retira el árbol Rust y
   el gate de conformidad corre contra Blood.
 
@@ -60,7 +60,7 @@ Líneas = `.rs` contadas en `crates/<crate>`. Dificultad: baja / media / alta / 
 4. **`js` en paralelo desde la ola 1** en su front-end (lexer/parser/VM), porque
    solo depende de `core`, `html`, `css` y `js-native`; los bindings esperan a
    `layout` y `render`.
-5. **`browser`, `sandbox` y `megi-rune` al final**: dependen de plataforma y de
+5. **`browser`, `sandbox` y `cruor-rune` al final**: dependen de plataforma y de
    decisiones que aún no están cerradas.
 
 ## Bloqueos
@@ -68,7 +68,7 @@ Líneas = `.rs` contadas en `crates/<crate>`. Dificultad: baja / media / alta / 
 | Bloqueo | Crate | Estado |
 |---|---|---|
 | TLS/cripto sin auditar (`rustls`, `webpki-roots`, `rcgen`) | `net` | espera auditoría de cripto en Blood |
-| `wgpu`/`winit`/`rune` (UI con GPU) | `megi-rune` | bloqueado hasta UI nativa (M9) o bindings |
+| `wgpu`/`winit`/`rune` (UI con GPU) | `cruor-rune` | bloqueado hasta UI nativa (M9) o bindings |
 | `woff2-patched`, `fontdb`, `rustybuzz`, `ttf-parser`, `ab_glyph` | `fonts` | portar o auditar; WOFF2 es el más delicado |
 | `avif-rust` (decoder AV1) | `image` | bloqueado o portar con auditoría |
 | `landlock`, `rustix` (syscalls) | `sandbox` | específico de Linux y del host |
@@ -87,6 +87,6 @@ Líneas = `.rs` contadas en `crates/<crate>`. Dificultad: baja / media / alta / 
 
 - `net` con TLS real, y cualquier ruta de cripto del host.
 - `sandbox` (Landlock) y todo uso de FFI del SO.
-- `megi-rune` (rune + wgpu + winit) hasta que exista UI nativa o bindings.
+- `cruor-rune` (rune + wgpu + winit) hasta que exista UI nativa o bindings.
 - `image` AVIF/AV1 y `fonts` WOFF2 si no se portan/auditan.
 - `browser` en sus partes de plataforma (BiDi, DevTools, IPC nativo).

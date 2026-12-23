@@ -1,6 +1,6 @@
 # URL subset (`url.blood`)
 
-A practical WHATWG URL subset in Blood 0.0.19, namespace `megi`: parse,
+A practical WHATWG URL subset in Blood 0.0.19, namespace `cruor`: parse,
 resolve and serialise `file:`, `http:`, `https:`, `data:` and other opaque
 schemes. No imports; only `str`, `Option`, `Vec`-free string building and
 `std.text` helpers from the standard library.

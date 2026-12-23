@@ -1,7 +1,7 @@
 # typedarr - typed-array storage model
 
 The storage model behind `ArrayBuffer` / `TypedArray` / `DataView`, written as
-a standalone Blood module (namespace `megi`) with no dependencies beyond the
+a standalone Blood module (namespace `cruor`) with no dependencies beyond the
 Blood standard library.
 
 ## Files
@@ -29,7 +29,7 @@ Kinds (ES2023 24.1.1.4, Table 74): `0` u8, `1` i8, `2` u16, `3` i16, `4` u32,
 ## Assumptions and decisions
 
 - **Little-endian.** Typed arrays are native-endian (ES2023 25.1.2.1). Every
-  target Megi supports is little-endian, so the module assumes it instead of
+  target Cruor supports is little-endian, so the module assumes it instead of
   carrying a swap branch. Bytes are assembled/disassembled with shifts.
 - **Wrapping index.** `ta_get`/`ta_set` use `i % len`, per the task. A
   zero-length view reads `0.0` and ignores writes (JS has no zero-length

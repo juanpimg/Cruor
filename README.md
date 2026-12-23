@@ -1,8 +1,8 @@
 <p align="center">
-  <img src="docs/branding/logo/dragon-final-512.png" width="300" alt="Megi, el dragón">
+  <img src="docs/branding/logo/dragon-final-512.png" width="300" alt="Cruor, el dragón">
 </p>
 
-<h1 align="center">Megi Web Engine</h1>
+<h1 align="center">Cruor Web Engine</h1>
 
 <p align="center">
   <strong>Un motor de navegación web open source, escrito desde cero en Blood.</strong><br>
@@ -11,13 +11,13 @@
 
 <p align="center">
   <a href="https://www.rust-lang.org/"><img src="https://img.shields.io/badge/Rust-Edition%202024%20(MSRV%201.91%2B)-orange.svg?logo=rust" alt="Rust"></a>
-  <a href="https://github.com/juanpimg/Megi/actions/workflows/ci.yml"><img src="https://github.com/juanpimg/Megi/actions/workflows/ci.yml/badge.svg" alt="CI"></a>
+  <a href="https://github.com/juanpimg/Cruor/actions/workflows/ci.yml"><img src="https://github.com/juanpimg/Cruor/actions/workflows/ci.yml/badge.svg" alt="CI"></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT%20OR%20Apache--2.0-blue.svg" alt="License"></a>
   <a href="PROGRESS.md"><img src="docs/status/badge-tests.svg" alt="Tests"></a>
   <a href="PROGRESS.md"><img src="docs/status/badge-conformance.svg" alt="Conformance"></a>
   <a href="PROGRESS.md"><img src="docs/status/badge-crates.svg" alt="Crates"></a>
   <a href="PROGRESS.md"><img src="docs/status/badge-unsafe.svg" alt="unsafe"></a>
-  <a href="https://github.com/juanpimg/Megi/actions/workflows/fuzz-nightly.yml"><img src="https://github.com/juanpimg/Megi/actions/workflows/fuzz-nightly.yml/badge.svg" alt="Fuzz nightly"></a>
+  <a href="https://github.com/juanpimg/Cruor/actions/workflows/fuzz-nightly.yml"><img src="https://github.com/juanpimg/Cruor/actions/workflows/fuzz-nightly.yml/badge.svg" alt="Fuzz nightly"></a>
 </p>
 
 <p align="center">
@@ -25,15 +25,15 @@
   <a href="docs/GETTING-STARTED.md"><strong>Empezar</strong></a> ·
   <a href="docs/ARCHITECTURE.md"><strong>Arquitectura</strong></a> ·
   <a href="docs/AGENT-INDEX.md"><strong>Hoja de ruta</strong></a> ·
-  <a href="https://juanpimg.github.io/Megi-web/"><strong>Web del proyecto</strong></a>
+  <a href="https://juanpimg.github.io/Cruor-web/"><strong>Web del proyecto</strong></a>
 </p>
 
 > **Pre-Alpha `v0.1.0`** · **18 crates** (18/18 con `#![forbid(unsafe_code)]`) · gate de conformidad **PASS** (4 suites).
 > La estrategia vigente es **M0–M12**; las cifras antiguas (Q1–Q4, «anti-objetivos», «12 meses», topes de subtests) no son válidas. Todo número publicado es **conseguido** y verificable en [`PROGRESS.md`](PROGRESS.md).
 
-## ¿Qué es Megi?
+## ¿Qué es Cruor?
 
-Megi es un motor de navegación web moderno, open source e independiente, construido desde cero en **Rust (Edición 2024)**. No es un fork: implementa el pipeline completo —HTML, CSS, layout, paint, raster, red, JavaScript y shell de escritorio— con las especificaciones **WHATWG/W3C** como contrato y **WPT / `html5lib-tests`** como verificación continua.
+Cruor es un motor de navegación web moderno, open source e independiente, construido desde cero en **Rust (Edición 2024)**. No es un fork: implementa el pipeline completo —HTML, CSS, layout, paint, raster, red, JavaScript y shell de escritorio— con las especificaciones **WHATWG/W3C** como contrato y **WPT / `html5lib-tests`** como verificación continua.
 
 - **Motor completo**: del tokenizador HTML al rasterizado, sin motores ajenos.
 - **Conformidad medible**: HTML5 100 % (4 suites), CSS Syntax WPT 30/30, gate PASS.
@@ -45,7 +45,7 @@ Megi es un motor de navegación web moderno, open source e independiente, constr
 
 El estado vivo —tests, hitos cerrados y pendientes— está en **[`PROGRESS.md`](PROGRESS.md)**. La cobertura de capacidades es un informe aparte ([`coverage.html`](docs/status/coverage.html)); el aspecto real en webs se publica en **[`real-sites.html`](docs/status/real-sites.html)**. Historial de versiones: **[`CHANGELOG.md`](CHANGELOG.md)**.
 
-> **Hoja de ruta vigente:** [estrategia y barra de producción](docs/superpowers/specs/2026-11-24-megi-ambition-design.md) · [master plan M0–M12](docs/superpowers/plans/2026-11-24-megi-ambition-master-plan.md) · [índice operativo](docs/AGENT-INDEX.md) · [tablero de work packages](docs/work-packages/BOARD.md).
+> **Hoja de ruta vigente:** [estrategia y barra de producción](docs/superpowers/specs/2026-11-24-cruor-ambition-design.md) · [master plan M0–M12](docs/superpowers/plans/2026-11-24-cruor-ambition-master-plan.md) · [índice operativo](docs/AGENT-INDEX.md) · [tablero de work packages](docs/work-packages/BOARD.md).
 
 ## Empieza en 60 segundos
 
@@ -65,7 +65,7 @@ tools/blood1 test
 tools/blood1 check
 ```
 
-> `megi-rune` es el shell interactivo. `megi-native` es el CLI headless (capturas, PDF, WebDriver e IPC); `megi-browser` queda como librería de servicios.
+> `cruor-rune` es el shell interactivo. `cruor-native` es el CLI headless (capturas, PDF, WebDriver e IPC); `cruor-browser` queda como librería de servicios.
 
 Guía completa: [`docs/GETTING-STARTED.md`](docs/GETTING-STARTED.md).
 
@@ -162,11 +162,11 @@ graph TD
 
 ## Marca y mascota
 
-La mascota oficial de Megi es un dragón curioso y valiente. La ficha de marca, los archivos y las variantes están en [`docs/branding/README.md`](docs/branding/README.md).
+La mascota oficial de Cruor es un dragón curioso y valiente. La ficha de marca, los archivos y las variantes están en [`docs/branding/README.md`](docs/branding/README.md).
 
 ## Contribuir
 
-Megi es pre-alpha y el trabajo se organiza en **work packages (WPs)** atómicos y verificables:
+Cruor es pre-alpha y el trabajo se organiza en **work packages (WPs)** atómicos y verificables:
 
 - [`docs/work-packages/BOARD.md`](docs/work-packages/BOARD.md) — cola priorizada por impacto × frecuencia.
 - [`docs/work-packages/SCHEMA.md`](docs/work-packages/SCHEMA.md) — campos, criterio de aceptación y comando de verificación.
@@ -178,12 +178,12 @@ Para elegir trabajo: `python3 tools/wp_plan.py --board --profile light` (o `heav
 
 Para reportar vulnerabilidades, **no abras un issue público**. Usa un aviso de seguridad privado en GitHub o consulta [`SECURITY.md`](SECURITY.md):
 
-- [Abrir aviso privado](https://github.com/juanpimg/Megi/security/advisories/new)
+- [Abrir aviso privado](https://github.com/juanpimg/Cruor/security/advisories/new)
 - Política, severidad (CVSS 3.1) y plazos de divulgación en [`SECURITY.md`](SECURITY.md).
 
 ## Licencia
 
-Megi se distribuye bajo doble licencia, a tu elección:
+Cruor se distribuye bajo doble licencia, a tu elección:
 
 - **MIT** — [`LICENSE-MIT`](LICENSE-MIT)
 - **Apache 2.0** — [`LICENSE-APACHE`](LICENSE-APACHE)

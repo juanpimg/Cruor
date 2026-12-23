@@ -1,12 +1,12 @@
 # Índice operativo para agentes de IA
 
-> **Empieza aquí.** Punto único de entrada para cualquier agente que trabaje en Megi. Si este índice y un documento histórico difieren, manda este índice y el roadmap aprobado (PR #2290).
+> **Empieza aquí.** Punto único de entrada para cualquier agente que trabaje en Cruor. Si este índice y un documento histórico difieren, manda este índice y el roadmap aprobado (PR #2290).
 
 ## Orden de lectura (obligatorio)
 
 1. `AGENTS.md` — reglas técnicas y estratégicas (única fuente de reglas).
-2. `docs/superpowers/specs/2026-11-24-megi-ambition-design.md` — estrategia, barra de producción §2, hitos M0–M12.
-3. `docs/superpowers/plans/2026-11-24-megi-ambition-master-plan.md` — índice de planes, dependencias y barras de cierre.
+2. `docs/superpowers/specs/2026-11-24-cruor-ambition-design.md` — estrategia, barra de producción §2, hitos M0–M12.
+3. `docs/superpowers/plans/2026-11-24-cruor-ambition-master-plan.md` — índice de planes, dependencias y barras de cierre.
 4. El plan del hito que toques (tabla abajo).
 5. El WP asignado en `docs/work-packages/BOARD.md` y su esquema en `docs/work-packages/SCHEMA.md`.
 6. Si tocas la UI del shell (chrome, rail, window): `docs/UI-TARGET.md` y su imagen
@@ -17,7 +17,7 @@
 
 > No es una meta: es lo medible hoy. Leer antes de elegir trabajo.
 
-- **13/13** hitos cerrados · **64/64** criterios verificados (**100 %**) · **4.889** tests · **20** crates (`PROGRESS.md:7`). Shell por defecto: `megi-rune` (dependencia externa temporal; ver excepción en `AGENTS.md` §2 y §3).
+- **13/13** hitos cerrados · **64/64** criterios verificados (**100 %**) · **4.889** tests · **20** crates (`PROGRESS.md:7`). Shell por defecto: `cruor-rune` (dependencia externa temporal; ver excepción en `AGENTS.md` §2 y §3).
 - Gate html5lib PASS (7.050 + 3.904 + 230) y CSS 30/30; **WPT 596/596 en 18 fixtures/6 dirs** (106 archivos vendored omitidos, 88 en directorios de deuda; no es conformidad WPT completa) — `docs/status/wpt.md`.
 - **Test262: 13/13 casos del subset local**, no el árbol tc39 — `docs/status/test262.json`.
 - Sitios reales: **100/100 snapshots PASS** (corpus ampliado) — `docs/status/real-sites.json`.
@@ -55,8 +55,8 @@
 
 Todos en `docs/superpowers/plans/`:
 
-- `2026-11-24-megi-ambition-master-plan.md` — índice histórico de los hitos M0–M12 (cerrados)
-- `2026-12-01-ui-framework-plan.md` — framework de UI propio `megi-ui` (reutiliza layout/paint)
+- `2026-11-24-cruor-ambition-master-plan.md` — índice histórico de los hitos M0–M12 (cerrados)
+- `2026-12-01-ui-framework-plan.md` — framework de UI propio `cruor-ui` (reutiliza layout/paint)
 - `2026-12-02-rune-ui-polish-plan.md` — pulido del shell Rune
 - `2026-12-02-youtube-playback-plan.md` — reproducción YouTube (MSE, DASH, audio, DRM)
 - `2026-12-03-performance-audit-plan.md` — auditoría de rendimiento y latencia de navegación
@@ -109,8 +109,8 @@ cargo clippy --workspace --all-targets -- -D warnings
 cargo check --workspace --all-targets
 cargo check --workspace --no-default-features
 cargo test --workspace
-cargo test -p megi-webview --no-default-features
-cargo run --release -p megi-test-harness -- --summary
+cargo test -p cruor-webview --no-default-features
+cargo run --release -p cruor-test-harness -- --summary
 python3 tools/check_arch.py
 python3 tools/check_docs_links.py
 python3 tools/update_progress.py --check

@@ -2,7 +2,7 @@
 
 `opacity.blood` implements group opacity for an axis-aligned rectangle of the
 software raster surface. `Canvas` and `Color` come from `src/raster.blood` in
-the same `megi` namespace, so the module has no imports.
+the same `cruor` namespace, so the module has no imports.
 
 ## Exported symbols
 

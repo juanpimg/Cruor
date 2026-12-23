@@ -1,6 +1,6 @@
-# Megi JavaScript engine (`js-core5` lane)
+# Cruor JavaScript engine (`js-core5` lane)
 
-The JavaScript engine of Megi, written in Blood. It is a tree-walking
+The JavaScript engine of Cruor, written in Blood. It is a tree-walking
 interpreter over a hand-written lexer and recursive-descent parser, with an
 arena heap for objects and an arena of environment frames for scopes.
 

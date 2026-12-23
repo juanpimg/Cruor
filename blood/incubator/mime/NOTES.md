@@ -1,6 +1,6 @@
 # mime - MIME sniffing and helpers
 
-Blood 0.0.19 module (`namespace megi`) for the browser engine: identify a
+Blood 0.0.19 module (`namespace cruor`) for the browser engine: identify a
 resource's media type from its leading bytes or its file extension, and read
 the `charset` parameter of a media type. Pure functions over `[u8]`/`str`; no
 imports, no state, no traps on short input.

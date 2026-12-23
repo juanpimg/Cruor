@@ -1,7 +1,7 @@
 # deco: text decoration painting
 
 Paints underline, overline and line-through bands onto a `Canvas` from
-`raster.blood`. Blood 0.0.19, namespace `megi`.
+`raster.blood`. Blood 0.0.19, namespace `cruor`.
 
 ## Files
 
@@ -37,7 +37,7 @@ prefix-named `Deco`/`deco_` as required.
 
 ## Assumptions and decisions
 
-- **Same namespace, no imports.** The module is compiled inside the `megi`
+- **Same namespace, no imports.** The module is compiled inside the `cruor`
   namespace next to `raster.blood`, so it uses `Canvas`, `Color` and their
   methods directly. It needs no `std` types.
 - **`y` is the top row for every style and every entry point.** The three

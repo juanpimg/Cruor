@@ -5,7 +5,7 @@ points, encode code points back to bytes, and validate without ever trapping.
 
 ## Files
 
-- `utf8.blood` (183 lines) - the module, `namespace megi`.
+- `utf8.blood` (183 lines) - the module, `namespace cruor`.
 - `utf8_tests.blood` (170 lines, 19 `test` blocks) - tests for the public API.
   Written but not executed: the brief forbids running the Blood compiler or
   tests in this workspace, so the tests are the specification of the intended

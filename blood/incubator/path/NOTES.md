@@ -1,7 +1,7 @@
 # Path filling (`path.blood`)
 
 Vector paths flattened and scanline-filled on a `Canvas`, even-odd rule.
-The module depends only on `Canvas`, `Color` and `Vec` from the `megi`
+The module depends only on `Canvas`, `Color` and `Vec` from the `cruor`
 namespace; it uses no imports.
 
 ## Exported symbols

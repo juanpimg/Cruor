@@ -1,12 +1,12 @@
-# rune-port: Rust `megi-rune` -> Blood (pure shell model)
+# rune-port: Rust `cruor-rune` -> Blood (pure shell model)
 
-Namespace: **`megi_rune`** (the oracle crate is `megi-rune`; the lane package is
-`megi_rune_port`). Files live at the lane root, like the other `blood/lanes/*`
+Namespace: **`cruor_rune`** (the oracle crate is `cruor-rune`; the lane package is
+`cruor_rune_port`). Files live at the lane root, like the other `blood/lanes/*`
 packages.
 
 ## Scope
 
-Only the **pure, non-GPU parts** of `crates/megi-rune` - keyboard
+Only the **pure, non-GPU parts** of `crates/cruor-rune` - keyboard
 input/shortcuts, tabs/menus/session bookkeeping as data, and chrome state. The
 shell itself is a Rune app; Rune, `wgpu`, `winit`, the GPU surface, the web
 view and every widget builder are out of scope.
@@ -53,14 +53,14 @@ with the same cases and expected values, except the deviations listed below.
 - **Rune / wgpu / winit / GPU**: `rune::Pixels`, `Spring`, `Transition`, `El`,
   `Tx`, `Drag`, the window event loop and every view builder. This lane has no
   dependency on Rune at all.
-- **The Megi web view**: `WebView`, `WebFrame`, `FrameParts`, `Pixels`,
+- **The Cruor web view**: `WebView`, `WebFrame`, `FrameParts`, `Pixels`,
   navigation and rendering. Tab state keeps the metadata the shell logic reads
   (URL, title, flags, scroll metrics) and records navigation as data.
 - **Filesystem**: the stores keep the oracle's TSV format behind
   `needs { std.sys.Fs }` (`save` also `fails { std.sys.IoError }`); tests run
   inside `provide { std.sys.MemFs }`. The oracle reads `$XDG_*`/`$HOME` to pick
   the path; here `*_default_path` takes those values as parameters.
-- **Clock / environment**: `unix_now_secs`, `SystemTime`, `MEGI_PROFILE` and
+- **Clock / environment**: `unix_now_secs`, `SystemTime`, `CRUOR_PROFILE` and
   the `gsettings` probe need capabilities the package does not declare. Times
   are parameters (`now`, `clock`).
 - **OS clipboard / window creation / worker threads**: side effects outside a

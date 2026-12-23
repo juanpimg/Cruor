@@ -9,7 +9,7 @@ edit or depend on any private helper of the image module.
 
 | File | Lines | Contents |
 | --- | --- | --- |
-| `ppm.blood` | 261 | The decoder, namespace `megi`. |
+| `ppm.blood` | 261 | The decoder, namespace `cruor`. |
 | `ppm_tests.blood` | 139 | `test` blocks with handcrafted ASCII and hex fixtures. |
 | `NOTES.md` | this file | Decisions and assumptions. |
 

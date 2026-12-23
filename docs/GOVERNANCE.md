@@ -1,6 +1,6 @@
-# Megi Project Governance & Bus-Factor > 1 Policy
+# Cruor Project Governance & Bus-Factor > 1 Policy
 
-This document establishes Megi's governance, maintainer succession, security review rules, and release integrity guarantees for milestone M9 (`external_audit_and_bus_factor`).
+This document establishes Cruor's governance, maintainer succession, security review rules, and release integrity guarantees for milestone M9 (`external_audit_and_bus_factor`).
 
 ## 1. Maintainer Model (Bus Factor > 1)
 
@@ -19,7 +19,7 @@ If the primary maintainer is unreachable for 14 days, the Designated Co-Maintain
 New maintainers onboard using only committed, reproducible artifacts:
 1. Architectural & verification rules: [../AGENTS.md](../AGENTS.md)
 2. Workspace crate DAG and external-dep boundaries: [ARCHITECTURE.md](ARCHITECTURE.md)
-3. Automated release & conformance gates: `tools/check_arch.py`, `tools/check_docs_links.py`, `megi-test-harness --summary`, and `tools/production_gate.py`
+3. Automated release & conformance gates: `tools/check_arch.py`, `tools/check_docs_links.py`, `cruor-test-harness --summary`, and `tools/production_gate.py`
 
 ## 3. Vulnerability Disclosure & Release Signing
 

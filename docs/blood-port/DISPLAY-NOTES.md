@@ -1,7 +1,7 @@
-# display-port: Rust `megi-display` -> Blood
+# display-port: Rust `cruor-display` -> Blood
 
-Namespace: **`megi_display`** (the oracle crate is `megi-display`; the lane
-package is `megi_display_port`). Files live at the lane root, like the other
+Namespace: **`cruor_display`** (the oracle crate is `cruor-display`; the lane
+package is `cruor_display_port`). Files live at the lane root, like the other
 `blood/lanes/*` packages.
 
 ## What was ported

@@ -1,6 +1,6 @@
-# Megi Rune — atajos de teclado
+# Cruor Rune — atajos de teclado
 
-Atajos del shell interactivo `megi-rune` (`crates/megi-rune`). Las acciones marcadas
+Atajos del shell interactivo `cruor-rune` (`crates/cruor-rune`). Las acciones marcadas
 como pendientes muestran un aviso en la interfaz y se cerrarán en las fases de
 funcionalidad/accesibilidad del plan `2026-12-02-rune-ui-polish-plan.md`.
 

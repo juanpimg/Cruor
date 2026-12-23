@@ -5,7 +5,7 @@ Incubator module that dithers and quantizes an engine `Canvas`
 
 ## Files
 
-- `dither.blood`: the module (`namespace megi`).
+- `dither.blood`: the module (`namespace cruor`).
 - `dither_tests.blood`: `test` blocks for the public API. **Not run**: this
   incubator directory has no `package.blood` and the task forbids compiling.
 - `NOTES.md`: this file.
@@ -53,7 +53,7 @@ comparison (`v > threshold`).
 
 `Color { r, g, b, a }` and `Canvas { width, height, pixels }` are the engine
 types from `src/raster.blood`. The module does not redefine them and has no
-imports: when integrated it must live in the same `megi` package as
+imports: when integrated it must live in the same `cruor` package as
 `raster.blood`. It reads and writes `c.pixels` directly (the same package-level
 access that `raster.blood` itself uses); the pixel buffer is a `Vec` handle, so
 mutations made through the by-value `Canvas` parameter are visible to the

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Generate Megi's capability-coverage status from a verifiable manifest.
+"""Generate Cruor's capability-coverage status from a verifiable manifest.
 
 The manifest `docs/status/coverage.toml` declares *known* capabilities. A capability
 counts as implemented only when its `evidence` can be checked in this repository:
@@ -49,7 +49,7 @@ AREA_LABELS = {
     "X": "Transversal (bench, fuzz, CI)",
 }
 FONT = "DejaVu Sans, Verdana, sans-serif"
-ISSUE_BASE = "https://github.com/juanpimg/Megi/issues/"
+ISSUE_BASE = "https://github.com/juanpimg/Cruor/issues/"
 # #1835: any change under these paths invalidates an older conformance gate stamp until
 # `tools/update_progress.py --write` refreshes `gate.verified_commit`.
 GATE_RELEVANT_PATHS = (
@@ -442,13 +442,13 @@ def render_svg(stats: dict) -> str:
     parts = [
         f'<svg xmlns="http://www.w3.org/2000/svg" width="{width}" height="{height}" '
         f'viewBox="0 0 {width} {height}" role="img" aria-labelledby="title desc">',
-        "<title id='title'>Megi — cobertura de capacidades</title>",
+        "<title id='title'>Cruor — cobertura de capacidades</title>",
         "<desc id='desc'>Capacidades implementadas sobre capacidades conocidas, "
         "con evidencia verificable en el repositorio.</desc>",
         f'<rect width="{width}" height="{height}" fill="#ffffff"/>',
         f'<rect x="0.5" y="0.5" width="{width - 1}" height="{height - 1}" fill="none" stroke="#d0d7de"/>',
         f'<text x="28" y="46" font-family="{FONT}" font-size="26" font-weight="700" '
-        f'fill="#1f2328">Megi — cobertura de capacidades</text>',
+        f'fill="#1f2328">Cruor — cobertura de capacidades</text>',
         f'<text x="28" y="68" font-family="{FONT}" font-size="13" fill="#57606a">'
         f'Implementadas / conocidas · inventario verificable (estilo AnyPS5)</text>',
         f'<text x="{width - 28}" y="58" text-anchor="end" font-family="{FONT}" '
@@ -524,7 +524,7 @@ def render_html(stats: dict, manifest: dict) -> str:
             f"<td>{name}</td><td>{state}</td><td>{link}</td><td>{reason}</td></tr>"
         )
     return f"""<!DOCTYPE html>
-<html lang="es"><head><meta charset="utf-8"><title>Megi — cobertura de capacidades</title>
+<html lang="es"><head><meta charset="utf-8"><title>Cruor — cobertura de capacidades</title>
 <style>
 body{{font:14px/1.5 -apple-system,Segoe UI,Helvetica,Arial,sans-serif;color:#1f2328;max-width:1080px;margin:2rem auto;padding:0 1rem}}
 h1{{font-size:28px;margin-bottom:0}} h2{{font-size:20px;margin-top:2rem}}
@@ -533,7 +533,7 @@ th{{background:#f6f8fa}} code{{font-family:ui-monospace,monospace}}
 .meta{{color:#57606a}} .big{{font-size:44px;font-weight:700;color:{phase_color(overall['percent'])}}}
 .note{{background:#fff8c5;border-left:4px solid #d29922;padding:10px 14px;margin:1rem 0}}
 </style></head><body>
-<h1>Megi — cobertura de capacidades</h1>
+<h1>Cruor — cobertura de capacidades</h1>
 <p class="meta">Generado desde <code>docs/status/coverage.toml</code> por <code>tools/update_coverage.py</code>.
 Actualizado por: {html.escape(str(manifest.get('last_updated_by', 'unknown')))}</p>
 <p><span class="big">{overall['percent']}%</span> &nbsp; <b>{overall['implemented']}/{overall['known']}</b>
@@ -607,7 +607,7 @@ def build_artifacts(root: Path) -> dict[str, bytes]:
 
 
 def main(argv: list[str]) -> int:
-    parser = argparse.ArgumentParser(description="Generate Megi's capability coverage (stdlib only).")
+    parser = argparse.ArgumentParser(description="Generate Cruor's capability coverage (stdlib only).")
     parser.add_argument("--write", action="store_true", help="regenerate artifacts (default)")
     parser.add_argument("--check", action="store_true", help="verify artifacts are up to date")
     parser.add_argument("--root", default=None, help="repository root")

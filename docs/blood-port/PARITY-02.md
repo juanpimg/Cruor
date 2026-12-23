@@ -1,9 +1,9 @@
 # PARITY-02 · Paridad visual de los 12 fixtures
 
 Fecha: 2026-12-23. Motor: Blood (`blood/`), compilado una sola vez con
-`tools/blood1 build` (binario `/tmp/opencode/megi-parity2`). Referencia: Chrome
+`tools/blood1 build` (binario `/tmp/opencode/cruor-parity2`). Referencia: Chrome
 headless (`--headless=new`, ventana 800x2600, recorte de filas uniformes con
-PIL). Nuestro render: `megi-parity2 <fixture> out.png 800`. Comparación:
+PIL). Nuestro render: `cruor-parity2 <fixture> out.png 800`. Comparación:
 `blood/tools/harness/compare.py --tolerance 8`; hojas lado a lado en
 `/tmp/opencode/sheets-p2/sheet-<n>.png`. Ningún render ni captura agotó su
 tiempo.

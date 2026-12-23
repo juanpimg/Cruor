@@ -6,9 +6,9 @@
 
 **Architecture:** Dos carriles que comparten la misma instrumentación. El carril de medición añade un timeline de navegación (clic → primer frame → página completa), RSS pico, benchmarks de fixtures reales y un gate de regresión. El carril de producto cambia el render de `ViewportFirst`: el primer frame visible se pinta sin esperar al documento completo, el worker completa el resto solo si la navegación sigue siendo la vigente, y el scroll usa bandas bajo demanda en lugar de rasterizar hasta 8192 px de una vez. El perfil determinista de tests se conserva; el perfil live es opt-in y nunca decide un golden.
 
-**Tech Stack:** Rust 1.91, el motor anterior 0.22, `megi-webview`, `megi-render`, `megi-bench`, `std::time::Instant`, Python 3 para el gate (sin dependencias nuevas).
+**Tech Stack:** Rust 1.91, el motor anterior 0.22, `cruor-webview`, `cruor-render`, `cruor-bench`, `std::time::Instant`, Python 3 para el gate (sin dependencias nuevas).
 
-**Spec:** `docs/superpowers/specs/2026-11-24-megi-ambition-design.md` §2 (p95 de render frío ≤250 ms en el corpus, sitios reales <2,5 s, RSS ≤100 MB), `docs/PERF-AUDIT-2026-12-02.md` (baseline de sitios reales), `docs/REAL-SITE-STYLE-BUDGET.md` (mediciones de CSS), `docs/PERFORMANCE.md` (metodología del bench).
+**Spec:** `docs/superpowers/specs/2026-11-24-cruor-ambition-design.md` §2 (p95 de render frío ≤250 ms en el corpus, sitios reales <2,5 s, RSS ≤100 MB), `docs/PERF-AUDIT-2026-12-02.md` (baseline de sitios reales), `docs/REAL-SITE-STYLE-BUDGET.md` (mediciones de CSS), `docs/PERFORMANCE.md` (metodología del bench).
 
 ## Global Constraints
 
@@ -32,8 +32,8 @@ Estas cifras son la evidencia de partida y no deben “mejorarse” cambiando el
 | Wikipedia `Edad_Media`, 1264×675, native release | **11,7 s** | medición local 2026-12-03 |
 | Wikipedia `Edad_Media`, 1264×8192, native release | **16,1 s** | medición local 2026-12-03 |
 | Clic en enlace de la portada de Rune | worker recibe `NavigateLink`, pero el render de página completa bloquea **>2 min** | traza X11 2026-12-03 |
-| Scroll de Rune (sin render de motor) | p95 **0,98 ms** | `cargo test -p megi-rune perf` |
-| Chrome animado de Rune | p95 **7,0 ms** | `cargo test -p megi-rune perf` |
+| Scroll de Rune (sin render de motor) | p95 **0,98 ms** | `cargo test -p cruor-rune perf` |
+| Chrome animado de Rune | p95 **7,0 ms** | `cargo test -p cruor-rune perf` |
 
 La causa del último fallo no es el hit-testing ni el enlace: el clic llega al worker con la URL correcta y
 el worker se queda dentro de `WebView::load` porque `WebViewOptions::full_page = true` rasteriza el
@@ -47,7 +47,7 @@ La UI sigue enseñando la página anterior, así que el usuario percibe “no ha
 | Ciclo de navegación | `NavigationTimeline` | clic→primer frame, clic→página completa, fases | 1, 5–7 |
 | Red y recursos | `RenderStats.network`, `fetch`, `styles_fetch` | requests, bytes, RTT, caché, TLS | 3–4 |
 | HTML y CSS | `decode_parse`, `styles`, `styles_pre_script` | ms por fase y por 1 000 nodos/reglas | 3–4, 8 |
-| JavaScript | `scripting`, `event_loop`, `MEGI_TRACE_SCRIPTS` | bytes, parse ms, eval ms, scripts omitidos | 9–10 |
+| JavaScript | `scripting`, `event_loop`, `CRUOR_TRACE_SCRIPTS` | bytes, parse ms, eval ms, scripts omitidos | 9–10 |
 | Fuentes | `fonts`, `font_bytes`, `fonts_skipped` | caras descargadas vs usadas | ya en `main`; verificar en 3 |
 | Imágenes/media | `images`, `backgrounds`, `peak_rss_bytes` | decode ms, bytes, RSS pico | 2–3, 11 |
 | Layout | `layout` | ms, nodos, profundidad | bench existente + 3 |
@@ -87,15 +87,15 @@ Cada línea tiene su test en la tarea que posee el código.
 - `crates/render/src/pipeline/budget.rs`: presupuesto de memoria y de primer frame.
 - `crates/render/src/scripts/types.rs`: `scripts_skipped` y política de admisión.
 - `crates/js/src/runtime/script_cache.rs` (nuevo): cache `fuente → Script`.
-- `crates/megi-rune/src/state/render.rs` (nuevo): estado de render progresivo por pestaña.
-- `crates/megi-rune/src/state/worker.rs`: dos fases y comprobación de generación.
-- `crates/megi-rune/src/state/tabs.rs`: `page_complete`, `content_h`, límites de scroll.
-- `crates/megi-rune/src/view/content.rs`: indicador “preparando el resto” y bandas.
+- `crates/cruor-rune/src/state/render.rs` (nuevo): estado de render progresivo por pestaña.
+- `crates/cruor-rune/src/state/worker.rs`: dos fases y comprobación de generación.
+- `crates/cruor-rune/src/state/tabs.rs`: `page_complete`, `content_h`, límites de scroll.
+- `crates/cruor-rune/src/view/content.rs`: indicador “preparando el resto” y bandas.
 - `crates/bench/src/benches/real_sites.rs` (nuevo): filas de fixtures reales.
 - `tools/perf_audit.py` + `tools/test_perf_audit.py` (nuevos): matriz live/fixtures.
 - `tools/perf_gate.py` + `tools/test_perf_gate.py` (nuevos): regresión contra baseline.
 - `docs/PERF-AUDIT-2026-12-03.md` (nuevo): informe de la ronda de auditoría.
-- `docs/superpowers/plans/2026-11-24-megi-ambition-master-plan.md`, `docs/AGENT-INDEX.md`: índice.
+- `docs/superpowers/plans/2026-11-24-cruor-ambition-master-plan.md`, `docs/AGENT-INDEX.md`: índice.
 
 ---
 
@@ -103,7 +103,7 @@ Cada línea tiene su test en la tarea que posee el código.
 
 **Files:**
 - Create: `crates/webview/src/timeline.rs`
-- Modify: `crates/webview/src/lib.rs`, `crates/megi-rune/src/state/worker.rs`, `crates/megi-rune/src/state/tabs.rs`
+- Modify: `crates/webview/src/lib.rs`, `crates/cruor-rune/src/state/worker.rs`, `crates/cruor-rune/src/state/tabs.rs`
 - Test: `crates/webview/tests/timeline_tests.rs`
 
 **Interfaces:**
@@ -113,7 +113,7 @@ Cada línea tiene su test en la tarea que posee el código.
 - Produces: `WebView::timeline(&self) -> Option<&NavigationTimeline>`; `NavResult.timeline: Option<NavigationTimeline>`; `Tab.timeline: Option<NavigationTimeline>`.
 
 - [ ] **Step 1: Write the failing test** — carga una `data:` URL y exige que `Requested` y `DocumentReady` existan, que las marcas sean monotónicas y que `total()` no sea cero.
-- [ ] **Step 2: Run** `cargo test -p megi-webview timeline_tests`; expected FAIL (`timeline` no existe).
+- [ ] **Step 2: Run** `cargo test -p cruor-webview timeline_tests`; expected FAIL (`timeline` no existe).
 - [ ] **Step 3: Implement** el tipo, guárdalo en `WebView` y márcalo en `load`; propaga el timeline al `NavResult` del worker y a `Tab`.
 - [ ] **Step 4: Run** el test; expected PASS.
 - [ ] **Step 5: Commit** `feat(webview): record a navigation timeline`.
@@ -131,9 +131,9 @@ Cada línea tiene su test en la tarea que posee el código.
 - Consumes: `final_stage` después de rasterizar y antes de devolver `RenderOutput`.
 
 - [ ] **Step 1: Write the failing test** — `parse_vm_hwm("Name:\tx\nVmHWM:\t  1234 kB\n") == 1_263_616`; un texto sin `VmHWM` devuelve 0.
-- [ ] **Step 2: Run** `cargo test -p megi-render memory::`; expected FAIL.
+- [ ] **Step 2: Run** `cargo test -p cruor-render memory::`; expected FAIL.
 - [ ] **Step 3: Implement** el parser y el campo; añade `peak_rss_bytes` al JSON y el aviso de presupuesto.
-- [ ] **Step 4: Run** el test y `cargo test -p megi-render --lib`; expected PASS.
+- [ ] **Step 4: Run** el test y `cargo test -p cruor-render --lib`; expected PASS.
 - [ ] **Step 5: Commit** `feat(render): report peak RSS and its budget`.
 
 ### Task 3: Real-site bench and audit runner
@@ -142,7 +142,7 @@ Cada línea tiene su test en la tarea que posee el código.
 - Create: `crates/bench/src/benches/real_sites.rs`
 - Modify: `crates/bench/src/benches/mod.rs`
 - Create: `tools/perf_audit.py`, `tools/test_perf_audit.py`
-- Test: `cargo run --release -p megi-bench -- --list | grep real-site`
+- Test: `cargo run --release -p cruor-bench -- --list | grep real-site`
 
 **Interfaces:**
 - Produces: filas `real-site/hn`, `real-site/rust`, `real-site/wikipedia` usando `tests/fixtures/real-sites/{hn,rust,wikipedia}.html` a 1280×800, sin red.
@@ -150,7 +150,7 @@ Cada línea tiene su test en la tarea que posee el código.
 - Consumes: `RenderStats.timings`, `RenderStats.peak_rss_bytes`, el loader `file://`.
 
 - [ ] **Step 1: Write the failing test** — `perf_audit.py` sobre un JSON sintético calcula p50/p95 y rechaza un registro sin `total_ms`; `--list` debe incluir las tres filas.
-- [ ] **Step 2: Run** `python3 tools/test_perf_audit.py` y `cargo run --release -p megi-bench -- --list | grep real-site`; expected FAIL.
+- [ ] **Step 2: Run** `python3 tools/test_perf_audit.py` y `cargo run --release -p cruor-bench -- --list | grep real-site`; expected FAIL.
 - [ ] **Step 3: Implement** el bench y el runner; `--live` lee la lista de `docs/PERF-AUDIT-2026-12-02.md` (hn, rust, wikipedia, youtube, github) y nunca corre en CI por defecto.
 - [ ] **Step 4: Run** los tests y la lista; expected PASS.
 - [ ] **Step 5: Commit** `test(bench): add real-site fixtures and a perf audit runner`.
@@ -186,7 +186,7 @@ Cada línea tiene su test en la tarea que posee el código.
 - Produces: `WebView::render_region(&mut self, top: u32, height: u32) -> Result<&WebFrame, WebError>` con `RenderOptions.scroll_y`.
 
 - [ ] **Step 1: Write the failing test** — fixture local de 4 000 px: `load(Viewport)` devuelve `pixmap.height == 800` y `content_height >= 4 000`; `render_full_page()` devuelve `pixmap.height >= 4 000`; `render_region(1 600, 800)` devuelve 800 px y sus píxeles coinciden con el recorte de la página completa.
-- [ ] **Step 2: Run** `cargo test -p megi-webview viewport_first`; expected FAIL.
+- [ ] **Step 2: Run** `cargo test -p cruor-webview viewport_first`; expected FAIL.
 - [ ] **Step 3: Implement** el modo, `content_height` y las dos operaciones; el modo `FullPage` conserva el comportamiento actual.
 - [ ] **Step 4: Run**; expected PASS.
 - [ ] **Step 5: Commit** `feat(webview): render the first viewport before the full page`.
@@ -194,8 +194,8 @@ Cada línea tiene su test en la tarea que posee el código.
 ### Task 6: Two-phase worker and stale navigation skip
 
 **Files:**
-- Modify: `crates/megi-rune/src/state/worker.rs`, `crates/megi-rune/src/state/poll.rs`, `crates/megi-rune/src/state/tabs.rs`
-- Test: `crates/megi-rune/src/stress/interact.rs` (nuevo caso)
+- Modify: `crates/cruor-rune/src/state/worker.rs`, `crates/cruor-rune/src/state/poll.rs`, `crates/cruor-rune/src/state/tabs.rs`
+- Test: `crates/cruor-rune/src/stress/interact.rs` (nuevo caso)
 
 **Interfaces:**
 - Produces: `NavResult.full_page: bool`; `Tab.page_complete: bool`.
@@ -204,7 +204,7 @@ Cada línea tiene su test en la tarea que posee el código.
 - Behavior: el worker envía el frame del viewport con `full_page: false`; antes de completar comprueba que su generación sigue siendo la última; si no, descarta el render completo y no envía nada.
 
 - [ ] **Step 1: Write the failing test** — dos navegaciones a páginas locales largas A y B; la última generación de la pestaña debe ser B y el frame completo de A no debe aplicarse. Un test más comprueba que un frame inicial deja `page_complete == false` y el segundo `true`.
-- [ ] **Step 2: Run** `cargo test -p megi-rune two_phase -- --test-threads=1`; expected FAIL.
+- [ ] **Step 2: Run** `cargo test -p cruor-rune two_phase -- --test-threads=1`; expected FAIL.
 - [ ] **Step 3: Implement** el envío en dos fases y el chequeo de `latest`; propaga `page_complete` en `poll`.
 - [ ] **Step 4: Run**; expected PASS.
 - [ ] **Step 5: Commit** `feat(rune): send the viewport frame before the full page`.
@@ -212,8 +212,8 @@ Cada línea tiene su test en la tarea que posee el código.
 ### Task 7: Shell viewport state and honest “preparing the rest”
 
 **Files:**
-- Modify: `crates/megi-rune/src/state/tabs.rs`, `crates/megi-rune/src/view/content.rs`, `crates/megi-rune/src/state/watchdog.rs`
-- Test: `crates/megi-rune/src/stress/interact.rs`
+- Modify: `crates/cruor-rune/src/state/tabs.rs`, `crates/cruor-rune/src/view/content.rs`, `crates/cruor-rune/src/state/watchdog.rs`
+- Test: `crates/cruor-rune/src/stress/interact.rs`
 
 **Interfaces:**
 - Produces: `Tab::max_scroll_y` devuelve 0 mientras `!page_complete`, y el máximo real después.
@@ -221,7 +221,7 @@ Cada línea tiene su test en la tarea que posee el código.
 - Behavior: el primer frame se pinta, el chrome no se bloquea y un clic en otro enlace sigue enviando la nueva navegación.
 
 - [ ] **Step 1: Write the failing test** — tras el primer frame de una página de 4 000 px, `page_complete == false`, `max_scroll_y() == 0` y `page-preparing` está en el árbol; tras el frame completo, `max_scroll_y() > 0` y el nodo desaparece.
-- [ ] **Step 2: Run** `cargo test -p megi-rune viewport_frame -- --test-threads=1`; expected FAIL.
+- [ ] **Step 2: Run** `cargo test -p cruor-rune viewport_frame -- --test-threads=1`; expected FAIL.
 - [ ] **Step 3: Implement** el estado y el indicador; el watchdog de 20 s ya cubre el caso de que nunca llegue el frame completo.
 - [ ] **Step 4: Run**; expected PASS.
 - [ ] **Step 5: Commit** `fix(rune): show the first frame and explain the pending page`.
@@ -230,8 +230,8 @@ Cada línea tiene su test en la tarea que posee el código.
 
 **Files:**
 - Modify: `crates/webview/src/lib.rs`, `crates/webview/src/region.rs`, `crates/render/src/pipeline/options.rs`
-- Modify: `crates/megi-rune/src/state/tabs.rs`, `crates/megi-rune/src/view/content.rs`
-- Test: `crates/webview/tests/scroll_band_tests.rs`, `crates/megi-rune/src/stress/interact.rs`
+- Modify: `crates/cruor-rune/src/state/tabs.rs`, `crates/cruor-rune/src/view/content.rs`
+- Test: `crates/webview/tests/scroll_band_tests.rs`, `crates/cruor-rune/src/stress/interact.rs`
 
 **Interfaces:**
 - Produces: `RenderOptions.scroll_y: f32`; el pipeline traduce el display list lo justo para rasterizar la banda.
@@ -239,7 +239,7 @@ Cada línea tiene su test en la tarea que posee el código.
 - Behavior: el shell pide la banda visible + una de prefetch; el scroll no rasteriza el documento entero.
 
 - [ ] **Step 1: Write the failing test** — una página de 4 000 px produce tres bandas de 800 px cuyos píxeles son idénticos a los tres recortes de `render_full_page`. En Rune, pedir la banda 2 no bloquea el primer frame.
-- [ ] **Step 2: Run** `cargo test -p megi-webview scroll_band`; expected FAIL.
+- [ ] **Step 2: Run** `cargo test -p cruor-webview scroll_band`; expected FAIL.
 - [ ] **Step 3: Implement** `scroll_y`/`translate_y`, `render_region` y la caché de bandas; el `FullPage` sigue siendo el fallback de snapshots y tests deterministas.
 - [ ] **Step 4: Run**; expected PASS.
 - [ ] **Step 5: Commit** `feat(webview): rasterize scroll bands on demand`.
@@ -257,7 +257,7 @@ Cada línea tiene su test en la tarea que posee el código.
 - Produces: `RenderStats.scripts_parsed` y `scripts_reused` (o `script_cache_hits`).
 
 - [ ] **Step 1: Write the failing test** — evalúa dos veces el mismo fuente; `script_cache_hits == 1` y la segunda evaluación no incrementa `scripts_parsed`; dos fuentes distintas no comparten entrada.
-- [ ] **Step 2: Run** `cargo test -p megi-js script_cache`; expected FAIL.
+- [ ] **Step 2: Run** `cargo test -p cruor-js script_cache`; expected FAIL.
 - [ ] **Step 3: Implement** el cache y los contadores; `Script` es `Clone` en el motor anterior 0.22, pero el cache retiene la fuente para la comprobación exacta.
 - [ ] **Step 4: Run**; expected PASS; añade una fila `js/reparse-1mb` al bench.
 - [ ] **Step 5: Commit** `perf(js): reuse parsed scripts within a realm`.
@@ -266,8 +266,8 @@ Cada línea tiene su test en la tarea que posee el código.
 
 **Files:**
 - Modify: `crates/render/src/scripts/types.rs`, `crates/render/src/scripts/execution.rs`, `crates/render/src/pipeline/output.rs`
-- Modify: `crates/megi-rune/src/view/content.rs`
-- Test: `crates/render/tests/script_admission_tests.rs`, `crates/megi-rune/src/stress/chrome_bits.rs`
+- Modify: `crates/cruor-rune/src/view/content.rs`
+- Test: `crates/render/tests/script_admission_tests.rs`, `crates/cruor-rune/src/stress/chrome_bits.rs`
 
 **Interfaces:**
 - Produces: `RenderStats.scripts_skipped: usize` y `RenderStats.scripts_skipped_bytes: usize`.
@@ -275,7 +275,7 @@ Cada línea tiene su test en la tarea que posee el código.
 - Behavior: un `<noscript>` sigue siendo el fallback del documento; nunca se pinta un skeleton eterno.
 
 - [ ] **Step 1: Write the failing test** — página local con `<script>` de 3 MiB (side effect `window.__run = 1`) y `<noscript>fallback</noscript>`: no se ejecuta el script, `scripts_skipped == 1` y el DOM contiene `fallback`; Rune muestra `script-skipped-banner`.
-- [ ] **Step 2: Run** `cargo test -p megi-render script_admission`; expected FAIL.
+- [ ] **Step 2: Run** `cargo test -p cruor-render script_admission`; expected FAIL.
 - [ ] **Step 3: Implement** el contador, el warning y el banner; no cambies el límite de 2 MiB.
 - [ ] **Step 4: Run**; expected PASS.
 - [ ] **Step 5: Commit** `feat(render): report skipped scripts and show a fallback`.
@@ -283,8 +283,8 @@ Cada línea tiene su test en la tarea que posee el código.
 ### Task 11: Frame and memory regression suite
 
 **Files:**
-- Modify: `crates/megi-rune/src/stress/perf.rs`, `crates/render/tests/event_loop_tests/budgets.rs`
-- Test: `cargo test -p megi-rune perf -- --test-threads=1`
+- Modify: `crates/cruor-rune/src/stress/perf.rs`, `crates/render/tests/event_loop_tests/budgets.rs`
+- Test: `cargo test -p cruor-rune perf -- --test-threads=1`
 
 **Interfaces:**
 - Produces: un caso de scroll sobre una página de 8 000 px que exige p95 <16,67 ms y un RSS que no crece >16 MiB en 2 000 frames.
@@ -292,7 +292,7 @@ Cada línea tiene su test en la tarea que posee el código.
 - Behavior: el test falla con un mensaje que incluye p50/p95/max y el RSS antes/después.
 
 - [ ] **Step 1: Write el test** con las cotas anteriores; hoy debe fallar por la ausencia de `page_complete`/RSS o por el frame completo.
-- [ ] **Step 2: Run** `cargo test -p megi-rune perf -- --test-threads=1`; expected FAIL.
+- [ ] **Step 2: Run** `cargo test -p cruor-rune perf -- --test-threads=1`; expected FAIL.
 - [ ] **Step 3: Implement** los ajustes mínimos que hagan pasar el test (sin bajar las cotas).
 - [ ] **Step 4: Run**; expected PASS.
 - [ ] **Step 5: Commit** `test(perf): guard frame time and RSS on long pages`.
@@ -301,7 +301,7 @@ Cada línea tiene su test en la tarea que posee el código.
 
 **Files:**
 - Create: `docs/PERF-AUDIT-2026-12-03.md`
-- Modify: `docs/PERFORMANCE.md`, `docs/PERF-AUDIT-2026-12-02.md`, `docs/superpowers/plans/2026-11-24-megi-ambition-master-plan.md`, `docs/AGENT-INDEX.md`
+- Modify: `docs/PERFORMANCE.md`, `docs/PERF-AUDIT-2026-12-02.md`, `docs/superpowers/plans/2026-11-24-cruor-ambition-master-plan.md`, `docs/AGENT-INDEX.md`
 - Test: `python3 tools/check_docs_links.py`, `python3 tools/test_perf_audit.py`, `python3 tools/test_perf_gate.py`
 
 **Interfaces:**

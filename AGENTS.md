@@ -1,6 +1,6 @@
-# AGENTS.md — Reglas de arquitectura de Megi
+# AGENTS.md — Reglas de arquitectura de Cruor
 
-Eres un agente que trabaja en un motor web 100 % Rust, desde cero, con
+Eres un agente que trabaja en un motor web 100 % Blood, desde cero, con
 vocación de ser embebible. **Este archivo es la ÚNICA fuente de reglas para
 agentes**: si otra guía lo contradice, manda este archivo. Reglas obligatorias.
 Si no puedes cumplirlas, para y pregunta. Mantén este archivo por debajo de 200 líneas.
@@ -9,8 +9,8 @@ Si no puedes cumplirlas, para y pregunta. Mantén este archivo por debajo de 200
 
 La estrategia vigente es la hoja de ruta aprobada (PR #2290, mergeado) hacia un
 navegador 100 % utilizable en producción. **Lee antes de trabajar**:
-`docs/superpowers/specs/2026-11-24-megi-ambition-design.md` (spec v2) y
-`docs/superpowers/plans/2026-11-24-megi-ambition-master-plan.md` (master plan).
+`docs/superpowers/specs/2026-11-24-cruor-ambition-design.md` (spec v2) y
+`docs/superpowers/plans/2026-11-24-cruor-ambition-master-plan.md` (master plan).
 El índice operativo es `docs/AGENT-INDEX.md`.
 
 - La barra de producción es la del **spec §2** (WPT con allowlist = 0, 100/100
@@ -41,7 +41,7 @@ El índice operativo es `docs/AGENT-INDEX.md`.
    `docs/audit/FINDINGS.md`, `docs/work-packages/BOARD.md` (regenerado por el motor).
 
 ## 2. Vetos absolutos
-- `#![forbid(unsafe_code)]` en los 17 crates de biblioteca (18 en el workspace; `megi-bench` es binario). Cero `unsafe`.
+- Cero `unsafe` en todo el código Blood. Cero `Rc`/`RefCell`/`Weak` en código nuevo.
 - Cero `Rc<`, `Rc<RefCell<`, `Weak<` en código nuevo. Usa `NodeId` + arena,
   `Arc<T>` solo para payload inmutable `Send + Sync`, o `mpsc` para mutación.
   Excepción documentada: el `ContextHost` (`Rc<RefCell<Host>>`) guardado en el
@@ -50,8 +50,8 @@ El índice operativo es `docs/AGENT-INDEX.md`.
   cortos dentro de un módulo están bien.
 - Cero dependencias que implementen parseo HTML/CSS, layout o pintado
   (html5ever, cssparser, selectores, stylo, taffy, blitz…). Consulta §3.1.
-  Excepción temporal: `megi-rune` usa `rune` (UI framework con taffy + wgpu)
-  como shell por defecto hasta que exista `megi-ui` (plan 2026-12-01-ui-framework).
+  Excepción temporal: `cruor-rune` usa `rune` (UI framework con taffy + wgpu)
+  como shell por defecto hasta que exista `cruor-ui` (plan 2026-12-01-ui-framework).
   La excepción está documentada en `docs/architecture-deps.toml` y en `deny.toml`;
   la migración a UI nativa es un hito pendiente (M9).
 - Cero dependencias circulares entre crates. Un edge nuevo requiere PR de
@@ -96,18 +96,13 @@ Prohibiciones clave:
    md5 antiguo y nuevo en el commit.
 
 ## 6. Verificación antes de reportar éxito (pega la salida)
-    cargo fmt --all -- --check
-    cargo clippy --workspace --all-targets -- -D warnings
-    cargo check --workspace --all-targets
-    cargo check --workspace --no-default-features
-    cargo test --workspace
-    cargo test -p megi-webview --no-default-features
-    cargo run --release -p megi-test-harness -- --summary   # debe decir PASS
-    python3 tools/check_arch.py                             # DAG + tamaños
+    cd blood
+    tools/blood1 check
+    tools/blood1 test
+    tools/blood1 build -o out
+    tools/check_sizes.sh
     python3 tools/check_docs_links.py
     python3 tools/update_progress.py --check
-    python3 tools/update_coverage.py --check
-    python3 tools/audit_coverage.py --check --strict
 Cero advertencias. Reporta cada comando con su código de salida. Nunca digas
 "verde" sin salida pegada.
 

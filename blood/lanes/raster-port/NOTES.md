@@ -1,7 +1,7 @@
-# raster-port: Rust `megi-raster` -> Blood
+# raster-port: Rust `cruor-raster` -> Blood
 
-Namespace: **`megi_raster`** (the oracle crate is `megi-raster`; the lane package
-is `megi_raster_port`). Files live at the lane root, like the other
+Namespace: **`cruor_raster`** (the oracle crate is `cruor-raster`; the lane package
+is `cruor_raster_port`). Files live at the lane root, like the other
 `lanes/*-port` packages.
 
 ## What was ported
@@ -10,9 +10,9 @@ The `crates/raster` surface, one Blood file per Rust subsystem:
 
 | Blood file | Ports |
 |---|---|
-| `contracts_geometry.blood` | `megi-display` / `megi-core` / `megi-css` value contracts (Color, Rect, Length, Radius, BorderRadii) |
-| `contracts_display.blood` | `megi-display` contracts: BorderSide/BorderStyle, Gradient and its kinds, RgbaImage, MaskImage, FilterFunction, MixBlendMode, TextMaskRun, Spatial/Clip nodes, DisplayItem (+ `bounds`), DisplayList |
-| `contracts_fonts.blood` | `megi-fonts` contracts: GlyphMask, ShapedRun/Glyph, FontRefInfo, Font/FontDatabase and CSS family parsing |
+| `contracts_geometry.blood` | `cruor-display` / `cruor-core` / `cruor-css` value contracts (Color, Rect, Length, Radius, BorderRadii) |
+| `contracts_display.blood` | `cruor-display` contracts: BorderSide/BorderStyle, Gradient and its kinds, RgbaImage, MaskImage, FilterFunction, MixBlendMode, TextMaskRun, Spatial/Clip nodes, DisplayItem (+ `bounds`), DisplayList |
+| `contracts_fonts.blood` | `cruor-fonts` contracts: GlyphMask, ShapedRun/Glyph, FontRefInfo, Font/FontDatabase and CSS family parsing |
 | `deflate_tables.blood` | `deflate/tables.rs` |
 | `deflate_lz77.blood` | `deflate/lz77.rs` (`BitWriter`, greedy LZ77 parse) |
 | `deflate.blood` | `deflate.rs` (Adler-32, zlib wrappers, run encoder) |

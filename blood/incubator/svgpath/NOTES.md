@@ -1,7 +1,7 @@
 # SVG path data (`svgpath.blood`)
 
 SVG path data (`d` attribute) parser and flattener in Blood 0.0.19, namespace
-`megi`: it turns a path string into a flat list of line segments. No imports;
+`cruor`: it turns a path string into a flat list of line segments. No imports;
 only `str`, `Vec`, the built-in integer types and `std`-free constructs.
 
 ## Files
@@ -22,7 +22,7 @@ pub fn svgpath_commands(d: str) -> u64
 ```
 
 `SvgSeg` is one flattened line segment in user units and derives `Copy`. Its
-fields are not marked `pub`; `svgpath_tests.blood` shares the `megi` namespace,
+fields are not marked `pub`; `svgpath_tests.blood` shares the `cruor` namespace,
 so it can read them, while other namespaces only get the two functions.
 
 Everything else is private and also carries the prefix: `SvgPath_*` constants,

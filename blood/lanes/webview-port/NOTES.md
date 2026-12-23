@@ -1,7 +1,7 @@
-# webview-port: Rust `megi-webview` -> Blood
+# webview-port: Rust `cruor-webview` -> Blood
 
-Namespace: **`megi_webview`** (the oracle crate is `megi-webview`; the lane
-package is `megi_webview_port`). Files live at the lane root, like the other
+Namespace: **`cruor_webview`** (the oracle crate is `cruor-webview`; the lane
+package is `cruor_webview_port`). Files live at the lane root, like the other
 `blood/lanes/*` packages.
 
 Rust oracle: `crates/webview` (~6.1k lines including tests), the
@@ -35,16 +35,16 @@ was run on this lane (per the task); files follow the syntax of the existing
 | `script_budget.blood` | `script_budget.rs`: `VIEWPORT_MAX_SCRIPT_BYTES` |
 | `script_cache.blood` | `script_cache.rs`: `WebViewScriptCache` |
 | `timeline.blood` | `timeline.rs`: `NavigationMark`, `NavigationTimeline` |
-| `document.blood` | contract over `megi-core` `lib.rs`/`document.rs`/`mutation.rs`: arena, links, mutations, text, HTML serialization |
-| `dom.blood` | contract over `megi-core` `node.rs`: `NodeId`, `Namespace`, `Attribute`, `ElementData`, `NodeKind`, `Node` |
-| `geometry.blood` | contract over `megi-display` (`Rect`, `Color`), `megi-raster` (`Pixmap`) and `megi-render` (`Viewport`) |
-| `display_contract.blood` | contract over `megi-display` `hit_test.rs`: `HitRegion`, `HitLink`, `hit_test`, `find_link_at` |
-| `layout_contract.blood` | contract over `megi-layout`/`megi-css`: `LayoutBox`, `Dimensions`, `EdgeSizes`, `Position` |
-| `url.blood` | contract over `megi-net`: `Url` (scheme/host/port/path/query/fragment/parse/join) plus `percent_decode` and `base64_encode` |
-| `render_contract.blood` | contract over `megi-render`: `RenderOptions`, `RenderOutput`, `RenderError`, `RenderStats`, `RenderCache`, script types and limits |
-| `host_events.blood` | contract over `megi-render` `host_events.rs` plus `LocationAction` |
-| `media_types.blood` | contract over `megi-render` `media_mse.rs`: `RenderedVideoFrame`, `RenderedAudioTrack`, `RenderedVideoTrack`, `StreamQualityOption`, `StreamingMediaSource` |
-| `media_session.blood` | contract over `megi-image` `StreamMediaSession` (config, frames, audio chunks, start/stop/recv) |
+| `document.blood` | contract over `cruor-core` `lib.rs`/`document.rs`/`mutation.rs`: arena, links, mutations, text, HTML serialization |
+| `dom.blood` | contract over `cruor-core` `node.rs`: `NodeId`, `Namespace`, `Attribute`, `ElementData`, `NodeKind`, `Node` |
+| `geometry.blood` | contract over `cruor-display` (`Rect`, `Color`), `cruor-raster` (`Pixmap`) and `cruor-render` (`Viewport`) |
+| `display_contract.blood` | contract over `cruor-display` `hit_test.rs`: `HitRegion`, `HitLink`, `hit_test`, `find_link_at` |
+| `layout_contract.blood` | contract over `cruor-layout`/`cruor-css`: `LayoutBox`, `Dimensions`, `EdgeSizes`, `Position` |
+| `url.blood` | contract over `cruor-net`: `Url` (scheme/host/port/path/query/fragment/parse/join) plus `percent_decode` and `base64_encode` |
+| `render_contract.blood` | contract over `cruor-render`: `RenderOptions`, `RenderOutput`, `RenderError`, `RenderStats`, `RenderCache`, script types and limits |
+| `host_events.blood` | contract over `cruor-render` `host_events.rs` plus `LocationAction` |
+| `media_types.blood` | contract over `cruor-render` `media_mse.rs`: `RenderedVideoFrame`, `RenderedAudioTrack`, `RenderedVideoTrack`, `StreamQualityOption`, `StreamingMediaSource` |
+| `media_session.blood` | contract over `cruor-image` `StreamMediaSession` (config, frames, audio chunks, start/stop/recv) |
 | `image_contract.blood` | contract for `decode_image_with_svg` (`DecodedImage` + the adapter entry point) |
 | `renderer.blood` | seam replacing `render_url_cached` + `RenderCache` |
 | `text_util.blood` | `std` helpers the ported code needs (`split_ascii_whitespace`, saturating arithmetic, ASCII tests, hex digits, float ordering) |
@@ -93,7 +93,7 @@ No `test` blocks were written for this lane (see *Tests not ported* below).
 ## Platform and engine seams
 
 - **Renderer (`renderer.blood`).** The oracle calls
-  `megi_render::render_url_cached`. Here the WebView talks to a `Renderer`
+  `cruor_render::render_url_cached`. Here the WebView talks to a `Renderer`
   value: an adapter from the render lane registers pre-rendered
   `RenderOutput`s (or a fallback/error), and the lane keeps the WebView state
   machine, option narrowing and cache hit/miss accounting. `Renderer.probe`
@@ -112,7 +112,7 @@ No `test` blocks were written for this lane (see *Tests not ported* below).
 - **Cookies and render storage.** Both stay with the adapter; `RenderOptions`
   here does not carry them (the renderer plan is pre-registered).
 - **HTML serialization.** `document.blood` has the minimal serializer the
-  snapshot path needs; `megi-html` owns the real one.
+  snapshot path needs; `cruor-html` owns the real one.
 - **URL parsing.** `url.blood` is the subset the WebView uses (scheme, host,
   port, path, join, dot-segment removal); IDNA, the WHATWG parser states and
   query normalization stay in the net lane.
@@ -142,7 +142,7 @@ No `test` blocks were written for this lane (see *Tests not ported* below).
   `WebView::find`/`find_whole_word`, line rectangles) has no Blood file.
 - **`mobile.rs`** (`MobilePlatform`, `MobileViewport`, `SafeAreaInsets`,
   `TouchEvent`, `MobileWebView`, lifecycle) has no Blood file.
-- **`bin/megi_probe.rs`** (the probe binary) is not ported.
+- **`bin/cruor_probe.rs`** (the probe binary) is not ported.
 - **`WebView.load` and `WebView.navigate_with_post`**: `interact_api.blood`
   calls both, but neither is defined in this lane. The meta-refresh load loop
   (`MAX_META_REFRESH_HOPS`, `meta_refresh_target`), history commit and the POST
@@ -164,7 +164,7 @@ The oracle has **48 `#[test]` functions** and the lane has **none**:
   (2), `video_playback_controls_tests.rs` (2), `viewport_first_tests.rs` (2),
   `youtube_live_webview_tests.rs` (1).
 - Inline unit tests (17): `favicon.rs` (10), `meta_refresh.rs` (2),
-  `page_load.rs` (3), `timeline.rs` (1), `bin/megi_probe.rs` (1).
+  `page_load.rs` (3), `timeline.rs` (1), `bin/cruor_probe.rs` (1).
 
 Several of them depend on the real engines (network, media, live sites) or on
 the full render pipeline, but the pure ones (download naming, meta refresh,

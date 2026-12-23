@@ -34,16 +34,16 @@ opacos + funciones accessor.
 
 ### 1.3 Ownership
 - **Blood es dueño** de todos los objetos que crea. Rust recibe un handle opaco y
-  **nunca** lo libera directamente; llama a `megi_<crate>_<type>_free(handle)`.
-- Los datos que Rust necesita leer se exponen vía getters (`megi_display_rect_x(h) -> i64`).
-- Las mutaciones se hacen por funciones (`megi_display_list_push(h, item)`).
+  **nunca** lo libera directamente; llama a `cruor_<crate>_<type>_free(handle)`.
+- Los datos que Rust necesita leer se exponen vía getters (`cruor_display_rect_x(h) -> i64`).
+- Las mutaciones se hacen por funciones (`cruor_display_list_push(h, item)`).
 - Transferencias de ownership: Rust entrega un buffer (puntero+longitud) que Blood
   copia; Blood entrega un handle que Rust guarda.
 
 ### 1.4 Manejo de errores
 Blood no tiene excepciones cruzables. Las funciones de puente devuelven un código
 `i32` (0 = ok, !=0 = error) y, cuando aplica, un handle. Los mensajes se leen
-con `megi_<crate>_last_error() -> *const c_char` (thread-local en Blood).
+con `cruor_<crate>_last_error() -> *const c_char` (thread-local en Blood).
 
 ### 1.5 Threading
 El puente es single-threaded por defecto (igual que el motor Rust actual con
@@ -58,8 +58,8 @@ a Blood 1.0.
 | 2 | `test_harness` | 6.624 | ninguno (tool) | swap de binario, sin FFI |
 | 3 | `js-native` | 8.594 | `js` | FFI: funciones puras (números, bigint, regexp, texto) |
 | 4 | `sandbox` | 1.316 | `browser` | FFI: política (Linux bloqueado, devuelve `Unsupported`) |
-| 5 | `display` | 2.175 | paint, render, webview, browser, megi-rune | FFI: handles opacos + getters |
-| 6+ | core, html, css, layout, image, svg, raster, paint, render, webview, net, fonts, js, browser, megi-rune | — | — | cascada; requiere FFI por crate |
+| 5 | `display` | 2.175 | paint, render, webview, browser, cruor-rune | FFI: handles opacos + getters |
+| 6+ | core, html, css, layout, image, svg, raster, paint, render, webview, net, fonts, js, browser, cruor-rune | — | — | cascada; requiere FFI por crate |
 
 Las piezas 1–2 no necesitan puente FFI: se sustituye el binario. Las piezas 3+
 requieren FFI y se retiran cuando todos sus dependientes ya usan Blood.
@@ -67,10 +67,10 @@ requieren FFI y se retiran cuando todos sus dependientes ya usan Blood.
 ## 3. Primera retirada: `bench` (prueba de concepto)
 
 ### 3.1 Acciones
-1. Compilar Blood bench: `cd blood && tools/blood1 build -o out/megi-bench` (entrada
+1. Compilar Blood bench: `cd blood && tools/blood1 build -o out/cruor-bench` (entrada
    del lane `bench-port` integrado en `src/` o como lane-package).
-2. Verificar que `out/megi-bench --list` y `out/megi-bench` reproducen las filas
-   y presupuestos del binario Rust (`cargo run -p megi-bench`).
+2. Verificar que `out/cruor-bench --list` y `out/cruor-bench` reproducen las filas
+   y presupuestos del binario Rust (`cargo run -p cruor-bench`).
 3. Mover `crates/bench` a `crates/_retired/bench` (o borrar) en un commit dedicado.
 4. Actualizar CI/docs para invocar el binario Blood.
 5. Actualizar `docs/blood-port/MIGRATION-MAP.md` (bench → cerrado) y el %.
@@ -108,36 +108,36 @@ Display es el primer crate del motor (no tool). Requiere FFI con handles opacos.
 ### 6.1 Superficie mínima a exportar (Blood → Rust)
 ```
 // Tipos C
-typedef struct { int64_t x, y; uint64_t w, h; } MegiRect;
-typedef struct { uint64_t index; } MegiSpatialId, MegiClipId;
+typedef struct { int64_t x, y; uint64_t w, h; } CruorRect;
+typedef struct { uint64_t index; } CruorSpatialId, CruorClipId;
 
 // Handles opacos
-typedef void* MegiDisplayList;
-typedef void* MegiDisplayItem;
+typedef void* CruorDisplayList;
+typedef void* CruorDisplayItem;
 
 // Ciclo de vida
-MegiDisplayList megi_display_list_new(void);
-void megi_display_list_free(MegiDisplayList);
-MegiDisplayList megi_display_list_clone(MegiDisplayList);
+CruorDisplayList cruor_display_list_new(void);
+void cruor_display_list_free(CruorDisplayList);
+CruorDisplayList cruor_display_list_clone(CruorDisplayList);
 
 // Mutación
-int megi_display_list_push(MegiDisplayList, MegiDisplayItem); // 0 ok
-uint64_t megi_display_list_len(MegiDisplayList);
+int cruor_display_list_push(CruorDisplayList, CruorDisplayItem); // 0 ok
+uint64_t cruor_display_list_len(CruorDisplayList);
 
 // Items
-MegiDisplayItem megi_display_item_new_rect(MegiRect, uint32_t color);
-void megi_display_item_free(MegiDisplayItem);
+CruorDisplayItem cruor_display_item_new_rect(CruorRect, uint32_t color);
+void cruor_display_item_free(CruorDisplayItem);
 
 // Hit testing
-int megi_display_hit_test(MegiDisplayList, int64_t x, int64_t y, MegiRect* out);
+int cruor_display_hit_test(CruorDisplayList, int64_t x, int64_t y, CruorRect* out);
 
 // RasterScale
-MegiRect megi_raster_scale_apply(MegiRect, double factor);
+CruorRect cruor_raster_scale_apply(CruorRect, double factor);
 ```
 
 ### 6.2 Migración de consumidores Rust
 - `crates/paint`, `crates/render`, `crates/webview`, `crates/browser`,
-  `crates/megi-rune` usan `crates/display`. Se cambian sus imports a las
+  `crates/cruor-rune` usan `crates/display`. Se cambian sus imports a las
   declaraciones `extern "C"` + shim.
 - Los goldens byte-idénticos se comparan contra la salida Blood.
 

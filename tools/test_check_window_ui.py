@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Synthetic-tests for tools/check_window_ui.py (Pillow only, no browser needed).
 
-No real Chromium references or real Megi captures are generated here: every PNG
+No real Chromium references or real Cruor captures are generated here: every PNG
 is built in memory with Pillow and written to a TemporaryDirectory. These tests
 prove the gate's arithmetic and its failure modes, not a measured UI parity.
 """

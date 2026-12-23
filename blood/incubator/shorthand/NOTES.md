@@ -5,7 +5,7 @@ working on the engine `Decl { name, value }` defined by `src/css.blood`.
 
 ## Files
 
-- `shorthand.blood`: the module (`namespace megi`).
+- `shorthand.blood`: the module (`namespace cruor`).
 - `shorthand_tests.blood`: `test` blocks covering the required cases. **Not
   run**: this incubator directory has no `package.blood`, and the task forbids
   compiling or running the Blood toolchain.
@@ -28,7 +28,7 @@ Everything else is private and prefixed `sh_`.
 pub struct Decl { name: str, value: str }
 ```
 
-The module therefore expects to live in the same `megi` package as
+The module therefore expects to live in the same `cruor` package as
 `css.blood` when integrated; it does not redefine `Decl`. In the isolated
 incubator directory there is no package file, so the module is intentionally
 not self-contained.

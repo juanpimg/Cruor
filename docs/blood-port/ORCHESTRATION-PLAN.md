@@ -1,4 +1,4 @@
-# Plan de orquestación: migración Megi → Blood con 25–30 subagentes
+# Plan de orquestación: migración Cruor → Blood con 25–30 subagentes
 
 > Rama: `blood-port` (worktree aislado). Orquestador = esta sesión. Los subagentes
 > **no compilan**; solo editan archivos en sus lanes. El orquestador compila con
@@ -62,7 +62,7 @@ de "done", y restricción de no compilar.
 
 ## 3. Milestones (hitos de migración)
 
-Los hitos M0–M12 del spec Megi son el marco; aquí los traduzco a hitos de
+Los hitos M0–M12 del spec Cruor son el marco; aquí los traduzco a hitos de
 migración Blood (H0–H6) con paralelismo.
 
 ### H0 — Reparar baseline (en curso)
@@ -128,9 +128,9 @@ migración Blood (H0–H6) con paralelismo.
 - **Done:** 364 tests offline + servidor h2 de test; `RenderOutput` y capturas PNG.
 
 ### H4 — Ola 4 (Host y JavaScript)
-- **Objetivo:** `js` completo, `browser` headless, `sandbox` política, `megi-rune`
+- **Objetivo:** `js` completo, `browser` headless, `sandbox` política, `cruor-rune`
   (bloqueado por UI).
-- **Piezas:** `js` (72.694), `browser` (42.881), `sandbox` (1.316), `megi-rune`
+- **Piezas:** `js` (72.694), `browser` (42.881), `sandbox` (1.316), `cruor-rune`
   (12.833).
 - **Workstreams:**
   - JS (7): lexer/parser / bytecode+VM / builtins / DOM+eventos / módulos /
@@ -138,7 +138,7 @@ migración Blood (H0–H6) con paralelismo.
   - Browser (6): API headless / PDF / WebDriver BiDi / DevTools / IPC renderer /
     sesiones+descargas+a11y.
   - Sandbox (1): política Landlock (bloqueado por syscalls/FFI).
-  - Megi-rune (3): ventana+chrome / entrada+atajos / pestañas+menús+sesión
+  - Cruor-rune (3): ventana+chrome / entrada+atajos / pestañas+menús+sesión
     (bloqueado por rune+wgpu+winit).
 - **Dependencias:** JS bindings esperan a `layout` y `render` (H2/H3).
 - **Done:** test262 (subset local → árbol tc39), WPT.
@@ -192,10 +192,10 @@ siguiente se prepara (sin compilar).
 | Milestone | Estado | Notas |
 |---|---|---|
 | H0 | verde (check+build) | 17 defs corregidas; 1 fallo preexistente en clip "extreme spans" |
-| H1 | completado (lanes) | 20 crates portados a lanes (core, display, html, css, layout, image, svg, fonts, net, raster, paint, render, webview, browser, sandbox, js, js-native, bench, test_harness, megi-rune). Integración en src/ pendiente. |
+| H1 | completado (lanes) | 20 crates portados a lanes (core, display, html, css, layout, image, svg, fonts, net, raster, paint, render, webview, browser, sandbox, js, js-native, bench, test_harness, cruor-rune). Integración en src/ pendiente. |
 | H2 | completado (lanes) | Todos los crates std-puro tienen lane. |
 | H3 | completado (lanes) | net (sin TLS), fonts (sin WOFF2), render, webview portados. |
-| H4 | completado (lanes) | js, browser (parcial), sandbox, megi-rune portados. |
+| H4 | completado (lanes) | js, browser (parcial), sandbox, cruor-rune portados. |
 | H2 | pendiente | |
 | H3 | pendiente | |
 | H4 | pendiente | |
@@ -218,7 +218,7 @@ DAG (`docs/architecture-deps.toml`).
 | Bloqueo | Crate | Acción |
 |---|---|---|
 | TLS/cripto | net | Auditoría de cripto en Blood (M3/M5) |
-| rune+wgpu+winit | megi-rune | UI nativa (M9) o bindings |
+| rune+wgpu+winit | cruor-rune | UI nativa (M9) o bindings |
 | woff2/fontdb/rustybuzz/ttf/ab_glyph | fonts | Portar o auditar |
 | avif-rust (AV1) | image | Portar con auditoría |
 | landlock/rustix | sandbox | Syscalls Linux/host |

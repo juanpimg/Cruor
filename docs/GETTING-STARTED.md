@@ -1,6 +1,6 @@
-# Getting Started with Megi
+# Getting Started with Cruor
 
-This guide helps you build, test, and run Megi locally.
+This guide helps you build, test, and run Cruor locally.
 
 ## Prerequisites
 
@@ -20,13 +20,13 @@ This guide helps you build, test, and run Megi locally.
     libxcb1-dev libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev \
     libxcb-shm0-dev libxcb-randr0-dev
   ```
-  The Rune shell (`megi-rune`) needs these system libraries. The rest of the workspace (parsers, layout, paint, net, image, js, svg, render, tests) can be built/tested without them by excluding `megi-rune` where needed; `megi-browser` is now a headless/native library.
+  The Rune shell (`cruor-rune`) needs these system libraries. The rest of the workspace (parsers, layout, paint, net, image, js, svg, render, tests) can be built/tested without them by excluding `cruor-rune` where needed; `cruor-browser` is now a headless/native library.
 
 ## Clone
 
 ```bash
-git clone https://github.com/juanpimg/Megi.git
-cd Megi
+git clone https://github.com/juanpimg/Cruor.git
+cd Cruor
 ```
 
 ## Build
@@ -36,24 +36,24 @@ cd Megi
 cargo check --workspace
 
 # Build release binaries (recommended for rendering/shell)
-cargo build --release -p megi-render -p megi-rune -p megi-test-harness
+cargo build --release -p cruor-render -p cruor-rune -p cruor-test-harness
 ```
 
 ## Run the browser shell
 
 ```bash
 # Rune shell (default UI): open the window and use the address bar
-cargo run --release -p megi-rune
+cargo run --release -p cruor-rune
 
 # Headless screenshot (no window server required; headless CLI)
-cargo run --release -p megi-native -- https://example.com --screenshot output.png --width 1024 --height 768
+cargo run --release -p cruor-native -- https://example.com --screenshot output.png --width 1024 --height 768
 ```
 
 ## Render HTML to PNG (pipeline)
 
 ```bash
-cargo run --release -p megi-render -- tests/fixtures/render/basic.html /tmp/render.png --width 800 --height 600
-cargo run --release -p megi-render -- tests/fixtures/render/basic.html /tmp/render.png --json
+cargo run --release -p cruor-render -- tests/fixtures/render/basic.html /tmp/render.png --width 800 --height 600
+cargo run --release -p cruor-render -- tests/fixtures/render/basic.html /tmp/render.png --json
 ```
 
 ## Test
@@ -66,12 +66,12 @@ cargo test --workspace
 ./tools/dev.sh all
 
 # Conformance gate only
-cargo run -p megi-test-harness -- --summary
-cargo run -p megi-test-harness -- --summary --strict
+cargo run -p cruor-test-harness -- --summary
+cargo run -p cruor-test-harness -- --summary --strict
 
 # JS-free builds (minimal engine/renderer)
-cargo test -p megi-js --no-default-features
-cargo test -p megi-render --no-default-features
+cargo test -p cruor-js --no-default-features
+cargo test -p cruor-render --no-default-features
 ```
 
 ## Performance and fuzzing

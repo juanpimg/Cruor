@@ -56,7 +56,7 @@ def validate(root: Path) -> list[str]:
         problems.append("baseline allowlist must be a list")
 
     report = _json(root / REPORT)
-    if report.get("schema") != "megi-wpt-report/1":
+    if report.get("schema") != "cruor-wpt-report/1":
         problems.append(f"wpt.json: unexpected schema {report.get('schema')!r}")
     if report.get("epoch") != epoch:
         problems.append("wpt.json epoch differs from the baseline epoch")

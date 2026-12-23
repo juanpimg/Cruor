@@ -1,7 +1,7 @@
-# sandbox-port: Rust `megi-sandbox` -> Blood
+# sandbox-port: Rust `cruor-sandbox` -> Blood
 
-Namespace: **`megi_sandbox`** (the oracle crate is `megi-sandbox`; the lane
-package is `megi_sandbox_port`). Files live at the lane root, like the other
+Namespace: **`cruor_sandbox`** (the oracle crate is `cruor-sandbox`; the lane
+package is `cruor_sandbox_port`). Files live at the lane root, like the other
 `lanes/*` packages.
 
 ## What was ported
@@ -50,7 +50,7 @@ Consequences, all explicit in the code:
 - `unix_socket_connect_restriction_supported` returns `false` (the ABI V9
   probe cannot be asked).
 - `render_security_matrix` reports every platform unsupported. The oracle's
-  `"linux: enforced"` is its measured Rust backend, not this build; the Megi
+  `"linux: enforced"` is its measured Rust backend, not this build; the Cruor
   rules forbid publishing planned numbers as achieved.
 - `apply_renderer_sandbox(_with_reads)` still builds the exact policy and
   calls `apply_sandbox`, so the day a backend exists only the stub changes.
@@ -80,7 +80,7 @@ Consequences, all explicit in the code:
 5. **`Default::default()` becomes inherent `.default()`** on `SandboxPolicy`
    and `SandboxRole`.
 6. **No `eprintln!` in the policy decoder.** The oracle warns on stderr for an
-   unrecognized `MEGI_SANDBOX_ALLOW_NETWORK` value; Blood's `eprintln` needs
+   unrecognized `CRUOR_SANDBOX_ALLOW_NETWORK` value; Blood's `eprintln` needs
    the `Stdio` service, and the decode stays pure. Network is still denied.
 7. **`from_process_env` needs `{ std.sys.Env }` and reads `Env.vars()`**: the
    oracle reads `std::env::vars_os()` for free. Blood's environment access is

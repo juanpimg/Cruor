@@ -1,6 +1,6 @@
-# js-port: Rust `megi-js` front end -> Blood
+# js-port: Rust `cruor-js` front end -> Blood
 
-Namespace: **`megi_js`**. Lane package `megi_js_port` (files at the lane root,
+Namespace: **`cruor_js`**. Lane package `cruor_js_port` (files at the lane root,
 like `core-port`).
 
 Rust oracle: `crates/js` (`src/vm/*`). This lane covers the language front end

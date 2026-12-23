@@ -22,7 +22,7 @@ SNAPSHOT = (
     "**PASS** · **18** crates · **270,520** lines of Rust"
 )
 PROGRESS = {
-    "title": "Megi",
+    "title": "Cruor",
     "subtitle": "M0-M12",
     "last_updated_by": "tester",
     "stats": {

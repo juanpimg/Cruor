@@ -9,7 +9,7 @@ from __future__ import annotations
 
 
 def test262_fields(report: dict) -> dict:
-    """The `[test262]` projection of a generated `megi-test262-report/1`."""
+    """The `[test262]` projection of a generated `cruor-test262-report/1`."""
     counts = report["counts"]
     run_info = report.get("run_info") or {}
     blocking = sum(counts.get(field, 0) for field in ("fail", "timeout", "notrun", "error"))

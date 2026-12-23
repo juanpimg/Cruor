@@ -1,7 +1,7 @@
 # cssvar: CSS custom properties and `var()` substitution
 
 Environment and substitution for CSS custom properties over plain `str`
-values (CSS Variables, css-variables-1 §2-3). Blood 0.0.19, namespace `megi`.
+values (CSS Variables, css-variables-1 §2-3). Blood 0.0.19, namespace `cruor`.
 No imports, no DOM, no Canvas.
 
 ## Files

@@ -2,13 +2,13 @@
 
 > **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
 
-**Goal:** Reproducir vídeos de YouTube de forma completa en Megi: primer frame, audio, seek, pausa, cambio de calidad, fullscreen y degradación honesta, con una suite E2E offline y un gate manual sobre URLs reales.
+**Goal:** Reproducir vídeos de YouTube de forma completa en Cruor: primer frame, audio, seek, pausa, cambio de calidad, fullscreen y degradación honesta, con una suite E2E offline y un gate manual sobre URLs reales.
 
-**Architecture:** El shim MSE del motor anterior acumula segmentos fMP4/WebM y llama a un `MediaDecodeProvider` del host, que hoy usa el backend aislado `ffmpeg`/`ffprobe` de `megi-image` y mañana podrá ser un decoder Rust puro. El proveedor devuelve frames RGBA + PCM a un `MseMediaStore` por elemento; el pipeline de render compone el frame de `currentTime` y el shell reproduce el PCM por `AudioSink`, sincronizado con `AvMasterClock`. Un parser MPD/ABR pide los segmentos por HTTP Range. Las tablas `canPlayType`/`isTypeSupported` solo anuncian códecs que el host puede decodificar.
+**Architecture:** El shim MSE del motor anterior acumula segmentos fMP4/WebM y llama a un `MediaDecodeProvider` del host, que hoy usa el backend aislado `ffmpeg`/`ffprobe` de `cruor-image` y mañana podrá ser un decoder Rust puro. El proveedor devuelve frames RGBA + PCM a un `MseMediaStore` por elemento; el pipeline de render compone el frame de `currentTime` y el shell reproduce el PCM por `AudioSink`, sincronizado con `AvMasterClock`. Un parser MPD/ABR pide los segmentos por HTTP Range. Las tablas `canPlayType`/`isTypeSupported` solo anuncian códecs que el host puede decodificar.
 
 **Tech Stack:** Rust 1.91, el motor anterior 0.22, `std::process` (`ffmpeg`/`ffprobe`, opcional), MSE/fMP4/`StreamingMediaBuffer`, `VideoLayerCompositor`, `AudioSink`, `AvMasterClock`, HTTP Range existente.
 
-**Spec:** `docs/superpowers/specs/2026-11-24-megi-ambition-design.md` (M6, M10), `docs/audit/COMPLETE-AUDIT-2026-12.md`, `docs/WEBRTC-STRATEGY.md` (precedente de proceso aislado).
+**Spec:** `docs/superpowers/specs/2026-11-24-cruor-ambition-design.md` (M6, M10), `docs/audit/COMPLETE-AUDIT-2026-12.md`, `docs/WEBRTC-STRATEGY.md` (precedente de proceso aislado).
 
 ## Baseline actual (no repetir)
 
@@ -21,7 +21,7 @@
 ## Global Constraints
 
 - `#![forbid(unsafe_code)]`; cero `Rc`/`RefCell` en estado nuevo; DAG de `AGENTS.md` §3.
-- `megi-js` no importa `megi-image` ni `megi-render`: el decode provider se inyecta como trait/fn pointer.
+- `cruor-js` no importa `cruor-image` ni `cruor-render`: el decode provider se inyecta como trait/fn pointer.
 - `ffmpeg`/`ffprobe` son procesos opcionales; nunca enlazados, nunca FFI. Sin ellos: error tipado y degradación visible.
 - Archivos nuevos ≤400 líneas (tope 500); si un archivo crece, se divide en submódulo.
 - TDD: rojo → implementación mínima → verde → commit atómico con DCO.
@@ -45,11 +45,11 @@
 
 - `crates/js/src/runtime/media/providers.rs` (nuevo): `MediaDecodeProvider`, `DecodedMediaView`, `MediaFrameView`.
 - `crates/js/src/runtime/media/mse_store.rs` (nuevo): `MseMediaStore` por `NodeId`/blob URL; frames, PCM, metadata, ranges.
-- `crates/js/src/runtime/media/mse.rs`: registrar `__megi_mse_decode`, `__megi_mse_attach`, `__megi_mse_detach`.
+- `crates/js/src/runtime/media/mse.rs`: registrar `__cruor_mse_decode`, `__cruor_mse_attach`, `__cruor_mse_detach`.
 - `crates/js/src/runtime/media/mse_prelude.js`: acumular bytes, llamar al decode provider, emitir `updateend`.
 - `crates/js/src/host/state.rs`: añadir `mse_media: MseMediaStore` y el provider opcional.
 - `crates/js/src/runtime/media/state.rs`: `MediaMetadata`/`MediaStore` aceptan frames PCM del MSE store.
-- `crates/render/src/scripts/execution.rs`: instalar el provider que llama a `megi_image::media::decode_media`.
+- `crates/render/src/scripts/execution.rs`: instalar el provider que llama a `cruor_image::media::decode_media`.
 - `crates/render/src/media.rs`: post-script media pass; `LoadedMediaEntry` acepta `mse_frames`.
 - `crates/render/src/pipeline/resources.rs`: fusionar el MSE store en `LoadedMediaMap` después de scripts.
 - `crates/browser/src/audio.rs` + `audio/sink.rs`: cola PCM del elemento activo → `AudioSink`.
@@ -74,7 +74,7 @@
 - Produces: `Host::set_media_decode_provider(provider)`, `Host::decode_media(bytes, mime) -> Option<Result<...>>`
 
 - [x] **Step 1: Write the failing test** — un provider falso devuelve un frame rojo 2×2 y PCM `[0.5, -0.5]`; `Host::decode_media(b"x", "video/webm")` devuelve `Some(Ok(view))`, y devuelve `None` si no hay provider.
-- [x] **Step 2: Run it** — `cargo test -p megi-js --test mse_decode_provider_tests`; expected FAIL (provider/Host API missing).
+- [x] **Step 2: Run it** — `cargo test -p cruor-js --test mse_decode_provider_tests`; expected FAIL (provider/Host API missing).
 - [x] **Step 3: Implement** the provider types, `Host` field, setter and `decode_media` wrapper; no MSE changes yet.
 - [x] **Step 4: Run** the test; expected PASS.
 - [x] **Step 5: Commit** `feat(js): add the media decode provider contract`.
@@ -87,11 +87,11 @@
 
 **Interfaces:**
 - Consumes: `Host::decode_media`, `StreamingMediaBuffer`.
-- Produces: `SourceBuffer.appendBuffer` acumula `_appended: Uint8Array`; en microtask llama `__megi_mse_decode`; emite `updatestart/update/updateend` solo tras decodificar.
+- Produces: `SourceBuffer.appendBuffer` acumula `_appended: Uint8Array`; en microtask llama `__cruor_mse_decode`; emite `updatestart/update/updateend` solo tras decodificar.
 - Produces: `SourceBuffer._decoded: DecodedMediaView` y `_ranges` coherentes con `buffered`.
 
 - [x] **Step 1: Write the failing test** — append de init segment + un media segment VP9/Opus (fixture local, skip si no hay ffmpeg); `buffered.end(0) > 0` y `_decoded.frames.len() >= 2`.
-- [x] **Step 2: Run** `cargo test -p megi-js --test mse_streaming_tests`; expected FAIL (no decode).
+- [x] **Step 2: Run** `cargo test -p cruor-js --test mse_streaming_tests`; expected FAIL (no decode).
 - [x] **Step 3: Implement** the accumulation + native call + error event on decode failure.
 - [x] **Step 4: Run**; expected PASS (or skip explícito sin ffmpeg).
 - [x] **Step 5: Commit** `feat(js): decode appended MSE segments`.
@@ -122,10 +122,10 @@
 **Interfaces:**
 - Consumes: `Host::mse_media()` from the script stage.
 - Produces: `LoadedMediaEntry.mse_frames: Option<Vec<VideoFrame>>`; `frame_at` elige el frame MSE cuando `decoded` es `None`.
-- Produces: post-script media merge in `run_resource_stage` (no second fetch for `blob:megi/mse-*`).
+- Produces: post-script media merge in `run_resource_stage` (no second fetch for `blob:cruor/mse-*`).
 
 - [x] **Step 1: Write the failing test** — HTML con `<video>` + MSE que appendea el fixture VP9; render a `t=0` y `t=0.5`; PNGs distintos y no blancos.
-- [x] **Step 2: Run** `cargo test -p megi-render --test mse_render_tests`; expected FAIL (no frames).
+- [x] **Step 2: Run** `cargo test -p cruor-render --test mse_render_tests`; expected FAIL (no frames).
 - [x] **Step 3: Implement** the merge and `frame_at` fallback.
 - [x] **Step 4: Run**; expected PASS.
 - [x] **Step 5: Commit** `feat(render): composite MSE frames at currentTime`.

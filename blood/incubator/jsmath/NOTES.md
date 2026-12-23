@@ -1,7 +1,7 @@
 # jsmath
 
 Exact ECMAScript numeric conversions as pure helpers, with no dependency on
-`Value` or the interpreter heap. Language: Blood 0.0.19, namespace `megi`.
+`Value` or the interpreter heap. Language: Blood 0.0.19, namespace `cruor`.
 
 ## Files
 

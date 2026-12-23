@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
-"""Architecture linter for the Megi workspace.
+"""Architecture linter for the Cruor workspace.
 
 Checks the production crate DAG, forbidden ownership patterns and file-size limits.
-Dev-dependencies are intentionally excluded (e.g. `megi-net` uses `megi-js` only
+Dev-dependencies are intentionally excluded (e.g. `cruor-net` uses `cruor-js` only
 in PAC tests), so "no JS engine in the light build" means `cargo tree -e normal`.
 Anything recorded in docs/architecture-baseline.json is reported as `legacy`
 (informational); anything new is a violation (exit 1).
@@ -23,7 +23,7 @@ MAX_LINES = 500
 # #1763: match both angle-bracket types and static constructors (`Rc::new`,
 # `Weak::upgrade`, ...). `unsafe` matches the keyword followed by a word boundary.
 FORBIDDEN_RE = re.compile(r"\b(?:Rc::|Weak::|Rc<|Weak<|unsafe(?=\s|\{))")
-QUALIFIED_RE = re.compile(r"\b(?:::)?(megi_[a-z0-9_]+)::")
+QUALIFIED_RE = re.compile(r"\b(?:::)?(cruor_[a-z0-9_]+)::")
 
 
 def qualified_edges(line: str, known: set[str], local_modules: set[str] | None = None) -> set[str]:
@@ -33,9 +33,9 @@ def qualified_edges(line: str, known: set[str], local_modules: set[str] | None =
 
 
 def normalize(name: str) -> str:
-    """Crate names may be `megi-core`, `megi_core` or plain `core`."""
+    """Crate names may be `cruor-core`, `cruor_core` or plain `core`."""
     n = name.replace("-", "_")
-    return n[5:] if n.startswith("megi_") else n
+    return n[5:] if n.startswith("cruor_") else n
 
 
 def allowed_edges() -> dict[str, set[str]]:
@@ -91,7 +91,7 @@ def scan() -> tuple[list[str], int]:
     violations: list[str] = []
     legacy_count = 0
 
-    use_re = re.compile(r"^\s*(?:pub(?:\([^)]*\))?\s+)?use\s+(?:megi_)?([a-z0-9_]+)\s*(?:::|as\b|;)")
+    use_re = re.compile(r"^\s*(?:pub(?:\([^)]*\))?\s+)?use\s+(?:cruor_)?([a-z0-9_]+)\s*(?:::|as\b|;)")
 
     for member, name in packages.items():
         manifest = tomllib.loads((ROOT / member / "Cargo.toml").read_text())

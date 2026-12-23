@@ -2,7 +2,7 @@
 
 Column fragmentation and balancing over a list of item heights (for example
 the content heights of blocks flowing into CSS multi-column boxes). Blood
-0.0.19, namespace `megi`. No Canvas, no Dom, no imports.
+0.0.19, namespace `cruor`. No Canvas, no Dom, no imports.
 
 ## Files
 

@@ -1,7 +1,7 @@
-# paint-port: Rust `megi-paint` -> Blood
+# paint-port: Rust `cruor-paint` -> Blood
 
-Namespace: **`megi_paint`** (the oracle crate is `megi-paint`; the lane package is
-`megi_paint_port`). Files live at the lane root, like the other `lanes/*`
+Namespace: **`cruor_paint`** (the oracle crate is `cruor-paint`; the lane package is
+`cruor_paint_port`). Files live at the lane root, like the other `lanes/*`
 packages.
 
 Status: the pure core of the crate and the painter's decision/traversal
@@ -13,14 +13,14 @@ compiled or run: the lane has no Blood toolchain invocation by instruction.
 
 | Blood file | Ports |
 |---|---|
-| `geometry.blood` | `Rect` + `EdgeSizes`/`Dimensions` (megi-core geometry used by paint) |
+| `geometry.blood` | `Rect` + `EdgeSizes`/`Dimensions` (cruor-core geometry used by paint) |
 | `background_values.blood` | CSS background value contracts (`Length`, repeat/size/position/origin/clip/attachment) |
 | `background_values_parse.blood` | the CSS parser subset the background tests need (`Length::parse`, repeat/size/position) |
 | `css_values.blood` | `Color`, `BorderStyle`, `Radius`/`BorderRadii`, `FilterFunction`, `MixBlendMode`, `Overflow`, `Visibility`, `Position`, `FontStyle`, `ListStyleType`, `TextDecoration`, `MaskLayer`, `BoxShadow`, gradient family |
-| `image.blood` | `RgbaImage` contract (megi-image) |
-| `node_id.blood` | `NodeId` identity contract (megi-core) |
+| `image.blood` | `RgbaImage` contract (cruor-image) |
+| `node_id.blood` | `NodeId` identity contract (cruor-core) |
 | `document.blood` | minimal DOM arena for `collect_style_text` |
-| `spatial.blood` | `SpatialId`/`ClipId`/`SpatialNode`/`ClipNode` (megi-display) |
+| `spatial.blood` | `SpatialId`/`ClipId`/`SpatialNode`/`ClipNode` (cruor-display) |
 | `display_item.blood` | `BorderSide`, `MarkerKind`, `TextMaskRun`, `DisplayItem` subset + `bounds` |
 | `display_list.blood` | `DisplayList` append/intern/take-from/reserve |
 | `hit_test.blood` | `HitKind`, `HitRegion`, `RegionCollector` (clip stack, record, take) |
@@ -32,7 +32,7 @@ compiled or run: the lane has no Blood toolchain invocation by instruction.
 | `style_tests.blood` | 3 of the 4 `style.rs` tests |
 | `painter_core.blood` | `painter.rs`: `CanvasBackground`, `PaintSkip`, `Phase`, `phase`, `scaled`, `own_background_clip`, `is_hidden`, `effective_hidden`, `items_bounds`, depth caps, `IMAGE_PLACEHOLDER` |
 | `painter_effects.blood` | `painter/effects.rs`: `TreePaintFlags`, `tree_paint_flags`, `overflow_rounded_clip`, `MAX_TEXT_MASK_COLLECTORS`, `collect_text_mask_runs`, `has_effects`, `effect_padding`, `inline_filtered_solid` |
-| `filter_contract.blood` | the `filter_solid_color`/`apply_color_filter` math `inline_filtered_solid` calls (owned by megi-raster) |
+| `filter_contract.blood` | the `filter_solid_color`/`apply_color_filter` math `inline_filtered_solid` calls (owned by cruor-raster) |
 | `painter_stacking_index.blood` | `painter/stacking.rs`: `ContextBuckets`, `StackingIndex`, `index_stacking_contexts`, phase-ordered children |
 | `painter_hit_regions.blood` | `painter/hit_regions.rs`: `PaintResources` subset and every push/pop group helper |
 | `painter_masks.blood` | `painter/masks.rs`: `mask_dimensions`, `composite_source_over`, `composite_mask_bitmap`, `mask_bitmap_for_box` (image layers) |
@@ -112,7 +112,7 @@ declared only as far as the ported files use them.
 ## Test deviations (exact reasons)
 
 1. `style.rs::test_resolve_embedded_styles_applies_author_css`: omitted; it
-   needs the CSS cascade (`megi_css::resolve_document_styles`), which is the
+   needs the CSS cascade (`cruor_css::resolve_document_styles`), which is the
    CSS lane. `collect_style_text` itself is covered exactly.
 2. No integration test from `crates/paint/tests` is ported: each one needs the
    html/layout/fonts/raster stack and compares rasterized pixels.

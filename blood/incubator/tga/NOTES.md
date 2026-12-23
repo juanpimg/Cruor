@@ -6,7 +6,7 @@ share).
 
 ## Files
 
-- `tga.blood` - the module (namespace `megi`).
+- `tga.blood` - the module (namespace `cruor`).
 - `tga_tests.blood` - `test` blocks with handcrafted hex fixtures; not run in
   this batch (no compilation).
 - `NOTES.md` - this file.

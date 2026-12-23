@@ -1,7 +1,7 @@
 # calc: CSS `calc()` evaluator
 
 Recursive-descent evaluator for CSS `calc()` length expressions over plain
-`str` bytes and integer unit contexts. Blood 0.0.19, namespace `megi`. No
+`str` bytes and integer unit contexts. Blood 0.0.19, namespace `cruor`. No
 imports, no Canvas, no Dom.
 
 ## Files

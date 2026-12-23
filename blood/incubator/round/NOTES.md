@@ -4,7 +4,7 @@ Blood 0.0.19 module for `Canvas` from `src/raster.blood`.
 
 ## Files
 
-- `round.blood` - the module (`namespace megi`).
+- `round.blood` - the module (`namespace cruor`).
 - `round_tests.blood` - `test` blocks. **Not run** here: this workspace has no
   compiler and the task forbids compiling or running tests.
 

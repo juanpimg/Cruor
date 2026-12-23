@@ -1,7 +1,7 @@
 # justify: pure text-justification spacing
 
 Spacing helpers for a justified line of text, over plain `u64` widths.
-Blood 0.0.19, namespace `megi`. No Canvas, no Dom, no imports.
+Blood 0.0.19, namespace `cruor`. No Canvas, no Dom, no imports.
 
 ## Files
 

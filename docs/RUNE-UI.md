@@ -1,18 +1,18 @@
-# Megi Rune — guía de la interfaz
+# Cruor Rune — guía de la interfaz
 
-`megi-rune` es el shell interactivo de Megi: una ventana nativa construida con el framework
-Rune sobre el motor propio (`megi-webview`). Es el único shell gráfico que se distribuye; el
-antiguo `megi-browser` queda como biblioteca headless y `megi-native` como CLI sin ventana.
+`cruor-rune` es el shell interactivo de Cruor: una ventana nativa construida con el framework
+Rune sobre el motor propio (`cruor-webview`). Es el único shell gráfico que se distribuye; el
+antiguo `cruor-browser` queda como biblioteca headless y `cruor-native` como CLI sin ventana.
 
 ![La ventana de Rune mostrando la página de inicio](images/rune-shell.png)
 
 ## Arrancar
 
 ```sh
-cargo run -p megi-rune                     # ventana normal
-cargo run -p megi-rune -- --snap out.png   # captura headless
-cargo run -p megi-rune -- --tree           # árbol de elementos
-cargo run -p megi-rune -- --scene inline-page
+cargo run -p cruor-rune                     # ventana normal
+cargo run -p cruor-rune -- --snap out.png   # captura headless
+cargo run -p cruor-rune -- --tree           # árbol de elementos
+cargo run -p cruor-rune -- --scene inline-page
 ```
 
 La primera pestaña abre la página de inicio local (una página de ejemplo renderizada por el
@@ -54,7 +54,7 @@ fuera cuando el menú lo permite. Solo hay un panel abierto a la vez.
   tira de pestañas); `Ctrl+U` serializa/escapa la página actual y la abre en una pestaña
   local.
 - **Ajustes**: General, Apariencia (tema oscuro/claro), Privacidad, Descargas y Atajos; cada
-  cambio se guarda al instante en `$XDG_CONFIG_HOME/megi/settings.tsv`.
+  cambio se guarda al instante en `$XDG_CONFIG_HOME/cruor/settings.tsv`.
 - **DevTools**: pestañas DOM (árbol real con highlight al hover), Rendimiento (timings del
   pipeline), Red (peticiones del loader), App (documento, CSS, scripts, rutas) y Consola
   (errores/avisos/logs); se abre con `Ctrl+Shift+I`.
@@ -72,7 +72,7 @@ La tabla completa está en [`KEYBOARD-SHORTCUTS.md`](KEYBOARD-SHORTCUTS.md). Den
 
 ## Tema y tokens
 
-`crates/megi-rune/src/view/tokens.rs` es la única fuente de color, espaciado, radios,
+`crates/cruor-rune/src/view/tokens.rs` es la única fuente de color, espaciado, radios,
 tipografía, movimiento y tamaños de componente. La paleta es estado de proceso (una ventana
 tiene un tema a la vez) y el `view` la fija una vez por frame. Los tests de contraste
 (`a11y_contrast.rs`) recorren cada par texto/superficie en oscuro y claro.
@@ -84,7 +84,7 @@ usar ese spring o `LoopSpec` (que también se aquieta con movimiento reducido).
 ## Estructura
 
 ```
-crates/megi-rune/src/
+crates/cruor-rune/src/
   state/        # pestañas, navegación, paneles, persistencia, worker de render
   view/         # toolbar, pestañas, página, paneles, menús, tokens
   stress/       # tests de UI sobre Runtime<State> (clicks, teclado, arrastre, extremos)
@@ -107,7 +107,7 @@ Cada pestaña tiene su propio `WebView` y solo la pestaña activa recibe renders
 
 - Captura de referencia: `docs/images/rune-shell.png` (ventana completa, render real).
 - Frame timing: los tests `stress::perf` exigen p95 < 16,67 ms en scroll y chrome animado, y 2000 frames de scroll no hacen crecer el RSS.
-- Perfilado en vivo: `MEGI_PROFILE=1 cargo run -p megi-rune` imprime p50/p95/max/fps cada 120 frames.
+- Perfilado en vivo: `CRUOR_PROFILE=1 cargo run -p cruor-rune` imprime p50/p95/max/fps cada 120 frames.
 - El plan [`docs/superpowers/plans/2026-12-02-rune-ui-polish-plan.md`](superpowers/plans/2026-12-02-rune-ui-polish-plan.md)
   no tiene casillas abiertas; las referencias Chromium de `tests/fixtures/chrome/ui/`
   corresponden al shell retirado y no se usan para Rune.

@@ -4,7 +4,7 @@ Serializer for the arena `Dom` of `src/dom.blood`.
 
 ## Files
 
-- `ser.blood` - the module (namespace `megi`).
+- `ser.blood` - the module (namespace `cruor`).
 - `ser_tests.blood` - `test` blocks; not run in this batch.
 - `NOTES.md` - this file.
 

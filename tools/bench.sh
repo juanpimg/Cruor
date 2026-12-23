@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Compiles the Megi benchmark crate in release mode, runs it and saves the raw
+# Compiles the Cruor benchmark crate in release mode, runs it and saves the raw
 # output under target/ (gitignored). Only `cargo` and a POSIX shell are needed:
 # hyperfine and criterion are deliberately not required.
 #
@@ -40,14 +40,14 @@ mkdir -p target
 # `--screenshot` is present, so the pure `--save-png` cost is measured as
 # `--screenshot` (one PNG write) versus `--screenshot --save-png` (the second
 # write reuses the same PNG bytes). Component costs live in the `shell/save-png-*`
-# bench rows (`cargo run --release -p megi-bench -- --filter shell`).
+# bench rows (`cargo run --release -p cruor-bench -- --filter shell`).
 if [[ "${1:-}" == "--save-png-isolated" ]]; then
     shift
     fixture="${1:-tests/fixtures/render/showcase/index.html}"
     mkdir -p target/bench-save-png
     echo "==> Building release headless CLI"
-    cargo build --release -p megi-browser
-    binary=target/release/megi-native
+    cargo build --release -p cruor-browser
+    binary=target/release/cruor-native
     screenshot=target/bench-save-png/screenshot.png
     saved=target/bench-save-png/saved.png
     measure() {
@@ -83,8 +83,8 @@ if [[ -n "${BENCH_FEATURES:-}" ]]; then
     features_args=(--features "${_bench_features[@]}")
 fi
 
-echo "==> Building release benchmark binary (cargo build --release -p megi-bench ${features_args[*]:-})"
-cargo build --release -p megi-bench "${features_args[@]}"
+echo "==> Building release benchmark binary (cargo build --release -p cruor-bench ${features_args[*]:-})"
+cargo build --release -p cruor-bench "${features_args[@]}"
 
 echo "==> Running target/release/bench $*"
 set +e
@@ -93,7 +93,7 @@ status=${PIPESTATUS[0]}
 set -e
 
 {
-    echo "# Megi benchmark run metadata"
+    echo "# Cruor benchmark run metadata"
     python3 -c 'import datetime; print(datetime.datetime.now().astimezone().isoformat())' 
     echo "commit: $(git rev-parse --short HEAD 2>/dev/null || echo unknown)"
     echo "dirty:  $(git status --porcelain | wc -l) modified/untracked paths"
@@ -104,7 +104,7 @@ set -e
 echo
 echo "Raw table : ${OUTPUT}"
 echo "Metadata  : ${METADATA}"
-printf 'Reproduce : cargo run --release -p megi-bench --'
+printf 'Reproduce : cargo run --release -p cruor-bench --'
 printf ' %q' "$@"
 echo
 

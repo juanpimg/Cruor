@@ -1,6 +1,6 @@
 # ADR-004 — Aislamiento por pestaña / sitio (F7-ISOLATION)
 
-- **Estado**: **ACEPTADO (ADR-004, 2026-11-20); endurecimiento F0 (M0) IMPLEMENTADO y auditado**. Los procesos por sitio existen (`site.rs`, `worker/pool.rs`, `ipc/process.rs`, `process_e2e_tests.rs`) como backend **opt-in vía `--ipc-render`** con `env_clear()`, `PATH` fijado, grupo de procesos POSIX, `FileGrantTable` con contención `realpath` y tope de 64 MiB, watchdog de 5 s y política de cookies por sitio (sin `HttpOnly` ni canal de retorno al padre). **M3** cierra la frontera F1 + sandbox Linux y **M5** cierra la matriz por plataforma. Ver `docs/superpowers/specs/2026-11-24-megi-ambition-design.md` §3 y §4.3.
+- **Estado**: **ACEPTADO (ADR-004, 2026-11-20); endurecimiento F0 (M0) IMPLEMENTADO y auditado**. Los procesos por sitio existen (`site.rs`, `worker/pool.rs`, `ipc/process.rs`, `process_e2e_tests.rs`) como backend **opt-in vía `--ipc-render`** con `env_clear()`, `PATH` fijado, grupo de procesos POSIX, `FileGrantTable` con contención `realpath` y tope de 64 MiB, watchdog de 5 s y política de cookies por sitio (sin `HttpOnly` ni canal de retorno al padre). **M3** cierra la frontera F1 + sandbox Linux y **M5** cierra la matriz por plataforma. Ver `docs/superpowers/specs/2026-11-24-cruor-ambition-design.md` §3 y §4.3.
 - **Contexto**: `crates/browser` renderiza todas las pestañas a través de **un único worker** (`worker::spawn_worker`) que ya atrapa panics para que una página hostil no tumbe el proceso (`worker_panic_isolation_tests`). Eso es aislamiento de *fallos*, pero no de *origen*: dos pestañas de sitios distintos comparten el mismo realm JS, la misma caché y el mismo hilo de render. F7-ISOLATION exige que pestañas de sitios distintos no puedan compartir estado de render.
 
 ## Decisión (por fases)
@@ -24,7 +24,7 @@ Tras la Fase 2 el shell enruta cada `RenderRequest` al worker de su sitio (`crat
 
 - **Un proceso por pestaña**: más simple, pero rompe la agrupación por sitio (dos pestañas del mismo sitio no comparten caché/realm) y multiplica el coste de memoria. Descartado.
 - **Aislamiento por hilo únicamente**: fue el estado inicial; ya atrapaba panics pero no separaba orígenes. Insuficiente para F7-ISOLATION.
-- **FFI directo en crates del motor a APIs de sandbox del SO**: prohibido por `#![forbid(unsafe_code)]` en los 17 crates `megi-*`; el sandbox de M3/M5 usa crates seguros auditados (`landlock`, `rustix`) o, si hiciera falta un shim, un workspace separado con revisión dedicada.
+- **FFI directo en crates del motor a APIs de sandbox del SO**: prohibido por `#![forbid(unsafe_code)]` en los 17 crates `cruor-*`; el sandbox de M3/M5 usa crates seguros auditados (`landlock`, `rustix`) o, si hiciera falta un shim, un workspace separado con revisión dedicada.
 
 ## Consecuencias y honestidad
 
@@ -47,5 +47,5 @@ Todas las mitigaciones lógicas de F0 están verificadas por pruebas negativas a
 Comando de verificación:
 
 ```bash
-cargo test -p megi-browser --test ipc_semantic_tests --test file_grant_tests --test spawn_hardening_tests --test watchdog_tests
+cargo test -p cruor-browser --test ipc_semantic_tests --test file_grant_tests --test spawn_hardening_tests --test watchdog_tests
 ```

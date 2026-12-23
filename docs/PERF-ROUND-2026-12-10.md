@@ -5,16 +5,16 @@ HEAD `bf7151f1`. No sustituyen la baseline r36; son un A/B local intercalado.
 
 ## Cambios
 
-1. **Fragmentos HTML sin clonar el documento** (`megi-html`).
+1. **Fragmentos HTML sin clonar el documento** (`cruor-html`).
    `parse_fragment_into` parsea el fragmento en una arena temporal y lo importa;
    antes clonaba el documento completo en cada `innerHTML`/`outerHTML`/`document.write`.
-2. **Relleno y composición SVG** (`megi-svg`).
+2. **Relleno y composición SVG** (`cruor-svg`).
    Lista de aristas activas y rango vertical por forma (byte-idéntico), camino
    rápido para píxeles interiores de un span, y salida directa para alpha opaco.
-3. **Dibujo de imágenes 1:1** (`megi-raster`).
+3. **Dibujo de imágenes 1:1** (`cruor-raster`).
    Copia directa cuando el rect es entero y del tamaño intrínseco; el muestreo
    bilineal evita `pixel()`/`round()` por canal.
-4. **Precarga y fuentes** (`megi-render`).
+4. **Precarga y fuentes** (`cruor-render`).
    Las imágenes ya no se precargan antes de parsear (bloqueaban el arranque);
    se elimina el `eprintln!` de depuración del preload; el barrido de codepoints
    de webfonts se omite si no hay `@font-face`, y el sondeo de tamaños de imagen
@@ -61,7 +61,7 @@ Mismos 8.001 display items y 0 errores de consola.
 ### Ronda 2: cascada parcial para SVG inline
 
 `host_style::resolve` resolvía **todo el documento** solo para leer el `color` y
-la caja de los `<svg>` inline. Ahora `megi-css` expone
+la caja de los `<svg>` inline. Ahora `cruor-css` expone
 `resolve_styles_for_nodes_from_collection`, que resuelve únicamente los nodos
 pedidos y su cadena de ancestros (con test de equivalencia contra la pasada
 completa).
@@ -82,7 +82,7 @@ cuatro pasadas.
 
 ### Ronda 3: instrumentación de scripting y caché del sondeo de imágenes
 
-`MEGI_TRACE_PHASES=1` ahora desglosa `scripting` en carga de scripts, sondeo de
+`CRUOR_TRACE_PHASES=1` ahora desglosa `scripting` en carga de scripts, sondeo de
 imágenes y ejecución, y `images` en layout provisional, fetch y proceso. En
 tokio.rs: `scripting` 7,9 s = **load 3,1 s + probe 4,8 s + execute 0,004 s**;
 `images` 6,6 s = provisional 0,02 s + **fetch 5,69 s** + proceso 0,28 s (28 SVG).
@@ -148,13 +148,13 @@ la misma máquina y mide pared, incluido el arranque; `about:blank` da el suelo
 de arranque (≈4,0 s Chrome, ≈4,4 s Firefox). Ejecución de referencia (1 pasada;
 el perfil de Chrome es nuevo y la red varía):
 
-| Sitio | Chrome | Firefox | Megi |
+| Sitio | Chrome | Firefox | Cruor |
 |---|---:|---:|---:|
 | example.com | 5,30 s | 5,59 s | **0,27 s** |
 | tokio.rs | 7,03–29,0 s | 6,98–9,76 s | **4,27–5,33 s** |
 | iana.org/domains/root/db | 20,1–40,2 s | 20,4–21,9 s | **5,98–6,07 s** |
 
-En las tres últimas pasadas Megi queda por delante de ambos navegadores en pared
+En las tres últimas pasadas Cruor queda por delante de ambos navegadores en pared
 total (incluido el arranque de cada uno); el suelo de arranque medido fue 5,2–6,0 s
 Chrome y 4,5–5,6 s Firefox bajo carga ~2,8. No es un benchmark riguroso: Chrome
 headless varía mucho (7–29 s en tokio) y el perfil/caché no se controla entre
@@ -217,7 +217,7 @@ y mismo orden XOR) y un test de la suite CSS cubre el camino.
 
 ### Ronda 9: perfil del matching y caché de revalidación
 
-`MEGI_TRACE_PHASES=1` desglosa ahora la cascada en índice de candidatos, matching,
+`CRUOR_TRACE_PHASES=1` desglosa ahora la cascada en índice de candidatos, matching,
 sharing, cómputo y pseudos. En IANA (27.976 elementos, 502.064 candidatos,
 91.982 reglas casadas): índice 105 ms, **matching 388 ms**, sharing 158 ms,
 pseudos 105 ms, compute 12 ms.
@@ -397,7 +397,7 @@ Cambios:
 - **Proyección del contexto**: en vez de hashear todos los atributos de los
   ancestros, solo se incluyen los que algún selector puede leer:
   clases/ids referenciados, nombres de atributos de selectores y los que leen
-  pseudos (`lang`, `href`/`xlink:href`, estados de formulario, `data-megi-*`).
+  pseudos (`lang`, `href`/`xlink:href`, estados de formulario, `data-cruor-*`).
   El valor solo entra si el selector compara el valor (`[attr=...]`, `:lang`),
   no para `[attr]`, `:link` o `:visited`. Así los `href` únicos dejan de
   bloquear el sharing: **41.498 → 0** evaluaciones con contexto distinto.
@@ -615,7 +615,7 @@ guard.
 ### Ronda 22: layout de tabla O(filas × celdas) → O(celdas)
 
 El layout avanzado de la tabla de IANA (1.604 filas, 11.228 celdas) se desglosó
-con `MEGI_TRACE_PHASES`: columnas 14 ms, bordes 13 ms, **medición de celdas
+con `CRUOR_TRACE_PHASES`: columnas 14 ms, bordes 13 ms, **medición de celdas
 420 ms**, alturas 63 ms, posicionamiento 93 ms.
 
 Las fases de alturas y posicionamiento recorrían **todas las celdas para cada
@@ -640,7 +640,7 @@ compartidas con solo 2 vCPU, así que se revirtió.
 ### Ronda 23: medición de texto — caché de glifos y reutilización de la cadena
 
 El layout de la tabla de IANA ejecuta 11.068 contextos inline (11.244 líneas).
-Con `MEGI_TRACE_PHASES` se aisló la medición de texto: 5.111 fallos de la caché
+Con `CRUOR_TRACE_PHASES` se aisló la medición de texto: 5.111 fallos de la caché
 de avances (41 KB de texto) costaban **168 ms**, porque cada palabra única
 reparseaba el TTF dos veces (`ttf_parser::Face::parse`) para resolver glifo y
 avance. Además, cada medición rehacía la consulta de la fuente primaria antes
@@ -708,7 +708,7 @@ IANA, A/B intercalado bajo carga alta (4 ejecuciones por binario):
 | PNG md5 | `455245…` | `455245a1c68a183787fe5f8040a0a4e7` |
 
 Tokio conserva `ab8c68e22a29a615ceeaaff299433e0f` (su HTML es pequeño: el
-cambio es neutro). `cargo test -p megi-html`, `-p megi-css` y las suites de
+cambio es neutro). `cargo test -p cruor-html`, `-p cruor-css` y las suites de
 render pasan completas.
 
 ### Ronda 25: reutilizar la cascada pre-script tras reemplazar un SVG inline
@@ -884,7 +884,7 @@ validación.
 Decisión del usuario: se permite cambiar el flujo de bytes del PNG si los
 píxeles decodificados son idénticos. No se añadió ninguna dependencia externa
 (`AGENTS.md` §7 y la decisión D3 del encoder sin dependencias): se implementó
-en `megi-raster` un codificador propio `zlib_compress_runs` de una pasada que
+en `cruor-raster` un codificador propio `zlib_compress_runs` de una pasada que
 solo emite literales y coincidencias de distancia 1.
 
 Las filas filtradas del PNG están dominadas por rachas de bytes iguales, así que
@@ -926,8 +926,8 @@ que el binario nuevo produce píxeles idénticos antes de sobrescribirlo:
 El coste aceptado es PNG más grandes (mediana ×1,345 en el corpus), a cambio de
 eliminar el trabajo superlineal de hash-chains en escaneos ya filtrados.
 
-Tests: `megi-raster` (58/58, con round-trip del nuevo codificador por el inflater
-propio), suite de goldens de `megi-render` tras la regeneración y `check_arch`
+Tests: `cruor-raster` (58/58, con round-trip del nuevo codificador por el inflater
+propio), suite de goldens de `cruor-render` tras la regeneración y `check_arch`
 tras dividir los ficheros de `fonts` que superaban 500 líneas en `bundled.rs`,
 `last_chain.rs` y `shape_metrics.rs`.
 
@@ -1046,11 +1046,11 @@ duplex; RFC 1951 §3.2.6, códigos fijos):
 El escritor vigente (`write_bits` inline con flush de 32 bits, ronda 31)
 sigue siendo la mejor formulación medida. Lección de método: una
 micro-ganancia de una carga no sobrevive al layout del binario real;
-verificar siempre en `megi-bench` antes de quedarse un cambio.
+verificar siempre en `cruor-bench` antes de quedarse un cambio.
 
 ### Ronda 35: medición de texto por defecto y línea simple pre-dimensionada
 
-Tres micro-rutas byte-idénticas en `megi-layout`, atacando el coste por
+Tres micro-rutas byte-idénticas en `cruor-layout`, atacando el coste por
 palabra del IFC (muestreo de pilas sobre la fila `layout/realistic-1mb`:
 IFC/tokenize y `measure_text` del measurer por defecto entre los marcos
 calientes; fases medidas antes: árbol ~130 ms, bloque ~160 ms):
@@ -1072,8 +1072,8 @@ calientes; fases medidas antes: árbol ~130 ms, bloque ~160 ms):
 | `layout/realistic-1mb` | 307,2 ms | **291,6 ms** | **1,05×** |
 | `layout/sticky-text-1mb` | 240,5 ms | **225,7 ms** | **1,07×** |
 
-Fidelidad: `cargo test -p megi-layout` completo en verde y goldens de
-`megi-render` (canvas, wiki_tabs, dsd_slot) byte-idénticos.
+Fidelidad: `cargo test -p cruor-layout` completo en verde y goldens de
+`cruor-render` (canvas, wiki_tabs, dsd_slot) byte-idénticos.
 
 ### Ronda 36: fast-paths sin asignación en los fixups del árbol de cajas
 
@@ -1098,8 +1098,8 @@ hijo cambiaría (misma secuencia de cajas; CSS 2.2 §9.2.1.1/§17):
 | `layout/realistic-1mb` | 291,5 ms | **269,1 ms** | **1,08×** |
 | `layout/sticky-text-1mb` | 226,3 ms | **207,5 ms** | **1,09×** |
 
-Fidelidad: `cargo test -p megi-layout` completo en verde y goldens de
-`megi-render` (canvas, wiki_tabs, dsd_slot) byte-idénticos.
+Fidelidad: `cargo test -p cruor-layout` completo en verde y goldens de
+`cruor-render` (canvas, wiki_tabs, dsd_slot) byte-idénticos.
 
 ### Ronda 37: un solo lookup de estilo por hijo de elemento en el tree builder
 
@@ -1119,8 +1119,8 @@ cajas resultante (CSS Display 3 §2.5 intacto).
 | `layout/realistic-1mb` | 270,0 ms | **261,8 ms** | **1,03×** |
 | `layout/sticky-text-1mb` | 207,3 ms | **203,2 ms** | **1,02×** |
 
-Fidelidad: `cargo test -p megi-layout` completo en verde y goldens de
-`megi-render` (canvas, wiki_tabs, dsd_slot) byte-idénticos.
+Fidelidad: `cargo test -p cruor-layout` completo en verde y goldens de
+`cruor-render` (canvas, wiki_tabs, dsd_slot) byte-idénticos.
 
 ### Ronda 38: coste de la igualdad en el interning de estilos, medido y descartado (sin cambio de código)
 
@@ -1166,8 +1166,8 @@ completo para el testigo, sin el coste del SipHash por probe.
 
 Ganancia pequeña (el diagnóstico sin hash ya marcaba la cota en
 ~1,2–1,8 %): se conserva por consistente en la fila realista (3/3
-rondas) y sin cambio semántico. Fidelidad: `cargo test -p megi-layout`
-completo en verde y goldens de `megi-render` byte-idénticos.
+rondas) y sin cambio semántico. Fidelidad: `cargo test -p cruor-layout`
+completo en verde y goldens de `cruor-render` byte-idénticos.
 
 ### Ronda 40: FxHash en las cachés del `FontTextMeasurer` (ruta caliente)
 
@@ -1195,7 +1195,7 @@ conserva por consistente en la ruta de hits repetidos (forced layouts
 de scripts sobre la misma página reutilizan el measurer).
 
 Fidelidad: pin geométrico idéntico (105.573 cajas, misma suma), `cargo
-test -p megi-layout` completo en verde, goldens de `megi-render`
+test -p cruor-layout` completo en verde, goldens de `cruor-render`
 byte-idénticos.
 
 ### Ronda 41: recorrido de descendientes con bitset y pila directa
@@ -1232,8 +1232,8 @@ hermanos y hijo apuntando al padre.
 | tokio snapshot | idénticos | 91,1 → **87,2 ms** | **−4,9 ms** (medio −10,7) |
 
 En IANA el parche reduce sobre todo `styles` (332,2 → 301,3 ms; delta pareado
-−35,5 ms) y `paint` (124,5 → 115,6 ms; −9,0 ms). `megi-core` 95/95,
-`clippy -p megi-core -D warnings`, golden de canvas y `fmt` en verde.
+−35,5 ms) y `paint` (124,5 → 115,6 ms; −9,0 ms). `cruor-core` 95/95,
+`clippy -p cruor-core -D warnings`, golden de canvas y `fmt` en verde.
 `check_arch` sigue reportando 7 violaciones preexistentes de `origin/main`
 (`selector/chunk3.rs`, `fonts/db.rs`, `fonts/db/shape.rs`, `render/main.rs`,
 `render/pipeline/resources.rs`, `js/vm/dom_interfaces.rs`, `js/vm/heap.rs`);
@@ -1273,13 +1273,13 @@ Dos causas byte-idénticas en la ruta caliente:
 | IANA local | idénticos | **−45,9 / −18,2 ms** | **−30,2 / −6,4 ms** |
 | tokio snapshot | idénticos | +0,4 / −1,6 ms (ruido) | −0,1 / +0,2 ms |
 
-Validación: `megi-layout --lib` 26/26, `fmt` y `diff --check` limpios. El
+Validación: `cruor-layout --lib` 26/26, `fmt` y `diff --check` limpios. El
 objetivo 100× sigue lejos; esta ronda reduce el coste por token de la
 formación de líneas y el layout de IANA.
 
 ### Ronda 43: evitar DFS paralelos inútiles, fast path de una línea y `Cow` en intrínsecos
 
-Tres mejoras byte-idénticas en `megi-layout`:
+Tres mejoras byte-idénticas en `cruor-layout`:
 
 1. **Guard paralelo**: `layout_block_children` llamaba a
    `is_parallel_safe_subtree` (DFS completo, con `Vec` nuevo) para cada hijo
@@ -1310,7 +1310,7 @@ Tres mejoras byte-idénticas en `megi-layout`:
 
 En IANA `layout` baja de 540,8 a **417,3 ms** (delta pareado −123,4 ms); el
 resto es el guard paralelo más los fast paths de línea/intrínsecos.
-Validación: `megi-layout --lib` 26/26, `fmt` y `diff --check` limpios.
+Validación: `cruor-layout --lib` 26/26, `fmt` y `diff --check` limpios.
 
 ### Ronda 44: sharing sin revalidación inútil, índice de tags sin minúsculas y firma DOM opcional
 
@@ -1343,7 +1343,7 @@ Tres mejoras byte-idénticas en la cascada y el pipeline de estilos:
 | IANA local | idénticos | **−26,3 / −68,5 ms** | **−20,0 / −40,1 ms** |
 | tokio snapshot | idénticos | +1,0 / −1,0 ms (ruido) | +0,5 / −0,8 ms |
 
-Validación: `megi-css --lib` **258/258**, `fmt` y `diff --check` limpios.
+Validación: `cruor-css --lib` **258/258**, `fmt` y `diff --check` limpios.
 
 ### Ronda 45: paint sin recorridos vacíos, índice inline en una pasada y parse sin copias de 1 MB
 
@@ -1379,14 +1379,14 @@ Lote byte-idéntico en `paint`, `net` y `render`:
 | IANA local | idénticos | **−17,7 / −35,7 ms** | **−16,8 / −20,0 ms** | **−9,4 / −13,0 ms** |
 | tokio snapshot | idénticos | −3,8 / −1,5 ms | −0,04 ms | −0,9 / −0,3 ms |
 
-Validación: `megi-paint --lib` **23/23**, `fmt` y `diff --check` limpios.
-La suite de `megi-net` no se ejecutó completa para no lanzar una compilación
+Validación: `cruor-paint --lib` **23/23**, `fmt` y `diff --check` limpios.
+La suite de `cruor-net` no se ejecutó completa para no lanzar una compilación
 larga de dev-dependencies; la ruta `from_meta_html` queda cubierta por los 100
 snapshots y por IANA/tokio con md5/píxeles idénticos.
 
 ### Ronda 46: layout legacy sin memo en celdas inline y sin allocations por celda
 
-Lote byte-idéntico en `megi-layout`:
+Lote byte-idéntico en `cruor-layout`:
 
 - `intrinsic_content_widths_uncached` omite el `IntrinsicMemo` (locks,
   `Witness`, hashes y dos `HashMap`) para celdas legacy cuyos hijos son todos
@@ -1418,7 +1418,7 @@ Lote byte-idéntico en `megi-layout`:
 En IANA el total baja −38,3 / −34,9 ms de mediana pareada. El corpus no muestra
 una señal distinguible del ruido de la máquina en esta ronda (el ahorro se
 concentra en tablas con muchas celdas inline como IANA). Validación:
-`megi-layout --lib` **27/27**, `fmt` y `diff --check` limpios.
+`cruor-layout --lib` **27/27**, `fmt` y `diff --check` limpios.
 
 ### Ronda 47: índice CSS y sharing con claves UTF-16 prestadas
 
@@ -1439,7 +1439,7 @@ Lote byte-idéntico en `crates/css`:
   `value_str()`; `ancestor_key` añade guardas por máscara (`classes/ids/
   attributes != 0`).
 - `state_mask` lee una sola vez `StateContext` y usa `get_attribute_units`
-  para `data-megi-*`.
+  para `data-cruor-*`.
 
 | Corpus 100 snapshots (A/B pareado) | Antes | Ahora |
 |---|---:|---:|
@@ -1452,11 +1452,11 @@ Lote byte-idéntico en `crates/css`:
 | IANA local | idénticos | 287,4 → **260,0 ms** | Total **−42,3 ms**; styles **−26,5 ms** |
 | tokio snapshot | idénticos | 12,8 → **12,5 ms** | Total −2,8 ms |
 
-Validación: `megi-css --lib` **258/258**, `fmt` y `diff --check` limpios.
+Validación: `cruor-css --lib` **258/258**, `fmt` y `diff --check` limpios.
 
 ### Ronda 48: parser HTML sin clones/copias por nodo y texto de tabla agrupado
 
-Lote byte-idéntico en `megi-core` y `megi-html`:
+Lote byte-idéntico en `cruor-core` y `cruor-html`:
 
 - `Document::create_element` aplica `make_ascii_lowercase()` en sitio para
   elementos HTML, en vez de asignar una `String` nueva por elemento.
@@ -1486,7 +1486,7 @@ Lote byte-idéntico en `megi-core` y `megi-html`:
 | tokio snapshot | idénticos | 6,0 → 4,1 ms / 4,6 → 4,0 ms | −1,9 / −0,1 ms |
 
 En IANA el total baja −17,2 / −11,4 ms de mediana pareada. Validación:
-`megi-core --lib` **95/95**, `megi-html --lib` **65/65**, `fmt` y
+`cruor-core --lib` **95/95**, `cruor-html --lib` **65/65**, `fmt` y
 `diff --check` limpios.
 
 ### Ronda 49: sharing sin candidatos innecesarios, buckets podados y FastHash en CSS
@@ -1519,7 +1519,7 @@ Lote byte-idéntico en `crates/css`:
 | tokio snapshot | idénticos | 11,9 → 12,1 ms / 12,5 → 12,0 ms | −0,4 / −0,2 ms |
 
 En IANA el total baja −38,8 / −9,3 ms de mediana pareada. Validación:
-`megi-css --lib` **258/258**, `fmt` y `diff --check` limpios.
+`cruor-css --lib` **258/258**, `fmt` y `diff --check` limpios.
 
 ### Ronda 50: merge de DisplayList en bloque y texto sin `chars().collect()`
 
@@ -1548,7 +1548,7 @@ Dos micro-optimizaciones byte-idénticas en `display` y `paint`:
 La señal de `paint` es pequeña y el total de IANA queda dentro del ruido de la
 máquina (±13 ms); se conserva por reducir trabajo real en el merge paralelo y
 en la construcción de items de texto, con 0/100 md5 y píxeles idénticos.
-Validación: `megi-display --lib` **11/11**, `megi-paint --lib` **23/23**,
+Validación: `cruor-display --lib` **11/11**, `cruor-paint --lib` **23/23**,
 `fmt` y `diff --check` limpios.
 
 ### Ronda 51: perfil determinista por defecto (el paralelo era más lento en 2 vCPU)
@@ -1631,7 +1631,7 @@ La instrumentación temporal de IANA desglosó el layout final (374 ms):
 
 El total de IANA en la máquina compartida tuvo ruido (±100 ms en esa ventana),
 pero el layout mejoró de forma consistente en todos los pares. tokio mantiene
-md5 y píxeles idénticos. `megi-layout --lib`: **27/27**. La ronda CSSOPT4
+md5 y píxeles idénticos. `cruor-layout --lib`: **27/27**. La ronda CSSOPT4
 (recorrido único de atributos en índice/ancestros/state_mask) se midió y se
 descartó: corpus +0,55 ms y `styles` de IANA +2,2 ms, revertida.
 
@@ -1643,12 +1643,12 @@ bucle de tokens ~264 ms con instrumentación (tok ~67 ms, árbol ~130 ms,
 +fusión de caracteres/texto). Un benchmark aislado (`parse_bench` temporal,
 mediana de 21 ejecuciones sobre IANA en release) sirvió para medir cada lote.
 
-- `megi-core`: `Document::append_text` / `insert_text_before` codifican UTF-16
+- `cruor-core`: `Document::append_text` / `insert_text_before` codifican UTF-16
   con capacidad reservada (`text.len()`) y extienden el nodo de texto existente
   sin construir un `Vec<u16>` temporal; `Attribute::new`/`new_utf8`/
   `with_namespace` reservan igual. Se eliminan los helpers `append_text_owned`
   / `insert_text_owned_before` que quedaron sin uso.
-- `megi-html`: `open_html_counts` conserva las entradas con contador cero como
+- `cruor-html`: `open_html_counts` conserva las entradas con contador cero como
   caché de nombres de etiqueta (se limpian cuando la pila queda vacía), de modo
   que abrir/cerrar `td`, `span`, `img`… deja de clonar/liberar su `String` en
   cada elemento; las consultas observables siguen mirando solo contadores > 0 y
@@ -1674,19 +1674,19 @@ mediana de 21 ejecuciones sobre IANA en release) sirvió para medir cada lote.
 | Corpus decode_parse: delta mediano | — | **−1,00 ms** | — |
 | tokio snapshot: md5 / píxeles | — | **idénticos** | decode_parse −0,51 ms |
 
-Validación: `megi-core --lib` **95/95**, `megi-html --lib` **65/65**; fmt y
+Validación: `cruor-core --lib` **95/95**, `cruor-html --lib` **65/65**; fmt y
 diff-check limpios.
 
 ### Validación de fidelidad Chrome/Firefox (2026-12-14)
 
 Referencias reales capturadas en local (ver `docs/VISUAL-PARITY.md`): en HN
-1000×700 Megi queda en MAE **10,683** contra el golden Chromium (límite 18,0),
+1000×700 Cruor queda en MAE **10,683** contra el golden Chromium (límite 18,0),
 **10,317** contra Chromium fresco y **19,671** contra Firefox real; Chromium
 fresco contra Firefox difiere **20,310** en la misma página. Se versiona
 `hn_firefox_reference.png` y se añade
 `hn_snapshot_firefox_visual_parity_is_within_the_cross_browser_gate`
 (MAE ≤ 22,0), además del gate Chromium existente. En `example.com` 1024×768:
-Megi vs Chrome 1,401, Megi vs Firefox 1,476, Chrome vs Firefox 0,856. Los dos
+Cruor vs Chrome 1,401, Cruor vs Firefox 1,476, Chrome vs Firefox 0,856. Los dos
 tests `hn_visual_parity_tests` pasan (2/2). La cobertura sigue limitada a
 páginas autocontenidas, no a los 100 sitios live.
 
@@ -1715,7 +1715,7 @@ dos recorridos iterativos visitaban hojas que nunca pintan:
 | IANA total mediano | 927,6 ms | **911,3 ms** | **−16,00 ms** |
 | tokio total mediano | 74,8 ms | 74,6 ms | −0,86 ms |
 
-IANA y tokio mantienen md5 y píxeles idénticos; `megi-paint --lib`: **23/23**.
+IANA y tokio mantienen md5 y píxeles idénticos; `cruor-paint --lib`: **23/23**.
 
 ### Ronda 55: caché de sharing CSS con slots reutilizables
 
@@ -1736,17 +1736,17 @@ fríos se reciclan desde una lista libre y la evicción limpia el bucket.
 | IANA total mediano / medio | 908,7 ms | **892,7 ms** | **−10,43 / −14,70 ms** |
 | tokio snapshot | idénticos md5/píxeles | — | total −1,51 ms mediano |
 
-`megi-css --lib`: **258/258**. Los tests de bookkeeping de la caché comprueban
+`cruor-css --lib`: **258/258**. Los tests de bookkeeping de la caché comprueban
 ahora el orden/evicción sobre los slots.
 
 ### Paridad visual ampliada (5 snapshots más, Chrome + Firefox)
 
 Además de HN y example.com, se midieron cinco instantáneas versionadas a
 1024×768 contra Chrome y Firefox reales (tabla completa en
-`docs/VISUAL-PARITY.md`): `arch_wiki` (Megi-Chrome 4,134 / Megi-Firefox
+`docs/VISUAL-PARITY.md`): `arch_wiki` (Cruor-Chrome 4,134 / Cruor-Firefox
 4,275; Chrome-Firefox 4,525), `frogfind` (2,938 / 3,497; 3,681), `semver_org`
 (4,846 / 5,196; 5,211), `zig_learn` (7,995 / 7,955; 4,272) y `wiki_css`
-(5,335 / 5,643; 5,823). En 4/5 Megi queda dentro de la dispersión entre
+(5,335 / 5,643; 5,823). En 4/5 Cruor queda dentro de la dispersión entre
 navegadores; `zig_learn` marca una brecha pendiente. Siguen siendo snapshots
 bajo `file://` sin CSS externo, no la paridad live de 100 sitios.
 
@@ -1776,14 +1776,14 @@ bajo `file://` sin CSS externo, no la paridad live de 100 sitios.
 
 IANA y tokio mantienen md5 y píxeles idénticos. El total de IANA en esa ronda
 tuvo ruido en `decode_parse` (+13,5 ms, fase no tocada); `styles` mejoró de
-forma consistente. `megi-css --lib`: **258/258**.
+forma consistente. `cruor-css --lib`: **258/258**.
 
 ### Paridad con CSS externo real (IANA servida por HTTP local)
 
 Se sirvió `iana.html` + `iana.css` reales mediante un servidor HTTP local
-mapeando `/static/css/iana_website…css` y se capturaron Chrome, Firefox y Megi
-a 1024×768 (3 s virtual time; Megi release `--no-scripting`). Resultados:
-Megi-Chrome **MAE 6,160** (11,98 % píxeles cambiados), Megi-Firefox
+mapeando `/static/css/iana_website…css` y se capturaron Chrome, Firefox y Cruor
+a 1024×768 (3 s virtual time; Cruor release `--no-scripting`). Resultados:
+Cruor-Chrome **MAE 6,160** (11,98 % píxeles cambiados), Cruor-Firefox
 **7,070** (13,27 %), Chrome-Firefox **4,210** (4,11 %). Es la primera medición
 con la hoja de estilos externa aplicada en ambos motores; los iconos/fuentes
 del snapshot no están disponibles en local y siguen explicando parte de la
@@ -1808,7 +1808,7 @@ diferencia. Documentado en `docs/VISUAL-PARITY.md`.
 | IANA `paint` (10 pares alternos) | 86,9 ms | **86,0 ms** | **−0,75 ms** (medio −0,49) |
 | IANA total (10 pares alternos) | 904,5 ms | **901,6 ms** | **−1,63 / −4,96 ms** |
 
-IANA y tokio mantienen md5 y píxeles idénticos; `megi-paint --lib`: **23/23**.
+IANA y tokio mantienen md5 y píxeles idénticos; `cruor-paint --lib`: **23/23**.
 
 ### Ronda 58: carga de imágenes — recorridos sin Vec por nodo, `<img src>` directo y deduplicación file:
 
@@ -1836,7 +1836,7 @@ IANA y tokio mantienen md5 y píxeles idénticos; `megi-paint --lib`: **23/23**.
 | IANA total (6 pares) | 901,7 ms | **875,4 ms** | **−32,30 / −29,19 ms** |
 | IANA fase imágenes (traza) | 47,9 ms | **25,5 ms** | **−22,4 ms** |
 
-IANA y tokio mantienen md5 y píxeles idénticos; `megi-net --lib`: **233/233**.
+IANA y tokio mantienen md5 y píxeles idénticos; `cruor-net --lib`: **233/233**.
 
 ### Ronda 59: parser HTML — fusionar estados, contadores O(1) y atributos propios
 
@@ -1854,9 +1854,9 @@ IANA y tokio mantienen md5 y píxeles idénticos; `megi-net --lib`: **233/233**.
   compilan a `match`.
 - Las rutas calientes `span`, `img`, `td`/`th` y `tr` consumen el token por
   valor y mueven `name` y los atributos al DOM sin clonar sus `String`.
-- `megi-core`: codificación ASCII directa a UTF-16 en `Attribute::new_utf8` y
-  `append_text`/`insert_text_before`; `megi-fonts`: `GlyphMetricCache` con
-  hasher Fx y lectura perezosa de `.notdef`; `megi-net`: búsqueda de `<meta`
+- `cruor-core`: codificación ASCII directa a UTF-16 en `Attribute::new_utf8` y
+  `append_text`/`insert_text_before`; `cruor-fonts`: `GlyphMetricCache` con
+  hasher Fx y lectura perezosa de `.notdef`; `cruor-net`: búsqueda de `<meta`
   filtrando por `<`.
 
 | Medición (A/B pareado) | Antes | Ahora | Delta pareado |
@@ -1870,8 +1870,8 @@ IANA y tokio mantienen md5 y píxeles idénticos; `megi-net --lib`: **233/233**.
 | IANA total | 879,6 ms | **847,3 ms** | **−35,94 / −36,68 ms** |
 | tokio `decode_parse` / total | 4,8 / 76,7 ms | **4,3 / 76,8 ms** | **−0,45 / −1,14 ms** (mediana pareada) |
 
-IANA y tokio mantienen md5 y píxeles idénticos. Tests: `megi-core` **95/95**,
-`megi-html` **65/65**, `megi-fonts` **33/33**, y el gate de conformance
+IANA y tokio mantienen md5 y píxeles idénticos. Tests: `cruor-core` **95/95**,
+`cruor-html` **65/65**, `cruor-fonts` **33/33**, y el gate de conformance
 `closed_loop` **8/8** (7.050/7.050 tokenizer, 3.904/3.904 árbol, 2.779
 anotaciones de error, serializador y WPT CSS).
 
@@ -1906,8 +1906,8 @@ Dos pasadas A/B pareadas intercaladas contra `render-parsefast2`:
 
 La primera pasada de IANA tuvo ruido externo en fases no tocadas (`total`
 +4,17 ms con medio +53,6 ms), pero `styles` mejoró −4,87 ms y `layout` −0,59 ms
-en ambas. IANA y tokio mantienen md5 y píxeles idénticos; `megi-css --lib`:
-**258/258**, `megi-layout --lib`: **27/27**.
+en ambas. IANA y tokio mantienen md5 y píxeles idénticos; `cruor-css --lib`:
+**258/258**, `cruor-layout --lib`: **27/27**.
 
 ### Ronda 61: render — recorridos DOM sin snapshots y hojas de estilo sin allocar nombres
 
@@ -1936,7 +1936,7 @@ Dos pasadas A/B pareadas intercaladas contra `render-cssfast2`:
 
 La pasada 2 de IANA tuvo ruido en `decode_parse`/`layout`/`paint` (+2,4/+4,5/+3,9 ms
 mediana) ajenos a la ronda; `styles` bajó −6,7 ms en ambas. IANA y tokio mantienen
-md5 y píxeles idénticos. `megi-render --lib`: **196/196**.
+md5 y píxeles idénticos. `cruor-render --lib`: **196/196**.
 
 ### Paridad live adicional (2026-12-15)
 
@@ -1973,7 +1973,7 @@ Dos pasadas A/B pareadas intercaladas contra `render-base3`:
 | IANA total | 823,8 / 829,6 ms | **796,9 / 801,0 ms** | **−32,22 / −30,71 ms** (medio −31,78 / −26,68) |
 | tokio `layout` | 3,2 ms | 3,2 ms | −0,04 / +0,01 ms |
 
-IANA y tokio mantienen md5 y píxeles idénticos en ambas pasadas. `megi-layout --lib`:
+IANA y tokio mantienen md5 y píxeles idénticos en ambas pasadas. `cruor-layout --lib`:
 **27/27**.
 
 ### Ronda 63: caché de métricas de fallback por cadena + carácter
@@ -1993,9 +1993,9 @@ IANA y tokio mantienen md5 y píxeles idénticos en ambas pasadas. `megi-layout 
     (−37,42 mediana) y 298,6 → **264,9 ms** (−35,05 mediana);
     total 795,2 → **765,9 ms** (−26,46) y 818,8 → **781,7 ms** (−42,93).
   - tokio: **md5 y píxeles idénticos**; `layout` 3,2 → 3,2 ms (sin cambio).
-- Tests: `megi-fonts` lib **33/33** + integración `font_engine` **34/34**
+- Tests: `cruor-fonts` lib **33/33** + integración `font_engine` **34/34**
   (incluye test nuevo de consistencia e invalidación al cargar fuentes),
-  `megi-layout --lib` **27/27**, `megi-render --lib` OK.
+  `cruor-layout --lib` **27/27**, `cruor-render --lib` OK.
 
 ### Ronda 64: IFC — camino rápido de texto ASCII con salto de línea y menos reservas
 
@@ -2020,8 +2020,8 @@ IANA y tokio mantienen md5 y píxeles idénticos en ambas pasadas. `megi-layout 
     258,6 → **240,1 ms** (−18,52); total 795,6 → **760,4 ms** (−31,13) y
     774,4 → **755,0 ms** (−18,82 mediana / −17,80 medio).
   - tokio: **md5 y píxeles idénticos**; `layout` 3,3 → 3,1 / 3,2 ms.
-- Tests: `megi-layout --lib` **28/28** (nuevo test fast vs general),
-  `megi-render --lib` **196/196**.
+- Tests: `cruor-layout --lib` **28/28** (nuevo test fast vs general),
+  `cruor-render --lib` **196/196**.
 
 ### Ronda 65: construcción del árbol de cajas — identidad exacta de estilos, texto ASCII y controles
 
@@ -2046,8 +2046,8 @@ IANA y tokio mantienen md5 y píxeles idénticos en ambas pasadas. `megi-layout 
   - Pasada 2 (máquina con carga concurrente, absolutos inflados): pareado
     `layout` IANA **−28,11 ms**, corpus −0,16 ms, total corpus −0,50 ms;
     IANA/tokio md5 y píxeles idénticos.
-- Tests: `megi-css --lib` **258/258**, `megi-layout --lib` **28/28**,
-  `megi-render --lib` **196/196**.
+- Tests: `cruor-css --lib` **258/258**, `cruor-layout --lib` **28/28**,
+  `cruor-render --lib` **196/196**.
 
 ### Ronda 66: caché de celdas sin reallocaciones, `translate_box` sin heap y `cmap` crudo de fuentes
 
@@ -2072,8 +2072,8 @@ IANA y tokio mantienen md5 y píxeles idénticos en ambas pasadas. `megi-layout 
   - Pasada 2 (carga concurrente alta, absolutos inflados): corpus 0/100 md5;
     pareado `layout` IANA **−25,51 ms**, corpus −0,02 mediana; total corpus
     −0,23; IANA/tokio md5 y píxeles idénticos.
-- Tests: `megi-fonts --lib` **33/33**, `font_engine` **34/34**,
-  `megi-layout --lib` **28/28**, `megi-render --lib` **196/196**.
+- Tests: `cruor-fonts --lib` **33/33**, `font_engine` **34/34**,
+  `cruor-layout --lib` **28/28**, `cruor-render --lib` **196/196**.
 
 ### Ronda 67: parser HTML — fusión de atributos, mutaciones directas y caminos de tabla
 
@@ -2083,10 +2083,10 @@ IANA y tokio mantienen md5 y píxeles idénticos en ambas pasadas. `megi-layout 
   `>`, `/` o `=` sin pasar por `AfterAttributeName`; `BeforeAttributeName`
   fusiona `>`/`/`. Se conservan posiciones de error y transiciones (gate
   html5lib exacto).
-- `megi-core`: `append_child`/`append_text` validan y enlazan usando slots
+- `cruor-core`: `append_child`/`append_text` validan y enlazan usando slots
   resueltos una vez (en lugar de repetidos `try_node`/`node_mut`), manteniendo
   las mismas comprobaciones de ciclos, plantillas, doctype y root.
-- `megi-html` tree builder: `push_active_formatting_owned` evita clonar de
+- `cruor-html` tree builder: `push_active_formatting_owned` evita clonar de
   nuevo nombre/atributos de `<a>`; `push_open_html_element`/índice caliente
   actualizan contadores sin releer el nodo; la redirección de `<template>` se
   omite si no hay plantilla abierta; caminos rápidos por nodo actual para
@@ -2101,8 +2101,8 @@ IANA y tokio mantienen md5 y píxeles idénticos en ambas pasadas. `megi-layout 
   - Pasada 2 (carga concurrente alta, absolutos distorsionados): corpus
     0/100 md5; `decode_parse` pareado −0,20 mediana / −2,45 medio; IANA
     `decode_parse` pareado −6,25 ms; IANA/tokio md5 y píxeles idénticos.
-- Tests: `megi-core --lib` **95/95**, `megi-html --lib` **65/65**,
-  `megi-render --lib` **196/196**; conformance `closed_loop` tokenizer
+- Tests: `cruor-core --lib` **95/95**, `cruor-html --lib` **65/65**,
+  `cruor-render --lib` **196/196**; conformance `closed_loop` tokenizer
   **2/2** (14 ficheros exactos + errores) y tree-construction **62 suites**
   exactas.
 
@@ -2117,7 +2117,7 @@ IANA y tokio mantienen md5 y píxeles idénticos en ambas pasadas. `megi-layout 
   asignación `visit_nodes_in_document_order` en vez de materializar `Vec<NodeId>`
   con `Document::descendants(root)` (este último también reservaba un bitset de
   visitados por recorrido).
-- CSS sharing: `state_mask` lee los cuatro atributos `data-megi-*` en un único
+- CSS sharing: `state_mask` lee los cuatro atributos `data-cruor-*` en un único
   recorrido de atributos con rechazo rápido por primera letra; `Candidate` lleva
   el flag `shadowed` precomputado al indexar la regla, evitando releer
   `collection.rules[rule].shadow` en cada hit/registro/búsqueda cross-parent.
@@ -2139,7 +2139,7 @@ Dos pasadas A/B pareadas intercaladas contra `render-base68`:
 | tokio total | 75,3 / 74,7 ms | 74,7 / 73,5 ms | −1,37 / −1,13 ms |
 
 IANA y tokio mantienen md5 y píxeles idénticos en ambas pasadas. Tests:
-`megi-css --lib` **258/258**, `megi-render --lib` **196/196**; `check_arch.py`
+`cruor-css --lib` **258/258**, `cruor-render --lib` **196/196**; `check_arch.py`
 OK y `check_parity_docs.py` OK.
 
 ### Ronda 69: PNG — filtro `Sub` determinista sin scoring adaptativo
@@ -2167,8 +2167,8 @@ píxeles decodificados en vez de md5 del PNG:
 | tokio total | 80,2 / 74,4 ms | **63,3 / 64,1 ms** | **−16,40 / −11,21 ms** (medio −21,84 / −12,20) |
 
 IANA y tokio mantienen píxeles idénticos en ambas pasadas. Tests:
-`megi-raster --lib` **61/61**, `megi-paint` `png_format` **12/12** y
-`png_regions` **9/9**, `megi-render --lib` **196/196**, `forms` **28/28**,
+`cruor-raster --lib` **61/61**, `cruor-paint` `png_format` **12/12** y
+`png_regions` **9/9**, `cruor-render --lib` **196/196**, `forms` **28/28**,
 `import_media_tests` **13/13**, goldens de render (wiki/hn/dsd/rust/canvas/
 webgl) y `shell_tests content` **8/8**; `check_arch.py` OK.
 
@@ -2198,7 +2198,7 @@ decodificados (más una pasada dedicada de 20 pares en tokio y 10 en IANA):
 | IANA total | 650,4 / 649,4 ms | **611,8 / 619,5 ms** | **−31,37 / −33,47 ms** (medio −38,33 / −32,47) |
 | tokio total (pasada dedicada 20 pares) | 59,7 ms | 59,7 ms | **+0,04 ms** mediana / **−0,30 ms** medio |
 
-IANA y tokio mantienen píxeles idénticos. Tests: `megi-render --lib`
+IANA y tokio mantienen píxeles idénticos. Tests: `cruor-render --lib`
 **196/196**, `csp_tests` **7/7**, `media_render_tests` **2/2**,
 `media_preload_tests` **1/1**; `check_arch.py` OK.
 
@@ -2226,7 +2226,7 @@ Dos pasadas A/B pareadas intercaladas contra `render-r70`:
 | tokio total | 63,5 / 62,7 ms | 63,6 / 61,6 ms | +1,69 (ruido) / −1,68 ms |
 
 IANA y tokio mantienen píxeles idénticos. Tests: nuevo test unitario del
-visitante frente a `Document::descendants`, `megi-render --lib` (incluye el test
+visitante frente a `Document::descendants`, `cruor-render --lib` (incluye el test
 nuevo) y `backgrounds_tests`; `check_arch.py` OK.
 
 ### Ronda 72: paint — reservar display list y regiones según el árbol
@@ -2249,8 +2249,8 @@ Pasada A/B dedicada intercalada de 12 pares en IANA contra `render-r71`:
 Dos pasadas completas intercaladas contra `render-r71`: corpus 100 **0/100**
 píxeles distintos, `paint` pareado −0,03 / −0,06 ms y total −0,41 ms en la
 pasada 2 (+0,36 mediana en la pasada 1 con ruido de carga); IANA y tokio
-mantienen píxeles idénticos. Tests: `megi-display --lib`, `megi-paint --lib` y
-`megi-render --lib` **197/197**; `check_arch.py` OK.
+mantienen píxeles idénticos. Tests: `cruor-display --lib`, `cruor-paint --lib` y
+`cruor-render --lib` **197/197**; `check_arch.py` OK.
 
 ### Ronda 73: CSS — revalidación de sharing sin trabajo redundante
 
@@ -2283,7 +2283,7 @@ píxeles decodificados:
 | tokio total | 63,9 / 64,6 ms | 63,8 / 63,3 ms | +0,09 / −0,50 ms (medio −0,08 / −5,32) |
 
 IANA y tokio mantienen píxeles idénticos en ambas pasadas. Tests:
-`megi-css --lib` **258/258**, `megi-render --lib` **197/197**;
+`cruor-css --lib` **258/258**, `cruor-render --lib` **197/197**;
 `check_arch.py` OK.
 
 ### Ronda 74: layout — índice por slot de estilos en la construcción del árbol
@@ -2309,8 +2309,8 @@ decodificados:
 | IANA total | 584,2 / 587,1 ms | 590,0 / 585,1 ms | +3,07 (pico de `decode_parse` en pasada 1) / −5,26 ms mediana; medio +59,96 / +2,63 |
 | tokio total | 61,6 / 60,9 ms | 62,7 / 61,4 ms | +0,78 / +0,74 ms (ruido) |
 
-IANA y tokio mantienen píxeles idénticos. Tests: `megi-layout --lib`
-**28/28**, `megi-render --lib` **197/197**; `check_arch.py` OK.
+IANA y tokio mantienen píxeles idénticos. Tests: `cruor-layout --lib`
+**28/28**, `cruor-render --lib` **197/197**; `check_arch.py` OK.
 
 ### Ronda 75: CSS — hash de sujeto 64 bits, índice en un solo recorrido y reservas
 
@@ -2341,8 +2341,8 @@ decodificados:
 | IANA total | 583,6 / 580,9 ms | 577,1 / 590,5 ms | −4,51 mediana / −4,47 medio; +7,15 mediana / +6,55 medio (pico aislado de `decode_parse` +8,10 ms) |
 | tokio total | 66,7 / 63,9 ms | 66,1 / 62,8 ms | −3,19 / −0,74 ms mediana (medio −0,29 / −1,85) |
 
-IANA y tokio mantienen píxeles idénticos. Tests: `megi-css --lib`
-**258/258**, `megi-render --lib` **197/197**; `check_arch.py` OK.
+IANA y tokio mantienen píxeles idénticos. Tests: `cruor-css --lib`
+**258/258**, `cruor-render --lib` **197/197**; `check_arch.py` OK.
 
 ### Ronda 76: parser HTML — dispatch por estado, inserción owned y menos lookups DOM
 
@@ -2387,7 +2387,7 @@ Pasada completa intercalada contra `render-r77` comparando píxeles
 decodificados: corpus **0/100** píxeles distintos, corpus `decode_parse`
 pareado **−0,20 ms** mediana / −0,86 medio, total corpus −1,09 ms mediana;
 IANA `decode_parse` **−6,49 ms** mediana en esa pasada; IANA y tokio píxeles
-idénticos. Tests: `megi-html` + `megi-core` completos OK, `megi-render --lib`
+idénticos. Tests: `cruor-html` + `cruor-core` completos OK, `cruor-render --lib`
 **197/197**; `check_arch.py` OK.
 
 ### Ronda 77: layout — menos locks de métricas y String de texto reutilizado
@@ -2419,7 +2419,7 @@ Pasada de corpus contra `render-r76p`: **0/100** píxeles distintos, corpus
 mediana en esa pasada; IANA y tokio píxeles idénticos. Es decir: sin cambios
 medibles sobre el ruido de la máquina, pero con estrictamente menos trabajo
 por construcción (menos locks del measurer y un `String` menos por celda
-plana). Tests: `megi-layout --lib` **28/28**, `megi-render --lib`
+plana). Tests: `cruor-layout --lib` **28/28**, `cruor-render --lib`
 **197/197**; `check_arch.py` OK.
 
 ### Ronda 81: fuentes — cachés de glifos en `RwLock` (lectura en el camino caliente)
@@ -2435,8 +2435,8 @@ invalidación al cargar fuentes se mantiene. Salida byte-idéntica verificada.
 Medición dedicada intercalada de 30 pares en IANA contra el binario anterior:
 `layout` pareado **−1,04 ms** mediana / −2,77 medio, total −4,11 ms mediana.
 Pasada de corpus: **0/100** píxeles distintos, corpus `layout` −0,03 ms
-mediana / −0,29 medio; IANA y tokio píxeles idénticos. Tests: `megi-fonts`
-completo OK, `megi-layout --lib` **28/28**, `megi-render --lib` **197/197**;
+mediana / −0,29 medio; IANA y tokio píxeles idénticos. Tests: `cruor-fonts`
+completo OK, `cruor-layout --lib` **28/28**, `cruor-render --lib` **197/197**;
 `check_arch.py` OK.
 
 ### Experimentos estructurales descartados (medidos y revertidos)
@@ -2471,6 +2471,6 @@ completo OK, `megi-layout --lib` **28/28**, `megi-render --lib` **197/197**;
   ~1,6–1,8×. Tokio ya baja a ~3,2–3,4 s. Las siguientes palancas son el layout
   frío de IANA, el intérprete JS (script load/probe en tokio) y `decode_parse`.
   La comparación con Chrome/Firefox es de pared y no controla perfiles ni caché.
-- `cargo test -p megi-render --lib` pasa completo (incluido
+- `cargo test -p cruor-render --lib` pasa completo (incluido
   `huge_console_messages_are_bounded_in_entries_and_warnings`), verificado
   junto al gate §6.

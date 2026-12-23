@@ -8,7 +8,7 @@ encoding (PNG-8, GIF, BMP-8, QOI with a palette, ...).
 
 | File | Contents |
 | --- | --- |
-| `palette.blood` | The module, `namespace megi`. |
+| `palette.blood` | The module, `namespace cruor`. |
 | `palette_tests.blood` | `test` blocks covering the required cases. **Not run.** |
 | `NOTES.md` | This file. |
 
@@ -46,7 +46,7 @@ the whole run is O(n log k) on average and O(n k) worst case for `k` boxes.
 
 - `Color` is the engine type from `src/raster.blood` (`Color { r, g, b, a }`,
   `Color.rgb`, `Color.rgba`). Like `color2`, this module does not redefine
-  it: it must live in the same `megi` package as `raster.blood` when
+  it: it must live in the same `cruor` package as `raster.blood` when
   integrated. The isolated incubator directory has no package file, so the
   module is intentionally not self-contained.
 - `max_colors == 0` returns the empty palette; a non-empty image does not

@@ -1,28 +1,28 @@
 # Paridad visual frente a otros motores
 
-Este documento registra la comparación de Megi con **Google Chrome 157.0.8103.50**
+Este documento registra la comparación de Cruor con **Google Chrome 157.0.8103.50**
 sobre las instantáneas versionadas de sitios reales (`tests/fixtures/real-sites/`).
 Es una medición de render, no una métrica de conformidad WPT.
 
 ## Metodología
 
-1. Chrome headless, mismo viewport que Megi y sin scrollbar:
+1. Chrome headless, mismo viewport que Cruor y sin scrollbar:
    ```bash
    google-chrome --headless=new --no-sandbox --disable-gpu --hide-scrollbars \
      --force-device-scale-factor=1 --window-size=1024,768 \
      --virtual-time-budget=3000 --screenshot=out-chrome.png \
-     file:///home/jp/Megi/tests/fixtures/real-sites/example.html
+     file:///home/jp/Cruor/tests/fixtures/real-sites/example.html
    ```
    **`--headless=new` no es opcional.** El modo *headless* antiguo (sin `=new`)
    compone distinto: sobre `hn.html` produce otra maquetación (cuerpo de 993 px
    frente a 1009 px, fondo ligeramente distinto) y comparar sus capturas con las
-   del modo nuevo da un 12,05 % de píxeles cambiados sin que Megi intervenga. Las
+   del modo nuevo da un 12,05 % de píxeles cambiados sin que Cruor intervenga. Las
    referencias versionadas se capturaron con modo nuevo; cualquier referencia
    nueva debe usar exactamente las flags de arriba.
 
-2. Megi, mismo viewport:
+2. Cruor, mismo viewport:
    ```bash
-   ./target/debug/render tests/fixtures/real-sites/example.html out-megi.png \
+   ./target/debug/render tests/fixtures/real-sites/example.html out-cruor.png \
      --width 1024 --height 768        # añadir --system-fonts para el modo de paridad
    ```
 3. Comparación de los dos PNG con `python3 tools/visual_parity.py a.png b.png
@@ -59,7 +59,7 @@ Las capturas usadas para estas mediciones están bajo `/tmp/opencode/compare-out
 > registro histórico y **no son comparables** con una medición nueva. Para
 > republicarlos hace falta regenerar ambas capturas y ejecutar
 > `python3 tools/visual_parity_report.py DIR --json ... --markdown ...` con el
-> par Megi/Chrome del mismo commit.
+> par Cruor/Chrome del mismo commit.
 
 ## Resultados (1024×768, % de píxeles cambiados / diferencia media RGB)
 
@@ -79,7 +79,7 @@ Cambios que produjeron estas mejoras (todos en `main`):
   y centrado de tablas hijas de `<center>`. HN recupera la cabecera naranja y la
   tabla centrada al 85 %.
 - `55afeae6` — orden de `SANS_FALLBACKS` alineado con fontconfig.
-- `4244abbb` — modo opt-in `--system-fonts` de `megi-render`: usa
+- `4244abbb` — modo opt-in `--system-fonts` de `cruor-render`: usa
   `FontDatabase::new_with_bundled_and_system_fonts()` para layout y paint. El modo
   por defecto sigue siendo determinista y **ningún golden cambió** (md5 verificados
   antes y después para `basic.rgba`, `showcase/golden.png`, `canvas_full/golden.png`
@@ -139,7 +139,7 @@ Cambios que produjeron estas mejoras (todos en `main`):
 - Las imágenes que no se pueden mostrar ya no reservan una caja gris de
   300×150: un `<img>` roto se maqueta como lo hace Chrome (WHATWG HTML §4.8.4.3),
   con su texto `alt` participando en la línea y sin recuadro de reemplazo. La
-  etapa de imágenes de `render` marca el fallo con `megi_layout::BROKEN_IMAGE_SIZE`
+  etapa de imágenes de `render` marca el fallo con `cruor_layout::BROKEN_IMAGE_SIZE`
   (una talla negativa imposible para una imagen real) y el constructor del árbol
   convierte el elemento en una caja inline (o bloque, si el autor lo pide) cuyo
   contenido es el `alt`; el icono de 16 px de Chrome se reserva como un espacio
@@ -163,7 +163,7 @@ Cambios que produjeron estas mejoras (todos en `main`):
   bloque en flujo del `body` cuando se colapsa fuera de la página (`h1` con
   `margin-top: 21.44px` computed pero pintado en y=0); el margen propio del `body`
   se conserva, y un segundo bloque o un margen declarado por el autor sí se aplica.
-  Los documentos *standards* y *limited quirks* no descartan nada. Megi aplica
+  Los documentos *standards* y *limited quirks* no descartan nada. Cruor aplica
   ahora la misma regla en `crates/layout/src/quirks.rs` (solo para
   `QuirksMode::Quirks`): pone a cero el margen superior de la cadena de
   colapso de primer hijo bajo el `body`, sin tocar el del `body` ni la geometría
@@ -173,7 +173,7 @@ Cambios que produjeron estas mejoras (todos en `main`):
 
 ## Corpus completo (100 sitios, snapshot local de cada motor)
 
-Medición del **2026-12-02** sobre las parejas versionadas: Megi renderiza el snapshot
+Medición del **2026-12-02** sobre las parejas versionadas: Cruor renderiza el snapshot
 de `tests/fixtures/real-sites/` con `target/release/render` y Chrome headless el mismo
 fichero `file://`, viewport 1024×768, tiempo virtual 3 s, umbral `max(|ΔR|,|ΔG|,|ΔB|) > 16`.
 Ambos motores cargan las mismas hojas locales, así que la comparación mide layout y pintado,
@@ -299,7 +299,7 @@ pixel a pixel depende de shaping bidi/CJK y del hinting.
    datos de la página (bundled, `@font-face` y, con `--system-fonts`, sistema).
 3. **Imagen rota/placeholder**: Chrome muestra icono + texto alternativo
 3. **Imagen rota/placeholder**: Chrome muestra icono + texto alternativo
-   (`Rust Logo`); Megi pinta el bloque gris con un marco, un icono y, si el
+   (`Rust Logo`); Cruor pinta el bloque gris con un marco, un icono y, si el
    elemento tiene `alt`, el texto alternativo dentro de la caja.
 4. **Controles de formulario**: resuelto — `paint/forms.rs` dibuja la flecha de
    divulgación del `<select>`.
@@ -311,9 +311,9 @@ pixel a pixel depende de shaping bidi/CJK y del hinting.
    árabe/hebreo ya detecta la dirección RTL del primer carácter fuerte; quedan
    el hinting/antialiasing y el shaping avanzado de CJK/árabe.
 7. **Sustitución tipográfica**: Chrome resuelve `Verdana`, `Helvetica`, `Arial`…
-   con fontconfig y obtiene caras distintas por familia; Megi colapsa casi todas
+   con fontconfig y obtiene caras distintas por familia; Cruor colapsa casi todas
    en la misma cara de reserva. Medido a 10 pt con la misma cadena, `Verdana` mide
-   217 px en Chrome y 250 px en Megi. Es hoy la mayor fuente de diferencia en
+   217 px en Chrome y 250 px en Cruor. Es hoy la mayor fuente de diferencia en
    `hn`, `wikipedia`, `sqlite` y `daringfireball`.
 8. **Ancho automático de tablas**: `pjrc_store` anida `<table width="100%">` con
    `cellspacing`; el hint se respeta en un caso mínimo, pero la tabla no llena el
@@ -333,20 +333,20 @@ defecto del UA stylesheet) en lugar de en el diseño real.
 
 Para no depender de las instantáneas, la medición de paridad se hace ahora sobre
 las URLs vivas con `tools/live_parity.py`: mismo viewport (1024×768, factor de
-escala 1, 3 s de tiempo virtual), captura de Megi con el binario release y de
+escala 1, 3 s de tiempo virtual), captura de Cruor con el binario release y de
 Chrome headless, y el mismo criterio de píxel cambiado que
 `tools/visual_parity.py`, más un mapa de calor 8×6 que localiza la región que
 diverge.
 
 ```bash
-cargo build --release -p megi-render
+cargo build --release -p cruor-render
 python3 tools/live_parity.py --out /tmp/live-parity \
     --json /tmp/live-parity/report.json --markdown /tmp/live-parity/report.md
 python3 -m unittest tools.test_live_parity        # tests del propio medidor
 ```
 
 Los resultados de la primera pasada live están en
-[`REAL-SITE-VISUAL-AUDIT.md`](REAL-SITE-VISUAL-AUDIT.md#paridad-live-megi-vs-chrome),
+[`REAL-SITE-VISUAL-AUDIT.md`](REAL-SITE-VISUAL-AUDIT.md#paridad-live-cruor-vs-chrome),
 ordenados del sitio que más diverge al que menos, con el PNG lado a lado de cada
 uno en `/tmp/live-parity/<id>-side.png`.
 
@@ -373,18 +373,18 @@ versionadas autocontenidas, con el viewport indicado y sin scrollbar:
 google-chrome --headless=new --no-sandbox --disable-gpu --hide-scrollbars \
   --force-device-scale-factor=1 --window-size=1000,700 \
   --virtual-time-budget=3000 --screenshot=hn_chrome.png \
-  file:///home/jp/Megi/tests/fixtures/real-sites/hn.html
+  file:///home/jp/Cruor/tests/fixtures/real-sites/hn.html
 # Firefox
 firefox --headless --no-remote --profile /tmp/ffprofile \
   --window-size=1000,700 --screenshot hn_firefox.png \
-  file:///home/jp/Megi/tests/fixtures/real-sites/hn.html
+  file:///home/jp/Cruor/tests/fixtures/real-sites/hn.html
 ```
 
-Comparación con el render determinista de Megi (`render` release,
+Comparación con el render determinista de Cruor (`render` release,
 `--no-network --no-scripting`), MAE RGB / % de píxeles con
 `max(|ΔR|,|ΔG|,|ΔB|) > 16`:
 
-| Página | Megi vs Chrome | Megi vs Firefox | Chrome vs Firefox |
+| Página | Cruor vs Chrome | Cruor vs Firefox | Chrome vs Firefox |
 |---|---:|---:|---:|
 | HN 1000×700 | **10,683** (golden; 17,06 %) / **10,317** (Chrome fresco; 14,96 %) | **19,671** (20,82 %) | 20,310 (18,29 %) |
 | example.com 1024×768 | **1,401** (1,18 %) | **1,476** (1,22 %) | 0,856 (0,74 %) |
@@ -393,7 +393,7 @@ La captura de Firefox de HN queda versionada como
 `crates/render/tests/golden/hn_firefox_reference.png` y el test
 `hn_snapshot_firefox_visual_parity_is_within_the_cross_browser_gate` exige
 MAE ≤ 22,0 (Chrome y Firefox difieren entre sí ~20,3 en esa página por
-rasterización/métricas de fuente; Megi queda ligeramente más cerca de Firefox
+rasterización/métricas de fuente; Cruor queda ligeramente más cerca de Firefox
 que Chrome). El golden de Chrome mantiene el límite 18,0 y el valor 10,683.
 Chrome fresco vs golden de Chrome difiere MAE 2,348 (versión de fuente/AA), por
 lo que las cifras exactas dependen de la versión del navegador de referencia.
@@ -406,11 +406,11 @@ de 100 sitios, que sigue siendo una asignación pendiente (#2447).
 
 Mismo procedimiento (Chrome `--headless=new` con `--hide-scrollbars
 --force-device-scale-factor=1 --virtual-time-budget=3000`; Firefox `--headless
---no-remote --profile <tmp> --screenshot`; Megi release con
+--no-remote --profile <tmp> --screenshot`; Cruor release con
 `--width 1024 --height 768 --no-network --no-scripting`). MAE RGB y % de
 píxeles cambiados (`max(|ΔR|,|ΔG|,|ΔB|) > 16`):
 
-| Snapshot | Megi vs Chrome | Megi vs Firefox | Chrome vs Firefox |
+| Snapshot | Cruor vs Chrome | Cruor vs Firefox | Chrome vs Firefox |
 |---|---:|---:|---:|
 | `arch_wiki.html` | **4,134** / 3,82 % | **4,275** / 4,07 % | 4,525 / 3,90 % |
 | `frogfind.html` | **2,938** / 2,85 % | **3,497** / 3,03 % | 3,681 / 2,51 % |
@@ -418,7 +418,7 @@ píxeles cambiados (`max(|ΔR|,|ΔG|,|ΔB|) > 16`):
 | `zig_learn.html` | **7,995** / 6,58 % | **7,955** / 6,51 % | 4,272 / 3,79 % |
 | `wiki_css.html` | **5,335** / 4,89 % | **5,643** / 5,31 % | 5,823 / 4,91 % |
 
-En cuatro de las cinco páginas la distancia de Megi a cada navegador queda en
+En cuatro de las cinco páginas la distancia de Cruor a cada navegador queda en
 el entorno de la dispersión Chrome–Firefox; `zig_learn.html` es una brecha
 conocida (MAE ~8,0 frente a 4,27 entre los dos navegadores). Las instantáneas
 conservan rutas absolutas de subrecursos que fallan bajo `file://`, así que
@@ -431,13 +431,13 @@ paridad live de los 100 sitios (#2447).
 Para cubrir una página con hoja de estilos externa aplicada de verdad, se
 sirvió `iana.html` y `iana.css` por HTTP local (mapeando la ruta
 `/static/css/iana_website*.css`) y se capturaron Chrome `--headless=new` y
-Firefox `--headless` a 1024×768 con 3 s de tiempo virtual; Megi con el binario
+Firefox `--headless` a 1024×768 con 3 s de tiempo virtual; Cruor con el binario
 release y `--no-scripting`:
 
 | Comparación | MAE RGB | Píxeles cambiados (>16) |
 |---|---:|---:|
-| Megi vs Chrome | **6,160** | 11,98 % |
-| Megi vs Firefox | **7,070** | 13,27 % |
+| Cruor vs Chrome | **6,160** | 11,98 % |
+| Cruor vs Firefox | **7,070** | 13,27 % |
 | Chrome vs Firefox | 4,210 | 4,11 % |
 
 Los iconos SVG y las fuentes web referenciados por la página no existen en
@@ -449,7 +449,7 @@ CSS real de 121 KB. Sigue siendo una validación local, no paridad live de los
 
 ### Paridad live ampliada con Chrome (2026-12-15)
 
-Medición con `tools/live_parity.py` (Chrome 159.0.8154.58 headless, Megi
+Medición con `tools/live_parity.py` (Chrome 159.0.8154.58 headless, Cruor
 release `--system-fonts`, viewport 1024×768, 3 s de tiempo virtual) sobre tres
 URLs live del manifiesto:
 
@@ -469,7 +469,7 @@ no los 100 del manifiesto).
 ### Paridad live ampliada con Chrome (2026-12-15, commit `70c0dd213`)
 
 Nueva pasada de `tools/live_parity.py` con **Chrome 159.0.8154.58** headless,
-Megi release con `--system-fonts`, 1024×768 y el mismo presupuesto de 3 s
+Cruor release con `--system-fonts`, 1024×768 y el mismo presupuesto de 3 s
 (`--site example --site tokio_rs --site suckless`; capturas temporales en
 `/tmp/opencode/live-r68/`):
 

@@ -2,7 +2,7 @@
 
 Blood 0.0.19 incubator module. It depends on nothing but the language
 prelude: no `Canvas`, no engine types. It can be dropped into any package
-(here `namespace megi`).
+(here `namespace cruor`).
 
 ## Files
 

@@ -1,7 +1,7 @@
 # jsonparse
 
 A JSON parser into a generic tree, independent from the JS engine
-(`src/json.blood`). Written in Blood 0.0.19 for the Megi port.
+(`src/json.blood`). Written in Blood 0.0.19 for the Cruor port.
 
 ## Files
 

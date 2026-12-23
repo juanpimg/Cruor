@@ -12,7 +12,7 @@ not part of the CI gate (`docs/audit/coverage.tsv` plus `audit_coverage.py
 --check` is the gate).
 
 Usage:
-    python3 tools/audit_recover_issues.py --author lolmg445 --repo juanpimg/Megi
+    python3 tools/audit_recover_issues.py --author lolmg445 --repo juanpimg/Cruor
 """
 
 from __future__ import annotations
@@ -157,7 +157,7 @@ def write_findings(ledger: list[dict[str, object]]) -> None:
             number = entry["number"]
             title = str(entry["title"]).replace("|", "\\|")
             lines.append(
-                f"| [#{number}](https://github.com/juanpimg/Megi/issues/{number}) "
+                f"| [#{number}](https://github.com/juanpimg/Cruor/issues/{number}) "
                 f"| {area_of(entry)} | {title} | {comment} |"
             )
         lines.append("")
@@ -167,7 +167,7 @@ def write_findings(ledger: list[dict[str, object]]) -> None:
 
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--repo", default="juanpimg/Megi")
+    parser.add_argument("--repo", default="juanpimg/Cruor")
     parser.add_argument("--author", default="lolmg445")
     args = parser.parse_args()
 

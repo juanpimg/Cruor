@@ -1,7 +1,7 @@
 # bigint: arbitrary-precision integers
 
 Signed multi-precision integers for the JS BigInt work. Blood 0.0.19,
-namespace `megi`.
+namespace `cruor`.
 
 ## Files
 

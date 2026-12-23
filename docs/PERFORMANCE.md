@@ -1,4 +1,4 @@
-# Rendimiento de Megi — Metodología y Baseline
+# Rendimiento de Cruor — Metodología y Baseline
 
 Este documento describe el arnés de benchmarks del proyecto (`crates/bench`) y
 publica la **baseline de rendimiento vigente**.
@@ -7,7 +7,7 @@ publica la **baseline de rendimiento vigente**.
   estados de animación/transiciones, fallback de fuentes de sistema por glifo,
   caché de render por documento, `apply_transitions` con interpolación en tiempo
   real, tope de profundidad de layout y pools keep-alive HTTP/1.1 (r33–r36).
-- **Repo**: `Megi`, rama `main`, **HEAD `a080249`** (batch CI/MSRV `2876c74`).
+- **Repo**: `Cruor`, rama `main`, **HEAD `a080249`** (batch CI/MSRV `2876c74`).
 - **Ventana**: 7 pasadas, mediana por fila; `TOTAL` (suma de medianas, 81 filas)
   **821,380 ms**; filas legacy (19) **346,488 ms**. Totales por pasada
   817,7–833,5 ms (dispersión 1,9 %).
@@ -195,7 +195,7 @@ Ver tabla completa en §11. Resumen: todos los presupuestos se cumplen con marge
 
 `pipeline/html-to-png` compone a mano html→styles→layout→display-list→raster→PNG
 y **no mide el crate `render`**. La fila nueva pasa una página determinista por
-`megi_render::render_url` (loader datos, scans, colección de estilos, layout, paint y
+`cruor_render::render_url` (loader datos, scans, colección de estilos, layout, paint y
 PNG):
 
 | Medición | r32 |
@@ -388,9 +388,9 @@ Filas nuevas de r33–r36 (19) que no tienen par en r32: matriz completa
 ## 14. Limitaciones
 
 - **Medición de texto en `layout/*` y `pipeline/*` (#1686)**: estas filas componen
-  el layout con `megi_layout::layout_document`, que usa el **measurer fallback**
+  el layout con `cruor_layout::layout_document`, que usa el **measurer fallback**
   determinista (ratio CSS, `DefaultTextMeasurer`) en lugar del
-  `FontTextMeasurer` de producción que mide OpenType real vía `megi-fonts`. Por
+  `FontTextMeasurer` de producción que mide OpenType real vía `cruor-fonts`. Por
   tanto los números de `layout/*` y `pipeline/*` (p. ej. `layout/realistic-1mb`
   35,76 ms y `pipeline/html-to-png` 110,12 ms) **no incluyen el coste de
   shaping/medición de fuentes real**; una regresión en `FontTextMeasurer` no se
@@ -436,8 +436,8 @@ en `docs/adr/2026-11-24-js-jit-decision.md`.
   temporizada; la primera ronda de 7 pasadas (`target/bench-r37-js-run1..7.json`)
   asignaba los *shims* dentro de cada `eval` y quedó descartada por confundir
   asignación con coste de binding.
-- **Comando canónico**: `cargo +1.99.1 run --release -p megi-bench -- --filter js --iterations 5 --warmup 1 --json` (7 pasadas, `nice -n 19`, un solo cargo a la vez).
-  `cargo bench -p megi-bench js_hot` **no** es el verificador: compila el
+- **Comando canónico**: `cargo +1.99.1 run --release -p cruor-bench -- --filter js --iterations 5 --warmup 1 --json` (7 pasadas, `nice -n 19`, un solo cargo a la vez).
+  `cargo bench -p cruor-bench js_hot` **no** es el verificador: compila el
   harness de unit tests del binario e imprime `running 0 tests`.
 - **Ventana**: 2026-11-25, HEAD `76d3be52`, sin cambios en el árbol,
   `rustc 1.99.1 (58cf8f9c3 2026-10-13)`, i7-12700H/20 hilos, `iterations = 5`,
@@ -465,7 +465,7 @@ en `docs/adr/2026-11-24-js-jit-decision.md`.
   bucle sintético: en este corpus el cuello no está en el intérprete. Con load
   compartido y dispersión del 10 % (motor) / 20 % (bindings), los deltas <10 %
   no se atribuyen sin A/B intercalado.
-- Verificación de la nueva fila: `cargo +1.99.1 test --release -p megi-bench js_hot`
+- Verificación de la nueva fila: `cargo +1.99.1 test --release -p cruor-bench js_hot`
   → 6 passed, 0 failed, EXIT=0; el test `engine_script_has_no_setup_work`
   impide reintroducir el *setup* dentro del temporizador.
 
@@ -499,7 +499,7 @@ ninguna herramienta cambia sus umbrales de regresión.
     `--profile performance` / `parallel_threads`).
 - **Benchmarks**: `crates/bench/src/benches/parallel.rs` (5 pares sec/par,
   `group = "parallel"`).
-- **Comando canónico**: `cargo run --release -p megi-bench -- --filter parallel --iterations 5 --warmup 1 --json`
+- **Comando canónico**: `cargo run --release -p cruor-bench -- --filter parallel --iterations 5 --warmup 1 --json`
   (5 pasadas consecutivas sobre árbol limpio).
 - **Ventana**: 2026-11-30, HEAD `80a1ef94`, sin cambios en el árbol (`worktree_dirty = false`),
   `rustc 1.99.1 (58cf8f9c3 2026-10-13)`, `12th Gen Intel(R) Core(TM) i7-12700H`, 20 hilos lógicos,
@@ -534,7 +534,7 @@ ninguna herramienta cambia sus umbrales de regresión.
 La latencia de navegación se mide aparte del bench de etapas: el primer frame
 visible no debe esperar al raster de página completa. La ronda de 2026-12-03 dejó
 `load_viewport` + `render_full_page` + `render_region(top, height)` en
-`megi-webview`, con un timeline (`Requested` → `FirstFrame` → `FullPageReady`) y
+`cruor-webview`, con un timeline (`Requested` → `FirstFrame` → `FullPageReady`) y
 `peak_rss_bytes` en `RenderStats`.
 
 ```bash

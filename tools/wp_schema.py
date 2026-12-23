@@ -1,4 +1,4 @@
-"""Work-package schema for the Megi agent work queue (spec §4.3)."""
+"""Work-package schema for the Cruor agent work queue (spec §4.3)."""
 
 from __future__ import annotations
 import re

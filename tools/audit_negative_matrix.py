@@ -19,7 +19,7 @@ SUITES = ROOT / "crates/browser/tests"
 SYSTEMS = ("linux", "macos", "windows")
 THREATS = ("T1", "T2", "T3", "T5", "T9", "F1")
 TMPDIR = "/var/tmp"
-COMMAND_TEMPLATE = "cargo test -p megi-browser --test {binary} {test_name} --locked"
+COMMAND_TEMPLATE = "cargo test -p cruor-browser --test {binary} {test_name} --locked"
 
 
 @dataclass(frozen=True)
@@ -100,7 +100,7 @@ def run_scenario(scenario: Scenario) -> tuple[int, str]:
     env = dict(os.environ, TMPDIR=TMPDIR)  # CARGO_TARGET_DIR is inherited, never forced
     proc = subprocess.run(
         [
-            "cargo", "test", "-p", "megi-browser", "--test", scenario.binary,
+            "cargo", "test", "-p", "cruor-browser", "--test", scenario.binary,
             scenario.test_name, "--locked",
         ],
         cwd=ROOT,

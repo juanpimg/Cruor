@@ -16,8 +16,8 @@ and to responsive image selection (`srcset`), but not to the raster pass.
 
 ## Decision
 
-1. **Explicit channel.** `megi_render::RenderOptions::raster_scale: f32` and
-   `megi_browser::worker::RenderRequest::raster_scale: f32` carry physical device
+1. **Explicit channel.** `cruor_render::RenderOptions::raster_scale: f32` and
+   `cruor_browser::worker::RenderRequest::raster_scale: f32` carry physical device
    pixels per CSS pixel (default `1.0`). They are separate from:
    - the CSS viewport (`Viewport` / `RenderRequest::css_width/height`), which
      drives layout, media queries, `srcset` and JS geometry;
@@ -25,7 +25,7 @@ and to responsive image selection (`srcset`), but not to the raster pass.
      present layer. `WindowApp::raster_scale()` uses the winit *device* scale
      only; headless renders keep `1.0`.
 
-2. **Owned transform in `display`.** `megi_display::RasterScale` (`Copy`, no
+2. **Owned transform in `display`.** `cruor_display::RasterScale` (`Copy`, no
    lifetimes, no `Rc`/`Weak`, no `unsafe`) converts CSS geometry to raster
    geometry with `apply(&DisplayList) -> DisplayList`: rectangles, border widths,
    font sizes, baselines, advances, radii, box/text-shadow offsets, blur/spread,

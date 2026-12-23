@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-Megi Engine — html5lib-tests & WPT Fixture Inspector and JSON Exporter.
+Cruor Engine — html5lib-tests & WPT Fixture Inspector and JSON Exporter.
 
 Inspects, summarizes, displays individual test cases, and exports `.dat`
 tree-construction files into structured JSON fixtures so `test_harness` can

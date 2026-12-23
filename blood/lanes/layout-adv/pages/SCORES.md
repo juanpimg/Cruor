@@ -18,6 +18,6 @@ Reproduce (from the lane directory):
 
 ```sh
 python3 shot_trim.py pages/<page>.html /tmp/chrome.png   # Chrome reference
-/tmp/opencode/megi-layout-adv pages/<page>.html /tmp/ours.png 800
+/tmp/opencode/cruor-layout-adv pages/<page>.html /tmp/ours.png 800
 python3 ../../../tools/harness/compare.py /tmp/chrome.png /tmp/ours.png --tolerance 8
 ```

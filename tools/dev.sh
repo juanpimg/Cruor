@@ -39,7 +39,7 @@ case "$cmd" in
         ;;
     test)
         run cargo test --workspace --locked
-        run cargo test -p megi-webview --no-default-features --locked
+        run cargo test -p cruor-webview --no-default-features --locked
         ;;
     lint)
         static_gates
@@ -48,16 +48,16 @@ case "$cmd" in
         run cargo doc --workspace --no-deps --locked
         ;;
     report)
-        run cargo run -p megi-test-harness -- --summary
+        run cargo run -p cruor-test-harness -- --summary
         ;;
     all)
         static_gates
         run cargo check --workspace --all-targets --locked
         run cargo check --workspace --no-default-features --locked
         run cargo test --workspace --locked
-        run cargo test -p megi-webview --no-default-features --locked
+        run cargo test -p cruor-webview --no-default-features --locked
         run cargo test --workspace --doc --locked
-        run cargo run --release -p megi-test-harness -- --summary
+        run cargo run --release -p cruor-test-harness -- --summary
         echo "==> All checks passed!"
         ;;
     -h|--help)

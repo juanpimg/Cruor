@@ -1,12 +1,12 @@
 # Release process
 
-> **Estado (2026-11-24): este documento describe el proceso actual, que aún no cumple la barra del roadmap aprobado.** `release.yml` publica por tag sin job de verificación de CI y el tarball no es reproducible. **M0** exige job `verify`, archivado con `SOURCE_DATE_EPOCH` y firma cosign; **M9** exige canales y auditoría. Fuente: `docs/superpowers/specs/2026-11-24-megi-ambition-design.md` y `docs/superpowers/plans/2026-11-24-release-product-plan.md`.
+> **Estado (2026-11-24): este documento describe el proceso actual, que aún no cumple la barra del roadmap aprobado.** `release.yml` publica por tag sin job de verificación de CI y el tarball no es reproducible. **M0** exige job `verify`, archivado con `SOURCE_DATE_EPOCH` y firma cosign; **M9** exige canales y auditoría. Fuente: `docs/superpowers/specs/2026-11-24-cruor-ambition-design.md` y `docs/superpowers/plans/2026-11-24-release-product-plan.md`.
 
-This document describes how Megi releases are versioned and published.
+This document describes how Cruor releases are versioned and published.
 
 ## Versioning
 
-- Megi follows **Semantic Versioning** in the `0.x.y` pre-1.0 range:
+- Cruor follows **Semantic Versioning** in the `0.x.y` pre-1.0 range:
   - `0.x.0`: breaking changes or major feature milestones.
   - `0.x.y` (`y > 0`): fixes, hardening, and backward-compatible improvements.
 - The canonical workspace version lives in `[workspace.package].version` in [`Cargo.toml`](../Cargo.toml).
@@ -24,7 +24,7 @@ This document describes how Megi releases are versioned and published.
    - Run `cargo check --workspace --locked` and `cargo test --workspace --locked` (or the repo's required subset) to confirm the lockfile and manifests are consistent.
    - Commit with a conventional message, e.g. `chore(release): prepare v0.x.y`.
 3. **Tag and publish**
-   - Create an annotated tag: `git tag -a v0.x.y -m "Megi v0.x.y"`.
+   - Create an annotated tag: `git tag -a v0.x.y -m "Cruor v0.x.y"`.
    - Push the commit and tag: `git push origin main && git push origin v0.x.y`.
    - The [Release workflow](../.github/workflows/release.yml) builds binaries, generates checksums and a CycloneDX SBOM, and publishes/updates the GitHub Release for the tag.
 4. **Post-release**

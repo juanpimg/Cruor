@@ -6,11 +6,11 @@ engine. No speedup is claimed without a command and a number.
 ## Command
 
 ```sh
-cargo run --release -p megi-js --example engine_ab
+cargo run --release -p cruor-js --example engine_ab
 ```
 
 The example evaluates the same arithmetic loop with the default engine and
-with `megi_js_native::Interpreter`. It reports the median of 50 samples after a
+with `cruor_js_native::Interpreter`. It reports the median of 50 samples after a
 warm-up evaluation, plus the speedup ratio `engine_p50_ms / native_p50_ms`.
 
 ## Measured result

@@ -7,7 +7,7 @@ no ayuda.
 ## Medición release live
 
 ```bash
-cargo build --release -p megi-render --locked
+cargo build --release -p cruor-render --locked
 render https://es.wikipedia.org/wiki/Rust wiki.png --width 1024 --height 768 --json
 ```
 
@@ -145,7 +145,7 @@ presupuesto live de 200 ms.
 ## Perfil por fases e índice de selectores (aplicado, 2026-12-01)
 
 Se perfiló la etapa completa con instrumentación temporal (timers `Instant`
-gated por `MEGI_PROF`, ya retirada) sobre el snapshot local de Wikipedia y el de
+gated por `CRUOR_PROF`, ya retirada) sobre el snapshot local de Wikipedia y el de
 github (2082 nodos, 2,56 MB de CSS en 19 hojas). No hay `perf` ni
 `cargo-flamegraph` en la máquina (`perf_event_paranoid=2`), así que el reparto
 sale de timers por fase, no de un muestreo.
@@ -295,12 +295,12 @@ El defecto 4 de [`REAL-SITE-VISUAL-AUDIT.md`](REAL-SITE-VISUAL-AUDIT.md) medía
 (45 caras, ~190 ms de TTFB cada una) porque `webfonts.rs` pedía una cara por
 `load_checked`, en serie, mientras `load_many_checked` seguía sin usarse.
 Ahora `crate::webfonts_fetch` planifica los candidatos `src` de toda la página y
-pide **oleadas de hasta `megi_net::MAX_BATCH_CONCURRENCY` (12) caras** por
+pide **oleadas de hasta `cruor_net::MAX_BATCH_CONCURRENCY` (12) caras** por
 `load_many_checked`; el registro sigue recorriendo las caras en orden de
 declaración, así que el PNG no cambia.
 
 ```bash
-cargo build --release -p megi-render --locked
+cargo build --release -p cruor-render --locked
 render https://www.rust-lang.org www.png --width 1024 --height 768 --json
 render https://blog.rust-lang.org blog.png --width 1024 --height 768 --json
 ```
@@ -352,7 +352,7 @@ bytes, así que ambos topes son política del motor. El que protege la memoria e
 el **total de página**; el tope por fichero existe solo para que una cara no
 consuma el presupuesto entero y muera de hambre a las siguientes (#665). Por eso
 queda definido como `MAX_WEB_FONT_TOTAL_BYTES / 2`, con dos aserciones en tiempo
-de compilación: nunca por encima de `megi_net::http::DEFAULT_MAX_RESPONSE_BYTES`
+de compilación: nunca por encima de `cruor_net::http::DEFAULT_MAX_RESPONSE_BYTES`
 (16 MiB, el techo real del transporte) y siempre la mitad exacta del presupuesto.
 El coste medido es el del fichero: 9,59 MB de descarga en esa página, con el
 viewport de 1024×768 byte-idéntico porque ningún glifo visible lo usa todavía.
@@ -370,7 +370,7 @@ en `127.0.0.1`, cuatro hojas con 120 ms de latencia cada una. La aserción exige
 `styles_pre_script < 240 ms` (la ruta serial costaría ~480 ms más parseo):
 
 ```bash
-cargo test -p megi-render --test css_batch_tests
+cargo test -p cruor-render --test css_batch_tests
 # 1 passed; styles_pre_script por debajo de dos latencias
 ```
 

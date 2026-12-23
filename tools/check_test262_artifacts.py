@@ -24,7 +24,7 @@ def validate(root: Path) -> list[str]:
     with manifest_path.open("rb") as handle:
         block = tomllib.load(handle).get("test262", {})
     problems: list[str] = []
-    if report.get("schema") != "megi-test262-report/1":
+    if report.get("schema") != "cruor-test262-report/1":
         problems.append(f"test262.json: unexpected schema {report.get('schema')!r}")
     epoch = report.get("epoch", {})
     for key in ("manifest_sha256", "scope"):

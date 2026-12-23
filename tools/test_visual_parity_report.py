@@ -22,7 +22,7 @@ class DiscoverTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             for site in ("example", "rust"):
-                (root / f"{site}-megi.png").write_bytes(b"x")
+                (root / f"{site}-cruor.png").write_bytes(b"x")
                 (root / f"{site}-chrome.png").write_bytes(b"y")
             pairs = report_tool.discover(root)
             self.assertEqual([site for site, _, _ in pairs], ["example", "rust"])
@@ -33,7 +33,7 @@ class DiscoverTests(unittest.TestCase):
     def test_missing_pair_is_a_typed_error(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
-            (root / "example-megi.png").write_bytes(b"x")
+            (root / "example-cruor.png").write_bytes(b"x")
             with self.assertRaises(ValueError):
                 report_tool.discover(root)
 
@@ -52,7 +52,7 @@ class ReportTests(unittest.TestCase):
     def _pair(self, site: str, left: tuple[int, int, int], right: tuple[int, int, int]) -> None:
         from PIL import Image
 
-        Image.new("RGB", (4, 4), left).save(self.root / f"{site}-megi.png")
+        Image.new("RGB", (4, 4), left).save(self.root / f"{site}-cruor.png")
         Image.new("RGB", (4, 4), right).save(self.root / f"{site}-chrome.png")
 
     def test_build_report_and_markdown(self) -> None:

@@ -18,7 +18,7 @@ import json
 import sys
 from pathlib import Path
 
-SCHEMA = "megi-test262-manifest/2"
+SCHEMA = "cruor-test262-manifest/2"
 MANIFEST = Path("tests/test262/MANIFEST.json")
 TREE = Path("tests/test262/tree")
 DEFAULT_REVISION = "b0f0d0972a66d8d35665c16edba725889faef15b"

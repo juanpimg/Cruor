@@ -3,14 +3,14 @@
 One-shot gzip member decoding (RFC 1952) for the Blood engine, written in
 Blood 0.0.19. The DEFLATE payload is delegated to Blood's own
 `std.compress.deflate.inflate_raw`; only the gzip container and the IEEE
-CRC-32 are implemented here. No imports, namespace `megi`, every top-level
+CRC-32 are implemented here. No imports, namespace `cruor`, every top-level
 symbol prefixed `gzip_`.
 
 ## Files
 
 | File | Lines | Contents |
 | --- | --- | --- |
-| `gzip.blood` | 117 | The container reader, namespace `megi`. |
+| `gzip.blood` | 117 | The container reader, namespace `cruor`. |
 | `gzip_tests.blood` | 149 | `test` blocks with handcrafted hex fixtures. |
 | `NOTES.md` | this file | Decisions and assumptions. |
 

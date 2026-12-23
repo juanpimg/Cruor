@@ -35,8 +35,8 @@ Dos problemas, ambos fatales:
    1080p son ~10 GB de raw; el `Vec` crece duplicando, así que el asignador pide 4 GiB
    de golpe y el proceso muere. La traza lo dejó claro:
    `memory allocation of 4294967296 bytes failed` →
-   `megi_image::media::external::run_ffmpeg` ← `decode_with_ffmpeg` ←
-   `megi_render::media::decode_single_media_node`.
+   `cruor_image::media::external::run_ffmpeg` ← `decode_with_ffmpeg` ←
+   `cruor_render::media::decode_single_media_node`.
 2. Los topes de `MediaLimits` (`max_video_frames: 64`, `max_audio_samples: 4M`) se
    comprobaban **después** de tener el buffer entero: servían para rechazar, no para
    evitar la reserva. Y `frame_bytes × 64` tampoco es un tope, porque crece con la
@@ -64,14 +64,14 @@ reconociéndose como WebM.
 ## 3. Causa raíz nº 2 — un bundle de 11 MB cuesta 20 s
 
 Perfilado offline del bundle real de YouTube
-(`crates/js/tests/eval_profile.rs`, `#[ignore]`, `MEGI_PROFILE_FILE=…`):
+(`crates/js/tests/eval_profile.rs`, `#[ignore]`, `CRUOR_PROFILE_FILE=…`):
 
 ```text
 profile: 10965017 bytes, parse 8831 ms, evaluate 10308 ms, total 19140 ms
 ```
 
 Es decir, **46 % parseo y 54 % ejecución**. El motor no tiene JIT y su parser va a ~1,2 MB/s.
-Con `MEGI_TRACE_SCRIPTS=1` se ve que un único fichero explica casi todo el render:
+Con `CRUOR_TRACE_SCRIPTS=1` se ve que un único fichero explica casi todo el render:
 
 ```text
 trace: 10965017 B  23742 ms classic https://www.youtube.com/s/_/ytmainappweb/…/kevlar_base…
@@ -156,7 +156,7 @@ Desglose de `RenderTimings` (segundos) en el estado posterior:
 
 ## 4-bis. Segunda pasada: medir dentro del DOM no puede costar un layout
 
-`event_loop` dominaba los renders lentos. Con `MEGI_TRACE_SCRIPTS=1` quedó a la vista que un solo
+`event_loop` dominaba los renders lentos. Con `CRUOR_TRACE_SCRIPTS=1` quedó a la vista que un solo
 `run_until` ejecutaba **tres** callbacks de temporizador y tardaba 98 s: no había bucle en el
 driver ni recorrido de nodos propio, sino trabajo dentro de un callback de DataTables que mide la
 tabla mientras la construye.
@@ -179,8 +179,8 @@ parseo y pintado incluidos).
 
 ## 4-ter. Dónde está la memoria: tres mediciones que acotan el pico
 
-`MEGI_TRACE_PHASES=1` ahora imprime el RSS tras parsear, tras ejecutar scripts, al cargar recursos
-y antes de rasterizar, y `MEGI_TRACE_PHASES=1` también volca los contadores del realm (`nodes`,
+`CRUOR_TRACE_PHASES=1` ahora imprime el RSS tras parsear, tras ejecutar scripts, al cargar recursos
+y antes de rasterizar, y `CRUOR_TRACE_PHASES=1` también volca los contadores del realm (`nodes`,
 `document_nodes`, `listeners`, `observers`, `records`, `scripts`, `console`).
 
 | Medición | RSS | Nodos | Coste por nodo |
@@ -230,7 +230,7 @@ un coste cuadrático escondido.
 
 **Parseo de los bundles.** El script más caro de `doc.rust-lang.org/rustdoc/`
 (`book-609e4cb8.js`, 30 932 B, 719 ms dentro de la página) se evalúa en **4 ms** cuando se
-ejecuta aislado (`MEGI_PROFILE_FILE=… cargo test -p megi-js --release --test eval_profile`): lo
+ejecuta aislado (`CRUOR_PROFILE_FILE=… cargo test -p cruor-js --release --test eval_profile`): lo
 que cuesta es el trabajo que ese script dispara sobre el documento (resaltado de código de
 `highlight.js` sobre todos los bloques), no su análisis sintáctico.
 
@@ -269,11 +269,11 @@ después):
 
 | Estructura | Bytes |
 |---|---:|
-| `megi_css::ComputedStyle` | **1 672** |
-| `megi_layout::LayoutBox` | 232 |
-| `megi_core::Node` | 112 |
-| `megi_core::ElementData` | 80 |
-| `megi_display::DisplayItem` | 128 |
+| `cruor_css::ComputedStyle` | **1 672** |
+| `cruor_layout::LayoutBox` | 232 |
+| `cruor_core::Node` | 112 |
+| `cruor_core::ElementData` | 80 |
+| `cruor_display::DisplayItem` | 128 |
 
 `iana.org/domains/root/db` tiene 44 908 nodos de documento, así que solo los estilos computados
 son 44 908 × 1 672 B ≈ **75 MB**; el resto del pico de 284 MB sin scripts se reparte entre la
@@ -288,7 +288,7 @@ de esta auditoría se tomaron de uno en uno; la mediana del corpus live es 2,12 
 
 ## 4-octies. El pico de iana, desglosado por fase
 
-Con `MEGI_TRACE_PHASES=1` y los hitos nuevos (`document`, `styles`, `fonts`, `images`) en
+Con `CRUOR_TRACE_PHASES=1` y los hitos nuevos (`document`, `styles`, `fonts`, `images`) en
 `crates/render/src/pipeline/resources.rs`:
 
 | Hito | RSS |
@@ -312,7 +312,7 @@ El DOM en sí son 25 MB: el coste está en lo que se construye *encima* de él.
 
 ## 4-octies. El mapa de estilos no es el culpable (medido)
 
-`MEGI_TRACE_STYLES=1` imprime el tamaño exacto del mapa que sale del cálculo de estilos:
+`CRUOR_TRACE_STYLES=1` imprime el tamaño exacto del mapa que sale del cálculo de estilos:
 
 ```
 DBG styles len=27978 cap=28672 entry=1680 map_mb=45.9 content_mb=44.6
@@ -347,7 +347,7 @@ snapshots comparten puntero, y la animación de un nodo copia el payload sólo c
 escribe (copy-on-write). Se revisaron los dos constructores de struct en `chunk2.rs` y
 `chunk3.rs` y un préstamo mutable en `crates/paint/tests/hit_testing.rs`.
 
-Medición ANTES/DESPUÉS con `MEGI_TRACE_PHASES=1`, mismo binario release, misma URL y
+Medición ANTES/DESPUÉS con `CRUOR_TRACE_PHASES=1`, mismo binario release, misma URL y
 mismas opciones (tres repeticiones; RSS de `phase: styles`):
 
 | Hito | ANTES | DESPUÉS | Delta |
@@ -411,11 +411,11 @@ RED con `took 409.636709ms for 6 images of 60ms each`).
 
 ## 6. Herramientas de diagnóstico añadidas
 
-- `MEGI_TRACE_SCRIPTS=1` — bytes, milisegundos y origen de cada script ejecutado
+- `CRUOR_TRACE_SCRIPTS=1` — bytes, milisegundos y origen de cada script ejecutado
   (`crates/render/src/scripts/execution.rs`).
-- `MEGI_TRACE_PHASES=1` — RSS al entrar en recursos y antes de rasterizar
+- `CRUOR_TRACE_PHASES=1` — RSS al entrar en recursos y antes de rasterizar
   (`crates/render/src/pipeline/final_stage.rs`).
-- `MEGI_PROFILE_EVAL=1` — tiempo de `eval` por script, ya normalizado
+- `CRUOR_PROFILE_EVAL=1` — tiempo de `eval` por script, ya normalizado
   (`crates/js/src/runtime/api/core.rs`).
 - `crates/js/tests/eval_profile.rs` (ignorado) — separa parseo de ejecución para un
   fichero dado.
@@ -424,12 +424,12 @@ RED con `took 409.636709ms for 6 images of 60ms each`).
 ## 7. Cómo reproducir esta tabla
 
 ```bash
-cargo build --release -p megi-render
+cargo build --release -p cruor-render
 for url in https://www.youtube.com/ https://github.com/; do
   ./target/release/render "$url" /tmp/out.png --width 1280 --height 800 --json \
     | grep -o '"timings_us":{[^}]*}'
 done
-MEGI_TRACE_SCRIPTS=1 ./target/release/render https://www.youtube.com/ /tmp/yt.png 2>&1 \
+CRUOR_TRACE_SCRIPTS=1 ./target/release/render https://www.youtube.com/ /tmp/yt.png 2>&1 \
   | grep '^trace:'
 ```
 
@@ -438,15 +438,15 @@ MEGI_TRACE_SCRIPTS=1 ./target/release/render https://www.youtube.com/ /tmp/yt.pn
 | Comando | Código |
 |---|---:|
 | `cargo fmt --all -- --check` | 0 |
-| `cargo clippy -p megi-css -p megi-render --all-targets -- -D warnings` | 0 |
+| `cargo clippy -p cruor-css -p cruor-render --all-targets -- -D warnings` | 0 |
 | `cargo clippy --workspace --all-targets -- -D warnings` | 0 |
 | `cargo check --workspace --no-default-features` | 0 |
 | `cargo check --workspace --all-targets` | 0 |
-| `cargo test -p megi-css` | 0 |
+| `cargo test -p cruor-css` | 0 |
 | `python3 tools/check_arch.py` | 0 (`39 legacy items (informational)`) |
 | `python3 tools/check_docs_links.py` | 0 |
 | `cargo test --workspace` | 101 — dos fallos preexistentes (ver abajo) |
-| `deslop-please --allow .deslop-please.allow` | 1 — 22 hallazgos preexistentes en `megi-rune`/`megi-js`, ninguno en los ficheros tocados; en HEAD limpio da 23 |
+| `deslop-please --allow .deslop-please.allow` | 1 — 22 hallazgos preexistentes en `cruor-rune`/`cruor-js`, ninguno en los ficheros tocados; en HEAD limpio da 23 |
 
 `cargo test --workspace` falla en `crates/layout/tests/replaced.rs::test_other_replaced_defaults`
 y `author_max_width_100_percent_still_caps_atomic_inline` con

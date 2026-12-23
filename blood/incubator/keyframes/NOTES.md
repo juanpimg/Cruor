@@ -1,6 +1,6 @@
 # keyframes - assumptions and decisions
 
-CSS animations data model for the Megi CSS lane: `@keyframes` parsing, the
+CSS animations data model for the Cruor CSS lane: `@keyframes` parsing, the
 `animation` shorthand and per-property value sampling. Integer arithmetic
 only, no floats. Nothing was compiled or run here: no `blood`/`cargo`
 invocation, per the task rules.

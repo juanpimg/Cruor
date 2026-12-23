@@ -5,7 +5,7 @@ Incubator module for parsing extended CSS colour syntax into the engine
 
 ## Files
 
-- `color2.blood`: the module (`namespace megi`).
+- `color2.blood`: the module (`namespace cruor`).
 - `color2_tests.blood`: `test` blocks covering the required cases. **Not run**:
   this incubator directory has no `package.blood` and no Blood compilation was
   performed (the task forbids it).
@@ -24,7 +24,7 @@ Every other top-level symbol is private and prefixed `col2_` as required.
 The module returns the engine `Color` defined in `src/raster.blood`
 (`Color { r, g, b, a }` with `Color.rgb`, `Color.rgba`, `Color.hex`,
 `Color.hexa`). It does **not** redefine `Color`: when this module is integrated
-it must live in the same `megi` package as `raster.blood`. In the isolated
+it must live in the same `cruor` package as `raster.blood`. In the isolated
 incubator directory there is no package file, so the module is intentionally
 not self-contained.
 

@@ -1,7 +1,7 @@
-# render-port: Rust `megi-render` -> Blood
+# render-port: Rust `cruor-render` -> Blood
 
-Namespace: **`megi_render`** (the oracle crate is `megi-render`; the lane
-package is `megi_render_port`). Files live at the lane root, like the other
+Namespace: **`cruor_render`** (the oracle crate is `cruor-render`; the lane
+package is `cruor_render_port`). Files live at the lane root, like the other
 `blood/lanes/*` packages.
 
 Rust oracle: `crates/render` (~24k lines of `src/` plus ~20k lines of
@@ -29,7 +29,7 @@ task); files follow the syntax of the existing `blood/` and
 | `priority.blood`, `priority_tests.blood` | `images/priority.rs` (viewport-first image ranking + decode band) |
 | `css_urls.blood`, `css_urls_tests.blood` | `pipeline/css_urls.rs` (`url(...)` absolutization in external stylesheets) |
 | `cli.blood`, `cli_tests.blood` | `cli_args.rs` + the `Args`/`CliError`/USAGE/`ScriptBudgetProfile` types and arg tests from `main.rs` |
-| `contracts.blood` | Minimal `megi_net::Url`, `megi_core::NodeId`, `megi_layout::Rect`/`LayoutBox` contracts |
+| `contracts.blood` | Minimal `cruor_net::Url`, `cruor_core::NodeId`, `cruor_layout::Rect`/`LayoutBox` contracts |
 
 Test count: 86 Blood `test` blocks (22 charset, 2 memory, 36 module path,
 4 reserved names, 5 SVG sprite, 7 image priority, 6 CSS URL, 4 CLI). Every
@@ -61,7 +61,7 @@ documented deviations below; the extra Blood-only cases are listed there too.
 - `contracts.blood` reimplements only what the ported modules read:
   - `Url`: scheme validation plus RFC 3986 path merge and dot-segment
     removal. Queries/fragments are carried verbatim; there is no IDNA,
-    percent-encoding normalization or host parsing (megi-net has the real
+    percent-encoding normalization or host parsing (cruor-net has the real
     WHATWG parser).
   - `NodeId`: index identity only (the arena generation is an arena detail
     no ported render module reads).

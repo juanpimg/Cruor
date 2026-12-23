@@ -1,7 +1,7 @@
 # media2: extended media query matching
 
 Evaluates a richer subset of `@media` conditions than `css_media.blood`
-without reusing any of its symbols. Blood 0.0.19, namespace `megi`.
+without reusing any of its symbols. Blood 0.0.19, namespace `cruor`.
 
 ## Files
 

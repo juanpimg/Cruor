@@ -137,7 +137,7 @@ def _dedup_by_id(wps: list[WorkPackage], issues: list[str] | None = None) -> lis
 
 
 def generate_wpt(root: Path, issues: list[str] | None = None) -> list[WorkPackage]:
-    """Feed WPs from the real `megi-wpt-report/1` and the legacy failure feed."""
+    """Feed WPs from the real `cruor-wpt-report/1` and the legacy failure feed."""
     out: list[WorkPackage] = []
     relative = WPT_LEGACY_REPORT
     for failure in _entries(_json(root, relative, issues), "failures", relative, issues):
@@ -199,7 +199,7 @@ def generate_js262(root: Path, issues: list[str] | None = None) -> list[WorkPack
             actual=str(failure.get("actual", "FAIL")),
             spec="spec v2 §2 — Test262 allowlist = 0",
             acceptance=f"{test} pasa en el subconjunto declarado",
-            verify_cmd="cargo test -p megi-js", metric="js262_passed",
+            verify_cmd="cargo test -p cruor-js", metric="js262_passed",
             milestone=str(failure.get("milestone", "M8")),
             impact=4, frequency=3,
         )
@@ -266,7 +266,7 @@ def generate_site(root: Path, issues: list[str] | None = None) -> list[WorkPacka
             spec="spec v2 §2 — 100/100 sitios PASS, sin console_errors",
             acceptance=f"{site.get('name', sid)} sin errores de consola y < 2,5 s",
             verify_cmd=(
-                f"cargo run --release -p megi-render -- {shlex.quote(target)} "
+                f"cargo run --release -p cruor-render -- {shlex.quote(target)} "
                 f"target/wp-site-{sid}.png --json"
             ),
             metric="sites_passed",

@@ -24,7 +24,7 @@ from pathlib import Path
 REPORT = Path("docs/status/test262.json")
 BASELINE = Path("tests/test262/baseline.json")
 ALLOWLIST = Path("tests/test262/allowlist.toml")
-SCHEMA = "megi-test262-report/1"
+SCHEMA = "cruor-test262-report/1"
 RANK = {"harness_error": 0, "NOTRUN": 1, "SKIP": 2, "TIMEOUT": 2, "FAIL": 3, "PASS": 4}
 FIELD = {"harness_error": "error", "NOTRUN": "notrun", "SKIP": "skip",
          "TIMEOUT": "timeout", "FAIL": "fail", "PASS": "pass"}

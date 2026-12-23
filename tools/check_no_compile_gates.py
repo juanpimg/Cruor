@@ -98,7 +98,7 @@ GATES: tuple[tuple[str, tuple[str, ...]], ...] = (
     ("real_site_md5", (PY, "tools/check_real_site_md5.py")),
     ("wp_generator_functions", (PY, "tools/check_wp_generator_functions.py")),
     ("agents_constraints", (PY, "tools/check_agents_constraints.py")),
-    # The real `--check` needs Chromium references and Megi captures that are
+    # The real `--check` needs Chromium references and Cruor captures that are
     # not versioned yet (#2290): wiring it here would fail on absent data and
     # fabricating either side is forbidden. Until then this named gate runs the
     # synthetic contract tests of the checker itself.

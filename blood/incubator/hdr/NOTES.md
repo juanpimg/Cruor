@@ -9,7 +9,7 @@ edit or depend on any private helper of the image module.
 
 | File | Lines | Contents |
 | --- | --- | --- |
-| `hdr.blood` | 323 | The decoder, namespace `megi`. |
+| `hdr.blood` | 323 | The decoder, namespace `cruor`. |
 | `hdr_tests.blood` | 167 | `test` blocks with handcrafted header + RGBE fixtures. |
 | `NOTES.md` | this file | Decisions and assumptions. |
 

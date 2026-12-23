@@ -1,6 +1,6 @@
-# html-port: Rust `megi-html` -> Blood
+# html-port: Rust `cruor-html` -> Blood
 
-Namespace: **`megi_html`**. Lane package `megi_html_port` (files at the lane root,
+Namespace: **`cruor_html`**. Lane package `cruor_html_port` (files at the lane root,
 like the other `blood/lanes/*` packages).
 
 Rust oracle: `crates/html` (62 `.rs` files, ~17k lines including tests).
@@ -62,7 +62,7 @@ scanner and the parser-inserted-script hook.
 lane root is not part of a workspace containing `../core-port`. Rather than
 create workspace files outside the lane, the library files of the completed
 core port (22 `.blood` files, no tests) are copied into this lane and compiled
-in the same package under their original `megi_core` namespace. They are
+in the same package under their original `cruor_core` namespace. They are
 upstream copies, not part of this port's own size accounting; the core lane
 keeps its own 120-test suite.
 
@@ -70,7 +70,7 @@ keeps its own 120-test suite.
 
 - **No `usize`.** Every index/count is `u64`.
 - **No references or lifetimes.** Public functions take owned values or
-  `mut`/`move` parameters; the tree builder owns its `megi_core.Document` and
+  `mut`/`move` parameters; the tree builder owns its `cruor_core.Document` and
   `doc.node(id)` returns owned clones. Slice returns become `Vec`.
 - **No `Rc`/`RefCell`.** The arena `Document` is the single owner; mutation is
   threaded through `mut` parameters exactly like the oracle's `&mut Document`.

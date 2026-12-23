@@ -4,7 +4,7 @@ Incubator module for WCAG 2.x contrast between engine colours.
 
 ## Files
 
-- `contrast.blood`: the module (`namespace megi`).
+- `contrast.blood`: the module (`namespace cruor`).
 - `contrast_tests.blood`: `test` blocks for the public API. **Not run**: this
   incubator directory has no `package.blood` and the task forbids compiling.
 - `NOTES.md`: this file.
@@ -45,7 +45,7 @@ returns `dark` (the second argument).
 
 `Color { r, g, b, a }` is the engine type from `src/raster.blood`. The module
 does not redefine it and has no imports: when integrated it must live in the
-same `megi` package as `raster.blood`. In this isolated incubator directory
+same `cruor` package as `raster.blood`. In this isolated incubator directory
 there is no package file, so the module is intentionally not self-contained.
 
 ## Decisions and limitations

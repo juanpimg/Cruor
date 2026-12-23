@@ -89,4 +89,4 @@ BLOOD_DB=/tmp/opencode/db-js-core4 BLOOD_JOBS=1 blood test
 - No garbage collector: heap objects and frames live for the interpreter's
   lifetime.
 - The DOM bridge is not part of this lane; `dom.blood`/`dom_shim.blood` keep
-  the interpreter's `megi.Dom` field compiling until integration.
+  the interpreter's `cruor.Dom` field compiling until integration.

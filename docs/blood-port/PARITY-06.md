@@ -1,10 +1,10 @@
 # PARITY-06 · Paridad visual de los 15 fixtures
 
 Fecha: 2026-12-23. Motor: Blood (`blood/`), compilado **una sola vez** con
-`./tools/blood1 build -o /tmp/opencode/megi-parity6` (BLOOD_JOBS=1, 19,0 s,
+`./tools/blood1 build -o /tmp/opencode/cruor-parity6` (BLOOD_JOBS=1, 19,0 s,
 salida 0). Referencia: Chrome headless (`--headless=new --disable-gpu
 --hide-scrollbars --window-size=800,2600`, perfil reutilizado). Nuestro
-render: `megi-parity6 <fixture> out.png 800`. Comparación:
+render: `cruor-parity6 <fixture> out.png 800`. Comparación:
 `blood/tools/harness/compare.py --tolerance 8` (redimensiona ambos al tamaño
 de la referencia); hojas en `/tmp/opencode/sheets-p6/sheet-<nn>.png`.
 

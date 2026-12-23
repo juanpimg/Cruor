@@ -17,7 +17,7 @@ SUITES = ROOT / "crates/browser/tests"
 SYSTEMS = ("linux", "macos", "windows")
 THREATS = {"T1", "T2", "T3", "T5", "T9", "F1"}
 VERIFY_RE = re.compile(
-    r"^cargo test -p megi-browser --test (?P<binary>[A-Za-z0-9_]+) "
+    r"^cargo test -p cruor-browser --test (?P<binary>[A-Za-z0-9_]+) "
     r"(?P<test>[A-Za-z0-9_]+) --locked$"
 )
 

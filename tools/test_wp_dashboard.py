@@ -29,8 +29,8 @@ class DashboardTests(unittest.TestCase):
 
     def test_dashboard_counts_closed_wps_from_commits(self) -> None:
         self._git("init")
-        self._git("config", "user.email", "test@megi.local")
-        self._git("config", "user.name", "Megi Test")
+        self._git("config", "user.email", "test@cruor.local")
+        self._git("config", "user.name", "Cruor Test")
         (self.root / "README.md").write_text("x\n", encoding="utf-8")
         self._git("add", ".")
         self._git("commit", "-m", "feat(wp): WP-DEPTH-m0-01 close report")
@@ -60,16 +60,16 @@ class DashboardTests(unittest.TestCase):
 
     def test_commit_mention_alone_does_not_close_a_wp(self) -> None:
         self._git("init")
-        self._git("config", "user.email", "test@megi.local")
-        self._git("config", "user.name", "Megi Test")
+        self._git("config", "user.email", "test@cruor.local")
+        self._git("config", "user.name", "Cruor Test")
         self._git("commit", "--allow-empty", "-m", "docs: mention WP-X-999 in passing")
         data = wp_dashboard.collect(self.root)
         self.assertEqual(data["closed"], 0)
 
     def test_closed_wp_requires_a_recorded_metric(self) -> None:
         self._git("init")
-        self._git("config", "user.email", "test@megi.local")
-        self._git("config", "user.name", "Megi Test")
+        self._git("config", "user.email", "test@cruor.local")
+        self._git("config", "user.name", "Cruor Test")
         self._git("commit", "--allow-empty", "-m", "feat(wp): WP-X-1 closed")
         closed_dir = self.root / "docs/work-packages"
         closed_dir.mkdir(parents=True)

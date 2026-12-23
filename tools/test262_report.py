@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Publish the honest Test262 P/T report from the real harness.
 
-The numbers are parsed from `megi-test-harness --test262` (never hand-written),
+The numbers are parsed from `cruor-test-harness --test262` (never hand-written),
 the epoch is the SHA-256 of `tests/test262/MANIFEST.json` plus its declared
 scope, and every case carries the canonical key `sha256(test + NUL + subtest)`.
 Before generating anything the vendored tree is verified against its pinned
@@ -9,7 +9,7 @@ digest (`tools/test262_pin.py`).
 
 The upstream tree is `tc39/test262` at the revision recorded in the manifest;
 the default run is a bounded subset and `--test262-full` runs the whole
-checkout named by `MEGI_TEST262_ROOT`.
+checkout named by `CRUOR_TEST262_ROOT`.
 
 Usage:
     python3 tools/test262_report.py --write
@@ -33,7 +33,7 @@ except ImportError:  # pragma: no cover - script mode
 
 STATUS_DIR = Path("docs/status")
 MANIFEST_REL = "tests/test262/MANIFEST.json"
-REPORT_SCHEMA = "megi-test262-report/1"
+REPORT_SCHEMA = "cruor-test262-report/1"
 SECTION_RE = re.compile(r"^--- Test262 (.+?) Suites \((.+)\) ---$")
 RESULT_RE = re.compile(
     r"^  \[(PASS|FAIL|TIMEOUT|NOTRUN|SKIP|harness_error)\] (.+?)(?: -- (.*))?$"
@@ -168,7 +168,7 @@ def build_report(root: Path, output: str | None = None) -> dict:
     manifest = load_manifest(root)
     if output is None:
         completed = subprocess.run(
-            ["cargo", "run", "-q", "-p", "megi-test-harness", "--", "--test262"],
+            ["cargo", "run", "-q", "-p", "cruor-test-harness", "--", "--test262"],
             cwd=root,
             capture_output=True,
             text=True,
@@ -177,7 +177,7 @@ def build_report(root: Path, output: str | None = None) -> dict:
         )
         output = completed.stdout + completed.stderr
         if completed.returncode != 0:
-            raise ValueError(f"megi-test-harness --test262 exited {completed.returncode}")
+            raise ValueError(f"cruor-test-harness --test262 exited {completed.returncode}")
     names, _passed, total = parse_summary(output)
     if len({name for name, _, _ in names}) != len(names):
         raise ValueError("harness printed a duplicate case")
@@ -225,7 +225,7 @@ def build_report(root: Path, output: str | None = None) -> dict:
             "scope": manifest["scope"],
         },
         "run_info": {
-            "harness": "megi-test-harness --test262 (native realm + upstream harness)",
+            "harness": "cruor-test-harness --test262 (native realm + upstream harness)",
             "scope": manifest["scope"],
             "source": manifest["repository"],
             "revision": manifest["revision"],

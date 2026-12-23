@@ -5,7 +5,7 @@ encoding an HTML document uses and decode it to UTF-8 without ever trapping.
 
 ## Files
 
-- `charset.blood` (429 lines) - the module, `namespace megi`.
+- `charset.blood` (429 lines) - the module, `namespace cruor`.
 - `charset_tests.blood` (131 lines) - `test` blocks for the public API. Written
   but not executed: the brief forbids running the Blood compiler or tests in
   this workspace, so the tests are the specification of the intended

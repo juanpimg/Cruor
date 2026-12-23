@@ -3,7 +3,7 @@
 Fecha: 2026-12-23. Motor: Blood (`blood/`), HEAD `e29c2632`. Referencia: Chrome
 headless 159.0.8154.112 (`--headless=new --disable-gpu --hide-scrollbars
 --window-size=800,2600`, perfil reutilizado). Nuestro render:
-`megi-parity7 <fixture> out.png 800`. Comparación:
+`cruor-parity7 <fixture> out.png 800`. Comparación:
 `blood/tools/harness/compare.py --tolerance 8` (redimensiona ambos al tamaño
 de la referencia). Hojas en `/tmp/opencode/p7/sheets/`.
 

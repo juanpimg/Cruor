@@ -1,6 +1,6 @@
 # Tolerant XML subset (`xml.blood`)
 
-A small, forgiving XML parser in Blood 0.0.19, namespace `megi`, that builds
+A small, forgiving XML parser in Blood 0.0.19, namespace `cruor`, that builds
 the engine Dom from `src/dom.blood` (`Dom.new`, `Dom.add`, `Dom.add_text`,
 `Dom.set_attr`). No imports; only `str`, `Vec`, `Option`, `Dom` and
 `std.text.from_scalar` from the standard library.

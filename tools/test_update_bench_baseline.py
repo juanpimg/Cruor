@@ -12,7 +12,7 @@ from pathlib import Path
 
 TOOL = Path(__file__).with_name("update_bench_baseline.py")
 BASE_DOC = {
-    "schema": "megi-bench-baseline-v1",
+    "schema": "cruor-bench-baseline-v1",
     "round": 36,
     "commit": "a080249",
     "rows": [{"name": "old-row", "group": "css", "median_ms": 1.5}],
@@ -21,7 +21,7 @@ BASE_DOC = {
 
 def bench_doc(median: float, commit: str = "abc1234") -> dict:
     return {
-        "schema": "megi-bench-v1",
+        "schema": "cruor-bench-v1",
         "commit": commit,
         "worktree_dirty": False,
         "rustc": "rustc 1.99.1",

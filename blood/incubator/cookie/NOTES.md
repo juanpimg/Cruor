@@ -5,7 +5,7 @@ Pure string/integer code: no clock, no network, no Dom.
 
 ## Files
 
-- `cookie.blood` - the module (namespace `megi`).
+- `cookie.blood` - the module (namespace `cruor`).
 - `cookie_tests.blood` - `test` blocks; not run in this batch.
 - `NOTES.md` - this file.
 

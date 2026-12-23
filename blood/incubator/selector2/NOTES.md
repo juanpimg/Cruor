@@ -7,7 +7,7 @@ compiled or run (the exercise forbids invoking blood/cargo/tests).
 
 ## Files
 
-- `selector2.blood` - the module (`namespace megi`).
+- `selector2.blood` - the module (`namespace cruor`).
 - `selector2_tests.blood` - `test` blocks, written but not executed.
 - `NOTES.md` - this file.
 

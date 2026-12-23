@@ -1,7 +1,7 @@
 # httpdate
 
 HTTP-date handling over Unix milliseconds, UTC, in pure Blood (namespace
-`megi`, no imports). It parses the three date formats RFC 9110 section 5.6.7
+`cruor`, no imports). It parses the three date formats RFC 9110 section 5.6.7
 requires a recipient to accept and always formats as IMF-fixdate.
 
 ## Files

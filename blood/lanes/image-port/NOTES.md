@@ -1,7 +1,7 @@
-# image-port: Rust `megi-image` -> Blood
+# image-port: Rust `cruor-image` -> Blood
 
-Namespace: **`megi_image`** (the oracle crate is `megi-image`; the lane package
-is `megi_image_port`). Files live at the lane root, like the other
+Namespace: **`cruor_image`** (the oracle crate is `cruor-image`; the lane package
+is `cruor_image_port`). Files live at the lane root, like the other
 `blood/lanes/*` packages.
 
 This lane is a **partial** port of `crates/image` (20,026 Rust lines across

@@ -1,6 +1,6 @@
 # js-core3: a JavaScript subset interpreter in Blood
 
-A tree-walking JavaScript interpreter written in Blood, part of the Megi
+A tree-walking JavaScript interpreter written in Blood, part of the Cruor
 engine migration. It covers the language core (expressions, statements,
 functions, closures, prototypes, exceptions) plus classes, arrows, templates,
 for-in/of, property accessors and JSON.

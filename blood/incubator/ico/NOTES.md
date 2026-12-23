@@ -6,7 +6,7 @@ integrated into `blood/src/`.
 
 ## Files
 
-- `ico.blood` - the decoder (namespace `megi`, 198 lines).
+- `ico.blood` - the decoder (namespace `cruor`, 198 lines).
 - `ico_tests.blood` - test blocks with handcrafted hex fixtures (90 lines,
   not run in this workspace).
 - `NOTES.md` - this document.
@@ -40,7 +40,7 @@ integrated into `blood/src/`.
 
 ## Assumptions and decisions
 
-- The file is meant to live in the `megi` package beside `image.blood` and
+- The file is meant to live in the `cruor` package beside `image.blood` and
   `png_dec.blood`, so `Image`, `Bad` and `decode_png` resolve at package
   scope. `image.blood` already calls `decode_png` across files, so `priv`
   there is package-private. If the incubator is compiled as its own package,

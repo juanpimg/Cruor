@@ -5,7 +5,7 @@ reuses the coverage idea of `src/round.blood` but has its own helpers.
 
 ## Files
 
-- `rborder.blood` - the module (`namespace megi`).
+- `rborder.blood` - the module (`namespace cruor`).
 - `rborder_tests.blood` - `test` blocks. **Not run** here: this workspace has
   no compiler and the task forbids compiling or running tests.
 

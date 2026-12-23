@@ -5,7 +5,7 @@
 ## Contexto
 
 `deslop-please` detectó un único hallazgo nuevo sobre la deuda congelada en
-`.deslop-please.allow`: el SCC gigante de `megi-js` pasó de 385 a 408 miembros.
+`.deslop-please.allow`: el SCC gigante de `cruor-js` pasó de 385 a 408 miembros.
 La causa no fue `events`, sino el WP que añadió
 `runtime::gap_apis::canvas_paths` (23 funciones nuevas) después de la línea base
 de la auditoría: `canvas.rs` (dentro del SCC) llama a esas funciones y cada una
@@ -41,7 +41,7 @@ creación de superficie, `handle_for`, mutación/lectura de superficie y snapsho
 
 ## Consecuencias para el DAG y la auditoría
 
-- **DAG de crates: sin cambios.** Todo ocurre dentro de `megi-js`; no hay
+- **DAG de crates: sin cambios.** Todo ocurre dentro de `cruor-js`; no hay
   edges nuevos entre crates y `tools/check_arch.py` no requiere actualización.
 - El SCC pasa de 408 a **368 miembros**, todos incluidos en la entrada ya
   permitida de `.deslop-please.allow`. El allowlist **no se ha tocado**: una

@@ -1,4 +1,4 @@
-# Megi in Blood
+# Cruor in Blood
 
 The new engine, written in Blood. It lives beside the Rust engine until the
 cutover; nothing here compiles Rust.

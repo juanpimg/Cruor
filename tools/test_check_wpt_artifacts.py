@@ -40,7 +40,7 @@ class ValidateTests(unittest.TestCase):
         self._write(
             "docs/status/wpt.json",
             {
-                "schema": "megi-wpt-report/1",
+                "schema": "cruor-wpt-report/1",
                 "epoch": {"wpt_revision": SHA, "manifest_sha256": MANIFEST_HASH},
                 "counts": {"pass": 2, "fail": 0},
             },
@@ -84,7 +84,7 @@ class ValidateTests(unittest.TestCase):
         self._write(
             "docs/status/wpt.json",
             {
-                "schema": "megi-wpt-report/1",
+                "schema": "cruor-wpt-report/1",
                 "epoch": {"wpt_revision": "b" * 40, "manifest_sha256": MANIFEST_HASH},
                 "counts": {"pass": 2, "fail": 0},
             },
@@ -96,7 +96,7 @@ class ValidateTests(unittest.TestCase):
         self._write(
             "docs/status/wpt.json",
             {
-                "schema": "megi-wpt-report/1",
+                "schema": "cruor-wpt-report/1",
                 "epoch": {"wpt_revision": SHA, "manifest_sha256": MANIFEST_HASH},
                 "counts": {"pass": 1, "fail": 0},
             },

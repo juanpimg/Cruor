@@ -1,7 +1,7 @@
 # js-core lane
 
 A small JavaScript-subset interpreter written in Blood, as the starting point
-of the Megi JavaScript engine. Package `megi_js_core`, namespace `js`.
+of the Cruor JavaScript engine. Package `cruor_js_core`, namespace `js`.
 
 ## Modules
 

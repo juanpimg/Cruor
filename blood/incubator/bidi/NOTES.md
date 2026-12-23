@@ -1,7 +1,7 @@
 # bidi: simplified Unicode Bidirectional Algorithm
 
 One-paragraph bidirectional resolution for text runs, after UAX #9. Blood
-0.0.19, namespace `megi`.
+0.0.19, namespace `cruor`.
 
 ## Files
 
@@ -86,7 +86,7 @@ NSM=8 BN=9 ON=10 WS=11`. `bidi_levels` normalises any code above 11 to `ON`.
 
 ## Assumptions
 
-- The module is compiled inside the `megi` namespace next to the rest of the
+- The module is compiled inside the `cruor` namespace next to the rest of the
   engine; it has no imports and needs no `std` types.
 - Input classes come from `bidi_class` or any other source using the same
   encoding; unknown codes are treated as ON rather than trapping.

@@ -1,4 +1,4 @@
-# Plan de reemplazo total: Megi (Rust) → Blood (100 %)
+# Plan de reemplazo total: Cruor (Rust) → Blood (100 %)
 
 > Objetivo: eliminar el árbol Rust y usar Blood como único motor, pasando la barra
 > de producción del spec §2. Sin fechas ni calendario: hitos con puertas de aceptación.
@@ -61,7 +61,7 @@ Workstreams paralelos (tandas de 2–3 agentes, sin compilar):
 - WS-A15: bench-port + harness-port → src/bench_*, src/harness_*.
 - WS-A16: rune-port → src/rune_* (solo pure).
 
-Cada WS: copiar archivos, ajustar namespace a `megi` o al correspondiente, fixear
+Cada WS: copiar archivos, ajustar namespace a `cruor` o al correspondiente, fixear
 errores de compilación, reportar. Yo compilo una sola vez por tanda.
 
 ### H-B — Conformance completa

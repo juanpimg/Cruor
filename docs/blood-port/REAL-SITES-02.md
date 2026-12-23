@@ -2,12 +2,12 @@
 
 Fecha: 2026-12-23. Mismo método que REAL-SITES-01: las 6 URLs se bajan con
 `curl -L` (UA de Chrome), se renderizan con
-`/tmp/opencode/megi-real2 <html> ours-N.png 800` (página completa, 120 s de
+`/tmp/opencode/cruor-real2 <html> ours-N.png 800` (página completa, 120 s de
 límite), se captura la referencia con Chrome headless
 (`--headless=new --window-size=800,2400 --hide-scrollbars`), se recortan las
 filas uniformes finales con PIL y se comparan con `compare.py` (tolerancia 10).
 Hojas en `/tmp/opencode/real2/sheet-N.png`. Un solo build de Blood:
-`blood1 build -o /tmp/opencode/megi-real2` → exit 0.
+`blood1 build -o /tmp/opencode/cruor-real2` → exit 0.
 
 Descargas: 6/6 con HTTP 200. Redirecciones finales: `example.com/`,
 `en.wikipedia.org/wiki/HTML`, `news.ycombinator.com/`, `rust-lang.org/`

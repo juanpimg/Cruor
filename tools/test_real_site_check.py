@@ -336,8 +336,8 @@ class FailureReasonTests(unittest.TestCase):
 
 
 class RenderCommandTests(unittest.TestCase):
-    def test_render_one_invokes_real_megi_render_package(self) -> None:
-        # #1831: the package was renamed to `megi-render` in the modular split;
+    def test_render_one_invokes_real_cruor_render_package(self) -> None:
+        # #1831: the package was renamed to `cruor-render` in the modular split;
         # invoking `-p render` makes every site fail with "package not found".
         fake = mock.Mock(returncode=0, stdout='{"display_items": 1, "warnings": [], "status": 200}', stderr="")
         with tempfile.TemporaryDirectory() as root:
@@ -346,7 +346,7 @@ class RenderCommandTests(unittest.TestCase):
                     Path(root), {"id": "hn", "name": "HN", "snapshot": "hn.html"}, live=False
                 )
         command = run.call_args.args[0]
-        self.assertEqual(command[command.index("-p") + 1], "megi-render")
+        self.assertEqual(command[command.index("-p") + 1], "cruor-render")
         self.assertEqual(result["result"], "PASS")
 
 
@@ -361,7 +361,7 @@ class ReleaseFlagTests(unittest.TestCase):
         return prefix + [
             "-q",
             "-p",
-            "megi-render",
+            "cruor-render",
             "--",
             "snap.html",
             "docs/status/real-sites/x.png",
@@ -400,7 +400,7 @@ class ReleaseFlagTests(unittest.TestCase):
                 rc = real_site_check.main(["--release", "--root", root])
         self.assertEqual(rc, 0)
         command = run.call_args.args[0]
-        self.assertEqual(command[:6], ["cargo", "run", "--release", "-q", "-p", "megi-render"])
+        self.assertEqual(command[:6], ["cargo", "run", "--release", "-q", "-p", "cruor-render"])
         self.assertNotIn("--release", command[command.index("--") + 1 :])
 
     def test_live_defaults_to_release_and_debug_opts_out(self) -> None:
