@@ -2462,8 +2462,8 @@ Medición dedicada intercalada de 30 pares en IANA contra `render-r84`
 total −6,93 mediana. Pasada de corpus contra `render-r84`: **0/100** píxeles
 distintos, corpus `layout` −0,10 ms mediana / −0,25 medio, IANA `layout`
 −6,36 ms mediana y total −14,47 ms en esa pasada; Tokio píxeles idénticos
-(tiempos con ruido al alza en esa pasada). Tests: `megi-layout --lib`
-**29/29** (incluye el nuevo), `megi-render --lib` **197/197**;
+(tiempos con ruido al alza en esa pasada). Tests: `cruor-layout --lib`
+**29/29** (incluye el nuevo), `cruor-render --lib` **197/197**;
 `check_arch.py` OK (helpers en `block/intrinsic/additive.rs`).
 
 ### Ronda 83: core — arena sin nodos tumba y `append_text` sin re-resoluciones
@@ -2482,8 +2482,8 @@ Medición dedicada intercalada de 30 pares en IANA contra `render-r85`:
 `decode_parse` pareado **−2,44 ms** mediana / **−3,25** medio. Pasada de
 corpus contra `render-r85`: **0/100** píxeles distintos, corpus
 `decode_parse` −0,04 ms mediana / −1,53 medio, IANA `decode_parse` −2,37 ms
-mediana en esa pasada; IANA y tokio píxeles idénticos. Tests: `megi-core` y
-`megi-html` completos OK, `megi-render --lib` **197/197**; `check_arch.py` OK.
+mediana en esa pasada; IANA y tokio píxeles idénticos. Tests: `cruor-core` y
+`cruor-html` completos OK, `cruor-render --lib` **197/197**; `check_arch.py` OK.
 
 ### Ronda 84: CLI — salida inmediata tras escribir (sin teardown de destructores)
 
@@ -2501,7 +2501,7 @@ contra `render-r85`: IANA **−63,62 ms** mediana pareada / **−67,69** medio
 allí es arranque de proceso, ~8 ms medidos con `--help`). Pasada interna
 contra `render-r85`: **0/100** píxeles distintos en corpus, IANA/tokio
 idénticos, fases internas neutras como se esperaba. Tests:
-`megi-render --lib` **197/197** + binario 11/11; `check_arch.py` OK.
+`cruor-render --lib` **197/197** + binario 11/11; `check_arch.py` OK.
 
 ### Ronda 85: measurer — tabla abierta de avances (un probe por hit)
 
@@ -2521,7 +2521,7 @@ anterior: `layout` pareado **−2,55 ms** mediana / **−3,25** medio, total
 −5,58 ms mediana. Pasada de corpus: **0/100** píxeles distintos, corpus
 `layout` −0,10 ms mediana (páginas pequeñas miden poco), IANA `layout`
 −2,69 ms mediana en esa pasada; tokio píxeles idénticos. Tests:
-`megi-layout --lib` **29/29**, `megi-render --lib` **197/197**;
+`cruor-layout --lib` **29/29**, `cruor-render --lib` **197/197**;
 `check_arch.py` OK. De paso se retira un import sin uso en
 `block/intrinsic.rs` arrastrado de la Ronda 82.
 
@@ -2538,7 +2538,7 @@ layout) queda dentro del ruido de la máquina: dedicada de 30 pares en IANA
 `layout` −0,53 ms mediana / −1,68 medio; pasada de corpus **0/100** píxeles
 distintos con layout plano (−0,04/+0,08) e IANA/tokio idénticos. Se conserva
 por ser estrictamente menos trabajo por medida sin cambio semántico. Tests:
-`megi-layout --lib` **29/29**, `megi-render --lib` **197/197**;
+`cruor-layout --lib` **29/29**, `cruor-render --lib` **197/197**;
 `check_arch.py` OK (`split_long_words` se mueve a
 `inline/line_breaking/split_words.rs` por el límite de líneas).
 
@@ -2560,8 +2560,8 @@ anterior: `layout` pareado **−3,53 ms** mediana / −2,00 medio. Pasada de
 corpus: **0/100** píxeles distintos, IANA `layout` −6,33 ms mediana en esa
 pasada, corpus plano (páginas pequeñas apenas usan el caché); tokio
 idéntico. El diff contra Chrome/Firefox no cambia (iana 14,49%/15,15% de
-píxeles, tokio 16,92%/17,57%, example 1,33% en ambos — salida Megi idéntica
-a la captura previa). Tests: `megi-layout --lib` **29/29**, `megi-render
+píxeles, tokio 16,92%/17,57%, example 1,33% en ambos — salida Cruor idéntica
+a la captura previa). Tests: `cruor-layout --lib` **29/29**, `cruor-render
 --lib` **197/197**; `check_arch.py` OK.
 
 ### Ronda 88: PNG — conteo de runs SWAR y filtro Sub sin zero-fill
@@ -2580,8 +2580,8 @@ con el mismo md5, y salida de píxeles idéntica en corpus (0/100) e IANA/tokio.
 Medición dedicada intercalada de 30 pares en IANA (el efecto vive solo en el
 total): **−4,80 ms** mediana pareada en la primera muestra y **−3,69 ms** en
 la segunda (medias −1,59/−6,32), con las fases internas planas como se
-esperaba. Tests: `megi-raster` completo OK (incluidos goldens byte a byte),
-`megi-render --lib` **197/197**; `check_arch.py` OK.
+esperaba. Tests: `cruor-raster` completo OK (incluidos goldens byte a byte),
+`cruor-render --lib` **197/197**; `check_arch.py` OK.
 
 ### Ronda 89: core/parser — `append_fresh_child` para inserciones del tree builder
 
@@ -2600,8 +2600,8 @@ Medición dedicada intercalada de 30 pares en IANA: `decode_parse` pareado
 `decode_parse` −7,73 ms mediana y **0/100** píxeles distintos (corpus plano:
 las páginas pequeñas insertan pocos elementos). IANA/tokio píxeles
 idénticos; el diff contra Chrome/Firefox no cambia (iana 14,49%/15,15% de
-píxeles, salida idéntica a la captura Megi previa). Tests: `megi-core` y
-`megi-html` completos OK, `megi-render --lib` **197/197**; `check_arch.py` OK.
+píxeles, salida idéntica a la captura Cruor previa). Tests: `cruor-core` y
+`cruor-html` completos OK, `cruor-render --lib` **197/197**; `check_arch.py` OK.
 
 ### Ronda 90: layout — fast-exit en `replaced_content_size` sin nada especificado
 
@@ -2615,8 +2615,8 @@ menor por construcción y salida idéntica verificada.
 Medición dedicada intercalada de 30 pares en IANA: `layout` −0,16 ms
 mediana / +1,60 medio (primera muestra, dentro del ruido); en la pasada de
 corpus, IANA `layout` −2,23 ms mediana. Corpus **0/100** píxeles distintos,
-IANA/tokio idénticos. Tests: `megi-layout --lib` **29/29**,
-`megi-render --lib` **197/197**; `check_arch.py` OK.
+IANA/tokio idénticos. Tests: `cruor-layout --lib` **29/29**,
+`cruor-render --lib` **197/197**; `check_arch.py` OK.
 
 ### Ronda 91: raster — refresco LRU de la caché de máscaras con umbral
 
@@ -2635,7 +2635,7 @@ mediana −0,01 ms, media −1,52 ms) — dentro del ruido; el coste del `BTreeM
 por hit estaba sobreestimado. Corpus **0/100** píxeles distintos, IANA/tokio
 idénticos. Se conserva como trabajo estrictamente menor por hit (sin
 `remove`/`insert`/clonado en el camino caliente), documentado como neutro.
-Tests `megi-raster --lib` (mask_cache) OK.
+Tests `cruor-raster --lib` (mask_cache) OK.
 
 ### Ronda 92: layout — imagen rota como replaced 16×16 y strut por modo de documento
 
@@ -2646,7 +2646,7 @@ capturados en ambos motores (bandas de tinta a ±1px):
    replaced con intrínseco de 16×16 (su icono de imagen rota, de tamaño fijo);
    con `alt=""` exacto el intrínseco es 0×0; con `width`/`height` de atributo
    se pliega a ese tamaño con el ratio 1:1 del icono (`width="40"` → 40×40).
-   CSS especificado sigue ganando vía el sizing replaced normal. Megi la
+   CSS especificado sigue ganando vía el sizing replaced normal. Cruor la
    convertía en caja inline con un espacio-em como sustituto del icono
    (línea de strut, ~18px a 16px de fuente, ignorando atributos y CSS). Con
    texto `alt` visible se mantiene la caja inline con la etiqueta actual
@@ -2674,7 +2674,7 @@ Blink, ~0,5px por línea de icono × 8 floats); iana 14,49% → 14,68%
 con la brecha de fuente serif dominando); example idéntico (0,00%).
 Corpus: 51/100 páginas cambian píxeles por diseño (iconos rotos en todas
 partes); tiempos neutros (layout pareado +0,03 ms mediana). Tests:
-`megi-layout` completo y `megi-render --lib` **197/197** OK;
+`cruor-layout` completo y `cruor-render --lib` **197/197** OK;
 `check_arch.py` OK (la primera pasada de `format_line` se extrajo a
 `inline/format_line/extents.rs` y `finalize_layout_metadata` a
 `metadata.rs` para cumplir el tope de 500 líneas). Limitación conocida:
@@ -2699,7 +2699,7 @@ Corpus: solo 2/100 páginas cambian píxeles (`example.html`,
 `zig_learn.html`, ambas con pilas `system-ui`). Coste: la fase `fonts`
 sube ~+2,4 ms medianos en páginas pequeñas del corpus (parseo de dos caras
 más al arrancar); total pareado neutro dentro del ruido. Tests:
-`megi-fonts`, `megi-layout --lib`, `megi-render --lib` (197/197) y los de
+`cruor-fonts`, `cruor-layout --lib`, `cruor-render --lib` (197/197) y los de
 paridad visual HN/rust_launch OK; `check_arch.py` OK.
 
 ### Ronda 94: raster — claves fingerprint u128 en las cachés de texto
@@ -2718,7 +2718,7 @@ pareada **−0,33/−0,42 ms** y media −0,39/−0,52 ms en ambas (dirección
 consistente); corpus raster −0,14/−0,30 ms. Corpus **0/100** píxeles
 distintos, IANA/tokio idénticos. Es una ganancia pequeña pero repetida en
 tres pasadas, más la eliminación de ~12k allocs por render. Tests
-`megi-raster --lib` OK; clippy limpio.
+`cruor-raster --lib` OK; clippy limpio.
 
 ### Ronda 95: layout — texto inline (≤24B) en las slots de la caché de advances
 
@@ -2732,7 +2732,7 @@ idénticos por construcción.
 Medición pareada en IANA (30 pares, dos muestras): fase `layout` mediana
 pareada **−1,80/−0,91 ms** y media −7,90/−2,77 ms (dirección consistente;
 la magnitud exacta queda dentro del ruido del host). Corpus **0/100**
-píxeles distintos, IANA/tokio idénticos. Tests `megi-layout --lib` OK
+píxeles distintos, IANA/tokio idénticos. Tests `cruor-layout --lib` OK
 (incluye test de frontera 24/25 bytes); clippy limpio.
 
 ### Ronda 96: layout — hints de ancho de palabras de la fase intrínseca para celdas planas
@@ -2760,7 +2760,7 @@ sondas de la fase B eran hits baratos: la ganancia real es ~0,3–1 ms,
 consistente en mediana. Corpus **0/100** píxeles distintos (los anchos
 reutilizados son bit-idénticos en las 100 páginas), IANA/tokio idénticos.
 Se conserva como trabajo estrictamente menor con salida idéntica
-verificada. Tests `megi-layout` completo y `megi-render --lib` 197/197
+verificada. Tests `cruor-layout` completo y `cruor-render --lib` 197/197
 OK; `check_arch.py` OK (captions extraídas a `legacy/captions.rs`).
 
 ### Ronda 97: layout — hit de CellCache en una sola caminata con fingerprint u128
@@ -2779,7 +2779,7 @@ bytes.
 
 Medición pareada en IANA (30 pares, dos muestras): fase `layout` mediana
 pareada **−2,71/−3,33 ms** y media −3,40/−6,17 ms. Corpus **0/100**
-píxeles distintos, IANA/tokio idénticos. Tests `megi-layout` completo OK.
+píxeles distintos, IANA/tokio idénticos. Tests `cruor-layout` completo OK.
 Siguiente palanca en la misma tabla, ya medida: el bucket skip/col0
 (47,7 ms) — un fast path estrecho para celdas anidadas de una línea
 replicando `tokenize`+`format_line` en el subconjunto (riesgo alto: el
@@ -2797,7 +2797,7 @@ comprobación. Se elimina; el merge queda solo por identidad de `Arc`.
 Medición pareada en IANA (30 pares, dos muestras): fase `layout` mediana
 pareada **−1,06/−0,52 ms** (medias −2,09/+0,25). Corpus **0/100** píxeles
 distintos, IANA/tokio idénticos (los fragmentos que ya no se fusionan se
-pintan en las mismas posiciones). Tests `megi-layout` completo OK.
+pintan en las mismas posiciones). Tests `cruor-layout` completo OK.
 
 Contexto medido para la siguiente palanca (sin cambio de código): el
 bucket skip/col0 de la fase B (1619 celdas, 47,7 ms) se reparte por
@@ -2825,8 +2825,8 @@ idénticos por construcción.
 Medición pareada en IANA (30 pares, tres muestras): `decode_parse`
 mediana pareada **−5,59 / +1,33 / −6,25 ms** (la intermedia coincide con
 un pico de carga del host; medias −5,67/+1,82/−7,75). Corpus 0/100
-píxeles distintos, IANA/tokio idénticos. Tests `megi-core` (95) y
-`megi-html --lib` OK.
+píxeles distintos, IANA/tokio idénticos. Tests `cruor-core` (95) y
+`cruor-html --lib` OK.
 
 ### Ronda 101: html — valores de atributo en UTF-16 directo desde el tokenizer
 
@@ -2844,8 +2844,8 @@ Semántica idéntica: mismas unidades, mismo orden, mismos límites.
 
 Medición pareada en IANA (30 pares, dos muestras): `decode_parse`
 mediana pareada **−5,24/−6,08 ms** (medias −7,31/−6,15). Corpus **0/100**
-píxeles distintos, IANA/tokio idénticos. Tests `megi-html` completos y
-`megi-core` OK; clippy limpio en ambos crates.
+píxeles distintos, IANA/tokio idénticos. Tests `cruor-html` completos y
+`cruor-core` OK; clippy limpio en ambos crates.
 
 ### Ronda 102: html — reserva inicial del vector de atributos en start tags
 
@@ -2861,7 +2861,7 @@ Medición pareada en IANA (30 pares, dos muestras): `decode_parse`
 mediana pareada **−0,87/−1,97 ms** (medias −2,06/−3,75). Corpus **0/100**
 píxeles distintos, IANA/tokio idénticos. Es una ganancia pequeña pero
 repetida en ambas muestras, a costa de una asignación para los tags sin
-atributos. Tests `megi-html` completos OK.
+atributos. Tests `cruor-html` completos OK.
 
 ### Ronda 103: raster — rasterización fraccional real de glifos (fin del resampling lineal)
 
@@ -2881,8 +2881,8 @@ Medido contra las capturas de Chrome 159: example **1,05% → 0,88%**
 sube ~+2,9ms medianos (hasta 4 rasterizaciones por glifo/tamaño frente a
 1 + resamples; la caché de máscaras de proceso las amortiza entre
 frames). Corpus: las 100 páginas cambian píxeles por diseño (todo el
-texto con orígenes fraccionarios). Tests `megi-fonts`, `megi-raster
---lib`, `megi-render --lib` (197/197) y paridad visual HN OK sin tocar
+texto con orígenes fraccionarios). Tests `cruor-fonts`, `cruor-raster
+--lib`, `cruor-render --lib` (197/197) y paridad visual HN OK sin tocar
 goldens. Sigue sin hinting: el techo restante es el snap de stems de
 Skia, inalcanzable sin un rasterizador con hinting (ab_glyph no lo
 provee).
@@ -2929,7 +2929,7 @@ a una salida píxel-idéntica. Suites core/html/css/layout/paint/display/
 raster/render/js/browser/webview en verde; `check_arch` sin violaciones
 tras extraer `name_pool.rs` y `selector/chunk2/sibling_table.rs`.
 
-### Ronda 106: fonts — Y-autohint ópt-in de stems horizontales (`MEGI_AUTOHINT_Y`)
+### Ronda 106: fonts — Y-autohint ópt-in de stems horizontales (`CRUOR_AUTOHINT_Y`)
 
 Primer incremento del rasterizador con hinting, en Rust seguro (sin FFI):
 `crates/fonts/src/autohint.rs` detecta aristas casi-horizontales del contorno
@@ -2938,7 +2938,7 @@ mapa monótono lineal a trozos para llevar cada borde de stem a filas enteras
 (conservando la altura redondeada del stem). La rasterización replica
 exactamente la de `OutlinedGlyph::draw` con `ab_glyph_rasterizer` (ya en el
 árbol como dependencia transitiva de `ab_glyph`; ahora directa en
-`megi-fonts`). Opt-in: sin la variable, la ruta es la original y los goldens
+`cruor-fonts`). Opt-in: sin la variable, la ruta es la original y los goldens
 quedan byte-idénticos.
 
 Validación vs capturas Chrome (1024×768, sin red/scripts):
@@ -2952,9 +2952,9 @@ Validación vs capturas Chrome (1024×768, sin red/scripts):
 Mejora consistente pero pequeña (~0,1–0,2 pp). Coste medido en IANA
 (10 pares): fase `raster` **+0,89 ms** de mediana. Decisión: se mantiene
 **opt-in**, no por defecto: la ganancia no compensa ~1 ms de raster ni el
-cambio masivo de goldens que exigiría activarlo. Tests de `megi-fonts`
+cambio masivo de goldens que exigiría activarlo. Tests de `cruor-fonts`
 (35, dos nuevos: snapping de un stem fraccional y no-op con stem alineado)
-y `megi-render` (197) en verde; clippy limpio; `check_arch` OK.
+y `cruor-render` (197) en verde; clippy limpio; `check_arch` OK.
 
 Extensión probada y descartada: incluir también los extremos horizontales
 de curvas Quad/Cubic como aristas de stem. Medidos los diffs vs Chrome en
@@ -2982,7 +2982,7 @@ Mejora neta (2 de 3 páginas; tokio +0,006 pp, ~50 píxeles, dentro del
 ruido de cuantización). Se mantiene **opt-in**: con la variable desactivada
 la salida es byte-idéntica a la R106 (md5 verificado), goldens intactos.
 Las métricas OS/2 se parsean por glifo solo cuando la variable está activa
-(si se promoviera habría que cachearlas). `megi-fonts` 35 tests en verde,
+(si se promoviera habría que cachearlas). `cruor-fonts` 35 tests en verde,
 clippy limpio, `check_arch` OK.
 
 Corrección posterior (R108): un test de integración a nivel de glifo
@@ -2995,7 +2995,7 @@ Nuevos diffs vs Chrome: example **0,8416%** (oscuro 0,5984), iana
 **13,5466%** (9,9743), tokio 12,4163% (11,5663; +0,03 pp frente a la R106,
 el único que empeora). Neto mejor que R106 y que R107. Desactivada la
 variable, la salida sigue byte-idéntica (md5), goldens intactos;
-`megi-fonts` 36 tests en verde, clippy limpio, `check_arch` OK.
+`cruor-fonts` 36 tests en verde, clippy limpio, `check_arch` OK.
 
 R109: blue zones completas y métricas cacheadas. Se añaden baseline y
 descendente a las filas alineadas (antes solo x-height y cap-height) y las
@@ -3037,7 +3037,7 @@ Contrapartida horizontal del snapping Y: en `autohint/x.rs` (submódulo para
 respetar el tope de líneas) se emparejan aristas verticales de segmentos
 rectos y se deforma la coordenada x con el mismo mapa monótono, de modo que
 el ancho de los stems verticales pasa a píxeles enteros. Se aplica junto al
-Y bajo la misma variable `MEGI_AUTOHINT_Y`.
+Y bajo la misma variable `CRUOR_AUTOHINT_Y`.
 
 Diffs vs Chrome (1024×768; oscuro >16 entre paréntesis):
 
@@ -3050,7 +3050,7 @@ Diffs vs Chrome (1024×768; oscuro >16 entre paréntesis):
 Suma neta 26,22 vs 26,73: mejora clara, concentrada en iana (−0,47 pp);
 example empeora (+0,02 pp) y en tokio mejora el total pero empeora el
 oscuro, documentado. Desactivada la variable, la salida es byte-idéntica
-(md5 verificado), goldens intactos. `megi-fonts` 36 tests en verde.
+(md5 verificado), goldens intactos. `cruor-fonts` 36 tests en verde.
 
 R114 probado y descartado: emparejamiento de stems por winding number
 (intervalos donde la dirección acumulada deja cero y vuelve) en lugar del
@@ -3069,17 +3069,17 @@ TrueType o fitting con métricas de fuente), no más constraints.
 
 ### Fidelidad frente a otros navegadores (medido, sin cambio de código)
 
-Capturas a 1024×768 de Megi, Chrome 159 y Firefox 153 ESR sobre iana/tokio/
+Capturas a 1024×768 de Cruor, Chrome 159 y Firefox 153 ESR sobre iana/tokio/
 example (sin red útil: los subrecursos externos fallan en ambos motores), y
 tiempos in-page de Chrome vía CDP (excluyen el arranque del proceso):
 
-| Página | Megi vs Chrome | Megi vs Firefox | Chrome loadEnd | Chrome first-paint | Megi interno |
+| Página | Cruor vs Chrome | Cruor vs Firefox | Chrome loadEnd | Chrome first-paint | Cruor interno |
 |---|---:|---:|---:|---:|---:|
 | iana | 14,49% difieren | 15,15% | 4 730 ms | 936 ms | ~575 ms |
 | tokio | 16,92% | 17,57% | 625 ms | — | ~62 ms |
 | example | 1,33% | 1,35% | 237 ms | — | ~36 ms |
 
-Experimentos que acotan la causa: `--system-fonts` en Megi no cambia iana/
+Experimentos que acotan la causa: `--system-fonts` en Cruor no cambia iana/
 tokio (0,00% vs bundled) y mejora example (1,33% → 1,05% vs Chrome); Chrome
 con `--disable-javascript` es idéntico pixel a pixel a Chrome con JS en las
 tres páginas. El perfil por bandas y la búsqueda de desplazamiento (±4 px)
@@ -3095,13 +3095,13 @@ píxeles oscuros de texto, el 98,7% (iana) y 98,6% (tokio) de ellos difieren
 posiciones de glifo), la brecha dominante.
 
 Corrección posterior (diagnóstico por bandas y probes mínimos, Ronda 92):
-la banda del h1 de iana mide 265px de tinta en Chrome y 266px en Megi
+la banda del h1 de iana mide 265px de tinta en Chrome y 266px en Cruor
 (Liberation Serif Bold en ambos, verificado con un probe UA mínimo) — la
 cifra de 300px era una medición errónea de otra banda. La diferencia real
-en iana es vertical: el h1 está 69px más abajo en Megi porque con
-`--no-scripting` Megi renderiza el banner del `<noscript>` de la página y
+en iana es vertical: el h1 está 69px más abajo en Cruor porque con
+`--no-scripting` Cruor renderiza el banner del `<noscript>` de la página y
 Chrome headless no lo renderiza ni con `--disable-javascript` (captura
-idéntica, 0,00%); con scripting activado en Megi (scripts externos
+idéntica, 0,00%); con scripting activado en Cruor (scripts externos
 bloqueados por `--no-network`) el diff baja a 13,04%. La causa dominante
 del 98% de píxeles oscuros distintos en tokio era el desplazamiento dy
 de −16px por las líneas de imagen rota (Ronda 92: dy residual −4px) y en
@@ -3126,7 +3126,7 @@ con suelo comparable al de Firefox-vs-Chrome (19,1% de píxeles oscuros).
   lejos del objetivo. Descartado sin implementar; solo un `NameId` real
   (rediseño de la API de `Attribute`) eliminaría el hashing.
 - **SSO en `Attribute`/`ElementData` (SmallString ≤22B)**: se introdujo
-  `megi_core::SmallString` (inline ≤22B, heap en caso contrario) para
+  `cruor_core::SmallString` (inline ≤22B, heap en caso contrario) para
   `local_name` de elemento/atributo y los buffers de nombre del tokenizer
   (`PendingTag.name`/`current_attr_name`, `Token.name`), con
   comparaciones por bytes sin validación en los sitios calientes

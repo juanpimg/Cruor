@@ -40,7 +40,7 @@ Autorizar **`accesskit` 0.25.x** (y sus adaptadores de plataforma `accesskit_uni
   y nunca reenvían el resto (patrón `TreeUpdate` de AccessKit con caché central, el
   mismo que usa Servo). Añadir o quitar un hijo refresca el nodo padre porque su
   lista de hijos forma parte del nodo.
-- Pendiente: el backend AccessKit **feature-gateado en `megi-rune`**. El shell
+- Pendiente: el backend AccessKit **feature-gateado en `cruor-shell`**. El shell
   construirá `AccessibilityTree::from_snapshot(...)` con `SnapshotNode`, aplicará
   `diff` contra su caché y enviará el `TreeUpdate` resultante al adaptador de
   plataforma. No hay backend del sistema operativo todavía y esta ADR no cambia de
