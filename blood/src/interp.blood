@@ -60,6 +60,11 @@ pub fn Interp.new() -> Interp {
     }
     ix.frames.push(Frame { parent: 0, vars: [], function_scope: true })
     ix.install_globals()
+    // Global-code `this` is the global object; the engine has no property
+    // table for globals yet, so a plain object stands in.
+    let global_this = ix.alloc_object(Option.Some(OBJECT_PROTO))
+    ix.define("this", Value.Obj(global_this))
+    ix.install_bootstrap()
     ix
 }
 
@@ -73,8 +78,17 @@ pub fn run(source: str) -> Interp {
 pub fn run_at(source: str, now: f64) -> Interp {
     let ix = Interp.new()
     ix.now = now
+    ix.last = Value.Undefined
     let tokens = tokenize(source)
-    let stmts = parse_program(tokens)
+    let (stmts, parse_err) = parse_program_checked(tokens)
+    match parse_err {
+        .Some(msg) => {
+            let err = ix.make_error("SyntaxError", msg)
+            ix.error = Option.Some(err)
+            return ix
+        },
+        .None => {},
+    }
     // var/function declarations are visible before the first statement runs.
     ix.hoist(stmts.clone())
     let outcome: Outcome = try {
@@ -91,8 +105,50 @@ pub fn run_at(source: str, now: f64) -> Interp {
     ix
 }
 
+// Indirect eval runs in the global scope, not the caller's.
+pub fn Interp.eval_source_global(mut ix: Interp, source: str) -> Value fails { JsError } {
+    let caller = ix.current
+    ix.current = 0
+    let outcome: Outcome = try {
+        let v = ix.eval_source(source)?
+        Outcome.Flow(Flow.Return(v))
+    } catch {
+        JsError.Thrown { value } => Outcome.Thrown(value),
+    }
+    ix.current = caller
+    match outcome {
+        .Flow(flow) => match flow {
+            .Return(v) => v,
+            _ => Value.Undefined,
+        },
+        .Thrown(v) => fail JsError.Thrown { value: v },
+    }
+}
+
 pub fn eval_value(source: str) -> Value {
     run(source).last.clone()
+}
+
+// The global `eval`: parse and run `source` in the current interpreter, so it
+// sees (and can declare) the caller's bindings. Returns the last expression
+// value, like JavaScript's eval.
+pub fn Interp.eval_source(mut ix: Interp, source: str) -> Value fails { JsError } {
+    let tokens = tokenize(source)
+    let (stmts, parse_err) = parse_program_checked(tokens)
+    match parse_err {
+        .Some(msg) => {
+            let err = ix.make_error("SyntaxError", msg)
+            fail JsError.Thrown { value: err }
+        },
+        .None => {},
+    }
+    ix.hoist(stmts.clone())
+    ix.last = Value.Undefined
+    let flow = ix.exec_body(stmts)?
+    match flow {
+        .Return(v) => v,
+        _ => ix.last.clone(),
+    }
 }
 
 pub fn eval_number(source: str) -> f64 {
@@ -116,6 +172,16 @@ fn Interp.exec(mut ix: Interp, move stmt: Stmt) -> Flow fails { JsError } {
         .ExprStmt(e) => {
             let v = ix.eval(e)?
             ix.last = v
+            Flow.Normal
+        },
+        .VarGroup(inner) => {
+            for st in move inner {
+                let flow = ix.exec(st)?
+                match move flow {
+                    .Normal => {},
+                    other => return other,
+                }
+            }
             Flow.Normal
         },
         .Var(name, init, lexical) => {

@@ -206,8 +206,11 @@ pub fn Interp.call_builtin(mut ix: Interp, b: Builtin, move this_v: Value, args:
                         keys.push(Value.Str(u64_text(i)))
                     }
                 }
-                for i in 0..ix.heap[h].props.len() {
-                    keys.push(Value.Str(ix.heap[h].props[i].key.clone()))
+                for i in ix.prop_order(h) {
+                    let k = ix.heap[h].props[i].key.clone()
+                    if ix.heap[h].props[i].enumerable && !is_symbol_key(k.clone()) {
+                        keys.push(Value.Str(k))
+                    }
                 }
                 Value.Obj(ix.alloc_array(keys))
             },
@@ -315,7 +318,8 @@ pub fn Interp.call_builtin(mut ix: Interp, b: Builtin, move this_v: Value, args:
         .SetClear => ix.obj_clear(this_v),
         .SetValues => ix.set_values(this_v),
         .SetForEach => ix.set_for_each(this_v, args)?,
-        .DateCtor => ix.date_ctor(args),
+        // Called without `new`, Date() returns the current time as a string.
+        .DateCtor => Value.Str(date_to_text(ix.now)),
         .DateNow => Value.Number(ix.now),
         .DateGetTime => Value.Number(ix.date_ms(this_v)),
         .DateValueOf => Value.Number(ix.date_ms(this_v)),
@@ -345,6 +349,11 @@ pub fn Interp.call_builtin(mut ix: Interp, b: Builtin, move this_v: Value, args:
         .ArrConcat => ix.arr_concat(this_v, args),
         .ObjectDefineProperty => ix.object_define_property(args),
         .ObjectCreate => ix.object_create(args),
+        .ObjectGetOwnPropertyNames => ix.object_get_own_property_names(arg(args, 0)),
+        .ObjectGetPrototypeOf => ix.object_get_prototype_of(arg(args, 0)),
+        .ObjectGetOwnPropertyDescriptor => ix.object_get_own_property_descriptor(args),
+        .ObjectDefineProperties => ix.object_define_properties(args),
+        .ObjectPropertyIsEnumerable => ix.object_property_is_enumerable(this_v, args),
         .JsonParse => ix.json_parse(arg(args, 0)),
         .JsonStringify => ix.json_stringify(arg(args, 0)),
         .StrUpper => Value.Str(ascii_case(ix.to_js_string(this_v), true)),
@@ -384,12 +393,13 @@ pub fn Interp.call_builtin(mut ix: Interp, b: Builtin, move this_v: Value, args:
         .NumToFixed => ix.num_to_fixed(this_v, args),
         .MathPow => Value.Number(std.f64.pow(ix.to_number(arg(args, 0)), ix.to_number(arg(args, 1)))),
         .MathSqrt => Value.Number(math_sqrt(ix.to_number(arg(args, 0)))),
+        .MathExp => Value.Number(std.f64.exp(ix.to_number(arg(args, 0)))),
         .MathTrunc => Value.Number(std.f64.trunc(ix.to_number(arg(args, 0)))),
         .MathSign => Value.Number(math_sign(ix.to_number(arg(args, 0)))),
         .ArrayFrom => ix.array_from(args)?,
         .ObjectEntries => ix.object_entries(arg(args, 0)),
         .ObjectValues => ix.object_values(arg(args, 0)),
-        .ObjectAssign => ix.object_assign(args),
+        .ObjectAssign => ix.object_assign(args)?,
         .PromiseCtor => ix.promise_ctor(args)?,
         .PromiseAll => ix.promise_all(args),
         .PromiseRace => ix.promise_race(args),
@@ -470,6 +480,90 @@ pub fn Interp.call_builtin(mut ix: Interp, b: Builtin, move this_v: Value, args:
         },
         // DOM bindings live in js_dom_builtins.blood so this file keeps its
         // language-level builtins only.
+        .Eval => {
+            let src = ix.to_js_string(arg(args, 0))
+            ix.eval_source(src)?
+        },
+        .IndirectEval => {
+            let src = ix.to_js_string(arg(args, 0))
+            ix.eval_source_global(src)?
+        },
+        // `fn.apply(thisArg, argsArray)` / `fn.call(thisArg, ...args)`:
+        // `this_v` is the function the method was read from.
+        .FnApply => {
+            let target = this_v.clone()
+            let receiver = arg(args, 0)
+            let list = arg(args, 1)
+            let call_args = ix.iter_values(list)
+            ix.call(target, receiver, call_args)?
+        },
+        .SymbolToString => match this_v {
+            .Obj(h) => {
+                if ix.heap[h].tag == .Symbol {
+                    Value.Str("Symbol(${ix.heap[h].name})")
+                } else {
+                    Value.Str("[object Object]")
+                }
+            },
+            _ => Value.Str("Symbol()"),
+        },
+        .SymbolValueOf => this_v,
+        .ObjectIs => Value.Bool(same_value(arg(args, 0), arg(args, 1))),
+        .SymbolCtor => {
+            // A symbol is a unique heap object: identity is its equality.
+            let h = ix.alloc_object(Option.Some(SYMBOL_PROTO))
+            ix.heap[h].tag = .Symbol
+            ix.heap[h].name = if args.len() > 0 { ix.to_js_string(arg(args, 0)) } else { "" }
+            Value.Obj(h)
+        },
+        .FunctionCtor => {
+            let params: Vec<Param> = []
+            let body_src = ""
+            if args.len() > 0 {
+                let last = args.len() - 1
+                for i in 0..last {
+                    for piece in ix.to_js_string(args[i].clone()).split(",") {
+                        let t = piece.trim()
+                        if !t.is_empty() {
+                            params.push(Param { name: t.clone(), default: Option.None, rest: false })
+                        }
+                    }
+                }
+                body_src = ix.to_js_string(args[last].clone())
+            }
+            let body = parse_program(tokenize(body_src))
+            ix.make_function(params, body, "anonymous")
+        },
+        .FnBind => {
+            let target = this_v.clone()
+            let bound_this = arg(args, 0)
+            let bound_args: Vec<Value> = []
+            let i: u64 = 1
+            while i < args.len() {
+                bound_args.push(args[i].clone())
+                i += 1
+            }
+            match ix.make_function([], [], "bound") {
+                .Obj(h) => {
+                    ix.heap[h].bound_target = Option.Some(target)
+                    ix.heap[h].bound_this = bound_this
+                    ix.heap[h].bound_args = bound_args
+                    Value.Obj(h)
+                },
+                other => other,
+            }
+        },
+        .FnCall => {
+            let target = this_v.clone()
+            let receiver = arg(args, 0)
+            let call_args: Vec<Value> = []
+            let i: u64 = 1
+            while i < args.len() {
+                call_args.push(args[i].clone())
+                i += 1
+            }
+            ix.call(target, receiver, call_args)?
+        },
         _ => ix.call_dom_builtin(b, this_v, args)?,
     }
 }

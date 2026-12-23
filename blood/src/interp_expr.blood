@@ -8,7 +8,7 @@ pub fn Interp.eval_args(mut ix: Interp, move exprs: Vec<Expr>) -> Vec<Value> fai
         match e {
             .Spread(inner) => {
                 let v = ix.eval(inner)?
-                let vals = ix.iter_values(v)
+                let vals = ix.iter_values_checked(v)?
                 for item in move vals {
                     out.push(item)
                 }
@@ -27,14 +27,14 @@ pub fn Interp.eval(mut ix: Interp, move expr: Expr) -> Value fails { JsError } {
         .Null => Value.Null,
         .Undefined => Value.Undefined,
         .This => ix.lookup("this"),
-        .Ident(name) => ix.lookup(name),
+        .Ident(name) => ix.lookup_checked(name)?,
         .Array(items) => {
             let out: Vec<Value> = []
             for e in move items {
                 match e {
                     .Spread(inner) => {
                         let v = ix.eval(inner)?
-                        let vals = ix.iter_values(v)
+                        let vals = ix.iter_values_checked(v)?
                         for item in move vals {
                             out.push(item)
                         }
@@ -55,7 +55,7 @@ pub fn Interp.eval(mut ix: Interp, move expr: Expr) -> Value fails { JsError } {
                     },
                     .Spread(e) => {
                         let v = ix.eval(e)?
-                        ix.spread_into(h, v)
+                        ix.spread_into(h, v)?
                     },
                     .Getter(k, e) => {
                         let f = ix.eval(e)?
@@ -82,6 +82,27 @@ pub fn Interp.eval(mut ix: Interp, move expr: Expr) -> Value fails { JsError } {
                         Value.Bool(true)
                     },
                 }
+            } else if op == .Typeof {
+                // `typeof missing` is "undefined", not a ReferenceError.
+                match e {
+                    .Ident(name) => match ix.find(name.clone()) {
+                        .Some((id, i)) => Value.Str(ix.type_of(ix.frames[id].vars[i].value.clone())),
+                        .None => match ix.global_object() {
+                            .Some(gh) => {
+                                if ix.has_prop(gh, name.clone()) {
+                                    Value.Str(ix.type_of(ix.lookup_prop(gh, gh, name)?))
+                                } else {
+                                    Value.Str("undefined")
+                                }
+                            },
+                            .None => Value.Str("undefined"),
+                        },
+                    },
+                    other => {
+                        let v = ix.eval(other)?
+                        ix.unary(op, v)
+                    },
+                }
             } else {
                 let v = ix.eval(e)?
                 ix.unary(op, v)
@@ -90,7 +111,7 @@ pub fn Interp.eval(mut ix: Interp, move expr: Expr) -> Value fails { JsError } {
         .Binary(op, l, r) => {
             let a = ix.eval(l)?
             let b = ix.eval(r)?
-            ix.binary(op, a, b)
+            ix.binary(op, a, b)?
         },
         .Logical(op, l, r) => {
             let a = ix.eval(l)?
@@ -124,7 +145,7 @@ pub fn Interp.eval(mut ix: Interp, move expr: Expr) -> Value fails { JsError } {
                 .Name(n) => {
                     let old = ix.lookup(n)
                     let rhs = ix.eval(e)?
-                    let v = ix.binary(op, old, rhs)
+                    let v = ix.binary(op, old, rhs)?
                     ix.assign(n, v.clone())
                     v
                 },
@@ -133,7 +154,7 @@ pub fn Interp.eval(mut ix: Interp, move expr: Expr) -> Value fails { JsError } {
                     let k = ix.eval(key)?
                     let old = ix.get_member(o, k)?
                     let rhs = ix.eval(e)?
-                    let v = ix.binary(op, old, rhs)
+                    let v = ix.binary(op, old, rhs)?
                     ix.set_member(o, k, v.clone())?
                     v
                 },
@@ -195,19 +216,52 @@ pub fn Interp.eval(mut ix: Interp, move expr: Expr) -> Value fails { JsError } {
             ix.get_member(o, k)?
         },
         .OptCall(callee, arg_exprs) => {
-            let c = ix.eval(callee)?
-            if is_nullish(c.clone()) {
-                return Value.Undefined
+            // `a.b?.()` keeps a as `this`; `(a?.b)?.()` uses the base of the
+            // optional member.
+            match callee.clone() {
+                .Member(obj, key) | .OptMember(obj, key) => {
+                    let is_super_member = expr_is_ident(obj, "super")
+                    let base = ix.eval(obj.clone())?
+                    if is_nullish(base.clone()) && !is_super_member {
+                        return Value.Undefined
+                    }
+                    let k = ix.eval(key.clone())?
+                    let f = ix.get_member(base.clone(), k)?
+                    if is_nullish(f.clone()) {
+                        return Value.Undefined
+                    }
+                    let args = ix.eval_args(arg_exprs.clone())?
+                    // super.m?.() runs m with the current `this`.
+                    let recv = if is_super_member { ix.lookup("this") } else { base }
+                    ix.call(f, recv, args)?
+                },
+                other => {
+                    let is_eval = expr_is_ident(other.clone(), "eval")
+                    let c = ix.eval(other)?
+                    if is_nullish(c.clone()) {
+                        return Value.Undefined
+                    }
+                    let args = ix.eval_args(arg_exprs)?
+                    if is_eval {
+                        // `eval?.(...)` is an indirect eval: global scope.
+                        ix.call(Value.Builtin(.IndirectEval), Value.Undefined, args)?
+                    } else {
+                        ix.call(c, Value.Undefined, args)?
+                    }
+                },
             }
-            let args = ix.eval_args(arg_exprs)?
-            ix.call(c, Value.Undefined, args)?
         },
         .Call(callee, arg_exprs) => {
             let callee_is_super = expr_is_ident(callee, "super")
-            match callee {
+            match callee.clone() {
                 .Member(obj, key) => {
                     let is_super_member = expr_is_ident(obj, "super")
                     let base = ix.eval(obj)?
+                    // A nullish base after an optional link short-circuits the
+                    // rest of the chain, arguments included.
+                    if is_nullish(base.clone()) && !is_super_member {
+                        return Value.Undefined
+                    }
                     let k = ix.eval(key)?
                     let f = ix.get_member(base, k)?
                     let args = ix.eval_args(arg_exprs)?
@@ -218,6 +272,21 @@ pub fn Interp.eval(mut ix: Interp, move expr: Expr) -> Value fails { JsError } {
                     } else {
                         ix.call(f, base, args)?
                     }
+                },
+                // `a?.b(...)`: the method keeps `a` as `this` and a nullish
+                // base skips the call and its arguments.
+                .OptMember(obj, key) => {
+                    let base = ix.eval(obj.clone())?
+                    if is_nullish(base.clone()) {
+                        return Value.Undefined
+                    }
+                    let k = ix.eval(key.clone())?
+                    let f = ix.get_member(base.clone(), k)?
+                    if is_nullish(f.clone()) {
+                        return Value.Undefined
+                    }
+                    let args = ix.eval_args(arg_exprs)?
+                    ix.call(f, base, args)?
                 },
                 other => {
                     let f = ix.eval(other)?
@@ -233,7 +302,7 @@ pub fn Interp.eval(mut ix: Interp, move expr: Expr) -> Value fails { JsError } {
             let args = ix.eval_args(arg_exprs)?
             ix.construct(c, args)?
         },
-        .Func(params, body) => ix.make_function(params, body, ""),
+        .Func(name, params, body) => ix.make_function(params, body, name),
         .Arrow(params, body) => {
             let f = ix.make_function(params, body, "")
             match f {
@@ -241,6 +310,26 @@ pub fn Interp.eval(mut ix: Interp, move expr: Expr) -> Value fails { JsError } {
                 _ => {},
             }
             f
+        },
+        .TaggedTemplate(tag, parts) => {
+            let f = ix.eval(tag)?
+            let strings: Vec<Value> = []
+            let subs: Vec<Value> = []
+            for part in move parts {
+                match part {
+                    .Str(text) => strings.push(Value.Str(text)),
+                    other => subs.push(ix.eval(other)?),
+                }
+            }
+            let cooked = ix.alloc_array(strings.clone())
+            let raw = ix.alloc_array(strings)
+            ix.heap[cooked].props.push(new_data_prop("raw", Value.Obj(raw)))
+            let call_args: Vec<Value> = []
+            call_args.push(Value.Obj(cooked))
+            for v in move subs {
+                call_args.push(v)
+            }
+            ix.call(f, Value.Undefined, call_args)?
         },
         .Template(parts) => {
             let out = ""
@@ -299,13 +388,16 @@ fn Interp.assign_target(mut ix: Interp, move target: AssignTarget, move v: Value
 
 pub fn Interp.unary(ix: Interp, op: UnaryOp, v: Value) -> Value {
     match op {
-        .Neg => Value.Number(0.0 - ix.to_number(v)),
+        // Unary minus keeps IEEE sign: -0 must stay negative zero.
+        .Neg => Value.Number(-ix.to_number(v)),
         .Plus => Value.Number(ix.to_number(v)),
         .Not => Value.Bool(!Value.truthy(v)),
         .Typeof => Value.Str(ix.type_of(v)),
         // `delete` is handled on member expressions in eval; anything else
         // deletes nothing and reports success.
         .Delete => Value.Bool(true),
+        // `void e` evaluates e for its effects and yields undefined.
+        .Void => Value.Undefined,
     }
 }
 
@@ -320,15 +412,27 @@ fn both_strings(a: Value, b: Value) -> Option<(str, str)> {
     }
 }
 
-pub fn Interp.binary(ix: Interp, op: BinaryOp, a: Value, b: Value) -> Value {
+pub fn Interp.binary(mut ix: Interp, op: BinaryOp, a: Value, b: Value) -> Value fails { JsError } {
     match op {
         .Add => {
-            if Value.is_string(a) || Value.is_string(b) || Value.is_obj(a) || Value.is_obj(b) {
-                let out = ix.to_js_string(a)
-                out.push(ix.to_js_string(b))
+            // Adding a symbol is a TypeError (ToString/ToNumber of a symbol).
+            if ix.is_symbol(a.clone()) || ix.is_symbol(b.clone()) {
+                let err = ix.make_error("TypeError", "Cannot convert a Symbol value")
+                fail JsError.Thrown { value: err }
+            }
+            // ES2023 13.15.3: both operands go through ToPrimitive first.
+            let pa = ix.to_primitive(a, "default")?
+            let pb = ix.to_primitive(b, "default")?
+            if ix.is_symbol(pa.clone()) || ix.is_symbol(pb.clone()) {
+                let err = ix.make_error("TypeError", "Cannot convert a Symbol value")
+                fail JsError.Thrown { value: err }
+            }
+            if Value.is_string(pa) || Value.is_string(pb) {
+                let out = ix.to_js_string(pa)
+                out.push(ix.to_js_string(pb))
                 Value.Str(out)
             } else {
-                Value.Number(ix.to_number(a) + ix.to_number(b))
+                Value.Number(ix.to_number(pa) + ix.to_number(pb))
             }
         },
         .Sub => Value.Number(ix.to_number(a) - ix.to_number(b)),
@@ -374,9 +478,6 @@ fn Interp.instance_of(ix: Interp, obj: Value, ctor: Value) -> bool {
     match obj {
         .Obj(h) => match ctor {
             .Obj(ch) => {
-                if ix.heap[ch].tag != .Func {
-                    return false
-                }
                 match ix.lookup_prop_data(ch, "prototype") {
                     .Obj(want) => {
                         let cur: Option<u64> = ix.heap[h].proto

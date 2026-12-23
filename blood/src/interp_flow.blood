@@ -217,7 +217,7 @@ fn Interp.exec_for_in(
 ) -> Flow fails { JsError } {
     let target = ix.eval(iterable.clone())?
     let values = if is_of {
-        ix.iter_values(target)
+        ix.iter_values_checked(target)?
     } else {
         ix.iter_keys(target)
     }
@@ -309,7 +309,7 @@ fn Interp.rest_of(mut ix: Interp, v: Value, from_object: bool, names: Vec<str>, 
         }
         Value.Obj(h)
     } else {
-        let vals = ix.iter_values(v)
+        let vals = ix.iter_values_checked(v)?
         let out: Vec<Value> = []
         for i in upto..vals.len() {
             out.push(vals[i].clone())
@@ -339,13 +339,78 @@ fn Interp.iter_keys(ix: Interp, v: Value) -> Vec<Value> {
                     out.push(Value.Str(u64_text(i)))
                 }
             }
-            for i in 0..ix.heap[h].props.len() {
-                out.push(Value.Str(ix.heap[h].props[i].key.clone()))
+            for i in ix.prop_order(h) {
+                let k = ix.heap[h].props[i].key.clone()
+                if ix.heap[h].props[i].enumerable && !is_symbol_key(k.clone()) {
+                    out.push(Value.Str(k))
+                }
             }
         },
         _ => {},
     }
     out
+}
+
+// Iteration with the iterator protocol: values of the built-in iterables, or
+// `obj[Symbol.iterator]()` driven to completion. Anything else is a
+// TypeError, as in ES2023 7.4.2 GetIterator.
+fn Interp.iter_values_checked(mut ix: Interp, v: Value) -> Vec<Value> fails { JsError } {
+    match v.clone() {
+        .Obj(h) => {
+            let tag = ix.heap[h].tag
+            if tag == .Array || tag == .Map || tag == .Set {
+                return ix.iter_values(v)
+            }
+            let key = ix.key_of(ix.well_known_symbol("iterator"))
+            let method = ix.lookup_prop(h, h, key)?
+            match method {
+                .Obj(_) | .Builtin(_) => {
+                    let out: Vec<Value> = []
+                    let it = ix.call(method, Value.Obj(h), [])?
+                    match it.clone() {
+                        .Obj(_) => {},
+                        _ => {
+                            let err = ix.make_error("TypeError", "Result of the Symbol.iterator method is not an object")
+                            fail JsError.Thrown { value: err }
+                        },
+                    }
+                    let next = ix.get_member(it.clone(), Value.Str("next"))?
+                    match next.clone() {
+                        .Obj(_) | .Builtin(_) => {},
+                        _ => {
+                            let err = ix.make_error("TypeError", "iterator.next is not a function")
+                            fail JsError.Thrown { value: err }
+                        },
+                    }
+                    let guard: u64 = 0
+                    while guard < 10000 {
+                        let r = ix.call(next.clone(), it.clone(), [])?
+                        match r.clone() {
+                            .Obj(_) => {},
+                            _ => {
+                                let err = ix.make_error("TypeError", "Iterator result is not an object")
+                                fail JsError.Thrown { value: err }
+                            },
+                        }
+                        let done = ix.get_member(r.clone(), Value.Str("done"))?
+                        if Value.truthy(done) { break }
+                        out.push(ix.get_member(r, Value.Str("value"))?)
+                        guard += 1
+                    }
+                    out
+                },
+                _ => {
+                    let err = ix.make_error("TypeError", "value is not iterable")
+                    fail JsError.Thrown { value: err }
+                },
+            }
+        },
+        .Str(_) => ix.iter_values(v),
+        _ => {
+            let err = ix.make_error("TypeError", "value is not iterable")
+            fail JsError.Thrown { value: err }
+        },
+    }
 }
 
 // Iterable values: array elements, Map entries as [key, value] pairs, Set

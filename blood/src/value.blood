@@ -20,6 +20,22 @@ pub enum Value {
 @derive(Copy, Eq)
 pub enum Builtin {
     Print,
+    // The global `eval`: runs source text in the current interpreter.
+    Eval,
+    // Indirect eval: `(0, eval)(...)` / `eval?.(...)`, which runs in the
+    // global scope.
+    IndirectEval,
+    // Function.prototype.apply / call.
+    FnApply,
+    FnCall,
+    FnBind,
+    // The Symbol constructor and its prototype methods.
+    SymbolCtor,
+    SymbolToString,
+    SymbolValueOf,
+    ObjectIs,
+    // The Function constructor: Function(params..., body).
+    FunctionCtor,
     MathFloor,
     MathAbs,
     MathRound,
@@ -69,6 +85,11 @@ pub enum Builtin {
     StrPadEnd,
     ObjectDefineProperty,
     ObjectCreate,
+    ObjectGetOwnPropertyNames,
+    ObjectGetPrototypeOf,
+    ObjectGetOwnPropertyDescriptor,
+    ObjectDefineProperties,
+    ObjectPropertyIsEnumerable,
     JsonParse,
     JsonStringify,
     // DOM bindings (js_dom_builtins.blood): document lookups, element
@@ -182,6 +203,7 @@ pub enum Builtin {
     NumToFixed,
     MathPow,
     MathSqrt,
+    MathExp,
     MathTrunc,
     MathSign,
 }
@@ -217,7 +239,8 @@ pub fn Value.truthy(v: Value) -> bool {
         .Undefined => false,
         .Null => false,
         .Bool(b) => b,
-        .Number(n) => n != 0.0,
+        // NaN is falsy even though it compares unequal to 0.
+        .Number(n) => n != 0.0 && !std.f64.is_nan(n),
         .Str(s) => s.len() > 0,
         _ => true,
     }
@@ -371,14 +394,39 @@ pub fn trunc_num(n: f64) -> f64 {
 }
 
 // IEEE division with an explicit zero divisor so no codegen check can trap.
+// SameValue (ES2023 7.2.10): like === but NaN equals NaN and ±0 differ.
+pub fn same_value(a: Value, b: Value) -> bool {
+    match a {
+        .Number(x) => match b {
+            .Number(y) => {
+                if std.f64.is_nan(x) && std.f64.is_nan(y) {
+                    true
+                } else if x == 0.0 && y == 0.0 {
+                    (1.0 / x) == (1.0 / y)
+                } else {
+                    x == y
+                }
+            },
+            _ => false,
+        },
+        other => Value.strict_eq(other, b),
+    }
+}
+
 pub fn div_num(x: f64, y: f64) -> f64 {
     if y == 0.0 {
         if x == 0.0 || std.f64.is_nan(x) {
             std.f64.NAN
-        } else if x < 0.0 {
-            std.f64.NEG_INFINITY
         } else {
-            std.f64.INFINITY
+            // The sign of the result is the product of the signs, and -0
+            // has a negative sign even though it compares equal to 0.
+            let negative_x = x < 0.0
+            let negative_y = (1.0 / y) < 0.0
+            if negative_x != negative_y {
+                std.f64.NEG_INFINITY
+            } else {
+                std.f64.INFINITY
+            }
         }
     } else {
         x / y

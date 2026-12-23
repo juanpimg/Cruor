@@ -8,7 +8,42 @@ pub fn Interp.call(mut ix: Interp, move callee: Value, move this_v: Value, args:
     match move callee {
         .Obj(h) => {
             if ix.heap[h].tag != .Func {
+                // `Object(x)` returns objects unchanged (the namespace object
+                // stands in for the constructor).
+                if ix.has_own_prop(h, "prototype") {
+                    match ix.lookup_prop_data(h, "prototype") {
+                        .Obj(ph) => {
+                            if ph == OBJECT_PROTO {
+                                let v = arg(args, 0)
+                                if ix.is_symbol(v.clone()) {
+                                    // Object(symbol) is a Symbol wrapper.
+                                    return Value.Obj(ix.alloc_object(Option.Some(SYMBOL_PROTO)))
+                                }
+                                match v {
+                                    .Obj(_) => return v,
+                                    .Undefined | .Null => return Value.Obj(ix.alloc_object(Option.Some(OBJECT_PROTO))),
+                                    other => return other.clone(),
+                                }
+                            }
+                        },
+                        _ => {},
+                    }
+                }
                 return Value.Undefined
+            }
+            // A bound function prepends its saved this/arguments.
+            match ix.heap[h].bound_target.clone() {
+                .Some(target) => {
+                    let all: Vec<Value> = []
+                    for i in 0..ix.heap[h].bound_args.len() {
+                        all.push(ix.heap[h].bound_args[i].clone())
+                    }
+                    for i in 0..args.len() {
+                        all.push(args[i].clone())
+                    }
+                    return ix.call(target, ix.heap[h].bound_this.clone(), all)?
+                },
+                .None => {},
             }
             // Native promise callbacks (resolve/reject/collect) carry no body.
             if ix.heap[h].promise_action != 0 {
@@ -50,6 +85,11 @@ pub fn Interp.call(mut ix: Interp, move callee: Value, move this_v: Value, args:
                     ix.frames[id].vars.push(Binding { name: prm.name.clone(), value: bound })
                     i += 1
                 }
+                // A named function can call itself by name from its body.
+                let fname = ix.heap[h].name.clone()
+                if fname != "" {
+                    ix.frames[id].vars.push(Binding { name: fname, value: Value.Obj(h) })
+                }
                 // Arrow functions are transparent for `this` and `arguments`.
                 if !ix.heap[h].arrow {
                     ix.frames[id].vars.push(Binding { name: "this", value: this_v })
@@ -87,7 +127,32 @@ pub fn Interp.construct(mut ix: Interp, move callee: Value, args: Vec<Value>) ->
     match move callee {
         .Obj(h) => {
             if ix.heap[h].tag != .Func {
-                return Value.Undefined
+                // Built-in namespaces (Object, Array, ...) are plain objects:
+                // `new Object()` still makes a fresh instance of their
+                // prototype.
+                return match ix.lookup_prop_data(h, "prototype") {
+                    .Obj(ph) => {
+                        if ph == ARRAY_PROTO {
+                            Value.Obj(ix.alloc_array([]))
+                        } else {
+                            Value.Obj(ix.alloc_object(Option.Some(ph)))
+                        }
+                    },
+                    _ => Value.Undefined,
+                }
+            }
+            match ix.heap[h].bound_target.clone() {
+                .Some(target) => {
+                    let all: Vec<Value> = []
+                    for i in 0..ix.heap[h].bound_args.len() {
+                        all.push(ix.heap[h].bound_args[i].clone())
+                    }
+                    for i in 0..args.len() {
+                        all.push(args[i].clone())
+                    }
+                    return ix.construct(target, all)?
+                },
+                .None => {},
             }
             let proto = ix.lookup_prop_data(h, "prototype")
             let proto_h = match proto {
@@ -112,7 +177,13 @@ pub fn Interp.construct(mut ix: Interp, move callee: Value, args: Vec<Value>) ->
                 _ => this_v,
             }
         },
-        .Builtin(b) => ix.call_builtin(b, Value.Undefined, args)?,
+        .Builtin(b) => {
+            if b == .DateCtor {
+                ix.date_ctor(args)
+            } else {
+                ix.call_builtin(b, Value.Undefined, args)?
+            }
+        },
         _ => Value.Undefined,
     }
 }

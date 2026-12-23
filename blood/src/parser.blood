@@ -6,15 +6,40 @@ namespace js
 pub struct Parser {
     tokens: Vec<Token>,
     pos: u64,
+    // First syntax error seen. Parsing stops after it; the message is what
+    // the interpreter reports as a SyntaxError.
+    error: Option<str>,
+    // Inside a class body: whether the class has an `extends` clause, so
+    // `super()` can be rejected in a base class.
+    class_parented: bool,
 }
 
 pub fn parse_program(move tokens: Vec<Token>) -> Vec<Stmt> {
-    let p = Parser { tokens, pos: 0 }
+    let (stmts, _) = parse_program_checked(tokens)
+    stmts
+}
+
+// Parse, also reporting the first syntax error (None when the program is
+// well formed). Callers that must reject invalid programs use this.
+pub fn parse_program_checked(move tokens: Vec<Token>) -> (Vec<Stmt>, Option<str>) {
+    let p = Parser { tokens, pos: 0, error: Option.None, class_parented: false }
     let out: Vec<Stmt> = []
-    while !p.at_end() {
+    while !p.at_end() && p.error is .None {
         out.push(p.parse_statement())
     }
-    out
+    (out, p.error)
+}
+
+// Parse error of `source`, if any.
+pub fn parse_error(source: str) -> Option<str> {
+    let (_, err) = parse_program_checked(tokenize(source))
+    err
+}
+
+fn Parser.fail(mut p: Parser, msg: str) {
+    if p.error is .None {
+        p.error = Option.Some(msg.clone())
+    }
 }
 
 fn Parser.at_end(p: Parser) -> bool {
@@ -153,6 +178,21 @@ fn Parser.parse_var_stmt(mut p: Parser) -> Stmt {
     let word = p.text()
     p.pos += 1
     let lexical = word == "let" || word == "const"
+    let group: Vec<Stmt> = []
+    group.push(p.parse_declarator(lexical))
+    while p.eat(.Comma) {
+        group.push(p.parse_declarator(lexical))
+    }
+    // Keep the single-declarator shape: for-loop headers special-case it for
+    // per-iteration `let` bindings.
+    if group.len() == 1 {
+        return try { group.pop()? } catch { std.NotFound { .. } => Stmt.Empty }
+    }
+    Stmt.VarGroup(group)
+}
+
+// One binding in a var/let/const statement: a simple name or a pattern.
+fn Parser.parse_declarator(mut p: Parser, lexical: bool) -> Stmt {
     if p.check(.LBracket) || p.check(.LBrace) {
         let from_object = p.check(.LBrace)
         let (names, rest) = p.parse_pattern()

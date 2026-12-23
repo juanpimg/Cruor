@@ -76,6 +76,18 @@ fn to_target(move e: Expr) -> AssignTarget {
     }
 }
 
+// Whether an expression ends in an optional chain: such a chain is not a
+// valid assignment target and cannot be updated (ES2023 13.4.1).
+fn has_optional_chain(e: Expr) -> bool {
+    match e {
+        .OptMember(_, _) => true,
+        .OptCall(_, _) => true,
+        .Member(base, _) => has_optional_chain(base),
+        .Call(callee, _) => has_optional_chain(callee),
+        _ => false,
+    }
+}
+
 fn Parser.parse_expression(mut p: Parser) -> Expr {
     let out = p.parse_assignment()
     while p.eat(.Comma) {
@@ -155,10 +167,16 @@ fn Parser.parse_assignment(mut p: Parser) -> Expr {
     }
     let left = p.parse_ternary()
     if p.eat(.Assign) {
+        if has_optional_chain(left.clone()) {
+            p.fail("Invalid left-hand side in assignment")
+        }
         let right = p.parse_assignment()
         return Expr.Assign(to_target(left), right)
     }
     if p.eat(.PlusAssign) {
+        if has_optional_chain(left.clone()) {
+            p.fail("Invalid left-hand side in assignment")
+        }
         return Expr.Compound(to_target(left), .Add, p.parse_assignment())
     }
     if p.eat(.MinusAssign) {
@@ -246,10 +264,18 @@ fn Parser.parse_unary(mut p: Parser) -> Expr {
         return Expr.Unary(.Plus, p.parse_unary())
     }
     if p.eat(.PlusPlus) {
-        return Expr.Update(true, true, to_target(p.parse_unary()))
+        let t = p.parse_unary()
+        if has_optional_chain(t.clone()) {
+            p.fail("Invalid left-hand side expression in prefix operation")
+        }
+        return Expr.Update(true, true, to_target(t))
     }
     if p.eat(.MinusMinus) {
-        return Expr.Update(true, false, to_target(p.parse_unary()))
+        let t = p.parse_unary()
+        if has_optional_chain(t.clone()) {
+            p.fail("Invalid left-hand side expression in prefix operation")
+        }
+        return Expr.Update(true, false, to_target(t))
     }
     if p.eat_word("typeof") {
         return Expr.Unary(.Typeof, p.parse_unary())
@@ -257,16 +283,28 @@ fn Parser.parse_unary(mut p: Parser) -> Expr {
     if p.eat_word("delete") {
         return Expr.Unary(.Delete, p.parse_unary())
     }
+    if p.eat_word("void") {
+        return Expr.Unary(.Void, p.parse_unary())
+    }
     p.parse_postfix()
 }
 
 fn Parser.parse_postfix(mut p: Parser) -> Expr {
     let base = if p.word("new") { p.parse_new() } else { p.parse_primary() }
     let out = p.parse_tail(move base)
+    if p.check(.Template) && has_optional_chain(out.clone()) {
+        p.fail("Optional chaining cannot appear in the tag of tagged template expressions")
+    }
     if p.eat(.PlusPlus) {
+        if has_optional_chain(out.clone()) {
+            p.fail("Invalid left-hand side expression in postfix operation")
+        }
         return Expr.Update(false, true, to_target(out))
     }
     if p.eat(.MinusMinus) {
+        if has_optional_chain(out.clone()) {
+            p.fail("Invalid left-hand side expression in postfix operation")
+        }
         return Expr.Update(false, false, to_target(out))
     }
     out
@@ -308,6 +346,9 @@ fn Parser.parse_tail(mut p: Parser, move base: Expr) -> Expr {
     let out = base
     while true {
         if p.eat(.QuestionDot) {
+            if p.check(.Template) {
+                p.fail("Optional chaining cannot appear in the tag of tagged template expressions")
+            }
             if p.check(.LParen) {
                 let args = p.parse_args()
                 out = Expr.OptCall(out, args)
@@ -334,7 +375,20 @@ fn Parser.parse_tail(mut p: Parser, move base: Expr) -> Expr {
             out = Expr.Member(out, key)
         } else if p.check(.LParen) {
             let args = p.parse_args()
+            if expr_is_ident(out, "super") && !p.class_parented {
+                p.fail("super() is only valid in a derived class constructor")
+            }
             out = Expr.Call(out, args)
+        } else if p.check(.Template) {
+            if has_optional_chain(out.clone()) {
+                p.fail("Optional chaining cannot appear in the tag of tagged template expressions")
+            }
+            let raw: str = p.tokens[p.pos].text.clone()
+            p.pos += 1
+            match parse_template(raw) {
+                .Template(parts) => out = Expr.TaggedTemplate(out, parts),
+                other => out = Expr.Call(out, [other]),
+            }
         } else {
             break
         }
@@ -417,7 +471,9 @@ fn Parser.parse_primary(mut p: Parser) -> Expr {
             Expr.Regex(pattern, flags)
         },
         _ => {
+            let bad = p.kind()
             p.pos += 1
+            p.fail("Unexpected token: $bad")
             Expr.Undefined
         },
     }
