@@ -1,0 +1,212 @@
+namespace megi
+
+// Tests for the CSS lane: parsing stylesheets/declarations and selector matching.
+// Written before the implementation (TDD): they fail until css.blood provides the
+// frozen interface.
+//
+// NOTE: the frozen dom.blood cannot compile `Dom.add`/`Dom.add_text`/`Dom.set_attr`
+// with this compiler: their bodies move read parameters (`tag`, `text`, `name`,
+// `value`) into owned fields (moved_read_param), and `move` at the call site is
+// rejected because the callee takes them by view. Since dom.blood is frozen and
+// must not be edited, these local helpers build nodes through the same
+// in-package data layout (Dom.nodes / Node / Attr) instead.
+
+fn add_node(mut d: Dom, kind: NodeKind, tag: str, parent: u64) -> u64 {
+    let id = d.nodes.len()
+    d.nodes.push(Node { kind, tag: tag.clone(), text: "", parent, children: [], attrs: [] })
+    if parent != NO_PARENT {
+        d.nodes[parent].children.push(id)
+    }
+    id
+}
+
+fn add_text_node(mut d: Dom, text: str, parent: u64) -> u64 {
+    let id = d.nodes.len()
+    d.nodes.push(Node { kind: .Text, tag: "", text: text.clone(), parent, children: [], attrs: [] })
+    if parent != NO_PARENT {
+        d.nodes[parent].children.push(id)
+    }
+    id
+}
+
+fn set_attr_node(mut d: Dom, id: u64, name: str, value: str) {
+    d.nodes[id].attrs.push(Attr { name: name.clone(), value: value.clone() })
+}
+
+test "parse one rule" {
+    let rules = parse_stylesheet("div { color: red }")
+    assert rules.len() == 1
+    assert rules[0].decls.len() == 1
+    assert rules[0].decls[0].name == "color"
+    assert rules[0].decls[0].value == "red"
+    assert rules[0].selector.parts.len() == 1
+    assert rules[0].selector.parts[0].tag == "div"
+    assert rules[0].order == 0
+}
+
+test "parse several declarations" {
+    let decls = parse_declarations("color: red; background: blue; margin: 0")
+    assert decls.len() == 3
+    assert decls[0].name == "color"
+    assert decls[1].name == "background"
+    assert decls[1].value == "blue"
+    assert decls[2].name == "margin"
+    assert decls[2].value == "0"
+}
+
+test "declaration name is lowercased and important stripped" {
+    let decls = parse_declarations("COLOR: Red !important; --Custom: Keep")
+    assert decls.len() == 2
+    assert decls[0].name == "color"
+    assert decls[0].value == "Red"
+    assert decls[1].name == "--Custom"
+}
+
+test "selector list expands per selector with source order" {
+    let rules = parse_stylesheet("h1, .title, #main { font-weight: bold }")
+    assert rules.len() == 3
+    assert rules[0].selector.parts[0].tag == "h1"
+    assert rules[1].selector.parts[0].classes.len() == 1
+    assert rules[1].selector.parts[0].classes[0] == "title"
+    assert rules[2].selector.parts[0].id == "main"
+    assert rules[0].order == 0
+    assert rules[1].order == 1
+    assert rules[2].order == 2
+    assert rules[1].decls.len() == 1
+}
+
+test "universal selector has empty tag" {
+    let rules = parse_stylesheet("* { color: red }")
+    assert rules.len() == 1
+    assert rules[0].selector.parts[0].tag == ""
+}
+
+test "compound selector keeps tag id and classes" {
+    let rules = parse_stylesheet("div.note.big#x { color: red }")
+    let c = rules[0].selector.parts[0]
+    assert c.tag == "div"
+    assert c.id == "x"
+    assert c.classes.len() == 2
+    assert c.classes[0] == "note"
+    assert c.classes[1] == "big"
+}
+
+test "matching tag class and id" {
+    let d = Dom.new()
+    let html = add_node(mut d, .Element, "html", NO_PARENT)
+    let body = add_node(mut d, .Element, "body", html)
+    let div = add_node(mut d, .Element, "div", body)
+    set_attr_node(mut d, div, "id", "main")
+    set_attr_node(mut d, div, "class", "note big")
+
+    let rules = parse_stylesheet("div.note#main { color: red }")
+    assert matches(rules[0], d, div)
+    assert !matches(rules[0], d, body)
+
+    let by_class = parse_stylesheet(".big { color: red }")
+    assert matches(by_class[0], d, div)
+    let by_id = parse_stylesheet("#main { color: red }")
+    assert matches(by_id[0], d, div)
+    let by_tag = parse_stylesheet("div { color: red }")
+    assert matches(by_tag[0], d, div)
+    let wrong_tag = parse_stylesheet("span { color: red }")
+    assert !matches(wrong_tag[0], d, div)
+}
+
+test "text nodes never match" {
+    let d = Dom.new()
+    let root = add_node(mut d, .Document, "", NO_PARENT)
+    let t = add_text_node(mut d, "hello", root)
+    let rules = parse_stylesheet("* { color: red }")
+    assert !matches(rules[0], d, t)
+}
+
+test "descendant versus child combinator" {
+    let d = Dom.new()
+    let a = add_node(mut d, .Element, "a", NO_PARENT)
+    let b = add_node(mut d, .Element, "b", a)
+    let c = add_node(mut d, .Element, "c", b)
+
+    let descendant = parse_stylesheet("a c { x: y }")
+    assert matches(descendant[0], d, c)
+
+    let child_far = parse_stylesheet("a > c { x: y }")
+    assert !matches(child_far[0], d, c)
+
+    let child_near = parse_stylesheet("b > c { x: y }")
+    assert matches(child_near[0], d, c)
+
+    let spaced = parse_stylesheet("b   >   c { x: y }")
+    assert matches(spaced[0], d, c)
+}
+
+test "specificity id class tag" {
+    let a = parse_stylesheet("div { color: red }")
+    assert specificity(a[0].selector) == 1
+    let b = parse_stylesheet("div.note { color: red }")
+    assert specificity(b[0].selector) == 101
+    let c = parse_stylesheet("div.note#x { color: red }")
+    assert specificity(c[0].selector) == 10101
+    let d = parse_stylesheet(".a.b { color: red }")
+    assert specificity(d[0].selector) == 200
+    let e = parse_stylesheet("a b.c { color: red }")
+    assert specificity(e[0].selector) == 102
+}
+
+test "comments are ignored" {
+    let rules = parse_stylesheet("/* leading */ div { /* inside */ color: red; }")
+    assert rules.len() == 1
+    assert rules[0].decls.len() == 1
+    assert rules[0].decls[0].value == "red"
+    let decls = parse_declarations("color: red; /* c */ margin: 0")
+    assert decls.len() == 2
+}
+
+test "at-rules are skipped" {
+    let rules = parse_stylesheet("@media screen { p { color: blue } } span { x: y }")
+    assert rules.len() == 1
+    assert rules[0].selector.parts[0].tag == "span"
+}
+
+test "malformed input is tolerated" {
+    let rules = parse_stylesheet("div { color: ; ; garbage; margin: 1px }")
+    assert rules.len() == 1
+    assert rules[0].decls.len() == 2
+    assert rules[0].decls[0].name == "color"
+    assert rules[0].decls[0].value == ""
+    assert rules[0].decls[1].name == "margin"
+
+    let junk = parse_stylesheet("} ; @ {")
+    assert junk.len() == 0
+
+    let empty = parse_stylesheet("")
+    assert empty.len() == 0
+
+    let decls = parse_declarations(": bad; ok: 1; no-colon")
+    assert decls.len() == 1
+    assert decls[0].name == "ok"
+}
+
+test "pseudo classes are dropped" {
+    let rules = parse_stylesheet("a:hover, p::before { color: red }")
+    assert rules.len() == 2
+    assert rules[0].selector.parts[0].tag == "a"
+    assert rules[1].selector.parts[0].tag == "p"
+
+    let d = Dom.new()
+    let a = add_node(mut d, .Element, "a", NO_PARENT)
+    assert matches(rules[0], d, a)
+}
+
+test "complex selector parts and child flags" {
+    let rules = parse_stylesheet("ul > li span { color: red }")
+    let s = rules[0].selector
+    assert s.parts.len() == 3
+    assert s.child.len() == 2
+    assert s.child[0] == true
+    assert s.child[1] == false
+    assert s.parts[0].tag == "ul"
+    assert s.parts[1].tag == "li"
+    assert s.parts[2].tag == "span"
+}
+

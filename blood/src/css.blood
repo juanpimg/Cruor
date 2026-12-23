@@ -1,51 +1,459 @@
 namespace megi
 
-// FROZEN CSS INTERFACE.
-// The trunk layout/style modules are written against these exact shapes.
-// The css lane (blood/lanes/css) implements them; this file is the trunk
-// stub until that implementation lands and replaces it.
+// CSS lane: a small, tolerant stylesheet/declaration parser plus selector matching.
+//
+// Scope (documented simplifications versus the Rust oracle in crates/css):
+// - Combinators: descendant (whitespace) and child (`>`). `+` and `~` are treated
+//   as descendant for tolerance.
+// - Pseudo-classes/elements (`:hover`, `::before`, `:nth-child(..)`) are dropped
+//   from the compound, so `a:hover` matches like `a`. Unknown/dynamic state is
+//   not modelled in this lane.
+// - Attribute selectors (`[hidden]`, `[type=text]`) are skipped, so they match
+//   like the universal selector.
+// - `@`-rules are skipped wholesale, including their block.
+// - `!important` is stripped from declaration values (the frozen Decl has no
+//   flag for it).
+// - Specificity is the frozen simple formula: id*10000 + class*100 + tag per
+//   compound, summed over the selector's parts.
+
+// ---------- frozen interface types ----------
 
 pub struct Decl { name: str, value: str }
 
-// One compound selector like `div.note#x`; tag "" means any element,
-// id "" means none.
+// One compound selector like `div.note#x`; tag "" means any element, id "" means none.
 pub struct Compound { tag: str, id: str, classes: Vec<str> }
 
-// parts[0] is the leftmost (ancestor) compound; child[i] == true means
-// parts[i+1] must be a direct child of parts[i], false means any descendant.
+// parts[0] is the leftmost (ancestor) compound; child[i] == true means parts[i+1]
+// must be a direct child of parts[i], false means any descendant.
 pub struct Selector { parts: Vec<Compound>, child: Vec<bool> }
 
 pub struct Rule { selector: Selector, decls: Vec<Decl>, order: u64 }
 
-const NOT_FOUND: u64 = 0xFFFFFFFFFFFFFFFF
+// ---------- byte helpers ----------
 
-pub fn parse_stylesheet(input: str) -> Vec<Rule> {
-    let rules: Vec<Rule> = []
-    rules
+fn is_space(b: u8) -> bool {
+    b == 32 || b == 9 || b == 10 || b == 13
+}
+
+fn is_ident_start(b: u8) -> bool {
+    (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || b == 95 || b == 45 || b >= 128
+}
+
+fn is_ident_char(b: u8) -> bool {
+    is_ident_start(b) || (b >= 48 && b <= 57)
+}
+
+fn lower_byte(b: u8) -> u8 {
+    if b >= 65 && b <= 90 { b + 32 } else { b }
+}
+
+fn eq_ignore_ascii_case(a: str, b: str) -> bool {
+    if a.len() != b.len() { return false }
+    let i = 0
+    while i < a.len() {
+        if lower_byte(a.byte(i)) != lower_byte(b.byte(i)) { return false }
+        i = i + 1
+    }
+    true
+}
+
+fn ascii_lower(s: str) -> str {
+    let out = std.bytes.Bytes.new()
+    let i = 0
+    while i < s.len() {
+        out.push_byte(lower_byte(s.byte(i)))
+        i = i + 1
+    }
+    (out.to_str() catch { std.Malformed { .. } => "" }).clone()
+}
+
+fn skip_ws(s: str, from: u64) -> u64 {
+    let i = from
+    while i < s.len() && is_space(s.byte(i)) {
+        i = i + 1
+    }
+    i
+}
+
+// ---------- comments ----------
+
+// Replaces every `/* ... */` with a single space, keeping byte offsets sane.
+fn strip_comments(input: str) -> str {
+    let out = std.bytes.Bytes.new()
+    let n = input.len()
+    let i = 0
+    while i < n {
+        let b = input.byte(i)
+        if b == 47 && i + 1 < n && input.byte(i + 1) == 42 {
+            i = i + 2
+            while i < n {
+                if input.byte(i) == 42 && i + 1 < n && input.byte(i + 1) == 47 {
+                    i = i + 2
+                    break
+                }
+                i = i + 1
+            }
+            out.push_byte(32)
+        } else {
+            out.push_byte(b)
+            i = i + 1
+        }
+    }
+    (out.to_str() catch { std.Malformed { .. } => "" }).clone()
+}
+
+// ---------- block scanning ----------
+
+// `start` points at `open`; returns the index just past its matching `close`.
+fn skip_block(s: str, start: u64, open: u8, close: u8) -> u64 {
+    let n = s.len()
+    let i = start
+    let depth: u64 = 0
+    while i < n {
+        let b = s.byte(i)
+        if b == open {
+            depth = depth + 1
+        } else if b == close {
+            depth = depth - 1
+            if depth == 0 { return i + 1 }
+        }
+        i = i + 1
+    }
+    n
+}
+
+// `open` points at `{`; returns the index of its matching `}` (or len).
+fn matching_brace(s: str, open: u64) -> u64 {
+    let n = s.len()
+    let i = open
+    let depth: u64 = 0
+    while i < n {
+        let b = s.byte(i)
+        if b == 123 {
+            depth = depth + 1
+        } else if b == 125 {
+            depth = depth - 1
+            if depth == 0 { return i }
+        }
+        i = i + 1
+    }
+    n
+}
+
+fn scan_to_brace(s: str, from: u64) -> u64 {
+    let n = s.len()
+    let i = from
+    while i < n {
+        let b = s.byte(i)
+        if b == 123 || b == 125 { return i }
+        i = i + 1
+    }
+    n
+}
+
+fn skip_at_rule(css: str, start: u64) -> u64 {
+    let n = css.len()
+    let i = start + 1
+    while i < n {
+        let b = css.byte(i)
+        if b == 59 { return i + 1 }
+        if b == 123 {
+            let close = matching_brace(css, i)
+            if close < n { return close + 1 }
+            return n
+        }
+        i = i + 1
+    }
+    n
+}
+
+// ---------- declarations ----------
+
+fn push_decl(mut out: Vec<Decl>, chunk: str) {
+    let colon = chunk.find(":") ?? chunk.len()
+    if colon >= chunk.len() { return }
+    let name = chunk[0..colon].trim().clone()
+    if name == "" { return }
+    let raw = chunk[colon + 1..chunk.len()].trim()
+    let lower = ascii_lower(raw)
+    let value = if lower.ends_with("!important") {
+        raw[0..raw.len() - 10].trim().clone()
+    } else {
+        raw.clone()
+    }
+    let prop = if name.starts_with("--") { name } else { ascii_lower(name) }
+    out.push(Decl { name: prop, value })
 }
 
 pub fn parse_declarations(input: str) -> Vec<Decl> {
-    let decls: Vec<Decl> = []
-    for chunk in input.split(";") {
-        let part = chunk.trim()
-        if part.len() > 0 {
-            let colon = part.find(":") ?? NOT_FOUND
-            if colon != NOT_FOUND {
-                let name = part[0..colon].trim()
-                let value = part[colon + 1..].trim()
-                if name.len() > 0 && value.len() > 0 {
-                    decls.push(Decl { name: name.clone(), value: value.clone() })
+    let s = strip_comments(input)
+    let out: Vec<Decl> = []
+    let n = s.len()
+    let start: u64 = 0
+    let i: u64 = 0
+    let depth: u64 = 0
+    let quote: u8 = 0
+    while i < n {
+        let b = s.byte(i)
+        if quote != 0 {
+            if b == 92 {
+                i = i + 1
+            } else if b == quote {
+                quote = 0
+            }
+        } else if b == 34 || b == 39 {
+            quote = b
+        } else if b == 40 || b == 91 {
+            depth = depth + 1
+        } else if b == 41 || b == 93 {
+            if depth > 0 { depth = depth - 1 }
+        } else if b == 59 && depth == 0 {
+            push_decl(mut out, s[start..i])
+            start = i + 1
+        }
+        i = i + 1
+    }
+    if start < n { push_decl(mut out, s[start..n]) }
+    out
+}
+
+// ---------- selectors ----------
+
+fn read_ident(s: str, start: u64) -> (str, u64) {
+    let n = s.len()
+    let i = start
+    while i < n {
+        let b = s.byte(i)
+        if b == 92 {
+            i = i + 1
+            if i < n { i = i + 1 }
+        } else if is_ident_char(b) {
+            i = i + 1
+        } else {
+            break
+        }
+    }
+    (s[start..i].clone(), i)
+}
+
+fn parse_compound(s: str, start: u64) -> (Compound, u64, bool) {
+    let tag = ""
+    let id = ""
+    let classes: Vec<str> = []
+    let ok = false
+    let n = s.len()
+    let i = start
+    if i < n {
+        let b = s.byte(i)
+        if b == 42 {
+            ok = true
+            i = i + 1
+        } else if is_ident_start(b) {
+            let ident = read_ident(s, i)
+            ok = true
+            tag = ident.0
+            i = ident.1
+        }
+    }
+    while i < n {
+        let b = s.byte(i)
+        if b == 46 {
+            let ident = read_ident(s, i + 1)
+            if ident.0 != "" {
+                classes.push(ident.0)
+                ok = true
+            }
+            i = ident.1
+        } else if b == 35 {
+            let ident = read_ident(s, i + 1)
+            if ident.0 != "" {
+                id = ident.0
+                ok = true
+            }
+            i = ident.1
+        } else if b == 91 {
+            ok = true
+            i = skip_block(s, i, 91, 93)
+        } else if b == 58 {
+            ok = true
+            i = i + 1
+            if i < n && s.byte(i) == 58 { i = i + 1 }
+            let ident = read_ident(s, i)
+            i = ident.1
+            if i < n && s.byte(i) == 40 { i = skip_block(s, i, 40, 41) }
+        } else {
+            break
+        }
+    }
+    (Compound { tag, id, classes }, i, ok)
+}
+
+fn parse_selector(text: str) -> Selector {
+    let parts: Vec<Compound> = []
+    let child: Vec<bool> = []
+    let n = text.len()
+    let i = skip_ws(text, 0)
+    let pending = false
+    let pending_child = false
+    while i < n {
+        let compound = parse_compound(text, i)
+        let head = compound.0
+        let rest = compound.1
+        let ok = compound.2
+        if !ok {
+            // Junk byte: skip it, keep any pending combinator.
+            i = i + 1
+        } else {
+            if parts.len() > 0 {
+                let is_child = pending && pending_child
+                child.push(is_child)
+            }
+            parts.push(head)
+            pending = false
+            pending_child = false
+            i = skip_ws(text, rest)
+            if i < n {
+                let b = text.byte(i)
+                if b == 62 {
+                    pending = true
+                    pending_child = true
+                    i = skip_ws(text, i + 1)
+                } else if b == 43 || b == 126 {
+                    pending = true
+                    i = skip_ws(text, i + 1)
                 }
             }
         }
     }
-    decls
+    Selector { parts, child }
 }
 
-pub fn matches(r: Rule, d: Dom, node: u64) -> bool {
+fn push_selector(mut out: Vec<Selector>, raw: str) {
+    let text = raw.trim()
+    if text == "" { return }
+    let sel = parse_selector(text)
+    if sel.parts.len() > 0 { out.push(sel) }
+}
+
+fn parse_selector_list(text: str) -> Vec<Selector> {
+    let out: Vec<Selector> = []
+    let n = text.len()
+    let start: u64 = 0
+    let depth: u64 = 0
+    let i: u64 = 0
+    while i < n {
+        let b = text.byte(i)
+        if b == 40 || b == 91 {
+            depth = depth + 1
+        } else if b == 41 || b == 93 {
+            if depth > 0 { depth = depth - 1 }
+        } else if b == 44 && depth == 0 {
+            push_selector(mut out, text[start..i])
+            start = i + 1
+        }
+        i = i + 1
+    }
+    if start < n { push_selector(mut out, text[start..n]) }
+    out
+}
+
+// ---------- stylesheet ----------
+
+pub fn parse_stylesheet(input: str) -> Vec<Rule> {
+    let css = strip_comments(input)
+    let rules: Vec<Rule> = []
+    let order: u64 = 0
+    let n = css.len()
+    let i: u64 = 0
+    while i < n {
+        let b = css.byte(i)
+        if is_space(b) {
+            i = i + 1
+        } else if b == 64 {
+            i = skip_at_rule(css, i)
+        } else if b == 125 {
+            i = i + 1
+        } else {
+            let open = scan_to_brace(css, i)
+            if open >= n {
+                i = n
+            } else if css.byte(open) == 125 {
+                i = open + 1
+            } else {
+                let prelude = css[i..open]
+                let close = matching_brace(css, open)
+                let end = if close < n { close } else { n }
+                let block = css[open + 1..end]
+                let decls = parse_declarations(block)
+                let sels = parse_selector_list(prelude)
+                for sel in move sels {
+                    rules.push(Rule { selector: sel, decls: decls.clone(), order })
+                    order = order + 1
+                }
+                i = if close < n { close + 1 } else { n }
+            }
+        }
+    }
+    rules
+}
+
+// ---------- specificity ----------
+
+pub fn specificity(s: Selector) -> u64 {
+    let total: u64 = 0
+    for c in s.parts {
+        if c.id != "" { total = total + 10000 }
+        total = total + c.classes.len() * 100
+        if c.tag != "" { total = total + 1 }
+    }
+    total
+}
+
+// ---------- matching ----------
+
+fn has_class(d: Dom, node: u64, want: str) -> bool {
+    let cls = d.attr(node, "class") ?? ""
+    let parts = cls.split(" ")
+    for part in parts {
+        if part.trim() == want { return true }
+    }
     false
 }
 
-pub fn specificity(s: Selector) -> u64 {
-    0
+fn compound_matches(c: Compound, d: Dom, node: u64) -> bool {
+    if d.kind(node) != .Element { return false }
+    if c.tag != "" {
+        if !eq_ignore_ascii_case(d.tag(node), c.tag) { return false }
+    }
+    if c.id != "" {
+        let id = d.attr(node, "id") ?? ""
+        if id != c.id { return false }
+    }
+    for cls in c.classes {
+        if !has_class(d, node, cls) { return false }
+    }
+    true
+}
+
+// Right-to-left match of `parts[idx]` against `node`.
+fn match_from(s: Selector, d: Dom, idx: u64, node: u64) -> bool {
+    if !compound_matches(s.parts[idx], d, node) { return false }
+    if idx == 0 { return true }
+    if s.child[idx - 1] {
+        let parent = d.parent(node)
+        if parent == NO_PARENT { return false }
+        return match_from(s, d, idx - 1, parent)
+    }
+    let cur = d.parent(node)
+    while cur != NO_PARENT {
+        if match_from(s, d, idx - 1, cur) { return true }
+        cur = d.parent(cur)
+    }
+    false
+}
+
+pub fn matches(r: Rule, d: Dom, node: u64) -> bool {
+    let count = r.selector.parts.len()
+    if count == 0 { return false }
+    match_from(r.selector, d, count - 1, node)
 }
