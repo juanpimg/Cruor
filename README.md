@@ -5,7 +5,7 @@
 <h1 align="center">Megi Web Engine</h1>
 
 <p align="center">
-  <strong>Un motor de navegación web open source, escrito desde cero en Rust.</strong><br>
+  <strong>Un motor de navegación web open source, escrito desde cero en Blood.</strong><br>
   Sin forks de Blink, WebKit ni Gecko. Conformidad WHATWG/W3C verificada contra WPT.
 </p>
 
@@ -49,18 +49,20 @@ El estado vivo —tests, hitos cerrados y pendientes— está en **[`PROGRESS.md
 
 ## Empieza en 60 segundos
 
-Requisitos: **Rust Edición 2024** (MSRV 1.91+). Para la ventana gráfica, X11 o Wayland.
+Requisitos: **Blood 0.0.19+**. Para la ventana gráfica, X11 o Wayland.
 
 ```bash
-# Shell Rune (UI por defecto): abre la ventana y usa la barra de direcciones
-cargo run --release -p megi-rune
+cd blood
 
-# Captura headless (sin servidor gráfico)
-cargo run --release -p megi-native -- https://example.com --screenshot out.png --width 1024 --height 768
+# Compilar el motor
+tools/blood1 build -o out
+
+# Renderizar una página a PNG
+tools/blood1 run -- fixtures/01-simple-article.html out.png 800
 
 # Tests y gate de conformidad
-cargo test --workspace
-cargo run --release -p megi-test-harness -- --summary
+tools/blood1 test
+tools/blood1 check
 ```
 
 > `megi-rune` es el shell interactivo. `megi-native` es el CLI headless (capturas, PDF, WebDriver e IPC); `megi-browser` queda como librería de servicios.
