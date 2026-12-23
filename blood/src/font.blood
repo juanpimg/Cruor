@@ -5,11 +5,11 @@ namespace megi
 // punctuation/symbol codepoints listed in EXTRA_CODEPOINTS).
 //
 // Faces (FACE_SANS / FACE_SERIF / FACE_MONO, see draw_text_face):
-//   * regular: atlas_parts()             advances ADVANCES_HEX
-//   * bold:    bold_atlas_parts()        advances BOLD_ADVANCES_HEX (DejaVu Sans Bold)
-//   * serif:   serif_atlas_parts()       advances SERIF_ADVANCES_HEX (DejaVu Serif)
-//   * mono:    mono_atlas_parts()        advances MONO_ADVANCES_HEX (DejaVu Sans Mono)
-//     Each face also has a bold atlas (e.g. serif_bold_atlas_parts()).
+//   * regular: ATLAS_SANS             advances ADVANCES_HEX
+//   * bold:    ATLAS_SANS_BOLD        advances BOLD_ADVANCES_HEX (DejaVu Sans Bold)
+//   * serif:   ATLAS_SERIF            advances SERIF_ADVANCES_HEX (DejaVu Serif)
+//   * mono:    ATLAS_MONO             advances MONO_ADVANCES_HEX (DejaVu Sans Mono)
+//     Each face also has a bold atlas (e.g. ATLAS_SERIF_BOLD).
 //   * italic:  synthetic oblique. There is no oblique atlas: each source row of
 //     the selected face's glyph is shifted right by
 //     (h - 1 - row) * size / (4 * FONT_PX) - h * size / (8 * FONT_PX) pixels,
@@ -43,9 +43,15 @@ namespace megi
 // source pixel expands into a disjoint destination rectangle. Below 16 px the
 // scale is a downsample and each destination pixel keeps the MAX alpha of the
 // source pixels mapping into it, on both axes, so 1 px strokes (a comma, the H
-// crossbar at 14 px) never vanish. The atlas is decoded on every call (Blood
-// has no mutable globals); callers drawing many runs should keep sizes at 16
-// or accept the decode cost.
+// crossbar at 14 px) never vanish. At exactly 16 px the 1:1 case writes ink
+// straight into the canvas buffer: per row it clips the x range once, then
+// blends each covered pixel inline (no fill_rect call per ink pixel).
+//
+// The atlases are static byte constants (font_data.blood), so a draw call
+// borrows them as a slice and decodes nothing. The glyph table (211 entries)
+// is still rebuilt per call: caching it across calls would need an API change
+// (an Atlas handle threaded from paint through the draw functions) because
+// Blood has no mutable globals, and paint.blood lives outside this lane.
 
 pub const FONT_STYLE_NORMAL: u64 = 0
 pub const FONT_STYLE_ITALIC: u64 = 1
@@ -71,38 +77,8 @@ fn hex_byte(s: str, at: u64) -> u64 {
     hex_nibble(s.byte(at * 2)) * 16 + hex_nibble(s.byte(at * 2 + 1))
 }
 
-fn decode_hex(parts: Vec<str>) -> Vec<u8> {
-    let out: Vec<u8> = []
-    for part in parts {
-        let i: u64 = 0
-        while i + 1 < part.len() {
-            out.push((hex_nibble(part.byte(i)) * 16 + hex_nibble(part.byte(i + 1))).to_u8())
-            i += 2
-        }
-    }
-    out
-}
-
-fn decode_atlas(bold: bool) -> Vec<u8> {
-    if bold { decode_hex(bold_atlas_parts()) } else { decode_hex(atlas_parts()) }
-}
-
-fn advances_for(bold: bool) -> str {
-    if bold { BOLD_ADVANCES_HEX } else { ADVANCES_HEX }
-}
-
 fn face_or_default(face: u64) -> u64 {
     if face == FACE_SERIF || face == FACE_MONO { face } else { FACE_SANS }
-}
-
-fn decode_atlas_face(face: u64, bold: bool) -> Vec<u8> {
-    if face == FACE_SERIF {
-        if bold { decode_hex(serif_bold_atlas_parts()) } else { decode_hex(serif_atlas_parts()) }
-    } else if face == FACE_MONO {
-        if bold { decode_hex(mono_bold_atlas_parts()) } else { decode_hex(mono_atlas_parts()) }
-    } else {
-        decode_atlas(bold)
-    }
 }
 
 fn advances_for_face(face: u64, bold: bool) -> str {
@@ -110,13 +86,15 @@ fn advances_for_face(face: u64, bold: bool) -> str {
         if bold { BOLD_SERIF_ADVANCES_HEX } else { SERIF_ADVANCES_HEX }
     } else if face == FACE_MONO {
         if bold { BOLD_MONO_ADVANCES_HEX } else { MONO_ADVANCES_HEX }
+    } else if bold {
+        BOLD_ADVANCES_HEX
     } else {
-        advances_for(bold)
+        ADVANCES_HEX
     }
 }
 
 fn decode_glyphs(data: [u8]) -> Vec<Glyph> {
-    let glyphs: Vec<Glyph> = []
+    let glyphs: Vec<Glyph> = Vec.with_capacity(GLYPH_COUNT)
     let pos: u64 = 0
     for _ in 0..GLYPH_COUNT {
         let advance = data[pos].to_u64()
@@ -209,7 +187,6 @@ pub fn draw_text_fitted(mut c: Canvas, x: u64, y: u64, text: str, size: u64, col
 // the H crossbar at 14 px). Upscaled rects do not overlap, so that path still
 // fills directly.
 priv fn draw_glyph_downscaled(mut c: Canvas, data: [u8], g: Glyph, origin_x: i64, y: u64, sz: u64, color: Color, italic: bool) {
-    if g.w == 0 || g.h == 0 { return }
     let base_y: i64 = (g.top * sz / FONT_PX).to_i64()
     let last_y: i64 = ((g.top + g.h - 1) * sz / FONT_PX).to_i64()
     let dest_h: u64 = (last_y - base_y + 1).to_u64()
@@ -217,7 +194,7 @@ priv fn draw_glyph_downscaled(mut c: Canvas, data: [u8], g: Glyph, origin_x: i64
     // Room for the synthetic oblique shear on either side of the ink box.
     let pad: i64 = 8
     let stride: u64 = dest_w + 16
-    let cov: Vec<u8> = []
+    let cov: Vec<u8> = Vec.with_capacity(stride * dest_h)
     let n: u64 = stride * dest_h
     let k: u64 = 0
     while k < n {
@@ -265,76 +242,159 @@ priv fn draw_glyph_downscaled(mut c: Canvas, data: [u8], g: Glyph, origin_x: i64
     }
 }
 
+// 1:1 ink at exactly 16 px. Per source row the destination y is fixed and the
+// x range is clipped once, so the inner loop has no per-pixel bounds branch
+// and writes the canvas buffer directly (same blend math as fill_rect).
+priv fn draw_glyph_16(mut c: Canvas, data: [u8], g: Glyph, origin_x: i64, y: u64, color: Color, italic: bool) {
+    let cw = c.width
+    let ch = c.height
+    let cwi = cw.to_i64()
+    let cr = color.r.to_u64()
+    let cg = color.g.to_u64()
+    let cb = color.b.to_u64()
+    let ca = color.a.to_u64()
+    let gy: u64 = 0
+    while gy < g.h {
+        // Synthetic oblique: rows near the top lean right the most.
+        let slant: i64 = if italic {
+            ((g.h - gy - 1) * FONT_PX / (4 * FONT_PX)).to_i64()
+                - (g.h * FONT_PX / (8 * FONT_PX)).to_i64()
+        } else {
+            0
+        }
+        let py = y + g.top + gy
+        if py < ch {
+            let ox: i64 = origin_x + slant
+            let gx0: u64 = if ox < 0 { (-ox).to_u64() } else { 0 }
+            let room: i64 = cwi - ox
+            let gx1: u64 = if room <= 0 { 0 } else if room > g.w.to_i64() { g.w } else { room.to_u64() }
+            if gx0 < gx1 {
+                let row = py * cw
+                let src = g.offset + gy * g.w
+                let gx = gx0
+                while gx < gx1 {
+                    let a = data[src + gx].to_u64()
+                    if a != 0 {
+                        let eff = a * ca / 255
+                        if eff != 0 {
+                            let i = (row + (ox + gx.to_i64()).to_u64()) * 4
+                            if eff == 255 {
+                                c.pixels[i] = color.r
+                                c.pixels[i + 1] = color.g
+                                c.pixels[i + 2] = color.b
+                                c.pixels[i + 3] = 255
+                            } else {
+                                let inv = 255 - eff
+                                c.pixels[i] = ((cr * eff + c.pixels[i].to_u64() * inv) / 255).to_u8()
+                                c.pixels[i + 1] = ((cg * eff + c.pixels[i + 1].to_u64() * inv) / 255).to_u8()
+                                c.pixels[i + 2] = ((cb * eff + c.pixels[i + 2].to_u64() * inv) / 255).to_u8()
+                                c.pixels[i + 3] = 255
+                            }
+                        }
+                    }
+                    gx += 1
+                }
+            }
+        }
+        gy += 1
+    }
+}
+
+// Upscaled ink (size > FONT_PX): each source pixel is a disjoint rectangle.
+priv fn draw_glyph_scaled(mut c: Canvas, data: [u8], g: Glyph, origin_x: i64, y: u64, sz: u64, color: Color, italic: bool) {
+    let szi = sz.to_i64()
+    let cr = color.r
+    let cg = color.g
+    let cb = color.b
+    let ca = color.a.to_u64()
+    let gy: u64 = 0
+    while gy < g.h {
+        let slant: i64 = if italic {
+            ((g.h - gy - 1) * sz / (4 * FONT_PX)).to_i64()
+                - (g.h * sz / (8 * FONT_PX)).to_i64()
+        } else {
+            0
+        }
+        let gx: u64 = 0
+        while gx < g.w {
+            let a = data[g.offset + gy * g.w + gx].to_u64()
+            let x0 = origin_x + slant + gx.to_i64() * szi / 16
+            let x1 = origin_x + slant + (gx + 1).to_i64() * szi / 16
+            let y0 = y.to_i64() + (g.top + gy).to_i64() * szi / 16
+            let y1 = y.to_i64() + (g.top + gy + 1).to_i64() * szi / 16
+            if a > 0 && x0 >= 0 && x1 > x0 && y1 > y0 {
+                let eff = (a * ca / 255).to_u8()
+                c.fill_rect(x0.to_u64(), y0.to_u64(), (x1 - x0).to_u64(), (y1 - y0).to_u64(), Color.rgba(cr, cg, cb, eff))
+            }
+            gx += 1
+        }
+        gy += 1
+    }
+}
+
+// Dispatches to the 1:1 fast path at 16 px, the coverage-preserving downsample
+// below it and the disjoint-rect upscale above it.
+priv fn draw_glyph(mut c: Canvas, data: [u8], g: Glyph, origin_x: i64, y: u64, sz: u64, color: Color, italic: bool) {
+    if g.w == 0 || g.h == 0 { return }
+    if sz < FONT_PX {
+        draw_glyph_downscaled(mut c, data, g, origin_x, y, sz, color, italic)
+    } else if sz == FONT_PX {
+        draw_glyph_16(mut c, data, g, origin_x, y, color, italic)
+    } else {
+        draw_glyph_scaled(mut c, data, g, origin_x, y, sz, color, italic)
+    }
+}
+
 priv fn draw_run(mut c: Canvas, x: u64, y: u64, text: str, size: u64, color: Color, face: u64, bold: bool, font_style: u64, fit: bool) -> u64 {
     let sz = if size < 1 { FONT_PX } else { size }
     let szi = sz.to_i64()
-    let data = decode_atlas_face(face, bold)
-    let glyphs = decode_glyphs(data.view_of())
+    let data: [u8] = if face == FACE_SERIF {
+        if bold { ATLAS_SERIF_BOLD } else { ATLAS_SERIF }
+    } else if face == FACE_MONO {
+        if bold { ATLAS_MONO_BOLD } else { ATLAS_MONO }
+    } else if bold {
+        ATLAS_SANS_BOLD
+    } else {
+        ATLAS_SANS
+    }
+    let glyphs = decode_glyphs(data)
     let italic = font_style == FONT_STYLE_ITALIC
-    let bold_advances = advances_for_face(face, true)
-    let regular_advances = advances_for_face(face, false)
-    let indices: Vec<u64> = []
+    // Totals are only needed to re-space a fitted bold run; other runs keep
+    // the historical per-glyph rounding and never pay for this pass.
     let bold_total: u64 = 0
     let regular_total: u64 = 0
-    for cp: u32 in text.chars() {
-        if glyph_index(cp.to_u64()) is .Some(gi) {
-            indices.push(gi)
-            bold_total += hex_byte(bold_advances, gi)
-            regular_total += hex_byte(regular_advances, gi)
+    let bold_advances = if fit { advances_for_face(face, true) } else { "" }
+    let regular_advances = if fit { advances_for_face(face, false) } else { "" }
+    if fit {
+        for cp: u32 in text.chars() {
+            if glyph_index(cp.to_u64()) is .Some(gi) {
+                bold_total += hex_byte(bold_advances, gi)
+                regular_total += hex_byte(regular_advances, gi)
+            }
         }
     }
     let pen = x
     let bold_units: u64 = 0
     let regular_units: u64 = 0
-    for gi in indices {
-        let g = glyphs[gi]
-        let origin_x = pen.to_i64() + (g.left.to_i64() - LEFT_BIAS.to_i64()) * szi / FONT_PX.to_i64()
-        if sz < FONT_PX {
-            draw_glyph_downscaled(mut c, data.view_of(), g, origin_x, y, sz, color, italic)
-        } else {
-            let gy: u64 = 0
-            while gy < g.h {
-                // Synthetic oblique: rows near the top lean right the most.
-                let slant: i64 = if italic {
-                    ((g.h - gy - 1) * sz / (4 * FONT_PX)).to_i64()
-                        - (g.h * sz / (8 * FONT_PX)).to_i64()
-                } else {
-                    0
-                }
-                let gx: u64 = 0
-                while gx < g.w {
-                    let a = data[g.offset + gy * g.w + gx].to_u64()
-                    let x0 = origin_x + slant + gx.to_i64() * szi / 16
-                    let x1 = origin_x + slant + (gx + 1).to_i64() * szi / 16
-                    let y0 = y.to_i64() + (g.top + gy).to_i64() * szi / 16
-                    let y1 = y.to_i64() + (g.top + gy + 1).to_i64() * szi / 16
-                    if a > 0 && x0 >= 0 && x1 > x0 && y1 > y0 {
-                        let eff = (a * color.a.to_u64() / 255).to_u8()
-                        c.fill_rect(
-                            x0.to_u64(),
-                            y0.to_u64(),
-                            (x1 - x0).to_u64(),
-                            (y1 - y0).to_u64(),
-                            Color.rgba(color.r, color.g, color.b, eff),
-                        )
-                    }
-                    gx += 1
-                }
-                gy += 1
+    for cp: u32 in text.chars() {
+        if glyph_index(cp.to_u64()) is .Some(gi) {
+            let g = glyphs[gi]
+            let origin_x = pen.to_i64() + (g.left.to_i64() - LEFT_BIAS.to_i64()) * szi / FONT_PX.to_i64()
+            draw_glyph(mut c, data, g, origin_x, y, sz, color, italic)
+            // Fitted bold runs keep the face's ink but walk the regular
+            // advance grid, so the run ends exactly where layout expects.
+            // Bold glyphs are spread proportionally through the run to avoid
+            // piling up at its start. Other runs keep the historical
+            // per-glyph rounding.
+            if fit && bold && bold_total > 0 {
+                bold_units += g.advance
+                pen = x + (bold_units * regular_total / bold_total) * sz / FONT_PX
+            } else if fit && bold {
+                regular_units += hex_byte(regular_advances, gi)
+                pen = x + regular_units * sz / FONT_PX
+            } else {
+                pen += g.advance * sz / FONT_PX
             }
-        }
-        // Fitted bold runs keep the face's ink but walk the regular advance
-        // grid, so the run ends exactly where layout expects. Bold glyphs are
-        // spread proportionally through the run to avoid piling up at its
-        // start. Other runs keep the historical per-glyph rounding.
-        if fit && bold && bold_total > 0 {
-            bold_units += g.advance
-            pen = x + (bold_units * regular_total / bold_total) * sz / FONT_PX
-        } else if fit && bold {
-            regular_units += hex_byte(regular_advances, gi)
-            pen = x + regular_units * sz / FONT_PX
-        } else {
-            pen += g.advance * sz / FONT_PX
         }
     }
     pen - x
