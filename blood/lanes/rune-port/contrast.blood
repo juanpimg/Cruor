@@ -1,0 +1,110 @@
+namespace megi_rune
+
+// WCAG 2.2 contrast math for the shell's palette.
+//
+// Ported from crates/megi-rune/src/a11y_contrast.rs. The oracle's colours are
+// `rune::Color` (a GPU UI type) and its token table lives in view/tokens.rs,
+// which needs the Rune runtime; this module keeps the specified formula and a
+// plain linear-sRGB struct instead. Colours of the shell are linear sRGB, the
+// space relative luminance is defined in, so no gamma round-trip is needed.
+
+// Straight-alpha colour in linear sRGB, channels in `0.0..=1.0`.
+@derive(Copy, Eq)
+pub struct LinearColor {
+    pub r: f32,
+    pub g: f32,
+    pub b: f32,
+    pub a: f32,
+}
+
+pub fn LinearColor.rgba(r: f32, g: f32, b: f32, a: f32) -> LinearColor {
+    LinearColor { r, g, b, a }
+}
+
+pub fn LinearColor.rgb(r: f32, g: f32, b: f32) -> LinearColor {
+    LinearColor { r, g, b, a: 1.0 }
+}
+
+pub const LinearColor.BLACK: LinearColor = LinearColor { r: 0.0, g: 0.0, b: 0.0, a: 1.0 }
+pub const LinearColor.WHITE: LinearColor = LinearColor { r: 1.0, g: 1.0, b: 1.0, a: 1.0 }
+
+// WCAG 2.2 §relative-luminance: coefficients of linear sRGB.
+pub fn relative_luminance(c: LinearColor) -> f32 {
+    0.2126 * c.r + 0.7152 * c.g + 0.0722 * c.b
+}
+
+// Composes `fg` over `bg` with straight alpha, in linear light.
+pub fn composite_over(fg: LinearColor, bg: LinearColor) -> LinearColor {
+    let a = fg.a.clamp(0.0, 1.0)
+    LinearColor {
+        r: fg.r * a + bg.r * (1.0 - a),
+        g: fg.g * a + bg.g * (1.0 - a),
+        b: fg.b * a + bg.b * (1.0 - a),
+        a: 1.0,
+    }
+}
+
+// WCAG 2.2 contrast ratio between two opaque colours: `(L1 + 0.05) / (L2 + 0.05)`.
+pub fn contrast_ratio(fg: LinearColor, bg: LinearColor) -> f32 {
+    let l1 = relative_luminance(composite_over(fg, bg))
+    let l2 = relative_luminance(bg)
+    let hi = if l1 > l2 { l1 } else { l2 }
+    let lo = if l1 > l2 { l2 } else { l1 }
+    (hi + 0.05) / (lo + 0.05)
+}
+
+// Thresholds from WCAG 2.2: 4.5:1 body text (§1.4.3), 3:1 large text and
+// non-text contrast for controls and icons (§1.4.11).
+pub const AA_TEXT: f32 = 4.5
+pub const AA_LARGE_OR_ICON: f32 = 3.0
+
+pub fn passes_text(fg: LinearColor, bg: LinearColor) -> bool {
+    contrast_ratio(fg, bg) >= AA_TEXT
+}
+
+pub fn passes_large(fg: LinearColor, bg: LinearColor) -> bool {
+    contrast_ratio(fg, bg) >= AA_LARGE_OR_ICON
+}
+
+test "black on white is the maximum ratio" {
+    let got = contrast_ratio(LinearColor.BLACK, LinearColor.WHITE)
+    assert (got - 21.0).abs() < 0.001, "WCAG says 21:1, got ${got}"
+}
+
+test "a colour has no contrast with itself" {
+    let c = LinearColor.rgb(0.3, 0.4, 0.5)
+    assert (contrast_ratio(c, c) - 1.0).abs() < 0.0001
+}
+
+test "luminance weights green most" {
+    let green = relative_luminance(LinearColor.rgb(0.0, 1.0, 0.0))
+    let red = relative_luminance(LinearColor.rgb(1.0, 0.0, 0.0))
+    let blue = relative_luminance(LinearColor.rgb(0.0, 0.0, 1.0))
+    assert green > red
+    assert red > blue
+    assert (green - 0.7152).abs() < 0.0001
+}
+
+test "compositing half transparent red over black halves it" {
+    let over = composite_over(LinearColor.rgba(1.0, 0.0, 0.0, 0.5), LinearColor.BLACK)
+    assert (over.r - 0.5).abs() < 0.0001
+    assert over.g == 0.0
+    assert over.a == 1.0
+}
+
+test "an opaque foreground ignores the background" {
+    let red = LinearColor.rgb(1.0, 0.0, 0.0)
+    let over_black = composite_over(red, LinearColor.BLACK)
+    let over_white = composite_over(red, LinearColor.WHITE)
+    assert over_black == over_white
+}
+
+test "thresholds separate body text from icon contrast" {
+    // Mid grey (linear 0.5) on black: 11:1, passes both.
+    let mid = LinearColor.rgb(0.5, 0.5, 0.5)
+    assert passes_text(mid, LinearColor.BLACK)
+    // Linear 0.1 on black: (0.15 / 0.05) = 3:1, icon only.
+    let dim = LinearColor.rgb(0.1, 0.1, 0.1)
+    assert passes_large(dim, LinearColor.BLACK)
+    assert !passes_text(dim, LinearColor.BLACK)
+}

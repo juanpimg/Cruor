@@ -1,0 +1,260 @@
+namespace megi_rune
+
+// Page-to-shell geometry and viewport metrics.
+//
+// Ported from `crates/megi-rune/src/state/geometry.rs`, the pure half of
+// `state/viewport.rs` (`clamp_viewport`, the layout decision) and the scroll
+// metrics used by `state/scroll.rs` + `tabs.rs`.
+
+// Clamps viewport dimensions to `[160..=7680] x [120..=4320]`.
+pub fn clamp_viewport(width: u32, height: u32) -> (u32, u32) {
+    let w = if width < 160 {
+        160
+    } else if width > 7680 {
+        7680
+    } else {
+        width
+    }
+    let h = if height < 120 {
+        120
+    } else if height > 4320 {
+        4320
+    } else {
+        height
+    }
+    (w, h)
+}
+
+fn clamp_u32(value: u32, lo: u32, hi: u32) -> u32 {
+    if value < lo {
+        lo
+    } else if value > hi {
+        hi
+    } else {
+        value
+    }
+}
+
+fn abs_diff_u32(a: u32, b: u32) -> u32 {
+    if a > b { a - b } else { b - a }
+}
+
+// What the shell must update after a page layout pass.
+@derive(Eq)
+pub struct LayoutDecision {
+    // Tab viewport height to store, when it moved by 4 px or more.
+    pub viewport_h: Option<u32>,
+    // Engine viewport to request, when the width moved by 24 px or more.
+    pub desired_viewport: Option<(u32, u32)>,
+}
+
+// The geometry of the rendered page inside the shell, in CSS pixels.
+@derive(Copy, Eq)
+pub struct PageView {
+    pub page_w: u32,
+    pub page_h: u32,
+    pub content_h: u32,
+    pub scroll_y: f32,
+}
+
+pub fn PageView.new(page_w: u32, page_h: u32, content_h: u32, scroll_y: f32) -> PageView {
+    PageView { page_w, page_h, content_h, scroll_y }
+}
+
+// Uniform scale of the page inside its box, or None before layout.
+fn page_scale(page: PageView, box_w: f32, box_h: f32) -> Option<f32> {
+    if page.page_w == 0 || page.page_h == 0 || box_w <= 0.0 || box_h <= 0.0 {
+        return .None
+    }
+    .Some(std.f32.min(
+        box_w / page.page_w.to_f32(),
+        box_h / page.page_h.to_f32(),
+    ))
+}
+
+// Maps a CSS-pixel rectangle of the page into shell-local space.
+pub fn PageView.css_rect(page: PageView, page_rect: [f32; 4], rect: [f32; 4]) -> Option<[f32; 4]> {
+    let scale = match page_scale(page, page_rect[2], page_rect[3]) {
+        .Some(scale) => scale,
+        .None => return .None,
+    }
+    let sw = page.page_w.to_f32()
+    let sh = page.page_h.to_f32()
+    let origin_x = page_rect[0] + (page_rect[2] - sw * scale) * 0.5
+    let origin_y = page_rect[1] + (page_rect[3] - sh * scale) * 0.5
+    .Some([
+        origin_x + rect[0] * scale,
+        origin_y + rect[1] * scale,
+        rect[2] * scale,
+        rect[3] * scale,
+    ])
+}
+
+// Maps a shell-local point into CSS pixels (page space, scroll included).
+//
+// The oracle deliberately treats the local coordinates as relative to the page
+// area: the origin ignores `page_rect[0]`/`[1]`. That asymmetry with `css_rect`
+// is kept verbatim.
+pub fn PageView.css_point(
+    page: PageView,
+    page_rect: [f32; 4],
+    local_x: f32,
+    local_y: f32,
+) -> Option<(f32, f32)> {
+    let scale = match page_scale(page, page_rect[2], page_rect[3]) {
+        .Some(scale) => scale,
+        .None => return .None,
+    }
+    let sw = page.page_w.to_f32()
+    let sh = page.page_h.to_f32()
+    let origin_x = (page_rect[2] - sw * scale) * 0.5
+    let origin_y = (page_rect[3] - sh * scale) * 0.5
+    let css_x = (local_x - origin_x) / scale
+    let css_y = (local_y - origin_y) / scale + page.scroll_y
+    let content_h = if page.content_h > 0 { page.content_h.to_f32() } else { sh }
+    if css_x < 0.0 || css_y < 0.0 || css_x > sw || css_y > content_h {
+        return .None
+    }
+    .Some((css_x, css_y))
+}
+
+// (thumb_y, thumb_h) for the vertical scrollbar, or None without scrolling.
+pub fn scrollbar_metrics(
+    content_h: u32,
+    viewport_h: u32,
+    scroll_y: f32,
+    track_h: f32,
+    page_complete: bool,
+) -> Option<(f32, f32)> {
+    let visible = if viewport_h > 0 { viewport_h } else { 1 }
+    let max_scroll = if page_complete && content_h > visible {
+        (content_h - visible).to_f32()
+    } else {
+        0.0
+    }
+    if max_scroll <= 0.0 {
+        return .None
+    }
+    let track = std.f32.max(track_h, 80.0)
+    let ratio = std.f32.clamp(
+        viewport_h.to_f32() / std.f32.max(content_h, 1).to_f32(),
+        0.08,
+        1.0,
+    )
+    let thumb_h = std.f32.max(track * ratio, 28.0)
+    let progress = std.f32.clamp(scroll_y / max_scroll, 0.0, 1.0)
+    .Some((progress * (track - thumb_h), thumb_h))
+}
+
+// Scroll step for one "page": 90 % of the viewport, at least 48 px
+// (`State::scroll_page`).
+pub fn scroll_page_step(viewport_h: u32) -> f32 {
+    std.f32.max(viewport_h.to_f32() * 0.9, 48.0)
+}
+
+// The `on_page_layout` decision: divide the laid-out box by the zoom, clamp it
+// to sane engine limits, and report the tab/viewport updates it implies.
+pub fn layout_decision(
+    rect: [f32; 4],
+    zoom: f32,
+    tab_content_w: u32,
+    tab_viewport_h: u32,
+) -> LayoutDecision {
+    let none = LayoutDecision { viewport_h: .None, desired_viewport: .None }
+    if rect[2] < 160.0 || rect[3] < 120.0 {
+        return none
+    }
+    let factor = std.f32.clamp(zoom, 0.25, 4.0)
+    let raw_w = std.f32.max((rect[2] / factor).round(), 1.0).to_u32()
+    let raw_h = std.f32.max((rect[3] / factor).round(), 1.0).to_u32()
+    let (clamped_w, clamped_h) = clamp_viewport(raw_w, raw_h)
+    let target_w = clamp_u32(clamped_w, 320, 2560)
+    let target_h = clamp_u32(clamped_h, 200, 1600)
+    let viewport_h = if abs_diff_u32(tab_viewport_h, target_h) >= 4 {
+        .Some(target_h)
+    } else {
+        .None
+    }
+    let desired_viewport = if abs_diff_u32(tab_content_w, target_w) >= 24 {
+        .Some((target_w, target_h))
+    } else {
+        .None
+    }
+    LayoutDecision { viewport_h, desired_viewport }
+}
+
+test "clamp viewport guards extreme dimensions" {
+    assert clamp_viewport(0, 0) == (160, 120)
+    assert clamp_viewport(90, 50) == (160, 120)
+    assert clamp_viewport(1280, 720) == (1280, 720)
+    assert clamp_viewport(99999, 99999) == (7680, 4320)
+}
+
+test "a rect round-trips through the page scale" {
+    let page = PageView.new(800, 600, 600, 0.0)
+    let mapped = PageView.css_rect(page, [8.0, 8.0, 400.0, 300.0], [0.0, 0.0, 100.0, 50.0])
+    assert (mapped is .Some(_))
+    let m = match mapped {
+        .Some(m) => m,
+        .None => [0.0; 4],
+    }
+    // 400/800 = 300/600 = 0.5: the page fills the box and only x/y shift.
+    assert m[0] == 8.0
+    assert m[1] == 8.0
+    assert m[2] == 50.0
+    assert m[3] == 25.0
+}
+
+test "an unlaid page has no mapping" {
+    let page = PageView.new(0, 0, 0, 0.0)
+    assert (PageView.css_rect(page, [0.0, 0.0, 10.0, 10.0], [0.0, 0.0, 1.0, 1.0]) is .None)
+    assert (PageView.css_point(page, [0.0, 0.0, 10.0, 10.0], 1.0, 1.0) is .None)
+}
+
+test "a point maps back into CSS space with scroll and bounds" {
+    let page = PageView.new(800, 600, 600, 10.0)
+    // scale 0.5, origin 0: local 100 -> css 200; local 50 -> css 100 + 10.
+    assert PageView.css_point(page, [8.0, 8.0, 400.0, 300.0], 100.0, 50.0) == .Some((200.0, 110.0))
+    assert PageView.css_point(page, [8.0, 8.0, 400.0, 300.0], -10.0, 50.0) == .None
+    assert PageView.css_point(page, [8.0, 8.0, 400.0, 300.0], 500.0, 50.0) == .None
+    assert PageView.css_point(page, [8.0, 8.0, 400.0, 300.0], 100.0, 500.0) == .None
+}
+
+test "scrollbar thumb tracks progress and clamps" {
+    let metrics = scrollbar_metrics(1000, 400, 300.0, 400.0, true)
+    assert (metrics is .Some(_))
+    let (thumb_y, thumb_h) = match metrics {
+        .Some(pair) => pair,
+        .None => (0.0, 0.0),
+    }
+    assert std.f32.abs(thumb_h - 160.0) < 0.01, "40 % of the track"
+    assert std.f32.abs(thumb_y - 120.0) < 0.01, "half-way down the remaining track"
+    // Over-scroll clamps to the bottom.
+    match scrollbar_metrics(1000, 400, 9999.0, 400.0, true) {
+        .Some((y, _)) => assert std.f32.abs(y - 240.0) < 0.01,
+        .None => assert false,
+    }
+    // A short page or viewport-only frame has no scrollbar.
+    assert scrollbar_metrics(400, 400, 0.0, 400.0, true) == .None
+    assert scrollbar_metrics(1000, 400, 0.0, 400.0, false) == .None
+}
+
+test "the scroll step is a viewport or 48 px" {
+    assert std.f32.abs(scroll_page_step(820) - 738.0) < 0.001
+    assert scroll_page_step(10) == 48.0
+}
+
+test "layout divides the box by zoom and asks for big changes" {
+    let d = layout_decision([0.0, 0.0, 1200.0, 800.0], 1.0, 1120, 820)
+    assert d.viewport_h == .Some(800), "20 px is enough for the height"
+    assert d.desired_viewport == .Some((1200, 800)), "80 px is enough for the width"
+    let zoomed = layout_decision([0.0, 0.0, 1200.0, 800.0], 2.0, 1120, 820)
+    assert zoomed.desired_viewport == .Some((600, 400))
+    // Tiny boxes are ignored.
+    let tiny = layout_decision([0.0, 0.0, 100.0, 100.0], 1.0, 1120, 820)
+    assert tiny.viewport_h == .None && tiny.desired_viewport == .None
+    // Sub-threshold changes request nothing.
+    let steady = layout_decision([0.0, 0.0, 1140.0, 820.0], 1.0, 1120, 820)
+    assert steady.viewport_h == .None
+    assert steady.desired_viewport == .None
+}

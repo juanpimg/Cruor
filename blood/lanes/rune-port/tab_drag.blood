@@ -1,0 +1,118 @@
+namespace megi_rune
+
+// Drag-to-reorder state for the tab strip.
+//
+// Ported from crates/megi-rune/src/state/tab_drag.rs. The oracle receives
+// `rune::Drag` phases from the UI framework; rune is blocked in Blood, so this
+// lane keeps the pure state machine: press records the source, move picks the
+// target slot from the horizontal travel, release commits the move or tears the
+// tab out into a new window.
+
+// The tab being dragged and the slot it would land in.
+@derive(Copy, Eq)
+pub struct TabDrag {
+    pub id: u64,
+    pub from: u64,
+    pub to: u64,
+    // Horizontal pointer travel since the press, in points.
+    pub dx: f32,
+    // Width of the dragged tab, so neighbours open exactly one slot.
+    pub w: f32,
+    // Vertical pointer travel since the press, in points.
+    pub dy: f32,
+}
+
+// A press on tab `id` at strip slot `from`.
+pub fn TabDrag.begin(id: u64, from: u64) -> TabDrag {
+    TabDrag { id, from, to: from, dx: 0.0, w: 1.0, dy: 0.0 }
+}
+
+// Horizontal travel (points) below which the drag does not pick a new slot.
+pub const REORDER_THRESHOLD: f32 = 4.0
+
+// Vertical travel (points) that tears the tab out into a new window.
+pub const TEAR_OUT_DY: f32 = -48.0
+
+// Applies one move sample; returns the updated drag.
+pub fn TabDrag.moved(drag: TabDrag, dx: f32, dy: f32, w: f32, tab_count: u64) -> TabDrag {
+    let out = TabDrag {
+        id: drag.id,
+        from: drag.from,
+        to: drag.to,
+        dx,
+        w: w.max(1.0),
+        dy,
+    }
+    if std.f32.abs(dx) >= REORDER_THRESHOLD && tab_count > 0 {
+        let last = tab_count - 1
+        let mut target = drag.from
+        if dx >= 0.0 {
+            target = drag.from + (dx / out.w).round().to_u64()
+            if target > last {
+                target = last
+            }
+        } else {
+            let step = ((0.0 - dx) / out.w).round().to_u64()
+            if step >= drag.from {
+                target = 0
+            } else {
+                target = drag.from - step
+            }
+        }
+        out.to = target
+    }
+    out
+}
+
+// What releasing the drag does.
+@derive(Eq)
+pub enum DragOutcome {
+    // Nothing to do (cancelled, or dropped on its own slot).
+    Nothing,
+    // Reorder the strip from `from` to `to`.
+    Reorder { from: u64, to: u64 },
+    // Move the tab's URL into a new window.
+    MoveToWindow { url: str },
+}
+
+// Decides the release: a tear-out when dropped far above (and not cancelled),
+// otherwise a reorder when the slot changed. `url` is the dragged tab's URL.
+pub fn TabDrag.release(drag: TabDrag, cancelled: bool, url: Option<str>) -> DragOutcome {
+    if cancelled {
+        return DragOutcome.Nothing
+    }
+    if drag.dy < TEAR_OUT_DY {
+        match url {
+            .Some(url) => return DragOutcome.MoveToWindow { url },
+            .None => return DragOutcome.Nothing,
+        }
+    }
+    if drag.to != drag.from {
+        return DragOutcome.Reorder { from: drag.from, to: drag.to }
+    }
+    DragOutcome.Nothing
+}
+
+test "a short move keeps the source slot" {
+    let drag = TabDrag.begin(7, 2)
+    let near = drag.moved(2.0, 0.0, 100.0, 5)
+    assert near.to == 2
+    let far = drag.moved(200.0, 0.0, 100.0, 5)
+    assert far.to == 4
+}
+
+test "the target clamps to the strip" {
+    let drag = TabDrag.begin(7, 2)
+    assert drag.moved(900.0, 0.0, 100.0, 5).to == 4
+    assert drag.moved(-900.0, 0.0, 100.0, 5).to == 0
+}
+
+test "release reorders, tears out or does nothing" {
+    let drag = TabDrag.begin(7, 2)
+    let moved = drag.moved(200.0, 0.0, 100.0, 5)
+    assert moved.release(false, Option.Some("https://x")) == DragOutcome.Reorder { from: 2, to: 4 }
+    let torn = drag.moved(0.0, -60.0, 100.0, 5)
+    assert torn.release(false, Option.Some("https://x")) == DragOutcome.MoveToWindow { url: "https://x" }
+    assert torn.release(true, Option.Some("https://x")) == DragOutcome.Nothing
+    assert drag.release(false, Option.Some("https://x")) == DragOutcome.Nothing
+}

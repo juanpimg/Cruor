@@ -1,0 +1,356 @@
+namespace megi_rune
+
+// Visit history: one TSV line per visit, capped so the store cannot grow
+// forever.
+//
+// Ported from `crates/megi-rune/src/state/history.rs`. The oracle reads and
+// writes a file under `$XDG_DATA_HOME`; this lane has no filesystem service, so
+// the same text format is exposed as `parse`/`serialize` and the callers keep
+// the I/O (NOTES.md). Format: `unix_seconds<TAB>url<TAB>title`, oldest first,
+// with tab/newline/backslash escaped.
+
+// Visits kept before the oldest ones are dropped (`usize` -> `u64`).
+pub const MAX_ENTRIES: u64 = 500
+
+const SECONDS_PER_DAY: u64 = 86400
+
+// Date bucket used to group visits inside the history panel.
+@derive(Copy, Eq)
+pub enum HistoryGroup {
+    Today,
+    Yesterday,
+    ThisWeek,
+    Older,
+}
+
+pub fn HistoryGroup.label(g: HistoryGroup) -> str {
+    match g {
+        .Today => "Hoy",
+        .Yesterday => "Ayer",
+        .ThisWeek => "Esta semana",
+        .Older => "Anterior",
+    }
+}
+
+// Time window accepted by `History.clear_range`.
+@derive(Copy, Eq)
+pub enum ClearRange {
+    LastHour,
+    Today,
+    All,
+}
+
+// One recorded visit.
+@derive(Eq)
+pub struct Visit {
+    pub at: u64,
+    pub url: str,
+    pub title: str,
+}
+
+pub fn Visit.new(at: u64, url: str, title: str) -> Visit {
+    Visit { at, url: url.clone(), title: title.clone() }
+}
+
+// The visit log, oldest first.
+@derive(Eq)
+pub struct History {
+    entries: Vec<Visit>,
+}
+
+pub fn History.new() -> History {
+    History { entries: [] }
+}
+
+pub fn History.default() -> History {
+    History.new()
+}
+
+pub fn History.len(h: History) -> u64 {
+    h.entries.len()
+}
+
+fn cap_entries(entries: Vec<Visit>) -> Vec<Visit> {
+    if entries.len() <= MAX_ENTRIES {
+        return entries
+    }
+    let excess = entries.len() - MAX_ENTRIES
+    let kept: Vec<Visit> = []
+    let i = excess
+    while i < entries.len() {
+        kept.push(entries[i].clone())
+        i += 1
+    }
+    kept
+}
+
+// Parses the TSV text; malformed lines are skipped (the oracle's `load` without
+// the file read).
+pub fn History.parse(text: str) -> History {
+    let entries: Vec<Visit> = []
+    for line in lines(text.clone()) {
+        if line.len() == 0 {
+            continue
+        }
+        let fields = split_on(line, BYTE_TAB)
+        if fields.len() < 2 {
+            continue
+        }
+        let at = match parse_u64_digits(fields[0].clone()) {
+            .Some(value) => value,
+            .None => continue,
+        }
+        let url = fields[1].clone()
+        let title = if fields.len() > 2 { fields[2].clone() } else { "" }
+        if url.trim().len() == 0 {
+            continue
+        }
+        entries.push(Visit.new(at, unescape_tsv(url), unescape_tsv(title)))
+    }
+    History { entries: cap_entries(entries) }
+}
+
+// Renders the TSV text (the oracle's `save` without the file write).
+pub fn History.serialize(h: History) -> str {
+    let out: str = ""
+    for visit in h.entries.clone() {
+        std.text.push_u64(mut out, visit.at)
+        out.push("\t")
+        out.push(escape_tsv(visit.url))
+        out.push("\t")
+        out.push(escape_tsv(visit.title))
+        out.push("\n")
+    }
+    out
+}
+
+// Records a visit, newest last, dropping the oldest when full. A repeat of the
+// page already at the tail only refreshes its timestamp, so a reload does not
+// fill the log with duplicates.
+pub fn History.record(mut h: History, url: str, title: str, at: u64) {
+    if url.trim().len() == 0 {
+        return
+    }
+    let page_title = if title.trim().len() == 0 { url.clone() } else { title.clone() }
+    if h.entries.len() > 0 {
+        let last = h.entries.len() - 1
+        if h.entries[last].url == url {
+            h.entries[last].at = at
+            h.entries[last].title = page_title.clone()
+            return
+        }
+    }
+    h.entries.push(Visit.new(at, url, page_title))
+    if h.entries.len() > MAX_ENTRIES {
+        let excess = h.entries.len() - MAX_ENTRIES
+        let kept: Vec<Visit> = []
+        let i = excess
+        while i < h.entries.len() {
+            kept.push(h.entries[i].clone())
+            i += 1
+        }
+        h.entries = move kept
+    }
+}
+
+// Visits whose URL or title contains `query`, newest first.
+//
+// The oracle uses Unicode `to_lowercase`; Blood's helper is ASCII-only, so
+// non-ASCII case folding is a documented deviation (NOTES.md).
+pub fn History.search(h: History, query: str) -> Vec<Visit> {
+    let needle = ascii_lower(query.trim())
+    let out: Vec<Visit> = []
+    let i = h.entries.len()
+    while i > 0 {
+        i -= 1
+        let visit = h.entries[i].clone()
+        if needle.len() == 0
+            || ascii_lower(visit.url.clone()).contains(needle.clone())
+            || ascii_lower(visit.title.clone()).contains(needle.clone())
+        {
+            out.push(visit)
+        }
+    }
+    out
+}
+
+// Visits matching `query`, newest first within each non-empty date group.
+pub fn History.grouped_filtered(
+    h: History,
+    query: str,
+    now_secs: u64,
+) -> Vec<(HistoryGroup, Vec<Visit>)> {
+    let today_start = now_secs - (now_secs % SECONDS_PER_DAY)
+    let yesterday_start = if today_start > SECONDS_PER_DAY {
+        today_start - SECONDS_PER_DAY
+    } else {
+        0
+    }
+    let week_start = if today_start > 6 * SECONDS_PER_DAY {
+        today_start - 6 * SECONDS_PER_DAY
+    } else {
+        0
+    }
+    let today: Vec<Visit> = []
+    let yesterday: Vec<Visit> = []
+    let week: Vec<Visit> = []
+    let older: Vec<Visit> = []
+    for visit in History.search(h, query) {
+        if visit.at >= today_start {
+            today.push(visit)
+        } else if visit.at >= yesterday_start {
+            yesterday.push(visit)
+        } else if visit.at >= week_start {
+            week.push(visit)
+        } else {
+            older.push(visit)
+        }
+    }
+    let out: Vec<(HistoryGroup, Vec<Visit>)> = []
+    if today.len() > 0 {
+        out.push((HistoryGroup.Today, move today))
+    }
+    if yesterday.len() > 0 {
+        out.push((HistoryGroup.Yesterday, move yesterday))
+    }
+    if week.len() > 0 {
+        out.push((HistoryGroup.ThisWeek, move week))
+    }
+    if older.len() > 0 {
+        out.push((HistoryGroup.Older, move older))
+    }
+    out
+}
+
+// Removes visits within `range` relative to `now_secs`, returning the count.
+pub fn History.clear_range(mut h: History, range: ClearRange, now_secs: u64) -> u64 {
+    let before = h.entries.len()
+    match range {
+        .LastHour => {
+            let cutoff = if now_secs > 3600 { now_secs - 3600 } else { 0 }
+            let kept: Vec<Visit> = []
+            for visit in h.entries.clone() {
+                if visit.at < cutoff {
+                    kept.push(visit)
+                }
+            }
+            h.entries = move kept
+        }
+        .Today => {
+            let today_start = now_secs - (now_secs % SECONDS_PER_DAY)
+            let kept: Vec<Visit> = []
+            for visit in h.entries.clone() {
+                if visit.at < today_start {
+                    kept.push(visit)
+                }
+            }
+            h.entries = move kept
+        }
+        .All => h.entries.clear(),
+    }
+    before - h.entries.len()
+}
+
+// Store location under a data directory (`$XDG_DATA_HOME` is supplied by the
+// caller; the oracle reads the environment itself).
+pub fn history_path(data_home: str) -> str {
+    path_join(data_home, "megi/history.tsv")
+}
+
+test "visits survive a round trip" {
+    let log = History.new()
+    History.record(log, "https://a.example", "A", 10)
+    History.record(log, "https://b.example", "B\ttabbed", 20)
+    let text = History.serialize(log.clone())
+    assert History.parse(text) == log
+}
+
+test "a repeat of the last page only refreshes the timestamp" {
+    let log = History.new()
+    History.record(log, "https://a.example", "A", 10)
+    History.record(log, "https://a.example", "A", 30)
+    let hits = History.search(log, "")
+    assert hits.len() == 1
+    assert hits[0].at == 30
+}
+
+test "the cap drops the oldest visits" {
+    let log = History.new()
+    let i: u64 = 0
+    while i < MAX_ENTRIES + 5 {
+        let url = "https://example.com/"
+        std.text.push_u64(mut url, i)
+        History.record(log, url, "", i)
+        i += 1
+    }
+    let hits = History.search(log, "")
+    assert hits.len() == MAX_ENTRIES
+    assert hits[hits.len() - 1].url == "https://example.com/5", "the five oldest fell off"
+}
+
+test "search matches url and title newest first" {
+    let log = History.new()
+    History.record(log, "https://rust-lang.org", "Rust", 1)
+    History.record(log, "https://example.com", "Example", 2)
+    History.record(log, "https://doc.rust-lang.org", "Docs", 3)
+    let hits = History.search(log.clone(), "rust")
+    assert hits.len() == 2
+    assert hits[0].at == 3, "newest first"
+    assert History.search(log, "").len() == 3, "an empty query lists everything"
+}
+
+test "an absent store loads empty" {
+    assert History.parse("").len() == 0
+    assert History.parse("\n\n").len() == 0
+}
+
+test "grouped_filtered partitions visits into date buckets" {
+    let now = 10 * SECONDS_PER_DAY + 12 * 3600
+    let today_start = 10 * SECONDS_PER_DAY
+    let log = History.new()
+    History.record(log, "https://old.example", "Old", 2 * SECONDS_PER_DAY)
+    History.record(log, "https://week.example", "Week", today_start - 3 * SECONDS_PER_DAY)
+    History.record(log, "https://yest.example", "Yesterday", today_start - 3600)
+    History.record(log, "https://today.example", "Today", now - 60)
+    let groups = History.grouped_filtered(log.clone(), "", now)
+    assert groups.len() == 4
+    assert groups[0].0 == HistoryGroup.Today
+    assert groups[0].1[0].url == "https://today.example"
+    assert groups[1].0 == HistoryGroup.Yesterday
+    assert groups[1].1[0].url == "https://yest.example"
+    assert groups[2].0 == HistoryGroup.ThisWeek
+    assert groups[2].1[0].url == "https://week.example"
+    assert groups[3].0 == HistoryGroup.Older
+    assert groups[3].1[0].url == "https://old.example"
+    let filtered = History.grouped_filtered(log, "TODAY", now)
+    assert filtered.len() == 1
+    assert filtered[0].0 == HistoryGroup.Today
+    assert filtered[0].1.len() == 1
+}
+
+test "clear_range drops only the selected window" {
+    let now = 10 * SECONDS_PER_DAY + 5 * 3600
+    let today_start = 10 * SECONDS_PER_DAY
+    let log = History.new()
+    History.record(log, "https://old.example", "Old", today_start - 100)
+    History.record(log, "https://earlier-today.example", "Earlier", today_start + 60)
+    History.record(log, "https://just-now.example", "Now", now - 300)
+    assert History.clear_range(log, ClearRange.LastHour, now) == 1
+    assert History.search(log.clone(), "").len() == 2
+    assert History.clear_range(log, ClearRange.Today, now) == 1
+    assert History.search(log.clone(), "").len() == 1
+    assert History.search(log.clone(), "")[0].url == "https://old.example"
+    assert History.clear_range(log, ClearRange.All, now) == 1
+    assert History.search(log, "").len() == 0
+}
+
+test "the store path lives under the data directory" {
+    assert history_path("/home/jp/.local/share") == "/home/jp/.local/share/megi/history.tsv"
+}
+
+test "group labels are the Spanish section headers" {
+    assert HistoryGroup.label(HistoryGroup.Today) == "Hoy"
+    assert HistoryGroup.label(HistoryGroup.Yesterday) == "Ayer"
+    assert HistoryGroup.label(HistoryGroup.ThisWeek) == "Esta semana"
+    assert HistoryGroup.label(HistoryGroup.Older) == "Anterior"
+}

@@ -1,0 +1,209 @@
+namespace megi_rune
+
+// On-demand vertical bands beyond the first full-page raster.
+//
+// Ported from crates/megi-rune/src/state/bands.rs. The engine rasterizes the
+// first 8192 px of a document directly; taller pages request bands from the
+// worker as the reader approaches the loaded edge. This cache owns those RGBA
+// rows and answers "which row do I paint at document y?" for the viewport
+// slice.
+//
+// The oracle stores rows in an `Arc<Vec<u8>>` shared with the render worker.
+// Blood has no reference counting in this lane, so a band owns its `Vec<u8>`
+// and `row` returns an owned row copy instead of a borrowed slice (NOTES.md).
+
+// One rasterized band, top-relative to the document.
+@derive(Eq)
+pub struct Band {
+    // First document row covered by `rgba`.
+    pub top: u32,
+    // Number of rows in `rgba`.
+    pub height: u32,
+    // RGBA8 rows, `width * height * 4` bytes.
+    pub rgba: Vec<u8>,
+}
+
+// Bands loaded for one tab plus the request currently in flight.
+pub struct BandCache {
+    bands: Vec<Band>,
+    in_flight: Option<u32>,
+}
+
+pub fn BandCache.default() -> BandCache {
+    BandCache { bands: [], in_flight: .None }
+}
+
+// Saturating u32 addition (Rust `saturating_add`).
+fn sat_add_u32(a: u32, b: u32) -> u32 {
+    if a > std.u32.MAX - b { std.u32.MAX } else { a + b }
+}
+
+// Drops every band (a new navigation owns a new document).
+pub fn BandCache.clear(mut cache: BandCache) {
+    cache.bands.clear()
+    cache.in_flight = .None
+}
+
+// Records that `top` was requested so the shell does not enqueue it twice.
+pub fn BandCache.begin(mut cache: BandCache, top: u32) {
+    cache.in_flight = .Some(top)
+}
+
+// Clears a failed request so a later scroll can retry it.
+pub fn BandCache.cancel(mut cache: BandCache) {
+    cache.in_flight = .None
+}
+
+// Loaded bands in document order (owned snapshot).
+pub fn BandCache.bands(cache: BandCache) -> Vec<Band> {
+    cache.bands.clone()
+}
+
+// Saturating u64 multiplication (Rust `saturating_mul`).
+fn sat_mul(a: u64, b: u64) -> u64 {
+    if a == 0 || b == 0 {
+        0
+    } else if a > std.u64.MAX / b {
+        std.u64.MAX
+    } else {
+        a * b
+    }
+}
+
+// Stores a finished band and clears the in-flight request.
+pub fn BandCache.insert(mut cache: BandCache, band: Band, content_width: u32) -> bool {
+    let rows = content_width.to_u64() * 4
+    if rows == 0 || band.height == 0 || band.rgba.len() != sat_mul(rows, band.height.to_u64()) {
+        cache.in_flight = .None
+        return false
+    }
+    let kept: Vec<Band> = []
+    let i: u64 = 0
+    while i < cache.bands.len() {
+        if cache.bands[i].top != band.top {
+            kept.push(cache.bands[i].clone())
+        }
+        i += 1
+    }
+    kept.push(band)
+    kept.sort_by_key { item => item.top }
+    cache.bands = kept
+    cache.in_flight = .None
+    true
+}
+
+// Whether document row `y` is available from the initial raster or a band.
+pub fn BandCache.loaded(cache: BandCache, y: u32, base_rows: u32) -> bool {
+    if y < base_rows {
+        return true
+    }
+    let i: u64 = 0
+    while i < cache.bands.len() {
+        let band = cache.bands[i].clone()
+        if y >= band.top && y < sat_add_u32(band.top, band.height) {
+            return true
+        }
+        i += 1
+    }
+    false
+}
+
+// One RGBA row at document `y`, from the initial raster or a band.
+pub fn BandCache.row(
+    cache: BandCache,
+    y: u32,
+    width: u32,
+    base: Vec<u8>,
+    base_rows: u32,
+) -> Option<Vec<u8>> {
+    let row_bytes = width.to_u64() * 4
+    if row_bytes == 0 {
+        return .None
+    }
+    if y < base_rows {
+        let start = y.to_u64() * row_bytes
+        if start + row_bytes <= base.len() {
+            return .Some(base[start..start + row_bytes].to_vec())
+        }
+        return .None
+    }
+    let i: u64 = 0
+    while i < cache.bands.len() {
+        let band = cache.bands[i].clone()
+        if y >= band.top && y < sat_add_u32(band.top, band.height) {
+            let start = (y - band.top).to_u64() * row_bytes
+            if start + row_bytes <= band.rgba.len() {
+                return .Some(band.rgba[start..start + row_bytes].to_vec())
+            }
+            return .None
+        }
+        i += 1
+    }
+    .None
+}
+
+// Next band the shell should request for the current scroll position.
+//
+// First fills a hole inside the visible range (a jump to the end requests the
+// band around the destination), then prefetches the band after the visible
+// bottom when the reader is within one screen of it.
+pub fn BandCache.missing(
+    cache: BandCache,
+    content_h: u32,
+    base_rows: u32,
+    viewport_h: u32,
+    scroll_y: f32,
+) -> Option<(u32, u32)> {
+    match cache.in_flight {
+        .Some(_) => return .None,
+        .None => {}
+    }
+    if base_rows == 0 || content_h <= base_rows {
+        return .None
+    }
+    let viewport = if viewport_h > 1 { viewport_h } else { 1 }
+    let top = scroll_y.round().max(0.0).to_u32()
+    let bottom = sat_add_u32(top, viewport).min(content_h)
+    let mut y = top
+    while y < bottom {
+        if !cache.loaded(y, base_rows) {
+            let band_top = if y < base_rows { y } else { (y / viewport) * viewport }
+            let height = viewport.min(content_h - band_top)
+            return .Some((band_top, height))
+        }
+        y += 1
+    }
+    let next = (sat_add_u32(bottom, viewport - 1) / viewport) * viewport
+    if next < content_h && !cache.loaded(next, base_rows) {
+        return .Some((next, viewport.min(content_h - next)))
+    }
+    .None
+}
+
+test "a jump requests the band around the destination" {
+    let cache = BandCache.default()
+    assert cache.missing(12_000, 8_192, 800, 0.0).is_none()
+    assert cache.missing(12_000, 8_192, 800, 9_000.0) == Option.Some((8_800, 800))
+    cache.begin(8_800)
+    assert cache.missing(12_000, 8_192, 800, 9_000.0).is_none()
+    assert cache.insert(Band { top: 8_800, height: 800, rgba: [0u8; 12800].to_vec() }, 4)
+    assert cache.loaded(9_000, 8_192)
+    assert cache.missing(12_000, 8_192, 800, 9_000.0) == Option.Some((9_600, 800))
+}
+
+test "the base raster wins and band rows follow" {
+    let cache = BandCache.default()
+    let base = [1u8; 64].to_vec()
+    assert cache.row(3, 4, base.clone(), 4) == Option.Some(base[48..64].to_vec())
+    assert cache.row(4, 4, base.clone(), 4).is_none()
+    assert cache.insert(Band { top: 4, height: 2, rgba: [0u8; 32].to_vec() }, 4)
+    let row: Vec<u8> = cache.row(5, 4, base, 4) ?? []
+    assert row.len() == 16
+}
+
+test "an empty band does not clear the previous one" {
+    let cache = BandCache.default()
+    assert cache.insert(Band { top: 4, height: 2, rgba: [0u8; 32].to_vec() }, 4)
+    assert !cache.insert(Band { top: 4, height: 0, rgba: [] }, 4)
+    assert cache.loaded(5, 4)
+}

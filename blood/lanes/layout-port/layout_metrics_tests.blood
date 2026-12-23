@@ -1,0 +1,150 @@
+namespace megi_layout
+
+// Tests for text measurement in layout: every run is measured with its own
+// face and weight (font-family / font-weight). Ported from the pure (no file
+// system, no images) tests of src/layout_metrics_tests.blood; the image and
+// page-loading tests stay in the integrated engine.
+// Helpers find_text/find_block_of live in layout_tests.blood.
+
+fn css_width(width: u64, css: str) -> str {
+    let s = "margin: 0; width: "
+    s.push_u64(width)
+    s.push("px; ")
+    s.push(css)
+    s
+}
+
+fn family_css(family: str) -> str {
+    let s = "font-family: "
+    s.push(family)
+    s
+}
+
+fn layout_paragraph(text: str, width: u64, css: str) -> Layout {
+    let d = Dom.new()
+    let root = d.add(.Document, "", NO_PARENT)
+    let body = d.add(.Element, "body", root)
+    let p = d.add(.Element, "p", body)
+    d.set_attr(p, "style", css_width(width, css))
+    d.add_text(text, p)
+    let styles = compute_all(d, [])
+    layout(d, styles, 800)
+}
+
+fn wrapped_between(tree: Layout, first: str, second: str) -> bool {
+    let (_, ay, _) = find_text(tree, first) ?? (0, 0, 0)
+    let (_, by, _) = find_text(tree, second) ?? (0, 0, 0)
+    by > ay
+}
+
+test "metrics: bold run reserves the bold advance" {
+    let d = Dom.new()
+    let root = d.add(.Document, "", NO_PARENT)
+    let body = d.add(.Element, "body", root)
+    let reg = d.add(.Element, "p", body)
+    d.set_attr(reg, "style", "margin: 0")
+    d.add_text("Hello", reg)
+    let bo = d.add(.Element, "p", body)
+    d.set_attr(bo, "style", "margin: 0; font-weight: bold")
+    d.add_text("Hello", bo)
+    let styles = compute_all(d, [])
+    let tree = layout(d, styles, 800)
+    let widths: Vec<u64> = []
+    for i in 0..Layout.box_count(tree) {
+        if Layout.text_at(tree, i) == "Hello" {
+            widths.push(Layout.width(tree, i))
+        }
+    }
+    assert widths.len() == 2
+    assert widths[0] == text_width("Hello", 16)
+    assert widths[1] == text_width_face("Hello", 16, FACE_SANS, true)
+    assert widths[1] > widths[0]
+}
+
+test "metrics: bold wraps earlier than regular" {
+    let text = "alpha beta"
+    let w = text_width(text, 16)
+    let reg = layout_paragraph(text, w, "")
+    let bo = layout_paragraph(text, w, "font-weight: bold")
+    assert !wrapped_between(reg, "alpha", "beta")
+    assert wrapped_between(bo, "alpha", "beta")
+}
+
+test "metrics: mono and serif wrap on their own advances" {
+    // Pick, per face, a text whose face total differs from its sans total so
+    // exactly one of the two layouts must wrap at the shared width.
+    let candidates: Vec<str> = ["alpha beta", "MMMM WWWW", "iiii WWWW", "The quick brown"]
+    let faces: Vec<u64> = [FACE_MONO, FACE_SERIF]
+    for face in faces {
+        let text = ""
+        let ss: u64 = 0
+        let sf: u64 = 0
+        for cand in candidates {
+            let a = text_width(cand, 16)
+            let b = text_width_face(cand, 16, face, false)
+            if b != a {
+                text = cand.clone()
+                ss = a
+                sf = b
+                break
+            }
+        }
+        assert text.len() > 0
+        // Exactly one of the two layouts wraps: the one whose total is wider.
+        let w = if sf > ss { ss } else { sf }
+        let sans_tree = layout_paragraph(text, w, "")
+        let family = if face == FACE_MONO { "monospace" } else { "serif" }
+        let face_tree = layout_paragraph(text, w, family_css(family))
+        let words = text.split(" ")
+        assert wrapped_between(sans_tree, words[0], words[1])
+            != wrapped_between(face_tree, words[0], words[1])
+        let (_, _, aw) = find_text(face_tree, words[0]) ?? (0, 0, 0)
+        assert aw == text_width_face(words[0], 16, face, false)
+    }
+}
+
+fn table_first_cell_width(bold: bool) -> u64 {
+    let d = Dom.new()
+    let root = d.add(.Document, "", NO_PARENT)
+    let body = d.add(.Element, "body", root)
+    let table = d.add(.Element, "table", body)
+    d.set_attr(table, "style", "width: 1000px")
+    let tr = d.add(.Element, "tr", table)
+    let td1 = d.add(.Element, "td", tr)
+    if bold {
+        d.set_attr(td1, "style", "font-weight: bold")
+    }
+    d.add_text("Hello", td1)
+    let td2 = d.add(.Element, "td", tr)
+    d.add_text("WWWW", td2)
+    let styles = compute_all(d, [])
+    let tree = layout(d, styles, 800)
+    let (_, _, w, _) = find_block_of(tree, td1) ?? (0, 0, 0, 0)
+    w
+}
+
+test "metrics: table cell grows with bold content" {
+    assert table_first_cell_width(true) > table_first_cell_width(false)
+}
+
+fn inline_block_text_width(bold: bool) -> u64 {
+    let d = Dom.new()
+    let root = d.add(.Document, "", NO_PARENT)
+    let body = d.add(.Element, "body", root)
+    let span = d.add(.Element, "span", body)
+    let css = "display: inline-block"
+    if bold {
+        css.push("; font-weight: bold")
+    }
+    d.set_attr(span, "style", css)
+    // "Hello": Liberation Sans Bold is 1 px wider than the regular face.
+    d.add_text("Hello", span)
+    let styles = compute_all(d, [])
+    let tree = layout(d, styles, 800)
+    let (_, _, w, _) = find_block_of(tree, span) ?? (0, 0, 0, 0)
+    w
+}
+
+test "metrics: inline-block shrink-to-fit uses bold advances" {
+    assert inline_block_text_width(true) > inline_block_text_width(false)
+}

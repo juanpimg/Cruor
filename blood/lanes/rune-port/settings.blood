@@ -1,0 +1,381 @@
+namespace megi_rune
+
+// Shell preferences, persisted as `key=value` lines.
+//
+// Ported from `crates/megi-rune/src/state/settings.rs`. The oracle reads and
+// writes `$XDG_CONFIG_HOME/megi/settings.tsv`; this lane has no filesystem
+// service, so parsing and rendering are exposed as text and the caller does the
+// I/O. The per-host zoom table is a `Vec<(str, f32)>` instead of Rust's
+// `BTreeMap` (ordered explicitly when rendering).
+
+// Search engine the address bar falls back to.
+@derive(Copy, Eq)
+pub enum SearchEngine {
+    DuckDuckGo,
+    Google,
+    Startpage,
+    Wikipedia,
+}
+
+// Every engine the shell offers, in cycle order.
+pub fn SearchEngine.all() -> Vec<SearchEngine> {
+    [
+        SearchEngine.DuckDuckGo,
+        SearchEngine.Google,
+        SearchEngine.Startpage,
+        SearchEngine.Wikipedia,
+    ]
+}
+
+// URL prefix the query is appended to.
+pub fn SearchEngine.prefix(e: SearchEngine) -> str {
+    match e {
+        .DuckDuckGo => "https://duckduckgo.com/?q=",
+        .Google => "https://www.google.com/search?q=",
+        .Startpage => "https://www.startpage.com/sp/search?query=",
+        .Wikipedia => "https://es.wikipedia.org/w/index.php?search=",
+    }
+}
+
+// Name shown in the settings panel.
+pub fn SearchEngine.label(e: SearchEngine) -> str {
+    match e {
+        .DuckDuckGo => "DuckDuckGo",
+        .Google => "Google",
+        .Startpage => "Startpage",
+        .Wikipedia => "Wikipedia",
+    }
+}
+
+// Stable key written to disk.
+pub fn SearchEngine.key(e: SearchEngine) -> str {
+    match e {
+        .DuckDuckGo => "duckduckgo",
+        .Google => "google",
+        .Startpage => "startpage",
+        .Wikipedia => "wikipedia",
+    }
+}
+
+// Parses a stored key, falling back to the default engine.
+pub fn SearchEngine.from_key(value: str) -> SearchEngine {
+    for engine in SearchEngine.all() {
+        if eq_ignore_ascii_case(SearchEngine.key(engine), value.trim()) {
+            return engine
+        }
+    }
+    SearchEngine.DuckDuckGo
+}
+
+pub fn SearchEngine.default() -> SearchEngine {
+    SearchEngine.DuckDuckGo
+}
+
+// The next engine in cycle order.
+pub fn SearchEngine.next(e: SearchEngine) -> SearchEngine {
+    let all = SearchEngine.all()
+    let i: u64 = 0
+    while i < all.len() {
+        if all[i] == e {
+            return all[(i + 1) % all.len()]
+        }
+        i += 1
+    }
+    all[0]
+}
+
+// Palette the shell paints with.
+@derive(Copy, Eq)
+pub enum Theme {
+    Dark,
+    Light,
+    Auto,
+}
+
+pub fn Theme.default() -> Theme {
+    Theme.Dark
+}
+
+// Stable key written to disk.
+pub fn Theme.key(t: Theme) -> str {
+    match t {
+        .Dark => "dark",
+        .Light => "light",
+        .Auto => "auto",
+    }
+}
+
+// Parses a stored key, falling back to dark.
+pub fn Theme.from_key(value: str) -> Theme {
+    match ascii_lower(value.trim()) {
+        "light" => Theme.Light,
+        "auto" => Theme.Auto,
+        _ => Theme.Dark,
+    }
+}
+
+// The next theme in the panel's cycle.
+pub fn Theme.next(t: Theme) -> Theme {
+    match t {
+        .Dark => Theme.Light,
+        .Light => Theme.Auto,
+        .Auto => Theme.Dark,
+    }
+}
+
+// The palette actually painted, given what the desktop reports.
+pub fn Theme.resolved(t: Theme, desktop_is_dark: bool) -> Theme {
+    match t {
+        .Light => Theme.Light,
+        .Auto => {
+            if desktop_is_dark {
+                Theme.Dark
+            } else {
+                Theme.Light
+            }
+        }
+        .Dark => Theme.Dark,
+    }
+}
+
+// Name shown in the settings panel, with the resolved palette for auto.
+pub fn Theme.label(t: Theme, desktop_is_dark: bool) -> str {
+    match Theme.resolved(t, desktop_is_dark) {
+        .Light => "Claro",
+        .Dark => {
+            if t == Theme.Auto {
+                "Auto (oscuro)"
+            } else {
+                "Oscuro"
+            }
+        }
+        .Auto => "Auto (oscuro)",
+    }
+}
+
+// Preferences the shell applies while painting.
+@derive(Eq)
+pub struct Settings {
+    pub search_engine: SearchEngine,
+    pub show_loading_bar: bool,
+    pub theme: Theme,
+    // (lowercase host, zoom)
+    pub site_zooms: Vec<(str, f32)>,
+}
+
+pub fn Settings.default() -> Settings {
+    Settings {
+        search_engine: SearchEngine.DuckDuckGo,
+        show_loading_bar: true,
+        theme: Theme.Dark,
+        site_zooms: [],
+    }
+}
+
+// Saved zoom for `host`, if different from 1.0.
+pub fn Settings.zoom_for_host(s: Settings, host: str) -> Option<f32> {
+    let key = ascii_lower(host)
+    for pair in s.site_zooms.clone() {
+        if pair.0 == key {
+            return .Some(pair.1)
+        }
+    }
+    .None
+}
+
+// Saves or clears a host's zoom override (1.0 removes it).
+pub fn Settings.set_zoom_for_host(mut s: Settings, host: str, zoom: f32) {
+    let key = ascii_lower(host.trim())
+    if key.len() == 0 || !zoom.is_finite() {
+        return
+    }
+    let found: Option<u64> = .None
+    let i: u64 = 0
+    while i < s.site_zooms.len() {
+        if s.site_zooms[i].0 == key {
+            found = .Some(i)
+            break
+        }
+        i += 1
+    }
+    if std.f32.abs(zoom - 1.0) <= 0.01 {
+        match found {
+            .Some(pos) => {
+                let _ = s.site_zooms.remove(pos)
+            }
+            .None => {}
+        }
+        return
+    }
+    let clamped = std.f32.clamp(zoom, 0.25, 3.0)
+    match found {
+        .Some(pos) => s.site_zooms[pos].1 = clamped,
+        .None => s.site_zooms.push((key, clamped)),
+    }
+}
+
+// Parses the settings text, ignoring unknown keys and malformed lines.
+pub fn Settings.parse(text: str) -> Settings {
+    let settings = Settings.default()
+    for line in lines(text) {
+        let pair = match split_once(line, BYTE_EQ) {
+            .Some(pair) => pair,
+            .None => continue,
+        }
+        let k = pair.0.trim()
+        let value = pair.1
+        if k == "search_engine" {
+            settings.search_engine = SearchEngine.from_key(value)
+        } else if k == "show_loading_bar" {
+            settings.show_loading_bar = value.trim() != "false"
+        } else if k == "theme" {
+            settings.theme = Theme.from_key(value)
+        } else if k.starts_with("zoom.") {
+            if k.len() > 5 {
+                let host = own_slice(k, 5, k.len()).trim()
+                let val: f32 = (std.num.parse_f64(value.trim()) ?? 0.0).to_f32()
+                if val.is_finite() && val >= 0.25 && val <= 3.0 {
+                    Settings.set_zoom_for_host(settings, host, val)
+                }
+            }
+        }
+    }
+    settings
+}
+
+// Renders the settings text (zoom hosts sorted, like the oracle's BTreeMap).
+pub fn Settings.serialize(s: Settings) -> str {
+    let out: str = ""
+    out.push("search_engine=")
+    out.push(SearchEngine.key(s.search_engine))
+    out.push("\nshow_loading_bar=")
+    out.push(if s.show_loading_bar { "true" } else { "false" })
+    out.push("\ntheme=")
+    out.push(Theme.key(s.theme))
+    out.push("\n")
+    let keys: Vec<str> = []
+    for pair in s.site_zooms.clone() {
+        keys.push(pair.0)
+    }
+    keys.sort()
+    for host in keys {
+        match Settings.zoom_for_host(s, host.clone()) {
+            .Some(zoom) => {
+                out.push("zoom.")
+                out.push(host)
+                out.push("=")
+                out.push(format_2dp(zoom))
+                out.push("\n")
+            }
+            .None => {}
+        }
+    }
+    out
+}
+
+// Default file location under a config directory (the oracle reads the
+// environment itself).
+pub fn settings_path(config_home: str) -> str {
+    path_join(config_home, "megi/settings.tsv")
+}
+
+test "auto theme follows the desktop and round-trips its key" {
+    assert Theme.key(Theme.Auto) == "auto"
+    assert Theme.from_key("auto") == Theme.Auto
+    assert Theme.next(Theme.Dark) == Theme.Light
+    assert Theme.next(Theme.Light) == Theme.Auto
+    assert Theme.next(Theme.Auto) == Theme.Dark
+    assert Theme.resolved(Theme.Auto, true) == Theme.Dark
+    assert Theme.resolved(Theme.Auto, false) == Theme.Light
+    assert Theme.resolved(Theme.Light, true) == Theme.Light
+    assert Theme.resolved(Theme.Dark, false) == Theme.Dark
+}
+
+test "defaults use duckduckgo and the loading bar" {
+    let settings = Settings.default()
+    assert settings.search_engine == SearchEngine.DuckDuckGo
+    assert settings.show_loading_bar
+}
+
+test "settings round-trip through their text" {
+    let settings = Settings.default()
+    settings.search_engine = SearchEngine.Wikipedia
+    settings.show_loading_bar = false
+    settings.theme = Theme.Light
+    let text = Settings.serialize(settings.clone())
+    assert Settings.parse(text) == settings
+}
+
+test "unknown keys and junk lines are ignored" {
+    let text = "basura\nsin-igual\nsearch_engine=google\n"
+    let settings = Settings.parse(text)
+    assert settings.search_engine == SearchEngine.Google
+    assert settings.show_loading_bar
+}
+
+test "an unknown engine falls back to the default" {
+    assert Settings.parse("search_engine=askjeeves\n").search_engine == SearchEngine.DuckDuckGo
+}
+
+test "missing text is the default" {
+    assert Settings.parse("") == Settings.default()
+}
+
+test "engines cycle through every variant" {
+    let engine = SearchEngine.DuckDuckGo
+    let i: u64 = 0
+    while i < SearchEngine.all().len() {
+        engine = SearchEngine.next(engine)
+        i += 1
+    }
+    assert engine == SearchEngine.DuckDuckGo
+    assert SearchEngine.next(SearchEngine.Wikipedia) == SearchEngine.DuckDuckGo
+}
+
+test "every engine has a distinct prefix and label" {
+    let prefixes: Vec<str> = []
+    for engine in SearchEngine.all() {
+        prefixes.push(SearchEngine.prefix(engine))
+    }
+    prefixes.sort()
+    let unique: Vec<str> = []
+    for prefix in prefixes {
+        if unique.len() == 0 || unique[unique.len() - 1] != prefix {
+            unique.push(prefix)
+        }
+    }
+    assert unique.len() == SearchEngine.all().len()
+    for engine in SearchEngine.all() {
+        assert SearchEngine.label(engine).len() > 0
+        assert SearchEngine.from_key(SearchEngine.key(engine)) == engine
+    }
+}
+
+test "site zooms round-trip and clamp out of range" {
+    let settings = Settings.default()
+    Settings.set_zoom_for_host(settings, "example.com", 1.25)
+    Settings.set_zoom_for_host(settings, "reset.example", 1.0)
+    let text = Settings.serialize(settings.clone())
+    let loaded = Settings.parse(text)
+    assert loaded.zoom_for_host("example.com") == .Some(1.25)
+    assert loaded.zoom_for_host("reset.example") == .None
+
+    let reloaded = Settings.parse("zoom.bad=99.0\nzoom.good=1.5\n")
+    assert reloaded.zoom_for_host("bad") == .None
+    assert reloaded.zoom_for_host("good") == .Some(1.5)
+}
+
+test "hosts are case-folded and zoom is clamped" {
+    let settings = Settings.default()
+    Settings.set_zoom_for_host(settings, " Example.COM ", 9.0)
+    assert settings.zoom_for_host("example.com") == .Some(3.0)
+    Settings.set_zoom_for_host(settings, "example.com", 0.1)
+    assert settings.zoom_for_host("EXAMPLE.com") == .Some(0.25)
+    Settings.set_zoom_for_host(settings, "", 2.0)
+    Settings.set_zoom_for_host(settings, "nan.example", std.f32.NAN)
+    assert settings.zoom_for_host("nan.example") == .None
+}
+
+test "the settings path lives under the config directory" {
+    assert settings_path("/home/jp/.config") == "/home/jp/.config/megi/settings.tsv"
+}
