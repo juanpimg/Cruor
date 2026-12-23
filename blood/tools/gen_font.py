@@ -10,22 +10,23 @@ Six atlases are emitted, two per face, from the DejaVu family:
     mono    DejaVuSansMono.ttf         DejaVuSansMono-Bold.ttf
 
 The sans pair is the historical default and keeps its names
-(ADVANCES_HEX/BOLD_ADVANCES_HEX, atlas_parts()/bold_atlas_parts()). The other
-faces use the face name as prefix (SERIF_ADVANCES_HEX, serif_atlas_parts(), ...).
+(ADVANCES_HEX/BOLD_ADVANCES_HEX, ATLAS_SANS/ATLAS_SANS_BOLD). The other
+faces use the face name as prefix (SERIF_ADVANCES_HEX, ATLAS_SERIF, ...).
 
 All atlases share the same codepoint order and glyph_index(), so only the
 per-face advances and glyph streams are stored: the metadata is not repeated.
 Italic is not a separate atlas: the runtime shears the selected face.
 
-Each atlas is a single hex-encoded byte stream. Per glyph, in codepoint order
-(32..126, 160..255, then EXTRA_CODEPOINTS):
+Each atlas is a single byte stream emitted as a static `[u8; N] = b"..."`
+constant (printable ASCII verbatim, everything else escaped). Per glyph, in
+codepoint order (32..126, 160..255, then EXTRA_CODEPOINTS):
 
     advance, left + LEFT_BIAS, top, width, height   (one byte each)
     width * height alpha bytes         (row-major, 0 = transparent)
 
 `left`/`top` place the glyph bitmap relative to the line's top-left corner
-(top already includes the ascent from the baseline). The runtime walks the
-stream once per draw call and builds a glyph table.
+(top already includes the ascent from the baseline). The runtime borrows the
+constant as a slice and walks it once per draw call to build a glyph table.
 
 Usage: python3 gen_font.py [out.blood]
 """
@@ -38,10 +39,9 @@ PX = 16
 # `left` can be slightly negative (e.g. -1 for "j"); store it biased.
 LEFT_BIAS = 8
 DEFAULT_OUT = "font_data.blood"
-CHUNK_HEX = 4096
 
 # name, regular font, bold font, advances const, bold advances const,
-# atlas fn, bold atlas fn. The empty name is the historical sans default.
+# atlas const, bold atlas const. The empty name is the historical sans default.
 FACES = [
     (
         "",
@@ -49,8 +49,8 @@ FACES = [
         "/usr/share/fonts/TTF/DejaVuSans-Bold.ttf",
         "ADVANCES_HEX",
         "BOLD_ADVANCES_HEX",
-        "atlas_parts",
-        "bold_atlas_parts",
+        "ATLAS_SANS",
+        "ATLAS_SANS_BOLD",
     ),
     (
         "SERIF_",
@@ -58,8 +58,8 @@ FACES = [
         "/usr/share/fonts/TTF/DejaVuSerif-Bold.ttf",
         "SERIF_ADVANCES_HEX",
         "BOLD_SERIF_ADVANCES_HEX",
-        "serif_atlas_parts",
-        "serif_bold_atlas_parts",
+        "ATLAS_SERIF",
+        "ATLAS_SERIF_BOLD",
     ),
     (
         "MONO_",
@@ -67,8 +67,8 @@ FACES = [
         "/usr/share/fonts/TTF/DejaVuSansMono-Bold.ttf",
         "MONO_ADVANCES_HEX",
         "BOLD_MONO_ADVANCES_HEX",
-        "mono_atlas_parts",
-        "mono_bold_atlas_parts",
+        "ATLAS_MONO",
+        "ATLAS_MONO_BOLD",
     ),
 ]
 
@@ -123,18 +123,32 @@ def build_atlas(font, ascent):
     return data, advances
 
 
-def emit_parts(lines, fn_name, data):
-    hexstr = data.hex()
-    parts = [hexstr[i:i + CHUNK_HEX] for i in range(0, len(hexstr), CHUNK_HEX)]
-    lines.append(f"pub fn {fn_name}() -> Vec<str> {{")
-    lines.append("    let parts: Vec<str> = [")
-    for p in parts:
-        lines.append(f'        "{p}",')
-    lines.append("    ]")
-    lines.append("    parts")
-    lines.append("}")
+def escape_bytes(data):
+    """Blood byte-string literal body: printable ASCII verbatim, rest escaped."""
+    out = []
+    for b in data:
+        if b == 9:
+            out.append("\\t")
+        elif b == 10:
+            out.append("\\n")
+        elif b == 13:
+            out.append("\\r")
+        elif b == 34:
+            out.append('\\"')
+        elif b == 92:
+            out.append("\\\\")
+        elif 32 <= b <= 126:
+            out.append(chr(b))
+        else:
+            out.append("\\x%02x" % b)
+    return "".join(out)
+
+
+def emit_atlas(lines, const_name, data):
+    lines.append("// Raw atlas bytes, same glyph order as glyph_index(). Static data:")
+    lines.append("// the runtime borrows it as a slice, so a draw call decodes nothing.")
+    lines.append(f'pub const {const_name}: [u8; {len(data)}] = b"{escape_bytes(data)}"')
     lines.append("")
-    return parts
 
 
 def main():
@@ -191,14 +205,11 @@ def main():
         lines.append(f'pub const {adv_name}: str = "{reg_adv.hex()}"')
         lines.append(f'pub const {bold_adv_name}: str = "{bold_adv.hex()}"')
     lines.append("")
-    for name, reg_data, reg_adv, bold_data, bold_adv, adv_name, bold_adv_name, atlas_fn, bold_atlas_fn in built:
+    for name, reg_data, reg_adv, bold_data, bold_adv, adv_name, bold_adv_name, atlas_name, bold_atlas_name in built:
         label = f"{name[:-1].lower()} " if name else ""
-        lines.append(f"// Hex-encoded {label}regular atlas bytes, in order; decoded per draw call.")
-        reg_parts = emit_parts(lines, atlas_fn, reg_data)
-        lines.append(f"// Hex-encoded {label}bold atlas bytes, same glyph order as {atlas_fn}().")
-        bold_parts = emit_parts(lines, bold_atlas_fn, bold_data)
-        print(f"{label or 'sans '}regular {len(reg_data)} bytes / {len(reg_parts)} parts, "
-              f"bold {len(bold_data)} bytes / {len(bold_parts)} parts")
+        emit_atlas(lines, atlas_name, reg_data)
+        emit_atlas(lines, bold_atlas_name, bold_data)
+        print(f"{label or 'sans '}regular {len(reg_data)} bytes, bold {len(bold_data)} bytes")
 
     with open(out_path, "w", encoding="utf-8") as f:
         f.write("\n".join(lines))
