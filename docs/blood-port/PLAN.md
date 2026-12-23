@@ -50,6 +50,21 @@ cuando termina el anterior.
 
 Estado actual de la flota: ver los commits recientes y `docs/blood-port/`.
 
+## Métrica de migración
+
+El **% de migración** que doy en cada actualización es el peso de las piezas
+cerradas sobre el total:
+
+- Peso de cada pieza = sus líneas de Rust (el mapa de migración las tiene).
+- Una pieza cuenta como **cerrada** solo cuando: está portada a Blood, pasa la
+  misma conformidad que el oráculo y el camino Rust se ha eliminado.
+- El trabajo parcial **no** suma al %: se informa aparte (por ejemplo, paridad
+  visual del motor nuevo), para no inflar el número.
+
+Estado: **0 %** (0 de 20 piezas cerradas). El motor nuevo en Blood ya
+funciona y se mide con Chrome, pero todavía no sustituye a ninguna pieza de
+Megi.
+
 ## Documentos
 
 - `MIGRATION-MAP.md`: las 20 piezas con tamaño, dificultad, bloqueos y ola.
