@@ -2439,7 +2439,767 @@ mediana / −0,29 medio; IANA y tokio píxeles idénticos. Tests: `cruor-fonts`
 completo OK, `cruor-layout --lib` **28/28**, `cruor-render --lib` **197/197**;
 `check_arch.py` OK.
 
+### Ronda 82: layout — anchos intrínsecos aditivos (medir cada palabra una vez)
+
+El cálculo intrínseco de texto medía el run completo para el max-content y
+después cada palabra para el min-content: dos mediciones caras por nodo
+(la del run completo además pobla la caché de avances con la clave larga).
+`TextMeasurer::measure_is_additive()` (default `false`) declara los measurers
+cuyo ancho es la suma secuencial de avances independientes por carácter —el
+backend de fuentes real y su variante por worker (sumas sin kerning)— y la
+rama de texto intrínseco los usa: mide cada palabra una vez, suma los avances
+en orden de tokens (los espacios una sola vez por nodo) y deriva min/max con
+la misma semántica. La puerta excluye `text-transform` y whitespace
+preservado (`pre`/`pre-wrap`), que quedan en la medición exacta anterior;
+measurers personalizados conservan su contrato sin cambios. El mínimo sale
+de las mismas llamadas por palabra (bits idénticos); el máximo puede diferir
+en ULPs de `f32` por la asociación de la suma, validados sin cambios de
+píxeles en corpus/IANA/tokio. Nuevo test `additive_measurer_intrinsic_...`
+que compara ambas vías (min exacto, max a <0,01 px).
+
+Medición dedicada intercalada de 30 pares en IANA contra `render-r84`
+(solo RwLock): `layout` pareado **−6,42 ms** mediana / **−9,73** medio,
+total −6,93 mediana. Pasada de corpus contra `render-r84`: **0/100** píxeles
+distintos, corpus `layout` −0,10 ms mediana / −0,25 medio, IANA `layout`
+−6,36 ms mediana y total −14,47 ms en esa pasada; Tokio píxeles idénticos
+(tiempos con ruido al alza en esa pasada). Tests: `megi-layout --lib`
+**29/29** (incluye el nuevo), `megi-render --lib` **197/197**;
+`check_arch.py` OK (helpers en `block/intrinsic/additive.rs`).
+
+### Ronda 83: core — arena sin nodos tumba y `append_text` sin re-resoluciones
+
+El flush de texto del parser (~21 ms en IANA) pagaba dos re-resoluciones de
+slot por nodo de texto nuevo y una escritura de nodo tumba por slot fresco:
+
+- `alloc_slot` empuja ahora el nodo real directamente cuando el slot es
+  fresco (antes empujaba una tumba y la sobrescribía en el acto); la ruta de
+  reutilización desde la free list no cambia.
+- `append_text` reutiliza el slot del padre ya resuelto tras crear el nodo
+  (los índices no se mueven al crecer la arena) y toma el slot del hijo de su
+  `NodeId`, en vez de dos `slot_of` adicionales por nodo de texto.
+
+Medición dedicada intercalada de 30 pares en IANA contra `render-r85`:
+`decode_parse` pareado **−2,44 ms** mediana / **−3,25** medio. Pasada de
+corpus contra `render-r85`: **0/100** píxeles distintos, corpus
+`decode_parse` −0,04 ms mediana / −1,53 medio, IANA `decode_parse` −2,37 ms
+mediana en esa pasada; IANA y tokio píxeles idénticos. Tests: `megi-core` y
+`megi-html` completos OK, `megi-render --lib` **197/197**; `check_arch.py` OK.
+
+### Ronda 84: CLI — salida inmediata tras escribir (sin teardown de destructores)
+
+El proceso pasaba ~64 ms en bajar el DOM, el árbol de layout, la display
+list y las cachés de fuentes al terminar una página grande (fuera del total
+interno cronometrado, dentro del wall-clock del CLI). El binario es de un
+solo uso: tras escribir el PNG y vaciar stdout, `run()` sale con
+`process::exit(0)` y deja que el sistema operativo recupere la memoria. Los
+errores conservan el camino normal con destructores. La salida (bytes) no
+cambia.
+
+Medición dedicada de wall-clock intercalada (30 pares, subproceso completo)
+contra `render-r85`: IANA **−63,62 ms** mediana pareada / **−67,69** medio
+(656,4 → 590,4 ms); tokio −0,23 ms (su teardown es ~2 ms; el resto del gap
+allí es arranque de proceso, ~8 ms medidos con `--help`). Pasada interna
+contra `render-r85`: **0/100** píxeles distintos en corpus, IANA/tokio
+idénticos, fases internas neutras como se esperaba. Tests:
+`megi-render --lib` **197/197** + binario 11/11; `check_arch.py` OK.
+
+### Ronda 85: measurer — tabla abierta de avances (un probe por hit)
+
+El caché de avances del measurer era un `HashMap<String, Vec<AdvanceEntry>>`:
+cada hit pagaba hash de la palabra + probe + desreferencia del `String` de la
+clave (dos misses de caché), y es el lookup más caliente de layout (intrínsecos
+e IFC miden cada palabra). Se sustituye por una tabla abierta propia
+(`text/advance.rs`): array de slots potencia de dos con probing lineal,
+indexado por un hash u64 de (texto, familia, tamaño, peso, italic) con
+avalancha splitmix; el hit verifica hash + campos + texto exactos antes de
+servir el ancho, así que las colisiones no pueden aliasar. La cota de bytes
+y la limpieza al desalojar familias se conservan (la tabla retiene capacidad
+al limpiar). Semántica idéntica: mismos hits, mismos anchos bit a bit.
+
+Medición dedicada intercalada de 30 pares en IANA contra el binario del HEAD
+anterior: `layout` pareado **−2,55 ms** mediana / **−3,25** medio, total
+−5,58 ms mediana. Pasada de corpus: **0/100** píxeles distintos, corpus
+`layout` −0,10 ms mediana (páginas pequeñas miden poco), IANA `layout`
+−2,69 ms mediana en esa pasada; tokio píxeles idénticos. Tests:
+`megi-layout --lib` **29/29**, `megi-render --lib` **197/197**;
+`check_arch.py` OK. De paso se retira un import sin uso en
+`block/intrinsic.rs` arrastrado de la Ronda 82.
+
+### Ronda 86: layout — spacing resuelto una vez por estilo en la medición por palabras
+
+`shaped_width` resolvía `letter-spacing`/`word-spacing` (dos `calc::length`)
+en cada palabra medida, aunque el estilo es el mismo para todo el run. Nueva
+`shaped_width_with_spacing` (la antigua delega en ella): tokenización,
+texto plano, wrap, división de palabras largas e intrínsecos aditivos
+resuelven el spacing una vez por estilo/nodo y lo pasan a cada medida. Es un
+hoist puro —mismos valores, mismas operaciones `f32`, salida bit-idéntica—
+así que el riesgo es nulo por construcción; el ahorro esperado (~1 ms de
+layout) queda dentro del ruido de la máquina: dedicada de 30 pares en IANA
+`layout` −0,53 ms mediana / −1,68 medio; pasada de corpus **0/100** píxeles
+distintos con layout plano (−0,04/+0,08) e IANA/tokio idénticos. Se conserva
+por ser estrictamente menos trabajo por medida sin cambio semántico. Tests:
+`megi-layout --lib` **29/29**, `megi-render --lib` **197/197**;
+`check_arch.py` OK (`split_long_words` se mueve a
+`inline/line_breaking/split_words.rs` por el límite de líneas).
+
+### Ronda 87: tabla — probe de `CellCache` en dos fases (hash streaming primero)
+
+El probe de cada celda no trivial construía la clave de firma completa
+(bytes + ids), la hasheaba recorriéndola y, si era única, clonaba la clave
+para guardarla en `seen` — pagando construcción+hash+clonación por cada
+celda distinta antes de saber si repetiría. Ahora la fase 1 pliega la misma
+información en un hash streaming (`hash_signature`/`hash_box`, espejo de
+`encode_box`) sin construir bytes ni ids; solo si el hash ya existe en
+`layouts` (posible hit) o en `seen` (posible miss) se construye la clave
+exacta para comparar y remapear. `seen` pasa de claves completas a un
+`HashSet` de hashes u64. La igualdad exacta sigue decidiendo: una
+divergencia del hash solo costaría una plantilla perdida, nunca geometría.
+
+Medición dedicada intercalada de 30 pares en IANA contra el binario del HEAD
+anterior: `layout` pareado **−3,53 ms** mediana / −2,00 medio. Pasada de
+corpus: **0/100** píxeles distintos, IANA `layout` −6,33 ms mediana en esa
+pasada, corpus plano (páginas pequeñas apenas usan el caché); tokio
+idéntico. El diff contra Chrome/Firefox no cambia (iana 14,49%/15,15% de
+píxeles, tokio 16,92%/17,57%, example 1,33% en ambos — salida Megi idéntica
+a la captura previa). Tests: `megi-layout --lib` **29/29**, `megi-render
+--lib` **197/197**; `check_arch.py` OK.
+
+### Ronda 88: PNG — conteo de runs SWAR y filtro Sub sin zero-fill
+
+La codificación PNG (fuera del temporizador `raster` pero dentro del total)
+pagaba el conteo de runs byte a byte en `deflate_runs` y un `resize(0)`
+previo a cada fila en `filter_row` (memset de ~3 MB que luego se
+sobrescribía). Ahora el run se cuenta en chunks u64 comparados contra el
+byte repetido (`trailing_zeros` sobre el xor) con el mismo tope de 258, y el
+filtro Sub se escribe con `extend`+`map` sobre la capacidad ya reservada
+(mantiene la vectorización del bucle indexado; la variante con `push` por
+byte medía peor y se descartó en el proceso). La secuencia de matches y
+literales es idéntica: goldens byte-idénticos sin actualizar, PNG de IANA
+con el mismo md5, y salida de píxeles idéntica en corpus (0/100) e IANA/tokio.
+
+Medición dedicada intercalada de 30 pares en IANA (el efecto vive solo en el
+total): **−4,80 ms** mediana pareada en la primera muestra y **−3,69 ms** en
+la segunda (medias −1,59/−6,32), con las fases internas planas como se
+esperaba. Tests: `megi-raster` completo OK (incluidos goldens byte a byte),
+`megi-render --lib` **197/197**; `check_arch.py` OK.
+
+### Ronda 89: core/parser — `append_fresh_child` para inserciones del tree builder
+
+Cada elemento creado pagaba en `append_child` la validación completa de un
+handle arbitrario (slot del hijo, kind, raíz, escaneo de ciclo, detach) sobre
+un nodo recién alocado que no puede violar ninguna. Nuevo
+`Document::append_fresh_child(parent, child)`: conserva la redirección de
+`<template>` y el chequeo de kind del padre (también en release) y omite solo
+la validación del lado del hijo, con debug_asserts del contrato (slot vivo,
+sin padre, sin hijos). El fast path de `insert_node_at_adjusted_location`
+lo usa para toda inserción ordinaria; foster parenting, adoption agency y
+template siguen por `append_child`/`insert_before`.
+
+Medición dedicada intercalada de 30 pares en IANA: `decode_parse` pareado
+**−1,50 ms** mediana / −2,32 medio; en la pasada de corpus, IANA
+`decode_parse` −7,73 ms mediana y **0/100** píxeles distintos (corpus plano:
+las páginas pequeñas insertan pocos elementos). IANA/tokio píxeles
+idénticos; el diff contra Chrome/Firefox no cambia (iana 14,49%/15,15% de
+píxeles, salida idéntica a la captura Megi previa). Tests: `megi-core` y
+`megi-html` completos OK, `megi-render --lib` **197/197**; `check_arch.py` OK.
+
+### Ronda 90: layout — fast-exit en `replaced_content_size` sin nada especificado
+
+Para la forma replaced común (sin `width`/`height`/`min`/`max`/`calc` ni
+`aspect-ratio`), la computación general reducía a la talla intrínseca tras
+~15 resoluciones que devuelven `None`. Un fast-exit con exactamente esas
+condiciones devuelve la talla intrínseca directamente (mismos clamps
+finales `max(0)`), sin tocar el camino general. Es trabajo estrictamente
+menor por construcción y salida idéntica verificada.
+
+Medición dedicada intercalada de 30 pares en IANA: `layout` −0,16 ms
+mediana / +1,60 medio (primera muestra, dentro del ruido); en la pasada de
+corpus, IANA `layout` −2,23 ms mediana. Corpus **0/100** píxeles distintos,
+IANA/tokio idénticos. Tests: `megi-layout --lib` **29/29**,
+`megi-render --lib` **197/197**; `check_arch.py` OK.
+
+### Ronda 91: raster — refresco LRU de la caché de máscaras con umbral
+
+`MaskCache::get` movía la entrada al frente del `BTreeMap` LRU (`remove` +
+`insert` + clonado de clave) en **cada** hit de glifo. Ahora la entrada guarda
+el tick bajo el que está indexada (`lru_tick`) y solo se refresca cuando ha
+quedado más de 256 ticks por detrás del global; `last_pass` (expiración por
+inactividad) se actualiza en cada hit como antes. El orden LRU pasa a ser
+aproximado dentro de esa ventana de ticks: solo afecta a la política de
+expulsión (una máscara expulsada se re-rasteriza en su próximo uso), nunca a
+los píxeles.
+
+Medición pareada en IANA (30 pares, dos muestras): fase `raster` mediana
+pareada −0,40 ms / media +0,25 ms en la segunda (la primera, por totales:
+mediana −0,01 ms, media −1,52 ms) — dentro del ruido; el coste del `BTreeMap`
+por hit estaba sobreestimado. Corpus **0/100** píxeles distintos, IANA/tokio
+idénticos. Se conserva como trabajo estrictamente menor por hit (sin
+`remove`/`insert`/clonado en el camino caliente), documentado como neutro.
+Tests `megi-raster --lib` (mask_cache) OK.
+
+### Ronda 92: layout — imagen rota como replaced 16×16 y strut por modo de documento
+
+Dos diferencias de layout frente a Chrome medidas con repros mínimos
+capturados en ambos motores (bandas de tinta a ±1px):
+
+1. **Imagen rota sin texto `alt`** visible: Chrome la deja como elemento
+   replaced con intrínseco de 16×16 (su icono de imagen rota, de tamaño fijo);
+   con `alt=""` exacto el intrínseco es 0×0; con `width`/`height` de atributo
+   se pliega a ese tamaño con el ratio 1:1 del icono (`width="40"` → 40×40).
+   CSS especificado sigue ganando vía el sizing replaced normal. Megi la
+   convertía en caja inline con un espacio-em como sustituto del icono
+   (línea de strut, ~18px a 16px de fuente, ignorando atributos y CSS). Con
+   texto `alt` visible se mantiene la caja inline con la etiqueta actual
+   (verificado igual que Chrome).
+2. **Altura de línea del strut según el modo**: en standards el strut y las
+   extents de las cajas inline participantes siempre cuentan (una imagen de
+   16px en contenedor de 16px hace una línea de ~20px: icono sobre la
+   baseline, descenso del strut debajo); en quirks (`BackCompat`) una línea
+   solo-replaced se dimensiona solo con los ítems (la misma imagen hace
+   16px, y 10px en un contenedor de 40px). Una línea sin ningún participante
+   (span vacío, fragmento final tras un `<br>`) vale 0 en ambos modos; una
+   línea vacía terminada en salto forzado toma max(strut, extents de la caja
+   propietaria) en standards y solo las extents de la caja en quirks. El
+   breaker consume el token `<br>` al cortar, así que la terminación viaja
+   ahora explícita (`Line::ends_with_forced_break` → `LineContext`), y el
+   modo quirks baja por `PositioningContext` desde `doc.quirks_mode`.
+
+Verificación: la batería de repros (imagen válida/rota, inline-block,
+`<br>` en span, spans vacíos, `<pre>` con líneas vacías) reproduce las
+bandas de Chrome al píxel en standards y quirks. Impacto medido contra las
+capturas de Chrome 159: **tokio 16,92% → 13,28%** de píxeles distintos
+(dy residual −16px → −4px: queda el redondeo de métricas verticales de
+Blink, ~0,5px por línea de icono × 8 floats); iana 14,49% → 14,68%
+(+0,19%: jitter de layout por el icono fijo frente al espacio-em variable,
+con la brecha de fuente serif dominando); example idéntico (0,00%).
+Corpus: 51/100 páginas cambian píxeles por diseño (iconos rotos en todas
+partes); tiempos neutros (layout pareado +0,03 ms mediana). Tests:
+`megi-layout` completo y `megi-render --lib` **197/197** OK;
+`check_arch.py` OK (la primera pasada de `format_line` se extrajo a
+`inline/format_line/extents.rs` y `finalize_layout_metadata` a
+`metadata.rs` para cumplir el tope de 500 líneas). Limitación conocida:
+el icono roto se pinta como placeholder genérico, no como el glifo exacto
+de Chrome (área de 16×16).
+
+### Ronda 93: fonts — Noto Sans empaquetado para `system-ui`
+
+Chrome en Linux resuelve `system-ui` a Noto Sans (ya primero en
+`SYSTEM_UI_FALLBACKS`), pero el bundle determinista no traía Noto y la
+resolución caía a DejaVu Sans (+7% de avance en example.com). Se
+empaquetan `NotoSans-Regular.ttf`/`-Bold.ttf` (SIL OFL 1.1, texto completo
+en `assets/LICENSE-Noto.txt`) en `BUNDLED_FONTS` (movido a `db/bundled.rs`
+para el tope de 500 líneas de `db.rs`). `sans-serif` no cambia: sigue
+Arial→Liberation, como el Chrome de este host.
+
+Medido contra las capturas de Chrome: example **1,33% → 1,05%**
+de píxeles distintos (idéntico a `--system-fonts`, anchos de tinta
+377/413px exactos; píxeles oscuros >16: 92,9% → 80,4%, dominado ahora por
+el rasterizado sin hinting a 16px); iana/tokio sin cambio (0,00% adicional).
+Corpus: solo 2/100 páginas cambian píxeles (`example.html`,
+`zig_learn.html`, ambas con pilas `system-ui`). Coste: la fase `fonts`
+sube ~+2,4 ms medianos en páginas pequeñas del corpus (parseo de dos caras
+más al arrancar); total pareado neutro dentro del ruido. Tests:
+`megi-fonts`, `megi-layout --lib`, `megi-render --lib` (197/197) y los de
+paridad visual HN/rust_launch OK; `check_arch.py` OK.
+
+### Ronda 94: raster — claves fingerprint u128 en las cachés de texto
+
+`TextCache::shape` construía dos `String` por llamada (texto y familia) y
+hasheaba ambas con SipHash antes de sondear; en miss además clonaba la
+lista de familias entera, y `face_index` hacía un `format!` por run. Las
+dos cachés pasan a clave fingerprint u128 de doble stream sobre las
+mismas entradas (con la misma confianza que las claves de contexto del
+sharing CSS: igualdad de fingerprint = mismas entradas de shaping), y la
+lista de familias se toma prestada in-place con `get_mut` (sin clon por
+miss ni alloc de clave por llamada).
+
+Medición pareada en IANA (30 pares, dos muestras): fase `raster` mediana
+pareada **−0,33/−0,42 ms** y media −0,39/−0,52 ms en ambas (dirección
+consistente); corpus raster −0,14/−0,30 ms. Corpus **0/100** píxeles
+distintos, IANA/tokio idénticos. Es una ganancia pequeña pero repetida en
+tres pasadas, más la eliminación de ~12k allocs por render. Tests
+`megi-raster --lib` OK; clippy limpio.
+
+### Ronda 95: layout — texto inline (≤24B) en las slots de la caché de advances
+
+Cada probe del measurer comparaba contra un `String` heap-allocated
+dereferenciado desde su slot. Los textos de hasta 24 bytes (la inmensa
+mayoría de palabras/filas) viven ahora inline en la propia slot
+(`AdvanceText::Inline`), con fallback heap para textos largos; la
+comparación sigue siendo exacta byte a byte y los anchos cacheados son
+idénticos por construcción.
+
+Medición pareada en IANA (30 pares, dos muestras): fase `layout` mediana
+pareada **−1,80/−0,91 ms** y media −7,90/−2,77 ms (dirección consistente;
+la magnitud exacta queda dentro del ruido del host). Corpus **0/100**
+píxeles distintos, IANA/tokio idénticos. Tests `megi-layout --lib` OK
+(incluye test de frontera 24/25 bytes); clippy limpio.
+
+### Ronda 96: layout — hints de ancho de palabras de la fase intrínseca para celdas planas
+
+En tablas legacy, la fase de anchos de columna ya medía palabra a palabra
+cada celda de texto plano, y la fase de filas repetía exactamente las
+mismas sondas (vía la caché de advances ya caliente). Ahora
+`plain_cell_intrinsic` (mismas puertas que el path aditivo genérico y que
+`try_plain_text_child`: celda simple de un nodo de texto estático no
+flotante, ASCII sin `-`, sin colapso de espacios pendiente, dirección
+LTR/bidi normal, measurer aditivo) calcula el `(min, max)` genérico de
+forma bit-idéntica — mismos edges desde `dimensions` ya resueltos y misma
+agrupación de sumas — y devuelve además un `PlainHint`
+`(text_len, width, untrimmed_width)` con el acumulado recortado en el
+orden exacto de `try_plain`. Los hints viajan en paralelo a las celdas
+por orden de recorrido y `try_plain` los consume saltándose las sondas
+(el testigo `text_len` + las puertas existentes protegen cualquier
+desalineación); cualquier duda → `None` y el path genérico intacto.
+
+Medición pareada en IANA (30 pares, dos muestras): fase `layout` mediana
+pareada **−0,36/−0,31 ms** (medias −0,69/+0,16; la pasada de corpus marca
+−4,37 ms en una sola muestra por página). El análisis estático esperaba
+4–7 ms, pero la fase A ya calienta la caché de advances, así que las
+sondas de la fase B eran hits baratos: la ganancia real es ~0,3–1 ms,
+consistente en mediana. Corpus **0/100** píxeles distintos (los anchos
+reutilizados son bit-idénticos en las 100 páginas), IANA/tokio idénticos.
+Se conserva como trabajo estrictamente menor con salida idéntica
+verificada. Tests `megi-layout` completo y `megi-render --lib` 197/197
+OK; `check_arch.py` OK (captions extraídas a `legacy/captions.rs`).
+
+### Ronda 97: layout — hit de CellCache en una sola caminata con fingerprint u128
+
+Desglose medido de la tabla principal de IANA (instrumentación temporal,
+ya retirada): fase A (intrínsecos) ~26 ms; fase B (filas) ~92 ms de los
+cuales skip de primera vista/col0 47,7 ms (1619 celdas × 29µs, el IFC
+general completo), hits 28,7 ms (3178 × 9µs), plain 12,8 ms. El hit
+pagaba tres caminatas (hash, encode de clave exacta, clone+remap) más la
+traducción. Ahora una sola caminata hace fingerprint u128 de doble
+stream sobre los mismos campos que serializaba `encode_box` (misma
+confianza que las claves de contexto CSS: igualdad = mismas entradas) y
+recolecta los ids en preorder; en hit, clone+remap+translate se fusionan
+en una caminata. Desaparecen `build_signature`/`encode_box` y la clave en
+bytes.
+
+Medición pareada en IANA (30 pares, dos muestras): fase `layout` mediana
+pareada **−2,71/−3,33 ms** y media −3,40/−6,17 ms. Corpus **0/100**
+píxeles distintos, IANA/tokio idénticos. Tests `megi-layout` completo OK.
+Siguiente palanca en la misma tabla, ya medida: el bucket skip/col0
+(47,7 ms) — un fast path estrecho para celdas anidadas de una línea
+replicando `tokenize`+`format_line` en el subconjunto (riesgo alto: el
+intento genérico R62 rompió 386px por el pivote de espacios finales).
+
+### Ronda 98: layout — el merge de fragmentos ya no compara el ComputedStyle entero
+
+`push_text_fragment` comprobaba `last_style == style` (igualdad profunda
+de todo el `ComputedStyle`) cuando los `Arc` diferían. Los estilos de
+fragmentos vienen del caché de estilos del tree builder, así que estilos
+computados iguales ya comparten allocation (`shares_allocation_with`):
+el fallback profundo casi nunca fusionaba y costaba el walk completo por
+comprobación. Se elimina; el merge queda solo por identidad de `Arc`.
+
+Medición pareada en IANA (30 pares, dos muestras): fase `layout` mediana
+pareada **−1,06/−0,52 ms** (medias −2,09/+0,25). Corpus **0/100** píxeles
+distintos, IANA/tokio idénticos (los fragmentos que ya no se fusionan se
+pintan en las mismas posiciones). Tests `megi-layout` completo OK.
+
+Contexto medido para la siguiente palanca (sin cambio de código): el
+bucket skip/col0 de la fase B (1619 celdas, 47,7 ms) se reparte por
+etapas del IFC general en ~0,8µs de entrada, ~4µs de collect (tokenize),
+~2,7µs de break y ~11µs de format por llamada (extents ~0,65µs/línea,
+assembly ~2,7µs/línea en 4000 llamadas). Un builder directo para ese
+subconjunto ahorraría como mucho ~15µs/celda (~24 ms) pero debe replicar
+`finalize_line` (recorte de espacios finales) y el pivote `BoxStart`
+exactos — el intento genérico R62 rompió 386px por ahí; solo merece la
+pena con puertas muy estrechas y los gates de píxeles actuales.
+
+### Ronda 100: core/html — reserva anticipada del arena de nodos al parsear
+
+Desglose medido de `decode_parse` (~145 ms en IANA): data-run 5,9 ms,
+`tok.step` (tokenizer) ~53 ms, proceso del tree builder ~80 ms (start
+tags ~41,5 ms, flushes de texto batched ~19–25 ms, end tags ~13 ms).
+Dentro del start-tag, `build_attributes_owned` ≈14,8 ms y
+`create_element` ≈9,9 ms (25k llamadas). El arena crecía por duplicación
+(`nodes`/`generations`/`occupied`) copiando ~2× el tamaño final en cada
+nivel. `Document::reserve_nodes` pre-dimensiona las tres vecs desde la
+longitud de entrada (≈1 nodo/12 bytes, clampado a `max_nodes`) en los
+dos entry points de parseo. Solo capacidad: asignación de slots e ids
+idénticos por construcción.
+
+Medición pareada en IANA (30 pares, tres muestras): `decode_parse`
+mediana pareada **−5,59 / +1,33 / −6,25 ms** (la intermedia coincide con
+un pico de carga del host; medias −5,67/+1,82/−7,75). Corpus 0/100
+píxeles distintos, IANA/tokio idénticos. Tests `megi-core` (95) y
+`megi-html --lib` OK.
+
+### Ronda 101: html — valores de atributo en UTF-16 directo desde el tokenizer
+
+Cada atributo pagaba dos asignaciones y una copia: el tokenizer
+acumulaba el valor en un `String` y el tree builder lo re-codificaba a
+`Vec<u16>` (la forma nativa del DOM) en `build_attributes_owned`
+(~14,8 ms en 25k llamadas medidas). Ahora `PendingTag.current_attr_value`
+es `Vec<u16>` desde el inicio (runs ASCII vía `append_ascii_run_u16`,
+char-refs vía `push_cp_to_utf16`, `FFFD` como unidad), `Token::StartTag/
+EndTag.attributes` lleva `Vec<(String, Vec<u16>)>` y el builder mueve
+los valores sin re-codificar. El truncado anti-DoS tiene gemelo UTF-16
+con longitud en bytes UTF-8 y corte seguro ante parejas surrogadas; la
+coerción XML decodifica→coerciona→re-codifica solo en documentos XML.
+Semántica idéntica: mismas unidades, mismo orden, mismos límites.
+
+Medición pareada en IANA (30 pares, dos muestras): `decode_parse`
+mediana pareada **−5,24/−6,08 ms** (medias −7,31/−6,15). Corpus **0/100**
+píxeles distintos, IANA/tokio idénticos. Tests `megi-html` completos y
+`megi-core` OK; clippy limpio en ambos crates.
+
+### Ronda 102: html — reserva inicial del vector de atributos en start tags
+
+Desglose medido del tokenizer `step` (~53 ms): `BeforeAttributeName`
+26,5 ms (16.760 llamadas, incluye el run fusionado de nombre y el
+`finish_attribute` anterior) y `Data` 25,2 ms (50.980 llamadas ≈ tags,
+con la apertura fusionada). El vector de atributos de cada start tag
+crecía 1→2→4 con reallocaciones por tag; `PendingTag::new_start` ahora
+lo reserva con capacidad 4 (los tags típicos llevan 1–4 atributos). Solo
+capacidad: el contenido y el orden no cambian.
+
+Medición pareada en IANA (30 pares, dos muestras): `decode_parse`
+mediana pareada **−0,87/−1,97 ms** (medias −2,06/−3,75). Corpus **0/100**
+píxeles distintos, IANA/tokio idénticos. Es una ganancia pequeña pero
+repetida en ambas muestras, a costa de una asignación para los tags sin
+atributos. Tests `megi-html` completos OK.
+
+### Ronda 103: raster — rasterización fraccional real de glifos (fin del resampling lineal)
+
+Las variantes subpixel (buckets de cuarto de pixel) se derivaban
+resampleando linealmente las columnas de la máscara entera, lo que
+difumina los stems de 1px sobre dos píxeles. Ahora cada bucket se
+rasteriza con el outline desplazado en fracción real
+(`Font::rasterize_glyph_frac`, vía `Glyph::with_scale_and_position` de
+ab_glyph), alineado a la rejilla del bucket 0 (una columna extra cuando
+el desplazamiento cruza el borde de píxel; `left`/`top` intactos), con el
+resampling clásico como fallback si la cara no rasteriza. El bucket 0 no
+cambia (misma ruta de código con fracción 0).
+
+Medido contra las capturas de Chrome 159: example **1,05% → 0,88%**
+(píxeles oscuros >16: 80,4% → 63,2%), tokio 13,28% → **12,48%** (oscuros
+>16: 60,2%), iana 14,68% → **13,93%**. Coste: la fase `raster` de IANA
+sube ~+2,9ms medianos (hasta 4 rasterizaciones por glifo/tamaño frente a
+1 + resamples; la caché de máscaras de proceso las amortiza entre
+frames). Corpus: las 100 páginas cambian píxeles por diseño (todo el
+texto con orígenes fraccionarios). Tests `megi-fonts`, `megi-raster
+--lib`, `megi-render --lib` (197/197) y paridad visual HN OK sin tocar
+goldens. Sigue sin hinting: el techo restante es el snap de stems de
+Skia, inalcanzable sin un rasterizador con hinting (ab_glyph no lo
+provee).
+
+### Ronda 104: css/display — `font_family` como `Arc<str>` (clones sin asignación)
+
+`ComputedStyle.font_family` y los campos homónimos de `DisplayItem`
+pasaron de `String` a `Arc<str>`: clonar un estilo o un item de texto ya
+no copia la cadena (cada run de paint clonaba la familia con asignación
++ copia). Igualdad y hash por contenido (la unidad es `str`), herencia y
+cascada intactas. De paso se regeneró `tests/fixtures/phase4/basic.rgba`,
+desactualizado desde la R103 (2,38% de píxeles difieren, máximo 88: solo
+texto fraccionario).
+
+Medición pareada en IANA (30 pares, dos muestras): fase `paint` mediana
+pareada **−0,54/−1,43 ms**; `styles`/`layout` dentro del ruido.
+Corpus **0/100** píxeles distintos, IANA/tokio idénticos. Tests de
+css/layout/paint/display/raster/render en verde.
+
+### Ronda 105: core/css — nombres de elemento internados (`NameId`)
+
+`ElementData.local_name` pasó de `String` a `NameId(u32)`: índice al pool
+de nombres del propio `Document` (`names` + `name_ids` con hasher FNV-1a,
+en `document/name_pool.rs`). Cada nombre distinto se asigna una sola vez
+por documento; el clonado/copia de elementos y la igualdad pasan a ser
+por entero, y `tag_name()` se movió a `Document` (resuelve el pool).
+Rutas calientes con comparación/hash por id: `subject_key` y
+`ancestor_key` del sharing de estilos, `same_element_type` (fast-path por
+id con fallback case-insensitive para nodos crudos) y la tabla de
+hermanos, que ya no asigna el nombre plegado por hijo. Los nombres de
+atributo quedan como `String` (alcance acotado). `import_shallow`
+remapea el id al pool destino al clonar entre documentos.
+
+La sonda de interning al crear elementos costó al principio
+`decode_parse` +2,4/+2,0 ms (mediana pareada, dos muestras de 30 pares);
+una caché MRU de 8 ids recientes en el pool (la creación repite un
+conjunto pequeño de etiquetas) lo eliminó: **−0,17/−2,23 ms**. `styles`
+mejoró de forma consistente: **−1,82/−3,23 ms** de mediana pareada.
+`layout` dentro del ruido (+2,02/+0,82 ms) y `total` −4,55/−10,00 ms de
+mediana (medias +0,93/−7,03). Corpus **0/100** píxeles distintos e
+IANA/tokio byte-idénticos; difs contra las capturas Chrome existentes
+sin cambios (tokio 12,48%, iana 13,93%, example 0,88%), como corresponde
+a una salida píxel-idéntica. Suites core/html/css/layout/paint/display/
+raster/render/js/browser/webview en verde; `check_arch` sin violaciones
+tras extraer `name_pool.rs` y `selector/chunk2/sibling_table.rs`.
+
+### Ronda 106: fonts — Y-autohint ópt-in de stems horizontales (`MEGI_AUTOHINT_Y`)
+
+Primer incremento del rasterizador con hinting, en Rust seguro (sin FFI):
+`crates/fonts/src/autohint.rs` detecta aristas casi-horizontales del contorno
+en espacio de píxel, las empareja en stems y deforma todos los puntos con un
+mapa monótono lineal a trozos para llevar cada borde de stem a filas enteras
+(conservando la altura redondeada del stem). La rasterización replica
+exactamente la de `OutlinedGlyph::draw` con `ab_glyph_rasterizer` (ya en el
+árbol como dependencia transitiva de `ab_glyph`; ahora directa en
+`megi-fonts`). Opt-in: sin la variable, la ruta es la original y los goldens
+quedan byte-idénticos.
+
+Validación vs capturas Chrome (1024×768, sin red/scripts):
+
+| Página | off | on (autohint) |
+|---|---:|---:|
+| example | 0,877% (oscuro 0,634) | **0,859% (0,614)** |
+| iana | 13,935% (10,365) | **13,729% (10,175)** |
+| tokio | 12,476% (11,529) | **12,386% (11,507)** |
+
+Mejora consistente pero pequeña (~0,1–0,2 pp). Coste medido en IANA
+(10 pares): fase `raster` **+0,89 ms** de mediana. Decisión: se mantiene
+**opt-in**, no por defecto: la ganancia no compensa ~1 ms de raster ni el
+cambio masivo de goldens que exigiría activarlo. Tests de `megi-fonts`
+(35, dos nuevos: snapping de un stem fraccional y no-op con stem alineado)
+y `megi-render` (197) en verde; clippy limpio; `check_arch` OK.
+
+Extensión probada y descartada: incluir también los extremos horizontales
+de curvas Quad/Cubic como aristas de stem. Medidos los diffs vs Chrome en
+tokio/iana/example, son idénticos al dígito a la R106 (12,386/13,729/
+0,859%): no cambia ningún píxel, así que se revirtió.
+
+### Ronda 107: fonts — blue zones (x-height/cap-height) en el Y-autohint opt-in
+
+Sobre la R106: las filas de x-height y cap-height del font (OS/2 vía
+`ttf_parser`, en unidades de fuente) se añaden al mapa de deformación como
+restricciones prioritarias, redondeadas a fila entera, de modo que todas
+las letras alinean esas líneas igual (el mismo papel que las blue zones del
+autohint ligero de FreeType). Los stems se insertan después solo si
+mantienen la monotonía del mapa.
+
+Diffs vs Chrome (1024×768, sin red/scripts; oscuro >16 entre paréntesis):
+
+| Página | R106 (stems) | R107 (+ blue zones) |
+|---|---:|---:|
+| example | 0,8593% (0,6137) | **0,8563% (0,6120)** |
+| iana | 13,7295% (10,1746) | **13,6241% (10,0666)** |
+| tokio | 12,3859% (11,5067) | 12,3922% (11,5233) |
+
+Mejora neta (2 de 3 páginas; tokio +0,006 pp, ~50 píxeles, dentro del
+ruido de cuantización). Se mantiene **opt-in**: con la variable desactivada
+la salida es byte-idéntica a la R106 (md5 verificado), goldens intactos.
+Las métricas OS/2 se parsean por glifo solo cuando la variable está activa
+(si se promoviera habría que cachearlas). `megi-fonts` 35 tests en verde,
+clippy limpio, `check_arch` OK.
+
+Corrección posterior (R108): un test de integración a nivel de glifo
+(`round_letter_mask_changes_when_hinted`: la máscara de la «o» debe cambiar
+con el hint) reveló que las blue zones no se aplicaban a letras sin stems
+rectos: los early-returns de «sin aristas» y «sin constraints» ocurrían
+antes de insertarlas. Corregido el orden y añadida una variante de test
+`rasterize_glyph_frac_with_hint` (solo tests) con el hint inyectable.
+Nuevos diffs vs Chrome: example **0,8416%** (oscuro 0,5984), iana
+**13,5466%** (9,9743), tokio 12,4163% (11,5663; +0,03 pp frente a la R106,
+el único que empeora). Neto mejor que R106 y que R107. Desactivada la
+variable, la salida sigue byte-idéntica (md5), goldens intactos;
+`megi-fonts` 36 tests en verde, clippy limpio, `check_arch` OK.
+
+R109: blue zones completas y métricas cacheadas. Se añaden baseline y
+descendente a las filas alineadas (antes solo x-height y cap-height) y las
+métricas OS/2 se parsean una sola vez por font (`Arc<OnceLock>` compartido
+entre clones) en vez de por glifo. Nuevos diffs vs Chrome: example 0,8582%
+(0,6016), iana **13,4369%** (9,9227), tokio 12,4363% (11,5721). Suma neta
+mejor que R108 (26,73 vs 26,80) pero example y tokio empeoran ligeramente
+y iana mejora 0,11 pp; se mantiene por la regla de mejora neta,
+documentando el reparto desigual. Desactivada la variable, la salida
+sigue byte-idéntica (md5), goldens intactos.
+
+R111 probado y descartado: stem fitting ponderado (los pares de stem se
+insertan por peso = longitud de arista mínima y error de redondeo, en vez
+de en orden vertical). Diffs vs Chrome: example 0,8556% (0,5993), iana
+13,4366% (9,9219), tokio 12,4424% (11,5793); suma neta 26,735 frente a
+26,731 de la R109: sin mejora neta, revertido.
+
+### Ronda 112: core y consumidores — nombres de atributo internados (`NameId`)
+
+`Attribute.local_name` pasa de `String` a `NameId` contra el `NamePool`
+del documento (el mismo de la R105 para elementos). `ElementData` recibe
+`&Document` en sus lookups de atributo y las mutaciones se hacen con
+`Document::{get,set,remove}_attribute` (evitan el doble préstamo de
+`node_mut` + pool). Migrados core, html, css, layout, paint, display, js,
+render, webview, browser, rune y los harness. `import_shallow` remapea
+elemento y atributos al pool destino.
+
+Validación en la rama `attr-nameid-migration`: `cargo check --workspace
+--all-targets` **0 errores**; `cargo test --workspace --lib` sin fallos (18
+crates en verde); corpus **0/100** píxeles distintos e IANA/tokio
+byte-idénticos; dos muestras pareadas de IANA contra la R109:
+`decode_parse` −3,54/−2,65 ms de mediana, `styles` −1,44/+0,84 ms (neto
+neutro), `layout`/`paint` dentro del ruido. Los difs contra las capturas
+Chrome no cambian (salida píxel-idéntica).
+
+### Ronda 113: fonts — X-stem snapping en el hinting opt-in
+
+Contrapartida horizontal del snapping Y: en `autohint/x.rs` (submódulo para
+respetar el tope de líneas) se emparejan aristas verticales de segmentos
+rectos y se deforma la coordenada x con el mismo mapa monótono, de modo que
+el ancho de los stems verticales pasa a píxeles enteros. Se aplica junto al
+Y bajo la misma variable `MEGI_AUTOHINT_Y`.
+
+Diffs vs Chrome (1024×768; oscuro >16 entre paréntesis):
+
+| Página | R109 (solo Y) | R113 (Y + X) |
+|---|---:|---:|
+| example | 0,8582% (0,6016) | 0,8807% (0,6997) |
+| iana | 13,4369% (9,9227) | **12,9623% (9,5170)** |
+| tokio | 12,4363% (11,5721) | 12,3816% (11,8197) |
+
+Suma neta 26,22 vs 26,73: mejora clara, concentrada en iana (−0,47 pp);
+example empeora (+0,02 pp) y en tokio mejora el total pero empeora el
+oscuro, documentado. Desactivada la variable, la salida es byte-idéntica
+(md5 verificado), goldens intactos. `megi-fonts` 36 tests en verde.
+
+R114 probado y descartado: emparejamiento de stems por winding number
+(intervalos donde la dirección acumulada deja cero y vuelve) en lugar del
+vecino más cercano. Diffs vs Chrome: example 0,8845% (0,7038), iana
+12,9913% (9,5572), tokio 12,5050% (11,9174); suma neta 26,38 frente a
+26,22 de la R113: peor en las tres páginas, revertido.
+
+R115 probado y descartado: overshoot de blue zones con extremos de curva
+como testigos (las formas redondas se ajustan a su propia fila entera en
+vez de heredar el desplazamiento de la fila plana). Diffs vs Chrome
+idénticos al dígito a la R113 (example 0,8807%, iana 12,9623%, tokio
+12,3816%): no cambia ningún píxel, revertido. Junto a la R114, confirma
+que el modelo de warp monótono sobre stems ya está en su punto fijo para
+estas tres páginas: más fidelidad exige un autohint distinto (bytecode
+TrueType o fitting con métricas de fuente), no más constraints.
+
+### Fidelidad frente a otros navegadores (medido, sin cambio de código)
+
+Capturas a 1024×768 de Megi, Chrome 159 y Firefox 153 ESR sobre iana/tokio/
+example (sin red útil: los subrecursos externos fallan en ambos motores), y
+tiempos in-page de Chrome vía CDP (excluyen el arranque del proceso):
+
+| Página | Megi vs Chrome | Megi vs Firefox | Chrome loadEnd | Chrome first-paint | Megi interno |
+|---|---:|---:|---:|---:|---:|
+| iana | 14,49% difieren | 15,15% | 4 730 ms | 936 ms | ~575 ms |
+| tokio | 16,92% | 17,57% | 625 ms | — | ~62 ms |
+| example | 1,33% | 1,35% | 237 ms | — | ~36 ms |
+
+Experimentos que acotan la causa: `--system-fonts` en Megi no cambia iana/
+tokio (0,00% vs bundled) y mejora example (1,33% → 1,05% vs Chrome); Chrome
+con `--disable-javascript` es idéntico pixel a pixel a Chrome con JS en las
+tres páginas. El perfil por bandas y la búsqueda de desplazamiento (±4 px)
+descartan un offset sistemático: el resto es rasterización/shaping de texto
+y regiones temáticas, la brecha de fidelidad real a cerrar.
+
+Refinamiento posterior (blur y máscara de texto): difuminar ambas capturas
+con box blur 3×3/5×5 no reduce el diff (el % con error >16 incluso sube al
+extenderse la diferencia a píxeles vecinos; la media apenas baja, p. ej.
+tokio 20,46 → 18,76), así que no es AA en bordes de glifo. Enmascarando por
+píxeles oscuros de texto, el 98,7% (iana) y 98,6% (tokio) de ellos difieren
+>16/255: prácticamente todo el texto se rasteriza distinto (cobertura y
+posiciones de glifo), la brecha dominante.
+
+Corrección posterior (diagnóstico por bandas y probes mínimos, Ronda 92):
+la banda del h1 de iana mide 265px de tinta en Chrome y 266px en Megi
+(Liberation Serif Bold en ambos, verificado con un probe UA mínimo) — la
+cifra de 300px era una medición errónea de otra banda. La diferencia real
+en iana es vertical: el h1 está 69px más abajo en Megi porque con
+`--no-scripting` Megi renderiza el banner del `<noscript>` de la página y
+Chrome headless no lo renderiza ni con `--disable-javascript` (captura
+idéntica, 0,00%); con scripting activado en Megi (scripts externos
+bloqueados por `--no-network`) el diff baja a 13,04%. La causa dominante
+del 98% de píxeles oscuros distintos en tokio era el desplazamiento dy
+de −16px por las líneas de imagen rota (Ronda 92: dy residual −4px) y en
+example la cara DejaVu vs Noto de `system-ui` (bundled sin Noto;
+`--system-fonts` lo clava: anchos de tinta 377/413px exactos); en iana
+domina el desplazamiento por el banner y el layout de la tabla con
+miles de iconos. El residual tras alinear (MAD ~7, IoU 0,945 en tokio) es
+el rasterizado sin hinting y el resampling subpixel por columnas enteras,
+con suelo comparable al de Firefox-vs-Chrome (19,1% de píxeles oscuros).
+
 ### Experimentos estructurales descartados (medidos y revertidos)
+
+- **Memo por documento del hash de nombres de atributo** (en
+  `subject_key`/`ancestor_key`/`attribute_hash_bit`): medido antes de
+  implementarlo con contadores temporales del perfilador de cascada sobre
+  IANA: el hashing de nombres de atributo en sharing suma **2,10 ms**
+  (cota superior: el timer de `ancestor_key` envuelve el bucle completo de
+  atributos) sobre un sharing total de 35,5 ms. Una memo indexada por la
+  propia cadena del nombre paga el mismo hashing para buscar la entrada
+  más sonda y comparación, así que no puede recuperar más que una
+  fracción de esos 2 ms — por debajo del ruido del host (±2–6 ms) y muy
+  lejos del objetivo. Descartado sin implementar; solo un `NameId` real
+  (rediseño de la API de `Attribute`) eliminaría el hashing.
+- **SSO en `Attribute`/`ElementData` (SmallString ≤22B)**: se introdujo
+  `megi_core::SmallString` (inline ≤22B, heap en caso contrario) para
+  `local_name` de elemento/atributo y los buffers de nombre del tokenizer
+  (`PendingTag.name`/`current_attr_name`, `Token.name`), con
+  comparaciones por bytes sin validación en los sitios calientes
+  (`subject_key`, `context_key`, matching de selectores,
+  `hot_html_tag_index` sobre bytes). Resultado medido: **regresión** de
+  `decode_parse` +28/+34 ms medianas pareadas en dos muestras de 30
+  pares (y +5ms en styles), pese a eliminar ~56k asignaciones de nombres
+  por página. El desglose por etapas no cambió (step ~51ms, process
+  ~73–80ms en ambos árboles): el sobrecoste está en el uso generalizado
+  de `Deref<str>` (validación UTF-8 por coerción en sitios calientes
+  dispersos) y en llamadas cross-crate no inlinadas de los métodos del
+  tipo nuevo, que superan el ahorro de asignaciones en este host.
+  Revertido por completo tras la medición; el diseño queda descartado
+  salvo que se cambie la representación sin pasar por `&str` (p. ej.
+  ids internados de nombre en el arena, cambio mucho mayor).
+- **Rasterización fraccional vertical (Y)**: se extendió la R103 al eje Y
+  (buckets de cuarto de pixel también en vertical, con filas extra al
+  cruzar el borde). Resultado mixto medido contra Chrome: tokio/iana
+  prácticamente neutros (12,48%→12,41% y 13,93%→13,90%) pero example
+  empeora (0,88%→0,90% global; píxeles oscuros >16 del 63,2% al 70,2%):
+  con hinting slight, Chrome snapea la Y a la rejilla entera, así que la
+  Y fraccional se aleja de Chrome en texto pequeño. Revertido a la R103
+  (X fraccional + Y entera) tras la medición.
+- **Helper intrínseco especializado para celdas inline-chain (fase A)**:
+  desglose medido del walk genérico (~15ms): texto ~5ms, edges ~1,4ms,
+  replaced ~1,2ms, resto en el overhead del brazo InlineNode
+  (contributing-range, dispatch, acumulación). Se implementó un helper
+  que replica la agregación genérica para la forma
+  `cell > span > (span > img, texto)` delegando las hojas en
+  `measure_subtree`: correcto (corpus **0/100**, IANA idéntico) pero sin
+  ganancia demostrable en dos muestras pareadas de 30 pares (`layout`
+  +1,16/+0,69 ms medianas): el walk genérico ya ejecuta las hojas por la
+  misma ruta y el overhead de dispatch ahorrado queda bajo el ruido del
+  host. Revertido tras la medición.
+- **Fast path de una línea para celdas col0 (builder directo)**: se
+  implementó un builder estrecho que reutiliza `collect_inline_tokens`,
+  `finalize_line`, `compute_line_extents` y `push_text_fragment` reales y
+  sustituye break+assembly de `format_line` en el subconjunto gated
+  (tokens balanceados, sin floats/breaks, cajas baseline sin bordes,
+  ancho en una línea), con declinación a tokens intactos. Geometría
+  correcta: IANA/tokio idénticos y corpus **0/100**. Pero las tres
+  muestras pareadas de 30 pares difieren en `layout` en
+  **+0,80/+1,53/+0,41 ms** medianas (sin ganancia): el coste del bucket
+  skip (47,7 ms) vive en collect/tokenize (~4µs), el despacho de
+  `layout_box_contents` y el propio assembly con `push_text_fragment`,
+  que el builder también paga, más el impuesto de puertas en las celdas
+  que declinan. Revertido tras la medición, sin tocar el path general.
+  Desglose por etapas medido después (timers temporales retirados):
+  por IFC de celda general ≈ entrada 0,8µs, collect 4,0µs, break
+  2,7µs, format ~11µs por IFC (≈2,7 líneas de media; extents ~0,65µs/
+  línea y assembly ~2,7µs/línea en 4000 llamadas a `format_line`), y el
+  resto hasta los 29µs/celda del bucket skip está en el probe de la
+  CellCache, el despacho de `layout_box_contents` y el cierre. No queda
+  ningún hunk individual >2ms en collect: son ~3 tokenize con
+  `metrics_styled` hit + anchos hit por la caché de advances, un
+  `layout_atomic_inline` de la imagen rota y walks de estimación.
+- **Adler-32 SWAR en el encoder PNG**: micro-benchmark en el mismo binario
+  (3,15 MB, 300 iteraciones × 3): la implementación actual por iteradores
+  desenrollados tarda 2,78 ms; las variantes con carga `u64` y extracción
+  por shifts, 4,11 ms (8 bytes/iter) y 4,69 ms (32 bytes/iter). LLVM ya
+  genera buen código desde la forma por iteradores; el SWAR manual es más
+  lento en este host. Descartado sin cambio.
+- **Memoización de candidatos CSS por fingerprint del sujeto**: se medía la
+  lista pre-prune de `collect_cached` por fingerprint dual-stream (namespace,
+  tag, atributos en orden con presencia de prefijo) y se podaba por elemento
+  tras el hit. Píxeles idénticos en IANA, pero `styles` empeoró **+3,57/+4,54 ms**
+  medianas pareadas en dos muestras de 30 pares: el fingerprint hashea todos
+  los valores de atributos (hrefs/srcs largos que el collect nunca lee) y ese
+  pase extra cuesta más que el walk de buckets ahorrado en los hits (el coste
+  «index» trazado estaba inflado por la instrumentación). Una variante
+  «lean» (solo id/class/valores de nombre) quedaría dentro del ruido con
+  riesgo semántico de orden. Revertido.
+
 
 - **Slot table de máscaras de ancestros en CSS**: regresión consistente de
   `styles` en IANA (+4,5/+4,7 ms mediana en dos muestras emparejadas; corpus
@@ -2452,6 +3212,28 @@ completo OK, `cruor-layout --lib` **28/28**, `cruor-render --lib` **197/197**;
   además rompía píxeles (386 px) por no replicar el pivote `BoxStart` de
   `trim_trailing_collapsible_spaces`; corregido el pivote los píxeles quedaron
   idénticos pero la regresión de tiempo se mantuvo. Revertido.
+- **`append_ascii_run` con `extend` directo para valores (sin lowercase)**:
+  mediana pareada de `decode_parse` exactamente 0,00 ms en 30 pares (el
+  staging por buffer de 64 B + `push_str` ya era óptimo); píxeles idénticos.
+  Revertido por no ganar.
+- **Caché de extents por allocation en `tokenize_text`**: sin ganancia
+  demostrable (layout pareado +1,29/+2,14 ms mediana en dos muestras
+  dedicadas/de corpus; píxeles idénticos): el probe al `HashMap` por nodo
+  iguala al lock+compare del measurer que ahorraba. Revertido.
+- **Reservas de buffers del tokenizer** (`PendingTag` con capacidades
+  iniciales para nombre/atributos y eliminación de stores muertos de
+  `current_cp` en los runs de datos): regresión consistente de
+  `decode_parse` en IANA (+5,6/+5,1 ms mediana pareada en dos muestras
+  dedicadas de 30 pares; píxeles idénticos) — las reservas asignan en cada
+  atributo/tag más de lo que ahorran en realocaciones de crecimiento.
+  Revertido.
+- **`format_line` fusionado a una pasada** (subconjunto baseline/sin anclas):
+  píxeles idénticos en corpus (0/100) e IANA/tokio en ambas pasadas, pero el
+  layout medido quedó dentro del ruido con signo mixto (IANA +0,73/+0,38 ms
+  mediana pareada en dos muestras; corpus −0,18 mediana / −0,45 medio): el
+  escaneo de elegibilidad y la duplicación de la lógica de placement
+  cancelaban el ahorro de la segunda pasada. Revertido por no ganar de forma
+  demostrable.
 - **Filas de tabla legacy en paralelo** (modo Performance, patrón
   provisional+traducción de los hijos de bloque): píxeles idénticos en
   secuencial y en paralelo, pero el layout empeoró +35 ms medianos pareados
@@ -2462,6 +3244,36 @@ completo OK, `cruor-layout --lib` **28/28**, `cruor-render --lib` **197/197**;
   (~2× peor que el secuencial). El espejo thread-local por sí solo fue
   neutro en secuencial (+0,58 ms mediana) y también se revirtió.
   Revertido en ambos casos.
+
+### Próximos pasos estructurales (plan, pendiente de decisión)
+
+Las rondas acotadas restantes están agotadas con datos. Quedan dos rediseños
+con mecanismo demostrado para mover las métricas, ambos de varios días:
+
+1. **Rasterizador con hinting propio (fidelidad).** Evidencia de dónde
+   está el residual: con el binario actual (R105) y las capturas Chrome
+   existentes a 1024×768, el mejor desplazamiento global por página solo
+   explica una parte pequeña de la diferencia: tokio (0,−4) 12,48%→9,90%
+   (oscuro >16: 11,53%→8,04%), iana (0,2) 13,93%→13,92%, example (0,0)
+   0,88%→0,88%. Es decir, el grueso no es offset de métricas sino la
+   rasterización de glifos (ab_glyph no hace hinting; FreeType de Chrome sí).
+   Primer incremento acotado: snapping vertical de stems horizontales
+   (autohint Y) en `rasterize_glyph_frac` como variante opt-in, validado con
+   diffs vs Chrome en tokio/iana/example y goldens regenerados solo si mejora.
+   Sin FFI ni `unsafe` (veto §2): intérprete/autohint en Rust seguro.
+2. **Nombres de atributo internados (`NameId`) con pool del documento
+   alcanzable desde `ElementData` (velocidad).** Es la única vía que elimina
+   el hashing de nombres de atributo (la memo por cadena fue medida y
+   descartada: techo de 2,10 ms). Requiere rediseñar la API de
+   `Attribute`/`ElementData` (~318 sitios de construcción): pool `Arc` en el
+   elemento o métodos que reciban el documento. Primer incremento: pool
+   inmutable compartido + `Attribute.local_name: NameId` en un crate piloto
+   con las comparaciones por id, validado con dos muestras pareadas en IANA
+   y corpus 0/100. Esperable unos pocos ms de `styles` (la R105 de elementos
+   dio −2/−3 ms), lejos de 100× por sí solo.
+
+Ninguno de los dos se puede completar en una ronda; requieren decisión de
+prioridad del dueño del proyecto.
 
 ## Límites
 

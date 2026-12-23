@@ -477,6 +477,99 @@ def refresh_hashes(root: Path) -> int:
     return 0
 
 
+TRIAGE_CAUSES = (
+    "TIMEOUT",
+    "ERROR",
+    "BLANK",
+    "CONSOLE_ERROR",
+    "SCRIPT_FAILED",
+    "IMAGE_FAILED",
+    "HTTP_STATUS",
+    "WARNING",
+    "OTHER",
+)
+
+
+def triage_cause(item: dict) -> str:
+    """First actionable cause of one result; \"PASS\" when nothing failed.
+
+    Order matters: it is the order a fixer should work in (a hang before a
+    blank page, a script error before a missing image), so the summary's top
+    bucket is always the highest-leverage fix.
+    """
+    result = item.get("result")
+    if result == "PASS":
+        return "PASS"
+    if result == "ERROR":
+        error = str(item.get("error") or "").lower()
+        return "TIMEOUT" if "timeout" in error else "ERROR"
+    if result == "PÁGINA EN BLANCO":
+        return "BLANK"
+    if _failure_count(item.get("console_errors")) > 0:
+        return "CONSOLE_ERROR"
+    if _failure_count(item.get("scripts_failed")) > 0:
+        return "SCRIPT_FAILED"
+    if _failure_count(item.get("images_failed")) > 0:
+        return "IMAGE_FAILED"
+    if _failure_count(item.get("status")) >= 400:
+        return "HTTP_STATUS"
+    if item.get("warnings"):
+        return "WARNING"
+    return "OTHER"
+
+
+def triage_summary(results: list[dict]) -> list[dict]:
+    """Group results by cause: failures by count (desc), PASS always last."""
+    buckets: dict[str, list[str]] = {}
+    for item in results:
+        cause = triage_cause(item)
+        buckets.setdefault(cause, []).append(str(item.get("name") or item.get("id")))
+    entries = [
+        {"cause": cause, "count": len(names), "sites": names}
+        for cause, names in buckets.items()
+    ]
+    entries.sort(key=lambda entry: (entry["cause"] == "PASS", -entry["count"], entry["cause"]))
+    return entries
+
+
+def render_triage(results: list[dict], generated_at: str, mode: str) -> str:
+    """Markdown triage report: one table row per cause plus the detail list."""
+    summary = triage_summary(results)
+    total = len(results)
+    passing = next((entry["count"] for entry in summary if entry["cause"] == "PASS"), 0)
+    lines = [
+        "# Real-site triage",
+        "",
+        f"Generated {generated_at} from {mode} renders: "
+        f"{passing} of {total} sites PASS.",
+        "",
+        "Causes are ordered by leverage (the first bucket is the next fix).",
+        "",
+        "| Cause | Sites | Examples |",
+        "|---|---:|---|",
+    ]
+    for entry in summary:
+        examples = ", ".join(entry["sites"][:4])
+        if len(entry["sites"]) > 4:
+            examples += ", ..."
+        lines.append(f"| {entry['cause']} | {entry['count']} | {examples} |")
+    lines.extend(["", "## Per-site detail", ""])
+    for entry in summary:
+        if entry["cause"] == "PASS":
+            continue
+        lines.append(f"### {entry['cause']} ({entry['count']})")
+        lines.append("")
+        for name in entry["sites"]:
+            item = next(
+                (r for r in results if (r.get("name") or r.get("id")) == name), {}
+            )
+            warnings = [str(w) for w in (item.get("warnings") or [])[:2]]
+            detail = item.get("error") or "; ".join(warnings)
+            lines.append(f"- {name}" + (f" - {detail}" if detail else ""))
+        lines.append("")
+    return "\n".join(lines)
+
+
 def main(argv: list[str]) -> int:
     parser = argparse.ArgumentParser(description="Real-site render check for Cruor.")
     parser.add_argument("--live", action="store_true", help="fetch real URLs instead of snapshots")
@@ -495,6 +588,12 @@ def main(argv: list[str]) -> int:
         "--refresh-hashes",
         action="store_true",
         help="recompute png_md5 from existing PNGs without rendering (no cargo)",
+    )
+    parser.add_argument(
+        "--triage",
+        action="store_true",
+        help="also write docs/status/real-sites-triage.md grouped by cause "
+        "(diagnostic: exits 0 even when sites fail)",
     )
     parser.add_argument("--root", default=None)
     args = parser.parse_args(argv)
@@ -541,6 +640,15 @@ def main(argv: list[str]) -> int:
     failures = failure_reasons(sites, results, snapshot=not live)
     for reason in failures:
         print(f"FAIL: {reason}", file=sys.stderr)
+    if args.triage:
+        triage_path = root / STATUS_DIR / "real-sites-triage.md"
+        triage_path.write_text(
+            render_triage(results, generated_at, payload["mode"]), encoding="utf-8"
+        )
+        for entry in triage_summary(results):
+            print(f"{entry['count']:>4}  {entry['cause']}")
+        print(f"wrote {triage_path.relative_to(root)}")
+        return 0
     return 1 if failures else 0
 
 

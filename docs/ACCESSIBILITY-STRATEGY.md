@@ -31,3 +31,21 @@ Autorizar **`accesskit` 0.25.x** (y sus adaptadores de plataforma `accesskit_uni
 - `Cargo.lock` incorpora las dependencias (licencias MIT/Apache-2.0, compatibles con el proyecto).
 - CI: los tests compilan y validan el *mapeado* y el ciclo de `TreeUpdate` sin necesidad de un bus AT-SPI real; la integración con el SO es opt-in en tiempo de ejecución.
 - F7-A11Y podrá pasar de `partial` a `done` cuando el backend esté cableado y exista evidencia verificable (tests del adaptador + CI verde), sin cambiar las métricas deterministas del pipeline.
+
+## Siguiente paso (implementación)
+
+- El cálculo de actualizaciones incrementales vive en
+  `crates/browser/src/a11y/update.rs`: `A11yUpdate { tree_id, focused, nodes }` y
+  `diff(old, new)` publican sólo los nodos añadidos o cambiados, cada uno completo,
+  y nunca reenvían el resto (patrón `TreeUpdate` de AccessKit con caché central, el
+  mismo que usa Servo). Añadir o quitar un hijo refresca el nodo padre porque su
+  lista de hijos forma parte del nodo.
+- Pendiente: el backend AccessKit **feature-gateado en `megi-rune`**. El shell
+  construirá `AccessibilityTree::from_snapshot(...)` con `SnapshotNode`, aplicará
+  `diff` contra su caché y enviará el `TreeUpdate` resultante al adaptador de
+  plataforma. No hay backend del sistema operativo todavía y esta ADR no cambia de
+  estado: la publicación AT sigue fuera hasta que exista ese cableado.
+- Cobertura escrita (pendiente de ejecutar): `crates/browser/tests/a11y_update_tests.rs`
+  comprueba un renombrado (sólo ese nodo), un hijo nuevo (nodo completo), un árbol
+  sin cambios (update vacío), el foco, la eliminación de un hijo y el cambio de
+  `tree_id` (reenvío completo).
