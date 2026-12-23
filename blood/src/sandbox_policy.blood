@@ -1,0 +1,235 @@
+namespace megi_sandbox
+
+// The single sandbox policy shared by the launcher and the helper.
+// Ported from crates/sandbox/src/policy.rs.
+//
+// The launcher builds one SandboxPolicy, serializes it with `launch_env`, and
+// the helper decodes exactly that value with `from_launch_env` before applying
+// it. Per-OS backends consume the same type, so a grant cannot exist on one
+// side and be missing on the other.
+//
+// Rust paths are `PathBuf`/`OsString`; Blood `str` is UTF-8 text, so paths
+// travel as text and non-UTF-8 paths cannot cross the boundary (NOTES.md).
+
+// Environment key naming the helper role.
+pub const ENV_ROLE: str = "MEGI_SANDBOX_ROLE"
+// Environment key granting network access ("1" only; anything else denies).
+pub const ENV_ALLOW_NETWORK: str = "MEGI_SANDBOX_ALLOW_NETWORK"
+// Environment key listing extra capabilities.
+pub const ENV_CAPABILITIES: str = "MEGI_SANDBOX_CAPABILITIES"
+// Environment key with the number of read-only paths that follow.
+pub const ENV_READ_COUNT: str = "MEGI_SANDBOX_READ_COUNT"
+// Environment key with the number of writable paths that follow.
+pub const ENV_WRITE_COUNT: str = "MEGI_SANDBOX_WRITE_COUNT"
+priv const ENV_READ_PREFIX: str = "MEGI_SANDBOX_READ_"
+priv const ENV_WRITE_PREFIX: str = "MEGI_SANDBOX_WRITE_"
+
+// Everything a helper needs to know about its isolation, in one owned value.
+@derive(Eq)
+pub struct SandboxPolicy {
+    role: SandboxRole,
+    read_paths: Vec<str>,
+    write_paths: Vec<str>,
+    allow_network: bool,
+    capabilities: SandboxCapabilities,
+}
+
+// Rust implements `Default`; Blood spells it as an inherent constructor.
+pub fn SandboxPolicy.default() -> SandboxPolicy {
+    SandboxPolicy.for_role(SandboxRole.default())
+}
+
+// Policy with the conservative defaults of `role` and no paths.
+pub fn SandboxPolicy.for_role(role: SandboxRole) -> SandboxPolicy {
+    let (allow_network, capabilities) = role_defaults(role)
+    SandboxPolicy {
+        role,
+        read_paths: [],
+        write_paths: [],
+        allow_network,
+        capabilities,
+    }
+}
+
+// Renderer policy rooted at `scratch`, the only writable directory.
+pub fn SandboxPolicy.renderer(scratch: str, allow_network: bool) -> SandboxPolicy {
+    SandboxPolicy.for_role(SandboxRole.Renderer)
+        .read_write(scratch)
+        .allow_network(allow_network)
+}
+
+// Grants read-only access to one exact path (never a whole directory
+// implicitly). Duplicates are ignored.
+//
+// The oracle consumes `self` and returns it; Blood has no by-value self, and
+// a `mut` parameter is an exclusive borrow that must be full at exit, so the
+// builder returns a new policy instead (NOTES.md).
+pub fn SandboxPolicy.read_only(p: SandboxPolicy, path: str) -> SandboxPolicy {
+    let read_paths = p.read_paths.clone()
+    if !read_paths.contains(path.clone()) {
+        read_paths.push(path.clone())
+    }
+    SandboxPolicy {
+        role: p.role,
+        read_paths,
+        write_paths: p.write_paths.clone(),
+        allow_network: p.allow_network,
+        capabilities: p.capabilities,
+    }
+}
+
+// Grants read-write access to one path. Duplicates are ignored.
+pub fn SandboxPolicy.read_write(p: SandboxPolicy, path: str) -> SandboxPolicy {
+    let write_paths = p.write_paths.clone()
+    if !write_paths.contains(path.clone()) {
+        write_paths.push(path.clone())
+    }
+    SandboxPolicy {
+        role: p.role,
+        read_paths: p.read_paths.clone(),
+        write_paths,
+        allow_network: p.allow_network,
+        capabilities: p.capabilities,
+    }
+}
+
+// Sets whether outbound and inbound network operations are allowed.
+pub fn SandboxPolicy.allow_network(p: SandboxPolicy, allow: bool) -> SandboxPolicy {
+    SandboxPolicy {
+        role: p.role,
+        read_paths: p.read_paths.clone(),
+        write_paths: p.write_paths.clone(),
+        allow_network: allow,
+        capabilities: p.capabilities,
+    }
+}
+
+// Adds one extra capability to the role defaults.
+pub fn SandboxPolicy.with_capability(
+    p: SandboxPolicy,
+    capability: SandboxCapabilities,
+) -> SandboxPolicy {
+    SandboxPolicy {
+        role: p.role,
+        read_paths: p.read_paths.clone(),
+        write_paths: p.write_paths.clone(),
+        allow_network: p.allow_network,
+        capabilities: SandboxCapabilities.union(p.capabilities, capability),
+    }
+}
+
+// Role this policy was written for.
+pub fn SandboxPolicy.role(p: SandboxPolicy) -> SandboxRole { p.role }
+
+// Exact read-only paths granted by this policy. Rust returns `&[PathBuf]`;
+// Blood returns an owned `Vec<str>` (NOTES.md).
+pub fn SandboxPolicy.read_paths(p: SandboxPolicy) -> Vec<str> { p.read_paths.clone() }
+
+// Paths granted read-write access by this policy (owned, see above).
+pub fn SandboxPolicy.write_paths(p: SandboxPolicy) -> Vec<str> { p.write_paths.clone() }
+
+// Whether network access is allowed.
+pub fn SandboxPolicy.allows_network(p: SandboxPolicy) -> bool { p.allow_network }
+
+// Extra capabilities beyond path access and network.
+pub fn SandboxPolicy.capabilities(p: SandboxPolicy) -> SandboxCapabilities { p.capabilities }
+
+// Environment entries that carry this exact policy to the helper.
+pub fn SandboxPolicy.launch_env(p: SandboxPolicy) -> Vec<(str, str)> {
+    let env: Vec<(str, str)> = Vec.with_capacity(5 + p.read_paths.len() + p.write_paths.len())
+    env.push((ENV_ROLE, p.role.as_str()))
+    env.push((ENV_ALLOW_NETWORK, if p.allow_network { "1" } else { "0" }))
+    env.push((ENV_CAPABILITIES, p.capabilities.encode()))
+    let read_count = p.read_paths.len()
+    env.push((ENV_READ_COUNT, "$read_count"))
+    for index in 0..read_count {
+        env.push(("${ENV_READ_PREFIX}${index}", p.read_paths[index].clone()))
+    }
+    let write_count = p.write_paths.len()
+    env.push((ENV_WRITE_COUNT, "$write_count"))
+    for index in 0..write_count {
+        env.push(("${ENV_WRITE_PREFIX}${index}", p.write_paths[index].clone()))
+    }
+    env
+}
+
+// Decodes the policy produced by `launch_env`.
+//
+// A missing policy marker is an error; missing individual fields fail closed
+// (network denied, no capabilities) and a count that promises paths which are
+// absent is rejected instead of silently narrowing the grants.
+pub fn SandboxPolicy.from_launch_env(
+    env: [(str, str)],
+) -> Result<SandboxPolicy, SandboxError> {
+    let .Some(role_value) = lookup(env, ENV_ROLE) else {
+        return .Err(SandboxError.new("no sandbox policy in the environment"))
+    }
+    let role = match role_from_str(role_value) {
+        .Some(role) => role,
+        .None => return .Err(SandboxError.new("unknown sandbox role: $role_value")),
+    }
+    // #2390: fail closed. Missing, "0" and unrecognized values deny network.
+    // The oracle also warns on stderr for unrecognized values; this decode
+    // stays pure (no Stdio service), so the warning is dropped (NOTES.md).
+    let allow_network = match lookup(env, ENV_ALLOW_NETWORK) {
+        .Some(value) => value == "1",
+        .None => false,
+    }
+    let capabilities = match lookup(env, ENV_CAPABILITIES) {
+        .Some(value) => capabilities_from_str(value)?,
+        .None => SandboxCapabilities.NONE,
+    }
+    let read_paths = indexed_paths(env, ENV_READ_COUNT, ENV_READ_PREFIX)?
+    let write_paths = indexed_paths(env, ENV_WRITE_COUNT, ENV_WRITE_PREFIX)?
+    .Ok(SandboxPolicy { role, read_paths, write_paths, allow_network, capabilities })
+}
+
+// Reads the policy from this process's environment, as the helper does early
+// in startup before any untrusted IPC frame is read.
+//
+// The oracle collects `std::env::vars_os()`; Blood's equivalent is
+// `std.sys.Env.vars()` (the Env service lists the environment).
+pub fn SandboxPolicy.from_process_env() -> Result<SandboxPolicy, SandboxError> needs { std.sys.Env } {
+    SandboxPolicy.from_launch_env(std.sys.Env.vars())
+}
+
+priv fn lookup(env: [(str, str)], key: str) -> Option<str> {
+    for pair in env {
+        if pair.0 == key {
+            return .Some(pair.1.clone())
+        }
+    }
+    .None
+}
+
+priv fn indexed_paths(
+    env: [(str, str)],
+    count_key: str,
+    prefix: str,
+) -> Result<Vec<str>, SandboxError> {
+    let count = match lookup(env, count_key) {
+        .None => 0,
+        .Some(value) => {
+            let parsed: Option<u64> = try std.num.parse_u64(value)
+            match parsed {
+                .Some(count) => count,
+                .None => return .Err(SandboxError.new("invalid $count_key")),
+            }
+        },
+    }
+    let paths: Vec<str> = Vec.with_capacity(count)
+    for index in 0..count {
+        let key = "${prefix}${index}"
+        let value = match lookup(env, key) {
+            .Some(path) => path,
+            .None => {
+                return .Err(SandboxError.new("missing $key for the declared $count_key"))
+            },
+        }
+        if value.is_empty() {
+            return .Err(SandboxError.new("empty path in $key"))
+        }
+        paths.push(value)
+    }
+    .Ok(paths)
+}
