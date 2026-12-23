@@ -191,8 +191,11 @@ siguiente se prepara (sin compilar).
 
 | Milestone | Estado | Notas |
 |---|---|---|
-| H0 | verde (check+build) | 17 defs corregidas; 1 fallo preexistente en clip "extreme spans" (caso inconsistente, documentado) |
-| H1 | en curso | Integración de core-port/display-port/js-native/test_harness/bench |
+| H0 | verde (check+build) | 17 defs corregidas; 1 fallo preexistente en clip "extreme spans" |
+| H1 | completado (lanes) | 20 crates portados a lanes (core, display, html, css, layout, image, svg, fonts, net, raster, paint, render, webview, browser, sandbox, js, js-native, bench, test_harness, megi-rune). Integración en src/ pendiente. |
+| H2 | completado (lanes) | Todos los crates std-puro tienen lane. |
+| H3 | completado (lanes) | net (sin TLS), fonts (sin WOFF2), render, webview portados. |
+| H4 | completado (lanes) | js, browser (parcial), sandbox, megi-rune portados. |
 | H2 | pendiente | |
 | H3 | pendiente | |
 | H4 | pendiente | |
