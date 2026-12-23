@@ -95,7 +95,7 @@ fn Interp.run_handler(mut ix: Interp, move param: Option<str>, move handler: Vec
         return Flow.Normal
     }
     let caller = ix.current
-    ix.frames.push(Frame { parent: caller, vars: [] })
+    ix.frames.push(Frame { parent: caller, vars: [], function_scope: false })
     let id = ix.frames.len() - 1
     ix.current = id
     let outcome: Outcome = try {
@@ -114,7 +114,219 @@ fn Interp.run_handler(mut ix: Interp, move param: Option<str>, move handler: Vec
     }
 }
 
-// --- for...in / for...of ---------------------------------------------------
+// --- loops ---------------------------------------------------------------
+
+// A for loop whose header declares let/const runs in a fresh frame per
+// iteration, so closures made in the body capture that iteration's values.
+fn Interp.exec_for(
+    mut ix: Interp,
+    move init: Option<Stmt>,
+    cond: Option<Expr>,
+    step: Option<Expr>,
+    move body: Vec<Stmt>,
+) -> Flow fails { JsError } {
+    let caller = ix.current
+    let lexical = match init.clone() {
+        .Some(s) => decl_is_lexical(s),
+        .None => false,
+    }
+    if lexical {
+        ix.current = ix.push_frame(caller, false)
+    }
+    let outcome: Outcome = try {
+        Outcome.Flow(ix.run_for(init, cond, step, body, lexical)?)
+    } catch {
+        JsError.Thrown { value } => Outcome.Thrown(value),
+    }
+    ix.current = caller
+    match outcome {
+        .Flow(f) => f,
+        .Thrown(v) => fail JsError.Thrown { value: v },
+    }
+}
+
+fn decl_is_lexical(s: Stmt) -> bool {
+    match s {
+        .Var(_, _, lexical) => lexical,
+        .Destructure { names: _, init: _, from_object: _, lexical, rest: _ } => lexical,
+        _ => false,
+    }
+}
+
+fn Interp.run_for(
+    mut ix: Interp,
+    move init: Option<Stmt>,
+    cond: Option<Expr>,
+    step: Option<Expr>,
+    move body: Vec<Stmt>,
+    lexical: bool,
+) -> Flow fails { JsError } {
+    match move init {
+        .Some(s) => {
+            let flow = ix.exec(s)?
+            match move flow {
+                .Return(v) => return Flow.Return(v),
+                _ => {},
+            }
+        },
+        .None => {},
+    }
+    while true {
+        let keep = match cond.clone() {
+            .Some(c) => Value.truthy(ix.eval(c)?),
+            .None => true,
+        }
+        if !keep {
+            break
+        }
+        let flow = ix.exec_block(body.clone())?
+        let stop = false
+        match move flow {
+            .Break => stop = true,
+            .Return(v) => return Flow.Return(v),
+            _ => {},
+        }
+        if stop {
+            break
+        }
+        // Next iteration gets a copy of the header bindings; the step runs
+        // there so closures from the body keep the values they saw.
+        if lexical {
+            ix.current = ix.copy_frame(ix.current)
+        }
+        match step.clone() {
+            .Some(e) => {
+                let v = ix.eval(e)?
+                ix.last = v
+            },
+            .None => {},
+        }
+    }
+    Flow.Normal
+}
+
+// for...in / for...of with a let/const header: one frame per value.
+fn Interp.exec_for_in(
+    mut ix: Interp,
+    name: str,
+    iterable: Expr,
+    body: Vec<Stmt>,
+    is_of: bool,
+    declare: bool,
+    lexical: bool,
+) -> Flow fails { JsError } {
+    let target = ix.eval(iterable.clone())?
+    let values = if is_of {
+        ix.iter_values(target)
+    } else {
+        ix.iter_keys(target)
+    }
+    for v in move values {
+        let flow = if declare && lexical {
+            ix.exec_iteration_binding(name.clone(), v, body.clone())?
+        } else {
+            if declare {
+                ix.declare_var(name.clone(), v)
+            } else {
+                ix.assign(name.clone(), v)
+            }
+            ix.exec_block(body.clone())?
+        }
+        match move flow {
+            .Normal => {},
+            .Continue => {},
+            .Break => break,
+            .Return(v) => return Flow.Return(v),
+        }
+    }
+    Flow.Normal
+}
+
+fn Interp.exec_iteration_binding(mut ix: Interp, name: str, move value: Value, move body: Vec<Stmt>) -> Flow fails { JsError } {
+    let caller = ix.current
+    let id = ix.push_frame(caller, false)
+    ix.current = id
+    ix.define(name, value)
+    let outcome: Outcome = try {
+        Outcome.Flow(ix.exec_block(body)?)
+    } catch {
+        JsError.Thrown { value } => Outcome.Thrown(value),
+    }
+    ix.current = caller
+    match outcome {
+        .Flow(f) => f,
+        .Thrown(v) => fail JsError.Thrown { value: v },
+    }
+}
+
+// --- destructuring --------------------------------------------------------
+
+fn Interp.exec_destructure(
+    mut ix: Interp,
+    names: Vec<str>,
+    init: Option<Expr>,
+    from_object: bool,
+    lexical: bool,
+    rest: bool,
+) -> Flow fails { JsError } {
+    let v = match init.clone() {
+        .Some(e) => ix.eval(e)?,
+        .None => Value.Undefined,
+    }
+    for i in 0..names.len() {
+        let is_rest = rest && i + 1 == names.len()
+        let item = if is_rest {
+            ix.rest_of(v.clone(), from_object, names.clone(), i)?
+        } else {
+            let key = if from_object {
+                Value.Str(names[i].clone())
+            } else {
+                Value.Number(i.to_f64())
+            }
+            ix.get_member(v.clone(), key)?
+        }
+        if lexical {
+            ix.define(names[i].clone(), item)
+        } else {
+            ix.declare_var(names[i].clone(), item)
+        }
+    }
+    Flow.Normal
+}
+
+// Object rest copies every own key not already bound; array rest slices the
+// remaining iterable values.
+fn Interp.rest_of(mut ix: Interp, v: Value, from_object: bool, names: Vec<str>, upto: u64) -> Value fails { JsError } {
+    if from_object {
+        let h = ix.alloc_object(Option.Some(OBJECT_PROTO))
+        let keys = ix.iter_keys(v.clone())
+        for i in 0..keys.len() {
+            let k = ix.key_of(keys[i].clone())
+            if !name_taken(names.clone(), upto, k.clone()) {
+                let item = ix.get_member(v.clone(), keys[i].clone())?
+                ix.define_data(h, k, item)
+            }
+        }
+        Value.Obj(h)
+    } else {
+        let vals = ix.iter_values(v)
+        let out: Vec<Value> = []
+        for i in upto..vals.len() {
+            out.push(vals[i].clone())
+        }
+        Value.Obj(ix.alloc_array(out))
+    }
+}
+
+fn name_taken(names: Vec<str>, upto: u64, key: str) -> bool {
+    for i in 0..upto {
+        if names[i] == key {
+            return true
+        }
+    }
+    false
+}
+
 
 // Own enumerable keys: array indices first, then property keys in insertion
 // order. Inherited properties are not enumerated (documented limitation).

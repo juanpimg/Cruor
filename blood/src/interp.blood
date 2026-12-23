@@ -1,13 +1,10 @@
 namespace js
 
-// Tree-walking interpreter: environments, statement execution and the script
-// entry points. Expressions live in interp_expr.blood, control-flow forms in
-// interp_flow.blood.
+// Tree-walking interpreter: entry points and statement dispatch.
 //
-// Environments are an arena of frames (`Interp.frames`): a frame is a parent
-// link plus name/value bindings. Closures capture the frame id they were made
-// in, so mutations through a closure are visible to every holder of the same
-// frame. Frames are never reclaimed; fine for a subset without a GC.
+// Environments, block scoping and hoisting live in interp_scope.blood;
+// expressions in interp_expr.blood; control flow (loops, switch, try,
+// destructuring) in interp_flow.blood.
 
 pub struct Interp {
     pub heap: Vec<HeapObj>,
@@ -25,16 +22,6 @@ pub struct Interp {
     // Microtasks queued by Promise reactions, drained when the script ends.
     pub jobs: Vec<Microtask>,
     pub job_head: u64,
-}
-
-struct Frame {
-    parent: u64,
-    vars: Vec<Binding>,
-}
-
-struct Binding {
-    name: str,
-    value: Value,
 }
 
 pub enum Flow {
@@ -71,7 +58,7 @@ pub fn Interp.new() -> Interp {
         jobs: [],
         job_head: 0,
     }
-    ix.frames.push(Frame { parent: 0, vars: [] })
+    ix.frames.push(Frame { parent: 0, vars: [], function_scope: true })
     ix.install_globals()
     ix
 }
@@ -88,8 +75,10 @@ pub fn run_at(source: str, now: f64) -> Interp {
     ix.now = now
     let tokens = tokenize(source)
     let stmts = parse_program(tokens)
+    // var/function declarations are visible before the first statement runs.
+    ix.hoist(stmts.clone())
     let outcome: Outcome = try {
-        Outcome.Flow(ix.exec_block(stmts)?)
+        Outcome.Flow(ix.exec_body(stmts)?)
     } catch {
         JsError.Thrown { value } => Outcome.Thrown(value),
     }
@@ -119,71 +108,7 @@ pub fn eval_bool(source: str) -> bool {
     Value.truthy(eval_value(source))
 }
 
-// --- environments ---------------------------------------------------------
-
-fn Interp.find(ix: Interp, name: str) -> Option<(u64, u64)> {
-    let id = ix.current
-    while true {
-        for i in 0..ix.frames[id].vars.len() {
-            if ix.frames[id].vars[i].name == name {
-                return Option.Some((id, i))
-            }
-        }
-        if id == 0 {
-            break
-        }
-        id = ix.frames[id].parent
-    }
-    Option.None
-}
-
-fn Interp.lookup(ix: Interp, name: str) -> Value {
-    match ix.find(name) {
-        .Some((id, i)) => ix.frames[id].vars[i].value.clone(),
-        .None => Value.Undefined,
-    }
-}
-
-fn Interp.define(mut ix: Interp, name: str, move value: Value) {
-    let id = ix.current
-    let at: Option<u64> = Option.None
-    for i in 0..ix.frames[id].vars.len() {
-        if ix.frames[id].vars[i].name == name {
-            at = Option.Some(i)
-        }
-    }
-    if at is .Some(i) {
-        ix.frames[id].vars[i].value = value
-    } else {
-        ix.frames[id].vars.push(Binding { name: name.clone(), value })
-    }
-}
-
-fn Interp.assign(mut ix: Interp, name: str, move value: Value) {
-    let at = ix.find(name)
-    if at is .Some(pair) {
-        let id = pair.0
-        let idx = pair.1
-        ix.frames[id].vars[idx].value = value
-    } else {
-        ix.frames[0].vars.push(Binding { name: name.clone(), value })
-    }
-}
-
 // --- statements -----------------------------------------------------------
-
-pub fn Interp.exec_block(mut ix: Interp, move stmts: Vec<Stmt>) -> Flow fails { JsError } {
-    for s in move stmts {
-        let flow = ix.exec(s)?
-        match move flow {
-            .Normal => {},
-            .Return(v) => return Flow.Return(v),
-            .Break => return Flow.Break,
-            .Continue => return Flow.Continue,
-        }
-    }
-    Flow.Normal
-}
 
 fn Interp.exec(mut ix: Interp, move stmt: Stmt) -> Flow fails { JsError } {
     match move stmt {
@@ -193,12 +118,23 @@ fn Interp.exec(mut ix: Interp, move stmt: Stmt) -> Flow fails { JsError } {
             ix.last = v
             Flow.Normal
         },
-        .Var(name, init) => {
-            let value = match move init {
-                .Some(e) => ix.eval(e)?,
-                .None => Value.Undefined,
+        .Var(name, init, lexical) => {
+            // `var x;` without initializer must not clobber a hoisted value.
+            match move init {
+                .Some(e) => {
+                    let value = ix.eval(e)?
+                    if lexical {
+                        ix.define(name, value)
+                    } else {
+                        ix.declare_var(name, value)
+                    }
+                },
+                .None => {
+                    if lexical {
+                        ix.define(name, Value.Undefined)
+                    }
+                },
             }
-            ix.define(name, value)
             Flow.Normal
         },
         .Block(stmts) => ix.exec_block(stmts)?,
@@ -236,80 +172,9 @@ fn Interp.exec(mut ix: Interp, move stmt: Stmt) -> Flow fails { JsError } {
             }
             Flow.Normal
         },
-        .For { init, cond, step, body } => {
-            match move init {
-                .Some(s) => {
-                    let flow = ix.exec(s)?
-                    match move flow {
-                        .Return(v) => return Flow.Return(v),
-                        _ => {},
-                    }
-                },
-                .None => {},
-            }
-            while true {
-                let keep = match cond {
-                    .Some(c) => Value.truthy(ix.eval(c.clone())?),
-                    .None => true,
-                }
-                if !keep {
-                    break
-                }
-                let flow = ix.exec_block(body.clone())?
-                match move flow {
-                    .Break => break,
-                    .Return(v) => return Flow.Return(v),
-                    _ => {},
-                }
-                match step {
-                    .Some(e) => {
-                        let v = ix.eval(e.clone())?
-                        ix.last = v
-                    },
-                    .None => {},
-                }
-            }
-            Flow.Normal
-        },
-        .ForIn { name, iterable, body, is_of, declare } => {
-            let target = ix.eval(iterable)?
-            let values = if is_of {
-                ix.iter_values(target)
-            } else {
-                ix.iter_keys(target)
-            }
-            for v in move values {
-                if declare {
-                    ix.define(name, v)
-                } else {
-                    ix.assign(name, v)
-                }
-                let flow = ix.exec_block(body.clone())?
-                match move flow {
-                    .Normal => {},
-                    .Continue => {},
-                    .Break => break,
-                    .Return(v) => return Flow.Return(v),
-                }
-            }
-            Flow.Normal
-        },
-        .Destructure { names, init, from_object } => {
-            let v = match move init {
-                .Some(e) => ix.eval(e)?,
-                .None => Value.Undefined,
-            }
-            for i in 0..names.len() {
-                let key = if from_object {
-                    Value.Str(names[i].clone())
-                } else {
-                    Value.Number(i.to_f64())
-                }
-                let item = ix.get_member(v, key)?
-                ix.define(names[i], item)
-            }
-            Flow.Normal
-        },
+        .For { init, cond, step, body } => ix.exec_for(init, cond, step, body)?,
+        .ForIn { name, iterable, body, is_of, declare, lexical } => ix.exec_for_in(name, iterable, body, is_of, declare, lexical)?,
+        .Destructure { names, init, from_object, lexical, rest } => ix.exec_destructure(names, init, from_object, lexical, rest)?,
         .ClassDecl(name, parent, methods) => ix.exec_class(name, parent, methods)?,
         .Switch(subject, cases) => ix.exec_switch(subject, cases)?,
         .Try { block, param, handler, finalizer } => ix.exec_try(block, param, handler, finalizer)?,

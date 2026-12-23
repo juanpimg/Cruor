@@ -10,7 +10,9 @@ cutover; nothing here compiles Rust.
   whole OpenCode session. Aim for thousands of lines (several modules and
   their tests) per batch, and compile only at the end of a batch.
 - **One compile at a time.** Use `tools/blood1` (it sets `BLOOD_JOBS=1`) and
-  never run two Blood builds in parallel.
+  never run two Blood builds in parallel. Build stores live under `/home`
+  (e.g. `/home/jp/.cache/blood`), never `/tmp`: it is a 7.7 GB RAM-backed
+  tmpfs.
 - **Modularity.** One file, one responsibility: target 400 lines per file,
   hard cap 500. Split a module before growing it past the cap; generated
   data (font atlas) is the only exception.

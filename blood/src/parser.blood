@@ -150,31 +150,18 @@ fn Parser.parse_block(mut p: Parser) -> Vec<Stmt> {
 }
 
 fn Parser.parse_var_stmt(mut p: Parser) -> Stmt {
+    let word = p.text()
     p.pos += 1
+    let lexical = word == "let" || word == "const"
     if p.check(.LBracket) || p.check(.LBrace) {
         let from_object = p.check(.LBrace)
-        p.pos += 1
-        let close = if from_object { TokenKind.RBrace } else { TokenKind.RBracket }
-        let names: Vec<str> = []
-        while !p.check(close) && !p.at_end() {
-            if p.kind() == .Ident {
-                names.push(p.text())
-                p.pos += 1
-            } else {
-                p.pos += 1
-            }
-            let more = p.eat(.Comma)
-            if !more {
-                break
-            }
-        }
-        p.eat(close)
+        let (names, rest) = p.parse_pattern()
         let init: Option<Expr> = if p.eat(.Assign) {
             Option.Some(p.parse_assignment())
         } else {
             Option.None
         }
-        return Stmt.Destructure { names, init, from_object }
+        return Stmt.Destructure { names, init, from_object, lexical, rest }
     }
     let name = p.text()
     if p.kind() == .Ident {
@@ -185,7 +172,38 @@ fn Parser.parse_var_stmt(mut p: Parser) -> Stmt {
     } else {
         Option.None
     }
-    Stmt.Var(name, init)
+    Stmt.Var(name, init, lexical)
+}
+
+// Scan an array or object binding pattern, returning the bound names and
+// whether a `...rest` element was seen. Default values and nested patterns are
+// skipped token by token (only simple names are supported downstream).
+fn Parser.parse_pattern(mut p: Parser) -> (Vec<str>, bool) {
+    let from_object = p.check(.LBrace)
+    p.pos += 1
+    let close = if from_object { TokenKind.RBrace } else { TokenKind.RBracket }
+    let names: Vec<str> = []
+    let rest = false
+    let rest_pending = false
+    while !p.check(close) && !p.at_end() {
+        if p.check(.Dot) && p.peek_kind(1) == .Dot && p.peek_kind(2) == .Dot {
+            p.pos += 3
+            rest_pending = true
+        } else if p.kind() == .Ident {
+            names.push(p.text())
+            p.pos += 1
+            if rest_pending {
+                rest = true
+                rest_pending = false
+            }
+        } else if p.eat(.Comma) {
+            rest_pending = false
+        } else {
+            p.pos += 1
+        }
+    }
+    p.eat(close)
+    (names, rest)
 }
 
 fn Parser.parse_if(mut p: Parser) -> Stmt {
@@ -229,6 +247,7 @@ fn Parser.parse_for(mut p: Parser) -> Stmt {
     p.eat(.LParen)
     // for ( [var|let|const] name in|of expr ) ...
     let declare = p.word("var") || p.word("let") || p.word("const")
+    let lexical = p.word("let") || p.word("const")
     let name_at = if declare { p.pos + 1 } else { p.pos }
     if name_at + 1 < p.tokens.len() && p.tokens[name_at].kind == .Ident && p.tokens[name_at + 1].kind == .Ident {
         let op = p.tokens[name_at + 1].text
@@ -240,7 +259,7 @@ fn Parser.parse_for(mut p: Parser) -> Stmt {
             p.eat(.RParen)
             let body: Vec<Stmt> = []
             body.push(p.parse_statement())
-            return Stmt.ForIn { name, iterable, body, is_of, declare }
+            return Stmt.ForIn { name, iterable, body, is_of, declare, lexical }
         }
     }
     let init: Option<Stmt> = if p.check(.Semicolon) {
