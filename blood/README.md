@@ -1,0 +1,29 @@
+# Megi in Blood
+
+The new engine, written in Blood. It lives beside the Rust engine until the
+cutover; nothing here compiles Rust.
+
+## Working rules on this machine
+
+- **Write long batches, then compile once.** The Blood compiler is
+  self-hosted and LLVM-based; this machine has 15 GB of RAM shared with the
+  whole OpenCode session.
+- **One compile at a time.** Use `tools/blood1` (it sets `BLOOD_JOBS=1`) and
+  never run two Blood builds in parallel.
+- No parallel agents while memory is tight.
+
+## Layout
+
+- `src/` - the engine (DOM, HTML, CSS, style, layout, paint, raster, PNG, font, main).
+- `fixtures/` - test pages.
+- `tools/` - the font generator, the comparison harness and `blood1`.
+- `lanes/` - isolated packages used to develop modules in parallel; their code
+  is integrated into `src/` when green.
+
+## Quick start
+
+```sh
+tools/blood1 load .
+tools/blood1 test
+tools/blood1 run -- fixtures/01-simple-article.html out.png 800
+```
