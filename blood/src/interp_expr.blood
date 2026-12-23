@@ -5,7 +5,16 @@ namespace js
 pub fn Interp.eval_args(mut ix: Interp, move exprs: Vec<Expr>) -> Vec<Value> fails { JsError } {
     let out: Vec<Value> = []
     for e in move exprs {
-        out.push(ix.eval(e)?)
+        match e {
+            .Spread(inner) => {
+                let v = ix.eval(inner)?
+                let vals = ix.iter_values(v)
+                for item in move vals {
+                    out.push(item)
+                }
+            },
+            other => out.push(ix.eval(other)?),
+        }
     }
     out
 }
@@ -22,7 +31,16 @@ pub fn Interp.eval(mut ix: Interp, move expr: Expr) -> Value fails { JsError } {
         .Array(items) => {
             let out: Vec<Value> = []
             for e in move items {
-                out.push(ix.eval(e)?)
+                match e {
+                    .Spread(inner) => {
+                        let v = ix.eval(inner)?
+                        let vals = ix.iter_values(v)
+                        for item in move vals {
+                            out.push(item)
+                        }
+                    },
+                    other => out.push(ix.eval(other)?),
+                }
             }
             let h = ix.alloc_array(out)
             Value.Obj(h)
@@ -79,6 +97,9 @@ pub fn Interp.eval(mut ix: Interp, move expr: Expr) -> Value fails { JsError } {
             let _ = ix.eval(a)?
             ix.eval(b)?
         },
+        // Spread only appears inside call arguments and array literals; if it
+        // is evaluated directly it behaves like its inner expression.
+        .Spread(inner) => ix.eval(inner)?,
         .Ternary(c, yes, no) => {
             let cond = ix.eval(c)?
             if Value.truthy(cond) {
@@ -183,6 +204,7 @@ pub fn Interp.eval(mut ix: Interp, move expr: Expr) -> Value fails { JsError } {
             }
             Value.Str(out)
         },
+        .Regex(pattern, flags) => ix.make_regex(pattern, flags)?,
     }
 }
 
@@ -225,15 +247,34 @@ pub fn Interp.call(mut ix: Interp, move callee: Value, move this_v: Value, args:
             let id = ix.frames.len() - 1
             ix.current = id
             let result: Outcome = try {
+                let params = ix.heap[h].params.clone()
                 let i = 0
-                while i < ix.heap[h].params.len() {
-                    let name = ix.heap[h].params[i].clone()
+                while i < params.len() {
+                    let prm = params[i].clone()
+                    if prm.rest {
+                        let restv: Vec<Value> = []
+                        let j = i
+                        while j < args.len() {
+                            restv.push(args[j].clone())
+                            j += 1
+                        }
+                        let arr = ix.alloc_array(restv)
+                        ix.frames[id].vars.push(Binding { name: prm.name.clone(), value: Value.Obj(arr) })
+                        break
+                    }
                     let a = if i < args.len() {
                         args[i].clone()
                     } else {
                         Value.Undefined
                     }
-                    ix.frames[id].vars.push(Binding { name, value: a })
+                    let bound = match prm.default {
+                        .Some(e) => match a {
+                            .Undefined => ix.eval(e)?,
+                            other => other,
+                        },
+                        .None => a,
+                    }
+                    ix.frames[id].vars.push(Binding { name: prm.name.clone(), value: bound })
                     i += 1
                 }
                 // Arrow functions are transparent for `this` and `arguments`.

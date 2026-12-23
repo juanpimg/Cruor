@@ -1,0 +1,160 @@
+namespace js
+
+// Promises: a microtask queue drained when the script finishes, with the
+// synchronous subset resolve/reject/then/catch. No timers and no executor
+// constructor, so every callback runs right after the script in FIFO order.
+
+pub struct PromiseReaction {
+    pub on_ok: Value,
+    pub on_err: Value,
+    pub child: u64,
+}
+
+pub struct Microtask {
+    pub on_ok: Value,
+    pub on_err: Value,
+    pub value: Value,
+    pub rejected: bool,
+    pub child: u64,
+}
+
+const PROMISE_PENDING: u64 = 0
+const PROMISE_FULFILLED: u64 = 1
+const PROMISE_REJECTED: u64 = 2
+
+fn Interp.is_promise(ix: Interp, v: Value) -> Option<u64> {
+    match v {
+        .Obj(h) => {
+            if ix.heap[h].tag == .Promise {
+                Option.Some(h)
+            } else {
+                Option.None
+            }
+        },
+        _ => Option.None,
+    }
+}
+
+fn Interp.promise_settle(mut ix: Interp, h: u64, state: u64, value: Value) {
+    if ix.heap[h].promise_state != PROMISE_PENDING {
+        return
+    }
+    ix.heap[h].promise_state = state
+    ix.heap[h].promise_value = value.clone()
+    let reactions = ix.heap[h].promise_reactions.clone()
+    for r in reactions {
+        ix.enqueue_reaction(r, state, value.clone())
+    }
+}
+
+fn Interp.enqueue_reaction(mut ix: Interp, r: PromiseReaction, state: u64, value: Value) {
+    ix.jobs.push(Microtask {
+        on_ok: r.on_ok.clone(),
+        on_err: r.on_err.clone(),
+        value: value.clone(),
+        rejected: state == PROMISE_REJECTED,
+        child: r.child,
+    })
+}
+
+// Resolve a promise with a value; promise values are adopted, so a chain
+// waits for them (the synchronous subset still settles immediately).
+fn Interp.promise_resolve(mut ix: Interp, h: u64, value: Value) {
+    if ix.heap[h].promise_state != PROMISE_PENDING {
+        return
+    }
+    match ix.is_promise(value.clone()) {
+        .Some(ph) => {
+            if ph == h {
+                let err = ix.make_error("Chaining cycle detected")
+                ix.promise_settle(h, PROMISE_REJECTED, err)
+                return
+            }
+            let state = ix.heap[ph].promise_state
+            if state == PROMISE_PENDING {
+                ix.heap[ph].promise_reactions.push(PromiseReaction { on_ok: Value.Undefined, on_err: Value.Undefined, child: h })
+            } else {
+                ix.promise_settle(h, state, ix.heap[ph].promise_value.clone())
+            }
+        },
+        .None => ix.promise_settle(h, PROMISE_FULFILLED, value),
+    }
+}
+
+fn Interp.promise_then(mut ix: Interp, this_v: Value, args: Vec<Value>) -> Value fails { JsError } {
+    let ph = match ix.is_promise(this_v) {
+        .Some(h) => h,
+        .None => return Value.Undefined,
+    }
+    let child = ix.alloc_promise()
+    let r = PromiseReaction { on_ok: arg(args, 0), on_err: arg(args, 1), child }
+    let state = ix.heap[ph].promise_state
+    ix.heap[ph].promise_reactions.push(r.clone())
+    if state != PROMISE_PENDING {
+        ix.enqueue_reaction(r, state, ix.heap[ph].promise_value.clone())
+    }
+    Value.Obj(child)
+}
+
+fn Interp.promise_catch(mut ix: Interp, this_v: Value, args: Vec<Value>) -> Value fails { JsError } {
+    let forwarded: Vec<Value> = []
+    forwarded.push(Value.Undefined)
+    forwarded.push(arg(args, 0))
+    ix.promise_then(this_v, forwarded)?
+}
+
+fn Interp.promise_resolve_builtin(mut ix: Interp, args: Vec<Value>) -> Value {
+    let v = arg(args, 0)
+    match ix.is_promise(v.clone()) {
+        .Some(h) => Value.Obj(h),
+        .None => {
+            let h = ix.alloc_promise()
+            ix.promise_settle(h, PROMISE_FULFILLED, v)
+            Value.Obj(h)
+        },
+    }
+}
+
+fn Interp.promise_reject_builtin(mut ix: Interp, args: Vec<Value>) -> Value {
+    let h = ix.alloc_promise()
+    ix.promise_settle(h, PROMISE_REJECTED, arg(args, 0))
+    Value.Obj(h)
+}
+
+fn Interp.run_job(mut ix: Interp, job: Microtask) {
+    let cb = if job.rejected { job.on_err.clone() } else { job.on_ok.clone() }
+    let callable = match cb.clone() {
+        .Obj(h) => ix.heap[h].tag == .Func,
+        .Builtin(_) => true,
+        _ => false,
+    }
+    if !callable {
+        if job.rejected {
+            ix.promise_settle(job.child, PROMISE_REJECTED, job.value.clone())
+        } else {
+            ix.promise_resolve(job.child, job.value.clone())
+        }
+        return
+    }
+    let outcome: Result<Value, Value> = try {
+        let cargs: Vec<Value> = []
+        cargs.push(job.value.clone())
+        Result.Ok(ix.call(cb, Value.Undefined, cargs)?)
+    } catch {
+        JsError.Thrown { value } => Result.Err(value),
+    }
+    match outcome {
+        .Ok(v) => ix.promise_resolve(job.child, v),
+        .Err(e) => ix.promise_settle(job.child, PROMISE_REJECTED, e),
+    }
+}
+
+// Run queued microtasks until the queue is empty; jobs enqueued by a callback
+// run after the ones already queued (breadth first).
+pub fn Interp.drain_jobs(mut ix: Interp) {
+    while ix.job_head < ix.jobs.len() {
+        let job = ix.jobs[ix.job_head].clone()
+        ix.job_head += 1
+        ix.run_job(job)
+    }
+}

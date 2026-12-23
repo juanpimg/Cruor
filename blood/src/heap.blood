@@ -8,7 +8,7 @@ namespace js
 // for short scripts and tests; the README sketches a mark-and-sweep design.
 
 @derive(Copy, Eq)
-pub enum ObjTag { Array, Object, Func }
+pub enum ObjTag { Array, Object, Func, Map, Set, Date, Promise }
 
 // One property slot. Data properties carry `value`; accessor properties
 // (Object.defineProperty) carry `getter`/`setter` instead.
@@ -27,7 +27,7 @@ pub struct HeapObj {
     pub proto: Option<u64>,
     pub props: Vec<Prop>,
     pub items: Vec<Value>,
-    pub params: Vec<str>,
+    pub params: Vec<Param>,
     pub body: Vec<Stmt>,
     pub env: u64,
     pub name: str,
@@ -38,12 +38,24 @@ pub struct HeapObj {
     // What `super` means inside this function: parent constructor for a
     // constructor, parent prototype for a method.
     pub super_val: Option<Value>,
+    // A RegExp object carries its compiled program here (builtins_regex).
+    pub regex: Option<Regex>,
+    // Promise state: 0 pending, 1 fulfilled, 2 rejected, plus the value and
+    // the reactions registered by then/catch (builtins_promise).
+    pub promise_state: u64,
+    pub promise_value: Value,
+    pub promise_reactions: Vec<PromiseReaction>,
 }
 
 // Prototype handles are allocated first by Interp.install_prototypes.
 pub const OBJECT_PROTO: u64 = 0
 pub const ARRAY_PROTO: u64 = 1
 pub const FUNCTION_PROTO: u64 = 2
+pub const REGEX_PROTO: u64 = 3
+pub const MAP_PROTO: u64 = 4
+pub const SET_PROTO: u64 = 5
+pub const DATE_PROTO: u64 = 6
+pub const PROMISE_PROTO: u64 = 7
 
 // Arrays are dense (a Vec of every slot): very large indices are capped rather
 // than allocated as sparse holes. Real engines keep sparse storage.
@@ -88,6 +100,10 @@ fn blank(tag: ObjTag, proto: Option<u64>) -> HeapObj {
         arrow: false,
         default_ctor: false,
         super_val: Option.None,
+        regex: Option.None,
+        promise_state: 0,
+        promise_value: Value.Undefined,
+        promise_reactions: [],
     }
 }
 
@@ -104,7 +120,32 @@ pub fn Interp.alloc_array(mut ix: Interp, move items: Vec<Value>) -> u64 {
     h
 }
 
-pub fn Interp.alloc_function(mut ix: Interp, move params: Vec<str>, move body: Vec<Stmt>, move name: str) -> u64 {
+pub fn Interp.alloc_map(mut ix: Interp) -> u64 {
+    let h = ix.heap.len()
+    ix.heap.push(blank(.Map, Option.Some(MAP_PROTO)))
+    h
+}
+
+pub fn Interp.alloc_set(mut ix: Interp) -> u64 {
+    let h = ix.heap.len()
+    ix.heap.push(blank(.Set, Option.Some(SET_PROTO)))
+    h
+}
+
+pub fn Interp.alloc_date(mut ix: Interp, ms: f64) -> u64 {
+    let h = ix.heap.len()
+    ix.heap.push(blank(.Date, Option.Some(DATE_PROTO)))
+    ix.heap[h].items.push(Value.Number(ms))
+    h
+}
+
+pub fn Interp.alloc_promise(mut ix: Interp) -> u64 {
+    let h = ix.heap.len()
+    ix.heap.push(blank(.Promise, Option.Some(PROMISE_PROTO)))
+    h
+}
+
+pub fn Interp.alloc_function(mut ix: Interp, move params: Vec<Param>, move body: Vec<Stmt>, move name: str) -> u64 {
     let env = ix.current
     let h = ix.heap.len()
     ix.heap.push(blank(.Func, Option.Some(FUNCTION_PROTO)))
@@ -117,7 +158,7 @@ pub fn Interp.alloc_function(mut ix: Interp, move params: Vec<str>, move body: V
 
 // Functions are objects: each gets a fresh `prototype` object whose
 // `constructor` points back, so `new` can build instances with it.
-pub fn Interp.make_function(mut ix: Interp, move params: Vec<str>, move body: Vec<Stmt>, name: str) -> Value {
+pub fn Interp.make_function(mut ix: Interp, move params: Vec<Param>, move body: Vec<Stmt>, name: str) -> Value {
     let h = ix.alloc_function(params, body, name.clone())
     let ph = ix.alloc_object(Option.Some(OBJECT_PROTO))
     ix.heap[ph].props.push(new_data_prop("constructor", Value.Obj(h)))
@@ -168,6 +209,12 @@ pub fn Interp.own_slot(ix: Interp, h: u64, k: str) -> Option<Prop> {
             },
             .None => {},
         }
+    }
+    if ix.heap[h].tag == .Map && k == "size" {
+        return Option.Some(new_data_prop("size", Value.Number((ix.heap[h].items.len() / 2).to_f64())))
+    }
+    if ix.heap[h].tag == .Set && k == "size" {
+        return Option.Some(new_data_prop("size", Value.Number(ix.heap[h].items.len().to_f64())))
     }
     for i in 0..ix.heap[h].props.len() {
         if ix.heap[h].props[i].key == k {
@@ -358,6 +405,15 @@ pub fn Interp.get_member(mut ix: Interp, v: Value, key: Value) -> Value fails { 
     match v {
         .Str(s) => string_member(s, k),
         .Obj(h) => ix.lookup_prop(h, h, k)?,
+        // Date.now is the one static method the subset needs: Date itself is
+        // a callable builtin, so it has no property table of its own.
+        .Builtin(b) => {
+            if b == .DateCtor && k == "now" {
+                Value.Builtin(.DateNow)
+            } else {
+                Value.Undefined
+            }
+        },
         _ => Value.Undefined,
     }
 }
@@ -403,52 +459,3 @@ pub fn Interp.key_of(ix: Interp, v: Value) -> str {
 
 // String members: `length` (in UTF-16 code units) plus the method set,
 // returned as builtins that receive the string as `this`.
-fn string_member(s: str, k: str) -> Value {
-    if k == "length" {
-        return Value.Number(utf16_len(s).to_f64())
-    }
-    if is_index_text(k) {
-        match parse_index(k) {
-            .Some(idx) => {
-                if idx < utf16_len(s) {
-                    return Value.Str(utf16_char_at(s, idx))
-                }
-                return Value.Undefined
-            },
-            .None => {},
-        }
-    }
-    if k == "charAt" {
-        Value.Builtin(.StrCharAt)
-    } else if k == "charCodeAt" {
-        Value.Builtin(.StrCharCodeAt)
-    } else if k == "codePointAt" {
-        Value.Builtin(.StrCodePointAt)
-    } else if k == "indexOf" {
-        Value.Builtin(.StrIndexOf)
-    } else if k == "slice" {
-        Value.Builtin(.StrSlice)
-    } else if k == "substring" {
-        Value.Builtin(.StrSubstring)
-    } else if k == "replace" {
-        Value.Builtin(.StrReplace)
-    } else if k == "padStart" {
-        Value.Builtin(.StrPadStart)
-    } else if k == "padEnd" {
-        Value.Builtin(.StrPadEnd)
-    } else if k == "toUpperCase" {
-        Value.Builtin(.StrUpper)
-    } else if k == "toLowerCase" {
-        Value.Builtin(.StrLower)
-    } else if k == "trim" {
-        Value.Builtin(.StrTrim)
-    } else if k == "split" {
-        Value.Builtin(.StrSplit)
-    } else if k == "includes" {
-        Value.Builtin(.StrIncludes)
-    } else if k == "toString" || k == "valueOf" {
-        Value.Builtin(.ToString)
-    } else {
-        Value.Undefined
-    }
-}
