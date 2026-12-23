@@ -12,6 +12,11 @@ pub struct Parser {
     // Inside a class body: whether the class has an `extends` clause, so
     // `super()` can be rejected in a base class.
     class_parented: bool,
+    // Inside a for-loop head: the `in` operator is not allowed at the top
+    // level of the init expression ([NoIn] grammar variants).
+    no_in: bool,
+    // Inside a generator body: `yield` is an operator, not an identifier.
+    in_generator: bool,
 }
 
 pub fn parse_program(move tokens: Vec<Token>) -> Vec<Stmt> {
@@ -22,7 +27,7 @@ pub fn parse_program(move tokens: Vec<Token>) -> Vec<Stmt> {
 // Parse, also reporting the first syntax error (None when the program is
 // well formed). Callers that must reject invalid programs use this.
 pub fn parse_program_checked(move tokens: Vec<Token>) -> (Vec<Stmt>, Option<str>) {
-    let p = Parser { tokens, pos: 0, error: Option.None, class_parented: false }
+    let p = Parser { tokens, pos: 0, error: Option.None, class_parented: false, no_in: false, in_generator: false }
     let out: Vec<Stmt> = []
     while !p.at_end() && p.error is .None {
         out.push(p.parse_statement())
@@ -302,12 +307,20 @@ fn Parser.parse_for(mut p: Parser) -> Stmt {
             return Stmt.ForIn { name, iterable, body, is_of, declare, lexical }
         }
     }
+    let saved_no_in = p.no_in
+    p.no_in = true
     let init: Option<Stmt> = if p.check(.Semicolon) {
         Option.None
     } else if p.word("var") || p.word("let") || p.word("const") {
         Option.Some(p.parse_var_stmt())
     } else {
         Option.Some(Stmt.ExprStmt(p.parse_expression()))
+    }
+    p.no_in = saved_no_in
+    // A for-in header with a non-name target is not supported; rejecting the
+    // stray `in` is the spec's early error for `[NoIn]` contexts anyway.
+    if p.word("in") {
+        p.fail("Unexpected 'in' in for loop head")
     }
     let _ = p.eat(.Semicolon)
     let cond: Option<Expr> = if p.check(.Semicolon) {
@@ -391,11 +404,15 @@ fn Parser.parse_return(mut p: Parser) -> Stmt {
 
 fn Parser.parse_function_decl(mut p: Parser) -> Stmt {
     p.eat_word("function")
+    let generator = p.eat(.Star)
     let name = p.text()
     if p.kind() == .Ident {
         p.pos += 1
     }
     let pl = p.parse_params()
+    let outer_gen = p.in_generator
+    p.in_generator = generator
     let body = p.parse_block()
-    Stmt.FuncDecl(name, pl.params, prologue_then(pl.prologue, body))
+    p.in_generator = outer_gen
+    Stmt.FuncDecl(name, pl.params, prologue_then(pl.prologue, body), generator)
 }

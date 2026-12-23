@@ -8,7 +8,7 @@ namespace js
 // for short scripts and tests; the README sketches a mark-and-sweep design.
 
 @derive(Copy, Eq)
-pub enum ObjTag { Array, Object, Func, Map, Set, Date, Promise, Symbol }
+pub enum ObjTag { Array, Object, Func, Map, Set, Date, Promise, Symbol, Generator, Proxy }
 
 // One property slot. Data properties carry `value`; accessor properties
 // (Object.defineProperty) carry `getter`/`setter` instead. The three attribute
@@ -61,6 +61,23 @@ pub struct HeapObj {
     pub promise_target: Option<u64>,
     pub promise_action: u64,
     pub promise_index: u64,
+    // A generator function makes a generator object when called instead of
+    // running its body.
+    pub generator: bool,
+    // Generator objects replay `gen_fn` with `gen_args` and `gen_this`;
+    // gen_state is 0 start, 1 suspended, 2 done, 3 running, gen_sent is the
+    // journal of values passed to each consumed yield, gen_result the
+    // completion value.
+    pub gen_fn: Value,
+    pub gen_args: Vec<Value>,
+    pub gen_this: Value,
+    pub gen_state: u64,
+    pub gen_sent: Vec<Value>,
+    pub gen_result: Value,
+    // Proxy objects: the wrapped target, its handler and the revoke flag.
+    pub proxy_target: Option<u64>,
+    pub proxy_handler: Option<u64>,
+    pub proxy_revoked: bool,
 }
 
 // Prototype handles are allocated first by Interp.install_prototypes.
@@ -73,6 +90,7 @@ pub const SET_PROTO: u64 = 5
 pub const DATE_PROTO: u64 = 6
 pub const PROMISE_PROTO: u64 = 7
 pub const SYMBOL_PROTO: u64 = 8
+pub const GENERATOR_PROTO: u64 = 9
 
 // Arrays are dense (a Vec of every slot): very large indices are capped rather
 // than allocated as sparse holes. Real engines keep sparse storage.
@@ -127,6 +145,16 @@ fn blank(tag: ObjTag, proto: Option<u64>) -> HeapObj {
         promise_target: Option.None,
         promise_action: 0,
         promise_index: 0,
+        generator: false,
+        gen_fn: Value.Undefined,
+        gen_args: [],
+        gen_this: Value.Undefined,
+        gen_state: 0,
+        gen_sent: [],
+        gen_result: Value.Undefined,
+        proxy_target: Option.None,
+        proxy_handler: Option.None,
+        proxy_revoked: false,
     }
 }
 
@@ -219,7 +247,14 @@ pub fn Interp.define_accessor(mut ix: Interp, h: u64, key: str, getter: Option<V
 }
 
 // Own slot: array index and length are virtual, then the property list.
+// Proxy objects answer from their target (traps run in get_member/set_member).
 pub fn Interp.own_slot(ix: Interp, h: u64, k: str) -> Option<Prop> {
+    if ix.heap[h].tag == .Proxy {
+        match ix.heap[h].proxy_target {
+            .Some(t) => return ix.own_slot(t, k),
+            .None => return Option.None,
+        }
+    }
     if ix.heap[h].tag == .Array {
         if k == "length" {
             return Option.Some(new_data_prop("length", Value.Number(ix.heap[h].items.len().to_f64())))
@@ -326,6 +361,10 @@ pub fn Interp.set_member(mut ix: Interp, base: Value, key: Value, move item: Val
     match base {
         .Obj(h) => {
             let k = ix.key_of(key)
+            if ix.heap[h].tag == .Proxy {
+                ix.proxy_set(h, k, item)?
+                return
+            }
             if ix.heap[h].tag == .Array {
                 if k == "length" {
                     let raw = ix.to_number(item)
@@ -428,7 +467,13 @@ pub fn Interp.get_member(mut ix: Interp, v: Value, key: Value) -> Value fails { 
     match v {
         .Str(s) => string_member(s, k),
         .Number(_) => number_member(k),
-        .Obj(h) => ix.lookup_prop(h, h, k)?,
+        .Obj(h) => {
+            if ix.heap[h].tag == .Proxy {
+                ix.proxy_get(h, k)?
+            } else {
+                ix.lookup_prop(h, h, k)?
+            }
+        },
         // Date.now / Promise.resolve & friends: the constructors are callable
         // builtins without a property table of their own.
         .Builtin(b) => {
@@ -438,6 +483,8 @@ pub fn Interp.get_member(mut ix: Interp, v: Value, key: Value) -> Value fails { 
                 Value.Obj(FUNCTION_PROTO)
             } else if b == .SymbolCtor {
                 ix.well_known_symbol(k)
+            } else if b == .ProxyCtor && k == "revocable" {
+                Value.Builtin(.ProxyRevocable)
             } else if b == .PromiseCtor {
                 if k == "resolve" {
                     Value.Builtin(.PromiseResolve)
@@ -466,6 +513,12 @@ pub fn Interp.delete_member(mut ix: Interp, base: Value, key: Value) -> Value {
     match base {
         .Obj(h) => {
             let k = ix.key_of(key)
+            if ix.heap[h].tag == .Proxy {
+                match ix.heap[h].proxy_target {
+                    .Some(t) => return ix.delete_member(Value.Obj(t), Value.Str(k)),
+                    .None => return Value.Bool(true),
+                }
+            }
             if ix.heap[h].tag == .Array {
                 match parse_index(k) {
                     .Some(idx) => {

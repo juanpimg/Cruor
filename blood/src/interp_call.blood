@@ -16,12 +16,28 @@ pub fn Interp.call(mut ix: Interp, move callee: Value, move this_v: Value, args:
                             if ph == OBJECT_PROTO {
                                 let v = arg(args, 0)
                                 if ix.is_symbol(v.clone()) {
-                                    // Object(symbol) is a Symbol wrapper.
-                                    return Value.Obj(ix.alloc_object(Option.Some(SYMBOL_PROTO)))
+                                    // Object(symbol) is a Symbol wrapper: an
+                                    // ordinary object that unwraps to the
+                                    // symbol in ToPrimitive.
+                                    let w = ix.alloc_object(Option.Some(SYMBOL_PROTO))
+                                    ix.define_data(w, "__symbol__", v.clone())
+                                    return Value.Obj(w)
                                 }
                                 match v {
                                     .Obj(_) => return v,
                                     .Undefined | .Null => return Value.Obj(ix.alloc_object(Option.Some(OBJECT_PROTO))),
+                                    // Primitive wrappers keep the primitive in a
+                                    // hidden slot that ToPrimitive unwraps.
+                                    .BigInt(t) => {
+                                        let w = ix.alloc_object(Option.Some(OBJECT_PROTO))
+                                        ix.define_data(w, "__bigint__", Value.BigInt(t.clone()))
+                                        return Value.Obj(w)
+                                    },
+                                    .Number(n) => {
+                                        let w = ix.alloc_object(Option.Some(OBJECT_PROTO))
+                                        ix.define_data(w, "__number__", Value.Number(n))
+                                        return Value.Obj(w)
+                                    },
                                     other => return other.clone(),
                                 }
                             }
@@ -44,6 +60,11 @@ pub fn Interp.call(mut ix: Interp, move callee: Value, move this_v: Value, args:
                     return ix.call(target, ix.heap[h].bound_this.clone(), all)?
                 },
                 .None => {},
+            }
+            // A generator function call makes a generator object instead of
+            // running the body.
+            if ix.heap[h].generator {
+                return ix.make_generator(Value.Obj(h), this_v, args)
             }
             // Native promise callbacks (resolve/reject/collect) carry no body.
             if ix.heap[h].promise_action != 0 {
@@ -95,6 +116,14 @@ pub fn Interp.call(mut ix: Interp, move callee: Value, move this_v: Value, args:
                     ix.frames[id].vars.push(Binding { name: "this", value: this_v })
                     let args_arr = ix.alloc_array(args.clone())
                     ix.frames[id].vars.push(Binding { name: "arguments", value: Value.Obj(args_arr) })
+                    // new.target is set only for the directly constructed
+                    // function; every other call binds undefined.
+                    let nt = match ix.pending_new_target.clone() {
+                        .Some(v) => v,
+                        .None => Value.Undefined,
+                    }
+                    ix.pending_new_target = Option.None
+                    ix.frames[id].vars.push(Binding { name: "new.target", value: nt })
                 }
                 match ix.heap[h].super_val.clone() {
                     .Some(sv) => ix.frames[id].vars.push(Binding { name: "super", value: sv }),
@@ -124,6 +153,40 @@ pub fn Interp.call(mut ix: Interp, move callee: Value, move this_v: Value, args:
 // `new f(args)`: make an instance inheriting from f.prototype, run f with it
 // as `this`, and keep the instance unless f returns an object.
 pub fn Interp.construct(mut ix: Interp, move callee: Value, args: Vec<Value>) -> Value fails { JsError } {
+    ix.construct_with(callee, args, Option.None)?
+}
+
+// Reflect.construct(target, args, newTarget): the instance inherits from
+// newTarget.prototype and `new.target` inside target is newTarget.
+pub fn Interp.reflect_construct(mut ix: Interp, args: Vec<Value>) -> Value fails { JsError } {
+    let target = arg(args.clone(), 0)
+    let arglist = arg(args.clone(), 1)
+    let newt = if args.len() > 2 {
+        arg(args, 2)
+    } else {
+        target.clone()
+    }
+    let vals = match arglist {
+        .Obj(h) => {
+            if ix.heap[h].tag == .Array {
+                let out: Vec<Value> = []
+                for i in 0..ix.heap[h].items.len() {
+                    out.push(ix.heap[h].items[i].clone())
+                }
+                out
+            } else {
+                ix.iter_values_checked(Value.Obj(h))?
+            }
+        },
+        _ => {
+            let err = ix.make_error("TypeError", "CreateListFromArrayLike called on non-object")
+            fail JsError.Thrown { value: err }
+        },
+    }
+    ix.construct_with(target, vals, Option.Some(newt))?
+}
+
+pub fn Interp.construct_with(mut ix: Interp, move callee: Value, args: Vec<Value>, new_target: Option<Value>) -> Value fails { JsError } {
     match move callee {
         .Obj(h) => {
             if ix.heap[h].tag != .Func {
@@ -154,24 +217,37 @@ pub fn Interp.construct(mut ix: Interp, move callee: Value, args: Vec<Value>) ->
                 },
                 .None => {},
             }
-            let proto = ix.lookup_prop_data(h, "prototype")
+            let proto = match new_target.clone() {
+                .Some(nt) => match nt {
+                    .Obj(nh) => ix.lookup_prop_data(nh, "prototype"),
+                    _ => ix.lookup_prop_data(h, "prototype"),
+                },
+                .None => ix.lookup_prop_data(h, "prototype"),
+            }
             let proto_h = match proto {
                 .Obj(ph) => ph,
                 _ => OBJECT_PROTO,
             }
             let inst = ix.alloc_object(Option.Some(proto_h))
             let this_v = Value.Obj(inst)
+            let nt: Value = match new_target.clone() {
+                .Some(v) => v,
+                .None => Value.Obj(h),
+            }
             // A derived class without a constructor forwards to its parent.
             if ix.heap[h].default_ctor {
                 match ix.heap[h].super_val.clone() {
                     .Some(pv) => {
+                        ix.pending_new_target = Option.Some(nt.clone())
                         let _ = ix.call(pv, this_v.clone(), args)?
                     },
                     .None => {},
                 }
             }
             let f = Value.Obj(h)
+            ix.pending_new_target = Option.Some(nt)
             let r = ix.call(f, this_v.clone(), args)?
+            ix.pending_new_target = Option.None
             match r {
                 .Obj(_) => r,
                 _ => this_v,

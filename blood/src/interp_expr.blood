@@ -22,6 +22,7 @@ pub fn Interp.eval_args(mut ix: Interp, move exprs: Vec<Expr>) -> Vec<Value> fai
 pub fn Interp.eval(mut ix: Interp, move expr: Expr) -> Value fails { JsError } {
     match move expr {
         .Number(n) => Value.Number(n),
+        .BigInt(text) => big_literal_value(text),
         .Str(s) => Value.Str(s),
         .Bool(b) => Value.Bool(b),
         .Null => Value.Null,
@@ -52,6 +53,12 @@ pub fn Interp.eval(mut ix: Interp, move expr: Expr) -> Value fails { JsError } {
                     .Key(k, e) => {
                         let v = ix.eval(e)?
                         ix.define_data(h, k, v)
+                    },
+                    .Computed(ke, ve) => {
+                        let kv = ix.eval(ke)?
+                        let kk = ix.key_of(kv)
+                        let vv = ix.eval(ve)?
+                        ix.define_data(h, kk, vv)
                     },
                     .Spread(e) => {
                         let v = ix.eval(e)?
@@ -100,12 +107,12 @@ pub fn Interp.eval(mut ix: Interp, move expr: Expr) -> Value fails { JsError } {
                     },
                     other => {
                         let v = ix.eval(other)?
-                        ix.unary(op, v)
+                        ix.unary(op, v)?
                     },
                 }
             } else {
                 let v = ix.eval(e)?
-                ix.unary(op, v)
+                ix.unary(op, v)?
             }
         },
         .Binary(op, l, r) => {
@@ -302,7 +309,10 @@ pub fn Interp.eval(mut ix: Interp, move expr: Expr) -> Value fails { JsError } {
             let args = ix.eval_args(arg_exprs)?
             ix.construct(c, args)?
         },
-        .Func(name, params, body) => ix.make_function(params, body, name),
+        .Func(name, params, body, generator) => ix.make_js_function(params, body, name, generator),
+        .Class(name, parent, methods) => ix.make_class(name, parent, methods)?,
+        .NewTarget => ix.lookup("new.target"),
+        .Yield(inner, delegate) => ix.eval_yield(inner, delegate)?,
         .Arrow(params, body) => {
             let f = ix.make_function(params, body, "")
             match f {
@@ -386,11 +396,21 @@ fn Interp.assign_target(mut ix: Interp, move target: AssignTarget, move v: Value
     }
 }
 
-pub fn Interp.unary(ix: Interp, op: UnaryOp, v: Value) -> Value {
+pub fn Interp.unary(mut ix: Interp, op: UnaryOp, v: Value) -> Value fails { JsError } {
     match op {
-        // Unary minus keeps IEEE sign: -0 must stay negative zero.
-        .Neg => Value.Number(-ix.to_number(v)),
-        .Plus => Value.Number(ix.to_number(v)),
+        // Unary minus keeps IEEE sign: -0 must stay negative zero. On a BigInt
+        // it is exact arbitrary-precision negation.
+        .Neg => match v {
+            .BigInt(_) => bigint_neg(v),
+            other => Value.Number(-ix.to_number(other)),
+        },
+        .Plus => match v {
+            .BigInt(_) => {
+                let err = ix.make_error("TypeError", "Cannot convert a BigInt value to a number")
+                fail JsError.Thrown { value: err }
+            },
+            other => Value.Number(ix.to_number(other)),
+        },
         .Not => Value.Bool(!Value.truthy(v)),
         .Typeof => Value.Str(ix.type_of(v)),
         // `delete` is handled on member expressions in eval; anything else
@@ -427,80 +447,37 @@ pub fn Interp.binary(mut ix: Interp, op: BinaryOp, a: Value, b: Value) -> Value 
                 let err = ix.make_error("TypeError", "Cannot convert a Symbol value")
                 fail JsError.Thrown { value: err }
             }
+            // String concatenation wins over the BigInt/Number type check
+            // (ES2023 13.15.3 steps 6-7 before ToNumeric).
             if Value.is_string(pa) || Value.is_string(pb) {
                 let out = ix.to_js_string(pa)
                 out.push(ix.to_js_string(pb))
-                Value.Str(out)
-            } else {
-                Value.Number(ix.to_number(pa) + ix.to_number(pb))
+                return Value.Str(out)
             }
+            let abig = is_bigint_value(pa.clone())
+            let bbig = is_bigint_value(pb.clone())
+            if abig || bbig {
+                if abig && bbig {
+                    return bigint_add(pa, pb)
+                }
+                let err = ix.make_error("TypeError", "Cannot mix BigInt and other types, use explicit conversions")
+                fail JsError.Thrown { value: err }
+            }
+            Value.Number(ix.to_number(pa) + ix.to_number(pb))
         },
-        .Sub => Value.Number(ix.to_number(a) - ix.to_number(b)),
-        .Mul => Value.Number(ix.to_number(a) * ix.to_number(b)),
-        .Div => Value.Number(div_num(ix.to_number(a), ix.to_number(b))),
-        .Mod => Value.Number(mod_num(ix.to_number(a), ix.to_number(b))),
+        .Sub => ix.numeric_binary(a, b, .Sub)?,
+        .Mul => ix.numeric_binary(a, b, .Mul)?,
+        .Div => ix.numeric_binary(a, b, .Div)?,
+        .Mod => ix.numeric_binary(a, b, .Mod)?,
         .Eq => Value.Bool(ix.loose_eq(a, b)),
         .Ne => Value.Bool(!ix.loose_eq(a, b)),
         .StrictEq => Value.Bool(Value.strict_eq(a, b)),
         .StrictNe => Value.Bool(!Value.strict_eq(a, b)),
-        .Lt => match both_strings(a, b) {
-            .Some((x, y)) => Value.Bool(x < y),
-            .None => Value.Bool(ix.to_number(a) < ix.to_number(b)),
-        },
-        .Le => match both_strings(a, b) {
-            .Some((x, y)) => Value.Bool(x <= y),
-            .None => Value.Bool(ix.to_number(a) <= ix.to_number(b)),
-        },
-        .Gt => match both_strings(a, b) {
-            .Some((x, y)) => Value.Bool(x > y),
-            .None => Value.Bool(ix.to_number(a) > ix.to_number(b)),
-        },
-        .Ge => match both_strings(a, b) {
-            .Some((x, y)) => Value.Bool(x >= y),
-            .None => Value.Bool(ix.to_number(a) >= ix.to_number(b)),
-        },
-        .In => Value.Bool(ix.contains_key(b, a)),
+        .Lt => ix.relational(a, b, .Lt)?,
+        .Le => ix.relational(a, b, .Le)?,
+        .Gt => ix.relational(a, b, .Gt)?,
+        .Ge => ix.relational(a, b, .Ge)?,
+        .In => Value.Bool(ix.contains_key(b, a)?),
         .InstanceOf => Value.Bool(ix.instance_of(a, b)),
-    }
-}
-
-// `key in obj`: walks the prototype chain.
-fn Interp.contains_key(ix: Interp, obj: Value, key: Value) -> bool {
-    let k = ix.key_of(key)
-    match obj {
-        .Obj(h) => ix.has_prop(h, k),
-        _ => false,
-    }
-}
-
-// `obj instanceof ctor`: ctor.prototype appears in obj's prototype chain.
-fn Interp.instance_of(ix: Interp, obj: Value, ctor: Value) -> bool {
-    match obj {
-        .Obj(h) => match ctor {
-            .Obj(ch) => {
-                match ix.lookup_prop_data(ch, "prototype") {
-                    .Obj(want) => {
-                        let cur: Option<u64> = ix.heap[h].proto
-                        let depth: u64 = 0
-                        while depth < 64 {
-                            match cur {
-                                .Some(ph) => {
-                                    if ph == want {
-                                        return true
-                                    }
-                                    cur = ix.heap[ph].proto
-                                },
-                                .None => return false,
-                            }
-                            depth += 1
-                        }
-                        false
-                    },
-                    _ => false,
-                }
-            },
-            _ => false,
-        },
-        _ => false,
     }
 }

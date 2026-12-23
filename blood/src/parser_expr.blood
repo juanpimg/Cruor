@@ -97,6 +97,12 @@ fn Parser.parse_expression(mut p: Parser) -> Expr {
     out
 }
 
+// Tokens that end a `yield` with no operand.
+fn Parser.yield_ends(p: Parser) -> bool {
+    let k = p.kind()
+    k == .Semicolon || k == .RParen || k == .RBrace || k == .Comma || k == .Colon || k == .RBracket || k == .Eof
+}
+
 // Lookahead helpers for arrow recognition: `x =>` and `( params ) =>`.
 fn Parser.peek_kind(p: Parser, off: u64) -> TokenKind {
     let i = p.pos + off
@@ -161,6 +167,16 @@ fn Parser.arrow_body(mut p: Parser, pl: ParamList) -> Expr {
 }
 
 fn Parser.parse_assignment(mut p: Parser) -> Expr {
+    if p.in_generator && p.word("yield") {
+        p.pos += 1
+        let delegate = p.eat(.Star)
+        let value: Option<Expr> = if p.yield_ends() {
+            Option.None
+        } else {
+            Option.Some(p.parse_assignment())
+        }
+        return Expr.Yield(value, delegate)
+    }
     match p.try_arrow() {
         .Some(a) => return a,
         .None => {},
@@ -206,7 +222,11 @@ fn Parser.parse_assignment(mut p: Parser) -> Expr {
 fn Parser.parse_ternary(mut p: Parser) -> Expr {
     let cond = p.parse_binary(1)
     if p.eat(.Question) {
+        // The middle branch is [+In]; the last keeps the caller's [NoIn].
+        let saved = p.no_in
+        p.no_in = false
         let yes = p.parse_assignment()
+        p.no_in = saved
         p.eat(.Colon)
         let no = p.parse_assignment()
         return Expr.Ternary(cond, yes, no)
@@ -218,6 +238,10 @@ fn Parser.parse_binary(mut p: Parser, min_prec: u64) -> Expr {
     let left = p.parse_unary()
     while true {
         let k = p.kind()
+        // [NoIn]: `in` is not an operator in a for-loop init expression.
+        if p.no_in && k == .Ident && p.text() == "in" {
+            break
+        }
         let prec = p.binary_precedence()
         if prec == 0 || prec < min_prec {
             break
@@ -310,117 +334,17 @@ fn Parser.parse_postfix(mut p: Parser) -> Expr {
     out
 }
 
-fn Parser.parse_new(mut p: Parser) -> Expr {
-    p.pos += 1
-    let callee = p.parse_primary()
-    let with_members = p.parse_member_tail(move callee)
-    let args: Vec<Expr> = if p.check(.LParen) {
-        p.parse_args()
-    } else {
-        []
-    }
-    Expr.New(with_members, args)
-}
-
-fn Parser.parse_member_tail(mut p: Parser, move base: Expr) -> Expr {
-    let out = base
-    while true {
-        if p.eat(.Dot) {
-            let name = p.text()
-            if p.kind() == .Ident {
-                p.pos += 1
-            }
-            out = Expr.Member(out, Expr.Str(name))
-        } else if p.eat(.LBracket) {
-            let key = p.parse_expression()
-            p.eat(.RBracket)
-            out = Expr.Member(out, key)
-        } else {
-            break
-        }
-    }
-    out
-}
-
-fn Parser.parse_tail(mut p: Parser, move base: Expr) -> Expr {
-    let out = base
-    while true {
-        if p.eat(.QuestionDot) {
-            if p.check(.Template) {
-                p.fail("Optional chaining cannot appear in the tag of tagged template expressions")
-            }
-            if p.check(.LParen) {
-                let args = p.parse_args()
-                out = Expr.OptCall(out, args)
-            } else if p.eat(.LBracket) {
-                let key = p.parse_expression()
-                p.eat(.RBracket)
-                out = Expr.OptMember(out, key)
-            } else {
-                let name = p.text()
-                if p.kind() == .Ident {
-                    p.pos += 1
-                }
-                out = Expr.OptMember(out, Expr.Str(name))
-            }
-        } else if p.eat(.Dot) {
-            let name = p.text()
-            if p.kind() == .Ident {
-                p.pos += 1
-            }
-            out = Expr.Member(out, Expr.Str(name))
-        } else if p.eat(.LBracket) {
-            let key = p.parse_expression()
-            p.eat(.RBracket)
-            out = Expr.Member(out, key)
-        } else if p.check(.LParen) {
-            let args = p.parse_args()
-            if expr_is_ident(out, "super") && !p.class_parented {
-                p.fail("super() is only valid in a derived class constructor")
-            }
-            out = Expr.Call(out, args)
-        } else if p.check(.Template) {
-            if has_optional_chain(out.clone()) {
-                p.fail("Optional chaining cannot appear in the tag of tagged template expressions")
-            }
-            let raw: str = p.tokens[p.pos].text.clone()
-            p.pos += 1
-            match parse_template(raw) {
-                .Template(parts) => out = Expr.TaggedTemplate(out, parts),
-                other => out = Expr.Call(out, [other]),
-            }
-        } else {
-            break
-        }
-    }
-    out
-}
-
-fn Parser.parse_args(mut p: Parser) -> Vec<Expr> {
-    let out: Vec<Expr> = []
-    p.eat(.LParen)
-    while !p.check(.RParen) && !p.at_end() {
-        if p.check(.Dot) && p.peek_kind(1) == .Dot && p.peek_kind(2) == .Dot {
-            p.pos += 3
-            out.push(Expr.Spread(p.parse_assignment()))
-        } else {
-            out.push(p.parse_assignment())
-        }
-        let more = p.eat(.Comma)
-        if !more {
-            break
-        }
-    }
-    p.eat(.RParen)
-    out
-}
-
 fn Parser.parse_primary(mut p: Parser) -> Expr {
     match p.kind() {
         .Number => {
             let n = p.tokens[p.pos].num
             p.pos += 1
             Expr.Number(n)
+        },
+        .BigInt => {
+            let t: str = p.tokens[p.pos].text.clone()
+            p.pos += 1
+            Expr.BigInt(t)
         },
         .Str => {
             let s: str = p.tokens[p.pos].text.clone()
@@ -446,6 +370,13 @@ fn Parser.parse_primary(mut p: Parser) -> Expr {
                 Expr.This
             } else if word == "function" {
                 p.parse_function_expr()
+            } else if word == "class" {
+                p.parse_class_expr()
+            } else if word == "async" && p.peek_kind(1) == .Ident && p.tokens[p.pos + 1].text == "function" {
+                // Async functions parse as ordinary functions; `await` is not
+                // an operator in this engine yet.
+                p.pos += 1
+                p.parse_function_expr()
             } else {
                 p.pos += 1
                 Expr.Ident(word)
@@ -453,7 +384,11 @@ fn Parser.parse_primary(mut p: Parser) -> Expr {
         },
         .LParen => {
             p.pos += 1
+            // A parenthesized expression is [+In] even in a for-loop head.
+            let saved = p.no_in
+            p.no_in = false
             let e = p.parse_expression()
+            p.no_in = saved
             p.eat(.RParen)
             e
         },

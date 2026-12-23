@@ -22,6 +22,21 @@ pub struct Interp {
     // Microtasks queued by Promise reactions, drained when the script ends.
     pub jobs: Vec<Microtask>,
     pub job_head: u64,
+    // `new.target` of the call about to start (set by construct, consumed by
+    // the callee's frame setup).
+    pub pending_new_target: Option<Value>,
+    // Generator replay: the sentinel a suspended body returns, whether a
+    // generator body is running, the yields seen so far, how many to replay
+    // and the values sent to them.
+    pub gen_marker: u64,
+    pub gen_active: bool,
+    pub gen_seen: u64,
+    pub gen_skip: u64,
+    pub gen_sent: Vec<Value>,
+    pub gen_yielded: Vec<Value>,
+    // When resuming with throw(e), the yield index to raise at (max = none).
+    pub gen_throw_at: u64,
+    pub gen_throw_value: Value,
 }
 
 pub enum Flow {
@@ -57,6 +72,15 @@ pub fn Interp.new() -> Interp {
         now: 0.0,
         jobs: [],
         job_head: 0,
+        pending_new_target: Option.None,
+        gen_marker: 0,
+        gen_active: false,
+        gen_seen: 0,
+        gen_skip: 0,
+        gen_sent: [],
+        gen_yielded: [],
+        gen_throw_at: std.u64.MAX,
+        gen_throw_value: Value.Undefined,
     }
     ix.frames.push(Frame { parent: 0, vars: [], function_scope: true })
     ix.install_globals()
@@ -64,6 +88,8 @@ pub fn Interp.new() -> Interp {
     // table for globals yet, so a plain object stands in.
     let global_this = ix.alloc_object(Option.Some(OBJECT_PROTO))
     ix.define("this", Value.Obj(global_this))
+    // A value no script can obtain: generator suspension returns it.
+    ix.gen_marker = ix.alloc_object(Option.Some(OBJECT_PROTO))
     ix.install_bootstrap()
     ix
 }
@@ -255,8 +281,8 @@ fn Interp.exec(mut ix: Interp, move stmt: Stmt) -> Flow fails { JsError } {
             }
             Flow.Return(v)
         },
-        .FuncDecl(name, params, body) => {
-            let f = ix.make_function(params, body, name.clone())
+        .FuncDecl(name, params, body, generator) => {
+            let f = ix.make_js_function(params, body, name.clone(), generator)
             ix.define(name, f)
             Flow.Normal
         },
