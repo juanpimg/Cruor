@@ -1,7 +1,8 @@
 namespace js
 
-// Expression parsing: a small precedence-climbing parser over the token
-// stream, plus literals, function expressions and argument lists.
+// Expression parsing: precedence climbing over the token stream, plus
+// literals, function expressions, argument lists, assignment forms and the
+// comma operator.
 
 fn precedence(k: TokenKind) -> u64 {
     if k == .OrOr {
@@ -61,19 +62,46 @@ fn make_binary(k: TokenKind, move left: Expr, move right: Expr) -> Expr {
     Expr.Binary(binary_op(k), left, right)
 }
 
+// Assignment only accepts identifiers and members; anything else parses as a
+// plain expression (the assignment is then dropped, matching a JS early error
+// being ignored by this subset).
+fn to_target(move e: Expr) -> AssignTarget {
+    match e {
+        .Ident(name) => AssignTarget.Name(name),
+        .Member(obj, key) => AssignTarget.Member(obj, key),
+        _ => AssignTarget.Name(""),
+    }
+}
+
 fn Parser.parse_expression(mut p: Parser) -> Expr {
-    p.parse_assignment()
+    let out = p.parse_assignment()
+    while p.eat(.Comma) {
+        let right = p.parse_assignment()
+        out = Expr.Sequence(out, right)
+    }
+    out
 }
 
 fn Parser.parse_assignment(mut p: Parser) -> Expr {
     let left = p.parse_ternary()
     if p.eat(.Assign) {
         let right = p.parse_assignment()
-        return match move left {
-            .Ident(name) => Expr.Assign(name, right),
-            .Member(obj, key) => Expr.MemberAssign(obj, key, right),
-            _ => right,
-        }
+        return Expr.Assign(to_target(left), right)
+    }
+    if p.eat(.PlusAssign) {
+        return Expr.Compound(to_target(left), .Add, p.parse_assignment())
+    }
+    if p.eat(.MinusAssign) {
+        return Expr.Compound(to_target(left), .Sub, p.parse_assignment())
+    }
+    if p.eat(.StarAssign) {
+        return Expr.Compound(to_target(left), .Mul, p.parse_assignment())
+    }
+    if p.eat(.SlashAssign) {
+        return Expr.Compound(to_target(left), .Div, p.parse_assignment())
+    }
+    if p.eat(.PercentAssign) {
+        return Expr.Compound(to_target(left), .Mod, p.parse_assignment())
     }
     left
 }
@@ -114,30 +142,83 @@ fn Parser.parse_unary(mut p: Parser) -> Expr {
     if p.eat(.Plus) {
         return Expr.Unary(.Plus, p.parse_unary())
     }
+    if p.eat(.PlusPlus) {
+        return Expr.Update(true, true, to_target(p.parse_unary()))
+    }
+    if p.eat(.MinusMinus) {
+        return Expr.Update(true, false, to_target(p.parse_unary()))
+    }
+    if p.eat_word("typeof") {
+        return Expr.Unary(.Typeof, p.parse_unary())
+    }
     p.parse_postfix()
 }
 
 fn Parser.parse_postfix(mut p: Parser) -> Expr {
-    let base = p.parse_primary()
+    let base = if p.word("new") { p.parse_new() } else { p.parse_primary() }
+    let out = p.parse_tail(move base)
+    if p.eat(.PlusPlus) {
+        return Expr.Update(false, true, to_target(out))
+    }
+    if p.eat(.MinusMinus) {
+        return Expr.Update(false, false, to_target(out))
+    }
+    out
+}
+
+fn Parser.parse_new(mut p: Parser) -> Expr {
+    p.pos += 1
+    let callee = p.parse_primary()
+    let with_members = p.parse_member_tail(move callee)
+    let args: Vec<Expr> = if p.check(.LParen) {
+        p.parse_args()
+    } else {
+        []
+    }
+    Expr.New(with_members, args)
+}
+
+fn Parser.parse_member_tail(mut p: Parser, move base: Expr) -> Expr {
+    let out = base
     while true {
         if p.eat(.Dot) {
             let name = p.text()
             if p.kind() == .Ident {
                 p.pos += 1
             }
-            base = Expr.Member(base, Expr.Str(name))
+            out = Expr.Member(out, Expr.Str(name))
         } else if p.eat(.LBracket) {
             let key = p.parse_expression()
             p.eat(.RBracket)
-            base = Expr.Member(base, key)
-        } else if p.check(.LParen) {
-            let args = p.parse_args()
-            base = Expr.Call(base, args)
+            out = Expr.Member(out, key)
         } else {
             break
         }
     }
-    base
+    out
+}
+
+fn Parser.parse_tail(mut p: Parser, move base: Expr) -> Expr {
+    let out = base
+    while true {
+        if p.eat(.Dot) {
+            let name = p.text()
+            if p.kind() == .Ident {
+                p.pos += 1
+            }
+            out = Expr.Member(out, Expr.Str(name))
+        } else if p.eat(.LBracket) {
+            let key = p.parse_expression()
+            p.eat(.RBracket)
+            out = Expr.Member(out, key)
+        } else if p.check(.LParen) {
+            let args = p.parse_args()
+            out = Expr.Call(out, args)
+        } else {
+            break
+        }
+    }
+    out
 }
 
 fn Parser.parse_args(mut p: Parser) -> Vec<Expr> {
@@ -248,6 +329,9 @@ fn Parser.parse_primary(mut p: Parser) -> Expr {
             } else if word == "undefined" {
                 p.pos += 1
                 Expr.Undefined
+            } else if word == "this" {
+                p.pos += 1
+                Expr.This
             } else if word == "function" {
                 p.parse_function_expr()
             } else {
