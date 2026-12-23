@@ -11,6 +11,9 @@ cutover; nothing here compiles Rust.
   their tests) per batch, and compile only at the end of a batch.
 - **One compile at a time.** Use `tools/blood1` (it sets `BLOOD_JOBS=1`) and
   never run two Blood builds in parallel.
+- **Modularity.** One file, one responsibility: target 400 lines per file,
+  hard cap 500. Split a module before growing it past the cap; generated
+  data (font atlas) is the only exception.
 - No parallel agents while memory is tight.
 
 ## Layout
