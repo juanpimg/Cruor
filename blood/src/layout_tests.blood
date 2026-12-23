@@ -43,3 +43,205 @@ test "max width and inline styles" {
     }
     assert max_right <= 8 + 100 + 10 + 1
 }
+
+// Finds the first text box whose text is exactly `want`.
+fn find_text(tree: Layout, want: str) -> Option<(u64, u64, u64)> {
+    for i in 0..Layout.box_count(tree) {
+        if Layout.text_at(tree, i) == want {
+            return .Some((Layout.x(tree, i), Layout.y(tree, i), Layout.width(tree, i)))
+        }
+    }
+    .None
+}
+
+// Finds the first block box belonging to DOM node `node`.
+fn find_block_of(tree: Layout, node: u64) -> Option<(u64, u64, u64, u64)> {
+    for i in 0..Layout.box_count(tree) {
+        if Layout.is_block(tree, i) && tree.boxes[i].node == node {
+            return .Some((Layout.x(tree, i), Layout.y(tree, i), Layout.width(tree, i), Layout.height_at(tree, i)))
+        }
+    }
+    .None
+}
+
+test "sibling margins collapse to the larger one" {
+    let d = Dom.new()
+    let root = d.add(.Document, "", NO_PARENT)
+    let body = d.add(.Element, "body", root)
+    let a = d.add(.Element, "div", body)
+    d.set_attr(a, "style", "margin: 20px")
+    d.add_text("aaa", a)
+    let b = d.add(.Element, "div", body)
+    d.set_attr(b, "style", "margin: 10px")
+    d.add_text("bbb", b)
+    let styles = compute_all(d, [])
+    let tree = layout(d, styles, 800)
+    let (_, ay, _) = find_text(tree, "aaa") ?? (0, 0, 0)
+    let (_, by, _) = find_text(tree, "bbb") ?? (0, 0, 0)
+    // one 19 px line plus max(20, 10) - not 20 + 10.
+    assert by - ay == 19 + 20
+}
+
+test "child top margin collapses with the parent" {
+    let d = Dom.new()
+    let root = d.add(.Document, "", NO_PARENT)
+    let body = d.add(.Element, "body", root)
+    let outer = d.add(.Element, "div", body)
+    d.set_attr(outer, "style", "margin-top: 30px")
+    let inner = d.add(.Element, "p", outer)
+    d.set_attr(inner, "style", "margin-top: 10px")
+    d.add_text("inner", inner)
+    let styles = compute_all(d, [])
+    let tree = layout(d, styles, 800)
+    let (_, y, _) = find_text(tree, "inner") ?? (0, 0, 0)
+    // body margin 8, outer 30, inner 10: all collapse to 30.
+    assert y == 30
+}
+
+test "inline whitespace collapses instead of one space per token" {
+    let d = Dom.new()
+    let root = d.add(.Document, "", NO_PARENT)
+    let body = d.add(.Element, "body", root)
+    let p = d.add(.Element, "p", body)
+    let b = d.add(.Element, "b", p)
+    d.add_text("bold", b)
+    d.add_text(", ", p)
+    let strong = d.add(.Element, "strong", p)
+    d.add_text("strong", strong)
+    let styles = compute_all(d, [])
+    let tree = layout(d, styles, 800)
+    let all = ""
+    for i in 0..Layout.box_count(tree) {
+        if !Layout.is_block(tree, i) {
+            all.push(Layout.text_at(tree, i))
+        }
+    }
+    assert all == "bold, strong"
+}
+
+test "inline elements with chrome get their own box" {
+    let d = Dom.new()
+    let root = d.add(.Document, "", NO_PARENT)
+    let body = d.add(.Element, "body", root)
+    let p = d.add(.Element, "p", body)
+    let code = d.add(.Element, "code", p)
+    d.set_attr(code, "style", "background: #eeeeee; padding: 0 2px")
+    d.add_text("code()", code)
+    let styles = compute_all(d, [])
+    let tree = layout(d, styles, 800)
+    let found = false
+    for i in 0..Layout.box_count(tree) {
+        if !Layout.is_block(tree, i) && Layout.text_at(tree, i) == ""
+            && tree.boxes[i].children.len() > 0 && tree.boxes[i].style.background.a > 0 {
+            found = true
+        }
+    }
+    assert found
+}
+
+test "pre preserves whitespace and does not wrap" {
+    let d = Dom.new()
+    let root = d.add(.Document, "", NO_PARENT)
+    let body = d.add(.Element, "body", root)
+    let pre = d.add(.Element, "pre", body)
+    let long = "aaaa aaaa aaaa aaaa aaaa aaaa aaaa aaaa"
+    d.add_text("one\n  two\n$long", pre)
+    let styles = compute_all(d, [])
+    let tree = layout(d, styles, 60)
+    let (_, y1, _) = find_text(tree, "one") ?? (0, 0, 0)
+    let (_, y2, _) = find_text(tree, "  two") ?? (0, 0, 0)
+    assert y2 > y1
+    let (_, _, lw) = find_text(tree, long) ?? (0, 0, 0)
+    assert lw > 60
+}
+
+test "max-width clamps and centres with zero margins" {
+    let d = Dom.new()
+    let root = d.add(.Document, "", NO_PARENT)
+    let body = d.add(.Element, "body", root)
+    d.set_attr(body, "style", "margin: 0")
+    let div = d.add(.Element, "div", body)
+    d.set_attr(div, "style", "max-width: 100px")
+    d.add_text("centered", div)
+    let styles = compute_all(d, [])
+    let tree = layout(d, styles, 800)
+    let (x, _, _) = find_text(tree, "centered") ?? (0, 0, 0)
+    assert x == 350
+}
+
+test "sup and sub shift their text run" {
+    let d = Dom.new()
+    let root = d.add(.Document, "", NO_PARENT)
+    let body = d.add(.Element, "body", root)
+    let p = d.add(.Element, "p", body)
+    d.add_text("H", p)
+    let sub = d.add(.Element, "sub", p)
+    d.add_text("2", sub)
+    d.add_text("O", p)
+    let styles = compute_all(d, [])
+    let tree = layout(d, styles, 800)
+    let (_, hy, _) = find_text(tree, "H") ?? (0, 0, 0)
+    let (_, sy, _) = find_text(tree, "2") ?? (0, 0, 0)
+    assert sy > hy
+}
+
+test "ordered list items are numbered" {
+    let d = Dom.new()
+    let root = d.add(.Document, "", NO_PARENT)
+    let body = d.add(.Element, "body", root)
+    let ol = d.add(.Element, "ol", body)
+    let li1 = d.add(.Element, "li", ol)
+    d.add_text("first", li1)
+    let li2 = d.add(.Element, "li", ol)
+    d.add_text("second", li2)
+    let styles = compute_all(d, [])
+    let tree = layout(d, styles, 800)
+    assert find_text(tree, "1.").is_some()
+    assert find_text(tree, "2.").is_some()
+}
+
+test "unordered list items keep a bullet marker left of the text" {
+    let d = Dom.new()
+    let root = d.add(.Document, "", NO_PARENT)
+    let body = d.add(.Element, "body", root)
+    let ul = d.add(.Element, "ul", body)
+    let li = d.add(.Element, "li", ul)
+    d.add_text("item", li)
+    let styles = compute_all(d, [])
+    let tree = layout(d, styles, 800)
+    let (mx, _, mw) = find_text(tree, "\u{2022}") ?? (0, 0, 0)
+    let (tx, _, _) = find_text(tree, "item") ?? (0, 0, 0)
+    assert mw > 0
+    assert mx < tx
+}
+
+test "table cells become boxes side by side with padding" {
+    let d = Dom.new()
+    let root = d.add(.Document, "", NO_PARENT)
+    let body = d.add(.Element, "body", root)
+    let table = d.add(.Element, "table", body)
+    d.set_attr(table, "style", "width: 300px")
+    let tr1 = d.add(.Element, "tr", table)
+    let td1 = d.add(.Element, "td", tr1)
+    d.add_text("aa", td1)
+    let td2 = d.add(.Element, "td", tr1)
+    d.add_text("bb", td2)
+    let tr2 = d.add(.Element, "tr", table)
+    let td3 = d.add(.Element, "td", tr2)
+    d.set_attr(td3, "colspan", "2")
+    d.add_text("wide", td3)
+    let styles = compute_all(d, [])
+    let tree = layout(d, styles, 800)
+    let (c1x, _, c1w, _) = find_block_of(tree, td1) ?? (0, 0, 0, 0)
+    let (c2x, _, c2w, _) = find_block_of(tree, td2) ?? (0, 0, 0, 0)
+    let (c3x, c3y, c3w, _) = find_block_of(tree, td3) ?? (0, 0, 0, 0)
+    assert c2x >= c1x + c1w
+    assert c3x == c1x
+    assert c3w >= c1w + c2w
+    let (ax, ay, _) = find_text(tree, "aa") ?? (0, 0, 0)
+    assert ax > c1x
+    assert ay > 0
+    let (_, wy, _) = find_text(tree, "wide") ?? (0, 0, 0)
+    assert wy > ay
+    assert c3y > ay
+}
