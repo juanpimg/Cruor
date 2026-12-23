@@ -54,10 +54,13 @@ Requisitos: **Blood 0.0.19+**. Para la ventana gráfica, X11 o Wayland.
 ```bash
 cd blood
 
-# Compilar el motor
-tools/blood1 build -o out
+# Compilar el motor y la UI
+BLOOD_CC=/home/jp/.cache/cruor-deps/clang-wrap tools/blood1 build
 
-# Renderizar una página a PNG
+# Abrir la ventana del navegador (campo de URL, Go, vista con scroll)
+./cruor --ui
+
+# Renderizar una página a PNG (modo headless)
 tools/blood1 run -- fixtures/01-simple-article.html out.png 800
 
 # Tests y gate de conformidad
