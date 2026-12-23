@@ -1,55 +1,117 @@
 namespace cruor
 
-// Cruor's browser window: an address field, a Go button and a scrollable
-// text view of the loaded page, on Blood's native UI kit (pkg/ui).
+// The Cruor browser window: address bar, navigation, and the page painted into
+// the window as a bitmap image.
 
 @derive(Eq)
 pub enum Msg {
     SetUrl(str),
     Go,
+    Back,
+    Forward,
+    Reload,
     Quit,
 }
 
 pub struct State {
     pub url: str,
-    pub lines: Vec<str>,
+    pub history: History,
     pub status: str,
+    pub doc_url: str,
+    pub width: u64,
+    pub height: u64,
+    pub pixels: Vec<u8>,
+    pub links: Vec<PageLink>,
+    pub page_image: ui.ImageId,
+    pub needs_upload: bool,
+    pub pending: Option<str>,
 }
 
-pub fn State.open(url: str, lines: Vec<str>) -> State {
-    State { url: url.clone(), lines: lines.clone(), status: "loaded".clone() }
+pub fn State.empty() -> State {
+    State {
+        url: "".clone(),
+        history: History.new(),
+        status: "ready".clone(),
+        doc_url: "".clone(),
+        width: 0,
+        height: 0,
+        pixels: [],
+        links: [],
+        page_image: ui.ImageId.none(),
+        needs_upload: false,
+        pending: .None,
+    }
 }
+
+// --- rendering (pure: bytes in, bitmap + links out) ---
+
+pub struct Rendered {
+    pub width: u64,
+    pub height: u64,
+    pub pixels: Vec<u8>,
+    pub links: Vec<PageLink>,
+    pub base: str,
+}
+
+/// Lays out and paints `html` at `width` CSS px with the document's own
+/// stylesheets (inline, linked and remote-cached) and images.
+///
+/// `base` resolves relative references; links are joined against it.
+pub fn render_document(html: str, width: u64, base: str) -> Rendered needs { std.sys.Fs } {
+    let d = parse(html)
+    let rules = parse_stylesheet(collect_stylesheets(d, base.clone()))
+    let styles = compute_all_vp(d, rules, Viewport.new(width, 600))
+    let res = load_images(d, base.clone())
+    let tree = layout_res(d, styles, width, move res)
+    let height = Layout.height(tree)
+    let canvas = Canvas.new(width, height)
+    canvas.clear(Color.hex(0xFFFFFF))
+    paint(tree, mut canvas)
+    let buf = std.bytes.Bytes.new()
+    buf.push_bytes(canvas.view())
+    Rendered {
+        width,
+        height,
+        pixels: std.bytes.Bytes.into_vec(move buf),
+        links: page_links(d, tree),
+        base: base.clone(),
+    }
+}
+
+// --- view ---
 
 pub fn ui_draw(s: State, mut v: ui.View<Msg>) {
-    let body = v.style(ui.Style {})
-    v.col("root", ui.Box { gap: 8.0, pad: ui.Insets.all(8.0) }) { mut v =>
-        v.row("bar", ui.Box { gap: 8.0, align: ui.Align.Center }) { mut v =>
-            v.field("url", "URL", s.url.clone(), ui.FieldSpec { w: ui.Sizing.Fixed { pt: 480.0 } }, |move u| Msg.SetUrl(u))
+    v.col("root", ui.Box { gap: 6.0, pad: ui.Insets.all(6.0) }) { mut v =>
+        v.row("bar", ui.Box { gap: 6.0, align: ui.Align.Center }) { mut v =>
+            v.button("back", "<", Msg.Back)
+            v.button("fwd", ">", Msg.Forward)
+            v.button("reload", "R", Msg.Reload)
+            v.field("url", "URL", s.url.clone(), ui.FieldSpec { w: ui.Sizing.Fill }, |move u| Msg.SetUrl(u))
             v.button("go", "Go", Msg.Go)
             v.button("quit", "Quit", Msg.Quit)
-            v.label(s.status.clone())
         }
+        v.label(s.status.clone())
         v.scroll("page", ui.Box { h: ui.Sizing.Fill }) { mut v =>
-            v.col("lines", ui.Box { gap: 2.0 }) { mut v =>
-                let i: u64 = 0
-                while i < s.lines.len() {
-                    v.text("line${i}", s.lines[i].clone(), body)
-                    i += 1
-                }
+            if s.width > 0 && s.height > 0 && !s.page_image.is_none() {
+                v.image("page", ui.Size { w: s.width.to_f32(), h: s.height.to_f32() }, s.page_image)
+            } else {
+                v.label("Nothing loaded yet".clone())
             }
         }
     }
 }
 
-// Reads the state's url and returns the reopened state: its text lines on
-// success, or the old lines plus a status saying why it could not be read.
-pub fn ui_open(s: State) -> State needs { std.sys.Fs } {
-    let html = try { std.sys.Fs.read_text(s.url.clone())? } catch {
-        std.sys.IoError { .. } => "",
-        std.Malformed { .. } => "",
+/// Uploads the current page bitmap to the window when it changed.
+///
+/// Called from the draw closure's host step (see `main`), where `WindowHost`
+/// is available; the state carries `needs_upload` so the upload happens once
+/// per navigation instead of once per frame.
+pub fn sync_page_image(mut s: State, mut w: ui.Window) -> () needs { ui.WindowHost } {
+    if !s.needs_upload { return }
+    if s.width == 0 || s.height == 0 || s.pixels.len() == 0 {
+        s.needs_upload = false
+        return
     }
-    if html.len() == 0 {
-        return State { url: s.url.clone(), lines: s.lines.clone(), status: "could not read ${s.url}".clone() }
-    }
-    State { url: s.url.clone(), lines: ui_page_lines(html), status: "loaded ${s.url}".clone() }
+    s.page_image = w.replace_image(s.page_image, s.pixels.view_of(), s.width, s.height)
+    s.needs_upload = false
 }

@@ -2,40 +2,24 @@ namespace cruor
 
 // Entry point for the Blood engine.
 //
-//   blood run -- page.html [out.png] [width]
-//   blood run -- --dump page.html
+//   cruor page.html [out.png] [width]      render one file to PNG
+//   cruor --dump page.html                 print the box tree
+//   cruor --ui [url-or-path]               open the browser window
 //
-// Reads an HTML file, applies its stylesheets (inline <style>, external
-// <link rel=stylesheet>, local or remote), lays the document out and paints it
-// into a PNG. --dump prints the box tree instead.
+// The shell owns every side effect (filesystem, network, window); the engine
+// itself stays pure (bytes in, bitmap + layout out).
 
 pub fn main() needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns } fails { std.sys.IoError, std.Malformed } {
     let args = std.os.args()
     if args.len() > 0 && args[0] == "--ui" {
-        let path: str = if args.len() > 1 { args[1].clone() } else { "fixtures/01-simple-article.html".clone() }
-        let html = std.sys.Fs.read_text(path)?
-        let state = State.open(path.clone(), ui_page_lines(html))
-        // The update closure is inline: it is created here, where Fs is held,
-        // so Go can reread the page (callback types cannot write `needs`).
-        let code = provide { ui.WindowHost } {
-            ui.app.run("Cruor", 900.0, 700.0, move state, ui_draw,
-                |mut s, move msg, mut cmds| {
-                    match move msg {
-                        Msg.SetUrl(u) => { s.url = u }
-                        Msg.Go => {
-                            let next = ui_open(s.clone())
-                            s.lines = next.lines
-                            s.status = next.status
-                        }
-                        Msg.Quit => { cmds.quit() }
-                    }
-                })
+        let start: str = if args.len() > 1 { args[1].clone() } else { "fixtures/01-simple-article.html".clone() }
+        provide { http.ClientFetch(http.ClientFetchConfig { allow_http: false, allow_private_ips: false }), http.DnsLookup, ui.WindowHost } {
+            run_browser(start)?
         }
-        std.sys.Stdio.eprintln("ui exited with code ${code}")
         return
     }
     if args.len() < 1 {
-        std.sys.Stdio.eprintln("usage: blood run -- page.html [out.png] [width] | --dump page.html")
+        std.sys.Stdio.eprintln("usage: cruor page.html [out.png] [width] | --dump page.html | --ui [url]")
         return
     }
     if args[0] == "--dump" {
@@ -48,82 +32,185 @@ pub fn main() needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Net, std.s
         }
         return
     }
-
     let in_path = args[0].clone()
     let out_path: str = if args.len() > 1 { args[1].clone() } else { "out.png" }
     let width: u64 = if args.len() > 2 { std.num.parse_u64(args[2]) ?? 1024 } else { 1024 }
-
-    let canvas = provide { http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }), http.DnsLookup } {
-        render_page_online(in_path, width)?
+    provide { http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }), http.DnsLookup } {
+        render_to_png(in_path, out_path, width)?
     }
-    let height = Canvas.height(canvas)
-    let png = encode_png(width, height, canvas.view())
-    std.sys.Fs.write(out_path, png)?
-    std.sys.Stdio.eprintln("rendered $in_path -> $out_path (${width}x$height)")
 }
 
-// ---------- offline rendering (no network) ----------
+/// Opens the browser window at `start` (an http(s) URL or a local path).
+///
+/// Navigation happens here, in `main`: the window callbacks cannot hold
+/// capabilities, so each action is resolved to a document first and the window
+/// only renders the state it is handed.
+pub fn run_browser(start: str) needs { std.sys.Fs, std.sys.Stdio, std.sys.Net, std.sys.TlsRoots, std.sys.Dns, http.Client, ui.WindowHost } fails { std.sys.IoError, std.Malformed } {
+    let first = load_target(start.clone())
+    let h = History.push(History.new(), first.url.clone())
+    let state = State {
+        url: first.url.clone(),
+        history: h,
+        status: first.status,
+        doc_url: first.base.clone(),
+        width: first.width,
+        height: first.height,
+        pixels: first.pixels,
+        links: first.links,
+        page_image: ui.ImageId.none(),
+        needs_upload: true,
+        pending: .None,
+    }
+    let code = provide { ui.WindowHost } {
+        browser_loop(move state)
+    }
+    std.sys.Stdio.eprintln("ui exited with code ${code}")
+}
 
-/// Parses, styles, lays out and paints the page at `in_path`, loading its
-/// external stylesheets and images relative to the document.
-// Pure render: HTML bytes -> PNG bytes in a caller-provided buffer.
-// No file I/O, no network: only inline <style> is applied; external
-// stylesheets/images are ignored. Returns the number of bytes written, or 0
-// on failure. The buffer must be large enough (width*height*4 + 1 MiB).
-@export("cruor_render_html_to_png")
-pub fn cruor_render_html_to_png(html_bytes: [u8], width: u64, mut out_buf: [u8]) -> u64 {
-    let html = std.text.from_utf8_slice(html_bytes) ?? ""
+// One loaded document, already laid out and painted.
+struct Loaded {
+    url: str,
+    base: str,
+    status: str,
+    width: u64,
+    height: u64,
+    pixels: Vec<u8>,
+    links: Vec<PageLink>,
+}
+
+/// Loads `target`: an http(s) URL over the network, anything else from disk.
+fn load_target(target: str) -> Loaded needs { std.sys.Fs, http.Client } {
+    let width: u64 = 1000
+    if is_navigable_url(target.clone()) {
+        let page = fetch_page(target.clone())
+        if page.error.len() > 0 {
+            return Loaded {
+                url: target.clone(),
+                base: target.clone(),
+                status: page.error.clone(),
+                width: 0, height: 0, pixels: [], links: [],
+            }
+        }
+        let base = if page.url.len() > 0 { page.url.clone() } else { target.clone() }
+        let rendered = render_document(page.html, width, base.clone())
+        return Loaded {
+            url: target.clone(),
+            base,
+            status: "loaded ${target} (${rendered.height}px)".clone(),
+            width: rendered.width,
+            height: rendered.height,
+            pixels: rendered.pixels,
+            links: rendered.links,
+        }
+    }
+    let html = read_document(target.clone())
+    if html.len() == 0 {
+        return Loaded {
+            url: target.clone(),
+            base: target.clone(),
+            status: "could not read ${target}".clone(),
+            width: 0, height: 0, pixels: [], links: [],
+        }
+    }
+    let rendered = render_document(html, width, target.clone())
+    Loaded {
+        url: target.clone(),
+        base: target.clone(),
+        status: "loaded ${target} (${rendered.height}px)".clone(),
+        width: rendered.width,
+        height: rendered.height,
+        pixels: rendered.pixels,
+        links: rendered.links,
+    }
+}
+
+/// Reads a document by path; "" when it cannot be read.
+fn read_document(path: str) -> str needs { std.sys.Fs } {
+    let text = try { std.sys.Fs.read_text(path.clone())? } catch {
+        std.sys.IoError { .. } => "",
+        std.Malformed { .. } => "",
+    }
+    text
+}
+
+/// Navigates the window state to `target`, recording it in history.
+fn navigate(mut s: State, target: str) needs { std.sys.Fs, http.Client } {
+    let loaded = load_target(target)
+    if loaded.width == 0 && loaded.height == 0 {
+        s.status = loaded.status
+        return
+    }
+    s.url = loaded.url.clone()
+    s.doc_url = loaded.base.clone()
+    s.status = loaded.status
+    s.width = loaded.width
+    s.height = loaded.height
+    s.pixels = loaded.pixels
+    s.links = loaded.links
+    s.needs_upload = true
+    s.history = History.push(s.history.clone(), loaded.url)
+}
+
+// ---------- CLI rendering ----------
+
+/// Reads `in_path`, loads remote subresources when the file is a local page
+/// with http(s) references, and writes the painted page to `out_path`.
+fn render_to_png(in_path: str, out_path: str, width: u64) needs { std.sys.Fs, http.Client } fails { std.sys.IoError, std.Malformed } {
+    let html = std.sys.Fs.read_text(in_path.clone())?
     let d = parse(html)
-    // Collect inline styles only (no external <link>).
-    let css = collect_inline_styles(d)
-    let rules = parse_stylesheet(css)
+    let base = effective_base(d, in_path.clone())
+    let _ = materialize_remote(d, base.clone())
+    let rules = parse_stylesheet(collect_stylesheets(d, base.clone()))
     let styles = compute_all_vp(d, rules, Viewport.new(width, 600))
-    let tree = layout_vp(d, styles, Viewport.new(width, 600))
+    let res = load_images(d, base)
+    let tree = layout_res(d, styles, width, move res)
     let height = Layout.height(tree)
     let canvas = Canvas.new(width, height)
     canvas.clear(Color.hex(0xFFFFFF))
     paint(tree, mut canvas)
     let png = encode_png(width, height, canvas.view())
-    if png.len() > out_buf.len() { return 0 }
-    for i in 0..png.len() {
-        out_buf[i] = png[i]
-    }
-    png.len()
+    std.sys.Fs.write(out_path, png)?
 }
 
-fn collect_inline_styles(d: Dom) -> str {
-    let out = ""
-    collect_inline_styles_into(mut out, d, 0)
-    out
-}
-
-fn collect_inline_styles_into(mut out: str, d: Dom, node: u64) {
-    if node >= d.len() { return }
-    if d.kind(node) == .Element {
-        let tag = d.tag(node)
-        if tag == "style" {
-            for i in 0..d.child_count(node) {
-                let ch = d.child(node, i)
-                if d.kind(ch) == .Text {
-                    out.push(d.text(ch))
-                }
-            }
-        }
-    }
-    for i in 0..d.child_count(node) {
-        collect_inline_styles_into(mut out, d, d.child(node, i))
+fn dump_page(path: str) needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, std.Malformed } {
+    let html = std.sys.Fs.read_text(path.clone())?
+    let d = parse(html)
+    let base = effective_base(d, path)
+    let rules = parse_stylesheet(collect_stylesheets(d, base.clone()))
+    let styles = compute_all_vp(d, rules, Viewport.new(1024, 600))
+    let res = load_images(d, base)
+    let tree = layout_res(d, styles, 1024, move res)
+    for i in 0..Layout.box_count(tree) {
+        let kind = if Layout.is_block(tree, i) { "B" } else { "T" }
+        std.sys.Stdio.eprintln("$kind ${Layout.x(tree, i)},${Layout.y(tree, i)} ${Layout.width(tree, i)}x${Layout.height_at(tree, i)} ${Layout.text_at(tree, i)}")
     }
 }
 
+fn dump_page_online(path: str) needs { std.sys.Fs, std.sys.Stdio, http.Client } fails { std.sys.IoError, std.Malformed } {
+    let html = std.sys.Fs.read_text(path.clone())?
+    let d = parse(html)
+    let base = effective_base(d, path)
+    let _ = materialize_remote(d, base.clone())
+    dump_dom(d, base)
+}
+
+fn dump_dom(d: Dom, base: str) needs { std.sys.Fs, std.sys.Stdio } {
+    let rules = parse_stylesheet(collect_stylesheets(d, base.clone()))
+    let styles = compute_all_vp(d, rules, Viewport.new(1024, 600))
+    let res = load_images(d, base)
+    let tree = layout_res(d, styles, 1024, move res)
+    for i in 0..Layout.box_count(tree) {
+        let kind = if Layout.is_block(tree, i) { "B" } else { "T" }
+        std.sys.Stdio.eprintln("$kind ${Layout.x(tree, i)},${Layout.y(tree, i)} ${Layout.width(tree, i)}x${Layout.height_at(tree, i)} ${Layout.text_at(tree, i)}")
+    }
+}
+
+/// Convenience wrapper kept for tests: paints a local page to a Canvas.
 pub fn render_page(in_path: str, width: u64) -> Canvas needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
-    let html = std.sys.Fs.read_text(in_path)?
+    let html = std.sys.Fs.read_text(in_path.clone())?
     let d = parse(html)
     let base = effective_base(d, in_path)
-    render_dom(d, base, width)?
-}
-
-fn render_dom(d: Dom, base: str, width: u64) -> Canvas needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
-    let rules = parse_stylesheet(collect_stylesheets(d, base))
+    let rules = parse_stylesheet(collect_stylesheets(d, base.clone()))
     let styles = compute_all_vp(d, rules, Viewport.new(width, 600))
     let res = load_images(d, base)
     let tree = layout_res(d, styles, width, move res)
@@ -134,40 +221,112 @@ fn render_dom(d: Dom, base: str, width: u64) -> Canvas needs { std.sys.Fs } fail
     canvas
 }
 
-fn dump_page(path: str) needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, std.Malformed } {
-    let html = std.sys.Fs.read_text(path)?
+/// Like `render_page`, but fetches remote subresources into the cache first.
+pub fn render_page_online(in_path: str, width: u64) -> Canvas needs { std.sys.Fs, http.Client } fails { std.sys.IoError, std.Malformed } {
+    let html = std.sys.Fs.read_text(in_path.clone())?
     let d = parse(html)
-    let base = effective_base(d, path)
-    dump_dom(d, base)
+    let base = effective_base(d, in_path)
+    let _ = materialize_remote(d, base.clone())
+    let rules = parse_stylesheet(collect_stylesheets(d, base.clone()))
+    let styles = compute_all_vp(d, rules, Viewport.new(width, 600))
+    let res = load_images(d, base)
+    let tree = layout_res(d, styles, width, move res)
+    let height = Layout.height(tree)
+    let canvas = Canvas.new(width, height)
+    canvas.clear(Color.hex(0xFFFFFF))
+    paint(tree, mut canvas)
+    canvas
 }
 
-fn dump_dom(d: Dom, base: str) needs { std.sys.Fs, std.sys.Stdio } {
-    let rules = parse_stylesheet(collect_stylesheets(d, base))
-    let styles = compute_all_vp(d, rules, Viewport.new(1024, 600))
-    let res = load_images(d, base)
-    let tree = layout_res(d, styles, 1024, move res)
-    for i in 0..Layout.box_count(tree) {
-        let kind = if Layout.is_block(tree, i) { "B" } else { "T" }
-        std.sys.Stdio.eprintln("$kind ${Layout.x(tree, i)},${Layout.y(tree, i)} ${Layout.width(tree, i)}x${Layout.height_at(tree, i)} ${Layout.text_at(tree, i)}")
+/// Drives the window: draws the page, uploads the bitmap once per navigation
+/// and routes messages. Mirrors `ui.app.run`, adding the image upload step.
+fn browser_loop(move state: State) -> u8 needs { ui.WindowHost, std.sys.Fs, http.Client } {
+    let r = ui.app.Runner.open<ui.app.Main, Msg>()
+    defer r.close()
+    let s = move state
+    let opened = false
+    let clean = true
+    defer { if !clean { r.abort_turn() } }
+    while !r.should_exit() {
+        clean = false
+        r.sh.clear()
+        r.sh.window(ui.app.MAIN, "Cruor", 1000.0, 760.0)
+        r.reconcile_windows()
+        flush_pending(mut s)
+        if !opened {
+            if !r.is_open(ui.app.MAIN) { clean = true; return 2u8 }
+            opened = true
+        }
+        let pump = r.begin_pre_shell()
+        loop {
+            match move pump {
+                .Done => {
+                    if r.is_post_route() { break }
+                    if r.check_quit_after_step() { clean = true; return 0u8 }
+                    let qp = r.maybe_queue_quit()
+                    if !(qp is .Done) {
+                        pump = move qp
+                        continue
+                    }
+                    r.reconcile_wakes()
+                    r.begin_post_route()
+                    pump = r.poll_and_begin_route()
+                }
+                .Draw { slot } => {
+                    let leased = r.take_slot(slot)
+                    if move leased is .Some(lw) {
+                        defer r.restore_slot(slot, move lw)
+                        sync_page_image(mut s, mut lw.sh)
+                        ui_draw(s, mut lw.session.scene.draft)
+                    }
+                    pump = r.after_draw()
+                }
+                .On { slot, msg } => {
+                    let sink = r.begin_on_any(slot)
+                    browser_update(mut s, move msg, mut sink)
+                    pump = r.end_on_any(slot, move sink)
+                }
+                .ShellChange { .. } => {
+                    pump = .Done
+                }
+            }
+        }
+        clean = true
+    }
+    0u8
+}
+
+/// Applies one message to the browser state.
+fn browser_update(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
+    match move msg {
+        Msg.SetUrl(u) => { s.url = u }
+        Msg.Go => { s.pending = .Some(s.url.clone()) }
+        Msg.Back => {
+            let (next, target) = History.back(s.history.clone())
+            match target {
+                .Some(u) => { s.history = next; s.pending = .Some(u) }
+                .None => { s.status = "no earlier page".clone() }
+            }
+        }
+        Msg.Forward => {
+            let (next, target) = History.forward(s.history.clone())
+            match target {
+                .Some(u) => { s.history = next; s.pending = .Some(u) }
+                .None => { s.status = "no later page".clone() }
+            }
+        }
+        Msg.Reload => { s.pending = .Some(s.url.clone()) }
+        Msg.Quit => { cmds.quit() }
     }
 }
 
-// ---------- online rendering (remote subresources) ----------
-
-/// Like render_page, but http(s) stylesheets and images are fetched first and
-/// rewritten to cached local files. Failed fetches fall back to offline.
-pub fn render_page_online(in_path: str, width: u64) -> Canvas needs { std.sys.Fs, http.Client } fails { std.sys.IoError, std.Malformed } {
-    let html = std.sys.Fs.read_text(in_path)?
-    let d = parse(html)
-    let base = effective_base(d, in_path)
-    let _ = materialize_remote(d, base)
-    render_dom(d, base, width)?
-}
-
-fn dump_page_online(path: str) needs { std.sys.Fs, std.sys.Stdio, http.Client } fails { std.sys.IoError, std.Malformed } {
-    let html = std.sys.Fs.read_text(path)?
-    let d = parse(html)
-    let base = effective_base(d, path)
-    let _ = materialize_remote(d, base)
-    dump_dom(d, base)
+/// Performs a queued navigation. Runs in the loop body, which holds `Fs` and
+/// `http.Client`; the message handlers cannot, so they only set `pending`.
+fn flush_pending(mut s: State) needs { std.sys.Fs, http.Client } {
+    let target = match s.pending.clone() {
+        .Some(t) => t,
+        .None => return,
+    }
+    s.pending = .None
+    navigate(mut s, target)
 }

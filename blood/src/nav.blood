@@ -1,0 +1,122 @@
+namespace cruor
+
+// Navigation: fetch a document by URL, follow redirects, decode its charset and
+// expose the bytes the engine parses. The engine stays pure; this module is the
+// only place that touches the network for the main document.
+
+pub const NAV_MAX_HTML_BYTES: u64 = 16_000_000
+pub const NAV_MAX_REDIRECTS: u32 = 10
+
+/// A fetched document: the final URL (after redirects) and its UTF-8 bytes.
+pub struct FetchedPage {
+    pub url: str,
+    pub html: str,
+    pub status: u64,
+    pub error: str,
+}
+
+/// Failure codes surfaced to the UI. Kept as text so the shell can show them
+/// without depending on the http error enum.
+pub fn fetch_error_text(kind: str, detail: str) -> str {
+    if detail.len() == 0 { kind.clone() } else { "${kind}: ${detail}" }
+}
+
+fn nav_timeout() -> http.ClientTimeout {
+    http.ClientTimeout { connect_ms: 5_000, headers_ms: 10_000, total_ms: 30_000, idle_ms: 10_000 }
+}
+
+fn nav_redirects() -> http.RedirectConfig {
+    http.RedirectConfig {
+        max_redirects: NAV_MAX_REDIRECTS,
+        strip_sensitive_cross_origin: true,
+        allow_https_downgrade: false,
+    }
+}
+
+/// Whether `input` is an absolute http(s) URL (the only scheme fetched here;
+/// `file:` and bare paths stay on the filesystem loader).
+pub fn is_navigable_url(input: str) -> bool {
+    let s = input.trim()
+    s.starts_with("http://") || s.starts_with("https://")
+}
+
+/// Fetches `url` with redirects and decodes the body to UTF-8.
+///
+/// `error` is "" on success; otherwise it names the failure (dns, tls, status,
+/// too-large) and `html` is empty. Never traps.
+pub fn fetch_page(url: str) -> FetchedPage needs { http.Client } {
+    let target = url.trim().clone()
+    if !is_navigable_url(target) {
+        return FetchedPage { url: target, html: "", status: 0, error: "not an http(s) url".clone() }
+    }
+    let req = http.ClientRequest.get(target.clone())
+        .with_timeout(nav_timeout())
+        .with_max_response_bytes(NAV_MAX_HTML_BYTES)
+    let result: Result<http.ClientResponse, http.ClientError> = try { http.execute_with_redirects(req, nav_redirects())? }
+    let resp = match result {
+        .Ok(r) => r,
+        .Err(_) => {
+            return FetchedPage { url: target, html: "", status: 0, error: "fetch failed".clone() }
+        }
+    }
+    if resp.status < 200 || resp.status >= 300 {
+        return FetchedPage {
+            url: target,
+            html: "",
+            status: resp.status.to_u64(),
+            error: "http ${resp.status}".clone(),
+        }
+    }
+    let raw = http.ClientResponse.bytes(resp)
+    let utf8 = charset_convert(raw, "")
+    let html = try { std.text.from_utf8(utf8)? } catch { std.Malformed { .. } => "" }
+    if html.len() == 0 {
+        return FetchedPage { url: target, html: "", status: 200, error: "undecodable body".clone() }
+    }
+    FetchedPage { url: target, html, status: 200, error: "" }
+}
+
+/// Resolves a possibly-relative reference against the page URL: absolute
+/// references pass through, `//host/x` inherits the scheme, and `/x`, `x`,
+/// `./x` and `../x` join the page origin. Anything else returns `base`.
+pub fn resolve_nav_url(base: str, reference: str) -> str {
+    let r = reference.trim()
+    if r.len() == 0 { return base.clone() }
+    if r.starts_with("http://") || r.starts_with("https://") || r.starts_with("data:") { return r.clone() }
+    if r.starts_with("//") {
+        let scheme = if base.starts_with("https://") { "https:" } else { "http:" }
+        return "${scheme}${r}"
+    }
+    // Strip query/fragment from the base, then join.
+    let cut = base.len()
+    let q = match (try base.find("?") ) { .Ok(i) => i, .Err(_) => cut }
+    let h = match (try base.find("#") ) { .Ok(i) => i, .Err(_) => cut }
+    let end = if q < h { q } else { h }
+    let clean = if end < base.len() { base[0..end].clone() } else { base.clone() }
+    if r.starts_with("/") {
+        let origin_end = nav_origin_end(clean)
+        return "${clean[0..origin_end]}${r}"
+    }
+    let slash = match (try clean.find("//")) { .Ok(i) => i, .Err(_) => 0 }
+    let after_scheme = if slash > 0 { slash + 2 } else { 0 }
+    let last = nav_last_slash(clean, after_scheme)
+    if last == 0 { return "${clean}/${r}" }
+    "${clean[0..last + 1]}${r}"
+}
+
+// Index just past the origin ("https://host[:port]") of `url`.
+fn nav_origin_end(url: str) -> u64 {
+    let scheme_end = match (try url.find("://")) { .Ok(i) => i + 3, .Err(_) => 0 }
+    let rest = match (try url[scheme_end..url.len()].find("/")) { .Ok(i) => scheme_end + i, .Err(_) => url.len() }
+    rest
+}
+
+// Index of the last '/' at or after `from`, or 0 when there is none.
+fn nav_last_slash(url: str, from: u64) -> u64 {
+    let i = url.len()
+    while i > from {
+        if url.byte(i - 1) == 47 { return i - 1 }
+        i -= 1
+    }
+    0
+}
