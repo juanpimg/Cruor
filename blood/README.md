@@ -7,7 +7,8 @@ cutover; nothing here compiles Rust.
 
 - **Write long batches, then compile once.** The Blood compiler is
   self-hosted and LLVM-based; this machine has 15 GB of RAM shared with the
-  whole OpenCode session.
+  whole OpenCode session. Aim for thousands of lines (several modules and
+  their tests) per batch, and compile only at the end of a batch.
 - **One compile at a time.** Use `tools/blood1` (it sets `BLOOD_JOBS=1`) and
   never run two Blood builds in parallel.
 - No parallel agents while memory is tight.
