@@ -1,0 +1,229 @@
+namespace megi
+
+// DOM insertion helpers and the start/end-tag handlers.
+
+// ---------- DOM insertion helpers ----------
+
+fn child_index(d: Dom, parent: u64, child: u64) -> u64 {
+    for i in 0..Dom.child_count(d, parent) {
+        if Dom.child(d, parent, i) == child {
+            return i
+        }
+    }
+    NO_PARENT
+}
+
+fn table_of(o: Open) -> u64 {
+    let i = o.tags.len()
+    while i > 0 {
+        i -= 1
+        if o.tags[i] == "table" {
+            return o.nodes[i]
+        }
+    }
+    NO_PARENT
+}
+
+// Append text, merging into the previous text sibling when there is one.
+fn append_text(mut d: Dom, parent: u64, text: str) {
+    let n = Dom.child_count(d, parent)
+    if n > 0 {
+        let last = Dom.child(d, parent, n - 1)
+        if Dom.kind(d, last) == .Text {
+            let merged = Dom.text(d, last)
+            merged.push(text)
+            Dom.set_text(mut d, last, merged)
+            return
+        }
+    }
+    let _ = Dom.add_text(mut d, text, parent)
+}
+
+fn has_attr(attrs: Vec<Attr>, name: str) -> bool {
+    for a in attrs {
+        if a.name == name {
+            return true
+        }
+    }
+    false
+}
+
+fn apply_attrs(mut d: Dom, id: u64, attrs: Vec<Attr>) {
+    for a in attrs {
+        Dom.set_attr(mut d, id, a.name.clone(), a.value.clone())
+    }
+}
+
+// html/head/body may be written explicitly more than once; merge attributes,
+// keeping the first occurrence of each name.
+fn merge_attrs(mut d: Dom, id: u64, attrs: Vec<Attr>) {
+    for a in attrs {
+        if !Dom.has_attr(d, id, a.name) {
+            Dom.set_attr(mut d, id, a.name.clone(), a.value.clone())
+        }
+    }
+}
+
+// Create an element under `parent`, or foster-parent it before the nearest
+// open table when `foster` is set.
+fn insert_element(mut d: Dom, o: Open, parent: u64, foster: bool, name: str, attrs: Vec<Attr>) -> u64 {
+    if foster {
+        let table = table_of(o)
+        if table != NO_PARENT {
+            let tp = Dom.parent(d, table)
+            if tp != NO_PARENT {
+                let idx = child_index(d, tp, table)
+                if idx != NO_PARENT {
+                    let id = Dom.add(mut d, .Element, name, NO_PARENT)
+                    apply_attrs(mut d, id, attrs)
+                    Dom.insert_child_at(mut d, tp, idx, id)
+                    return id
+                }
+            }
+        }
+    }
+    let id = Dom.add(mut d, .Element, name, parent)
+    apply_attrs(mut d, id, attrs)
+    id
+}
+
+fn insert_fostered_text(mut d: Dom, o: Open, text: str) {
+    let table = table_of(o)
+    if table != NO_PARENT {
+        let tp = Dom.parent(d, table)
+        if tp != NO_PARENT {
+            let idx = child_index(d, tp, table)
+            if idx != NO_PARENT {
+                if idx > 0 {
+                    let prev = Dom.child(d, tp, idx - 1)
+                    if Dom.kind(d, prev) == .Text {
+                        let merged = Dom.text(d, prev)
+                        merged.push(text)
+                        Dom.set_text(mut d, prev, merged)
+                        return
+                    }
+                }
+                let id = Dom.add_text(mut d, text, NO_PARENT)
+                Dom.insert_child_at(mut d, tp, idx, id)
+                return
+            }
+        }
+    }
+    append_text(mut d, Open.top(o), text)
+}
+// ---------- start and end tags ----------
+
+fn handle_start(input: str, mut d: Dom, mut o: Open, head: u64, name: str,
+                attrs: Vec<Attr>, after: u64) -> u64 {
+    if name == "html" {
+        merge_attrs(mut d, o.nodes[1], attrs)
+        return after
+    }
+    if name == "head" {
+        merge_attrs(mut d, head, attrs)
+        return after
+    }
+    if name == "body" {
+        merge_attrs(mut d, o.nodes[2], attrs)
+        return after
+    }
+
+    implicit_closes(name, mut o)
+
+    let top = Open.top_tag(o)
+    let in_table = is_table_top(top)
+    let foster = in_table && !is_table_allowed(name)
+
+    // Table insertion modes: give cells and rows their missing wrappers.
+    if in_table && !foster {
+        if name == "col" && Open.top_tag(o) == "table" {
+            let cg = Dom.add(mut d, .Element, "colgroup", Open.top(o))
+            Open.push(mut o, cg, "colgroup")
+        }
+        if name == "tr" && Open.top_tag(o) == "table" {
+            let tb = Dom.add(mut d, .Element, "tbody", Open.top(o))
+            Open.push(mut o, tb, "tbody")
+        }
+        if name == "td" || name == "th" {
+            if Open.top_tag(o) == "table" {
+                let tb = Dom.add(mut d, .Element, "tbody", Open.top(o))
+                Open.push(mut o, tb, "tbody")
+            }
+            if is_section(Open.top_tag(o)) {
+                let tr = Dom.add(mut d, .Element, "tr", Open.top(o))
+                Open.push(mut o, tr, "tr")
+            }
+        }
+    }
+
+    // Head-only elements at the document root go to <head>.
+    let parent = if is_head_only(name) && Open.len(o) == 3 { head } else { Open.top(o) }
+
+    if name == "plaintext" {
+        let id = insert_element(mut d, o, parent, false, name, attrs)
+        if after < input.len() {
+            append_text(mut d, id, input[after..].clone())
+        }
+        return input.len()
+    }
+
+    if is_rawtext(name) || is_rcdata(name) {
+        let id = insert_element(mut d, o, parent, false, name, attrs)
+        let cend = find_raw_end(input, after, name)
+        if cend > after {
+            if is_rcdata(name) {
+                append_text(mut d, id, decode_entities(input[after..cend]))
+            } else {
+                append_text(mut d, id, input[after..cend].clone())
+            }
+        }
+        if cend >= input.len() {
+            return input.len()
+        }
+        return skip_to_gt(input, cend)
+    }
+
+    if is_void(name) {
+        let _ = insert_element(mut d, o, parent, foster, name, attrs)
+        return after
+    }
+
+    let id = insert_element(mut d, o, parent, foster, name, attrs)
+    Open.push(mut o, id, name)
+    after
+}
+
+fn handle_end(name: str, mut d: Dom, mut o: Open) {
+    if name == "body" || name == "html" || name == "head" {
+        return
+    }
+    // A stray </br> is a <br> start tag (WHATWG HTML §13.2.6.4.6).
+    if name == "br" {
+        let _ = Dom.add(mut d, .Element, "br", Open.top(o))
+        return
+    }
+    if name == "p" {
+        if !close_open("p", mut o, true, false) {
+            // No <p> in scope: insert an empty one, then close it.
+            let _ = Dom.add(mut d, .Element, "p", Open.top(o))
+        }
+        return
+    }
+    if is_heading(name) {
+        close_heading(mut o)
+        return
+    }
+    if name == "table" || name == "tbody" || name == "thead" || name == "tfoot"
+        || name == "tr" || name == "td" || name == "th" || name == "caption" {
+        let _ = close_table_scoped(name, mut o)
+        return
+    }
+    if name == "colgroup" || name == "col" {
+        let _ = close_table_scoped("colgroup", mut o)
+        return
+    }
+    // Generic end tag (formatting elements included): close the nearest
+    // matching element in scope, or ignore it. This is the simplified
+    // adoption-agency rule: no reconstruction, but no cycles or orphans.
+    let _ = close_open(name, mut o, true, false)
+}

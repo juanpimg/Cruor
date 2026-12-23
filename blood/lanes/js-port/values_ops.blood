@@ -1,0 +1,296 @@
+namespace megi_js
+
+// Heap-aware conversions, equality and rendering.
+
+pub fn Interp.to_number(ix: Interp, v: Value) -> f64 {
+    match v {
+        .Obj(h) => {
+            if ix.heap[h].tag == .Array {
+                let n = ix.heap[h].items.len()
+                if n == 0 {
+                    return 0.0
+                }
+                if n == 1 {
+                    return ix.to_number(ix.heap[h].items[0].clone())
+                }
+                return std.f64.NAN
+            }
+            if ix.heap[h].tag == .Date && ix.heap[h].items.len() > 0 {
+                return ix.to_number(ix.heap[h].items[0].clone())
+            }
+            std.f64.NAN
+        },
+        other => Value.to_number(other),
+    }
+}
+
+// JavaScript ToString: arrays join with commas, objects are plain, functions
+// print as `function`.
+pub fn Interp.to_js_string(ix: Interp, v: Value) -> str {
+    match v {
+        .Obj(h) => {
+            if ix.heap[h].tag == .Proxy {
+                match ix.heap[h].proxy_target {
+                    .Some(t) => return ix.to_js_string(Value.Obj(t)),
+                    .None => {},
+                }
+            }
+            match ix.lookup_prop_data(h, "__bigint__") {
+                .BigInt(t) => return t.clone(),
+                _ => {},
+            }
+            if ix.heap[h].tag == .Array {
+                ix.array_join(h, ",")
+            } else if ix.heap[h].tag == .Func {
+                "function"
+            } else if ix.heap[h].tag == .Date {
+                date_to_text(ix.date_ms(Value.Obj(h)))
+            } else if ix.heap[h].tag == .Map {
+                "[object Map]"
+            } else if ix.heap[h].tag == .Set {
+                "[object Set]"
+            } else if ix.heap[h].tag == .Promise {
+                "[object Promise]"
+            } else {
+                "[object Object]"
+            }
+        },
+        .Builtin(_) => "function",
+        other => Value.to_display(other),
+    }
+}
+
+// Debug rendering used by print/console.log: arrays keep their brackets and
+// objects their entries.
+pub fn Interp.inspect(ix: Interp, v: Value) -> str {
+    match v {
+        .Obj(_) => ix.inspect_obj(v),
+        other => Value.to_display(other),
+    }
+}
+
+fn Interp.inspect_obj(ix: Interp, v: Value) -> str {
+    match v {
+        .Obj(h) => {
+            if ix.heap[h].tag == .Array {
+                let out = "["
+                for i in 0..ix.heap[h].items.len() {
+                    if i > 0 {
+                        out.push(", ")
+                    }
+                    let piece = ix.inspect(ix.heap[h].items[i].clone())
+                    out.push(piece)
+                }
+                out.push("]")
+                out
+            } else if ix.heap[h].tag == .Func {
+                "function"
+            } else if ix.heap[h].tag == .Date || ix.heap[h].tag == .Map || ix.heap[h].tag == .Set || ix.heap[h].tag == .Promise {
+                ix.to_js_string(Value.Obj(h))
+            } else {
+                let out = "{"
+                for i in 0..ix.heap[h].props.len() {
+                    if i > 0 {
+                        out.push(", ")
+                    }
+                    out.push(ix.heap[h].props[i].key.clone())
+                    out.push(": ")
+                    let piece = ix.inspect(ix.heap[h].props[i].value.clone())
+                    out.push(piece)
+                }
+                out.push("}")
+                out
+            }
+        },
+        other => Value.to_display(other),
+    }
+}
+
+pub fn Interp.array_join(ix: Interp, h: u64, sep: str) -> str {
+    let out = ""
+    for i in 0..ix.heap[h].items.len() {
+        if i > 0 {
+            out.push(sep)
+        }
+        let it = ix.heap[h].items[i].clone()
+        if it is .Undefined || it is .Null {
+            // JavaScript joins holes, null and undefined as empty strings.
+        } else {
+            out.push(ix.to_js_string(it))
+        }
+    }
+    out
+}
+
+// Whether a value is a symbol (modelled as a heap object).
+pub fn Interp.is_symbol(ix: Interp, v: Value) -> bool {
+    match v {
+        .Obj(h) => ix.heap[h].tag == .Symbol,
+        _ => false,
+    }
+}
+
+// OrdinaryToPrimitive (ES2023 7.1.1): try valueOf then toString (a string
+// hint reverses the order; Date prefers string for the default hint). Used by
+// the `+` operator before deciding between concatenation and addition.
+pub fn Interp.to_primitive(mut ix: Interp, v: Value, hint: str) -> Value fails { JsError } {
+    match v.clone() {
+        .Obj(h) => {
+            // Primitive wrappers made by Object(primitive) unwrap first.
+            match ix.lookup_prop_data(h, "__symbol__") {
+                .Obj(symh) => {
+                    if ix.is_symbol(Value.Obj(symh)) {
+                        return Value.Obj(symh)
+                    }
+                },
+                _ => {},
+            }
+            match ix.lookup_prop_data(h, "__bigint__") {
+                .BigInt(t) => return Value.BigInt(t),
+                _ => {},
+            }
+            match ix.lookup_prop_data(h, "__number__") {
+                .Number(n) => return Value.Number(n),
+                _ => {},
+            }
+            // @@toPrimitive, when present, decides the result outright.
+            let exotic_key = ix.key_of(ix.well_known_symbol("toPrimitive"))
+            let exotic = ix.lookup_prop(h, h, exotic_key)?
+            if ix.is_callable(exotic.clone()) {
+                let r = ix.call(exotic, Value.Obj(h), [Value.Str(hint.clone())])?
+                match r {
+                    .Obj(_) => {
+                        if ix.is_symbol(r.clone()) {
+                            return r.clone()
+                        }
+                        let err = ix.make_error("TypeError", "Cannot convert object to primitive value")
+                        fail JsError.Thrown { value: err }
+                    },
+                    other => return other.clone(),
+                }
+            } else {
+                match exotic {
+                    .Undefined | .Null => {},
+                    _ => {
+                        // GetMethod: a present but non-callable @@toPrimitive
+                        // is a TypeError.
+                        let err = ix.make_error("TypeError", "@@toPrimitive must be a function")
+                        fail JsError.Thrown { value: err }
+                    },
+                }
+            }
+            let as_string = hint == "string" || (hint == "default" && ix.heap[h].tag == .Date)
+            let probe: Vec<str> = []
+            if as_string {
+                probe.push("toString")
+                probe.push("valueOf")
+            } else {
+                probe.push("valueOf")
+                probe.push("toString")
+            }
+            for name in probe {
+                let m = ix.lookup_prop_data(h, name)
+                if ix.is_callable(m.clone()) {
+                    let r = ix.call(m, Value.Obj(h), [])?
+                    match r {
+                        .Obj(_) => {
+                            // Symbols are primitive even though the engine
+                            // stores them in the object heap.
+                            if ix.is_symbol(r.clone()) {
+                                return r.clone()
+                            }
+                        },
+                        other => return other.clone(),
+                    }
+                }
+            }
+            let err = ix.make_error("TypeError", "Cannot convert object to primitive value")
+            fail JsError.Thrown { value: err }
+        },
+        other => other,
+    }
+}
+
+pub fn Interp.type_of(ix: Interp, v: Value) -> str {
+    match v {
+        .Obj(h) => {
+            let tag = ix.heap[h].tag
+            if tag == .Proxy {
+                // typeof a proxy follows its target's callability, even after
+                // revoke (no trap runs).
+                let cur = h
+                let depth: u64 = 0
+                while depth < 64 && ix.heap[cur].tag == .Proxy {
+                    match ix.heap[cur].proxy_target {
+                        .Some(t) => cur = t,
+                        .None => return "object",
+                    }
+                    depth += 1
+                }
+                if ix.heap[cur].tag == .Func {
+                    return "function"
+                }
+                return "object"
+            }
+            if tag == .Func {
+                "function"
+            } else if tag == .Symbol {
+                "symbol"
+            } else if tag == .Object && ix.has_own_prop(h, "prototype") {
+                // Object and Array are callable namespaces modelled as plain
+                // objects carrying their prototype.
+                "function"
+            } else {
+                "object"
+            }
+        },
+        other => Value.type_name(other),
+    }
+}
+
+// Approximate `==`: same-type identity for objects, null == undefined,
+// numeric coercion across strings/booleans, and ToPrimitive for object/primitive
+// pairs.
+pub fn Interp.loose_eq(ix: Interp, a: Value, b: Value) -> bool {
+    if Value.strict_eq(a, b) {
+        return true
+    }
+    match a {
+        .Null => match b {
+            .Undefined => true,
+            _ => false,
+        },
+        .Undefined => match b {
+            .Null => true,
+            _ => false,
+        },
+        .Number(x) => match b {
+            .BigInt(t) => bigint_eq_number(t, x),
+            _ => x == ix.to_number(b),
+        },
+        .BigInt(t) => match b {
+            .BigInt(y) => t == y,
+            .Number(n) => bigint_eq_number(t, n),
+            .Str(s) => bigint_eq_number(t, Value.to_number(Value.Str(s.clone()))),
+            .Bool(_) => bigint_eq_number(t, ix.to_number(b)),
+            .Obj(_) => {
+                let pb = Value.Str(ix.to_js_string(b))
+                ix.loose_eq(a, pb)
+            },
+            _ => false,
+        },
+        .Bool(_) => ix.to_number(a) == ix.to_number(b),
+        .Str(_) => match b {
+            .Obj(_) => {
+                let pb = Value.Str(ix.to_js_string(b))
+                Value.to_number(a) == Value.to_number(pb)
+            },
+            _ => ix.to_number(a) == ix.to_number(b),
+        },
+        .Obj(_) => {
+            let pa = Value.Str(ix.to_js_string(a))
+            ix.loose_eq(pa, b)
+        },
+        _ => false,
+    }
+}

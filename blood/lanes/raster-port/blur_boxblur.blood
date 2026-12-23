@@ -1,0 +1,201 @@
+namespace megi_raster
+
+// Separable box blur over scalar masks.
+// Ported from crates/raster/src/rasterizer/blur/boxblur.rs.
+
+// One box-blur pass over `input`, writing to `output`. The loop is split into
+// left/middle/right regions so the middle has no per-pixel bounds branches.
+pub fn blur_pass_into(
+    input: [f32],
+    mut output: Vec<f32>,
+    width: u64,
+    height: u64,
+    horizontal: bool,
+    radius: u64,
+) {
+    if radius == 0 || width == 0 || height == 0 {
+        let index = 0u64
+        while index < input.len() {
+            output[index] = input[index]
+            index += 1
+        }
+        return
+    }
+    let window = 2 * radius + 1
+    let divisor = window.to_f32()
+    if horizontal {
+        let left_end = (radius + 1).min(width)
+        let middle_end = width.saturating_sub(radius)
+        let y = 0u64
+        while y < height {
+            let row = y * width
+            let sum = 0.0f32
+            let x = 0u64
+            while x < width.min(radius) {
+                sum += input[row + x]
+                x += 1
+            }
+            // x <= radius: no subtraction yet.
+            x = 0
+            while x < left_end {
+                let add = x + radius
+                if add < width {
+                    sum += input[row + add]
+                }
+                output[row + x] = sum / divisor
+                x += 1
+            }
+            // Both neighbours inside the row: no branches.
+            while x < middle_end.max(left_end) {
+                sum += input[row + x + radius]
+                sum -= input[row + x - radius - 1]
+                output[row + x] = sum / divisor
+                x += 1
+            }
+            // Right border: the addition falls off the row.
+            while x < width {
+                if x > radius {
+                    sum -= input[row + x - radius - 1]
+                }
+                output[row + x] = sum / divisor
+                x += 1
+            }
+            y += 1
+        }
+    } else {
+        // Sweep rows sequentially so every access stays contiguous while
+        // preserving the exact per-column sum order.
+        let left_end = (radius + 1).min(height)
+        let middle_end = height.saturating_sub(radius)
+        let sums = Vec.with_capacity(width)
+        let i = 0u64
+        while i < width {
+            sums.push(0.0)
+            i += 1
+        }
+        let y = 0u64
+        while y < height.min(radius) {
+            let row = y * width
+            let column = 0u64
+            while column < width {
+                sums[column] += input[row + column]
+                column += 1
+            }
+            y += 1
+        }
+        y = 0
+        while y < left_end {
+            let add = y + radius
+            if add < height {
+                let add_row = add * width
+                let column = 0u64
+                while column < width {
+                    sums[column] += input[add_row + column]
+                    column += 1
+                }
+            }
+            let out_row = y * width
+            let column = 0u64
+            while column < width {
+                output[out_row + column] = sums[column] / divisor
+                column += 1
+            }
+            y += 1
+        }
+        while y < middle_end.max(left_end) {
+            let add_row = (y + radius) * width
+            let sub_row = (y - radius - 1) * width
+            let out_row = y * width
+            let column = 0u64
+            while column < width {
+                sums[column] += input[add_row + column]
+                sums[column] -= input[sub_row + column]
+                output[out_row + column] = sums[column] / divisor
+                column += 1
+            }
+            y += 1
+        }
+        while y < height {
+            if y > radius {
+                let sub_row = (y - radius - 1) * width
+                let column = 0u64
+                while column < width {
+                    sums[column] -= input[sub_row + column]
+                    column += 1
+                }
+            }
+            let out_row = y * width
+            let column = 0u64
+            while column < width {
+                output[out_row + column] = sums[column] / divisor
+                column += 1
+            }
+            y += 1
+        }
+    }
+}
+
+// Blurs `mask` in place with one separable pass (scratch allocated locally:
+// Blood has no reusable thread-local buffer).
+pub fn blur_mask_pass(mut mask: Vec<f32>, width: u64, height: u64, horizontal: bool, radius: u64) {
+    if radius == 0 || width == 0 || height == 0 {
+        return
+    }
+    let output = Vec.with_capacity(mask.len())
+    let i = 0u64
+    while i < mask.len() {
+        output.push(0.0)
+        i += 1
+    }
+    blur_pass_into(mask.view_of(), output, width, height, horizontal, radius)
+    let index = 0u64
+    while index < mask.len() {
+        mask[index] = output[index]
+        index += 1
+    }
+}
+
+// Three-pass separable box blur (Gaussian approximation) with radius
+// derived from `blur`.
+pub fn blur_mask(mut mask: Vec<f32>, width: u64, height: u64, blur: f32) {
+    let radius = (blur * 0.5).round().to_u64().min(MAX_SHADOW_BLUR.to_u64())
+    let pass = 0u64
+    while pass < 3 {
+        blur_mask_pass(mask, width, height, true, radius)
+        blur_mask_pass(mask, width, height, false, radius)
+        pass += 1
+    }
+}
+
+// Expands (or shrinks) every corner radius by `spread` for shadows.
+pub fn expand_radii(radii: BorderRadii, spread: f32) -> BorderRadii {
+    BorderRadii {
+        top_left: expand_radius(radii.top_left, spread),
+        top_right: expand_radius(radii.top_right, spread),
+        bottom_right: expand_radius(radii.bottom_right, spread),
+        bottom_left: expand_radius(radii.bottom_left, spread),
+    }
+}
+
+fn expand_radius(radius: Radius, spread: f32) -> Radius {
+    Radius { x: expand_length(radius.x, spread), y: expand_length(radius.y, spread) }
+}
+
+fn expand_length(length: Length, spread: f32) -> Length {
+    match length {
+        .Px(px) => Length.Px((px + spread).max(0.0)),
+        other => other,
+    }
+}
+
+// Padding needed around a shadow mask for the three-pass blur (#1716).
+pub fn shadow_padding(blur: f32) -> i64 {
+    (blur * 1.5).ceil().to_i64() + 2
+}
+
+test "shadow padding covers three pass support" {
+    // blur_mask uses three passes with radius round(blur * 0.5), so the
+    // support is ~1.5 * blur, not 1 * blur.
+    assert shadow_padding(0.0) == 2
+    assert shadow_padding(64.0) == 98
+}

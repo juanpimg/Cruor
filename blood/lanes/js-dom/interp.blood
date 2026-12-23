@@ -1,0 +1,319 @@
+namespace js
+
+// Tree-walking interpreter: environments, statement execution and the script
+// entry points. Expressions live in interp_expr.blood, control-flow forms in
+// interp_flow.blood.
+//
+// Environments are an arena of frames (`Interp.frames`): a frame is a parent
+// link plus name/value bindings. Closures capture the frame id they were made
+// in, so mutations through a closure are visible to every holder of the same
+// frame. Frames are never reclaimed; fine for a subset without a GC.
+
+pub struct Interp {
+    pub heap: Vec<HeapObj>,
+    pub frames: Vec<Frame>,
+    pub current: u64,
+    pub printed: Vec<str>,
+    pub last: Value,
+    pub error: Option<Value>,
+    // The DOM arena scripts mutate, plus one wrapper object per node so
+    // `document.getElementById('x') === document.getElementById('x')`.
+    pub dom: megi.Dom,
+    pub dom_cache: Vec<Option<u64>>,
+}
+
+struct Frame {
+    parent: u64,
+    vars: Vec<Binding>,
+}
+
+struct Binding {
+    name: str,
+    value: Value,
+}
+
+pub enum Flow {
+    Normal,
+    Return(Value),
+    Break,
+    Continue,
+}
+
+// A statement or expression either produces a value/flow or unwinds with a
+// thrown JavaScript value. Blood failures carry the throw out of nested calls.
+pub enum JsError {
+    Thrown { value: Value },
+}
+
+// Result of a step that must restore state (call frame, try/catch) even when
+// it unwinds.
+pub enum Outcome {
+    Flow(Flow),
+    Thrown(Value),
+}
+
+pub fn Interp.new() -> Interp {
+    let ix = Interp {
+        heap: [],
+        frames: [],
+        current: 0,
+        printed: [],
+        last: Value.Undefined,
+        error: Option.None,
+        dom: megi.Dom.new(),
+        dom_cache: [],
+    }
+    ix.frames.push(Frame { parent: 0, vars: [] })
+    ix.install_globals()
+    ix
+}
+
+// Evaluate a whole script; an uncaught throw is recorded in `error` instead of
+// escaping, so host code and tests can inspect it.
+pub fn run(source: str) -> Interp {
+    let ix = Interp.new()
+    let tokens = tokenize(source)
+    let stmts = parse_program(tokens)
+    let outcome: Outcome = try {
+        Outcome.Flow(ix.exec_block(stmts)?)
+    } catch {
+        JsError.Thrown { value } => Outcome.Thrown(value),
+    }
+    ix.error = match outcome {
+        .Flow(_) => Option.None,
+        .Thrown(v) => Option.Some(v),
+    }
+    ix
+}
+
+pub fn eval_value(source: str) -> Value {
+    run(source).last.clone()
+}
+
+pub fn eval_number(source: str) -> f64 {
+    let ix = run(source)
+    ix.to_number(ix.last)
+}
+
+pub fn eval_text(source: str) -> str {
+    Value.to_display(eval_value(source))
+}
+
+pub fn eval_bool(source: str) -> bool {
+    Value.truthy(eval_value(source))
+}
+
+// --- environments ---------------------------------------------------------
+
+fn Interp.find(ix: Interp, name: str) -> Option<(u64, u64)> {
+    let id = ix.current
+    while true {
+        for i in 0..ix.frames[id].vars.len() {
+            if ix.frames[id].vars[i].name == name {
+                return Option.Some((id, i))
+            }
+        }
+        if id == 0 {
+            break
+        }
+        id = ix.frames[id].parent
+    }
+    Option.None
+}
+
+fn Interp.lookup(ix: Interp, name: str) -> Value {
+    match ix.find(name) {
+        .Some((id, i)) => ix.frames[id].vars[i].value.clone(),
+        .None => Value.Undefined,
+    }
+}
+
+fn Interp.define(mut ix: Interp, name: str, move value: Value) {
+    let id = ix.current
+    let at: Option<u64> = Option.None
+    for i in 0..ix.frames[id].vars.len() {
+        if ix.frames[id].vars[i].name == name {
+            at = Option.Some(i)
+        }
+    }
+    if at is .Some(i) {
+        ix.frames[id].vars[i].value = value
+    } else {
+        ix.frames[id].vars.push(Binding { name: name.clone(), value })
+    }
+}
+
+fn Interp.assign(mut ix: Interp, name: str, move value: Value) {
+    let at = ix.find(name)
+    if at is .Some(pair) {
+        let id = pair.0
+        let idx = pair.1
+        ix.frames[id].vars[idx].value = value
+    } else {
+        ix.frames[0].vars.push(Binding { name: name.clone(), value })
+    }
+}
+
+// --- statements -----------------------------------------------------------
+
+pub fn Interp.exec_block(mut ix: Interp, move stmts: Vec<Stmt>) -> Flow fails { JsError } {
+    for s in move stmts {
+        let flow = ix.exec(s)?
+        match move flow {
+            .Normal => {},
+            .Return(v) => return Flow.Return(v),
+            .Break => return Flow.Break,
+            .Continue => return Flow.Continue,
+        }
+    }
+    Flow.Normal
+}
+
+fn Interp.exec(mut ix: Interp, move stmt: Stmt) -> Flow fails { JsError } {
+    match move stmt {
+        .Empty => Flow.Normal,
+        .ExprStmt(e) => {
+            let v = ix.eval(e)?
+            ix.last = v
+            Flow.Normal
+        },
+        .Var(name, init) => {
+            let value = match move init {
+                .Some(e) => ix.eval(e)?,
+                .None => Value.Undefined,
+            }
+            ix.define(name, value)
+            Flow.Normal
+        },
+        .Block(stmts) => ix.exec_block(stmts)?,
+        .If(cond, then_s, else_s) => {
+            let c = ix.eval(cond)?
+            if Value.truthy(c) {
+                ix.exec_block(then_s)?
+            } else {
+                ix.exec_block(else_s)?
+            }
+        },
+        .While(cond, body) => {
+            while Value.truthy(ix.eval(cond.clone())?) {
+                let flow = ix.exec_block(body.clone())?
+                match move flow {
+                    .Normal => {},
+                    .Continue => {},
+                    .Break => break,
+                    .Return(v) => return Flow.Return(v),
+                }
+            }
+            Flow.Normal
+        },
+        .DoWhile(body, cond) => {
+            while true {
+                let flow = ix.exec_block(body.clone())?
+                match move flow {
+                    .Break => break,
+                    .Return(v) => return Flow.Return(v),
+                    _ => {},
+                }
+                if !Value.truthy(ix.eval(cond.clone())?) {
+                    break
+                }
+            }
+            Flow.Normal
+        },
+        .For { init, cond, step, body } => {
+            match move init {
+                .Some(s) => {
+                    let flow = ix.exec(s)?
+                    match move flow {
+                        .Return(v) => return Flow.Return(v),
+                        _ => {},
+                    }
+                },
+                .None => {},
+            }
+            while true {
+                let keep = match cond {
+                    .Some(c) => Value.truthy(ix.eval(c.clone())?),
+                    .None => true,
+                }
+                if !keep {
+                    break
+                }
+                let flow = ix.exec_block(body.clone())?
+                match move flow {
+                    .Break => break,
+                    .Return(v) => return Flow.Return(v),
+                    _ => {},
+                }
+                match step {
+                    .Some(e) => {
+                        let v = ix.eval(e.clone())?
+                        ix.last = v
+                    },
+                    .None => {},
+                }
+            }
+            Flow.Normal
+        },
+        .ForIn { name, iterable, body, is_of, declare } => {
+            let target = ix.eval(iterable)?
+            let values = if is_of {
+                ix.iter_values(target)
+            } else {
+                ix.iter_keys(target)
+            }
+            for v in move values {
+                if declare {
+                    ix.define(name, v)
+                } else {
+                    ix.assign(name, v)
+                }
+                let flow = ix.exec_block(body.clone())?
+                match move flow {
+                    .Normal => {},
+                    .Continue => {},
+                    .Break => break,
+                    .Return(v) => return Flow.Return(v),
+                }
+            }
+            Flow.Normal
+        },
+        .Destructure { names, init, from_object } => {
+            let v = match move init {
+                .Some(e) => ix.eval(e)?,
+                .None => Value.Undefined,
+            }
+            for i in 0..names.len() {
+                let key = if from_object {
+                    Value.Str(names[i].clone())
+                } else {
+                    Value.Number(i.to_f64())
+                }
+                let item = ix.get_member(v, key)?
+                ix.define(names[i], item)
+            }
+            Flow.Normal
+        },
+        .ClassDecl(name, parent, methods) => ix.exec_class(name, parent, methods)?,
+        .Switch(subject, cases) => ix.exec_switch(subject, cases)?,
+        .Try { block, param, handler, finalizer } => ix.exec_try(block, param, handler, finalizer)?,
+        .Throw(e) => {
+            let v = ix.eval(e)?
+            fail JsError.Thrown { value: v }
+        },
+        .Return(value) => {
+            let v = match move value {
+                .Some(e) => ix.eval(e)?,
+                .None => Value.Undefined,
+            }
+            Flow.Return(v)
+        },
+        .FuncDecl(name, params, body) => {
+            let f = ix.make_function(params, body, name.clone())
+            ix.define(name, f)
+            Flow.Normal
+        },
+        .Break => Flow.Break,
+        .Continue => Flow.Continue,
+    }
+}

@@ -1,0 +1,165 @@
+namespace megi_harness
+
+// Read the adopted WPT fixture set from `tests/wpt/MANIFEST.json`.
+//
+// Ported from crates/test_harness/src/wpt/manifest.rs. The manifest is a JSON
+// array of entries; support resources and scripts are vendored files the
+// offline runner injects. Reading fixtures needs the Fs capability.
+
+// Root of the pinned, vendored WPT fixtures.
+pub fn wpt_root(root: str) -> str {
+    path_join(root, "tests/wpt")
+}
+
+// Directory for a vendored WPT suite, rejecting traversal outside tests/wpt.
+pub fn wpt_dir(root: str, dir: str) -> str fails { HarnessError } {
+    if dir == "" || path_is_absolute(dir.clone()) || path_has_parent_component(dir.clone()) {
+        fail HarnessError.Invalid { message: "rejected WPT directory ${dir}" }
+    }
+    path_join(wpt_root(root), dir)
+}
+
+// One MANIFEST.json entry.
+@derive(Eq)
+pub struct WptEntry {
+    pub path: str,
+    pub dir: str,
+    pub kind: str,
+    pub subtest_count_expected: u64,
+}
+
+fn entry_text(value: JsonValue, key: str) -> str fails { HarnessError } {
+    match JsonValue.get(value, key) {
+        .Some(field) => match JsonValue.as_str(field) {
+            .Some(text) => text,
+            .None => fail HarnessError.Fixture { message: "WPT manifest entry without string ${key}" },
+        },
+        .None => fail HarnessError.Fixture { message: "WPT manifest entry without string ${key}" },
+    }
+}
+
+pub fn wpt_entry_from_json(value: JsonValue) -> WptEntry fails { HarnessError } {
+    let subtest_count_expected = match JsonValue.get(value.clone(), "subtest_count_expected") {
+        .Some(field) => JsonValue.as_u64(field) ?? 0,
+        .None => 0,
+    }
+    WptEntry {
+        path: entry_text(value.clone(), "path")?,
+        dir: entry_text(value.clone(), "dir")?,
+        kind: entry_text(value, "kind")?,
+        subtest_count_expected,
+    }
+}
+
+fn wpt_entries(root: str) -> Vec<WptEntry> needs { std.sys.Fs } fails { std.sys.IoError, HarnessError } {
+    let path = path_join(wpt_root(root), "MANIFEST.json")
+    let bytes = std.sys.Fs.read(path.clone())?
+    let text = std.text.from_utf8(bytes) ?? ""
+    let parsed = match json_parse(text) {
+        .Some(value) => value,
+        .None => fail HarnessError.Json { message: "invalid ${path}" },
+    }
+    let items = match JsonValue.as_array(parsed) {
+        .Some(items) => items,
+        .None => fail HarnessError.Json { message: "${path} is not a JSON array" },
+    }
+    let entries: Vec<WptEntry> = []
+    for item in items {
+        entries.push(wpt_entry_from_json(item)?)
+    }
+    entries
+}
+
+// Fixture paths (relative to tests/wpt) adopted for a suite, sorted.
+pub fn adopted_fixtures(
+    root: str,
+    dir: str,
+) -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError, HarnessError } {
+    let _ = wpt_dir(root.clone(), dir.clone())?
+    let adopted: Vec<str> = []
+    for entry in wpt_entries(root)? {
+        if entry.dir == dir && entry.kind == "testharness" {
+            adopted.push(entry.path.clone())
+        }
+    }
+    adopted.sort()
+    if adopted.len() == 0 {
+        fail HarnessError.Missing { message: "no adopted WPT fixtures for ${dir}" }
+    }
+    adopted
+}
+
+// Support JSON data (basename -> raw JSON) for the offline fetch shim.
+pub fn support_resources(
+    root: str,
+) -> Vec<(str, str)> needs { std.sys.Fs } fails { std.sys.IoError, HarnessError } {
+    let resources: Vec<(str, str)> = []
+    for entry in wpt_entries(root.clone())? {
+        if entry.kind != "support" || !entry.path.ends_with(".json") {
+            continue
+        }
+        let path = path_join(wpt_root(root.clone()), entry.path.clone())
+        let text = std.sys.Fs.read_text(path)?
+        resources.push((path_file_name(entry.path.clone()), text))
+    }
+    resources.sort_by { a, b => std.text.cmp(a.0, b.0) }
+    resources
+}
+
+// Support JavaScript (WPT resources/*.js) injected before a fixture's own
+// scripts.
+pub fn support_scripts(
+    root: str,
+) -> Vec<(str, str)> needs { std.sys.Fs } fails { std.sys.IoError, HarnessError } {
+    let scripts: Vec<(str, str)> = []
+    for entry in wpt_entries(root.clone())? {
+        if entry.kind != "support" || !entry.path.ends_with(".js") {
+            continue
+        }
+        let path = path_join(wpt_root(root.clone()), entry.path.clone())
+        let text = std.sys.Fs.read_text(path)?
+        scripts.push((entry.path.clone(), text))
+    }
+    scripts.sort_by { a, b => std.text.cmp(a.0, b.0) }
+    scripts
+}
+
+// Support scripts actually referenced by one fixture's HTML source.
+pub fn support_scripts_for(
+    root: str,
+    html: str,
+) -> Vec<(str, str)> needs { std.sys.Fs } fails { std.sys.IoError, HarnessError } {
+    let out: Vec<(str, str)> = []
+    for pair in support_scripts(root)? {
+        let name = path_file_name(pair.0.clone())
+        if html.contains(name.clone()) {
+            out.push(pair)
+        }
+    }
+    out
+}
+
+// All directories with adopted fixtures, sorted for deterministic reports.
+pub fn adopted_dirs(root: str) -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError, HarnessError } {
+    let dirs: Vec<str> = []
+    for entry in wpt_entries(root)? {
+        if entry.kind == "testharness" {
+            dirs.push(entry.dir.clone())
+        }
+    }
+    sorted_unique(dirs)
+}
+
+// Sum of the manifest's adopted subtest counts for one suite. The oracle
+// swallows manifest errors and returns 0; here the error is propagated so an
+// unreadable manifest can never look like an empty suite.
+pub fn expected_subtests(root: str, dir: str) -> u64 needs { std.sys.Fs } fails { std.sys.IoError, HarnessError } {
+    let entries = wpt_entries(root)?
+    let total: u64 = 0
+    for entry in entries {
+        if entry.dir == dir && entry.kind == "testharness" {
+            total += entry.subtest_count_expected
+        }
+    }
+    total
+}

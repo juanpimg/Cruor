@@ -1,0 +1,378 @@
+namespace megi_webview
+
+// Real-time streaming `<video>` controller: bounded decode sessions,
+// clock-synced frame cadence, audio sample drainage, seeking, quality
+// switching.
+//
+// Ported from crates/webview/src/media_stream.rs. The decode session is the
+// `media_session.blood` contract. Rust implements `Drop` to stop it; Blood has
+// no destructors, so the host calls `stop` (NOTES.md).
+
+pub const AUDIO_LEAD_SECS: f64 = 0.25
+pub const STREAM_SAMPLE_RATE: u32 = 48_000
+pub const STREAM_CHANNELS: u16 = 2
+
+// Streaming audio commands delivered to the shell.
+@derive(Eq)
+pub enum AudioStreamCommand {
+    Reset { sample_rate: u32, channels: u16 },
+    Samples(Vec<f32>),
+    Pause,
+    Resume,
+    Stop,
+}
+
+// Manages real-time playback for a single `<video>` element.
+pub struct LiveStreamController {
+    pub node_id: u64
+    pub source: StreamingMediaSource
+    session: Option<StreamMediaSession>
+    pending_frame: Option<StreamVideoFrame>
+    pub playing: bool
+    pub muted: bool
+    pub volume: f32
+    pub current_time_secs: f64
+    needs_redraw: bool
+    pending_audio: Vec<AudioStreamCommand>
+}
+
+// Creates an auto-playing controller bound to `node_id` and `source`.
+pub fn LiveStreamController.new(node_id: u64, source: StreamingMediaSource) -> LiveStreamController {
+    let start_secs = source.start_secs.max(0.0)
+    LiveStreamController {
+        node_id,
+        source,
+        session: .None,
+        pending_frame: .None,
+        playing: true,
+        muted: false,
+        volume: 1.0,
+        current_time_secs: start_secs,
+        needs_redraw: false,
+        pending_audio: [],
+    }
+}
+
+pub fn LiveStreamController.is_active(c: LiveStreamController) -> bool {
+    c.playing || c.needs_redraw
+}
+
+pub fn LiveStreamController.clear_redraw(mut c: LiveStreamController) {
+    c.needs_redraw = false
+}
+
+pub fn LiveStreamController.active_quality_label(c: LiveStreamController) -> str {
+    let label = ""
+    if c.source.active_quality_index < c.source.qualities.len() {
+        label = c.source.qualities[c.source.active_quality_index].label.clone()
+    }
+    label
+}
+
+pub fn LiveStreamController.has_multiple_qualities(c: LiveStreamController) -> bool {
+    c.source.qualities.len() > 1
+}
+
+pub fn LiveStreamController.hud_state(c: LiveStreamController, fullscreen: bool) -> VideoHudState {
+    VideoHudState {
+        playing: c.playing,
+        muted: c.muted,
+        volume: c.volume,
+        current_secs: c.current_time_secs,
+        duration_secs: c.source.duration_secs,
+        quality_label: LiveStreamController.active_quality_label(c),
+        fullscreen,
+    }
+}
+
+pub fn LiveStreamController.take_audio_commands(mut c: LiveStreamController) -> Vec<AudioStreamCommand> {
+    if c.pending_audio.len() == 0 { return [] }
+    let out = c.pending_audio.clone()
+    c.pending_audio.clear()
+    out
+}
+
+// Executes a pointer HUD action: `(optional replacement frame, toggle fullscreen)`.
+pub fn LiveStreamController.apply_action(
+    mut c: LiveStreamController,
+    action: VideoControlAction,
+) -> (Option<UploadedVideoFrame>, bool) {
+    match action {
+        .TogglePlayPause => {
+            LiveStreamController.toggle_play_pause(mut c)
+            (.None, false)
+        }
+        .SeekFraction(frac) => {
+            let target = c.source.duration_secs * frac
+            (LiveStreamController.seek_to(mut c, target), false)
+        }
+        .ToggleMute => {
+            LiveStreamController.toggle_mute(mut c)
+            (.None, false)
+        }
+        .SetVolume(volume) => {
+            LiveStreamController.set_volume(mut c, volume)
+            (.None, false)
+        }
+        .CycleQuality => (LiveStreamController.cycle_quality(mut c), false),
+        .ToggleFullscreen => (.None, true),
+    }
+}
+
+// Executes a keyboard shortcut: `(handled, optional frame, toggle fullscreen)`.
+pub fn LiveStreamController.apply_key(
+    mut c: LiveStreamController,
+    key: str,
+    is_fullscreen: bool,
+) -> (bool, Option<UploadedVideoFrame>, bool) {
+    match key {
+        " " | "Spacebar" | "k" | "K" => {
+            LiveStreamController.toggle_play_pause(mut c)
+            (true, .None, false)
+        }
+        "j" | "J" => (true, LiveStreamController.seek_to(mut c, c.current_time_secs - 10.0), false),
+        "l" | "L" => (true, LiveStreamController.seek_to(mut c, c.current_time_secs + 10.0), false),
+        "ArrowLeft" => (true, LiveStreamController.seek_to(mut c, c.current_time_secs - 5.0), false),
+        "ArrowRight" => (true, LiveStreamController.seek_to(mut c, c.current_time_secs + 5.0), false),
+        "m" | "M" => {
+            LiveStreamController.toggle_mute(mut c)
+            (true, .None, false)
+        }
+        "f" | "F" => (true, .None, true),
+        "Escape" if is_fullscreen => (true, .None, true),
+        "ArrowUp" if is_fullscreen => {
+            LiveStreamController.set_volume(mut c, c.volume + 0.1)
+            (true, .None, false)
+        }
+        "ArrowDown" if is_fullscreen => {
+            LiveStreamController.set_volume(mut c, c.volume - 0.1)
+            (true, .None, false)
+        }
+        digit_key if digit_key.len() == 1 && is_ascii_digit(digit_key.byte(0)) => {
+            let digit = (digit_key.byte(0) - '0').to_f64()
+            let target = c.source.duration_secs * (digit * 0.1)
+            (true, LiveStreamController.seek_to(mut c, target), false)
+        }
+        _ => (false, .None, false),
+    }
+}
+
+pub fn LiveStreamController.stop(mut c: LiveStreamController) {
+    let current = c.session.clone()
+    match current {
+        .Some(mut session) => StreamMediaSession.stop(mut session),
+        .None => {}
+    }
+    c.session = .None
+    c.pending_frame = .None
+    c.pending_audio.push(.Stop)
+}
+
+pub fn LiveStreamController.toggle_play_pause(mut c: LiveStreamController) {
+    c.playing = !c.playing
+    c.needs_redraw = true
+    if c.playing {
+        c.pending_audio.push(.Resume)
+    } else {
+        c.pending_audio.push(.Pause)
+    }
+}
+
+pub fn LiveStreamController.toggle_mute(mut c: LiveStreamController) {
+    c.muted = !c.muted
+    c.needs_redraw = true
+}
+
+pub fn LiveStreamController.set_volume(mut c: LiveStreamController, volume: f32) {
+    let clamped = if volume.is_finite() { volume.clamp(0.0, 1.0) } else { 1.0 }
+    c.volume = clamped
+    c.muted = clamped <= 0.005
+    c.needs_redraw = true
+}
+
+// Seeks to `target_secs`, restarting the stream and resetting audio.
+pub fn LiveStreamController.seek_to(
+    mut c: LiveStreamController,
+    target_secs: f64,
+) -> Option<UploadedVideoFrame> {
+    let max_t = if c.source.duration_secs > 0.0 {
+        c.source.duration_secs.max(0.0)
+    } else {
+        std.f64.MAX
+    }
+    let clamped = if target_secs.is_finite() {
+        target_secs.clamp(0.0, max_t)
+    } else {
+        0.0
+    }
+    c.current_time_secs = clamped
+    c.needs_redraw = true
+    LiveStreamController.restart_session(mut c, clamped, true)
+}
+
+// Cycles to the next resolution without losing the playback timestamp.
+pub fn LiveStreamController.cycle_quality(mut c: LiveStreamController) -> Option<UploadedVideoFrame> {
+    if c.source.qualities.len() <= 1 { return .None }
+    let next_idx = (c.source.active_quality_index + 1) % c.source.qualities.len()
+    c.source.active_quality_index = next_idx
+    let quality = c.source.qualities[next_idx].clone()
+    c.source.video_url = quality.video_url.clone()
+    c.source.audio_url = quality.audio_url.clone()
+    c.source.fps = quality.fps.clamp(15, 60).to_f64()
+    c.needs_redraw = true
+    LiveStreamController.restart_session(mut c, c.current_time_secs, true)
+}
+
+// Advances the clock, drains synced video/audio and returns any new frame.
+pub fn LiveStreamController.tick(
+    mut c: LiveStreamController,
+    dt_secs: f64,
+) -> (Option<UploadedVideoFrame>, bool) {
+    let hud_dirty = c.needs_redraw
+    c.needs_redraw = false
+
+    if !c.playing {
+        return (.None, hud_dirty)
+    }
+
+    if c.session is .None {
+        let first = LiveStreamController.restart_session(mut c, c.current_time_secs, false)
+        return (first, hud_dirty)
+    }
+
+    if dt_secs.is_finite() && dt_secs > 0.0 {
+        let next = c.current_time_secs + dt_secs
+        c.current_time_secs = if c.source.duration_secs > 0.0 {
+            next.min(c.source.duration_secs)
+        } else {
+            next
+        }
+    }
+
+    let target_t = c.current_time_secs
+    let latest_due: Option<StreamVideoFrame> = .None
+
+    let pending = c.pending_frame.clone()
+    match pending {
+        .Some(frame) => {
+            if frame.pts_secs <= target_t + 0.016 {
+                latest_due = .Some(frame)
+                c.pending_frame = .None
+            }
+        }
+        .None => {}
+    }
+
+    let current_session = c.session.clone()
+    match current_session {
+        .Some(mut session) => {
+            if c.pending_frame is .None {
+                loop {
+                    match StreamMediaSession.try_recv_frame(mut session) {
+                        .Some(frame) => {
+                            if frame.pts_secs <= target_t + 0.016 {
+                                latest_due = .Some(frame)
+                            } else {
+                                c.pending_frame = .Some(frame)
+                                break
+                            }
+                        }
+                        .None => break,
+                    }
+                }
+            }
+
+            let gain = if c.muted { 0.0 } else { c.volume.clamp(0.0, 1.0) }
+            for chunk in StreamMediaSession.drain_audio_until(mut session, target_t + AUDIO_LEAD_SECS) {
+                if chunk.samples.len() > 0 {
+                    let adjusted = chunk.samples.clone()
+                    if gain <= 0.001 {
+                        for i in 0..adjusted.len() { adjusted[i] = 0.0 }
+                    } else if (gain - 1.0).abs() > 0.01 {
+                        for i in 0..adjusted.len() { adjusted[i] *= gain }
+                    }
+                    c.pending_audio.push(.Samples(adjusted))
+                }
+            }
+
+            if StreamMediaSession.is_video_eof(session)
+                && c.pending_frame is .None
+                && latest_due is .None
+                && c.source.duration_secs > 0.0
+                && c.current_time_secs >= c.source.duration_secs - 0.1
+            {
+                c.playing = false
+                c.needs_redraw = true
+            }
+            c.session = .Some(session)
+        }
+        .None => {}
+    }
+
+    let uploaded = match latest_due {
+        .Some(frame) => UploadedVideoFrame.new(frame.width, frame.height, frame.pts_secs, frame.rgba),
+        .None => .None,
+    }
+    let updated = match uploaded {
+        .Some(_) => true,
+        .None => hud_dirty,
+    }
+    (uploaded, updated)
+}
+
+fn LiveStreamController.restart_session(
+    mut c: LiveStreamController,
+    start_secs: f64,
+    wait_initial: bool,
+) -> Option<UploadedVideoFrame> {
+    let current = c.session.clone()
+    match current {
+        .Some(mut old) => StreamMediaSession.stop(mut old),
+        .None => {}
+    }
+    c.session = .None
+    c.pending_frame = .None
+    c.pending_audio.push(.Reset { sample_rate: STREAM_SAMPLE_RATE, channels: STREAM_CHANNELS })
+    if !c.playing {
+        c.pending_audio.push(.Pause)
+    }
+
+    let config = StreamMediaConfig {
+        video_source: c.source.video_url.clone(),
+        audio_source: c.source.audio_url.clone(),
+        start_secs,
+        target_width: c.source.width.max(320),
+        target_height: c.source.height.max(180),
+        fps: c.source.fps,
+        user_agent: .None,
+    }
+    let session = match StreamMediaSession.start(config) {
+        .Ok(session) => session,
+        .Err(_) => return .None,
+    }
+    let initial = if wait_initial {
+        match StreamMediaSession.recv_frame_timeout(mut session, 1500) {
+            .Some(frame) => UploadedVideoFrame.new(frame.width, frame.height, frame.pts_secs, frame.rgba),
+            .None => .None,
+        }
+    } else {
+        match StreamMediaSession.try_recv_frame(mut session) {
+            .Some(frame) => UploadedVideoFrame.new(frame.width, frame.height, frame.pts_secs, frame.rgba),
+            .None => .None,
+        }
+    }
+    if c.playing {
+        let gain = if c.muted { 0.0 } else { c.volume.clamp(0.0, 1.0) }
+        for chunk in StreamMediaSession.drain_audio_until(mut session, start_secs + AUDIO_LEAD_SECS) {
+            let adjusted = chunk.samples.clone()
+            if gain <= 0.001 {
+                for i in 0..adjusted.len() { adjusted[i] = 0.0 }
+            } else if (gain - 1.0).abs() > 0.01 {
+                for i in 0..adjusted.len() { adjusted[i] *= gain }
+            }
+            c.pending_audio.push(.Samples(adjusted))
+        }
+    }
+    c.session = .Some(session)
+    initial
+}

@@ -1,0 +1,186 @@
+namespace megi
+
+// Entropy-coded pixel decoding for WebP lossless (RFC 9649 §3.6-3.8): the
+// colour cache, prefix-code groups, meta prefix image and LZ77 backward
+// references with the 120-entry plane-distance mapping.
+
+// RFC 9649 §3.8.2.2: maps a plane code to (x, y) offsets around the pixel,
+// encoded as y in the high nibble and 8 - x in the low nibble.
+const WEBP_CODE_TO_PLANE: [u8; 120] = [
+    0x18, 0x07, 0x17, 0x19, 0x28, 0x06, 0x27, 0x29, 0x16, 0x1a, 0x26, 0x2a, 0x38, 0x05, 0x37, 0x39,
+    0x15, 0x1b, 0x36, 0x3a, 0x25, 0x2b, 0x48, 0x04, 0x47, 0x49, 0x14, 0x1c, 0x35, 0x3b, 0x46, 0x4a,
+    0x24, 0x2c, 0x58, 0x45, 0x4b, 0x34, 0x3c, 0x03, 0x57, 0x59, 0x13, 0x1d, 0x56, 0x5a, 0x23, 0x2d,
+    0x44, 0x4c, 0x55, 0x5b, 0x33, 0x3d, 0x68, 0x02, 0x67, 0x69, 0x12, 0x1e, 0x66, 0x6a, 0x22, 0x2e,
+    0x54, 0x5c, 0x43, 0x4d, 0x65, 0x6b, 0x32, 0x3e, 0x78, 0x01, 0x77, 0x79, 0x53, 0x5d, 0x11, 0x1f,
+    0x64, 0x6c, 0x42, 0x4e, 0x76, 0x7a, 0x21, 0x2f, 0x75, 0x7b, 0x31, 0x3f, 0x63, 0x6d, 0x52, 0x5e,
+    0x00, 0x74, 0x7c, 0x41, 0x4f, 0x10, 0x20, 0x62, 0x6e, 0x30, 0x73, 0x7d, 0x51, 0x5f, 0x40, 0x72,
+    0x7e, 0x61, 0x6f, 0x50, 0x71, 0x7f, 0x60, 0x70,
+]
+
+// Hash table of recently seen ARGB values (RFC 9649 §3.6).
+struct WebpCache { active: bool, bits: u64, shift: u64, colors: Vec<u32> }
+
+// One prefix-code set: green also codes lengths and cache indices.
+struct WebpGroup { green: WebpHuff, red: WebpHuff, blue: WebpHuff, alpha: WebpHuff, distance: WebpHuff }
+
+struct WebpGroups { codes: Vec<WebpGroup> }
+
+// Groups a pixel to its prefix-code group when a meta prefix image is present.
+struct WebpMeta { present: bool, width: u64, groups: Vec<u16> }
+
+priv fn webp_read_color_cache(mut br: WebpBits, data: [u8]) -> WebpCache fails { Bad } {
+    if webp_bits_read(mut br, data, 1)? == 0 {
+        return WebpCache { active: false, bits: 0, shift: 0, colors: Vec.new<u32>() }
+    }
+    let bits = webp_bits_read(mut br, data, 4)?
+    if bits < 1 || bits > 11 { fail Bad { at: br.pos / 8 } }
+    let size = 1u64 << bits
+    let colors: Vec<u32> = Vec.with_capacity(size)
+    let i: u64 = 0
+    while i < size {
+        colors.push(0)
+        i += 1
+    }
+    WebpCache { active: true, bits, shift: 32 - bits, colors }
+}
+
+priv fn webp_cache_bits(c: WebpCache) -> u64 {
+    if c.active { c.bits } else { 0 }
+}
+
+// The hash is libwebp's: multiply by a constant and keep the top `bits` bits.
+// The product is computed in u64 so it never overflows (u32 would wrap).
+priv fn webp_cache_insert(mut c: WebpCache, argb: u32) {
+    if !c.active { return }
+    let size = 1u64 << c.bits
+    let key = ((argb.to_u64() * 0x1e35a7bd) >> c.shift) & (size - 1)
+    c.colors[key] = argb
+}
+
+priv fn webp_read_groups(mut br: WebpBits, data: [u8], cache_bits: u64, count: u64) -> WebpGroups fails { Bad } {
+    if count == 0 || count > 256 { fail Bad { at: br.pos / 8 } }
+    let cache_alphabet: u64 = 0
+    if cache_bits > 0 { cache_alphabet = 1u64 << cache_bits }
+    let green_alphabet = 280 + cache_alphabet
+    let codes: Vec<WebpGroup> = Vec.with_capacity(count)
+    let i: u64 = 0
+    while i < count {
+        let green = webp_read_huffman(mut br, data, green_alphabet)?
+        let red = webp_read_huffman(mut br, data, 256)?
+        let blue = webp_read_huffman(mut br, data, 256)?
+        let alpha = webp_read_huffman(mut br, data, 256)?
+        let distance = webp_read_huffman(mut br, data, 40)?
+        codes.push(WebpGroup { green, red, blue, alpha, distance })
+        i += 1
+    }
+    WebpGroups { codes }
+}
+
+// RFC 9649 §3.8.2.1: prefix code -> copy length / distance code.
+priv fn webp_get_copy_value(prefix: u64, mut br: WebpBits, data: [u8]) -> u64 fails { Bad } {
+    if prefix < 4 { return prefix + 1 }
+    let extra = (prefix - 2) >> 1
+    let offset = (2 + (prefix & 1)) << extra
+    offset + webp_bits_read(mut br, data, extra)? + 1
+}
+
+// RFC 9649 §3.8.2.2: plane code -> backward distance.
+priv fn webp_plane_code_to_distance(width: u64, plane_code: u64) -> u64 {
+    if plane_code == 0 { return 1 }
+    if plane_code > 120 { return plane_code - 120 }
+    let dist_code = WEBP_CODE_TO_PLANE[plane_code - 1].to_u64()
+    let yoffset = (dist_code >> 4).to_i64()
+    let xoffset = 8u64.to_i64() - (dist_code & 0xf).to_i64()
+    let distance = yoffset * width.to_i64() + xoffset
+    if distance < 1 { 1 } else { distance.to_u64() }
+}
+
+// Decodes `width * height` ARGB pixels (RFC 9649 §3.8).
+priv fn webp_decode_pixels(mut br: WebpBits, data: [u8], width: u64, height: u64, groups: WebpGroups, meta: WebpMeta, prefix_bits: u64, mut cache: WebpCache) -> Vec<u32> fails { Bad } {
+    if width == 0 || height == 0 { fail Bad { at: 0 } }
+    if width * height > MAX_PIXELS { fail Bad { at: 0 } }
+    let count = width * height
+    let out: Vec<u32> = Vec.with_capacity(count)
+    while out.len() < count {
+        let group_index: u64 = 0
+        if meta.present {
+            let x = out.len() % width
+            let y = out.len() / width
+            let mi = (y >> prefix_bits) * meta.width + (x >> prefix_bits)
+            if mi >= meta.groups.len() { fail Bad { at: br.pos / 8 } }
+            group_index = meta.groups[mi].to_u64()
+        }
+        if group_index >= groups.codes.len() { fail Bad { at: br.pos / 8 } }
+        let group = groups.codes[group_index]
+        let green = webp_huff_decode(group.green, mut br, data)?.to_u64()
+        if green < 256 {
+            let red = webp_huff_decode(group.red, mut br, data)?.to_u32()
+            let blue = webp_huff_decode(group.blue, mut br, data)?.to_u32()
+            let alpha = webp_huff_decode(group.alpha, mut br, data)?.to_u32()
+            let argb = (alpha << 24) | (red << 16) | (green.to_u32() << 8) | blue
+            out.push(argb)
+            webp_cache_insert(mut cache, argb)
+        } else if green < 280 {
+            let length = webp_get_copy_value(green - 256, mut br, data)?
+            if length == 0 { fail Bad { at: br.pos / 8 } }
+            let distance_symbol = webp_huff_decode(group.distance, mut br, data)?.to_u64()
+            let distance_code = webp_get_copy_value(distance_symbol, mut br, data)?
+            let distance = webp_plane_code_to_distance(width, distance_code)
+            if distance > out.len() { fail Bad { at: br.pos / 8 } }
+            if length > count - out.len() { fail Bad { at: br.pos / 8 } }
+            let k: u64 = 0
+            while k < length {
+                let value = out[out.len() - distance]
+                out.push(value)
+                webp_cache_insert(mut cache, value)
+                k += 1
+            }
+        } else {
+            let index = green - 280
+            if !cache.active { fail Bad { at: br.pos / 8 } }
+            if index >= cache.colors.len() { fail Bad { at: br.pos / 8 } }
+            let value = cache.colors[index]
+            out.push(value)
+            webp_cache_insert(mut cache, value)
+        }
+    }
+    out
+}
+
+// An entropy-coded image used by a transform or by the meta prefix image.
+priv fn webp_decode_entropy_image(mut br: WebpBits, data: [u8], width: u64, height: u64) -> Vec<u32> fails { Bad } {
+    if width == 0 || height == 0 { fail Bad { at: br.pos / 8 } }
+    if width * height > MAX_PIXELS { fail Bad { at: br.pos / 8 } }
+    let cache = webp_read_color_cache(mut br, data)?
+    let groups = webp_read_groups(mut br, data, webp_cache_bits(cache), 1)?
+    let meta = WebpMeta { present: false, width: 0, groups: Vec.new<u16>() }
+    webp_decode_pixels(mut br, data, width, height, groups, meta, 0, mut cache)?
+}
+
+// The main image: optional colour cache, optional meta prefix image and the
+// prefix-code groups, then the pixels (RFC 9649 §3.7.1).
+priv fn webp_decode_main_pixels(mut br: WebpBits, data: [u8], width: u64, height: u64) -> Vec<u32> fails { Bad } {
+    let cache = webp_read_color_cache(mut br, data)?
+    let has_meta = webp_bits_read(mut br, data, 1)?
+    let meta = WebpMeta { present: false, width: 0, groups: Vec.new<u16>() }
+    let prefix_bits: u64 = 0
+    let group_count: u64 = 1
+    if has_meta == 1 {
+        prefix_bits = webp_bits_read(mut br, data, 3)? + 2
+        let tile = 1u64 << prefix_bits
+        let meta_width = (width + tile - 1) / tile
+        let meta_height = (height + tile - 1) / tile
+        let meta_pixels = webp_decode_entropy_image(mut br, data, meta_width, meta_height)?
+        let max_group: u64 = 0
+        for p in meta_pixels {
+            let g = ((p >> 8) & 0xffff).to_u64()
+            if g > max_group { max_group = g }
+            meta.groups.push(g.to_u16())
+        }
+        group_count = max_group + 1
+        meta.present = true
+        meta.width = meta_width
+    }
+    let groups = webp_read_groups(mut br, data, webp_cache_bits(cache), group_count)?
+    webp_decode_pixels(mut br, data, width, height, groups, meta, prefix_bits, mut cache)?
+}

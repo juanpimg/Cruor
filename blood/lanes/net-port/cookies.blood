@@ -1,0 +1,383 @@
+namespace megi_net
+
+// HTTP cookies: types, limits, Set-Cookie parsing and RFC 6265 matching
+// helpers. Ported from crates/net/src/cookies.rs, cookies/types.rs and
+// cookies/parse.rs.
+//
+// Time is Unix seconds (i64) instead of `std::time::SystemTime`; the clock is
+// always an explicit argument (NOTES.md).
+
+// `SameSite` attribute (RFC 6265bis §4.1.2.7).
+@derive(Copy, Eq)
+pub enum SameSite { Strict, Lax, None }
+
+pub fn SameSite.parse(value: str) -> Option<SameSite> {
+    let text = value.trim()
+    if std.text.eq_ignore_ascii_case(text.clone(), "strict") {
+        Option.Some(SameSite.Strict)
+    } else if std.text.eq_ignore_ascii_case(text.clone(), "lax") {
+        Option.Some(SameSite.Lax)
+    } else if std.text.eq_ignore_ascii_case(text.clone(), "none") {
+        Option.Some(SameSite.None)
+    } else {
+        Option.None
+    }
+}
+
+pub fn SameSite.as_str(s: SameSite) -> str {
+    match s {
+        .Strict => "Strict",
+        .Lax => "Lax",
+        .None => "None",
+    }
+}
+
+// Approximate site context of a request used to enforce SameSite.
+@derive(Copy, Eq)
+pub enum RequestSite { SameSite, CrossSiteNavigation, CrossSiteSubresource }
+
+pub fn RequestSite.classify(
+    initiator: Url,
+    target: Url,
+    top_level_navigation: bool,
+) -> RequestSite {
+    if psl_same_site(initiator, target) {
+        RequestSite.SameSite
+    } else if top_level_navigation {
+        RequestSite.CrossSiteNavigation
+    } else {
+        RequestSite.CrossSiteSubresource
+    }
+}
+
+pub fn RequestSite.is_cross_site(s: RequestSite) -> bool { s != RequestSite.SameSite }
+
+pub const COOKIE_MAX_COOKIES: u64 = 4096
+pub const COOKIE_MAX_PER_DOMAIN: u64 = 180
+pub const COOKIE_MAX_BYTES: u64 = 4096
+// Header cap for the serialized Cookie request header.
+const COOKIE_MAX_HEADER_BYTES: u64 = 8192
+
+// A stored cookie (RFC 6265 §5.3 state).
+@derive(Eq)
+pub struct Cookie {
+    pub name: str,
+    pub value: str,
+    pub domain: str,
+    pub host_only: bool,
+    pub path: str,
+    pub secure: bool,
+    pub same_site: SameSite,
+    pub http_only: bool,
+    pub expires: Option<i64>,
+    pub created: u64,
+}
+
+pub fn Cookie.is_expired(c: Cookie, now: i64) -> bool {
+    match c.expires {
+        .Some(expires) => expires <= now,
+        .None => false,
+    }
+}
+
+// Errors while parsing Set-Cookie (invalid cookies are ignored by the jar).
+@derive(Eq)
+pub enum SetCookieError {
+    Empty,
+    EmptyName,
+    InvalidName(str),
+    InvalidValue,
+    InvalidDomain(str),
+    SameSiteNoneRequiresSecure,
+    PublicSuffixDomain(str),
+}
+
+pub fn SetCookieError.describe(e: SetCookieError) -> str {
+    match e {
+        .Empty => "empty Set-Cookie header",
+        .EmptyName => "Set-Cookie has an empty cookie name",
+        .InvalidName(name) => "invalid cookie name `${name}`",
+        .InvalidValue => "cookie value contains a control character",
+        .InvalidDomain(domain) => "invalid cookie domain `${domain}`",
+        .SameSiteNoneRequiresSecure => "SameSite=None requires the Secure attribute",
+        .PublicSuffixDomain(domain) => "cookie Domain `${domain}` is a public suffix",
+    }
+}
+
+// A parsed Set-Cookie header before jar scoping defaults.
+@derive(Eq)
+pub struct ParsedSetCookie {
+    pub name: str,
+    pub value: str,
+    pub domain: Option<str>,
+    pub path: Option<str>,
+    pub secure: bool,
+    pub same_site: SameSite,
+    pub http_only: bool,
+    pub expires: Option<i64>,
+}
+
+fn cookie_is_token_char(ch: u32) -> bool {
+    let alnum = (ch >= 48 && ch <= 57) || (ch >= 65 && ch <= 90) || (ch >= 97 && ch <= 122)
+    if alnum {
+        return true
+    }
+    ch == 33 || ch == 35 || ch == 36 || ch == 37 || ch == 38 || ch == 39
+        || ch == 42 || ch == 43 || ch == 45 || ch == 46 || ch == 94 || ch == 95
+        || ch == 96 || ch == 124 || ch == 126
+}
+
+pub fn is_valid_cookie_name(name: str) -> bool {
+    if name.len() == 0 {
+        return false
+    }
+    for ch in name.chars() {
+        if !cookie_is_token_char(ch) {
+            return false
+        }
+    }
+    true
+}
+
+// Signed decimal i64; rejects '+' and anything past the i64 range.
+fn cookie_parse_i64(text: str) -> Option<i64> {
+    if text.len() == 0 {
+        return Option.None
+    }
+    let negative = text.byte(0) == 45
+    let start: u64 = if negative { 1 } else { 0 }
+    if start >= text.len() {
+        return Option.None
+    }
+    let limit: u64 = if negative { 9223372036854775808 } else { 9223372036854775807 }
+    let magnitude: u64 = 0
+    let i = start
+    while i < text.len() {
+        let b = text.byte(i)
+        if b < 48 || b > 57 {
+            return Option.None
+        }
+        let digit = (b - 48).to_u64()
+        if magnitude > (limit - digit) / 10 {
+            return Option.None
+        }
+        magnitude = magnitude * 10 + digit
+        i += 1
+    }
+    if negative {
+        if magnitude == 9223372036854775808 {
+            Option.Some(-9223372036854775807 - 1)
+        } else {
+            Option.Some(-magnitude.to_i64())
+        }
+    } else {
+        Option.Some(magnitude.to_i64())
+    }
+}
+
+// Parses one Set-Cookie header against the request URL (RFC 6265 §5.3 checks
+// that need no clock beyond `now`).
+pub fn parse_set_cookie(
+    set_cookie: str,
+    request_url: Url,
+    now: i64,
+) -> ParsedSetCookie fails { SetCookieError } {
+    let header = set_cookie.trim()
+    if header.len() == 0 {
+        fail SetCookieError.Empty
+    }
+    let segments: Vec<str> = []
+    for segment in header.split(";") {
+        segments.push(segment)
+    }
+    if segments.len() == 0 {
+        fail SetCookieError.Empty
+    }
+    let pair = segments[0].clone()
+    let raw_name = ""
+    let raw_value = ""
+    match url_split_once(pair.clone(), 61) {
+        .Some(split) => {
+            raw_name = split.0.trim()
+            raw_value = split.1.trim()
+        }
+        // RFC 6265bis §5.6: a pair without `=` is a cookie with an empty value.
+        .None => raw_name = pair.trim(),
+    }
+    if raw_name.len() == 0 {
+        fail SetCookieError.EmptyName
+    }
+    if !is_valid_cookie_name(raw_name.clone()) {
+        fail SetCookieError.InvalidName(raw_name)
+    }
+    // A bare CR/LF would be echoed into the Cookie request header later.
+    let i: u64 = 0
+    while i < raw_value.len() {
+        let b = raw_value.byte(i)
+        if b < 32 || b == 127 {
+            fail SetCookieError.InvalidValue
+        }
+        i += 1
+    }
+    let parsed = ParsedSetCookie {
+        name: raw_name,
+        value: raw_value,
+        domain: Option.None,
+        path: Option.None,
+        secure: false,
+        http_only: false,
+        same_site: SameSite.Lax,
+        expires: Option.None,
+    }
+    let max_age: Option<i64> = Option.None
+    let expires: Option<i64> = Option.None
+    let index: u64 = 1
+    while index < segments.len() {
+        let attribute = segments[index].clone().trim()
+        index += 1
+        if attribute.len() == 0 {
+            continue
+        }
+        let attribute_name = ""
+        let attribute_value = ""
+        match url_split_once(attribute.clone(), 61) {
+            .Some(split) => {
+                attribute_name = split.0.trim()
+                attribute_value = split.1.trim()
+            }
+            .None => attribute_name = attribute,
+        }
+        if std.text.eq_ignore_ascii_case(attribute_name.clone(), "expires") {
+            match http_parse_date(attribute_value.clone()) {
+                .Some(instant) => expires = Option.Some(instant),
+                .None => {
+                    // Pre-epoch dates mean "already expired" (#1291).
+                    let tokens: Vec<str> = []
+                    for token in attribute_value.split(" ") {
+                        if token.len() > 0 {
+                            tokens.push(token)
+                        }
+                    }
+                    if tokens.len() > 3 {
+                        match std.num.parse_u64(tokens[3].clone()) {
+                            .Some(year) => expires = Option.Some(0),
+                            .None => {}
+                        }
+                    }
+                }
+            }
+        } else if std.text.eq_ignore_ascii_case(attribute_name.clone(), "max-age") {
+            // RFC 6265 §5.3: invalid Max-Age is ignored (fall back to Expires).
+            let trimmed = attribute_value.trim()
+            if !trimmed.starts_with("+") {
+                match cookie_parse_i64(trimmed) {
+                    .Some(seconds) => {
+                        // unsigned_abs equivalent: i64.MIN must not overflow.
+                        let delta: u64 = if seconds < 0 {
+                            (-(seconds + 1)).to_u64() + 1
+                        } else {
+                            seconds.to_u64()
+                        }
+                        if seconds > 0 {
+                            let room = 9223372036854775807 - now
+                            if delta > room.to_u64() {
+                                max_age = Option.Some(9223372036854775807)
+                            } else {
+                                max_age = Option.Some(now + delta.to_i64())
+                            }
+                        } else {
+                            max_age = Option.Some(now)
+                        }
+                    }
+                    .None => {}
+                }
+            }
+        } else if std.text.eq_ignore_ascii_case(attribute_name.clone(), "domain") {
+            // RFC 6265 §5.3 step 5: ignore Domain entirely for IP request hosts.
+            if !psl_is_ip_host(request_url.host_for_dns()) {
+                let domain = cookie_trim_leading_dots(attribute_value.clone())
+                if domain.len() == 0 {
+                    fail SetCookieError.InvalidDomain(attribute_value)
+                }
+                if !domain_matches(url_lower(request_url.host()), domain.clone()) {
+                    fail SetCookieError.InvalidDomain(attribute_value)
+                }
+                if psl_is_public_suffix(domain.clone()) {
+                    fail SetCookieError.PublicSuffixDomain(domain)
+                }
+                parsed.domain = Option.Some(domain)
+            }
+        } else if std.text.eq_ignore_ascii_case(attribute_name.clone(), "path") {
+            if attribute_value.starts_with("/") {
+                parsed.path = Option.Some(attribute_value)
+            }
+            // Non-absolute paths are ignored; the default path applies (#1263).
+        } else if std.text.eq_ignore_ascii_case(attribute_name.clone(), "secure") {
+            parsed.secure = true
+        } else if std.text.eq_ignore_ascii_case(attribute_name.clone(), "httponly") {
+            parsed.http_only = true
+        } else if std.text.eq_ignore_ascii_case(attribute_name.clone(), "samesite") {
+            match SameSite.parse(attribute_value) {
+                .Some(same_site) => parsed.same_site = same_site,
+                .None => {}
+            }
+        }
+    }
+    if parsed.same_site == SameSite.None && !parsed.secure {
+        fail SetCookieError.SameSiteNoneRequiresSecure
+    }
+    // Max-Age has precedence over Expires (RFC 6265 §5.3).
+    parsed.expires = match max_age {
+        .Some(instant) => Option.Some(instant),
+        .None => expires.clone(),
+    }
+    parsed
+}
+
+fn cookie_trim_leading_dots(value: str) -> str {
+    let start: u64 = 0
+    while start < value.len() && value.byte(start) == 46 {
+        start += 1
+    }
+    url_lower(value[start..].clone())
+}
+
+// Default cookie path for a request URL (RFC 6265 §5.1.4).
+pub fn default_cookie_path(url: Url) -> str {
+    let path = url.path()
+    if !path.starts_with("/") || path == "/" {
+        return "/"
+    }
+    let slash = url_rfind_byte(path.clone(), 47, path.len())
+    if slash == 0 || slash >= path.len() {
+        return "/"
+    }
+    path[0..slash].clone()
+}
+
+// RFC 6265 §5.1.3 domain matching (lowercase, no leading dot).
+pub fn domain_matches(host: str, domain: str) -> bool {
+    if host == domain {
+        return true
+    }
+    if host.ends_with(domain.clone()) {
+        let prefix_len = host.len() - domain.len()
+        if prefix_len > 0 && host.byte(prefix_len - 1) == 46 {
+            return true
+        }
+    }
+    false
+}
+
+// RFC 6265 §5.1.4 path matching.
+pub fn path_matches(request_path: str, cookie_path: str) -> bool {
+    if request_path == cookie_path {
+        return true
+    }
+    if !request_path.starts_with(cookie_path.clone()) {
+        return false
+    }
+    cookie_path.ends_with("/") || request_path.byte(cookie_path.len()) == 47
+}
+
+pub fn request_is_secure(url: Url) -> bool { url.scheme() == Scheme.Https }

@@ -1,0 +1,203 @@
+namespace megi_browser
+
+// Headless rendering and screenshot writing (no display server, no event loop).
+// Ported from crates/browser/src/headless.rs and headless/chrome_compact.rs.
+//
+// The render pipeline itself (megi_webview::render::render_url) lives in other
+// crates and lanes. This lane ports the headless API's data contracts, viewport
+// validation, accessibility entry point and the PNG-writing tail; the
+// `render_target*` entry points are engine seams documented in NOTES.md.
+
+// Metadata of a written screenshot.
+@derive(Eq)
+pub struct ScreenshotInfo {
+    // Output file path.
+    pub path: str,
+    // Image width in pixels.
+    pub width: u32,
+    // Image height in pixels.
+    pub height: u32,
+    // Size of the written PNG in bytes.
+    pub png_bytes: u64,
+}
+
+// Everything that can go wrong launching Megi or taking a headless screenshot.
+pub enum ShellError {
+    // Command-line usage error (CLI exits with code 2).
+    Usage(str),
+    // The render pipeline failed (bad URL, network error, limits, ...).
+    Render(megi_render.RenderError),
+    // Reading/writing a local file failed.
+    Io { path: str, reason: str },
+    // Window/event-loop/softbuffer setup failed (e.g. no display server).
+    Window(str),
+}
+
+pub fn ShellError.describe(e: ShellError) -> str {
+    match e {
+        .Usage(message) => message,
+        .Render(error) => "render error: ${megi_render.RenderError.describe(error)}",
+        .Io { path, reason } => "I/O error on ${path}: ${reason}",
+        .Window(message) => "window error: ${message}",
+    }
+}
+
+impl std.Show for ShellError {
+    fn show(x: Self, mut s: str) {
+        s.push(ShellError.describe(x))
+    }
+}
+
+// The render options the headless path actually reads.
+//
+// The oracle's RenderOptions also carries network, cookie and scripting
+// configuration; those fields belong to the render port and are not modeled
+// here (they are passed through untouched at integration).
+@derive(Eq)
+pub struct RenderOptions {
+    pub viewport: megi_webview.Viewport,
+    pub encode_png: bool,
+}
+
+pub fn RenderOptions.default() -> RenderOptions {
+    RenderOptions { viewport: megi_webview.Viewport.default(), encode_png: true }
+}
+
+pub fn RenderOptions.with_viewport(options: RenderOptions, viewport: megi_webview.Viewport) -> RenderOptions {
+    let mut next = options
+    next.viewport = viewport
+    next
+}
+
+// The fields of `megi_webview::render::RenderOutput` the headless API consumes.
+pub struct RenderOutput {
+    pub document: megi_core.Document,
+    pub document_url: megi_net.Url,
+    pub pixmap: megi_webview.Pixmap,
+    pub png: Vec<u8>,
+}
+
+// A validated render request: the pure half of `render_target_with_options`.
+pub struct RenderPlan {
+    pub input: str,
+    pub options: RenderOptions,
+}
+
+// Validates the viewport through megi_webview::Viewport (typed error instead of
+// a huge allocation) and folds it into the options. Rendering the plan is the
+// engine seam.
+pub fn render_plan(
+    input: str,
+    width: u32,
+    height: u32,
+    options: RenderOptions,
+) -> RenderPlan fails { ShellError } {
+    let viewport = match megi_webview.Viewport.new(width, height) {
+        .Ok(viewport) => viewport,
+        .Err(error) => fail ShellError.Render(error),
+    }
+    RenderPlan { input, options: RenderOptions.with_viewport(options, viewport) }
+}
+
+pub fn render_plan_with_default(
+    input: str,
+    width: u32,
+    height: u32,
+) -> RenderPlan fails { ShellError } {
+    render_plan(input, width, height, RenderOptions.default())
+}
+
+// Accessibility tree of a rendered document as JSON (#1516).
+pub fn accessibility_tree_of(document: megi_core.Document, root: megi_core.NodeId) -> str {
+    serialize(document, root)
+}
+
+// Renders an error page filled with white pixels (used by the window fallback).
+pub fn error_frame(width: u32, height: u32) -> Vec<u32> {
+    let len = expected_buffer_len(width, height) ?? 0
+    blank_frame(len)
+}
+
+// Writes raw bytes to a path, mapping I/O errors to ShellError::Io.
+//
+// The oracle writes a unique temporary and renames it; std.sys.Fs has no
+// rename, so this delegates to download_save.write_atomic (NOTES.md).
+pub fn write_bytes(path: str, bytes: Vec<u8>) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let _ = write_atomic(path, bytes)?
+}
+
+// Writes the PNG of a finished render to `path` and returns its metadata.
+pub fn save_screenshot(
+    output: RenderOutput,
+    path: str,
+) -> ScreenshotInfo needs { std.sys.Fs } fails { std.sys.IoError } {
+    let png = output.png.clone()
+    if png.len() == 0 {
+        fail std.sys.io(std.sys.IoKind.Invalid, "PNG encoding produced no bytes")
+    }
+    let written = write_atomic(path.clone(), png)?
+    ScreenshotInfo {
+        path,
+        width: output.pixmap.width,
+        height: output.pixmap.height,
+        png_bytes: written,
+    }
+}
+
+// The PNG bytes of a finished render (the oracle's `ensure_png` encoder is an
+// engine seam; a rendered output already carries them).
+pub fn png_of(output: RenderOutput) -> Vec<u8> {
+    output.png
+}
+
+test "render plan validates the viewport and folds it into the options" {
+    let plan = render_plan_with_default("data:text/html,<p>x</p>", 800, 600)?
+    assert plan.options.viewport.width == 800
+    assert plan.options.viewport.height == 600
+    assert plan.options.encode_png
+    let rejected = try render_plan_with_default("data:text/html,x", 9000, 10)
+    assert rejected.is_err()
+}
+
+test "error frame is blank white and hostile sizes are empty" {
+    let frame = error_frame(2, 2)
+    assert frame.len() == 4
+    for pixel in frame {
+        assert pixel == WHITE_0RGB
+    }
+    assert error_frame(4294967295, 4294967295).len() == 0
+}
+
+test "write bytes and save screenshot go through the filesystem capability" {
+    provide { std.sys.MemFs } {
+        let path = "/tmp/megi-headless/out.bin"
+        write_bytes(path.clone(), [1, 2, 3])?
+        assert std.sys.Fs.read(path.clone())? == [1, 2, 3]
+        let output = RenderOutput {
+            document: megi_core.Document.new(),
+            document_url: test_url("https://example.com/"),
+            pixmap: megi_webview.Pixmap.new(2, 1),
+            png: [0x89, 80, 78, 71],
+        }
+        let png_path = "/tmp/megi-headless/shot.png"
+        let info = save_screenshot(output, png_path.clone())?
+        assert info.path == png_path
+        assert info.png_bytes == 4
+        assert info.width == 2
+        assert info.height == 1
+        assert std.sys.Fs.read(png_path)? == [0x89, 80, 78, 71]
+    }
+}
+
+test "empty png is rejected before writing" {
+    provide { std.sys.MemFs } {
+        let output = RenderOutput {
+            document: megi_core.Document.new(),
+            document_url: test_url("https://example.com/"),
+            pixmap: megi_webview.Pixmap.new(1, 1),
+            png: [],
+        }
+        let saved = try save_screenshot(output, "/tmp/megi-headless/empty.png")
+        assert saved.is_err()
+    }
+}

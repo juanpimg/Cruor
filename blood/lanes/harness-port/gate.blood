@@ -1,0 +1,202 @@
+namespace megi_harness
+
+// Conformance-gate bookkeeping and CLI argument parsing.
+//
+// Ported from crates/test_harness/src/run.rs and main.rs: the parts that do
+// not need an engine. The oracle prints as it goes and exits; this port
+// accumulates the same messages in a GateState so a caller (the Blood CLI or
+// a test) decides what to do with them.
+
+// Which conformance section a result belongs to.
+@derive(Eq)
+pub enum SuiteKind {
+    Tokenizer,
+    Tree,
+    Serializer,
+}
+
+pub fn SuiteKind.name(kind: SuiteKind) -> str {
+    match kind {
+        .Tokenizer => "tokenizer".clone(),
+        .Tree => "tree".clone(),
+        .Serializer => "serializer".clone(),
+    }
+}
+
+// Parsed command line (`--summary` is the only mode without arguments).
+pub struct CliArgs {
+    pub verbose: bool,
+    pub strict: bool,
+    pub filter: Option<str>,
+    pub test262: bool,
+    pub test262_full: bool,
+    pub test262_filter: Option<str>,
+    pub test262_root: Option<str>,
+}
+
+// Value following `flag` on the command line, e.g. `--test262-filter addition`.
+pub fn flag_value(args: Vec<str>, flag: str) -> Option<str> {
+    let i: u64 = 0
+    while i < args.len() {
+        if args[i] == flag {
+            if i + 1 < args.len() {
+                return .Some(args[i + 1].clone())
+            }
+            return .None
+        }
+        i += 1
+    }
+    .None
+}
+
+pub fn parse_args(args: Vec<str>) -> CliArgs {
+    let verbose = false
+    let strict = false
+    let test262 = false
+    let test262_full = false
+    let filter: Option<str> = .None
+    for arg in args.clone() {
+        if arg == "--verbose" || arg == "-v" {
+            verbose = true
+        }
+        if arg == "--strict" {
+            strict = true
+        }
+        if arg == "--test262" || arg == "--test262-full" {
+            test262 = true
+        }
+        if arg == "--test262-full" {
+            test262_full = true
+        }
+    }
+    // First non-flag argument after the program name.
+    let skip: u64 = 1
+    while skip < args.len() {
+        let arg = args[skip].clone()
+        if !arg.starts_with("-") {
+            filter = .Some(arg)
+            break
+        }
+        skip += 1
+    }
+    CliArgs {
+        verbose,
+        strict,
+        filter,
+        test262,
+        test262_full,
+        test262_filter: flag_value(args.clone(), "--test262-filter".clone()),
+        test262_root: flag_value(args, "--test262-root".clone()),
+    }
+}
+
+// Accumulated gate verdict.
+pub struct GateState {
+    gate_failed: bool,
+    unknown_failures: Vec<str>,
+    known_failures_total: u64,
+}
+
+pub fn GateState.new() -> GateState {
+    GateState { gate_failed: false, unknown_failures: [], known_failures_total: 0 }
+}
+
+pub fn GateState.failed(state: GateState) -> bool {
+    state.gate_failed
+}
+
+pub fn GateState.unknown(state: GateState) -> Vec<str> {
+    state.unknown_failures.clone()
+}
+
+pub fn GateState.known(state: GateState) -> u64 {
+    state.known_failures_total
+}
+
+// One suite's pass/fail outcome. A filtered run does not require the exact
+// allowlist count; an unfiltered one does (a silently fixed or deleted case
+// must not leave a stale allowlist).
+pub fn GateState.record_suite(
+    mut state: GateState,
+    kind: SuiteKind,
+    file_name: str,
+    failed: u64,
+    allowed: u64,
+    filter_active: bool,
+) {
+    let known = if failed < allowed { failed } else { allowed }
+    state.known_failures_total += known
+    if failed > allowed || (!filter_active && failed != allowed) {
+        state.gate_failed = true
+        state.unknown_failures.push(
+            "${SuiteKind.name(kind)} ${file_name}: ${failed} failures (allowlisted: ${allowed})",
+        )
+    }
+}
+
+// A suite/file count that no longer matches the pinned constant (#1240).
+pub fn GateState.record_count(
+    mut state: GateState,
+    what: str,
+    expected: u64,
+    actual: u64,
+) {
+    if expected != actual {
+        state.gate_failed = true
+        state.unknown_failures.push("${what}: expected ${expected}, got ${actual}")
+    }
+}
+
+// A passing-run total that regressed.
+pub fn GateState.record_totals(
+    mut state: GateState,
+    what: str,
+    passed: u64,
+    runs: u64,
+    expected_passed: u64,
+    expected_runs: u64,
+) {
+    if passed != expected_passed || runs != expected_runs {
+        state.gate_failed = true
+        state.unknown_failures.push(
+            "${what}: expected ${expected_passed}/${expected_runs} passing, got ${passed}/${runs}",
+        )
+    }
+}
+
+// Parse-error annotations out of source order (no order-only allowlist).
+pub fn GateState.record_order_mismatch(
+    mut state: GateState,
+    file_name: str,
+    index: u64,
+    initial_state: str,
+) {
+    state.gate_failed = true
+    state.unknown_failures.push(
+        "tokenizer ${file_name} #${index} [${initial_state}]: parse errors out of source order",
+    )
+}
+
+// An annotation multiset difference that is not a documented gap (#1735).
+pub fn GateState.record_multiset_mismatch(
+    mut state: GateState,
+    file_name: str,
+    mismatches: u64,
+) {
+    if mismatches > 0 {
+        state.gate_failed = true
+        state.unknown_failures.push(
+            "tokenizer ${file_name}: ${mismatches} run(s) with parse-error annotations that differ (code/line/col multiset)",
+        )
+    }
+}
+
+// `--strict` treats even documented known failures as gate failures.
+pub fn GateState.apply_strict(mut state: GateState) {
+    if state.known_failures_total > 0 {
+        state.gate_failed = true
+        state.unknown_failures.push(
+            "strict mode: ${state.known_failures_total} allowlisted token/tree failure(s) are not tolerated",
+        )
+    }
+}

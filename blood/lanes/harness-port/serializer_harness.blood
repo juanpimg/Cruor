@@ -1,0 +1,332 @@
+namespace megi_harness
+
+// html5lib HTML-serializer fixture parsing, case running and suite loading.
+//
+// Second half of the port of crates/test_harness/src/serializer_harness/mod.rs;
+// serializer_types.blood holds the token model and options.
+
+// The oracle's `optional_string`: string or null, anything else is an error.
+fn optional_string(value: Option<JsonValue>) -> Option<str> fails { HarnessError } {
+    match value {
+        .None => .None,
+        .Some(v) => match v {
+            .Null => .None,
+            .Str(s) => .Some(s.clone()),
+            other => fail HarnessError.Fixture {
+                message: "expected a string or null, got ${JsonValue.encode(other)}",
+            },
+        },
+    }
+}
+
+fn parse_attrs(value: Option<JsonValue>) -> Vec<SerializerAttr> fails { HarnessError } {
+    let items = match value {
+        .None => return [],
+        .Some(v) => match v {
+            .Null => return [],
+            .Arr(items) => items,
+            // Legacy html5lib fixtures sometimes use {} for "no attributes".
+            .Obj(pairs) => {
+                if pairs.len() == 0 {
+                    return []
+                }
+                fail HarnessError.Fixture {
+                    message: "expected an attribute array or empty object, got ${JsonValue.encode(JsonValue.Obj(pairs))}",
+                }
+            }
+            other => fail HarnessError.Fixture {
+                message: "expected an attribute array or empty object, got ${JsonValue.encode(other)}",
+            },
+        },
+    }
+    let attrs: Vec<SerializerAttr> = Vec.with_capacity(items.len())
+    for item in items {
+        let pairs = match JsonValue.as_object(item.clone()) {
+            .Some(pairs) => pairs,
+            .None => fail HarnessError.Fixture {
+                message: "expected an attribute object, got ${JsonValue.encode(item)}",
+            },
+        }
+        let attr_ns = optional_string(json_member(pairs.clone(), "namespace"))?
+        let name = match json_member(pairs.clone(), "name") {
+            .Some(v) => match JsonValue.as_str(v) {
+                .Some(text) => text,
+                .None => fail HarnessError.Fixture {
+                    message: "attribute without a string name: ${JsonValue.encode(item)}",
+                },
+            },
+            .None => fail HarnessError.Fixture {
+                message: "attribute without a string name: ${JsonValue.encode(item)}",
+            },
+        }
+        let value = match json_member(pairs.clone(), "value") {
+            .Some(v) => match JsonValue.as_str(v) {
+                .Some(text) => text,
+                .None => fail HarnessError.Fixture {
+                    message: "attribute ${name} without a string value",
+                },
+            },
+            .None => fail HarnessError.Fixture {
+                message: "attribute ${name} without a string value",
+            },
+        }
+        attrs.push(SerializerAttr { r#namespace: attr_ns, name, value })
+    }
+    // html5lib's test loader always constructs HTMLSerializer with
+    // alphabetical_attributes=True, so expectations are ordered by name.
+    attrs.sort_by { a, b => std.text.cmp(a.name, b.name) }
+    attrs
+}
+
+// Member lookup in an already extracted object pair list.
+fn json_member(pairs: Vec<(str, JsonValue)>, key: str) -> Option<JsonValue> {
+    let found: Option<JsonValue> = .None
+    let i: u64 = 0
+    while i < pairs.len() {
+        if pairs[i].0 == key {
+            found = .Some(pairs[i].1.clone())
+        }
+        i += 1
+    }
+    found
+}
+
+// Parses one fixture input token array.
+pub fn parse_serializer_token(value: JsonValue) -> SerializerToken fails { HarnessError } {
+    let array = match JsonValue.as_array(value.clone()) {
+        .Some(items) => items,
+        .None => fail HarnessError.Fixture {
+            message: "expected a token array, got ${JsonValue.encode(value)}",
+        },
+    }
+    let kind = match serializer_slot(array, 0) {
+        .Some(v) => match JsonValue.as_str(v) {
+            .Some(text) => text,
+            .None => fail HarnessError.Fixture {
+                message: "expected a token type string, got ${JsonValue.encode(value)}",
+            },
+        },
+        .None => fail HarnessError.Fixture {
+            message: "expected a token type string, got ${JsonValue.encode(value)}",
+        },
+    }
+    match kind {
+        "Doctype" => {
+            let name = match serializer_slot(array, 1) {
+                .Some(v) => match JsonValue.as_str(v) {
+                    .Some(text) => text,
+                    .None => fail HarnessError.Fixture {
+                        message: "Doctype token without a name",
+                    },
+                },
+                .None => fail HarnessError.Fixture { message: "Doctype token without a name" },
+            }
+            SerializerToken.Doctype {
+                name,
+                public_id: optional_string(serializer_slot(array, 2))?,
+                system_id: optional_string(serializer_slot(array, 3))?,
+            }
+        }
+        "StartTag" => SerializerToken.StartTag {
+            r#namespace: optional_string(serializer_slot(array, 1))?,
+            name: required_token_name(array, 2, kind)?,
+            attrs: parse_attrs(serializer_slot(array, 3))?,
+        },
+        "EndTag" => SerializerToken.EndTag {
+            r#namespace: optional_string(serializer_slot(array, 1))?,
+            name: required_token_name(array, 2, kind)?,
+        },
+        "EmptyTag" => SerializerToken.EmptyTag {
+            name: required_token_name(array, 1, kind)?,
+            attrs: parse_attrs(serializer_slot(array, 2))?,
+        },
+        "Characters" => SerializerToken.Characters(required_token_data(array)),
+        "Comment" => SerializerToken.Comment(required_token_data(array)),
+        _ => fail HarnessError.Fixture { message: "unknown serializer token type `${kind}`" },
+    }
+}
+
+fn serializer_slot(array: [JsonValue], slot: u64) -> Option<JsonValue> {
+    if slot >= array.len() {
+        return .None
+    }
+    .Some(array[slot].clone())
+}
+
+fn required_token_name(array: [JsonValue], slot: u64, kind: str) -> str fails { HarnessError } {
+    match serializer_slot(array, slot) {
+        .Some(v) => match JsonValue.as_str(v) {
+            .Some(text) => text,
+            .None => fail HarnessError.Fixture { message: "${kind} token without a name" },
+        },
+        .None => fail HarnessError.Fixture { message: "${kind} token without a name" },
+    }
+}
+
+fn required_token_data(array: [JsonValue]) -> str fails { HarnessError } {
+    match serializer_slot(array, 1) {
+        .Some(v) => match JsonValue.as_str(v) {
+            .Some(text) => text,
+            .None => fail HarnessError.Fixture { message: "Characters/Comment token without data" },
+        },
+        .None => fail HarnessError.Fixture { message: "Characters/Comment token without data" },
+    }
+}
+
+// One option field: missing -> `.None`, present -> typed.
+fn option_str(value: JsonValue, key: str) -> Option<str> {
+    match JsonValue.get(value, key) {
+        .Some(field) => JsonValue.as_str(field),
+        .None => .None,
+    }
+}
+
+fn option_bool(value: JsonValue, key: str) -> Option<bool> {
+    match JsonValue.get(value, key) {
+        .Some(field) => JsonValue.as_bool(field),
+        .None => .None,
+    }
+}
+
+// Parses one RawSerializerCase from fixture JSON.
+pub fn raw_serializer_case(value: JsonValue) -> RawSerializerCase fails { HarnessError } {
+    let description = option_str(value.clone(), "description") ?? ""
+    let input = match JsonValue.get(value.clone(), "input") {
+        .Some(field) => JsonValue.as_array(field) ?? [],
+        .None => [],
+    }
+    let expected: Vec<str> = []
+    let expected_items = match JsonValue.get(value.clone(), "expected") {
+        .Some(field) => JsonValue.as_array(field) ?? [],
+        .None => [],
+    }
+    for item in expected_items {
+        match JsonValue.as_str(item) {
+            .Some(text) => expected.push(text),
+            .None => fail HarnessError.Fixture { message: "expected entry is not a string" },
+        }
+    }
+    let options = SerializerFixtureOptions {
+        quote_char: option_str(value.clone(), "quote_char"),
+        quote_attr_values: option_bool(value.clone(), "quote_attr_values"),
+        use_best_quote_char: option_bool(value.clone(), "use_best_quote_char"),
+        omit_optional_tags: option_bool(value.clone(), "omit_optional_tags"),
+        minimize_boolean_attributes: option_bool(value.clone(), "minimize_boolean_attributes"),
+        use_trailing_solidus: option_bool(value.clone(), "use_trailing_solidus"),
+        space_before_trailing_solidus: option_bool(value.clone(), "space_before_trailing_solidus"),
+        escape_lt_in_attrs: option_bool(value.clone(), "escape_lt_in_attrs"),
+        escape_rcdata: option_bool(value.clone(), "escape_rcdata"),
+        inject_meta_charset: option_bool(value.clone(), "inject_meta_charset"),
+        encoding: option_str(value.clone(), "encoding"),
+        strip_whitespace: option_bool(value.clone(), "strip_whitespace"),
+    }
+    let xhtml: Option<Vec<str>> = match JsonValue.get(value, "xhtml") {
+        .Some(field) => {
+            let out: Vec<str> = []
+            for item in JsonValue.as_array(field) ?? [] {
+                match JsonValue.as_str(item) {
+                    .Some(text) => out.push(text),
+                    .None => {}
+                }
+            }
+            .Some(out)
+        }
+        .None => .None,
+    }
+    RawSerializerCase { description, input, expected, options, xhtml }
+}
+
+// Loads all cases from a serializer/*.test file.
+pub fn load_serializer_suite_file(
+    path: str,
+) -> Vec<RawSerializerCase> needs { std.sys.Fs } fails { std.sys.IoError, HarnessError } {
+    let content = std.sys.Fs.read_text(path.clone())?
+    let parsed = match json_parse(content) {
+        .Some(value) => value,
+        .None => fail HarnessError.Json { message: "failed to parse ${path}" },
+    }
+    let tests = match JsonValue.get(parsed, "tests") {
+        .Some(value) => JsonValue.as_array(value) ?? [],
+        .None => [],
+    }
+    let out: Vec<RawSerializerCase> = []
+    for item in tests {
+        out.push(raw_serializer_case(item)?)
+    }
+    out
+}
+
+// Runs one case: parse tokens, apply filters in html5lib order and serialize;
+// passes when the output matches any expected alternative.
+pub fn run_serializer_case(
+    file_name: str,
+    index: u64,
+    case: RawSerializerCase,
+) -> SerializerRunResult fails { HarnessError } {
+    let options = EffectiveOptions.from_fixture(case.options.clone())
+    let tokens: Vec<SerializerToken> = []
+    let token_index: u64 = 0
+    while token_index < case.input.len() {
+        tokens.push(parse_serializer_token(case.input[token_index].clone())?)
+        token_index += 1
+    }
+
+    // Mimic the tree walker: split Characters into Spaces/Characters.
+    let split: Vec<SerializerToken> = []
+    for token in tokens {
+        match token {
+            .Characters(data) => {
+                for piece in split_characters_token(data) {
+                    split.push(piece)
+                }
+            }
+            other => split.push(other),
+        }
+    }
+    tokens = split
+
+    // Filter order matches html5lib's HTMLSerializer.serialize.
+    if options.inject_meta_charset {
+        match options.encoding {
+            .Some(encoding) => tokens = inject_meta_charset(tokens, encoding),
+            .None => {}
+        }
+    }
+    if options.strip_whitespace {
+        tokens = strip_whitespace(tokens)
+    }
+    if options.omit_optional_tags {
+        tokens = omit_optional_tags(tokens)
+    }
+
+    let actual = serialize_tokens(tokens, options.clone())
+    let passed = case.expected.contains(actual.clone())
+    let has_xhtml = match case.xhtml.clone() {
+        .Some(alternatives) => alternatives.len() > 0,
+        .None => false,
+    }
+    SerializerRunResult {
+        file_name,
+        index,
+        description: case.description.clone(),
+        passed,
+        expected: case.expected.clone(),
+        actual,
+        has_xhtml,
+    }
+}
+
+// Runs every case in a serializer/*.test file.
+pub fn run_serializer_suite_file(
+    path: str,
+) -> Vec<SerializerRunResult> needs { std.sys.Fs } fails { std.sys.IoError, HarnessError } {
+    let file_name = path_file_name(path.clone())
+    let cases = load_serializer_suite_file(path)?
+    let out: Vec<SerializerRunResult> = []
+    let index: u64 = 0
+    while index < cases.len() {
+        out.push(run_serializer_case(file_name.clone(), index, cases[index].clone())?)
+        index += 1
+    }
+    out
+}

@@ -1,0 +1,135 @@
+namespace megi_raster
+
+// Offscreen-group budget and opacity groups.
+// Ported from crates/raster/src/rasterizer/dispatch/budget.rs.
+
+// Maximum nesting of offscreen groups in one paint pass.
+pub const MAX_OFFSCREEN_GROUP_DEPTH: u64 = 32
+// Maximum live offscreen pixels in one paint pass (256 MiB at 4 B/px).
+pub const MAX_OFFSCREEN_PIXELS: u64 = 64 * 1024 * 1024
+// Scratch f32 planes one shadow costs on top of its mask (#1415).
+pub const SHADOW_SCRATCH_COPIES: u64 = 4
+// Flattened nesting of embedded-content groups before contents are dropped.
+pub const MAX_FLATTEN_DEPTH: u64 = 8
+
+// Offscreen-group budget shared by one paint pass. Bounds both nesting depth
+// and live pixels: the per-group cap alone does not bound the total.
+pub struct PaintBudget {
+    pub depth: u64,
+    pub pixels: u64,
+    // Past the caps: paint contents in place and skip nested groups.
+    pub flatten: bool,
+    // Flattened groups already entered (their contents are embedded).
+    pub flatten_depth: u64,
+}
+
+pub fn PaintBudget.new() -> PaintBudget {
+    PaintBudget { depth: 0, pixels: 0, flatten: false, flatten_depth: 0 }
+}
+
+// Reserves one width x height offscreen buffer, or refuses at a cap.
+pub fn PaintBudget.enter(mut budget: PaintBudget, width: u32, height: u32) -> bool {
+    budget.enter_buffers(width, height, 1)
+}
+
+// Reserves `buffers` offscreen buffers of width x height each.
+pub fn PaintBudget.enter_buffers(mut budget: PaintBudget, width: u32, height: u32, buffers: u64) -> bool {
+    let per_buffer = width.to_u64().saturating_mul(height.to_u64())
+    let pixels = per_buffer.saturating_mul(buffers.max(1))
+    if per_buffer > MAX_ROUNDED_GROUP_PIXELS
+        || budget.depth >= MAX_OFFSCREEN_GROUP_DEPTH
+        || budget.pixels.saturating_add(pixels) > MAX_OFFSCREEN_PIXELS
+    {
+        return false
+    }
+    budget.depth += 1
+    budget.pixels += pixels
+    true
+}
+
+// Enters flattened mode, returning the previous mode for `leave_flattened`.
+pub fn PaintBudget.enter_flattened(mut budget: PaintBudget) -> bool {
+    let previous = budget.flatten
+    budget.flatten = true
+    previous
+}
+
+// Restores the mode saved by `enter_flattened`.
+pub fn PaintBudget.leave_flattened(mut budget: PaintBudget, previous: bool) {
+    budget.flatten = previous
+}
+
+// Charges transient scratch pixels for one shadow, or refuses at the cap.
+// The Rust version returns a Drop guard; Blood has no destructors, so the
+// caller releases the charge with `release_shadow` (NOTES.md).
+pub fn PaintBudget.reserve_shadow(mut budget: PaintBudget, pixels: u64) -> Option<u64> {
+    let charged = pixels.saturating_mul(SHADOW_SCRATCH_COPIES)
+    if budget.pixels.saturating_add(charged) > MAX_OFFSCREEN_PIXELS {
+        return .None
+    }
+    budget.pixels += charged
+    .Some(charged)
+}
+
+// Returns a shadow's scratch budget to the pass.
+pub fn PaintBudget.release_shadow(mut budget: PaintBudget, charged: u64) {
+    budget.pixels = budget.pixels.saturating_sub(charged)
+}
+
+// Releases a buffer reserved by `enter`.
+pub fn PaintBudget.leave(mut budget: PaintBudget, width: u32, height: u32) {
+    budget.leave_buffers(width, height, 1)
+}
+
+// Releases `buffers` buffers reserved by `enter_buffers`.
+pub fn PaintBudget.leave_buffers(mut budget: PaintBudget, width: u32, height: u32, buffers: u64) {
+    budget.depth = budget.depth.saturating_sub(1)
+    budget.pixels = budget.pixels.saturating_sub(
+        width.to_u64().saturating_mul(height.to_u64()).saturating_mul(buffers.max(1)),
+    )
+}
+
+// Returns `rect` translated by (dx, dy).
+pub fn shift(rect: Rect, dx: f32, dy: f32) -> Rect {
+    Rect.new(rect.x + dx, rect.y + dy, rect.width, rect.height)
+}
+
+test "paint budget counts buffers separately from the per buffer cap" {
+    let budget = PaintBudget.new()
+    // Two buffers of half the per-buffer cap fit the live-pixel cap.
+    assert budget.enter_buffers(4096, 2048, 2)
+    budget.leave_buffers(4096, 2048, 2)
+    assert budget.depth == 0 && budget.pixels == 0
+}
+
+test "paint budget bounds depth and live pixels" {
+    let budget = PaintBudget.new()
+    let depth = 0u64
+    while depth < MAX_OFFSCREEN_GROUP_DEPTH {
+        assert budget.enter(16, 16)
+        depth += 1
+    }
+    // Depth cap reached.
+    assert !budget.enter(16, 16)
+    depth = 0
+    while depth < MAX_OFFSCREEN_GROUP_DEPTH {
+        budget.leave(16, 16)
+        depth += 1
+    }
+    assert budget.pixels == 0
+}
+
+test "a shadow charges its scratch until the permit drops" {
+    let budget = PaintBudget.new()
+    let charged = budget.reserve_shadow(100) ?? 0
+    assert charged == 400
+    assert budget.pixels == 400
+    budget.release_shadow(charged)
+    assert budget.pixels == 0
+}
+
+test "a shadow past the live pixel cap is refused" {
+    let budget = PaintBudget.new()
+    let _ = budget.reserve_shadow(MAX_OFFSCREEN_PIXELS)
+    assert budget.reserve_shadow(1) is .None
+}

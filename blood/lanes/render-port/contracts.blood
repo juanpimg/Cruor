@@ -1,0 +1,185 @@
+namespace megi_render
+
+// Minimal owned contracts for the crates the render pipeline integrates.
+// Each render module in this lane documents which part of the original
+// dependency it reproduces; nothing here claims to be the full crate.
+
+// ---------- megi_net::Url ----------
+
+// The oracle uses megi_net::Url (WHATWG URL). The modules ported here only
+// need parse/join/as_str for absolute http(s) and opaque references, so this
+// contract implements that subset (RFC 3986 §5.2 merge + dot-segment removal;
+// queries and fragments are carried through verbatim).
+@derive(Eq)
+pub enum UrlError { Malformed }
+
+@derive(Eq)
+pub struct Url { text: str }
+
+// Trusting constructor for tests and internal callers that already validated.
+pub fn Url.of_text(text: str) -> Url { Url { text } }
+
+pub fn Url.as_str(u: Url) -> str { u.text.clone() }
+
+// Accepts any `scheme:`-prefixed reference whose scheme starts with a letter
+// and contains only letters, digits, `+`, `-` or `.` (RFC 3986 §3.1).
+pub fn Url.parse(raw: str) -> Result<Url, UrlError> {
+    let text = raw.trim()
+    if text.is_empty() {
+        return .Err(UrlError.Malformed)
+    }
+    let scheme_end = match text.find(":") {
+        .Some(at) => at,
+        .None => return .Err(UrlError.Malformed),
+    }
+    if scheme_end == 0 {
+        return .Err(UrlError.Malformed)
+    }
+    for i in 0..scheme_end {
+        let b = text.byte(i)
+        let first = i == 0
+        let ok = if first {
+            (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z')
+        } else {
+            (b >= 'a' && b <= 'z')
+                || (b >= 'A' && b <= 'Z')
+                || (b >= '0' && b <= '9')
+                || b == '+'
+                || b == '-'
+                || b == '.'
+        }
+        if !ok {
+            return .Err(UrlError.Malformed)
+        }
+    }
+    .Ok(Url.of_text(text))
+}
+
+// Resolves `reference` against `base` (the subset of WHATWG URL's parser the
+// stylesheet rewriter needs: root-relative, path-relative and `#`/`?` forms).
+pub fn Url.join(base: Url, reference: str) -> Result<Url, UrlError> {
+    let reference = reference.trim()
+    if reference.is_empty() {
+        return .Ok(base)
+    }
+    match Url.parse(reference) {
+        .Ok(absolute) => return .Ok(absolute),
+        .Err(_) => {}
+    }
+    let scheme = scheme_of(base.text)
+    let after = base.text[scheme.len() + 1..].clone()
+    if reference.starts_with("//") {
+        return Url.parse("${scheme}:${reference}")
+    }
+    if !after.starts_with("//") {
+        // Opaque base (data:, mailto:, ...): only absolute references resolve.
+        return .Err(UrlError.Malformed)
+    }
+    let host_and_path = after[2..].clone()
+    let slash = host_and_path.find("/")
+    let authority = match slash {
+        .Some(at) => host_and_path[..at].clone(),
+        .None => host_and_path.clone(),
+    }
+    let path = match slash {
+        .Some(at) => host_and_path[at..].clone(),
+        .None => "/",
+    }
+    if reference.starts_with("/") {
+        return Url.parse("${scheme}://${authority}${normalize_path(reference)}")
+    }
+    if reference.starts_with("#") || reference.starts_with("?") {
+        return Url.parse("${scheme}://${authority}${path}${reference}")
+    }
+    let dir = match last_slash(path.clone()) {
+        .Some(at) => path[..at + 1].clone(),
+        .None => "/",
+    }
+    Url.parse("${scheme}://${authority}${normalize_path("${dir}${reference}")}")
+}
+
+fn scheme_of(text: str) -> str {
+    match text.find(":") {
+        .Some(at) => text[..at].clone(),
+        .None => "",
+    }
+}
+
+fn last_slash(text: str) -> Option<u64> {
+    let found: Option<u64> = .None
+    for i in 0..text.len() {
+        if text.byte(i) == '/' {
+            found = .Some(i)
+        }
+    }
+    found
+}
+
+// RFC 3986 §5.2.4 remove_dot_segments (empty and `.` segments dropped).
+fn normalize_path(path: str) -> str {
+    let absolute = path.starts_with("/")
+    let segments: Vec<str> = []
+    for segment in path.split("/") {
+        if segment.is_empty() || segment == "." {
+            continue
+        }
+        if segment == ".." {
+            if !segments.is_empty() {
+                segments.pop()
+            }
+            continue
+        }
+        segments.push(segment)
+    }
+    let out = ""
+    if absolute {
+        out.push("/")
+    }
+    for i in 0..segments.len() {
+        if i > 0 {
+            out.push("/")
+        }
+        out.push(segments[i].clone())
+    }
+    out
+}
+
+// ---------- megi_core::NodeId + megi_layout::Rect ----------
+
+// The arena handle keeps index identity; the real handle also packs a
+// generation, which no render module ported here reads.
+@derive(Copy, Eq, Hash)
+pub struct NodeId { index: u64 }
+
+pub fn NodeId.from_index(index: u64) -> NodeId { NodeId { index } }
+
+pub fn NodeId.index(id: NodeId) -> u64 { id.index }
+
+// megi_layout::Rect, the geometry the image ranking reads (CSS 2.2 §9.9).
+@derive(Copy, Eq)
+pub struct Rect {
+    pub x: f32,
+    pub y: f32,
+    pub width: f32,
+    pub height: f32,
+}
+
+pub fn Rect.new(x: f32, y: f32, width: f32, height: f32) -> Rect {
+    Rect { x, y, width, height }
+}
+
+// Minimal megi_layout::LayoutBox: the fields the image-priority walk reads
+// (`node_id`, `dimensions.content`, `children`).
+@derive(Eq)
+pub struct LayoutBox {
+    pub node: Option<NodeId>,
+    pub content: Rect,
+    pub children: Vec<LayoutBox>,
+}
+
+pub fn LayoutBox.new(node: Option<NodeId>, content: Rect, children: Vec<LayoutBox>) -> LayoutBox {
+    LayoutBox { node, content, children }
+}
+
+pub fn LayoutBox.node_id(b: LayoutBox) -> Option<NodeId> { b.node }
+

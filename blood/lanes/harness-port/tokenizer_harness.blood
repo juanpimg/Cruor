@@ -1,0 +1,330 @@
+namespace megi_harness
+
+// html5lib-tests tokenizer fixture loading, expected-token parsing and run
+// planning.
+//
+// Ported from crates/test_harness/src/tokenizer_harness.rs. The oracle's
+// `run_tokenizer_suite_file` is split into `plan_tokenizer_runs` (all pure
+// fixture work) and `evaluate_tokenizer_run` (tokenizer_types.blood), since
+// this lane has no HTML tokenizer to call.
+
+// `v[key]` as a JSON value.
+fn json_field(v: JsonValue, key: str) -> Option<JsonValue> {
+    JsonValue.get(v, key)
+}
+
+fn json_str_field(v: JsonValue, key: str) -> Option<str> {
+    match json_field(v, key) {
+        .Some(field) => JsonValue.as_str(field),
+        .None => .None,
+    }
+}
+
+fn json_bool_field(v: JsonValue, key: str) -> Option<bool> {
+    match json_field(v, key) {
+        .Some(field) => JsonValue.as_bool(field),
+        .None => .None,
+    }
+}
+
+fn json_u64_field(v: JsonValue, key: str) -> Option<u64> {
+    match json_field(v, key) {
+        .Some(field) => JsonValue.as_u64(field),
+        .None => .None,
+    }
+}
+
+fn json_array_field(v: JsonValue, key: str) -> Option<Vec<JsonValue>> {
+    match json_field(v, key) {
+        .Some(field) => JsonValue.as_array(field),
+        .None => .None,
+    }
+}
+
+fn missing_token_field(kind: str, slot: u64) -> HarnessError {
+    HarnessError.fixture("malformed expected ${kind} token: missing/non-string slot ${slot}")
+}
+
+// `arr[slot]`, bounds-checked.
+fn token_slot(arr: [JsonValue], slot: u64) -> Option<JsonValue> {
+    if slot >= arr.len() {
+        return .None
+    }
+    .Some(arr[slot].clone())
+}
+
+// String slot: `.None` for JSON null, `.Some` for a string, `.None` for any
+// other type (the oracle's `as_str()`).
+fn optional_string_slot(arr: [JsonValue], slot: u64) -> Option<str> {
+    match token_slot(arr, slot) {
+        .Some(value) => JsonValue.as_str(value),
+        .None => .None,
+    }
+}
+
+// Parses an expected token array from `test.output` JSON.
+pub fn parse_expected_token(
+    val: JsonValue,
+    double_escaped: bool,
+) -> NormalizedToken fails { HarnessError } {
+    let arr = match JsonValue.as_array(val.clone()) {
+        .Some(items) => items,
+        .None => fail HarnessError.Fixture {
+            message: "expected a token array, got ${JsonValue.encode(val)}",
+        },
+    }
+    let kind = match token_slot(arr, 0) {
+        .Some(first) => match JsonValue.as_str(first) {
+            .Some(text) => text,
+            .None => fail HarnessError.Fixture {
+                message: "expected a token array starting with a type string, got ${JsonValue.encode(val)}",
+            },
+        },
+        .None => fail HarnessError.Fixture {
+            message: "expected a token array starting with a type string, got ${JsonValue.encode(val)}",
+        },
+    }
+    match kind {
+        "DOCTYPE" => parse_doctype_token(arr, kind, double_escaped),
+        "StartTag" => parse_start_tag_token(arr, kind, double_escaped),
+        "EndTag" => {
+            let name = match optional_string_slot(arr, 1) {
+                .Some(name) => decode_test_string(name, double_escaped),
+                .None => fail HarnessError.Fixture { message: "malformed expected ${kind} token: missing/non-string slot 1" },
+            }
+            NormalizedToken.EndTag { name }
+        }
+        "Comment" => {
+            let data = match optional_string_slot(arr, 1) {
+                .Some(data) => decode_test_string(data, double_escaped),
+                .None => fail HarnessError.Fixture { message: "malformed expected ${kind} token: missing/non-string slot 1" },
+            }
+            NormalizedToken.Comment(data)
+        }
+        "ProcessingInstruction" => {
+            let target = match optional_string_slot(arr, 1) {
+                .Some(target) => decode_test_string(target, double_escaped),
+                .None => fail HarnessError.Fixture { message: "malformed expected ${kind} token: missing/non-string slot 1" },
+            }
+            let data = match optional_string_slot(arr, 2) {
+                .Some(data) => decode_test_string(data, double_escaped),
+                .None => [],
+            }
+            NormalizedToken.ProcessingInstruction { target, data }
+        }
+        "Character" => {
+            let data = match optional_string_slot(arr, 1) {
+                .Some(data) => decode_test_string(data, double_escaped),
+                .None => fail HarnessError.Fixture { message: "malformed expected ${kind} token: missing/non-string slot 1" },
+            }
+            NormalizedToken.Character(data)
+        }
+        _ => fail HarnessError.Fixture { message: "unknown expected token type `${kind}`" },
+    }
+}
+
+fn parse_doctype_token(
+    arr: [JsonValue],
+    kind: str,
+    double_escaped: bool,
+) -> NormalizedToken fails { HarnessError } {
+    if token_slot(arr, 1) is .None {
+        fail HarnessError.Fixture { message: "malformed expected ${kind} token: missing/non-string slot 1" }
+    }
+    if token_slot(arr, 2) is .None {
+        fail HarnessError.Fixture { message: "malformed expected ${kind} token: missing/non-string slot 2" }
+    }
+    if token_slot(arr, 3) is .None {
+        fail HarnessError.Fixture { message: "malformed expected ${kind} token: missing/non-string slot 3" }
+    }
+    let name: Option<Vec<u32>> = match optional_string_slot(arr, 1) {
+        .Some(text) => .Some(decode_test_string(text, double_escaped)),
+        .None => .None,
+    }
+    let public_id: Option<Vec<u32>> = match optional_string_slot(arr, 2) {
+        .Some(text) => .Some(decode_test_string(text, double_escaped)),
+        .None => .None,
+    }
+    let system_id: Option<Vec<u32>> = match optional_string_slot(arr, 3) {
+        .Some(text) => .Some(decode_test_string(text, double_escaped)),
+        .None => .None,
+    }
+    let correctness = match token_slot(arr, 4) {
+        .Some(value) => match JsonValue.as_bool(value) {
+            .Some(flag) => flag,
+            .None => fail HarnessError.Fixture { message: "malformed expected ${kind} token: missing/non-string slot 4" },
+        },
+        .None => fail HarnessError.Fixture { message: "malformed expected ${kind} token: missing/non-string slot 4" },
+    }
+    NormalizedToken.Doctype { name, public_id, system_id, correctness }
+}
+
+fn parse_start_tag_token(
+    arr: [JsonValue],
+    kind: str,
+    double_escaped: bool,
+) -> NormalizedToken fails { HarnessError } {
+    let name = match optional_string_slot(arr, 1) {
+        .Some(name) => decode_test_string(name, double_escaped),
+        .None => fail HarnessError.Fixture { message: "malformed expected ${kind} token: missing/non-string slot 1" },
+    }
+    let pairs = match token_slot(arr, 2) {
+        .Some(value) => match JsonValue.as_object(value) {
+            .Some(pairs) => pairs,
+            .None => fail HarnessError.Fixture { message: "malformed expected ${kind} token: missing/non-string slot 2" },
+        },
+        .None => fail HarnessError.Fixture { message: "malformed expected ${kind} token: missing/non-string slot 2" },
+    }
+    let attributes: Vec<(Vec<u32>, Vec<u32>)> = []
+    for pair in pairs {
+        let key = pair.0.clone()
+        let value = pair.1.clone()
+        let value_text = match JsonValue.as_str(value.clone()) {
+            .Some(text) => text,
+            .None => fail HarnessError.Fixture {
+                message: "malformed expected StartTag attribute ${JsonValue.encode(value)}: value is not a string",
+            },
+        }
+        attributes.push((
+            decode_test_string(key, double_escaped),
+            decode_test_string(value_text, double_escaped),
+        ))
+    }
+    // BTreeMap<Vec<u32>, Vec<u32>> key order in the oracle.
+    attributes.sort_by { a, b => compare_code_points(a.0, b.0) }
+    let self_closing = match token_slot(arr, 3) {
+        .Some(value) => JsonValue.as_bool(value) ?? false,
+        .None => false,
+    }
+    NormalizedToken.StartTag { name, attributes, self_closing }
+}
+
+// Parses one RawTokenizerCase from fixture JSON.
+pub fn raw_tokenizer_case(value: JsonValue) -> RawTokenizerCase fails { HarnessError } {
+    let description = match json_str_field(value.clone(), "description") {
+        .Some(text) => text,
+        .None => fail HarnessError.Fixture { message: "tokenizer case without a description" },
+    }
+    let input = match json_str_field(value.clone(), "input") {
+        .Some(text) => text,
+        .None => fail HarnessError.Fixture { message: "tokenizer case without an input" },
+    }
+    let output = match json_array_field(value.clone(), "output") {
+        .Some(items) => items,
+        .None => fail HarnessError.Fixture { message: "tokenizer case without an output array" },
+    }
+    let initial_states: Vec<str> = match json_field(value.clone(), "initialStates") {
+        .Some(states) => {
+            let items = JsonValue.as_array(states) ?? []
+            let names: Vec<str> = []
+            for item in items {
+                match JsonValue.as_str(item) {
+                    .Some(name) => names.push(name),
+                    .None => fail HarnessError.Fixture {
+                        message: "initialStates entry is not a string",
+                    },
+                }
+            }
+            names
+        }
+        .None => ["Data state".clone()],
+    }
+    let last_start_tag = json_str_field(value.clone(), "lastStartTag")
+    let double_escaped = json_bool_field(value.clone(), "doubleEscaped") ?? false
+    let errors: Vec<RawTokenizerError> = []
+    for item in json_array_field(value, "errors") ?? [] {
+        let code = json_str_field(item.clone(), "code") ?? ""
+        let line = json_u64_field(item.clone(), "line") ?? 0
+        let col = json_u64_field(item, "col") ?? 0
+        errors.push(RawTokenizerError { code, line, col })
+    }
+    RawTokenizerCase {
+        description,
+        input,
+        output,
+        initial_states,
+        last_start_tag,
+        double_escaped,
+        errors,
+    }
+}
+
+// Loads all cases from a tokenizer/*.test JSON file. Refuses fixtures that
+// define both `tests` and `xmlViolationTests`: the old implementation
+// silently dropped `tests`.
+pub fn load_tokenizer_test_file(
+    path: str,
+) -> (bool, Vec<RawTokenizerCase>) needs { std.sys.Fs } fails { std.sys.IoError, HarnessError } {
+    let content = std.sys.Fs.read_text(path.clone())?
+    let parsed = match json_parse(content) {
+        .Some(value) => value,
+        .None => fail HarnessError.Json { message: "failed to parse ${path}" },
+    }
+    let tests: Vec<RawTokenizerCase> = []
+    let xml: Vec<RawTokenizerCase> = []
+    for item in json_array_field(parsed.clone(), "tests") ?? [] {
+        tests.push(raw_tokenizer_case(item)?)
+    }
+    for item in json_array_field(parsed, "xmlViolationTests") ?? [] {
+        xml.push(raw_tokenizer_case(item)?)
+    }
+    if xml.len() > 0 && tests.len() > 0 {
+        fail HarnessError.Fixture {
+            message: "${path} defines both `tests` and `xmlViolationTests`; refusing to silently drop one of them",
+        }
+    }
+    if xml.len() > 0 {
+        return (true, xml)
+    }
+    (false, tests)
+}
+
+// Plans every (case, initial state) run of a tokenizer/*.test file. The
+// engine adapter tokenizes each plan and calls evaluate_tokenizer_run.
+pub fn plan_tokenizer_runs(
+    path: str,
+) -> Vec<TokenizerCasePlan> needs { std.sys.Fs } fails { std.sys.IoError, HarnessError } {
+    let file_name = path_file_name(path.clone())
+    let (is_xml_violation, cases) = load_tokenizer_test_file(path)?
+    let out: Vec<TokenizerCasePlan> = []
+    let idx: u64 = 0
+    while idx < cases.len() {
+        let case = cases[idx].clone()
+        if case.initial_states.len() == 0 {
+            fail HarnessError.Fixture {
+                message: "${file_name} #${idx} has an empty `initialStates` array; expected at least one state",
+            }
+        }
+        let input_cps = decode_test_string(case.input.clone(), case.double_escaped)
+        let expected_raw: Vec<NormalizedToken> = []
+        let token_idx: u64 = 0
+        while token_idx < case.output.len() {
+            expected_raw.push(parse_expected_token(case.output[token_idx].clone(), case.double_escaped)?)
+            token_idx += 1
+        }
+        let expected = coalesce_normalized_tokens(expected_raw)
+        let expected_errors: Vec<NormalizedParseError> = []
+        for error in case.errors {
+            expected_errors.push(NormalizedParseError {
+                code: error.code.clone(),
+                line: error.line,
+                col: error.col,
+            })
+        }
+        for state_name in case.initial_states.clone() {
+            out.push(TokenizerCasePlan {
+                file_name: file_name.clone(),
+                index: idx,
+                description: case.description.clone(),
+                initial_state: state_name.clone(),
+                input_cps: input_cps.clone(),
+                last_start_tag: case.last_start_tag.clone(),
+                xml_violation: is_xml_violation,
+                expected: expected.clone(),
+                expected_errors: expected_errors.clone(),
+            })
+        }
+        idx += 1
+    }
+    out
+}

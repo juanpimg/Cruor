@@ -1,0 +1,187 @@
+namespace megi_svg
+
+// Drawing one shape: device-space flattening, fill and stroke passes, and the
+// effect layer. Ported from crates/svg/src/raster/shape.rs (the scanline fill
+// lives in raster_fill.blood).
+
+// Draws one shape (fill + stroke) using the coverage canvas.
+pub fn draw_shape(
+    mut canvas: Canvas,
+    shape: Shape,
+    context: PaintContext,
+    resources: RenderResources,
+    mut budget: PatternBudget,
+) fails { SvgError } {
+    if shape.opacity <= 0.0 {
+        return
+    }
+    let viewport = context.viewport
+    let viewport_scale = sqrt_f32(f32_abs(viewport.a * viewport.d - viewport.b * viewport.c))
+    let device_points: Vec<SubPath> = []
+    for i in 0..shape.subpaths.len() {
+        let subpath = shape.subpaths[i]
+        let points: Vec<(f32, f32)> = []
+        for j in 0..subpath.points.len() {
+            let point = subpath.points[j]
+            let mapped = viewport.apply(point.0, point.1)
+            if mapped.0.is_finite() && mapped.1.is_finite() {
+                points.push(mapped)
+            }
+        }
+        if points.len() >= 2 {
+            device_points.push(SubPath { points, closed: subpath.closed })
+        }
+    }
+    if device_points.len() == 0 {
+        return
+    }
+    let fill = prepare_paint(
+        shape.fill,
+        resources,
+        shape.transform,
+        shape.bbox,
+        viewport,
+    )
+    match fill {
+        .Some(filled) => {
+            if shape.fill_opacity > 0.0 {
+                canvas.clear_coverage()
+                fill_scanline(
+                    device_points,
+                    shape.fill_rule,
+                    canvas.width,
+                    canvas.height,
+                    mut canvas.coverage,
+                )
+                mark_shape_coverage(mut canvas, device_points, 1.0)
+                canvas.composite_paint(
+                    filled,
+                    shape.fill_opacity * shape.opacity,
+                    context,
+                    resources,
+                    mut budget,
+                )?
+            }
+        }
+        .None => {}
+    }
+    // A hostile `stroke-width` (huge but finite) would build canvas-spanning
+    // quads/discs; clamp it relative to the viewport (any wider stroke already
+    // covers the canvas).
+    let stroke_cap = f32_max(
+        sqrt_f32(
+            canvas.width.to_f32() * canvas.width.to_f32()
+                + canvas.height.to_f32() * canvas.height.to_f32(),
+        ),
+        1.0,
+    )
+    let width = f32_min(shape.stroke_width * viewport_scale, stroke_cap)
+    if width > 0.0 && width.is_finite() && shape.stroke_opacity > 0.0 {
+        let stroked = prepare_paint(
+            shape.stroke,
+            resources,
+            shape.transform,
+            shape.bbox,
+            viewport,
+        )
+        match stroked {
+            .Some(stroked_paint) => {
+                canvas.clear_coverage()
+                stamp_stroke(
+                    device_points,
+                    StrokeStyle {
+                        width,
+                        cap: shape.linecap,
+                        join: shape.linejoin,
+                        miter_limit: shape.miter_limit,
+                    },
+                    canvas.width,
+                    canvas.height,
+                    mut canvas.coverage,
+                )
+                // A miter join can reach `miter_limit` half-widths past the vertex.
+                mark_shape_coverage(
+                    mut canvas,
+                    device_points,
+                    width * 0.5 * f32_max(shape.miter_limit, 1.0) + 2.0,
+                )
+                canvas.composite_paint(
+                    stroked_paint,
+                    shape.stroke_opacity * shape.opacity,
+                    context,
+                    resources,
+                    mut budget,
+                )?
+            }
+            .None => {}
+        }
+    }
+}
+
+// Marks the coverage bounds of a shape drawn from `subpaths`, padded by `pad`
+// device pixels. Falls back to the whole canvas when a coordinate is not finite.
+fn mark_shape_coverage(mut canvas: Canvas, subpaths: Vec<SubPath>, pad: f32) {
+    let min_x = f32_infinity()
+    let min_y = f32_infinity()
+    let max_x = f32_neg_infinity()
+    let max_y = f32_neg_infinity()
+    for i in 0..subpaths.len() {
+        for j in 0..subpaths[i].points.len() {
+            let point = subpaths[i].points[j]
+            if !point.0.is_finite() || !point.1.is_finite() || !pad.is_finite() {
+                canvas.mark_full_coverage()
+                return
+            }
+            min_x = f32_min(min_x, point.0)
+            min_y = f32_min(min_y, point.1)
+            max_x = f32_max(max_x, point.0)
+            max_y = f32_max(max_y, point.1)
+        }
+    }
+    if min_x > max_x {
+        return // no points: nothing was drawn
+    }
+    let x0 = f32_max(f32_floor(min_x - pad), 0.0).to_u64()
+    let y0 = f32_max(f32_floor(min_y - pad), 0.0).to_u64()
+    let x1 = min_i64(f32_ceil(max_x + pad).to_i64() + 1, canvas.width.to_i64()).to_u64()
+    let y1 = min_i64(f32_ceil(max_y + pad).to_i64() + 1, canvas.height.to_i64()).to_u64()
+    canvas.mark_coverage(
+        min_u64(x0, canvas.width),
+        min_u64(y0, canvas.height),
+        x1,
+        y1,
+    )
+}
+
+// Draws a shape into an offscreen layer, applies inherited clips/masks/filters
+// and composites the result over the destination canvas.
+pub fn draw_shape_with_effects(
+    mut canvas: Canvas,
+    shape: Shape,
+    context: PaintContext,
+    resources: RenderResources,
+    mut budget: PatternBudget,
+) fails { SvgError } {
+    let layer = Canvas.new(canvas.width, canvas.height)
+    draw_shape(mut layer, shape, context, resources, mut budget)?
+    for i in 0..shape.clip.len() {
+        apply_clip(mut layer, resources, shape.clip[i], context.viewport)?
+    }
+    for i in 0..shape.mask.len() {
+        apply_mask(mut layer, resources, shape.mask[i], context, mut budget)?
+    }
+    match shape.filter {
+        .Some(filter) => {
+            if filter.index.to_u64() < resources.filters.len() {
+                apply_filter(
+                    mut layer,
+                    resources.filters[filter.index.to_u64()],
+                    filter,
+                    context.viewport,
+                )?
+            }
+        }
+        .None => {}
+    }
+    canvas.composite_layer(layer)
+}

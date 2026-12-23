@@ -1,0 +1,157 @@
+namespace megi_browser
+
+// Batch resource download planning (F7-SAVE-AS / #988).
+// Ported from crates/browser/src/download/batch.rs.
+
+// One planned resource download.
+@derive(Eq)
+pub struct BatchItem {
+    pub url: str,
+    pub kind: DownloadKind,
+    pub filename: str,
+}
+
+// A bounded plan: at most `max` items; extras are counted as skipped.
+@derive(Eq)
+pub struct BatchDownloadPlan {
+    pub items: Vec<BatchItem>,
+    pub skipped: u64,
+}
+
+pub fn BatchDownloadPlan.len(plan: BatchDownloadPlan) -> u64 {
+    plan.items.len()
+}
+
+pub fn BatchDownloadPlan.is_empty(plan: BatchDownloadPlan) -> bool {
+    plan.items.len() == 0
+}
+
+// Path before `?` or `#`.
+fn strip_query_fragment(url: str) -> str {
+    let i: u64 = 0
+    while i < url.len() {
+        let b = url.byte(i)
+        if b == 63 || b == 35 {
+            return url[0..i].clone()
+        }
+        i += 1
+    }
+    url
+}
+
+// Classifies a resource URL into a downloadable kind.
+pub fn resource_kind(url: str) -> Option<DownloadKind> {
+    let path = std.text.lower(strip_query_fragment(url))
+    if path.ends_with(".css") {
+        Option.Some(DownloadKind.Css)
+    } else if path.ends_with(".js") || path.ends_with(".mjs") {
+        Option.Some(DownloadKind.Script)
+    } else if path.ends_with(".woff")
+        || path.ends_with(".woff2")
+        || path.ends_with(".ttf")
+        || path.ends_with(".otf")
+    {
+        Option.Some(DownloadKind.Font)
+    } else if path.ends_with(".png")
+        || path.ends_with(".jpg")
+        || path.ends_with(".jpeg")
+        || path.ends_with(".gif")
+        || path.ends_with(".webp")
+        || path.ends_with(".avif")
+    {
+        Option.Some(DownloadKind.Image)
+    } else {
+        Option.None
+    }
+}
+
+fn trim_trailing_slashes(s: str) -> str {
+    let end = s.len()
+    while end > 1 && s.byte(end - 1) == 47 {
+        end -= 1
+    }
+    s[0..end].clone()
+}
+
+fn trim_leading_slashes(s: str) -> str {
+    let start = 0
+    while start < s.len() && s.byte(start) == 47 {
+        start += 1
+    }
+    s[start..s.len()].clone()
+}
+
+// Last `/` component (`str::rsplit('/').next()`).
+fn last_path_component(s: str) -> str {
+    let at: u64 = 0
+    let i: u64 = 0
+    while i < s.len() {
+        if s.byte(i) == 47 {
+            at = i + 1
+        }
+        i += 1
+    }
+    s[at..s.len()].clone()
+}
+
+// Builds a bounded plan from absolute or base-relative resource URLs.
+pub fn plan_batch_downloads(
+    urls: Vec<str>,
+    base: Option<str>,
+    max: u64,
+) -> BatchDownloadPlan {
+    let items: Vec<BatchItem> = []
+    let skipped: u64 = 0
+    for raw in urls {
+        let absolute = if raw.starts_with("http://") || raw.starts_with("https://") {
+            raw
+        } else {
+            match base {
+                .Some(base) =>
+                    "${trim_trailing_slashes(base.clone())}/${trim_leading_slashes(raw)}",
+                .None => {
+                    skipped += 1
+                    continue
+                }
+            }
+        }
+        let kind = match resource_kind(absolute.clone()) {
+            .Some(kind) => kind,
+            .None => {
+                skipped += 1
+                continue
+            }
+        }
+        if items.len() >= max {
+            skipped += 1
+            continue
+        }
+        let leaf = last_path_component(absolute.clone())
+        let mut filename = sanitize_save_as_name(leaf, kind.extension())
+        if filename.len() > MAX_HOST_CHARS + 8 {
+            filename = filename[0..MAX_HOST_CHARS + 8].clone()
+        }
+        items.push(BatchItem { url: absolute, kind, filename })
+    }
+    BatchDownloadPlan { items, skipped }
+}
+
+test "classifies css js font and image resources" {
+    assert resource_kind("https://x.test/a.CSS?v=1") == Option.Some(DownloadKind.Css)
+    assert resource_kind("https://x.test/app.min.js") == Option.Some(DownloadKind.Script)
+    assert resource_kind("https://x.test/font.woff2") == Option.Some(DownloadKind.Font)
+    assert resource_kind("https://x.test/pic.webp") == Option.Some(DownloadKind.Image)
+    assert resource_kind("https://x.test/data.json") == Option.None
+}
+
+test "plan resolves relative urls and respects the cap" {
+    let urls: Vec<str> = ["/a.css", "b.JS", "https://cdn.test/f.woff2", "/x.bin", "/d.css"]
+    let plan = plan_batch_downloads(urls, Option.Some("https://site.test/dir/"), 3)
+    assert plan.len() == 3
+    assert plan.skipped == 2
+    assert plan.items[0].url == "https://site.test/dir/a.css"
+    assert plan.items[0].kind == DownloadKind.Css
+    assert plan.items[0].filename == "a.css"
+    assert plan.items[1].url == "https://site.test/dir/b.JS"
+    assert plan.items[2].kind == DownloadKind.Font
+}

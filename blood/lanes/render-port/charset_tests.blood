@@ -1,0 +1,208 @@
+namespace megi_render
+
+// Ports crates/render/src/charset/tests.rs (21 Rust #[test] functions).
+
+fn expect_decoded(bytes: [u8], content_type: str) -> DecodedHtml {
+    match decode_html(bytes, content_type) {
+        .Ok(value) => value,
+        .Err(error) => {
+            let _ = RenderError.describe(error)
+            assert false
+            DecodedHtml { text: "", charset: "" }
+        }
+    }
+}
+
+fn expect_stylesheet(bytes: [u8], content_type: str) -> DecodedStylesheet {
+    match decode_stylesheet(bytes, content_type) {
+        .Ok(value) => value,
+        .Err(error) => {
+            let _ = RenderError.describe(error)
+            assert false
+            DecodedStylesheet { text: "", charset: "" }
+        }
+    }
+}
+
+// ---------- content_type_tests ----------
+
+test "parses charset parameter with optional whitespace" {
+    assert charset_from_content_type("text/html; charset=utf-8") == .Some("utf-8")
+    // RFC 9110 BWS around '=' is allowed.
+    assert charset_from_content_type("text/html;charset = UTF-8") == .Some("UTF-8")
+    assert charset_from_content_type("text/html; charset =\twindows-1252")
+        == .Some("windows-1252")
+    assert charset_from_content_type("text/html; charset=\"iso-8859-1\"")
+        == .Some("iso-8859-1")
+    assert charset_from_content_type("text/html; foo=bar; charset=windows-1252; q=1")
+        == .Some("windows-1252")
+}
+
+test "ignores missing or lookalike charset parameters" {
+    assert charset_from_content_type("text/html") == .None
+    assert charset_from_content_type("text/html; xcharset=utf-8") == .None
+    assert charset_from_content_type("text/html; charset=") == .None
+    assert charset_from_content_type("text/html; charset = ") == .None
+}
+
+// ---------- unit_tests ----------
+
+test "utf8 bom is stripped" {
+    let decoded = expect_decoded(b"\xEF\xBB\xBF<p>hi</p>", "text/html")
+    assert decoded.text == "<p>hi</p>"
+    assert decoded.charset == "utf-8"
+}
+
+test "invalid bytes after bom decode lossily without the bom" {
+    // #1647: lossy decoding of invalid bytes *after* a stripped BOM must
+    // produce U+FFFD, while the BOM itself (U+FEFF) must still be gone.
+    let decoded = expect_decoded(b"\xEF\xBB\xBF\xFF\xFE<p>hi</p>", "text/html")
+    assert decoded.charset == "utf-8"
+    assert !decoded.text.starts_with("\u{FEFF}")
+    assert decoded.text.starts_with("\u{FFFD}")
+}
+
+test "unterminated meta tag does not panic" {
+    // A truncated `<meta` used to slice one byte past the prescan window (#1212).
+    let decoded = expect_decoded(b"<!DOCTYPE html><meta charset=utf-8", "text/html")
+    assert decoded.charset == "utf-8"
+}
+
+test "charset substring without equals does not abort scan" {
+    let decoded = expect_decoded(
+        b"<meta name=\"x\" content=\"charset utf-8\"><meta charset=windows-1252>",
+        "text/html",
+    )
+    assert decoded.charset == "windows-1252"
+}
+
+test "content type charset wins over meta" {
+    let decoded = expect_decoded(
+        b"<meta charset=\"utf-8\"><p>caf\xE9</p>",
+        "text/html; charset=windows-1252",
+    )
+    assert decoded.charset == "windows-1252"
+    assert decoded.text.contains("caf\u{E9}")
+}
+
+test "meta charset is used without header" {
+    let decoded = expect_decoded(b"<meta charset=windows-1252><p>caf\xE9</p>", "text/html")
+    assert decoded.charset == "windows-1252"
+    assert decoded.text.contains("caf\u{E9}")
+}
+
+test "compact meta charset parameter is used without header" {
+    // WHATWG HTML §13.2.3.2: `;` is a valid parameter delimiter before
+    // `charset`, even with no whitespace (#2378).
+    let decoded = expect_decoded(
+        b"<meta http-equiv=Content-Type content=\"text/html;charset=windows-1252\"><p>caf\xE9</p>",
+        "text/html",
+    )
+    assert decoded.charset == "windows-1252"
+    assert decoded.text.contains("caf\u{E9}")
+}
+
+test "unsupported encoding is a typed error" {
+    match decode_html(b"<html></html>", "text/html; charset=shift_jis") {
+        .Err(.UnsupportedCharset(label)) => assert label == "shift_jis",
+        _ => assert false,
+    }
+    match decode_html(b"\xFF\xFE<\x00", "text/html") {
+        .Err(.UnsupportedCharset(_)) => {}
+        _ => assert false,
+    }
+}
+
+test "iso 8859 15 decodes euro and accented bytes" {
+    // ISO-8859-15 (Latin-9) differs from Windows-1252 in a few slots (#1917).
+    let decoded = expect_decoded(b"<p>caf\xE9 \xA4 \xB8</p>", "text/html; charset=iso-8859-15")
+    assert decoded.charset == "iso-8859-15"
+    assert decoded.text.contains("caf\u{E9}")
+    assert decoded.text.contains("\u{20AC}")
+    assert decoded.text.contains("\u{17E}")
+}
+
+test "gbk alias decodes chinese bytes" {
+    // GB2312 bytes for 中文 (D6 D0 CE C4).
+    let decoded = expect_decoded(b"<html>\xD6\xD0\xCE\xC4</html>", "text/html; charset=gb2312")
+    assert decoded.charset == "gbk"
+    assert decoded.text.contains("\u{4E2D}")
+    assert decoded.text.contains("\u{6587}")
+}
+
+test "latin1 alias decodes accented bytes" {
+    let decoded = expect_decoded(b"<p>caf\xE9</p>", "text/html; charset=latin1")
+    assert decoded.charset == "windows-1252"
+    assert decoded.text.contains("\u{E9}")
+}
+
+// ---------- stylesheet_charset_tests ----------
+
+test "utf8 bom is stripped and wins over declarations" {
+    let decoded = expect_stylesheet(
+        b"\xEF\xBB\xBF@charset \"windows-1252\";.a{color:red}",
+        "text/css; charset=windows-1252",
+    )
+    assert decoded.text == "@charset \"windows-1252\";.a{color:red}"
+    assert decoded.charset == "utf-8"
+}
+
+test "charset declaration decodes legacy bytes" {
+    let bytes = b"@charset \"windows-1252\";p::after{content:\"caf\xE9\"}"
+    let decoded = expect_stylesheet(bytes, "text/css")
+    assert decoded.charset == "windows-1252"
+    assert decoded.text.contains("caf\u{E9}")
+}
+
+test "content type charset wins over declaration" {
+    // CSS Syntax §3.2: the HTTP charset is the fallback's first choice.
+    let bytes = b"@charset \"windows-1252\";p::after{content:\"caf\xE9\"}"
+    let decoded = expect_stylesheet(bytes, "text/css; charset=utf-8")
+    assert decoded.charset == "utf-8"
+}
+
+test "loose charset declaration is not recognized" {
+    // Leading whitespace and single quotes are valid CSS but not a valid
+    // encoding declaration.
+    let bytes = b" @charset 'windows-1252';p{color:red}"
+    let decoded = expect_stylesheet(bytes, "text/css")
+    assert decoded.charset == "utf-8"
+    assert decoded.text.byte(0) == ' '
+}
+
+test "unsupported encoding is a typed error (stylesheet)" {
+    match decode_stylesheet(b"@charset \"shift_jis\";", "text/css") {
+        .Err(.UnsupportedCharset(label)) => assert label == "shift_jis",
+        _ => assert false,
+    }
+    match decode_stylesheet(b"\xFF\xFE\x00", "text/css") {
+        .Err(.UnsupportedCharset(_)) => {}
+        _ => assert false,
+    }
+}
+
+// ---------- charset_prescan_tests ----------
+
+test "commented meta charset is ignored" {
+    let bytes = b"<!-- <meta charset=windows-1252> --><meta charset=utf-8>"
+    assert charset_from_meta(bytes) == .Some("utf-8")
+}
+
+test "charset inside another attribute is ignored" {
+    let bytes = b"<meta name=\"charset=utf-8\"><meta charset=windows-1252>"
+    assert charset_from_meta(bytes) == .Some("windows-1252")
+}
+
+test "metadata tag is not a meta tag" {
+    let bytes = b"<metadata charset=utf-8><meta charset=windows-1252>"
+    assert charset_from_meta(bytes) == .Some("windows-1252")
+}
+
+test "compact content type charset is preserved" {
+    // WHATWG HTML §13.2.3.2: no whitespace needed after the semicolon.
+    let bytes = b"<meta http-equiv=Content-Type content=\"text/html;charset=windows-1252\">caf\xE9"
+    assert charset_from_meta(bytes) == .Some("windows-1252")
+    let decoded = expect_decoded(bytes, "text/html")
+    assert decoded.charset == "windows-1252"
+    assert decoded.text.contains("caf\u{E9}")
+}

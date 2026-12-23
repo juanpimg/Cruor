@@ -1,0 +1,351 @@
+namespace megi_webview
+
+// Embeddable WebView façade.
+//
+// Ported from crates/webview/src/lib.rs. It renders pages into an owned RGBA
+// frame and exposes hit-testing and navigation state, but knows nothing about
+// windows, event loops, chrome or a graphics backend.
+//
+// Blood changes (NOTES.md): interior mutability is gone, so mutating methods
+// take `mut w: WebView`; methods returning `&WebFrame`/`&str` return owned
+// clones; the render engine is the `Renderer` seam; the cookie jar and render
+// storage are host services that stay with the adapter.
+
+// Configuration for an embedded WebView.
+@derive(Eq)
+pub struct WebViewOptions {
+    pub viewport: Viewport
+    pub no_network: bool
+    pub full_page: bool
+    pub first_frame_virtual_time_ms: u64
+    pub full_page_virtual_time_ms: u64
+}
+
+pub fn WebViewOptions.new(width: u32, height: u32) -> Result<WebViewOptions, WebError> {
+    let viewport = match Viewport.new(width, height) {
+        .Ok(viewport) => viewport,
+        .Err(error) => return .Err(WebError.Render(error)),
+    }
+    .Ok(WebViewOptions {
+        viewport,
+        no_network: false,
+        full_page: false,
+        first_frame_virtual_time_ms: 250,
+        full_page_virtual_time_ms: 1_000,
+    })
+}
+
+pub fn WebViewOptions.default() -> WebViewOptions {
+    WebViewOptions {
+        viewport: Viewport.default(),
+        no_network: false,
+        full_page: false,
+        first_frame_virtual_time_ms: 250,
+        full_page_virtual_time_ms: 1_000,
+    }
+}
+
+// A rendered, owned frame ready for presentation by any backend.
+pub struct WebFrame {
+    pub url: str
+    pub pixmap: Pixmap
+    pub png: Vec<u8>
+    pub hit_regions: Vec<HitRegion>
+    pub document: Document
+    pub content_height: u32
+    pub content_width: u32
+    pub full_page: bool
+    pub region_top: u32
+    pub video_tracks: Vec<RenderedVideoTrack>
+    pub stats: RenderStats
+}
+
+// An input event translated by the host from its native event system.
+@derive(Eq)
+pub enum WebEvent {
+    PointerMove { x: f32, y: f32 },
+    PointerDown { x: f32, y: f32 },
+    PointerUp { x: f32, y: f32 },
+    Wheel { dx: f32, dy: f32 },
+    TextInput(str),
+    Resize { width: u32, height: u32 },
+}
+
+// Maximum number of host events retained before the oldest are dropped.
+pub const MAX_QUEUED_EVENTS: u64 = 4096
+
+// How many `<meta http-equiv=refresh>` hops one load may follow.
+pub const MAX_META_REFRESH_HOPS: u64 = 5
+
+// An embeddable engine instance; the host drives it.
+pub struct WebView {
+    options: WebViewOptions
+    favicons: FaviconCache
+    renderer: Renderer
+    history: Vec<str>
+    index: u64
+    frame: Option<WebFrame>
+    media: MediaPlaybackState
+    timeline: Option<NavigationTimeline>
+    events: std.VecDeque<WebEvent>
+    script_cache: WebViewScriptCache
+}
+
+// Creates a WebView with no loaded document.
+pub fn WebView.new(options: WebViewOptions) -> Result<WebView, WebError> {
+    .Ok(WebView {
+        options,
+        favicons: FaviconCache.new(),
+        renderer: Renderer.new(),
+        history: [],
+        index: 0,
+        frame: .None,
+        media: MediaPlaybackState.default(),
+        timeline: .None,
+        events: std.VecDeque.new<WebEvent>(),
+        script_cache: WebViewScriptCache.default(),
+    })
+}
+
+pub fn WebView.options(w: WebView) -> WebViewOptions { w.options.clone() }
+
+// Replaces the renderer plan (the adapter entry point).
+pub fn WebView.with_renderer(mut w: WebView, renderer: Renderer) -> WebView {
+    w.renderer = renderer
+    w
+}
+
+pub fn WebView.renderer(w: WebView) -> Renderer { w.renderer.clone() }
+
+// Renders a URL into an owned frame without touching navigation history.
+pub fn WebView.render_with(
+    mut w: WebView,
+    url: str,
+    base_override: Option<str>,
+    host_dom_events: Vec<HostDomEvent>,
+    form_post: Option<(str, Vec<u8>)>,
+    scope: RenderScope,
+) -> Result<(WebFrame, Vec<LocationAction>), WebError> {
+    let base_limits = ScriptingLimits.clamped(ScriptingLimits.for_real_sites())
+    let limits = base_limits
+    match scope {
+        .Viewport => {
+            limits.max_virtual_time_ms = std.num.min(
+                limits.max_virtual_time_ms,
+                w.options.first_frame_virtual_time_ms,
+            )
+            // Progressive scripting: a first paint must not wait for
+            // multi-megabyte bundles.
+            limits.max_script_bytes = std.num.min(
+                limits.max_script_bytes,
+                VIEWPORT_MAX_SCRIPT_BYTES,
+            )
+        }
+        _ => {
+            limits.max_virtual_time_ms = std.num.min(
+                limits.max_virtual_time_ms,
+                w.options.full_page_virtual_time_ms,
+            )
+        }
+    }
+    let base_opts = RenderOptions {
+        viewport: w.options.viewport,
+        no_network: w.options.no_network,
+        base_override,
+        scripting_limits: limits,
+        execution_profile: .Performance,
+        ..RenderOptions.default()
+    }
+    WebViewScriptCache.apply_to(mut w.script_cache, mut base_opts, url)
+
+    let target_viewport = match scope {
+        .Viewport => w.options.viewport,
+        _ => {
+            let committed = w.frame.clone()
+            resolve_target_viewport(
+                mut w,
+                committed,
+                url,
+                base_opts.clone(),
+                w.options.viewport.width,
+                w.options.viewport.height,
+                form_post.clone(),
+            )?
+        }
+    }
+    base_opts.viewport = target_viewport
+    let document_height = match w.frame {
+        .Some(frame) => max_u32(frame.content_height, target_viewport.height),
+        .None => target_viewport.height,
+    }
+    let region_top = apply_scope(scope, mut base_opts, document_height)
+    base_opts.host_dom_events = host_dom_events
+    base_opts.form_post = form_post
+
+    let output = match Renderer.render(mut w.renderer, url, base_opts) {
+        .Ok(output) => output,
+        .Err(error) => return .Err(WebError.Load(RenderError.describe(error))),
+    }
+    let display_url = match base_override {
+        .Some(base) => base.clone(),
+        .None => Url.as_str(output.document_url),
+    }
+    let content = Dimensions.margin_box(output.layout.dimensions)
+    let content_width = std.f32.max(content.width.ceil(), 1.0).to_u32()
+    let raw_height = std.f32.max(
+        scrollable_content_height(output.layout),
+        content.height,
+    )
+    let content_height = std.f32.max(raw_height.ceil(), 1.0).to_u32()
+    let actions = output.location_actions.clone()
+    let frame = WebFrame {
+        url: display_url,
+        pixmap: output.pixmap,
+        png: output.png,
+        hit_regions: output.hit_regions,
+        document: output.document,
+        content_height,
+        content_width,
+        full_page: match scope {
+            .FullPage => true,
+            _ => false,
+        },
+        region_top,
+        video_tracks: output.video_tracks,
+        stats: output.stats,
+    }
+    .Ok((frame, actions))
+}
+
+pub fn WebView.render(mut w: WebView, url: str) -> Result<WebFrame, WebError> {
+    let scope = if w.options.full_page { RenderScope.FullPage } else { RenderScope.Viewport }
+    let pair = WebView.render_with(mut w, url, .None, [], .None, scope)?
+    .Ok(pair.0)
+}
+
+// Reads the current frame through a short-lived borrow. Rust passes
+// `&WebFrame`; the closure takes the owned frame (NOTES.md).
+pub fn WebView.with_frame<R>(w: WebView, read: WebFrame -> R) -> Option<R> {
+    match w.frame {
+        .Some(frame) => .Some(read(frame)),
+        .None => .None,
+    }
+}
+
+// Timeline of the last navigation, when one has completed.
+pub fn WebView.timeline(w: WebView) -> Option<NavigationTimeline> { w.timeline.clone() }
+
+// Observability data of the committed frame.
+pub fn WebView.stats(w: WebView) -> Option<RenderStats> {
+    match w.frame {
+        .Some(frame) => .Some(frame.stats.clone()),
+        .None => .None,
+    }
+}
+
+// Tab icon of the current frame (the network fetch is the adapter's job).
+pub fn WebView.favicon(mut w: WebView) -> Option<Favicon> {
+    let frame = match w.frame {
+        .Some(frame) => frame,
+        .None => return .None,
+    }
+    let document_url = match Url.parse(frame.url) {
+        .Ok(url) => url,
+        .Err(_) => return .None,
+    }
+    let no_network = w.options.no_network
+    .Some(for_page_cached(
+        mut w.favicons,
+        frame.document,
+        document_url,
+        no_network,
+        .None,
+    ))
+}
+
+// Plans the transfer of `href` for the shell to save. Rust performs the fetch;
+// in this lane the loader is the adapter, so the plan is returned (NOTES.md).
+pub fn WebView.download(w: WebView, href: str) -> Result<FetchRequest, str> {
+    let frame = match w.frame {
+        .Some(frame) => frame,
+        .None => return .Err("la página todavía no se ha pintado"),
+    }
+    let document_url = match Url.parse(frame.url) {
+        .Ok(url) => url,
+        .Err(error) => return .Err(UrlError.describe(error)),
+    }
+    let resolved = match Url.join(document_url, href) {
+        .Ok(url) => url,
+        .Err(error) => return .Err("no es una URL: ${UrlError.describe(error)}"),
+    }
+    match FetchRequest.plan(resolved) {
+        .Ok(request) => .Ok(request),
+        .Err(error) => .Err(DownloadError.describe(error)),
+    }
+}
+
+// Topmost DOM node under (x, y), in CSS pixels.
+pub fn WebView.hit_test(w: WebView, x: f32, y: f32) -> Option<NodeId> {
+    match w.frame {
+        .Some(frame) => hit_test(frame.hit_regions, x, y),
+        .None => .None,
+    }
+}
+
+// Nearest `<a href>` under (x, y).
+pub fn WebView.link_at(w: WebView, x: f32, y: f32) -> Option<HitLink> {
+    match w.frame {
+        .Some(frame) => {
+            let regions = frame.hit_regions.clone()
+            find_link_at(frame.document, regions, x, y)
+        }
+        .None => .None,
+    }
+}
+
+// Enqueues a host-translated event for the next drain, bounded to
+// MAX_QUEUED_EVENTS (oldest dropped first).
+pub fn WebView.enqueue_event(mut w: WebView, event: WebEvent) {
+    match event {
+        .Resize { width, height } => {
+            match Viewport.new(width, height) {
+                .Ok(viewport) => w.options.viewport = viewport,
+                .Err(_) => {}
+            }
+            WebView.bounded_push(mut w, .Resize { width, height })
+        }
+        other => WebView.bounded_push(mut w, other),
+    }
+}
+
+priv fn WebView.bounded_push(mut w: WebView, event: WebEvent) {
+    if w.events.len() >= MAX_QUEUED_EVENTS {
+        let _ = w.events.pop_front()
+    }
+    w.events.push_back(event)
+}
+
+// Drains queued events.
+pub fn WebView.drain_events(mut w: WebView) -> Vec<WebEvent> {
+    let out: Vec<WebEvent> = []
+    loop {
+        match w.events.pop_front() {
+            .Some(event) => out.push(event),
+            .None => break,
+        }
+    }
+    out
+}
+
+// Advances the engine (timers/event loop). Currently a no-op: the renderer
+// runs its bounded virtual event loop as part of a load.
+pub fn WebView.tick(w: WebView) { let _ = w }
+
+// Current history URL.
+pub fn WebView.current_url(w: WebView) -> Option<str> {
+    if w.index < w.history.len() { .Some(w.history[w.index].clone()) } else { .None }
+}
+
+pub fn WebView.can_back(w: WebView) -> bool { w.index > 0 }
+
+pub fn WebView.can_forward(w: WebView) -> bool { w.index + 1 < w.history.len() }

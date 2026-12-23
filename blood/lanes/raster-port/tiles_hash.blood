@@ -1,0 +1,474 @@
+namespace megi_raster
+
+// Stable content hashing for tile keys.
+// Ported from crates/raster/src/tiles/hash.rs.
+//
+// Two independent 64-bit lanes give a 128-bit digest; every field carries an
+// explicit tag and length so distinct item sequences cannot serialize to the
+// same byte stream. Arc payload memoization by address is replaced by content
+// hashing (Blood has no pointer identity, NOTES.md).
+
+// FNV-1a offset basis for lane A.
+const LANE_A_SEED: u64 = 0xcbf2_9ce4_8422_2325
+// FNV-1a prime.
+const FNV_PRIME: u64 = 0x0000_0100_0000_01b3
+// Seed for lane B (none of FNV's constants).
+const LANE_B_SEED: u64 = 0x6a09_e667_f3bc_c909
+// Multiplier of lane B.
+const LANE_B_PRIME: u64 = 0x9e37_79b9_7f4a_7c15
+
+// A deterministic two-lane hasher (128-bit digest).
+@derive(Copy)
+pub struct StableHasher {
+    a: u64,
+    b: u64,
+}
+
+pub fn StableHasher.new() -> StableHasher {
+    StableHasher { a: LANE_A_SEED, b: LANE_B_SEED }
+}
+
+// Feeds raw bytes into both lanes.
+pub fn StableHasher.write_bytes(mut hasher: StableHasher, bytes: [u8]) {
+    let a = hasher.a
+    let b = hasher.b
+    let index = 0u64
+    while index < bytes.len() {
+        let byte = bytes[index].to_u64()
+        a = (a ^ byte).wrapping_mul(FNV_PRIME)
+        b = (b.rotate_left(11) ^ byte).wrapping_mul(LANE_B_PRIME)
+        index += 1
+    }
+    hasher.a = a
+    hasher.b = b
+}
+
+pub fn StableHasher.write_u8(mut hasher: StableHasher, value: u8) {
+    let bytes: [u8; 1] = [value]
+    hasher.write_bytes(bytes)
+}
+
+pub fn StableHasher.write_bool(mut hasher: StableHasher, value: bool) {
+    hasher.write_u8(if value { 1 } else { 0 })
+}
+
+pub fn StableHasher.write_u16(mut hasher: StableHasher, value: u16) {
+    let bytes: [u8; 2] = [value.to_u8(), (value >> 8).to_u8()]
+    hasher.write_bytes(bytes)
+}
+
+pub fn StableHasher.write_u32(mut hasher: StableHasher, value: u32) {
+    let bytes: [u8; 4] = [value.to_u8(), (value >> 8).to_u8(), (value >> 16).to_u8(), (value >> 24).to_u8()]
+    hasher.write_bytes(bytes)
+}
+
+pub fn StableHasher.write_u64(mut hasher: StableHasher, value: u64) {
+    let bytes: [u8; 8] = [
+        value.to_u8(),
+        (value >> 8).to_u8(),
+        (value >> 16).to_u8(),
+        (value >> 24).to_u8(),
+        (value >> 32).to_u8(),
+        (value >> 40).to_u8(),
+        (value >> 48).to_u8(),
+        (value >> 56).to_u8(),
+    ]
+    hasher.write_bytes(bytes)
+}
+
+// Feeds an f32 by its exact bit pattern.
+pub fn StableHasher.write_f32(mut hasher: StableHasher, value: f32) {
+    hasher.write_u32(value.to_bits())
+}
+
+// Feeds a string with an explicit length prefix.
+pub fn StableHasher.write_str(mut hasher: StableHasher, value: str) {
+    hasher.write_u64(value.len())
+    hasher.write_bytes(value)
+}
+
+// Feeds a rectangle: four exact f32 bit patterns.
+pub fn StableHasher.write_rect(mut hasher: StableHasher, rect: Rect) {
+    hasher.write_f32(rect.x)
+    hasher.write_f32(rect.y)
+    hasher.write_f32(rect.width)
+    hasher.write_f32(rect.height)
+}
+
+// Final 128-bit digest: two independently mixed 64-bit lanes.
+pub fn StableHasher.finish(hasher: StableHasher) -> (u64, u64) {
+    (mix64(hasher.a), mix64(hasher.b))
+}
+
+// SplitMix64 finalizer.
+fn mix64(value: u64) -> u64 {
+    let mixed = value
+    mixed = mixed ^ (mixed >> 30)
+    mixed = mixed.wrapping_mul(0xbf58_476d_1ce4_e5b9)
+    mixed = mixed ^ (mixed >> 27)
+    mixed = mixed.wrapping_mul(0x94d0_49bb_1331_11eb)
+    mixed ^ (mixed >> 31)
+}
+
+// Distinct tags for variants whose payload is richer than raw fields.
+const TAG_IMAGE: u8 = 1
+const TAG_MASK_GROUP: u8 = 2
+const TAG_TEXT_MASK_GROUP: u8 = 3
+const TAG_GRADIENT: u8 = 4
+const TAG_EFFECT_GROUP: u8 = 5
+const TAG_OPACITY_GROUP: u8 = 6
+const TAG_PUSH_SPATIAL: u8 = 7
+const TAG_PUSH_CLIP_NODE: u8 = 8
+const TAG_OTHER: u8 = 0
+
+// Hashes one display item. Node references are resolved through `list` so a
+// scroll or clip update changes the key (the key follows the value).
+pub fn hash_item(mut hasher: StableHasher, item: DisplayItem, list: DisplayList) {
+    match item {
+        .Image { rect, image } => {
+            hasher.write_u8(TAG_IMAGE)
+            hasher.write_rect(rect)
+            hash_image(hasher, image)
+        }
+        .PushMaskGroup { rect, mask } => {
+            hasher.write_u8(TAG_MASK_GROUP)
+            hasher.write_rect(rect)
+            let index = 0u64
+            while index < mask.data.len() {
+                hasher.write_u8(mask.data[index])
+                index += 1
+            }
+        }
+        .PushTextMaskGroup { rect, runs } => {
+            hasher.write_u8(TAG_TEXT_MASK_GROUP)
+            hasher.write_rect(rect)
+            hash_text_mask_runs(hasher, runs)
+        }
+        .Gradient { rect, gradient } => {
+            hasher.write_u8(TAG_GRADIENT)
+            hasher.write_rect(rect)
+            hash_gradient(hasher, gradient)
+        }
+        .EffectGroup { rect, filters, blend, items } => {
+            hasher.write_u8(TAG_EFFECT_GROUP)
+            hasher.write_rect(rect)
+            hash_filters(hasher, filters)
+            hash_blend(hasher, blend)
+            hash_items(hasher, items, list)
+        }
+        .OpacityGroup { rect, opacity, items } => {
+            hasher.write_u8(TAG_OPACITY_GROUP)
+            hasher.write_rect(rect)
+            hasher.write_f32(opacity)
+            hash_items(hasher, items, list)
+        }
+        .PushSpatial { id } => {
+            hasher.write_u8(TAG_PUSH_SPATIAL)
+            match list.spatial_node(id) {
+                .Some(node) => {
+                    hasher.write_u8(1)
+                    let i = 0u64
+                    while i < 6 {
+                        hasher.write_f32(node.transform[i])
+                        i += 1
+                    }
+                    hasher.write_f32(node.scroll_offset.0)
+                    hasher.write_f32(node.scroll_offset.1)
+                }
+                .None => hasher.write_u8(0),
+            }
+        }
+        .PushClipNode { id } => {
+            hasher.write_u8(TAG_PUSH_CLIP_NODE)
+            match list.clip_node(id) {
+                .Some(node) => {
+                    hasher.write_u8(1)
+                    hasher.write_rect(node.rect)
+                }
+                .None => hasher.write_u8(0),
+            }
+        }
+        other => {
+            hasher.write_u8(TAG_OTHER)
+            hash_plain_item(hasher, other)
+        }
+    }
+}
+
+// Hashes a plain item: variant tag, rectangle and the scalar fields that move
+// pixels. Blood has no derived Debug, so fields are written explicitly.
+fn hash_plain_item(mut hasher: StableHasher, item: DisplayItem) {
+    match item {
+        .SolidColor { rect, color } => {
+            hasher.write_f32(1.0)
+            hasher.write_rect(rect)
+            hash_color(hasher, color)
+        }
+        .Border { rect, sides } => {
+            hasher.write_f32(2.0)
+            hasher.write_rect(rect)
+        }
+        .Text { text, rect, color, font_size, font_family, font_weight, font_italic, advance, baseline, letter_spacing, word_spacing } => {
+            hasher.write_f32(3.0)
+            hasher.write_rect(rect)
+            hasher.write_str(text)
+            hasher.write_str(font_family)
+            hasher.write_u16(font_weight)
+            hasher.write_bool(font_italic)
+            hasher.write_f32(font_size)
+            hasher.write_f32(advance)
+            hasher.write_f32(baseline)
+            hasher.write_f32(letter_spacing)
+            hasher.write_f32(word_spacing)
+            hash_color(hasher, color)
+        }
+        .RotatedText { text, rect, .. } | .RotatedText180 { text, rect, .. } => {
+            hasher.write_f32(4.0)
+            hasher.write_rect(rect)
+            hasher.write_str(text)
+        }
+        .TextDecoration { rect, color } | .Marker { rect, color, .. } => {
+            hasher.write_f32(5.0)
+            hasher.write_rect(rect)
+            hash_color(hasher, color)
+        }
+        .RoundedRect { rect, radii, color } => {
+            hasher.write_f32(6.0)
+            hasher.write_rect(rect)
+            hash_radii(hasher, radii)
+            hash_color(hasher, color)
+        }
+        .RoundedBorder { rect, radii, .. } | .BoxShadow { rect, radii, .. } => {
+            hasher.write_f32(7.0)
+            hasher.write_rect(rect)
+            hash_radii(hasher, radii)
+        }
+        .PushRoundedGroup { rect, radii } => {
+            hasher.write_f32(8.0)
+            hasher.write_rect(rect)
+            hash_radii(hasher, radii)
+        }
+        .PushClip { rect } => {
+            hasher.write_f32(9.0)
+            hasher.write_rect(rect)
+        }
+        .PushTransform { matrix } => {
+            hasher.write_f32(10.0)
+            let i = 0u64
+            while i < 6 {
+                hasher.write_f32(matrix[i])
+                i += 1
+            }
+        }
+        .TextShadow { text, rect, color, font_size, offset_x, offset_y, blur, .. } => {
+            hasher.write_f32(11.0)
+            hasher.write_rect(rect)
+            hasher.write_str(text)
+            hasher.write_f32(font_size)
+            hasher.write_f32(offset_x)
+            hasher.write_f32(offset_y)
+            hasher.write_f32(blur)
+            hash_color(hasher, color)
+        }
+        .BackdropFilter { rect, filters } => {
+            hasher.write_f32(12.0)
+            hasher.write_rect(rect)
+            hash_filters(hasher, filters)
+        }
+        .PopClip
+        | .PopTransform
+        | .PopSpatial
+        | .PopClipNode
+        | .PopRoundedGroup
+        | .PopTextMaskGroup
+        | .PopMaskGroup => hasher.write_f32(13.0),
+    }
+}
+
+fn hash_color(mut hasher: StableHasher, color: Color) {
+    hasher.write_u8(color.r)
+    hasher.write_u8(color.g)
+    hasher.write_u8(color.b)
+    hasher.write_u8(color.a)
+}
+
+fn hash_radii(mut hasher: StableHasher, radii: BorderRadii) {
+    hash_radius(hasher, radii.top_left)
+    hash_radius(hasher, radii.top_right)
+    hash_radius(hasher, radii.bottom_right)
+    hash_radius(hasher, radii.bottom_left)
+}
+
+fn hash_radius(mut hasher: StableHasher, radius: Radius) {
+    hash_length(hasher, radius.x)
+    hash_length(hasher, radius.y)
+}
+
+fn hash_length(mut hasher: StableHasher, length: Length) {
+    match length {
+        .Px(px) => {
+            hasher.write_u8(0)
+            hasher.write_f32(px)
+        }
+        .Percent(pct) => {
+            hasher.write_u8(1)
+            hasher.write_f32(pct)
+        }
+        .Auto => hasher.write_u8(2),
+    }
+}
+
+fn hash_blend(mut hasher: StableHasher, blend: MixBlendMode) {
+    match blend {
+        .Normal => hasher.write_u8(0),
+        .Multiply => hasher.write_u8(1),
+        .Screen => hasher.write_u8(2),
+        .Overlay => hasher.write_u8(3),
+        .Darken => hasher.write_u8(4),
+        .Lighten => hasher.write_u8(5),
+    }
+}
+
+fn hash_filters(mut hasher: StableHasher, filters: [FilterFunction]) {
+    hasher.write_u64(filters.len())
+    for filter in filters {
+        match filter {
+            .Blur(radius) => {
+                hasher.write_u8(1)
+                hasher.write_f32(radius)
+            }
+            .Brightness(k) => {
+                hasher.write_u8(2)
+                hasher.write_f32(k)
+            }
+            .Contrast(k) => {
+                hasher.write_u8(3)
+                hasher.write_f32(k)
+            }
+            .Grayscale(a) => {
+                hasher.write_u8(4)
+                hasher.write_f32(a)
+            }
+            .Invert(a) => {
+                hasher.write_u8(5)
+                hasher.write_f32(a)
+            }
+            .Opacity(a) => {
+                hasher.write_u8(6)
+                hasher.write_f32(a)
+            }
+            .Sepia(a) => {
+                hasher.write_u8(7)
+                hasher.write_f32(a)
+            }
+            .Saturate(a) => {
+                hasher.write_u8(8)
+                hasher.write_f32(a)
+            }
+            .HueRotate(d) => {
+                hasher.write_u8(9)
+                hasher.write_f32(d)
+            }
+            .DropShadow { offset_x, offset_y, blur, color } => {
+                hasher.write_u8(10)
+                hasher.write_f32(offset_x)
+                hasher.write_f32(offset_y)
+                hasher.write_f32(blur)
+                hash_color(hasher, color)
+            }
+        }
+    }
+}
+
+fn hash_items(mut hasher: StableHasher, items: [DisplayItem], list: DisplayList) {
+    hasher.write_u64(items.len())
+    for item in items {
+        hash_item(hasher, item, list)
+    }
+}
+
+fn hash_image(mut hasher: StableHasher, image: RgbaImage) {
+    hasher.write_u32(image.width)
+    hasher.write_u32(image.height)
+    let index = 0u64
+    while index < image.data.len() {
+        hasher.write_u8(image.data[index])
+        index += 1
+    }
+}
+
+fn hash_gradient(mut hasher: StableHasher, gradient: Gradient) {
+    hash_gradient_kind(hasher, gradient.kind)
+    let stop_index = 0u64
+    while stop_index < gradient.stops.len() {
+        let stop = gradient.stops[stop_index]
+        hash_color(hasher, stop.color)
+        match stop.position {
+            .Some(position) => {
+                hasher.write_u8(1)
+                hash_length(hasher, position)
+            }
+            .None => hasher.write_u8(0),
+        }
+        stop_index += 1
+    }
+    let hint_index = 0u64
+    while hint_index < gradient.hints.len() {
+        match gradient.hints[hint_index] {
+            .Some(hint) => {
+                hasher.write_u8(1)
+                hash_length(hasher, hint)
+            }
+            .None => hasher.write_u8(0),
+        }
+        hint_index += 1
+    }
+    hasher.write_bool(gradient.repeating)
+}
+
+fn hash_gradient_kind(mut hasher: StableHasher, kind: GradientKind) {
+    match kind {
+        .Linear(linear) => {
+            hasher.write_u8(0)
+            match linear.direction {
+                .Angle(degrees) => {
+                    hasher.write_u8(0)
+                    hasher.write_f32(degrees)
+                }
+                .ToTop => hasher.write_u8(1),
+                .ToRight => hasher.write_u8(2),
+                .ToBottom => hasher.write_u8(3),
+                .ToLeft => hasher.write_u8(4),
+                .ToTopRight => hasher.write_u8(5),
+                .ToTopLeft => hasher.write_u8(6),
+                .ToBottomRight => hasher.write_u8(7),
+                .ToBottomLeft => hasher.write_u8(8),
+            }
+        }
+        .Radial(radial) => {
+            hasher.write_u8(1)
+            hash_length(hasher, radial.position.x)
+            hash_length(hasher, radial.position.y)
+        }
+        .Conic(conic) => {
+            hasher.write_u8(2)
+            hash_length(hasher, conic.position.x)
+            hash_length(hasher, conic.position.y)
+            hasher.write_f32(conic.from_angle)
+        }
+    }
+}
+
+fn hash_text_mask_runs(mut hasher: StableHasher, runs: [TextMaskRun]) {
+    hasher.write_u64(runs.len())
+    for run in runs {
+        hasher.write_str(run.text)
+        hasher.write_rect(run.rect)
+        hasher.write_f32(run.font_size)
+        hasher.write_str(run.font_family)
+        hasher.write_u16(run.font_weight)
+        hasher.write_bool(run.font_italic)
+        hasher.write_f32(run.advance)
+        hasher.write_f32(run.baseline)
+    }
+}

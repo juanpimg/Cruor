@@ -1,0 +1,948 @@
+namespace megi
+
+// Block, inline and table layout, arena based. Every box stores absolute
+// border-box coordinates; text boxes are positioned runs produced by inline
+// layout, and inline element boxes group the runs that belong to one element
+// so paint can draw their background, border and padding.
+
+pub struct Token { text: str, style: Style, group: u64, dy: i64, extra: u64 }
+
+// Bounding rectangle of the text runs of one inline element on one line.
+struct GroupExtent {
+    seen: bool,
+    min_x: u64,
+    max_x: u64,
+    min_y: u64,
+    max_y: u64,
+    ids: Vec<u64>,
+}
+
+pub struct LayoutBox {
+    node: u64,
+    block: bool,
+    inline_box: bool,
+    x: u64,
+    y: u64,
+    width: u64,
+    height: u64,
+    style: Style,
+    text: str,
+    children: Vec<u64>,
+}
+
+pub struct Layout { boxes: Vec<LayoutBox>, root: u64 }
+
+pub fn Layout.new() -> Layout {
+    let boxes: Vec<LayoutBox> = []
+    Layout { boxes, root: 0 }
+}
+
+fn max_u64(a: u64, b: u64) -> u64 {
+    if a > b { a } else { b }
+}
+
+fn add_box(mut l: Layout, node: u64, block: bool, x: u64, y: u64, w: u64, h: u64, style: Style, text: str) -> u64 {
+    let id = l.boxes.len()
+    l.boxes.push(LayoutBox { node, block, inline_box: false, x, y, width: w, height: h, style, text: text.clone(), children: [] })
+    id
+}
+
+fn add_child(mut l: Layout, parent: u64, child: u64) {
+    l.boxes[parent].children.push(child)
+}
+
+pub fn Layout.height(l: Layout) -> u64 {
+    let max: u64 = 0
+    // Skip the root: its height is the flow height including trailing margins.
+    // The canvas only needs the painted content (the reference pages are
+    // trimmed to their content too).
+    let i: u64 = 1
+    while i < l.boxes.len() {
+        let b = l.boxes[i]
+        if b.y + b.height > max {
+            max = b.y + b.height
+        }
+        i += 1
+    }
+    if max == 0 { 1 } else { max }
+}
+
+pub fn Layout.box_count(l: Layout) -> u64 {
+    l.boxes.len()
+}
+
+pub fn Layout.root(l: Layout) -> u64 {
+    l.root
+}
+
+pub fn Layout.is_block(l: Layout, i: u64) -> bool {
+    l.boxes[i].block
+}
+
+pub fn Layout.text_at(l: Layout, i: u64) -> str {
+    l.boxes[i].text.clone()
+}
+
+pub fn Layout.x(l: Layout, i: u64) -> u64 { l.boxes[i].x }
+
+pub fn Layout.y(l: Layout, i: u64) -> u64 { l.boxes[i].y }
+
+pub fn Layout.width(l: Layout, i: u64) -> u64 { l.boxes[i].width }
+
+pub fn Layout.height_at(l: Layout, i: u64) -> u64 { l.boxes[i].height }
+
+fn is_block_level(s: Style) -> bool {
+    s.display == .Block || s.display == .ListItem
+}
+
+// `pre` is laid out as a block even though the UA sheet leaves it inline.
+// `aside`, `dl`, `dt`, `dd` and friends are block-level in HTML but missing
+// from the lane's UA sheet (style.blood, owned by another lane); layout treats
+// them as blocks so their content stacks instead of running together.
+fn is_block_node(d: Dom, styles: Vec<Style>, node: u64) -> bool {
+    if d.kind(node) == .Element {
+        let tag = d.tag(node)
+        if tag == "pre" || tag == "aside" || tag == "dl" || tag == "dt" || tag == "dd"
+            || tag == "figure" || tag == "figcaption" || tag == "address"
+            || tag == "details" || tag == "summary" {
+            return true
+        }
+    }
+    is_block_level(styles[node])
+}
+
+// ---------------------------------------------------------------------------
+// Inline content: tokens with collapsed whitespace, inline element groups.
+
+fn push_space(mut tokens: Vec<Token>, style: Style, group: u64) {
+    if tokens.len() > 0 {
+        let last = tokens[tokens.len() - 1].text
+        if last != " " && last != "\n" {
+            tokens.push(Token { text: " ", style, group, dy: 0, extra: 0 })
+        }
+    }
+}
+
+fn tokenize_text(text: str, style: Style, group: u64, dy: i64, mut tokens: Vec<Token>) {
+    let flat = text.replace("\r", " ").replace("\n", " ").replace("\t", " ")
+    let pending = false
+    for part in flat.split(" ") {
+        if part.len() == 0 {
+            pending = true
+            continue
+        }
+        if pending {
+            push_space(mut tokens, style, group)
+        }
+        pending = false
+        tokens.push(Token { text: part.clone(), style, group, dy, extra: 0 })
+        // Words are separated by the split delimiter; a following word needs
+        // the space. Trailing whitespace is handled after the loop.
+        pending = true
+    }
+    if pending && flat.ends_with(" ") {
+        push_space(mut tokens, style, group)
+    }
+}
+
+fn inline_chrome(st: Style) -> bool {
+    st.background.a > 0
+        || st.padding.horizontal() > 0 || st.padding.vertical() > 0
+        || st.border.horizontal() > 0 || st.border.vertical() > 0
+}
+
+fn collect_tokens(d: Dom, styles: Vec<Style>, node: u64, group: u64, dy: i64, shrink: bool, mut groups: Vec<Style>, mut tokens: Vec<Token>) {
+    let st = styles[node]
+    if d.kind(node) == .Text {
+        let ts = st
+        if shrink {
+            ts.font_size = st.font_size * 13 / 16
+            if ts.font_size < 1 { ts.font_size = 1 }
+        }
+        tokenize_text(d.text(node), ts, group, dy, mut tokens)
+        return
+    }
+    if d.kind(node) == .Element && d.tag(node) == "br" {
+        tokens.push(Token { text: "\n", style: st, group, dy: 0, extra: 0 })
+        return
+    }
+    let next_group = group
+    if d.kind(node) == .Element && inline_chrome(st) {
+        next_group = groups.len()
+        groups.push(st)
+    }
+    let next_dy = dy
+    let next_shrink = shrink
+    if d.kind(node) == .Element {
+        let tag = d.tag(node)
+        if tag == "sup" {
+            next_dy -= (st.font_size / 3).to_i64()
+            next_shrink = true
+        } else if tag == "sub" {
+            next_dy += (st.font_size / 5).to_i64()
+            next_shrink = true
+        }
+    }
+    // Horizontal margins of inline elements still take space in the line.
+    if d.kind(node) == .Element && !is_block_level(st) && st.margin.left > 0 {
+        tokens.push(Token { text: "", style: st, group, dy: 0, extra: st.margin.left })
+    }
+    for i in 0..d.child_count(node) {
+        collect_tokens(d, styles, d.child(node, i), next_group, next_dy, next_shrink, mut groups, mut tokens)
+    }
+    if d.kind(node) == .Element && !is_block_level(st) && st.margin.right > 0 {
+        tokens.push(Token { text: "", style: st, group, dy: 0, extra: st.margin.right })
+    }
+}
+
+fn empty_extents(n: u64) -> Vec<GroupExtent> {
+    let v: Vec<GroupExtent> = []
+    for _ in 0..n {
+        v.push(GroupExtent { seen: false, min_x: 0, max_x: 0, min_y: 0, max_y: 0, ids: [] })
+    }
+    v
+}
+
+// Turns the extents recorded for one line into inline element boxes and moves
+// their text runs under them. `shift` is the alignment offset of the line.
+fn finish_line(mut l: Layout, parent_box: u64, groups: Vec<Style>, extents: Vec<GroupExtent>, shift: u64) {
+    for gi in 0..extents.len() {
+        let e = extents[gi]
+        if !e.seen { continue }
+        let st = groups[gi]
+        let gx = e.min_x + shift - st.padding.left - st.border.left
+        let gy = if e.min_y > st.padding.top { e.min_y - st.padding.top } else { 0 }
+        let gw = (e.max_x - e.min_x) + st.padding.horizontal() + st.border.horizontal()
+        let gh = (e.max_y - e.min_y) + st.padding.vertical() + st.border.vertical()
+        let id = add_box(mut l, 0, false, gx, gy, gw, gh, st, "")
+        l.boxes[id].inline_box = true
+        let ids = e.ids.clone()
+        let old = l.boxes[parent_box].children.clone()
+        let new_children: Vec<u64> = []
+        let inserted = false
+        for c in old {
+            if ids.contains(c) {
+                if !inserted {
+                    new_children.push(id)
+                    inserted = true
+                }
+            } else {
+                new_children.push(c)
+            }
+        }
+        l.boxes[parent_box].children = new_children
+        l.boxes[id].children = ids
+    }
+}
+
+fn align_shift(align: TextAlign, max_w: u64, line_w: u64) -> u64 {
+    if line_w >= max_w {
+        0
+    } else if align == .Center {
+        (max_w - line_w) / 2
+    } else if align == .Right {
+        max_w - line_w
+    } else {
+        0
+    }
+}
+
+fn layout_lines(mut l: Layout, parent_box: u64, tokens: Vec<Token>, groups: Vec<Style>, x: u64, mut y: u64, max_w: u64, align: TextAlign, no_wrap: bool) -> u64 {
+    let limit = if no_wrap { 0xFFFFFFFFFFFFFFFF } else if max_w == 0 { 1 } else { max_w }
+    let line_start = l.boxes.len()
+    let cur_x = x
+    let line_h: u64 = 0
+    let extents = empty_extents(groups.len())
+    let cur_group: u64 = 0
+    let n = tokens.len()
+    for ti in 0..n {
+        let t_text = tokens[ti].text.clone()
+        let t_style = tokens[ti].style
+        let t_group = tokens[ti].group
+        let t_dy = tokens[ti].dy
+        let t_extra = tokens[ti].extra
+        let h = t_style.line_h()
+        if t_text == "\n" {
+            if cur_group > 0 {
+                cur_x += groups[cur_group].padding.right + groups[cur_group].border.right
+            }
+            let shift = align_shift(align, limit, cur_x - x)
+            let end = l.boxes.len()
+            for idx in line_start..end {
+                l.boxes[idx].x += shift
+            }
+            finish_line(mut l, parent_box, groups, extents, shift)
+            y += if line_h > 0 { line_h } else { h }
+            cur_x = x
+            line_h = 0
+            line_start = l.boxes.len()
+            extents = empty_extents(groups.len())
+            cur_group = 0
+            continue
+        }
+        let w = text_width(t_text, t_style.font_size) + t_extra
+        if t_text == " " && cur_x == x {
+            continue
+        }
+        // A space that ends the run (or precedes a hard break) is not painted.
+        if t_text == " " && (ti + 1 == n || tokens[ti + 1].text == "\n") {
+            continue
+        }
+        if !no_wrap && t_text.len() > 0 && cur_x + w > x + limit && cur_x > x {
+            if cur_group > 0 {
+                cur_x += groups[cur_group].padding.right + groups[cur_group].border.right
+            }
+            let shift = align_shift(align, limit, cur_x - x)
+            let end = l.boxes.len()
+            for idx in line_start..end {
+                l.boxes[idx].x += shift
+            }
+            finish_line(mut l, parent_box, groups, extents, shift)
+            y += line_h
+            cur_x = x
+            line_h = 0
+            line_start = l.boxes.len()
+            extents = empty_extents(groups.len())
+            cur_group = 0
+            if t_text == " " {
+                continue
+            }
+        }
+        if t_group != cur_group {
+            if cur_group > 0 {
+                cur_x += groups[cur_group].padding.right + groups[cur_group].border.right
+            }
+            if t_group > 0 {
+                cur_x += groups[t_group].padding.left + groups[t_group].border.left
+                if !extents[t_group].seen {
+                    extents[t_group].min_x = cur_x
+                }
+            }
+            cur_group = t_group
+        }
+        if t_text.len() == 0 {
+            // Pure margin advance.
+            cur_x += w
+            continue
+        }
+        let ty_i = y.to_i64() + t_dy
+        let ty = if ty_i < 0 { 0 } else { ty_i.to_u64() }
+        let id = add_box(mut l, 0, false, cur_x, ty, w, h, t_style, t_text)
+        add_child(mut l, parent_box, id)
+        if t_group > 0 {
+            if !extents[t_group].seen {
+                extents[t_group].seen = true
+                extents[t_group].min_y = ty
+                extents[t_group].max_y = ty + h
+            } else {
+                if ty < extents[t_group].min_y { extents[t_group].min_y = ty }
+                if ty + h > extents[t_group].max_y { extents[t_group].max_y = ty + h }
+            }
+            extents[t_group].max_x = cur_x + w
+            extents[t_group].ids.push(id)
+        }
+        cur_x += w
+        if h > line_h {
+            line_h = h
+        }
+    }
+    if cur_group > 0 {
+        cur_x += groups[cur_group].padding.right + groups[cur_group].border.right
+    }
+    let end = l.boxes.len()
+    let shift = align_shift(align, limit, cur_x - x)
+    for idx in line_start..end {
+        l.boxes[idx].x += shift
+    }
+    finish_line(mut l, parent_box, groups, extents, shift)
+    y + line_h
+}
+
+// ---------------------------------------------------------------------------
+// Margin collapsing. Only vertical, in-flow, non-negative margins.
+
+fn effective_margin_top(d: Dom, styles: Vec<Style>, node: u64, depth: u64) -> u64 {
+    if !is_block_node(d, styles, node) {
+        return 0
+    }
+    let st = styles[node]
+    let mt = st.margin.top
+    if depth > 8 || st.border.top > 0 || st.padding.top > 0 || st.height > 0 {
+        return mt
+    }
+    for i in 0..d.child_count(node) {
+        let c = d.child(node, i)
+        if styles[c].display == .None { continue }
+        if d.kind(c) == .Text && d.text(c).trim().len() == 0 { continue }
+        if is_block_node(d, styles, c) {
+            return max_u64(mt, effective_margin_top(d, styles, c, depth + 1))
+        }
+        return mt
+    }
+    // No in-flow children: the block's own top and bottom margins collapse.
+    max_u64(mt, st.margin.bottom)
+}
+
+fn effective_margin_bottom(d: Dom, styles: Vec<Style>, node: u64, depth: u64) -> u64 {
+    if !is_block_node(d, styles, node) {
+        return 0
+    }
+    let st = styles[node]
+    let mb = st.margin.bottom
+    if depth > 8 || st.border.bottom > 0 || st.padding.bottom > 0 || st.height > 0 {
+        return mb
+    }
+    let n = d.child_count(node)
+    let i = n
+    while i > 0 {
+        i -= 1
+        let c = d.child(node, i)
+        if styles[c].display == .None { continue }
+        if d.kind(c) == .Text && d.text(c).trim().len() == 0 { continue }
+        if is_block_node(d, styles, c) {
+            return max_u64(mb, effective_margin_bottom(d, styles, c, depth + 1))
+        }
+        return mb
+    }
+    max_u64(mb, st.margin.top)
+}
+
+// ---------------------------------------------------------------------------
+// Block layout.
+
+fn content_width_of(st: Style, cb_width: u64) -> u64 {
+    let chrome = st.margin.horizontal() + st.padding.horizontal() + st.border.horizontal()
+    let w = if chrome < cb_width { cb_width - chrome } else { 0 }
+    if st.width > 0 { w = st.width }
+    if st.max_width > 0 && w > st.max_width { w = st.max_width }
+    w
+}
+
+// Left border-box edge. When max-width clamped the content width and both
+// horizontal margins are zero at the viewport edge, treat it as `margin: auto`
+// and centre the box (the stylesheet's `auto` is not kept by the cascade).
+fn border_x_of(st: Style, x: u64, cb_width: u64) -> u64 {
+    let chrome = st.margin.horizontal() + st.padding.horizontal() + st.border.horizontal()
+    let raw = if chrome < cb_width { cb_width - chrome } else { 0 }
+    if st.width > 0 { raw = st.width }
+    let w = raw
+    let clamped = false
+    if st.max_width > 0 && w > st.max_width {
+        w = st.max_width
+        clamped = true
+    }
+    if clamped && st.margin.left == 0 && st.margin.right == 0 && x == 0 {
+        let total = w + st.padding.horizontal() + st.border.horizontal()
+        if total < cb_width {
+            return (cb_width - total) / 2
+        }
+    }
+    x + st.margin.left
+}
+
+fn layout_children(mut l: Layout, d: Dom, styles: Vec<Style>, node: u64, parent_box: u64, x: u64, mut y: u64, w: u64) -> u64 {
+    let n = d.child_count(node)
+    let pst = styles[node]
+    let is_doc = d.kind(node) == .Document
+    let collapse_first = !is_doc && pst.border.top == 0 && pst.padding.top == 0
+    let collapse_last = !is_doc && pst.border.bottom == 0 && pst.padding.bottom == 0 && pst.height == 0
+    let pending: u64 = 0
+    let first: bool = true
+    let had_content: bool = false
+    let i: u64 = 0
+    while i < n {
+        let child = d.child(node, i)
+        let cst = styles[child]
+        if cst.display == .None {
+            i += 1
+            continue
+        }
+        if is_block_node(d, styles, child) {
+            let mt = effective_margin_top(d, styles, child, 0)
+            let gap = if first && collapse_first && !had_content {
+                0
+            } else if first {
+                mt
+            } else {
+                max_u64(pending, mt)
+            }
+            y += gap
+            y = layout_node(mut l, d, styles, child, parent_box, x, y, w)
+            pending = effective_margin_bottom(d, styles, child, 0)
+            first = false
+            had_content = true
+            i += 1
+        } else {
+            let tokens: Vec<Token> = []
+            let groups: Vec<Style> = [Style.default()]
+            let j = i
+            while j < n {
+                let c = d.child(node, j)
+                let s = styles[c]
+                if s.display == .None {
+                    j += 1
+                    continue
+                }
+                if is_block_node(d, styles, c) {
+                    break
+                }
+                collect_tokens(d, styles, c, 0, 0, false, mut groups, mut tokens)
+                j += 1
+            }
+            if tokens.len() > 0 {
+                y = layout_lines(mut l, parent_box, tokens, groups, x, mut y, w, styles[node].text_align, false)
+                pending = 0
+                first = false
+                had_content = true
+            }
+            i = j
+        }
+    }
+    if collapse_last { y } else { y + pending }
+}
+
+fn collect_pre_tokens(d: Dom, styles: Vec<Style>, node: u64, mut tokens: Vec<Token>) {
+    let st = styles[node]
+    if d.kind(node) == .Text {
+        let txt = d.text(node).replace("\t", "    ")
+        let k: u64 = 0
+        for line in txt.split("\n") {
+            if k > 0 {
+                tokens.push(Token { text: "\n", style: st, group: 0, dy: 0, extra: 0 })
+            }
+            if line.len() > 0 {
+                tokens.push(Token { text: line.clone(), style: st, group: 0, dy: 0, extra: 0 })
+            }
+            k += 1
+        }
+        return
+    }
+    for i in 0..d.child_count(node) {
+        collect_pre_tokens(d, styles, d.child(node, i), mut tokens)
+    }
+}
+
+fn layout_pre(mut l: Layout, d: Dom, styles: Vec<Style>, node: u64, parent_box: u64, x: u64, y: u64, w: u64) -> u64 {
+    let tokens: Vec<Token> = []
+    collect_pre_tokens(d, styles, node, mut tokens)
+    // WHATWG HTML: one newline right after the <pre> start tag is dropped.
+    if tokens.len() > 0 && tokens[0].text == "\n" {
+        tokens.drop_front(1)
+    }
+    let groups: Vec<Style> = [Style.default()]
+    let py = y
+    layout_lines(mut l, parent_box, tokens, groups, x, mut py, w, .Left, true)
+}
+
+fn marker_text(d: Dom, node: u64) -> str {
+    let parent = d.parent(node)
+    if parent == NO_PARENT {
+        return "\u{2022}"
+    }
+    let tag = d.tag(parent)
+    if tag == "ol" {
+        // 1-based index among the preceding <li> siblings.
+        let index: u64 = 1
+        for i in 0..d.child_count(parent) {
+            let c = d.child(parent, i)
+            if c == node { break }
+            if d.kind(c) == .Element && d.tag(c) == "li" { index += 1 }
+        }
+        // Count the list nesting depth for the lower-alpha style.
+        let depth: u64 = 0
+        let p = parent
+        while p != NO_PARENT {
+            let t = d.tag(p)
+            if t == "ol" { depth += 1 }
+            p = d.parent(p)
+        }
+        let s = ""
+        if depth >= 2 {
+            let letters = "abcdefghijklmnopqrstuvwxyz"
+            let k = if index <= 26 { index - 1 } else { 0 }
+            s.push(letters[k..k + 1])
+        } else {
+            s.push_u64(index)
+        }
+        s.push(".")
+        s
+    } else {
+        "\u{2022}"
+    }
+}
+
+fn layout_node(mut l: Layout, d: Dom, styles: Vec<Style>, node: u64, parent_box: u64, x: u64, y: u64, cb_width: u64) -> u64 {
+    let st = styles[node]
+    if d.kind(node) == .Element && d.tag(node) == "table" {
+        return layout_table(mut l, d, styles, node, parent_box, x, y, cb_width)
+    }
+    let bx = border_x_of(st, x, cb_width)
+    let by = y
+    let content_w = content_width_of(st, cb_width)
+    let content_x = bx + st.border.left + st.padding.left
+    let content_top = by + st.border.top + st.padding.top
+    let border_w = content_w + st.padding.horizontal() + st.border.horizontal()
+
+    let idx = add_box(mut l, node, true, bx, by, border_w, 0, st, "")
+    add_child(mut l, parent_box, idx)
+
+    let content_y = if d.kind(node) == .Element && d.tag(node) == "pre" {
+        layout_pre(mut l, d, styles, node, idx, content_x, content_top, content_w)
+    } else {
+        let inner_y = content_top
+        layout_children(mut l, d, styles, node, idx, content_x, mut inner_y, content_w)
+    }
+    let content_h = if content_y > content_top { content_y - content_top } else { 0 }
+    let border_h = content_h + st.padding.vertical() + st.border.vertical()
+    if st.height > 0 {
+        border_h = st.height + st.padding.vertical() + st.border.vertical()
+    }
+    l.boxes[idx].height = border_h
+
+    if st.display == .ListItem || (d.kind(node) == .Element && d.tag(node) == "li") {
+        let marker = marker_text(d, node)
+        let mw = text_width(marker, st.font_size)
+        let mx = if content_x > mw + 8 { content_x - mw - 8 } else { 0 }
+        let my = content_top + 2
+        let mid = add_box(mut l, 0, false, mx, my, mw, st.line_h(), st, marker)
+        add_child(mut l, idx, mid)
+    }
+
+    by + border_h
+}
+
+// ---------------------------------------------------------------------------
+// Table layout: table/thead/tbody/tfoot/tr rows, td/th cells with colspan and
+// rowspan, caption above the rows.
+
+struct TableRow { node: u64, cells: Vec<u64> }
+
+struct TableCell { node: u64, row: u64, col: u64, colspan: u64, rowspan: u64, style: Style }
+
+fn gather_rows(d: Dom, node: u64, mut rows: Vec<TableRow>) {
+    for i in 0..d.child_count(node) {
+        let c = d.child(node, i)
+        if d.kind(c) != .Element { continue }
+        let tag = d.tag(c)
+        if tag == "tr" {
+            let cells: Vec<u64> = []
+            for j in 0..d.child_count(c) {
+                let cc = d.child(c, j)
+                if d.kind(cc) == .Element {
+                    let t = d.tag(cc)
+                    if t == "td" || t == "th" { cells.push(cc) }
+                }
+            }
+            rows.push(TableRow { node: c, cells })
+        } else if tag == "thead" || tag == "tbody" || tag == "tfoot" {
+            gather_rows(d, c, mut rows)
+        }
+    }
+}
+
+fn span_attr(d: Dom, node: u64, name: str) -> u64 {
+    let v = (d.attr(node, name) ?? "").trim()
+    if v.len() == 0 { return 1 }
+    let n = std.num.parse_u64(v) ?? 1
+    if n == 0 { 1 } else { n }
+}
+
+fn tokens_max_width(tokens: Vec<Token>) -> u64 {
+    let maxw: u64 = 0
+    let line: u64 = 0
+    for t in tokens {
+        if t.text == "\n" {
+            if line > maxw { maxw = line }
+            line = 0
+            continue
+        }
+        line += text_width(t.text, t.style.font_size) + t.extra
+    }
+    if line > maxw { maxw = line }
+    maxw
+}
+
+fn cell_max_content(d: Dom, styles: Vec<Style>, node: u64) -> u64 {
+    let tokens: Vec<Token> = []
+    let groups: Vec<Style> = [Style.default()]
+    collect_tokens(d, styles, node, 0, 0, false, mut groups, mut tokens)
+    tokens_max_width(tokens)
+}
+
+// Height of the wrapped token stream in `max_w`; mirrors layout_lines' breaks.
+fn measure_lines(tokens: Vec<Token>, max_w: u64) -> u64 {
+    let limit = if max_w == 0 { 1 } else { max_w }
+    let cur: u64 = 0
+    let h: u64 = 0
+    let total: u64 = 0
+    let n = tokens.len()
+    for ti in 0..n {
+        let t_text = tokens[ti].text.clone()
+        let t_style = tokens[ti].style
+        let lh = t_style.line_h()
+        if t_text == "\n" {
+            total += if h > 0 { h } else { lh }
+            cur = 0
+            h = 0
+            continue
+        }
+        let w = text_width(t_text, t_style.font_size) + tokens[ti].extra
+        if t_text == " " && cur == 0 { continue }
+        if t_text == " " && (ti + 1 == n || tokens[ti + 1].text == "\n") { continue }
+        if t_text.len() > 0 && cur + w > limit && cur > 0 {
+            total += h
+            cur = 0
+            h = 0
+            if t_text == " " { continue }
+        }
+        cur += w
+        if lh > h { h = lh }
+    }
+    total + h
+}
+
+fn table_cells(d: Dom, styles: Vec<Style>, rows: Vec<TableRow>) -> Vec<TableCell> {
+    let occupied: Vec<u64> = []
+    let cells: Vec<TableCell> = []
+    for r in 0..rows.len() {
+        let col: u64 = 0
+        for c in rows[r].cells {
+            let cs = span_attr(d, c, "colspan")
+            let rs = span_attr(d, c, "rowspan")
+            let placed = false
+            while !placed {
+                while occupied.len() < col + cs { occupied.push(0) }
+                let free = true
+                for k in 0..cs {
+                    if occupied[col + k] > r { free = false }
+                }
+                if free { break } else { col += 1 }
+            }
+            for k in 0..cs { occupied[col + k] = r + rs }
+            cells.push(TableCell { node: c, row: r, col, colspan: cs, rowspan: rs, style: styles[c] })
+            col += cs
+        }
+    }
+    cells
+}
+
+fn table_column_widths(d: Dom, styles: Vec<Style>, cells: Vec<TableCell>, ncols: u64, target: u64) -> Vec<u64> {
+    let pref: Vec<u64> = []
+    for _ in 0..ncols { pref.push(0) }
+    for cell in cells {
+        let mw = cell_max_content(d, styles, cell.node)
+            + cell.style.padding.horizontal() + cell.style.border.horizontal()
+        if cell.colspan == 1 && mw > pref[cell.col] { pref[cell.col] = mw }
+    }
+    for cell in cells {
+        if cell.colspan > 1 {
+            let mw = cell_max_content(d, styles, cell.node)
+                + cell.style.padding.horizontal() + cell.style.border.horizontal()
+            let sum: u64 = 0
+            for k in 0..cell.colspan { sum += pref[cell.col + k] }
+            if mw > sum {
+                let add = (mw - sum) / cell.colspan
+                for k in 0..cell.colspan { pref[cell.col + k] += add }
+            }
+        }
+    }
+    let total: u64 = 0
+    for p in pref { total += p }
+    if total == 0 {
+        let each = target / ncols
+        for k in 0..ncols { pref[k] = each }
+        return pref
+    }
+    if total < target {
+        let extra = target - total
+        let acc: u64 = 0
+        for k in 0..ncols {
+            let add = extra * pref[k] / total
+            pref[k] += add
+            acc += add
+        }
+        pref[ncols - 1] += extra - acc
+    } else if total > target {
+        let acc: u64 = 0
+        for k in 0..ncols {
+            let w = pref[k] * target / total
+            if w < 20 { w = 20 }
+            pref[k] = w
+            acc += w
+        }
+        if acc > target && ncols > 0 {
+            let over = acc - target
+            if pref[ncols - 1] > over + 20 { pref[ncols - 1] -= over }
+        }
+    }
+    pref
+}
+
+fn table_row_heights(d: Dom, styles: Vec<Style>, cells: Vec<TableCell>, nrows: u64, cols: Vec<u64>) -> Vec<u64> {
+    let heights: Vec<u64> = []
+    for _ in 0..nrows { heights.push(0) }
+    // Border-collapse shares one 1 px line between rows, so a bordered cell
+    // adds one vertical border, not top + bottom.
+    // rowspan=1 cells size their row directly.
+    for cell in cells {
+        if cell.rowspan != 1 { continue }
+        let cw: u64 = 0
+        for k in 0..cell.colspan { cw += cols[cell.col + k] }
+        let inner = if cw > cell.style.padding.horizontal() + cell.style.border.horizontal() {
+            cw - cell.style.padding.horizontal() - cell.style.border.horizontal()
+        } else { 1 }
+        let tokens: Vec<Token> = []
+        let groups: Vec<Style> = [Style.default()]
+        collect_tokens(d, styles, cell.node, 0, 0, false, mut groups, mut tokens)
+        let border_v = if cell.style.border.vertical() > 0 { 1 } else { 0 }
+        let ch = measure_lines(tokens, inner) + cell.style.padding.vertical() + border_v
+        if ch > heights[cell.row] { heights[cell.row] = ch }
+    }
+    // Multi-row cells grow the last row they span when the span is too short.
+    for cell in cells {
+        if cell.rowspan == 1 { continue }
+        let cw: u64 = 0
+        for k in 0..cell.colspan { cw += cols[cell.col + k] }
+        let inner = if cw > cell.style.padding.horizontal() + cell.style.border.horizontal() {
+            cw - cell.style.padding.horizontal() - cell.style.border.horizontal()
+        } else { 1 }
+        let tokens: Vec<Token> = []
+        let groups: Vec<Style> = [Style.default()]
+        collect_tokens(d, styles, cell.node, 0, 0, false, mut groups, mut tokens)
+        let border_v = if cell.style.border.vertical() > 0 { 1 } else { 0 }
+        let ch = measure_lines(tokens, inner) + cell.style.padding.vertical() + border_v
+        let last = cell.row + cell.rowspan - 1
+        let span: u64 = 0
+        for r in cell.row..last + 1 { span += heights[r] }
+        if ch > span { heights[last] += ch - span }
+    }
+    heights
+}
+
+fn layout_table(mut l: Layout, d: Dom, styles: Vec<Style>, node: u64, parent_box: u64, x: u64, y: u64, cb_width: u64) -> u64 {
+    let st = styles[node]
+    let bx = border_x_of(st, x, cb_width)
+    let by = y
+    let content_w = content_width_of(st, cb_width)
+    let content_x = bx + st.border.left + st.padding.left
+    let content_top = by + st.border.top + st.padding.top
+    let border_w = content_w + st.padding.horizontal() + st.border.horizontal()
+
+    let idx = add_box(mut l, node, true, bx, by, border_w, 0, st, "")
+    add_child(mut l, parent_box, idx)
+
+    let rows: Vec<TableRow> = []
+    gather_rows(d, node, mut rows)
+    let cells = table_cells(d, styles, rows)
+    let ncols: u64 = 1
+    for cell in cells { if cell.col + cell.colspan > ncols { ncols = cell.col + cell.colspan } }
+    let cols = table_column_widths(d, styles, cells, ncols, content_w)
+    let heights = table_row_heights(d, styles, cells, rows.len(), cols)
+
+    // Caption occupies the top of the table box.
+    let caption: u64 = 0xFFFFFFFFFFFFFFFF
+    for i in 0..d.child_count(node) {
+        let c = d.child(node, i)
+        if d.kind(c) == .Element && d.tag(c) == "caption" { caption = c }
+    }
+    let caption_h: u64 = 0
+    if caption != 0xFFFFFFFFFFFFFFFF {
+        let tokens: Vec<Token> = []
+        let groups: Vec<Style> = [Style.default()]
+        collect_tokens(d, styles, caption, 0, 0, false, mut groups, mut tokens)
+        let cap_y = content_top
+        let bottom = layout_lines(mut l, idx, tokens, groups, content_x, mut cap_y, content_w, styles[caption].text_align, false)
+        caption_h = (bottom - content_top) + styles[caption].padding.bottom
+    }
+
+    let rows_top = content_top + caption_h
+    let row_y: Vec<u64> = []
+    let yy = rows_top
+    for r in 0..rows.len() {
+        row_y.push(yy)
+        yy += heights[r]
+    }
+    let col_x: Vec<u64> = []
+    let xx = content_x
+    for k in 0..ncols {
+        col_x.push(xx)
+        xx += cols[k]
+    }
+    let table_w: u64 = 0
+    for k in 0..ncols { table_w += cols[k] }
+
+    for r in 0..rows.len() {
+        let rstyle = styles[rows[r].node]
+        let row_box = add_box(mut l, rows[r].node, true, content_x, row_y[r], table_w, heights[r], rstyle, "")
+        add_child(mut l, idx, row_box)
+        for cell in cells {
+            if cell.row != r { continue }
+            let cs = cell.style
+            // Border-collapse: the next cell draws the shared edge, so drop the
+            // right/bottom border except at the table's outer edge.
+            if cell.col + cell.colspan < ncols { cs.border.right = 0 }
+            if cell.row + cell.rowspan < rows.len() { cs.border.bottom = 0 }
+            let cx = col_x[cell.col]
+            let cy = row_y[cell.row]
+            let cw: u64 = 0
+            for k in 0..cell.colspan { cw += cols[cell.col + k] }
+            let last_row = if cell.row + cell.rowspan <= rows.len() { cell.row + cell.rowspan } else { rows.len() }
+            let ch: u64 = 0
+            for rr in cell.row..last_row { ch += heights[rr] }
+            let cell_box = add_box(mut l, cell.node, true, cx, cy, cw, ch, cs, "")
+            add_child(mut l, row_box, cell_box)
+            let inner_x = cx + cs.border.left + cs.padding.left
+            let inner_y = cy + cs.border.top + cs.padding.top
+            let inner_w = if cw > cs.padding.horizontal() + cs.border.horizontal() {
+                cw - cs.padding.horizontal() - cs.border.horizontal()
+            } else { 1 }
+            let tokens: Vec<Token> = []
+            let groups: Vec<Style> = [Style.default()]
+            collect_tokens(d, styles, cell.node, 0, 0, false, mut groups, mut tokens)
+            let text_h = measure_lines(tokens, inner_w)
+            let box_inner_h = if ch > cs.padding.vertical() + cs.border.vertical() {
+                ch - cs.padding.vertical() - cs.border.vertical()
+            } else { 0 }
+            let text_y = if box_inner_h > text_h { inner_y + (box_inner_h - text_h) / 2 } else { inner_y }
+            layout_lines(mut l, cell_box, tokens, groups, inner_x, mut text_y, inner_w, cs.text_align, false)
+        }
+    }
+
+    let border_h = caption_h + (yy - rows_top) + st.padding.vertical() + st.border.vertical()
+    l.boxes[idx].height = border_h
+    by + border_h
+}
+
+// ---------------------------------------------------------------------------
+
+pub fn layout(d: Dom, styles: Vec<Style>, viewport: u64) -> Layout {
+    let l = Layout.new()
+    let root_style = Style.default()
+    let root = add_box(mut l, 0, true, 0, 0, viewport, 0, root_style, "")
+    l.root = root
+    // The CSS canvas rules paint the body background over the whole viewport.
+    let body = find_element(d, 0, "body")
+    if body != NO_PARENT {
+        let bg = styles[body].background
+        if bg.a > 0 {
+            l.boxes[root].style.background = bg
+        }
+    }
+    let start_y: u64 = 0
+    let h = layout_children(mut l, d, styles, 0, root, 0, mut start_y, viewport)
+    l.boxes[root].height = h
+    l
+}
+
+fn find_element(d: Dom, node: u64, tag: str) -> u64 {
+    if d.kind(node) == .Element && d.tag(node) == tag {
+        return node
+    }
+    for i in 0..d.child_count(node) {
+        let found = find_element(d, d.child(node, i), tag)
+        if found != NO_PARENT {
+            return found
+        }
+    }
+    NO_PARENT
+}

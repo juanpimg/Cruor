@@ -1,0 +1,230 @@
+namespace megi_net
+
+// Public Suffix List matching, registrable domains and schemeful site/origin
+// helpers. Ported from crates/net/src/psl.rs.
+//
+// The Rust crate embeds the full vendored PSL (a ~200 KB MPL-2.0 data file) and
+// parses it once. This lane embeds a representative subset of the same rules
+// (normal, wildcard and exception forms) so the algorithm is fully ported and
+// testable; the complete list is data, not code, and is not copied into the
+// lane (NOTES.md). Unknown TLDs keep the last-label fallback.
+
+fn psl_normal_rules() -> Vec<str> {
+    let rules: Vec<str> = [
+        "com", "net", "org", "edu", "gov", "mil", "int", "io", "dev", "app",
+        "uk", "co.uk", "org.uk", "ac.uk", "gov.uk", "me.uk", "ltd.uk", "plc.uk",
+        "jp", "co.jp", "ne.jp", "or.jp", "ac.jp", "go.jp",
+        "au", "com.au", "net.au", "org.au", "edu.au", "gov.au",
+        "br", "com.br", "net.br", "org.br",
+        "cn", "com.cn", "net.cn", "org.cn", "gov.cn",
+        "in", "co.in", "net.in", "org.in",
+        "nz", "co.nz", "net.nz", "org.nz",
+        "mx", "com.mx", "org.mx",
+        "tr", "com.tr", "org.tr",
+        "ru", "com.ru", "net.ru", "org.ru",
+        "github.io", "gitlab.io", "appspot.com", "herokuapp.com",
+        "cloudfront.net", "s3.amazonaws.com", "blogspot.com",
+    ]
+    rules
+}
+
+fn psl_wildcard_rules() -> Vec<str> {
+    let rules: Vec<str> = ["ck", "kawasaki.jp"]
+    rules
+}
+
+fn psl_exception_rules() -> Vec<str> {
+    let rules: Vec<str> = ["www.ck", "city.kawasaki.jp"]
+    rules
+}
+
+fn psl_vec_contains(items: Vec<str>, want: str) -> bool {
+    for item in items {
+        if item == want {
+            return true
+        }
+    }
+    false
+}
+
+// Lowercases a host and strips trailing root dots (`Example.COM.`).
+pub fn psl_normalize_host(host: str) -> str {
+    let trimmed = host.trim()
+    let end = trimmed.len()
+    while end > 0 && trimmed.byte(end - 1) == 46 {
+        end -= 1
+    }
+    url_lower(trimmed[0..end])
+}
+
+// True for IPv4/IPv6 literals (never have a registrable domain).
+pub fn psl_is_ip_host(host: str) -> bool {
+    let h = psl_normalize_host(host)
+    if h.starts_with("[") {
+        return true
+    }
+    let has_colon = url_find_byte(h.clone(), 58, 0) < h.len()
+    if has_colon {
+        return true
+    }
+    let labels: Vec<str> = []
+    for label in h.split(".") {
+        labels.push(label)
+    }
+    if labels.len() != 4 {
+        return false
+    }
+    for label in labels {
+        if label.len() == 0 {
+            return false
+        }
+        let i: u64 = 0
+        while i < label.len() {
+            let b = label.byte(i)
+            if b < 48 || b > 57 {
+                return false
+            }
+            i += 1
+        }
+    }
+    true
+}
+
+fn psl_join_from(labels: Vec<str>, from: u64) -> str {
+    let out = ""
+    let i = from
+    while i < labels.len() {
+        if i > from {
+            out.push(".")
+        }
+        out.push(labels[i].clone())
+        i += 1
+    }
+    out
+}
+
+// Longest matching rule wins; exception rules remove their leftmost label;
+// last-label fallback when nothing matches.
+fn psl_public_suffix_labels(labels: Vec<str>) -> u64 {
+    if labels.len() == 0 {
+        return 0
+    }
+    let normal = psl_normal_rules()
+    let wildcard = psl_wildcard_rules()
+    let exception = psl_exception_rules()
+    let suffix_labels: u64 = 1
+    let index: u64 = 0
+    while index < labels.len() {
+        let candidate = psl_join_from(labels.clone(), index)
+        if psl_vec_contains(exception.clone(), candidate.clone()) {
+            return labels.len() - index - 1
+        }
+        if psl_vec_contains(normal.clone(), candidate) {
+            if labels.len() - index > suffix_labels {
+                suffix_labels = labels.len() - index
+            }
+        }
+        if index + 1 < labels.len() {
+            let parent = psl_join_from(labels.clone(), index + 1)
+            if psl_vec_contains(wildcard.clone(), parent) {
+                if labels.len() - index > suffix_labels {
+                    suffix_labels = labels.len() - index
+                }
+            }
+        }
+        index += 1
+    }
+    if suffix_labels > labels.len() {
+        return labels.len()
+    }
+    suffix_labels
+}
+
+fn psl_labels_of(host: str) -> Vec<str> {
+    let labels: Vec<str> = []
+    for label in host.split(".") {
+        if label.len() > 0 {
+            labels.push(label)
+        }
+    }
+    labels
+}
+
+// True when `host` is itself a public suffix.
+pub fn psl_is_public_suffix(host: str) -> bool {
+    let h = psl_normalize_host(host)
+    if h.len() == 0 || psl_is_ip_host(h.clone()) {
+        return false
+    }
+    let labels = psl_labels_of(h)
+    labels.len() > 0 && psl_public_suffix_labels(labels.clone()) == labels.len()
+}
+
+// Registrable domain (eTLD+1), or None for public suffixes/IPs/empty hosts.
+pub fn psl_registrable_domain(host: str) -> Option<str> {
+    let h = psl_normalize_host(host)
+    if h.len() == 0 || psl_is_ip_host(h.clone()) {
+        return Option.None
+    }
+    let labels = psl_labels_of(h)
+    if labels.len() == 0 {
+        return Option.None
+    }
+    let suffix_labels = psl_public_suffix_labels(labels.clone())
+    if labels.len() <= suffix_labels {
+        return Option.None
+    }
+    Option.Some(psl_join_from(labels.clone(), labels.len() - suffix_labels - 1))
+}
+
+// Schemeful site (`scheme://registrable-domain`, or the host for IPs and
+// single-label hosts), used by cookie SameSite.
+pub fn psl_site_for_url(url: Url) -> Option<str> {
+    let host = psl_normalize_host(url.host())
+    if host.len() == 0 {
+        return Option.None
+    }
+    let site_host = match psl_registrable_domain(host.clone()) {
+        .Some(domain) => domain,
+        .None => host,
+    }
+    Option.Some("${url.scheme().as_str()}://${site_host}")
+}
+
+// Approximate schemeful same-site comparison.
+pub fn psl_same_site(a: Url, b: Url) -> bool {
+    let site_a = psl_site_for_url(a)
+    let site_b = psl_site_for_url(b)
+    match (site_a, site_b) {
+        (.Some(x), .Some(y)) => x == y,
+        _ => false,
+    }
+}
+
+pub fn psl_same_origin(a: Url, b: Url) -> bool {
+    a.scheme() == b.scheme()
+        && psl_normalize_host(a.host()) == psl_normalize_host(b.host())
+        && a.port_or_default() == b.port_or_default()
+}
+
+// Serialized origin of an http(s) URL (`scheme://host[:port]`), None for
+// schemes without a tuple origin (file, data).
+pub fn psl_origin_of(url: Url) -> Option<str> {
+    match url.scheme() {
+        .Http => psl_tuple_origin(url, "http"),
+        .Https => psl_tuple_origin(url, "https"),
+        .File => Option.None,
+        .Data => Option.None,
+    }
+}
+
+fn psl_tuple_origin(url: Url, scheme: str) -> Option<str> {
+    let host = psl_normalize_host(url.host())
+    if host.len() == 0 {
+        return Option.None
+    }
+    match url.port() {
+        .Some(port) => Option.Some("${scheme}://${host}:${port}"),
+        .None => Option.Some("${scheme}://${host}"),
+    }
+}

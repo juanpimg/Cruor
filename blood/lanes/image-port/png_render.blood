@@ -1,0 +1,270 @@
+namespace megi_image
+
+// PNG scanline unfiltering and pixel conversion to RGBA8.
+// Ported from crates/image/src/png/{helpers,passes,context}.rs.
+//
+// Rust renders each row through a `Context<'_>` borrowing the palette and
+// transparency; Blood has no borrowed struct fields, so the header, palette
+// and transparency are passed explicitly (NOTES.md).
+
+// The row does not fit the declared image.
+pub fn png_bad_row() -> ImageError {
+    ImageError.InvalidData { reason: "scanline pixel does not fit the image" }
+}
+
+// Narrows a gray sample to 8 bits (MSB for 16-bit, scaled for sub-byte).
+pub fn png_gray_to_u8(sample: u16, bit_depth: u8) -> u8 {
+    if bit_depth == 16 {
+        (sample.to_u32() >> 8).to_u8()
+    } else if bit_depth == 8 {
+        sample.to_u8()
+    } else {
+        let max = (1u32 << bit_depth.to_u32()) - 1
+        ((sample.to_u32() * 255) / max).to_u8()
+    }
+}
+
+// Byte at `index` of `row` or a typed error.
+pub fn png_byte_at(row: [u8], index: u64) -> u8 fails { ImageError } {
+    if index >= row.len() {
+        fail png_bad_row()
+    }
+    row[index]
+}
+
+// Big-endian 16-bit sample at `index` (sample index, not byte index).
+pub fn png_sample_u16(row: [u8], index: u64) -> u16 fails { ImageError } {
+    let offset = index * 2
+    if offset + 2 > row.len() {
+        fail png_bad_row()
+    }
+    ((row[offset].to_u32() << 8) | row[offset + 1].to_u32()).to_u16()
+}
+
+// MSB-first packed sample of `bit_depth` (1, 2 or 4 bits) at `index`.
+pub fn png_packed_sample(row: [u8], index: u64, bit_depth: u8) -> u8 fails { ImageError } {
+    let depth = bit_depth.to_u64()
+    let bit = index * depth
+    let byte = png_byte_at(row, bit / 8)?
+    let shift = 8 - depth - (bit % 8)
+    let mask = (1u64 << depth) - 1
+    ((byte.to_u64() >> shift) & mask).to_u8()
+}
+
+// Reads pixel `index` of an unfiltered scanline and converts it to RGBA8.
+pub fn png_pixel_from_row(header: PngHeader, palette: Option<Vec<[u8; 3]>>, transparency: Option<PngTransparency>, row: [u8], index: u32) -> [u8; 4] fails { ImageError } {
+    let depth = header.bit_depth
+    let at = index.to_u64()
+    if header.color_type == 0 {
+        let sample: u16 = if depth == 8 {
+            png_byte_at(row, at)?.to_u16()
+        } else if depth == 16 {
+            png_sample_u16(row, at)?
+        } else {
+            png_packed_sample(row, at, depth)?.to_u16()
+        }
+        let gray = png_gray_to_u8(sample, depth)
+        let alpha: u8 = match transparency {
+            .Some(t) => match t {
+                .Gray(transparent) => if transparent == sample { 0 } else { 255 },
+                _ => 255,
+            },
+            .None => 255,
+        }
+        return [gray, gray, gray, alpha]
+    }
+    if header.color_type == 2 {
+        let base = at * 3
+        let red: u16 = 0
+        let green: u16 = 0
+        let blue: u16 = 0
+        if depth == 16 {
+            red = png_sample_u16(row, base)?
+            green = png_sample_u16(row, base + 1)?
+            blue = png_sample_u16(row, base + 2)?
+        } else if depth == 8 {
+            red = png_byte_at(row, base)?.to_u16()
+            green = png_byte_at(row, base + 1)?.to_u16()
+            blue = png_byte_at(row, base + 2)?.to_u16()
+        } else {
+            fail ImageError.UnsupportedFeature { feature: "unsupported RGB bit depth" }
+        }
+        let alpha: u8 = match transparency {
+            .Some(t) => match t {
+                .Rgb(r, g, b) => if r == red && g == green && b == blue { 0 } else { 255 },
+                _ => 255,
+            },
+            .None => 255,
+        }
+        let narrow_r: u8 = if depth == 16 { (red.to_u32() >> 8).to_u8() } else { red.to_u8() }
+        let narrow_g: u8 = if depth == 16 { (green.to_u32() >> 8).to_u8() } else { green.to_u8() }
+        let narrow_b: u8 = if depth == 16 { (blue.to_u32() >> 8).to_u8() } else { blue.to_u8() }
+        return [narrow_r, narrow_g, narrow_b, alpha]
+    }
+    if header.color_type == 3 {
+        let table = match palette {
+            .Some(p) => p,
+            .None => {
+                fail png_bad_row()
+                Vec.new<[u8; 3]>()
+            }
+        }
+        let palette_index: u64 = if depth == 8 {
+            png_byte_at(row, at)?.to_u64()
+        } else {
+            png_packed_sample(row, at, depth)?.to_u64()
+        }
+        if palette_index >= table.len() {
+            fail ImageError.InvalidData { reason: "palette index out of range" }
+        }
+        let rgb = table[palette_index]
+        let alpha: u8 = match transparency {
+            .Some(t) => match t {
+                .Palette(alpha_values) =>
+                    if palette_index < alpha_values.len() { alpha_values[palette_index] } else { 255 },
+                _ => 255,
+            },
+            .None => 255,
+        }
+        return [rgb[0], rgb[1], rgb[2], alpha]
+    }
+    if header.color_type == 4 {
+        let base = at * 2
+        let gray_sample: u16 = 0
+        let alpha_sample: u16 = 0
+        if depth == 16 {
+            gray_sample = png_sample_u16(row, base)?
+            alpha_sample = png_sample_u16(row, base + 1)?
+        } else if depth == 8 {
+            gray_sample = png_byte_at(row, base)?.to_u16()
+            alpha_sample = png_byte_at(row, base + 1)?.to_u16()
+        } else {
+            fail ImageError.UnsupportedFeature { feature: "unsupported grayscale+alpha bit depth" }
+        }
+        let gray = png_gray_to_u8(gray_sample, depth)
+        let alpha = png_gray_to_u8(alpha_sample, depth)
+        return [gray, gray, gray, alpha]
+    }
+    if header.color_type == 6 {
+        let base = at * 4
+        let samples: [u16; 4] = [0; 4]
+        let channel: u64 = 0
+        while channel < 4 {
+            if depth == 16 {
+                samples[channel] = png_sample_u16(row, base + channel)?
+            } else if depth == 8 {
+                samples[channel] = png_byte_at(row, base + channel)?.to_u16()
+            } else {
+                fail ImageError.UnsupportedFeature { feature: "unsupported RGBA bit depth" }
+            }
+            channel += 1
+        }
+        let out: [u8; 4] = [0; 4]
+        let i: u64 = 0
+        while i < 4 {
+            out[i] = if depth == 16 { (samples[i].to_u32() >> 8).to_u8() } else { samples[i].to_u8() }
+            i += 1
+        }
+        return out
+    }
+    fail ImageError.UnsupportedFeature { feature: "unsupported PNG colour type" }
+}
+
+// Converts one unfiltered scanline into RGBA8 rows of `image`.
+pub fn png_render_row(header: PngHeader, palette: Option<Vec<[u8; 3]>>, transparency: Option<PngTransparency>, row: [u8], width: u32, x0: u32, y: u32, dx: u32, mut image: Vec<u8>) -> () fails { ImageError } {
+    let pixel_index: u32 = 0
+    while pixel_index < width {
+        let x = x0 + pixel_index * dx
+        let rgba = png_pixel_from_row(header, palette, transparency, row, pixel_index)?
+        let offset = (y.to_u64() * header.width.to_u64() + x.to_u64()) * 4
+        if offset + 4 > image.len() {
+            fail png_bad_row()
+        }
+        image[offset] = rgba[0]
+        image[offset + 1] = rgba[1]
+        image[offset + 2] = rgba[2]
+        image[offset + 3] = rgba[3]
+        pixel_index += 1
+    }
+}
+
+// Reverses PNG scanline filtering (types 0-4).
+pub fn png_unfilter(mut row: Vec<u8>, previous: Vec<u8>, filter: u8, bpp: u64) -> () fails { ImageError } {
+    if filter == 0 {
+        return
+    }
+    if filter == 1 {
+        let index = bpp
+        while index < row.len() {
+            row[index] = ((row[index].to_u64() + row[index - bpp].to_u64()) & 255).to_u8()
+            index += 1
+        }
+        return
+    }
+    if filter == 2 {
+        let index: u64 = 0
+        while index < row.len() {
+            row[index] = ((row[index].to_u64() + previous[index].to_u64()) & 255).to_u8()
+            index += 1
+        }
+        return
+    }
+    if filter == 3 {
+        // The first `bpp` bytes have no left neighbour: average is `up / 2`.
+        let head = if bpp < row.len() { bpp } else { row.len() }
+        let index: u64 = 0
+        while index < head {
+            row[index] = ((row[index].to_u64() + previous[index].to_u64() / 2) & 255).to_u8()
+            index += 1
+        }
+        while index < row.len() {
+            let left = row[index - bpp].to_u64()
+            let up = previous[index].to_u64()
+            let average = (left + up) / 2
+            row[index] = ((row[index].to_u64() + average) & 255).to_u8()
+            index += 1
+        }
+        return
+    }
+    if filter == 4 {
+        // With no left neighbour the Paeth predictor always selects `up`.
+        let head = if bpp < row.len() { bpp } else { row.len() }
+        let index: u64 = 0
+        while index < head {
+            row[index] = ((row[index].to_u64() + previous[index].to_u64()) & 255).to_u8()
+            index += 1
+        }
+        while index < row.len() {
+            let left = row[index - bpp]
+            let up = previous[index]
+            let upper_left = previous[index - bpp]
+            row[index] = ((row[index].to_u64() + png_paeth(left, up, upper_left).to_u64()) & 255).to_u8()
+            index += 1
+        }
+        return
+    }
+    fail ImageError.InvalidData { reason: "invalid scanline filter type" }
+}
+
+// Absolute value of an i64 (no `i64.abs` in the lane's subset).
+fn png_abs_i64(v: i64) -> i64 {
+    if v < 0 { 0 - v } else { v }
+}
+
+// PNG Paeth predictor (RFC 2083 §6.6).
+pub fn png_paeth(left: u8, up: u8, upper_left: u8) -> u8 {
+    let l = left.to_i64()
+    let u = up.to_i64()
+    let ul = upper_left.to_i64()
+    let estimate = l + u - ul
+    let distance_left = png_abs_i64(estimate - l)
+    let distance_up = png_abs_i64(estimate - u)
+    let distance_upper_left = png_abs_i64(estimate - ul)
+    if distance_left <= distance_up && distance_left <= distance_upper_left {
+        left
+    } else if distance_up <= distance_upper_left {
+        up
+    } else {
+        upper_left
+    }
+}

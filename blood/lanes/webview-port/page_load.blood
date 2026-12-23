@@ -1,0 +1,287 @@
+namespace megi_webview
+
+// Viewport-first and full-page loading on WebView.
+//
+// Ported from crates/webview/src/page_load.rs. The band arithmetic and
+// cropping are exact; the probe and full render go through the Renderer seam.
+
+// Which part of the document a render pass rasterizes.
+@derive(Copy, Eq)
+pub enum RenderScope {
+    Viewport,
+    // The whole scrollable document, capped at MAX_VIEWPORT_DIMENSION.
+    FullPage,
+    // A vertical band of the full layout, for on-demand scrolling.
+    Region { top: u32, height: u32 },
+}
+
+// Reuses the committed frame's measured content_height when available.
+pub fn resolve_target_viewport(
+    mut w: WebView,
+    frame: Option<WebFrame>,
+    url: str,
+    base_opts: RenderOptions,
+    width: u32,
+    min_height: u32,
+    form_post: Option<(str, Vec<u8>)>,
+) -> Result<Viewport, WebError> {
+    if form_post is .None {
+        if frame is .Some(committed) {
+            if committed.url == url && committed.content_height > 0 {
+                let target_h = clamp_u32(
+                    max_u32(committed.content_height, min_height),
+                    1,
+                    MAX_VIEWPORT_DIMENSION,
+                )
+                return Viewport.new(width, target_h)
+            }
+        }
+    }
+    target_viewport(w, url, base_opts, width, min_height, form_post)
+}
+
+// Probes the document and returns the full-height layout viewport.
+pub fn target_viewport(
+    w: WebView,
+    url: str,
+    base_opts: RenderOptions,
+    width: u32,
+    min_height: u32,
+    form_post: Option<(str, Vec<u8>)>,
+) -> Result<Viewport, WebError> {
+    let probe_opts = base_opts.clone()
+    probe_opts.scripting = .Disabled
+    probe_opts.encode_png = false
+    probe_opts.form_post = form_post
+    let probe = match Renderer.probe(w.renderer, url, probe_opts) {
+        .Ok(output) => output,
+        .Err(error) => return .Err(WebError.Load(RenderError.describe(error))),
+    }
+    let layout_h = std.f32.max(
+        scrollable_content_height(probe.layout),
+        Dimensions.margin_box(probe.layout.dimensions).height,
+    )
+    let target_h = clamp_u32(
+        max_u32(layout_h.ceil().to_u32(), min_height),
+        1,
+        MAX_VIEWPORT_DIMENSION,
+    )
+    Viewport.new(width, target_h)
+}
+
+// Applies the clamped band to `options`, returning the top rasterized.
+pub fn apply_scope(
+    scope: RenderScope,
+    mut options: RenderOptions,
+    document_height: u32,
+) -> u32 {
+    match scope {
+        .Region { top, height } => apply_region(mut options, top, height, document_height),
+        _ => 0,
+    }
+}
+
+// Applies the clamped band to `options`, returning the top rasterized.
+pub fn apply_region(
+    mut options: RenderOptions,
+    top: u32,
+    height: u32,
+    document_height: u32,
+) -> u32 {
+    let top = min_u32(top, sat_sub_u32(document_height, 1))
+    let height = min_u32(
+        clamp_u32(height, 1, MAX_VIEWPORT_DIMENSION),
+        document_height - top,
+    )
+    let height = max_u32(height, 1)
+    options.scroll_y = top.to_f32()
+    options.raster_height = .Some(height)
+    top
+}
+
+// Renders only the first viewport of `url` and records the content height.
+pub fn WebView.load_viewport(
+    mut w: WebView,
+    url: str,
+) -> Result<WebFrame, WebError> needs { std.sys.Clock } {
+    WebView.stop_active_streams(mut w)
+    WebViewScriptCache.clear_for_navigation(mut w.script_cache)
+    let timeline = NavigationTimeline.start(std.sys.Clock.now())
+    NavigationTimeline.mark(mut timeline, std.sys.Clock.now(), .Requested)
+    let pair = WebView.render_with(mut w, url, .None, [], .None, .Viewport)?
+    NavigationTimeline.mark(mut timeline, std.sys.Clock.now(), .DocumentReady)
+    NavigationTimeline.mark(mut timeline, std.sys.Clock.now(), .FirstFrame)
+    w.history.truncate(w.index + 1)
+    w.history.push(url.clone())
+    w.index = w.history.len() - 1
+    WebView.commit_frame(mut w, pair.0)
+    w.timeline = .Some(timeline)
+    match w.frame {
+        .Some(frame) => .Ok(frame),
+        .None => .Err(WebError.Load("frame just stored missing")),
+    }
+}
+
+// Rasterizes the full document of the current frame, keeping URL and history.
+pub fn WebView.render_full_page(
+    mut w: WebView,
+) -> Result<WebFrame, WebError> needs { std.sys.Clock } {
+    let url = match w.frame {
+        .Some(frame) => frame.url.clone(),
+        .None => return .Err(WebError.Load("no document to complete")),
+    }
+    let viewport_width = w.options.viewport.width
+    let already_covered = false
+    if w.frame is .Some(frame) {
+        already_covered = frame.pixmap.width == viewport_width
+            && (frame.full_page
+                || (frame.pixmap.height > 0 && frame.content_height <= frame.pixmap.height))
+            // A viewport pass that deferred scripts has not finished the
+            // document: the full pass is what runs them.
+            && frame.stats.scripts_skipped == 0
+    }
+    if already_covered {
+        match w.frame {
+            .Some(frame) => {
+                let updated = frame
+                updated.full_page = true
+                w.frame = .Some(updated)
+            }
+            .None => {}
+        }
+        match w.timeline {
+            .Some(timeline) => {
+                NavigationTimeline.mark(mut timeline, std.sys.Clock.now(), .FullPageReady)
+                w.timeline = .Some(timeline)
+            }
+            .None => {}
+        }
+        return match w.frame {
+            .Some(frame) => .Ok(frame),
+            .None => .Err(WebError.Load("frame just checked missing")),
+        }
+    }
+    let pair = WebView.render_with(mut w, url, .None, [], .None, .FullPage)?
+    WebView.commit_full_page_frame(mut w, pair.0)
+    match w.timeline {
+        .Some(timeline) => {
+            NavigationTimeline.mark(mut timeline, std.sys.Clock.now(), .FullPageReady)
+            w.timeline = .Some(timeline)
+        }
+        .None => {}
+    }
+    match w.frame {
+        .Some(frame) => .Ok(frame),
+        .None => .Err(WebError.Load("frame just stored missing")),
+    }
+}
+
+// Rasterizes a vertical band of the current document.
+pub fn WebView.render_region(mut w: WebView, top: u32, height: u32) -> Result<WebFrame, WebError> {
+    if w.frame is .Some(frame) {
+        if crop_full_frame(frame, top, height) is .Some(cropped) {
+            return .Ok(cropped)
+        }
+    }
+    let url = match w.frame {
+        .Some(frame) => frame.url.clone(),
+        .None => return .Err(WebError.Load("no document to render a region of")),
+    }
+    let pair = WebView.render_with(
+        mut w,
+        url,
+        .None,
+        [],
+        .None,
+        .Region { top, height },
+    )?
+    .Ok(pair.0)
+}
+
+// Navigates to the previous history entry (a failed render keeps the index).
+pub fn WebView.back(mut w: WebView) -> Option<WebFrame> {
+    if !WebView.can_back(w) { return .None }
+    let target = w.index - 1
+    let url = w.history[target].clone()
+    WebView.stop_active_streams(mut w)
+    let frame = match WebView.render(mut w, url) {
+        .Ok(frame) => frame,
+        .Err(_) => return .None,
+    }
+    w.index = target
+    WebView.commit_frame(mut w, frame)
+    w.frame.clone()
+}
+
+// Navigates to the next history entry.
+pub fn WebView.forward(mut w: WebView) -> Option<WebFrame> {
+    if !WebView.can_forward(w) { return .None }
+    let target = w.index + 1
+    let url = w.history[target].clone()
+    WebView.stop_active_streams(mut w)
+    let frame = match WebView.render(mut w, url) {
+        .Ok(frame) => frame,
+        .Err(_) => return .None,
+    }
+    w.index = target
+    WebView.commit_frame(mut w, frame)
+    w.frame.clone()
+}
+
+// Reloads the current history entry.
+pub fn WebView.reload(mut w: WebView) -> Option<WebFrame> {
+    WebViewScriptCache.clear_for_navigation(mut w.script_cache)
+    WebView.stop_active_streams(mut w)
+    if w.index >= w.history.len() { return .None }
+    let url = w.history[w.index].clone()
+    let frame = match WebView.render(mut w, url) {
+        .Ok(frame) => frame,
+        .Err(_) => return .None,
+    }
+    WebView.commit_frame(mut w, frame)
+    w.frame.clone()
+}
+
+// Slices rows [clamped_top .. clamped_top + clamped_h] from a committed
+// full-page raster without re-rendering.
+pub fn crop_full_frame(frame: WebFrame, top: u32, height: u32) -> Option<WebFrame> {
+    if !frame.full_page || frame.pixmap.width == 0 || frame.pixmap.height == 0 {
+        return .None
+    }
+    let doc_height = max_u32(frame.content_height, frame.pixmap.height)
+    let clamped_top = min_u32(top, sat_sub_u32(doc_height, 1))
+    let clamped_h = max_u32(
+        min_u32(
+            clamp_u32(height, 1, MAX_VIEWPORT_DIMENSION),
+            doc_height - clamped_top,
+        ),
+        1,
+    )
+    if sat_add_u32(clamped_top, clamped_h) > frame.pixmap.height {
+        return .None
+    }
+    let width = frame.pixmap.width
+    let start = checked_mul_u64(clamped_top.to_u64(), width.to_u64())?
+    let len = checked_mul_u64(clamped_h.to_u64(), width.to_u64())?
+    let end = checked_add_u64(start, len)?
+    if end > frame.pixmap.pixels.len() { return .None }
+    let pixmap = Pixmap.new(width, clamped_h)
+    let i: u64 = 0
+    while i < len {
+        pixmap.pixels[i] = frame.pixmap.pixels[start + i]
+        i += 1
+    }
+    .Some(WebFrame {
+        url: frame.url.clone(),
+        pixmap,
+        png: [],
+        hit_regions: [],
+        document: frame.document.clone(),
+        content_height: frame.content_height,
+        content_width: frame.content_width,
+        full_page: false,
+        region_top: clamped_top,
+        video_tracks: [],
+        stats: frame.stats.clone(),
+    })
+}

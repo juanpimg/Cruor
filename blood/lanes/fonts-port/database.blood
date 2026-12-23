@@ -1,0 +1,426 @@
+namespace megi_fonts
+
+// Font database: registered faces, @font-face aliases, caches and the
+// fallback chain.
+// Ported from crates/fonts/src/db.rs, db/load.rs and db/query.rs.
+//
+// Rust wraps the caches in Mutex/RwLock (the database is Send + Sync).
+// Blood's engine is single-threaded here, so the fields are plain and the
+// lock round-trips disappear; every cache's contents and invalidation points
+// are unchanged.
+
+// Max same-weight faces added to the per-glyph fallback chain.
+pub const MAX_EXTRA_FALLBACKS: u64 = 8
+
+// Max faces loaded via `load_font_data` (#497).
+pub const MAX_LOADED_FONT_FACES: u64 = 256
+
+// Max aggregate bytes loaded via `load_font_data` (#497).
+pub const MAX_LOADED_FONT_BYTES: u64 = 64 * 1024 * 1024
+
+// CSS `@font-face` family alias; empty `unicode_ranges` covers every codepoint.
+pub struct AliasFace {
+    pub id: u64,
+    pub unicode_ranges: Vec<(u32, u32)>,
+}
+
+// Initial `U+0-10FFFF` descriptor value (absent/invalid descriptor).
+pub fn all_codepoints() -> Vec<(u32, u32)> {
+    let empty: Vec<(u32, u32)> = []
+    empty
+}
+
+// True when every interval is well formed for CSS Fonts 4 §4.5; an empty list
+// is valid (the descriptor was absent).
+pub fn valid_unicode_ranges(ranges: Vec<(u32, u32)>) -> bool {
+    for (start, end) in ranges {
+        if start > end || end > 0x10FFFF {
+            return false
+        }
+    }
+    true
+}
+
+// One font blob as the host hands it to the database: raw bytes plus the
+// faces a parser found in them. This is the boundary of the blocked
+// fontdb/ttf-parser pair (one face per blob here; collections are the
+// backend's job).
+pub struct FontBlob {
+    pub data: Vec<u8>,
+    pub index: u32,
+    pub families: Vec<(str, u16)>,
+    pub post_script_name: str,
+    pub style: FontStyle,
+    pub weight: u16,
+    pub stretch: Stretch,
+    pub monospaced: bool,
+    pub tables: FaceTables,
+}
+
+
+pub struct FontDatabase {
+    pub store: FaceStore,
+    // Registration order (fontdb's face list, stable).
+    pub order: Vec<u64>,
+    // CSS @font-face family aliases (lowercased) to their faces.
+    pub aliases: Map<str, Vec<AliasFace>>,
+    // Content dedup: (byte_len, sampled hash) -> registered face-id lists.
+    pub loaded_hashes: Map<(u64, u64), Vec<Vec<u64>>>,
+    pub loaded_bytes: u64,
+    pub loaded_faces: u64,
+    pub system_loaded: bool,
+    pub allow_system_fallback: bool,
+    // Per-face bytes and parsed tables (fontdb face data + the blocked parsers).
+    pub face_data: Map<u64, Vec<u8>>,
+    pub face_tables: Map<u64, FaceTables>,
+    // Face id -> identity of its backing bytes (Arc pointer stand-in).
+    pub face_data_ids: Map<u64, u64>,
+    pub next_face_id: u64,
+    pub next_data_id: u64,
+    // Resolved fallback chains per family list.
+    pub fallback_cache: Map<str, Vec<Font>>,
+    pub last_chain: Option<LastFallbackChain>,
+    // Per-face glyph advances; faces are immutable for this database.
+    pub glyph_cache: Map<(u64, u32, u32), Option<(u16, u16)>>,
+    // Database-wide fallback metrics per chain + char.
+    pub fallback_glyph_cache: Map<FallbackMetricKey, FallbackMetricEntry>,
+}
+
+pub fn FontDatabase.new() -> FontDatabase {
+    let store = FaceStore.new()
+    store.pin_generic_families()
+    let order: Vec<u64> = []
+    let aliases: Map<str, Vec<AliasFace>> = Map.new()
+    let loaded_hashes: Map<(u64, u64), Vec<Vec<u64>>> = Map.new()
+    let face_data: Map<u64, Vec<u8>> = Map.new()
+    let face_tables: Map<u64, FaceTables> = Map.new()
+    let face_data_ids: Map<u64, u64> = Map.new()
+    let fallback_cache: Map<str, Vec<Font>> = Map.new()
+    let glyph_cache: Map<(u64, u32, u32), Option<(u16, u16)>> = Map.new()
+    let fallback_glyph_cache: Map<FallbackMetricKey, FallbackMetricEntry> = Map.new()
+    FontDatabase {
+        store,
+        order,
+        aliases,
+        loaded_hashes,
+        loaded_bytes: 0,
+        loaded_faces: 0,
+        system_loaded: false,
+        allow_system_fallback: true,
+        face_data,
+        face_tables,
+        face_data_ids,
+        next_face_id: 1,
+        next_data_id: 1,
+        fallback_cache,
+        last_chain: .None,
+        glyph_cache,
+        fallback_glyph_cache,
+    }
+}
+
+pub fn FontDatabase.default() -> FontDatabase { FontDatabase.new() }
+
+// Registers host-scanned faces and pins the generic families. The actual
+// directory walk and index file are host seams (fontdb is blocked); this is
+// the flow `load_system_fonts` performs on a cache hit or miss.
+pub fn FontDatabase.load_system_faces(mut db: FontDatabase, faces: Vec<FaceInfo>) {
+    if db.system_loaded {
+        return
+    }
+    for face in faces {
+        let _ = db.store.push_face_info(face)
+    }
+    db.store.pin_generic_families()
+    db.system_loaded = true
+    db.refresh_order()
+    db.fallback_cache.clear()
+    db.clear_fallback_glyph_cache()
+}
+
+pub fn FontDatabase.from_system(faces: Vec<FaceInfo>) -> FontDatabase {
+    let db = FontDatabase.new()
+    db.load_system_faces(faces)
+    db
+}
+
+// Rebuilds `order` from the face store.
+pub fn FontDatabase.refresh_order(mut db: FontDatabase) {
+    db.order = []
+    for face in FaceStore.faces(db.store.clone()) {
+        db.order.push(face.id)
+    }
+}
+
+pub fn FontDatabase.len(db: FontDatabase) -> u64 { db.order.len() }
+
+pub fn FontDatabase.is_empty(db: FontDatabase) -> bool { db.order.is_empty() }
+
+// Sorted, deduplicated English family names plus alias families.
+pub fn FontDatabase.family_names(db: FontDatabase) -> Vec<str> {
+    let names: Vec<str> = []
+    for id in db.order.clone() {
+        match FaceStore.face(db.store.clone(), id) {
+            .Some(face) => {
+                if !face.families.is_empty() {
+                    names.push(face.families[0].0.clone())
+                }
+            }
+            .None => {}
+        }
+    }
+    for (alias, _) in db.aliases.clone() {
+        names.push(alias)
+    }
+    names.sort()
+    names.dedup()
+    names
+}
+
+// True if a face with this family name (ASCII case-insensitive) or an
+// @font-face alias is registered.
+pub fn FontDatabase.has_family(db: FontDatabase, family: str) -> bool {
+    if db.aliases.contains(ascii_lower(family.clone())) {
+        return true
+    }
+    for id in db.order.clone() {
+        match FaceStore.face(db.store.clone(), id) {
+            .Some(face) => {
+                for (name, _) in face.families.clone() {
+                    if std.text.eq_ignore_ascii_case(name, family.clone()) {
+                        return true
+                    }
+                }
+            }
+            .None => {}
+        }
+    }
+    false
+}
+
+// True if the family was registered through `load_font_data_family`.
+pub fn FontDatabase.has_alias(db: FontDatabase, family: str) -> bool {
+    db.aliases.contains(ascii_lower(family))
+}
+
+// Whether the installed system faces have already been scanned.
+pub fn FontDatabase.system_fonts_loaded(db: FontDatabase) -> bool {
+    db.system_loaded
+}
+
+// Allows or forbids resolving a family this database does not own against the
+// shared system database. Callers that only need stable metrics turn it off;
+// the rasterizer keeps per-glyph fallback either way (CSS Fonts 4 §5.2).
+pub fn FontDatabase.set_allow_system_fallback(mut db: FontDatabase, allow: bool) {
+    if db.allow_system_fallback != allow {
+        db.allow_system_fallback = allow
+        db.fallback_glyph_cache.clear()
+    }
+}
+
+// Loads one blob, deduplicating identical bytes and enforcing the face/byte
+// caps. Returns the registered face ids.
+pub fn FontDatabase.load_font_data_inner(
+    mut db: FontDatabase,
+    blob: FontBlob,
+) -> Result<Vec<u64>, FontError> {
+    if blob.data.is_empty() {
+        return .Err(FontError.InvalidFont { reason: "empty font data".clone() })
+    }
+    let key = (blob.data.len(), font_key_hash(blob.data.view_of()))
+    match db.loaded_hashes.lookup(key) {
+        .Some(buckets) => {
+            for existing_ids in buckets {
+                if existing_ids.is_empty() {
+                    continue
+                }
+                let first = existing_ids[0]
+                match db.face_data.lookup(first) {
+                    .Some(cached) => {
+                        if cached == blob.data {
+                            return .Ok(existing_ids.clone())
+                        }
+                    }
+                    .None => {}
+                }
+            }
+        }
+        .None => {}
+    }
+    if db.loaded_faces >= MAX_LOADED_FONT_FACES {
+        return .Err(FontError.InvalidFont {
+            reason: "font face limit reached (${MAX_LOADED_FONT_FACES})",
+        })
+    }
+    if std.u64.saturating_add(db.loaded_bytes, blob.data.len()) > MAX_LOADED_FONT_BYTES {
+        return .Err(FontError.InvalidFont {
+            reason: "total loaded font bytes exceed ${MAX_LOADED_FONT_BYTES} byte cap",
+        })
+    }
+    // The blocked ttf-parser validated the sfnt here; a FontBlob arrives
+    // already parsed, so only the face's own consistency is re-checked.
+    if blob.tables.units_per_em == 0 {
+        return .Err(FontError.InvalidFont {
+            reason: "font reports unitsPerEm 0".clone(),
+        })
+    }
+    let data_id = db.next_data_id
+    db.next_data_id += 1
+    let id = db.next_face_id
+    db.next_face_id += 1
+    let byte_len = blob.data.len()
+    let info = FaceInfo {
+        id,
+        source: FaceSource.Binary(blob.data.clone()),
+        index: blob.index,
+        families: blob.families.clone(),
+        post_script_name: blob.post_script_name.clone(),
+        style: blob.style,
+        weight: blob.weight,
+        stretch: blob.stretch,
+        monospaced: blob.monospaced,
+    }
+    let _ = db.store.push_face_info(info)
+    let _ = db.face_data.insert(id, blob.data.clone())
+    let _ = db.face_tables.insert(id, blob.tables.clone())
+    let _ = db.face_data_ids.insert(id, data_id)
+    db.order.push(id)
+    db.loaded_bytes = std.u64.saturating_add(db.loaded_bytes, byte_len)
+    db.loaded_faces = std.u64.saturating_add(db.loaded_faces, 1)
+    let ids: Vec<u64> = [id]
+    match db.loaded_hashes.lookup(key) {
+        .Some(buckets) => {
+            buckets.push(ids.clone())
+            let _ = db.loaded_hashes.insert(key, buckets)
+        }
+        .None => {
+            let buckets: Vec<Vec<u64>> = [ids.clone()]
+            let _ = db.loaded_hashes.insert(key, buckets)
+        }
+    }
+    db.fallback_cache.clear()
+    db.clear_fallback_glyph_cache()
+    .Ok(ids)
+}
+
+// Registers font bytes without a CSS alias.
+pub fn FontDatabase.load_font_data(mut db: FontDatabase, blob: FontBlob) -> Result<(), FontError> {
+    match FontDatabase.load_font_data_inner(mut db, blob) {
+        .Ok(_) => .Ok(()),
+        .Err(error) => .Err(error),
+    }
+}
+
+// Registers font bytes under a CSS family alias, restricted to unicode-range.
+// Invalid intervals are ignored as a whole (CSS Fonts 4 §4.5).
+pub fn FontDatabase.load_font_data_family_with_unicode_ranges(
+    mut db: FontDatabase,
+    family_alias: str,
+    blob: FontBlob,
+    unicode_ranges: Vec<(u32, u32)>,
+) -> Result<(), FontError> {
+    let alias = family_alias.trim()
+    if alias.is_empty() {
+        return .Err(FontError.InvalidFont {
+            reason: "empty @font-face family alias".clone(),
+        })
+    }
+    let ids = match FontDatabase.load_font_data_inner(mut db, blob) {
+        .Ok(ids) => ids,
+        .Err(error) => return .Err(error),
+    }
+    if ids.is_empty() {
+        return .Err(FontError.InvalidFont {
+            reason: "no face registered for the supplied @font-face data".clone(),
+        })
+    }
+    let ranges = if valid_unicode_ranges(unicode_ranges.clone()) {
+        unicode_ranges
+    } else {
+        all_codepoints()
+    }
+    let name = ascii_lower(alias)
+    match db.aliases.lookup(name.clone()) {
+        .Some(entries) => {
+            for id in ids {
+                entries.push(AliasFace { id, unicode_ranges: ranges.clone() })
+            }
+            let _ = db.aliases.insert(name, entries)
+        }
+        .None => {
+            let entries: Vec<AliasFace> = []
+            for id in ids {
+                entries.push(AliasFace { id, unicode_ranges: ranges.clone() })
+            }
+            let _ = db.aliases.insert(name, entries)
+        }
+    }
+    db.fallback_cache.clear()
+    db.clear_fallback_glyph_cache()
+    .Ok(())
+}
+
+// Registers font bytes under a CSS family alias (no unicode-range).
+pub fn FontDatabase.load_font_data_family(
+    mut db: FontDatabase,
+    family_alias: str,
+    blob: FontBlob,
+) -> Result<(), FontError> {
+    let ranges: Vec<(u32, u32)> = []
+    FontDatabase.load_font_data_family_with_unicode_ranges(mut db, family_alias, blob, ranges)
+}
+
+// Bytes of one face (already registered or file-backed through fontdb).
+pub fn FontDatabase.face_data(db: FontDatabase, id: u64) -> Result<Vec<u8>, FontError> {
+    match db.face_data.lookup(id) {
+        .Some(data) => .Ok(data),
+        .None => .Err(FontError.InvalidFont {
+            reason: "no data for the requested face".clone(),
+        }),
+    }
+}
+
+// Builds a Font handle for a registered face.
+pub fn FontDatabase.build_font(db: FontDatabase, id: u64) -> Result<Font, FontError> {
+    let face = match FaceStore.face(db.store.clone(), id) {
+        .Some(face) => face,
+        .None => return .Err(FontError.InvalidFont {
+            reason: "face id is no longer registered".clone(),
+        }),
+    };
+    let family = FaceInfo.family_name(face.clone())
+    let info = FontRefInfo {
+        family,
+        post_script_name: face.post_script_name.clone(),
+        weight: face.weight,
+        style: face.style,
+        stretch: face.stretch,
+        monospaced: face.monospaced,
+        face_key: .Some("${face.id}"),
+    }
+    let index = face.index
+    let data = FontDatabase.face_data(db.clone(), id)?
+    let tables = match db.face_tables.lookup(id) {
+        .Some(tables) => tables,
+        .None => return .Err(FontError.InvalidFont {
+            reason: "no parsed tables for the requested face".clone(),
+        }),
+    }
+    let data_id = db.face_data_ids.lookup(id) ?? 0
+    let ranges = all_codepoints()
+    Font.new(data, data_id, index, info, ranges, tables)
+}
+
+// Builds a Font for `id` and attaches the unicode-range of the rule that
+// registered it.
+pub fn FontDatabase.build_font_with_ranges(
+    db: FontDatabase,
+    id: u64,
+    unicode_ranges: Vec<(u32, u32)>,
+) -> Result<Font, FontError> {
+    match FontDatabase.build_font(db, id) {
+        .Ok(font) => .Ok(font.with_unicode_ranges(unicode_ranges)),
+        .Err(error) => .Err(error),
+    }
+}
+

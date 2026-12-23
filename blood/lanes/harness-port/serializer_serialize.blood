@@ -1,0 +1,210 @@
+namespace megi_harness
+
+// Legacy html5lib token-stream serialization.
+//
+// Ported from crates/test_harness/src/serializer_harness/serialize.rs.
+
+// Serializes a token stream with html5lib's serializer semantics and the
+// resolved options.
+pub fn serialize_tokens(tokens: [SerializerToken], options: EffectiveOptions) -> str {
+    let out = ""
+    let in_cdata = false
+    for token in tokens {
+        match token {
+            .Doctype { name, public_id, system_id } => {
+                out.push("<!DOCTYPE ")
+                out.push(name)
+                let public_owned: Option<str> = match public_id {
+                    .Some(id) => if id.len() > 0 { .Some(id) } else { .None },
+                    .None => .None,
+                }
+                let system_owned: Option<str> = match system_id {
+                    .Some(id) => if id.len() > 0 { .Some(id) } else { .None },
+                    .None => .None,
+                }
+                match public_owned {
+                    .Some(id) => {
+                        out.push(" PUBLIC \"${id}\"")
+                        match system_owned {
+                            .Some(sys) => out.push(" \"${sys}\""),
+                            .None => {}
+                        }
+                    }
+                    .None => match system_owned {
+                        .Some(sys) => out.push(" SYSTEM \"${sys}\""),
+                        .None => {}
+                    },
+                }
+                out.push(">")
+            }
+            .Characters(data) => {
+                if in_cdata {
+                    out.push(data)
+                } else {
+                    out.push(html_escape(data))
+                }
+            }
+            .Spaces(data) => out.push(data),
+            .StartTag { name, attrs, .. } =>
+                serialize_tag(mut out, name, attrs, options.clone(), mut in_cdata),
+            .EmptyTag { name, attrs } =>
+                serialize_tag(mut out, name, attrs, options.clone(), mut in_cdata),
+            .EndTag { name, .. } => {
+                if is_rcdata_element(name.clone()) {
+                    in_cdata = false
+                }
+                out.push("</")
+                out.push(name)
+                out.push(">")
+            }
+            .Comment(data) => {
+                out.push("<!--")
+                out.push(data)
+                out.push("-->")
+            }
+        }
+    }
+    out
+}
+
+fn serialize_tag(
+    mut out: str,
+    name: str,
+    attrs: Vec<SerializerAttr>,
+    options: EffectiveOptions,
+    mut in_cdata: bool,
+) {
+    out.push("<")
+    out.push(name.clone())
+    if is_rcdata_element(name.clone()) && !options.escape_rcdata {
+        in_cdata = true
+    }
+    for attr in attrs {
+        serialize_attribute(mut out, name.clone(), attr, options.clone())
+    }
+    if is_void_element(name.clone()) && options.use_trailing_solidus {
+        if options.space_before_trailing_solidus {
+            out.push(" /")
+        } else {
+            out.push("/")
+        }
+    }
+    out.push(">")
+}
+
+pub fn serialize_attribute(
+    mut out: str,
+    tag_name: str,
+    attr: SerializerAttr,
+    options: EffectiveOptions,
+) {
+    out.push(" ")
+    out.push(attr.name.clone())
+    let minimized =
+        options.minimize_boolean_attributes && is_boolean_attribute(tag_name, attr.name.clone())
+    if minimized {
+        return
+    }
+    let value = html_escape_attr(attr.value.clone(), options.escape_lt_in_attrs)
+    let needs_quotes =
+        options.quote_attr_values || value.len() == 0 || needs_legacy_quotes(attr.value.clone())
+    if !needs_quotes {
+        out.push("=")
+        out.push(value)
+        return
+    }
+    let quote_char = options.quote_char
+    if options.use_best_quote_char {
+        if value.contains("'") && !value.contains("\"") {
+            quote_char = 34
+        } else if value.contains("\"") && !value.contains("'") {
+            quote_char = 39
+        }
+    }
+    let quoted = if quote_char == 39 {
+        value.replace("'", "&#39;")
+    } else {
+        value.replace("\"", "&quot;")
+    }
+    out.push("=")
+    std.text.push_scalar(mut out, quote_char)
+    out.push(quoted)
+    std.text.push_scalar(mut out, quote_char)
+}
+
+// ---------- tests (mirror serialize.rs `mod tests`) ----------
+
+fn test_attr(name: str, value: str) -> SerializerAttr {
+    SerializerAttr { r#namespace: .None, name: name.clone(), value: value.clone() }
+}
+
+test "escape lt in attrs false keeps literal lt but escapes amp and gt" {
+    // #2389: the option must change the output instead of being inert.
+    let fixture = SerializerFixtureOptions.default()
+    fixture.escape_lt_in_attrs = .Some(false)
+    let options = EffectiveOptions.from_fixture(fixture)
+    let out = ""
+    serialize_attribute(mut out, "a", test_attr("title", "a<b>c&d"), options.clone())
+    assert out == " title=\"a<b&gt;c&amp;d\""
+
+    options.escape_lt_in_attrs = true
+    let escaped = ""
+    serialize_attribute(mut escaped, "a", test_attr("title", "a<b>c&d"), options.clone())
+    assert escaped == " title=\"a&lt;b&gt;c&amp;d\""
+}
+
+test "boolean attributes are minimized" {
+    let options = EffectiveOptions.from_fixture(SerializerFixtureOptions.default())
+    let out = ""
+    serialize_attribute(mut out, "input", test_attr("checked", "checked"), options.clone())
+    assert out == " checked"
+    let not_boolean = ""
+    serialize_attribute(mut not_boolean, "div", test_attr("checked", "checked"), options)
+    assert not_boolean == " checked=checked"
+}
+
+test "quote selection prefers the quote char absent from the value" {
+    let fixture = SerializerFixtureOptions.default()
+    fixture.quote_attr_values = .Some(true)
+    let options = EffectiveOptions.from_fixture(fixture)
+    let single = ""
+    serialize_attribute(mut single, "a", test_attr("t", "it's"), options.clone())
+    assert single == " t=\"it's\""
+    let double = ""
+    serialize_attribute(mut double, "a", test_attr("t", "say \"hi\""), options)
+    assert double == " t='say \"hi\"'"
+}
+
+test "doctype serializes public and system ids" {
+    let options = EffectiveOptions.from_fixture(SerializerFixtureOptions.default())
+    let tokens: Vec<SerializerToken> = [
+        SerializerToken.Doctype {
+            name: "html".clone(),
+            public_id: .Some("pub".clone()),
+            system_id: .Some("sys".clone()),
+        },
+    ]
+    assert serialize_tokens(tokens, options.clone()) == "<!DOCTYPE html PUBLIC \"pub\" \"sys\">"
+    let system_only: Vec<SerializerToken> = [
+        SerializerToken.Doctype { name: "html".clone(), public_id: .None, system_id: .Some("sys".clone()) },
+    ]
+    assert serialize_tokens(system_only, options.clone()) == "<!DOCTYPE html SYSTEM \"sys\">"
+    let plain: Vec<SerializerToken> = [
+        SerializerToken.Doctype { name: "html".clone(), public_id: .None, system_id: .None },
+    ]
+    assert serialize_tokens(plain, options) == "<!DOCTYPE html>"
+}
+
+test "characters escape outside rcdata and stay raw inside" {
+    let options = EffectiveOptions.from_fixture(SerializerFixtureOptions.default())
+    let plain: Vec<SerializerToken> = [SerializerToken.Characters("a<b".clone())]
+    assert serialize_tokens(plain, options.clone()) == "a&lt;b"
+    // script is RCDATA: its text is emitted verbatim until the end tag.
+    let script: Vec<SerializerToken> = [
+        SerializerToken.StartTag { r#namespace: .None, name: "script".clone(), attrs: [] },
+        SerializerToken.Characters("if (a < b) {}".clone()),
+        SerializerToken.EndTag { r#namespace: .None, name: "script".clone() },
+        SerializerToken.Characters("<".clone()),
+    ]
+    assert serialize_tokens(script, options) == "<script>if (a < b) {}</script>&lt;"
+}

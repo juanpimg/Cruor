@@ -1,0 +1,352 @@
+namespace megi_raster
+
+// Effect groups, drop shadows and backdrop filters.
+// Ported from crates/raster/src/rasterizer/blur/effects.rs.
+//
+// The Rust code reuses thread-local planar scratch buffers; Blood has no
+// thread-local mutable state, so each call allocates its planes (NOTES.md).
+
+// Deterministic separable box blur over the RGBA channels (3 passes).
+pub fn blur_rgba(mut buf: Pixmap, blur: f32) {
+    let radius = (blur * 0.5).round().to_u64().min(64)
+    if radius == 0 || buf.width == 0 || buf.height == 0 {
+        return
+    }
+    let width = buf.width.to_u64()
+    let height = buf.height.to_u64()
+    let plane_count = 4
+    let planes: Vec<Vec<f32>> = []
+    let plane_index = 0u64
+    while plane_index < plane_count {
+        let plane = Vec.with_capacity(width * height)
+        let i = 0u64
+        while i < width * height {
+            plane.push(0.0)
+            i += 1
+        }
+        planes.push(plane)
+        plane_index += 1
+    }
+    let index = 0u64
+    while index < buf.pixels.len() {
+        let pixel = buf.pixels[index]
+        planes[0][index] = pixel.r.to_f32()
+        planes[1][index] = pixel.g.to_f32()
+        planes[2][index] = pixel.b.to_f32()
+        planes[3][index] = pixel.a.to_f32()
+        index += 1
+    }
+    let plane_index = 0u64
+    while plane_index < plane_count {
+        let pass = 0u64
+        while pass < 3 {
+            blur_mask_pass(planes[plane_index], width, height, true, radius)
+            blur_mask_pass(planes[plane_index], width, height, false, radius)
+            pass += 1
+        }
+        plane_index += 1
+    }
+    let index = 0u64
+    while index < buf.pixels.len() {
+        let pixel = buf.pixels[index]
+        pixel.r = planes[0][index].round().clamp(0.0, 255.0).to_u8()
+        pixel.g = planes[1][index].round().clamp(0.0, 255.0).to_u8()
+        pixel.b = planes[2][index].round().clamp(0.0, 255.0).to_u8()
+        pixel.a = planes[3][index].round().clamp(0.0, 255.0).to_u8()
+        buf.pixels[index] = pixel
+        index += 1
+    }
+}
+
+// Paints a drop-shadow layer behind the current offscreen content.
+pub fn apply_drop_shadow(mut buf: Pixmap, offset_x: f32, offset_y: f32, blur: f32, color: Color) {
+    if color.a == 0 || buf.width == 0 || buf.height == 0 {
+        return
+    }
+    let width = buf.width.to_u64()
+    let height = buf.height.to_u64()
+    let mask = Vec.with_capacity(width * height)
+    let i = 0u64
+    while i < width * height {
+        mask.push(0.0)
+        i += 1
+    }
+    let dx = offset_x.round().to_i64()
+    let dy = offset_y.round().to_i64()
+    let y = 0i64
+    while y < height.to_i64() {
+        let x = 0i64
+        while x < width.to_i64() {
+            let source_x = x - dx
+            let source_y = y - dy
+            if source_x >= 0 && source_y >= 0 && source_x < width.to_i64() && source_y < height.to_i64() {
+                let alpha = buf.pixels[source_y.to_u64() * width + source_x.to_u64()].a
+                mask[y.to_u64() * width + x.to_u64()] = alpha.to_f32() / 255.0
+            }
+            x += 1
+        }
+        y += 1
+    }
+    let radius = (blur * 0.5).round().to_u64().min(64)
+    if radius > 0 {
+        let pass = 0u64
+        while pass < 3 {
+            blur_mask_pass(mask, width, height, true, radius)
+            blur_mask_pass(mask, width, height, false, radius)
+            pass += 1
+        }
+    }
+    let index = 0u64
+    while index < buf.pixels.len() {
+        let shadow_alpha = (mask[index].clamp(0.0, 1.0) * color.a.to_f32()).round().to_u8()
+        if shadow_alpha != 0 {
+            let shadow = Color.new(color.r, color.g, color.b, shadow_alpha)
+            buf.pixels[index] = blend_over(shadow, buf.pixels[index])
+        }
+        index += 1
+    }
+}
+
+// Composites an effect-group buffer over the destination using `blend`.
+pub fn composite_effect(mut pixmap: Pixmap, buffer: Pixmap, bx0: i64, by0: i64, blend: MixBlendMode) {
+    let stride = pixmap.width.to_u64()
+    let y = 0u32
+    while y < buffer.height {
+        let x = 0u32
+        while x < buffer.width {
+            let src = buffer.pixels[y.to_u64() * buffer.width.to_u64() + x.to_u64()]
+            if src.a != 0 {
+                let dest_x = bx0 + x.to_i64()
+                let dest_y = by0 + y.to_i64()
+                if dest_x >= 0
+                    && dest_y >= 0
+                    && dest_x < pixmap.width.to_i64()
+                    && dest_y < pixmap.height.to_i64()
+                {
+                    let index = dest_y.to_u64() * stride + dest_x.to_u64()
+                    let dest = pixmap.pixels[index]
+                    let dest_alpha = dest.a.to_f32() / 255.0
+                    let source_alpha = src.a.to_f32() / 255.0
+                    // Porter-Duff source-over with a blend function
+                    // (Compositing and Blending 1 §5).
+                    let alpha = source_alpha + dest_alpha * (1.0 - source_alpha)
+                    let r = composite_channel(dest.r, src.r, dest_alpha, source_alpha, alpha, blend)
+                    let g = composite_channel(dest.g, src.g, dest_alpha, source_alpha, alpha, blend)
+                    let b = composite_channel(dest.b, src.b, dest_alpha, source_alpha, alpha, blend)
+                    pixmap.pixels[index] = Color.new(r, g, b, clamp_channel(alpha))
+                }
+            }
+            x += 1
+        }
+        y += 1
+    }
+}
+
+fn composite_channel(backdrop: u8, source: u8, dest_alpha: f32, source_alpha: f32, alpha: f32, blend: MixBlendMode) -> u8 {
+    if alpha <= 0.0 {
+        return 0
+    }
+    let cb = backdrop.to_f32() / 255.0
+    let cs = source.to_f32() / 255.0
+    let blended = blend_channel(blend, cb, cs)
+    // Co = (1 - ab) * Cs + ab * B(Cb, Cs)
+    let blended_component = (1.0 - dest_alpha) * cs + dest_alpha * blended
+    let premultiplied = blended_component * source_alpha + cb * dest_alpha * (1.0 - source_alpha)
+    clamp_channel(premultiplied / alpha)
+}
+
+// Applies a `backdrop-filter` to the already-painted destination inside `rect`.
+// Color-only chains mutate in place; spatial filters use an offscreen copy of
+// the intersected region. Groups beyond the area cap are left untouched.
+pub fn paint_backdrop_filter(mut pixmap: Pixmap, rect: Rect, filters: [FilterFunction]) {
+    if filters.len() == 0 {
+        return
+    }
+    let clip = match pixmap.clip_rect() {
+        .Some(clip) => clip,
+        .None => return,
+    }
+    let x0 = rect.x.max(clip.x).max(0.0).floor().to_u32()
+    let y0 = rect.y.max(clip.y).max(0.0).floor().to_u32()
+    let x1 = (rect.x + rect.width).min(clip.x + clip.width).min(pixmap.width.to_f32()).ceil().clamp(0.0, pixmap.width.to_f32()).to_u32()
+    let y1 = (rect.y + rect.height).min(clip.y + clip.height).min(pixmap.height.to_f32()).ceil().clamp(0.0, pixmap.height.to_f32()).to_u32()
+    if x0 >= x1 || y0 >= y1 {
+        return
+    }
+    let width = x1 - x0
+    let height = y1 - y0
+    if width.to_u64() * height.to_u64() > MAX_ROUNDED_GROUP_PIXELS {
+        return
+    }
+    let limited: Vec<FilterFunction> = []
+    let i = 0u64
+    while i < filters.len() && i < MAX_FILTER_FUNCTIONS {
+        limited.push(filters[i])
+        i += 1
+    }
+    let stride = pixmap.width.to_u64()
+
+    // Fast path: color-only chains mutate the destination region in place.
+    let all_color = true
+    for filter in limited.view_of() {
+        if !is_color_filter(filter) {
+            all_color = false
+        }
+    }
+    if all_color {
+        let y = y0
+        while y < y1 {
+            let row = y.to_u64() * stride
+            let x = x0
+            while x < x1 {
+                let pixel = pixmap.pixels[row + x.to_u64()]
+                for filter in limited.view_of() {
+                    pixel = apply_color_filter(pixel, filter)
+                }
+                pixmap.pixels[row + x.to_u64()] = pixel
+                x += 1
+            }
+            y += 1
+        }
+        return
+    }
+
+    // Spatial filters need an offscreen copy of the intersected backdrop.
+    let buffer = Pixmap.new(width, height)
+    let y = y0
+    while y < y1 {
+        let row = y.to_u64() * stride
+        let x = x0
+        while x < x1 {
+            buffer.pixels.push(pixmap.pixels[row + x.to_u64()])
+            x += 1
+        }
+        y += 1
+    }
+    for filter in limited.view_of() {
+        apply_filter(buffer, filter)
+    }
+    let buffer_stride = buffer.width.to_u64()
+    let y = 0u32
+    while y < height {
+        let dst_row = (y0 + y).to_u64() * stride
+        let src_row = y.to_u64() * buffer_stride
+        let x = 0u32
+        while x < width {
+            let filtered = buffer.pixels[src_row + x.to_u64()]
+            let index = dst_row + (x0 + x).to_u64()
+            if filtered.a == 255 {
+                pixmap.pixels[index] = filtered
+            } else {
+                pixmap.pixels[index] = blend_over(pixmap.pixels[index], filtered)
+            }
+            x += 1
+        }
+        y += 1
+    }
+}
+
+// Applies one filter function to every pixel of the offscreen buffer.
+pub fn apply_filter(mut buf: Pixmap, filter: FilterFunction) {
+    match filter {
+        .Blur(radius) => blur_rgba(buf, radius),
+        .Brightness(k) => {
+            let i = 0u64
+            while i < buf.pixels.len() {
+                let pixel = buf.pixels[i]
+                pixel.r = clamp_channel(pixel.r.to_f32() / 255.0 * k)
+                pixel.g = clamp_channel(pixel.g.to_f32() / 255.0 * k)
+                pixel.b = clamp_channel(pixel.b.to_f32() / 255.0 * k)
+                buf.pixels[i] = pixel
+                i += 1
+            }
+        }
+        .Contrast(k) => {
+            let i = 0u64
+            while i < buf.pixels.len() {
+                let pixel = buf.pixels[i]
+                pixel.r = contrast_channel(pixel.r, k)
+                pixel.g = contrast_channel(pixel.g, k)
+                pixel.b = contrast_channel(pixel.b, k)
+                buf.pixels[i] = pixel
+                i += 1
+            }
+        }
+        .Grayscale(amount) => {
+            let amount = amount.clamp(0.0, 1.0)
+            let i = 0u64
+            while i < buf.pixels.len() {
+                let pixel = buf.pixels[i]
+                let gray = luma(pixel)
+                pixel.r = clamp_channel(mix(pixel.r.to_f32() / 255.0, gray, amount))
+                pixel.g = clamp_channel(mix(pixel.g.to_f32() / 255.0, gray, amount))
+                pixel.b = clamp_channel(mix(pixel.b.to_f32() / 255.0, gray, amount))
+                buf.pixels[i] = pixel
+                i += 1
+            }
+        }
+        .Invert(amount) => {
+            let amount = amount.clamp(0.0, 1.0)
+            let i = 0u64
+            while i < buf.pixels.len() {
+                let pixel = buf.pixels[i]
+                pixel.r = invert_channel(pixel.r, amount)
+                pixel.g = invert_channel(pixel.g, amount)
+                pixel.b = invert_channel(pixel.b, amount)
+                buf.pixels[i] = pixel
+                i += 1
+            }
+        }
+        .Opacity(amount) => {
+            let amount = amount.clamp(0.0, 1.0)
+            let i = 0u64
+            while i < buf.pixels.len() {
+                let pixel = buf.pixels[i]
+                pixel.a = (pixel.a.to_f32() * amount).round().clamp(0.0, 255.0).to_u8()
+                buf.pixels[i] = pixel
+                i += 1
+            }
+        }
+        .Sepia(amount) => {
+            let amount = amount.clamp(0.0, 1.0)
+            let i = 0u64
+            while i < buf.pixels.len() {
+                let pixel = buf.pixels[i]
+                let r = pixel.r.to_f32() / 255.0
+                let g = pixel.g.to_f32() / 255.0
+                let b = pixel.b.to_f32() / 255.0
+                pixel.r = clamp_channel(mix(r, 0.393 * r + 0.769 * g + 0.189 * b, amount))
+                pixel.g = clamp_channel(mix(g, 0.349 * r + 0.686 * g + 0.168 * b, amount))
+                pixel.b = clamp_channel(mix(b, 0.272 * r + 0.534 * g + 0.131 * b, amount))
+                buf.pixels[i] = pixel
+                i += 1
+            }
+        }
+        .Saturate(amount) => {
+            let amount = amount.max(0.0)
+            let i = 0u64
+            while i < buf.pixels.len() {
+                let pixel = buf.pixels[i]
+                let r = pixel.r.to_f32() / 255.0
+                let g = pixel.g.to_f32() / 255.0
+                let b = pixel.b.to_f32() / 255.0
+                let lum = 0.2126 * r + 0.7152 * g + 0.0722 * b
+                pixel.r = clamp_channel(lum + amount * (r - lum))
+                pixel.g = clamp_channel(lum + amount * (g - lum))
+                pixel.b = clamp_channel(lum + amount * (b - lum))
+                buf.pixels[i] = pixel
+                i += 1
+            }
+        }
+        .HueRotate(degrees) => {
+            let i = 0u64
+            while i < buf.pixels.len() {
+                buf.pixels[i] = apply_color_filter(buf.pixels[i], FilterFunction.HueRotate(degrees))
+                i += 1
+            }
+        }
+        .DropShadow { offset_x, offset_y, blur, color } => {
+            apply_drop_shadow(buf, offset_x, offset_y, blur, color)
+        }
+    }
+}

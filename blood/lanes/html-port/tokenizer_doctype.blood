@@ -1,0 +1,280 @@
+namespace megi_html
+
+// DOCTYPE states, name and identifiers (§13.2.5.53–§13.2.5.60).
+// Ported from crates/html/src/tokenizer/doctype.rs.
+
+// --- helpers for the Option<str> fields of PendingDoctype -----------------
+
+pub fn Tokenizer.set_doctype_name(mut t: Tokenizer, value: str) {
+    t.pending_doctype.name = .Some(value.clone())
+}
+
+pub fn Tokenizer.append_doctype_name(mut t: Tokenizer, value: str) {
+    match t.pending_doctype.name.clone() {
+        .Some(name) => {
+            name.push(value)
+            t.pending_doctype.name = .Some(name)
+        }
+        .None => {}
+    }
+}
+
+pub fn Tokenizer.set_doctype_public(mut t: Tokenizer, value: str) {
+    t.pending_doctype.public_id = .Some(value.clone())
+}
+
+pub fn Tokenizer.append_doctype_public(mut t: Tokenizer, value: str) {
+    match t.pending_doctype.public_id.clone() {
+        .Some(id) => {
+            id.push(value)
+            t.pending_doctype.public_id = .Some(id)
+        }
+        .None => {}
+    }
+}
+
+pub fn Tokenizer.set_doctype_system(mut t: Tokenizer, value: str) {
+    t.pending_doctype.system_id = .Some(value.clone())
+}
+
+pub fn Tokenizer.append_doctype_system(mut t: Tokenizer, value: str) {
+    match t.pending_doctype.system_id.clone() {
+        .Some(id) => {
+            id.push(value)
+            t.pending_doctype.system_id = .Some(id)
+        }
+        .None => {}
+    }
+}
+
+pub fn Tokenizer.doctype_force_quirks(mut t: Tokenizer) {
+    t.pending_doctype.force_quirks = true
+}
+
+pub fn Tokenizer.new_doctype(mut t: Tokenizer) {
+    t.pending_doctype = PendingDoctype.default()
+    t.pending_doctype.active = true
+}
+
+pub fn Tokenizer.step_doctype_states(mut t: Tokenizer) -> bool {
+    match t.state {
+        // 13.2.5.53 DOCTYPE state
+        .Doctype => match t.consume_next() {
+            .Some(cp) if is_ascii_whitespace(cp) => t.state = .BeforeDoctypeName,
+            .Some(cp) if cp == 0x3E => {
+                t.reconsume = true
+                t.state = .BeforeDoctypeName
+            }
+            .None => {
+                t.record_error(ParseErrorCode.EofInDoctype)
+                t.new_doctype()
+                t.doctype_force_quirks()
+                t.emit_current_doctype()
+                t.tokens.push(Token.Eof)
+            }
+            .Some(_) => {
+                t.record_error(ParseErrorCode.MissingWhitespaceBeforeDoctypeName)
+                t.reconsume = true
+                t.state = .BeforeDoctypeName
+            }
+        },
+
+        // 13.2.5.54 Before DOCTYPE name state
+        .BeforeDoctypeName => match t.consume_next() {
+            .Some(cp) if is_ascii_whitespace(cp) => {}
+            .Some(cp) if cp >= 0x41 && cp <= 0x5A => {
+                t.new_doctype()
+                t.set_doctype_name(cp_to_str(cp + 0x20))
+                t.state = .DoctypeName
+            }
+            .Some(cp) if cp == 0x00 => {
+                t.record_error(ParseErrorCode.UnexpectedNullCharacter)
+                t.new_doctype()
+                t.set_doctype_name(cp_to_str(0xFFFD))
+                t.state = .DoctypeName
+            }
+            .Some(cp) if cp == 0x3E => {
+                t.record_error(ParseErrorCode.MissingDoctypeName)
+                t.new_doctype()
+                t.doctype_force_quirks()
+                t.state = .Data
+                t.emit_current_doctype()
+            }
+            .None => {
+                t.record_error(ParseErrorCode.EofInDoctype)
+                t.new_doctype()
+                t.doctype_force_quirks()
+                t.emit_current_doctype()
+                t.tokens.push(Token.Eof)
+            }
+            .Some(cp) => {
+                t.new_doctype()
+                t.set_doctype_name(cp_to_str(cp))
+                t.state = .DoctypeName
+            }
+        },
+
+        // 13.2.5.55 DOCTYPE name state
+        .DoctypeName => match t.consume_next() {
+            .Some(cp) if is_ascii_whitespace(cp) => t.state = .AfterDoctypeName,
+            .Some(cp) if cp == 0x3E => {
+                t.state = .Data
+                t.emit_current_doctype()
+            }
+            .Some(cp) if cp >= 0x41 && cp <= 0x5A => t.append_doctype_name(cp_to_str(cp + 0x20)),
+            .Some(cp) if cp == 0x00 => {
+                t.record_error(ParseErrorCode.UnexpectedNullCharacter)
+                t.append_doctype_name(cp_to_str(0xFFFD))
+            }
+            .None => {
+                t.record_error(ParseErrorCode.EofInDoctype)
+                t.doctype_force_quirks()
+                t.emit_current_doctype()
+                t.tokens.push(Token.Eof)
+            }
+            .Some(cp) => t.append_doctype_name(cp_to_str(cp)),
+        },
+
+        // 13.2.5.56 After DOCTYPE name state
+        .AfterDoctypeName => match t.consume_next() {
+            .Some(cp) if is_ascii_whitespace(cp) => {}
+            .Some(cp) if cp == 0x3E => {
+                t.state = .Data
+                t.emit_current_doctype()
+            }
+            .None => {
+                t.record_error(ParseErrorCode.EofInDoctype)
+                t.doctype_force_quirks()
+                t.emit_current_doctype()
+                t.tokens.push(Token.Eof)
+            }
+            .Some(_) => {
+                // Rewind 1 code point to check the 6-char PUBLIC or SYSTEM keyword.
+                t.pos -= 1
+                if t.peek_slice_ascii_eq("PUBLIC", true) {
+                    t.pos += 6
+                    t.state = .AfterDoctypePublicKeyword
+                } else if t.peek_slice_ascii_eq("SYSTEM", true) {
+                    t.pos += 6
+                    t.state = .AfterDoctypeSystemKeyword
+                } else {
+                    t.pos += 1
+                    t.record_error(ParseErrorCode.InvalidCharacterSequenceAfterDoctypeName)
+                    t.doctype_force_quirks()
+                    t.reconsume = true
+                    t.state = .BogusDoctype
+                }
+            }
+        },
+
+        // 13.2.5.57 After DOCTYPE public keyword state
+        .AfterDoctypePublicKeyword => match t.consume_next() {
+            .Some(cp) if is_ascii_whitespace(cp) => t.state = .BeforeDoctypePublicIdentifier,
+            .Some(cp) if cp == 0x22 => {
+                t.record_error(ParseErrorCode.MissingWhitespaceAfterDoctypePublicKeyword)
+                t.set_doctype_public("")
+                t.state = .DoctypePublicIdentifierDoubleQuoted
+            }
+            .Some(cp) if cp == 0x27 => {
+                t.record_error(ParseErrorCode.MissingWhitespaceAfterDoctypePublicKeyword)
+                t.set_doctype_public("")
+                t.state = .DoctypePublicIdentifierSingleQuoted
+            }
+            .Some(cp) if cp == 0x3E => {
+                t.record_error(ParseErrorCode.MissingDoctypePublicIdentifier)
+                t.doctype_force_quirks()
+                t.state = .Data
+                t.emit_current_doctype()
+            }
+            .None => {
+                t.record_error(ParseErrorCode.EofInDoctype)
+                t.doctype_force_quirks()
+                t.emit_current_doctype()
+                t.tokens.push(Token.Eof)
+            }
+            .Some(_) => {
+                t.record_error(ParseErrorCode.MissingQuoteBeforeDoctypePublicIdentifier)
+                t.doctype_force_quirks()
+                t.reconsume = true
+                t.state = .BogusDoctype
+            }
+        },
+
+        // 13.2.5.58 Before DOCTYPE public identifier state
+        .BeforeDoctypePublicIdentifier => match t.consume_next() {
+            .Some(cp) if is_ascii_whitespace(cp) => {}
+            .Some(cp) if cp == 0x22 => {
+                t.set_doctype_public("")
+                t.state = .DoctypePublicIdentifierDoubleQuoted
+            }
+            .Some(cp) if cp == 0x27 => {
+                t.set_doctype_public("")
+                t.state = .DoctypePublicIdentifierSingleQuoted
+            }
+            .Some(cp) if cp == 0x3E => {
+                t.record_error(ParseErrorCode.MissingDoctypePublicIdentifier)
+                t.doctype_force_quirks()
+                t.state = .Data
+                t.emit_current_doctype()
+            }
+            .None => {
+                t.record_error(ParseErrorCode.EofInDoctype)
+                t.doctype_force_quirks()
+                t.emit_current_doctype()
+                t.tokens.push(Token.Eof)
+            }
+            .Some(_) => {
+                t.record_error(ParseErrorCode.MissingQuoteBeforeDoctypePublicIdentifier)
+                t.doctype_force_quirks()
+                t.reconsume = true
+                t.state = .BogusDoctype
+            }
+        },
+
+        // 13.2.5.59 DOCTYPE public identifier (double-quoted) state
+        .DoctypePublicIdentifierDoubleQuoted => match t.consume_next() {
+            .Some(cp) if cp == 0x22 => t.state = .AfterDoctypePublicIdentifier,
+            .Some(cp) if cp == 0x00 => {
+                t.record_error(ParseErrorCode.UnexpectedNullCharacter)
+                t.append_doctype_public(cp_to_str(0xFFFD))
+            }
+            .Some(cp) if cp == 0x3E => {
+                t.record_error(ParseErrorCode.AbruptDoctypePublicIdentifier)
+                t.doctype_force_quirks()
+                t.state = .Data
+                t.emit_current_doctype()
+            }
+            .None => {
+                t.record_error(ParseErrorCode.EofInDoctype)
+                t.doctype_force_quirks()
+                t.emit_current_doctype()
+                t.tokens.push(Token.Eof)
+            }
+            .Some(cp) => t.append_doctype_public(cp_to_str(cp)),
+        },
+
+        // 13.2.5.60 DOCTYPE public identifier (single-quoted) state
+        .DoctypePublicIdentifierSingleQuoted => match t.consume_next() {
+            .Some(cp) if cp == 0x27 => t.state = .AfterDoctypePublicIdentifier,
+            .Some(cp) if cp == 0x00 => {
+                t.record_error(ParseErrorCode.UnexpectedNullCharacter)
+                t.append_doctype_public(cp_to_str(0xFFFD))
+            }
+            .Some(cp) if cp == 0x3E => {
+                t.record_error(ParseErrorCode.AbruptDoctypePublicIdentifier)
+                t.doctype_force_quirks()
+                t.state = .Data
+                t.emit_current_doctype()
+            }
+            .None => {
+                t.record_error(ParseErrorCode.EofInDoctype)
+                t.doctype_force_quirks()
+                t.emit_current_doctype()
+                t.tokens.push(Token.Eof)
+            }
+            .Some(cp) => t.append_doctype_public(cp_to_str(cp)),
+        },
+        _ => return false,
+    }
+    true
+}

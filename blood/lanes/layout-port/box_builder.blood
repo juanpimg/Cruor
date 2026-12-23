@@ -1,0 +1,110 @@
+namespace megi_layout
+
+// Layout box tree construction: DOM + resolved styles -> BoxNode tree.
+// Ported from crates/layout/src/tree_builder.rs and
+// tree_builder/box_for_node.rs (the sequential path).
+//
+// Blood redesign (see NOTES.md): `display: contents` is not modelled by the
+// Blood computed style yet, so no hoisting pass is needed; table box kinds are
+// classified from the HTML tag because the Blood `Display` enum folds table
+// values into the generic ones; `BoxNode` is the flat-style tree of
+// box_tree.blood. The recursion depth is capped like the oracle
+// (`MAX_TREE_BUILD_DEPTH = 256`).
+
+pub const MAX_TREE_BUILD_DEPTH: u64 = 256
+
+// Box kind of one node, from its tag and computed display.
+pub fn box_kind_for(d: Dom, node: u64, st: Style) -> BoxKind {
+    if d.kind(node) == .Text {
+        return .TextNode
+    }
+    if d.kind(node) != .Element {
+        return .BlockNode
+    }
+    let tag = d.tag(node)
+    if tag == "table" { return .Table }
+    if tag == "thead" || tag == "tbody" || tag == "tfoot" { return .TableRowGroup }
+    if tag == "tr" { return .TableRow }
+    if tag == "td" || tag == "th" { return .TableCell }
+    if tag == "caption" { return .TableCaption }
+    if tag == "col" || tag == "colgroup" { return .TableColumn }
+    if tag == "img" || tag == "input" || tag == "video" || tag == "canvas" { return .Replaced }
+    if st.display == .Flex { return .BlockNode }
+    if st.display == .InlineBlock { return .InlineBlock }
+    if st.display == .Block || st.display == .ListItem { return .BlockNode }
+    .InlineNode
+}
+
+fn bb_intrinsic_size(node: u64, replaced: Map<u64, (u64, u64)>) -> (u64, u64) {
+    match replaced.get(node) {
+        .Some(size) => size,
+        .None => (0, 0),
+    }
+}
+
+// Builds one box for `node`, or `.None` when it generates no box
+// (`display: none` or the depth cap).
+fn build_box_for_node(
+    d: Dom,
+    styles: Vec<Style>,
+    node: u64,
+    replaced: Map<u64, (u64, u64)>,
+    depth: u64,
+) -> Option<BoxNode> {
+    if depth > MAX_TREE_BUILD_DEPTH { return .None }
+    let st = if node < styles.len() { styles[node] } else { Style.default() }
+    if st.display == .None { return .None }
+    let kind = box_kind_for(d, node, st)
+    if kind == .TextNode {
+        return .Some(BoxNode.text_box(node, d.text(node), st))
+    }
+    let b = BoxNode.new(kind, node, .Some(st))
+    if kind == .Replaced {
+        let (w, h) = bb_intrinsic_size(node, replaced)
+        b.intrinsic_width = w
+        b.intrinsic_height = h
+    }
+    for i in 0..d.child_count(node) {
+        let child = d.child(node, i)
+        match build_box_for_node(d, styles, child, replaced, depth + 1) {
+            .Some(child_box) => b.children.push(child_box),
+            .None => {}
+        }
+    }
+    // Tree fix-ups (CSS 2.2 §9.2.1.1, §17.2.1). A flex container does not wrap
+    // its children into anonymous blocks: they are flex items.
+    if (kind == .BlockNode && st.display != .Flex) || kind == .InlineBlock {
+        b.children = normalize_block_children(b.children, .Some(st))
+    } else if kind == .Table {
+        b.children = table_fixup_children(b.children, .Some(st))
+    } else if kind == .TableRowGroup {
+        b.children = row_group_fixup_children(b.children, .Some(st))
+    } else if kind == .TableRow {
+        b.children = row_fixup_children(b.children, .Some(st))
+    }
+    .Some(b)
+}
+
+// First element child of the document node (the `<html>` element).
+fn bb_root_element(d: Dom) -> u64 {
+    for i in 0..d.child_count(0) {
+        let child = d.child(0, i)
+        if d.kind(child) == .Element { return child }
+    }
+    NO_PARENT
+}
+
+pub fn build_box_tree(d: Dom, styles: Vec<Style>) -> BoxNode {
+    build_box_tree_res(d, styles, Map.new<u64, (u64, u64)>())
+}
+
+pub fn build_box_tree_res(d: Dom, styles: Vec<Style>, replaced: Map<u64, (u64, u64)>) -> BoxNode {
+    let root_el = bb_root_element(d)
+    if root_el == NO_PARENT {
+        return BoxNode.generated(.AnonymousBlock, .None)
+    }
+    match build_box_for_node(d, styles, root_el, replaced, 0) {
+        .Some(root) => root,
+        .None => BoxNode.generated(.AnonymousBlock, .None),
+    }
+}

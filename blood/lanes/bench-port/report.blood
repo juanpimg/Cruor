@@ -1,0 +1,318 @@
+namespace megi_bench
+
+// Output formatting: a fixed-width human table and a stable JSON schema.
+// Ported from crates/bench/src/report.rs.
+//
+// The JSON schema (`megi-bench-v1`) is meant to be consumed by scripts and by
+// `docs/PERFORMANCE.md`; its field names are part of the contract, so new
+// fields are only ever *added*.
+//
+// The Rust oracle prints with `println!`. The renderers here return the whole
+// text and the thin wrappers hand it to `std.sys.Stdio`, so the formatting is
+// testable without capturing stdout.
+
+// Prints the human-readable suite report.
+pub fn print_table(outcome: RunOutcome) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    std.sys.Stdio.write_out(render_table(outcome))?
+}
+
+// Prints the machine-readable report (`--json`).
+pub fn print_json(outcome: RunOutcome) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    std.sys.Stdio.write_out(render_json(outcome))?
+}
+
+// Prints one benchmark name per line (`--list`).
+pub fn print_list(names: Vec<str>) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    std.sys.Stdio.write_out(render_list(names))?
+}
+
+// Renders the human-readable suite report.
+pub fn render_table(outcome: RunOutcome) -> str {
+    let out: str = ""
+    out.push("Megi benchmark suite — commit ")
+    out.push(outcome.meta.commit)
+    match outcome.meta.dirty {
+        .Some(dirty) => {
+            if dirty {
+                out.push(" (worktree dirty)")
+            }
+        },
+        .None => {},
+    }
+    out.push("\n")
+    out.push(outcome.meta.rustc)
+    out.push(" · ")
+    out.push(outcome.meta.cpu)
+    out.push(" · ")
+    out.push(decimal(outcome.meta.cores))
+    out.push(" logical cores · scale ")
+    out.push(format_fixed(outcome.scale, 2))
+    out.push(" · ")
+    out.push(decimal(outcome.iterations))
+    out.push(" iterations (+")
+    out.push(decimal(outcome.warmup))
+    out.push(" warm-up) · setup ")
+    out.push(format_fixed(outcome.setup_ms, 1))
+    out.push(" ms\n")
+    if outcome.results.len() == 0 {
+        out.push("\nNo benchmark matched the filter.\n")
+        append_skipped(outcome, mut out)
+        return out
+    }
+    let name_width: u64 = "benchmark".len()
+    let detail_width: u64 = "workload".len()
+    for i in 0..outcome.results.len() {
+        let name_chars = char_count(outcome.results[i].name)
+        if name_chars > name_width {
+            name_width = name_chars
+        }
+        let detail_chars = char_count(outcome.results[i].detail)
+        if detail_chars > detail_width {
+            detail_width = detail_chars
+        }
+    }
+    out.push("\n")
+    let header: str = ""
+    header.push(pad_right("benchmark", name_width))
+    header.push("  ")
+    header.push(pad_right("workload", detail_width))
+    header.push("  ")
+    header.push(pad_left("iters", 5))
+    header.push("  ")
+    header.push(pad_left("median ms", 10))
+    header.push("  ")
+    header.push(pad_left("min ms", 10))
+    header.push("  ")
+    header.push(pad_left("throughput", 14))
+    out.push(header)
+    out.push("\n")
+    out.push("-".repeat(char_count(header)))
+    out.push("\n")
+    for i in 0..outcome.results.len() {
+        let result = outcome.results[i].clone()
+        out.push(pad_right(result.name, name_width))
+        out.push("  ")
+        out.push(pad_right(result.detail, detail_width))
+        out.push("  ")
+        out.push(pad_left(decimal(result.iterations), 5))
+        out.push("  ")
+        out.push(pad_left(format_fixed(result.median_ms, 3), 10))
+        out.push("  ")
+        out.push(pad_left(format_fixed(result.min_ms, 3), 10))
+        out.push("  ")
+        out.push(pad_left(throughput_label(result), 14))
+        out.push("\n")
+    }
+    out.push("-".repeat(char_count(header)))
+    out.push("\n")
+    out.push(pad_right("TOTAL", name_width))
+    out.push("  ")
+    out.push(pad_right("sum of medians", detail_width))
+    out.push("  ")
+    out.push(pad_left("", 5))
+    out.push("  ")
+    out.push(pad_left(format_fixed(outcome.total_median_ms, 3), 10))
+    out.push("\n")
+    append_skipped(outcome, mut out)
+    out.push("\n")
+    out.push("Notes: heavy benchmarks cap timed iterations at 3. Use --scale to trade workload size for runtime; --filter to isolate a group.")
+    out.push("\n")
+    out
+}
+
+fn append_skipped(outcome: RunOutcome, mut out: str) {
+    if outcome.skipped.len() == 0 {
+        return
+    }
+    out.push("\n")
+    for i in 0..outcome.skipped.len() {
+        out.push("SKIP ")
+        out.push(outcome.skipped[i].name)
+        out.push(" — ")
+        out.push(outcome.skipped[i].reason)
+        out.push("\n")
+    }
+}
+
+// Human throughput cell: `N unit/s` with 0/1/2 decimals by magnitude.
+pub fn throughput_label(result: BenchResult) -> str {
+    match result.throughput {
+        .Some(throughput) => throughput_text(throughput),
+        .None => "",
+    }
+}
+
+fn throughput_text(throughput: Throughput) -> str {
+    let amount = if throughput.per_second >= 1000.0 {
+        format_fixed(throughput.per_second, 0)
+    } else if throughput.per_second >= 10.0 {
+        format_fixed(throughput.per_second, 1)
+    } else {
+        format_fixed(throughput.per_second, 2)
+    }
+    let out = amount
+    out.push(" ")
+    out.push(throughput.unit)
+    out.push("/s")
+    out
+}
+
+// Renders the machine-readable report (`--json`).
+pub fn render_json(outcome: RunOutcome) -> str {
+    let json: str = ""
+    json.push("{\n")
+    json.push("  \"schema\": \"megi-bench-v1\",\n")
+    json.push("  \"generated_unix_ms\": ")
+    json.push(decimal(outcome.meta.generated_unix_ms))
+    json.push(",\n")
+    json.push("  \"commit\": ")
+    push_json_string(mut json, outcome.meta.commit)
+    json.push(",\n")
+    match outcome.meta.dirty {
+        .Some(dirty) => {
+            json.push("  \"worktree_dirty\": ")
+            if dirty {
+                json.push("true")
+            } else {
+                json.push("false")
+            }
+            json.push(",\n")
+        },
+        .None => json.push("  \"worktree_dirty\": null,\n"),
+    }
+    json.push("  \"rustc\": ")
+    push_json_string(mut json, outcome.meta.rustc)
+    json.push(",\n")
+    json.push("  \"cpu\": ")
+    push_json_string(mut json, outcome.meta.cpu)
+    json.push(",\n")
+    json.push("  \"cores\": ")
+    json.push(decimal(outcome.meta.cores))
+    json.push(",\n")
+    json.push("  \"scale\": ")
+    json.push(format_fixed(outcome.scale, 4))
+    json.push(",\n")
+    json.push("  \"iterations\": ")
+    json.push(decimal(outcome.iterations))
+    json.push(",\n")
+    json.push("  \"warmup\": ")
+    json.push(decimal(outcome.warmup))
+    json.push(",\n")
+    json.push("  \"setup_ms\": ")
+    json.push(format_fixed(outcome.setup_ms, 3))
+    json.push(",\n")
+    json.push("  \"total_median_ms\": ")
+    json.push(format_fixed(outcome.total_median_ms, 3))
+    json.push(",\n")
+    json.push("  \"results\": [\n")
+    for i in 0..outcome.results.len() {
+        let result = outcome.results[i].clone()
+        json.push("    {\n")
+        json.push("      \"name\": ")
+        push_json_string(mut json, result.name)
+        json.push(",\n")
+        json.push("      \"group\": ")
+        push_json_string(mut json, result.group)
+        json.push(",\n")
+        json.push("      \"detail\": ")
+        push_json_string(mut json, result.detail)
+        json.push(",\n")
+        json.push("      \"iterations\": ")
+        json.push(decimal(result.iterations))
+        json.push(",\n")
+        json.push("      \"median_ms\": ")
+        json.push(format_fixed(result.median_ms, 3))
+        json.push(",\n")
+        json.push("      \"min_ms\": ")
+        json.push(format_fixed(result.min_ms, 3))
+        json.push(",\n")
+        json.push("      \"samples_ms\": [")
+        for k in 0..result.samples_ms.len() {
+            if k > 0 {
+                json.push(", ")
+            }
+            json.push(format_fixed(result.samples_ms[k], 3))
+        }
+        json.push("],\n")
+        match result.throughput {
+            .Some(throughput) => {
+                let count = throughput.count
+                let per_second = throughput.per_second
+                let unit = throughput.unit
+                json.push("      \"throughput\": {\"count\": ")
+                json.push(format_fixed(count, 3))
+                json.push(", \"unit\": ")
+                push_json_string(mut json, unit)
+                json.push(", \"per_second\": ")
+                push_json_number(mut json, per_second)
+                json.push("}\n")
+            },
+            .None => json.push("      \"throughput\": null\n"),
+        }
+        json.push("    }")
+        if i + 1 < outcome.results.len() {
+            json.push(",")
+        }
+        json.push("\n")
+    }
+    json.push("  ],\n")
+    json.push("  \"skipped\": [\n")
+    for i in 0..outcome.skipped.len() {
+        json.push("    {\"name\": ")
+        push_json_string(mut json, outcome.skipped[i].name)
+        json.push(", \"reason\": ")
+        push_json_string(mut json, outcome.skipped[i].reason)
+        json.push("}")
+        if i + 1 < outcome.skipped.len() {
+            json.push(",")
+        }
+        json.push("\n")
+    }
+    json.push("  ]\n")
+    json.push("}\n")
+    json
+}
+
+// Appends `value` as a JSON number, or `null` when it is not finite.
+pub fn push_json_number(mut out: str, value: f64) {
+    if std.f64.is_nan(value) || std.f64.is_infinite(value) {
+        out.push("null")
+    } else {
+        out.push(format_fixed(value, 3))
+    }
+}
+
+// Appends `value` as a JSON string literal (with escaping).
+pub fn push_json_string(mut out: str, value: str) {
+    out.push("\"")
+    for ch in value.chars() {
+        let c: u32 = ch
+        if c == 34 {
+            out.push("\\\"")
+        } else if c == 92 {
+            out.push("\\\\")
+        } else if c == 10 {
+            out.push("\\n")
+        } else if c == 13 {
+            out.push("\\r")
+        } else if c == 9 {
+            out.push("\\t")
+        } else if c < 32 {
+            out.push("\\u")
+            out.push(hex4(c.to_u64()))
+        } else {
+            std.text.push_scalar(mut out, c)
+        }
+    }
+    out.push("\"")
+}
+
+// Renders one benchmark name per line (`--list`).
+pub fn render_list(names: Vec<str>) -> str {
+    let out: str = ""
+    for i in 0..names.len() {
+        out.push(names[i])
+        out.push("\n")
+    }
+    out
+}

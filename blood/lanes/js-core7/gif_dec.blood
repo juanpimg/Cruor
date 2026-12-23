@@ -1,0 +1,276 @@
+namespace megi
+
+// GIF decoder: the first frame of a GIF87a/GIF89a stream, LZW-compressed,
+// with global or local colour tables, transparency from the graphic control
+// extension and compositing onto the logical screen. Animation is out of
+// scope: later frames are ignored.
+
+priv fn decode_gif(data: [u8]) -> Image fails { Bad } {
+    if data.len() < 13 { fail Bad { at: 0 } }
+    let width = le_u16(data, 6)?.to_u64()
+    let height = le_u16(data, 8)?.to_u64()
+    if width == 0 || height == 0 || width * height > MAX_PIXELS { fail Bad { at: 6 } }
+    let packed = data[10].to_u64()
+    let bg = data[11].to_u64()
+    let pos: u64 = 13
+    let gct_at: u64 = 0
+    let gct_n: u64 = 0
+    if packed & 0x80 != 0 {
+        gct_n = 2u64 << (packed & 7)
+        if pos + gct_n * 3 > data.len() { fail Bad { at: pos } }
+        gct_at = pos
+        pos += gct_n * 3
+    }
+    let transparent: u64 = 0
+    let has_transparent = false
+    let left: u64 = 0
+    let top: u64 = 0
+    let fw: u64 = 0
+    let fh: u64 = 0
+    let lct_at: u64 = 0
+    let lct_n: u64 = 0
+    let interlaced = false
+    let min_code: u64 = 0
+    let lzw = std.bytes.Bytes.new()
+    let have_frame = false
+    while pos < data.len() && !have_frame {
+        let block = data[pos]
+        pos += 1
+        if block == 0x21 {
+            if pos >= data.len() { fail Bad { at: pos } }
+            let label = data[pos]
+            pos += 1
+            if label == 0xF9 {
+                if pos + 6 > data.len() { fail Bad { at: pos } }
+                let blen = data[pos].to_u64()
+                if blen < 4 || pos + 2 + blen > data.len() { fail Bad { at: pos } }
+                let gce = data[pos + 1].to_u64()
+                if gce & 1 != 0 {
+                    has_transparent = true
+                    transparent = data[pos + 4].to_u64()
+                }
+                pos += 2 + blen
+            } else {
+                pos = skip_sub_blocks(data, pos)?
+            }
+        } else if block == 0x2C {
+            if pos + 9 > data.len() { fail Bad { at: pos } }
+            left = le_u16(data, pos)?.to_u64()
+            top = le_u16(data, pos + 2)?.to_u64()
+            fw = le_u16(data, pos + 4)?.to_u64()
+            fh = le_u16(data, pos + 6)?.to_u64()
+            let ipacked = data[pos + 8].to_u64()
+            pos += 9
+            interlaced = ipacked & 0x40 != 0
+            if ipacked & 0x80 != 0 {
+                lct_n = 2u64 << (ipacked & 7)
+                if pos + lct_n * 3 > data.len() { fail Bad { at: pos } }
+                lct_at = pos
+                pos += lct_n * 3
+            }
+            if fw == 0 || fh == 0 || fw * fh > MAX_PIXELS { fail Bad { at: pos } }
+            if pos >= data.len() { fail Bad { at: pos } }
+            min_code = data[pos].to_u64()
+            pos += 1
+            if min_code < 2 || min_code > 8 { fail Bad { at: pos - 1 } }
+            pos = read_sub_blocks(data, pos, mut lzw)?
+            have_frame = true
+        } else if block == 0x3B {
+            break
+        } else {
+            fail Bad { at: pos - 1 }
+        }
+    }
+    if !have_frame { fail Bad { at: pos } }
+    let palette_at = if lct_n > 0 { lct_at } else { gct_at }
+    let palette_n = if lct_n > 0 { lct_n } else { gct_n }
+    let indices: Vec<u8> = Vec.with_capacity(fw * fh)
+    lzw_decode(lzw.view_of(), min_code, mut indices)
+    let ordered: Vec<u8> = Vec.with_capacity(fw * fh)
+    if interlaced {
+        // GIF interlacing: four row passes over the frame, in this order.
+        let n: u64 = 0
+        while n < fw * fh {
+            ordered.push(0)
+            n += 1
+        }
+        let src: u64 = 0
+        let pass: u64 = 0
+        while pass < 4 {
+            let start = if pass == 0 { 0 } else if pass == 1 { 4 } else if pass == 2 { 2 } else { 1 }
+            let step = if pass < 2 { 8 } else if pass == 2 { 4 } else { 2 }
+            let ry = start
+            while ry < fh {
+                let x: u64 = 0
+                while x < fw {
+                    if src < indices.len() { ordered[ry * fw + x] = indices[src] }
+                    src += 1
+                    x += 1
+                }
+                ry += step
+            }
+            pass += 1
+        }
+    } else {
+        for v in indices {
+            ordered.push(v)
+        }
+    }
+    let pixels: Vec<u8> = Vec.with_capacity(width * height * 4)
+    let i: u64 = 0
+    while i < width * height {
+        if has_transparent {
+            pixels.push(0)
+            pixels.push(0)
+            pixels.push(0)
+            pixels.push(0)
+        } else if palette_n > 0 && bg < palette_n {
+            pixels.push(data[palette_at + bg * 3])
+            pixels.push(data[palette_at + bg * 3 + 1])
+            pixels.push(data[palette_at + bg * 3 + 2])
+            pixels.push(255)
+        } else {
+            pixels.push(0)
+            pixels.push(0)
+            pixels.push(0)
+            pixels.push(255)
+        }
+        i += 1
+    }
+    let k: u64 = 0
+    while k < fw * fh && k < ordered.len() {
+        let idx = ordered[k].to_u64()
+        let x = left + k % fw
+        let y = top + k / fw
+        let skip = has_transparent && idx == transparent
+        if x < width && y < height && !skip {
+            if idx >= palette_n { fail Bad { at: k } }
+            let at = palette_at + idx * 3
+            let di = (y * width + x) * 4
+            pixels[di] = data[at]
+            pixels[di + 1] = data[at + 1]
+            pixels[di + 2] = data[at + 2]
+            pixels[di + 3] = 255
+        }
+        k += 1
+    }
+    Image { width, height, pixels }
+}
+
+priv fn skip_sub_blocks(data: [u8], at: u64) -> u64 fails { Bad } {
+    let pos = at
+    while pos < data.len() {
+        let n = data[pos].to_u64()
+        pos += 1
+        if n == 0 { return pos }
+        if pos + n > data.len() { fail Bad { at: pos } }
+        pos += n
+    }
+    fail Bad { at: at }
+}
+
+priv fn read_sub_blocks(data: [u8], at: u64, mut out: std.bytes.Bytes) -> u64 fails { Bad } {
+    let pos = at
+    while pos < data.len() {
+        let n = data[pos].to_u64()
+        pos += 1
+        if n == 0 { return pos }
+        if pos + n > data.len() { fail Bad { at: pos } }
+        out.push_bytes(data[pos..pos + n])
+        pos += n
+    }
+    fail Bad { at: at }
+}
+
+// Decodes GIF-flavoured LZW (LSB-first codes, variable width) into `out`.
+// Malformed streams stop early; the caller sees a short result.
+priv fn lzw_decode(data: [u8], min: u64, mut out: Vec<u8>) {
+    let clear: u64 = 1 << min
+    let end: u64 = clear + 1
+    let prefix: [u16; 4096] = [0; 4096]
+    let suffix: [u8; 4096] = [0; 4096]
+    let first: [u8; 4096] = [0; 4096]
+    let length: [u16; 4096] = [0; 4096]
+    let i: u64 = 0
+    while i < clear {
+        first[i] = i.to_u8()
+        length[i] = 1
+        i += 1
+    }
+    let code_size = min + 1
+    let next = end + 1
+    let have = false
+    let old: u64 = 0
+    let bitpos: u64 = 0
+    let total_bits = data.len() * 8
+    while bitpos + code_size <= total_bits {
+        let code = read_code(data, bitpos, code_size)
+        bitpos += code_size
+        if code == clear {
+            code_size = min + 1
+            next = end + 1
+            have = false
+            continue
+        }
+        if code == end { break }
+        if !have {
+            if code >= clear { break }
+            out.push(code.to_u8())
+            old = code
+            have = true
+            continue
+        }
+        let first_of: u8 = 0
+        if code < next {
+            first_of = first_byte(code, clear, first)
+            emit_code(mut out, prefix, suffix, length, code, clear)
+        } else if code == next {
+            first_of = first_byte(old, clear, first)
+            emit_code(mut out, prefix, suffix, length, old, clear)
+            out.push(first_of)
+        } else {
+            break
+        }
+        if next < 4096 {
+            prefix[next] = old.to_u16()
+            suffix[next] = first_of
+            first[next] = first_byte(old, clear, first)
+            length[next] = length[old] + 1
+            next += 1
+            if next == (1u64 << code_size) && code_size < 12 { code_size += 1 }
+        }
+        old = code
+    }
+}
+
+priv fn first_byte(code: u64, clear: u64, first: [u8]) -> u8 {
+    if code < clear { code.to_u8() } else { first[code] }
+}
+
+priv fn emit_code(mut out: Vec<u8>, prefix: [u16], suffix: [u8], length: [u16], code: u64, clear: u64) {
+    let stack = Vec.with_capacity(length[code].to_u64())
+    let c = code
+    while c >= clear {
+        stack.push(suffix[c])
+        c = prefix[c].to_u64()
+    }
+    stack.push(c.to_u8())
+    let i = stack.len()
+    while i > 0 {
+        i -= 1
+        out.push(stack[i])
+    }
+}
+
+priv fn read_code(data: [u8], bitpos: u64, size: u64) -> u64 {
+    let v: u64 = 0
+    let i: u64 = 0
+    while i < size {
+        let p = bitpos + i
+        let byte = data[p / 8].to_u64()
+        let bit = (byte >> (p % 8)) & 1
+        v = v | (bit << i)
+        i += 1
+    }
+    v
+}

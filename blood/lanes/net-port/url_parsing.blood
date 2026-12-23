@@ -1,0 +1,486 @@
+namespace megi_net
+
+// Internal URL parsing helpers: authority/host normalization and path
+// normalization. Ported from crates/net/src/url/parsing.rs.
+
+// First byte offset of `want` in s[from..], or s.len() when absent.
+fn url_find_byte(s: str, want: u8, from: u64) -> u64 {
+    let i = from
+    while i < s.len() {
+        if s.byte(i) == want {
+            return i
+        }
+        i += 1
+    }
+    s.len()
+}
+
+// Last byte offset of `want` before `end`, or `end` when absent.
+fn url_rfind_byte(s: str, want: u8, end: u64) -> u64 {
+    let i = end
+    while i > 0 {
+        if s.byte(i - 1) == want {
+            return i - 1
+        }
+        i -= 1
+    }
+    end
+}
+
+// Splits at the first occurrence of the one-byte separator.
+fn url_split_once(s: str, sep: u8) -> Option<(str, str)> {
+    let at = url_find_byte(s, sep, 0)
+    if at >= s.len() {
+        return Option.None
+    }
+    Option.Some((s[0..at].clone(), s[at + 1..].clone()))
+}
+
+// Splits at the last occurrence of the one-byte separator.
+fn url_rsplit_once(s: str, sep: u8) -> Option<(str, str)> {
+    let at = url_rfind_byte(s, sep, s.len())
+    if at >= s.len() {
+        return Option.None
+    }
+    Option.Some((s[0..at].clone(), s[at + 1..].clone()))
+}
+
+// First offset in s[from..] of either `a` or `b`, or s.len().
+fn url_find_either(s: str, a: u8, b: u8, from: u64) -> u64 {
+    let i = from
+    while i < s.len() {
+        let byte = s.byte(i)
+        if byte == a || byte == b {
+            return i
+        }
+        i += 1
+    }
+    s.len()
+}
+
+// Strips surrounding whitespace/C0 controls and removes embedded tab/LF/CR
+// (WHATWG URL §4.4 prelude).
+fn url_clean_input(input: str) -> str {
+    let start: u64 = 0
+    let end = input.len()
+    while start < end {
+        let b = input.byte(start)
+        if b > 32 && b != 127 {
+            break
+        }
+        start += 1
+    }
+    while end > start {
+        let b = input.byte(end - 1)
+        if b > 32 && b != 127 {
+            break
+        }
+        end -= 1
+    }
+    let out = ""
+    let i = start
+    while i < end {
+        let b = input.byte(i)
+        if b != 9 && b != 10 && b != 13 {
+            out.push(input[i..i + 1])
+        }
+        i += 1
+    }
+    out
+}
+
+// Makes a special-scheme reference's path use `/` separators, leaving
+// query/fragment alone (a backslash after `?`/`#` is literal data).
+fn url_replace_path_backslashes(input: str) -> str {
+    let split = url_find_either(input, 63, 35, 0)
+    let out = ""
+    let i: u64 = 0
+    while i < split {
+        if input.byte(i) == 92 {
+            out.push("/")
+        } else {
+            out.push(input[i..i + 1])
+        }
+        i += 1
+    }
+    while i < input.len() {
+        out.push(input[i..i + 1])
+        i += 1
+    }
+    out
+}
+
+// Splits `scheme:rest` when `input` starts with a syntactically valid scheme.
+fn url_split_scheme(input: str) -> Option<(str, str)> {
+    if input.len() == 0 {
+        return Option.None
+    }
+    let first = input.byte(0)
+    let alpha = (first >= 65 && first <= 90) || (first >= 97 && first <= 122)
+    if !alpha {
+        return Option.None
+    }
+    let i: u64 = 1
+    while i < input.len() {
+        let b = input.byte(i)
+        if b == 58 {
+            return Option.Some((input[0..i].clone(), input[i + 1..].clone()))
+        }
+        let ok = (b >= 65 && b <= 90) || (b >= 97 && b <= 122)
+            || (b >= 48 && b <= 57) || b == 43 || b == 45 || b == 46
+        if !ok {
+            return Option.None
+        }
+        i += 1
+    }
+    Option.None
+}
+
+// Splits the authority from the remainder (`/path?query#fragment`).
+fn url_split_authority(input: str) -> (str, str) {
+    let at = url_find_byte(input, 47, 0)
+    let question = url_find_byte(input, 63, 0)
+    let hash = url_find_byte(input, 35, 0)
+    if question < at {
+        at = question
+    }
+    if hash < at {
+        at = hash
+    }
+    (input[0..at].clone(), input[at..].clone())
+}
+
+fn url_split_fragment(input: str) -> (str, Option<str>) {
+    match url_split_once(input, 35) {
+        .Some(pair) => (pair.0, Option.Some(pair.1)),
+        .None => (input.clone(), Option.None),
+    }
+}
+
+fn url_split_path_query_fragment(input: str) -> (str, Option<str>, Option<str>) {
+    let (before_fragment, fragment) = url_split_fragment(input)
+    match url_split_once(before_fragment, 63) {
+        .Some(pair) => (pair.0, Option.Some(pair.1), fragment),
+        .None => (before_fragment, Option.None, fragment),
+    }
+}
+
+// Parses `[userinfo@]host[:port]` into normalized components.
+fn url_parse_authority(
+    scheme: Scheme,
+    authority: str,
+) -> (str, str, str, Option<u64>) fails { UrlError } {
+    let userinfo = ""
+    let host_port = ""
+    match url_rsplit_once(authority, 64) {
+        .Some(pair) => {
+            userinfo = pair.0
+            host_port = pair.1
+        }
+        .None => {}
+    }
+    let username = ""
+    let password = ""
+    if userinfo.len() > 0 {
+        match url_split_once(userinfo.clone(), 58) {
+            .Some(pair) => {
+                username = url_encode_userinfo(pair.0)
+                password = url_encode_userinfo(pair.1)
+            }
+            .None => {
+                username = url_encode_userinfo(userinfo)
+            }
+        }
+    }
+    if scheme == Scheme.File && (username.len() > 0 || password.len() > 0) {
+        fail UrlError.InvalidHost("file: URLs cannot contain credentials")
+    }
+    let raw_host = ""
+    let raw_port: Option<str> = Option.None
+    match url_split_host_port(host_port.clone()) {
+        .Some(pair) => {
+            raw_host = pair.0
+            raw_port = pair.1
+        }
+        .None => fail UrlError.InvalidHost(host_port),
+    }
+    let host = url_normalize_host(scheme, raw_host)?
+    let port: Option<u64> = match raw_port {
+        // WHATWG port state: an empty buffer sets the port to null.
+        .Some(text) => {
+            if text.len() == 0 {
+                if scheme == Scheme.File {
+                    fail UrlError.InvalidPort(text)
+                }
+                Option.None
+            } else {
+                let parsed = match std.num.parse_u64(text) {
+                    .Some(v) => v,
+                    .None => fail UrlError.InvalidPort(text),
+                }
+                if parsed > 65535 {
+                    fail UrlError.InvalidPort(text)
+                }
+                if scheme == Scheme.File {
+                    fail UrlError.InvalidPort(text)
+                }
+                match scheme.default_port() {
+                    .Some(default) => {
+                        if parsed == default {
+                            Option.None
+                        } else {
+                            Option.Some(parsed)
+                        }
+                    }
+                    .None => Option.Some(parsed),
+                }
+            }
+        }
+        .None => Option.None,
+    }
+    (username, password, host, port)
+}
+
+// Splits a serialized `host[:port]` string, handling bracketed IPv6 hosts.
+fn url_split_host_port(input: str) -> Option<(str, Option<str>)> {
+    if input.starts_with("[") {
+        let rest = input[1..].clone()
+        let close = url_find_byte(rest, 93, 0)
+        if close >= rest.len() {
+            return Option.None
+        }
+        let host = input[0..close + 2].clone()
+        let after = rest[close + 1..].clone()
+        if after.len() == 0 {
+            return Option.Some((host, Option.None))
+        }
+        if !after.starts_with(":") {
+            return Option.None
+        }
+        return Option.Some((host, Option.Some(after[1..].clone())))
+    }
+    // A bare IPv6 literal is ambiguous with host:port; brackets are required.
+    let colons: u64 = 0
+    let i: u64 = 0
+    while i < input.len() {
+        if input.byte(i) == 58 {
+            colons += 1
+        }
+        i += 1
+    }
+    if colons > 1 {
+        return Option.None
+    }
+    let at = url_rfind_byte(input, 58, input.len())
+    if at >= input.len() {
+        return Option.Some((input.clone(), Option.None))
+    }
+    Option.Some((input[0..at].clone(), Option.Some(input[at + 1..].clone())))
+}
+
+fn url_is_forbidden_host_char(ch: u32) -> bool {
+    if ch < 128 {
+        let b = ch.to_u8()
+        if b < 32 || b == 127 {
+            return true
+        }
+        return b == 32 || b == 35 || b == 47 || b == 58 || b == 60 || b == 62
+            || b == 63 || b == 64 || b == 91 || b == 92 || b == 93 || b == 94
+            || b == 124 || b == 37
+    }
+    false
+}
+
+// Validates and normalizes the host component.
+fn url_normalize_host(scheme: Scheme, raw: str) -> str fails { UrlError } {
+    if raw.len() == 0 {
+        if scheme == Scheme.File {
+            return ""
+        }
+        fail UrlError.MissingHost
+    }
+    if raw.starts_with("[") {
+        if !raw.ends_with("]") || raw.len() < 3 {
+            fail UrlError.InvalidHost(raw)
+        }
+        let inner = raw[1..raw.len() - 1].clone()
+        if !url_is_ipv6(inner) {
+            fail UrlError.InvalidHost(raw)
+        }
+        // Bracketed IPv6 is lowercased; the Rust oracle re-serializes it in
+        // canonical compressed form through std::net::Ipv6Addr (NOTES.md).
+        return "[${url_lower(inner)}]"
+    }
+    for ch in raw.chars() {
+        if ch >= 128 || url_is_forbidden_host_char(ch) {
+            fail UrlError.InvalidHost(raw)
+        }
+    }
+    if raw.len() > 255 {
+        fail UrlError.InvalidHost(raw)
+    }
+    let dots: u64 = 0
+    let i: u64 = 0
+    while i < raw.len() {
+        if raw.byte(i) == 46 {
+            dots += 1
+        }
+        i += 1
+    }
+    if dots >= 128 {
+        fail UrlError.InvalidHost(raw)
+    }
+    let host = url_lower(raw)
+    if scheme == Scheme.File && host == "localhost" {
+        return ""
+    }
+    let all_ipv4_chars = url_all_ipv4_chars(host.clone())
+    if all_ipv4_chars {
+        return url_parse_ipv4(host)?
+    }
+    host
+}
+
+fn url_all_ipv4_chars(host: str) -> bool {
+    let i: u64 = 0
+    while i < host.len() {
+        let b = host.byte(i)
+        if (b < 48 || b > 57) && b != 46 {
+            return false
+        }
+        i += 1
+    }
+    true
+}
+
+// Rejects a dot-separated host unless it is four decimal octets (0..=255).
+fn url_parse_ipv4(host: str) -> str fails { UrlError } {
+    let parts: Vec<str> = []
+    for part in host.split(".") {
+        parts.push(part)
+    }
+    if parts.len() != 4 {
+        fail UrlError.InvalidHost(host)
+    }
+    let out = ""
+    let index: u64 = 0
+    while index < 4 {
+        let part = parts[index].clone()
+        if part.len() == 0 || part.len() > 3 {
+            fail UrlError.InvalidHost(host)
+        }
+        let value = match std.num.parse_u64(part) {
+            .Some(v) => v,
+            .None => fail UrlError.InvalidHost(host),
+        }
+        if value > 255 {
+            fail UrlError.InvalidHost(host)
+        }
+        if index > 0 {
+            out.push(".")
+        }
+        std.text.push_u64(mut out, value)
+        index += 1
+    }
+    out
+}
+
+// Structural IPv6 validation: at most one `::`, 1..=8 groups of 1-4 hex
+// digits, optional embedded IPv4 tail. Canonical compression is not
+// reimplemented (NOTES.md).
+fn url_is_ipv6(inner: str) -> bool {
+    if inner.len() == 0 {
+        return false
+    }
+    if inner == "::" {
+        return true
+    }
+    let double_colons: u64 = 0
+    let i: u64 = 0
+    while i + 1 < inner.len() {
+        if inner.byte(i) == 58 && inner.byte(i + 1) == 58 {
+            double_colons += 1
+            i += 2
+        } else {
+            i += 1
+        }
+    }
+    if double_colons > 1 {
+        return false
+    }
+    let groups: Vec<str> = []
+    for group in inner.split(":") {
+        groups.push(group)
+    }
+    // A trailing/leading `::` produces empty groups; keep only non-empty ones
+    // for counting, but an empty group anywhere else is invalid.
+    let effective = groups.len()
+    if double_colons > 0 {
+        // "::" yields two empty strings in the split; any other empty group is bad.
+        let empty: u64 = 0
+        let idx: u64 = 0
+        while idx < groups.len() {
+            if groups[idx].len() == 0 {
+                empty += 1
+            }
+            idx += 1
+        }
+        if empty > 2 {
+            return false
+        }
+        if effective < 3 {
+            return false
+        }
+    } else {
+        let idx: u64 = 0
+        while idx < groups.len() {
+            if groups[idx].len() == 0 {
+                return false
+            }
+            idx += 1
+        }
+        if effective != 8 {
+            // Embedded IPv4 tail counts as two groups.
+            if effective == 7 && url_last_group_is_ipv4(groups) {
+                return true
+            }
+            return false
+        }
+    }
+    let idx: u64 = 0
+    let hex_groups: u64 = 0
+    while idx < groups.len() {
+        let group = groups[idx].clone()
+        if group.len() == 0 {
+            idx += 1
+            continue
+        }
+        if idx + 1 == groups.len() && group.find(".") < group.len() {
+            if !url_is_ipv4_text(group) {
+                return false
+            }
+            hex_groups += 2
+        } else {
+            if group.len() > 4 {
+                return false
+            }
+            let j: u64 = 0
+            while j < group.len() {
+                let b = group.byte(j)
+                let hex = (b >= 48 && b <= 57) || (b >= 97 && b <= 102)
+                    || (b >= 65 && b <= 70)
+                if !hex {
+                    return false
+                }
+                j += 1
+            }
+            hex_groups += 1
+        }
+        idx += 1
+    }
+    if double_colons > 0 {
+        hex_groups < 8
+    } else {
+        hex_groups == 8
+    }
+}

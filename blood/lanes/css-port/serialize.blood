@@ -1,0 +1,248 @@
+namespace megi_css
+
+// Serialization of component values back to CSS text (CSS Syntax 3 section 9).
+// Ported from crates/css/src/serialize.rs.
+//
+// Blood redesign: `&mut String` becomes `mut out: str`; f64 `Display` uses
+// `std.text.show`; hex formatting is written by hand.
+
+// Serializes an identifier so re-tokenizing the output yields the same decoded
+// value (CSSOM "serialize an identifier").
+pub fn push_serialized_ident(mut out: str, ident: str) {
+    if is_plain_ident(ident) {
+        out.push(ident)
+        return
+    }
+    let index: u64 = 0
+    for ch in ident.chars() {
+        let first = index == 0
+        let c: u32 = ch
+        if c == 0 {
+            std.text.push_scalar(mut out, 0xFFFD)
+        } else if is_ascii_control(c) {
+            push_hex_escape(mut out, c)
+        } else if first && is_ascii_digit(c) {
+            push_hex_escape(mut out, c)
+        } else if c == '-' && first && index + 1 == ident.len() {
+            push_hex_escape(mut out, '-')
+        } else if index == 1 && is_ascii_digit(c) && ident.starts_with("-") {
+            push_hex_escape(mut out, c)
+        } else if c == '-' || c == '_' || is_ascii_alphanumeric(c) || c > 0x7F {
+            std.text.push_scalar(mut out, c)
+        } else {
+            out.push("\\")
+            std.text.push_scalar(mut out, c)
+        }
+        index += 1
+    }
+}
+
+// Serializes a hash token value (`#id`): a hash name may start with a digit,
+// so only characters that would terminate the hash token are escaped.
+pub fn push_serialized_hash_value(mut out: str, value: str) {
+    for ch in value.chars() {
+        let c: u32 = ch
+        if c == 0 {
+            std.text.push_scalar(mut out, 0xFFFD)
+        } else if is_ascii_control(c) {
+            push_hex_escape(mut out, c)
+        } else if c == '-' || c == '_' || is_ascii_alphanumeric(c) || c > 0x7F {
+            std.text.push_scalar(mut out, c)
+        } else {
+            out.push("\\")
+            std.text.push_scalar(mut out, c)
+        }
+    }
+}
+
+// Writes `\XXXX ` (hex code point plus the terminating space) as CSSOM requires.
+pub fn push_hex_escape(mut out: str, code: u32) {
+    out.push("\\")
+    push_hex_upper(mut out, code)
+    out.push(" ")
+}
+
+// Uppercase hexadecimal digits of `value`, no leading zeros (at least one digit).
+pub fn push_hex_upper(mut out: str, value: u32) {
+    if value >= 16 {
+        push_hex_upper(mut out, value / 16)
+    }
+    let nib = value % 16
+    if nib < 10 {
+        std.text.push_scalar(mut out, '0' + nib)
+    } else {
+        std.text.push_scalar(mut out, 'A' + (nib - 10))
+    }
+}
+
+// ASCII control code point (Rust `char::is_ascii_control`).
+pub fn is_ascii_control(c: u32) -> bool {
+    c <= 0x1F || c == 0x7F
+}
+
+// CSS Syntax 3 section 3.3: whitespace is TAB, LF, FF, CR and SPACE only
+// (U+00A0 and other Unicode spaces are content).
+pub fn is_css_whitespace(byte: u8) -> bool {
+    byte == ' ' || byte == '\t' || byte == '\n' || byte == '\r' || byte == 0x0c
+}
+
+// Whether `ident` is already a valid CSS identifier needing no escaping.
+pub fn is_plain_ident(ident: str) -> bool {
+    if ident.len() < 2 {
+        return false
+    }
+    let body_start: u64 = if ident.byte(0) == '-' { 1 } else { 0 }
+    if body_start >= ident.len() {
+        return false
+    }
+    let first = ident.byte(body_start)
+    // A leading digit (also after a `-`) would start a number token.
+    if !(is_ascii_alphabetic(first.to_u32()) || first == '_') {
+        return false
+    }
+    for i in body_start..ident.len() {
+        let b = ident.byte(i)
+        if !(is_ascii_alphanumeric(b.to_u32()) || b == '-' || b == '_') {
+            return false
+        }
+    }
+    true
+}
+
+// Serializes component values to a compact string, trimming CSS whitespace.
+pub fn serialize_component_values(values: [ComponentValue]) -> str {
+    let out: str = ""
+    serialize_into(mut out, values)
+    let start: u64 = 0
+    while start < out.len() && is_css_whitespace(out.byte(start)) {
+        start += 1
+    }
+    let end = out.len()
+    while end > start && is_css_whitespace(out.byte(end - 1)) {
+        end -= 1
+    }
+    if end <= start {
+        return ""
+    }
+    let tail: view str = out[start..end]
+    tail.to_owned()
+}
+
+// Appends the serialization of `values` to `out` (no intermediate buffers).
+pub fn serialize_into(mut out: str, values: [ComponentValue]) {
+    for cv in values {
+        match cv {
+            .PreservedToken(tok) => match tok {
+                .Ident(s) => push_serialized_ident(mut out, s),
+                .Function(s) => push_serialized_ident(mut out, s),
+                .AtKeyword(s) => {
+                    // Preserve the at-keyword marker so nested at-rules round-trip.
+                    out.push("@")
+                    push_serialized_ident(mut out, s)
+                }
+                .Hash { value, .. } => {
+                    out.push("#")
+                    push_serialized_hash_value(mut out, value)
+                }
+                .String(s) => {
+                    // The token value is escape-decoded: re-escape it so the
+                    // serialized form parses back to the same string.
+                    out.push("\"")
+                    let needs_escape = {
+                        let found = false
+                        for i in 0..s.len() {
+                            let b = s.byte(i)
+                            if b == '\\' || b == '"' || b == '\n' || b == '\r' || b == 0x0c {
+                                found = true
+                                break
+                            }
+                        }
+                        found
+                    }
+                    if !needs_escape {
+                        out.push(s)
+                        out.push("\"")
+                        continue
+                    }
+                    for ch in s.chars() {
+                        let c: u32 = ch
+                        if c == '\\' {
+                            out.push("\\\\")
+                        } else if c == '"' {
+                            out.push("\\\"")
+                        } else if c == '\n' {
+                            out.push("\\A ")
+                        } else if c == '\r' {
+                            out.push("\\D ")
+                        } else if c == 0x0c {
+                            out.push("\\C ")
+                        } else {
+                            std.text.push_scalar(mut out, c)
+                        }
+                    }
+                    out.push("\"")
+                }
+                .BadString => out.push("\"\""),
+                .Url(s) => {
+                    out.push("url(")
+                    out.push(s)
+                    out.push(")")
+                }
+                .BadUrl => out.push("url()"),
+                .Delim(c) => std.text.push_scalar(mut out, c),
+                .Number { value, .. } => out.push(format_number(value)),
+                .Percentage { value, .. } => {
+                    out.push(format_number(value))
+                    out.push("%")
+                }
+                .Dimension { value, unit, .. } => {
+                    out.push(format_number(value))
+                    push_serialized_ident(mut out, unit)
+                }
+                .Whitespace => out.push(" "),
+                .Cdo => out.push("<!--"),
+                .Cdc => out.push("-->"),
+                .Colon => out.push(":"),
+                .Semicolon => out.push(";"),
+                .Comma => out.push(","),
+                .LeftBracket => out.push("["),
+                .RightBracket => out.push("]"),
+                .LeftParen => out.push("("),
+                .RightParen => out.push(")"),
+                .LeftBrace => out.push("{"),
+                .RightBrace => out.push("}"),
+                .UnicodeRange { start, end } => {
+                    out.push("U+")
+                    push_hex_upper(mut out, start)
+                    out.push("-")
+                    push_hex_upper(mut out, end)
+                }
+                .Eof => {}
+            },
+            .Block(b) => {
+                let open: u32 = '{'
+                let close: u32 = '}'
+                match b.associated_token {
+                    .LeftBracket => {
+                        open = '['
+                        close = ']'
+                    }
+                    .LeftParen => {
+                        open = '('
+                        close = ')'
+                    }
+                    _ => {}
+                }
+                std.text.push_scalar(mut out, open)
+                serialize_into(mut out, b.values)
+                std.text.push_scalar(mut out, close)
+            }
+            .Function(f) => {
+                push_serialized_ident(mut out, f.name)
+                out.push("(")
+                serialize_into(mut out, f.values)
+                out.push(")")
+            }
+        }
+    }
+}

@@ -1,0 +1,106 @@
+namespace megi_image
+
+// Crate entry points: format dispatch, animated images and EXIF helpers.
+// Ported from crates/image/src/lib.rs.
+
+// One composited frame of an animated image.
+@derive(Eq)
+pub struct AnimatedFrame {
+    // Full-canvas RGBA8 pixels for this frame.
+    pub image: RgbaImage,
+    // Display duration in milliseconds before advancing.
+    pub delay_ms: u32,
+}
+
+// Decoded animated image (all frames composited onto the full canvas).
+@derive(Eq)
+pub struct AnimatedImage {
+    pub width: u32,
+    pub height: u32,
+    // Number of animation loops (0 means infinite).
+    pub loop_count: u16,
+    // Ordered sequence of composited frames (at least 1).
+    pub frames: Vec<AnimatedFrame>,
+}
+
+// EXIF orientation of a JPEG/WebP byte stream when it carries one.
+pub fn exif_orientation(bytes: [u8]) -> Option<u8> {
+    orientation(bytes)
+}
+
+// Decodes the EXIF (IFD1) embedded JPEG thumbnail, if present.
+//
+// Caps: thumbnail payload <= MAX_THUMBNAIL_BYTES (64 KiB) and reduced decode
+// limits (<= 2048 px/side, <= 4 Mpx). Malformed EXIF, a missing IFD1,
+// out-of-range offsets or a non-JPEG thumbnail return None, never a panic.
+pub fn exif_thumbnail(bytes: [u8]) -> Option<RgbaImage> {
+    let thumb = match thumbnail(bytes) {
+        .Some(t) => t,
+        .None => return .None,
+    }
+    let limits = PngLimits.new(2048, 4_194_304, 4_194_304, 16_777_216)
+    match decode_with_limits(thumb, limits) {
+        .Ok(image) => .Some(image),
+        .Err(_) => .None,
+    }
+}
+
+// Decodes an image from `bytes` using the default limits.
+pub fn decode(bytes: [u8]) -> RgbaImage fails { ImageError } {
+    return decode_with_limits(bytes, PngLimits.default())?
+}
+
+// Decodes with explicit defensive limits (shared by all formats).
+pub fn decode_with_limits(bytes: [u8], limits: PngLimits) -> RgbaImage fails { ImageError } {
+    let format = detect_format(bytes)
+    if format == .Png {
+        return decode_png(bytes, limits)?
+    }
+    if format == .Gif {
+        return decode_gif(bytes, limits)?
+    }
+    if format == .Bmp {
+        return decode_bmp(bytes, limits)?
+    }
+    if format == .Ico {
+        return decode_ico(bytes, limits)?
+    }
+    if format == .Jxl {
+        return decode_jxl(bytes, limits)?
+    }
+    if format == .Jpeg {
+        let image = decode_jpeg(bytes, limits)?
+        return apply_orientation(image, orientation(bytes))?
+    }
+    if format == .WebP {
+        let image = decode_webp(bytes, limits)?
+        return apply_orientation(image, orientation(bytes))?
+    }
+    // AVIF is blocked upstream and excluded from this lane (NOTES.md).
+    if format == .Avif {
+        fail ImageError.UnsupportedFormat { format }
+    }
+    fail ImageError.InvalidSignature
+}
+
+// Decodes all animation frames using default limits.
+//
+// Rust dispatches GIF to `gif_anim` and animated WebP to `webp`; those modules
+// are pending in this lane, so every format returns its single decoded frame
+// with loop_count 1 and delay 0 (NOTES.md).
+pub fn decode_animated(bytes: [u8]) -> AnimatedImage fails { ImageError } {
+    return decode_animated_with_limits(bytes, PngLimits.default())?
+}
+
+// Like `decode_animated` with explicit defensive limits.
+pub fn decode_animated_with_limits(bytes: [u8], limits: PngLimits) -> AnimatedImage fails { ImageError } {
+    let image = decode_with_limits(bytes, limits)?
+    let frames: Vec<AnimatedFrame> = []
+    frames.push(AnimatedFrame { image, delay_ms: 0 })
+    AnimatedImage {
+        width: frames[0].image.width,
+        height: frames[0].image.height,
+        loop_count: 1,
+        frames,
+    }
+}

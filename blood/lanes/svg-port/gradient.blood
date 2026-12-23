@@ -1,0 +1,450 @@
+namespace megi_svg
+
+// SVG gradients (`linearGradient` / `radialGradient`) parsing and evaluation.
+// Ported from crates/svg/src/gradient.rs.
+//
+// Supported: `x1/y1/x2/y2`, `cx/cy/r/fx/fy`, `gradientUnits`
+// (`objectBoundingBox` default and `userSpaceOnUse`), `spreadMethod`
+// (`pad`/`reflect`/`repeat`), `gradientTransform`, `<stop>` children
+// (`offset`/`stop-color`/`stop-opacity`) and `href`/`xlink:href` inheritance
+// between gradient definitions (cycle detection + anti-DoS cap).
+
+// Maximum `<stop>` entries considered per gradient.
+pub const MAX_STOPS: u64 = 256
+// Maximum `href` inheritance depth between gradient definitions.
+pub const MAX_REFERENCE_DEPTH: u64 = 32
+
+// How gradient parameter space maps to element user space.
+@derive(Copy, Eq)
+pub enum GradientUnits {
+    ObjectBoundingBox,
+    UserSpaceOnUse,
+}
+
+// Behaviour outside the [0, 1] gradient interval.
+@derive(Copy, Eq)
+pub enum SpreadMethod {
+    Pad,
+    Reflect,
+    Repeat,
+}
+
+// One resolved gradient stop.
+@derive(Copy, Eq)
+pub struct Stop {
+    // Clamped offset in [0, 1].
+    pub offset: f32,
+    // Stop colour with `stop-opacity` folded into the alpha channel.
+    pub color: Color,
+}
+
+// Gradient geometry in gradient parameter space.
+@derive(Copy, Eq)
+pub enum GradientGeometry {
+    Linear { x1: f32, y1: f32, x2: f32, y2: f32 },
+    Radial { cx: f32, cy: f32, r: f32, fx: f32, fy: f32 },
+}
+
+// A fully resolved gradient definition (independent of the referencing shape).
+pub struct GradientSpec {
+    pub geometry: GradientGeometry,
+    pub units: GradientUnits,
+    pub spread: SpreadMethod,
+    pub transform: Transform,
+    pub stops: Vec<Stop>,
+}
+
+// True when the referenced element is a gradient.
+pub fn GradientSpec.is_gradient_element(t: XmlDoc, element: u64) -> bool {
+    let name = ascii_lower(local_name(t.nodes[element].name))
+    name == "lineargradient" || name == "radialgradient"
+}
+
+// Resolves `#id` (or a bare id) into a gradient, following `href` chains.
+pub fn GradientSpec.resolve(
+    t: XmlDoc,
+    map: Map<str, u64>,
+    reference: str,
+) -> Option<GradientSpec> {
+    let trimmed = reference.trim()
+    let id = match (try trimmed.strip_prefix('#')) {
+        .Ok(rest) => rest,
+        .Err(_) => trimmed,
+    }
+    let stack: Vec<str> = []
+    GradientSpec.resolve_inner(t, map, id, mut stack)
+}
+
+fn GradientSpec.resolve_inner(
+    t: XmlDoc,
+    map: Map<str, u64>,
+    id: str,
+    mut stack: Vec<str>,
+) -> Option<GradientSpec> {
+    if stack.contains(id) || stack.len() >= MAX_REFERENCE_DEPTH {
+        // Cyclic (or too deep) gradient inheritance: no paint, no trap.
+        return .None
+    }
+    let element = match map.get(id) {
+        .Some(element) => element,
+        .None => return .None,
+    }
+    if !GradientSpec.is_gradient_element(t, element) {
+        return .None
+    }
+    stack.push(id.clone())
+    let base: Option<GradientSpec> = .None
+    match t.attribute(element, "href") {
+        .Some(href) => {
+            let trimmed = href.trim()
+            let reference = match (try trimmed.strip_prefix('#')) {
+                .Ok(rest) => rest,
+                .Err(_) => trimmed,
+            }
+            match GradientSpec.resolve_inner(t, map, reference, mut stack) {
+                .Some(resolved) => base = .Some(resolved),
+                .None => {
+                    // Broken or cyclic chain: the gradient is unusable.
+                    stack.pop()
+                    return .None
+                }
+            }
+        }
+        .None => {
+            match t.attribute(element, "xlink:href") {
+                .Some(href) => {
+                    let trimmed = href.trim()
+                    let reference = match (try trimmed.strip_prefix('#')) {
+                        .Ok(rest) => rest,
+                        .Err(_) => trimmed,
+                    }
+                    match GradientSpec.resolve_inner(t, map, reference, mut stack) {
+                        .Some(resolved) => base = .Some(resolved),
+                        .None => {
+                            stack.pop()
+                            return .None
+                        }
+                    }
+                }
+                .None => {}
+            }
+        }
+    }
+    let spec = GradientSpec.parse(t, element, base)
+    stack.pop()
+    spec
+}
+
+fn gradient_fraction(raw: str) -> Option<f32> {
+    let trimmed = raw.trim()
+    let number: f32 = 0.0
+    let scale: f32 = 1.0
+    match (try trimmed.strip_suffix('%')) {
+        .Ok(percent) => {
+            match gradient_parse_f32(percent.trim()) {
+                .Some(value) => number = value,
+                .None => return .None,
+            }
+            scale = 0.01
+        }
+        .Err(_) => match gradient_parse_f32(trimmed) {
+            .Some(value) => number = value,
+            .None => return .None,
+        },
+    }
+    if number.is_finite() { .Some(number * scale) } else { .None }
+}
+
+fn gradient_parse_f32(raw: str) -> Option<f32> {
+    match (try std.num.parse_f32(raw.trim())) {
+        .Ok(value) => if value.is_finite() { .Some(value) } else { .None },
+        .Err(_) => .None,
+    }
+}
+
+fn gradient_coordinate(raw: Option<str>, fallback: f32) -> f32 {
+    match raw {
+        .Some(value) => match gradient_fraction(value) {
+            .Some(number) => number,
+            .None => fallback,
+        },
+        .None => fallback,
+    }
+}
+
+fn GradientSpec.parse(
+    t: XmlDoc,
+    element: u64,
+    base: Option<GradientSpec>,
+) -> Option<GradientSpec> {
+    let is_linear = eq_ignore_ascii_case(local_name(t.nodes[element].name), "linearGradient")
+    let has_base = base.is_some()
+    let base_spec = match base {
+        .Some(spec) => spec,
+        .None => GradientSpec.empty(),
+    }
+    let compatible = has_base
+        && (is_linear
+            || match base_spec.geometry {
+                .Radial { .. } => true,
+                .Linear { .. } => false,
+            })
+    let geometry: GradientGeometry = if is_linear {
+        let defaults = if compatible {
+            match base_spec.geometry {
+                .Linear { x1, y1, x2, y2 } => (x1, y1, x2, y2),
+                _ => (0.0, 0.0, 1.0, 0.0),
+            }
+        } else {
+            (0.0, 0.0, 1.0, 0.0)
+        }
+        GradientGeometry.Linear {
+            x1: gradient_coordinate(t.attribute(element, "x1"), defaults.0),
+            y1: gradient_coordinate(t.attribute(element, "y1"), defaults.1),
+            x2: gradient_coordinate(t.attribute(element, "x2"), defaults.2),
+            y2: gradient_coordinate(t.attribute(element, "y2"), defaults.3),
+        }
+    } else {
+        let defaults = if compatible {
+            match base_spec.geometry {
+                .Radial { cx, cy, r, fx, fy } => (cx, cy, r, fx, fy),
+                _ => (0.5, 0.5, 0.5, 0.5, 0.5),
+            }
+        } else {
+            (0.5, 0.5, 0.5, 0.5, 0.5)
+        }
+        let cx = gradient_coordinate(t.attribute(element, "cx"), defaults.0)
+        let cy = gradient_coordinate(t.attribute(element, "cy"), defaults.1)
+        let radius = gradient_coordinate(t.attribute(element, "r"), defaults.2)
+        GradientGeometry.Radial {
+            cx,
+            cy,
+            r: radius,
+            fx: gradient_coordinate(t.attribute(element, "fx"), defaults.3),
+            fy: gradient_coordinate(t.attribute(element, "fy"), defaults.4),
+        }
+    }
+    let units: GradientUnits = match t.attribute(element, "gradientUnits") {
+        .Some(raw) => if eq_ignore_ascii_case(raw.trim(), "userSpaceOnUse") {
+            .UserSpaceOnUse
+        } else {
+            .ObjectBoundingBox
+        },
+        .None => .ObjectBoundingBox,
+    }
+    let spread: SpreadMethod = match t.attribute(element, "spreadMethod") {
+        .Some(raw) => {
+            if eq_ignore_ascii_case(raw.trim(), "reflect") {
+                .Reflect
+            } else if eq_ignore_ascii_case(raw.trim(), "repeat") {
+                .Repeat
+            } else {
+                .Pad
+            }
+        }
+        .None => .Pad,
+    }
+    let inherited_transform = if compatible { base_spec.transform } else { Transform.IDENTITY }
+    let transform: Transform = match t.attribute(element, "gradientTransform") {
+        .Some(raw) => match Transform.parse(raw) {
+            .Some(parsed) => if parsed.is_finite() { parsed } else { inherited_transform },
+            .None => inherited_transform,
+        },
+        .None => inherited_transform,
+    }
+    let own_stops = parse_stops(t, element)
+    let stops: Vec<Stop> = if own_stops.len() == 0 {
+        if compatible { base_spec.stops.clone() } else { [] }
+    } else {
+        own_stops
+    }
+    .Some(GradientSpec { geometry, units, spread, transform, stops })
+}
+
+pub fn GradientSpec.empty() -> GradientSpec {
+    GradientSpec {
+        geometry: GradientGeometry.Linear { x1: 0.0, y1: 0.0, x2: 1.0, y2: 0.0 },
+        units: GradientUnits.ObjectBoundingBox,
+        spread: SpreadMethod.Pad,
+        transform: Transform.IDENTITY,
+        stops: [],
+    }
+}
+
+// Evaluates the gradient colour at parameter `t` (before spread handling).
+pub fn GradientSpec.evaluate(g: GradientSpec, t: f32) -> Color {
+    let stops = g.stops
+    if stops.len() == 0 {
+        return Color.TRANSPARENT
+    }
+    if stops.len() == 1 || !t.is_finite() {
+        return stops[stops.len() - 1].color
+    }
+    let t = g.apply_spread(t)
+    let first = stops[0]
+    let last = stops[stops.len() - 1]
+    if t <= first.offset {
+        return first.color
+    }
+    if t >= last.offset {
+        return last.color
+    }
+    // #1687: stops are sorted by offset, so binary-search the first stop at or
+    // after `t` instead of scanning all of them for every covered pixel.
+    let low = 0
+    let high = stops.len()
+    while low < high {
+        let middle = (low + high) / 2
+        if stops[middle].offset < t {
+            low = middle + 1
+        } else {
+            high = middle
+        }
+    }
+    let index = low
+    let stop = stops[index]
+    let previous = stops[index - 1]
+    let span = stop.offset - previous.offset
+    let local = if span > SVG_EPSILON {
+        f32_clamp((t - previous.offset) / span, 0.0, 1.0)
+    } else {
+        1.0
+    }
+    Color.rgba(
+        lerp_channel(previous.color.r, stop.color.r, local),
+        lerp_channel(previous.color.g, stop.color.g, local),
+        lerp_channel(previous.color.b, stop.color.b, local),
+        lerp_channel(previous.color.a, stop.color.a, local),
+    )
+}
+
+pub fn GradientSpec.apply_spread(g: GradientSpec, t: f32) -> f32 {
+    match g.spread {
+        .Pad => f32_clamp(t, 0.0, 1.0),
+        .Repeat => {
+            let fraction = t - f32_floor(t)
+            if fraction < 0.0 { fraction + 1.0 } else { fraction }
+        }
+        .Reflect => {
+            let period = rem_euclid_f32(t, 2.0)
+            if period <= 1.0 { period } else { 2.0 - period }
+        }
+    }
+}
+
+// Computes the gradient parameter for a point already mapped to gradient
+// parameter space.
+pub fn GradientSpec.parameter(g: GradientSpec, x: f32, y: f32) -> f32 {
+    match g.geometry {
+        .Linear { x1, y1, x2, y2 } => {
+            let dx = x2 - x1
+            let dy = y2 - y1
+            let length_squared = dx * dx + dy * dy
+            if length_squared <= SVG_EPSILON {
+                return 1.0
+            }
+            f32_clamp(((x - x1) * dx + (y - y1) * dy) / length_squared, -1.0e6, 1.0e6)
+        }
+        .Radial { cx, cy, r, fx, fy } => {
+            let radius = f32_abs(r)
+            if radius <= SVG_EPSILON {
+                return 1.0
+            }
+            let dx = x - fx
+            let dy = y - fy
+            let fx_to_center_x = fx - cx
+            let fx_to_center_y = fy - cy
+            let a = dx * dx + dy * dy
+            let b = 2.0 * (fx_to_center_x * dx + fx_to_center_y * dy)
+            let c = fx_to_center_x * fx_to_center_x + fx_to_center_y * fx_to_center_y
+                - radius * radius
+            if a <= SVG_EPSILON {
+                return 0.0
+            }
+            let discriminant = b * b - 4.0 * a * c
+            if discriminant < 0.0 {
+                return 1.0
+            }
+            let root = sqrt_f32(discriminant)
+            let mut s = (0.0 - b + root) / (2.0 * a)
+            if s <= SVG_EPSILON {
+                s = (0.0 - b - root) / (2.0 * a)
+            }
+            if s > SVG_EPSILON && s.is_finite() {
+                f32_clamp(1.0 / s, -1.0e6, 1.0e6)
+            } else {
+                1.0
+            }
+        }
+    }
+}
+
+// Gradient-parameter -> element user space transform for a shape with the
+// given local bounding box (used for `objectBoundingBox`).
+pub fn GradientSpec.units_matrix(g: GradientSpec, bbox: (f32, f32, f32, f32)) -> Transform {
+    let (x, y, width, height) = bbox
+    if g.units == .ObjectBoundingBox
+        && f32_abs(width) > SVG_EPSILON
+        && f32_abs(height) > SVG_EPSILON
+    {
+        Transform.translate(x, y).then(Transform.scale(width, height))
+    } else {
+        Transform.IDENTITY
+    }
+}
+
+// Maps a point in gradient parameter space to the shape's local user space.
+// `gradientTransform` is applied in the gradient coordinate system (before
+// the bounding-box mapping, per SVG), i.e. `B * G`.
+pub fn GradientSpec.parameter_to_user(g: GradientSpec, bbox: (f32, f32, f32, f32)) -> Transform {
+    g.units_matrix(bbox).then(g.transform)
+}
+
+fn parse_stops(t: XmlDoc, element: u64) -> Vec<Stop> {
+    let stops: Vec<Stop> = []
+    let children = t.child_elements(element)
+    for i in 0..children.len() {
+        let child = children[i]
+        if !eq_ignore_ascii_case(local_name(t.nodes[child].name), "stop")
+            || stops.len() >= MAX_STOPS
+        {
+            continue
+        }
+        let offset = match t.attribute(child, "offset") {
+            .Some(raw) => match gradient_fraction(raw) {
+                .Some(value) => f32_clamp(value, 0.0, 1.0),
+                .None => 0.0,
+            },
+            .None => 0.0,
+        }
+        let color = match t.attribute(child, "stop-color") {
+            .Some(raw) => match parse_color(raw) {
+                .Some(color) => color,
+                .None => Color.BLACK,
+            },
+            .None => Color.BLACK,
+        }
+        let opacity = match t.attribute(child, "stop-opacity") {
+            .Some(raw) => match gradient_fraction(raw) {
+                .Some(value) => f32_clamp(value, 0.0, 1.0),
+                .None => 1.0,
+            },
+            .None => 1.0,
+        }
+        stops.push(Stop { offset, color: color.with_opacity(opacity) })
+    }
+    // SVG 1.1 §13.2.4: a stop with a smaller offset than the previous one is
+    // clamped up to it, preserving declaration order (sorting reorders colors).
+    let previous = 0.0
+    for i in 0..stops.len() {
+        stops[i].offset = f32_max(stops[i].offset, previous)
+        previous = stops[i].offset
+    }
+    stops
+}
+
+fn lerp_channel(start: u8, end: u8, t: f32) -> u8 {
+    let start_f = start.to_f32()
+    let end_f = end.to_f32()
+    round_clamp_u8(start_f + (end_f - start_f) * f32_clamp(t, 0.0, 1.0))
+}

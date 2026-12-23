@@ -1,0 +1,82 @@
+namespace megi_webview
+
+// Renderer seam.
+//
+// The oracle calls megi-render's `render_url_cached` directly. A standalone
+// Blood lane cannot import that crate, so the WebView talks to a `Renderer`
+// value instead: an adapter from the render lane registers pre-rendered
+// `RenderOutput`s (or a fallback) and this lane keeps the whole WebView state
+// machine, option narrowing and cache accounting around it. Nothing here
+// pretends to parse HTML, style, lay out or paint.
+
+// Serves render requests and owns the per-WebView cache counters.
+pub struct Renderer {
+    pages: Map<str, RenderOutput>
+    fallback: Option<RenderOutput>
+    error: Option<RenderError>
+    cache: RenderCache
+}
+
+pub fn Renderer.new() -> Renderer {
+    Renderer {
+        pages: Map.new<str, RenderOutput>(),
+        fallback: .None,
+        error: .None,
+        cache: RenderCache.new(),
+    }
+}
+
+// Registers the output of `url` (the evaluation entry of an adapter).
+pub fn Renderer.with_page(mut r: Renderer, url: str, output: RenderOutput) -> Renderer {
+    r.pages.insert(url, output)
+    r
+}
+
+// Output served for every URL without a specific page.
+pub fn Renderer.with_fallback(mut r: Renderer, output: RenderOutput) -> Renderer {
+    r.fallback = .Some(output)
+    r
+}
+
+// Error served when neither a page nor a fallback exists.
+pub fn Renderer.failing(mut r: Renderer, error: RenderError) -> Renderer {
+    r.error = .Some(error)
+    r
+}
+
+pub fn Renderer.cache_stats(r: Renderer) -> RenderCacheStats { RenderCache.stats(r.cache) }
+
+// Resolves a request against the registered plan, recording a cache hit or
+// miss like the oracle's RenderCache.
+pub fn Renderer.render(mut r: Renderer, url: str, options: RenderOptions) -> Result<RenderOutput, RenderError> {
+    let _ = options
+    match r.pages.lookup(url) {
+        .Some(output) => {
+            RenderCache.note_hit(mut r.cache)
+            .Ok(output.clone())
+        }
+        .None => {
+            RenderCache.note_miss(mut r.cache)
+            Renderer.uncached(r, url)
+        }
+    }
+}
+
+// The probe pass uses a fresh cache in the oracle: same plan, no counters.
+pub fn Renderer.probe(r: Renderer, url: str, options: RenderOptions) -> Result<RenderOutput, RenderError> {
+    let _ = options
+    Renderer.uncached(r, url)
+}
+
+priv fn Renderer.uncached(r: Renderer, url: str) -> Result<RenderOutput, RenderError> {
+    match r.pages.lookup(url) {
+        .Some(output) => .Ok(output.clone()),
+        .None => match r.fallback {
+            .Some(output) => .Ok(output.clone()),
+            .None => match r.error {
+                .Some(error) => .Err(error),
+                .None => .Err(RenderError.EngineUnavailable),
+            },
+        },
+    }
+}

@@ -1,0 +1,151 @@
+namespace megi
+
+// Software raster surface: RGBA8 pixels, origin top-left.
+//
+// Hot paths (PERF-01): fills clip the rectangle once and then run over
+// known-valid rows, so the pixel loops carry no per-pixel bounds branch; wide
+// opaque fills copy one prebuilt row instead of storing four bytes per pixel.
+
+@derive(Copy)
+pub struct Color { r: u8, g: u8, b: u8, a: u8 }
+
+pub fn Color.rgb(r: u8, g: u8, b: u8) -> Color {
+    Color { r, g, b, a: 255 }
+}
+
+pub fn Color.rgba(r: u8, g: u8, b: u8, a: u8) -> Color {
+    Color { r, g, b, a }
+}
+
+pub fn Color.hex(v: u32) -> Color {
+    Color {
+        r: (v >> 16).to_u8(),
+        g: (v >> 8).to_u8(),
+        b: v.to_u8(),
+        a: 255,
+    }
+}
+
+pub fn Color.hexa(v: u32) -> Color {
+    Color {
+        r: (v >> 24).to_u8(),
+        g: (v >> 16).to_u8(),
+        b: (v >> 8).to_u8(),
+        a: v.to_u8(),
+    }
+}
+
+pub struct Canvas { width: u64, height: u64, pixels: Vec<u8> }
+
+pub fn Canvas.new(width: u64, height: u64) -> Canvas {
+    // Build one opaque white row and push it `height` times: one memcpy per
+    // row instead of four `push` calls per pixel.
+    let row_len = width * 4
+    let row = std.bytes.Bytes.with_capacity(row_len)
+    for _ in 0..row_len {
+        row.push_byte(255)
+    }
+    let pixels = std.bytes.Bytes.with_capacity(row_len * height)
+    for _ in 0..height {
+        pixels.push_bytes(row.view_of())
+    }
+    Canvas { width, height, pixels: pixels.into_vec() }
+}
+
+pub fn Canvas.width(c: Canvas) -> u64 { c.width }
+
+pub fn Canvas.height(c: Canvas) -> u64 { c.height }
+
+pub fn Canvas.view(c: Canvas) -> [u8] { c.pixels.view_of() }
+
+pub fn Canvas.set(mut c: Canvas, x: u64, y: u64, color: Color) {
+    if x < c.width && y < c.height {
+        let i = (y * c.width + x) * 4
+        c.pixels[i] = color.r
+        c.pixels[i + 1] = color.g
+        c.pixels[i + 2] = color.b
+        c.pixels[i + 3] = color.a
+    }
+}
+
+// Opaque fill over rows already clipped to the canvas. Wide rectangles build
+// the row once and memcpy it; narrow ones (glyph ink, hairlines) store directly.
+priv fn fill_opaque(mut c: Canvas, x0: u64, y0: u64, x_end: u64, y_end: u64, color: Color) {
+    let r = color.r
+    let g = color.g
+    let b = color.b
+    let span = x_end - x0
+    let row_len = span * 4
+    if row_len >= 64 && y_end - y0 >= 2 {
+        let pattern: Vec<u8> = Vec.with_capacity(row_len)
+        let k = 0
+        while k < span {
+            pattern.push(r)
+            pattern.push(g)
+            pattern.push(b)
+            pattern.push(255)
+            k += 1
+        }
+        let pat = pattern.view_of()
+        let y = y0
+        while y < y_end {
+            c.pixels.copy_from_slice((y * c.width + x0) * 4, pat, 0, row_len)
+            y += 1
+        }
+    } else {
+        let y = y0
+        while y < y_end {
+            let i = (y * c.width + x0) * 4
+            let end = (y * c.width + x_end) * 4
+            while i < end {
+                c.pixels[i] = r
+                c.pixels[i + 1] = g
+                c.pixels[i + 2] = b
+                c.pixels[i + 3] = 255
+                i += 4
+            }
+            y += 1
+        }
+    }
+}
+
+// Source-over blend with 0 < a < 255. The colour terms are hoisted out of the
+// pixel loop and the destination stays opaque (matches the original math).
+priv fn fill_alpha(mut c: Canvas, x0: u64, y0: u64, x_end: u64, y_end: u64, color: Color) {
+    let a = color.a.to_u64()
+    let inv = 255 - a
+    let cr = color.r.to_u64() * a
+    let cg = color.g.to_u64() * a
+    let cb = color.b.to_u64() * a
+    let y = y0
+    while y < y_end {
+        let i = (y * c.width + x0) * 4
+        let end = (y * c.width + x_end) * 4
+        while i < end {
+            c.pixels[i] = ((cr + c.pixels[i].to_u64() * inv) / 255).to_u8()
+            c.pixels[i + 1] = ((cg + c.pixels[i + 1].to_u64() * inv) / 255).to_u8()
+            c.pixels[i + 2] = ((cb + c.pixels[i + 2].to_u64() * inv) / 255).to_u8()
+            c.pixels[i + 3] = 255
+            i += 4
+        }
+        y += 1
+    }
+}
+
+pub fn Canvas.fill_rect(mut c: Canvas, x0: u64, y0: u64, w: u64, h: u64, color: Color) {
+    if w == 0 || h == 0 || x0 >= c.width || y0 >= c.height || color.a == 0 {
+        return
+    }
+    // Clip once against the canvas; the helpers then assume every pixel valid.
+    let x_end = if w > c.width - x0 { c.width } else { x0 + w }
+    let y_end = if h > c.height - y0 { c.height } else { y0 + h }
+    if color.a == 255 {
+        fill_opaque(mut c, x0, y0, x_end, y_end, color)
+    } else {
+        fill_alpha(mut c, x0, y0, x_end, y_end, color)
+    }
+}
+
+pub fn Canvas.clear(mut c: Canvas, color: Color) {
+    c.fill_rect(0, 0, c.width, c.height, color)
+}

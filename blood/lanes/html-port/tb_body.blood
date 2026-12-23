@@ -1,0 +1,369 @@
+namespace megi_html
+
+// "In body" insertion mode: text and start tags (§13.2.6.4.7).
+// Ported from crates/html/src/tree_builder/body.rs.
+
+pub fn has_attr_ci(attributes: [(str, str)], name: str, value: str) -> bool {
+    for i in 0..attributes.len() {
+        if std.text.eq_ignore_ascii_case(attributes[i].0, name)
+            && std.text.eq_ignore_ascii_case(attributes[i].1, value)
+        {
+            return true
+        }
+    }
+    false
+}
+
+pub fn has_attr_name_ci(attributes: [(str, str)], name: str) -> bool {
+    for i in 0..attributes.len() {
+        if std.text.eq_ignore_ascii_case(attributes[i].0, name) {
+            return true
+        }
+    }
+    false
+}
+
+// The oracle's `Some((Namespace::Html, "address" | "div" | "p"))` test.
+pub fn TreeBuilder.is_html_address_div_or_p(tb: TreeBuilder, node_id: megi_core.NodeId) -> bool {
+    match tb.doc.node(node_id).as_element() {
+        .Some(el) => {
+            el.r#namespace == megi_core.Namespace.Html
+                && (el.local_name == "address" || el.local_name == "div" || el.local_name == "p")
+        }
+        .None => false,
+    }
+}
+
+pub fn TreeBuilder.process_in_body(
+    mut tb: TreeBuilder,
+    token: Token,
+) -> Option<TokenizerState> {
+    match token {
+        .Character(cp) if cp == 0x00 => .None,
+        .Character(cp) if is_ascii_whitespace(cp) => {
+            tb.reconstruct_active_formatting_elements()
+            tb.insert_character(cp)
+            .None
+        }
+        .Character(cp) => {
+            tb.reconstruct_active_formatting_elements()
+            tb.insert_character(cp)
+            if tb.template_modes.is_empty() {
+                tb.frameset_ok = false
+            }
+            .None
+        }
+        .Comment(data) => {
+            tb.insert_comment(data, .None)
+            .None
+        }
+        .ProcessingInstruction { target, data } => {
+            tb.insert_processing_instruction(target, data)
+            .None
+        }
+        .Doctype { .. } => .None,
+
+        .StartTag { name, attributes, .. } if name == "span" => {
+            tb.reconstruct_active_formatting_elements()
+            let _ = tb.insert_html_element_owned(name, attributes)
+            .None
+        }
+        .StartTag { name, attributes, .. } if name == "img" => {
+            tb.reconstruct_active_formatting_elements()
+            let _ = tb.insert_html_element_owned(name, attributes)
+            let _ = tb.pop_open_element()
+            tb.frameset_ok = false
+            .None
+        }
+        .StartTag { name, attributes, .. } if name == "html" => {
+            if !tb.has_open_html_element("template") {
+                if tb.open_elements.len() > 0 {
+                    let html_id = tb.open_elements[0]
+                    for i in 0..attributes.len() {
+                        let _ = tb.doc.set_attribute_on(
+                            html_id,
+                            megi_core.Attribute.new(attributes[i].0.clone(), attributes[i].1.clone()),
+                            false,
+                        )
+                    }
+                }
+            }
+            .None
+        }
+        .StartTag { name, .. }
+            if name == "base"
+                || name == "basefont"
+                || name == "bgsound"
+                || name == "link"
+                || name == "meta"
+                || name == "noframes"
+                || name == "script"
+                || name == "style"
+                || name == "title" =>
+        {
+            tb.process_in_head(token)
+        }
+        .StartTag { name, .. } if name == "template" => {
+            tb.frameset_ok = false
+            tb.process_in_head(token)
+        }
+        .EndTag { name, .. } if name == "template" => tb.process_in_head(token),
+        .StartTag { name, attributes, .. } if name == "body" => {
+            if tb.open_elements.len() >= 2 && !tb.has_open_html_element("template") {
+                let body_id = tb.open_elements[1]
+                if tb.node_in_html(body_id, "body") {
+                    tb.frameset_ok = false
+                    for i in 0..attributes.len() {
+                        let _ = tb.doc.set_attribute_on(
+                            body_id,
+                            megi_core.Attribute.new(attributes[i].0.clone(), attributes[i].1.clone()),
+                            false,
+                        )
+                    }
+                }
+            }
+            .None
+        }
+        .StartTag { name, attributes, .. } if name == "pre" || name == "listing" => {
+            if tb.has_element_in_button_scope("p") {
+                tb.close_p_element()
+            }
+            let _ = tb.insert_html_element_owned(name, attributes)
+            tb.skip_next_lf = true
+            tb.frameset_ok = false
+            .None
+        }
+        .StartTag { name, attributes, .. }
+            if name == "h1"
+                || name == "h2"
+                || name == "h3"
+                || name == "h4"
+                || name == "h5"
+                || name == "h6" =>
+        {
+            if tb.has_element_in_button_scope("p") {
+                tb.close_p_element()
+            }
+            if tb.current_node() is .Some(curr) {
+                if tb.is_html_heading(curr) {
+                    let _ = tb.pop_open_element()
+                }
+            }
+            let _ = tb.insert_html_element_owned(name, attributes)
+            .None
+        }
+        .StartTag { name, attributes, .. } if name == "li" => {
+            tb.frameset_ok = false
+            let elements = tb.open_elements.clone()
+            let i = elements.len()
+            while i > 0 {
+                i -= 1
+                let node_id = elements[i]
+                if tb.node_in_html(node_id, "li") {
+                    tb.generate_implied_end_tags(.Some("li"))
+                    while tb.pop_open_element() is .Some(popped) {
+                        if popped == node_id {
+                            break
+                        }
+                    }
+                    break
+                }
+                if tb.is_node_special(node_id) && !tb.is_html_address_div_or_p(node_id) {
+                    break
+                }
+            }
+            if tb.has_element_in_button_scope("p") {
+                tb.close_p_element()
+            }
+            let _ = tb.insert_html_element_owned(name, attributes)
+            .None
+        }
+        .StartTag { name, attributes, .. } if name == "dd" || name == "dt" => {
+            tb.frameset_ok = false
+            let elements = tb.open_elements.clone()
+            let i = elements.len()
+            while i > 0 {
+                i -= 1
+                let node_id = elements[i]
+                let is_dd = tb.node_in_html(node_id, "dd")
+                let is_dt = tb.node_in_html(node_id, "dt")
+                if is_dd || is_dt {
+                    let except = if is_dd { "dd" } else { "dt" }
+                    tb.generate_implied_end_tags(.Some(except))
+                    while tb.pop_open_element() is .Some(popped) {
+                        if popped == node_id {
+                            break
+                        }
+                    }
+                    break
+                }
+                if tb.is_node_special(node_id) && !tb.is_html_address_div_or_p(node_id) {
+                    break
+                }
+            }
+            if tb.has_element_in_button_scope("p") {
+                tb.close_p_element()
+            }
+            let _ = tb.insert_html_element_owned(name, attributes)
+            .None
+        }
+        .StartTag { name, attributes, .. } if name == "table" => {
+            if tb.doc.quirks_mode != megi_core.QuirksMode.Quirks
+                && tb.has_element_in_button_scope("p")
+            {
+                tb.close_p_element()
+            }
+            let _ = tb.insert_html_element_owned(name, attributes)
+            tb.frameset_ok = false
+            tb.mode = .InTable
+            .None
+        }
+        .StartTag { name, attributes, .. } if name == "plaintext" => {
+            if tb.has_element_in_button_scope("p") {
+                tb.close_p_element()
+            }
+            let _ = tb.insert_html_element_owned(name, attributes)
+            .Some(.Plaintext)
+        }
+        .StartTag { name, attributes, .. } if name == "frameset" => {
+            if tb.open_elements.len() <= 1
+                || !tb.node_in_html(tb.open_elements[1], "body")
+                || !tb.frameset_ok
+            {
+                return .None
+            }
+            let body_id = tb.open_elements[1]
+            tb.doc.detach(body_id)
+            while tb.open_elements.len() > 1 {
+                let _ = tb.pop_open_element()
+            }
+            let _ = tb.insert_html_element_owned(name, attributes)
+            tb.mode = .InFrameset
+            .None
+        }
+        .StartTag { name, .. }
+            if name == "caption"
+                || name == "col"
+                || name == "colgroup"
+                || name == "frame"
+                || name == "head"
+                || name == "tbody"
+                || name == "td"
+                || name == "tfoot"
+                || name == "th"
+                || name == "thead"
+                || name == "tr" =>
+        {
+            .None
+        }
+        .StartTag { name, attributes, .. } if name == "input" => {
+            if tb.has_fragment_context && tb.fragment_context_name == "select" {
+                return .None
+            }
+            if tb.has_element_in_scope("select") {
+                while tb.pop_open_element() is .Some(popped) {
+                    if tb.node_in_html(popped, "select") {
+                        break
+                    }
+                }
+            }
+            let is_hidden = has_attr_ci(attributes.clone(), "type", "hidden")
+            tb.reconstruct_active_formatting_elements()
+            let _ = tb.insert_html_element_owned(name, attributes)
+            let _ = tb.pop_open_element()
+            if !is_hidden {
+                tb.frameset_ok = false
+            }
+            .None
+        }
+        .StartTag { name, attributes, .. } if is_void_element(name) => {
+            if name == "hr" {
+                if tb.has_element_in_button_scope("p") {
+                    tb.close_p_element()
+                }
+                if tb.has_element_in_scope("select") {
+                    tb.generate_implied_end_tags(.None)
+                }
+            } else {
+                tb.reconstruct_active_formatting_elements()
+            }
+            let keeps_frameset_ok =
+                name == "param" || name == "source" || name == "track"
+            let _ = tb.insert_html_element_owned(name, attributes)
+            let _ = tb.pop_open_element()
+            if !keeps_frameset_ok {
+                tb.frameset_ok = false
+            }
+            .None
+        }
+        .StartTag { name, attributes, .. }
+            if name == "applet" || name == "marquee" || name == "object" =>
+        {
+            tb.reconstruct_active_formatting_elements()
+            let _ = tb.insert_html_element_owned(name, attributes)
+            tb.active_formatting.push(FormattingEntry.Marker)
+            tb.frameset_ok = false
+            .None
+        }
+        .StartTag { name, attributes, .. } if name == "rb" || name == "rtc" => {
+            if tb.has_element_in_scope("ruby") {
+                tb.generate_implied_end_tags(.None)
+            }
+            let _ = tb.insert_html_element_owned(name, attributes)
+            .None
+        }
+        .StartTag { name, attributes, .. } if name == "rp" || name == "rt" => {
+            if tb.has_element_in_scope("ruby") {
+                tb.generate_implied_end_tags(.Some("rtc"))
+            }
+            let _ = tb.insert_html_element(name, attributes)
+            .None
+        }
+        .StartTag { name, attributes, .. } if name == "form" => {
+            let parsing_template =
+                !tb.template_modes.is_empty() || tb.has_open_html_element("template")
+            if tb.form_element.is_some() && !parsing_template {
+                return .None
+            }
+            if tb.has_element_in_button_scope("p") {
+                tb.close_p_element()
+            }
+            let form_id = tb.insert_html_element_owned(name, attributes)
+            if !parsing_template {
+                tb.form_element = .Some(form_id)
+            }
+            .None
+        }
+        .StartTag { name, attributes, .. } if name == "button" => {
+            if tb.has_element_in_scope("button") {
+                tb.generate_implied_end_tags(.None)
+                while tb.pop_open_element() is .Some(popped) {
+                    if tb.node_in_html(popped, "button") {
+                        break
+                    }
+                }
+            }
+            tb.reconstruct_active_formatting_elements()
+            let _ = tb.insert_html_element_owned(name, attributes)
+            tb.frameset_ok = false
+            .None
+        }
+
+        other => tb.process_in_body_tail(other),
+    }
+}
+
+pub fn TreeBuilder.is_html_heading(tb: TreeBuilder, node_id: megi_core.NodeId) -> bool {
+    match tb.doc.node(node_id).as_element() {
+        .Some(el) => {
+            el.r#namespace == megi_core.Namespace.Html
+                && (el.local_name == "h1"
+                    || el.local_name == "h2"
+                    || el.local_name == "h3"
+                    || el.local_name == "h4"
+                    || el.local_name == "h5"
+                    || el.local_name == "h6")
+        }
+        .None => false,
+    }
+}

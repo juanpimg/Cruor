@@ -1,0 +1,326 @@
+namespace megi_svg
+
+// SVG document model types: styles, shapes, effects and the resolved
+// document. Ported from crates/svg/src/document/model.rs.
+
+// Fill rule (`fill-rule`).
+@derive(Copy, Eq)
+pub enum FillRule {
+    NonZero,
+    EvenOdd,
+}
+
+pub fn FillRule.default() -> FillRule { FillRule.NonZero }
+
+// Stroke line cap (`stroke-linecap`).
+@derive(Copy, Eq)
+pub enum LineCap {
+    Butt,
+    Round,
+    Square,
+}
+
+pub fn LineCap.default() -> LineCap { LineCap.Butt }
+
+// Stroke line join (`stroke-linejoin`).
+@derive(Copy, Eq)
+pub enum LineJoin {
+    Miter,
+    Round,
+    Bevel,
+}
+
+pub fn LineJoin.default() -> LineJoin { LineJoin.Miter }
+
+// One painted shape in root user space.
+pub struct Shape {
+    // Flattened sub-paths in root user space.
+    pub subpaths: Vec<SubPath>,
+    // Fill paint (solid colour, gradient index or none).
+    pub fill: Paint,
+    // Fill opacity (0.0-1.0).
+    pub fill_opacity: f32,
+    // Stroke paint.
+    pub stroke: Paint,
+    // Stroke opacity (0.0-1.0).
+    pub stroke_opacity: f32,
+    // Stroke width in root user units.
+    pub stroke_width: f32,
+    pub linecap: LineCap,
+    pub linejoin: LineJoin,
+    pub miter_limit: f32,
+    pub fill_rule: FillRule,
+    // Group/element opacity (0.0-1.0).
+    pub opacity: f32,
+    // Local-user-space -> root-user-space transform applied to `subpaths`.
+    pub transform: Transform,
+    // Bounding box of the untransformed geometry in local user space
+    // (`x, y, width, height`), used by `objectBoundingBox` gradients.
+    pub bbox: (f32, f32, f32, f32),
+    // Active clip paths (outermost first); their intersection clips the shape.
+    pub clip: Vec<EffectRef>,
+    // Active masks (outermost first); their product masks the shape.
+    pub mask: Vec<EffectRef>,
+    // Nearest filter (group filters are inherited by descendants).
+    pub filter: Option<EffectRef>,
+}
+
+// Horizontal/vertical alignment of the viewBox inside the viewport.
+@derive(Copy, Eq)
+pub struct Alignment {
+    pub x: u8,
+    pub y: u8,
+}
+
+// Parsed `preserveAspectRatio`.
+@derive(Copy, Eq)
+pub struct PreserveAspectRatio {
+    pub alignment: Alignment,
+    pub slice: bool,
+    pub none: bool,
+}
+
+pub fn PreserveAspectRatio.default() -> PreserveAspectRatio {
+    PreserveAspectRatio { alignment: Alignment { x: 1, y: 1 }, slice: false, none: false }
+}
+
+// The `viewBox` rectangle.
+@derive(Copy, Eq)
+pub struct ViewBox {
+    pub x: f32,
+    pub y: f32,
+    pub width: f32,
+    pub height: f32,
+}
+
+// Region length for mask/filter `x`/`y`/`width`/`height`.
+@derive(Copy, Eq)
+pub enum RegionLength {
+    // Absolute user-space value (or objectBoundingBox fraction).
+    Number(f32),
+    // Percentage of the reference box (stored as a fraction, `-10%` -> `-0.1`).
+    Percent(f32),
+}
+
+pub fn RegionLength.parse(raw: Option<str>, fallback: RegionLength) -> RegionLength {
+    let value = match raw {
+        .Some(raw) => raw.trim(),
+        .None => return fallback,
+    }
+    match (try value.strip_suffix('%')) {
+        .Ok(fraction) => match region_parse_f32(fraction.trim()) {
+            .Some(percent) => return RegionLength.Percent(percent / 100.0),
+            .None => return fallback,
+        },
+        .Err(_) => {}
+    }
+    match region_parse_f32(value) {
+        .Some(number) => RegionLength.Number(number),
+        .None => fallback,
+    }
+}
+
+fn region_parse_f32(raw: str) -> Option<f32> {
+    match (try std.num.parse_f32(raw)) {
+        .Ok(value) => if value.is_finite() { .Some(value) } else { .None },
+        .Err(_) => .None,
+    }
+}
+
+// Resolves the value against `base` (the bounding-box dimension for percentages).
+pub fn RegionLength.resolve(r: RegionLength, base: f32) -> f32 {
+    match r {
+        .Number(value) => value,
+        .Percent(fraction) => fraction * base,
+    }
+}
+
+// Reference to a resolved `<clipPath>`/`<mask>`/`<filter>` attached to a shape.
+@derive(Copy)
+pub struct EffectRef {
+    // Index into `Document.clip_paths`/`masks`/`filters`.
+    pub index: u32,
+    // `*Units` of the referenced definition.
+    pub units: Units,
+    // Reference box in the coordinate system described by `transform`.
+    pub bbox: (f32, f32, f32, f32),
+    // Reference user space -> root user space transform.
+    pub transform: Transform,
+}
+
+// A resolved `<clipPath>`; child geometry is flattened in clip-path user space.
+pub struct ClipPathSpec {
+    pub units: Units,
+    // `clip-rule` inherited from the `<clipPath>` element (#1279).
+    pub fill_rule: FillRule,
+    pub shapes: Vec<Shape>,
+}
+
+// A resolved `<mask>`; content is flattened in mask-content user space.
+pub struct MaskSpec {
+    pub mask_units: Units,
+    pub content_units: Units,
+    pub x: RegionLength,
+    pub y: RegionLength,
+    pub width: RegionLength,
+    pub height: RegionLength,
+    pub shapes: Vec<Shape>,
+}
+
+// Reference to a filter primitive input (`in`/`in2`).
+pub enum FilterInput {
+    SourceGraphic,
+    SourceAlpha,
+    Previous,
+    Named(str),
+}
+
+// `feComposite` operators (arithmetic carries k1..k4).
+pub enum CompositeOperator {
+    Over,
+    In,
+    Out,
+    Atop,
+    Arithmetic([f32; 4]),
+}
+
+// `feBlend` modes.
+@derive(Copy, Eq)
+pub enum BlendMode {
+    Normal,
+    Multiply,
+    Screen,
+    Darken,
+    Lighten,
+}
+
+// `feColorMatrix` variants.
+pub enum ColorMatrixKind {
+    Matrix([f32; 20]),
+    Saturate(f32),
+    HueRotate(f32),
+    LuminanceToAlpha,
+}
+
+// Supported filter primitives (unsupported elements are ignored, documented).
+pub enum FilterPrimitive {
+    GaussianBlur {
+        std_deviation: f32,
+        input: FilterInput,
+        result: Option<str>,
+    },
+    Offset {
+        dx: f32,
+        dy: f32,
+        input: FilterInput,
+        result: Option<str>,
+    },
+    Flood {
+        color: Color,
+        opacity: f32,
+        result: Option<str>,
+    },
+    ColorMatrix {
+        kind: ColorMatrixKind,
+        input: FilterInput,
+        result: Option<str>,
+    },
+    Blend {
+        mode: BlendMode,
+        input: FilterInput,
+        input2: FilterInput,
+        result: Option<str>,
+    },
+    Merge {
+        inputs: Vec<FilterInput>,
+        result: Option<str>,
+    },
+    Composite {
+        operator: CompositeOperator,
+        input: FilterInput,
+        input2: FilterInput,
+        result: Option<str>,
+    },
+}
+
+// A resolved `<filter>` definition.
+pub struct FilterSpec {
+    pub filter_units: Units,
+    pub x: RegionLength,
+    pub y: RegionLength,
+    pub width: RegionLength,
+    pub height: RegionLength,
+    pub primitives: Vec<FilterPrimitive>,
+}
+
+// Anti-DoS caps for masks/filters/clip paths and SMIL.
+pub const MAX_EFFECT_SHAPES: u64 = 4096
+pub const MAX_SMIL_ELEMENTS: u64 = 1024
+pub const MAX_SMIL_LIST_ENTRIES: u64 = 1024
+pub const MAX_FILTER_PRIMITIVES: u64 = 16
+pub const MAX_BLUR_RADIUS: u32 = 64
+
+// A parsed SVG document ready for rasterization.
+pub struct Document {
+    // Intrinsic width in CSS pixels.
+    pub width: f32,
+    // Intrinsic height in CSS pixels.
+    pub height: f32,
+    pub view_box: Option<ViewBox>,
+    pub preserve: PreserveAspectRatio,
+    // Painted shapes in document order.
+    pub shapes: Vec<Shape>,
+    // Resolved gradient definitions referenced by `Paint.Gradient`.
+    pub gradients: Vec<GradientSpec>,
+    // Resolved `<pattern>` definitions referenced by `Paint.Pattern`.
+    pub patterns: Vec<PatternSpec>,
+    // Parsed `<text>` elements in document order.
+    pub texts: Vec<TextSpec>,
+    // Resolved `<clipPath>` definitions (indexed by `EffectRef.index`).
+    pub clip_paths: Vec<ClipPathSpec>,
+    // Resolved `<mask>` definitions.
+    pub masks: Vec<MaskSpec>,
+    // Resolved `<filter>` definitions.
+    pub filters: Vec<FilterSpec>,
+}
+
+pub fn Document.empty() -> Document {
+    Document {
+        width: 0.0,
+        height: 0.0,
+        view_box: Option.None,
+        preserve: PreserveAspectRatio.default(),
+        shapes: [],
+        gradients: [],
+        patterns: [],
+        texts: [],
+        clip_paths: [],
+        masks: [],
+        filters: [],
+    }
+}
+
+// Returns the root-user-space -> device-pixel transform for a viewport.
+pub fn Document.viewport_transform(d: Document, width: u32, height: u32) -> Transform {
+    let viewport_w = width.to_f32()
+    let viewport_h = height.to_f32()
+    let view = match d.view_box {
+        .Some(view) => view,
+        .None => return Transform.IDENTITY,
+    }
+    if view.width <= 0.0 || view.height <= 0.0 {
+        return Transform.IDENTITY
+    }
+    let sx = viewport_w / view.width
+    let sy = viewport_h / view.height
+    if d.preserve.none {
+        return Transform.scale(sx, sy).then(Transform.translate(0.0 - view.x, 0.0 - view.y))
+    }
+    let scale = if d.preserve.slice { f32_max(sx, sy) } else { f32_min(sx, sy) }
+    let tx = 0.0 - view.x * scale
+        + (viewport_w - view.width * scale) * (d.preserve.alignment.x.to_f32() / 2.0)
+    let ty = 0.0 - view.y * scale
+        + (viewport_h - view.height * scale) * (d.preserve.alignment.y.to_f32() / 2.0)
+    let base = Transform.IDENTITY
+    Transform { a: scale, d: scale, e: tx, f: ty, ..base }
+}

@@ -1,0 +1,350 @@
+namespace js
+
+// RegExp objects and the regex-aware string methods (match, search, replace).
+// The engine itself lives in regex.blood, regex_compile.blood and
+// regex_match.blood; this file is the JavaScript surface.
+
+fn Interp.make_regex(mut ix: Interp, pattern: str, flags: str) -> Value fails { JsError } {
+    let bits = regex_parse_flags(flags)
+    match compile_regex(pattern, flags) {
+        .Ok(re) => {
+            let h = ix.alloc_object(Option.Some(REGEX_PROTO))
+            ix.heap[h].regex = Option.Some(re)
+            ix.push_prop(h, "source", Value.Str(pattern.clone()))
+            ix.push_prop(h, "flags", Value.Str(flags.clone()))
+            ix.push_prop(h, "global", Value.Bool((bits & RE_FLAG_G) != 0))
+            ix.push_prop(h, "ignoreCase", Value.Bool((bits & RE_FLAG_I) != 0))
+            ix.push_prop(h, "multiline", Value.Bool((bits & RE_FLAG_M) != 0))
+            ix.push_prop(h, "lastIndex", Value.Number(0.0))
+            Value.Obj(h)
+        },
+        .Err(msg) => {
+            let err = ix.make_error("SyntaxError", msg)
+            fail JsError.Thrown { value: err }
+        },
+    }
+}
+
+fn Interp.regex_handle(ix: Interp, v: Value) -> Option<u64> {
+    match v {
+        .Obj(h) => {
+            if ix.heap[h].regex.is_some() {
+                Option.Some(h)
+            } else {
+                Option.None
+            }
+        },
+        _ => Option.None,
+    }
+}
+
+fn Interp.regex_require(ix: Interp, h: u64) -> Regex {
+    match ix.heap[h].regex.clone() {
+        .Some(re) => re,
+        // Callers check regex_handle first; this keeps the return total.
+        .None => Regex { nodes: [], splits: [], classes: [], ngroups: 0, flags: 0, source: "", entry: 0 },
+    }
+}
+
+// Value of `String.prototype.match`: a global regex collects every full match
+// into an array, anything else answers the exec result (or null).
+fn Interp.str_match(mut ix: Interp, this_v: Value, args: Vec<Value>) -> Value fails { JsError } {
+    let s = ix.to_js_string(this_v)
+    let h = match ix.regex_arg(args, 0)? {
+        .Obj(x) => x,
+        _ => return Value.Null,
+    }
+    let re = ix.regex_require(h)
+    if (re.flags & RE_FLAG_G) != 0 {
+        let tape = utf16_units(s)
+        let all = regex_search_all(re, tape)
+        if all.len() == 0 {
+            return Value.Null
+        }
+        let out: Vec<Value> = []
+        for caps in all {
+            match regex_match_text(tape, caps, 0) {
+                .Some(t) => out.push(Value.Str(t)),
+                .None => out.push(Value.Undefined),
+            }
+        }
+        Value.Obj(ix.alloc_array(out))
+    } else {
+        ix.regex_exec_value(h, s)?
+    }
+}
+
+fn Interp.str_search(mut ix: Interp, this_v: Value, args: Vec<Value>) -> Value fails { JsError } {
+    let s = ix.to_js_string(this_v)
+    let h = match ix.regex_arg(args, 0)? {
+        .Obj(x) => x,
+        _ => return Value.Number(-1.0),
+    }
+    let re = ix.regex_require(h)
+    let tape = utf16_units(s)
+    match regex_exec_from(re, tape, 0) {
+        .Some(caps) => match caps[0] {
+            .Some(a) => Value.Number(a.to_f64()),
+            .None => Value.Number(0.0),
+        },
+        .None => Value.Number(-1.0),
+    }
+}
+
+// The pattern argument of a string method: a RegExp object is used as-is,
+// anything else is compiled as a pattern (like String.prototype.match).
+fn Interp.regex_arg(mut ix: Interp, args: Vec<Value>, at: u64) -> Value fails { JsError } {
+    match arg(args, at) {
+        .Obj(h) => {
+            if ix.heap[h].regex.is_some() {
+                Value.Obj(h)
+            } else {
+                ix.make_regex(ix.to_js_string(Value.Obj(h)), "")?
+            }
+        },
+        .Undefined => ix.make_regex("", "")?,
+        other => ix.make_regex(ix.to_js_string(other), "")?,
+    }
+}
+
+fn Interp.regex_ctor(mut ix: Interp, args: Vec<Value>) -> Value fails { JsError } {
+    let source = ""
+    let flags = ""
+    match arg(args, 0) {
+        .Undefined => {},
+        .Obj(h) => match ix.heap[h].regex.clone() {
+            .Some(re) => {
+                flags = regex_flags_text(re.flags)
+                source = re.source
+            },
+            .None => source = ix.to_js_string(Value.Obj(h)),
+        },
+        other => source = ix.to_js_string(other),
+    }
+    match arg(args, 1) {
+        .Undefined => {},
+        other => flags = ix.to_js_string(other),
+    }
+    ix.make_regex(source, flags)?
+}
+
+fn Interp.regex_test(mut ix: Interp, this_v: Value, args: Vec<Value>) -> Value fails { JsError } {
+    match ix.regex_handle(this_v) {
+        .Some(h) => {
+            let r = ix.regex_exec_value(h, ix.to_js_string(arg(args, 0)))?
+            match r {
+                .Null => Value.Bool(false),
+                _ => Value.Bool(true),
+            }
+        },
+        .None => Value.Bool(false),
+    }
+}
+
+fn Interp.regex_exec_builtin(mut ix: Interp, this_v: Value, args: Vec<Value>) -> Value fails { JsError } {
+    match ix.regex_handle(this_v) {
+        .Some(h) => ix.regex_exec_value(h, ix.to_js_string(arg(args, 0)))?,
+        .None => Value.Null,
+    }
+}
+
+fn Interp.regex_to_string(ix: Interp, this_v: Value) -> Value {
+    match this_v {
+        .Obj(h) => match ix.heap[h].regex.clone() {
+            .Some(re) => {
+                let out = "/"
+                out.push(re.source)
+                out.push("/")
+                out.push(regex_flags_text(re.flags))
+                Value.Str(out)
+            },
+            .None => Value.Str("[object Object]"),
+        },
+        _ => Value.Str("[object Object]"),
+    }
+}
+
+// exec: honours lastIndex for a global regex, writes the end position back,
+// and returns an array of groups with index/input properties (or null).
+fn Interp.regex_exec_value(mut ix: Interp, h: u64, s: str) -> Value fails { JsError } {
+    let re = ix.regex_require(h)
+    let global = (re.flags & RE_FLAG_G) != 0
+    let last = if global { ix.to_number(ix.lookup_prop_data(h, "lastIndex")) } else { 0.0 }
+    let start = if std.f64.is_nan(last) || last < 0.0 { 0 } else { trunc_num(last).to_u64() }
+    let tape = utf16_units(s)
+    if start > tape.len() {
+        if global {
+            ix.define_data(h, "lastIndex", Value.Number(0.0))
+        }
+        return Value.Null
+    }
+    match regex_exec_from(re, tape, start) {
+        .Some(caps) => {
+            let a = match caps[0] {
+                .Some(x) => x,
+                .None => start,
+            }
+            let b = match caps[1] {
+                .Some(x) => x,
+                .None => a,
+            }
+            if global {
+                ix.define_data(h, "lastIndex", Value.Number(b.to_f64()))
+            }
+            ix.match_array(s, tape, caps, a.to_f64())
+        },
+        .None => {
+            if global {
+                ix.define_data(h, "lastIndex", Value.Number(0.0))
+            }
+            Value.Null
+        },
+    }
+}
+
+fn Interp.match_array(mut ix: Interp, s: str, tape: Vec<u16>, caps: Vec<Option<u64>>, index: f64) -> Value {
+    let items: Vec<Value> = []
+    let g: u64 = 0
+    while g * 2 + 1 < caps.len() {
+        match regex_match_text(tape, caps, g) {
+            .Some(text) => items.push(Value.Str(text)),
+            .None => items.push(Value.Undefined),
+        }
+        g += 1
+    }
+    let h = ix.alloc_array(items)
+    ix.push_prop(h, "index", Value.Number(index))
+    ix.push_prop(h, "input", Value.Str(s.clone()))
+    Value.Obj(h)
+}
+
+// --- replace --------------------------------------------------------------
+
+fn tape_text(tape: Vec<u16>, a: u64, b: u64) -> str {
+    let units: Vec<u16> = []
+    let i = a
+    while i < b && i < tape.len() {
+        units.push(tape[i])
+        i += 1
+    }
+    from_utf16(units)
+}
+
+fn group_or_empty(tape: Vec<u16>, caps: Vec<Option<u64>>, g: u64) -> str {
+    match regex_match_text(tape, caps, g) {
+        .Some(t) => t,
+        .None => "",
+    }
+}
+
+fn caps_start(caps: Vec<Option<u64>>) -> u64 {
+    match caps[0] {
+        .Some(a) => a,
+        .None => 0,
+    }
+}
+
+fn caps_end(caps: Vec<Option<u64>>) -> u64 {
+    match caps[1] {
+        .Some(b) => b,
+        .None => caps_start(caps),
+    }
+}
+
+// Replacement-string expansion: $$, $&, $`, $', $1..$9.
+fn expand_replacement_text(t: str, tape: Vec<u16>, caps: Vec<Option<u64>>) -> str {
+    let out = ""
+    let i = 0
+    while i < t.len() {
+        let b = t.byte(i)
+        if b == 36 && i + 1 < t.len() {
+            let n = t.byte(i + 1)
+            if n == 36 {
+                out.push("$")
+                i += 2
+            } else if n == 38 {
+                out.push(group_or_empty(tape, caps, 0))
+                i += 2
+            } else if n == 96 {
+                out.push(tape_text(tape, 0, caps_start(caps)))
+                i += 2
+            } else if n == 39 {
+                out.push(tape_text(tape, caps_end(caps), tape.len()))
+                i += 2
+            } else if n >= 49 && n <= 57 {
+                out.push(group_or_empty(tape, caps, (n - 48).to_u64()))
+                i += 2
+            } else {
+                out.push("$")
+                i += 1
+            }
+        } else {
+            let w = char_len_at(t, i)
+            out.push(t[i..i + w])
+            i += w
+        }
+    }
+    out
+}
+
+fn Interp.replacement_for(
+    mut ix: Interp,
+    src: str,
+    tape: Vec<u16>,
+    caps: Vec<Option<u64>>,
+    rep: Value,
+    a: u64,
+    b: u64,
+) -> str fails { JsError } {
+    let is_fn = match rep.clone() {
+        .Obj(h) => ix.heap[h].tag == .Func,
+        .Builtin(_) => true,
+        _ => false,
+    }
+    if !is_fn {
+        return match rep {
+            .Str(t) => expand_replacement_text(t, tape, caps),
+            other => ix.to_js_string(other),
+        }
+    }
+    let cargs: Vec<Value> = []
+    cargs.push(Value.Str(group_or_empty(tape, caps, 0)))
+    let g: u64 = 1
+    while g * 2 + 1 < caps.len() {
+        match regex_match_text(tape, caps, g) {
+            .Some(t) => cargs.push(Value.Str(t)),
+            .None => cargs.push(Value.Undefined),
+        }
+        g += 1
+    }
+    cargs.push(Value.Number(a.to_f64()))
+    cargs.push(Value.Str(src.clone()))
+    let r = ix.call(rep.clone(), Value.Undefined, cargs)?
+    ix.to_js_string(r)
+}
+
+fn Interp.regex_replace(mut ix: Interp, h: u64, s: str, rep: Value) -> Value fails { JsError } {
+    let re = ix.regex_require(h)
+    let global = (re.flags & RE_FLAG_G) != 0
+    let tape = utf16_units(s)
+    let matches: Vec<Vec<Option<u64>>> = []
+    if global {
+        matches = regex_search_all(re, tape)
+    } else {
+        match regex_exec_from(re, tape, 0) {
+            .Some(c) => matches.push(c),
+            .None => {},
+        }
+    }
+    let out = ""
+    let last = 0
+    for caps in matches {
+        let a = caps_start(caps)
+        let b = caps_end(caps)
+        out.push(tape_text(tape, last, a))
+        out.push(ix.replacement_for(s, tape, caps, rep.clone(), a, b)?)
+        last = b
+    }
+    out.push(tape_text(tape, last, tape.len()))
+    Value.Str(out)
+}

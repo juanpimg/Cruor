@@ -1,0 +1,129 @@
+namespace megi_core
+
+// Cross-arena node import and deep cloning helpers.
+// Ported from crates/core/src/query/clone.rs.
+
+// Deep-clones `node_id` from `source` into this document, returning the new
+// root handle. `<template>` elements always get a fresh contents fragment in
+// this arena, even when `deep` is false.
+pub fn Document.clone_node_into(
+    mut d: Document,
+    source: Document,
+    node_id: NodeId,
+    deep: bool,
+) -> Result<NodeId, DomError> {
+    if Document.slot_of(source, node_id) is .None {
+        return .Err(DomError.UnknownNode(node_id))
+    }
+    // WHATWG DOM §4.4 importNode: a Document cannot be imported.
+    match source.nodes[node_id.index()].kind {
+        .Document => return .Err(DomError.HierarchyRequest { parent: d.root, child: node_id }),
+        _ => {}
+    }
+    // #1726: a cross-arena import must not exhaust the destination arena.
+    let available = d.free_slots() + sat_sub(MAX_SLOTS, d.allocated())
+    if Document.subtree_size(source, node_id) > available {
+        return .Err(DomError.NodeLimitExceeded)
+    }
+    let root = Document.import_shallow(mut d, source, node_id)
+    let stack: Vec<(NodeId, NodeId, bool)> = []
+    match Document.import_template_pair(d, source, node_id, root) {
+        .Some(pair) => stack.push((pair.0, pair.1, true)),
+        .None => {}
+    }
+    if deep {
+        stack.push((node_id, root, true))
+    }
+    let cloned_count: u64 = 1
+    loop {
+        let frame = match stack.try_pop() {
+            .Some(frame) => frame,
+            .None => break,
+        }
+        let source_id = frame.0
+        let cloned_id = frame.1
+        let descend = frame.2
+        if !descend {
+            continue
+        }
+        // #1730: a stale source node must not panic, and a cyclic sibling
+        // chain must terminate even before the node-limit cap is reached.
+        let source_node = match Document.try_node(source, source_id) {
+            .Some(source_node) => source_node,
+            .None => continue,
+        }
+        let max_steps = source.nodes.len()
+        let steps: u64 = 0
+        let child = source_node.first_child
+        loop {
+            let child_id = match child {
+                .Some(child_id) => child_id,
+                .None => break,
+            }
+            steps += 1
+            if steps > max_steps || cloned_count >= min_u64(MAX_CLONE_NODES, available) {
+                // #2142: subtree_size saturates at MAX_CLONE_NODES+1, so a huge
+                // source chain passes the precheck - roll back everything.
+                let _ = Document.remove_subtree(mut d, root)
+                return .Err(DomError.NodeLimitExceeded)
+            }
+            let next = Document.next_sibling_of(source, child_id)
+            let cloned = Document.import_shallow(mut d, source, child_id)
+            if !Document.append_child(mut d, cloned_id, cloned) {
+                let _ = Document.remove_subtree(mut d, cloned)
+                let _ = Document.remove_subtree(mut d, root)
+                return .Err(DomError.HierarchyRequest { parent: cloned_id, child: cloned })
+            }
+            cloned_count += 1
+            match Document.import_template_pair(d, source, child_id, cloned) {
+                .Some(pair) => stack.push((pair.0, pair.1, true)),
+                .None => {}
+            }
+            stack.push((child_id, cloned, true))
+            child = next
+        }
+    }
+    .Ok(root)
+}
+
+// Clones the shallow payload of `source_id` into this arena (attributes,
+// kinds and new template-contents fragments); children are cloned by callers.
+pub fn Document.import_shallow(
+    mut d: Document,
+    source: Document,
+    source_id: NodeId,
+) -> NodeId {
+    let source_node = Document.node(source, source_id)
+    let cloned = d.create_node(move source_node.kind)
+    match Document.kind_of(d, cloned) {
+        .Some(kind) => match kind {
+            .Element(element) => {
+                if element.r#namespace == Namespace.Html && element.local_name == "template" {
+                    let fragment = d.create_document_fragment()
+                    Document.set_template_contents(mut d, cloned, .Some(fragment))
+                }
+            }
+            _ => {}
+        },
+        .None => {}
+    }
+    cloned
+}
+
+// (source fragment, clone fragment) pair for a cloned `<template>`.
+pub fn Document.import_template_pair(
+    d: Document,
+    source: Document,
+    source_id: NodeId,
+    cloned_id: NodeId,
+) -> Option<(NodeId, NodeId)> {
+    let source_contents = match Document.template_contents_of(source, source_id) {
+        .Some(contents) => contents,
+        .None => return .None,
+    }
+    let cloned_contents = match Document.template_contents_of(d, cloned_id) {
+        .Some(contents) => contents,
+        .None => return .None,
+    }
+    .Some((source_contents, cloned_contents))
+}

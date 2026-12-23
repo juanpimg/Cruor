@@ -1,0 +1,138 @@
+namespace megi_js
+
+// Literals: function expressions, array literals with spread and object
+// literals with spread/accessors/shorthand.
+
+fn Parser.parse_function_expr(mut p: Parser) -> Expr {
+    p.eat_word("function")
+    let generator = p.eat(.Star)
+    let name = ""
+    if p.kind() == .Ident {
+        name = p.text()
+        p.pos += 1
+    }
+    let pl = p.parse_params()
+    let outer_gen = p.in_generator
+    p.in_generator = generator
+    let body = p.parse_block()
+    p.in_generator = outer_gen
+    Expr.Func(name, pl.params, prologue_then(pl.prologue, body), generator)
+}
+
+fn Parser.parse_array_literal(mut p: Parser) -> Expr {
+    let out: Vec<Expr> = []
+    p.eat(.LBracket)
+    let saved_no_in = p.no_in
+    p.no_in = false
+    while !p.check(.RBracket) && !p.at_end() {
+        // Elision: `[,,x]` has holes at 0 and 1. A trailing comma after the
+        // last element is a separator, not another hole.
+        if p.check(.Comma) {
+            out.push(Expr.Undefined)
+            p.pos += 1
+            continue
+        }
+        if p.check(.Dot) && p.peek_kind(1) == .Dot && p.peek_kind(2) == .Dot {
+            p.pos += 3
+            out.push(Expr.Spread(p.parse_assignment()))
+        } else {
+            out.push(p.parse_assignment())
+        }
+        let more = p.eat(.Comma)
+        if !more {
+            break
+        }
+    }
+    p.eat(.RBracket)
+    p.no_in = saved_no_in
+    Expr.Array(out)
+}
+
+fn Parser.parse_object_literal(mut p: Parser) -> Expr {
+    let entries: Vec<PropDef> = []
+    p.eat(.LBrace)
+    let saved_no_in = p.no_in
+    p.no_in = false
+    while !p.check(.RBrace) && !p.at_end() {
+        if p.check(.Dot) && p.peek_kind(1) == .Dot && p.peek_kind(2) == .Dot {
+            p.pos += 3
+            entries.push(PropDef.Spread(p.parse_assignment()))
+            let more = p.eat(.Comma)
+            if !more {
+                break
+            }
+            continue
+        }
+        // Computed key: { [expr]: value }.
+        if p.check(.LBracket) {
+            p.pos += 1
+            let key_e = p.parse_assignment()
+            p.eat(.RBracket)
+            p.eat(.Colon)
+            let val_e = p.parse_assignment()
+            entries.push(PropDef.Computed(key_e, val_e))
+            let more = p.eat(.Comma)
+            if !more {
+                break
+            }
+            continue
+        }
+        // `get x() {}` / `set x(v) {}` accessors, but not `{ get: 1 }`.
+        let kind: u64 = 0
+        if p.kind() == .Ident {
+            let w = p.text()
+            let next = p.peek_kind(1)
+            let named = next == .Ident || next == .Str || next == .Number
+            if w == "get" && named {
+                kind = 1
+                p.pos += 1
+            } else if w == "set" && named {
+                kind = 2
+                p.pos += 1
+            }
+        }
+        // `*gen() {}`: a generator method.
+        let generator = p.eat(.Star)
+        let key = if p.kind() == .Number {
+            let n = p.tokens[p.pos].num
+            p.pos += 1
+            format_number(n)
+        } else {
+            let k = p.text()
+            p.pos += 1
+            k
+        }
+        if kind != 0 {
+            let pl = p.parse_params()
+            let body = p.parse_block()
+            let f = Expr.Func("", pl.params, prologue_then(pl.prologue, body), false)
+            if kind == 1 {
+                entries.push(PropDef.Getter(key, f))
+            } else {
+                entries.push(PropDef.Setter(key, f))
+            }
+        } else if p.check(.LParen) {
+            // Method shorthand: { f(a) { ... } } is a function property.
+            let pl = p.parse_params()
+            let outer_gen = p.in_generator
+            p.in_generator = generator
+            let body = p.parse_block()
+            p.in_generator = outer_gen
+            entries.push(PropDef.Key(key, Expr.Func("", pl.params, prologue_then(pl.prologue, body), generator)))
+        } else if p.check(.Comma) || p.check(.RBrace) {
+            // Shorthand: { a } means { a: a }.
+            entries.push(PropDef.Key(key.clone(), Expr.Ident(key)))
+        } else {
+            p.eat(.Colon)
+            entries.push(PropDef.Key(key, p.parse_assignment()))
+        }
+        let more = p.eat(.Comma)
+        if !more {
+            break
+        }
+    }
+    p.eat(.RBrace)
+    p.no_in = saved_no_in
+    Expr.Object(entries)
+}
+

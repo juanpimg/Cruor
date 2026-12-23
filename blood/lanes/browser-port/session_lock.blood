@@ -1,0 +1,60 @@
+namespace megi_browser
+
+// Best-effort advisory lock next to the session file (`session.json.lock`).
+// Ported from crates/browser/src/session/lock.rs.
+//
+// The lock file is created with `create_new` in the oracle; `std.sys.Fs` has no
+// exclusive-create, so the port checks `exists` and then writes (a small race
+// remains, documented in NOTES.md). Blood has no `Drop`, so the lock is
+// released explicitly.
+
+@derive(Eq)
+pub struct SessionLock {
+    path: str,
+}
+
+// Tries to acquire the lock; returns `None` when another process holds it.
+// `pid` is written into the lock file (the oracle reads it from the process).
+pub fn SessionLock.acquire(
+    session_path: str,
+    pid: u64,
+) -> Option<SessionLock> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let path = path_with_extension(session_path, "json.lock")
+    let parent = path_parent(path.clone())
+    if parent != "" {
+        std.sys.Fs.make_dir_all(parent)?
+    }
+    if std.sys.Fs.exists(path.clone())? {
+        return Option.None
+    }
+    std.sys.Fs.write(path.clone(), std.bytes.of_str("${pid}\n"))?
+    Option.Some(SessionLock { path })
+}
+
+// Lock file path.
+pub fn SessionLock.path(lock: SessionLock) -> str {
+    lock.path.clone()
+}
+
+// Releases the lock (the oracle's `Drop` implementation).
+pub fn SessionLock.release(lock: SessionLock) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.remove(lock.path)?
+}
+
+test "lock is best effort and released explicitly" {
+    provide { std.sys.MemFs } {
+        let dir = "/tmp/megi-session-lock"
+        let path = path_join(dir, "session.json")
+        let first = match SessionLock.acquire(path.clone(), 7)? {
+            .Some(lock) => lock,
+            .None => {
+                assert false
+                SessionLock { path: "" }
+            }
+        }
+        assert std.sys.Fs.exists(first.path())?
+        assert SessionLock.acquire(path.clone(), 8)? == Option.None
+        SessionLock.release(first)?
+        assert SessionLock.acquire(path, 8)?.is_some()
+    }
+}

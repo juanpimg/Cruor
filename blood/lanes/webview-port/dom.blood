@@ -1,0 +1,192 @@
+namespace megi_webview
+
+// DOM value contracts used by the WebView port.
+//
+// Ported from megi-core (`node.rs`): NodeId, Namespace, Attribute, ElementData,
+// NodeKind and Node. The lane is standalone, so only the surface the webview
+// reads is reproduced; text payloads are UTF-8 `str` instead of WTF-16 units
+// (NOTES.md).
+
+// Handle into a Document arena. The oracle packs a 20-bit slot and a
+// 12-bit generation into a NonZeroU32; this contract keeps the slot index
+// only, because no webview operation reads the generation (display-port does
+// the same).
+@derive(Copy, Eq, Hash)
+pub struct NodeId { index: u64 }
+
+pub fn NodeId.from_index(index: u64) -> NodeId { NodeId { index } }
+
+pub fn NodeId.index(id: NodeId) -> u64 { id.index }
+
+// Raw handle value, as the probe prints it.
+pub fn NodeId.get(id: NodeId) -> u64 { id.index }
+
+// Rust `fmt::Debug`; Blood has no Debug.
+pub fn NodeId.display(id: NodeId) -> str { "NodeId(${id.index})" }
+
+// WHATWG DOM §4.2 namespaces (megi-core's Namespace).
+@derive(Copy, Eq, Hash)
+pub enum Namespace { Html, Svg, MathMl, XLink, Xml, Xmlns, None }
+
+pub fn Namespace.default() -> Namespace { .Html }
+
+// One attribute of an element (WHATWG DOM §4.9).
+@derive(Eq)
+pub struct Attribute {
+    pub local_name: str
+    pub value: str
+    pub prefix: Option<str>
+}
+
+pub fn Attribute.new(local_name: str, value: str) -> Attribute {
+    Attribute { local_name: local_name.clone(), value: value.clone(), prefix: .None }
+}
+
+pub fn Attribute.new_with_prefix(local_name: str, value: str, prefix: str) -> Attribute {
+    Attribute { local_name: local_name.clone(), value: value.clone(), prefix: .Some(prefix) }
+}
+
+// Lossy decode of the attribute value; the contract already stores UTF-8.
+pub fn Attribute.value_str(a: Attribute) -> str { a.value.clone() }
+
+// Element payload stored inside a Node (megi-core ElementData).
+@derive(Eq)
+pub struct ElementData {
+    pub r#namespace: Namespace
+    pub prefix: Option<str>
+    pub local_name: str
+    pub attributes: Vec<Attribute>
+    pub template_contents: Option<NodeId>
+}
+
+pub fn ElementData.new(ns: Namespace, local_name: str) -> ElementData {
+    ElementData {
+        r#namespace: ns,
+        prefix: .None,
+        local_name: local_name.clone(),
+        attributes: [],
+        template_contents: .None,
+    }
+}
+
+pub fn ElementData.with_attributes(
+    ns: Namespace,
+    local_name: str,
+    attributes: Vec<Attribute>,
+) -> ElementData {
+    ElementData {
+        r#namespace: ns,
+        prefix: .None,
+        local_name: local_name.clone(),
+        attributes,
+        template_contents: .None,
+    }
+}
+
+// First attribute with `local_name` (case-sensitive, WHATWG DOM §4.9.1).
+pub fn ElementData.get_attribute(e: ElementData, local_name: str) -> Option<str> {
+    for i in 0..e.attributes.len() {
+        if e.attributes[i].local_name == local_name {
+            return .Some(e.attributes[i].value.clone())
+        }
+    }
+    .None
+}
+
+// Index of the attribute with `local_name`, when present.
+pub fn ElementData.attribute_position(e: ElementData, local_name: str) -> Option<u64> {
+    for i in 0..e.attributes.len() {
+        if e.attributes[i].local_name == local_name {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+// Sets an attribute, replacing an existing one only when `overwrite`.
+// Returns the updated element; Blood has no mutable field borrows.
+pub fn ElementData.set_attribute(
+    e: ElementData,
+    attribute: Attribute,
+    overwrite: bool,
+) -> ElementData {
+    let updated = e.clone()
+    if attribute.local_name.len() == 0 {
+        return updated
+    }
+    match ElementData.attribute_position(updated, attribute.local_name) {
+        .Some(position) => {
+            if overwrite {
+                updated.attributes[position] = attribute
+            }
+        }
+        .None => updated.attributes.push(attribute),
+    }
+    updated
+}
+
+// Removes every attribute named `local_name`.
+pub fn ElementData.remove_attribute(e: ElementData, local_name: str) -> ElementData {
+    let kept: Vec<Attribute> = []
+    for i in 0..e.attributes.len() {
+        if e.attributes[i].local_name != local_name {
+            kept.push(e.attributes[i].clone())
+        }
+    }
+    let updated = e.clone()
+    updated.attributes = kept
+    updated
+}
+
+// What a DOM node carries (megi-core NodeKind).
+pub enum NodeKind {
+    Document,
+    DocumentFragment,
+    Doctype { name: str, public_id: str, system_id: str },
+    Element(ElementData),
+    Text(str),
+    Comment(str),
+    ProcessingInstruction { target: str, data: str },
+}
+
+// One node in the arena (megi-core Node, without the generation bookkeeping).
+pub struct Node {
+    pub id: NodeId,
+    pub parent: Option<NodeId>,
+    pub first_child: Option<NodeId>,
+    pub last_child: Option<NodeId>,
+    pub prev_sibling: Option<NodeId>,
+    pub next_sibling: Option<NodeId>,
+    pub kind: NodeKind,
+}
+
+// Rust returns `Option<&ElementData>`; the port returns an owned copy.
+pub fn Node.as_element(n: Node) -> Option<ElementData> {
+    match n.kind {
+        .Element(element) => .Some(element),
+        _ => .None,
+    }
+}
+
+// Rust returns `Option<&str>` (lossy decode of WTF-16); the port owns `str`.
+pub fn Node.as_text(n: Node) -> Option<str> {
+    match n.kind {
+        .Text(text) => .Some(text),
+        _ => .None,
+    }
+}
+
+pub fn Node.is_element(n: Node) -> bool {
+    match n.kind {
+        .Element(_) => true,
+        _ => false,
+    }
+}
+
+// ASCII case-insensitive comparison (Rust `str::eq_ignore_ascii_case`).
+pub fn eq_ignore_ascii_case(a: str, b: str) -> bool {
+    std.text.eq_ignore_ascii_case(a, b)
+}
+
+// Rust `str::to_ascii_lowercase`.
+pub fn ascii_lowercase(s: str) -> str { std.text.ascii_lower_str(s) }

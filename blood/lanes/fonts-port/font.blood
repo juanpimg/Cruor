@@ -1,0 +1,378 @@
+namespace megi_fonts
+
+// A single resolved font face: metrics, unshaped measurement and the
+// direction helpers used by shaping.
+// Ported from crates/fonts/src/font.rs.
+//
+// The oracle shares the face bytes through `Arc`; Blood owns values, so a
+// Font owns its byte data and a stable `data_id` stands in for the Arc
+// pointer in cache keys (NOTES.md).
+
+// Upper bound accepted by `validate_size` to catch absurd values before they
+// overflow glyph buffer allocations.
+pub const MAX_FONT_SIZE_PX: f32 = 1000000.0
+
+// Rasterization cap (ab_glyph's device grid grows with the size).
+pub const MAX_RASTERIZE_SIZE_PX: f32 = 4096.0
+
+// Maximum pixels of one rasterized glyph mask.
+pub const MAX_GLYPH_MASK_PIXELS: u64 = 16 * 1024 * 1024
+
+pub struct Font {
+    data: Vec<u8>,
+    // Identity of the backing bytes (Arc pointer stand-in).
+    data_id: u64,
+    index: u32,
+    info: FontRefInfo,
+    units_per_em: u16,
+    // Inclusive unicode-range intervals of the @font-face rule that
+    // registered this face (CSS Fonts 4 §4.5), in authored order. Empty means
+    // the descriptor was absent: the face covers every codepoint.
+    unicode_ranges: Vec<(u32, u32)>,
+    // Parsed tables: the stand-in for the blocked ttf-parser/rustybuzz/ab_glyph.
+    tables: FaceTables,
+}
+
+// Parses/validates the font and returns a handle. A FontBlob arrives already
+// parsed, so this checks the data is non-empty and normalizes unitsPerEm.
+pub fn Font.new(
+    data: Vec<u8>,
+    data_id: u64,
+    index: u32,
+    info: FontRefInfo,
+    unicode_ranges: Vec<(u32, u32)>,
+    tables: FaceTables,
+) -> Result<Font, FontError> {
+    if data.is_empty() {
+        return .Err(FontError.InvalidFont { reason: "empty font data".clone() })
+    }
+    let units_per_em = at_least_one(tables.units_per_em)
+    .Ok(Font {
+        data,
+        data_id,
+        index,
+        info,
+        units_per_em,
+        unicode_ranges,
+        tables,
+    })
+}
+
+pub fn Font.data_id(f: Font) -> u64 { f.data_id }
+
+pub fn Font.index(f: Font) -> u32 { f.index }
+
+// Parsed tables (the blocked parser boundary).
+pub fn Font.tables(f: Font) -> FaceTables { f.tables.clone() }
+
+// Face identity (family, weight, style).
+pub fn Font.info(f: Font) -> FontRefInfo { f.info.clone() }
+
+// English family name of the face.
+pub fn Font.family_name(f: Font) -> str { f.info.family.clone() }
+
+// head.unitsPerEm of the face (1000 or 2048 for common formats).
+pub fn Font.units_per_em(f: Font) -> u16 { f.units_per_em }
+
+// Number of glyphs in the face.
+pub fn Font.num_glyphs(f: Font) -> u16 { f.tables.num_glyphs }
+
+// True when the registering rule's unicode-range covers `ch`; an absent
+// descriptor is stored empty and covers every codepoint.
+pub fn Font.covers_codepoint(f: Font, ch: char) -> bool {
+    if f.unicode_ranges.is_empty() {
+        return true
+    }
+    let codepoint: u32 = ch
+    for (start, end) in f.unicode_ranges.clone() {
+        if start <= codepoint && codepoint <= end {
+            return true
+        }
+    }
+    false
+}
+
+// Attaches the unicode-range intervals of the @font-face rule.
+pub fn Font.with_unicode_ranges(mut f: Font, ranges: Vec<(u32, u32)>) -> Font {
+    f.unicode_ranges = ranges
+    f
+}
+
+// Stable key for per-face glyph caches while the database lives.
+pub fn Font.glyph_cache_key(f: Font, ch: char) -> (u64, u32, u32) {
+    let codepoint: u32 = ch
+    (f.data_id, f.index, codepoint)
+}
+
+// Mix of the unicode-range set so two faces over different subsets differ.
+fn ranges_identity(ranges: Vec<(u32, u32)>) -> u64 {
+    let hash: u64 = 0xcbf29ce484222325
+    for (start, end) in ranges {
+        hash = hash ^ start.to_u64()
+        hash = hash.wrapping_mul(0x100000001b3)
+        hash = hash ^ end.to_u64()
+        hash = hash.wrapping_mul(0x100000001b3)
+    }
+    hash
+}
+
+// Identity of this face inside a fallback chain: the font bytes plus the
+// unicode-range set that selected it (the Arc-pointer pair in the oracle).
+pub fn Font.chain_identity(f: Font) -> (u64, u64) {
+    (f.data_id, ranges_identity(f.unicode_ranges))
+}
+
+// Two handles describe the same face and bytes (Rust `PartialEq for Font`).
+pub fn Font.same_as(a: Font, b: Font) -> bool {
+    a.info == b.info && a.data_id == b.data_id
+}
+
+// Validation shared by every size-taking method.
+pub fn Font.validate_size(size_px: f32) -> Result<(), FontError> {
+    if size_px.is_finite() && size_px > 0.0 && size_px <= MAX_FONT_SIZE_PX {
+        .Ok(())
+    } else {
+        .Err(FontError.InvalidSize { size_px })
+    }
+}
+
+// Uses `fallback` when a font-reported metric is absent, non-finite or
+// negative (#1237).
+pub fn Font.sanitize_metric(value: Option<f32>, fallback: f32) -> f32 {
+    match value {
+        .Some(v) => if v.is_finite() && v >= 0.0 { v } else { fallback },
+        .None => fallback,
+    }
+}
+
+fn scaled_optional(value: Option<i16>, scale: f32) -> Option<f32> {
+    match value {
+        .Some(v) => .Some(v.to_f32() * scale),
+        .None => .None,
+    }
+}
+
+// Metrics of this face at `size_px`, in CSS pixels. Chromium rounds each
+// vertical metric to whole CSS pixels before it builds the line box, so the
+// ascent/descent/line-gap are rounded too (keeps line boxes on the reference
+// engine's grid). x-height/cap-height fall back to 0.5/0.7 em when absent.
+pub fn Font.metrics(f: Font, size_px: f32) -> Result<FontMetrics, FontError> {
+    Font.validate_size(size_px)?
+    let upem = at_least_one(f.tables.units_per_em).to_f32()
+    let scale = size_px / upem
+    let ascent = std.f32.max(f.tables.ascender.to_f32() * scale, 0.0).round()
+    // `descender` is negative in OpenType; expose the magnitude as positive.
+    let descent = std.f32.max(0.0 - f.tables.descender.to_f32() * scale, 0.0).round()
+    let line_gap = std.f32.max(f.tables.line_gap.to_f32() * scale, 0.0).round()
+    let x_height = Font.sanitize_metric(
+        scaled_optional(f.tables.x_height, scale),
+        size_px * 0.5,
+    )
+    let cap_height = Font.sanitize_metric(
+        scaled_optional(f.tables.cap_height, scale),
+        size_px * 0.7,
+    )
+    .Ok(FontMetrics {
+        units_per_em: at_least_one(f.tables.units_per_em),
+        ascent,
+        descent,
+        line_gap,
+        x_height,
+        cap_height,
+    })
+}
+
+// Glyph index for `ch`, or None when the face has no glyph for it.
+pub fn Font.glyph_id(f: Font, ch: char) -> Option<u16> {
+    f.tables.glyph_index(ch)
+}
+
+// True if the face provides a glyph for `ch`.
+pub fn Font.has_glyph(f: Font, ch: char) -> bool {
+    Font.glyph_id(f, ch).is_some()
+}
+
+// Horizontal advance of `glyph_id` at `size_px`, in pixels. An id wider than
+// u16 is a typed error instead of a silent narrowing (#1409); ids without an
+// hmtx entry (external glyphs) advance 0.
+pub fn Font.glyph_advance(f: Font, glyph_id: u32, size_px: f32) -> Result<f32, FontError> {
+    Font.validate_size(size_px)?
+    if glyph_id > 65535 {
+        return .Err(FontError.UnsupportedGlyphId { glyph_id })
+    }
+    let narrow = glyph_id.to_u16()
+    let num_glyphs = f.tables.num_glyphs
+    if narrow >= num_glyphs {
+        return .Err(FontError.MissingGlyph { glyph_id, num_glyphs })
+    }
+    let scale = size_px / at_least_one(f.units_per_em).to_f32()
+    let advance = match f.tables.glyph_advance(narrow) {
+        .Some(a) => a.to_f32(),
+        .None => 0.0,
+    }
+    .Ok(advance * scale)
+}
+
+// Sum of unshaped hmtx advances of `text` at `size_px`: ignores kerning,
+// ligatures and fallback, exactly additive per character.
+pub fn Font.measure_text(f: Font, size_px: f32, text: str) -> Result<f32, FontError> {
+    Font.validate_size(size_px)?
+    let scale = size_px / at_least_one(f.units_per_em).to_f32()
+    let notdef = match f.tables.glyph_advance(0) {
+        .Some(a) => a.to_f32(),
+        .None => 0.0,
+    }
+    let width: f32 = 0.0
+    for ch in text.chars() {
+        let advance = match f.tables.glyph_index(ch) {
+            .Some(id) => match f.tables.glyph_advance(id) {
+                .Some(a) => a.to_f32(),
+                .None => notdef,
+            },
+            .None => notdef,
+        }
+        width += advance * scale
+    }
+    .Ok(width)
+}
+
+// Shapes `text` with this single face (no fallback) into positioned glyphs.
+// Direction is guessed from the first strong character.
+pub fn Font.shape(f: Font, size_px: f32, text: str) -> Result<ShapedRun, FontError> {
+    Font.validate_size(size_px)?
+    let metrics = Font.metrics(f.clone(), size_px)?
+    let glyphs: Vec<ShapedGlyph> = []
+    for (base, segment) in Font.direction_runs(text) {
+        let shaped = Font.shape_segment(f.clone(), size_px, segment, base.to_u32(), 0)?
+        for glyph in shaped {
+            glyphs.push(glyph)
+        }
+    }
+    let width: f32 = 0.0
+    for glyph in glyphs.clone() {
+        width += glyph.x_advance
+    }
+    let fonts: Vec<FontRefInfo> = [f.info.clone()]
+    .Ok(ShapedRun {
+        glyphs,
+        width,
+        ascent: metrics.ascent,
+        descent: metrics.descent,
+        fonts,
+    })
+}
+
+// Shapes one same-font substring. `cluster_base` is the UTF-8 byte offset of
+// `segment` inside the whole run so cluster values stay absolute.
+//
+// Native stand-in for the blocked rustybuzz: cmap lookup + hmtx advances, no
+// GSUB/GPOS (ligatures, kerning and contextual forms are documented as not
+// ported). RTL segments are reversed into visual order like the shaper would.
+pub fn Font.shape_segment(
+    f: Font,
+    size_px: f32,
+    segment: str,
+    cluster_base: u32,
+    font_index: u64,
+) -> Result<Vec<ShapedGlyph>, FontError> {
+    if segment.is_empty() {
+        let empty: Vec<ShapedGlyph> = []
+        return .Ok(empty)
+    }
+    let scale = size_px / at_least_one(f.units_per_em).to_f32()
+    let direction = Font.run_direction(segment.clone())
+    let glyphs: Vec<ShapedGlyph> = []
+    let index: u64 = 0
+    for ch in segment.chars() {
+        let glyph_id = match f.tables.glyph_index(ch) {
+            .Some(id) => id.to_u32(),
+            .None => 0,
+        }
+        let advance = match f.tables.glyph_advance(glyph_id.to_u16()) {
+            .Some(a) => a.to_f32(),
+            .None => 0.0,
+        }
+        glyphs.push(ShapedGlyph {
+            glyph_id,
+            cluster: index.to_u32() + cluster_base,
+            x_advance: advance * scale,
+            x_offset: 0.0,
+            y_offset: 0.0,
+            font: font_index,
+        })
+        index += char_utf8_len(ch)
+    }
+    if direction == Direction.RightToLeft {
+        // Manual reversal: visual order for RTL, same as the shaper's output.
+        let reversed: Vec<ShapedGlyph> = []
+        let i = glyphs.len()
+        while i > 0 {
+            i -= 1
+            reversed.push(glyphs[i])
+        }
+        return .Ok(reversed)
+    }
+    .Ok(glyphs)
+}
+
+// Guesses the shaping direction from the first strong character.
+pub fn Font.run_direction(text: str) -> Direction {
+    for ch in text.chars() {
+        match Font.strong_direction(ch) {
+            .Some(direction) => return direction,
+            .None => {}
+        }
+    }
+    Direction.LeftToRight
+}
+
+// Strong directional class of `ch`, or None for neutral characters.
+pub fn Font.strong_direction(ch: char) -> Option<Direction> {
+    let cp: u32 = ch
+    if (cp >= 0x0590 && cp <= 0x08FF)
+        || (cp >= 0xFB1D && cp <= 0xFDFF)
+        || (cp >= 0xFE70 && cp <= 0xFEFF)
+    {
+        return .Some(Direction.RightToLeft)
+    }
+    if is_alphabetic_approx(ch) {
+        .Some(Direction.LeftToRight)
+    } else {
+        .None
+    }
+}
+
+// Splits `text` into contiguous runs of the same strong direction. Neutral
+// characters inherit the previous run's direction, so a mixed run keeps its
+// contextual Arabic/Hebrew forms.
+pub fn Font.direction_runs(text: str) -> Vec<(u64, str)> {
+    let runs: Vec<(u64, str)> = []
+    let start: u64 = 0
+    let current: Option<Direction> = .None
+    let index: u64 = 0
+    for ch in text.chars() {
+        match Font.strong_direction(ch) {
+            .Some(direction) => {
+                match current {
+                    .Some(previous) => {
+                        if previous != direction {
+                            runs.push((start, text[start..index]))
+                            start = index
+                        }
+                    }
+                    .None => {}
+                }
+                current = .Some(direction)
+            }
+            .None => {}
+        }
+        index += char_utf8_len(ch)
+    }
+    if start < text.len() {
+        runs.push((start, text[start..text.len()]))
+    }
+    if runs.is_empty() && !text.is_empty() {
+        runs.push((0, text))
+    }
+    runs
+}

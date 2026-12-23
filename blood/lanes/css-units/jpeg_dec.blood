@@ -1,0 +1,194 @@
+namespace megi
+
+// Baseline JPEG decoder (ITU T.81): marker segments, frame setup and scan
+// dispatch. SOF0/SOF1 Huffman sequential, 8-bit samples, grayscale and YCbCr,
+// any integer sampling factors, restart intervals and EXIF orientation.
+// Progressive (SOF2), arithmetic coding, lossless and 12-bit frames fail Bad.
+
+struct JpegComponent {
+    id: u8,
+    h: u64,
+    v: u64,
+    tq: u64,
+    dc: u64,
+    ac: u64,
+    pred: i64,
+    stride: u64,
+    seen: bool,
+    plane: Vec<u8>,
+}
+
+priv fn jpeg_component_new(id: u8, h: u64, v: u64, tq: u64) -> JpegComponent {
+    JpegComponent { id, h, v, tq, dc: 0, ac: 0, pred: 0, stride: 0, seen: false, plane: Vec.new<u8>() }
+}
+
+struct JpegFrame {
+    width: u64,
+    height: u64,
+    max_h: u64,
+    max_v: u64,
+    mcu_x: u64,
+    mcu_y: u64,
+    restart: u64,
+    ncomp: u64,
+    orientation: u64,
+    comps: Vec<JpegComponent>,
+}
+
+priv fn jpeg_frame_new() -> JpegFrame {
+    JpegFrame { width: 0, height: 0, max_h: 0, max_v: 0, mcu_x: 0, mcu_y: 0, restart: 0, ncomp: 0, orientation: 0, comps: Vec.new<JpegComponent>() }
+}
+
+// Scans forward for the next marker (0xFF then a non-zero, non-0xFF code) and
+// returns the code with the position just past it.
+priv fn jpeg_next_marker(data: [u8], at: u64) -> (u8, u64) fails { Bad } {
+    let pos = at
+    while pos + 1 < data.len() {
+        if data[pos] == 0xFF && data[pos + 1] != 0 && data[pos + 1] != 0xFF {
+            return (data[pos + 1], pos + 2)
+        }
+        pos += 1
+    }
+    fail Bad { at: at }
+}
+
+priv fn jpeg_comp_index(fr: JpegFrame, id: u8) -> u64 fails { Bad } {
+    let i: u64 = 0
+    while i < fr.ncomp {
+        if fr.comps[i].id == id { return i }
+        i += 1
+    }
+    fail Bad { at: 0 }
+}
+
+// Decodes a JPEG byte stream into an Image. The format is sniffed by the
+// caller; here SOI is required and everything up to EOI (or the end of data)
+// is consumed, one or more Huffman sequential scans.
+priv fn decode_jpeg(data: [u8]) -> Image fails { Bad } {
+    if data.len() < 4 || data[0] != 0xFF || data[1] != 0xD8 { fail Bad { at: 0 } }
+    let fr = jpeg_frame_new()
+    let huff = jpeg_huff_new()
+    let quant: [u16; 256] = [0; 256]
+    let pos: u64 = 2
+    let have_sof = false
+    let have_scan = false
+    let done = false
+    while pos + 1 < data.len() && !done {
+        // A truncated tail after a complete scan reads as EOI and keeps the image.
+        let mp = jpeg_next_marker(data, pos) ?? (0xD9, data.len())
+        let m = mp.0
+        pos = mp.1
+        if m == 0xD9 {
+            done = true
+        } else if m == 0xD8 || m == 0x01 || (m >= 0xD0 && m <= 0xD7) {
+            // Standalone markers carry no payload.
+        } else if m == 0xDA {
+            if !have_sof { fail Bad { at: pos } }
+            if pos + 2 > data.len() { fail Bad { at: pos } }
+            let len = be_u16(data, pos)?.to_u64()
+            if len < 2 || pos + len > data.len() { fail Bad { at: pos } }
+            pos = jpeg_scan(data, pos + 2, mut fr, huff, quant)?
+            have_scan = true
+        } else {
+            if pos + 2 > data.len() { fail Bad { at: pos } }
+            let len = be_u16(data, pos)?.to_u64()
+            if len < 2 || pos + len > data.len() { fail Bad { at: pos } }
+            let start = pos + 2
+            let end = pos + len
+            if m == 0xC0 || m == 0xC1 {
+                if have_sof { fail Bad { at: pos } }
+                jpeg_sof(data, start, end, mut fr)?
+                have_sof = true
+            } else if m == 0xC2 {
+                // Progressive JPEG: out of scope.
+                fail Bad { at: pos }
+            } else if m >= 0xC3 && m <= 0xCF && m != 0xC4 && m != 0xC8 && m != 0xCC {
+                // Lossless, hierarchical or arithmetic SOFn: out of scope.
+                fail Bad { at: pos }
+            } else if m == 0xC4 {
+                jpeg_huff_parse(mut huff, data, start, end)?
+            } else if m == 0xDB {
+                jpeg_quant_parse(mut quant, data, start, end)?
+            } else if m == 0xDD {
+                jpeg_dri(data, start, end, mut fr)?
+            } else if m == 0xE1 {
+                let o = jpeg_exif_orientation(data, start, end)
+                if o > 0 { fr.orientation = o }
+            }
+            // APPn, COM, DNL and unknown segments are skipped.
+            pos = end
+        }
+    }
+    if !have_sof || !have_scan { fail Bad { at: pos } }
+    jpeg_output(fr)?
+}
+
+// SOF0/SOF1 frame header: dimensions, component sampling and padded planes.
+priv fn jpeg_sof(data: [u8], start: u64, end: u64, mut fr: JpegFrame) fails { Bad } {
+    if start + 6 > end { fail Bad { at: start } }
+    if data[start] != 8 { fail Bad { at: start } }
+    fr.height = be_u16(data, start + 1)?.to_u64()
+    fr.width = be_u16(data, start + 3)?.to_u64()
+    let nc = data[start + 5].to_u64()
+    if fr.width == 0 || fr.height == 0 || fr.width * fr.height > MAX_PIXELS { fail Bad { at: start } }
+    if nc != 1 && nc != 3 { fail Bad { at: start } }
+    if start + 6 + nc * 3 > end { fail Bad { at: start } }
+    fr.ncomp = nc
+    let i: u64 = 0
+    while i < nc {
+        let id = data[start + 6 + i * 3]
+        let hv = data[start + 7 + i * 3]
+        let h = (hv >> 4).to_u64()
+        let v = (hv & 15).to_u64()
+        let tq = data[start + 8 + i * 3].to_u64()
+        if h < 1 || h > 4 || v < 1 || v > 4 || tq > 3 { fail Bad { at: start + 6 + i * 3 } }
+        fr.comps.push(jpeg_component_new(id, h, v, tq))
+        if h > fr.max_h { fr.max_h = h }
+        if v > fr.max_v { fr.max_v = v }
+        i += 1
+    }
+    fr.mcu_x = (fr.width + 8 * fr.max_h - 1) / (8 * fr.max_h)
+    fr.mcu_y = (fr.height + 8 * fr.max_v - 1) / (8 * fr.max_v)
+    let c: u64 = 0
+    while c < nc {
+        let bw = fr.mcu_x * fr.comps[c].h
+        let bh = fr.mcu_y * fr.comps[c].v
+        fr.comps[c].stride = bw * 8
+        let n = bw * bh * 64
+        let k: u64 = 0
+        while k < n {
+            fr.comps[c].plane.push(0)
+            k += 1
+        }
+        c += 1
+    }
+}
+
+// DQT: 8-bit or 16-bit quantizers, stored in zigzag order per table.
+priv fn jpeg_quant_parse(mut quant: [u16], data: [u8], start: u64, end: u64) fails { Bad } {
+    let p = start
+    while p < end {
+        let pq = (data[p] >> 4).to_u64()
+        let tq = (data[p] & 15).to_u64()
+        if pq > 1 || tq > 3 { fail Bad { at: p } }
+        p += 1
+        let n = if pq == 0 { 64 } else { 128 }
+        if p + n > end { fail Bad { at: p } }
+        let i: u64 = 0
+        while i < 64 {
+            if pq == 0 {
+                quant[tq * 64 + i] = data[p + i].to_u16()
+            } else {
+                quant[tq * 64 + i] = be_u16(data, p + i * 2)?
+            }
+            i += 1
+        }
+        p += n
+    }
+}
+
+// DRI: MCU restart interval.
+priv fn jpeg_dri(data: [u8], start: u64, end: u64, mut fr: JpegFrame) fails { Bad } {
+    if start + 2 > end { fail Bad { at: start } }
+    fr.restart = be_u16(data, start)?.to_u64()
+}

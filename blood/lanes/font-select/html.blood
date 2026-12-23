@@ -1,0 +1,139 @@
+namespace megi
+
+namespace megi
+
+// Tolerant HTML parser: tokenizes markup and text, decodes entities and builds
+// an arena DOM (see dom.blood). It follows the WHATWG HTML tree-construction
+// model in spirit but stays small: malformed input is recovered, never trapped
+// on. The document skeleton (html/head/body) is always synthesized, head-only
+// elements are routed to head, RCDATA/rawtext/plaintext elements are handled,
+// end tags close the nearest matching element in scope, formatting misnesting
+// is resolved without cycles or orphans, and non-table content inside a table
+// is foster-parented before it.
+// ---------- scanning ----------
+
+fn starts_markup(input: str, at: u64) -> bool {
+    if input.byte(at) != '<' || at + 1 >= input.len() {
+        return false
+    }
+    let b = input.byte(at + 1)
+    b == '!' || b == '/' || b == '?' || is_alpha(b)
+}
+
+fn skip_to_gt(input: str, from: u64) -> u64 {
+    let i = from
+    while i < input.len() {
+        if input.byte(i) == '>' {
+            return i + 1
+        }
+        i += 1
+    }
+    input.len()
+}
+
+// Position of the closing tag for a rawtext/RCDATA element, or the input end.
+// `</name` only counts when followed by whitespace, '/' or '>'.
+fn find_raw_end(input: str, from: u64, name: str) -> u64 {
+    let i = from
+    while i + 1 < input.len() {
+        if input.byte(i) == '<' && input.byte(i + 1) == '/' && matches_ignore_case(input, i + 2, name) {
+            let e = i + 2 + name.len()
+            if e >= input.len() {
+                return i
+            }
+            let b = input.byte(e)
+            if html_is_space(b) || b == '/' || b == '>' {
+                return i
+            }
+        }
+        i += 1
+    }
+    input.len()
+}
+// ---------- parser ----------
+
+pub fn parse(input: str) -> Dom {
+    let d = Dom.new()
+    let doc = Dom.add(mut d, .Document, "", NO_PARENT)
+    let html = Dom.add(mut d, .Element, "html", doc)
+    let head = Dom.add(mut d, .Element, "head", html)
+    let body = Dom.add(mut d, .Element, "body", html)
+    let o = Open.new(doc)
+    Open.push(mut o, html, "html")
+    Open.push(mut o, body, "body")
+    let pos = 0
+    while pos < input.len() {
+        if starts_markup(input, pos) {
+            let b1 = input.byte(pos + 1)
+            if b1 == '!' {
+                if pos + 3 < input.len() && input.byte(pos + 2) == '-' && input.byte(pos + 3) == '-' {
+                    // Comment: skip through "-->".
+                    let i = pos + 4
+                    let done = false
+                    while i + 2 < input.len() {
+                        if input.byte(i) == '-' && input.byte(i + 1) == '-' && input.byte(i + 2) == '>' {
+                            pos = i + 3
+                            done = true
+                            break
+                        }
+                        i += 1
+                    }
+                    if !done {
+                        pos = input.len()
+                    }
+                } else {
+                    // Doctype or other declaration: skip to '>'.
+                    pos = skip_to_gt(input, pos + 2)
+                }
+            } else if b1 == '?' {
+                pos = skip_to_gt(input, pos + 2)
+            } else if b1 == '/' {
+                let q = pos + 2
+                let ns = q
+                while q < input.len() && is_name_byte(input.byte(q)) {
+                    q += 1
+                }
+                let name = html_ascii_lower(input[ns..q])
+                pos = skip_to_gt(input, q)
+                if name.len() > 0 {
+                    handle_end(name, mut d, mut o)
+                }
+            } else {
+                let q = pos + 1
+                let ns = q
+                while q < input.len() && is_name_byte(input.byte(q)) {
+                    q += 1
+                }
+                let name = html_ascii_lower(input[ns..q])
+                let attrs: Vec<Attr> = []
+                let res = parse_attrs(input, q, mut attrs)
+                let after = res.0
+                if name.len() == 0 {
+                    pos = after
+                } else {
+                    pos = handle_start(input, mut d, mut o, head, name, attrs, after)
+                }
+            }
+        } else {
+            // Text run: every '<' that does not start markup is plain text.
+            let start = pos
+            let p = pos
+            while p < input.len() {
+                if input.byte(p) == '<' && starts_markup(input, p) {
+                    break
+                }
+                p += 1
+            }
+            let text = decode_entities(input[start..p])
+            if text.len() > 0 {
+                if is_table_top(Open.top_tag(o)) && !all_space(text) {
+                    insert_fostered_text(mut d, o, text)
+                } else {
+                    append_text(mut d, Open.top(o), text)
+                }
+            }
+            pos = p
+        }
+    }
+    d
+}

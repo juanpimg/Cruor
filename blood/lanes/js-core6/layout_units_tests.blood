@@ -1,0 +1,189 @@
+namespace megi
+
+// Layout-time tests for units (percentage box lengths, vw, rem),
+// text-transform, letter/word-spacing and generated <q> quotes.
+
+fn lu_block_of(tree: Layout, node: u64) -> (u64, u64, u64, u64) {
+    for i in 0..Layout.box_count(tree) {
+        if Layout.is_block(tree, i) && tree.boxes[i].node == node {
+            return (Layout.x(tree, i), Layout.y(tree, i), Layout.width(tree, i), Layout.height_at(tree, i))
+        }
+    }
+    (0, 0, 0, 0)
+}
+
+fn lu_text_box(tree: Layout, want: str) -> Option<(u64, u64, u64)> {
+    for i in 0..Layout.box_count(tree) {
+        if Layout.text_at(tree, i) == want {
+            return .Some((Layout.x(tree, i), Layout.y(tree, i), Layout.width(tree, i)))
+        }
+    }
+    .None
+}
+
+// document > body > div(style) > text, laid out at `width`.
+fn lu_page(css: str, text: str, width: u64) -> Layout {
+    let d = Dom.new()
+    let root = d.add(.Document, "", NO_PARENT)
+    let body = d.add(.Element, "body", root)
+    let el = d.add(.Element, "div", body)
+    d.set_attr(el, "style", css)
+    d.add_text(text, el)
+    let styles = compute_all(d, [])
+    layout(d, styles, width)
+}
+
+test "percentage margin-left resolves against the containing block width" {
+    let tree = lu_page("margin-left: 10%", "Hello", 800)
+    // body content is 800 - 2*8 = 784 wide and starts at x = 8.
+    let (x, _, _, _) = lu_block_of(tree, 2)
+    assert x == 8 + 784 * 10 / 100
+}
+
+test "percentage padding resolves against width, even for top" {
+    let tree = lu_page("padding-top: 10%", "Hello", 800)
+    let (_, ty, _) = lu_text_box(tree, "Hello") ?? (0, 0, 0)
+    assert ty == 8 + 784 * 10 / 100
+}
+
+test "percentage inset shifts a relative box" {
+    let tree = lu_page("position: relative; left: 10%", "Hello", 800)
+    let (x, _, _, _) = lu_block_of(tree, 2)
+    assert x == 8 + 784 * 10 / 100
+}
+
+test "percentage max-width clamps to the containing block" {
+    let tree = lu_page("max-width: 50%", "Hello", 800)
+    let (_, _, w, _) = lu_block_of(tree, 2)
+    assert w == 392
+}
+
+test "vw resolves against the layout width" {
+    let d = Dom.new()
+    let root = d.add(.Document, "", NO_PARENT)
+    let body = d.add(.Element, "body", root)
+    let el = d.add(.Element, "div", body)
+    d.set_attr(el, "style", "width: 50vw")
+    let styles = compute_all_vp(d, [], Viewport.width_only(800))
+    let tree = layout(d, styles, 800)
+    let (_, _, w, _) = lu_block_of(tree, 2)
+    assert w == 400
+}
+
+test "vh resolves against the viewport height" {
+    let d = Dom.new()
+    let root = d.add(.Document, "", NO_PARENT)
+    let body = d.add(.Element, "body", root)
+    let el = d.add(.Element, "div", body)
+    d.set_attr(el, "style", "height: 10vh")
+    let styles = compute_all_vp(d, [], Viewport.new(800, 500))
+    let tree = layout(d, styles, 800)
+    let (_, _, _, h) = lu_block_of(tree, 2)
+    assert h == 50
+}
+
+test "rem font size drives run width" {
+    let d = Dom.new()
+    let root = d.add(.Document, "", NO_PARENT)
+    let html = d.add(.Element, "html", root)
+    d.set_attr(html, "style", "font-size: 20px")
+    let body = d.add(.Element, "body", html)
+    let p = d.add(.Element, "p", body)
+    d.set_attr(p, "style", "margin: 0; font-size: 1rem; font-family: sans-serif")
+    d.add_text("Hello", p)
+    let styles = compute_all_vp(d, [], Viewport.default())
+    let tree = layout(d, styles, 800)
+    let (_, _, w) = lu_text_box(tree, "Hello") ?? (0, 0, 0)
+    assert w == text_width_face("Hello", 20, FACE_SANS, false)
+}
+
+test "letter-spacing widens the measured run" {
+    let tree = lu_page("letter-spacing: 5px", "Hello", 800)
+    let (_, _, w) = lu_text_box(tree, "Hello") ?? (0, 0, 0)
+    assert w == text_width("Hello", 16) + 5 * 5
+}
+
+test "word-spacing widens space tokens" {
+    let tree = lu_page("word-spacing: 4px", "a b", 800)
+    let (_, _, w) = lu_text_box(tree, " ") ?? (0, 0, 0)
+    assert w == text_width(" ", 16) + 4
+}
+
+test "letter-spacing wraps earlier" {
+    let text = "alpha beta"
+    // Exactly wide enough for the unspaced text.
+    let css = "width: "
+    css.push_u64(text_width(text, 16) + 2)
+    css.push("px")
+    let spaced_css = css.clone()
+    spaced_css.push("; letter-spacing: 6px")
+    let plain = lu_page(css, text, 400)
+    let spaced = lu_page(spaced_css, text, 400)
+    let (_, ay, _) = lu_text_box(plain, "alpha") ?? (0, 0, 0)
+    let (_, by, _) = lu_text_box(plain, "beta") ?? (0, 0, 0)
+    let (_, cy, _) = lu_text_box(spaced, "alpha") ?? (0, 0, 0)
+    let (_, dy, _) = lu_text_box(spaced, "beta") ?? (0, 0, 0)
+    // Same width, more advance per character: beta moves to the next line.
+    assert by == ay
+    assert dy > cy
+}
+
+test "text-transform applies at layout time" {
+    let upper = lu_page("text-transform: uppercase", "hello world", 800)
+    assert lu_text_box(upper, "HELLO").is_some()
+    assert lu_text_box(upper, "WORLD").is_some()
+    assert lu_text_box(upper, "hello").is_none()
+
+    let lower = lu_page("text-transform: lowercase", "Hello", 800)
+    assert lu_text_box(lower, "hello").is_some()
+
+    let cap = lu_page("text-transform: capitalize", "hello world", 800)
+    assert lu_text_box(cap, "Hello").is_some()
+    assert lu_text_box(cap, "World").is_some()
+}
+
+test "text-transform keeps the measurement of the transformed text" {
+    let upper = lu_page("text-transform: uppercase", "iiii", 800)
+    let literal = lu_page("", "IIII", 800)
+    let (_, _, a) = lu_text_box(upper, "IIII") ?? (0, 0, 0)
+    let (_, _, b) = lu_text_box(literal, "IIII") ?? (0, 0, 0)
+    assert a == b
+    assert a == text_width("IIII", 16)
+}
+
+test "q generates opening and closing quotes in inline layout" {
+    let d = Dom.new()
+    let root = d.add(.Document, "", NO_PARENT)
+    let body = d.add(.Element, "body", root)
+    let p = d.add(.Element, "p", body)
+    let q = d.add(.Element, "q", p)
+    d.add_text("hi", q)
+    let styles = compute_all(d, [])
+    let tree = layout(d, styles, 800)
+    let (ox, _, _) = lu_text_box(tree, "\u{201C}") ?? (0, 0, 0)
+    let (tx, _, _) = lu_text_box(tree, "hi") ?? (0, 0, 0)
+    let (cx, _, _) = lu_text_box(tree, "\u{201D}") ?? (0, 0, 0)
+    assert ox < tx
+    assert tx < cx
+}
+
+test "nested q uses single quotes" {
+    let d = Dom.new()
+    let root = d.add(.Document, "", NO_PARENT)
+    let body = d.add(.Element, "body", root)
+    let p = d.add(.Element, "p", body)
+    let outer = d.add(.Element, "q", p)
+    d.add_text("a", outer)
+    let inner = d.add(.Element, "q", outer)
+    d.add_text("b", inner)
+    let styles = compute_all(d, [])
+    let tree = layout(d, styles, 800)
+    assert lu_text_box(tree, "\u{2018}").is_some()
+    assert lu_text_box(tree, "\u{2019}").is_some()
+    // The outer q is depth 1: exactly one opening double quote.
+    let doubles: u64 = 0
+    for i in 0..Layout.box_count(tree) {
+        if Layout.text_at(tree, i) == "\u{201C}" { doubles += 1 }
+    }
+    assert doubles == 1
+}

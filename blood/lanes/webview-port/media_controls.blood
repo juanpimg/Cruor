@@ -1,0 +1,345 @@
+namespace megi_webview
+
+// YouTube-style on-canvas video control overlay and pointer hit-testing.
+//
+// Ported from crates/webview/src/media_controls.rs. The HUD holds the active
+// quality label by value (the oracle borrows `&str`; Blood has no lifetimes,
+// NOTES.md).
+
+// User action mapped from a pointer click inside an active video rect.
+@derive(Copy, Eq)
+pub enum VideoControlAction {
+    TogglePlayPause,
+    SeekFraction(f64),
+    ToggleMute,
+    SetVolume(f32),
+    CycleQuality,
+    ToggleFullscreen,
+}
+
+// Snapshot of player state rendered onto the bottom overlay bar.
+@derive(Copy, Eq)
+pub struct VideoHudState {
+    pub playing: bool
+    pub muted: bool
+    pub volume: f32
+    pub current_secs: f64
+    pub duration_secs: f64
+    pub quality_label: str
+    pub fullscreen: bool
+}
+
+pub fn VideoHudState.new(
+    playing: bool,
+    muted: bool,
+    volume: f32,
+    current_secs: f64,
+    duration_secs: f64,
+    quality_label: str,
+    fullscreen: bool,
+) -> VideoHudState {
+    VideoHudState {
+        playing,
+        muted,
+        volume,
+        current_secs,
+        duration_secs,
+        quality_label: quality_label.clone(),
+        fullscreen,
+    }
+}
+
+// Hit-tested action when (x, y) lies inside `rect`.
+pub fn hit_test_video_controls(
+    rect: VideoLayerRect,
+    x: f32,
+    y: f32,
+    has_qualities: bool,
+) -> Option<VideoControlAction> {
+    let x0 = VideoLayerRect.x(rect).to_f32()
+    let y0 = VideoLayerRect.y(rect).to_f32()
+    let w = VideoLayerRect.width(rect).to_f32()
+    let h = VideoLayerRect.height(rect).to_f32()
+    if w < 24.0 || h < 24.0 || x < x0 || y < y0 || x >= x0 + w || y >= y0 + h {
+        return .None
+    }
+
+    let bar_h = control_bar_height(VideoLayerRect.height(rect))
+    let bar_y = y0 + h - bar_h.to_f32()
+    if y < bar_y {
+        return .Some(.TogglePlayPause)
+    }
+
+    let lx = x - x0
+    let ly = y - bar_y
+    let seek_zone_h = std.f32.min(11.0, bar_h.to_f32() * 0.4)
+    if ly <= seek_zone_h {
+        let track_x = 12.0
+        let track_w = std.f32.max(w - 24.0, 1.0)
+        let frac = ((lx - track_x) / track_w).clamp(0.0, 1.0).to_f64()
+        return .Some(.SeekFraction(frac))
+    }
+
+    if lx <= 38.0 {
+        return .Some(.TogglePlayPause)
+    }
+    if lx <= 66.0 {
+        return .Some(.ToggleMute)
+    }
+    if lx <= 116.0 && w >= 220.0 {
+        let volume = ((lx - 66.0) / 46.0).clamp(0.0, 1.0)
+        return .Some(.SetVolume(volume))
+    }
+    if lx >= w - 38.0 {
+        return .Some(.ToggleFullscreen)
+    }
+    if has_qualities && lx >= w - 98.0 && w >= 260.0 {
+        return .Some(.CycleQuality)
+    }
+    .Some(.TogglePlayPause)
+}
+
+// Draws the transport bar and the centered play badge while paused.
+pub fn draw_video_controls(
+    mut pixmap: Pixmap,
+    rect: VideoLayerRect,
+    hud: VideoHudState,
+) {
+    let x0 = VideoLayerRect.x(rect)
+    let y0 = VideoLayerRect.y(rect)
+    let w = VideoLayerRect.width(rect)
+    let h = VideoLayerRect.height(rect)
+    if w < 48 || h < 36 {
+        return
+    }
+
+    if !hud.playing && w >= 120 && h >= 90 {
+        draw_center_play_badge(mut pixmap, x0 + w / 2, y0 + h / 2)
+    }
+
+    let bar_h = control_bar_height(h)
+    let bar_y = y0 + h - bar_h
+    blend_rect(mut pixmap, x0, bar_y, w, bar_h, Color.new(12, 14, 18, 205))
+
+    // Red scrub bar near the top of the bottom control strip.
+    let track_x = x0 + 12
+    let track_w = sat_sub_u32(w, 24)
+    if track_w >= 12 {
+        let track_y = bar_y + 4
+        fill_rect(mut pixmap, track_x, track_y, track_w, 4, Color.new(82, 88, 98, 255))
+        let frac = if hud.duration_secs > 0.0 && hud.current_secs.is_finite() {
+            (hud.current_secs / hud.duration_secs).clamp(0.0, 1.0)
+        } else {
+            0.0
+        }
+        let fill_w = min_u32((track_w.to_f64() * frac).round().to_u32(), track_w)
+        if fill_w > 0 {
+            fill_rect(mut pixmap, track_x, track_y, fill_w, 4, Color.new(255, 0, 51, 255))
+        }
+        let knob_x = track_x + sat_sub_u32(fill_w, 3)
+        fill_rect(
+            mut pixmap,
+            min_u32(knob_x, track_x + sat_sub_u32(track_w, 6)),
+            sat_sub_u32(track_y, 2),
+            7,
+            8,
+            Color.WHITE,
+        )
+    }
+
+    let icon_y = bar_y + 13 + sat_sub_u32(bar_h, 15) / 2
+    // Play / pause glyph on the left.
+    if hud.playing {
+        let py = sat_sub_u32(icon_y, 6)
+        fill_rect(mut pixmap, x0 + 16, py, 3, 12, Color.WHITE)
+        fill_rect(mut pixmap, x0 + 22, py, 3, 12, Color.WHITE)
+    } else {
+        draw_triangle(mut pixmap, x0 + 17, sat_sub_u32(icon_y, 6), 11, Color.WHITE)
+    }
+
+    // Speaker mute indicator + volume bar.
+    let sp_x = x0 + 42
+    let sp_y = sat_sub_u32(icon_y, 4)
+    fill_rect(mut pixmap, sp_x, sp_y + 2, 4, 5, Color.WHITE)
+    fill_rect(mut pixmap, sp_x + 4, sp_y, 3, 9, Color.WHITE)
+    if hud.muted || hud.volume <= 0.01 {
+        fill_rect(mut pixmap, sp_x + 9, sp_y + 1, 2, 7, Color.new(255, 80, 80, 255))
+        fill_rect(mut pixmap, sp_x + 11, sp_y + 3, 2, 3, Color.new(255, 80, 80, 255))
+    } else {
+        fill_rect(mut pixmap, sp_x + 9, sp_y + 2, 2, 5, Color.new(210, 220, 230, 255))
+    }
+
+    if w >= 220 {
+        let vx = x0 + 66
+        let vy = sat_sub_u32(icon_y, 2)
+        fill_rect(mut pixmap, vx, vy, 44, 4, Color.new(80, 84, 92, 255))
+        let level = if hud.muted { 0.0 } else { hud.volume.clamp(0.0, 1.0) }
+        let vw = (44.0 * level).round().to_u32()
+        if vw > 0 {
+            fill_rect(mut pixmap, vx, vy, vw, 4, Color.WHITE)
+        }
+    }
+
+    // Timecode readout (`01:23 / 03:33`).
+    if w >= 300 {
+        let time_text = if hud.duration_secs > 0.0 {
+            "${fmt_time(hud.current_secs)} / ${fmt_time(hud.duration_secs)}"
+        } else {
+            fmt_time(hud.current_secs)
+        }
+        let tx = if w >= 220 { x0 + 122 } else { x0 + 68 }
+        draw_text_5x7(
+            mut pixmap,
+            tx,
+            sat_sub_u32(icon_y, 4),
+            time_text,
+            Color.new(235, 238, 242, 255),
+        )
+    }
+
+    // Quality badge next to fullscreen.
+    if w >= 260 && hud.quality_label.len() > 0 {
+        let qx = x0 + w - 88
+        let qy = sat_sub_u32(icon_y, 7)
+        fill_rect(mut pixmap, qx, qy, 42, 14, Color.new(42, 46, 54, 235))
+        draw_text_5x7(mut pixmap, qx + 4, qy + 3, hud.quality_label, Color.WHITE)
+    }
+
+    // Fullscreen brackets icon on the far right.
+    let fx = x0 + w - 28
+    let fy = sat_sub_u32(icon_y, 6)
+    let corner = if hud.fullscreen {
+        Color.new(255, 80, 96, 255)
+    } else {
+        Color.WHITE
+    }
+    fill_rect(mut pixmap, fx, fy, 5, 2, corner)
+    fill_rect(mut pixmap, fx, fy, 2, 5, corner)
+    fill_rect(mut pixmap, fx + 9, fy, 5, 2, corner)
+    fill_rect(mut pixmap, fx + 12, fy, 2, 5, corner)
+    fill_rect(mut pixmap, fx, fy + 10, 5, 2, corner)
+    fill_rect(mut pixmap, fx, fy + 7, 2, 5, corner)
+    fill_rect(mut pixmap, fx + 9, fy + 10, 5, 2, corner)
+    fill_rect(mut pixmap, fx + 12, fy + 7, 2, 5, corner)
+}
+
+pub fn control_bar_height(video_h: u32) -> u32 {
+    min_u32(clamp_u32(video_h / 6, 32, 42), video_h)
+}
+
+fn draw_center_play_badge(mut pixmap: Pixmap, cx: u32, cy: u32) {
+    let bx = sat_sub_u32(cx, 24)
+    let by = sat_sub_u32(cy, 18)
+    blend_rect(mut pixmap, bx, by, 48, 36, Color.new(15, 15, 18, 200))
+    draw_triangle(mut pixmap, sat_sub_u32(cx, 6), sat_sub_u32(cy, 9), 18, Color.WHITE)
+}
+
+fn draw_triangle(mut pixmap: Pixmap, x: u32, y: u32, size: u32, color: Color) {
+    let half = size / 2
+    for row in 0..size {
+        let span = if row <= half {
+            row * 2 + 2
+        } else {
+            (size - row) * 2
+        }
+        if span > 0 {
+            fill_rect(mut pixmap, x, y + row, min_u32(span, size), 1, color)
+        }
+    }
+}
+
+fn fill_rect(mut pixmap: Pixmap, x0: u32, y0: u32, w: u32, h: u32, color: Color) {
+    let x1 = min_u32(sat_add_u32(x0, w), pixmap.width)
+    let y1 = min_u32(sat_add_u32(y0, h), pixmap.height)
+    let stride = pixmap.width.to_u64()
+    let y = min_u32(y0, pixmap.height)
+    while y < y1 {
+        let base = y.to_u64() * stride
+        let x = min_u32(x0, pixmap.width)
+        while x < x1 {
+            pixmap.pixels[base + x.to_u64()] = color
+            x += 1
+        }
+        y += 1
+    }
+}
+
+fn blend_rect(mut pixmap: Pixmap, x0: u32, y0: u32, w: u32, h: u32, color: Color) {
+    let x1 = min_u32(sat_add_u32(x0, w), pixmap.width)
+    let y1 = min_u32(sat_add_u32(y0, h), pixmap.height)
+    let stride = pixmap.width.to_u64()
+    let a = color.a.to_u16()
+    let inv = 255 - a
+    let y = min_u32(y0, pixmap.height)
+    while y < y1 {
+        let base = y.to_u64() * stride
+        let x = min_u32(x0, pixmap.width)
+        while x < x1 {
+            let dst = pixmap.pixels[base + x.to_u64()]
+            let r = ((color.r.to_u16() * a + dst.r.to_u16() * inv) / 255).to_u8()
+            let g = ((color.g.to_u16() * a + dst.g.to_u16() * inv) / 255).to_u8()
+            let b = ((color.b.to_u16() * a + dst.b.to_u16() * inv) / 255).to_u8()
+            pixmap.pixels[base + x.to_u64()] = Color.new(r, g, b, 255)
+            x += 1
+        }
+        y += 1
+    }
+}
+
+// Rust `{m:02}` without format specifiers.
+pub fn pad2(n: u64) -> str { if n < 10 { "0$n" } else { "$n" } }
+
+pub fn fmt_time(secs: f64) -> str {
+    let total: u64 = 0
+    if secs.is_finite() && secs >= 0.0 {
+        total = secs.floor().to_u64()
+    }
+    let h = total / 3600
+    let m = (total % 3600) / 60
+    let s = total % 60
+    if h > 0 {
+        "$h:${pad2(m)}:${pad2(s)}"
+    } else {
+        "${pad2(m)}:${pad2(s)}"
+    }
+}
+
+fn draw_text_5x7(mut pixmap: Pixmap, x: u32, y: u32, text: str, color: Color) {
+    let cursor = x
+    for ch in text.chars() {
+        let glyph = glyph_3x5(ascii_upper_scalar(ch))
+        for row in 0..5 {
+            let bits = glyph[row]
+            for col in 0..3 {
+                let shift = (2 - col).to_u8()
+                let mask: u8 = 1 << shift
+                if (bits & mask) != 0 {
+                    fill_rect(mut pixmap, cursor + col, y + row.to_u32(), 1, 1, color)
+                }
+            }
+        }
+        cursor = sat_add_u32(cursor, 4)
+    }
+}
+
+fn glyph_3x5(ch: u32) -> [u8; 5] {
+    match ch {
+        '0' => [0b111, 0b101, 0b101, 0b101, 0b111],
+        '1' => [0b010, 0b110, 0b010, 0b010, 0b111],
+        '2' => [0b111, 0b001, 0b111, 0b100, 0b111],
+        '3' => [0b111, 0b001, 0b111, 0b001, 0b111],
+        '4' => [0b101, 0b101, 0b111, 0b001, 0b001],
+        '5' => [0b111, 0b100, 0b111, 0b001, 0b111],
+        '6' => [0b111, 0b100, 0b111, 0b101, 0b111],
+        '7' => [0b111, 0b001, 0b010, 0b010, 0b010],
+        '8' => [0b111, 0b101, 0b111, 0b101, 0b111],
+        '9' => [0b111, 0b101, 0b111, 0b001, 0b111],
+        ':' => [0b000, 0b010, 0b000, 0b010, 0b000],
+        '/' => [0b001, 0b001, 0b010, 0b100, 0b100],
+        'P' => [0b111, 0b101, 0b111, 0b100, 0b100],
+        'H' => [0b101, 0b101, 0b111, 0b101, 0b101],
+        'D' => [0b110, 0b101, 0b101, 0b101, 0b110],
+        'K' => [0b101, 0b101, 0b110, 0b101, 0b101],
+        _ => [0; 5],
+    }
+}

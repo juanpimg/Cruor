@@ -1,0 +1,78 @@
+namespace megi_net
+
+// Tests for http_date.blood and cache.blood.
+// Ported from crates/net/src/cache.rs unit tests.
+
+fn cache_test_headers(pairs: Vec<(str, str)>) -> Vec<(str, str)> { pairs }
+
+test "cache: parses imf fixdate" {
+    assert http_parse_date("Sun, 06 Nov 1994 08:49:37 GMT") == Option.Some(784111777)
+    assert http_parse_date("Sunday, 06-Nov-94 08:49:37 GMT") == Option.None
+    assert http_parse_date("not a date") == Option.None
+    assert http_parse_date("Sun, 31 Feb 1994 08:49:37 GMT") == Option.None
+    assert http_parse_date("Sun, 06 Nov 1994 08:49:37 UTC") == Option.None
+}
+
+test "cache: rejects years outside the four digit range" {
+    assert http_parse_date("Sun, 06 Nov 999999999999 08:49:37 GMT") == Option.None
+    assert http_parse_date("Sun, 06 Nov 10000 08:49:37 GMT") == Option.None
+    assert http_parse_date("Sun, 06 Nov 999 08:49:37 GMT") == Option.None
+    assert http_parse_date("Sun, 06 Nov 0 08:49:37 GMT") == Option.None
+    // Pre-epoch dates stay rejected; in-range years still parse.
+    assert http_parse_date("Sun, 06 Nov 1000 08:49:37 GMT") == Option.None
+    assert http_parse_date("Sun, 06 Nov 1972 08:49:37 GMT") != Option.None
+    assert http_parse_date("Sun, 06 Nov 9999 08:49:37 GMT") != Option.None
+}
+
+test "cache: cache control directives are parsed" {
+    let now: i64 = 1700000000
+    let headers = cache_test_headers([
+        ("Cache-Control", "public, max-age=60, must-revalidate"),
+        ("ETag", "\"abc\""),
+        ("Vary", "Accept-Encoding, User-Agent"),
+    ])
+    let policy = cache_parse_policy(headers, now)
+    assert policy.max_age() == Option.Some(60)
+    assert policy.must_revalidate()
+    assert !policy.no_cache()
+    assert policy.etag() == Option.Some("\"abc\"")
+    assert policy.vary().accept_encoding()
+    assert policy.vary().user_agent()
+}
+
+test "cache: invalid expires is already expired" {
+    let now: i64 = 1000000
+    for value in ["0", "Sun, 06 Nov 1000 08:49:37 GMT", "not-a-date"] {
+        let headers = cache_test_headers([("Expires", value)])
+        let policy = cache_parse_policy(headers, now)
+        assert policy.explicit_lifetime(now) == Option.Some(0)
+    }
+}
+
+test "cache: no store and vary star are uncacheable" {
+    let now: i64 = 0
+    let no_store = cache_parse_policy(cache_test_headers([("Cache-Control", "no-store")]), now)
+    assert no_store.uncacheable()
+    let vary_star = cache_parse_policy(cache_test_headers([("Vary", "*")]), now)
+    assert vary_star.uncacheable()
+}
+
+test "cache: max age wins over expires and age is subtracted" {
+    let now: i64 = 1000
+    let headers = cache_test_headers([
+        ("Cache-Control", "max-age=100"),
+        ("Expires", "Thu, 01 Jan 1970 00:20:00 GMT"),
+        ("Age", "40"),
+    ])
+    let policy = cache_parse_policy(headers, now)
+    assert policy.explicit_lifetime(now) == Option.Some(100)
+    assert policy.freshness_lifetime(now) == Option.Some(60)
+    assert policy.has_validators() == false
+}
+
+test "cache: no-cache forces revalidation" {
+    let now: i64 = 1000
+    let policy = cache_parse_policy(cache_test_headers([("Cache-Control", "no-cache")]), now)
+    assert policy.requires_revalidation()
+    assert policy.explicit_lifetime(now) == Option.Some(0)
+}

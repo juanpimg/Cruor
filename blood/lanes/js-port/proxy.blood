@@ -1,0 +1,140 @@
+namespace megi_js
+
+// Proxy objects (ES2023 9.5) with get/set/has traps.
+//
+// A Proxy is a heap object tagged .Proxy holding its target and handler.
+// Property access runs the trap when the handler has one and otherwise
+// forwards to the target; own_slot/own_prop forward unconditionally so the
+// untrapped internals (iteration keys, ordinary lookups) keep working.
+
+pub fn Interp.make_proxy(mut ix: Interp, target: Value, handler: Value) -> Value fails { JsError } {
+    let t = match target {
+        .Obj(h) => h,
+        _ => {
+            let err = ix.make_error("TypeError", "Cannot create proxy with a non-object as target")
+            fail JsError.Thrown { value: err }
+        },
+    }
+    let hh = match handler {
+        .Obj(h) => h,
+        _ => {
+            let err = ix.make_error("TypeError", "Cannot create proxy with a non-object as handler")
+            fail JsError.Thrown { value: err }
+        },
+    }
+    let h = ix.alloc_object(Option.None)
+    ix.heap[h].tag = .Proxy
+    ix.heap[h].proxy_target = Option.Some(t)
+    ix.heap[h].proxy_handler = Option.Some(hh)
+    Value.Obj(h)
+}
+
+pub fn Interp.proxy_ctor(mut ix: Interp, args: Vec<Value>) -> Value fails { JsError } {
+    ix.make_proxy(arg(args, 0), arg(args, 1))?
+}
+
+// Proxy.revocable(target, handler) -> { proxy, revoke }
+pub fn Interp.proxy_revocable(mut ix: Interp, args: Vec<Value>) -> Value fails { JsError } {
+    let p = ix.make_proxy(arg(args, 0), arg(args, 1))?
+    let rev = ix.alloc_function([], [], "revoke")
+    ix.heap[rev].bound_target = Option.Some(Value.Builtin(.ProxyRevoke))
+    let bound: Vec<Value> = []
+    bound.push(p.clone())
+    ix.heap[rev].bound_args = bound
+    let out = ix.alloc_object(Option.Some(OBJECT_PROTO))
+    ix.define_data(out, "proxy", p)
+    ix.define_data(out, "revoke", Value.Obj(rev))
+    Value.Obj(out)
+}
+
+fn Interp.proxy_check(ix: Interp, h: u64) -> bool {
+    if ix.heap[h].proxy_revoked {
+        return false
+    }
+    true
+}
+
+fn Interp.proxy_trap(mut ix: Interp, h: u64, trap_name: str) -> Value fails { JsError } {
+    match ix.heap[h].proxy_handler {
+        .Some(hh) => ix.lookup_prop(hh, hh, trap_name)?,
+        .None => Value.Undefined,
+    }
+}
+
+fn Interp.proxy_target(ix: Interp, h: u64) -> Value {
+    match ix.heap[h].proxy_target {
+        .Some(t) => Value.Obj(t),
+        .None => Value.Undefined,
+    }
+}
+
+fn Interp.proxy_handler(ix: Interp, h: u64) -> Value {
+    match ix.heap[h].proxy_handler {
+        .Some(hh) => Value.Obj(hh),
+        .None => Value.Undefined,
+    }
+}
+
+pub fn Interp.proxy_get(mut ix: Interp, h: u64, k: str) -> Value fails { JsError } {
+    if !ix.proxy_check(h) {
+        let err = ix.make_error("TypeError", "Cannot perform 'get' on a proxy that has been revoked")
+        fail JsError.Thrown { value: err }
+    }
+    let target = ix.proxy_target(h)
+    let handler = ix.proxy_handler(h)
+    let trap = ix.proxy_trap(h, "get")?
+    match trap {
+        .Obj(_) | .Builtin(_) => {
+            let call_args: Vec<Value> = []
+            call_args.push(target)
+            call_args.push(Value.Str(k.clone()))
+            call_args.push(Value.Obj(h))
+            ix.call(trap, handler, call_args)?
+        },
+        _ => ix.get_member(target, Value.Str(k.clone()))?,
+    }
+}
+
+pub fn Interp.proxy_set(mut ix: Interp, h: u64, k: str, move item: Value) -> () fails { JsError } {
+    if !ix.proxy_check(h) {
+        let err = ix.make_error("TypeError", "Cannot perform 'set' on a proxy that has been revoked")
+        fail JsError.Thrown { value: err }
+    }
+    let target = ix.proxy_target(h)
+    let handler = ix.proxy_handler(h)
+    let trap = ix.proxy_trap(h, "set")?
+    match trap {
+        .Obj(_) | .Builtin(_) => {
+            let call_args: Vec<Value> = []
+            call_args.push(target)
+            call_args.push(Value.Str(k.clone()))
+            call_args.push(item.clone())
+            call_args.push(Value.Obj(h))
+            let _ = ix.call(trap, handler, call_args)?
+        },
+        _ => ix.set_member(target, Value.Str(k.clone()), item)?,
+    }
+}
+
+pub fn Interp.proxy_has(mut ix: Interp, h: u64, k: str) -> bool fails { JsError } {
+    if !ix.proxy_check(h) {
+        let err = ix.make_error("TypeError", "Cannot perform 'has' on a proxy that has been revoked")
+        fail JsError.Thrown { value: err }
+    }
+    let target = ix.proxy_target(h)
+    let handler = ix.proxy_handler(h)
+    let trap = ix.proxy_trap(h, "has")?
+    match trap {
+        .Obj(_) | .Builtin(_) => {
+            let call_args: Vec<Value> = []
+            call_args.push(target)
+            call_args.push(Value.Str(k.clone()))
+            let r = ix.call(trap, handler, call_args)?
+            Value.truthy(r)
+        },
+        _ => match target {
+            .Obj(t) => ix.has_prop(t, k),
+            _ => false,
+        },
+    }
+}

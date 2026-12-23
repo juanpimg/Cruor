@@ -1,0 +1,305 @@
+namespace megi
+
+// Selector parsing: compounds, attribute selectors and combinator lists.
+
+// ---------- selector atoms ----------
+
+fn read_ident(s: str, start: u64) -> (str, u64) {
+    let n = s.len()
+    let i = start
+    while i < n {
+        let b = s.byte(i)
+        if b == 92 {
+            i = i + 1
+            if i < n { i = i + 1 }
+        } else if is_ident_char(b) {
+            i = i + 1
+        } else {
+            break
+        }
+    }
+    (s[start..i].clone(), i)
+}
+
+fn attr_op_of(b: u8) -> AttrOp {
+    match b {
+        126 => .Includes,
+        124 => .DashMatch,
+        94 => .Prefix,
+        36 => .Suffix,
+        42 => .Substring,
+        61 => .Equals,
+        _ => .Exists,
+    }
+}
+
+// Reads an attribute value at `start`: quoted (with `\x` escapes) or the run of
+// non-space bytes up to the closing bracket.
+fn read_attr_value(s: str, start: u64) -> (str, u64) {
+    let n = s.len()
+    if start >= n { return ("", start) }
+    let quote = s.byte(start)
+    if quote == 34 || quote == 39 {
+        let out = std.bytes.Bytes.new()
+        let i = start + 1
+        while i < n {
+            let c = s.byte(i)
+            if c == 92 && i + 1 < n {
+                out.push_byte(s.byte(i + 1))
+                i = i + 2
+            } else if c == quote {
+                i = i + 1
+                break
+            } else {
+                out.push_byte(c)
+                i = i + 1
+            }
+        }
+        return (out.to_str() catch { std.Malformed { .. } => "" }, i)
+    }
+    let i = start
+    while i < n && !is_space(s.byte(i)) {
+        i = i + 1
+    }
+    (s[start..i].clone(), i)
+}
+
+// `start` points at `[`. Malformed contents yield an attribute selector with an
+// empty name, which never matches.
+fn parse_attr_selector(s: str, start: u64) -> (AttrSelector, u64) {
+    let n = s.len()
+    let after = skip_block(s, start, 91, 93)
+    let end = if after > start + 1 && after <= n && s.byte(after - 1) == 93 {
+        after - 1
+    } else {
+        after
+    }
+    let content = s[start + 1..end]
+    let name = ""
+    let op = AttrOp.Exists
+    let value = ""
+    let ci = false
+    let ok = false
+    let i = skip_ws(content, 0)
+    let ident = read_ident(content, i)
+    if ident.0 != "" {
+        name = ascii_lower(ident.0)
+        ok = true
+        i = skip_ws(content, ident.1)
+        if i < content.len() {
+            let b = content.byte(i)
+            if b == 61 || b == 126 || b == 124 || b == 94 || b == 36 || b == 42 {
+                op = attr_op_of(b)
+                i = i + 1
+                if b != 61 {
+                    if i < content.len() && content.byte(i) == 61 {
+                        i = i + 1
+                    } else {
+                        ok = false
+                    }
+                }
+                if ok {
+                    i = skip_ws(content, i)
+                    let parsed = read_attr_value(content, i)
+                    value = parsed.0
+                    i = skip_ws(content, parsed.1)
+                    if i < content.len() && (content.byte(i) == 105 || content.byte(i) == 73) {
+                        ci = true
+                        i = i + 1
+                    }
+                }
+            }
+        }
+    }
+    if !ok {
+        return (AttrSelector { name: "", op: AttrOp.Exists, value: "", case_insensitive: false }, after)
+    }
+    (AttrSelector { name, op, value, case_insensitive: ci }, after)
+}
+// ---------- compounds and selectors ----------
+
+fn parse_compound(s: str, start: u64) -> (Compound, u64, bool) {
+    let tag = ""
+    let id = ""
+    let classes: Vec<str> = []
+    let attrs: Vec<AttrSelector> = []
+    let pseudos: Vec<Pseudo> = []
+    let nots: Vec<Compound> = []
+    let has_pseudo_element = false
+    let ok = false
+    let n = s.len()
+    let i = start
+    if i < n {
+        let b = s.byte(i)
+        if b == 42 {
+            ok = true
+            i = i + 1
+        } else if is_ident_start(b) {
+            let ident = read_ident(s, i)
+            ok = true
+            tag = ident.0
+            i = ident.1
+        }
+    }
+    while i < n {
+        let b = s.byte(i)
+        if b == 46 {
+            let ident = read_ident(s, i + 1)
+            if ident.0 != "" {
+                classes.push(ident.0)
+                ok = true
+            }
+            i = ident.1
+        } else if b == 35 {
+            let ident = read_ident(s, i + 1)
+            if ident.0 != "" {
+                id = ident.0
+                ok = true
+            }
+            i = ident.1
+        } else if b == 91 {
+            let attr = parse_attr_selector(s, i)
+            attrs.push(attr.0)
+            i = attr.1
+            ok = true
+        } else if b == 58 {
+            ok = true
+            i = i + 1
+            let double = false
+            if i < n && s.byte(i) == 58 {
+                double = true
+                i = i + 1
+            }
+            let ident = read_ident(s, i)
+            let name = ascii_lower(ident.0)
+            i = ident.1
+            let has_arg = false
+            let arg = ""
+            if i < n && s.byte(i) == 40 {
+                let parsed = read_paren_arg(s, i)
+                arg = parsed.0
+                i = parsed.1
+                has_arg = true
+            }
+            if double {
+                has_pseudo_element = true
+            } else if name == "first-child" && !has_arg {
+                pseudos.push(Pseudo.FirstChild)
+            } else if name == "last-child" && !has_arg {
+                pseudos.push(Pseudo.LastChild)
+            } else if name == "only-child" && !has_arg {
+                pseudos.push(Pseudo.OnlyChild)
+            } else if name == "first-of-type" && !has_arg {
+                pseudos.push(Pseudo.FirstOfType)
+            } else if name == "last-of-type" && !has_arg {
+                pseudos.push(Pseudo.LastOfType)
+            } else if name == "nth-child" && has_arg {
+                let anb = parse_anb(arg)
+                if anb.2 {
+                    pseudos.push(Pseudo.NthChild { a: anb.0, b: anb.1 })
+                } else {
+                    pseudos.push(Pseudo.Never)
+                }
+            } else if name == "not" && has_arg {
+                let inner = parse_compound(arg, skip_ws(arg, 0))
+                let after = skip_ws(arg, inner.1)
+                if inner.2 && after >= arg.len() {
+                    nots.push(inner.0)
+                } else {
+                    pseudos.push(Pseudo.Never)
+                }
+            } else if name == "before" || name == "after" || name == "first-line" || name == "first-letter" {
+                has_pseudo_element = true
+            } else {
+                // Dynamic state (:hover, :focus, ...) and unknown pseudo-classes
+                // can never be observed in a static render.
+                pseudos.push(Pseudo.Never)
+            }
+        } else {
+            break
+        }
+    }
+    (Compound { tag, id, classes, attrs, pseudos, nots, has_pseudo_element }, i, ok)
+}
+
+fn parse_selector(text: str) -> Selector {
+    let parts: Vec<Compound> = []
+    let combinators: Vec<Combinator> = []
+    let n = text.len()
+    let i = skip_ws(text, 0)
+    // 0 = none (descendant), 1 = child, 2 = adjacent, 3 = sibling.
+    let pending_kind: u8 = 0
+    let pending_set = false
+    while i < n {
+        let compound = parse_compound(text, i)
+        let head = compound.0
+        let rest = compound.1
+        let ok = compound.2
+        if !ok {
+            // Junk byte: skip it, keep any pending combinator.
+            i = i + 1
+        } else {
+            if parts.len() > 0 {
+                if pending_set && pending_kind == 1 {
+                    combinators.push(Combinator.Child)
+                } else if pending_set && pending_kind == 2 {
+                    combinators.push(Combinator.Adjacent)
+                } else if pending_set && pending_kind == 3 {
+                    combinators.push(Combinator.Sibling)
+                } else {
+                    combinators.push(Combinator.Descendant)
+                }
+            }
+            parts.push(head)
+            pending_kind = 0
+            pending_set = false
+            i = skip_ws(text, rest)
+            if i < n {
+                let b = text.byte(i)
+                if b == 62 {
+                    pending_kind = 1
+                    pending_set = true
+                    i = skip_ws(text, i + 1)
+                } else if b == 43 {
+                    pending_kind = 2
+                    pending_set = true
+                    i = skip_ws(text, i + 1)
+                } else if b == 126 {
+                    pending_kind = 3
+                    pending_set = true
+                    i = skip_ws(text, i + 1)
+                }
+            }
+        }
+    }
+    Selector { parts, combinators }
+}
+
+fn push_selector(mut out: Vec<Selector>, raw: str) {
+    let text = raw.trim()
+    if text == "" { return }
+    let sel = parse_selector(text)
+    if sel.parts.len() > 0 { out.push(sel) }
+}
+
+fn parse_selector_list(text: str) -> Vec<Selector> {
+    let out: Vec<Selector> = []
+    let n = text.len()
+    let start: u64 = 0
+    let depth: u64 = 0
+    let i: u64 = 0
+    while i < n {
+        let b = text.byte(i)
+        if b == 40 || b == 91 {
+            depth = depth + 1
+        } else if b == 41 || b == 93 {
+            if depth > 0 { depth = depth - 1 }
+        } else if b == 44 && depth == 0 {
+            push_selector(mut out, text[start..i])
+            start = i + 1
+        }
+        i = i + 1
+    }
+    if start < n { push_selector(mut out, text[start..n]) }
+    out
+}

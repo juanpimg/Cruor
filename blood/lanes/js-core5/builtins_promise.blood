@@ -1,0 +1,345 @@
+namespace js
+
+// Promises: a microtask queue drained when the script finishes, with
+// resolve/reject/then/catch/finally and the Promise constructor plus
+// all/race. There are no timers, so callbacks run in FIFO order right after
+// the script, never mid-statement.
+
+pub struct PromiseReaction {
+    pub on_ok: Value,
+    pub on_err: Value,
+    pub child: u64,
+    // Promise.prototype.finally: runs before the outcome is forwarded.
+    pub finally_cb: Value,
+}
+
+pub struct Microtask {
+    pub on_ok: Value,
+    pub on_err: Value,
+    pub value: Value,
+    pub rejected: bool,
+    pub child: u64,
+    pub finally_cb: Value,
+}
+
+const PROMISE_PENDING: u64 = 0
+const PROMISE_FULFILLED: u64 = 1
+const PROMISE_REJECTED: u64 = 2
+
+// Actions stored on native promise callbacks (HeapObj.promise_action).
+const ACT_RESOLVE: u64 = 1
+const ACT_REJECT: u64 = 2
+const ACT_COLLECT: u64 = 3
+
+fn Interp.is_promise(ix: Interp, v: Value) -> Option<u64> {
+    match v {
+        .Obj(h) => {
+            if ix.heap[h].tag == .Promise {
+                Option.Some(h)
+            } else {
+                Option.None
+            }
+        },
+        _ => Option.None,
+    }
+}
+
+fn Interp.is_callable(ix: Interp, v: Value) -> bool {
+    match v {
+        .Obj(h) => ix.heap[h].tag == .Func,
+        .Builtin(_) => true,
+        _ => false,
+    }
+}
+
+fn Interp.promise_settle(mut ix: Interp, h: u64, state: u64, value: Value) {
+    if ix.heap[h].promise_state != PROMISE_PENDING {
+        return
+    }
+    ix.heap[h].promise_state = state
+    ix.heap[h].promise_value = value.clone()
+    let reactions = ix.heap[h].promise_reactions.clone()
+    for r in reactions {
+        ix.enqueue_reaction(r, state, value.clone())
+    }
+}
+
+fn Interp.enqueue_reaction(mut ix: Interp, r: PromiseReaction, state: u64, value: Value) {
+    ix.jobs.push(Microtask {
+        on_ok: r.on_ok.clone(),
+        on_err: r.on_err.clone(),
+        value: value.clone(),
+        rejected: state == PROMISE_REJECTED,
+        child: r.child,
+        finally_cb: r.finally_cb.clone(),
+    })
+}
+
+// Resolve a promise with a value; promise values are adopted, so a chain
+// waits for them (the synchronous subset still settles immediately).
+fn Interp.promise_resolve(mut ix: Interp, h: u64, value: Value) {
+    if ix.heap[h].promise_state != PROMISE_PENDING {
+        return
+    }
+    match ix.is_promise(value.clone()) {
+        .Some(ph) => {
+            if ph == h {
+                let err = ix.make_error("Chaining cycle detected")
+                ix.promise_settle(h, PROMISE_REJECTED, err)
+                return
+            }
+            let state = ix.heap[ph].promise_state
+            if state == PROMISE_PENDING {
+                ix.heap[ph].promise_reactions.push(PromiseReaction { on_ok: Value.Undefined, on_err: Value.Undefined, child: h, finally_cb: Value.Undefined })
+            } else {
+                ix.promise_settle(h, state, ix.heap[ph].promise_value.clone())
+            }
+        },
+        .None => ix.promise_settle(h, PROMISE_FULFILLED, value),
+    }
+}
+
+fn Interp.promise_then(mut ix: Interp, this_v: Value, args: Vec<Value>) -> Value fails { JsError } {
+    let ph = match ix.is_promise(this_v) {
+        .Some(h) => h,
+        .None => return Value.Undefined,
+    }
+    let child = ix.alloc_promise()
+    let r = PromiseReaction { on_ok: arg(args, 0), on_err: arg(args, 1), child, finally_cb: Value.Undefined }
+    let state = ix.heap[ph].promise_state
+    ix.heap[ph].promise_reactions.push(r.clone())
+    if state != PROMISE_PENDING {
+        ix.enqueue_reaction(r, state, ix.heap[ph].promise_value.clone())
+    }
+    Value.Obj(child)
+}
+
+fn Interp.promise_catch(mut ix: Interp, this_v: Value, args: Vec<Value>) -> Value fails { JsError } {
+    let forwarded: Vec<Value> = []
+    forwarded.push(Value.Undefined)
+    forwarded.push(arg(args, 0))
+    ix.promise_then(this_v, forwarded)?
+}
+
+fn Interp.promise_finally(mut ix: Interp, this_v: Value, args: Vec<Value>) -> Value fails { JsError } {
+    let ph = match ix.is_promise(this_v) {
+        .Some(h) => h,
+        .None => return Value.Undefined,
+    }
+    let child = ix.alloc_promise()
+    let r = PromiseReaction { on_ok: Value.Undefined, on_err: Value.Undefined, child, finally_cb: arg(args, 0) }
+    let state = ix.heap[ph].promise_state
+    ix.heap[ph].promise_reactions.push(r.clone())
+    if state != PROMISE_PENDING {
+        ix.enqueue_reaction(r, state, ix.heap[ph].promise_value.clone())
+    }
+    Value.Obj(child)
+}
+
+fn Interp.promise_resolve_builtin(mut ix: Interp, args: Vec<Value>) -> Value {
+    let v = arg(args, 0)
+    match ix.is_promise(v.clone()) {
+        .Some(h) => Value.Obj(h),
+        .None => {
+            let h = ix.alloc_promise()
+            ix.promise_settle(h, PROMISE_FULFILLED, v)
+            Value.Obj(h)
+        },
+    }
+}
+
+fn Interp.promise_reject_builtin(mut ix: Interp, args: Vec<Value>) -> Value {
+    let h = ix.alloc_promise()
+    ix.promise_settle(h, PROMISE_REJECTED, arg(args, 0))
+    Value.Obj(h)
+}
+
+// Native callback object: no body, only the action fields read by
+// Interp.call. `collector` is stored in `env` for ACT_COLLECT.
+fn Interp.make_promise_cb(mut ix: Interp, action: u64, target: Option<u64>, index: u64, collector: u64) -> Value {
+    let f = ix.make_function([], [], "")
+    match f {
+        .Obj(h) => {
+            ix.heap[h].promise_action = action
+            ix.heap[h].promise_target = target
+            ix.heap[h].promise_index = index
+            ix.heap[h].env = collector
+        },
+        _ => {},
+    }
+    f
+}
+
+// new Promise(executor): the executor runs synchronously with resolve and
+// reject callbacks; a throw rejects the promise.
+fn Interp.promise_ctor(mut ix: Interp, args: Vec<Value>) -> Value fails { JsError } {
+    let h = ix.alloc_promise()
+    let executor = arg(args, 0)
+    let res = ix.make_promise_cb(ACT_RESOLVE, Option.Some(h), 0, 0)
+    let rej = ix.make_promise_cb(ACT_REJECT, Option.Some(h), 0, 0)
+    let cargs: Vec<Value> = []
+    cargs.push(res)
+    cargs.push(rej)
+    let outcome: Result<Value, Value> = try {
+        Result.Ok(ix.call(executor, Value.Undefined, cargs)?)
+    } catch {
+        JsError.Thrown { value } => Result.Err(value),
+    }
+    match outcome {
+        .Ok(_) => {},
+        .Err(e) => ix.promise_settle(h, PROMISE_REJECTED, e),
+    }
+    Value.Obj(h)
+}
+
+fn Interp.collect_item(mut ix: Interp, col: u64, idx: u64, v: Value) {
+    if idx < ix.heap[col].items.len() {
+        ix.heap[col].items[idx] = v.clone()
+    }
+    if ix.heap[col].promise_state > 0 {
+        ix.heap[col].promise_state -= 1
+    }
+    if ix.heap[col].promise_state == 0 {
+        let items = ix.heap[col].items.clone()
+        let arr = ix.alloc_array(items)
+        match ix.heap[col].promise_target {
+            .Some(t) => ix.promise_resolve(t, Value.Obj(arr)),
+            .None => {},
+        }
+    }
+}
+
+fn Interp.promise_all(mut ix: Interp, args: Vec<Value>) -> Value {
+    let result = ix.alloc_promise()
+    let items = ix.iter_values(arg(args, 0))
+    let col = ix.alloc_object(Option.Some(OBJECT_PROTO))
+    for _ in 0..items.len() {
+        ix.heap[col].items.push(Value.Undefined)
+    }
+    ix.heap[col].promise_state = items.len()
+    ix.heap[col].promise_target = Option.Some(result)
+    if items.len() == 0 {
+        let empty: Vec<Value> = []
+        let arr = ix.alloc_array(empty)
+        ix.promise_resolve(result, Value.Obj(arr))
+        return Value.Obj(result)
+    }
+    for i in 0..items.len() {
+        let v = items[i].clone()
+        match ix.is_promise(v.clone()) {
+            .Some(ph) => {
+                let state = ix.heap[ph].promise_state
+                if state == PROMISE_REJECTED {
+                    ix.promise_settle(result, PROMISE_REJECTED, ix.heap[ph].promise_value.clone())
+                    return Value.Obj(result)
+                } else if state == PROMISE_FULFILLED {
+                    ix.collect_item(col, i, ix.heap[ph].promise_value.clone())
+                } else {
+                    let ok = ix.make_promise_cb(ACT_COLLECT, Option.None, i, col)
+                    let err = ix.make_promise_cb(ACT_REJECT, Option.Some(result), 0, 0)
+                    let dummy = ix.alloc_promise()
+                    ix.heap[ph].promise_reactions.push(PromiseReaction { on_ok: ok, on_err: err, child: dummy, finally_cb: Value.Undefined })
+                }
+            },
+            .None => ix.collect_item(col, i, v),
+        }
+    }
+    Value.Obj(result)
+}
+
+fn Interp.promise_race(mut ix: Interp, args: Vec<Value>) -> Value {
+    let result = ix.alloc_promise()
+    let items = ix.iter_values(arg(args, 0))
+    for i in 0..items.len() {
+        let v = items[i].clone()
+        match ix.is_promise(v.clone()) {
+            .Some(ph) => {
+                let ok = ix.make_promise_cb(ACT_RESOLVE, Option.Some(result), 0, 0)
+                let err = ix.make_promise_cb(ACT_REJECT, Option.Some(result), 0, 0)
+                let dummy = ix.alloc_promise()
+                let r = PromiseReaction { on_ok: ok, on_err: err, child: dummy, finally_cb: Value.Undefined }
+                ix.heap[ph].promise_reactions.push(r.clone())
+                let state = ix.heap[ph].promise_state
+                if state != PROMISE_PENDING {
+                    ix.enqueue_reaction(r, state, ix.heap[ph].promise_value.clone())
+                }
+            },
+            .None => {
+                ix.promise_settle(result, PROMISE_FULFILLED, v)
+                return Value.Obj(result)
+            },
+        }
+    }
+    Value.Obj(result)
+}
+
+// Runs a native promise callback (resolve/reject/collect) instead of a body.
+fn Interp.run_promise_callback(mut ix: Interp, h: u64, v: Value) -> Value {
+    let action = ix.heap[h].promise_action
+    let target = ix.heap[h].promise_target
+    if action == ACT_RESOLVE {
+        match target {
+            .Some(t) => ix.promise_resolve(t, v),
+            .None => {},
+        }
+    } else if action == ACT_REJECT {
+        match target {
+            .Some(t) => ix.promise_settle(t, PROMISE_REJECTED, v),
+            .None => {},
+        }
+    } else if action == ACT_COLLECT {
+        let col = ix.heap[h].env
+        let idx = ix.heap[h].promise_index
+        ix.collect_item(col, idx, v)
+    }
+    Value.Undefined
+}
+
+fn Interp.run_job(mut ix: Interp, job: Microtask) {
+    // finally's callback runs first; its throw rejects the child.
+    let fin = job.finally_cb.clone()
+    if ix.is_callable(fin.clone()) {
+        let fout: Result<Value, Value> = try {
+            Result.Ok(ix.call(fin, Value.Undefined, [])?)
+        } catch {
+            JsError.Thrown { value } => Result.Err(value),
+        }
+        match fout {
+            .Ok(_) => {},
+            .Err(e) => {
+                ix.promise_settle(job.child, PROMISE_REJECTED, e)
+                return
+            },
+        }
+    }
+    let cb = if job.rejected { job.on_err.clone() } else { job.on_ok.clone() }
+    if !ix.is_callable(cb.clone()) {
+        if job.rejected {
+            ix.promise_settle(job.child, PROMISE_REJECTED, job.value.clone())
+        } else {
+            ix.promise_resolve(job.child, job.value.clone())
+        }
+        return
+    }
+    let outcome: Result<Value, Value> = try {
+        let cargs: Vec<Value> = []
+        cargs.push(job.value.clone())
+        Result.Ok(ix.call(cb, Value.Undefined, cargs)?)
+    } catch {
+        JsError.Thrown { value } => Result.Err(value),
+    }
+    match outcome {
+        .Ok(v) => ix.promise_resolve(job.child, v),
+        .Err(e) => ix.promise_settle(job.child, PROMISE_REJECTED, e),
+    }
+}
+
+// Run queued microtasks until the queue is empty; jobs enqueued by a callback
+// run after the ones already queued (breadth first).
+pub fn Interp.drain_jobs(mut ix: Interp) {
+    while ix.job_head < ix.jobs.len() {
+        let job = ix.jobs[ix.job_head].clone()
+        ix.job_head += 1
+        ix.run_job(job)
+    }
+}

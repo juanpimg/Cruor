@@ -1,0 +1,191 @@
+namespace megi_css
+
+// Parser tests, ported 1:1 from crates/css/src/parser/chunk3.rs (8 tests) and
+// crates/css/src/lib/chunk2.rs (`test_parse_stylesheet_and_declarations`).
+//
+// Deviation: Rust `panic!` in the `else` arm of a `let ... else` becomes
+// `assert false` (Blood traps are not catchable; the same post-condition is
+// checked).
+
+priv fn max_rule_depth(rules: [Rule]) -> u64 {
+    let best: u64 = 0
+    for rule in rules {
+        let depth = match rule {
+            .Style(style) => 1 + max_rule_depth(style.child_rules),
+            .At(_) => 1,
+        }
+        if depth > best {
+            best = depth
+        }
+    }
+    best
+}
+
+test "test_parse_stylesheet_and_declarations" {
+    let css = """
+            body > div.main {
+                color: red !important;
+                background-color: blue;
+            }
+            @media screen {
+                p { font-size: 14px; }
+            }
+        """
+    let stylesheet = parse_stylesheet(css)
+    assert stylesheet.rules.len() == 2
+
+    match stylesheet.rules[0].clone() {
+        .Style(rule) => {
+            assert rule.declarations.len() == 2
+            assert rule.declarations[0].name == "color"
+            assert rule.declarations[0].important
+            assert rule.declarations[1].name == "background-color"
+            assert !rule.declarations[1].important
+        }
+        .At(_) => assert false,
+    }
+
+    match stylesheet.rules[1].clone() {
+        .At(at) => {
+            assert at.name == "media"
+            assert at.block.is_some()
+        }
+        .Style(_) => assert false,
+    }
+}
+
+test "string_serialization_keeps_escapes_inside_the_string" {
+    let declarations = parse_list_of_declarations(r#"content: "a\"b";"#)
+    assert declarations[0].raw_value == r#""a\"b""#
+}
+
+test "excessive_rule_nesting_is_capped" {
+    // Unbounded `a{a{a{...` recursion (#1412) used to blow the stack with
+    // ~26k levels. A moderate 200 levels parses, but the tree must be capped.
+    let input = "${std.text.repeat("a{", 200)}color:red${std.text.repeat("}", 200)}"
+    let sheet = parse_stylesheet(input)
+    assert max_rule_depth(sheet.rules) <= MAX_RULE_NESTING
+
+    // The issue's exact shape: ~200 KB of `a{` used to abort the process.
+    let huge = "${std.text.repeat("a{", 100_000)}color:red${std.text.repeat("}", 100_000)}"
+    let huge_sheet = parse_stylesheet(huge)
+    assert max_rule_depth(huge_sheet.rules) <= MAX_RULE_NESTING
+}
+
+test "nesting_cap_keeps_sibling_rules_and_declarations" {
+    // Past the cap the deep block is dropped, but outer declarations and later
+    // siblings must still parse: the cap is a bound, not a whole-sheet abort.
+    let deep = "${std.text.repeat("a{", 100)}color:blue${std.text.repeat("}", 100)}"
+    let input = "a{color:red}${deep} b{color:green}"
+    let sheet = parse_stylesheet(input)
+    let rules = sheet.rules
+    assert rules.len() >= 2
+    let first = match rules[0].clone() {
+        .Style(style) => style,
+        .At(_) => {
+            assert false
+            return
+        }
+    }
+    assert first.declarations[0].name == "color"
+}
+
+test "invalid_star_hack_declaration_keeps_following_top_level_rules" {
+    // The legacy IE star hack `*zoom:1` is an invalid declaration browsers
+    // ignore; it must not make following top-level rules nested children.
+    let sheet = parse_stylesheet(".cf{*zoom:1} .list{list-style-type:none}")
+    assert sheet.rules.len() == 2
+    let second = match sheet.rules[1].clone() {
+        .Style(style) => style,
+        .At(_) => {
+            assert false
+            return
+        }
+    }
+    let found = false
+    for decl in second.declarations {
+        if decl.name == "list-style-type" {
+            found = true
+        }
+    }
+    assert found
+    assert second.child_rules.len() == 0
+}
+
+test "parses_keyframes_frames_and_offsets" {
+    let sheet = parse_stylesheet(
+        "@keyframes fade { from { opacity: 0 } 50%, 75% { opacity: 0.5 } to { opacity: 1 } }",
+    )
+    assert sheet.keyframes.len() == 1
+    let rule = sheet.keyframes[0].clone()
+    assert rule.name == "fade"
+    assert rule.frames.len() == 3
+    assert vec_eq_f32(rule.frames[0].offsets, [0.0])
+    assert vec_eq_f32(rule.frames[1].offsets, [0.5, 0.75])
+    assert vec_eq_f32(rule.frames[2].offsets, [1.0])
+    assert rule.frames[0].declarations[0].name == "opacity"
+}
+
+test "keyframes_are_forgiving_and_webkit_prefixed" {
+    let sheet = parse_stylesheet(
+        "@-webkit-keyframes spin { bogus { opacity: 1 } 0% { opacity: 0 } to { opacity: 1 } }",
+    )
+    assert sheet.keyframes.len() == 1
+    assert sheet.keyframes[0].frames.len() == 2
+    assert vec_eq_f32(sheet.keyframes[0].frames[0].offsets, [0.0])
+    // A rule without a block or name is not a keyframes rule.
+    let no_block = parse_stylesheet("@keyframes none")
+    assert no_block.keyframes.is_empty()
+    let no_name = parse_stylesheet("@keyframes { from { opacity: 0 } }")
+    assert no_name.keyframes.is_empty()
+    // Out-of-range percentages are invalid selectors and are skipped.
+    let bad = parse_stylesheet("@keyframes bad { 120% { opacity: 0 } }")
+    assert bad.keyframes.is_empty()
+}
+
+test "nested_block_values_parse_like_their_serialized_text" {
+    let sheet = parse_stylesheet(
+        "@media screen and (min-width: 10px) { a { color: red } b:hover { color: blue } }",
+    )
+    let at = match sheet.rules[0].clone() {
+        .At(at) => at,
+        .Style(_) => {
+            assert false
+            return
+        }
+    }
+    let values = match at.block {
+        .Some(block) => block.values,
+        .None => {
+            assert false
+            return
+        }
+    }
+    let direct = parse_stylesheet_from_values(values)
+    let round_trip = parse_stylesheet(serialize_component_values(values))
+    assert Stylesheet.equals(direct, round_trip)
+    assert direct.rules.len() == 2
+}
+
+test "functions_and_nested_blocks_round_trip" {
+    let sheet = parse_stylesheet(
+        "@supports (display: grid) { .a:not(.b, .c) { width: calc(50% - 2px) } }",
+    )
+    let at = match sheet.rules[0].clone() {
+        .At(at) => at,
+        .Style(_) => {
+            assert false
+            return
+        }
+    }
+    let values = match at.block {
+        .Some(block) => block.values,
+        .None => {
+            assert false
+            return
+        }
+    }
+    let direct = parse_stylesheet_from_values(values)
+    let round_trip = parse_stylesheet(serialize_component_values(values))
+    assert Stylesheet.equals(direct, round_trip)
+}

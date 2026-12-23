@@ -1,0 +1,113 @@
+namespace megi_bench
+
+// Command-line interface for the benchmark runner.
+// Ported from crates/bench/src/cli.rs (no external crates in either language).
+
+// Help text printed by `bench --help` and on argument errors.
+pub const USAGE: str = "usage: bench [options]\n\n  --json              emit machine-readable JSON instead of the human table\n  --scale <factor>    scale every synthetic workload (default 1.0; e.g. 0.25)\n  --iterations <n>    timed runs per benchmark (default 5; heavy cases cap at 3)\n  --warmup <n>        untimed warm-up runs per benchmark (default 1; heavy cases cap at 1)\n  --filter <text>     only run benchmarks whose `group/name` contains <text>\n  --list              list the registered benchmark names and exit\n  -h, --help          show this help\n\nExamples:\n  cargo run --release -p megi-bench\n  cargo run --release -p megi-bench -- --json --scale 0.5\n  ./tools/bench.sh --filter html\n"
+
+// Parsed command line: either run the suite or handle an informational flag.
+pub enum Parsed {
+    Run(Options),
+    Help,
+    List,
+}
+
+// Upper bounds for CLI flags so they cannot overflow generator arithmetic,
+// allocate absurd buffers, or loop forever (#1200).
+priv const MAX_SCALE: f64 = 64.0
+priv const MAX_ITERATIONS: u64 = 10000
+priv const MAX_WARMUP: u64 = 1000
+
+// Benchmark suite options shared by the runner and the benchmark registry.
+pub struct Options {
+    pub json: bool,
+    pub scale: f64,
+    pub iterations: u64,
+    pub warmup: u64,
+    pub filter: Option<str>,
+}
+
+pub fn Options.default() -> Options {
+    Options {
+        json: false,
+        scale: 1.0,
+        iterations: 5,
+        warmup: 1,
+        filter: .None,
+    }
+}
+
+// Parses `args` (without the program name).
+//
+// Returns an error message for unknown flags or malformed values; callers are
+// expected to print `USAGE` alongside it.
+pub fn Options.parse(args: Vec<str>) -> Result<Parsed, str> {
+    let opts = Options.default()
+    let i: u64 = 0
+    while i < args.len() {
+        let arg = args[i]
+        if arg == "--json" {
+            opts.json = true
+        } else if arg == "--list" {
+            return .Ok(Parsed.List)
+        } else if arg == "-h" || arg == "--help" {
+            return .Ok(Parsed.Help)
+        } else if arg == "--scale" {
+            if i + 1 >= args.len() {
+                return .Err("--scale requires a value")
+            }
+            i += 1
+            let raw = args[i]
+            let value: f64 = match (try std.num.parse_f64(raw)) {
+                .Ok(parsed) => parsed,
+                .Err(_) => return .Err("invalid --scale value: $raw"),
+            }
+            if std.f64.is_nan(value) || std.f64.is_infinite(value)
+                || value <= 0.0 || value > MAX_SCALE {
+                return .Err("--scale must be a positive number <= ${MAX_SCALE}, got $raw")
+            }
+            opts.scale = value
+        } else if arg == "--iterations" {
+            if i + 1 >= args.len() {
+                return .Err("--iterations requires a value")
+            }
+            i += 1
+            let raw = args[i]
+            let value: u64 = match (try std.num.parse_u64(raw)) {
+                .Ok(parsed) => parsed,
+                .Err(_) => return .Err("invalid --iterations value: $raw"),
+            }
+            if value == 0 || value > MAX_ITERATIONS {
+                return .Err("--iterations must be between 1 and ${MAX_ITERATIONS}, got $raw")
+            }
+            opts.iterations = value
+        } else if arg == "--warmup" {
+            if i + 1 >= args.len() {
+                return .Err("--warmup requires a value")
+            }
+            i += 1
+            let raw = args[i]
+            let value: u64 = match (try std.num.parse_u64(raw)) {
+                .Ok(parsed) => parsed,
+                .Err(_) => return .Err("invalid --warmup value: $raw"),
+            }
+            // #1685: --warmup 0 would let cold-start noise into measurements;
+            // require at least one untimed run, mirroring --iterations.
+            if value == 0 || value > MAX_WARMUP {
+                return .Err("--warmup must be between 1 and ${MAX_WARMUP}, got $raw")
+            }
+            opts.warmup = value
+        } else if arg == "--filter" {
+            if i + 1 >= args.len() {
+                return .Err("--filter requires a value")
+            }
+            i += 1
+            opts.filter = .Some(args[i])
+        } else {
+            return .Err("unknown argument: $arg")
+        }
+        i += 1
+    }
+    .Ok(Parsed.Run(opts))
+}

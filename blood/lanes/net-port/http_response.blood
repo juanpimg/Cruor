@@ -1,0 +1,199 @@
+namespace megi_net
+
+// Buffered HTTP/1.1 response parsing: head, framing (Content-Length /
+// chunked / close-delimited) and response metadata.
+// Ported from crates/net/src/http/response.rs and the ConnReader half of
+// http/chunked.rs, over an in-memory buffer instead of a socket.
+
+fn http_find_header_end(input: Vec<u8>) -> Option<u64> {
+    if input.len() < 4 {
+        return Option.None
+    }
+    let i: u64 = 0
+    while i + 4 <= input.len() {
+        if input[i] == 13 && input[i + 1] == 10 && input[i + 2] == 13 && input[i + 3] == 10 {
+            return Option.Some(i + 4)
+        }
+        i += 1
+    }
+    Option.None
+}
+
+// Parses one buffered response. Returns the response and the number of input
+// bytes consumed (head + body), so a caller can parse pipelined responses.
+pub fn http_parse_response(
+    input: Vec<u8>,
+    url: Url,
+    options: HttpOptions,
+) -> (HttpResponse, u64) fails { NetError } {
+    let head_end = match http_find_header_end(input.clone()) {
+        .Some(end) => end,
+        .None => {
+            if input.len() > options.max_header_bytes {
+                fail NetError.HeadersTooLarge
+            }
+            fail NetError.InvalidResponse("connection closed before response headers completed")
+        }
+    }
+    if head_end > options.max_header_bytes {
+        fail NetError.HeadersTooLarge
+    }
+    let head_bytes: Vec<u8> = []
+    let i: u64 = 0
+    while i < head_end {
+        head_bytes.push(input[i])
+        i += 1
+    }
+    let head = http_parse_head_verbose(head_bytes)?
+    let headers = head.headers.clone()
+    let rest: Vec<u8> = []
+    let j = head_end
+    while j < input.len() {
+        rest.push(input[j])
+        j += 1
+    }
+    let status = head.status
+    if (status >= 100 && status < 200) || status == 204 || status == 304 {
+        let response = HttpResponse {
+            status,
+            reason: head.reason.clone(),
+            headers: headers.clone(),
+            body: [],
+            final_url: url.clone(),
+            content_range: Option.None,
+            accept_ranges: false,
+            trailers: [],
+        }
+        return (response, head_end)
+    }
+    let codings = http_transfer_codings(headers.clone())?
+    let chunked = codings.0
+    let body: Vec<u8> = []
+    let trailers: Vec<(str, str)> = []
+    let consumed = head_end
+    if chunked {
+        let reader = HttpChunkedReader.new(rest)
+        let decoded = reader.read_chunked(options.max_response_bytes, options.max_header_bytes)?
+        body = decoded.0
+        trailers = decoded.1
+        consumed = head_end + HttpChunkedReader.position(reader)
+    } else {
+        match http_content_length(headers.clone())? {
+            .Some(length) => {
+                if length > options.max_response_bytes {
+                    fail NetError.ResponseTooLarge
+                }
+                if rest.len() < length {
+                    fail NetError.BodyIncomplete
+                }
+                let k: u64 = 0
+                while k < length {
+                    body.push(rest[k])
+                    k += 1
+                }
+                consumed = head_end + length
+            }
+            .None => {
+                if rest.len() > options.max_response_bytes {
+                    fail NetError.ResponseTooLarge
+                }
+                for b in rest {
+                    body.push(b)
+                }
+                consumed = input.len()
+            }
+        }
+    }
+    // Transfer codings before chunked (gzip/deflate/br) need the compression
+    // module, which is not part of this lane (NOTES.md).
+    if codings.1.len() > 0 {
+        fail NetError.Unsupported("transfer coding decoding (compression) is not ported")
+    }
+    if body.len() > options.max_response_bytes {
+        fail NetError.ResponseTooLarge
+    }
+    let content_range: Option<ContentRange> = match http_header_value(headers.clone(), "content-range") {
+        .Some(value) => ContentRange.parse(value),
+        .None => Option.None,
+    }
+    let response = HttpResponse {
+        status,
+        reason: head.reason,
+        headers,
+        body,
+        final_url: url,
+        content_range,
+        accept_ranges: false,
+        trailers,
+    }
+    let accept_ranges = http_accept_ranges(response.headers.clone())
+    response.accept_ranges = accept_ranges
+    (response, consumed)
+}
+
+// Decodes a Content-Encoding body. Without the compression module only
+// identity / absent encodings are possible; anything else is unsupported.
+pub fn http_decode_response_body(
+    headers: Vec<(str, str)>,
+    body: Vec<u8>,
+    decode_encodings: bool,
+    max_response_bytes: u64,
+) -> Vec<u8> fails { NetError } {
+    if !decode_encodings {
+        return body
+    }
+    let value = match http_header_value(headers, "content-encoding") {
+        .Some(v) => v,
+        .None => return body,
+    }
+    let coding = ContentEncoding.parse(value)?
+    let decoded = match coding {
+        .Identity => body,
+        _ => fail NetError.Unsupported("content-encoding decoding (compression) is not ported"),
+    }
+    let _ = max_response_bytes
+    decoded
+}
+
+// Response accessors and Accept-Ranges parsing (moved from http.blood to
+// honour the 500-line cap).
+
+pub fn HttpResponse.header(r: HttpResponse, name: str) -> Option<str> {
+    http_header_value(r.headers, name)
+}
+
+pub fn HttpResponse.content_type(r: HttpResponse) -> Option<str> {
+    r.header("content-type")
+}
+
+pub fn HttpResponse.is_success(r: HttpResponse) -> bool {
+    r.status >= 200 && r.status < 300
+}
+
+pub fn HttpResponse.is_partial(r: HttpResponse) -> bool {
+    r.status == 206
+}
+
+pub fn HttpResponse.accept_ranges_header(r: HttpResponse) -> Option<str> {
+    r.header("accept-ranges")
+}
+
+// Parses the last valid Referrer-Policy token (WHATWG Referrer Policy §5).
+pub fn HttpResponse.referrer_policy(r: HttpResponse) -> Option<ReferrerPolicy> {
+    ReferrerPolicy.from_headers(r.headers)
+}
+
+// True when the server advertised `Accept-Ranges: bytes`.
+pub fn http_accept_ranges(headers: Vec<(str, str)>) -> bool {
+    for pair in headers {
+        if !std.text.eq_ignore_ascii_case(pair.0, "accept-ranges") {
+            continue
+        }
+        for token in pair.1.split(",") {
+            if std.text.eq_ignore_ascii_case(token.trim(), "bytes") {
+                return true
+            }
+        }
+    }
+    false
+}

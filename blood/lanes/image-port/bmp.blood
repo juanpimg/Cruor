@@ -1,0 +1,327 @@
+namespace megi_image
+
+// BMP (Windows Bitmap) decoding: uncompressed and bit-field pixel arrays.
+// Ported from crates/image/src/bmp/mod.rs.
+//
+// Accepted: BITMAPCOREHEADER (12), BITMAPINFOHEADER (40), V2/V3 (52/56),
+// V4 (108) and V5 (124); 1/4/8-bit paletted, 16 (5-5-5 or bit fields),
+// 24 and 32-bit BGRA; BI_RGB and BI_BITFIELDS; bottom-up and top-down rows.
+// RLE bitmaps and embedded JPEG/PNG payloads are typed UnsupportedFeature.
+//
+// 32-bit BI_RGB bitmaps have a fourth "reserved" byte that most encoders
+// write as zero; if every alpha byte is zero the image is treated as opaque,
+// otherwise the alpha channel is honoured.
+
+// One parsed DIB header plus the pixel-array geometry.
+pub struct BmpDib {
+    pub width: u32,
+    pub height: u32,
+    pub top_down: bool,
+    pub bits_per_pixel: u16,
+    pub compression: u32,
+    pub palette: Vec<[u8; 3]>,
+    pub red_mask: u32,
+    pub green_mask: u32,
+    pub blue_mask: u32,
+    pub alpha_mask: u32,
+    pub has_alpha_mask: bool,
+    pub pixel_offset: u64,
+}
+
+// Bytes rounded up to a multiple of `unit` (integer div_ceil).
+pub fn round_up(value: u64, unit: u64) -> u64 {
+    (value + unit - 1) / unit * unit
+}
+
+// Row stride of a bitmap: rows are padded to a 4-byte boundary.
+pub fn bmp_row_stride(bits_per_pixel: u16, width: u32) -> u64 {
+    round_up(width.to_u64() * bits_per_pixel.to_u64(), 32) / 8
+}
+
+fn bmp_u8_at(bytes: [u8], at: u64, context: str) -> u8 fails { ImageError } {
+    if at >= bytes.len() {
+        fail ImageError.Truncated { context }
+    }
+    bytes[at]
+}
+
+fn bmp_u16le(bytes: [u8], at: u64) -> u16 fails { ImageError } {
+    let low = bmp_u8_at(bytes, at, "bmp header")?.to_u16()
+    let high = bmp_u8_at(bytes, at + 1, "bmp header")?.to_u16()
+    low | (high << 8)
+}
+
+fn bmp_u32le(bytes: [u8], at: u64) -> u32 fails { ImageError } {
+    let low = bmp_u16le(bytes, at)?.to_u32()
+    let high = bmp_u16le(bytes, at + 2)?.to_u32()
+    low | (high << 16)
+}
+
+fn bmp_i32le(bytes: [u8], at: u64) -> i32 fails { ImageError } {
+    bmp_u32le(bytes, at)?.to_i32()
+}
+
+// Absolute value of an i32 as u32 (`i32.MIN` maps to 2^31).
+fn bmp_i32_abs(value: i32) -> u32 {
+    if value < 0 {
+        (0 - value.to_i64()).to_u64().to_u32()
+    } else {
+        value.to_u32()
+    }
+}
+
+// Decodes a complete `BM` file.
+pub fn decode_bmp(bytes: [u8], limits: PngLimits) -> RgbaImage fails { ImageError } {
+    if !starts_with_bytes(bytes, b"BM") {
+        fail ImageError.InvalidSignature
+    }
+    if bytes.len() < 14 {
+        fail ImageError.Truncated { context: "bmp file header" }
+    }
+    let pixel_offset = bmp_u32le(bytes, 10)?.to_u64()
+    let dib = decode_dib(bytes, 14, limits, pixel_offset, false)?
+    return composite_bmp(bytes, dib)?
+}
+
+// Decodes the DIB of an ICO entry (no `BM` file header, doubled height).
+//
+// The ICO height field counts the XOR bitmap *and* the AND mask, so the
+// visible height is half of it. The AND mask after the pixel array marks
+// transparent pixels for icons that carry no alpha channel.
+pub fn decode_ico_dib(bytes: [u8], limits: PngLimits) -> RgbaImage fails { ImageError } {
+    let dib = decode_dib(bytes, 0, limits, 0, true)?
+    let image = composite_bmp(bytes, dib)?
+    // The AND mask is 1 bit per pixel, rows padded to 32 bits, after the XOR data.
+    let stride = round_up(dib.width.to_u64(), 32) / 8
+    let xor_len = bmp_row_stride(dib.bits_per_pixel, dib.width) * dib.height.to_u64()
+    let mask_start = dib.pixel_offset + xor_len
+    if dib.bits_per_pixel == 32 && bmp_image_has_alpha(image) {
+        // A real alpha channel: the mask is redundant (and often zero).
+        return image
+    }
+    let row: u64 = 0
+    while row < dib.height.to_u64() {
+        let source_row = if dib.top_down { row } else { dib.height.to_u64() - 1 - row }
+        let base = mask_start + source_row * stride
+        let column: u64 = 0
+        while column < dib.width.to_u64() {
+            let at = base + column / 8
+            if at >= bytes.len() {
+                fail ImageError.Truncated { context: "ico and mask" }
+            }
+            let byte = bytes[at]
+            let transparent = ((byte >> (7 - (column % 8).to_u32())) & 1) == 1
+            if transparent {
+                image.data[(row * dib.width.to_u64() + column) * 4 + 3] = 0
+            }
+            column += 1
+        }
+        row += 1
+    }
+    image
+}
+
+// True when any pixel carries a non-zero alpha byte.
+fn bmp_image_has_alpha(image: RgbaImage) -> bool {
+    let i: u64 = 3
+    while i < image.data.len() {
+        if image.data[i] != 0 {
+            return true
+        }
+        i += 4
+    }
+    false
+}
+
+// Parses the DIB header at `start` and validates it against `limits`.
+//
+// `pixel_offset` is the file-header offset of the pixel array (0 when the
+// caller starts the pixel data right after the palette, as ICO does).
+// `double_height` halves the declared ICO height.
+fn decode_dib(bytes: [u8], start: u64, limits: PngLimits, pixel_offset: u64, double_height: bool) -> BmpDib fails { ImageError } {
+    let header_size = bmp_u32le(bytes, start)?.to_u64()
+    let width: u32 = 0
+    let raw_height: i32 = 0
+    let bits_per_pixel: u16 = 0
+    let compression: u32 = 0
+    let colors_used: u32 = 0
+    let palette_entry_len: u64 = 0
+    let is_info_header = header_size == 40 || header_size == 52 || header_size == 56 || header_size == 108 || header_size == 124
+    if header_size == 12 {
+        width = bmp_u16le(bytes, start + 4)?.to_u32()
+        // The core header's height is unsigned; carried as i32 like the info header.
+        raw_height = bmp_u16le(bytes, start + 6)?.to_i32()
+        let _planes = bmp_u16le(bytes, start + 8)?
+        bits_per_pixel = bmp_u16le(bytes, start + 10)?
+        palette_entry_len = 3
+    } else if is_info_header {
+        let signed_width = bmp_i32le(bytes, start + 4)?
+        raw_height = bmp_i32le(bytes, start + 8)?
+        let _planes = bmp_u16le(bytes, start + 12)?
+        bits_per_pixel = bmp_u16le(bytes, start + 14)?
+        compression = bmp_u32le(bytes, start + 16)?
+        let _image_size = bmp_u32le(bytes, start + 20)?
+        let _x_ppm = bmp_u32le(bytes, start + 24)?
+        let _y_ppm = bmp_u32le(bytes, start + 28)?
+        colors_used = bmp_u32le(bytes, start + 32)?
+        let _important = bmp_u32le(bytes, start + 36)?
+        if signed_width <= 0 {
+            fail ImageError.InvalidDimensions {
+                width: if signed_width < 0 { 0 } else { signed_width.to_u32() },
+                height: bmp_i32_abs(raw_height),
+            }
+        }
+        width = signed_width.to_u32()
+        palette_entry_len = 4
+    } else {
+        if header_size == 64 {
+            fail ImageError.UnsupportedFeature { feature: "bmp os/2 v2 header" }
+        }
+        fail ImageError.UnsupportedFeature { feature: "bmp dib header size" }
+    }
+    let top_down = raw_height < 0
+    let magnitude = bmp_i32_abs(raw_height).to_u64()
+    let height = if double_height { magnitude / 2 } else { magnitude }
+    if width == 0 || height == 0 {
+        fail ImageError.InvalidDimensions { width, height: height.to_u32() }
+    }
+    if width > limits.max_dimension || height > limits.max_dimension.to_u64() {
+        let largest = if width.to_u64() > height { width.to_u64() } else { height }
+        fail ImageError.LimitExceeded {
+            what: "bmp dimension",
+            limit: limits.max_dimension.to_u64(),
+            actual: largest,
+        }
+    }
+    let pixels = width.to_u64() * height
+    if pixels > limits.max_pixels {
+        fail ImageError.LimitExceeded { what: "bmp pixels", limit: limits.max_pixels, actual: pixels }
+    }
+    let valid_bpp = bits_per_pixel == 1 || bits_per_pixel == 4 || bits_per_pixel == 8 || bits_per_pixel == 16 || bits_per_pixel == 24 || bits_per_pixel == 32
+    if !valid_bpp {
+        fail ImageError.UnsupportedFeature { feature: "bmp bit depth" }
+    }
+    if compression != 0 && compression != 3 {
+        if compression == 1 || compression == 2 {
+            fail ImageError.UnsupportedFeature { feature: "bmp rle compression" }
+        } else if compression == 4 {
+            fail ImageError.UnsupportedFeature { feature: "bmp embedded jpeg" }
+        } else if compression == 5 {
+            fail ImageError.UnsupportedFeature { feature: "bmp embedded png" }
+        }
+        fail ImageError.UnsupportedFeature { feature: "bmp compression" }
+    }
+    if compression == 3 && bits_per_pixel != 16 && bits_per_pixel != 32 {
+        fail ImageError.InvalidData { reason: "BI_BITFIELDS requires 16 or 32 bits per pixel" }
+    }
+
+    // Palette entries follow the header (and, for BI_BITFIELDS on a 40-byte
+    // header, the masks).
+    let cursor = start + header_size
+    let mut masks = default_bmp_masks(bits_per_pixel)
+    if header_size >= 108 {
+        // V4/V5 header: masks live inside the header at offsets 40..56.
+        masks = BmpMasks {
+            red: bmp_u32le(bytes, start + 40)?,
+            green: bmp_u32le(bytes, start + 44)?,
+            blue: bmp_u32le(bytes, start + 48)?,
+            alpha: bmp_u32le(bytes, start + 52)?,
+            has_alpha: bmp_u32le(bytes, start + 52)? != 0,
+        }
+    } else if compression == 3 {
+        masks = BmpMasks {
+            red: bmp_u32le(bytes, cursor)?,
+            green: bmp_u32le(bytes, cursor + 4)?,
+            blue: bmp_u32le(bytes, cursor + 8)?,
+            alpha: 0,
+            has_alpha: false,
+        }
+        cursor += 12
+        if header_size >= 56 {
+            masks.alpha = bmp_u32le(bytes, cursor)?
+            masks.has_alpha = masks.alpha != 0
+            cursor += 4
+        }
+    }
+
+    let palette: Vec<[u8; 3]> = []
+    if bits_per_pixel <= 8 {
+        let bits = bits_per_pixel.to_u64()
+        let max_entries = 1u64 << bits
+        let entries = if colors_used == 0 {
+            max_entries
+        } else {
+            let used = colors_used.to_u64()
+            if used < max_entries { used } else { max_entries }
+        }
+        let entry: u64 = 0
+        while entry < entries {
+            let b = if cursor < bytes.len() { bytes[cursor] } else { 0 }
+            let g = if cursor + 1 < bytes.len() { bytes[cursor + 1] } else { 0 }
+            let r = if cursor + 2 < bytes.len() { bytes[cursor + 2] } else { 0 }
+            cursor += 3
+            if palette_entry_len == 4 {
+                cursor += 1
+            }
+            // Stored BGR, exposed RGB.
+            palette.push([r, g, b])
+            entry += 1
+        }
+    }
+
+    let effective_offset = if pixel_offset == 0 { cursor } else { pixel_offset }
+    BmpDib {
+        width,
+        height: height.to_u32(),
+        top_down,
+        bits_per_pixel,
+        compression,
+        palette,
+        red_mask: masks.red,
+        green_mask: masks.green,
+        blue_mask: masks.blue,
+        alpha_mask: masks.alpha,
+        has_alpha_mask: masks.has_alpha,
+        pixel_offset: effective_offset,
+    }
+}
+
+// Channel masks of a 16/32-bit direct-colour bitmap.
+struct BmpMasks { red: u32, green: u32, blue: u32, alpha: u32, has_alpha: bool }
+
+// Default masks: 5-5-5 for 16-bit BI_RGB, BGRA byte order otherwise.
+fn default_bmp_masks(bits_per_pixel: u16) -> BmpMasks {
+    if bits_per_pixel == 16 {
+        BmpMasks { red: 0x7C00, green: 0x03E0, blue: 0x001F, alpha: 0, has_alpha: false }
+    } else if bits_per_pixel == 32 {
+        BmpMasks { red: 0x00FF_0000, green: 0x0000_FF00, blue: 0x0000_00FF, alpha: 0xFF00_0000, has_alpha: true }
+    } else {
+        BmpMasks { red: 0, green: 0, blue: 0, alpha: 0, has_alpha: false }
+    }
+}
+
+// Number of trailing zero bits of a u32.
+fn bmp_trailing_zeros(value: u32) -> u32 {
+    if value == 0 {
+        return 32
+    }
+    let v = value
+    let count = 0u32
+    while v & 1 == 0 {
+        count = count + 1
+        v = v >> 1
+    }
+    count
+}
+
+// Extracts a channel value scaled to 0..=255.
+fn bmp_channel(value: u32, mask: u32) -> u8 {
+    if mask == 0 {
+        return 0
+    }
+    let shift = bmp_trailing_zeros(mask)
+    let raw = (value & mask) >> shift
+    let max = mask >> shift
+    // Scale to 8 bits rounding, so 5-bit 31 becomes 255.
+    ((raw.to_u64() * 255 + max.to_u64() / 2) / max.to_u64()).to_u8()
+}

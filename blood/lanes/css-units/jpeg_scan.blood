@@ -1,0 +1,214 @@
+namespace megi
+
+// JPEG scan decoding (ITU T.81 F.2): baseline Huffman MCUs, restart
+// intervals, dequantization, IDCT placement and the final RGBA8 expansion.
+
+// Zigzag index -> natural coefficient index (T.81 Figure A.6).
+const JPEG_ZIGZAG: [u8; 64] = [
+    0, 1, 8, 16, 9, 2, 3, 10, 17, 24, 32, 25, 18, 11, 4, 5,
+    12, 19, 26, 33, 40, 48, 41, 34, 27, 20, 13, 6, 7, 14, 21, 28,
+    35, 42, 49, 56, 57, 50, 43, 36, 29, 22, 15, 23, 30, 37, 44, 51,
+    58, 59, 52, 45, 38, 31, 39, 46, 53, 60, 61, 54, 47, 55, 62, 63,
+]
+
+// Parses one SOS header and decodes its entropy-coded MCUs into the frame
+// planes. Returns the position of the marker that ends the scan.
+priv fn jpeg_scan(data: [u8], start: u64, mut fr: JpegFrame, huff: JpegHuff, quant: [u16]) -> u64 fails { Bad } {
+    let p = start
+    if p >= data.len() { fail Bad { at: p } }
+    let ns = data[p].to_u64()
+    p += 1
+    if ns < 1 || ns > fr.ncomp || p + ns * 2 + 3 > data.len() { fail Bad { at: start } }
+    let order: [u64; 4] = [0; 4]
+    let i: u64 = 0
+    while i < ns {
+        let cs = data[p + i * 2]
+        let td = (data[p + i * 2 + 1] >> 4).to_u64()
+        let ta = (data[p + i * 2 + 1] & 15).to_u64()
+        if td > 3 || ta > 3 || !huff.used[td] || !huff.used[ta + 4] { fail Bad { at: p + i * 2 + 1 } }
+        let ci = jpeg_comp_index(fr, cs)?
+        let j: u64 = 0
+        while j < i {
+            if order[j] == ci { fail Bad { at: p + i * 2 } }
+            j += 1
+        }
+        order[i] = ci
+        fr.comps[ci].dc = td
+        fr.comps[ci].ac = ta
+        fr.comps[ci].pred = 0
+        fr.comps[ci].seen = true
+        i += 1
+    }
+    p += ns * 2
+    let ss = data[p]
+    let se = data[p + 1]
+    let ahal = data[p + 2]
+    // Baseline sequential: spectral selection 0..63, no successive approximation.
+    if ss != 0 || se != 63 || ahal != 0 { fail Bad { at: p } }
+    p += 3
+    let br = jpeg_bits_new()
+    br.pos = p
+    let total: u64 = 0
+    if ns > 1 {
+        total = fr.mcu_x * fr.mcu_y
+    } else {
+        let ci = order[0]
+        let cw = (fr.width * fr.comps[ci].h + fr.max_h - 1) / fr.max_h
+        let ch = (fr.height * fr.comps[ci].v + fr.max_v - 1) / fr.max_v
+        total = ((cw + 7) / 8) * ((ch + 7) / 8)
+    }
+    let mcu: u64 = 0
+    let rst: u64 = 0
+    while mcu < total {
+        if fr.restart > 0 && mcu > 0 && mcu % fr.restart == 0 {
+            if !jpeg_bits_restart(mut br, data, rst) { fail Bad { at: br.pos } }
+            rst = (rst + 1) % 8
+            let r: u64 = 0
+            while r < ns {
+                fr.comps[order[r]].pred = 0
+                r += 1
+            }
+        }
+        if ns > 1 {
+            let i: u64 = 0
+            while i < ns {
+                let ci = order[i]
+                let by: u64 = 0
+                while by < fr.comps[ci].v {
+                    let bx: u64 = 0
+                    while bx < fr.comps[ci].h {
+                        let pw = mcu % fr.mcu_x * fr.comps[ci].h + bx
+                        let ph = mcu / fr.mcu_x * fr.comps[ci].v + by
+                        jpeg_block(data, mut fr, huff, quant, ci, mut br, pw, ph)?
+                        bx += 1
+                    }
+                    by += 1
+                }
+                i += 1
+            }
+        } else {
+            let ci = order[0]
+            let cw = (fr.width * fr.comps[ci].h + fr.max_h - 1) / fr.max_h
+            let bw8 = (cw + 7) / 8
+            let pw = mcu % bw8
+            let ph = mcu / bw8
+            jpeg_block(data, mut fr, huff, quant, ci, mut br, pw, ph)?
+        }
+        mcu += 1
+    }
+    br.pos
+}
+
+// Decodes one 8x8 block: DC differential, AC run-length pairs, dequantization
+// in zigzag order, then IDCT into the component plane at (bx, by).
+priv fn jpeg_block(data: [u8], mut fr: JpegFrame, huff: JpegHuff, quant: [u16], ci: u64, mut br: JpegBits, bx: u64, by: u64) fails { Bad } {
+    let coef: [i64; 64] = [0; 64]
+    let dc_ti = fr.comps[ci].dc
+    let ac_ti = fr.comps[ci].ac + 4
+    let tq = fr.comps[ci].tq
+    let cat = jpeg_huff_decode(huff, dc_ti, mut br, data)?
+    if cat > 16 { fail Bad { at: br.pos } }
+    let diff = jpeg_extend(jpeg_bits_get(mut br, data, cat)?, cat)
+    fr.comps[ci].pred += diff
+    let dc = fr.comps[ci].pred
+    coef[0] = dc * quant[tq * 64].to_i64()
+    let k: u64 = 1
+    while k < 64 {
+        let rs = jpeg_huff_decode(huff, ac_ti, mut br, data)?
+        let s = rs & 15
+        let r = rs >> 4
+        if s == 0 {
+            if r != 15 { break }
+            k += 16
+        } else {
+            k += r
+            if k > 63 { fail Bad { at: br.pos } }
+            let v = jpeg_extend(jpeg_bits_get(mut br, data, s)?, s)
+            coef[JPEG_ZIGZAG[k].to_u64()] = v * quant[tq * 64 + k].to_i64()
+            k += 1
+        }
+    }
+    let px = jpeg_idct(coef)
+    let stride = fr.comps[ci].stride
+    let at = by * 8 * stride + bx * 8
+    let yy: u64 = 0
+    while yy < 8 {
+        let xx: u64 = 0
+        while xx < 8 {
+            fr.comps[ci].plane[at + yy * stride + xx] = px[yy * 8 + xx]
+            xx += 1
+        }
+        yy += 1
+    }
+}
+
+// Samples a component at full-resolution (x, y). Subsampled components are
+// upsampled bilinearly at pixel centres, the same triangle filter libjpeg
+// uses for its "fancy" 2:1 upsampling; edges replicate.
+priv fn jpeg_sample(fr: JpegFrame, ci: u64, x: u64, y: u64) -> u8 {
+    let h = fr.comps[ci].h
+    let v = fr.comps[ci].v
+    let stride = fr.comps[ci].stride
+    if h == fr.max_h && v == fr.max_v {
+        return fr.comps[ci].plane[y * stride + x]
+    }
+    let cw = (fr.width * h + fr.max_h - 1) / fr.max_h
+    let ch = (fr.height * v + fr.max_v - 1) / fr.max_v
+    let ux = (x.to_f64() + 0.5) * h.to_f64() / fr.max_h.to_f64() - 0.5
+    let uy = (y.to_f64() + 0.5) * v.to_f64() / fr.max_v.to_f64() - 0.5
+    let cx = if ux < 0.0 { 0.0 } else { ux }
+    let cy = if uy < 0.0 { 0.0 } else { uy }
+    let x0 = cx.floor().to_u64()
+    let y0 = cy.floor().to_u64()
+    let fx = cx - x0.to_f64()
+    let fy = cy - y0.to_f64()
+    let x1 = if x0 + 1 < cw { x0 + 1 } else { x0 }
+    let y1 = if y0 + 1 < ch { y0 + 1 } else { y0 }
+    let p = fr.comps[ci].plane.view_of()
+    let top = p[y0 * stride + x0].to_f64() * (1.0 - fx) + p[y0 * stride + x1].to_f64() * fx
+    let bot = p[y1 * stride + x0].to_f64() * (1.0 - fx) + p[y1 * stride + x1].to_f64() * fx
+    (top * (1.0 - fy) + bot * fy + 0.5).to_u8()
+}
+
+// Expands the component planes into tight RGBA8 rows (grayscale or YCbCr),
+// applying the EXIF orientation.
+priv fn jpeg_output(fr: JpegFrame) -> Image fails { Bad } {
+    let c: u64 = 0
+    while c < fr.ncomp {
+        if !fr.comps[c].seen { fail Bad { at: 0 } }
+        c += 1
+    }
+    let dims = jpeg_orient_dims(fr.orientation, fr.width, fr.height)
+    let ow = dims.0
+    let oh = dims.1
+    let out = zero_rgba(ow, oh)
+    let y: u64 = 0
+    while y < oh {
+        let x: u64 = 0
+        while x < ow {
+            let src = jpeg_orient_source(fr.orientation, x, y, fr.width, fr.height)
+            let sx = src.0
+            let sy = src.1
+            let di = (y * ow + x) * 4
+            if fr.ncomp == 1 {
+                let g = jpeg_sample(fr, 0, sx, sy)
+                out[di] = g
+                out[di + 1] = g
+                out[di + 2] = g
+                out[di + 3] = 255
+            } else {
+                // JFIF YCbCr to RGB (T.81 K.1 / JFIF 1.02), rounded.
+                let yy = jpeg_sample(fr, 0, sx, sy).to_f64()
+                let cb = jpeg_sample(fr, 1, sx, sy).to_f64() - 128.0
+                let cr = jpeg_sample(fr, 2, sx, sy).to_f64() - 128.0
+                out[di] = (yy + 1.402 * cr + 0.5).to_u8()
+                out[di + 1] = (yy - 0.344136 * cb - 0.714136 * cr + 0.5).to_u8()
+                out[di + 2] = (yy + 1.772 * cb + 0.5).to_u8()
+                out[di + 3] = 255
+            }
+            x += 1
+        }
+        y += 1
+    }
+    Image { width: ow, height: oh, pixels: out }
+}

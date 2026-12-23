@@ -1,0 +1,331 @@
+namespace megi_svg
+
+// Presentation style state and the SVG/CSS cascade for one element.
+// Ported from crates/svg/src/document/style.rs.
+
+// A paint value: solid colour, gradient/pattern reference or explicit none.
+@derive(Copy, Eq)
+pub enum Paint {
+    None,
+    Solid(Color),
+    // Resolved to the inherited `color` once the whole style is applied (#1276).
+    CurrentColor,
+    Gradient(u32),
+    Pattern(u32),
+}
+
+// Inheritable presentation state.
+pub struct Style {
+    // Inherited `color` property, used to resolve `currentColor` (#1276).
+    pub color: Color,
+    // `display: none` skips the whole subtree (#37).
+    pub display: bool,
+    // Inherited `visibility`; a `visible` descendant still paints (#37).
+    pub visibility: bool,
+    pub fill: Paint,
+    pub stroke: Paint,
+    pub fill_opacity: f32,
+    pub stroke_opacity: f32,
+    pub stroke_width: f32,
+    pub linecap: LineCap,
+    pub linejoin: LineJoin,
+    pub miter_limit: f32,
+    pub fill_rule: FillRule,
+    pub clip_path: Option<str>,
+    pub mask: Option<str>,
+    pub filter: Option<str>,
+    pub font_family: Option<str>,
+    pub font_size: Option<f32>,
+    pub font_weight: Option<u16>,
+    pub font_style: Option<str>,
+    pub letter_spacing: Option<f32>,
+    pub text_anchor: Option<str>,
+}
+
+pub fn Style.default() -> Style {
+    Style {
+        color: Color.BLACK,
+        display: true,
+        visibility: true,
+        fill: Paint.Solid(Color.BLACK),
+        stroke: Paint.None,
+        fill_opacity: 1.0,
+        stroke_opacity: 1.0,
+        stroke_width: 1.0,
+        linecap: LineCap.Butt,
+        linejoin: LineJoin.Miter,
+        miter_limit: 4.0,
+        fill_rule: FillRule.NonZero,
+        clip_path: Option.None,
+        mask: Option.None,
+        filter: Option.None,
+        font_family: Option.None,
+        font_size: Option.None,
+        font_weight: Option.None,
+        font_style: Option.None,
+        letter_spacing: Option.None,
+        text_anchor: Option.None,
+    }
+}
+
+// Clears the effect properties that do not inherit (`clip-path`, `mask`,
+// `filter`): descendants see them only through the active-effect stack (#2301).
+pub fn Style.clear_non_inherited_effects(mut s: Style) {
+    s.clip_path = Option.None
+    s.mask = Option.None
+    s.filter = Option.None
+}
+
+pub fn Style.font_family(s: Style) -> Option<str> { s.font_family }
+
+pub fn Style.font_size(s: Style) -> Option<f32> { s.font_size }
+
+pub fn Style.font_weight(s: Style) -> Option<u16> { s.font_weight }
+
+pub fn Style.font_style(s: Style) -> Option<str> { s.font_style }
+
+pub fn Style.letter_spacing(s: Style) -> Option<f32> { s.letter_spacing }
+
+// Resolves `currentColor` paints against the inherited `color` (#1276).
+pub fn Style.resolve_current_color(mut s: Style) {
+    if s.fill == Paint.CurrentColor {
+        s.fill = Paint.Solid(s.color)
+    }
+    if s.stroke == Paint.CurrentColor {
+        s.stroke = Paint.Solid(s.color)
+    }
+}
+
+// Applies, in cascade order, presentation attributes, matching `<style>`
+// rules (specificity then source order) and the inline `style` attribute
+// (highest priority).
+pub fn Style.apply(
+    mut s: Style,
+    t: XmlDoc,
+    element: u64,
+    rules: Vec<StyleRule>,
+    ancestors: Vec<u64>,
+    gradients: Map<str, u32>,
+    patterns: Map<str, u32>,
+    mut selector_budget: SelectorBudget,
+) fails { SvgError } {
+    for name in presentation_properties() {
+        match t.attribute(element, name) {
+            .Some(value) => s.apply_declaration(name, value, gradients, patterns),
+            .None => {}
+        }
+    }
+    let matched = matching_declarations(
+        rules,
+        t,
+        element,
+        ancestors,
+        mut selector_budget,
+    )?
+    for i in 0..matched.len() {
+        let declaration = matched[i]
+        s.apply_declaration(declaration.name, declaration.value, gradients, patterns)
+    }
+    match t.attribute(element, "style") {
+        .Some(inline) => {
+            for declaration in parse_declarations(inline) {
+                s.apply_declaration(
+                    declaration.name,
+                    declaration.value,
+                    gradients,
+                    patterns,
+                )
+            }
+        }
+        .None => {}
+    }
+}
+
+// Applies one presentation/CSS declaration to this style.
+pub fn Style.apply_declaration(
+    mut s: Style,
+    name: str,
+    value: str,
+    gradients: Map<str, u32>,
+    patterns: Map<str, u32>,
+) {
+    if name == "color" {
+        match parse_color(value) {
+            .Some(color) => s.color = color,
+            .None => {}
+        }
+    } else if name == "display" {
+        s.display = !eq_ignore_ascii_case(value.trim(), "none")
+    } else if name == "visibility" {
+        let lower = ascii_lower(value.trim())
+        // #1657: `inherit` keeps the parent's value (the child style was cloned).
+        if lower == "inherit" {
+            // keep
+        } else if lower == "visible" {
+            s.visibility = true
+        } else {
+            s.visibility = false // hidden | collapse
+        }
+    } else if name == "fill" {
+        s.fill = parse_paint(value, gradients, patterns)
+    } else if name == "stroke" {
+        s.stroke = parse_paint(value, gradients, patterns)
+    } else if name == "fill-opacity" {
+        match parse_opacity(value) {
+            .Some(opacity) => s.fill_opacity = opacity,
+            .None => {}
+        }
+    } else if name == "stroke-opacity" {
+        match parse_opacity(value) {
+            .Some(opacity) => s.stroke_opacity = opacity,
+            .None => {}
+        }
+    } else if name == "stroke-width" {
+        match parse_length(.Some(value), 0.0) {
+            .Some(width) => {
+                if width.is_finite() && width >= 0.0 {
+                    s.stroke_width = width
+                }
+            }
+            .None => {}
+        }
+    } else if name == "stroke-linecap" {
+        let lower = ascii_lower(value)
+        s.linecap = if lower == "round" {
+            LineCap.Round
+        } else if lower == "square" {
+            LineCap.Square
+        } else {
+            LineCap.Butt
+        }
+    } else if name == "stroke-linejoin" {
+        let lower = ascii_lower(value)
+        s.linejoin = if lower == "round" {
+            LineJoin.Round
+        } else if lower == "bevel" {
+            LineJoin.Bevel
+        } else {
+            LineJoin.Miter
+        }
+    } else if name == "stroke-miterlimit" {
+        match (try std.num.parse_f32(value.trim())) {
+            .Ok(limit) => {
+                if limit.is_finite() && limit >= 1.0 {
+                    s.miter_limit = limit
+                }
+            }
+            .Err(_) => {}
+        }
+    } else if name == "fill-rule" {
+        s.fill_rule = if eq_ignore_ascii_case(value, "evenodd") {
+            FillRule.EvenOdd
+        } else {
+            FillRule.NonZero
+        }
+    } else if name == "clip-path" {
+        s.clip_path = parse_url_reference(value)
+    } else if name == "mask" {
+        s.mask = parse_url_reference(value)
+    } else if name == "filter" {
+        s.filter = parse_url_reference(value)
+    } else if name == "font-family" {
+        s.font_family = .Some(value.trim().clone())
+    } else if name == "font-size" {
+        match parse_length(.Some(value), 16.0) {
+            .Some(size) => {
+                if size.is_finite() && size > 0.0 {
+                    s.font_size = .Some(size)
+                }
+            }
+            .None => {}
+        }
+    } else if name == "font-weight" {
+        let lower = ascii_lower(value.trim())
+        let weight: u16 = if lower == "bold" {
+            700
+        } else if lower == "normal" {
+            400
+        } else {
+            (std.num.parse_u64(lower) ?? 400).to_u16()
+        }
+        s.font_weight = .Some(weight)
+    } else if name == "font-style" {
+        s.font_style = .Some(value.trim().clone())
+    } else if name == "letter-spacing" {
+        match parse_length(.Some(value), 0.0) {
+            .Some(spacing) => {
+                if spacing.is_finite() {
+                    s.letter_spacing = .Some(spacing)
+                }
+            }
+            .None => {}
+        }
+    } else if name == "text-anchor" {
+        s.text_anchor = .Some(value.trim().clone())
+    }
+}
+
+// Presentation attributes applied (specificity 0) before `<style>` rules.
+pub fn presentation_properties() -> Vec<str> {
+    // `color` first so `currentColor` resolves before fill/stroke are read.
+    let out: Vec<str> = []
+    out.push("color")
+    out.push("display")
+    out.push("visibility")
+    out.push("fill")
+    out.push("stroke")
+    out.push("fill-opacity")
+    out.push("stroke-opacity")
+    out.push("stroke-width")
+    out.push("stroke-linecap")
+    out.push("stroke-linejoin")
+    out.push("stroke-miterlimit")
+    out.push("fill-rule")
+    out.push("clip-path")
+    out.push("mask")
+    out.push("filter")
+    out.push("font-family")
+    out.push("font-size")
+    out.push("font-weight")
+    out.push("font-style")
+    out.push("letter-spacing")
+    out.push("text-anchor")
+    out
+}
+
+// Concatenates the text of every `<style>` element (bounded by
+// MAX_STYLESHEET_BYTES).
+pub fn collect_style_text(t: XmlDoc, root: u64) -> str {
+    let text = ""
+    let stack: Vec<u64> = [root]
+    while stack.len() > 0 {
+        let id = stack.pop() ?? root
+        if eq_ignore_ascii_case(local_name(t.nodes[id].name), "style") {
+            let is_css = match t.attribute(id, "type") {
+                .Some(kind) => {
+                    let trimmed = kind.trim()
+                    trimmed.len() == 0 || eq_ignore_ascii_case(trimmed, "text/css")
+                }
+                .None => true,
+            }
+            if is_css {
+                for child in t.nodes[id].children {
+                    if child is .Text(block) {
+                        if text.len() + block.len() + 1 > MAX_STYLESHEET_BYTES {
+                            return text
+                        }
+                        text.push_str(block)
+                        text.push('\n')
+                    }
+                }
+            }
+        }
+        let children = t.child_elements(id)
+        let i = children.len()
+        while i > 0 {
+            i -= 1
+            stack.push(children[i])
+        }
+    }
+    text
+}

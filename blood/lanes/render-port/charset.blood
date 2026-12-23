@@ -1,0 +1,180 @@
+namespace megi_render
+
+// Character-encoding detection and decoding for HTML documents.
+// Ported from crates/render/src/charset.rs.
+//
+// Supported encodings (the oracle's documented subset):
+//   1. UTF-8 with BOM (EF BB BF): decoded as UTF-8, BOM stripped.
+//   2. The `charset` parameter of the resource Content-Type header.
+//   3. The <meta charset=...> / <meta http-equiv=Content-Type content="...charset=...">
+//      prescan over the first 1024 bytes (WHATWG HTML §13.2.3.2 simplification).
+//   4. UTF-8 fallback.
+// Decodable labels: utf-8, us-ascii/ascii (mapped to windows-1252 like
+// browsers), iso-8859-1/latin1/latin-1/windows-1252/cp1252, iso-8859-15
+// (latin-9) and gbk/gb2312/gb18030. Any other declared encoding fails with
+// RenderError.UnsupportedCharset instead of silently producing mojibake.
+
+// Decoded HTML text plus the encoding label that was used.
+@derive(Eq)
+pub struct DecodedHtml {
+    pub text: str,
+    pub charset: str,
+}
+
+// Decoded stylesheet text plus the encoding label that was used.
+@derive(Eq)
+pub struct DecodedStylesheet {
+    pub text: str,
+    pub charset: str,
+}
+
+// Decodes `bytes` into HTML text using the documented encoding subset.
+pub fn decode_html(bytes: [u8], content_type: str) -> Result<DecodedHtml, RenderError> {
+    // 1. BOM detection wins over any declaration.
+    if has_utf8_bom(bytes) {
+        return .Ok(DecodedHtml { text: utf8_lossy(bytes[3..]), charset: "utf-8" })
+    }
+    if has_utf16_bom(bytes) {
+        return .Err(RenderError.UnsupportedCharset("utf-16"))
+    }
+
+    // 2. Content-Type charset, then 3. <meta charset> prescan.
+    let declared = match charset_from_content_type(content_type) {
+        .Some(value) => value,
+        .None => match charset_from_meta(bytes) {
+            .Some(value) => value,
+            .None => "utf-8",
+        },
+    }
+    let normalized = match normalize_charset_label(declared) {
+        .Ok(value) => value,
+        .Err(error) => return .Err(error),
+    }
+    let text = match decode_label(normalized.clone(), bytes) {
+        .Ok(value) => value,
+        .Err(error) => return .Err(error),
+    }
+    .Ok(DecodedHtml { text, charset: normalized })
+}
+
+// Decodes a stylesheet byte stream per CSS Syntax §3.2: BOM first, then the
+// Content-Type charset, then an exact `@charset "…";` declaration in the
+// first 1024 bytes, then UTF-8.
+pub fn decode_stylesheet(
+    bytes: [u8],
+    content_type: str,
+) -> Result<DecodedStylesheet, RenderError> {
+    // The decode algorithm gives precedence to a BOM over the fallback encoding.
+    if has_utf8_bom(bytes) {
+        return .Ok(DecodedStylesheet { text: utf8_lossy(bytes[3..]), charset: "utf-8" })
+    }
+    if has_utf16_bom(bytes) {
+        return .Err(RenderError.UnsupportedCharset("utf-16"))
+    }
+
+    let declared = match charset_from_content_type(content_type) {
+        .Some(value) => value,
+        .None => match charset_from_css_declaration(bytes) {
+            .Some(value) => value,
+            .None => "utf-8",
+        },
+    }
+    let normalized = match normalize_charset_label(declared) {
+        .Ok(value) => value,
+        .Err(error) => return .Err(error),
+    }
+    let text = match decode_label(normalized.clone(), bytes) {
+        .Ok(value) => value,
+        .Err(error) => return .Err(error),
+    }
+    .Ok(DecodedStylesheet { text, charset: normalized })
+}
+
+// Decodes `bytes` with a normalized label.
+pub fn decode_label(label: str, bytes: [u8]) -> Result<str, RenderError> {
+    if label == "utf-8" {
+        return .Ok(utf8_lossy(bytes))
+    }
+    if label == "windows-1252" {
+        return .Ok(decode_windows_1252(bytes))
+    }
+    if label == "iso-8859-15" {
+        return .Ok(decode_iso_8859_15(bytes))
+    }
+    if label == "gbk" {
+        return .Ok(decode_gbk(bytes))
+    }
+    .Err(RenderError.UnsupportedCharset(label))
+}
+
+// Normalizes an encoding label into one of the decodable names.
+pub fn normalize_charset_label(label: str) -> Result<str, RenderError> {
+    let lowered = ascii_lower(trim_quotes(label.trim()))
+    if lowered == "utf-8" || lowered == "utf8" || lowered == "unicode-1-1-utf-8" {
+        return .Ok("utf-8")
+    }
+    if lowered == "us-ascii"
+        || lowered == "ascii"
+        || lowered == "iso-8859-1"
+        || lowered == "iso8859-1"
+        || lowered == "latin1"
+        || lowered == "latin-1"
+        || lowered == "windows-1252"
+        || lowered == "cp1252"
+        || lowered == "x-cp1252"
+    {
+        return .Ok("windows-1252")
+    }
+    if lowered == "iso-8859-15"
+        || lowered == "iso8859-15"
+        || lowered == "latin-9"
+        || lowered == "latin9"
+        || lowered == "l9"
+    {
+        return .Ok("iso-8859-15")
+    }
+    if lowered == "gbk" || lowered == "gb2312" || lowered == "gb18030" || lowered == "x-gbk" {
+        return .Ok("gbk")
+    }
+    .Err(RenderError.UnsupportedCharset(lowered))
+}
+
+// Extracts the `charset` parameter from a Content-Type header value.
+//
+// Parameter names are matched case-insensitively and RFC 9110 optional
+// whitespace (BWS) around `=` is accepted (`charset = "utf-8"`); only an exact
+// `charset` parameter counts, so `xcharset=utf-8` does not match.
+pub fn charset_from_content_type(content_type: str) -> Option<str> {
+    charset_from_parameters(content_type, true)
+}
+
+// Parses `charset` out of a semicolon-separated parameter list (RFC 9110 §5.6).
+// A Content-Type value starts with a media type that must be skipped; a bare
+// `content` attribute value has no media type, so every segment is a parameter.
+pub fn charset_from_parameters(value: str, skip_media_type: bool) -> Option<str> {
+    let rest = value
+    if skip_media_type {
+        match value.find(";") {
+            .Some(at) => rest = value[at + 1..].clone(),
+            .None => return .None,
+        }
+    }
+    for part in rest.split(";") {
+        let part = part.trim()
+        if part.find("=") is .None {
+            continue
+        }
+        let eq = part.find("=") ?? 0
+        let name = part[..eq].trim()
+        if !std.text.eq_ignore_ascii_case(name, "charset") {
+            continue
+        }
+        let raw = part[eq + 1..].trim()
+        let cleaned = trim_quotes(raw)
+        if cleaned.is_empty() {
+            continue
+        }
+        return .Some(cleaned)
+    }
+    .None
+}

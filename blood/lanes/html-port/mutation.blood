@@ -1,0 +1,398 @@
+namespace megi_core
+
+// Tree mutation primitives (O(1) splices) and text insertion helpers.
+// Ported from crates/core/src/mutation.rs.
+
+// True when `ancestor` is `node` itself or one of its ancestors. The walk is
+// bounded by the arena length so a corrupted cyclic chain cannot hang the
+// caller; in that case it reports true and mutation is rejected.
+pub fn Document.is_self_or_ancestor_of(
+    d: Document,
+    ancestor: NodeId,
+    node: NodeId,
+) -> bool {
+    let current = Option.Some(node)
+    let steps: u64 = 0
+    loop {
+        let id = match current {
+            .Some(id) => id,
+            .None => return false,
+        }
+        if id == ancestor {
+            return true
+        }
+        if steps > d.nodes.len() {
+            return true
+        }
+        steps += 1
+        current = Document.parent_of(d, id)
+    }
+}
+
+// True when `ancestor_id` is an ancestor of `node_id`.
+pub fn Document.is_ancestor_of(d: Document, ancestor_id: NodeId, node_id: NodeId) -> bool {
+    ancestor_id != node_id && Document.is_self_or_ancestor_of(d, ancestor_id, node_id)
+}
+
+// Detaches `node_id` from its parent and siblings in O(1). Does not
+// deallocate the node from the arena (children and NodeId survive).
+pub fn Document.detach(mut d: Document, node_id: NodeId) {
+    // Guard against stale/foreign handles (issue #676).
+    if Document.slot_of(d, node_id) is .None {
+        return
+    }
+    let parent = Document.parent_of(d, node_id)
+    let prev = Document.prev_sibling_of(d, node_id)
+    let next = Document.next_sibling_of(d, node_id)
+    let parent_id = match parent {
+        .Some(parent_id) => parent_id,
+        .None => return,
+    }
+    match prev {
+        .Some(prev_id) => {
+            if Document.slot_of(d, prev_id) is .Some(slot) {
+                d.nodes[slot].next_sibling = next
+            }
+        }
+        .None => {
+            if Document.slot_of(d, parent_id) is .Some(slot) {
+                d.nodes[slot].first_child = next
+            }
+        }
+    }
+    match next {
+        .Some(next_id) => {
+            if Document.slot_of(d, next_id) is .Some(slot) {
+                d.nodes[slot].prev_sibling = prev
+            }
+        }
+        .None => {
+            if Document.slot_of(d, parent_id) is .Some(slot) {
+                d.nodes[slot].last_child = prev
+            }
+        }
+    }
+    if Document.slot_of(d, node_id) is .Some(slot) {
+        d.nodes[slot].parent = .None
+        d.nodes[slot].prev_sibling = .None
+        d.nodes[slot].next_sibling = .None
+    }
+}
+
+// Appends `child_id` as the last child of `parent_id` in O(1), detaching it
+// first if attached elsewhere. Returns false (unchanged) on cycles.
+pub fn Document.append_child(mut d: Document, parent_id: NodeId, child_id: NodeId) -> bool {
+    let parent_slot = match Document.slot_of(d, parent_id) {
+        .Some(slot) => slot,
+        .None => return false,
+    }
+    let child_slot = match Document.slot_of(d, child_id) {
+        .Some(slot) => slot,
+        .None => return false,
+    }
+    let parent = parent_id
+    let pslot = parent_slot
+    let parent_kind = d.nodes[parent_slot].kind.clone()
+    match parent_kind {
+        .Element(el) if el.r#namespace == Namespace.Html
+            && std.text.eq_ignore_ascii_case(el.local_name, "template")
+            && el.template_contents.is_some() =>
+        {
+            let frag = match el.template_contents {
+                .Some(frag) => frag,
+                .None => return false,
+            }
+            match Document.slot_of(d, frag) {
+                .Some(frag_slot) => {
+                    parent = frag
+                    pslot = frag_slot
+                }
+                .None => return false,
+            }
+        }
+        _ => {}
+    }
+    if parent == child_id {
+        return false
+    }
+    if !NodeKind.can_have_children(d.nodes[pslot].kind.clone()) {
+        return false
+    }
+    if child_id == Document.root(d) {
+        return false
+    }
+    let child_kind = d.nodes[child_slot].kind.clone()
+    match child_kind {
+        .Document => return false,
+        .DocumentFragment => return false,
+        .Doctype { .. } => {
+            if parent != Document.root(d) {
+                return false
+            }
+        }
+        _ => {}
+    }
+    if d.nodes[child_slot].first_child.is_some()
+        && Document.is_self_or_ancestor_of(d, child_id, parent)
+    {
+        return false
+    }
+    if Document.parent_of(d, child_id).is_some() {
+        Document.detach(mut d, child_id)
+    }
+
+    let old_last = d.nodes[pslot].last_child
+    if old_last is .Some(last_id) {
+        let last_slot = match Document.slot_of(d, last_id) {
+            .Some(slot) => slot,
+            .None => {
+                assert false
+                0u64
+            }
+        }
+        d.nodes[last_slot].next_sibling = .Some(child_id)
+    } else {
+        d.nodes[pslot].first_child = .Some(child_id)
+    }
+    d.nodes[pslot].last_child = .Some(child_id)
+    d.nodes[child_slot].parent = .Some(parent)
+    d.nodes[child_slot].prev_sibling = old_last
+    d.nodes[child_slot].next_sibling = .None
+    true
+}
+
+// Inserts `new_node_id` immediately before `reference_sibling_id` in O(1).
+// Returns false (unchanged) when the reference is detached or on a cycle.
+pub fn Document.insert_before(
+    mut d: Document,
+    reference_sibling_id: NodeId,
+    new_node_id: NodeId,
+) -> bool {
+    // Guard against stale/foreign handles (issue #676).
+    if Document.slot_of(d, reference_sibling_id) is .None
+        || Document.slot_of(d, new_node_id) is .None
+    {
+        return false
+    }
+    if reference_sibling_id == new_node_id {
+        return false
+    }
+    let parent_id = match Document.parent_of(d, reference_sibling_id) {
+        .Some(parent) => parent,
+        .None => return false,
+    }
+    if new_node_id == parent_id {
+        return false
+    }
+    let new_kind = d.nodes[Document.slot_of(d, new_node_id) ?? 0].kind.clone()
+    match new_kind {
+        .Document => return false,
+        .DocumentFragment => return false,
+        .Doctype { .. } => {
+            if parent_id != Document.root(d) {
+                return false
+            }
+        }
+        _ => {}
+    }
+    // Reject children under non-container nodes.
+    if !Document.can_have_children(d, parent_id) {
+        return false
+    }
+    if Document.first_child_of(d, new_node_id).is_some()
+        && Document.is_self_or_ancestor_of(d, new_node_id, parent_id)
+    {
+        return false
+    }
+    if Document.parent_of(d, new_node_id).is_some() {
+        Document.detach(mut d, new_node_id)
+    }
+    // Read the reference's previous sibling *after* detaching: removing the
+    // moved node may have changed it.
+    let prev_id = Document.prev_sibling_of(d, reference_sibling_id)
+    match prev_id {
+        .Some(prev) => {
+            if Document.slot_of(d, prev) is .Some(slot) {
+                d.nodes[slot].next_sibling = .Some(new_node_id)
+            }
+        }
+        .None => {
+            if Document.slot_of(d, parent_id) is .Some(slot) {
+                d.nodes[slot].first_child = .Some(new_node_id)
+            }
+        }
+    }
+    if Document.slot_of(d, reference_sibling_id) is .Some(slot) {
+        d.nodes[slot].prev_sibling = .Some(new_node_id)
+    }
+    if Document.slot_of(d, new_node_id) is .Some(slot) {
+        d.nodes[slot].parent = .Some(parent_id)
+        d.nodes[slot].prev_sibling = prev_id
+        d.nodes[slot].next_sibling = .Some(reference_sibling_id)
+    }
+    true
+}
+
+// Moves all children from `old_parent_id` to the end of `new_parent_id`.
+// Pre-validates every move so a cycle rejects the whole operation (#683).
+pub fn Document.reparent_children(
+    mut d: Document,
+    old_parent_id: NodeId,
+    new_parent_id: NodeId,
+) -> bool {
+    if old_parent_id == new_parent_id {
+        return true
+    }
+    if Document.slot_of(d, old_parent_id) is .None
+        || Document.slot_of(d, new_parent_id) is .None
+    {
+        return false
+    }
+    let children = Document.children(d, old_parent_id)
+    let i = 0
+    while i < children.len() {
+        let child = children[i]
+        if child == new_parent_id || Document.is_ancestor_of(d, child, new_parent_id) {
+            return false
+        }
+        i += 1
+    }
+    for child in children {
+        if !Document.append_child(mut d, new_parent_id, child) {
+            return false
+        }
+    }
+    true
+}
+
+// Appends text to `parent_id`, coalescing with its last child when that child
+// is a Text node (WHATWG HTML §13.2.6.1 "insert a character").
+pub fn Document.append_text(
+    mut d: Document,
+    parent_id: NodeId,
+    text: str,
+) -> Option<NodeId> {
+    if Document.slot_of(d, parent_id) is .None {
+        return .None
+    }
+    let target = Document.template_contents_target(d, parent_id)
+    if !Document.can_have_children(d, target) {
+        return .None
+    }
+    let units = utf16_units(text)
+    let last = Document.last_child_of(d, target)
+    if last is .Some(last_id) {
+        if Document.try_extend_text_units(mut d, last_id, units.view_of()) {
+            return .Some(last_id)
+        }
+    }
+    let text_id = d.create_node(move NodeKind.Text(units))
+    if !Document.append_child(mut d, target, text_id) {
+        return .None
+    }
+    .Some(text_id)
+}
+
+// `append_text` from raw WTF-16 units.
+pub fn Document.append_text_units(
+    mut d: Document,
+    parent_id: NodeId,
+    units: [u16],
+) -> Option<NodeId> {
+    if Document.slot_of(d, parent_id) is .None {
+        return .None
+    }
+    let parent = Document.template_contents_target(d, parent_id)
+    if !Document.can_have_children(d, parent) {
+        return .None
+    }
+    let last = Document.last_child_of(d, parent)
+    if last is .Some(last_id) {
+        if Document.try_extend_text_units(mut d, last_id, units) {
+            return .Some(last_id)
+        }
+    }
+    let text_id = d.create_node(move NodeKind.Text(units.to_vec()))
+    if !Document.append_child(mut d, parent, text_id) {
+        let _ = Document.remove_subtree(mut d, text_id)
+        return .None
+    }
+    .Some(text_id)
+}
+
+// Inserts text before `reference_sibling_id`, coalescing with the node right
+// before it when that node is Text (WHATWG HTML §13.2.6.1).
+pub fn Document.insert_text_before(
+    mut d: Document,
+    reference_sibling_id: NodeId,
+    text: str,
+) -> Option<NodeId> {
+    if Document.slot_of(d, reference_sibling_id) is .None {
+        return .None
+    }
+    let units = utf16_units(text)
+    let prev_id = Document.prev_sibling_of(d, reference_sibling_id)
+    if prev_id is .Some(prev) {
+        if Document.try_extend_text_units(mut d, prev, units.view_of()) {
+            return .Some(prev)
+        }
+    }
+    let text_id = d.create_node(move NodeKind.Text(units))
+    if !Document.insert_before(mut d, reference_sibling_id, text_id) {
+        let _ = Document.remove_subtree(mut d, text_id)
+        return .None
+    }
+    .Some(text_id)
+}
+
+// `insert_text_before` from raw WTF-16 units.
+pub fn Document.insert_text_units_before(
+    mut d: Document,
+    reference_sibling_id: NodeId,
+    units: [u16],
+) -> Option<NodeId> {
+    if Document.slot_of(d, reference_sibling_id) is .None {
+        return .None
+    }
+    let prev_id = Document.prev_sibling_of(d, reference_sibling_id)
+    if prev_id is .Some(prev) {
+        if Document.try_extend_text_units(mut d, prev, units) {
+            return .Some(prev)
+        }
+    }
+    let text_id = d.create_node(move NodeKind.Text(units.to_vec()))
+    if !Document.insert_before(mut d, reference_sibling_id, text_id) {
+        let _ = Document.remove_subtree(mut d, text_id)
+        return .None
+    }
+    .Some(text_id)
+}
+
+// Appends `units` to a Text payload when the result stays within the byte
+// budget. Returns false when the node is not Text or the cap would be hit.
+priv fn Document.try_extend_text_units(
+    mut d: Document,
+    id: NodeId,
+    units: [u16],
+) -> bool {
+    let slot = match Document.slot_of(d, id) {
+        .Some(slot) => slot,
+        .None => return false,
+    }
+    let kind = d.nodes[slot].kind.clone()
+    match kind {
+        .Text(existing) => {
+            let needed = sat_mul(sat_add(existing.len(), units.len()), 3)
+            if needed > Document.MAX_TEXT_CONTENT_BYTES {
+                return false
+            }
+            let merged = existing
+            for i in 0..units.len() {
+                merged.push(units[i])
+            }
+            d.nodes[slot].kind = .Text(merged)
+            true
+        }
+        _ => false,
+    }
+}

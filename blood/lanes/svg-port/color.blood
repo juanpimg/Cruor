@@ -1,0 +1,339 @@
+namespace megi_svg
+
+// Colour parsing for SVG paints: hex, `rgb()`/`rgba()`, `hsl()`/`hsla()` and
+// named colours. Ported from crates/svg/src/color.rs.
+
+// An 8-bit straight-alpha RGBA colour.
+@derive(Copy, Eq)
+pub struct Color {
+    pub r: u8,
+    pub g: u8,
+    pub b: u8,
+    pub a: u8,
+}
+
+// Fully opaque black.
+pub const Color.BLACK: Color = Color { r: 0, g: 0, b: 0, a: 255 }
+// Fully transparent.
+pub const Color.TRANSPARENT: Color = Color { r: 0, g: 0, b: 0, a: 0 }
+
+pub fn Color.rgba(r: u8, g: u8, b: u8, a: u8) -> Color {
+    Color { r, g, b, a }
+}
+
+// Multiplies the colour alpha by `factor` (0.0-1.0), clamping the result.
+pub fn Color.with_opacity(c: Color, factor: f32) -> Color {
+    let alpha = std.f32.round(c.a.to_f32() * f32_clamp(factor, 0.0, 1.0))
+    Color { a: round_clamp_u8(alpha), ..c }
+}
+
+// Parses an SVG paint colour. Returns None for `none`/`url(#…)`/unparsable
+// values, which the caller treats as "no paint".
+pub fn parse_color(raw: str) -> Option<Color> {
+    let value = raw.trim()
+    if value.len() == 0 {
+        return .None
+    }
+    match (try value.strip_prefix("#")) {
+        .Ok(hex) => return color_parse_hex(hex),
+        .Err(_) => {}
+    }
+    let lower = ascii_lower(value)
+    if named_color(lower) is .Some(color) {
+        return .Some(color)
+    }
+    let open = match find_byte(lower, '(') {
+        .Some(index) => index,
+        .None => return .None,
+    }
+    let close = match rfind_byte(lower, ')') {
+        .Some(index) => index,
+        .None => return .None,
+    }
+    if close <= open {
+        return .None
+    }
+    let function = lower[0..open].trim()
+    let arguments = lower[open + 1..close]
+    if function == "rgb" {
+        parse_rgb_function(arguments, false)
+    } else if function == "rgba" {
+        parse_rgb_function(arguments, true)
+    } else if function == "hsl" {
+        parse_hsl_function(arguments, false)
+    } else if function == "hsla" {
+        parse_hsl_function(arguments, true)
+    } else {
+        .None
+    }
+}
+
+// One or two hex digits, expanded to 0..=255.
+fn hex_short(hex: str, index: u64) -> Option<u8> {
+    if index >= hex.len() {
+        return .None
+    }
+    let c = hex.byte(index).to_u32()
+    if !is_ascii_hexdigit(c) {
+        return .None
+    }
+    .Some((hex_value(c) * 17).to_u8())
+}
+
+fn hex_pair(hex: str, index: u64) -> Option<u8> {
+    if index + 1 >= hex.len() {
+        return .None
+    }
+    let hi = hex.byte(index).to_u32()
+    let lo = hex.byte(index + 1).to_u32()
+    if !is_ascii_hexdigit(hi) || !is_ascii_hexdigit(lo) {
+        return .None
+    }
+    .Some((hex_value(hi) * 16 + hex_value(lo)).to_u8())
+}
+
+pub fn color_parse_hex(hex: str) -> Option<Color> {
+    let digits = hex.len()
+    if digits == 3 {
+        match (hex_short(hex, 0), hex_short(hex, 1), hex_short(hex, 2)) {
+            (.Some(r), .Some(g), .Some(b)) => .Some(Color.rgba(r, g, b, 255)),
+            _ => .None,
+        }
+    } else if digits == 4 {
+        match (hex_short(hex, 0), hex_short(hex, 1), hex_short(hex, 2), hex_short(hex, 3)) {
+            (.Some(r), .Some(g), .Some(b), .Some(a)) => .Some(Color.rgba(r, g, b, a)),
+            _ => .None,
+        }
+    } else if digits == 6 {
+        match (hex_pair(hex, 0), hex_pair(hex, 2), hex_pair(hex, 4)) {
+            (.Some(r), .Some(g), .Some(b)) => .Some(Color.rgba(r, g, b, 255)),
+            _ => .None,
+        }
+    } else if digits == 8 {
+        match (hex_pair(hex, 0), hex_pair(hex, 2), hex_pair(hex, 4), hex_pair(hex, 6)) {
+            (.Some(r), .Some(g), .Some(b), .Some(a)) => .Some(Color.rgba(r, g, b, a)),
+            _ => .None,
+        }
+    } else {
+        .None
+    }
+}
+
+// Parses `hsl(h, s%, l%)` / `hsla(h, s%, l%, a)` (CSS Color 3 §4.2.4), with
+// comma or space syntax. Hue wraps modulo 360; percentages clamp.
+fn parse_hsl_function(arguments: str, with_alpha: bool) -> Option<Color> {
+    let raw_parts = split_on_bytes(arguments, ", \t\n\r")
+    let parts: Vec<str> = []
+    for part in raw_parts {
+        if part.trim().len() > 0 {
+            parts.push(part.trim())
+        }
+    }
+    let expected = if with_alpha { 4 } else { 3 }
+    if parts.len() != expected {
+        return .None
+    }
+    let angle = match color_parse_angle(parts[0]) {
+        .Some(value) => value,
+        .None => return .None,
+    }
+    let hue = rem_euclid_f32(angle, 360.0)
+    let saturation = match color_parse_percent(parts[1]) {
+        .Some(value) => f32_clamp(value, 0.0, 100.0) / 100.0,
+        .None => return .None,
+    }
+    let lightness = match color_parse_percent(parts[2]) {
+        .Some(value) => f32_clamp(value, 0.0, 100.0) / 100.0,
+        .None => return .None,
+    }
+    let alpha = if with_alpha {
+        let value = match color_parse_f32(parts[3]) {
+            .Some(value) => value,
+            .None => return .None,
+        }
+        f32_clamp(value, 0.0, 1.0)
+    } else {
+        1.0
+    }
+    // HSL -> RGB (CSS Color 3 algorithm).
+    let c = (1.0 - f32_abs(2.0 * lightness - 1.0)) * saturation
+    let x = c * (1.0 - f32_abs((hue / 60.0) % 2.0 - 1.0))
+    let m = lightness - c / 2.0
+    let sector = hue.to_u32() / 60
+    let (r, g, b) = if sector == 0 {
+        (c, x, 0.0)
+    } else if sector == 1 {
+        (x, c, 0.0)
+    } else if sector == 2 {
+        (0.0, c, x)
+    } else if sector == 3 {
+        (0.0, x, c)
+    } else if sector == 4 {
+        (x, 0.0, c)
+    } else {
+        (c, 0.0, x)
+    }
+    let color = Color.rgba(
+        round_clamp_u8((r + m) * 255.0),
+        round_clamp_u8((g + m) * 255.0),
+        round_clamp_u8((b + m) * 255.0),
+        round_clamp_u8(alpha * 255.0),
+    )
+    return .Some(color)
+}
+
+fn color_parse_angle(raw: str) -> Option<f32> {
+    let text = ascii_lower(raw.trim())
+    let value: f32 = 0.0
+    let found = false
+    match (try text.strip_suffix("deg")) {
+        .Ok(deg) => match color_parse_f32(deg.trim()) {
+            .Some(v) => {
+                value = v
+                found = true
+            }
+            .None => return .None,
+        },
+        .Err(_) => {}
+    }
+    if !found {
+        match (try text.strip_suffix("rad")) {
+            .Ok(rad) => match color_parse_f32(rad.trim()) {
+                .Some(v) => {
+                    value = to_degrees(v)
+                    found = true
+                }
+                .None => return .None,
+            },
+            .Err(_) => {}
+        }
+    }
+    if !found {
+        match (try text.strip_suffix("turn")) {
+            .Ok(turn) => match color_parse_f32(turn.trim()) {
+                .Some(v) => {
+                    value = v * 360.0
+                    found = true
+                }
+                .None => return .None,
+            },
+            .Err(_) => {}
+        }
+    }
+    if !found {
+        match color_parse_f32(text) {
+            .Some(v) => value = v,
+            .None => return .None,
+        }
+    }
+    if value.is_finite() { .Some(value) } else { .None }
+}
+
+// A `%`-suffixed percentage (the suffix is required).
+fn color_parse_percent(raw: str) -> Option<f32> {
+    match (try raw.trim().strip_suffix('%')) {
+        .Ok(percent) => color_parse_f32(percent.trim()),
+        .Err(_) => .None,
+    }
+}
+
+// Finite f32 parse; `std.num.parse_f32` returns Result.
+fn color_parse_f32(raw: str) -> Option<f32> {
+    let text = raw.trim()
+    match (try std.num.parse_f32(text)) {
+        .Ok(value) => if value.is_finite() { .Some(value) } else { .None },
+        .Err(_) => .None,
+    }
+}
+
+fn parse_rgb_function(arguments: str, with_alpha: bool) -> Option<Color> {
+    let parts: Vec<str> = []
+    for part in split_on_bytes(arguments, ",/ \t\n\r") {
+        if part.len() > 0 {
+            parts.push(part)
+        }
+    }
+    let expected = if with_alpha { 4 } else { 3 }
+    if parts.len() != expected {
+        return .None
+    }
+    let alpha: u8 = if with_alpha {
+        let value: f32 = match (try parts[3].trim().strip_suffix('%')) {
+            .Ok(percent) => match color_parse_f32(percent.trim()) {
+                .Some(v) => v / 100.0,
+                .None => return .None,
+            },
+            .Err(_) => match color_parse_f32(parts[3]) {
+                .Some(v) => v,
+                .None => return .None,
+            },
+        }
+        round_clamp_u8(f32_clamp(value, 0.0, 1.0) * 255.0)
+    } else {
+        255
+    };
+    match (color_channel(parts[0]), color_channel(parts[1]), color_channel(parts[2])) {
+        (.Some(r), .Some(g), .Some(b)) => .Some(Color.rgba(r, g, b, alpha)),
+        _ => .None,
+    }
+}
+
+// One rgb()/rgba() channel: percentage or 0-255 number, clamped and rounded.
+fn color_channel(raw: str) -> Option<u8> {
+    let value: f32 = match (try raw.trim().strip_suffix('%')) {
+        .Ok(percent) => match color_parse_f32(percent.trim()) {
+            .Some(v) => v * 2.55,
+            .None => return .None,
+        },
+        .Err(_) => match color_parse_f32(raw) {
+            .Some(v) => v,
+            .None => return .None,
+        },
+    }
+    .Some(round_clamp_u8(value))
+}
+
+fn named_color(name: str) -> Option<Color> {
+    if name == "black" {
+        .Some(Color.rgba(0, 0, 0, 255))
+    } else if name == "silver" {
+        .Some(Color.rgba(192, 192, 192, 255))
+    } else if name == "gray" || name == "grey" {
+        .Some(Color.rgba(128, 128, 128, 255))
+    } else if name == "white" {
+        .Some(Color.rgba(255, 255, 255, 255))
+    } else if name == "maroon" {
+        .Some(Color.rgba(128, 0, 0, 255))
+    } else if name == "red" {
+        .Some(Color.rgba(255, 0, 0, 255))
+    } else if name == "purple" {
+        .Some(Color.rgba(128, 0, 128, 255))
+    } else if name == "fuchsia" || name == "magenta" {
+        .Some(Color.rgba(255, 0, 255, 255))
+    } else if name == "green" {
+        .Some(Color.rgba(0, 128, 0, 255))
+    } else if name == "lime" {
+        .Some(Color.rgba(0, 255, 0, 255))
+    } else if name == "olive" {
+        .Some(Color.rgba(128, 128, 0, 255))
+    } else if name == "yellow" {
+        .Some(Color.rgba(255, 255, 0, 255))
+    } else if name == "navy" {
+        .Some(Color.rgba(0, 0, 128, 255))
+    } else if name == "blue" {
+        .Some(Color.rgba(0, 0, 255, 255))
+    } else if name == "teal" {
+        .Some(Color.rgba(0, 128, 128, 255))
+    } else if name == "aqua" || name == "cyan" {
+        .Some(Color.rgba(0, 255, 255, 255))
+    } else if name == "orange" {
+        .Some(Color.rgba(255, 165, 0, 255))
+    } else if name == "transparent" {
+        .Some(Color.TRANSPARENT)
+    } else if name == "currentcolor" {
+        // Resolved against the inherited `color` by the document cascade.
+        .None
+    } else {
+        extended_named_color(name)
+    }
+}

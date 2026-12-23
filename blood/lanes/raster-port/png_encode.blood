@@ -1,0 +1,213 @@
+namespace megi_raster
+
+// PNG signature, checksums, scanline filters and stream writers.
+// Ported from crates/raster/src/png.rs and crates/raster/src/png/encode.rs.
+//
+// The Rust CRC is slicing-by-8 over compile-time tables. Blood has no const
+// tables, so `crc32_update` folds one byte at a time through `crc_table_entry`,
+// which computes the same IEEE value on the fly: the checksums are identical,
+// only the speed differs (NOTES.md).
+
+// The 8-byte PNG magic signature (PNG spec §5.2).
+pub const PNG_SIGNATURE: [u8; 8] = b"\x89PNG\r\n\x1a\n"
+
+// IEEE 802.3 polynomial, reflected (PNG spec §5.4).
+const CRC_POLYNOMIAL: u32 = 0xEDB8_8320
+
+// One byte of the CRC-32 lookup table, computed from the polynomial.
+fn crc_table_entry(index: u32) -> u32 {
+    let c = index
+    let k = 0u32
+    while k < 8 {
+        if c & 1 != 0 {
+            c = CRC_POLYNOMIAL ^ (c >> 1)
+        } else {
+            c = c >> 1
+        }
+        k += 1
+    }
+    c
+}
+
+// Feeds `bytes` into a running CRC-32 register (PNG spec §5.4).
+pub fn crc32_update(crc_value: u32, bytes: [u8]) -> u32 {
+    let crc = crc_value
+    let index = 0u64
+    while index < bytes.len() {
+        let slot = (crc ^ bytes[index].to_u32()) & 0xFF
+        crc = crc_table_entry(slot) ^ (crc >> 8)
+        index += 1
+    }
+    crc
+}
+
+// Standardized CRC-32 of `bytes` (as used by PNG chunks).
+pub fn crc32(bytes: [u8]) -> u32 {
+    crc32_update(0xFFFF_FFFF, bytes) ^ 0xFFFF_FFFF
+}
+
+// Appends a PNG chunk (length, type, data, CRC) to `out`.
+pub fn write_chunk(mut out: Vec<u8>, kind: [u8; 4], data: [u8]) {
+    let length = data.len().to_u32()
+    out.push((length >> 24).to_u8())
+    out.push((length >> 16).to_u8())
+    out.push((length >> 8).to_u8())
+    out.push(length.to_u8())
+    let index = 0u64
+    while index < 4 {
+        out.push(kind[index])
+        index += 1
+    }
+    let crc = crc32_update(0xFFFF_FFFF, kind)
+    let crc = crc32_update(crc, data) ^ 0xFFFF_FFFF
+    let data_index = 0u64
+    while data_index < data.len() {
+        out.push(data[data_index])
+        data_index += 1
+    }
+    out.push((crc >> 24).to_u8())
+    out.push((crc >> 16).to_u8())
+    out.push((crc >> 8).to_u8())
+    out.push(crc.to_u8())
+}
+
+// PNG `Paeth` predictor (PNG spec §6.6) for one byte position.
+pub fn paeth_predictor(left: u8, above: u8, upper_left: u8) -> u8 {
+    let p = left.to_i32() + above.to_i32() - upper_left.to_i32()
+    let pa = (p - left.to_i32()).abs()
+    let pb = (p - above.to_i32()).abs()
+    let pc = (p - upper_left.to_i32()).abs()
+    if pa <= pb && pa <= pc {
+        left
+    } else if pb <= pc {
+        above
+    } else {
+        upper_left
+    }
+}
+
+// Filters one scanline with the `Sub` filter: filter byte + row bytes.
+pub fn filter_row(mut filtered: Vec<u8>, row: [u8], stride: u64) {
+    filtered.push(1)
+    let first = 4.min(stride)
+    let index = 0u64
+    while index < first {
+        filtered.push(row[index])
+        index += 1
+    }
+    while index < stride {
+        filtered.push(row[index] - row[index - 4])
+        index += 1
+    }
+}
+
+// Builds the filtered image data (one filter byte + Sub-filtered row per
+// scanline). Returns an empty vector for inconsistent dimensions.
+pub fn filter_scanlines(width: u32, height: u32, rgba: [u8]) -> Vec<u8> {
+    let w = width.to_u64()
+    let h = height.to_u64()
+    if h != 0 && w > std.u64.MAX / h {
+        return []
+    }
+    let pixels = w * h
+    if pixels != 0 && pixels > std.u64.MAX / 4 {
+        return []
+    }
+    let expected_len = pixels * 4
+    if width == 0 || height == 0 || rgba.len() != expected_len {
+        return []
+    }
+    let stride = w * 4
+    let filtered = Vec.with_capacity(h * (stride + 1))
+    let row_index = 0u64
+    while row_index < h {
+        let row = Vec.with_capacity(stride)
+        let start = row_index * stride
+        let x = 0u64
+        while x < stride {
+            row.push(rgba[start + x])
+            x += 1
+        }
+        filter_row(filtered, row.view_of(), stride)
+        row_index += 1
+    }
+    filtered
+}
+
+// Wraps already-filtered image data into a complete PNG stream.
+pub fn finalize_png(width: u32, height: u32, filtered: [u8]) -> Vec<u8> {
+    let compressed = zlib_compress_runs(filtered)
+    let out = Vec.with_capacity(compressed.len() + 128)
+    let signature_index = 0u64
+    while signature_index < 8 {
+        out.push(PNG_SIGNATURE[signature_index])
+        signature_index += 1
+    }
+
+    // IHDR: width, height, bit depth 8, color type 6 (RGBA), 0/0/0.
+    let ihdr: [u8; 13] = [0; 13]
+    ihdr[0] = (width >> 24).to_u8()
+    ihdr[1] = (width >> 16).to_u8()
+    ihdr[2] = (width >> 8).to_u8()
+    ihdr[3] = width.to_u8()
+    ihdr[4] = (height >> 24).to_u8()
+    ihdr[5] = (height >> 16).to_u8()
+    ihdr[6] = (height >> 8).to_u8()
+    ihdr[7] = height.to_u8()
+    ihdr[8] = 8
+    ihdr[9] = 6
+    write_chunk(out, b"IHDR", ihdr)
+
+    write_chunk(out, b"IDAT", compressed.view_of())
+    write_chunk(out, b"IEND", [])
+    out
+}
+
+// Encodes raw RGBA bytes (row-major, 4 bytes per pixel) as a PNG file.
+// Returns an empty vector for zero or inconsistent dimensions.
+pub fn encode_rgba(width: u32, height: u32, rgba: [u8]) -> Vec<u8> {
+    let w = width.to_u64()
+    let h = height.to_u64()
+    if h != 0 && w > std.u64.MAX / h {
+        return []
+    }
+    let pixels = w * h
+    if pixels != 0 && pixels > std.u64.MAX / 4 {
+        return []
+    }
+    if width == 0 || height == 0 || rgba.len() != pixels * 4 {
+        return []
+    }
+    let filtered = filter_scanlines(width, height, rgba)
+    finalize_png(width, height, filtered.view_of())
+}
+
+// Encodes `Color` pixels directly, avoiding the intermediate RGBA buffer.
+pub fn encode_pixels(width: u32, height: u32, pixels: [Color]) -> Vec<u8> {
+    let w = width.to_u64()
+    let h = height.to_u64()
+    if h != 0 && w > std.u64.MAX / h {
+        return []
+    }
+    if width == 0 || height == 0 || pixels.len() != w * h {
+        return []
+    }
+    let stride = w * 4
+    let filtered = Vec.with_capacity(h * (stride + 1))
+    let row_index = 0u64
+    while row_index < h {
+        let row = Vec.with_capacity(stride)
+        let x = 0u64
+        while x < w {
+            let pixel = pixels[row_index * w + x]
+            row.push(pixel.r)
+            row.push(pixel.g)
+            row.push(pixel.b)
+            row.push(pixel.a)
+            x += 1
+        }
+        filter_row(filtered, row.view_of(), stride)
+        row_index += 1
+    }
+    finalize_png(width, height, filtered.view_of())
+}

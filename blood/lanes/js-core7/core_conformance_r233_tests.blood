@@ -1,0 +1,140 @@
+namespace megi_core
+
+// Ports tests/conformance_r233.rs: DOM conformance regressions (clone
+// attributes, fragment insertion, ancestor bits).
+
+fn r233_el(mut document: Document, name: str, attributes: Vec<Attribute>) -> NodeId {
+    document.create_element(Namespace.Html, name, attributes)
+}
+
+test "clone node copies attributes and children" {
+    let document = Document.new()
+    let root = document.root()
+    let parent = r233_el(mut document, "div", [Attribute.new("data-x", "1")])
+    assert document.append_child(root, parent)
+    let child = r233_el(mut document, "span", [])
+    assert document.append_child(parent, child)
+    let deep = match document.clone_node(parent, true) {
+        .Some(id) => id,
+        .None => {
+            assert false
+            NodeId.from_index(0)
+        }
+    }
+    assert document.children_ids(deep).len() == 1
+    let data_x: Option<str> = match document.node(deep).as_element() {
+        .Some(e) => e.get_attribute("data-x"),
+        .None => .None,
+    }
+    assert data_x == .Some("1")
+    let child_clone = document.children_ids(deep)[0]
+    assert child_clone != child
+    assert document.node(child_clone).parent == .Some(deep)
+}
+
+test "insert before child with reference orders nodes" {
+    let document = Document.new()
+    let root = document.root()
+    let parent = r233_el(mut document, "div", [])
+    assert document.append_child(root, parent)
+    let a = r233_el(mut document, "a", [])
+    let b = r233_el(mut document, "b", [])
+    let _ = expect_node(document.insert_before_child(parent, a, .None))
+    let _ = expect_node(document.insert_before_child(parent, b, .Some(a)))
+    let order: Vec<str> = []
+    for id in document.children(parent) {
+        match document.node(id).as_element() {
+            .Some(e) => order.push(e.local_name.clone()),
+            .None => {}
+        }
+    }
+    assert order == ["b", "a"]
+}
+
+test "compare document position ancestor chain" {
+    let document = Document.new()
+    let root = document.root()
+    let outer = r233_el(mut document, "div", [])
+    assert document.append_child(root, outer)
+    let inner = r233_el(mut document, "section", [])
+    assert document.append_child(outer, inner)
+    let leaf = r233_el(mut document, "span", [])
+    assert document.append_child(inner, leaf)
+    assert document.compare_document_position(outer, leaf) == 20 // CONTAINED_BY|FOLLOWING
+    assert document.compare_document_position(leaf, outer) == 10 // CONTAINS|PRECEDING
+}
+
+test "insert node before itself is a noop" {
+    let document = Document.new()
+    let root = document.root()
+    let parent = r233_el(mut document, "div", [])
+    assert document.append_child(root, parent)
+    let a = r233_el(mut document, "a", [])
+    assert document.append_child(parent, a)
+    let inserted = expect_vec(document.insert_node(parent, a, .Some(a)))
+    assert inserted.is_empty()
+    assert document.children_ids(parent).len() == 1
+}
+
+test "compare document position is linear on deep branches" {
+    // #681: the common-ancestor search was O(depth^2). Two branches sharing
+    // only the root are the worst case.
+    let document = Document.new()
+    let root = document.root()
+    let left = r233_el(mut document, "div", [])
+    assert document.append_child(root, left)
+    let right = r233_el(mut document, "div", [])
+    assert document.append_child(root, right)
+    let leaf_left = left
+    let leaf_right = right
+    let depth: u64 = 20000
+    for _ in 0..depth {
+        let node = r233_el(mut document, "span", [])
+        assert document.append_child(leaf_left, node)
+        leaf_left = node
+        let node = r233_el(mut document, "span", [])
+        assert document.append_child(leaf_right, node)
+        leaf_right = node
+    }
+    // Both branches hang from the root, so they are connected: left precedes.
+    assert document.compare_document_position(leaf_left, leaf_right) == 4
+    assert document.compare_document_position(leaf_right, leaf_left) == 2
+    assert document.compare_document_position(left, leaf_left) == 20
+    assert document.compare_document_position(leaf_left, left) == 10
+}
+
+// #2316 / WHATWG DOM §4.2.3 pre-insert: when `child` is the node itself, the
+// reference becomes the node's next sibling and insertion continues.
+test "insert before self keeps position and moves last child" {
+    let document = Document.new()
+    let root = document.root()
+    let parent = document.create_element(Namespace.Html, "ul", [])
+    let _ = document.append_child(root, parent)
+    let a = document.create_element(Namespace.Html, "li", [])
+    let b = document.create_element(Namespace.Html, "li", [])
+    let _ = document.append_child(parent, a)
+    let _ = document.append_child(parent, b)
+
+    // Already before its next sibling: order is unchanged.
+    let _ = document.insert_before_child(parent, a, .Some(a))
+    let children: Vec<NodeId> = []
+    let next = document.node(parent).first_child
+    loop {
+        let current = match next {
+            .Some(current) => current,
+            .None => break,
+        }
+        children.push(current)
+        next = document.node(current).next_sibling
+    }
+    assert children == [a, b]
+
+    // A last child of another parent becomes an append (next sibling is None).
+    let other = document.create_element(Namespace.Html, "div", [])
+    let _ = document.append_child(root, other)
+    let x = document.create_element(Namespace.Html, "span", [])
+    let _ = document.append_child(other, x)
+    let _ = document.insert_before_child(parent, x, .Some(x))
+    assert document.node(x).parent == .Some(parent)
+    assert document.node(parent).last_child == .Some(x)
+}

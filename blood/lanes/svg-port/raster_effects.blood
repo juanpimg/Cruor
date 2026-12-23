@@ -1,0 +1,411 @@
+namespace megi_svg
+
+// Clip paths, masks and the filter chain application. Ported from
+// crates/svg/src/raster/effects.rs.
+
+// Maps a reference definition's local geometry to device pixels.
+fn effect_point(effect: EffectRef, viewport: Transform, x: f32, y: f32) -> (f32, f32) {
+    let mapped = if effect.units == Units.ObjectBoundingBox {
+        (
+            effect.bbox.0 + x * effect.bbox.2,
+            effect.bbox.1 + y * effect.bbox.3,
+        )
+    } else {
+        (x, y)
+    }
+    let (x2, y2) = effect.transform.apply(mapped.0, mapped.1)
+    viewport.apply(x2, y2)
+}
+
+// Multiplies the layer alpha by the clip coverage of a `<clipPath>`
+// (intersection of all its child shapes, each with its own fill rule).
+pub fn apply_clip(
+    mut layer: Canvas,
+    resources: RenderResources,
+    effect: EffectRef,
+    viewport: Transform,
+) fails { SvgError } {
+    if effect.index.to_u64() >= resources.clip_paths.len() {
+        return
+    }
+    let spec = resources.clip_paths[effect.index.to_u64()]
+    let coverage: Vec<f32> = Vec.filled(layer.width * layer.height, 0.0f32)
+    for shape_index in 0..spec.shapes.len() {
+        let shape = spec.shapes[shape_index]
+        let device: Vec<SubPath> = []
+        for subpath_index in 0..shape.subpaths.len() {
+            let subpath = shape.subpaths[subpath_index]
+            let points: Vec<(f32, f32)> = []
+            for i in 0..subpath.points.len() {
+                let point = effect_point(effect, viewport, subpath.points[i].0, subpath.points[i].1)
+                if point.0.is_finite() && point.1.is_finite() {
+                    points.push(point)
+                }
+            }
+            if points.len() >= 2 {
+                device.push(SubPath { points, closed: subpath.closed })
+            }
+        }
+        fill_scanline(
+            device,
+            spec.fill_rule,
+            layer.width,
+            layer.height,
+            mut coverage,
+        )
+    }
+    for index in 0..layer.pixels.len() / 4 {
+        let offset = index * 4
+        let clipped = f32_clamp(coverage[index], 0.0, 1.0)
+        let value = layer.pixels[offset + 3].to_f32() * clipped
+        layer.pixels[offset + 3] = round_clamp_u8(value)
+    }
+}
+
+// Multiplies the layer alpha by the luminance of a `<mask>` content rendering.
+pub fn apply_mask(
+    mut layer: Canvas,
+    resources: RenderResources,
+    effect: EffectRef,
+    context: PaintContext,
+    mut budget: PatternBudget,
+) fails { SvgError } {
+    if effect.index.to_u64() >= resources.masks.len() {
+        return
+    }
+    let spec = resources.masks[effect.index.to_u64()]
+    let viewport = context.viewport
+    let bbox = effect.bbox
+    let content_transform = match spec.content_units {
+        .UserSpaceOnUse => Transform.IDENTITY,
+        .ObjectBoundingBox => {
+            let sx = if f32_abs(bbox.2) > SVG_EPSILON { bbox.2 } else { 1.0 }
+            let sy = if f32_abs(bbox.3) > SVG_EPSILON { bbox.3 } else { 1.0 }
+            Transform.translate(bbox.0, bbox.1).then(Transform.scale(sx, sy))
+        }
+    }
+    let mask_viewport = viewport.then(effect.transform).then(content_transform)
+    let content = Canvas.new(layer.width, layer.height)
+    for shape_index in 0..spec.shapes.len() {
+        let shape = spec.shapes[shape_index]
+        let shape_context = PaintContext {
+            shape_transform: shape.transform,
+            bbox: shape.bbox,
+            viewport: mask_viewport,
+            depth: context.depth,
+        }
+        draw_shape(mut content, shape, shape_context, resources, mut budget)?
+    }
+    // Reference region in the element's user space, then device pixels.
+    let region = mask_region_pixels(
+        layer,
+        effect,
+        viewport,
+        spec.x,
+        spec.y,
+        spec.width,
+        spec.height,
+    )?
+    for index in 0..layer.pixels.len() / 4 {
+        let offset = index * 4
+        let x = (index % layer.width).to_f32() + 0.5
+        let y = (index / layer.width).to_f32() + 0.5
+        let inside = match region {
+            .Some(r) => x >= r.0 && x < r.2 && y >= r.1 && y < r.3,
+            .None => false,
+        }
+        if !inside {
+            layer.pixels[offset + 3] = 0
+            continue
+        }
+        let mask_alpha = content.pixels[offset + 3].to_f32() / 255.0
+        let luminance = (0.2126 * content.pixels[offset].to_f32()
+            + 0.7152 * content.pixels[offset + 1].to_f32()
+            + 0.0722 * content.pixels[offset + 2].to_f32())
+            / 255.0
+        let coverage = f32_clamp(mask_alpha * luminance, 0.0, 1.0)
+        layer.pixels[offset + 3] = round_clamp_u8(layer.pixels[offset + 3].to_f32() * coverage)
+    }
+}
+
+// Computes the device-space rectangle of a mask/filter region.
+fn mask_region_pixels(
+    layer: Canvas,
+    effect: EffectRef,
+    viewport: Transform,
+    x: RegionLength,
+    y: RegionLength,
+    width: RegionLength,
+    height: RegionLength,
+) -> Option<(f32, f32, f32, f32)> fails { SvgError } {
+    let bbox = effect.bbox
+    let x_value: f32 = 0.0
+    let y_value: f32 = 0.0
+    let width_value: f32 = 0.0
+    let height_value: f32 = 0.0
+    if effect.units == Units.ObjectBoundingBox {
+        // In objectBoundingBox units plain numbers are fractions of the box.
+        x_value = bbox.0 + region_fraction(x, bbox.2)
+        y_value = bbox.1 + region_fraction(y, bbox.3)
+        width_value = region_fraction(width, bbox.2)
+        height_value = region_fraction(height, bbox.3)
+    } else {
+        x_value = x.resolve(bbox.2)
+        y_value = y.resolve(bbox.3)
+        width_value = width.resolve(bbox.2)
+        height_value = height.resolve(bbox.3)
+    }
+    if !x_value.is_finite()
+        || !y_value.is_finite()
+        || !width_value.is_finite()
+        || !height_value.is_finite()
+        || width_value <= 0.0
+        || height_value <= 0.0
+    {
+        return .None
+    }
+    let corners: Vec<(f32, f32)> = [
+        (x_value, y_value),
+        (x_value + width_value, y_value),
+        (x_value, y_value + height_value),
+        (x_value + width_value, y_value + height_value),
+    ]
+    let min_x = f32_infinity()
+    let min_y = f32_infinity()
+    let max_x = f32_neg_infinity()
+    let max_y = f32_neg_infinity()
+    for i in 0..corners.len() {
+        let (rx, ry) = effect.transform.apply(corners[i].0, corners[i].1)
+        let (px, py) = viewport.apply(rx, ry)
+        if px.is_finite() && py.is_finite() {
+            min_x = f32_min(min_x, px)
+            min_y = f32_min(min_y, py)
+            max_x = f32_max(max_x, px)
+            max_y = f32_max(max_y, py)
+        }
+    }
+    if !min_x.is_finite() || !min_y.is_finite() {
+        return .None
+    }
+    .Some((
+        f32_clamp(min_x, 0.0, layer.width.to_f32()),
+        f32_clamp(min_y, 0.0, layer.height.to_f32()),
+        f32_clamp(max_x, 0.0, layer.width.to_f32()),
+        f32_clamp(max_y, 0.0, layer.height.to_f32()),
+    ))
+}
+
+fn region_fraction(value: RegionLength, base: f32) -> f32 {
+    match value {
+        .Number(number) => number * base,
+        .Percent(percent) => percent * base,
+    }
+}
+
+// Worst-case scratch bytes for a filter chain: 4 base buffers plus at most two
+// full-layer buffers per primitive (#430).
+pub fn filter_scratch_bytes(layer_bytes: u64, primitives: u64) -> u64 {
+    sat_mul(layer_bytes, sat_add(4, sat_mul(2, primitives)))
+}
+
+// Applies a supported filter chain to the layer pixels.
+pub fn apply_filter(
+    mut layer: Canvas,
+    spec: FilterSpec,
+    effect: EffectRef,
+    viewport: Transform,
+) fails { SvgError } {
+    if spec.primitives.len() == 0 {
+        return
+    }
+    let region = mask_region_pixels(
+        layer,
+        effect,
+        viewport,
+        spec.x,
+        spec.y,
+        spec.width,
+        spec.height,
+    )?
+    let transform = viewport.then(effect.transform)
+    let scale = sqrt_f32(f32_abs(transform.a * transform.d - transform.b * transform.c))
+    if !scale.is_finite() || scale <= 0.0 {
+        return
+    }
+    // Bound worst-case scratch before cloning (#430).
+    let layer_bytes = layer.pixels.len().to_u64()
+    let worst_case = filter_scratch_bytes(layer_bytes, spec.primitives.len())
+    if worst_case > MAX_FILTER_SCRATCH_BYTES {
+        fail SvgError.Limit("SVG filter scratch budget exceeded")
+    }
+    let source = layer.pixels.clone()
+    let source_alpha = source.clone()
+    for index in 0..source_alpha.len() / 4 {
+        source_alpha[index * 4] = 0
+        source_alpha[index * 4 + 1] = 0
+        source_alpha[index * 4 + 2] = 0
+    }
+    let results: Map<str, Vec<u8>> = Map.new<str, Vec<u8>>()
+    let previous = source.clone()
+    // A reference to a result that does not exist resolves to transparent
+    // black, not to the source graphic.
+    let transparent: Vec<u8> = Vec.filled(source.len(), 0u8)
+    for primitive_index in 0..spec.primitives.len() {
+        let primitive = spec.primitives[primitive_index].clone()
+        let pixels: Vec<u8> = []
+        let result: Option<str> = .None
+        match primitive {
+            .GaussianBlur { std_deviation, input, result: named } => {
+                pixels = filter_input_pixels(
+                    input,
+                    source,
+                    source_alpha,
+                    previous,
+                    results,
+                    transparent,
+                )
+                box_blur(mut pixels, layer.width, layer.height, f32_max(std_deviation * scale, 0.0))
+                result = named
+            }
+            .Offset { dx, dy, input, result: named } => {
+                pixels = filter_input_pixels(
+                    input,
+                    source,
+                    source_alpha,
+                    previous,
+                    results,
+                    transparent,
+                )
+                let offset_x = f32_clamp(f32_round(dx * scale), -2147483648.0, 2147483647.0).to_i64()
+                let offset_y = f32_clamp(f32_round(dy * scale), -2147483648.0, 2147483647.0).to_i64()
+                offset_pixels(mut pixels, layer.width, layer.height, offset_x, offset_y)
+                result = named
+            }
+            .Flood { color, opacity, result: named } => {
+                let alpha = f32_clamp(color.a.to_f32() / 255.0 * opacity, 0.0, 1.0)
+                pixels = Vec.filled(layer.pixels.len(), 0u8)
+                for index in 0..pixels.len() / 4 {
+                    pixels[index * 4] = color.r
+                    pixels[index * 4 + 1] = color.g
+                    pixels[index * 4 + 2] = color.b
+                    pixels[index * 4 + 3] = round_clamp_u8(alpha * 255.0)
+                }
+                result = named
+            }
+            .ColorMatrix { kind, input, result: named } => {
+                let src = filter_input_pixels(
+                    input,
+                    source,
+                    source_alpha,
+                    previous,
+                    results,
+                    transparent,
+                )
+                pixels = apply_color_matrix(src, kind)
+                result = named
+            }
+            .Blend { mode, input, input2, result: named } => {
+                let src = filter_input_pixels(
+                    input,
+                    source,
+                    source_alpha,
+                    previous,
+                    results,
+                    transparent,
+                )
+                let dst = filter_input_pixels(
+                    input2,
+                    source,
+                    source_alpha,
+                    previous,
+                    results,
+                    transparent,
+                )
+                pixels = blend_images(src, dst, mode)
+                result = named
+            }
+            .Merge { inputs, result: named } => {
+                pixels = Vec.filled(layer.pixels.len(), 0u8)
+                for input_index in 0..inputs.len() {
+                    let next = filter_input_pixels(
+                        inputs[input_index],
+                        source,
+                        source_alpha,
+                        previous,
+                        results,
+                        transparent,
+                    )
+                    pixels = composite_over(next, pixels)
+                }
+                result = named
+            }
+            .Composite { operator, input, input2, result: named } => {
+                let src = filter_input_pixels(
+                    input,
+                    source,
+                    source_alpha,
+                    previous,
+                    results,
+                    transparent,
+                )
+                let dst = filter_input_pixels(
+                    input2,
+                    source,
+                    source_alpha,
+                    previous,
+                    results,
+                    transparent,
+                )
+                pixels = composite_images_ext(src, dst, operator)
+                result = named
+            }
+        }
+        previous = pixels.clone()
+        match result {
+            .Some(name) => results.insert(name.clone(), pixels.clone()),
+            .None => {}
+        }
+    }
+    let output = previous
+    match region {
+        .Some(rect) => {
+            let (x0, y0, x1, y1) = rect
+            for y in 0..layer.height {
+                for x in 0..layer.width {
+                    let inside = (x.to_f32() + 0.5) >= x0
+                        && (x.to_f32() + 0.5) < x1
+                        && (y.to_f32() + 0.5) >= y0
+                        && (y.to_f32() + 0.5) < y1
+                    if !inside {
+                        let offset = (y * layer.width + x) * 4
+                        output[offset + 3] = 0
+                    }
+                }
+            }
+        }
+        .None => {}
+    }
+    layer.pixels = output
+    // A filter can spread content past the shape's coverage, so the layer no
+    // longer has meaningful coverage bounds.
+    layer.mark_full_coverage()
+}
+
+fn filter_input_pixels(
+    reference: FilterInput,
+    source: Vec<u8>,
+    source_alpha: Vec<u8>,
+    previous: Vec<u8>,
+    results: Map<str, Vec<u8>>,
+    transparent: Vec<u8>,
+) -> Vec<u8> {
+    match reference {
+        .SourceGraphic => source,
+        .SourceAlpha => source_alpha,
+        .Previous => previous,
+        .Named(name) => match results.get(name) {
+            .Some(value) => value.clone(),
+            .None => transparent,
+        },
+    }
+}

@@ -1,0 +1,286 @@
+namespace megi_layout
+
+// Box tree fix-up rules (CSS 2.2 §9.2.1.1, CSS 2.1 §17.2.1).
+// Split from box_tree.blood: classification lives there, normalization here.
+
+fn bt_has_block_child(children: Vec<BoxNode>) -> bool {
+    for child in children {
+        if child.is_block() || child.is_block_level_replaced() { return true }
+    }
+    false
+}
+
+fn bt_has_inline_child(children: Vec<BoxNode>) -> bool {
+    for child in children {
+        if !child.is_block() && !child.is_block_level_replaced() { return true }
+    }
+    false
+}
+
+// Wraps a contiguous run of inline-level children in an anonymous block,
+// unless the run is only collapsible whitespace.
+fn bt_flush_inline_run(mut run: Vec<BoxNode>, mut out: Vec<BoxNode>, inherited: Option<Style>) {
+    if run.len() == 0 { return }
+    let significant = false
+    for child in run.clone() {
+        if !is_collapsible_whitespace_box(child) {
+            significant = true
+            break
+        }
+    }
+    if !significant { return }
+    let anon = BoxNode.generated(.AnonymousBlock, inherited)
+    anon.children = run
+    out.push(anon)
+}
+
+// CSS 2.2 §9.2.1.1: contiguous inline runs between block-level siblings are
+// wrapped into anonymous blocks.
+pub fn normalize_block_children(children: Vec<BoxNode>, inherited: Option<Style>) -> Vec<BoxNode> {
+    if !bt_has_block_child(children.clone()) || !bt_has_inline_child(children.clone()) {
+        return children
+    }
+    let normalized: Vec<BoxNode> = []
+    let run: Vec<BoxNode> = []
+    for child in children {
+        if child.is_block() || child.is_block_level_replaced() {
+            bt_flush_inline_run(run, mut normalized, inherited)
+            run = Vec.with_capacity(0)
+            normalized.push(child)
+        } else {
+            run.push(child)
+        }
+    }
+    bt_flush_inline_run(run, mut normalized, inherited)
+    normalized
+}
+
+fn bt_fragment(node: BoxNode, children: Vec<BoxNode>) -> BoxNode {
+    let fragment = BoxNode.new(node.kind, node.node, node.style)
+    fragment.colspan = node.colspan
+    fragment.rowspan = node.rowspan
+    fragment.intrinsic_width = node.intrinsic_width
+    fragment.intrinsic_height = node.intrinsic_height
+    fragment.baseline = node.baseline
+    fragment.is_float = node.is_float
+    fragment.float_side = node.float_side
+    fragment.is_pseudo = node.is_pseudo
+    fragment.children = children
+    fragment
+}
+
+// CSS 2.2 §9.2.1.1: an inline box containing block-level children is split
+// around them, so the blocks can be hoisted to the block container.
+fn bt_split_inline_box(node: BoxNode) -> Vec<BoxNode> {
+    if node.kind != .InlineNode {
+        let one: Vec<BoxNode> = [node]
+        return one
+    }
+    let needs_split = false
+    for child in node.children.clone() {
+        if child.is_block() || child.is_block_level_replaced() {
+            needs_split = true
+            break
+        }
+    }
+    if !needs_split {
+        let one: Vec<BoxNode> = [node]
+        return one
+    }
+    let out: Vec<BoxNode> = []
+    let run: Vec<BoxNode> = []
+    for child in node.children.clone() {
+        for candidate in bt_split_inline_box(child) {
+            if candidate.is_block() || candidate.is_block_level_replaced() {
+                if run.len() > 0 {
+                    out.push(bt_fragment(node, run))
+                    run = Vec.with_capacity(0)
+                }
+                out.push(candidate)
+            } else {
+                run.push(candidate)
+            }
+        }
+    }
+    if run.len() > 0 {
+        out.push(bt_fragment(node, run))
+    }
+    out
+}
+
+pub fn split_blocks_out_of_inlines(children: Vec<BoxNode>) -> Vec<BoxNode> {
+    let needs_split = false
+    for child in children.clone() {
+        if child.kind == .InlineNode {
+            for grandchild in child.children {
+                if grandchild.is_block() || grandchild.is_block_level_replaced() {
+                    needs_split = true
+                    break
+                }
+            }
+        }
+        if needs_split { break }
+    }
+    if !needs_split { return children }
+    let out: Vec<BoxNode> = []
+    for child in children {
+        for piece in bt_split_inline_box(child) {
+            out.push(piece)
+        }
+    }
+    out
+}
+
+// A text run that resolves to nothing once white space collapses.
+fn bt_ignorable_whitespace(child: BoxNode) -> bool {
+    if child.kind != .TextNode { return false }
+    let collapsing = match child.style {
+        .Some(style) => style.white_space != .Pre,
+        .None => true,
+    }
+    if !collapsing { return false }
+    for c: u32 in child.text.chars() {
+        if !bt_ascii_whitespace(c) { return false }
+    }
+    true
+}
+
+fn bt_flush_cells(mut cells: Vec<BoxNode>, mut out: Vec<BoxNode>, inherited: Option<Style>) {
+    if cells.len() == 0 { return }
+    let row = BoxNode.generated(.AnonymousTableRow, inherited)
+    row.children = cells
+    out.push(row)
+}
+
+fn bt_flush_other(mut children: Vec<BoxNode>, mut out: Vec<BoxNode>, inherited: Option<Style>) {
+    if children.len() == 0 { return }
+    let cell = BoxNode.generated(.AnonymousTableCell, inherited)
+    cell.children = children
+    let row = BoxNode.generated(.AnonymousTableRow, inherited)
+    row.children.push(cell)
+    out.push(row)
+}
+
+// CSS 2.1 §17.2.1: children of a table box. Stray cells get an anonymous row;
+// other stray content gets an anonymous row and cell; whitespace is dropped.
+pub fn table_fixup_children(children: Vec<BoxNode>, inherited: Option<Style>) -> Vec<BoxNode> {
+    let needs_fixup = false
+    for child in children.clone() {
+        match child.kind {
+            .TableRow => {}
+            .TableRowGroup => {}
+            .TableCaption => {}
+            .TableColumn => {}
+            _ => {
+                needs_fixup = true
+            }
+        }
+        if needs_fixup { break }
+    }
+    if !needs_fixup { return children }
+    let out: Vec<BoxNode> = []
+    let pending_cells: Vec<BoxNode> = []
+    let pending_other: Vec<BoxNode> = []
+    for child in children {
+        match child.kind {
+            .TableCell => {
+                bt_flush_other(pending_other, mut out, inherited)
+                pending_other = Vec.with_capacity(0)
+                pending_cells.push(child)
+            }
+            .TableRow => {
+                bt_flush_cells(pending_cells, mut out, inherited)
+                pending_cells = Vec.with_capacity(0)
+                bt_flush_other(pending_other, mut out, inherited)
+                pending_other = Vec.with_capacity(0)
+                out.push(child)
+            }
+            .TableRowGroup => {
+                bt_flush_cells(pending_cells, mut out, inherited)
+                pending_cells = Vec.with_capacity(0)
+                bt_flush_other(pending_other, mut out, inherited)
+                pending_other = Vec.with_capacity(0)
+                out.push(child)
+            }
+            .TableCaption => {
+                bt_flush_cells(pending_cells, mut out, inherited)
+                pending_cells = Vec.with_capacity(0)
+                bt_flush_other(pending_other, mut out, inherited)
+                pending_other = Vec.with_capacity(0)
+                out.push(child)
+            }
+            .TableColumn => {
+                bt_flush_cells(pending_cells, mut out, inherited)
+                pending_cells = Vec.with_capacity(0)
+                bt_flush_other(pending_other, mut out, inherited)
+                pending_other = Vec.with_capacity(0)
+                out.push(child)
+            }
+            _ => {
+                if bt_ignorable_whitespace(child) { continue }
+                bt_flush_cells(pending_cells, mut out, inherited)
+                pending_cells = Vec.with_capacity(0)
+                pending_other.push(child)
+            }
+        }
+    }
+    bt_flush_cells(pending_cells, mut out, inherited)
+    bt_flush_other(pending_other, mut out, inherited)
+    out
+}
+
+// CSS 2.1 §17.2.1: children of a row group. Rows stay; everything else is
+// wrapped in an anonymous row.
+pub fn row_group_fixup_children(children: Vec<BoxNode>, inherited: Option<Style>) -> Vec<BoxNode> {
+    let all_rows = true
+    for child in children.clone() {
+        if child.kind != .TableRow {
+            all_rows = false
+            break
+        }
+    }
+    if all_rows { return children }
+    let out: Vec<BoxNode> = []
+    let pending: Vec<BoxNode> = []
+    for child in children {
+        if child.kind == .TableRow {
+            bt_flush_cells(pending, mut out, inherited)
+            pending = Vec.with_capacity(0)
+            out.push(child)
+        } else {
+            pending.push(child)
+        }
+    }
+    bt_flush_cells(pending, mut out, inherited)
+    out
+}
+
+// CSS 2.1 §17.2.1: children of a row. Cells stay; stray content goes into an
+// anonymous cell appended after them.
+pub fn row_fixup_children(children: Vec<BoxNode>, inherited: Option<Style>) -> Vec<BoxNode> {
+    let all_cells = true
+    for child in children.clone() {
+        if child.kind != .TableCell {
+            all_cells = false
+            break
+        }
+    }
+    if all_cells { return children }
+    let out: Vec<BoxNode> = []
+    let pending: Vec<BoxNode> = []
+    for child in children {
+        if child.kind == .TableCell {
+            bt_flush_other(pending, mut out, inherited)
+            pending = Vec.with_capacity(0)
+            out.push(child)
+        } else {
+            pending.push(child)
+        }
+    }
+    if pending.len() > 0 {
+        let cell = BoxNode.generated(.AnonymousTableCell, inherited)
+        cell.children = pending
+        out.push(cell)
+    }
+    out
+}

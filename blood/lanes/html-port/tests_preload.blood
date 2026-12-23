@@ -1,0 +1,137 @@
+namespace megi_html
+
+// Ports src/preload.rs mod tests.
+// The oracle uses Iterator::collect(); PreloadScanner.collect_all drains it.
+
+fn preload_scan(html: str) -> Vec<PreloadResource> {
+    let scanner = PreloadScanner.new(html)
+    scanner.collect_all()
+}
+
+test "preload: discovers script stylesheet and image" {
+    let found = preload_scan(
+        "<script src=\"a.js\"></script><link rel=\"stylesheet\" href=\"s.css\"><img src=\"i.png\">",
+    )
+    assert found.len() == 3
+    assert found[0].kind == PreloadResourceKind.Script
+    assert found[0].url == "a.js"
+    assert found[1].kind == PreloadResourceKind.Stylesheet
+    assert found[1].url == "s.css"
+    assert found[2].kind == PreloadResourceKind.Image
+    assert found[2].url == "i.png"
+}
+
+test "preload: base href applies to later resources and first base wins" {
+    let found = preload_scan(
+        "<img src=\"early.png\"><base href=\" /assets/ \"><base href=\"/ignored/\"><img src=\"late.png\">",
+    )
+    assert found.len() == 2
+    assert found[0].base_href == .None
+    assert found[1].url == "late.png"
+    assert found[1].base_href == .Some("/assets/")
+}
+
+test "preload: template contents are not preloaded" {
+    let found = preload_scan(
+        "<template><img src=\"t.png\"><script src=\"t.js\"></script><base href=\"/t/\"><template><link rel=\"stylesheet\" href=\"n.css\"></template></template><img src=\"a.png\">",
+    )
+    assert found.len() == 1
+    assert found[0].url == "a.png"
+    assert found[0].base_href == .None
+}
+
+test "preload: script data is not scanned" {
+    let found = preload_scan(
+        "<script>var s = \"<img src='x.png'>\";</script><img src=\"a.png\"><script><template>\"</template>\"</script><img src=\"b.png\">",
+    )
+    let urls: Vec<str> = []
+    for resource in found {
+        urls.push(resource.url.clone())
+    }
+    assert urls == ["a.png", "b.png"]
+}
+
+test "preload: style raw text is not scanned" {
+    let found = preload_scan("<style><img src=\"x.png\"></style><img src=\"a.png\">")
+    assert found.len() == 1
+    assert found[0].url == "a.png"
+}
+
+test "preload: rcdata title and textarea are not scanned" {
+    let found = preload_scan(
+        "<title><img src=\"x.png\"></title><textarea><img src=\"y.png\"></textarea><img src=\"a.png\">",
+    )
+    assert found.len() == 1
+    assert found[0].url == "a.png"
+}
+
+test "preload: duplicate urls are emitted once" {
+    let found = preload_scan(
+        "<img src=\"a.png\"><img src=\"a.png\"><script src=\"a.png\"></script><link rel=\"stylesheet\" href=\"a.png\">",
+    )
+    assert found.len() == 1
+    assert found[0].kind == PreloadResourceKind.Image
+}
+
+test "preload: attribute names are case insensitive" {
+    let found = preload_scan(
+        "<IMG SRC=\"A.png\"><LINK REL=\"StyleSheet\" HREF=\"S.CSS\"><SCRIPT SRC=\"A.JS\"></SCRIPT>",
+    )
+    let pairs: Vec<(PreloadResourceKind, str)> = []
+    for resource in found {
+        pairs.push((resource.kind, resource.url.clone()))
+    }
+    assert pairs
+        == [
+            (PreloadResourceKind.Image, "A.png"),
+            (PreloadResourceKind.Stylesheet, "S.CSS"),
+            (PreloadResourceKind.Script, "A.JS"),
+        ]
+}
+
+test "preload: stylesheet rel is a case insensitive token list" {
+    let found = preload_scan(
+        "<link rel=\"alternate StyleSheet\" href=\"s.css\"><link rel=\"icon\" href=\"i.png\"><link rel=\"stylesheet\">",
+    )
+    assert found.len() == 1
+    assert found[0].url == "s.css"
+}
+
+test "preload: comments and empty urls are ignored" {
+    let found = preload_scan("<!-- <img src=\"c.png\"> --><img src=\"\"><img src=\"  \"><img src=\"a.png\">")
+    assert found.len() == 1
+    assert found[0].url == "a.png"
+}
+
+test "preload: plaintext swallows the rest" {
+    let found = preload_scan("<plaintext><img src=\"x.png\">")
+    assert found.is_empty()
+}
+
+test "preload: resource cap bounds memory" {
+    let html = ""
+    for index in 0..MAX_PRELOAD_RESOURCES + 10 {
+        html.push("<img src=\"${index}.png\">")
+    }
+    let found = preload_scan(html)
+    assert found.len() == MAX_PRELOAD_RESOURCES
+    assert found[0].url == "0.png"
+    assert found[MAX_PRELOAD_RESOURCES - 1].url == "${MAX_PRELOAD_RESOURCES - 1}.png"
+}
+
+test "preload: oversized urls are skipped" {
+    let long = "x".repeat(MAX_PRELOAD_URL_BYTES + 1)
+    let html = "<img src=\"${long}\"><img src=\"a.png\">"
+    let found = preload_scan(html)
+    assert found.len() == 1
+    assert found[0].url == "a.png"
+}
+
+test "preload: scanning does not mutate a document" {
+    let html = "<template><img src=\"t.png\"></template><img src=\"a.png\">"
+    let doc = parse_document(html, false)
+    let before = serialize_dom_for_test(doc)
+    let found = preload_scan(html)
+    assert found.len() == 1
+    assert serialize_dom_for_test(doc) == before
+}

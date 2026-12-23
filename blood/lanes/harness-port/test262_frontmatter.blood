@@ -1,0 +1,230 @@
+namespace megi_harness
+
+// Tight hand-written parser for the Test262 YAML frontmatter.
+//
+// Ported from crates/test_harness/src/test262/frontmatter.rs. Metadata is a
+// YAML subset embedded in a `/*--- ... ---*/` block; only `flags`, `features`,
+// `includes`, `negative` and `description` are interpreted, unknown keys are
+// ignored.
+
+// Phase in which a `negative` test must fail (INTERPRETING.md).
+@derive(Eq)
+pub enum NegativePhase {
+    Parse,
+    Resolution,
+    Runtime,
+    // A phase this parser does not know; kept for an honest failure message.
+    Unknown(str),
+}
+
+pub fn NegativePhase.from_str(value: str) -> NegativePhase {
+    match value {
+        "parse" => NegativePhase.Parse,
+        "resolution" => NegativePhase.Resolution,
+        "runtime" => NegativePhase.Runtime,
+        other => NegativePhase.Unknown(other.clone()),
+    }
+}
+
+// The phase name as written in the frontmatter.
+pub fn NegativePhase.as_str(phase: NegativePhase) -> str {
+    match phase {
+        .Parse => "parse".clone(),
+        .Resolution => "resolution".clone(),
+        .Runtime => "runtime".clone(),
+        .Unknown(other) => other.clone(),
+    }
+}
+
+// A `negative:` expectation: throw `error_type` in `phase`.
+@derive(Eq)
+pub struct Negative {
+    pub phase: NegativePhase,
+    // Constructor name the thrown error must match, e.g. SyntaxError.
+    pub error_type: str,
+}
+
+// Metadata the harness consumes. Lists keep source order.
+@derive(Eq)
+pub struct Metadata {
+    pub description: str,
+    pub flags: Vec<str>,
+    pub features: Vec<str>,
+    pub includes: Vec<str>,
+    pub negative: Option<Negative>,
+}
+
+pub fn Metadata.default() -> Metadata {
+    Metadata { description: "", flags: [], features: [], includes: [], negative: .None }
+}
+
+// Whether `flag` is declared.
+pub fn Metadata.has_flag(m: Metadata, flag: str) -> bool {
+    for declared in m.flags.clone() {
+        if declared == flag {
+            return true
+        }
+    }
+    false
+}
+
+// Parse the first `/*--- ... ---*/` block of `source`. Missing or
+// unterminated metadata yields empty metadata (Test262 treats it as
+// optional; the caller reports the real failure).
+pub fn Metadata.parse(source: str) -> Metadata {
+    let start = match source.find("/*---") {
+        .Some(at) => at,
+        .None => return Metadata.default(),
+    }
+    let after = source[start + 5..source.len()].clone()
+    let block = match after.find("---*/") {
+        .Some(end) => after[0..end].clone(),
+        .None => after.clone(),
+    }
+    Metadata.from_block(block)
+}
+
+fn Metadata.from_block(block: str) -> Metadata {
+    let metadata = Metadata.default()
+    for entry in entries(block) {
+        let key = entry.0.clone()
+        let value = entry.1.clone()
+        match key {
+            "flags" => metadata.flags = parse_list(value.clone()),
+            "features" => metadata.features = parse_list(value.clone()),
+            "includes" => metadata.includes = parse_list(value.clone()),
+            "description" => metadata.description = first_line(value.clone()),
+            "negative" => metadata.negative = parse_negative(value.clone()),
+            _ => {}
+        }
+    }
+    metadata
+}
+
+// First `:`-split of a line.
+fn split_once_colon(line: str) -> Option<(str, str)> {
+    match line.find(":") {
+        .Some(at) => .Some((line[0..at].clone(), line[at + 1..line.len()].clone())),
+        .None => .None,
+    }
+}
+
+// One top-level key with its inline value plus every indented continuation.
+fn entries(block: str) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    let key = ""
+    let body: Vec<str> = []
+    let have = false
+    for line in block.lines() {
+        let trimmed = line.trim_end()
+        if trimmed.trim().is_empty() {
+            if have {
+                body.push("".clone())
+            }
+            continue
+        }
+        let indented = trimmed.starts_with(" ") || trimmed.starts_with("\t")
+        if !indented {
+            match split_once_colon(trimmed.clone()) {
+                .Some(pair) => {
+                    if have {
+                        out.push((key.clone(), std.text.join(body.clone(), "\n")))
+                    }
+                    key = pair.0.trim().clone()
+                    body = [pair.1.trim().clone()]
+                    have = true
+                    continue
+                }
+                .None => {}
+            }
+        }
+        if have {
+            body.push(trimmed.trim().clone())
+        }
+    }
+    if have {
+        out.push((key.clone(), std.text.join(body, "\n")))
+    }
+    out
+}
+
+// Inline flow list (`[a, b]`) or YAML block list (`- a` lines).
+pub fn parse_list(value: str) -> Vec<str> {
+    let cleaned = value.replace("[", " ").replace("]", " ")
+    let items: Vec<str> = []
+    for piece in cleaned.split(",") {
+        for line in piece.lines() {
+            let item = trim_leading_dashes(line.trim().clone()).trim().clone()
+            let item = strip_quotes(strip_comment(item))
+            if item != "" {
+                items.push(item.clone())
+            }
+        }
+    }
+    items
+}
+
+fn trim_leading_dashes(text: str) -> str {
+    let out = text.clone()
+    while out.starts_with("-") {
+        out = out[1..out.len()].clone()
+    }
+    out
+}
+
+fn parse_negative(value: str) -> Option<Negative> {
+    let phase: Option<NegativePhase> = .None
+    let error_type: Option<str> = .None
+    for line in value.lines() {
+        let pair = match split_once_colon(line.clone()) {
+            .Some(pair) => pair,
+            .None => continue,
+        }
+        let rest = strip_quotes(pair.1.trim().clone())
+        if pair.0.trim() == "phase" {
+            phase = .Some(NegativePhase.from_str(rest))
+        } else if pair.0.trim() == "type" {
+            error_type = .Some(rest.clone())
+        }
+    }
+    match phase {
+        .Some(found_phase) => match error_type {
+            .Some(found_type) => .Some(Negative { phase: found_phase, error_type: found_type }),
+            .None => .None,
+        },
+        .None => .None,
+    }
+}
+
+fn first_line(value: str) -> str {
+    for line in value.lines() {
+        let trimmed = line.trim()
+        if trimmed != "" && !is_block_indicator(trimmed.clone()) {
+            return trimmed.clone()
+        }
+    }
+    "".clone()
+}
+
+// `>` / `|` (with an optional chomping indicator) announce a block scalar.
+fn is_block_indicator(line: str) -> bool {
+    line == ">" || line == "|" || line == ">-" || line == "|-" || line == ">+" || line == "|+"
+}
+
+fn strip_quotes(value: str) -> str {
+    if value.len() >= 2 {
+        let first = value.byte(0)
+        let last = value.byte(value.len() - 1)
+        if (first == 34 && last == 34) || (first == 39 && last == 39) {
+            return value[1..value.len() - 1].clone()
+        }
+    }
+    value.clone()
+}
+
+fn strip_comment(value: str) -> str {
+    match value.find(" #") {
+        .Some(index) => value[0..index].clone(),
+        .None => value.clone(),
+    }
+}

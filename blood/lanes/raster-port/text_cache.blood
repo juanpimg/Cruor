@@ -1,0 +1,326 @@
+namespace megi_raster
+
+// Glyph masks, the mask cache keys and per-pass shaping caches.
+// Ported from crates/raster/src/rasterizer/text.rs and text/cache.rs.
+//
+// `Arc<GlyphMaskEntry>` payloads become owned values and `HashMap` becomes
+// `Map`; the mask cache itself lives in text_mask_cache.blood (NOTES.md).
+
+// One cached glyph mask, trimmed to its inked bounding box.
+pub struct GlyphMaskEntry {
+    pub mask: GlyphMask,
+    // Ink bounds inside the mask (exclusive upper bounds). Empty when blank.
+    pub x0: u32,
+    pub y0: u32,
+    pub x1: u32,
+    pub y1: u32,
+}
+
+pub fn GlyphMaskEntry.new(mask: GlyphMask) -> GlyphMaskEntry {
+    let x0 = mask.width
+    let y0 = mask.height
+    let x1 = 0u32
+    let y1 = 0u32
+    let row = 0u32
+    while row < mask.height {
+        let start = row.to_u64() * mask.width.to_u64()
+        let column = 0u32
+        while column < mask.width {
+            if mask.data[start + column.to_u64()] != 0 {
+                x0 = x0.min(column)
+                x1 = x1.max(column + 1)
+                y0 = y0.min(row)
+                y1 = y1.max(row + 1)
+            }
+            column += 1
+        }
+        row += 1
+    }
+    GlyphMaskEntry { mask, x0, y0, x1, y1 }
+}
+
+pub fn GlyphMaskEntry.is_blank(entry: GlyphMaskEntry) -> bool {
+    entry.x1 <= entry.x0 || entry.y1 <= entry.y0
+}
+
+// Maximum distinct shaped runs cached per pass.
+pub const MAX_SHAPED_RUNS: u64 = 512
+// Maximum distinct parsed font-family lists cached per pass.
+pub const MAX_FAMILY_LISTS: u64 = 256
+// Maximum font faces resolved per pass.
+pub const MAX_FACES: u64 = 64
+// Upper bound for a rasterized glyph size, mirroring the painter's ceiling.
+pub const MAX_RASTERIZED_FONT_SIZE: f32 = 1024.0
+
+// Per-pass text state: shaped runs, faces and the shared glyph masks.
+pub struct TextCache {
+    pub faces: Vec<Font>,
+    // PostScript name -> index into `faces` (u32.MAX = resolution failed).
+    pub face_ids: Map<str, u32>,
+    // Process-stable mask-cache face id per entry in `faces`.
+    pub face_mask_ids: Vec<Option<u32>>,
+    // Process-wide glyph-mask cache (one per paint pass in this port).
+    pub masks: MaskCache,
+    // Shaped runs keyed by the flattened shape key.
+    pub shaped: Map<str, ShapedRun>,
+    pub families: Map<str, Vec<str>>,
+    pub stats: RasterStats,
+}
+
+pub fn TextCache.default() -> TextCache {
+    TextCache {
+        faces: [],
+        face_ids: Map.new<str, u32>(),
+        face_mask_ids: [],
+        masks: MaskCache.with_default_budget(),
+        shaped: Map.new<str, ShapedRun>(),
+        families: Map.new<str, Vec<str>>(),
+        stats: RasterStats.default(),
+    }
+}
+
+// Advances the mask cache's pass counter (idle expiry).
+pub fn TextCache.begin_pass(mut cache: TextCache) {
+    cache.masks.begin_pass()
+}
+
+// Appends `b` to a copy of `a` separated by `'|'`.
+fn join_key(a: str, b: str) -> str {
+    let out = a
+    std.text.push_byte(mut out, 124u8)
+    let index = 0u64
+    while index < b.len() {
+        std.text.push_byte(mut out, b[index])
+        index += 1
+    }
+    out
+}
+
+// Flattened key of a shaped run: text, family, weight, italic and size bits.
+fn shape_key(text: str, family: str, weight: u16, italic: bool, size_bits: u32) -> str {
+    let key = join_key(text, family)
+    let digits = Vec.with_capacity(32)
+    push_u64(digits, weight.to_u64())
+    push_u64(digits, if italic { 1 } else { 0 })
+    push_u64(digits, size_bits.to_u64())
+    for digit in digits.view_of() {
+        std.text.push_byte(mut key, digit)
+        std.text.push_byte(mut key, 124u8)
+    }
+    key
+}
+
+// Decimal digits of `value`, least significant first.
+fn push_u64(mut out: Vec<u8>, value: u64) {
+    if value == 0 {
+        out.push(48u8)
+        return
+    }
+    let remaining = value
+    while remaining > 0 {
+        out.push((48 + remaining % 10).to_u8())
+        remaining = remaining / 10
+    }
+}
+
+// Resolves (and caches) the face of a shaped-run font reference.
+pub fn TextCache.face_index(mut cache: TextCache, database: FontDatabase, info: FontRefInfo) -> Option<u32> {
+    // `post_script_name` alone is not unique: subset faces share it, so the
+    // database face key disambiguates them (CSS Fonts 4 §4.5).
+    let key = match info.face_key {
+        .Some(face_key) => join_key(face_key, info.post_script_name),
+        .None => info.post_script_name,
+    }
+    if cache.face_ids.lookup(key) is .Some(index) {
+        return if index != std.u32.MAX { .Some(index) } else { .None }
+    }
+    // Bound both maps (#656): new faces are refused once the cap is reached.
+    if cache.face_ids.len() >= MAX_FACES {
+        return .None
+    }
+    if cache.faces.len() >= MAX_FACES {
+        let _ = cache.face_ids.insert(key, std.u32.MAX)
+        return .None
+    }
+    match database.font_by_ref_or_system(info) {
+        .Ok(font) => {
+            let index = cache.faces.len().to_u32()
+            cache.faces.push(font)
+            let mask_id = cache.masks.intern_face(cache.faces[index.to_u64()])
+            cache.face_mask_ids.push(mask_id)
+            let _ = cache.face_ids.insert(key, index)
+            .Some(index)
+        }
+        .Err(_) => {
+            let _ = cache.face_ids.insert(key, std.u32.MAX)
+            .None
+        }
+    }
+}
+
+// Returns the cached shaped run, shaping it on first use.
+pub fn TextCache.shape(
+    mut cache: TextCache,
+    database: FontDatabase,
+    text: str,
+    font_family: str,
+    font_weight: u16,
+    font_italic: bool,
+    font_size: f32,
+) -> Option<ShapedRun> {
+    let key = shape_key(text, font_family, font_weight, font_italic, font_size.to_bits())
+    if cache.shaped.lookup(key) is .Some(run) {
+        cache.stats.shaped_run_hits += 1
+        return .Some(run)
+    }
+
+    if cache.families.len() >= MAX_FAMILY_LISTS {
+        // Family lists are cheap to re-parse; drop the cache (#656).
+        cache.families = Map.new<str, Vec<str>>()
+    }
+    let families = match cache.families.lookup(font_family) {
+        .Some(list) => list,
+        .None => {
+            let parsed = parse_font_families(font_family)
+            // CSS Fonts §5.2: unavailable explicit families fall back to the
+            // UA default face instead of the bitmap stub (#1976).
+            ensure_chrome_default_fallback(parsed)
+            ensure_generic_fallback(parsed)
+            let _ = cache.families.insert(font_family, parsed)
+            parsed
+        }
+    }
+    let style = if font_italic { FontStyle.Italic } else { FontStyle.Normal }
+    match database.shape(families.view_of(), font_weight, style, font_size, text) {
+        .Ok(run) => {
+            cache.stats.shaped_runs += 1
+            if cache.shaped.len() >= MAX_SHAPED_RUNS {
+                // Owned runs are returned, so clearing only drops cache hits.
+                cache.shaped = Map.new<str, ShapedRun>()
+            }
+            let _ = cache.shaped.insert(key, run)
+            .Some(run)
+        }
+        .Err(_) => .None,
+    }
+}
+
+// Mask-cache key for one glyph, or None when the face bypasses the cache.
+fn TextCache.mask_key(cache: TextCache, face_index: u32, glyph_id: u16, size_bits: u32, x_bucket: u8) -> Option<MaskKey> {
+    if face_index.to_u64() >= cache.face_mask_ids.len() {
+        return .None
+    }
+    match cache.face_mask_ids[face_index.to_u64()] {
+        .Some(face) => .Some(MaskKey { face, glyph_id, size_bits, x_bucket }),
+        .None => .None,
+    }
+}
+
+// Returns the cached glyph mask, rasterizing it on first use.
+pub fn TextCache.mask(mut cache: TextCache, face_index: u32, glyph_id: u16, size_bits: u32, font_size: f32) -> Option<GlyphMaskEntry> {
+    let key = cache.mask_key(face_index, glyph_id, size_bits, 0)
+    if key is .Some(mask_key) {
+        if cache.masks.get(mask_key) is .Some(entry) {
+            cache.stats.glyph_mask_hits += 1
+            return .Some(entry)
+        }
+    }
+    if face_index.to_u64() >= cache.faces.len() {
+        return .None
+    }
+    match cache.faces[face_index.to_u64()].rasterize_glyph(font_size, glyph_id.to_u32()) {
+        .Ok(mask) => {
+            let entry = GlyphMaskEntry.new(mask)
+            if entry.is_blank() {
+                cache.stats.blank_glyph_masks += 1
+            } else {
+                cache.stats.glyph_masks_rasterized += 1
+            }
+            if key is .Some(mask_key) {
+                cache.masks.insert(mask_key, entry)
+            }
+            .Some(entry)
+        }
+        .Err(_) => .None,
+    }
+}
+
+// Returns the mask shifted right by `bucket` quarter pixels, deriving it from
+// the unshifted `base` mask on first use.
+pub fn TextCache.subpixel_mask(mut cache: TextCache, face_index: u32, glyph_id: u16, size_bits: u32, bucket: u8, base: GlyphMaskEntry) -> GlyphMaskEntry {
+    if bucket == 0 {
+        return base
+    }
+    let key = cache.mask_key(face_index, glyph_id, size_bits, bucket)
+    if key is .Some(mask_key) {
+        if cache.masks.get(mask_key) is .Some(entry) {
+            cache.stats.glyph_mask_hits += 1
+            return entry
+        }
+    }
+    let shifted = GlyphMaskEntry.new(shift_mask_x(base.mask, bucket))
+    if key is .Some(mask_key) {
+        cache.masks.insert(mask_key, shifted)
+    }
+    shifted
+}
+
+// Resamples `mask` horizontally by `bucket / SUBPIXEL_X_BUCKETS` of a pixel,
+// interpolating linearly between neighbouring coverage columns. Bucket 0 is
+// the identity; a shifted mask is one column wider.
+pub fn shift_mask_x(mask: GlyphMask, bucket: u8) -> GlyphMask {
+    let weight = bucket.min(SUBPIXEL_X_BUCKETS - 1).to_u32()
+    if weight == 0 || mask.width == 0 || mask.height == 0 {
+        return mask
+    }
+    let scale = SUBPIXEL_X_BUCKETS.to_u32()
+    let inverse = scale - weight
+    let width = mask.width + 1
+    let data = Vec.with_capacity(width.to_u64() * mask.height.to_u64())
+    let i = 0u64
+    while i < width.to_u64() * mask.height.to_u64() {
+        data.push(0u8)
+        i += 1
+    }
+    let row = 0u32
+    while row < mask.height {
+        let source_start = row.to_u64() * mask.width.to_u64()
+        let destination_start = row.to_u64() * width.to_u64()
+        let previous = 0u32
+        let x = 0u32
+        while x < mask.width {
+            let coverage = mask.data[source_start + x.to_u64()].to_u32()
+            // Rounded weighted average: (1 - t) * source[x] + t * source[x - 1].
+            data[destination_start + x.to_u64()] = ((coverage * inverse + previous * weight + scale / 2) / scale).to_u8()
+            previous = coverage
+            x += 1
+        }
+        data[destination_start + mask.width.to_u64()] = ((previous * weight + scale / 2) / scale).to_u8()
+        row += 1
+    }
+    GlyphMask { width, height: mask.height, data, left: mask.left, top: mask.top, advance: mask.advance }
+}
+
+// Per-character alpha lookup table for a text color.
+pub fn alpha_lut(color_alpha: u8) -> [u8; 256] {
+    let lut: [u8; 256] = [0; 256]
+    let coverage = 0u64
+    while coverage < 256 {
+        lut[coverage] = ((color_alpha.to_u32() * coverage.to_u32() + 127) / 255).to_u8()
+        coverage += 1
+    }
+    lut
+}
+
+// Splits a glyph origin into its whole pixel and nearest quarter-pixel bucket.
+pub fn subpixel_origin(origin_x: f32) -> (i32, u8) {
+    let floor = origin_x.floor()
+    let base = floor.to_i32()
+    let fraction = origin_x - floor
+    let bucket = (fraction * SUBPIXEL_X_BUCKETS.to_f32() + 0.5).floor().to_u8()
+    if bucket == SUBPIXEL_X_BUCKETS {
+        (base.saturating_add(1), 0)
+    } else {
+        (base, bucket)
+    }
+}

@@ -1,0 +1,387 @@
+namespace megi_core
+
+// Shadow DOM: roots, slot distribution and composed-tree retargeting.
+// WHATWG DOM §2.9 (retargeting) and §4.8 (shadow trees, slots).
+// Ported from crates/core/src/document/shadow.rs.
+
+// Mode of a shadow root (WHATWG DOM §4.8.1).
+@derive(Copy, Eq)
+pub enum ShadowRootMode {
+    // `element.shadowRoot` exposes the root.
+    Open,
+    // `element.shadowRoot` returns null.
+    Closed,
+}
+
+// Shadow root attached to a host element (WHATWG DOM §4.8).
+@derive(Copy, Eq)
+pub struct ShadowRootData {
+    // The DocumentFragment node that roots the shadow tree.
+    pub root: NodeId,
+    // Whether the root is exposed through `element.shadowRoot`.
+    pub mode: ShadowRootMode,
+}
+
+// Attaches a shadow root to `host` and returns the root DocumentFragment
+// (WHATWG DOM §4.8.2 attachShadow). A host has at most one shadow root.
+pub fn Document.attach_shadow(
+    mut d: Document,
+    host: NodeId,
+    mode: ShadowRootMode,
+) -> Result<NodeId, DomError> {
+    if Document.slot_of(d, host) is .None {
+        return .Err(DomError.UnknownNode(host))
+    }
+    let is_element = match Document.kind_of(d, host) {
+        .Some(kind) => match kind {
+            .Element(_) => true,
+            _ => false,
+        },
+        .None => false,
+    }
+    if !is_element {
+        return .Err(DomError.NotAnElement(host))
+    }
+    match d.shadow_roots.lookup(host) {
+        .Some(existing) => {
+            return .Err(DomError.HierarchyRequest { parent: host, child: existing.root })
+        }
+        .None => {}
+    }
+    let root = d.create_node(move NodeKind.DocumentFragment)
+    d.shadow_roots.insert(host, ShadowRootData { root, mode })
+    .Ok(root)
+}
+
+// The shadow root attached to `host`, whatever its mode.
+pub fn Document.shadow_root(d: Document, host: NodeId) -> Option<NodeId> {
+    match d.shadow_roots.lookup(host) {
+        .Some(data) => .Some(data.root),
+        .None => .None,
+    }
+}
+
+// Shadow root metadata (root handle and mode) for `host`.
+pub fn Document.shadow_root_data(d: Document, host: NodeId) -> Option<ShadowRootData> {
+    d.shadow_roots.lookup(host)
+}
+
+// Every (host, shadow root) pair, sorted by host handle for determinism.
+pub fn Document.shadow_root_entries(d: Document) -> Vec<(NodeId, NodeId)> {
+    let entries: Vec<(NodeId, NodeId)> = []
+    for host in d.shadow_roots.keys_view() {
+        match d.shadow_roots.lookup(host) {
+            .Some(data) => entries.push((host, data.root)),
+            .None => {}
+        }
+    }
+    entries.sort_by_key { pair => pair.0.get() }
+    entries
+}
+
+// The host element that owns the shadow root `root`.
+pub fn Document.shadow_host(d: Document, root: NodeId) -> Option<NodeId> {
+    for host in d.shadow_roots.keys_view() {
+        match d.shadow_roots.lookup(host) {
+            .Some(data) => {
+                if data.root == root {
+                    return .Some(host)
+                }
+            }
+            .None => {}
+        }
+    }
+    .None
+}
+
+// Name of a `<slot>` element (`name` attribute; empty when unnamed).
+// None when `slot` is not an HTML `<slot>`.
+pub fn Document.slot_name(d: Document, slot: NodeId) -> Option<str> {
+    let element = match Document.kind_of(d, slot) {
+        .Some(kind) => match kind {
+            .Element(element) => element,
+            _ => return .None,
+        },
+        .None => return .None,
+    }
+    if element.r#namespace != Namespace.Html
+        || !std.text.eq_ignore_ascii_case(element.local_name, "slot")
+    {
+        return .None
+    }
+    .Some(match ElementData.get_attribute(element, "name") {
+        .Some(name) => name,
+        .None => "",
+    })
+}
+
+// Root of the tree containing `node` (the document root or a shadow root).
+pub fn Document.tree_root(d: Document, node: NodeId) -> Option<NodeId> {
+    let current = node
+    // Bound by arena size so a corrupted parent cycle (#2149) terminates.
+    for _ in 0..=d.nodes.len() {
+        if Document.slot_of(d, current) is .None {
+            return .None
+        }
+        match Document.parent_of(d, current) {
+            .Some(parent) => current = parent,
+            .None => return .Some(current),
+        }
+    }
+    .Some(current)
+}
+
+// First `<slot>` in `root`'s tree with the given name (WHATWG DOM §4.8.4).
+pub fn Document.first_slot_named(d: Document, root: NodeId, name: str) -> Option<NodeId> {
+    for node in Document.descendants(d, root) {
+        match Document.slot_name(d, node) {
+            .Some(slot_name) => {
+                if slot_name == name {
+                    return .Some(node)
+                }
+            }
+            .None => {}
+        }
+    }
+    .None
+}
+
+// Slot name requested by a slotable node (element or text) through `slot`.
+pub fn Document.slotable_requested_name(d: Document, node: NodeId) -> Option<str> {
+    match Document.kind_of(d, node) {
+        .Some(kind) => match kind {
+            .Element(element) => .Some(match ElementData.get_attribute(element, "slot") {
+                .Some(slot) => slot,
+                .None => "",
+            }),
+            .Text(_) => .Some(""),
+            _ => .None,
+        },
+        .None => .None,
+    }
+}
+
+// Drops the shadow root registry, e.g. after the trees were materialized.
+pub fn Document.clear_shadow_roots(mut d: Document) {
+    d.shadow_roots.clear()
+}
+
+// Whether any element in this document hosts a shadow root.
+pub fn Document.has_shadow_roots(d: Document) -> bool {
+    !d.shadow_roots.is_empty()
+}
+
+// Children of `node` in the flattened tree (WHATWG DOM §4.8.6): a host
+// element shows its shadow tree, and a `<slot>` shows its assigned nodes
+// (or its fallback children when none).
+pub fn Document.composed_children(d: Document, node: NodeId) -> Vec<NodeId> {
+    // One level only; callers recurse by asking each child for its own.
+    match Document.shadow_root(d, node) {
+        .Some(root) => return Document.children(d, root),
+        .None => {}
+    }
+    if Document.slot_name(d, node).is_some() {
+        let host_exists = match Document.tree_root(d, node) {
+            .Some(root) => Document.shadow_host(d, root).is_some(),
+            .None => false,
+        }
+        if host_exists {
+            let assigned = Document.assigned_nodes(d, node)
+            if !assigned.is_empty() {
+                return assigned
+            }
+        }
+    }
+    Document.children(d, node)
+}
+
+// WHATWG DOM §4.8.4: manually assigns `nodes` to `slot` (`slot.assign`).
+// An empty list restores automatic distribution.
+pub fn Document.assign_slot(
+    mut d: Document,
+    slot: NodeId,
+    move nodes: Vec<NodeId>,
+) -> Result<(), DomError> {
+    if Document.slot_name(d, slot).is_none() {
+        return .Err(DomError.NotAnElement(slot))
+    }
+    if nodes.is_empty() {
+        let _ = d.manual_slot_assignment.remove(slot)
+    } else {
+        d.manual_slot_assignment.insert(slot, move nodes)
+    }
+    .Ok(())
+}
+
+// Nodes manually assigned to `slot` (empty when distribution is automatic).
+// Rust returns `&[NodeId]`; Blood returns an owned copy (NOTES.md).
+pub fn Document.manual_slot_nodes(d: Document, slot: NodeId) -> Vec<NodeId> {
+    match d.manual_slot_assignment.lookup(slot) {
+        .Some(nodes) => nodes,
+        .None => [],
+    }
+}
+
+// First slot in `root`'s tree whose manual assignment claims `node`.
+pub fn Document.manual_slot_owner(d: Document, root: NodeId, node: NodeId) -> Option<NodeId> {
+    for candidate in Document.descendants(d, root) {
+        if Document.slot_name(d, candidate).is_some() {
+            if Document.manual_slot_nodes(d, candidate).contains(node) {
+                return .Some(candidate)
+            }
+        }
+    }
+    .None
+}
+
+// Whether any slot claims `node` manually (it then leaves the auto pool).
+pub fn Document.is_manually_assigned(d: Document, node: NodeId) -> bool {
+    for nodes in d.manual_slot_assignment.values_view() {
+        if nodes.contains(node) {
+            return true
+        }
+    }
+    false
+}
+
+// WHATWG DOM §4.8.4: nodes assigned to `slot`. Manual assignment wins;
+// automatic distribution only fills what is left, and only the first slot
+// with a given name is active.
+pub fn Document.assigned_nodes(d: Document, slot: NodeId) -> Vec<NodeId> {
+    let name = match Document.slot_name(d, slot) {
+        .Some(name) => name,
+        .None => return [],
+    }
+    let root = match Document.tree_root(d, slot) {
+        .Some(root) => root,
+        .None => return [],
+    }
+    if Document.shadow_host(d, root) is .None {
+        return []
+    }
+    let assigned: Vec<NodeId> = []
+    for node in Document.manual_slot_nodes(d, slot) {
+        if Document.manual_slot_owner(d, root, node) == .Some(slot) {
+            assigned.push(node)
+        }
+    }
+    if Document.first_slot_named(d, root, name) == .Some(slot) {
+        let host = Document.shadow_host(d, root) ?? NodeId.from_index(0)
+        for child in Document.children(d, host) {
+            let requested = Document.slotable_requested_name(d, child)
+            let name_matches = match requested {
+                .Some(requested_name) => requested_name == name,
+                .None => false,
+            }
+            if name_matches
+                && !Document.is_manually_assigned(d, child)
+                && !assigned.contains(child)
+            {
+                assigned.push(child)
+            }
+        }
+    }
+    assigned
+}
+
+// Whether `ancestor` is `node` or one of its ancestors in shadow-including
+// tree order, crossing from a shadow root to its host (WHATWG DOM §2.9).
+pub fn Document.is_shadow_including_inclusive_ancestor(
+    d: Document,
+    ancestor: NodeId,
+    node: NodeId,
+) -> bool {
+    let current = Option.Some(node)
+    // The guard stops a malformed host-in-its-own-shadow-tree cycle.
+    for _ in 0..4096 {
+        let candidate = match current {
+            .Some(candidate) => candidate,
+            .None => return false,
+        }
+        if candidate == ancestor {
+            return true
+        }
+        let data = match Document.try_node(d, candidate) {
+            .Some(data) => data,
+            .None => return false,
+        }
+        current = match data.parent {
+            .Some(parent) => .Some(parent),
+            .None => Document.shadow_host(d, candidate),
+        }
+    }
+    false
+}
+
+// WHATWG DOM §2.9 retargeting: the target an observer at `relative_to` sees,
+// crossing shadow boundaries up to their hosts.
+pub fn Document.retarget(d: Document, relative_to: NodeId, target: NodeId) -> NodeId {
+    let current = target
+    // One iteration per shadow boundary, bounded by arena size (#2149).
+    for _ in 0..=d.nodes.len() {
+        let root = match Document.tree_root(d, current) {
+            .Some(root) => root,
+            .None => return current,
+        }
+        let host = match Document.shadow_host(d, root) {
+            .Some(host) => host,
+            .None => return current,
+        }
+        if Document.is_shadow_including_inclusive_ancestor(d, root, relative_to) {
+            return current
+        }
+        current = host
+    }
+    current
+}
+
+// Slot that `node` is assigned to, even inside a closed shadow tree.
+pub fn Document.slotted_slot(d: Document, node: NodeId) -> Option<NodeId> {
+    match Document.live_slotted_slot(d, node) {
+        .Some(slot) => .Some(slot),
+        .None => d.slot_records.lookup(node),
+    }
+}
+
+pub fn Document.live_slotted_slot(d: Document, node: NodeId) -> Option<NodeId> {
+    let name = Document.slotable_requested_name(d, node)?
+    let host = Document.parent_of(d, node)?
+    let data = Document.shadow_root_data(d, host)?
+    // Manual assignment wins over the slot-name distribution.
+    match Document.manual_slot_owner(d, data.root, node) {
+        .Some(owner) => .Some(owner),
+        .None => Document.first_slot_named(d, data.root, name),
+    }
+}
+
+// Snapshots the current distribution so `::slotted()` matching survives
+// flattening (the shadow trees are materialized into the light tree).
+pub fn Document.record_slot_distribution(mut d: Document) {
+    let records = Map.new<NodeId, NodeId>()
+    for pair in Document.shadow_root_entries(d) {
+        let root = pair.1
+        for slot in Document.descendants(d, root) {
+            if Document.slot_name(d, slot).is_none() {
+                continue
+            }
+            for node in Document.assigned_nodes(d, slot) {
+                if !records.contains(node) {
+                    records.insert(node, slot)
+                }
+            }
+        }
+    }
+    d.slot_records = records
+}
+
+// WHATWG DOM §4.8.5: slot that `node` is assigned to, if any.
+// `assignedSlot` hides slots of closed shadow roots, like the web.
+pub fn Document.assigned_slot(d: Document, node: NodeId) -> Option<NodeId> {
+    let slot = Document.slotted_slot(d, node)?
+    let host = Document.parent_of(d, node)?
+    let data = Document.shadow_root_data(d, host)?
+    if data.mode == ShadowRootMode.Closed {
+        return .None
+    }
+    .Some(slot)
+}

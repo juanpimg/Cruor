@@ -1,0 +1,250 @@
+namespace megi_image
+
+// EXIF metadata subset: image orientation and the embedded IFD1 thumbnail.
+// Ported from crates/image/src/exif.rs.
+//
+// Every offset comes from the file, so range checks use checked arithmetic
+// (a hostile TIFF can point an entry at u32::MAX, #359).
+
+// Maximum embedded EXIF thumbnail size accepted (64 KiB).
+pub const MAX_THUMBNAIL_BYTES: u64 = 65_536
+
+// Little/big-endian u16 at `offset`, or None when out of bounds.
+pub fn exif_read_u16(tiff: [u8], offset: u64, little: bool) -> Option<u16> {
+    let end = offset + 2
+    if end < offset || end > tiff.len() {
+        return .None
+    }
+    let first = tiff[offset].to_u16()
+    let second = tiff[offset + 1].to_u16()
+    if little {
+        .Some(first | (second << 8))
+    } else {
+        .Some((first << 8) | second)
+    }
+}
+
+// Little/big-endian u32 at `offset`, or None when out of bounds.
+pub fn exif_read_u32(tiff: [u8], offset: u64, little: bool) -> Option<u32> {
+    let end = offset + 4
+    if end < offset || end > tiff.len() {
+        return .None
+    }
+    let a = tiff[offset].to_u32()
+    let b = tiff[offset + 1].to_u32()
+    let c = tiff[offset + 2].to_u32()
+    let d = tiff[offset + 3].to_u32()
+    if little {
+        .Some(a | (b << 8) | (c << 16) | (d << 24))
+    } else {
+        .Some((a << 24) | (b << 16) | (c << 8) | d)
+    }
+}
+
+// Byte order of a TIFF header (`II` little, `MM` big), if valid.
+pub fn tiff_is_little(tiff: [u8]) -> Option<bool> {
+    if tiff.len() < 2 {
+        return .None
+    }
+    if tiff[0] == 73 && tiff[1] == 73 {
+        .Some(true)
+    } else if tiff[0] == 77 && tiff[1] == 77 {
+        .Some(false)
+    } else {
+        .None
+    }
+}
+
+// Embedded EXIF (IFD1) JPEG thumbnail bytes, if present.
+//
+// Only the first APP1/`Exif\0\0` segment before SOS is considered; IFD1 tags
+// JPEGInterchangeFormat (0x0201) and JPEGInterchangeFormatLength (0x0202)
+// must be LONG/1 and point inside the segment. Malformed offsets, oversized
+// lengths, non-JPEG payloads or a missing IFD1 return None. Rust returns a
+// borrowed slice; Blood copies it (NOTES.md).
+pub fn thumbnail(bytes: [u8]) -> Option<Vec<u8>> {
+    if !starts_with_bytes(bytes, [0xFF, 0xD8]) {
+        return .None
+    }
+    let index: u64 = 2
+    while index + 4 <= bytes.len() {
+        if bytes[index] != 0xFF {
+            return .None
+        }
+        let marker = bytes[index + 1]
+        index += 2
+        if marker == 0xD9 || marker == 0xDA {
+            return .None
+        }
+        if (marker >= 0xD0 && marker <= 0xD7) || marker == 0x01 {
+            continue
+        }
+        if index + 2 > bytes.len() {
+            return .None
+        }
+        let length = bytes[index].to_u64() * 256 + bytes[index + 1].to_u64()
+        if length < 2 || index + length > bytes.len() {
+            return .None
+        }
+        if marker == 0xE1 && starts_with_bytes(bytes[index + 2..index + length], b"Exif\0\0") {
+            return tiff_thumbnail(bytes[index + 8..index + length])
+        }
+        index += length
+    }
+    .None
+}
+
+// Parses IFD1 of a TIFF/EXIF payload and returns the embedded JPEG thumbnail.
+fn tiff_thumbnail(tiff: [u8]) -> Option<Vec<u8>> {
+    let little = tiff_is_little(tiff)?
+    if (exif_read_u16(tiff, 2, little) ?? 0) != 42 {
+        return .None
+    }
+    let ifd0 = (exif_read_u32(tiff, 4, little) ?? 0).to_u64()
+    let count0 = (exif_read_u16(tiff, ifd0, little) ?? 0).to_u64()
+    if count0 > 512 {
+        return .None
+    }
+    let next_ifd_offset = ifd0 + 2 + count0 * 12
+    let ifd1 = (exif_read_u32(tiff, next_ifd_offset, little) ?? 0).to_u64()
+    if ifd1 == 0 {
+        return .None
+    }
+    let count1 = (exif_read_u16(tiff, ifd1, little) ?? 0).to_u64()
+    if count1 > 512 {
+        return .None
+    }
+    let thumbnail_offset: Option<u32> = .None
+    let thumbnail_length: Option<u32> = .None
+    let entry: u64 = 0
+    while entry < count1 {
+        let offset = ifd1 + 2 + entry * 12
+        let tag = exif_read_u16(tiff, offset, little) ?? 0
+        let kind = exif_read_u16(tiff, offset + 2, little) ?? 0
+        let quantity = exif_read_u32(tiff, offset + 4, little) ?? 0
+        if quantity == 1 && kind == 4 {
+            let value = exif_read_u32(tiff, offset + 8, little) ?? 0
+            if tag == 0x0201 {
+                thumbnail_offset = .Some(value)
+            } else if tag == 0x0202 {
+                thumbnail_length = .Some(value)
+            }
+        }
+        entry += 1
+    }
+    let offset = match thumbnail_offset {
+        .Some(v) => v.to_u64(),
+        .None => return .None,
+    }
+    let length = match thumbnail_length {
+        .Some(v) => v.to_u64(),
+        .None => return .None,
+    }
+    if length == 0 || length > MAX_THUMBNAIL_BYTES {
+        return .None
+    }
+    let end = offset + length
+    if end < offset || end > tiff.len() {
+        return .None
+    }
+    if tiff[offset] == 0xFF && tiff[offset + 1] == 0xD8 {
+        .Some(tiff[offset..end].to_vec())
+    } else {
+        .None
+    }
+}
+
+// EXIF orientation (1-8) of a JPEG or WebP byte stream, if present.
+pub fn orientation(bytes: [u8]) -> Option<u8> {
+    if starts_with_bytes(bytes, b"RIFF")
+        && bytes.len() >= 12
+        && bytes_at_4(bytes, 8, 87, 69, 66, 80) {
+        let range = match webp_find_exif_range(bytes) {
+            .Some(r) => r,
+            .None => return .None,
+        }
+        let exif = bytes[range.start..range.start + range.len]
+        let tiff = if starts_with_bytes(exif, b"Exif\0\0") { exif[6..] } else { exif }
+        return parse_tiff_orientation(tiff)
+    }
+    if !starts_with_bytes(bytes, [0xFF, 0xD8]) {
+        return .None
+    }
+    let index: u64 = 2
+    while index + 4 <= bytes.len() {
+        if bytes[index] != 0xFF {
+            // Inside entropy-coded data; EXIF APP1 only appears before SOS.
+            return .None
+        }
+        let marker = bytes[index + 1]
+        index += 2
+        if marker == 0xD9 || marker == 0xDA {
+            return .None
+        }
+        if (marker >= 0xD0 && marker <= 0xD7) || marker == 0x01 {
+            continue
+        }
+        if index + 2 > bytes.len() {
+            return .None
+        }
+        let length = bytes[index].to_u64() * 256 + bytes[index + 1].to_u64()
+        if length < 2 || index + length > bytes.len() {
+            return .None
+        }
+        if marker == 0xE1 && starts_with_bytes(bytes[index + 2..index + length], b"Exif\0\0") {
+            return parse_tiff_orientation(bytes[index + 8..index + length])
+        }
+        index += length
+    }
+    .None
+}
+
+// Orientation tag (0x0112) of IFD0, honouring endianness and the inline/value
+// offset rule for SHORT arrays.
+pub fn parse_tiff_orientation(tiff: [u8]) -> Option<u8> {
+    let little = tiff_is_little(tiff)?
+    if (exif_read_u16(tiff, 2, little) ?? 0) != 42 {
+        return .None
+    }
+    let ifd0 = (exif_read_u32(tiff, 4, little) ?? 0).to_u64()
+    let count = (exif_read_u16(tiff, ifd0, little) ?? 0).to_u64()
+    if count > 512 {
+        return .None // hostile entry count
+    }
+    let entry: u64 = 0
+    while entry < count {
+        let offset = ifd0 + 2 + entry * 12
+        let tag = exif_read_u16(tiff, offset, little) ?? 0
+        if tag == 0x0112 {
+            let kind = exif_read_u16(tiff, offset + 2, little) ?? 0
+            let quantity = exif_read_u32(tiff, offset + 4, little) ?? 0
+            // SHORT (3): values are inline only when count*2 <= 4 (count 1-2).
+            // For count >= 3 the value field is an offset to the data (TIFF 6.0).
+            if kind == 3 {
+                if quantity >= 1 && quantity <= 2 {
+                    let value = exif_read_u16(tiff, offset + 8, little) ?? 0
+                    if value >= 1 && value <= 8 {
+                        return .Some(value.to_u8())
+                    }
+                    return .None
+                } else if quantity >= 3 {
+                    let data_offset = (exif_read_u32(tiff, offset + 8, little) ?? 0).to_u64()
+                    let value = exif_read_u16(tiff, data_offset, little) ?? 0
+                    if value >= 1 && value <= 8 {
+                        return .Some(value.to_u8())
+                    }
+                    return .None
+                }
+            }
+            if kind == 4 && quantity == 1 {
+                let long = exif_read_u32(tiff, offset + 8, little) ?? 0
+                if long >= 1 && long <= 8 {
+                    return .Some(long.to_u8())
+                }
+                return .None
+            }
+        }
+        entry += 1
+    }
+    .None
+}

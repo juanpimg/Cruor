@@ -1,0 +1,105 @@
+namespace megi_svg
+
+// Deterministic antialiased rasterizer entry point.
+// Ported from crates/svg/src/raster.rs.
+//
+// Fills use a scanline algorithm with 4 vertical sub-rows per pixel row and
+// analytic horizontal coverage. Strokes decompose into segment quads, cap
+// discs and join polygons, each stamped with 4x4 sub-pixel supersampling and
+// unioned with a per-pixel max, then composited over the transparent RGBA
+// canvas with straight (non-premultiplied) alpha. Everything is deterministic:
+// IEEE f32 arithmetic only, no threading and no randomness.
+
+// Vertical sub-rows per output pixel row for fill coverage.
+pub const SUB_ROWS: u64 = 4
+// Sub-samples per axis for stroke primitives.
+pub const STAMP_SAMPLES: u32 = 4
+// Total tile pixels allowed across all pattern paints in one render (#439).
+pub const MAX_PATTERN_TILE_PIXELS: u64 = 16 * 1024 * 1024
+// Total glyphs rasterized across all `<text>` elements in one render (#432).
+pub const MAX_SVG_GLYPHS: u64 = 50_000
+// Upper bound on scratch buffers a single filter chain may allocate (#430).
+pub const MAX_FILTER_SCRATCH_BYTES: u64 = 512 * 1024 * 1024
+
+// Rasterizes a document into a straight-RGBA image.
+pub fn rasterize(
+    document: Document,
+    width: u32,
+    height: u32,
+    limits: Limits,
+    fonts: Option<FontDatabase>,
+) -> SvgImage fails { SvgError } {
+    let width_u = width.to_u64()
+    let height_u = height.to_u64()
+    if width_u != 0 && height_u > std.u64.MAX / width_u {
+        fail SvgError.Limit("image size overflow")
+    }
+    let pixel_count = width_u * height_u
+    if pixel_count > limits.max_pixels {
+        fail SvgError.Limit("image is too large to rasterize")
+    }
+    let canvas = Canvas {
+        width: width_u,
+        height: height_u,
+        pixels: Vec.filled(pixel_count * 4, 0u8),
+        coverage: Vec.filled(pixel_count, 0.0f32),
+        coverage_bounds: Option.None,
+    }
+    let viewport = Document.viewport_transform(document, width, height)
+    if !viewport.is_finite() {
+        fail SvgError.Invalid("non-finite viewport transform")
+    }
+    let budget = PatternBudget.default()
+    let resources = RenderResources.from_document(document)
+    for shape_index in 0..document.shapes.len() {
+        let shape = document.shapes[shape_index]
+        let context = PaintContext {
+            shape_transform: shape.transform,
+            bbox: shape.bbox,
+            viewport,
+            depth: 0,
+        }
+        if shape.clip.len() == 0 && shape.mask.len() == 0 && shape.filter is .None {
+            draw_shape(mut canvas, shape, context, resources, mut budget)?
+        } else {
+            draw_shape_with_effects(mut canvas, shape, context, resources, mut budget)?
+        }
+    }
+    for text_index in 0..document.texts.len() {
+        draw_text(mut canvas, document.texts[text_index], resources, viewport, mut budget, fonts)?
+    }
+    SvgImage { width, height, data: canvas.pixels }
+}
+
+// Rounds a non-negative value already clamped to 0..=255 to the nearest byte.
+// For that range `floor(x + 0.5)` is exactly `round`'s result and the cast
+// truncates (the Rust oracle avoids a baseline `roundf` libm call).
+pub fn round_u8(value: f32) -> u8 {
+    (value + 0.5).to_u8()
+}
+
+// Source-over compositing of one straight-RGBA colour with source alpha `src_a`.
+pub fn composite_pixel(mut pixels: Vec<u8>, offset: u64, color: Color, src_a: f32) {
+    // Opaque source: the general formula evaluates to the source colour.
+    if src_a >= 1.0 {
+        pixels[offset] = color.r
+        pixels[offset + 1] = color.g
+        pixels[offset + 2] = color.b
+        pixels[offset + 3] = 255
+        return
+    }
+    let dst_a = pixels[offset + 3].to_f32() / 255.0
+    let out_a = src_a + dst_a * (1.0 - src_a)
+    if out_a <= 0.0 {
+        return
+    }
+    pixels[offset] = blend_channel(color.r.to_f32(), pixels[offset], src_a, dst_a, out_a)
+    pixels[offset + 1] = blend_channel(color.g.to_f32(), pixels[offset + 1], src_a, dst_a, out_a)
+    pixels[offset + 2] = blend_channel(color.b.to_f32(), pixels[offset + 2], src_a, dst_a, out_a)
+    pixels[offset + 3] = round_u8(f32_clamp(out_a * 255.0, 0.0, 255.0))
+}
+
+fn blend_channel(src: f32, dst: u8, src_a: f32, dst_a: f32, out_a: f32) -> u8 {
+    let value = ((src * src_a) + (dst.to_f32() * dst_a * (1.0 - src_a))) / out_a
+    round_u8(f32_clamp(value, 0.0, 255.0))
+}

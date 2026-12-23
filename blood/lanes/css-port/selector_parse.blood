@@ -1,0 +1,460 @@
+namespace megi_css
+
+// Selectors Level 4: selector parsing (complex, compound, escapes, language
+// ranges). Ported from crates/css/src/selector/chunk4.rs and chunk5.rs.
+//
+// Blood redesign: `Peekable<Chars>` becomes `CharCursor` (code points + index),
+// and the parser-nesting thread-local becomes an explicit `depth: u64`.
+
+// Whether `c` can continue a CSS identifier (Rust `char::is_alphanumeric`
+// plus `-`/`_`; non-ASCII code points are accepted as letters).
+pub fn is_identifier_char(c: u32) -> bool {
+    is_ascii_alphanumeric(c) || c == '-' || c == '_' || c >= 0x80
+}
+
+// Decodes one CSS escape whose introducing `\` was already consumed
+// (CSS Syntax section 4.3.7). U+FFFD for an invalid or out-of-range escape.
+pub fn consume_escape(mut chars: CharCursor) -> Option<u32> {
+    match CharCursor.peek(chars) {
+        .None => .Some(0xFFFD),
+        // A newline after the backslash is not a valid escape: do not consume it.
+        .Some(c) if c == '\n' || c == '\r' || c == 0x0c => .Some(0xFFFD),
+        .Some(c) if is_ascii_hexdigit(c) => {
+            let value: u32 = 0
+            let digits: u64 = 0
+            while digits < 6 {
+                match CharCursor.peek(chars) {
+                    .Some(h) if is_ascii_hexdigit(h) => {
+                        let _ = CharCursor.next(mut chars)
+                        value = value * 16 + hex_value(h)
+                        digits += 1
+                    }
+                    _ => break,
+                }
+            }
+            // One whitespace character terminates the hex escape and is consumed.
+            match CharCursor.peek(chars) {
+                .Some(c) if is_unicode_whitespace(c) => {
+                    let _ = CharCursor.next(mut chars)
+                }
+                _ => {}
+            }
+            if value == 0 || value > 0x10FFFF || (value >= 0xD800 && value <= 0xDFFF) {
+                .Some(0xFFFD)
+            } else {
+                .Some(value)
+            }
+        }
+        .Some(c) => {
+            let _ = CharCursor.next(mut chars)
+            .Some(c)
+        }
+    }
+}
+
+// Reads a CSS identifier from raw selector text, decoding escapes, so that an
+// author's `md\:flex` becomes the class name `md:flex`.
+pub fn read_identifier(mut chars: CharCursor) -> Option<str> {
+    let out: str = ""
+    loop {
+        match CharCursor.peek(chars) {
+            .Some(c) if c == '\\' => {
+                let _ = CharCursor.next(mut chars)
+                match consume_escape(mut chars) {
+                    .Some(decoded) => std.text.push_scalar(mut out, decoded),
+                    .None => {}
+                }
+            }
+            .Some(c) if is_identifier_char(c) => {
+                let _ = CharCursor.next(mut chars)
+                std.text.push_scalar(mut out, c)
+            }
+            _ => break,
+        }
+    }
+    if out.is_empty() { .None } else { .Some(out) }
+}
+
+// Parses a selector string into a SelectorList. An invalid or unsupported
+// selector invalidates the whole list (CSS Syntax 3 section 5.4.4).
+pub fn parse_selectors(input: str) -> SelectorList {
+    parse_selectors_at(input, 0)
+}
+
+pub fn parse_selectors_at(input: str, depth: u64) -> SelectorList {
+    if input.trim().is_empty() {
+        return SelectorList.default()
+    }
+    // Functional pseudo-class arguments recurse through this entry point; past
+    // the cap the list is dropped as invalid.
+    if depth >= MAX_SELECTOR_NESTING {
+        return SelectorList.default()
+    }
+    let parts = split_selector_top_level_commas(input)
+    let selectors: Vec<ComplexSelector> = []
+    for part in parts {
+        match parse_complex_selector_at(part.trim(), depth) {
+            .Some(complex) => selectors.push(complex),
+            .None => return SelectorList.default(),
+        }
+    }
+    SelectorList { selectors }
+}
+
+// Parses a single complex selector string.
+pub fn parse_complex_selector(input: str) -> Option<ComplexSelector> {
+    parse_complex_selector_at(input, 0)
+}
+
+pub fn parse_complex_selector_at(input: str, depth: u64) -> Option<ComplexSelector> {
+    let parts = tokenize_selector_parts(input)
+    let tokens = SelectorTokens.new(move parts)
+    let compounds: Vec<(CompoundSelector, Option<Combinator>)> = []
+
+    loop {
+        let compound = parse_compound_selector(mut tokens, depth)?
+        if SelectorTokens.is_empty(tokens) {
+            compounds.push((compound, .None))
+            break
+        }
+        // Pseudo-elements are only valid on the originating (rightmost) compound.
+        if compound.pseudo_element.is_some() {
+            return .None
+        }
+        let part = SelectorTokens.next_part(mut tokens)?
+        let combinator: Combinator = if part == ">" {
+            .Child
+        } else if part == "+" {
+            .NextSibling
+        } else if part == "~" {
+            .SubsequentSibling
+        } else if part == " " {
+            .Descendant
+        } else {
+            return .None
+        }
+        compounds.push((compound, .Some(combinator)))
+    }
+
+    .Some(ComplexSelector { compounds })
+}
+
+// Parses the argument of a functional pseudo-class into a selector list.
+pub fn parse_selector_argument(argument: Option<str>, depth: u64) -> Option<SelectorList> {
+    let text = argument?
+    let selectors = parse_selectors_at(text, depth + 1)
+    if selectors.selectors.is_empty() {
+        .None
+    } else {
+        .Some(selectors)
+    }
+}
+
+// Parses one compound selector from the part cursor.
+pub fn parse_compound_selector(mut tokens: SelectorTokens, depth: u64) -> Option<CompoundSelector> {
+    if SelectorTokens.is_empty(tokens) {
+        return .None
+    }
+    let s = SelectorTokens.next_part(mut tokens)?
+    if s == " " || s == ">" || s == "+" || s == "~" {
+        return .None
+    }
+
+    let compound = CompoundSelector.default()
+    let chars = CharCursor.new(s)
+
+    // Optional type selector or universal selector prefix.
+    match CharCursor.peek(chars) {
+        .Some(c) if c == '*' => {
+            let _ = CharCursor.next(mut chars)
+            compound.tag_name = .Some("*")
+        }
+        .Some(c) if is_ascii_alphabetic(c) || c == '_' || c == '\\' || c >= 0x80 => {
+            compound.tag_name = .Some(read_identifier(mut chars)?)
+        }
+        _ => {}
+    }
+
+    while CharCursor.next(mut chars) is .Some(ch) {
+        if ch == '#' {
+            let id = read_identifier(mut chars)?
+            compound.id_count = compound.id_count.saturating_add(1)
+            match compound.id {
+                .Some(existing) => {
+                    // `#a#b` requires two different ids on one element: impossible.
+                    if existing != id {
+                        compound.never_matches = true
+                    }
+                }
+                .None => compound.id = .Some(id),
+            }
+        } else if ch == '.' {
+            let class = read_identifier(mut chars)?
+            compound.classes.push(class)
+        } else if ch == ':' {
+            let is_pseudo_element = cp_is(CharCursor.peek(chars), ':')
+            if is_pseudo_element {
+                let _ = CharCursor.next(mut chars)
+            }
+            let pseudo = read_identifier(mut chars)?
+
+            let argument: Option<str> = .None
+            if cp_is(CharCursor.peek(chars), '(') {
+                let _ = CharCursor.next(mut chars)
+                let block_depth: u64 = 1
+                let arg: str = ""
+                while CharCursor.next(mut chars) is .Some(inner) {
+                    if inner == '(' {
+                        block_depth += 1
+                        std.text.push_scalar(mut arg, inner)
+                    } else if inner == ')' {
+                        block_depth -= 1
+                        if block_depth == 0 {
+                            break
+                        }
+                        std.text.push_scalar(mut arg, inner)
+                    } else {
+                        std.text.push_scalar(mut arg, inner)
+                    }
+                }
+                if block_depth != 0 {
+                    return .None // unbalanced functional pseudo-class
+                }
+                argument = .Some(arg)
+            }
+
+            let name = to_ascii_lowercase(pseudo)
+            if is_pseudo_element {
+                if eq_ignore_ascii_case(pseudo, "backdrop") && argument.is_none() {
+                    compound.pseudo_classes.push(.Backdrop)
+                } else if name == "slotted" && argument.is_some() {
+                    // CSS Scoping section 3.4: the argument is a compound selector.
+                    let list = parse_selector_argument(argument, depth)?
+                    compound.pseudo_classes.push(.Slotted(single_compound_selector(list)?))
+                } else if argument.is_none() {
+                    if name == "before" || name == "after" {
+                        let pe: PseudoElement = if name == "before" { .Before } else { .After }
+                        if compound.pseudo_element.is_some() {
+                            compound.never_matches = true
+                        } else {
+                            compound.pseudo_element = .Some(pe)
+                        }
+                        continue
+                    }
+                    // Other pseudo-elements parse cleanly but match nothing directly.
+                    compound.pseudo_classes.push(.Never)
+                } else {
+                    compound.pseudo_classes.push(.Never)
+                }
+                continue
+            }
+
+            let pseudo_class: PseudoClass = if name == "first-child" && argument.is_none() {
+                .FirstChild
+            } else if name == "last-child" && argument.is_none() {
+                .LastChild
+            } else if name == "only-child" && argument.is_none() {
+                .OnlyChild
+            } else if name == "empty" && argument.is_none() {
+                .Empty
+            } else if name == "root" && argument.is_none() {
+                .Root
+            } else if name == "scope" && argument.is_none() {
+                .Scope
+            } else if name == "first-of-type" && argument.is_none() {
+                .FirstOfType
+            } else if name == "last-of-type" && argument.is_none() {
+                .LastOfType
+            } else if name == "only-of-type" && argument.is_none() {
+                .OnlyOfType
+            } else if name == "nth-child" {
+                .NthChild(parse_an_plus_b(argument?)?)
+            } else if name == "nth-last-child" {
+                .NthLastChild(parse_an_plus_b(argument?)?)
+            } else if name == "nth-of-type" {
+                .NthOfType(parse_an_plus_b(argument?)?)
+            } else if name == "nth-last-of-type" {
+                .NthLastOfType(parse_an_plus_b(argument?)?)
+            } else if name == "is" {
+                .Is(parse_selector_argument(argument, depth)?)
+            } else if name == "where" {
+                .Where(parse_selector_argument(argument, depth)?)
+            } else if name == "not" {
+                .Not(parse_selector_argument(argument, depth)?)
+            } else if name == "has" {
+                .Has(parse_relative_selector_list(argument?, depth)?)
+            } else if name == "host" && argument.is_none() {
+                .Host(.None)
+            } else if name == "host" {
+                let list = parse_selector_argument(argument, depth)?
+                .Host(.Some(single_compound_selector(list)?))
+            } else if name == "focus" && argument.is_none() {
+                .Focus
+            } else if name == "focus-visible" && argument.is_none() {
+                .FocusVisible
+            } else if name == "hover" && argument.is_none() {
+                .Hover
+            } else if name == "active" && argument.is_none() {
+                .Active
+            } else if (name == "link" || name == "any-link") && argument.is_none() {
+                .Link
+            } else if name == "visited" && argument.is_none() {
+                .Visited
+            } else if name == "checked" && argument.is_none() {
+                .Checked
+            } else if name == "disabled" && argument.is_none() {
+                .Disabled
+            } else if name == "enabled" && argument.is_none() {
+                .Enabled
+            } else if name == "read-only" && argument.is_none() {
+                .ReadOnly
+            } else if name == "read-write" && argument.is_none() {
+                .ReadWrite
+            } else if name == "required" && argument.is_none() {
+                .Required
+            } else if name == "placeholder-shown" && argument.is_none() {
+                .PlaceholderShown
+            } else if name == "modal" && argument.is_none() {
+                .Modal
+            } else if name == "defined" && argument.is_none() {
+                .Defined
+            } else if name == "lang" {
+                .Lang(parse_language_ranges(argument?)?)
+            } else if (name == "before" || name == "after") && argument.is_none() {
+                // Legacy CSS2 single-colon syntax for :before / :after.
+                let pe: PseudoElement = if name == "before" { .Before } else { .After }
+                if compound.pseudo_element.is_some() {
+                    compound.never_matches = true
+                } else {
+                    compound.pseudo_element = .Some(pe)
+                }
+                continue
+            } else if (name == "first-line" || name == "first-letter") && argument.is_none() {
+                // Legacy single-colon pseudo-elements match nothing directly.
+                .Never
+            } else if is_dynamic_pseudo_class(name) && argument.is_none() {
+                .Never
+            } else {
+                // Unknown pseudo-classes invalidate the selector list (F13).
+                return .None
+            }
+            compound.pseudo_classes.push(pseudo_class)
+        } else if ch == '[' {
+            let attr_spec: str = ""
+            let quote: Option<u32> = .None
+            let escaped = false
+            let closed = false
+            while CharCursor.next(mut chars) is .Some(inner) {
+                if escaped {
+                    std.text.push_scalar(mut attr_spec, inner)
+                    escaped = false
+                    continue
+                }
+                match quote {
+                    .Some(q) => {
+                        std.text.push_scalar(mut attr_spec, inner)
+                        if inner == '\\' {
+                            escaped = true
+                        } else if inner == q {
+                            quote = .None
+                        }
+                        continue
+                    }
+                    .None => {}
+                }
+                if inner == '"' || inner == '\'' {
+                    quote = .Some(inner)
+                    std.text.push_scalar(mut attr_spec, inner)
+                } else if inner == ']' {
+                    closed = true
+                    break
+                } else {
+                    std.text.push_scalar(mut attr_spec, inner)
+                }
+            }
+            if !closed {
+                return .None
+            }
+            compound.attributes.push(parse_attribute_selector(attr_spec)?)
+        } else {
+            return .None
+        }
+    }
+
+    .Some(compound)
+}
+
+// Parses the language range list of `:lang(en, "fr-CA")` into trimmed,
+// lowercased ranges (Selectors 4 section 12.3).
+pub fn parse_language_ranges(input: str) -> Option<Vec<str>> {
+    let ranges: Vec<str> = []
+    for part in input.split(",") {
+        let unquoted = strip_quotes_view(part.trim())
+        let range = to_ascii_lowercase(unquoted.trim())
+        if range.is_empty() {
+            return .None
+        }
+        for i in 0..range.len() {
+            let b = range.byte(i).to_u32()
+            if !(is_ascii_alphanumeric(b) || b == '-') {
+                return .None
+            }
+        }
+        ranges.push(range)
+    }
+    if ranges.is_empty() { .None } else { .Some(ranges) }
+}
+
+// Removes one layer of matching single or double quotes.
+pub fn strip_quotes_view(input: str) -> str {
+    let t = input.trim()
+    if t.len() >= 2 {
+        let first = t.byte(0)
+        let last = t.byte(t.len() - 1)
+        if (first == '"' && last == '"') || (first == '\'' && last == '\'') {
+            return own_slice(t, 1, t.len() - 1)
+        }
+    }
+    own(t)
+}
+
+// Dynamic pseudo-classes whose state this engine does not track yet: accepted
+// by the parser but mapped to PseudoClass.Never.
+pub fn is_dynamic_pseudo_class(name: str) -> bool {
+    let names = [
+        "hover",
+        "active",
+        "focus",
+        "focus-visible",
+        "focus-within",
+        "target",
+        "target-within",
+        "local-link",
+        "checked",
+        "indeterminate",
+        "default",
+        "disabled",
+        "enabled",
+        "required",
+        "optional",
+        "valid",
+        "invalid",
+        "in-range",
+        "out-of-range",
+        "read-only",
+        "read-write",
+        "placeholder-shown",
+        "autofill",
+        "fullscreen",
+        "modal",
+        "picture-in-picture",
+        "playing",
+        "paused",
+    ]
+    for candidate in names {
+        if candidate == name {
+            return true
+        }
+    }
+    false
+}

@@ -1,0 +1,372 @@
+namespace megi_html
+
+// Ports src/browser.rs unit_tests and tests/browser_api.rs.
+
+fn browser_parse(markup: str) -> megi_core.Document {
+    parse_document(markup, false)
+}
+
+fn browser_element_names(doc: megi_core.Document, parent: megi_core.NodeId) -> Vec<str> {
+    let names: Vec<str> = []
+    for child in doc.children(parent) {
+        match doc.node(child).as_element() {
+            .Some(element) => names.push(element.local_name),
+            .None => {}
+        }
+    }
+    names
+}
+
+fn browser_text(doc: megi_core.Document, node: megi_core.NodeId) -> str {
+    doc.text_content(node)
+}
+
+test "browser: inner html replaces children in place" {
+    let doc = browser_parse("<html><body><div id=\"x\"><p>old</p></div></body></html>")
+    let div = doc.get_element_by_id("x") ?? doc.root()
+    let violations = set_inner_html(mut doc, div, "<p>new</p><span>s</span>")?
+    assert violations.is_empty()
+    let children = browser_element_names(doc, div)
+    assert children == ["p", "span"]
+    assert doc.text_content(div) == "news"
+    assert doc.validate_invariants().is_ok()
+}
+
+test "browser: inner html on template fills contents fragment" {
+    let doc = browser_parse("<html><body><template id=\"t\"></template></body></html>")
+    let template = doc.get_element_by_id("t") ?? doc.root()
+    let fragment = match doc.node(template).as_element() {
+        .Some(element) => match element.template_contents {
+            .Some(frag) => frag,
+            .None => {
+                assert false
+                template
+            }
+        },
+        .None => {
+            assert false
+            template
+        }
+    }
+    let _ = set_inner_html(mut doc, template, "<span>inert</span>")?
+    assert doc.children(fragment).len() == 1
+    assert doc.text_content(fragment) == "inert"
+    assert doc.children(template).len() == 0
+    assert doc.validate_invariants().is_ok()
+}
+
+test "browser: inner html frees old children" {
+    let doc = browser_parse("<html><body><div id=\"x\"><span id=\"old\">old</span></div></body></html>")
+    let div = doc.get_element_by_id("x") ?? doc.root()
+    let old = doc.get_element_by_id("old") ?? doc.root()
+    let _ = set_inner_html(mut doc, div, "<b>new</b>")?
+    assert !doc.owns(old)
+    assert doc.get_element_by_id("old").is_none()
+}
+
+test "browser: outer html replaces the element" {
+    let doc = browser_parse(
+        "<html><body><div id=\"x\"><span>old</span></div><p>after</p></body></html>",
+    )
+    let div = doc.get_element_by_id("x") ?? doc.root()
+    let _ = set_outer_html(mut doc, div, "<p>a</p><p>b</p>")?
+    assert !doc.owns(div)
+    let body = doc.body() ?? doc.root()
+    let children = browser_element_names(doc, body)
+    assert children == ["p", "p", "p"]
+    assert doc.text_content(body) == "abafter"
+    assert doc.validate_invariants().is_ok()
+}
+
+test "browser: detached element outer html is rejected" {
+    let doc = megi_core.Document.new()
+    let detached = doc.create_element(.Html, "div", [])
+    let detached_error = false
+    try {
+        let _ = set_outer_html(mut doc, detached, "<p>x</p>")?
+    } catch {
+        megi_core.DomError.DetachedNode(_) => detached_error = true,
+        _ => {}
+    }
+    assert detached_error
+}
+
+test "browser: document write appends to body" {
+    let doc = browser_parse("<html><body><p>first</p></body></html>")
+    let _ = document_write(mut doc, "<p>second</p><div>third</div>")
+    let _ = document_write(mut doc, "<span>fourth</span>")
+    let body = doc.body() ?? doc.root()
+    assert doc.text_content(body) == "firstsecondthirdfourth"
+    assert doc.validate_invariants().is_ok()
+}
+
+test "browser: document write without body is a noop" {
+    let doc = megi_core.Document.new()
+    let before = doc.len()
+    let violations = document_write(mut doc, "<p>ignored</p>")
+    assert violations.is_empty()
+    assert doc.len() == before
+    assert doc.validate_invariants().is_ok()
+}
+
+test "browser: malformed inner html does not panic" {
+    let doc = browser_parse("<html><body><div id=\"x\"></div></body></html>")
+    let div = doc.get_element_by_id("x") ?? doc.root()
+    let payloads = [
+        "<p><b>unclosed",
+        "</div></span>",
+        "<table><tr><td>cell",
+        "<template><template><b>",
+        "\u{0}\u{FFFD}<script>if (a < b) {}",
+        "<svg><foreignObject><div>",
+        "",
+    ]
+    for payload in payloads {
+        try { let _ = set_inner_html(mut doc, div, payload)? } catch { _ => {} }
+        assert doc.validate_invariants().is_ok()
+    }
+}
+
+test "browser api: inner html uses paragraph context" {
+    let doc = browser_parse("<html><body><div id=\"x\"><p>old</p></div></body></html>")
+    let div = doc.get_element_by_id("x") ?? doc.root()
+    let violations = set_inner_html(mut doc, div, "Hello <b>bold</b> <i>italics</i>")?
+    assert violations == LimitViolations.default()
+    assert browser_element_names(doc, div) == ["b", "i"]
+    assert browser_text(doc, div) == "Hello bold italics"
+    assert doc.validate_invariants().is_ok()
+}
+
+test "browser api: inner html table context wraps rows" {
+    let doc = browser_parse(
+        "<html><body><table id=\"t\"><tbody id=\"tb\"></tbody></table></body></html>",
+    )
+    let tbody = doc.get_element_by_id("tb") ?? doc.root()
+    let _ = set_inner_html(mut doc, tbody, "<tr><td>1</td></tr><tr><td>2</td></tr>")?
+    assert browser_element_names(doc, tbody) == ["tr", "tr"]
+    assert browser_text(doc, tbody) == "12"
+
+    let table = doc.get_element_by_id("t") ?? doc.root()
+    let _ = set_inner_html(mut doc, table, "<tr><td>3</td></tr>")?
+    assert browser_element_names(doc, table) == ["tbody"]
+    assert browser_text(doc, table) == "3"
+    assert doc.validate_invariants().is_ok()
+}
+
+test "browser api: inner html select and option context" {
+    let doc = browser_parse("<html><body><select id=\"s\"></select></body></html>")
+    let select = doc.get_element_by_id("s") ?? doc.root()
+    let _ = set_inner_html(
+        mut doc,
+        select,
+        "<option>a</option><option selected>b</option>",
+    )?
+    assert browser_element_names(doc, select) == ["option", "option"]
+    assert browser_text(doc, select) == "ab"
+    assert doc.validate_invariants().is_ok()
+}
+
+test "browser api: inner html script and style use rawtext contexts" {
+    let doc = browser_parse(
+        "<html><head><style id=\"st\"></style></head><body><script id=\"sc\"></script></body></html>",
+    )
+    let script = doc.get_element_by_id("sc") ?? doc.root()
+    let payload = "if (a < b) { x = '</div>'; }"
+    let _ = set_inner_html(mut doc, script, payload)?
+    assert doc.children(script).len() == 1
+    assert browser_text(doc, script) == payload
+
+    let style = doc.get_element_by_id("st") ?? doc.root()
+    let _ = set_inner_html(mut doc, style, "body { color: red }")?
+    assert browser_text(doc, style) == "body { color: red }"
+    assert doc.validate_invariants().is_ok()
+}
+
+test "browser api: inner html and outer html on template" {
+    let doc = browser_parse("<html><body><template id=\"t\"><p>old</p></template></body></html>")
+    let template = doc.get_element_by_id("t") ?? doc.root()
+    let fragment = match doc.node(template).as_element() {
+        .Some(element) => match element.template_contents {
+            .Some(frag) => frag,
+            .None => {
+                assert false
+                template
+            }
+        },
+        .None => {
+            assert false
+            template
+        }
+    }
+    let _ = set_inner_html(mut doc, template, "<template><b>x</b></template><i>y</i>")?
+    assert browser_element_names(doc, fragment) == ["template", "i"]
+    assert doc.children(template).len() == 0
+
+    let nested = doc.children(fragment)[0]
+    let _ = set_outer_html(mut doc, nested, "<u>replaced</u>")?
+    assert !doc.owns(nested)
+    assert browser_element_names(doc, fragment) == ["u", "i"]
+    assert doc.validate_invariants().is_ok()
+}
+
+test "browser api: outer html preserves siblings" {
+    let doc = browser_parse(
+        "<html><body><ul><li>1</li><li id=\"a\">2</li><li>3</li></ul></body></html>",
+    )
+    let target = doc.get_element_by_id("a") ?? doc.root()
+    let _ = set_outer_html(mut doc, target, "<li>x</li><li>y</li>")?
+    assert !doc.owns(target)
+    let uls = doc.get_elements_by_tag_name("ul")
+    let ul = if uls.len() > 0 { uls[0] } else { doc.root() }
+    assert browser_element_names(doc, ul) == ["li", "li", "li", "li"]
+    assert browser_text(doc, ul) == "1xy3"
+    assert doc.validate_invariants().is_ok()
+}
+
+test "browser api: inner html is idempotent and reuses arena slots" {
+    let doc = browser_parse("<html><body><div id=\"x\"></div></body></html>")
+    let div = doc.get_element_by_id("x") ?? doc.root()
+    let payload = "<p>one</p><p>two</p><span>three</span>"
+    let _ = set_inner_html(mut doc, div, payload)?
+    let _ = set_inner_html(mut doc, div, payload)?
+    let allocated_after_second = doc.allocated()
+    for _ in 0..25 {
+        let _ = set_inner_html(mut doc, div, payload)?
+    }
+    assert browser_text(doc, div) == "onetwothree"
+    assert doc.allocated() == allocated_after_second
+    assert doc.validate_invariants().is_ok()
+}
+
+test "browser api: inner html respects parse options" {
+    let doc = browser_parse("<html><body><div id=\"x\"></div></body></html>")
+    let div = doc.get_element_by_id("x") ?? doc.root()
+    let payload = "<div>".repeat(1000)
+    let options = ParseOptions { max_depth: 8, ..ParseOptions.default() }
+    let violations = set_inner_html_with_options(mut doc, div, payload, options)?
+    assert violations.depth_exceeded > 0
+    assert doc.validate_invariants().is_ok()
+}
+
+test "browser api: inner html rejects non elements and stale handles" {
+    let doc = browser_parse("<html><body><div id=\"x\"><span>old</span></div></body></html>")
+    let div = doc.get_element_by_id("x") ?? doc.root()
+    let span = doc.children(div)[0]
+    let text_id = doc.children(span)[0]
+    let not_an_element = false
+    try {
+        let _ = set_inner_html(mut doc, text_id, "x")?
+    } catch {
+        megi_core.DomError.NotAnElement(_) => not_an_element = true,
+        _ => {}
+    }
+    assert not_an_element
+
+    let old = doc.get_element_by_id("x") ?? doc.root()
+    let _ = set_inner_html(mut doc, old, "<b>new</b>")?
+    let stale = doc.get_element_by_id("x") ?? doc.root()
+    doc.remove_subtree(stale)
+    let unknown = false
+    try {
+        let _ = set_inner_html(mut doc, stale, "<p>x</p>")?
+    } catch {
+        megi_core.DomError.UnknownNode(_) => unknown = true,
+        _ => {}
+    }
+    assert unknown
+}
+
+test "browser api: document write appends to body and survives repeated calls" {
+    let doc = browser_parse("<html><body><p>start</p></body></html>")
+    let _ = document_write(mut doc, "<p>one</p>")
+    let _ = document_write(mut doc, "<div>two</div><span>three</span>")
+    let body = doc.body() ?? doc.root()
+    assert browser_text(doc, body) == "startonetwothree"
+    assert doc.get_elements_by_tag_name("p").len() == 2
+    assert doc.validate_invariants().is_ok()
+
+    let violations = document_write_with_options(mut doc, "<b>x</b>", false, ParseOptions.default())
+    assert violations.is_empty()
+    assert browser_text(doc, body) == "startonetwothreex"
+}
+
+test "browser api: document write on document without body is noop" {
+    let doc = megi_core.Document.new()
+    let before = doc.len()
+    let _ = document_write(mut doc, "<p>ignored</p>")
+    assert doc.len() == before
+    assert doc.validate_invariants().is_ok()
+}
+
+test "browser api: malformed payloads never panic" {
+    let doc = browser_parse(
+        "<html><body><div id=\"d\"></div><table id=\"t\"></table></body></html>",
+    )
+    let div = doc.get_element_by_id("d") ?? doc.root()
+    let table = doc.get_element_by_id("t") ?? doc.root()
+    let payloads = [
+        "<b><i>unclosed",
+        "</p></div></td>",
+        "<table><tbody><tr><td>",
+        "<select><option><optgroup>",
+        "<template><template><template>",
+        "<svg><foreignObject><math><mi>x",
+        "<!-- comment --><!doctype html><?pi?>",
+        "\u{0000}\u{FFFD}<script>a<b</script>",
+        "<plaintext>rest",
+        "",
+    ]
+    for payload in payloads {
+        try { let _ = set_inner_html(mut doc, div, payload.clone())? } catch { _ => {} }
+        try { let _ = set_inner_html(mut doc, table, payload.clone())? } catch { _ => {} }
+        assert doc.validate_invariants().is_ok()
+    }
+}
+
+test "browser api: inner html keeps previous children when parse hits a limit" {
+    // #646
+    let doc = browser_parse("<html><body><div id=\"x\"><p>keep me</p></div></body></html>")
+    let div = doc.get_element_by_id("x") ?? doc.root()
+    let options = ParseOptions { max_nodes: 4, ..ParseOptions.default() }
+    let violations = set_inner_html_with_options(mut doc, div, "<div>".repeat(1000), options)?
+    assert !violations.is_empty()
+    assert browser_text(doc, div) == "keep me"
+    assert doc.validate_invariants().is_ok()
+}
+
+test "browser api: outer html rejects skeleton elements and leaves tree untouched" {
+    // #562
+    let doc = browser_parse(
+        "<html><head><title>t</title></head><body><div id=\"x\"></div><p>sibling</p></body></html>",
+    )
+    let body = doc.body() ?? doc.root()
+    let before = doc.allocated()
+    let before_children = browser_element_names(doc, body)
+    let hierarchy = false
+    try {
+        let _ = set_outer_html(mut doc, body, "<span>a</span><span>b</span>")?
+    } catch {
+        megi_core.DomError.HierarchyRequest { .. } => hierarchy = true,
+        _ => {}
+    }
+    assert hierarchy
+    assert browser_element_names(doc, body) == before_children
+    assert doc.allocated() == before
+    assert doc.validate_invariants().is_ok()
+    let x = doc.get_element_by_id("x") ?? doc.root()
+    assert browser_text(doc, x) == ""
+}
+
+test "browser api: outer html rejects a non element reference" {
+    let doc = browser_parse("<html><body><p>x</p></body></html>")
+    let root = doc.root()
+    let not_an_element = false
+    try {
+        let _ = set_outer_html(mut doc, root, "<p>y</p>")?
+    } catch {
+        megi_core.DomError.NotAnElement(_) => not_an_element = true,
+        _ => {}
+    }
+    assert not_an_element
+    assert doc.validate_invariants().is_ok()
+}

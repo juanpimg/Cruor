@@ -1,0 +1,175 @@
+namespace megi_fonts
+
+// Ports tests/font_engine/metrics.rs (measurement and cache consistency) and
+// the single-threaded equivalent of the caches in db/shape_measure.rs and
+// db/shape_metrics.rs.
+
+fn msr_blob(id: u64, family: str, weight: u16, tables: FaceTables) -> FontBlob {
+    let data: Vec<u8> = [id.to_u8(), 4, 4, 4]
+    let families: Vec<(str, u16)> = [(family.clone(), 0x0409)]
+    FontBlob {
+        data,
+        index: 0,
+        families,
+        post_script_name: "${family}-${weight}",
+        style: FontStyle.Normal,
+        weight,
+        stretch: Stretch.Normal,
+        monospaced: false,
+        tables,
+    }
+}
+
+fn msr_tables() -> FaceTables {
+    let tables = FaceTables.new(1000, 800, -200, 0)
+    tables.add_glyph('a'.to_u32(), 1, 500)
+    tables.add_glyph('b'.to_u32(), 2, 600)
+    tables.add_glyph('W'.to_u32(), 3, 900)
+    tables.add_glyph('f'.to_u32(), 4, 300)
+    tables.add_glyph('i'.to_u32(), 5, 250)
+    // A real .notdef advance.
+    tables.advances[0] = 700
+    tables
+}
+
+fn msr_tables_bold() -> FaceTables {
+    let tables = FaceTables.new(1000, 800, -200, 0)
+    tables.add_glyph('a'.to_u32(), 1, 560)
+    tables.add_glyph('b'.to_u32(), 2, 660)
+    tables.add_glyph('W'.to_u32(), 3, 980)
+    tables.add_glyph('f'.to_u32(), 4, 340)
+    tables.add_glyph('i'.to_u32(), 5, 280)
+    tables.advances[0] = 700
+    tables
+}
+
+fn msr_db() -> FontDatabase {
+    let db = FontDatabase.new()
+    let _ = db.load_font_data(msr_blob(1, "Measure Sans", 400, msr_tables()))
+    let _ = db.load_font_data(msr_blob(2, "Measure Sans", 700, msr_tables_bold()))
+    db
+}
+
+test "measure is positive additive and matches the face" {
+    let db = msr_db()
+    let empty = db.measure_text(["Measure Sans".clone()], 400, FontStyle.Normal, 16.0, "".clone())?
+    assert empty == 0.0
+    let hello = db.measure_text(["Measure Sans".clone()], 400, FontStyle.Normal, 16.0, "ab".clone())?
+    assert hello > 0.0
+    let a = db.measure_text(["Measure Sans".clone()], 400, FontStyle.Normal, 16.0, "a".clone())?
+    let b = db.measure_text(["Measure Sans".clone()], 400, FontStyle.Normal, 16.0, "b".clone())?
+    assert (hello - (a + b)).abs() < 0.0001
+    let font = db.font(["Measure Sans".clone()], 400, FontStyle.Normal, Stretch.Normal)?
+    let face = font.measure_text(16.0, "ab".clone())?
+    assert (hello - face).abs() < 0.0001
+}
+
+test "unknown explicit family is a controlled error" {
+    let db = msr_db()
+    let error = match db.measure_text(
+        ["NoSuchFamily".clone()],
+        400,
+        FontStyle.Normal,
+        16.0,
+        "x".clone(),
+    ) {
+        .Err(error) => error,
+        .Ok(_) => {
+            assert false
+            FontError.NoFontAvailable
+        }
+    }
+    match error {
+        .FontNotFound { .. } => {}
+        _ => assert false,
+    }
+}
+
+test "glyph cache preserves widths across calls and databases" {
+    let db = msr_db()
+    let text = "Waffle ab".clone()
+    let first = db.measure_text(["Measure Sans".clone()], 400, FontStyle.Normal, 16.0, text.clone())?
+    let second = db.measure_text(["Measure Sans".clone()], 400, FontStyle.Normal, 16.0, text.clone())?
+    assert (first - second).abs() < 0.000001
+    // A fresh database has an empty cache: the result must be identical.
+    let fresh = msr_db()
+    let uncached = fresh.measure_text(["Measure Sans".clone()], 400, FontStyle.Normal, 16.0, text)?
+    assert (first - uncached).abs() < 0.000001
+}
+
+test "uncovered characters advance by the notdef box" {
+    let db = msr_db()
+    // 'Z' is in no face: .notdef advance (700 units) at 16px over 1000 upem.
+    let measured = db.measure_text(["Measure Sans".clone()], 400, FontStyle.Normal, 16.0, "Z".clone())?
+    assert (measured - 700.0 * 16.0 / 1000.0).abs() < 0.0001
+}
+
+test "control characters use the notdef advance without scanning" {
+    let db = msr_db()
+    let newline = db.measure_text(["Measure Sans".clone()], 400, FontStyle.Normal, 16.0, "\n".clone())?
+    let notdef = db.measure_text(["Measure Sans".clone()], 400, FontStyle.Normal, 16.0, "Z".clone())?
+    assert (newline - notdef).abs() < 0.0001
+}
+
+test "weight selects a different face and the last chain cache does not leak" {
+    let db = msr_db()
+    let text = "Waffle".clone()
+    let regular = db.measure_text(["Measure Sans".clone()], 400, FontStyle.Normal, 16.0, text.clone())?
+    let bold = db.measure_text(["Measure Sans".clone()], 700, FontStyle.Normal, 16.0, text.clone())?
+    // Returning to the first input must not reuse the bold chain.
+    let again = db.measure_text(["Measure Sans".clone()], 400, FontStyle.Normal, 16.0, text)?
+    assert (regular - again).abs() < 0.000001
+    assert (bold - regular).abs() > 0.0001
+}
+
+test "fallback metric cache is invalidated on font load" {
+    let db = FontDatabase.new()
+    db.set_allow_system_fallback(false)
+    // Primary face restricted to 'a' only, so 'W' needs a database-wide fallback.
+    let restricted: Vec<(u32, u32)> = [('a'.to_u32(), 'a'.to_u32())]
+    db.load_font_data_family_with_unicode_ranges(
+        "Restricted".clone(),
+        msr_blob(1, "Restricted", 400, msr_tables()),
+        restricted,
+    )?
+    let before = db.measure_text(["Restricted".clone()], 400, FontStyle.Normal, 16.0, "W".clone())?
+    let before_again = db.measure_text(["Restricted".clone()], 400, FontStyle.Normal, 16.0, "W".clone())?
+    assert (before - before_again).abs() < 0.000001
+    // Loading a face that covers W must invalidate the cached missing-glyph
+    // verdict and produce the same width as a fresh database.
+    db.load_font_data(msr_blob(2, "Wide Face", 400, msr_tables()))?
+    let after = db.measure_text(["Restricted".clone()], 400, FontStyle.Normal, 16.0, "W".clone())?
+    let fresh = FontDatabase.new()
+    fresh.set_allow_system_fallback(false)
+    fresh.load_font_data_family_with_unicode_ranges(
+        "Restricted".clone(),
+        msr_blob(1, "Restricted", 400, msr_tables()),
+        restricted,
+    )?
+    fresh.load_font_data(msr_blob(2, "Wide Face", 400, msr_tables()))?
+    let expected = fresh.measure_text(["Restricted".clone()], 400, FontStyle.Normal, 16.0, "W".clone())?
+    assert (after - expected).abs() < 0.000001
+    assert (after - before).abs() > 0.0001
+}
+
+test "glyph key hasher is deterministic and order sensitive" {
+    let a = GlyphKeyHasher.new()
+    a.write_u8(1)
+    a.write_u32(2)
+    let b = GlyphKeyHasher.new()
+    b.write_u8(1)
+    b.write_u32(2)
+    assert a.finish() == b.finish()
+    let c = GlyphKeyHasher.new()
+    c.write_u32(2)
+    c.write_u8(1)
+    assert c.finish() != b.finish()
+    // Byte writes chunk in little-endian 8-byte words.
+    let d = GlyphKeyHasher.new()
+    let bytes: Vec<u8> = [1u8, 2, 3, 4, 5, 6, 7, 8, 9]
+    d.write(bytes.view_of())
+    let e = GlyphKeyHasher.new()
+    e.write_usize(0x0807060504030201)
+    e.write_u8(9)
+    assert d.finish() == e.finish()
+}

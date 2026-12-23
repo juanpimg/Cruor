@@ -1,0 +1,323 @@
+namespace megi_browser
+
+// Bounded download manager with pause/resume/cancel and deterministic
+// progress (F7-SAVE-AS / #988).
+// Ported from crates/browser/src/download/manager.rs.
+//
+// Pure state machine: no I/O, no wall clock. The shell feeds byte counts into
+// it and uses its state to decide whether a resource fetch may continue, be
+// paused, resumed or canceled.
+//
+// Blood has no references, so `get`/`jobs` return owned clones and the
+// private `job_mut` helper becomes an index lookup followed by an indexed
+// mutation.
+
+// Lifecycle of one download job.
+@derive(Copy, Eq)
+pub enum DownloadState {
+    Queued,
+    Downloading,
+    Paused,
+    Completed,
+    Canceled,
+    Failed,
+}
+
+// One tracked download job.
+@derive(Eq)
+pub struct DownloadJob {
+    pub id: u64,
+    pub url: str,
+    pub kind: DownloadKind,
+    pub received: u64,
+    pub total: Option<u64>,
+    pub state: DownloadState,
+    pub error: Option<str>,
+}
+
+pub fn DownloadJob.state_name(job: DownloadJob) -> str {
+    match job.state {
+        .Queued => "queued",
+        .Downloading => "downloading",
+        .Paused => "paused",
+        .Completed => "completed",
+        .Canceled => "canceled",
+        .Failed => "failed",
+    }
+}
+
+// Default caps for the shell's download manager.
+pub const DEFAULT_MAX_JOBS: u64 = 64
+pub const DEFAULT_MAX_ACTIVE: u64 = 4
+pub const DEFAULT_MAX_BYTES: u64 = 256 * 1024 * 1024
+
+// Bounded, deterministic download manager.
+pub struct DownloadManager {
+    jobs: Vec<DownloadJob>,
+    next_id: u64,
+    max_jobs: u64,
+    max_active: u64,
+    max_bytes: u64,
+}
+
+pub fn DownloadManager.new(max_jobs: u64, max_active: u64, max_bytes: u64) -> DownloadManager {
+    DownloadManager {
+        jobs: [],
+        next_id: 1,
+        max_jobs,
+        max_active: if max_active < 1 { 1 } else { max_active },
+        max_bytes,
+    }
+}
+
+// Index of `id` in `jobs`, if present.
+fn DownloadManager.job_index(m: DownloadManager, id: u64) -> Option<u64> {
+    let i: u64 = 0
+    while i < m.jobs.len() {
+        if m.jobs[i].id == id {
+            return Option.Some(i)
+        }
+        i += 1
+    }
+    Option.None
+}
+
+fn unknown_job(id: u64) -> DownloadError {
+    DownloadError.Message("unknown download job ${id}")
+}
+
+// Queues a job; rejects when the job cap is reached.
+pub fn DownloadManager.enqueue(
+    mut m: DownloadManager,
+    url: str,
+    kind: DownloadKind,
+    total: Option<u64>,
+) -> u64 fails { DownloadError } {
+    if m.jobs.len() >= m.max_jobs {
+        fail DownloadError.Message("download job limit exceeded")
+    }
+    let id = m.next_id
+    m.next_id = m.next_id.saturating_add(1)
+    m.jobs.push(DownloadJob {
+        id,
+        url,
+        kind,
+        received: 0,
+        total,
+        state: DownloadState.Queued,
+        error: Option.None,
+    })
+    id
+}
+
+// Starts a queued job, respecting the concurrent-active cap.
+pub fn DownloadManager.start(mut m: DownloadManager, id: u64) fails { DownloadError } {
+    let active = DownloadManager.active_count(m.clone())
+    let index = match DownloadManager.job_index(m.clone(), id) {
+        .Some(index) => index,
+        .None => fail unknown_job(id),
+    }
+    if m.jobs[index].state != DownloadState.Queued {
+        fail DownloadError.Message("job ${id} is not queued")
+    }
+    if active >= m.max_active {
+        fail DownloadError.Message("too many active downloads")
+    }
+    m.jobs[index].state = DownloadState.Downloading
+}
+
+// Records received bytes; rejects progress on non-downloading jobs or past the byte cap.
+pub fn DownloadManager.progress(
+    mut m: DownloadManager,
+    id: u64,
+    bytes: u64,
+) fails { DownloadError } {
+    let max_bytes = m.max_bytes
+    let index = match DownloadManager.job_index(m.clone(), id) {
+        .Some(index) => index,
+        .None => fail unknown_job(id),
+    }
+    if m.jobs[index].state != DownloadState.Downloading {
+        fail DownloadError.Message("job ${id} is not downloading")
+    }
+    let total_received = m.jobs[index].received.saturating_add(bytes)
+    if total_received > max_bytes {
+        fail DownloadError.Message("download byte cap exceeded")
+    }
+    match m.jobs[index].total {
+        .Some(expected) => {
+            if total_received > expected {
+                fail DownloadError.Message("download exceeded declared size")
+            }
+        }
+        .None => {}
+    }
+    m.jobs[index].received = total_received
+}
+
+pub fn DownloadManager.pause(mut m: DownloadManager, id: u64) fails { DownloadError } {
+    let index = match DownloadManager.job_index(m.clone(), id) {
+        .Some(index) => index,
+        .None => fail unknown_job(id),
+    }
+    if m.jobs[index].state != DownloadState.Downloading {
+        fail DownloadError.Message("job ${id} is not downloading")
+    }
+    m.jobs[index].state = DownloadState.Paused
+}
+
+pub fn DownloadManager.resume(mut m: DownloadManager, id: u64) fails { DownloadError } {
+    let active = DownloadManager.active_count(m.clone())
+    let index = match DownloadManager.job_index(m.clone(), id) {
+        .Some(index) => index,
+        .None => fail unknown_job(id),
+    }
+    if m.jobs[index].state != DownloadState.Paused {
+        fail DownloadError.Message("job ${id} is not paused")
+    }
+    if active >= m.max_active {
+        fail DownloadError.Message("too many active downloads")
+    }
+    m.jobs[index].state = DownloadState.Downloading
+}
+
+pub fn DownloadManager.cancel(mut m: DownloadManager, id: u64) fails { DownloadError } {
+    let index = match DownloadManager.job_index(m.clone(), id) {
+        .Some(index) => index,
+        .None => fail unknown_job(id),
+    }
+    match m.jobs[index].state {
+        .Completed => fail DownloadError.Message("job ${id} already finished"),
+        .Canceled => fail DownloadError.Message("job ${id} already finished"),
+        _ => {}
+    }
+    m.jobs[index].state = DownloadState.Canceled
+}
+
+pub fn DownloadManager.complete(mut m: DownloadManager, id: u64) fails { DownloadError } {
+    let index = match DownloadManager.job_index(m.clone(), id) {
+        .Some(index) => index,
+        .None => fail unknown_job(id),
+    }
+    if m.jobs[index].state != DownloadState.Downloading {
+        fail DownloadError.Message("job ${id} is not downloading")
+    }
+    m.jobs[index].state = DownloadState.Completed
+}
+
+pub fn DownloadManager.fail(mut m: DownloadManager, id: u64, reason: str) fails { DownloadError } {
+    let index = match DownloadManager.job_index(m.clone(), id) {
+        .Some(index) => index,
+        .None => fail unknown_job(id),
+    }
+    m.jobs[index].state = DownloadState.Failed
+    m.jobs[index].error = Option.Some(reason)
+}
+
+// Owned copy of one job (the oracle returns `Option<&DownloadJob>`).
+pub fn DownloadManager.get(m: DownloadManager, id: u64) -> Option<DownloadJob> {
+    match DownloadManager.job_index(m.clone(), id) {
+        .Some(index) => Option.Some(m.jobs[index].clone()),
+        .None => Option.None,
+    }
+}
+
+// Owned snapshot of every job (the oracle returns `&[DownloadJob]`).
+pub fn DownloadManager.jobs(m: DownloadManager) -> Vec<DownloadJob> {
+    m.jobs.clone()
+}
+
+pub fn DownloadManager.active_count(m: DownloadManager) -> u64 {
+    let count: u64 = 0
+    for job in m.jobs {
+        if job.state == DownloadState.Downloading {
+            count += 1
+        }
+    }
+    count
+}
+
+// Deterministic progress text in the status bar (percent from received/total).
+pub fn DownloadManager.progress_text(m: DownloadManager, id: u64) -> Option<str> {
+    let job = match DownloadManager.get(m, id) {
+        .Some(job) => job,
+        .None => return Option.None,
+    }
+    let prefix = match job.state {
+        .Downloading => "descargando",
+        .Paused => "pausada",
+        .Completed => "completada",
+        .Canceled => "cancelada",
+        .Failed => "fallida",
+        .Queued => "en cola",
+    }
+    match job.total {
+        .Some(total) => {
+            if total > 0 {
+                let percent = (job.received.saturating_mul(100) / total).min(100)
+                Option.Some("${prefix} ${percent}% ${job.url}")
+            } else {
+                Option.Some("${prefix} ${job.url}")
+            }
+        }
+        .None => Option.Some("${prefix} ${job.url}"),
+    }
+}
+
+fn manager() -> DownloadManager {
+    DownloadManager.new(4, 2, 1024)
+}
+
+// Owned job for a test; a missing id traps (the oracle's `.unwrap()`).
+fn test_job(m: DownloadManager, id: u64) -> DownloadJob {
+    match m.get(id) {
+        .Some(job) => job,
+        .None => {
+            assert false
+            DownloadJob {
+                id,
+                url: "",
+                kind: DownloadKind.Png,
+                received: 0,
+                total: Option.None,
+                state: DownloadState.Queued,
+                error: Option.None,
+            }
+        }
+    }
+}
+
+test "pause resume and cancel are typed transitions" {
+    let m = manager()
+    let id = m.enqueue("https://example.test/a.js", DownloadKind.Script, Option.Some(100))?
+    assert test_job(m.clone(), id).state == DownloadState.Queued
+    assert (try m.cancel(id)).is_ok()
+    assert (try m.start(id)).is_err()
+
+    let id2 = m.enqueue("https://example.test/b.css", DownloadKind.Css, Option.Some(100))?
+    m.start(id2)?
+    m.progress(id2, 40)?
+    m.pause(id2)?
+    assert (try m.progress(id2, 10)).is_err()
+    m.resume(id2)?
+    m.progress(id2, 60)?
+    m.complete(id2)?
+    assert test_job(m.clone(), id2).received == 100
+    assert m.progress_text(id2) == Option.Some("completada 100% https://example.test/b.css")
+    assert (try m.resume(id2)).is_err()
+}
+
+test "caps are enforced" {
+    let m = manager()
+    let a = m.enqueue("a", DownloadKind.Image, Option.Some(10))?
+    let b = m.enqueue("b", DownloadKind.Image, Option.Some(10))?
+    let c = m.enqueue("c", DownloadKind.Image, Option.Some(10))?
+    m.start(a)?
+    m.start(b)?
+    assert (try m.start(c)).is_err()
+    assert m.active_count() == 2
+    m.pause(a)?
+    m.start(c)?
+    assert (try m.progress(c, 2000)).is_err()
+    assert (try m.progress(b, 11)).is_err()
+}

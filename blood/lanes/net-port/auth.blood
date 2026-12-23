@@ -1,0 +1,198 @@
+namespace megi_net
+
+// HTTP authentication: challenge parsing and a per-origin credential store.
+// Ported from crates/net/src/auth.rs.
+//
+// `SharedCredentialStore = Arc<Mutex<CredentialStore>>` in Rust is a sharing
+// wrapper: Blood has no interior mutability, so the store is a plain value and
+// the caller owns/shares it explicitly (NOTES.md). Only the Basic scheme is
+// implemented; unknown schemes keep their lowercased scheme/realm.
+
+@derive(Eq)
+pub struct AuthChallenge {
+    pub scheme: str,
+    pub realm: Option<str>,
+}
+
+// First comma-separated challenge, ignoring commas inside quoted strings
+// (#1634: `Basic realm="a,b"` must not be truncated).
+fn auth_first_top_level_challenge(value: str) -> str {
+    let quoted = false
+    let escaped = false
+    let i: u64 = 0
+    while i < value.len() {
+        let ch = value.byte(i)
+        if escaped {
+            escaped = false
+            i += 1
+            continue
+        }
+        if quoted && ch == 92 {
+            escaped = true
+            i += 1
+            continue
+        }
+        if ch == 34 {
+            quoted = !quoted
+        } else if ch == 44 && !quoted {
+            return value[0..i].clone()
+        }
+        i += 1
+    }
+    value
+}
+
+fn auth_find(haystack: str, needle: str, from: u64) -> Option<u64> {
+    if needle.len() == 0 || haystack.len() < needle.len() {
+        return Option.None
+    }
+    let at = from
+    while at + needle.len() <= haystack.len() {
+        let mut equal = true
+        let k: u64 = 0
+        while k < needle.len() {
+            if haystack.byte(at + k) != needle.byte(k) {
+                equal = false
+                break
+            }
+            k += 1
+        }
+        if equal {
+            return Option.Some(at)
+        }
+        at += 1
+    }
+    Option.None
+}
+
+fn auth_trim_start(s: str) -> str {
+    let start: u64 = 0
+    while start < s.len() {
+        let b = s.byte(start)
+        if b != 32 && b != 9 && b != 10 && b != 12 && b != 13 {
+            break
+        }
+        start += 1
+    }
+    s[start..].clone()
+}
+
+fn auth_first_whitespace(s: str) -> u64 {
+    let i: u64 = 0
+    while i < s.len() {
+        let b = s.byte(i)
+        if b == 32 || b == 9 || b == 10 || b == 12 || b == 13 {
+            return i
+        }
+        i += 1
+    }
+    s.len()
+}
+
+pub fn parse_challenge(value: str) -> Option<AuthChallenge> {
+    let first = auth_first_top_level_challenge(value).trim()
+    let scheme_end = auth_first_whitespace(first.clone())
+    let scheme = url_lower(first[0..scheme_end])
+    if scheme.len() == 0 {
+        return Option.None
+    }
+    // Params may contain spaces inside quotes, so scan for `realm=` instead of
+    // splitting on whitespace.
+    let rest = first[scheme_end..].clone()
+    let lower = url_lower(rest.clone())
+    let realm: Option<str> = match auth_find(lower, "realm=", 0) {
+        .Some(index) => {
+            let raw = auth_trim_start(rest[index + 6..].clone())
+            if raw.starts_with("\"") {
+                let quoted = raw[1..].clone()
+                let end = url_find_byte(quoted.clone(), 34, 0)
+                if end >= quoted.len() {
+                    Option.Some(auth_trim_start(quoted))
+                } else {
+                    Option.Some(quoted[0..end].clone())
+                }
+            } else {
+                let end = auth_find_end_unquoted(raw.clone())
+                Option.Some(raw[0..end].clone())
+            }
+        }
+        .None => Option.None,
+    }
+    Option.Some(AuthChallenge { scheme, realm })
+}
+
+fn auth_find_end_unquoted(s: str) -> u64 {
+    let i: u64 = 0
+    while i < s.len() {
+        let b = s.byte(i)
+        if b == 32 || b == 9 || b == 10 || b == 12 || b == 13 || b == 44 {
+            return i
+        }
+        i += 1
+    }
+    s.len()
+}
+
+pub fn www_authenticate(headers: Vec<(str, str)>) -> Option<AuthChallenge> {
+    auth_header_challenge(headers, "www-authenticate")
+}
+
+pub fn proxy_authenticate(headers: Vec<(str, str)>) -> Option<AuthChallenge> {
+    auth_header_challenge(headers, "proxy-authenticate")
+}
+
+fn auth_header_challenge(headers: Vec<(str, str)>, name: str) -> Option<AuthChallenge> {
+    for pair in headers {
+        if std.text.eq_ignore_ascii_case(pair.0, name.clone()) {
+            return parse_challenge(pair.1)
+        }
+    }
+    Option.None
+}
+
+// Basic Authorization value from user:password (Base64 makes header
+// injection impossible regardless of the characters).
+pub fn basic_authorization(user: str, password: str) -> str {
+    let credentials = "${user}:${password}"
+    "Basic ${proxy_base64_encode(proxy_str_bytes(credentials))}"
+}
+
+// Canonicalizes an origin key so an explicit default port matches the
+// implicit one (#1629); non-URL inputs are kept verbatim.
+fn normalize_origin(origin: str) -> str {
+    match Url.parse(origin.clone()) {
+        .Ok(url) => {
+            if url.host().len() == 0 {
+                return origin
+            }
+            let port = match url.port_or_default() {
+                .Some(p) => p,
+                .None => 0,
+            }
+            "${url.scheme().as_str()}://${url.host()}:${port}"
+        }
+        .Err(_) => origin,
+    }
+}
+
+// Per-origin credentials keyed by `scheme://host:port`.
+@derive(Eq)
+pub struct CredentialStore { entries: Map<str, (str, str)> }
+
+pub fn CredentialStore.new() -> CredentialStore {
+    CredentialStore { entries: Map.new<str, (str, str)>() }
+}
+
+pub fn CredentialStore.default() -> CredentialStore { CredentialStore.new() }
+
+pub fn CredentialStore.set(mut s: CredentialStore, origin: str, user: str, password: str) {
+    let _ = s.entries.insert(normalize_origin(origin), (user, password))
+}
+
+pub fn CredentialStore.get(s: CredentialStore, origin: str) -> Option<(str, str)> {
+    s.entries.lookup(normalize_origin(origin))
+}
+
+pub fn CredentialStore.clear(mut s: CredentialStore, origin: str) {
+    let _ = s.entries.remove(normalize_origin(origin))
+}

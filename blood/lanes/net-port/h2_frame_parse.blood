@@ -1,0 +1,418 @@
+namespace megi_net
+
+// HTTP/2 frame payload parsers, frame validation, a pure frame cursor and the
+// HEADERS/CONTINUATION assembler (RFC 9113 §4–§6).
+// Ported from crates/net/src/h2/frame/codec.rs and h2/frame/reader.rs.
+//
+// The oracle's `FrameReader<R: Read>` reads a socket; Blood's transport is not
+// ported, so `FrameCursor` reads from an in-memory byte buffer and the same
+// validation/state machine is exercised by tests (NOTES.md).
+
+fn h2_error(message: str) -> NetError { NetError.Http2(message) }
+
+pub fn Frame.parse_settings(f: Frame) -> Vec<(u64, u64)> fails { NetError } {
+    if f.header.kind != H2_KIND_SETTINGS {
+        fail h2_error("not a SETTINGS frame")
+    }
+    if (f.header.flags & H2_FLAG_ACK) != 0 {
+        if f.payload.len() != 0 {
+            fail h2_error("SETTINGS ACK with non-empty payload")
+        }
+        return []
+    }
+    if f.payload.len() % 6 != 0 {
+        fail h2_error("SETTINGS payload length is not a multiple of 6")
+    }
+    let out: Vec<(u64, u64)> = []
+    let i: u64 = 0
+    while i < f.payload.len() {
+        out.push((
+            h2_be16(f.payload[i], f.payload[i + 1]),
+            h2_be32(f.payload[i + 2], f.payload[i + 3], f.payload[i + 4], f.payload[i + 5]),
+        ))
+        i += 6
+    }
+    out
+}
+
+pub fn Frame.window_increment(f: Frame) -> u64 fails { NetError } {
+    if f.header.kind != H2_KIND_WINDOW_UPDATE {
+        fail h2_error("not a WINDOW_UPDATE frame")
+    }
+    if f.payload.len() != 4 {
+        fail h2_error("WINDOW_UPDATE payload must be 4 bytes")
+    }
+    h2_be32(f.payload[0], f.payload[1], f.payload[2], f.payload[3]) & 2147483647
+}
+
+pub fn Frame.parse_rst_stream(f: Frame) -> u64 fails { NetError } {
+    h2_fixed_u32(f, H2_PROTOCOL_ERROR, "RST_STREAM")
+}
+
+pub fn Frame.parse_goaway(f: Frame) -> (u64, u64, Vec<u8>) fails { NetError } {
+    if f.header.kind != H2_KIND_GOAWAY {
+        fail h2_error("not a GOAWAY frame")
+    }
+    if f.payload.len() < 8 {
+        fail h2_error("GOAWAY payload shorter than 8 bytes")
+    }
+    let last = h2_be32(f.payload[0], f.payload[1], f.payload[2], f.payload[3]) & 2147483647
+    let code = h2_be32(f.payload[4], f.payload[5], f.payload[6], f.payload[7])
+    let debug: Vec<u8> = []
+    let i: u64 = 8
+    while i < f.payload.len() {
+        debug.push(f.payload[i])
+        i += 1
+    }
+    (last, code, debug)
+}
+
+fn h2_fixed_u32(f: Frame, expected_len_error: u64, name: str) -> u64 fails { NetError } {
+    if f.payload.len() != 4 {
+        fail h2_error(
+            "${name} payload must be 4 bytes, got ${f.payload.len()} (${expected_len_error})",
+        )
+    }
+    h2_be32(f.payload[0], f.payload[1], f.payload[2], f.payload[3])
+}
+
+pub fn Frame.data_payload(f: Frame) -> Vec<u8> fails { NetError } {
+    if f.header.kind != H2_KIND_DATA {
+        fail h2_error("not a DATA frame")
+    }
+    if (f.header.flags & H2_FLAG_PADDED) != 0 {
+        if f.payload.len() == 0 {
+            fail h2_error("padded DATA frame without pad length")
+        }
+        let pad = f.payload[0].to_u64()
+        if pad + 1 > f.payload.len() {
+            fail h2_error("padded DATA frame exceeds payload")
+        }
+        let end = f.payload.len() - pad
+        return h2_take_bytes(f.payload, 1, end)
+    }
+    f.payload
+}
+
+pub fn Frame.parse_priority(f: Frame) -> (bool, u64, u64) fails { NetError } {
+    if f.header.kind != H2_KIND_PRIORITY {
+        fail h2_error("not a PRIORITY frame")
+    }
+    if f.payload.len() != 5 {
+        fail h2_error("PRIORITY payload must be 5 bytes")
+    }
+    let dependency = h2_be32(f.payload[0], f.payload[1], f.payload[2], f.payload[3])
+    let exclusive = dependency & 2147483648 != 0
+    let depends_on = dependency & 2147483647
+    let weight = f.payload[4].to_u64() + 1
+    (exclusive, depends_on, weight)
+}
+
+pub fn Frame.parse_push_promise(f: Frame) -> (u64, Vec<u8>) fails { NetError } {
+    if f.header.kind != H2_KIND_PUSH_PROMISE {
+        fail h2_error("not a PUSH_PROMISE frame")
+    }
+    if f.payload.len() < 4 {
+        fail h2_error("PUSH_PROMISE payload shorter than 4 bytes")
+    }
+    let promised_id = h2_be32(f.payload[0], f.payload[1], f.payload[2], f.payload[3])
+        & 2147483647
+    let end = f.payload.len()
+    (promised_id, h2_take_bytes(f.payload, 4, end))
+}
+
+// Returns (promised_stream_id, header_block, priority) with priority
+// (depends_on, weight 1..=256, exclusive) when the PRIORITY flag is set.
+pub fn Frame.parse_push_promise_with_priority(
+    f: Frame,
+) -> (u64, Vec<u8>, Option<(u64, u64, bool)>) fails { NetError } {
+    if f.header.kind != H2_KIND_PUSH_PROMISE {
+        fail h2_error("not a PUSH_PROMISE frame")
+    }
+    let start: u64 = 0
+    let end = f.payload.len()
+    if (f.header.flags & H2_FLAG_PADDED) != 0 {
+        if f.payload.len() == 0 {
+            fail h2_error("padded PUSH_PROMISE without pad length")
+        }
+        let pad = f.payload[0].to_u64()
+        if pad + 1 > f.payload.len() {
+            fail h2_error("padded PUSH_PROMISE exceeds payload")
+        }
+        start = 1
+        end = f.payload.len() - pad
+    }
+    if end - start < 4 {
+        fail h2_error("PUSH_PROMISE payload shorter than 4 bytes")
+    }
+    let promised_id = h2_be32(
+        f.payload[start],
+        f.payload[start + 1],
+        f.payload[start + 2],
+        f.payload[start + 3],
+    ) & 2147483647
+    let rest = start + 4
+    let priority: Option<(u64, u64, bool)> = Option.None
+    if (f.header.flags & H2_FLAG_PRIORITY) != 0 {
+        if end - rest < 5 {
+            fail h2_error("PUSH_PROMISE priority section shorter than 5 bytes")
+        }
+        let dependency = h2_be32(
+            f.payload[rest],
+            f.payload[rest + 1],
+            f.payload[rest + 2],
+            f.payload[rest + 3],
+        )
+        let exclusive = dependency & 2147483648 != 0
+        let depends_on = dependency & 2147483647
+        let weight = f.payload[rest + 4].to_u64() + 1
+        priority = Option.Some((depends_on, weight, exclusive))
+        rest += 5
+    }
+    (promised_id, h2_take_bytes(f.payload, rest, end), priority)
+}
+
+pub fn Frame.headers_payload(f: Frame) -> Vec<u8> fails { NetError } {
+    if f.header.kind != H2_KIND_HEADERS {
+        fail h2_error("not a HEADERS frame")
+    }
+    let start: u64 = 0
+    let end = f.payload.len()
+    if (f.header.flags & H2_FLAG_PADDED) != 0 {
+        if f.payload.len() == 0 {
+            fail h2_error("padded HEADERS frame without pad length")
+        }
+        let pad = f.payload[0].to_u64()
+        if pad + 1 > f.payload.len() {
+            fail h2_error("padded HEADERS frame exceeds payload")
+        }
+        start = 1
+        end = f.payload.len() - pad
+    }
+    if (f.header.flags & H2_FLAG_PRIORITY) != 0 {
+        if end - start < 5 {
+            fail h2_error("HEADERS priority section shorter than 5 bytes")
+        }
+        start += 5
+    }
+    h2_take_bytes(f.payload, start, end)
+}
+
+fn h2_take_bytes(source: Vec<u8>, start: u64, end: u64) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let i = start
+    while i < end {
+        out.push(source[i])
+        i += 1
+    }
+    out
+}
+
+// Validates basic frame invariants (type/length/stream-id rules).
+pub fn validate_frame(header: FrameHeader, max_frame_size: u64) -> () fails { NetError } {
+    if header.length > max_frame_size {
+        fail h2_error("frame length exceeds the maximum")
+    }
+    if header.kind == H2_KIND_DATA {
+        if header.stream_id == 0 {
+            fail h2_error("DATA frame on stream 0")
+        }
+    } else if header.kind == H2_KIND_HEADERS {
+        if header.stream_id == 0 {
+            fail h2_error("HEADERS frame on stream 0")
+        }
+    } else if header.kind == H2_KIND_CONTINUATION {
+        if header.stream_id == 0 {
+            fail h2_error("CONTINUATION frame on stream 0")
+        }
+    } else if header.kind == H2_KIND_PRIORITY {
+        if header.stream_id == 0 {
+            fail h2_error("PRIORITY frame on stream 0")
+        }
+        if header.length != 5 {
+            fail h2_error("PRIORITY frame payload must be 5 bytes")
+        }
+    } else if header.kind == H2_KIND_RST_STREAM {
+        if header.stream_id == 0 {
+            fail h2_error("RST_STREAM frame on stream 0")
+        }
+        if header.length != 4 {
+            fail h2_error("RST_STREAM payload must be 4 bytes")
+        }
+    } else if header.kind == H2_KIND_SETTINGS {
+        if header.stream_id != 0 {
+            fail h2_error("SETTINGS frame on non-zero stream")
+        }
+        if (header.flags & H2_FLAG_ACK) != 0 {
+            if header.length != 0 {
+                fail h2_error("SETTINGS ACK must have empty payload")
+            }
+        } else if header.length % 6 != 0 {
+            fail h2_error("SETTINGS payload length is not a multiple of 6")
+        }
+    } else if header.kind == H2_KIND_PUSH_PROMISE {
+        if header.stream_id == 0 {
+            fail h2_error("PUSH_PROMISE frame on stream 0")
+        }
+    } else if header.kind == H2_KIND_PING {
+        if header.stream_id != 0 {
+            fail h2_error("PING frame on non-zero stream")
+        }
+        if header.length != 8 {
+            fail h2_error("PING payload must be 8 bytes")
+        }
+    } else if header.kind == H2_KIND_GOAWAY {
+        if header.stream_id != 0 {
+            fail h2_error("GOAWAY frame on non-zero stream")
+        }
+        if header.length < 8 {
+            fail h2_error("GOAWAY payload shorter than 8 bytes")
+        }
+    } else if header.kind == H2_KIND_WINDOW_UPDATE {
+        if header.length != 4 {
+            fail h2_error("WINDOW_UPDATE payload must be 4 bytes")
+        }
+    }
+}
+
+// In-memory replacement for the oracle's socket-backed FrameReader.
+pub struct FrameCursor {
+    input: Vec<u8>,
+    pos: u64,
+    max_frame_size: u64,
+}
+
+pub fn FrameCursor.new(input: Vec<u8>, max_frame_size: u64) -> FrameCursor {
+    let size = max_frame_size
+    if size < H2_DEFAULT_MAX_FRAME_SIZE {
+        size = H2_DEFAULT_MAX_FRAME_SIZE
+    }
+    if size > H2_MAX_FRAME_SIZE_LIMIT {
+        size = H2_MAX_FRAME_SIZE_LIMIT
+    }
+    FrameCursor { input, pos: 0, max_frame_size: size }
+}
+
+pub fn FrameCursor.position(c: FrameCursor) -> u64 { c.pos }
+
+// Reads one frame; returns None on a clean EOF between frames.
+pub fn FrameCursor.read_frame(mut c: FrameCursor) -> Option<Frame> fails { NetError } {
+    if c.pos >= c.input.len() {
+        return Option.None
+    }
+    if c.input.len() - c.pos < H2_FRAME_HEADER_LEN {
+        fail h2_error("truncated HTTP/2 frame header")
+    }
+    let base = c.pos
+    let length = h2_be24(c.input[base], c.input[base + 1], c.input[base + 2])
+    let kind = c.input[base + 3]
+    let flags = c.input[base + 4]
+    let stream_id = h2_be32(
+        c.input[base + 5],
+        c.input[base + 6],
+        c.input[base + 7],
+        c.input[base + 8],
+    ) & 2147483647
+    let header = FrameHeader { length, kind, flags, stream_id }
+    validate_frame(header, c.max_frame_size)?
+    let payload_start = base + H2_FRAME_HEADER_LEN
+    if c.input.len() - payload_start < length {
+        fail h2_error("truncated HTTP/2 frame payload")
+    }
+    let payload = h2_take_bytes(c.input.clone(), payload_start, payload_start + length)
+    c.pos = payload_start + length
+    Option.Some(Frame { header, payload })
+}
+
+// Reassembles a header block from HEADERS + CONTINUATION frames.
+@derive(Eq)
+pub struct HeaderAssembler {
+    stream_id: u64,
+    buffer: Vec<u8>,
+    end_stream: bool,
+    active: bool,
+}
+
+pub fn HeaderAssembler.new() -> HeaderAssembler {
+    HeaderAssembler { stream_id: 0, buffer: [], end_stream: false, active: false }
+}
+
+pub fn HeaderAssembler.default() -> HeaderAssembler { HeaderAssembler.new() }
+
+// Feeds a HEADERS or CONTINUATION frame. Returns Some((block, end_stream))
+// once END_HEADERS is seen, None while more CONTINUATION frames are needed.
+pub fn HeaderAssembler.feed(mut a: HeaderAssembler, frame: Frame) -> Option<(Vec<u8>, bool)> fails { NetError } {
+    if frame.header.kind == H2_KIND_HEADERS {
+        if a.active {
+            fail h2_error("new HEADERS frame while a header block is still open")
+        }
+        let payload = frame.headers_payload()?
+        a.stream_id = frame.header.stream_id
+        a.end_stream = (frame.header.flags & H2_FLAG_END_STREAM) != 0
+        a.buffer.clear()
+        h2_assembler_append(mut a, payload)?
+        if (frame.header.flags & H2_FLAG_END_HEADERS) != 0 {
+            a.active = false
+            let block = a.buffer
+            a.buffer = []
+            Option.Some((block, a.end_stream))
+        } else {
+            a.active = true
+            Option.None
+        }
+    } else if frame.header.kind == H2_KIND_CONTINUATION {
+        if !a.active {
+            fail h2_error("CONTINUATION frame without open header block")
+        }
+        if frame.header.stream_id != a.stream_id {
+            fail h2_error("CONTINUATION frame on a different stream")
+        }
+        h2_assembler_append(mut a, frame.payload)?
+        if (frame.header.flags & H2_FLAG_END_HEADERS) != 0 {
+            a.active = false
+            let block = a.buffer
+            a.buffer = []
+            Option.Some((block, a.end_stream))
+        } else {
+            Option.None
+        }
+    } else {
+        if a.active {
+            fail h2_error("interleaved frame while a header block is still open")
+        }
+        Option.None
+    }
+}
+
+fn h2_assembler_append(mut a: HeaderAssembler, bytes: Vec<u8>) -> () fails { NetError } {
+    if a.buffer.len() + bytes.len() > H2_MAX_HEADER_BLOCK_BYTES {
+        fail h2_error("assembled header block exceeds 64 KiB cap")
+    }
+    let i: u64 = 0
+    while i < bytes.len() {
+        a.buffer.push(bytes[i])
+        i += 1
+    }
+}
+
+// Stream lifecycle used by the client (RFC 9113 §5.1).
+@derive(Copy, Eq)
+pub enum StreamState { Idle, Open, HalfClosedLocal, HalfClosedRemote, Closed }
+
+pub fn StreamState.local_end(s: StreamState) -> StreamState {
+    match s {
+        .Idle => StreamState.HalfClosedLocal,
+        .Open => StreamState.HalfClosedLocal,
+        .HalfClosedRemote => StreamState.Closed,
+        other => other,
+    }
+}
+
+pub fn StreamState.remote_end(s: StreamState) -> StreamState {
+    match s {
+        .Idle => StreamState.HalfClosedRemote,
+        .Open => StreamState.HalfClosedRemote,
+        .HalfClosedLocal => StreamState.Closed,
+        other => other,
+    }
+}

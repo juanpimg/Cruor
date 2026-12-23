@@ -1,0 +1,93 @@
+namespace megi_image
+
+// Scaled decoding: nearest-neighbour downsampling to a maximum dimension.
+// Ported from crates/image/src/scaled.rs.
+//
+// The Rust oracle has optimised paths (PNG subsampling while unfiltering, JPEG
+// reduced IDCT and the EXIF thumbnail fast path). This lane decodes at full
+// size and then samples, which produces the same nearest-neighbour pixels for
+// PNG/GIF/WebP; the JPEG reduced-IDCT output can differ by a few pixels
+// (documented in NOTES.md).
+
+// a / b rounded up.
+pub fn png_div_ceil(a: u32, b: u32) -> u32 {
+    (a + b - 1) / b
+}
+
+// Nearest-neighbour resize to exact `(target_width, target_height)`.
+pub fn resize_nearest_dims(image: RgbaImage, target_width: u32, target_height: u32) -> RgbaImage fails { ImageError } {
+    if target_width == 0 || target_height == 0 {
+        fail ImageError.InvalidDimensions { width: target_width, height: target_height }
+    }
+    if image.width == target_width && image.height == target_height {
+        return RgbaImage.new(image.width, image.height, image.data.clone())?
+    }
+    let data: Vec<u8> = Vec.with_capacity(target_width.to_u64() * target_height.to_u64() * 4)
+    let y: u32 = 0
+    while y < target_height {
+        let source_y = (y.to_u64() * image.height.to_u64() / target_height.to_u64()).to_u32()
+        let clamped_y = if source_y < image.height { source_y } else { image.height - 1 }
+        let x: u32 = 0
+        while x < target_width {
+            let source_x = (x.to_u64() * image.width.to_u64() / target_width.to_u64()).to_u32()
+            let clamped_x = if source_x < image.width { source_x } else { image.width - 1 }
+            let offset = (clamped_y.to_u64() * image.width.to_u64() + clamped_x.to_u64()) * 4
+            data.push(image.data[offset])
+            data.push(image.data[offset + 1])
+            data.push(image.data[offset + 2])
+            data.push(image.data[offset + 3])
+            x += 1
+        }
+        y += 1
+    }
+    return RgbaImage.new(target_width, target_height, data)?
+}
+
+// Nearest-neighbour row/column subsampling so `longest_side <= max_dim`.
+// Output pixel (ox, oy) comes from source (ox * factor, oy * factor).
+pub fn downsample_nearest(image: RgbaImage, max_dim: u32) -> RgbaImage fails { ImageError } {
+    let longest = if image.width > image.height { image.width } else { image.height }
+    let cap = if max_dim > 1 { max_dim } else { 1 }
+    let factor = png_div_ceil(longest, cap)
+    let factor = if factor > 1 { factor } else { 1 }
+    if factor <= 1 {
+        return RgbaImage.new(image.width, image.height, image.data.clone())?
+    }
+    let out_width = png_div_ceil(image.width, factor)
+    let out_height = png_div_ceil(image.height, factor)
+    let out_pixels = out_width.to_u64() * out_height.to_u64()
+    let out_bytes = out_pixels * 4
+    let data: Vec<u8> = Vec.with_capacity(out_bytes)
+    let out_y: u32 = 0
+    while out_y < out_height {
+        let source_y = out_y * factor
+        let clamped_y = if source_y < image.height { source_y } else { image.height - 1 }
+        let out_x: u32 = 0
+        while out_x < out_width {
+            let source_x = out_x * factor
+            let clamped_x = if source_x < image.width { source_x } else { image.width - 1 }
+            let offset = (clamped_y.to_u64() * image.width.to_u64() + clamped_x.to_u64()) * 4
+            data.push(image.data[offset])
+            data.push(image.data[offset + 1])
+            data.push(image.data[offset + 2])
+            data.push(image.data[offset + 3])
+            out_x += 1
+        }
+        out_y += 1
+    }
+    return RgbaImage.new(out_width, out_height, data)?
+}
+
+// Decodes with default limits, downscaled so neither side exceeds `max_dim`.
+pub fn decode_scaled(bytes: [u8], max_dim: u32) -> RgbaImage fails { ImageError } {
+    return decode_scaled_with_limits(bytes, PngLimits.default(), max_dim)?
+}
+
+// Like `decode_scaled` with explicit defensive limits.
+pub fn decode_scaled_with_limits(bytes: [u8], limits: PngLimits, max_dim: u32) -> RgbaImage fails { ImageError } {
+    if max_dim == 0 {
+        fail ImageError.InvalidData { reason: "max_dim must be greater than zero" }
+    }
+    let image = decode_with_limits(bytes, limits)?
+    return downsample_nearest(image, max_dim)?
+}

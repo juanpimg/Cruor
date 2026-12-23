@@ -1,0 +1,296 @@
+namespace megi_raster
+
+// Antialiased CSS border bands, dashes and mitred corners.
+// Ported from crates/raster/src/rasterizer/pixmap/borders.rs.
+
+// Which corner of the border box is being mitred.
+@derive(Copy, Eq)
+pub enum Corner { TopLeft, TopRight, BottomLeft, BottomRight }
+
+// Coverage fraction of the first adjacent side at device point (px, py).
+// The corner square is partitioned by the outer->inner diagonal.
+pub fn Corner.fraction(c: Corner, px: f32, py: f32, rect: Rect) -> f32 {
+    let x0 = rect.x
+    let y0 = rect.y
+    let x1 = rect.x + rect.width
+    let y1 = rect.y + rect.height
+    let outer_x = 0.0f32
+    let outer_y = 0.0f32
+    let inner_x = 0.0f32
+    let inner_y = 0.0f32
+    let horizontal_first = true
+    match c {
+        .TopLeft => {
+            outer_x = x0
+            outer_y = y0
+            inner_x = x0 + rect.width
+            inner_y = y0 + rect.height
+            horizontal_first = true
+        }
+        .TopRight => {
+            outer_x = x1
+            outer_y = y0
+            inner_x = x1 - rect.width
+            inner_y = y0 + rect.height
+            horizontal_first = true
+        }
+        .BottomLeft => {
+            outer_x = x0
+            outer_y = y1
+            inner_x = x0 + rect.width
+            inner_y = y1 - rect.height
+            horizontal_first = false
+        }
+        .BottomRight => {
+            outer_x = x1
+            outer_y = y1
+            inner_x = x1 - rect.width
+            inner_y = y1 - rect.height
+            horizontal_first = false
+        }
+    }
+    let vx = inner_x - outer_x
+    let vy = inner_y - outer_y
+    let length = (vx * vx + vy * vy).sqrt()
+    if length <= std.f32.MIN {
+        return if horizontal_first { 1.0 } else { 0.0 }
+    }
+    // Normal pointing towards the first side's region.
+    let nx = 0.0f32
+    let ny = 0.0f32
+    match c {
+        .TopLeft => {
+            nx = vy
+            ny = -vx
+        }
+        .TopRight => {
+            nx = -vy
+            ny = -vx
+        }
+        .BottomLeft => {
+            nx = -vy
+            ny = vx
+        }
+        .BottomRight => {
+            nx = vy
+            ny = vx
+        }
+    }
+    let signed = ((px - outer_x) * nx + (py - outer_y) * ny) / length
+    (0.5 + signed).clamp(0.0, 1.0)
+}
+
+// Draws a rectangular border with one BorderSide per side (top, right,
+// bottom, left). The bands and mitred corners partition the ring exactly.
+pub fn Pixmap.draw_border(mut p: Pixmap, rect: Rect, sides: [BorderSide; 4]) {
+    if rect.width <= 0.0
+        || rect.height <= 0.0
+        || !rect.x.is_finite()
+        || !rect.y.is_finite()
+        || !rect.width.is_finite()
+        || !rect.height.is_finite()
+    {
+        return
+    }
+
+    let widths = [sides[0].width.max(0.0), sides[1].width.max(0.0), sides[2].width.max(0.0), sides[3].width.max(0.0)]
+    let vertical = widths[0] + widths[2]
+    if vertical > rect.height {
+        let scale = rect.height / vertical
+        widths[0] *= scale
+        widths[2] *= scale
+    }
+    let horizontal = widths[1] + widths[3]
+    if horizontal > rect.width {
+        let scale = rect.width / horizontal
+        widths[1] *= scale
+        widths[3] *= scale
+    }
+    let scaled = [
+        BorderSide.new(widths[0], sides[0].style, sides[0].color),
+        BorderSide.new(widths[1], sides[1].style, sides[1].color),
+        BorderSide.new(widths[2], sides[2].style, sides[2].color),
+        BorderSide.new(widths[3], sides[3].style, sides[3].color),
+    ]
+    let top = scaled[0]
+    let right = scaled[1]
+    let bottom = scaled[2]
+    let left = scaled[3]
+    if !top.is_visible() && !right.is_visible() && !bottom.is_visible() && !left.is_visible() {
+        return
+    }
+
+    let x0 = rect.x
+    let y0 = rect.y
+    let x1 = rect.x + rect.width
+    let y1 = rect.y + rect.height
+    let inner_left = x0 + left.width
+    let inner_right = x1 - right.width
+    let inner_top = y0 + top.width
+    let inner_bottom = y1 - bottom.width
+    if inner_right > inner_left {
+        if top.width > 0.0 {
+            p.draw_band_horizontal(inner_left, inner_right, y0, top.width, top.style, top.color, x0)
+        }
+        if bottom.width > 0.0 {
+            p.draw_band_horizontal(inner_left, inner_right, inner_bottom, bottom.width, bottom.style, bottom.color, x0)
+        }
+    }
+    if inner_bottom > inner_top {
+        if left.width > 0.0 {
+            p.draw_band_vertical(inner_top, inner_bottom, x0, left.width, left.style, left.color, y0)
+        }
+        if right.width > 0.0 {
+            p.draw_band_vertical(inner_top, inner_bottom, inner_right, right.width, right.style, right.color, y0)
+        }
+    }
+
+    // Mitred corners: adjacent sides partition the corner square.
+    if top.width > 0.0 && left.width > 0.0 {
+        p.draw_corner(Rect.new(x0, y0, left.width, top.width), top.color, left.color, .TopLeft)
+    }
+    if top.width > 0.0 && right.width > 0.0 {
+        p.draw_corner(Rect.new(inner_right, y0, right.width, top.width), top.color, right.color, .TopRight)
+    }
+    if bottom.width > 0.0 && left.width > 0.0 {
+        p.draw_corner(Rect.new(x0, inner_bottom, left.width, bottom.width), bottom.color, left.color, .BottomLeft)
+    }
+    if bottom.width > 0.0 && right.width > 0.0 {
+        p.draw_corner(Rect.new(inner_right, inner_bottom, right.width, bottom.width), bottom.color, right.color, .BottomRight)
+    }
+}
+
+// Paints one horizontal border band (top/bottom) with its style pattern.
+pub fn Pixmap.draw_band_horizontal(
+    mut p: Pixmap,
+    x_start: f32,
+    x_end: f32,
+    y: f32,
+    thickness: f32,
+    style: BorderStyle,
+    color: Color,
+    x_origin: f32,
+) {
+    match style {
+        .Dashed => {
+            let unit = thickness.max(1.0)
+            for (start, end) in dash_segments(x_start, x_end, unit * 3.0, unit * 3.0, x_origin) {
+                p.fill_rect(Rect.new(start, y, end - start, thickness), color)
+            }
+        }
+        .Dotted => {
+            let unit = thickness.max(1.0)
+            for (start, end) in dash_segments(x_start, x_end, unit, unit * 2.0, x_origin) {
+                p.fill_rect(Rect.new(start, y, end - start, thickness), color)
+            }
+        }
+        .Double => {
+            let line = thickness / 3.0
+            p.fill_rect(Rect.new(x_start, y, x_end - x_start, line), color)
+            p.fill_rect(Rect.new(x_start, y + line * 2.0, x_end - x_start, line), color)
+        }
+        _ => p.fill_rect(Rect.new(x_start, y, x_end - x_start, thickness), color),
+    }
+}
+
+// Paints one vertical border band (left/right) with its style pattern.
+pub fn Pixmap.draw_band_vertical(
+    mut p: Pixmap,
+    y_start: f32,
+    y_end: f32,
+    x: f32,
+    thickness: f32,
+    style: BorderStyle,
+    color: Color,
+    y_origin: f32,
+) {
+    match style {
+        .Dashed => {
+            let unit = thickness.max(1.0)
+            for (start, end) in dash_segments(y_start, y_end, unit * 3.0, unit * 3.0, y_origin) {
+                p.fill_rect(Rect.new(x, start, thickness, end - start), color)
+            }
+        }
+        .Dotted => {
+            let unit = thickness.max(1.0)
+            for (start, end) in dash_segments(y_start, y_end, unit, unit * 2.0, y_origin) {
+                p.fill_rect(Rect.new(x, start, thickness, end - start), color)
+            }
+        }
+        .Double => {
+            let line = thickness / 3.0
+            p.fill_rect(Rect.new(x, y_start, line, y_end - y_start), color)
+            p.fill_rect(Rect.new(x + line * 2.0, y_start, line, y_end - y_start), color)
+        }
+        _ => p.fill_rect(Rect.new(x, y_start, thickness, y_end - y_start), color),
+    }
+}
+
+// Paints one mitred corner square, split between the two adjacent sides
+// along the outer->inner diagonal with antialiased coverage.
+pub fn Pixmap.draw_corner(
+    mut p: Pixmap,
+    rect: Rect,
+    color_a: Color,
+    color_b: Color,
+    corner: Corner,
+) {
+    let clip = match p.clip_rect() {
+        .Some(clip) => clip,
+        .None => return,
+    }
+    let cx0 = rect.x.max(clip.x).max(0.0)
+    let cy0 = rect.y.max(clip.y).max(0.0)
+    let cx1 = (rect.x + rect.width).min(clip.x + clip.width).min(p.width.to_f32())
+    let cy1 = (rect.y + rect.height).min(clip.y + clip.height).min(p.height.to_f32())
+    if cx0 >= cx1 || cy0 >= cy1 {
+        return
+    }
+    let ix0 = cx0.floor().to_u32()
+    let iy0 = cy0.floor().to_u32()
+    let ix1 = (cx1.ceil().to_i64()).clamp(0, p.width.to_i64()).to_u32()
+    let iy1 = (cy1.ceil().to_i64()).clamp(0, p.height.to_i64()).to_u32()
+    let stride = p.width.to_u64()
+
+    let y = iy0
+    while y < iy1 {
+        let py = y.to_f32() + 0.5
+        let coverage_y = (overlap_coverage(cy0.max(y.to_f32()), cy1.min(y.to_f32() + 1.0))).to_f32() / 256.0
+        let x = ix0
+        while x < ix1 {
+            let px = x.to_f32() + 0.5
+            let coverage_x = (overlap_coverage(cx0.max(x.to_f32()), cx1.min(x.to_f32() + 1.0))).to_f32() / 256.0
+            let coverage = coverage_x * coverage_y
+            if coverage > 0.0 {
+                let fraction = corner.fraction(px, py, rect)
+                let index = y.to_u64() * stride + x.to_u64()
+                if fraction <= 0.0 {
+                    let alpha = (color_b.a.to_f32() * coverage).round().to_u8()
+                    if alpha > 0 {
+                        p.pixels[index] = blend_over(p.pixels[index], with_alpha(color_b, alpha.to_u32()))
+                    }
+                } else if fraction >= 1.0 {
+                    let alpha = (color_a.a.to_f32() * coverage).round().to_u8()
+                    if alpha > 0 {
+                        p.pixels[index] = blend_over(p.pixels[index], with_alpha(color_a, alpha.to_u32()))
+                    }
+                } else {
+                    // Mix the two premultiplied sources, then composite.
+                    let weight_a = color_a.a.to_f64() * fraction.to_f64() * coverage.to_f64()
+                    let weight_b = color_b.a.to_f64() * (1.0 - fraction).to_f64() * coverage.to_f64()
+                    let total = weight_a + weight_b
+                    if total > 0.0 {
+                        let r = ((color_a.r.to_f64() * weight_a + color_b.r.to_f64() * weight_b) / total).round().to_u8()
+                        let g = ((color_a.g.to_f64() * weight_a + color_b.g.to_f64() * weight_b) / total).round().to_u8()
+                        let b = ((color_a.b.to_f64() * weight_a + color_b.b.to_f64() * weight_b) / total).round().to_u8()
+                        let alpha = total.round().clamp(0.0, 255.0).to_u8()
+                        let src = Color.new(r, g, b, alpha)
+                        p.pixels[index] = blend_over(p.pixels[index], src)
+                    }
+                }
+            }
+            x += 1
+        }
+        y += 1
+    }
+}

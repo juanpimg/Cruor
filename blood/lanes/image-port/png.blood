@@ -1,0 +1,283 @@
+namespace megi_image
+
+// PNG header, palette, transparency parsing and scanline geometry.
+// Ported from crates/image/src/png/{types,chunks,helpers}.rs.
+//
+// Supported colour types and bit depths (ISO/IEC 15948):
+// 0 grayscale 1/2/4/8/16, 2 RGB 8/16, 3 indexed 1/2/4/8,
+// 4 gray+alpha 8/16, 6 RGBA 8/16. 16-bit samples are narrowed to 8 bits by
+// keeping the most significant byte; sub-byte gray is scaled to 0..=255.
+
+// Adam7 pass geometry: (x_start, y_start, x_step, y_step).
+pub const ADAM7_X0: [u32; 7] = [0, 4, 0, 2, 0, 1, 0]
+pub const ADAM7_Y0: [u32; 7] = [0, 0, 4, 0, 2, 0, 1]
+pub const ADAM7_DX: [u32; 7] = [8, 8, 4, 4, 2, 2, 1]
+pub const ADAM7_DY: [u32; 7] = [8, 8, 8, 4, 4, 2, 2]
+
+// Parsed and validated IHDR fields.
+@derive(Copy)
+pub struct PngHeader {
+    pub width: u32,
+    pub height: u32,
+    pub bit_depth: u8,
+    pub color_type: u8,
+    pub interlace: u8,
+}
+
+// Samples per pixel for the colour type.
+pub fn PngHeader.channels(h: PngHeader) -> u32 {
+    if h.color_type == 0 || h.color_type == 3 {
+        1
+    } else if h.color_type == 2 {
+        3
+    } else if h.color_type == 4 {
+        2
+    } else {
+        4
+    }
+}
+
+// Bits per pixel (`channels * bit_depth`).
+pub fn PngHeader.bits_per_pixel(h: PngHeader) -> u64 {
+    h.channels().to_u64() * h.bit_depth.to_u64()
+}
+
+// Bytes per pixel rounded up to a whole byte (filter offset).
+pub fn PngHeader.filter_bpp(h: PngHeader) -> u64 {
+    let bytes = (h.bits_per_pixel() + 7) / 8
+    if bytes < 1 { 1 } else { bytes }
+}
+
+// Transparency from a tRNS chunk.
+pub enum PngTransparency {
+    // Transparent gray sample (colour type 0).
+    Gray(u16),
+    // Transparent RGB triple (colour type 2).
+    Rgb(u16, u16, u16),
+    // Per-palette-index alpha (colour type 3).
+    Palette(Vec<u8>),
+}
+
+// Builds an InvalidChunk error.
+pub fn invalid_png_chunk(chunk: [u8; 4], reason: str) -> ImageError {
+    ImageError.InvalidChunk { chunk, reason }
+}
+
+// Builds the scanline-size limit error.
+pub fn png_limit_error() -> ImageError {
+    ImageError.LimitExceeded { what: "scanline size", limit: std.u64.MAX, actual: std.u64.MAX }
+}
+
+// Checked multiply with the scanline limit error.
+pub fn png_checked_mul(a: u64, b: u64) -> u64 fails { ImageError } {
+    if a != 0 && b > std.u64.MAX / a {
+        fail png_limit_error()
+    }
+    a * b
+}
+
+// Checked add with the scanline limit error.
+pub fn png_checked_add(a: u64, b: u64) -> u64 fails { ImageError } {
+    if b > std.u64.MAX - a {
+        fail png_limit_error()
+    }
+    a + b
+}
+
+// Big-endian u32 at `at`.
+pub fn png_be_u32(bytes: [u8], at: u64) -> u32 {
+    (bytes[at].to_u32() << 24)
+        | (bytes[at + 1].to_u32() << 16)
+        | (bytes[at + 2].to_u32() << 8)
+        | bytes[at + 3].to_u32()
+}
+
+// Big-endian u16 at `at`.
+pub fn png_be_u16(bytes: [u8], at: u64) -> u16 {
+    ((bytes[at].to_u32() << 8) | bytes[at + 1].to_u32()).to_u16()
+}
+
+// Bytes per scanline (without the filter byte).
+pub fn png_row_bytes(width: u32, bits_per_pixel: u64) -> u64 fails { ImageError } {
+    let bits = png_checked_mul(width.to_u64(), bits_per_pixel)?
+    (bits + 7) / 8
+}
+
+// Number of samples along one axis for an Adam7 pass.
+pub fn png_pass_size(total: u32, start: u32, step: u32) -> u32 {
+    if total <= start {
+        0
+    } else {
+        (total - start + step - 1) / step
+    }
+}
+
+// Decompressed scanline size implied by IHDR (including filter bytes).
+pub fn png_filtered_len(h: PngHeader) -> u64 fails { ImageError } {
+    let bits_per_pixel = h.bits_per_pixel()
+    if h.interlace == 0 {
+        let row = png_row_bytes(h.width, bits_per_pixel)?
+        return png_checked_mul(png_checked_add(row, 1)?, h.height.to_u64())?
+    }
+    let total = 0u64
+    let pass: u64 = 0
+    while pass < 7 {
+        let p = pass.to_u32()
+        let width = png_pass_size(h.width, ADAM7_X0[p], ADAM7_DX[p])
+        let height = png_pass_size(h.height, ADAM7_Y0[p], ADAM7_DY[p])
+        if width != 0 && height != 0 {
+            let row = png_row_bytes(width, bits_per_pixel)?
+            let pass_bytes = png_checked_mul(png_checked_add(row, 1)?, height.to_u64())?
+            total = png_checked_add(total, pass_bytes)?
+        }
+        pass += 1
+    }
+    total
+}
+
+// Largest sample value representable at `bit_depth` bits.
+pub fn png_sample_max(bit_depth: u8) -> u32 {
+    if bit_depth >= 16 {
+        0xFFFF
+    } else {
+        (1u32 << bit_depth.to_u32()) - 1
+    }
+}
+
+// Parses and validates a 13-byte IHDR payload.
+pub fn png_parse_ihdr(data: [u8], limits: PngLimits) -> PngHeader fails { ImageError } {
+    let ihdr = [73u8, 72, 68, 82]
+    if data.len() != 13 {
+        fail ImageError.InvalidChunk { chunk: ihdr, reason: "IHDR must be 13 bytes" }
+    }
+    let width = png_be_u32(data, 0)
+    let height = png_be_u32(data, 4)
+    let bit_depth = data[8]
+    let color_type = data[9]
+    let compression = data[10]
+    let filter = data[11]
+    let interlace = data[12]
+    if width == 0 || height == 0 {
+        fail ImageError.InvalidDimensions { width, height }
+    }
+    if width > limits.max_dimension || height > limits.max_dimension {
+        let largest = if width > height { width } else { height }
+        fail ImageError.LimitExceeded {
+            what: "PNG dimension",
+            limit: limits.max_dimension.to_u64(),
+            actual: largest.to_u64(),
+        }
+    }
+    let pixels = width.to_u64() * height.to_u64()
+    if pixels > limits.max_pixels {
+        fail ImageError.LimitExceeded {
+            what: "PNG total pixels",
+            limit: limits.max_pixels,
+            actual: pixels,
+        }
+    }
+    if compression != 0 {
+        fail ImageError.InvalidChunk { chunk: ihdr, reason: "unsupported compression method" }
+    }
+    if filter != 0 {
+        fail ImageError.InvalidChunk { chunk: ihdr, reason: "unsupported filter method" }
+    }
+    if interlace > 1 {
+        fail ImageError.InvalidChunk { chunk: ihdr, reason: "invalid interlace method" }
+    }
+    let depth_ok = if color_type == 0 {
+        bit_depth == 1 || bit_depth == 2 || bit_depth == 4 || bit_depth == 8 || bit_depth == 16
+    } else if color_type == 2 || color_type == 4 || color_type == 6 {
+        bit_depth == 8 || bit_depth == 16
+    } else if color_type == 3 {
+        bit_depth == 1 || bit_depth == 2 || bit_depth == 4 || bit_depth == 8
+    } else {
+        false
+    }
+    if !depth_ok {
+        fail ImageError.InvalidChunk {
+            chunk: ihdr,
+            reason: "invalid colour type / bit depth combination",
+        }
+    }
+    PngHeader { width, height, bit_depth, color_type, interlace }
+}
+
+// Parses and validates a PLTE payload.
+pub fn png_parse_palette(data: [u8], header: PngHeader) -> Vec<[u8; 3]> fails { ImageError } {
+    let plte = [80u8, 76, 84, 69]
+    if header.color_type == 0 || header.color_type == 4 {
+        fail ImageError.InvalidChunk { chunk: plte, reason: "PLTE is not allowed for grayscale images" }
+    }
+    if data.len() % 3 != 0 {
+        fail ImageError.InvalidChunk { chunk: plte, reason: "PLTE length is not a multiple of 3" }
+    }
+    let entries = data.len() / 3
+    if entries == 0 || entries > 256 {
+        fail ImageError.InvalidChunk { chunk: plte, reason: "PLTE has an invalid entry count" }
+    }
+    if header.color_type == 3 && entries > (1u64 << header.bit_depth.to_u64()) {
+        fail ImageError.InvalidChunk {
+            chunk: plte,
+            reason: "PLTE has more entries than the bit depth allows",
+        }
+    }
+    let table: Vec<[u8; 3]> = Vec.with_capacity(entries)
+    let i: u64 = 0
+    while i < entries {
+        table.push([data[i * 3], data[i * 3 + 1], data[i * 3 + 2]])
+        i += 1
+    }
+    table
+}
+
+// Parses a tRNS payload into PngTransparency.
+pub fn png_parse_transparency(data: [u8], header: PngHeader, palette: Option<Vec<[u8; 3]>>) -> PngTransparency fails { ImageError } {
+    let trns = [116u8, 82, 78, 83]
+    if header.color_type == 0 {
+        if data.len() != 2 {
+            fail ImageError.InvalidChunk { chunk: trns, reason: "tRNS for grayscale must be 2 bytes" }
+        }
+        let value = png_be_u16(data, 0)
+        if value.to_u32() > png_sample_max(header.bit_depth) {
+            fail ImageError.InvalidChunk {
+                chunk: trns,
+                reason: "tRNS grayscale sample exceeds the bit depth",
+            }
+        }
+        return .Gray(value)
+    }
+    if header.color_type == 2 {
+        if data.len() != 6 {
+            fail ImageError.InvalidChunk { chunk: trns, reason: "tRNS for RGB must be 6 bytes" }
+        }
+        let max = png_sample_max(header.bit_depth)
+        let red = png_be_u16(data, 0)
+        let green = png_be_u16(data, 2)
+        let blue = png_be_u16(data, 4)
+        if red.to_u32() > max || green.to_u32() > max || blue.to_u32() > max {
+            fail ImageError.InvalidChunk {
+                chunk: trns,
+                reason: "tRNS RGB sample exceeds the bit depth",
+            }
+        }
+        return .Rgb(red, green, blue)
+    }
+    if header.color_type == 3 {
+        let table = match palette {
+            .Some(p) => p,
+            .None => {
+                fail ImageError.InvalidChunk { chunk: trns, reason: "tRNS before PLTE" }
+                Vec.new<[u8; 3]>()
+            }
+        }
+        if data.len() > table.len() {
+            fail ImageError.InvalidChunk {
+                chunk: trns,
+                reason: "tRNS has more alpha entries than PLTE has colours",
+            }
+        }
+        return .Palette(data.to_vec())
+    }
+    fail ImageError.InvalidChunk { chunk: trns, reason: "tRNS is not allowed for alpha colour types" }
+}

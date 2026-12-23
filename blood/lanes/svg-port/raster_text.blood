@@ -1,0 +1,381 @@
+namespace megi_svg
+
+// `<text>`, `<textPath>` and glyph rasterization. Ported from
+// crates/svg/src/raster/text.rs.
+
+// Bounded stroke radius: a hostile stroke-width must not turn one glyph into
+// an unbounded dilation loop (SVG 1.1 §20.2; per-glyph anti-DoS cap).
+const MAX_TEXT_STROKE_RADIUS: f32 = 16.0
+
+// Cap on flattened segments per textPath: a pathological path with millions of
+// micro-segments must not turn glyph placement into an O(chars * segments) scan.
+const MAX_TEXT_PATH_SEGMENTS: u64 = 65_536
+
+// One contiguous flattened segment of a textPath, with its cumulative start.
+@derive(Copy, Eq)
+pub struct TextPathSegment {
+    pub start: f32,
+    pub from: (f32, f32),
+    pub to: (f32, f32),
+}
+
+// First segment whose end reaches `distance` (segments are contiguous and
+// sorted by start).
+pub fn segment_at(
+    segments: Vec<TextPathSegment>,
+    ends: Vec<f32>,
+    distance: f32,
+) -> Option<TextPathSegment> {
+    // Binary search: first index with end >= distance.
+    let low = 0
+    let high = ends.len()
+    while low < high {
+        let middle = (low + high) / 2
+        if ends[middle] < distance {
+            low = middle + 1
+        } else {
+            high = middle
+        }
+    }
+    let index = low
+    if index >= segments.len() || index >= ends.len() {
+        return .None
+    }
+    let segment = segments[index]
+    if distance >= segment.start && distance <= ends[index] {
+        .Some(segment)
+    } else {
+        .None
+    }
+}
+
+// Flattens a textPath's sub-paths into contiguous segments and their
+// cumulative ends.
+pub fn text_path_segments(subpaths: Vec<SubPath>) -> (Vec<TextPathSegment>, Vec<f32>) {
+    let segments: Vec<TextPathSegment> = []
+    let ends: Vec<f32> = []
+    let total = 0.0f32
+    let stop = false
+    for subpath_index in 0..subpaths.len() {
+        if stop {
+            break
+        }
+        let points = subpaths[subpath_index].points
+        if points.len() < 2 {
+            continue
+        }
+        for i in 0..(points.len() - 1) {
+            if segments.len() >= MAX_TEXT_PATH_SEGMENTS {
+                stop = true
+                break
+            }
+            let (x0, y0) = points[i]
+            let (x1, y1) = points[i + 1]
+            let length = hypot_f32(x1 - x0, y1 - y0)
+            if length.is_finite() && length > 0.0 {
+                segments.push(TextPathSegment { start: total, from: (x0, y0), to: (x1, y1) })
+                total += length
+                ends.push(total)
+            }
+        }
+    }
+    (segments, ends)
+}
+
+// Applies one positioned `<tspan>` value to the text cursor for the glyph at
+// `ordinal`.
+pub fn apply_text_segment(
+    segment: TextSegment,
+    ordinal: u64,
+    matrix: Transform,
+    mut user: (f32, f32),
+    mut pen_x: f32,
+    mut baseline_y: f32,
+) {
+    let absolute = false
+    if ordinal < segment.x.len() {
+        user.0 = segment.x[ordinal]
+        absolute = true
+    }
+    if ordinal < segment.y.len() {
+        user.1 = segment.y[ordinal]
+        absolute = true
+    }
+    if absolute {
+        let mapped = matrix.apply(user.0, user.1)
+        pen_x = mapped.0
+        baseline_y = mapped.1
+    }
+    let dx = if ordinal < segment.dx.len() { segment.dx[ordinal] } else { 0.0 }
+    let dy = if ordinal < segment.dy.len() { segment.dy[ordinal] } else { 0.0 }
+    if dx != 0.0 || dy != 0.0 {
+        user.0 += dx
+        user.1 += dy
+        let origin = matrix.apply(0.0, 0.0)
+        let moved = matrix.apply(dx, dy)
+        pen_x += moved.0 - origin.0
+        baseline_y += moved.1 - origin.1
+    }
+}
+
+// Draws a `<text>` element: per-glyph advance positioning (no shaping),
+// text-anchor, letter-spacing, font size/weight/style and fill/stroke.
+pub fn draw_text(
+    mut canvas: Canvas,
+    spec: TextSpec,
+    resources: RenderResources,
+    viewport: Transform,
+    mut budget: PatternBudget,
+    fonts: Option<FontDatabase>,
+) fails { SvgError } {
+    if spec.opacity <= 0.0 || spec.text.len() == 0 {
+        return
+    }
+    // Charge the whole text up front (twice for textPath, which walks glyphs
+    // for both length measurement and placement) (#432).
+    let has_text_path = match spec.text_path {
+        .Some(_) => true,
+        .None => false,
+    }
+    let passes: u64 = if has_text_path { 2 } else { 1 }
+    let cost = sat_mul(scalar_count(spec.text), passes)
+    if cost > budget.glyphs {
+        fail SvgError.Limit("SVG glyph budget exceeded")
+    }
+    budget.glyphs -= cost
+    let database = match resolve_database(fonts) {
+        .Some(database) => database,
+        .None => return,
+    }
+    let matrix = viewport.then(spec.transform)
+    let scale = sqrt_f32(f32_abs(matrix.a * matrix.d - matrix.b * matrix.c))
+    if !scale.is_finite() || scale <= 0.0 {
+        return
+    }
+    let size = spec.font_size * scale
+    if !size.is_finite() || size <= 0.0 {
+        return
+    }
+    if size > 4096.0 {
+        fail SvgError.Limit("SVG text font-size exceeds the 4096px cap")
+    }
+    let families = families(spec.font_family)
+    let style = if spec.italic { FontStyle.Italic } else { FontStyle.Normal }
+    let spacing = spec.letter_spacing * scale
+    // SVG 1.1 §20.4: text-anchor uses the advance of the painted glyph run.
+    // Rasterize once and accumulate the exact advances for both placement and
+    // anchoring.
+    let masks: Vec<(u64, GlyphMask)> = []
+    let natural = 0.0f32
+    let index = 0
+    for character in spec.text.chars() {
+        match database.rasterize_char(
+            families.clone(),
+            spec.font_weight,
+            style,
+            size,
+            character,
+        ) {
+            .Ok(mask) => {
+                natural += mask.advance + spacing
+                if !has_text_path {
+                    masks.push((index, mask))
+                }
+            }
+            .Err(_) => {}
+        }
+        index += 1
+    }
+    let anchor_shift: f32 = match spec.anchor {
+        .Start => 0.0,
+        .Middle => natural * 0.5,
+        .End => natural,
+    }
+    canvas.clear_coverage()
+    match spec.text_path {
+        .Some(text_path) => {
+            // Glyph advance along the flattened path with auto-rotation,
+            // optional textLength adjustment and side="right" offset.
+            let (segments, ends) = text_path_segments(text_path.subpaths)
+            let total_length = if ends.len() > 0 { ends[ends.len() - 1] } else { 0.0 }
+            if total_length > 0.0 {
+                let offset = if text_path.percent {
+                    text_path.start_offset * total_length
+                } else {
+                    text_path.start_offset
+                }
+                let length_scale: f32 = match spec.text_length {
+                    .Some(target) => {
+                        if target > 0.0 && natural > 0.0 { target / natural } else { 1.0 }
+                    }
+                    .None => 1.0,
+                }
+                let character_count = max_u64(scalar_count(spec.text), 1).to_f32()
+                let spacing_extra: f32 = if spec.spacing_and_glyphs || spec.text_length is .None {
+                    0.0
+                } else {
+                    (natural * (length_scale - 1.0)) / f32_max(character_count - 1.0, 1.0)
+                }
+                let glyph_size = if spec.spacing_and_glyphs {
+                    size * length_scale
+                } else {
+                    size
+                }
+                let mut distance = f32_clamp(offset - anchor_shift, 0.0, total_length)
+                for character in spec.text.chars() {
+                    let segment = match segment_at(segments, ends, distance) {
+                        .Some(segment) => segment,
+                        .None => break,
+                    }
+                    let length = hypot_f32(segment.to.0 - segment.from.0, segment.to.1 - segment.from.1)
+                    let parameter = f32_clamp((distance - segment.start) / length, 0.0, 1.0)
+                    let point = (
+                        segment.from.0 + (segment.to.0 - segment.from.0) * parameter,
+                        segment.from.1 + (segment.to.1 - segment.from.1) * parameter,
+                    )
+                    let (px, py) = matrix.apply(point.0, point.1)
+                    let tangent = matrix.apply(segment.to.0, segment.to.1)
+                    let mut angle = atan2_f32(tangent.1 - py, tangent.0 - px)
+                    // Keep glyphs upright: flip on the left half-plane.
+                    if angle > SVG_FRAC_PI_2 || angle < 0.0 - SVG_FRAC_PI_2 {
+                        angle += SVG_PI
+                    }
+                    let normal = if text_path.side_right {
+                        (sin_f32(angle), 0.0 - cos_f32(angle))
+                    } else {
+                        (0.0, 0.0)
+                    }
+                    let side_offset = if text_path.side_right { size * 0.9 } else { 0.0 }
+                    let gx = px + normal.0 * side_offset
+                    let gy = py + normal.1 * side_offset
+                    match database.rasterize_char(
+                        families.clone(),
+                        spec.font_weight,
+                        style,
+                        glyph_size,
+                        character,
+                    ) {
+                        .Ok(mask) => {
+                            canvas.add_mask_rotated(gx, gy, mask, angle)
+                            distance += mask.advance + spacing + spacing_extra
+                        }
+                        .Err(_) => {}
+                    }
+                }
+            }
+        }
+        .None => {
+            if spec.segments.len() == 0 {
+                // Advance-only run (no positioned tspan): identical to the
+                // pre-segment renderer.
+                let start = matrix.apply(spec.x + spec.dx, spec.y + spec.dy)
+                let mut pen_x = start.0 - anchor_shift
+                let baseline_y = start.1
+                for i in 0..masks.len() {
+                    if !pen_x.is_finite() {
+                        break
+                    }
+                    let (_, mask) = masks[i].clone()
+                    canvas.add_mask(pen_x + mask.left, baseline_y + mask.top, mask)
+                    pen_x += mask.advance + spacing
+                }
+            } else {
+                // tspan positioning: absolute x/y reset the cursor of their
+                // glyph and the glyphs after it; dx/dy displace it cumulatively.
+                let user = (spec.x + spec.dx, spec.y + spec.dy)
+                let start = matrix.apply(user.0, user.1)
+                let mut pen_x = start.0 - anchor_shift
+                let mut baseline_y = start.1
+                let active = 0
+                for i in 0..masks.len() {
+                    let (mask_index, mask) = masks[i].clone()
+                    // Segments are sorted by start; every segment containing
+                    // this glyph applies its value at the glyph's ordinal.
+                    while active < spec.segments.len()
+                        && spec.segments[active].start <= mask_index
+                    {
+                        active += 1
+                    }
+                    for segment_index in 0..active {
+                        let segment = spec.segments[segment_index]
+                        let ordinal = sat_sub(mask_index, segment.start)
+                        apply_text_segment(
+                            segment,
+                            ordinal,
+                            matrix,
+                            mut user,
+                            mut pen_x,
+                            mut baseline_y,
+                        )
+                    }
+                    if !pen_x.is_finite() || !baseline_y.is_finite() {
+                        break
+                    }
+                    canvas.add_mask(pen_x + mask.left, baseline_y + mask.top, mask)
+                    let advance = mask.advance + spacing
+                    pen_x += advance
+                    user.0 += advance / scale
+                }
+            }
+        }
+    }
+    let context = PaintContext {
+        shape_transform: spec.transform,
+        bbox: spec.bbox,
+        viewport,
+        depth: 0,
+    }
+    let filled = prepare_paint(
+        spec.fill,
+        resources,
+        spec.transform,
+        spec.bbox,
+        viewport,
+    )
+    match filled {
+        .Some(filled_paint) => {
+            if spec.fill_opacity > 0.0 {
+                canvas.composite_paint(
+                    filled_paint,
+                    spec.fill_opacity * spec.opacity,
+                    context,
+                    resources,
+                    mut budget,
+                )?
+            }
+        }
+        .None => {}
+    }
+    if spec.stroke_opacity > 0.0 {
+        let stroked = prepare_paint(
+            spec.stroke,
+            resources,
+            spec.transform,
+            spec.bbox,
+            viewport,
+        )
+        match stroked {
+            .Some(stroked_paint) => {
+                // SVG 1.1 §20.2: stroke is the expanded glyph contour, not a
+                // dilated version of the filled coverage (#2371).
+                let radius = f32_clamp(
+                    f32_round(spec.stroke_width * scale * 0.5),
+                    1.0,
+                    MAX_TEXT_STROKE_RADIUS,
+                )
+                .to_i64()
+                let contour = canvas.stroke_coverage(radius)
+                canvas.coverage = contour
+                canvas.mark_full_coverage()
+                canvas.composite_paint(
+                    stroked_paint,
+                    spec.stroke_opacity * spec.opacity,
+                    context,
+                    resources,
+                    mut budget,
+                )?
+            }
+            .None => {}
+        }
+    }
+}

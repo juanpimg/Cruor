@@ -1,0 +1,138 @@
+namespace megi_js
+
+// Regular expressions, part 2: compile the pattern AST into a backtracking
+// program.
+//
+// Every node carries an explicit `next` index, so a sequence is a linked
+// list built from the end backwards. Alternation and repetition are Split
+// nodes whose two targets live in `splits` (patched after the branch is
+// built). Save nodes record capture slots: 2 per group, group 0 is the whole
+// match.
+
+pub struct Regex {
+    pub nodes: Vec<ReNode>,
+    pub splits: Vec<(u64, u64)>,
+    pub classes: Vec<ClassDef>,
+    pub ngroups: u64,
+    pub flags: u64,
+    pub source: str,
+    // Index of the entry node: the Save(0) that opens the whole match.
+    pub entry: u64,
+}
+
+@derive(Copy, Eq)
+pub enum ReNode {
+    Char(u32, u64),
+    Any(u64),
+    Class(u64, u64),
+    Start(u64),
+    End(u64),
+    WordB(u64, bool),
+    Save(u64, u64),
+    Split(u64),
+    Match,
+}
+
+struct ReProg {
+    nodes: Vec<ReNode>,
+    splits: Vec<(u64, u64)>,
+}
+
+pub fn compile_regex(pattern: str, flags: str) -> Result<Regex, str> {
+    let asts = parse_regex_pattern(pattern)
+    let prog = ReProg { nodes: [], splits: [] }
+    let match_at = push_re(mut prog, ReNode.Match)
+    let close = push_re(mut prog, ReNode.Save(1, match_at))
+    let root = compile_re_node(asts.nodes, asts.root, mut prog, close)
+    let open = push_re(mut prog, ReNode.Save(0, root))
+    Result.Ok(Regex {
+        nodes: prog.nodes,
+        splits: prog.splits,
+        classes: asts.classes,
+        ngroups: asts.groups,
+        flags: regex_parse_flags(flags),
+        source: pattern.clone(),
+        entry: open,
+    })
+}
+
+fn push_re(mut prog: ReProg, n: ReNode) -> u64 {
+    prog.nodes.push(n)
+    prog.nodes.len() - 1
+}
+
+fn compile_re_node(asts: Vec<ReAst>, node: u64, mut prog: ReProg, cont: u64) -> u64 {
+    match asts[node].clone() {
+        .Empty => cont,
+        .Lit(c) => push_re(mut prog, ReNode.Char(c, cont)),
+        .Any => push_re(mut prog, ReNode.Any(cont)),
+        .Class(id) => push_re(mut prog, ReNode.Class(id, cont)),
+        .Start => push_re(mut prog, ReNode.Start(cont)),
+        .End => push_re(mut prog, ReNode.End(cont)),
+        .WordB(neg) => push_re(mut prog, ReNode.WordB(cont, neg)),
+        .Seq(children) => {
+            let cur = cont
+            let i = children.len()
+            while i > 0 {
+                i -= 1
+                cur = compile_re_node(asts, children[i], mut prog, cur)
+            }
+            cur
+        },
+        .Alt(branches) => {
+            let n = branches.len()
+            let cur = compile_re_node(asts, branches[n - 1], mut prog, cont)
+            let i = n - 1
+            while i > 0 {
+                i -= 1
+                let a = compile_re_node(asts, branches[i], mut prog, cont)
+                let sp = prog.splits.len()
+                let idx = push_re(mut prog, ReNode.Split(sp))
+                prog.splits.push((a, cur))
+                cur = idx
+            }
+            cur
+        },
+        .Repeat { node, min, max, greedy } => {
+            let cur = cont
+            if max == RE_UNBOUNDED {
+                let sp = prog.splits.len()
+                let split_idx = push_re(mut prog, ReNode.Split(sp))
+                prog.splits.push((0, cur))
+                let body = compile_re_node(asts, node, mut prog, split_idx)
+                if greedy {
+                    prog.splits[sp] = (body, cur)
+                } else {
+                    prog.splits[sp] = (cur, body)
+                }
+                cur = split_idx
+            } else {
+                let extra = max - min
+                let k = 0
+                while k < extra {
+                    let body = compile_re_node(asts, node, mut prog, cur)
+                    let sp = prog.splits.len()
+                    let split_idx = push_re(mut prog, ReNode.Split(sp))
+                    if greedy {
+                        prog.splits.push((body, cur))
+                    } else {
+                        prog.splits.push((cur, body))
+                    }
+                    cur = split_idx
+                    k += 1
+                }
+            }
+            let k2 = 0
+            while k2 < min {
+                cur = compile_re_node(asts, node, mut prog, cur)
+                k2 += 1
+            }
+            cur
+        },
+        .Group { index, node } => {
+            let close = push_re(mut prog, ReNode.Save(2 * index + 1, cont))
+            let inner = compile_re_node(asts, node, mut prog, close)
+            push_re(mut prog, ReNode.Save(2 * index, inner))
+        },
+    }
+}

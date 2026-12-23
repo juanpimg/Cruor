@@ -1,0 +1,117 @@
+namespace megi_raster
+
+// Shape geometry and gradient tests.
+// Ports shapes/geometry.rs and gradients/stops.rs test modules.
+
+test "bilinear interpolates in premultiplied alpha" {
+    // #1718: interpolating straight RGBA between opaque red and fully
+    // transparent black produces dark red at 50% alpha (a halo).
+    let image = RgbaImage.new(2, 1, [255u8, 0, 0, 255, 0, 0, 0, 0].to_vec()) ?? RgbaImage { width: 0, height: 0, data: [] }
+    let sample = bilinear_sample(image, 0.5, 0.0) ?? [0u8; 4]
+    assert sample[0] >= 250 && sample[3] > 0
+}
+
+test "integer sample positions return the source pixels" {
+    // The 1:1 fast path assumes a sample at an exact pixel centre returns the
+    // source pixel; verify the premultiply/unpremultiply round trip.
+    let pixels: [[u8; 4]; 8] = [
+        [0, 0, 0, 0],
+        [9, 8, 7, 1],
+        [10, 20, 30, 2],
+        [40, 50, 60, 127],
+        [70, 80, 90, 128],
+        [200, 100, 50, 254],
+        [255, 255, 255, 255],
+        [255, 0, 0, 63],
+    ]
+    let index = 0u64
+    while index < 8 {
+        let pixel = pixels[index]
+        let data: Vec<u8> = [pixel[0], pixel[1], pixel[2], pixel[3]].to_vec()
+        let image = RgbaImage.new(1, 1, data) ?? RgbaImage { width: 0, height: 0, data: [] }
+        let sample = bilinear_sample(image, 0.0, 0.0) ?? [0u8; 4]
+        let expected = if index == 0 { [0u8, 0, 0, 0] } else { pixel }
+        assert sample == expected
+        index += 1
+    }
+}
+
+test "negative first stop position is not clamped to zero" {
+    // CSS Images 3 §3.4.1 allows stop positions outside [0, 1] (#1864).
+    let stops: [GradientStop; 2] = [
+        GradientStop { color: Color.RED, position: .Some(Length.Percent(-50.0)) },
+        GradientStop { color: Color.BLUE, position: .Some(Length.Percent(150.0)) },
+    ]
+    let resolved = resolve_gradient_stops(stops, 100.0)
+    assert (resolved[0].0 - -0.5).abs() < 1e-6
+    assert (resolved[1].0 - 1.5).abs() < 1e-6
+}
+
+test "farthest corner ellipse passes through the corner" {
+    let radial = RadialGradient {
+        shape: .Some(RadialShape.Ellipse),
+        extent: .Some(RadialExtent.FarthestCorner),
+        position: GradientPosition { x: Length.Percent(50.0), y: Length.Percent(50.0) },
+    }
+    match radial_gradient_geometry(Rect.new(0.0, 0.0, 100.0, 100.0), radial) {
+        .Some(geometry) => {
+            // CSS Images 3 §3.4.3: sqrt(50^2 + 50^2) ~= 70.71.
+            assert (geometry.2 - 70.7107).abs() < 0.01 && (geometry.3 - 70.7107).abs() < 0.01
+        }
+        .None => assert false,
+    }
+}
+
+test "duplicate gradient stops keep first window semantics" {
+    let stops: [GradientStop; 3] = [
+        GradientStop { color: Color.RED, position: .Some(Length.Percent(0.0)) },
+        GradientStop { color: Color.GREEN, position: .Some(Length.Percent(50.0)) },
+        GradientStop { color: Color.BLUE, position: .Some(Length.Percent(50.0)) },
+    ]
+    let resolved = resolve_gradient_stops(stops, 100.0)
+    assert resolved.len() == 3
+    // Sampling exactly at the duplicate position takes the later stop's color.
+    let sampled = sample_gradient(resolved.view_of(), [], false, 0.5, InterpolationSpace.Srgb)
+    assert sampled == Color.BLUE
+}
+
+test "repeating gradient wraps below the first stop" {
+    let stops: [GradientStop; 2] = [
+        GradientStop { color: Color.RED, position: .Some(Length.Percent(20.0)) },
+        GradientStop { color: Color.BLUE, position: .Some(Length.Percent(60.0)) },
+    ]
+    let resolved = resolve_gradient_stops(stops, 100.0)
+    // t = 0.1 is half a period below the first stop: wraps to 0.4 of the span.
+    let sampled = sample_gradient(resolved.view_of(), [], true, 0.1, InterpolationSpace.Srgb)
+    let direct = sample_gradient(resolved.view_of(), [], false, 0.3, InterpolationSpace.Srgb)
+    assert sampled == direct
+}
+
+test "asymmetric corner uses its own centre" {
+    let rect = Rect.new(0.0, 0.0, 100.0, 50.0)
+    let corners: [(f32, f32); 4] = [(10.0, 5.0), (0.0, 0.0), (0.0, 0.0), (40.0, 20.0)]
+    // Bottom-left ellipse is 40x20 centred at (40, 30).
+    assert point_in_rounded_rect(rect, corners, 5.0, 45.0)
+    assert !point_in_rounded_rect(rect, corners, 1.0, 49.0)
+}
+
+test "legal asymmetric radii are not clamped" {
+    // 80px + 20px on a 100px-wide box is valid and must keep both radii.
+    let radii = BorderRadii {
+        top_left: Radius.circular(Length.Px(80.0)),
+        top_right: Radius.circular(Length.Px(20.0)),
+        bottom_right: Radius.ZERO,
+        bottom_left: Radius.ZERO,
+    }
+    let corners = resolve_corner_radii(Rect.new(0.0, 0.0, 100.0, 100.0), radii)
+    assert corners[0].0 == 80.0
+    assert corners[1].0 == 20.0
+}
+
+test "percent radius shrinks from the outer box" {
+    let shrunk = shrink_radius(Length.Percent(50.0), 10.0, 200.0)
+    match shrunk {
+        .Px(px) => assert px == 90.0,
+        _ => assert false,
+    }
+}

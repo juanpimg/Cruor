@@ -1,0 +1,203 @@
+namespace megi_svg
+
+// Ports crates/svg/tests/effects.rs: `<clipPath>`, `<mask>` and basic filter
+// coverage.
+
+test "clip path user space recorta fuera" {
+    let image = ts_render("""
+<svg xmlns="http://www.w3.org/2000/svg" width="40" height="40">
+  <defs><clipPath id="c"><rect x="10" y="10" width="20" height="20"/></clipPath></defs>
+  <rect width="40" height="40" fill="red" clip-path="url(#c)"/>
+</svg>
+""")
+    assert ts_pixel(image, 5, 5)[3] == 0
+    assert ts_pixel(image, 20, 20) == [255, 0, 0, 255]
+}
+
+test "clip path object bounding box" {
+    let image = ts_render("""
+<svg xmlns="http://www.w3.org/2000/svg" width="40" height="40">
+  <defs><clipPath id="c" clipPathUnits="objectBoundingBox">
+    <circle cx="0.5" cy="0.5" r="0.4"/>
+  </clipPath></defs>
+  <rect x="10" y="10" width="20" height="20" fill="green" clip-path="url(#c)"/>
+</svg>
+""")
+    assert ts_pixel(image, 20, 20) == [0, 128, 0, 255]
+    assert ts_pixel(image, 11, 11)[3] == 0
+}
+
+test "clip path on group applies to children" {
+    let image = ts_render("""
+<svg xmlns="http://www.w3.org/2000/svg" width="40" height="40">
+  <defs><clipPath id="c"><rect x="0" y="0" width="20" height="40"/></clipPath></defs>
+  <g clip-path="url(#c)">
+    <rect width="40" height="40" fill="blue"/>
+    <circle cx="20" cy="20" r="10" fill="yellow"/>
+  </g>
+</svg>
+""")
+    assert ts_pixel(image, 5, 20) == [0, 0, 255, 255]
+    assert ts_pixel(image, 30, 20)[3] == 0
+}
+
+test "cyclic clip references do not panic" {
+    let image = ts_render("""
+<svg xmlns="http://www.w3.org/2000/svg" width="20" height="20">
+  <defs><clipPath id="a"><use href="#a"/></clipPath></defs>
+  <rect width="20" height="20" fill="red" clip-path="url(#a)"/>
+</svg>
+""")
+    // The cycle is dropped: the clip has no geometry, so nothing is painted.
+    assert ts_pixel(image, 10, 10)[3] == 0
+}
+
+test "mask white keeps and black clears" {
+    let white = ts_render("""
+<svg xmlns="http://www.w3.org/2000/svg" width="20" height="20">
+  <defs><mask id="m"><rect width="20" height="20" fill="white"/></mask></defs>
+  <rect width="20" height="20" fill="blue" mask="url(#m)"/>
+</svg>
+""")
+    assert ts_pixel(white, 10, 10) == [0, 0, 255, 255]
+    let black = ts_render("""
+<svg xmlns="http://www.w3.org/2000/svg" width="20" height="20">
+  <defs><mask id="m"><rect width="20" height="20" fill="black"/></mask></defs>
+  <rect width="20" height="20" fill="blue" mask="url(#m)"/>
+</svg>
+""")
+    assert ts_pixel(black, 10, 10)[3] == 0
+}
+
+test "mask half region limits coverage" {
+    let image = ts_render("""
+<svg xmlns="http://www.w3.org/2000/svg" width="20" height="20">
+  <defs><mask id="m" x="0" y="0" width="0.5" height="1">
+    <rect width="20" height="20" fill="white"/>
+  </mask></defs>
+  <rect width="20" height="20" fill="red" mask="url(#m)"/>
+</svg>
+""")
+    assert ts_alpha(image, 5, 10) == 255
+    assert ts_alpha(image, 15, 10) == 0
+}
+
+test "gaussian blur softens edges" {
+    let image = ts_render("""
+<svg xmlns="http://www.w3.org/2000/svg" width="60" height="60">
+  <defs><filter id="f"><feGaussianBlur stdDeviation="2"/></filter></defs>
+  <rect x="25" y="25" width="10" height="10" fill="black" filter="url(#f)"/>
+</svg>
+""")
+    assert ts_pixel(image, 30, 30) == [0, 0, 0, 255]
+    let edge = ts_alpha(image, 24, 30)
+    assert edge > 0 && edge < 255
+    assert ts_alpha(image, 0, 0) == 0
+}
+
+test "fe offset with extreme values does not overflow" {
+    // The scaler clamps the offset to the i32 range, which still includes
+    // i32::MIN; `x - dx` used to overflow there. Any shift that large moves the
+    // whole layer out of the canvas, so the result is empty.
+    let image = ts_render("""
+<svg xmlns="http://www.w3.org/2000/svg" width="40" height="20">
+  <defs><filter id="f" filterUnits="userSpaceOnUse" x="0" y="0" width="40" height="20">
+    <feOffset dx="-2147483648" dy="2147483647"/></filter></defs>
+  <rect width="10" height="10" fill="red" filter="url(#f)"/>
+</svg>
+""")
+    for y in 0..20 {
+        for x in 0..40 {
+            assert ts_alpha(image, x, y) == 0
+        }
+    }
+}
+
+test "fe offset moves the shape" {
+    let image = ts_render("""
+<svg xmlns="http://www.w3.org/2000/svg" width="40" height="20">
+  <defs><filter id="f" filterUnits="userSpaceOnUse" x="0" y="0" width="40" height="20">
+    <feOffset dx="10" dy="0"/></filter></defs>
+  <rect width="10" height="10" fill="red" filter="url(#f)"/>
+</svg>
+""")
+    assert ts_alpha(image, 2, 5) == 0
+    assert ts_pixel(image, 15, 5) == [255, 0, 0, 255]
+}
+
+test "fe flood and composite over" {
+    let image = ts_render("""
+<svg xmlns="http://www.w3.org/2000/svg" width="20" height="20">
+  <defs><filter id="f">
+    <feFlood flood-color="lime" flood-opacity="1"/>
+    <feComposite operator="over"/>
+  </filter></defs>
+  <rect width="20" height="20" fill="black" filter="url(#f)"/>
+</svg>
+""")
+    assert ts_pixel(image, 10, 10) == [0, 255, 0, 255]
+}
+
+test "excessive blur is bounded" {
+    let image = ts_render("""
+<svg xmlns="http://www.w3.org/2000/svg" width="32" height="32">
+  <defs><filter id="f">
+    <feGaussianBlur stdDeviation="10000"/>
+    <feGaussianBlur stdDeviation="10000"/>
+  </filter></defs>
+  <circle cx="16" cy="16" r="6" fill="red" filter="url(#f)"/>
+</svg>
+""")
+    assert ts_alpha(image, 16, 16) > 0
+}
+
+test "mask gradient gives partial coverage" {
+    let image = ts_render("""
+<svg xmlns="http://www.w3.org/2000/svg" width="40" height="20">
+  <defs>
+    <linearGradient id="g"><stop offset="0" stop-color="black"/>
+      <stop offset="1" stop-color="white"/></linearGradient>
+    <mask id="m"><rect width="40" height="20" fill="url(#g)"/></mask>
+  </defs>
+  <rect width="40" height="20" fill="red" mask="url(#m)"/>
+</svg>
+""")
+    let left = ts_alpha(image, 1, 10)
+    let right = ts_alpha(image, 38, 10)
+    assert left < right
+}
+
+test "fixtures render with effects" {
+    let clip = ts_render(CLIP_PATH_SVG)
+    assert (clip.width, clip.height) == (120, 80)
+    assert ts_pixel(clip, 0, 0) == [255, 255, 255, 255]
+    assert ts_alpha(clip, 60, 40) > 0
+    let mask = ts_render(MASK_SVG)
+    assert (mask.width, mask.height) == (120, 80)
+    // The dark side of the gradient mask lets the white background through,
+    // while the bright side shows the masked red rectangle.
+    assert ts_pixel(mask, 2, 40)[1] > ts_pixel(mask, 117, 40)[1]
+    let filter = ts_render(FILTER_BLUR_SVG)
+    assert (filter.width, filter.height) == (120, 80)
+    assert ts_alpha(filter, 45, 40) > 0
+    assert ts_pixel(filter, 2, 2) == [255, 255, 255, 255]
+}
+
+fn effects_clip_rule_source(rule: str) -> str {
+    "<svg xmlns='http://www.w3.org/2000/svg' width='40' height='40'>
+        <defs><clipPath id='c' clip-rule='${rule}'>
+            <path d='M 2 2 L 38 2 L 38 38 L 2 38 Z M 10 10 L 30 10 L 30 30 L 10 30 Z'/>
+        </clipPath></defs>
+        <rect width='40' height='40' fill='red' clip-path='url(#c)'/>
+    </svg>"
+}
+
+test "clip rule evenodd controls clip fill rule" {
+    // Two nested subpaths with the same winding: even-odd leaves the inner
+    // square transparent while nonzero fills it (#1279).
+    let evenodd = ts_render(effects_clip_rule_source("evenodd"))
+    let nonzero = ts_render(effects_clip_rule_source("nonzero"))
+    assert ts_alpha(evenodd, 20, 20) == 0
+    assert ts_alpha(nonzero, 20, 20) == 255
+    assert ts_alpha(evenodd, 5, 5) == 255
+}

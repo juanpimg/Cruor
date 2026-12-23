@@ -1,0 +1,198 @@
+namespace js
+
+// Selector queries and collections for the DOM globals.
+//
+// Selector text is compiled by the engine's CSS selector parser and matching
+// is delegated to the CSS matcher (css_query.blood), so comma lists,
+// descendant/child/sibling combinators, attribute selectors and structural
+// pseudo-classes all work. Collections are dense arrays with the NodeList
+// `item()` method: length and indexing are the array's own, and each call
+// returns a fresh snapshot of the document at call time.
+
+// Pre-order descendants of `root`; `skip_root` excludes root itself (what
+// element.querySelector does, while document queries start at the root).
+fn Interp.dom_query(mut ix: Interp, root: u64, sel: str, all: bool, skip_root: bool) -> Value {
+    let sels = megi.parse_query(sel)
+    let found: Vec<Value> = []
+    let stack: Vec<u64> = []
+    if skip_root {
+        let kids = megi.Dom.children(ix.dom, root)
+        let i = kids.len()
+        while i > 0 {
+            i -= 1
+            stack.push(kids[i])
+        }
+    } else {
+        stack.push(root)
+    }
+    while stack.len() > 0 {
+        let id = stack.pop() ?? 0
+        if megi.query_matches(sels.clone(), ix.dom, id) {
+            if !all {
+                return ix.dom_wrap(id)
+            }
+            found.push(ix.dom_wrap(id))
+        }
+        let kids = megi.Dom.children(ix.dom, id)
+        let i = kids.len()
+        while i > 0 {
+            i -= 1
+            stack.push(kids[i])
+        }
+    }
+    if all {
+        ix.node_list(found)
+    } else {
+        Value.Null
+    }
+}
+
+// A NodeList-like array: dense values plus `item(index)`.
+pub fn Interp.node_list(mut ix: Interp, move vals: Vec<Value>) -> Value {
+    let h = ix.alloc_array(vals)
+    ix.push_prop(h, "item", Value.Builtin(.NodeListItem))
+    Value.Obj(h)
+}
+
+pub fn Interp.node_list_item(ix: Interp, this_v: Value, args: Vec<Value>) -> Value {
+    match this_v {
+        .Obj(h) => {
+            let raw = ix.to_number(arg(args, 0))
+            if std.f64.is_nan(raw) || raw < 0.0 {
+                return Value.Null
+            }
+            let idx = trunc_num(raw).to_u64()
+            if idx < ix.heap[h].items.len() {
+                ix.heap[h].items[idx].clone()
+            } else {
+                Value.Null
+            }
+        },
+        _ => Value.Null,
+    }
+}
+
+// First node in document order whose element tag equals `tag`.
+fn find_tag(d: megi.Dom, tag: str) -> u64 {
+    let root = document_root(d)
+    if root == megi.NO_PARENT {
+        return megi.NO_PARENT
+    }
+    let stack: Vec<u64> = []
+    stack.push(root)
+    while stack.len() > 0 {
+        let id = stack.pop() ?? 0
+        if megi.Dom.kind(d, id) == .Element && megi.Dom.tag(d, id) == tag {
+            return id
+        }
+        let kids = megi.Dom.children(d, id)
+        let i = kids.len()
+        while i > 0 {
+            i -= 1
+            stack.push(kids[i])
+        }
+    }
+    megi.NO_PARENT
+}
+
+// document.body: the first body element, or null.
+pub fn Interp.document_body(mut ix: Interp) -> Value {
+    let id = find_tag(ix.dom, "body")
+    if id == megi.NO_PARENT {
+        Value.Null
+    } else {
+        ix.dom_wrap(id)
+    }
+}
+
+// document.documentElement: the html element, or null.
+pub fn Interp.document_element(mut ix: Interp) -> Value {
+    let id = find_tag(ix.dom, "html")
+    if id == megi.NO_PARENT {
+        Value.Null
+    } else {
+        ix.dom_wrap(id)
+    }
+}
+
+// getElementById: exact id match on attached elements, in document order.
+pub fn Interp.document_get_by_id(mut ix: Interp, args: Vec<Value>) -> Value {
+    let want = ix.to_js_string(arg(args, 0))
+    let root = document_root(ix.dom)
+    if root == megi.NO_PARENT {
+        return Value.Null
+    }
+    let stack: Vec<u64> = []
+    stack.push(root)
+    while stack.len() > 0 {
+        let id = stack.pop() ?? 0
+        if megi.Dom.kind(ix.dom, id) == .Element {
+            match megi.Dom.attr(ix.dom, id, "id") {
+                .Some(v) => if v == want { return ix.dom_wrap(id) },
+                .None => {},
+            }
+        }
+        let kids = megi.Dom.children(ix.dom, id)
+        let i = kids.len()
+        while i > 0 {
+            i -= 1
+            stack.push(kids[i])
+        }
+    }
+    Value.Null
+}
+
+// getElementsByTagName on the document or on an element (`'*'` matches all).
+pub fn Interp.dom_get_by_tag(mut ix: Interp, this_v: Value, args: Vec<Value>) -> Value {
+    let tag = ix.to_js_string(arg(args, 0))
+    match ix.node_id(this_v) {
+        .Some(id) => ix.dom_query(id, tag, true, true),
+        .None => {
+            let root = document_root(ix.dom)
+            if root == megi.NO_PARENT {
+                let empty: Vec<Value> = []
+                return ix.node_list(empty)
+            }
+            ix.dom_query(root, tag, true, false)
+        },
+    }
+}
+
+// querySelector/querySelectorAll, on the document or on an element.
+pub fn Interp.dom_query_call(mut ix: Interp, this_v: Value, args: Vec<Value>, all: bool) -> Value {
+    let sel = ix.to_js_string(arg(args, 0))
+    match ix.node_id(this_v) {
+        .Some(id) => ix.dom_query(id, sel, all, true),
+        .None => {
+            let root = document_root(ix.dom)
+            if root == megi.NO_PARENT {
+                if all {
+                    let empty: Vec<Value> = []
+                    return ix.node_list(empty)
+                }
+                return Value.Null
+            }
+            ix.dom_query(root, sel, all, false)
+        },
+    }
+}
+
+pub fn Interp.document_query(mut ix: Interp, this_v: Value, args: Vec<Value>) -> Value {
+    ix.dom_query_call(this_v, args, false)
+}
+
+pub fn Interp.document_query_all(mut ix: Interp, this_v: Value, args: Vec<Value>) -> Value {
+    ix.dom_query_call(this_v, args, true)
+}
+
+pub fn Interp.document_create_element(mut ix: Interp, args: Vec<Value>) -> Value {
+    let tag = ascii_case(ix.to_js_string(arg(args, 0)), false)
+    let id = megi.Dom.add(mut ix.dom, .Element, tag, megi.NO_PARENT)
+    ix.dom_wrap(id)
+}
+
+pub fn Interp.document_create_text(mut ix: Interp, args: Vec<Value>) -> Value {
+    let text = ix.to_js_string(arg(args, 0))
+    let id = megi.Dom.add_text(mut ix.dom, text, megi.NO_PARENT)
+    ix.dom_wrap(id)
+}

@@ -1,0 +1,202 @@
+namespace js
+
+// Minimal DOM events: listeners live on wrapper objects, dispatch bubbles
+// from the target through its ancestors, and `click()` is a shortcut.
+//
+// Event objects are plain objects with `type`, `target`, `currentTarget`,
+// `defaultPrevented` and the methods `stopPropagation()`/`preventDefault()`.
+// There is no real input: only explicit dispatch and click().
+
+fn Interp.event_flag(ix: Interp, h: u64, key: str) -> bool {
+    match ix.own_prop(h, key) {
+        .Some(v) => Value.truthy(v),
+        .None => false,
+    }
+}
+
+fn Interp.set_event_prop(mut ix: Interp, h: u64, key: str, v: Value) {
+    for i in 0..ix.heap[h].props.len() {
+        if ix.heap[h].props[i].key == key {
+            ix.heap[h].props[i].value = v.clone()
+            return
+        }
+    }
+    ix.heap[h].props.push(new_data_prop(key, v.clone()))
+}
+
+// Listener array for `kind` on wrapper `h`; creates the hidden
+// `__listeners` object/array when `create` is set.
+fn Interp.listener_array(mut ix: Interp, h: u64, kind: str, create: bool) -> Option<u64> {
+    let listeners = match ix.own_prop(h, "__listeners") {
+        .Some(v) => match v {
+            .Obj(x) => x,
+            _ => {
+                if !create { return Option.None }
+                let x = ix.alloc_object(Option.Some(OBJECT_PROTO))
+                ix.set_event_prop(h, "__listeners", Value.Obj(x))
+                x
+            },
+        },
+        .None => {
+            if !create { return Option.None }
+            let x = ix.alloc_object(Option.Some(OBJECT_PROTO))
+            ix.set_event_prop(h, "__listeners", Value.Obj(x))
+            x
+        },
+    }
+    match ix.own_prop(listeners, kind) {
+        .Some(v) => match v {
+            .Obj(a) => Option.Some(a),
+            _ => Option.None,
+        },
+        .None => {
+            if !create { return Option.None }
+            let a = ix.alloc_array([])
+            ix.push_prop(listeners, kind, Value.Obj(a))
+            Option.Some(a)
+        },
+    }
+}
+
+pub fn Interp.dom_add_listener(mut ix: Interp, this_v: Value, args: Vec<Value>) -> Value {
+    let h = match this_v {
+        .Obj(x) => x,
+        _ => return Value.Undefined,
+    }
+    let kind = ix.to_js_string(arg(args, 0))
+    let fn_v = arg(args, 1)
+    match ix.listener_array(h, kind, true) {
+        .Some(a) => ix.heap[a].items.push(fn_v),
+        .None => {},
+    }
+    Value.Undefined
+}
+
+pub fn Interp.dom_remove_listener(mut ix: Interp, this_v: Value, args: Vec<Value>) -> Value {
+    let h = match this_v {
+        .Obj(x) => x,
+        _ => return Value.Undefined,
+    }
+    let kind = ix.to_js_string(arg(args, 0))
+    let fn_v = arg(args, 1)
+    match ix.listener_array(h, kind, false) {
+        .Some(a) => {
+            let kept: Vec<Value> = []
+            for item in ix.heap[a].items.clone() {
+                if !Value.strict_eq(item, fn_v.clone()) {
+                    kept.push(item.clone())
+                }
+            }
+            ix.heap[a].items = kept
+        },
+        .None => {},
+    }
+    Value.Undefined
+}
+
+// Give a plain event object the methods/flags that dispatch relies on.
+fn Interp.ensure_event(mut ix: Interp, h: u64) {
+    if !ix.has_own_prop(h, "__stop") {
+        ix.set_event_prop(h, "__stop", Value.Bool(false))
+    }
+    if !ix.has_own_prop(h, "__canceled") {
+        ix.set_event_prop(h, "__canceled", Value.Bool(false))
+    }
+    if !ix.has_own_prop(h, "defaultPrevented") {
+        ix.set_event_prop(h, "defaultPrevented", Value.Bool(false))
+    }
+    if !ix.has_own_prop(h, "stopPropagation") {
+        ix.set_event_prop(h, "stopPropagation", Value.Builtin(.EventStopPropagation))
+    }
+    if !ix.has_own_prop(h, "preventDefault") {
+        ix.set_event_prop(h, "preventDefault", Value.Builtin(.EventPreventDefault))
+    }
+}
+
+// Dispatch `args[0]` at `this_v`, bubbling to ancestors. Returns false when
+// a listener called preventDefault().
+pub fn Interp.dom_dispatch(mut ix: Interp, this_v: Value, args: Vec<Value>) -> bool fails { JsError } {
+    let ev = arg(args, 0)
+    let eh = match ev.clone() {
+        .Obj(h) => h,
+        _ => return true,
+    }
+    ix.ensure_event(eh)
+    let kind_v = ix.lookup_prop(eh, eh, "type")?
+    let kind = ix.to_js_string(kind_v)
+    ix.set_event_prop(eh, "target", this_v.clone())
+    let walk = ix.node_id(this_v)
+    let id = match walk {
+        .Some(x) => x,
+        .None => return true,
+    }
+    while true {
+        let wrap = ix.dom_wrap(id)
+        let wh = match wrap {
+            .Obj(h) => h,
+            _ => break,
+        }
+        ix.set_event_prop(eh, "currentTarget", Value.Obj(wh))
+        match ix.listener_array(wh, kind.clone(), false) {
+            .Some(a) => {
+                let fns = ix.heap[a].items.clone()
+                for f in fns {
+                    let cargs: Vec<Value> = []
+                    cargs.push(ev.clone())
+                    let _ = ix.call(f.clone(), Value.Obj(wh), cargs)?
+                }
+            },
+            .None => {},
+        }
+        if ix.event_flag(eh, "__stop") {
+            break
+        }
+        let p = megi.Dom.parent(ix.dom, id)
+        if p == megi.NO_PARENT {
+            break
+        }
+        id = p
+    }
+    ix.set_event_prop(eh, "currentTarget", Value.Undefined)
+    !ix.event_flag(eh, "__canceled")
+}
+
+fn Interp.new_event(mut ix: Interp, kind: str, target: Value) -> Value {
+    let h = ix.alloc_object(Option.Some(OBJECT_PROTO))
+    ix.push_prop(h, "type", Value.Str(kind.clone()))
+    ix.push_prop(h, "target", target.clone())
+    ix.push_prop(h, "currentTarget", target)
+    ix.push_prop(h, "__stop", Value.Bool(false))
+    ix.push_prop(h, "__canceled", Value.Bool(false))
+    ix.push_prop(h, "defaultPrevented", Value.Bool(false))
+    ix.push_prop(h, "stopPropagation", Value.Builtin(.EventStopPropagation))
+    ix.push_prop(h, "preventDefault", Value.Builtin(.EventPreventDefault))
+    Value.Obj(h)
+}
+
+pub fn Interp.dom_click(mut ix: Interp, this_v: Value) -> Value fails { JsError } {
+    let ev = ix.new_event("click", this_v.clone())
+    let args: Vec<Value> = []
+    args.push(ev)
+    let _ = ix.dom_dispatch(this_v, args)?
+    Value.Undefined
+}
+
+pub fn Interp.event_stop(mut ix: Interp, this_v: Value) -> Value {
+    match this_v {
+        .Obj(h) => ix.set_event_prop(h, "__stop", Value.Bool(true)),
+        _ => {},
+    }
+    Value.Undefined
+}
+
+pub fn Interp.event_prevent(mut ix: Interp, this_v: Value) -> Value {
+    match this_v {
+        .Obj(h) => {
+            ix.set_event_prop(h, "__canceled", Value.Bool(true))
+            ix.set_event_prop(h, "defaultPrevented", Value.Bool(true))
+        },
+        _ => {},
+    }
+    Value.Undefined
+}

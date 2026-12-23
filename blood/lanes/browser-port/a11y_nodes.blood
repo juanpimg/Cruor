@@ -1,0 +1,310 @@
+namespace megi_browser
+
+// Minimal accessibility model for the shell: implicit/explicit ARIA roles,
+// names, hidden/disabled state, descriptions and the deterministic Tab order.
+// Ported from crates/browser/src/a11y/nodes.rs.
+//
+// The DOM half is `megi_core.Document` (lanes/core-port): `try_node` returns
+// owned payloads, so every helper here works on clones and read-only link
+// accessors, never on references.
+
+// ARIA live-region politeness (`aria-live`, `role=alert/status/log`).
+@derive(Copy, Eq)
+pub enum LivePoliteness {
+    Off,
+    Polite,
+    Assertive,
+}
+
+@derive(Eq)
+pub struct AccessNode {
+    // Explicit `role` or the implicit role for the tag.
+    pub role: str,
+    // Accessible name (may be empty for unnamed controls).
+    pub name: str,
+    // `aria-disabled`/`disabled`.
+    pub disabled: bool,
+    // `aria-hidden`/`hidden`/`inert` (hidden nodes are excluded from focus order).
+    pub hidden: bool,
+}
+
+pub fn attribute(document: megi_core.Document, node: megi_core.NodeId, name: str) -> Option<str> {
+    let element = match document.try_node(node) {
+        .Some(n) => match n.as_element() {
+            .Some(element) => element,
+            .None => return Option.None,
+        },
+        .None => return Option.None,
+    }
+    element.get_attribute(name)
+}
+
+// Implicit ARIA role of a tag (subset relevant to the shell's controls and content).
+pub fn implicit_role(tag: str) -> Option<str> {
+    match tag {
+        "a" | "area" => Option.Some("link"),
+        "button" => Option.Some("button"),
+        "dialog" => Option.Some("dialog"),
+        "input" => Option.Some("textbox"),
+        "select" => Option.Some("combobox"),
+        "textarea" => Option.Some("textbox"),
+        "img" => Option.Some("img"),
+        "nav" => Option.Some("navigation"),
+        "main" => Option.Some("main"),
+        "article" => Option.Some("article"),
+        "aside" => Option.Some("complementary"),
+        "footer" => Option.Some("contentinfo"),
+        "header" => Option.Some("banner"),
+        "h1" | "h2" | "h3" | "h4" | "h5" | "h6" => Option.Some("heading"),
+        "ul" | "ol" => Option.Some("list"),
+        "li" => Option.Some("listitem"),
+        "table" => Option.Some("table"),
+        "form" => Option.Some("form"),
+        _ => Option.None,
+    }
+}
+
+// Accessible role of one element (explicit `role` wins).
+pub fn role(document: megi_core.Document, node: megi_core.NodeId) -> Option<str> {
+    let tag = match document.try_node(node) {
+        .Some(n) => match n.as_element() {
+            .Some(element) => element.local_name.clone(),
+            .None => return Option.None,
+        },
+        .None => return Option.None,
+    }
+    let kind = attribute(document, node, "type") ?? ""
+    if tag == "input" {
+        return Option.Some(match kind {
+            "checkbox" => "checkbox",
+            "radio" => "radio",
+            "button" | "submit" | "reset" => "button",
+            "search" => "searchbox",
+            _ => implicit_role("input") ?? "textbox",
+        })
+    }
+    if tag == "select" {
+        return Option.Some(if attribute(document, node, "multiple").is_some() {
+            "listbox"
+        } else {
+            "combobox"
+        })
+    }
+    let explicit = attribute(document, node, "role")
+    if explicit is .Some(value) && value.trim() != "" {
+        return explicit
+    }
+    implicit_role(tag)
+}
+
+// Accessible name: `aria-label`, then the first `aria-labelledby` target's text,
+// then the element's text content or `title`/`alt`/`value`/`placeholder` fallbacks.
+pub fn name(document: megi_core.Document, node: megi_core.NodeId) -> str {
+    let label = attribute(document, node, "aria-label")
+    if label is .Some(value) && value.trim() != "" {
+        return value
+    }
+    if attribute(document, node, "aria-labelledby") is .Some(ids) {
+        let mut out = ""
+        for id in ids.split_whitespace() {
+            if document.get_element_by_id(id) is .Some(target) {
+                out.push(document.text_content(target).trim())
+                out.push(" ")
+            }
+        }
+        let out = out.trim()
+        if out != "" {
+            return out.clone()
+        }
+    }
+    for attr in ["title", "alt", "value", "placeholder"] {
+        let value = attribute(document, node, attr)
+        if value is .Some(text) && text.trim() != "" {
+            return text
+        }
+    }
+    join_words(collapse_whitespace(document.text_content(node)))
+}
+
+// Accessible description (`aria-describedby`): text of all referenced elements,
+// joined in document order with single spaces. Unresolved/empty references are skipped.
+pub fn description(document: megi_core.Document, node: megi_core.NodeId) -> str {
+    let ids = match attribute(document, node, "aria-describedby") {
+        .Some(ids) => ids,
+        .None => return "",
+    }
+    let words: Vec<str> = []
+    for id in ids.split_whitespace() {
+        if document.get_element_by_id(id) is .Some(target) {
+            for word in collapse_whitespace(document.text_content(target)) {
+                words.push(word)
+            }
+        }
+    }
+    join_words(words)
+}
+
+// Splits text on whitespace exactly like `str::split_whitespace`.
+pub fn collapse_whitespace(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let start: u64 = 0
+    let i: u64 = 0
+    while i < text.len() {
+        let b = text.byte(i)
+        if b == 32 || b == 9 || b == 10 || b == 13 {
+            if i > start {
+                out.push(text[start..i].clone())
+            }
+            start = i + 1
+        }
+        i += 1
+    }
+    if text.len() > start {
+        out.push(text[start..text.len()].clone())
+    }
+    out
+}
+
+pub fn join_words(words: Vec<str>) -> str {
+    let out = ""
+    let i: u64 = 0
+    while i < words.len() {
+        if i > 0 {
+            out.push(" ")
+        }
+        out.push(words[i])
+        i += 1
+    }
+    out
+}
+
+pub fn is_closed_dialog(document: megi_core.Document, node: megi_core.NodeId) -> bool {
+    let element = match document.try_node(node) {
+        .Some(n) => match n.as_element() {
+            .Some(element) => element,
+            .None => return false,
+        },
+        .None => return false,
+    }
+    element.r#namespace == megi_core.Namespace.Html
+        && std.text.eq_ignore_ascii_case(element.local_name, "dialog")
+        && element.get_attribute("open").is_none()
+}
+
+pub fn modal_dialog_order(document: megi_core.Document, node: megi_core.NodeId) -> Option<u32> {
+    let element = document.try_node(node)?.as_element()?
+    if element.r#namespace != megi_core.Namespace.Html
+        || !std.text.eq_ignore_ascii_case(element.local_name, "dialog")
+        || element.get_attribute("open").is_none()
+    {
+        return Option.None
+    }
+    let order = element.get_attribute("data-megi-modal")?
+    Option.Some((std.num.parse_u64(order.trim()) ?? 0).to_u32())
+}
+
+// Returns the topmost visible modal `<dialog>` under `root`, if one is active.
+pub fn top_modal_dialog(
+    document: megi_core.Document,
+    root: megi_core.NodeId,
+) -> Option<megi_core.NodeId> {
+    let best: Option<(u32, megi_core.NodeId)> = Option.None
+    for node in document.descendants_inclusive(root) {
+        let order = match modal_dialog_order(document, node) {
+            .Some(order) => order,
+            .None => continue,
+        }
+        if is_hidden(document, node) {
+            continue
+        }
+        match best {
+            .Some((best_order, _)) => {
+                if order < best_order {
+                    continue
+                }
+                best = Option.Some((order, node))
+            }
+            .None => best = Option.Some((order, node)),
+        }
+    }
+    match best {
+        .Some((_, node)) => Option.Some(node),
+        .None => Option.None,
+    }
+}
+
+// Hiding status contributed by one element's own attributes.
+//
+// #2386: `aria-hidden` is an enumerated ARIA attribute where "false" means visible,
+// but `hidden` and `inert` are HTML boolean attributes (WHATWG HTML §6.1): presence
+// alone means true, so `hidden="false"` / `inert="false"` still hide the subtree.
+fn hides_subtree(document: megi_core.Document, node: megi_core.NodeId) -> bool {
+    let aria_hidden = match attribute(document, node, "aria-hidden") {
+        .Some(value) => !std.text.eq_ignore_ascii_case(value, "false"),
+        .None => false,
+    }
+    aria_hidden
+        || attribute(document, node, "hidden").is_some()
+        || attribute(document, node, "inert").is_some()
+        || is_closed_dialog(document, node)
+}
+
+// Whether the node or one of its ancestors is hidden from assistive tech
+// (`aria-hidden`, `hidden`, `inert`, or a closed `<dialog>`), so hidden
+// subtrees are excluded as a whole.
+pub fn is_hidden(document: megi_core.Document, node: megi_core.NodeId) -> bool {
+    if hides_subtree(document, node) {
+        return true
+    }
+    let mut parent = match document.try_node(node) {
+        .Some(n) => n.parent,
+        .None => Option.None,
+    }
+    while parent is .Some(ancestor) {
+        if hides_subtree(document, ancestor) {
+            return true
+        }
+        parent = match document.try_node(ancestor) {
+            .Some(n) => n.parent,
+            .None => Option.None,
+        }
+    }
+    false
+}
+
+// Disabled state (`disabled` or `aria-disabled="true"`).
+pub fn is_disabled(document: megi_core.Document, node: megi_core.NodeId) -> bool {
+    if attribute(document, node, "disabled").is_some() {
+        return true
+    }
+    match attribute(document, node, "aria-disabled") {
+        .Some(value) => std.text.eq_ignore_ascii_case(value, "true"),
+        .None => false,
+    }
+}
+
+// Snapshot of every element under `root` with a role (excluding `aria-hidden`
+// subtrees and background content behind an active modal `<dialog>`).
+pub fn collect(document: megi_core.Document, root: megi_core.NodeId) -> Vec<AccessNode> {
+    let out: Vec<AccessNode> = []
+    let nodes: Vec<megi_core.NodeId> = match top_modal_dialog(document, root) {
+        .Some(modal) => document.descendants_inclusive(modal),
+        .None => document.descendants(root),
+    }
+    for node in nodes {
+        if is_hidden(document, node) {
+            continue
+        }
+        let role_text = match role(document, node) {
+            .Some(role) => role,
+            .None => continue,
+        }
+        out.push(AccessNode {
+            role: role_text,
+            name: name(document, node),
+            disabled: is_disabled(document, node),
+            hidden: false,
+        })
+    }
+    out
+}

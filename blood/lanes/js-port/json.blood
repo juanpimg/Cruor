@@ -1,0 +1,332 @@
+namespace megi_js
+
+// JSON.parse / JSON.stringify for the interpreter's value subset.
+//
+// Parsing is a small recursive-descent reader over the UTF-8 source that
+// builds ordinary heap objects and arrays. Malformed input yields undefined
+// (real JavaScript throws a SyntaxError). Stringify emits undefined for
+// values JSON cannot represent (undefined, functions) and null for
+// non-finite numbers, matching JavaScript's array rules.
+
+struct JsonParser {
+    src: str,
+    pos: u64,
+}
+
+pub fn Interp.json_parse(mut ix: Interp, v: Value) -> Value {
+    let src = ix.to_js_string(v)
+    let jp = JsonParser { src: src.clone(), pos: 0 }
+    jp.skip_ws()
+    jp.value(mut ix)
+}
+
+fn JsonParser.skip_ws(mut jp: JsonParser) {
+    while jp.pos < jp.src.len() {
+        let b = jp.src.byte(jp.pos)
+        if b == 32 || b == 9 || b == 10 || b == 13 {
+            jp.pos += 1
+        } else {
+            break
+        }
+    }
+}
+
+fn JsonParser.value(mut jp: JsonParser, mut ix: Interp) -> Value {
+    jp.skip_ws()
+    if jp.pos >= jp.src.len() {
+        return Value.Undefined
+    }
+    let b = jp.src.byte(jp.pos)
+    if b == 123 {
+        return jp.object(mut ix)
+    }
+    if b == 91 {
+        return jp.array(mut ix)
+    }
+    if b == 34 {
+        return Value.Str(jp.string())
+    }
+    if b == 116 {
+        jp.pos += 4
+        return Value.Bool(true)
+    }
+    if b == 102 {
+        jp.pos += 5
+        return Value.Bool(false)
+    }
+    if b == 110 {
+        jp.pos += 4
+        return Value.Null
+    }
+    Value.Number(jp.number())
+}
+
+fn JsonParser.object(mut jp: JsonParser, mut ix: Interp) -> Value {
+    jp.pos += 1
+    let h = ix.alloc_object(Option.Some(OBJECT_PROTO))
+    jp.skip_ws()
+    if jp.pos < jp.src.len() && jp.src.byte(jp.pos) == 125 {
+        jp.pos += 1
+        return Value.Obj(h)
+    }
+    while jp.pos < jp.src.len() {
+        jp.skip_ws()
+        let key = jp.string()
+        jp.skip_ws()
+        if jp.pos < jp.src.len() && jp.src.byte(jp.pos) == 58 {
+            jp.pos += 1
+        }
+        let v = jp.value(mut ix)
+        ix.heap[h].props.push(new_data_prop(key, v))
+        jp.skip_ws()
+        if jp.pos < jp.src.len() && jp.src.byte(jp.pos) == 44 {
+            jp.pos += 1
+            continue
+        }
+        if jp.pos < jp.src.len() && jp.src.byte(jp.pos) == 125 {
+            jp.pos += 1
+        }
+        break
+    }
+    Value.Obj(h)
+}
+
+fn JsonParser.array(mut jp: JsonParser, mut ix: Interp) -> Value {
+    jp.pos += 1
+    let items: Vec<Value> = []
+    jp.skip_ws()
+    if jp.pos < jp.src.len() && jp.src.byte(jp.pos) == 93 {
+        jp.pos += 1
+        return Value.Obj(ix.alloc_array(items))
+    }
+    while jp.pos < jp.src.len() {
+        let v = jp.value(mut ix)
+        items.push(v)
+        jp.skip_ws()
+        if jp.pos < jp.src.len() && jp.src.byte(jp.pos) == 44 {
+            jp.pos += 1
+            continue
+        }
+        if jp.pos < jp.src.len() && jp.src.byte(jp.pos) == 93 {
+            jp.pos += 1
+        }
+        break
+    }
+    Value.Obj(ix.alloc_array(items))
+}
+
+fn JsonParser.number(mut jp: JsonParser) -> f64 {
+    let start = jp.pos
+    while jp.pos < jp.src.len() {
+        let b = jp.src.byte(jp.pos)
+        if (b >= 48 && b <= 57) || b == 45 || b == 43 || b == 46 || b == 101 || b == 69 {
+            jp.pos += 1
+        } else {
+            break
+        }
+    }
+    let text: str = jp.src[start..jp.pos].clone()
+    std.num.parse_f64(text) ?? 0.0
+}
+
+fn JsonParser.string(mut jp: JsonParser) -> str {
+    jp.pos += 1
+    let out = ""
+    while jp.pos < jp.src.len() {
+        let b = jp.src.byte(jp.pos)
+        if b == 34 {
+            jp.pos += 1
+            break
+        }
+        if b == 92 {
+            jp.pos += 1
+            if jp.pos < jp.src.len() {
+                let e = jp.src.byte(jp.pos)
+                if e == 110 {
+                    out.push("\n")
+                    jp.pos += 1
+                } else if e == 116 {
+                    out.push("\t")
+                    jp.pos += 1
+                } else if e == 114 {
+                    out.push("\r")
+                    jp.pos += 1
+                } else if e == 98 {
+                    out.push(std.text.from_scalar(8))
+                    jp.pos += 1
+                } else if e == 102 {
+                    out.push(std.text.from_scalar(12))
+                    jp.pos += 1
+                } else if e == 117 {
+                    match hex_value(jp.src, jp.pos + 1, 4) {
+                        .Some(cp) => {
+                            jp.pos += 5
+                            let pair = json_surrogate_pair(jp.src, jp.pos, cp)
+                            jp.pos = pair.1
+                            let scalar = pair.0
+                            let shown = if is_surrogate_unit(scalar) { 65533 } else { scalar }
+                            out.push(std.text.from_scalar(shown))
+                        },
+                        .None => jp.pos += 1,
+                    }
+                } else {
+                    let w = char_len_at(jp.src, jp.pos)
+                    out.push(jp.src[jp.pos..jp.pos + w])
+                    jp.pos += w
+                }
+            }
+        } else {
+            let w = char_len_at(jp.src, jp.pos)
+            out.push(jp.src[jp.pos..jp.pos + w])
+            jp.pos += w
+        }
+    }
+    out
+}
+
+// Combine a high surrogate with a following \uXXXX low surrogate. Returns
+// the scalar and the position after whatever was consumed.
+fn json_surrogate_pair(src: str, pos: u64, cp: u32) -> (u32, u64) {
+    if cp < 55296 || cp > 56319 {
+        return (cp, pos)
+    }
+    if pos + 1 < src.len() && src.byte(pos) == 92 && src.byte(pos + 1) == 117 {
+        match hex_value(src, pos + 2, 4) {
+            .Some(lo) => {
+                if lo >= 56320 && lo <= 57343 {
+                    return (65536 + ((cp - 55296) << 10) + (lo - 56320), pos + 6)
+                }
+                (cp, pos)
+            },
+            .None => (cp, pos),
+        }
+    } else {
+        (cp, pos)
+    }
+}
+
+// --- stringify ------------------------------------------------------------
+
+pub fn Interp.json_stringify(mut ix: Interp, v: Value) -> Value {
+    let out = ""
+    let ok = json_encode(ix, v, mut out)
+    if ok {
+        Value.Str(out)
+    } else {
+        Value.Undefined
+    }
+}
+
+fn json_encode(ix: Interp, v: Value, mut out: str) -> bool {
+    match v {
+        .Undefined => false,
+        .BigInt(_) => false,
+        .Null => {
+            out.push("null")
+            true
+        },
+        .Bool(b) => {
+            if b {
+                out.push("true")
+            } else {
+                out.push("false")
+            }
+            true
+        },
+        .Number(n) => {
+            if std.f64.is_nan(n) || std.f64.is_infinite(n) {
+                out.push("null")
+            } else {
+                out.push(format_number(n))
+            }
+            true
+        },
+        .Str(s) => {
+            json_quote(s, mut out)
+            true
+        },
+        .Builtin(_) => false,
+        .Obj(h) => {
+            if ix.heap[h].tag == .Func {
+                return false
+            }
+            if ix.heap[h].tag == .Array {
+                out.push("[")
+                for i in 0..ix.heap[h].items.len() {
+                    if i > 0 {
+                        out.push(",")
+                    }
+                    let ok = json_encode(ix, ix.heap[h].items[i].clone(), mut out)
+                    if !ok {
+                        out.push("null")
+                    }
+                }
+                out.push("]")
+                true
+            } else {
+                out.push("{")
+                let first = true
+                for i in 0..ix.heap[h].props.len() {
+                    let key = ix.heap[h].props[i].key.clone()
+                    let pv = ix.heap[h].props[i].value.clone()
+                    let tmp = ""
+                    let ok = json_encode(ix, pv, mut tmp)
+                    if ok {
+                        if !first {
+                            out.push(",")
+                        }
+                        first = false
+                        json_quote(key, mut out)
+                        out.push(":")
+                        out.push(tmp)
+                    }
+                }
+                out.push("}")
+                true
+            }
+        },
+    }
+}
+
+fn json_quote(s: str, mut out: str) {
+    out.push("\"")
+    let i = 0
+    while i < s.len() {
+        let b = s.byte(i)
+        if b == 34 {
+            out.push("\\\"")
+            i += 1
+        } else if b == 92 {
+            out.push("\\\\")
+            i += 1
+        } else if b == 10 {
+            out.push("\\n")
+            i += 1
+        } else if b == 13 {
+            out.push("\\r")
+            i += 1
+        } else if b == 9 {
+            out.push("\\t")
+            i += 1
+        } else if b < 32 {
+            out.push("\\u")
+            push_hex4(mut out, b.to_u32())
+            i += 1
+        } else {
+            let w = char_len_at(s, i)
+            out.push(s[i..i + w])
+            i += w
+        }
+    }
+    out.push("\"")
+}
+
+fn push_hex4(mut out: str, n: u32) {
+    let shift: u32 = 16
+    while shift > 0 {
+        shift -= 4
+        let d = (n >> shift) & 15
+        let shown = if d < 10 { 48 + d } else { 87 + d }
+        out.push(std.text.from_scalar(shown))
+    }
+}

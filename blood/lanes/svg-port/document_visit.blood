@@ -1,0 +1,318 @@
+namespace megi_svg
+
+// Tree walking: style inheritance, groups, `<use>`, `<switch>` and shape
+// dispatch. Ported from crates/svg/src/document/visit.rs.
+
+pub fn Builder.visit_children(
+    mut b: Builder,
+    t: XmlDoc,
+    element: u64,
+    mut ancestors: Vec<u64>,
+    transform: Transform,
+    style: Style,
+    opacity: f32,
+    depth: u64,
+) fails { SvgError } {
+    for child in t.child_elements(element) {
+        b.visit(t, child, mut ancestors, transform, style, opacity, depth + 1)?
+    }
+}
+
+fn Builder.visit(
+    mut b: Builder,
+    t: XmlDoc,
+    element: u64,
+    mut ancestors: Vec<u64>,
+    transform: Transform,
+    parent_style: Style,
+    group_opacity: f32,
+    depth: u64,
+) fails { SvgError } {
+    if depth > b.limits.max_depth {
+        fail SvgError.Limit("SVG element nesting too deep")
+    }
+    if b.shapes.len() >= b.limits.max_shapes {
+        fail SvgError.Limit("too many SVG shapes")
+    }
+    let name = t.local_name_lower(element)
+    let style = parent_style.clone()
+    // `clip-path`/`mask`/`filter` are not inherited: descendants only see them
+    // through the active-effect stack, so clear any value copied from the parent.
+    style.clear_non_inherited_effects()
+    let selector_budget = SelectorBudget {
+        used: b.selector_checks_used,
+        max: b.limits.max_selector_checks,
+    }
+    style.apply(
+        t,
+        element,
+        b.rules.clone(),
+        ancestors.clone(),
+        b.gradient_ids.clone(),
+        b.pattern_ids.clone(),
+        mut selector_budget,
+    )?
+    // All declarations are applied now, including `color` from CSS/inline styles.
+    style.resolve_current_color()
+    b.selector_checks_used = selector_budget.used
+    let local_transform: Transform = match t.attribute(element, "transform") {
+        .Some(raw) => match Transform.parse(raw) {
+            .Some(parsed) => if parsed.is_finite() { parsed } else { Transform.IDENTITY },
+            .None => Transform.IDENTITY,
+        },
+        .None => Transform.IDENTITY,
+    }
+    let transform = transform.then(local_transform)
+    let element_opacity = match parse_opacity_attribute(t, element, "opacity") {
+        .Some(value) => value,
+        .None => 1.0,
+    }
+    let opacity = group_opacity * element_opacity
+    ancestors.push(element)
+    // `display: none` removes the whole subtree (#37).
+    if !style.display {
+        ancestors.pop()
+        return
+    }
+    let visible = style.visibility
+    if visible {
+        if name == "svg" {
+            let viewport = nested_viewport_transform(t, element)
+            let transform = transform.then(viewport)
+            let (clips, masks, filter) = b.own_effects(style, transform, Option.None, true)
+            let start = b.shapes.len()
+            let active = clips.len() > 0 || masks.len() > 0 || option_some(filter)
+            b.group_bbox_stack.push(GroupBboxFrame { bbox: Option.None, active })
+            let previous = b.push_effects(clips, masks, filter)
+            b.visit_children(t, element, mut ancestors, transform, style, opacity, depth)?
+            b.pop_effects(previous)
+            if b.group_bbox_stack.len() > 0 {
+                let frame = b.group_bbox_stack.pop() ?? GroupBboxFrame { bbox: Option.None, active: false }
+                if active {
+                    b.apply_group_bbox(start, clips, masks, filter, frame.bbox)
+                }
+            }
+        } else if name == "g" || name == "a" || name == "switch" {
+            let (clips, masks, filter) = b.own_effects(style, transform, Option.None, true)
+            let start = b.shapes.len()
+            let active = clips.len() > 0 || masks.len() > 0 || option_some(filter)
+            b.group_bbox_stack.push(GroupBboxFrame { bbox: Option.None, active })
+            let previous = b.push_effects(clips, masks, filter)
+            // SVG 1.1 §5.10: `<switch>` paints only the first direct child whose
+            // conditional attributes match.
+            if name == "switch" {
+                match select_switch_child(t, element) {
+                    .Some(child) => {
+                        b.visit(t, child, mut ancestors, transform, style, opacity, depth + 1)?
+                    }
+                    .None => {}
+                }
+            } else {
+                b.visit_children(t, element, mut ancestors, transform, style, opacity, depth)?
+            }
+            b.pop_effects(previous)
+            if b.group_bbox_stack.len() > 0 {
+                let frame = b.group_bbox_stack.pop() ?? GroupBboxFrame { bbox: Option.None, active: false }
+                if active {
+                    b.apply_group_bbox(start, clips, masks, filter, frame.bbox)
+                }
+            }
+        } else if name == "defs"
+            || name == "title"
+            || name == "desc"
+            || name == "metadata"
+            || name == "style"
+            || name == "lineargradient"
+            || name == "radialgradient"
+            || name == "pattern"
+            || name == "clippath"
+            || name == "mask"
+            || name == "filter"
+            || name == "symbol"
+            || name == "marker"
+            || name == "tspan"
+            || name == "image"
+            || name == "foreignobject"
+            || name == "script"
+            || name == "stop"
+        {
+            // Non-painted containers / handled elsewhere.
+        } else if name == "text" {
+            b.push_text(t, element, transform, style, opacity)?
+        } else if name == "use" {
+            let reference = match t.attribute(element, "href") {
+                .Some(value) => value,
+                .None => match t.attribute(element, "xlink:href") {
+                    .Some(value) => value,
+                    .None => "",
+                },
+            }
+            let id = match (try reference.strip_prefix('#')) {
+                .Ok(id) => id,
+                .Err(_) => {
+                    ancestors.pop()
+                    return
+                }
+            }
+            let target = match b.defs.get(id) {
+                .Some(target) => target,
+                .None => {
+                    ancestors.pop()
+                    return
+                }
+            }
+            let mut cyclic = false
+            for i in 0..b.use_stack.len() {
+                if b.use_stack[i] == id {
+                    cyclic = true
+                }
+            }
+            if cyclic {
+                ancestors.pop()
+                return
+            }
+            if b.use_stack.len() >= b.limits.max_use_depth {
+                ancestors.pop()
+                fail SvgError.Limit("nested <use> expansion too deep")
+            }
+            if b.use_expansions >= b.limits.max_use_expansions {
+                ancestors.pop()
+                fail SvgError.Limit("too many <use> expansions")
+            }
+            b.use_expansions += 1
+            let x = match parse_length(t.attribute(element, "x"), 0.0) {
+                .Some(value) => value,
+                .None => 0.0,
+            }
+            let y = match parse_length(t.attribute(element, "y"), 0.0) {
+                .Some(value) => value,
+                .None => 0.0,
+            }
+            let use_transform = transform.then(Transform.translate(x, y))
+            let (clips, masks, filter) =
+                b.own_effects(style, use_transform, Option.None, true)
+            let start = b.shapes.len()
+            let active = clips.len() > 0 || masks.len() > 0 || option_some(filter)
+            b.group_bbox_stack.push(GroupBboxFrame { bbox: Option.None, active })
+            let previous = b.push_effects(clips, masks, filter)
+            b.use_stack.push(id.clone())
+            if t.local_name_lower(target) == "symbol" {
+                // A <symbol> is never painted directly; <use> instantiates its
+                // children through the symbol viewport mapping (#38).
+                let use_viewport: Option<(f32, f32)> = {
+                    let width = match parse_length(t.attribute(element, "width"), 0.0) {
+                        .Some(value) => value,
+                        .None => 0.0,
+                    }
+                    let height = match parse_length(t.attribute(element, "height"), 0.0) {
+                        .Some(value) => value,
+                        .None => 0.0,
+                    }
+                    if width > 0.0 && height > 0.0 {
+                        .Some((width, height))
+                    } else {
+                        .Some(b.viewport)
+                    }
+                }
+                let symbol_transform = use_transform
+                    .then(nested_viewport_transform_in(t, target, use_viewport))
+                b.visit_children(
+                    t,
+                    target,
+                    mut ancestors,
+                    symbol_transform,
+                    style,
+                    opacity,
+                    depth + 1,
+                )?
+            } else {
+                b.visit(t, target, mut ancestors, use_transform, style, opacity, depth + 1)?
+            }
+            b.use_stack.pop()
+            b.pop_effects(previous)
+            if b.group_bbox_stack.len() > 0 {
+                let frame = b.group_bbox_stack.pop() ?? GroupBboxFrame { bbox: Option.None, active: false }
+                if active {
+                    b.apply_group_bbox(start, clips, masks, filter, frame.bbox)
+                }
+            }
+        } else {
+            b.push_shape(t, element, name, transform, style, opacity)?
+        }
+    } else {
+        // Hidden subtrees are not painted, but descendants may opt back in with
+        // `visibility: visible`, so keep walking (#37).
+        b.visit_children(t, element, mut ancestors, transform, style, opacity, depth)?
+    }
+    ancestors.pop()
+}
+
+// Document language used to resolve `<switch systemLanguage>` conditions.
+// The engine has no locale layer and its output must be deterministic, so the
+// document language is fixed to English.
+const SWITCH_LANGUAGE: str = "en"
+
+// Returns the direct child a `<switch>` must process (SVG 1.1 §5.10).
+pub fn select_switch_child(t: XmlDoc, element: u64) -> Option<u64> {
+    for child in t.child_elements(element) {
+        if switch_child_matches(t, child) {
+            return .Some(child)
+        }
+    }
+    .None
+}
+
+// Evaluates the conditional attributes of a `<switch>` candidate.
+fn switch_child_matches(t: XmlDoc, child: u64) -> bool {
+    if switch_attr_unsupported(t, child, "requiredFeatures")
+        || switch_attr_unsupported(t, child, "requiredExtensions")
+    {
+        return false
+    }
+    match t.attribute(child, "systemLanguage") {
+        .Some(value) => {
+            if value.trim().len() > 0 {
+                system_language_matches(value)
+            } else {
+                true
+            }
+        }
+        .None => true,
+    }
+}
+
+// True when a conditional attribute is present and non-empty.
+fn switch_attr_unsupported(t: XmlDoc, child: u64, name: str) -> bool {
+    match t.attribute(child, name) {
+        .Some(value) => value.trim().len() > 0,
+        .None => false,
+    }
+}
+
+fn option_some(value: Option<EffectRef>) -> bool {
+    match value {
+        .Some(_) => true,
+        .None => false,
+    }
+}
+
+// Matches an SVG `systemLanguage` list against SWITCH_LANGUAGE.
+// Tags match case-insensitively by prefix on `-` boundaries (`en` matches
+// `en-US`; `enx` does not).
+fn system_language_matches(raw: str) -> bool {
+    for tag_raw in raw.split(",") {
+        let tag = ascii_lower(tag_raw.trim())
+        if tag.len() == 0 {
+            continue
+        }
+        if tag == SWITCH_LANGUAGE {
+            return true
+        }
+        if tag.starts_with(SWITCH_LANGUAGE) && tag.len() > SWITCH_LANGUAGE.len()
+            && tag.byte(SWITCH_LANGUAGE.len()) == '-'
+        {
+            return true
+        }
+    }
+    false
+}

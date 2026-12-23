@@ -1,0 +1,234 @@
+namespace megi_harness
+
+// WPT component fixture planning, result shaping and HTML script extraction.
+//
+// Ported from crates/test_harness/src/wpt/runner.rs. Executing a fixture needs
+// megi_html + megi_js; this lane ports the deterministic parts: which inline
+// scripts run, which named elements the Window exposes, how raw shim results
+// are validated/de-duplicated, and a `plan_wpt_fixtures` that reads the HTML.
+
+// One `test()` outcome from a vendored fixture.
+@derive(Eq)
+pub struct WptResult {
+    // Fixture path relative to tests/wpt.
+    pub fixture: str,
+    // Subtest name as declared by the fixture.
+    pub name: str,
+    // PASS, FAIL, TIMEOUT, NOTRUN or harness_error.
+    pub status: str,
+    // Assertion message (empty on PASS).
+    pub message: str,
+}
+
+pub fn WptResult.display_name(result: WptResult) -> str {
+    "${result.fixture}::${result.name}"
+}
+
+// Serialized shim result before validation.
+pub struct RawResult {
+    pub name: str,
+    pub status: str,
+    pub message: str,
+}
+
+pub fn raw_result_from_json(value: JsonValue) -> RawResult fails { HarnessError } {
+    let name = match JsonValue.get(value.clone(), "name") {
+        .Some(field) => JsonValue.as_str(field) ?? "",
+        .None => "",
+    }
+    let status = match JsonValue.get(value.clone(), "status") {
+        .Some(field) => JsonValue.as_str(field) ?? "",
+        .None => "",
+    }
+    let message = match JsonValue.get(value, "message") {
+        .Some(field) => JsonValue.as_str(field) ?? "",
+        .None => "",
+    }
+    if name == "" {
+        fail HarnessError.Fixture { message: "shim result without a name" }
+    }
+    RawResult { name, status, message }
+}
+
+pub fn known_wpt_status(status: str) -> bool {
+    status == "PASS" || status == "FAIL" || status == "TIMEOUT" || status == "NOTRUN"
+        || status == "harness_error"
+}
+
+// Validates raw results and gives repeated subtest names a deterministic
+// ` #N` suffix (the report key is sha256(test + NUL + subtest), so two upstream
+// cases with the same name must not collapse).
+pub fn finalize_raw_results(fixture: str, raw: Vec<RawResult>) -> Vec<WptResult> fails { HarnessError } {
+    let results: Vec<WptResult> = []
+    let seen: Map<str, u64> = Map.new<str, u64>()
+    for item in raw {
+        if !known_wpt_status(item.status.clone()) {
+            fail HarnessError.Fixture {
+                message: "${fixture}: unknown status ${item.status}",
+            }
+        }
+        let occurrence = seen.lookup(item.name.clone()) ?? 0
+        let name = if occurrence == 0 {
+            item.name.clone()
+        } else {
+            "${item.name} #${occurrence + 1}"
+        }
+        seen.insert(item.name.clone(), occurrence + 1)
+        results.push(WptResult {
+            fixture: fixture.clone(),
+            name,
+            status: item.status.clone(),
+            message: item.message.clone(),
+        })
+    }
+    results
+}
+
+// One fixture ready for the runtime adapter.
+pub struct WptFixturePlan {
+    pub fixture: str,
+    pub html: str,
+}
+
+// Reads every adopted fixture of one vendored WPT directory.
+pub fn plan_wpt_fixtures(
+    root: str,
+    dir: str,
+) -> Vec<WptFixturePlan> needs { std.sys.Fs } fails { std.sys.IoError, HarnessError } {
+    let fixtures = adopted_fixtures(root.clone(), dir)?
+    let base = wpt_root(root)
+    let plans: Vec<WptFixturePlan> = []
+    for fixture in fixtures {
+        let path = path_join(base.clone(), fixture.clone())
+        let html = std.sys.Fs.read_text(path)?
+        plans.push(WptFixturePlan { fixture, html })
+    }
+    plans
+}
+
+// Extracts inline classic scripts, skipping `src=` and non-JavaScript `type=`.
+pub fn inline_scripts(html: str) -> Vec<str> {
+    let lower = ascii_lower(html.clone())
+    let scripts: Vec<str> = []
+    let cursor: u64 = 0
+    loop {
+        let offset = match lower[cursor..lower.len()].find("<script") {
+            .Some(offset) => offset,
+            .None => break,
+        }
+        let start = cursor + offset
+        let after_tag = start + 7
+        let boundary: u8 = if after_tag < lower.len() { lower.byte(after_tag) } else { 62 }
+        if boundary != 62 && !is_ascii_whitespace_byte(boundary) {
+            cursor = after_tag
+            continue
+        }
+        let tag_end = match lower[after_tag..lower.len()].find(">") {
+            .Some(offset) => after_tag + offset,
+            .None => break,
+        }
+        let attributes = split_script_attributes(lower[after_tag..tag_end].clone())
+        let close_offset = match lower[tag_end..lower.len()].find("</script") {
+            .Some(offset) => offset,
+            .None => break,
+        }
+        let body_end = tag_end + close_offset
+        cursor = body_end + 9
+        if str_list_has(attributes.clone(), "src") {
+            continue
+        }
+        let type_at = list_position(attributes.clone(), "type")
+        if type_at < attributes.len() {
+            let value = if type_at + 1 < attributes.len() { attributes[type_at + 1].clone() } else { "" }
+            if !(value == "text/javascript" || value == "application/javascript" || value == "module") {
+                continue
+            }
+        }
+        scripts.push(html[tag_end + 1..body_end].clone())
+    }
+    scripts
+}
+
+fn split_script_attributes(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let piece = ""
+    for ch in text.chars() {
+        let cp: u32 = ch
+        if is_ascii_whitespace(cp) || cp == 61 || cp == 47 || cp == 34 || cp == 39 {
+            if piece != "" {
+                out.push(piece.clone())
+                piece = ""
+            }
+        } else {
+            std.text.push_scalar(mut piece, cp)
+        }
+    }
+    if piece != "" {
+        out.push(piece)
+    }
+    out
+}
+
+fn str_list_has(list: Vec<str>, needle: str) -> bool {
+    for item in list {
+        if item == needle {
+            return true
+        }
+    }
+    false
+}
+
+fn list_position(list: Vec<str>, needle: str) -> u64 {
+    let i: u64 = 0
+    while i < list.len() {
+        if list[i] == needle {
+            return i
+        }
+        i += 1
+    }
+    list.len()
+}
+
+// Collects literal id="..." / id='...' values from a fixture's markup.
+pub fn element_ids(html: str) -> Vec<str> {
+    let lower = ascii_lower(html.clone())
+    let ids: Vec<str> = []
+    let cursor: u64 = 0
+    loop {
+        let offset = match lower[cursor..lower.len()].find("id=") {
+            .Some(offset) => offset,
+            .None => break,
+        }
+        let at = cursor + offset + 3
+        let at_ws = skip_ws_bytes(lower.clone(), at)
+        if at_ws >= lower.len() {
+            break
+        }
+        let quote = lower.byte(at_ws)
+        if quote != 34 && quote != 39 {
+            cursor = at_ws
+            continue
+        }
+        let start = at_ws + 1
+        let rel_end = match lower[start..lower.len()].find(quote_to_str(quote)) {
+            .Some(offset) => offset,
+            .None => break,
+        }
+        let end = start + rel_end
+        ids.push(html[start..end].clone())
+        cursor = end + 1
+    }
+    sorted_unique(ids)
+}
+
+fn quote_to_str(quote: u8) -> str {
+    if quote == 34 { "\"".clone() } else { "'".clone() }
+}
+
+fn skip_ws_bytes(s: str, from: u64) -> u64 {
+    let at = from
+    while at < s.len() && is_ascii_whitespace_byte(s.byte(at)) {
+        at += 1
+    }
+    at
+}

@@ -1,0 +1,139 @@
+namespace megi_image
+
+// PNG tests: synthetic fixtures generated with Python's zlib (an independent
+// encoder), plus the filter/predictor primitives.
+
+// 2x2 RGBA8: (255,0,0,255) (0,255,0,128) / (0,0,255,255) (10,20,30,40).
+fn png_rgba_fixture() -> Vec<u8> {
+    [137, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 13, 73, 72, 68, 82, 0, 0, 0, 2, 0, 0, 0, 2, 8, 6, 0, 0, 0, 114, 182, 13, 36, 0, 0, 0, 23, 73, 68, 65, 84, 120, 218, 99, 248, 207, 192, 240, 31, 8, 27, 24, 128, 244, 127, 46, 17, 57, 13, 0, 59, 164, 5, 224, 119, 158, 145, 239, 0, 0, 0, 0, 73, 69, 78, 68, 174, 66, 96, 130]
+}
+
+// 2x1 gray8 with a Sub-filtered row: source samples 10 then 5.
+fn png_gray_fixture() -> Vec<u8> {
+    [137, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 13, 73, 72, 68, 82, 0, 0, 0, 2, 0, 0, 0, 1, 8, 0, 0, 0, 0, 209, 73, 32, 86, 0, 0, 0, 11, 73, 68, 65, 84, 120, 218, 99, 228, 98, 5, 0, 0, 31, 0, 17, 51, 161, 12, 78, 0, 0, 0, 0, 73, 69, 78, 68, 174, 66, 96, 130]
+}
+
+// 2x2 indexed 2bpp: palette red, green, blue, white; indices 0,1 / 2,3.
+fn png_indexed_fixture() -> Vec<u8> {
+    [137, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 13, 73, 72, 68, 82, 0, 0, 0, 2, 0, 0, 0, 2, 2, 3, 0, 0, 0, 15, 216, 229, 183, 0, 0, 0, 12, 80, 76, 84, 69, 255, 0, 0, 0, 255, 0, 0, 0, 255, 255, 255, 255, 251, 0, 96, 246, 0, 0, 0, 12, 73, 68, 65, 84, 120, 218, 99, 144, 102, 80, 7, 0, 0, 124, 0, 67, 239, 37, 173, 90, 0, 0, 0, 0, 73, 69, 78, 68, 174, 66, 96, 130]
+}
+
+test "decodes a 2x2 rgba png" {
+    let image = decode_png(png_rgba_fixture(), PngLimits.default()) ?? RgbaImage { width: 0, height: 0, data: [] }
+    assert RgbaImage.dimensions(image) == (2, 2)
+    assert image.data == [255, 0, 0, 255, 0, 255, 0, 128, 0, 0, 255, 255, 10, 20, 30, 40]
+}
+
+test "decodes a sub filtered gray png" {
+    let image = decode_png(png_gray_fixture(), PngLimits.default()) ?? RgbaImage { width: 0, height: 0, data: [] }
+    assert RgbaImage.dimensions(image) == (2, 1)
+    assert image.data == [10, 10, 10, 255, 15, 15, 15, 255]
+}
+
+test "decodes a 2 bit indexed png" {
+    let image = decode_png(png_indexed_fixture(), PngLimits.default()) ?? RgbaImage { width: 0, height: 0, data: [] }
+    assert RgbaImage.dimensions(image) == (2, 2)
+    assert image.data == [
+        255, 0, 0, 255, 0, 255, 0, 255,
+        0, 0, 255, 255, 255, 255, 255, 255,
+    ]
+}
+
+test "rejects a bad signature" {
+    let result = decode_png(b"\x89PNG", PngLimits.default())
+    match result {
+        .Err(err) => match err {
+            .InvalidSignature => {}
+            _ => assert false,
+        },
+        .Ok(_) => assert false,
+    }
+}
+
+test "rejects a corrupted chunk crc" {
+    let bytes = png_rgba_fixture()
+    bytes[50] = bytes[50] ^ 0xFF
+    let result = decode_png(bytes, PngLimits.default())
+    match result {
+        .Err(err) => match err {
+            .CrcMismatch { .. } => {}
+            _ => assert false,
+        },
+        .Ok(_) => assert false,
+    }
+}
+
+test "defensive limits are enforced" {
+    // 2x2 image: a dimension limit of 1 must fail.
+    match decode_png(png_rgba_fixture(), PngLimits.new(1, 100, 1 << 20, 1 << 20)) {
+        .Err(err) => match err { .LimitExceeded { .. } => {}, _ => assert false },
+        .Ok(_) => assert false,
+    }
+    // 4 pixels but a 3-pixel budget must fail.
+    match decode_png(png_rgba_fixture(), PngLimits.new(16_384, 3, 1 << 20, 1 << 20)) {
+        .Err(err) => match err { .LimitExceeded { .. } => {}, _ => assert false },
+        .Ok(_) => assert false,
+    }
+    // IHDR is 13 bytes: a 10-byte chunk limit must fail.
+    match decode_png(png_rgba_fixture(), PngLimits.new(16_384, 1 << 20, 10, 1 << 20)) {
+        .Err(err) => match err { .LimitExceeded { .. } => {}, _ => assert false },
+        .Ok(_) => assert false,
+    }
+    // A 4-byte IDAT budget must fail before decompression.
+    match decode_png(png_rgba_fixture(), PngLimits.new(16_384, 1 << 20, 1 << 20, 4)) {
+        .Err(err) => match err { .LimitExceeded { .. } => {}, _ => assert false },
+        .Ok(_) => assert false,
+    }
+    // The defaults accept it.
+    assert decode_png(png_rgba_fixture(), PngLimits.default()).is_ok()
+}
+
+test "a trailing byte after iend is rejected" {
+    let bytes = png_rgba_fixture()
+    bytes.push(0)
+    match decode_png(bytes, PngLimits.default()) {
+        .Err(err) => match err { .InvalidChunk { .. } => {}, _ => assert false },
+        .Ok(_) => assert false,
+    }
+}
+
+test "every truncation of a png is an error" {
+    let full = png_rgba_fixture()
+    let length: u64 = 0
+    while length < full.len() {
+        let prefix = full[0..length]
+        assert decode_png(prefix, PngLimits.default()).is_err()
+        length += 1
+    }
+    assert decode_png(full, PngLimits.default()).is_ok()
+}
+
+test "unfilter reverses the average filter without a left neighbour" {
+    let row: Vec<u8> = [4, 2]
+    match png_unfilter(mut row, [2, 6], 3, 1) {
+        .Ok(_) => {}
+        .Err(_) => assert false,
+    }
+    assert row == [5, 7]
+}
+
+test "unfilter rejects an unknown filter type" {
+    let row: Vec<u8> = [1, 2]
+    match png_unfilter(mut row, [0, 0], 9, 1) {
+        .Err(err) => match err { .InvalidData { .. } => {}, _ => assert false },
+        .Ok(_) => assert false,
+    }
+}
+
+test "paeth selects the closest predictor" {
+    assert png_paeth(0, 0, 0) == 0
+    assert png_paeth(200, 10, 190) == 10
+    assert png_paeth(1, 2, 3) == 1
+}
+
+test "adam7 pass sizes" {
+    assert png_pass_size(8, 0, 8) == 1
+    assert png_pass_size(9, 0, 8) == 2
+    assert png_pass_size(2, 4, 4) == 0
+    assert png_pass_size(5, 1, 2) == 2
+}

@@ -1,0 +1,109 @@
+namespace megi_raster
+
+// CSS Masking 1 §6.1: compositing an offscreen group through a decoded alpha
+// mask. Ported from crates/raster/src/rasterizer/mask.rs.
+//
+// The nested display items are painted into a transparent buffer of the mask
+// group's clipped bounds, then each buffer pixel is composited over the
+// destination with `src_alpha * mask_alpha` (luminance masks are not
+// supported yet; a PNG/SVG's alpha channel is the mask value).
+
+// Clipped integer bounds of a mask group: (x0, y0, width, height).
+pub fn mask_group_bounds(pixmap: Pixmap, rect: Rect) -> Option<(i64, i64, u32, u32)> {
+    let clip = match pixmap.clip_rect() {
+        .Some(clip) => clip,
+        .None => return .None,
+    }
+    let x0 = rect.x.max(clip.x).floor().max(0.0).to_i64()
+    let y0 = rect.y.max(clip.y).floor().max(0.0).to_i64()
+    let x1 = (rect.x + rect.width).min(clip.x + clip.width).ceil().min(pixmap.width.to_f32()).to_i64()
+    let y1 = (rect.y + rect.height).min(clip.y + clip.height).ceil().min(pixmap.height.to_f32()).to_i64()
+    if x0 >= x1 || y0 >= y1 {
+        return .None
+    }
+    .Some((x0, y0, (x1 - x0).to_u32(), (y1 - y0).to_u32()))
+}
+
+// Paints `items` into `pixmap`, multiplying each pixel's alpha by the mask's
+// alpha sampled with a stretch fit over `rect`.
+pub fn paint_mask_group(
+    mut pixmap: Pixmap,
+    rect: Rect,
+    mask: MaskImage,
+    items: [DisplayItem],
+    mut cache: TextCache,
+    font_database: FontDatabase,
+    dx: f32,
+    dy: f32,
+    nodes: NodeTables,
+    mut budget: PaintBudget,
+) {
+    let bounds = match mask_group_bounds(pixmap, rect) {
+        .Some(bounds) => bounds,
+        .None => return,
+    }
+    let x0 = bounds.0
+    let y0 = bounds.1
+    let width = bounds.2
+    let height = bounds.3
+    if !budget.enter(width, height) {
+        // Cap reached: paint contents unmasked (same fallback as rounded groups).
+        budget.with_flattened(|budget| {
+            paint_items(pixmap, items, cache, font_database, dx, dy, nodes, budget, CullingState.default())
+        })
+        return
+    }
+    let buffer = Pixmap.new(width, height)
+    buffer.push_clip(Rect.new(0.0, 0.0, width.to_f32(), height.to_f32()))
+    paint_items(
+        buffer,
+        items,
+        cache,
+        font_database,
+        dx - x0.to_f32(),
+        dy - y0.to_f32(),
+        nodes,
+        budget,
+    )
+
+    let dimensions = mask.dimensions()
+    let mask_width = dimensions.0
+    let mask_height = dimensions.1
+    if mask_width > 0 && mask_height > 0 {
+        // Sample coordinates in the unclipped group rect so clipping does not
+        // shift the mask pattern.
+        let full_x0 = rect.x.floor().max(0.0).to_i64()
+        let full_y0 = rect.y.floor().max(0.0).to_i64()
+        let full_width = ((rect.x + rect.width).ceil().min(pixmap.width.to_f32()).to_i64() - full_x0).max(1).to_u32()
+        let full_height = ((rect.y + rect.height).ceil().min(pixmap.height.to_f32()).to_i64() - full_y0).max(1).to_u32()
+        let offset_x = (x0 - full_x0).max(0).to_u32()
+        let offset_y = (y0 - full_y0).max(0).to_u32()
+        let y = 0u32
+        while y < height {
+            let my = (((offset_y + y).to_u64() * mask_height.to_u64()) / full_height.to_u64()).min(mask_height.to_u64() - 1).to_u32()
+            let x = 0u32
+            while x < width {
+                let mx = (((offset_x + x).to_u64() * mask_width.to_u64()) / full_width.to_u64()).min(mask_width.to_u64() - 1).to_u32()
+                match mask.pixel(mx, my) {
+                    .Some(pixel) => {
+                        if pixel[3] != 0 {
+                            let src = buffer.pixel(x, y)
+                            if src.a != 0 {
+                                pixmap.blend_coverage(
+                                    x0 + x.to_i64(),
+                                    y0 + y.to_i64(),
+                                    src,
+                                    pixel[3].to_f32() / 255.0,
+                                )
+                            }
+                        }
+                    }
+                    .None => {}
+                }
+                x += 1
+            }
+            y += 1
+        }
+    }
+    budget.leave(width, height)
+}

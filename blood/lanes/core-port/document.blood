@@ -1,0 +1,212 @@
+namespace megi_core
+
+// Document construction and accessors.
+// Ported from crates/core/src/lib.rs and src/document.rs.
+
+// Snapshot of a constructed stylesheet adopted by a document (CSSOM §3.1).
+// Immutable once built: a sheet is only ever replaced whole.
+@derive(Eq)
+pub struct AdoptedStyleSheet {
+    css_text: str,
+    media: str,
+    disabled: bool,
+}
+
+// Builds the snapshot the cascade consumes. `media` empty means "all".
+pub fn AdoptedStyleSheet.new(css_text: str, media: str, disabled: bool) -> AdoptedStyleSheet {
+    AdoptedStyleSheet {
+        css_text: css_text.clone(),
+        media: media.clone(),
+        disabled,
+    }
+}
+
+pub fn AdoptedStyleSheet.default() -> AdoptedStyleSheet {
+    AdoptedStyleSheet { css_text: "", media: "", disabled: false }
+}
+
+// Current serialized rules of the constructed sheet.
+pub fn AdoptedStyleSheet.css_text(s: AdoptedStyleSheet) -> str { s.css_text.clone() }
+
+// `media` of the owning CSSStyleSheet; empty means "all".
+pub fn AdoptedStyleSheet.media(s: AdoptedStyleSheet) -> str { s.media.clone() }
+
+// Whether the cascade skips this sheet.
+pub fn AdoptedStyleSheet.disabled(s: AdoptedStyleSheet) -> bool { s.disabled }
+
+// Bytes retained by this sheet's text (capacity is not observable in Blood,
+// so lengths stand in for capacities; NOTES.md).
+pub fn AdoptedStyleSheet.estimate_bytes(s: AdoptedStyleSheet) -> u64 {
+    std.mem.size_of<AdoptedStyleSheet>() + s.css_text.len() + s.media.len()
+}
+
+// Document-Owned Contiguous Arena holding all nodes in a DOM tree.
+//
+// `arena_id`/`generation_seed` are per-document identity mixed into handle
+// generations. Rust draws `arena_id` from a process-wide atomic counter;
+// Blood has no global mutable state, so the id is an explicit constructor
+// argument (`with_arena_id`) and `new()` uses 0 (NOTES.md).
+pub struct Document {
+    nodes: Vec<Node>,
+    generations: Vec<u32>,
+    occupied: Vec<bool>,
+    free_list: Vec<u32>,
+    live: u64,
+    root: NodeId,
+    arena_id: u64,
+    generation_seed: u32,
+    adopted_style_sheets: Vec<AdoptedStyleSheet>,
+    defined_custom_elements: Set<str>,
+    // Shadow roots by host element (WHATWG DOM §4.8).
+    shadow_roots: Map<NodeId, ShadowRootData>,
+    // Manually assigned slot nodes (WHATWG DOM §4.8.4, `slot.assign`).
+    manual_slot_assignment: Map<NodeId, Vec<NodeId>>,
+    // Distribution snapshot (slotable -> slot) kept after shadow trees are
+    // materialized, so selector matching can still resolve `::slotted()`.
+    slot_records: Map<NodeId, NodeId>,
+    pub quirks_mode: QuirksMode,
+}
+
+// Creates a Document with its root Document node at arena slot 0.
+pub fn Document.new() -> Document { Document.with_arena_id(0) }
+
+// `Document::new` with an explicit arena identity. Rust increments a
+// process-wide atomic; two documents that must reject each other's handles
+// pass different ids (NOTES.md).
+pub fn Document.with_arena_id(arena_id: u64) -> Document {
+    let generation_seed = (arena_id % GENERATION_MASK.to_u64()).to_u32()
+    let root_id = NodeId.pack(0, generation_seed)
+    Document {
+        nodes: [Node {
+            id: root_id,
+            generation: 0,
+            parent: .None,
+            first_child: .None,
+            last_child: .None,
+            prev_sibling: .None,
+            next_sibling: .None,
+            kind: .Document,
+        }],
+        generations: [0],
+        occupied: [true],
+        free_list: [],
+        live: 1,
+        root: root_id,
+        arena_id,
+        generation_seed,
+        adopted_style_sheets: [],
+        defined_custom_elements: Set.new<str>(),
+        shadow_roots: Map.new<NodeId, ShadowRootData>(),
+        manual_slot_assignment: Map.new<NodeId, Vec<NodeId>>(),
+        slot_records: Map.new<NodeId, NodeId>(),
+        quirks_mode: .NoQuirks,
+    }
+}
+
+pub fn Document.default() -> Document { Document.new() }
+
+// Constructed stylesheets adopted by this document, in cascade order.
+// Consumers get an owned snapshot, exactly like the oracle.
+pub fn Document.adopted_style_sheets(d: Document) -> Vec<AdoptedStyleSheet> {
+    d.adopted_style_sheets.clone()
+}
+
+// Replaces the adopted sheets; order is author-origin cascade order.
+pub fn Document.set_adopted_style_sheets(mut d: Document, sheets: Vec<AdoptedStyleSheet>) {
+    d.adopted_style_sheets.clear()
+    for i in 0..sheets.len() {
+        d.adopted_style_sheets.push(sheets[i].clone())
+    }
+}
+
+// Records that the custom element named `local_name` now has a definition
+// (WHATWG HTML §4.13.5). Empty names are ignored; re-defining is a no-op.
+pub fn Document.define_custom_element(mut d: Document, local_name: str) {
+    if local_name.len() > 0 {
+        let _ = d.defined_custom_elements.insert(local_name.clone())
+    }
+}
+
+// Whether `local_name` has a custom element definition.
+pub fn Document.is_custom_element_defined(d: Document, local_name: str) -> bool {
+    d.defined_custom_elements.contains(local_name)
+}
+
+// Registered custom element names in sorted order. Rust returns an iterator
+// over a BTreeSet; Blood returns the sorted Vec (NOTES.md).
+pub fn Document.defined_custom_element_names(d: Document) -> Vec<str> {
+    let names = d.defined_custom_elements.items()
+    names.sort()
+    names
+}
+
+// Root Document node's NodeId.
+pub fn Document.root(d: Document) -> NodeId { d.root }
+
+// Number of live nodes in the arena (including the root node).
+pub fn Document.len(d: Document) -> u64 { d.live }
+
+// True if the arena has no live nodes (never true for a valid Document).
+pub fn Document.is_empty(d: Document) -> bool { d.live == 0 }
+
+// Number of arena slots ever allocated (live + reusable free slots).
+pub fn Document.allocated(d: Document) -> u64 { d.nodes.len() }
+
+// Number of freed slots currently available for reuse.
+pub fn Document.free_slots(d: Document) -> u64 { d.free_list.len() }
+
+// Rough estimate of the memory owned by this document, in bytes.
+// `str::capacity` is not observable in Blood, so lengths substitute for
+// capacities; the oracle's arithmetic is otherwise mirrored (NOTES.md).
+pub fn Document.estimate_bytes(d: Document) -> u64 {
+    let total = std.mem.size_of<Document>()
+        + d.nodes.cap() * std.mem.size_of<Node>()
+        + d.generations.cap() * std.mem.size_of<u32>()
+        + d.occupied.cap() * std.mem.size_of<bool>()
+        + d.free_list.cap() * std.mem.size_of<u32>()
+        + d.adopted_style_sheets.cap() * std.mem.size_of<AdoptedStyleSheet>()
+    let sheets = 0
+    for i in 0..d.adopted_style_sheets.len() {
+        sheets += AdoptedStyleSheet.estimate_bytes(d.adopted_style_sheets[i])
+    }
+    let names = 0
+    for name in d.defined_custom_elements.items_view() {
+        names += name.len() + std.mem.size_of<str>()
+    }
+    let payloads = 0
+    for slot in 0..d.nodes.len() {
+        if d.occupied[slot] {
+            payloads += node_payload_bytes(d.nodes[slot])
+        }
+    }
+    total + sheets + names + payloads
+}
+
+// Process-unique identity of this document's arena (explicit in Blood; see
+// `with_arena_id`).
+pub fn Document.arena_id(d: Document) -> u64 { d.arena_id }
+
+// The arena generation seed mixed into every handle.
+pub fn Document.generation_seed(d: Document) -> u32 { d.generation_seed }
+
+// True when `id` addresses a live node of this document (non-panicking).
+pub fn Document.owns(d: Document, id: NodeId) -> bool {
+    match Document.slot_of(d, id) {
+        .Some(_) => true,
+        .None => false,
+    }
+}
+
+// Live local generation of `id`'s slot, or None when the handle is out of
+// range, stale or foreign.
+pub fn Document.generation(d: Document, id: NodeId) -> Option<u32> {
+    match Document.slot_of(d, id) {
+        .Some(slot) => .Some(d.nodes[slot].generation),
+        .None => .None,
+    }
+}
+
+// Encodes a local generation into the on-handle (arena-seeded) representation.
+pub fn Document.encode_generation(d: Document, local_generation: u32) -> u32 {
+    (local_generation + d.generation_seed) & GENERATION_MASK
+}

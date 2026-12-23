@@ -1,0 +1,258 @@
+namespace megi_net
+
+// WHATWG percent-encoding sets and escape normalization.
+// Ported from crates/net/src/url/encoding.rs.
+
+// Encode-set discriminators (one function instead of four closures: Blood
+// functions are values, but a discriminant keeps the hot loop monomorphic).
+const URL_SET_PATH: u8 = 0
+const URL_SET_QUERY: u8 = 1
+const URL_SET_FRAGMENT: u8 = 2
+const URL_SET_USERINFO: u8 = 3
+
+const URL_HEX_DIGITS: [u8; 16] =
+    [48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 65, 66, 67, 68, 69, 70]
+
+fn url_hex_value(byte: u8) -> Option<u8> {
+    if byte >= 48 && byte <= 57 {
+        Option.Some(byte - 48)
+    } else if byte >= 97 && byte <= 102 {
+        Option.Some(byte - 87)
+    } else if byte >= 65 && byte <= 70 {
+        Option.Some(byte - 55)
+    } else {
+        Option.None
+    }
+}
+
+fn url_push_encoded_byte(out: str, byte: u8) {
+    out.push(std.text.from_scalar(URL_HEX_DIGITS[(byte >> 4).to_u64()].to_u32()))
+    out.push(std.text.from_scalar(URL_HEX_DIGITS[(byte & 15).to_u64()].to_u32()))
+}
+
+// WHATWG path percent-encode set: C0 controls, space, `" # < > ? ` { }` and
+// non-ASCII. The query set adds `'` for special schemes; fragment and userinfo
+// are the standard subsets (URL §1.3).
+fn url_requires_encoding(set: u8, byte: u8, special: bool) -> bool {
+    if byte < 0x20 || byte > 0x7E {
+        return true
+    }
+    if set == URL_SET_PATH {
+        return byte == 32 || byte == 34 || byte == 35 || byte == 60 || byte == 62
+            || byte == 63 || byte == 96 || byte == 123 || byte == 125
+    }
+    if set == URL_SET_QUERY {
+        if byte == 32 || byte == 34 || byte == 35 || byte == 60 || byte == 62 {
+            return true
+        }
+        return special && byte == 39
+    }
+    if set == URL_SET_FRAGMENT {
+        return byte == 32 || byte == 34 || byte == 35 || byte == 60 || byte == 62
+            || byte == 96
+    }
+    // userinfo = path set plus `/ : ; = @ [ \ ] ^ |`
+    if url_requires_encoding(URL_SET_PATH, byte, special) {
+        return true
+    }
+    byte == 47 || byte == 58 || byte == 59 || byte == 61 || byte == 64
+        || byte == 91 || byte == 92 || byte == 93 || byte == 94 || byte == 124
+}
+
+// Encodes `input` byte by byte. ASCII scalars are tested directly; other
+// scalars are encoded to their UTF-8 bytes first (WHATWG percent-encodes the
+// UTF-8 bytes of a scalar).
+fn url_encode_with(input: str, set: u8, special: bool) -> str {
+    let out = ""
+    for ch in input.chars() {
+        let cp = ch
+        if cp < 128 {
+            let byte = cp.to_u8()
+            if url_requires_encoding(set, byte, special) {
+                url_push_encoded_byte(out, byte)
+            } else {
+                out.push(std.text.from_scalar(cp))
+            }
+        } else {
+            let bytes = url_utf8_bytes(cp)
+            let i: u64 = 0
+            while i < bytes.len() {
+                url_push_encoded_byte(out, bytes[i])
+                i += 1
+            }
+        }
+    }
+    out
+}
+
+// Rewrites `%XX` escapes to uppercase and encodes a `%` that does not start a
+// valid escape as `%25`, so an invalid escape can never reach the wire or a
+// cache key (#641).
+fn url_normalize_escapes(input: str) -> str {
+    let out = ""
+    let i: u64 = 0
+    while i < input.len() {
+        if input.byte(i) == 37 {
+            let high = if i + 1 < input.len() {
+                url_hex_value(input.byte(i + 1))
+            } else {
+                Option.None
+            }
+            let low = if i + 2 < input.len() {
+                url_hex_value(input.byte(i + 2))
+            } else {
+                Option.None
+            }
+            match high {
+                .Some(h) => match low {
+                    .Some(l) => {
+                        url_push_encoded_byte(out, (h << 4) | l)
+                        i += 3
+                    }
+                    .None => {
+                        url_push_encoded_byte(out, 37)
+                        i += 1
+                    }
+                },
+                .None => {
+                    url_push_encoded_byte(out, 37)
+                    i += 1
+                }
+            }
+            continue
+        }
+        let width = url_scalar_width(input, i)
+        out.push(input[i..i + width])
+        i += width
+    }
+    out
+}
+
+fn url_encode_path(input: str) -> str {
+    url_encode_with(url_normalize_escapes(input), URL_SET_PATH, false)
+}
+
+fn url_encode_query(input: str, special: bool) -> str {
+    url_encode_with(input, URL_SET_QUERY, special)
+}
+
+fn url_encode_fragment(input: str) -> str {
+    url_encode_with(input, URL_SET_FRAGMENT, false)
+}
+
+fn url_encode_userinfo(input: str) -> str {
+    url_encode_with(input, URL_SET_USERINFO, false)
+}
+
+// UTF-8 bytes of one scalar (surrogates and out-of-range values become U+FFFD).
+fn url_utf8_bytes(cp: u32) -> Vec<u8> {
+    let c = cp
+    if c > 1114111 || (c >= 55296 && c <= 57343) {
+        c = 65533
+    }
+    let out: Vec<u8> = []
+    if c < 128 {
+        out.push(c.to_u8())
+    } else if c < 2048 {
+        out.push((192 | (c >> 6)).to_u8())
+        out.push((128 | (c & 63)).to_u8())
+    } else if c < 65536 {
+        out.push((224 | (c >> 12)).to_u8())
+        out.push((128 | ((c >> 6) & 63)).to_u8())
+        out.push((128 | (c & 63)).to_u8())
+    } else {
+        out.push((240 | (c >> 18)).to_u8())
+        out.push((128 | ((c >> 12) & 63)).to_u8())
+        out.push((128 | ((c >> 6) & 63)).to_u8())
+        out.push((128 | (c & 63)).to_u8())
+    }
+    out
+}
+
+// Byte width of the UTF-8 scalar starting at byte `i` (i is a boundary).
+fn url_scalar_width(s: str, i: u64) -> u64 {
+    let end = i + 1
+    while end < s.len() && !s.is_char_boundary(end) {
+        end += 1
+    }
+    end - i
+}
+
+// ASCII-only lower-casing; other scalars are copied whole, never split.
+fn url_lower(s: str) -> str {
+    let out = ""
+    let i: u64 = 0
+    while i < s.len() {
+        let b = s.byte(i)
+        let w = url_scalar_width(s, i)
+        if w == 1 && b >= 65 && b <= 90 {
+            out.push(std.text.from_scalar(b.to_u32() + 32))
+        } else {
+            out.push(s[i..i + w])
+        }
+        i += w
+    }
+    out
+}
+
+// Decodes `%XX` escapes as UTF-8, replacing invalid sequences with U+FFFD
+// (Rust `String::from_utf8_lossy`). Invalid escapes are kept verbatim.
+pub fn percent_decode(input: str) -> str {
+    let bytes: Vec<u8> = []
+    let i: u64 = 0
+    while i < input.len() {
+        if input.byte(i) == 37 && i + 2 < input.len() {
+            let high = url_hex_value(input.byte(i + 1))
+            let low = url_hex_value(input.byte(i + 2))
+            match (high, low) {
+                (.Some(h), .Some(l)) => {
+                    bytes.push((h << 4) | l)
+                    i += 3
+                    continue
+                }
+                _ => {}
+            }
+        }
+        bytes.push(input.byte(i))
+        i += 1
+    }
+    url_utf8_lossy(bytes)
+}
+
+// Minimal lossy UTF-8 decoder: valid scalar sequences are kept, each invalid
+// byte becomes U+FFFD.
+fn url_utf8_lossy(bytes: Vec<u8>) -> str {
+    let out = ""
+    let i: u64 = 0
+    while i < bytes.len() {
+        let b = bytes[i]
+        if b < 128 {
+            out.push(std.text.from_scalar(b.to_u32()))
+            i += 1
+            continue
+        }
+        let need: u64 = if b >= 194 && b <= 223 {
+            1
+        } else if b >= 224 && b <= 239 {
+            2
+        } else if b >= 240 && b <= 244 {
+            3
+        } else {
+            0
+        }
+        if need > 0 && i + need < bytes.len() {
+            let candidate = bytes.slice(i, i + need + 1)
+            match std.text.from_utf8_slice(candidate) {
+                .Some(s) => {
+                    out.push(s)
+                    i += need + 1
+                    continue
+                }
+                .None => {}
+            }
+        }
+        out.push(std.text.from_scalar(65533))
+        i += 1
+    }
+    out
+}

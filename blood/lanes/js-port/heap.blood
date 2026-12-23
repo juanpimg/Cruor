@@ -1,0 +1,354 @@
+namespace megi_js
+
+// The interpreter heap: arrays, objects and functions are stored in a single
+// arena and referenced by index (`Value.Obj(handle)`).
+//
+// Garbage collection: none yet. Entries are never reclaimed for the lifetime
+// of the interpreter. Environments (frames) have the same story. This is fine
+// for short scripts and tests; the README sketches a mark-and-sweep design.
+
+@derive(Copy, Eq)
+pub enum ObjTag { Array, Object, Func, Map, Set, Date, Promise, Symbol, Generator, Proxy }
+
+// One property slot. Data properties carry `value`; accessor properties
+// (Object.defineProperty) carry `getter`/`setter` instead. The three attribute
+// flags are what Object.getOwnPropertyDescriptor reports; literals default to
+// all true, Object.defineProperty fills them from the descriptor.
+pub struct Prop {
+    pub key: str,
+    pub value: Value,
+    pub getter: Option<Value>,
+    pub setter: Option<Value>,
+    pub enumerable: bool,
+    pub writable: bool,
+    pub configurable: bool,
+}
+
+// One heap entry. The fields are a flat record rather than an enum payload so
+// property mutation (`ix.heap[h].items.push(..)`) writes in place without
+// moving the value out of the arena.
+pub struct HeapObj {
+    pub tag: ObjTag,
+    pub proto: Option<u64>,
+    pub props: Vec<Prop>,
+    pub items: Vec<Value>,
+    pub params: Vec<Param>,
+    pub body: Vec<Stmt>,
+    pub env: u64,
+    pub name: str,
+    // Arrow functions keep `this`/`arguments` lexical: calls do not bind them.
+    pub arrow: bool,
+    // A derived class with no explicit constructor forwards `new` to its parent.
+    pub default_ctor: bool,
+    // What `super` means inside this function: parent constructor for a
+    // constructor, parent prototype for a method.
+    pub super_val: Option<Value>,
+    // A RegExp object carries its compiled program here (builtins_regex).
+    pub regex: Option<Regex>,
+    // Promise state: 0 pending, 1 fulfilled, 2 rejected, plus the value and
+    // the reactions registered by then/catch (builtins_promise).
+    pub promise_state: u64,
+    pub promise_value: Value,
+    pub promise_reactions: Vec<PromiseReaction>,
+    // A bound function (Function.prototype.bind): calls forward to
+    // bound_target with bound_this and bound_args prepended.
+    pub bound_target: Option<Value>,
+    pub bound_this: Value,
+    pub bound_args: Vec<Value>,
+    // Native promise callbacks: action 0 is a normal function, 1 resolves
+    // promise_target, 2 rejects it, 3 collects a value into a Promise.all
+    // slot. `env` holds the collector object for action 3.
+    pub promise_target: Option<u64>,
+    pub promise_action: u64,
+    pub promise_index: u64,
+    // A generator function makes a generator object when called instead of
+    // running its body.
+    pub generator: bool,
+    // Generator objects replay `gen_fn` with `gen_args` and `gen_this`;
+    // gen_state is 0 start, 1 suspended, 2 done, 3 running, gen_sent is the
+    // journal of values passed to each consumed yield, gen_result the
+    // completion value.
+    pub gen_fn: Value,
+    pub gen_args: Vec<Value>,
+    pub gen_this: Value,
+    pub gen_state: u64,
+    pub gen_sent: Vec<Value>,
+    pub gen_result: Value,
+    // Proxy objects: the wrapped target, its handler and the revoke flag.
+    pub proxy_target: Option<u64>,
+    pub proxy_handler: Option<u64>,
+    pub proxy_revoked: bool,
+}
+
+// Prototype handles are allocated first by Interp.install_prototypes.
+pub const OBJECT_PROTO: u64 = 0
+pub const ARRAY_PROTO: u64 = 1
+pub const FUNCTION_PROTO: u64 = 2
+pub const REGEX_PROTO: u64 = 3
+pub const MAP_PROTO: u64 = 4
+pub const SET_PROTO: u64 = 5
+pub const DATE_PROTO: u64 = 6
+pub const PROMISE_PROTO: u64 = 7
+pub const SYMBOL_PROTO: u64 = 8
+pub const GENERATOR_PROTO: u64 = 9
+
+// Arrays are dense (a Vec of every slot): very large indices are capped rather
+// than allocated as sparse holes. Real engines keep sparse storage.
+pub const MAX_ARRAY_LEN: u64 = 1000000
+
+// Canonical array index: digits only, no overflow, and the text round-trips
+// (so "01" stays a normal property, like JavaScript).
+pub fn parse_index(k: str) -> Option<u64> {
+    let parsed: Option<u64> = try {
+        Option.Some(std.num.parse_u64(k)?)
+    } catch {
+        std.Malformed { .. } | std.Overflow { .. } => Option.None,
+    }
+    match parsed {
+        .Some(v) => {
+            let back = ""
+            std.text.push_u64(mut back, v)
+            if back == k {
+                Option.Some(v)
+            } else {
+                Option.None
+            }
+        },
+        .None => Option.None,
+    }
+}
+
+pub fn new_data_prop(key: str, move value: Value) -> Prop {
+    Prop { key: key.clone(), value, getter: Option.None, setter: Option.None, enumerable: true, writable: true, configurable: true }
+}
+
+fn blank(tag: ObjTag, proto: Option<u64>) -> HeapObj {
+    HeapObj {
+        tag,
+        proto,
+        props: [],
+        items: [],
+        params: [],
+        body: [],
+        env: 0,
+        name: "",
+        arrow: false,
+        default_ctor: false,
+        super_val: Option.None,
+        bound_target: Option.None,
+        bound_this: Value.Undefined,
+        bound_args: [],
+        regex: Option.None,
+        promise_state: 0,
+        promise_value: Value.Undefined,
+        promise_reactions: [],
+        promise_target: Option.None,
+        promise_action: 0,
+        promise_index: 0,
+        generator: false,
+        gen_fn: Value.Undefined,
+        gen_args: [],
+        gen_this: Value.Undefined,
+        gen_state: 0,
+        gen_sent: [],
+        gen_result: Value.Undefined,
+        proxy_target: Option.None,
+        proxy_handler: Option.None,
+        proxy_revoked: false,
+    }
+}
+
+pub fn Interp.alloc_object(mut ix: Interp, proto: Option<u64>) -> u64 {
+    let h = ix.heap.len()
+    ix.heap.push(blank(.Object, proto))
+    h
+}
+
+pub fn Interp.alloc_array(mut ix: Interp, move items: Vec<Value>) -> u64 {
+    let h = ix.heap.len()
+    ix.heap.push(blank(.Array, Option.Some(ARRAY_PROTO)))
+    ix.heap[h].items = items
+    h
+}
+
+pub fn Interp.alloc_map(mut ix: Interp) -> u64 {
+    let h = ix.heap.len()
+    ix.heap.push(blank(.Map, Option.Some(MAP_PROTO)))
+    h
+}
+
+pub fn Interp.alloc_set(mut ix: Interp) -> u64 {
+    let h = ix.heap.len()
+    ix.heap.push(blank(.Set, Option.Some(SET_PROTO)))
+    h
+}
+
+pub fn Interp.alloc_date(mut ix: Interp, ms: f64) -> u64 {
+    let h = ix.heap.len()
+    ix.heap.push(blank(.Date, Option.Some(DATE_PROTO)))
+    ix.heap[h].items.push(Value.Number(ms))
+    h
+}
+
+pub fn Interp.alloc_promise(mut ix: Interp) -> u64 {
+    let h = ix.heap.len()
+    ix.heap.push(blank(.Promise, Option.Some(PROMISE_PROTO)))
+    h
+}
+
+pub fn Interp.alloc_function(mut ix: Interp, move params: Vec<Param>, move body: Vec<Stmt>, move name: str) -> u64 {
+    let env = ix.current
+    let h = ix.heap.len()
+    ix.heap.push(blank(.Func, Option.Some(FUNCTION_PROTO)))
+    ix.heap[h].params = params
+    ix.heap[h].body = body
+    ix.heap[h].env = env
+    ix.heap[h].name = name
+    h
+}
+
+// Functions are objects: each gets a fresh `prototype` object whose
+// `constructor` points back, so `new` can build instances with it.
+pub fn Interp.make_function(mut ix: Interp, move params: Vec<Param>, move body: Vec<Stmt>, name: str) -> Value {
+    let h = ix.alloc_function(params, body, name.clone())
+    let ph = ix.alloc_object(Option.Some(OBJECT_PROTO))
+    ix.heap[ph].props.push(new_data_prop("constructor", Value.Obj(h)))
+    ix.heap[h].props.push(new_data_prop("prototype", Value.Obj(ph)))
+    ix.heap[h].props.push(new_data_prop("name", Value.Str(name.clone())))
+    Value.Obj(h)
+}
+
+pub fn Interp.push_prop(mut ix: Interp, h: u64, key: str, item: Value) {
+    ix.heap[h].props.push(new_data_prop(key, item.clone()))
+}
+
+// Replace (or create) an own data property without accessor semantics.
+pub fn Interp.define_data(mut ix: Interp, h: u64, key: str, move value: Value) {
+    for i in 0..ix.heap[h].props.len() {
+        if ix.heap[h].props[i].key == key {
+            ix.heap[h].props[i].value = value.clone()
+            ix.heap[h].props[i].getter = Option.None
+            ix.heap[h].props[i].setter = Option.None
+            return
+        }
+    }
+    ix.heap[h].props.push(new_data_prop(key, value))
+}
+
+pub fn Interp.define_accessor(mut ix: Interp, h: u64, key: str, getter: Option<Value>, setter: Option<Value>) {
+    for i in 0..ix.heap[h].props.len() {
+        if ix.heap[h].props[i].key == key {
+            ix.heap[h].props[i].getter = getter.clone()
+            ix.heap[h].props[i].setter = setter.clone()
+            return
+        }
+    }
+    ix.heap[h].props.push(Prop { key: key.clone(), value: Value.Undefined, getter: getter.clone(), setter: setter.clone(), enumerable: true, writable: true, configurable: true })
+}
+
+// Own slot: array index and length are virtual, then the property list.
+// Proxy objects answer from their target (traps run in get_member/set_member).
+pub fn Interp.own_slot(ix: Interp, h: u64, k: str) -> Option<Prop> {
+    if ix.heap[h].tag == .Proxy {
+        match ix.heap[h].proxy_target {
+            .Some(t) => return ix.own_slot(t, k),
+            .None => return Option.None,
+        }
+    }
+    if ix.heap[h].tag == .Array {
+        if k == "length" {
+            return Option.Some(new_data_prop("length", Value.Number(ix.heap[h].items.len().to_f64())))
+        }
+        match parse_index(k) {
+            .Some(idx) => {
+                if idx < ix.heap[h].items.len() {
+                    return Option.Some(new_data_prop(k, ix.heap[h].items[idx].clone()))
+                }
+            },
+            .None => {},
+        }
+    }
+    if ix.heap[h].tag == .Map && k == "size" {
+        return Option.Some(new_data_prop("size", Value.Number((ix.heap[h].items.len() / 2).to_f64())))
+    }
+    if ix.heap[h].tag == .Set && k == "size" {
+        return Option.Some(new_data_prop("size", Value.Number(ix.heap[h].items.len().to_f64())))
+    }
+    for i in 0..ix.heap[h].props.len() {
+        if ix.heap[h].props[i].key == k {
+            return Option.Some(ix.heap[h].props[i].clone())
+        }
+    }
+    Option.None
+}
+
+// Own data value (getters are not invoked; accessors read as undefined).
+pub fn Interp.own_prop(ix: Interp, h: u64, k: str) -> Option<Value> {
+    match ix.own_slot(h, k) {
+        .Some(prop) => Option.Some(prop.value),
+        .None => Option.None,
+    }
+}
+
+// Property read walking the prototype chain, invoking getters with the
+// original receiver as `this`.
+pub fn Interp.lookup_prop(mut ix: Interp, start: u64, receiver: u64, k: str) -> Value fails { JsError } {
+    let cur = start
+    let depth: u64 = 0
+    while depth < 64 {
+        match ix.own_slot(cur, k) {
+            .Some(prop) => {
+                match prop.getter.clone() {
+                    .Some(g) => return ix.call(g, Value.Obj(receiver), [])?,
+                    .None => return prop.value.clone(),
+                }
+            },
+            .None => {},
+        }
+        match ix.heap[cur].proto {
+            .Some(parent) => cur = parent,
+            .None => break,
+        }
+        depth += 1
+    }
+    Value.Undefined
+}
+
+// Data-only lookup: ignores getters/setters (used by the class machinery and
+// internal reads such as `prototype`).
+pub fn Interp.lookup_prop_data(ix: Interp, h: u64, k: str) -> Value {
+    let cur = h
+    let depth: u64 = 0
+    while depth < 64 {
+        match ix.own_slot(cur, k) {
+            .Some(prop) => return prop.value,
+            .None => {},
+        }
+        match ix.heap[cur].proto {
+            .Some(parent) => cur = parent,
+            .None => break,
+        }
+        depth += 1
+    }
+    Value.Undefined
+}
+
+pub fn Interp.has_own_prop(ix: Interp, h: u64, k: str) -> bool {
+    ix.own_slot(h, k).is_some()
+}
+
+pub fn Interp.has_prop(ix: Interp, h: u64, k: str) -> bool {
+    let cur = h
+    let depth: u64 = 0
+    while depth < 64 {
+        if ix.own_slot(cur, k).is_some() {
+            return true
+        }
+        match ix.heap[cur].proto {
+            .Some(parent) => cur = parent,
+            .None => break,
+        }
+        depth += 1
+    }
+    false
+}

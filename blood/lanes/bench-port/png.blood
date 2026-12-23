@@ -1,0 +1,141 @@
+namespace megi_bench
+
+// PNG encoder benchmark rows and their deterministic RGBA patterns.
+// Ported from crates/bench/src/benches/png.rs (`png_pattern` and
+// `register_png_rows`).
+//
+// The oracle shares the pixel buffers through `Arc`; Blood has value
+// semantics, so each row owns its copy (NOTES.md).
+
+// 32-bit wraparound add of two 8-bit channels.
+fn add_u8(a: u8, b: u8) -> u8 {
+    ((a.to_u64() + b.to_u64()) & 255).to_u8()
+}
+
+// Rotate an 8-bit value left by `shift` bits (Rust `u8::rotate_left`).
+fn rotl8(value: u8, shift: u64) -> u8 {
+    let v = value.to_u64()
+    let s = shift % 8
+    (((v << s) | (v >> (8 - s))) & 255).to_u8()
+}
+
+fn at_least_one(value: u64) -> u64 {
+    if value == 0 { 1 } else { value }
+}
+
+// Deterministic RGBA pattern for the PNG-phase benchmarks.
+//
+// `flat` mimics a UI page (repeating rows/bands, long runs); the other mode is a
+// photo-like gradient plus deterministic LCG noise, which stresses the deflate match search.
+// `alpha` varies the alpha channel (straight RGBA) for the alpha-encode row.
+pub fn png_pattern(width: u64, height: u64, photo: bool, alpha: bool) -> Vec<u8> {
+    let rgba = Vec.with_capacity(width * height * 4)
+    // LCG state; the Rust oracle relies on u32 wrapping arithmetic, written
+    // here over u64 with an explicit 32-bit mask (Blood arithmetic does not wrap).
+    let state: u32 = 0x9E3779B9
+    for y in 0..height {
+        for x in 0..width {
+            let r: u8 = 0
+            let g: u8 = 0
+            let b: u8 = 0
+            if photo {
+                let wide = state.to_u64() * 1664525 + 1013904223
+                state = (wide & 4294967295).to_u32()
+                let noise = ((state >> 24) & 255).to_u8()
+                let gradient = (((x * 255 / at_least_one(width))
+                    + (y * 127 / at_least_one(height))) & 255).to_u8()
+                r = add_u8(gradient, noise / 4)
+                g = add_u8(rotl8(gradient, 3), noise / 8)
+                b = add_u8(rotl8(gradient, 6), noise / 16)
+            } else if y < height / 8 {
+                r = 0x20
+                g = 0x21
+                b = 0x24
+            } else if y < height / 4 {
+                r = 0xF1
+                g = 0xF3
+                b = 0xF4
+            } else if (x / 40 + y / 24) % 3 == 0 {
+                r = 0xE8
+                g = 0xF0
+                b = 0xFE
+            } else {
+                r = 0xFF
+                g = 0xFF
+                b = 0xFF
+            }
+            let a: u8 = if alpha { ((state >> 8) & 255).to_u8() } else { 0xFF }
+            rgba.push(r)
+            rgba.push(g)
+            rgba.push(b)
+            rgba.push(a)
+        }
+    }
+    rgba
+}
+
+// Registers the isolated PNG encode-phase rows (`filter`, `deflate`, full `encode`).
+//
+// The filter/deflate rows let the round report separate the two dominant phases; the
+// deflate row captures the already-filtered scanlines so only `zlib_compress` runs inside
+// the measurement window. Rows cover the two render viewports (800×600, 1024×768) with a
+// flat UI pattern and the full encoder also covers a photo-like alpha pattern.
+pub fn register_png_rows(mut suite: Suite) {
+    for k: u64 in 0..2 {
+        let width: u64 = if k == 0 { 800 } else { 1024 }
+        let height: u64 = if k == 0 { 600 } else { 768 }
+        let filter_name = if k == 0 {
+            "paint/png-filter-800x600"
+        } else {
+            "paint/png-filter-1024x768"
+        }
+        let deflate_name = if k == 0 {
+            "paint/png-deflate-800x600"
+        } else {
+            "paint/png-deflate-1024x768"
+        }
+        let encode_name = if k == 0 {
+            "paint/png-encode-800x600"
+        } else {
+            "paint/png-encode-1024x768"
+        }
+        let rgba = png_pattern(width, height, false, false)
+        let entry = BenchEntry.new(
+            filter_name,
+            "paint",
+            "filter_scanlines ${width}x${height} (flat UI)",
+            BenchOp.PngFilter { width, height, rgba: rgba.clone() },
+        )
+        suite.add(entry.heavy())
+
+        let entry = BenchEntry.new(
+            deflate_name,
+            "paint",
+            "zlib_compress ${width}x${height} (pre-filtered flat UI)",
+            BenchOp.PngDeflate { width, height, rgba: rgba.clone() },
+        )
+        suite.add(entry.heavy())
+
+        let entry = BenchEntry.new(
+            encode_name,
+            "paint",
+            "encode_rgba ${width}x${height} (flat UI)",
+            BenchOp.PngEncode { width, height, rgba: rgba.clone() },
+        )
+        suite.add(entry.heavy())
+
+        let alpha = png_pattern(width, height, true, true)
+        let alpha_name = if k == 0 {
+            "paint/png-encode-800x600-alpha"
+        } else {
+            "paint/png-encode-1024x768-alpha"
+        }
+        let entry = BenchEntry.new(
+            alpha_name,
+            "paint",
+            "encode_rgba ${width}x${height} (photo alpha)",
+            BenchOp.PngEncode { width, height, rgba: alpha },
+        )
+        suite.add(entry.heavy())
+    }
+}

@@ -1,0 +1,303 @@
+namespace megi_css
+
+// Selectors Level 4: attribute-selector parsing, language matching, hyperlink
+// and defined-element predicates, relative selector lists.
+// Ported from crates/css/src/selector/chunk6.rs.
+
+// Parses the inside of `[...]` into an AttributeSelector.
+pub fn parse_attribute_selector(spec: str) -> Option<AttributeSelector> {
+    let s = spec.trim()
+    if s.is_empty() {
+        return .None
+    }
+
+    // Find the operator outside quoted strings.
+    let operator: Option<(u64, AttrOperator, u64)> = .None
+    let quote: Option<u32> = .None
+    let escaped = false
+    let byte_index: u64 = 0
+    for ch in s.chars() {
+        let c: u32 = ch
+        if escaped {
+            escaped = false
+            byte_index += utf8_len(c)
+            continue
+        }
+        match quote {
+            .Some(q) => {
+                if c == '\\' {
+                    escaped = true
+                } else if c == q {
+                    quote = .None
+                }
+                byte_index += utf8_len(c)
+                continue
+            }
+            .None => {}
+        }
+        let rest_start = byte_index + utf8_len(c)
+        let rest: view str = s[rest_start..]
+        if c == '"' || c == '\'' {
+            quote = .Some(c)
+        } else if (c == '~' || c == '^' || c == '$' || c == '*') && starts_with(rest, "=") {
+            let op: AttrOperator = if c == '~' {
+                .Includes
+            } else if c == '^' {
+                .Prefix
+            } else if c == '$' {
+                .Suffix
+            } else {
+                .Substring
+            }
+            operator = .Some((byte_index, op, 2))
+            break
+        } else if c == '|' && starts_with(rest, "=") {
+            operator = .Some((byte_index, AttrOperator.DashMatch, 2))
+            break
+        } else if c == '=' {
+            operator = .Some((byte_index, AttrOperator.Exact, 1))
+            break
+        } else if c == '|' {
+            // Attribute namespaces (`[ns|attr]`) are not supported yet.
+            return .None
+        }
+        byte_index += utf8_len(c)
+    }
+
+    let op_data = match operator {
+        .Some(data) => data,
+        .None => {
+            // Presence selector `[attr]`.
+            if !is_valid_attribute_name(s) {
+                return .None
+            }
+            return .Some(AttributeSelector {
+                name: own(s),
+                operator: .None,
+                value: .None,
+                case_insensitive: false,
+            })
+        }
+    }
+    let (op_index, op, op_len) = op_data
+    let name = s[0..op_index].trim()
+    if !is_valid_attribute_name(name) {
+        return .None
+    }
+    let value_part = s[op_index + op_len..].trim()
+    let case_insensitive = false
+    let value_text: str = own(value_part)
+    match split_case_flag(value_part) {
+        .Some((rest, flag)) => {
+            value_text = rest
+            case_insensitive = flag
+        }
+        .None => {}
+    }
+    let value = strip_attribute_value_quotes(value_text)?
+    .Some(AttributeSelector {
+        name: own(name),
+        operator: .Some(op),
+        value: .Some(value),
+        case_insensitive,
+    })
+}
+
+// Whether `name` looks like a valid attribute local name for a selector.
+pub fn is_valid_attribute_name(name: str) -> bool {
+    if name.is_empty() {
+        return false
+    }
+    for ch in name.chars() {
+        let c: u32 = ch
+        if c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == 0x0c {
+            return false
+        }
+        if c == '"' || c == '\'' || c == '[' || c == ']' || c == '=' || c == '~' || c == '^'
+            || c == '$' || c == '*' || c == '|'
+        {
+            return false
+        }
+    }
+    true
+}
+
+// Splits a trailing `i`/`s` case-sensitivity flag from an attribute value.
+pub fn split_case_flag(value: str) -> Option<(str, bool)> {
+    let t = value.trim_end()
+    let split_at: Option<u64> = .None
+    let i = t.len()
+    while i > 0 {
+        i -= 1
+        let b = t.byte(i)
+        if b == ' ' || b == '\t' || b == '\n' || b == '\r' || b == 0x0c {
+            split_at = .Some(i)
+            break
+        }
+    }
+    let idx = split_at?
+    let flag = own_slice(t, idx + 1, t.len())
+    let rest = own_slice(t, 0, idx).trim_end()
+    let case_insensitive = if flag == "i" || flag == "I" {
+        true
+    } else if flag == "s" || flag == "S" {
+        false
+    } else {
+        return .None
+    }
+    .Some((own(rest), case_insensitive))
+}
+
+// Removes the surrounding quotes of an attribute selector value, validating
+// unquoted values.
+pub fn strip_attribute_value_quotes(value: str) -> Option<str> {
+    let v = value.trim()
+    if v.len() >= 2 {
+        let first = v.byte(0)
+        if (first == '"' || first == '\'') && v.byte(v.len() - 1) == first {
+            return .Some(own_slice(v, 1, v.len() - 1))
+        }
+    }
+    if v.is_empty() || contains_whitespace(v) {
+        return .None
+    }
+    .Some(own(v))
+}
+
+pub fn contains_whitespace(s: str) -> bool {
+    for ch in s.chars() {
+        let c: u32 = ch
+        if is_unicode_whitespace(c) {
+            return true
+        }
+    }
+    false
+}
+
+// Selectors 4 section 12.1: the element's language is the `lang` of the
+// nearest ancestor-or-self; a range matches by equality or hyphen prefix.
+pub fn matches_language(doc: megi_core.Document, node_id: megi_core.NodeId, ranges: Vec<str>) -> bool {
+    let current: Option<megi_core.NodeId> = .Some(node_id)
+    while current is .Some(id) {
+        match megi_core.Document.node(doc, id).as_element() {
+            .Some(element) => match element.get_attribute("lang") {
+                .Some(lang) => {
+                    let language = to_ascii_lowercase(lang.trim())
+                    for range in ranges {
+                        if language == range
+                            || (language.len() > range.len()
+                                && starts_with(language, range)
+                                && language.byte(range.len()) == '-')
+                        {
+                            return true
+                        }
+                    }
+                    return false
+                }
+                .None => {}
+            },
+            .None => {}
+        }
+        current = megi_core.Document.node(doc, id).parent
+    }
+    false
+}
+
+// Selectors Level 4 section 3.6.1: `:link`/`:any-link` match hyperlinks
+// (HTML `a`/`area` with `href`, SVG `a`).
+pub fn is_hyperlink(doc: megi_core.Document, node_id: megi_core.NodeId) -> bool {
+    let element = match megi_core.Document.node(doc, node_id).as_element() {
+        .Some(e) => e,
+        .None => return false,
+    }
+    let named = match element.namespace {
+        .Html => element.local_name == "a" || element.local_name == "area",
+        .Svg => element.local_name == "a",
+        _ => return false,
+    }
+    if !named {
+        return false
+    }
+    for attribute in element.attributes {
+        if eq_ignore_ascii_case(attribute.local_name, "href") {
+            return true
+        }
+    }
+    false
+}
+
+// Selectors Level 4 section 5.4 / WHATWG HTML section 4.13.5: whether the
+// element is defined (built-in, foreign, or a registered custom element).
+pub fn is_defined_element(doc: megi_core.Document, node_id: megi_core.NodeId) -> bool {
+    let element = match megi_core.Document.node(doc, node_id).as_element() {
+        .Some(e) => e,
+        .None => return false,
+    }
+    if element.namespace != megi_core.Namespace.Html || !element.local_name.contains("-") {
+        return true
+    }
+    megi_core.Document.is_custom_element_defined(doc, element.local_name)
+}
+
+// Narrows a parsed `:host()` argument to exactly one compound selector.
+pub fn single_compound_selector(selectors: SelectorList) -> Option<SelectorList> {
+    if selectors.selectors.len() != 1 {
+        return .None
+    }
+    let selector = selectors.selectors[0].clone()
+    if selector.compounds.len() != 1 {
+        return .None
+    }
+    let entry = selector.compounds[0].clone()
+    let (compound, combinator) = entry
+    match combinator {
+        .Some(_) => return .None,
+        .None => {}
+    }
+    let inner: Vec<(CompoundSelector, Option<Combinator>)> = []
+    inner.push((compound, .None))
+    let out: Vec<ComplexSelector> = []
+    out.push(ComplexSelector { compounds: inner })
+    .Some(SelectorList { selectors: out })
+}
+
+// Parses the argument of `:has()`: a comma-separated list of relative selectors.
+pub fn parse_relative_selector_list(input: str, depth: u64) -> Option<Vec<RelativeSelector>> {
+    let parts = split_selector_top_level_commas(input)
+    if parts.is_empty() {
+        return .None
+    }
+    let relatives: Vec<RelativeSelector> = []
+    for part in parts {
+        let p = part.trim()
+        if p.is_empty() {
+            return .None
+        }
+        if p.len() == 0 {
+            return .None
+        }
+        let first = p.byte(0)
+        let leading: Combinator = if first == '>' {
+            .Child
+        } else if first == '+' {
+            .NextSibling
+        } else if first == '~' {
+            .SubsequentSibling
+        } else {
+            .Descendant
+        }
+        let rest: str = if first == '>' || first == '+' || first == '~' {
+            own_slice(p, 1, p.len()).trim()
+        } else {
+            own(p)
+        }
+        if rest.is_empty() {
+            return .None
+        }
+        match parse_complex_selector_at(rest, depth) {
+            .Some(selector) => relatives.push(RelativeSelector { leading, selector }),
+            .None => return .None,
+        }
+    }
+    .Some(relatives)
+}

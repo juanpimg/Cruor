@@ -1,0 +1,211 @@
+namespace megi_layout
+
+// CSS grid track sizing as pure functions (CSS Grid Layout Level 1 §7.2 and
+// the simplified track sizing of §12.6-§12.8). There is no Layout dependency:
+// everything works on plain numbers, so the module can be unit tested without
+// a document.
+//
+// Ported from Megi's Rust layout crate. See NOTES.md for the assumptions, the
+// parser caps and the documented simplifications.
+
+// ---------- limits ----------
+
+// Caps that keep every u64 product below in range (see NOTES.md). They are
+// far above any real grid: 1024 tracks of 1e6 fr still fit comfortably.
+fn grid_max_tracks() -> u64 { 1024 }
+
+fn grid_max_fr() -> u64 { 1000000 }
+
+fn grid_max_length() -> u64 { 1000000000 }
+
+// ---------- small helpers ----------
+
+fn grid_sat_add(a: u64, b: u64) -> u64 {
+    if a > std.u64.MAX - b { std.u64.MAX } else { a + b }
+}
+
+fn grid_sat_mul(a: u64, b: u64) -> u64 {
+    if a == 0 || b == 0 { 0 }
+    else if a > std.u64.MAX / b { std.u64.MAX }
+    else { a * b }
+}
+
+fn grid_sat_sub(a: u64, b: u64) -> u64 {
+    if a < b { 0 } else { a - b }
+}
+
+fn grid_clamp(v: u64, max: u64) -> u64 {
+    if v > max { max } else { v }
+}
+
+// ASCII whitespace, the token separator of the track list grammar.
+fn grid_is_space(b: u8) -> bool {
+    b == 32 || b == 9 || b == 10 || b == 12 || b == 13
+}
+
+fn grid_lower(b: u8) -> u8 {
+    if b >= 65 && b <= 90 { b + 32 } else { b }
+}
+
+// ASCII case-insensitive comparison, as CSS keywords require.
+fn grid_eq_ci(s: str, lit: str) -> bool {
+    if s.len() != lit.len() { return false }
+    let i = 0
+    while i < s.len() {
+        if grid_lower(s.byte(i)) != grid_lower(lit.byte(i)) { return false }
+        i += 1
+    }
+    true
+}
+
+// Decimal prefix of `tok`: (value, bytes consumed). Saturates instead of
+// overflowing on absurd digit strings.
+fn grid_leading_number(tok: str) -> (u64, u64) {
+    let v: u64 = 0
+    let i = 0
+    while i < tok.len() {
+        let b = tok.byte(i)
+        if b < 48 || b > 57 { break }
+        let d = (b - 48).to_u64()
+        if v > (std.u64.MAX - d) / 10 {
+            v = std.u64.MAX
+        } else {
+            v = v * 10 + d
+        }
+        i += 1
+    }
+    (v, i)
+}
+
+// ---------- tracks ----------
+
+// One grid track. `auto` marks a content-sized track (its `size` is the
+// content hint, 0 for a plain `auto`), `fr` marks a flexible track, and every
+// other track is fixed at `size` pixels.
+pub struct GridTrack { auto: bool, size: u64, fr: u64 }
+
+// Constructor for callers that provide a content hint for an auto track (the
+// parser always produces a hint of 0).
+pub fn GridTrack.new(is_auto: bool, size: u64, fr: u64) -> GridTrack {
+    GridTrack { auto: is_auto, size, fr }
+}
+
+fn grid_no_track() -> GridTrack { GridTrack { auto: false, size: 0, fr: 0 } }
+
+// Parses one whitespace-delimited track token. The bool is false for junk.
+// `auto`, `min-content` and `max-content` become auto tracks; `<n>px` (or a
+// bare integer) a fixed track; `<n>fr` a flexible track. Percentages and every
+// other unit are junk because no containing block is available here.
+fn grid_parse_token(tok: str) -> (GridTrack, bool) {
+    if grid_eq_ci(tok, "auto") || grid_eq_ci(tok, "min-content") || grid_eq_ci(tok, "max-content") {
+        return (GridTrack { auto: true, size: 0, fr: 0 }, true)
+    }
+    let (v, used) = grid_leading_number(tok)
+    if used == 0 { return (grid_no_track(), false) }
+    let suffix = tok[used..]
+    if grid_eq_ci(suffix, "fr") {
+        return (GridTrack { auto: false, size: 0, fr: grid_clamp(v, grid_max_fr()) }, true)
+    }
+    if suffix == "" || grid_eq_ci(suffix, "px") {
+        return (GridTrack { auto: false, size: grid_clamp(v, grid_max_length()), fr: 0 }, true)
+    }
+    (grid_no_track(), false)
+}
+
+// Parses a track list such as "100px 1fr 2fr auto". Junk tokens are skipped.
+pub fn grid_parse_tracks(s: str) -> Vec<GridTrack> {
+    let out: Vec<GridTrack> = []
+    let i = 0
+    let n = s.len()
+    while i < n {
+        while i < n && grid_is_space(s.byte(i)) { i += 1 }
+        if i >= n { break }
+        let start = i
+        while i < n && !grid_is_space(s.byte(i)) { i += 1 }
+        let (t, ok) = grid_parse_token(s[start..i])
+        if ok {
+            out.push(t)
+            if out.len() >= grid_max_tracks() { break }
+        }
+    }
+    out
+}
+
+// Resolves the tracks to pixel widths inside `available`, with `gap` between
+// neighbours. Fixed tracks keep their size, auto tracks get their content
+// hint, and the rest is split among the fr tracks proportionally. The integer
+// remainder of the fr split goes to the last fr track, so the sum is exact.
+pub fn grid_resolve(tracks: Vec<GridTrack>, available: u64, gap: u64) -> Vec<u64> {
+    let widths: Vec<u64> = []
+    let n = tracks.len()
+    if n == 0 { return widths }
+    let gaps = grid_sat_mul(gap, n - 1)
+    let content = grid_sat_sub(available, gaps)
+    let total_fr: u64 = 0
+    let pre_used: u64 = 0
+    let i = 0
+    while i < n {
+        let t = tracks[i]
+        if t.auto {
+            widths.push(t.size)
+            pre_used = grid_sat_add(pre_used, t.size)
+        } else if t.fr > 0 {
+            widths.push(0)
+            total_fr = grid_sat_add(total_fr, t.fr)
+        } else {
+            widths.push(t.size)
+            pre_used = grid_sat_add(pre_used, t.size)
+        }
+        i += 1
+    }
+    let remaining = grid_sat_sub(content, pre_used)
+    if total_fr > 0 {
+        // Base share: remaining / total_fr fits because fr <= total_fr, so
+        // base * fr never exceeds remaining.
+        let base = remaining / total_fr
+        let used: u64 = 0
+        i = 0
+        while i < n {
+            let t = tracks[i]
+            if !t.auto && t.fr > 0 {
+                let w = base * t.fr
+                widths[i] = w
+                used += w
+            }
+            i += 1
+        }
+        // Leftover (< total_fr) is spread with cumulative targets; the caps
+        // guarantee leftover * acc fits in u64.
+        let leftover = remaining - used
+        let acc: u64 = 0
+        let prev: u64 = 0
+        i = 0
+        while i < n {
+            let t = tracks[i]
+            if !t.auto && t.fr > 0 {
+                acc += t.fr
+                let target = leftover * acc / total_fr
+                widths[i] += target - prev
+                prev = target
+            }
+            i += 1
+        }
+    }
+    widths
+}
+
+// Start offset of track `i`. For an index past the end it returns the end
+// edge of the whole track list (last width included, no trailing gap).
+pub fn grid_offset(widths: Vec<u64>, gap: u64, i: u64) -> u64 {
+    let n = widths.len()
+    if n == 0 { return 0 }
+    let stop = if i < n { i } else { n }
+    let off: u64 = 0
+    let k = 0
+    while k < stop {
+        off = grid_sat_add(off, widths[k])
+        k += 1
+    }
+    if stop == 0 { return 0 }
+    grid_sat_add(off, grid_sat_mul(gap, stop))
+}

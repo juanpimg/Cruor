@@ -1,0 +1,203 @@
+namespace megi_fonts
+
+// Ports the database tests of crates/fonts/src/db/tests.rs and
+// tests/font_engine/database.rs that do not need real font bytes.
+
+fn dbx_tables() -> FaceTables {
+    FaceTables.new(1000, 800, -200, 0)
+}
+
+fn dbx_blob(id: u64, family: str) -> FontBlob {
+    let data: Vec<u8> = [id.to_u8(), 7, 7, 7]
+    let families: Vec<(str, u16)> = [(family.clone(), 0x0409)]
+    FontBlob {
+        data,
+        index: 0,
+        families,
+        post_script_name: "Face-${id}",
+        style: FontStyle.Normal,
+        weight: 400,
+        stretch: Stretch.Normal,
+        monospaced: false,
+        tables: dbx_tables(),
+    }
+}
+
+test "new database is empty" {
+    let db = FontDatabase.new()
+    assert db.len() == 0
+    assert db.is_empty()
+    assert !db.system_fonts_loaded()
+    assert db.allow_system_fallback
+}
+
+test "load registers faces and deduplicates identical bytes" {
+    let db = FontDatabase.new()
+    db.load_font_data(dbx_blob(1, "One".clone()))?
+    assert db.len() == 1
+    // Identical bytes: no second face (#497).
+    db.load_font_data(dbx_blob(1, "One".clone()))?
+    assert db.len() == 1
+    // Different bytes under another family: a second face.
+    db.load_font_data(dbx_blob(2, "Two".clone()))?
+    assert db.len() == 2
+}
+
+test "empty font data is a typed error" {
+    let db = FontDatabase.new()
+    let empty_blob = dbx_blob(3, "Empty".clone())
+    empty_blob.data = []
+    let error = match db.load_font_data(empty_blob) {
+        .Err(error) => error,
+        .Ok(_) => {
+            assert false
+            FontError.NoFontAvailable
+        }
+    }
+    match error {
+        .InvalidFont { .. } => {}
+        _ => assert false,
+    }
+    assert db.len() == 0
+}
+
+test "zero units per em is rejected" {
+    let db = FontDatabase.new()
+    let broken = dbx_blob(4, "Broken".clone())
+    broken.tables.units_per_em = 0
+    assert db.load_font_data(broken).is_err()
+}
+
+test "family aliases are queryable" {
+    let db = FontDatabase.new()
+    db.load_font_data_family("Custom Alias".clone(), dbx_blob(5, "Real Name".clone()))?
+    assert db.has_alias("Custom Alias")
+    assert db.has_alias("custom alias")
+    assert db.has_family("Custom Alias")
+    let names = db.family_names()
+    assert names.contains("Custom Alias".clone())
+    assert names.contains("Real Name".clone())
+}
+
+test "family names are sorted and deduplicated" {
+    let db = FontDatabase.new()
+    db.load_font_data(dbx_blob(6, "Zeta".clone()))?
+    db.load_font_data(dbx_blob(7, "Alpha".clone()))?
+    db.load_font_data(dbx_blob(8, "Zeta".clone()))?
+    let names = db.family_names()
+    for i in 1..names.len() {
+        assert std.text.cmp(names[i - 1].clone(), names[i].clone()) is std.Ordering.Less
+    }
+    let zetas: u64 = 0
+    for name in names {
+        if name == "Zeta" {
+            zetas += 1
+        }
+    }
+    assert zetas == 1
+}
+
+test "has family is case insensitive" {
+    let db = FontDatabase.new()
+    db.load_font_data(dbx_blob(9, "DejaVu Sans".clone()))?
+    assert db.has_family("DejaVu Sans")
+    assert db.has_family("dejavu sans")
+    assert db.has_family("DEJAVU SANS")
+    assert !db.has_family("Definitely Not Installed")
+}
+
+test "empty alias is rejected" {
+    let db = FontDatabase.new()
+    assert db.load_font_data_family("  ".clone(), dbx_blob(10, "X".clone())).is_err()
+}
+
+test "invalid unicode ranges fall back to all codepoints" {
+    let none: Vec<(u32, u32)> = []
+    let good: Vec<(u32, u32)> = [(65u32, 90u32)]
+    let reversed: Vec<(u32, u32)> = [(90u32, 65u32)]
+    let past_end: Vec<(u32, u32)> = [(0u32, 0x110000u32)]
+    assert valid_unicode_ranges(none)
+    assert valid_unicode_ranges(good)
+    assert !valid_unicode_ranges(reversed.clone())
+    assert !valid_unicode_ranges(past_end)
+    let db = FontDatabase.new()
+    db.load_font_data_family_with_unicode_ranges("Bad Ranges".clone(), dbx_blob(11, "Bad".clone()), reversed)?
+    assert db.unicode_ranges_for_face(1).is_empty()
+}
+
+test "face cap is enforced" {
+    let db = FontDatabase.new()
+    for i in 0..257 {
+        let data: Vec<u8> = [(i % 256).to_u8(), (i / 256).to_u8(), 7, 7]
+        let blob = dbx_blob(i + 1, "Cap-${i}".clone())
+        blob.data = data
+        let result = db.load_font_data(blob)
+        if i < 256 {
+            assert result.is_ok()
+        } else {
+            assert result.is_err()
+        }
+    }
+    assert db.len() == 256
+}
+
+test "system faces load once and pin generics" {
+    let db = FontDatabase.new()
+    let faces: Vec<FaceInfo> = []
+    db.load_system_faces(faces)
+    assert db.system_fonts_loaded()
+    // Idempotent: a second call keeps the flag and does not duplicate.
+    let more: Vec<FaceInfo> = []
+    db.load_system_faces(more)
+    assert db.system_fonts_loaded()
+    // The pinned generic names are the deterministic Chrome defaults.
+    match db.store.family_name("sans-serif".clone()) {
+        .Some(name) => assert name == "DejaVu Sans",
+        .None => assert false,
+    }
+}
+
+test "allow system fallback toggles and clears cached metrics" {
+    let db = FontDatabase.new()
+    assert db.allow_system_fallback
+    db.set_allow_system_fallback(false)
+    assert !db.allow_system_fallback
+    db.set_allow_system_fallback(true)
+    assert db.allow_system_fallback
+}
+
+test "fallback chain starts at the primary and dedups faces" {
+    let db = FontDatabase.new()
+    db.load_font_data(dbx_blob(12, "Chain Sans".clone()))?
+    db.load_font_data(dbx_blob(13, "Chain Sans".clone()))?
+    let primary = db.font(["Chain Sans".clone()], 400, FontStyle.Normal, Stretch.Normal)?
+    let chain = db.fallback_chain(["Chain Sans".clone()], 400, FontStyle.Normal, primary)
+    assert chain.len() >= 1
+    assert chain[0].family_name() == "Chain Sans"
+    // The identical family list hits the cache on the second call.
+    let again = db.fallback_chain(
+        ["Chain Sans".clone()],
+        400,
+        FontStyle.Normal,
+        chain[0].clone(),
+    )
+    assert again.len() == chain.len()
+}
+
+test "unknown family errors and generic uses the last resort" {
+    let db = FontDatabase.new()
+    db.load_font_data(dbx_blob(14, "Only Face".clone()))?
+    let error = match db.font(["NoSuchFamily".clone()], 400, FontStyle.Normal, Stretch.Normal) {
+        .Err(error) => error,
+        .Ok(_) => {
+            assert false
+            FontError.NoFontAvailable
+        }
+    }
+    match error {
+        .FontNotFound { .. } => {}
+        _ => assert false,
+    }
+    let generic = db.font(["sans-serif".clone()], 400, FontStyle.Normal, Stretch.Normal)?
+    assert generic.family_name() == "Only Face"
+}

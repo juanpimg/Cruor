@@ -1,0 +1,278 @@
+namespace megi_svg
+
+// `<text>`, `<tspan>` and `<textPath>` collection into the document model.
+// Ported from crates/svg/src/document/text.rs.
+
+pub fn Builder.push_text(
+    mut b: Builder,
+    t: XmlDoc,
+    element: u64,
+    transform: Transform,
+    style: Style,
+    group_opacity: f32,
+) fails { SvgError } {
+    if b.texts.len() >= MAX_TEXTS {
+        fail SvgError.Limit("too many <text> elements")
+    }
+    let text_path: Option<TextPathSpec> = .None
+    let text_path_child: Option<u64> = .None
+    for child in t.child_elements(element) {
+        if t.local_name_lower(child) == "textpath" {
+            text_path_child = .Some(child)
+            break
+        }
+    }
+    let text = ""
+    let segments: Vec<TextSegment> = []
+    match text_path_child {
+        .Some(path_child) => {
+            collect_text(t, path_child, mut text)
+            let href = match t.attribute(path_child, "href") {
+                .Some(value) => .Some(value),
+                .None => t.attribute(path_child, "xlink:href"),
+            }
+            match href {
+                .Some(raw_href) => {
+                    let id = trim_start_hash(raw_href.trim())
+                    match b.defs.get(id) {
+                        .Some(path_element) => {
+                            match t.attribute(path_element, "d") {
+                                .Some(data) => {
+                                    let limits = b.limits
+                                    let subpaths =
+                                        parse_path_data(data, limits, mut b.segments_used)?
+                                    let raw = match t.attribute(path_child, "startOffset") {
+                                        .Some(value) => value.trim(),
+                                        .None => "0",
+                                    }
+                                    let start_offset: f32 = 0.0
+                                    let percent = false
+                                    match (try raw.strip_suffix('%')) {
+                                        .Ok(value) => {
+                                            start_offset = match (try std.num.parse_f32(value.trim())) {
+                                                .Ok(parsed) => parsed / 100.0,
+                                                .Err(_) => 0.0,
+                                            }
+                                            percent = true
+                                        }
+                                        .Err(_) => {
+                                            start_offset = match (try std.num.parse_f32(raw)) {
+                                                .Ok(parsed) => parsed,
+                                                .Err(_) => 0.0,
+                                            }
+                                        }
+                                    }
+                                    if !start_offset.is_finite() {
+                                        start_offset = 0.0
+                                    }
+                                    let side_right = match t.attribute(path_child, "side") {
+                                        .Some(value) => eq_ignore_ascii_case(value.trim(), "right"),
+                                        .None => false,
+                                    }
+                                    text_path = .Some(TextPathSpec {
+                                        subpaths,
+                                        start_offset,
+                                        percent,
+                                        side_right,
+                                    })
+                                }
+                                .None => {}
+                            }
+                        }
+                        .None => {}
+                    }
+                }
+                .None => {}
+            }
+        }
+        .None => {
+            let char_count = 0
+            collect_positioned_text(t, element, mut text, mut char_count, mut segments)
+        }
+    }
+    if text.len() == 0 {
+        return
+    }
+    if scalar_count(text) > MAX_TEXT_CHARS {
+        fail SvgError.Limit("SVG text is too long")
+    }
+    let x = first_number(t.attribute(element, "x"))
+    let y = first_number(t.attribute(element, "y"))
+    let dx = first_number(t.attribute(element, "dx"))
+    let dy = first_number(t.attribute(element, "dy"))
+    let anchor_raw: Option<str> = match style.text_anchor {
+        .Some(value) => .Some(value),
+        .None => t.attribute(element, "text-anchor"),
+    }
+    let anchor = TextAnchor.parse(anchor_raw)
+    let font_family: str = match style.font_family() {
+        .Some(value) => value,
+        .None => match t.attribute(element, "font-family") {
+            .Some(value) => value,
+            .None => "sans-serif",
+        },
+    }
+    let font_size: f32 = match style.font_size() {
+        .Some(value) => value,
+        .None => {
+            let parsed = parse_length(t.attribute(element, "font-size"), 16.0)
+            match parsed {
+                .Some(size) => {
+                    if size.is_finite() && size > 0.0 { size } else { 16.0 }
+                }
+                .None => 16.0,
+            }
+        }
+    }
+    let font_weight: u16 = match style.font_weight() {
+        .Some(value) => value,
+        .None => match t.attribute(element, "font-weight") {
+            .Some(raw) => {
+                let value = ascii_lower(raw.trim())
+                if value == "bold" {
+                    700
+                } else if value == "normal" {
+                    400
+                } else {
+                    (std.num.parse_u64(value) ?? 400).to_u16()
+                }
+            }
+            .None => 400,
+        },
+    }
+    let font_style_value: Option<str> = match style.font_style() {
+        .Some(value) => .Some(value),
+        .None => t.attribute(element, "font-style"),
+    }
+    let italic = match font_style_value {
+        .Some(value) => {
+            eq_ignore_ascii_case(value, "italic") || eq_ignore_ascii_case(value, "oblique")
+        }
+        .None => false,
+    }
+    let letter_spacing: f32 = match style.letter_spacing() {
+        .Some(value) => value,
+        .None => match parse_length(t.attribute(element, "letter-spacing"), 0.0) {
+            .Some(value) => value,
+            .None => 0.0,
+        },
+    }
+    let text_length: Option<f32> =
+        match parse_length(t.attribute(element, "textLength"), 0.0) {
+            .Some(value) => if value.is_finite() && value >= 0.0 { .Some(value) } else { .None },
+            .None => .None,
+        }
+    let spacing_and_glyphs = match t.attribute(element, "lengthAdjust") {
+        .Some(value) => eq_ignore_ascii_case(value.trim(), "spacingAndGlyphs"),
+        .None => false,
+    }
+    let element_opacity = match parse_opacity_attribute(t, element, "opacity") {
+        .Some(value) => value,
+        .None => 1.0,
+    }
+    let opacity = group_opacity * element_opacity
+    let spec = TextSpec {
+        text,
+        x,
+        y,
+        dx,
+        dy,
+        segments,
+        anchor,
+        font_family,
+        font_size,
+        font_weight,
+        italic,
+        letter_spacing,
+        fill: style.fill,
+        fill_opacity: style.fill_opacity,
+        stroke: style.stroke,
+        stroke_opacity: style.stroke_opacity,
+        stroke_width: style.stroke_width,
+        opacity: f32_clamp(opacity, 0.0, 1.0),
+        transform,
+        bbox: (0.0, 0.0, 0.0, 0.0),
+        text_path,
+        text_length,
+        spacing_and_glyphs,
+    }
+    spec.bbox = spec.local_bbox(b.fonts)
+    b.texts.push(spec)
+}
+
+// Strips every leading `#` (Rust `trim_start_matches('#')`).
+fn trim_start_hash(s: str) -> str {
+    let start = 0
+    while start < s.len() && s.byte(start) == '#' {
+        start += 1
+    }
+    own_slice(s, start, s.len())
+}
+
+// Concatenates the element's text content and records positioned `<tspan>`
+// children met on the way (document order).
+fn collect_positioned_text(
+    t: XmlDoc,
+    element: u64,
+    mut out: str,
+    mut char_count: u64,
+    mut segments: Vec<TextSegment>,
+) {
+    for child in t.nodes[element].children {
+        match child {
+            .Text(text) => {
+                out.push_str(text)
+                char_count += scalar_count(text)
+            }
+            .Element(child_id) => {
+                if t.local_name_lower(child_id) == "tspan" {
+                    let segment = TextSegment {
+                        start: char_count,
+                        x: coordinate_list(t, child_id, "x"),
+                        y: coordinate_list(t, child_id, "y"),
+                        dx: coordinate_list(t, child_id, "dx"),
+                        dy: coordinate_list(t, child_id, "dy"),
+                    }
+                    if segment.x.len() > 0
+                        || segment.y.len() > 0
+                        || segment.dx.len() > 0
+                        || segment.dy.len() > 0
+                    {
+                        segments.push(segment)
+                    }
+                }
+                collect_positioned_text(t, child_id, mut out, mut char_count, mut segments)
+            }
+        }
+    }
+}
+
+// Parses a whitespace/comma-separated coordinate list (`x`, `y`, `dx`, `dy`).
+fn coordinate_list(t: XmlDoc, element: u64, name: str) -> Vec<f32> {
+    let raw = match t.attribute(element, name) {
+        .Some(raw) => raw,
+        .None => return [],
+    }
+    let out: Vec<f32> = []
+    for part in split_on_bytes(raw, ", \t\n\r") {
+        match parse_length(.Some(part.trim()), 1.0) {
+            .Some(value) => {
+                if value.is_finite() {
+                    out.push(value)
+                }
+            }
+            .None => {}
+        }
+    }
+    out
+}
+
+// Concatenates the text content of an element (including nested tspans).
+fn collect_text(t: XmlDoc, element: u64, mut out: str) {
+    for child in t.nodes[element].children {
+        match child {
+            .Text(text) => out.push_str(text),
+            .Element(child_id) => collect_text(t, child_id, mut out),
+        }
+    }
+}

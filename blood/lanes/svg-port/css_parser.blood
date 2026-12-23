@@ -1,0 +1,240 @@
+namespace megi_svg
+
+// Minimal CSS subset parser for inline SVG `<style>` elements.
+// Ported from crates/svg/src/css/parser.rs.
+
+// Parses a stylesheet into rules, skipping unsupported/invalid constructs.
+pub fn parse_stylesheet(text: str) -> Vec<StyleRule> {
+    if text.len() > MAX_STYLESHEET_BYTES {
+        return []
+    }
+    let stripped = strip_comments(text)
+    let rules: Vec<StyleRule> = []
+    let position = 0
+    let order = 0
+    while position < stripped.len() && rules.len() < MAX_RULES {
+        while position < stripped.len() && is_ascii_whitespace_byte(stripped.byte(position)) {
+            position += 1
+        }
+        if position >= stripped.len() {
+            break
+        }
+        // At-rules: skip the whole block (not supported in this subset).
+        if stripped.byte(position) == '@' {
+            position = skip_block(stripped, position)
+            continue
+        }
+        let selector_start = position
+        let block_start: Option<u64> = .None
+        while position < stripped.len() {
+            if stripped.byte(position) == '{' {
+                block_start = .Some(position)
+                break
+            }
+            if stripped.byte(position) == '}' || stripped.byte(position) == ';' {
+                break
+            }
+            position += 1
+        }
+        let start = match block_start {
+            .Some(start) => start,
+            .None => {
+                position += 1
+                continue
+            },
+        }
+        let selector_text = stripped[selector_start..start].trim()
+        let block_end = find_block_end(stripped, start + 1)
+        let declaration_text = stripped[start + 1..block_end]
+        position = min_u64(block_end + 1, stripped.len())
+        if selector_text.len() == 0 || selector_text.len() > 2048 {
+            continue
+        }
+        let selectors: Vec<Selector> = []
+        for raw in selector_text.split(",") {
+            if selectors.len() >= MAX_SELECTORS_PER_RULE {
+                break
+            }
+            match parse_selector(raw) {
+                .Some(selector) => selectors.push(selector),
+                .None => {}
+            }
+        }
+        if selectors.len() == 0 {
+            continue
+        }
+        let declarations = parse_declarations(declaration_text)
+        if declarations.len() == 0 {
+            continue
+        }
+        rules.push(StyleRule { selectors, declarations, order })
+        order += 1
+    }
+    rules
+}
+
+// Parses a `style="..."` attribute into declarations.
+pub fn parse_declarations(text: str) -> Vec<Declaration> {
+    let declarations: Vec<Declaration> = []
+    for raw in text.split(";") {
+        if declarations.len() >= MAX_DECLARATIONS_PER_RULE {
+            break
+        }
+        let pair = match split_once(raw, ":") {
+            .Some(pair) => pair,
+            .None => continue,
+        }
+        let (name_raw, value_raw) = pair
+        let name = ascii_lower(name_raw.trim())
+        let value = value_raw.trim()
+        if name.len() == 0 || value.len() == 0 {
+            continue
+        }
+        declarations.push(Declaration { name, value: value.clone() })
+    }
+    declarations
+}
+
+fn parse_selector(raw: str) -> Option<Selector> {
+    // Selectors L4 §4.2: whitespace is a descendant combinator, `>` a child
+    // combinator. The relation is kept with each compound.
+    let parts: Vec<SelectorPart> = []
+    let pending = Combinator.Descendant
+    let start = 0
+    let index = 0
+    while index <= raw.len() {
+        let separator = index == raw.len()
+            || is_ascii_whitespace_byte(raw.byte(index))
+            || raw.byte(index) == '>'
+        if separator {
+            if index > start {
+                if parts.len() >= MAX_SELECTOR_PARTS {
+                    // Fail closed: reject over-long selectors instead of truncating.
+                    return .None
+                }
+                let compound = match parse_simple_selector(raw[start..index]) {
+                    .Some(compound) => compound,
+                    .None => return .None,
+                }
+                parts.push(SelectorPart { compound, combinator: pending })
+                pending = Combinator.Descendant
+            }
+            if index < raw.len() && raw.byte(index) == '>' {
+                if pending == Combinator.Child {
+                    return .None // `>>` is not a valid combinator.
+                }
+                pending = Combinator.Child
+            }
+            start = index + 1
+        }
+        index += 1
+    }
+    if parts.len() == 0 {
+        return .None
+    }
+    .Some(Selector { parts })
+}
+
+fn parse_simple_selector(raw: str) -> Option<SimpleSelector> {
+    let index = 0
+    let tag: Option<str> = .None
+    let id: Option<str> = .None
+    let classes: Vec<str> = []
+    if raw.len() > 0 && raw.byte(0) == '*' {
+        index += 1
+    } else if raw.len() > 0
+        && (is_ascii_alphabetic(raw.byte(0).to_u32()) || raw.byte(0) == '_' || raw.byte(0) == '-')
+    {
+        let start = index
+        while index < raw.len()
+            && (is_ascii_alphanumeric(raw.byte(index).to_u32())
+                || raw.byte(index) == '_'
+                || raw.byte(index) == '-')
+        {
+            index += 1
+        }
+        tag = .Some(ascii_lower(raw[start..index]))
+    }
+    while index < raw.len() {
+        let marker = raw.byte(index)
+        if marker != '.' && marker != '#' {
+            return .None
+        }
+        index += 1
+        let start = index
+        while index < raw.len()
+            && (is_ascii_alphanumeric(raw.byte(index).to_u32())
+                || raw.byte(index) == '_'
+                || raw.byte(index) == '-')
+        {
+            index += 1
+        }
+        if start == index {
+            return .None
+        }
+        let name = raw[start..index].clone()
+        if marker == '#' {
+            if id is .Some(_) {
+                return .None
+            }
+            id = .Some(name)
+        } else {
+            classes.push(name)
+        }
+    }
+    if tag is .None && id is .None && classes.len() == 0 {
+        return .None
+    }
+    .Some(SimpleSelector { tag, id, classes })
+}
+
+fn strip_comments(text: str) -> str {
+    let result = ""
+    let position = 0
+    while position < text.len() {
+        if text.byte(position) == '/' && position + 1 < text.len() && text.byte(position + 1) == '*'
+        {
+            position += 2
+            while position + 1 < text.len()
+                && !(text.byte(position) == '*' && text.byte(position + 1) == '/')
+            {
+                position += 1
+            }
+            position = min_u64(position + 2, text.len())
+        } else {
+            let width = char_len_at(text, position)
+            result.push(text[position..position + width])
+            position += width
+        }
+    }
+    result
+}
+
+fn find_block_end(text: str, start: u64) -> u64 {
+    let depth = 1
+    let position = start
+    while position < text.len() {
+        if text.byte(position) == '{' {
+            depth += 1
+        } else if text.byte(position) == '}' {
+            depth -= 1
+            if depth == 0 {
+                return position
+            }
+        }
+        position += 1
+    }
+    text.len()
+}
+
+fn skip_block(text: str, start: u64) -> u64 {
+    let position = start
+    while position < text.len() && text.byte(position) != '{' && text.byte(position) != ';' {
+        position += 1
+    }
+    if position < text.len() && text.byte(position) == '{' {
+        find_block_end(text, position + 1) + 1
+    } else {
+        position + 1
+    }
+}

@@ -1,0 +1,262 @@
+namespace megi_html
+
+// Speculative preload scanning (WHATWG HTML §13.2.7).
+// Ported from crates/html/src/preload.rs.
+//
+// The oracle implements `Iterator`; Blood exposes `next_resource()` and the
+// tests drain it into a Vec (NOTES.md).
+
+// Maximum number of subresources a single scan reports.
+pub const MAX_PRELOAD_RESOURCES: u64 = 1024
+// Maximum bytes kept for one discovered URL (or <base href> value).
+pub const MAX_PRELOAD_URL_BYTES: u64 = 8192
+
+@derive(Copy, Eq)
+pub enum PreloadResourceKind {
+    Script,
+    Stylesheet,
+    Image,
+}
+
+@derive(Eq)
+pub struct PreloadResource {
+    pub kind: PreloadResourceKind,
+    pub url: str,
+    pub base_href: Option<str>,
+    pub crossorigin: bool,
+}
+
+pub struct PreloadScanner {
+    tokenizer: Tokenizer,
+    template_depth: u64,
+    base_href: Option<str>,
+    base_seen: bool,
+    // `(base, "cors:url")` identity, flattened into one key string.
+    seen: Set<str>,
+    batch: Vec<Token>,
+    finished: bool,
+}
+
+pub fn PreloadScanner.new(input: str) -> PreloadScanner {
+    PreloadScanner {
+        tokenizer: Tokenizer.from_str_input(input, TokenizerConfig.default()),
+        template_depth: 0,
+        base_href: .None,
+        base_seen: false,
+        seen: Set.new<str>(),
+        batch: [],
+        finished: false,
+    }
+}
+
+// <base href> in effect at the current scan position, if any.
+pub fn PreloadScanner.base_href(s: PreloadScanner) -> Option<str> {
+    s.base_href.clone()
+}
+
+pub fn PreloadScanner.next_resource(mut s: PreloadScanner) -> Option<PreloadResource> {
+    if s.finished {
+        return .None
+    }
+    loop {
+        let before = s.tokenizer.tokens.len()
+        s.tokenizer.step()
+        if s.tokenizer.tokens.len() == before {
+            continue
+        }
+        let batch: Vec<Token> = []
+        let i = before
+        while i < s.tokenizer.tokens.len() {
+            batch.push(s.tokenizer.tokens[i].clone())
+            i += 1
+        }
+        s.tokenizer.tokens.truncate(before)
+        let found: Option<PreloadResource> = .None
+        for token in batch {
+            if token == Token.Eof {
+                s.finished = true
+                break
+            }
+            let resource = s.handle_token(token)
+            if found.is_none() {
+                found = resource
+            }
+        }
+        if s.finished || found.is_some() {
+            return found
+        }
+    }
+}
+
+// Drains the scanner (Rust `collect()` in the tests).
+pub fn PreloadScanner.collect_all(mut s: PreloadScanner) -> Vec<PreloadResource> {
+    let out: Vec<PreloadResource> = []
+    while true {
+        match s.next_resource() {
+            .Some(resource) => out.push(resource),
+            .None => break,
+        }
+    }
+    out
+}
+
+fn PreloadScanner.handle_token(
+    mut s: PreloadScanner,
+    token: Token,
+) -> Option<PreloadResource> {
+    match token {
+        .StartTag { name, attributes, .. } => {
+            if name == "template" {
+                s.template_depth = megi_core.sat_add(s.template_depth, 1)
+            }
+            let resource = if s.template_depth == 0 {
+                s.start_tag_resource(name.clone(), attributes.clone())
+            } else {
+                Option.None
+            }
+            s.switch_text_state(name)
+            resource
+        }
+        .EndTag { name, .. } => {
+            if name == "template" {
+                s.template_depth = megi_core.sat_sub(s.template_depth, 1)
+            }
+            Option.None
+        }
+        _ => Option.None,
+    }
+}
+
+fn PreloadScanner.start_tag_resource(
+    mut s: PreloadScanner,
+    name: str,
+    attributes: Vec<(str, str)>,
+) -> Option<PreloadResource> {
+    if name == "base" {
+        // §4.2.4: only the first <base href> sets the document base URL.
+        if !s.base_seen {
+            match preload_attribute(attributes, "href") {
+                .Some(href) => {
+                    s.base_seen = true
+                    let href = trim_ascii_ws(href)
+                    if !href.is_empty() && href.len() <= MAX_PRELOAD_URL_BYTES {
+                        s.base_href = .Some(href.clone())
+                    }
+                }
+                .None => {}
+            }
+        }
+        Option.None
+    } else if name == "script" {
+        match preload_attribute(attributes.clone(), "src") {
+            .Some(src) => {
+                let explicit = has_attr_name_ci(attributes.clone(), "crossorigin")
+                let is_module = false
+                for i in 0..attributes.len() {
+                    if std.text.eq_ignore_ascii_case(attributes[i].0, "type")
+                        && std.text.eq_ignore_ascii_case(attributes[i].1, "module")
+                    {
+                        is_module = true
+                    }
+                }
+                s.discover(PreloadResourceKind.Script, src, explicit || is_module)
+            }
+            .None => Option.None,
+        }
+    } else if name == "link" {
+        let stylesheet = false
+        for i in 0..attributes.len() {
+            if std.text.eq_ignore_ascii_case(attributes[i].0, "rel") {
+                for token in megi_core.split_ascii_whitespace(attributes[i].1.clone()) {
+                    if std.text.eq_ignore_ascii_case(token, "stylesheet") {
+                        stylesheet = true
+                    }
+                }
+            }
+        }
+        if stylesheet {
+            match preload_attribute(attributes, "href") {
+                .Some(href) => s.discover(PreloadResourceKind.Stylesheet, href, false),
+                .None => Option.None,
+            }
+        } else {
+            Option.None
+        }
+    } else if name == "img" {
+        match preload_attribute(attributes, "src") {
+            .Some(src) => s.discover(PreloadResourceKind.Image, src, false),
+            .None => Option.None,
+        }
+    } else {
+        Option.None
+    }
+}
+
+fn PreloadScanner.discover(
+    mut s: PreloadScanner,
+    kind: PreloadResourceKind,
+    url: str,
+    crossorigin: bool,
+) -> Option<PreloadResource> {
+    let url = trim_ascii_ws(url)
+    if url.is_empty() || url.len() > MAX_PRELOAD_URL_BYTES || s.seen.len() >= MAX_PRELOAD_RESOURCES
+    {
+        return .None
+    }
+    let base = match s.base_href.clone() {
+        .Some(b) => b,
+        .None => "",
+    }
+    let cors = if crossorigin { "1" } else { "0" }
+    let key = "${base}\u{0}${cors}:${url}"
+    if !s.seen.insert(key) {
+        return .None
+    }
+    Option.Some(PreloadResource {
+        kind: kind,
+        url: url.clone(),
+        base_href: s.base_href.clone(),
+        crossorigin: crossorigin,
+    })
+}
+
+// Mirrors the tree builder's text-mode switches (§13.2.6.4.4, §13.2.6.4.7).
+fn PreloadScanner.switch_text_state(mut s: PreloadScanner, name: str) {
+    if name == "script" {
+        s.tokenizer.state = TokenizerState.ScriptData
+    } else if name == "style"
+        || name == "xmp"
+        || name == "iframe"
+        || name == "noembed"
+        || name == "noframes"
+    {
+        s.tokenizer.state = TokenizerState.Rawtext
+    } else if name == "title" || name == "textarea" {
+        s.tokenizer.state = TokenizerState.Rcdata
+    } else if name == "plaintext" {
+        s.tokenizer.state = TokenizerState.Plaintext
+    }
+}
+
+// First attribute with `name`, ASCII case-insensitively.
+fn preload_attribute(attributes: Vec<(str, str)>, name: str) -> Option<str> {
+    for i in 0..attributes.len() {
+        if std.text.eq_ignore_ascii_case(attributes[i].0, name) {
+            return .Some(attributes[i].1.clone())
+        }
+    }
+    Option.None
+}
+
+// Trims ASCII whitespace only (Rust `str::trim_ascii`).
+fn trim_ascii_ws(s: str) -> str {
+    let start = 0
+    while start < s.len() && is_ascii_whitespace(s.byte(start).to_u32()) {
+        start += 1
+    }
+    let end = s.len()
+    while end > start && is_ascii_whitespace(s.byte(end - 1).to_u32()) {
+        end -= 1
+    }
+    s[start..end].clone()
+}

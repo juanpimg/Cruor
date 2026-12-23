@@ -1,0 +1,155 @@
+namespace megi
+
+// HTML presentational hints (WHATWG HTML "Rendering"): legacy attributes
+// mapped onto the Style subset at the lowest author priority - after the UA
+// sheet and before every author rule - exactly like the spec's
+// "presentational hints" origin.
+//
+// Supported: body bgcolor/text/link, table/tbody/thead/tfoot/tr/td/th
+// bgcolor, table/td/th width and height, table border and cellpadding,
+// td/th/tr/p/div/h1-h6/hr align, img width/height, font color/size/face and
+// <center>.
+//
+// Not representable in today's Style (documented, not silently wrong):
+// cellspacing (border-spacing), valign (vertical-align), img/table align=left
+// or right (float), and the vlink/alink colours (no visited/hover state).
+
+fn hint_color(v: str) -> Option<Color> {
+    parse_color(v.trim())
+}
+
+// HTML dimension attributes are px or a percentage of the containing block.
+fn hint_dimension(mut s: Style, v: str, is_width: bool, ctx: UnitCtx) {
+    let t = v.trim()
+    if t.len() == 0 { return }
+    if t.ends_with("%") {
+        let pct = std.num.parse_u64(t[0..t.len() - 1]) ?? 0
+        if is_width { s.width = 0; s.width_pct = pct } else { s.height = 0; s.height_pct = pct }
+    } else {
+        let px = parse_len_ctx(t, s.font_size, ctx)
+        if is_width { s.width = px; s.width_pct = 0 } else { s.height = px; s.height_pct = 0 }
+    }
+}
+
+fn hint_align(mut s: Style, v: str) {
+    let t = ascii_lower(v.trim())
+    if t == "center" { s.text_align = .Center }
+    else if t == "right" { s.text_align = .Right }
+    else if t == "left" { s.text_align = .Left }
+    // justify is unsupported by layout; leave the inherited alignment.
+}
+
+fn hint_bgcolor(mut s: Style, d: Dom, node: u64) {
+    if d.attr(node, "bgcolor") is .Some(v) {
+        if hint_color(v) is .Some(c) { s.background = c }
+    }
+}
+
+fn ancestor_tag(d: Dom, node: u64, tag: str) -> u64 {
+    let cur = d.parent(node)
+    while cur != NO_PARENT {
+        if d.kind(cur) == .Element && d.tag(cur) == tag { return cur }
+        cur = d.parent(cur)
+    }
+    NO_PARENT
+}
+
+// <font size=N> is an index into a fixed scale: 1..7 map to the CSS absolute
+// size keywords; +N/-N step from the default 3 (medium). Clamped to 1..7.
+fn font_size_attr(v: str) -> u64 {
+    let base: u64 = 3
+    let n: u64 = 3
+    if v.len() > 0 && (v.byte(0) == 43 || v.byte(0) == 45) {
+        let delta = std.num.parse_u64(v[1..]) ?? 0
+        if v.byte(0) == 45 {
+            n = if delta >= base { 1 } else { base - delta }
+        } else {
+            n = base + delta
+        }
+    } else {
+        n = std.num.parse_u64(v) ?? base
+    }
+    if n < 1 { n = 1 }
+    if n > 7 { n = 7 }
+    if n == 1 { 10 } else if n == 2 { 13 } else if n == 3 { 16 } else if n == 4 { 18 }
+    else if n == 5 { 24 } else if n == 6 { 32 } else { 48 }
+}
+
+fn border_attr_width(v: str) -> u64 {
+    let n = std.num.parse_u64(v.trim()) ?? 0
+    if n == 0 { 0 } else if n == 1 { 1 } else { n }
+}
+
+pub fn apply_presentational(mut s: Style, d: Dom, node: u64, ctx: UnitCtx) {
+    let tag = ascii_lower(d.tag(node))
+
+    if tag == "body" {
+        hint_bgcolor(mut s, d, node)
+        if d.attr(node, "text") is .Some(v) {
+            if hint_color(v) is .Some(c) { s.color = c }
+        }
+    }
+
+    // body[link] colours unvisited anchors (there is no visited state here).
+    if tag == "a" {
+        let body = ancestor_tag(d, node, "body")
+        if body != NO_PARENT {
+            if d.attr(body, "link") is .Some(v) {
+                if hint_color(v) is .Some(c) { s.color = c }
+            }
+        }
+    }
+
+    if tag == "center" {
+        s.display = .Block
+        s.text_align = .Center
+    }
+
+    if tag == "font" {
+        if d.attr(node, "color") is .Some(v) {
+            if hint_color(v) is .Some(c) { s.color = c }
+        }
+        if d.attr(node, "face") is .Some(v) { s.font_family = parse_font_family(v) }
+        if d.attr(node, "size") is .Some(v) { s.font_size = font_size_attr(v.trim()) }
+    }
+
+    if tag == "img" {
+        if d.attr(node, "width") is .Some(v) { hint_dimension(mut s, v, true, ctx) }
+        if d.attr(node, "height") is .Some(v) { hint_dimension(mut s, v, false, ctx) }
+    }
+
+    if tag == "table" {
+        if d.attr(node, "width") is .Some(v) { hint_dimension(mut s, v, true, ctx) }
+        if d.attr(node, "height") is .Some(v) { hint_dimension(mut s, v, false, ctx) }
+        hint_bgcolor(mut s, d, node)
+        if d.attr(node, "border") is .Some(v) { s.border = Edges.all(border_attr_width(v)) }
+        if d.attr(node, "align") is .Some(v) { hint_align(mut s, v) }
+    }
+
+    if tag == "thead" || tag == "tbody" || tag == "tfoot" || tag == "tr" || tag == "td" || tag == "th" {
+        hint_bgcolor(mut s, d, node)
+        if d.attr(node, "align") is .Some(v) { hint_align(mut s, v) }
+    }
+
+    if tag == "td" || tag == "th" {
+        if d.attr(node, "width") is .Some(v) { hint_dimension(mut s, v, true, ctx) }
+        if d.attr(node, "height") is .Some(v) { hint_dimension(mut s, v, false, ctx) }
+        let tbl = ancestor_tag(d, node, "table")
+        if tbl != NO_PARENT {
+            // cellpadding is the cell inset; cellspacing has no Style field.
+            if d.attr(tbl, "cellpadding") is .Some(v) {
+                s.padding = Edges.all(parse_len_ctx(v.trim(), s.font_size, ctx))
+            }
+            if d.attr(tbl, "border") is .Some(v) {
+                if border_attr_width(v) > 0 && s.border.horizontal() == 0 {
+                    s.border = Edges.all(1)
+                }
+            }
+        }
+    }
+
+    if tag == "p" || tag == "div" || tag == "h1" || tag == "h2" || tag == "h3"
+        || tag == "h4" || tag == "h5" || tag == "h6" || tag == "hr" {
+        if d.attr(node, "align") is .Some(v) { hint_align(mut s, v) }
+    }
+}

@@ -1,0 +1,276 @@
+namespace js
+
+// Regression tests for the conformance fixes made while running test262
+// (see CONFORMANCE.md). One test per fixed bug class.
+
+// --- the Error family (bootstrap.blood) ---
+
+test "errors are constructors with prototype chains" {
+    assert eval_text("new TypeError('x').name") == "TypeError"
+    assert eval_bool("new TypeError('x') instanceof TypeError")
+    assert eval_bool("new TypeError('x') instanceof Error")
+    assert eval_text("new RangeError('y').message") == "y"
+    assert eval_text("Error('z').toString()") == "Error: z"
+}
+
+test "engine errors carry a constructor name" {
+    let ix = run("'x'.repeat(-1)")
+    assert ix.error is .Some(_)
+    assert error_field(ix, "name") == "RangeError"
+}
+
+// --- identifiers and scope ---
+
+test "unresolved identifier throws ReferenceError" {
+    let ix = run("missing")
+    assert ix.error is .Some(_)
+    assert error_field(ix, "name") == "ReferenceError"
+    // typeof is the exception: it must not throw.
+    assert eval_text("typeof missing") == "undefined"
+}
+
+test "multi declarator var declares every name" {
+    assert eval_number("var a = 1, b = 2; a + b") == 3.0
+    assert eval_number("function f() { var a = 1, b = 2; return a + b } f()") == 3.0
+}
+
+test "named function expression can recurse" {
+    assert eval_number("(function f(n) { return n <= 1 ? 1 : n * f(n - 1) })(5)") == 120.0
+}
+
+// --- prototypes, calls and constructors ---
+
+test "prototype chain drives instanceof" {
+    assert eval_bool("function A() {} function B() {} B.prototype = Object.create(A.prototype); B.prototype.constructor = B; (new B()) instanceof B")
+    assert eval_bool("function A() {} function B() {} B.prototype = Object.create(A.prototype); B.prototype.constructor = B; (new B()) instanceof A")
+    assert eval_bool("[1] instanceof Array")
+}
+
+test "apply and call forward this and arguments" {
+    assert eval_number("var got = 0; (function () { got = arguments.length }).apply(null, [1, 2]); got") == 2.0
+    assert eval_text("function f(a) { return this.x + a } f.call({x: 1}, 2)") == "3"
+}
+
+test "bind fixes this and leading arguments" {
+    assert eval_number("var f = function (a, b) { return this.x + a + b }; f.bind({x: 1}, 2)(3)") == 6.0
+    assert eval_bool("Function.prototype.call.bind(Object.prototype.hasOwnProperty)({a: 1}, 'a')")
+}
+
+test "Function constructor builds a callable function" {
+    assert eval_number("var f = new Function('a', 'b', 'return a + b'); f(2, 3)") == 5.0
+}
+
+// --- literals ---
+
+test "array elisions count holes" {
+    assert eval_number("[,,,,,].length") == 5.0
+    assert eval_number("[1,2,,4,5].length") == 5.0
+    assert eval_number("[4,5,,,,].length") == 5.0
+    assert eval_number("[1,].length") == 1.0
+}
+
+test "object spread copies own enumerable properties" {
+    assert eval_bool("({...{a: 1}}).hasOwnProperty('a')")
+    assert eval_number("Object.keys({...{a: 1}}).length") == 1.0
+    assert eval_number("({...{a: 1}, b: 2}).b") == 2.0
+}
+
+test "object spread invokes getters" {
+    assert eval_number("var o = { get x() { return 7 } }; ({...o}).x") == 7.0
+}
+
+test "symbol keys are unique and hidden from Object.keys" {
+    assert is_symbol_key(symbol_key(3))
+    assert symbol_key(3) != symbol_key(4)
+    assert eval_number("var s = Symbol('s'); var o = {a: 1}; o[s] = 2; Object.keys(o).length") == 1.0
+}
+
+test "tagged templates receive cooked strings and substitutions" {
+    assert eval_text(r#"function tag(s, v) { return s[0] + v + s[1] } tag`a${1}b`"#) == "a1b"
+    assert eval_bool("function t(s) { return s.raw !== undefined } t`x`")
+}
+
+// --- numbers ---
+
+test "negative zero keeps its sign" {
+    assert eval_bool("1 / -0 === -Infinity")
+    assert eval_bool("1 / (-0 + -0) === -Infinity")
+    assert eval_bool("1 / (0 + -0) === Infinity")
+}
+
+test "NaN is falsy" {
+    assert eval_text("NaN && 1") == "NaN"
+    assert eval_bool("isNaN(NaN && 1)")
+}
+
+test "Number statics exist" {
+    assert eval_bool("Number.POSITIVE_INFINITY === Infinity")
+    assert eval_bool("Number.NEGATIVE_INFINITY === -Infinity")
+    assert eval_bool("isNaN(Number.NaN)")
+}
+
+// --- conversion and evaluation ---
+
+test "addition calls valueOf on objects" {
+    assert eval_number("({valueOf: function () { return 1 }}) + 1") == 2.0
+    assert eval_text("new Boolean(true) + true") == "2"
+}
+
+test "void yields undefined" {
+    assert eval_text("void 0") == "undefined"
+    assert eval_number("var x = 0; void (x = 2); x") == 2.0
+}
+
+test "direct eval sees locals, indirect eval sees globals" {
+    assert eval_text("var a = 'global'; function f() { var a = 'local'; return eval('a') } f()") == "local"
+    assert eval_text("var a = 'global'; function f() { var a = 'local'; return eval?.('a') } f()") == "global"
+}
+
+// --- parse errors ---
+
+test "invalid syntax is reported at parse time" {
+    assert parse_error("a?.b = 1") is .Some(_)
+    assert parse_error("a?.b++") is .Some(_)
+    assert parse_error("a?.b`x`") is .Some(_)
+    assert parse_error("1 +") is .Some(_)
+    assert parse_error("var x = 1; x + 1") is .None
+}
+
+// --- BigInt (bigint.blood) ---
+
+test "bigint literals and typeof" {
+    assert eval_text("typeof 0n") == "bigint"
+    assert eval_text("0x10n") == "16"
+    assert eval_text("0b101n") == "5"
+    assert eval_text("0o17n") == "15"
+    assert eval_text("123456789000000000000000n") == "123456789000000000000000"
+    assert eval_text("typeof Object(1n)") == "object"
+}
+
+test "bigint equality is by value" {
+    assert eval_bool("0n === 0n")
+    assert eval_bool("0x1234n === 4660n")
+    assert eval_bool("!(0n === 1n)")
+    assert eval_bool("!(0n === 0)")
+    assert eval_bool("!(0n === '0')")
+    assert eval_bool("!(-0n === 0)")
+}
+
+test "bigint arithmetic is exact" {
+    assert eval_bool("0xFEDCBA9876543210n + 0xFEDCBA9876543210n === 0x1FDB97530ECA86420n")
+    assert eval_bool("-0x1n + -0x1n === -0x2n")
+    assert eval_bool("(10n - 3n) === 7n")
+    assert eval_bool("(123456789n * 987654321n) === 121932631112635269n")
+    assert eval_bool("(10n / 3n) === 3n")
+    assert eval_bool("(10n % 3n) === 1n")
+    assert eval_bool("(-7n / 2n) === -3n")
+    assert eval_bool("(-7n % 2n) === -1n")
+}
+
+test "mixing bigint and number is a TypeError" {
+    let ix = run("1n + 1")
+    assert ix.error is .Some(_)
+    assert error_field(ix, "name") == "TypeError"
+    let ix2 = run("1n * 2")
+    assert error_field(ix2, "name") == "TypeError"
+    let ix3 = run("+1n")
+    assert error_field(ix3, "name") == "TypeError"
+}
+
+test "bigint string and boolean conversion" {
+    assert eval_text("1n + ''") == "1"
+    assert eval_text("'' + -5n") == "-5"
+    assert eval_text("0n ? 'y' : 'n'") == "n"
+    assert eval_text("1n ? 'y' : 'n'") == "y"
+    assert eval_text("BigInt(3)") == "3"
+    assert eval_text("BigInt('12')") == "12"
+    assert eval_text("BigInt(true)") == "1"
+}
+
+// --- generators (gen.blood) ---
+
+test "generator functions yield lazily" {
+    assert eval_text("function* g() { yield 1; yield 2 } var it = g(); it.next().value") == "1"
+    assert eval_text("function* g() { yield 1; yield 2 } var it = g(); it.next(); it.next().value") == "2"
+    assert eval_bool("function* g() { yield 1 } var it = g(); it.next(); it.next().done")
+    assert eval_text("function* g(x) { yield x + 1 } g(4).next().value") == "5"
+}
+
+test "generator objects are iterable" {
+    assert eval_text("[...function* g() { yield 1; yield 2; yield 3 }()].join(',')") == "1,2,3"
+    assert eval_text("var s = ''; for (var v of function* g() { yield 'a'; yield 'b' }()) { s += v } s") == "ab"
+    assert eval_text("function* g() { yield 1; yield 2 } var out = ''; for (var v of g()) { out += v } out") == "12"
+}
+
+test "generator next/return/throw" {
+    assert eval_bool("function* g() { yield 1; yield 2 } var it = g(); it.next(); it.return(9).done")
+    assert eval_text("function* g() { yield 1; yield 2 } var it = g(); it.next(); it.return(9).value") == "9"
+    assert eval_bool("function* g() { try { yield 1 } catch (e) { return 'caught' } } var it = g(); it.next(); it.throw('x').value === 'caught'")
+    assert eval_text("function* g() { var x = yield 1; yield x } var it = g(); it.next(); it.next(7).value") == "7"
+}
+
+test "yield star delegates" {
+    assert eval_text("function* inner() { yield 1; yield 2 } function* outer() { yield* inner(); yield 3 } [...outer()].join(',')") == "1,2,3"
+}
+
+// --- class expressions (interp_class.blood) ---
+
+test "class expressions" {
+    assert eval_text("(class Foo {}).name") == "Foo"
+    assert eval_text("(class {}).name") == ""
+    assert eval_bool("var C = class { x() { return 2 } }; new C().x() === 2")
+    assert eval_bool("class A { m() { return 1 } } var B = class extends A {}; new B().m() === 1")
+    assert eval_text("(class Foo {}?.name)") == "Foo"
+}
+
+// --- new.target and Reflect.construct (interp_call.blood) ---
+
+test "new.target is the constructor" {
+    assert eval_text("var r; function F() { r = new.target === F } new F(); r") == "true"
+    assert eval_text("var r; function F() { r = new.target === undefined } F(); r") == "true"
+    assert eval_text("var o = { m: function () { return new.target } }; o.m()") == "undefined"
+}
+
+test "Reflect.construct sets prototype and new.target" {
+    assert eval_text("var r; function Base() {} function Foo() { r = new.target === Base } Reflect.construct(Foo, [], Base); r") == "true"
+    assert eval_bool("function B() { this.x = 1 } function F() {} Reflect.construct(B, [], F) instanceof F")
+    assert eval_number("function B(a, b) { this.s = a + b } function F() {} Reflect.construct(B, [2, 3], F).s") == 5.0
+}
+
+// --- Proxy (proxy.blood) ---
+
+test "proxy get/set/has traps" {
+    assert eval_number("var hits = 0; var p = new Proxy({a: 1}, { get: function (t, k) { hits++; return t[k] } }); p.a + hits") == 2.0
+    assert eval_text("var p = new Proxy({}, { set: function (t, k, v) { t[k] = v * 2; return true } }); p.x = 5; p.x") == "10"
+    assert eval_bool("var p = new Proxy({a: 1}, { has: function (t, k) { return k === 'a' } }); 'a' in p")
+    assert eval_bool("var p = new Proxy({}, {}); p.z === undefined")
+}
+
+test "typeof proxy follows the target and survives revoke" {
+    assert eval_text("typeof new Proxy({}, {})") == "object"
+    assert eval_text("typeof new Proxy(function () {}, {})") == "function"
+    assert eval_text("var r = Proxy.revocable({}, {}); r.revoke(); typeof r.proxy") == "object"
+    assert eval_text("var r = Proxy.revocable(function () {}, {}); r.revoke(); typeof r.proxy") == "function"
+}
+
+// --- [NoIn] grammar variants (parser.blood) ---
+
+test "in is rejected in a for-loop head" {
+    assert parse_error("for (true ? 0 : 0 in {}; false; ) ;") is .Some(_)
+    assert parse_error("for ('' in {} ? 0 : 0; false; ) ;") is .Some(_)
+    // Parenthesized and middle-branch uses stay legal.
+    assert parse_error("for ((0 in {}); false; ) ;") is .None
+    assert parse_error("for (true ? '' in {} : 0; false; ) ;") is .None
+}
+
+test "bigint comparisons and conversions" {
+    assert eval_bool("1n < 2n")
+    assert eval_bool("1n < 2")
+    assert eval_bool("2n > 1")
+    assert eval_bool("1n <= 1")
+    assert eval_bool("1n == 1")
+    assert eval_bool("1n == '1'")
+    assert eval_bool("0n == ''")
+    assert eval_bool("!(1n == 2)")
+    assert eval_number("Number(3n)") == 3.0
+}

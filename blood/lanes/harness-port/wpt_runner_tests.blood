@@ -1,0 +1,83 @@
+namespace megi_harness
+
+// Tests for wpt_runner.blood: script/id extraction, result shaping and fixture
+// planning. Executing the fixtures needs megi_html + megi_js and is the
+// documented seam.
+
+test "extracts only inline classic scripts" {
+    let html = "\n          <script src=\"/resources/testharness.js\"></script>\n          <script type=\"text/plain\">ignored()</script>\n          <script>test(function() { assert_true(true); }, \"real\")</script>\n        "
+    let scripts = inline_scripts(html)
+    assert scripts.len() == 1
+    assert scripts[0] == "test(function() { assert_true(true); }, \"real\")"
+}
+
+test "extracts module scripts and skips unknown types" {
+    let html = "<script type=\"module\">m()</script><script type=\"application/javascript\">a()</script><script type=\"text/template\">t()</script>"
+    let scripts = inline_scripts(html)
+    assert scripts.len() == 2
+    assert scripts[0] == "m()"
+    assert scripts[1] == "a()"
+}
+
+test "element ids are sorted and deduplicated" {
+    let html = "<div id=\"b\"></div><span id='a'></span><p id=\"b\"><i id='c'>"
+    assert element_ids(html) == ["a", "b", "c"]
+    assert element_ids("no ids here") == []
+}
+
+test "finalize gives repeated names a deterministic suffix" {
+    let raw: Vec<RawResult> = [
+        RawResult { name: "same", status: "PASS".clone(), message: "".clone() },
+        RawResult { name: "same", status: "FAIL".clone(), message: "boom".clone() },
+        RawResult { name: "other", status: "PASS".clone(), message: "".clone() },
+    ]
+    let results = finalize_raw_results("fixture.html".clone(), raw)?
+    assert results.len() == 3
+    assert results[0].name == "same"
+    assert results[1].name == "same #2"
+    assert results[2].name == "other"
+    assert results[1].message == "boom"
+    assert results[1].display_name() == "fixture.html::same #2"
+}
+
+test "finalize rejects unknown statuses" {
+    let raw: Vec<RawResult> = [
+        RawResult { name: "x", status: "WAT".clone(), message: "".clone() },
+    ]
+    let ok = false
+    try {
+        let _ = finalize_raw_results("f.html".clone(), raw)?
+        ok = true
+    } catch {
+        HarnessError.Fixture { .. } => ok = false,
+        HarnessError.Json { .. } => ok = false,
+        HarnessError.Missing { .. } => ok = false,
+        HarnessError.Invalid { .. } => ok = false,
+    }
+    assert !ok
+}
+
+test "raw_result_from_json reads shim fields" {
+    let value = json_parse("{\"name\":\"sub\",\"status\":\"PASS\"}") ?? JsonValue.Null
+    let raw = raw_result_from_json(value)?
+    assert raw.name == "sub"
+    assert raw.status == "PASS"
+    assert raw.message == ""
+}
+
+test "plan_wpt_fixtures reads adopted fixtures through the fs capability" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("tests/wpt/html")?
+        std.sys.Fs.write(
+            "tests/wpt/MANIFEST.json",
+            std.bytes.of_str("[{\"path\":\"html/a.html\",\"dir\":\"html\",\"kind\":\"testharness\",\"subtest_count_expected\":2},{\"path\":\"resources/helper.js\",\"dir\":\"resources\",\"kind\":\"support\"}]"),
+        )?
+        std.sys.Fs.write("tests/wpt/html/a.html", std.bytes.of_str("<script>t()</script>"))?
+        let plans = plan_wpt_fixtures("", "html")?
+        assert plans.len() == 1
+        assert plans[0].fixture == "html/a.html"
+        assert plans[0].html == "<script>t()</script>"
+        assert expected_subtests("", "html")? == 2
+        assert adopted_dirs("")? == ["html"]
+    }
+}

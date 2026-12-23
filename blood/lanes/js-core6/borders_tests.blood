@@ -1,0 +1,187 @@
+namespace megi
+
+// Regression tests for border, table and image paint fidelity: shared
+// collapsed borders, single cell padding, image baseline alignment and the
+// Chrome-like broken-image placeholder.
+
+fn bt_layout(html: str) -> Layout {
+    let d = parse(html)
+    let styles = compute_all(d, [])
+    layout(d, styles, 800)
+}
+
+fn bt_paint(tree: Layout, width: u64) -> Canvas {
+    let c = Canvas.new(width, Layout.height(tree))
+    c.clear(Color.hex(0xFFFFFF))
+    paint(tree, mut c)
+    c
+}
+
+fn bt_channel(c: Canvas, x: u64, y: u64, k: u64) -> u8 {
+    let v = Canvas.view(c)
+    v[(y * Canvas.width(c) + x) * 4 + k]
+}
+
+// Near-black ink: the 1 px solid #000 borders, not antialiased text.
+fn bt_dark(c: Canvas, x: u64, y: u64) -> bool {
+    bt_channel(c, x, y, 0) < 100
+        && bt_channel(c, x, y, 1) < 100
+        && bt_channel(c, x, y, 2) < 100
+}
+
+// Start x (or y) of every contiguous dark run along one row (or column).
+fn bt_runs(c: Canvas, fixed: u64, horizontal: bool, limit: u64) -> Vec<u64> {
+    let starts: Vec<u64> = []
+    let inside = false
+    for i in 0..limit {
+        let ink = if horizontal { bt_dark(c, i, fixed) } else { bt_dark(c, fixed, i) }
+        if ink && !inside {
+            starts.push(i)
+        }
+        inside = ink
+    }
+    starts
+}
+
+fn bt_run_width(c: Canvas, fixed: u64, start: u64, horizontal: bool, limit: u64) -> u64 {
+    let n: u64 = 0
+    while start + n < limit {
+        let ink = if horizontal { bt_dark(c, start + n, fixed) } else { bt_dark(c, fixed, start + n) }
+        if !ink { break }
+        n += 1
+    }
+    n
+}
+
+fn bt_find_text(tree: Layout, want: str) -> Option<(u64, u64, u64)> {
+    for i in 0..Layout.box_count(tree) {
+        if Layout.text_at(tree, i) == want {
+            return .Some((Layout.x(tree, i), Layout.y(tree, i), Layout.width(tree, i)))
+        }
+    }
+    .None
+}
+
+fn bt_find_block(tree: Layout, node: u64) -> Option<(u64, u64, u64, u64)> {
+    for i in 0..Layout.box_count(tree) {
+        if Layout.is_block(tree, i) && tree.boxes[i].node == node {
+            return .Some((Layout.x(tree, i), Layout.y(tree, i), Layout.width(tree, i), Layout.height_at(tree, i)))
+        }
+    }
+    .None
+}
+
+// Two by two grid, every cell with a 1 px border and 5 px padding.
+fn bt_grid_html() -> str {
+    let s = "<html><body style=\"margin:0\">"
+    s.push("<table style=\"border-collapse: collapse; width: 200px\">")
+    s.push("<tr><td style=\"border: 1px solid #000000; padding: 5px\">aa</td>")
+    s.push("<td style=\"border: 1px solid #000000; padding: 5px\">bb</td></tr>")
+    s.push("<tr><td style=\"border: 1px solid #000000; padding: 5px\">cc</td>")
+    s.push("<td style=\"border: 1px solid #000000; padding: 5px\">dd</td></tr>")
+    s.push("</table></body></html>")
+    s
+}
+
+test "collapsed table paints one 1px line between cells" {
+    let tree = bt_layout(bt_grid_html())
+    let c = bt_paint(tree, 800)
+    // A y below the text but inside the first row only crosses the cell
+    // borders: left edge, the shared middle edge, right edge.
+    let y: u64 = 25
+    let starts = bt_runs(c, y, true, 240)
+    assert starts.len() == 3
+    for s in starts {
+        assert bt_run_width(c, y, s, true, 240) == 1
+    }
+    // Same vertically at a clear x: one line per row boundary.
+    let x: u64 = 50
+    let h = Canvas.height(c)
+    let vstarts = bt_runs(c, x, false, h)
+    assert vstarts.len() == 3
+    for s in vstarts {
+        assert bt_run_width(c, x, s, false, h) == 1
+    }
+}
+
+test "table cell text pays border and padding once" {
+    let tree = bt_layout(bt_grid_html())
+    // document, html, body, table, tr, td
+    let (cell_x, _, _, _) = bt_find_block(tree, 5) ?? (0, 0, 0, 0)
+    let (text_x, _, _) = bt_find_text(tree, "aa") ?? (0, 0, 0)
+    // 1 px border + 5 px padding, exactly once.
+    assert text_x == cell_x + 6
+}
+
+// ---------------------------------------------------------------------------
+// Images
+
+fn bt_image_html(attrs: str) -> str {
+    let s = "<html><body style=\"margin:0; font-size: 18px\"><p style=\"margin:0\">A <img "
+    s.push(attrs)
+    s.push("> B</p></body></html>")
+    s
+}
+
+test "broken image shows alt text on the text baseline" {
+    let tree = bt_layout(bt_image_html("src=\"missing.png\" alt=\"missing\""))
+    let (a_x, text_y, _) = bt_find_text(tree, "A") ?? (0, 0, 0)
+    let (alt_x, alt_y, alt_w) = bt_find_text(tree, "missing") ?? (0, 0, 0)
+    assert alt_w > 0
+    assert alt_y == text_y
+    assert alt_x > a_x
+}
+
+test "broken image alt text is not inside a bordered box" {
+    let tree = bt_layout(bt_image_html("src=\"missing.png\" alt=\"missing\""))
+    let enclosed = false
+    for i in 0..Layout.box_count(tree) {
+        let b = tree.boxes[i]
+        if b.style.border.horizontal() > 0 || b.style.border.vertical() > 0 {
+            let kids = b.children.clone()
+            for c in kids {
+                if tree.boxes[c].text == "missing" {
+                    enclosed = true
+                }
+            }
+        }
+    }
+    assert !enclosed
+}
+
+fn bt_find_element(d: Dom, tag: str) -> Option<u64> {
+    for i in 0..d.len() {
+        if d.kind(i) == .Element && d.tag(i) == tag {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+test "img without attributes paints nothing" {
+    let d = parse(bt_image_html(""))
+    let img = bt_find_element(d, "img") ?? 0
+    assert img > 0
+    let styles = compute_all(d, [])
+    let tree = layout(d, styles, 800)
+    for i in 0..Layout.box_count(tree) {
+        assert tree.boxes[i].node != img
+    }
+}
+
+test "broken image icon sits on the text baseline" {
+    let tree = bt_layout(bt_image_html("src=\"missing.png\" alt=\"missing\""))
+    let (_, text_y, _) = bt_find_text(tree, "A") ?? (0, 0, 0)
+    let baseline = text_y + text_ascent(18)
+    let icon_bottom: u64 = 0
+    let found = false
+    for i in 0..Layout.box_count(tree) {
+        let b = tree.boxes[i]
+        if b.inline_box && b.style.border.vertical() > 0 && b.text.len() == 0 {
+            icon_bottom = b.y + b.height
+            found = true
+        }
+    }
+    assert found
+    assert icon_bottom == baseline
+}

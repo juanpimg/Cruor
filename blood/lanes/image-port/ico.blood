@@ -1,0 +1,111 @@
+namespace megi_image
+
+// ICO / CUR decoding: one image out of a Windows icon container.
+// Ported from crates/image/src/ico.rs.
+//
+// An icon file is a directory of entries, each a small image (PNG or a
+// header-less BMP DIB). Browsers use it for favicons, so this decoder picks
+// the entry that will look best when scaled: the largest area, then the
+// highest bit depth, and decodes only that one. Cursor files (type 2) share
+// the container and are accepted.
+
+// Maximum number of directory entries accepted.
+pub const MAX_ICON_ENTRIES: u64 = 256
+
+// One directory entry of an icon container.
+@derive(Copy)
+pub struct IcoEntry {
+    pub width: u32,
+    pub height: u32,
+    pub bit_count: u16,
+    pub bytes: u32,
+    pub offset: u32,
+}
+
+fn ico_u8_at(bytes: [u8], at: u64) -> u8 fails { ImageError } {
+    if at >= bytes.len() {
+        fail ImageError.Truncated { context: "ico directory" }
+    }
+    bytes[at]
+}
+
+fn ico_le_u16(bytes: [u8], at: u64) -> u16 fails { ImageError } {
+    ico_u8_at(bytes, at)?.to_u16() | (ico_u8_at(bytes, at + 1)?.to_u16() << 8)
+}
+
+fn ico_le_u32(bytes: [u8], at: u64) -> u32 fails { ImageError } {
+    ico_le_u16(bytes, at)?.to_u32() | (ico_le_u16(bytes, at + 2)?.to_u32() << 16)
+}
+
+// Decodes the best image of an ICO/CUR container.
+pub fn decode_ico(bytes: [u8], limits: PngLimits) -> RgbaImage fails { ImageError } {
+    if bytes.len() < 6 {
+        fail ImageError.Truncated { context: "ico directory" }
+    }
+    let reserved = ico_le_u16(bytes, 0)?
+    let kind = ico_le_u16(bytes, 2)?
+    let count = ico_le_u16(bytes, 4)?.to_u64()
+    if reserved != 0 || (kind != 1 && kind != 2) {
+        fail ImageError.InvalidSignature
+    }
+    if count == 0 {
+        fail ImageError.InvalidData { reason: "ico container has no entries" }
+    }
+    if count > MAX_ICON_ENTRIES {
+        fail ImageError.LimitExceeded {
+            what: "ico entries",
+            limit: MAX_ICON_ENTRIES,
+            actual: count,
+        }
+    }
+    let best: Option<IcoEntry> = .None
+    let index: u64 = 0
+    while index < count {
+        let start = 6 + index * 16
+        if start + 16 > bytes.len() {
+            fail ImageError.Truncated { context: "ico directory" }
+        }
+        // A zero width/height byte means 256 pixels.
+        let width: u32 = if bytes[start] == 0 { 256 } else { bytes[start].to_u32() }
+        let height: u32 = if bytes[start + 1] == 0 { 256 } else { bytes[start + 1].to_u32() }
+        let bit_count = ico_le_u16(bytes, start + 6)?
+        let bytes_in_resource = ico_le_u32(bytes, start + 8)?
+        let offset = ico_le_u32(bytes, start + 12)?
+        let candidate = IcoEntry {
+            width,
+            height,
+            bit_count,
+            bytes: bytes_in_resource,
+            offset,
+        }
+        let better = match best {
+            .None => true,
+            .Some(current) => {
+                let area = candidate.width.to_u64() * candidate.height.to_u64()
+                let current_area = current.width.to_u64() * current.height.to_u64()
+                area > current_area || (area == current_area && candidate.bit_count > current.bit_count)
+            }
+        }
+        if better {
+            best = .Some(candidate)
+        }
+        index += 1
+    }
+    let entry = match best {
+        .Some(e) => e,
+        .None => {
+            fail ImageError.InvalidData { reason: "ico container has no entries" }
+            IcoEntry { width: 0, height: 0, bit_count: 0, bytes: 0, offset: 0 }
+        }
+    }
+    let start = entry.offset.to_u64()
+    let end = start + entry.bytes.to_u64()
+    if end < start || end > bytes.len() {
+        fail ImageError.Truncated { context: "ico entry data" }
+    }
+    let data = bytes[start..end]
+    if starts_with_bytes(data, PNG_SIGNATURE) {
+        return decode_png(data, limits)?
+    }
+    return decode_ico_dib(data, limits)?
+}

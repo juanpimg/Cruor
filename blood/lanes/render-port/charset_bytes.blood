@@ -1,0 +1,256 @@
+namespace megi_render
+
+// Single-byte and GBK decoders, lossy UTF-8 and byte helpers.
+// Ported from crates/render/src/charset.rs.
+
+// Windows-1252 map for 0x80..=0x9F (the rest matches Latin-1).
+const WINDOWS_1252_C1: [u16; 32] = [
+    0x20AC, 0x0081, 0x201A, 0x0192, 0x201E, 0x2026, 0x2020, 0x2021,
+    0x02C6, 0x2030, 0x0160, 0x2039, 0x0152, 0x008D, 0x017D, 0x008F,
+    0x0090, 0x2018, 0x2019, 0x201C, 0x201D, 0x2022, 0x2013, 0x2014,
+    0x02DC, 0x2122, 0x0161, 0x203A, 0x0153, 0x009D, 0x017E, 0x0178,
+]
+
+// Decodes single-byte Windows-1252 (a superset of ISO-8859-1 in practice).
+pub fn decode_windows_1252(bytes: [u8]) -> str {
+    let out = ""
+    for byte in bytes {
+        let code_point: u32 = if byte >= 0x80 && byte <= 0x9F {
+            WINDOWS_1252_C1[(byte - 0x80).to_u64()].to_u32()
+        } else {
+            byte.to_u32()
+        }
+        out.push(std.text.from_scalar(code_point))
+    }
+    out
+}
+
+// ISO-8859-15 differs from Latin-1 in eight slots.
+const ISO_8859_15_FROM: [u8; 8] = [0xA4, 0xA6, 0xA8, 0xB4, 0xB8, 0xBC, 0xBD, 0xBE]
+const ISO_8859_15_TO: [u32; 8] = [0x20AC, 0x0160, 0x0161, 0x017D, 0x017E, 0x0152, 0x0153, 0x0178]
+
+// Decodes ISO-8859-15 / Latin-9. Bytes 0x80-0x9F are C1 controls kept as
+// their Unicode code points.
+pub fn decode_iso_8859_15(bytes: [u8]) -> str {
+    let out = ""
+    for byte in bytes {
+        let code_point = byte.to_u32()
+        for i in 0..ISO_8859_15_FROM.len() {
+            if ISO_8859_15_FROM[i] == byte {
+                code_point = ISO_8859_15_TO[i]
+            }
+        }
+        out.push(std.text.from_scalar(code_point))
+    }
+    out
+}
+
+// Decodes GB2312 (the common subset of GBK) using the embedded level-1 table
+// (charset_gbk.blood). Bytes outside the table map to U+FFFD, never aborting
+// the render (#1910).
+pub fn decode_gbk(bytes: [u8]) -> str {
+    let out = ""
+    let i = 0
+    while i < bytes.len() {
+        let b = bytes[i]
+        if b < 0x80 {
+            out.push(std.text.from_scalar(b.to_u32()))
+            i += 1
+            continue
+        }
+        if b >= 0xB0 && b <= 0xD7 && i + 1 < bytes.len() {
+            let trail = bytes[i + 1]
+            if trail >= 0xA1 && trail <= 0xFE {
+                let row = GB2312_LEVEL1[(b - 0xB0).to_u64()]
+                match nth_char(row, (trail - 0xA1).to_u64()) {
+                    .Some(glyph) => {
+                        if glyph != "\u{FFFD}" {
+                            out.push(glyph)
+                            i += 2
+                            continue
+                        }
+                    }
+                    .None => {}
+                }
+            }
+        }
+        out.push("\u{FFFD}")
+        i += 1
+    }
+    out
+}
+
+// `s.chars().nth(n)` without the iterator adapter (Blood has no `nth`).
+pub fn nth_char(s: str, n: u64) -> Option<str> {
+    let index = 0
+    for scalar in s.chars() {
+        if index == n {
+            return .Some(std.text.from_scalar(scalar))
+        }
+        index += 1
+    }
+    .None
+}
+
+// ---------- byte and text helpers ----------
+
+pub fn is_ascii_whitespace(b: u8) -> bool {
+    b == ' ' || b == '\t' || b == '\n' || b == 12 || b == '\r'
+}
+
+pub fn is_ascii_alphanumeric(b: u8) -> bool {
+    (b >= '0' && b <= '9') || (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z')
+}
+
+// ASCII-only lowercase (other scalars pass through unchanged).
+pub fn ascii_lower(s: str) -> str {
+    let out = ""
+    for scalar in s.chars() {
+        if scalar >= 'A' && scalar <= 'Z' {
+            out.push(std.text.from_scalar(scalar + 32))
+        } else {
+            out.push(std.text.from_scalar(scalar))
+        }
+    }
+    out
+}
+
+// `s.trim_matches(['"', '\''])` for both ends.
+pub fn trim_quotes(s: str) -> str {
+    let start = 0
+    let end = s.len()
+    while start < end {
+        let b = s.byte(start)
+        if b == '"' || b == '\'' { start += 1 } else { break }
+    }
+    while end > start {
+        let b = s.byte(end - 1)
+        if b == '"' || b == '\'' { end -= 1 } else { break }
+    }
+    s[start..end].clone()
+}
+
+// `s.trim_start_matches([' ', '"', '\''])`.
+pub fn trim_start_quote_space(s: str) -> str {
+    let start = 0
+    while start < s.len() {
+        let b = s.byte(start)
+        if b == ' ' || b == '"' || b == '\'' { start += 1 } else { break }
+    }
+    s[start..].clone()
+}
+
+pub fn has_utf8_bom(bytes: [u8]) -> bool {
+    bytes.len() >= 3 && bytes[0] == 0xEF && bytes[1] == 0xBB && bytes[2] == 0xBF
+}
+
+pub fn has_utf16_bom(bytes: [u8]) -> bool {
+    bytes.len() >= 2
+        && ((bytes[0] == 0xFF && bytes[1] == 0xFE) || (bytes[0] == 0xFE && bytes[1] == 0xFF))
+}
+
+// First `limit` bytes of `data` (owned copy: a [u8] view of a parameter
+// cannot escape, NOTES.md).
+pub fn prefix_bytes(data: [u8], limit: u64) -> Vec<u8> {
+    let n = if data.len() < limit { data.len() } else { limit }
+    data[..n].to_vec()
+}
+
+pub fn starts_with_bytes(data: [u8], prefix: [u8]) -> bool {
+    if data.len() < prefix.len() {
+        return false
+    }
+    for i in 0..prefix.len() {
+        if data[i] != prefix[i] {
+            return false
+        }
+    }
+    true
+}
+
+// First byte equal to `needle`, as a byte offset.
+pub fn find_byte(s: str, needle: u8) -> Option<u64> {
+    for i in 0..s.len() {
+        if s.byte(i) == needle {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+// Byte length of a UTF-8 sequence from its leading byte (0 when invalid).
+pub fn utf8_lead_len(b: u8) -> u64 {
+    if b >= 0xC2 && b <= 0xDF { return 2 }
+    if b >= 0xE0 && b <= 0xEF { return 3 }
+    if b >= 0xF0 && b <= 0xF4 { return 4 }
+    0
+}
+
+// Second-byte range, including the overlong, surrogate and out-of-range
+// guards (WHATWG Encoding §4.2).
+pub fn utf8_second_ok(b0: u8, b1: u8) -> bool {
+    if b1 < 0x80 || b1 > 0xBF { return false }
+    if b0 == 0xE0 { return b1 >= 0xA0 }
+    if b0 == 0xED { return b1 <= 0x9F }
+    if b0 == 0xF0 { return b1 >= 0x90 }
+    if b0 == 0xF4 { return b1 <= 0x8F }
+    true
+}
+
+pub fn utf8_sequence_ok(bytes: [u8], at: u64, len: u64) -> bool {
+    if at + len > bytes.len() {
+        return false
+    }
+    if !utf8_second_ok(bytes[at], bytes[at + 1]) {
+        return false
+    }
+    let k = 2
+    while k < len {
+        if bytes[at + k] < 0x80 || bytes[at + k] > 0xBF {
+            return false
+        }
+        k += 1
+    }
+    true
+}
+
+// Lossy UTF-8 decode, the counterpart of Rust `String::from_utf8_lossy`:
+// valid sequences are copied, each invalid byte becomes U+FFFD (the exact
+// maximal-subpart grouping is not reproduced; NOTES.md).
+pub fn utf8_lossy(bytes: [u8]) -> str {
+    let out = std.bytes.Bytes.new()
+    let i = 0
+    while i < bytes.len() {
+        let b0 = bytes[i]
+        if b0 < 0x80 {
+            out.push_byte(b0)
+            i += 1
+            continue
+        }
+        let want = utf8_lead_len(b0)
+        if want == 0 || !utf8_sequence_ok(bytes, i, want) {
+            out.push_byte(0xEF)
+            out.push_byte(0xBF)
+            out.push_byte(0xBD)
+            i += 1
+            continue
+        }
+        let k = 0
+        while k < want {
+            out.push_byte(bytes[i + k])
+            k += 1
+        }
+        i += want
+    }
+    out.to_str() ?? ""
+}
+
+// Byte width of the UTF-8 scalar starting at `at` (a char boundary).
+pub fn scalar_len(s: str, at: u64) -> u64 {
+    let b = s.byte(at)
+    if b < 0x80 {
+        return 1
+    }
+    let width = utf8_lead_len(b)
+    if width == 0 { 1 } else { width }
+}

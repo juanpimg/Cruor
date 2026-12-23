@@ -1,0 +1,102 @@
+namespace megi_bench
+
+// Ports crates/bench/src/runner.rs `mod tests` plus port-only tests for the
+// bookkeeping that replaced the untimed/timed loop (NOTES.md).
+
+test "median handles odd and even samples" {
+    let empty: Vec<f64> = []
+    assert median(empty.view_of()) == 0.0
+    assert median([4.0]) == 4.0
+    assert median([3.0, 1.0, 2.0]) == 2.0
+    assert median([4.0, 1.0, 3.0, 2.0]) == 2.5
+}
+
+test "measurement keeps samples and summarises" {
+    let measured = Measurement.new([30.0, 10.0, 20.0])
+    assert measured.median_ms == 20.0
+    assert measured.min_ms == 10.0
+    assert measured.samples.len() == 3
+    let none = Measurement.new([])
+    assert none.median_ms == 0.0
+    assert std.f64.is_infinite(none.min_ms)
+}
+
+test "plan filters by name and group" {
+    let suite = Suite.new()
+    suite.add(BenchEntry.new("html/a", "html", "a", BenchOp.HtmlParse { input: "<p>x" }))
+    let heavy = BenchEntry.new("html/b", "html", "b", BenchOp.HtmlParse { input: "<div>" })
+    suite.add(heavy.heavy())
+    suite.add(BenchEntry.new("paint/c", "paint", "c", BenchOp.Rasterize { markup: "<p>y" }))
+
+    let opts = Options.default()
+    let all = suite.plan(opts.clone())
+    assert all.len() == 3
+
+    opts.filter = .Some("html")
+    let html = suite.plan(opts.clone())
+    assert html.len() == 2
+    // Heavy rows cap timed iterations at three and warm-up at one.
+    assert html[0].iterations == 5
+    assert html[1].iterations == 3
+    assert html[1].warmup == 1
+
+    opts.filter = .Some("paint")
+    assert suite.plan(opts.clone()).len() == 1
+
+    opts.filter = .Some("nothing-matches")
+    assert suite.plan(opts.clone()).len() == 0
+}
+
+test "run pairs samples with entries and derives throughput" {
+    let suite = Suite.new()
+    let timed = BenchEntry.new("x/unit", "x", "timed", BenchOp.PngEncode { width: 2, height: 2, rgba: [] })
+    suite.add(timed.with_units(100.0, "calls"))
+    suite.add(BenchEntry.new("x/bare", "x", "bare", BenchOp.PngDeflate { width: 2, height: 2, rgba: [] }))
+
+    let samples = Map.new<str, Vec<f64>>()
+    samples.insert("x/unit", [10.0, 20.0, 30.0])
+
+    let meta = Meta {
+        commit: "abc1234",
+        dirty: .Some(true),
+        rustc: "rustc 1.x",
+        cpu: "test cpu",
+        cores: 8,
+        generated_unix_ms: 0,
+    }
+    let outcome = suite.run(Options.default(), 1.5, meta, samples)
+    assert outcome.results.len() == 2
+    assert outcome.setup_ms == 1.5
+    assert outcome.total_median_ms == 20.0
+
+    assert outcome.results[0].median_ms == 20.0
+    assert outcome.results[0].min_ms == 10.0
+    match outcome.results[0].throughput {
+        .Some(throughput) => {
+            assert throughput.count == 100.0
+            assert throughput.unit == "calls"
+            assert throughput.per_second == 5000.0
+        },
+        .None => assert false,
+    }
+
+    // No samples and no work unit: zero median, infinite min, no throughput.
+    assert outcome.results[1].median_ms == 0.0
+    assert std.f64.is_infinite(outcome.results[1].min_ms)
+    match outcome.results[1].throughput {
+        .Some(_) => assert false,
+        .None => {},
+    }
+}
+
+test "skipped rows follow the filter" {
+    let suite = Suite.new()
+    suite.skip("html/s", "missing fixture")
+    suite.skip("paint/s", "no engine")
+    let opts = Options.default()
+    assert suite.filtered_skipped(opts.clone()).len() == 2
+    opts.filter = .Some("html")
+    let html = suite.filtered_skipped(opts.clone())
+    assert html.len() == 1
+    assert html[0].name == "html/s"
+}

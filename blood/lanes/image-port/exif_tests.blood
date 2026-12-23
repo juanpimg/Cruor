@@ -1,0 +1,142 @@
+namespace megi_image
+
+// Ports `src/exif.rs` `mod tests`: endianness, hostile offsets, the SHORT
+// count-3 offset rule and the WebP EXIF chunk path.
+
+fn exif_test_u16(mut out: Vec<u8>, value: u16, little: bool) {
+    if little {
+        out.push((value & 255).to_u8())
+        out.push((value >> 8).to_u8())
+    } else {
+        out.push((value >> 8).to_u8())
+        out.push((value & 255).to_u8())
+    }
+}
+
+fn exif_test_u32(mut out: Vec<u8>, value: u32, little: bool) {
+    if little {
+        out.push((value & 255).to_u8())
+        out.push(((value >> 8) & 255).to_u8())
+        out.push(((value >> 16) & 255).to_u8())
+        out.push((value >> 24).to_u8())
+    } else {
+        out.push((value >> 24).to_u8())
+        out.push(((value >> 16) & 255).to_u8())
+        out.push(((value >> 8) & 255).to_u8())
+        out.push((value & 255).to_u8())
+    }
+}
+
+test "exif rejects non-jpeg and missing exif" {
+    assert orientation(b"not a jpeg") == .None
+    assert orientation([0xFF, 0xD8, 0xFF, 0xD9]) == .None
+    assert orientation([0xFF, 0xD8, 0xFF, 0xE1, 0x00]) == .None
+}
+
+test "exif orientation count3 follows offset" {
+    // IFD0 entry tag=0x0112 kind=3 count=3 value-field=26 (offset) pointing at
+    // bytes [42, 0] -> invalid orientation -> None.
+    let tiff: Vec<u8> = []
+    tiff.push_bytes(b"II")
+    exif_test_u16(mut tiff, 42, true)
+    exif_test_u32(mut tiff, 8, true)
+    exif_test_u16(mut tiff, 1, true) // one IFD entry
+    exif_test_u16(mut tiff, 0x0112, true) // Orientation
+    exif_test_u16(mut tiff, 3, true) // SHORT
+    exif_test_u32(mut tiff, 3, true) // count = 3
+    exif_test_u32(mut tiff, 26, true) // value field = offset to data
+    while tiff.len() < 26 {
+        tiff.push(0)
+    }
+    exif_test_u16(mut tiff, 42, true) // invalid orientation
+    exif_test_u16(mut tiff, 0, true)
+    exif_test_u16(mut tiff, 7, true)
+    assert parse_tiff_orientation(tiff) == .None
+}
+
+test "exif orientation count1 inline" {
+    let tiff: Vec<u8> = []
+    tiff.push_bytes(b"II")
+    exif_test_u16(mut tiff, 42, true)
+    exif_test_u32(mut tiff, 8, true)
+    exif_test_u16(mut tiff, 1, true)
+    exif_test_u16(mut tiff, 0x0112, true)
+    exif_test_u16(mut tiff, 3, true)
+    exif_test_u32(mut tiff, 1, true)
+    exif_test_u16(mut tiff, 6, true)
+    exif_test_u16(mut tiff, 0, true)
+    assert parse_tiff_orientation(tiff) == .Some(6)
+}
+
+test "exif hostile offsets never panic" {
+    // Offsets come from the file: on a 32-bit usize u32::MAX + 4 used to wrap
+    // (and panic in debug builds) before the range was checked (#359).
+    let tiff = b"II*\0\x08\0\0\0"
+    assert exif_read_u16(tiff, std.u64.MAX - 1, true) == .None
+    assert exif_read_u16(tiff, std.u64.MAX, true) == .None
+    assert exif_read_u32(tiff, std.u64.MAX - 3, true) == .None
+    assert exif_read_u32(tiff, std.u64.MAX, true) == .None
+    // Bounds still behave for offsets around the end of the buffer.
+    assert exif_read_u16(tiff, tiff.len(), true) == .None
+    assert exif_read_u16(tiff, tiff.len() - 1, true) == .None
+    assert exif_read_u16(tiff, tiff.len() - 2, true) == .Some(0)
+}
+
+test "exif hostile data offset yields none" {
+    // IFD0 entry asks for a SHORT array (count 3, so the value field is an
+    // offset) whose offset is u32::MAX: reading it must return None, not panic.
+    let tiff: Vec<u8> = []
+    tiff.push_bytes(b"II")
+    exif_test_u16(mut tiff, 42, true)
+    exif_test_u32(mut tiff, 8, true)
+    exif_test_u16(mut tiff, 1, true)
+    exif_test_u16(mut tiff, 0x0112, true)
+    exif_test_u16(mut tiff, 3, true)
+    exif_test_u32(mut tiff, 3, true)
+    exif_test_u32(mut tiff, 0xFFFF_FFFF, true)
+    assert parse_tiff_orientation(tiff) == .None
+}
+
+test "exif reads the webp exif orientation chunk" {
+    // Minimal TIFF little-endian IFD0 with orientation tag 0x0112 = 6.
+    let tiff: Vec<u8> = []
+    tiff.push_bytes(b"II")
+    exif_test_u16(mut tiff, 42, true)
+    exif_test_u32(mut tiff, 8, true)
+    exif_test_u16(mut tiff, 1, true) // one IFD entry
+    exif_test_u16(mut tiff, 0x0112, true) // Orientation
+    exif_test_u16(mut tiff, 3, true) // SHORT
+    exif_test_u32(mut tiff, 1, true) // count = 1
+    exif_test_u16(mut tiff, 6, true) // value = 6
+    exif_test_u16(mut tiff, 0, true) // padding
+
+    let webp: Vec<u8> = []
+    webp.push_bytes(b"RIFF")
+    let riff_size = 4 + 8 + tiff.len() + (tiff.len() & 1)
+    exif_test_u32(mut webp, riff_size.to_u32(), true)
+    webp.push_bytes(b"WEBP")
+    webp.push_bytes(b"EXIF")
+    exif_test_u32(mut webp, tiff.len().to_u32(), true)
+    webp.push_bytes(tiff)
+    if tiff.len() & 1 != 0 {
+        webp.push(0)
+    }
+    assert orientation(webp) == .Some(6)
+    // A wrong RIFF size is rejected before the chunk walk.
+    webp[4] = webp[4] ^ 1
+    assert orientation(webp) == .None
+}
+
+test "exif reads a big endian orientation" {
+    let tiff: Vec<u8> = []
+    tiff.push_bytes(b"MM")
+    exif_test_u16(mut tiff, 42, false)
+    exif_test_u32(mut tiff, 8, false)
+    exif_test_u16(mut tiff, 1, false)
+    exif_test_u16(mut tiff, 0x0112, false)
+    exif_test_u16(mut tiff, 3, false)
+    exif_test_u32(mut tiff, 1, false)
+    exif_test_u16(mut tiff, 8, false)
+    exif_test_u16(mut tiff, 0, false)
+    assert parse_tiff_orientation(tiff) == .Some(8)
+}

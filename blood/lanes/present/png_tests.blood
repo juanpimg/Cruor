@@ -1,0 +1,91 @@
+namespace megi
+
+fn png_be_u32(data: [u8], at: u64) -> u32 {
+    (data[at].to_u64() << 24
+        | data[at + 1].to_u64() << 16
+        | data[at + 2].to_u64() << 8
+        | data[at + 3].to_u64()).to_u32()
+}
+
+test "png signature and IHDR" {
+    let c = Canvas.new(2, 2)
+    c.fill_rect(0, 0, 2, 2, Color.rgb(10, 20, 30))
+    let png = encode_png(2, 2, c.view())
+    assert png.len() > 8
+    assert png[0] == 137
+    assert png[1] == 80
+    assert png[2] == 78
+    assert png[3] == 71
+    assert png[12] == 73
+    assert png[13] == 72
+    assert png[14] == 68
+    assert png[15] == 82
+    assert png_be_u32(png.view_of(), 16) == 2
+    assert png_be_u32(png.view_of(), 20) == 2
+}
+
+// Inflates the IDAT stream and undoes the scanline filter; returns the image.
+fn png_decode_pixels(png: Vec<u8>, width: u64, height: u64, filter: u64) -> Vec<u8> {
+    let bytes = png.view_of()
+    let idat = std.bytes.Bytes.new()
+    let pos: u64 = 8
+    while pos + 12 <= png.len() {
+        let len = png_be_u32(bytes, pos).to_u64()
+        let kind = std.text.from_utf8_slice(bytes[pos + 4..pos + 8]) ?? ""
+        if kind == "IDAT" {
+            idat.push_bytes(bytes[pos + 8..pos + 8 + len])
+        }
+        pos = pos + 12 + len
+    }
+    let raw = std.compress.deflate.inflate_zlib(idat.view_of(), std.compress.deflate.Options.default()) ?? []
+    let stride = width * 4
+    assert raw.len() == height * (1 + stride)
+    let img: Vec<u8> = []
+    let y: u64 = 0
+    while y < height {
+        assert raw[y * (1 + stride)] == filter.to_u8()
+        let x: u64 = 0
+        while x < stride {
+            let at = y * (1 + stride) + 1 + x
+            let left: u64 = if filter == 1 && x >= 4 { img[y * stride + x - 4].to_u64() } else { 0 }
+            img.push(((raw[at].to_u64() + left) % 256).to_u8())
+            x += 1
+        }
+        y += 1
+    }
+    img
+}
+
+test "png pixels roundtrip through IDAT with filter None and Sub" {
+    let c = Canvas.new(3, 2)
+    c.fill_rect(1, 0, 2, 2, Color.rgb(1, 2, 3))
+    let filters: Vec<u64> = [0, 1]
+    for filter in filters {
+        let png = encode_png_filtered(3, 2, c.view(), filter)
+        let img = png_decode_pixels(png, 3, 2, filter)
+        assert img.len() == 2 * 3 * 4
+        let px = c.view()
+        for i in 0..img.len() {
+            assert img[i] == px[i]
+        }
+    }
+}
+
+test "png chunks tile the file and IHDR crc is IEEE" {
+    let c = Canvas.new(3, 2)
+    let png = encode_png(3, 2, c.view())
+    let bytes = png.view_of()
+    let pos: u64 = 8
+    let ihdr_crc: u32 = 0
+    while pos + 12 <= png.len() {
+        let len = png_be_u32(bytes, pos).to_u64()
+        let kind = std.text.from_utf8_slice(bytes[pos + 4..pos + 8]) ?? ""
+        if kind == "IHDR" {
+            ihdr_crc = png_be_u32(bytes, pos + 8 + len)
+        }
+        pos = pos + 12 + len
+    }
+    assert pos == png.len()
+    // zlib.crc32(b"IHDR" + struct.pack(">IIBBBBB", 3, 2, 8, 6, 0, 0, 0))
+    assert ihdr_crc == 0x9d74661a
+}

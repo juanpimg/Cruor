@@ -1,0 +1,487 @@
+namespace megi_net
+
+// HTTP/1.1 core: request framing, head parsing, header validation, response
+// metadata and redirect policy. Ported from crates/net/src/http.rs,
+// http/headers.rs, http/response.rs and http/redirect.rs.
+//
+// The TCP/TLS transport is not ported (TLS is blocked), so nothing here opens a
+// socket: the same parsing/validation logic runs over byte buffers supplied by
+// the caller (NOTES.md). Content-Encoding *decoding* is deferred with the
+// compression module; the header is parsed and surfaced.
+
+pub const HTTP_DEFAULT_USER_AGENT: str = "Megi/0.1"
+pub const HTTP_DEFAULT_MAX_REDIRECTS: u64 = 10
+pub const HTTP_DEFAULT_MAX_RESPONSE_BYTES: u64 = 16777216
+pub const HTTP_DEFAULT_MAX_HEADER_BYTES: u64 = 65536
+
+// One header list in wire order: (name, value) with the original name casing.
+// Rust uses `type Headers = Vec<(String, String)>`; Blood has no alias here.
+
+@derive(Copy, Eq)
+pub enum ContentEncoding { Gzip, Deflate, Brotli, Identity }
+
+pub fn ContentEncoding.parse(text: str) -> ContentEncoding fails { NetError } {
+    let token = text.trim()
+    if std.text.eq_ignore_ascii_case(token.clone(), "gzip") {
+        ContentEncoding.Gzip
+    } else if std.text.eq_ignore_ascii_case(token.clone(), "deflate") {
+        ContentEncoding.Deflate
+    } else if std.text.eq_ignore_ascii_case(token.clone(), "br") {
+        ContentEncoding.Brotli
+    } else if std.text.eq_ignore_ascii_case(token.clone(), "identity") {
+        ContentEncoding.Identity
+    } else {
+        fail NetError.ContentEncoding("unsupported content coding `${token}`")
+    }
+}
+
+pub fn ContentEncoding.name(c: ContentEncoding) -> str {
+    match c {
+        .Gzip => "gzip",
+        .Deflate => "deflate",
+        .Brotli => "br",
+        .Identity => "identity",
+    }
+}
+
+// A parsed response head (status line + header fields).
+@derive(Eq)
+pub struct HttpHead {
+    pub minor: u8,
+    pub status: u64,
+    pub reason: str,
+    pub headers: Vec<(str, str)>,
+}
+
+// A complete HTTP response (the transport-dependent fields of the oracle's
+// `Response` that matter to the pure layer).
+@derive(Eq)
+pub struct HttpResponse {
+    pub status: u64,
+    pub reason: str,
+    pub headers: Vec<(str, str)>,
+    pub body: Vec<u8>,
+    pub final_url: Url,
+    pub content_range: Option<ContentRange>,
+    pub accept_ranges: bool,
+    pub trailers: Vec<(str, str)>,
+}
+
+// Configuration subset of the oracle's FetchOptions needed for request
+// framing. Cookies/referrer are pre-computed strings so this module does not
+// depend on the cookie/referrer ports (the caller composes them).
+@derive(Eq)
+pub struct HttpOptions {
+    pub max_redirects: u64,
+    pub max_response_bytes: u64,
+    pub max_header_bytes: u64,
+    pub user_agent: str,
+    pub allow_https_downgrade: bool,
+    pub force_http10: bool,
+    pub accept_encoding_gzip: bool,
+    pub origin: Option<str>,
+    pub cookie_header: Option<str>,
+    pub referer: Option<str>,
+    pub range: Option<ByteRange>,
+    // Absolute-form request target for HTTP proxies (None = origin-form).
+    pub absolute_form: Option<str>,
+}
+
+pub fn HttpOptions.default() -> HttpOptions {
+    HttpOptions {
+        max_redirects: HTTP_DEFAULT_MAX_REDIRECTS,
+        max_response_bytes: HTTP_DEFAULT_MAX_RESPONSE_BYTES,
+        max_header_bytes: HTTP_DEFAULT_MAX_HEADER_BYTES,
+        user_agent: HTTP_DEFAULT_USER_AGENT,
+        allow_https_downgrade: false,
+        force_http10: false,
+        accept_encoding_gzip: true,
+        origin: Option.None,
+        cookie_header: Option.None,
+        referer: Option.None,
+        range: Option.None,
+        absolute_form: Option.None,
+    }
+}
+
+// RFC 9110 §5.6.2 tchar.
+pub fn http_is_token_byte(byte: u8) -> bool {
+    let alnum = (byte >= 48 && byte <= 57) || (byte >= 65 && byte <= 90)
+        || (byte >= 97 && byte <= 122)
+    if alnum {
+        return true
+    }
+    byte == 33 || byte == 35 || byte == 36 || byte == 37 || byte == 38
+        || byte == 39 || byte == 42 || byte == 43 || byte == 45 || byte == 46
+        || byte == 94 || byte == 95 || byte == 96 || byte == 124 || byte == 126
+}
+
+fn http_is_forbidden_request_header(name: str) -> bool {
+    // The URL is the authoritative source for Host: a duplicate is always a
+    // header-injection/request-smuggling primitive.
+    std.text.eq_ignore_ascii_case(name, "host")
+}
+
+// Validates one caller-supplied request header (RFC 9110 §5.1/§5.3/§5.5).
+pub fn http_validate_request_header(name: str, value: str) -> () fails { NetError } {
+    if name.len() == 0 {
+        fail NetError.InvalidRequestHeader("invalid request header name")
+    }
+    let i: u64 = 0
+    while i < name.len() {
+        if !http_is_token_byte(name.byte(i)) {
+            fail NetError.InvalidRequestHeader("invalid request header name")
+        }
+        i += 1
+    }
+    if http_is_forbidden_request_header(name.clone()) {
+        fail NetError.InvalidRequestHeader("forbidden request header `${name}`")
+    }
+    let j: u64 = 0
+    while j < value.len() {
+        let b = value.byte(j)
+        if b == 127 || (b < 32 && b != 9) {
+            fail NetError.InvalidRequestHeader("invalid value for request header `${name}`")
+        }
+        j += 1
+    }
+}
+
+pub fn http_validate_request_headers(headers: Vec<(str, str)>, max_bytes: u64) -> () fails { NetError } {
+    let total: u64 = 0
+    for pair in headers {
+        http_validate_request_header(pair.0, pair.1)?
+        total += pair.0.len() + pair.1.len() + 4
+    }
+    if total > max_bytes {
+        fail NetError.HeadersTooLarge
+    }
+}
+
+// First header named `name` (ASCII case-insensitive).
+pub fn http_header_value(headers: Vec<(str, str)>, name: str) -> Option<str> {
+    for pair in headers {
+        if std.text.eq_ignore_ascii_case(pair.0, name.clone()) {
+            return Option.Some(pair.1)
+        }
+    }
+    Option.None
+}
+
+// HTTP header field values are ISO-8859-1 on the wire: map each byte to its
+// U+0000..U+00FF code point (never a lossy UTF-8 replacement, #1453).
+pub fn http_decode_header_text(head: Vec<u8>) -> str {
+    let out = ""
+    for b in head {
+        out.push(std.text.from_scalar(b.to_u32()))
+    }
+    out
+}
+
+fn http_split_whitespace(s: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let start: u64 = 0
+    let i: u64 = 0
+    while i < s.len() {
+        let b = s.byte(i)
+        let space = b == 32 || b == 9 || b == 10 || b == 12 || b == 13
+        if space {
+            if i > start {
+                out.push(s[start..i])
+            }
+            start = i + 1
+        }
+        i += 1
+    }
+    if s.len() > start {
+        out.push(s[start..s.len()])
+    }
+    out
+}
+
+// Reads and parses the status line and header fields. Obsolete line folding is
+// rejected, exactly like the oracle.
+pub fn http_parse_head_verbose(head: Vec<u8>) -> HttpHead fails { NetError } {
+    let text = http_decode_header_text(head)
+    let headers: Vec<(str, str)> = []
+    let lines = text.split("\r\n")
+    let first = true
+    let status_line = ""
+    for line in lines {
+        if first {
+            status_line = line
+            first = false
+            continue
+        }
+        if line.len() == 0 {
+            continue
+        }
+        if line.starts_with(" ") || line.starts_with("\t") {
+            fail NetError.InvalidResponse("obsolete header line folding is not allowed")
+        }
+        match url_split_once(line.clone(), 58) {
+            .Some(pair) => {
+                let name = pair.0
+                let value = pair.1.trim()
+                if name.len() == 0 {
+                    fail NetError.InvalidResponse("invalid header name")
+                }
+                let i: u64 = 0
+                while i < name.len() {
+                    if !http_is_token_byte(name.byte(i)) {
+                        fail NetError.InvalidResponse("invalid header name `${name}`")
+                    }
+                    i += 1
+                }
+                headers.push((name, value))
+            }
+            .None => fail NetError.InvalidResponse("malformed header line `${line}`"),
+        }
+    }
+    let tokens = http_split_whitespace(status_line)
+    if tokens.len() < 2 {
+        fail NetError.InvalidResponse("malformed status line")
+    }
+    let version = tokens[0].clone()
+    if !version.starts_with("HTTP/1.") {
+        fail NetError.InvalidResponse("unsupported protocol `${version}`")
+    }
+    let minor = match url_split_once(version.clone(), 46) {
+        .Some(pair) => match std.num.parse_u64(pair.1) {
+            .Some(v) => v.to_u8(),
+            .None => fail NetError.InvalidResponse("malformed HTTP version"),
+        },
+        .None => fail NetError.InvalidResponse("malformed HTTP version"),
+    }
+    let status_text = tokens[1].clone()
+    if status_text.len() != 3 {
+        fail NetError.InvalidResponse("malformed status code `${status_text}`")
+    }
+    let status = match std.num.parse_u64(status_text.clone()) {
+        .Some(v) => v,
+        .None => fail NetError.InvalidResponse("malformed status code `${status_text}`"),
+    }
+    let reason = ""
+    let i: u64 = 2
+    while i < tokens.len() {
+        if i > 2 {
+            reason.push(" ")
+        }
+        reason.push(tokens[i].clone())
+        i += 1
+    }
+    HttpHead { minor: minor, status, reason, headers }
+}
+
+pub fn http_parse_head(head: Vec<u8>) -> (u64, str, Vec<(str, str)>) fails { NetError } {
+    let parsed = http_parse_head_verbose(head)?
+    (parsed.status, parsed.reason, parsed.headers)
+}
+
+// Fuzzing/introspection entry point for the untrusted head parser (#1426).
+pub fn http_parse_head_is_valid(head: Vec<u8>) -> bool {
+    match http_parse_head_verbose(head) {
+        .Ok(_) => true,
+        .Err(_) => false,
+    }
+}
+
+// Content-Length, rejecting differing duplicates (RFC 9112 §6.3). Identical
+// duplicates are valid.
+pub fn http_content_length(headers: Vec<(str, str)>) -> Option<u64> fails { NetError } {
+    let first = ""
+    let seen = false
+    for pair in headers {
+        if !std.text.eq_ignore_ascii_case(pair.0, "content-length") {
+            continue
+        }
+        let value = pair.1.trim()
+        if !seen {
+            first = value
+            seen = true
+        } else if value != first {
+            fail NetError.InvalidResponse("conflicting Content-Length headers")
+        }
+    }
+    if !seen {
+        return Option.None
+    }
+    if first.starts_with("+") {
+        fail NetError.InvalidResponse("invalid Content-Length `${first}`")
+    }
+    match std.num.parse_u64(first) {
+        .Some(v) => Option.Some(v),
+        .None => fail NetError.InvalidResponse("invalid Content-Length"),
+    }
+}
+
+// Transfer-Encoding list -> (chunked, earlier codings). `chunked` must be the
+// final coding (RFC 9112 §6.1); earlier codings are decoded in reverse.
+pub fn http_transfer_codings(
+    headers: Vec<(str, str)>,
+) -> (bool, Vec<ContentEncoding>) fails { NetError } {
+    let value = match http_header_value(headers, "transfer-encoding") {
+        .Some(v) => v,
+        .None => return (false, []),
+    }
+    let codings: Vec<ContentEncoding> = []
+    let chunked = false
+    for raw in value.split(",") {
+        let token = raw.trim()
+        if token.len() == 0 {
+            continue
+        }
+        if std.text.eq_ignore_ascii_case(token.clone(), "chunked") {
+            if chunked {
+                fail NetError.InvalidResponse("duplicate chunked transfer coding")
+            }
+            chunked = true
+            continue
+        }
+        if chunked {
+            fail NetError.InvalidResponse("chunked must be the final transfer coding")
+        }
+        let coding = if std.text.eq_ignore_ascii_case(token.clone(), "gzip")
+            || std.text.eq_ignore_ascii_case(token.clone(), "x-gzip")
+        {
+            ContentEncoding.Gzip
+        } else if std.text.eq_ignore_ascii_case(token.clone(), "deflate") {
+            ContentEncoding.Deflate
+        } else if std.text.eq_ignore_ascii_case(token.clone(), "br") {
+            ContentEncoding.Brotli
+        } else if std.text.eq_ignore_ascii_case(token.clone(), "identity") {
+            ContentEncoding.Identity
+        } else {
+            fail NetError.ContentEncoding("unsupported transfer coding `${token}`")
+        }
+        if coding != ContentEncoding.Identity {
+            codings.push(coding)
+        }
+    }
+    (chunked, codings)
+}
+
+pub fn http_is_redirect(status: u64) -> bool {
+    status == 301 || status == 302 || status == 303 || status == 307 || status == 308
+}
+
+// WHATWG Fetch §4.5: 303 switches to GET for non-GET/HEAD; 301/302 switch POST.
+pub fn http_redirect_method(status: u64, method: str) -> str {
+    if (status == 303 && method != "GET" && method != "HEAD")
+        || ((status == 301 || status == 302) && method == "POST")
+    {
+        return "GET"
+    }
+    method
+}
+
+// Resolves a Location redirect and enforces the HTTPS->HTTP downgrade guard.
+// HSTS upgrade is not applied: HSTS is outside this port's scope (NOTES.md).
+pub fn http_next_redirect(
+    current: Url,
+    status: u64,
+    headers: Vec<(str, str)>,
+    allow_https_downgrade: bool,
+) -> Option<Url> fails { NetError } {
+    if !http_is_redirect(status) {
+        return Option.None
+    }
+    let location = match http_header_value(headers, "location") {
+        .Some(value) => value.trim(),
+        .None => fail NetError.RedirectWithoutLocation,
+    }
+    if location.len() == 0 {
+        fail NetError.RedirectWithoutLocation
+    }
+    let current_scheme = current.scheme()
+    let next = match current.join(location) {
+        .Ok(u) => u,
+        .Err(error) => fail NetError.InvalidRedirect(error.describe()),
+    }
+    if current_scheme == Scheme.Https && next.scheme() == Scheme.Http
+        && !allow_https_downgrade
+    {
+        fail NetError.HttpsDowngradeBlocked(next.as_str())
+    }
+    Option.Some(next)
+}
+
+pub fn http_origin_key(url: Url) -> str {
+    let port = match url.port_or_default() {
+        .Some(p) => p,
+        .None => 0,
+    }
+    "${url.scheme().as_str()}://${url.host()}:${port}"
+}
+
+pub fn http_host_header(url: Url) -> str {
+    match url.port() {
+        .Some(port) => "${url.host()}:${port}",
+        .None => url.host(),
+    }
+}
+
+// Builds the HTTP/1.1 request head and the header list it frames.
+pub fn http_build_request(
+    options: HttpOptions,
+    url: Url,
+    method: str,
+    extra_headers: Vec<(str, str)>,
+) -> (str, Vec<(str, str)>) fails { NetError } {
+    http_validate_request_header("User-Agent", options.user_agent.clone())?
+    match options.origin.clone() {
+        .Some(origin) => http_validate_request_header("Origin", origin)?,
+        .None => {}
+    }
+    for pair in extra_headers.clone() {
+        http_validate_request_header(pair.0, pair.1)?
+    }
+    let headers: Vec<(str, str)> = []
+    headers.push(("User-Agent", options.user_agent))
+    headers.push(("Accept", "*/*"))
+    if options.accept_encoding_gzip {
+        headers.push(("Accept-Encoding", "gzip"))
+    }
+    match options.origin.clone() {
+        .Some(origin) => headers.push(("Origin", origin)),
+        .None => {}
+    }
+    match options.cookie_header.clone() {
+        .Some(cookie) => headers.push(("Cookie", cookie)),
+        .None => {}
+    }
+    match options.range.clone() {
+        .Some(range) => headers.push(("Range", range.header_value())),
+        .None => {}
+    }
+    match options.referer.clone() {
+        .Some(referer) => headers.push(("Referer", referer)),
+        .None => {}
+    }
+    for pair in extra_headers {
+        headers.push(pair)
+    }
+    let absolute_form = match options.absolute_form.clone() {
+        .Some(target) => Option.Some(target),
+        .None => Option.None,
+    }
+    match absolute_form.clone() {
+        .Some(_) => headers.push(("Proxy-Connection", "keep-alive")),
+        .None => {}
+    }
+    http_validate_request_headers(headers.clone(), options.max_header_bytes)?
+    let version = if options.force_http10 { "1.0" } else { "1.1" }
+    let target = match absolute_form {
+        .Some(value) => value,
+        .None => url.request_target(),
+    }
+    let head = "${method} ${target} HTTP/${version}\r\nHost: ${http_host_header(url)}\r\n"
+    for pair in headers.clone() {
+        head.push(pair.0)
+        head.push(": ")
+        head.push(pair.1)
+        head.push("\r\n")
+    }
+    head.push("Connection: close\r\n\r\n")
+    (head, headers)
+}

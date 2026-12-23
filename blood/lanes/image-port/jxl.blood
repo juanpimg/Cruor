@@ -1,0 +1,251 @@
+namespace megi_image
+
+// Pure JPEG XL container (`jxlc`/`jxlp`), header and uncompressed Modular
+// decoding. Ported from crates/image/src/jxl.rs.
+//
+// The Rust `BitReader<'a>` borrows the byte slice; Blood has no borrowed
+// struct fields, so the bit offset is an inout parameter (`mut bit`).
+
+const JXL_NAKED_SIG: [u8; 2] = [0xFF, 0x0A]
+const JXL_CONTAINER_SIG: [u8; 12] = [0, 0, 0, 12, 74, 88, 76, 32, 0x0D, 0x0A, 0x87, 0x0A]
+
+// Reads `count` bits LSB-first, advancing `bit`.
+pub fn jxl_read_bits(bytes: [u8], mut bit: u64, count: u8, context: str) -> u32 fails { ImageError } {
+    if count == 0 {
+        return 0
+    }
+    let out = 0u32
+    let i: u32 = 0
+    while i < count.to_u32() {
+        let byte_idx = bit / 8
+        let bit_idx = (bit % 8).to_u32()
+        if byte_idx >= bytes.len() {
+            fail ImageError.Truncated { context }
+        }
+        let byte = bytes[byte_idx]
+        out = out | ((byte >> bit_idx) & 1).to_u32() << i
+        bit += 1
+        i += 1
+    }
+    out
+}
+
+// Reads a 2-bit selector then that many bits from a per-selector width table.
+pub fn jxl_read_u32_selector(bytes: [u8], mut bit: u64, bits_for_sel: [u8; 4], context: str) -> u32 fails { ImageError } {
+    let sel = jxl_read_bits(bytes, mut bit, 2, context)?
+    let width = bits_for_sel[sel.to_u64()]
+    jxl_read_bits(bytes, mut bit, width, context)
+}
+
+// First whole byte at or after the bit offset.
+pub fn jxl_byte_offset_aligned(bit: u64) -> u64 {
+    (bit + 7) / 8
+}
+
+// big-endian u32 at `offset`.
+fn jxl_be_u32(bytes: [u8], offset: u64) -> u32 {
+    (bytes[offset].to_u32() << 24)
+        | (bytes[offset + 1].to_u32() << 16)
+        | (bytes[offset + 2].to_u32() << 8)
+        | bytes[offset + 3].to_u32()
+}
+
+// big-endian u64 at `offset`.
+fn jxl_be_u64(bytes: [u8], offset: u64) -> u64 {
+    let value = 0u64
+    let i: u64 = 0
+    while i < 8 {
+        value = (value << 8) | bytes[offset + i].to_u64()
+        i += 1
+    }
+    value
+}
+
+// Extracts a raw JXL codestream from a naked codestream or an ISOBMFF
+// container (`jxlc`/`jxlp` boxes). Rust returns `Cow`; Blood always owns.
+pub fn jxl_extract_codestream(bytes: [u8]) -> Vec<u8> fails { ImageError } {
+    if starts_with_bytes(bytes, JXL_NAKED_SIG) {
+        return bytes.to_vec()
+    }
+    if !starts_with_bytes(bytes, JXL_CONTAINER_SIG) {
+        fail ImageError.InvalidSignature
+    }
+    let codestream: Vec<u8> = []
+    let offset: u64 = 0
+    while offset < bytes.len() {
+        if offset + 8 > bytes.len() {
+            fail ImageError.Truncated { context: "jxl box header" }
+        }
+        let raw_len = jxl_be_u32(bytes, offset).to_u64()
+        let hdr_len: u64 = 8
+        let total_len: u64 = 0
+        if raw_len == 0 {
+            total_len = bytes.len() - offset
+        } else if raw_len == 1 {
+            if offset + 16 > bytes.len() {
+                fail ImageError.Truncated { context: "jxl extended box" }
+            }
+            total_len = jxl_be_u64(bytes, offset + 8)
+            hdr_len = 16
+        } else {
+            total_len = raw_len
+        }
+        if total_len < hdr_len || total_len > bytes.len() - offset {
+            fail ImageError.Truncated { context: "jxl box payload" }
+        }
+        let box_type_start = offset + 4
+        let payload_start = offset + hdr_len
+        let payload_end = offset + total_len
+        if bytes_at_4(bytes, box_type_start, 106, 120, 108, 99) {
+            // "jxlc"
+            codestream.push_bytes(bytes[payload_start..payload_end])
+        } else if bytes_at_4(bytes, box_type_start, 106, 120, 108, 112) {
+            // "jxlp"
+            if payload_end - payload_start < 4 {
+                fail ImageError.Truncated { context: "jxlp sequence header" }
+            }
+            codestream.push_bytes(bytes[payload_start + 4..payload_end])
+        }
+        offset += total_len
+    }
+    if starts_with_bytes(codestream, JXL_NAKED_SIG) {
+        codestream
+    } else {
+        fail ImageError.InvalidData { reason: "jxl container missing jxlc/jxlp codestream" }
+    }
+}
+
+// Saturating u32 multiply.
+fn jxl_sat_mul(a: u32, b: u32) -> u32 {
+    let v = a.to_u64() * b.to_u64()
+    if v > std.u32.MAX.to_u64() { std.u32.MAX } else { v.to_u32() }
+}
+
+// Width implied by a height and the SizeHeader aspect-ratio code.
+pub fn jxl_width_from_ratio(height: u32, ratio: u32) -> u32 {
+    if ratio == 1 {
+        height
+    } else if ratio == 2 {
+        jxl_sat_mul(height, 12) / 10
+    } else if ratio == 3 {
+        jxl_sat_mul(height, 4) / 3
+    } else if ratio == 4 {
+        jxl_sat_mul(height, 3) / 2
+    } else if ratio == 5 {
+        jxl_sat_mul(height, 16) / 9
+    } else if ratio == 6 {
+        jxl_sat_mul(height, 5) / 4
+    } else if ratio == 7 {
+        jxl_sat_mul(height, 2)
+    } else {
+        height
+    }
+}
+
+// Decoded SizeHeader dimensions.
+pub struct JxlSize { pub width: u32, pub height: u32 }
+
+// Parses the SizeHeader (ISO/IEC 18181-1 Annex C).
+pub fn jxl_parse_size_header(bytes: [u8], mut bit: u64) -> JxlSize fails { ImageError } {
+    let small = jxl_read_bits(bytes, mut bit, 1, "jxl SizeHeader.small")?
+    if small == 1 {
+        let h_m1 = jxl_read_bits(bytes, mut bit, 5, "jxl SizeHeader.ysize")?
+        let height = (h_m1 + 1) * 8
+        let ratio = jxl_read_bits(bytes, mut bit, 3, "jxl SizeHeader.ratio")?
+        let width = if ratio == 0 {
+            (jxl_read_bits(bytes, mut bit, 5, "jxl SizeHeader.xsize")? + 1) * 8
+        } else {
+            jxl_width_from_ratio(height, ratio)
+        }
+        return JxlSize { width, height }
+    }
+    let height = jxl_read_u32_selector(bytes, mut bit, [9, 13, 18, 30], "jxl SizeHeader.ysize")?
+    let height = if height == std.u32.MAX { height } else { height + 1 }
+    let ratio = jxl_read_bits(bytes, mut bit, 3, "jxl SizeHeader.ratio")?
+    let width = if ratio == 0 {
+        let w = jxl_read_u32_selector(bytes, mut bit, [9, 13, 18, 30], "jxl SizeHeader.xsize")?
+        if w == std.u32.MAX { w } else { w + 1 }
+    } else {
+        jxl_width_from_ratio(height, ratio)
+    }
+    JxlSize { width, height }
+}
+
+// Decodes a JPEG XL codestream or ISOBMFF container into RGBA8.
+pub fn decode_jxl(bytes: [u8], limits: PngLimits) -> RgbaImage fails { ImageError } {
+    let source_limit = if limits.max_total_idat_bytes > 16_777_216 { limits.max_total_idat_bytes } else { 16_777_216 }
+    if bytes.len() > source_limit {
+        fail ImageError.LimitExceeded {
+            what: "jxl source bytes",
+            limit: limits.max_total_idat_bytes,
+            actual: bytes.len(),
+        }
+    }
+    let codestream = jxl_extract_codestream(bytes)?
+    if codestream.len() < 3 || !starts_with_bytes(codestream, JXL_NAKED_SIG) {
+        fail ImageError.Truncated { context: "jxl codestream" }
+    }
+
+    let payload = codestream[2..codestream.len()]
+    let bit: u64 = 0
+    let size = jxl_parse_size_header(payload, mut bit)?
+    let width = size.width
+    let height = size.height
+    if width == 0 || height == 0 {
+        fail ImageError.InvalidDimensions { width, height }
+    }
+    if width > limits.max_dimension || height > limits.max_dimension {
+        let largest = if width > height { width } else { height }
+        fail ImageError.LimitExceeded {
+            what: "jxl dimensions",
+            limit: limits.max_dimension.to_u64(),
+            actual: largest.to_u64(),
+        }
+    }
+    let pixels = width.to_u64() * height.to_u64()
+    if pixels > limits.max_pixels {
+        fail ImageError.LimitExceeded { what: "jxl pixels", limit: limits.max_pixels, actual: pixels }
+    }
+
+    // Consume ImageMetadata fast flag (`all_default`). Non-default full
+    // VarDCT/ANS streams are rejected cleanly rather than misread.
+    let all_default = jxl_read_bits(payload, mut bit, 1, "jxl ImageMetadata.all_default")?
+    if all_default != 1 {
+        fail ImageError.UnsupportedFeature { feature: "jxl non-default metadata / entropy frame" }
+    }
+
+    let payload_start = 2 + jxl_byte_offset_aligned(bit)
+    let frame: [u8] = if payload_start <= codestream.len() {
+        codestream[payload_start..codestream.len()]
+    } else {
+        []
+    }
+    if frame.len() < 2 || frame[0] != 0 || (frame[1] != 3 && frame[1] != 4) {
+        fail ImageError.UnsupportedFeature { feature: "jxl entropy-coded frame" }
+    }
+    let channels = frame[1].to_u64()
+    let raw = frame[2..frame.len()]
+    let px_count = pixels
+    if channels != 0 && px_count > std.u64.MAX / channels {
+        fail ImageError.InvalidDimensions { width, height }
+    }
+    let needed = px_count * channels
+    if raw.len() < needed {
+        fail ImageError.Truncated { context: "jxl pixel samples" }
+    }
+
+    let rgba: Vec<u8> = []
+    if channels == 4 {
+        rgba.push_bytes(raw[0..needed])
+    } else {
+        let i: u64 = 0
+        while i < px_count {
+            rgba.push(raw[i * 3])
+            rgba.push(raw[i * 3 + 1])
+            rgba.push(raw[i * 3 + 2])
+            rgba.push(255)
+            i += 1
+        }
+    }
+    return RgbaImage.new(width, height, rgba)?
+}

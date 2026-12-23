@@ -1,0 +1,257 @@
+namespace megi_image
+
+// PNG decoder chunk walk, inflate and pass driver.
+// Ported from crates/image/src/png/decode.rs.
+//
+// IDAT data is decompressed with Blood's std.compress.deflate (RFC 1950/1951)
+// instead of the crate-local inflater; a std error maps to a length mismatch
+// (ImageError.InvalidData) rather than ImageError.Inflate (NOTES.md).
+
+// True when the four-character chunk id equals the literal bytes.
+pub fn png_tag_is(kind: [u8; 4], a: u8, b: u8, c: u8, d: u8) -> bool {
+    kind[0] == a && kind[1] == b && kind[2] == c && kind[3] == d
+}
+
+fn png_is_ihdr(kind: [u8; 4]) -> bool { png_tag_is(kind, 73, 72, 68, 82) }
+fn png_is_plte(kind: [u8; 4]) -> bool { png_tag_is(kind, 80, 76, 84, 69) }
+fn png_is_trns(kind: [u8; 4]) -> bool { png_tag_is(kind, 116, 82, 78, 83) }
+fn png_is_idat(kind: [u8; 4]) -> bool { png_tag_is(kind, 73, 68, 65, 84) }
+fn png_is_iend(kind: [u8; 4]) -> bool { png_tag_is(kind, 73, 69, 78, 68) }
+
+// Critical chunks have an uppercase first letter.
+fn png_is_critical(kind: [u8; 4]) -> bool { kind[0] >= 65 && kind[0] <= 90 }
+
+// A header value for unreachable fallbacks after a `fail`.
+fn png_placeholder_header() -> PngHeader {
+    PngHeader { width: 0, height: 0, bit_depth: 8, color_type: 0, interlace: 0 }
+}
+
+// Decodes a complete PNG byte stream into an 8-bit RGBA image.
+pub fn decode_png(bytes: [u8], limits: PngLimits) -> RgbaImage fails { ImageError } {
+    if !starts_with_bytes(bytes, PNG_SIGNATURE) {
+        fail ImageError.InvalidSignature
+    }
+    let position: u64 = 8
+    let header: Option<PngHeader> = .None
+    let palette: Option<Vec<[u8; 3]>> = .None
+    let transparency: Option<PngTransparency> = .None
+    let idat: Vec<u8> = []
+    let seen_idat = false
+    let seen_idat_end = false
+    let seen_iend = false
+    let crc_table = crc32_table()
+
+    while position < bytes.len() {
+        if position + 4 > bytes.len() {
+            fail ImageError.Truncated { context: "chunk length" }
+        }
+        let length = png_be_u32(bytes, position).to_u64()
+        position += 4
+        if length > limits.max_chunk_bytes {
+            fail ImageError.LimitExceeded {
+                what: "PNG chunk length",
+                limit: limits.max_chunk_bytes,
+                actual: length,
+            }
+        }
+        if position + 4 > bytes.len() {
+            fail ImageError.Truncated { context: "chunk type" }
+        }
+        let kind: [u8; 4] = [bytes[position], bytes[position + 1], bytes[position + 2], bytes[position + 3]]
+        position += 4
+        if length > bytes.len() || position + length + 4 > bytes.len() {
+            fail ImageError.Truncated { context: "chunk data" }
+        }
+        let data = bytes[position..position + length]
+        position += length
+        let stored_crc = png_be_u32(bytes, position)
+        position += 4
+        let state = crc32_update_with(crc_table, 0xFFFF_FFFF, kind)
+        let computed_crc = !crc32_update_with(crc_table, state, data)
+        if stored_crc != computed_crc {
+            fail ImageError.CrcMismatch {
+                chunk: kind,
+                expected: stored_crc,
+                actual: computed_crc,
+            }
+        }
+
+        // IHDR must be the first chunk: reject anything before it.
+        if header.is_none() && !png_is_ihdr(kind) {
+            fail invalid_png_chunk(kind, "chunk before IHDR")
+        }
+        // IDAT chunks must be consecutive: once a non-IDAT chunk follows IDAT,
+        // no further IDAT may appear (trailing metadata before IEND is valid).
+        if seen_idat && !png_is_idat(kind) && !png_is_iend(kind)
+            && !png_is_trns(kind) && !png_is_plte(kind) {
+            seen_idat_end = true
+        }
+
+        if png_is_ihdr(kind) {
+            if header.is_some() {
+                fail invalid_png_chunk(kind, "duplicate IHDR")
+            }
+            header = .Some(png_parse_ihdr(data, limits)?)
+        } else if png_is_plte(kind) {
+            if header.is_none() {
+                fail invalid_png_chunk(kind, "PLTE before IHDR")
+            }
+            if seen_idat {
+                fail invalid_png_chunk(kind, "PLTE after IDAT")
+            }
+            if palette.is_some() {
+                fail invalid_png_chunk(kind, "duplicate PLTE")
+            }
+            let current = match header {
+                .Some(h) => h,
+                .None => {
+                    fail invalid_png_chunk(kind, "PLTE before IHDR")
+                    png_placeholder_header()
+                }
+            }
+            palette = .Some(png_parse_palette(data, current)?)
+        } else if png_is_trns(kind) {
+            if header.is_none() {
+                fail invalid_png_chunk(kind, "tRNS before IHDR")
+            }
+            if seen_idat {
+                fail invalid_png_chunk(kind, "tRNS after IDAT")
+            }
+            if transparency.is_some() {
+                fail invalid_png_chunk(kind, "duplicate tRNS")
+            }
+            let current = match header {
+                .Some(h) => h,
+                .None => {
+                    fail invalid_png_chunk(kind, "tRNS before IHDR")
+                    png_placeholder_header()
+                }
+            }
+            transparency = .Some(png_parse_transparency(data, current, palette.clone())?)
+        } else if png_is_idat(kind) {
+            if header.is_none() {
+                fail invalid_png_chunk(kind, "IDAT before IHDR")
+            }
+            if seen_idat_end {
+                fail invalid_png_chunk(kind, "non-consecutive IDAT")
+            }
+            let current = match header {
+                .Some(h) => h,
+                .None => {
+                    fail invalid_png_chunk(kind, "IDAT before IHDR")
+                    png_placeholder_header()
+                }
+            }
+            if current.color_type == 3 && palette.is_none() {
+                fail invalid_png_chunk(kind, "indexed PNG without PLTE")
+            }
+            let total = idat.len() + length
+            if total < idat.len() || total > limits.max_total_idat_bytes {
+                fail ImageError.LimitExceeded {
+                    what: "total IDAT size",
+                    limit: limits.max_total_idat_bytes,
+                    actual: total,
+                }
+            }
+            idat.push_bytes(data)
+            seen_idat = true
+        } else if png_is_iend(kind) {
+            if length != 0 {
+                fail invalid_png_chunk(kind, "IEND must be empty")
+            }
+            seen_iend = true
+            if position < bytes.len() {
+                fail invalid_png_chunk(kind, "trailing data after IEND")
+            }
+            break
+        } else if png_is_critical(kind) {
+            // Unknown critical chunk: the decoder cannot ignore it.
+            fail ImageError.UnsupportedFeature { feature: "unknown critical PNG chunk" }
+        }
+        // Ancillary chunks (gAMA, sRGB, iCCP, pHYs, tEXt, ...) are skipped.
+    }
+
+    if !seen_iend {
+        fail ImageError.Truncated { context: "IEND chunk" }
+    }
+    let current_header = match header {
+        .Some(h) => h,
+        .None => {
+            fail invalid_png_chunk([73, 72, 68, 82], "missing IHDR")
+            png_placeholder_header()
+        }
+    }
+    if idat.is_empty() {
+        fail invalid_png_chunk([73, 68, 65, 84], "missing IDAT data")
+    }
+    if current_header.color_type == 3 && palette.is_none() {
+        fail invalid_png_chunk([80, 76, 84, 69], "indexed PNG without PLTE")
+    }
+
+    let expected = png_filtered_len(current_header)?
+    let opts = std.compress.deflate.Options.default()
+    opts.max_out = expected + 64
+    opts.size_hint = expected
+    let inflated: Vec<u8> = std.compress.deflate.inflate_zlib(idat[0..idat.len()], opts) ?? []
+    if inflated.len() != expected {
+        fail ImageError.InvalidData { reason: "decompressed size does not match the scanline layout" }
+    }
+
+    let rgba_size = rgba_len(current_header.width, current_header.height)?
+    let max_rgba = limits.max_pixels * 4
+    if rgba_size > max_rgba {
+        fail ImageError.LimitExceeded {
+            what: "decoded image bytes",
+            limit: max_rgba,
+            actual: rgba_size,
+        }
+    }
+    let output = zero_bytes(rgba_size)
+    let offset: u64 = 0
+    if current_header.interlace == 0 {
+        png_decode_pass(current_header, palette, transparency, inflated, mut offset, 0, 0, 1, 1, mut output)?
+    } else {
+        let pass: u64 = 0
+        while pass < 7 {
+            let p = pass.to_u32()
+            png_decode_pass(current_header, palette, transparency, inflated, mut offset, ADAM7_X0[p], ADAM7_Y0[p], ADAM7_DX[p], ADAM7_DY[p], mut output)?
+            pass += 1
+        }
+    }
+    if offset != inflated.len() {
+        fail ImageError.InvalidData { reason: "trailing bytes after the interlaced scanlines" }
+    }
+    return RgbaImage.new(current_header.width, current_header.height, output)?
+}
+
+// Decodes one interlace pass from `inflated` into `image`.
+pub fn png_decode_pass(header: PngHeader, palette: Option<Vec<[u8; 3]>>, transparency: Option<PngTransparency>, inflated: [u8], mut offset: u64, x0: u32, y0: u32, dx: u32, dy: u32, mut image: Vec<u8>) -> () fails { ImageError } {
+    let width = png_pass_size(header.width, x0, dx)
+    let height = png_pass_size(header.height, y0, dy)
+    if width == 0 || height == 0 {
+        return
+    }
+    let row_length = png_row_bytes(width, header.bits_per_pixel())?
+    let bpp = header.filter_bpp()
+    let previous = zero_bytes(row_length)
+    let current = zero_bytes(row_length)
+    let row_index: u32 = 0
+    while row_index < height {
+        if offset >= inflated.len() {
+            fail ImageError.Truncated { context: "scanline filter byte" }
+        }
+        let filter = inflated[offset]
+        offset += 1
+        let end = offset + row_length
+        if end < offset || end > inflated.len() {
+            fail ImageError.Truncated { context: "scanline data" }
+        }
+        current = inflated[offset..end].to_vec()
+        offset = end
+        png_unfilter(mut current, previous, filter, bpp)?
+        let y = y0 + row_index * dy
+        png_render_row(header, palette, transparency, current, width, x0, y, dx, mut image)?
+        previous = current
+        row_index += 1
+    }
+}

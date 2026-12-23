@@ -1,0 +1,204 @@
+namespace megi_html
+
+// Public document and fragment parsing entry points.
+// Ported from crates/html/src/tree_builder/document.rs.
+
+pub fn parse_document(input: str, scripting_enabled: bool) -> megi_core.Document {
+    parse_document_with_options(input, scripting_enabled, ParseOptions.default()).document
+}
+
+pub fn parse_document_with_options(
+    input: str,
+    scripting_enabled: bool,
+    options: ParseOptions,
+) -> ParseOutcome {
+    parse_document_with_options_and_executor(input, scripting_enabled, options, .None)
+}
+
+pub fn parse_document_with_options_and_executor(
+    input: str,
+    scripting_enabled: bool,
+    options: ParseOptions,
+    move executor: Option<ScriptExecutor>,
+) -> ParseOutcome {
+    let (truncated_input, input_truncated) = truncate_input(input, options.max_input_bytes)
+    let tok = Tokenizer.from_str_input(truncated_input, TokenizerConfig.default())
+    let tb = TreeBuilder.with_options(scripting_enabled, options)
+    tb.limit_violations.input_truncated = input_truncated
+    match executor {
+        .Some(e) => tb = tb.with_script_executor(move e),
+        .None => {}
+    }
+
+    drive_tokenizer(mut tok, mut tb)
+
+    // Ensure <html>, <head> and <body> exist if parsing ended early. A script
+    // that detached the document element must not have it re-created.
+    let root = tb.doc.root()
+    let has_html = false
+    for id in tb.doc.children(root) {
+        if tb.node_in_html(id, "html") {
+            has_html = true
+        }
+    }
+    if !tb.html_element_seen
+        && !has_html
+        && tb.mode != InsertionMode.InFrameset
+        && tb.mode != InsertionMode.AfterFrameset
+    {
+        let html_id = tb.doc.create_element(.Html, "html", [])
+        let head_id = tb.doc.create_element(.Html, "head", [])
+        let body_id = tb.doc.create_element(.Html, "body", [])
+        let _ = tb.doc.append_child(root, html_id)
+        let _ = tb.doc.append_child(html_id, head_id)
+        let _ = tb.doc.append_child(html_id, body_id)
+    } else {
+        let html_child: Option<megi_core.NodeId> = .None
+        for id in tb.doc.children(root) {
+            if html_child.is_none() && tb.node_in_html(id, "html") {
+                html_child = .Some(id)
+            }
+        }
+        if html_child is .Some(html_id) {
+            let has_head = false
+            let has_body_or_frameset = false
+            for id in tb.doc.children(html_id) {
+                if tb.node_in_html(id, "head") {
+                    has_head = true
+                }
+                if tb.node_in_html(id, "body") || tb.node_in_html(id, "frameset") {
+                    has_body_or_frameset = true
+                }
+            }
+            if !has_head {
+                let head_id = tb.doc.create_element(.Html, "head", [])
+                let _ = tb.doc.append_child(html_id, head_id)
+            }
+            if !has_body_or_frameset {
+                let body_id = tb.doc.create_element(.Html, "body", [])
+                let _ = tb.doc.append_child(html_id, body_id)
+            }
+        }
+    }
+
+    tb.update_selectedcontent_elements()
+    ParseOutcome {
+        document: tb.doc,
+        limit_violations: tb.limit_violations,
+        script_errors: tb.script_errors,
+        parse_errors: tb.parse_errors,
+        script_log: tb.script_log,
+    }
+}
+
+pub fn parse_document_with_script_executor(
+    input: str,
+    scripting_enabled: bool,
+    move executor: ScriptExecutor,
+) -> ParseOutcome {
+    parse_document_with_options_and_executor(
+        input,
+        scripting_enabled,
+        ParseOptions.default(),
+        .Some(executor),
+    )
+}
+
+pub fn parse_fragment(
+    input: str,
+    context_namespace: megi_core.Namespace,
+    context_local_name: str,
+    scripting_enabled: bool,
+) -> megi_core.Document {
+    parse_fragment_with_options(
+        input,
+        context_namespace,
+        context_local_name,
+        scripting_enabled,
+        ParseOptions.default(),
+    )
+    .document
+}
+
+pub fn parse_fragment_with_options(
+    input: str,
+    context_namespace: megi_core.Namespace,
+    context_local_name: str,
+    scripting_enabled: bool,
+    options: ParseOptions,
+) -> ParseOutcome {
+    let tb = TreeBuilder.with_options(scripting_enabled, options)
+    run_fragment_parser(
+        mut tb,
+        input,
+        context_namespace,
+        context_local_name,
+        scripting_enabled,
+        options,
+    )
+    ParseOutcome {
+        document: tb.doc,
+        limit_violations: tb.limit_violations,
+        script_errors: tb.script_errors,
+        parse_errors: tb.parse_errors,
+        script_log: tb.script_log,
+    }
+}
+
+// Parses an HTML fragment into an existing Document, appending the new
+// children to doc.root() (§13.4).
+//
+// The oracle wraps the parse in catch_unwind so a parser panic cannot erase
+// the caller's DOM (#1454). Blood has no catchable panics (traps end the
+// process), so this port parses in a fresh arena first and imports only on
+// success; a failed import rolls back every node appended in this call.
+pub fn parse_fragment_into(
+    mut doc: megi_core.Document,
+    input: str,
+    context_namespace: megi_core.Namespace,
+    context_local_name: str,
+    scripting_enabled: bool,
+    options: ParseOptions,
+) -> LimitViolations {
+    let outcome = parse_fragment_with_options(
+        input,
+        context_namespace,
+        context_local_name,
+        scripting_enabled,
+        options,
+    )
+    let limit_violations = outcome.limit_violations
+    if !limit_violations.is_empty() {
+        return limit_violations
+    }
+    let fragment = outcome.document
+    let fragment_children = fragment.children(fragment.root())
+    let target = doc.root()
+    let imported: Vec<megi_core.NodeId> = []
+    let failed = false
+    for child in fragment_children {
+        let cloned = try {
+            doc.clone_node_into(fragment, child, true)?
+        } catch {
+            megi_core.DomError.UnknownNode(_) => { failed = true; break },
+            megi_core.DomError.NotAnElement(_) => { failed = true; break },
+            megi_core.DomError.NotAChild { .. } => { failed = true; break },
+            megi_core.DomError.HierarchyRequest { .. } => { failed = true; break },
+            megi_core.DomError.CannotHaveChildren(_) => { failed = true; break },
+            megi_core.DomError.DetachedNode(_) => { failed = true; break },
+            megi_core.DomError.NodeLimitExceeded => { failed = true; break },
+        }
+        imported.push(cloned)
+        if !doc.append_child(target, cloned) {
+            failed = true
+            break
+        }
+    }
+    if failed {
+        for node in imported {
+            doc.remove_subtree(node)
+        }
+        return LimitViolations { nodes_exceeded: 1, ..LimitViolations.default() }
+    }
+    LimitViolations.default()
+}

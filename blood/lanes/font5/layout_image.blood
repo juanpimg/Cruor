@@ -1,0 +1,132 @@
+namespace megi
+
+// <img> in inline flow: the intrinsic size capped to the line width with the
+// aspect ratio kept, or Chrome's small broken-image icon followed by the alt
+// text when the resource is missing or broken.
+
+fn image_font_size(st: Style) -> u64 {
+    if st.font_size < 1 { 16 } else { st.font_size }
+}
+
+// Width of Chrome's broken-image icon: about three quarters of the em.
+fn broken_icon_width(fs: u64) -> u64 {
+    let w = fs * 3 / 4
+    if w < 4 { 4 } else { w }
+}
+
+// The icon fills the ascent, so its bottom edge lands on the baseline.
+fn broken_icon_height(fs: u64) -> u64 {
+    let h = text_ascent(fs)
+    if h < 4 { 4 } else { h }
+}
+
+fn alt_width(d: Dom, node: u64, st: Style) -> u64 {
+    let alt = d.attr(node, "alt") ?? ""
+    text_width_face(alt, image_font_size(st), st.font_family, st.bold)
+}
+
+/// Intrinsic image size overridden by CSS (or presentational) width/height,
+/// keeping the aspect ratio when only one side is given.
+fn image_target(l: Layout, node: u64, st: Style) -> (u64, u64) {
+    let iw = l.res.image_width(node)
+    let ih = l.res.image_height(node)
+    if iw == 0 || ih == 0 { return (iw, ih) }
+    if st.width > 0 && st.height > 0 { return (st.width, st.height) }
+    if st.width > 0 { return (st.width, ih * st.width / iw) }
+    if st.height > 0 { return (iw * st.height / ih, st.height) }
+    (iw, ih)
+}
+
+/// Natural (margin box) width of the image atom, used for line wrapping
+/// before the available width caps it.
+fn image_atom_outer(l: Layout, d: Dom, node: u64, st: Style) -> u64 {
+    let (w, h) = image_target(l, node, st)
+    let inner = if w > 0 && h > 0 {
+        w
+    } else {
+        let src = d.attr(node, "src") ?? ""
+        let tw = alt_width(d, node, st)
+        if src.len() == 0 {
+            tw
+        } else {
+            broken_icon_width(image_font_size(st)) + tw
+        }
+    }
+    inner + st.margin.horizontal()
+}
+
+// Chrome's broken-image icon: a small page with a folded corner and a green
+// hill, painted as background rectangles so no new box kind is needed.
+fn broken_icon(mut l: Layout, parent_box: u64, x: u64, y: u64, st: Style) -> u64 {
+    let fs = image_font_size(st)
+    let w = broken_icon_width(fs)
+    let h = broken_icon_height(fs)
+    let ist = st
+    ist.background = Color.hex(0xC6D8F4)
+    ist.border = Edges.all(1)
+    ist.border_color = Color.hex(0x999999)
+    ist.padding = Edges.zero()
+    let id = add_box(mut l, 0, false, x, y, w, h, ist, "")
+    l.boxes[id].inline_box = true
+    add_child(mut l, parent_box, id)
+    // Folded white corner at the top right.
+    let fold = if w > 6 { w / 3 } else { 2 }
+    let fst = ist
+    fst.background = Color.hex(0xFFFFFF)
+    fst.border = Edges.zero()
+    let fid = add_box(mut l, 0, true, x + w - fold - 1, y + 1, fold, fold, fst, "")
+    add_child(mut l, id, fid)
+    // Green hill along the bottom.
+    let hill = if w > 8 { w - 4 } else { 2 }
+    let hh = if h > 8 { h / 4 } else { 2 }
+    let gst = ist
+    gst.background = Color.hex(0x58AE39)
+    gst.border = Edges.zero()
+    let gid = add_box(mut l, 0, true, x + 2, y + h - hh - 2, hill, hh, gst, "")
+    add_child(mut l, id, gid)
+    w
+}
+
+/// Places the image (or its Chrome-like broken placeholder) at (x, y),
+/// capped to `avail`. Returns the advance width and the height it
+/// contributes to the line.
+fn layout_image_atom(mut l: Layout, d: Dom, node: u64, parent_box: u64, x: u64, y: u64, avail: u64, st: Style) -> (u64, u64) {
+    let (iw, ih) = image_target(l, node, st)
+    let left = x + st.margin.left
+    let fs = image_font_size(st)
+    let lh = st.line_h()
+    if iw > 0 && ih > 0 {
+        let w = if iw > avail { avail } else { iw }
+        let h = if iw > avail { ih * avail / iw } else { ih }
+        let w2 = if w == 0 { 1 } else { w }
+        let h2 = if h == 0 { 1 } else { h }
+        // The image box starts at the line top: the engine's text boxes share
+        // that convention, and a small image keeps the strut's line height.
+        let id = add_box(mut l, node, false, left, y, w2, h2, st, "")
+        l.boxes[id].image = true
+        add_child(mut l, parent_box, id)
+        let contributed = if h2 > lh { h2 } else { lh }
+        return (w2 + st.margin.horizontal(), contributed + st.margin.vertical())
+    }
+    let src = d.attr(node, "src") ?? ""
+    let alt = d.attr(node, "alt") ?? ""
+    if src.len() == 0 {
+        // No source: the element stands for its alt text (or nothing).
+        if alt.len() == 0 {
+            return (st.margin.horizontal(), 0)
+        }
+        let tw = alt_width(d, node, st)
+        let tid = add_box(mut l, node, false, left, y, tw, lh, st, alt)
+        add_child(mut l, parent_box, tid)
+        return (tw + st.margin.horizontal(), lh + st.margin.vertical())
+    }
+    let tw = alt_width(d, node, st)
+    // The alt run is the element's visible text and carries the run's style;
+    // the icon is a painted decoration to its left.
+    if tw > 0 {
+        let tid = add_box(mut l, node, false, left + broken_icon_width(fs), y, tw, lh, st, alt)
+        add_child(mut l, parent_box, tid)
+    }
+    let icon = broken_icon(mut l, parent_box, left, y, st)
+    (icon + tw + st.margin.horizontal(), lh + st.margin.vertical())
+}

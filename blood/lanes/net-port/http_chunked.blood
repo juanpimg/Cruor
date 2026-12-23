@@ -1,0 +1,277 @@
+namespace megi_net
+
+// Chunked transfer coding (RFC 9112 §7.1): a buffered chunked reader over a
+// byte buffer and request-body chunk framing.
+// Ported from crates/net/src/http/chunked.rs without the socket half: the
+// oracle's ConnReader wraps a Transport, this reader wraps its input bytes
+// (NOTES.md). The streaming callback variant is deferred with the transport.
+
+@derive(Eq)
+pub struct HttpChunkedReader {
+    input: Vec<u8>,
+    pos: u64,
+}
+
+pub fn HttpChunkedReader.new(input: Vec<u8>) -> HttpChunkedReader {
+    HttpChunkedReader { input, pos: 0 }
+}
+
+// Bytes consumed so far (the oracle's buffered position).
+pub fn HttpChunkedReader.position(r: HttpChunkedReader) -> u64 { r.pos }
+
+fn HttpChunkedReader.read_byte(mut r: HttpChunkedReader) -> Option<u8> {
+    if r.pos >= r.input.len() {
+        return Option.None
+    }
+    let byte = r.input[r.pos]
+    r.pos += 1
+    Option.Some(byte)
+}
+
+// Reads one CRLF-terminated line (content without the terminator). Returns
+// None only when the input ends before any byte of the line.
+fn HttpChunkedReader.read_line(mut r: HttpChunkedReader, max_bytes: u64) -> Option<Vec<u8>> fails { NetError } {
+    let line: Vec<u8> = []
+    loop {
+        match r.read_byte() {
+            .None => {
+                if line.len() == 0 {
+                    return Option.None
+                }
+                fail NetError.BodyIncomplete
+            }
+            .Some(byte) => {
+                if byte == 10 {
+                    if line.len() > 0 && line[line.len() - 1] == 13 {
+                        let _ = line.pop()
+                    }
+                    return Option.Some(line)
+                }
+                line.push(byte)
+                if line.len() > max_bytes {
+                    fail NetError.InvalidResponse("HTTP line exceeds the configured maximum")
+                }
+            }
+        }
+    }
+    fail NetError.BodyIncomplete
+}
+
+fn HttpChunkedReader.read_exact_body(mut r: HttpChunkedReader, length: u64) -> Vec<u8> fails { NetError } {
+    if r.input.len() - r.pos < length {
+        fail NetError.BodyIncomplete
+    }
+    let body: Vec<u8> = []
+    let end = r.pos + length
+    while r.pos < end {
+        body.push(r.input[r.pos])
+        r.pos += 1
+    }
+    body
+}
+
+fn HttpChunkedReader.read_to_end_capped(mut r: HttpChunkedReader, max_bytes: u64) -> Vec<u8> fails { NetError } {
+    let available = r.input.len() - r.pos
+    if available > max_bytes {
+        fail NetError.ResponseTooLarge
+    }
+    let body: Vec<u8> = []
+    while r.pos < r.input.len() {
+        body.push(r.input[r.pos])
+        r.pos += 1
+    }
+    body
+}
+
+fn http_trim_ows(s: str) -> str {
+    let start: u64 = 0
+    let end = s.len()
+    while start < end {
+        let b = s.byte(start)
+        if b != 32 && b != 9 {
+            break
+        }
+        start += 1
+    }
+    while end > start {
+        let b = s.byte(end - 1)
+        if b != 32 && b != 9 {
+            break
+        }
+        end -= 1
+    }
+    s[start..end].clone()
+}
+
+// Hex u64, saturating is NOT used: a 16-hex-digit chunk size must be rejected
+// on overflow instead of wrapping (RFC 9112 §7.1).
+fn http_parse_hex_u64(text: str) -> Option<u64> {
+    if text.len() == 0 {
+        return Option.None
+    }
+    let value: u64 = 0
+    let i: u64 = 0
+    while i < text.len() {
+        let digit = match url_hex_value(text.byte(i)) {
+            .Some(d) => d.to_u64(),
+            .None => return Option.None,
+        }
+        if value > (std.u64.MAX - digit) / 16 {
+            return Option.None
+        }
+        value = value * 16 + digit
+        i += 1
+    }
+    Option.Some(value)
+}
+
+fn http_latin1(bytes: Vec<u8>) -> str {
+    let out = ""
+    for b in bytes {
+        out.push(std.text.from_scalar(b.to_u32()))
+    }
+    out
+}
+
+// Reads a chunked body plus trailers, capped like the oracle.
+pub fn HttpChunkedReader.read_chunked(
+    mut r: HttpChunkedReader,
+    max_bytes: u64,
+    max_header_bytes: u64,
+) -> (Vec<u8>, Vec<(str, str)>) fails { NetError } {
+    let body: Vec<u8> = []
+    loop {
+        let size_line = match r.read_line(1024)? {
+            .Some(line) => line,
+            .None => fail NetError.BodyIncomplete,
+        }
+        let size_text = http_trim_ows(http_chunk_size_token(size_line))
+        let size = match http_parse_hex_u64(size_text.clone()) {
+            .Some(v) => v,
+            .None => fail NetError.InvalidResponse("invalid chunk size `${size_text}`"),
+        }
+        if size == 0 {
+            let trailers: Vec<(str, str)> = []
+            let trailer_bytes: u64 = 0
+            loop {
+                match r.read_line(1024)? {
+                    .None => return (body, trailers),
+                    .Some(line) => {
+                        if line.len() == 0 {
+                            return (body, trailers)
+                        }
+                        trailer_bytes += line.len() + 2
+                        if trailer_bytes > max_header_bytes {
+                            fail NetError.HeadersTooLarge
+                        }
+                        let text = http_latin1(line)
+                        match url_split_once(text, 58) {
+                            .Some(pair) => trailers.push((pair.0.trim(), pair.1.trim())),
+                            .None => {}
+                        }
+                    }
+                }
+            }
+        }
+        if body.len() > max_bytes || size > max_bytes - body.len() {
+            fail NetError.ResponseTooLarge
+        }
+        let data = r.read_exact_body(size)?
+        for b in data {
+            body.push(b)
+        }
+        let terminator = match r.read_line(2)? {
+            .Some(line) => line,
+            .None => fail NetError.BodyIncomplete,
+        }
+        if terminator.len() != 0 {
+            fail NetError.InvalidResponse("missing CRLF after chunk data")
+        }
+    }
+    fail NetError.BodyIncomplete
+}
+
+// The part of a chunk-size line before `;` (chunk extensions are ignored).
+fn http_chunk_size_token(line: Vec<u8>) -> str {
+    let end = line.len()
+    let i: u64 = 0
+    while i < line.len() {
+        if line[i] == 59 {
+            end = i
+            break
+        }
+        i += 1
+    }
+    let bytes: Vec<u8> = []
+    let j: u64 = 0
+    while j < end {
+        bytes.push(line[j])
+        j += 1
+    }
+    http_latin1(bytes)
+}
+
+fn http_push_str(mut out: Vec<u8>, s: str) {
+    let i: u64 = 0
+    while i < s.len() {
+        out.push(s.byte(i))
+        i += 1
+    }
+}
+
+fn http_push_hex(mut out: Vec<u8>, value: u64) {
+    if value == 0 {
+        out.push(48)
+        return
+    }
+    let digits: Vec<u8> = []
+    let rest = value
+    while rest > 0 {
+        let nibble = (rest & 15).to_u8()
+        digits.push(if nibble < 10 { 48 + nibble } else { 87 + nibble })
+        rest = rest >> 4
+    }
+    let i = digits.len()
+    while i > 0 {
+        i -= 1
+        out.push(digits[i])
+    }
+}
+
+// Chunk-frames a request body and its trailers (HTTP/1.1 chunked encoding).
+pub fn http_chunked_encode(body: Vec<u8>, trailers: Vec<(str, str)>) -> Vec<u8> {
+    let out: Vec<u8> = []
+    if body.len() > 0 {
+        http_push_hex(mut out, body.len())
+        out.push(13)
+        out.push(10)
+        for b in body {
+            out.push(b)
+        }
+        out.push(13)
+        out.push(10)
+    }
+    out.push(48)
+    out.push(13)
+    out.push(10)
+    for pair in trailers {
+        http_push_str(mut out, pair.0)
+        out.push(58)
+        out.push(32)
+        http_push_str(mut out, pair.1)
+        out.push(13)
+        out.push(10)
+    }
+    out.push(13)
+    out.push(10)
+    out
+}
+
+// Identity body followed by nothing, or chunked framing when `chunked`.
+pub fn http_frame_body(body: Vec<u8>, chunked: bool, trailers: Vec<(str, str)>) -> Vec<u8> {
+    if chunked {
+        http_chunked_encode(body, trailers)
+    } else {
+        body
+    }
+}

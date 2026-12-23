@@ -1,0 +1,175 @@
+namespace megi_bench
+
+// Hot-script workloads: pure engine time vs DOM-binding time (#M8#1).
+// Ported from crates/bench/src/benches/js_hot.rs.
+//
+// Both scripts come from the same real-site pattern in
+// `tests/fixtures/js_corpus/jquery_like.html`: `querySelectorAll('.item')`
+// followed by a hot loop of `getAttribute('data-index')`. The paired rows
+// differ only in the object behind `items[i]`: plain JS objects in
+// `js/hot-engine` (`engine_time_ms`) and real DOM wrappers in
+// `js/hot-bindings` (`binding_time_ms` + engine). The delta isolates the
+// Rust bridge; it is computed in `docs/PERFORMANCE.md`, never claimed as a
+// cross-engine comparison. A third row evaluates the unmodified inline
+// script of the committed `wikipedia_null` corpus fixture.
+//
+// The oracle also creates three `JsRuntime`s and probes each script before
+// registering; the JS runtime is a separate engine crate (NOTES.md).
+
+pub const ITEMS: u64 = 200
+pub const REPS: u64 = 100
+
+// HTML with `items` real elements for the binding variant.
+pub fn fixture_html(items: u64) -> str {
+    let html: str = ""
+    html.push("<!doctype html><html><body>")
+    for index in 0..items {
+        html.push("<div class=\"item\" data-index=\"")
+        std.text.push_u64(mut html, index)
+        html.push("\"></div>")
+    }
+    html.push("<div id=\"result\">pending</div></body></html>")
+    html
+}
+
+// One-off setup for the engine variant, evaluated before the timed window.
+// Keeping the shim allocation out of the loop is what makes the paired rows
+// comparable: both variants select their `items` collection per evaluation.
+pub fn engine_setup_script(items: u64) -> str {
+    let script: str = "var __shims = new Array("
+    std.text.push_u64(mut script, items)
+    script.push(");for (var i = 0; i < ")
+    std.text.push_u64(mut script, items)
+    script.push("; i++) {__shims[i] = { getAttribute: function (name) { return name === 'data-index' ? 'x' : ''; } };}")
+    script
+}
+
+// Engine-only variant: identical loop and method calls on plain JS objects.
+pub fn engine_script(items: u64, reps: u64) -> str {
+    let script: str = "(function () {var items = __shims;var acc = '';for (var r = 0; r < "
+    std.text.push_u64(mut script, reps)
+    script.push("; r++) {for (var i = 0; i < ")
+    std.text.push_u64(mut script, items)
+    script.push("; i++) { acc = items[i].getAttribute('data-index'); }}return acc;})()")
+    script
+}
+
+// DOM variant: same loop and call count, but each call crosses into Rust.
+pub fn bindings_script(items: u64, reps: u64) -> str {
+    let script: str = "(function () {var items = document.querySelectorAll('.item');var acc = '';for (var r = 0; r < "
+    std.text.push_u64(mut script, reps)
+    script.push("; r++) {for (var i = 0; i < ")
+    std.text.push_u64(mut script, items)
+    script.push("; i++) { acc = items[i].getAttribute('data-index'); }}return acc;})()")
+    script
+}
+
+// Extracts the single inline script from the committed corpus fixture.
+//
+// Rust `expect`s both markers; a trap is the closest Blood equivalent, with an
+// empty string as the unreachable fallback value.
+pub fn inline_script(html: str) -> str {
+    let start: u64 = 0
+    match find_text(html, "<script>") {
+        .Some(at) => start = at + "<script>".len(),
+        .None => {
+            assert false
+            return ""
+        },
+    }
+    let rest = html[start..html.len()]
+    let end: u64 = 0
+    match find_text(rest, "</script>") {
+        .Some(at) => end = start + at,
+        .None => {
+            assert false
+            return ""
+        },
+    }
+    html[start..end]
+}
+
+// The committed `tests/fixtures/js_corpus/wikipedia_null.html`, line by line.
+//
+// The inline script contains `$1`/`$2` replacement references and a `$` regex
+// anchor, so those lines are raw strings (`r"..."`), which never interpolate.
+pub fn corpus_html() -> str {
+    let html: str = ""
+    html.push("<!doctype html>\n")
+    html.push("<html class=\"client-js vector-feature-foo\">\n")
+    html.push("<head><meta charset=\"utf-8\"><title>Wikipedia null-conversion corpus</title></head>\n")
+    html.push("<body>\n")
+    html.push("<div id=\"result\">pending</div>\n")
+    html.push("<script>\n")
+    html.push("// Offline adaptation of es.wikipedia.org/wiki/Rust inline-script-0: the archived\n")
+    html.push("// failure was \"cannot convert 'null' or 'undefined' to object\" when\n")
+    html.push("// document.cookie was not a string. document.cookie is empty here on purpose.\n")
+    html.push("(function () {\n")
+    html.push("  function record(text) {\n")
+    html.push("    document.getElementById('result').textContent = text;\n")
+    html.push("  }\n")
+    html.push("  try {\n")
+    html.push("    var className = document.documentElement.className;\n")
+    html.push(r"    var cookie = document.cookie.match(/(?:^|; )eswikimwclientpreferences=([^;]+)/);")
+    html.push("\n")
+    html.push("    if (cookie) {\n")
+    html.push("      cookie[1].split('%2C').forEach(function (pref) {\n")
+    html.push("        className = className.replace(\n")
+    html.push(r"          new RegExp('-clientpref-' + pref + '( |$)'),")
+    html.push("\n")
+    html.push(r"          '$1' + pref + '$2'")
+    html.push("\n")
+    html.push("        );\n")
+    html.push("      });\n")
+    html.push("    }\n")
+    html.push("    document.documentElement.className = className;\n")
+    html.push("    record('pass:' + className);\n")
+    html.push("  } catch (error) {\n")
+    html.push("    console.error('wikipedia_null corpus: ' + error);\n")
+    html.push("    record('fail:' + error);\n")
+    html.push("  }\n")
+    html.push("})();\n")
+    html.push("</script>\n")
+    html.push("</body>\n")
+    html.push("</html>\n")
+    html
+}
+
+// Registers the three JS workloads.
+//
+// Runtime creation and script compilation happen in the oracle before the
+// timed window; the rows here carry the scripts and the executor owns the
+// runtimes.
+pub fn register_js_hot(mut suite: Suite, factor: f64) {
+    let items = scale(ITEMS, factor)
+    let reps = scale(REPS, factor)
+    let html = fixture_html(items)
+    let engine_script_text = engine_script(items, reps)
+    let bindings_script_text = bindings_script(items, reps)
+    let corpus_script = inline_script(corpus_html())
+    let calls = (items * reps).to_f64()
+
+    let entry = BenchEntry.new(
+        "js/hot-engine",
+        "js",
+        "${items} shims × ${reps} getAttribute calls, no Rust bridge",
+        BenchOp.JsEngine { setup: engine_setup_script(items), script: engine_script_text },
+    )
+    suite.add(entry.with_units(calls, "calls"))
+
+    let entry = BenchEntry.new(
+        "js/hot-bindings",
+        "js",
+        "${items} DOM nodes × ${reps} getAttribute calls",
+        BenchOp.JsBindings { html, script: bindings_script_text },
+    )
+    suite.add(entry.with_units(calls, "calls"))
+
+    let entry = BenchEntry.new(
+        "js/hot-corpus-wikipedia-null",
+        "js",
+        "real inline script from tests/fixtures/js_corpus/wikipedia_null.html",
+        BenchOp.JsCorpus { html: corpus_html(), script: corpus_script },
+    )
+    suite.add(entry.with_units(1.0, "eval"))
+}

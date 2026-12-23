@@ -1,0 +1,228 @@
+namespace js
+
+// Array methods that take callbacks (map/filter/reduce/forEach/sort) and
+// mutating helpers (splice/concat). Callbacks are ordinary JS values, so the
+// interpreter calls them through Interp.call and a throw propagates.
+
+fn Interp.arr_map(mut ix: Interp, this_v: Value, args: Vec<Value>) -> Value fails { JsError } {
+    match this_v {
+        .Obj(h) => {
+            let cb = arg(args, 0)
+            let out: Vec<Value> = []
+            let i = 0
+            while i < ix.heap[h].items.len() {
+                let cargs: Vec<Value> = []
+                cargs.push(ix.heap[h].items[i].clone())
+                cargs.push(Value.Number(i.to_f64()))
+                cargs.push(Value.Obj(h))
+                let r = ix.call(cb.clone(), Value.Undefined, cargs)?
+                out.push(r)
+                i += 1
+            }
+            Value.Obj(ix.alloc_array(out))
+        },
+        _ => Value.Undefined,
+    }
+}
+
+fn Interp.arr_filter(mut ix: Interp, this_v: Value, args: Vec<Value>) -> Value fails { JsError } {
+    match this_v {
+        .Obj(h) => {
+            let cb = arg(args, 0)
+            let out: Vec<Value> = []
+            let i = 0
+            while i < ix.heap[h].items.len() {
+                let item = ix.heap[h].items[i].clone()
+                let cargs: Vec<Value> = []
+                cargs.push(item.clone())
+                cargs.push(Value.Number(i.to_f64()))
+                cargs.push(Value.Obj(h))
+                let r = ix.call(cb.clone(), Value.Undefined, cargs)?
+                if Value.truthy(r) {
+                    out.push(item)
+                }
+                i += 1
+            }
+            Value.Obj(ix.alloc_array(out))
+        },
+        _ => Value.Undefined,
+    }
+}
+
+fn Interp.arr_reduce(mut ix: Interp, this_v: Value, args: Vec<Value>) -> Value fails { JsError } {
+    match this_v {
+        .Obj(h) => {
+            let cb = arg(args, 0)
+            let acc = if args.len() > 1 {
+                args[1].clone()
+            } else {
+                Value.Undefined
+            }
+            let start: u64 = 0
+            if args.len() <= 1 {
+                if ix.heap[h].items.len() == 0 {
+                    return Value.Undefined
+                }
+                acc = ix.heap[h].items[0].clone()
+                start = 1
+            }
+            let i = start
+            while i < ix.heap[h].items.len() {
+                let cargs: Vec<Value> = []
+                cargs.push(acc.clone())
+                cargs.push(ix.heap[h].items[i].clone())
+                cargs.push(Value.Number(i.to_f64()))
+                cargs.push(Value.Obj(h))
+                acc = ix.call(cb.clone(), Value.Undefined, cargs)?
+                i += 1
+            }
+            acc
+        },
+        _ => Value.Undefined,
+    }
+}
+
+fn Interp.arr_for_each(mut ix: Interp, this_v: Value, args: Vec<Value>) -> Value fails { JsError } {
+    match this_v {
+        .Obj(h) => {
+            let cb = arg(args, 0)
+            let i = 0
+            while i < ix.heap[h].items.len() {
+                let cargs: Vec<Value> = []
+                cargs.push(ix.heap[h].items[i].clone())
+                cargs.push(Value.Number(i.to_f64()))
+                cargs.push(Value.Obj(h))
+                let _ = ix.call(cb.clone(), Value.Undefined, cargs)?
+                i += 1
+            }
+            Value.Undefined
+        },
+        _ => Value.Undefined,
+    }
+}
+
+// Insertion sort so the comparator can be a JS callback (a Blood closure
+// could not capture the mutable interpreter). Default order compares the
+// string forms, as JavaScript does.
+fn Interp.arr_sort(mut ix: Interp, this_v: Value, args: Vec<Value>) -> Value fails { JsError } {
+    match this_v {
+        .Obj(h) => {
+            let cmp = arg(args, 0)
+            let n = ix.heap[h].items.len()
+            let i = 1
+            while i < n {
+                let j = i
+                while j > 0 {
+                    let a = ix.heap[h].items[j - 1].clone()
+                    let b = ix.heap[h].items[j].clone()
+                    let ordered = if is_undefined_value(cmp) {
+                        ix.to_js_string(a) <= ix.to_js_string(b)
+                    } else {
+                        let cargs: Vec<Value> = []
+                        cargs.push(a.clone())
+                        cargs.push(b.clone())
+                        let r = ix.call(cmp.clone(), Value.Undefined, cargs)?
+                        ix.to_number(r) <= 0.0
+                    }
+                    if ordered {
+                        break
+                    }
+                    ix.heap[h].items[j - 1] = b
+                    ix.heap[h].items[j] = a
+                    j -= 1
+                }
+                i += 1
+            }
+            Value.Obj(h)
+        },
+        _ => Value.Undefined,
+    }
+}
+
+fn Interp.arr_splice(mut ix: Interp, this_v: Value, args: Vec<Value>) -> Value {
+    match this_v {
+        .Obj(h) => {
+            if ix.heap[h].tag != .Array {
+                return Value.Undefined
+            }
+            let len = ix.heap[h].items.len()
+            let start = norm_index(ix.to_number(arg(args, 0)), len)
+            let raw_del = if args.len() > 1 { ix.to_number(args[1].clone()) } else { (len - start).to_f64() }
+            let del = if std.f64.is_nan(raw_del) || raw_del < 0.0 {
+                0
+            } else if raw_del > (len - start).to_f64() {
+                len - start
+            } else {
+                trunc_num(raw_del).to_u64()
+            }
+            let removed: Vec<Value> = []
+            let rebuilt: Vec<Value> = []
+            let i = 0
+            while i < len {
+                if i == start {
+                    let k = 2
+                    while k < args.len() {
+                        rebuilt.push(args[k].clone())
+                        k += 1
+                    }
+                }
+                if i < start || i >= start + del {
+                    rebuilt.push(ix.heap[h].items[i].clone())
+                } else {
+                    removed.push(ix.heap[h].items[i].clone())
+                }
+                i += 1
+            }
+            if start >= len {
+                let k = 2
+                while k < args.len() {
+                    rebuilt.push(args[k].clone())
+                    k += 1
+                }
+            }
+            ix.heap[h].items = rebuilt
+            Value.Obj(ix.alloc_array(removed))
+        },
+        _ => Value.Undefined,
+    }
+}
+
+fn Interp.arr_concat(mut ix: Interp, this_v: Value, args: Vec<Value>) -> Value {
+    let out: Vec<Value> = []
+    match this_v {
+        .Obj(h) => {
+            if ix.heap[h].tag == .Array {
+                for i in 0..ix.heap[h].items.len() {
+                    out.push(ix.heap[h].items[i].clone())
+                }
+            } else {
+                out.push(Value.Obj(h))
+            }
+        },
+        other => out.push(other.clone()),
+    }
+    let a = 0
+    while a < args.len() {
+        match args[a].clone() {
+            .Obj(ah) => {
+                if ix.heap[ah].tag == .Array {
+                    for i in 0..ix.heap[ah].items.len() {
+                        out.push(ix.heap[ah].items[i].clone())
+                    }
+                } else {
+                    out.push(Value.Obj(ah))
+                }
+            },
+            other => out.push(other),
+        }
+        a += 1
+    }
+    Value.Obj(ix.alloc_array(out))
+}
+
+fn is_undefined_value(v: Value) -> bool {
+    match v {
+        .Undefined => true,
+        _ => false,
+    }
+}

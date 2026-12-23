@@ -1,0 +1,292 @@
+namespace megi_raster
+
+// Geometry helpers for dashes, corners and rounded shapes.
+// Ported from crates/raster/src/rasterizer/shapes/geometry.rs.
+
+// Hard cap on dash segments produced for one band.
+const MAX_DASH_SEGMENTS: u64 = 4096
+
+// Splits [start, end) into painted segments of `dash` length separated by
+// `gap`, with the pattern phase anchored at `origin`.
+pub fn dash_segments(start: f32, end: f32, dash: f32, gap: f32, origin: f32) -> Vec<(f32, f32)> {
+    let segments: Vec<(f32, f32)> = []
+    if !start.is_finite() || !end.is_finite() || !dash.is_finite() || !gap.is_finite() {
+        return segments
+    }
+    if end <= start || dash <= 0.0 || gap < 0.0 {
+        return segments
+    }
+    let period = dash + gap
+    if period <= 0.0 {
+        return segments
+    }
+    // Position of `start` inside the pattern, anchored at `origin`.
+    let phase = (start - origin) % period
+    if phase < 0.0 {
+        phase += period
+    }
+    let cursor = start - phase // pattern segment start at or before `start`
+    while cursor < end && segments.len() < MAX_DASH_SEGMENTS {
+        let segment_start = cursor.max(start)
+        let segment_end = (cursor + dash).min(end)
+        if segment_end > segment_start {
+            segments.push((segment_start, segment_end))
+        }
+        cursor += period
+    }
+    segments
+}
+
+// One pixel of a bilinear row sample.
+fn pixel_at(row: [u8], column: u32) -> [u8; 4] {
+    let start = column.to_u64() * 4
+    [row[start], row[start + 1], row[start + 2], row[start + 3]]
+}
+
+// Bilinear RGB(A) sample of `image` at image-space position (u, v), with
+// clamp-to-edge and premultiplied interpolation (#1718).
+pub fn bilinear_sample(image: RgbaImage, u: f32, v: f32) -> Option<[u8; 4]> {
+    if image.is_empty() {
+        return .None
+    }
+    let max_x = (image.width - 1).to_f32()
+    let max_y = (image.height - 1).to_f32()
+    let u = u.clamp(0.0, max_x)
+    let v = v.clamp(0.0, max_y)
+    let x0 = u.floor().to_u32()
+    let y0 = v.floor().to_u32()
+    let x1 = (x0 + 1).min(image.width - 1)
+    let y1 = (y0 + 1).min(image.height - 1)
+    let fx = u - x0.to_f32()
+    let fy = v - y0.to_f32()
+    let stride = image.width.to_u64() * 4
+    let row0 = Vec.with_capacity(stride)
+    let row1 = Vec.with_capacity(stride)
+    let index = 0u64
+    while index < stride {
+        row0.push(image.data[y0.to_u64() * stride + index])
+        row1.push(image.data[y1.to_u64() * stride + index])
+        index += 1
+    }
+    let p00 = premultiply(pixel_at(row0.view_of(), x0))
+    let p10 = premultiply(pixel_at(row0.view_of(), x1))
+    let p01 = premultiply(pixel_at(row1.view_of(), x0))
+    let p11 = premultiply(pixel_at(row1.view_of(), x1))
+    let blended: [f32; 4] = [0.0; 4]
+    let channel = 0u64
+    while channel < 4 {
+        let top = p00[channel] * (1.0 - fx) + p10[channel] * fx
+        let bottom = p01[channel] * (1.0 - fx) + p11[channel] * fx
+        blended[channel] = top * (1.0 - fy) + bottom * fy
+        channel += 1
+    }
+    let alpha = blended[3]
+    let out: [u8; 4] = [0; 4]
+    out[3] = (alpha.clamp(0.0, 255.0) + 0.5).to_u8()
+    if alpha > 0.5 {
+        let c = 0u64
+        while c < 3 {
+            let value = (blended[c] * 255.0 / alpha).clamp(0.0, 255.0)
+            out[c] = (value + 0.5).to_u8()
+            c += 1
+        }
+    }
+    .Some(out)
+}
+
+// Premultiplied RGBA sample.
+fn premultiply(pixel: [u8; 4]) -> [f32; 4] {
+    let alpha = pixel[3].to_f32() / 255.0
+    [pixel[0].to_f32() * alpha, pixel[1].to_f32() * alpha, pixel[2].to_f32() * alpha, pixel[3].to_f32()]
+}
+
+// Point-in-marker test for the 4x4 supersampled marker rasterizer.
+pub fn marker_sample_inside(rect: Rect, px: f32, py: f32, kind: MarkerKind) -> bool {
+    let cx = rect.x + rect.width / 2.0
+    let cy = rect.y + rect.height / 2.0
+    let rx = rect.width / 2.0
+    let ry = rect.height / 2.0
+    if rx <= 0.0 || ry <= 0.0 {
+        return false
+    }
+    let nx = (px - cx) / rx
+    let ny = (py - cy) / ry
+    let distance_squared = nx * nx + ny * ny
+    match kind {
+        .Square => px >= rect.x && px <= rect.x + rect.width && py >= rect.y && py <= rect.y + rect.height,
+        .Disc => distance_squared <= 1.0,
+        .Circle => distance_squared >= 0.55 * 0.55 && distance_squared <= 1.0,
+    }
+}
+
+// Resolves one Length against an area in px.
+pub fn resolve_length(length: Length, area: f32) -> f32 {
+    match length {
+        .Px(px) => px.max(0.0),
+        .Percent(pct) => (area * pct / 100.0).max(0.0),
+        .Auto => 0.0,
+    }
+}
+
+// Resolved per-corner radii in px: top-left, top-right, bottom-right,
+// bottom-left. CSS Backgrounds 3 §5.4 scales ALL radii when a side overflows.
+pub fn resolve_corner_radii(rect: Rect, radii: BorderRadii) -> [(f32, f32); 4] {
+    let corners = [
+        (resolve_length(radii.top_left.x, rect.width), resolve_length(radii.top_left.y, rect.height)),
+        (resolve_length(radii.top_right.x, rect.width), resolve_length(radii.top_right.y, rect.height)),
+        (resolve_length(radii.bottom_right.x, rect.width), resolve_length(radii.bottom_right.y, rect.height)),
+        (resolve_length(radii.bottom_left.x, rect.width), resolve_length(radii.bottom_left.y, rect.height)),
+    ]
+    if rect.width <= 0.0 || rect.height <= 0.0 {
+        return [(0.0, 0.0); 4]
+    }
+    let scale = 1.0f32
+    let side = 0u64
+    while side < 4 {
+        let sum = if side == 0 {
+            corners[0].0 + corners[1].0
+        } else if side == 1 {
+            corners[3].0 + corners[2].0
+        } else if side == 2 {
+            corners[0].1 + corners[3].1
+        } else {
+            corners[1].1 + corners[2].1
+        }
+        let extent = if side < 2 { rect.width } else { rect.height }
+        if sum > extent {
+            scale = scale.min(extent / sum)
+        }
+        side += 1
+    }
+    if scale < 1.0 {
+        let corner = 0u64
+        while corner < 4 {
+            corners[corner] = (corners[corner].0 * scale, corners[corner].1 * scale)
+            corner += 1
+        }
+    }
+    corners
+}
+
+// Point-in-rounded-rect test (used by 4x4 supersampled coverage).
+pub fn point_in_rounded_rect(rect: Rect, corners: [(f32, f32); 4], px: f32, py: f32) -> bool {
+    if px < rect.x || py < rect.y || px >= rect.x + rect.width || py >= rect.y + rect.height {
+        return false
+    }
+    // Pick the corner ellipse AND its centre from the same corner.
+    let rx = 0.0f32
+    let ry = 0.0f32
+    let corner = 0u64
+    if px < rect.x + corners[0].0 && py < rect.y + corners[0].1 {
+        rx = corners[0].0
+        ry = corners[0].1
+        corner = 0
+    } else if px > rect.x + rect.width - corners[1].0 && py < rect.y + corners[1].1 {
+        rx = corners[1].0
+        ry = corners[1].1
+        corner = 1
+    } else if px > rect.x + rect.width - corners[2].0 && py > rect.y + rect.height - corners[2].1 {
+        rx = corners[2].0
+        ry = corners[2].1
+        corner = 2
+    } else if px < rect.x + corners[3].0 && py > rect.y + rect.height - corners[3].1 {
+        rx = corners[3].0
+        ry = corners[3].1
+        corner = 3
+    } else {
+        return true
+    }
+    if rx <= 0.0 || ry <= 0.0 {
+        return true
+    }
+    let center_x = if corner == 0 || corner == 3 { rect.x + rx } else { rect.x + rect.width - rx }
+    let center_y = if corner == 0 || corner == 1 { rect.y + ry } else { rect.y + rect.height - ry }
+    let qx = (px - center_x) / rx
+    let qy = (py - center_y) / ry
+    qx * qx + qy * qy <= 1.0
+}
+
+// Antialiased coverage of an axis-aligned rounded rectangle (4x4 samples).
+pub fn rounded_rect_coverage(rect: Rect, radii: BorderRadii, px: f32, py: f32) -> f32 {
+    let corners = resolve_corner_radii(rect, radii)
+    rounded_rect_coverage_with_corners(rect, corners, px, py)
+}
+
+pub fn rounded_rect_coverage_with_corners(rect: Rect, corners: [(f32, f32); 4], px: f32, py: f32) -> f32 {
+    if rect.width <= 0.0 || rect.height <= 0.0 {
+        return 0.0
+    }
+    let inside = 0u32
+    let sy = 0u32
+    while sy < 4 {
+        let sx = 0u32
+        while sx < 4 {
+            let x = px + (sx.to_f32() + 0.5) / 4.0 - 0.5
+            let y = py + (sy.to_f32() + 0.5) / 4.0 - 0.5
+            if point_in_rounded_rect(rect, corners, x, y) {
+                inside += 1
+            }
+            sx += 1
+        }
+        sy += 1
+    }
+    inside.to_f32() / 16.0
+}
+
+// Shrinks a radius by a border width, resolving percentages against the outer box.
+pub fn shrink_radius(radius: Length, width: f32, outer: f32) -> Length {
+    let px = match radius {
+        .Px(value) => value,
+        .Percent(pct) => outer * pct / 100.0,
+        .Auto => 0.0,
+    }
+    Length.Px((px - width).max(0.0))
+}
+
+// Conservative interior spans of a rounded rect where coverage is exactly 1.
+@derive(Copy)
+pub struct RoundedSafeBox {
+    pub corners: [(f32, f32); 4],
+    pub full_y0: i64,
+    pub full_y1: i64,
+    pub mid_y0: i64,
+    pub mid_y1: i64,
+    pub core_x0: i64,
+    pub core_x1: i64,
+    pub flat_x0: i64,
+    pub flat_x1: i64,
+}
+
+pub fn RoundedSafeBox.new(rect: Rect, radii: BorderRadii) -> RoundedSafeBox {
+    let corners = resolve_corner_radii(rect, radii)
+    let top_pad = corners[0].1.max(corners[1].1)
+    let bot_pad = corners[3].1.max(corners[2].1)
+    let left_pad = corners[0].0.max(corners[3].0)
+    let right_pad = corners[1].0.max(corners[2].0)
+    RoundedSafeBox {
+        corners,
+        full_y0: (rect.y + 1.0).ceil().to_i64(),
+        full_y1: (rect.y + rect.height - 1.0).floor().to_i64(),
+        mid_y0: (rect.y + top_pad + 1.0).ceil().to_i64(),
+        mid_y1: (rect.y + rect.height - bot_pad - 1.0).floor().to_i64(),
+        core_x0: (rect.x + left_pad + 1.0).ceil().to_i64(),
+        core_x1: (rect.x + rect.width - right_pad - 1.0).floor().to_i64(),
+        flat_x0: (rect.x + 1.0).ceil().to_i64(),
+        flat_x1: (rect.x + rect.width - 1.0).floor().to_i64(),
+    }
+}
+
+pub fn RoundedSafeBox.span_for_row(s: RoundedSafeBox, y: i64) -> Option<(i64, i64)> {
+    let lo = 0i64
+    let hi = 0i64
+    if y >= s.mid_y0 && y < s.mid_y1 {
+        lo = s.flat_x0
+        hi = s.flat_x1
+    } else if y >= s.full_y0 && y < s.full_y1 {
+        lo = s.core_x0
+        hi = s.core_x1
+    } else {
+        return .None
+    }
+    if lo < hi { .Some((lo, hi)) } else { .None }
+}

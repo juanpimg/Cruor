@@ -1,0 +1,413 @@
+namespace megi_net
+
+// HPACK header compression (RFC 7541).
+// Ported from crates/net/src/h2/hpack.rs and h2/hpack/codec.rs.
+//
+// The decoder covers indexed fields, literals with/without indexing,
+// never-indexed literals, dynamic-table size updates and Huffman strings. The
+// encoder is the oracle's minimal one (static-table indices and raw literals).
+// Anti-DoS limits match: dynamic-table cap and decoded header-list cap.
+//
+// The HPACK static table is stored as two parallel arrays instead of an array
+// of tuples; the dynamic table is a Vec with the newest entry at index 0
+// (Vec.insert(0, ..) / Vec.pop() reproduce VecDeque push_front/pop_back).
+
+const HPACK_ENTRY_OVERHEAD: u64 = 32
+pub const HPACK_DEFAULT_MAX_HEADER_LIST_SIZE: u64 = 262144
+pub const HPACK_MAX_DYNAMIC_TABLE_SIZE: u64 = 65536
+
+const HPACK_STATIC_NAMES: [str; 61] = [
+    ":authority", ":method", ":method", ":path", ":path", ":scheme", ":scheme",
+    ":status", ":status", ":status", ":status", ":status", ":status", ":status",
+    "accept-charset", "accept-encoding", "accept-language", "accept-ranges", "accept",
+    "access-control-allow-origin", "age", "allow", "authorization", "cache-control",
+    "content-disposition", "content-encoding", "content-language", "content-length",
+    "content-location", "content-range", "content-type", "cookie", "date", "etag",
+    "expect", "expires", "from", "host", "if-match", "if-modified-since",
+    "if-none-match", "if-range", "if-unmodified-since", "last-modified", "link",
+    "location", "max-forwards", "proxy-authenticate", "proxy-authorization", "range",
+    "referer", "refresh", "retry-after", "server", "set-cookie",
+    "strict-transport-security", "transfer-encoding", "user-agent", "vary", "via",
+    "www-authenticate",
+]
+
+const HPACK_STATIC_VALUES: [str; 61] = [
+    "", "GET", "POST", "/", "/index.html", "http", "https",
+    "200", "204", "206", "304", "400", "404", "500",
+    "", "gzip, deflate", "", "", "",
+    "", "", "", "", "",
+    "", "", "", "", "",
+    "", "", "", "", "",
+    "", "", "", "", "",
+    "", "", "", "", "",
+    "", "", "", "", "",
+    "", "", "", "", "",
+    "", "", "", "", "", "",
+    "",
+]
+
+fn hpack_is_ascii(s: str) -> bool {
+    let i: u64 = 0
+    while i < s.len() {
+        if s.byte(i) >= 128 {
+            return false
+        }
+        i += 1
+    }
+    true
+}
+
+fn hpack_has_upper(s: str) -> bool {
+    let i: u64 = 0
+    while i < s.len() {
+        let b = s.byte(i)
+        if b >= 65 && b <= 90 {
+            return true
+        }
+        i += 1
+    }
+    false
+}
+
+fn hpack_valid_name(name: str) -> bool {
+    hpack_is_ascii(name.clone()) && !hpack_has_upper(name)
+}
+
+fn hpack_count_chars(s: str) -> u64 {
+    let count: u64 = 0
+    for _ in s.chars() {
+        count += 1
+    }
+    count
+}
+
+// Decoder state for one connection (RFC 7541 §2.3).
+@derive(Eq)
+pub struct HpackDecoder {
+    // Newest first; index 0 is dynamic-table index 62.
+    dynamic: Vec<(str, str)>,
+    max_table_size: u64,
+    settings_max_table_size: u64,
+    max_header_list_size: u64,
+    table_size: u64,
+    seen_field: bool,
+}
+
+pub fn HpackDecoder.new(max_table_size: u64) -> HpackDecoder {
+    let size = max_table_size
+    if size > HPACK_MAX_DYNAMIC_TABLE_SIZE {
+        size = HPACK_MAX_DYNAMIC_TABLE_SIZE
+    }
+    HpackDecoder {
+        dynamic: [],
+        max_table_size: size,
+        settings_max_table_size: size,
+        max_header_list_size: HPACK_DEFAULT_MAX_HEADER_LIST_SIZE,
+        table_size: 0,
+        seen_field: false,
+    }
+}
+
+pub fn HpackDecoder.default() -> HpackDecoder { HpackDecoder.new(4096) }
+
+// Sets the table cap *and* the ceiling a peer update may raise it to (the
+// value advertised in SETTINGS_HEADER_TABLE_SIZE, RFC 7541 §4.2).
+pub fn HpackDecoder.set_max_table_size(mut d: HpackDecoder, size: u64) {
+    let capped = size
+    if capped > HPACK_MAX_DYNAMIC_TABLE_SIZE {
+        capped = HPACK_MAX_DYNAMIC_TABLE_SIZE
+    }
+    d.max_table_size = capped
+    d.settings_max_table_size = capped
+    hpack_evict(mut d)
+}
+
+pub fn HpackDecoder.set_max_header_list_size(mut d: HpackDecoder, limit: u64) {
+    d.max_header_list_size = limit
+}
+
+pub fn HpackDecoder.table_size(d: HpackDecoder) -> u64 { d.table_size }
+
+fn hpack_entry_size(name: str, value: str) -> u64 {
+    name.len() + hpack_count_chars(value) + HPACK_ENTRY_OVERHEAD
+}
+
+fn hpack_evict(mut d: HpackDecoder) {
+    while d.table_size > d.max_table_size {
+        match d.dynamic.pop() {
+            .Some(entry) => d.table_size -= hpack_entry_size(entry.0, entry.1),
+            .None => {
+                d.table_size = 0
+                break
+            }
+        }
+    }
+}
+
+fn hpack_insert(mut d: HpackDecoder, name: str, value: str) {
+    let size = hpack_entry_size(name.clone(), value.clone())
+    if size > d.max_table_size {
+        hpack_clear_dynamic(mut d)
+        return
+    }
+    let _ = d.dynamic.insert(0, (name, value))
+    d.table_size += size
+    hpack_evict(mut d)
+}
+
+fn hpack_clear_dynamic(mut d: HpackDecoder) {
+    d.dynamic.clear()
+    d.table_size = 0
+}
+
+fn hpack_lookup(d: HpackDecoder, index: u64) -> (str, str) fails { NetError } {
+    if index == 0 {
+        fail NetError.Http2("HPACK index 0 is invalid")
+    }
+    if index <= 61 {
+        return (HPACK_STATIC_NAMES[index - 1].clone(), HPACK_STATIC_VALUES[index - 1].clone())
+    }
+    let dynamic_index = index - 62
+    if dynamic_index >= d.dynamic.len() {
+        fail NetError.Http2("HPACK index outside the dynamic table")
+    }
+    let pair = d.dynamic[dynamic_index].clone()
+    (pair.0, pair.1)
+}
+
+// Reads an HPACK integer with a `prefix`-bit prefix; returns (value, next pos).
+fn hpack_decode_integer(input: Vec<u8>, pos: u64, prefix: u8) -> (u64, u64) fails { NetError } {
+    if pos >= input.len() {
+        fail NetError.Http2("truncated HPACK integer")
+    }
+    let first = input[pos]
+    let mask: u64 = 1 << prefix.to_u64()
+    let value0: u64 = (first & (mask - 1).to_u8()).to_u64()
+    if value0 < mask - 1 {
+        return (value0, pos + 1)
+    }
+    let value = value0
+    let shift: u64 = 0
+    let at = pos + 1
+    loop {
+        if at >= input.len() {
+            fail NetError.Http2("truncated HPACK integer")
+        }
+        let byte = input[at]
+        at += 1
+        if shift >= 28 {
+            fail NetError.Http2("HPACK integer overflow")
+        }
+        let add = (byte & 127).to_u64() << shift
+        if value > std.u64.MAX - add {
+            fail NetError.Http2("HPACK integer overflow")
+        }
+        value += add
+        shift += 7
+        if byte & 128 == 0 {
+            return (value, at)
+        }
+    }
+}
+
+// Reads an HPACK string (Huffman flag + length prefix) into a Latin-1
+// mapped str (RFC 7541 §5.2 / RFC 9113 §8.2.1 allow obs-text).
+fn hpack_decode_string(input: Vec<u8>, pos: u64) -> (str, u64) fails { NetError } {
+    if pos >= input.len() {
+        fail NetError.Http2("truncated HPACK string")
+    }
+    let first = input[pos]
+    let huffman = first & 128 != 0
+    let value_pos = hpack_decode_integer(input.clone(), pos, 7)?
+    let length = value_pos.0
+    let at = value_pos.1
+    if length > input.len() - at {
+        fail NetError.Http2("HPACK string length exceeds header block")
+    }
+    let end = at + length
+    let raw: Vec<u8> = []
+    let i = at
+    while i < end {
+        raw.push(input[i])
+        i += 1
+    }
+    let bytes = if huffman { hpack_huffman_decode(raw)? } else { raw }
+    let text = ""
+    for b in bytes {
+        text.push(std.text.from_scalar(b.to_u32()))
+    }
+    (text, end)
+}
+
+// Appends one decoded field, enforcing the decoded header-list cap.
+fn hpack_push_header(
+    mut headers: Vec<(str, str)>,
+    decoded_size: u64,
+    limit: u64,
+    name: str,
+    value: str,
+) -> u64 fails { NetError } {
+    // len() counts UTF-8 bytes, a conservative bound for the octet size.
+    let size = decoded_size + name.len() + value.len() + HPACK_ENTRY_OVERHEAD
+    if size > limit {
+        fail NetError.Http2("HPACK decoded header list exceeds the configured maximum")
+    }
+    headers.push((name, value))
+    size
+}
+
+// Decodes a complete header block into (name, value) pairs.
+pub fn HpackDecoder.decode(mut d: HpackDecoder, block: Vec<u8>) -> Vec<(str, str)> fails { NetError } {
+    // Size updates are allowed at the start of every header block.
+    d.seen_field = false
+    let headers: Vec<(str, str)> = []
+    let decoded_size: u64 = 0
+    let pos: u64 = 0
+    while pos < block.len() {
+        let byte = block[pos]
+        if byte & 128 != 0 {
+            // Indexed header field.
+            let (index, next) = hpack_decode_integer(block.clone(), pos, 7)?
+            pos = next
+            let pair = hpack_lookup(d, index)?
+            if !hpack_valid_name(pair.0.clone()) {
+                fail NetError.Http2("HPACK header name must be lowercase ASCII")
+            }
+            decoded_size = hpack_push_header(mut headers, decoded_size, d.max_header_list_size, pair.0, pair.1)?
+            d.seen_field = true
+        } else if byte & 64 != 0 {
+            // Literal with incremental indexing.
+            let (index, next) = hpack_decode_integer(block.clone(), pos, 6)?
+            pos = next
+            let name = if index == 0 {
+                let decoded = hpack_decode_string(block.clone(), pos)?
+                pos = decoded.1
+                decoded.0
+            } else {
+                hpack_lookup(d, index)?.0
+            }
+            let decoded = hpack_decode_string(block.clone(), pos)?
+            pos = decoded.1
+            let value = decoded.0
+            if !hpack_valid_name(name.clone()) {
+                fail NetError.Http2("HPACK header name must be lowercase ASCII")
+            }
+            hpack_insert(mut d, name.clone(), value.clone())
+            decoded_size = hpack_push_header(mut headers, decoded_size, d.max_header_list_size, name, value)?
+            d.seen_field = true
+        } else if byte & 32 != 0 {
+            // Dynamic table size update.
+            if d.seen_field {
+                fail NetError.Http2("HPACK table size update after header fields")
+            }
+            let (size, next) = hpack_decode_integer(block.clone(), pos, 5)?
+            pos = next
+            if size > d.settings_max_table_size {
+                fail NetError.Http2("HPACK dynamic table size update exceeds the advertised maximum")
+            }
+            d.max_table_size = size
+            hpack_evict(mut d)
+        } else {
+            // Literal without indexing (0000) or never indexed (0001).
+            let (index, next) = hpack_decode_integer(block.clone(), pos, 4)?
+            pos = next
+            let name = if index == 0 {
+                let decoded = hpack_decode_string(block.clone(), pos)?
+                pos = decoded.1
+                decoded.0
+            } else {
+                hpack_lookup(d, index)?.0
+            }
+            let decoded = hpack_decode_string(block.clone(), pos)?
+            pos = decoded.1
+            let value = decoded.0
+            if !hpack_valid_name(name.clone()) {
+                fail NetError.Http2("HPACK header name must be lowercase ASCII")
+            }
+            decoded_size = hpack_push_header(mut headers, decoded_size, d.max_header_list_size, name, value)?
+            d.seen_field = true
+        }
+    }
+    headers
+}
+
+fn hpack_encode_integer(value: u64, prefix: u8, mut out: Vec<u8>, first_byte: u8) {
+    let mask: u64 = (1 << prefix.to_u64()) - 1
+    if value < mask {
+        out.push(first_byte | value.to_u8())
+        return
+    }
+    out.push(first_byte | mask.to_u8())
+    let remaining = value - mask
+    let rest = remaining
+    while rest >= 128 {
+        out.push(((rest & 127) | 128).to_u8())
+        rest = rest >> 7
+    }
+    out.push(rest.to_u8())
+}
+
+fn hpack_encode_string(value: str, mut out: Vec<u8>) {
+    hpack_encode_integer(value.len(), 7, mut out, 0)
+    let i: u64 = 0
+    while i < value.len() {
+        out.push(value.byte(i))
+        i += 1
+    }
+}
+
+// Exact (name, value) match in the static table, 1-based.
+fn hpack_static_index(name: str, value: str) -> Option<u64> {
+    let i: u64 = 0
+    while i < 61 {
+        if HPACK_STATIC_NAMES[i] == name && HPACK_STATIC_VALUES[i] == value {
+            return Option.Some(i + 1)
+        }
+        i += 1
+    }
+    Option.None
+}
+
+// First static-table index with this name, 1-based.
+fn hpack_static_name_index(name: str) -> Option<u64> {
+    let i: u64 = 0
+    while i < 61 {
+        if HPACK_STATIC_NAMES[i] == name {
+            return Option.Some(i + 1)
+        }
+        i += 1
+    }
+    Option.None
+}
+
+// Minimal HPACK encoder (no Huffman, no dynamic table), as in the oracle.
+@derive(Eq)
+pub struct HpackEncoder { ready: bool }
+
+pub fn HpackEncoder.new() -> HpackEncoder { HpackEncoder { ready: true } }
+
+pub fn HpackEncoder.encode(h: HpackEncoder, headers: Vec<(str, str)>) -> Vec<u8> {
+    let _ = h.ready
+    let out: Vec<u8> = []
+    for pair in headers {
+        let raw_name = pair.0
+        let value = pair.1
+        let name = url_lower(raw_name)
+        match hpack_static_index(name.clone(), value.clone()) {
+            .Some(index) => {
+                hpack_encode_integer(index, 7, mut out, 128)
+                continue
+            }
+            .None => {}
+        }
+        match hpack_static_name_index(name.clone()) {
+            .Some(index) => hpack_encode_integer(index, 4, mut out, 0),
+            .None => {
+                out.push(0)
+                hpack_encode_string(name, mut out)
+            }
+        }
+        hpack_encode_string(value, mut out)
+    }
+    out
+}

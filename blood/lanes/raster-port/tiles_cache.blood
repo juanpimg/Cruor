@@ -1,0 +1,171 @@
+namespace megi_raster
+
+// Byte-budgeted LRU cache of rasterized tiles.
+// Ported from crates/raster/src/tiles/cache.rs.
+
+// Default byte budget of a TileCache: 32 MiB.
+pub const DEFAULT_TILE_CACHE_BYTES: u64 = 32 * 1024 * 1024
+
+// Counters describing the work done through a TileCache. Pure telemetry.
+@derive(Copy, Eq)
+pub struct TileStats {
+    pub tiles: u64,
+    pub reused: u64,
+    pub rasterized: u64,
+    pub evicted: u64,
+    pub fallbacks: u64,
+}
+
+pub fn TileStats.default() -> TileStats {
+    TileStats { tiles: 0, reused: 0, rasterized: 0, evicted: 0, fallbacks: 0 }
+}
+
+// One cached tile interior.
+pub struct CacheEntry {
+    width: u32,
+    height: u32,
+    pixels: Vec<Color>,
+    last_used: u64,
+}
+
+// Bytes held by this entry (straight RGBA8).
+fn CacheEntry.bytes(entry: CacheEntry) -> u64 {
+    entry.pixels.len() * std.mem.size_of<Color>()
+}
+
+// Byte-budgeted LRU cache of rasterized tile interiors.
+pub struct TileCache {
+    budget: u64,
+    bytes: u64,
+    tick: u64,
+    entries: Map<TileKey, CacheEntry>,
+    stats: TileStats,
+}
+
+pub fn TileCache.new(byte_budget: u64) -> TileCache {
+    TileCache {
+        budget: byte_budget,
+        bytes: 0,
+        tick: 0,
+        entries: Map.new<TileKey, CacheEntry>(),
+        stats: TileStats.default(),
+    }
+}
+
+pub fn TileCache.default() -> TileCache {
+    TileCache.new(DEFAULT_TILE_CACHE_BYTES)
+}
+
+pub fn TileCache.byte_budget(cache: TileCache) -> u64 { cache.budget }
+pub fn TileCache.len(cache: TileCache) -> u64 { cache.entries.len() }
+pub fn TileCache.is_empty(cache: TileCache) -> bool { cache.entries.len() == 0 }
+pub fn TileCache.bytes(cache: TileCache) -> u64 { cache.bytes }
+pub fn TileCache.stats(cache: TileCache) -> TileStats { cache.stats }
+
+// Zeroes the counters (cached tiles are kept).
+pub fn TileCache.reset_stats(mut cache: TileCache) {
+    cache.stats = TileStats.default()
+}
+
+// Drops every cached tile and the counters.
+pub fn TileCache.clear(mut cache: TileCache) {
+    cache.entries = Map.new<TileKey, CacheEntry>()
+    cache.bytes = 0
+    cache.stats = TileStats.default()
+}
+
+// Records that a frame took the reference path.
+pub fn TileCache.record_fallback(mut cache: TileCache) {
+    cache.stats.fallbacks += 1
+}
+
+// Copies the cached interior of `tile` into `output` on a hit. A key match
+// with mismatched dimensions is a hash collision and is never reused.
+pub fn TileCache.copy_into(mut cache: TileCache, key: TileKey, tile: Tile, mut output: Pixmap) -> bool {
+    cache.stats.tiles += 1
+    cache.tick += 1
+    let tick = cache.tick
+    let entry = match cache.entries.lookup(key) {
+        .Some(entry) => entry,
+        .None => return false,
+    }
+    if entry.width != tile.width || entry.height != tile.height {
+        let _ = cache.entries.remove(key)
+        cache.bytes = cache.bytes.saturating_sub(entry.bytes())
+        return false
+    }
+    let cached_pixels = entry.pixels
+    let _ = cache.entries.insert(
+        key,
+        CacheEntry { width: entry.width, height: entry.height, pixels: cached_pixels, last_used: tick },
+    )
+    let row = tile.width.to_u64()
+    let y = 0u32
+    while y < tile.height {
+        let src = y.to_u64() * row
+        let dst = ((tile.y + y).to_u64() * output.width.to_u64() + tile.x.to_u64())
+        let x = 0u64
+        while x < row {
+            output.pixels[dst + x] = cached_pixels[src + x]
+            x += 1
+        }
+        y += 1
+    }
+    cache.stats.reused += 1
+    true
+}
+
+// Stores the interior pixels of `tile`, evicting LRU entries until the budget holds.
+pub fn TileCache.store(mut cache: TileCache, key: TileKey, tile: Tile, pixels: Vec<Color>) {
+    cache.stats.rasterized += 1
+    let bytes = pixels.len() * std.mem.size_of<Color>()
+    if bytes > cache.budget {
+        return
+    }
+    cache.tick += 1
+    let entry = CacheEntry { width: tile.width, height: tile.height, pixels, last_used: cache.tick }
+    match cache.entries.lookup(key) {
+        .Some(previous) => cache.bytes = cache.bytes.saturating_sub(previous.bytes()),
+        .None => {}
+    }
+    let _ = cache.entries.insert(key, entry)
+    cache.bytes += bytes
+    while cache.bytes > cache.budget {
+        let victim = cache.oldest_key()
+        match victim {
+            .Some(victim_key) => {
+                match cache.entries.remove(victim_key) {
+                    .Some(removed) => {
+                        cache.bytes = cache.bytes.saturating_sub(removed.bytes())
+                        cache.stats.evicted += 1
+                    }
+                    .None => break,
+                }
+            }
+            .None => break,
+        }
+    }
+}
+
+// Key of the least-recently-used entry.
+fn TileCache.oldest_key(cache: TileCache) -> Option<TileKey> {
+    let oldest: Option<TileKey> = .None
+    let oldest_tick = std.u64.MAX
+    for key in cache.entries.keys_view() {
+        let entry = cache.entries.get(key)
+        if entry.last_used < oldest_tick {
+            oldest_tick = entry.last_used
+            oldest = .Some(key)
+        }
+    }
+    oldest
+}
+
+test "tile cache below one tile budget stores nothing" {
+    let cache = TileCache.new(0)
+    let tile = Tile { x: 0, y: 0, width: 2, height: 2 }
+    let pixels: Vec<Color> = [Color.WHITE, Color.WHITE, Color.WHITE, Color.WHITE]
+    cache.store(TileKey.of(DisplayList.new(), tile), tile, pixels)
+    assert cache.len() == 0
+    assert cache.stats().rasterized == 1
+}

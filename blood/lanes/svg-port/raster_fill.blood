@@ -1,0 +1,305 @@
+namespace megi_svg
+
+// Scanline polygon fill with 4 vertical sub-rows and analytic horizontal
+// coverage. Ported from crates/svg/src/raster/shape.rs.
+
+// Maximum scanline work (edges x sampled rows x sub-rows) for one fill. Past
+// it the fill samples every `step`-th pixel row and replicates that row instead
+// of dropping the shape (issue #1325).
+pub const MAX_SCANLINE_WORK: u64 = 1 << 24
+
+// One non-horizontal polygon edge, pre-classified for the scanline loops.
+@derive(Copy)
+pub struct Edge {
+    pub x0: f32,
+    pub y0: f32,
+    pub x1: f32,
+    pub y1: f32,
+    pub direction: i32,
+    // min(y0, y1): the edge contributes coverage for y_min <= y < y_max.
+    pub y_min: f32,
+    // max(y0, y1).
+    pub y_max: f32,
+    // Original insertion order, the exact tie-break after sorting by x.
+    pub index: u64,
+}
+
+// Builds the non-horizontal edges of every subpath in insertion order.
+pub fn build_edges(subpaths: Vec<SubPath>) -> Vec<Edge> {
+    let edges: Vec<Edge> = []
+    for i in 0..subpaths.len() {
+        let points = subpaths[i].points
+        if points.len() < 2 {
+            continue
+        }
+        for index in 0..points.len() {
+            let start = points[index]
+            let end = points[(index + 1) % points.len()]
+            if f32_abs(start.1 - end.1) <= SVG_EPSILON {
+                continue
+            }
+            let direction: i32 = if end.1 > start.1 { 1 } else { -1 }
+            edges.push(Edge {
+                x0: start.0,
+                y0: start.1,
+                x1: end.0,
+                y1: end.1,
+                direction,
+                y_min: f32_min(start.1, end.1),
+                y_max: f32_max(start.1, end.1),
+                index: edges.len(),
+            })
+        }
+    }
+    edges
+}
+
+pub fn fill_scanline(
+    subpaths: Vec<SubPath>,
+    rule: FillRule,
+    width: u64,
+    height: u64,
+    mut coverage: Vec<f32>,
+) {
+    let edges = build_edges(subpaths)
+    if edges.len() == 0 {
+        return
+    }
+    // Bound the per-fill work without dropping the fill (#1325): when one row
+    // per pixel does not fit, sample every `step`-th row and replicate it.
+    let per_row_work = max_u64(edges.len() * SUB_ROWS, 1)
+    let row_budget = max_u64(MAX_SCANLINE_WORK / per_row_work, 1)
+    let step = max_u64(div_ceil_u64(height, row_budget), 1)
+    if step == 1 {
+        fill_scanline_exact(edges, rule, width, height, mut coverage)
+    } else {
+        fill_scanline_sampled(edges, rule, width, height, step, mut coverage)
+    }
+}
+
+// Stable insertion sort of edge ids by y_min.
+fn sort_edge_starts(mut starts: Vec<u64>, edges: Vec<Edge>) {
+    for i in 1..starts.len() {
+        let item = starts[i]
+        let j = i
+        while j > 0 && edges[starts[j - 1]].y_min > edges[item].y_min {
+            starts[j] = starts[j - 1]
+            j -= 1
+        }
+        starts[j] = item
+    }
+}
+
+// Stable insertion sort of crossings by x (then original edge index when
+// `tie_index`, reproducing the full scan's insertion order).
+fn sort_crossings(mut crossings: Vec<(f32, i32, u64)>, tie_index: bool) {
+    for i in 1..crossings.len() {
+        let item = crossings[i]
+        let j = i
+        while j > 0 {
+            let previous = crossings[j - 1]
+            let before = if previous.0 > item.0 {
+                true
+            } else if previous.0 == item.0 && tie_index && previous.2 > item.2 {
+                true
+            } else {
+                false
+            }
+            if !before {
+                break
+            }
+            crossings[j] = previous
+            j -= 1
+        }
+        crossings[j] = item
+    }
+}
+
+// Exact scanline fill used when every pixel row is sampled (`step == 1`).
+pub fn fill_scanline_exact(
+    edges: Vec<Edge>,
+    rule: FillRule,
+    width: u64,
+    height: u64,
+    mut coverage: Vec<f32>,
+) {
+    let starts: Vec<u64> = []
+    for i in 0..edges.len() {
+        starts.push(i)
+    }
+    sort_edge_starts(mut starts, edges)
+    let active: Vec<u64> = []
+    let next = 0
+    let crossings: Vec<(f32, i32, u64)> = []
+    // Rows above/below every edge cannot receive coverage; the caller clears
+    // the buffer before the fill, so skipping them is exact.
+    let y_min = f32_infinity()
+    let y_max = f32_neg_infinity()
+    for i in 0..edges.len() {
+        y_min = f32_min(y_min, edges[i].y_min)
+        y_max = f32_max(y_max, edges[i].y_max)
+    }
+    let row_start = if y_min.is_finite() {
+        min_u64(f32_max(y_min, 0.0).floor().to_u64(), height)
+    } else {
+        0
+    }
+    let row_end = if y_max.is_finite() {
+        min_u64(f32_min(y_max, height.to_f32()).ceil().to_u64(), height)
+    } else {
+        height
+    }
+    for pixel_y in row_start..row_end {
+        for sub_row in 0..SUB_ROWS {
+            let y = pixel_y.to_f32() + (sub_row.to_f32() + 0.5) / SUB_ROWS.to_f32()
+            while next < starts.len() && edges[starts[next]].y_min <= y {
+                active.push(starts[next])
+                next += 1
+            }
+            let kept: Vec<u64> = []
+            for i in 0..active.len() {
+                if edges[active[i]].y_max > y {
+                    kept.push(active[i])
+                }
+            }
+            active = kept
+            crossings.clear()
+            for i in 0..active.len() {
+                let edge = edges[active[i]]
+                let tt = (y - edge.y0) / (edge.y1 - edge.y0)
+                let x = edge.x0 + tt * (edge.x1 - edge.x0)
+                if x.is_finite() {
+                    crossings.push((x, edge.direction, edge.index))
+                }
+            }
+            if crossings.len() < 2 {
+                continue
+            }
+            sort_crossings(crossings, true)
+            add_crossing_spans(crossings, rule, width, mut coverage, pixel_y * width)
+        }
+    }
+}
+
+// Budgeted scanline fill that samples every `step`-th row and replicates it.
+pub fn fill_scanline_sampled(
+    edges: Vec<Edge>,
+    rule: FillRule,
+    width: u64,
+    height: u64,
+    step: u64,
+    mut coverage: Vec<f32>,
+) {
+    let crossings: Vec<(f32, i32, u64)> = []
+    for sample in 0..div_ceil_u64(height, step) {
+        let pixel_y = sample * step
+        let rows_end = min_u64(pixel_y + step, height)
+        for sub_row in 0..SUB_ROWS {
+            let y = pixel_y.to_f32() + (sub_row.to_f32() + 0.5) / SUB_ROWS.to_f32()
+            crossings.clear()
+            for i in 0..edges.len() {
+                let edge = edges[i]
+                let inner = (edge.y0 <= y && y < edge.y1) || (edge.y1 <= y && y < edge.y0)
+                if !inner {
+                    continue
+                }
+                let tt = (y - edge.y0) / (edge.y1 - edge.y0)
+                let x = edge.x0 + tt * (edge.x1 - edge.x0)
+                if x.is_finite() {
+                    crossings.push((x, edge.direction, edge.index))
+                }
+            }
+            if crossings.len() < 2 {
+                continue
+            }
+            sort_crossings(crossings, false)
+            add_crossing_spans(crossings, rule, width, mut coverage, pixel_y * width)
+        }
+        // Replicate the sampled row over the rows it stands for.
+        let row_start = pixel_y * width
+        for row in (pixel_y + 1)..rows_end {
+            for x in 0..width {
+                coverage[row * width + x] = coverage[row_start + x]
+            }
+        }
+    }
+}
+
+// Adds the spans between sorted crossings to one pixel row.
+pub fn add_crossing_spans(
+    crossings: Vec<(f32, i32, u64)>,
+    rule: FillRule,
+    width: u64,
+    mut coverage: Vec<f32>,
+    base: u64,
+) {
+    let winding = 0i32
+    let parity = 0i32
+    for i in 0..(crossings.len() - 1) {
+        winding += crossings[i].1
+        parity += i32_abs(crossings[i].1)
+        let inside = match rule {
+            .NonZero => winding != 0,
+            .EvenOdd => parity % 2 != 0,
+        }
+        if !inside {
+            continue
+        }
+        add_span_coverage(crossings[i].0, crossings[i + 1].0, width, mut coverage, base)
+    }
+}
+
+fn i32_abs(v: i32) -> i32 {
+    if v < 0 { 0 - v } else { v }
+}
+
+// Adds horizontal span [x0, x1) coverage to one pixel row (1/SUB_ROWS weight).
+pub fn add_span_coverage(
+    x0: f32,
+    x1: f32,
+    width: u64,
+    mut coverage: Vec<f32>,
+    base: u64,
+) {
+    if !x0.is_finite() || !x1.is_finite() || x1 <= x0 {
+        return
+    }
+    let weight = 1.0 / SUB_ROWS.to_f32()
+    let start = f32_max(x0, 0.0)
+    let end = f32_min(x1, width.to_f32())
+    if end <= start {
+        return
+    }
+    let first = start.floor().to_u64()
+    let last = min_u64(end.ceil().to_u64(), width)
+    // Fully covered pixels have overlap == 1.0, so the min/max expression
+    // reduces exactly to (pixel + weight).min(1.0); only boundary pixels need
+    // the general expression (byte-identical).
+    let interior_start = clamp_u64(start.ceil().to_u64(), first, last)
+    let interior_end = clamp_u64(end.floor().to_u64(), interior_start, last)
+    for pixel_index in first..interior_start {
+        let overlap =
+            f32_max(f32_min(end, pixel_index.to_f32() + 1.0) - f32_max(start, pixel_index.to_f32()), 0.0)
+        coverage[base + pixel_index] =
+            f32_min(coverage[base + pixel_index] + overlap * weight, 1.0)
+    }
+    for pixel_index in interior_start..interior_end {
+        coverage[base + pixel_index] = f32_min(coverage[base + pixel_index] + weight, 1.0)
+    }
+    for pixel_index in interior_end..last {
+        let overlap =
+            f32_max(f32_min(end, pixel_index.to_f32() + 1.0) - f32_max(start, pixel_index.to_f32()), 0.0)
+        coverage[base + pixel_index] =
+            f32_min(coverage[base + pixel_index] + overlap * weight, 1.0)
+    }
+}
+
+fn clamp_u64(value: u64, low: u64, high: u64) -> u64 {
+    if value < low {
+        low
+    } else if value > high {
+        high
+    } else {
+        value
+    }
+}

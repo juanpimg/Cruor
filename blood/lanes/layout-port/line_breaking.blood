@@ -1,0 +1,175 @@
+namespace megi_layout
+
+// Line breaking at soft wrap opportunities (CSS 2.2 §16.6.1, CSS Text 3 §4.1).
+// Ported from crates/layout/src/inline/line_breaking.rs (the token-stream
+// helpers that do not depend on the measurer).
+//
+// Blood redesign (see NOTES.md): the Rust oracle's `InlineToken` carries text
+// ranges into a shared pool. This port keeps the observable shape of a token
+// (kind, advance width, collapsibility, wrap permission) and leaves the text
+// in inline.blood's `Token`.
+
+@derive(Copy, Eq)
+pub enum LineTokenKind {
+    Word,
+    Space,
+    Atomic,
+    BoxStart,
+    BoxEnd,
+    HyphenationPoint,
+    ForcedBreak,
+}
+
+@derive(Copy)
+pub struct LineToken {
+    pub kind: LineTokenKind,
+    pub width: u64,
+    pub collapsible: bool,
+    pub allow_wrap: bool,
+}
+
+pub fn LineToken.new(kind: LineTokenKind, width: u64) -> LineToken {
+    LineToken { kind, width, collapsible: false, allow_wrap: false }
+}
+
+pub fn LineToken.space(width: u64, collapsible: bool, allow_wrap: bool) -> LineToken {
+    LineToken { kind: .Space, width, collapsible, allow_wrap }
+}
+
+pub fn LineToken.hyphenation_point() -> LineToken {
+    LineToken { kind: .HyphenationPoint, width: 0, collapsible: false, allow_wrap: false }
+}
+
+pub fn LineToken.forced_break() -> LineToken {
+    LineToken { kind: .ForcedBreak, width: 0, collapsible: false, allow_wrap: false }
+}
+
+pub fn lb_is_collapsible_space(t: LineToken) -> bool {
+    t.kind == .Space && t.collapsible
+}
+
+fn lb_is_invisible_marker(t: LineToken) -> bool {
+    t.kind == .BoxEnd || t.kind == .HyphenationPoint
+}
+
+// Drops trailing collapsible spaces, but keeps invisible box-end and
+// hyphenation markers that follow the last visible token.
+pub fn trim_trailing_collapsible_spaces(line: Vec<LineToken>) -> Vec<LineToken> {
+    let trimmed = line
+    while trimmed.len() > 0 && lb_is_collapsible_space(trimmed[trimmed.len() - 1]) {
+        trimmed.pop()
+    }
+    if trimmed.len() == 0 {
+        return trimmed
+    }
+    let last = trimmed[trimmed.len() - 1]
+    if last.kind == .Word || last.kind == .Atomic {
+        return trimmed
+    }
+    let last_visible: i64 = 0 - 1
+    let i = trimmed.len()
+    while i > 0 {
+        i -= 1
+        let t = trimmed[i]
+        if !lb_is_collapsible_space(t) && !lb_is_invisible_marker(t) {
+            last_visible = i.to_i64()
+            break
+        }
+    }
+    let start = if last_visible >= 0 { last_visible.to_u64() + 1 } else { 0 }
+    let out: Vec<LineToken> = []
+    for index in 0..trimmed.len() {
+        if index < start || !lb_is_collapsible_space(trimmed[index]) {
+            out.push(trimmed[index])
+        }
+    }
+    out
+}
+
+// CSS Text 3 §4.1: collapsible spaces and hyphenation points at the edges of a
+// line are removed before the line is committed.
+pub fn finalize_line(line: Vec<LineToken>) -> Vec<LineToken> {
+    let leading = 0
+    while leading < line.len() {
+        let t = line[leading]
+        if !(lb_is_collapsible_space(t) || t.kind == .HyphenationPoint) { break }
+        leading += 1
+    }
+    let rest: Vec<LineToken> = []
+    for index in leading..line.len() {
+        rest.push(line[index])
+    }
+    trim_trailing_collapsible_spaces(rest)
+}
+
+// Index of the first visible token: a non-empty word or an atomic inline box.
+pub fn first_visible_token(line: Vec<LineToken>) -> Option<u64> {
+    for index in 0..line.len() {
+        let t = line[index]
+        if t.kind == .Atomic || (t.kind == .Word && t.width > 0) {
+            return .Some(index)
+        }
+    }
+    .None
+}
+
+@derive(Copy, Eq)
+pub enum SoftWrapKind { AtSpace, AtSoftHyphen }
+
+// Last soft wrap opportunity that leaves visible content on the line.
+// `first_visible` is maintained by the caller and keeps the check O(1).
+pub fn last_soft_wrap(line: Vec<LineToken>, first_visible: Option<u64>) -> Option<(u64, SoftWrapKind)> {
+    let i = line.len()
+    while i > 0 {
+        i -= 1
+        let has_visible_before = match first_visible {
+            .Some(first) => first < i,
+            .None => false,
+        }
+        if !has_visible_before {
+            if first_visible.is_none() { return .None }
+            continue
+        }
+        let t = line[i]
+        if t.kind == .HyphenationPoint {
+            return .Some((i, .AtSoftHyphen))
+        }
+        if t.kind == .Space && t.allow_wrap {
+            return .Some((i, .AtSpace))
+        }
+    }
+    .None
+}
+
+// Advance of a token on the line; markers and forced breaks contribute 0.
+pub fn token_advance(t: LineToken) -> u64 {
+    if t.kind == .HyphenationPoint || t.kind == .ForcedBreak { 0 } else { t.width }
+}
+
+pub fn line_width(tokens: Vec<LineToken>) -> u64 {
+    let total: u64 = 0
+    for t in tokens { total += token_advance(t) }
+    total
+}
+
+// Greedy chunking of a word too wide for its container, given the advance of
+// each character: returns the start index of every chunk. A character wider
+// than the container occupies a chunk alone.
+pub fn split_long_word(char_widths: Vec<u64>, container: u64) -> Vec<u64> {
+    let starts: Vec<u64> = []
+    let n = char_widths.len()
+    if n == 0 || container == 0 { return starts }
+    let start = 0
+    while start < n {
+        starts.push(start)
+        let end = start
+        let used: u64 = 0
+        while end < n && used + char_widths[end] <= container {
+            used += char_widths[end]
+            end += 1
+        }
+        if end == start { end = start + 1 }
+        start = end
+    }
+    starts
+}

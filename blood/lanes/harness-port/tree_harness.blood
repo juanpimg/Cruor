@@ -1,0 +1,362 @@
+namespace megi_harness
+
+// html5lib-tests tree-construction fixture parsing (.dat and exported .json).
+//
+// Ported from crates/test_harness/src/tree_harness.rs. The `.dat` state
+// machine is exactly WPT's `parseDat()` and is fully self-contained. The
+// oracle's `execute_tree_case` needs the HTML parser and DOM serializer; here
+// `plan_tree_suite_file` expands the script modes and `compare_tree_document`
+// takes the already-serialized document from the engine adapter.
+
+// Script execution mode directive for a tree-construction case.
+@derive(Eq)
+pub enum ScriptMode {
+    Both,
+    ScriptOff,
+    ScriptOn,
+}
+
+// A parsed tree-construction test case (from either .dat or .json).
+pub struct TreeConstructionCase {
+    pub index: u64,
+    pub description: Option<str>,
+    pub data: str,
+    pub errors: Vec<str>,
+    pub new_errors: Vec<str>,
+    pub document_fragment: Option<str>,
+    pub script_mode: ScriptMode,
+    pub document: str,
+}
+
+// One mode-run to execute: case plus scripting mode.
+pub struct TreeRunPlan {
+    pub file_name: str,
+    pub case: TreeConstructionCase,
+    pub scripting_enabled: bool,
+}
+
+// Result of running one tree-construction case in one scripting mode.
+pub struct TreeRunResult {
+    pub file_name: str,
+    pub index: u64,
+    pub scripting_enabled: bool,
+    pub passed: bool,
+    pub input: str,
+    pub expected_document: str,
+    pub actual_document: str,
+}
+
+// Fragment-context namespace (megi_core::Namespace in the oracle).
+@derive(Eq)
+pub enum FragmentNamespace {
+    Html,
+    Svg,
+    MathMl,
+}
+
+const KNOWN_DAT_HEADINGS: [str; 9] = [
+    "description",
+    "data",
+    "errors",
+    "new-errors",
+    "errors-new",
+    "document-fragment",
+    "script-off",
+    "script-on",
+    "document",
+]
+
+fn dat_heading_known(heading: str) -> bool {
+    for known in KNOWN_DAT_HEADINGS {
+        if known == heading {
+            return true
+        }
+    }
+    false
+}
+
+// Parses a `.dat` tree-construction file with WPT `parseDat()` semantics.
+pub fn parse_dat_str(raw: str) -> Vec<TreeConstructionCase> {
+    let lines: Vec<str> = []
+    for line in raw.split("\n") {
+        lines.push(line.clone())
+    }
+    if lines.len() > 0 && lines[lines.len() - 1] == "" {
+        let _ = lines.try_pop()
+    }
+
+    let test_maps: Vec<Map<str, str>> = []
+    let current: Map<str, str> = Map.new<str, str>()
+    let key = ""
+
+    for line in lines {
+        let maybe_heading: Option<str> = if line.starts_with("#") {
+            let rest = line[1..line.len()].trim()
+            if dat_heading_known(rest) { .Some(rest.clone()) } else { .None }
+        } else {
+            .None
+        }
+
+        match maybe_heading {
+            .Some(heading) => {
+                if ((heading == "data" && key != "description") || heading == "description")
+                    && key != ""
+                {
+                    let val = current.lookup(key) ?? ""
+                    if val.ends_with("\n") {
+                        current.insert(key.clone(), val[0..val.len() - 1].clone())
+                    }
+                    let taken = current.clone()
+                    test_maps.push(taken)
+                    current.clear()
+                }
+                key = heading.clone()
+                current.insert(key.clone(), "")
+            }
+            .None => {
+                if key != "" {
+                    let val = current.lookup(key) ?? ""
+                    val.push(line.clone())
+                    val.push("\n")
+                    current.insert(key.clone(), val)
+                }
+            }
+        }
+    }
+
+    if key != "" {
+        let val = current.lookup(key) ?? ""
+        if val.ends_with("\n") {
+            current.insert(key.clone(), val[0..val.len() - 1].clone())
+        }
+        test_maps.push(current)
+    }
+
+    let out: Vec<TreeConstructionCase> = []
+    let idx: u64 = 0
+    for map in test_maps {
+        let keys: Vec<str> = []
+        for k in map.keys_view() {
+            keys.push(k.clone())
+        }
+        for k in keys {
+            let v = map.lookup(k) ?? ""
+            if v.ends_with("\n") {
+                map.insert(k, v[0..v.len() - 1].clone())
+            }
+        }
+        let errors: Vec<str> = split_nonempty_lines(map.lookup("errors"))
+        let new_errors: Vec<str> = match map.lookup("new-errors") {
+            .Some(text) => split_nonempty_lines(.Some(text)),
+            .None => split_nonempty_lines(map.lookup("errors-new")),
+        }
+        let script_mode: ScriptMode
+        if map.contains("script-off") {
+            script_mode = ScriptMode.ScriptOff
+        } else if map.contains("script-on") {
+            script_mode = ScriptMode.ScriptOn
+        } else {
+            script_mode = ScriptMode.Both
+        }
+        let description = map.remove("description")
+        let data = map.remove("data") ?? ""
+        let document = map.remove("document") ?? ""
+        let document_fragment = map.remove("document-fragment")
+        out.push(TreeConstructionCase {
+            index: idx,
+            description,
+            data,
+            errors,
+            new_errors,
+            document_fragment,
+            script_mode,
+            document,
+        })
+        idx += 1
+    }
+    out
+}
+
+fn split_nonempty_lines(text: Option<str>) -> Vec<str> {
+    let out: Vec<str> = []
+    match text {
+        .Some(body) => {
+            for line in body.split("\n") {
+                if line != "" {
+                    out.push(line.clone())
+                }
+            }
+        }
+        .None => {}
+    }
+    out
+}
+
+// Loads tree-construction cases from a `.dat` file.
+pub fn load_tree_dat_file(
+    path: str,
+) -> Vec<TreeConstructionCase> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let bytes = std.sys.Fs.read(path)?
+    // The oracle uses String::from_utf8_lossy; the fixtures are valid UTF-8
+    // (the *-unsafe files embed CR, which is still valid).
+    let raw = std.text.from_utf8(bytes) ?? ""
+    parse_dat_str(raw)
+}
+
+// Loads tree-construction cases from an exported `.json` file.
+pub fn load_tree_json_file(
+    path: str,
+) -> Vec<TreeConstructionCase> needs { std.sys.Fs } fails { std.sys.IoError, HarnessError } {
+    let content = std.sys.Fs.read_text(path.clone())?
+    let parsed = match json_parse(content) {
+        .Some(value) => value,
+        .None => fail HarnessError.Json { message: "failed to parse ${path}" },
+    }
+    let tests = match JsonValue.get(parsed, "tests") {
+        .Some(value) => JsonValue.as_array(value) ?? [],
+        .None => [],
+    }
+    let out: Vec<TreeConstructionCase> = []
+    for item in tests {
+        out.push(tree_case_from_json(item)?)
+    }
+    out
+}
+
+// Deserializes one TreeConstructionCase (serde field names/values).
+pub fn tree_case_from_json(value: JsonValue) -> TreeConstructionCase fails { HarnessError } {
+    let index = match JsonValue.get(value.clone(), "index") {
+        .Some(field) => match JsonValue.as_u64(field) {
+            .Some(n) => n,
+            .None => fail HarnessError.Fixture { message: "tree case index is not an integer" },
+        },
+        .None => 0,
+    }
+    let description: Option<str> = match JsonValue.get(value.clone(), "description") {
+        .Some(field) => JsonValue.as_str(field),
+        .None => .None,
+    }
+    let data = match JsonValue.get(value.clone(), "data") {
+        .Some(field) => JsonValue.as_str(field) ?? "",
+        .None => fail HarnessError.Fixture { message: "tree case without data" },
+    }
+    let errors = json_string_list(value.clone(), "errors")
+    let new_errors = json_string_list(value.clone(), "new_errors")
+    let document_fragment: Option<str> = match JsonValue.get(value.clone(), "document_fragment") {
+        .Some(field) => JsonValue.as_str(field),
+        .None => .None,
+    }
+    let script_mode = match JsonValue.get(value.clone(), "script_mode") {
+        .Some(field) => match JsonValue.as_str(field) {
+            .Some(name) => script_mode_from_name(name),
+            .None => ScriptMode.Both,
+        },
+        .None => ScriptMode.Both,
+    }
+    let document = match JsonValue.get(value, "document") {
+        .Some(field) => JsonValue.as_str(field) ?? "",
+        .None => fail HarnessError.Fixture { message: "tree case without document" },
+    }
+    TreeConstructionCase {
+        index,
+        description,
+        data,
+        errors,
+        new_errors,
+        document_fragment,
+        script_mode,
+        document,
+    }
+}
+
+fn json_string_list(value: JsonValue, key: str) -> Vec<str> {
+    let out: Vec<str> = []
+    match JsonValue.get(value, key) {
+        .Some(field) => {
+            for item in JsonValue.as_array(field) ?? [] {
+                match JsonValue.as_str(item) {
+                    .Some(text) => out.push(text),
+                    .None => {}
+                }
+            }
+        }
+        .None => {}
+    }
+    out
+}
+
+// serde `#[serde(rename_all = "kebab-case")]`.
+pub fn script_mode_from_name(name: str) -> ScriptMode {
+    match name {
+        "script-off" => ScriptMode.ScriptOff,
+        "script-on" => ScriptMode.ScriptOn,
+        _ => ScriptMode.Both,
+    }
+}
+
+pub fn ScriptMode.name(mode: ScriptMode) -> str {
+    match mode {
+        .Both => "both",
+        .ScriptOff => "script-off",
+        .ScriptOn => "script-on",
+    }
+}
+
+// Splits a fragment spec such as "svg path" into namespace + local name.
+pub fn parse_fragment_context(spec: str) -> (FragmentNamespace, str) {
+    if spec.starts_with("svg ") {
+        return (FragmentNamespace.Svg, spec[4..spec.len()].trim().clone())
+    }
+    if spec.starts_with("math ") {
+        return (FragmentNamespace.MathMl, spec[5..spec.len()].trim().clone())
+    }
+    (FragmentNamespace.Html, spec.trim().clone())
+}
+
+// Expands a case into its script modes (Rust `match` over ScriptMode).
+pub fn script_modes(mode: ScriptMode) -> Vec<bool> {
+    match mode {
+        .ScriptOff => [false],
+        .ScriptOn => [true],
+        .Both => [false, true],
+    }
+}
+
+// Plans every mode-run of a `.dat` or `.json` tree-construction file.
+pub fn plan_tree_suite_file(
+    path: str,
+) -> Vec<TreeRunPlan> needs { std.sys.Fs } fails { std.sys.IoError, HarnessError } {
+    let file_name = path_file_name(path.clone())
+    let cases: Vec<TreeConstructionCase>
+    if path_extension(path.clone()) == "json" {
+        cases = load_tree_json_file(path)?
+    } else {
+        cases = load_tree_dat_file(path)?
+    }
+    let out: Vec<TreeRunPlan> = []
+    for case in cases {
+        for scripting in script_modes(case.script_mode.clone()) {
+            out.push(TreeRunPlan {
+                file_name: file_name.clone(),
+                case: case.clone(),
+                scripting_enabled: scripting,
+            })
+        }
+    }
+    out
+}
+
+// Compares one planned run against the serialized document produced by the
+// engine adapter (the oracle's `execute_tree_case`).
+pub fn compare_tree_document(plan: TreeRunPlan, actual_document: str) -> TreeRunResult {
+    let passed = actual_document == plan.case.document
+    TreeRunResult {
+        file_name: plan.file_name.clone(),
+        index: plan.case.index,
+        scripting_enabled: plan.scripting_enabled,
+        passed,
+        input: plan.case.data.clone(),
+        expected_document: plan.case.document.clone(),
+        actual_document,
+    }
+}

@@ -1,0 +1,147 @@
+namespace megi_webview
+
+// Media session contract for the live-stream controller.
+//
+// The oracle uses megi-image's `StreamMediaSession` (an ffmpeg-backed process)
+// to decode `<video>` streams. This lane cannot spawn processes or import the
+// image crate, so the session is an in-memory plan: the controller logic is
+// ported unchanged and an adapter from the image/media lane supplies frames and
+// audio chunks (NOTES.md). `start` is the seam and never decodes here.
+
+// Why a media session could not start.
+pub struct MediaError { pub reason: str }
+
+pub fn MediaError.describe(e: MediaError) -> str { "media error: ${e.reason}" }
+
+// Configuration handed to the decoder.
+@derive(Eq)
+pub struct StreamMediaConfig {
+    pub video_source: str
+    pub audio_source: Option<str>
+    pub start_secs: f64
+    pub target_width: u32
+    pub target_height: u32
+    pub fps: f64
+    pub user_agent: Option<str>
+}
+
+pub fn StreamMediaConfig.new(video_source: str, audio_source: Option<str>, start_secs: f64) -> StreamMediaConfig {
+    StreamMediaConfig {
+        video_source: video_source.clone(),
+        audio_source,
+        start_secs,
+        target_width: 320,
+        target_height: 180,
+        fps: 25.0,
+        user_agent: .None,
+    }
+}
+
+// One decoded frame delivered by a session.
+@derive(Eq)
+pub struct StreamVideoFrame {
+    pub pts_secs: f64
+    pub width: u32
+    pub height: u32
+    pub rgba: Vec<u8>
+}
+
+pub fn StreamVideoFrame.new(pts_secs: f64, width: u32, height: u32, rgba: Vec<u8>) -> StreamVideoFrame {
+    StreamVideoFrame { pts_secs, width, height, rgba }
+}
+
+// One decoded audio chunk (interleaved normalized f32).
+@derive(Eq)
+pub struct StreamAudioChunk {
+    pub pts_secs: f64
+    pub samples: Vec<f32>
+}
+
+pub fn StreamAudioChunk.new(pts_secs: f64, samples: Vec<f32>) -> StreamAudioChunk {
+    StreamAudioChunk { pts_secs, samples }
+}
+
+// In-memory media session: a queue of planned frames and audio chunks.
+pub struct StreamMediaSession {
+    config: StreamMediaConfig
+    frames: Vec<StreamVideoFrame>
+    next_frame: u64
+    audio: Vec<StreamAudioChunk>
+    next_audio: u64
+    video_eof: bool
+    stopped: bool
+}
+
+// Starts decoding. This lane has no process or decoder: it returns an empty
+// session, and `from_plan` feeds it deterministic media in tests.
+pub fn StreamMediaSession.start(config: StreamMediaConfig) -> Result<StreamMediaSession, MediaError> {
+    .Ok(StreamMediaSession.from_plan(config, [], []))
+}
+
+// A session over already-decoded media (the adapter's evaluation entry).
+pub fn StreamMediaSession.from_plan(
+    config: StreamMediaConfig,
+    frames: Vec<StreamVideoFrame>,
+    audio: Vec<StreamAudioChunk>,
+) -> StreamMediaSession {
+    StreamMediaSession {
+        config,
+        frames,
+        next_frame: 0,
+        audio,
+        next_audio: 0,
+        video_eof: true,
+        stopped: false,
+    }
+}
+
+pub fn StreamMediaSession.config(s: StreamMediaSession) -> StreamMediaConfig { s.config.clone() }
+
+// Marks the session as live when frames may still arrive after the plan.
+pub fn StreamMediaSession.mark_live(s: StreamMediaSession) -> StreamMediaSession {
+    let updated = s.clone()
+    updated.video_eof = false
+    updated
+}
+
+pub fn StreamMediaSession.stop(mut s: StreamMediaSession) { s.stopped = true }
+
+pub fn StreamMediaSession.is_stopped(s: StreamMediaSession) -> bool { s.stopped }
+
+// Next queued frame, if any.
+pub fn StreamMediaSession.try_recv_frame(mut s: StreamMediaSession) -> Option<StreamVideoFrame> {
+    if s.stopped || s.next_frame >= s.frames.len() { return .None }
+    let frame = s.frames[s.next_frame].clone()
+    s.next_frame += 1
+    .Some(frame)
+}
+
+// Blocking receive with a timeout in the oracle; here it is the same as
+// `try_recv_frame` because the plan is already in memory.
+pub fn StreamMediaSession.recv_frame_timeout(
+    mut s: StreamMediaSession,
+    timeout_ms: u64,
+) -> Option<StreamVideoFrame> {
+    let _ = timeout_ms
+    StreamMediaSession.try_recv_frame(mut s)
+}
+
+// Drains every queued audio chunk whose timestamp is at or before `until_secs`.
+pub fn StreamMediaSession.drain_audio_until(
+    mut s: StreamMediaSession,
+    until_secs: f64,
+) -> Vec<StreamAudioChunk> {
+    let out: Vec<StreamAudioChunk> = []
+    if s.stopped { return out }
+    while s.next_audio < s.audio.len() {
+        let chunk = s.audio[s.next_audio].clone()
+        if chunk.pts_secs > until_secs { break }
+        out.push(chunk)
+        s.next_audio += 1
+    }
+    out
+}
+
+pub fn StreamMediaSession.is_video_eof(s: StreamMediaSession) -> bool {
+    s.video_eof && s.next_frame >= s.frames.len()
+}

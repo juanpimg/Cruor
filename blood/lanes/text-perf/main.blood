@@ -1,0 +1,100 @@
+namespace megi
+
+// Text-painting micro-benchmark for the text-perf lane.
+//
+// Fills a 1024x800 canvas with several thousand real draw_text runs (size 16,
+// mixed opaque and translucent colours so both the opaque store and the
+// source-over blend are exercised), then encodes the canvas as a PNG and
+// writes it to text-perf.png. The printed hash covers every canvas byte, so a
+// before/after run with identical pixels prints an identical hash even when
+// the PNG filter changes the compressed bytes.
+//
+//   blood run --release
+//   blood run --release -- --ab     (also A/B the PNG None vs Sub filter)
+//
+// The `decode_ns` probe times 1000 empty runs: draw_run still selects the
+// atlas and rebuilds the glyph table, so it isolates that fixed per-call cost
+// from the ink loop.
+
+const BENCH_W: u64 = 1024
+const BENCH_H: u64 = 800
+const PASSES: u64 = 6
+const LINE_H: u64 = 19
+
+fn bench_text(k: u64) -> str {
+    if k % 4 == 0 { return "The quick brown fox jumps over" }
+    if k % 4 == 1 { return "Sphinx of black quartz, judge" }
+    if k % 4 == 2 { return "0123456789 +-*/ <=> ();" }
+    "Pack my box with five dozen jugs."
+}
+
+fn bench_color(k: u64) -> Color {
+    if k % 5 == 0 { return Color.rgb(0, 0, 0) }
+    if k % 5 == 1 { return Color.rgb(40, 40, 90) }
+    if k % 5 == 2 { return Color.rgba(120, 20, 20, 200) }
+    if k % 5 == 3 { return Color.rgb(10, 90, 10) }
+    Color.rgba(20, 60, 120, 128)
+}
+
+// Deterministic and overflow-free: h stays below 2^31.
+fn hash_pixels(px: [u8]) -> u64 {
+    let h: u64 = 7
+    for b in px {
+        h = (h * 31 + b.to_u64()) % 1000000007
+    }
+    h
+}
+
+pub fn main() needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    let args = std.os.args()
+    // --ab adds the PNG filter A/B (None vs Sub) on the same pixels.
+    let ab = args.len() > 0 && args[0] == "--ab"
+    let c = Canvas.new(BENCH_W, BENCH_H)
+
+    // Fixed per-call cost probe (atlas select + glyph table, no ink).
+    let d0 = std.perf.now_ns()
+    let p: u64 = 0
+    while p < 1000 {
+        draw_text(mut c, 0, 0, "", 16, Color.rgb(0, 0, 0))
+        p += 1
+    }
+    let d1 = std.perf.now_ns()
+
+    let t0 = std.perf.now_ns()
+    let runs: u64 = 0
+    let pass: u64 = 0
+    while pass < PASSES {
+        let y: u64 = 0
+        while y < BENCH_H {
+            let x: u64 = 0
+            let k: u64 = 0
+            while x < BENCH_W {
+                let s = bench_text(k + pass + y / LINE_H)
+                let adv = draw_text(mut c, x, y, s, 16, bench_color(k + pass))
+                x += adv / 3 + 12
+                k += 1
+                runs += 1
+            }
+            y += LINE_H
+        }
+        pass += 1
+    }
+    let t1 = std.perf.now_ns()
+
+    let png = encode_png(BENCH_W, BENCH_H, c.view())
+    let t2 = std.perf.now_ns()
+
+    // Filter A/B on the same pixels: None (0) vs Sub (1).
+    if ab {
+        let a0 = std.perf.now_ns()
+        let png0 = encode_png_filtered(BENCH_W, BENCH_H, c.view(), 0)
+        let a1 = std.perf.now_ns()
+        let png1 = encode_png_filtered(BENCH_W, BENCH_H, c.view(), 1)
+        let a2 = std.perf.now_ns()
+        std.sys.Stdio.eprintln("filter0_ns ${a1 - a0} filter0_len ${png0.len()} filter1_ns ${a2 - a1} filter1_len ${png1.len()}")
+    }
+
+    std.sys.Fs.write("text-perf.png", png)?
+
+    std.sys.Stdio.eprintln("decode_ns ${d1 - d0} draw_ns ${t1 - t0} png_ns ${t2 - t1} runs ${runs} png_len ${png.len()} hash ${hash_pixels(c.view())}")
+}

@@ -1,0 +1,181 @@
+namespace megi_render
+
+// Rewrites relative `url(...)` references in an external stylesheet against
+// its URL. Ported from crates/render/src/pipeline/css_urls.rs.
+//
+// CSS Values 4 §4.3 / CSS Syntax: relative URLs in a style sheet resolve
+// against the stylesheet's own URL, not the document. This pass absolutizes
+// only real `url(...)` tokens, leaving strings, comments, `data:` URLs and
+// absolute URLs untouched.
+
+// Returns `text` with relative `url(...)` references resolved against `base`.
+pub fn absolutize_css_urls(text: str, base: Url) -> str {
+    let out = ""
+    let index = 0
+    let previous_is_ident = false
+    while index < text.len() {
+        let rest = text[index..].clone()
+        if rest.starts_with("/*") {
+            let end = match rest.find("*/") {
+                .Some(offset) => index + offset + 2,
+                .None => text.len(),
+            }
+            out.push(text[index..end])
+            index = end
+            previous_is_ident = false
+            continue
+        }
+        if rest.is_empty() {
+            break
+        }
+        let ch = first_char(rest.clone())
+        if ch == "'" || ch == "\"" {
+            let end = string_end(text, index, ch)
+            out.push(text[index..end])
+            index = end
+            previous_is_ident = false
+            continue
+        }
+        if !previous_is_ident && starts_with_url_paren(rest.clone()) {
+            match rewrite_url(text, index, base.clone()) {
+                .Some(rewritten) => {
+                    let (end, replacement) = rewritten
+                    out.push(replacement)
+                    index = end
+                    previous_is_ident = false
+                    continue
+                }
+                .None => {}
+            }
+        }
+        out.push(ch.clone())
+        index += ch.len()
+        previous_is_ident = is_ident_char(ch)
+    }
+    out
+}
+
+// First scalar of a non-empty string.
+fn first_char(s: str) -> str {
+    if s.is_empty() {
+        return ""
+    }
+    let width = scalar_len(s, 0)
+    s[0..width].clone()
+}
+
+// ASCII letter, digit, `-` or `_` (the oracle's `is_ascii_alphanumeric` test).
+fn is_ident_char(ch: str) -> bool {
+    if ch.is_empty() {
+        return false
+    }
+    let b = ch.byte(0)
+    (b >= '0' && b <= '9')
+        || (b >= 'a' && b <= 'z')
+        || (b >= 'A' && b <= 'Z')
+        || b == '-'
+        || b == '_'
+}
+
+// Case-insensitive four-byte probe for `url(` that never slices inside a
+// multibyte character (the oracle's `rest.as_bytes().get(..4)`).
+fn starts_with_url_paren(rest: str) -> bool {
+    if rest.len() < 4 {
+        return false
+    }
+    let needle = "url("
+    for i in 0..4 {
+        let mut b = rest.byte(i)
+        if b >= 'A' && b <= 'Z' {
+            b += 32
+        }
+        if b != needle.byte(i) {
+            return false
+        }
+    }
+    true
+}
+
+// End offset (exclusive) of a quoted CSS string starting at `start` (which
+// holds `quote`).
+fn string_end(text: str, start: u64, quote: str) -> u64 {
+    let index = start + quote.len()
+    while index < text.len() {
+        let width = scalar_len(text, index)
+        let ch = text[index..index + width].clone()
+        index += width
+        if ch == "\\" {
+            if index < text.len() {
+                index += scalar_len(text, index)
+            }
+        } else if ch == quote {
+            break
+        }
+    }
+    index
+}
+
+// Detects `url(...)` at `start` and returns its end plus the rewritten token.
+fn rewrite_url(text: str, start: u64, base: Url) -> Option<(u64, str)> {
+    let index = start + 4 // past `url(`
+    let index = skip_whitespace(text, index)
+    if index >= text.len() {
+        return .None
+    }
+    let first = text.byte(index)
+    let raw: str = ""
+    let end: u64 = 0
+    if first == '"' || first == '\'' {
+        let quote = text[index..index + 1].clone()
+        let value_start = index + 1
+        let value_end = string_end(text, index, quote.clone())
+        if value_end <= value_start || !text[value_end - 1..].starts_with(quote) {
+            return .None
+        }
+        raw = text[value_start..value_end - 1].trim()
+        let after = skip_whitespace(text, value_end)
+        if !text[after..].starts_with(")") {
+            return .None
+        }
+        end = after + 1
+    } else {
+        let close = match text[index..].find(")") {
+            .Some(offset) => index + offset,
+            .None => return .None,
+        }
+        raw = text[index..close].trim()
+        end = close + 1
+    }
+    if raw.is_empty() || raw.starts_with("#") {
+        return .None
+    }
+    match Url.parse(raw.clone()) {
+        .Ok(_) => return .None,
+        .Err(_) => {}
+    }
+    let resolved = match Url.join(base, raw) {
+        .Ok(value) => value,
+        .Err(_) => return .None,
+    }
+    let escaped = ""
+    for ch in Url.as_str(resolved).chars() {
+        if ch == '\\' || ch == '"' {
+            escaped.push("\\")
+        }
+        escaped.push(std.text.from_scalar(ch))
+    }
+    .Some((end, "url(\"${escaped}\")"))
+}
+
+fn skip_whitespace(text: str, index: u64) -> u64 {
+    let index = index
+    while index < text.len() {
+        let width = scalar_len(text, index)
+        let ch = text[index..index + width].clone()
+        if !is_ascii_whitespace(ch.byte(0)) {
+            break
+        }
+        index += width
+    }
+    index
+}

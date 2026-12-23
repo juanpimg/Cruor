@@ -1,0 +1,358 @@
+namespace megi_raster
+
+// Gradient stop resolution and geometry.
+// Ported from crates/raster/src/rasterizer/gradients/stops.rs.
+
+// Wraps `value` into [0, period) (f32 rem_euclid, implemented locally).
+pub fn wrap_positive(value: f32, period: f32) -> f32 {
+    let remainder = value % period
+    if remainder < 0.0 { remainder + period } else { remainder }
+}
+
+// Resolves one CSS length against a line length as a normalized fraction.
+fn length_fraction(length: Length, line_length: f32) -> f32 {
+    match length {
+        .Percent(pct) => pct / 100.0,
+        .Px(px) => if line_length > 0.0 { px / line_length } else { 0.0 },
+        .Auto => 0.0,
+    }
+}
+
+// Resolves color-hint positions to normalized 0..=1 values.
+pub fn resolve_gradient_hints(hints: [Option<Length>], line_length: f32) -> Vec<Option<f32>> {
+    let resolved: Vec<Option<f32>> = []
+    let index = 0u64
+    while index < hints.len() {
+        match hints[index] {
+            .Some(length) => resolved.push(.Some(length_fraction(length, line_length))),
+            .None => resolved.push(.None),
+        }
+        index += 1
+    }
+    resolved
+}
+
+// Resolves stop positions to normalized values, filling implicit positions and
+// clamping to a non-decreasing sequence (CSS Images 3 §3.4.1).
+pub fn resolve_gradient_stops(stops: [GradientStop], line_length: f32) -> Vec<(f32, Color)> {
+    let positions: Vec<Option<f32>> = []
+    let index = 0u64
+    while index < stops.len() {
+        match stops[index].position {
+            .Some(length) => positions.push(.Some(length_fraction(length, line_length))),
+            .None => positions.push(.None),
+        }
+        index += 1
+    }
+    if positions.len() == 0 {
+        return []
+    }
+    let last_index = positions.len() - 1
+    if positions[0] is .None {
+        positions[0] = .Some(0.0)
+    }
+    if positions[last_index] is .None {
+        positions[last_index] = .Some(1.0)
+    }
+    let index = 0u64
+    while index < positions.len() {
+        if positions[index] is .None && index > 0 {
+            let end = index
+            while end < positions.len() && positions[end] is .None {
+                end += 1
+            }
+            if end >= positions.len() {
+                break
+            }
+            let previous = positions[index - 1] ?? 0.0
+            let next = positions[end] ?? 1.0
+            let count = (end - index + 1).to_f32()
+            let offset = 0u64
+            while offset < end - index {
+                positions[index + offset] = .Some(previous + (next - previous) * ((offset + 1).to_f32() / count))
+                offset += 1
+            }
+            index = end
+        }
+        index += 1
+    }
+    // Seed with -infinity so an explicit negative first stop keeps its
+    // position: CSS Images 3 §3.4.1 permits stops outside [0, 1] (#1864).
+    let previous = std.f32.NEG_INFINITY
+    let resolved: Vec<(f32, Color)> = []
+    let i = 0u64
+    while i < positions.len() {
+        let position = (positions[i] ?? 0.0).max(previous)
+        previous = position
+        resolved.push((position, stops[i].color))
+        i += 1
+    }
+    resolved
+}
+
+// Samples a resolved gradient at normalized position `t`, applying color hints
+// and the requested interpolation space.
+pub fn sample_gradient(
+    stops: [(f32, Color)],
+    hints: [Option<f32>],
+    repeating: bool,
+    t_value: f32,
+    interpolation: InterpolationSpace,
+) -> Color {
+    if stops.len() == 0 {
+        return Color.TRANSPARENT
+    }
+    let first = stops[0].0
+    let first_color = stops[0].1
+    let last = stops[stops.len() - 1].0
+    let last_color = stops[stops.len() - 1].1
+    let t = t_value
+    if repeating && stops.len() > 1 {
+        let length = last - first
+        if length > 1e-6 {
+            // Repeating gradients tile in BOTH directions.
+            t = first + wrap_positive(t - first, length)
+        }
+    }
+    if t <= first {
+        return first_color
+    }
+    if t >= last {
+        return last_color
+    }
+    if !t.is_finite() {
+        return last_color
+    }
+    // First segment whose end is >= t (partition_point equivalent).
+    let index = 1u64
+    while index < stops.len() && stops[index].0 < t {
+        index += 1
+    }
+    index -= 1
+    let start = stops[index].0
+    let start_color = stops[index].1
+    let end = stops[index + 1].0
+    let end_color = stops[index + 1].1
+    if t >= start && t <= end {
+        let span = end - start
+        if span.abs() < 1e-6 {
+            return end_color
+        }
+        let factor = ((t - start) / span).clamp(0.0, 1.0)
+        if index < hints.len() {
+            if hints[index] is .Some(hint_value) {
+                // A color hint sets the 50% color point at its position.
+                let hint = hint_value.clamp(start, end)
+                if hint > start && hint < end {
+                    if t < hint {
+                        factor = 0.5 * ((t - start) / (hint - start)).clamp(0.0, 1.0)
+                    } else {
+                        factor = 0.5 + 0.5 * ((t - hint) / (end - hint)).clamp(0.0, 1.0)
+                    }
+                } else if hint <= start {
+                    factor = 0.0
+                } else {
+                    factor = 1.0
+                }
+            }
+        }
+        return interpolate_color(start_color, end_color, factor, interpolation)
+    }
+    last_color
+}
+
+// Linear gradient geometry: (center_x, center_y, dir_x, dir_y, line_length).
+pub fn linear_gradient_axis(rect: Rect, direction: LinearDirection) -> (f32, f32, f32, f32, f32) {
+    let dx = 0.0f32
+    let dy = 0.0f32
+    match direction {
+        .Angle(degrees) => {
+            let radians = degrees.to_radians()
+            dx = radians.sin()
+            dy = -radians.cos()
+        }
+        .ToTop => {
+            dx = 0.0
+            dy = -1.0
+        }
+        .ToRight => {
+            dx = 1.0
+            dy = 0.0
+        }
+        .ToBottom => {
+            dx = 0.0
+            dy = 1.0
+        }
+        .ToLeft => {
+            dx = -1.0
+            dy = 0.0
+        }
+        .ToTopRight => {
+            dx = 1.0
+            dy = -1.0
+        }
+        .ToTopLeft => {
+            dx = -1.0
+            dy = -1.0
+        }
+        .ToBottomRight => {
+            dx = 1.0
+            dy = 1.0
+        }
+        .ToBottomLeft => {
+            dx = -1.0
+            dy = 1.0
+        }
+    }
+    let magnitude = (dx * dx + dy * dy).sqrt()
+    if magnitude > 1e-6 {
+        dx /= magnitude
+        dy /= magnitude
+    } else {
+        dx = 0.0
+        dy = 1.0
+    }
+    let line_length = (rect.width * dx).abs() + (rect.height * dy).abs()
+    (rect.x + rect.width / 2.0, rect.y + rect.height / 2.0, dx, dy, line_length.max(1e-6))
+}
+
+// Resolves a gradient position Length against an origin and area.
+pub fn resolve_gradient_position(value: Length, origin: f32, area: f32) -> f32 {
+    match value {
+        .Px(px) => origin + px,
+        .Percent(pct) => origin + area * pct / 100.0,
+        .Auto => origin + area / 2.0,
+    }
+}
+
+// Radial gradient geometry: (center_x, center_y, radius_x, radius_y).
+pub fn radial_gradient_geometry(rect: Rect, radial: RadialGradient) -> Option<(f32, f32, f32, f32)> {
+    let center_x = resolve_gradient_position(radial.position.x, rect.x, rect.width)
+    let center_y = resolve_gradient_position(radial.position.y, rect.y, rect.height)
+    let left = center_x - rect.x
+    let right = rect.x + rect.width - center_x
+    let top = center_y - rect.y
+    let bottom = rect.y + rect.height - center_y
+    let corners = [
+        (rect.x, rect.y),
+        (rect.x + rect.width, rect.y),
+        (rect.x, rect.y + rect.height),
+        (rect.x + rect.width, rect.y + rect.height),
+    ]
+    let extent = match radial.extent {
+        .Some(value) => value,
+        .None => RadialExtent.FarthestCorner,
+    }
+    let shape = match radial.shape {
+        .Some(value) => value,
+        .None => match extent {
+            .Explicit(rx, ry) => if (rx - ry).abs() < 0.01 { RadialShape.Circle } else { RadialShape.Ellipse },
+            _ => RadialShape.Ellipse,
+        },
+    }
+    let rx = 0.0f32
+    let ry = 0.0f32
+    match shape {
+        .Circle => {
+            let radius = 0.0f32
+            match extent {
+                .ClosestSide => radius = left.min(right).min(top).min(bottom),
+                .FarthestSide => radius = left.max(right).max(top).max(bottom),
+                .ClosestCorner => {
+                    radius = std.f32.INFINITY
+                    for corner in corners {
+                        radius = radius.min(corner_distance(corner, center_x, center_y))
+                    }
+                }
+                .FarthestCorner => {
+                    radius = 0.0
+                    for corner in corners {
+                        radius = radius.max(corner_distance(corner, center_x, center_y))
+                    }
+                }
+                .Explicit(explicit_x, _) => radius = explicit_x,
+            }
+            rx = radius
+            ry = radius
+        }
+        .Ellipse => match extent {
+            .ClosestSide => {
+                rx = left.min(right)
+                ry = top.min(bottom)
+            }
+            .FarthestSide => {
+                rx = left.max(right)
+                ry = top.max(bottom)
+            }
+            .ClosestCorner => {
+                let (rx0, ry0) = (left.min(right), top.min(bottom))
+                let chosen = 0u64
+                let best = corner_distance(corners[0], center_x, center_y)
+                let i = 1u64
+                while i < 4 {
+                    let candidate = corner_distance(corners[i], center_x, center_y)
+                    if candidate < best {
+                        best = candidate
+                        chosen = i
+                    }
+                    i += 1
+                }
+                let dx = (corners[chosen].0 - center_x).abs()
+                let dy = (corners[chosen].1 - center_y).abs()
+                rx = rx0
+                ry = ry0
+                if rx0 > 0.0 && ry0 > 0.0 && rx0.is_finite() && ry0.is_finite() {
+                    // CSS Images 3 §3.4.3: scale side radii so the ellipse
+                    // passes exactly through the corner (#1717).
+                    let scale = ((dx / rx0) * (dx / rx0) + (dy / ry0) * (dy / ry0)).sqrt()
+                    rx = rx0 * scale
+                    ry = ry0 * scale
+                } else {
+                    rx = dx.max(rx0)
+                    ry = dy.max(ry0)
+                }
+            }
+            .FarthestCorner => {
+                let (rx0, ry0) = (left.max(right), top.max(bottom))
+                let chosen = 0u64
+                let best = corner_distance(corners[0], center_x, center_y)
+                let i = 1u64
+                while i < 4 {
+                    let candidate = corner_distance(corners[i], center_x, center_y)
+                    if candidate > best {
+                        best = candidate
+                        chosen = i
+                    }
+                    i += 1
+                }
+                let dx = (corners[chosen].0 - center_x).abs()
+                let dy = (corners[chosen].1 - center_y).abs()
+                rx = rx0
+                ry = ry0
+                if rx0 > 0.0 && ry0 > 0.0 && rx0.is_finite() && ry0.is_finite() {
+                    let scale = ((dx / rx0) * (dx / rx0) + (dy / ry0) * (dy / ry0)).sqrt()
+                    rx = rx0 * scale
+                    ry = ry0 * scale
+                } else {
+                    rx = dx.max(rx0)
+                    ry = dy.max(ry0)
+                }
+            }
+            .Explicit(explicit_x, explicit_y) => {
+                rx = explicit_x
+                ry = explicit_y
+            }
+        },
+    }
+    if !rx.is_finite() || !ry.is_finite() || rx <= 0.0 || ry <= 0.0 {
+        return .None
+    }
+    .Some((center_x, center_y, rx, ry))
+}
+
+// Euclidean distance from a corner to the gradient centre.
+fn corner_distance(corner: (f32, f32), center_x: f32, center_y: f32) -> f32 {
+    let dx = corner.0 - center_x
+    let dy = corner.1 - center_y
+    (dx * dx + dy * dy).sqrt()
+}

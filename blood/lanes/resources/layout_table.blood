@@ -1,0 +1,305 @@
+namespace megi
+
+// Table layout: rows, cells, colspan/rowspan and the caption.
+
+// ---------------------------------------------------------------------------
+// Table layout: table/thead/tbody/tfoot/tr rows, td/th cells with colspan and
+// rowspan, caption above the rows.
+
+struct TableRow { node: u64, cells: Vec<u64> }
+
+struct TableCell { node: u64, row: u64, col: u64, colspan: u64, rowspan: u64, style: Style }
+
+fn gather_rows(d: Dom, node: u64, mut rows: Vec<TableRow>) {
+    for i in 0..d.child_count(node) {
+        let c = d.child(node, i)
+        if d.kind(c) != .Element { continue }
+        let tag = d.tag(c)
+        if tag == "tr" {
+            let cells: Vec<u64> = []
+            for j in 0..d.child_count(c) {
+                let cc = d.child(c, j)
+                if d.kind(cc) == .Element {
+                    let t = d.tag(cc)
+                    if t == "td" || t == "th" { cells.push(cc) }
+                }
+            }
+            rows.push(TableRow { node: c, cells })
+        } else if tag == "thead" || tag == "tbody" || tag == "tfoot" {
+            gather_rows(d, c, mut rows)
+        }
+    }
+}
+
+fn span_attr(d: Dom, node: u64, name: str) -> u64 {
+    let v = (d.attr(node, name) ?? "").trim()
+    if v.len() == 0 { return 1 }
+    let n = std.num.parse_u64(v) ?? 1
+    if n == 0 { 1 } else { n }
+}
+
+fn tokens_max_width(tokens: Vec<Token>) -> u64 {
+    let maxw: u64 = 0
+    let line: u64 = 0
+    for t in tokens {
+        if t.text == "\n" {
+            if line > maxw { maxw = line }
+            line = 0
+            continue
+        }
+        line += text_width(t.text, t.style.font_size) + t.extra
+    }
+    if line > maxw { maxw = line }
+    maxw
+}
+
+fn cell_max_content(d: Dom, styles: Vec<Style>, node: u64) -> u64 {
+    let tokens: Vec<Token> = []
+    let groups: Vec<Style> = [Style.default()]
+    collect_tokens(d, styles, node, 0, 0, false, mut groups, mut tokens)
+    tokens_max_width(tokens)
+}
+
+// Height of the wrapped token stream in `max_w`; mirrors layout_lines' breaks.
+fn measure_lines(tokens: Vec<Token>, max_w: u64) -> u64 {
+    let limit = if max_w == 0 { 1 } else { max_w }
+    let cur: u64 = 0
+    let h: u64 = 0
+    let total: u64 = 0
+    let n = tokens.len()
+    for ti in 0..n {
+        let t_text = tokens[ti].text.clone()
+        let t_style = tokens[ti].style
+        let lh = t_style.line_h()
+        if t_text == "\n" {
+            total += if h > 0 { h } else { lh }
+            cur = 0
+            h = 0
+            continue
+        }
+        let w = text_width(t_text, t_style.font_size) + tokens[ti].extra
+        if t_text == " " && cur == 0 { continue }
+        if t_text == " " && (ti + 1 == n || tokens[ti + 1].text == "\n") { continue }
+        if t_text.len() > 0 && cur + w > limit && cur > 0 {
+            total += h
+            cur = 0
+            h = 0
+            if t_text == " " { continue }
+        }
+        cur += w
+        if lh > h { h = lh }
+    }
+    total + h
+}
+
+fn table_cells(d: Dom, styles: Vec<Style>, rows: Vec<TableRow>) -> Vec<TableCell> {
+    let occupied: Vec<u64> = []
+    let cells: Vec<TableCell> = []
+    for r in 0..rows.len() {
+        let col: u64 = 0
+        for c in rows[r].cells {
+            let cs = span_attr(d, c, "colspan")
+            let rs = span_attr(d, c, "rowspan")
+            let placed = false
+            while !placed {
+                while occupied.len() < col + cs { occupied.push(0) }
+                let free = true
+                for k in 0..cs {
+                    if occupied[col + k] > r { free = false }
+                }
+                if free { break } else { col += 1 }
+            }
+            for k in 0..cs { occupied[col + k] = r + rs }
+            cells.push(TableCell { node: c, row: r, col, colspan: cs, rowspan: rs, style: styles[c] })
+            col += cs
+        }
+    }
+    cells
+}
+
+fn table_column_widths(d: Dom, styles: Vec<Style>, cells: Vec<TableCell>, ncols: u64, target: u64) -> Vec<u64> {
+    let pref: Vec<u64> = []
+    for _ in 0..ncols { pref.push(0) }
+    for cell in cells {
+        let mw = cell_max_content(d, styles, cell.node)
+            + cell.style.padding.horizontal() + cell.style.border.horizontal()
+        if cell.colspan == 1 && mw > pref[cell.col] { pref[cell.col] = mw }
+    }
+    for cell in cells {
+        if cell.colspan > 1 {
+            let mw = cell_max_content(d, styles, cell.node)
+                + cell.style.padding.horizontal() + cell.style.border.horizontal()
+            let sum: u64 = 0
+            for k in 0..cell.colspan { sum += pref[cell.col + k] }
+            if mw > sum {
+                let add = (mw - sum) / cell.colspan
+                for k in 0..cell.colspan { pref[cell.col + k] += add }
+            }
+        }
+    }
+    let total: u64 = 0
+    for p in pref { total += p }
+    if total == 0 {
+        let each = target / ncols
+        for k in 0..ncols { pref[k] = each }
+        return pref
+    }
+    if total < target {
+        let extra = target - total
+        let acc: u64 = 0
+        for k in 0..ncols {
+            let add = extra * pref[k] / total
+            pref[k] += add
+            acc += add
+        }
+        pref[ncols - 1] += extra - acc
+    } else if total > target {
+        let acc: u64 = 0
+        for k in 0..ncols {
+            let w = pref[k] * target / total
+            if w < 20 { w = 20 }
+            pref[k] = w
+            acc += w
+        }
+        if acc > target && ncols > 0 {
+            let over = acc - target
+            if pref[ncols - 1] > over + 20 { pref[ncols - 1] -= over }
+        }
+    }
+    pref
+}
+
+fn table_row_heights(d: Dom, styles: Vec<Style>, cells: Vec<TableCell>, nrows: u64, cols: Vec<u64>) -> Vec<u64> {
+    let heights: Vec<u64> = []
+    for _ in 0..nrows { heights.push(0) }
+    // Border-collapse shares one 1 px line between rows, so a bordered cell
+    // adds one vertical border, not top + bottom.
+    // rowspan=1 cells size their row directly.
+    for cell in cells {
+        if cell.rowspan != 1 { continue }
+        let cw: u64 = 0
+        for k in 0..cell.colspan { cw += cols[cell.col + k] }
+        let inner = if cw > cell.style.padding.horizontal() + cell.style.border.horizontal() {
+            cw - cell.style.padding.horizontal() - cell.style.border.horizontal()
+        } else { 1 }
+        let tokens: Vec<Token> = []
+        let groups: Vec<Style> = [Style.default()]
+        collect_tokens(d, styles, cell.node, 0, 0, false, mut groups, mut tokens)
+        let border_v = if cell.style.border.vertical() > 0 { 1 } else { 0 }
+        let ch = measure_lines(tokens, inner) + cell.style.padding.vertical() + border_v
+        if ch > heights[cell.row] { heights[cell.row] = ch }
+    }
+    // Multi-row cells grow the last row they span when the span is too short.
+    for cell in cells {
+        if cell.rowspan == 1 { continue }
+        let cw: u64 = 0
+        for k in 0..cell.colspan { cw += cols[cell.col + k] }
+        let inner = if cw > cell.style.padding.horizontal() + cell.style.border.horizontal() {
+            cw - cell.style.padding.horizontal() - cell.style.border.horizontal()
+        } else { 1 }
+        let tokens: Vec<Token> = []
+        let groups: Vec<Style> = [Style.default()]
+        collect_tokens(d, styles, cell.node, 0, 0, false, mut groups, mut tokens)
+        let border_v = if cell.style.border.vertical() > 0 { 1 } else { 0 }
+        let ch = measure_lines(tokens, inner) + cell.style.padding.vertical() + border_v
+        let last = cell.row + cell.rowspan - 1
+        let span: u64 = 0
+        for r in cell.row..last + 1 { span += heights[r] }
+        if ch > span { heights[last] += ch - span }
+    }
+    heights
+}
+
+fn layout_table(mut l: Layout, d: Dom, styles: Vec<Style>, node: u64, parent_box: u64, x: u64, y: u64, cb_width: u64) -> u64 {
+    let st = styles[node]
+    let bx = border_x_of(st, x, cb_width)
+    let by = y
+    let content_w = content_width_of(st, cb_width)
+    let content_x = bx + st.border.left + st.padding.left
+    let content_top = by + st.border.top + st.padding.top
+    let border_w = content_w + st.padding.horizontal() + st.border.horizontal()
+
+    let idx = add_box(mut l, node, true, bx, by, border_w, 0, st, "")
+    add_child(mut l, parent_box, idx)
+
+    let rows: Vec<TableRow> = []
+    gather_rows(d, node, mut rows)
+    let cells = table_cells(d, styles, rows)
+    let ncols: u64 = 1
+    for cell in cells { if cell.col + cell.colspan > ncols { ncols = cell.col + cell.colspan } }
+    let cols = table_column_widths(d, styles, cells, ncols, content_w)
+    let heights = table_row_heights(d, styles, cells, rows.len(), cols)
+
+    // Caption occupies the top of the table box.
+    let caption: u64 = 0xFFFFFFFFFFFFFFFF
+    for i in 0..d.child_count(node) {
+        let c = d.child(node, i)
+        if d.kind(c) == .Element && d.tag(c) == "caption" { caption = c }
+    }
+    let caption_h: u64 = 0
+    if caption != 0xFFFFFFFFFFFFFFFF {
+        let tokens: Vec<Token> = []
+        let groups: Vec<Style> = [Style.default()]
+        collect_tokens(d, styles, caption, 0, 0, false, mut groups, mut tokens)
+        let cap_y = content_top
+        let bottom = layout_lines(mut l, d, styles, idx, tokens, groups, content_x, mut cap_y, content_w, styles[caption].text_align, false)
+        caption_h = (bottom - content_top) + styles[caption].padding.bottom
+    }
+
+    let rows_top = content_top + caption_h
+    let row_y: Vec<u64> = []
+    let yy = rows_top
+    for r in 0..rows.len() {
+        row_y.push(yy)
+        yy += heights[r]
+    }
+    let col_x: Vec<u64> = []
+    let xx = content_x
+    for k in 0..ncols {
+        col_x.push(xx)
+        xx += cols[k]
+    }
+    let table_w: u64 = 0
+    for k in 0..ncols { table_w += cols[k] }
+
+    for r in 0..rows.len() {
+        let rstyle = styles[rows[r].node]
+        let row_box = add_box(mut l, rows[r].node, true, content_x, row_y[r], table_w, heights[r], rstyle, "")
+        add_child(mut l, idx, row_box)
+        for cell in cells {
+            if cell.row != r { continue }
+            let cs = cell.style
+            // Border-collapse: the next cell draws the shared edge, so drop the
+            // right/bottom border except at the table's outer edge.
+            if cell.col + cell.colspan < ncols { cs.border.right = 0 }
+            if cell.row + cell.rowspan < rows.len() { cs.border.bottom = 0 }
+            let cx = col_x[cell.col]
+            let cy = row_y[cell.row]
+            let cw: u64 = 0
+            for k in 0..cell.colspan { cw += cols[cell.col + k] }
+            let last_row = if cell.row + cell.rowspan <= rows.len() { cell.row + cell.rowspan } else { rows.len() }
+            let ch: u64 = 0
+            for rr in cell.row..last_row { ch += heights[rr] }
+            let cell_box = add_box(mut l, cell.node, true, cx, cy, cw, ch, cs, "")
+            add_child(mut l, row_box, cell_box)
+            let inner_x = cx + cs.border.left + cs.padding.left
+            let inner_y = cy + cs.border.top + cs.padding.top
+            let inner_w = if cw > cs.padding.horizontal() + cs.border.horizontal() {
+                cw - cs.padding.horizontal() - cs.border.horizontal()
+            } else { 1 }
+            let tokens: Vec<Token> = []
+            let groups: Vec<Style> = [Style.default()]
+            collect_tokens(d, styles, cell.node, 0, 0, false, mut groups, mut tokens)
+            let text_h = measure_lines(tokens, inner_w)
+            let box_inner_h = if ch > cs.padding.vertical() + cs.border.vertical() {
+                ch - cs.padding.vertical() - cs.border.vertical()
+            } else { 0 }
+            let text_y = if box_inner_h > text_h { inner_y + (box_inner_h - text_h) / 2 } else { inner_y }
+            layout_lines(mut l, d, styles, cell_box, tokens, groups, inner_x, mut text_y, inner_w, cs.text_align, false)
+        }
+    }
+
+    let border_h = caption_h + (yy - rows_top) + st.padding.vertical() + st.border.vertical()
+    l.boxes[idx].height = border_h
+    by + border_h
+}

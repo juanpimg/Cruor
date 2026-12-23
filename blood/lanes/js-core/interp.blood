@@ -1,0 +1,387 @@
+namespace js
+
+// Tree-walking interpreter for the JavaScript subset.
+//
+// Environments are an arena of frames (`Interp.frames`): a frame is a parent
+// link plus name/value bindings. Closures capture the frame id they were made
+// in, so mutations through a closure are visible to every holder of the same
+// frame. Frames are never reclaimed; fine for a subset without a GC.
+
+pub struct Interp {
+    pub frames: Vec<Frame>,
+    pub current: u64,
+    pub printed: Vec<str>,
+    pub last: Value,
+}
+
+struct Frame {
+    parent: u64,
+    vars: Vec<Binding>,
+}
+
+struct Binding {
+    name: str,
+    value: Value,
+}
+
+pub enum Flow {
+    Normal,
+    Return(Value),
+    Break,
+    Continue,
+}
+
+pub fn Interp.new() -> Interp {
+    let ix = Interp { frames: [], current: 0, printed: [], last: Value.Undefined }
+    ix.frames.push(Frame { parent: 0, vars: [] })
+    ix.install_globals()
+    ix
+}
+
+pub fn run(source: str) -> Interp {
+    let ix = Interp.new()
+    let tokens = tokenize(source)
+    let stmts = parse_program(tokens)
+    ix.exec_block(stmts)
+    ix
+}
+
+pub fn eval_value(source: str) -> Value {
+    run(source).last.clone()
+}
+
+pub fn eval_number(source: str) -> f64 {
+    Value.to_number(eval_value(source))
+}
+
+pub fn eval_text(source: str) -> str {
+    Value.to_display(eval_value(source))
+}
+
+pub fn eval_bool(source: str) -> bool {
+    Value.truthy(eval_value(source))
+}
+
+// --- environments ---------------------------------------------------------
+
+fn Interp.find(ix: Interp, name: str) -> Option<(u64, u64)> {
+    let id = ix.current
+    while true {
+        for i in 0..ix.frames[id].vars.len() {
+            if ix.frames[id].vars[i].name == name {
+                return Option.Some((id, i))
+            }
+        }
+        if id == 0 {
+            break
+        }
+        id = ix.frames[id].parent
+    }
+    Option.None
+}
+
+fn Interp.lookup(ix: Interp, name: str) -> Value {
+    match ix.find(name) {
+        .Some((id, i)) => ix.frames[id].vars[i].value.clone(),
+        .None => Value.Undefined,
+    }
+}
+
+fn Interp.define(mut ix: Interp, name: str, move value: Value) {
+    let id = ix.current
+    let at: Option<u64> = Option.None
+    for i in 0..ix.frames[id].vars.len() {
+        if ix.frames[id].vars[i].name == name {
+            at = Option.Some(i)
+        }
+    }
+    if at is .Some(i) {
+        ix.frames[id].vars[i].value = value
+    } else {
+        ix.frames[id].vars.push(Binding { name: name.clone(), value })
+    }
+}
+
+fn Interp.assign(mut ix: Interp, name: str, move value: Value) {
+    let at = ix.find(name)
+    if at is .Some(pair) {
+        let id = pair.0
+        let idx = pair.1
+        ix.frames[id].vars[idx].value = value
+    } else {
+        ix.frames[0].vars.push(Binding { name: name.clone(), value })
+    }
+}
+
+fn Interp.assign_member(mut ix: Interp, move base: Expr, key: Value, move value: Value) {
+    match move base {
+        .Ident(name) => {
+            let at = ix.find(name)
+            if at is .Some(pair) {
+                let id = pair.0
+                let idx = pair.1
+                let old = ix.frames[id].vars[idx].value.clone()
+                let updated = Value.set_member(old, key, value)
+                ix.frames[id].vars[idx].value = updated
+            }
+        },
+        _ => {},
+    }
+}
+
+// --- statements -----------------------------------------------------------
+
+fn Interp.exec_block(mut ix: Interp, move stmts: Vec<Stmt>) -> Flow {
+    for s in move stmts {
+        let flow = ix.exec(s)
+        match move flow {
+            .Normal => {},
+            .Return(v) => return Flow.Return(v),
+            .Break => return Flow.Break,
+            .Continue => return Flow.Continue,
+        }
+    }
+    Flow.Normal
+}
+
+fn Interp.exec(mut ix: Interp, move stmt: Stmt) -> Flow {
+    match move stmt {
+        .Empty => Flow.Normal,
+        .ExprStmt(e) => {
+            let v = ix.eval(e)
+            ix.last = v
+            Flow.Normal
+        },
+        .Var(name, init) => {
+            let value = match move init {
+                .Some(e) => ix.eval(e),
+                .None => Value.Undefined,
+            }
+            ix.define(name, value)
+            Flow.Normal
+        },
+        .Block(stmts) => ix.exec_block(stmts),
+        .If(cond, then_s, else_s) => {
+            let c = ix.eval(cond)
+            if Value.truthy(c) {
+                ix.exec_block(then_s)
+            } else {
+                ix.exec_block(else_s)
+            }
+        },
+        .While(cond, body) => {
+            while Value.truthy(ix.eval(cond.clone())) {
+                let flow = ix.exec_block(body.clone())
+                match move flow {
+                    .Normal => {},
+                    .Continue => {},
+                    .Break => break,
+                    .Return(v) => return Flow.Return(v),
+                }
+            }
+            Flow.Normal
+        },
+        .For { init, cond, step, body } => {
+            match move init {
+                .Some(s) => {
+                    let flow = ix.exec(s)
+                    match move flow {
+                        .Return(v) => return Flow.Return(v),
+                        _ => {},
+                    }
+                },
+                .None => {},
+            }
+            while true {
+                let keep = match cond {
+                    .Some(c) => Value.truthy(ix.eval(c.clone())),
+                    .None => true,
+                }
+                if !keep {
+                    break
+                }
+                let flow = ix.exec_block(body.clone())
+                match move flow {
+                    .Break => break,
+                    .Return(v) => return Flow.Return(v),
+                    _ => {},
+                }
+                match step {
+                    .Some(e) => {
+                        let v = ix.eval(e.clone())
+                        ix.last = v
+                    },
+                    .None => {},
+                }
+            }
+            Flow.Normal
+        },
+        .Return(value) => {
+            let v = match move value {
+                .Some(e) => ix.eval(e),
+                .None => Value.Undefined,
+            }
+            Flow.Return(v)
+        },
+        .FuncDecl(name, params, body) => {
+            let f = FuncValue { params, body, env: ix.current }
+            ix.define(name, Value.Func(f))
+            Flow.Normal
+        },
+        .Break => Flow.Break,
+        .Continue => Flow.Continue,
+    }
+}
+
+// --- expressions ----------------------------------------------------------
+
+fn Interp.eval(mut ix: Interp, move expr: Expr) -> Value {
+    match move expr {
+        .Number(n) => Value.Number(n),
+        .Str(s) => Value.Str(s),
+        .Bool(b) => Value.Bool(b),
+        .Null => Value.Null,
+        .Undefined => Value.Undefined,
+        .Ident(name) => ix.lookup(name),
+        .Array(items) => {
+            let out: Vec<Value> = []
+            for e in move items {
+                let v = ix.eval(e)
+                out.push(v)
+            }
+            Value.Array(out)
+        },
+        .Object(entries) => {
+            let out: Vec<(str, Value)> = []
+            for entry in move entries {
+                let k = entry.0
+                let e = entry.1
+                let v = ix.eval(e)
+                out.push((k, v))
+            }
+            Value.Object(out)
+        },
+        .Unary(op, e) => {
+            let v = ix.eval(e)
+            unary(op, v)
+        },
+        .Binary(op, l, r) => {
+            let a = ix.eval(l)
+            let b = ix.eval(r)
+            binary(op, a, b)
+        },
+        .Logical(op, l, r) => {
+            let a = ix.eval(l)
+            if op == .And {
+                if !Value.truthy(a) {
+                    return a
+                }
+            } else {
+                if Value.truthy(a) {
+                    return a
+                }
+            }
+            ix.eval(r)
+        },
+        .Ternary(c, yes, no) => {
+            let cond = ix.eval(c)
+            if Value.truthy(cond) {
+                ix.eval(yes)
+            } else {
+                ix.eval(no)
+            }
+        },
+        .Assign(name, e) => {
+            let v = ix.eval(e)
+            ix.assign(name, v.clone())
+            v
+        },
+        .MemberAssign(base, key, e) => {
+            let k = ix.eval(key)
+            let v = ix.eval(e)
+            ix.assign_member(base, k, v.clone())
+            v
+        },
+        .Member(obj, key) => {
+            let o = ix.eval(obj)
+            let k = ix.eval(key)
+            Value.get_member(o, k)
+        },
+        .Call(callee_expr, arg_exprs) => {
+            let callee = ix.eval(callee_expr)
+            let args: Vec<Value> = []
+            for a in move arg_exprs {
+                let v = ix.eval(a)
+                args.push(v)
+            }
+            ix.call(callee, args)
+        },
+        .Func(params, body) => Value.Func(FuncValue { params, body, env: ix.current }),
+    }
+}
+
+fn Interp.call(mut ix: Interp, move callee: Value, args: Vec<Value>) -> Value {
+    match move callee {
+        .Func(f) => {
+            let caller = ix.current
+            ix.frames.push(Frame { parent: f.env, vars: [] })
+            let id = ix.frames.len() - 1
+            ix.current = id
+            for i in 0..f.params.len() {
+                let arg = if i < args.len() {
+                    args[i].clone()
+                } else {
+                    Value.Undefined
+                }
+                ix.frames[id].vars.push(Binding { name: f.params[i].clone(), value: arg })
+            }
+            let flow = ix.exec_block(f.body)
+            ix.current = caller
+            match move flow {
+                .Return(v) => v,
+                _ => Value.Undefined,
+            }
+        },
+        .Builtin(b) => ix.call_builtin(b, args),
+        _ => Value.Undefined,
+    }
+}
+
+fn unary(op: UnaryOp, v: Value) -> Value {
+    match op {
+        .Neg => Value.Number(0.0 - Value.to_number(v)),
+        .Plus => Value.Number(Value.to_number(v)),
+        .Not => Value.Bool(!Value.truthy(v)),
+    }
+}
+
+fn binary(op: BinaryOp, a: Value, b: Value) -> Value {
+    match op {
+        .Add => {
+            if Value.is_string(a) || Value.is_string(b) {
+                let out = Value.to_display(a)
+                out.push(Value.to_display(b))
+                Value.Str(out)
+            } else {
+                Value.Number(Value.to_number(a) + Value.to_number(b))
+            }
+        },
+        .Sub => Value.Number(Value.to_number(a) - Value.to_number(b)),
+        .Mul => Value.Number(Value.to_number(a) * Value.to_number(b)),
+        .Div => Value.Number(Value.to_number(a) / Value.to_number(b)),
+        .Mod => {
+            let x = Value.to_number(a)
+            let y = Value.to_number(b)
+            let q = (x / y).to_i64()
+            Value.Number(x - q.to_f64() * y)
+        },
+        .Eq => Value.Bool(Value.loose_eq(a, b)),
+        .Ne => Value.Bool(!Value.loose_eq(a, b)),
+        .StrictEq => Value.Bool(Value.strict_eq(a, b)),
+        .StrictNe => Value.Bool(!Value.strict_eq(a, b)),
+        .Lt => Value.Bool(Value.to_number(a) < Value.to_number(b)),
+        .Le => Value.Bool(Value.to_number(a) <= Value.to_number(b)),
+        .Gt => Value.Bool(Value.to_number(a) > Value.to_number(b)),
+        .Ge => Value.Bool(Value.to_number(a) >= Value.to_number(b)),
+    }
+}

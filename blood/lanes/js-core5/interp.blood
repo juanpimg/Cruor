@@ -1,0 +1,200 @@
+namespace js
+
+// Tree-walking interpreter: entry points and statement dispatch.
+//
+// Environments, block scoping and hoisting live in interp_scope.blood;
+// expressions in interp_expr.blood; control flow (loops, switch, try,
+// destructuring) in interp_flow.blood.
+
+pub struct Interp {
+    pub heap: Vec<HeapObj>,
+    pub frames: Vec<Frame>,
+    pub current: u64,
+    pub printed: Vec<str>,
+    pub last: Value,
+    pub error: Option<Value>,
+    // The DOM arena scripts mutate, plus one wrapper object per node so
+    // `document.getElementById('x') === document.getElementById('x')`.
+    pub dom: megi.Dom,
+    pub dom_cache: Vec<Option<u64>>,
+    // The clock a host fixes for deterministic Date tests (run_at).
+    pub now: f64,
+    // Microtasks queued by Promise reactions, drained when the script ends.
+    pub jobs: Vec<Microtask>,
+    pub job_head: u64,
+}
+
+pub enum Flow {
+    Normal,
+    Return(Value),
+    Break,
+    Continue,
+}
+
+// A statement or expression either produces a value/flow or unwinds with a
+// thrown JavaScript value. Blood failures carry the throw out of nested calls.
+pub enum JsError {
+    Thrown { value: Value },
+}
+
+// Result of a step that must restore state (call frame, try/catch) even when
+// it unwinds.
+pub enum Outcome {
+    Flow(Flow),
+    Thrown(Value),
+}
+
+pub fn Interp.new() -> Interp {
+    let ix = Interp {
+        heap: [],
+        frames: [],
+        current: 0,
+        printed: [],
+        last: Value.Undefined,
+        error: Option.None,
+        dom: megi.Dom.new(),
+        dom_cache: [],
+        now: 0.0,
+        jobs: [],
+        job_head: 0,
+    }
+    ix.frames.push(Frame { parent: 0, vars: [], function_scope: true })
+    ix.install_globals()
+    ix
+}
+
+// Evaluate a whole script; an uncaught throw is recorded in `error` instead of
+// escaping, so host code and tests can inspect it.
+pub fn run(source: str) -> Interp {
+    run_at(source, 0.0)
+}
+
+// Same, with the interpreter clock fixed (Date.now / new Date()).
+pub fn run_at(source: str, now: f64) -> Interp {
+    let ix = Interp.new()
+    ix.now = now
+    let tokens = tokenize(source)
+    let stmts = parse_program(tokens)
+    // var/function declarations are visible before the first statement runs.
+    ix.hoist(stmts.clone())
+    let outcome: Outcome = try {
+        Outcome.Flow(ix.exec_body(stmts)?)
+    } catch {
+        JsError.Thrown { value } => Outcome.Thrown(value),
+    }
+    ix.error = match outcome {
+        .Flow(_) => Option.None,
+        .Thrown(v) => Option.Some(v),
+    }
+    // The script's job is done: run queued Promise callbacks (breadth first).
+    ix.drain_jobs()
+    ix
+}
+
+pub fn eval_value(source: str) -> Value {
+    run(source).last.clone()
+}
+
+pub fn eval_number(source: str) -> f64 {
+    let ix = run(source)
+    ix.to_number(ix.last)
+}
+
+pub fn eval_text(source: str) -> str {
+    Value.to_display(eval_value(source))
+}
+
+pub fn eval_bool(source: str) -> bool {
+    Value.truthy(eval_value(source))
+}
+
+// --- statements -----------------------------------------------------------
+
+fn Interp.exec(mut ix: Interp, move stmt: Stmt) -> Flow fails { JsError } {
+    match move stmt {
+        .Empty => Flow.Normal,
+        .ExprStmt(e) => {
+            let v = ix.eval(e)?
+            ix.last = v
+            Flow.Normal
+        },
+        .Var(name, init, lexical) => {
+            // `var x;` without initializer must not clobber a hoisted value.
+            match move init {
+                .Some(e) => {
+                    let value = ix.eval(e)?
+                    if lexical {
+                        ix.define(name, value)
+                    } else {
+                        ix.declare_var(name, value)
+                    }
+                },
+                .None => {
+                    if lexical {
+                        ix.define(name, Value.Undefined)
+                    }
+                },
+            }
+            Flow.Normal
+        },
+        .Block(stmts) => ix.exec_block(stmts)?,
+        .If(cond, then_s, else_s) => {
+            let c = ix.eval(cond)?
+            if Value.truthy(c) {
+                ix.exec_block(then_s)?
+            } else {
+                ix.exec_block(else_s)?
+            }
+        },
+        .While(cond, body) => {
+            while Value.truthy(ix.eval(cond.clone())?) {
+                let flow = ix.exec_block(body.clone())?
+                match move flow {
+                    .Normal => {},
+                    .Continue => {},
+                    .Break => break,
+                    .Return(v) => return Flow.Return(v),
+                }
+            }
+            Flow.Normal
+        },
+        .DoWhile(body, cond) => {
+            while true {
+                let flow = ix.exec_block(body.clone())?
+                match move flow {
+                    .Break => break,
+                    .Return(v) => return Flow.Return(v),
+                    _ => {},
+                }
+                if !Value.truthy(ix.eval(cond.clone())?) {
+                    break
+                }
+            }
+            Flow.Normal
+        },
+        .For { init, cond, step, body } => ix.exec_for(init, cond, step, body)?,
+        .ForIn { name, iterable, body, is_of, declare, lexical } => ix.exec_for_in(name, iterable, body, is_of, declare, lexical)?,
+        .Destructure { names, init, from_object, lexical, rest } => ix.exec_destructure(names, init, from_object, lexical, rest)?,
+        .ClassDecl(name, parent, methods) => ix.exec_class(name, parent, methods)?,
+        .Switch(subject, cases) => ix.exec_switch(subject, cases)?,
+        .Try { block, param, handler, finalizer } => ix.exec_try(block, param, handler, finalizer)?,
+        .Throw(e) => {
+            let v = ix.eval(e)?
+            fail JsError.Thrown { value: v }
+        },
+        .Return(value) => {
+            let v = match move value {
+                .Some(e) => ix.eval(e)?,
+                .None => Value.Undefined,
+            }
+            Flow.Return(v)
+        },
+        .FuncDecl(name, params, body) => {
+            let f = ix.make_function(params, body, name.clone())
+            ix.define(name, f)
+            Flow.Normal
+        },
+        .Break => Flow.Break,
+        .Continue => Flow.Continue,
+    }
+}

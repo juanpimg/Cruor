@@ -1,0 +1,243 @@
+namespace megi_svg
+
+// Attribute value parsing for the SVG document model (paint, opacity,
+// lengths, viewBox). Ported from crates/svg/src/document/parse.rs.
+
+pub fn parse_paint(
+    raw: str,
+    gradient_ids: Map<str, u32>,
+    pattern_ids: Map<str, u32>,
+) -> Paint {
+    let value = raw.trim()
+    if eq_ignore_ascii_case(value, "none") {
+        return Paint.None
+    }
+    if eq_ignore_ascii_case(value, "currentcolor") {
+        return Paint.CurrentColor
+    }
+    match parse_url_reference(value) {
+        .Some(id) => {
+            if pattern_ids.contains(id) {
+                return Paint.Pattern(pattern_ids.get(id) ?? 0)
+            }
+            match gradient_ids.get(id) {
+                .Some(index) => return Paint.Gradient(index),
+                .None => return Paint.None,
+            }
+        }
+        .None => {}
+    }
+    match parse_color(value) {
+        .Some(color) => Paint.Solid(color),
+        .None => Paint.None,
+    }
+}
+
+// Extracts the `#id` target from `url(#id)` (quotes tolerated).
+pub fn parse_url_reference(value: str) -> Option<str> {
+    let trimmed = value.trim()
+    let lower = ascii_lower(trimmed)
+    if !lower.starts_with("url(") || !lower.ends_with(')') {
+        return .None
+    }
+    let inner = trimmed[4..trimmed.len() - 1].trim()
+    let unquoted = trim_quotes(inner)
+    let id = match (try unquoted.strip_prefix('#')) {
+        .Ok(id) => id,
+        .Err(_) => return .None,
+    }
+    if id.len() == 0 {
+        return .None
+    }
+    for ch in id.chars() {
+        if is_unicode_whitespace(ch) {
+            return .None
+        }
+    }
+    .Some(id.clone())
+}
+
+pub fn parse_opacity(raw: str) -> Option<f32> {
+    let value = raw.trim()
+    let number: f32 = 0.0
+    match (try value.strip_suffix('%')) {
+        .Ok(percent) => match opacity_parse_f32(percent.trim()) {
+            .Some(parsed) => number = parsed / 100.0,
+            .None => return .None,
+        },
+        .Err(_) => match opacity_parse_f32(value) {
+            .Some(parsed) => number = parsed,
+            .None => return .None,
+        },
+    }
+    if number.is_finite() { .Some(f32_clamp(number, 0.0, 1.0)) } else { .None }
+}
+
+fn opacity_parse_f32(raw: str) -> Option<f32> {
+    match (try std.num.parse_f32(raw)) {
+        .Ok(value) => .Some(value),
+        .Err(_) => .None,
+    }
+}
+
+pub fn parse_opacity_attribute(t: XmlDoc, id: u64, name: str) -> Option<f32> {
+    match t.attribute(id, name) {
+        .Some(raw) => parse_opacity(raw),
+        .None => .None,
+    }
+}
+
+// Parses an SVG length. Percentages resolve against `reference` (0 means
+// unresolved -> the attribute is ignored). `px`/unitless are supported; other
+// units are documented as unsupported and ignored.
+pub fn parse_length(raw: Option<str>, reference: f32) -> Option<f32> {
+    let value = match raw {
+        .Some(raw) => raw.trim(),
+        .None => return .None,
+    }
+    if value.len() == 0 {
+        return .None
+    }
+    let pair = split_length(value)?
+    let (number, suffix) = pair
+    let parsed: f32 = if suffix.len() == 0 || eq_ignore_ascii_case(suffix, "px") {
+        number
+    } else if eq_ignore_ascii_case(suffix, "pt") {
+        number * 96.0 / 72.0
+    } else if eq_ignore_ascii_case(suffix, "pc") {
+        number * 15.0
+    } else if eq_ignore_ascii_case(suffix, "in") {
+        number * 96.0
+    } else if eq_ignore_ascii_case(suffix, "cm") {
+        number * 96.0 / 2.54
+    } else if eq_ignore_ascii_case(suffix, "mm") {
+        number * 96.0 / 25.4
+    } else if eq_ignore_ascii_case(suffix, "q") {
+        number * 96.0 / 25.4 / 4.0
+    } else if suffix == "%" && reference > 0.0 {
+        number / 100.0 * reference
+    } else {
+        return .None
+    }
+    if parsed.is_finite() { .Some(parsed) } else { .None }
+}
+
+fn split_length(raw: str) -> Option<(f32, str)> {
+    let index = 0
+    if raw.len() > 0 && (raw.byte(0) == '+' || raw.byte(0) == '-') {
+        index += 1
+    }
+    let digits = 0
+    while index < raw.len() && is_ascii_digit(raw.byte(index).to_u32()) {
+        index += 1
+        digits += 1
+    }
+    if index < raw.len() && raw.byte(index) == '.' {
+        index += 1
+        while index < raw.len() && is_ascii_digit(raw.byte(index).to_u32()) {
+            index += 1
+            digits += 1
+        }
+    }
+    if digits == 0 {
+        return .None
+    }
+    if index < raw.len() && (raw.byte(index) == 'e' || raw.byte(index) == 'E') {
+        let probe = index + 1
+        if probe < raw.len() && (raw.byte(probe) == '+' || raw.byte(probe) == '-') {
+            probe += 1
+        }
+        let exponent_digits = 0
+        while probe < raw.len() && is_ascii_digit(raw.byte(probe).to_u32()) {
+            probe += 1
+            exponent_digits += 1
+        }
+        if exponent_digits > 0 {
+            index = probe
+        }
+    }
+    let number: f32 = match (try std.num.parse_f32(raw[0..index])) {
+        .Ok(value) => value,
+        .Err(_) => return .None,
+    }
+    .Some((number, raw[index..].clone()))
+}
+
+pub fn length_attr(t: XmlDoc, id: u64, name: str) -> f32 {
+    match parse_length(t.attribute(id, name), 0.0) {
+        .Some(value) => value,
+        .None => 0.0,
+    }
+}
+
+pub fn parse_view_box(raw: Option<str>) -> Option<ViewBox> {
+    let text = match raw {
+        .Some(raw) => raw,
+        .None => return .None,
+    }
+    let numbers = match parse_number_list(text) {
+        .Some(numbers) => numbers,
+        .None => return .None,
+    }
+    if numbers.len() != 4 {
+        return .None
+    }
+    let view = ViewBox {
+        x: numbers[0],
+        y: numbers[1],
+        width: numbers[2],
+        height: numbers[3],
+    }
+    if view.width > 0.0 && view.height > 0.0 { .Some(view) } else { .None }
+}
+
+pub fn parse_preserve_aspect_ratio(raw: Option<str>) -> PreserveAspectRatio {
+    let value = match raw {
+        .Some(raw) => raw,
+        .None => return PreserveAspectRatio.default(),
+    }
+    let parts = split_ascii_whitespace(value)
+    if parts.len() == 0 {
+        return PreserveAspectRatio.default()
+    }
+    let first = parts[0]
+    if eq_ignore_ascii_case(first, "none") {
+        let mut result = PreserveAspectRatio.default()
+        result.none = true
+        return result
+    }
+    let alignment = Alignment { x: 1, y: 1 }
+    let lower = ascii_lower(first)
+    if lower.starts_with("xmin") {
+        alignment.x = 0
+    } else if lower.starts_with("xmax") {
+        alignment.x = 2
+    }
+    if lower.ends_with("ymin") {
+        alignment.y = 0
+    } else if lower.ends_with("ymax") {
+        alignment.y = 2
+    }
+    let slice = parts.len() > 1 && eq_ignore_ascii_case(parts[1], "slice")
+    PreserveAspectRatio { alignment, slice, none: false }
+}
+
+// First numeric value of an SVG list attribute (`x="10 20"` -> 10), accepting
+// the same `<length>` units as other attributes (#1658).
+pub fn first_number(raw: Option<str>) -> f32 {
+    let value = match raw {
+        .Some(raw) => raw,
+        .None => return 0.0,
+    }
+    for part in split_on_bytes(value, ", \t\n") {
+        match parse_length(.Some(part.trim()), 1.0) {
+            .Some(number) => {
+                if number.is_finite() {
+                    return number
+                }
+            }
+            .None => {}
+        }
+    }
+    0.0
+}

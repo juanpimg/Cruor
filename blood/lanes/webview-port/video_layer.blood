@@ -1,0 +1,333 @@
+namespace megi_webview
+
+// Independent 60 fps video layer compositor and fullscreen letterboxer (YT-4).
+//
+// Ported from crates/webview/src/video_layer.rs. Rust uses a BTreeMap keyed by
+// layer id; Blood's Map keeps insertion order, so the port sorts the keys
+// before compositing to keep the same order (NOTES.md).
+
+pub const NANOS_PER_SECOND: u64 = 1_000_000_000
+
+// Target integer rectangle inside a viewport Pixmap.
+@derive(Copy, Eq)
+pub struct VideoLayerRect {
+    x: u32
+    y: u32
+    width: u32
+    height: u32
+}
+
+pub fn VideoLayerRect.new(x: u32, y: u32, width: u32, height: u32) -> VideoLayerRect {
+    VideoLayerRect { x, y, width, height }
+}
+
+pub fn VideoLayerRect.x(r: VideoLayerRect) -> u32 { r.x }
+
+pub fn VideoLayerRect.y(r: VideoLayerRect) -> u32 { r.y }
+
+pub fn VideoLayerRect.width(r: VideoLayerRect) -> u32 { r.width }
+
+pub fn VideoLayerRect.height(r: VideoLayerRect) -> u32 { r.height }
+
+// Centered, aspect-preserving letterboxed rectangle.
+pub fn VideoLayerRect.fit_aspect_contained(
+    container_w: u32,
+    container_h: u32,
+    video_w: u32,
+    video_h: u32,
+) -> VideoLayerRect {
+    if container_w == 0 || container_h == 0 || video_w == 0 || video_h == 0 {
+        return VideoLayerRect.new(0, 0, container_w, container_h)
+    }
+    let cw = container_w.to_u64()
+    let ch = container_h.to_u64()
+    let vw = video_w.to_u64()
+    let vh = video_h.to_u64()
+    if sat_mul(cw, vh) > sat_mul(vw, ch) {
+        let scaled_w = min_u64(ch * vw / vh, cw).to_u32()
+        let x = sat_sub_u32(container_w, scaled_w) / 2
+        VideoLayerRect.new(x, 0, scaled_w, container_h)
+    } else {
+        let scaled_h = min_u64(cw * vh / vw, ch).to_u32()
+        let y = sat_sub_u32(container_h, scaled_h) / 2
+        VideoLayerRect.new(0, y, container_w, scaled_h)
+    }
+}
+
+// Decoded RGBA8 video frame ready for zero-relayout composition.
+@derive(Eq)
+pub struct UploadedVideoFrame {
+    width: u32
+    height: u32
+    pts_secs: f64
+    rgba: Vec<u8>
+}
+
+// Validates rgba.len() == width * height * 4.
+pub fn UploadedVideoFrame.new(
+    width: u32,
+    height: u32,
+    pts_secs: f64,
+    rgba: Vec<u8>,
+) -> Option<UploadedVideoFrame> {
+    let expected = checked_mul_u64(width.to_u64(), height.to_u64())?
+    let expected = checked_mul_u64(expected, 4)?
+    if width == 0 || height == 0 || rgba.len() != expected { return .None }
+    .Some(UploadedVideoFrame { width, height, pts_secs, rgba })
+}
+
+pub fn UploadedVideoFrame.width(f: UploadedVideoFrame) -> u32 { f.width }
+
+pub fn UploadedVideoFrame.height(f: UploadedVideoFrame) -> u32 { f.height }
+
+pub fn UploadedVideoFrame.pts_secs(f: UploadedVideoFrame) -> f64 { f.pts_secs }
+
+// Rust returns &[u8]; the slice view is borrowed from the frame parameter.
+pub fn UploadedVideoFrame.rgba(f: UploadedVideoFrame) -> [u8] { f.rgba.view_of() }
+
+// Monotonic frame pacer for video presentation.
+@derive(Eq)
+pub struct FramePacer {
+    target_fps: u32
+    interval_ns: u64
+    last_present_ns: Option<u64>
+    presented_count: u64
+    dropped_count: u64
+}
+
+// target_fps is clamped to 1..=240.
+pub fn FramePacer.new(target_fps: u32) -> FramePacer {
+    let fps = if target_fps == 0 {
+        1
+    } else if target_fps > 240 {
+        240
+    } else {
+        target_fps
+    }
+    FramePacer {
+        target_fps: fps,
+        interval_ns: NANOS_PER_SECOND / fps.to_u64(),
+        last_present_ns: .None,
+        presented_count: 0,
+        dropped_count: 0,
+    }
+}
+
+pub fn FramePacer.target_fps(p: FramePacer) -> u32 { p.target_fps }
+
+pub fn FramePacer.interval_ns(p: FramePacer) -> u64 { p.interval_ns }
+
+pub fn FramePacer.presented_count(p: FramePacer) -> u64 { p.presented_count }
+
+pub fn FramePacer.dropped_count(p: FramePacer) -> u64 { p.dropped_count }
+
+// True when now_ns reaches the next vsync boundary.
+pub fn FramePacer.should_present(p: FramePacer, now_ns: u64) -> bool {
+    match p.last_present_ns {
+        .None => true,
+        .Some(prev) => sat_sub(now_ns, prev) >= p.interval_ns,
+    }
+}
+
+pub fn FramePacer.record_presented(mut p: FramePacer, now_ns: u64) {
+    p.last_present_ns = .Some(now_ns)
+    p.presented_count = sat_add(p.presented_count, 1)
+}
+
+pub fn FramePacer.record_dropped(mut p: FramePacer) {
+    p.dropped_count = sat_add(p.dropped_count, 1)
+}
+
+struct VideoLayerEntry {
+    rect: VideoLayerRect
+    frame: Option<UploadedVideoFrame>
+}
+
+// Active video compositor layers, 60 fps pacing and fullscreen state.
+pub struct VideoLayerCompositor {
+    layers: Map<u64, VideoLayerEntry>
+    fullscreen_layer: Option<u64>
+    pacer: FramePacer
+}
+
+pub fn VideoLayerCompositor.new(target_fps: u32) -> VideoLayerCompositor {
+    VideoLayerCompositor {
+        layers: Map.new<u64, VideoLayerEntry>(),
+        fullscreen_layer: .None,
+        pacer: FramePacer.new(target_fps),
+    }
+}
+
+// Registers or updates the target rectangle of `layer_id`.
+pub fn VideoLayerCompositor.register_layer(
+    mut c: VideoLayerCompositor,
+    layer_id: u64,
+    rect: VideoLayerRect,
+) {
+    match c.layers.lookup(layer_id) {
+        .Some(entry) => {
+            let updated = entry
+            updated.rect = rect
+            c.layers.insert(layer_id, updated)
+        }
+        .None => c.layers.insert(layer_id, VideoLayerEntry { rect, frame: .None }),
+    }
+}
+
+// Unregisters `layer_id`; exits fullscreen when it held focus.
+pub fn VideoLayerCompositor.remove_layer(mut c: VideoLayerCompositor, layer_id: u64) {
+    let _ = c.layers.remove(layer_id)
+    if c.fullscreen_layer == Option<u64>.Some(layer_id) {
+        c.fullscreen_layer = .None
+    }
+}
+
+// Uploads a frame into a registered layer.
+pub fn VideoLayerCompositor.upload_frame(
+    mut c: VideoLayerCompositor,
+    layer_id: u64,
+    frame: UploadedVideoFrame,
+) -> bool {
+    match c.layers.lookup(layer_id) {
+        .Some(entry) => {
+            let updated = entry
+            updated.frame = .Some(frame)
+            c.layers.insert(layer_id, updated)
+            true
+        }
+        .None => false,
+    }
+}
+
+// Switches a registered layer into fullscreen letterboxing.
+pub fn VideoLayerCompositor.enter_fullscreen(
+    mut c: VideoLayerCompositor,
+    layer_id: u64,
+) -> bool {
+    if !c.layers.contains(layer_id) { return false }
+    c.fullscreen_layer = .Some(layer_id)
+    true
+}
+
+pub fn VideoLayerCompositor.exit_fullscreen(mut c: VideoLayerCompositor) {
+    c.fullscreen_layer = .None
+}
+
+pub fn VideoLayerCompositor.fullscreen_layer(c: VideoLayerCompositor) -> Option<u64> {
+    c.fullscreen_layer
+}
+
+pub fn VideoLayerCompositor.is_fullscreen(c: VideoLayerCompositor) -> bool {
+    c.fullscreen_layer is .Some(_)
+}
+
+// Rust returns `&FramePacer`/`&mut FramePacer`; the port returns a copy and a
+// mutating companion (NOTES.md).
+pub fn VideoLayerCompositor.pacer(c: VideoLayerCompositor) -> FramePacer { c.pacer.clone() }
+
+pub fn VideoLayerCompositor.record_presented(mut c: VideoLayerCompositor, now_ns: u64) {
+    FramePacer.record_presented(mut c.pacer, now_ns)
+}
+
+pub fn VideoLayerCompositor.record_dropped(mut c: VideoLayerCompositor) {
+    FramePacer.record_dropped(mut c.pacer)
+}
+
+// Composites active video pixels onto `target` with zero DOM relayout.
+// Returns the number of layers drawn.
+pub fn VideoLayerCompositor.composite_onto(
+    c: VideoLayerCompositor,
+    mut target: Pixmap,
+) -> u64 {
+    match c.fullscreen_layer {
+        .Some(fs_id) => match c.layers.lookup(fs_id) {
+            .Some(entry) => match entry.frame {
+                .Some(frame) => {
+                    for i in 0..target.pixels.len() {
+                        target.pixels[i] = Color.BLACK
+                    }
+                    let rect = VideoLayerRect.fit_aspect_contained(
+                        target.width,
+                        target.height,
+                        frame.width,
+                        frame.height,
+                    )
+                    blit_scaled(mut target, rect, frame)
+                    return 1
+                }
+                .None => {}
+            },
+            .None => {}
+        },
+        .None => {}
+    }
+    let keys: Vec<u64> = []
+    for key in c.layers.keys_view() {
+        keys.push(key)
+    }
+    keys.sort()
+    let count: u64 = 0
+    for i in 0..keys.len() {
+        match c.layers.lookup(keys[i]) {
+            .Some(entry) => match entry.frame {
+                .Some(frame) => {
+                    blit_scaled(mut target, entry.rect, frame)
+                    count += 1
+                }
+                .None => {}
+            },
+            .None => {}
+        }
+    }
+    count
+}
+
+// Nearest-neighbour scale of one RGBA frame into `rect`, blended over.
+fn blit_scaled(mut target: Pixmap, rect: VideoLayerRect, frame: UploadedVideoFrame) {
+    if rect.width == 0 || rect.height == 0 || target.width == 0 || target.height == 0 {
+        return
+    }
+    let dst_x0 = min_u32(rect.x, target.width)
+    let dst_y0 = min_u32(rect.y, target.height)
+    let dst_x1 = min_u32(sat_add_u32(rect.x, rect.width), target.width)
+    let dst_y1 = min_u32(sat_add_u32(rect.y, rect.height), target.height)
+    let rw = rect.width.to_u64()
+    let rh = rect.height.to_u64()
+    let fw = frame.width.to_u64()
+    let fh = frame.height.to_u64()
+    let stride_dst = target.width.to_u64()
+    let dy = dst_y0
+    while dy < dst_y1 {
+        let sy = min_u64((dy - rect.y).to_u64() * fh / rh, fh - 1)
+        let dx = dst_x0
+        while dx < dst_x1 {
+            let sx = min_u64((dx - rect.x).to_u64() * fw / rw, fw - 1)
+            let src_idx = (sy * frame.width.to_u64() + sx) * 4
+            let dst_idx = dy.to_u64() * stride_dst + dx.to_u64()
+            if src_idx + 4 <= frame.rgba.len() && dst_idx < target.pixels.len() {
+                let source = Color.new(
+                    frame.rgba[src_idx],
+                    frame.rgba[src_idx + 1],
+                    frame.rgba[src_idx + 2],
+                    frame.rgba[src_idx + 3],
+                )
+                target.pixels[dst_idx] = blend_over(target.pixels[dst_idx], source)
+            }
+            dx += 1
+        }
+        dy += 1
+    }
+}
+
+// Source-over of `src` on `dst` (alpha compositing).
+pub fn blend_over(dst: Color, src: Color) -> Color {
+    if src.a == 255 { return src }
+    if src.a == 0 { return dst }
+    let a = src.a.to_u16()
+    let inv = 255 - a
+    let r = ((src.r.to_u16() * a + dst.r.to_u16() * inv) / 255).to_u8()
+    let g = ((src.g.to_u16() * a + dst.g.to_u16() * inv) / 255).to_u8()
+    let b = ((src.b.to_u16() * a + dst.b.to_u16() * inv) / 255).to_u8()
+    let out_a = ((a * 255 + dst.a.to_u16() * inv) / 255).to_u8()
+    Color.new(r, g, b, out_a)
+}

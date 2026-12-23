@@ -1,0 +1,181 @@
+namespace megi_harness
+
+// Tests for the serializer harness: token splitting, filters, optional tags,
+// fixture parsing and one end-to-end case.
+//
+// The oracle's closed-loop suite test needs the five vendored .test files on
+// disk; load_serializer_suite_file is exercised here through MemFs instead.
+
+test "split_characters_token separates edge whitespace" {
+    let pieces = split_characters_token(" a b ")
+    assert pieces.len() == 3
+    match pieces[0].clone() {
+        .Spaces(text) => assert text == " ",
+        _ => assert false,
+    }
+    match pieces[1].clone() {
+        .Characters(text) => assert text == "a b",
+        _ => assert false,
+    }
+    match pieces[2].clone() {
+        .Spaces(text) => assert text == " ",
+        _ => assert false,
+    }
+    assert split_characters_token("abc").len() == 1
+    assert split_characters_token("   ").len() == 1
+    assert split_characters_token("").len() == 0
+}
+
+test "collapse_spaces folds runs" {
+    assert collapse_spaces(" a \t\n b  ") == " a b "
+    assert collapse_spaces("") == ""
+}
+
+test "strip_whitespace preserves pre and rcdata" {
+    let tokens: Vec<SerializerToken> = [
+        SerializerToken.Characters("a  b".clone()),
+        SerializerToken.StartTag { r#namespace: .None, name: "pre".clone(), attrs: [] },
+        SerializerToken.Characters("c  d".clone()),
+        SerializerToken.EndTag { r#namespace: .None, name: "pre".clone() },
+        SerializerToken.Characters("e  f".clone()),
+    ]
+    let stripped = strip_whitespace(tokens)
+    match stripped[0].clone() {
+        .Characters(text) => assert text == "a b",
+        _ => assert false,
+    }
+    match stripped[2].clone() {
+        .Characters(text) => assert text == "c  d",
+        _ => assert false,
+    }
+    match stripped[4].clone() {
+        .Characters(text) => assert text == "e f",
+        _ => assert false,
+    }
+}
+
+test "inject_meta_charset replaces an existing charset" {
+    let tokens: Vec<SerializerToken> = [
+        SerializerToken.StartTag { r#namespace: .None, name: "head".clone(), attrs: [] },
+        SerializerToken.EmptyTag {
+            name: "meta".clone(),
+            attrs: [SerializerAttr { r#namespace: .None, name: "charset".clone(), value: "latin1".clone() }],
+        },
+        SerializerToken.EndTag { r#namespace: .None, name: "head".clone() },
+    ]
+    let out = inject_meta_charset(tokens, "utf-8")
+    match out[1].clone() {
+        .EmptyTag { attrs, .. } => assert attrs[0].value == "utf-8",
+        _ => assert false,
+    }
+}
+
+test "inject_meta_charset inserts a missing meta before flushing head" {
+    let tokens: Vec<SerializerToken> = [
+        SerializerToken.StartTag { r#namespace: .None, name: "head".clone(), attrs: [] },
+        SerializerToken.Characters("x".clone()),
+        SerializerToken.EndTag { r#namespace: .None, name: "head".clone() },
+    ]
+    let out = inject_meta_charset(tokens, "utf-8")
+    assert out.len() == 4
+    match out[0].clone() {
+        .EmptyTag { name, attrs } => {
+            assert name == "meta"
+            assert attrs[0].value == "utf-8"
+        }
+        _ => assert false,
+    }
+}
+
+test "optional start and end predicates" {
+    assert !is_optional_start("body", .None, .Some(SerializerToken.StartTag {
+        r#namespace: .None,
+        name: "script".clone(),
+        attrs: [],
+    }))
+    assert is_optional_start("body", .None, .Some(SerializerToken.StartTag {
+        r#namespace: .None,
+        name: "div".clone(),
+        attrs: [],
+    }))
+    assert is_optional_start("html", .None, .None)
+    assert is_optional_end("p", .Some(SerializerToken.StartTag {
+        r#namespace: .None,
+        name: "div".clone(),
+        attrs: [],
+    }))
+    assert !is_optional_end("p", .Some(SerializerToken.StartTag {
+        r#namespace: .None,
+        name: "span".clone(),
+        attrs: [],
+    }))
+    assert is_optional_end("html", .None)
+}
+
+test "omit_optional_tags drops html wrapper tags" {
+    let tokens: Vec<SerializerToken> = [
+        SerializerToken.StartTag { r#namespace: .None, name: "html".clone(), attrs: [] },
+        SerializerToken.StartTag { r#namespace: .None, name: "body".clone(), attrs: [] },
+        SerializerToken.Characters("x".clone()),
+        SerializerToken.EndTag { r#namespace: .None, name: "body".clone() },
+        SerializerToken.EndTag { r#namespace: .None, name: "html".clone() },
+    ]
+    let kept = omit_optional_tags(tokens)
+    assert kept.len() == 1
+    match kept[0].clone() {
+        .Characters(text) => assert text == "x",
+        _ => assert false,
+    }
+}
+
+test "parse_serializer_token reads tags and sorts attributes" {
+    let value = json_parse("[\"StartTag\", null, \"div\", [{\"name\":\"id\",\"value\":\"x\"},{\"name\":\"class\",\"value\":\"y\"}]]") ?? JsonValue.Null
+    let token = parse_serializer_token(value)?
+    match token {
+        .StartTag { namespace, name, attrs } => {
+            assert namespace is .None
+            assert name == "div"
+            assert attrs.len() == 2
+            // alphabetical_attributes=True
+            assert attrs[0].name == "class"
+            assert attrs[1].name == "id"
+        }
+        _ => assert false,
+    }
+    let characters = json_parse("[\"Characters\", \"hi\"]") ?? JsonValue.Null
+    match parse_serializer_token(characters)? {
+        .Characters(data) => assert data == "hi",
+        _ => assert false,
+    }
+}
+
+// (The oracle's error-path shape is exercised through run_serializer_case:
+// an unknown token type makes the case fail, and the caller sees the
+// HarnessError propagated by `?`.)
+
+test "run_serializer_case matches an expected alternative" {
+    let case = RawSerializerCase {
+        description: "chars".clone(),
+        input: [JsonValue.Arr([JsonValue.Str("Characters".clone()), JsonValue.Str("a".clone())])],
+        expected: ["a".clone(), "A".clone()],
+        options: SerializerFixtureOptions.default(),
+        xhtml: .None,
+    }
+    let result = run_serializer_case("x.test".clone(), 0, case)?
+    assert result.passed
+    assert result.actual == "a"
+    assert !result.has_xhtml
+}
+
+test "load_serializer_suite_file reads through the fs capability" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.write(
+            "ser.test",
+            std.bytes.of_str("{\"tests\":[{\"description\":\"d\",\"input\":[[\"Characters\",\"a\"]],\"expected\":[\"a\"],\"options\":{}}]}"),
+        )?
+        let cases = load_serializer_suite_file("ser.test")?
+        assert cases.len() == 1
+        assert cases[0].description == "d"
+        assert cases[0].expected == ["a"]
+    }
+}

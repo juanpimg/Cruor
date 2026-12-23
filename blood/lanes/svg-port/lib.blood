@@ -1,0 +1,300 @@
+namespace megi_svg
+
+// Public SVG facade: limits, options, image and error types, and the render
+// entry points. Ported from crates/svg/src/lib.rs.
+//
+// API-shape changes (NOTES.md): input is a UTF-8 `str` (Blood strings are
+// always valid UTF-8; the Rust parser rejected invalid bytes anyway),
+// `usize` counters are `u64`, `Result<T, SvgError>` is `fails { SvgError }`,
+// and the `megi_image::RgbaImage` conversion targets the local `RgbaImage`
+// contract instead of the image crate.
+
+// Anti-DoS limits applied while parsing and rasterizing an SVG image.
+@derive(Copy, Eq)
+pub struct Limits {
+    // Largest accepted input document, in bytes.
+    pub max_input_bytes: u64,
+    // Maximum XML element nesting depth.
+    pub max_depth: u64,
+    // Maximum number of XML elements in the document.
+    pub max_elements: u64,
+    // Maximum number of attributes per element.
+    pub max_attributes: u64,
+    // Maximum number of flattened path segments (across the document).
+    pub max_path_segments: u64,
+    // Maximum raster width, in pixels.
+    pub max_dimension: u32,
+    // Maximum raster height, in pixels.
+    pub max_height: u32,
+    // Maximum total raster pixels (`width * height`).
+    pub max_pixels: u64,
+    // Maximum `<use>` expansion depth (cycle guard).
+    pub max_use_depth: u64,
+    // Maximum number of `<use>` expansions across the document.
+    pub max_use_expansions: u64,
+    // Maximum number of flattened shapes in the document.
+    pub max_shapes: u64,
+    // Maximum selector evaluations across the document.
+    pub max_selector_checks: u64,
+}
+
+pub fn Limits.default() -> Limits {
+    Limits {
+        max_input_bytes: 8 * 1024 * 1024,
+        max_depth: 256,
+        max_elements: 100_000,
+        max_attributes: 1024,
+        max_path_segments: 1_000_000,
+        max_dimension: 16384,
+        max_height: 16384,
+        max_pixels: 64 * 1024 * 1024,
+        max_use_depth: 16,
+        max_use_expansions: 1024,
+        max_shapes: 100_000,
+        max_selector_checks: 10_000_000,
+    }
+}
+
+// Options controlling SVG rasterization.
+@derive(Copy, Eq)
+pub struct SvgOptions {
+    // Force the output width (in pixels); the height follows the aspect ratio
+    // when only one is set.
+    pub width: Option<u32>,
+    // Force the output height (in pixels).
+    pub height: Option<u32>,
+}
+
+pub fn SvgOptions.default() -> SvgOptions {
+    SvgOptions { width: Option.None, height: Option.None }
+}
+
+// A rasterized SVG image with straight (non-premultiplied) 8-bit RGBA pixels.
+pub struct SvgImage {
+    pub width: u32,
+    pub height: u32,
+    // `width * height * 4` bytes of straight RGBA pixels, row-major.
+    pub data: Vec<u8>,
+}
+
+// Returns the straight RGBA pixel at `(x, y)`, or None when out of bounds.
+pub fn SvgImage.pixel(image: SvgImage, x: u32, y: u32) -> Option<[u8; 4]> {
+    if x >= image.width || y >= image.height {
+        return .None
+    }
+    let offset = (y.to_u64() * image.width.to_u64() + x.to_u64()) * 4
+    if offset + 4 > image.data.len() {
+        return .None
+    }
+    .Some([image.data[offset], image.data[offset + 1], image.data[offset + 2], image.data[offset + 3]])
+}
+
+// The Blood image lane's RGBA contract (shape of `megi_image::RgbaImage`).
+pub struct RgbaImage {
+    pub width: u32,
+    pub height: u32,
+    pub data: Vec<u8>,
+}
+
+pub fn RgbaImage.new(width: u32, height: u32, data: Vec<u8>) -> Option<RgbaImage> {
+    if data.len() != width.to_u64() * height.to_u64() * 4 {
+        return .None
+    }
+    .Some(RgbaImage { width, height, data })
+}
+
+// Converts the image into an `RgbaImage`.
+pub fn SvgImage.into_rgba_image(image: SvgImage) -> RgbaImage fails { SvgError } {
+    match RgbaImage.new(image.width, image.height, image.data) {
+        .Some(rgba) => rgba,
+        .None => fail SvgError.Internal("invalid raster buffer"),
+    }
+}
+
+// Errors produced while parsing or rendering an SVG image.
+@derive(Eq)
+pub enum SvgError {
+    // The input is empty or contains no root `<svg>` element.
+    Empty,
+    // Malformed XML (truncated tags, unclosed elements, bad entities, ...).
+    Xml(str),
+    // A value (length, colour, transform, path data, ...) could not be parsed.
+    Invalid(str),
+    // A configured anti-DoS limit was exceeded.
+    Limit(str),
+    // A supported feature was requested with unsupported syntax.
+    Unsupported(str),
+    // Internal invariant violation (never expected for arbitrary input).
+    Internal(str),
+}
+
+// Rust implements `fmt::Display`; this is the same text.
+pub fn SvgError.describe(e: SvgError) -> str {
+    match e {
+        .Empty => "empty SVG document",
+        .Xml(message) => "malformed XML: ${message}",
+        .Invalid(message) => "invalid SVG value: ${message}",
+        .Limit(message) => "SVG limit exceeded: ${message}",
+        .Unsupported(message) => "unsupported SVG feature: ${message}",
+        .Internal(message) => "internal SVG error: ${message}",
+    }
+}
+
+// Renders an SVG document to a straight-RGBA image.
+pub fn render_svg(text: str, options: SvgOptions) -> SvgImage fails { SvgError } {
+    render_svg_with_limits(text, options, Limits.default())
+}
+
+// Like `render_svg` but evaluates the deterministic SMIL subset at
+// `svg_time` seconds.
+pub fn render_svg_with_time(text: str, options: SvgOptions, svg_time: f32) -> SvgImage fails { SvgError } {
+    render_svg_with_limits_and_time(text, options, Limits.default(), svg_time)
+}
+
+// Like `render_svg` but with explicit anti-DoS limits.
+pub fn render_svg_with_limits(
+    text: str,
+    options: SvgOptions,
+    limits: Limits,
+) -> SvgImage fails { SvgError } {
+    render_svg_with_limits_and_time(text, options, limits, 0.0)
+}
+
+// Like `render_svg_with_limits` with an explicit deterministic SMIL time.
+pub fn render_svg_with_limits_and_time(
+    text: str,
+    options: SvgOptions,
+    limits: Limits,
+    svg_time: f32,
+) -> SvgImage fails { SvgError } {
+    render_svg_inner(text, options, limits, svg_time, Option.None)
+}
+
+// Like `render_svg_with_limits` but rasterizes `<text>` with `fonts`
+// (SVG 1.1 §10.9). None keeps the bundled deterministic set.
+pub fn render_svg_with_limits_and_fonts(
+    text: str,
+    options: SvgOptions,
+    limits: Limits,
+    fonts: Option<FontDatabase>,
+) -> SvgImage fails { SvgError } {
+    render_svg_inner(text, options, limits, 0.0, fonts)
+}
+
+fn render_svg_inner(
+    text: str,
+    options: SvgOptions,
+    limits: Limits,
+    svg_time: f32,
+    fonts: Option<FontDatabase>,
+) -> SvgImage fails { SvgError } {
+    if text.len() == 0 {
+        fail SvgError.Empty
+    }
+    if text.len() > limits.max_input_bytes {
+        fail SvgError.Limit("input too large")
+    }
+    let root = parse_document(text, limits)?
+    let doc = Document.build(root, limits, svg_time, fonts)?
+    let size = resolve_output_size(doc, options, limits)?
+    let width = size.0
+    let height = size.1
+    rasterize(doc, width, height, limits, fonts)
+}
+
+// Parses and rasterizes in one pass, returning the raster with the document's
+// intrinsic size (CSS px, before clamping). The raster size is the intrinsic
+// size clamped so its largest dimension does not exceed
+// `max_raster_dimension` (aspect preserved), then checked against `limits`.
+pub fn render_svg_with_intrinsic_clamped(
+    text: str,
+    limits: Limits,
+    fonts: Option<FontDatabase>,
+    max_raster_dimension: f32,
+) -> (SvgImage, (f32, f32)) fails { SvgError } {
+    if text.len() == 0 {
+        fail SvgError.Empty
+    }
+    if text.len() > limits.max_input_bytes {
+        fail SvgError.Limit("input too large")
+    }
+    let root = parse_document(text, limits)?
+    let doc = Document.build(root, limits, 0.0, fonts)?
+    let intrinsic = (doc.width, doc.height)
+    let width = f32_max(f32_ceil(intrinsic.0), 1.0)
+    let height = f32_max(f32_ceil(intrinsic.1), 1.0)
+    if width > max_raster_dimension || height > max_raster_dimension {
+        let scale = max_raster_dimension / f32_max(width, height)
+        width = f32_max(f32_ceil(width * scale), 1.0)
+        height = f32_max(f32_ceil(height * scale), 1.0)
+    }
+    if !width.is_finite() || !height.is_finite() {
+        fail SvgError.Invalid("non-finite intrinsic size")
+    }
+    if width > limits.max_dimension.to_f32() || height > limits.max_height.to_f32() {
+        fail SvgError.Limit("intrinsic size exceeds the raster limits")
+    }
+    if sat_mul(width.to_u32().to_u64(), height.to_u32().to_u64()) > limits.max_pixels {
+        fail SvgError.Limit("intrinsic size exceeds the pixel render cap")
+    }
+    let image = rasterize(doc, width.to_u32(), height.to_u32(), limits, fonts)?
+    (image, intrinsic)
+}
+
+// Returns the intrinsic size of an SVG document in CSS pixels.
+pub fn intrinsic_size(text: str) -> (f32, f32) fails { SvgError } {
+    intrinsic_size_with_limits(text, Limits.default())
+}
+
+// Like `intrinsic_size` with explicit anti-DoS limits.
+pub fn intrinsic_size_with_limits(text: str, limits: Limits) -> (f32, f32) fails { SvgError } {
+    if text.len() == 0 {
+        fail SvgError.Empty
+    }
+    if text.len() > limits.max_input_bytes {
+        fail SvgError.Limit("input too large")
+    }
+    let root = parse_document(text, limits)?
+    let doc = Document.build(root, limits, 0.0, Option.None)?
+    (doc.width, doc.height)
+}
+
+// Resolves the output pixel size from explicit options and the document size.
+fn resolve_output_size(doc: Document, options: SvgOptions, limits: Limits) -> (u32, u32) fails { SvgError } {
+    let intrinsic_w = f32_max(doc.width, 1.0)
+    let intrinsic_h = f32_max(doc.height, 1.0)
+    let size: (u32, u32) = match (options.width, options.height) {
+        (.Some(width), .Some(height)) => (width, height),
+        (.Some(width), .None) => {
+            let height = f32_max(
+                std.f32.round(width.to_f32() * intrinsic_h / intrinsic_w),
+                1.0,
+            )
+            (width, height.to_u32())
+        }
+        (.None, .Some(height)) => {
+            let width = f32_max(
+                std.f32.round(height.to_f32() * intrinsic_w / intrinsic_h),
+                1.0,
+            )
+            (width.to_u32(), height)
+        }
+        (.None, .None) => {
+            let width = f32_max(std.f32.round(intrinsic_w), 1.0)
+            let height = f32_max(std.f32.round(intrinsic_h), 1.0)
+            (width.to_u32(), height.to_u32())
+        }
+    }
+    let width = size.0
+    let height = size.1
+    if width == 0 || height == 0 {
+        fail SvgError.Invalid("zero-sized viewport")
+    }
+    if width > limits.max_dimension || height > limits.max_height {
+        fail SvgError.Limit("output size exceeds the maximum")
+    }
+    if width.to_u64() * height.to_u64() > limits.max_pixels {
+        fail SvgError.Limit("output size exceeds the maximum pixel count")
+    }
+    (width, height)
+}

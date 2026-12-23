@@ -1,0 +1,135 @@
+namespace megi_fonts
+
+// Glyph outlines and their quadratic-Bézier flattening.
+//
+// This is the Blood-native stand-in for the blocked `ttf-parser`/`ab_glyph`
+// boundary: the outline tables are supplied as data, and the engine's own
+// geometry code (bounds, flattening) lives here. It is not a port of either
+// library.
+
+// One TrueType outline point; `on_curve` distinguishes control points from
+// points on the contour.
+@derive(Copy)
+pub struct OutlinePoint { pub x: f32, pub y: f32, pub on_curve: bool }
+
+// Axis-aligned ink box in the same units as the points (font units here).
+@derive(Copy)
+pub struct OutlineBox {
+    pub x_min: f32,
+    pub y_min: f32,
+    pub x_max: f32,
+    pub y_max: f32,
+}
+
+pub fn OutlineBox.empty() -> OutlineBox {
+    OutlineBox { x_min: 0.0, y_min: 0.0, x_max: 0.0, y_max: 0.0 }
+}
+
+pub fn OutlineBox.width(b: OutlineBox) -> f32 { b.x_max - b.x_min }
+
+pub fn OutlineBox.height(b: OutlineBox) -> f32 { b.y_max - b.y_min }
+
+// One glyph's outline: closed contours of on/off-curve points.
+pub struct GlyphOutline { pub contours: Vec<Vec<OutlinePoint>> }
+
+pub fn GlyphOutline.empty() -> GlyphOutline {
+    let contours: Vec<Vec<OutlinePoint>> = []
+    GlyphOutline { contours }
+}
+
+pub fn GlyphOutline.from_contours(contours: Vec<Vec<OutlinePoint>>) -> GlyphOutline {
+    GlyphOutline { contours }
+}
+
+// Number of quadratic segments used per curve when flattening. The engine
+// rasterizes at CSS pixel sizes, where 8 steps keep the error well below a
+// quarter pixel up to 200px.
+const FLATTEN_STEPS: u64 = 8
+
+// Flattens every contour into a closed polyline (the last point connects back
+// to the first). TrueType semantics: consecutive off-curve points imply an
+// on-curve midpoint, and a contour with no on-curve point starts at such a
+// midpoint.
+pub fn GlyphOutline.flatten(o: GlyphOutline) -> Vec<Vec<(f32, f32)>> {
+    let out: Vec<Vec<(f32, f32)>> = []
+    for contour in o.contours.clone() {
+        let n = contour.len()
+        if n == 0 {
+            continue
+        }
+        // Expand implied on-curve midpoints between consecutive control points.
+        let expanded: Vec<OutlinePoint> = []
+        for i in 0..n {
+            expanded.push(contour[i])
+            let next = contour[(i + 1) % n]
+            if !contour[i].on_curve && !next.on_curve {
+                expanded.push(OutlinePoint {
+                    x: (contour[i].x + next.x) / 2.0,
+                    y: (contour[i].y + next.y) / 2.0,
+                    on_curve: true,
+                })
+            }
+        }
+        let m = expanded.len()
+        let start: u64 = 0
+        let found = false
+        for i in 0..m {
+            if expanded[i].on_curve {
+                start = i
+                found = true
+                break
+            }
+        }
+        if !found {
+            // A single control point cannot describe a closed contour.
+            continue
+        }
+        let poly: Vec<(f32, f32)> = []
+        let current = expanded[start]
+        poly.push((current.x, current.y))
+        let i = 1
+        while i <= m {
+            let point = expanded[(start + i) % m]
+            if point.on_curve {
+                poly.push((point.x, point.y))
+                current = point
+                i += 1
+            } else {
+                let next = expanded[(start + i + 1) % m]
+                // Quadratic Bézier current -> control(point) -> next.
+                let k = 1
+                while k <= FLATTEN_STEPS {
+                    let t = k.to_f32() / FLATTEN_STEPS.to_f32()
+                    let mt = 1.0 - t
+                    let x = mt * mt * current.x + 2.0 * mt * t * point.x + t * t * next.x
+                    let y = mt * mt * current.y + 2.0 * mt * t * point.y + t * t * next.y
+                    poly.push((x, y))
+                    k += 1
+                }
+                current = next
+                i += 2
+            }
+        }
+        out.push(poly)
+    }
+    out
+}
+
+// Tight ink box of the flattened outline; empty when there is no contour.
+pub fn GlyphOutline.bounds(o: GlyphOutline) -> OutlineBox {
+    let contours = GlyphOutline.flatten(o.clone())
+    if contours.is_empty() {
+        return OutlineBox.empty()
+    }
+    let first = contours[0][0]
+    let bounds = OutlineBox { x_min: first.0, y_min: first.1, x_max: first.0, y_max: first.1 }
+    for contour in contours {
+        for point in contour {
+            if point.0 < bounds.x_min { bounds.x_min = point.0 }
+            if point.0 > bounds.x_max { bounds.x_max = point.0 }
+            if point.1 < bounds.y_min { bounds.y_min = point.1 }
+            if point.1 > bounds.y_max { bounds.y_max = point.1 }
+        }
+    }
+    bounds
+}

@@ -1,0 +1,223 @@
+namespace megi_raster
+
+// Framebuffer type and core pixel / buffer primitives.
+// Ported from crates/raster/src/rasterizer/pixmap.rs and pixmap/buffer.rs.
+
+// In-memory RGBA pixel buffer.
+pub struct Pixmap {
+    pub width: u32,
+    pub height: u32,
+    pub pixels: Vec<Color>,
+    // One entry per pushed clip: the pushed rect plus the running intersection.
+    clip_stack: Vec<Option<(Rect, Rect)>>,
+    // Active CSS transform stack (2x3 affine matrices). Identity when empty.
+    transform_stack: Vec<[f32; 6]>,
+}
+
+// Upper bound on the pixels a Pixmap may allocate (67.1 M ~= 256 MiB RGBA).
+pub const MAX_PIXMAP_PIXELS: u64 = 67_108_864
+
+// Computes and validates the pixel count of a pixmap allocation.
+pub fn pixel_count(width: u32, height: u32) -> Option<u64> {
+    let w = width.to_u64()
+    let h = height.to_u64()
+    if h != 0 && w > std.u64.MAX / h {
+        return .None
+    }
+    let size = w * h
+    if size > MAX_PIXMAP_PIXELS {
+        return .None
+    }
+    .Some(size)
+}
+
+// Creates a pixmap initialized with transparent pixels.
+pub fn Pixmap.new(width: u32, height: u32) -> Pixmap {
+    Pixmap.with_background_unchecked(width, height, Color.TRANSPARENT)
+}
+
+// Creates a pixmap filled with a background color.
+pub fn Pixmap.new_with_background(width: u32, height: u32, bg: Color) -> Pixmap {
+    Pixmap.with_background_unchecked(width, height, bg)
+}
+
+// Allocation constructor shared by both entry points. Oversized or
+// overflowing dimensions yield an empty pixmap instead of panicking (#667).
+pub fn Pixmap.with_background_unchecked(width: u32, height: u32, bg: Color) -> Pixmap {
+    let size = match pixel_count(width, height) {
+        .Some(size) => size,
+        .None => {
+            return Pixmap {
+                width: 0,
+                height: 0,
+                pixels: [],
+                clip_stack: [],
+                transform_stack: [],
+            }
+        }
+    }
+    let pixels = Vec.with_capacity(size)
+    let index = 0u64
+    while index < size {
+        pixels.push(bg)
+        index += 1
+    }
+    Pixmap { width, height, pixels, clip_stack: [], transform_stack: [] }
+}
+
+// Pixel color at (x, y), or transparent when out of bounds.
+pub fn Pixmap.pixel(p: Pixmap, x: u32, y: u32) -> Color {
+    if x < p.width && y < p.height {
+        p.pixels[y.to_u64() * p.width.to_u64() + x.to_u64()]
+    } else {
+        Color.TRANSPARENT
+    }
+}
+
+// Sets the pixel at (x, y) when in bounds and inside the clip stack.
+pub fn Pixmap.set_pixel(mut p: Pixmap, x: u32, y: u32, color: Color) {
+    if x < p.width && y < p.height && !p.is_clipped(x, y) {
+        let index = y.to_u64() * p.width.to_u64() + x.to_u64()
+        p.pixels[index] = color
+    }
+}
+
+// Blends `src` over the pixel at (x, y) with Porter-Duff source-over.
+pub fn Pixmap.blend_pixel(mut p: Pixmap, x: u32, y: u32, src: Color) {
+    if x >= p.width || y >= p.height || src.a == 0 || p.is_clipped(x, y) {
+        return
+    }
+    let index = y.to_u64() * p.width.to_u64() + x.to_u64()
+    p.pixels[index] = blend_over(p.pixels[index], src)
+}
+
+// Appends one decimal integer to `out`.
+fn push_decimal(mut out: str, value: u64) {
+    if value == 0 {
+        std.text.push_byte(mut out, 48u8)
+        return
+    }
+    let digits = Vec.with_capacity(20)
+    let remaining = value
+    while remaining > 0 {
+        digits.push((48 + remaining % 10).to_u8())
+        remaining = remaining / 10
+    }
+    let index = digits.len()
+    while index > 0 {
+        index -= 1
+        std.text.push_byte(mut out, digits[index])
+    }
+}
+
+// Exports the pixmap into Netpbm P6 (binary PPM). Transparent pixels are
+// blended over a white canvas.
+pub fn Pixmap.to_ppm(p: Pixmap) -> Vec<u8> {
+    let header = "P6\n"
+    push_decimal(header, p.width.to_u64())
+    std.text.push_byte(mut header, 32u8)
+    push_decimal(header, p.height.to_u64())
+    std.text.push_byte(mut header, 10u8)
+    push_decimal(header, 255)
+    std.text.push_byte(mut header, 10u8)
+    let bytes = Vec.with_capacity(header.len() + p.pixels.len() * 3)
+    let header_index = 0u64
+    while header_index < header.len() {
+        bytes.push(header[header_index])
+        header_index += 1
+    }
+    let index = 0u64
+    while index < p.pixels.len() {
+        let pixel = p.pixels[index]
+        let r = 0u8
+        let g = 0u8
+        let b = 0u8
+        if pixel.a == 255 {
+            r = pixel.r
+            g = pixel.g
+            b = pixel.b
+        } else if pixel.a == 0 {
+            r = 255
+            g = 255
+            b = 255
+        } else {
+            let a = pixel.a.to_u32()
+            let inv_a = 255 - a
+            r = ((pixel.r.to_u32() * a + 255 * inv_a) / 255).to_u8()
+            g = ((pixel.g.to_u32() * a + 255 * inv_a) / 255).to_u8()
+            b = ((pixel.b.to_u32() * a + 255 * inv_a) / 255).to_u8()
+        }
+        bytes.push(r)
+        bytes.push(g)
+        bytes.push(b)
+        index += 1
+    }
+    bytes
+}
+
+// Exports the pixmap as raw row-major RGBA bytes (4 bytes per pixel).
+pub fn Pixmap.to_rgba_bytes(p: Pixmap) -> Vec<u8> {
+    let bytes = Vec.with_capacity(p.pixels.len() * 4)
+    let index = 0u64
+    while index < p.pixels.len() {
+        let pixel = p.pixels[index]
+        bytes.push(pixel.r)
+        bytes.push(pixel.g)
+        bytes.push(pixel.b)
+        bytes.push(pixel.a)
+        index += 1
+    }
+    bytes
+}
+
+// Encodes the pixmap as a PNG file (8-bit RGBA, color type 6).
+pub fn Pixmap.to_png(p: Pixmap) -> Vec<u8> {
+    encode_pixels(p.width, p.height, p.pixels.view_of())
+}
+
+// Explicit-RGBA variant of `to_png`.
+pub fn Pixmap.to_png_rgba(p: Pixmap) -> Vec<u8> {
+    p.to_png()
+}
+
+// Pushes a transform onto the stack (composes with the current one).
+pub fn Pixmap.push_transform(mut p: Pixmap, matrix: [f32; 6]) {
+    let current = p.current_transform()
+    let composed = compose_transform(current, matrix)
+    p.transform_stack.push(composed)
+}
+
+// Pops the top transform.
+pub fn Pixmap.pop_transform(mut p: Pixmap) {
+    p.transform_stack.pop()
+}
+
+// The current (top) transform, or identity.
+pub fn Pixmap.current_transform(p: Pixmap) -> [f32; 6] {
+    if p.transform_stack.len() == 0 {
+        [1.0, 0.0, 0.0, 1.0, 0.0, 0.0]
+    } else {
+        p.transform_stack[p.transform_stack.len() - 1]
+    }
+}
+
+// Applies the current transform to a rect (AABB for rotate/scale).
+pub fn Pixmap.transform_rect(p: Pixmap, rect: Rect) -> Rect {
+    let m = p.current_transform()
+    if m == [1.0, 0.0, 0.0, 1.0, 0.0, 0.0] {
+        return rect
+    }
+    let x0 = m[0] * rect.x + m[2] * rect.y + m[4]
+    let y0 = m[1] * rect.x + m[3] * rect.y + m[5]
+    let x1 = m[0] * (rect.x + rect.width) + m[2] * rect.y + m[4]
+    let y1 = m[1] * (rect.x + rect.width) + m[3] * rect.y + m[5]
+    let x2 = m[0] * rect.x + m[2] * (rect.y + rect.height) + m[4]
+    let y2 = m[1] * rect.x + m[3] * (rect.y + rect.height) + m[5]
+    let x3 = m[0] * (rect.x + rect.width) + m[2] * (rect.y + rect.height) + m[4]
+    let y3 = m[1] * (rect.x + rect.width) + m[3] * (rect.y + rect.height) + m[5]
+    let min_x = x0.min(x1).min(x2).min(x3)
+    let max_x = x0.max(x1).max(x2).max(x3)
+    let min_y = y0.min(y1).min(y2).min(y3)
+    let max_y = y0.max(y1).max(y2).max(y3)
+    Rect.new(min_x, min_y, (max_x - min_x).max(0.0), (max_y - min_y).max(0.0))
+}

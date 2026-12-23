@@ -1,0 +1,156 @@
+namespace megi_html
+
+// Ports src/scripting.rs tests and tests/robustness/scripting.rs.
+//
+// The oracle's trait-based RecordingExecutor is a ScriptExecutor configuration
+// here; `ParseOutcome.script_log` replaces the mpsc channel used to observe
+// executed scripts (NOTES.md).
+
+fn script_parse_with(input: str, move executor: ScriptExecutor) -> ParseOutcome {
+    parse_document_with_options_and_executor(
+        input,
+        true,
+        ParseOptions.default(),
+        .Some(move executor),
+    )
+}
+
+test "scripting: unterminated script is not executed" {
+    // #2315: EOF in text mode pops the script and never executes it.
+    let outcome = script_parse_with("<script>window.x=1", ScriptExecutor.recording())
+    assert outcome.script_log.is_empty()
+    assert outcome.script_errors.is_empty()
+}
+
+test "scripting: terminated script is executed" {
+    let outcome = script_parse_with("<script>window.x=1</script>", ScriptExecutor.recording())
+    assert outcome.script_log == ["window.x=1"]
+    assert outcome.script_errors.is_empty()
+}
+
+test "scripting: parser inserted script runs and written html is retokenized" {
+    let executor = ScriptExecutor { written: ["<b>written</b>"], ..ScriptExecutor.recording() }
+    let outcome = script_parse_with(
+        "<body>1<script>document.write('<b>written</b>')</script>3</body>",
+        executor,
+    )
+    assert serialize_dom_for_test(outcome.document)
+        == "| <html>\n|   <head>\n|   <body>\n|     \"1\"\n|     <script>\n|       \"document.write('<b>written</b>')\"\n|     <b>\n|       \"written\"\n|     \"3\""
+    assert outcome.script_errors.is_empty()
+}
+
+test "scripting: nested scripts written with document write execute in order" {
+    let executor = ScriptExecutor {
+        written: ["<script>inner</script>", "<i>nested</i>"],
+        ..ScriptExecutor.recording()
+    }
+    let outcome = script_parse_with("<body><script>outer</script></body>", executor)
+    let dump = serialize_dom_for_test(outcome.document)
+    assert dump.contains("<script>")
+    assert dump.contains("\"inner\"")
+    assert dump.contains("<i>")
+    assert dump.contains("\"nested\"")
+    assert outcome.script_errors.is_empty()
+}
+
+test "scripting: script mutates dom while parsing" {
+    let executor = ScriptExecutor {
+        mutate_id: .Some(("before", "after")),
+        ..ScriptExecutor.recording()
+    }
+    let outcome = script_parse_with(
+        "<body><p id=\"before\"><script>mutate</script>tail</p></body>",
+        executor,
+    )
+    let dump = serialize_dom_for_test(outcome.document)
+    assert dump.contains("id=\"after\"")
+    assert !dump.contains("id=\"before\"")
+    assert dump.contains("\"tail\"")
+}
+
+test "scripting: no executor means no script execution" {
+    let outcome = parse_document_with_options_and_executor(
+        "<body><script>never()</script></body>",
+        true,
+        ParseOptions.default(),
+        Option.None,
+    )
+    let dump = serialize_dom_for_test(outcome.document)
+    assert dump.contains("\"never()\"")
+    assert outcome.script_errors.is_empty()
+}
+
+test "scripting: executor errors are non fatal" {
+    let executor = ScriptExecutor { error: .Some("boom"), ..ScriptExecutor.recording() }
+    let outcome = script_parse_with("<body><script>x</script><p>after</p></body>", executor)
+    assert outcome.script_errors == ["boom"]
+    let dump = serialize_dom_for_test(outcome.document)
+    assert dump.contains("\"after\"")
+}
+
+test "scripting: external script is not executed" {
+    let outcome = script_parse_with(
+        "<body><script src=\"page.js\">ignored()</script><p>after</p></body>",
+        ScriptExecutor.recording(),
+    )
+    assert outcome.script_errors.is_empty()
+    let dump = serialize_dom_for_test(outcome.document)
+    assert dump.contains("\"ignored()\"")
+    assert dump.contains("\"after\"")
+}
+
+test "scripting: script removing an open ancestor does not panic" {
+    // #2133
+    let executor = ScriptExecutor {
+        remove_ancestor_id: .Some("x"),
+        ..ScriptExecutor.recording()
+    }
+    let outcome = parse_document_with_options_and_executor(
+        "<body><p id=x><script>free()</script></p><p>after</p></body>",
+        true,
+        ParseOptions.default(),
+        .Some(move executor),
+    )
+    let dump = serialize_dom_for_test(outcome.document)
+    assert dump.contains("\"after\"")
+}
+
+test "scripting: detached document element is not resurrected" {
+    let executor = ScriptExecutor {
+        detach_document_element: true,
+        ..ScriptExecutor.recording()
+    }
+    let outcome = script_parse_with(
+        "<table><tbody><tr><script>detach</script></tbody></table><b>lost</b>",
+        executor,
+    )
+    let dump = serialize_dom_for_test(outcome.document)
+    assert dump
+        == "| <table>\n|   <tbody>\n|     <tr>\n|       <script>\n|         \"detach\""
+}
+
+test "robustness scripting: self writing script loops are fuelled" {
+    // #639
+    let executor = ScriptExecutor { kind: 2, ..ScriptExecutor.recording() }
+    let outcome = parse_document_with_options_and_executor(
+        "<script>x</script>",
+        true,
+        ParseOptions.DEFAULT,
+        .Some(move executor),
+    )
+    assert outcome.limit_violations.scripts_skipped > 0
+        || outcome.limit_violations.written_bytes_dropped > 0
+}
+
+test "robustness scripting: many small document writes stay linear" {
+    // #639
+    let executor = ScriptExecutor { kind: 3, small_writes_remaining: 2000, ..ScriptExecutor.recording() }
+    let outcome = parse_document_with_options_and_executor(
+        "<script>x</script>",
+        true,
+        ParseOptions.DEFAULT,
+        .Some(move executor),
+    )
+    assert outcome.limit_violations.scripts_skipped > 0
+        || outcome.limit_violations.written_bytes_dropped > 0
+}

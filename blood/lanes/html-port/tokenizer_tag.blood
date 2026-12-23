@@ -1,0 +1,151 @@
+namespace megi_html
+
+// Tag-open, end-tag-open, tag-name, bogus-comment and markup-declaration
+// states (§13.2.5.6–8, §13.2.5.41–42).
+// Ported from crates/html/src/tokenizer/tag.rs.
+
+pub fn Tokenizer.step_tag_states(mut t: Tokenizer) -> bool {
+    match t.state {
+        // 13.2.5.6 Tag open state
+        .TagOpen => match t.consume_next() {
+            .Some(cp) if cp == 0x21 => t.state = .MarkupDeclarationOpen,
+            .Some(cp) if cp == 0x2F => t.state = .EndTagOpen,
+            .Some(cp) if is_ascii_alpha_cp(cp) => {
+                t.pending_tag = PendingTag.new_start()
+                t.reconsume = true
+                t.state = .TagName
+            }
+            .Some(cp) if cp == 0x3F => {
+                t.temp_buffer.clear()
+                t.state = .ProcessingInstructionOpen
+            }
+            .None => {
+                t.record_error(ParseErrorCode.EofBeforeTagName)
+                t.emit_char(0x3C)
+                t.tokens.push(Token.Eof)
+            }
+            .Some(_) => {
+                t.record_error(ParseErrorCode.InvalidFirstCharacterOfTagName)
+                t.emit_char(0x3C)
+                t.reconsume = true
+                t.state = .Data
+            }
+        },
+
+        // 13.2.5.7 End tag open state
+        .EndTagOpen => match t.consume_next() {
+            .Some(cp) if is_ascii_alpha_cp(cp) => {
+                t.pending_tag = PendingTag.new_end()
+                t.reconsume = true
+                t.state = .TagName
+            }
+            .Some(cp) if cp == 0x3E => {
+                t.record_error(ParseErrorCode.MissingEndTagName)
+                t.state = .Data
+            }
+            .None => {
+                t.record_error(ParseErrorCode.EofBeforeTagName)
+                t.emit_char(0x3C)
+                t.emit_char(0x2F)
+                t.tokens.push(Token.Eof)
+            }
+            .Some(_) => {
+                t.record_error(ParseErrorCode.InvalidFirstCharacterOfTagName)
+                t.pending_comment.clear()
+                t.reconsume = true
+                t.state = .BogusComment
+            }
+        },
+
+        // 13.2.5.8 Tag name state
+        .TagName => match t.consume_next() {
+            .Some(cp) if is_ascii_whitespace(cp) => t.state = .BeforeAttributeName,
+            .Some(cp) if cp == 0x2F => t.state = .SelfClosingStartTag,
+            .Some(cp) if cp == 0x3E => {
+                t.state = .Data
+                t.emit_current_tag()
+            }
+            .Some(cp) if cp >= 0x41 && cp <= 0x5A => {
+                t.pending_tag.name.push(cp_to_str(cp + 0x20))
+            }
+            .Some(cp) if cp == 0x00 => {
+                t.record_error(ParseErrorCode.UnexpectedNullCharacter)
+                t.pending_tag.name.push(cp_to_str(0xFFFD))
+            }
+            .None => {
+                t.record_error(ParseErrorCode.EofInTag)
+                t.tokens.push(Token.Eof)
+            }
+            .Some(cp) => t.pending_tag.name.push(cp_to_str(cp)),
+        },
+
+        // 13.2.5.41 Bogus comment state
+        .BogusComment => match t.consume_next() {
+            .Some(cp) if cp == 0x3E => {
+                t.state = .Data
+                t.emit_current_comment()
+            }
+            .None => {
+                t.emit_current_comment()
+                t.tokens.push(Token.Eof)
+            }
+            .Some(cp) if cp == 0x00 => {
+                t.record_error(ParseErrorCode.UnexpectedNullCharacter)
+                t.pending_comment.push(cp_to_str(0xFFFD))
+            }
+            .Some(cp) => t.pending_comment.push(cp_to_str(cp)),
+        },
+
+        // 13.2.5.42 Markup declaration open state
+        .MarkupDeclarationOpen => {
+            if t.peek_slice_ascii_eq("--", false) {
+                t.pos += 2
+                t.pending_comment.clear()
+                t.state = .CommentStart
+            } else if t.peek_slice_ascii_eq("DOCTYPE", true) {
+                t.pos += 7
+                t.state = .Doctype
+            } else if t.peek_slice_ascii_eq("[CDATA[", false) {
+                t.handle_cdata_declaration()
+            } else {
+                t.record_error(ParseErrorCode.IncorrectlyOpenedComment)
+                t.pending_comment.clear()
+                t.state = .BogusComment
+            }
+        }
+        _ => return false,
+    }
+    true
+}
+
+// ASCII alphabetic code point (the oracle checks `cp <= 0x7F` too).
+pub fn is_ascii_alpha_cp(cp: u32) -> bool {
+    cp < 0x80 && ((cp >= 0x41 && cp <= 0x5A) || (cp >= 0x61 && cp <= 0x7A))
+}
+
+pub fn is_ascii_alnum_cp(cp: u32) -> bool {
+    cp < 0x80
+        && ((cp >= 0x30 && cp <= 0x39)
+            || (cp >= 0x41 && cp <= 0x5A)
+            || (cp >= 0x61 && cp <= 0x7A))
+}
+
+pub fn is_ascii_digit_cp(cp: u32) -> bool {
+    cp >= 0x30 && cp <= 0x39
+}
+
+pub fn is_ascii_hexdigit_cp(cp: u32) -> bool {
+    (cp >= 0x30 && cp <= 0x39) || (cp >= 0x41 && cp <= 0x46) || (cp >= 0x61 && cp <= 0x66)
+}
+
+// Consumes the `[CDATA[` marker (§13.2.5.42); foreignness is owned here (#2301).
+pub fn Tokenizer.handle_cdata_declaration(mut t: Tokenizer) {
+    t.pos += 7
+    if t.allow_cdata {
+        t.state = .CdataSection
+    } else {
+        t.record_error(ParseErrorCode.CdataInHtmlContent)
+        t.pending_comment = "[CDATA["
+        t.state = .BogusComment
+    }
+}

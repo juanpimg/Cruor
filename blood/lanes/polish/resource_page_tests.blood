@@ -1,0 +1,118 @@
+namespace megi
+
+// End-to-end resource tests: pages rendered through main.render_page inside a
+// memory filesystem, checking the painted pixels of external stylesheets,
+// data: images and placeholders.
+
+fn pixel(c: Canvas, x: u64, y: u64) -> (u8, u8, u8) {
+    let px = Canvas.view(c)
+    let i = (y * Canvas.width(c) + x) * 4
+    (px[i], px[i + 1], px[i + 2])
+}
+
+fn render_mem(html: str, width: u64) -> Canvas needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    std.sys.Fs.write("page.html", std.bytes.of_str(html))?
+    render_page("page.html", width)?
+}
+
+test "link stylesheet from a sibling file paints its background" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.write("style.css", std.bytes.of_str("body { background: #ff0000 }"))?
+        let page = "<html><head><link rel=\"stylesheet\" href=\"style.css\"></head><body><p>hello</p></body></html>"
+        let c = render_mem(page, 200)?
+        let (r, g, b) = pixel(c, 0, 0)
+        assert r == 255 && g == 0 && b == 0
+    }
+}
+
+test "page without the link keeps the white canvas" {
+    provide { std.sys.MemFs } {
+        let c = render_mem("<html><body><p>hello</p></body></html>", 200)?
+        let (r, g, b) = pixel(c, 0, 0)
+        assert r == 255 && g == 255 && b == 255
+    }
+}
+
+test "data uri stylesheet applies in document order" {
+    provide { std.sys.MemFs } {
+        let page = "<html><head><style>body { background: #ff0000 }</style><link rel=\"stylesheet\" href=\"data:text/css,body%7Bbackground%3A%230000ff%7D\"></head><body></body></html>"
+        let c = render_mem(page, 200)?
+        let (r, g, b) = pixel(c, 0, 0)
+        assert r == 0 && g == 0 && b == 255
+    }
+}
+
+test "missing stylesheet is ignored" {
+    provide { std.sys.MemFs } {
+        let page = "<html><head><link rel=\"stylesheet\" href=\"nope.css\"></head><body></body></html>"
+        let c = render_mem(page, 200)?
+        let (r, g, b) = pixel(c, 0, 0)
+        assert r == 255 && g == 255 && b == 255
+    }
+}
+
+test "base href redirects relative references" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("assets")?
+        std.sys.Fs.write("assets/theme.css", std.bytes.of_str("body { background: #123456 }"))?
+        let page = "<html><head><base href=\"assets\"><link rel=\"stylesheet\" href=\"theme.css\"></head><body></body></html>"
+        let c = render_mem(page, 200)?
+        let (r, g, b) = pixel(c, 0, 0)
+        assert r == 18 && g == 52 && b == 86
+    }
+}
+
+test "data image is laid out and painted" {
+    provide { std.sys.MemFs } {
+        let src = Canvas.new(6, 6)
+        src.fill_rect(0, 0, 6, 6, Color.hex(0xCC2200))
+        let uri = "data:image/png,"
+        uri.push(percent_encode(encode_png(6, 6, src.view())))
+        let page = "<html><body><img src=\""
+        page.push(uri)
+        page.push("\"></body></html>")
+        let c = render_mem(page, 200)?
+        // body has an 8 px margin: the image starts at (8, 8).
+        let (r, g, b) = pixel(c, 8, 8)
+        assert r == 204 && g == 34 && b == 0
+        let (r2, g2, b2) = pixel(c, 100, 8)
+        assert r2 == 255 && g2 == 255 && b2 == 255
+    }
+}
+
+test "image wider than the container is capped keeping the aspect ratio" {
+    provide { std.sys.MemFs } {
+        let src = Canvas.new(200, 100)
+        src.fill_rect(0, 0, 200, 100, Color.hex(0x0000FF))
+        let uri = "data:image/png,"
+        uri.push(percent_encode(encode_png(200, 100, src.view())))
+        let page = "<html><body><img src=\""
+        page.push(uri)
+        page.push("\"></body></html>")
+        std.sys.Fs.write("page.html", std.bytes.of_str(page))?
+        let html = std.sys.Fs.read_text("page.html")?
+        let d = parse(html)
+        let base = effective_base(d, "page.html")
+        let styles = compute_all(d, parse_stylesheet(collect_stylesheets(d, base)))
+        let res = load_images(d, base)
+        // viewport 100 - body margins 16 = 84 px of content.
+        let tree = layout_res(d, styles, 100, move res)
+        let found = false
+        for i in 0..Layout.box_count(tree) {
+            if tree.boxes[i].image {
+                found = true
+                assert tree.boxes[i].width == 84
+                assert tree.boxes[i].height == 42
+            }
+        }
+        assert found
+    }
+}
+
+test "missing image becomes a bordered placeholder" {
+    provide { std.sys.MemFs } {
+        let c = render_mem("<html><body><img src=\"missing.png\" alt=\"hi\"></body></html>", 200)?
+        let (r, g, b) = pixel(c, 8, 8)
+        assert r == 153 && g == 153 && b == 153
+    }
+}

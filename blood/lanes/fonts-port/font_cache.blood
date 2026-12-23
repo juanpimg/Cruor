@@ -1,0 +1,309 @@
+namespace megi_fonts
+
+// Persistent index for the host font scan.
+// Ported from crates/fonts/src/db/font_cache.rs.
+//
+// fontdb reads and parses every installed face; on a cold page cache that is
+// hundreds of MiB of IO. The index keeps the parsed FaceInfo metadata on disk
+// and revalidates it with a metadata fingerprint (path, length, mtime); a hit
+// registers faces without opening a font file. Best effort: a missing file,
+// unreadable directory, corrupt/old format or changed font tree falls back to
+// a normal scan.
+//
+// On-disk format (little endian, no padding):
+//   magic           8 bytes  "MEGIFNT2"
+//   fingerprint     u64      metadata hash of every root
+//   root count      u32      <= MAX_ROOTS
+//   roots           root count x string
+//   face count      u32      <= MAX_CACHE_FACES
+//   faces           face count x face
+// face = path string, face index u32, PostScript name string,
+//        family count u32 (<= 4096), families: name string + language id u16,
+//        style u8 (0 Normal, 1 Italic, 2 Oblique), weight u16, stretch u8,
+//        monospaced u8.
+// `string` is a u32 byte length (<= MAX_STRING_BYTES) followed by UTF-8. The
+// language id is the Windows LCID of the OpenType name record the family name
+// came from; FaceInfo keeps it as a plain u16 (fontdb::Language is blocked).
+// Version 1 stored bare strings and lost the tag, so version 2 changed the
+// magic: old files are rejected by the magic check and regenerated.
+
+pub const FONT_CACHE_MAGIC: [u8; 8] = [77, 69, 71, 73, 70, 78, 84, 50]
+pub const MAX_CACHE_BYTES: u64 = 64 * 1024 * 1024
+pub const MAX_CACHE_FACES: u32 = 200000
+pub const MAX_STRING_BYTES: u32 = 1 << 20
+pub const MAX_ROOTS: u32 = 4096
+
+fn magic_equal(bytes: Vec<u8>) -> bool {
+    if bytes.len() != 8 {
+        return false
+    }
+    for i in 0..8 {
+        if bytes[i] != FONT_CACHE_MAGIC[i] {
+            return false
+        }
+    }
+    true
+}
+
+// Cache file used by the process: an explicit override, else the XDG cache
+// home, else $HOME/.cache. The oracle reads the environment; Blood takes the
+// values as arguments (environment access is a host capability).
+pub fn default_path(
+    override_path: Option<str>,
+    xdg_cache_home: Option<str>,
+    home: Option<str>,
+) -> Option<str> {
+    if override_path is .Some(path) {
+        return .Some(path)
+    }
+    let base = match xdg_cache_home {
+        .Some(path) => path,
+        .None => match home {
+            .Some(home_path) => "${home_path}/.cache",
+            .None => return .None,
+        },
+    }
+    .Some("${base}/megi/system-fonts.idx")
+}
+
+// Bounds-checked little-endian reader over the cache bytes.
+pub struct CacheReader { bytes: Vec<u8>, at: u64 }
+
+pub fn CacheReader.new(bytes: Vec<u8>) -> CacheReader {
+    CacheReader { bytes, at: 0 }
+}
+
+pub fn CacheReader.at(r: CacheReader) -> u64 { r.at }
+
+pub fn CacheReader.len(r: CacheReader) -> u64 { r.bytes.len() }
+
+pub fn CacheReader.take_vec(mut r: CacheReader, len: u64) -> Option<Vec<u8>> {
+    let end = match r.at.checked_add(len) {
+        .Some(end) => end,
+        .None => return .None,
+    }
+    if end > r.bytes.len() {
+        return .None
+    }
+    let out = r.bytes[r.at..end].to_vec()
+    r.at = end
+    .Some(out)
+}
+
+pub fn CacheReader.u8(mut r: CacheReader) -> Option<u8> {
+    match r.take_vec(1) {
+        .Some(bytes) => .Some(bytes[0]),
+        .None => .None,
+    }
+}
+
+pub fn CacheReader.u16(mut r: CacheReader) -> Option<u16> {
+    let bytes = r.take_vec(2)?
+    let value: u16 = 0
+    let shift: u16 = 0
+    for byte in bytes {
+        value = value | (byte.to_u16() << shift)
+        shift += 8
+    }
+    .Some(value)
+}
+
+pub fn CacheReader.u32(mut r: CacheReader) -> Option<u32> {
+    let bytes = r.take_vec(4)?
+    let value: u32 = 0
+    let shift: u32 = 0
+    for byte in bytes {
+        value = value | (byte.to_u32() << shift)
+        shift += 8
+    }
+    .Some(value)
+}
+
+pub fn CacheReader.u64(mut r: CacheReader) -> Option<u64> {
+    let bytes = r.take_vec(8)?
+    let value: u64 = 0
+    let shift: u64 = 0
+    for byte in bytes {
+        value = value | (byte.to_u64() << shift)
+        shift += 8
+    }
+    .Some(value)
+}
+
+pub fn CacheReader.string(mut r: CacheReader) -> Option<str> {
+    let len = r.u32()?
+    if len > MAX_STRING_BYTES {
+        return .None
+    }
+    let bytes = r.take_vec(len.to_u64())?
+    std.text.from_utf8_slice(bytes.view_of())
+}
+
+fn put_u16(mut out: Vec<u8>, value: u16) {
+    out.push(value.to_u8())
+    out.push((value >> 8).to_u8())
+}
+
+fn put_u32(mut out: Vec<u8>, value: u32) {
+    out.push(value.to_u8())
+    out.push((value >> 8).to_u8())
+    out.push((value >> 16).to_u8())
+    out.push((value >> 24).to_u8())
+}
+
+fn put_u64(mut out: Vec<u8>, value: u64) {
+    out.push(value.to_u8())
+    out.push((value >> 8).to_u8())
+    out.push((value >> 16).to_u8())
+    out.push((value >> 24).to_u8())
+    out.push((value >> 32).to_u8())
+    out.push((value >> 40).to_u8())
+    out.push((value >> 48).to_u8())
+    out.push((value >> 56).to_u8())
+}
+
+fn put_string(mut out: Vec<u8>, value: str) {
+    put_u32(mut out, value.len().to_u32())
+    for i in 0..value.len() {
+        out.push(value.byte(i))
+    }
+}
+
+// Reads a cache file and returns its faces after revalidating the font tree
+// (entries = the current walk of `roots`; see font_tree.blood).
+pub fn load(
+    path: str,
+    entries: Vec<FontTreeEntry>,
+) -> Option<Vec<FaceInfo>> needs { std.sys.Fs } {
+    let raw = try { std.sys.Fs.read(path) } catch { std.sys.IoError { .. } => return .None }
+    let bytes = raw.view_of().to_vec()
+    if bytes.len() > MAX_CACHE_BYTES {
+        return .None
+    }
+    let reader = CacheReader.new(bytes.clone())
+    let magic = reader.take_vec(8)?
+    if !magic_equal(magic) {
+        return .None
+    }
+    let stored = reader.u64()?
+    let root_count = reader.u32()?
+    if root_count > MAX_ROOTS {
+        return .None
+    }
+    let roots: Vec<str> = []
+    for _ in 0..root_count.to_u64() {
+        roots.push(reader.string()?)
+    }
+    if fingerprint(entries) != stored {
+        return .None
+    }
+    let face_count = reader.u32()?
+    if face_count > MAX_CACHE_FACES {
+        return .None
+    }
+    let faces: Vec<FaceInfo> = []
+    for _ in 0..face_count.to_u64() {
+        let source = reader.string()?
+        let index = reader.u32()?
+        let post_script_name = reader.string()?
+        let family_count = reader.u32()?
+        if family_count > 4096 {
+            return .None
+        }
+        let families: Vec<(str, u16)> = []
+        for _ in 0..family_count.to_u64() {
+            let name = reader.string()?
+            let language = reader.u16()?
+            families.push((name, language))
+        }
+        let style = match reader.u8()? {
+            0 => FontStyle.Normal,
+            1 => FontStyle.Italic,
+            2 => FontStyle.Oblique,
+            _ => return .None,
+        }
+        let weight = reader.u16()?
+        let stretch = match Stretch.from_number(reader.u8()?.to_u64()) {
+            .Some(stretch) => stretch,
+            .None => return .None,
+        }
+        let monospaced = reader.u8()? != 0
+        faces.push(FaceInfo {
+            id: 0,
+            source: FaceSource.File(source),
+            index,
+            families,
+            post_script_name,
+            style,
+            weight,
+            stretch,
+            monospaced,
+        })
+    }
+    if reader.at() != bytes.len() || faces.is_empty() {
+        return .None
+    }
+    .Some(faces)
+}
+
+// Serializes `faces` and the fingerprint of the roots that identify them. The
+// write is best effort: a read-only cache directory must not break rendering.
+// The oracle writes a temp file and renames it; std.sys.Fs exposes no rename,
+// so the write is direct (a torn file is rejected by the reader).
+pub fn store(
+    path: str,
+    roots: Vec<str>,
+    faces: Vec<FaceInfo>,
+    entries: Vec<FontTreeEntry>,
+) needs { std.sys.Fs } {
+    let roots = dedup_roots(roots)
+    let stamp = fingerprint(entries)
+    let out: Vec<u8> = []
+    for byte in FONT_CACHE_MAGIC {
+        out.push(byte)
+    }
+    put_u64(mut out, stamp)
+    put_u32(mut out, roots.len().to_u32())
+    for root in roots {
+        put_string(mut out, root)
+    }
+    let file_faces: Vec<FaceInfo> = []
+    for face in faces {
+        match face.source {
+            .File(_) => file_faces.push(face),
+            .Binary(_) => {}
+        }
+    }
+    put_u32(mut out, file_faces.len().to_u32())
+    for face in file_faces {
+        let source = match face.source.clone() {
+            .File(path) => path,
+            .Binary(_) => "",
+        }
+        put_string(mut out, source)
+        put_u32(mut out, face.index)
+        put_string(mut out, face.post_script_name.clone())
+        put_u32(mut out, face.families.len().to_u32())
+        for (family, language) in face.families {
+            put_string(mut out, family)
+            put_u16(mut out, language)
+        }
+        match face.style {
+            .Normal => out.push(0),
+            .Italic => out.push(1),
+            .Oblique => out.push(2),
+        }
+        put_u16(mut out, face.weight)
+        out.push(Stretch.to_number(face.stretch).to_u8())
+        out.push(if face.monospaced { 1 } else { 0 })
+    }
+    match path_parent(path.clone()) {
+        .Some(parent) => {
+            try { std.sys.Fs.make_dir_all(parent) } catch { std.sys.IoError { .. } => return }
+        }
+        .None => {}
+    }
+    let payload = std.bytes.Bytes.new()
+    payload.push_bytes(out.view_of())
+    try { std.sys.Fs.write(path, payload) } catch { std.sys.IoError { .. } => return }
+}

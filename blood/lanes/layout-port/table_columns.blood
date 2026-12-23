@@ -1,0 +1,292 @@
+namespace megi_layout
+
+// Table column sizing (CSS 2.1 §17.5.2).
+// Ported from crates/layout/src/table/columns.rs.
+//
+// Blood redesign (see NOTES.md): the Rust oracle measures cell intrinsic
+// widths through the box tree; this port takes them as inputs (`min`, `max`,
+// `percent`, `width`) so the distribution algorithms are testable alone. All
+// arithmetic is u64/i64; shares are distributed with an exact remainder
+// instead of f32 fractions.
+
+@derive(Copy)
+pub struct ColumnCell {
+    pub row: u64,
+    pub column: u64,
+    pub colspan: u64,
+    pub min: u64,
+    pub max: u64,
+    // Percentage width of the cell (0-100), if any.
+    pub percent: Option<u64>,
+    // Definite cell width, if any (fixed layout reads it from the first row).
+    pub width: Option<u64>,
+}
+
+pub fn ColumnCell.new(column: u64, colspan: u64, min: u64, max: u64) -> ColumnCell {
+    ColumnCell { row: 0, column, colspan, min, max, percent: .None, width: .None }
+}
+
+fn tc_sat_add(a: u64, b: u64) -> u64 {
+    if a > std.u64.MAX - b { std.u64.MAX } else { a + b }
+}
+
+fn tc_sat_mul(a: u64, b: u64) -> u64 {
+    if a == 0 || b == 0 { 0 }
+    else if a > std.u64.MAX / b { std.u64.MAX }
+    else { a * b }
+}
+
+fn tc_to_i64(v: u64) -> i64 {
+    if v > 0x7FFFFFFFFFFFFFFF { 0x7FFFFFFFFFFFFFFF } else { v.to_i64() }
+}
+
+fn tc_from_i64(v: i64) -> u64 {
+    if v <= 0 { 0 } else { v.to_u64() }
+}
+
+// Adds `extra` to `values[start..end]`, splitting it evenly and giving the
+// first `extra % count` columns one more pixel.
+fn tc_distribute(mut values: Vec<u64>, start: u64, end: u64, extra: u64) {
+    let count = end - start
+    if count == 0 || extra == 0 { return }
+    let base = extra / count
+    let rem = extra % count
+    let k: u64 = 0
+    while k < count {
+        values[start + k] += base
+        if k < rem { values[start + k] += 1 }
+        k += 1
+    }
+}
+
+fn tc_sum(values: Vec<u64>, start: u64, end: u64) -> u64 {
+    let total: u64 = 0
+    let i = start
+    let stop = if end < values.len() { end } else { values.len() }
+    while i < stop {
+        total = tc_sat_add(total, values[i])
+        i += 1
+    }
+    total
+}
+
+// Automatic table layout: min/max-content per column (§17.5.2).
+// Returns `(table width, column widths)`.
+pub fn auto_column_widths(
+    cells: Vec<ColumnCell>,
+    column_count: u64,
+    available_width: u64,
+    spacing_h: u64,
+) -> (u64, Vec<u64>) {
+    let n = column_count.max(1)
+    let mins: Vec<u64> = []
+    let maxs: Vec<u64> = []
+    for _ in 0..n {
+        mins.push(0)
+        maxs.push(0)
+    }
+    for cell in cells {
+        if cell.colspan == 1 && cell.column < n {
+            if cell.min > mins[cell.column] { mins[cell.column] = cell.min }
+            if cell.max > maxs[cell.column] { maxs[cell.column] = cell.max }
+        }
+    }
+    // Spanning cells widen the spanned column sum.
+    for cell in cells {
+        if cell.colspan <= 1 { continue }
+        let start = cell.column
+        let end = if cell.column + cell.colspan < n { cell.column + cell.colspan } else { n }
+        if end <= start { continue }
+        let spacing = tc_sat_mul(spacing_h, end - start - 1)
+        let current_min = tc_sat_add(tc_sum(mins, start, end), spacing)
+        if current_min < cell.min {
+            tc_distribute(mut mins, start, end, cell.min - current_min)
+        }
+        let current_max = tc_sat_add(tc_sum(maxs, start, end), spacing)
+        if current_max < cell.max {
+            tc_distribute(mut maxs, start, end, cell.max - current_max)
+        }
+    }
+    let percents: Vec<Option<u64>> = []
+    for _ in 0..n {
+        percents.push(.None)
+    }
+    for cell in cells {
+        if cell.colspan != 1 || cell.column >= n { continue }
+        match cell.percent {
+            .Some(percent) => match percents[cell.column] {
+                .Some(current) => if percent > current { percents[cell.column] = .Some(percent) },
+                .None => percents[cell.column] = .Some(percent),
+            },
+            .None => {}
+        }
+    }
+    let outer_spacing = tc_sat_mul(spacing_h, n + 1)
+    let sum_min = tc_sat_add(tc_sum(mins, 0, n), outer_spacing)
+    let sum_max = tc_sat_add(tc_sum(maxs, 0, n), outer_spacing)
+    let percent_total: u64 = 0
+    let fixed_max: u64 = outer_spacing
+    for i in 0..n {
+        match percents[i] {
+            .Some(percent) => percent_total += percent,
+            .None => fixed_max = tc_sat_add(fixed_max, maxs[i]),
+        }
+    }
+    let table_width = if percent_total > 0 {
+        let capped = if percent_total < 99 { percent_total } else { 99 }
+        let proposed = tc_sat_mul(fixed_max, 100) / (100 - capped)
+        let capped_avail = if proposed < available_width { proposed } else { available_width }
+        if sum_min > capped_avail { sum_min } else { capped_avail }
+    } else {
+        let preferred = if sum_max < available_width { sum_max } else { available_width }
+        if sum_min > preferred { sum_min } else { preferred }
+    }
+    auto_columns_with_target(mins, maxs, percents, table_width, outer_spacing)
+}
+
+fn auto_columns_with_target(
+    mins: Vec<u64>,
+    maxs: Vec<u64>,
+    percents: Vec<Option<u64>>,
+    table_width: u64,
+    outer_spacing: u64,
+) -> (u64, Vec<u64>) {
+    let n = mins.len()
+    let target_column_sum = if table_width > outer_spacing { table_width - outer_spacing } else { 0 }
+    let widths: Vec<u64> = []
+    for _ in 0..n { widths.push(0) }
+    let remaining: i64 = tc_to_i64(target_column_sum)
+    for i in 0..n {
+        match percents[i] {
+            .Some(percent) => {
+                let proportional = tc_sat_mul(percent, target_column_sum) / 100
+                let w = if proportional > mins[i] { proportional } else { mins[i] }
+                widths[i] = w
+                remaining -= tc_to_i64(w)
+            }
+            .None => {}
+        }
+    }
+    for i in 0..n {
+        if percents[i].is_none() {
+            widths[i] = mins[i]
+            remaining -= tc_to_i64(mins[i])
+        }
+    }
+    if remaining < 0 {
+        // The table is narrower than the sum of its columns' min-content
+        // widths. The declared width wins and content overflows; the space
+        // left by percentage columns is shared in proportion to the
+        // preferred widths (CSS 2.2 §17.5.2.2 leaves this to the UA).
+        let reserved: u64 = 0
+        for i in 0..n {
+            if percents[i].is_some() { reserved = tc_sat_add(reserved, widths[i]) }
+        }
+        let space = if target_column_sum > reserved { target_column_sum - reserved } else { 0 }
+        let flexible: Vec<u64> = []
+        for i in 0..n {
+            if percents[i].is_none() { flexible.push(i) }
+        }
+        if flexible.len() > 0 {
+            let basis: u64 = 0
+            for i in flexible {
+                basis = tc_sat_add(basis, maxs[i])
+            }
+            if basis > 0 {
+                for i in flexible {
+                    widths[i] = tc_sat_mul(space, maxs[i]) / basis
+                }
+            } else {
+                let share = space / flexible.len()
+                for i in flexible { widths[i] = share }
+            }
+        }
+    } else if remaining > 0 {
+        let rest = tc_from_i64(remaining)
+        let flexible: Vec<u64> = []
+        for i in 0..n {
+            if percents[i].is_none() { flexible.push(i) }
+        }
+        let growth: u64 = 0
+        for i in flexible {
+            growth = tc_sat_add(growth, if maxs[i] > mins[i] { maxs[i] - mins[i] } else { 0 })
+        }
+        if growth > 0 {
+            for i in flexible {
+                let room = if maxs[i] > mins[i] { maxs[i] - mins[i] } else { 0 }
+                widths[i] += tc_sat_mul(rest, room) / growth
+            }
+        } else if flexible.len() > 0 {
+            let share = rest / flexible.len()
+            for i in flexible { widths[i] += share }
+        } else {
+            let share = rest / n.max(1)
+            for i in 0..n { widths[i] += share }
+        }
+    }
+    (table_width, widths)
+}
+
+// Fixed table layout (§17.5.2.1): column widths come from `col` boxes and the
+// first row's cells; remaining space is shared equally. Content never affects
+// widths. `table_width_specified` is `width` being a length or percentage.
+pub fn fixed_column_widths(
+    cells: Vec<ColumnCell>,
+    column_hints: Vec<Option<u64>>,
+    column_count: u64,
+    available_width: u64,
+    spacing_h: u64,
+    table_width_specified: bool,
+) -> (u64, Vec<u64>) {
+    let n = column_count.max(1)
+    let columns: Vec<Option<u64>> = []
+    for i in 0..n {
+        if i < column_hints.len() { columns.push(column_hints[i]) } else { columns.push(.None) }
+    }
+    // First-row cell widths are divided equally over their colspan.
+    for cell in cells {
+        if cell.row != 0 || cell.column >= n { continue }
+        let width = match cell.width {
+            .Some(w) => w,
+            .None => continue,
+        }
+        let raw_span = if cell.colspan < 1 { 1 } else { cell.colspan }
+        let span = if raw_span > n - cell.column { n - cell.column } else { raw_span }
+        let span = if span < 1 { 1 } else { span }
+        let share = width / span
+        let k: u64 = 0
+        while k < span {
+            let slot = cell.column + k
+            if columns[slot].is_none() { columns[slot] = .Some(share) }
+            k += 1
+        }
+    }
+    let outer_spacing = tc_sat_mul(spacing_h, n + 1)
+    let explicit_sum: u64 = 0
+    let unspecified: u64 = 0
+    for column in columns {
+        match column {
+            .Some(w) => explicit_sum = tc_sat_add(explicit_sum, w),
+            .None => unspecified += 1,
+        }
+    }
+    let explicit_total = tc_sat_add(explicit_sum, outer_spacing)
+    let table_width = if table_width_specified {
+        available_width
+    } else if available_width > explicit_total {
+        available_width
+    } else {
+        explicit_total
+    }
+    if table_width < explicit_total { table_width = explicit_total }
+    let leftover = if table_width > explicit_total { table_width - explicit_total } else { 0 }
+    let equal_share = if unspecified > 0 { leftover / unspecified } else { 0 }
+    let widths: Vec<u64> = []
+    for column in columns {
+        match column {
+            .Some(w) => widths.push(w),
+            .None => widths.push(equal_share),
+        }
+    }
+    (table_width, widths)
+}

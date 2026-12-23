@@ -1,0 +1,464 @@
+namespace js
+
+// Control-flow statements that need unwinding support: switch, try/catch/
+// finally and the catch-scope helper.
+
+fn Interp.exec_switch(mut ix: Interp, move subject: Expr, move cases: Vec<SwitchCase>) -> Flow fails { JsError } {
+    let subj = ix.eval(subject)?
+    let start: Option<u64> = Option.None
+    let default_at: Option<u64> = Option.None
+    let i: u64 = 0
+    while i < cases.len() {
+        let cond = cases[i].cond.clone()
+        match cond {
+            .Some(e) => {
+                let v = ix.eval(e)?
+                if Value.strict_eq(subj, v) {
+                    start = Option.Some(i)
+                    break
+                }
+            },
+            .None => default_at = Option.Some(i),
+        }
+        i += 1
+    }
+    let chosen = match start {
+        .Some(s) => Option.Some(s),
+        .None => default_at,
+    }
+    match chosen {
+        .Some(s) => {
+            let j = s
+            while j < cases.len() {
+                let flow = ix.exec_block(cases[j].body.clone())?
+                match move flow {
+                    .Normal => {},
+                    .Break => return Flow.Normal,
+                    other => return other,
+                }
+                j += 1
+            }
+        },
+        .None => {},
+    }
+    Flow.Normal
+}
+
+// try/catch/finally. The finalizer always runs; a non-normal flow or a throw
+// from it overrides whatever the try/catch produced.
+fn Interp.exec_try(
+    mut ix: Interp,
+    move block: Vec<Stmt>,
+    move param: Option<str>,
+    move handler: Vec<Stmt>,
+    move finalizer: Option<Vec<Stmt>>,
+) -> Flow fails { JsError } {
+    let first: Outcome = try {
+        Outcome.Flow(ix.exec_block(block)?)
+    } catch {
+        // A generator suspension unwinds without running catch or finally.
+        JsError.Thrown { value } => if ix.is_yield_signal(value.clone()) {
+            fail JsError.Thrown { value }
+        } else {
+            Outcome.Thrown(value)
+        },
+    }
+    let after: Outcome = try {
+        match first {
+            .Flow(f) => Outcome.Flow(f),
+            .Thrown(err) => Outcome.Flow(ix.run_handler(param, handler, err)?),
+        }
+    } catch {
+        JsError.Thrown { value } => if ix.is_yield_signal(value.clone()) {
+            fail JsError.Thrown { value }
+        } else {
+            Outcome.Thrown(value)
+        },
+    }
+    let flow = Flow.Normal
+    let pending: Option<Value> = Option.None
+    match after {
+        .Flow(f) => flow = f,
+        .Thrown(v) => pending = Option.Some(v),
+    }
+    match finalizer {
+        .Some(fin) => {
+            let fflow = ix.exec_block(fin)?
+            match fflow {
+                .Normal => {},
+                other => return other,
+            }
+        },
+        .None => {},
+    }
+    match pending {
+        .Some(v) => fail JsError.Thrown { value: v },
+        .None => {},
+    }
+    flow
+}
+
+// Run a catch block in its own frame with the thrown value bound to `param`.
+fn Interp.run_handler(mut ix: Interp, move param: Option<str>, move handler: Vec<Stmt>, move err: Value) -> Flow fails { JsError } {
+    if handler.len() == 0 {
+        return Flow.Normal
+    }
+    let caller = ix.current
+    ix.frames.push(Frame { parent: caller, vars: [], function_scope: false })
+    let id = ix.frames.len() - 1
+    ix.current = id
+    let outcome: Outcome = try {
+        match param {
+            .Some(name) => ix.define(name, err),
+            .None => {},
+        }
+        Outcome.Flow(ix.exec_block(handler)?)
+    } catch {
+        JsError.Thrown { value } => Outcome.Thrown(value),
+    }
+    ix.current = caller
+    match outcome {
+        .Flow(f) => f,
+        .Thrown(v) => fail JsError.Thrown { value: v },
+    }
+}
+
+// --- loops ---------------------------------------------------------------
+
+// A for loop whose header declares let/const runs in a fresh frame per
+// iteration, so closures made in the body capture that iteration's values.
+fn Interp.exec_for(
+    mut ix: Interp,
+    move init: Option<Stmt>,
+    cond: Option<Expr>,
+    step: Option<Expr>,
+    move body: Vec<Stmt>,
+) -> Flow fails { JsError } {
+    let caller = ix.current
+    let lexical = match init.clone() {
+        .Some(s) => decl_is_lexical(s),
+        .None => false,
+    }
+    if lexical {
+        ix.current = ix.push_frame(caller, false)
+    }
+    let outcome: Outcome = try {
+        Outcome.Flow(ix.run_for(init, cond, step, body, lexical)?)
+    } catch {
+        JsError.Thrown { value } => Outcome.Thrown(value),
+    }
+    ix.current = caller
+    match outcome {
+        .Flow(f) => f,
+        .Thrown(v) => fail JsError.Thrown { value: v },
+    }
+}
+
+fn decl_is_lexical(s: Stmt) -> bool {
+    match s {
+        .Var(_, _, lexical) => lexical,
+        .Destructure { names: _, init: _, from_object: _, lexical, rest: _ } => lexical,
+        _ => false,
+    }
+}
+
+fn Interp.run_for(
+    mut ix: Interp,
+    move init: Option<Stmt>,
+    cond: Option<Expr>,
+    step: Option<Expr>,
+    move body: Vec<Stmt>,
+    lexical: bool,
+) -> Flow fails { JsError } {
+    match move init {
+        .Some(s) => {
+            let flow = ix.exec(s)?
+            match move flow {
+                .Return(v) => return Flow.Return(v),
+                _ => {},
+            }
+        },
+        .None => {},
+    }
+    while true {
+        let keep = match cond.clone() {
+            .Some(c) => Value.truthy(ix.eval(c)?),
+            .None => true,
+        }
+        if !keep {
+            break
+        }
+        let flow = ix.exec_block(body.clone())?
+        let stop = false
+        match move flow {
+            .Break => stop = true,
+            .Return(v) => return Flow.Return(v),
+            _ => {},
+        }
+        if stop {
+            break
+        }
+        // Next iteration gets a copy of the header bindings; the step runs
+        // there so closures from the body keep the values they saw.
+        if lexical {
+            ix.current = ix.copy_frame(ix.current)
+        }
+        match step.clone() {
+            .Some(e) => {
+                let v = ix.eval(e)?
+                ix.last = v
+            },
+            .None => {},
+        }
+    }
+    Flow.Normal
+}
+
+// for...in / for...of with a let/const header: one frame per value.
+fn Interp.exec_for_in(
+    mut ix: Interp,
+    name: str,
+    iterable: Expr,
+    body: Vec<Stmt>,
+    is_of: bool,
+    declare: bool,
+    lexical: bool,
+) -> Flow fails { JsError } {
+    let target = ix.eval(iterable.clone())?
+    let values = if is_of {
+        ix.iter_values_checked(target)?
+    } else {
+        ix.iter_keys(target)
+    }
+    for v in move values {
+        let flow = if declare && lexical {
+            ix.exec_iteration_binding(name.clone(), v, body.clone())?
+        } else {
+            if declare {
+                ix.declare_var(name.clone(), v)
+            } else {
+                ix.assign(name.clone(), v)
+            }
+            ix.exec_block(body.clone())?
+        }
+        match move flow {
+            .Normal => {},
+            .Continue => {},
+            .Break => break,
+            .Return(v) => return Flow.Return(v),
+        }
+    }
+    Flow.Normal
+}
+
+fn Interp.exec_iteration_binding(mut ix: Interp, name: str, move value: Value, move body: Vec<Stmt>) -> Flow fails { JsError } {
+    let caller = ix.current
+    let id = ix.push_frame(caller, false)
+    ix.current = id
+    ix.define(name, value)
+    let outcome: Outcome = try {
+        Outcome.Flow(ix.exec_block(body)?)
+    } catch {
+        JsError.Thrown { value } => Outcome.Thrown(value),
+    }
+    ix.current = caller
+    match outcome {
+        .Flow(f) => f,
+        .Thrown(v) => fail JsError.Thrown { value: v },
+    }
+}
+
+// --- destructuring --------------------------------------------------------
+
+fn Interp.exec_destructure(
+    mut ix: Interp,
+    names: Vec<str>,
+    init: Option<Expr>,
+    from_object: bool,
+    lexical: bool,
+    rest: bool,
+) -> Flow fails { JsError } {
+    let v = match init.clone() {
+        .Some(e) => ix.eval(e)?,
+        .None => Value.Undefined,
+    }
+    for i in 0..names.len() {
+        let is_rest = rest && i + 1 == names.len()
+        let item = if is_rest {
+            ix.rest_of(v.clone(), from_object, names.clone(), i)?
+        } else {
+            let key = if from_object {
+                Value.Str(names[i].clone())
+            } else {
+                Value.Number(i.to_f64())
+            }
+            ix.get_member(v.clone(), key)?
+        }
+        if lexical {
+            ix.define(names[i].clone(), item)
+        } else {
+            ix.declare_var(names[i].clone(), item)
+        }
+    }
+    Flow.Normal
+}
+
+// Object rest copies every own key not already bound; array rest slices the
+// remaining iterable values.
+fn Interp.rest_of(mut ix: Interp, v: Value, from_object: bool, names: Vec<str>, upto: u64) -> Value fails { JsError } {
+    if from_object {
+        let h = ix.alloc_object(Option.Some(OBJECT_PROTO))
+        let keys = ix.iter_keys(v.clone())
+        for i in 0..keys.len() {
+            let k = ix.key_of(keys[i].clone())
+            if !name_taken(names.clone(), upto, k.clone()) {
+                let item = ix.get_member(v.clone(), keys[i].clone())?
+                ix.define_data(h, k, item)
+            }
+        }
+        Value.Obj(h)
+    } else {
+        let vals = ix.iter_values_checked(v)?
+        let out: Vec<Value> = []
+        for i in upto..vals.len() {
+            out.push(vals[i].clone())
+        }
+        Value.Obj(ix.alloc_array(out))
+    }
+}
+
+fn name_taken(names: Vec<str>, upto: u64, key: str) -> bool {
+    for i in 0..upto {
+        if names[i] == key {
+            return true
+        }
+    }
+    false
+}
+
+
+// Own enumerable keys: array indices first, then property keys in insertion
+// order. Inherited properties are not enumerated (documented limitation).
+fn Interp.iter_keys(ix: Interp, v: Value) -> Vec<Value> {
+    let out: Vec<Value> = []
+    match v {
+        .Obj(h) => {
+            if ix.heap[h].tag == .Proxy {
+                match ix.heap[h].proxy_target {
+                    .Some(t) => return ix.iter_keys(Value.Obj(t)),
+                    .None => return out,
+                }
+            }
+            if ix.heap[h].tag == .Array {
+                for i in 0..ix.heap[h].items.len() {
+                    out.push(Value.Str(u64_text(i)))
+                }
+            }
+            for i in ix.prop_order(h) {
+                let k = ix.heap[h].props[i].key.clone()
+                if ix.heap[h].props[i].enumerable && !is_symbol_key(k.clone()) {
+                    out.push(Value.Str(k))
+                }
+            }
+        },
+        _ => {},
+    }
+    out
+}
+
+// Iteration with the iterator protocol: values of the built-in iterables, or
+// `obj[Symbol.iterator]()` driven to completion. Anything else is a
+// TypeError, as in ES2023 7.4.2 GetIterator.
+fn Interp.iter_values_checked(mut ix: Interp, v: Value) -> Vec<Value> fails { JsError } {
+    match v.clone() {
+        .Obj(h) => {
+            let tag = ix.heap[h].tag
+            if tag == .Array || tag == .Map || tag == .Set {
+                return ix.iter_values(v)
+            }
+            let key = ix.key_of(ix.well_known_symbol("iterator"))
+            let method = ix.lookup_prop(h, h, key)?
+            match method {
+                .Obj(_) | .Builtin(_) => {
+                    let out: Vec<Value> = []
+                    let it = ix.call(method, Value.Obj(h), [])?
+                    match it.clone() {
+                        .Obj(_) => {},
+                        _ => {
+                            let err = ix.make_error("TypeError", "Result of the Symbol.iterator method is not an object")
+                            fail JsError.Thrown { value: err }
+                        },
+                    }
+                    let next = ix.get_member(it.clone(), Value.Str("next"))?
+                    match next.clone() {
+                        .Obj(_) | .Builtin(_) => {},
+                        _ => {
+                            let err = ix.make_error("TypeError", "iterator.next is not a function")
+                            fail JsError.Thrown { value: err }
+                        },
+                    }
+                    let guard: u64 = 0
+                    while guard < 10000 {
+                        let r = ix.call(next.clone(), it.clone(), [])?
+                        match r.clone() {
+                            .Obj(_) => {},
+                            _ => {
+                                let err = ix.make_error("TypeError", "Iterator result is not an object")
+                                fail JsError.Thrown { value: err }
+                            },
+                        }
+                        let done = ix.get_member(r.clone(), Value.Str("done"))?
+                        if Value.truthy(done) { break }
+                        out.push(ix.get_member(r, Value.Str("value"))?)
+                        guard += 1
+                    }
+                    out
+                },
+                _ => {
+                    let err = ix.make_error("TypeError", "value is not iterable")
+                    fail JsError.Thrown { value: err }
+                },
+            }
+        },
+        .Str(_) => ix.iter_values(v),
+        _ => {
+            let err = ix.make_error("TypeError", "value is not iterable")
+            fail JsError.Thrown { value: err }
+        },
+    }
+}
+
+// Iterable values: array elements, Map entries as [key, value] pairs, Set
+// values, or the code points of a string.
+fn Interp.iter_values(mut ix: Interp, v: Value) -> Vec<Value> {
+    let out: Vec<Value> = []
+    match v {
+        .Obj(h) => {
+            if ix.heap[h].tag == .Array {
+                for i in 0..ix.heap[h].items.len() {
+                    out.push(ix.heap[h].items[i].clone())
+                }
+            } else if ix.heap[h].tag == .Map {
+                let i: u64 = 0
+                while i + 1 < ix.heap[h].items.len() {
+                    let pair: Vec<Value> = []
+                    pair.push(ix.heap[h].items[i].clone())
+                    pair.push(ix.heap[h].items[i + 1].clone())
+                    out.push(Value.Obj(ix.alloc_array(pair)))
+                    i += 2
+                }
+            } else if ix.heap[h].tag == .Set {
+                for i in 0..ix.heap[h].items.len() {
+                    out.push(ix.heap[h].items[i].clone())
+                }
+            }
+        },
+        .Str(s) => {
+            for c in s.chars() {
+                out.push(Value.Str(std.text.from_scalar(c)))
+            }
+        },
+        _ => {},
+    }
+    out
+}

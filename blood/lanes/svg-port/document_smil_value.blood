@@ -1,0 +1,348 @@
+namespace megi_svg
+
+// SMIL value interpolation and `animateTransform` application. Ported from
+// crates/svg/src/document/smil_value.rs. The Rust oracle reads animation
+// attributes from the XML element; Blood gets a snapshot of them, because the
+// target's attributes are borrowed mutably at the same time (NOTES.md).
+
+fn smil_parse_f32(raw: str) -> Option<f32> {
+    match (try std.num.parse_f32(raw.trim())) {
+        .Ok(value) => .Some(value),
+        .Err(_) => .None,
+    }
+}
+
+fn vec_at(values: Vec<f32>, index: u64, fallback: f32) -> f32 {
+    if index < values.len() { values[index] } else { fallback }
+}
+
+fn mix_channel(a: u8, b: u8, fraction: f32) -> u8 {
+    let start = a.to_f32()
+    let end = b.to_f32()
+    round_clamp_u8(start + (end - start) * fraction)
+}
+
+fn interpolate_colors(a: str, b: str, fraction: f32) -> Option<str> {
+    let from = parse_color(a.trim())?
+    let to = parse_color(b.trim())?
+    let red = mix_channel(from.r, to.r, fraction)
+    let green = mix_channel(from.g, to.g, fraction)
+    let blue = mix_channel(from.b, to.b, fraction)
+    let alpha = mix_channel(from.a, to.a, fraction)
+    if alpha == 255 {
+        .Some("rgb(${red},${green},${blue})")
+    } else {
+        .Some("rgba(${red},${green},${blue},${alpha.to_f32() / 255.0})")
+    }
+}
+
+fn interpolate_attribute(attribute: str, from: str, to: str, fraction: f32) -> str {
+    let is_color = attribute == "fill"
+        || attribute == "stroke"
+        || attribute == "color"
+        || attribute == "flood-color"
+        || attribute == "stop-color"
+    if is_color {
+        match interpolate_colors(from, to, fraction) {
+            .Some(color) => return color,
+            .None => {}
+        }
+    }
+    match (smil_parse_f32(from), smil_parse_f32(to)) {
+        (.Some(from_number), .Some(to_number)) => {
+            return format_number(from_number + (to_number - from_number) * fraction)
+        }
+        _ => {}
+    }
+    if fraction >= 0.5 { to.clone() } else { from.clone() }
+}
+
+pub fn animated_value(
+    anim: Vec<(str, str)>,
+    attributes: Vec<(str, str)>,
+    time: f32,
+) -> Option<str> {
+    let fraction = animation_fraction(anim.clone(), time)?
+    let attribute = attribute_value(anim.clone(), "attributeName")?
+    match attribute_value(anim.clone(), "values") {
+        .Some(raw_values) => {
+            let parts = raw_values.split(";")
+            if parts.len() > MAX_SMIL_LIST_ENTRIES {
+                return .None
+            }
+            let values: Vec<str> = []
+            for part in parts {
+                let trimmed = part.trim()
+                if trimmed.len() > 0 {
+                    values.push(trimmed.clone())
+                }
+            }
+            if values.len() >= 2 {
+                match values_progress(anim.clone(), fraction, values.len()) {
+                    .Some(progress) => {
+                        let (index, local) = progress
+                        if calc_mode(anim.clone()) == CalcMode.Discrete {
+                            return .Some(values[index].clone())
+                        }
+                        if index + 1 < values.len() {
+                            return .Some(interpolate_attribute(
+                                attribute,
+                                values[index],
+                                values[index + 1],
+                                local,
+                            ))
+                        }
+                        return .Some(values[index].clone())
+                    }
+                    .None => {}
+                }
+            }
+        }
+        .None => {}
+    }
+    let base = match attribute_value(attributes, attribute.clone()) {
+        .Some(value) => value,
+        .None => "0",
+    }
+    let from = attribute_value(anim.clone(), "from")
+    let to = attribute_value(anim.clone(), "to")
+    let by = attribute_value(anim.clone(), "by")
+    match (from, to) {
+        (.Some(from_value), .Some(to_value)) => {
+            match interpolate_colors(from_value, to_value, fraction) {
+                .Some(value) => return .Some(value),
+                .None => {}
+            }
+        }
+        _ => {}
+    }
+    let base_number = smil_parse_f32(base)
+    let from_number = match from {
+        .Some(value) => smil_parse_f32(value),
+        .None => .None,
+    }
+    let to_number = match to {
+        .Some(value) => smil_parse_f32(value),
+        .None => .None,
+    }
+    let by_number = match by {
+        .Some(value) => smil_parse_f32(value),
+        .None => .None,
+    }
+    if by_number is .Some(by_value) {
+        let start_number = match from_number {
+            .Some(value) => value,
+            .None => match base_number {
+                .Some(value) => value,
+                .None => 0.0,
+            },
+        }
+        return .Some(format_number(start_number + by_value * fraction))
+    }
+    match (from_number, to_number) {
+        (.Some(from_value), .Some(to_value)) => {
+            return .Some(format_number(from_value + (to_value - from_value) * fraction))
+        }
+        _ => {}
+    }
+    match (from_number, to) {
+        (.Some(from_value), .None) => return .Some(format_number(from_value)),
+        _ => {}
+    }
+    if to_number is .Some(to_value) {
+        let start_number = match base_number {
+            .Some(value) => value,
+            .None => 0.0,
+        }
+        return .Some(format_number(start_number + (to_value - start_number) * fraction))
+    }
+    if fraction >= 0.5 {
+        match to {
+            .Some(value) => .Some(value),
+            .None => from,
+        }
+    } else {
+        match from {
+            .Some(value) => .Some(value),
+            .None => to,
+        }
+    }
+}
+
+pub fn format_number(value: f32) -> str {
+    let rounded = f32_round(value)
+    if f32_abs(value - rounded) < 1e-4 {
+        let out = ""
+        std.text.push_i64(mut out, rounded.to_i64())
+        out
+    } else {
+        std.text.show(value)
+    }
+}
+
+pub fn apply_animate_transform(
+    anim: Vec<(str, str)>,
+    mut attributes: Vec<(str, str)>,
+    time: f32,
+) {
+    let fraction = match animation_fraction(anim.clone(), time) {
+        .Some(fraction) => fraction,
+        .None => return,
+    }
+    let kind = ascii_lower(match attribute_value(anim.clone(), "type") {
+        .Some(value) => value.trim(),
+        .None => "translate",
+    })
+    let value: Vec<f32> = []
+    match attribute_value(anim.clone(), "values") {
+        .Some(raw_values) => {
+            let parts = raw_values.split(";")
+            if parts.len() > MAX_SMIL_LIST_ENTRIES {
+                return
+            }
+            let values: Vec<Vec<f32>> = []
+            for part in parts {
+                let numbers = smil_numbers(part)
+                if numbers.len() > 0 {
+                    values.push(numbers)
+                }
+            }
+            if values.len() >= 2 {
+                match values_progress(anim.clone(), fraction, values.len()) {
+                    .Some(progress) => {
+                        let (index, local) = progress
+                        let from = values[index].clone()
+                        let to = if index + 1 < values.len() {
+                            values[index + 1].clone()
+                        } else {
+                            from.clone()
+                        }
+                        let slots = max_u64(from.len(), to.len())
+                        for slot in 0..slots {
+                            let a = vec_at(from.clone(), slot, 0.0)
+                            let b = vec_at(to.clone(), slot, a)
+                            value.push(a + (b - a) * local)
+                        }
+                    }
+                    .None => {}
+                }
+            }
+        }
+        .None => {}
+    }
+    let from = match attribute_value(anim.clone(), "from") {
+        .Some(raw) => smil_numbers(raw),
+        .None => [],
+    }
+    let to = match attribute_value(anim.clone(), "to") {
+        .Some(raw) => smil_numbers(raw),
+        .None => [],
+    }
+    let by = match attribute_value(anim.clone(), "by") {
+        .Some(raw) => smil_numbers(raw),
+        .None => [],
+    }
+    let start: Vec<f32> = from.clone()
+    if start.len() == 0 {
+        start.push(0.0)
+        start.push(0.0)
+    }
+    let end: Vec<f32> = if to.len() > 0 {
+        to
+    } else if by.len() > 0 {
+        let combined: Vec<f32> = []
+        for index in 0..max_u64(start.len(), by.len()) {
+            let a = vec_at(start.clone(), index, 0.0)
+            let b = vec_at(by.clone(), index, 0.0)
+            combined.push(a + b)
+        }
+        combined
+    } else {
+        start.clone()
+    }
+    if value.len() == 0 {
+        for index in 0..max_u64(start.len(), end.len()) {
+            let a = vec_at(start.clone(), index, 0.0)
+            let b = vec_at(end.clone(), index, a)
+            value.push(a + (b - a) * fraction)
+        }
+    }
+    let transform: str = if kind == "rotate" {
+        let angle = vec_at(value.clone(), 0, 0.0)
+        if value.len() > 2 {
+            let cx = value[1]
+            let cy = value[2]
+            "rotate(${angle} ${cx} ${cy})"
+        } else {
+            "rotate(${angle})"
+        }
+    } else if kind == "scale" {
+        let sx = vec_at(value.clone(), 0, 1.0)
+        let sy = vec_at(value.clone(), 1, sx)
+        "scale(${sx} ${sy})"
+    } else {
+        let tx = vec_at(value.clone(), 0, 0.0)
+        let ty = vec_at(value.clone(), 1, 0.0)
+        "translate(${tx} ${ty})"
+    }
+    let existing = match attribute_value(attributes.clone(), "transform") {
+        .Some(value) => value,
+        .None => "",
+    }
+    let combined = if existing.len() == 0 {
+        transform
+    } else {
+        "${existing} ${transform}"
+    }
+    set_attribute(mut attributes, "transform", combined)
+}
+
+pub fn nested_viewport_transform(t: XmlDoc, element: u64) -> Transform {
+    nested_viewport_transform_in(t, element, Option.None)
+}
+
+// Same as `nested_viewport_transform`, with the viewport a `<use>` gives an
+// implicit `<symbol>` (SVG 2 §5.2).
+pub fn nested_viewport_transform_in(
+    t: XmlDoc,
+    element: u64,
+    fallback: Option<(f32, f32)>,
+) -> Transform {
+    let x = length_attr(t, element, "x")
+    let y = length_attr(t, element, "y")
+    let width = length_attr(t, element, "width")
+    let height = length_attr(t, element, "height")
+    let view = match parse_view_box(t.attribute(element, "viewBox")) {
+        .Some(view) => view,
+        .None => return Transform.translate(x, y),
+    }
+    let (viewport_w, viewport_h) = if width > 0.0 && height > 0.0 {
+        (width, height)
+    } else {
+        match fallback {
+            .Some(pair) => {
+                if pair.0 > 0.0 && pair.1 > 0.0 { pair } else { (view.width, view.height) }
+            }
+            .None => (view.width, view.height),
+        }
+    }
+    let preserve = parse_preserve_aspect_ratio(t.attribute(element, "preserveAspectRatio"))
+    let nested = Document {
+        patterns: [],
+        texts: [],
+        width: viewport_w,
+        height: viewport_h,
+        view_box: .Some(view),
+        preserve,
+        shapes: [],
+        gradients: [],
+        clip_paths: [],
+        masks: [],
+        filters: [],
+    }
+    let mapping = nested.viewport_transform(
+        f32_max(viewport_w, 0.0).round().to_u32(),
+        f32_max(viewport_h, 0.0).round().to_u32(),
+    )
+    Transform.translate(x, y).then(mapping)
+}

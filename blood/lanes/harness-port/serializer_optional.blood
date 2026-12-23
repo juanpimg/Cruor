@@ -1,0 +1,280 @@
+namespace megi_harness
+
+// html5lib fixture constants, escaping and the non-structural filters.
+//
+// Ported from crates/test_harness/src/serializer_harness/optional.rs.
+
+pub const VOID_ELEMENTS: [str; 16] = [
+    "area", "base", "br", "col", "command", "embed", "event-source", "hr", "img", "input",
+    "link", "meta", "param", "source", "track", "wbr",
+]
+
+pub const RCDATA_ELEMENTS: [str; 7] =
+    ["style", "script", "xmp", "iframe", "noembed", "noframes", "noscript"]
+
+// html5lib's `booleanAttributes`, flattened to (tag, attribute) pairs; an
+// empty tag means "boolean on any element". Rust stores `&[(&str, &[&str])]`,
+// which Blood's fixed arrays cannot express, so the grouping is flattened.
+pub const BOOLEAN_ATTRIBUTES: [(str, str); 42] = [
+    ("", "irrelevant"), ("", "itemscope"),
+    ("style", "scoped"),
+    ("img", "ismap"),
+    ("audio", "autoplay"), ("audio", "controls"),
+    ("video", "autoplay"), ("video", "controls"),
+    ("script", "defer"), ("script", "async"),
+    ("details", "open"),
+    ("datagrid", "multiple"), ("datagrid", "disabled"),
+    ("command", "hidden"), ("command", "disabled"), ("command", "checked"), ("command", "default"),
+    ("hr", "noshade"),
+    ("menu", "autosubmit"),
+    ("fieldset", "disabled"), ("fieldset", "readonly"),
+    ("option", "disabled"), ("option", "readonly"), ("option", "selected"),
+    ("optgroup", "disabled"), ("optgroup", "readonly"),
+    ("button", "disabled"), ("button", "autofocus"),
+    ("input", "disabled"), ("input", "readonly"), ("input", "required"),
+    ("input", "autofocus"), ("input", "checked"), ("input", "ismap"),
+    ("select", "disabled"), ("select", "readonly"), ("select", "autofocus"), ("select", "multiple"),
+    ("ol", "reversed"),
+    ("output", "disabled"), ("output", "readonly"),
+    ("iframe", "seamless"),
+]
+
+pub fn is_boolean_attribute(tag_name: str, attr_name: str) -> bool {
+    for pair in BOOLEAN_ATTRIBUTES {
+        if (pair.0 == tag_name || pair.0 == "") && pair.1 == attr_name {
+            return true
+        }
+    }
+    false
+}
+
+pub fn is_void_element(name: str) -> bool {
+    for element in VOID_ELEMENTS {
+        if element == name {
+            return true
+        }
+    }
+    false
+}
+
+pub fn is_rcdata_element(name: str) -> bool {
+    for element in RCDATA_ELEMENTS {
+        if element == name {
+            return true
+        }
+    }
+    false
+}
+
+// Escapes an attribute value. `escape_lt` mirrors html5lib's
+// `escape_lt_in_attrs`: when false, `<` is literal while `&` and `>` are
+// still escaped (#2389).
+pub fn html_escape_attr(value: str, escape_lt: bool) -> str {
+    let escaped = value.replace("&", "&amp;").replace(">", "&gt;")
+    if escape_lt {
+        escaped = escaped.replace("<", "&lt;")
+    }
+    escaped
+}
+
+pub fn html_escape(value: str) -> str {
+    value.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+}
+
+// Attribute values need quoting under the fixture dialect's legacy rule:
+// ASCII whitespace, `"`, `'`, `=`, `>` and `` ` ``. `<` does not force
+// quoting (it is escaped instead), and neither does U+000B.
+pub fn needs_legacy_quotes(value: str) -> bool {
+    for ch in value.chars() {
+        let cp: u32 = ch
+        if cp == 9 || cp == 10 || cp == 12 || cp == 13 || cp == 32
+            || cp == 34 || cp == 39 || cp == 61 || cp == 62 || cp == 96
+        {
+            return true
+        }
+    }
+    false
+}
+
+pub fn is_space_character(cp: u32) -> bool {
+    cp == 9 || cp == 10 || cp == 12 || cp == 13 || cp == 32
+}
+
+// Splits a Characters token the way html5lib's TreeWalker.text() does: a
+// leading and a trailing run of ASCII whitespace become SpaceCharacters.
+pub fn split_characters_token(data: str) -> Vec<SerializerToken> {
+    let start: u64 = 0
+    while start < data.len() && is_ascii_whitespace_byte(data.byte(start)) {
+        start += 1
+    }
+    let end = data.len()
+    let stop = end
+    while stop > start && is_ascii_whitespace_byte(data.byte(stop - 1)) {
+        stop -= 1
+    }
+    let out: Vec<SerializerToken> = []
+    if start > 0 {
+        out.push(SerializerToken.Spaces(data[0..start].clone()))
+    }
+    if stop > start {
+        out.push(SerializerToken.Characters(data[start..stop].clone()))
+    }
+    if stop < end {
+        out.push(SerializerToken.Spaces(data[stop..end].clone()))
+    }
+    out
+}
+
+// Collapses runs of ASCII whitespace to one space.
+pub fn collapse_spaces(text: str) -> str {
+    let out = ""
+    let in_space_run = false
+    for ch in text.chars() {
+        let cp: u32 = ch
+        if is_space_character(cp) {
+            if !in_space_run {
+                out.push(" ")
+                in_space_run = true
+            }
+        } else {
+            std.text.push_scalar(mut out, cp)
+            in_space_run = false
+        }
+    }
+    out
+}
+
+// html5lib's whitespace.Filter: collapse whitespace outside
+// pre/textarea/rcdata elements.
+pub fn strip_whitespace(tokens: Vec<SerializerToken>) -> Vec<SerializerToken> {
+    let out: Vec<SerializerToken> = []
+    let preserve_depth: u64 = 0
+    for token in tokens {
+        let kept = token.clone()
+        match token {
+            .StartTag { name, .. } => {
+                if preserve_depth > 0 || name == "pre" || name == "textarea"
+                    || is_rcdata_element(name.clone())
+                {
+                    preserve_depth += 1
+                }
+            }
+            .EndTag { .. } => {
+                if preserve_depth > 0 {
+                    preserve_depth -= 1
+                }
+            }
+            .Characters(data) => {
+                if preserve_depth == 0 {
+                    kept = SerializerToken.Characters(collapse_spaces(data))
+                }
+            }
+            .Spaces(data) => {
+                if preserve_depth == 0 && data.len() > 0 {
+                    kept = SerializerToken.Spaces(" ".clone())
+                }
+            }
+            _ => {}
+        }
+        out.push(kept)
+    }
+    out
+}
+
+// html5lib's inject_meta_charset.Filter.
+pub fn inject_meta_charset(tokens: Vec<SerializerToken>, encoding: str) -> Vec<SerializerToken> {
+    let out: Vec<SerializerToken> = []
+    let state = "pre_head"
+    let meta_found = false
+    let pending: Vec<SerializerToken> = []
+    let i: u64 = 0
+    while i < tokens.len() {
+        let token = tokens[i].clone()
+        let kept = token.clone()
+        let skip = false
+        match token.clone() {
+            .StartTag { name, .. } => {
+                if eq_ignore_ascii_case(name, "head") {
+                    state = "in_head"
+                }
+            }
+            .EmptyTag { name, attrs } => {
+                if eq_ignore_ascii_case(name, "meta") {
+                    let has_http_equiv_content_type = false
+                    let replaced = false
+                    let j: u64 = 0
+                    while j < attrs.len() {
+                        let attr = attrs[j].clone()
+                        if attr.r#namespace is .Some(_) {
+                            j += 1
+                            continue
+                        }
+                        if eq_ignore_ascii_case(attr.name.clone(), "charset") {
+                            attrs[j] = SerializerAttr {
+                                r#namespace: attr.r#namespace.clone(),
+                                name: attr.name.clone(),
+                                value: encoding.clone(),
+                            }
+                            meta_found = true
+                            replaced = true
+                            break
+                        } else if attr.name == "http-equiv"
+                            && eq_ignore_ascii_case(attr.value.clone(), "content-type")
+                        {
+                            has_http_equiv_content_type = true
+                        }
+                        j += 1
+                    }
+                    if !replaced && has_http_equiv_content_type {
+                        let k: u64 = 0
+                        while k < attrs.len() {
+                            let attr = attrs[k].clone()
+                            if attr.r#namespace is .None && attr.name == "content" {
+                                attrs[k] = SerializerAttr {
+                                    r#namespace: attr.r#namespace.clone(),
+                                    name: attr.name.clone(),
+                                    value: "text/html; charset=${encoding}",
+                                }
+                                meta_found = true
+                                break
+                            }
+                            k += 1
+                        }
+                    }
+                    kept = SerializerToken.EmptyTag { name: name.clone(), attrs: attrs.clone() }
+                }
+            }
+            .EndTag { name, .. } => {
+                // Insert the missing meta element first, then flush the head.
+                if eq_ignore_ascii_case(name, "head") && pending.len() > 0 {
+                    if !meta_found {
+                        let attrs: Vec<SerializerAttr> = [SerializerAttr {
+                            r#namespace: .None,
+                            name: "charset".clone(),
+                            value: encoding.clone(),
+                        }]
+                        out.push(SerializerToken.EmptyTag { name: "meta".clone(), attrs })
+                        meta_found = true
+                    }
+                    for buffered in pending {
+                        out.push(buffered)
+                    }
+                    pending = []
+                    out.push(token.clone())
+                    state = "post_head"
+                    skip = true
+                }
+            }
+            _ => {}
+        }
+        if !skip {
+            if state == "in_head" {
+                pending.push(kept)
+            } else {
+                out.push(kept)
+            }
+        }
+        i += 1
+    }
+    out
+}

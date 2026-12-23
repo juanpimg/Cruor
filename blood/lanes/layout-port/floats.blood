@@ -1,0 +1,202 @@
+namespace megi_layout
+
+// Float placement and exclusion (CSS 2.2 §9.5).
+// Ported from crates/layout/src/block/floats.rs and inline/float_flow.rs.
+//
+// Blood redesign (see NOTES.md): the Rust oracle places a whole `LayoutBox`
+// and recurses into its contents; this port is the pure geometry half (the
+// margin-box scan, `clear`, exclusion intervals and float extent) over u64
+// rectangles. The caller keeps laying out the float's subtree.
+
+// Maximum number of floats tracked in one formatting context (issue #1417):
+// placing a float compares against every float already placed, so F floats
+// cost O(F²). Past the cap a float is placed at its flow position and no
+// longer excludes line boxes, the same silent degradation as the oracle.
+pub const MAX_FLOATS_PER_CONTEXT: u64 = 4096
+
+@derive(Copy)
+pub struct FloatRect { pub x: u64, pub y: u64, pub w: u64, pub h: u64 }
+
+@derive(Copy)
+pub struct PlacedFloat { pub side: FloatSide, pub margin_box: FloatRect }
+
+@derive(Copy, Eq)
+pub enum ClearSide { None, Left, Right, Both }
+
+pub struct FloatContext {
+    pub cb: FloatRect,
+    pub floats: Vec<PlacedFloat>,
+    // Bottom edge of the lowest float placed so far.
+    pub bottom: u64,
+}
+
+pub fn FloatContext.new(cb: FloatRect) -> FloatContext {
+    FloatContext { cb, floats: [], bottom: 0 }
+}
+
+fn fl_sat_add(a: u64, b: u64) -> u64 {
+    if a > std.u64.MAX - b { std.u64.MAX } else { a + b }
+}
+
+fn fl_sat_sub(a: u64, b: u64) -> u64 {
+    if a > b { a - b } else { 0 }
+}
+
+// Horizontal anchor of a float of margin-box width `w` between `left` and
+// `right` (CSS 2.2 §9.5.1): left floats hug the left edge, right floats the
+// right edge.
+pub fn float_anchor_x(side: FloatSide, left: u64, right: u64, w: u64) -> u64 {
+    if side == .Left { left } else { fl_sat_sub(right, w) }
+}
+
+fn fl_clear_matches(clear: ClearSide, side: FloatSide) -> bool {
+    if clear == .Both { return true }
+    if clear == .Left { return side == .Left }
+    if clear == .Right { return side == .Right }
+    false
+}
+
+// Places a float and returns the top-left corner of its margin box.
+// `flow_offset` is the float's static y offset inside the containing block.
+pub fn FloatContext.place(
+    mut f: FloatContext,
+    side: FloatSide,
+    margin_w: u64,
+    margin_h: u64,
+    flow_offset: u64,
+    clear: ClearSide,
+) -> (u64, u64) {
+    let cb_right = fl_sat_add(f.cb.x, f.cb.w)
+    let top = fl_sat_add(f.cb.y, flow_offset)
+    if f.floats.len() >= MAX_FLOATS_PER_CONTEXT {
+        return (float_anchor_x(side, f.cb.x, cb_right, margin_w), top)
+    }
+    // CSS 2.2 §9.5.2: `clear` also applies to a float, moving it below every
+    // float on the requested side.
+    if clear != .None {
+        let clear_bottom: u64 = 0
+        let any = false
+        for placed in f.floats {
+            if fl_clear_matches(clear, placed.side) {
+                let bottom = fl_sat_add(placed.margin_box.y, placed.margin_box.h)
+                if !any || bottom > clear_bottom {
+                    clear_bottom = bottom
+                    any = true
+                }
+            }
+        }
+        if any && clear_bottom > top { top = clear_bottom }
+    }
+    // An over-wide float has no room next to any float: it goes below every
+    // placed one and overflows horizontally (CSS 2.2 §9.5.1).
+    if margin_w > f.cb.w {
+        for placed in f.floats {
+            let bottom = fl_sat_add(placed.margin_box.y, placed.margin_box.h)
+            if bottom > top { top = bottom }
+        }
+        let x = float_anchor_x(side, f.cb.x, cb_right, margin_w)
+        f.floats.push(PlacedFloat { side, margin_box: FloatRect { x, y: top, w: margin_w, h: margin_h } })
+        if fl_sat_add(top, margin_h) > f.bottom { f.bottom = fl_sat_add(top, margin_h) }
+        return (x, top)
+    }
+    // Move down until the float fits next to the floats already placed.
+    loop {
+        let left_limit = f.cb.x
+        let right_limit = cb_right
+        let lowest_bottom: u64 = 0
+        let any_below = false
+        for placed in f.floats {
+            let bottom = fl_sat_add(placed.margin_box.y, placed.margin_box.h)
+            if bottom > top {
+                if !any_below || bottom > lowest_bottom {
+                    lowest_bottom = bottom
+                    any_below = true
+                }
+                if placed.side == .Left {
+                    let edge = fl_sat_add(placed.margin_box.x, placed.margin_box.w)
+                    if edge > left_limit { left_limit = edge }
+                } else if placed.side == .Right {
+                    if placed.margin_box.x < right_limit { right_limit = placed.margin_box.x }
+                }
+            }
+        }
+        let x = float_anchor_x(side, left_limit, right_limit, margin_w)
+        if x >= f.cb.x && fl_sat_add(x, margin_w) <= right_limit {
+            f.floats.push(PlacedFloat { side, margin_box: FloatRect { x, y: top, w: margin_w, h: margin_h } })
+            if fl_sat_add(top, margin_h) > f.bottom { f.bottom = fl_sat_add(top, margin_h) }
+            return (x, top)
+        }
+        // Does not fit: move below the floats blocking this side.
+        let next_top = if fl_sat_add(top, margin_h) > lowest_bottom {
+            fl_sat_add(top, margin_h)
+        } else {
+            lowest_bottom
+        }
+        if next_top <= top { break }
+        top = next_top
+    }
+    // Even after moving below the blocking floats, a right float hugs the
+    // containing block's right edge (#1710).
+    let x = float_anchor_x(side, f.cb.x, cb_right, margin_w)
+    f.floats.push(PlacedFloat { side, margin_box: FloatRect { x, y: top, w: margin_w, h: margin_h } })
+    if fl_sat_add(top, margin_h) > f.bottom { f.bottom = fl_sat_add(top, margin_h) }
+    (x, top)
+}
+
+// Horizontal exclusions of the floats that intersect `y`, measured from
+// `cb.x + start_offset` and `cb.x + cb.w - end_offset`. Returns
+// `(left, right)`: pixels excluded on each side. A block whose own margin
+// already moves it past a float is not beside it.
+pub fn float_exclusions_within(
+    floats: Vec<PlacedFloat>,
+    cb: FloatRect,
+    y: u64,
+    max_bottom: u64,
+    start_offset: u64,
+    end_offset: u64,
+) -> (u64, u64) {
+    if floats.len() == 0 || y >= max_bottom { return (0, 0) }
+    let start = fl_sat_add(cb.x, start_offset)
+    let end = fl_sat_sub(fl_sat_add(cb.x, cb.w), end_offset)
+    let left: u64 = 0
+    let right: u64 = 0
+    for placed in floats {
+        let top = placed.margin_box.y
+        let bottom = fl_sat_add(placed.margin_box.y, placed.margin_box.h)
+        if top >= fl_sat_add(y, 1) || bottom <= y { continue }
+        if placed.side == .Left {
+            let edge = fl_sat_add(placed.margin_box.x, placed.margin_box.w)
+            let exclusion = fl_sat_sub(edge, start)
+            if exclusion > left { left = exclusion }
+        } else if placed.side == .Right {
+            let exclusion = fl_sat_sub(end, placed.margin_box.x)
+            if exclusion > right { right = exclusion }
+        }
+    }
+    // The exclusions can never exceed the child's own box.
+    let available = fl_sat_sub(end, start)
+    if fl_sat_add(left, right) > available {
+        let excess = fl_sat_add(left, right) - available
+        if left <= right {
+            right = fl_sat_sub(right, excess)
+        } else {
+            left = fl_sat_sub(left, excess)
+        }
+    }
+    (left, right)
+}
+
+// `(left, width)` of the interval available at absolute `y`.
+pub fn FloatContext.available_interval(f: FloatContext, y: u64) -> (u64, u64) {
+    let (left_off, right_off) =
+        float_exclusions_within(f.floats, f.cb, y, f.bottom, 0, 0)
+    let left = fl_sat_add(f.cb.x, left_off)
+    let right = fl_sat_sub(fl_sat_add(f.cb.x, f.cb.w), right_off)
+    (left, fl_sat_sub(right, left))
+}
+
+// Height taken by the floats below the containing block's top edge (CSS 2.2
+// §10.6.7), used when the container's height is auto.
+pub fn FloatContext.extent(f: FloatContext) -> u64 {
+    fl_sat_sub(f.bottom, f.cb.y)
+}

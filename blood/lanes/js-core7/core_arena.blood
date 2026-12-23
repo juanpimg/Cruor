@@ -1,0 +1,340 @@
+namespace megi_core
+
+// Arena slot bookkeeping, node allocation and node access.
+// Ported from crates/core/src/document.rs and lib.rs.
+
+// Builds the placeholder stored in a freed slot: no tree links, no heap
+// payload, and the slot's new generation.
+pub fn tombstone_node(slot: u64, local_generation: u32) -> Node {
+    Node {
+        id: NodeId.pack(slot, 0),
+        generation: local_generation,
+        parent: .None,
+        first_child: .None,
+        last_child: .None,
+        prev_sibling: .None,
+        next_sibling: .None,
+        kind: .Text([]),
+    }
+}
+
+// Estimated heap payload of a live node (see `Document.estimate_bytes`).
+// String capacities are unobservable in Blood, so lengths stand in.
+pub fn node_payload_bytes(node: Node) -> u64 {
+    match node.kind {
+        .Text(units) => units.cap() * std.mem.size_of<u16>(),
+        .Comment(text) => text.cap() * std.mem.size_of<u16>(),
+        .Doctype { name, public_id, system_id } =>
+            name.len() + public_id.len() + system_id.len(),
+        .ProcessingInstruction { target, data } => target.len() + data.cap() * std.mem.size_of<u16>(),
+        .Element(element) => {
+            let bytes = element.local_name.len()
+                + option_str_len(element.prefix)
+                + element.attributes.cap() * std.mem.size_of<Attribute>()
+            let inner = 0
+            for i in 0..element.attributes.len() {
+                let attribute = element.attributes[i].clone()
+                inner += attribute.local_name.len()
+                    + attribute.value.cap() * std.mem.size_of<u16>()
+                    + option_str_len(attribute.prefix)
+            }
+            bytes + inner
+        }
+        .Document => 0,
+        .DocumentFragment => 0,
+    }
+}
+
+fn option_str_len(value: Option<str>) -> u64 {
+    match value {
+        .Some(text) => text.len(),
+        .None => 0,
+    }
+}
+
+// Resolves a handle to its arena slot, validating slot range, occupancy and
+// the generation encoded in the handle.
+pub fn Document.slot_of(d: Document, id: NodeId) -> Option<u64> {
+    let slot = id.index()
+    if slot >= d.nodes.len() || !d.occupied[slot] {
+        return .None
+    }
+    if d.nodes[slot].id != id {
+        return .None
+    }
+    .Some(slot)
+}
+
+// Allocates a node from the free list (or grows the arena) and writes `kind`.
+pub fn Document.alloc_slot(mut d: Document, move kind: NodeKind) -> NodeId {
+    let chosen_slot: u64 = 0
+    let local_generation: u32 = 0
+    loop {
+        match d.free_list.try_pop() {
+            .Some(raw_slot) => {
+                let slot = raw_slot.to_u64()
+                // A corrupt/invalid free-list entry must be skipped in release
+                // too: handing the slot to a second live node would alias
+                // NodeIds (#1467).
+                if slot < d.occupied.len() && !d.occupied[slot] {
+                    chosen_slot = slot
+                    local_generation = d.generations[slot]
+                    break
+                }
+            }
+            .None => {
+                assert d.nodes.len() < MAX_SLOTS
+                let slot = d.nodes.len()
+                d.nodes.push(tombstone_node(slot, 0))
+                d.generations.push(0)
+                d.occupied.push(false)
+                chosen_slot = slot
+                local_generation = 0
+                break
+            }
+        }
+    }
+    let id = NodeId.pack(chosen_slot, d.encode_generation(local_generation))
+    d.nodes[chosen_slot] = Node {
+        id,
+        generation: local_generation,
+        parent: .None,
+        first_child: .None,
+        last_child: .None,
+        prev_sibling: .None,
+        next_sibling: .None,
+        kind: move kind,
+    }
+    d.occupied[chosen_slot] = true
+    d.live += 1
+    id
+}
+
+// Frees `slot`, dropping its payload and making the slot reusable.
+// Invalid or non-live slots are ignored so a double free or stale handle
+// cannot alias a live slot (#1467).
+pub fn Document.free_slot(mut d: Document, slot: u64) {
+    if slot >= d.nodes.len() || !d.occupied[slot] {
+        return
+    }
+    d.occupied[slot] = false
+    d.live -= 1
+    d.generations[slot] = (d.generations[slot] + 1) & GENERATION_MASK
+    // Assigning over the slot drops the removed payload immediately, which is
+    // what releases a removed subtree's memory (Rust uses mem::replace).
+    d.nodes[slot] = tombstone_node(slot, d.generations[slot])
+    d.free_list.push(slot.to_u32())
+}
+
+// Allocates a new detached node in the arena and returns its NodeId.
+pub fn Document.create_node(mut d: Document, move kind: NodeKind) -> NodeId {
+    d.alloc_slot(move kind)
+}
+
+// Convenience helper to allocate an HTML/SVG/MathML element. An HTML
+// `<template>` automatically gets its inert DocumentFragment.
+pub fn Document.create_element(
+    mut d: Document,
+    r#namespace: Namespace,
+    local_name: str,
+    attributes: Vec<Attribute>,
+) -> NodeId {
+    let name = if r#namespace == Namespace.Html {
+        ascii_lower(local_name)
+    } else {
+        local_name.clone()
+    }
+    // #1733: set_attribute enforces anti-DoS caps, but embedders may bypass it
+    // by passing a huge Vec here. Apply the same bounds on construction.
+    let capped: Vec<Attribute> = []
+    let i = 0
+    while i < attributes.len() && i < MAX_ATTRIBUTES_PER_ELEMENT {
+        capped.push(cap_attribute(attributes[i].clone()))
+        i += 1
+    }
+    let template_contents: Option<NodeId> =
+        if r#namespace == Namespace.Html && name == "template" {
+            .Some(d.create_node(move NodeKind.DocumentFragment))
+        } else {
+            .None
+        }
+    d.create_node(move NodeKind.Element(ElementData {
+        r#namespace: r#namespace,
+        prefix: .None,
+        local_name: name,
+        attributes: move capped,
+        template_contents,
+    }))
+}
+
+// Truncates an attribute value the way `create_element` does (#1733).
+priv fn cap_attribute(a: Attribute) -> Attribute {
+    let value = a.value.clone()
+    if a.value.len() > MAX_ATTRIBUTE_VALUE_BYTES {
+        while from_utf16_lossy(value.view_of()).len() > MAX_ATTRIBUTE_VALUE_BYTES {
+            if value.try_pop() is .None {
+                break
+            }
+        }
+    }
+    Attribute {
+        r#namespace: a.r#namespace,
+        prefix: a.prefix.clone(),
+        local_name: a.local_name.clone(),
+        value,
+    }
+}
+
+// Borrows a node by NodeId; traps (assertion) on an invalid handle.
+// Rust panics with a diagnostic; Blood has no catchable panic and no way to
+// attach the message, so `explain_invalid_handle` stays available for
+// diagnostics (NOTES.md).
+pub fn Document.node(d: Document, id: NodeId) -> Node {
+    match Document.slot_of(d, id) {
+        .Some(slot) => d.nodes[slot].clone(),
+        .None => {
+            let _ = Document.explain_invalid_handle(d, id)
+            assert false
+            tombstone_node(0, 0)
+        }
+    }
+}
+
+// Non-panicking fallible lookup (owned copy; NOTES.md).
+pub fn Document.try_node(d: Document, id: NodeId) -> Option<Node> {
+    match Document.slot_of(d, id) {
+        .Some(slot) => .Some(d.nodes[slot].clone()),
+        .None => .None,
+    }
+}
+
+// Rust returns `&mut Node`; Blood has no mutable views. These slot-level
+// helpers are the replacement used by the port (NOTES.md).
+pub fn Document.try_node_slot(d: Document, id: NodeId) -> Option<u64> {
+    Document.slot_of(d, id)
+}
+
+pub fn Document.explain_invalid_handle(d: Document, id: NodeId) -> str {
+    let slot = id.index()
+    if slot >= d.nodes.len() {
+        return "slot ${slot} is out of range (arena has ${d.nodes.len()} slots)"
+    }
+    if !d.occupied[slot] {
+        return "slot ${slot} was freed (generation ${id.generation()}); the handle is stale"
+    }
+    "slot ${slot} has generation ${d.nodes[slot].id.generation()}, not ${id.generation()} (stale or foreign handle; this arena seed is ${d.generation_seed})"
+}
+
+// --- link readers ----------------------------------------------------------
+//
+// Rust's callers borrow `&Node`; these read one Copy field after the same
+// validity check, without cloning the whole payload.
+
+pub fn Document.parent_of(d: Document, id: NodeId) -> Option<NodeId> {
+    match Document.slot_of(d, id) {
+        .Some(slot) => d.nodes[slot].parent,
+        .None => .None,
+    }
+}
+
+pub fn Document.first_child_of(d: Document, id: NodeId) -> Option<NodeId> {
+    match Document.slot_of(d, id) {
+        .Some(slot) => d.nodes[slot].first_child,
+        .None => .None,
+    }
+}
+
+pub fn Document.last_child_of(d: Document, id: NodeId) -> Option<NodeId> {
+    match Document.slot_of(d, id) {
+        .Some(slot) => d.nodes[slot].last_child,
+        .None => .None,
+    }
+}
+
+pub fn Document.prev_sibling_of(d: Document, id: NodeId) -> Option<NodeId> {
+    match Document.slot_of(d, id) {
+        .Some(slot) => d.nodes[slot].prev_sibling,
+        .None => .None,
+    }
+}
+
+pub fn Document.next_sibling_of(d: Document, id: NodeId) -> Option<NodeId> {
+    match Document.slot_of(d, id) {
+        .Some(slot) => d.nodes[slot].next_sibling,
+        .None => .None,
+    }
+}
+
+// Owned copy of the node's kind.
+pub fn Document.kind_of(d: Document, id: NodeId) -> Option<NodeKind> {
+    match Document.slot_of(d, id) {
+        .Some(slot) => .Some(d.nodes[slot].kind.clone()),
+        .None => .None,
+    }
+}
+
+// Sets the inert contents fragment of an element node (Rust mutates through
+// `as_element_mut`, which Blood cannot express; NOTES.md).
+pub fn Document.set_template_contents(mut d: Document, id: NodeId, contents: Option<NodeId>) {
+    match Document.slot_of(d, id) {
+        .Some(slot) => match d.nodes[slot].kind {
+            .Element(_) => {
+                let kind = d.nodes[slot].kind.clone()
+                match kind {
+                    .Element(element) => {
+                        element.template_contents = contents
+                        d.nodes[slot].kind = .Element(element)
+                    }
+                    _ => {}
+                }
+            }
+            _ => {}
+        },
+        .None => {}
+    }
+}
+
+// `ElementData::set_attribute` applied to a node inside the document
+// (Rust reaches it through `node_mut().as_element_mut()`; NOTES.md).
+pub fn Document.set_attribute_on(
+    mut d: Document,
+    node_id: NodeId,
+    move attr: Attribute,
+    overwrite: bool,
+) -> bool {
+    let slot = match Document.slot_of(d, node_id) {
+        .Some(slot) => slot,
+        .None => return false,
+    }
+    let kind = d.nodes[slot].kind.clone()
+    match kind {
+        .Element(element) => {
+            let ok = element.set_attribute(move attr, overwrite)
+            d.nodes[slot].kind = .Element(element)
+            ok
+        }
+        _ => false,
+    }
+}
+
+// `ElementData::remove_attribute` applied to a node inside the document
+// (Rust reaches it through `node_mut().as_element_mut()`; NOTES.md).
+pub fn Document.remove_attribute_from(
+    mut d: Document,
+    node_id: NodeId,
+    name: str,
+) -> Option<str> {
+    let slot = match Document.slot_of(d, node_id) {
+        .Some(slot) => slot,
+        .None => return .None,
+    }
+    let kind = d.nodes[slot].kind.clone()
+    match kind {
+        .Element(element) => {
+            let removed = element.remove_attribute(name)
+            d.nodes[slot].kind = .Element(element)
+            removed
+        }
+        _ => .None,
+    }
+}

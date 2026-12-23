@@ -1,0 +1,243 @@
+namespace js
+
+// Environments, scopes and hoisting.
+//
+// Frames form an arena: a frame is a parent link plus name/value bindings.
+// Every block, loop header and function call pushes a frame; frames are never
+// reclaimed (no GC yet), so closures keep working by holding a frame id.
+//
+// `function_scope` marks the global frame and function call frames. `var`
+// declarations and function declarations hoist to the nearest function scope;
+// `let`/`const` stay in the block frame they are declared in.
+
+struct Frame {
+    parent: u64,
+    vars: Vec<Binding>,
+    function_scope: bool,
+}
+
+struct Binding {
+    name: str,
+    value: Value,
+}
+
+fn Interp.push_frame(mut ix: Interp, parent: u64, function_scope: bool) -> u64 {
+    ix.frames.push(Frame { parent, vars: [], function_scope })
+    ix.frames.len() - 1
+}
+
+// Nearest enclosing function (or global) frame.
+fn Interp.var_frame(ix: Interp) -> u64 {
+    let id = ix.current
+    while !ix.frames[id].function_scope {
+        if id == 0 {
+            break
+        }
+        id = ix.frames[id].parent
+    }
+    id
+}
+
+fn Interp.find(ix: Interp, name: str) -> Option<(u64, u64)> {
+    let id = ix.current
+    while true {
+        for i in 0..ix.frames[id].vars.len() {
+            if ix.frames[id].vars[i].name == name {
+                return Option.Some((id, i))
+            }
+        }
+        if id == 0 {
+            break
+        }
+        id = ix.frames[id].parent
+    }
+    Option.None
+}
+
+fn Interp.lookup(ix: Interp, name: str) -> Value {
+    match ix.find(name) {
+        .Some((id, i)) => ix.frames[id].vars[i].value.clone(),
+        .None => Value.Undefined,
+    }
+}
+
+// Define in the current frame (block-scoped let/const, parameters, catch).
+fn Interp.define(mut ix: Interp, name: str, move value: Value) {
+    let id = ix.current
+    let at: Option<u64> = Option.None
+    for i in 0..ix.frames[id].vars.len() {
+        if ix.frames[id].vars[i].name == name {
+            at = Option.Some(i)
+        }
+    }
+    if at is .Some(i) {
+        ix.frames[id].vars[i].value = value
+    } else {
+        ix.frames[id].vars.push(Binding { name: name.clone(), value })
+    }
+}
+
+// Define in the nearest function scope, replacing an existing binding.
+fn Interp.declare_var(mut ix: Interp, name: str, move value: Value) {
+    let id = ix.var_frame()
+    for i in 0..ix.frames[id].vars.len() {
+        if ix.frames[id].vars[i].name == name {
+            ix.frames[id].vars[i].value = value
+            return
+        }
+    }
+    ix.frames[id].vars.push(Binding { name: name.clone(), value })
+}
+
+// Hoisted `var` name: undefined only when nothing bound it yet.
+fn Interp.declare_var_name(mut ix: Interp, name: str) {
+    let id = ix.var_frame()
+    for i in 0..ix.frames[id].vars.len() {
+        if ix.frames[id].vars[i].name == name {
+            return
+        }
+    }
+    ix.frames[id].vars.push(Binding { name: name.clone(), value: Value.Undefined })
+}
+
+fn Interp.assign(mut ix: Interp, name: str, move value: Value) {
+    let at = ix.find(name)
+    if at is .Some(pair) {
+        let id = pair.0
+        let idx = pair.1
+        ix.frames[id].vars[idx].value = value
+    } else {
+        ix.frames[0].vars.push(Binding { name: name.clone(), value })
+    }
+}
+
+// Fresh frame with a copy of `from`'s bindings, chained to the same parent.
+// Used for per-iteration `for (let ...)` environments.
+fn Interp.copy_frame(mut ix: Interp, from: u64) -> u64 {
+    let parent = ix.frames[from].parent
+    let vars: Vec<Binding> = []
+    for i in 0..ix.frames[from].vars.len() {
+        vars.push(ix.frames[from].vars[i].clone())
+    }
+    ix.frames.push(Frame { parent, vars, function_scope: false })
+    ix.frames.len() - 1
+}
+
+// --- hoisting -------------------------------------------------------------
+
+// Declare every `var` and function declaration reachable in this function
+// body (not inside nested functions) before it runs.
+fn Interp.hoist(mut ix: Interp, stmts: Vec<Stmt>) {
+    for i in 0..stmts.len() {
+        ix.hoist_stmt(stmts[i].clone())
+    }
+}
+
+fn Interp.hoist_stmt(mut ix: Interp, move stmt: Stmt) {
+    match move stmt {
+        .Var(name, _, lexical) => {
+            if !lexical {
+                ix.declare_var_name(name)
+            }
+        },
+        .Destructure { names, init: _, from_object: _, lexical, rest: _ } => {
+            if !lexical {
+                for i in 0..names.len() {
+                    ix.declare_var_name(names[i].clone())
+                }
+            }
+        },
+        .FuncDecl(name, params, body) => {
+            let f = ix.make_function(params, body, name.clone())
+            ix.declare_var(name, f)
+        },
+        .Block(inner) => ix.hoist(inner),
+        .If(_, then_s, else_s) => {
+            ix.hoist(then_s)
+            ix.hoist(else_s)
+        },
+        .While(_, body) => ix.hoist(body),
+        .DoWhile(body, _) => ix.hoist(body),
+        .For { init, cond: _, step: _, body } => {
+            match init {
+                .Some(s) => ix.hoist_stmt(s),
+                .None => {},
+            }
+            ix.hoist(body)
+        },
+        .ForIn { name, iterable: _, body, is_of: _, declare, lexical } => {
+            if declare && !lexical {
+                ix.declare_var_name(name)
+            }
+            ix.hoist(body)
+        },
+        .Switch(_, cases) => {
+            for i in 0..cases.len() {
+                ix.hoist(cases[i].body.clone())
+            }
+        },
+        .Try { block, param: _, handler, finalizer } => {
+            ix.hoist(block)
+            ix.hoist(handler)
+            match finalizer {
+                .Some(fin) => ix.hoist(fin),
+                .None => {},
+            }
+        },
+        _ => {},
+    }
+}
+
+// --- block execution ------------------------------------------------------
+
+// Run a function body or the program: the caller's frame already is the
+// function scope, so no extra frame is pushed (let bindings and hoisted
+// functions then share one environment, as in JavaScript).
+pub fn Interp.exec_body(mut ix: Interp, move stmts: Vec<Stmt>) -> Flow fails { JsError } {
+    ix.exec_block_flat(stmts)?
+}
+
+// Run statements in a fresh block frame, restoring the caller's frame even
+// when a statement returns, breaks or throws. Function declarations directly
+// in the block are hoisted into it at entry, so they see the block's lets.
+pub fn Interp.exec_block(mut ix: Interp, move stmts: Vec<Stmt>) -> Flow fails { JsError } {
+    let caller = ix.current
+    let id = ix.push_frame(caller, false)
+    ix.current = id
+    let outcome: Outcome = try {
+        ix.hoist_block_functions(stmts.clone())
+        Outcome.Flow(ix.exec_block_flat(stmts)?)
+    } catch {
+        JsError.Thrown { value } => Outcome.Thrown(value),
+    }
+    ix.current = caller
+    match outcome {
+        .Flow(f) => f,
+        .Thrown(v) => fail JsError.Thrown { value: v },
+    }
+}
+
+fn Interp.hoist_block_functions(mut ix: Interp, stmts: Vec<Stmt>) {
+    for i in 0..stmts.len() {
+        match stmts[i].clone() {
+            .FuncDecl(name, params, body) => {
+                let f = ix.make_function(params, body, name.clone())
+                ix.define(name, f)
+            },
+            _ => {},
+        }
+    }
+}
+
+fn Interp.exec_block_flat(mut ix: Interp, move stmts: Vec<Stmt>) -> Flow fails { JsError } {
+    for s in move stmts {
+        let flow = ix.exec(s)?
+        match move flow {
+            .Normal => {},
+            .Return(v) => return Flow.Return(v),
+            .Break => return Flow.Break,
+            .Continue => return Flow.Continue,
+        }
+    }
+    Flow.Normal
+}

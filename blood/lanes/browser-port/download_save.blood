@@ -1,0 +1,339 @@
+namespace megi_browser
+
+// Download writing: PNG/HTML/image exporters over the filesystem capability.
+// Ported from crates/browser/src/download/save.rs.
+//
+// `std.sys.Fs` exposes read/write/exists/make_dir_all/remove/list but no
+// `OpenOptions::create_new`, `rename` or metadata. The oracle's atomic
+// temporary+rename protocol and its 0600 mode are therefore a platform seam:
+// this lane writes the target directly and keeps the unique-temporary name
+// computation as a pure, tested helper for the platform layer to use.
+
+// Error text of an exporter failure (`Result<_, String>` in the oracle).
+@derive(Eq)
+pub enum DownloadError {
+    Message(str),
+}
+
+pub fn DownloadError.describe(e: DownloadError) -> str {
+    match e {
+        .Message(message) => message,
+    }
+}
+
+impl std.Show for DownloadError {
+    fn show(x: Self, mut s: str) {
+        s.push(DownloadError.describe(x))
+    }
+}
+
+fn fail_download(message: str) -> DownloadError {
+    DownloadError.Message(message)
+}
+
+// ASCII case-insensitive prefix test (Rust `str::to_ascii_lowercase().starts_with`).
+fn starts_with_ignore_ascii_case(text: str, prefix: str) -> bool {
+    if text.len() < prefix.len() {
+        return false
+    }
+    std.text.eq_ignore_ascii_case(text[0..prefix.len()].clone(), prefix)
+}
+
+// Writes `bytes` to `path`, creating parent directories. Returns the byte count.
+//
+// The oracle writes a unique sibling temporary with `create_new` and renames it
+// atomically; `std.sys.Fs` has no rename, so this is the direct-write half
+// (NOTES.md).
+pub fn write_atomic(path: str, bytes: Vec<u8>) -> u64 needs { std.sys.Fs } fails { std.sys.IoError } {
+    let parent = path_parent(path.clone())
+    if parent != "" {
+        std.sys.Fs.make_dir_all(parent)?
+    }
+    let written = bytes.len()
+    std.sys.Fs.write(path, bytes)?
+    written
+}
+
+// Returns a unique sibling temporary path for `path` (same filesystem, so a
+// future rename stays atomic).
+//
+// The oracle draws the process id, the wall clock and a process-wide counter
+// from ambient state. Blood has no global mutable state and a pure function
+// has no clock, so the caller supplies them; the shape of the name is
+// unchanged: `.<name>.<pid>.<nanos>.<counter>.tmp`.
+pub fn unique_temporary_path(path: str, pid: u64, nanos: u64, counter: u64) -> str {
+    let name = path_file_name(path.clone())
+    if name == "" {
+        name = "download".clone()
+    }
+    path_with_file_name(path, ".${name}.${pid}.${nanos}.${counter}.tmp")
+}
+
+fn starts_with_bytes(bytes: [u8], prefix: [u8]) -> bool {
+    if bytes.len() < prefix.len() {
+        return false
+    }
+    let i: u64 = 0
+    while i < prefix.len() {
+        if bytes[i] != prefix[i] {
+            return false
+        }
+        i += 1
+    }
+    true
+}
+
+fn bytes_equal_at(bytes: [u8], at: u64, expected: [u8]) -> bool {
+    if at + expected.len() > bytes.len() {
+        return false
+    }
+    let i: u64 = 0
+    while i < expected.len() {
+        if bytes[at + i] != expected[i] {
+            return false
+        }
+        i += 1
+    }
+    true
+}
+
+// Infers a download extension from image bytes (magic) or the URL path.
+pub fn image_extension(bytes: [u8], url: megi_net.Url) -> str {
+    if starts_with_bytes(bytes.clone(), [0x89, 80, 78, 71]) {
+        return "png"
+    }
+    if starts_with_bytes(bytes.clone(), [0xFF, 0xD8, 0xFF]) {
+        return "jpg"
+    }
+    if starts_with_bytes(bytes.clone(), [71, 73, 70, 56]) {
+        return "gif"
+    }
+    if bytes.len() > 12
+        && bytes_equal_at(bytes.clone(), 0, [82, 73, 70, 70])
+        && bytes_equal_at(bytes.clone(), 8, [87, 69, 66, 80])
+    {
+        return "webp"
+    }
+    if starts_with_bytes(bytes.clone(), [60, 115, 118, 103])
+        || starts_with_bytes(bytes.clone(), [60, 63, 120, 109, 108])
+    {
+        return "svg"
+    }
+    let path = std.text.lower(url.as_str())
+    for extension in ["png", "jpg", "jpeg", "gif", "webp", "svg", "bmp", "ico"] {
+        if path.ends_with(".${extension}") {
+            if extension == "jpeg" {
+                return "jpg"
+            }
+            return extension
+        }
+    }
+    "img"
+}
+
+// Saves PNG bytes produced by the render pipeline as a download, without re-encoding.
+pub fn save_png(
+    dir: str,
+    url: megi_net.Url,
+    png: Vec<u8>,
+) -> SavedDownload needs { std.sys.Fs } fails { std.sys.IoError, DownloadError } {
+    if !is_png(png.clone()) {
+        fail fail_download("not a PNG image (missing signature)")
+    }
+    std.sys.Fs.make_dir_all(dir.clone())?
+    let path = next_download_path(dir, url, DownloadKind.Png.extension())?
+    let bytes = write_atomic(path.clone(), png)?
+    SavedDownload { path, bytes, kind: DownloadKind.Png }
+}
+
+// Saves fetched image bytes as a download `megi-<host>-<n>.<ext>` (no re-encode).
+pub fn save_image(
+    dir: str,
+    url: megi_net.Url,
+    bytes: Vec<u8>,
+) -> SavedDownload needs { std.sys.Fs } fails { std.sys.IoError, DownloadError } {
+    if bytes.len() == 0 {
+        fail fail_download("the image resource is empty")
+    }
+    std.sys.Fs.make_dir_all(dir.clone())?
+    let extension = image_extension(bytes.clone(), url.clone())
+    let path = next_download_path(dir, url, extension)?
+    let written = write_atomic(path.clone(), bytes)?
+    SavedDownload { path, bytes: written, kind: DownloadKind.Image }
+}
+
+// Serializes a DOM as a complete HTML document (doctype prepended when missing).
+pub fn serialize_document(document: megi_core.Document) -> str {
+    let html = megi_html.serialize_html(document)
+    let trimmed = html.trim_start()
+    if !starts_with_ignore_ascii_case(trimmed, "<!doctype") {
+        let with_doctype = "<!DOCTYPE html>\n"
+        with_doctype.push(html)
+        return with_doctype
+    }
+    html
+}
+
+// Writes rendered PNG bytes to an explicit path (`--save-png`), without re-encoding.
+pub fn write_png_bytes_to(
+    path: str,
+    png: Vec<u8>,
+) -> u64 needs { std.sys.Fs } fails { std.sys.IoError, DownloadError } {
+    if !is_png(png.clone()) {
+        fail fail_download("not a PNG image (missing signature)")
+    }
+    write_atomic(path, png)
+}
+
+// Writes the serialized DOM (doctype included) to an explicit path (`--save-html`).
+pub fn write_html_to(
+    path: str,
+    document: megi_core.Document,
+) -> u64 needs { std.sys.Fs } fails { std.sys.IoError } {
+    let html = serialize_document(document)
+    write_atomic(path, std.bytes.of_str(html))
+}
+
+// Saves the rendered DOM as an HTML download (the serializer includes the doctype).
+pub fn save_html(
+    dir: str,
+    url: megi_net.Url,
+    document: megi_core.Document,
+) -> SavedDownload needs { std.sys.Fs } fails { std.sys.IoError, DownloadError } {
+    std.sys.Fs.make_dir_all(dir.clone())?
+    let path = next_download_path(dir, url, DownloadKind.Html.extension())?
+    let html = serialize_document(document)
+    if html == "" {
+        fail fail_download("HTML serializer returned an empty document")
+    }
+    let bytes = write_atomic(path.clone(), std.bytes.of_str(html))?
+    SavedDownload { path, bytes, kind: DownloadKind.Html }
+}
+
+// Returns the PNG signature check used by tests/docs.
+pub fn is_png(bytes: [u8]) -> bool {
+    starts_with_bytes(bytes, [0x89, 80, 78, 71, 0x0D, 0x0A, 0x1A, 0x0A])
+}
+
+test "image extension follows magic bytes then the URL path" {
+    let url = test_url("https://example.com/photo")
+    assert image_extension([0x89, 80, 78, 71], url.clone()) == "png"
+    assert image_extension([0xFF, 0xD8, 0xFF, 0], url.clone()) == "jpg"
+    assert image_extension([71, 73, 70, 56], url.clone()) == "gif"
+    assert image_extension([82, 73, 70, 70, 0, 0, 0, 0, 87, 69, 66, 80, 0], url.clone()) == "webp"
+    assert image_extension([60, 115, 118, 103], url.clone()) == "svg"
+    assert image_extension([], test_url("https://example.com/a.JPEG")) == "jpg"
+    assert image_extension([], test_url("https://example.com/a.ico")) == "ico"
+    assert image_extension([], url) == "img"
+}
+
+test "png download is deterministic and leaves no legacy tmp" {
+    provide { std.sys.MemFs } {
+        let dir = "/tmp/megi-download-png"
+        let url = test_url("https://example.com/")
+        let png: Vec<u8> = [0x89, 80, 78, 71, 0x0D, 0x0A, 0x1A, 0x0A, 1, 2, 3]
+        let first = save_png(dir.clone(), url.clone(), png.clone())?
+        assert std.sys.Fs.exists(first.path.clone())?
+        assert first.kind == DownloadKind.Png
+        let bytes = std.sys.Fs.read(first.path.clone())?
+        assert is_png(bytes.clone())
+        assert bytes.len() == first.bytes
+        // Deterministic output: same frame -> identical file (different name is fine).
+        let second = save_png(dir.clone(), url, png.clone())?
+        assert second.path != first.path
+        assert std.sys.Fs.read(second.path.clone())? == bytes
+        assert first.notice().contains("saved png")
+    }
+}
+
+test "html download contains doctype and title" {
+    provide { std.sys.MemFs } {
+        let dir = "/tmp/megi-download-html"
+        let document = megi_html.parse_document(
+            "<title>Download Page</title><h1>hello</h1>",
+            true,
+        )
+        let saved = save_html(dir.clone(), test_url("file:///tmp/page.html"), document)?
+        let html = std.text.from_utf8(std.sys.Fs.read(saved.path.clone())?) ?? ""
+        assert starts_with_ignore_ascii_case(html.trim_start(), "<!doctype")
+        assert html.contains("<title>Download Page</title>")
+        assert html.contains("<h1>hello</h1>")
+        assert saved.bytes == html.len()
+    }
+}
+
+test "invalid frames return errors" {
+    provide { std.sys.MemFs } {
+        let dir = "/tmp/megi-download-errors"
+        let url = test_url("https://example.com/")
+        assert (try save_png(dir.clone(), url.clone(), [])).is_err()
+        assert (try save_png(dir, url, [110, 111, 116])).is_err()
+    }
+}
+
+test "explicit path writers include doctype and png signature" {
+    provide { std.sys.MemFs } {
+        let dir = "/tmp/megi-download-writers"
+        std.sys.Fs.make_dir_all(dir.clone())?
+        let png: Vec<u8> = [0x89, 80, 78, 71, 0x0D, 0x0A, 0x1A, 0x0A, 7]
+        let png_path = path_join(dir.clone(), "explicit.png")
+        let bytes = write_png_bytes_to(png_path.clone(), png.clone())?
+        let read_back = std.sys.Fs.read(png_path.clone())?
+        assert bytes == read_back.len()
+        assert is_png(read_back)
+        let html_path = path_join(dir, "explicit.html")
+        let document = megi_html.parse_document("<title>Download Page</title>", true)
+        let html_bytes = write_html_to(html_path.clone(), document)?
+        let html = std.text.from_utf8(std.sys.Fs.read(html_path)?) ?? ""
+        assert html_bytes == html.len()
+        assert starts_with_ignore_ascii_case(html, "<!doctype")
+        assert html.contains("Download Page")
+    }
+}
+
+test "saved png is byte identical" {
+    provide { std.sys.MemFs } {
+        let dir = "/tmp/megi-download-passthrough"
+        let png: Vec<u8> = [0x89, 80, 78, 71, 0x0D, 0x0A, 0x1A, 0x0A, 9, 9]
+        let saved = save_png(dir.clone(), test_url("https://example.com/"), png.clone())?
+        assert std.sys.Fs.read(saved.path.clone())? == png
+    }
+}
+
+test "image downloads infer extension and keep bytes" {
+    provide { std.sys.MemFs } {
+        let dir = "/tmp/megi-download-save-image"
+        let png_bytes: Vec<u8> = [0x89, 80, 78, 71, 0x0D, 0x0A, 0x1A, 0x0A, 0, 1]
+        let saved = save_image(dir.clone(), test_url("https://example.com/pic"), png_bytes.clone())?
+        assert saved.kind == DownloadKind.Image
+        assert saved.path.ends_with(".png")
+        assert std.sys.Fs.read(saved.path.clone())? == png_bytes
+        let jpeg: Vec<u8> = [0xFF, 0xD8, 0xFF, 0]
+        let saved_jpeg = save_image(dir.clone(), test_url("https://example.com/photo"), jpeg)?
+        assert saved_jpeg.path.ends_with(".jpg")
+        assert (try save_image(dir, test_url("https://example.com/x"), [])).is_err()
+    }
+}
+
+test "unique temporary paths are distinct per call" {
+    let target = "/tmp/megi-dl/out.bin"
+    let first = unique_temporary_path(target, 7, 100, 0)
+    let second = unique_temporary_path(target, 7, 100, 1)
+    assert first != second
+    assert first != path_with_file_name(target, ".out.bin.tmp")
+    assert path_file_name(first.clone()).starts_with(".out.bin.7.100.")
+}
+
+test "download names are unique and sanitized" {
+    provide { std.sys.MemFs } {
+        let dir = "/tmp/megi-download-progress-naming"
+        let url = test_url("https://example.com/some image.PNG?x=1")
+        let png: Vec<u8> = [0x89, 80, 78, 71, 0x0D, 0x0A, 0x1A, 0x0A]
+        let first = save_image(dir.clone(), url.clone(), png.clone())?
+        let second = save_image(dir, url, png)?
+        assert first.path != second.path
+        assert first.path.contains("megi-example")
+    }
+}
+
+// Test-only URL parse helper: a failure traps, exactly like `.expect` in the oracle.

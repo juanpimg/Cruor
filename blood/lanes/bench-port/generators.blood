@@ -1,0 +1,285 @@
+namespace megi_bench
+
+// Deterministic synthetic workload generators.
+// Ported from crates/bench/src/generators.rs.
+//
+// Every generator is a pure function of its size argument: no randomness, no
+// clock, no environment. Two runs with the same `--scale` therefore parse the
+// exact same byte stream, which makes the benchmark numbers comparable across
+// machines and commits.
+//
+// The sizes are intentionally generous: the benchmark measures *engine* cost,
+// not fixture construction. Callers build the fixtures once (outside the timed
+// loop) and scale them through `scale`.
+
+// Fixed lorem-ipsum sentence used by the realistic document generator.
+priv const LOREM: str = "Lorem ipsum dolor sit amet, consectetur adipiscing elit, sed do eiusmod tempor incididunt ut labore et dolore magna aliqua. Ut enim ad minim veniam, quis nostrud exercitation ullamco laboris nisi ut aliquip ex ea commodo consequat. "
+
+// Fixed vocabulary used by the font benchmarks (deterministic, ASCII only).
+// The Rust oracle gates this behind `feature = "fonts"`; Blood has no feature
+// gates, so it is always compiled (NOTES.md).
+priv const WORDS: [str; 12] = [
+    "the",
+    "quick",
+    "brown",
+    "fox",
+    "jumps",
+    "over",
+    "lazy",
+    "dog",
+    "megi",
+    "renders",
+    "typography",
+    "benchmark",
+]
+
+// Applies the `--scale` factor to a base count, never returning zero.
+pub fn scale(base: u64, factor: f64) -> u64 {
+    let scaled = base.to_f64() * factor
+    let rounded = if scaled < 0.0 {
+        0.0 - floor_num(0.0 - scaled + 0.5)
+    } else {
+        floor_num(scaled + 0.5)
+    }
+    if rounded < 1.0 { 1 } else { rounded.to_i64().to_u64() }
+}
+
+// A generated "realistic" page plus the statistics reported in the table.
+pub struct RealisticDocument {
+    pub html: str,
+    pub sections: u64,
+    pub style_rules: u64,
+}
+
+// Generates a realistic multi-section article page of at least `target_bytes`.
+//
+// The page mixes headings, paragraphs, inline formatting, links, unordered
+// lists and tables, and embeds an author stylesheet (CSS rules) so downstream
+// style resolution and layout have non-trivial input.
+pub fn realistic_document(target_bytes: u64) -> RealisticDocument {
+    let html: str = ""
+    html.push("<!DOCTYPE html>\n<html lang=\"en\">\n<head>\n<meta charset=\"utf-8\">\n")
+    html.push("<title>Megi benchmark document</title>\n<style>\n")
+    let style_rules: u64 = 0
+    for i in 0..128 {
+        html.push(".card-")
+        std.text.push_u64(mut html, i)
+        html.push(" { color: #")
+        html.push(hex2(i % 251))
+        html.push(hex2((i * 7) % 251))
+        html.push(hex2((i * 13) % 251))
+        html.push("; padding: ")
+        std.text.push_u64(mut html, 2 + i % 11)
+        html.push("px; margin: ")
+        std.text.push_u64(mut html, 1 + i % 7)
+        html.push("px; }\n")
+        style_rules += 1
+    }
+    for tag in ["body", "h1", "h2", "p", "li", "td", "a"] {
+        html.push(tag)
+        html.push(" { line-height: 1.4; }\n")
+        style_rules += 1
+    }
+    html.push("</style>\n</head>\n<body>\n<div id=\"app\" class=\"app\">\n")
+
+    let sections: u64 = 0
+    while html.len() < target_bytes {
+        let i = sections
+        html.push("<section id=\"section-")
+        std.text.push_u64(mut html, i)
+        html.push("\" class=\"card-")
+        std.text.push_u64(mut html, i % 128)
+        html.push("\">\n")
+        html.push("<h2>Section ")
+        std.text.push_u64(mut html, i)
+        html.push("</h2>\n")
+        html.push("<p>")
+        html.push(LOREM)
+        html.push(LOREM)
+        html.push("</p>\n")
+        html.push("<p>Mixed <b>bold</b>, <i>italic</i> and <a href=\"/page/")
+        std.text.push_u64(mut html, i)
+        html.push("\">link ")
+        std.text.push_u64(mut html, i)
+        html.push("</a> content.</p>\n")
+        html.push("<ul>\n")
+        for item in 0..5 {
+            html.push("<li>Item ")
+            std.text.push_u64(mut html, item)
+            html.push(" of section ")
+            std.text.push_u64(mut html, i)
+            html.push("</li>\n")
+        }
+        html.push("</ul>\n<table>\n")
+        for row in 0..3 {
+            html.push("<tr>")
+            for cell in 0..3 {
+                html.push("<td>r")
+                std.text.push_u64(mut html, row)
+                html.push("c")
+                std.text.push_u64(mut html, cell)
+                html.push("-")
+                std.text.push_u64(mut html, i)
+                html.push("</td>")
+            }
+            html.push("</tr>\n")
+        }
+        html.push("</table>\n</section>\n")
+        sections += 1
+    }
+    html.push("</div>\n</body>\n</html>\n")
+    RealisticDocument { html, sections, style_rules }
+}
+
+// `<div>` nested `depth` levels deep, with a single text node at the bottom.
+pub fn nested_divs(depth: u64) -> str {
+    let html: str = ""
+    html.push("<!DOCTYPE html><html><body>")
+    for _ in 0..depth {
+        html.push("<div>")
+    }
+    html.push("x")
+    for _ in 0..depth {
+        html.push("</div>")
+    }
+    html.push("</body></html>")
+    html
+}
+
+// One paragraph followed by `count` stray `</p>` end tags.
+pub fn massive_end_p(count: u64) -> str {
+    let html: str = ""
+    html.push("<!DOCTYPE html><html><body><p>text")
+    for _ in 0..count {
+        html.push("</p>")
+    }
+    html.push("</body></html>")
+    html
+}
+
+// `count` misnested `<b><i><u>` blocks; every close exercises the adoption agency.
+pub fn massive_formatting(count: u64) -> str {
+    let html: str = ""
+    html.push("<!DOCTYPE html><html><body>")
+    for _ in 0..count {
+        html.push("<b><i><u>text</b></i></u>")
+    }
+    html.push("</body></html>")
+    html
+}
+
+// A single element carrying `count` distinct attributes.
+pub fn tag_with_attributes(count: u64) -> str {
+    let html: str = ""
+    html.push("<!DOCTYPE html><html><body><div")
+    for i in 0..count {
+        html.push(" a")
+        std.text.push_u64(mut html, i)
+        html.push("=\"v")
+        std.text.push_u64(mut html, i)
+        html.push("\"")
+    }
+    html.push(">x</div></body></html>")
+    html
+}
+
+// A pretty-printed (heavily indented) document with `blocks` repeated blocks.
+pub fn pretty_printed(blocks: u64) -> str {
+    let html: str = ""
+    html.push("<!DOCTYPE html>\n<html>\n  <head>\n    <title>Pretty</title>\n  </head>\n  <body>\n")
+    for i in 0..blocks {
+        html.push("    <div class=\"block\" id=\"block-")
+        std.text.push_u64(mut html, i)
+        html.push("\">\n      <h3>Block ")
+        std.text.push_u64(mut html, i)
+        html.push("</h3>\n      <p>Some text for block ")
+        std.text.push_u64(mut html, i)
+        html.push(".</p>\n    </div>\n")
+    }
+    html.push("  </body>\n</html>\n")
+    html
+}
+
+// A flat document with approximately `target_elements` elements.
+//
+// Layout: `<div class="item cN" id="eI"><span class="label sM">text</span></div>`
+// repeated inside a single `#app` container. Two elements per group, plus the
+// `html`/`head`/`title`/`body`/`#app` wrappers.
+pub fn element_document(target_elements: u64) -> str {
+    let groups = target_elements / 2
+    if groups == 0 {
+        groups = 1
+    }
+    let html: str = ""
+    html.push("<!DOCTYPE html><html><head><title>Elements</title></head><body><div id=\"app\" class=\"app\">")
+    for i in 0..groups {
+        html.push("<div class=\"item c")
+        std.text.push_u64(mut html, i % 64)
+        html.push("\" id=\"e")
+        std.text.push_u64(mut html, i)
+        html.push("\"><span class=\"label s")
+        std.text.push_u64(mut html, i % 16)
+        html.push("\">text ")
+        std.text.push_u64(mut html, i)
+        html.push("</span></div>")
+    }
+    html.push("</div></body></html>")
+    html
+}
+
+// Element nodes produced by `element_document`: the parser sees exactly
+// html/head/title/body/#app plus the two elements of every group. The Rust
+// oracle parses the markup and counts the tree; the formula lets the lane
+// report the same count without a parser (NOTES.md).
+pub fn element_document_element_count(target_elements: u64) -> u64 {
+    let groups = target_elements / 2
+    if groups == 0 {
+        groups = 1
+    }
+    groups * 2 + 5
+}
+
+// Deterministic list of `count` words for text measurement / shaping.
+pub fn words(count: u64) -> Vec<str> {
+    let out = Vec.new<str>()
+    for i in 0..count {
+        let text: str = ""
+        text.push(WORDS[i % WORDS.len()])
+        std.text.push_u64(mut text, i % 97)
+        out.push(text)
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Default workload sizes (before `--scale` is applied).
+// ---------------------------------------------------------------------------
+
+// Target size of the "realistic" HTML page (~1 MiB).
+pub const REALISTIC_TARGET_BYTES: u64 = 1048576
+// Nesting depths measured by the adversarial `<div>` benchmark.
+pub const NESTED_DEPTHS: [u64; 3] = [10000, 32000, 64000]
+// Number of trailing `</p>` tags in the stray-end-tag benchmark.
+pub const END_P_TAGS: u64 = 100000
+// Number of misnested `<b><i><u>` blocks in the formatting benchmark.
+pub const FORMATTING_BLOCKS: u64 = 10000
+// Number of attributes attached to a single element.
+pub const ATTRIBUTE_COUNT: u64 = 40000
+// Number of pretty-printed blocks in the formatting-preserving benchmark.
+pub const PRETTY_BLOCKS: u64 = 5000
+// Number of rules in the CSS parse benchmark.
+pub const CSS_RULES: u64 = 10000
+// Element counts used by the style-resolution benchmarks.
+pub const STYLE_NODES: [u64; 2] = [2000, 10000]
+// Element count used by the selector-matching benchmarks.
+pub const SELECTOR_NODES: u64 = 10000
+// Number of gradient boxes used by the E2E gradients pipeline row.
+pub const GRADIENT_BOXES: u64 = 60
+// Element count used by the E2E custom-properties/`calc()` row.
+pub const VARS_CALC_NODES: u64 = 10000
+// Number of rounded/clipped boxes used by the E2E clipping paint row.
+pub const CLIPPING_BOXES: u64 = 48
+// Word count used by the optional font benchmarks.
+pub const FONT_WORDS: u64 = 1000
+// Target size of the sticky/text-transform layout fixture (~1 MiB).
+pub const STICKY_TEXT_TARGET_BYTES: u64 = 1048576

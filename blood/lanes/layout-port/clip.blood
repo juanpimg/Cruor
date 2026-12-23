@@ -1,0 +1,172 @@
+namespace megi_layout
+
+// Rectangular clip stack (pure geometry).
+//
+// A ClipRect is the half-open span [x, x+w) x [y, y+h): the left/top edges are
+// inside and the right/bottom edges are outside.  w and h are unsigned, so a
+// rect is empty exactly when w == 0 or h == 0; every empty result is
+// canonicalised to (0, 0, 0, 0).  Coordinates are signed: negative x/y are
+// fully supported.
+//
+// A ClipStack holds rects where each entry is already the intersection of
+// everything below it.  An empty stack means "no clipping", i.e. the whole
+// canvas.  ClipRect cannot express an unbounded rect with a u64 width, so
+// clip_top on an empty stack returns the maximal representable sentinel
+// (clip_full) while clip_contains treats the empty stack as truly unbounded.
+//
+// Intersections never form x + w or y + h: a signed origin plus an unsigned
+// length can overflow i64, so widths come from the per-rect remainders of the
+// common start (clip_remaining), which are exact in u64.
+
+@derive(Copy, Eq)
+pub struct ClipRect {
+    pub x: i64,
+    pub y: i64,
+    pub w: u64,
+    pub h: u64,
+}
+
+// The stack owns its rects; push/pop take and return it by value.
+pub struct ClipStack {
+    rects: Vec<ClipRect>,
+}
+
+pub fn clip_new() -> ClipStack {
+    let rects: Vec<ClipRect> = []
+    ClipStack { rects }
+}
+
+// Intersection of two rects, or the canonical empty rect when either input is
+// empty or the spans do not overlap.  Touching edges share no pixel under the
+// half-open convention (e.g. [0, 10) and [10, 20) give empty).
+pub fn clip_intersect(a: ClipRect, b: ClipRect) -> ClipRect {
+    if a.w == 0 || a.h == 0 || b.w == 0 || b.h == 0 {
+        return clip_empty()
+    }
+    let x = if a.x > b.x { a.x } else { b.x }
+    let y = if a.y > b.y { a.y } else { b.y }
+    let wa = clip_remaining(a.x, a.w, x)
+    let wb = clip_remaining(b.x, b.w, x)
+    let ha = clip_remaining(a.y, a.h, y)
+    let hb = clip_remaining(b.y, b.h, y)
+    let w = if wa < wb { wa } else { wb }
+    let h = if ha < hb { ha } else { hb }
+    if w == 0 || h == 0 {
+        return clip_empty()
+    }
+    ClipRect { x, y, w, h }
+}
+
+// Push r and return the stack whose new top is the intersection of r with the
+// previous top.  On an empty stack r is stored unchanged: intersecting with
+// the unbounded canvas must not truncate it at i64::MAX.
+pub fn clip_push(s: ClipStack, r: ClipRect) -> ClipStack {
+    let out = s.clone()
+    let n = out.rects.len()
+    let next = if n == 0 {
+        r
+    } else {
+        let idx = n - 1
+        clip_intersect(out.rects[idx], r)
+    }
+    out.rects.push(next)
+    out
+}
+
+// Drop the top rect.  Popping an empty stack returns it unchanged.
+pub fn clip_pop(s: ClipStack) -> ClipStack {
+    let out = s.clone()
+    if out.rects.len() > 0 {
+        let _ = out.rects.pop() ?? clip_empty()
+    }
+    out
+}
+
+// The effective clip: the top rect, or the maximal sentinel when the stack is
+// empty (see clip_full for what "maximal" can and cannot cover).
+pub fn clip_top(s: ClipStack) -> ClipRect {
+    if s.rects.len() == 0 {
+        clip_full()
+    } else {
+        s.rects[s.rects.len() - 1]
+    }
+}
+
+// Whether the point is inside every rect of the stack.  An empty stack is the
+// full canvas, so every point is contained.
+pub fn clip_contains(s: ClipStack, x: i64, y: i64) -> bool {
+    let i: u64 = 0
+    while i < s.rects.len() {
+        if !clip_rect_contains(s.rects[i], x, y) {
+            return false
+        }
+        i += 1
+    }
+    true
+}
+
+// ---------- helpers ----------
+
+fn clip_empty() -> ClipRect {
+    ClipRect { x: 0, y: 0, w: 0, h: 0 }
+}
+
+// The maximal representable rect: it covers every i64 coordinate except
+// i64::MAX, because a u64 width cannot span all 2^64 values.  Only clip_top
+// returns it for an empty stack; contains does not consult it.
+fn clip_full() -> ClipRect {
+    ClipRect {
+        x: 0 - 9223372036854775807 - 1,
+        y: 0 - 9223372036854775807 - 1,
+        w: std.u64.MAX,
+        h: std.u64.MAX,
+    }
+}
+
+fn clip_rect_contains(r: ClipRect, x: i64, y: i64) -> bool {
+    clip_span_contains(r.x, r.w, x) && clip_span_contains(r.y, r.h, y)
+}
+
+fn clip_span_contains(origin: i64, len: u64, p: i64) -> bool {
+    if len == 0 || p < origin {
+        return false
+    }
+    clip_remaining(origin, len, p) > 0
+}
+
+// |v| as u64 for v < 0.  Negating i64::MIN would overflow, so one is split off
+// first: |v| = |v + 1| + 1.
+fn clip_neg_mag(v: i64) -> u64 {
+    (0 - (v + 1)).to_u64() + 1
+}
+
+// len - (p - origin), clamped to 0, for p >= origin.
+//
+// The direct difference can exceed i64 when origin is negative and p is
+// positive (up to 2^64 - 1), so that zero crossing is split: |origin| first,
+// then p, both exact in u64.
+fn clip_remaining(origin: i64, len: u64, p: i64) -> u64 {
+    if p < origin {
+        return 0
+    }
+    if origin < 0 && p >= 0 {
+        let back = clip_neg_mag(origin)
+        if back >= len {
+            return 0
+        }
+        let rest = len - back
+        if p.to_u64() >= rest {
+            0
+        } else {
+            rest - p.to_u64()
+        }
+    } else {
+        // Here p - origin fits i64: both non-negative, or both negative.
+        let d = (p - origin).to_u64()
+        if d >= len {
+            0
+        } else {
+            len - d
+        }
+    }
+}

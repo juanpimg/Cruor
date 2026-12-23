@@ -1,0 +1,301 @@
+namespace js
+
+// DOM wrapper objects: one heap object per arena node, cached on the
+// interpreter so identity holds (`document.getElementById('x')` twice gives
+// the same JS object). Wrappers carry the node id in a hidden `__node`
+// property; native methods read it back and mutate the Dom.
+
+// Wraps a node id as a JS object, reusing the object already made for it.
+pub fn Interp.dom_wrap(mut ix: Interp, id: u64) -> Value {
+    while ix.dom_cache.len() <= id {
+        ix.dom_cache.push(Option.None)
+    }
+    match ix.dom_cache[id] {
+        .Some(h) => Value.Obj(h),
+        .None => {
+            let h = if megi.Dom.kind(ix.dom, id) == .Text {
+                ix.make_text_wrapper(id)
+            } else {
+                ix.make_element_wrapper(id)
+            }
+            ix.dom_cache[id] = Option.Some(h)
+            Value.Obj(h)
+        },
+    }
+}
+
+fn Interp.make_element_wrapper(mut ix: Interp, id: u64) -> u64 {
+    let h = ix.alloc_object(Option.Some(OBJECT_PROTO))
+    ix.push_prop(h, "__node", Value.Number(id.to_f64()))
+    ix.push_prop(h, "getAttribute", Value.Builtin(.DomGetAttribute))
+    ix.push_prop(h, "setAttribute", Value.Builtin(.DomSetAttribute))
+    ix.push_prop(h, "appendChild", Value.Builtin(.DomAppendChild))
+    ix.push_prop(h, "removeChild", Value.Builtin(.DomRemoveChild))
+    ix.define_accessor(h, "tagName", Option.Some(Value.Builtin(.DomTagGet)), Option.None)
+    ix.define_accessor(h, "id", Option.Some(Value.Builtin(.DomIdGet)), Option.Some(Value.Builtin(.DomIdSet)))
+    ix.define_accessor(h, "className", Option.Some(Value.Builtin(.DomClassGet)), Option.Some(Value.Builtin(.DomClassSet)))
+    ix.define_accessor(h, "textContent", Option.Some(Value.Builtin(.DomTextGet)), Option.Some(Value.Builtin(.DomTextSet)))
+    ix.define_accessor(h, "children", Option.Some(Value.Builtin(.DomChildrenGet)), Option.None)
+    ix.define_accessor(h, "length", Option.Some(Value.Builtin(.DomLengthGet)), Option.None)
+    ix.define_accessor(h, "style", Option.Some(Value.Builtin(.DomStyleGet)), Option.None)
+    h
+}
+
+fn Interp.make_text_wrapper(mut ix: Interp, id: u64) -> u64 {
+    let h = ix.alloc_object(Option.Some(OBJECT_PROTO))
+    ix.push_prop(h, "__node", Value.Number(id.to_f64()))
+    ix.define_accessor(h, "textContent", Option.Some(Value.Builtin(.DomTextGet)), Option.Some(Value.Builtin(.DomTextSet)))
+    h
+}
+
+// Arena id stored on a wrapper object, if `v` is one.
+pub fn Interp.node_id(ix: Interp, v: Value) -> Option<u64> {
+    match v {
+        .Obj(h) => match ix.own_prop(h, "__node") {
+            .Some(nv) => match nv {
+                .Number(n) => Option.Some(n.to_u64()),
+                _ => Option.None,
+            },
+            .None => Option.None,
+        },
+        _ => Option.None,
+    }
+}
+
+// --- element methods ------------------------------------------------------
+
+pub fn Interp.dom_get_attribute(ix: Interp, this_v: Value, args: Vec<Value>) -> Value {
+    match ix.node_id(this_v) {
+        .Some(id) => {
+            let name = ascii_case(ix.to_js_string(arg(args, 0)), false)
+            match megi.Dom.attr(ix.dom, id, name) {
+                .Some(v) => Value.Str(v),
+                .None => Value.Null,
+            }
+        },
+        .None => Value.Null,
+    }
+}
+
+pub fn Interp.dom_set_attribute(mut ix: Interp, this_v: Value, args: Vec<Value>) -> Value {
+    match ix.node_id(this_v) {
+        .Some(id) => {
+            let name = ascii_case(ix.to_js_string(arg(args, 0)), false)
+            let value = ix.to_js_string(arg(args, 1))
+            megi.Dom.put_attr(mut ix.dom, id, name, value)
+            Value.Undefined
+        },
+        .None => Value.Undefined,
+    }
+}
+
+pub fn Interp.dom_append_child(mut ix: Interp, this_v: Value, args: Vec<Value>) -> Value {
+    let child_v = arg(args, 0)
+    match ix.node_id(this_v) {
+        .Some(parent) => match ix.node_id(child_v.clone()) {
+            .Some(child) => {
+                megi.Dom.append_node(mut ix.dom, parent, child)
+                child_v
+            },
+            .None => Value.Undefined,
+        },
+        .None => Value.Undefined,
+    }
+}
+
+pub fn Interp.dom_remove_child(mut ix: Interp, this_v: Value, args: Vec<Value>) -> Value {
+    let child_v = arg(args, 0)
+    match ix.node_id(this_v) {
+        .Some(parent) => match ix.node_id(child_v.clone()) {
+            .Some(child) => {
+                if megi.Dom.remove_child(mut ix.dom, parent, child) {
+                    child_v
+                } else {
+                    Value.Null
+                }
+            },
+            .None => Value.Null,
+        },
+        .None => Value.Null,
+    }
+}
+
+// --- accessors ------------------------------------------------------------
+
+pub fn Interp.dom_tag_name(ix: Interp, this_v: Value) -> Value {
+    match ix.node_id(this_v) {
+        .Some(id) => Value.Str(ascii_case(megi.Dom.tag(ix.dom, id), true)),
+        .None => Value.Undefined,
+    }
+}
+
+pub fn Interp.dom_attr_prop(ix: Interp, this_v: Value, name: str) -> Value {
+    match ix.node_id(this_v) {
+        .Some(id) => match megi.Dom.attr(ix.dom, id, name) {
+            .Some(v) => Value.Str(v),
+            .None => Value.Str(""),
+        },
+        .None => Value.Undefined,
+    }
+}
+
+pub fn Interp.dom_attr_prop_set(mut ix: Interp, this_v: Value, name: str, v: Value) -> Value {
+    match ix.node_id(this_v) {
+        .Some(id) => {
+            let text = ix.to_js_string(v)
+            megi.Dom.put_attr(mut ix.dom, id, name, text)
+            Value.Undefined
+        },
+        .None => Value.Undefined,
+    }
+}
+
+pub fn Interp.dom_text_content(ix: Interp, this_v: Value) -> Value {
+    match ix.node_id(this_v) {
+        .Some(id) => {
+            if megi.Dom.kind(ix.dom, id) == .Text {
+                Value.Str(megi.Dom.text(ix.dom, id))
+            } else {
+                Value.Str(node_text(ix.dom, id))
+            }
+        },
+        .None => Value.Undefined,
+    }
+}
+
+pub fn Interp.dom_text_content_set(mut ix: Interp, this_v: Value, v: Value) -> Value {
+    match ix.node_id(this_v) {
+        .Some(id) => {
+            let text = ix.to_js_string(v)
+            if megi.Dom.kind(ix.dom, id) == .Text {
+                megi.Dom.set_text(mut ix.dom, id, text)
+            } else {
+                megi.Dom.remove_children(mut ix.dom, id)
+                if text.len() > 0 {
+                    let _ = megi.Dom.add_text(mut ix.dom, text, id)
+                }
+            }
+            Value.Undefined
+        },
+        .None => Value.Undefined,
+    }
+}
+
+pub fn Interp.dom_children(mut ix: Interp, this_v: Value) -> Value {
+    match ix.node_id(this_v) {
+        .Some(id) => {
+            let kids = megi.Dom.children(ix.dom, id)
+            let vals: Vec<Value> = []
+            for k in kids {
+                if megi.Dom.kind(ix.dom, k) == .Element {
+                    vals.push(ix.dom_wrap(k))
+                }
+            }
+            Value.Obj(ix.alloc_array(vals))
+        },
+        .None => Value.Undefined,
+    }
+}
+
+pub fn Interp.dom_length(ix: Interp, this_v: Value) -> Value {
+    match ix.node_id(this_v) {
+        .Some(id) => {
+            let kids = megi.Dom.children(ix.dom, id)
+            let n: u64 = 0
+            for k in kids {
+                if megi.Dom.kind(ix.dom, k) == .Element {
+                    n += 1
+                }
+            }
+            Value.Number(n.to_f64())
+        },
+        .None => Value.Number(0.0),
+    }
+}
+
+// --- style ----------------------------------------------------------------
+//
+// `style` is a cached object per element with accessors for a few properties;
+// writes are serialised into the element's `style` attribute, reads parse it
+// back. Not a CSSOM: only simple `prop: value;` declarations are understood.
+
+pub fn Interp.dom_style(mut ix: Interp, this_v: Value) -> Value {
+    let node = ix.node_id(this_v.clone())
+    let h = match this_v {
+        .Obj(h) => h,
+        _ => return Value.Undefined,
+    }
+    match ix.own_prop(h, "__style") {
+        .Some(s) => s,
+        .None => {
+            let sh = ix.alloc_object(Option.Some(OBJECT_PROTO))
+            match node {
+                .Some(id) => ix.push_prop(sh, "__node", Value.Number(id.to_f64())),
+                .None => return Value.Undefined,
+            }
+            ix.define_accessor(sh, "color", Option.Some(Value.Builtin(.DomStyleColorGet)), Option.Some(Value.Builtin(.DomStyleColorSet)))
+            ix.define_accessor(sh, "width", Option.Some(Value.Builtin(.DomStyleWidthGet)), Option.Some(Value.Builtin(.DomStyleWidthSet)))
+            ix.define_accessor(sh, "height", Option.Some(Value.Builtin(.DomStyleHeightGet)), Option.Some(Value.Builtin(.DomStyleHeightSet)))
+            ix.define_accessor(sh, "display", Option.Some(Value.Builtin(.DomStyleDisplayGet)), Option.Some(Value.Builtin(.DomStyleDisplaySet)))
+            ix.push_prop(h, "__style", Value.Obj(sh))
+            Value.Obj(sh)
+        },
+    }
+}
+
+fn style_value(d: megi.Dom, id: u64, prop: str) -> str {
+    match megi.Dom.attr(d, id, "style") {
+        .Some(s) => {
+            for decl in s.split(";") {
+                let t = decl.trim()
+                let parts = t.split(":")
+                if parts.len() >= 2 && parts[0].trim() == prop {
+                    return parts[1].trim()
+                }
+            }
+            ""
+        },
+        .None => "",
+    }
+}
+
+pub fn Interp.dom_style_get(ix: Interp, this_v: Value, prop: str) -> Value {
+    match ix.node_id(this_v) {
+        .Some(id) => Value.Str(style_value(ix.dom, id, prop)),
+        .None => Value.Undefined,
+    }
+}
+
+pub fn Interp.dom_style_set(mut ix: Interp, this_v: Value, prop: str, v: Value) -> Value {
+    match ix.node_id(this_v) {
+        .Some(id) => {
+            let value = ix.to_js_string(v)
+            let old = match megi.Dom.attr(ix.dom, id, "style") {
+                .Some(s) => s,
+                .None => "",
+            }
+            let rebuilt = ""
+            for decl in old.split(";") {
+                let t = decl.trim()
+                if t.len() == 0 {
+                    continue
+                }
+                let parts = t.split(":")
+                if parts.len() > 0 && parts[0].trim() == prop {
+                    continue
+                }
+                rebuilt.push(t)
+                rebuilt.push("; ")
+            }
+            if value.len() > 0 {
+                rebuilt.push(prop)
+                rebuilt.push(": ")
+                rebuilt.push(value)
+                rebuilt.push("; ")
+            }
+            megi.Dom.put_attr(mut ix.dom, id, "style", rebuilt)
+            Value.Undefined
+        },
+        .None => Value.Undefined,
+    }
+}

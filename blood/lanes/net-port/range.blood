@@ -1,0 +1,231 @@
+namespace megi_net
+
+// HTTP byte ranges: RFC 9110 §14.1 (Range), §14.2 (Accept-Ranges) and §14.4
+// (Content-Range). Ported from crates/net/src/range.rs.
+//
+// Single-range subset only (no multipart/byteranges). All arithmetic is
+// checked or saturating, so an absurd digit string can never wrap.
+
+@derive(Eq)
+pub enum RangeError {
+    UnsupportedUnit(str),
+    Empty,
+    Invalid(str),
+    MultiRange,
+}
+
+pub fn RangeError.describe(e: RangeError) -> str {
+    match e {
+        .UnsupportedUnit(value) => "unsupported range unit (expected bytes=): `${value}`",
+        .Empty => "empty byte range",
+        .Invalid(value) => "invalid byte range `${value}`",
+        .MultiRange => "multiple byte ranges are not supported",
+    }
+}
+
+// A single HTTP byte range request.
+@derive(Eq)
+pub enum ByteRange {
+    FromTo { start: u64, end: u64 },
+    From { start: u64 },
+    Suffix { length: u64 },
+}
+
+// Offset of the first non-`needle` boundary: returns the text after an
+// ASCII-case-insensitive `bytes=` prefix, or None.
+fn range_strip_bytes_prefix(header: str) -> Option<str> {
+    if header.len() < 6 {
+        return Option.None
+    }
+    let want = "bytes="
+    let i: u64 = 0
+    while i < 6 {
+        let a = header.byte(i)
+        let b = want.byte(i)
+        let al = if a >= 65 && a <= 90 { a + 32 } else { a }
+        let bl = if b >= 65 && b <= 90 { b + 32 } else { b }
+        if al != bl {
+            return Option.None
+        }
+        i += 1
+    }
+    Option.Some(header[6..])
+}
+
+pub fn ByteRange.parse(header_in: str) -> ByteRange fails { RangeError } {
+    let header = header_in.trim()
+    let rest_raw = match range_strip_bytes_prefix(header.clone()) {
+        .Some(rest) => rest,
+        .None => fail RangeError.UnsupportedUnit(header),
+    }
+    let rest = rest_raw.trim()
+    if rest.len() == 0 {
+        fail RangeError.Empty
+    }
+    let comma = url_find_byte(rest.clone(), 44, 0)
+    if comma < rest.len() {
+        fail RangeError.MultiRange
+    }
+    let pair = match url_split_once(rest.clone(), 45) {
+        .Some(p) => p,
+        .None => fail RangeError.Invalid(rest),
+    }
+    let raw_start = pair.0.trim()
+    let raw_end = pair.1.trim()
+    if raw_start.len() == 0 {
+        let length = match std.num.parse_u64(raw_end) {
+            .Some(v) => v,
+            .None => fail RangeError.Invalid(rest),
+        }
+        if length == 0 {
+            fail RangeError.Invalid(rest)
+        }
+        return ByteRange.Suffix { length }
+    }
+    let start = match std.num.parse_u64(raw_start) {
+        .Some(v) => v,
+        .None => fail RangeError.Invalid(rest),
+    }
+    if raw_end.len() == 0 {
+        return ByteRange.From { start }
+    }
+    let end = match std.num.parse_u64(raw_end) {
+        .Some(v) => v,
+        .None => fail RangeError.Invalid(rest),
+    }
+    if end < start {
+        fail RangeError.Invalid(rest)
+    }
+    ByteRange.FromTo { start, end }
+}
+
+// Canonical `Range` header value.
+pub fn ByteRange.header_value(r: ByteRange) -> str {
+    match r {
+        .FromTo { start, end } => "bytes=${start}-${end}",
+        .From { start } => "bytes=${start}-",
+        .Suffix { length } => "bytes=-${length}",
+    }
+}
+
+// Resolves the range against a representation length; None when unsatisfiable.
+pub fn ByteRange.resolve(r: ByteRange, content_length: u64) -> Option<(u64, u64)> {
+    if content_length == 0 {
+        return Option.None
+    }
+    let last = content_length - 1
+    match r {
+        .FromTo { start, end } => {
+            if start > last {
+                Option.None
+            } else {
+                Option.Some((start, if end < last { end } else { last }))
+            }
+        }
+        .From { start } => {
+            if start > last {
+                Option.None
+            } else {
+                Option.Some((start, last))
+            }
+        }
+        .Suffix { length } => {
+            if length == 0 {
+                Option.None
+            } else {
+                let start = if length < content_length {
+                    content_length - length
+                } else {
+                    0
+                }
+                Option.Some((start, last))
+            }
+        }
+    }
+}
+
+// A parsed `Content-Range` response header.
+@derive(Eq)
+pub struct ContentRange {
+    pub start: u64,
+    pub end: u64,
+    pub total: Option<u64>,
+    pub unsatisfied: bool,
+}
+
+// Parses `bytes start-end/total` or `bytes * /total`.
+pub fn ContentRange.parse(header_in: str) -> Option<ContentRange> {
+    let header = header_in.trim()
+    let lower = std.text.ascii_lower_str(header.clone())
+    if !lower.starts_with("bytes") {
+        return Option.None
+    }
+    let rest = header[5..].trim()
+    let pair = match url_split_once(rest, 47) {
+        .Some(p) => p,
+        .None => return Option.None,
+    }
+    let total_text = pair.1.trim()
+    let total: Option<u64> = if total_text == "*" {
+        Option.None
+    } else {
+        match std.num.parse_u64(total_text) {
+            .Some(v) => Option.Some(v),
+            .None => return Option.None,
+        }
+    }
+    let range_part = pair.0.trim()
+    if range_part == "*" {
+        return Option.Some(ContentRange {
+            start: 0,
+            end: 0,
+            total,
+            unsatisfied: true,
+        })
+    }
+    let spec = match url_split_once(range_part, 45) {
+        .Some(p) => p,
+        .None => return Option.None,
+    }
+    let start = match std.num.parse_u64(spec.0.trim()) {
+        .Some(v) => v,
+        .None => return Option.None,
+    }
+    let end = match std.num.parse_u64(spec.1.trim()) {
+        .Some(v) => v,
+        .None => return Option.None,
+    }
+    if end < start {
+        return Option.None
+    }
+    match total.clone() {
+        .Some(t) => {
+            if end >= t {
+                return Option.None
+            }
+        }
+        .None => {}
+    }
+    Option.Some(ContentRange { start, end, total, unsatisfied: false })
+}
+
+// Number of bytes in the returned slice (0 for unsatisfied ranges).
+pub fn ContentRange.length(c: ContentRange) -> u64 {
+    if c.unsatisfied {
+        0
+    } else {
+        (c.end - c.start).saturating_add(1)
+    }
+}
+
+pub fn ContentRange.to_str(c: ContentRange) -> str {
+    let total = match c.total {
+        .Some(t) => "${t}",
+        .None => "*",
+    }
+    if c.unsatisfied {
+        "bytes */${total}"
+    } else {
+        "bytes ${c.start}-${c.end}/${total}"
+    }
+}

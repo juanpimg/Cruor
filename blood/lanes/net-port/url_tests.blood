@@ -1,0 +1,243 @@
+namespace megi_net
+
+// Tests for url.blood / url_parsing.blood / url_encoding.blood.
+// Ported from crates/net/src/url/tests.rs and tests/url_tests.rs.
+
+fn url_test_fallback() -> Url {
+    Url {
+        scheme: Scheme.Http,
+        username: "",
+        password: "",
+        host: "invalid",
+        port: Option.None,
+        path: "/",
+        query: Option.None,
+        fragment: Option.None,
+    }
+}
+
+fn url_test_parse(input: str) -> Url {
+    match Url.parse(input) {
+        .Ok(u) => u,
+        .Err(_) => {
+            assert false
+            url_test_fallback()
+        }
+    }
+}
+
+fn url_test_serialized(input: str) -> str {
+    url_test_parse(input).as_str()
+}
+
+fn url_test_parse_err(input: str) -> bool {
+    match Url.parse(input) {
+        .Err(_) => true,
+        .Ok(_) => false,
+    }
+}
+
+// Error kind tags: 1 empty, 2 missing scheme, 3 unsupported, 4 missing host,
+// 5 invalid host, 6 invalid port.
+fn url_test_err_kind(input: str) -> u64 {
+    match Url.parse(input) {
+        .Err(.EmptyInput) => 1,
+        .Err(.MissingScheme) => 2,
+        .Err(.UnsupportedScheme(_)) => 3,
+        .Err(.MissingHost) => 4,
+        .Err(.InvalidHost(_)) => 5,
+        .Err(.InvalidPort(_)) => 6,
+        .Ok(_) => 0,
+    }
+}
+
+fn url_test_join(base: Url, relative: str) -> str {
+    match base.join(relative) {
+        .Ok(u) => u.as_str(),
+        .Err(_) => {
+            assert false
+            ""
+        }
+    }
+}
+
+test "url: percent decode ascii and utf8" {
+    assert percent_decode("/tmp/a%20b") == "/tmp/a b"
+    assert percent_decode("/caf%C3%A9") == "/café"
+    assert percent_decode("/bad%2") == "/bad%2"
+    assert percent_decode("/bad%zz") == "/bad%zz"
+}
+
+test "url: oversized hosts are rejected" {
+    let host = ""
+    let i: u64 = 0
+    while i < 10000 {
+        host = "${host}a."
+        i += 1
+    }
+    assert url_test_parse_err("http://${host}test/")
+}
+
+test "url: normalize path resolves dot segments" {
+    assert url_normalize_path("/a/./b/../c") == "/a/c"
+    assert url_normalize_path("/a/b/..") == "/a/"
+    assert url_normalize_path("/a/b/.") == "/a/b/"
+    assert url_normalize_path("/a//b") == "/a//b"
+    assert url_normalize_path("/../x") == "/x"
+    assert url_normalize_path("/") == "/"
+}
+
+test "url: only 2e escapes are dot segments" {
+    assert url_normalize_path("/a/%2e%2e/b") == "/b"
+    assert url_normalize_path("/a/%2E/b") == "/a/b"
+    assert url_normalize_path("/secret/%3E%2E/x") == "/secret/%3E./x"
+    assert url_normalize_path("/%5E/x") == "/%5E/x"
+    assert url_normalize_path("/%7Ealice/") == "/%7Ealice/"
+    assert url_normalize_path("/%ce/") == "/%ce/"
+}
+
+test "url: parses absolute http and https urls" {
+    let url = url_test_parse("https://example.com")
+    assert url.scheme() == Scheme.Https
+    assert url.host() == "example.com"
+    assert url.path() == "/"
+    assert url.as_str() == "https://example.com/"
+
+    let url = url_test_parse("HTTP://EXAMPLE.COM:80/a/./b/../c?x=1#frag")
+    assert url.scheme() == Scheme.Http
+    assert url.host() == "example.com"
+    assert url.path() == "/a/c"
+    assert url.query() == Option.Some("x=1")
+    assert url.fragment() == Option.Some("frag")
+    assert url.as_str() == "http://example.com/a/c?x=1#frag"
+    assert url.port() == Option.None
+    assert url.port_or_default() == Option.Some(80)
+}
+
+test "url: explicit non-default ports are kept, default ones elided" {
+    assert url_test_serialized("http://example.com:8080/") == "http://example.com:8080/"
+    assert url_test_serialized("https://example.com:8443/a") == "https://example.com:8443/a"
+    assert url_test_parse("https://example.com:443/").as_str() == "https://example.com/"
+    assert url_test_parse("https://example.com:443/").port() == Option.None
+    assert url_test_parse("https://example.com:443/").port_or_default() == Option.Some(443)
+}
+
+test "url: parses userinfo" {
+    let url = url_test_parse("https://user:pass@example.com/p")
+    assert url.username() == "user"
+    assert url.password() == "pass"
+    assert url.as_str() == "https://user:pass@example.com/p"
+
+    let url = url_test_parse("http://user@example.com/")
+    assert url.username() == "user"
+    assert url.password() == ""
+    assert url.as_str() == "http://user@example.com/"
+}
+
+test "url: parses ipv4 and bracketed ipv6 hosts" {
+    let url = url_test_parse("http://192.168.0.1/x")
+    assert url.host() == "192.168.0.1"
+
+    let url = url_test_parse("http://192.168.000.001/x")
+    assert url.host() == "192.168.0.1"
+
+    let url = url_test_parse("http://[::1]:8080/x")
+    assert url.host() == "[::1]"
+    assert url.host_for_dns() == "::1"
+    assert url.port() == Option.Some(8080)
+    assert url.as_str() == "http://[::1]:8080/x"
+
+    let url = url_test_parse("http://[2001:db8::1]/")
+    assert url.host() == "[2001:db8::1]"
+    assert url.host_for_dns() == "2001:db8::1"
+}
+
+test "url: rejects structurally invalid ipv6 literals" {
+    for bad in [
+        "http://[::::]/",
+        "http://[12345]/",
+        "http://[1.2.3.4.5]/",
+        "http://[2001:db8::1::2]/",
+        "http://[fe80::1%eth0]/",
+        "http://[gggg::1]/",
+    ] {
+        assert url_test_parse_err(bad)
+    }
+    for good in [
+        "http://[::]/",
+        "http://[::1]/",
+        "http://[2001:db8::1]/",
+        "http://[::ffff:192.0.2.1]/",
+        "http://[2001:DB8::1]/",
+    ] {
+        assert !url_test_parse_err(good)
+    }
+}
+
+test "url: rejects bare ipv6 authority without brackets" {
+    assert url_test_parse_err("http://::1/")
+    assert url_test_parse_err("http://::1:8080/")
+    assert url_test_parse_err("http://2001:db8::1/")
+}
+
+test "url: percent encodes path query and fragment" {
+    assert url_test_serialized("https://example.com/a b") == "https://example.com/a%20b"
+    assert url_test_serialized("https://example.com/café") == "https://example.com/caf%C3%A9"
+    assert url_test_serialized("https://example.com/?a=b c") == "https://example.com/?a=b%20c"
+    assert url_test_serialized("https://example.com/#a b") == "https://example.com/#a%20b"
+    assert url_test_serialized("https://example.com/a%20b") == "https://example.com/a%20b"
+}
+
+test "url: normalizes dot segments in full urls" {
+    assert url_test_serialized("http://a/x/./y") == "http://a/x/y"
+    assert url_test_serialized("http://a/x/y/../z") == "http://a/x/z"
+    assert url_test_serialized("http://a/x/y/..") == "http://a/x/"
+    assert url_test_serialized("http://a/../../x") == "http://a/x"
+    assert url_test_serialized("http://a/x//y") == "http://a/x//y"
+}
+
+test "url: parses file urls" {
+    let url = url_test_parse("file:///tmp/x.txt")
+    assert url.scheme() == Scheme.File
+    assert url.is_file()
+    assert url.host() == ""
+    assert url.path() == "/tmp/x.txt"
+    assert url.as_str() == "file:///tmp/x.txt"
+    assert url.port() == Option.None
+
+    assert url_test_parse("file://localhost/tmp/x").as_str() == "file:///tmp/x"
+    assert url_test_parse("file:/tmp/x").as_str() == "file:///tmp/x"
+}
+
+test "url: request target and cache key" {
+    let url = url_test_parse("http://example.com/a/b?x=1#frag")
+    assert url.request_target() == "/a/b?x=1"
+    assert url.cache_key() == "http://example.com/a/b?x=1"
+    assert url_test_parse("http://example.com").request_target() == "/"
+}
+
+test "url: typed errors" {
+    assert url_test_err_kind("") == 1
+    assert url_test_err_kind("   ") == 1
+    assert url_test_err_kind("example.com/x") == 2
+    assert url_test_err_kind("http://") == 4
+    assert url_test_err_kind("ftp://example.com/") == 3
+    assert url_test_err_kind("http://exa mple.com/") == 5
+    assert url_test_err_kind("http://café.example/") == 5
+    assert url_test_err_kind("http://example.com:99999/") == 6
+    assert url_test_err_kind("http://example.com:http/") == 6
+    assert url_test_parse("file:///tmp/x:80").path() == "/tmp/x:80"
+}
+
+test "url: joins relative urls against a base" {
+    let base = url_test_parse("https://example.com/a/b/c?q=1#f")
+    assert url_test_join(base.clone(), "d") == "https://example.com/a/b/d"
+    assert url_test_join(base.clone(), "../d") == "https://example.com/a/d"
+    assert url_test_join(base.clone(), "../../d") == "https://example.com/d"
+    assert url_test_join(base.clone(), "../../../d") == "https://example.com/d"
+    assert url_test_join(base.clone(), "/d") == "https://example.com/d"
+    assert url_test_join(base.clone(), "//other.example/x") == "https://other.example/x"
+    assert url_test_join(base.clone(), "?x=2") == "https://example.com/a/b/c?x=2"
+    assert url_test_join(base.clone(), "#g") == "https://example.com/a/b/c?q=1#g"
+    assert url_test_join(base.clone(), "") == "https://example.com/a/b/c?q=1"
+}

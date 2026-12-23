@@ -1,0 +1,101 @@
+namespace megi
+
+// Entry point for the Blood engine.
+//
+//   blood run -- page.html [out.png] [width]
+//   blood run -- --dump page.html
+//
+// Reads an HTML file, applies its stylesheets (inline <style>, external
+// <link rel=stylesheet>, local or remote), lays the document out and paints it
+// into a PNG. --dump prints the box tree instead.
+
+pub fn main() needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns } fails { std.sys.IoError, std.Malformed } {
+    let args = std.os.args()
+    if args.len() < 1 {
+        std.sys.Stdio.eprintln("usage: blood run -- page.html [out.png] [width] | --dump page.html")
+        return
+    }
+    if args[0] == "--dump" {
+        if args.len() > 1 {
+            provide { http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }), http.DnsLookup } {
+                dump_page_online(args[1].clone())?
+            }
+        } else {
+            std.sys.Stdio.eprintln("usage: --dump page.html")
+        }
+        return
+    }
+
+    let in_path = args[0].clone()
+    let out_path: str = if args.len() > 1 { args[1].clone() } else { "out.png" }
+    let width: u64 = if args.len() > 2 { std.num.parse_u64(args[2]) ?? 1024 } else { 1024 }
+
+    let canvas = provide { http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }), http.DnsLookup } {
+        render_page_online(in_path, width)?
+    }
+    let height = Canvas.height(canvas)
+    let png = encode_png(width, height, canvas.view())
+    std.sys.Fs.write(out_path, png)?
+    std.sys.Stdio.eprintln("rendered $in_path -> $out_path (${width}x$height)")
+}
+
+// ---------- offline rendering (no network) ----------
+
+/// Parses, styles, lays out and paints the page at `in_path`, loading its
+/// external stylesheets and images relative to the document.
+pub fn render_page(in_path: str, width: u64) -> Canvas needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let html = std.sys.Fs.read_text(in_path)?
+    let d = parse(html)
+    let base = effective_base(d, in_path)
+    render_dom(d, base, width)?
+}
+
+fn render_dom(d: Dom, base: str, width: u64) -> Canvas needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let rules = parse_stylesheet(collect_stylesheets(d, base))
+    let styles = compute_all(d, rules)
+    let res = load_images(d, base)
+    let tree = layout_res(d, styles, width, move res)
+    let height = Layout.height(tree)
+    let canvas = Canvas.new(width, height)
+    canvas.clear(Color.hex(0xFFFFFF))
+    paint(tree, mut canvas)
+    canvas
+}
+
+fn dump_page(path: str) needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, std.Malformed } {
+    let html = std.sys.Fs.read_text(path)?
+    let d = parse(html)
+    let base = effective_base(d, path)
+    dump_dom(d, base)
+}
+
+fn dump_dom(d: Dom, base: str) needs { std.sys.Fs, std.sys.Stdio } {
+    let rules = parse_stylesheet(collect_stylesheets(d, base))
+    let styles = compute_all(d, rules)
+    let res = load_images(d, base)
+    let tree = layout_res(d, styles, 1024, move res)
+    for i in 0..Layout.box_count(tree) {
+        let kind = if Layout.is_block(tree, i) { "B" } else { "T" }
+        std.sys.Stdio.eprintln("$kind ${Layout.x(tree, i)},${Layout.y(tree, i)} ${Layout.width(tree, i)}x${Layout.height_at(tree, i)} ${Layout.text_at(tree, i)}")
+    }
+}
+
+// ---------- online rendering (remote subresources) ----------
+
+/// Like render_page, but http(s) stylesheets and images are fetched first and
+/// rewritten to cached local files. Failed fetches fall back to offline.
+pub fn render_page_online(in_path: str, width: u64) -> Canvas needs { std.sys.Fs, http.Client } fails { std.sys.IoError, std.Malformed } {
+    let html = std.sys.Fs.read_text(in_path)?
+    let d = parse(html)
+    let base = effective_base(d, in_path)
+    let _ = materialize_remote(d, base)
+    render_dom(d, base, width)?
+}
+
+fn dump_page_online(path: str) needs { std.sys.Fs, std.sys.Stdio, http.Client } fails { std.sys.IoError, std.Malformed } {
+    let html = std.sys.Fs.read_text(path)?
+    let d = parse(html)
+    let base = effective_base(d, path)
+    let _ = materialize_remote(d, base)
+    dump_dom(d, base)
+}
