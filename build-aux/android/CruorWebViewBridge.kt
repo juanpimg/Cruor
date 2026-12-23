@@ -1,9 +1,9 @@
-package org.megi.browser
+package org.cruor.browser
 
 /**
- * Kotlin host bridge backing Android Surface/MotionEvent/Lifecycle onto Rust `megi_webview::mobile::MobileWebView`.
+ * Kotlin host bridge backing Android Surface/MotionEvent/Lifecycle onto Rust `cruor_webview::mobile::MobileWebView`.
  */
-class MegiWebViewBridge(
+class CruorWebViewBridge(
     private val widthPx: Int,
     private val heightPx: Int,
     private val devicePixelRatio: Float,
@@ -27,7 +27,7 @@ class MegiWebViewBridge(
 
     companion object {
         init {
-            System.loadLibrary("megi_webview")
+            System.loadLibrary("cruor_webview")
         }
     }
 }

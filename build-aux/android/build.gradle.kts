@@ -4,11 +4,11 @@ plugins {
 }
 
 android {
-    namespace = "org.megi.browser"
+    namespace = "org.cruor.browser"
     compileSdk = 35
 
     defaultConfig {
-        applicationId = "org.megi.browser"
+        applicationId = "org.cruor.browser"
         minSdk = 26
         targetSdk = 35
         versionCode = 1
@@ -22,5 +22,5 @@ android {
     sourceSets["main"].jniLibs.srcDirs("src/main/jniLibs")
 }
 
-// Native engine artifact (`libmegi_webview.so`) built via cargo-ndk from `megi-webview`.
-val megiEngineCrate = "megi_webview"
+// Native engine artifact (`libcruor_webview.so`) built via cargo-ndk from `cruor-webview`.
+val cruorEngineCrate = "cruor_webview"

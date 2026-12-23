@@ -1,7 +1,7 @@
 import Foundation
 
-/// Swift host adapter connecting UIKit touch/keyboard/lifecycle events to `megi-webview`.
-public final class MegiWebViewBridge {
+/// Swift host adapter connecting UIKit touch/keyboard/lifecycle events to `cruor-webview`.
+public final class CruorWebViewBridge {
     private let widthPx: UInt32
     private let heightPx: UInt32
     private let devicePixelRatio: Float
