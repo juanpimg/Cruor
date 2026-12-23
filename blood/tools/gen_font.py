@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
-"""Generate font_data.blood: a 16 px antialiased bitmap atlas for ASCII and
-Latin-1, using a readable system sans font.
+"""Generate font_data.blood: a 16 px antialiased bitmap atlas for ASCII,
+Latin-1 and a set of common punctuation/symbol glyphs, using a readable
+system sans font.
 
 The atlas is a single hex-encoded byte stream. Per glyph, in codepoint order
-(32..126 then 160..255):
+(32..126, 160..255, then EXTRA_CODEPOINTS):
 
     advance, left + LEFT_BIAS, top, width, height   (one byte each)
     width * height alpha bytes         (row-major, 0 = transparent)
@@ -27,6 +28,20 @@ DEFAULT_OUT = "font_data.blood"
 CHUNK_HEX = 4096
 
 CODEPOINTS = list(range(32, 127)) + list(range(160, 256))
+
+# Extra glyphs appended after ASCII + Latin-1, in this order. Kept sorted.
+# U+0152/0153 OE ligatures, U+2013/2014 dashes, U+2018/2019 single quotes,
+# U+201C/201D double quotes, U+2020 dagger, U+2022 bullet, U+2026 ellipsis,
+# U+20AC euro, U+2122 trademark, U+2190..2193 arrows, U+2713 check mark.
+EXTRA_CODEPOINTS = [
+    0x0152, 0x0153,
+    0x2013, 0x2014, 0x2018, 0x2019, 0x201C, 0x201D,
+    0x2020, 0x2022, 0x2026, 0x20AC, 0x2122,
+    0x2190, 0x2191, 0x2192, 0x2193, 0x2713,
+]
+
+ALL_CODEPOINTS = CODEPOINTS + EXTRA_CODEPOINTS
+EXTRA_BASE = len(CODEPOINTS)
 
 
 def render_glyph(font, ascent, ch):
@@ -56,7 +71,7 @@ def main():
 
     data = bytearray()
     advances = bytearray()
-    for cp in CODEPOINTS:
+    for cp in ALL_CODEPOINTS:
         advance, left, top, w, h, alpha = render_glyph(font, ascent, chr(cp))
         for v in (advance, left + LEFT_BIAS, top, w, h):
             if v > 255:
@@ -76,18 +91,23 @@ def main():
     lines.append(f"pub const FONT_PX: u64 = {PX}")
     lines.append(f"pub const FONT_ASCENT: u64 = {ascent}")
     lines.append(f"pub const FONT_LINE_HEIGHT: u64 = {line_height}")
-    lines.append(f"pub const GLYPH_COUNT: u64 = {len(CODEPOINTS)}")
+    lines.append(f"pub const GLYPH_COUNT: u64 = {len(ALL_CODEPOINTS)}")
     lines.append("pub const FIRST_ASCII: u64 = 32")
     lines.append("pub const LAST_ASCII: u64 = 126")
     lines.append("pub const FIRST_LATIN1: u64 = 160")
     lines.append("pub const LAST_LATIN1: u64 = 255")
     lines.append("pub const ASCII_COUNT: u64 = 95")
+    lines.append(f"pub const EXTRA_BASE: u64 = {EXTRA_BASE}")
+    lines.append(f"pub const EXTRA_COUNT: u64 = {len(EXTRA_CODEPOINTS)}")
     lines.append("")
     lines.append("pub fn glyph_index(cp: u64) -> Option<u64> {")
     lines.append("    if cp >= FIRST_ASCII && cp <= LAST_ASCII { return .Some(cp - FIRST_ASCII) }")
     lines.append("    if cp >= FIRST_LATIN1 && cp <= LAST_LATIN1 {")
     lines.append("        return .Some(ASCII_COUNT + cp - FIRST_LATIN1)")
     lines.append("    }")
+    lines.append("    // Extra glyphs, appended after ASCII + Latin-1.")
+    for i, cp in enumerate(EXTRA_CODEPOINTS):
+        lines.append(f"    if cp == {cp} {{ return .Some(EXTRA_BASE + {i}) }}")
     lines.append("    .None")
     lines.append("}")
     lines.append("")
@@ -106,7 +126,7 @@ def main():
 
     with open(out_path, "w", encoding="utf-8") as f:
         f.write("\n".join(lines))
-    print(f"wrote {out_path}: {len(CODEPOINTS)} glyphs, {len(data)} bytes, "
+    print(f"wrote {out_path}: {len(ALL_CODEPOINTS)} glyphs, {len(data)} bytes, "
           f"{len(parts)} parts, line height {line_height}")
 
 
