@@ -1,0 +1,197 @@
+namespace megi
+
+// CSS 2.1 automatic table layout (17.5.2.2), pure helpers.
+//
+// tbl_distribute turns per-column min/max content widths into used widths for
+// one available table width. The result sums to exactly `available` (except
+// when guarded sums saturate):
+//   1. start from min;
+//   2. available >= sum(max): use max and share the surplus like max;
+//   3. min <= available < max: share `available - sum(min)` like (max - min);
+//   4. available < sum(min): shrink min proportionally.
+// All arithmetic is integer and deterministic. Sums saturate at u64.MAX and,
+// when they would overflow, every weight is shifted right by the same amount
+// first, so nothing traps and no product ever overflows.
+
+// Saturating u64 add.
+fn tbl_sat_add(a: u64, b: u64) -> u64 {
+    if a > std.u64.MAX - b { std.u64.MAX } else { a + b }
+}
+
+// Saturating u64 multiply.
+fn tbl_sat_mul(a: u64, b: u64) -> u64 {
+    if a == 0 || b == 0 {
+        0
+    } else if a > std.u64.MAX / b {
+        std.u64.MAX
+    } else {
+        a * b
+    }
+}
+
+// floor(a * b / d) for d > 0, without overflowing even when a * b does not fit
+// in u64. a = whole * d + rest, so the quotient is whole * b (never above the
+// true quotient) plus the rest term, computed by binary long division.
+fn tbl_mul_div(a: u64, b: u64, d: u64) -> u64 {
+    if d == 0 || a == 0 || b == 0 { return 0 }
+    let whole = a / d
+    let rest = a % d
+    let base = tbl_sat_mul(whole, b)
+    if rest == 0 { return base }
+    tbl_sat_add(base, tbl_mul_div_rest(rest, b, d))
+}
+
+// floor(rest * b / d) with rest < d: long division over the bits of b keeps
+// the running remainder below d, so no intermediate exceeds u64.
+fn tbl_mul_div_rest(rest: u64, b: u64, d: u64) -> u64 {
+    let q: u64 = 0
+    let rem: u64 = 0
+    let i: u64 = 64
+    while i > 0 {
+        i -= 1
+        q = q * 2
+        let carry: u64 = 0
+        // rem = (2 * rem) mod d; rem < d makes d - rem positive.
+        if rem >= d - rem {
+            rem = rem - (d - rem)
+            carry = 1
+        } else {
+            rem = rem + rem
+        }
+        let bit = (b >> i) & 1
+        if bit == 1 {
+            // rem = (rem + rest) mod d; rest < d makes d - rest positive.
+            if rem >= d - rest {
+                rem = rem - (d - rest)
+                carry += 1
+            } else {
+                rem = rem + rest
+            }
+        }
+        q += carry
+    }
+    q
+}
+
+// Smallest right shift that keeps the sums of both weight vectors inside u64.
+// At most 63: at 63 every weight is 0 or 1, so the sum of at most len entries
+// cannot overflow.
+fn tbl_fit_shift(mins: Vec<u64>, maxs: Vec<u64>) -> u64 {
+    let shift: u64 = 0
+    let fits = false
+    while !fits {
+        let sm: u64 = 0
+        let sx: u64 = 0
+        let over = false
+        for k in 0..mins.len() {
+            let a = mins[k] >> shift
+            let b = maxs[k] >> shift
+            if sm > std.u64.MAX - a || sx > std.u64.MAX - b { over = true }
+            sm = tbl_sat_add(sm, a)
+            sx = tbl_sat_add(sx, b)
+        }
+        if !over || shift >= 63 {
+            fits = true
+        } else {
+            shift += 1
+        }
+    }
+    shift
+}
+
+// Saturating sum of a vector of widths.
+fn tbl_sum(v: Vec<u64>) -> u64 {
+    let total: u64 = 0
+    for k in 0..v.len() {
+        total = tbl_sat_add(total, v[k])
+    }
+    total
+}
+
+// Hands the integer-division remainder out in column order. A column is
+// eligible while it is below `cap` (capped) or while its weight is positive
+// (uncapped). The remainder is always smaller than the number of eligible
+// columns, so one pass consumes it.
+fn tbl_fill(move out: Vec<u64>, left: u64, cap: Vec<u64>, capped: bool) -> Vec<u64> {
+    let remaining: u64 = left
+    for k in 0..out.len() {
+        if remaining == 0 { break }
+        let room = if capped { out[k] < cap[k] } else { cap[k] > 0 }
+        if room {
+            out[k] += 1
+            remaining -= 1
+        }
+    }
+    out
+}
+
+// Used column widths for one available table width.
+// min_w drives the length; a missing max_w entry falls back to min, and a max
+// below its min is raised, so max >= min always holds.
+pub fn tbl_distribute(min_w: Vec<u64>, max_w: Vec<u64>, available: u64) -> Vec<u64> {
+    let n = min_w.len()
+    let out: Vec<u64> = []
+    if n == 0 { return out }
+    let mins: Vec<u64> = []
+    let maxs: Vec<u64> = []
+    for k in 0..n {
+        let mn = min_w[k]
+        let mx = if k < max_w.len() { max_w[k] } else { mn }
+        mins.push(mn)
+        maxs.push(if mx < mn { mn } else { mx })
+    }
+    // Bring both sums into u64 range before any proportional split.
+    let shift = tbl_fit_shift(mins, maxs)
+    if shift > 0 {
+        for k in 0..n {
+            mins[k] = mins[k] >> shift
+            maxs[k] = maxs[k] >> shift
+        }
+    }
+    let sum_min = tbl_sum(mins)
+    let sum_max = tbl_sum(maxs)
+    if available >= sum_max {
+        // Wide enough: every column keeps max and the surplus follows max.
+        if sum_max == 0 {
+            // No intrinsic width: spread evenly, leftmost columns take the rest.
+            let each = available / n
+            let left = available % n
+            for k in 0..n { out.push(each + if k < left { 1 } else { 0 }) }
+            return out
+        }
+        let surplus = available - sum_max
+        for k in 0..n {
+            out.push(tbl_sat_add(maxs[k], tbl_mul_div(surplus, maxs[k], sum_max)))
+        }
+        let used = tbl_sum(out)
+        let left = if used < available { available - used } else { 0 }
+        return tbl_fill(move out, left, maxs, false)
+    }
+    if available >= sum_min {
+        // Between min and max: the extra follows (max - min).
+        let extra = available - sum_min
+        let span_total = sum_max - sum_min
+        for k in 0..n {
+            out.push(mins[k] + tbl_mul_div(extra, maxs[k] - mins[k], span_total))
+        }
+        let used = tbl_sum(out)
+        let left = available - used
+        return tbl_fill(move out, left, maxs, true)
+    }
+    // Too narrow: shrink min proportionally.
+    for k in 0..n {
+        out.push(tbl_mul_div(available, mins[k], sum_min))
+    }
+    let used = tbl_sum(out)
+    let left = available - used
+    tbl_fill(move out, left, mins, true)
+}
+
+// Height reserved for the table captions. Captions are content sized (never
+// stretched) and clipped to the available height, so the answer is the
+// guarded sum clamped by `available`. The sum saturates, so a caption set
+// that overflows u64 simply fills everything available.
+pub fn tbl_caption_height(captions: Vec<u64>, available: u64) -> u64 {
+    let total = tbl_sum(captions)
+    if total < available { total } else { available }
+}

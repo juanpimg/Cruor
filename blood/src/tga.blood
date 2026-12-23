@@ -1,0 +1,189 @@
+namespace megi
+
+// TGA (Truevision Targa) decoder into the engine's Image type.
+//
+// Supported: uncompressed and RLE true-colour (24/32-bit) plus 8-bit
+// colour-mapped images (types 1, 2, 9 and 10) with 15/16/24/32-bit palette
+// entries. Both vertical origins are honoured (descriptor bit 5), as is the
+// right-to-left bit (bit 4). Output is tight RGBA8 rows with the origin at the
+// top-left, the layout Image and Canvas share.
+//
+// Header layout (18 bytes, little-endian): id length, colour-map type, image
+// type, colour-map first index, colour-map length, colour-map entry size,
+// x/y origin, width, height, pixel depth, descriptor.
+//
+// Assumptions and limits:
+// - 15/16-bit true-colour, grayscale (types 3/11) and interleaved data are
+//   rejected with Bad.
+// - Dimensions are capped at 16 Mi pixels and every read is bounds-checked,
+//   so truncated input fails Bad instead of trapping.
+// - A 32-bit pixel keeps its attribute byte when the descriptor declares
+//   alpha bits, or when at least one alpha byte is non-zero; otherwise the
+//   image is opaque (the attribute byte is often left at zero).
+// - 16-bit palette entries are opaque RGB555; the attribute bit is ignored.
+// - Colour-map indices must lie in [first, first + count).
+
+const tga_max_pixels: u64 = 16_777_216
+
+// Palette location while decoding a colour-mapped image.
+@derive(Copy)
+struct TgaPalette { at: u64, entry_bytes: u64, first: u64, count: u64 }
+
+priv fn tga_u8_at(d: [u8], at: u64) -> u8 fails { Bad } {
+    if at >= d.len() { fail Bad { at } }
+    d[at]
+}
+
+priv fn tga_le_u16(d: [u8], at: u64) -> u16 fails { Bad } {
+    tga_u8_at(d, at)?.to_u16() + tga_u8_at(d, at + 1)?.to_u16() * 256
+}
+
+// Zero-filled RGBA8 buffer: Image has no public constructor.
+priv fn tga_zero_rgba(w: u64, h: u64) -> Vec<u8> {
+    let out = Vec.with_capacity(w * h * 4)
+    for _ in 0..(w * h * 4) {
+        out.push(0)
+    }
+    out
+}
+
+// 5-bit channel to 8-bit: replicate the high bits into the low ones.
+priv fn tga_expand5(v: u8) -> u8 { v * 8 + v / 4 }
+
+// RGBA8 offset for the n-th pixel in file order, applying both origin bits.
+priv fn tga_dest(n: u64, w: u64, h: u64, top_down: bool, rtl: bool) -> u64 {
+    let fx = n % w
+    let fy = n / w
+    let ox = if rtl { w - 1 - fx } else { fx }
+    let oy = if top_down { fy } else { h - 1 - fy }
+    (oy * w + ox) * 4
+}
+
+// Converts one file pixel at `at` into RGBA8 at out[dest..dest + 4]. For 8-bit
+// colour-mapped pixels `pal` locates the palette; bpp is 8, 24 or 32.
+priv fn tga_store(mut out: Vec<u8>, dest: u64, d: [u8], at: u64, bpp: u64, pal: TgaPalette) fails { Bad } {
+    if bpp == 24 {
+        out[dest] = tga_u8_at(d, at + 2)?
+        out[dest + 1] = tga_u8_at(d, at + 1)?
+        out[dest + 2] = tga_u8_at(d, at)?
+        out[dest + 3] = 255
+    } else if bpp == 32 {
+        out[dest] = tga_u8_at(d, at + 2)?
+        out[dest + 1] = tga_u8_at(d, at + 1)?
+        out[dest + 2] = tga_u8_at(d, at)?
+        out[dest + 3] = tga_u8_at(d, at + 3)?
+    } else {
+        let idx = tga_u8_at(d, at)?.to_u64()
+        if idx < pal.first || idx >= pal.first + pal.count { fail Bad { at } }
+        let e = pal.at + (idx - pal.first) * pal.entry_bytes
+        if pal.entry_bytes == 2 {
+            let v = tga_u8_at(d, e)?.to_u32() + tga_u8_at(d, e + 1)?.to_u32() * 256
+            out[dest] = tga_expand5((v >> 10).to_u8())
+            out[dest + 1] = tga_expand5(((v >> 5) & 31).to_u8())
+            out[dest + 2] = tga_expand5((v & 31).to_u8())
+            out[dest + 3] = 255
+        } else if pal.entry_bytes == 3 {
+            out[dest] = tga_u8_at(d, e + 2)?
+            out[dest + 1] = tga_u8_at(d, e + 1)?
+            out[dest + 2] = tga_u8_at(d, e)?
+            out[dest + 3] = 255
+        } else {
+            out[dest] = tga_u8_at(d, e + 2)?
+            out[dest + 1] = tga_u8_at(d, e + 1)?
+            out[dest + 2] = tga_u8_at(d, e)?
+            out[dest + 3] = tga_u8_at(d, e + 3)?
+        }
+    }
+}
+
+// 32-bit true-colour images often carry an all-zero attribute byte; keep the
+// alpha channel only when some pixel actually uses it.
+priv fn tga_opaque_if_unused_alpha(mut out: Vec<u8>) {
+    let any = false
+    let i: u64 = 3
+    while i < out.len() && !any {
+        if out[i] != 0 { any = true }
+        i += 4
+    }
+    if any { return }
+    let j: u64 = 3
+    while j < out.len() {
+        out[j] = 255
+        j += 4
+    }
+}
+
+pub fn tga_decode(data: [u8]) -> Image fails { Bad } {
+    if data.len() < 18 { fail Bad { at: 0 } }
+    let id_len = data[0].to_u64()
+    let cmap_type = data[1]
+    let img_type = data[2]
+    let cmap_first = tga_le_u16(data, 3)?.to_u64()
+    let cmap_len = tga_le_u16(data, 5)?.to_u64()
+    let cmap_entry = data[7].to_u64()
+    let w = tga_le_u16(data, 12)?.to_u64()
+    let h = tga_le_u16(data, 14)?.to_u64()
+    let bpp = data[16].to_u64()
+    let desc = data[17]
+    if w == 0 || h == 0 { fail Bad { at: 12 } }
+    if w * h > tga_max_pixels { fail Bad { at: 0 } }
+    let mapped = img_type == 1 || img_type == 9
+    let truecolor = img_type == 2 || img_type == 10
+    if !mapped && !truecolor { fail Bad { at: 2 } }
+    let compressed = img_type == 9 || img_type == 10
+    let entry_bytes = (cmap_entry + 7) / 8
+    if mapped {
+        if cmap_type != 1 || bpp != 8 || cmap_len == 0 { fail Bad { at: 2 } }
+        if cmap_entry != 15 && cmap_entry != 16 && cmap_entry != 24 && cmap_entry != 32 {
+            fail Bad { at: 7 }
+        }
+    } else if bpp != 24 && bpp != 32 {
+        fail Bad { at: 16 }
+    }
+    // Header, then image ID, then colour map, then pixel data.
+    let pal_at = 18 + id_len
+    let cmap_bytes = if cmap_type == 1 { cmap_len * entry_bytes } else { 0 }
+    let start = pal_at + cmap_bytes
+    if start > data.len() { fail Bad { at: start } }
+    let pal = TgaPalette { at: pal_at, entry_bytes, first: cmap_first, count: cmap_len }
+    let top_down = (desc & 32) != 0
+    let rtl = (desc & 16) != 0
+    let pix_bytes = bpp / 8
+    let total = w * h
+    let out = tga_zero_rgba(w, h)
+    let at = start
+    let n: u64 = 0
+    while n < total {
+        let run: u64 = 1
+        let rle = false
+        if compressed {
+            let hdr = tga_u8_at(data, at)?
+            at += 1
+            rle = (hdr & 128) != 0
+            run = (hdr & 127).to_u64() + 1
+            if n + run > total { fail Bad { at: at - 1 } }
+        }
+        if rle {
+            // One pixel read once, repeated `run` times.
+            let k: u64 = 0
+            while k < run {
+                tga_store(mut out, tga_dest(n, w, h, top_down, rtl), data, at, bpp, pal)?
+                n += 1
+                k += 1
+            }
+            at += pix_bytes
+        } else {
+            let k: u64 = 0
+            while k < run {
+                tga_store(mut out, tga_dest(n, w, h, top_down, rtl), data, at, bpp, pal)?
+                at += pix_bytes
+                n += 1
+                k += 1
+            }
+        }
+    }
+    if bpp == 32 && !mapped && (desc & 15) == 0 {
+        tga_opaque_if_unused_alpha(mut out)
+    }
+    Image { width: w, height: h, pixels: out }
+}

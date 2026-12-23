@@ -1,0 +1,118 @@
+namespace megi
+
+// Tests for incubator/opacity/opacity.blood. Not run here (no compiler in this
+// environment); they follow the style of src/raster_tests.blood.
+
+fn op_test_channel(c: Canvas, x: u64, y: u64, k: u64) -> u8 {
+    let v = Canvas.view(c)
+    v[(y * Canvas.width(c) + x) * 4 + k]
+}
+
+fn op_test_is_px(c: Canvas, x: u64, y: u64, r: u8, g: u8, b: u8, a: u8) -> bool {
+    op_test_channel(c, x, y, 0) == r
+        && op_test_channel(c, x, y, 1) == g
+        && op_test_channel(c, x, y, 2) == b
+        && op_test_channel(c, x, y, 3) == a
+}
+
+test "op_save copies the region row-major and clips to the canvas" {
+    let c = Canvas.new(2, 2)
+    let saved = op_save(c, 0, 0, 2, 2)
+    // Entire canvas: 2 * 2 pixels * 4 channels.
+    assert saved.len() == 16
+    // Hangs off the right and bottom edges: only the (1,1) pixel survives.
+    saved = op_save(c, 1, 1, 5, 5)
+    assert saved.len() == 4
+    // Entirely outside: empty buffer.
+    saved = op_save(c, 9, 0, 3, 3)
+    assert saved.len() == 0
+    saved = op_save(c, 0, 9, 3, 3)
+    assert saved.len() == 0
+    // Zero extent: empty buffer.
+    saved = op_save(c, 0, 0, 0, 5)
+    assert saved.len() == 0
+    saved = op_save(c, 0, 0, 5, 0)
+    assert saved.len() == 0
+}
+
+test "op_restore alpha 128 halves the difference to the saved background" {
+    let c = Canvas.new(3, 3)
+    let saved = op_save(c, 0, 0, 2, 2)
+    assert saved.len() == 16
+    // Paint the group: solid red over the whole 2x2 region.
+    c.fill_rect(0, 0, 2, 2, Color.rgb(255, 0, 0))
+    op_restore(mut c, 0, 0, 2, 2, saved, 128)
+    // saved white (255) and painted red (0) meet in the middle on g and b:
+    // (255 * 127 + 0 * 128) / 255 = 127, r stays 255.
+    assert op_test_is_px(c, 0, 0, 255, 127, 127, 255)
+    assert op_test_is_px(c, 1, 1, 255, 127, 127, 255)
+    // Outside the region nothing changed.
+    assert op_test_is_px(c, 2, 2, 255, 255, 255, 255)
+}
+
+test "op_restore alpha 0 keeps the saved region" {
+    let c = Canvas.new(2, 2)
+    let saved = op_save(c, 0, 0, 2, 2)
+    c.fill_rect(0, 0, 2, 2, Color.rgb(0, 0, 255))
+    op_restore(mut c, 0, 0, 2, 2, saved, 0)
+    assert op_test_is_px(c, 0, 0, 255, 255, 255, 255)
+    assert op_test_is_px(c, 1, 1, 255, 255, 255, 255)
+}
+
+test "op_restore alpha 255 leaves the painted region" {
+    let c = Canvas.new(1, 1)
+    let saved = op_save(c, 0, 0, 1, 1)
+    c.fill_rect(0, 0, 1, 1, Color.rgb(10, 20, 30))
+    op_restore(mut c, 0, 0, 1, 1, saved, 255)
+    assert op_test_is_px(c, 0, 0, 10, 20, 30, 255)
+}
+
+test "off-canvas region is a no-op" {
+    let c = Canvas.new(2, 2)
+    let saved = op_save(c, 9, 9, 3, 3)
+    assert saved.len() == 0
+    c.fill_rect(0, 0, 2, 2, Color.rgb(1, 2, 3))
+    op_restore(mut c, 9, 9, 3, 3, saved, 128)
+    op_apply(mut c, 9, 9, 3, 3, 128)
+    assert op_test_is_px(c, 0, 0, 1, 2, 3, 255)
+    assert op_test_is_px(c, 1, 1, 1, 2, 3, 255)
+}
+
+test "one by one region round-trips" {
+    let c = Canvas.new(2, 2)
+    c.set(0, 0, Color.rgb(200, 100, 50))
+    let saved = op_save(c, 0, 0, 1, 1)
+    assert saved.len() == 4
+    c.set(0, 0, Color.rgb(0, 0, 0))
+    op_restore(mut c, 0, 0, 1, 1, saved, 128)
+    // (saved * 127 + painted * 128) / 255, painted black:
+    // r = 200 * 127 / 255 = 99, g = 100 * 127 / 255 = 49, b = 50 * 127 / 255 = 24.
+    assert op_test_is_px(c, 0, 0, 99, 49, 24, 255)
+    // The neighbour is untouched.
+    assert op_test_is_px(c, 1, 0, 255, 255, 255, 255)
+}
+
+test "op_restore ignores a saved buffer of the wrong length" {
+    let c = Canvas.new(2, 2)
+    c.fill_rect(0, 0, 2, 2, Color.rgb(1, 2, 3))
+    let short: Vec<u8> = Vec.with_capacity(2)
+    short.push(9)
+    short.push(9)
+    op_restore(mut c, 0, 0, 2, 2, short, 128)
+    assert op_test_is_px(c, 0, 0, 1, 2, 3, 255)
+}
+
+test "op_apply multiplies the region alpha" {
+    let c = Canvas.new(2, 1)
+    c.set(0, 0, Color.rgba(100, 150, 200, 255))
+    op_apply(mut c, 0, 0, 1, 1, 128)
+    assert op_test_is_px(c, 0, 0, 100, 150, 200, 128)
+    // alpha 255 is a no-op.
+    op_apply(mut c, 0, 0, 1, 1, 255)
+    assert op_test_is_px(c, 0, 0, 100, 150, 200, 128)
+    // alpha 0 clears the alpha but keeps the colour.
+    op_apply(mut c, 0, 0, 1, 1, 0)
+    assert op_test_is_px(c, 0, 0, 100, 150, 200, 0)
+    // The pixel outside the region keeps its alpha.
+    assert op_test_is_px(c, 1, 0, 255, 255, 255, 255)
+}

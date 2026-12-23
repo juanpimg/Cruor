@@ -1,411 +1,300 @@
-namespace megi_css
+namespace megi
 
-// CSS Transforms Level 1: 2D transform parsing (subset, #1539).
-// Ported from crates/css/src/transform.rs.
+// 2D CSS transforms in pure integer arithmetic.
 //
-// Blood redesign: `impl Transform` methods become companion functions,
-// `const IDENTITY` becomes `Transform.identity()`, `RangeInclusive` arity
-// becomes a `(min, max)` pair, and `Display` is the existing `to_css()`.
+// No floating point and no libm are needed: angles are whole degrees,
+// scale/skew/matrix factors are thousandths (1.0 == 1000) and point
+// coordinates are whole pixels (i64).
+//
+// Rotation uses a 91-entry quarter-circle sine table (sin 0..90 degrees scaled
+// by 1000) and folds any angle into that quarter with the usual sign rules.
+// The residual error is about one thousandth of a pixel per rotated
+// coordinate; it is documented in NOTES.md together with the other limits.
 
-// A 2D affine transform matrix, or the identity for the `none`/initial value.
-pub struct Transform {
-    // Horizontal scale.
-    pub a: f32,
-    // Vertical skew.
-    pub b: f32,
-    // Horizontal skew.
-    pub c: f32,
-    // Vertical scale.
-    pub d: f32,
-    // Horizontal translation in px.
-    pub e: f32,
-    // Vertical translation in px.
-    pub f: f32,
-    // Percentage coefficient of e against the reference-box width (#2322).
-    priv ew: f32,
-    // Percentage coefficient of e against the reference-box height (#2322).
-    priv eh: f32,
-    // Percentage coefficient of f against the reference-box width (#2322).
-    priv fw: f32,
-    // Percentage coefficient of f against the reference-box height (#2322).
-    priv fh: f32,
-}
-
-// The identity transform (no visual effect).
-pub fn Transform.identity() -> Transform {
-    Transform {
-        a: 1.0,
-        b: 0.0,
-        c: 0.0,
-        d: 1.0,
-        e: 0.0,
-        f: 0.0,
-        ew: 0.0,
-        eh: 0.0,
-        fw: 0.0,
-        fh: 0.0,
-    }
-}
-
-// Builds an absolute 2D matrix from its six components.
-pub fn Transform.from_components(a: f32, b: f32, c: f32, d: f32, e: f32, f: f32) -> Transform {
-    let base = Transform.identity()
-    Transform { a, b, c, d, e, f, ..base }
-}
-
-// Parses a `transform` declaration value into a composed 2D matrix. Returns
-// None for `none`, malformed values, or non-finite numbers.
-pub fn Transform.parse(value: str) -> Option<Transform> {
-    let trimmed = value.trim()
-    if trimmed.is_empty() || eq_ignore_ascii_case(trimmed, "none") {
-        return .None
-    }
-    let matrix = Transform.identity()
-    for function in split_functions(trimmed)? {
-        let (name_raw, args) = function
-        let name = to_ascii_lowercase(name_raw)
-        let tokens = parse_args(args)?
-        // Strict arity per CSS Transforms 1 (#1667).
-        let kind: ArgKind = if name == "translate" || name == "translate3d" {
-            .Length
-        } else if name == "translatex" || name == "translatey" {
-            .Length
-        } else if name == "scale" || name == "scalex" || name == "scaley" {
-            .Number
-        } else if name == "rotate" || name == "skewx" || name == "skewy" {
-            .Angle
-        } else if name == "matrix" {
-            .Number
-        } else {
-            return .None // unsupported function -> whole value invalid
-        }
-        let (min_arity, max_arity): (u64, u64) = if name == "translate" {
-            (1, 2)
-        } else if name == "translatex" || name == "translatey" {
-            (1, 1)
-        } else if name == "translate3d" {
-            (3, 3)
-        } else if name == "scale" {
-            (1, 2)
-        } else if name == "scalex" || name == "scaley" {
-            (1, 1)
-        } else if name == "rotate" {
-            (1, 1)
-        } else if name == "matrix" {
-            (6, 6)
-        } else if name == "skewx" || name == "skewy" {
-            (1, 1)
-        } else {
-            (0, 0)
-        }
-        let count = tokens.len()
-        if count < min_arity || count > max_arity {
-            return .None
-        }
-        // Validate each token's unit against the function kind.
-        let values: Vec<LengthOrPercent> = []
-        for entry in tokens.clone() {
-            let (number, unit) = entry
-            let parsed: LengthOrPercent = if kind == .Length && (unit == "" || unit == "px") {
-                LengthOrPercent { px: number, percent: 0.0 }
-            } else if kind == .Length && unit == "%" {
-                LengthOrPercent { px: 0.0, percent: number }
-            } else if kind == .Number && unit == "" {
-                LengthOrPercent { px: number, percent: 0.0 }
-            } else if kind == .Angle && unit == "deg" {
-                LengthOrPercent { px: number, percent: 0.0 }
-            } else if kind == .Angle && unit == "rad" {
-                LengthOrPercent { px: to_degrees(number), percent: 0.0 }
-            } else if kind == .Angle && unit == "grad" {
-                LengthOrPercent { px: number * 0.9, percent: 0.0 }
-            } else if kind == .Angle && unit == "turn" {
-                LengthOrPercent { px: number * 360.0, percent: 0.0 }
-            } else {
-                // Unknown units and wrong unit kinds are invalid in this subset.
-                return .None
-            }
-            if !parsed.px.is_finite() || !parsed.percent.is_finite() {
-                return .None
-            }
-            values.push(parsed)
-        }
-        let numbers: Vec<f32> = []
-        for v in values.clone() {
-            numbers.push(v.px)
-        }
-        if name == "translate" || name == "translate3d" {
-            // translate3d(x, y, z): the 2D subset keeps x/y and ignores z.
-            let tx: LengthOrPercent = if values.len() > 0 {
-                values[0]
-            } else {
-                LengthOrPercent.default()
-            }
-            let ty: LengthOrPercent = if values.len() > 1 {
-                values[1]
-            } else {
-                LengthOrPercent.default()
-            }
-            matrix = multiply(matrix, translation_of(tx, ty))
-        } else if name == "translatex" {
-            matrix = multiply(matrix, translation_of(values[0], LengthOrPercent.default()))
-        } else if name == "translatey" {
-            matrix = multiply(matrix, translation_of(LengthOrPercent.default(), values[0]))
-        } else if name == "scale" {
-            let sx: f32 = if numbers.len() > 0 { numbers[0] } else { 1.0 }
-            let sy: f32 = if numbers.len() > 1 { numbers[1] } else { sx }
-            let base = Transform.identity()
-            matrix = multiply(matrix, Transform { a: sx, d: sy, ..base })
-        } else if name == "scalex" {
-            let base = Transform.identity()
-            matrix = multiply(matrix, Transform { a: numbers[0], ..base })
-        } else if name == "scaley" {
-            let base = Transform.identity()
-            matrix = multiply(matrix, Transform { d: numbers[0], ..base })
-        } else if name == "rotate" {
-            let radians = to_radians(numbers[0])
-            let (sin, cos) = std.f32.sin_cos(radians)
-            let base = Transform.identity()
-            matrix = multiply(matrix, Transform { a: cos, b: sin, c: -sin, d: cos, ..base })
-        } else if name == "matrix" {
-            // matrix(a, b, c, d, e, f) maps (x, y) to (a*x + c*y + e, b*x + d*y + f).
-            let base = Transform.identity()
-            matrix = multiply(
-                matrix,
-                Transform {
-                    a: numbers[0],
-                    b: numbers[1],
-                    c: numbers[2],
-                    d: numbers[3],
-                    e: numbers[4],
-                    f: numbers[5],
-                    ..base
-                },
-            )
-        } else if name == "skewx" {
-            // skewX(a) = matrix(1, 0, tan(a), 1, 0, 0).
-            let skew = std.f32.tan(to_radians(numbers[0]))
-            let base = Transform.identity()
-            matrix = multiply(matrix, Transform { c: skew, ..base })
-        } else if name == "skewy" {
-            // skewY(a) = matrix(1, tan(a), 0, 1, 0, 0).
-            let skew = std.f32.tan(to_radians(numbers[0]))
-            let base = Transform.identity()
-            matrix = multiply(matrix, Transform { b: skew, ..base })
-        } else {
-            assert false
-            return .None
-        }
-    }
-    if !is_finite(matrix) {
-        return .None
-    }
-    .Some(matrix)
-}
-
-// Applies this transform about `(origin_x, origin_y)`: T(origin) * self * T(-origin).
-pub fn Transform.around_origin(t: Transform, origin_x: f32, origin_y: f32) -> Transform {
-    if !origin_x.is_finite() || !origin_y.is_finite() {
-        return t.clone()
-    }
-    let base = Transform.identity()
-    let to_origin = Transform { e: origin_x, f: origin_y, ..base }
-    let base2 = Transform.identity()
-    let from_origin = Transform { e: -origin_x, f: -origin_y, ..base2 }
-    multiply(multiply(to_origin, t), from_origin)
-}
-
-// A pure translation, keeping each axis' percentage attached to its box dimension.
-fn translation_of(x: LengthOrPercent, y: LengthOrPercent) -> Transform {
-    let base = Transform.identity()
-    Transform { e: x.px, ew: x.percent, f: y.px, fh: y.percent, ..base }
-}
-
-// Resolves the percentage part of the translation against the reference box.
-pub fn Transform.resolve(t: Transform, width: f32, height: f32) -> Transform {
-    let w = if width.is_finite() { width } else { 0.0 }
-    let h = if height.is_finite() { height } else { 0.0 }
-    let base = t.clone()
-    Transform {
-        e: t.e + t.ew * w / 100.0 + t.eh * h / 100.0,
-        f: t.f + t.fw * w / 100.0 + t.fh * h / 100.0,
-        ew: 0.0,
-        eh: 0.0,
-        fw: 0.0,
-        fh: 0.0,
-        ..base
-    }
-}
-
-// Composes `left` with `right` (`left * right`).
-pub fn multiply(left: Transform, right: Transform) -> Transform {
-    Transform {
-        a: left.a * right.a + left.c * right.b,
-        b: left.b * right.a + left.d * right.b,
-        c: left.a * right.c + left.c * right.d,
-        d: left.b * right.c + left.d * right.d,
-        e: left.a * right.e + left.c * right.f + left.e,
-        f: left.b * right.e + left.d * right.f + left.f,
-        ew: left.a * right.ew + left.c * right.fw + left.ew,
-        eh: left.a * right.eh + left.c * right.fh + left.eh,
-        fw: left.b * right.ew + left.d * right.fw + left.fw,
-        fh: left.b * right.eh + left.d * right.fh + left.fh,
-    }
-}
-
-// Maps a point through the matrix.
-pub fn Transform.apply(t: Transform, x: f32, y: f32) -> (f32, f32) {
-    (t.a * x + t.c * y + t.e, t.b * x + t.d * y + t.f)
-}
-
-// Whether every component is finite.
-pub fn is_finite(t: Transform) -> bool {
-    t.a.is_finite()
-        && t.b.is_finite()
-        && t.c.is_finite()
-        && t.d.is_finite()
-        && t.e.is_finite()
-        && t.f.is_finite()
-        && t.ew.is_finite()
-        && t.eh.is_finite()
-        && t.fw.is_finite()
-        && t.fh.is_finite()
-}
-
-// Serializes to the CSS `matrix(...)` form.
-pub fn Transform.to_css(t: Transform) -> str {
-    "matrix(${fmt_num(t.a)}, ${fmt_num(t.b)}, ${fmt_num(t.c)}, ${fmt_num(t.d)}, ${fmt_num(t.e)}, ${fmt_num(t.f)})"
-}
-
-pub fn fmt_num(value: f32) -> str {
-    let rounded = std.f32.round(value * 1_000_000.0) / 1_000_000.0
-    if std.f32.fract(rounded) == 0.0 {
-        let out: str = ""
-        std.text.push_i64(mut out, rounded.to_i64())
-        out
-    } else {
-        std.text.show(rounded)
-    }
-}
-
-// Splits a function list like `translate(10px) scale(2)` into `(name, args)` pairs.
-fn split_functions(value: str) -> Option<Vec<(str, str)>> {
-    let out: Vec<(str, str)> = []
-    let i: u64 = 0
-    while i < value.len() {
-        while i < value.len() && is_ascii_whitespace_byte(value.byte(i)) {
-            i += 1
-        }
-        if i >= value.len() {
-            break
-        }
-        let name_start = i
-        while i < value.len()
-            && (is_ascii_alphanumeric(value.byte(i).to_u32()) || value.byte(i) == '-')
-        {
-            i += 1
-        }
-        if i == name_start || i >= value.len() || value.byte(i) != '(' {
-            return .None
-        }
-        let name = own_slice(value, name_start, i)
-        i += 1 // '('
-        let args_start = i
-        let depth: u64 = 1
-        while i < value.len() && depth > 0 {
-            let b = value.byte(i)
-            if b == '(' {
-                depth += 1
-            } else if b == ')' {
-                depth -= 1
-            }
-            if depth > 0 {
-                i += 1
-            }
-        }
-        if depth != 0 {
-            return .None
-        }
-        let args = own_slice(value, args_start, i)
-        i += 1 // ')'
-        out.push((name, args))
-        while i < value.len() && is_ascii_whitespace_byte(value.byte(i)) {
-            i += 1
-        }
-    }
-    if out.is_empty() { .None } else { .Some(out) }
-}
-
-// A `<length-percentage>` transform argument (#2322).
-@derive(Copy)
-pub struct LengthOrPercent {
-    pub px: f32,
-    pub percent: f32,
-}
-
-pub fn LengthOrPercent.default() -> LengthOrPercent {
-    LengthOrPercent { px: 0.0, percent: 0.0 }
-}
-
-// The unit kind a transform function expects for its arguments.
+// One transform function. `a` and `b` are interpreted per kind:
+//   Translate: a = tx px, b = ty px
+//   Scale:     a = sx milli, b = sy milli
+//   Rotate:    a = degrees, b = 0
+//   SkewX:     a = degrees, b = 0
+//   SkewY:     a = degrees, b = 0
+//   Matrix:    a = packed(m11, m12, m21), b = packed(m22, m31, m32),
+//              every entry in thousandths. CSS matrix(a,b,c,d,e,f) maps to
+//              m11=a m12=b m21=c m22=d m31=e m32=f.
 @derive(Copy, Eq)
-pub enum ArgKind {
-    Length,
-    Number,
-    Angle,
+pub enum TfKind { Translate, Scale, Rotate, SkewX, SkewY, Matrix }
+
+@derive(Copy, Eq)
+pub struct Tf { pub kind: TfKind, pub a: i64, pub b: i64 }
+
+@derive(Copy, Eq)
+pub struct TfPoint { pub x: i64, pub y: i64 }
+
+pub fn Tf.new(kind: TfKind, a: i64, b: i64) -> Tf {
+    Tf { kind, a, b }
 }
 
-// Parses comma/whitespace-separated `<number><unit>` tokens into `(value, unit)`
-// pairs. The whole token must be consumed: a garbage suffix like `qpx` is
-// rejected (#1667).
-fn parse_args(args: str) -> Option<Vec<(f32, str)>> {
-    let out: Vec<(f32, str)> = []
-    let start: u64 = 0
+pub fn TfPoint.new(x: i64, y: i64) -> TfPoint {
+    TfPoint { x, y }
+}
+
+// ---------- fixed point ----------
+
+const Tf_ONE: i64 = 1000
+
+// A matrix entry is packed in a 21-bit lane so three of them fit in one i64
+// (3 * 21 = 63 bits). Lanes are unsigned; sign is restored on unpack.
+const Tf_LANE: i64 = 2097152
+const Tf_LANE_HALF: i64 = 1048576
+const Tf_LANE_SQ: i64 = 4398046511104
+
+fn tf_mask_lane(v: i64) -> i64 {
+    let r = v % Tf_LANE
+    if r < 0 { r + Tf_LANE } else { r }
+}
+
+fn tf_pack3(v0: i64, v1: i64, v2: i64) -> i64 {
+    tf_mask_lane(v0) + tf_mask_lane(v1) * Tf_LANE + tf_mask_lane(v2) * Tf_LANE_SQ
+}
+
+fn tf_unpack(packed: i64, lane: i64) -> i64 {
+    let lane_size: i64 = 1
+    let i: i64 = 0
+    while i < lane {
+        lane_size *= Tf_LANE
+        i += 1
+    }
+    let raw = packed / lane_size % Tf_LANE
+    if raw >= Tf_LANE_HALF { raw - Tf_LANE } else { raw }
+}
+
+// ---------- parsing ----------
+
+fn tf_lower_byte(b: u8) -> u8 {
+    if b >= 65 && b <= 90 { b + 32 } else { b }
+}
+
+// Whether `name` equals `want`, ignoring ASCII case (CSS function names are
+// case-insensitive).
+fn tf_name_is(name: str, want: str) -> bool {
+    if name.len() != want.len() { return false }
     let i: u64 = 0
-    while i <= args.len() {
-        let at_end = i == args.len()
-        let is_sep = if at_end {
-            true
-        } else {
-            let b = args.byte(i)
-            b == ',' || is_ascii_whitespace_byte(b)
+    while i < name.len() {
+        if tf_lower_byte(name.byte(i)) != tf_lower_byte(want.byte(i)) { return false }
+        i += 1
+    }
+    true
+}
+
+fn tf_is_name_byte(b: u8) -> bool {
+    (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || b == 45
+}
+
+fn tf_is_space(b: u8) -> bool {
+    b == 32 || b == 9 || b == 10 || b == 12 || b == 13
+}
+
+// Comma or space separated arguments, trimmed and without empty pieces.
+fn tf_args(args: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for chunk in args.split(",") {
+        for piece in chunk.split(" ") {
+            let t = piece.trim()
+            if t.len() > 0 { out.push(t.clone()) }
         }
-        if is_sep {
-            if i > start {
-                let token = own_slice(args, start, i)
-                let split = token_split(token)
-                let number = own_slice(token, 0, split)
-                if number.is_empty() {
-                    return .None
+    }
+    out
+}
+
+// Signed number in thousandths. Reads an optional sign, digits and a decimal
+// part, then stops at the first unit letter ("px", "deg", ...). Junk reads as 0.
+fn tf_num(t: str) -> i64 {
+    let whole: i64 = 0
+    let frac: i64 = 0
+    let frac_scale: i64 = 1
+    let neg = false
+    let dot = false
+    let i: u64 = 0
+    if t.len() > 0 && (t.byte(0) == 45 || t.byte(0) == 43) {
+        neg = t.byte(0) == 45
+        i = 1
+    }
+    while i < t.len() {
+        let b = t.byte(i)
+        if b >= 48 && b <= 57 {
+            let d = (b - 48).to_u64().to_i64()
+            if dot {
+                if frac_scale < Tf_ONE {
+                    frac = frac * 10 + d
+                    frac_scale *= 10
                 }
-                let value: f32 = match (try std.num.parse_f32(number)) {
-                    .Ok(v) => v,
-                    .Err(_) => return .None,
-                }
-                if !value.is_finite() {
-                    return .None
-                }
-                let unit = to_ascii_lowercase(own_slice(token, split, token.len()))
-                out.push((value, unit))
+            } else {
+                whole = whole * 10 + d
             }
-            start = i + 1
-        }
-        if at_end {
+        } else if b == 46 {
+            dot = true
+        } else {
             break
         }
         i += 1
     }
-    if out.is_empty() { .None } else { .Some(out) }
+    let v = whole * Tf_ONE + frac * Tf_ONE / frac_scale
+    if neg { 0 - v } else { v }
 }
 
-// Index of the first byte that starts the unit (not digit/sign/dot/exponent).
-fn token_split(token: str) -> u64 {
-    for i in 0..token.len() {
-        let b = token.byte(i)
-        let numeric = is_ascii_digit(b.to_u32()) || b == '-' || b == '+' || b == '.' || b == 'e'
-            || b == 'E'
-        if !numeric {
-            return i
-        }
+// First argument as whole degrees (fractions of a degree are truncated).
+fn tf_angle(parts: Vec<str>) -> i64 {
+    if parts.len() == 0 { return 0 }
+    tf_num(parts[0]) / Tf_ONE
+}
+
+// Builds one Tf from a function name and its raw argument text. Unknown names
+// and malformed argument lists yield None so the caller can skip them.
+fn tf_make(name: str, args: str) -> Option<Tf> {
+    let parts = tf_args(args)
+    if tf_name_is(name, "translate") {
+        let tx: i64 = 0
+        let ty: i64 = 0
+        if parts.len() > 0 { tx = tf_num(parts[0]) / Tf_ONE }
+        if parts.len() > 1 { ty = tf_num(parts[1]) / Tf_ONE }
+        .Some(Tf.new(.Translate, tx, ty))
+    } else if tf_name_is(name, "scale") {
+        if parts.len() == 0 { return .None }
+        let sx = tf_num(parts[0])
+        let sy = sx
+        if parts.len() > 1 { sy = tf_num(parts[1]) }
+        .Some(Tf.new(.Scale, sx, sy))
+    } else if tf_name_is(name, "rotate") {
+        .Some(Tf.new(.Rotate, tf_angle(parts), 0))
+    } else if tf_name_is(name, "skewx") {
+        .Some(Tf.new(.SkewX, tf_angle(parts), 0))
+    } else if tf_name_is(name, "skewy") {
+        .Some(Tf.new(.SkewY, tf_angle(parts), 0))
+    } else if tf_name_is(name, "matrix") {
+        if parts.len() < 6 { return .None }
+        let m11 = tf_num(parts[0])
+        let m12 = tf_num(parts[1])
+        let m21 = tf_num(parts[2])
+        let m22 = tf_num(parts[3])
+        let m31 = tf_num(parts[4])
+        let m32 = tf_num(parts[5])
+        .Some(Tf.new(.Matrix, tf_pack3(m11, m12, m21), tf_pack3(m22, m31, m32)))
+    } else {
+        .None
     }
-    token.len()
+}
+
+// Parses a transform list such as
+// "translate(10px, 5px) scale(2) rotate(45deg)". Junk tokens are skipped.
+pub fn tf_parse(s: str) -> Vec<Tf> {
+    let out: Vec<Tf> = []
+    let i: u64 = 0
+    while i < s.len() {
+        if !tf_is_name_byte(s.byte(i)) {
+            i += 1
+            continue
+        }
+        let start = i
+        while i < s.len() && tf_is_name_byte(s.byte(i)) { i += 1 }
+        let name = s[start..i].clone()
+        while i < s.len() && tf_is_space(s.byte(i)) { i += 1 }
+        if i >= s.len() || s.byte(i) != 40 { continue }
+        i += 1
+        let arg_start = i
+        while i < s.len() && s.byte(i) != 41 { i += 1 }
+        let args = s[arg_start..i].clone()
+        if i < s.len() { i += 1 }
+        let t = tf_make(name, args)
+        if t is .Some(v) { out.push(v) }
+    }
+    out
+}
+
+// ---------- trigonometry ----------
+
+// sin(0..90 degrees) * 1000, rounded to the nearest integer.
+const Tf_SIN: [i64; 91] = [
+    0, 17, 35, 52, 70, 87, 105, 122, 139, 156,
+    174, 191, 208, 225, 242, 259, 276, 292, 309, 326,
+    342, 358, 375, 391, 407, 423, 438, 454, 469, 485,
+    500, 515, 530, 545, 559, 574, 588, 602, 616, 629,
+    643, 656, 669, 682, 695, 707, 719, 731, 743, 755,
+    766, 777, 788, 799, 809, 819, 829, 839, 848, 857,
+    866, 875, 883, 891, 899, 906, 914, 921, 927, 934,
+    940, 946, 951, 956, 961, 966, 970, 974, 978, 982,
+    985, 988, 990, 993, 995, 996, 998, 999, 999, 1000,
+    1000,
+]
+
+// sin(deg) * 1000 for any whole angle, from the quarter-circle table.
+fn tf_sin(deg: i64) -> i64 {
+    let d = deg % 360
+    if d < 0 { d = d + 360 }
+    if d <= 90 {
+        Tf_SIN[d.to_u64()]
+    } else if d <= 180 {
+        Tf_SIN[(180 - d).to_u64()]
+    } else if d <= 270 {
+        0 - Tf_SIN[(d - 180).to_u64()]
+    } else {
+        0 - Tf_SIN[(360 - d).to_u64()]
+    }
+}
+
+// tan(deg) * 1000. At 90 and 270 degrees, where tan is undefined, it is 0.
+fn tf_tan(deg: i64) -> i64 {
+    let c = tf_sin(deg + 90)
+    if c == 0 { return 0 }
+    tf_sin(deg) * Tf_ONE / c
+}
+
+// ---------- applying ----------
+
+fn tf_rotate(x: i64, y: i64, deg: i64) -> TfPoint {
+    let s = tf_sin(deg)
+    let c = tf_sin(deg + 90)
+    TfPoint.new((x * c - y * s) / Tf_ONE, (x * s + y * c) / Tf_ONE)
+}
+
+fn tf_matrix(x: i64, y: i64, t: Tf) -> TfPoint {
+    let m11 = tf_unpack(t.a, 0)
+    let m12 = tf_unpack(t.a, 1)
+    let m21 = tf_unpack(t.a, 2)
+    let m22 = tf_unpack(t.b, 0)
+    let m31 = tf_unpack(t.b, 1)
+    let m32 = tf_unpack(t.b, 2)
+    TfPoint.new(
+        (m11 * x + m21 * y + m31) / Tf_ONE,
+        (m12 * x + m22 * y + m32) / Tf_ONE,
+    )
+}
+
+fn tf_one(x: i64, y: i64, t: Tf) -> TfPoint {
+    if t.kind == .Translate {
+        TfPoint.new(x + t.a, y + t.b)
+    } else if t.kind == .Scale {
+        TfPoint.new(x * t.a / Tf_ONE, y * t.b / Tf_ONE)
+    } else if t.kind == .Rotate {
+        tf_rotate(x, y, t.a)
+    } else if t.kind == .SkewX {
+        TfPoint.new(x + y * tf_tan(t.a) / Tf_ONE, y)
+    } else if t.kind == .SkewY {
+        TfPoint.new(x, y + x * tf_tan(t.a) / Tf_ONE)
+    } else {
+        tf_matrix(x, y, t)
+    }
+}
+
+// Applies every transform to the point, walking the list left to right: the
+// first entry is applied first and each result feeds the next entry. An empty
+// list is the identity. See NOTES.md for how this differs from full CSS
+// matrix multiplication order.
+pub fn tf_apply(p: TfPoint, ts: Vec<Tf>) -> TfPoint {
+    let x = p.x
+    let y = p.y
+    for t in ts {
+        let q = tf_one(x, y, t)
+        x = q.x
+        y = q.y
+    }
+    TfPoint.new(x, y)
 }
