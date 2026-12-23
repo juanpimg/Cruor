@@ -6,10 +6,14 @@ namespace megi
 //
 // Faces (FACE_SANS / FACE_SERIF / FACE_MONO, see draw_text_face):
 //   * regular: ATLAS_SANS             advances ADVANCES_HEX
-//   * bold:    ATLAS_SANS_BOLD        advances BOLD_ADVANCES_HEX (Liberation Sans Bold)
-//   * serif:   ATLAS_SERIF            advances SERIF_ADVANCES_HEX (Noto Serif)
+//   * bold:    ATLAS_SANS_BOLD        advances BOLD_ADVANCES_HEX (Noto Sans Bold)
+//   * serif:   ATLAS_SERIF            advances SERIF_ADVANCES_HEX (Liberation Serif)
 //   * mono:    ATLAS_MONO             advances MONO_ADVANCES_HEX (Noto Sans Mono)
-//     Each face also has a bold atlas (e.g. ATLAS_SERIF_BOLD).
+//     Each face also has a bold atlas (e.g. ATLAS_SERIF_BOLD). Advances are
+//     fixed point, FONT_ADV_UNITS per pixel (see font_data.blood): 16 px
+//     advances such as Noto Sans Mono's 9.6 px would otherwise round to 10
+//     (+4 %). Each glyph advance is rounded to the target size separately
+//     because layout sums token widths and needs additive measurements.
 //   * italic:  synthetic oblique. There is no oblique atlas: each source row of
 //     the selected face's glyph is shifted right by
 //     (h - 1 - row) * size / (4 * FONT_PX) - h * size / (8 * FONT_PX) pixels,
@@ -61,11 +65,12 @@ pub const FACE_SANS: u64 = 0
 pub const FACE_SERIF: u64 = 1
 pub const FACE_MONO: u64 = 2
 
-// One decoded glyph: ink rectangle inside the atlas and the pen advance.
+// One decoded glyph: ink rectangle inside the atlas. The pen advance lives in
+// the fixed-point advances string (hex_word), not here.
 // `left` is stored biased by LEFT_BIAS because bearings can be slightly
 // negative (e.g. -1 for "j"); see gen_font.py.
 @derive(Copy)
-struct Glyph { advance: u64, left: u64, top: u64, w: u64, h: u64, offset: u64 }
+struct Glyph { left: u64, top: u64, w: u64, h: u64, offset: u64 }
 
 const LEFT_BIAS: u64 = 8
 
@@ -75,6 +80,18 @@ fn hex_nibble(b: u8) -> u64 {
 
 fn hex_byte(s: str, at: u64) -> u64 {
     hex_nibble(s.byte(at * 2)) * 16 + hex_nibble(s.byte(at * 2 + 1))
+}
+
+// One glyph advance: two hex bytes, big-endian, in 1/FONT_ADV_UNITS px.
+fn hex_word(s: str, at: u64) -> u64 {
+    hex_byte(s, at * 2) * 256 + hex_byte(s, at * 2 + 1)
+}
+
+fn advance_units(size: u64, units: u64) -> u64 {
+    // Round once per run, to nearest: Chrome keeps fractional advances and
+    // our integer boxes should land on the closest pixel, not always below.
+    let den = FONT_PX * FONT_ADV_UNITS
+    (units * size + den / 2) / den
 }
 
 fn face_or_default(face: u64) -> u64 {
@@ -97,13 +114,15 @@ fn decode_glyphs(data: [u8]) -> Vec<Glyph> {
     let glyphs: Vec<Glyph> = Vec.with_capacity(GLYPH_COUNT)
     let pos: u64 = 0
     for _ in 0..GLYPH_COUNT {
-        let advance = data[pos].to_u64()
+        // The atlas keeps the nominal integer advance byte for its ink box;
+        // the pen uses the fixed-point advances string instead.
+        let _ = data[pos]
         let left = data[pos + 1].to_u64()
         let top = data[pos + 2].to_u64()
         let w = data[pos + 3].to_u64()
         let h = data[pos + 4].to_u64()
         pos += 5
-        glyphs.push(Glyph { advance, left, top, w, h, offset: pos })
+        glyphs.push(Glyph { left, top, w, h, offset: pos })
         pos += w * h
     }
     glyphs
@@ -138,15 +157,19 @@ pub fn text_width_styled(text: str, size: u64, bold: bool) -> u64 {
 }
 
 // Advance width of `text` on the selected face; unknown faces use sans.
+// Each glyph advance is converted separately: layout sums token widths, so
+// the result must be additive (width(a + b) == width(a) + width(b)) or a line
+// can wrap while its parts claim to fit. Round-once over the whole run would
+// match Chrome better but breaks that invariant.
 pub fn text_width_face(text: str, size: u64, face: u64, bold: bool) -> u64 {
     let advances = advances_for_face(face_or_default(face), bold)
     let total: u64 = 0
     for cp: u32 in text.chars() {
         if glyph_index(cp.to_u64()) is .Some(gi) {
-            total += hex_byte(advances, gi)
+            total += advance_units(size, hex_word(advances, gi))
         }
     }
-    scaled(total, size)
+    total
 }
 
 // Draws `text` with its top-left at (x, y); returns the advance width.
@@ -358,9 +381,9 @@ priv fn draw_run(mut c: Canvas, x: u64, y: u64, text: str, size: u64, color: Col
         ATLAS_SANS
     }
     let glyphs = decode_glyphs(data)
+    let advances = advances_for_face(face, bold)
     let italic = font_style == FONT_STYLE_ITALIC
-    // Totals are only needed to re-space a fitted bold run; other runs keep
-    // the historical per-glyph rounding and never pay for this pass.
+    // Totals are only needed to re-space a fitted bold run.
     let bold_total: u64 = 0
     let regular_total: u64 = 0
     let bold_advances = if fit { advances_for_face(face, true) } else { "" }
@@ -368,8 +391,8 @@ priv fn draw_run(mut c: Canvas, x: u64, y: u64, text: str, size: u64, color: Col
     if fit {
         for cp: u32 in text.chars() {
             if glyph_index(cp.to_u64()) is .Some(gi) {
-                bold_total += hex_byte(bold_advances, gi)
-                regular_total += hex_byte(regular_advances, gi)
+                bold_total += hex_word(bold_advances, gi)
+                regular_total += hex_word(regular_advances, gi)
             }
         }
     }
@@ -384,16 +407,23 @@ priv fn draw_run(mut c: Canvas, x: u64, y: u64, text: str, size: u64, color: Col
             // Fitted bold runs keep the face's ink but walk the regular
             // advance grid, so the run ends exactly where layout expects.
             // Bold glyphs are spread proportionally through the run to avoid
-            // piling up at its start. Other runs keep the historical
-            // per-glyph rounding.
-            if fit && bold && bold_total > 0 {
-                bold_units += g.advance
-                pen = x + (bold_units * regular_total / bold_total) * sz / FONT_PX
+            // piling up at its start. Other runs step the pen glyph by glyph,
+            // matching text_width() exactly (layout sums token widths).
+            if fit && bold && bold_total > 0 && sz != FONT_PX {
+                bold_units += hex_word(bold_advances, gi)
+                pen = x + advance_units(sz, bold_units * regular_total / bold_total)
             } else if fit && bold {
-                regular_units += hex_byte(regular_advances, gi)
-                pen = x + regular_units * sz / FONT_PX
+                let a = hex_word(regular_advances, gi)
+                if sz == FONT_PX {
+                    // At the atlas size the regular grid is additive: step
+                    // per glyph so the run ends exactly at text_width().
+                    pen += advance_units(sz, a)
+                } else {
+                    regular_units += a
+                    pen = x + advance_units(sz, regular_units)
+                }
             } else {
-                pen += g.advance * sz / FONT_PX
+                pen += advance_units(sz, hex_word(advances, gi))
             }
         }
     }
