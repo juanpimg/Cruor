@@ -11,7 +11,7 @@ input/shortcuts, tabs/menus/session bookkeeping as data, and chrome state. The
 shell itself is a Rune app; Rune, `wgpu`, `winit`, the GPU surface, the web
 view and every widget builder are out of scope.
 
-The lane is **28 code files plus `package.blood`: 6,554 lines and 152 `test`
+The lane is **29 code files plus `package.blood`: 6,715 lines and 155 `test`
 blocks**. Every Rust `#[test]` whose subject is pure has a Blood counterpart
 with the same cases and expected values, except the deviations listed below.
 
@@ -33,6 +33,7 @@ with the same cases and expected values, except the deviations listed below.
 | `hit_test.blood` | `state/hover.rs` hit testing + `worker.rs` `LinkRegion`/`InteractiveRegion` |
 | `interactions.blood` | `state/interactions.rs` (press ripples, focus-ring fades) |
 | `geometry.blood` | `state/geometry.rs` + `clamp_viewport` and the layout decision from `state/viewport.rs` + scroll metrics |
+| `session.blood` | session state as data: tab snapshot, active index and zoom (restore is engine work) |
 | `bands.blood` | `state/bands.rs` (on-demand raster band cache arithmetic) |
 | `watchdog.blood` | `state/watchdog.rs` |
 | `tab_drag.blood` | `state/tab_drag.rs` |
@@ -91,7 +92,11 @@ with the same cases and expected values, except the deviations listed below.
 - **`[f32; 4]` find hits become `FindHit`** so the payload has a normal
   equality.
 - **`rune::TextEdit` becomes `UrlEdit`** (text + anchor/focus, clamped to the
-  text length). Character-boundary snapping and shaping belong to Rune.
+  text length and snapped down to a character boundary). Shaping and display
+  transforms belong to Rune.
+- **Tab metadata helpers take final text**: `Tab.apply_frame_meta` stores the
+  URL it is given in the address draft; `display_url`/`title_from_url`
+  derivation lives in the URL module, not here.
 - **Framework enums are re-declared as data** (`Key`, `Mods`, `CursorKind`)
   rather than imported, since Rune is not a dependency of this lane.
 - **No catchable panics.** `unwrap`/`expect`/`panic!` become `assert false`
@@ -104,10 +109,12 @@ with the same cases and expected values, except the deviations listed below.
 3. Shortcut/routing tests drive the pure tables; the oracle's tests go through
    a Rune runtime, so focus and pointer effects are not reproducible.
 4. Hover tests assert hit indices/cursors, not the resolved URL (URL parser).
-5. Store round-trip tests use `std.sys.MemFs`, not the real filesystem.
+5. Store round-trip tests use `std.sys.MemFs` or plain text
+   (`History`/`Settings` parse and serialize), never the real filesystem.
 6. `History.search` folds ASCII case only (`str::to_lowercase` is Unicode).
 7. Time-based tests pass `now`/`clock` explicitly.
 8. Menu tests cover clamping and dismissal state without a Rune layout pass.
+9. Session capture is a data snapshot; restoring tabs needs the engine.
 
 ## Known limits
 
@@ -128,8 +135,8 @@ After the port batches settled, the lane was audited for duplicate top-level
 declarations and for files over the 500-line cap (both clean), then a few
 cross-file type fixes were applied:
 
-- `TabStrip.move_tab` handles `Vec::remove`'s `Option` result before
-  re-inserting the tab.
+- `TabStrip.move_tab` rebuilds the tab vector (no fallible `Vec::insert`),
+  preserving the active tab by id.
 - `Bookmarks.set_folder` stores an owned folder (`trim().clone()`), not a
   `view str`.
 - Iteration cursors (`Chars`) are materialised into `Vec<u32>` before being
