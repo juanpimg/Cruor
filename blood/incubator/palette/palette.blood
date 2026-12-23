@@ -1,0 +1,249 @@
+namespace megi
+
+// Median-cut colour quantization for image encoding.
+//
+// Input is tight RGBA8 (four bytes per pixel, origin top-left). Fully
+// transparent pixels (alpha 0) carry no visible colour and are skipped, as
+// the classic median-cut algorithm does.
+//
+// One box is a half-open range [lo, hi) of the opaque pixels kept in a single
+// Vec. Each box caches the widest of its red/green/blue ranges and which
+// channel that is. A split sorts the range on that channel (a stable counting
+// sort, O(n + 256), no comparator closure) and cuts it at the pixel median, so
+// both halves are non-empty. The loop stops at the requested number of boxes
+// (capped at 256, the most an 8-bit index can address) or when no box can
+// split. The palette is the rounded RGB average of each box, fully opaque.
+//
+// Reference: Heckbert, "Color Image Quantization for Frame Buffer Display"
+// (SIGGRAPH 1982) - the median-cut construction. The largest-range box is
+// split first and each box is averaged, the usual formulation.
+
+// An 8-bit palette index addresses at most 256 entries.
+const pal_color_cap: u64 = 256
+
+// Half-open pixel range plus the split decision cached for it.
+@derive(Copy)
+priv struct PalBox {
+    lo: u64
+    hi: u64
+    span: u64
+    channel: u64
+}
+
+priv fn pal_abs_diff(a: u64, b: u64) -> u64 {
+    if a > b { a - b } else { b - a }
+}
+
+// Red is channel 0, green 1, blue 2.
+priv fn pal_channel(c: Color, channel: u64) -> u64 {
+    if channel == 0 {
+        c.r.to_u64()
+    } else if channel == 1 {
+        c.g.to_u64()
+    } else {
+        c.b.to_u64()
+    }
+}
+
+// Measures [lo, hi): the widest channel range wins, ties keep the lower
+// channel (red, then green, then blue) so a split is deterministic.
+priv fn pal_box_of(pixels: Vec<Color>, lo: u64, hi: u64) -> PalBox {
+    if lo >= hi {
+        return PalBox { lo, hi, span: 0, channel: 0 }
+    }
+    let rmin: u64 = 255
+    let rmax: u64 = 0
+    let gmin: u64 = 255
+    let gmax: u64 = 0
+    let bmin: u64 = 255
+    let bmax: u64 = 0
+    let i = lo
+    while i < hi {
+        let c = pixels[i]
+        let r = c.r.to_u64()
+        let g = c.g.to_u64()
+        let b = c.b.to_u64()
+        if r < rmin { rmin = r }
+        if r > rmax { rmax = r }
+        if g < gmin { gmin = g }
+        if g > gmax { gmax = g }
+        if b < bmin { bmin = b }
+        if b > bmax { bmax = b }
+        i += 1
+    }
+    let span = rmax - rmin
+    let channel = 0
+    if gmax - gmin > span {
+        span = gmax - gmin
+        channel = 1
+    }
+    if bmax - bmin > span {
+        span = bmax - bmin
+        channel = 2
+    }
+    PalBox { lo, hi, span, channel }
+}
+
+// Stable counting sort of [lo, hi) on one channel. 256 buckets make it linear
+// in the range size, and equal channel values keep their input order.
+priv fn pal_sort_range(mut pixels: Vec<Color>, lo: u64, hi: u64, channel: u64) {
+    let counts: Vec<u64> = []
+    let k = 0
+    while k < 256 {
+        counts.push(0)
+        k += 1
+    }
+    let i = lo
+    while i < hi {
+        let v = pal_channel(pixels[i], channel)
+        counts[v] += 1
+        i += 1
+    }
+    // Turn counts into each bucket's first output slot.
+    let next: u64 = 0
+    k = 0
+    while k < 256 {
+        let n = counts[k]
+        counts[k] = next
+        next += n
+        k += 1
+    }
+    let temp: Vec<Color> = []
+    i = lo
+    while i < hi {
+        temp.push(Color.rgb(0, 0, 0))
+        i += 1
+    }
+    i = lo
+    while i < hi {
+        let c = pixels[i]
+        let v = pal_channel(c, channel)
+        let slot = counts[v]
+        temp[slot] = c
+        counts[v] = slot + 1
+        i += 1
+    }
+    i = lo
+    while i < hi {
+        pixels[i] = temp[i - lo]
+        i += 1
+    }
+}
+
+// Rounded RGB average of [lo, hi), fully opaque. An empty box is black; the
+// caller never builds one, but the function stays total.
+priv fn pal_average(pixels: Vec<Color>, lo: u64, hi: u64) -> Color {
+    if lo >= hi {
+        return Color.rgb(0, 0, 0)
+    }
+    let n = hi - lo
+    let r: u64 = 0
+    let g: u64 = 0
+    let b: u64 = 0
+    let i = lo
+    while i < hi {
+        let c = pixels[i]
+        r += c.r.to_u64()
+        g += c.g.to_u64()
+        b += c.b.to_u64()
+        i += 1
+    }
+    // Add half the count before dividing: (sum + n / 2) / n rounds to nearest.
+    let half = n / 2
+    Color.rgb(((r + half) / n).to_u8(), ((g + half) / n).to_u8(), ((b + half) / n).to_u8())
+}
+
+/// Quantizes an RGBA8 image to at most `max_colors` colours with median cut.
+/// Fully transparent pixels are ignored; an empty (or fully transparent)
+/// image, or `max_colors == 0`, yields an empty palette. `max_colors` is
+/// capped at 256.
+pub fn pal_median_cut(rgba: [u8], max_colors: u64) -> Vec<Color> {
+    let pixels: Vec<Color> = []
+    let i = 0
+    while i + 3 < rgba.len() {
+        if rgba[i + 3] != 0 {
+            pixels.push(Color.rgb(rgba[i], rgba[i + 1], rgba[i + 2]))
+        }
+        i += 4
+    }
+    if pixels.len() == 0 {
+        return []
+    }
+    let cap = if max_colors > pal_color_cap { pal_color_cap } else { max_colors }
+    if cap == 0 {
+        return []
+    }
+    let boxes: Vec<PalBox> = []
+    boxes.push(pal_box_of(pixels, 0, pixels.len()))
+    while boxes.len() < cap {
+        // Split the splittable box with the widest channel range; the first
+        // one wins ties, so the result is deterministic.
+        let best = boxes.len()
+        let best_span: u64 = 0
+        let j = 0
+        while j < boxes.len() {
+            let bx = boxes[j]
+            if bx.span > best_span {
+                best_span = bx.span
+                best = j
+            }
+            j += 1
+        }
+        if best == boxes.len() {
+            break
+        }
+        let bx = boxes[best]
+        pal_sort_range(mut pixels, bx.lo, bx.hi, bx.channel)
+        let mid = bx.lo + (bx.hi - bx.lo) / 2
+        boxes[best] = pal_box_of(pixels, bx.lo, mid)
+        boxes.push(pal_box_of(pixels, mid, bx.hi))
+    }
+    let palette: Vec<Color> = []
+    let j = 0
+    while j < boxes.len() {
+        let bx = boxes[j]
+        palette.push(pal_average(pixels, bx.lo, bx.hi))
+        j += 1
+    }
+    palette
+}
+
+/// Index of the palette entry closest to `c` by squared RGB distance (alpha is
+/// ignored). Ties keep the first entry. An empty palette returns 0, since an
+/// index must be returned; callers should not use it then.
+pub fn pal_nearest(palette: Vec<Color>, c: Color) -> u64 {
+    if palette.len() == 0 {
+        return 0
+    }
+    let best: u64 = 0
+    let best_d: u64 = 0xFFFFFFFFFFFFFFFF
+    let i = 0
+    while i < palette.len() {
+        let p = palette[i]
+        let dr = pal_abs_diff(p.r.to_u64(), c.r.to_u64())
+        let dg = pal_abs_diff(p.g.to_u64(), c.g.to_u64())
+        let db = pal_abs_diff(p.b.to_u64(), c.b.to_u64())
+        let d = dr * dr + dg * dg + db * db
+        if d < best_d {
+            best_d = d
+            best = i
+        }
+        i += 1
+    }
+    best
+}
+
+/// Appends one palette index per pixel to `out` and returns it. Each index is
+/// `pal_nearest` of the pixel's RGB, so transparent pixels are mapped too.
+/// The input is read as tight RGBA8; trailing bytes that do not form a whole
+/// pixel are ignored. Indices are stored as u8, so the palette must hold at
+/// most 256 entries (pal_median_cut guarantees that).
+pub fn pal_map_index(rgba: [u8], palette: Vec<Color>, mut out: Vec<u8>) -> Vec<u8> {
+    let i = 0
+    while i + 3 < rgba.len() {
+        let c = Color.rgb(rgba[i], rgba[i + 1], rgba[i + 2])
+        out.push(pal_nearest(palette, c).to_u8())
+        i += 4
+    }
+    out
+}

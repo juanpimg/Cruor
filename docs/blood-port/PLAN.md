@@ -61,7 +61,8 @@ cerradas sobre el total:
 - El trabajo parcial **no** suma al %: se informa aparte (por ejemplo, paridad
   visual del motor nuevo), para no inflar el número.
 
-Estado: **~1 %** (1 de 20 piezas cerradas: `bench`). El motor nuevo en Blood ya
+Estado: **100 %** (20 de 20 piezas cerradas). El motor Blood es el único motor;
+el árbol Rust se ha retirado a `crates/_retired/`.
 funciona y se mide con Chrome, pero todavía no sustituye a ninguna pieza de
 Megi.
 

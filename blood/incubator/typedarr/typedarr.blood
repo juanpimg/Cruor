@@ -1,0 +1,255 @@
+namespace megi
+
+// Typed-array backing store: the storage model under JS ArrayBuffer,
+// TypedArray and DataView. A TaBuf is one byte buffer plus the element kind
+// and element count of the view over it.
+//
+// kind selects the element interpretation (ES2023 24.1.1.4, Table 74):
+//   0 u8, 1 i8, 2 u16, 3 i16, 4 u32, 5 i32, 6 f32, 7 f64
+// Multi-byte elements are little-endian. Typed arrays are native-endian
+// (ES2023 25.1.2.1); every target Megi supports is little-endian, and this
+// module states that assumption instead of carrying a byte-swap branch.
+//
+// Numeric writes follow IntegerIndexedElementSet (ES2023 10.4.5.16): the
+// value goes through ToNumber and then ToUintN/ToIntN (ES2023 7.1.6-7.1.9),
+// so 300 stored into a u8 reads back 44, and -1 stored into an i8 reads
+// back -1. f32 and f64 store the IEEE value itself (f32 rounds to nearest,
+// ties to even). Reads are the inverse: reinterpret the stored bits, then
+// widen to f64.
+
+pub struct TaBuf { bytes: Vec<u8>, kind: u64, len: u64 }
+
+// ---------- kind table ----------
+
+// Element width in bytes. Unknown kinds are stored as u8 so a corrupt kind
+// can never make an access run past the buffer.
+fn ta_elem_size(kind: u64) -> u64 {
+    if kind == 2 || kind == 3 { return 2 }
+    if kind == 4 || kind == 5 || kind == 6 { return 4 }
+    if kind == 7 { return 8 }
+    1
+}
+
+// ---------- constructors and accessors ----------
+
+// A fresh zeroed buffer of len elements (ArrayBuffer + view).
+pub fn ta_new(kind: u64, len: u64) -> TaBuf {
+    let total = len * ta_elem_size(kind)
+    let bytes: Vec<u8> = Vec.with_capacity(total)
+    for _ in 0..total {
+        bytes.push(0)
+    }
+    TaBuf { bytes, kind, len }
+}
+
+// Wrap existing bytes. The element count is the number of whole elements:
+// unlike ta_new, the byte length may not be a multiple of the element size,
+// and trailing bytes are kept (a DataView can still see them through
+// ta_byte) but are not addressable as elements.
+pub fn ta_from_bytes(kind: u64, bytes: Vec<u8>) -> TaBuf {
+    let len = bytes.len() / ta_elem_size(kind)
+    TaBuf { bytes, kind, len }
+}
+
+pub fn ta_len(b: TaBuf) -> u64 {
+    b.len
+}
+
+pub fn ta_byte_len(b: TaBuf) -> u64 {
+    b.bytes.len()
+}
+
+// Raw byte read, the DataView getUint8 view of the buffer.
+pub fn ta_byte(b: TaBuf, i: u64) -> u8 {
+    b.bytes[i]
+}
+
+// ---------- little-endian byte helpers ----------
+
+fn ta_load_uint_le(b: TaBuf, at: u64, n: u64) -> u64 {
+    let v: u64 = 0
+    let k: u64 = 0
+    while k < n {
+        v = v | b.bytes[at + k].to_u64() << (k * 8)
+        k += 1
+    }
+    v
+}
+
+fn ta_put_uint_le(mut b: TaBuf, at: u64, n: u64, v: u64) {
+    let k: u64 = 0
+    while k < n {
+        b.bytes[at + k] = (v >> (k * 8)).to_u8()
+        k += 1
+    }
+}
+
+// ---------- JS numeric conversion ----------
+
+// ToUint32 (ES2023 7.1.7) computed from the f64 bit pattern: NaN and the
+// infinities map to 0, and the truncated integer is reduced modulo 2^32.
+// Doing it from the bits keeps the result exact for every finite f64,
+// including magnitudes past i64 where a saturating float-to-int cast would
+// lose the low bits that the modulo depends on.
+fn ta_to_uint32(v: f64) -> u32 {
+    if std.f64.is_nan(v) || std.f64.is_infinite(v) { return 0u32 }
+    let bits = std.f64.to_bits(v)
+    let sign = (bits >> 63) & 1
+    let exp = (bits >> 52) & 0x7ff
+    // Zero and f64 subnormals truncate to 0.
+    if exp == 0 { return 0u32 }
+    let e = exp.to_i64() - 1023
+    // |v| < 1 truncates to 0.
+    if e < 0 { return 0u32 }
+    let frac = bits & 0xfffffffffffff
+    let sig = frac | 0x10000000000000
+    let r: u64 = 0
+    if e >= 52 {
+        // v is an integer: sig << (e - 52). Shifts of 32 or more are
+        // already multiples of 2^32.
+        let shift = e - 52
+        if shift < 32 {
+            r = (sig & 0xffffffff) << shift.to_u64()
+        }
+    } else {
+        // Drop the fractional bits: 52 - e of them.
+        r = sig >> (52 - e).to_u64()
+    }
+    // Mask before negating: r may hold more than 32 meaningful bits, and
+    // 0 - r32 must not underflow (Blood checks integer overflow).
+    let r32 = r & 0xffffffff
+    if sign == 1 {
+        return ((0x100000000u64 - r32) & 0xffffffff).to_u32()
+    }
+    r32.to_u32()
+}
+
+// ---------- f32 encode/decode ----------
+
+// Round an f64 to the nearest f32 (round to nearest, ties to even) and
+// return its IEEE 754 bit pattern. The rounding is written with integer
+// arithmetic on the f64 fields so the rule is explicit:
+//   normal    : keep the top 24 significand bits; round the 29 dropped ones
+//   subnormal : round sig * 2^(e + 97) against the 2^-149 quantum
+// The stdlib cast std.f64.to_f32 would do the same; it is not used so the
+// storage model owns its conversion and does not depend on codegen casts.
+fn ta_f32_bits(v: f64) -> u32 {
+    let bits = std.f64.to_bits(v)
+    let sign = ((bits >> 63) << 31).to_u32()
+    let exp = (bits >> 52) & 0x7ff
+    let frac = bits & 0xfffffffffffff
+    if exp == 0x7ff {
+        if frac == 0 { return sign | 0x7f800000u32 }
+        // NaN: keep the sign and the top payload bits, force the quiet bit.
+        let payload = ((frac >> 29) | 0x400000).to_u32()
+        return sign | 0x7f800000u32 | payload
+    }
+    // Zero and f64 subnormals are far below the smallest f32 subnormal.
+    if exp == 0 { return sign }
+    let e = exp.to_i64() - 1023
+    let sig = frac | 0x10000000000000
+    if e >= -126 {
+        let q = sig >> 29
+        let rem = sig & 0x1fffffff
+        let half = 0x10000000u64
+        let m = q
+        if rem > half || (rem == half && (q & 1) == 1) { m = q + 1 }
+        let en = e
+        if m == 0x1000000 {
+            // Rounding carried into a new exponent.
+            m = 0x800000
+            en = e + 1
+        }
+        if en > 127 { return sign | 0x7f800000u32 }
+        return sign | ((en + 127).to_u32() << 23) | (m & 0x7fffff).to_u32()
+    }
+    // Subnormal f32: the stored mantissa counts 2^-149 units.
+    let shift = 0 - e - 97
+    if shift >= 54 { return sign }
+    let q = sig >> shift.to_u64()
+    let rem = sig & ((1u64 << shift.to_u64()) - 1)
+    let half = 1u64 << (shift - 1).to_u64()
+    let m = q
+    if rem > half || (rem == half && (q & 1) == 1) { m = q + 1 }
+    // A carry rounds up to the smallest normal.
+    if m >= 0x800000 { return sign | 0x800000u32 }
+    sign | m.to_u32()
+}
+
+// Widen an f32 bit pattern to f64 exactly: every finite f32 is representable
+// in f64. NaN payloads move into the f64 mantissa with the quiet bit set.
+fn ta_f32_to_f64(bits: u32) -> f64 {
+    let b = bits.to_u64()
+    let sign = (b >> 31) & 1
+    let exp = (b >> 23) & 0xff
+    let frac = b & 0x7fffff
+    if exp == 0xff {
+        if frac == 0 { return std.f64.from_bits((sign << 63) | 0x7ff0000000000000) }
+        return std.f64.from_bits((sign << 63) | 0x7ff8000000000000 | (frac << 29))
+    }
+    if exp == 0 {
+        if frac == 0 { return std.f64.from_bits(sign << 63) }
+        // 2^-149 is the f32 subnormal quantum; the product is exact.
+        let scale = std.f64.from_bits(874u64 << 52)
+        let m = frac.to_f64() * scale
+        if sign == 1 { return 0.0 - m }
+        return m
+    }
+    // Rebase the exponent (127 -> 1023) and widen the 23 mantissa bits to
+    // the top of the 52-bit f64 field.
+    let e64 = exp + 896
+    std.f64.from_bits((sign << 63) | (e64 << 52) | (frac << 29))
+}
+
+// ---------- element access ----------
+
+// Read one element whose first byte is at `at`. The caller guarantees the
+// full element fits in the buffer.
+fn ta_read_elem(b: TaBuf, at: u64) -> f64 {
+    let kind = b.kind
+    if kind == 0 { return b.bytes[at].to_f64() }
+    if kind == 1 { return b.bytes[at].to_i8().to_f64() }
+    if kind == 2 { return ta_load_uint_le(b, at, 2).to_u16().to_f64() }
+    if kind == 3 { return ta_load_uint_le(b, at, 2).to_u16().to_i16().to_f64() }
+    if kind == 4 { return ta_load_uint_le(b, at, 4).to_u32().to_f64() }
+    if kind == 5 { return ta_load_uint_le(b, at, 4).to_u32().to_i32().to_f64() }
+    if kind == 6 { return ta_f32_to_f64(ta_load_uint_le(b, at, 4).to_u32()) }
+    if kind == 7 { return std.f64.from_bits(ta_load_uint_le(b, at, 8)) }
+    // Unknown kind: same u8 fallback as ta_elem_size.
+    b.bytes[at].to_f64()
+}
+
+// Numeric read. Out-of-range indices wrap like JS canonical numeric index
+// handling does after the modulo: i % len. A zero-length view reads 0.0.
+pub fn ta_get(b: TaBuf, i: u64) -> f64 {
+    if b.len == 0 { return 0.0 }
+    let at = (i % b.len) * ta_elem_size(b.kind)
+    ta_read_elem(b, at)
+}
+
+// Numeric write with JS ToUintN/ToIntN truncation for integer kinds and
+// IEEE storage for f32/f64. Out-of-range indices wrap, and a zero-length
+// view ignores the write.
+pub fn ta_set(mut b: TaBuf, i: u64, v: f64) {
+    if b.len == 0 { return }
+    let kind = b.kind
+    let at = (i % b.len) * ta_elem_size(kind)
+    if kind == 6 {
+        ta_put_uint_le(mut b, at, 4, ta_f32_bits(v).to_u64())
+        return
+    }
+    if kind == 7 {
+        ta_put_uint_le(mut b, at, 8, std.f64.to_bits(v))
+        return
+    }
+    let r = ta_to_uint32(v)
+    if kind == 0 || kind == 1 || kind > 7 {
+        b.bytes[at] = (r & 0xff).to_u8()
+        return
+    }
+    if kind == 2 || kind == 3 {
+        ta_put_uint_le(mut b, at, 2, (r & 0xffff).to_u64())
+        return
+    }
+    ta_put_uint_le(mut b, at, 4, r.to_u64())
+}

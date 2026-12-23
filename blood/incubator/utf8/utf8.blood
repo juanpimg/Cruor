@@ -1,0 +1,183 @@
+namespace megi
+
+// UTF-8 conversion with maximal-subpart replacement.
+//
+// Decoding follows the WHATWG Encoding Standard's UTF-8 decoder (section 4.2):
+// a valid sequence yields its code point, and each maximal invalid subpart
+// yields exactly one U+FFFD. The byte that ended a subpart is reprocessed, so
+// overlong forms, surrogates and values above U+10FFFF are rejected byte by
+// byte, and a truncated tail never traps. Encoding always emits the shortest
+// form; surrogates and out-of-range code points become U+FFFD.
+
+// ---------- sequence shape ----------
+
+// Expected sequence length for a lead byte, or 0 when the byte can never
+// start a sequence (continuation bytes, overlong C0/C1 leads, F5-FF).
+priv fn utf8_sequence_len(b: u8) -> u64 {
+    if b >= 0xC2 && b <= 0xDF {
+        return 2
+    }
+    if b >= 0xE0 && b <= 0xEF {
+        return 3
+    }
+    if b >= 0xF0 && b <= 0xF4 {
+        return 4
+    }
+    0
+}
+
+// Lowest legal second byte: E0 needs A0+ (no overlong 3-byte form) and F0
+// needs 90+ (no overlong 4-byte form).
+priv fn utf8_second_low(b: u8) -> u8 {
+    if b == 0xE0 {
+        return 0xA0
+    }
+    if b == 0xF0 {
+        return 0x90
+    }
+    0x80
+}
+
+// Highest legal second byte: ED stops at 9F (no surrogates) and F4 at 8F
+// (nothing above U+10FFFF).
+priv fn utf8_second_high(b: u8) -> u8 {
+    if b == 0xED {
+        return 0x9F
+    }
+    if b == 0xF4 {
+        return 0x8F
+    }
+    0xBF
+}
+
+// Whether `b` is a continuation byte (10xxxxxx).
+priv fn utf8_is_cont(b: u8) -> bool {
+    b >= 0x80 && b <= 0xBF
+}
+
+// ---------- decoding ----------
+
+// One step of the decoder: code point, next offset, and whether it was valid.
+// On an invalid subpart the code point is U+FFFD and `next` points just past
+// the consumed maximal subpart, so `next` always advances while
+// `at < bytes.len()`. A truncated tail consumes everything up to the end.
+priv fn utf8_step(bytes: [u8], at: u64) -> (u32, u64, bool) {
+    let n = bytes.len()
+    if at >= n {
+        return (0xFFFD, at, false)
+    }
+    let b0 = bytes[at]
+    if b0 < 0x80 {
+        return (b0.to_u32(), at + 1, true)
+    }
+    let need = utf8_sequence_len(b0)
+    if need == 0 {
+        return (0xFFFD, at + 1, false)
+    }
+    if at + 1 >= n {
+        return (0xFFFD, n, false)
+    }
+    let b1 = bytes[at + 1]
+    if b1 < utf8_second_low(b0) || b1 > utf8_second_high(b0) {
+        return (0xFFFD, at + 1, false)
+    }
+    if need == 2 {
+        let cp = ((b0.to_u32() & 0x1F) << 6) | (b1.to_u32() & 0x3F)
+        return (cp, at + 2, true)
+    }
+    if at + 2 >= n {
+        return (0xFFFD, n, false)
+    }
+    let b2 = bytes[at + 2]
+    if !(utf8_is_cont(b2)) {
+        return (0xFFFD, at + 2, false)
+    }
+    if need == 3 {
+        let cp = ((b0.to_u32() & 0x0F) << 12) | ((b1.to_u32() & 0x3F) << 6) | (b2.to_u32() & 0x3F)
+        return (cp, at + 3, true)
+    }
+    if at + 3 >= n {
+        return (0xFFFD, n, false)
+    }
+    let b3 = bytes[at + 3]
+    if !(utf8_is_cont(b3)) {
+        return (0xFFFD, at + 3, false)
+    }
+    let cp = ((b0.to_u32() & 0x07) << 18) | ((b1.to_u32() & 0x3F) << 12) | ((b2.to_u32() & 0x3F) << 6) | (b3.to_u32() & 0x3F)
+    (cp, at + 4, true)
+}
+
+// Decode one code point starting at `at`. Invalid input yields U+FFFD and
+// consumes the maximal valid subpart, per the WHATWG decoder. Callers should
+// only call it while `at < bytes.len()`; past the end it returns (U+FFFD, at).
+pub fn utf8_next(bytes: [u8], at: u64) -> (u32, u64) {
+    let res = utf8_step(bytes, at)
+    (res.0, res.1)
+}
+
+// Decode the whole slice to code points. Never traps: invalid subparts become
+// U+FFFD, so encoding the result always yields valid UTF-8.
+pub fn utf8_decode(bytes: [u8]) -> Vec<u32> {
+    let out: Vec<u32> = []
+    let n = bytes.len()
+    let i: u64 = 0
+    while i < n {
+        let res = utf8_step(bytes, i)
+        out.push(res.0)
+        i = res.1
+    }
+    out
+}
+
+// True when `bytes` is well-formed UTF-8. A canonically encoded U+FFFD is
+// valid; only malformed subparts are rejected.
+pub fn utf8_valid(bytes: [u8]) -> bool {
+    let n = bytes.len()
+    let i: u64 = 0
+    while i < n {
+        let res = utf8_step(bytes, i)
+        if !res.2 {
+            return false
+        }
+        i = res.1
+    }
+    true
+}
+
+// ---------- encoding ----------
+
+// Append one code point as shortest-form UTF-8. Surrogates and values above
+// U+10FFFF are not scalar values and become U+FFFD.
+priv fn utf8_push(mut out: Vec<u8>, cp: u32) {
+    let c = cp
+    if c > 0x10FFFF || (c >= 0xD800 && c <= 0xDFFF) {
+        c = 0xFFFD
+    }
+    if c < 0x80 {
+        out.push(c.to_u8())
+    } else if c < 0x800 {
+        out.push((0xC0 | (c >> 6)).to_u8())
+        out.push((0x80 | (c & 0x3F)).to_u8())
+    } else if c < 0x10000 {
+        out.push((0xE0 | (c >> 12)).to_u8())
+        out.push((0x80 | ((c >> 6) & 0x3F)).to_u8())
+        out.push((0x80 | (c & 0x3F)).to_u8())
+    } else {
+        out.push((0xF0 | (c >> 18)).to_u8())
+        out.push((0x80 | ((c >> 12) & 0x3F)).to_u8())
+        out.push((0x80 | ((c >> 6) & 0x3F)).to_u8())
+        out.push((0x80 | (c & 0x3F)).to_u8())
+    }
+}
+
+// Encode code points to UTF-8. Non-scalar values become U+FFFD, so the output
+// is always valid UTF-8.
+pub fn utf8_encode(cps: Vec<u32>) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let i: u64 = 0
+    while i < cps.len() {
+        utf8_push(mut out, cps[i])
+        i += 1
+    }
+    out
+}

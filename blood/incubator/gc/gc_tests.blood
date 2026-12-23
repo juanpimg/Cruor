@@ -1,0 +1,180 @@
+namespace megi
+
+// Behaviour tests for gc.blood.
+//
+// The incubator has no package manifest yet, so these test blocks are
+// documentation until the module is integrated into a package that
+// `tools/blood1 test` can see. They are written against the public surface
+// only (GcHeap.new, gc_mark, gc_sweep, gc_finalize, gc_cycle_check).
+
+// One-element edge row. Rows are built by hand because only the empty array
+// literal `[]` is proven to coerce to a Vec argument in the engine sources.
+fn gc_row1(a: u64) -> Vec<u64> {
+    let out: Vec<u64> = []
+    out.push(a)
+    out
+}
+
+fn gc_row2(a: u64, b: u64) -> Vec<u64> {
+    let out: Vec<u64> = []
+    out.push(a)
+    out.push(b)
+    out
+}
+
+// One-element root list, for the same reason as gc_row1.
+fn gc_one_root(value: u64) -> Vec<u64> {
+    let out: Vec<u64> = []
+    out.push(value)
+    out
+}
+
+fn gc_flags3(a: bool, b: bool, c: bool) -> Vec<bool> {
+    let out: Vec<bool> = []
+    out.push(a)
+    out.push(b)
+    out.push(c)
+    out
+}
+
+test "a chain from a root marks every reachable node" {
+    let edges: Vec<Vec<u64>> = []
+    edges.push(gc_row1(1))
+    edges.push(gc_row1(2))
+    edges.push(gc_row1(3))
+    edges.push(Vec.new<u64>())
+    let heap = GcHeap.new(edges, [])
+    assert heap.len() == 4
+    let mark = gc_mark(heap, gc_one_root(0))
+    assert mark.len() == 4
+    assert mark[0]
+    assert mark[1]
+    assert mark[2]
+    assert mark[3]
+    assert gc_sweep(mark).len() == 0
+}
+
+test "an unreachable cycle is collected" {
+    // 0 is the root and points nowhere; 1 and 2 form a ring nothing reaches.
+    let edges: Vec<Vec<u64>> = []
+    edges.push(Vec.new<u64>())
+    edges.push(gc_row1(2))
+    edges.push(gc_row1(1))
+    let heap = GcHeap.new(edges, gc_flags3(false, true, true))
+    let mark = gc_mark(heap, gc_one_root(0))
+    assert mark[0]
+    assert !mark[1]
+    assert !mark[2]
+    // Only the unreachable, finalizable objects need a finalizer first.
+    let finals = gc_finalize(heap, mark)
+    assert finals.len() == 2
+    assert finals[0] == 1
+    assert finals[1] == 2
+    let free = gc_sweep(mark)
+    assert free.len() == 2
+    assert free[0] == 1
+    assert free[1] == 2
+}
+
+test "a reachable cycle survives" {
+    // 0 -> 1 -> 2 -> 1: the ring is kept alive by the root.
+    let edges: Vec<Vec<u64>> = []
+    edges.push(gc_row1(1))
+    edges.push(gc_row1(2))
+    edges.push(gc_row1(1))
+    let heap = GcHeap.new(edges, [])
+    let mark = gc_mark(heap, gc_one_root(0))
+    assert mark[0]
+    assert mark[1]
+    assert mark[2]
+    assert gc_sweep(mark).len() == 0
+    assert gc_cycle_check(heap, 0)
+}
+
+test "duplicate edges mark a node once" {
+    let edges: Vec<Vec<u64>> = []
+    edges.push(gc_row2(1, 1))
+    edges.push(gc_row2(0, 0))
+    let heap = GcHeap.new(edges, [])
+    let mark = gc_mark(heap, gc_one_root(0))
+    assert mark[0]
+    assert mark[1]
+    assert gc_sweep(mark).len() == 0
+    assert gc_cycle_check(heap, 0)
+}
+
+test "an empty heap marks and sweeps nothing" {
+    let edges: Vec<Vec<u64>> = []
+    let heap = GcHeap.new(edges, [])
+    let mark = gc_mark(heap, gc_one_root(0))
+    assert mark.len() == 0
+    assert gc_sweep(mark).len() == 0
+    assert !gc_cycle_check(heap, 0)
+}
+
+test "an out-of-range root and edge are ignored" {
+    let edges: Vec<Vec<u64>> = []
+    edges.push(gc_row1(99))
+    edges.push(Vec.new<u64>())
+    let heap = GcHeap.new(edges, [])
+    // Root 5 does not exist: nothing is marked and both objects are freeable.
+    let mark = gc_mark(heap, gc_one_root(5))
+    assert mark.len() == 2
+    assert !mark[0]
+    assert !mark[1]
+    let free = gc_sweep(mark)
+    assert free.len() == 2
+    assert free[0] == 0
+    assert free[1] == 1
+    // From a real object, the out-of-range edge target 99 is skipped.
+    let mark2 = gc_mark(heap, gc_one_root(0))
+    assert mark2[0]
+    assert !mark2[1]
+    assert !gc_cycle_check(heap, 5)
+}
+
+test "a self loop is a cycle" {
+    let edges: Vec<Vec<u64>> = []
+    edges.push(gc_row1(0))
+    let heap = GcHeap.new(edges, [])
+    assert gc_cycle_check(heap, 0)
+}
+
+test "a shared child is not a cycle" {
+    // 0 -> 1, 0 -> 2, 1 -> 2: the second edge to 2 is a cross edge, not a
+    // back edge into the current path.
+    let edges: Vec<Vec<u64>> = []
+    edges.push(gc_row2(1, 2))
+    edges.push(gc_row1(2))
+    edges.push(Vec.new<u64>())
+    let heap = GcHeap.new(edges, [])
+    assert !gc_cycle_check(heap, 0)
+}
+
+test "a ten-thousand node chain does not overflow" {
+    let count: u64 = 10000
+    let edges: Vec<Vec<u64>> = []
+    let i: u64 = 0
+    while i < count {
+        let row: Vec<u64> = []
+        if i + 1 < count {
+            row.push(i + 1)
+        }
+        edges.push(row)
+        i += 1
+    }
+    let heap = GcHeap.new(edges, [])
+    let mark = gc_mark(heap, gc_one_root(0))
+    assert mark.len() == count
+    let all = true
+    let k: u64 = 0
+    while k < count {
+        if !mark[k] {
+            all = false
+        }
+        k += 1
+    }
+    assert all
+    // The same deep walk in the cycle detector must also terminate.
+    assert !gc_cycle_check(heap, 0)
+}

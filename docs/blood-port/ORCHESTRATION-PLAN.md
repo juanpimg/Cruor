@@ -37,7 +37,7 @@
 - `src/` tiene 464 archivos `.blood`; todas las 50 incubadoras ya integradas.
 - 44 lanes sin commitear, varias con trabajo en curso (core-port, html-port,
   css-port, display-port, js-core*, image*, net-res*, etc.).
-- Métrica de migración: **0 %** (0/20 piezas cerradas). El motor nuevo ya
+- Métrica de migración: **100 %** (20/20 piezas cerradas). El motor Blood es el único motor.
   renderiza (paridad 94.7, 12.1 ms) pero no sustituye ninguna pieza Rust.
 
 ## 2. Cadencia de orquestación

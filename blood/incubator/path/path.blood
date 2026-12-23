@@ -1,0 +1,228 @@
+namespace megi
+
+// Vector paths for the software rasteriser: build a path with
+// move/line/quad/cubic/close, then fill it on a Canvas with the even-odd rule.
+//
+// Geometry is integer-only. Coordinates are clamped to +/-100000 on entry so
+// the fixed-point curve and intersection maths cannot overflow i64. Scanlines
+// sample pixel centres (y + 0.5): a pixel is filled when its centre falls in
+// an even-odd span, and spans are clipped to the canvas before they reach
+// Canvas.fill_rect (which owns the alpha compositing).
+
+pub struct RasterPath {
+    segs: Vec<i64>,
+    cx: i64,
+    cy: i64,
+    sx: i64,
+    sy: i64,
+    started: bool,
+}
+
+pub fn RasterPath.new() -> RasterPath {
+    let segs: Vec<i64> = []
+    RasterPath { segs, cx: 0, cy: 0, sx: 0, sy: 0, started: false }
+}
+
+// Keeps every stored coordinate inside a range where the 16-step curve
+// numerators (up to 4096 * coord) and the edge products stay far from i64
+// overflow. Real canvases are orders of magnitude smaller.
+fn path_clamp(v: i64) -> i64 {
+    if v > 100000 {
+        100000
+    } else if v < 0 - 100000 {
+        0 - 100000
+    } else {
+        v
+    }
+}
+
+// ceil(v / 2): the first pixel index whose centre (x + 0.5, i.e. 2x + 1 in
+// doubled coordinates) is at or past the doubled coordinate v. Division
+// truncates toward zero, which is already ceil for negative operands.
+fn path_ceil_half(v: i64) -> i64 {
+    if v >= 0 { (v + 1) / 2 } else { v / 2 }
+}
+
+// A path with no move_to behaves like SVG: drawing starts at (0, 0).
+fn RasterPath.ensure_started(mut p: RasterPath) {
+    if !p.started {
+        p.cx = 0
+        p.cy = 0
+        p.sx = 0
+        p.sy = 0
+        p.started = true
+    }
+}
+
+// Appends one line segment from the current point and advances it. Zero
+// length segments are dropped: they never contribute a scanline crossing.
+fn RasterPath.push_seg(mut p: RasterPath, x: i64, y: i64) {
+    if x == p.cx && y == p.cy { return }
+    p.segs.push(p.cx)
+    p.segs.push(p.cy)
+    p.segs.push(x)
+    p.segs.push(y)
+    p.cx = x
+    p.cy = y
+}
+
+pub fn RasterPath.move_to(mut p: RasterPath, x: i64, y: i64) {
+    p.cx = path_clamp(x)
+    p.cy = path_clamp(y)
+    p.sx = p.cx
+    p.sy = p.cy
+    p.started = true
+}
+
+pub fn RasterPath.line_to(mut p: RasterPath, x: i64, y: i64) {
+    p.ensure_started()
+    p.push_seg(path_clamp(x), path_clamp(y))
+}
+
+// Quadratic curve flattened into 16 line segments. The curve is evaluated
+// in 1/256 units: ((16-k)^2 P0 + 2(16-k)k P1 + k^2 P2) / 256.
+pub fn RasterPath.quad_to(mut p: RasterPath, cx: i64, cy: i64, x: i64, y: i64) {
+    p.ensure_started()
+    let x0 = p.cx
+    let y0 = p.cy
+    let qx = path_clamp(cx)
+    let qy = path_clamp(cy)
+    let x1 = path_clamp(x)
+    let y1 = path_clamp(y)
+    for k: i64 in 1..=16 {
+        let u = 16 - k
+        let px = (u * u * x0 + 2 * u * k * qx + k * k * x1) / 256
+        let py = (u * u * y0 + 2 * u * k * qy + k * k * y1) / 256
+        p.line_to(px, py)
+    }
+}
+
+// Cubic curve flattened into 16 line segments, evaluated in 1/4096 units:
+// ((16-k)^3 P0 + 3(16-k)^2 k C1 + 3(16-k)k^2 C2 + k^3 P3) / 4096.
+pub fn RasterPath.cubic_to(mut p: RasterPath, c1x: i64, c1y: i64, c2x: i64, c2y: i64, x: i64, y: i64) {
+    p.ensure_started()
+    let x0 = p.cx
+    let y0 = p.cy
+    let ax = path_clamp(c1x)
+    let ay = path_clamp(c1y)
+    let bx = path_clamp(c2x)
+    let by = path_clamp(c2y)
+    let x1 = path_clamp(x)
+    let y1 = path_clamp(y)
+    for k: i64 in 1..=16 {
+        let u = 16 - k
+        let a3 = u * u * u
+        let b3 = 3 * u * u * k
+        let c3 = 3 * u * k * k
+        let d3 = k * k * k
+        let px = (a3 * x0 + b3 * ax + c3 * bx + d3 * x1) / 4096
+        let py = (a3 * y0 + b3 * ay + c3 * by + d3 * y1) / 4096
+        p.line_to(px, py)
+    }
+}
+
+// Joins the current point back to the subpath start. The current point stays
+// on the start, so a later line_to continues from there (SVG semantics).
+pub fn RasterPath.close(mut p: RasterPath) {
+    if !p.started { return }
+    let sx = p.sx
+    let sy = p.sy
+    p.push_seg(sx, sy)
+}
+
+// ---------- free-function API ----------
+
+pub fn path_new() -> RasterPath {
+    RasterPath.new()
+}
+
+pub fn path_move_to(mut p: RasterPath, x: i64, y: i64) {
+    p.move_to(x, y)
+}
+
+pub fn path_line_to(mut p: RasterPath, x: i64, y: i64) {
+    p.line_to(x, y)
+}
+
+pub fn path_quad_to(mut p: RasterPath, cx: i64, cy: i64, x: i64, y: i64) {
+    p.quad_to(cx, cy, x, y)
+}
+
+pub fn path_cubic_to(mut p: RasterPath, c1x: i64, c1y: i64, c2x: i64, c2y: i64, x: i64, y: i64) {
+    p.cubic_to(c1x, c1y, c2x, c2y, x, y)
+}
+
+pub fn path_close(mut p: RasterPath) {
+    p.close()
+}
+
+// Even-odd scanline fill. For each sampled row the edges crossing it yield
+// doubled x intersections; sorted and paired, spans 0-1, 2-3, ... are filled.
+pub fn path_fill(mut c: Canvas, p: RasterPath, color: Color) {
+    let n = p.segs.len()
+    if n == 0 || color.a == 0 { return }
+    let w = Canvas.width(c).to_i64()
+    let h = Canvas.height(c).to_i64()
+    if w <= 0 || h <= 0 { return }
+    // Conservative row bounds from the segment endpoints, clipped to the
+    // canvas; the half-open edge test below decides exactly per row.
+    let min_y2 = p.segs[1] * 2
+    let max_y2 = min_y2
+    let i: u64 = 0
+    while i + 3 < n {
+        let a = p.segs[i + 1] * 2
+        let b = p.segs[i + 3] * 2
+        if a < min_y2 { min_y2 = a }
+        if b < min_y2 { min_y2 = b }
+        if a > max_y2 { max_y2 = a }
+        if b > max_y2 { max_y2 = b }
+        i += 4
+    }
+    let y = if min_y2 < 1 { 0 } else { (min_y2 - 1) / 2 }
+    let y_end = if max_y2 < 1 { 0 } else { max_y2 / 2 + 1 }
+    let stop = if y_end > h { h } else { y_end }
+    let xs: Vec<i64> = []
+    while y < stop {
+        xs.clear()
+        let sy2 = y * 2 + 1
+        let j: u64 = 0
+        while j + 3 < n {
+            let ax2 = p.segs[j] * 2
+            let ay2 = p.segs[j + 1] * 2
+            let bx2 = p.segs[j + 2] * 2
+            let by2 = p.segs[j + 3] * 2
+            // Half-open in y: an edge owns its lower endpoint, not its upper
+            // one, so shared vertices and horizontal edges count exactly once.
+            let crosses = (ay2 <= sy2 && by2 > sy2) || (by2 <= sy2 && ay2 > sy2)
+            if crosses {
+                let ix2 = ax2 + (bx2 - ax2) * (sy2 - ay2) / (by2 - ay2)
+                xs.push(ix2)
+            }
+            j += 4
+        }
+        // Insertion sort: a row crosses few edges.
+        let k: u64 = 1
+        while k < xs.len() {
+            let v = xs[k]
+            let m = k
+            while m > 0 && xs[m - 1] > v {
+                xs[m] = xs[m - 1]
+                m -= 1
+            }
+            xs[m] = v
+            k += 1
+        }
+        let s: u64 = 0
+        while s + 1 < xs.len() {
+            let xa = path_ceil_half(xs[s] - 1)
+            let xb = path_ceil_half(xs[s + 1] - 1)
+            let x0 = if xa < 0 { 0 } else { xa }
+            let x1 = if xb > w { w } else { xb }
+            if x1 > x0 {
+                c.fill_rect(x0.to_u64(), y.to_u64(), (x1 - x0).to_u64(), 1, color)
+            }
+            s += 2
+        }
+        y += 1
+    }
+}

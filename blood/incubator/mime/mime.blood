@@ -1,0 +1,337 @@
+namespace megi
+
+// MIME sniffing and small MIME helpers for the browser engine.
+//
+// mime_sniff inspects leading bytes only: the binary signatures the engine
+// decodes (PNG, JPEG, GIF, WebP, BMP, ICO, WOFF, WOFF2, gzip, zstd, PDF) plus a
+// text sniff for HTML and SVG. Anything unrecognized is
+// "application/octet-stream": there is no text/binary fallback and no JSON or
+// CSS heuristic.
+//
+// References: WHATWG MIME Sniffing Standard (magic numbers and the HTML sniff,
+// simplified), RFC 2045/2046 (media type parameters), IANA media types. The
+// SVG rule is a local heuristic documented at mime_sniff_svg.
+
+// How many leading bytes the text sniff looks at.
+const MimeSniffScanLimit: u64 = 1024
+
+// ---------- ASCII helpers ----------
+
+// ASCII whitespace: space, tab, LF, FF, CR.
+priv fn mime_is_space(b: u8) -> bool {
+    b == 32 || b == 9 || b == 10 || b == 12 || b == 13
+}
+
+// Lowercases ASCII letters; every other byte is returned unchanged.
+priv fn mime_lower_byte(b: u8) -> u8 {
+    if b >= 65 && b <= 90 { b + 32 } else { b }
+}
+
+// ---------- byte matching ----------
+
+// True when data[at..at+magic.len()] equals magic. Bounds-checked, so short
+// input never traps.
+priv fn mime_magic(data: [u8], at: u64, magic: [u8]) -> bool {
+    if at + magic.len() > data.len() { return false }
+    let i: u64 = 0
+    while i < magic.len() {
+        if data[at + i] != magic[i] { return false }
+        i += 1
+    }
+    true
+}
+
+// Case-insensitive prefix compare of `data` at `at` against `needle`.
+// `needle` must already be lowercase ASCII.
+priv fn mime_prefix_ci(data: [u8], at: u64, needle: str) -> bool {
+    if at + needle.len() > data.len() { return false }
+    let i: u64 = 0
+    while i < needle.len() {
+        if mime_lower_byte(data[at + i]) != needle.byte(i) { return false }
+        i += 1
+    }
+    true
+}
+
+// Case-insensitive search for `needle` in data[from..end]. `needle` must be
+// lowercase ASCII; an empty needle matches immediately.
+priv fn mime_contains_ci(data: [u8], from: u64, end: u64, needle: str) -> bool {
+    let limit: u64 = if end < data.len() { end } else { data.len() }
+    let m = needle.len()
+    if m == 0 { return true }
+    let i = from
+    while i + m <= limit {
+        if mime_prefix_ci(data, i, needle) { return true }
+        i += 1
+    }
+    false
+}
+
+// Prefix match plus the MIME sniffing tag terminator: whitespace, '>' or end
+// of input. Text that merely starts with the tag name ("<html5") does not
+// match, while a truncated tag at end of input does.
+priv fn mime_tag_prefix(data: [u8], at: u64, tag: str) -> bool {
+    if !mime_prefix_ci(data, at, tag) { return false }
+    let after = at + tag.len()
+    if after >= data.len() { return true }
+    let b = data[after]
+    b == 62 || mime_is_space(b)
+}
+
+// ---------- text sniffing ----------
+
+// Index of the first byte after an optional UTF-8 BOM and ASCII whitespace,
+// capped at MimeSniffScanLimit. Never past the end of the input.
+priv fn mime_text_start(data: [u8]) -> u64 {
+    let i: u64 = 0
+    if data.len() >= 3 && data[0] == 0xEF && data[1] == 0xBB && data[2] == 0xBF {
+        i = 3
+    }
+    while i < data.len() && i < MimeSniffScanLimit && mime_is_space(data[i]) {
+        i += 1
+    }
+    i
+}
+
+// WHATWG MIME Sniffing HTML sniff, simplified: after an optional BOM and
+// whitespace, `<!doctype html` or `<html` followed by whitespace, '>' or the
+// end of input. Other HTML tag prefixes from the standard are not recognized.
+priv fn mime_sniff_html(data: [u8]) -> bool {
+    let start = mime_text_start(data)
+    if mime_tag_prefix(data, start, "<!doctype html") { return true }
+    mime_tag_prefix(data, start, "<html")
+}
+
+// SVG heuristic: the document starts with `<svg`, or it starts with an XML
+// declaration (`<?xml`) and mentions `<svg` within the first
+// MimeSniffScanLimit bytes.
+//
+// This is not an XML parser. It can be fooled by `<svg` inside a comment or an
+// attribute value, and misses an SVG whose <svg root appears after the scan
+// window. Generic XML stays "application/octet-stream".
+priv fn mime_sniff_svg(data: [u8]) -> bool {
+    let start = mime_text_start(data)
+    if mime_prefix_ci(data, start, "<svg") { return true }
+    if !mime_prefix_ci(data, start, "<?xml") { return false }
+    let end: u64 = if data.len() < MimeSniffScanLimit { data.len() } else { MimeSniffScanLimit }
+    mime_contains_ci(data, start, end, "<svg")
+}
+
+// ---------- binary signatures ----------
+
+// "RIFF" <4-byte size> "WEBP".
+priv fn mime_is_webp(data: [u8]) -> bool {
+    mime_magic(data, 0, b"RIFF") && mime_magic(data, 8, b"WEBP")
+}
+
+// First matching magic signature, or "" when none matches.
+priv fn mime_signature(data: [u8]) -> str {
+    if mime_magic(data, 0, b"\x89PNG\x0D\x0A\x1A\x0A") { return "image/png" }
+    if mime_magic(data, 0, b"\xFF\xD8\xFF") { return "image/jpeg" }
+    if mime_magic(data, 0, b"GIF87a") || mime_magic(data, 0, b"GIF89a") { return "image/gif" }
+    if mime_is_webp(data) { return "image/webp" }
+    if mime_magic(data, 0, b"BM") { return "image/bmp" }
+    if mime_magic(data, 0, b"\x00\x00\x01\x00") { return "image/x-icon" }
+    if mime_magic(data, 0, b"wOFF") { return "font/woff" }
+    if mime_magic(data, 0, b"wOF2") { return "font/woff2" }
+    if mime_magic(data, 0, b"\x1F\x8B") { return "application/gzip" }
+    if mime_magic(data, 0, b"\x28\xB5\x2F\xFD") { return "application/zstd" }
+    if mime_magic(data, 0, b"%PDF-") { return "application/pdf" }
+    ""
+}
+
+// ---------- string helpers ----------
+
+// Trims ASCII whitespace from both ends.
+priv fn mime_trim(s: str) -> str {
+    let start: u64 = 0
+    let end = s.len()
+    while start < end && mime_is_space(s.byte(start)) {
+        start += 1
+    }
+    while end > start && mime_is_space(s.byte(end - 1)) {
+        end -= 1
+    }
+    s[start..end].clone()
+}
+
+// Lowercase, trimmed, leading dots removed: ".PNG", "png" and " PNG " all
+// become "png".
+priv fn mime_ext_normalize(ext: str) -> str {
+    let t = mime_trim(ext)
+    let start: u64 = 0
+    while start < t.len() && t.byte(start) == 46 {
+        start += 1
+    }
+    let out = std.bytes.Bytes.new()
+    let i = start
+    while i < t.len() {
+        out.push_byte(mime_lower_byte(t.byte(i)))
+        i += 1
+    }
+    out.to_str() ?? ""
+}
+
+// True when `s` starts with `prefix` (both already compared byte by byte).
+priv fn mime_starts_with(s: str, prefix: str) -> bool {
+    if prefix.len() > s.len() { return false }
+    let i: u64 = 0
+    while i < prefix.len() {
+        if s.byte(i) != prefix.byte(i) { return false }
+        i += 1
+    }
+    true
+}
+
+// ---------- parameter parsing ----------
+
+// Case-insensitive compare of `needle` against s[at..]. `needle` lowercase.
+priv fn mime_match_ci_at(s: str, at: u64, needle: str) -> bool {
+    if at + needle.len() > s.len() { return false }
+    let i: u64 = 0
+    while i < needle.len() {
+        if mime_lower_byte(s.byte(at + i)) != needle.byte(i) { return false }
+        i += 1
+    }
+    true
+}
+
+// First index of `needle` at or after `from`, case-insensitively; s.len()
+// when absent. `needle` must be lowercase ASCII.
+priv fn mime_find_ci(s: str, from: u64, needle: str) -> u64 {
+    let n = s.len()
+    let m = needle.len()
+    if m == 0 || from > n { return n }
+    let i = from
+    while i + m <= n {
+        if mime_match_ci_at(s, i, needle) { return i }
+        i += 1
+    }
+    n
+}
+
+priv fn mime_skip_space_back(s: str, at: u64) -> u64 {
+    let i = at
+    while i > 0 && mime_is_space(s.byte(i - 1)) {
+        i -= 1
+    }
+    i
+}
+
+priv fn mime_skip_space_forward(s: str, at: u64) -> u64 {
+    let i = at
+    while i < s.len() && mime_is_space(s.byte(i)) {
+        i += 1
+    }
+    i
+}
+
+// Value of a MIME parameter starting just after '='. A quoted value loses its
+// quotes; an unquoted value ends at ';' or whitespace. "" when empty.
+priv fn mime_param_value(s: str, from: u64) -> str {
+    let n = s.len()
+    let i: u64 = if from < n { mime_skip_space_forward(s, from) } else { n }
+    let quote: u8 = 0
+    if i < n && (s.byte(i) == 34 || s.byte(i) == 39) {
+        quote = s.byte(i)
+        i += 1
+    }
+    let start = i
+    if quote != 0 {
+        while i < n && s.byte(i) != quote {
+            i += 1
+        }
+        return s[start..i].clone()
+    }
+    while i < n {
+        let b = s.byte(i)
+        if b == 59 || mime_is_space(b) { break }
+        i += 1
+    }
+    s[start..i].clone()
+}
+
+// Media type essence: everything before the first ';', lowercased and
+// trimmed. "Image/PNG; q=1" becomes "image/png".
+priv fn mime_essence_lower(m: str) -> str {
+    let out = std.bytes.Bytes.new()
+    let n = m.len()
+    let i: u64 = 0
+    while i < n {
+        let b = m.byte(i)
+        if b == 59 { break }
+        out.push_byte(mime_lower_byte(b))
+        i += 1
+    }
+    mime_trim(out.to_str() ?? "")
+}
+
+// ---------- public API ----------
+
+// Best MIME type for a byte stream, from magic bytes only. Never traps: a
+// short or empty input simply matches no signature and returns the default.
+pub fn mime_sniff(bytes: [u8]) -> str {
+    let sig = mime_signature(bytes)
+    if sig != "" { return sig }
+    if mime_sniff_html(bytes) { return "text/html" }
+    if mime_sniff_svg(bytes) { return "image/svg+xml" }
+    "application/octet-stream"
+}
+
+// MIME type for a file extension. Case-insensitive and dot-optional: "css",
+// ".PNG" and " HTML " all work. Only leading dots are stripped, so a compound
+// name like "tar.gz" is not a known extension. Unknown or empty extensions
+// return "application/octet-stream".
+pub fn mime_from_ext(ext: str) -> str {
+    let e = mime_ext_normalize(ext)
+    if e == "html" || e == "htm" { return "text/html" }
+    if e == "css" { return "text/css" }
+    if e == "js" || e == "mjs" { return "text/javascript" }
+    if e == "json" { return "application/json" }
+    if e == "xml" { return "application/xml" }
+    if e == "svg" { return "image/svg+xml" }
+    if e == "txt" || e == "md" || e == "log" { return "text/plain" }
+    if e == "png" { return "image/png" }
+    if e == "jpg" || e == "jpeg" { return "image/jpeg" }
+    if e == "gif" { return "image/gif" }
+    if e == "webp" { return "image/webp" }
+    if e == "bmp" { return "image/bmp" }
+    if e == "ico" { return "image/x-icon" }
+    if e == "woff" { return "font/woff" }
+    if e == "woff2" { return "font/woff2" }
+    if e == "pdf" { return "application/pdf" }
+    if e == "gz" { return "application/gzip" }
+    if e == "zst" { return "application/zstd" }
+    if e == "wasm" { return "application/wasm" }
+    "application/octet-stream"
+}
+
+// True when the media type is an image type: the essence (before any ';')
+// starts with "image/", case-insensitively. Covers image/svg+xml and
+// image/x-icon as well as the raster formats.
+pub fn mime_is_image(m: str) -> bool {
+    mime_starts_with(mime_essence_lower(m), "image/")
+}
+
+// charset parameter of a media type, if present: both
+// "text/html; charset=utf-8" and "text/html; charset=\"UTF-8\"" yield the value
+// without quotes or surrounding whitespace. The parameter name is matched
+// case-insensitively; the value keeps its original case. An empty charset
+// value counts as absent.
+pub fn mime_charset(m: str) -> Option<str> {
+    let n = m.len()
+    let search: u64 = 0
+    while search < n {
+        let at = mime_find_ci(m, search, "charset")
+        if at >= n { return Option.None }
+        let before = mime_skip_space_back(m, at)
+        let named = before == 0 || m.byte(before - 1) == 59
+        let j = mime_skip_space_forward(m, at + 7)
+        if named && j < n && m.byte(j) == 61 {
+            let value = mime_param_value(m, j + 1)
+            if value != "" { return Option.Some(value) }
+        }
+        search = at + 7
+    }
+    Option.None
+}

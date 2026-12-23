@@ -1,0 +1,102 @@
+namespace megi
+
+// PNG row filtering, encode side (ISO/IEC 15948 §9). This is the inverse of
+// the unfilter loop in png_dec.blood: filter ids 0 None, 1 Sub, 2 Up,
+// 3 Average, 4 Paeth. `prev` is the previous *unfiltered* scanline and an
+// empty `prev` means a zero row. `bpp` is the filter unit in bytes (bytes per
+// pixel, at least 1 for sub-byte depths). Every byte that would fall outside
+// `row`/`prev` is treated as zero instead of trapping.
+
+// Appends one filtered scanline to `out` (row.len() bytes; `out` is not
+// cleared first). Ids outside 0..4 are encoded as None.
+pub fn pf_filter_row(filter: u8, row: [u8], prev: [u8], bpp: u64, mut out: Vec<u8>) {
+    let i: u64 = 0
+    while i < row.len() {
+        out.push(pf_filtered_byte(filter, row, prev, i, bpp))
+        i += 1
+    }
+}
+
+// Heuristic cost of one filter for a row: the sum of the absolute values of
+// the filtered bytes read as signed 8-bit values (the heuristic recommended
+// by the PNG spec). Lower is better.
+pub fn pf_score(filter: u8, row: [u8], prev: [u8], bpp: u64) -> u64 {
+    let total: u64 = 0
+    let i: u64 = 0
+    while i < row.len() {
+        total += pf_signed_abs(pf_filtered_byte(filter, row, prev, i, bpp))
+        i += 1
+    }
+    total
+}
+
+// Picks the filter with the lowest score. Ties keep the lower filter id, so
+// a row that ties between Sub and Paeth returns Sub, and an all-zero row
+// returns None.
+pub fn pf_choose(row: [u8], prev: [u8], bpp: u64) -> u8 {
+    let best: u8 = 0
+    let best_score = pf_score(0, row, prev, bpp)
+    let f: u8 = 1
+    while f < 5 {
+        let s = pf_score(f, row, prev, bpp)
+        if s < best_score {
+            best = f
+            best_score = s
+        }
+        f += 1
+    }
+    best
+}
+
+priv fn pf_filtered_byte(filter: u8, row: [u8], prev: [u8], i: u64, bpp: u64) -> u8 {
+    let pred: u64 = 0
+    if filter == 1 {
+        pred = pf_left(row, i, bpp)
+    } else if filter == 2 {
+        pred = pf_up(prev, i)
+    } else if filter == 3 {
+        pred = (pf_left(row, i, bpp) + pf_up(prev, i)) / 2
+    } else if filter == 4 {
+        pred = pf_paeth(pf_left(row, i, bpp), pf_up(prev, i), pf_up_left(prev, i, bpp))
+    }
+    // x - pred (mod 256) in u64 so u8 arithmetic can never overflow-trap.
+    ((row[i].to_u64() + 256 - pred) & 255).to_u8()
+}
+
+// Byte bpp to the left in the same row, or 0 at the row start.
+priv fn pf_left(row: [u8], i: u64, bpp: u64) -> u64 {
+    if i >= bpp { row[i - bpp].to_u64() } else { 0 }
+}
+
+// Byte above in the previous row, or 0 when `prev` is short or empty.
+priv fn pf_up(prev: [u8], i: u64) -> u64 {
+    if i < prev.len() { prev[i].to_u64() } else { 0 }
+}
+
+// Byte above-left: bpp back in the previous row, or 0 when out of range.
+priv fn pf_up_left(prev: [u8], i: u64, bpp: u64) -> u64 {
+    if i >= bpp && i - bpp < prev.len() { prev[i - bpp].to_u64() } else { 0 }
+}
+
+// ISO/IEC 15948 §9.4: p = a + b - c; return the neighbour closest to p,
+// preferring a, then b, then c.
+priv fn pf_paeth(a: u64, b: u64, c: u64) -> u64 {
+    let ai = a.to_i64()
+    let bi = b.to_i64()
+    let ci = c.to_i64()
+    let p = ai + bi - ci
+    let pa = pf_abs_i64(p - ai)
+    let pb = pf_abs_i64(p - bi)
+    let pc = pf_abs_i64(p - ci)
+    if pa <= pb && pa <= pc { a } else if pb <= pc { b } else { c }
+}
+
+priv fn pf_abs_i64(v: i64) -> i64 {
+    if v < 0 { -v } else { v }
+}
+
+// Magnitude of a filtered byte read as a signed 8-bit value.
+priv fn pf_signed_abs(v: u8) -> u64 {
+    let n = v.to_u64()
+    if n < 128 { n } else { 256 - n }
+}

@@ -1,0 +1,272 @@
+namespace megi
+
+// Rounded-corner borders on a Canvas (src/raster.blood).
+//
+// A border is the ring between the rounded rectangle [x, x+w) x [y, y+h) and
+// the same rectangle inset by `border`.  The radius is clamped to
+// min(w, h) / 2 so the four corner circles never overlap, and `border` is
+// clamped to min(w, h): a border thicker than the shape fills it.
+//
+// Corner pixels are anti-aliased by 4x4 supersampling.  A sample is inside a
+// rounded rectangle when its distance to the inner core rectangle is at most
+// the radius.  Coverage is an integer 0..=16 that scales the colour alpha; the
+// result is composited source-over through Canvas.set, keeping the
+// destination opaque exactly like Canvas.fill_rect's alpha path.
+//
+// rborder_side restricts painting to one side: 0 all, 1 top, 2 right,
+// 3 bottom, 4 left.  A side owns its straight band; in a corner square the
+// two adjacent sides split the ring along the 45 degree diagonal (top and
+// bottom own the diagonal), so with border <= radius the four sides tile the
+// ring exactly.  Any other side value paints nothing.
+//
+// Canvas exposes no direct pixel read, so the destination colour is read one
+// channel at a time through Canvas.view (rborder_channel).
+
+priv fn rborder_min(a: u64, b: u64) -> u64 {
+    if a < b { a } else { b }
+}
+
+priv fn rborder_clamp(v: u64, lo: u64, hi: u64) -> u64 {
+    if v < lo {
+        lo
+    } else if v > hi {
+        hi
+    } else {
+        v
+    }
+}
+
+priv fn rborder_abs_diff(a: u64, b: u64) -> u64 {
+    if a >= b { a - b } else { b - a }
+}
+
+// Channel k (0=r, 1=g, 2=b, 3=a) of an on-canvas pixel.
+priv fn rborder_channel(c: Canvas, px: u64, py: u64, k: u64) -> u8 {
+    let v = Canvas.view(c)
+    v[(py * Canvas.width(c) + px) * 4 + k]
+}
+
+// One sample (eighth-pixel coordinates) inside the rounded rectangle whose
+// core is [cx0, cx1] x [cy0, cy1] (also eighths) with radius r8 eighths.
+priv fn rborder_inside(sx: u64, sy: u64, cx0: u64, cy0: u64, cx1: u64, cy1: u64, r8: u64) -> bool {
+    let qx = rborder_clamp(sx, cx0, cx1)
+    let qy = rborder_clamp(sy, cy0, cy1)
+    let dx = rborder_abs_diff(sx, qx)
+    let dy = rborder_abs_diff(sy, qy)
+    dx * dx + dy * dy <= r8 * r8
+}
+
+// True when the whole pixel lies in the straight band of `side`.
+priv fn rborder_pixel_in_band(px: u64, py: u64, x: u64, y: u64, w: u64, h: u64, border: u64, side: u64) -> bool {
+    if side == 0 {
+        return true
+    }
+    if side == 1 {
+        return py - y < border
+    }
+    if side == 2 {
+        return px - x >= w - border
+    }
+    if side == 3 {
+        return py - y >= h - border
+    }
+    if side == 4 {
+        return px - x < border
+    }
+    false
+}
+
+// Side membership of one sample, in eighth-pixel coordinates.  The straight
+// bands belong to their side; each corner square is split along the 45 degree
+// diagonal so adjacent sides tile the ring (top/bottom own the diagonal).
+priv fn rborder_sample_in_side(sx: u64, sy: u64, x: u64, y: u64, w: u64, h: u64, r: u64, border: u64, side: u64) -> bool {
+    if side == 0 {
+        return true
+    }
+    if side > 4 {
+        return false
+    }
+    let lx = sx - x * 8
+    let ty = sy - y * 8
+    let rx = (x + w) * 8 - sx
+    let by = (y + h) * 8 - sy
+    let r8 = r * 8
+    let b8 = border * 8
+    if lx < r8 && ty < r8 {
+        if side == 1 {
+            return ty <= lx
+        }
+        if side == 4 {
+            return lx < ty
+        }
+        return false
+    }
+    if rx < r8 && ty < r8 {
+        if side == 1 {
+            return ty <= rx
+        }
+        if side == 2 {
+            return rx < ty
+        }
+        return false
+    }
+    if lx < r8 && by < r8 {
+        if side == 3 {
+            return by <= lx
+        }
+        if side == 4 {
+            return lx < by
+        }
+        return false
+    }
+    if rx < r8 && by < r8 {
+        if side == 3 {
+            return by <= rx
+        }
+        if side == 2 {
+            return rx < by
+        }
+        return false
+    }
+    if side == 1 {
+        return ty < b8
+    }
+    if side == 2 {
+        return rx < b8
+    }
+    if side == 3 {
+        return by < b8
+    }
+    if side == 4 {
+        return lx < b8
+    }
+    false
+}
+
+// Coverage (0..=16) of the border ring, restricted to `side`.
+priv fn rborder_count(px: u64, py: u64, x: u64, y: u64, w: u64, h: u64, r: u64, border: u64, side: u64) -> u64 {
+    if side > 4 {
+        return 0
+    }
+    let ox0 = x + r
+    let oy0 = y + r
+    let ox1 = x + w - r
+    let oy1 = y + h - r
+    let iw = if w - border > border { w - border - border } else { 0 }
+    let ih = if h - border > border { h - border - border } else { 0 }
+    let has_hole = iw > 0 && ih > 0
+    let ir = if has_hole { rborder_clamp(if r > border { r - border } else { 0 }, 0, rborder_min(iw, ih) / 2) } else { 0 }
+    let ix0 = x + border
+    let iy0 = y + border
+    let ix1 = ix0 + iw
+    let iy1 = iy0 + ih
+    let in_core = px >= ox0 && px + 1 <= ox1 && py >= oy0 && py + 1 <= oy1
+    // A pixel clear of every corner square is never touched by the diagonal
+    // split, so the band alone decides its side.
+    let away = (px >= ox0 && px + 1 <= ox1) || (py >= oy0 && py + 1 <= oy1)
+    let full_side = side == 0 || (away && rborder_pixel_in_band(px, py, x, y, w, h, border, side))
+    if !has_hole {
+        if in_core && full_side {
+            return 16
+        }
+    } else {
+        // The pixel is wholly inside the hole.
+        if px >= ix0 + ir && px + 1 <= ix1 - ir && py >= iy0 + ir && py + 1 <= iy1 - ir {
+            return 0
+        }
+        // Core of the ring, clear of the hole: fully covered.
+        if in_core && full_side && (px + 1 <= ix0 || px >= ix1 || py + 1 <= iy0 || py >= iy1) {
+            return 16
+        }
+    }
+    let r8 = r * 8
+    let count: u64 = 0
+    let i: u64 = 0
+    while i < 4 {
+        let sx = px * 8 + i * 2 + 1
+        let j: u64 = 0
+        while j < 4 {
+            let sy = py * 8 + j * 2 + 1
+            if rborder_inside(sx, sy, ox0 * 8, oy0 * 8, ox1 * 8, oy1 * 8, r8) {
+                if !has_hole || !rborder_inside(sx, sy, (ix0 + ir) * 8, (iy0 + ir) * 8, (ix1 - ir) * 8, (iy1 - ir) * 8, ir * 8) {
+                    if rborder_sample_in_side(sx, sy, x, y, w, h, r, border, side) {
+                        count += 1
+                    }
+                }
+            }
+            j += 1
+        }
+        i += 1
+    }
+    count
+}
+
+// Composite color at cov/16 coverage over the destination pixel.
+priv fn rborder_blend(mut c: Canvas, px: u64, py: u64, color: Color, cov: u64) {
+    if cov == 0 {
+        return
+    }
+    let a = color.a.to_u64() * cov / 16
+    if a == 0 {
+        return
+    }
+    if a >= 255 {
+        c.set(px, py, color)
+        return
+    }
+    let dr = rborder_channel(c, px, py, 0).to_u64()
+    let dg = rborder_channel(c, px, py, 1).to_u64()
+    let db = rborder_channel(c, px, py, 2).to_u64()
+    let inv = 255 - a
+    let nr = (color.r.to_u64() * a + dr * inv) / 255
+    let ng = (color.g.to_u64() * a + dg * inv) / 255
+    let nb = (color.b.to_u64() * a + db * inv) / 255
+    c.set(px, py, Color.rgba(nr.to_u8(), ng.to_u8(), nb.to_u8(), 255))
+}
+
+// Right edge of the rectangle at x, clipped to the canvas width.
+priv fn rborder_x_end(c: Canvas, x: u64, w: u64) -> u64 {
+    if w > Canvas.width(c) - x { Canvas.width(c) } else { x + w }
+}
+
+// Bottom edge of the rectangle at y, clipped to the canvas height.
+priv fn rborder_y_end(c: Canvas, y: u64, h: u64) -> u64 {
+    if h > Canvas.height(c) - y { Canvas.height(c) } else { y + h }
+}
+
+// Shared scan: clamp the radius and border, clip to the canvas, blend per pixel.
+priv fn rborder_paint(mut c: Canvas, x: u64, y: u64, w: u64, h: u64, radius: u64, border: u64, side: u64, color: Color) {
+    if w == 0 || h == 0 || border == 0 || color.a == 0 || side > 4 {
+        return
+    }
+    if x >= Canvas.width(c) || y >= Canvas.height(c) {
+        return
+    }
+    let short = rborder_min(w, h)
+    let r = rborder_clamp(radius, 0, short / 2)
+    let b = rborder_clamp(border, 0, short)
+    let x_end = rborder_x_end(c, x, w)
+    let y_end = rborder_y_end(c, y, h)
+    let py = y
+    while py < y_end {
+        let px = x
+        while px < x_end {
+            let cov = rborder_count(px, py, x, y, w, h, r, b, side)
+            rborder_blend(mut c, px, py, color, cov)
+            px += 1
+        }
+        py += 1
+    }
+}
+
+// Draw a border `border` pixels thick inside the rounded rectangle
+// [x, x+w) x [y, y+h).
+// The radius is clamped to min(w, h) / 2.
+pub fn rborder_draw(mut c: Canvas, x: u64, y: u64, w: u64, h: u64, radius: u64, border: u64, color: Color) {
+    rborder_paint(mut c, x, y, w, h, radius, border, 0, color)
+}
+
+// Draw only one side of that border: 0 all, 1 top, 2 right, 3 bottom, 4 left.
+pub fn rborder_side(mut c: Canvas, x: u64, y: u64, w: u64, h: u64, radius: u64, side: u64, border: u64, color: Color) {
+    rborder_paint(mut c, x, y, w, h, radius, border, side, color)
+}

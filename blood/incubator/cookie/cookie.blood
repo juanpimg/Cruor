@@ -1,0 +1,335 @@
+namespace megi
+
+// HTTP cookies, RFC 6265: Set-Cookie parsing, request header parsing,
+// domain/path matching, a pure cookie jar lookup and serialization.
+//
+// Pure string and integer work: no clock, no network, no Dom. The caller
+// decides when a cookie expires; this module only records what a header said.
+//
+// Expiry handling. Cookie has one lifetime field, max_age, in seconds:
+//   - Cookie.SESSION_MAX_AGE means "no Max-Age attribute": a session cookie
+//     that lives as long as the session.
+//   - a value <= 0 is already expired. RFC 6265 uses exactly this to delete a
+//     cookie: a Set-Cookie with Max-Age=0 overwrites the stored one and the
+//     jar drops it (see cookie_jar_get and cookie_is_expired).
+//   - a positive value is a relative lifetime. Without a clock this module
+//     cannot age cookies, so cookie_jar_get keeps them until the caller
+//     rewrites max_age or replaces the cookie.
+// Expires is deliberately ignored: Cookie has no expires field and the API
+// takes no "now", so there is nothing to compare it to. When both are present
+// Max-Age wins anyway (RFC 6265 §5.3), which is the rule kept here. An
+// Expires parser can be added when a clock enters the API.
+
+// Session sentinel: no Max-Age attribute was present. It is the largest i64,
+// so it is positive and never satisfies the "expired" check (max_age <= 0).
+pub const Cookie.SESSION_MAX_AGE: i64 = 9223372036854775807
+
+pub struct Cookie {
+    name: str,
+    value: str,
+    domain: str,
+    path: str,
+    secure: bool,
+    http_only: bool,
+    max_age: i64,
+}
+
+// True when the cookie must not be sent: Max-Age <= 0 (RFC 6265 §5.3).
+pub fn cookie_is_expired(c: Cookie) -> bool {
+    c.max_age <= 0
+}
+
+// True when no Max-Age attribute was set: a session cookie.
+pub fn cookie_is_session(c: Cookie) -> bool {
+    c.max_age == Cookie.SESSION_MAX_AGE
+}
+
+// Parse one Set-Cookie header value (RFC 6265 §5.2 plus the storage checks of
+// §5.3 that need no clock). `origin_host` is the host of the request that
+// carried the header; it supplies the default Domain (a host-only cookie) and
+// is the host a Domain attribute must domain-match.
+//
+// Returns .None when the name-value pair has no "=", when the name is empty,
+// or when a Domain attribute does not domain-match the origin (the cookie is
+// rejected, §5.3 step 6).
+//
+// Default path: the signature has no request path, so the default-path
+// algorithm's empty-path branch applies and Path defaults to "/". Callers that
+// know the request path can overwrite c.path, or compute it with
+// cookie_default_path.
+pub fn cookie_parse_set_cookie(s: str, origin_host: str) -> Option<Cookie> {
+    let semi = s.find(";") ?? s.len()
+    let pair = s[0..semi]
+    let attrs = if semi < s.len() { s[semi + 1..] } else { "" }
+    let eq = pair.find("=") ?? pair.len()
+    if eq >= pair.len() { return .None }
+    let name = pair[0..eq].trim()
+    let value = pair[eq + 1..].trim()
+    if name == "" { return .None }
+    let host = cookie_canonical_host(origin_host)
+    let domain = host
+    let path = "/"
+    let secure = false
+    let http_only = false
+    let max_age = Cookie.SESSION_MAX_AGE
+    for av in attrs.split(";") {
+        let chunk = av.trim()
+        if chunk == "" { continue }
+        let e = chunk.find("=") ?? chunk.len()
+        let aname = chunk[0..e].trim()
+        let aval = if e < chunk.len() { chunk[e + 1..].trim() } else { "" }
+        if std.text.eq_ignore_ascii_case(aname, "max-age") {
+            let parsed = cookie_parse_max_age(aval)
+            if parsed is .Some(v) { max_age = v }
+        } else if std.text.eq_ignore_ascii_case(aname, "domain") {
+            let d = cookie_canonical_domain(aval)
+            if d != "" {
+                if !cookie_domain_match(host, d) { return .None }
+                domain = d
+            }
+        } else if std.text.eq_ignore_ascii_case(aname, "path") {
+            if aval != "" && aval.starts_with("/") { path = aval.clone() }
+        } else if std.text.eq_ignore_ascii_case(aname, "secure") {
+            secure = true
+        } else if std.text.eq_ignore_ascii_case(aname, "httponly") {
+            http_only = true
+        }
+        // Expires and unknown attributes are ignored (see the header comment).
+    }
+    let c = Cookie {
+        name: name.clone(),
+        value: value.clone(),
+        domain: domain.clone(),
+        path: path.clone(),
+        secure,
+        http_only,
+        max_age,
+    }
+    .Some(c)
+}
+
+// Parse a Cookie request header ("a=1; b=2", RFC 6265 §5.4). Only name and
+// value are known from this header, so domain and path are empty and the
+// lifetime is the session sentinel. cookie_jar_get treats an empty domain as
+// "any host" and an empty path as "any absolute path".
+pub fn cookie_parse_header(s: str) -> Vec<Cookie> {
+    let out: Vec<Cookie> = []
+    for part in s.split(";") {
+        let chunk = part.trim()
+        if chunk == "" { continue }
+        let eq = chunk.find("=") ?? chunk.len()
+        if eq >= chunk.len() { continue }
+        let name = chunk[0..eq].trim()
+        let value = chunk[eq + 1..].trim()
+        if name == "" { continue }
+        out.push(Cookie {
+            name: name.clone(),
+            value: value.clone(),
+            domain: "",
+            path: "",
+            secure: false,
+            http_only: false,
+            max_age: Cookie.SESSION_MAX_AGE,
+        })
+    }
+    out
+}
+
+// Domain matching (RFC 6265 §5.1.3). Both inputs are canonicalized first
+// (lowercase, trailing dot removed) and a leading dot on `domain` is ignored,
+// so ".example.com" and "example.com" behave the same. A suffix match needs a
+// "." separator and is refused when the host is an IP address.
+pub fn cookie_domain_match(host: str, domain: str) -> bool {
+    let h = cookie_canonical_host(host)
+    let raw = cookie_canonical_domain(domain)
+    if h == raw { return true }
+    if raw == "" { return false }
+    if h.len() <= raw.len() { return false }
+    if !h.ends_with(raw) { return false }
+    if cookie_is_ip(h) { return false }
+    h.byte(h.len() - raw.len() - 1) == 46
+}
+
+// Path matching (RFC 6265 §5.1.4): exact, or `cookie_path` is a prefix of
+// `req_path` and the next request character (or the end of the cookie path)
+// is "/". An empty cookie path matches any absolute request path.
+pub fn cookie_path_match(req_path: str, cookie_path: str) -> bool {
+    if req_path == cookie_path { return true }
+    if !req_path.starts_with(cookie_path) { return false }
+    if cookie_path.ends_with("/") { return true }
+    if req_path.len() <= cookie_path.len() { return false }
+    req_path.byte(cookie_path.len()) == 47
+}
+
+// Default-path algorithm (RFC 6265 §5.1.4). An empty or relative uri_path,
+// or one with at most one "/", yields "/"; otherwise everything up to but not
+// including the rightmost "/" is the default cookie path.
+pub fn cookie_default_path(uri_path: str) -> str {
+    if uri_path.len() == 0 { return "/" }
+    if !uri_path.starts_with("/") { return "/" }
+    let slashes = 0
+    let last = 0
+    let i = 0
+    while i < uri_path.len() {
+        if uri_path.byte(i) == 47 {
+            slashes += 1
+            last = i
+        }
+        i += 1
+    }
+    if slashes <= 1 { return "/" }
+    uri_path[0..last]
+}
+
+// Cookies from `jar` that apply to a request (RFC 6265 §5.4): not expired,
+// Secure only on a secure request, domain matches (an empty domain matches
+// every host) and path matches. The result is ordered by path length,
+// longest first, as §5.4 step 2 requires; equal lengths keep jar order.
+pub fn cookie_jar_get(jar: Vec<Cookie>, host: str, path: str, secure: bool) -> Vec<Cookie> {
+    let out: Vec<Cookie> = []
+    for c in jar {
+        if cookie_is_expired(c) { continue }
+        if c.secure && !secure { continue }
+        if c.domain != "" && !cookie_domain_match(host, c.domain) { continue }
+        if !cookie_path_match(path, c.path) { continue }
+        out = cookie_insert_by_path(out, c)
+    }
+    out
+}
+
+// Serialize a cookie as a Set-Cookie value (RFC 6265 §4.1.1). A session
+// cookie omits Max-Age; an expired one writes its non-positive Max-Age, which
+// on receipt deletes the stored cookie. Domain carries no leading dot. The
+// host-only/domain distinction is not represented in Cookie, so a host-only
+// cookie round-trips as a domain cookie for the same host. Values are not
+// quoted or validated: the caller supplies a valid cookie-octet sequence.
+pub fn cookie_serialize(c: Cookie) -> str {
+    let out = ""
+    out.push(c.name.clone())
+    out.push("=")
+    out.push(c.value.clone())
+    if c.max_age != Cookie.SESSION_MAX_AGE {
+        out.push("; Max-Age=")
+        std.text.push_i64(mut out, c.max_age)
+    }
+    if c.domain != "" {
+        out.push("; Domain=")
+        out.push(c.domain.clone())
+    }
+    if c.path != "" {
+        out.push("; Path=")
+        out.push(c.path.clone())
+    }
+    if c.secure { out.push("; Secure") }
+    if c.http_only { out.push("; HttpOnly") }
+    out
+}
+
+// Insert `c` before the first cookie with a shorter path, keeping the longest
+// path first. Equal lengths stay in insertion order (stable). Returns a new
+// vector instead of using Vec.insert, whose return value is not needed here.
+fn cookie_insert_by_path(out: Vec<Cookie>, c: Cookie) -> Vec<Cookie> {
+    let res: Vec<Cookie> = []
+    let placed = false
+    for x in out {
+        if !placed && c.path.len() > x.path.len() {
+            res.push(c.clone())
+            placed = true
+        }
+        res.push(x)
+    }
+    if !placed { res.push(c) }
+    res
+}
+
+// ASCII-only lowercase. Every byte is pushed unchanged except 'A'..'Z', so a
+// multi-byte UTF-8 sequence stays valid.
+fn cookie_ascii_lower(s: str) -> str {
+    let out = ""
+    let i = 0
+    while i < s.len() {
+        let b = s.byte(i)
+        if b >= 65 && b <= 90 {
+            std.text.push_byte(mut out, b + 32)
+        } else {
+            std.text.push_byte(mut out, b)
+        }
+        i += 1
+    }
+    out
+}
+
+// Canonicalized host name (RFC 6265 §5.1.2, simplified): trimmed, lowercase,
+// one trailing dot removed. IDNA/punycode conversion is out of scope.
+fn cookie_canonical_host(host: str) -> str {
+    let h = host.trim()
+    if h.len() > 0 && h.ends_with(".") {
+        h = h[0..h.len() - 1]
+    }
+    cookie_ascii_lower(h)
+}
+
+// A Domain attribute value: one leading dot is ignored (§5.2.3), then the
+// host canonicalization. An empty result means "no usable domain".
+fn cookie_canonical_domain(value: str) -> str {
+    let v = value.trim()
+    if v.starts_with(".") {
+        v = v[1..]
+    }
+    cookie_canonical_host(v)
+}
+
+// Heuristic "is this host an IP address", needed by the suffix rule: a domain
+// suffix must never match an IP host (127.0.0.1 must not receive cookies for
+// 0.0.1). Anything with a colon is IPv6; digits and dots with three dots is
+// IPv4. Host names with letters are never IPs.
+fn cookie_is_ip(host: str) -> bool {
+    if host.len() == 0 { return false }
+    let dots = 0
+    let numeric = true
+    let i = 0
+    while i < host.len() {
+        let b = host.byte(i)
+        if b == 58 {
+            return true
+        } else if b == 46 {
+            dots += 1
+        } else if b < 48 || b > 57 {
+            numeric = false
+        }
+        i += 1
+    }
+    numeric && dots == 3
+}
+
+// Max-Age attribute value (RFC 6265 §5.2.2): an optional '-' then one or more
+// digits, nothing else. Anything else returns .None and the caller keeps the
+// session default. Values beyond i64::MAX clamp instead of overflowing; only
+// the sign and zero matter to expiry.
+fn cookie_parse_max_age(value: str) -> Option<i64> {
+    let t = value.trim()
+    if t.len() == 0 { return .None }
+    let first = t.byte(0)
+    let neg = first == 45
+    if !neg && (first < 48 || first > 57) { return .None }
+    let start: u64 = if neg { 1 } else { 0 }
+    if start >= t.len() { return .None }
+    let cap: u64 = 9223372036854775807
+    let v: u64 = 0
+    let i = start
+    while i < t.len() {
+        let b = t.byte(i)
+        if b < 48 || b > 57 { return .None }
+        let d = (b - 48).to_u64()
+        if v > 922337203685477580 {
+            v = cap
+        } else {
+            v = v * 10 + d
+            if v > cap { v = cap }
+        }
+        i += 1
+    }
+    let n = v.to_i64()
+    if neg { return .Some(0 - n) }
+    .Some(n)
+}

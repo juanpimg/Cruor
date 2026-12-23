@@ -1,0 +1,141 @@
+namespace megi
+
+// QOI ("Quite OK Image") decoder: lossless RGBA8, a 14-byte "qoif" header
+// followed by a chunk stream and an 8-byte end marker (seven 0x00, one 0x01).
+// Output is tight RGBA8 rows with the origin at the top-left, the layout
+// Image and Canvas share. Spec: https://qoiformat.org/qoi-specification.pdf
+// Chunks are INDEX (00xxxxxx), DIFF (01xxxxxx), LUMA (10xxxxxx),
+// RUN (11xxxxxx, except 0xFE/0xFF), RGB (0xFE) and RGBA (0xFF). Every
+// non-run chunk also updates the 64-entry index, as the reference decoder does.
+
+const qoi_header_size: u64 = 14
+const qoi_end_size: u64 = 8
+// Same ceiling as the other decoders: 16 Mi pixels, or 64 MiB as RGBA8.
+const qoi_max_pixels: u64 = 16_777_216
+
+priv fn qoi_u8_at(d: [u8], at: u64) -> u8 fails { Bad } {
+    if at >= d.len() { fail Bad { at } }
+    d[at]
+}
+
+priv fn qoi_be_u32(d: [u8], at: u64) -> u32 fails { Bad } {
+    let hi = qoi_u8_at(d, at)?.to_u32() * 256 + qoi_u8_at(d, at + 1)?.to_u32()
+    hi * 65536 + qoi_u8_at(d, at + 2)?.to_u32() * 256 + qoi_u8_at(d, at + 3)?.to_u32()
+}
+
+priv fn qoi_magic(d: [u8]) -> bool {
+    d.len() >= 4 && d[0] == 'q' && d[1] == 'o' && d[2] == 'i' && d[3] == 'f'
+}
+
+// Adds a delta already biased by 256 (so it is non-negative) and wraps to a
+// byte. QOI deltas stay in -40..31, far from the u64 range.
+priv fn qoi_add_delta(v: u8, delta: u64) -> u8 {
+    ((v.to_u64() + delta) % 256).to_u8()
+}
+
+/// Decodes a QOI stream into an Image. The header must be valid, dimensions
+/// must be non-zero and at most `qoi_max_pixels`, and the end marker must
+/// follow the last pixel; any truncation fails with Bad at the missing byte.
+pub fn qoi_decode(data: [u8]) -> Image fails { Bad } {
+    if data.len() < qoi_header_size { fail Bad { at: 0 } }
+    if !qoi_magic(data) { fail Bad { at: 0 } }
+    let w = qoi_be_u32(data, 4)?.to_u64()
+    let h = qoi_be_u32(data, 8)?.to_u64()
+    let channels = qoi_u8_at(data, 12)?.to_u64()
+    if w == 0 || h == 0 { fail Bad { at: 4 } }
+    if channels != 3 && channels != 4 { fail Bad { at: 12 } }
+    // 0 = sRGB with linear alpha, 1 = all linear; nothing else is defined.
+    if qoi_u8_at(data, 13)? > 1 { fail Bad { at: 13 } }
+    // Two u32 dimensions cannot overflow u64, so the cap check is safe.
+    if w * h > qoi_max_pixels { fail Bad { at: 4 } }
+
+    let total = w * h
+    let out: Vec<u8> = Vec.with_capacity(total * 4)
+    let index: Vec<u32> = Vec.new<u32>()
+    let n: u64 = 0
+    while n < 64 {
+        index.push(0)
+        n += 1
+    }
+
+    // The previous pixel starts opaque black, per the spec.
+    let r: u8 = 0
+    let g: u8 = 0
+    let b: u8 = 0
+    let a: u8 = 255
+    let pos: u64 = qoi_header_size
+    let done: u64 = 0
+
+    while done < total {
+        let op = qoi_u8_at(data, pos)?.to_u64()
+        pos += 1
+        if op >= 192 && op <= 253 {
+            // RUN: repeat the previous pixel 1..62 times, clamped at the end
+            // so a run that overshoots cannot write past the image.
+            let run = op - 191
+            let k: u64 = 0
+            while k < run && done < total {
+                out.push(r)
+                out.push(g)
+                out.push(b)
+                out.push(a)
+                done += 1
+                k += 1
+            }
+        } else {
+            if op == 254 {
+                // RGB: alpha is inherited from the previous pixel.
+                r = qoi_u8_at(data, pos)?
+                g = qoi_u8_at(data, pos + 1)?
+                b = qoi_u8_at(data, pos + 2)?
+                pos += 3
+            } else if op == 255 {
+                r = qoi_u8_at(data, pos)?
+                g = qoi_u8_at(data, pos + 1)?
+                b = qoi_u8_at(data, pos + 2)?
+                a = qoi_u8_at(data, pos + 3)?
+                pos += 4
+            } else if op < 64 {
+                // INDEX: one of the 64 most recent pixels, packed RGBA.
+                let px = index[op]
+                r = (px >> 24).to_u8()
+                g = (px >> 16).to_u8()
+                b = (px >> 8).to_u8()
+                a = px.to_u8()
+            } else if op < 128 {
+                // DIFF: 2-bit deltas per channel, biased by 2.
+                r = qoi_add_delta(r, ((op >> 4) & 3) + 254)
+                g = qoi_add_delta(g, ((op >> 2) & 3) + 254)
+                b = qoi_add_delta(b, (op & 3) + 254)
+            } else {
+                // LUMA: a green delta, then red/blue deltas relative to it.
+                let dg = (op & 63) + 224
+                let b2 = qoi_u8_at(data, pos)?.to_u64()
+                pos += 1
+                r = qoi_add_delta(r, dg + ((b2 >> 4) + 248))
+                g = qoi_add_delta(g, dg)
+                b = qoi_add_delta(b, dg + ((b2 & 15) + 248))
+            }
+            out.push(r)
+            out.push(g)
+            out.push(b)
+            out.push(a)
+            done += 1
+        }
+        // Reference behaviour: the last pixel updates the index after every
+        // chunk, runs included (a run leaves the pixel unchanged).
+        let hash = (r.to_u64() * 3 + g.to_u64() * 5 + b.to_u64() * 7 + a.to_u64() * 11) % 64
+        index[hash] = (r.to_u32() << 24) + (g.to_u32() << 16) + (b.to_u32() << 8) + a.to_u32()
+    }
+
+    // The stream must close with seven 0x00 and one 0x01. Bytes after the
+    // marker are ignored; a missing or wrong marker is Bad.
+    let e: u64 = 0
+    while e < qoi_end_size {
+        let want: u8 = if e == qoi_end_size - 1 { 1 } else { 0 }
+        if qoi_u8_at(data, pos + e)? != want { fail Bad { at: pos + e } }
+        e += 1
+    }
+
+    Image { width: w, height: h, pixels: out }
+}

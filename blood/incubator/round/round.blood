@@ -1,0 +1,182 @@
+namespace megi
+
+// Rounded-rectangle fills and borders on a Canvas (src/raster.blood).
+//
+// The shape is the rectangle [x, x+w) x [y, y+h) with a corner radius that is
+// clamped to min(w, h) / 2 so the four corner circles never overlap.  Corner
+// pixels are anti-aliased by 4x4 supersampling: a sample is inside when its
+// distance to the inner core rectangle is at most the radius.  Interior
+// pixels take a fast path at full coverage.
+//
+// Coverage is an integer 0..=16.  It scales the colour's alpha and the result
+// is composited source-over through Canvas.set, keeping the destination
+// opaque exactly like Canvas.fill_rect's alpha path.  Because rectangle edges
+// are integers, radius 0 makes every sample fall strictly inside or outside a
+// pixel, so the result is bit-identical to Canvas.fill_rect.
+//
+// Canvas exposes no direct pixel read, so the destination colour is read one
+// channel at a time through Canvas.view (see round_channel).
+
+priv fn round_min(a: u64, b: u64) -> u64 {
+    if a < b { a } else { b }
+}
+
+priv fn round_clamp(v: u64, lo: u64, hi: u64) -> u64 {
+    if v < lo {
+        lo
+    } else if v > hi {
+        hi
+    } else {
+        v
+    }
+}
+
+priv fn round_abs_diff(a: u64, b: u64) -> u64 {
+    if a >= b { a - b } else { b - a }
+}
+
+// Channel k (0=r, 1=g, 2=b, 3=a) of an on-canvas pixel.
+priv fn round_channel(c: Canvas, px: u64, py: u64, k: u64) -> u8 {
+    let v = Canvas.view(c)
+    v[(py * Canvas.width(c) + px) * 4 + k]
+}
+
+// One sample (eighth-pixel coordinates) against the corner circles of a
+// rounded rect described by its core rectangle and radius, all scaled by 8.
+priv fn round_circle_inside(sx: u64, sy: u64, cx0: u64, cy0: u64, cx1: u64, cy1: u64, r8: u64) -> bool {
+    let qx = round_clamp(sx, cx0, cx1)
+    let qy = round_clamp(sy, cy0, cy1)
+    let dx = round_abs_diff(sx, qx)
+    let dy = round_abs_diff(sy, qy)
+    dx * dx + dy * dy <= r8 * r8
+}
+
+// Coverage (0..=16) of the pixel (px, py) by the rounded rectangle.
+priv fn round_coverage(px: u64, py: u64, x: u64, y: u64, w: u64, h: u64, r: u64) -> u64 {
+    if px < x || px >= x + w || py < y || py >= y + h {
+        return 0
+    }
+    let core_x0 = x + r
+    let core_y0 = y + r
+    let core_x1 = x + w - r
+    let core_y1 = y + h - r
+    // The whole pixel lies in the straight middle: fully covered.
+    if px >= core_x0 && px + 1 <= core_x1 && py >= core_y0 && py + 1 <= core_y1 {
+        return 16
+    }
+    let r8 = r * 8
+    let cx0 = core_x0 * 8
+    let cy0 = core_y0 * 8
+    let cx1 = core_x1 * 8
+    let cy1 = core_y1 * 8
+    let count: u64 = 0
+    let i: u64 = 0
+    while i < 4 {
+        let sx = px * 8 + i * 2 + 1
+        let j: u64 = 0
+        while j < 4 {
+            let sy = py * 8 + j * 2 + 1
+            if round_circle_inside(sx, sy, cx0, cy0, cx1, cy1, r8) {
+                count += 1
+            }
+            j += 1
+        }
+        i += 1
+    }
+    count
+}
+
+// Composite color at cov/16 coverage over the destination pixel.
+priv fn round_blend(mut c: Canvas, px: u64, py: u64, color: Color, cov: u64) {
+    if cov == 0 {
+        return
+    }
+    let a = color.a.to_u64() * cov / 16
+    if a == 0 {
+        return
+    }
+    if a >= 255 {
+        c.set(px, py, color)
+        return
+    }
+    let dr = round_channel(c, px, py, 0).to_u64()
+    let dg = round_channel(c, px, py, 1).to_u64()
+    let db = round_channel(c, px, py, 2).to_u64()
+    let inv = 255 - a
+    let r = (color.r.to_u64() * a + dr * inv) / 255
+    let g = (color.g.to_u64() * a + dg * inv) / 255
+    let b = (color.b.to_u64() * a + db * inv) / 255
+    c.set(px, py, Color.rgba(r.to_u8(), g.to_u8(), b.to_u8(), 255))
+}
+
+// Right edge of the rectangle at x clipped to the canvas width.
+priv fn round_x_end(c: Canvas, x: u64, w: u64) -> u64 {
+    if w > Canvas.width(c) - x { Canvas.width(c) } else { x + w }
+}
+
+// Bottom edge of the rectangle at y clipped to the canvas height.
+priv fn round_y_end(c: Canvas, y: u64, h: u64) -> u64 {
+    if h > Canvas.height(c) - y { Canvas.height(c) } else { y + h }
+}
+
+// Coverage (0..=16) of the hole left by a border-thick rounded ring.
+priv fn round_inner_coverage(px: u64, py: u64, x: u64, y: u64, w: u64, h: u64, r: u64, border: u64) -> u64 {
+    if w <= border * 2 || h <= border * 2 {
+        return 0
+    }
+    let iw = w - border * 2
+    let ih = h - border * 2
+    let ir = round_clamp(if r > border { r - border } else { 0 }, 0, round_min(iw, ih) / 2)
+    round_coverage(px, py, x + border, y + border, iw, ih, ir)
+}
+
+// Fill the rounded rectangle.  radius is clamped to min(w, h) / 2.
+pub fn round_fill(mut c: Canvas, x: u64, y: u64, w: u64, h: u64, radius: u64, color: Color) {
+    if w == 0 || h == 0 || color.a == 0 {
+        return
+    }
+    if x >= Canvas.width(c) || y >= Canvas.height(c) {
+        return
+    }
+    let r = round_clamp(radius, 0, round_min(w, h) / 2)
+    let x_end = round_x_end(c, x, w)
+    let y_end = round_y_end(c, y, h)
+    let py = y
+    while py < y_end {
+        let px = x
+        while px < x_end {
+            let cov = round_coverage(px, py, x, y, w, h, r)
+            round_blend(mut c, px, py, color, cov)
+            px += 1
+        }
+        py += 1
+    }
+}
+
+// Draw a rounded outline border pixels thick, inset from the same rounded
+// rectangle.  A border at least half the shorter side fills the whole shape.
+pub fn round_border(mut c: Canvas, x: u64, y: u64, w: u64, h: u64, radius: u64, border: u64, color: Color) {
+    if w == 0 || h == 0 || border == 0 || color.a == 0 {
+        return
+    }
+    if x >= Canvas.width(c) || y >= Canvas.height(c) {
+        return
+    }
+    let r = round_clamp(radius, 0, round_min(w, h) / 2)
+    let x_end = round_x_end(c, x, w)
+    let y_end = round_y_end(c, y, h)
+    let py = y
+    while py < y_end {
+        let px = x
+        while px < x_end {
+            let outer = round_coverage(px, py, x, y, w, h, r)
+            if outer > 0 {
+                let inner = round_inner_coverage(px, py, x, y, w, h, r, border)
+                let ring = if outer > inner { outer - inner } else { 0 }
+                round_blend(mut c, px, py, color, ring)
+            }
+            px += 1
+        }
+        py += 1
+    }
+}

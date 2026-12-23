@@ -1,0 +1,120 @@
+namespace megi
+
+// ECMAScript numeric conversions as pure helpers. Nothing here depends on
+// Value or on the interpreter heap, so the JS engine, the typed-array store
+// and the Math builtins can all share one exact implementation.
+//
+// ToUint32 (ES2023 7.1.7) and ToInt32 (ES2023 7.1.6) are derived from the f64
+// bit pattern instead of a float-to-int cast. A cast saturates past i64 and
+// throws away the low bits that the modulo 2^32 keeps; the bit derivation
+// stays exact for every finite f64. A finite f64 is
+//   v = (-1)^sign * sig * 2^(e - 52),  sig in [2^52, 2^53)
+// so with exp the biased exponent and e = exp - 1023:
+//   e < 0        |v| < 1: truncates to 0
+//   e >= 52      v is an integer: sig << (e - 52), and a shift of 32 or more
+//                is already 0 modulo 2^32
+//   0 <= e < 52  sig >> (52 - e), which drops the fractional bits
+// The sign is applied modulo 2^32 afterwards: (2^32 - r) mod 2^32.
+// NaN, the infinities, +0 and -0 all map to 0, as the spec requires.
+
+// ToUint32 (ES2023 7.1.7): the truncated integer modulo 2^32, in [0, 2^32).
+pub fn jsm_to_uint32(v: f64) -> u64 {
+    if std.f64.is_nan(v) || std.f64.is_infinite(v) {
+        return 0
+    }
+    let bits = std.f64.to_bits(v)
+    let sign = (bits >> 63) & 1
+    let exp = (bits >> 52) & 0x7ff
+    // Zero and subnormals are below 1.
+    if exp == 0 {
+        return 0
+    }
+    let e = exp.to_i64() - 1023
+    if e < 0 {
+        return 0
+    }
+    let frac = bits & 0xfffffffffffff
+    let sig = frac | 0x10000000000000
+    let r: u64 = 0
+    if e >= 52 {
+        let shift = e - 52
+        if shift < 32 {
+            r = (sig & 0xffffffff) << shift.to_u64()
+        }
+    } else {
+        r = sig >> (52 - e).to_u64()
+    }
+    let mask: u64 = 0xFFFFFFFF
+    let r32 = r & mask
+    if sign == 1 {
+        // Mask after subtracting so r32 = 0 gives 0 and never underflows.
+        return (0x100000000 - r32) & mask
+    }
+    r32
+}
+
+// ToInt32 (ES2023 7.1.6): ToUint32 reinterpreted as a two's-complement i32,
+// widened to i64 so callers never need an i32 type.
+pub fn jsm_to_int32(v: f64) -> i64 {
+    let u = jsm_to_uint32(v)
+    let half: u64 = 0x80000000
+    if u >= half {
+        return u.to_i64() - 0x100000000
+    }
+    u.to_i64()
+}
+
+// ToInt16 (ES2023 7.1.8): ToInt32 modulo 2^16, as a signed 16-bit i64.
+pub fn jsm_to_int16(v: f64) -> i64 {
+    let u = jsm_to_uint32(v) & 0xFFFF
+    let half: u64 = 0x8000
+    if u >= half {
+        return u.to_i64() - 0x10000
+    }
+    u.to_i64()
+}
+
+// Math.imul (ES2023 21.3.2.19): multiply the ToUint32 of both arguments
+// modulo 2^32 and reinterpret the product as a signed 32-bit i64. The inputs
+// are i64; the low 32 bits are taken first, which is exactly ToUint32 for any
+// integer.
+pub fn jsm_int32_mul(a: i64, b: i64) -> i64 {
+    // Mask while still signed: the result is non-negative, so the later
+    // conversion to u64 cannot depend on how negatives convert.
+    let mask32: i64 = 0xFFFFFFFF
+    let ua = (a & mask32).to_u64()
+    let ub = (b & mask32).to_u64()
+    // ua and ub are below 2^32, so the product is below 2^64: no overflow.
+    let prod = (ua * ub) & 0xFFFFFFFF
+    let half: u64 = 0x80000000
+    if prod >= half {
+        return prod.to_i64() - 0x100000000
+    }
+    prod.to_i64()
+}
+
+// SameValue against -0 (ES2023 7.2.10 for the zero case): the value compares
+// equal to 0 but carries the sign bit. NaN is excluded by the != comparison.
+pub fn jsm_is_negative_zero(v: f64) -> bool {
+    if v != 0.0 {
+        return false
+    }
+    (std.f64.to_bits(v) >> 63) == 1
+}
+
+// Math.clz32 (ES2023 21.3.2.11): number of leading zero bits of the 32-bit
+// unsigned interpretation of the input. Written as a loop over the bits so the
+// result is self-contained and does not depend on a stdlib bit count.
+pub fn jsm_clz32(v: u64) -> u64 {
+    let n = v & 0xFFFFFFFF
+    if n == 0 {
+        return 32
+    }
+    let count: u64 = 0
+    let bit: u64 = 0x80000000
+    while bit > 0 && (n & bit) == 0 {
+        count += 1
+        bit = bit >> 1
+    }
+    count
+}

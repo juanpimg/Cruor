@@ -1,0 +1,138 @@
+namespace megi
+
+// Tests for incubator/clip/clip.blood.
+// NOT run: this incubator module is not wired into package.blood and the task
+// forbids compiling; these are test blocks in the style of src/*_tests.blood.
+
+fn clip_test_rect(x: i64, y: i64, w: u64, h: u64) -> ClipRect {
+    ClipRect { x, y, w, h }
+}
+
+fn clip_test_empty(r: ClipRect) -> bool {
+    r.w == 0 || r.h == 0
+}
+
+test "intersect overlapping rects keeps the common area" {
+    let a = clip_test_rect(0, 0, 10, 10)
+    let b = clip_test_rect(5, 5, 10, 10)
+    let expected = clip_test_rect(5, 5, 5, 5)
+    assert clip_intersect(a, b) == expected
+    // Commutative, and the narrower rect limits either way.
+    assert clip_intersect(b, a) == expected
+}
+
+test "intersect disjoint rects is empty" {
+    let a = clip_test_rect(0, 0, 10, 10)
+    let b = clip_test_rect(20, 0, 5, 5)
+    let r = clip_intersect(a, b)
+    assert clip_test_empty(r)
+    assert r.w == 0
+    assert r.h == 0
+    // Touching edges share no pixel under half-open spans.
+    let c = clip_test_rect(0, 0, 10, 10)
+    let d = clip_test_rect(10, 0, 10, 10)
+    assert clip_test_empty(clip_intersect(c, d))
+}
+
+test "intersect with an empty rect is empty" {
+    let a = clip_test_rect(0, 0, 10, 10)
+    let z = clip_test_rect(5, 5, 0, 3)
+    assert clip_test_empty(clip_intersect(a, z))
+    assert clip_test_empty(clip_intersect(z, a))
+}
+
+test "contains is half-open on the right and bottom edges" {
+    let s0 = clip_new()
+    let s = clip_push(mut s0, clip_test_rect(0 - 5, 2, 10, 20))
+    // Inside.
+    assert clip_contains(s, 0, 10)
+    // Left/top edges are inside.
+    assert clip_contains(s, 0 - 5, 2)
+    // Last covered unit.
+    assert clip_contains(s, 4, 21)
+    // Right/bottom edges and beyond are outside.
+    assert !clip_contains(s, 5, 2)
+    assert !clip_contains(s, 0 - 5, 22)
+    assert !clip_contains(s, 0 - 6, 2)
+    assert !clip_contains(s, 0 - 5, 1)
+}
+
+test "push intersects with the top and pop restores it" {
+    let s0 = clip_new()
+    let outer = clip_test_rect(0, 0, 100, 100)
+    let s1 = clip_push(mut s0, outer)
+    assert clip_top(s1) == outer
+    let s2 = clip_push(mut s1, clip_test_rect(0 - 10, 0 - 10, 50, 50))
+    let mid = clip_top(s2)
+    assert mid.x == 0
+    assert mid.y == 0
+    assert mid.w == 40
+    assert mid.h == 40
+    let s3 = clip_pop(mut s2)
+    assert clip_top(s3) == outer
+    let s4 = clip_pop(mut s3)
+    let full = clip_top(s4)
+    assert full.w == std.u64.MAX
+    assert full.h == std.u64.MAX
+}
+
+test "push that becomes empty stays empty until popped" {
+    let s0 = clip_new()
+    let base = clip_test_rect(0, 0, 10, 10)
+    let s1 = clip_push(mut s0, base)
+    let s2 = clip_push(mut s1, clip_test_rect(100, 100, 5, 5))
+    assert clip_top(s2).w == 0
+    assert clip_top(s2).h == 0
+    assert !clip_contains(s2, 0, 0)
+    let s3 = clip_pop(mut s2)
+    assert clip_top(s3) == base
+}
+
+test "empty stack is the full canvas" {
+    let s = clip_new()
+    let f = clip_top(s)
+    assert f.x == 0 - 9223372036854775807 - 1
+    assert f.y == 0 - 9223372036854775807 - 1
+    assert f.w == std.u64.MAX
+    assert f.h == std.u64.MAX
+    // contains treats an empty stack as truly unbounded.
+    assert clip_contains(s, 0, 0)
+    assert clip_contains(s, 0 - 1000000, 1000000)
+    // Popping an empty stack leaves it empty.
+    let s2 = clip_pop(mut s)
+    assert clip_top(s2).w == std.u64.MAX
+    assert clip_contains(s2, 1, 1)
+}
+
+test "push on an empty stack is not truncated by the sentinel" {
+    let s0 = clip_new()
+    let near_max = clip_test_rect(9223372036854775807 - 10, 0 - 5, 20, 10)
+    let s1 = clip_push(mut s0, near_max)
+    assert clip_top(s1) == near_max
+    assert clip_contains(s1, 9223372036854775807 - 10, 0 - 5)
+}
+
+test "negative coordinates intersect exactly" {
+    // a = [-20, 10) x [-10, 10)
+    let a = clip_test_rect(0 - 20, 0 - 10, 30, 20)
+    // b = [-5, 5) x [-30, 10)
+    let b = clip_test_rect(0 - 5, 0 - 30, 10, 40)
+    let expected = clip_test_rect(0 - 5, 0 - 10, 10, 20)
+    assert clip_intersect(a, b) == expected
+}
+
+test "extreme spans do not overflow" {
+    // origin at i64::MIN crossed by a positive start: the distance is 2^63,
+    // which does not fit i64.
+    let a = clip_test_rect(0 - 9223372036854775807 - 1, 0, std.u64.MAX, std.u64.MAX)
+    let b = clip_test_rect(0, 0, std.u64.MAX, std.u64.MAX)
+    let r = clip_intersect(a, b)
+    assert r.x == 0
+    assert r.y == 0
+    assert r.w == std.u64.MAX / 2
+    assert r.h == std.u64.MAX
+    // A start at i64::MAX is still handled by the same-sign path.
+    let c = clip_test_rect(9223372036854775807, 0, std.u64.MAX, std.u64.MAX)
+    let d = clip_test_rect(0, 0, std.u64.MAX, std.u64.MAX)
+    assert clip_test_empty(clip_intersect(c, d))
+}
