@@ -6,7 +6,7 @@ Six atlases are emitted, two per face, from the faces Chrome resolves for
 the fixture families (measured with canvas measureText in headless Chrome):
 
     face    regular                      bold
-    sans    LiberationSans-Regular.ttf    NotoSans-Bold.ttf         (Arial)
+    sans    LiberationSans-Regular.ttf    LiberationSans-Bold.ttf   (Arial)
     serif   LiberationSerif-Regular.ttf   LiberationSerif-Bold.ttf  (Georgia/serif)
     mono    NotoSansMono-Regular.ttf      NotoSansMono-Bold.ttf     (monospace)
 
@@ -14,11 +14,17 @@ Chrome maps both `Georgia` and the generic `serif` to Liberation Serif
 (Times New Roman metrics), not to fontconfig's `fc-match serif` (Noto Serif):
 using Noto Serif made every serif run ~19 % wider than Chrome.
 
-The sans pair mixes families on purpose: Liberation Sans matches Arial's
-regular metrics, but Liberation Sans Bold keeps Arial Bold's advances, so
-bold "M"/"W" are no wider than regular and the engine's bold-advance
-contract (layout_metrics_tests) fails. Noto Sans Bold keeps that contract
-and measured the same parity mean (91.63 vs 91.67 over the 15 fixtures).
+The sans pair uses Liberation Sans for both weights: bold text must keep the
+same family as the regular text or a bold run is painted with another face's
+advances. Liberation Sans Bold keeps Arial Bold's advances, so bold "M"/"W"
+are no wider than regular; tests that need a strictly wider bold run use a
+string where the bold face really is wider ("Hello").
+
+The per-face normal line height is emitted from the fonts' own hhea metrics
+(ascent - descent + lineGap over unitsPerEm), the same sum Chrome rounds to
+an integer line box: 18 px for sans/serif at 16 px, 22 px for Noto Sans
+Mono. Storing it in 1/64 px keeps the rounding exact at every font size
+(Chrome gives 21 px for 18 px Times, 17 px for 15 px Times).
 
 Codepoints a face does not cover fall back to the DejaVu face of the same
 weight (DejaVu has the widest coverage of the installed families), so the
@@ -54,6 +60,7 @@ constant as a slice and walks it once per draw call to build a glyph table.
 Usage: python3 gen_font.py [out.blood]
 """
 
+import struct
 import subprocess
 import sys
 
@@ -72,13 +79,22 @@ DEFAULT_OUT = "font_data.blood"
 FALLBACK_REGULAR = "/usr/share/fonts/TTF/DejaVuSans.ttf"
 FALLBACK_BOLD = "/usr/share/fonts/TTF/DejaVuSans-Bold.ttf"
 
+# Face whose hhea metrics define the normal line height. The mono atlas is
+# Noto Sans Mono, but the pages (and Chrome's code/pre) ask for "Courier New",
+# which Chrome lays out with Liberation Mono; taking Noto's 22 px line box made
+# `pre` 12 px taller than Chrome's. The atlas keeps its own face for ink and
+# advances, only the line box follows the family Chrome actually uses.
+LINE_HEIGHT_FONT = {
+    "MONO_": "/usr/share/fonts/liberation/LiberationMono-Regular.ttf",
+}
+
 # name, regular font, bold font, advances const, bold advances const,
 # atlas const, bold atlas const. The empty name is the historical sans default.
 FACES = [
     (
         "",
         "/usr/share/fonts/liberation/LiberationSans-Regular.ttf",
-        "/usr/share/fonts/noto/NotoSans-Bold.ttf",
+        "/usr/share/fonts/liberation/LiberationSans-Bold.ttf",
         "ADVANCES_HEX",
         "BOLD_ADVANCES_HEX",
         "ATLAS_SANS",
@@ -122,6 +138,31 @@ ALL_CODEPOINTS = CODEPOINTS + EXTRA_CODEPOINTS
 EXTRA_BASE = len(CODEPOINTS)
 
 _COVERAGE_CACHE: dict = {}
+_METRICS_CACHE: dict = {}
+
+
+def font_metrics(path):
+    """(unitsPerEm, ascent - descent + lineGap) from head/hhea.
+
+    Chrome's `normal` line height is this sum scaled to the font size and
+    rounded once; PIL's getmetrics() rounds ascent and descent separately and
+    loses up to a pixel.
+    """
+    if path not in _METRICS_CACHE:
+        with open(path, "rb") as f:
+            data = f.read()
+        num = struct.unpack(">H", data[4:6])[0]
+        tables = {}
+        for i in range(num):
+            off = 12 + i * 16
+            tag = data[off:off + 4].decode("latin1")
+            toff, tlen = struct.unpack(">II", data[off + 8:off + 16])
+            tables[tag] = (toff, tlen)
+        upm = struct.unpack(">H", data[tables["head"][0] + 18:tables["head"][0] + 20])[0]
+        hhea = tables["hhea"][0]
+        ascent, descent, gap = struct.unpack(">hhh", data[hhea + 4:hhea + 10])
+        _METRICS_CACHE[path] = (upm, ascent - descent + gap)
+    return _METRICS_CACHE[path]
 
 
 def coverage(path):
@@ -215,6 +256,8 @@ def main():
     out_path = sys.argv[1] if len(sys.argv) > 1 else DEFAULT_OUT
     built = []
     ascent = descent = 0
+    line_heights = []
+    ascents = []
     for name, regular_path, bold_path, adv_name, bold_adv_name, atlas_fn, bold_atlas_fn in FACES:
         regular = ImageFont.truetype(regular_path, PX)
         # The bold face is rendered on the regular baseline so both atlases of
@@ -227,21 +270,26 @@ def main():
         reg_data, reg_adv = build_atlas(regular, face_ascent, fallback, coverage(regular_path))
         bold_data, bold_adv = build_atlas(bold, face_ascent, fallback_bold, coverage(bold_path))
         if not built:
-            # The shared line box comes from the default (sans) face.
+            # The legacy integer aliases describe the default (sans) face.
             ascent, descent = face_ascent, face_descent
+        upm, lh_units = font_metrics(LINE_HEIGHT_FONT.get(name, regular_path))
+        line_heights.append((lh_units * PX * ADV_UNITS + upm // 2) // upm)
+        ascents.append(face_ascent)
         built.append((name, reg_data, reg_adv, bold_data, bold_adv, adv_name, bold_adv_name, atlas_fn, bold_atlas_fn))
 
     lines = []
     lines.append("namespace megi")
     lines.append("")
     lines.append("// Generated by gen_font.py at 16 px: sans Liberation Sans")
-    lines.append("// (bold: Noto Sans Bold, see gen_font.py), serif Liberation Serif,")
-    lines.append("// mono Noto Sans Mono, regular and bold; uncovered glyphs come")
-    lines.append("// from DejaVu. Do not edit by hand: rerun the script instead.")
+    lines.append("// (bold: Liberation Sans Bold), serif Liberation Serif, mono Noto")
+    lines.append("// Sans Mono, regular and bold; uncovered glyphs come from DejaVu.")
+    lines.append("// Do not edit by hand: rerun the script instead.")
     lines.append(f"pub const FONT_PX: u64 = {PX}")
     lines.append(f"pub const FONT_ADV_UNITS: u64 = {ADV_UNITS}")
     lines.append(f"pub const FONT_ASCENT: u64 = {ascent}")
-    lines.append(f"pub const FONT_LINE_HEIGHT: u64 = {ascent + descent}")
+    lines.append(f"pub const FONT_LINE_HEIGHT: u64 = {(line_heights[0] + ADV_UNITS // 2) // ADV_UNITS}")
+    lines.append(f"pub const LINE_HEIGHTS_FP: [u64; {len(line_heights)}] = {line_heights}")
+    lines.append(f"pub const FACE_ASCENTS: [u64; {len(ascents)}] = {ascents}")
     lines.append(f"pub const GLYPH_COUNT: u64 = {len(ALL_CODEPOINTS)}")
     lines.append("pub const FIRST_ASCII: u64 = 32")
     lines.append("pub const LAST_ASCII: u64 = 126")
@@ -279,7 +327,7 @@ def main():
     with open(out_path, "w", encoding="utf-8") as f:
         f.write("\n".join(lines))
     print(f"wrote {out_path}: {len(ALL_CODEPOINTS)} glyphs, "
-          f"line height {ascent + descent}")
+          f"line heights {[round(v / ADV_UNITS, 2) for v in line_heights]}")
 
 
 if __name__ == "__main__":

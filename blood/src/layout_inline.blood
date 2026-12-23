@@ -105,14 +105,10 @@ fn collect_tokens(d: Dom, styles: Vec<Style>, node: u64, group: u64, dy: i64, sh
     }
     // Atomic inline-level box: it takes part in the line but its children are
     // laid out as a block around it, never flattened into the token stream.
+    // Its horizontal margins need no tokens: the atom's advance includes
+    // margin.horizontal and the box is placed at x + margin.left.
     if d.kind(node) == .Element && st.display == .InlineBlock {
-        if st.margin.left > 0 {
-            tokens.push(Token { text: "", style: st, group, dy: 0, extra: st.margin.left, atom: NO_BOX })
-        }
         tokens.push(Token { text: "", style: st, group, dy: 0, extra: 0, atom: node })
-        if st.margin.right > 0 {
-            tokens.push(Token { text: "", style: st, group, dy: 0, extra: st.margin.right, atom: NO_BOX })
-        }
         return
     }
     let next_group = group
@@ -265,11 +261,28 @@ fn inline_block_target(d: Dom, styles: Vec<Style>, node: u64, avail: u64, res: R
     target
 }
 
+// Grows a finished line to contain runs raised or lowered by `dy` (sup/sub):
+// boxes placed above the line top are pushed down together, and the height
+// covers both the raise and the lower. Returns the height the line occupies.
+fn settle_line(mut l: Layout, line_start: u64, over: u64, line_h: u64, bottom: u64) -> u64 {
+    if over > 0 {
+        let idx = line_start
+        while idx < l.boxes.len() {
+            l.boxes[idx].y += over
+            idx += 1
+        }
+    }
+    let h = if bottom > line_h { bottom } else { line_h }
+    over + h
+}
+
 fn layout_lines(mut l: Layout, d: Dom, styles: Vec<Style>, parent_box: u64, tokens: Vec<Token>, groups: Vec<Style>, x: u64, mut y: u64, max_w: u64, align: TextAlign, no_wrap: bool) -> u64 {
     let limit = if no_wrap { 0xFFFFFFFFFFFFFFFF } else if max_w == 0 { 1 } else { max_w }
     let line_start = l.boxes.len()
     let cur_x = x
     let line_h: u64 = 0
+    let line_over: u64 = 0
+    let line_bottom: u64 = 0
     let extents = empty_extents(groups.len())
     let cur_group: u64 = 0
     let n = tokens.len()
@@ -291,9 +304,11 @@ fn layout_lines(mut l: Layout, d: Dom, styles: Vec<Style>, parent_box: u64, toke
                 l.boxes[idx].x += shift
             }
             finish_line(mut l, parent_box, groups, extents, shift)
-            y += if line_h > 0 { line_h } else { h }
+            y += settle_line(mut l, line_start, line_over, if line_h > 0 { line_h } else { h }, line_bottom)
             cur_x = x
             line_h = 0
+            line_over = 0
+            line_bottom = 0
             line_start = l.boxes.len()
             extents = empty_extents(groups.len())
             cur_group = 0
@@ -313,9 +328,11 @@ fn layout_lines(mut l: Layout, d: Dom, styles: Vec<Style>, parent_box: u64, toke
                         l.boxes[idx].x += shift
                     }
                     finish_line(mut l, parent_box, groups, extents, shift)
-                    y += line_h
+                    y += settle_line(mut l, line_start, line_over, line_h, line_bottom)
                     cur_x = x
                     line_h = 0
+                    line_over = 0
+                    line_bottom = 0
                     line_start = l.boxes.len()
                     extents = empty_extents(groups.len())
                     cur_group = 0
@@ -339,9 +356,11 @@ fn layout_lines(mut l: Layout, d: Dom, styles: Vec<Style>, parent_box: u64, toke
                     l.boxes[idx].x += shift
                 }
                 finish_line(mut l, parent_box, groups, extents, shift)
-                y += line_h
+                y += settle_line(mut l, line_start, line_over, line_h, line_bottom)
                 cur_x = x
                 line_h = 0
+                line_over = 0
+                line_bottom = 0
                 line_start = l.boxes.len()
                 extents = empty_extents(groups.len())
                 cur_group = 0
@@ -383,9 +402,11 @@ fn layout_lines(mut l: Layout, d: Dom, styles: Vec<Style>, parent_box: u64, toke
                 l.boxes[idx].x += shift
             }
             finish_line(mut l, parent_box, groups, extents, shift)
-            y += line_h
+            y += settle_line(mut l, line_start, line_over, line_h, line_bottom)
             cur_x = x
             line_h = 0
+            line_over = 0
+            line_bottom = 0
             line_start = l.boxes.len()
             extents = empty_extents(groups.len())
             cur_group = 0
@@ -412,6 +433,15 @@ fn layout_lines(mut l: Layout, d: Dom, styles: Vec<Style>, parent_box: u64, toke
         }
         let ty_i = y.to_i64() + t_dy
         let ty = if ty_i < 0 { 0 } else { ty_i.to_u64() }
+        // Raised runs (sup) extend the line above its top; lowered ones (sub)
+        // below its bottom. Both are settled when the line ends.
+        if t_dy < 0 {
+            let over = (0 - t_dy).to_u64()
+            if over > line_over { line_over = over }
+        } else if t_dy > 0 {
+            let bottom = t_dy.to_u64() + h
+            if bottom > line_bottom { line_bottom = bottom }
+        }
         let id = add_box(mut l, 0, false, cur_x, ty, w, h, t_style, t_text)
         add_child(mut l, parent_box, id)
         if t_group > 0 {
@@ -440,5 +470,5 @@ fn layout_lines(mut l: Layout, d: Dom, styles: Vec<Style>, parent_box: u64, toke
         l.boxes[idx].x += shift
     }
     finish_line(mut l, parent_box, groups, extents, shift)
-    y + line_h
+    y + settle_line(mut l, line_start, line_over, line_h, line_bottom)
 }
