@@ -58,6 +58,7 @@ fn content_width_of(st: Style, cb_width: u64) -> u64 {
     let chrome = st.margin.horizontal() + st.padding.horizontal() + st.border.horizontal()
     let w = if chrome < cb_width { cb_width - chrome } else { 0 }
     if st.width > 0 { w = st.width }
+    else if st.width_pct > 0 { w = cb_width * st.width_pct / 100 }
     if st.max_width > 0 && w > st.max_width { w = st.max_width }
     w
 }
@@ -69,6 +70,7 @@ fn border_x_of(st: Style, x: u64, cb_width: u64) -> u64 {
     let chrome = st.margin.horizontal() + st.padding.horizontal() + st.border.horizontal()
     let raw = if chrome < cb_width { cb_width - chrome } else { 0 }
     if st.width > 0 { raw = st.width }
+    else if st.width_pct > 0 { raw = cb_width * st.width_pct / 100 }
     let w = raw
     let clamped = false
     if st.max_width > 0 && w > st.max_width {
@@ -84,12 +86,12 @@ fn border_x_of(st: Style, x: u64, cb_width: u64) -> u64 {
     x + st.margin.left
 }
 
-fn layout_children(mut l: Layout, d: Dom, styles: Vec<Style>, node: u64, parent_box: u64, x: u64, mut y: u64, w: u64) -> u64 {
+fn layout_children(mut l: Layout, d: Dom, styles: Vec<Style>, node: u64, parent_box: u64, x: u64, mut y: u64, w: u64, mut pending_abs: Vec<AbsoluteItem>, pos_cb: u64, cb_height: u64) -> u64 {
     let n = d.child_count(node)
     let pst = styles[node]
     let is_doc = d.kind(node) == .Document
     let collapse_first = !is_doc && pst.border.top == 0 && pst.padding.top == 0
-    let collapse_last = !is_doc && pst.border.bottom == 0 && pst.padding.bottom == 0 && pst.height == 0
+    let collapse_last = !is_doc && pst.border.bottom == 0 && pst.padding.bottom == 0 && resolved_height(pst, cb_height) == 0
     let pending: u64 = 0
     let first: bool = true
     let had_content: bool = false
@@ -98,6 +100,12 @@ fn layout_children(mut l: Layout, d: Dom, styles: Vec<Style>, node: u64, parent_
         let child = d.child(node, i)
         let cst = styles[child]
         if cst.display == .None {
+            i += 1
+            continue
+        }
+        if cst.position == .Absolute {
+            // Out of flow: keep the box for after the normal flow is sized.
+            pending_abs.push(AbsoluteItem { node: child, cb: pos_cb, sx: x, sy: y })
             i += 1
             continue
         }
@@ -111,7 +119,12 @@ fn layout_children(mut l: Layout, d: Dom, styles: Vec<Style>, node: u64, parent_
                 max_u64(pending, mt)
             }
             y += gap
-            y = layout_node(mut l, d, styles, child, parent_box, x, y, w)
+            let before = l.boxes.len()
+            y = layout_node(mut l, d, styles, child, parent_box, x, y, w, mut pending_abs, pos_cb, cb_height)
+            if cst.position == .Relative {
+                let (dx, dy) = relative_delta(cst)
+                shift_boxes(mut l, before, dx, dy)
+            }
             pending = effective_margin_bottom(d, styles, child, 0)
             first = false
             had_content = true
@@ -134,7 +147,7 @@ fn layout_children(mut l: Layout, d: Dom, styles: Vec<Style>, node: u64, parent_
                 j += 1
             }
             if tokens.len() > 0 {
-                y = layout_lines(mut l, parent_box, tokens, groups, x, mut y, w, styles[node].text_align, false)
+                y = layout_lines(mut l, d, styles, parent_box, tokens, groups, x, mut y, w, styles[node].text_align, false)
                 pending = 0
                 first = false
                 had_content = true
@@ -152,10 +165,10 @@ fn collect_pre_tokens(d: Dom, styles: Vec<Style>, node: u64, mut tokens: Vec<Tok
         let k: u64 = 0
         for line in txt.split("\n") {
             if k > 0 {
-                tokens.push(Token { text: "\n", style: st, group: 0, dy: 0, extra: 0 })
+                tokens.push(Token { text: "\n", style: st, group: 0, dy: 0, extra: 0, atom: NO_BOX })
             }
             if line.len() > 0 {
-                tokens.push(Token { text: line.clone(), style: st, group: 0, dy: 0, extra: 0 })
+                tokens.push(Token { text: line.clone(), style: st, group: 0, dy: 0, extra: 0, atom: NO_BOX })
             }
             k += 1
         }
@@ -175,7 +188,7 @@ fn layout_pre(mut l: Layout, d: Dom, styles: Vec<Style>, node: u64, parent_box: 
     }
     let groups: Vec<Style> = [Style.default()]
     let py = y
-    layout_lines(mut l, parent_box, tokens, groups, x, mut py, w, .Left, true)
+    layout_lines(mut l, d, styles, parent_box, tokens, groups, x, mut py, w, .Left, true)
 }
 
 fn marker_text(d: Dom, node: u64) -> str {
@@ -215,10 +228,21 @@ fn marker_text(d: Dom, node: u64) -> str {
     }
 }
 
-fn layout_node(mut l: Layout, d: Dom, styles: Vec<Style>, node: u64, parent_box: u64, x: u64, y: u64, cb_width: u64) -> u64 {
+// Height coming from `height` or a percentage of a definite containing block;
+// 0 means auto.
+fn resolved_height(st: Style, cb_height: u64) -> u64 {
+    if st.height > 0 { st.height }
+    else if st.height_pct > 0 && cb_height > 0 { cb_height * st.height_pct / 100 }
+    else { 0 }
+}
+
+fn layout_node(mut l: Layout, d: Dom, styles: Vec<Style>, node: u64, parent_box: u64, x: u64, y: u64, cb_width: u64, mut pending_abs: Vec<AbsoluteItem>, pos_cb: u64, cb_height: u64) -> u64 {
     let st = styles[node]
     if d.kind(node) == .Element && d.tag(node) == "table" {
         return layout_table(mut l, d, styles, node, parent_box, x, y, cb_width)
+    }
+    if st.display == .Flex {
+        return layout_flex(mut l, d, styles, node, parent_box, x, y, cb_width, mut pending_abs, pos_cb, cb_height)
     }
     let bx = border_x_of(st, x, cb_width)
     let by = y
@@ -226,20 +250,23 @@ fn layout_node(mut l: Layout, d: Dom, styles: Vec<Style>, node: u64, parent_box:
     let content_x = bx + st.border.left + st.padding.left
     let content_top = by + st.border.top + st.padding.top
     let border_w = content_w + st.padding.horizontal() + st.border.horizontal()
+    let own_h = resolved_height(st, cb_height)
 
     let idx = add_box(mut l, node, true, bx, by, border_w, 0, st, "")
     add_child(mut l, parent_box, idx)
 
+    // Absolute descendants use this box when it is positioned.
+    let child_cb = if st.position != .Static { idx } else { pos_cb }
     let content_y = if d.kind(node) == .Element && d.tag(node) == "pre" {
         layout_pre(mut l, d, styles, node, idx, content_x, content_top, content_w)
     } else {
         let inner_y = content_top
-        layout_children(mut l, d, styles, node, idx, content_x, mut inner_y, content_w)
+        layout_children(mut l, d, styles, node, idx, content_x, mut inner_y, content_w, mut pending_abs, child_cb, own_h)
     }
     let content_h = if content_y > content_top { content_y - content_top } else { 0 }
     let border_h = content_h + st.padding.vertical() + st.border.vertical()
-    if st.height > 0 {
-        border_h = st.height + st.padding.vertical() + st.border.vertical()
+    if own_h > 0 {
+        border_h = own_h + st.padding.vertical() + st.border.vertical()
     }
     l.boxes[idx].height = border_h
 
