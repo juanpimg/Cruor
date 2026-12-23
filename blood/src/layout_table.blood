@@ -56,8 +56,31 @@ fn tokens_max_width(tokens: Vec<Token>) -> u64 {
 fn cell_max_content(d: Dom, styles: Vec<Style>, node: u64, cb_width: u64) -> u64 {
     let tokens: Vec<Token> = []
     let groups: Vec<Style> = [Style.default()]
-    collect_tokens(d, styles, node, 0, 0, false, cb_width, mut groups, mut tokens)
+    collect_cell_tokens(d, styles, node, cb_width, mut groups, mut tokens)
     tokens_max_width(tokens)
+}
+
+// Content tokens of one cell. Its children inherit the cell's font, colour and
+// text-align, but not its border, padding or background: those belong to the
+// cell box itself and repeating them as an inline group paints a second,
+// inset border around the text.
+fn collect_cell_tokens(d: Dom, styles: Vec<Style>, cell: u64, cb_width: u64, mut groups: Vec<Style>, mut tokens: Vec<Token>) {
+    for i in 0..d.child_count(cell) {
+        collect_tokens(d, styles, d.child(cell, i), 0, 0, false, cb_width, mut groups, mut tokens)
+    }
+}
+
+// In the collapsing border model a cell border is shared with its neighbour,
+// so one cell contributes half of its horizontal border to a column width.
+fn collapsed_border_h(st: Style) -> u64 {
+    st.border.horizontal() / 2
+}
+
+// Same idea vertically: top and bottom of one cell are two halves of one row
+// line, rounded up so an odd 1 px border still reserves a pixel.
+fn collapsed_border_v(st: Style) -> u64 {
+    let v = st.border.vertical()
+    if v > 0 { (v + 1) / 2 } else { 0 }
 }
 
 // Height of the wrapped token stream in `max_w`; mirrors layout_lines' breaks.
@@ -123,14 +146,14 @@ fn table_column_widths(d: Dom, styles: Vec<Style>, cells: Vec<TableCell>, ncols:
     for cell in cells {
         let cs = Style.resolve(cell.style, target)
         let mw = cell_max_content(d, styles, cell.node, target)
-            + cs.padding.horizontal() + cs.border.horizontal()
+            + cs.padding.horizontal() + collapsed_border_h(cs)
         if cell.colspan == 1 && mw > pref[cell.col] { pref[cell.col] = mw }
     }
     for cell in cells {
         if cell.colspan > 1 {
             let cs = Style.resolve(cell.style, target)
             let mw = cell_max_content(d, styles, cell.node, target)
-                + cs.padding.horizontal() + cs.border.horizontal()
+                + cs.padding.horizontal() + collapsed_border_h(cs)
             let sum: u64 = 0
             for k in 0..cell.colspan { sum += pref[cell.col + k] }
             if mw > sum {
@@ -187,8 +210,8 @@ fn table_row_heights(d: Dom, styles: Vec<Style>, cells: Vec<TableCell>, nrows: u
         } else { 1 }
         let tokens: Vec<Token> = []
         let groups: Vec<Style> = [Style.default()]
-        collect_tokens(d, styles, cell.node, 0, 0, false, inner, mut groups, mut tokens)
-        let border_v = if cell.style.border.vertical() > 0 { 1 } else { 0 }
+        collect_cell_tokens(d, styles, cell.node, inner, mut groups, mut tokens)
+        let border_v = collapsed_border_v(cell.style)
         let ch = measure_lines(tokens, inner) + cell.style.padding.vertical() + border_v
         if ch > heights[cell.row] { heights[cell.row] = ch }
     }
@@ -203,8 +226,8 @@ fn table_row_heights(d: Dom, styles: Vec<Style>, cells: Vec<TableCell>, nrows: u
         } else { 1 }
         let tokens: Vec<Token> = []
         let groups: Vec<Style> = [Style.default()]
-        collect_tokens(d, styles, cell.node, 0, 0, false, inner, mut groups, mut tokens)
-        let border_v = if cell.style.border.vertical() > 0 { 1 } else { 0 }
+        collect_cell_tokens(d, styles, cell.node, inner, mut groups, mut tokens)
+        let border_v = collapsed_border_v(cell.style)
         let ch = measure_lines(tokens, inner) + cell.style.padding.vertical() + border_v
         let last = cell.row + cell.rowspan - 1
         let span: u64 = 0
@@ -267,41 +290,43 @@ fn layout_table(mut l: Layout, d: Dom, styles: Vec<Style>, node: u64, parent_box
     let table_w: u64 = 0
     for k in 0..ncols { table_w += cols[k] }
 
+    // Rows first, then cells, all as children of the table box: row
+    // backgrounds paint before any cell content, so a rowspan cell is never
+    // covered by the background of the row below it.
     for r in 0..rows.len() {
         let rstyle = Style.resolve(styles[rows[r].node], content_w)
         let row_box = add_box(mut l, rows[r].node, true, content_x, row_y[r], table_w, heights[r], rstyle, "")
         add_child(mut l, idx, row_box)
-        for cell in cells {
-            if cell.row != r { continue }
-            let cx = col_x[cell.col]
-            let cy = row_y[cell.row]
-            let cw: u64 = 0
-            for k in 0..cell.colspan { cw += cols[cell.col + k] }
-            let cs = Style.resolve(cell.style, cw)
-            // Border-collapse: the next cell draws the shared edge, so drop the
-            // right/bottom border except at the table's outer edge.
-            if cell.col + cell.colspan < ncols { cs.border.right = 0 }
-            if cell.row + cell.rowspan < rows.len() { cs.border.bottom = 0 }
-            let last_row = if cell.row + cell.rowspan <= rows.len() { cell.row + cell.rowspan } else { rows.len() }
-            let ch: u64 = 0
-            for rr in cell.row..last_row { ch += heights[rr] }
-            let cell_box = add_box(mut l, cell.node, true, cx, cy, cw, ch, cs, "")
-            add_child(mut l, row_box, cell_box)
-            let inner_x = cx + cs.border.left + cs.padding.left
-            let inner_y = cy + cs.border.top + cs.padding.top
-            let inner_w = if cw > cs.padding.horizontal() + cs.border.horizontal() {
-                cw - cs.padding.horizontal() - cs.border.horizontal()
-            } else { 1 }
-            let tokens: Vec<Token> = []
-            let groups: Vec<Style> = [Style.default()]
-            collect_tokens(d, styles, cell.node, 0, 0, false, inner_w, mut groups, mut tokens)
-            let text_h = measure_lines(tokens, inner_w)
-            let box_inner_h = if ch > cs.padding.vertical() + cs.border.vertical() {
-                ch - cs.padding.vertical() - cs.border.vertical()
-            } else { 0 }
-            let text_y = if box_inner_h > text_h { inner_y + (box_inner_h - text_h) / 2 } else { inner_y }
-            layout_lines(mut l, d, styles, cell_box, tokens, groups, inner_x, mut text_y, inner_w, cs.text_align, false)
-        }
+    }
+    for cell in cells {
+        let cx = col_x[cell.col]
+        let cy = row_y[cell.row]
+        let cw: u64 = 0
+        for k in 0..cell.colspan { cw += cols[cell.col + k] }
+        let cs = Style.resolve(cell.style, cw)
+        // Border-collapse: the next cell draws the shared edge, so drop the
+        // right/bottom border except at the table's outer edge.
+        if cell.col + cell.colspan < ncols { cs.border.right = 0 }
+        if cell.row + cell.rowspan < rows.len() { cs.border.bottom = 0 }
+        let last_row = if cell.row + cell.rowspan <= rows.len() { cell.row + cell.rowspan } else { rows.len() }
+        let ch: u64 = 0
+        for rr in cell.row..last_row { ch += heights[rr] }
+        let cell_box = add_box(mut l, cell.node, true, cx, cy, cw, ch, cs, "")
+        add_child(mut l, idx, cell_box)
+        let inner_x = cx + cs.border.left + cs.padding.left
+        let inner_y = cy + cs.border.top + cs.padding.top
+        let inner_w = if cw > cs.padding.horizontal() + cs.border.horizontal() {
+            cw - cs.padding.horizontal() - cs.border.horizontal()
+        } else { 1 }
+        let tokens: Vec<Token> = []
+        let groups: Vec<Style> = [Style.default()]
+        collect_cell_tokens(d, styles, cell.node, inner_w, mut groups, mut tokens)
+        let text_h = measure_lines(tokens, inner_w)
+        let box_inner_h = if ch > cs.padding.vertical() + cs.border.vertical() {
+            ch - cs.padding.vertical() - cs.border.vertical()
+        } else { 0 }
+        let text_y = if box_inner_h > text_h { inner_y + (box_inner_h - text_h) / 2 } else { inner_y }
+        layout_lines(mut l, d, styles, cell_box, tokens, groups, inner_x, mut text_y, inner_w, cs.text_align, false)
     }
 
     let border_h = caption_h + (yy - rows_top) + st.padding.vertical() + st.border.vertical()
