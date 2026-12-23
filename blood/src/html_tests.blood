@@ -52,9 +52,74 @@ fn all_text(d: Dom, id: u64) -> str {
     out
 }
 
+fn first_text(d: Dom, id: u64) -> str {
+    for i in 0..Dom.child_count(d, id) {
+        let c = Dom.child(d, id, i)
+        if Dom.kind(d, c) == .Text {
+            return Dom.text(d, c)
+        }
+    }
+    ""
+}
+
 fn attr_of(d: Dom, id: u64, name: str, fallback: str) -> str {
     Dom.attr(d, id, name) ?? fallback
 }
+
+fn html_of(d: Dom) -> u64 {
+    find_child(d, 0, "html")
+}
+
+fn head_of(d: Dom) -> u64 {
+    find_child(d, html_of(d), "head")
+}
+
+fn body_of(d: Dom) -> u64 {
+    find_child(d, html_of(d), "body")
+}
+
+fn count_occurrences(d: Dom, parent: u64, id: u64) -> u64 {
+    let n = 0
+    for i in 0..Dom.child_count(d, parent) {
+        if Dom.child(d, parent, i) == id {
+            n += 1
+        }
+    }
+    n
+}
+
+// Every node except the document has one parent that lists it exactly once,
+// and every parent chain reaches the document. Catches cycles and orphans.
+fn check_tree(d: Dom) -> bool {
+    if Dom.parent(d, 0) != NO_PARENT {
+        return false
+    }
+    for id in 1..Dom.len(d) {
+        let p = Dom.parent(d, id)
+        if p == NO_PARENT {
+            return false
+        }
+        if count_occurrences(d, p, id) != 1 {
+            return false
+        }
+        let cur = id
+        let steps: u64 = 0
+        while cur != 0 {
+            let up = Dom.parent(d, cur)
+            if up == NO_PARENT {
+                return false
+            }
+            cur = up
+            steps += 1
+            if steps > Dom.len(d) {
+                return false
+            }
+        }
+    }
+    true
+}
+
+// ---------- basic tree building ----------
 
 test "simple page builds html body p" {
     let d = parse("<html><body><p>hello</p></body></html>")
@@ -136,13 +201,15 @@ test "malformed input never traps" {
     let span = find_deep(d, 0, "span")
     assert div != NO_PARENT && span != NO_PARENT
     assert Dom.parent(d, span) == div
-    assert all_text(d, 0) == "text"
+    assert all_text(d, body_of(d)) == "text"
     let d2 = parse("<div class=\"x")
     assert find_deep(d2, 0, "div") != NO_PARENT
+    // The document skeleton is always present: document + html + head + body.
     let d3 = parse("")
-    assert Dom.len(d3) == 1
+    assert Dom.len(d3) == 4
     let d4 = parse("</>")
-    assert Dom.len(d4) == 1
+    assert Dom.len(d4) == 4
+    assert check_tree(d4)
 }
 
 test "comments and doctype are skipped" {
@@ -174,13 +241,543 @@ test "implicit closes for li and p" {
     assert all_text(d, second) == "b"
 
     let d2 = parse("<p>one<p>two")
-    assert count_children(d2, 0, "p") == 2
+    assert count_children(d2, body_of(d2), "p") == 2
 }
 
 test "table cells close each other" {
     let d = parse("<table><tr><td>a<td>b<tr><td>c</table>")
     let table = find_deep(d, 0, "table")
-    assert count_children(d, table, "tr") == 2
-    let r0 = find_child(d, table, "tr")
+    let tbody = find_child(d, table, "tbody")
+    assert tbody != NO_PARENT
+    assert count_children(d, tbody, "tr") == 2
+    let r0 = find_child(d, tbody, "tr")
     assert count_children(d, r0, "td") == 2
+}
+
+// ---------- implicit document structure ----------
+
+test "document skeleton is synthesized" {
+    let d = parse("")
+    assert Dom.len(d) == 4
+    let html = html_of(d)
+    assert html != NO_PARENT
+    assert Dom.parent(d, html) == 0
+    assert count_children(d, html, "head") == 1
+    assert count_children(d, html, "body") == 1
+    assert check_tree(d)
+}
+
+test "explicit html and body merge their attributes" {
+    let d = parse("<html lang=en><body class=x><p>y")
+    let html = html_of(d)
+    assert attr_of(d, html, "lang", "") == "en"
+    let body = body_of(d)
+    assert attr_of(d, body, "class", "") == "x"
+    // Repeating them does not create duplicates or new elements.
+    let d2 = parse("<html lang=a><html lang=b>")
+    assert count_children(d2, 0, "html") == 1
+    assert attr_of(d2, html_of(d2), "lang", "") == "a"
+}
+
+test "head-only elements are routed into head" {
+    let d = parse("<title>T</title><meta charset=utf-8><link rel=x><style>a{}</style><base href=/><p>x</p>")
+    let head = head_of(d)
+    assert count_children(d, head, "title") == 1
+    assert count_children(d, head, "meta") == 1
+    assert count_children(d, head, "link") == 1
+    assert count_children(d, head, "style") == 1
+    assert count_children(d, head, "base") == 1
+    assert all_text(d, find_child(d, head, "title")) == "T"
+    let body = body_of(d)
+    assert find_child(d, body, "p") != NO_PARENT
+    assert count_children(d, body, "title") == 0
+}
+
+test "text before head lands in body" {
+    let d = parse("hello<title>t</title>")
+    assert all_text(d, body_of(d)) == "hello"
+    assert all_text(d, find_child(d, head_of(d), "title")) == "t"
+}
+
+test "head-only element nested in content stays there" {
+    let d = parse("<div><title>t</title></div>")
+    let div = find_deep(d, 0, "div")
+    assert find_child(d, div, "title") != NO_PARENT
+    assert count_children(d, head_of(d), "title") == 0
+}
+
+// ---------- RCDATA / rawtext / plaintext ----------
+
+test "title is RCDATA: entities decode, tags do not" {
+    let d = parse("<title>a &amp; b < c</title><p>after")
+    let title = find_child(d, head_of(d), "title")
+    assert title != NO_PARENT
+    assert all_text(d, title) == "a & b < c"
+    assert find_deep(d, 0, "p") != NO_PARENT
+}
+
+test "textarea is RCDATA: markup stays text" {
+    let d = parse("<textarea>&lt;b&gt; &amp; <div></textarea><p>x</p>")
+    let ta = find_deep(d, 0, "textarea")
+    assert all_text(d, ta) == "<b> & <div>"
+    assert find_deep(d, 0, "div") == NO_PARENT
+    assert find_deep(d, 0, "p") != NO_PARENT
+}
+
+test "plaintext swallows the rest of the input" {
+    let d = parse("<plaintext><b>x</b>")
+    let pt = find_deep(d, 0, "plaintext")
+    assert all_text(d, pt) == "<b>x</b>"
+    assert find_deep(d, 0, "b") == NO_PARENT
+}
+
+test "rawtext end tag needs a delimiter" {
+    let d = parse("<script>a</scriptx>b</script><p>c</p>")
+    let s = find_deep(d, 0, "script")
+    assert all_text(d, s) == "a</scriptx>b"
+    assert find_deep(d, 0, "p") != NO_PARENT
+}
+
+// ---------- end tags, scoping, adoption ----------
+
+test "mismatched end tag closes the nearest matching element" {
+    let d = parse("<div><span>x</div>y")
+    let body = body_of(d)
+    let div = find_child(d, body, "div")
+    let span = find_child(d, div, "span")
+    assert div != NO_PARENT && span != NO_PARENT
+    assert Dom.parent(d, span) == div
+    assert all_text(d, div) == "x"
+    assert all_text(d, body) == "xy"
+    assert check_tree(d)
+}
+
+test "unmatched end tag is ignored" {
+    let d = parse("<div>x</span>y</div>")
+    let div = find_deep(d, 0, "div")
+    assert all_text(d, div) == "xy"
+    assert check_tree(d)
+}
+
+test "misnested formatting never cycles or orphans" {
+    let d = parse("<b><i>x</b>y</i>")
+    assert check_tree(d)
+    let b = find_deep(d, 0, "b")
+    let i = find_child(d, b, "i")
+    assert i != NO_PARENT
+    assert all_text(d, b) == "x"
+    assert all_text(d, body_of(d)) == "xy"
+}
+
+test "second anchor closes the first" {
+    let d = parse("<a><b>1<a>2")
+    assert check_tree(d)
+    let body = body_of(d)
+    assert count_children(d, body, "a") == 2
+    let a0 = Dom.child(d, body, 0)
+    let a1 = Dom.child(d, body, 1)
+    assert all_text(d, a0) == "1"
+    assert all_text(d, a1) == "2"
+}
+
+test "end tag never escapes a table cell" {
+    let d = parse("<table><tr><td><div>x</table>")
+    assert check_tree(d)
+    let table = find_deep(d, 0, "table")
+    let tbody = find_child(d, table, "tbody")
+    assert tbody != NO_PARENT
+    let tr = find_child(d, tbody, "tr")
+    let td = find_child(d, tr, "td")
+    let div = find_child(d, td, "div")
+    assert div != NO_PARENT
+    assert all_text(d, div) == "x"
+}
+
+test "stray p end tag creates an empty p" {
+    let d = parse("</p>")
+    let body = body_of(d)
+    assert count_children(d, body, "p") == 1
+    assert Dom.child_count(d, find_child(d, body, "p")) == 0
+}
+
+test "block start closes an open p" {
+    let d = parse("<p>a<div>b</div>")
+    let body = body_of(d)
+    assert count_children(d, body, "p") == 1
+    assert count_children(d, body, "div") == 1
+    assert Dom.parent(d, find_child(d, body, "div")) == body
+}
+
+test "new heading closes the previous one" {
+    let d = parse("<h1>a<h2>b")
+    let body = body_of(d)
+    assert count_children(d, body, "h1") == 1
+    assert count_children(d, body, "h2") == 1
+}
+
+test "nested list keeps the outer item open" {
+    let d = parse("<ul><li>a<ul><li>b")
+    let outer_ul = find_deep(d, 0, "ul")
+    let outer_li = find_child(d, outer_ul, "li")
+    let inner_ul = find_child(d, outer_li, "ul")
+    assert inner_ul != NO_PARENT
+    let inner_li = find_child(d, inner_ul, "li")
+    assert inner_li != NO_PARENT
+    assert all_text(d, inner_li) == "b"
+}
+
+test "options close each other" {
+    let d = parse("<select><option>a<option>b</select>")
+    let select = find_deep(d, 0, "select")
+    assert count_children(d, select, "option") == 2
+}
+
+// ---------- attributes, self-closing, void ----------
+
+test "duplicate attributes keep the first" {
+    let d = parse("<div id=a id=b class=c>")
+    let div = find_deep(d, 0, "div")
+    assert attr_of(d, div, "id", "") == "a"
+    assert attr_of(d, div, "class", "") == "c"
+}
+
+test "self-closing solidus is ignored on non-void elements" {
+    let d = parse("<div/>x")
+    let div = find_deep(d, 0, "div")
+    assert all_text(d, div) == "x"
+}
+
+test "void elements never take children" {
+    let d = parse("<div><br>x<img src=i>y</div>")
+    let div = find_deep(d, 0, "div")
+    let br = find_child(d, div, "br")
+    let img = find_child(d, div, "img")
+    assert Dom.child_count(d, br) == 0
+    assert Dom.child_count(d, img) == 0
+    assert all_text(d, div) == "xy"
+}
+
+test "br end tag becomes a br element" {
+    let d = parse("<div></br></div>")
+    let div = find_deep(d, 0, "div")
+    assert count_children(d, div, "br") == 1
+    assert Dom.child_count(d, find_child(d, div, "br")) == 0
+}
+
+test "self-closing void stays void" {
+    let d = parse("<div><br/><img src=x /></div>")
+    let div = find_deep(d, 0, "div")
+    assert count_children(d, div, "br") == 1
+    assert count_children(d, div, "img") == 1
+    assert Dom.child_count(d, find_child(d, div, "br")) == 0
+    assert attr_of(d, find_child(d, div, "img"), "src", "") == "x"
+}
+
+test "entities decode in attribute values" {
+    let d = parse("<a title=\"&amp;&unknown;&#65;\">x</a>")
+    let a = find_deep(d, 0, "a")
+    assert attr_of(d, a, "title", "") == "&&unknown;A"
+}
+
+// ---------- tables and foster parenting ----------
+
+test "table text is foster-parented before the table" {
+    let d = parse("<table>abc<tr><td>c</td></tr></table>")
+    let body = body_of(d)
+    let table = find_child(d, body, "table")
+    assert table != NO_PARENT
+    let first = Dom.child(d, body, 0)
+    assert Dom.kind(d, first) == .Text
+    assert Dom.text(d, first) == "abc"
+    assert Dom.parent(d, table) == body
+}
+
+test "table element is foster-parented before the table" {
+    let d = parse("<table><div>d</div><tr><td>c</td></tr></table>")
+    let body = body_of(d)
+    let table = find_child(d, body, "table")
+    let div = find_child(d, body, "div")
+    assert table != NO_PARENT && div != NO_PARENT
+    assert child_index(d, body, div) < child_index(d, body, table)
+    assert all_text(d, div) == "d"
+    assert check_tree(d)
+}
+
+test "table row text is foster-parented too" {
+    let d = parse("<table><tr>x<td>y</td></tr></table>")
+    let body = body_of(d)
+    let table = find_child(d, body, "table")
+    assert table != NO_PARENT
+    assert first_text(d, body) == "x"
+    assert child_index(d, body, table) > 0
+}
+
+test "cells and rows get implicit wrappers" {
+    let d = parse("<table><td>x</table>")
+    let table = find_deep(d, 0, "table")
+    let tbody = find_child(d, table, "tbody")
+    assert tbody != NO_PARENT
+    let tr = find_child(d, tbody, "tr")
+    assert tr != NO_PARENT
+    let td = find_child(d, tr, "td")
+    assert td != NO_PARENT
+    assert all_text(d, td) == "x"
+}
+
+test "col gets an implicit colgroup" {
+    let d = parse("<table><col foo='bar'>")
+    let table = find_deep(d, 0, "table")
+    let cg = find_child(d, table, "colgroup")
+    assert cg != NO_PARENT
+    let col = find_child(d, cg, "col")
+    assert col != NO_PARENT
+    assert attr_of(d, col, "foo", "") == "bar"
+}
+
+test "nested table stays inside its cell" {
+    let d = parse("<table><tr><td>a<table><tr><td>b</table>")
+    let outer = find_deep(d, 0, "table")
+    let outer_td = find_deep(d, outer, "td")
+    let inner = find_child(d, outer_td, "table")
+    assert inner != NO_PARENT
+    assert count_children(d, body_of(d), "table") == 1
+    assert check_tree(d)
+}
+
+test "caption and rows coexist" {
+    let d = parse("<table><caption>c</caption><tr><td>x</table>")
+    let table = find_deep(d, 0, "table")
+    assert count_children(d, table, "caption") == 1
+    let tbody = find_child(d, table, "tbody")
+    assert tbody != NO_PARENT
+    assert count_children(d, tbody, "tr") == 1
+    assert all_text(d, find_child(d, table, "caption")) == "c"
+}
+
+// ---------- html5lib tree-construction ports ----------
+// Hand-ported from tests/html5lib-tests/tree-construction/*.dat, adapted to
+// this DOM (no doctype node; html/head/body always synthesized). Each case
+// asserts tags and nesting.
+
+// blocks.dat: <!doctype html><p>foo<address>bar<p>baz
+test "html5lib blocks: p closes before address and p" {
+    let d = parse("<p>foo<address>bar<p>baz")
+    let body = body_of(d)
+    assert count_children(d, body, "p") == 1
+    assert count_children(d, body, "address") == 1
+    let addr = find_child(d, body, "address")
+    assert count_children(d, addr, "p") == 1
+    assert all_text(d, addr) == "barbaz"
+}
+
+// blocks.dat: <!doctype html><address><p>foo</address>bar
+test "html5lib blocks: address end closes nested p" {
+    let d = parse("<address><p>foo</address>bar")
+    let body = body_of(d)
+    let addr = find_child(d, body, "address")
+    assert addr != NO_PARENT
+    assert find_child(d, addr, "p") != NO_PARENT
+    assert all_text(d, body) == "foobar"
+}
+
+// inbody01.dat: <p>1<b>2<i>3</b>4</i>5
+test "html5lib inbody: formatting misnesting" {
+    let d = parse("<p>1<b>2<i>3</b>4</i>5")
+    assert check_tree(d)
+    let p = find_deep(d, 0, "p")
+    let b = find_child(d, p, "b")
+    let i = find_child(d, b, "i")
+    assert i != NO_PARENT
+    assert all_text(d, p) == "12345"
+}
+
+// tables01.dat: <table><col foo='bar'>
+test "html5lib tables: col in implicit colgroup" {
+    let d = parse("<table><col foo='bar'>")
+    let table = find_deep(d, 0, "table")
+    let cg = find_child(d, table, "colgroup")
+    assert cg != NO_PARENT
+    assert attr_of(d, find_child(d, cg, "col"), "foo", "") == "bar"
+}
+
+// tables01.dat: <table></table><p>foo
+test "html5lib tables: closed table then paragraph" {
+    let d = parse("<table></table><p>foo")
+    let body = body_of(d)
+    assert count_children(d, body, "table") == 1
+    assert count_children(d, body, "p") == 1
+    assert all_text(d, find_child(d, body, "p")) == "foo"
+}
+
+// tables01.dat: <table><td> (adapted: expected tbody/tr/td)
+test "html5lib tables: bare cell gets tbody and tr" {
+    let d = parse("<table><td>x")
+    let table = find_deep(d, 0, "table")
+    let tbody = find_child(d, table, "tbody")
+    assert tbody != NO_PARENT
+    let tr = find_child(d, tbody, "tr")
+    assert tr != NO_PARENT
+    assert all_text(d, find_child(d, tr, "td")) == "x"
+}
+
+// entities01.dat: FOO&gt;;;BAR
+test "html5lib entities: gt then literal semicolons" {
+    let d = parse("<p>FOO&gt;;;BAR</p>")
+    assert all_text(d, find_deep(d, 0, "p")) == "FOO>;;BAR"
+}
+
+// entities01.dat: &ammmp;
+test "html5lib entities: unknown name stays literal" {
+    let d = parse("<p>&ammmp;</p>")
+    assert all_text(d, find_deep(d, 0, "p")) == "&ammmp;"
+}
+
+// scriptdata01.dat shape: a rawtext end tag only closes on a delimiter
+test "html5lib scriptdata: </scriptx> is text" {
+    let d = parse("<script><!--<script></scriptx>--></script><p>x")
+    let s = find_deep(d, 0, "script")
+    assert all_text(d, s) == "<!--<script></scriptx>-->"
+    assert find_deep(d, 0, "p") != NO_PARENT
+}
+
+// tests10.dat style: <div><p></div>
+test "html5lib misnesting: div end closes p" {
+    let d = parse("<div><p></div>")
+    let div = find_deep(d, 0, "div")
+    assert find_child(d, div, "p") != NO_PARENT
+    assert check_tree(d)
+}
+
+// tests10.dat style: <b><p></b> (simplified adoption)
+test "html5lib adoption: b end closes through p" {
+    let d = parse("<b><p>x</b>y")
+    assert check_tree(d)
+    let b = find_deep(d, 0, "b")
+    let p = find_child(d, b, "p")
+    assert p != NO_PARENT
+    assert all_text(d, b) == "x"
+    assert all_text(d, body_of(d)) == "xy"
+}
+
+// tests10.dat: <a><p></a></p>
+test "html5lib adoption: anchor closes through p" {
+    let d = parse("<a><p></a></p>")
+    assert check_tree(d)
+    let body = body_of(d)
+    let a = find_child(d, body, "a")
+    assert a != NO_PARENT
+    assert find_child(d, a, "p") != NO_PARENT
+}
+
+// webkit01.dat style: <table><tr><td>a</td></tr><tr><td>b</td></tr></table>
+test "html5lib tables: two complete rows" {
+    let d = parse("<table><tr><td>a</td></tr><tr><td>b</td></tr></table>")
+    let table = find_deep(d, 0, "table")
+    let tbody = find_child(d, table, "tbody")
+    assert tbody != NO_PARENT
+    assert count_children(d, tbody, "tr") == 2
+    let r1 = Dom.child(d, tbody, 1)
+    assert all_text(d, r1) == "b"
+}
+
+// tests10.dat: <ul><li>a</li><li>b</li></ul>
+test "html5lib lists: sibling items" {
+    let d = parse("<ul><li>a</li><li>b</li></ul>")
+    let ul = find_deep(d, 0, "ul")
+    assert count_children(d, ul, "li") == 2
+    assert all_text(d, Dom.child(d, ul, 1)) == "b"
+}
+
+// tests10.dat: <dl><dt>a<dd>b<dt>c
+test "html5lib lists: dt and dd close each other" {
+    let d = parse("<dl><dt>a<dd>b<dt>c")
+    let dl = find_deep(d, 0, "dl")
+    assert count_children(d, dl, "dt") == 2
+    assert count_children(d, dl, "dd") == 1
+}
+
+// tests10.dat: <select><option>a<optgroup><option>b
+test "html5lib select: optgroup closes option" {
+    let d = parse("<select><option>a<optgroup><option>b")
+    let select = find_deep(d, 0, "select")
+    assert count_children(d, select, "option") == 1
+    assert count_children(d, select, "optgroup") == 1
+    let og = find_child(d, select, "optgroup")
+    assert count_children(d, og, "option") == 1
+}
+
+// tests10.dat: <div><span></div>text
+test "html5lib malformed: span closed by div end" {
+    let d = parse("<div><span></div>text")
+    let div = find_deep(d, 0, "div")
+    let span = find_child(d, div, "span")
+    assert span != NO_PARENT
+    assert all_text(d, body_of(d)) == "text"
+}
+
+// tests14.dat style: <html><head><title>x</title></head><body><p>y
+test "html5lib document: full explicit skeleton" {
+    let d = parse("<html><head><title>x</title></head><body><p>y</p></body></html>")
+    assert count_children(d, 0, "html") == 1
+    assert count_children(d, html_of(d), "head") == 1
+    assert count_children(d, html_of(d), "body") == 1
+    assert all_text(d, find_child(d, head_of(d), "title")) == "x"
+    assert all_text(d, find_child(d, body_of(d), "p")) == "y"
+}
+
+// ---------- robustness ----------
+
+test "numeric NUL reference becomes U+FFFD" {
+    let d = parse("<p>&#0;</p>")
+    let p = find_deep(d, 0, "p")
+    // U+FFFD is three UTF-8 bytes.
+    assert all_text(d, p).len() == 3
+}
+
+test "unterminated markup is recovered" {
+    let d = parse("<div>a<!-- b")
+    let div = find_deep(d, 0, "div")
+    assert all_text(d, div) == "a"
+    let d2 = parse("<div")
+    assert find_deep(d2, 0, "div") != NO_PARENT
+    let d3 = parse("<")
+    assert Dom.len(d3) == 5
+    assert all_text(d3, body_of(d3)) == "<"
+}
+
+test "tree invariants hold across malformed inputs" {
+    let inputs: Vec<str> = [
+        "<div",
+        "<table><td><div>",
+        "</p></br>",
+        "<b><i><u></b></i>",
+        "<table><tr><td><table><tr><td>",
+        "<a><b><a><b>",
+        "<p><div></p>",
+        "</td></tr></table>",
+        "<select><option><optgroup><option>",
+        "<title>&amp;<b></title>",
+        "<script></scriptx></script>",
+        "<html><body><html><body>",
+        "<div><span><b><i><u><p><table><tr><td>x</table>y",
+    ]
+    for s in inputs {
+        assert check_tree(parse(s))
+    }
+}
+
+test "deep nesting stays consistent" {
+    let s = ""
+    for i in 0..200 {
+        s.push("<div>")
+    }
+    s.push("x")
+    for i in 0..200 {
+        s.push("</div>")
+    }
+    let d = parse(s)
+    assert check_tree(d)
+    assert all_text(d, body_of(d)) == "x"
+    let deepest = find_deep(d, 0, "div")
+    assert deepest != NO_PARENT
 }

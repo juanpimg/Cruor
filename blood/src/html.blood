@@ -1,10 +1,13 @@
 namespace megi
 
 // Tolerant HTML parser: tokenizes markup and text, decodes entities and builds
-// an arena DOM (see dom.blood). It follows the WHATWG HTML tokenizer/tree
-// builder in spirit but stays small: malformed input is recovered, never
-// trapped on. Void elements, raw-text elements and the common implied end tags
-// (p, li, dt/dd, option, table rows/cells) are handled.
+// an arena DOM (see dom.blood). It follows the WHATWG HTML tree-construction
+// model in spirit but stays small: malformed input is recovered, never trapped
+// on. The document skeleton (html/head/body) is always synthesized, head-only
+// elements are routed to head, RCDATA/rawtext/plaintext elements are handled,
+// end tags close the nearest matching element in scope, formatting misnesting
+// is resolved without cycles or orphans, and non-table content inside a table
+// is foster-parented before it.
 
 // ---------- byte helpers ----------
 
@@ -38,6 +41,15 @@ fn matches_ignore_case(input: str, at: u64, pat: str) -> bool {
     }
     for k in 0..pat.len() {
         if html_lower_byte(input.byte(at + k)) != html_lower_byte(pat.byte(k)) {
+            return false
+        }
+    }
+    true
+}
+
+fn all_space(s: str) -> bool {
+    for i in 0..s.len() {
+        if !html_is_space(s.byte(i)) {
             return false
         }
     }
@@ -185,6 +197,8 @@ fn push_codepoint(mut out: std.bytes.Bytes, cp: u64) {
     }
 }
 
+// Decode character references. Unknown names stay literal ("&foo;"), and a
+// reference without a terminating ';' is left as text.
 fn decode_entities(s: str) -> str from {} {
     let out = std.bytes.Bytes.new()
     let i = 0
@@ -228,7 +242,17 @@ fn is_heading(name: str) -> bool {
 }
 
 fn is_rawtext(name: str) -> bool {
-    name == "script" || name == "style"
+    name == "script" || name == "style" || name == "xmp" || name == "iframe"
+        || name == "noembed" || name == "noframes"
+}
+
+fn is_rcdata(name: str) -> bool {
+    name == "title" || name == "textarea"
+}
+
+// Elements that belong in <head> when they appear at the document root.
+fn is_head_only(name: str) -> bool {
+    name == "title" || name == "meta" || name == "link" || name == "style" || name == "base"
 }
 
 fn is_block(name: str) -> bool {
@@ -240,72 +264,221 @@ fn is_block(name: str) -> bool {
         || name == "section" || name == "table" || name == "ul" || is_heading(name)
 }
 
-fn should_close(top: str, new: str) -> bool {
-    if top == "p" && (is_block(new) || new == "p") {
-        return true
-    }
-    if top == "li" && new == "li" {
-        return true
-    }
-    if (top == "dt" || top == "dd") && (new == "dt" || new == "dd") {
-        return true
-    }
-    if top == "option" && (new == "option" || new == "optgroup") {
-        return true
-    }
-    if top == "optgroup" && new == "optgroup" {
-        return true
-    }
-    if top == "tr" && new == "tr" {
-        return true
-    }
-    if (top == "td" || top == "th") && (new == "td" || new == "th" || new == "tr"
-        || new == "tbody" || new == "thead" || new == "tfoot") {
-        return true
-    }
-    if (top == "thead" || top == "tbody" || top == "tfoot") && (new == "thead"
-        || new == "tbody" || new == "tfoot") {
-        return true
-    }
-    if top == "tr" && (new == "tbody" || new == "thead" || new == "tfoot") {
-        return true
-    }
-    if is_heading(top) && is_heading(new) {
-        return true
+fn is_section(t: str) -> bool {
+    t == "tbody" || t == "thead" || t == "tfoot"
+}
+
+fn is_table_top(t: str) -> bool {
+    t == "table" || is_section(t) || t == "tr" || t == "colgroup"
+}
+
+// Tags the table insertion modes accept without foster parenting.
+fn is_table_allowed(name: str) -> bool {
+    name == "table" || name == "caption" || name == "colgroup" || name == "col"
+        || name == "tbody" || name == "thead" || name == "tfoot" || name == "tr"
+        || name == "td" || name == "th" || name == "style" || name == "script"
+        || name == "template" || name == "input" || name == "form"
+}
+
+// ---------- open element stack ----------
+
+// The stack of open elements: node ids and their tag names, index-parallel.
+// Index 0 is the document, then html and body are always present.
+struct Open {
+    nodes: Vec<u64>,
+    tags: Vec<str>,
+}
+
+fn Open.new(root: u64) -> Open {
+    let nodes: Vec<u64> = [root]
+    let tags: Vec<str> = [""]
+    Open { nodes, tags }
+}
+
+fn Open.push(mut o: Open, id: u64, tag: str) {
+    o.nodes.push(id)
+    o.tags.push(tag.clone())
+}
+
+fn Open.top(o: Open) -> u64 {
+    o.nodes[o.nodes.len() - 1]
+}
+
+fn Open.top_tag(o: Open) -> str {
+    o.tags[o.tags.len() - 1].clone()
+}
+
+fn Open.len(o: Open) -> u64 {
+    o.nodes.len()
+}
+
+fn is_scope_edge(t: str) -> bool {
+    t == "table" || t == "td" || t == "th" || t == "caption" || t == "template"
+}
+
+fn is_list_edge(t: str) -> bool {
+    t == "ul" || t == "ol" || t == "dl"
+}
+
+// Pop the nearest open element named `name` and everything above it. With
+// `scoped` the search stops at table-cell boundaries; with `list_scope` at
+// ul/ol/dl. Returns whether something was closed. html and body never close.
+fn close_open(name: str, mut o: Open, scoped: bool, list_scope: bool) -> bool {
+    let i = o.tags.len()
+    while i > 3 {
+        i -= 1
+        let t = o.tags[i].clone()
+        if t == name {
+            while o.tags.len() > i {
+                let _ = o.nodes.pop() ?? 0
+                let _ = o.tags.pop() ?? ""
+            }
+            return true
+        }
+        if scoped && is_scope_edge(t) {
+            return false
+        }
+        if list_scope && is_list_edge(t) {
+            return false
+        }
     }
     false
 }
 
-// ---------- scanning ----------
-
-fn starts_markup(input: str, at: u64) -> bool {
-    if input.byte(at) != '<' || at + 1 >= input.len() {
-        return false
-    }
-    let b = input.byte(at + 1)
-    b == '!' || b == '/' || b == '?' || is_alpha(b)
+fn close_heading(mut o: Open) {
+    let _ = close_open("h1", mut o, true, false)
+    let _ = close_open("h2", mut o, true, false)
+    let _ = close_open("h3", mut o, true, false)
+    let _ = close_open("h4", mut o, true, false)
+    let _ = close_open("h5", mut o, true, false)
+    let _ = close_open("h6", mut o, true, false)
 }
 
-fn skip_to_gt(input: str, from: u64) -> u64 {
-    let i = from
-    while i < input.len() {
-        if input.byte(i) == '>' {
-            return i + 1
+// Close `name` only within the current table: the search stops at the nearest
+// open <table>, so structures of an outer table survive a nested one.
+fn close_table_scoped(name: str, mut o: Open) -> bool {
+    let i = o.tags.len()
+    while i > 3 {
+        i -= 1
+        let t = o.tags[i].clone()
+        if t == name {
+            while o.tags.len() > i {
+                let _ = o.nodes.pop() ?? 0
+                let _ = o.tags.pop() ?? ""
+            }
+            return true
         }
-        i += 1
+        if t == "table" {
+            return false
+        }
     }
-    input.len()
+    false
 }
 
-fn find_raw_end(input: str, from: u64, name: str) -> u64 {
-    let i = from
-    while i + 1 < input.len() {
-        if input.byte(i) == '<' && input.byte(i + 1) == '/' && matches_ignore_case(input, i + 2, name) {
+// Table-structural start tags first close the structures they supersede.
+fn table_closes(name: str, mut o: Open) {
+    if name == "table" {
+        // A table inside a cell is a nested table; only one started directly
+        // in table context replaces the current one.
+        if is_table_top(Open.top_tag(o)) {
+            let _ = close_table_scoped("table", mut o)
+        }
+        return
+    }
+    if name == "caption" || name == "colgroup" || is_section(name) {
+        let _ = close_table_scoped("td", mut o)
+        let _ = close_table_scoped("th", mut o)
+        let _ = close_table_scoped("tr", mut o)
+        let _ = close_table_scoped("tbody", mut o)
+        let _ = close_table_scoped("thead", mut o)
+        let _ = close_table_scoped("tfoot", mut o)
+        let _ = close_table_scoped("colgroup", mut o)
+        return
+    }
+    if name == "tr" {
+        let _ = close_table_scoped("td", mut o)
+        let _ = close_table_scoped("th", mut o)
+        let _ = close_table_scoped("tr", mut o)
+        let _ = close_table_scoped("colgroup", mut o)
+        return
+    }
+    if name == "td" || name == "th" {
+        let _ = close_table_scoped("td", mut o)
+        let _ = close_table_scoped("th", mut o)
+        let _ = close_table_scoped("colgroup", mut o)
+    }
+}
+
+// Implied end tags for a start tag (WHATWG HTML §13.2.6.4.6 "in body").
+fn implicit_closes(name: str, mut o: Open) {
+    if name == "p" || is_block(name) {
+        let _ = close_open("p", mut o, true, false)
+    }
+    if name == "li" {
+        let _ = close_open("li", mut o, false, true)
+    }
+    if name == "dt" || name == "dd" {
+        let _ = close_open("dt", mut o, false, true)
+        let _ = close_open("dd", mut o, false, true)
+    }
+    if name == "option" {
+        let _ = close_open("option", mut o, true, false)
+    }
+    if name == "optgroup" {
+        let _ = close_open("option", mut o, true, false)
+        let _ = close_open("optgroup", mut o, true, false)
+    }
+    if name == "button" {
+        let _ = close_open("button", mut o, true, false)
+    }
+    // A new <a> adopts away the previous one instead of nesting anchors.
+    if name == "a" {
+        let _ = close_open("a", mut o, true, false)
+    }
+    if is_heading(name) {
+        close_heading(mut o)
+    }
+    if name == "tr" || name == "td" || name == "th" || name == "caption"
+        || name == "colgroup" || is_section(name) {
+        table_closes(name, mut o)
+    }
+}
+
+// ---------- DOM insertion helpers ----------
+
+fn child_index(d: Dom, parent: u64, child: u64) -> u64 {
+    for i in 0..Dom.child_count(d, parent) {
+        if Dom.child(d, parent, i) == child {
             return i
         }
-        i += 1
     }
-    input.len()
+    NO_PARENT
+}
+
+fn table_of(o: Open) -> u64 {
+    let i = o.tags.len()
+    while i > 0 {
+        i -= 1
+        if o.tags[i] == "table" {
+            return o.nodes[i]
+        }
+    }
+    NO_PARENT
+}
+
+// Append text, merging into the previous text sibling when there is one.
+fn append_text(mut d: Dom, parent: u64, text: str) {
+    let n = Dom.child_count(d, parent)
+    if n > 0 {
+        let last = Dom.child(d, parent, n - 1)
+        if Dom.kind(d, last) == .Text {
+            let merged = Dom.text(d, last)
+            merged.push(text)
+            Dom.set_text(mut d, last, merged)
+            return
+        }
+    }
+    let _ = Dom.add_text(mut d, text, parent)
 }
 
 fn has_attr(attrs: Vec<Attr>, name: str) -> bool {
@@ -317,9 +490,75 @@ fn has_attr(attrs: Vec<Attr>, name: str) -> bool {
     false
 }
 
+fn apply_attrs(mut d: Dom, id: u64, attrs: Vec<Attr>) {
+    for a in attrs {
+        Dom.set_attr(mut d, id, a.name.clone(), a.value.clone())
+    }
+}
+
+// html/head/body may be written explicitly more than once; merge attributes,
+// keeping the first occurrence of each name.
+fn merge_attrs(mut d: Dom, id: u64, attrs: Vec<Attr>) {
+    for a in attrs {
+        if !Dom.has_attr(d, id, a.name) {
+            Dom.set_attr(mut d, id, a.name.clone(), a.value.clone())
+        }
+    }
+}
+
+// Create an element under `parent`, or foster-parent it before the nearest
+// open table when `foster` is set.
+fn insert_element(mut d: Dom, o: Open, parent: u64, foster: bool, name: str, attrs: Vec<Attr>) -> u64 {
+    if foster {
+        let table = table_of(o)
+        if table != NO_PARENT {
+            let tp = Dom.parent(d, table)
+            if tp != NO_PARENT {
+                let idx = child_index(d, tp, table)
+                if idx != NO_PARENT {
+                    let id = Dom.add(mut d, .Element, name, NO_PARENT)
+                    apply_attrs(mut d, id, attrs)
+                    Dom.insert_child_at(mut d, tp, idx, id)
+                    return id
+                }
+            }
+        }
+    }
+    let id = Dom.add(mut d, .Element, name, parent)
+    apply_attrs(mut d, id, attrs)
+    id
+}
+
+fn insert_fostered_text(mut d: Dom, o: Open, text: str) {
+    let table = table_of(o)
+    if table != NO_PARENT {
+        let tp = Dom.parent(d, table)
+        if tp != NO_PARENT {
+            let idx = child_index(d, tp, table)
+            if idx != NO_PARENT {
+                if idx > 0 {
+                    let prev = Dom.child(d, tp, idx - 1)
+                    if Dom.kind(d, prev) == .Text {
+                        let merged = Dom.text(d, prev)
+                        merged.push(text)
+                        Dom.set_text(mut d, prev, merged)
+                        return
+                    }
+                }
+                let id = Dom.add_text(mut d, text, NO_PARENT)
+                Dom.insert_child_at(mut d, tp, idx, id)
+                return
+            }
+        }
+    }
+    append_text(mut d, Open.top(o), text)
+}
+
+// ---------- attribute parsing ----------
+
 // Parse attributes from `from` (just after the tag name) up to and including
 // the closing '>'. Returns the position after '>' and whether the tag ended
-// with a self-closing solidus.
+// with a self-closing solidus (which HTML ignores for non-foreign elements).
 fn parse_attrs(input: str, from: u64, mut attrs: Vec<Attr>) -> (u64, bool) {
     let pos = from
     let slash = false
@@ -383,6 +622,7 @@ fn parse_attrs(input: str, from: u64, mut attrs: Vec<Attr>) -> (u64, bool) {
                 }
             }
         }
+        // Duplicate attributes: the first occurrence wins.
         if name.len() > 0 && !has_attr(attrs, name) {
             attrs.push(Attr { name, value })
         }
@@ -390,29 +630,162 @@ fn parse_attrs(input: str, from: u64, mut attrs: Vec<Attr>) -> (u64, bool) {
     (pos, slash)
 }
 
-// The frozen dom.blood copy predates the current compiler's move checking on
-// its mutators, so this package uses dom_local.blood (same interface, with
-// `.clone()` fixes) and builds nodes through the ordinary DOM API.
-fn apply_attrs(mut d: Dom, id: u64, attrs: Vec<Attr>) {
-    for a in attrs {
-        Dom.set_attr(mut d, id, a.name.clone(), a.value.clone())
+// ---------- scanning ----------
+
+fn starts_markup(input: str, at: u64) -> bool {
+    if input.byte(at) != '<' || at + 1 >= input.len() {
+        return false
     }
+    let b = input.byte(at + 1)
+    b == '!' || b == '/' || b == '?' || is_alpha(b)
 }
 
-// Close the nearest open element named `name`, popping everything above it.
-// An end tag with no matching open element is ignored.
-fn close_element(name: str, mut stack: Vec<u64>, mut tags: Vec<str>) {
-    let i = tags.len()
-    while i > 1 {
-        i -= 1
-        if tags[i] == name {
-            while stack.len() > i {
-                let _ = stack.pop() ?? 0
-                let _ = tags.pop() ?? ""
+fn skip_to_gt(input: str, from: u64) -> u64 {
+    let i = from
+    while i < input.len() {
+        if input.byte(i) == '>' {
+            return i + 1
+        }
+        i += 1
+    }
+    input.len()
+}
+
+// Position of the closing tag for a rawtext/RCDATA element, or the input end.
+// `</name` only counts when followed by whitespace, '/' or '>'.
+fn find_raw_end(input: str, from: u64, name: str) -> u64 {
+    let i = from
+    while i + 1 < input.len() {
+        if input.byte(i) == '<' && input.byte(i + 1) == '/' && matches_ignore_case(input, i + 2, name) {
+            let e = i + 2 + name.len()
+            if e >= input.len() {
+                return i
             }
-            return
+            let b = input.byte(e)
+            if html_is_space(b) || b == '/' || b == '>' {
+                return i
+            }
+        }
+        i += 1
+    }
+    input.len()
+}
+
+// ---------- start and end tags ----------
+
+fn handle_start(input: str, mut d: Dom, mut o: Open, head: u64, name: str,
+                attrs: Vec<Attr>, after: u64) -> u64 {
+    if name == "html" {
+        merge_attrs(mut d, o.nodes[1], attrs)
+        return after
+    }
+    if name == "head" {
+        merge_attrs(mut d, head, attrs)
+        return after
+    }
+    if name == "body" {
+        merge_attrs(mut d, o.nodes[2], attrs)
+        return after
+    }
+
+    implicit_closes(name, mut o)
+
+    let top = Open.top_tag(o)
+    let in_table = is_table_top(top)
+    let foster = in_table && !is_table_allowed(name)
+
+    // Table insertion modes: give cells and rows their missing wrappers.
+    if in_table && !foster {
+        if name == "col" && Open.top_tag(o) == "table" {
+            let cg = Dom.add(mut d, .Element, "colgroup", Open.top(o))
+            Open.push(mut o, cg, "colgroup")
+        }
+        if name == "tr" && Open.top_tag(o) == "table" {
+            let tb = Dom.add(mut d, .Element, "tbody", Open.top(o))
+            Open.push(mut o, tb, "tbody")
+        }
+        if name == "td" || name == "th" {
+            if Open.top_tag(o) == "table" {
+                let tb = Dom.add(mut d, .Element, "tbody", Open.top(o))
+                Open.push(mut o, tb, "tbody")
+            }
+            if is_section(Open.top_tag(o)) {
+                let tr = Dom.add(mut d, .Element, "tr", Open.top(o))
+                Open.push(mut o, tr, "tr")
+            }
         }
     }
+
+    // Head-only elements at the document root go to <head>.
+    let parent = if is_head_only(name) && Open.len(o) == 3 { head } else { Open.top(o) }
+
+    if name == "plaintext" {
+        let id = insert_element(mut d, o, parent, false, name, attrs)
+        if after < input.len() {
+            append_text(mut d, id, input[after..].clone())
+        }
+        return input.len()
+    }
+
+    if is_rawtext(name) || is_rcdata(name) {
+        let id = insert_element(mut d, o, parent, false, name, attrs)
+        let cend = find_raw_end(input, after, name)
+        if cend > after {
+            if is_rcdata(name) {
+                append_text(mut d, id, decode_entities(input[after..cend]))
+            } else {
+                append_text(mut d, id, input[after..cend].clone())
+            }
+        }
+        if cend >= input.len() {
+            return input.len()
+        }
+        return skip_to_gt(input, cend)
+    }
+
+    if is_void(name) {
+        let _ = insert_element(mut d, o, parent, foster, name, attrs)
+        return after
+    }
+
+    let id = insert_element(mut d, o, parent, foster, name, attrs)
+    Open.push(mut o, id, name)
+    after
+}
+
+fn handle_end(name: str, mut d: Dom, mut o: Open) {
+    if name == "body" || name == "html" || name == "head" {
+        return
+    }
+    // A stray </br> is a <br> start tag (WHATWG HTML §13.2.6.4.6).
+    if name == "br" {
+        let _ = Dom.add(mut d, .Element, "br", Open.top(o))
+        return
+    }
+    if name == "p" {
+        if !close_open("p", mut o, true, false) {
+            // No <p> in scope: insert an empty one, then close it.
+            let _ = Dom.add(mut d, .Element, "p", Open.top(o))
+        }
+        return
+    }
+    if is_heading(name) {
+        close_heading(mut o)
+        return
+    }
+    if name == "table" || name == "tbody" || name == "thead" || name == "tfoot"
+        || name == "tr" || name == "td" || name == "th" || name == "caption" {
+        let _ = close_table_scoped(name, mut o)
+        return
+    }
+    if name == "colgroup" || name == "col" {
+        let _ = close_table_scoped("colgroup", mut o)
+        return
+    }
+    // Generic end tag (formatting elements included): close the nearest
+    // matching element in scope, or ignore it. This is the simplified
+    // adoption-agency rule: no reconstruction, but no cycles or orphans.
+    let _ = close_open(name, mut o, true, false)
 }
 
 // ---------- parser ----------
@@ -420,8 +793,12 @@ fn close_element(name: str, mut stack: Vec<u64>, mut tags: Vec<str>) {
 pub fn parse(input: str) -> Dom {
     let d = Dom.new()
     let doc = Dom.add(mut d, .Document, "", NO_PARENT)
-    let stack: Vec<u64> = [doc]
-    let tags: Vec<str> = [""]
+    let html = Dom.add(mut d, .Element, "html", doc)
+    let head = Dom.add(mut d, .Element, "head", html)
+    let body = Dom.add(mut d, .Element, "body", html)
+    let o = Open.new(doc)
+    Open.push(mut o, html, "html")
+    Open.push(mut o, body, "body")
     let pos = 0
     while pos < input.len() {
         if starts_markup(input, pos) {
@@ -457,7 +834,7 @@ pub fn parse(input: str) -> Dom {
                 let name = html_ascii_lower(input[ns..q])
                 pos = skip_to_gt(input, q)
                 if name.len() > 0 {
-                    close_element(name, mut stack, mut tags)
+                    handle_end(name, mut d, mut o)
                 }
             } else {
                 let q = pos + 1
@@ -469,32 +846,10 @@ pub fn parse(input: str) -> Dom {
                 let attrs: Vec<Attr> = []
                 let res = parse_attrs(input, q, mut attrs)
                 let after = res.0
-                let self_closing = res.1
                 if name.len() == 0 {
                     pos = after
-                } else if is_rawtext(name) && !self_closing {
-                    let parent = stack[stack.len() - 1]
-                    let cend = find_raw_end(input, after, name)
-                    let id = Dom.add(mut d, .Element, name, parent)
-                    apply_attrs(mut d, id, attrs)
-                    if cend > after {
-                        Dom.add_text(mut d, input[after..cend].clone(), id)
-                    }
-                    pos = if cend >= input.len() { input.len() } else { skip_to_gt(input, cend) }
                 } else {
-                    let void = is_void(name)
-                    while stack.len() > 1 && should_close(tags[tags.len() - 1], name) {
-                        let _ = stack.pop() ?? 0
-                        let _ = tags.pop() ?? ""
-                    }
-                    let parent = stack[stack.len() - 1]
-                    let id = Dom.add(mut d, .Element, name, parent)
-                    apply_attrs(mut d, id, attrs)
-                    if !self_closing && !void {
-                        stack.push(id)
-                        tags.push(Dom.tag(d, id))
-                    }
-                    pos = after
+                    pos = handle_start(input, mut d, mut o, head, name, attrs, after)
                 }
             }
         } else {
@@ -509,8 +864,11 @@ pub fn parse(input: str) -> Dom {
             }
             let text = decode_entities(input[start..p])
             if text.len() > 0 {
-                let parent = stack[stack.len() - 1]
-                Dom.add_text(mut d, text, parent)
+                if is_table_top(Open.top_tag(o)) && !all_space(text) {
+                    insert_fostered_text(mut d, o, text)
+                } else {
+                    append_text(mut d, Open.top(o), text)
+                }
             }
             pos = p
         }
