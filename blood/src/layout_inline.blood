@@ -4,11 +4,12 @@ namespace cruor
 
 // `atom` marks an atomic inline-level box (inline-block): the token is a
 // placeholder and the node is laid out as a block when the line places it.
-pub struct Token { text: str, style: Style, group: u64, dy: i64, extra: u64, atom: u64 }
+pub struct Token { text: str, style: Style, group: u64, dy: i64, extra: u64, atom: u64, node: u64 }
 
 // Bounding rectangle of the text runs of one inline element on one line.
 struct GroupExtent {
     seen: bool,
+    node: u64,
     min_x: u64,
     max_x: u64,
     min_y: u64,
@@ -22,12 +23,23 @@ fn push_space(mut tokens: Vec<Token>, style: Style, group: u64) {
     if tokens.len() > 0 {
         let last = tokens[tokens.len() - 1].text
         if last != " " && last != "\n" {
-            tokens.push(Token { text: " ", style, group, dy: 0, extra: 0, atom: NO_BOX })
+            tokens.push(Token { text: " ", style, group, dy: 0, extra: 0, atom: NO_BOX, node: NO_BOX })
         }
     }
 }
 
-fn tokenize_text(text: str, style: Style, group: u64, dy: i64, mut tokens: Vec<Token>) {
+// Tokenizes `text` (owned by DOM node `node`) and stamps that node on every
+// run it produces, so hit-testing can map a laid-out box back to the element.
+fn tokenize_text_at(text: str, style: Style, group: u64, dy: i64, node: u64, mut tokens: Vec<Token>) {
+    let start = tokens.len()
+    tokenize_text_impl(text, style, group, dy, mut tokens)
+    while start < tokens.len() {
+        tokens[start].node = node
+        start += 1
+    }
+}
+
+fn tokenize_text_impl(text: str, style: Style, group: u64, dy: i64, mut tokens: Vec<Token>) {
     if style.white_space == .Pre {
         tokenize_pre(text, style, group, dy, mut tokens)
         return
@@ -46,7 +58,7 @@ fn tokenize_text(text: str, style: Style, group: u64, dy: i64, mut tokens: Vec<T
             push_space(mut tokens, style, group)
         }
         pending = false
-        tokens.push(Token { text: part.clone(), style, group, dy, extra: 0, atom: NO_BOX })
+        tokens.push(Token { text: part.clone(), style, group, dy, extra: 0, atom: NO_BOX, node: NO_BOX })
         // Words are separated by the split delimiter; a following word needs
         // the space. Trailing whitespace is handled after the loop.
         pending = true
@@ -65,10 +77,10 @@ fn tokenize_pre(text: str, style: Style, group: u64, dy: i64, mut tokens: Vec<To
     let k: u64 = 0
     for line in shown.split("\n") {
         if k > 0 {
-            tokens.push(Token { text: "\n", style, group, dy: 0, extra: 0, atom: NO_BOX })
+            tokens.push(Token { text: "\n", style, group, dy: 0, extra: 0, atom: NO_BOX, node: NO_BOX })
         }
         if line.len() > 0 {
-            tokens.push(Token { text: line.clone(), style, group, dy, extra: 0, atom: NO_BOX })
+            tokens.push(Token { text: line.clone(), style, group, dy, extra: 0, atom: NO_BOX, node: NO_BOX })
         }
         k += 1
     }
@@ -102,7 +114,7 @@ fn quote_token(mut tokens: Vec<Token>, open: bool, depth: u64, st: Style, group:
     } else {
         "\u{2019}"
     }
-    tokens.push(Token { text, style: st, group, dy: 0, extra: 0, atom: NO_BOX })
+    tokens.push(Token { text, style: st, group, dy: 0, extra: 0, atom: NO_BOX, node: NO_BOX })
 }
 
 fn collect_tokens(d: Dom, styles: Vec<Style>, node: u64, group: u64, dy: i64, shrink: bool, cb_width: u64, mut groups: Vec<Style>, mut tokens: Vec<Token>) {
@@ -113,16 +125,16 @@ fn collect_tokens(d: Dom, styles: Vec<Style>, node: u64, group: u64, dy: i64, sh
             ts.font_size = st.font_size * 13 / 16
             if ts.font_size < 1 { ts.font_size = 1 }
         }
-        tokenize_text(d.text(node), ts, group, dy, mut tokens)
+        tokenize_text_at(d.text(node), ts, group, dy, node, mut tokens)
         return
     }
     if d.kind(node) == .Element && d.tag(node) == "br" {
-        tokens.push(Token { text: "\n", style: st, group, dy: 0, extra: 0, atom: NO_BOX })
+        tokens.push(Token { text: "\n", style: st, group, dy: 0, extra: 0, atom: NO_BOX, node: NO_BOX })
         return
     }
     // <img> is an atomic inline: one token, laid out by layout_image_atom.
     if d.kind(node) == .Element && d.tag(node) == "img" {
-        tokens.push(Token { text: "", style: st, group, dy: 0, extra: 0, atom: node })
+        tokens.push(Token { text: "", style: st, group, dy: 0, extra: 0, atom: node, node })
         return
     }
     // Atomic inline-level box: it takes part in the line but its children are
@@ -130,7 +142,7 @@ fn collect_tokens(d: Dom, styles: Vec<Style>, node: u64, group: u64, dy: i64, sh
     // Its horizontal margins need no tokens: the atom's advance includes
     // margin.horizontal and the box is placed at x + margin.left.
     if d.kind(node) == .Element && st.display == .InlineBlock {
-        tokens.push(Token { text: "", style: st, group, dy: 0, extra: 0, atom: node })
+        tokens.push(Token { text: "", style: st, group, dy: 0, extra: 0, atom: node, node })
         return
     }
     let next_group = group
@@ -154,7 +166,7 @@ fn collect_tokens(d: Dom, styles: Vec<Style>, node: u64, group: u64, dy: i64, sh
     }
     // Horizontal margins of inline elements still take space in the line.
     if d.kind(node) == .Element && !is_block_level(st) && st.margin.left > 0 {
-        tokens.push(Token { text: "", style: st, group, dy: 0, extra: st.margin.left, atom: NO_BOX })
+        tokens.push(Token { text: "", style: st, group, dy: 0, extra: st.margin.left, atom: NO_BOX, node: NO_BOX })
     }
     // <q> generates its opening quote as inline content before its children.
     if is_q {
@@ -167,14 +179,14 @@ fn collect_tokens(d: Dom, styles: Vec<Style>, node: u64, group: u64, dy: i64, sh
         quote_token(mut tokens, false, q_depth, st, next_group)
     }
     if d.kind(node) == .Element && !is_block_level(st) && st.margin.right > 0 {
-        tokens.push(Token { text: "", style: st, group, dy: 0, extra: st.margin.right, atom: NO_BOX })
+        tokens.push(Token { text: "", style: st, group, dy: 0, extra: st.margin.right, atom: NO_BOX, node: NO_BOX })
     }
 }
 
 fn empty_extents(n: u64) -> Vec<GroupExtent> {
     let v: Vec<GroupExtent> = []
     for _ in 0..n {
-        v.push(GroupExtent { seen: false, min_x: 0, max_x: 0, min_y: 0, max_y: 0, ids: [] })
+        v.push(GroupExtent { seen: false, node: 0xFFFFFFFFFFFFFFFF, min_x: 0, max_x: 0, min_y: 0, max_y: 0, ids: [] })
     }
     v
 }
@@ -190,7 +202,7 @@ fn finish_line(mut l: Layout, parent_box: u64, groups: Vec<Style>, extents: Vec<
         let gy = if e.min_y > st.padding.top { e.min_y - st.padding.top } else { 0 }
         let gw = (e.max_x - e.min_x) + st.padding.horizontal() + st.border.horizontal()
         let gh = (e.max_y - e.min_y) + st.padding.vertical() + st.border.vertical()
-        let id = add_box(mut l, 0, false, gx, gy, gw, gh, st, "")
+        let id = add_box(mut l, e.node, false, gx, gy, gw, gh, st, "")
         l.boxes[id].inline_box = true
         let ids = e.ids.clone()
         let old = l.boxes[parent_box].children.clone()
@@ -274,6 +286,7 @@ fn layout_lines(mut l: Layout, d: Dom, styles: Vec<Style>, parent_box: u64, toke
         let t_dy = tokens[ti].dy
         let t_extra = tokens[ti].extra
         let t_atom = tokens[ti].atom
+        let t_node = tokens[ti].node
         let h = t_style.line_h()
         let h_fp = t_style.line_h_fp()
         if t_text == "\n" {
@@ -462,7 +475,7 @@ cur_x = x
             let bottom = t_dy.to_u64() + h
             if bottom > line_bottom { line_bottom = bottom }
         }
-        let id = add_box(mut l, 0, false, start, ty, w, h, t_style, t_text)
+        let id = add_box(mut l, t_node, false, start, ty, w, h, t_style, t_text)
         add_child(mut l, parent_box, id)
         if t_group > 0 {
             if !extents[t_group].seen {
