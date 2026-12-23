@@ -2,45 +2,55 @@ namespace megi
 
 // PNG writer (8-bit RGBA, no interlacing). The zlib stream comes from Blood's
 // own std.compress; the CRC-32 IEEE is computed here because std.hash ships
-// CRC-32C, not the PNG polynomial.
+// CRC-32C, not the PNG polynomial. The CRC uses a 256-entry table built once
+// per encode and is updated over the chunk kind and data in place, with no
+// intermediate Bytes copy.
 
-fn crc32(data: [u8]) -> u32 {
-    let c: u64 = 0xFFFFFFFF
-    for b in data {
-        c = c ^ b.to_u64()
+const CRC_POLY: u32 = 0xEDB88320
+// Level 1 keeps the zlib stream valid while compressing far faster than the
+// default level; measured on the 8 fixtures (see PERF-02 notes).
+const DEFLATE_LEVEL: u8 = 1
+
+priv fn crc_table() -> Vec<u32> {
+    let table: Vec<u32> = Vec.with_capacity(256)
+    for n: u64 in 0..256 {
+        let c = n.to_u32()
         for _ in 0..8 {
             if c & 1 == 1 {
-                c = 0xEDB88320 ^ (c >> 1)
+                c = CRC_POLY ^ (c >> 1)
             } else {
                 c = c >> 1
             }
         }
+        table.push(c)
     }
-    (c ^ 0xFFFFFFFF).to_u32()
+    table
 }
 
-fn push_chunk(mut out: std.bytes.Bytes, kind: str, data: [u8]) {
+priv fn crc32_update(crc: u32, table: Vec<u32>, data: [u8]) -> u32 {
+    let c = crc
+    for b in data {
+        let index = ((c ^ b.to_u32()) & 0xFF).to_u64()
+        c = table[index] ^ (c >> 8)
+    }
+    c
+}
+
+priv fn push_chunk(mut out: std.bytes.Bytes, table: Vec<u32>, kind: [u8], data: [u8]) {
     out.push_u32_be(data.len().to_u32())
-    out.push_str(kind)
+    out.push_bytes(kind)
     out.push_bytes(data)
-    let crc_in = std.bytes.Bytes.new()
-    crc_in.push_str(kind)
-    crc_in.push_bytes(data)
-    out.push_u32_be(crc32(crc_in.view_of()))
+    let c = crc32_update(0xFFFFFFFF, table, kind)
+    c = crc32_update(c, table, data)
+    out.push_u32_be(c ^ 0xFFFFFFFF)
 }
 
 pub fn encode_png(width: u64, height: u64, rgba: [u8]) -> Vec<u8> {
+    let table = crc_table()
     let out = std.bytes.Bytes.new()
-    out.push_byte(137)
-    out.push_byte(80)
-    out.push_byte(78)
-    out.push_byte(71)
-    out.push_byte(13)
-    out.push_byte(10)
-    out.push_byte(26)
-    out.push_byte(10)
+    out.push_bytes(b"\x89PNG\r\n\x1a\n")
 
-    let ihdr = std.bytes.Bytes.new()
+    let ihdr = std.bytes.Bytes.with_capacity(13)
     ihdr.push_u32_be(width.to_u32())
     ihdr.push_u32_be(height.to_u32())
     ihdr.push_byte(8)
@@ -48,17 +58,21 @@ pub fn encode_png(width: u64, height: u64, rgba: [u8]) -> Vec<u8> {
     ihdr.push_byte(0)
     ihdr.push_byte(0)
     ihdr.push_byte(0)
-    push_chunk(mut out, "IHDR", ihdr.view_of())
+    push_chunk(mut out, table, b"IHDR", ihdr.view_of())
 
-    let raw = std.bytes.Bytes.with_capacity(height * (1 + width * 4))
-    for y in 0..height {
+    // Filter type 0 per scanline, as before.
+    let stride = width * 4
+    let raw = std.bytes.Bytes.with_capacity(height * (1 + stride))
+    let y = 0
+    while y < height {
         raw.push_byte(0)
-        let start = y * width * 4
-        raw.push_bytes(rgba[start..start + width * 4])
+        let start = y * stride
+        raw.push_bytes(rgba[start..start + stride])
+        y += 1
     }
-    let compressed = std.compress.deflate.deflate_zlib(raw.view_of())
-    push_chunk(mut out, "IDAT", compressed.view_of())
-    push_chunk(mut out, "IEND", [])
+    let compressed = std.compress.deflate.deflate_zlib_level(raw.view_of(), DEFLATE_LEVEL)
+    push_chunk(mut out, table, b"IDAT", compressed.view_of())
+    push_chunk(mut out, table, b"IEND", b"")
 
     out.into_vec()
 }
