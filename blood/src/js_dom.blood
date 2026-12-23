@@ -1,0 +1,160 @@
+namespace js
+
+// Host bridge between the JS interpreter and a Dom arena (dom.blood).
+//
+// Scripts mutate the Dom, so ownership stays explicit: run_scripts consumes
+// the Dom (the interpreter owns it while scripts run) and hands it back in
+// ScriptRun together with the thrown errors and console output. Node ids
+// never leave the host: JS sees wrapper objects carrying the id as a number.
+//
+// Errors in a script are recorded and the next script still runs; inline
+// <script> elements execute in document order, and scripts that add further
+// script elements are picked up in turn.
+
+pub struct ScriptRun {
+    pub dom: megi.Dom,
+    pub errors: Vec<str>,
+    pub logs: Vec<str>,
+}
+
+// A script that keeps adding scripts cannot run forever.
+const MAX_SCRIPTS: u64 = 10000
+
+pub fn run_scripts(move d: megi.Dom) -> ScriptRun {
+    let ix = Interp.new()
+    ix.dom = d
+    ix.install_dom()
+    let errors: Vec<str> = []
+    let executed: Vec<u64> = []
+    let count = 0
+    while count < MAX_SCRIPTS {
+        match next_script(ix.dom, executed) {
+            .Some(id) => {
+                executed.push(id)
+                let src = node_text(ix.dom, id)
+                match ix.run_source(src) {
+                    .Some(v) => {
+                        let text = ix.inspect(v)
+                        errors.push(text)
+                    },
+                    .None => {},
+                }
+            },
+            .None => break,
+        }
+        count += 1
+    }
+    let dom = ix.dom
+    let logs = ix.printed
+    ScriptRun { dom, errors, logs }
+}
+
+// Convenience for hosts that only want the mutated tree.
+pub fn run_scripts_dom(move d: megi.Dom) -> megi.Dom {
+    let out = run_scripts(d)
+    out.dom
+}
+
+// Run one more script in an existing interpreter and global environment.
+// Returns the thrown value, if any; the interpreter stays usable so the next
+// script still runs.
+pub fn Interp.run_source(mut ix: Interp, source: str) -> Option<Value> {
+    let tokens = tokenize(source)
+    let stmts = parse_program(tokens)
+    let outcome: Outcome = try {
+        Outcome.Flow(ix.exec_block(stmts)?)
+    } catch {
+        JsError.Thrown { value } => Outcome.Thrown(value),
+    }
+    match outcome {
+        .Flow(_) => Option.None,
+        .Thrown(v) => Option.Some(v),
+    }
+}
+
+// Install the `document` global. Called by the host bridge; plain `run`
+// keeps its smaller global set.
+pub fn Interp.install_dom(mut ix: Interp) {
+    let doc = ix.alloc_object(Option.Some(OBJECT_PROTO))
+    ix.push_prop(doc, "getElementById", Value.Builtin(.DomGetById))
+    ix.push_prop(doc, "getElementsByTagName", Value.Builtin(.DomGetByTag))
+    ix.push_prop(doc, "querySelector", Value.Builtin(.DomQuery))
+    ix.push_prop(doc, "querySelectorAll", Value.Builtin(.DomQueryAll))
+    ix.push_prop(doc, "createElement", Value.Builtin(.DomCreateElement))
+    ix.push_prop(doc, "createTextNode", Value.Builtin(.DomCreateText))
+    ix.define("document", Value.Obj(doc))
+}
+
+// The node scripts are attached to: the Document node, else the first root.
+fn document_root(d: megi.Dom) -> u64 {
+    let n = megi.Dom.len(d)
+    for i in 0..n {
+        if megi.Dom.kind(d, i) == .Document && megi.Dom.parent(d, i) == megi.NO_PARENT {
+            return i
+        }
+    }
+    for i in 0..n {
+        if megi.Dom.parent(d, i) == megi.NO_PARENT {
+            return i
+        }
+    }
+    megi.NO_PARENT
+}
+
+fn is_script(d: megi.Dom, id: u64) -> bool {
+    megi.Dom.kind(d, id) == .Element && ascii_case(megi.Dom.tag(d, id), false) == "script"
+}
+
+fn contains_id(ids: Vec<u64>, id: u64) -> bool {
+    for x in ids {
+        if x == id {
+            return true
+        }
+    }
+    false
+}
+
+// First script in document order that has not run yet. The tree may change
+// between calls (scripts append nodes), so it is recomputed every time.
+fn next_script(d: megi.Dom, executed: Vec<u64>) -> Option<u64> {
+    let root = document_root(d)
+    if root == megi.NO_PARENT {
+        return Option.None
+    }
+    let stack: Vec<u64> = []
+    stack.push(root)
+    while stack.len() > 0 {
+        let id = stack.pop() ?? 0
+        if is_script(d, id) && !contains_id(executed, id) {
+            return Option.Some(id)
+        }
+        let kids = megi.Dom.children(d, id)
+        let i = kids.len()
+        while i > 0 {
+            i -= 1
+            stack.push(kids[i])
+        }
+    }
+    Option.None
+}
+
+// Concatenated text of a node and its descendants. For a script element
+// this is its inline source.
+fn node_text(d: megi.Dom, id: u64) -> str {
+    let out = ""
+    let stack: Vec<u64> = []
+    stack.push(id)
+    while stack.len() > 0 {
+        let cur = stack.pop() ?? 0
+        if megi.Dom.kind(d, cur) == .Text {
+            out.push(megi.Dom.text(d, cur))
+        }
+        let kids = megi.Dom.children(d, cur)
+        let i = kids.len()
+        while i > 0 {
+            i -= 1
+            stack.push(kids[i])
+        }
+    }
+    out
+}
