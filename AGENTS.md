@@ -82,14 +82,16 @@ Prohibiciones clave:
   submódulo, salvo excepción documentada con
   `// ARCH-EXCEPTION(#issue): motivo; plan de reducción en <issue>`.
 - Crate: objetivo ≤ 12.000 líneas de `src/`; > 20.000 requiere plan de escisión.
-- Un módulo público expone uno o pocos tipos relacionados; `lib.rs` solo
-  re-exporta (sin `impl` de más de 20 líneas).
-- Contratos entre crates: enums/structs owned, `Copy` cuando sea posible, sin
-  `Rc`/`RefCell`/`&'a`. Traits se definen en el consumidor.
+- Un módulo público expone uno o pocos tipos relacionados; el fichero de
+  entrada solo re-exporta.
+- Contratos entre paquetes: enums/structs owned, `Copy` cuando sea posible, sin
+  `Rc`/`RefCell`/lifetimes propios. Las interfaces se congelan en el paquete
+  consumidor.
 
 ## 5. TDD — ley de hierro
 1. Un test mínimo que compruebe comportamiento observable (no un mock).
-2. `cargo test -p <crate> <nombre>` y confirmar que FALLA por la razón esperada.
+2. `cd blood && tools/blood1 test -k "<nombre>"` y confirmar que FALLA por la
+   razón esperada.
 3. Implementar el arreglo más pequeño; refactorizar solo en verde.
 4. Citar la norma: `// WHATWG HTML §13.2.6.4.7` / `// RFC 6455 §5.2`.
 5. Cambios visuales: golden PNG byte-idéntico salvo decisión explícita con
@@ -114,7 +116,7 @@ informa (sin compilar) si el sello está obsoleto frente a cambios en
 
 ## 7. Dependencias, métricas y entrega
 - Diseño de specs vivas (WHATWG/W3C/RFC); prohíbido inventar algoritmos.
-- Dependencias Python de herramientas (ninguna compila Rust): `python3-pil` para
+- Dependencias Python de herramientas (ninguna compila el motor): `python3-pil` para
   `tools/visual_parity*.py` y `python3-lxml` sólo para los subcomandos HTML de
   `tools/whatwg_spec.py` (`toc`, `section`, `errors`); `fetch` y `entities` y
   `--help` funcionan sin lxml. El caché de specs se valida por tamaño **y**
@@ -137,38 +139,33 @@ informa (sin compilar) si el sello está obsoleto frente a cambios en
   métodos del tipo; `shallow-module` ⇒ contraer la interfaz; ciclos ⇒
   reordenar capas de abstracción. Detalle y procedimiento en
   [`docs/DESLOP-AUDIT.md`](docs/DESLOP-AUDIT.md).
-- Si el arreglo cruza crates, requiere PR de arquitectura y actualización del
+- Si el arreglo cruza paquetes, requiere PR de arquitectura y actualización del
   DAG (§3); no lo agrupes con otros cambios.
 - Con el disco justo, `python3 tools/check_no_compile_gates.py` ejecuta todos
   los gates puros Python (arquitectura, docs, ledger, paridad y tests), sin
-  invocar `cargo`.
+  invocar `tools/blood1`.
 
-## 9. Skills obligatorias de Rust (todos los agentes)
+## 9. Recursos de Blood (todos los agentes)
 
-El repo incluye la skill `rust-skills` (leonardomso, 268 reglas / 26 categorías) en
-`.opencode/skills/rust-skills`, `.claude/skills/rust-skills`, `.agents/skills/rust-skills`
-y `.dsh/skills/rust-skills`, para que **cualquier agente** (OpenCode, Claude Code,
-Codex, Cursor, Copilot, DeepSeek Harness/dsh, Goose, …) la cargue antes de tocar
-Rust.
+- **Guía integrada**: `blood guide` (lenguaje y CLI), `blood guide std`
+  (referencia de la biblioteca estándar), `blood guide ffi`, `blood guide ui`.
+  Consúltala antes de escribir código: los mensajes del compilador citan la
+  regla concreta.
+- **Referencia del compilador**: `blood map --sig '<patrón>'` lista firmas;
+  `blood show <símbolo>` muestra la definición.
+- **Reglas de estilo del repo**: las de este `AGENTS.md` mandan sobre cualquier
+  guía externa. Si una guía contradice un patrón del repo, abre issue.
+- Cita la regla aplicada en el commit cuando sea pertinente.
 
-- **Obligatorio**: antes de escribir o modificar código Rust (`.rs`, `Cargo.toml`),
-  invoca la skill `rust-skills` y aplica las reglas relevantes (ownership, errores,
-  unsafe, async, testing, estructura, linting). No se considera completo un cambio
-  Rust sin haberla consultado.
-- Las reglas son la referencia de estilo por encima de cualquier otra guía externa;
-  si una regla contradice un patrón del repo, prevalece `AGENTS.md` y se abre issue.
-- Cita la regla aplicada en el commit cuando sea pertinente (p. ej. `own-borrow-over-clone`).
-- No edites ni borres los directorios de la skill; actualízalos con `git submodule`/clone
-  solo en un PR dedicado.
+## 10. Build local
 
-## 10. Build rápido local (nextest + lld)
+- **Una compilación a la vez**: `blood/tools/blood1` (fija `BLOOD_JOBS=1` y
+  limita cada build a 5 GB en su propio cgroup). No lances dos builds en
+  paralelo.
+- **Tiradas largas, una compilación final**: escribe varios módulos y sus tests,
+  y compila al cerrar el batch.
+- **UI de escritorio**: requiere el wrapper de clang que habilita el ensamblador
+  GNU y `libwgpu_native`:
+  `BLOOD_CC=/home/jp/.cache/cruor-deps/clang-wrap tools/blood1 build`.
+- **Almacenes bajo `/home`** (`~/.cache/blood`), nunca en `/tmp` (tmpfs de RAM).
 
-- `cargo test-fast` (= `cargo nextest run`, perfil
-  `.config/nextest.toml`) es el runner rápido para el loop local: tests en
-  paralelo, sin doctests. El gate §6 sigue usando `cargo test --workspace`
-  (doctests incluidos) y `cargo test --doc --workspace`.
-- `.cargo/config.toml` enlaza con `ld.lld` (`-fuse-ld=lld`) en Linux x86_64.
-  Si tu linker no tiene lld, borra ese bloque `[target...]` o exporta
-  `RUSTFLAGS=""` para ese comando.
-- No apiles sccache/kache/mbx sobre `huacnlee/cargo`: su caché compartida
-  (`~/.cargo/targets`) ya cubre local + worktrees.

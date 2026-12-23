@@ -134,10 +134,10 @@ graph TD
 
 - **HTML5 100 %**: tokenizador (7.050/7.050), árbol DOM (3.904/3.904) y serializador (230/230) verificados contra `html5lib-tests`.
 - **CSS**: CSS Syntax WPT (30/30), Selectors L4 con Bloom pruning, Cascade Layers (`@layer`) y Container Queries (`@container`).
-- **Red**: HTTP/1.0/1.1 y HTTP/2 multiplexado, TLS 1.2/1.3 (`rustls` + `webpki-roots`), caché HTTP (RFC 9111), cookies (RFC 6265), CORS, Range y proxies HTTP/HTTPS/SOCKS5. PAC/WPAD es opt-in (`feature = "pac"`).
+- **Red**: HTTP/1.1 y HTTP/2 sobre TLS 1.3 (`pkg/http` sobre `pkg/tls`), redirecciones acotadas y detección de charset. TLS es pre-alpha y sin auditar.
 - **JavaScript**: motor ECMAScript nativo, bindings de DOM, eventos, temporizadores y Web Workers cooperativos.
 - **Render**: arena DOM con `NodeId` generacional, rasterizado CPU con AA, codificador PNG propio, pipeline determinista y bajo consumo.
-- **Shell**: ventana nativa X11/Wayland (`winit`), pestañas, zoom, historial y modo screenshot headless.
+- **Shell**: ventana nativa X11/Wayland (`pkg/ui` sobre wgpu-native), barra de direcciones, navegación por URL, historial y la página pintada; modo screenshot headless con `cruor page.html out.png`.
 
 </details>
 

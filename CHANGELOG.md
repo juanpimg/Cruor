@@ -6,7 +6,44 @@ does not yet follow strict semantic versioning; the format follows
 
 ## [Unreleased]
 
+## [0.2.0] - 2026-12-23 — Cruor es 100 % Blood
+
+### Changed
+
+- **Migración completa a Blood**: el motor vive en `blood/src` (20 paquetes
+  portados, +1.905 bloques `test`) y el árbol Rust histórico queda archivado.
+  Sin `crates/`, sin `Cargo.toml`/`Cargo.lock`, sin toolchain de Rust.
+- **Renombrado Megi → Cruor** en código, documentación, workflows y packaging.
+- **UI de navegador** (`blood/src/ui.blood`): barra de direcciones, atrás,
+  adelante, recargar, y la página **pintada** en la ventana como bitmap.
+- **Navegación por URL** (`blood/src/nav.blood`): `https://` por TLS 1.3,
+  redirecciones acotadas, charset del documento y base final tras redirecciones.
+- **Historial** (`blood/src/nav_history.blood`) con pila acotada y cursores.
+- **Hit-testing de enlaces** (`blood/src/page_links.blood`): cada caja de layout
+  lleva su nodo DOM, así un punto se resuelve a un `href`.
+
+### Verificación
+
+```
+cd blood
+tools/blood1 check   # ok
+tools/blood1 build   # ok: built cruor.main -> cruor
+tools/blood1 test    # ok 1905/1905 passed
+```
+
+### Limitaciones conocidas
+
+- TLS de `pkg/http` es pre-alpha y **sin auditar**.
+- El backend gráfico es `wgpu-native` (binario externo, como clang/LLVM).
+- Sin sandbox (Landlock) y sin fuzzing continuo todavía.
+
+
 ## [0.1.0] - 2026-11-12 (Pre-Alpha)
+
+> **Registro histórico (etapa Rust).** Las entradas de esta versión describen el
+> motor original en Rust, retirado en 0.2.0. Se conservan por trazabilidad técnica;
+> los comandos `cargo` y las rutas `crates/*` ya no existen.
+
 
 ### Pre-Alpha milestone highlights (post-Round 33)
 

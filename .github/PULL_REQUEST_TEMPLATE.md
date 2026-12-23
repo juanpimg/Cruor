@@ -4,14 +4,15 @@
 
 ## Checklist
 
-- [ ] `cargo fmt --all -- --check` passes
-- [ ] `cargo clippy --workspace --all-targets -- -D warnings` passes
-- [ ] `cargo test --workspace` passes (0 failures)
-- [ ] `cargo run -p cruor-test-harness -- --summary` passes (gate PASS)
+Run from `blood/`:
+
+- [ ] `tools/blood1 check` passes (typecheck + ownership)
+- [ ] `tools/blood1 test` passes (0 failures)
+- [ ] `tools/blood1 build` produces the `cruor` binary
+- [ ] `tools/check_sizes.sh` passes (400-line target, 500 hard cap)
 - [ ] Goldens byte-identical (if applicable)
-- [ ] `cargo doc --workspace --no-deps` builds
-- [ ] No new `unsafe` without `// SAFETY:` comment
-- [ ] Commit messages follow conventional format
+- [ ] No new `unsafe` unless the package declares it in `package.blood`
+- [ ] Commit messages follow conventional format, signed off (`-s`)
 - [ ] Documentation updated (if applicable)
 
 ## AI Assistance
@@ -20,7 +21,7 @@
 
 ## Testing
 
-<!-- How was this tested? -->
+<!-- How was this tested? Paste the command output with exit codes. -->
 
 ## Notes
 
