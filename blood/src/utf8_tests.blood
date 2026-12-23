@@ -1,0 +1,170 @@
+namespace megi
+
+// Tests for utf8.blood. Not compiled in this task; each block states the
+// observable behaviour of the public API. Byte and code point arrays are hex.
+
+fn utf8_test_expect_cp(got: Vec<u32>, want: [u32]) {
+    assert got.len() == want.len()
+    let i: u64 = 0
+    while i < want.len() {
+        assert got[i] == want[i]
+        i += 1
+    }
+}
+
+fn utf8_test_expect_bytes(got: Vec<u8>, want: [u8]) {
+    assert got.len() == want.len()
+    let i: u64 = 0
+    while i < want.len() {
+        assert got[i] == want[i]
+        i += 1
+    }
+}
+
+// Builds a Vec<u32> from an array literal (Vec literals are not assumed).
+fn utf8_test_cps(values: [u32]) -> Vec<u32> {
+    let out: Vec<u32> = []
+    let i: u64 = 0
+    while i < values.len() {
+        out.push(values[i])
+        i += 1
+    }
+    out
+}
+
+test "utf8 next ascii advances one byte" {
+    let bytes: [u8] = [0x41, 0x42]
+    let first = utf8_next(bytes, 0)
+    assert first.0 == 0x41
+    assert first.1 == 1
+    let second = utf8_next(bytes, 1)
+    assert second.0 == 0x42
+    assert second.1 == 2
+}
+
+test "utf8 next past the end makes no progress" {
+    let bytes: [u8] = []
+    let res = utf8_next(bytes, 0)
+    assert res.0 == 0xFFFD
+    assert res.1 == 0
+}
+
+test "utf8 decode ascii" {
+    let bytes: [u8] = [0x48, 0x69]
+    utf8_test_expect_cp(utf8_decode(bytes), [0x48, 0x69])
+}
+
+test "utf8 decode two byte boundaries" {
+    // U+0080 is the smallest 2-byte code point, U+07FF the largest.
+    let bytes: [u8] = [0xC2, 0x80, 0xDF, 0xBF]
+    utf8_test_expect_cp(utf8_decode(bytes), [0x80, 0x7FF])
+    assert utf8_valid(bytes)
+}
+
+test "utf8 decode three byte" {
+    // U+0800 then U+20AC (EURO SIGN).
+    let bytes: [u8] = [0xE0, 0xA0, 0x80, 0xE2, 0x82, 0xAC]
+    utf8_test_expect_cp(utf8_decode(bytes), [0x800, 0x20AC])
+    assert utf8_valid(bytes)
+}
+
+test "utf8 decode four byte" {
+    // U+1F600 GRINNING FACE.
+    let bytes: [u8] = [0xF0, 0x9F, 0x98, 0x80]
+    utf8_test_expect_cp(utf8_decode(bytes), [0x1F600])
+    assert utf8_valid(bytes)
+}
+
+test "utf8 decode accented text" {
+    // "café": c a f followed by C3 A9 (U+00E9).
+    let bytes: [u8] = [0x63, 0x61, 0x66, 0xC3, 0xA9]
+    utf8_test_expect_cp(utf8_decode(bytes), [0x63, 0x61, 0x66, 0xE9])
+    assert utf8_valid(bytes)
+}
+
+test "utf8 decode overlong encoding" {
+    // C0 AF is the overlong "/" and E0 80 80 the overlong NUL.
+    let two: [u8] = [0xC0, 0xAF]
+    utf8_test_expect_cp(utf8_decode(two), [0xFFFD, 0xFFFD])
+    assert utf8_valid(two) == false
+    let three: [u8] = [0xE0, 0x80, 0x80]
+    utf8_test_expect_cp(utf8_decode(three), [0xFFFD, 0xFFFD, 0xFFFD])
+    assert utf8_valid(three) == false
+}
+
+test "utf8 decode lone surrogate" {
+    // ED A0 80 would be U+D800; the lead cannot pair with A0.
+    let bytes: [u8] = [0xED, 0xA0, 0x80]
+    utf8_test_expect_cp(utf8_decode(bytes), [0xFFFD, 0xFFFD, 0xFFFD])
+    assert utf8_valid(bytes) == false
+}
+
+test "utf8 decode keeps code points next to the surrogate gap" {
+    // ED 9F BF is U+D7FF (valid), EE 80 80 is U+E000.
+    let below: [u8] = [0xED, 0x9F, 0xBF]
+    utf8_test_expect_cp(utf8_decode(below), [0xD7FF])
+    assert utf8_valid(below)
+    let above: [u8] = [0xEE, 0x80, 0x80]
+    utf8_test_expect_cp(utf8_decode(above), [0xE000])
+    assert utf8_valid(above)
+}
+
+test "utf8 decode rejects above max code point" {
+    let bytes: [u8] = [0xF4, 0x90, 0x80, 0x80]
+    utf8_test_expect_cp(utf8_decode(bytes), [0xFFFD, 0xFFFD, 0xFFFD, 0xFFFD])
+    assert utf8_valid(bytes) == false
+    let top: [u8] = [0xF4, 0x8F, 0xBF, 0xBF]
+    utf8_test_expect_cp(utf8_decode(top), [0x10FFFF])
+    assert utf8_valid(top)
+}
+
+test "utf8 decode truncated tail is one replacement" {
+    // 41 then a 3-byte lead with one continuation: the tail is one subpart.
+    let bytes: [u8] = [0x41, 0xE2, 0x82]
+    utf8_test_expect_cp(utf8_decode(bytes), [0x41, 0xFFFD])
+    let res = utf8_next(bytes, 1)
+    assert res.0 == 0xFFFD
+    assert res.1 == 3
+    assert utf8_valid(bytes) == false
+}
+
+test "utf8 decode bad continuation keeps following ascii" {
+    // E2 28 A1: the lead is replaced alone, "(" survives, A1 is its own error.
+    let bytes: [u8] = [0xE2, 0x28, 0xA1]
+    utf8_test_expect_cp(utf8_decode(bytes), [0xFFFD, 0x28, 0xFFFD])
+    assert utf8_valid(bytes) == false
+}
+
+test "utf8 decode empty input" {
+    let bytes: [u8] = []
+    utf8_test_expect_cp(utf8_decode(bytes), [])
+    utf8_test_expect_bytes(utf8_encode(utf8_decode(bytes)), [])
+    assert utf8_valid(bytes)
+}
+
+test "utf8 valid accepts encoded replacement" {
+    // EF BF BD is a legitimate encoding of U+FFFD, not an error.
+    let bytes: [u8] = [0xEF, 0xBF, 0xBD]
+    assert utf8_valid(bytes)
+    utf8_test_expect_cp(utf8_decode(bytes), [0xFFFD])
+}
+
+test "utf8 encode ascii and multibyte" {
+    let cps = utf8_test_cps([0x41, 0xE9, 0x20AC, 0x1F600])
+    utf8_test_expect_bytes(utf8_encode(cps), [0x41, 0xC3, 0xA9, 0xE2, 0x82, 0xAC, 0xF0, 0x9F, 0x98, 0x80])
+}
+
+test "utf8 encode replaces non scalar values" {
+    let cps = utf8_test_cps([0xD800, 0x110000])
+    utf8_test_expect_bytes(utf8_encode(cps), [0xEF, 0xBF, 0xBD, 0xEF, 0xBF, 0xBD])
+}
+
+test "utf8 encode decode roundtrip" {
+    let bytes: [u8] = [0xF0, 0x9F, 0x98, 0x80, 0xE2, 0x82, 0xAC, 0x41, 0xC3, 0xA9]
+    utf8_test_expect_bytes(utf8_encode(utf8_decode(bytes)), bytes)
+}
+
+test "utf8 encode decode roundtrip normalizes invalid input" {
+    let bytes: [u8] = [0x41, 0xFF, 0x42]
+    utf8_test_expect_bytes(utf8_encode(utf8_decode(bytes)), [0x41, 0xEF, 0xBF, 0xBD, 0x42])
+}
