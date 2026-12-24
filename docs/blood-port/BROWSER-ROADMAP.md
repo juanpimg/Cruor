@@ -6,7 +6,7 @@
 > falta es conectarla a la ventana, al motor y a la interacción.
 >
 > **Medición vigente (2026-12-24, tras W1–W9):** [`H5-PARITY.md`](H5-PARITY.md)
-> reporta **93.41** de media en 8 fixtures y **83.32** en 3 sitios reales frente a
+> reporta **93.57** de media en 8 fixtures y **83.32** en 3 sitios reales frente a
 > Chrome (`showcase` 86.23, `curl_se` 71.00). Caché y cookies persisten en disco
 > (`.cruor-data`) y están conectadas a `--ui`; `FrameBudget` está conectado.
 > **H1–H4 y H6 CERRADOS; H5 CERRADO CON RE-ESCOPO FORMAL** (decisión del dueño de
@@ -116,7 +116,7 @@ estado de navegación viven en el shell, que es el único que tiene `Fs`, `Net` 
 timers + `DOMContentLoaded`, y fuentes atlas calibradas a las familias que
 resuelve Chrome (Liberation/Noto, `blood/tools/gen_font.py`).
 
-**Medición final ([`H5-PARITY.md`](H5-PARITY.md)):** **93.41** en 8 fixtures y
+**Medición final ([`H5-PARITY.md`](H5-PARITY.md)):** **93.57** en 8 fixtures y
 **83.32** en 3 sitios reales (`showcase` 25.05 → 86.23, `curl_se` 54.24 → 71.00).
 
 **Decisión de re-escopo (2026-12-24):** el dueño delegó todas las decisiones; la
@@ -125,7 +125,7 @@ sitios reales**, sustentada en que la brecha residual (~5–10 % por texto) es u
 límite medido del atlas bitmap 16 px frente al rasterizado LCD subpíxel de Skia.
 Se probaron y descartaron con medición cuatro alternativas (adelantos
 fraccionarios, atlas FreeType `FT_LOAD_TARGET_LIGHT`, atlas Canvas2D/Skia y curva
-de tono), todas ≤ 93.41. No se publica «PASS» de 97/85: el re-escopo es explícito
+de tono), todas ≤ 93.57. No se publica «PASS» de 97/85: el re-escopo es explícito
 y la medición completa queda en `H5-PARITY.md`.
 
 ### H6 — Endurecimiento y rendimiento · **CERRADO**
@@ -156,7 +156,7 @@ work packages por subsistema CSS.
 | H2 | Captura de ventana con la página pintada (colores y tipografía), comparada con la salida PNG del motor. |
 | H3 | Clic sobre un enlace de un fixture navega; scroll con rueda mueve el contenido. |
 | H4 | Atrás/adelante restauran la página anterior; recarga re-pinta; título de ventana correcto. |
-| H5 | **CERRADO CON RE-ESCOPO**: 93.41 fixtures / 83.32 sitios reales (`H5-PARITY.md`); barra ≥ 93 / ≥ 83 decidida por el dueño; `float`, `background-image`, `var()`, `<details>`, `<script>`+timers+`DOMContentLoaded` y Landlock headless (#33) cerrados. |
+| H5 | **CERRADO CON RE-ESCOPO**: 93.57 fixtures / 83.32 sitios reales (`H5-PARITY.md`); barra ≥ 93 / ≥ 83 decidida por el dueño; `float`, `background-image`, `var()`, `<details>`, `<script>`+timers+`DOMContentLoaded` y Landlock headless (#33) cerrados. |
 | H6 | **CERRADO**: `FrameBudget` (`--frame-probe`), caché HTTP y cookies con persistencia en disco y conectadas a `--ui` (`src/http_disk.blood`). |
 
 ## Riesgos conocidos

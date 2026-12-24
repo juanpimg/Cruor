@@ -19,7 +19,7 @@ You are working on Cruor, a from-scratch browser engine written 100% in Blood (n
 
 0) ORIENTATION — read before changing anything
 - Read AGENTS.md FIRST: it is the only source of architecture rules (module DAG, size limits, vetoes and gates). Note: Landlock is enforced in the headless renderer (#33), while the `--ui` shell has NO sandbox — do not claim sandbox enforcement for `--ui`.
-- Then read README.md, docs/blood-port/AUDIT-2026-12-24.md and AUDIT-2026-12-24-R2.md (findings with file:line), docs/blood-port/REMEDIATION-PLAN.md (active work streams), docs/blood-port/BROWSER-ROADMAP.md (H1-H6, H5 CERRADO CON RE-ESCOPO, H6 CERRADO), docs/blood-port/H5-PARITY.md (93.41 fixtures, 83.32 real sites) and docs/blood-port/H6-CACHE-COOKIES-FRAMES.md (disk cache/cookies in `.cruor-data`, FrameBudget).
+- Then read README.md, docs/blood-port/AUDIT-2026-12-24.md and AUDIT-2026-12-24-R2.md (findings with file:line), docs/blood-port/REMEDIATION-PLAN.md (active work streams), docs/blood-port/BROWSER-ROADMAP.md (H1-H6, H5 CERRADO CON RE-ESCOPO, H6 CERRADO), docs/blood-port/H5-PARITY.md (93.57 fixtures, 83.32 real sites) and docs/blood-port/H6-CACHE-COOKIES-FRAMES.md (disk cache/cookies in `.cruor-data`, FrameBudget).
 - docs/AGENT-INDEX.md, docs/superpowers/*, PROGRESS.md's generated body, docs/status/* and docs/work-packages/BOARD.md are HISTORICAL Rust-era artifacts. Never quote their cargo/crates numbers as current Blood state.
 - Run: git status --short && git log --oneline -3. Re-check status before every commit: the tree may be moving in parallel.
 - Work from latest main, preferably in an isolated git worktree. Never overwrite someone else's uncommitted changes.
@@ -71,7 +71,7 @@ You are working on Cruor, a from-scratch browser engine written 100% in Blood (n
 ## Notas para quien integre el prompt
 
 - El prompt deliberadamente **no incluye números de issue ni métricas fijas para el trabajo nuevo**:
-  las consulta en el plan activo y las mide en vivo. Las cifras citadas (93.41 fixtures,
+  las consulta en el plan activo y las mide en vivo. Las cifras citadas (93.57 fixtures,
   83.32 sitios) son las medidas en `docs/blood-port/H5-PARITY.md` y deben actualizarse
   cuando se re-mida.
 - Si el harness tiene un modelo de subagentes con política de modelos propia, respétala;

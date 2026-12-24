@@ -98,9 +98,9 @@ Archivos: `README.md`, `AGENTS.md`, `CONTRIBUTING.md`, `PROGRESS.md`,
 `docs/blood-port/BROWSER-ROADMAP.md`, `FULL-REPLACEMENT-PLAN.md`,
 `ORCHESTRATION-PLAN.md`, `docs/AGENT-INDEX.md`, `docs/AI-QUICKSTART.md`.
 
-- [x] **#31** Sustituir 1895/1905 por el recuento real tras cada ola (2072/2072);
+- [x] **#31** Sustituir 1895/1905 por el recuento real tras cada ola (2119/2119);
       quitar «HTML5 100 % / gate PASS» de la cabecera; citar `H5-PARITY.md`
-      (93.41 fixtures, 83.32 sitios; H5 cerrado con re-escopo) y
+      (93.57 fixtures, 83.32 sitios; H5 cerrado con re-escopo) y
       `H6-CACHE-COOKIES-FRAMES.md` (H6 cerrado).
 - [ ] **#31b** `AGENTS.md`: arreglar rutas tras `cd blood` (`../tools/...`),
       eliminar menciones a `docs/GAPS.md`/`ROADMAP.md` y `#![forbid(unsafe_code)]`.
@@ -280,7 +280,7 @@ tests, build y mediciones ejecutados por el orquestador):
 | **W6 Límites y limpieza** | #27 `MAX_DOM_DEPTH=256`, #28 `DEAD-MODULES.md`, #36 `lanes/README.md`, #37 lanes, #38 229 MB podados | `git status --short`, `blood/lanes/README.md` |
 | **W7 Huecos ABIERTO** | timers/`DOMContentLoaded`, persistencia de caché y cookies en `.cruor-data`, múltiples `Set-Cookie`, flag `--allow-private-ips`, `background-repeat: space/round`, y resolución de recursos relativos a hojas de estilos + `@import` + `list-style-image` + `border-spacing` | `blood/src/js_timers.blood`, `http_disk.blood`, `bg_resources.blood`, `w7_timers_tests.blood`, `w7_disk_tests.blood` |
 
-**Tests Blood:** `tools/blood1 test` → **2072/2072** bloques `test` verdes.
+**Tests Blood:** `tools/blood1 test` → **2119/2119** bloques `test` verdes.
 **Build:** `tools/blood1 build` → `ok: built cruor.main -> cruor`.
 **Tamaños:** `blood/tools/check_sizes.sh blood/src` → exit 0.
 **Gates Python sin compilación:** `python3 tools/check_no_compile_gates.py` →
@@ -303,7 +303,7 @@ paridad = `100 - changed_pct` (`tools/visual_parity.py`). Detalle en
 | `08-blog-page` | 90.99 | **90.99** | — |
 | `01-simple-article` | 89.80 | **89.80** | — |
 | `showcase` | 25.05 | **86.23** | — |
-| **Media 8 fixtures** | 85.76 | **93.41** | ≥ 93 **CERRADO (re-escopo)** |
+| **Media 8 fixtures** | 85.76 | **93.57** | ≥ 93 **CERRADO (re-escopo)** |
 | `arch_wiki` | 96.79 | **95.62** | — |
 | `debian_intro` | 87.42 | **83.33** | — |
 | `curl_se` | 54.24 | **71.00** | — |
@@ -312,7 +312,7 @@ paridad = `100 - changed_pct` (`tools/visual_parity.py`). Detalle en
 ### Queda ABIERTO (no declarar verde)
 
 - **H5 — CERRADO CON RE-ESCOPO (decisión del dueño, 2026-12-24)**: barra
-  ≥ 93 fixtures / ≥ 83 sitios reales, medida **93.41 / 83.32**; la barra original
+  ≥ 93 fixtures / ≥ 83 sitios reales, medida **93.57 / 83.32**; la barra original
   ≥ 97 / ≥ 85 no se alcanza por el techo de rasterizado tipográfico. Dos
   causas demostradas con evidencia en [`H5-PARITY.md`](H5-PARITY.md):
   (1) rasterizado de texto del atlas bitmap 16 px frente al antialiasing

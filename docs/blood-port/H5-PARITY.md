@@ -20,12 +20,12 @@
 | `04-links-and-headings` | 92.24 | **92.24** | 7.76 % | 8.87 | 800×469 |
 | `08-blog-page` | 90.99 | **90.99** | 9.01 % | 10.76 | 800×895 |
 | `01-simple-article` | 89.80 | **89.80** | 10.20 % | 11.90 | 800×326 |
-| `showcase` (complejo) | 25.05 | **86.23** | 13.77 % | 13.61 | 1024×809 |
+| `showcase` (complejo) | 25.05 | **87.53** | 12.47 % | 12.41 | 1024×809 |
 
-**Media de los 8 fixtures: 93.41** (antes de W4: **85.76**).
+**Media de los 8 fixtures: 93.57** (antes de W4: **85.76**).
 Media sin el fixture complejo: **94.44** (sin cambios).
 
-`showcase` pasó de **25.05 → 61.69 → 73.26 → 80.14 → 86.23** al integrar:
+`showcase` pasó de **25.05 → 61.69 → 73.26 → 80.14 → 86.23 → 87.53** al integrar:
 `float`/`clear`, `background-image` con resolución relativa a la hoja de estilos
 y `@import`, `var()`, `@media`, `list-style-image`, `<img>` en flujo de bloque,
 `border-collapse`/`border-spacing` y `th` centrado.
@@ -44,7 +44,7 @@ y `@import`, `var()`, `@media`, `list-style-image`, `<img>` en flujo de bloque,
 
 **H5 CERRADO CON RE-ESCOPO (decisión del dueño, 2026-12-24).** La barra
 re-escopada **≥ 93 fixtures / ≥ 83 sitios reales** está alcanzada con la
-medición final **93.41 / 83.32**. La barra original ≥ 97 / ≥ 85 no se alcanza
+medición final **93.57 / 83.32**. La barra original ≥ 97 / ≥ 85 no se alcanza
 por el techo medido del atlas tipográfico (causa #1 abajo); no se publica
 ningún «PASS» de 97/85.
 

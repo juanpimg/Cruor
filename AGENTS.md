@@ -19,7 +19,7 @@ enforced en el renderer headless** (#33); el shell `--ui` sigue sin sandbox.
   (etapa Rust)**: conservan la barra de producción del spec §2 como referencia,
   pero ninguna cifra suya describe hoy el motor Blood. Los números publicados
   sobre Blood son **medidos** (H5-PARITY.md, H6-CACHE-COOKIES-FRAMES.md), nunca
-  planeados: **93.41 fixtures / 83.32 sitios reales**, H5 **CERRADO CON
+  planeados: **93.57 fixtures / 83.32 sitios reales**, H5 **CERRADO CON
   RE-ESCOPO** (≥ 93 / ≥ 83) y H6 **CERRADO**.
 - Los hitos **M0–M12** son **dependencias lógicas, sin fechas**. Un hito se
   cierra cuando su barra de aceptación está verde; otro puede empezar antes

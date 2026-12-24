@@ -39,7 +39,7 @@
   css-port, display-port, js-core*, image*, net-res*, etc.).
 - Métrica de migración: **100 %** (20/20 piezas cerradas). El motor Blood es el único
   motor; la paridad real medida frente a Chrome está en [`H5-PARITY.md`](H5-PARITY.md)
-  (93.41 en fixtures, 83.32 en sitios reales; H5 cerrado con re-escopo ≥ 93 / ≥ 83 y H6 cerrado). La cifra histórica
+  (93.57 en fixtures, 83.32 en sitios reales; H5 cerrado con re-escopo ≥ 93 / ≥ 83 y H6 cerrado). La cifra histórica
   «94.7, 12.1 ms» pertenecía al árbol Rust retirado y no describe el estado actual.
 
 ## 2. Cadencia de orquestación

@@ -23,12 +23,12 @@
 </p>
 
 > **Pre-Alpha `v0.1.0`** · **motor 100 % Blood, sin Rust** (el árbol Rust está retirado en `crates/_retired/`).
-> `tools/blood1 check`, `tools/blood1 build` y `tools/blood1 test` (**2072** bloques `test` en
+> `tools/blood1 check`, `tools/blood1 build` y `tools/blood1 test` (**2119** bloques `test` en
 > `blood/src/*.blood`; ver gate vigente). **Landlock FFI activo en el renderer headless**
 > (hallazgo #33: `landlock: enforced` vía `third_party/ui/linux/sandbox_linux.c`); el shell
 > de una sola ventana `--ui` no está bajo Landlock. Caché HTTP y cookies persisten en disco
 > (`.cruor-data`) y están conectados a `--ui` ([`H6-CACHE-COOKIES-FRAMES.md`](docs/blood-port/H6-CACHE-COOKIES-FRAMES.md)).
-> Paridad medida vs Chrome: **93.41** en fixtures y **83.32** en sitios reales;
+> Paridad medida vs Chrome: **93.57** en fixtures y **83.32** en sitios reales;
 > **H5 CERRADO CON RE-ESCOPO** (≥ 93 / ≥ 83) y **H6 CERRADO**
 > ([`H5-PARITY.md`](docs/blood-port/H5-PARITY.md),
 > [`H6-CACHE-COOKIES-FRAMES.md`](docs/blood-port/H6-CACHE-COOKIES-FRAMES.md)).
@@ -38,7 +38,7 @@
 Cruor es un motor de navegación web moderno, open source e independiente, construido desde cero en **Blood**. No es un fork ni contiene Rust activo: implementa el pipeline completo —HTML, CSS, layout, paint, raster, red, JavaScript y shell de escritorio— con las especificaciones **WHATWG/W3C** como contrato.
 
 - **Motor completo**: del tokenizador HTML al rasterizado, sin motores ajenos.
-- **Paridad medida, no prometida**: 93.41 en fixtures y 83.32 en sitios reales frente a Chrome ([`H5-PARITY.md`](docs/blood-port/H5-PARITY.md)); H5 cerrado con re-escopo (≥ 93 / ≥ 83) y H6 cerrado.
+- **Paridad medida, no prometida**: 93.57 en fixtures y 83.32 en sitios reales frente a Chrome ([`H5-PARITY.md`](docs/blood-port/H5-PARITY.md)); H5 cerrado con re-escopo (≥ 93 / ≥ 83) y H6 cerrado.
 - **Base Blood**: cero `unsafe`, arena de nodos con `NodeId`, DAG acíclico y pruebas deterministas.
 
 ## Estado del proyecto

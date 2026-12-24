@@ -8,7 +8,7 @@
 > [`docs/blood-port/AUDIT-2026-12-24.md`](blood-port/AUDIT-2026-12-24.md),
 > [`REMEDIATION-PLAN.md`](blood-port/REMEDIATION-PLAN.md),
 > [`BROWSER-ROADMAP.md`](blood-port/BROWSER-ROADMAP.md),
-> [`H5-PARITY.md`](blood-port/H5-PARITY.md) (93.41 fixtures, 83.32 sitios; H5
+> [`H5-PARITY.md`](blood-port/H5-PARITY.md) (93.57 fixtures, 83.32 sitios; H5
 > cerrado con re-escopo ≥ 93 / ≥ 83, H6 cerrado),
 > [`H6-CACHE-COOKIES-FRAMES.md`](blood-port/H6-CACHE-COOKIES-FRAMES.md) y
 > [`README.md`](../README.md) (**Landlock enforced en el renderer headless**,

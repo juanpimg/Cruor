@@ -27,7 +27,7 @@ cutover, cuando la barra de aceptación esté verde.
 
 - 20/20 crates portados a lanes (`blood/lanes/*-port`), con NOTES.md.
 - `blood/src` (Blood): `tools/blood1 check|test|build`; paridad **medida** frente a
-  Chrome en [`H5-PARITY.md`](H5-PARITY.md) (93.41 en fixtures, 83.32 en sitios
+  Chrome en [`H5-PARITY.md`](H5-PARITY.md) (93.57 en fixtures, 83.32 en sitios
   reales; H5 cerrado con re-escopo ≥ 93 / ≥ 83, H6 cerrado). La cifra histórica
   «94.7» pertenecía al árbol Rust retirado.
 - `incubator/` (50 módulos) integrado en `src/`.

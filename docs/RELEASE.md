@@ -33,7 +33,7 @@
 
    - Comprobar que las cifras publicadas en `README.md`, `docs/blood-port/H5-PARITY.md`
      y `docs/blood-port/H6-CACHE-COOKIES-FRAMES.md` corresponden a mediciones reales
-     (**93.41 fixtures / 83.32 sitios reales**; H5 **CERRADO CON RE-ESCOPO** ≥ 93 / ≥ 83,
+     (**93.57 fixtures / 83.32 sitios reales**; H5 **CERRADO CON RE-ESCOPO** ≥ 93 / ≥ 83,
      H6 **CERRADO**; no anuncies la barra original ≥ 97 / ≥ 85 como alcanzada).
    - Actualizar [`CHANGELOG.md`](../CHANGELOG.md) con la sección `## [x.y.z] - YYYY-MM-DD`.
 2. **Bump de versión**

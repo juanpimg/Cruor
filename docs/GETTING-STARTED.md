@@ -18,7 +18,7 @@ cd blood
 # typecheck + ownership
 tools/blood1 check
 
-# tests (2072 bloques `test`)
+# tests (2119 bloques `test`)
 tools/blood1 test
 
 # binario

@@ -8,12 +8,12 @@
 > ```
 > $ cd blood && tools/blood1 check   → ok
 > $ tools/blood1 build               → ok: built cruor.main -> cruor
-> $ tools/blood1 test                → ver gate vigente (2072 bloques `test` en blood/src/*.blood)
+> $ tools/blood1 test                → ver gate vigente (2119 bloques `test` en blood/src/*.blood)
 > ```
 >
-> El recuento de 2072 procede de `grep -c '^test ' blood/src/*.blood`; el resultado
+> El recuento de 2119 procede de `grep -c '^test ' blood/src/*.blood`; el resultado
 > de `blood1 test` se debe pegar tras ejecutarlo. Paridad medida frente a Chrome:
-> **93.41** en fixtures y **83.32** en sitios reales
+> **93.57** en fixtures y **83.32** en sitios reales
 > ([`H5-PARITY.md`](docs/blood-port/H5-PARITY.md)); **H5 CERRADO CON RE-ESCOPO**
 > (≥ 93 / ≥ 83) y **H6 CERRADO**; **Landlock enforced en el renderer headless**
 > (#33), `--ui` sin sandbox.
