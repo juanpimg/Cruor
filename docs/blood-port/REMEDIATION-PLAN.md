@@ -291,7 +291,7 @@ paridad = `100 - changed_pct` (`tools/visual_parity.py`). Detalle en
 | `08-blog-page` | 90.99 | **90.99** | — |
 | `10-flex` | 99.29 | **99.29** | — |
 | `showcase` | 25.05 | **61.69** | — |
-| **Media 8 fixtures** | 85.76 | **90.50** | ≥ 97 **ABIERTO** |
+| **Media 8 fixtures** | 85.76 | **90.34** | ≥ 97 **ABIERTO** |
 | `arch_wiki` | 96.79 | **95.62** | — |
 | `debian_intro` | 87.42 | **83.33** | — |
 | `curl_se` | 54.24 | **61.66** | — |
@@ -299,7 +299,7 @@ paridad = `100 - changed_pct` (`tools/visual_parity.py`). Detalle en
 
 ### Queda ABIERTO (no declarar verde)
 
-- **H5 (fixtures ≥ 97, sitios reales ≥ 85)**: medido 90.50 / 80.20; H5 sigue
+- **H5 (fixtures ≥ 97, sitios reales ≥ 85)**: medido 90.34 / 80.20; H5 sigue
   abierto. Causas: **fuentes del sistema / discovery** (fallback calibrado),
   fidelidad del **`hero`/gradientes de `showcase`** (61.69) y
   **`background-repeat: space/round`**, además de **`<script>` ya ejecutado pero

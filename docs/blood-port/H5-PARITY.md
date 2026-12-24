@@ -22,7 +22,7 @@
 | `01-simple-article` | **89.80** | 10.20 % | 11.90 | 800×326 |
 | `showcase` (complejo) | **61.69** | 38.31 % | 34.08 | 1024×787 |
 
-**Media de los 8 fixtures: 90.50** (antes de W4/W5: **85.76**).
+**Media de los 8 fixtures: 90.34** (antes de W4/W5: **85.76**).
 Media sin el fixture complejo: **94.44** (sin cambios).
 `showcase` subió de **25.05** a **61.69** (+36.64 puntos) tras integrar
 `float`, `background-image`/gradientes, `var()`, `@media` y fuentes.
@@ -43,7 +43,7 @@ habilitar `<script>` en el pipeline.
 ## Estado honesto de la puerta H5
 
 **La barra de H5 (fixtures ≥ 97 y sitios reales ≥ 85) sigue ABIERTA.** La
-medición actual es **90.50 / 80.20**; ni la media de los 8 fixtures ni la de
+medición actual es **90.34 / 80.20**; ni la media de los 8 fixtures ni la de
 los 3 sitios reales alcanza el umbral, y el fixture complejo (`61.69`) y
 `curl_se` (`61.66`) siguen muy por debajo. No se publica ningún «PASS» de H5.
 
