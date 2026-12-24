@@ -89,13 +89,17 @@ El binario imprime el resumen al salir:
 
 ## 4. Estado de la barra
 
-La barra muestra `status · HTTP · WxH · N links · scripts not executed`, así que
-el usuario ve qué se ejecutó y qué no. `<title>` alimenta el título de la ventana.
+La barra muestra `status · HTTP · WxH · N links · N scripts` (o
+`scripts: <error>` si falla un script), así que el usuario ve cuántos `<script>`
+inline se ejecutaron; `<title>` alimenta el título de la ventana.
 
 ## Limitaciones declaradas
 
-- La caché **no persiste en disco** entre ejecuciones: vive en memoria por
-  sesión. Persistirla es trabajo pendiente.
+- **Actualizado tras W7/W8:** la caché HTTP y las cookies **sí persisten en
+  disco** en `.cruor-data` (`src/http_disk.blood`, `src/w7_disk_tests.blood`) y
+  están conectadas a `--ui`; múltiples `Set-Cookie` por respuesta y
+  `--allow-private-ips` (opt-in, default `false`).
 - No hay `Vary` ni caché de subrecursos con revalidación (solo el documento).
-- Las cookies no se persisten entre ejecuciones.
+- `Max-Age`/`Expires` con valores gigantes y envenenamiento de caché por
+  credenciales quedan registrados en la auditoría R2 (`AUDIT-2026-12-24-R2.md`).
 - El presupuesto de frame cuenta decisiones, no mide latencia de GPU.

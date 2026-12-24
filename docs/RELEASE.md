@@ -5,7 +5,8 @@
 > `crates/_retired/`). La sección «Histórico (etapa Rust)» al final conserva el
 > proceso anterior **solo como referencia**: no ejecutes sus comandos `cargo`
 > ni publiques sus cifras como estado vigente. Antes de publicar, consulta
-> [`README.md`](../README.md) (**sin sandbox del renderer**, #33),
+> [`README.md`](../README.md) (**Landlock enforced en el renderer headless**,
+> `--ui` sin sandbox, #33),
 > [`docs/blood-port/H5-PARITY.md`](blood-port/H5-PARITY.md) y
 > [`docs/blood-port/H6-CACHE-COOKIES-FRAMES.md`](blood-port/H6-CACHE-COOKIES-FRAMES.md).
 
@@ -32,26 +33,29 @@
 
    - Comprobar que las cifras publicadas en `README.md`, `docs/blood-port/H5-PARITY.md`
      y `docs/blood-port/H6-CACHE-COOKIES-FRAMES.md` corresponden a mediciones reales
-     (H5 y H6 están **abiertos**; no los anuncies como cerrados).
+     (**93.41 fixtures / 83.32 sitios reales**; H5 **CERRADO CON RE-ESCOPO** ≥ 93 / ≥ 83,
+     H6 **CERRADO**; no anuncies la barra original ≥ 97 / ≥ 85 como alcanzada).
    - Actualizar [`CHANGELOG.md`](../CHANGELOG.md) con la sección `## [x.y.z] - YYYY-MM-DD`.
 2. **Bump de versión**
    - Actualizar `version` en `blood/package.blood` y commitear con mensaje
      convencional, p. ej. `chore(release): prepare v0.x.y`.
 3. **Etiquetar y publicar**
    - `git tag -a v0.x.y -m "Cruor v0.x.y"` y `git push origin main && git push origin v0.x.y`.
-   - **Pendiente:** el workflow de release que construya el binario Blood y el
-     tarball consumido por `aur.yml`, `flatpak.yml` y `packaging/` aún no está
-     verificado (hallazgo #4c del plan de remediación).
+   - `.github/workflows/release.yml` construye `cd blood && tools/blood1 build -o out`
+     y publica `cruor-<tag>-x86_64-unknown-linux-gnu.tar.gz` junto con su
+     `.sha256`, consumidos por `aur.yml` y `flatpak.yml` (hallazgo #4c cerrado).
 4. **Post-release**
-   - Verificar el artefacto, sus `*.sha256` y la firma antes de anunciar el tag.
+   - Verificar el artefacto y su `*.sha256` antes de anunciar el tag.
 
 ## Limitaciones conocidas que deben declararse en toda publicación
 
-- **Sin sandbox del renderer** (#33): `src/sandbox_launch.blood` devuelve `Unsupported`.
-- **Caché HTTP y cookies solo en memoria**, no conectadas a `--ui`
-  ([`H6-CACHE-COOKIES-FRAMES.md`](blood-port/H6-CACHE-COOKIES-FRAMES.md)).
-- **Scripts no ejecutados** en la navegación y paridad incompleta frente a Chrome
-  ([`H5-PARITY.md`](blood-port/H5-PARITY.md), [`AUDIT-2026-12-24.md`](blood-port/AUDIT-2026-12-24.md)).
+- **Sandbox**: Landlock está **enforced** en el renderer headless (#33), pero el
+  shell `--ui` de un solo proceso y macOS/Windows siguen sin sandbox.
+- **Caché HTTP y cookies**: persisten en disco en `.cruor-data` y están conectadas
+  a `--ui` ([`H6-CACHE-COOKIES-FRAMES.md`](blood-port/H6-CACHE-COOKIES-FRAMES.md)).
+- `<script>` inline, timers y `DOMContentLoaded` se ejecutan en la navegación;
+  la brecha tipográfica residual frente a Chrome está medida en
+  [`H5-PARITY.md`](blood-port/H5-PARITY.md) y [`AUDIT-2026-12-24.md`](blood-port/AUDIT-2026-12-24.md).
 
 ## Histórico (etapa Rust, retirada)
 

@@ -18,8 +18,8 @@ que el agente elija trabajo abierto) y pégalo como primer mensaje.
 You are working on Cruor, a from-scratch browser engine written 100% in Blood (no active Rust; the Rust tree is archived in crates/_retired/). Follow this workflow exactly.
 
 0) ORIENTATION — read before changing anything
-- Read AGENTS.md FIRST: it is the only source of architecture rules (module DAG, size limits, vetoes and gates). Note: NO sandbox del renderer (#33) — do not claim Landlock/sandbox enforcement.
-- Then read README.md, docs/blood-port/AUDIT-2026-12-24.md (findings with file:line), docs/blood-port/REMEDIATION-PLAN.md (active work streams), docs/blood-port/BROWSER-ROADMAP.md (H1-H6, H5 and H6 OPEN), docs/blood-port/H5-PARITY.md (85.76 fixtures, 79.48 real sites) and docs/blood-port/H6-CACHE-COOKIES-FRAMES.md (memory-only cache/cookies, FrameBudget).
+- Read AGENTS.md FIRST: it is the only source of architecture rules (module DAG, size limits, vetoes and gates). Note: Landlock is enforced in the headless renderer (#33), while the `--ui` shell has NO sandbox — do not claim sandbox enforcement for `--ui`.
+- Then read README.md, docs/blood-port/AUDIT-2026-12-24.md and AUDIT-2026-12-24-R2.md (findings with file:line), docs/blood-port/REMEDIATION-PLAN.md (active work streams), docs/blood-port/BROWSER-ROADMAP.md (H1-H6, H5 CERRADO CON RE-ESCOPO, H6 CERRADO), docs/blood-port/H5-PARITY.md (93.41 fixtures, 83.32 real sites) and docs/blood-port/H6-CACHE-COOKIES-FRAMES.md (disk cache/cookies in `.cruor-data`, FrameBudget).
 - docs/AGENT-INDEX.md, docs/superpowers/*, PROGRESS.md's generated body, docs/status/* and docs/work-packages/BOARD.md are HISTORICAL Rust-era artifacts. Never quote their cargo/crates numbers as current Blood state.
 - Run: git status --short && git log --oneline -3. Re-check status before every commit: the tree may be moving in parallel.
 - Work from latest main, preferably in an isolated git worktree. Never overwrite someone else's uncommitted changes.
@@ -47,19 +47,19 @@ You are working on Cruor, a from-scratch browser engine written 100% in Blood (n
   python3 ../tools/check_docs_links.py
 - Report failures by name with their exit codes. Never claim a green suite without pasting the command output.
 - For visual/parity changes, re-measure against Chrome following docs/blood-port/H5-PARITY.md; for cache/cookies/frames use `./cruor --cache-probe` and `./cruor --frame-probe` as in docs/blood-port/H6-CACHE-COOKIES-FRAMES.md.
-- Do NOT use historical Rust gates (cargo fmt/clippy/test/check, tools/check_arch.py, tools/update_progress.py --check, tools/update_coverage.py --check, tools/audit_coverage.py --check --strict): 17 gates in tools/check_no_compile_gates.py are already broken by the removed Cargo.toml/crates/* (#30).
+- Do NOT use historical Rust gates (cargo fmt/clippy/test/check, tools/check_arch.py, tools/update_progress.py --check, tools/update_coverage.py --check, tools/audit_coverage.py --check --strict): 14 historical gates in tools/check_no_compile_gates.py are excluded via HISTORICAL_GATES (#30); 46 active Blood-era compile-free gates pass.
 
 4) IF YOUR CHANGE AFFECTS MEASURED NUMBERS
 - Update the relevant doc in docs/blood-port/ with the newly measured result (never with a planned or Rust-era number). Keep the ledger of known gaps honest.
 
 5) ENVIRONMENT GOTCHAS
 - /tmp is a small tmpfs. Keep caches and build outputs under ~/.cache (e.g. ~/.cache/blood).
-- Desktop UI build requires the clang wrapper: `BLOOD_CC=/home/jp/.cache/cruor-deps/clang-wrap tools/blood1 build`.
-- Browser checks: headless render `cd blood && ./cruor fixtures/01-simple-article.html /tmp/opencode/out.png 800`; UI window `./cruor --ui` (status bar shows `scripts not executed`; cache/cookies not wired to `--ui`).
+- Desktop UI build requires the clang wrapper: `BLOOD_CC="${BLOOD_CC:-/ruta/al/clang-wrap}" tools/blood1 build` (set `BLOOD_CC` to your local wrapper; it is respected from the environment).
+- Browser checks: headless render `cd blood && ./cruor fixtures/01-simple-article.html /tmp/opencode/out.png 800`; UI window `./cruor --ui` (inline `<script>`/timers/`DOMContentLoaded` run; cache/cookies persist in `.cruor-data` and are wired to `--ui`).
 
 6) SECURITY
 - Never open a public issue for an exploitable vulnerability. Follow SECURITY.md and use a private GitHub Security Advisory.
-- Preserve resource confinement (#5), SSRF/private-IP defaults (#6), SHA-256 cache paths (#7) and allocation caps (#26). The renderer has NO sandbox (#33): treat this as a documented, unfixed limitation.
+- Preserve resource confinement (#5), SSRF/private-IP defaults (#6), SHA-256 cache paths (#7) and allocation caps (#26). The headless renderer enforces Landlock (#33), but the `--ui` shell has NO sandbox: treat this as a documented, unfixed limitation.
 
 7) DELIVERY
 - Atomic commits, Conventional Commits in English, DCO-signed: `git commit -s -m "fix(css): wire float layout (#1)"`.
@@ -71,8 +71,8 @@ You are working on Cruor, a from-scratch browser engine written 100% in Blood (n
 ## Notas para quien integre el prompt
 
 - El prompt deliberadamente **no incluye números de issue ni métricas fijas para el trabajo nuevo**:
-  las consulta en el plan activo y las mide en vivo. Las cifras citadas (85.76 fixtures,
-  79.48 sitios) son las medidas en `docs/blood-port/H5-PARITY.md` y deben actualizarse
+  las consulta en el plan activo y las mide en vivo. Las cifras citadas (93.41 fixtures,
+  83.32 sitios) son las medidas en `docs/blood-port/H5-PARITY.md` y deben actualizarse
   cuando se re-mida.
 - Si el harness tiene un modelo de subagentes con política de modelos propia, respétala;
   este prompt no la prescribe.

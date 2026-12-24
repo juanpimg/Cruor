@@ -3,18 +3,20 @@
 > **Histórico (etapa Rust).** Este informe lo generaba el árbol Rust, retirado en la
 > versión 0.2.0. Se conserva como registro de las rondas 1–32 del motor original.
 >
-> **Estado vigente del motor Blood** (verificado el 2026-12-23):
+> **Estado vigente del motor Blood** (verificado el 2026-12-24):
 >
 > ```
 > $ cd blood && tools/blood1 check   → ok
 > $ tools/blood1 build               → ok: built cruor.main -> cruor
-> $ tools/blood1 test                → ver gate vigente (1941 bloques `test` en blood/src/*.blood)
+> $ tools/blood1 test                → ver gate vigente (2072 bloques `test` en blood/src/*.blood)
 > ```
 >
-> El recuento de 1941 procede de `grep -c '^test ' blood/src/*.blood`; el resultado
+> El recuento de 2072 procede de `grep -c '^test ' blood/src/*.blood`; el resultado
 > de `blood1 test` se debe pegar tras ejecutarlo. Paridad medida frente a Chrome:
-> **85.76** en fixtures y **79.48** en sitios reales
-> ([`H5-PARITY.md`](docs/blood-port/H5-PARITY.md)); **sin sandbox del renderer** (#33).
+> **93.41** en fixtures y **83.32** en sitios reales
+> ([`H5-PARITY.md`](docs/blood-port/H5-PARITY.md)); **H5 CERRADO CON RE-ESCOPO**
+> (≥ 93 / ≥ 83) y **H6 CERRADO**; **Landlock enforced en el renderer headless**
+> (#33), `--ui` sin sandbox.
 >
 > Hoja de ruta vigente: [`docs/blood-port/BROWSER-ROADMAP.md`](docs/blood-port/BROWSER-ROADMAP.md),
 > [`docs/blood-port/REMEDIATION-PLAN.md`](docs/blood-port/REMEDIATION-PLAN.md).

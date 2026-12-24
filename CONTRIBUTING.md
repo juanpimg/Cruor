@@ -23,13 +23,13 @@ Para construir un motor web robusto sin perderse en la complejidad de la web mod
 ### 1.3 Auto-Testeo Continuo en Bucle Cerrado (Closed-Loop Testing)
 - Ninguna funcionalidad se considera completada sin una prueba de conformidad que la valide.
 - Trabajamos con las suites de prueba de referencia de la industria:
-  - **`html5lib-tests`** y **Web Platform Tests (WPT)**: suites de referencia; los ports históricos viven en `blood/lanes/harness-port`. Las cifras de la etapa Rust no describen hoy el motor Blood: la paridad medida frente a Chrome está en [`docs/blood-port/H5-PARITY.md`](docs/blood-port/H5-PARITY.md) (85.76 en fixtures, 79.48 en sitios reales; H5 abierto).
+  - **`html5lib-tests`** y **Web Platform Tests (WPT)**: suites de referencia; los ports históricos viven en `blood/lanes/harness-port`. Las cifras de la etapa Rust no describen hoy el motor Blood: la paridad medida frente a Chrome está en [`docs/blood-port/H5-PARITY.md`](docs/blood-port/H5-PARITY.md) (93.41 en fixtures, 83.32 en sitios reales; H5 cerrado con re-escopo ≥ 93 / ≥ 83, H6 cerrado).
 - El motor Blood se verifica con:
 
   ```bash
   cd blood
   tools/blood1 check     # typecheck + ownership
-  tools/blood1 test      # 1941 bloques `test` en blood/src/*.blood (ver gate vigente)
+  tools/blood1 test      # 2072 bloques `test` en blood/src/*.blood (ver gate vigente)
   tools/blood1 build     # binario `cruor`
   tools/check_sizes.sh ../blood/src
   ```

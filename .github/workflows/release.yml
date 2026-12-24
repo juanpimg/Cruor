@@ -1,0 +1,94 @@
+name: Release Linux x86_64 binary
+
+# Produces the release assets consumed by aur.yml and flatpak.yml:
+#   cruor-<tag>-x86_64-unknown-linux-gnu.tar.gz
+#   cruor-<tag>-x86_64-unknown-linux-gnu.tar.gz.sha256
+# The tarball contains the Blood-built `cruor` binary, README and licenses.
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Existing release tag to attach assets to (e.g. v0.1.0)"
+        required: true
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build_release:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    env:
+      # tools/blood1 sets BLOOD_JOBS=1; GitHub-hosted runners have no user D-Bus
+      # session for its systemd-run --user cgroup wrapper.
+      BLOOD_NO_MEMCAP: "1"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+
+      - name: Resolve tag
+        id: tag
+        run: |
+          set -euo pipefail
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            tag="${{ github.event.inputs.tag }}"
+          else
+            tag="${{ github.event.release.tag_name }}"
+          fi
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+
+      # Pinned together with the installer in docs.yml (docs/GETTING-STARTED.md).
+      - name: Install Blood 0.0.19
+        run: |
+          curl -fsSLO https://github.com/anomalyco/blood/raw/v0.0.19/tools/install/install.sh
+          sh install.sh --version 0.0.19
+          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+      - name: Show Blood version
+        run: blood --version
+
+      - name: Build Blood binary
+        run: |
+          cd blood
+          tools/blood1 build -o out
+
+      - name: Package tarball and SHA-256 manifest
+        id: package
+        run: |
+          set -euo pipefail
+          tag="${{ steps.tag.outputs.tag }}"
+          asset="cruor-${tag}-x86_64-unknown-linux-gnu.tar.gz"
+          stage="$(mktemp -d)"
+          test -f blood/out/cruor
+          install -Dm755 blood/out/cruor "${stage}/cruor"
+          install -Dm644 README.md "${stage}/README.md"
+          install -Dm644 LICENSE-MIT LICENSE-APACHE "${stage}/"
+          tar -czf "${asset}" -C "${stage}" cruor README.md LICENSE-MIT LICENSE-APACHE
+          sha256sum "${asset}" > "${asset}.sha256"
+          echo "asset=$asset" >> "$GITHUB_OUTPUT"
+          cat "${asset}.sha256"
+
+      - name: Upload release assets as artifact
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: cruor-linux-x86_64
+          path: |
+            ${{ steps.package.outputs.asset }}
+            ${{ steps.package.outputs.asset }}.sha256
+          if-no-files-found: error
+
+      - name: Attach assets to GitHub Release
+        if: github.event_name == 'release' || github.event_name == 'workflow_dispatch'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          tag="${{ steps.tag.outputs.tag }}"
+          asset="${{ steps.package.outputs.asset }}"
+          gh release upload "$tag" "$asset" "${asset}.sha256" --clobber

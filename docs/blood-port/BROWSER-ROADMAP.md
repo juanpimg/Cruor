@@ -17,11 +17,15 @@
 
 ## Diagnóstico honesto
 
-Hoy la ventana muestra **texto extraído del DOM** de un fichero local. No muestra la
-página pintada, no acepta URLs de internet, no sigue enlaces, no recarga, no tiene
-historial ni pestañas, y no ejecuta scripts durante la navegación.
+Hoy la ventana pinta la página completa (colores, tipografía, imágenes), acepta
+URLs `http(s)://`/`file://`, sigue enlaces, hace scroll, recarga y mantiene
+historial; ejecuta `<script>` inline con timers y `DOMContentLoaded`, y conserva
+caché HTTP y cookies en `.cruor-data`. No hay pestañas ni perfilado de latencia
+de GPU, y el shell `--ui` sigue sin sandbox (Landlock cubre solo el renderer
+headless).
 
-Cuatro brechas separan eso de un navegador usable:
+Las cuatro brechas originales que separaban el punto de partida de un navegador
+usable ya están cerradas (H1–H4):
 
 | Brecha | Qué implica |
 |---|---|
@@ -130,8 +134,8 @@ RFC 9111 (ETag/304/`If-Modified-Since`/`no-store`) y `CookieJar` RFC 6265
 conectados a `--ui` y **persistidos en disco** en `.cruor-data`
 (`src/http_disk.blood`, `src/w7_disk_tests.blood`); múltiples `Set-Cookie` y
 flag CLI `--allow-private-ips` (default `false`).
-4. Perfilado: presupuesto de frame ya activo (`FrameBudget`); falta medir latencia
-   de GPU y conectar invalidación en navegación/recarga.
+   Queda como deuda medir la latencia de GPU del presupuesto de frame
+   (`FrameBudget`).
 
 ## Orden de ejecución (dependencias, sin fechas)
 
@@ -162,7 +166,9 @@ work packages por subsistema CSS.
 - **wgpu-native** es binario externo (como clang/LLVM): el motor sigue en Blood, pero
   el backend gráfico no.
 - **WOFF2 y AVIF** bloqueados por dependencias Rust: fallback documentado.
-- **Sandbox**: **sin sandbox del renderer** (#33: `src/sandbox_launch.blood` devuelve
-  `Unsupported`); el shell corre sin Landlock, no es un navegador seguro todavía.
-- **Caché y cookies**: solo en memoria y desconectadas de `--ui`
+- **Sandbox**: **Landlock enforced en el renderer headless** (#33:
+  `third_party/ui/linux/sandbox_linux.c`, `ui.Landlock`); el shell `--ui` y
+  macOS/Windows siguen sin sandbox, por lo que no es un navegador seguro para
+  producción.
+- **Caché y cookies**: persistidas en disco en `.cruor-data` y conectadas a `--ui`
   ([`H6-CACHE-COOKIES-FRAMES.md`](H6-CACHE-COOKIES-FRAMES.md)).

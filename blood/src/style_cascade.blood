@@ -6,34 +6,68 @@ namespace cruor
 // Remaining var() expansion budget; cyclic references terminate at 0.
 const VAR_DEPTH: u64 = 8
 
-fn compute_one(d: Dom, rules: Vec<Rule>, node: u64, parent: Style, ctx: UnitCtx, mut inherited: VarEnv) -> (Style, VarEnv) {
+// WHATWG HTML §4.11.1: the first <summary> child of a <details> is its label.
+fn first_summary(d: Dom, parent: u64) -> u64 {
+    let i = 0
+    while i < d.child_count(parent) {
+        let ch = d.child(parent, i)
+        if d.kind(ch) == .Element && d.tag(ch) == "summary" { return ch }
+        i = i + 1
+    }
+    NO_PARENT
+}
+
+fn compute_one(d: Dom, rules: Vec<Rule>, node: u64, parent: Style, ctx: UnitCtx, inherited: VarEnv) -> (Style, VarEnv) {
     let s = Style.default()
     inherit(mut s, parent)
     if d.kind(node) == .Element {
         let tag = d.tag(node)
         apply_ua(mut s, tag)
-        // WHATWG HTML §4.11.1: in a closed <details>, only the <summary> is
-        // rendered. Chrome collapses disclosure content by default (curl.se's
+        // WHATWG HTML §4.11.1: in a closed <details>, only the FIRST <summary>
+        // is rendered; other <summary> children and all other content are
+        // hidden. Chrome collapses disclosure content by default (curl.se's
         // navigation is built entirely from <details>/<summary>).
         let par = d.parent(node)
-        if par != NO_PARENT && d.kind(par) == .Element && d.tag(par) == "details"
-            && tag != "summary" {
+        if par != NO_PARENT && d.kind(par) == .Element && d.tag(par) == "details" {
             let open = d.attr(par, "open") ?? ""
-            if open.len() == 0 { s.display = .None }
+            if open.len() == 0 {
+                if tag != "summary" {
+                    s.display = .None
+                } else if first_summary(d, par) != node {
+                    s.display = .None
+                }
+            }
         }
         // HTML presentational hints sit between the UA sheet and author CSS.
         apply_presentational(mut s, d, node, ctx)
-        let seen = Map.new<str, u64>()
+        // CSS Cascade 4 §6.4: track each property's winning rank (importance,
+        // inline, specificity, source order) while still feeding every winning
+        // declaration in source order to apply_decl (so an unparseable later
+        // value cannot clobber an earlier valid one).
+        let seen_imp = Map.new<str, bool>()
+        let seen_spec = Map.new<str, u64>()
+        let seen_inline = Map.new<str, bool>()
         let decls: Vec<Decl> = []
         for r in rules {
             if !media_matches(r.media, ctx.vp) { continue }
             if matches(r, d, node) {
                 let spec = specificity(r.selector)
                 for decl in r.decls {
-                    let prev = seen.lookup(decl.name) ?? 0
-                    if prev <= spec {
+                    let prev_imp = seen_imp.lookup(decl.name) ?? false
+                    let prev_spec = seen_spec.lookup(decl.name) ?? 0
+                    let prev_inline = seen_inline.lookup(decl.name) ?? false
+                    let win = if decl.important != prev_imp {
+                        decl.important
+                    } else if prev_inline {
+                        false
+                    } else {
+                        spec >= prev_spec
+                    }
+                    if win {
                         decls.push(decl.clone())
-                        seen.insert(decl.name.clone(), spec)
+                        seen_imp.insert(decl.name.clone(), decl.important)
+                        seen_spec.insert(decl.name.clone(), spec)
+                        seen_inline.insert(decl.name.clone(), false)
                     }
                 }
             }
@@ -41,18 +75,23 @@ fn compute_one(d: Dom, rules: Vec<Rule>, node: u64, parent: Style, ctx: UnitCtx,
         let inline = d.attr(node, "style") ?? ""
         if inline.len() > 0 {
             for decl in parse_declarations(inline) {
-                decls.push(decl.clone())
+                let prev_imp = seen_imp.lookup(decl.name) ?? false
+                let win = if decl.important == prev_imp { true } else { decl.important }
+                if win {
+                    decls.push(decl.clone())
+                    seen_imp.insert(decl.name.clone(), decl.important)
+                    seen_spec.insert(decl.name.clone(), 0)
+                    seen_inline.insert(decl.name.clone(), true)
+                }
             }
         }
-        // Custom properties cascade by specificity and inherit from the parent
-        // (css-variables-1 §2.2, §3). Resolve them once at computed-value time
-        // with a depth cap, then substitute var() in the remaining declarations.
-        let raw = var_collect(decls.clone(), mut inherited)
-        let computed = var_env_new()
+        let raw = var_collect(decls.clone(), mut inherited.clone())
+        let own = var_collect(decls.clone(), mut var_env_new())
+        let computed = inherited.clone()
         let k: u64 = 0
-        while k < raw.names.len() {
-            let name = raw.names[k].clone()
-            let val = var_substitute(raw.values[k], raw, VAR_DEPTH)
+        while k < own.names.len() {
+            let name = own.names[k].clone()
+            let val = var_substitute(own.values[k], raw, VAR_DEPTH)
             var_env_set(mut computed, name, val)
             k = k + 1
         }
@@ -84,7 +123,7 @@ pub fn compute_all_vp(d: Dom, rules: Vec<Rule>, vp: Viewport) -> Vec<Style> {
         let parent = d.parent(i)
         let parent_style = if parent == NO_PARENT { Style.default() } else { styles[parent] }
         let parent_env = if parent == NO_PARENT { var_env_new() } else { envs[parent].clone() }
-        let (st, env) = compute_one(d, rules, i, parent_style, UnitCtx.new(root_font, vp), mut parent_env)
+        let (st, env) = compute_one(d, rules, i, parent_style, UnitCtx.new(root_font, vp), parent_env)
         styles.push(st)
         envs.push(env)
         if !root_seen && d.kind(i) == .Element

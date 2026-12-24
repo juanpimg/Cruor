@@ -18,7 +18,7 @@ cd blood
 # typecheck + ownership
 tools/blood1 check
 
-# tests (1895 bloques `test`)
+# tests (2072 bloques `test`)
 tools/blood1 test
 
 # binario
@@ -41,7 +41,8 @@ cajas en lugar de pintar.
 
 ```bash
 # compilar con el wrapper de clang (habilita GNU inline asm) y las libs de la UI
-BLOOD_CC=/home/jp/.cache/cruor-deps/clang-wrap tools/blood1 build
+# BLOOD_CC se respeta del entorno; si no está definida, apunta a tu wrapper local
+BLOOD_CC="${BLOOD_CC:-/ruta/al/clang-wrap}" tools/blood1 build
 
 # abrir la ventana
 ./cruor --ui

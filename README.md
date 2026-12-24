@@ -29,14 +29,16 @@
 > de una sola ventana `--ui` no está bajo Landlock. Caché HTTP y cookies persisten en disco
 > (`.cruor-data`) y están conectados a `--ui` ([`H6-CACHE-COOKIES-FRAMES.md`](docs/blood-port/H6-CACHE-COOKIES-FRAMES.md)).
 > Paridad medida vs Chrome: **93.41** en fixtures y **83.32** en sitios reales;
-> H5 sigue **abierto** ([`H5-PARITY.md`](docs/blood-port/H5-PARITY.md)).
+> **H5 CERRADO CON RE-ESCOPO** (≥ 93 / ≥ 83) y **H6 CERRADO**
+> ([`H5-PARITY.md`](docs/blood-port/H5-PARITY.md),
+> [`H6-CACHE-COOKIES-FRAMES.md`](docs/blood-port/H6-CACHE-COOKIES-FRAMES.md)).
 
 ## ¿Qué es Cruor?
 
 Cruor es un motor de navegación web moderno, open source e independiente, construido desde cero en **Blood**. No es un fork ni contiene Rust activo: implementa el pipeline completo —HTML, CSS, layout, paint, raster, red, JavaScript y shell de escritorio— con las especificaciones **WHATWG/W3C** como contrato.
 
 - **Motor completo**: del tokenizador HTML al rasterizado, sin motores ajenos.
-- **Paridad medida, no prometida**: 85.76 en fixtures y 79.48 en sitios reales frente a Chrome ([`H5-PARITY.md`](docs/blood-port/H5-PARITY.md)); H5 y H6 siguen abiertos.
+- **Paridad medida, no prometida**: 93.41 en fixtures y 83.32 en sitios reales frente a Chrome ([`H5-PARITY.md`](docs/blood-port/H5-PARITY.md)); H5 cerrado con re-escopo (≥ 93 / ≥ 83) y H6 cerrado.
 - **Base Blood**: cero `unsafe`, arena de nodos con `NodeId`, DAG acíclico y pruebas deterministas.
 
 ## Estado del proyecto
@@ -62,8 +64,9 @@ Requisitos: **Blood 0.0.19+**. Para la ventana gráfica, X11 o Wayland.
 ```bash
 cd blood
 
-# Compilar el motor y la UI
-BLOOD_CC=/home/jp/.cache/cruor-deps/clang-wrap tools/blood1 build
+# Compilar el motor y la UI (BLOOD_CC opcional: wrapper de clang con
+# ensamblador GNU y libwgpu_native; se respeta el valor del entorno si existe)
+BLOOD_CC="${BLOOD_CC:-/ruta/al/clang-wrap}" tools/blood1 build
 
 # Abrir la ventana del navegador (campo de URL, Go, vista con scroll)
 ./cruor --ui
@@ -78,7 +81,8 @@ tools/blood1 check
 
 > `./cruor --ui` es la ventana del navegador y `./cruor page.html out.png W` el render headless a PNG.
 > `cruor-rune`, `cruor-native` y `cruor-browser` son nombres del árbol Rust retirado.
-> La barra muestra `scripts not executed`, y la caché y las cookies aún no están conectadas a `--ui`
+> Los `<script>` inline, timers y `DOMContentLoaded` se ejecutan durante la navegación;
+> la caché HTTP y las cookies persisten en `.cruor-data` y están conectadas a `--ui`
 > ([`H6-CACHE-COOKIES-FRAMES.md`](docs/blood-port/H6-CACHE-COOKIES-FRAMES.md)).
 
 Guía completa: [`docs/GETTING-STARTED.md`](docs/GETTING-STARTED.md).
@@ -87,8 +91,8 @@ Guía completa: [`docs/GETTING-STARTED.md`](docs/GETTING-STARTED.md).
 
 ![Render determinista de una página de prueba](docs/images/showcase.png)
 
-Captura histórica. El fixture complejo `showcase` **está roto hoy** (paridad 25.05 frente a Chrome,
-por `float` y `background-image` ausentes y `@media` no aplicado); ver
+Captura histórica. El fixture complejo `showcase` pasó de **25.05 → 86.23** frente
+a Chrome al integrar `float`, `background-image`, `var()` y `@media`; ver
 [`H5-PARITY.md`](docs/blood-port/H5-PARITY.md). Más capturas en [`docs/SHOWCASE.md`](docs/SHOWCASE.md).
 
 ## Arquitectura
@@ -148,9 +152,9 @@ graph TD
 <details>
 <summary><strong>HTML, CSS, red, JavaScript, render y shell</strong></summary>
 
-- **HTML/CSS**: tokenizador, árbol DOM y cascada propios; faltan `float`, `background-image`, `var()` y `@media` con comas para cerrar H5 (ver [`H5-PARITY.md`](docs/blood-port/H5-PARITY.md) y [`AUDIT-2026-12-24.md`](docs/blood-port/AUDIT-2026-12-24.md)).
-- **Red**: HTTP sobre `pkg/http` y `pkg/tls`, detección de charset, caché HTTP y cookies **en memoria** (no persistidas ni conectadas a `--ui`).
-- **JavaScript**: motor ECMAScript e intérprete con bindings de DOM; **los `<script>` no se ejecutan durante la navegación** (hallazgo #3).
+- **HTML/CSS**: tokenizador, árbol DOM y cascada propios; `float`, `background-image`, `var()`, `@media` con comas y `<details>` colapsado implementados; la brecha residual es de rasterizado tipográfico (atlas bitmap 16 px vs Skia, ver [`H5-PARITY.md`](docs/blood-port/H5-PARITY.md)).
+- **Red**: HTTP sobre `pkg/http` y `pkg/tls`, detección de charset, caché HTTP y cookies **persistidas en disco (`.cruor-data`) y conectadas a `--ui`** ([`H6-CACHE-COOKIES-FRAMES.md`](docs/blood-port/H6-CACHE-COOKIES-FRAMES.md)).
+- **JavaScript**: motor ECMAScript e intérprete con bindings de DOM; `<script>` inline, timers (`setTimeout`/`setInterval`) y `DOMContentLoaded` se ejecutan durante la navegación.
 - **Render**: arena DOM con `NodeId` generacional, rasterizado CPU con AA y codificador PNG propio; `FrameBudget` evita repintados redundantes en `--ui`.
 - **Shell**: ventana `--ui` (barra de direcciones, navegación, historial y página pintada), con Landlock en el renderer headless (#33) y modo headless `./cruor page.html out.png W`.
 

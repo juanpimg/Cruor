@@ -83,7 +83,9 @@ int64_t blood_cruor_landlock_apply(uint64_t abi, const uint8_t *buf, uint64_t le
         memcpy(path, buf + start, (size_t)n);
         path[n] = '\0';
         pos++; /* NUL */
-        int fd = open(path, O_PATH | O_CLOEXEC);
+        /* O_NOFOLLOW: never grant a directory reached through a symlink, and
+         * never follow a symlink placed at the path by another process. */
+        int fd = open(path, O_PATH | O_NOFOLLOW | O_CLOEXEC);
         if (fd < 0) { close(ruleset); return -1; }
         struct landlock_path_beneath_attr pb;
         memset(&pb, 0, sizeof pb);
@@ -95,8 +97,9 @@ int64_t blood_cruor_landlock_apply(uint64_t abi, const uint8_t *buf, uint64_t le
         count++;
     }
     if (count == 0) { close(ruleset); return -1; }
-    // Landlock requires no_new_privs (or CAP_SYS_ADMIN) to restrict itself.
-    prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0);
+    // Landlock requires no_new_privs (or CAP_SYS_ADMIN) to restrict itself;
+    // fail closed if the kernel refuses it instead of rendering unsandboxed.
+    if (prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0) { close(ruleset); return -1; }
     long rc = syscall(SYS_landlock_restrict_self, ruleset, LANDLOCK_RESTRICT_SELF_CLOEXEC);
     close(ruleset);
     return rc == 0 ? 1 : -1;

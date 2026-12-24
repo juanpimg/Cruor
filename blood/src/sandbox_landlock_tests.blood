@@ -1,0 +1,86 @@
+namespace cruor_sandbox
+
+// Pure unit tests for audit R2 #1/#2 (Landlock fail-closed path handling).
+// No FFI or filesystem capability is required.
+
+fn entry_len(flags: u8, path: str) -> u64 {
+    let z: Vec<u8> = []
+    landlock_entry(flags, path, mut z).len()
+}
+
+test "landlock_entry encodes flags, path bytes and a NUL terminator" {
+    let e0: Vec<u8> = []
+    let buf = landlock_entry(1u8, "out.png", mut e0)
+    assert buf.len() == 9u64
+    assert buf[0] == 1u8
+    assert buf[1] == 111u8
+    assert buf[2] == 117u8
+    assert buf[3] == 116u8
+    assert buf[4] == 46u8
+    assert buf[5] == 112u8
+    assert buf[6] == 110u8
+    assert buf[7] == 103u8
+    assert buf[8] == 0u8
+    // A second record appends after the first terminator.
+    let e1: Vec<u8> = buf.clone()
+    let two = landlock_entry(0u8, "a", mut e1)
+    assert two.len() == 12u64
+    assert two[8] == 0u8
+    assert two[9] == 0u8
+    assert two[10] == 97u8
+    assert two[11] == 0u8
+}
+
+test "landlock_entry skips empty, dot, parent and root paths" {
+    assert entry_len(0u8, "") == 0u64
+    assert entry_len(0u8, "   ") == 0u64
+    assert entry_len(0u8, "..") == 0u64
+    assert entry_len(0u8, "../../..") == 0u64
+    assert entry_len(0u8, "/") == 0u64
+    assert !landlock_path_ok("")
+    assert landlock_path_ok("fixtures")
+    assert landlock_path_ok(".")
+    assert landlock_path_ok("../tests/fixtures/render")
+    assert landlock_path_ok("/home/jp/project")
+}
+
+test "landlock_encode_policy fails closed when any path is unusable" {
+    let empty_policy = SandboxPolicy.default().read_only("")
+    assert landlock_encode_policy(empty_policy).len() == 0u64
+    let good = SandboxPolicy.default().read_only("fixtures").read_write("out")
+    let buf = landlock_encode_policy(good)
+    assert buf.len() == "fixtures".len() + 2u64 + "out".len() + 2u64
+    assert buf[0] == 0u8 && buf[buf.len() - 1] == 0u8
+}
+
+test "sandbox_dir_or_dot resolves bare filenames to the current directory" {
+    assert sandbox_dir_or_dot("page.html") == "."
+    assert sandbox_dir_or_dot("") == "."
+    assert sandbox_dir_or_dot("dir/page.html") == "dir"
+    assert sandbox_dir_or_dot("/a/page.html") == "/a"
+    assert sandbox_dir_or_dot("/page.html") == "/"
+}
+
+test "sandbox_safe_resource_root clamps relative roots to CWD" {
+    assert sandbox_safe_resource_root("page.html") == "."
+    assert sandbox_safe_resource_root("") == "."
+    assert sandbox_safe_resource_root("dir/page.html") == "."
+    assert sandbox_safe_resource_root("a/b/page.html") == "."
+    // Two levels of stylesheet-relative ascent stay within CWD.
+    assert sandbox_safe_resource_root("a/b/c/page.html") == "a"
+    // Relative input paths outside CWD keep their bounded resource root.
+    assert sandbox_safe_resource_root("../tests/fixtures/render/showcase/index.html")
+        == "../tests/fixtures"
+}
+
+test "sandbox_safe_resource_root never grants '/' or a single top-level dir" {
+    assert sandbox_safe_resource_root("/page.html") == "."
+    assert sandbox_safe_resource_root("/a/page.html") == "."
+    assert sandbox_safe_resource_root("/a/") == "."
+    assert sandbox_safe_resource_root("/a/b/page.html") == "/a/b"
+    assert sandbox_safe_resource_root("/home/jp/project/fixtures/page.html") == "/home/jp"
+    assert sandbox_abs_depth(sandbox_safe_resource_root("/home/jp/project/fixtures/page.html")) >= 2u64
+    assert sandbox_abs_two_levels("/a") == "."
+    assert sandbox_abs_two_levels("/") == "."
+    assert sandbox_abs_two_levels("/home/jp/project") == "/home/jp"
+}

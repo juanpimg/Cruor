@@ -12,9 +12,16 @@ namespace cruor
 //   jar:   name_hex \t value_hex \t domain_hex \t path_hex
 //          \t secure(0|1) \t http_only(0|1) \t expires_at_hex
 //
-// Security (W1): paths are confined to a sanitized relative directory under
-// the current working directory, symlinks are rejected via lstat, and reads
-// are size-capped at 8 MiB. Both files together are bounded to 4 MiB on write.
+// Security (W1, audit R2 #16): paths are anchored to `$HOME/.cruor-data` when
+// Env is available (falling back to the CWD-relative `.cruor-data`), symlinks
+// on the data directory are rejected via lstat, and reads are size-capped at
+// 8 MiB. Both files are bounded by DISK_MAX_BYTES on write.
+//
+// LIMITATION: `std.sys.Fs` has no `rename` or `remove` operation (verified by
+// grep across src/), so an atomic temp-file + rename write is not expressible
+// in Blood. `disk_write` therefore truncates in place; a crash mid-write may
+// leave a partial final line, which the TSV decoders ignore. True atomic
+// persistence requires adding `Fs.rename` to the Blood standard library.
 
 pub const DISK_MAX_BYTES: u64 = 2_097_152
 pub const DISK_READ_MAX_BYTES: u64 = 8_388_608
@@ -23,8 +30,39 @@ pub const DISK_MAX_CACHE_ENTRIES: u64 = 64
 pub const DISK_MAX_JAR_ENTRIES: u64 = 180
 
 /// Default app data directory name, relative to the current working directory.
+/// Used as a fallback when `$HOME` is unavailable.
 pub fn disk_app_dir() -> str {
     ".cruor-data".clone()
+}
+
+/// Anchors persistent state to the user's home directory (`$HOME/.cruor-data`)
+/// so session cookies planted in an arbitrary CWD cannot be picked up.
+/// Falls back to the CWD-relative `.cruor-data` when Env is unavailable.
+pub fn disk_user_app_dir() -> str needs { std.sys.Env } {
+    let home = (std.sys.Env.var("HOME") ?? "").trim().clone()
+    let dir = if home.len() > 0 && home.len() <= 128 && home.starts_with("/") {
+        cruor.join_path(home, disk_app_dir())
+    } else {
+        ""
+    }
+    if disk_safe_abs_dir(dir.clone()) { dir } else { disk_app_dir() }
+}
+
+/// Whether `dir` is a safe absolute path with no `..` segments, backslashes or
+/// unusual bytes (the parent directories are assumed trusted).
+pub fn disk_safe_abs_dir(dir: str) -> bool {
+    if dir.len() == 0 || dir.len() > 256 || !dir.starts_with("/") { return false }
+    for part in dir.split("/") {
+        if part.len() == 0 { continue }
+        if part == "." || part == ".." { return false }
+        for i in 0..part.len() {
+            let b = part.byte(i)
+            let ok = (b >= 97 && b <= 122) || (b >= 65 && b <= 90)
+                || (b >= 48 && b <= 57) || b == 45 || b == 95 || b == 46
+            if !ok { return false }
+        }
+    }
+    true
 }
 
 /// Returns `dir` only when it is a safe relative path with no `..`, absolute
@@ -44,16 +82,19 @@ pub fn disk_safe_dir(dir: str) -> str {
     t
 }
 
+fn disk_data_path(dir: str, file: str) -> str {
+    let safe = disk_safe_dir(dir.clone())
+    if safe.len() > 0 { return "${safe}/${file}".clone() }
+    if disk_safe_abs_dir(dir.clone()) { return cruor.join_path(dir, file) }
+    ""
+}
+
 pub fn disk_cache_path(dir: str) -> str {
-    let safe = disk_safe_dir(dir)
-    if safe.len() == 0 { return "" }
-    "${safe}/http-cache.tsv".clone()
+    disk_data_path(dir, "http-cache.tsv")
 }
 
 pub fn disk_jar_path(dir: str) -> str {
-    let safe = disk_safe_dir(dir)
-    if safe.len() == 0 { return "" }
-    "${safe}/cookie-jar.tsv".clone()
+    disk_data_path(dir, "cookie-jar.tsv")
 }
 
 // --- pure TSV codecs (testable without filesystem capability) ---
@@ -243,10 +284,11 @@ pub fn save_jar_disk(dir: str, jar: CookieJar) -> bool needs { std.sys.Fs } {
     disk_write(disk_jar_path(dir), disk_encode_jar(jar))
 }
 
-/// Creates the app data dir and loads the persisted cache and jar into `s`.
-pub fn disk_init_state(mut s: State) -> State needs { std.sys.Fs } {
-    let dir = disk_safe_dir(disk_app_dir())
-    if dir.len() == 0 { return s.clone() }
+/// Creates the app data dir and loads the persisted cache and jar into `s`,
+/// purging expired cookies against the wall clock (audit R2 #16).
+pub fn disk_init_state(mut s: State) -> State needs { std.sys.Fs, std.sys.Env, std.sys.Clock } {
+    let dir = disk_user_app_dir()
+    if disk_jar_path(dir.clone()).len() == 0 { return s.clone() }
     let ok = try {
         std.sys.Fs.make_dir_all(dir.clone())?
         true
@@ -263,7 +305,8 @@ pub fn disk_init_state(mut s: State) -> State needs { std.sys.Fs } {
     }
     s.data_dir = dir.clone()
     s.cache = load_cache_disk(dir.clone())
-    s.jar = load_jar_disk(dir)
+    let now = wall_secs()
+    s.jar = CookieJar.purge_expired(load_jar_disk(dir), now)
     s.clone()
 }
 

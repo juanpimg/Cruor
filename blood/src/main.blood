@@ -53,8 +53,15 @@ pub fn main() needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Net, std.s
     let out_path: str = if pos.len() > 1 { pos[1].clone() } else { "out.png" }
     let width: u64 = if pos.len() > 2 { std.num.parse_u64(pos[2]) ?? 1024 } else { 1024 }
     provide { http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: allow_private }), http.DnsLookup, ui.Landlock } {
-        let _ = cruor_sandbox.apply_headless_sandbox(in_path.clone(), out_path.clone())
-        render_to_png(in_path, out_path, width)?
+        // Fail closed (audit R2 #1): never render if Landlock could not be
+        // installed, rather than silently continuing unsandboxed.
+        match cruor_sandbox.apply_headless_sandbox(in_path.clone(), out_path.clone()) {
+            .Ok(_) => render_to_png(in_path, out_path, width)?,
+            .Err(e) => {
+                std.sys.Stdio.eprintln("sandbox: ${e.message}")
+                return
+            }
+        }
     }
 }
 
@@ -63,7 +70,7 @@ pub fn main() needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Net, std.s
 /// Navigation happens here, in `main`: the window callbacks cannot hold
 /// capabilities, so each action is resolved to a document first and the window
 /// only renders the state it is handed.
-pub fn run_browser(start: str) needs { std.sys.Fs, std.sys.Stdio, std.sys.Net, std.sys.TlsRoots, std.sys.Dns, std.sys.Clock, http.Client, ui.WindowHost } fails { std.sys.IoError, std.Malformed } {
+pub fn run_browser(start: str) needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Net, std.sys.TlsRoots, std.sys.Dns, std.sys.Clock, http.Client, ui.WindowHost } fails { std.sys.IoError, std.Malformed } {
     let initial = disk_init_state(mut State.empty())
     let (with_page, first) = load_target_cached(mut initial.clone(), start.clone())
     let h = History.push(History.new(), first.url.clone())
@@ -162,10 +169,11 @@ fn load_target_cached(mut s: State, target: str) -> (State, Loaded) needs { std.
         cookie_secure_from_url(req_url.clone()),
         now,
     )
-    let cached = find_cache_entry(s.cache.clone(), req_url.clone())
-    let page = fetch_page_cached_with_cookie(req_url.clone(), cached, now, cookie)
+    let cached = find_cache_entry_with_cookie(s.cache.clone(), req_url.clone(), cookie.clone())
+    let page = fetch_page_cached_with_cookie(req_url.clone(), cached, now, cookie.clone())
     let final_url = final_url_from_response(page.url.clone(), req_url.clone())
-    s.cache = cache_response(s.cache.clone(), page.clone(), req_url.clone(), now)
+    // Audit R2 #11: credentialed requests never read or write the shared cache.
+    s.cache = cache_response_with_cookie(s.cache.clone(), page.clone(), req_url.clone(), now, cookie.clone())
     s.jar = apply_set_cookies(s.jar.clone(), page.set_cookie.clone(), final_url.clone(), now)
     disk_persist_state(s.clone())
     if page.error.len() > 0 {
@@ -181,7 +189,7 @@ fn load_target_cached(mut s: State, target: str) -> (State, Loaded) needs { std.
     let base_dir = materialize_base_dir(final_url.clone())
     let d = parse(page.html.clone())
     let base_href = first_base_href(d)
-    let _ = materialize_page_remote(d, final_url.clone(), base_href, base_dir.clone())
+    let _ = materialize_page_remote(d, final_url.clone(), base_href, base_dir.clone(), s.jar.clone(), now)
     let rendered = render_document(page.html, width, base_dir.clone())
     (s.clone(), Loaded {
         url: final_url.clone(),
@@ -423,12 +431,18 @@ fn browser_update(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
         Msg.Click(x, y) => {
             match s.link_at_point(x, y) {
                 .Some(href) => {
-                    match resolve_nav_strict(s.url.clone(), href) {
-                        .Some(u) => {
-                            s.history_before_pending = s.history.clone()
-                            s.pending = .Some(u)
+                    if href.starts_with("#") {
+                        jump_to_fragment(mut s, href)
+                    } else {
+                        // Audit R2 #10/#11: no `data:` into load_target, no
+                        // reload for same-document fragments.
+                        match resolve_click_nav(s.url.clone(), href) {
+                            .Some(u) => {
+                                s.history_before_pending = s.history.clone()
+                                s.pending = .Some(u)
+                            }
+                            .None => { s.status = "blocked link".clone() }
                         }
-                        .None => { s.status = "blocked link".clone() }
                     }
                 }
                 .None => { s.status = "no link here".clone() }
@@ -439,15 +453,21 @@ fn browser_update(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
             let changed = top != s.scroll
             s.scroll = top
             s.dy_carry = carry
-            if changed { s.budget = FrameBudget.invalidate(s.budget.clone()) }
-            s.needs_upload = true
+            // Audit R2 #9: a fractional wheel delta that does not move the
+            // viewport must not trigger a spurious bitmap upload.
+            if changed {
+                s.budget = FrameBudget.invalidate(s.budget.clone())
+                s.needs_upload = true
+            }
         }
         Msg.ScrollTo(top) => {
             let next = clamp_scroll(s.height, VIEW_H, top)
-            if next != s.scroll { s.budget = FrameBudget.invalidate(s.budget.clone()) }
+            if next != s.scroll {
+                s.budget = FrameBudget.invalidate(s.budget.clone())
+                s.needs_upload = true
+            }
             s.scroll = next
             s.dy_carry = 0.0
-            s.needs_upload = true
         }
         Msg.Quit => { cmds.quit() }
     }
@@ -462,35 +482,10 @@ fn flush_pending(mut s: State) needs { std.sys.Fs, std.sys.Clock, http.Client } 
         .None => return,
     }
     s.pending = .None
+    if target.starts_with("#") {
+        jump_to_fragment(mut s, target)
+        return
+    }
     navigate(mut s, target)
 }
 
-// Prints the frame-budget decisions for a representative shell session: load,
-/// two idle frames, a scroll, an idle frame, a reload and an idle frame.
-fn frame_probe() needs { std.sys.Stdio } fails { std.sys.IoError } {
-    let url = "https://example.test/page".clone()
-    let budget = FrameBudget.new()
-    // 1. First load: dirty, so it repaints.
-    let k0 = frame_key(url.clone(), 1000, 2000, 0)
-    let (budget, a0, u0) = FrameBudget.begin(budget, k0.clone())
-    // 2. Two idle frames at the same content: skipped.
-    let (budget, a1, u1) = FrameBudget.begin(budget, k0.clone())
-    let (budget, a2, u2) = FrameBudget.begin(budget, k0.clone())
-    // 3. Scroll by 400 points: the key changes, so it repaints.
-    let k1 = frame_key(url.clone(), 1000, 2000, 400)
-    let (budget, a3, u3) = FrameBudget.begin(budget, k1.clone())
-    // 4. Idle again: skipped.
-    let (budget, a4, u4) = FrameBudget.begin(budget, k1.clone())
-    // 5. Reload: invalidate forces exactly one repaint.
-    let dirty = FrameBudget.invalidate(budget.clone())
-    let (budget, a5, u5) = FrameBudget.begin(dirty, k1.clone())
-    let (budget, a6, u6) = FrameBudget.begin(budget, k1)
-    std.sys.Stdio.write_out("frame-probe: frames=${budget.frames} repaints=${budget.repaints} skipped=${budget.skipped} ratio=${budget.repaint_pct()}%\n")?
-    std.sys.Stdio.write_out("  load=${show_action(a0)} upload=${u0}\n")?
-    std.sys.Stdio.write_out("  idle1=${show_action(a1)} upload=${u1}\n")?
-    std.sys.Stdio.write_out("  idle2=${show_action(a2)} upload=${u2}\n")?
-    std.sys.Stdio.write_out("  scroll=${show_action(a3)} upload=${u3}\n")?
-    std.sys.Stdio.write_out("  idle3=${show_action(a4)} upload=${u4}\n")?
-    std.sys.Stdio.write_out("  reload=${show_action(a5)} upload=${u5}\n")?
-    std.sys.Stdio.write_out("  idle4=${show_action(a6)} upload=${u6}\n")?
-}

@@ -95,8 +95,8 @@ Not in audit #28; same criterion (no non-test caller in `blood/src/`).
 | `properties_calc_helpers.blood` | `expand_calc_four` helper (`cruor_css`), ported spec reference. |
 | `properties_shadow_parse.blood` | Border-radius / shadow value parsers and layer caps (`cruor_css`), ported spec reference. |
 | `value_mask.blood` | Computed `mask-image` layer values (`cruor_css`), CSS Masking 1 reference. |
-| `sandbox_launch.blood` | `cruor_sandbox` launcher API; returns `Unsupported` until FFI process isolation exists (audit #33). |
-| `sandbox_linux_decision.blood` | Pure Linux Landlock decision helpers; ABI types blocked by FFI. |
+| `sandbox_launch.blood` | Pure `cruor_sandbox` launcher API (mode tokens, policy env); the real headless enforcement now goes through `ui.Landlock` / `sandbox_linux.c` (#33), while `--ui` stays unsandboxed. |
+| `sandbox_linux_decision.blood` | Pure Linux Landlock decision helpers; ABI types now available via the `ui.Landlock` FFI (#33). |
 | `sandbox_macos_sbpl.blood` | Pure macOS Seatbelt SBPL profile builder; `sandbox-exec` spawn blocked by FFI. |
 | `core_terminal_text.blood` | Terminal-escape sanitizer (issue #2309); security filter reference. |
 

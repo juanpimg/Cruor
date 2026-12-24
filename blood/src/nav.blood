@@ -23,6 +23,8 @@ pub struct FetchedPage {
     pub set_cookie: Vec<str>,
     /// True when the body came from the cache (a fresh hit or a 304 revalidation).
     pub from_cache: bool,
+    /// `Vary: *` or Vary on credentials: response must never be cached (RFC 9111 §4.1).
+    pub vary_star: bool = false,
 }
 
 /// Whether `flag` appears in CLI `args` (e.g. `--allow-private-ips`).
@@ -189,10 +191,23 @@ fn nav_with_header(req: http.ClientRequest, name: str, value: str) -> http.Clien
     try { tagged.with_header(name, value)? } catch { _ => req.clone() }
 }
 
-fn nav_response_headers(h: http.ClientHeaders) -> (str, str, str, Vec<str>) {
+/// True when `Vary` makes a response non-cacheable in our shared cache:
+/// `Vary: *`, or Vary on `Cookie`/`Authorization` (audit R2 #11).
+pub fn nav_vary_uncacheable(vary: str) -> bool {
+    let v = nav_ascii_lower(vary.trim())
+    if v.len() == 0 { return false }
+    for raw in v.split(",") {
+        let p = raw.trim().clone()
+        if p == "*" || p == "cookie" || p == "authorization" { return true }
+    }
+    false
+}
+
+fn nav_response_headers(h: http.ClientHeaders) -> (str, str, str, Vec<str>, bool) {
     let etag = header_or_empty(h.clone(), "ETag")
     let cc = header_or_empty(h.clone(), "Cache-Control")
     let lm = header_or_empty(h.clone(), "Last-Modified")
+    let vary = nav_vary_uncacheable(header_or_empty(h.clone(), "Vary"))
     // RFC 6265 §3: keep every Set-Cookie header, not just the first one.
     let sc: Vec<str> = []
     for value in h.get_all("Set-Cookie") {
@@ -201,7 +216,7 @@ fn nav_response_headers(h: http.ClientHeaders) -> (str, str, str, Vec<str>) {
             sc.push(cookie.clone())
         }
     }
-    (etag, cc, lm, sc)
+    (etag, cc, lm, sc, vary)
 }
 
 /// Fetches `url` with redirects, sending `Cookie` when `cookie` is non-empty
@@ -236,8 +251,8 @@ pub fn fetch_page_with_cookie(url: str, cookie: str) -> FetchedPage needs { http
     if html.len() == 0 {
         return fetched_error(final_url, 200, "undecodable body")
     }
-    let (etag, cc, lm, sc) = nav_response_headers(resp.headers.clone())
-    FetchedPage { url: final_url, html, status: 200, error: "", etag, cache_control: cc, last_modified: lm, set_cookie: sc, from_cache: false }
+    let (etag, cc, lm, sc, vary) = nav_response_headers(resp.headers.clone())
+    FetchedPage { url: final_url, html, status: 200, error: "", etag, cache_control: cc, last_modified: lm, set_cookie: sc, from_cache: false, vary_star: vary }
 }
 
 /// Thin wrapper over `fetch_page_with_cookie` for callers without cookies.
@@ -303,17 +318,21 @@ fn header_or_empty(h: http.ClientHeaders, name: str) -> str {
 /// `304` answers from the cache with status 200 (RFC 9111 §4.3.4), a `200`
 /// replaces the entry. Freshness is decided by `http_cache.entry_fresh`, so a
 /// still-fresh body is served without any network round trip. A cached entry is
-/// never reused when `e.url != target`, when `e.no_store` is set, or when a 304
-/// arrived at a different final URL than the requested one.
+/// never reused when `e.url != target`, when `e.no_store` or `e.vary_star` is
+/// set, when `cookie` is non-empty (audit R2 #11: no cross-credential reuse),
+/// or when a 304 arrived at a different final URL than the requested one.
 pub fn fetch_page_cached_with_cookie(url: str, cached: Option<CacheEntry>, now: u64, cookie: str) -> FetchedPage needs { http.Client } {
     let target = url.trim().clone()
     if !is_navigable_url(target) {
         return fetched_error(target, 0, "not an http(s) url")
     }
+    // Credentialed requests never read the shared cache, neither fresh hits nor
+    // conditional revalidation, so a response for one user cannot leak to another.
+    let usable: Option<CacheEntry> = if cookie.len() > 0 { .None } else { cached.clone() }
     // Fresh entry: no request at all. RFC 9111 §3: no-store is never reusable.
-    match cached {
+    match usable {
         .Some(e) => {
-            if e.url == target && !e.no_store && entry_fresh(e.clone(), now) {
+            if e.url == target && !e.no_store && !e.vary_star && entry_fresh(e.clone(), now) {
                 let html = try { std.text.from_utf8(e.body.clone())? } catch { std.Malformed { .. } => "" }
                 return FetchedPage {
                     url: target, html, status: 200, error: "", etag: e.etag.clone(),
@@ -328,9 +347,9 @@ pub fn fetch_page_cached_with_cookie(url: str, cached: Option<CacheEntry>, now: 
         .with_timeout(nav_timeout())
         .with_max_response_bytes(NAV_MAX_HTML_BYTES)
     let req = base_req
-    match cached {
+    match usable {
         .Some(e) => {
-            if e.url == target && !e.no_store {
+            if e.url == target && !e.no_store && !e.vary_star {
                 let etag = conditional_etag(e.clone())
                 if etag.len() > 0 {
                     req = nav_with_header(req.clone(), "If-None-Match", etag)
@@ -353,21 +372,22 @@ pub fn fetch_page_cached_with_cookie(url: str, cached: Option<CacheEntry>, now: 
     }
     let final_url = nav_final_url(resp.url.clone(), target.clone())
     if revalidated(resp.status.to_u64()) {
-        let reusable = match cached {
-            .Some(e) => e.url == target && !e.no_store && final_url == target,
+        let reusable = match usable {
+            .Some(e) => e.url == target && !e.no_store && !e.vary_star && final_url == target,
             .None => false,
         }
         if reusable {
-            match cached {
+            match usable {
                 .Some(e) => {
-                    let (etag, cc, lm, sc) = nav_response_headers(resp.headers.clone())
+                    let (etag, cc, lm, sc, vary) = nav_response_headers(resp.headers.clone())
                     let html = try { std.text.from_utf8(e.body.clone())? } catch { std.Malformed { .. } => "" }
                     let use_etag = if etag.len() > 0 { etag } else { e.etag.clone() }
                     let use_cc = if cc.len() > 0 { cc } else { "max-age=${e.max_age}".clone() }
                     let use_lm = if lm.len() > 0 { lm } else { e.last_modified.clone() }
                     return FetchedPage {
                         url: final_url, html, status: 200, error: "", etag: use_etag,
-                        cache_control: use_cc, last_modified: use_lm, set_cookie: sc, from_cache: true,
+                        cache_control: use_cc, last_modified: use_lm, set_cookie: sc,
+                        from_cache: true, vary_star: vary,
                     }
                 }
                 .None => {}
@@ -387,8 +407,8 @@ pub fn fetch_page_cached_with_cookie(url: str, cached: Option<CacheEntry>, now: 
     if html.len() == 0 {
         return fetched_error(final_url, 200, "undecodable body")
     }
-    let (etag, cc, lm, sc) = nav_response_headers(resp.headers.clone())
-    FetchedPage { url: final_url, html, status: 200, error: "", etag, cache_control: cc, last_modified: lm, set_cookie: sc, from_cache: false }
+    let (etag, cc, lm, sc, vary) = nav_response_headers(resp.headers.clone())
+    FetchedPage { url: final_url, html, status: 200, error: "", etag, cache_control: cc, last_modified: lm, set_cookie: sc, from_cache: false, vary_star: vary }
 }
 
 /// Thin wrapper over `fetch_page_cached_with_cookie` for callers without cookies.

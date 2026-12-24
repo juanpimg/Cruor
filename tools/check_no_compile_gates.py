@@ -56,9 +56,10 @@ HISTORICAL_GATES: dict[str, str] = {
 # #2446: derive the test list from the filesystem so a new pure-Python test
 # cannot silently escape the aggregate gate. Every exclusion must have a reason.
 EXCLUDED_TEST_MODULES = {
-    "test_check_no_compile_gates": "its CLI test re-runs every gate (recursion)",
     "test_inspector": "CLI tool with argparse subcommands, not a unittest module",
 }
+# test_check_no_compile_gates IS included: its CLI tests mock gate execution,
+# so they verify the runner without re-executing any gate (no recursion).
 # Unit tests of the historical gates above and of Rust-era CI/workflows/docs.
 HISTORICAL_TEST_MODULES: dict[str, str] = {
     "test_audit_coverage": "Rust coverage ledger and cargo-fuzz corpus",

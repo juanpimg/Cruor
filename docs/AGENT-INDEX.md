@@ -8,9 +8,11 @@
 > [`docs/blood-port/AUDIT-2026-12-24.md`](blood-port/AUDIT-2026-12-24.md),
 > [`REMEDIATION-PLAN.md`](blood-port/REMEDIATION-PLAN.md),
 > [`BROWSER-ROADMAP.md`](blood-port/BROWSER-ROADMAP.md),
-> [`H5-PARITY.md`](blood-port/H5-PARITY.md) (85.76 fixtures, 79.48 sitios),
+> [`H5-PARITY.md`](blood-port/H5-PARITY.md) (93.41 fixtures, 83.32 sitios; H5
+> cerrado con re-escopo ≥ 93 / ≥ 83, H6 cerrado),
 > [`H6-CACHE-COOKIES-FRAMES.md`](blood-port/H6-CACHE-COOKIES-FRAMES.md) y
-> [`README.md`](../README.md) (**sin sandbox del renderer**, #33).
+> [`README.md`](../README.md) (**Landlock enforced en el renderer headless**,
+> `--ui` sin sandbox, #33).
 > Gates vigentes: `cd blood && tools/blood1 check|test|build` y
 > `tools/check_sizes.sh ../blood/src`.
 

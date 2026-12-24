@@ -1,11 +1,91 @@
 namespace cruor_sandbox
 
-// Native Landlock FFI backend (#33), implemented in
+// Native Landlock FFI backend (#33, audit R2 #1/#2), implemented in
 // `third_party/ui/linux/sandbox_linux.c` and registered in `package.blood`.
 // Deny-by-default filesystem isolation for the renderer: only the paths
-// explicitly allowed by SandboxPolicy remain accessible.
-/// Encodes one path entry for the Landlock FFI buffer.
-fn landlock_entry(flags: u8, path: str, mut out: Vec<u8>) -> Vec<u8> {
+// explicitly allowed by SandboxPolicy remain accessible. Fails closed: an
+// unavailable kernel or any rejected path aborts the render instead of
+// continuing unsandboxed.
+
+/// Number of non-empty segments of an absolute path ("/a/b" -> 2).
+pub fn sandbox_abs_depth(path: str) -> u64 {
+    let n: u64 = 0
+    for seg in path.split("/") {
+        if seg.len() > 0 && seg != "." && seg != ".." { n += 1 }
+    }
+    n
+}
+
+/// Directory of `path`, resolving an empty directory (a bare filename such as
+/// "page.html") to "." so `open("")` can never happen.
+pub fn sandbox_dir_or_dot(path: str) -> str {
+    let d = cruor.dir_name(path.trim())
+    if d.len() == 0 { ".".clone() } else { d }
+}
+
+/// Deepest ancestor of the absolute directory `path` with at least two levels
+/// below "/"; returns "." when `path` is too shallow (including "/").
+/// Never grants "/" or a single top-level directory such as "/a".
+pub fn sandbox_abs_two_levels(path: str) -> str {
+    let parts: Vec<str> = []
+    for seg in path.split("/") {
+        if seg.len() > 0 && seg != "." && seg != ".." { parts.push(seg.clone()) }
+    }
+    if parts.len() < 2 { return ".".clone() }
+    "/${parts[0]}/${parts[1]}".clone()
+}
+
+/// Clamps `cruor.resource_root(dir_name(path))` so it never returns "/",
+/// never ascends above "." for relative paths, and never grants fewer than two
+/// directory levels for absolute paths (audit R2 #1).
+pub fn sandbox_safe_resource_root(path: str) -> str {
+    let d = sandbox_dir_or_dot(path)
+    if d == "/" { return ".".clone() }
+    let cand = cruor.resource_root(d.clone())
+    if d.starts_with("/") {
+        if cand.len() > 0 && cand != "/" && sandbox_abs_depth(cand.clone()) >= 2 {
+            return cand
+        }
+        sandbox_abs_two_levels(d)
+    } else {
+        // Relative input paths may legitimately start with `..` (e.g.
+        // `../tests/fixtures/...`); allow up to two leading parents, never more.
+        if cand.len() == 0 || cand.starts_with("/")
+            || sandbox_parent_count(cand.clone()) > sandbox_parent_count(d.clone()) {
+            "."
+        } else {
+            cand
+        }
+    }
+}
+
+/// Number of leading `../` segments in a relative path.
+pub fn sandbox_parent_count(path: str) -> u64 {
+    let n: u64 = 0
+    let rest = path.trim().clone()
+    while rest.starts_with("../") {
+        n += 1
+        rest = rest[3..rest.len()].clone()
+    }
+    if rest == ".." { n + 1 } else { n }
+}
+
+/// Whether a path is safe to hand to the Landlock FFI buffer.
+/// Rejects empty, "..", "/" and relative paths ascending more than two levels;
+/// accepts "." (current working directory) and up to `../../` for relative
+/// document paths such as `../tests/fixtures/...` (audit R2 #1).
+pub fn landlock_path_ok(path: str) -> bool {
+    let p = path.trim()
+    if p.len() == 0 || p == ".." || p == "/" { return false }
+    if p == "." { return true }
+    if p.ends_with("/..") || p == ".." { return false }
+    sandbox_parent_count(p) <= 2
+}
+
+/// Encodes one path entry for the Landlock FFI buffer. Invalid paths are
+/// skipped rather than poisoning the buffer with an empty NUL record.
+pub fn landlock_entry(flags: u8, path: str, mut out: Vec<u8>) -> Vec<u8> {
+    if !landlock_path_ok(path) { return out.clone() }
     out.push(flags)
     for b in std.bytes.of_str(path) {
         out.push(b)
@@ -14,43 +94,50 @@ fn landlock_entry(flags: u8, path: str, mut out: Vec<u8>) -> Vec<u8> {
     out.clone()
 }
 
-/// Applies `policy` to the current process via Landlock.
-///
-/// Returns `.Ok(SandboxMode.Landlock)` when a kernel domain was actually
-/// installed, `.Ok(SandboxMode.Unsupported)` when Landlock is unavailable,
-/// and `.Err(...)` when the policy could not be applied (fail-closed).
-pub fn apply_sandbox_enforced(policy: SandboxPolicy) -> Result<SandboxMode, SandboxError> needs { ui.Landlock } {
-    let version = ui.Landlock.version()
-    if version == 0 {
-        return .Ok(SandboxMode.Unsupported)
-    }
+/// Encodes the full read/write policy into the C backend's record buffer.
+/// Returns an empty buffer when any path is unusable, so enforcement fails
+/// closed instead of installing a partial domain.
+pub fn landlock_encode_policy(policy: SandboxPolicy) -> Vec<u8> {
     let buf: Vec<u8> = []
     for p in policy.read_paths.view_of() {
+        if !landlock_path_ok(p.clone()) { return [] }
         buf = landlock_entry(0u8, p.clone(), mut buf)
     }
     for p in policy.write_paths.view_of() {
+        if !landlock_path_ok(p.clone()) { return [] }
         buf = landlock_entry(1u8, p.clone(), mut buf)
+    }
+    buf
+}
+
+/// Applies `policy` to the current process via Landlock.
+///
+/// Returns `.Ok(SandboxMode.Enforced)` when a kernel domain was actually
+/// installed, and `.Err(...)` when Landlock is unavailable or the ruleset
+/// could not be applied: the caller must abort rather than run unsandboxed.
+pub fn apply_sandbox_enforced(policy: SandboxPolicy) -> Result<SandboxMode, SandboxError> needs { ui.Landlock } {
+    let version = ui.Landlock.version()
+    if version == 0 {
+        return .Err(SandboxError.new("landlock unavailable; refusing unsandboxed render"))
+    }
+    let buf = landlock_encode_policy(policy)
+    if buf.len() == 0 {
+        return .Err(SandboxError.new("landlock policy has no usable paths"))
     }
     let net: u64 = if policy.allow_network { 1u64 } else { 0u64 }
     let rc = ui.Landlock.apply(version, buf.view_of(), net)
     if rc > 0 { return .Ok(SandboxMode.Enforced) }
-    if rc == 0 { return .Ok(SandboxMode.Unsupported) }
     .Err(SandboxError.new("landlock ruleset could not be applied"))
 }
 
 /// Applies deny-by-default filesystem isolation for a headless render job:
-/// read-only document directory, writable output directory and `.cruor-data`.
-/// Prints the resulting mode to stderr and returns it.
-pub fn apply_headless_sandbox(in_path: str, out_path: str) -> SandboxMode needs { ui.Landlock, std.sys.Stdio } {
+/// clamped read-only document root, writable output directory and `.cruor-data`.
+/// Returns `.Err` on any failure so `cruor.main` aborts before rendering.
+pub fn apply_headless_sandbox(in_path: str, out_path: str) -> Result<SandboxMode, SandboxError> needs { ui.Landlock, std.sys.Stdio } {
     let pol = SandboxPolicy.default()
-        // Stylesheet-relative `../../assets/...` reads stay within the
-        // engine's two-level resource_root confinement.
-        .read_only(cruor.resource_root(cruor.dir_name(in_path.clone())))
-        .read_write(cruor.dir_name(out_path.clone()))
-    let mode = match apply_sandbox_enforced(pol) {
-        .Ok(m) => m,
-        .Err(_) => SandboxMode.Unsupported,
-    }
+        .read_only(sandbox_safe_resource_root(in_path.clone()))
+        .read_write(sandbox_dir_or_dot(out_path.clone()))
+    let mode = apply_sandbox_enforced(pol)?
     std.sys.Stdio.eprintln("landlock: ${mode.as_str()}")
-    mode
+    .Ok(mode)
 }

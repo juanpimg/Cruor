@@ -51,13 +51,15 @@ fn owned_bytes(data: [u8]) -> Vec<u8> {
     out
 }
 
-/// Fetches `url` (following redirects) and returns at most `max_bytes` of a
-/// 2xx body. Any failure returns no bytes; it never traps.
-pub fn fetch_remote_bytes(url: str, max_bytes: u64) -> Vec<u8> needs { http.Client } {
+/// Fetches `url` (following redirects) with an optional `Cookie` request
+/// header (audit R2 #17) and returns at most `max_bytes` of a 2xx body.
+/// Any failure returns no bytes; it never traps.
+pub fn fetch_remote_bytes_with_cookie(url: str, max_bytes: u64, cookie: str) -> Vec<u8> needs { http.Client } {
     let empty: Vec<u8> = []
-    let req = http.ClientRequest.get(url.clone())
+    let base = http.ClientRequest.get(url.clone())
         .with_timeout(remote_timeout())
         .with_max_response_bytes(max_bytes)
+    let req = nav_with_header(base, "Cookie", cookie)
     let resp = try {
         http.execute_with_redirects(req, remote_redirects())?
     } catch {
@@ -65,6 +67,11 @@ pub fn fetch_remote_bytes(url: str, max_bytes: u64) -> Vec<u8> needs { http.Clie
     }
     if resp.status < 200 || resp.status >= 300 { return empty }
     owned_bytes(http.ClientResponse.bytes(resp))
+}
+
+/// Fetches `url` without credentials.
+pub fn fetch_remote_bytes(url: str, max_bytes: u64) -> Vec<u8> needs { http.Client } {
+    fetch_remote_bytes_with_cookie(url, max_bytes, "".clone())
 }
 
 /// Text form of `fetch_remote_bytes`; "" on failure or invalid UTF-8.
@@ -81,33 +88,56 @@ fn rel_is_stylesheet(rel: str) -> bool {
     false
 }
 
-/// Existence-only check: core loaders have no std.sys.Clock capability, so
-/// TTL enforcement is delegated to callers using `cache_entry_fresh` on the
-/// entry's mtime (or `std.sys.Fs.remove` to evict stale entries). Read size is
-/// capped by resource.blood's RESOURCE_MAX_BYTES.
-fn is_cached(base: str, reference: str) -> bool needs { std.sys.Fs } {
-    try { std.sys.Fs.exists(remote_cache_path(base, reference))? } catch { std.sys.IoError { .. } => false }
+/// Sidecar storing the epoch-seconds timestamp of a cached subresource;
+/// `std.sys.Stat` has no mtime, so freshness is tracked explicitly (R2 #17).
+pub fn remote_stamp_path(cache_path: str) -> str {
+    "${cache_path}.ts".clone()
 }
 
-fn cache_remote(base: str, reference: str, max_bytes: u64) -> bool needs { std.sys.Fs, http.Client } {
+pub fn remote_stamp_read(cache_path: str) -> u64 needs { std.sys.Fs } {
+    let text = try { std.sys.Fs.read_text(remote_stamp_path(cache_path))? } catch {
+        std.sys.IoError { .. } => "",
+        std.Malformed { .. } => "",
+    }
+    let parsed: Option<u64> = try std.num.parse_u64(text.trim())
+    parsed ?? 0
+}
+
+pub fn remote_stamp_write(cache_path: str, now: u64) -> bool needs { std.sys.Fs } {
+    let text = ""
+    std.text.push_u64(mut text, now)
+    let ok = try {
+        std.sys.Fs.write(remote_stamp_path(cache_path), std.bytes.of_str(text))?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    ok
+}
+
+fn cache_remote(base: str, reference: str, max_bytes: u64, now: u64) -> bool needs { std.sys.Fs, http.Client } {
     if !is_remote_ref(reference) { return false }
-    if is_cached(base, reference) { return true }
+    let path = remote_cache_path(base, reference)
+    // Audit R2 #17: no re-fetch while the cached body is fresh (TTL 300s).
+    let stored_at = remote_stamp_read(path.clone())
+    if now > 0 && stored_at > 0 && cache_entry_fresh(stored_at, now, REMOTE_CACHE_TTL_SECS)
+        && (try { std.sys.Fs.exists(path.clone())? } catch { std.sys.IoError { .. } => false }) {
+        return true
+    }
     let bytes = fetch_remote_bytes(reference.trim(), max_bytes)
     if bytes.len() == 0 { return false }
-    let path = remote_cache_path(base, reference)
     try {
         std.sys.Fs.make_dir_all(join_path(base, REMOTE_CACHE_DIR))?
-        std.sys.Fs.write(path, bytes)?
+        std.sys.Fs.write(path.clone(), bytes)?
+        if now > 0 { let _ = remote_stamp_write(path, now) }
         true
     } catch {
         std.sys.IoError { .. } => false,
     }
 }
 
-/// Fetches every remote <link rel=stylesheet href> and <img src> of the
-/// document into the cache under `base`, returning how many distinct
-/// references now resolve locally. Failures are skipped silently.
-pub fn materialize_remote(d: Dom, base: str) -> u64 needs { std.sys.Fs, http.Client } {
+/// Like `materialize_remote`, with a wall-clock `now` for TTL enforcement.
+pub fn materialize_remote_at(d: Dom, base: str, now: u64) -> u64 needs { std.sys.Fs, http.Client } {
     let seen = Map.new<str, bool>()
     let saved: u64 = 0
     for i in 0..d.len() {
@@ -125,7 +155,16 @@ pub fn materialize_remote(d: Dom, base: str) -> u64 needs { std.sys.Fs, http.Cli
         if !is_remote_ref(reference) { continue }
         if seen.contains(reference) { continue }
         seen.insert(reference.clone(), true)
-        if cache_remote(base, reference, max_bytes) { saved += 1 }
+        if cache_remote(base, reference, max_bytes, now) { saved += 1 }
     }
     saved
+}
+
+/// Fetches every remote <link rel=stylesheet href> and <img src> of the
+/// document into the cache under `base`, returning how many distinct
+/// references now resolve locally. Failures are skipped silently.
+/// Without a clock (`now = 0`), existing cache files are re-fetched so the
+/// legacy callers keep their previous behavior.
+pub fn materialize_remote(d: Dom, base: str) -> u64 needs { std.sys.Fs, http.Client } {
+    materialize_remote_at(d, base, 0)
 }

@@ -60,13 +60,17 @@ Archivos: `package.blood`, `src/display_geometry.blood`,
 - [ ] **#32** Quitar `cruor_render_html_to_png` de `ffi.symbols` (sin `@export`)
       o restaurar el export; validar `index == 0 || index > u32::MAX` en los
       constructores exportados.
-- [ ] **#33** `src/sandbox_launch.blood`: aviso explícito de no aplicación;
-      capear `Vec.with_capacity(count)` y rechazar claves duplicadas en `lookup`.
-      Documentar «sin sandbox del renderer» en la cabecera de `README.md`.
+- [x] **#33** `src/sandbox_launch.blood`: aviso explícito de no aplicación en
+      `--ui`; capear `Vec.with_capacity(count)` y rechazar claves duplicadas en
+      `lookup`. Landlock FFI enforced en el renderer headless; documentado en la
+      cabecera de `README.md` (`--ui` sin sandbox).
 - [ ] **#34** `third_party/ui/package.blood`: enumerar símbolos exactos en vez
       de wildcards, `-I` dentro del paquete, añadir `-Wl,-z,relro,-z,now`
       `-fstack-protector-strong`, y registrar hash de `libwgpu_native.so`.
-- [ ] **#6b** `package.blood`: quitar `.Process` del `Dep http`.
+- [ ] **#6b** `package.blood`: quitar `.Process` del `Dep http` — **BLOQUEADO**
+      por la comprobación de capabilities de `package.lock` (el intento previo
+      de eliminarlo rompió el grafo de permisos; requiere regenerar/actualizar
+      `package.lock` en una PR dedicada).
 
 ---
 
@@ -84,17 +88,20 @@ Archivos: `.github/workflows/docs.yml` (o nuevo `.github/workflows/blood.yml`).
       `selector_complex.blood` 604, `builtins.blood` 597,
       `selector_compound.blood` 588, `lexer.blood` 568,
       `layout_inline.blood` 512, `properties_gradient_parse.blood` 521).
-- [ ] **#4c** Añadir workflow de release que produzca el tarball que consumen
-      `aur.yml`, `flatpak.yml` y `packaging/`.
+- [x] **#4c** `.github/workflows/release.yml` produce
+      `cruor-<tag>-x86_64-unknown-linux-gnu.tar.gz` y `.sha256` desde
+      `cd blood && tools/blood1 build -o out`, con los nombres que consumen
+      `aur.yml` y `flatpak.yml`.
 
 ### WS-2.2 — Cifras y docs verdaderas
 Archivos: `README.md`, `AGENTS.md`, `CONTRIBUTING.md`, `PROGRESS.md`,
 `docs/blood-port/BROWSER-ROADMAP.md`, `FULL-REPLACEMENT-PLAN.md`,
 `ORCHESTRATION-PLAN.md`, `docs/AGENT-INDEX.md`, `docs/AI-QUICKSTART.md`.
 
-- [ ] **#31** Sustituir 1895/1905 por el recuento real tras cada ola; quitar
-      «HTML5 100 % / gate PASS» de la cabecera; citar `H5-PARITY.md`
-      (85.76 fixtures, 79.48 sitios) y `H6-CACHE-COOKIES-FRAMES.md`.
+- [x] **#31** Sustituir 1895/1905 por el recuento real tras cada ola (2072/2072);
+      quitar «HTML5 100 % / gate PASS» de la cabecera; citar `H5-PARITY.md`
+      (93.41 fixtures, 83.32 sitios; H5 cerrado con re-escopo) y
+      `H6-CACHE-COOKIES-FRAMES.md` (H6 cerrado).
 - [ ] **#31b** `AGENTS.md`: arreglar rutas tras `cd blood` (`../tools/...`),
       eliminar menciones a `docs/GAPS.md`/`ROADMAP.md` y `#![forbid(unsafe_code)]`.
 - [ ] **#30** Marcar como históricos los scripts Python que dependen de
@@ -232,9 +239,11 @@ Archivos: `src/html.blood`, `src/html_helpers.blood`, `src/html_entities.blood`,
 - [ ] **#38** Podar 25 cachés `lanes/*/.blood/` (229 MB), `incubator/`
       duplicado y 40 lanes históricas; documentar `libwgpu_native.so` como
       binario opcional de escritorio.
-- [ ] **#30b** `python3 tools/check_no_compile_gates.py` → 58/58 o reducir el
-      conjunto a los gates vigentes.
-- [ ] **#31c** `tools/check_docs_links.py` incluir `AGENTS.md` y `PROGRESS.md`.
+- [x] **#30b** `python3 tools/check_no_compile_gates.py` → **46/46 activos**,
+      14 gates históricos de Rust excluidos en `HISTORICAL_GATES`; `.github/workflows/docs.yml`
+      ejecuta `--ci` (incluye `native_hashes`).
+- [x] **#31c** `tools/check_docs_links.py` incluye `AGENTS.md` y `PROGRESS.md`
+      en `ROOT_DOCS`.
 
 ---
 
@@ -242,9 +251,10 @@ Archivos: `src/html.blood`, `src/html_helpers.blood`, `src/html_entities.blood`,
 
 ```
 cd blood
-BLOOD_CC=/home/jp/.cache/cruor-deps/clang-wrap tools/blood1 check
-BLOOD_CC=/home/jp/.cache/cruor-deps/clang-wrap tools/blood1 test
-BLOOD_CC=/home/jp/.cache/cruor-deps/clang-wrap tools/blood1 build
+# BLOOD_CC se respeta del entorno; sustituye el placeholder por tu wrapper local
+BLOOD_CC="${BLOOD_CC:-/ruta/al/clang-wrap}" tools/blood1 check
+BLOOD_CC="${BLOOD_CC:-/ruta/al/clang-wrap}" tools/blood1 test
+BLOOD_CC="${BLOOD_CC:-/ruta/al/clang-wrap}" tools/blood1 build
 tools/check_sizes.sh blood/src
 cd ..
 python3 tools/check_docs_links.py

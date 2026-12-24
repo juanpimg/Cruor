@@ -12,14 +12,15 @@ El motor es **100 % Blood** (sin Rust activo; el árbol Rust está retirado en
 `docs/blood-port/REMEDIATION-PLAN.md`, con la auditoría en
 `docs/blood-port/AUDIT-2026-12-24.md`, la paridad medida en
 `docs/blood-port/H5-PARITY.md` y el estado de H6 en
-`docs/blood-port/H6-CACHE-COOKIES-FRAMES.md`. `README.md` declara **sin sandbox
-del renderer** (#33).
+`docs/blood-port/H6-CACHE-COOKIES-FRAMES.md`. `README.md` declara **Landlock
+enforced en el renderer headless** (#33); el shell `--ui` sigue sin sandbox.
 
 - **Los documentos de `docs/superpowers/` y `docs/AGENT-INDEX.md` son históricos
   (etapa Rust)**: conservan la barra de producción del spec §2 como referencia,
   pero ninguna cifra suya describe hoy el motor Blood. Los números publicados
   sobre Blood son **medidos** (H5-PARITY.md, H6-CACHE-COOKIES-FRAMES.md), nunca
-  planeados; H5 y H6 siguen abiertos.
+  planeados: **93.41 fixtures / 83.32 sitios reales**, H5 **CERRADO CON
+  RE-ESCOPO** (≥ 93 / ≥ 83) y H6 **CERRADO**.
 - Los hitos **M0–M12** son **dependencias lógicas, sin fechas**. Un hito se
   cierra cuando su barra de aceptación está verde; otro puede empezar antes
   solo si no comparte archivos y su barra no depende del anterior.
@@ -59,9 +60,11 @@ del renderer** (#33).
 - **Cero dependencias que implementen parseo HTML/CSS, layout o pintado**: todo
   se escribe en Blood sobre `std`; solo se permiten dependencias de bajo nivel
   (`pkg/http`, `pkg/ui`, `wgpu-native`), documentadas en `docs/ARCHITECTURE.md`.
-- **Sin sandbox del renderer** (#33): `src/sandbox_launch.blood` devuelve
-  `Unsupported`; está documentado en la cabecera de `README.md` y no se anuncia
-  aislamiento que no existe.
+- **Sandbox del renderer** (#33): Landlock (ABI V11) está **enforced** en el
+  renderer headless vía `third_party/ui/linux/sandbox_linux.c`
+  (`ui.Landlock`, `cruor_sandbox.apply_headless_sandbox`); el shell `--ui` de un
+  solo proceso no aplica Landlock (Wayland/GPU/fuentes). No se anuncia
+  aislamiento donde no existe.
 - Cero dependencias circulares entre módulos del DAG. Un edge nuevo requiere PR
   de arquitectura + actualización del DAG.
 
@@ -111,7 +114,7 @@ Prohibiciones clave:
     tools/blood1 build -o out
     tools/check_sizes.sh ../blood/src
     python3 ../tools/check_docs_links.py
-    python3 ../tools/check_no_compile_gates.py   # gates puros Python; 41/58, ver #30
+    python3 ../tools/check_no_compile_gates.py   # gates puros Python; 46/46 activos, 14 históricos (#30)
 Cero advertencias. Reporta cada comando con su código de salida. Nunca digas
 "verde" sin salida pegada. Desde `cd blood`, los scripts Python de la raíz del
 repo se invocan con `../tools/...` (no existen en `blood/tools/`).
@@ -149,8 +152,8 @@ caché/cookies/frames, usa los probes `--cache-probe` y `--frame-probe` de
 - Si el arreglo cruza capas, requiere PR de arquitectura y actualización del
   DAG (§3); no lo agrupes con otros cambios.
 - Con el disco justo, `python3 ../tools/check_no_compile_gates.py` ejecuta los
-  gates puros Python sin invocar `tools/blood1` (41/58 en verde; los 17 restantes
-  fallan por artefactos Rust retirados, #30).
+  gates puros Python sin invocar `tools/blood1` (46/46 activos en verde; los 14
+  gates históricos de Rust están excluidos en `HISTORICAL_GATES`, #30).
 
 ## 9. Recursos de Blood (todos los agentes)
 
@@ -172,7 +175,8 @@ caché/cookies/frames, usa los probes `--cache-probe` y `--frame-probe` de
 - **Tiradas largas, una compilación final**: escribe varios módulos y sus tests,
   y compila al cerrar el batch.
 - **UI de escritorio**: requiere el wrapper de clang que habilita el ensamblador
-  GNU y `libwgpu_native`:
-  `BLOOD_CC=/home/jp/.cache/cruor-deps/clang-wrap tools/blood1 build`.
+  GNU y `libwgpu_native` (define `BLOOD_CC` en tu entorno o sustituye el
+  placeholder por la ruta local del wrapper):
+  `BLOOD_CC="${BLOOD_CC:-/ruta/al/clang-wrap}" tools/blood1 build`.
 - **Almacenes bajo `/home`** (`~/.cache/blood`), nunca en `/tmp` (tmpfs de RAM).
 

@@ -32,6 +32,8 @@ pub struct CacheEntry {
     pub no_store: bool,
     /// `no-cache`: keep the body but always revalidate.
     pub no_cache: bool,
+    /// `Vary: *` (or Vary on credentials): never reusable (RFC 9111 §4.1).
+    pub vary_star: bool = false,
 }
 
 /// Whether a stored entry can be served without asking the server.
@@ -148,4 +150,35 @@ pub fn evict_to_fit(entries: Vec<CacheEntry>, max_bytes: u64, max_entries: u64) 
         let _ = try out.remove(0)
     }
     out
+}
+
+/// Exercises the real fetch path twice against `target`, printing what the
+/// server answered and whether the second request revalidated the cache.
+/// Moved here from ui.blood to keep the shell module within its size budget.
+pub fn cache_probe(target: str) -> () needs { http.Client, std.sys.Stdio, std.sys.Clock } fails { std.sys.IoError } {
+    let now: u64 = wall_secs()
+    let first = fetch_page_cached_with_cookie(target.clone(), .None, now, "".clone())
+    std.sys.Stdio.write_out("first:  status=${first.status} from_cache=${first.from_cache} bytes=${first.html.len()} etag=${first.etag} cc=${first.cache_control}\n")?
+    if first.status != 200 { return }
+    let (max_age, _, _) = freshness_from_headers(first.cache_control.clone(), "".clone(), now)
+    let entry = CacheEntry {
+        url: final_url_from_response(first.url.clone(), target.clone()),
+        etag: first.etag.clone(),
+        last_modified: first.last_modified.clone(),
+        body: std.bytes.of_str(first.html.clone()),
+        stored_at: now,
+        max_age,
+        no_store: false,
+        no_cache: false,
+    }
+    // A fresh entry must not hit the network at all.
+    let second = fetch_page_cached_with_cookie(target.clone(), .Some(entry.clone()), now + 1, "".clone())
+    std.sys.Stdio.write_out("fresh:  status=${second.status} from_cache=${second.from_cache} bytes=${second.html.len()}\n")?
+    // A stale entry must revalidate; a 304 keeps the cached body.
+    let stale = CacheEntry { url: entry.url.clone(), etag: entry.etag.clone(),
+        last_modified: entry.last_modified.clone(), body: entry.body.clone(), stored_at: now,
+        max_age: 0, no_store: false, no_cache: false }
+    let third = fetch_page_cached_with_cookie(target.clone(), .Some(stale), now, "".clone())
+    let verdict = if third.from_cache { "cache hit (304)" } else { "fresh body (200)" }
+    std.sys.Stdio.write_out("stale:  status=${third.status} ${verdict} bytes=${third.html.len()}\n")?
 }

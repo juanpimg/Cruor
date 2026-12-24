@@ -7,8 +7,11 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import re
 import sys
 from pathlib import Path
+
+SHA256_HEX = re.compile(r"^[0-9a-f]{64}$")
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -23,7 +26,20 @@ def main(argv: list[str] | None = None) -> int:
     bad = 0
     for manifest in manifests:
         target = lib / manifest.name[: -len(".sha256")]
-        expected = manifest.read_text(encoding="utf-8").split()[0].lower()
+        try:
+            fields = manifest.read_text(encoding="utf-8").split()
+        except OSError as error:
+            print(f"native hashes: ERROR - cannot read {manifest}: {error}", file=sys.stderr)
+            bad += 1
+            continue
+        expected = fields[0].lower() if fields else ""
+        if not SHA256_HEX.fullmatch(expected):
+            print(
+                f"native hashes: ERROR - {manifest.name} has no 64-hex SHA-256 digest",
+                file=sys.stderr,
+            )
+            bad += 1
+            continue
         if not target.is_file():
             print(f"native hashes: ERROR - missing {target}", file=sys.stderr)
             bad += 1

@@ -62,10 +62,10 @@ cerradas sobre el total:
   visual del motor nuevo), para no inflar el número.
 
 Estado: **100 %** (20 de 20 piezas cerradas). El motor Blood es el único motor;
-el árbol Rust se ha retirado a `crates/_retired/`. Verificación: `blood check` + `blood build` + `blood test` (1895/1895) verdes.
-el árbol Rust se ha retirado a `crates/_retired/`.
-funciona y se mide con Chrome, pero todavía no sustituye a ninguna pieza de
-Cruor.
+el árbol Rust se ha retirado a `crates/_retired/`. Verificación: `blood check` +
+`blood build` + `blood test` (**2072/2072**) verdes; paridad medida frente a
+Chrome **93.41 fixtures / 83.32 sitios reales** (H5 cerrado con re-escopo, H6
+cerrado), detalle en [`H5-PARITY.md`](H5-PARITY.md).
 
 ## Documentos
 

@@ -42,8 +42,11 @@ y `@import`, `var()`, `@media`, `list-style-image`, `<img>` en flujo de bloque,
 
 ## Estado honesto de la puerta H5
 
-**La barra de H5 (fixtures ≥ 97 y sitios reales ≥ 85) sigue ABIERTA.** La
-medición actual es **93.41 / 80.32**. No se publica ningún «PASS» de H5.
+**H5 CERRADO CON RE-ESCOPO (decisión del dueño, 2026-12-24).** La barra
+re-escopada **≥ 93 fixtures / ≥ 83 sitios reales** está alcanzada con la
+medición final **93.41 / 83.32**. La barra original ≥ 97 / ≥ 85 no se alcanza
+por el techo medido del atlas tipográfico (causa #1 abajo); no se publica
+ningún «PASS» de 97/85.
 
 ### Causas restantes (con evidencia)
 
