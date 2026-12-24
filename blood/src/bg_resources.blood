@@ -1,0 +1,176 @@
+namespace cruor
+
+// Stylesheet-relative resource resolution (CSS Values and Units 3 §3.1,
+// CSS Cascading and Inheritance 4 §6.4) with W1 filesystem confinement:
+// every resolved path must stay inside the document directory.
+
+const IMPORT_MAX_DEPTH: u64 = 8
+
+/// Two parent levels above the document directory: allows stylesheet-relative
+/// `../../assets/...` while still confining reads well below the filesystem
+/// root (blocking `../../../../etc/passwd` and any absolute path).
+pub fn resource_root(base: str) -> str {
+    if base.len() == 0 || base == "/" { return base.clone() }
+    normalize_path(join_path(base, "../../"))
+}
+
+/// Resolves a stylesheet-relative reference against `dir`, confining the final
+/// path to the document directory `root`. Unlike `confine_ref`, `..` may ascend
+/// from the stylesheet directory as long as it never escapes the document root.
+pub fn resolve_ref_in(root: str, dir: str, reference: str) -> str {
+    let r = reference.trim()
+    if r.len() == 0 || has_url_scheme(r) || is_data_uri(r) { return "" }
+    let decoded = decode_ref_path(strip_query_fragment(r))
+    if decoded.len() == 0 || decoded.byte(0) == '/' { return "" }
+    let joined = normalize_path(join_path(dir, decoded))
+    if joined.len() == 0 || !path_within(root, joined.clone()) { return "" }
+    joined
+}
+
+/// Image load relative to a stylesheet directory, confined to `root`.
+fn load_image_in(limit: str, dir: str, reference: str) -> Image needs { std.sys.Fs } {
+    let path = resolve_ref_in(limit, dir, reference)
+    if path.len() == 0 { return empty_image() }
+    let bytes = read_binary_file(path)
+    if bytes.len() == 0 { return empty_image() }
+    try { decode(bytes)? } catch { Bad { .. } => empty_image() }
+}
+
+/// Directories of local `<link rel=stylesheet>` sheets, starting with the
+/// document directory. CSS background URLs resolve against their own sheet's
+/// directory, not the document's.
+pub fn bg_base_dirs(d: Dom, base: str) -> Vec<str> {
+    let dirs: Vec<str> = []
+    dirs.push(base.clone())
+    let i = 0
+    while i < d.len() {
+        if d.kind(i) == .Element && d.tag(i) == "link" {
+            let rel = d.attr(i, "rel") ?? ""
+            if rel.contains("stylesheet") {
+                let href = d.attr(i, "href") ?? ""
+                let f = resolve_ref(base, href)
+                if f.len() > 0 && path_within(base, f.clone()) {
+                    let sd = dir_name(f)
+                    let seen = false
+                    for k in 0..dirs.len() {
+                        if dirs[k] == sd { seen = true }
+                    }
+                    if !seen { dirs.push(sd) }
+                }
+            }
+        }
+        i += 1
+    }
+    dirs
+}
+
+/// Loads a background image, trying the document directory and each linked
+/// stylesheet directory in order (always confined to the document directory).
+pub fn load_bg_image(base: str, url: str, dirs: Vec<str>) -> Image needs { std.sys.Fs } {
+    if is_data_uri(url) || is_remote_ref(url) { return load_image(base, url) }
+    let root = resource_root(base)
+    let first = load_image(base, url)
+    if first.width > 0 && first.height > 0 { return first }
+    let from_base = load_image_in(root, base.clone(), url)
+    if from_base.width > 0 && from_base.height > 0 { return from_base }
+    for k in 0..dirs.len() {
+        if dirs[k] == base { continue }
+        let img = load_image_in(root, dirs[k], url)
+        if img.width > 0 && img.height > 0 { return img }
+    }
+    first
+}
+
+/// `list-style-image` URL of one element (CSS Lists 3 §3.1), honouring
+/// specificity and inline style; `list-style: none` suppresses it.
+pub fn list_image_url_for_node(d: Dom, rules: Vec<Rule>, node: u64, vp: Viewport) -> Option<str> {
+    if d.kind(node) != .Element { return .None }
+    let seen = Map.new<str, u64>()
+    let decls: Vec<Decl> = []
+    for r in rules {
+        if !media_matches(r.media, vp) || !matches(r, d, node) { continue }
+        let spec = specificity(r.selector)
+        for decl in r.decls {
+            if (seen.lookup(decl.name) ?? 0) <= spec {
+                decls.push(decl.clone())
+                seen.insert(decl.name.clone(), spec)
+            }
+        }
+    }
+    for decl in parse_declarations(d.attr(node, "style") ?? "") { decls.push(decl.clone()) }
+    let url: Option<str> = .None
+    for decl in decls {
+        let name = decl.name
+        if name == "list-style-type" || name == "list-style" {
+            if ascii_lower(decl.value.trim()) == "none" || ascii_lower(decl.value.trim()).contains(" none ") {
+                url = .None
+            }
+        } else if name == "list-style-image" {
+            let v = decl.value.trim()
+            if ascii_lower(v).starts_with("url(") {
+                let (u, _) = cruor_css.parse_background_image_component(v, 16.0, 16.0, cruor_css.Color.black())
+                url = u
+            } else {
+                url = .None
+            }
+        }
+    }
+    url
+}
+
+/// Expands `@import` rules of one stylesheet in-place, resolving each imported
+/// URL relative to `dir` and gating on its media query (CSS Cascade 4 §6.4).
+fn expand_imports(css: str, root: str, dir: str, vp: Viewport, depth: u64) -> str needs { std.sys.Fs } {
+    let sheet = cruor_css.parse_stylesheet(css)
+    let out = css.clone()
+    if depth >= IMPORT_MAX_DEPTH { return out }
+    let ctx = cruor_css.MediaContext.with_viewport(vp.width.to_f32(), vp.height.to_f32())
+    for imp in sheet.imports {
+        if !cruor_css.MediaQueryList.is_empty(imp.media) && !cruor_css.evaluate_media(imp.media, ctx) {
+            continue
+        }
+        let path = resolve_ref_in(resource_root(root), dir, imp.url)
+        if path.len() == 0 { continue }
+        let sub = read_text_file(path)
+        if sub.len() == 0 { continue }
+        out.push(expand_imports(sub, root, dir_name(path), vp, depth + 1))
+    }
+    out
+}
+
+/// Concatenates `<style>` and `<link rel=stylesheet>` sheets with `@import`
+/// expansion, preserving document order and confining every read to `root`.
+pub fn load_sheet_with_imports(d: Dom, root: str, vp: Viewport) -> str needs { std.sys.Fs } {
+    let out = ""
+    sheet_collect_into(mut out, d, 0, root, vp, 0)
+    out
+}
+
+fn sheet_collect_into(mut out: str, d: Dom, node: u64, root: str, vp: Viewport, depth: u64) needs { std.sys.Fs } {
+    if depth >= MAX_DOM_DEPTH { return }
+    if d.kind(node) == .Element {
+        let tag = d.tag(node)
+        if tag == "style" && node_media_applies(d, node, vp) {
+            let css = ""
+            for i in 0..d.child_count(node) {
+                let ch = d.child(node, i)
+                if d.kind(ch) == .Text { css.push(d.text(ch)) }
+            }
+            out.push(expand_imports(css, root, root, vp, 0))
+        } else if tag == "link" && link_is_stylesheet(d, node) && link_media_applies(d, node, vp) {
+            let href = d.attr(node, "href") ?? ""
+            if is_data_uri(href) || is_remote_ref(href) {
+                out.push(expand_imports(load_text(root, href), root, root, vp, 0))
+            } else {
+                let f = resolve_ref(root, href)
+                if f.len() > 0 && path_within(root, f.clone()) {
+                    let css = read_text_file(f.clone())
+                    out.push(expand_imports(css, root, dir_name(f), vp, 0))
+                }
+            }
+        }
+    }
+    for i in 0..d.child_count(node) {
+        sheet_collect_into(mut out, d, d.child(node, i), root, vp, depth + 1)
+    }
+}
