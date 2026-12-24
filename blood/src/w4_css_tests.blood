@@ -1,0 +1,196 @@
+namespace cruor
+
+// W4 / WS-4.3: pure tests for CSS custom properties, @media comma lists,
+// <style media>, attribute selector non-match, string-aware block scanning,
+// escaped identifiers, em line-height and .notdef advances.
+
+fn w4_doc_with(tag: str) -> (Dom, u64) {
+    let d = Dom.new()
+    let root = d.add(.Document, "", NO_PARENT)
+    let el = d.add(.Element, tag, root)
+    (d, el)
+}
+
+fn w4_style_of(css: str, tag: str) -> Style {
+    let (d, el) = w4_doc_with(tag)
+    let styles = compute_all(d, parse_stylesheet(css))
+    styles[el]
+}
+
+// ---------- #14 var() ----------
+
+test "w4 var(): inherits a custom property and substitutes it" {
+    let d = Dom.new()
+    let root = d.add(.Document, "", NO_PARENT)
+    let html = d.add(.Element, "html", root)
+    let body = d.add(.Element, "body", html)
+    let p = d.add(.Element, "p", body)
+    let css = "html { --accent: #ff0000 } p { color: var(--accent) }"
+    let styles = compute_all(d, parse_stylesheet(css))
+    assert styles[p].color.r == 255
+    assert styles[p].color.g == 0
+}
+
+test "w4 var(): fallback when undefined" {
+    let s = w4_style_of("p { color: var(--missing, #00ff00) }", "p")
+    assert s.color.g == 255
+    assert s.color.r == 0
+}
+
+test "w4 var(): custom properties respect specificity" {
+    let d = Dom.new()
+    let root = d.add(.Document, "", NO_PARENT)
+    let p = d.add(.Element, "p", root)
+    d.set_attr(p, "id", "x")
+    let css = "p { --c: #ff0000 } p#x { --c: #0000ff } p { color: var(--c) }"
+    let styles = compute_all(d, parse_stylesheet(css))
+    assert styles[p].color.b == 255
+    assert styles[p].color.r == 0
+}
+
+test "w4 var(): inline style participates in the environment" {
+    let d = Dom.new()
+    let root = d.add(.Document, "", NO_PARENT)
+    let p = d.add(.Element, "p", root)
+    d.set_attr(p, "style", "--c: #0000ff; color: var(--c)")
+    let styles = compute_all(d, [])
+    assert styles[p].color.b == 255
+}
+
+test "w4 var(): cyclic references hit the depth cap without trapping" {
+    let s = w4_style_of("p { --a: var(--b); --b: var(--a); color: var(--a) }", "p")
+    assert s.color.r == 0
+    assert s.color.g == 0
+    assert s.color.b == 0
+}
+
+// ---------- #15 @media comma lists ----------
+
+test "w4: @media comma list is an OR" {
+    assert media_list_matches("(min-width:600px), print", Viewport.new(800, 600))
+    assert !media_list_matches("(min-width:600px), print", Viewport.new(400, 600))
+    assert media_list_matches("screen and (min-width:600px), print", Viewport.new(800, 600))
+    assert !media_list_matches("screen and (min-width:600px), print", Viewport.new(400, 600))
+    assert !media_list_matches("print, print", Viewport.new(800, 600))
+    assert media_list_matches("print, screen", Viewport.new(800, 600))
+    assert media_list_matches("", Viewport.new(800, 600))
+    let q = parse_media_query("(min-width:600px), print")
+    assert media_matches(q, Viewport.new(800, 600))
+    assert !media_matches(q, Viewport.new(400, 600))
+}
+
+test "w4: @media comma list applies rules in the cascade" {
+    let css = "@media (min-width:600px), print { p { color: #ff0000 } }"
+    let wide = w4_doc_with("p")
+    let ws = compute_all_vp(wide.0, parse_stylesheet(css), Viewport.new(800, 600))
+    assert ws[wide.1].color.r == 255
+    let narrow = w4_doc_with("p")
+    let ns = compute_all_vp(narrow.0, parse_stylesheet(css), Viewport.new(400, 600))
+    assert ns[narrow.1].color.r == 0
+}
+
+// ---------- #16 <style media> and alternate stylesheets ----------
+
+test "w4: <style media=print> is not applied" {
+    let d = Dom.new()
+    let doc = d.add(.Document, "", NO_PARENT)
+    let head = d.add(.Element, "head", doc)
+    let print_style = d.add(.Element, "style", head)
+    d.set_attr(print_style, "media", "print")
+    d.add_text("p { color: #ff0000 }", print_style)
+    let screen_style = d.add(.Element, "style", head)
+    d.set_attr(screen_style, "media", "screen, print")
+    d.add_text("p { color: #0000ff }", screen_style)
+    let text = collect_style_text(d)
+    assert !text.contains("#ff0000")
+    assert text.contains("#0000ff")
+    assert !link_media_applies(d, print_style, Viewport.new(1024, 600))
+    assert link_media_applies(d, screen_style, Viewport.new(1024, 600))
+}
+
+test "w4: rel=alternate stylesheet is skipped" {
+    let d = Dom.new()
+    let doc = d.add(.Document, "", NO_PARENT)
+    let head = d.add(.Element, "head", doc)
+    let alt = d.add(.Element, "link", head)
+    d.set_attr(alt, "rel", "alternate stylesheet")
+    d.set_attr(alt, "href", "data:text/css,p%7Bcolor%3Ared%7D")
+    let plain = d.add(.Element, "link", head)
+    d.set_attr(plain, "rel", "stylesheet")
+    d.set_attr(plain, "href", "data:text/css,p%7Bcolor%3Ablue%7D")
+    assert !link_is_stylesheet(d, alt)
+    assert link_is_stylesheet(d, plain)
+}
+
+// ---------- #17 [a=""] ----------
+
+test "w4: [a=\"\"] does not match an element without a" {
+    let d = Dom.new()
+    let root = d.add(.Document, "", NO_PARENT)
+    let plain = d.add(.Element, "p", root)
+    let empty = d.add(.Element, "p", root)
+    d.set_attr(empty, "a", "")
+    let rules = parse_stylesheet("[a=\"\"] { color: #ff0000 }")
+    assert rules.len() == 1
+    assert !matches(rules[0], d, plain)
+    assert matches(rules[0], d, empty)
+    let prefix = parse_stylesheet("[a^=\"\"] { color: #ff0000 }")
+    assert !matches(prefix[0], d, plain)
+}
+
+// ---------- #18 string-aware css_scan ----------
+
+test "w4: block scanning respects quoted runs and escapes" {
+    let d = Dom.new()
+    let root = d.add(.Document, "", NO_PARENT)
+    let el = d.add(.Element, "p", root)
+    d.set_attr(el, "title", "a]b")
+    let rules = parse_stylesheet("p[title=\"a]b\"] { color: #ff0000 }")
+    assert rules.len() == 1
+    assert matches(rules[0], d, el)
+    let block = parse_stylesheet("p { content: \"}\"; color: #00ff00 }")
+    assert block.len() == 1
+    assert block[0].decls.len() == 2
+    let escaped = d.add(.Element, "span", root)
+    d.set_attr(escaped, "title", ")")
+    let not_rule = parse_stylesheet("span:not([title=\")\"]) { color: #0000ff }")
+    assert not_rule.len() == 1
+    assert !matches(not_rule[0], d, escaped)
+}
+
+// ---------- #7 escaped identifiers ----------
+
+test "w4: escaped identifiers decode in class and hex escapes" {
+    let d = Dom.new()
+    let root = d.add(.Document, "", NO_PARENT)
+    let el = d.add(.Element, "div", root)
+    d.set_attr(el, "class", "a.b")
+    let rules = parse_stylesheet(".a\\.b { color: #ff0000 }")
+    assert rules.len() == 1
+    assert rules[0].selector.parts[0].classes[0] == "a.b"
+    assert matches(rules[0], d, el)
+    let num = d.add(.Element, "span", root)
+    d.set_attr(num, "class", "100")
+    let hex = parse_stylesheet(".\\31 00 { color: #00ff00 }")
+    assert hex[0].selector.parts[0].classes[0] == "100"
+    assert matches(hex[0], d, num)
+}
+
+// ---------- #6 line-height em ----------
+
+test "w4: line-height em keeps the fraction" {
+    let s = w4_style_of("p { font: 20px/1.5em Arial }", "p")
+    assert s.font_size == 20
+    assert s.line_height_pct == 150
+    let prop = w4_style_of("p { line-height: 1.25em }", "p")
+    assert prop.line_height_pct == 125
+    let rem = w4_style_of("p { line-height: 1.5rem }", "p")
+    assert rem.line_height_pct == 150
+}
+
+// ---------- #8 .notdef fallback ----------
+
+test "w4: unknown codepoints get a .notdef advance" {
+    assert text_width("\u{4E2D}", 16) == 9
+    assert text_width("a\u{4E2D}b", 16) == text_width("ab", 16) + 9
+}

@@ -92,6 +92,8 @@ fn layout_children(mut l: Layout, d: Dom, styles: Vec<Style>, node: u64, parent_
     let is_doc = d.kind(node) == .Document
     let collapse_first = !is_doc && pst.border.top == 0 && pst.padding.top == 0
     let collapse_last = !is_doc && pst.border.bottom == 0 && pst.padding.bottom == 0 && resolved_height(pst, cb_height) == 0
+    // Floats share one formatting context with the children of this block.
+    let fc = FloatContext.new(FloatRect { x, y, w, h: 0 })
     let pending: u64 = 0
     let first: bool = true
     let had_content: bool = false
@@ -109,7 +111,79 @@ fn layout_children(mut l: Layout, d: Dom, styles: Vec<Style>, node: u64, parent_
             i += 1
             continue
         }
+        let side = float_side_of(cst.float)
+        if side != .None {
+            // CSS 2.2 §9.5.1: floats are out of flow and their margins never
+            // collapse with siblings. Place the margin box, lay out the
+            // subtree, then feed its real height back into the context.
+            let flow_offset = if y > fc.cb.y { y - fc.cb.y } else { 0 }
+            let n_floats = fc.floats.len()
+            let before = l.boxes.len()
+            let is_img = d.kind(child) == .Element && d.tag(child) == "img"
+            let ist = cst
+            let f_cb_w = w
+            let margin_w: u64 = 0
+            let est_h = cst.line_h() + cst.margin.vertical()
+            if is_img {
+                if ist.width_pct > 0 {
+                    ist.width = w * ist.width_pct / 100
+                    ist.width_pct = 0
+                }
+                let (iw, ih) = image_target(l, child, ist)
+                let raw_w = if ist.width > 0 { ist.width } else { iw }
+                let content_w = if ist.max_width > 0 && raw_w > ist.max_width { ist.max_width } else { raw_w }
+                let chrome = ist.margin.horizontal() + ist.padding.horizontal() + ist.border.horizontal()
+                margin_w = content_w + chrome
+                f_cb_w = content_w + chrome
+                if ih > 0 && iw > 0 {
+                    est_h = ih * content_w / iw + ist.margin.vertical()
+                }
+            } else {
+                let chrome = cst.margin.horizontal() + cst.padding.horizontal() + cst.border.horizontal()
+                let avail = if chrome < w { w - chrome } else { 0 }
+                let cw = if cst.width > 0 { cst.width }
+                    else if cst.width_pct > 0 { w * cst.width_pct / 100 }
+                    else { float_auto_content_w(d, styles, child, avail, w) }
+                let content_w = if cst.max_width > 0 && cw > cst.max_width { cst.max_width } else { cw }
+                f_cb_w = content_w + chrome
+                margin_w = content_w + cst.padding.horizontal() + cst.border.horizontal() + cst.margin.horizontal()
+                let own = resolved_height(cst, cb_height)
+                if own > 0 { est_h = own + cst.margin.vertical() }
+            }
+            let clear = clear_side_of(cst.clear)
+            let (fx, fy) = FloatContext.place(mut fc, side, margin_w, est_h, flow_offset, clear)
+            let by = fy + cst.margin.top
+            let end_y: u64 = 0
+            if is_img {
+                let (_, ch_h) = layout_image_atom(mut l, d, child, parent_box, fx, by, margin_w, ist)
+                end_y = fy + ch_h
+            } else {
+                end_y = layout_node(mut l, d, styles, child, parent_box, fx, by, f_cb_w, mut pending_abs, pos_cb, cb_height)
+                if cst.position == .Relative {
+                    let (dx, dy) = relative_delta(cst)
+                    shift_boxes(mut l, before, dx, dy)
+                }
+            }
+            let actual_h = if end_y > fy { end_y - fy + cst.margin.bottom } else { cst.margin.bottom }
+            if fc.floats.len() > n_floats {
+                FloatContext.set_last_height(mut fc, actual_h)
+            } else {
+                // Budget exhausted: demote this float to an in-flow block.
+                y = end_y + cst.margin.bottom
+                pending = 0
+                first = false
+                had_content = true
+                i += 1
+                continue
+            }
+            first = false
+            had_content = true
+            i += 1
+            continue
+        }
         if is_block_node(d, styles, child) {
+            // CSS 2.2 §9.5.2: clear moves the top border edge below floats.
+            y = FloatContext.clear_line(fc, clear_side_of(cst.clear), y)
             let mt = effective_margin_top(d, styles, child, 0, w)
             let gap = if first && collapse_first && !had_content {
                 0
@@ -118,9 +192,21 @@ fn layout_children(mut l: Layout, d: Dom, styles: Vec<Style>, node: u64, parent_
             } else {
                 max_u64(pending, mt)
             }
-            y += gap
+            let child_y = y + gap
+            // Narrow normal-flow blocks to the interval beside floats whose
+            // margin boxes overlap them (CSS 2.2 §9.5).
+            let (left_ex, right_ex) = float_exclusions_within(
+                fc.floats, fc.cb, child_y, fc.bottom, cst.margin.left, cst.margin.right)
+            let child_cb_x = x + left_ex
+            let child_cb_w = if w > left_ex + right_ex { w - left_ex - right_ex } else { 0 }
+            let placed_y = child_y
+            if child_cb_w < 80 && fc.bottom > child_y {
+                placed_y = fc.bottom
+                child_cb_x = x
+                child_cb_w = w
+            }
             let before = l.boxes.len()
-            y = layout_node(mut l, d, styles, child, parent_box, x, y, w, mut pending_abs, pos_cb, cb_height)
+            y = layout_node(mut l, d, styles, child, parent_box, child_cb_x, placed_y, child_cb_w, mut pending_abs, pos_cb, cb_height)
             if cst.position == .Relative {
                 let (dx, dy) = relative_delta(cst)
                 shift_boxes(mut l, before, dx, dy)
@@ -140,7 +226,7 @@ fn layout_children(mut l: Layout, d: Dom, styles: Vec<Style>, node: u64, parent_
                     j += 1
                     continue
                 }
-                if is_block_node(d, styles, c) {
+                if is_block_node(d, styles, c) || float_side_of(s.float) != .None {
                     break
                 }
                 collect_tokens(d, styles, c, 0, 0, false, w, mut groups, mut tokens)
@@ -150,7 +236,11 @@ fn layout_children(mut l: Layout, d: Dom, styles: Vec<Style>, node: u64, parent_
                 // A pending bottom margin from the preceding block separates
                 // it from this line box; it is not adjoining anything.
                 y += pending
-                y = layout_lines(mut l, d, styles, parent_box, tokens, groups, x, mut y, w, styles[node].text_align, false)
+                if fc.floats.len() > 0 {
+                    y = layout_float_lines(mut l, d, styles, parent_box, tokens, groups, x, mut y, w, styles[node].text_align, fc)
+                } else {
+                    y = layout_lines(mut l, d, styles, parent_box, tokens, groups, x, mut y, w, styles[node].text_align, false)
+                }
                 pending = 0
                 first = false
                 had_content = true
@@ -158,6 +248,8 @@ fn layout_children(mut l: Layout, d: Dom, styles: Vec<Style>, node: u64, parent_
             i = j
         }
     }
+    // Auto height includes the float extent (CSS 2.2 §10.6.7).
+    if fc.bottom > y { y = fc.bottom }
     if collapse_last { y } else { y + pending }
 }
 
@@ -273,7 +365,9 @@ fn layout_node(mut l: Layout, d: Dom, styles: Vec<Style>, node: u64, parent_box:
     }
     l.boxes[idx].height = border_h
 
-    if st.display == .ListItem || (d.kind(node) == .Element && d.tag(node) == "li") {
+    // CSS Lists 3 §3.1: `list-style-type: none` suppresses the marker box.
+    if (st.display == .ListItem || (d.kind(node) == .Element && d.tag(node) == "li"))
+        && st.list_style_type != 1 {
         let marker = marker_text(d, node)
         let mw = run_width(marker, st)
         let mx = if content_x > mw + 11 { content_x - mw - 11 } else { 0 }

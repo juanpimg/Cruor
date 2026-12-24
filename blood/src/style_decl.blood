@@ -78,6 +78,20 @@ fn apply_decl(mut s: Style, name: str, value: str, parent: Style, ctx: UnitCtx) 
         if value == "relative" { s.position = .Relative }
         else if value == "absolute" || value == "fixed" { s.position = .Absolute }
         else if value == "static" { s.position = .Static }
+    } else if name == "float" {
+        // CSS 2.2 §9.5.1: none | left | right.
+        if cruor_css.Float.parse(value) is .Some(side) { s.float = side }
+    } else if name == "clear" {
+        // CSS 2.2 §9.5.2: none | left | right | both.
+        if cruor_css.Clear.parse(value) is .Some(side) { s.clear = side }
+    } else if name == "list-style-type" {
+        // 0 = default marker, 1 = none (suppress), 2 = other explicit keyword.
+        if list_style_keyword(ascii_lower(value.trim())) is .Some(k) { s.list_style_type = k }
+    } else if name == "list-style" {
+        // Shorthand `type || position || image`: only the type is modelled here.
+        for part in ascii_lower(value).split(" ") {
+            if list_style_keyword(part) is .Some(k) { s.list_style_type = k }
+        }
     } else if name == "top" {
         apply_inset(mut s, "top", value, base, ctx)
     } else if name == "right" {
@@ -117,9 +131,16 @@ fn apply_decl(mut s: Style, name: str, value: str, parent: Style, ctx: UnitCtx) 
     } else if name == "background" {
         // Shorthand: the color may sit anywhere among url()/repeat/position.
         if color_in_value(value) is .Some(x) { s.background = x }
+        s.bg_layer = apply_bg_decl(s.bg_layer, name, value, base, ctx.root_font)
     } else if name == "background-color" {
         let c = parse_color(value)
         if c is .Some(x) { s.background = x }
+        s.bg_layer = apply_bg_decl(s.bg_layer, name, value, base, ctx.root_font)
+    } else if name == "background-image" || name == "background-repeat"
+        || name == "background-position" || name == "background-size"
+        || name == "background-origin" || name == "background-clip"
+        || name == "background-attachment" {
+        s.bg_layer = apply_bg_decl(s.bg_layer, name, value, base, ctx.root_font)
     } else if name == "font-size" {
         let t = value.trim()
         if font_size_keyword(t, parent.font_size) is .Some(v) {
@@ -366,100 +387,4 @@ fn apply_font_weight(mut s: Style, value: str) {
     }
 }
 
-// A border width token, or none when the token is a style/color keyword.
-fn parse_border_width(p: str, base: u64, ctx: UnitCtx) -> Option<u64> {
-    if p == "thin" { .Some(1) }
-    else if p == "medium" { .Some(3) }
-    else if p == "thick" { .Some(5) }
-    else if p == "0" { .Some(0) }
-    else if p.len() >= 2 && (p.ends_with("px") || p.ends_with("em") || p.ends_with("pt")) {
-        .Some(parse_len(p, base))
-    } else if p.len() >= 2 && (p.ends_with("rem") || p.ends_with("vw") || p.ends_with("vh")) {
-        .Some(parse_len_ctx(p, base, ctx))
-    } else { .None }
-}
 
-// A border line-style keyword; unsupported styles map to solid.
-fn border_style_kw(t: str) -> Option<BorderStyle> {
-    if t == "dashed" { .Some(.Dashed) }
-    else if t == "dotted" { .Some(.Dotted) }
-    else if t == "double" { .Some(.Double) }
-    else if t == "none" || t == "hidden" { .Some(.Empty) }
-    else if t == "solid" || t == "groove" || t == "ridge" || t == "inset" || t == "outset" { .Some(.Solid) }
-    else { .None }
-}
-
-// `border-style` takes one to four values like the margin shorthand.
-fn border_styles_of(v: str) -> BorderStyles {
-    let vals: Vec<BorderStyle> = []
-    for p in v.split(" ") {
-        if border_style_kw(p) is .Some(b) { vals.push(b) }
-    }
-    if vals.len() == 0 { return BorderStyles.solid() }
-    let t = vals[0]
-    let r = if vals.len() > 1 { vals[1] } else { t }
-    let b = if vals.len() > 2 { vals[2] } else { t }
-    let l = if vals.len() > 3 { vals[3] } else { r }
-    BorderStyles { top: t, right: r, bottom: b, left: l }
-}
-
-// `none`/`hidden` have a used border width of zero.
-fn drop_empty_borders(mut s: Style) {
-    if s.border_style.top == .Empty { s.border.top = 0 }
-    if s.border_style.right == .Empty { s.border.right = 0 }
-    if s.border_style.bottom == .Empty { s.border.bottom = 0 }
-    if s.border_style.left == .Empty { s.border.left = 0 }
-}
-
-fn set_side_style(mut s: Style, name: str, value: str) {
-    let first = value.trim().split(" ")[0].trim()
-    if border_style_kw(first) is .Some(b) {
-        if name == "border-top" { s.border_style.top = b }
-        else if name == "border-right" { s.border_style.right = b }
-        else if name == "border-bottom" { s.border_style.bottom = b }
-        else { s.border_style.left = b }
-        drop_empty_borders(mut s)
-    }
-}
-
-fn set_border_side(mut s: Style, name: str, w: u64) {
-    if name == "border-top" { s.border.top = w }
-    else if name == "border-right" { s.border.right = w }
-    else if name == "border-bottom" { s.border.bottom = w }
-    else { s.border.left = w }
-}
-
-// `border: 4px solid #333` / `border: none`: tokens are applied independently
-// so a color never hides the width and a style keyword sets every side.
-fn apply_border(mut s: Style, value: str, base: u64, ctx: UnitCtx) {
-    for p in value.split(" ") {
-        if p.len() == 0 { continue }
-        if p == "none" || p == "hidden" {
-            s.border = Edges.zero()
-            s.border_style = BorderStyles.all(.Empty)
-        } else if border_style_kw(p) is .Some(b) {
-            s.border_style = BorderStyles.all(b)
-        } else if parse_color(p) is .Some(x) {
-            s.border_color = x
-        } else if parse_border_width(p, base, ctx) is .Some(w) {
-            s.border = Edges.all(w)
-        }
-    }
-    drop_empty_borders(mut s)
-}
-
-fn apply_border_side(mut s: Style, name: str, value: str, base: u64, ctx: UnitCtx) {
-    for p in value.split(" ") {
-        if p.len() == 0 { continue }
-        if p == "none" || p == "hidden" {
-            set_border_side(mut s, name, 0)
-            set_side_style(mut s, name, p)
-        } else if border_style_kw(p) is .Some(_) {
-            set_side_style(mut s, name, p)
-        } else if parse_color(p) is .Some(x) {
-            s.border_color = x
-        } else if parse_border_width(p, base, ctx) is .Some(w) {
-            set_border_side(mut s, name, w)
-        }
-    }
-}

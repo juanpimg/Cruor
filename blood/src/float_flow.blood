@@ -1,0 +1,365 @@
+namespace cruor
+
+// CSS 2.2 §9.5 floats in the integrated engine: margin-box placement,
+// exclusion intervals and float-aware line breaking. Adapted from
+// lanes/layout-port/floats.blood (namespace cruor_layout) to `cruor`.
+//
+// The caller lays out the float's subtree after `FloatContext.place` returns
+// its margin-box origin, then calls `FloatContext.set_last_height` with the
+// measured height so later floats and line boxes see the real exclusion.
+
+// A float placement scans every float already in the context (O(F^2)). Past
+// this cap a float is placed at its static position and demoted to in-flow
+// layout, so a hostile document cannot make layout quadratic.
+pub const MAX_FLOATS_PER_CONTEXT: u64 = 4096
+
+@derive(Copy)
+pub struct FloatRect { x: u64, y: u64, w: u64, h: u64 }
+
+@derive(Copy, Eq)
+pub enum FloatSide { None, Left, Right }
+
+@derive(Copy, Eq)
+pub enum ClearSide { None, Left, Right, Both }
+
+@derive(Copy)
+pub struct PlacedFloat { side: FloatSide, margin_box: FloatRect }
+
+pub struct FloatContext {
+    cb: FloatRect,
+    floats: Vec<PlacedFloat>,
+    // Bottom edge of the lowest placed float (absolute y); starts at cb.y.
+    bottom: u64,
+}
+
+pub fn FloatContext.new(cb: FloatRect) -> FloatContext {
+    FloatContext { cb, floats: [], bottom: cb.y }
+}
+
+fn f_sat_add(a: u64, b: u64) -> u64 {
+    if a > std.u64.MAX - b { std.u64.MAX } else { a + b }
+}
+
+fn f_sat_sub(a: u64, b: u64) -> u64 {
+    if a > b { a - b } else { 0 }
+}
+
+// Bridge from the CSS keyword values (value_layout.blood, namespace cruor_css).
+pub fn float_side_of(f: cruor_css.Float) -> FloatSide {
+    if f == cruor_css.Float.Left { .Left }
+    else if f == cruor_css.Float.Right { .Right }
+    else { .None }
+}
+
+pub fn clear_side_of(c: cruor_css.Clear) -> ClearSide {
+    if c == cruor_css.Clear.Both { .Both }
+    else if c == cruor_css.Clear.Left { .Left }
+    else if c == cruor_css.Clear.Right { .Right }
+    else { .None }
+}
+
+// Horizontal anchor of a float of margin-box width `w` between `left` and
+// `right`: left floats hug the left edge, right floats the right edge.
+pub fn float_anchor_x(side: FloatSide, left: u64, right: u64, w: u64) -> u64 {
+    if side == .Left { left } else { f_sat_sub(right, w) }
+}
+
+fn clear_hits(clear: ClearSide, side: FloatSide) -> bool {
+    if clear == .Both { true }
+    else if clear == .Left { side == .Left }
+    else if clear == .Right { side == .Right }
+    else { false }
+}
+
+// Absolute y that clears all floats on the requested sides (CSS 2.2 §9.5.2).
+// Used both by floats themselves and by in-flow boxes with `clear`.
+pub fn FloatContext.clear_line(f: FloatContext, clear: ClearSide, flow_y: u64) -> u64 {
+    if clear == .None { return flow_y }
+    let top = flow_y
+    for placed in f.floats {
+        if clear_hits(clear, placed.side) {
+            let bottom = f_sat_add(placed.margin_box.y, placed.margin_box.h)
+            if bottom > top { top = bottom }
+        }
+    }
+    top
+}
+
+// Places a float and returns the top-left corner of its margin box.
+// `flow_offset` is the static y offset inside the containing block.
+pub fn FloatContext.place(
+    mut f: FloatContext,
+    side: FloatSide,
+    margin_w: u64,
+    margin_h: u64,
+    flow_offset: u64,
+    clear: ClearSide,
+) -> (u64, u64) {
+    let cb_right = f_sat_add(f.cb.x, f.cb.w)
+    let top = f_sat_add(f.cb.y, flow_offset)
+    if f.floats.len() >= MAX_FLOATS_PER_CONTEXT {
+        return (float_anchor_x(side, f.cb.x, cb_right, margin_w), top)
+    }
+    // CSS 2.2 §9.5.2: `clear` on a float moves it below the requested sides.
+    top = FloatContext.clear_line(f, clear, top)
+    // An over-wide float has no room beside any earlier float: it goes below
+    // every placed one and overflows horizontally (CSS 2.2 §9.5.1).
+    if margin_w > f.cb.w {
+        for placed in f.floats {
+            let bottom = f_sat_add(placed.margin_box.y, placed.margin_box.h)
+            if bottom > top { top = bottom }
+        }
+        let x = float_anchor_x(side, f.cb.x, cb_right, margin_w)
+        f.floats.push(PlacedFloat { side, margin_box: FloatRect { x, y: top, w: margin_w, h: margin_h } })
+        if f_sat_add(top, margin_h) > f.bottom { f.bottom = f_sat_add(top, margin_h) }
+        return (x, top)
+    }
+    // Move down until the float fits between the exclusions of floats that
+    // still overlap `top`. The iteration cap guarantees termination.
+    let iter: u64 = 0
+    loop {
+        iter += 1
+        if iter > f.floats.len() + 2 { break }
+        let left_limit = f.cb.x
+        let right_limit = cb_right
+        let lowest_bottom: u64 = 0
+        let any_below = false
+        for placed in f.floats {
+            let bottom = f_sat_add(placed.margin_box.y, placed.margin_box.h)
+            if bottom > top {
+                if !any_below || bottom > lowest_bottom {
+                    lowest_bottom = bottom
+                    any_below = true
+                }
+                if placed.side == .Left {
+                    let edge = f_sat_add(placed.margin_box.x, placed.margin_box.w)
+                    if edge > left_limit { left_limit = edge }
+                } else if placed.side == .Right {
+                    if placed.margin_box.x < right_limit { right_limit = placed.margin_box.x }
+                }
+            }
+        }
+        let x = float_anchor_x(side, left_limit, right_limit, margin_w)
+        if x >= f.cb.x && f_sat_add(x, margin_w) <= right_limit {
+            f.floats.push(PlacedFloat { side, margin_box: FloatRect { x, y: top, w: margin_w, h: margin_h } })
+            if f_sat_add(top, margin_h) > f.bottom { f.bottom = f_sat_add(top, margin_h) }
+            return (x, top)
+        }
+        let next_top = if f_sat_add(top, margin_h) > lowest_bottom {
+            f_sat_add(top, margin_h)
+        } else {
+            lowest_bottom
+        }
+        if next_top <= top { break }
+        top = next_top
+    }
+    // Still no fit: anchor against the containing block's right edge (#1710).
+    let x = float_anchor_x(side, f.cb.x, cb_right, margin_w)
+    f.floats.push(PlacedFloat { side, margin_box: FloatRect { x, y: top, w: margin_w, h: margin_h } })
+    if f_sat_add(top, margin_h) > f.bottom { f.bottom = f_sat_add(top, margin_h) }
+    (x, top)
+}
+
+// Replaces the provisional height of the most recently placed float with the
+// measured subtree height. A minimum of 1 keeps zero-height floats from
+// vanishing from same-line exclusion scans.
+pub fn FloatContext.set_last_height(mut f: FloatContext, h: u64) {
+    if f.floats.len() == 0 { return }
+    let last = f.floats.len() - 1
+    let used = if h > 0 { h } else { 1 }
+    f.floats[last].margin_box.h = used
+    let bottom = f_sat_add(f.floats[last].margin_box.y, used)
+    if bottom > f.bottom { f.bottom = bottom }
+}
+
+// Horizontal exclusions at `y`, measured from `cb.x + start_offset` and
+// `cb.x + cb.w - end_offset`. Returns `(left, right)` pixels excluded.
+// A block whose own margin already puts it past a float is not beside it.
+pub fn float_exclusions_within(
+    floats: Vec<PlacedFloat>,
+    cb: FloatRect,
+    y: u64,
+    max_bottom: u64,
+    start_offset: u64,
+    end_offset: u64,
+) -> (u64, u64) {
+    if floats.len() == 0 || y >= max_bottom { return (0, 0) }
+    let start = f_sat_add(cb.x, start_offset)
+    let end = f_sat_sub(f_sat_add(cb.x, cb.w), end_offset)
+    let left: u64 = 0
+    let right: u64 = 0
+    for placed in floats {
+        let top = placed.margin_box.y
+        let bottom = f_sat_add(top, placed.margin_box.h)
+        if top >= f_sat_add(y, 1) || bottom <= y { continue }
+        if placed.side == .Left {
+            let edge = f_sat_add(placed.margin_box.x, placed.margin_box.w)
+            let excluded = f_sat_sub(edge, start)
+            if excluded > left { left = excluded }
+        } else if placed.side == .Right {
+            let excluded = f_sat_sub(end, placed.margin_box.x)
+            if excluded > right { right = excluded }
+        }
+    }
+    let available = f_sat_sub(end, start)
+    if f_sat_add(left, right) > available {
+        let excess = f_sat_add(left, right) - available
+        if left <= right { right = f_sat_sub(right, excess) }
+        else { left = f_sat_sub(left, excess) }
+    }
+    (left, right)
+}
+
+// `(left, width)` of the interval available at absolute `y`.
+pub fn FloatContext.available_interval(f: FloatContext, y: u64) -> (u64, u64) {
+    let (left_off, right_off) =
+        float_exclusions_within(f.floats, f.cb, y, f.bottom, 0, 0)
+    let left = f_sat_add(f.cb.x, left_off)
+    let right = f_sat_sub(f_sat_add(f.cb.x, f.cb.w), right_off)
+    (left, f_sat_sub(right, left))
+}
+
+// Height taken by floats below the containing block's top edge (CSS 2.2
+// §10.6.7), used when the container's height is auto.
+pub fn FloatContext.extent(f: FloatContext) -> u64 {
+    f_sat_sub(f.bottom, f.cb.y)
+}
+
+// ---------------------------------------------------------------------------
+// Float-aware inline flow.
+
+// Max-content width estimate for an auto-width float (CSS 2.2 §10.3.5
+// shrink-to-fit), approximated by the sum of descendant text run widths.
+fn float_text_sum(d: Dom, styles: Vec<Style>, node: u64, cb_width: u64, mut total: u64) {
+    if d.kind(node) == .Text {
+        let txt = d.text(node).trim()
+        if txt.len() == 0 { return }
+        let st = Style.resolve(styles[node], cb_width)
+        total = f_sat_add(total, run_width(txt, st))
+        return
+    }
+    for i in 0..d.child_count(node) {
+        float_text_sum(d, styles, d.child(node, i), cb_width, mut total)
+    }
+}
+
+pub fn float_auto_content_w(d: Dom, styles: Vec<Style>, node: u64, avail: u64, cb_width: u64) -> u64 {
+    let sum: u64 = 0
+    float_text_sum(d, styles, node, cb_width, mut sum)
+    if sum > avail { avail } else { sum }
+}
+
+// Index of the first token that does not fit on one line inside [x, x+limit).
+// Mirrors the greedy break rules of layout_lines so each slice handed to it
+// forms one line against the float-shortened interval.
+fn float_line_end(
+    l: Layout,
+    d: Dom,
+    styles: Vec<Style>,
+    tokens: Vec<Token>,
+    groups: Vec<Style>,
+    start: u64,
+    x: u64,
+    limit: u64,
+) -> u64 {
+    let n = tokens.len()
+    let end_limit = f_sat_add(x, limit)
+    let pen = x
+    let cur_group: u64 = 0
+    let i = start
+    while i < n {
+        if tokens[i].text == "\n" { return i + 1 }
+        let t_group = tokens[i].group
+        if t_group != cur_group {
+            if cur_group > 0 {
+                pen = f_sat_add(pen, groups[cur_group].padding.right + groups[cur_group].border.right)
+            }
+            if t_group > 0 {
+                pen = f_sat_add(pen, groups[t_group].padding.left + groups[t_group].border.left)
+            }
+            cur_group = t_group
+        }
+        let advance: u64 = 0
+        let atom = tokens[i].atom
+        if atom != NO_BOX {
+            if d.kind(atom) == .Element && d.tag(atom) == "img" {
+                let ist = Style.resolve(styles[atom], limit)
+                advance = image_atom_outer(l, d, atom, ist)
+            } else {
+                let avail = if limit > 0 { limit } else { 1 }
+                advance = inline_block_width(d, styles, atom, avail, l.res)
+            }
+        } else {
+            let t_text = tokens[i].text.clone()
+            let t_style = tokens[i].style
+            if t_style.white_space == .Normal && t_text == " " && pen == x {
+                i += 1
+                continue
+            }
+            advance = run_width(t_text, t_style) + tokens[i].extra
+        }
+        if pen > x && f_sat_add(pen, advance) > end_limit { return i }
+        pen = f_sat_add(pen, advance)
+        i += 1
+    }
+    n
+}
+
+// Lays out inline `tokens` line by line, shortening each line against the
+// exclusions of `fc` at the line's top (CSS 2.2 §9.5). One interval per line
+// keeps line geometry integral and deterministic even when a float ends inside
+// a line box.
+pub fn layout_float_lines(
+    mut l: Layout,
+    d: Dom,
+    styles: Vec<Style>,
+    parent_box: u64,
+    tokens: Vec<Token>,
+    groups: Vec<Style>,
+    x: u64,
+    mut y: u64,
+    w: u64,
+    align: TextAlign,
+    fc: FloatContext,
+) -> u64 {
+    let n = tokens.len()
+    let ti: u64 = 0
+    let guard: u64 = 0
+    while ti < n {
+        guard += 1
+        if guard > n + 8 { break }
+        let (ix, iw) = FloatContext.available_interval(fc, y)
+        let line_x = if ix > x { ix } else { x }
+        let line_right = f_sat_add(x, w)
+        let float_right = f_sat_add(ix, iw)
+        let right = if float_right < line_right { float_right } else { line_right }
+        let line_w = f_sat_sub(right, line_x)
+        if line_w < 24 {
+            // No usable room beside the floats at this y: drop below all of
+            // them and recover the full content width.
+            if fc.bottom > y {
+                y = fc.bottom
+                continue
+            }
+            line_w = w
+        }
+        let end = float_line_end(l, d, styles, tokens, groups, ti, line_x, line_w)
+        let part: Vec<Token> = []
+        for k in ti..end {
+            let tk = tokens[k]
+            part.push(Token {
+                text: tk.text.clone(),
+                style: tk.style,
+                group: tk.group,
+                dy: tk.dy,
+                extra: tk.extra,
+                atom: tk.atom,
+                node: tk.node,
+            })
+        }
+        if part.len() == 0 { break }
+        y = layout_lines(mut l, d, styles, parent_box, part, groups, line_x, mut y, line_w, align, false)
+        ti = end
+    }
+    y
+}

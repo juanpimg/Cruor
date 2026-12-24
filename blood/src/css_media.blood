@@ -9,24 +9,112 @@ namespace cruor
 // Supported subset (documented simplification): an optional media type
 // (`screen`, `print` or `all`; an unknown type counts as `all`) and
 // `min-width` / `max-width` features joined with `and`, in px (a bare number
-// is px; `em` is not scaled). A comma-separated query list is evaluated as its
-// first query, and nested @media blocks combine with `and`.
+// is px; `em` is not scaled). A comma-separated query list is an OR
+// (CSS Media Queries 4 §2.1); nested @media blocks combine with `and`.
+// Because `Rule.media` is a bitwise-copy value, up to 4 OR branches are kept
+// inside MediaQuery; `media_list_matches` evaluates arbitrary-length lists
+// directly from a prelude string.
 
 @derive(Copy, Eq)
 pub enum MediaType { All, Screen, Print }
 
-// `min_width` / `max_width` are 0 when the feature is absent.
+// One conjunctive branch of a media query.
 @derive(Copy, Eq)
-pub struct MediaQuery { media_type: MediaType, min_width: u64, max_width: u64 }
+struct MqBranch { media_type: MediaType, min_width: u64, max_width: u64 }
+
+const MAX_MQ_BRANCHES: u64 = 4
+
+// `min_width` / `max_width` are 0 when the feature is absent. Branch 0 is the
+// triple above; `or_count` is the number of branches (1 when there is no comma
+// list) and the remaining branches are stored in `or1..or3`.
+@derive(Copy, Eq)
+pub struct MediaQuery {
+    media_type: MediaType,
+    min_width: u64,
+    max_width: u64,
+    or_count: u64,
+    or1_type: MediaType,
+    or1_min: u64,
+    or1_max: u64,
+    or2_type: MediaType,
+    or2_min: u64,
+    or2_max: u64,
+    or3_type: MediaType,
+    or3_min: u64,
+    or3_max: u64,
+}
 
 pub fn MediaQuery.any() -> MediaQuery {
-    MediaQuery { media_type: .All, min_width: 0, max_width: 0 }
+    MediaQuery {
+        media_type: .All, min_width: 0, max_width: 0,
+        or_count: 1,
+        or1_type: .All, or1_min: 0, or1_max: 0,
+        or2_type: .All, or2_min: 0, or2_max: 0,
+        or3_type: .All, or3_min: 0, or3_max: 0,
+    }
+}
+
+fn query_branch(q: MediaQuery, idx: u64) -> MqBranch {
+    if idx == 0 {
+        return MqBranch { media_type: q.media_type, min_width: q.min_width, max_width: q.max_width }
+    }
+    if idx == 1 {
+        return MqBranch { media_type: q.or1_type, min_width: q.or1_min, max_width: q.or1_max }
+    }
+    if idx == 2 {
+        return MqBranch { media_type: q.or2_type, min_width: q.or2_min, max_width: q.or2_max }
+    }
+    MqBranch { media_type: q.or3_type, min_width: q.or3_min, max_width: q.or3_max }
+}
+
+fn from_branches(branches: Vec<MqBranch>) -> MediaQuery {
+    let q = MediaQuery.any()
+    let count = if branches.len() > MAX_MQ_BRANCHES { MAX_MQ_BRANCHES } else { branches.len() }
+    q.or_count = if count == 0 { 1 } else { count }
+    if count > 0 {
+        q.media_type = branches[0].media_type
+        q.min_width = branches[0].min_width
+        q.max_width = branches[0].max_width
+    }
+    if count > 1 {
+        q.or1_type = branches[1].media_type
+        q.or1_min = branches[1].min_width
+        q.or1_max = branches[1].max_width
+    }
+    if count > 2 {
+        q.or2_type = branches[2].media_type
+        q.or2_min = branches[2].min_width
+        q.or2_max = branches[2].max_width
+    }
+    if count > 3 {
+        q.or3_type = branches[3].media_type
+        q.or3_min = branches[3].min_width
+        q.or3_max = branches[3].max_width
+    }
+    q
 }
 
 // Nested conditions: the tighter bound wins and print stays print (we only
 // ever render a screen viewport, so `print and screen` can never match).
+// AND distributes over comma-separated OR branches.
 pub fn MediaQuery.combine(a: MediaQuery, b: MediaQuery) -> MediaQuery {
-    MediaQuery {
+    let out: Vec<MqBranch> = []
+    let i: u64 = 0
+    while i < a.or_count && out.len() < MAX_MQ_BRANCHES {
+        let x = query_branch(a, i)
+        let j: u64 = 0
+        while j < b.or_count && out.len() < MAX_MQ_BRANCHES {
+            let y = query_branch(b, j)
+            out.push(combine_branches(x, y))
+            j = j + 1
+        }
+        i = i + 1
+    }
+    from_branches(out)
+}
+
+fn combine_branches(a: MqBranch, b: MqBranch) -> MqBranch {
+    MqBranch {
         media_type: intersect_media(a.media_type, b.media_type),
         min_width: if a.min_width > b.min_width { a.min_width } else { b.min_width },
         max_width: tighter_max(a.max_width, b.max_width),
@@ -46,17 +134,62 @@ fn intersect_media(a: MediaType, b: MediaType) -> MediaType {
     else { .All }
 }
 
-// Media queries apply to the Viewport (screen); print never matches.
-pub fn media_matches(q: MediaQuery, vp: Viewport) -> bool {
-    if q.media_type == .Print { return false }
-    if q.min_width > 0 && vp.width < q.min_width { return false }
-    if q.max_width > 0 && vp.width > q.max_width { return false }
+fn branch_matches(b: MqBranch, vp: Viewport) -> bool {
+    // We render a light screen, so print never matches.
+    if b.media_type == .Print { return false }
+    if b.min_width > 0 && vp.width < b.min_width { return false }
+    if b.max_width > 0 && vp.width > b.max_width { return false }
     true
 }
 
+// Media queries apply to the Viewport (screen); a comma list is an OR.
+pub fn media_matches(q: MediaQuery, vp: Viewport) -> bool {
+    let i: u64 = 0
+    while i < q.or_count {
+        if branch_matches(query_branch(q, i), vp) { return true }
+        i = i + 1
+    }
+    false
+}
+
+// Evaluates a raw `@media` / `media=""` prelude against the screen.
+// Top-level commas are OR; `and` clauses inside a branch are AND.
+pub fn media_list_matches(prelude: str, vp: Viewport) -> bool {
+    let parts = split_media_list(prelude)
+    if parts.len() == 0 { return true }
+    let i: u64 = 0
+    while i < parts.len() {
+        if media_and_matches(parts[i], vp) { return true }
+        i = i + 1
+    }
+    false
+}
+
+fn media_and_matches(text: str, vp: Viewport) -> bool {
+    let clauses = split_media_and(text)
+    let i: u64 = 0
+    while i < clauses.len() {
+        if !branch_matches(parse_media_branch(clauses[i]), vp) { return false }
+        i = i + 1
+    }
+    clauses.len() > 0
+}
+
 pub fn parse_media_query(prelude: str) -> MediaQuery {
+    let branches: Vec<MqBranch> = []
+    for part in split_media_list(prelude) {
+        branches.push(parse_media_branch(part))
+        if branches.len() >= MAX_MQ_BRANCHES { break }
+    }
+    if branches.len() == 0 {
+        branches.push(parse_media_branch(prelude))
+    }
+    from_branches(branches)
+}
+
+fn parse_media_branch(text: str) -> MqBranch {
     let q = MediaQuery.any()
-    let low = ascii_lower(prelude)
+    let low = ascii_lower(text)
     if contains_word(low, "print") {
         q.media_type = .Print
     } else if contains_word(low, "screen") {
@@ -64,7 +197,90 @@ pub fn parse_media_query(prelude: str) -> MediaQuery {
     }
     if media_feature(low, "min-width") is .Some(v) { q.min_width = v }
     if media_feature(low, "max-width") is .Some(v) { q.max_width = v }
-    q
+    MqBranch { media_type: q.media_type, min_width: q.min_width, max_width: q.max_width }
+}
+
+// Splits a media query list on top-level commas (CSS Media Queries 4 §2.1),
+// ignoring commas inside parentheses, strings or escapes.
+fn split_media_list(s: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let n = s.len()
+    let start: u64 = 0
+    let depth: u64 = 0
+    let quote: u8 = 0
+    let i: u64 = 0
+    while i < n {
+        let b = s.byte(i)
+        if quote != 0 {
+            if b == 92 { i = i + 2; continue }
+            if b == quote { quote = 0 }
+            i = i + 1
+            continue
+        }
+        if b == 34 || b == 39 { quote = b; i = i + 1; continue }
+        if b == 92 { i = i + 2; continue }
+        if b == 40 || b == 91 { depth = depth + 1; i = i + 1; continue }
+        if b == 41 || b == 93 {
+            if depth > 0 { depth = depth - 1 }
+            i = i + 1
+            continue
+        }
+        if b == 44 && depth == 0 {
+            let part = s[start..i].trim()
+            if part.len() > 0 { out.push(part) }
+            start = i + 1
+        }
+        i = i + 1
+    }
+    let last = s[start..n].trim()
+    if last.len() > 0 { out.push(last) }
+    out
+}
+
+// Splits a single media query on top-level `and` keywords.
+fn split_media_and(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let n = text.len()
+    let start: u64 = 0
+    let depth: u64 = 0
+    let quote: u8 = 0
+    let i: u64 = 0
+    while i < n {
+        let b = text.byte(i)
+        if quote != 0 {
+            if b == 92 { i = i + 2; continue }
+            if b == quote { quote = 0 }
+            i = i + 1
+            continue
+        }
+        if b == 34 || b == 39 { quote = b; i = i + 1; continue }
+        if b == 92 { i = i + 2; continue }
+        if b == 40 || b == 91 { depth = depth + 1; i = i + 1; continue }
+        if b == 41 || b == 93 {
+            if depth > 0 { depth = depth - 1 }
+            i = i + 1
+            continue
+        }
+        if depth == 0 && i + 3 <= n
+            && (b == 97 || b == 65)
+            && lower_byte(text.byte(i + 1)) == 110
+            && lower_byte(text.byte(i + 2)) == 100 {
+            let end = i + 3
+            let before_ok = if i == start { true } else { is_space(text.byte(i - 1)) || text.byte(i - 1) == 41 }
+            let after_ok = if end == n { true } else { is_space(text.byte(end)) || text.byte(end) == 40 }
+            if before_ok && after_ok {
+                let clause = text[start..i].trim()
+                if clause.len() > 0 { out.push(clause) }
+                start = end
+                i = end
+                continue
+            }
+        }
+        i = i + 1
+    }
+    let last = text[start..n].trim()
+    if last.len() > 0 { out.push(last) }
+    out
 }
 
 // Digits after `<key>:`; stops at the unit or a decimal point.

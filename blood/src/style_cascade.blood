@@ -1,8 +1,12 @@
 namespace cruor
 
-// Cascade: UA defaults, matched rules by specificity, inline style.
+// Cascade: UA defaults, matched rules by specificity, inline style, and CSS
+// custom properties (css-variables-1 §2-3).
 
-fn compute_one(d: Dom, rules: Vec<Rule>, node: u64, parent: Style, ctx: UnitCtx) -> Style {
+// Remaining var() expansion budget; cyclic references terminate at 0.
+const VAR_DEPTH: u64 = 8
+
+fn compute_one(d: Dom, rules: Vec<Rule>, node: u64, parent: Style, ctx: UnitCtx, mut inherited: VarEnv) -> (Style, VarEnv) {
     let s = Style.default()
     inherit(mut s, parent)
     if d.kind(node) == .Element {
@@ -11,6 +15,7 @@ fn compute_one(d: Dom, rules: Vec<Rule>, node: u64, parent: Style, ctx: UnitCtx)
         // HTML presentational hints sit between the UA sheet and author CSS.
         apply_presentational(mut s, d, node, ctx)
         let seen = Map.new<str, u64>()
+        let decls: Vec<Decl> = []
         for r in rules {
             if !media_matches(r.media, ctx.vp) { continue }
             if matches(r, d, node) {
@@ -18,7 +23,7 @@ fn compute_one(d: Dom, rules: Vec<Rule>, node: u64, parent: Style, ctx: UnitCtx)
                 for decl in r.decls {
                     let prev = seen.lookup(decl.name) ?? 0
                     if prev <= spec {
-                        apply_decl(mut s, decl.name, decl.value, parent, ctx)
+                        decls.push(decl.clone())
                         seen.insert(decl.name.clone(), spec)
                     }
                 }
@@ -27,11 +32,29 @@ fn compute_one(d: Dom, rules: Vec<Rule>, node: u64, parent: Style, ctx: UnitCtx)
         let inline = d.attr(node, "style") ?? ""
         if inline.len() > 0 {
             for decl in parse_declarations(inline) {
-                apply_decl(mut s, decl.name, decl.value, parent, ctx)
+                decls.push(decl.clone())
             }
         }
+        // Custom properties cascade by specificity and inherit from the parent
+        // (css-variables-1 §2.2, §3). Resolve them once at computed-value time
+        // with a depth cap, then substitute var() in the remaining declarations.
+        let raw = var_collect(decls.clone(), mut inherited)
+        let computed = var_env_new()
+        let k: u64 = 0
+        while k < raw.names.len() {
+            let name = raw.names[k].clone()
+            let val = var_substitute(raw.values[k], raw, VAR_DEPTH)
+            var_env_set(mut computed, name, val)
+            k = k + 1
+        }
+        for decl in decls {
+            if decl.name.starts_with("--") { continue }
+            let val = var_substitute(decl.value, computed, VAR_DEPTH)
+            apply_decl(mut s, decl.name, val, parent, ctx)
+        }
+        return (s, computed)
     }
-    s
+    (s, inherited.clone())
 }
 
 // One Style per DOM node, in arena order (parents come before children).
@@ -45,12 +68,16 @@ pub fn compute_all(d: Dom, rules: Vec<Rule>) -> Vec<Style> {
 // element child of the document, so `html { font-size: 20px }` scales rem.
 pub fn compute_all_vp(d: Dom, rules: Vec<Rule>, vp: Viewport) -> Vec<Style> {
     let styles: Vec<Style> = []
+    let envs: Vec<VarEnv> = []
     let root_font: u64 = 16
     let root_seen = false
     for i in 0..d.len() {
         let parent = d.parent(i)
         let parent_style = if parent == NO_PARENT { Style.default() } else { styles[parent] }
-        styles.push(compute_one(d, rules, i, parent_style, UnitCtx.new(root_font, vp)))
+        let parent_env = if parent == NO_PARENT { var_env_new() } else { envs[parent].clone() }
+        let (st, env) = compute_one(d, rules, i, parent_style, UnitCtx.new(root_font, vp), mut parent_env)
+        styles.push(st)
+        envs.push(env)
         if !root_seen && d.kind(i) == .Element
             && parent != NO_PARENT && d.kind(parent) == .Document {
             root_font = styles[i].font_size
@@ -60,15 +87,20 @@ pub fn compute_all_vp(d: Dom, rules: Vec<Rule>, vp: Viewport) -> Vec<Style> {
     styles
 }
 
-// Concatenates the text of every <style> element, for the stylesheet parser.
+// Concatenates the text of every applicable <style> element, for the
+// stylesheet parser. `media` is checked against the screen viewport.
 pub fn collect_style_text(d: Dom) -> str {
+    collect_style_text_vp(d, Viewport.default())
+}
+
+pub fn collect_style_text_vp(d: Dom, vp: Viewport) -> str {
     let out = ""
-    collect_style_text_into(mut out, d, 0)
+    collect_style_text_into(mut out, d, 0, vp)
     out
 }
 
-fn collect_style_text_into(mut out: str, d: Dom, node: u64) {
-    if d.kind(node) == .Element && d.tag(node) == "style" {
+fn collect_style_text_into(mut out: str, d: Dom, node: u64, vp: Viewport) {
+    if d.kind(node) == .Element && d.tag(node) == "style" && node_media_applies(d, node, vp) {
         for i in 0..d.child_count(node) {
             let ch = d.child(node, i)
             if d.kind(ch) == .Text {
@@ -77,22 +109,26 @@ fn collect_style_text_into(mut out: str, d: Dom, node: u64) {
         }
     }
     for i in 0..d.child_count(node) {
-        collect_style_text_into(mut out, d, d.child(node, i))
+        collect_style_text_into(mut out, d, d.child(node, i), vp)
     }
 }
 
-// Concatenates <style> text and <link rel=stylesheet> sheets in document
-// order, resolving hrefs against `base` (data: URIs work too).
+// Concatenates applicable <style> text and <link rel=stylesheet> sheets in
+// document order, resolving hrefs against `base` (data: URIs work too).
 pub fn collect_stylesheets(d: Dom, base: str) -> str needs { std.sys.Fs } {
+    collect_stylesheets_vp(d, base, Viewport.default())
+}
+
+pub fn collect_stylesheets_vp(d: Dom, base: str, vp: Viewport) -> str needs { std.sys.Fs } {
     let out = ""
-    collect_stylesheets_into(mut out, d, 0, base)
+    collect_stylesheets_into(mut out, d, 0, base, vp)
     out
 }
 
-fn collect_stylesheets_into(mut out: str, d: Dom, node: u64, base: str) needs { std.sys.Fs } {
+fn collect_stylesheets_into(mut out: str, d: Dom, node: u64, base: str, vp: Viewport) needs { std.sys.Fs } {
     if d.kind(node) == .Element {
         let tag = d.tag(node)
-        if tag == "style" {
+        if tag == "style" && node_media_applies(d, node, vp) {
             for i in 0..d.child_count(node) {
                 let ch = d.child(node, i)
                 if d.kind(ch) == .Text {
@@ -101,10 +137,9 @@ fn collect_stylesheets_into(mut out: str, d: Dom, node: u64, base: str) needs { 
             }
         } else if tag == "link" && link_is_stylesheet(d, node) {
             // WHATWG HTML §4.2.4: a stylesheet link only applies when its
-            // `media` attribute matches the screen. A missing attribute, or
-            // `all`/`screen`, applies; anything else (notably `print`) is
-            // skipped, so print-only sheets never restyle the page.
-            if link_media_applies(d, node) {
+            // `media` attribute matches the screen. `rel="alternate stylesheet"`
+            // is an opt-in alternative sheet and is skipped as well.
+            if link_media_applies(d, node, vp) {
                 let href = d.attr(node, "href") ?? ""
                 if href.len() > 0 {
                     out.push(load_text(base, href))
@@ -113,33 +148,32 @@ fn collect_stylesheets_into(mut out: str, d: Dom, node: u64, base: str) needs { 
         }
     }
     for i in 0..d.child_count(node) {
-        collect_stylesheets_into(mut out, d, d.child(node, i), base)
+        collect_stylesheets_into(mut out, d, d.child(node, i), base, vp)
     }
 }
 
-fn link_is_stylesheet(d: Dom, node: u64) -> bool {
+// WHATWG HTML §4.2.4: `alternate` anywhere in rel marks an alternative sheet.
+pub fn link_is_stylesheet(d: Dom, node: u64) -> bool {
     let rel = d.attr(node, "rel") ?? ""
+    let found = false
     for part in rel.split(" ") {
-        if eq_ignore_ascii_case(part, "stylesheet") {
-            return true
-        }
+        if eq_ignore_ascii_case(part, "alternate") { return false }
+        if eq_ignore_ascii_case(part, "stylesheet") { found = true }
     }
-    false
+    found
 }
 
-// Whether a `<link media=...>` applies to the screen.
+// Whether a `<style>` / `<link media=...>` applies to the screen.
 //
-// CSS Media Queries 4 §2: an absent or empty attribute means `all`. Only the
-// media types the screen engine implements are accepted; `print`, `speech`
-// and any `@media`-style query string are not screen sheets and are skipped.
-fn link_media_applies(d: Dom, node: u64) -> bool {
-    let raw = match d.attr(node, "media") {
-        .Some(v) => v,
-        .None => return true,
+// CSS Media Queries 4 §2: an absent or empty attribute means `all`. Comma
+// lists are ORs, so `screen, print` applies while `print` does not.
+fn node_media_applies(d: Dom, node: u64, vp: Viewport) -> bool {
+    match d.attr(node, "media") {
+        .Some(v) => media_list_matches(v, vp),
+        .None => true,
     }
-    let media = raw.trim().clone()
-    if media.len() == 0 { return true }
-    let lower = ascii_lower(media)
-    if lower == "all" || lower == "screen" { return true }
-    false
+}
+
+pub fn link_media_applies(d: Dom, node: u64, vp: Viewport) -> bool {
+    node_media_applies(d, node, vp)
 }

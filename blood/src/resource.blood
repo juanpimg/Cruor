@@ -20,12 +20,18 @@ pub const RESOURCE_MAX_BYTES: u64 = 8_388_608
 pub struct Resources {
     images: Vec<Image>, // one slot per DOM node; a 0x0 image means absent
     present: Vec<bool>,
+    bg_images: Vec<Image>, // one slot per DOM node; a 0x0 image means absent
+    bg_grads: Vec<Vec<GradStop>>,
+    bg_grad_angles: Vec<u64>,
 }
 
 pub fn Resources.none() -> Resources {
     let images: Vec<Image> = []
     let present: Vec<bool> = []
-    Resources { images, present }
+    let bg_images: Vec<Image> = []
+    let bg_grads: Vec<Vec<GradStop>> = []
+    let bg_grad_angles: Vec<u64> = []
+    Resources { images, present, bg_images, bg_grads, bg_grad_angles }
 }
 
 pub fn Resources.has_image(r: Resources, node: u64) -> bool {
@@ -38,6 +44,18 @@ pub fn Resources.image_width(r: Resources, node: u64) -> u64 {
 
 pub fn Resources.image_height(r: Resources, node: u64) -> u64 {
     if node < r.images.len() { r.images[node].height } else { 0 }
+}
+
+pub fn Resources.has_bg_image(r: Resources, node: u64) -> bool {
+    node < r.bg_images.len() && r.bg_images[node].width > 0 && r.bg_images[node].height > 0
+}
+
+pub fn Resources.bg_image(r: Resources, node: u64) -> Image {
+    if node < r.bg_images.len() { r.bg_images[node].clone() } else { empty_image() }
+}
+
+pub fn Resources.bg_gradient(r: Resources, node: u64) -> (Vec<GradStop>, u64) {
+    if node < r.bg_grads.len() { (r.bg_grads[node].clone(), r.bg_grad_angles[node]) } else { ([], 0) }
 }
 
 fn empty_image() -> Image {
@@ -350,9 +368,25 @@ pub fn load_image(base: str, reference: str) -> Image needs { std.sys.Fs } {
     try { decode(bytes)? } catch { Bad { .. } => empty_image() }
 }
 
-/// Loads every <img> of the document into a per-node table.
+// Cap on total decoded bytes of CSS background images per document (32 MiB).
+const BG_IMAGE_BUDGET: u64 = 33_554_432
+
+/// Loads every <img> and CSS `background-image` of the document into
+/// per-node tables. Styles are computed here because Style is Copy and cannot
+/// own the URL string; bg_resolve_for_node replays the same cascade.
 pub fn load_images(d: Dom, base: str) -> Resources needs { std.sys.Fs } {
-    let r = Resources { images: [], present: [] }
+    let r = Resources { images: [], present: [], bg_images: [], bg_grads: [], bg_grad_angles: [] }
+    let sheet = collect_stylesheets(d, base.clone())
+    let rules = parse_stylesheet(sheet.clone())
+    let styles = compute_all_vp(d, parse_stylesheet(sheet), Viewport.new(1024, 600))
+    let root_font: u64 = 16
+    for i in 0..d.len() {
+        if d.kind(i) == .Element && d.parent(i) != NO_PARENT && d.kind(d.parent(i)) == .Document {
+            root_font = styles[i].font_size
+            break
+        }
+    }
+    let bg_bytes: u64 = 0
     for i in 0..d.len() {
         let img = if d.kind(i) == .Element && d.tag(i) == "img" {
             let src = d.attr(i, "src") ?? ""
@@ -363,6 +397,29 @@ pub fn load_images(d: Dom, base: str) -> Resources needs { std.sys.Fs } {
         let ok = img.width > 0 && img.height > 0
         r.images.push(img)
         r.present.push(ok)
+        let (layer, url, g_stops, g_angle) = bg_resolve_for_node(d, rules, i, styles[i].font_size, root_font)
+        let has_bg = match layer {
+            .Some(l) => l.has_image,
+            .None => false,
+        }
+        let bg = if has_bg && bg_bytes < BG_IMAGE_BUDGET {
+            match url {
+                .Some(url) => {
+                    // data: payloads are decoded by load_image; bound their size.
+                    if url.starts_with("data:") && url.len() > 262_144 {
+                        empty_image()
+                    } else {
+                        let loaded = load_image(base, url)
+                        bg_bytes += loaded.pixels.len()
+                        loaded
+                    }
+                },
+                .None => empty_image(),
+            }
+        } else { empty_image() }
+        r.bg_images.push(bg)
+        r.bg_grads.push(g_stops)
+        r.bg_grad_angles.push(g_angle)
     }
     r
 }
@@ -373,53 +430,63 @@ fn blend_px(sc: u8, sa: u64, dc: u8, da: u64, out_a: u64) -> u8 {
     ((sc.to_u64() * sa + dc.to_u64() * da * (255 - sa) / 255) / out_a).to_u8()
 }
 
+// Nearest-neighbour scaled blit of one decoded image, alpha-blended and
+// clipped to the canvas. The sampling uses the full (w, h) even when clipped.
+fn blit_image(mut c: Canvas, img: Image, x: u64, y: u64, w: u64, h: u64) {
+    if img.width == 0 || img.height == 0 || w == 0 || h == 0 || x >= c.width || y >= c.height { return }
+    let vis_w = if w > c.width - x { c.width - x } else { w }
+    let vis_h = if h > c.height - y { c.height - y } else { h }
+    let iw = img.width
+    let ih = img.height
+    let row: u64 = 0
+    while row < vis_h {
+        let dy = y + row
+        let sy = row * ih / h
+        let col: u64 = 0
+        while col < vis_w {
+            let dx = x + col
+            let sx = col * iw / w
+            let si = (sy * iw + sx) * 4
+            let sa = img.pixels[si + 3].to_u64()
+            if sa > 0 {
+                let di = (dy * c.width + dx) * 4
+                let sr = img.pixels[si]
+                let sg = img.pixels[si + 1]
+                let sb = img.pixels[si + 2]
+                if sa == 255 {
+                    c.pixels[di] = sr
+                    c.pixels[di + 1] = sg
+                    c.pixels[di + 2] = sb
+                    c.pixels[di + 3] = 255
+                } else {
+                    let dr = c.pixels[di]
+                    let dg = c.pixels[di + 1]
+                    let db = c.pixels[di + 2]
+                    let da = c.pixels[di + 3].to_u64()
+                    let out_a = sa + da * (255 - sa) / 255
+                    if out_a > 0 {
+                        c.pixels[di] = blend_px(sr, sa, dr, da, out_a)
+                        c.pixels[di + 1] = blend_px(sg, sa, dg, da, out_a)
+                        c.pixels[di + 2] = blend_px(sb, sa, db, da, out_a)
+                        c.pixels[di + 3] = out_a.to_u8()
+                    }
+                }
+            }
+            col += 1
+        }
+        row += 1
+    }
+}
+
 /// Draws the image registered for `node` scaled into the w x h box at
 /// (x, y) with nearest-neighbour sampling, alpha-blended onto the canvas.
 pub fn Resources.paint_image(r: Resources, mut c: Canvas, node: u64, x: u64, y: u64, w: u64, h: u64) {
     if !r.has_image(node) || w == 0 || h == 0 { return }
-    let iw = r.images[node].width
-    let ih = r.images[node].height
-    if iw == 0 || ih == 0 { return }
-    let row: u64 = 0
-    while row < h {
-        let dy = y + row
-        if dy < c.height {
-            let sy = row * ih / h
-            let col: u64 = 0
-            while col < w {
-                let dx = x + col
-                if dx < c.width {
-                    let sx = col * iw / w
-                    let si = (sy * iw + sx) * 4
-                    let sa = r.images[node].pixels[si + 3].to_u64()
-                    if sa > 0 {
-                        let di = (dy * c.width + dx) * 4
-                        let sr = r.images[node].pixels[si]
-                        let sg = r.images[node].pixels[si + 1]
-                        let sb = r.images[node].pixels[si + 2]
-                        if sa == 255 {
-                            c.pixels[di] = sr
-                            c.pixels[di + 1] = sg
-                            c.pixels[di + 2] = sb
-                            c.pixels[di + 3] = 255
-                        } else {
-                            let dr = c.pixels[di]
-                            let dg = c.pixels[di + 1]
-                            let db = c.pixels[di + 2]
-                            let da = c.pixels[di + 3].to_u64()
-                            let out_a = sa + da * (255 - sa) / 255
-                            if out_a > 0 {
-                                c.pixels[di] = blend_px(sr, sa, dr, da, out_a)
-                                c.pixels[di + 1] = blend_px(sg, sa, dg, da, out_a)
-                                c.pixels[di + 2] = blend_px(sb, sa, db, da, out_a)
-                                c.pixels[di + 3] = out_a.to_u8()
-                            }
-                        }
-                    }
-                }
-                col += 1
-            }
-        }
-        row += 1
-    }
+    blit_image(mut c, r.images[node], x, y, w, h)
+}
+
+/// Draws one CSS background-image tile registered for `node`.
+pub fn Resources.paint_bg_image(r: Resources, mut c: Canvas, node: u64, x: u64, y: u64, w: u64, h: u64) {
+    if !r.has_bg_image(node) || w == 0 || h == 0 { return }
+    blit_image(mut c, r.bg_images[node], x, y, w, h)
 }
