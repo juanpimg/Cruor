@@ -10,6 +10,9 @@ namespace cruor_display
 pub const MIN_RASTER_SCALE: f32 = 0.25
 // Largest accepted raster scale (covers 8x HiDPI displays).
 pub const MAX_RASTER_SCALE: f32 = 8.0
+// Bound on nested group items so a hostile display list cannot exhaust the
+// stack while scaling (#27).
+pub const MAX_DISPLAY_DEPTH: u64 = 256
 
 // An owned CSS->raster geometry transform.
 @derive(Copy, Eq)
@@ -65,7 +68,7 @@ pub fn RasterScale.apply(s: RasterScale, list: DisplayList) -> DisplayList {
     if s.is_identity() { return list.clone() }
     let out = DisplayList.new()
     for i in 0..list.items.len() {
-        out.items.push(s.scale_item(list.items[i]))
+        out.items.push(s.scale_item(list.items[i], 0))
     }
     for i in 0..list.spatial_nodes.len() {
         out.spatial_nodes.push(s.scale_spatial_node(list.spatial_nodes[i]))
@@ -95,7 +98,7 @@ priv fn RasterScale.scale_clip_node(s: RasterScale, node: ClipNode) -> ClipNode 
     ClipNode { rect: s.rect(node.rect), radii: scale_radii(node.radii, s.factor) }
 }
 
-priv fn RasterScale.scale_item(s: RasterScale, item: DisplayItem) -> DisplayItem {
+priv fn RasterScale.scale_item(s: RasterScale, item: DisplayItem, depth: u64) -> DisplayItem {
     match item {
         .SolidColor { rect, color } => .SolidColor { rect: s.rect(rect), color },
         .Border { rect, sides } => .Border { rect: s.rect(rect), sides: scale_sides(sides, s.factor) },
@@ -184,14 +187,10 @@ priv fn RasterScale.scale_item(s: RasterScale, item: DisplayItem) -> DisplayItem
         .EffectGroup { rect, filters, blend, items } => {
             let scaled_filters: Vec<FilterFunction> = []
             for i in 0..filters.len() { scaled_filters.push(scale_filter(filters[i], s.factor)) }
-            let scaled_items: Vec<DisplayItem> = []
-            for i in 0..items.len() { scaled_items.push(s.scale_item(items[i])) }
-            .EffectGroup { rect: s.rect(rect), filters: scaled_filters, blend, items: scaled_items }
+            .EffectGroup { rect: s.rect(rect), filters: scaled_filters, blend, items: s.scale_items(items, depth) }
         }
         .OpacityGroup { rect, opacity, items } => {
-            let scaled_items: Vec<DisplayItem> = []
-            for i in 0..items.len() { scaled_items.push(s.scale_item(items[i])) }
-            .OpacityGroup { rect: s.rect(rect), opacity, items: scaled_items }
+            .OpacityGroup { rect: s.rect(rect), opacity, items: s.scale_items(items, depth) }
         }
         .Gradient { rect, gradient } => .Gradient {
             rect: s.rect(rect),
@@ -273,6 +272,16 @@ priv fn RasterScale.scale_item(s: RasterScale, item: DisplayItem) -> DisplayItem
         .PushClipNode { id } => .PushClipNode { id },
         .PopClipNode => .PopClipNode,
     }
+}
+
+// Nested items past MAX_DISPLAY_DEPTH are dropped instead of recursing.
+priv fn RasterScale.scale_items(s: RasterScale, items: Vec<DisplayItem>, depth: u64) -> Vec<DisplayItem> {
+    let scaled: Vec<DisplayItem> = []
+    if depth >= MAX_DISPLAY_DEPTH { return scaled }
+    for i in 0..items.len() {
+        scaled.push(s.scale_item(items[i], depth + 1))
+    }
+    scaled
 }
 
 priv fn scale_text_mask_run(run: TextMaskRun, s: RasterScale) -> TextMaskRun {

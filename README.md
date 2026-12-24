@@ -195,9 +195,11 @@ Cruor es pre-alpha y el trabajo se organiza en **work packages (WPs)** atómicos
 
 Para elegir trabajo: `python3 tools/wp_plan.py --board --profile light` (o `heavy`, heredado de la etapa Rust). Los agentes preparan PRs, nunca fusionan.
 
-## Seguridad
+## Seguridad / limitaciones
 
 **Limitación conocida:** **sin sandbox del renderer** (#33, [`AUDIT-2026-12-24.md`](docs/blood-port/AUDIT-2026-12-24.md)); el shell corre sin Landlock y TLS es pre-alpha sin auditar. No trates Cruor como un navegador seguro para navegación de producción.
+
+**Cadena de suministro FFI (#34):** `blood/third_party/ui/lib/libwgpu_native.so` es un binario **opcional de escritorio** (~9,7 MB, solo necesario para `--ui`) que **no tiene hash registrado en `package.lock`**; el hardening ELF (`RELRO`, `NOW`, stack protector) proviene de la **política de linker por defecto de Blood**, no de flags declarados en el paquete UI. Ver [`REMEDIATION-PLAN.md`](docs/blood-port/REMEDIATION-PLAN.md).
 
 Para reportar vulnerabilidades, **no abras un issue público**. Usa un aviso de seguridad privado en GitHub o consulta [`SECURITY.md`](SECURITY.md):
 

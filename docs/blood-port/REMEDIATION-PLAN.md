@@ -252,3 +252,68 @@ python3 tools/check_docs_links.py
 ./blood/cruor --frame-probe
 ./blood/cruor --cache-probe
 ```
+
+---
+
+## Estado de ejecución (2026-12-24)
+
+Olas **W1–W6 ejecutadas** sobre el árbol Blood (sin compilación por subagentes;
+tests, build y mediciones ejecutados por el orquestador):
+
+| Ola | Ejecución | Evidencia |
+|---|---|---|
+| **W1 Seguridad P0** | #5 `resolve_ref`, #7 SHA-256 de caché, #6 `allow_private_ips: false`, #26 cotas de píxeles/colspan, #27 profundidad, #32/#33 exports y aviso de sandbox, #34 FFI, #6b `.Process` | `blood/src/w1_security_tests.blood`, `AUDIT-2026-12-24.md` |
+| **W2 CI y gates** | workflow `docs.yml` con `blood/tools/check_sizes.sh blood/src`, #29 ficheros ≤500 líneas, #31 cifras reales, **#30** `check_no_compile_gates.py` → **45/45 gates activos**, 14 gates históricos documentados en `HISTORICAL_GATES` | `python3 tools/check_no_compile_gates.py` → exit 0 |
+| **W3 H6 conectado** | #10–#14 `State` con `Vec<CacheEntry>`/`CookieJar`/`now`, `fetch_page_cached`, `If-Modified-Since`, `Set-Cookie`, `FrameBudget.invalidate`, URL final tras redirecciones, `resolve_nav_url` | `blood/src/h6_tests.blood`, `blood/src/w3_cache_tests.blood` |
+| **W4 Integración lanes** | #1 `float`/`clear`/`list-style-type`, #2 `background-image`/gradientes/capas, #14 `var()`, #15–#18 `@media` y selectores, #24 `FontDatabase`/`@font-face`, respetando la exclusión de #36 | `blood/src/w4_css_tests.blood`, `H5-PARITY.md` |
+| **W5 JS y conformidad** | #3 `<script>` ejecutado en `render_document`, #19–#25 entidades, foreign content, bitwise, escapes, `const`/TDZ, `innerHTML` inerte | `blood/src/w5_js_tests.blood`, `blood/src/w5_script_tests.blood` |
+| **W6 Limpieza** | #28 módulos muertos, **#35b/#36** `blood/lanes/README.md` (21 `cruor_core` duplicados + colisiones + regla de exclusión), **#37** lanes con errores residuales, **#38** 25 cachés `lanes/*/.blood/` (229 MB) podadas y `libwgpu_native.so` documentado, **#34** nota de seguridad en `README.md`, **#30b** gates coherentes | `git status --short`, `blood/lanes/README.md`, `README.md` |
+
+**Tests Blood:** `tools/blood1 test` → **2039/2039** bloques `test` verdes.
+**Tamaños:** `blood/tools/check_sizes.sh blood/src` → exit 0 (tope 500 líneas).
+**Gates Python sin compilación:** `python3 tools/check_no_compile_gates.py` →
+**45/45 activos**, 14 históricos excluidos, exit 0.
+
+### Paridad medida frente a Chrome (W4/W5)
+
+Método: `python3 /tmp/opencode/measure_h5.py`, Chrome
+`/opt/google/chrome/chrome --headless=new` a la altura exacta del PNG de Cruor;
+paridad = `100 - changed_pct` (`tools/visual_parity.py`). Detalle en
+[`H5-PARITY.md`](H5-PARITY.md).
+
+| Conjunto | Antes (2026-12-23) | Medido (2026-12-24) | Barra |
+|---|---:|---:|---:|
+| `01-simple-article` | 89.80 | **89.80** | — |
+| `02-colored-boxes` | 97.07 | **97.07** | — |
+| `03-nested-lists` | 96.53 | **96.52** | — |
+| `04-links-and-headings` | 92.24 | **92.24** | — |
+| `06-simple-table` | 95.15 | **95.15** | — |
+| `08-blog-page` | 90.99 | **90.99** | — |
+| `10-flex` | 99.29 | **99.29** | — |
+| `showcase` | 25.05 | **61.69** | — |
+| **Media 8 fixtures** | 85.76 | **90.50** | ≥ 97 **ABIERTO** |
+| `arch_wiki` | 96.79 | **95.62** | — |
+| `debian_intro` | 87.42 | **83.33** | — |
+| `curl_se` | 54.24 | **61.66** | — |
+| **Media 3 sitios reales** | 79.48 | **80.20** | ≥ 85 **ABIERTO** |
+
+### Queda ABIERTO (no declarar verde)
+
+- **H5 (fixtures ≥ 97, sitios reales ≥ 85)**: medido 90.50 / 80.20; H5 sigue
+  abierto. Causas: **fuentes del sistema / discovery** (fallback calibrado),
+  fidelidad del **`hero`/gradientes de `showcase`** (61.69) y
+  **`background-repeat: space/round`**, además de **`<script>` ya ejecutado pero
+  sin `setTimeout`/`setInterval` ni `DOMContentLoaded`** (lo que limita el DOM
+  dinámico de sitios como `curl_se`).
+- **H6 persistencia**: caché HTTP y cookies viven **solo en memoria**; falta
+  persistencia en disco de caché y jar, y soporte de **múltiples cabeceras
+  `Set-Cookie`** en una misma respuesta.
+- **#6 SSRF / CLI**: el flag explícito **`--allow-private-ips`** para opt-in en
+  `--dump`, `--cache-probe` y render aún **no está expuesto** en la CLI
+  (`allow_private_ips: false` ya está fijado por defecto en el fetcher).
+- **#34 supply chain FFI**: `libwgpu_native.so` (binario opcional de escritorio,
+  ~9,7 MB) **no tiene hash registrado en `package.lock`**; el hardening ELF
+  depende de la política del linker por defecto de Blood. Documentado como
+  limitación known en [`README.md`](../../README.md).
+- **#33 sandbox del renderer**: `sandbox_launch` devuelve `Unsupported`, el
+  shell corre sin Landlock; aviso explícito en `README.md`.

@@ -1,67 +1,79 @@
-# H5 — Fidelidad del motor: medición real (2026-12-23)
+# H5 — Fidelidad del motor: medición real (2026-12-24, tras W4/W5)
 
-> Método: se renderiza el mismo fichero con **Cruor** (`./cruor page.html out.png W`)
-> y con **Google Chrome headless** (`--headless --disable-gpu --screenshot
-> --window-size=W,H --hide-scrollbars`), y se compara píxel a píxel con
+> Método: `python3 /tmp/opencode/measure_h5.py`. Se renderiza el mismo fichero
+> con **Cruor** (`./cruor page.html out.png W`) y con **Google Chrome headless**
+> (`/opt/google/chrome/chrome --headless=new --no-sandbox --disable-gpu
+> --hide-scrollbars --force-device-scale-factor=1 --window-size=W,H
+> --virtual-time-budget=2000 --screenshot=...`), usando **la altura exacta del
+> PNG de Cruor** para Chrome. Se compara píxel a píxel con
 > `tools/visual_parity.py` (diferencia máxima por canal > 16 cuenta como píxel
 > cambiado). Paridad = `100 - changed_pct`.
 
-## Fixtures del motor (800 px)
+## Fixtures del motor (800 px; `showcase` a 1024 px)
 
 | Fixture | Paridad | Cambiado | Media abs | Tamaño |
 |---|---:|---:|---:|---|
 | `10-flex` | **99.29** | 0.71 % | 0.48 | 800×576 |
 | `02-colored-boxes` | **97.07** | 2.93 % | 2.04 | 800×402 |
-| `03-nested-lists` | **96.53** | 3.48 % | 3.94 | 800×400 |
+| `03-nested-lists` | **96.52** | 3.48 % | 3.94 | 800×400 |
 | `06-simple-table` | **95.15** | 4.85 % | 5.38 | 800×245 |
 | `04-links-and-headings` | **92.24** | 7.76 % | 8.87 | 800×469 |
 | `08-blog-page` | **90.99** | 9.01 % | 10.76 | 800×895 |
 | `01-simple-article` | **89.80** | 10.20 % | 11.90 | 800×326 |
-| `showcase` (complejo) | **25.05** | 74.95 % | 103.59 | 1024×768 |
+| `showcase` (complejo) | **61.69** | 38.31 % | 34.08 | 1024×787 |
 
-**Media de los 8 fixtures: 85.76.**
-Media sin el fixture complejo: **94.44**.
+**Media de los 8 fixtures: 90.50** (antes de W4/W5: **85.76**).
+Media sin el fixture complejo: **94.44** (sin cambios).
+`showcase` subió de **25.05** a **61.69** (+36.64 puntos) tras integrar
+`float`, `background-image`/gradientes, `var()`, `@media` y fuentes.
 
-## Sitios reales (1024×768)
+## Sitios reales (1024 px)
 
-| Sitio | Paridad | Cambiado | Media abs |
-|---|---:|---:|---:|
-| `arch_wiki` | **96.79** | 3.21 % | 4.00 |
-| `debian_intro` | **87.42** | 12.58 % | 17.50 |
-| `curl_se` | **54.24** | 45.76 % | 72.10 |
+| Sitio | Paridad | Cambiado | Media abs | Tamaño |
+|---|---:|---:|---:|---|
+| `arch_wiki` | **95.62** | 4.38 % | 5.51 | 1024×3447 |
+| `debian_intro` | **83.33** | 16.67 % | 24.12 | 1024×3899 |
+| `curl_se` | **61.66** | 38.34 % | 66.78 | 1024×2654 |
 
-**Media de los 3: 79.48.**
+**Media de los 3: 80.20** (antes de W4/W5: **79.48**). `curl_se` subió de
+**54.24** a **61.66**; `arch_wiki` bajó de 96.79 a 95.62 y `debian_intro` de
+87.42 a 83.33 al cambiar la altura de Chrome a la altura exacta de Cruor y al
+habilitar `<script>` en el pipeline.
 
-## Diagnóstico honesto
+## Estado honesto de la puerta H5
 
-- El motor acierta en **layouts simples y medios** (90–99 %).
-- **`showcase` está roto** (25 %): fondo del `hero` sangra sobre todo el
-  documento, las tarjetas flotantes se solapan y la media query no se aplica.
-  Es un fallo real de layout/paint, no de medición.
-- **`curl_se` está roto** (54 %): probablemente fuentes y `@media`.
-- El objetivo del plan era 97+ en fixtures y 85+ en sitios reales: **no se
-  cumple**; los fixtures están a 94.4 de media (sin el complejo) y los sitios a
-  79.5.
+**La barra de H5 (fixtures ≥ 97 y sitios reales ≥ 85) sigue ABIERTA.** La
+medición actual es **90.50 / 80.20**; ni la media de los 8 fixtures ni la de
+los 3 sitios reales alcanza el umbral, y el fixture complejo (`61.69`) y
+`curl_se` (`61.66`) siguen muy por debajo. No se publica ningún «PASS» de H5.
 
-## Qué falta para cerrar H5
+### Causas restantes (ordenadas por impacto)
 
-1. **`showcase`**: aislar el sangrado del fondo del `hero` (posición de la caja
-   que pinta el `background-image` a tamaño completo) y el solape de tarjetas
-   (probablemente `float`/`position` dentro de un contenedor sin altura).
-2. **`curl_se`**: comparar tipografías (el fallback de fuentes cambia el ancho
-   de línea y desplaza todo el layout).
-3. **Media queries**: el fixture `showcase` documenta "media queries" y la
-   versión de Cruor no aplica la regla de ancho, lo que sugiere un fallo en
-   `@media` sobre el viewport de 1024.
-4. **Fuentes del sistema**: sin descubrimiento de fuentes, todo cae al fallback
-   calibrado; la paridad de texto depende de ello.
+1. **Fuentes y descubrimiento del sistema**: no hay discovery de fuentes del
+   sistema; todo cae al fallback calibrado, lo que cambia el ancho de línea y
+   desplaza el layout de textos largos (`curl_se`, `debian_intro`,
+   `01-simple-article`).
+2. **Fidelidad del `hero`/gradientes de `showcase`**: el fondo gradiente del
+   `hero` y la composición de capas de fondo aún no coinciden con Chrome
+   (residual de 38.31 % de píxeles cambiados); revisar la caja que pinta
+   `background-image`, `background-size` y `background-position`, además de
+   `background-repeat: space/round`, que falta.
+3. **`<script>` ya se ejecuta, pero sin temporizadores ni `DOMContentLoaded`**:
+   W5 conectó `js.run_scripts` durante la navegación, aunque el motor todavía
+   no expone `setTimeout`/`setInterval` ni dispara `DOMContentLoaded`; los
+   scripts dependientes de eventos o timers no modifican el DOM como en Chrome.
+4. **`background-repeat: space/round`**: sin soporte, los tiles de fondo
+   divergen en los casos que lo usan.
 
 ## Reproducir
 
 ```bash
 cd blood
 ./cruor fixtures/10-flex.html /tmp/a.png 800
-google-chrome-stable --headless --disable-gpu --screenshot=/tmp/b.png \
-  --window-size=800,900 --hide-scrollbars file://$PWD/fixtures/10-flex.html
+/opt/google/chrome/chrome --headless=new --no-sandbox --disable-gpu \
+  --hide-scrollbars --force-device-scale-factor=1 \
+  --window-size=800,$(python3 -c 'from PIL import Image;print(Image.open("/tmp/a.png").height)') \
+  --virtual-time-budget=2000 --screenshot=/tmp/b.png \
+  file://$PWD/fixtures/10-flex.html
 python3 ../tools/visual_parity.py /tmp/b.png /tmp/a.png
 ```
