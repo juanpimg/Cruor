@@ -7,15 +7,19 @@ Si no puedes cumplirlas, para y pregunta. Mantén este archivo por debajo de 200
 
 ## 0. Estrategia vigente
 
-La estrategia vigente es la hoja de ruta aprobada (PR #2290, mergeado) hacia un
-navegador 100 % utilizable en producción. **Lee antes de trabajar**:
-`docs/superpowers/specs/2026-11-24-cruor-ambition-design.md` (spec v2) y
-`docs/superpowers/plans/2026-11-24-cruor-ambition-master-plan.md` (master plan).
-El índice operativo es `docs/AGENT-INDEX.md`.
+El motor es **100 % Blood** (sin Rust activo; el árbol Rust está retirado en
+`crates/_retired/`). El plan operativo vigente es
+`docs/blood-port/REMEDIATION-PLAN.md`, con la auditoría en
+`docs/blood-port/AUDIT-2026-12-24.md`, la paridad medida en
+`docs/blood-port/H5-PARITY.md` y el estado de H6 en
+`docs/blood-port/H6-CACHE-COOKIES-FRAMES.md`. `README.md` declara **sin sandbox
+del renderer** (#33).
 
-- La barra de producción es la del **spec §2** (WPT con allowlist = 0, 100/100
-  sitios, estabilidad, seguridad, distribución, etc.); ningún plan puede
-  rebajarla. Los números publicados son **conseguidos**, nunca planeados.
+- **Los documentos de `docs/superpowers/` y `docs/AGENT-INDEX.md` son históricos
+  (etapa Rust)**: conservan la barra de producción del spec §2 como referencia,
+  pero ninguna cifra suya describe hoy el motor Blood. Los números publicados
+  sobre Blood son **medidos** (H5-PARITY.md, H6-CACHE-COOKIES-FRAMES.md), nunca
+  planeados; H5 y H6 siguen abiertos.
 - Los hitos **M0–M12** son **dependencias lógicas, sin fechas**. Un hito se
   cierra cuando su barra de aceptación está verde; otro puede empezar antes
   solo si no comparte archivos y su barra no depende del anterior.
@@ -35,58 +39,61 @@ El índice operativo es `docs/AGENT-INDEX.md`.
 ## 1. Orientación antes de tocar nada
 1. Lee la sección 0, `README.md`, `docs/ARCHITECTURE.md` (DAG y §3.1) y este archivo.
 2. `git status --short`; NO pises cambios ajenos sin commitear. Trabaja en worktree.
-3. Verifica el código, no solo la documentación: `docs/GAPS.md` y `docs/ROADMAP.md`
-   son resúmenes; la verdad es el código y sus tests. Abre issue si están desactualizados.
-4. No edites artefactos generados: `PROGRESS.md`, `docs/status/*`,
-   `docs/audit/FINDINGS.md`, `docs/work-packages/BOARD.md` (regenerado por el motor).
+3. Verifica el código y sus tests, no solo la documentación: la auditoría
+   `docs/blood-port/AUDIT-2026-12-24.md`, `H5-PARITY.md` y
+   `H6-CACHE-COOKIES-FRAMES.md` son resúmenes con evidencia; la verdad es
+   `blood/src` y `blood1 test`. Abre issue si los docs están desactualizados.
+4. No edites artefactos generados de la etapa Rust (`docs/status/*`,
+   `docs/audit/FINDINGS.md`, `docs/work-packages/BOARD.md`).
 
-## 2. Vetos absolutos
-- Cero `unsafe` en todo el código Blood. Cero `Rc`/`RefCell`/`Weak` en código nuevo.
-- Cero `Rc<`, `Rc<RefCell<`, `Weak<` en código nuevo. Usa `NodeId` + arena,
-  `Arc<T>` solo para payload inmutable `Send + Sync`, o `mpsc` para mutación.
-  Excepción documentada: el `ContextHost` (`Rc<RefCell<Host>>`) guardado en el
-  `HostDefined` del runtime es el único dueño del estado JS; no es estado TLS ni global.
-- Cero lifetimes propios ('a) en tipos públicos que crucen crates. Préstamos
-  cortos dentro de un módulo están bien.
-- Cero dependencias que implementen parseo HTML/CSS, layout o pintado
-  (html5ever, cssparser, selectores, stylo, taffy, blitz…). Consulta §3.1.
-  Excepción temporal: `cruor-rune` usa `rune` (UI framework con taffy + wgpu)
-  como shell por defecto hasta que exista `cruor-ui` (plan 2026-12-01-ui-framework).
-  La excepción está documentada en `docs/architecture-deps.toml` y en `deny.toml`;
-  la migración a UI nativa es un hito pendiente (M9).
-- Cero dependencias circulares entre crates. Un edge nuevo requiere PR de
-  arquitectura + actualización del DAG.
+## 2. Vetos absolutos (Blood)
+- **Cero `unsafe`**: Blood no expone `unsafe` en el motor; la única FFI de bajo
+  nivel es el wrapper de clang y `libwgpu_native` para la ventana, aislados en
+  `blood/third_party/ui/package.blood`. No hay atributos de compilador Rust:
+  el motor se verifica con `tools/blood1`.
+- **Propiedad y ownership en Blood**: cero `Rc`/`RefCell`/`Weak` (no existen en
+  Blood). Usa la arena contigua `Vec<Node>` con `NodeId` (índice + generación) y
+  punteros intrusivos; el estado fluye por parámetros `mut`/`move` según el
+  contrato de cada función. **Sin estado global mutable ni variables globales
+  compartidas.**
+- **Cero dependencias que implementen parseo HTML/CSS, layout o pintado**: todo
+  se escribe en Blood sobre `std`; solo se permiten dependencias de bajo nivel
+  (`pkg/http`, `pkg/ui`, `wgpu-native`), documentadas en `docs/ARCHITECTURE.md`.
+- **Sin sandbox del renderer** (#33): `src/sandbox_launch.blood` devuelve
+  `Unsupported`; está documentado en la cabecera de `README.md` y no se anuncia
+  aislamiento que no existe.
+- Cero dependencias circulares entre módulos del DAG. Un edge nuevo requiere PR
+  de arquitectura + actualización del DAG.
 
 ## 3. DAG: quién puede importar a quién
     core → html, css, net, js, image, fonts
     css + fonts → layout → paint → raster → render → webview → browser; browser → sandbox (hoja), ui (ver docs/architecture-deps.toml), rune (shell temporal)
     image + fonts → svg → render
     display (core + fonts) es el contrato de paint y raster.
-    ui (core + css + display + fonts + layout + paint) es el framework de UI del shell (crates/ui, aún no creado).
-    rune (core → webview → rune) es el shell por defecto temporal; excepción documentada al veto de §2.
+    ui (core + css + display + fonts + layout + paint) es el framework de UI del shell (blood/src/ui, aún no creado).
+    rune (core → webview → rune) era el shell temporal del árbol Rust (retirado).
 Prohibiciones clave:
-- `net` NUNCA importa `js` (PAC usa el trait `PacEvaluator`).
+- `net` NUNCA importa `js` (usa providers).
 - `js` NUNCA importa `net`, `layout`, `paint` ni `render` (usa providers).
 - `layout` NUNCA importa `paint`, `display` ni `render`.
 - `paint` NUNCA importa `render`, `webview` ni UI; `raster` es su dependencia de
-  rasterización de bajo nivel (spec §2.3: `paint` extrae su rasterizador) y NUNCA importa `layout`.
-- `webview` NUNCA importa winit/softbuffer/UI; `browser` importa `webview`, `sandbox`
-  y `ui` (UI del shell construida sobre el motor propio, no sobre un framework externo).
-- `ui` NUNCA importa `render`, `webview`, `js`, `net` ni `browser` (es consumido
-  por `browser`; reutiliza layout/paint/display del motor).
-- `test_harness`/`bench` son herramientas: nadie del motor depende de ellos.
+  rasterización de bajo nivel y NUNCA importa `layout`.
+- `webview` NUNCA importa UI; `browser` importa `webview`, `sandbox` y `ui`.
+- `ui` NUNCA importa `render`, `webview`, `js`, `net` ni `browser` (reutiliza
+  layout/paint/display del motor).
+- `blood/lanes/*-port` y `blood/lanes/*/tests` son herramientas y ports: nadie
+  del pipeline en `blood/src` depende de ellos.
 
 ## 4. Tamaño y forma de archivos
-- Archivo `.rs` nuevo: **≤ 400 líneas** (objetivo) / **500 líneas** (tope duro).
+- Archivo `.blood` nuevo: **≤ 400 líneas** (objetivo) / **500 líneas** (tope duro).
 - Modificar un archivo > 500 líneas: divide primero la sección que tocas en un
-  submódulo, salvo excepción documentada con
-  `// ARCH-EXCEPTION(#issue): motivo; plan de reducción en <issue>`.
-- Crate: objetivo ≤ 12.000 líneas de `src/`; > 20.000 requiere plan de escisión.
-- Un módulo público expone uno o pocos tipos relacionados; el fichero de
-  entrada solo re-exporta.
-- Contratos entre paquetes: enums/structs owned, `Copy` cuando sea posible, sin
-  `Rc`/`RefCell`/lifetimes propios. Las interfaces se congelan en el paquete
-  consumidor.
+  submódulo (`# ARCH-EXCEPTION(#issue): motivo; plan de reducción en <issue>`
+  solo si está documentado en un issue).
+- Directorio de `blood/src`: objetivo ≤ 12.000 líneas; > 20.000 requiere plan de escisión.
+- Un módulo público expone uno o pocos tipos relacionados.
+- Contratos entre capas: tipos owned y `Copy` cuando sea posible, sin `Rc`/
+  `RefCell`/préstamos con lifetime ni estado global. Las interfaces se congelan
+  en el consumidor.
 
 ## 5. TDD — ley de hierro
 1. Un test mínimo que compruebe comportamiento observable (no un mock).
@@ -102,29 +109,29 @@ Prohibiciones clave:
     tools/blood1 check
     tools/blood1 test
     tools/blood1 build -o out
-    tools/check_sizes.sh
-    python3 tools/check_docs_links.py
-    python3 tools/update_progress.py --check
+    tools/check_sizes.sh ../blood/src
+    python3 ../tools/check_docs_links.py
+    python3 ../tools/check_no_compile_gates.py   # gates puros Python; 41/58, ver #30
 Cero advertencias. Reporta cada comando con su código de salida. Nunca digas
-"verde" sin salida pegada.
+"verde" sin salida pegada. Desde `cd blood`, los scripts Python de la raíz del
+repo se invocan con `../tools/...` (no existen en `blood/tools/`).
 
-Si el disco impide ejecutar el harness de conformidad, no actualices
-`[gate].verified_commit` a mano: `python3 tools/check_conformance_freshness.py`
-informa (sin compilar) si el sello está obsoleto frente a cambios en
-`crates/{html,css,render,test_harness}` o `tests/{html5lib-tests,wpt}`.
-`update_coverage.py --check` seguirá fallando hasta que el gate se vuelva a medir.
+Los gates de conformidad y cobertura (`tools/update_progress.py`,
+`tools/update_coverage.py`, `tools/audit_coverage.py`) pertenecen al árbol Rust
+retirado y quedan marcados como históricos (#30). Para cambios visuales o de
+paridad, re-mide contra Chrome siguiendo `docs/blood-port/H5-PARITY.md`; para
+caché/cookies/frames, usa los probes `--cache-probe` y `--frame-probe` de
+`docs/blood-port/H6-CACHE-COOKIES-FRAMES.md`.
 
 ## 7. Dependencias, métricas y entrega
 - Diseño de specs vivas (WHATWG/W3C/RFC); prohíbido inventar algoritmos.
-- Dependencias Python de herramientas (ninguna compila el motor): `python3-pil` para
-  `tools/visual_parity*.py` y `python3-lxml` sólo para los subcomandos HTML de
-  `tools/whatwg_spec.py` (`toc`, `section`, `errors`); `fetch` y `entities` y
-  `--help` funcionan sin lxml. El caché de specs se valida por tamaño **y**
-  SHA-256 (`<archivo>.sha256`).
+- Dependencias Python de herramientas (ninguna compila el motor): `python3-pil`
+  para `python3 ../tools/visual_parity.py` (desde `cd blood`; ver
+  `docs/blood-port/H5-PARITY.md`).
 - Nueva dependencia externa: solo transporte/cripto/ventana/tipografía de bajo
-  nivel, previa lectura de `docs/ARCHITECTURE.md` §3.1 y aprobación.
-- Si cambia el inventario de archivos: `tools/audit_coverage.py --generate` y
-  marcar filas como covered SOLO tras leerlas. Ledger en 0 pendientes.
+  nivel, previa lectura de `docs/ARCHITECTURE.md` y aprobación.
+- `tools/audit_coverage.py --generate` y el ledger de cobertura pertenecen a la
+  etapa Rust (#30); no los uses como gate del motor Blood.
 - Commits atómicos, Conventional Commits en inglés, DCO (`git commit -s`).
 - Entrega: (a) qué cambió y por qué, (b) comandos + códigos de salida,
   (c) salida del gate, (d) limitaciones conocidas por nombre.
@@ -139,11 +146,11 @@ informa (sin compilar) si el sello está obsoleto frente a cambios en
   métodos del tipo; `shallow-module` ⇒ contraer la interfaz; ciclos ⇒
   reordenar capas de abstracción. Detalle y procedimiento en
   [`docs/DESLOP-AUDIT.md`](docs/DESLOP-AUDIT.md).
-- Si el arreglo cruza paquetes, requiere PR de arquitectura y actualización del
+- Si el arreglo cruza capas, requiere PR de arquitectura y actualización del
   DAG (§3); no lo agrupes con otros cambios.
-- Con el disco justo, `python3 tools/check_no_compile_gates.py` ejecuta todos
-  los gates puros Python (arquitectura, docs, ledger, paridad y tests), sin
-  invocar `tools/blood1`.
+- Con el disco justo, `python3 ../tools/check_no_compile_gates.py` ejecuta los
+  gates puros Python sin invocar `tools/blood1` (41/58 en verde; los 17 restantes
+  fallan por artefactos Rust retirados, #30).
 
 ## 9. Recursos de Blood (todos los agentes)
 

@@ -26,7 +26,9 @@ cutover, cuando la barra de aceptación esté verde.
 ## 2. Estado de partida
 
 - 20/20 crates portados a lanes (`blood/lanes/*-port`), con NOTES.md.
-- `src/` verde: check + build, 1880/1880 tests, paridad 94.7.
+- `blood/src` (Blood): `tools/blood1 check|test|build`; paridad **medida** frente a
+  Chrome en [`H5-PARITY.md`](H5-PARITY.md) (85.76 en fixtures, 79.48 en sitios
+  reales; H5 abierto). La cifra histórica «94.7» pertenecía al árbol Rust retirado.
 - `incubator/` (50 módulos) integrado en `src/`.
 - Lanes con errores latentes: harness-port (0 tras fixes), layout-port, raster-port,
   paint-port, svg-port, net-port, fonts-port, image-port, js-port, render-port,

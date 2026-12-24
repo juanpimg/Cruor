@@ -5,44 +5,55 @@
 <h1 align="center">Cruor Web Engine</h1>
 
 <p align="center">
-  <strong>Un motor de navegación web open source, escrito desde cero en Blood.</strong><br>
-  Sin forks de Blink, WebKit ni Gecko. Conformidad WHATWG/W3C verificada contra WPT.
+  <strong>Un motor de navegación web open source, escrito íntegramente en Blood (sin Rust).</strong><br>
+  Sin forks de Blink, WebKit ni Gecko. Especificaciones WHATWG/W3C como objetivo;
+  paridad real medida frente a Chrome en <a href="docs/blood-port/H5-PARITY.md">H5-PARITY.md</a>.
 </p>
 
 <p align="center">
   <a href="https://github.com/anomalyco/blood"><img src="https://img.shields.io/badge/Blood-0.0.19-crimson.svg" alt="Blood"></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT%20OR%20Apache--2.0-blue.svg" alt="License"></a>
-  <a href="PROGRESS.md"><img src="docs/status/badge-tests.svg" alt="Tests"></a>
-  <a href="PROGRESS.md"><img src="docs/status/badge-conformance.svg" alt="Conformance"></a>
-  <a href="PROGRESS.md"><img src="docs/status/badge-crates.svg" alt="Crates"></a>
-  <a href="PROGRESS.md"><img src="docs/status/badge-unsafe.svg" alt="unsafe"></a>
 </p>
 
 <p align="center">
-  <a href="PROGRESS.md"><strong>Estado vivo</strong></a> ·
+  <a href="docs/blood-port/H5-PARITY.md"><strong>Paridad medida</strong></a> ·
+  <a href="docs/blood-port/BROWSER-ROADMAP.md"><strong>Hoja de ruta</strong></a> ·
   <a href="docs/GETTING-STARTED.md"><strong>Empezar</strong></a> ·
-  <a href="docs/ARCHITECTURE.md"><strong>Arquitectura</strong></a> ·
-  <a href="docs/AGENT-INDEX.md"><strong>Hoja de ruta</strong></a>
+  <a href="docs/AGENT-INDEX.md"><strong>Índice (histórico Rust)</strong></a>
 </p>
 
-> **Pre-Alpha `v0.1.0`** · **20 paquetes Blood** · motor verde (`blood check`, `blood build`, `blood test` 1895/1895).
-> La estrategia vigente es **M0–M12**; las cifras antiguas (Q1–Q4, «anti-objetivos», «12 meses», topes de subtests) no son válidas. Todo número publicado es **conseguido** y verificable en [`PROGRESS.md`](PROGRESS.md).
+> **Pre-Alpha `v0.1.0`** · **motor 100 % Blood, sin Rust** (el árbol Rust está retirado en `crates/_retired/`).
+> `tools/blood1 check`, `tools/blood1 build` y `tools/blood1 test` (**1941** bloques `test` en
+> `blood/src/*.blood`; ver gate vigente). **Sin sandbox del renderer** (hallazgo #33 en
+> [`AUDIT-2026-12-24.md`](docs/blood-port/AUDIT-2026-12-24.md)): `sandbox_launch` devuelve
+> `Unsupported` y el shell corre sin Landlock. Caché HTTP y cookies viven solo en memoria y aún no están conectados
+> a `--ui` ([`H6-CACHE-COOKIES-FRAMES.md`](docs/blood-port/H6-CACHE-COOKIES-FRAMES.md)).
+> Paridad medida vs Chrome: **85.76** en fixtures y **79.48** en sitios reales;
+> H5 y H6 siguen **abiertos** ([`H5-PARITY.md`](docs/blood-port/H5-PARITY.md)).
 
 ## ¿Qué es Cruor?
 
-Cruor es un motor de navegación web moderno, open source e independiente, construido desde cero en **Blood**. No es un fork: implementa el pipeline completo —HTML, CSS, layout, paint, raster, red, JavaScript y shell de escritorio— con las especificaciones **WHATWG/W3C** como contrato y **WPT / `html5lib-tests`** como verificación continua.
+Cruor es un motor de navegación web moderno, open source e independiente, construido desde cero en **Blood**. No es un fork ni contiene Rust activo: implementa el pipeline completo —HTML, CSS, layout, paint, raster, red, JavaScript y shell de escritorio— con las especificaciones **WHATWG/W3C** como contrato.
 
 - **Motor completo**: del tokenizador HTML al rasterizado, sin motores ajenos.
-- **Conformidad medible**: HTML5 100 % (4 suites), CSS Syntax WPT 30/30, gate PASS.
-- **Base sólida**: 20 paquetes Blood, cero `unsafe`, DAG acíclico y pruebas deterministas.
+- **Paridad medida, no prometida**: 85.76 en fixtures y 79.48 en sitios reales frente a Chrome ([`H5-PARITY.md`](docs/blood-port/H5-PARITY.md)); H5 y H6 siguen abiertos.
+- **Base Blood**: cero `unsafe`, arena de nodos con `NodeId`, DAG acíclico y pruebas deterministas.
 
 ## Estado del proyecto
 
-![Mapa de progreso M0–M12 (criterios verificados)](docs/status/progress.svg)
+El estado vivo —paridad medida, limitaciones y work packages abiertos— está en
+[`docs/blood-port/BROWSER-ROADMAP.md`](docs/blood-port/BROWSER-ROADMAP.md),
+[`H5-PARITY.md`](docs/blood-port/H5-PARITY.md) y
+[`H6-CACHE-COOKIES-FRAMES.md`](docs/blood-port/H6-CACHE-COOKIES-FRAMES.md).
 
-El estado vivo —tests, hitos cerrados y pendientes— está en **[`PROGRESS.md`](PROGRESS.md)**. La cobertura de capacidades es un informe aparte ([`coverage.html`](docs/status/coverage.html)); el aspecto real en webs se publica en **[`real-sites.html`](docs/status/real-sites.html)**. Historial de versiones: **[`CHANGELOG.md`](CHANGELOG.md)**.
+Historial de versiones: **[`CHANGELOG.md`](CHANGELOG.md)**. El plan operativo de remediación es
+[`docs/blood-port/REMEDIATION-PLAN.md`](docs/blood-port/REMEDIATION-PLAN.md), con la auditoría en
+[`AUDIT-2026-12-24.md`](docs/blood-port/AUDIT-2026-12-24.md).
 
-> **Hoja de ruta vigente:** [estrategia y barra de producción](docs/superpowers/specs/2026-11-24-cruor-ambition-design.md) · [master plan M0–M12](docs/superpowers/plans/2026-11-24-cruor-ambition-master-plan.md) · [índice operativo](docs/AGENT-INDEX.md) · [tablero de work packages](docs/work-packages/BOARD.md).
+> **Documentos históricos (etapa Rust, retirada):** [`PROGRESS.md`](PROGRESS.md) (cabecera vigente,
+> cuerpo histórico), [`docs/AGENT-INDEX.md`](docs/AGENT-INDEX.md),
+> [spec v2](docs/superpowers/specs/2026-11-24-cruor-ambition-design.md) y
+> [master plan M0–M12](docs/superpowers/plans/2026-11-24-cruor-ambition-master-plan.md).
 
 ## Empieza en 60 segundos
 
@@ -60,12 +71,15 @@ BLOOD_CC=/home/jp/.cache/cruor-deps/clang-wrap tools/blood1 build
 # Renderizar una página a PNG (modo headless)
 tools/blood1 run -- fixtures/01-simple-article.html out.png 800
 
-# Tests y gate de conformidad
+# Tests y comprobación estática
 tools/blood1 test
 tools/blood1 check
 ```
 
-> `cruor-rune` es el shell interactivo. `cruor-native` es el CLI headless (capturas, PDF, WebDriver e IPC); `cruor-browser` queda como librería de servicios.
+> `./cruor --ui` es la ventana del navegador y `./cruor page.html out.png W` el render headless a PNG.
+> `cruor-rune`, `cruor-native` y `cruor-browser` son nombres del árbol Rust retirado.
+> La barra muestra `scripts not executed`, y la caché y las cookies aún no están conectadas a `--ui`
+> ([`H6-CACHE-COOKIES-FRAMES.md`](docs/blood-port/H6-CACHE-COOKIES-FRAMES.md)).
 
 Guía completa: [`docs/GETTING-STARTED.md`](docs/GETTING-STARTED.md).
 
@@ -73,7 +87,9 @@ Guía completa: [`docs/GETTING-STARTED.md`](docs/GETTING-STARTED.md).
 
 ![Render determinista de una página de prueba](docs/images/showcase.png)
 
-Render determinista de una página compleja: CSS externo con `@import` y media queries, tablas, posicionamiento y PNG decodificado. Más capturas en [`docs/SHOWCASE.md`](docs/SHOWCASE.md).
+Captura histórica. El fixture complejo `showcase` **está roto hoy** (paridad 25.05 frente a Chrome,
+por `float` y `background-image` ausentes y `@media` no aplicado); ver
+[`H5-PARITY.md`](docs/blood-port/H5-PARITY.md). Más capturas en [`docs/SHOWCASE.md`](docs/SHOWCASE.md).
 
 ## Arquitectura
 
@@ -107,7 +123,7 @@ graph TD
 | Paquete | Responsabilidad | Seguridad |
 |---|---|:---:|
 | `blood/src/core` | Arena de nodos DOM contigua con `NodeId` generacional libre de ciclos. | cero `unsafe` |
-| `blood/src/html` | Tokenizador y árbol WHATWG HTML5 con conformidad 100 %. | cero `unsafe` |
+| `blood/src/html` | Tokenizador y árbol WHATWG HTML5 (conformidad en medición, ver `H5-PARITY.md`). | cero `unsafe` |
 | `blood/src/css` | Parser CSS Syntax L3, Cascade Layers, Selectors L4 y Bloom pruning. | cero `unsafe` |
 | `blood/src/layout` | Árbol de cajas, BFC, IFC, CSS Grid, Flexbox y Container Queries. | cero `unsafe` |
 | `blood/src/display` | Contrato puro de DisplayList compartido por paint y raster. | cero `unsafe` |
@@ -120,8 +136,8 @@ graph TD
 | `blood/src/net` | URL WHATWG, HTTP/1.1, HTTP/2 multiplexado y TLS puro. | cero `unsafe` |
 | `blood/src/js` | Motor ECMAScript nativo, bindings DOM y Web Workers. | cero `unsafe` |
 | `blood/src/main.blood` | Orquestador del pipeline completo de renderizado. | cero `unsafe` |
-| `blood/src/browser` | Aplicación de escritorio con pestañas, address bar y hotkeys. | cero `unsafe` |
-| `blood/src/sandbox` | Aislamiento del renderer (Landlock), hoja del DAG. | cero `unsafe` |
+| `blood/src/browser` | Ventana `--ui` con barra de direcciones y vista pintada (sin pestañas). | cero `unsafe` |
+| `blood/src/sandbox` | Hoja del DAG: `sandbox_launch` devuelve `Unsupported`, **sin sandbox del renderer** (#33). | cero `unsafe` |
 | `blood/lanes/bench-port` | Benchmarks reproducibles del pipeline. | cero `unsafe` |
 | `blood/lanes/harness-port` | Runner de conformidad frente a WPT. | cero `unsafe` |
 
@@ -132,12 +148,11 @@ graph TD
 <details>
 <summary><strong>HTML, CSS, red, JavaScript, render y shell</strong></summary>
 
-- **HTML5 100 %**: tokenizador (7.050/7.050), árbol DOM (3.904/3.904) y serializador (230/230) verificados contra `html5lib-tests`.
-- **CSS**: CSS Syntax WPT (30/30), Selectors L4 con Bloom pruning, Cascade Layers (`@layer`) y Container Queries (`@container`).
-- **Red**: HTTP/1.1 y HTTP/2 sobre TLS 1.3 (`pkg/http` sobre `pkg/tls`), redirecciones acotadas y detección de charset. TLS es pre-alpha y sin auditar.
-- **JavaScript**: motor ECMAScript nativo, bindings de DOM, eventos, temporizadores y Web Workers cooperativos.
-- **Render**: arena DOM con `NodeId` generacional, rasterizado CPU con AA, codificador PNG propio, pipeline determinista y bajo consumo.
-- **Shell**: ventana nativa X11/Wayland (`pkg/ui` sobre wgpu-native), barra de direcciones, navegación por URL, historial y la página pintada; modo screenshot headless con `cruor page.html out.png`.
+- **HTML/CSS**: tokenizador, árbol DOM y cascada propios; faltan `float`, `background-image`, `var()` y `@media` con comas para cerrar H5 (ver [`H5-PARITY.md`](docs/blood-port/H5-PARITY.md) y [`AUDIT-2026-12-24.md`](docs/blood-port/AUDIT-2026-12-24.md)).
+- **Red**: HTTP sobre `pkg/http` y `pkg/tls`, detección de charset, caché HTTP y cookies **en memoria** (no persistidas ni conectadas a `--ui`).
+- **JavaScript**: motor ECMAScript e intérprete con bindings de DOM; **los `<script>` no se ejecutan durante la navegación** (hallazgo #3).
+- **Render**: arena DOM con `NodeId` generacional, rasterizado CPU con AA y codificador PNG propio; `FrameBudget` evita repintados redundantes en `--ui`.
+- **Shell**: ventana `--ui` (barra de direcciones, navegación, historial y página pintada), sin sandbox del renderer (#33) y modo headless `./cruor page.html out.png W`.
 
 </details>
 
@@ -148,9 +163,15 @@ graph TD
 - [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) — arquitectura, modelo de memoria del DOM y política de dependencias.
 - [`docs/SHOWCASE.md`](docs/SHOWCASE.md) — galería de capturas y fixtures visuales.
 
-**Estado y rendimiento**
-- [`PROGRESS.md`](PROGRESS.md) — estado vivo, hitos y evidencia.
-- [`docs/AGENT-INDEX.md`](docs/AGENT-INDEX.md) — índice operativo M0–M12 y planes.
+**Estado y remediación (vigente)**
+- [`docs/blood-port/BROWSER-ROADMAP.md`](docs/blood-port/BROWSER-ROADMAP.md) — hitos H1–H6 y Estado abierto/verde.
+- [`docs/blood-port/H5-PARITY.md`](docs/blood-port/H5-PARITY.md) — paridad medida frente a Chrome.
+- [`docs/blood-port/H6-CACHE-COOKIES-FRAMES.md`](docs/blood-port/H6-CACHE-COOKIES-FRAMES.md) — caché, cookies y frame budget.
+- [`docs/blood-port/REMEDIATION-PLAN.md`](docs/blood-port/REMEDIATION-PLAN.md) — plan de remediación de la auditoría.
+
+**Documentación histórica (etapa Rust)**
+- [`PROGRESS.md`](PROGRESS.md) — cabecera vigente y cuerpo generado por el árbol Rust retirado.
+- [`docs/AGENT-INDEX.md`](docs/AGENT-INDEX.md) — índice histórico M0–M12.
 - [`docs/PERFORMANCE.md`](docs/PERFORMANCE.md) — metodología de benchmarks.
 - [`docs/FUZZING.md`](docs/FUZZING.md) — fuzzing continuo y triaje.
 
@@ -170,11 +191,13 @@ Cruor es pre-alpha y el trabajo se organiza en **work packages (WPs)** atómicos
 
 - [`docs/work-packages/BOARD.md`](docs/work-packages/BOARD.md) — cola priorizada por impacto × frecuencia.
 - [`docs/work-packages/SCHEMA.md`](docs/work-packages/SCHEMA.md) — campos, criterio de aceptación y comando de verificación.
-- [`docs/AGENT-INDEX.md`](docs/AGENT-INDEX.md) — hitos, planes y orden de lectura.
+- [`docs/blood-port/REMEDIATION-PLAN.md`](docs/blood-port/REMEDIATION-PLAN.md) — work streams W1–W6 con puertas de aceptación.
 
-Para elegir trabajo: `python3 tools/wp_plan.py --board --profile light` (o `heavy`). Si la cola está vacía, `python3 tools/wp_generate.py --all` la rellena desde los artefactos. Los agentes preparan PRs, nunca fusionan.
+Para elegir trabajo: `python3 tools/wp_plan.py --board --profile light` (o `heavy`, heredado de la etapa Rust). Los agentes preparan PRs, nunca fusionan.
 
 ## Seguridad
+
+**Limitación conocida:** **sin sandbox del renderer** (#33, [`AUDIT-2026-12-24.md`](docs/blood-port/AUDIT-2026-12-24.md)); el shell corre sin Landlock y TLS es pre-alpha sin auditar. No trates Cruor como un navegador seguro para navegación de producción.
 
 Para reportar vulnerabilidades, **no abras un issue público**. Usa un aviso de seguridad privado en GitHub o consulta [`SECURITY.md`](SECURITY.md):
 

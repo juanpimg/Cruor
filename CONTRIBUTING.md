@@ -23,15 +23,15 @@ Para construir un motor web robusto sin perderse en la complejidad de la web mod
 ### 1.3 Auto-Testeo Continuo en Bucle Cerrado (Closed-Loop Testing)
 - Ninguna funcionalidad se considera completada sin una prueba de conformidad que la valide.
 - Trabajamos con las suites de prueba de referencia de la industria:
-  - **`html5lib-tests`**: Más de 7.000 pruebas de tokenizador, **3.904/3.904** de construcción del árbol y las suites oficiales de **serialización HTML**.
-  - **Web Platform Tests (WPT)**: Pruebas oficiales compartidas por todos los motores de navegación modernos.
-- Los ports de las suites viven en `blood/lanes/harness-port`; el motor se verifica con:
+  - **`html5lib-tests`** y **Web Platform Tests (WPT)**: suites de referencia; los ports históricos viven en `blood/lanes/harness-port`. Las cifras de la etapa Rust no describen hoy el motor Blood: la paridad medida frente a Chrome está en [`docs/blood-port/H5-PARITY.md`](docs/blood-port/H5-PARITY.md) (85.76 en fixtures, 79.48 en sitios reales; H5 abierto).
+- El motor Blood se verifica con:
 
   ```bash
   cd blood
   tools/blood1 check     # typecheck + ownership
-  tools/blood1 test      # 1905 bloques `test`
+  tools/blood1 test      # 1941 bloques `test` en blood/src/*.blood (ver gate vigente)
   tools/blood1 build     # binario `cruor`
+  tools/check_sizes.sh ../blood/src
   ```
 
 ### 1.4 Modelo de Memoria en Arena (Sin recolección de basura)
@@ -43,7 +43,7 @@ Para construir un motor web robusto sin perderse en la complejidad de la web mod
 ### 1.5 Cero Advertencias y Calidad Estricta (Zero-Warning Policy)
 - El proyecto mantiene una política estricta de **cero advertencias**:
   - `tools/blood1 check` sin diagnósticos.
-  - `tools/check_sizes.sh`: objetivo 400 líneas por fichero, tope duro 500.
+  - `tools/check_sizes.sh ../blood/src`: objetivo 400 líneas por fichero, tope duro 500.
   - Cero `unsafe`; cero `Rc`/`RefCell` en código nuevo.
 
 ## 2. Arquitectura
@@ -65,7 +65,7 @@ El código vive en `blood/src` (módulos del motor) y los ports completos por ca
    tools/blood1 check
    tools/blood1 test
    tools/blood1 build
-   tools/check_sizes.sh
+   tools/check_sizes.sh ../blood/src
    ```
 
 6. **PR**: describe qué cambió y por qué, pega la salida de los comandos con sus códigos de salida, y enumera las limitaciones conocidas por nombre.

@@ -37,8 +37,10 @@
 - `src/` tiene 464 archivos `.blood`; todas las 50 incubadoras ya integradas.
 - 44 lanes sin commitear, varias con trabajo en curso (core-port, html-port,
   css-port, display-port, js-core*, image*, net-res*, etc.).
-- Métrica de migración: **100 %** (20/20 piezas cerradas). El motor Blood es el único motor.
-  renderiza (paridad 94.7, 12.1 ms) pero no sustituye ninguna pieza Rust.
+- Métrica de migración: **100 %** (20/20 piezas cerradas). El motor Blood es el único
+  motor; la paridad real medida frente a Chrome está en [`H5-PARITY.md`](H5-PARITY.md)
+  (85.76 en fixtures, 79.48 en sitios reales; H5 abierto). La cifra histórica
+  «94.7, 12.1 ms» pertenecía al árbol Rust retirado y no describe el estado actual.
 
 ## 2. Cadencia de orquestación
 
@@ -232,8 +234,8 @@ cd blood
 tools/blood1 check
 tools/blood1 test
 tools/blood1 build -o out
-tools/check_sizes.sh
-python3 ../tools/check_arch.py   # si aplica al árbol Rust (oráculo)
+tools/check_sizes.sh ../blood/src
+python3 ../tools/check_docs_links.py
 ```
 
 Cero advertencias. Reportar cada comando con su código de salida.

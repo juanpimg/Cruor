@@ -2,10 +2,17 @@
 
 > **Aviso de estado (2026-12).** Cruor es **100 % Blood**: el código vive en
 > `blood/src` (+ ports en `blood/lanes/*-port`) y el árbol Rust está archivado en
-> `crates/_retired/`. Este índice y los documentos que cita son el **registro
-> histórico** de la etapa Rust. Para el estado vigente usa
-> `docs/blood-port/` (PLAN, BROWSER-ROADMAP, PARITY-*, PERF-*) y los gates
-> `cd blood && tools/blood1 check|test|build`.
+> `crates/_retired/`. **Todo este índice y los documentos que cita son el registro
+> histórico de la etapa Rust**; no uses sus cifras ni comandos `cargo` como estado
+> vigente. Fuente de verdad actual:
+> [`docs/blood-port/AUDIT-2026-12-24.md`](blood-port/AUDIT-2026-12-24.md),
+> [`REMEDIATION-PLAN.md`](blood-port/REMEDIATION-PLAN.md),
+> [`BROWSER-ROADMAP.md`](blood-port/BROWSER-ROADMAP.md),
+> [`H5-PARITY.md`](blood-port/H5-PARITY.md) (85.76 fixtures, 79.48 sitios),
+> [`H6-CACHE-COOKIES-FRAMES.md`](blood-port/H6-CACHE-COOKIES-FRAMES.md) y
+> [`README.md`](../README.md) (**sin sandbox del renderer**, #33).
+> Gates vigentes: `cd blood && tools/blood1 check|test|build` y
+> `tools/check_sizes.sh ../blood/src`.
 
 > **Empieza aquí.** Punto único de entrada para cualquier agente que trabaje en Cruor. Si este índice y un documento histórico difieren, manda este índice y el roadmap aprobado (PR #2290).
 
@@ -20,9 +27,11 @@
    `docs/images/ui-target.jpg` son la referencia visual obligatoria (UI oscura
    inspirada en Zen Browser).
 
-## Estado real verificado (2026-12-01)
+## Estado real verificado (2026-12-01) — HISTÓRICO (etapa Rust)
 
-> No es una meta: es lo medible hoy. Leer antes de elegir trabajo.
+> No es estado vigente ni una meta: son cifras del motor Rust retirado. Para el
+> estado medido de Blood, lee [`H5-PARITY.md`](blood-port/H5-PARITY.md) y
+> [`H6-CACHE-COOKIES-FRAMES.md`](blood-port/H6-CACHE-COOKIES-FRAMES.md).
 
 - **13/13** hitos cerrados · **64/64** criterios verificados (**100 %**) · **4.889** tests · **20** crates (`PROGRESS.md:7`). Shell por defecto: `cruor-rune` (dependencia externa temporal; ver excepción en `AGENTS.md` §2 y §3).
 - Gate html5lib PASS (7.050 + 3.904 + 230) y CSS 30/30; **WPT 596/596 en 18 fixtures/6 dirs** (106 archivos vendored omitidos, 88 en directorios de deuda; no es conformidad WPT completa) — `docs/status/wpt.md`.
@@ -40,7 +49,7 @@
 
 **Auditoría línea por línea cerrada**: los informes históricos se retiraron; el ledger operativo sigue en `docs/audit/coverage.tsv` y las filas se verifican con `python3 tools/audit_coverage.py --check --strict`.
 
-## Hitos M0–M12
+## Hitos M0–M12 — HISTÓRICOS (etapa Rust)
 
 | Hito | Nombre | Plan(es) | Cierre |
 |---|---|---|---|
@@ -58,9 +67,10 @@
 | M11 | Integración nativa | native-integration | matriz `enforced` por SO |
 | M12 | Media/legal | media-licensing | DRM decidido con ADR público |
 
-## Planes activos
+## Planes históricos (etapa Rust)
 
-Todos en `docs/superpowers/plans/`:
+Todos en `docs/superpowers/plans/`; el plan activo de Blood es
+[`docs/blood-port/REMEDIATION-PLAN.md`](blood-port/REMEDIATION-PLAN.md):
 
 - `2026-11-24-cruor-ambition-master-plan.md` — índice histórico de los hitos M0–M12 (cerrados)
 - `2026-12-01-ui-framework-plan.md` — framework de UI propio `cruor-ui` (reutiliza layout/paint)
@@ -110,20 +120,20 @@ python3 tools/wp_plan.py --board
 
 Si encuentras una cifra o fecha vieja en un doc histórico, **no la corrijas a ciegas**: verifica el código y abre un `WP-AUDIT`.
 
-## Verificación antes de reportar éxito
+## Verificación antes de reportar éxito (vigente: Blood)
 
 ```bash
-cargo fmt --all -- --check
-cargo clippy --workspace --all-targets -- -D warnings
-cargo check --workspace --all-targets
-cargo check --workspace --no-default-features
-cargo test --workspace
-cargo test -p cruor-webview --no-default-features
-cargo run --release -p cruor-test-harness -- --summary
-python3 tools/check_arch.py
-python3 tools/check_docs_links.py
-python3 tools/update_progress.py --check
-python3 tools/update_coverage.py --check
-python3 tools/audit_coverage.py --check --strict
-python3 -m unittest tools.test_wp_schema tools.test_wp_generate tools.test_wp_plan
+cd blood
+tools/blood1 check
+tools/blood1 test
+tools/blood1 build -o out
+tools/check_sizes.sh ../blood/src
+python3 ../tools/check_docs_links.py
 ```
+
+> **Histórico (etapa Rust, retirada):** los antiguos comandos
+> `cargo fmt`, `cargo clippy`, `cargo check`, `cargo test`,
+> `cargo run -p cruor-test-harness -- --summary`, `tools/check_arch.py`,
+> `tools/update_progress.py --check`, `tools/update_coverage.py --check`,
+> `tools/audit_coverage.py --check --strict` y los unittests `tools.test_wp_*`
+> pertenecían al árbol Rust y **ya no son gates del motor Blood** (#30).

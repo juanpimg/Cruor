@@ -1,0 +1,452 @@
+namespace js
+
+// Dispatch table for JS builtins (`Interp.call_builtin`).
+// Split from builtins.blood to stay under the size cap.
+
+pub fn Interp.call_builtin(mut ix: Interp, b: Builtin, move this_v: Value, args: Vec<Value>) -> Value fails { JsError } {
+    match b {
+        .Print => {
+            let text = ix.inspect(arg(args, 0))
+            ix.printed.push(text)
+            Value.Undefined
+        },
+        .MathFloor => Value.Number(floor_num(ix.to_number(arg(args, 0)))),
+        .MathAbs => Value.Number(abs_num(ix.to_number(arg(args, 0)))),
+        .MathRound => Value.Number(floor_num(ix.to_number(arg(args, 0)) + 0.5)),
+        .MathMax => {
+            let best = std.f64.NEG_INFINITY
+            for i in 0..args.len() {
+                let n = ix.to_number(args[i].clone())
+                if std.f64.is_nan(n) {
+                    return Value.Number(std.f64.NAN)
+                }
+                if n > best {
+                    best = n
+                }
+            }
+            Value.Number(best)
+        },
+        .MathMin => {
+            let best = std.f64.INFINITY
+            for i in 0..args.len() {
+                let n = ix.to_number(args[i].clone())
+                if std.f64.is_nan(n) {
+                    return Value.Number(std.f64.NAN)
+                }
+                if n < best {
+                    best = n
+                }
+            }
+            Value.Number(best)
+        },
+        .ToString => {
+            let v = if args.len() > 0 { arg(args, 0) } else { this_v }
+            Value.Str(ix.to_js_string(v))
+        },
+        .ToNumber => {
+            let v = if args.len() > 0 { arg(args, 0) } else { this_v }
+            match v {
+                // Number(1n) is an explicit conversion, unlike unary +.
+                .BigInt(t) => Value.Number(big_to_f64(big_of_text(t))),
+                other => Value.Number(ix.to_number(other)),
+            }
+        },
+        .ParseInt => Value.Number(parse_int(ix.to_js_string(arg(args, 0)))),
+        .ParseFloat => Value.Number(parse_float(ix.to_js_string(arg(args, 0)))),
+        .IsNaN => {
+            let n = ix.to_number(arg(args, 0))
+            Value.Bool(std.f64.is_nan(n))
+        },
+        .ObjectKeys => match arg(args, 0) {
+            .Obj(h) => {
+                let keys: Vec<Value> = []
+                if ix.heap[h].tag == .Array {
+                    for i in 0..ix.heap[h].items.len() {
+                        keys.push(Value.Str(u64_text(i)))
+                    }
+                }
+                for i in ix.prop_order(h) {
+                    let k = ix.heap[h].props[i].key.clone()
+                    if ix.heap[h].props[i].enumerable && !is_symbol_key(k.clone()) {
+                        keys.push(Value.Str(k))
+                    }
+                }
+                Value.Obj(ix.alloc_array(keys))
+            },
+            _ => Value.Undefined,
+        },
+        .ObjectHasOwn => match this_v {
+            .Obj(h) => {
+                let k = ix.key_of(arg(args, 0))
+                Value.Bool(ix.has_own_prop(h, k))
+            },
+            _ => Value.Bool(false),
+        },
+        .ArrayIsArray => match arg(args, 0) {
+            .Obj(h) => Value.Bool(ix.heap[h].tag == .Array),
+            _ => Value.Bool(false),
+        },
+        .ErrorCtor => {
+            let h = ix.alloc_object(Option.Some(OBJECT_PROTO))
+            let msg = if args.len() > 0 { ix.to_js_string(arg(args, 0)) } else { "" }
+            ix.push_prop(h, "name", Value.Str("Error"))
+            ix.push_prop(h, "message", Value.Str(msg))
+            Value.Obj(h)
+        },
+        .StrCharAt => {
+            let s = ix.to_js_string(this_v)
+            let raw = ix.to_number(arg(args, 0))
+            if std.f64.is_nan(raw) || raw < 0.0 {
+                Value.Str("")
+            } else {
+                Value.Str(utf16_char_at(s, trunc_num(raw).to_u64()))
+            }
+        },
+        .StrCharCodeAt => {
+            let s = ix.to_js_string(this_v)
+            let raw = ix.to_number(arg(args, 0))
+            if std.f64.is_nan(raw) || raw < 0.0 {
+                Value.Number(std.f64.NAN)
+            } else {
+                match utf16_code_unit(s, trunc_num(raw).to_u64()) {
+                    .Some(u) => Value.Number(u.to_f64()),
+                    .None => Value.Number(std.f64.NAN),
+                }
+            }
+        },
+        .StrCodePointAt => {
+            let s = ix.to_js_string(this_v)
+            let raw = ix.to_number(arg(args, 0))
+            if std.f64.is_nan(raw) || raw < 0.0 {
+                Value.Undefined
+            } else {
+                match utf16_code_point_at(s, trunc_num(raw).to_u64()) {
+                    .Some(cp) => Value.Number(cp.to_f64()),
+                    .None => Value.Undefined,
+                }
+            }
+        },
+        .StrIndexOf => {
+            let s = ix.to_js_string(this_v)
+            let needle = ix.to_js_string(arg(args, 0))
+            let raw = if args.len() > 1 { ix.to_number(args[1].clone()) } else { 0.0 }
+            let from = if std.f64.is_nan(raw) || raw < 0.0 {
+                0
+            } else {
+                trunc_num(raw).to_u64()
+            }
+            Value.Number(utf16_index_of(s, needle, from))
+        },
+        .StrSlice => {
+            let s = ix.to_js_string(this_v)
+            let len = utf16_len(s)
+            let raw_start = norm_index(ix.to_number(arg(args, 0)), len)
+            let raw_end = if args.len() > 1 {
+                norm_index(ix.to_number(args[1].clone()), len)
+            } else {
+                len
+            }
+            if raw_start >= raw_end {
+                Value.Str("")
+            } else {
+                Value.Str(utf16_slice(s, raw_start, raw_end))
+            }
+        },
+        .StrSubstring => ix.str_substring(this_v, args),
+        .StrReplace => ix.str_replace(this_v, args)?,
+        .StrMatch => ix.str_match(this_v, args)?,
+        .StrSearch => ix.str_search(this_v, args)?,
+        .RegExpCtor => ix.regex_ctor(args)?,
+        .RegExpTest => ix.regex_test(this_v, args)?,
+        .RegExpExec => ix.regex_exec_builtin(this_v, args)?,
+        .RegExpToString => ix.regex_to_string(this_v),
+        .MapCtor => ix.map_ctor(args),
+        .MapGet => ix.map_get(this_v, args),
+        .MapSet => ix.map_set(this_v, args),
+        .MapHas => ix.map_has(this_v, args),
+        .MapDelete => ix.map_delete(this_v, args),
+        .MapClear => ix.obj_clear(this_v),
+        .MapKeys => ix.map_keys(this_v),
+        .MapValues => ix.map_values(this_v),
+        .MapEntries => ix.map_entries(this_v),
+        .MapForEach => ix.map_for_each(this_v, args)?,
+        .SetCtor => ix.set_ctor(args),
+        .SetAdd => ix.set_add(this_v, args),
+        .SetHas => ix.set_has(this_v, args),
+        .SetDelete => ix.set_delete(this_v, args),
+        .SetClear => ix.obj_clear(this_v),
+        .SetValues => ix.set_values(this_v),
+        .SetForEach => ix.set_for_each(this_v, args)?,
+        // Called without `new`, Date() returns the current time as a string.
+        .DateCtor => Value.Str(date_to_text(ix.now)),
+        .DateNow => Value.Number(ix.now),
+        .DateGetTime => Value.Number(ix.date_ms(this_v)),
+        .DateValueOf => Value.Number(ix.date_ms(this_v)),
+        .DateGetFullYear => ix.date_field(this_v, .Year),
+        .DateGetMonth => ix.date_field(this_v, .Month),
+        .DateGetDate => ix.date_field(this_v, .Day),
+        .DateGetDay => ix.date_field(this_v, .Weekday),
+        .DateGetHours => ix.date_field(this_v, .Hours),
+        .DateGetMinutes => ix.date_field(this_v, .Minutes),
+        .DateGetSeconds => ix.date_field(this_v, .Seconds),
+        .DateGetMilliseconds => ix.date_field(this_v, .Millis),
+        .DateToISOString => Value.Str(date_iso_text(ix.date_ms(this_v))),
+        .DateToString => Value.Str(date_to_text(ix.date_ms(this_v))),
+        .DateGetTimezoneOffset => Value.Number(0.0),
+        .PromiseResolve => ix.promise_resolve_builtin(args),
+        .PromiseReject => ix.promise_reject_builtin(args),
+        .PromiseThen => ix.promise_then(this_v, args)?,
+        .PromiseCatch => ix.promise_catch(this_v, args)?,
+        .StrPadStart => ix.str_pad(this_v, args, true),
+        .StrPadEnd => ix.str_pad(this_v, args, false),
+        .ArrMap => ix.arr_map(this_v, args)?,
+        .ArrFilter => ix.arr_filter(this_v, args)?,
+        .ArrReduce => ix.arr_reduce(this_v, args)?,
+        .ArrForEach => ix.arr_for_each(this_v, args)?,
+        .ArrSort => ix.arr_sort(this_v, args)?,
+        .ArrSplice => ix.arr_splice(this_v, args),
+        .ArrConcat => ix.arr_concat(this_v, args),
+        .ObjectDefineProperty => ix.object_define_property(args),
+        .ObjectCreate => ix.object_create(args),
+        .ObjectGetOwnPropertyNames => ix.object_get_own_property_names(arg(args, 0)),
+        .ObjectGetPrototypeOf => ix.object_get_prototype_of(arg(args, 0)),
+        .ObjectGetOwnPropertyDescriptor => ix.object_get_own_property_descriptor(args),
+        .ObjectDefineProperties => ix.object_define_properties(args),
+        .ObjectPropertyIsEnumerable => ix.object_property_is_enumerable(this_v, args),
+        .JsonParse => ix.json_parse(arg(args, 0)),
+        .JsonStringify => ix.json_stringify(arg(args, 0)),
+        .StrUpper => Value.Str(ascii_case(ix.to_js_string(this_v), true)),
+        .StrLower => Value.Str(ascii_case(ix.to_js_string(this_v), false)),
+        .StrTrim => Value.Str(ix.to_js_string(this_v).trim()),
+        .StrSplit => {
+            let s = ix.to_js_string(this_v)
+            let parts: Vec<str> = []
+            if args.len() == 0 {
+                parts.push(s)
+            } else {
+                let sep = ix.to_js_string(arg(args, 0))
+                if sep.len() == 0 {
+                    for piece in split_chars(s) {
+                        parts.push(piece.clone())
+                    }
+                } else {
+                    for piece in s.split(sep) {
+                        parts.push(piece.clone())
+                    }
+                }
+            }
+            let vals: Vec<Value> = []
+            for piece in move parts {
+                vals.push(Value.Str(piece))
+            }
+            Value.Obj(ix.alloc_array(vals))
+        },
+        .StrIncludes => {
+            let s = ix.to_js_string(this_v)
+            let needle = ix.to_js_string(arg(args, 0))
+            Value.Bool(s.contains(needle))
+        },
+        .StrStartsWith => ix.str_starts_with(this_v, args),
+        .StrEndsWith => ix.str_ends_with(this_v, args),
+        .StrRepeat => ix.str_repeat(this_v, args)?,
+        .NumToFixed => ix.num_to_fixed(this_v, args),
+        .MathPow => Value.Number(std.f64.pow(ix.to_number(arg(args, 0)), ix.to_number(arg(args, 1)))),
+        .MathSqrt => Value.Number(math_sqrt(ix.to_number(arg(args, 0)))),
+        .MathExp => Value.Number(std.f64.exp(ix.to_number(arg(args, 0)))),
+        .MathTrunc => Value.Number(std.f64.trunc(ix.to_number(arg(args, 0)))),
+        .MathSign => Value.Number(math_sign(ix.to_number(arg(args, 0)))),
+        .ArrayFrom => ix.array_from(args)?,
+        .ObjectEntries => ix.object_entries(arg(args, 0)),
+        .ObjectValues => ix.object_values(arg(args, 0)),
+        .ObjectAssign => ix.object_assign(args)?,
+        .PromiseCtor => ix.promise_ctor(args)?,
+        .PromiseAll => ix.promise_all(args),
+        .PromiseRace => ix.promise_race(args),
+        .PromiseFinally => ix.promise_finally(this_v, args)?,
+        .ArrPush => match this_v {
+            .Obj(h) => {
+                if ix.heap[h].tag != .Array {
+                    return Value.Undefined
+                }
+                for i in 0..args.len() {
+                    ix.heap[h].items.push(args[i].clone())
+                }
+                Value.Number(ix.heap[h].items.len().to_f64())
+            },
+            _ => Value.Undefined,
+        },
+        .ArrPop => match this_v {
+            .Obj(h) => {
+                if ix.heap[h].tag == .Array && ix.heap[h].items.len() > 0 {
+                    ix.heap[h].items.pop() ?? Value.Undefined
+                } else {
+                    Value.Undefined
+                }
+            },
+            _ => Value.Undefined,
+        },
+        .ArrJoin => match this_v {
+            .Obj(h) => {
+                let sep = if args.len() > 0 { ix.to_js_string(arg(args, 0)) } else { "," }
+                Value.Str(ix.array_join(h, sep))
+            },
+            _ => Value.Undefined,
+        },
+        .ArrSlice => match this_v {
+            .Obj(h) => {
+                if ix.heap[h].tag != .Array {
+                    return Value.Undefined
+                }
+                let len = ix.heap[h].items.len()
+                let start = norm_index(ix.to_number(arg(args, 0)), len)
+                let end = if args.len() > 1 {
+                    norm_index(ix.to_number(args[1].clone()), len)
+                } else {
+                    len
+                }
+                let out: Vec<Value> = []
+                let i = start
+                while i < end && i < len {
+                    out.push(ix.heap[h].items[i].clone())
+                    i += 1
+                }
+                Value.Obj(ix.alloc_array(out))
+            },
+            _ => Value.Undefined,
+        },
+        .ArrIndexOf => match this_v {
+            .Obj(h) => {
+                let needle = arg(args, 0)
+                let found = -1.0
+                for i in 0..ix.heap[h].items.len() {
+                    if Value.strict_eq(ix.heap[h].items[i].clone(), needle) {
+                        found = i.to_f64()
+                        break
+                    }
+                }
+                Value.Number(found)
+            },
+            _ => Value.Undefined,
+        },
+        .ArrReverse => match this_v {
+            .Obj(h) => {
+                if ix.heap[h].tag == .Array {
+                    ix.heap[h].items.reverse()
+                }
+                Value.Obj(h)
+            },
+            _ => Value.Undefined,
+        },
+        // DOM bindings live in js_dom_builtins.blood so this file keeps its
+        // language-level builtins only.
+        .Eval => {
+            let src = ix.to_js_string(arg(args, 0))
+            ix.eval_source(src)?
+        },
+        .IndirectEval => {
+            let src = ix.to_js_string(arg(args, 0))
+            ix.eval_source_global(src)?
+        },
+        // `fn.apply(thisArg, argsArray)` / `fn.call(thisArg, ...args)`:
+        // `this_v` is the function the method was read from.
+        .FnApply => {
+            let target = this_v.clone()
+            let receiver = arg(args, 0)
+            let list = arg(args, 1)
+            let call_args = ix.iter_values(list)
+            ix.call(target, receiver, call_args)?
+        },
+        .SymbolToString => match this_v {
+            .Obj(h) => {
+                if ix.heap[h].tag == .Symbol {
+                    Value.Str("Symbol(${ix.heap[h].name})")
+                } else {
+                    Value.Str("[object Object]")
+                }
+            },
+            _ => Value.Str("Symbol()"),
+        },
+        .SymbolValueOf => this_v,
+        .ObjectIs => Value.Bool(same_value(arg(args, 0), arg(args, 1))),
+        .SymbolCtor => {
+            // A symbol is a unique heap object: identity is its equality.
+            let h = ix.alloc_object(Option.Some(SYMBOL_PROTO))
+            ix.heap[h].tag = .Symbol
+            ix.heap[h].name = if args.len() > 0 { ix.to_js_string(arg(args, 0)) } else { "" }
+            Value.Obj(h)
+        },
+        .FunctionCtor => {
+            let params: Vec<Param> = []
+            let body_src = ""
+            if args.len() > 0 {
+                let last = args.len() - 1
+                for i in 0..last {
+                    for piece in ix.to_js_string(args[i].clone()).split(",") {
+                        let t = piece.trim()
+                        if !t.is_empty() {
+                            params.push(Param { name: t.clone(), default: Option.None, rest: false })
+                        }
+                    }
+                }
+                body_src = ix.to_js_string(args[last].clone())
+            }
+            let body = parse_program(tokenize(body_src))
+            ix.make_function(params, body, "anonymous")
+        },
+        .FnBind => {
+            let target = this_v.clone()
+            let bound_this = arg(args, 0)
+            let bound_args: Vec<Value> = []
+            let i: u64 = 1
+            while i < args.len() {
+                bound_args.push(args[i].clone())
+                i += 1
+            }
+            match ix.make_function([], [], "bound") {
+                .Obj(h) => {
+                    ix.heap[h].bound_target = Option.Some(target)
+                    ix.heap[h].bound_this = bound_this
+                    ix.heap[h].bound_args = bound_args
+                    Value.Obj(h)
+                },
+                other => other,
+            }
+        },
+        .FnCall => {
+            let target = this_v.clone()
+            let receiver = arg(args, 0)
+            let call_args: Vec<Value> = []
+            let i: u64 = 1
+            while i < args.len() {
+                call_args.push(args[i].clone())
+                i += 1
+            }
+            ix.call(target, receiver, call_args)?
+        },
+        .BigIntCtor => ix.bigint_ctor(args)?,
+        .ReflectConstruct => ix.reflect_construct(args)?,
+        .ProxyCtor => ix.proxy_ctor(args)?,
+        .ProxyRevocable => ix.proxy_revocable(args)?,
+        .ProxyRevoke => {
+            match arg(args, 0) {
+                .Obj(h) => ix.heap[h].proxy_revoked = true,
+                _ => {},
+            }
+            Value.Undefined
+        },
+        .GeneratorNext => match this_v {
+            .Obj(h) => ix.gen_resume(h, 0, arg(args, 0))?,
+            _ => Value.Undefined,
+        },
+        .GeneratorReturn => match this_v {
+            .Obj(h) => ix.gen_resume(h, 1, arg(args, 0))?,
+            _ => Value.Undefined,
+        },
+        .GeneratorThrow => match this_v {
+            .Obj(h) => ix.gen_resume(h, 2, arg(args, 0))?,
+            _ => Value.Undefined,
+        },
+        .GeneratorSelf => this_v,
+        _ => ix.call_dom_builtin(b, this_v, args)?,
+    }
+}
