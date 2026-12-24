@@ -144,7 +144,29 @@ pub fn Interp.dom_dispatch(mut ix: Interp, this_v: Value, args: Vec<Value>) -> b
     let walk = ix.node_id(this_v)
     let id = match walk {
         .Some(x) => x,
-        .None => return true,
+        .None => {
+            // Plain object target (e.g. the `document` global): listeners on
+            // the target itself fire, without ancestor bubbling.
+            match this_v {
+                .Obj(h) => {
+                    ix.set_event_prop(eh, "currentTarget", this_v.clone())
+                    match ix.listener_array(h, kind, false) {
+                        .Some(a) => {
+                            let fns = ix.heap[a].items.clone()
+                            for f in fns {
+                                let cargs: Vec<Value> = []
+                                cargs.push(ev.clone())
+                                let _ = ix.call(move f.clone(), move this_v.clone(), cargs)?
+                            }
+                        },
+                        .None => {},
+                    }
+                    ix.set_event_prop(eh, "currentTarget", Value.Undefined)
+                },
+                _ => {},
+            }
+            return !ix.event_flag(eh, "__canceled")
+        },
     }
     while true {
         let wrap = ix.dom_wrap(id)
@@ -188,6 +210,58 @@ fn Interp.new_event(mut ix: Interp, kind: str, target: Value) -> Value {
     ix.push_prop(h, "stopPropagation", Value.Builtin(.EventStopPropagation))
     ix.push_prop(h, "preventDefault", Value.Builtin(.EventPreventDefault))
     Value.Obj(h)
+}
+
+/// Counts listeners that `dom_dispatch` would attempt for `kind` on `target`
+/// and its ancestors (the `document` global has no __node id, so it contributes
+/// only its own listeners).
+pub fn Interp.target_listener_count(mut ix: Interp, target: Value, kind: str) -> u64 {
+    let h = match target.clone() {
+        .Obj(x) => x,
+        _ => return 0,
+    }
+    let count = match ix.listener_array(h, kind.clone(), false) {
+        .Some(a) => ix.heap[a].items.len(),
+        .None => 0,
+    }
+    let root = match ix.node_id(target) {
+        .Some(x) => x,
+        .None => return count,
+    }
+    let cur = root
+    while true {
+        let p = cruor.Dom.parent(ix.dom, cur)
+        if p == cruor.NO_PARENT {
+            break
+        }
+        match ix.dom_wrap(p) {
+            .Obj(wh) => match ix.listener_array(wh, kind.clone(), false) {
+                .Some(a) => count += ix.heap[a].items.len(),
+                .None => {},
+            },
+            _ => {},
+        }
+        cur = p
+    }
+    count
+}
+
+/// Dispatches a named event on `target` through `dom_dispatch`, swallowing
+/// thrown listener errors so later listeners still run. Returns the number of
+/// listeners invoked. Used for document-level events such as
+/// `DOMContentLoaded` (WHATWG HTML §13.2.6.4.7).
+pub fn Interp.dispatch_event_named(mut ix: Interp, target: Value, kind: str) -> u64 {
+    let count = ix.target_listener_count(target.clone(), kind.clone())
+    let ev = ix.new_event(kind, target.clone())
+    let args: Vec<Value> = []
+    args.push(ev)
+    let outcome: bool = try {
+        ix.dom_dispatch(target, args)?
+    } catch {
+        JsError.Thrown { .. } => false,
+    }
+    let _ = outcome
+    count
 }
 
 pub fn Interp.dom_click(mut ix: Interp, this_v: Value) -> Value fails { JsError } {

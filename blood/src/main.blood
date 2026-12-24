@@ -10,48 +10,49 @@ namespace cruor
 // itself stays pure (bytes in, bitmap + layout out).
 
 // SSRF guard: loopback/private IP targets are denied by default. To opt in for
-// local harness probes, pass `--allow-private-ips` (to be wired through args)
-// or set this constant to true in a development build only.
+// local harness probes, pass `--allow-private-ips` anywhere on the CLI.
 pub const ALLOW_PRIVATE_IPS: bool = false
 
 pub fn main() needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns } fails { std.sys.IoError, std.Malformed } {
     let args = std.os.args()
-    if args.len() > 0 && args[0] == "--ui" {
-        let start: str = if args.len() > 1 { args[1].clone() } else { "fixtures/01-simple-article.html".clone() }
-        provide { http.ClientFetch(http.ClientFetchConfig { allow_http: false, allow_private_ips: ALLOW_PRIVATE_IPS }), http.DnsLookup, ui.WindowHost } {
+    let allow_private = ALLOW_PRIVATE_IPS || nav_has_arg(args.clone(), "--allow-private-ips")
+    let pos = nav_args_without(args, "--allow-private-ips")
+    if pos.len() > 0 && pos[0] == "--ui" {
+        let start: str = if pos.len() > 1 { pos[1].clone() } else { "fixtures/01-simple-article.html".clone() }
+        provide { http.ClientFetch(http.ClientFetchConfig { allow_http: false, allow_private_ips: allow_private }), http.DnsLookup, ui.WindowHost } {
             run_browser(start)?
         }
         return
     }
-    if args.len() > 0 && args[0] == "--frame-probe" {
+    if pos.len() > 0 && pos[0] == "--frame-probe" {
         frame_probe()?
         return
     }
-    if args.len() > 0 && args[0] == "--cache-probe" {
-        let target: str = if args.len() > 1 { args[1].clone() } else { "http://127.0.0.1:8765/".clone() }
-        provide { http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: ALLOW_PRIVATE_IPS }), http.DnsLookup } {
+    if pos.len() > 0 && pos[0] == "--cache-probe" {
+        let target: str = if pos.len() > 1 { pos[1].clone() } else { "http://127.0.0.1:8765/".clone() }
+        provide { http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: allow_private }), http.DnsLookup } {
             cache_probe(target)?
         }
         return
     }
-    if args.len() < 1 {
-        std.sys.Stdio.eprintln("usage: cruor page.html [out.png] [width] | --dump page.html | --ui [url] | --frame-probe")
+    if pos.len() < 1 {
+        std.sys.Stdio.eprintln("usage: cruor [--allow-private-ips] page.html [out.png] [width] | --dump page.html | --ui [url] | --frame-probe")
         return
     }
-    if args[0] == "--dump" {
-        if args.len() > 1 {
-            provide { http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: ALLOW_PRIVATE_IPS }), http.DnsLookup } {
-                dump_page_online(args[1].clone())?
+    if pos[0] == "--dump" {
+        if pos.len() > 1 {
+            provide { http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: allow_private }), http.DnsLookup } {
+                dump_page_online(pos[1].clone())?
             }
         } else {
             std.sys.Stdio.eprintln("usage: --dump page.html")
         }
         return
     }
-    let in_path = args[0].clone()
-    let out_path: str = if args.len() > 1 { args[1].clone() } else { "out.png" }
-    let width: u64 = if args.len() > 2 { std.num.parse_u64(args[2]) ?? 1024 } else { 1024 }
-    provide { http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: ALLOW_PRIVATE_IPS }), http.DnsLookup } {
+    let in_path = pos[0].clone()
+    let out_path: str = if pos.len() > 1 { pos[1].clone() } else { "out.png" }
+    let width: u64 = if pos.len() > 2 { std.num.parse_u64(pos[2]) ?? 1024 } else { 1024 }
+    provide { http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: allow_private }), http.DnsLookup } {
         render_to_png(in_path, out_path, width)?
     }
 }
@@ -62,7 +63,7 @@ pub fn main() needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Net, std.s
 /// capabilities, so each action is resolved to a document first and the window
 /// only renders the state it is handed.
 pub fn run_browser(start: str) needs { std.sys.Fs, std.sys.Stdio, std.sys.Net, std.sys.TlsRoots, std.sys.Dns, std.sys.Clock, http.Client, ui.WindowHost } fails { std.sys.IoError, std.Malformed } {
-    let initial = State.empty()
+    let initial = disk_init_state(mut State.empty())
     let (with_page, first) = load_target_cached(mut initial.clone(), start.clone())
     let h = History.push(History.new(), first.url.clone())
     let state = State {
@@ -86,6 +87,7 @@ pub fn run_browser(start: str) needs { std.sys.Fs, std.sys.Stdio, std.sys.Net, s
         revision: 1,
         dy_carry: 0.0,
         history_before_pending: History.new(),
+        data_dir: with_page.data_dir.clone(),
     }
     let outcome = provide { ui.WindowHost } {
         browser_loop(move state)
@@ -164,6 +166,7 @@ fn load_target_cached(mut s: State, target: str) -> (State, Loaded) needs { std.
     let final_url = final_url_from_response(page.url.clone(), req_url.clone())
     s.cache = cache_response(s.cache.clone(), page.clone(), req_url.clone(), now)
     s.jar = apply_set_cookies(s.jar.clone(), page.set_cookie.clone(), final_url.clone(), now)
+    disk_persist_state(s.clone())
     if page.error.len() > 0 {
         return (s.clone(), Loaded {
             url: final_url.clone(),
@@ -238,7 +241,7 @@ fn render_to_png(in_path: str, out_path: str, width: u64) needs { std.sys.Fs, ht
     let d = parse(html)
     let base = effective_base(d, in_path.clone())
     let _ = materialize_remote(d, base.clone())
-    let rules = parse_stylesheet(collect_stylesheets(d, base.clone()))
+    let rules = parse_stylesheet(load_sheet_with_imports(d, base.clone(), Viewport.new(width, 600)))
     let styles = compute_all_vp(d, rules, Viewport.new(width, 600))
     let res = load_images(d, base)
     let tree = layout_res(d, styles, width, move res)
@@ -254,7 +257,7 @@ fn dump_page(path: str) needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoEr
     let html = std.sys.Fs.read_text(path.clone())?
     let d = parse(html)
     let base = effective_base(d, path)
-    let rules = parse_stylesheet(collect_stylesheets(d, base.clone()))
+    let rules = parse_stylesheet(load_sheet_with_imports(d, base.clone(), Viewport.new(1024, 600)))
     let styles = compute_all_vp(d, rules, Viewport.new(1024, 600))
     let res = load_images(d, base)
     let tree = layout_res(d, styles, 1024, move res)
@@ -273,7 +276,7 @@ fn dump_page_online(path: str) needs { std.sys.Fs, std.sys.Stdio, http.Client } 
 }
 
 fn dump_dom(d: Dom, base: str) needs { std.sys.Fs, std.sys.Stdio } {
-    let rules = parse_stylesheet(collect_stylesheets(d, base.clone()))
+    let rules = parse_stylesheet(load_sheet_with_imports(d, base.clone(), Viewport.new(1024, 600)))
     let styles = compute_all_vp(d, rules, Viewport.new(1024, 600))
     let res = load_images(d, base)
     let tree = layout_res(d, styles, 1024, move res)
@@ -288,7 +291,7 @@ pub fn render_page(in_path: str, width: u64) -> Canvas needs { std.sys.Fs } fail
     let html = std.sys.Fs.read_text(in_path.clone())?
     let d = parse(html)
     let base = effective_base(d, in_path)
-    let rules = parse_stylesheet(collect_stylesheets(d, base.clone()))
+    let rules = parse_stylesheet(load_sheet_with_imports(d, base.clone(), Viewport.new(width, 600)))
     let styles = compute_all_vp(d, rules, Viewport.new(width, 600))
     let res = load_images(d, base)
     let tree = layout_res(d, styles, width, move res)
@@ -305,7 +308,7 @@ pub fn render_page_online(in_path: str, width: u64) -> Canvas needs { std.sys.Fs
     let d = parse(html)
     let base = effective_base(d, in_path)
     let _ = materialize_remote(d, base.clone())
-    let rules = parse_stylesheet(collect_stylesheets(d, base.clone()))
+    let rules = parse_stylesheet(load_sheet_with_imports(d, base.clone(), Viewport.new(width, 600)))
     let styles = compute_all_vp(d, rules, Viewport.new(width, 600))
     let res = load_images(d, base)
     let tree = layout_res(d, styles, width, move res)

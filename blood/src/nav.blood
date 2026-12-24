@@ -19,10 +19,95 @@ pub struct FetchedPage {
     pub cache_control: str,
     /// Last-Modified the server returned ("" when absent), for `If-Modified-Since`.
     pub last_modified: str,
-    /// First Set-Cookie header the server returned ("" when absent).
-    pub set_cookie: str,
+    /// All `Set-Cookie` headers the server returned (empty when absent).
+    pub set_cookie: Vec<str>,
     /// True when the body came from the cache (a fresh hit or a 304 revalidation).
     pub from_cache: bool,
+}
+
+/// Whether `flag` appears in CLI `args` (e.g. `--allow-private-ips`).
+/// Opt-in only: absent means the SSRF guard stays enabled.
+pub fn nav_has_arg(args: Vec<str>, flag: str) -> bool {
+    for a in args {
+        if a == flag { return true }
+    }
+    false
+}
+
+/// Positional CLI arguments with `flag` removed, preserving order.
+pub fn nav_args_without(args: Vec<str>, flag: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for a in args {
+        if a != flag { out.push(a.clone()) }
+    }
+    out
+}
+
+/// Flattens multiple `Set-Cookie` header values into individual header lines
+/// (RFC 6265 §3: one cookie per header; defensive against newline folding).
+pub fn nav_header_lines(headers: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = []
+    for h in headers {
+        for raw in h.split("\n") {
+            let line = raw.trim().clone()
+            if line.len() > 0 { out.push(line) }
+        }
+    }
+    out
+}
+
+/// Splits a combined `Set-Cookie` value into individual cookie strings.
+///
+/// Servers that fold several `Set-Cookie` headers into one comma-separated
+/// line must not have `Expires=Wed, 21 Oct ...` split at the date's comma, so a
+/// comma only starts a new cookie when the following token is `name=`.
+pub fn nav_split_set_cookie(header: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for line in header.split("\n") {
+        let trimmed = line.trim().clone()
+        if trimmed.len() == 0 { continue }
+        let start = 0
+        let i = 0
+        while i < trimmed.len() {
+            if trimmed.byte(i) == 44 {
+                let next = nav_skip_spaces(trimmed, i + 1)
+                if nav_looks_like_cookie_pair(trimmed, next) {
+                    let part = trimmed[start..i].trim().clone()
+                    if part.len() > 0 { out.push(part) }
+                    start = next
+                    i = next
+                    continue
+                }
+            }
+            i += 1
+        }
+        let tail = trimmed[start..trimmed.len()].trim().clone()
+        if tail.len() > 0 { out.push(tail) }
+    }
+    out
+}
+
+fn nav_skip_spaces(s: str, from: u64) -> u64 {
+    let i = from
+    while i < s.len() && (s.byte(i) == 32 || s.byte(i) == 9) { i += 1 }
+    i
+}
+
+/// Whether `s[at..]` begins with `token=` (a cookie name/value pair).
+fn nav_looks_like_cookie_pair(s: str, at: u64) -> bool {
+    let i = at
+    while i < s.len() {
+        let b = s.byte(i)
+        if b == 61 { return i > at }
+        if b == 59 || b == 44 || b == 32 || b == 9 { return false }
+        let token = (b >= 48 && b <= 57) || (b >= 65 && b <= 90) || (b >= 97 && b <= 122)
+            || b == 33 || b == 35 || b == 36 || b == 37 || b == 38 || b == 39
+            || b == 42 || b == 43 || b == 45 || b == 46 || b == 94 || b == 95
+            || b == 96 || b == 124 || b == 126
+        if !token { return false }
+        i += 1
+    }
+    false
 }
 
 /// Failure codes surfaced to the UI. Kept as text so the shell can show them
@@ -93,7 +178,7 @@ fn fetched_error(url: str, status: u64, error: str) -> FetchedPage {
         etag: "",
         cache_control: "",
         last_modified: "",
-        set_cookie: "",
+        set_cookie: [],
         from_cache: false,
     }
 }
@@ -104,11 +189,18 @@ fn nav_with_header(req: http.ClientRequest, name: str, value: str) -> http.Clien
     try { tagged.with_header(name, value)? } catch { _ => req.clone() }
 }
 
-fn nav_response_headers(h: http.ClientHeaders) -> (str, str, str, str) {
+fn nav_response_headers(h: http.ClientHeaders) -> (str, str, str, Vec<str>) {
     let etag = header_or_empty(h.clone(), "ETag")
     let cc = header_or_empty(h.clone(), "Cache-Control")
     let lm = header_or_empty(h.clone(), "Last-Modified")
-    let sc = header_or_empty(h.clone(), "Set-Cookie")
+    // RFC 6265 §3: keep every Set-Cookie header, not just the first one.
+    let sc: Vec<str> = []
+    for value in h.get_all("Set-Cookie") {
+        for cookie in nav_split_set_cookie(value.trim()) {
+            if sc.len() >= 32 { break }
+            sc.push(cookie.clone())
+        }
+    }
     (etag, cc, lm, sc)
 }
 
@@ -226,7 +318,7 @@ pub fn fetch_page_cached_with_cookie(url: str, cached: Option<CacheEntry>, now: 
                 return FetchedPage {
                     url: target, html, status: 200, error: "", etag: e.etag.clone(),
                     cache_control: "max-age=${e.max_age}".clone(), last_modified: e.last_modified.clone(),
-                    set_cookie: "", from_cache: true,
+                    set_cookie: [], from_cache: true,
                 }
             }
         }

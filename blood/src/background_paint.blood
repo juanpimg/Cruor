@@ -4,7 +4,7 @@ namespace cruor
 // Tile geometry adapted from lanes/paint-port/background.blood to u64 rects.
 // Style is @derive(Copy, Eq), which forbids str/Vec fields, so BgLayer keeps
 // copyable geometry/flags while URLs and gradient stops live in Resources.
-// Limitations: space/round -> repeat; radial/conic/repeating -> linear ramp;
+// Limitations: radial/conic/repeating -> linear ramp;
 // background-clip: text -> border box; local/fixed -> scroll.
 
 pub const MAX_BACKGROUND_TILES: u64 = 4096
@@ -110,12 +110,31 @@ fn bg_parse_shorthand(value: str, font: u64, root: u64) -> BgLayer {
     l.has_gradient = g.is_some()
     let pos_parts: str = ""
     let boxes: Vec<str> = []
-    for comp in cruor_css.split_components(head) {
+    let comps = cruor_css.split_components(head)
+    let ci: u64 = 0
+    while ci < comps.len() {
+        let comp = comps[ci].clone()
+        ci += 1
         let c = cruor_css.trim_commas(comp).trim()
         let low = ascii_lower(c)
         if low == "none" || low.starts_with("url(") || low.contains("gradient(")
             || low.starts_with("image-set(") || parse_color(c) is .Some(_) { continue }
-        if cruor_css.BackgroundRepeat.parse(c) is .Some(r) { l.repeat = r; continue }
+        if cruor_css.BackgroundRepeat.parse(c) is .Some(r) {
+            // CSS Backgrounds 3 §2.4: `<repeat-style>{1,2}`, e.g. `space round`.
+            let rep = r
+            if ci < comps.len() {
+                let next_raw = comps[ci].clone()
+                let next = cruor_css.trim_commas(next_raw).trim()
+                let low_next = ascii_lower(next)
+                if low_next != "repeat-x" && low_next != "repeat-y"
+                    && cruor_css.BackgroundRepeatAxis.parse(next) is .Some(axis) {
+                    rep.y = axis
+                    ci += 1
+                }
+            }
+            l.repeat = rep
+            continue
+        }
         if low == "border-box" || low == "padding-box" || low == "content-box" {
             boxes.push(low.clone())
             continue
@@ -318,6 +337,17 @@ fn bg_tile_size(area_w: f32, area_h: f32, img_w: u64, img_h: u64, size: BgSize) 
     (iw * scale, ih * scale)
 }
 
+// Clamps a computed whole-tile count into 1..=cap (CSS Backgrounds 3 §2.4).
+fn bg_tile_count(fit: f32, cap: i64) -> i64 {
+    let hi = if cap < 1 { 1 } else { cap }
+    if !fit.is_finite() || fit >= hi.to_f32() { hi }
+    else if fit <= 1.0 { 1 }
+    else {
+        let n = bg_sat_i64(fit)
+        if n < 1 { 1 } else if n > hi { hi } else { n }
+    }
+}
+
 // Tile origins on one axis whose rectangles intersect the clip interval.
 fn bg_plan_axis(pos_origin: f32, pos_len: f32, clip_origin: f32, clip_len: f32, position: BgLength, tile: f32, repeat: cruor_css.BackgroundRepeatAxis, limit: u64) -> (f32, Vec<f32>) {
     let origins: Vec<f32> = []
@@ -330,6 +360,38 @@ fn bg_plan_axis(pos_origin: f32, pos_len: f32, clip_origin: f32, clip_len: f32, 
     if repeat == .NoRepeat {
         if base < clip_end && base + tile > clip_origin { origins.push(base) }
         return (tile, origins)
+    }
+    // CSS Backgrounds 3 §2.4: `space` and `round` ignore background-position,
+    // except `space` with an oversized image (placed as for `no-repeat`).
+    if repeat == .Space || repeat == .Round {
+        let cap_i = bg_sat_i64(limit.to_f32())
+        let cap = if cap_i < 1 { 1 } else { cap_i }
+        if pos_len <= 0.0 { return (tile, origins) }
+        if tile <= 0.0 || (repeat == .Space && tile > pos_len) {
+            if base < clip_end && base + tile > clip_origin { origins.push(base) }
+            return (tile, origins)
+        }
+        if repeat == .Space {
+            let n = bg_tile_count((pos_len / tile).floor(), cap)
+            let gap = (pos_len - n.to_f32() * tile) / (n.to_f32() + 1.0)
+            let step = tile + gap
+            let i: i64 = 0
+            while i < n {
+                let o = pos_origin + gap + i.to_f32() * step
+                if o < clip_end && o + tile > clip_origin { origins.push(o) }
+                i += 1
+            }
+            return (tile, origins)
+        }
+        let n = bg_tile_count((pos_len / tile).round(), cap)
+        let stretched = pos_len / n.to_f32()
+        let i: i64 = 0
+        while i < n {
+            let o = pos_origin + i.to_f32() * stretched
+            if o < clip_end && o + stretched > clip_origin { origins.push(o) }
+            i += 1
+        }
+        return (stretched, origins)
     }
     if tile > 0.0 {
         let start = bg_sat_i64(((clip_origin - base - tile) / tile).floor()).saturating_sub(1)

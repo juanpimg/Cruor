@@ -1,0 +1,167 @@
+namespace cruor
+
+// W7 / WS-7.1: pure tests for the bounded timer queue, the interpreter-backed
+// timer globals and DOMContentLoaded dispatch. No capabilities.
+
+fn w7_attr_by_id(d: Dom, want: str, name: str) -> str {
+    for i in 0..d.len() {
+        if d.kind(i) == .Element {
+            match d.attr(i, "id") {
+                .Some(id) => {
+                    if id == want {
+                        match d.attr(i, name) {
+                            .Some(v) => return v,
+                            .None => return "",
+                        }
+                    }
+                },
+                .None => {},
+            }
+        }
+    }
+    ""
+}
+
+fn w7_filled_queue(n: u64, delay_ms: u64, repeat: bool) -> js.TimerQueue {
+    let q = js.TimerQueue.new()
+    for i in 0..n {
+        let (next, _id) = js.timer_set(q, js.Value.Str("cb"), delay_ms, repeat, 0)
+        q = next
+    }
+    q
+}
+
+// ---------- pure queue ----------
+
+test "w7: timers fire in due-time then id order" {
+    let q = js.TimerQueue.new()
+    let (q, a) = js.timer_set(q, js.Value.Str("a"), 30, false, 0)
+    let (q, b) = js.timer_set(q, js.Value.Str("b"), 10, false, 0)
+    let (q, c) = js.timer_set(q, js.Value.Str("c"), 10, false, 0)
+    assert a == 1 && b == 2 && c == 3
+    assert js.timer_pending(q)
+    let (rest, due) = js.timer_due(q, 30)
+    assert due.len() == 3
+    assert due[0] == b
+    assert due[1] == c
+    assert due[2] == a
+    assert !js.timer_pending(rest)
+}
+
+test "w7: timer_due respects due time and keeps future entries" {
+    let (q, early) = js.timer_set(js.TimerQueue.new(), js.Value.Str("e"), 100, false, 50)
+    let (q, late) = js.timer_set(q, js.Value.Str("l"), 200, false, 50)
+    assert early == 1 && late == 2
+    let (q1, due1) = js.timer_due(q, 149)
+    assert due1.len() == 0
+    assert js.timer_pending(q1)
+    let (q2, due2) = js.timer_due(q1, 150)
+    assert due2.len() == 1
+    assert due2[0] == early
+    let (q3, due3) = js.timer_due(q2, 249)
+    assert due3.len() == 0
+    let (q4, due4) = js.timer_due(q3, 250)
+    assert due4.len() == 1
+    assert due4[0] == late
+    assert !js.timer_pending(q4)
+}
+
+test "w7: repeating timer advances to next due time" {
+    // WHATWG HTML §8.1.6: setInterval schedules every interval, not once.
+    let (q, id) = js.timer_set(js.TimerQueue.new(), js.Value.Str("tick"), 50, true, 0)
+    assert id == 1
+    let (q, due1) = js.timer_due(q, 50)
+    assert due1.len() == 1 && due1[0] == id
+    assert js.timer_pending(q)
+    let (q, due2) = js.timer_due(q, 99)
+    assert due2.len() == 0
+    let (q, due3) = js.timer_due(q, 120)
+    assert due3.len() == 1 && due3[0] == id
+    let (q, due4) = js.timer_due(q, 1000)
+    assert due4.len() == 1 && due4[0] == id
+    let (_q, rest) = js.timer_due(q, 1000)
+    assert rest.len() == 0
+}
+
+test "w7: timer_clear cancels a single timer" {
+    let q = w7_filled_queue(3, 10, false)
+    let q = js.timer_clear(q, 2)
+    let (_rest, due) = js.timer_due(q, 100)
+    assert due.len() == 2
+    assert due[0] == 1
+    assert due[1] == 3
+}
+
+test "w7: timer queue is capped at MAX_TIMERS" {
+    let q = w7_filled_queue(js.MAX_TIMERS + 10, 10, false)
+    assert q.entries.len() == js.MAX_TIMERS
+    assert q.next_id == js.MAX_TIMERS + 1
+    let (q2, extra) = js.timer_set(q.clone(), js.Value.Str("overflow"), 1, false, 0)
+    assert extra == 0
+    assert q2.next_id == q.next_id
+    let (_rest, due) = js.timer_due(q2, 100)
+    assert due.len() == js.MAX_TIMERS
+}
+
+// ---------- interpreter-backed globals ----------
+
+test "w7: setTimeout runs due callback at scheduled time" {
+    let html = "<html><body><div id='app'></div><script>document.addEventListener('DOMContentLoaded', function () { setTimeout(function () { document.getElementById('app').setAttribute('t', '1'); }, 100); });</script></body></html>"
+    let d = parse(html)
+    let sh = ScriptHost.new(move d, 0)
+    let sh = sh.dispatch_dom_content_loaded()
+    assert sh.dcl_fired == 1
+    assert ScriptHost.has_timers(sh)
+    let (sh, early) = sh.run_due(99)
+    assert early.len() == 0
+    assert w7_attr_by_id(sh.ix.dom, "app", "t") == ""
+    let (sh, fired) = sh.run_due(100)
+    assert fired.len() == 1
+    assert w7_attr_by_id(sh.ix.dom, "app", "t") == "1"
+    assert !ScriptHost.has_timers(sh)
+}
+
+test "w7: clearTimeout cancels a pending callback" {
+    let html = "<html><body><div id='app'></div><script>var id = setTimeout(function () { document.getElementById('app').setAttribute('t', '1'); }, 50); clearTimeout(id); clearInterval(id);</script></body></html>"
+    let sh = ScriptHost.from_html(html, 0)
+    assert !ScriptHost.has_timers(sh)
+    let (sh, fired) = sh.run_due(1000)
+    assert fired.len() == 0
+    assert w7_attr_by_id(sh.ix.dom, "app", "t") == ""
+    let _ = sh
+}
+
+test "w7: setInterval repeats until clearInterval" {
+    let html = "<html><body><div id='app' count='0'></div><script>var n = 0; var id = setInterval(function () { n = n + 1; document.getElementById('app').setAttribute('count', String(n)); if (n === 3) { clearInterval(id); } }, 10);</script></body></html>"
+    let sh = ScriptHost.from_html(html, 0)
+    assert ScriptHost.has_timers(sh)
+    let (sh, f1) = sh.run_due(10)
+    assert f1.len() == 1
+    let (sh, f2) = sh.run_due(20)
+    assert f2.len() == 1
+    let (sh, f3) = sh.run_due(30)
+    assert f3.len() == 1
+    assert w7_attr_by_id(sh.ix.dom, "app", "count") == "3"
+    assert !ScriptHost.has_timers(sh)
+    let (_sh, f4) = sh.run_due(40)
+    assert f4.len() == 0
+}
+
+test "w7: DOMContentLoaded fires document listeners" {
+    let html = "<html><body><div id='app'></div><script>document.addEventListener('DOMContentLoaded', function () { document.getElementById('app').setAttribute('a', '1'); }); document.addEventListener('DOMContentLoaded', function () { document.getElementById('app').setAttribute('b', String(document.getElementById('app').getAttribute('a'))); });</script></body></html>"
+    let sh = ScriptHost.from_html(html, 0)
+    assert sh.dcl_fired == 2
+    assert w7_attr_by_id(sh.ix.dom, "app", "a") == "1"
+    assert w7_attr_by_id(sh.ix.dom, "app", "b") == "1"
+    let rendered = render_document_pure(html, 800, "")
+    assert rendered.script_error == ""
+}
+
+test "w7: setTimeout globals are capped at 64 live callbacks" {
+    let html = "<html><body><div id='app'></div><script>var last = 0; for (var i = 0; i < 70; i = i + 1) { var id = setTimeout(function () {}, 1000); if (id !== 0) { last = id; } } document.getElementById('app').setAttribute('last', String(last));</script></body></html>"
+    let sh = ScriptHost.from_html(html, 0)
+    assert w7_attr_by_id(sh.ix.dom, "app", "last") == "64"
+    let (sh, fired) = sh.run_due(1000)
+    assert fired.len() == 64
+    assert !ScriptHost.has_timers(sh)
+}

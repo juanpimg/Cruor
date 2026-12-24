@@ -19,6 +19,15 @@ pub struct ScriptRun {
     pub count: u64,
 }
 
+// Result of running inline scripts while keeping the interpreter alive (so
+// the host can later dispatch DOMContentLoaded and drain due timers).
+pub struct InterpRun {
+    pub ix: Interp,
+    pub errors: Vec<str>,
+    pub logs: Vec<str>,
+    pub count: u64,
+}
+
 // A script that keeps adding scripts cannot run forever.
 const MAX_SCRIPTS: u64 = 10000
 
@@ -35,8 +44,25 @@ pub fn run_scripts_bounded(
     max_scripts: u64,
     max_source_bytes: u64,
 ) -> ScriptRun {
+    let out = run_scripts_interp(move d, max_scripts, max_source_bytes, 0u64)
+    let dom = out.ix.dom
+    let errors = out.errors
+    let logs = out.logs
+    let count = out.count
+    ScriptRun { dom, errors, logs, count }
+}
+
+// Host-facing variant that keeps `Interp` (and its listener/timer heap state)
+// alive, with a deterministic clock in milliseconds for timer registration.
+pub fn run_scripts_interp(
+    move d: cruor.Dom,
+    max_scripts: u64,
+    max_source_bytes: u64,
+    now_ms: u64,
+) -> InterpRun {
     let ix = Interp.new()
     ix.dom = d
+    ix.now = now_ms.to_f64()
     ix.install_dom()
     let errors: Vec<str> = []
     let executed: Vec<u64> = []
@@ -65,9 +91,8 @@ pub fn run_scripts_bounded(
             .None => break,
         }
     }
-    let dom = ix.dom
-    let logs = ix.printed
-    ScriptRun { dom, errors, logs, count }
+    let logs = ix.printed.clone()
+    InterpRun { ix, errors, logs, count }
 }
 
 // Convenience for hosts that only want the mutated tree.
@@ -104,7 +129,8 @@ pub fn Interp.run_source(mut ix: Interp, source: str) -> Option<Value> {
 }
 
 // Install the `document` global. Called by the host bridge; plain `run`
-// keeps its smaller global set.
+// keeps its smaller global set. Event listeners on `document` live on this
+// object (it has no __node id), and the timer globals are installed here too.
 pub fn Interp.install_dom(mut ix: Interp) {
     let doc = ix.alloc_object(Option.Some(OBJECT_PROTO))
     ix.push_prop(doc, "getElementById", Value.Builtin(.DomGetById))
@@ -115,9 +141,13 @@ pub fn Interp.install_dom(mut ix: Interp) {
     ix.push_prop(doc, "createTextNode", Value.Builtin(.DomCreateText))
     ix.push_prop(doc, "write", Value.Builtin(.DocumentWrite))
     ix.push_prop(doc, "writeln", Value.Builtin(.DocumentWriteln))
+    ix.push_prop(doc, "addEventListener", Value.Builtin(.DomAddEventListener))
+    ix.push_prop(doc, "removeEventListener", Value.Builtin(.DomRemoveEventListener))
+    ix.push_prop(doc, "dispatchEvent", Value.Builtin(.DomDispatchEvent))
     ix.define_accessor(doc, "body", Option.Some(Value.Builtin(.DomBodyGet)), Option.None)
     ix.define_accessor(doc, "documentElement", Option.Some(Value.Builtin(.DomDocumentElementGet)), Option.None)
     ix.define("document", Value.Obj(doc))
+    ix.timers_install()
 }
 
 // The node scripts are attached to: the Document node, else the first root.
