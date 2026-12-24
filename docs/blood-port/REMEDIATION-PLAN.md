@@ -274,7 +274,7 @@ tests, build y mediciones ejecutados por el orquestador):
 **Build:** `tools/blood1 build` → `ok: built cruor.main -> cruor`.
 **Tamaños:** `blood/tools/check_sizes.sh blood/src` → exit 0.
 **Gates Python sin compilación:** `python3 tools/check_no_compile_gates.py` →
-**45/45 activos**, 14 históricos excluidos, exit 0.
+**46/46 activos**, 14 históricos excluidos, exit 0.
 
 ### Paridad medida frente a Chrome (W4/W5/W7)
 
@@ -296,25 +296,26 @@ paridad = `100 - changed_pct` (`tools/visual_parity.py`). Detalle en
 | **Media 8 fixtures** | 85.76 | **93.41** | ≥ 97 **ABIERTO** |
 | `arch_wiki` | 96.79 | **95.62** | — |
 | `debian_intro` | 87.42 | **83.33** | — |
-| `curl_se` | 54.24 | **62.01** | — |
-| **Media 3 sitios reales** | 79.48 | **80.32** | ≥ 85 **ABIERTO** |
+| `curl_se` | 54.24 | **71.00** | — |
+| **Media 3 sitios reales** | 79.48 | **83.32** | ≥ 85 **ABIERTO** |
 
 ### Queda ABIERTO (no declarar verde)
 
-- **H5 (fixtures ≥ 97, sitios reales ≥ 85)**: medido **93.41 / 80.32**. Dos
+- **H5 (fixtures ≥ 97, sitios reales ≥ 85)**: medido **93.41 / 83.32**. Dos
   causas demostradas con evidencia en [`H5-PARITY.md`](H5-PARITY.md):
   (1) rasterizado de texto del atlas bitmap 16 px frente al antialiasing
-  vectorial de Chrome (~5–10 % en cada fixture), y (2) layout de dos columnas
-  con Grid/Flex avanzado en `curl_se` (62.01). Fuentes del sistema ya están
+  vectorial de Chrome (~5–10 % en cada fixture), y (2) alineación fina de filas y
+  words en `curl_se` (71.00), ya con la estructura de dos columnas resuelta. Fuentes del sistema ya están
   alineadas con las que resuelve Chrome (Liberation/Noto); el atlas se genera
   con `blood/tools/gen_font.py`.
-- **#34 supply chain FFI**: `libwgpu_native.so` (~9,7 MB, opcional de escritorio)
-  **sin hash en `package.lock`**; hardening ELF por la política por defecto de
-  Blood. Documentado en [`README.md`](../../README.md).
+- **#34 supply chain FFI — CERRADO**: `libwgpu_native.so.sha256` registra el
+  SHA-256 del binario y `tools/check_native_hashes.py` lo verifica como gate
+  activo (`46/46`). `package.lock` no admite aún hashes de artefactos nativos;
+  documentado en [`README.md`](../../README.md).
 - **#33 sandbox del renderer**: `sandbox_launch` devuelve `Unsupported`, el
   shell corre sin Landlock; aviso explícito en `README.md`.
 
-### Cerrado en W7 (ya no figura como ABIERTO)
+### Cerrado en W7/W8 (ya no figura como ABIERTO)
 
 - `<script>` inline + `setTimeout`/`setInterval`/`clearTimeout`/
   `clearInterval` + `DOMContentLoaded`.
@@ -322,3 +323,5 @@ paridad = `100 - changed_pct` (`tools/visual_parity.py`). Detalle en
 - Caché HTTP y cookies persistidos en disco (`.cruor-data`) + múltiples
   `Set-Cookie` por respuesta.
 - Flag CLI `--allow-private-ips` (opt-in, default `false`).
+- `<details>` colapsado por defecto, `@media (prefers-color-scheme: dark)` en
+  esquema claro, y hash SHA-256 verificado de `libwgpu_native.so` (#34).

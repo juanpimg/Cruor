@@ -1,4 +1,4 @@
-# H5 — Fidelidad del motor: medición real (2026-12-24, tras W4/W5/W7)
+# H5 — Fidelidad del motor: medición real (2026-12-24, tras W4/W5/W7/W8)
 
 > Método: `python3 /tmp/opencode/measure_h5.py`. Se renderiza el mismo fichero
 > con **Cruor** (`./cruor page.html out.png W`) y con **Google Chrome headless**
@@ -36,9 +36,9 @@ y `@import`, `var()`, `@media`, `list-style-image`, `<img>` en flujo de bloque,
 |---|---:|---:|---:|---:|---|
 | `arch_wiki` | 96.79 | **95.62** | 4.38 % | 5.51 | 1024×3447 |
 | `debian_intro` | 87.42 | **83.33** | 16.67 % | 24.12 | 1024×3899 |
-| `curl_se` | 54.24 | **62.01** | 37.99 % | 66.20 | 1024×2681 |
+| `curl_se` | 54.24 | **71.00** | 29.00 % | 29.27 | 1024×1207 |
 
-**Media de los 3: 80.32** (antes de W4: **79.48**).
+**Media de los 3: 83.32** (antes de W4: **79.48**).
 
 ## Estado honesto de la puerta H5
 
@@ -55,11 +55,11 @@ medición actual es **93.41 / 80.32**. No se publica ningún «PASS» de H5.
    dentro de cada palabra. No se puede cerrar sin un rasterizador vectorial por
    tamaño (o por pares de adelantos con subpíxeles), fuera del veto de
    dependencias de `AGENTS.md`.
-2. **Layout complejo de `curl_se` (62.01)**: la página usa un layout de dos
-   columnas (barra lateral + contenido principal + panel lateral) resuelto en
-   Chrome con CSS Grid/Flex/posicionamiento absolutamente coordinado; Cruor
-   apila el menú verticalmente y no coloca el contenido principal. Requiere
-   completar Grid y positioning avanzado, no un ajuste de fuentes.
+2. **Alineación fina de `curl_se` (71.00)**: tras cerrar `<details>` colapsado
+   (WHATWG HTML §4.11.1) y `@media (prefers-color-scheme: dark)` (Chrome headless
+   usa esquema claro), la estructura de dos columnas y la tabla ya coinciden;
+   queda el ajuste de filas/palabras (~29 % de píxeles) dominado por la causa #1
+   y por el triángulo de `<summary>`, aún no pintado.
 3. **Deriva vertical residual en `showcase` (~4 px al pie)**: tras corregir
    `border-spacing`, patrón, `list-style-image` y `<img>` de bloque, el texto
    escalado desde 16 px a 13/18/20/30 px acumula una pequeña diferencia de altura de

@@ -174,6 +174,7 @@ def build_blood_view(root: Path, dest: Path) -> Path:
 GATES: tuple[tuple[str, tuple[str, ...]], ...] = (
     ("check_docs_links", (PY, "tools/check_docs_links.py")),
     ("check_sizes", ("bash", "blood/tools/check_sizes.sh", "blood/src")),
+    ("native_hashes", (PY, "tools/check_native_hashes.py")),
     ("doc_tool_refs", (PY, "tools/check_doc_tool_refs.py", "--root", BLOOD_VIEW)),
     ("workflow_scripts", (PY, "tools/check_workflow_scripts.py", "--root", BLOOD_VIEW)),
     ("main_guard", (PY, "tools/check_main_guard.py")),
