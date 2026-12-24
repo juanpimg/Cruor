@@ -1,4 +1,4 @@
-# H5 — Fidelidad del motor: medición real (2026-12-24, tras W4/W5)
+# H5 — Fidelidad del motor: medición real (2026-12-24, tras W4/W5/W7)
 
 > Método: `python3 /tmp/opencode/measure_h5.py`. Se renderiza el mismo fichero
 > con **Cruor** (`./cruor page.html out.png W`) y con **Google Chrome headless**
@@ -11,59 +11,68 @@
 
 ## Fixtures del motor (800 px; `showcase` a 1024 px)
 
-| Fixture | Paridad | Cambiado | Media abs | Tamaño |
-|---|---:|---:|---:|---|
-| `10-flex` | **99.29** | 0.71 % | 0.48 | 800×576 |
-| `02-colored-boxes` | **97.07** | 2.93 % | 2.04 | 800×402 |
-| `03-nested-lists` | **96.52** | 3.48 % | 3.94 | 800×400 |
-| `06-simple-table` | **95.15** | 4.85 % | 5.38 | 800×245 |
-| `04-links-and-headings` | **92.24** | 7.76 % | 8.87 | 800×469 |
-| `08-blog-page` | **90.99** | 9.01 % | 10.76 | 800×895 |
-| `01-simple-article` | **89.80** | 10.20 % | 11.90 | 800×326 |
-| `showcase` (complejo) | **61.69** | 38.31 % | 34.08 | 1024×787 |
+| Fixture | Antes | Ahora | Cambiado | Media abs | Tamaño |
+|---|---:|---:|---:|---:|---|
+| `10-flex` | 99.29 | **99.29** | 0.71 % | 0.48 | 800×576 |
+| `02-colored-boxes` | 97.07 | **97.07** | 2.93 % | 2.04 | 800×402 |
+| `03-nested-lists` | 96.53 | **96.52** | 3.48 % | 3.94 | 800×400 |
+| `06-simple-table` | 95.15 | **95.15** | 4.85 % | 5.38 | 800×245 |
+| `04-links-and-headings` | 92.24 | **92.24** | 7.76 % | 8.87 | 800×469 |
+| `08-blog-page` | 90.99 | **90.99** | 9.01 % | 10.76 | 800×895 |
+| `01-simple-article` | 89.80 | **89.80** | 10.20 % | 11.90 | 800×326 |
+| `showcase` (complejo) | 25.05 | **86.23** | 13.77 % | 13.61 | 1024×809 |
 
-**Media de los 8 fixtures: 90.34** (antes de W4/W5: **85.76**).
+**Media de los 8 fixtures: 93.41** (antes de W4: **85.76**).
 Media sin el fixture complejo: **94.44** (sin cambios).
-`showcase` subió de **25.05** a **61.69** (+36.64 puntos) tras integrar
-`float`, `background-image`/gradientes, `var()`, `@media` y fuentes.
+
+`showcase` pasó de **25.05 → 61.69 → 73.26 → 80.14 → 86.23** al integrar:
+`float`/`clear`, `background-image` con resolución relativa a la hoja de estilos
+y `@import`, `var()`, `@media`, `list-style-image`, `<img>` en flujo de bloque,
+`border-collapse`/`border-spacing` y `th` centrado.
 
 ## Sitios reales (1024 px)
 
-| Sitio | Paridad | Cambiado | Media abs | Tamaño |
-|---|---:|---:|---:|---|
-| `arch_wiki` | **95.62** | 4.38 % | 5.51 | 1024×3447 |
-| `debian_intro` | **83.33** | 16.67 % | 24.12 | 1024×3899 |
-| `curl_se` | **61.66** | 38.34 % | 66.78 | 1024×2654 |
+| Sitio | Antes | Ahora | Cambiado | Media abs | Tamaño |
+|---|---:|---:|---:|---:|---|
+| `arch_wiki` | 96.79 | **95.62** | 4.38 % | 5.51 | 1024×3447 |
+| `debian_intro` | 87.42 | **83.33** | 16.67 % | 24.12 | 1024×3899 |
+| `curl_se` | 54.24 | **62.01** | 37.99 % | 66.20 | 1024×2681 |
 
-**Media de los 3: 80.20** (antes de W4/W5: **79.48**). `curl_se` subió de
-**54.24** a **61.66**; `arch_wiki` bajó de 96.79 a 95.62 y `debian_intro` de
-87.42 a 83.33 al cambiar la altura de Chrome a la altura exacta de Cruor y al
-habilitar `<script>` en el pipeline.
+**Media de los 3: 80.32** (antes de W4: **79.48**).
 
 ## Estado honesto de la puerta H5
 
 **La barra de H5 (fixtures ≥ 97 y sitios reales ≥ 85) sigue ABIERTA.** La
-medición actual es **90.34 / 80.20**; ni la media de los 8 fixtures ni la de
-los 3 sitios reales alcanza el umbral, y el fixture complejo (`61.69`) y
-`curl_se` (`61.66`) siguen muy por debajo. No se publica ningún «PASS» de H5.
+medición actual es **93.41 / 80.32**. No se publica ningún «PASS» de H5.
 
-### Causas restantes (ordenadas por impacto)
+### Causas restantes (con evidencia)
 
-1. **Fuentes y descubrimiento del sistema**: no hay discovery de fuentes del
-   sistema; todo cae al fallback calibrado, lo que cambia el ancho de línea y
-   desplaza el layout de textos largos (`curl_se`, `debian_intro`,
-   `01-simple-article`).
-2. **Fidelidad del `hero`/gradientes de `showcase`**: el fondo gradiente del
-   `hero` y la composición de capas de fondo aún no coinciden con Chrome
-   (residual de 38.31 % de píxeles cambiados); revisar la caja que pinta
-   `background-image`, `background-size` y `background-position`, además de
-   `background-repeat: space/round`, que falta.
-3. **`<script>` ya se ejecuta, pero sin temporizadores ni `DOMContentLoaded`**:
-   W5 conectó `js.run_scripts` durante la navegación, aunque el motor todavía
-   no expone `setTimeout`/`setInterval` ni dispara `DOMContentLoaded`; los
-   scripts dependientes de eventos o timers no modifican el DOM como en Chrome.
-4. **`background-repeat: space/round`**: sin soporte, los tiles de fondo
-   divergen en los casos que lo usan.
+1. **Rasterizado de texto (impacto global, ~5–10 % en los 7 fixtures simples)**:
+   `tools/gen_font.py` ya genera los atlas a 16 px desde las mismas fuentes que
+   resuelve Chrome en este sistema (Liberation Sans/Serif, Noto Sans Mono), pero
+   el alpha bitmap de FreeType a 16 px es ~13 % más denso y no coincide con el
+   antialiasing vectorial de Skia: las posiciones de tinta divergen progresivamente
+   dentro de cada palabra. No se puede cerrar sin un rasterizador vectorial por
+   tamaño (o por pares de adelantos con subpíxeles), fuera del veto de
+   dependencias de `AGENTS.md`.
+2. **Layout complejo de `curl_se` (62.01)**: la página usa un layout de dos
+   columnas (barra lateral + contenido principal + panel lateral) resuelto en
+   Chrome con CSS Grid/Flex/posicionamiento absolutamente coordinado; Cruor
+   apila el menú verticalmente y no coloca el contenido principal. Requiere
+   completar Grid y positioning avanzado, no un ajuste de fuentes.
+3. **Deriva vertical residual en `showcase` (~4 px al pie)**: tras corregir
+   `border-spacing`, patrón, `list-style-image` y `<img>` de bloque, el texto
+   escalado desde 16 px a 13/18/20/30 px acumula una pequeña diferencia de altura de
+   línea; es la misma causa #1.
+
+### Ya cerrado en W7 (no vuelve a aparecer como hueco)
+
+- `<script>` inline ejecutado + `setTimeout`/`setInterval`/`clearTimeout`/
+  `clearInterval` + `DOMContentLoaded` (`src/js_timers.blood`, `src/w5_script_host.blood`).
+- `background-repeat: space` y `round` (CSS Backgrounds 3 §2.4).
+- Caché HTTP y jar de cookies persistidos en `.cruor-data`, y múltiples
+  cabeceras `Set-Cookie` por respuesta (`src/http_disk.blood`, `src/nav.blood`).
+- Flag CLI `--allow-private-ips` (opt-in, default `false`).
 
 ## Reproducir
 
