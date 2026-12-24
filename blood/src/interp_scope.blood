@@ -19,6 +19,10 @@ struct Frame {
 struct Binding {
     name: str,
     value: Value,
+    // #25: const bindings reject assignment; tdz marks lexical bindings that
+    // are in scope but not yet initialized (ECMA-262 §9.1.1.1.5, §13.15.1).
+    is_const: bool = false,
+    tdz: bool = false,
 }
 
 fn Interp.push_frame(mut ix: Interp, parent: u64, function_scope: bool) -> u64 {
@@ -78,7 +82,10 @@ fn Interp.global_object(ix: Interp) -> Option<u64> {
 // and otherwise a ReferenceError, as in JavaScript.
 fn Interp.lookup_checked(mut ix: Interp, name: str) -> Value fails { JsError } {
     match ix.find(name.clone()) {
-        .Some((id, i)) => ix.frames[id].vars[i].value.clone(),
+        .Some((id, i)) => {
+            ix.check_not_tdz(name)?
+            ix.frames[id].vars[i].value.clone()
+        },
         .None => {
             match ix.global_object() {
                 .Some(gh) => {
@@ -105,8 +112,51 @@ fn Interp.define(mut ix: Interp, name: str, move value: Value) {
     }
     if at is .Some(i) {
         ix.frames[id].vars[i].value = value
+        ix.frames[id].vars[i].tdz = false
     } else {
         ix.frames[id].vars.push(Binding { name: name.clone(), value })
+    }
+}
+
+// Initialize a `const` binding: ECMA-262 §14.3.1.2 requires an initializer,
+// and every later assignment to the name is a TypeError (§13.15.1).
+pub fn Interp.define_const(mut ix: Interp, name: str, move value: Value) {
+    let id = ix.current
+    let at: Option<u64> = Option.None
+    for i in 0..ix.frames[id].vars.len() {
+        if ix.frames[id].vars[i].name == name {
+            at = Option.Some(i)
+        }
+    }
+    if at is .Some(i) {
+        ix.frames[id].vars[i].value = value
+        ix.frames[id].vars[i].is_const = true
+        ix.frames[id].vars[i].tdz = false
+    } else {
+        ix.frames[id].vars.push(Binding { name: name.clone(), value, is_const: true })
+    }
+}
+
+// Pre-declare a lexical name as uninitialized (temporal dead zone).
+pub fn Interp.declare_tdz(mut ix: Interp, name: str) {
+    let id = ix.current
+    for i in 0..ix.frames[id].vars.len() {
+        if ix.frames[id].vars[i].name == name {
+            return
+        }
+    }
+    ix.frames[id].vars.push(Binding { name: name.clone(), value: Value.Undefined, tdz: true })
+}
+
+fn Interp.check_not_tdz(mut ix: Interp, name: str) -> () fails { JsError } {
+    match ix.find(name.clone()) {
+        .Some((id, i)) => {
+            if ix.frames[id].vars[i].tdz {
+                let err = ix.make_error("ReferenceError", "Cannot access '$name' before initialization")
+                fail JsError.Thrown { value: err }
+            }
+        },
+        .None => {},
     }
 }
 
@@ -133,14 +183,33 @@ fn Interp.declare_var_name(mut ix: Interp, name: str) {
     ix.frames[id].vars.push(Binding { name: name.clone(), value: Value.Undefined })
 }
 
-fn Interp.assign(mut ix: Interp, name: str, move value: Value) {
-    let at = ix.find(name)
+// Assignment to an identifier: const and TDZ bindings throw (ECMA-262 §13.15.1).
+pub fn Interp.assign_checked(mut ix: Interp, name: str, move value: Value) -> () fails { JsError } {
+    let at = ix.find(name.clone())
     if at is .Some(pair) {
         let id = pair.0
         let idx = pair.1
+        if ix.frames[id].vars[idx].tdz {
+            let err = ix.make_error("ReferenceError", "Cannot access '$name' before initialization")
+            fail JsError.Thrown { value: err }
+        }
+        if ix.frames[id].vars[idx].is_const {
+            let err = ix.make_error("TypeError", "Assignment to constant variable")
+            fail JsError.Thrown { value: err }
+        }
         ix.frames[id].vars[idx].value = value
     } else {
         ix.frames[0].vars.push(Binding { name: name.clone(), value })
+    }
+}
+
+// Kept non-fallible for callers that cannot propagate JsError (for-in heads).
+fn Interp.assign(mut ix: Interp, name: str, move value: Value) {
+    let _err: Option<Value> = try {
+        ix.assign_checked(name, value)?
+        Option.None
+    } catch {
+        JsError.Thrown { value } => Option.Some(value),
     }
 }
 
@@ -224,10 +293,28 @@ fn Interp.hoist_stmt(mut ix: Interp, move stmt: Stmt) {
 
 // --- block execution ------------------------------------------------------
 
+// Pre-declare lexical names of this flat statement list in TDZ before any
+// statement runs (ECMA-262 §9.1.1.1.5). Nested blocks get their own TDZ when
+// exec_block enters them.
+fn Interp.hoist_lexical_tdz(mut ix: Interp, stmts: Vec<Stmt>) {
+    for i in 0..stmts.len() {
+        match stmts[i].clone() {
+            .Var(name, _, true) => ix.declare_tdz(name),
+            .VarGroup(inner) => ix.hoist_lexical_tdz(inner),
+            .ExprStmt(e) => match const_decl_name(e) {
+                .Some(name) => ix.declare_tdz(name),
+                .None => {},
+            },
+            _ => {},
+        }
+    }
+}
+
 // Run a function body or the program: the caller's frame already is the
 // function scope, so no extra frame is pushed (let bindings and hoisted
 // functions then share one environment, as in JavaScript).
 pub fn Interp.exec_body(mut ix: Interp, move stmts: Vec<Stmt>) -> Flow fails { JsError } {
+    ix.hoist_lexical_tdz(stmts.clone())
     ix.exec_block_flat(stmts)?
 }
 
@@ -239,6 +326,7 @@ pub fn Interp.exec_block(mut ix: Interp, move stmts: Vec<Stmt>) -> Flow fails { 
     let id = ix.push_frame(caller, false)
     ix.current = id
     let outcome: Outcome = try {
+        ix.hoist_lexical_tdz(stmts.clone())
         ix.hoist_block_functions(stmts.clone())
         Outcome.Flow(ix.exec_block_flat(stmts)?)
     } catch {

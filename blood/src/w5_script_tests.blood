@@ -1,0 +1,142 @@
+namespace cruor
+
+// W5 / WS-5.1: inline script execution in the browser shell.
+// All tests are pure (no Fs), exercising run_document_scripts and the pure
+// render path so script DOM mutations are visible before style/layout.
+
+fn w5_attr_by_id(d: Dom, want: str, name: str) -> str {
+    for i in 0..d.len() {
+        if d.kind(i) == .Element {
+            match d.attr(i, "id") {
+                .Some(id) => {
+                    if id == want {
+                        match d.attr(i, name) {
+                            .Some(v) => return v,
+                            .None => return "",
+                        }
+                    }
+                },
+                .None => {},
+            }
+        }
+    }
+    ""
+}
+
+fn w5_text_of_id(d: Dom, want: str) -> str {
+    for i in 0..d.len() {
+        if d.kind(i) == .Element {
+            match d.attr(i, "id") {
+                .Some(id) => {
+                    if id == want {
+                        let text = ""
+                        for c in 0..d.child_count(i) {
+                            let ch = d.child(i, c)
+                            if d.kind(ch) == .Text { text.push(d.text(ch)) }
+                        }
+                        return text
+                    }
+                },
+                .None => {},
+            }
+        }
+    }
+    ""
+}
+
+fn w5_many_scripts(count: u64) -> str {
+    let out = "<html><body><div id=\"app\"></div>"
+    let one = "<script>var a = document.getElementById('app'); var p = a.getAttribute('n'); var n = p === null ? 0 : Number(p); a.setAttribute('n', String(n + 1));</script>"
+    for i in 0..count {
+        out.push(one)
+    }
+    out.push("</body></html>")
+    out
+}
+
+// >1 MiB of ASCII built by doubling, to exceed the script byte budget.
+fn w5_huge_literal() -> str {
+    let s = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    for i in 0..15 {
+        s.push(s.clone())
+    }
+    s.push("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
+    s
+}
+
+test "w5: inline script mutates DOM and title before paint" {
+    let html = "<html><head><title>old</title></head><body><div id=\"app\">before</div><script>document.getElementById('app').textContent = 'after'; document.getElementsByTagName('title')[0].textContent = 'new title';</script></body></html>"
+    let d = parse(html)
+    let (d, count, err) = run_document_scripts(move d, html.clone())
+    assert count == 1
+    assert err == ""
+    assert w5_text_of_id(d, "app") == "after"
+    let rendered = render_document_pure(html, 800, "")
+    assert rendered.scripts_run == 1
+    assert rendered.script_error == ""
+    assert rendered.title == "new title"
+    let plain = render_document_pure("<html><head><title>old</title></head><body><div id=\"app\">before</div></body></html>", 800, "")
+    assert rendered.pixels != plain.pixels
+}
+
+test "w5: hoisted function declarations work in inline scripts" {
+    let html = "<html><body><div id=\"app\"></div><script>document.getElementById('app').setAttribute('hoisted', String(greet())); function greet() { return 'yes' }</script></body></html>"
+    let d = parse(html)
+    let (d, count, err) = run_document_scripts(move d, html.clone())
+    assert count == 1
+    assert err == ""
+    assert w5_attr_by_id(d, "app", "hoisted") == "yes"
+}
+
+test "w5: syntax errors are reported without stopping later scripts" {
+    let html = "<html><body><div id=\"app\"></div><script>var x = ;</script><script>document.getElementById('app').setAttribute('ok', '1');</script></body></html>"
+    let d = parse(html)
+    let (d, count, err) = run_document_scripts(move d, html.clone())
+    assert count == 2
+    assert err.contains("Unexpected token")
+    assert w5_attr_by_id(d, "app", "ok") == "1"
+    let rendered = render_document_pure(html, 800, "")
+    assert rendered.scripts_run == 2
+    assert rendered.script_error.contains("Unexpected token")
+}
+
+test "w5: script count is capped at 64" {
+    let html = w5_many_scripts(70)
+    let d = parse(html)
+    let (d, count, err) = run_document_scripts(move d, html.clone())
+    assert count == W5_MAX_SCRIPTS
+    assert err == ""
+    assert w5_attr_by_id(d, "app", "n") == "64"
+}
+
+test "w5: source bytes are capped at 1 MiB" {
+    let big = w5_huge_literal()
+    let html = "<html><body><div id=\"app\"></div><script>var s = \"${big}\"; document.getElementById('app').setAttribute('ran', '1');</script><script>document.getElementById('app').setAttribute('after', '1');</script></body></html>"
+    let d = parse(html)
+    let (d, count, err) = run_document_scripts(move d, html.clone())
+    assert count == 0
+    assert err == ""
+    assert w5_attr_by_id(d, "app", "ran") == ""
+    assert w5_attr_by_id(d, "app", "after") == ""
+}
+
+test "w5: external scripts do not consume the inline budget" {
+    let html = "<html><body><div id=\"app\"></div><script src=\"other.js\"></script><script>document.getElementById('app').setAttribute('ok', '1');</script></body></html>"
+    let d = parse(html)
+    let (d, count, err) = run_document_scripts(move d, html.clone())
+    assert count == 1
+    assert err == ""
+    assert w5_attr_by_id(d, "app", "ok") == "1"
+}
+
+test "w5: no scripts reports zero runs and no error" {
+    let html = "<html><body><div id=\"app\">plain</div></body></html>"
+    let d = parse(html)
+    let (d, count, err) = run_document_scripts(move d, html.clone())
+    assert count == 0
+    assert err == ""
+    let rendered = render_document_pure(html, 800, "")
+    assert !rendered.has_scripts
+    assert rendered.scripts_run == 0
+    assert rendered.script_error == ""
+}

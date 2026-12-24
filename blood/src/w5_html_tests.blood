@@ -1,0 +1,164 @@
+namespace js
+
+// W5 / WS-5.3 conformance tests: HTML tokenization/tree construction and the
+// DOM/JS bridge. Pure tests (no compiler/harness binaries).
+
+fn first_tag(d: cruor.Dom, tag: str) -> u64 {
+    for i in 0..cruor.Dom.len(d) {
+        if cruor.Dom.kind(d, i) == .Element && cruor.Dom.tag(d, i) == tag {
+            return i
+        }
+    }
+    cruor.NO_PARENT
+}
+
+fn text_of(d: cruor.Dom, id: u64) -> str {
+    let out = ""
+    let stack: Vec<u64> = []
+    stack.push(id)
+    while stack.len() > 0 {
+        let cur = stack.pop() ?? 0
+        if cruor.Dom.kind(d, cur) == .Text {
+            out.push(cruor.Dom.text(d, cur))
+        }
+        let kids = cruor.Dom.children(d, cur)
+        let i = kids.len()
+        while i > 0 {
+            i -= 1
+            stack.push(kids[i])
+        }
+    }
+    out
+}
+
+// ---------- #19: multi-scalar named references ----------
+
+test "multi-scalar named entities expand every code point" {
+    // WHATWG HTML §13.5: &NotEqualTilde; = U+2242 U+0338, &fjlig; = U+0066 U+006A.
+    let d = cruor.parse("<p>&NotEqualTilde; &fjlig; &amp;</p>")
+    let p = first_tag(d, "p")
+    assert p != cruor.NO_PARENT
+    let want = std.text.from_scalar(0x2242)
+    want.push(std.text.from_scalar(0x0338))
+    want.push(" fj &")
+    assert text_of(d, p) == want
+}
+
+// ---------- #20: self-closing foreign elements ----------
+
+test "self-closing SVG elements become siblings" {
+    // WHATWG HTML §13.2.6.4.7: acknowledged self-closing flag pops the
+    // current foreign element.
+    let d = cruor.parse("<svg><circle/><rect/></svg>")
+    let svg = first_tag(d, "svg")
+    assert svg != cruor.NO_PARENT
+    assert cruor.Dom.child_count(d, svg) == 2
+    assert cruor.Dom.tag(d, cruor.Dom.child(d, svg, 0)) == "circle"
+    assert cruor.Dom.tag(d, cruor.Dom.child(d, svg, 1)) == "rect"
+}
+
+test "self-closing flag is ignored on HTML elements" {
+    let d = cruor.parse("<div/><p>x</p>")
+    let div = first_tag(d, "div")
+    let p = first_tag(d, "p")
+    assert div != cruor.NO_PARENT && p != cruor.NO_PARENT
+    assert cruor.Dom.parent(d, p) == div
+}
+
+// ---------- abrupt-closing comments ----------
+
+test "abrupt-closing empty comments do not swallow later markup" {
+    // WHATWG HTML §13.2.6.4.4: "<!-->" and "<!--->" emit empty comments.
+    let d1 = cruor.parse("<!--><p>one</p>")
+    let p1 = first_tag(d1, "p")
+    assert p1 != cruor.NO_PARENT
+    assert text_of(d1, p1) == "one"
+    let d2 = cruor.parse("<!---><p>two</p>")
+    let p2 = first_tag(d2, "p")
+    assert p2 != cruor.NO_PARENT
+    assert text_of(d2, p2) == "two"
+}
+
+// ---------- end tags with quoted '>' ----------
+
+test "end tag ignores > inside quoted attribute values" {
+    // WHATWG HTML §13.2.6.4.6: end tag attributes are tokenized with quotes.
+    let d = cruor.parse("<p>x</p a=\">\">tail")
+    let body = first_tag(d, "body")
+    assert body != cruor.NO_PARENT
+    assert text_of(d, body) == "xtail"
+}
+
+// ---------- plaintext foster parenting ----------
+
+test "plaintext inside a table is foster-parented" {
+    let d = cruor.parse("<table><plaintext>abc")
+    let table = first_tag(d, "table")
+    let pt = first_tag(d, "plaintext")
+    assert table != cruor.NO_PARENT && pt != cruor.NO_PARENT
+    let tp = cruor.Dom.parent(d, table)
+    assert cruor.Dom.parent(d, pt) == tp
+    assert cruor.Dom.child(d, tp, 0) == pt
+    assert text_of(d, pt) == "abc"
+}
+
+// ---------- style_value ----------
+
+test "style_value keeps colons in URLs and matches properties case-insensitively" {
+    let d = cruor.Dom.new()
+    let id = cruor.Dom.add(mut d, .Element, "div", cruor.NO_PARENT)
+    cruor.Dom.set_attr(mut d, id, "style", "COLOR: url(https://a/b); background-image: url(https://a/b)")
+    assert style_value(d, id, "color") == "url(https://a/b)"
+    assert style_value(d, id, "COLor") == "url(https://a/b)"
+    assert style_value(d, id, "background-image") == "url(https://a/b)"
+}
+
+// ---------- #7: inert innerHTML scripts ----------
+
+test "innerHTML-imported scripts are marked already started" {
+    // WHATWG HTML §12.4.3.1: innerHTML scripts get "already started" set.
+    let d = cruor.Dom.new()
+    let host = cruor.Dom.add(mut d, .Element, "div", cruor.NO_PARENT)
+    cruor.Dom.set_inner_html(mut d, host, "<script>document.title='x'</script><p>ok</p>")
+    assert cruor.Dom.child_count(d, host) == 2
+    let s = cruor.Dom.child(d, host, 0)
+    assert cruor.Dom.tag(d, s) == "script"
+    assert cruor.Dom.script_started(d, s)
+    let html = cruor.Dom.inner_html(d, host)
+    assert html.contains("<script>document.title='x'</script>")
+    assert !html.contains("__already_started")
+}
+
+test "document.write import leaves scripts active" {
+    let d = cruor.Dom.new()
+    let host = cruor.Dom.add(mut d, .Element, "div", cruor.NO_PARENT)
+    cruor.Dom.append_html(mut d, host, "<script>1</script>")
+    let s = cruor.Dom.child(d, host, 0)
+    assert cruor.Dom.tag(d, s) == "script"
+    assert !cruor.Dom.script_started(d, s)
+}
+
+// ---------- #8: callable listeners ----------
+
+test "addEventListener rejects non-callable listeners" {
+    // WHATWG DOM §2.9 / Web IDL callback interface.
+    let ix = Interp.new()
+    ix.dom = base_document()
+    let btn = add_element(mut ix.dom, "button", 1, "btn", "")
+    let wrap = ix.dom_wrap(btn)
+    let bad: Vec<Value> = []
+    bad.push(Value.Str("click"))
+    bad.push(Value.Number(42.0))
+    let _ = ix.dom_add_listener(wrap, bad)
+    let ok: Vec<Value> = []
+    ok.push(Value.Str("click"))
+    ok.push(Value.Builtin(.Print))
+    let _ = ix.dom_add_listener(wrap, ok)
+    match wrap {
+        .Obj(h) => match ix.listener_array(h, "click", false) {
+            .Some(a) => assert ix.heap[a].items.len() == 1,
+            .None => assert false,
+        },
+        _ => assert false,
+    }
+}

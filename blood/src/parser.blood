@@ -93,11 +93,13 @@ fn Parser.eat_word(mut p: Parser, w: str) -> bool {
     }
 }
 
+// #22: a missing expected token is a SyntaxError, not a silent skip.
 fn Parser.expect(mut p: Parser, k: TokenKind) {
-    let ok = p.eat(k)
-    if !ok && p.pos < p.tokens.len() {
-        p.pos += 1
+    if p.eat(k) {
+        return
     }
+    let got = p.kind()
+    p.fail("expected $k, got $got")
 }
 
 fn Parser.finish(mut p: Parser) {
@@ -183,10 +185,11 @@ fn Parser.parse_var_stmt(mut p: Parser) -> Stmt {
     let word = p.text()
     p.pos += 1
     let lexical = word == "let" || word == "const"
+    let is_const = word == "const"
     let group: Vec<Stmt> = []
-    group.push(p.parse_declarator(lexical))
+    group.push(p.parse_declarator(lexical, is_const))
     while p.eat(.Comma) {
-        group.push(p.parse_declarator(lexical))
+        group.push(p.parse_declarator(lexical, is_const))
     }
     // Keep the single-declarator shape: for-loop headers special-case it for
     // per-iteration `let` bindings.
@@ -197,7 +200,7 @@ fn Parser.parse_var_stmt(mut p: Parser) -> Stmt {
 }
 
 // One binding in a var/let/const statement: a simple name or a pattern.
-fn Parser.parse_declarator(mut p: Parser, lexical: bool) -> Stmt {
+fn Parser.parse_declarator(mut p: Parser, lexical: bool, is_const: bool) -> Stmt {
     if p.check(.LBracket) || p.check(.LBrace) {
         let from_object = p.check(.LBrace)
         let (names, rest) = p.parse_pattern()
@@ -209,13 +212,23 @@ fn Parser.parse_declarator(mut p: Parser, lexical: bool) -> Stmt {
         return Stmt.Destructure { names, init, from_object, lexical, rest }
     }
     let name = p.text()
-    if p.kind() == .Ident {
-        p.pos += 1
-    }
+    p.expect(.Ident)
     let init: Option<Expr> = if p.eat(.Assign) {
         Option.Some(p.parse_assignment())
     } else {
         Option.None
+    }
+    if is_const {
+        // ECMA-262 §14.3.1.2: const requires an initializer. The binding is
+        // encoded as an internal call because ast.blood is not owned here.
+        let value: Expr = match init {
+            .Some(e) => e,
+            .None => {
+                p.fail("Missing initializer in const declaration")
+                Expr.Undefined
+            },
+        }
+        return Stmt.ExprStmt(make_const_decl(name, value))
     }
     Stmt.Var(name, init, lexical)
 }

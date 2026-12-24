@@ -15,23 +15,44 @@ pub struct ScriptRun {
     pub dom: cruor.Dom,
     pub errors: Vec<str>,
     pub logs: Vec<str>,
+    // Number of inline scripts actually executed (bounded by the caller).
+    pub count: u64,
 }
 
 // A script that keeps adding scripts cannot run forever.
 const MAX_SCRIPTS: u64 = 10000
 
 pub fn run_scripts(move d: cruor.Dom) -> ScriptRun {
+    run_scripts_bounded(move d, MAX_SCRIPTS, std.u64.MAX)
+}
+
+// Same as `run_scripts`, with explicit script-count and cumulative source-byte
+// budgets. External `<script src>` elements are skipped (their body is empty
+// and they are not inline scripts); scripts that write further scripts are
+// subject to the same bounds because the tree is rescanned each iteration.
+pub fn run_scripts_bounded(
+    move d: cruor.Dom,
+    max_scripts: u64,
+    max_source_bytes: u64,
+) -> ScriptRun {
     let ix = Interp.new()
     ix.dom = d
     ix.install_dom()
     let errors: Vec<str> = []
     let executed: Vec<u64> = []
     let count = 0
-    while count < MAX_SCRIPTS {
+    let total_bytes = 0
+    while count < max_scripts {
         match next_script(ix.dom, executed) {
             .Some(id) => {
                 executed.push(id)
+                // External scripts have no inline source to execute.
+                if cruor.Dom.attr(ix.dom, id, "src") is .Some(_) {
+                    continue
+                }
                 let src = node_text(ix.dom, id)
+                total_bytes += src.len()
+                if total_bytes > max_source_bytes { break }
                 match ix.run_source(src) {
                     .Some(v) => {
                         let text = ix.inspect(v)
@@ -39,14 +60,14 @@ pub fn run_scripts(move d: cruor.Dom) -> ScriptRun {
                     },
                     .None => {},
                 }
+                count += 1
             },
             .None => break,
         }
-        count += 1
     }
     let dom = ix.dom
     let logs = ix.printed
-    ScriptRun { dom, errors, logs }
+    ScriptRun { dom, errors, logs, count }
 }
 
 // Convenience for hosts that only want the mutated tree.
@@ -60,9 +81,19 @@ pub fn run_scripts_dom(move d: cruor.Dom) -> cruor.Dom {
 // script still runs.
 pub fn Interp.run_source(mut ix: Interp, source: str) -> Option<Value> {
     let tokens = tokenize(source)
-    let stmts = parse_program(tokens)
+    let (stmts, parse_err) = parse_program_checked(tokens)
+    match parse_err {
+        .Some(msg) => {
+            // Syntax errors are thrown, never silently ignored.
+            let err = ix.make_error("SyntaxError", msg)
+            return Option.Some(err)
+        },
+        .None => {},
+    }
+    // var/function declarations are visible before the first statement runs.
+    ix.hoist(stmts.clone())
     let outcome: Outcome = try {
-        Outcome.Flow(ix.exec_block(stmts)?)
+        Outcome.Flow(ix.exec_body(stmts)?)
     } catch {
         JsError.Thrown { value } => Outcome.Thrown(value),
     }
@@ -129,7 +160,9 @@ fn next_script(d: cruor.Dom, executed: Vec<u64>) -> Option<u64> {
     stack.push(root)
     while stack.len() > 0 {
         let id = stack.pop() ?? 0
-        if is_script(d, id) && !contains_id(executed, id) {
+        // WHATWG HTML §12.4.3.1: scripts created by innerHTML are already
+        // started and must never be scheduled.
+        if is_script(d, id) && !cruor.Dom.script_started(d, id) && !contains_id(executed, id) {
             return Option.Some(id)
         }
         let kids = cruor.Dom.children(d, id)
