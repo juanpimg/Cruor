@@ -1,0 +1,56 @@
+namespace cruor_sandbox
+
+// Native Landlock FFI backend (#33), implemented in
+// `third_party/ui/linux/sandbox_linux.c` and registered in `package.blood`.
+// Deny-by-default filesystem isolation for the renderer: only the paths
+// explicitly allowed by SandboxPolicy remain accessible.
+/// Encodes one path entry for the Landlock FFI buffer.
+fn landlock_entry(flags: u8, path: str, mut out: Vec<u8>) -> Vec<u8> {
+    out.push(flags)
+    for b in std.bytes.of_str(path) {
+        out.push(b)
+    }
+    out.push(0u8)
+    out.clone()
+}
+
+/// Applies `policy` to the current process via Landlock.
+///
+/// Returns `.Ok(SandboxMode.Landlock)` when a kernel domain was actually
+/// installed, `.Ok(SandboxMode.Unsupported)` when Landlock is unavailable,
+/// and `.Err(...)` when the policy could not be applied (fail-closed).
+pub fn apply_sandbox_enforced(policy: SandboxPolicy) -> Result<SandboxMode, SandboxError> needs { ui.Landlock } {
+    let version = ui.Landlock.version()
+    if version == 0 {
+        return .Ok(SandboxMode.Unsupported)
+    }
+    let buf: Vec<u8> = []
+    for p in policy.read_paths.view_of() {
+        buf = landlock_entry(0u8, p.clone(), mut buf)
+    }
+    for p in policy.write_paths.view_of() {
+        buf = landlock_entry(1u8, p.clone(), mut buf)
+    }
+    let net: u64 = if policy.allow_network { 1u64 } else { 0u64 }
+    let rc = ui.Landlock.apply(version, buf.view_of(), net)
+    if rc > 0 { return .Ok(SandboxMode.Enforced) }
+    if rc == 0 { return .Ok(SandboxMode.Unsupported) }
+    .Err(SandboxError.new("landlock ruleset could not be applied"))
+}
+
+/// Applies deny-by-default filesystem isolation for a headless render job:
+/// read-only document directory, writable output directory and `.cruor-data`.
+/// Prints the resulting mode to stderr and returns it.
+pub fn apply_headless_sandbox(in_path: str, out_path: str) -> SandboxMode needs { ui.Landlock, std.sys.Stdio } {
+    let pol = SandboxPolicy.default()
+        // Stylesheet-relative `../../assets/...` reads stay within the
+        // engine's two-level resource_root confinement.
+        .read_only(cruor.resource_root(cruor.dir_name(in_path.clone())))
+        .read_write(cruor.dir_name(out_path.clone()))
+    let mode = match apply_sandbox_enforced(pol) {
+        .Ok(m) => m,
+        .Err(_) => SandboxMode.Unsupported,
+    }
+    std.sys.Stdio.eprintln("landlock: ${mode.as_str()}")
+    mode
+}

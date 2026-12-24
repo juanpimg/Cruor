@@ -23,13 +23,13 @@
 </p>
 
 > **Pre-Alpha `v0.1.0`** · **motor 100 % Blood, sin Rust** (el árbol Rust está retirado en `crates/_retired/`).
-> `tools/blood1 check`, `tools/blood1 build` y `tools/blood1 test` (**1941** bloques `test` en
-> `blood/src/*.blood`; ver gate vigente). **Sin sandbox del renderer** (hallazgo #33 en
-> [`AUDIT-2026-12-24.md`](docs/blood-port/AUDIT-2026-12-24.md)): `sandbox_launch` devuelve
-> `Unsupported` y el shell corre sin Landlock. Caché HTTP y cookies viven solo en memoria y aún no están conectados
-> a `--ui` ([`H6-CACHE-COOKIES-FRAMES.md`](docs/blood-port/H6-CACHE-COOKIES-FRAMES.md)).
-> Paridad medida vs Chrome: **85.76** en fixtures y **79.48** en sitios reales;
-> H5 y H6 siguen **abiertos** ([`H5-PARITY.md`](docs/blood-port/H5-PARITY.md)).
+> `tools/blood1 check`, `tools/blood1 build` y `tools/blood1 test` (**2072** bloques `test` en
+> `blood/src/*.blood`; ver gate vigente). **Landlock FFI activo en el renderer headless**
+> (hallazgo #33: `landlock: enforced` vía `third_party/ui/linux/sandbox_linux.c`); el shell
+> de una sola ventana `--ui` no está bajo Landlock. Caché HTTP y cookies persisten en disco
+> (`.cruor-data`) y están conectados a `--ui` ([`H6-CACHE-COOKIES-FRAMES.md`](docs/blood-port/H6-CACHE-COOKIES-FRAMES.md)).
+> Paridad medida vs Chrome: **93.41** en fixtures y **83.32** en sitios reales;
+> H5 sigue **abierto** ([`H5-PARITY.md`](docs/blood-port/H5-PARITY.md)).
 
 ## ¿Qué es Cruor?
 
@@ -137,7 +137,7 @@ graph TD
 | `blood/src/js` | Motor ECMAScript nativo, bindings DOM y Web Workers. | cero `unsafe` |
 | `blood/src/main.blood` | Orquestador del pipeline completo de renderizado. | cero `unsafe` |
 | `blood/src/browser` | Ventana `--ui` con barra de direcciones y vista pintada (sin pestañas). | cero `unsafe` |
-| `blood/src/sandbox` | Hoja del DAG: `sandbox_launch` devuelve `Unsupported`, **sin sandbox del renderer** (#33). | cero `unsafe` |
+| `blood/src/sandbox` | Landlock FFI en `sandbox_landlock.blood` + `sandbox_linux.c`: **enforced** en renderer headless; `--ui` sin Landlock (#33). | cero `unsafe` |
 | `blood/lanes/bench-port` | Benchmarks reproducibles del pipeline. | cero `unsafe` |
 | `blood/lanes/harness-port` | Runner de conformidad frente a WPT. | cero `unsafe` |
 
@@ -152,7 +152,7 @@ graph TD
 - **Red**: HTTP sobre `pkg/http` y `pkg/tls`, detección de charset, caché HTTP y cookies **en memoria** (no persistidas ni conectadas a `--ui`).
 - **JavaScript**: motor ECMAScript e intérprete con bindings de DOM; **los `<script>` no se ejecutan durante la navegación** (hallazgo #3).
 - **Render**: arena DOM con `NodeId` generacional, rasterizado CPU con AA y codificador PNG propio; `FrameBudget` evita repintados redundantes en `--ui`.
-- **Shell**: ventana `--ui` (barra de direcciones, navegación, historial y página pintada), sin sandbox del renderer (#33) y modo headless `./cruor page.html out.png W`.
+- **Shell**: ventana `--ui` (barra de direcciones, navegación, historial y página pintada), con Landlock en el renderer headless (#33) y modo headless `./cruor page.html out.png W`.
 
 </details>
 
@@ -197,7 +197,7 @@ Para elegir trabajo: `python3 tools/wp_plan.py --board --profile light` (o `heav
 
 ## Seguridad / limitaciones
 
-**Limitación conocida:** **sin sandbox del renderer** (#33, [`AUDIT-2026-12-24.md`](docs/blood-port/AUDIT-2026-12-24.md)); el shell corre sin Landlock y TLS es pre-alpha sin auditar. No trates Cruor como un navegador seguro para navegación de producción.
+**Sandbox (#33):** Landlock (ABI V11) está **enforced** en el renderer headless (`landlock: enforced`, deny-by-default salvo raíz de recursos y directorio de salida); el shell `--ui` de un solo proceso no aplica Landlock porque necesita acceso a Wayland/GPU/fuentes del sistema. macOS Seatbelt y Windows Job Object siguen `Unsupported`. TLS es pre-alpha sin auditar. No trates Cruor como un navegador seguro para navegación de producción.
 
 **Cadena de suministro FFI (#34):** `blood/third_party/ui/lib/libwgpu_native.so` es un binario **opcional de escritorio** (~9,7 MB, solo necesario para `--ui`). Su SHA-256 está registrado en `blood/third_party/ui/lib/libwgpu_native.so.sha256` y **verificado automáticamente** por `tools/check_native_hashes.py` (gate activo `native_hashes` en `tools/check_no_compile_gates.py`); `package.lock` no admite aún hashes de artefactos nativos. El hardening ELF (`RELRO`, `NOW`, stack protector) proviene de la **política de linker por defecto de Blood**. Ver [`REMEDIATION-PLAN.md`](docs/blood-port/REMEDIATION-PLAN.md).
 

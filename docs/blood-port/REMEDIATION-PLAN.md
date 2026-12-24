@@ -312,10 +312,32 @@ paridad = `100 - changed_pct` (`tools/visual_parity.py`). Detalle en
   SHA-256 del binario y `tools/check_native_hashes.py` lo verifica como gate
   activo (`46/46`). `package.lock` no admite aún hashes de artefactos nativos;
   documentado en [`README.md`](../../README.md).
-- **#33 sandbox del renderer**: `sandbox_launch` devuelve `Unsupported`, el
-  shell corre sin Landlock; aviso explícito en `README.md`.
+- **#33 sandbox del renderer — CERRADO en renderer headless**: backend Landlock
+  FFI (`third_party/ui/linux/sandbox_linux.c`, `ui.Landlock`,
+  `cruor_sandbox.apply_headless_sandbox`) con dominio deny-by-default sobre la
+  raíz de recursos y el directorio de salida; verificado `landlock: enforced`
+  y `/etc/passwd` denegado. El shell `--ui` de un solo proceso y macOS/Windows
+  permanecen sin sandbox (documentado en `README.md`).
 
-### Cerrado en W7/W8 (ya no figura como ABIERTO)
+### PR de arquitectura aprobado: backend Landlock FFI (#33)
+
+Con autorización explícita del dueño (opción 2) se añadió un edge FFI nuevo:
+
+`cruor.main → ui.Landlock → third_party/ui/linux/sandbox_linux.c → landlock(2)`
+
+- `ui/package.blood` declara `sandbox_linux.c` y los símbolos
+  `blood_cruor_landlock_version` / `blood_cruor_landlock_apply`.
+- `third_party/ui/host/abi.blood` declara `pub extern service Landlock`
+  (`@derive(abi.C)`); `cruor_sandbox.apply_sandbox_enforced` lo consume.
+- `apply_headless_sandbox` concede solo la raíz de recursos (2 niveles, para
+  `../../assets/...` de hojas de estilos) y el directorio de salida; aplica
+  `PR_SET_NO_NEW_PRIVS` + `landlock_restrict_self(CLOEXEC)`.
+- Evidencia: `./cruor ...` imprime `landlock: enforced`; el driver C aislado
+  verifica `/etc/passwd` → `denied` y escritura en directorio concedido → `ok`.
+- `--ui` (proceso único con Wayland/GPU/fuentes) y macOS/Windows siguen sin
+  sandbox; declarado en `README.md`.
+
+### Cerrado en W7/W8/W9 (ya no figura como ABIERTO)
 
 - `<script>` inline + `setTimeout`/`setInterval`/`clearTimeout`/
   `clearInterval` + `DOMContentLoaded`.
@@ -324,4 +346,5 @@ paridad = `100 - changed_pct` (`tools/visual_parity.py`). Detalle en
   `Set-Cookie` por respuesta.
 - Flag CLI `--allow-private-ips` (opt-in, default `false`).
 - `<details>` colapsado por defecto, `@media (prefers-color-scheme: dark)` en
-  esquema claro, y hash SHA-256 verificado de `libwgpu_native.so` (#34).
+  esquema claro, hash SHA-256 verificado de `libwgpu_native.so` (#34) y
+  backend Landlock FFI para el renderer headless (#33).
