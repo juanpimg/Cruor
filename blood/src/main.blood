@@ -61,8 +61,9 @@ pub fn main() needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Net, std.s
 /// Navigation happens here, in `main`: the window callbacks cannot hold
 /// capabilities, so each action is resolved to a document first and the window
 /// only renders the state it is handed.
-pub fn run_browser(start: str) needs { std.sys.Fs, std.sys.Stdio, std.sys.Net, std.sys.TlsRoots, std.sys.Dns, http.Client, ui.WindowHost } fails { std.sys.IoError, std.Malformed } {
-    let first = load_target(start.clone())
+pub fn run_browser(start: str) needs { std.sys.Fs, std.sys.Stdio, std.sys.Net, std.sys.TlsRoots, std.sys.Dns, std.sys.Clock, http.Client, ui.WindowHost } fails { std.sys.IoError, std.Malformed } {
+    let initial = State.empty()
+    let (with_page, first) = load_target_cached(mut initial.clone(), start.clone())
     let h = History.push(History.new(), first.url.clone())
     let state = State {
         url: first.url.clone(),
@@ -80,6 +81,11 @@ pub fn run_browser(start: str) needs { std.sys.Fs, std.sys.Stdio, std.sys.Net, s
         pending: .None,
         scroll: 0,
         budget: FrameBudget.new(),
+        cache: with_page.cache,
+        jar: with_page.jar,
+        revision: 1,
+        dy_carry: 0.0,
+        history_before_pending: History.new(),
     }
     let outcome = provide { ui.WindowHost } {
         browser_loop(move state)
@@ -102,35 +108,10 @@ struct Loaded {
     links: Vec<PageLink>,
 }
 
-/// Loads `target`: an http(s) URL over the network, anything else from disk.
-fn load_target(target: str) -> Loaded needs { std.sys.Fs, http.Client } {
+/// Loads a local document by path; remote navigation goes through
+/// `load_target_cached` so it can use the HTTP cache and cookie jar.
+fn load_target(target: str) -> Loaded needs { std.sys.Fs } {
     let width: u64 = 1000
-    if is_navigable_url(target.clone()) {
-        let page = fetch_page(target.clone())
-        if page.error.len() > 0 {
-            return Loaded {
-                url: target.clone(),
-                base: target.clone(),
-                status: page.error.clone(),
-                title: "Cruor".clone(),
-                scripted: false,
-                width: 0, height: 0, pixels: [], links: [],
-            }
-        }
-        let base = if page.url.len() > 0 { page.url.clone() } else { target.clone() }
-        let rendered = render_document(page.html, width, base.clone())
-        return Loaded {
-            url: target.clone(),
-            base,
-            status: load_status(target.clone(), rendered, page.status),
-            title: rendered.title.clone(),
-            scripted: rendered.has_scripts,
-            width: rendered.width,
-            height: rendered.height,
-            pixels: rendered.pixels,
-            links: rendered.links,
-        }
-    }
     let html = read_document(target.clone())
     if html.len() == 0 {
         return Loaded {
@@ -156,6 +137,61 @@ fn load_target(target: str) -> Loaded needs { std.sys.Fs, http.Client } {
     }
 }
 
+/// Loads `target` with the shell's HTTP cache and cookie jar, returning the
+/// updated state alongside the painted document.
+///
+/// `Loaded.url` is the final URL after redirects (`page.url`, WS-3.2 #8) and
+/// `Loaded.base` is the safe app-local directory where remote subresources are
+/// materialized (WS-3.2 #9). `State.url` keeps the final URL for link and
+/// cookie resolution; `State.doc_url` keeps the materialized base for rendering.
+fn load_target_cached(mut s: State, target: str) -> (State, Loaded) needs { std.sys.Fs, http.Client, std.sys.Clock } {
+    let width: u64 = 1000
+    if !is_navigable_url(target.clone()) {
+        let loaded = load_target(target)
+        return (s.clone(), loaded)
+    }
+    let req_url = target.trim().clone()
+    let now = wall_secs()
+    let cookie = CookieJar.header_for(
+        s.jar.clone(),
+        cookie_host_from_url(req_url.clone()),
+        cookie_path_from_url(req_url.clone()),
+        cookie_secure_from_url(req_url.clone()),
+        now,
+    )
+    let cached = find_cache_entry(s.cache.clone(), req_url.clone())
+    let page = fetch_page_cached_with_cookie(req_url.clone(), cached, now, cookie)
+    let final_url = final_url_from_response(page.url.clone(), req_url.clone())
+    s.cache = cache_response(s.cache.clone(), page.clone(), req_url.clone(), now)
+    s.jar = apply_set_cookies(s.jar.clone(), page.set_cookie.clone(), final_url.clone(), now)
+    if page.error.len() > 0 {
+        return (s.clone(), Loaded {
+            url: final_url.clone(),
+            base: final_url.clone(),
+            status: page.error.clone(),
+            title: "Cruor".clone(),
+            scripted: false,
+            width: 0, height: 0, pixels: [], links: [],
+        })
+    }
+    let base_dir = materialize_base_dir(final_url.clone())
+    let d = parse(page.html.clone())
+    let base_href = first_base_href(d)
+    let _ = materialize_page_remote(d, final_url.clone(), base_href, base_dir.clone())
+    let rendered = render_document(page.html, width, base_dir.clone())
+    (s.clone(), Loaded {
+        url: final_url.clone(),
+        base: base_dir,
+        status: load_status(final_url.clone(), rendered, page.status),
+        title: rendered.title.clone(),
+        scripted: rendered.has_scripts,
+        width: rendered.width,
+        height: rendered.height,
+        pixels: rendered.pixels,
+        links: rendered.links,
+    })
+}
+
 /// Human status for a finished load: size, link count and whether the page
 /// carries scripts (which the shell does not execute yet).
 fn load_status(target: str, r: Rendered, status: u64) -> str {
@@ -163,23 +199,17 @@ fn load_status(target: str, r: Rendered, status: u64) -> str {
     "loaded ${target} · ${status} · ${r.width}x${r.height} · ${r.links.len()} links${note}".clone()
 }
 
-/// Reads a document by path; "" when it cannot be read.
-fn read_document(path: str) -> str needs { std.sys.Fs } {
-    let text = try { std.sys.Fs.read_text(path.clone())? } catch {
-        std.sys.IoError { .. } => "",
-        std.Malformed { .. } => "",
-    }
-    text
-}
-
-/// Navigates the window state to `target`, recording it in history.
-fn navigate(mut s: State, target: str) needs { std.sys.Fs, http.Client } {
+/// Navigates the window state to `target`, committing history only on success.
+fn navigate(mut s: State, target: str) needs { std.sys.Fs, http.Client, std.sys.Clock } {
     s.loading = true
     s.status = "loading ${target}...".clone()
-    let loaded = load_target(target)
+    let (next_state, loaded) = load_target_cached(mut s.clone(), target.clone())
+    s = next_state
     s.loading = false
     if loaded.width == 0 && loaded.height == 0 {
         s.status = loaded.status
+        s.history = s.history_before_pending.clone()
+        s.budget = FrameBudget.invalidate(s.budget.clone())
         return
     }
     s.url = loaded.url.clone()
@@ -187,12 +217,15 @@ fn navigate(mut s: State, target: str) needs { std.sys.Fs, http.Client } {
     s.status = loaded.status
     s.title = loaded.title
     s.scroll = 0
+    s.dy_carry = 0.0
     s.width = loaded.width
     s.height = loaded.height
     s.pixels = loaded.pixels
     s.links = loaded.links
+    s.revision += 1
+    s.budget = FrameBudget.invalidate(s.budget.clone())
     s.needs_upload = true
-    s.history = History.push(s.history.clone(), loaded.url)
+    s.history = commit_navigation(s.history.clone(), target.clone(), loaded.url)
 }
 
 // ---------- CLI rendering ----------
@@ -284,7 +317,7 @@ pub fn render_page_online(in_path: str, width: u64) -> Canvas needs { std.sys.Fs
 
 /// Drives the window: draws the page, uploads the bitmap once per navigation
 /// and routes messages. Mirrors `ui.app.run`, adding the image upload step.
-fn browser_loop(move state: State) -> (u8, FrameBudget) needs { ui.WindowHost, std.sys.Fs, http.Client } {
+fn browser_loop(move state: State) -> (u8, FrameBudget) needs { ui.WindowHost, std.sys.Fs, std.sys.Clock, http.Client } {
     let r = ui.app.Runner.open<ui.app.Main, Msg>()
     defer r.close()
     let s = move state
@@ -322,10 +355,11 @@ fn browser_loop(move state: State) -> (u8, FrameBudget) needs { ui.WindowHost, s
                         defer r.restore_slot(slot, move lw)
                         // Frame budget: only upload and repaint when the visible
                         // content actually changed (H6 no-redundant-repaint proof).
-                        let key = frame_key(s.doc_url.clone(), s.width, s.height, s.scroll)
+                        let key = frame_key_state(s)
                         let stepped = FrameBudget.begin(s.budget.clone(), key)
                         s.budget = stepped.0
-                        if stepped.2 {
+                        if stepped.2 { s.needs_upload = true }
+                        if stepped.2 || s.needs_upload {
                             sync_page_image(mut s, mut lw.sh)
                         }
                         ui_draw(s, mut lw.session.scene.draft)
@@ -350,44 +384,74 @@ fn browser_loop(move state: State) -> (u8, FrameBudget) needs { ui.WindowHost, s
 /// Applies one message to the browser state.
 fn browser_update(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
     match move msg {
-        Msg.SetUrl(u) => { s.url = u }
-        Msg.Go => { s.pending = .Some(s.url.clone()) }
+        Msg.SetUrl(u) => {
+            s.url = u
+            s.budget = FrameBudget.invalidate(s.budget.clone())
+        }
+        Msg.Go => {
+            s.history_before_pending = s.history.clone()
+            s.pending = .Some(s.url.clone())
+        }
         Msg.Back => {
-            let (next, target) = History.back(s.history.clone())
-            match target {
-                .Some(u) => { s.history = next; s.pending = .Some(u) }
+            // The cursor only moves after the load succeeds (WS-3.2 #13b).
+            match history_peek_back(s.history.clone()) {
+                .Some(u) => {
+                    s.history_before_pending = s.history.clone()
+                    s.pending = .Some(u)
+                }
                 .None => { s.status = "no earlier page".clone() }
             }
         }
         Msg.Forward => {
-            let (next, target) = History.forward(s.history.clone())
-            match target {
-                .Some(u) => { s.history = next; s.pending = .Some(u) }
+            match history_peek_forward(s.history.clone()) {
+                .Some(u) => {
+                    s.history_before_pending = s.history.clone()
+                    s.pending = .Some(u)
+                }
                 .None => { s.status = "no later page".clone() }
             }
         }
-        Msg.Reload => { s.pending = .Some(s.url.clone()) }
+        Msg.Reload => {
+            s.history_before_pending = s.history.clone()
+            s.pending = .Some(s.url.clone())
+        }
         Msg.Click(x, y) => {
             match s.link_at_point(x, y) {
-                .Some(href) => { s.pending = .Some(resolve_nav_url(s.doc_url.clone(), href)) }
+                .Some(href) => {
+                    match resolve_nav_strict(s.url.clone(), href) {
+                        .Some(u) => {
+                            s.history_before_pending = s.history.clone()
+                            s.pending = .Some(u)
+                        }
+                        .None => { s.status = "blocked link".clone() }
+                    }
+                }
                 .None => { s.status = "no link here".clone() }
             }
         }
         Msg.Wheel(dy) => {
-            s.scroll = scroll_by(s.height, VIEW_H, s.scroll, dy)
+            let (top, carry) = scroll_by_fractional(s.height, VIEW_H, s.scroll, dy, s.dy_carry)
+            let changed = top != s.scroll
+            s.scroll = top
+            s.dy_carry = carry
+            if changed { s.budget = FrameBudget.invalidate(s.budget.clone()) }
             s.needs_upload = true
         }
         Msg.ScrollTo(top) => {
-            s.scroll = clamp_scroll(s.height, VIEW_H, top)
+            let next = clamp_scroll(s.height, VIEW_H, top)
+            if next != s.scroll { s.budget = FrameBudget.invalidate(s.budget.clone()) }
+            s.scroll = next
+            s.dy_carry = 0.0
             s.needs_upload = true
         }
         Msg.Quit => { cmds.quit() }
     }
 }
 
-/// Performs a queued navigation. Runs in the loop body, which holds `Fs` and
-/// `http.Client`; the message handlers cannot, so they only set `pending`.
-fn flush_pending(mut s: State) needs { std.sys.Fs, http.Client } {
+/// Performs a queued navigation. Runs in the loop body, which holds `Fs`,
+/// `http.Client` and `std.sys.Clock`; the message handlers cannot, so they
+/// only set `pending`.
+fn flush_pending(mut s: State) needs { std.sys.Fs, std.sys.Clock, http.Client } {
     let target = match s.pending.clone() {
         .Some(t) => t,
         .None => return,
@@ -424,41 +488,4 @@ fn frame_probe() needs { std.sys.Stdio } fails { std.sys.IoError } {
     std.sys.Stdio.write_out("  idle3=${show_action(a4)} upload=${u4}\n")?
     std.sys.Stdio.write_out("  reload=${show_action(a5)} upload=${u5}\n")?
     std.sys.Stdio.write_out("  idle4=${show_action(a6)} upload=${u6}\n")?
-}
-
-fn show_action(a: FrameAction) -> str {
-    match a {
-        .Repaint => "repaint".clone(),
-        .Skipped => "skipped".clone(),
-    }
-}
-
-/// Exercises the real fetch path twice against `target`, printing what the
-// server answered and whether the second request revalidated the cache.
-fn cache_probe(target: str) -> () needs { http.Client, std.sys.Stdio, std.sys.Clock } fails { std.sys.IoError } {
-    let now: u64 = 0
-    let first = fetch_page_cached(target.clone(), .None, now)
-    std.sys.Stdio.write_out("first:  status=${first.status} from_cache=${first.from_cache} bytes=${first.html.len()} etag=${first.etag} cc=${first.cache_control}\n")?
-    if first.status != 200 { return }
-    let (max_age, _, _) = freshness_from_headers(first.cache_control.clone(), "".clone(), now)
-    let entry = CacheEntry {
-        url: target.clone(),
-        etag: first.etag.clone(),
-        last_modified: "".clone(),
-        body: std.bytes.of_str(first.html.clone()),
-        stored_at: 1,
-        max_age,
-        no_store: false,
-        no_cache: false,
-    }
-    // A fresh entry must not hit the network at all.
-    let second = fetch_page_cached(target.clone(), .Some(entry.clone()), 2)
-    std.sys.Stdio.write_out("fresh:  status=${second.status} from_cache=${second.from_cache} bytes=${second.html.len()}\n")?
-    // A stale entry must revalidate; a 304 keeps the cached body.
-    let stale = CacheEntry { url: entry.url.clone(), etag: entry.etag.clone(),
-        last_modified: "".clone(), body: entry.body.clone(), stored_at: 1,
-        max_age: 0, no_store: false, no_cache: false }
-    let third = fetch_page_cached(target.clone(), .Some(stale), now)
-    let verdict = if third.from_cache { "cache hit (304)" } else { "fresh body (200)" }
-    std.sys.Stdio.write_out("stale:  status=${third.status} ${verdict} bytes=${third.html.len()}\n")?
 }

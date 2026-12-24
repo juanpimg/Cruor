@@ -5,10 +5,16 @@ namespace cruor
 // The jar is scoped to an origin so a page cannot read another site's cookies.
 // Expiry uses epoch seconds; `0` means "session cookie" (kept until the jar is
 // dropped), matching what most sites expect from a fresh browser session.
+// Caps are enforced on insertion: JAR_MAX_PER_HOST, JAR_MAX_BYTES and
+// JAR_MAX_COOKIES; expired cookies are purged whenever possible.
 
 pub const JAR_MAX_COOKIES: u64 = 180
 pub const JAR_MAX_PER_HOST: u64 = 50
 pub const JAR_MAX_BYTES: u64 = 4096
+
+// `expires_at == 1` is the RFC 6265 §5.3 deletion sentinel (`0` means session
+// cookie here). Without a clock, only those can be proven expired.
+const JAR_DELETED_EPOCH: u64 = 1
 
 pub struct JarCookie {
     pub name: str,
@@ -30,17 +36,17 @@ pub fn CookieJar.new() -> CookieJar {
 }
 
 /// Whether `host` equals `domain` or is a subdomain of it.
-fn jar_domain_match(host: str, domain: str) -> bool {
+///
+/// RFC 6265 §5.1.3: domains are canonicalized (leading and trailing dots
+/// stripped, ASCII lowercased) and a domain suffix must never match an IP
+/// literal host (so "0.0.1" cannot match "127.0.0.1").
+pub fn jar_domain_match(host: str, domain: str) -> bool {
     let h = jar_normalize(host.clone())
     let d = jar_normalize(domain.clone())
     if d.len() == 0 || h.len() == 0 { return false }
     if h == d { return true }
-    if h.len() <= d.len() { return false }
-    let tail_start = h.len() - d.len()
-    // `evil-example.com` must not match `example.com`: the character before the
-    // suffix has to be a dot (RFC 6265 §5.1.3).
-    if h.byte(tail_start - 1) != 46 { return false }
-    h[tail_start..h.len()] == d
+    // Reuse the IP-aware suffix rule of the pure cookie layer.
+    cookie_domain_match(h, d)
 }
 
 /// Whether a request path matches a cookie path (RFC 6265 §5.1.4).
@@ -55,41 +61,105 @@ fn jar_path_match(request_path: str, cookie_path: str) -> bool {
     request_path.byte(cookie_path.len()) == 47
 }
 
-fn jar_normalize(host: str) -> str {
+/// Canonicalizes a host/domain for comparison: lowercase ASCII, strip leading
+/// and trailing dots (RFC 6265 §5.1.2/§5.2.3).
+pub fn jar_normalize(host: str) -> str {
     let t = host.trim().clone()
     let out = std.bytes.Bytes.new()
     for i in 0..t.len() {
         let b = t.byte(i)
         if b >= 65 && b <= 90 { out.push_byte(b + 32) } else { out.push_byte(b) }
     }
-    out.to_str() ?? ""
+    let lower = out.to_str() ?? ""
+    jar_strip_dots(lower)
+}
+
+fn jar_strip_dots(s: str) -> str {
+    let t = s.trim().clone()
+    let start = 0
+    while start < t.len() && t.byte(start) == 46 { start += 1 }
+    let end = t.len()
+    while end > start && t.byte(end - 1) == 46 { end -= 1 }
+    t[start..end].clone()
+}
+
+fn jar_is_expired_at(c: JarCookie, now: u64) -> bool {
+    if c.expires_at == 0 { return false }
+    if c.expires_at == JAR_DELETED_EPOCH { return true }
+    now > 0 && now >= c.expires_at
 }
 
 /// The `Cookie` header value for a request to `host` with `path`.
 ///
 /// Cookies that expired by `now` (when `now > 0`) are skipped, as are `secure`
-/// cookies on a non-https request.
+/// cookies on a non-https request. Entries are ordered by descending path
+/// length (RFC 6265 §5.4 step 2); ties keep jar order.
 pub fn CookieJar.header_for(jar: CookieJar, host: str, path: str, secure: bool, now: u64) -> str {
-    let parts: Vec<str> = []
+    let matched: Vec<(u64, u64, str)> = []
     for i in 0..jar.cookies.len() {
         let c = jar.cookies[i]
         if !jar_domain_match(host.clone(), c.domain.clone()) { continue }
         if !jar_path_match(path.clone(), c.path.clone()) { continue }
         if c.secure && !secure { continue }
-        if c.expires_at > 0 && now > 0 && now >= c.expires_at { continue }
-        parts.push("${c.name}=${c.value}")
+        if jar_is_expired_at(c.clone(), now) { continue }
+        matched.push((c.path.len(), i, "${c.name}=${c.value}"))
+    }
+    let ordered = jar_order_by_path(matched)
+    let parts: Vec<str> = []
+    for entry in ordered {
+        parts.push(entry.2.clone())
     }
     std.text.join(parts, "; ")
 }
 
+// Stable selection sort: longest cookie path first (RFC 6265 §5.4 step 2).
+fn jar_order_by_path(items: Vec<(u64, u64, str)>) -> Vec<(u64, u64, str)> {
+    let remaining = items.clone()
+    let out: Vec<(u64, u64, str)> = []
+    while remaining.len() > 0 {
+        let best = 0
+        let i = 1
+        while i < remaining.len() {
+            if remaining[i].0 > remaining[best].0 { best = i }
+            i += 1
+        }
+        out.push(remaining[best].clone())
+        let _ = try remaining.remove(best)
+    }
+    out
+}
+
 /// Inserts or replaces `c`. Replacing keeps the jar size bounded and mirrors
 /// the browser behaviour of overwriting a cookie with the same name/domain/path.
+/// Expired cookies and cookies beyond JAR_MAX_PER_HOST / JAR_MAX_BYTES /
+/// JAR_MAX_COOKIES are purged (oldest first).
 pub fn CookieJar.store(jar: CookieJar, c: JarCookie) -> CookieJar {
+    CookieJar.store_at(jar, c, 0)
+}
+
+/// `store` with an explicit epoch `now`, so callers with a clock can purge
+/// cookies expired at `now` as well as deletion cookies.
+pub fn CookieJar.store_at(jar: CookieJar, c: JarCookie, now: u64) -> CookieJar {
+    let base = CookieJar.purge_expired(jar, now)
+    if jar_is_expired_at(c.clone(), now) {
+        // RFC 6265 §5.3: a cookie already expired deletes the matching cookie.
+        let out: Vec<JarCookie> = []
+        for i in 0..base.cookies.len() {
+            let old = base.cookies[i]
+            if old.name == c.name
+                && jar_normalize(old.domain.clone()) == jar_normalize(c.domain.clone())
+                && old.path == c.path { continue }
+            out.push(old.clone())
+        }
+        return CookieJar { cookies: jar_enforce_bounds(out) }
+    }
     let out: Vec<JarCookie> = []
     let replaced = false
-    for i in 0..jar.cookies.len() {
-        let old = jar.cookies[i]
-        if !replaced && old.name == c.name && old.domain == c.domain && old.path == c.path {
+    for i in 0..base.cookies.len() {
+        let old = base.cookies[i]
+        if !replaced && old.name == c.name
+            && jar_normalize(old.domain.clone()) == jar_normalize(c.domain.clone())
+            && old.path == c.path {
             out.push(c.clone())
             replaced = true
         } else {
@@ -97,12 +167,54 @@ pub fn CookieJar.store(jar: CookieJar, c: JarCookie) -> CookieJar {
         }
     }
     if !replaced { out.push(c.clone()) }
-    let live = out.clone()
+    CookieJar { cookies: jar_enforce_bounds(out) }
+}
+
+/// Removes cookies expired at `now` (and RFC 6265 §5.3 deletion cookies).
+pub fn CookieJar.purge_expired(jar: CookieJar, now: u64) -> CookieJar {
+    let out: Vec<JarCookie> = []
+    for i in 0..jar.cookies.len() {
+        let c = jar.cookies[i]
+        if jar_is_expired_at(c.clone(), now) { continue }
+        out.push(c.clone())
+    }
+    CookieJar { cookies: jar_enforce_bounds(out) }
+}
+
+fn jar_enforce_bounds(entries: Vec<JarCookie>) -> Vec<JarCookie> {
+    let live = jar_enforce_per_host(entries)
     // Enforce the total cap (least-recently-stored first).
     while live.len() > JAR_MAX_COOKIES {
         let _ = try live.remove(0)
     }
-    CookieJar { cookies: live }
+    while live.len() > 0 && jar_bytes(live.clone()) > JAR_MAX_BYTES {
+        let _ = try live.remove(0)
+    }
+    live
+}
+
+fn jar_enforce_per_host(entries: Vec<JarCookie>) -> Vec<JarCookie> {
+    let out: Vec<JarCookie> = []
+    for i in 0..entries.len() {
+        let c = entries[i]
+        let d = jar_normalize(c.domain.clone())
+        if jar_count_domain(out.clone(), d) < JAR_MAX_PER_HOST {
+            out.push(c.clone())
+        }
+    }
+    out
+}
+
+fn jar_count_domain(entries: Vec<JarCookie>, domain: str) -> u64 {
+    let n: u64 = 0
+    for i in 0..entries.len() {
+        if jar_normalize(entries[i].domain.clone()) == domain { n += 1 }
+    }
+    n
+}
+
+fn jar_bytes(entries: Vec<JarCookie>) -> u64 {
+    CookieJar.total_bytes(CookieJar { cookies: entries.clone() })
 }
 
 /// Number of cookies the jar holds for `host`.

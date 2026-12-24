@@ -1,0 +1,170 @@
+namespace cruor
+
+// WS-3.2 shell wiring tests: RFC 6265 request attributes, cache/cookie state
+// transitions, history commit selection and frame keys. All pure: no network,
+// no filesystem, no window capability.
+
+fn w3_page(url: str, html: str, cc: str, sc: str, lm: str, etag: str) -> FetchedPage {
+    FetchedPage {
+        url: url.clone(),
+        html: html.clone(),
+        status: 200,
+        error: "",
+        etag: etag.clone(),
+        cache_control: cc.clone(),
+        last_modified: lm.clone(),
+        set_cookie: sc.clone(),
+        from_cache: false,
+    }
+}
+
+test "cookie_host_from_url canonicalizes http(s) hosts (RFC 6265 5.1.2)" {
+    assert cookie_host_from_url("https://Example.COM:8443/dir/page?q=1#h") == "example.com"
+    assert cookie_host_from_url("http://user:pass@WWW.Example.Com./x") == "www.example.com."
+    assert cookie_host_from_url("http://[::1]:8080/a") == "::1"
+    assert cookie_host_from_url("https://127.0.0.1/test") == "127.0.0.1"
+    assert cookie_host_from_url("file:///etc/passwd") == ""
+    assert cookie_host_from_url("javascript:alert(1)") == ""
+    assert cookie_host_from_url("") == ""
+}
+
+test "cookie_path_from_url extracts the request path (RFC 6265 5.1.4)" {
+    assert cookie_path_from_url("https://a.test") == "/"
+    assert cookie_path_from_url("https://a.test?x=1#h") == "/"
+    assert cookie_path_from_url("https://a.test/dir/page.html?x=1#h") == "/dir/page.html"
+    assert cookie_path_from_url("http://a.test:8080/a/b/") == "/a/b/"
+    assert cookie_path_from_url("file:///etc/passwd") == "/"
+    assert cookie_path_from_url("") == "/"
+}
+
+test "cookie_secure_from_url follows the https scheme" {
+    assert cookie_secure_from_url("https://a.test/p")
+    assert !cookie_secure_from_url("http://a.test/p")
+    assert cookie_secure_from_url("HTTPS://a.test/p")
+    assert !cookie_secure_from_url("file:///etc/passwd")
+}
+
+test "cookie URL helpers feed CookieJar.header_for" {
+    let j = CookieJar.new()
+    let root = JarCookie { name: "root", value: "1", domain: "example.com", path: "/",
+        secure: false, http_only: false, expires_at: 0 }
+    let secure = JarCookie { name: "auth", value: "2", domain: "example.com", path: "/a",
+        secure: true, http_only: true, expires_at: 0 }
+    let j = CookieJar.store(j, root)
+    let j = CookieJar.store(j, secure)
+    let https_url = "https://example.com/a/page"
+    let http_url = "http://example.com/a/page"
+    assert CookieJar.header_for(j.clone(), cookie_host_from_url(https_url),
+        cookie_path_from_url(https_url), cookie_secure_from_url(https_url), 0)
+        == "auth=2; root=1"
+    assert CookieJar.header_for(j.clone(), cookie_host_from_url(http_url),
+        cookie_path_from_url(http_url), cookie_secure_from_url(http_url), 0)
+        == "root=1"
+}
+
+test "set_cookie_path uses RFC 6265 default-path only without an explicit Path" {
+    assert set_cookie_path("a=1", "/", "/dir/page.html") == "/dir"
+    assert set_cookie_path("a=1", "/", "/page.html") == "/"
+    assert set_cookie_path("a=1; Path=/sub", "/sub", "/dir/page.html") == "/sub"
+    assert set_cookie_path("a=1; PATH=/", "/", "/dir/page.html") == "/"
+    assert set_cookie_path("a=1; HttpOnly", "/", "/a/b/c") == "/a/b"
+}
+
+test "apply_set_cookies stores session, expiring and deletion cookies" {
+    let url = "https://a.test/dir/page.html"
+    let jar = CookieJar.new()
+    let jar = apply_set_cookies(jar, "sid=abc; HttpOnly", url, 1000)
+    assert jar.cookies.len() == 1
+    assert jar.cookies[0].name == "sid"
+    assert jar.cookies[0].path == "/dir"
+    assert jar.cookies[0].domain == "a.test"
+    assert jar.cookies[0].http_only
+    assert jar.cookies[0].expires_at == 0
+    assert CookieJar.header_for(jar.clone(), "a.test", "/dir/page.html", true, 1000) == "sid=abc"
+
+    let jar = apply_set_cookies(jar, "pref=light; Max-Age=60; Path=/", url, 1000)
+    assert jar.cookies.len() == 2
+    assert CookieJar.header_for(jar.clone(), "a.test", "/", true, 1059) == "pref=light"
+    assert CookieJar.header_for(jar.clone(), "a.test", "/", true, 1060) == ""
+    // Max-Age=0 deletes the matching cookie (RFC 6265 5.3).
+    let jar = apply_set_cookies(jar, "pref=; Max-Age=0; Path=/", url, 1000)
+    assert CookieJar.header_for(jar.clone(), "a.test", "/", true, 1000) == ""
+    assert CookieJar.header_for(jar.clone(), "a.test", "/dir/page.html", true, 1000) == "sid=abc"
+    // A Domain attribute that does not match the origin is rejected.
+    let jar = apply_set_cookies(jar, "evil=1; Domain=other.test", url, 1000)
+    assert CookieJar.count_for(jar, "other.test") == 0
+}
+
+test "find_cache_entry and cache_response honor RFC 9111 freshness and no-store" {
+    let url = "https://a.test/page"
+    let page = w3_page(url, "<p>hello</p>", "public, max-age=\"3600\"", "", "", "\"v1\"")
+    assert find_cache_entry([], url) is .None
+    let entries = cache_response([], page.clone(), url, 1000)
+    assert entries.len() == 1
+    assert entries[0].url == url
+    assert entries[0].etag == "\"v1\""
+    assert entries[0].max_age == 3600
+    assert entries[0].stored_at == 1000
+    assert entries[0].body.len() == "<p>hello</p>".len()
+    match find_cache_entry(entries.clone(), url) {
+        .Some(e) => assert e.etag == "\"v1\"",
+        .None => assert false,
+    }
+    assert find_cache_entry(entries.clone(), "https://b.test/page") is .None
+
+    let no_store = w3_page(url, "<p>secret</p>", "no-store", "", "", "")
+    let kept = cache_response(entries.clone(), no_store, url, 1001)
+    assert kept.len() == 1
+    assert kept[0].etag == "\"v1\""
+
+    // A redirect stores the response under its final URL.
+    let redir = w3_page("https://b.test/final", "<p>end</p>", "max-age=60", "", "", "")
+    let entries = cache_response(entries, redir.clone(), url, 1002)
+    assert entries.len() == 2
+    assert find_cache_entry(entries.clone(), "https://b.test/final") is .Some(e) && e.max_age == 60
+    assert find_cache_entry(entries, url) is .Some(e) && e.etag == "\"v1\""
+}
+
+test "commit_navigation distinguishes back, forward and push" {
+    let h = History.push(History.new(), "https://a.test/1")
+    let h = History.push(h, "https://a.test/2")
+    let h = History.push(h, "https://a.test/3")
+    let back = commit_navigation(h.clone(), "https://a.test/2", "https://a.test/2-final")
+    assert back.index == 1 && back.entries[1] == "https://a.test/2-final"
+    let fwd = commit_navigation(back.clone(), "https://a.test/3", "https://a.test/3")
+    assert fwd.index == 2 && fwd.entries[2] == "https://a.test/3"
+    let pushed = commit_navigation(fwd, "https://b.test/new", "https://b.test/new")
+    assert pushed.index == 3 && pushed.entries[3] == "https://b.test/new"
+}
+
+test "frame_key_state changes with url, status and revision" {
+    let base = State.empty()
+    let s = State { url: base.url.clone(), history: base.history.clone(), status: "loaded".clone(),
+        title: base.title.clone(), loading: false, doc_url: base.doc_url.clone(),
+        width: 1000, height: 2000, pixels: [], links: [], page_image: base.page_image,
+        needs_upload: false, pending: .None, scroll: 0, budget: FrameBudget.new(),
+        cache: [], jar: CookieJar.new(), revision: 1, dy_carry: 0.0,
+        history_before_pending: History.new() }
+    let k0 = frame_key_state(s)
+    let s2 = State { url: s.url.clone(), history: s.history.clone(), status: s.status.clone(),
+        title: s.title.clone(), loading: false, doc_url: s.doc_url.clone(),
+        width: s.width, height: s.height, pixels: [], links: [], page_image: s.page_image,
+        needs_upload: false, pending: .None, scroll: 0, budget: FrameBudget.new(),
+        cache: [], jar: CookieJar.new(), revision: 2, dy_carry: 0.0,
+        history_before_pending: History.new() }
+    assert frame_key_state(s2) != k0
+    let s3 = State { url: "https://a.test/".clone(), history: s.history.clone(), status: s.status.clone(),
+        title: s.title.clone(), loading: false, doc_url: s.doc_url.clone(),
+        width: s.width, height: s.height, pixels: [], links: [], page_image: s.page_image,
+        needs_upload: false, pending: .None, scroll: 0, budget: FrameBudget.new(),
+        cache: [], jar: CookieJar.new(), revision: 1, dy_carry: 0.0,
+        history_before_pending: History.new() }
+    assert frame_key_state(s3) != k0
+    let s4 = State { url: s.url.clone(), history: s.history.clone(), status: "failed".clone(),
+        title: s.title.clone(), loading: false, doc_url: s.doc_url.clone(),
+        width: s.width, height: s.height, pixels: [], links: [], page_image: s.page_image,
+        needs_upload: false, pending: .None, scroll: 0, budget: FrameBudget.new(),
+        cache: [], jar: CookieJar.new(), revision: 1, dy_carry: 0.0,
+        history_before_pending: History.new() }
+    assert frame_key_state(s4) != k0
+}

@@ -70,6 +70,7 @@ pub fn revalidated(status: u64) -> bool {
 /// are reported separately so the caller can keep or drop the body.
 pub fn freshness_from_headers(cache_control: str, expires: str, now: u64) -> (u64, bool, bool) {
     let max_age: u64 = CACHE_MAX_AGE_DEFAULT
+    let saw_max_age = false
     let no_store = false
     let no_cache = false
     if cache_control.len() > 0 {
@@ -81,7 +82,10 @@ pub fn freshness_from_headers(cache_control: str, expires: str, now: u64) -> (u6
             } else if lower == "no-cache" {
                 no_cache = true
             } else if lower.starts_with("max-age=") {
-                let value = directive[8..directive.len()].trim().clone()
+                // RFC 9111 §4.2.1: max-age takes precedence over Expires even
+                // when it is zero; quoted delta-seconds are accepted too.
+                saw_max_age = true
+                let value = cache_unquote(directive[8..directive.len()])
                 let parsed: Option<u64> = try std.num.parse_u64(value)
                 match parsed {
                     .Some(n) => { max_age = n }
@@ -90,16 +94,27 @@ pub fn freshness_from_headers(cache_control: str, expires: str, now: u64) -> (u6
             }
         }
     }
-    if max_age == 0 && expires.len() > 0 && now > 0 {
+    // RFC 9111 §4.2.1: only consult Expires when max-age is absent.
+    if !saw_max_age && expires.len() > 0 && now > 0 {
         match httpdate_parse(expires.clone()) {
             .Some(at) => {
-                let at_u = if at > 0 { at.to_u64() } else { 0 }
+                // httpdate_parse returns milliseconds; freshness uses epoch seconds.
+                let at_u = if at > 0 { (at / 1000).to_u64() } else { 0 }
                 if at_u > now { max_age = at_u - now }
             }
             .None => {}
         }
     }
     (max_age, no_store, no_cache)
+}
+
+// Removes optional surrounding double quotes from a directive value.
+fn cache_unquote(v: str) -> str {
+    let t = v.trim().clone()
+    if t.len() >= 2 && t.byte(0) == 34 && t.byte(t.len() - 1) == 34 {
+        return t[1..t.len() - 1].clone()
+    }
+    t
 }
 
 fn cache_directive_lower(d: str) -> str {

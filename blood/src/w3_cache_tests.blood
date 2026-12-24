@@ -1,0 +1,129 @@
+namespace cruor
+
+// Pure W3 / WS-3.1 tests: HTTP freshness, cookie jar bounds and ordering,
+// and the navigation URL/charset helpers. No network, no clock capabilities.
+
+fn w3_cookie(name: str, value: str, domain: str, path: str, expires_at: u64) -> JarCookie {
+    JarCookie {
+        name: name.clone(),
+        value: value.clone(),
+        domain: domain.clone(),
+        path: path.clone(),
+        secure: false,
+        http_only: false,
+        expires_at,
+    }
+}
+
+test "w3 cache: quoted max-age is accepted" {
+    let (age, ns, nc) = freshness_from_headers("public, max-age=\"3600\"", "", 1000u64)
+    assert age == 3600u64
+    assert !ns && !nc
+    let (age2, _, _) = freshness_from_headers("MAX-AGE=\"120\"", "", 1000u64)
+    assert age2 == 120u64
+}
+
+test "w3 cache: max-age=0 overrides Expires (RFC 9111 4.2.1)" {
+    let expires = "Sun, 06 Nov 1994 08:49:37 GMT"
+    let (age, _, _) = freshness_from_headers("max-age=0", expires, 784111000u64)
+    assert age == 0u64
+    let (age2, _, _) = freshness_from_headers("public, MAX-AGE=\"0\"", expires, 784111000u64)
+    assert age2 == 0u64
+    // Without max-age, Expires still provides the lifetime (777s before expiry).
+    let (age3, _, _) = freshness_from_headers("public", expires, 784111000u64)
+    assert age3 == 777u64
+}
+
+test "w3 cache: case-insensitive directives" {
+    let (age, ns, nc) = freshness_from_headers("No-Store, NO-CACHE, Max-Age=\"45\"", "", 1000u64)
+    assert age == 45u64
+    assert ns && nc
+}
+
+test "w3 jar: normalize strips leading and trailing dots" {
+    assert jar_normalize(".Example.COM..") == "example.com"
+    assert jar_normalize("  ..WWW.Example.Com.  ") == "www.example.com"
+    assert jar_normalize("...") == ""
+}
+
+test "w3 jar: IP-like domains never match as suffixes (RFC 6265 5.1.3)" {
+    assert !jar_domain_match("127.0.0.1", "0.0.1")
+    assert !jar_domain_match("127.0.0.1", "0.1")
+    assert jar_domain_match("127.0.0.1", "127.0.0.1")
+    let j = CookieJar.new()
+    let j = CookieJar.store(j, w3_cookie("leak", "1", "0.0.1", "/", 0u64))
+    assert CookieJar.header_for(j.clone(), "127.0.0.1", "/", false, 0u64) == ""
+    assert CookieJar.header_for(j, "0.0.1", "/", false, 0u64) == "leak=1"
+}
+
+test "w3 jar: longest cookie path comes first (RFC 6265 5.4 step 2)" {
+    let j = CookieJar.new()
+    let j = CookieJar.store(j, w3_cookie("root", "1", "example.com", "/", 0u64))
+    let j = CookieJar.store(j, w3_cookie("deep", "2", "example.com", "/a/b/c", 0u64))
+    let j = CookieJar.store(j, w3_cookie("mid", "3", "example.com", "/a", 0u64))
+    assert CookieJar.header_for(j.clone(), "example.com", "/a/b/c/page", false, 0u64) == "deep=2; mid=3; root=1"
+    assert CookieJar.header_for(j, "example.com", "/a/x", false, 0u64) == "mid=3; root=1"
+}
+
+test "w3 jar: expired cookies are skipped and purged" {
+    let j = CookieJar.new()
+    let j = CookieJar.store(j, w3_cookie("old", "1", "example.com", "/", 100u64))
+    let j = CookieJar.store(j, w3_cookie("fresh", "2", "example.com", "/", 500u64))
+    assert CookieJar.header_for(j.clone(), "example.com", "/", false, 200u64) == "fresh=2"
+    let purged = CookieJar.purge_expired(j, 200u64)
+    assert CookieJar.count_for(purged.clone(), "example.com") == 1u64
+    assert CookieJar.header_for(purged, "example.com", "/", false, 0u64) == "fresh=2"
+}
+
+test "w3 jar: per-host cap is enforced" {
+    let j = CookieJar.new()
+    let i = 0u64
+    while i < JAR_MAX_PER_HOST + 10u64 {
+        let name = "c${i}"
+        j = CookieJar.store(j, w3_cookie(name, "v", "example.com", "/", 0u64))
+        i += 1u64
+    }
+    assert CookieJar.count_for(j.clone(), "example.com") == JAR_MAX_PER_HOST
+    // A different host keeps its own budget.
+    let j = CookieJar.store(j, w3_cookie("other", "v", "other.test", "/", 0u64))
+    assert CookieJar.count_for(j.clone(), "other.test") == 1u64
+    assert CookieJar.count_for(j, "example.com") == JAR_MAX_PER_HOST
+}
+
+test "w3 jar: byte and total cookie caps are enforced" {
+    let big = "0123456789012345678901234567890123456789012345678901234567890123456789012345678901234567890123456789"
+    let j = CookieJar.new()
+    let i = 0u64
+    while i < 100u64 {
+        let name = "b${i}"
+        j = CookieJar.store(j, w3_cookie(name, big, "example.com", "/", 0u64))
+        i += 1u64
+    }
+    assert CookieJar.total_bytes(j.clone()) <= JAR_MAX_BYTES
+    assert j.cookies.len() <= JAR_MAX_PER_HOST
+
+    // Spread cookies over many hosts to exercise JAR_MAX_COOKIES too.
+    let k = 0u64
+    let many = CookieJar.new()
+    while k < JAR_MAX_COOKIES + 40u64 {
+        let bucket = k % 20u64
+        let host = "h${bucket}.test"
+        let name = "x${k}"
+        many = CookieJar.store(many, w3_cookie(name, "1", host, "/", 0u64))
+        k += 1u64
+    }
+    assert many.cookies.len() <= JAR_MAX_COOKIES
+    assert CookieJar.total_bytes(many.clone()) <= JAR_MAX_BYTES
+}
+
+test "w3 nav: final URL prefers the last redirect hop" {
+    assert nav_final_url("https://b.test/landing", "https://a.test/start") == "https://b.test/landing"
+    assert nav_final_url("", "https://a.test/start") == "https://a.test/start"
+    assert nav_final_url("file:///tmp/x", "https://a.test/start") == "https://a.test/start"
+}
+
+test "w3 nav: charset parameter from Content-Type" {
+    assert nav_charset_from_content_type("text/html; charset=windows-1252") == "windows-1252"
+    assert nav_charset_from_content_type("TEXT/HTML; CHARSET=\"ISO-8859-1\"") == "iso-8859-1"
+    assert nav_charset_from_content_type("text/html") == ""
+}

@@ -17,7 +17,11 @@ pub struct FetchedPage {
     pub etag: str,
     /// Cache-Control the server returned ("" when absent).
     pub cache_control: str,
-    /// True when the body came from the cache (a 304 was revalidated).
+    /// Last-Modified the server returned ("" when absent), for `If-Modified-Since`.
+    pub last_modified: str,
+    /// First Set-Cookie header the server returned ("" when absent).
+    pub set_cookie: str,
+    /// True when the body came from the cache (a fresh hit or a 304 revalidation).
     pub from_cache: bool,
 }
 
@@ -46,45 +50,107 @@ pub fn is_navigable_url(input: str) -> bool {
     s.starts_with("http://") || s.starts_with("https://")
 }
 
-/// Fetches `url` with redirects and decodes the body to UTF-8.
+/// Final URL after redirect hops. `http.execute_with_redirects` sets
+/// `ClientResponse.url` to the last hop; an empty or non-http(s) value falls
+/// back to the requested target (RFC 9111 §4.3.4).
+pub fn nav_final_url(resp_url: str, target: str) -> str {
+    let u = resp_url.trim()
+    if u.len() > 0 && is_navigable_url(u) { u.clone() } else { target.clone() }
+}
+
+/// Extracts the `charset` parameter of a `Content-Type` header ("" when absent),
+/// so the transport declaration wins over an HTML `<meta>` charset.
+pub fn nav_charset_from_content_type(content_type: str) -> str {
+    let ct = nav_ascii_lower(content_type.trim())
+    for part in ct.split(";") {
+        let p = part.trim().clone()
+        if p.starts_with("charset=") {
+            let value = p[8..p.len()].trim().clone()
+            if value.len() >= 2 && value.byte(0) == 34 && value.byte(value.len() - 1) == 34 {
+                return value[1..value.len() - 1].clone()
+            }
+            return value
+        }
+    }
+    ""
+}
+
+fn nav_ascii_lower(s: str) -> str {
+    let out = std.bytes.Bytes.new()
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b >= 65 && b <= 90 { out.push_byte(b + 32) } else { out.push_byte(b) }
+    }
+    out.to_str() ?? ""
+}
+
+fn fetched_error(url: str, status: u64, error: str) -> FetchedPage {
+    FetchedPage {
+        url: url.clone(),
+        html: "",
+        status: status,
+        error: error.clone(),
+        etag: "",
+        cache_control: "",
+        last_modified: "",
+        set_cookie: "",
+        from_cache: false,
+    }
+}
+
+fn nav_with_header(req: http.ClientRequest, name: str, value: str) -> http.ClientRequest {
+    if value.len() == 0 { return req.clone() }
+    let tagged = req.clone()
+    try { tagged.with_header(name, value)? } catch { _ => req.clone() }
+}
+
+fn nav_response_headers(h: http.ClientHeaders) -> (str, str, str, str) {
+    let etag = header_or_empty(h.clone(), "ETag")
+    let cc = header_or_empty(h.clone(), "Cache-Control")
+    let lm = header_or_empty(h.clone(), "Last-Modified")
+    let sc = header_or_empty(h.clone(), "Set-Cookie")
+    (etag, cc, lm, sc)
+}
+
+/// Fetches `url` with redirects, sending `Cookie` when `cookie` is non-empty
+/// and decoding the body using the response's `Content-Type` charset.
 ///
 /// `error` is "" on success; otherwise it names the failure (dns, tls, status,
 /// too-large) and `html` is empty. Never traps.
-pub fn fetch_page(url: str) -> FetchedPage needs { http.Client } {
+pub fn fetch_page_with_cookie(url: str, cookie: str) -> FetchedPage needs { http.Client } {
     let target = url.trim().clone()
     if !is_navigable_url(target) {
-        return FetchedPage { url: target, html: "", status: 0, error: "not an http(s) url".clone(), etag: "".clone(), cache_control: "".clone(), from_cache: false }
+        return fetched_error(target, 0, "not an http(s) url")
     }
-    let req = http.ClientRequest.get(target.clone())
+    let base_req = http.ClientRequest.get(target.clone())
         .with_timeout(nav_timeout())
         .with_max_response_bytes(NAV_MAX_HTML_BYTES)
+    let req = nav_with_header(base_req, "Cookie", cookie.clone())
     let result: Result<http.ClientResponse, http.ClientError> = try { http.execute_with_redirects(req, nav_redirects())? }
     let resp = match result {
         .Ok(r) => r,
         .Err(_) => {
-            return FetchedPage { url: target, html: "", status: 0, error: "fetch failed".clone(), etag: "".clone(), cache_control: "".clone(), from_cache: false }
+            return fetched_error(target, 0, "fetch failed")
         }
     }
+    let final_url = nav_final_url(resp.url.clone(), target.clone())
     if resp.status < 200 || resp.status >= 300 {
-        return FetchedPage {
-            url: target,
-            html: "",
-            status: resp.status.to_u64(),
-            error: "http ${resp.status}".clone(),
-            etag: "".clone(),
-            cache_control: "".clone(),
-            from_cache: false,
-        }
+        return fetched_error(final_url, resp.status.to_u64(), "http ${resp.status}")
     }
-    let raw = http.ClientResponse.bytes(resp)
-    let utf8 = charset_convert(raw, "")
+    let raw = http.ClientResponse.bytes(resp.clone())
+    let content_type = header_or_empty(resp.headers.clone(), "Content-Type")
+    let utf8 = charset_convert(raw, nav_charset_from_content_type(content_type))
     let html = try { std.text.from_utf8(utf8)? } catch { std.Malformed { .. } => "" }
     if html.len() == 0 {
-        return FetchedPage { url: target, html: "", status: 200, error: "undecodable body".clone(), etag: "".clone(), cache_control: "".clone(), from_cache: false }
+        return fetched_error(final_url, 200, "undecodable body")
     }
-    let etag = header_or_empty(resp.headers.clone(), "ETag")
-    let cc = header_or_empty(resp.headers.clone(), "Cache-Control")
-    FetchedPage { url: target, html, status: 200, error: "", etag, cache_control: cc, from_cache: false }
+    let (etag, cc, lm, sc) = nav_response_headers(resp.headers.clone())
+    FetchedPage { url: final_url, html, status: 200, error: "", etag, cache_control: cc, last_modified: lm, set_cookie: sc, from_cache: false }
+}
+
+/// Thin wrapper over `fetch_page_with_cookie` for callers without cookies.
+pub fn fetch_page(url: str) -> FetchedPage needs { http.Client } {
+    fetch_page_with_cookie(url, "")
 }
 
 /// Resolves a possibly-relative reference against the page URL: absolute
@@ -141,21 +207,27 @@ fn header_or_empty(h: http.ClientHeaders, name: str) -> str {
 
 /// Fetches `url` revalidating the cached entry `cached` (if any).
 ///
-/// Sends `If-None-Match` with the stored ETag; a `304` answers from the cache
-/// (no body transfer), a `200` replaces the entry. Freshness is decided by
-/// `http_cache.entry_fresh`, so a still-fresh body is served without any
-/// network round trip.
-pub fn fetch_page_cached(url: str, cached: Option<CacheEntry>, now: u64) -> FetchedPage needs { http.Client } {
+/// Sends `Cookie`, `If-None-Match` and `If-Modified-Since` when applicable; a
+/// `304` answers from the cache with status 200 (RFC 9111 §4.3.4), a `200`
+/// replaces the entry. Freshness is decided by `http_cache.entry_fresh`, so a
+/// still-fresh body is served without any network round trip. A cached entry is
+/// never reused when `e.url != target`, when `e.no_store` is set, or when a 304
+/// arrived at a different final URL than the requested one.
+pub fn fetch_page_cached_with_cookie(url: str, cached: Option<CacheEntry>, now: u64, cookie: str) -> FetchedPage needs { http.Client } {
     let target = url.trim().clone()
     if !is_navigable_url(target) {
-        return FetchedPage { url: target, html: "", status: 0, error: "not an http(s) url".clone(), etag: "".clone(), cache_control: "".clone(), from_cache: false }
+        return fetched_error(target, 0, "not an http(s) url")
     }
-    // Fresh entry: no request at all.
+    // Fresh entry: no request at all. RFC 9111 §3: no-store is never reusable.
     match cached {
         .Some(e) => {
-            if entry_fresh(e.clone(), now) {
+            if e.url == target && !e.no_store && entry_fresh(e.clone(), now) {
                 let html = try { std.text.from_utf8(e.body.clone())? } catch { std.Malformed { .. } => "" }
-                return FetchedPage { url: target, html, status: 200, error: "".clone(), etag: e.etag.clone(), cache_control: "max-age=${e.max_age}".clone(), from_cache: true }
+                return FetchedPage {
+                    url: target, html, status: 200, error: "", etag: e.etag.clone(),
+                    cache_control: "max-age=${e.max_age}".clone(), last_modified: e.last_modified.clone(),
+                    set_cookie: "", from_cache: true,
+                }
             }
         }
         .None => {}
@@ -166,47 +238,68 @@ pub fn fetch_page_cached(url: str, cached: Option<CacheEntry>, now: u64) -> Fetc
     let req = base_req
     match cached {
         .Some(e) => {
-            let etag = conditional_etag(e.clone())
-            if etag.len() > 0 {
-                let tagged = req.clone()
-                req = try { tagged.with_header("If-None-Match", etag)? } catch { _ => req.clone() }
+            if e.url == target && !e.no_store {
+                let etag = conditional_etag(e.clone())
+                if etag.len() > 0 {
+                    req = nav_with_header(req.clone(), "If-None-Match", etag)
+                }
+                let ims = conditional_last_modified(e.clone())
+                if ims.len() > 0 {
+                    req = nav_with_header(req.clone(), "If-Modified-Since", ims)
+                }
             }
         }
         .None => {}
     }
+    let req = nav_with_header(req, "Cookie", cookie.clone())
     let result: Result<http.ClientResponse, http.ClientError> = try { http.execute_with_redirects(req, nav_redirects())? }
     let resp = match result {
         .Ok(r) => r,
         .Err(_) => {
-            return FetchedPage { url: target, html: "", status: 0, error: "fetch failed".clone(), etag: "".clone(), cache_control: "".clone(), from_cache: false }
+            return fetched_error(target, 0, "fetch failed")
         }
     }
+    let final_url = nav_final_url(resp.url.clone(), target.clone())
     if revalidated(resp.status.to_u64()) {
-        match cached {
-            .Some(e) => {
-                let html = try { std.text.from_utf8(e.body.clone())? } catch { std.Malformed { .. } => "" }
-                return FetchedPage { url: target, html, status: 304, error: "".clone(), etag: e.etag.clone(), cache_control: "max-age=${e.max_age}".clone(), from_cache: true }
-            }
-            .None => {
-                return FetchedPage { url: target, html: "", status: 304, error: "304 without cache".clone(), etag: "".clone(), cache_control: "".clone(), from_cache: false }
+        let reusable = match cached {
+            .Some(e) => e.url == target && !e.no_store && final_url == target,
+            .None => false,
+        }
+        if reusable {
+            match cached {
+                .Some(e) => {
+                    let (etag, cc, lm, sc) = nav_response_headers(resp.headers.clone())
+                    let html = try { std.text.from_utf8(e.body.clone())? } catch { std.Malformed { .. } => "" }
+                    let use_etag = if etag.len() > 0 { etag } else { e.etag.clone() }
+                    let use_cc = if cc.len() > 0 { cc } else { "max-age=${e.max_age}".clone() }
+                    let use_lm = if lm.len() > 0 { lm } else { e.last_modified.clone() }
+                    return FetchedPage {
+                        url: final_url, html, status: 200, error: "", etag: use_etag,
+                        cache_control: use_cc, last_modified: use_lm, set_cookie: sc, from_cache: true,
+                    }
+                }
+                .None => {}
             }
         }
+        // RFC 9111 §4.3.4: a 304 from a different final URL cannot validate
+        // the stored representation for `target`; refuse the reuse.
+        return fetched_error(final_url, 304, "304 without matching cache")
     }
     if resp.status < 200 || resp.status >= 300 {
-        return FetchedPage {
-            url: target,
-            html: "",
-            status: resp.status.to_u64(),
-            error: "http ${resp.status}".clone(),
-            etag: "".clone(),
-            cache_control: "".clone(),
-            from_cache: false,
-        }
+        return fetched_error(final_url, resp.status.to_u64(), "http ${resp.status}")
     }
     let raw = http.ClientResponse.bytes(resp.clone())
-    let utf8 = charset_convert(raw, "")
+    let content_type = header_or_empty(resp.headers.clone(), "Content-Type")
+    let utf8 = charset_convert(raw, nav_charset_from_content_type(content_type))
     let html = try { std.text.from_utf8(utf8)? } catch { std.Malformed { .. } => "" }
-    let etag = header_or_empty(resp.headers.clone(), "ETag")
-    let cc = header_or_empty(resp.headers.clone(), "Cache-Control")
-    FetchedPage { url: target, html, status: 200, error: "", etag, cache_control: cc, from_cache: false }
+    if html.len() == 0 {
+        return fetched_error(final_url, 200, "undecodable body")
+    }
+    let (etag, cc, lm, sc) = nav_response_headers(resp.headers.clone())
+    FetchedPage { url: final_url, html, status: 200, error: "", etag, cache_control: cc, last_modified: lm, set_cookie: sc, from_cache: false }
+}
+
+/// Thin wrapper over `fetch_page_cached_with_cookie` for callers without cookies.
+pub fn fetch_page_cached(url: str, cached: Option<CacheEntry>, now: u64) -> FetchedPage needs { http.Client } {
+    fetch_page_cached_with_cookie(url, cached, now, "")
 }
