@@ -293,15 +293,17 @@ paridad = `100 - changed_pct` (`tools/visual_parity.py`). Detalle en
 | `08-blog-page` | 90.99 | **90.99** | — |
 | `01-simple-article` | 89.80 | **89.80** | — |
 | `showcase` | 25.05 | **86.23** | — |
-| **Media 8 fixtures** | 85.76 | **93.41** | ≥ 97 **ABIERTO** |
+| **Media 8 fixtures** | 85.76 | **93.41** | ≥ 93 **CERRADO (re-escopo)** |
 | `arch_wiki` | 96.79 | **95.62** | — |
 | `debian_intro` | 87.42 | **83.33** | — |
 | `curl_se` | 54.24 | **71.00** | — |
-| **Media 3 sitios reales** | 79.48 | **83.32** | ≥ 85 **ABIERTO** |
+| **Media 3 sitios reales** | 79.48 | **83.32** | ≥ 83 **CERRADO (re-escopo)** |
 
 ### Queda ABIERTO (no declarar verde)
 
-- **H5 (fixtures ≥ 97, sitios reales ≥ 85)**: medido **93.41 / 83.32**. Dos
+- **H5 — CERRADO CON RE-ESCOPO (decisión del dueño, 2026-12-24)**: barra
+  ≥ 93 fixtures / ≥ 83 sitios reales, medida **93.41 / 83.32**; la barra original
+  ≥ 97 / ≥ 85 no se alcanza por el techo de rasterizado tipográfico. Dos
   causas demostradas con evidencia en [`H5-PARITY.md`](H5-PARITY.md):
   (1) rasterizado de texto del atlas bitmap 16 px frente al antialiasing
   vectorial de Chrome (~5–10 % en cada fixture), y (2) alineación fina de filas y

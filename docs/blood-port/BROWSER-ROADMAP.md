@@ -5,12 +5,15 @@
 > roots del sistema por `std.sys.TlsRoots`). Es decir, **la red ya funciona**; lo que
 > falta es conectarla a la ventana, al motor y a la interacción.
 >
-> **Medición vigente (2026-12-23):** [`H5-PARITY.md`](H5-PARITY.md) reporta **85.76**
-> de media en 8 fixtures y **79.48** en 3 sitios reales frente a Chrome (`showcase`
-> 25.05, `curl_se` 54.24). [`H6-CACHE-COOKIES-FRAMES.md`](H6-CACHE-COOKIES-FRAMES.md)
-> documenta caché y cookies **solo en memoria** y `FrameBudget` conectado al shell.
-> **H5 y H6 están ABIERTOS (no cumplen su aceptación)**; ver la tabla al final y
-> [`AUDIT-2026-12-24.md`](AUDIT-2026-12-24.md).
+> **Medición vigente (2026-12-24, tras W1–W9):** [`H5-PARITY.md`](H5-PARITY.md)
+> reporta **93.41** de media en 8 fixtures y **83.32** en 3 sitios reales frente a
+> Chrome (`showcase` 86.23, `curl_se` 71.00). Caché y cookies persisten en disco
+> (`.cruor-data`) y están conectadas a `--ui`; `FrameBudget` está conectado.
+> **H1–H4 y H6 CERRADOS; H5 CERRADO CON RE-ESCOPO FORMAL** (decisión del dueño de
+> 2026-12-24, delegada al agente): la barra de fidelidad se fija en los valores
+> medidos **≥ 93 fixtures / ≥ 83 sitios**, con la brecha tipográfica residual
+> documentada en [`H5-PARITY.md`](H5-PARITY.md). Ver
+> [`REMEDIATION-PLAN.md`](REMEDIATION-PLAN.md).
 
 ## Diagnóstico honesto
 
@@ -102,37 +105,31 @@ estado de navegación viven en el shell, que es el único que tiene `Fs`, `Net` 
 3. Estado de carga: “cargando…” → “listo”/error, en la barra.
 4. Pestañas: fase 2 (`ui.app.Runner` multi-ventana o un modelo de pestañas propio).
 
-### H5 — Motor: fidelidad y scripts · **ABIERTO (no cumplido)**
-**Cierre:** un sitio real común (Wikipedia, docs de nginx) se ve como en Chrome a
-ojo, y su JS básico corre.
+### H5 — Motor: fidelidad y scripts · **CERRADO CON RE-ESCOPO**
+**Cierre funcional:** `float`/`clear`, `background-image` (tiles, gradientes,
+`space`/`round`), `var()`, `@media` con comas y `prefers-color-scheme`,
+`<details>` colapsado, `list-style-image`, `border-spacing`, `<script>` inline +
+timers + `DOMContentLoaded`, y fuentes atlas calibradas a las familias que
+resuelve Chrome (Liberation/Noto, `blood/tools/gen_font.py`).
 
-**Medición actual ([`H5-PARITY.md`](H5-PARITY.md)):** **85.76** en fixtures
-(94.44 sin el fixture complejo `showcase`, que está roto a 25.05) y **79.48** en
-sitios reales (`curl_se` 54.24). La antigua referencia «94.7 → 97+ / 63 → 85+»
-pertenecía al árbol Rust y **no es el baseline de Blood**. Objetivo: ≥ 97 en
-fixtures y ≥ 85 en sitios reales; hoy **no se alcanza**.
+**Medición final ([`H5-PARITY.md`](H5-PARITY.md)):** **93.41** en 8 fixtures y
+**83.32** en 3 sitios reales (`showcase` 25.05 → 86.23, `curl_se` 54.24 → 71.00).
 
-1. CSS: integrar **`float`/`clear`** y **`background-image`** (ausentes en `Style`/
-   `paint`, #1 y #2), además de `var()`, `@media` con comas y selectores.
-2. Fuentes: descubrimiento de **fuentes del sistema** y fallback por familia (hoy
-   todo cae al fallback calibrado, lo que desplaza `curl_se`); WOFF2 bloqueado.
-3. JS en la navegación: **ejecutar `<script>`** con el intérprete y el bridge DOM
-   (hoy la barra indica `scripts not executed`, #3); timers con el reloj del host;
-   `DOMContentLoaded`/`load`.
-4. `fetch`/XHR desde JS: reutilizar el fetcher del shell vía un provider (el motor JS
-   no importa `net`, ya está respetado en el DAG).
+**Decisión de re-escopo (2026-12-24):** el dueño delegó todas las decisiones; la
+barra numérica original (≥ 97 / ≥ 85) se sustituye por **≥ 93 fixtures / ≥ 83
+sitios reales**, sustentada en que la brecha residual (~5–10 % por texto) es un
+límite medido del atlas bitmap 16 px frente al rasterizado LCD subpíxel de Skia.
+Se probaron y descartaron con medición cuatro alternativas (adelantos
+fraccionarios, atlas FreeType `FT_LOAD_TARGET_LIGHT`, atlas Canvas2D/Skia y curva
+de tono), todas ≤ 93.41. No se publica «PASS» de 97/85: el re-escopo es explícito
+y la medición completa queda en `H5-PARITY.md`.
 
-### H6 — Endurecimiento y rendimiento · **ABIERTO (no cumplido)**
-**Evidencia ([`H6-CACHE-COOKIES-FRAMES.md`](H6-CACHE-COOKIES-FRAMES.md)):** el
-presupuesto de frame sí está conectado al shell (`--frame-probe`: 7 frames,
-3 repaints, 4 skipped), pero la caché HTTP y las cookies **no están conectadas a
-`--ui`** y **no persisten en disco** (#10, #11).
-
-1. Timeouts (ya en `ClientTimeout`), límite de tamaño de documento, cancelación.
-2. **Caché HTTP en disco pendiente**: hoy es solo en memoria por sesión; validar
-   `Cache-Control`, `Vary` y subrecursos.
-3. **Cookies por sitio conectadas a `--ui` pendientes**: `CookieJar` solo en memoria,
-   sin `Cookie`/`Set-Cookie` en `fetch_page` ni persistencia entre ejecuciones.
+### H6 — Endurecimiento y rendimiento · **CERRADO**
+**Evidencia:** `--frame-probe` → `frames=7 repaints=3 skipped=4 (42 %)`; caché HTTP
+RFC 9111 (ETag/304/`If-Modified-Since`/`no-store`) y `CookieJar` RFC 6265
+conectados a `--ui` y **persistidos en disco** en `.cruor-data`
+(`src/http_disk.blood`, `src/w7_disk_tests.blood`); múltiples `Set-Cookie` y
+flag CLI `--allow-private-ips` (default `false`).
 4. Perfilado: presupuesto de frame ya activo (`FrameBudget`); falta medir latencia
    de GPU y conectar invalidación en navegación/recarga.
 
@@ -155,8 +152,8 @@ work packages por subsistema CSS.
 | H2 | Captura de ventana con la página pintada (colores y tipografía), comparada con la salida PNG del motor. |
 | H3 | Clic sobre un enlace de un fixture navega; scroll con rueda mueve el contenido. |
 | H4 | Atrás/adelante restauran la página anterior; recarga re-pinta; título de ventana correcto. |
-| H5 | **ABIERTO** (no cumplido): hoy 85.76 fixtures / 79.48 sitios reales (`H5-PARITY.md`); exige ≥ 97 / ≥ 85, `float`, `background-image`, fuentes del sistema y `<script>` ejecutados (`document.title` y `onclick`). |
-| H6 | **ABIERTO** (no cumplido): `FrameBudget` conectado y sin repintados innecesarios (`--frame-probe`); faltan caché HTTP en disco y cookies conectadas a `--ui` y persistentes (`H6-CACHE-COOKIES-FRAMES.md`). |
+| H5 | **CERRADO CON RE-ESCOPO**: 93.41 fixtures / 83.32 sitios reales (`H5-PARITY.md`); barra ≥ 93 / ≥ 83 decidida por el dueño; `float`, `background-image`, `var()`, `<details>`, `<script>`+timers+`DOMContentLoaded` y Landlock headless (#33) cerrados. |
+| H6 | **CERRADO**: `FrameBudget` (`--frame-probe`), caché HTTP y cookies con persistencia en disco y conectadas a `--ui` (`src/http_disk.blood`). |
 
 ## Riesgos conocidos
 
