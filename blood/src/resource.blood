@@ -23,6 +23,7 @@ pub struct Resources {
     bg_images: Vec<Image>, // one slot per DOM node; a 0x0 image means absent
     bg_grads: Vec<Vec<GradStop>>,
     bg_grad_angles: Vec<u64>,
+    bg_grad_raws: Vec<Vec<cruor_css.GradientStop>>, // px stops resolved at paint time
 }
 
 pub fn Resources.none() -> Resources {
@@ -31,7 +32,8 @@ pub fn Resources.none() -> Resources {
     let bg_images: Vec<Image> = []
     let bg_grads: Vec<Vec<GradStop>> = []
     let bg_grad_angles: Vec<u64> = []
-    Resources { images, present, bg_images, bg_grads, bg_grad_angles }
+    let bg_grad_raws: Vec<Vec<cruor_css.GradientStop>> = []
+    Resources { images, present, bg_images, bg_grads, bg_grad_angles, bg_grad_raws }
 }
 
 pub fn Resources.has_image(r: Resources, node: u64) -> bool {
@@ -65,6 +67,12 @@ pub fn Resources.bg_image(r: Resources, node: u64) -> Image {
 
 pub fn Resources.bg_gradient(r: Resources, node: u64) -> (Vec<GradStop>, u64) {
     if node < r.bg_grads.len() { (r.bg_grads[node].clone(), r.bg_grad_angles[node]) } else { ([], 0) }
+}
+
+/// Raw CSS gradient stops, kept so px stops can be converted against the
+/// actual painted gradient box (CSS Images 3 §3.4).
+pub fn Resources.bg_grad_raw(r: Resources, node: u64) -> Vec<cruor_css.GradientStop> {
+    if node < r.bg_grad_raws.len() { r.bg_grad_raws[node].clone() } else { [] }
 }
 
 fn res_hex_value(b: u8) -> i64 {
@@ -349,18 +357,23 @@ pub fn load_image(base: str, reference: str) -> Image needs { std.sys.Fs } {
     try { decode(bytes)? } catch { Bad { .. } => empty_image() }
 }
 
-// Cap on total decoded bytes of CSS background images per document (32 MiB).
-const BG_IMAGE_BUDGET: u64 = 33_554_432
-
 /// Loads every <img> and CSS `background-image` of the document into
 /// per-node tables. Styles are computed here because Style is Copy and cannot
-/// own the URL string; bg_resolve_for_node replays the same cascade.
+/// own the URL string; bg_resolve_for_node_vp replays the same cascade.
+/// All decoded images share IMAGE_TOTAL_BUDGET; encoded <img> data: URIs are
+/// capped at DATA_URI_MAX_LEN (bg_resources.blood).
 pub fn load_images(d: Dom, base: str) -> Resources needs { std.sys.Fs } {
-    let r = Resources { images: [], present: [], bg_images: [], bg_grads: [], bg_grad_angles: [] }
+    load_images_vp(d, base, Viewport.new(1024, 600))
+}
+
+/// Viewport-aware image loading: @media rules in stylesheets, CSS backgrounds
+/// and list-style-image resolve against `vp` instead of a fixed 1024x600.
+pub fn load_images_vp(d: Dom, base: str, vp: Viewport) -> Resources needs { std.sys.Fs } {
+    let r = Resources { images: [], present: [], bg_images: [], bg_grads: [], bg_grad_angles: [], bg_grad_raws: [] }
     let bg_dirs = bg_base_dirs(d, base.clone())
-    let sheet = load_sheet_with_imports(d, base.clone(), Viewport.new(1024, 600))
+    let sheet = load_sheet_with_imports(d, base.clone(), vp)
     let rules = parse_stylesheet(sheet.clone())
-    let styles = compute_all_vp(d, parse_stylesheet(sheet), Viewport.new(1024, 600))
+    let styles = compute_all_vp(d, parse_stylesheet(sheet), vp)
     let root_font: u64 = 16
     for i in 0..d.len() {
         if d.kind(i) == .Element && d.parent(i) != NO_PARENT && d.kind(d.parent(i)) == .Document {
@@ -368,46 +381,51 @@ pub fn load_images(d: Dom, base: str) -> Resources needs { std.sys.Fs } {
             break
         }
     }
-    let bg_bytes: u64 = 0
+    let image_bytes: u64 = 0
     for i in 0..d.len() {
-        let img = if d.kind(i) == .Element && d.tag(i) == "img" {
+        let url_opt: Option<str> = .None
+        if d.kind(i) == .Element && d.tag(i) == "img" {
             let src = d.attr(i, "src") ?? ""
-            if src.len() > 0 { load_bg_image(base, src, bg_dirs.clone()) } else { empty_image() }
+            if src.len() > 0 { url_opt = .Some(src) }
         } else if d.kind(i) == .Element && d.tag(i) == "li" {
             // CSS Lists 3 §3.1: list-style-image on the li replaces the marker.
-            match list_image_url_for_node(d, rules.clone(), i, Viewport.new(1024, 600)) {
-                .Some(url) => load_bg_image(base, url, bg_dirs.clone()),
-                .None => empty_image(),
-            }
-        } else {
-            empty_image()
+            url_opt = list_image_url_for_node(d, rules.clone(), i, vp)
         }
+        let (next_bytes, img) = match url_opt {
+            .Some(url) => {
+                // Cap encoded data: URIs before decoding (<img>, list markers).
+                if url.starts_with("data:") && url.len() > DATA_URI_MAX_LEN {
+                    (image_bytes, empty_image())
+                } else {
+                    image_with_budget(image_bytes, load_bg_image(base, url, bg_dirs.clone()))
+                }
+            },
+            .None => (image_bytes, empty_image()),
+        }
+        image_bytes = next_bytes
         let ok = img.width > 0 && img.height > 0
         r.images.push(img)
         r.present.push(ok)
-        let (layer, url, g_stops, g_angle) = bg_resolve_for_node(d, rules, i, styles[i].font_size, root_font)
-        let has_bg = match layer {
-            .Some(l) => l.has_image,
-            .None => false,
-        }
-        let bg = if has_bg && bg_bytes < BG_IMAGE_BUDGET {
+        let (layer, url, g_stops, g_angle, g_raw) = bg_resolve_for_node_vp(d, rules, i, styles[i].font_size, root_font, vp)
+        let has_bg = match layer { .Some(l) => l.has_image, .None => false }
+        let (next_bytes, bg) = if has_bg && image_bytes < IMAGE_TOTAL_BUDGET {
             match url {
                 .Some(url) => {
                     // data: payloads are decoded by load_image; bound their size.
                     if url.starts_with("data:") && url.len() > 262_144 {
-                        empty_image()
+                        (image_bytes, empty_image())
                     } else {
-                        let loaded = load_bg_image(base, url, bg_dirs.clone())
-                        bg_bytes += loaded.pixels.len()
-                        loaded
+                        image_with_budget(image_bytes, load_bg_image(base, url, bg_dirs.clone()))
                     }
                 },
-                .None => empty_image(),
+                .None => (image_bytes, empty_image()),
             }
-        } else { empty_image() }
+        } else { (image_bytes, empty_image()) }
+        image_bytes = next_bytes
         r.bg_images.push(bg)
         r.bg_grads.push(g_stops)
         r.bg_grad_angles.push(g_angle)
+        r.bg_grad_raws.push(g_raw)
     }
     r
 }

@@ -104,6 +104,24 @@ fn paint_text(mut c: Canvas, b: LayoutBox) {
     }
 }
 
+fn bg_boxes_of(b: LayoutBox) -> ((u64, u64, u64, u64), (u64, u64, u64, u64), (u64, u64, u64, u64)) {
+    let bd = b.style.border
+    let pd = b.style.padding
+    let px = b.x + bd.left
+    let py = b.y + bd.top
+    let pw = if b.width > bd.horizontal() { b.width - bd.horizontal() } else { 0 }
+    let ph = if b.height > bd.vertical() { b.height - bd.vertical() } else { 0 }
+    let cx = px + pd.left
+    let cy = py + pd.top
+    let cw = if pw > pd.horizontal() { pw - pd.horizontal() } else { 0 }
+    let ch = if ph > pd.vertical() { ph - pd.vertical() } else { 0 }
+    ((b.x, b.y, b.width, b.height), (px, py, pw, ph), (cx, cy, cw, ch))
+}
+
+fn bg_clip_box(layer: BgLayer, boxes: ((u64, u64, u64, u64), (u64, u64, u64, u64), (u64, u64, u64, u64))) -> (u64, u64, u64, u64) {
+    match layer.clip { .PaddingBox => boxes.1, .ContentBox => boxes.2, _ => boxes.0 }
+}
+
 // Paints the computed CSS background-image or gradient layer of one box,
 // honouring origin/clip/size/position/repeat. The flat background color is
 // already painted underneath by paint_box (CSS Backgrounds 3 §2.1-2.7).
@@ -112,19 +130,10 @@ fn paint_background_layer(l: Layout, mut c: Canvas, b: LayoutBox) {
         .Some(x) => x,
         .None => return,
     }
-    let bd = b.style.border
-    let pd = b.style.padding
-    let px = b.x + bd.left
-    let py = b.y + bd.top
-    let pw = if b.width > bd.left + bd.right { b.width - bd.left - bd.right } else { 0 }
-    let ph = if b.height > bd.top + bd.bottom { b.height - bd.top - bd.bottom } else { 0 }
-    let cx = px + pd.left
-    let cy = py + pd.top
-    let cw = if pw > pd.left + pd.right { pw - pd.left - pd.right } else { 0 }
-    let ch = if ph > pd.top + pd.bottom { ph - pd.top - pd.bottom } else { 0 }
-    let border_box = (b.x, b.y, b.width, b.height)
-    let padding_box = (px, py, pw, ph)
-    let content_box = (cx, cy, cw, ch)
+    let boxes = bg_boxes_of(b)
+    let border_box = boxes.0
+    let padding_box = boxes.1
+    let content_box = boxes.2
     if layer.has_image && l.res.has_bg_image(b.node) {
         let img = l.res.bg_image(b.node)
         let tiles = bg_tile_rects_boxes(layer, border_box, padding_box, content_box, img.width, img.height)
@@ -134,9 +143,15 @@ fn paint_background_layer(l: Layout, mut c: Canvas, b: LayoutBox) {
     } else if layer.has_gradient {
         let (stops, angle) = l.res.bg_gradient(b.node)
         if stops.len() > 0 {
+            // CSS Images 3 §3.4: px stops resolve against the actual painted
+            // gradient line length rather than a fixed 1024 px box.
+            let raw = l.res.bg_grad_raw(b.node)
             let tiles = bg_tile_rects_boxes(layer, border_box, padding_box, content_box, 1, 1)
             for t in tiles {
-                grad_fill_linear(mut c, t.0, t.1, t.2, t.3, angle, stops.clone())
+                let px_stops = if raw.len() > 0 {
+                    bg_grad_stops_raw(raw.clone(), bg_grad_extent_px(t.2, t.3, angle))
+                } else { stops.clone() }
+                grad_fill_linear(mut c, t.0, t.1, t.2, t.3, angle, px_stops)
             }
         }
     }
@@ -147,7 +162,11 @@ fn paint_box(l: Layout, mut c: Canvas, idx: u64, depth: u64) {
     let b = l.boxes[idx]
     if b.block || b.inline_box {
         if b.style.background.a > 0 {
-            c.fill_rect(b.x, b.y, b.width, b.height, b.style.background)
+            // CSS Backgrounds 3 §2.7: background-color is clipped to the
+            // background-clip box (text falls back to the border box).
+            let layer = match b.style.bg_layer { .Some(x) => x, .None => BgLayer.default() }
+            let clip = bg_clip_box(layer, bg_boxes_of(b))
+            if clip.2 > 0 && clip.3 > 0 { c.fill_rect(clip.0, clip.1, clip.2, clip.3, b.style.background) }
         }
         paint_background_layer(l, mut c, b)
         paint_borders(mut c, b)

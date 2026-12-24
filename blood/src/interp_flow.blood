@@ -63,10 +63,18 @@ fn Interp.exec_try(
             Outcome.Thrown(value)
         },
     }
+    let saved_max = ix.max_steps
+    let saved_steps = ix.steps
     let after: Outcome = try {
         match first {
             .Flow(f) => Outcome.Flow(f),
-            .Thrown(err) => Outcome.Flow(ix.run_handler(param, handler, err)?),
+            .Thrown(err) => {
+                // The step budget may have been exhausted by the throwing
+                // statement; grant the catch handler a bounded grace budget so
+                // `catch (e) { ... }` can run (and rethrow if it wants).
+                if ix.steps >= ix.max_steps { ix.max_steps = ix.steps.saturating_add(1024) }
+                Outcome.Flow(ix.run_handler(param, handler, err)?)
+            },
         }
     } catch {
         JsError.Thrown { value } => if ix.is_yield_signal(value.clone()) {
@@ -75,6 +83,8 @@ fn Interp.exec_try(
             Outcome.Thrown(value)
         },
     }
+    ix.max_steps = saved_max
+    ix.steps = saved_steps
     let flow = Flow.Normal
     let pending: Option<Value> = Option.None
     match after {
@@ -181,6 +191,7 @@ fn Interp.run_for(
         .None => {},
     }
     while true {
+        ix.step()?
         let keep = match cond.clone() {
             .Some(c) => Value.truthy(ix.eval(c)?),
             .None => true,
@@ -231,6 +242,7 @@ fn Interp.exec_for_in(
         ix.iter_keys(target)
     }
     for v in move values {
+        ix.step()?
         let flow = if declare && lexical {
             ix.exec_iteration_binding(name.clone(), v, body.clone())?
         } else {
@@ -276,6 +288,7 @@ fn Interp.exec_destructure(
     init: Option<Expr>,
     from_object: bool,
     lexical: bool,
+    is_const: bool,
     rest: bool,
 ) -> Flow fails { JsError } {
     let v = match init.clone() {
@@ -295,7 +308,11 @@ fn Interp.exec_destructure(
             ix.get_member(v.clone(), key)?
         }
         if lexical {
-            ix.define(names[i].clone(), item)
+            if is_const {
+                ix.define_const(names[i].clone(), item)
+            } else {
+                ix.define(names[i].clone(), item)
+            }
         } else {
             ix.declare_var(names[i].clone(), item)
         }

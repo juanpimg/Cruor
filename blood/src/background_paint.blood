@@ -86,15 +86,22 @@ fn bg_size_tok(t: str) -> bool {
         && t.byte(0) <= 57 && cruor_css.Length.parse(t, 16.0, 16.0).is_some())
 }
 
+// Finds the top-level `/` of `<bg-position> / <bg-size>` (CSS Backgrounds 3
+// §3.11), mirroring cruor_css.split_components' paren/quote state so
+// `url(assets/a.png)` and `url(https://...)` never split the shorthand.
+
 fn bg_parse_shorthand(value: str, font: u64, root: u64) -> BgLayer {
     let l = BgLayer.default()
     let parts = cruor_css.split_css_commas(value)
     if parts.len() == 0 { return l }
     let v = parts[0].clone()
-    let slash = v.find("/") ?? 0xFFFFFFFFFFFFFFFF
-    let head = if slash == 0xFFFFFFFFFFFFFFFF { v.clone() } else { v[0..slash].trim().clone() }
+    let slash = bg_shorthand_slash(v)
     // In `position / size`, only the 1-2 tokens right after '/' are the size.
-    let tail = if slash == 0xFFFFFFFFFFFFFFFF { [] } else { cruor_css.split_components(v[slash + 1..]) }
+    let empty_tail: Vec<str> = []
+    let (head, tail) = match slash {
+        .Some(pos) => (v[0..pos].trim().clone(), cruor_css.split_components(v[pos + 1..])),
+        .None => (v.clone(), empty_tail),
+    }
     let n_size: u64 = if tail.len() >= 2 && bg_size_tok(tail[0]) && bg_size_tok(tail[1]) { 2 }
         else if tail.len() >= 1 && bg_size_tok(tail[0]) { 1 } else { 0 }
     if n_size > 0 {
@@ -207,16 +214,26 @@ fn bg_grad_angle(kind: cruor_css.GradientKind) -> u64 {
     ((((norm.to_i64() % 360 + 360) % 360) + 270) % 360).to_u64()
 }
 
+// Approximate length of the gradient line of a tile in px, matching
+// grad_fill_linear's `w*|dx| + h*|dy|` extent (CSS Images 3 §3.2.1).
+fn bg_grad_extent_px(w: u64, h: u64, angle: u64) -> f32 {
+    let (dx, dy) = grad_direction(angle)
+    ((w * grad_abs(dx) + h * grad_abs(dy)) / 1_000_000).to_f32()
+}
+
 // CSS Images 3 §3.4 stop-position fixup -> GradStop offsets in 0..100.
-fn bg_grad_stops(g: cruor_css.Gradient) -> Vec<GradStop> {
+// Absolute (`px`) stops are converted against the gradient line length
+// `axis_px` rather than a hardcoded 1024 px box.
+pub fn bg_grad_stops_raw(stops: Vec<cruor_css.GradientStop>, axis_px: f32) -> Vec<GradStop> {
     let out: Vec<GradStop> = []
-    let n: u64 = if g.stops.len() > 64 { 64 } else { g.stops.len() }
+    let n: u64 = if stops.len() > 64 { 64 } else { stops.len() }
     if n == 0 { return out }
+    let axis = if axis_px.is_finite() && axis_px > 0.0 { axis_px } else { 1024.0 }
     let offs: Vec<f32> = []
     for i in 0..n {
-        let p = match g.stops[i].position {
+        let p = match stops[i].position {
             .Some(.Percent(v)) => v,
-            .Some(.Px(v)) => v * 100.0 / 1024.0,
+            .Some(.Px(v)) => v * 100.0 / axis,
             _ => -1.0,
         }
         offs.push(p)
@@ -242,21 +259,30 @@ fn bg_grad_stops(g: cruor_css.Gradient) -> Vec<GradStop> {
     let prev: f32 = 0.0
     for i in 0..n {
         prev = std.f32.max(offs[i], prev)
-        let c = g.stops[i].color
+        let c = stops[i].color
         out.push(GradStop.new(prev.to_u64(), Color.rgba(c.r, c.g, c.b, c.a)))
     }
     out
 }
 
+fn bg_grad_stops(g: cruor_css.Gradient, axis_px: f32) -> Vec<GradStop> { bg_grad_stops_raw(g.stops, axis_px) }
+
 // Cascade lookup for background declarations of one element, mirroring
 // compute_one in style_cascade.blood (specificity + inline style last).
+// The 5-arg form keeps the historical 1024x600 viewport for tests;
+// load_images_vp uses the _vp form so @media matches the real viewport.
 pub fn bg_resolve_for_node(d: Dom, rules: Vec<Rule>, node: u64, font: u64, root: u64) -> (Option<BgLayer>, Option<str>, Vec<GradStop>, u64) {
-    if d.kind(node) != .Element { return (.None, .None, [], 0) }
+    let (l, u, s, a, _) = bg_resolve_for_node_vp(d, rules, node, font, root, Viewport.new(1024, 600))
+    (l, u, s, a)
+}
+
+pub fn bg_resolve_for_node_vp(d: Dom, rules: Vec<Rule>, node: u64, font: u64, root: u64, vp: Viewport) -> (Option<BgLayer>, Option<str>, Vec<GradStop>, u64, Vec<cruor_css.GradientStop>) {
+    if d.kind(node) != .Element { return (.None, .None, [], 90, []) }
     let layer: Option<BgLayer> = .None
     let url: Option<str> = .None
     let stops: Vec<GradStop> = []
+    let raw_stops: Vec<cruor_css.GradientStop> = []
     let angle: u64 = 90
-    let vp = Viewport.new(1024, 600)
     let seen = Map.new<str, u64>()
     let decls: Vec<Decl> = []
     for r in rules {
@@ -277,44 +303,43 @@ pub fn bg_resolve_for_node(d: Dom, rules: Vec<Rule>, node: u64, font: u64, root:
             let (u, g) = bg_image_of(bg_image_token(decl.value, decl.name == "background"), font, root)
             url = u
             stops = []
+            raw_stops = []
             angle = 90
             if g is .Some(grad) {
-                stops = bg_grad_stops(grad)
+                // At resolve time no element box exists yet: use the viewport
+                // extent as the fallback gradient line. paint_background_layer
+                // recomputes px stops against the real box via bg_grad_stops_raw.
+                let axis = vp.width.to_f32() + vp.height.to_f32()
+                stops = bg_grad_stops(grad, axis)
+                raw_stops = grad.stops.clone()
                 angle = bg_grad_angle(grad.kind)
             }
         }
     }
-    (layer, url, stops, angle)
+    (layer, url, stops, angle, raw_stops)
 }
-
 // ---------- pure tile geometry (u64 rectangles: x, y, w, h) ----------
-
 fn bg_sat_i64(v: f32) -> i64 {
     if v.is_nan() { return 0 }
     if v >= 9_223_372_036_854_775_807.0 { return 9_223_372_036_854_775_807 }
     if v <= -9_223_372_036_854_775_808.0 { return -9_223_372_036_854_775_808 }
     v.to_i64()
 }
-
 fn bg_to_u64(v: f32) -> u64 {
     if !v.is_finite() || v <= 0.0 { 0 }
     else if v >= 18_446_744_073_709_551_615.0 { std.u64.MAX } else { v.to_u64() }
 }
-
 fn bg_axis_len(l: BgLength, area: f32) -> Option<f32> {
     match l {
-        .Px(px) => .Some(std.f32.max(px, 0.0)), .Percent(pct) => .Some(std.f32.max(area * pct / 100.0, 0.0)),
-        .Auto => .None,
+        .Px(px) => .Some(std.f32.max(px, 0.0)), .Percent(pct) => .Some(std.f32.max(area * pct / 100.0, 0.0)), .Auto => .None,
     }
 }
-
 fn bg_position_off(l: BgLength, area: f32, tile: f32) -> f32 {
     let off = match l {
         .Px(px) => px, .Percent(pct) => (area - tile) * pct / 100.0, .Auto => 0.0,
     }
     if off.is_finite() { off } else { 0.0 }
 }
-
 fn bg_tile_size(area_w: f32, area_h: f32, img_w: u64, img_h: u64, size: BgSize) -> (f32, f32) {
     let iw = img_w.to_f32()
     let ih = img_h.to_f32()
@@ -336,18 +361,13 @@ fn bg_tile_size(area_w: f32, area_h: f32, img_w: u64, img_h: u64, size: BgSize) 
     }
     (iw * scale, ih * scale)
 }
-
 // Clamps a computed whole-tile count into 1..=cap (CSS Backgrounds 3 §2.4).
 fn bg_tile_count(fit: f32, cap: i64) -> i64 {
     let hi = if cap < 1 { 1 } else { cap }
     if !fit.is_finite() || fit >= hi.to_f32() { hi }
     else if fit <= 1.0 { 1 }
-    else {
-        let n = bg_sat_i64(fit)
-        if n < 1 { 1 } else if n > hi { hi } else { n }
-    }
+    else { let n = bg_sat_i64(fit); if n < 1 { 1 } else if n > hi { hi } else { n } }
 }
-
 // Tile origins on one axis whose rectangles intersect the clip interval.
 fn bg_plan_axis(pos_origin: f32, pos_len: f32, clip_origin: f32, clip_len: f32, position: BgLength, tile: f32, repeat: cruor_css.BackgroundRepeatAxis, limit: u64) -> (f32, Vec<f32>) {
     let origins: Vec<f32> = []
@@ -372,12 +392,18 @@ fn bg_plan_axis(pos_origin: f32, pos_len: f32, clip_origin: f32, clip_len: f32, 
             return (tile, origins)
         }
         if repeat == .Space {
+            // CSS Backgrounds 3 §2.4: first and last tiles touch the edges;
+            // with n > 1 the leftover is divided into n-1 interior gaps.
             let n = bg_tile_count((pos_len / tile).floor(), cap)
-            let gap = (pos_len - n.to_f32() * tile) / (n.to_f32() + 1.0)
+            if n == 1 {
+                if base < clip_end && base + tile > clip_origin { origins.push(base) }
+                return (tile, origins)
+            }
+            let gap = (pos_len - n.to_f32() * tile) / (n.to_f32() - 1.0)
             let step = tile + gap
             let i: i64 = 0
             while i < n {
-                let o = pos_origin + gap + i.to_f32() * step
+                let o = pos_origin + i.to_f32() * step
                 if o < clip_end && o + tile > clip_origin { origins.push(o) }
                 i += 1
             }
@@ -408,7 +434,6 @@ fn bg_plan_axis(pos_origin: f32, pos_len: f32, clip_origin: f32, clip_len: f32, 
     } else if base < clip_end && base + tile > clip_origin { origins.push(base) }
     (tile, origins)
 }
-
 fn bg_tiles_for_size(pos: (f32, f32, f32, f32), clip: (f32, f32, f32, f32), tw: f32, th: f32, layer: BgLayer) -> Vec<(u64, u64, u64, u64)> {
     let tiles: Vec<(u64, u64, u64, u64)> = []
     if tw <= 0.0 || th <= 0.0 { return tiles }
@@ -432,7 +457,6 @@ fn bg_tiles_for_size(pos: (f32, f32, f32, f32), clip: (f32, f32, f32, f32), tw: 
     }
     tiles
 }
-
 // Placement rects for one layer, given the border/padding/content boxes.
 pub fn bg_tile_rects_boxes(layer: BgLayer, border_box: (u64, u64, u64, u64), padding_box: (u64, u64, u64, u64), content_box: (u64, u64, u64, u64), img_w: u64, img_h: u64) -> Vec<(u64, u64, u64, u64)> {
     if img_w == 0 || img_h == 0 || border_box.2 == 0 || border_box.3 == 0 { return [] }
@@ -450,7 +474,6 @@ pub fn bg_tile_rects_boxes(layer: BgLayer, border_box: (u64, u64, u64, u64), pad
     } else { bg_tile_size(pos.2, pos.3, img_w, img_h, layer.size) }
     bg_tiles_for_size(pos, clip, tw, th, layer)
 }
-
 // Single-box variant: positioning area and clip both (x, y, w, h).
 pub fn bg_tile_rects(layer: BgLayer, x: u64, y: u64, w: u64, h: u64, img_w: u64, img_h: u64) -> Vec<(u64, u64, u64, u64)> {
     let b = (x, y, w, h)

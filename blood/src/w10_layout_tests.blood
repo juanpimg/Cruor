@@ -1,0 +1,129 @@
+namespace cruor
+
+// Pure regression tests for the W10 layout/paint/resource audit fixes.
+
+test "w10 background shorthand slash inside url" {
+    // CSS Backgrounds 3 §3.11: `/` inside url() must not split position/size.
+    let l = bg_unwrap(apply_bg_decl(.None, "background",
+        "url(assets/a.png) center / cover no-repeat", 16, 16))
+    assert l.has_image
+    assert l.repeat.x == .NoRepeat
+    match l.size {
+        .Cover => {},
+        _ => assert false,
+    }
+    assert bg_pct(l.position.x) == 50.0
+
+    let d = Dom.new()
+    let root = d.add(.Document, "", NO_PARENT)
+    let body = d.add(.Element, "body", root)
+    let div = d.add(.Element, "div", body)
+    d.set_attr(div, "style", "background: url(https://example.com/a.png) center / contain")
+    let (_, url, _, _) = bg_resolve_for_node(d, [], div, 16, 16)
+    match url {
+        .Some(u) => assert u == "https://example.com/a.png",
+        .None => assert false,
+    }
+
+    let compact = bg_unwrap(apply_bg_decl(.None, "background", "url(a.png) center/cover", 16, 16))
+    assert compact.has_image
+    match compact.size {
+        .Cover => {},
+        _ => assert false,
+    }
+}
+
+test "w10 background space edge gaps and single tile position" {
+    // CSS Backgrounds 3 §2.4: first and last tiles touch the positioning edges.
+    let l = BgLayer.default()
+    l.repeat = cruor_css.BackgroundRepeat { x: .Space, y: .NoRepeat }
+    let tiles = bg_tile_rects(l, 0, 0, 100, 100, 30, 20)
+    assert tiles.len() == 3
+    assert bg_tile_eq(tiles[0], 0, 0, 30, 20)
+    assert bg_tile_eq(tiles[1], 35, 0, 30, 20)
+    assert bg_tile_eq(tiles[2], 70, 0, 30, 20)
+
+    // A single space tile honors background-position.
+    let one = BgLayer.default()
+    one.repeat = cruor_css.BackgroundRepeat { x: .Space, y: .NoRepeat }
+    one.position = BgPosition { x: .Percent(100.0), y: .Percent(0.0) }
+    let single = bg_tile_rects(one, 0, 0, 100, 100, 60, 20)
+    assert single.len() == 1
+    assert bg_tile_eq(single[0], 40, 0, 60, 20)
+
+    // Round stretches tiles and ignores background-position.
+    let rnd = BgLayer.default()
+    rnd.repeat = cruor_css.BackgroundRepeat { x: .Round, y: .NoRepeat }
+    rnd.position = BgPosition { x: .Percent(100.0), y: .Percent(0.0) }
+    let rt = bg_tile_rects(rnd, 0, 0, 100, 100, 60, 20)
+    assert rt.len() == 2
+    assert bg_tile_eq(rt[0], 0, 0, 50, 20)
+    assert bg_tile_eq(rt[1], 50, 0, 50, 20)
+}
+
+test "w10 table separate borders use full cell borders" {
+    let d = Dom.new()
+    let root = d.add(.Document, "", NO_PARENT)
+    let tbl = d.add(.Element, "table", root)
+    d.set_attr(tbl, "style", "border-collapse: separate; border-spacing: 4px")
+    let tr = d.add(.Element, "tr", tbl)
+    let td = d.add(.Element, "td", tr)
+    d.set_attr(td, "style", "border: 5px solid #000; padding: 2px")
+    let txt = d.add(.Text, "A", td)
+    let styles = compute_all(d, [])
+    let st = Style.resolve(styles[td], 100)
+    // CSS Tables 3 §4.1: separate = full border, collapsed = shared half.
+    assert cell_border_h(st, true) == 10
+    assert cell_border_h(st, false) == 5
+    assert cell_border_v(st, true) == 10
+    assert cell_border_v(st, false) == 5
+    let cells: Vec<TableCell> = []
+    cells.push(TableCell { node: td, row: 0, col: 0, colspan: 1, rowspan: 1, style: styles[td] })
+    let sep = table_row_heights(d, styles.clone(), cells.clone(), 1, [100], true)
+    let col = table_row_heights(d, styles, cells, 1, [100], false)
+    assert sep[0] == col[0] + 5
+}
+
+test "w10 float exclusions include floats starting inside the box" {
+    let cb = FloatRect { x: 0, y: 0, w: 300, h: 0 }
+    let fc = FloatContext.new(cb)
+    FloatContext.place(mut fc, .Left, 80, 40, 130, .None)
+    FloatContext.set_last_height(mut fc, 40)
+    // Old top <= y rule misses a float beginning at 130 inside [120, 140).
+    let old = float_exclusions_within(fc.floats, cb, 120, fc.bottom, 0, 0)
+    assert old.0 == 0
+    let (left, right) = float_exclusions_in_height(fc.floats, cb, 120, 20, fc.bottom, 0, 0)
+    assert left == 80
+    assert right == 0
+    let (below, _) = float_exclusions_in_height(fc.floats, cb, 170, 20, fc.bottom, 0, 0)
+    assert below == 0
+    assert MAX_PLACEMENT_STEPS <= 64
+}
+
+test "w10 font metric and layout height saturate on huge lengths" {
+    let max = std.u64.MAX
+    assert advance_units(max, 600) == advance_units(4096, 600)
+    assert line_height_face(max, FACE_SANS) == line_height_face(4096, FACE_SANS)
+    assert text_ascent_face(max, FACE_SANS) == text_ascent_face(4096, FACE_SANS)
+    assert text_width_exact("ab", max, FACE_SANS, false) > 0
+    let st = Style.default()
+    st.font_size = max
+    st.line_height_pct = max
+    assert st.line_h() > 0
+    assert st.line_h_fp() > 0
+    let l = Layout.new()
+    l.boxes.push(LayoutBox { node: 0, block: true, inline_box: false, image: false, x: 0, y: 0, width: 1, height: 1, style: Style.default(), text: "", children: [] })
+    l.boxes.push(LayoutBox { node: 0, block: true, inline_box: false, image: false, x: 0, y: max, width: 1, height: max, style: Style.default(), text: "", children: [] })
+    assert Layout.height(l) == max
+}
+
+test "w10 image budget caps total decoded bytes" {
+    let px: Vec<u8> = []
+    for i in 0..16 { px.push(0) }
+    let img = Image { width: 2, height: 2, pixels: px }
+    let (used, kept) = image_with_budget(0, img.clone())
+    assert used == 16
+    assert kept.width == 2
+    let (_, dropped) = image_with_budget(IMAGE_TOTAL_BUDGET - 8, img)
+    assert dropped.width == 0
+}

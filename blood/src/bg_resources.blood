@@ -5,6 +5,24 @@ namespace cruor
 // every resolved path must stay inside the document directory.
 
 const IMPORT_MAX_DEPTH: u64 = 8
+const IMPORT_MAX_BYTES: u64 = 2_097_152
+const IMPORT_MAX_COUNT: u64 = 64
+
+/// Document-wide decoded-bytes budget across <img>, list-style-image and
+/// background images, plus the cap on encoded <img> data: URI length (8 MiB).
+pub const IMAGE_TOTAL_BUDGET: u64 = 33_554_432
+pub const DATA_URI_MAX_LEN: u64 = 8_388_608
+
+/// Account for one decoded image against the document-wide budget.
+/// Returns the updated used bytes and the image (empty when over budget).
+pub fn image_with_budget(used: u64, img: Image) -> (u64, Image) {
+    if img.width == 0 || img.height == 0 { return (used, empty_image()) }
+    let bytes = img.pixels.len()
+    if bytes > IMAGE_TOTAL_BUDGET || used > IMAGE_TOTAL_BUDGET - bytes {
+        return (used, empty_image())
+    }
+    (used + bytes, img.clone())
+}
 
 fn empty_image() -> Image {
     Image { width: 0, height: 0, pixels: [] }
@@ -47,9 +65,10 @@ pub fn base64_decode(s: str) -> Vec<u8> {
     out
 }
 
-/// Two parent levels above the document directory: allows stylesheet-relative
-/// `../../assets/...` while still confining reads well below the filesystem
-/// root (blocking `../../../../etc/passwd` and any absolute path).
+/// Two parent levels above the document directory: widened policy used ONLY
+/// for CSS background images, allowing `../../assets/...` from nested sheets
+/// while blocking `../../../../etc/passwd` and absolute paths. `@import` and
+/// all other reads stay confined to the document directory `root`.
 pub fn resource_root(base: str) -> str {
     if base.len() == 0 || base == "/" { return base.clone() }
     normalize_path(join_path(base, "../../"))
@@ -77,27 +96,45 @@ fn load_image_in(limit: str, dir: str, reference: str) -> Image needs { std.sys.
     try { decode(bytes)? } catch { Bad { .. } => empty_image() }
 }
 
-/// Directories of local `<link rel=stylesheet>` sheets, starting with the
-/// document directory. CSS background URLs resolve against their own sheet's
-/// directory, not the document's.
-pub fn bg_base_dirs(d: Dom, base: str) -> Vec<str> {
+fn bg_add_dir(move dirs: Vec<str>, sd: str) -> Vec<str> {
+    if sd.len() == 0 { return dirs }
+    let seen = false
+    for k in 0..dirs.len() { if dirs[k] == sd { seen = true } }
+    if !seen { dirs.push(sd.clone()) }
+    dirs
+}
+
+// Directories of sheets pulled in by `@import`, recursively (CSS Cascade 4
+// §6.4), so their relative background URLs resolve properly.
+fn bg_dirs_from_imports(move dirs: Vec<str>, root: str, dir: str, css: str, depth: u64) -> Vec<str> needs { std.sys.Fs } {
+    if depth >= IMPORT_MAX_DEPTH || css.len() == 0 { return dirs }
+    let sheet = cruor_css.parse_stylesheet(css)
+    for imp in sheet.imports {
+        let path = resolve_ref_in(root, dir, imp.url)
+        if path.len() == 0 || !path_within(root, path.clone()) { continue }
+        let sd = dir_name(path.clone())
+        dirs = bg_add_dir(move dirs, sd)
+        dirs = bg_dirs_from_imports(move dirs, root, sd, read_text_file(path), depth + 1)
+    }
+    dirs
+}
+
+/// Directories of local `<link rel=stylesheet>` sheets and their `@import`s,
+/// starting with the document directory. CSS background URLs resolve against
+/// their own sheet's directory, not the document's.
+pub fn bg_base_dirs(d: Dom, base: str) -> Vec<str> needs { std.sys.Fs } {
     let dirs: Vec<str> = []
     dirs.push(base.clone())
     let i = 0
     while i < d.len() {
-        if d.kind(i) == .Element && d.tag(i) == "link" {
-            let rel = d.attr(i, "rel") ?? ""
-            if rel.contains("stylesheet") {
-                let href = d.attr(i, "href") ?? ""
-                let f = resolve_ref(base, href)
-                if f.len() > 0 && path_within(base, f.clone()) {
-                    let sd = dir_name(f)
-                    let seen = false
-                    for k in 0..dirs.len() {
-                        if dirs[k] == sd { seen = true }
-                    }
-                    if !seen { dirs.push(sd) }
-                }
+        // Only a real stylesheet link: `rel=alternate stylesheet` is not one.
+        if d.kind(i) == .Element && d.tag(i) == "link" && link_is_stylesheet(d, i) {
+            let href = d.attr(i, "href") ?? ""
+            let f = resolve_ref(base, href)
+            if f.len() > 0 && path_within(base, f.clone()) {
+                let sd = dir_name(f.clone())
+                dirs = bg_add_dir(move dirs, sd)
+                dirs = bg_dirs_from_imports(move dirs, base, sd, read_text_file(f), 0)
             }
         }
         i += 1
@@ -159,36 +196,56 @@ pub fn list_image_url_for_node(d: Dom, rules: Vec<Rule>, node: u64, vp: Viewport
     url
 }
 
-/// Expands `@import` rules of one stylesheet in-place, resolving each imported
-/// URL relative to `dir` and gating on its media query (CSS Cascade 4 §6.4).
-fn expand_imports(css: str, root: str, dir: str, vp: Viewport, depth: u64) -> str needs { std.sys.Fs } {
+struct ImportBudget { read: u64, count: u64 }
+
+/// Expands `@import` rules of one stylesheet, resolving each imported URL
+/// relative to `dir` inside the document `root` and gating on its media query
+/// (CSS Cascade 4 §6.4). Imported sheets are prepended before the importing
+/// sheet's own rules; total read bytes and import count are capped.
+fn expand_imports(css: str, root: str, dir: str, vp: Viewport, depth: u64, mut budget: ImportBudget) -> (str, ImportBudget) needs { std.sys.Fs } {
+    if depth >= IMPORT_MAX_DEPTH || budget.read >= IMPORT_MAX_BYTES || budget.count >= IMPORT_MAX_COUNT {
+        return ("", budget.clone())
+    }
     let sheet = cruor_css.parse_stylesheet(css)
-    let out = css.clone()
-    if depth >= IMPORT_MAX_DEPTH { return out }
     let ctx = cruor_css.MediaContext.with_viewport(vp.width.to_f32(), vp.height.to_f32())
+    let imported = ""
     for imp in sheet.imports {
+        if budget.count >= IMPORT_MAX_COUNT || budget.read >= IMPORT_MAX_BYTES { break }
         if !cruor_css.MediaQueryList.is_empty(imp.media) && !cruor_css.evaluate_media(imp.media, ctx) {
             continue
         }
-        let path = resolve_ref_in(resource_root(root), dir, imp.url)
+        // W1 confinement: @import resolves against the document root, not
+        // resource_root (the widened two-level policy is for backgrounds only).
+        let path = resolve_ref_in(root, dir, imp.url)
         if path.len() == 0 { continue }
         let sub = read_text_file(path)
         if sub.len() == 0 { continue }
-        out.push(expand_imports(sub, root, dir_name(path), vp, depth + 1))
+        let next = budget.read.saturating_add(sub.len())
+        if next > IMPORT_MAX_BYTES { break }
+        budget.read = next
+        budget.count += 1
+        let (expanded, b) = expand_imports(sub, root, dir_name(path), vp, depth + 1, mut budget)
+        budget = b
+        imported.push(expanded)
     }
-    out
+    // CSS Cascade 4 §6.4: imported sheets come before the importing sheet.
+    let out = ""
+    out.push(imported)
+    out.push(css)
+    (out, budget.clone())
 }
 
 /// Concatenates `<style>` and `<link rel=stylesheet>` sheets with `@import`
 /// expansion, preserving document order and confining every read to `root`.
 pub fn load_sheet_with_imports(d: Dom, root: str, vp: Viewport) -> str needs { std.sys.Fs } {
     let out = ""
-    sheet_collect_into(mut out, d, 0, root, vp, 0)
+    let budget = ImportBudget { read: 0, count: 0 }
+    sheet_collect_into(mut out, d, 0, root, vp, 0, mut budget)
     out
 }
 
-fn sheet_collect_into(mut out: str, d: Dom, node: u64, root: str, vp: Viewport, depth: u64) needs { std.sys.Fs } {
-    if depth >= MAX_DOM_DEPTH { return }
+fn sheet_collect_into(mut out: str, d: Dom, node: u64, root: str, vp: Viewport, depth: u64, mut budget: ImportBudget) needs { std.sys.Fs } {
+    if depth >= MAX_DOM_DEPTH || out.len() >= IMPORT_MAX_BYTES { return }
     if d.kind(node) == .Element {
         let tag = d.tag(node)
         if tag == "style" && node_media_applies(d, node, vp) {
@@ -197,21 +254,50 @@ fn sheet_collect_into(mut out: str, d: Dom, node: u64, root: str, vp: Viewport, 
                 let ch = d.child(node, i)
                 if d.kind(ch) == .Text { css.push(d.text(ch)) }
             }
-            out.push(expand_imports(css, root, root, vp, 0))
+            let (expanded, b) = expand_imports(css, root, root, vp, 0, mut budget)
+            budget = b
+            if expanded.len() <= IMPORT_MAX_BYTES - out.len() { out.push(expanded) }
         } else if tag == "link" && link_is_stylesheet(d, node) && link_media_applies(d, node, vp) {
             let href = d.attr(node, "href") ?? ""
             if is_data_uri(href) || is_remote_ref(href) {
-                out.push(expand_imports(load_text(root, href), root, root, vp, 0))
+                let (expanded, b) = expand_imports(load_text(root, href), root, root, vp, 0, mut budget)
+                budget = b
+                if expanded.len() <= IMPORT_MAX_BYTES - out.len() { out.push(expanded) }
             } else {
                 let f = resolve_ref(root, href)
                 if f.len() > 0 && path_within(root, f.clone()) {
                     let css = read_text_file(f.clone())
-                    out.push(expand_imports(css, root, dir_name(f), vp, 0))
+                    let (expanded, b) = expand_imports(css, root, dir_name(f), vp, 0, mut budget)
+                    budget = b
+                    if expanded.len() <= IMPORT_MAX_BYTES - out.len() { out.push(expanded) }
                 }
             }
         }
     }
     for i in 0..d.child_count(node) {
-        sheet_collect_into(mut out, d, d.child(node, i), root, vp, depth + 1)
+        sheet_collect_into(mut out, d, d.child(node, i), root, vp, depth + 1, mut budget)
     }
+}
+
+/// Index of the top-level `/` separating background position/size in a
+/// shorthand, skipping slashes inside `url(...)`, strings and brackets.
+pub fn bg_shorthand_slash(v: str) -> Option<u64> {
+    let depth: u64 = 0
+    let quote: Option<u8> = .None
+    let escaped = false
+    let i: u64 = 0
+    while i < v.len() {
+        let c = v.byte(i)
+        if escaped { escaped = false; i += 1; continue }
+        if quote is .Some(q) {
+            if c == '\\' { escaped = true } else if c == q { quote = .None }
+            i += 1; continue
+        }
+        if c == '"' || c == '\'' { quote = .Some(c) }
+        else if c == '(' || c == '[' { depth += 1 }
+        else if c == ')' || c == ']' { if depth > 0 { depth -= 1 } }
+        else if c == '/' && depth == 0 { return .Some(i) }
+        i += 1
+    }
+    .None
 }

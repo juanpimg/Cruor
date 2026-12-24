@@ -1,0 +1,156 @@
+namespace cruor
+
+// Audit R2 round 2: pure regression tests for the JS/timers/DOM bridge.
+// No capabilities; all checks run on pure interpreters and DOM arenas.
+
+fn w10_attr_by_id(d: Dom, want: str, name: str) -> str {
+    for i in 0..d.len() {
+        if d.kind(i) == .Element {
+            match d.attr(i, "id") {
+                .Some(id) => {
+                    if id == want {
+                        match d.attr(i, name) {
+                            .Some(v) => return v,
+                            .None => return "",
+                        }
+                    }
+                },
+                .None => {},
+            }
+        }
+    }
+    ""
+}
+
+// --- #8 call-depth and step budgets ---------------------------------------
+
+test "w10: infinite recursion throws RangeError" {
+    let ix = js.Interp.new()
+    ix.max_call_depth = 16
+    let _ = ix.run_source("var ok = false; try { (function f(){ return f() })() } catch (e) { ok = e instanceof RangeError }")
+    assert js.Value.truthy(ix.lookup("ok"))
+    assert ix.call_depth == 0
+}
+
+test "w10: infinite loop throws RangeError" {
+    let ix = js.Interp.new()
+    ix.max_steps = 500
+    let _ = ix.run_source("var ok = false; try { while (true) {} } catch (e) { ok = e instanceof RangeError }")
+    assert ix.steps <= 500
+    assert js.Value.truthy(ix.lookup("ok"))
+}
+
+test "w10: budget RangeError in timer callback does not stop remaining timers" {
+    let html = "<html><body><div id='app'></div><script>setTimeout(function () { while (true) {} }, 10); setTimeout(function () { document.getElementById('app').setAttribute('t', 'ok'); }, 10);</script></body></html>"
+    let sh = ScriptHost.from_html(html, 0)
+    let (sh, fired) = sh.run_due(10)
+    assert fired.len() == 2
+    assert w10_attr_by_id(sh.ix.dom, "app", "t") == "ok"
+}
+
+// --- #9 / #22 / #23 / #24 timers and DOMContentLoaded ---------------------
+
+test "w10: fractional timer delay floors to integer ms" {
+    let html = "<html><body><div id='app'></div><script>setTimeout(function () { document.getElementById('app').setAttribute('t', '1'); }, 1.5);</script></body></html>"
+    let sh = ScriptHost.from_html(html, 0)
+    assert ScriptHost.has_timers(sh)
+    let (sh, early) = sh.run_due(0)
+    assert early.len() == 0
+    assert w10_attr_by_id(sh.ix.dom, "app", "t") == ""
+    let (sh, fired) = sh.run_due(1)
+    assert fired.len() == 1
+    assert w10_attr_by_id(sh.ix.dom, "app", "t") == "1"
+}
+
+test "w10: exponent timer delay parses from scientific notation" {
+    let html = "<html><body><div id='app'></div><script>setTimeout(function () { document.getElementById('app').setAttribute('t', '1'); }, 1e12);</script></body></html>"
+    let sh = ScriptHost.from_html(html, 0)
+    assert ScriptHost.has_timers(sh)
+    let (sh1, fired) = sh.run_due(1)
+    assert fired.len() == 0
+    let (sh, fired2) = sh1.run_due(1_000_000_000_000)
+    assert fired2.len() == 1
+    assert w10_attr_by_id(sh.ix.dom, "app", "t") == "1"
+}
+
+test "w10: non-finite timer delay clamps to zero" {
+    let html = "<html><body><div id='app'></div><script>setTimeout(function () { document.getElementById('app').setAttribute('t', '1'); }, Infinity);</script></body></html>"
+    let sh = ScriptHost.from_html(html, 0)
+    let (sh, fired) = sh.run_due(0)
+    assert fired.len() == 1
+    assert w10_attr_by_id(sh.ix.dom, "app", "t") == "1"
+}
+
+test "w10: DOMContentLoaded is dispatched only once per ScriptHost" {
+    let html = "<html><body><div id='app'></div><script>document.addEventListener('DOMContentLoaded', function () { document.getElementById('app').setAttribute('dcl', '1'); });</script></body></html>"
+    let sh = ScriptHost.from_html(html, 0)
+    assert sh.dcl_fired == 1
+    assert sh.dcl_dispatched
+    assert w10_attr_by_id(sh.ix.dom, "app", "dcl") == "1"
+    let sh = sh.dispatch_dom_content_loaded()
+    assert sh.dcl_fired == 1
+    let sh = sh.dispatch_dom_content_loaded()
+    assert sh.dcl_fired == 1
+}
+
+test "w10: document global is const and __timer keys are reserved" {
+    let html = "<html><body><div id='app'></div><script>var ok = false; try { document = {} } catch (e) { ok = e instanceof TypeError } document.getElementById('app').setAttribute('const', String(ok)); try { var document = 1 } catch (e) {} document.addEventListener('__timer|999|10|0|10', function () { document.getElementById('app').setAttribute('evil', '1'); }); setTimeout(function () { document.getElementById('app').setAttribute('ok', '1'); }, 10);</script></body></html>"
+    let sh = ScriptHost.from_html(html, 0)
+    assert w10_attr_by_id(sh.ix.dom, "app", "const") == "true"
+    assert ScriptHost.has_timers(sh)
+    let (sh, fired) = sh.run_due(10)
+    assert fired.len() == 1
+    assert w10_attr_by_id(sh.ix.dom, "app", "evil") == ""
+    assert w10_attr_by_id(sh.ix.dom, "app", "ok") == "1"
+}
+
+// --- #21 malformed scripts and escapes ------------------------------------
+
+test "w10: unterminated strings, templates and invalid escapes are syntax errors" {
+    assert js.parse_error("var s = 'unterminated").is_some()
+    assert js.parse_error("var s = \"unterminated").is_some()
+    assert js.parse_error("var s = `unterminated").is_some()
+    assert js.parse_error("var s = '\\xZZ'").is_some()
+    assert js.parse_error("var s = '\\u12'").is_some()
+    assert js.parse_error("if (true) { var x = 1").is_some()
+    assert js.parse_error("while (true) var x = 1").is_none()
+}
+
+// --- #25 compound bitwise member single evaluation -----------------------
+
+test "w10: compound bitwise assignment evaluates member base once" {
+    assert js.eval_number("var i = 0; var o = [1]; o[i++] |= 2; i") == 1.0
+    assert js.eval_number("var i = 0; var o = [1]; o[i++] |= 2; o[0]") == 3.0
+    assert js.eval_number("var i = 0; var o = [1]; o[i++] &= 3; o[0]") == 1.0
+    assert js.eval_number("var i = 0; var o = [6]; o[i++] ^= 3; i") == 1.0
+}
+
+// --- #26 const destructuring and TDZ --------------------------------------
+
+test "w10: const destructuring binds const with TDZ" {
+    assert js.eval_number("const [a, b] = [1, 2]; a + b") == 3.0
+    assert js.eval_number("const { x, y } = { x: 4, y: 5 }; x + y") == 9.0
+    assert js.eval_bool("const [a] = [1]; try { a = 2 } catch (e) { e instanceof TypeError }")
+    assert js.eval_bool("try { a; const [a] = [1] } catch (e) { e instanceof ReferenceError }")
+    assert js.parse_error("const [a]").is_some()
+}
+
+// --- #8 / #28 DOM growth and document.write caps --------------------------
+
+test "w10: innerHTML nesting is bounded by DOM depth" {
+    let open = "<div>".repeat(400)
+    let close = "</div>".repeat(400)
+    let html = "<html><body><div id='app'></div><script>document.getElementById('app').innerHTML = '${open}x${close}'; document.getElementById('app').setAttribute('d', String(document.getElementsByTagName('div').length));</script></body></html>"
+    let sh = ScriptHost.from_html(html, 0)
+    let n = std.num.parse_u64(w10_attr_by_id(sh.ix.dom, "app", "d")) ?? 0
+    assert n <= 260
+}
+
+test "w10: document.write cumulative bytes are capped at 1 MiB" {
+    let big = "x".repeat(4096)
+    let script = "var big = '${big}'; for (var i = 0; i < 300; i = i + 1) { document.write('<b>' + big + '</b>'); } document.getElementById('app').setAttribute('n', String(document.getElementsByTagName('b').length));"
+    let html = "<html><body><div id='app'></div><script>${script}</script></body></html>"
+    let sh = ScriptHost.from_html(html, 0)
+    let n = std.num.parse_u64(w10_attr_by_id(sh.ix.dom, "app", "n")) ?? 0
+    assert n > 200 && n < 270
+}

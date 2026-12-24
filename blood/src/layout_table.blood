@@ -74,17 +74,18 @@ fn collect_cell_tokens(d: Dom, styles: Vec<Style>, cell: u64, cb_width: u64, mut
     }
 }
 
-// In the collapsing border model a cell border is shared with its neighbour,
-// so one cell contributes half of its horizontal border to a column width.
-fn collapsed_border_h(st: Style) -> u64 {
-    st.border.horizontal() / 2
+// CSS Tables 3 §4.1: in the separate border model a cell owns its entire
+// border; in the collapsing model neighbouring cells share one border, so a
+// cell contributes half of its horizontal border to a column width.
+fn cell_border_h(st: Style, separate: bool) -> u64 {
+    if separate { st.border.horizontal() } else { st.border.horizontal() / 2 }
 }
 
-// Same idea vertically: top and bottom of one cell are two halves of one row
-// line, rounded up so an odd 1 px border still reserves a pixel.
-fn collapsed_border_v(st: Style) -> u64 {
+// Vertically, collapsed top/bottom halves of one row line round up so an odd
+// 1 px border still reserves a pixel; separate borders are full top + bottom.
+fn cell_border_v(st: Style, separate: bool) -> u64 {
     let v = st.border.vertical()
-    if v > 0 { (v + 1) / 2 } else { 0 }
+    if separate { v } else if v > 0 { (v + 1) / 2 } else { 0 }
 }
 
 // Height of the wrapped token stream in `max_w`; mirrors layout_lines' breaks.
@@ -144,20 +145,20 @@ fn table_cells(d: Dom, styles: Vec<Style>, rows: Vec<TableRow>) -> Vec<TableCell
     cells
 }
 
-fn table_column_widths(d: Dom, styles: Vec<Style>, cells: Vec<TableCell>, ncols: u64, target: u64) -> Vec<u64> {
+fn table_column_widths(d: Dom, styles: Vec<Style>, cells: Vec<TableCell>, ncols: u64, target: u64, separate: bool) -> Vec<u64> {
     let pref: Vec<u64> = []
     for _ in 0..ncols { pref.push(0) }
     for cell in cells {
         let cs = Style.resolve(cell.style, target)
         let mw = cell_max_content(d, styles, cell.node, target)
-            + cs.padding.horizontal() + collapsed_border_h(cs)
+            + cs.padding.horizontal() + cell_border_h(cs, separate)
         if cell.colspan == 1 && mw > pref[cell.col] { pref[cell.col] = mw }
     }
     for cell in cells {
         if cell.colspan > 1 {
             let cs = Style.resolve(cell.style, target)
             let mw = cell_max_content(d, styles, cell.node, target)
-                + cs.padding.horizontal() + collapsed_border_h(cs)
+                + cs.padding.horizontal() + cell_border_h(cs, separate)
             let sum: u64 = 0
             for k in 0..cell.colspan { sum += pref[cell.col + k] }
             if mw > sum {
@@ -177,7 +178,7 @@ fn table_column_widths(d: Dom, styles: Vec<Style>, cells: Vec<TableCell>, ncols:
         let extra = target - total
         let acc: u64 = 0
         for k in 0..ncols {
-            let add = extra * pref[k] / total
+            let add = std.u64.saturating_mul(extra, pref[k]) / total
             pref[k] += add
             acc += add
         }
@@ -185,7 +186,7 @@ fn table_column_widths(d: Dom, styles: Vec<Style>, cells: Vec<TableCell>, ncols:
     } else if total > target {
         let acc: u64 = 0
         for k in 0..ncols {
-            let w = pref[k] * target / total
+            let w = std.u64.saturating_mul(pref[k], target) / total
             if w < 20 { w = 20 }
             pref[k] = w
             acc += w
@@ -198,11 +199,11 @@ fn table_column_widths(d: Dom, styles: Vec<Style>, cells: Vec<TableCell>, ncols:
     pref
 }
 
-fn table_row_heights(d: Dom, styles: Vec<Style>, cells: Vec<TableCell>, nrows: u64, cols: Vec<u64>) -> Vec<u64> {
+fn table_row_heights(d: Dom, styles: Vec<Style>, cells: Vec<TableCell>, nrows: u64, cols: Vec<u64>, separate: bool) -> Vec<u64> {
     let heights: Vec<u64> = []
     for _ in 0..nrows { heights.push(0) }
-    // Border-collapse shares one 1 px line between rows, so a bordered cell
-    // adds one vertical border, not top + bottom.
+    // Separate borders reserve top + bottom; collapsed borders share one line
+    // between rows (cell_border_v).
     // rowspan=1 cells size their row directly.
     for cell in cells {
         if cell.rowspan != 1 { continue }
@@ -215,7 +216,7 @@ fn table_row_heights(d: Dom, styles: Vec<Style>, cells: Vec<TableCell>, nrows: u
         let tokens: Vec<Token> = []
         let groups: Vec<Style> = [Style.default()]
         collect_cell_tokens(d, styles, cell.node, inner, mut groups, mut tokens)
-        let border_v = collapsed_border_v(cell.style)
+        let border_v = cell_border_v(cell.style, separate)
         let mut_ch = measure_lines(tokens, inner) + cell.style.padding.vertical() + border_v
         // CSS 2.2 §17.5.3: a cell's `height` is a minimum for its content box.
         if cs.height > 0 {
@@ -236,7 +237,7 @@ fn table_row_heights(d: Dom, styles: Vec<Style>, cells: Vec<TableCell>, nrows: u
         let tokens: Vec<Token> = []
         let groups: Vec<Style> = [Style.default()]
         collect_cell_tokens(d, styles, cell.node, inner, mut groups, mut tokens)
-        let border_v = collapsed_border_v(cell.style)
+        let border_v = cell_border_v(cell.style, separate)
         let ch = measure_lines(tokens, inner) + cell.style.padding.vertical() + border_v
         let last = cell.row + cell.rowspan - 1
         let span: u64 = 0
@@ -263,8 +264,10 @@ fn layout_table(mut l: Layout, d: Dom, styles: Vec<Style>, node: u64, parent_box
     let cells = table_cells(d, styles, rows)
     let ncols: u64 = 1
     for cell in cells { if cell.col + cell.colspan > ncols { ncols = cell.col + cell.colspan } }
-    let cols = table_column_widths(d, styles, cells, ncols, content_w)
-    let heights = table_row_heights(d, styles, cells, rows.len(), cols)
+    // CSS Tables 3 §4.1: border_spacing == 0 is the collapsed border model.
+    let separate = st.border_spacing != 0
+    let cols = table_column_widths(d, styles, cells, ncols, content_w, separate)
+    let heights = table_row_heights(d, styles, cells, rows.len(), cols, separate)
 
     // Caption occupies the top of the table box.
     let caption: u64 = 0xFFFFFFFFFFFFFFFF
@@ -315,7 +318,8 @@ fn layout_table(mut l: Layout, d: Dom, styles: Vec<Style>, node: u64, parent_box
         for k in 0..cell.colspan { cw += cols[cell.col + k] }
         let cs = Style.resolve(cell.style, cw)
         // Border-collapse: the next cell draws the shared edge, so drop the
-        // right/bottom border except at the table's outer edge.
+        // right/bottom border except at the table's outer edge. In the separate
+        // model (gap != 0) every cell keeps all four full borders.
         if gap == 0 {
             if cell.col + cell.colspan < ncols { cs.border.right = 0 }
             if cell.row + cell.rowspan < rows.len() { cs.border.bottom = 0 }

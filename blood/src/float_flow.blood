@@ -8,10 +8,12 @@ namespace cruor
 // its margin-box origin, then calls `FloatContext.set_last_height` with the
 // measured height so later floats and line boxes see the real exclusion.
 
-// A float placement scans every float already in the context (O(F^2)). Past
-// this cap a float is placed at its static position and demoted to in-flow
-// layout, so a hostile document cannot make layout quadratic.
+// A float placement scans every float already in the context. Past
+// MAX_FLOATS_PER_CONTEXT a float is placed at its static position and demoted
+// to in-flow layout; MAX_PLACEMENT_STEPS additionally bounds the vertical
+// search per placement so repeated scans cannot become cubic (audit M8).
 pub const MAX_FLOATS_PER_CONTEXT: u64 = 4096
+pub const MAX_PLACEMENT_STEPS: u64 = 64
 
 @derive(Copy)
 pub struct FloatRect { x: u64, y: u64, w: u64, h: u64 }
@@ -119,7 +121,7 @@ pub fn FloatContext.place(
     let iter: u64 = 0
     loop {
         iter += 1
-        if iter > f.floats.len() + 2 { break }
+        if iter > MAX_PLACEMENT_STEPS || iter > f.floats.len() + 2 { break }
         let left_limit = f.cb.x
         let right_limit = cb_right
         let lowest_bottom: u64 = 0
@@ -172,18 +174,20 @@ pub fn FloatContext.set_last_height(mut f: FloatContext, h: u64) {
     if bottom > f.bottom { f.bottom = bottom }
 }
 
-// Horizontal exclusions at `y`, measured from `cb.x + start_offset` and
-// `cb.x + cb.w - end_offset`. Returns `(left, right)` pixels excluded.
-// A block whose own margin already puts it past a float is not beside it.
-pub fn float_exclusions_within(
+// Horizontal exclusions of the vertical range [y, y + height), measured from
+// `cb.x + start_offset` and `cb.x + cb.w - end_offset` (CSS 2.2 §9.5).
+// A float starting inside the block's first line also excludes it (top < y+height).
+pub fn float_exclusions_in_height(
     floats: Vec<PlacedFloat>,
     cb: FloatRect,
     y: u64,
+    height: u64,
     max_bottom: u64,
     start_offset: u64,
     end_offset: u64,
 ) -> (u64, u64) {
     if floats.len() == 0 || y >= max_bottom { return (0, 0) }
+    let y_end = f_sat_add(y, if height > 0 { height } else { 1 })
     let start = f_sat_add(cb.x, start_offset)
     let end = f_sat_sub(f_sat_add(cb.x, cb.w), end_offset)
     let left: u64 = 0
@@ -191,7 +195,7 @@ pub fn float_exclusions_within(
     for placed in floats {
         let top = placed.margin_box.y
         let bottom = f_sat_add(top, placed.margin_box.h)
-        if top >= f_sat_add(y, 1) || bottom <= y { continue }
+        if top >= y_end || bottom <= y { continue }
         if placed.side == .Left {
             let edge = f_sat_add(placed.margin_box.x, placed.margin_box.w)
             let excluded = f_sat_sub(edge, start)
@@ -208,6 +212,18 @@ pub fn float_exclusions_within(
         else { left = f_sat_sub(left, excess) }
     }
     (left, right)
+}
+
+// Single-line form kept for callers with only a y coordinate (height = 1).
+pub fn float_exclusions_within(
+    floats: Vec<PlacedFloat>,
+    cb: FloatRect,
+    y: u64,
+    max_bottom: u64,
+    start_offset: u64,
+    end_offset: u64,
+) -> (u64, u64) {
+    float_exclusions_in_height(floats, cb, y, 1, max_bottom, start_offset, end_offset)
 }
 
 // `(left, width)` of the interval available at absolute `y`.
@@ -296,7 +312,7 @@ fn float_line_end(
                 i += 1
                 continue
             }
-            advance = run_width(t_text, t_style) + tokens[i].extra
+            advance = f_sat_add(run_width(t_text, t_style), tokens[i].extra)
         }
         if pen > x && f_sat_add(pen, advance) > end_limit { return i }
         pen = f_sat_add(pen, advance)

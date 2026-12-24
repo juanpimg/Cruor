@@ -21,6 +21,7 @@ namespace js
 pub const MAX_TIMERS: u64 = 64
 
 const TIMER_KEY_PREFIX: str = "__timer|"
+const TIMER_MAX_SAFE_MS: u64 = 9_007_199_254_740_992
 
 pub struct TimerEntry {
     pub id: u64,
@@ -43,16 +44,23 @@ fn timer_sat_add(a: u64, b: u64) -> u64 {
     if a > std.u64.MAX - b { std.u64.MAX } else { a + b }
 }
 
+/// Parses a decimal or exponent integer string into a saturated u64.
+/// Audit R2 #24: `String(due)` for large timers uses scientific notation, so
+/// parse_f64 (not parse_u64) is required to recover the due time.
 fn timer_parse_u64(s: str) -> u64 {
-    let parsed: Option<u64> = try {
-        Option.Some(std.num.parse_u64(s)?)
-    } catch {
-        std.Malformed { .. } | std.Overflow { .. } => Option.None,
+    timer_coerce_delay(std.num.parse_f64(s) ?? 0.0)
+}
+
+/// WHATWG HTML §8.1.6: coerce a delay to a non-negative integer millisecond
+/// count (floor for fractional delays, clamp non-finite to 0, saturate large).
+pub fn timer_coerce_delay(n: f64) -> u64 {
+    if !n.is_finite() || n <= 0.0 {
+        return 0
     }
-    match parsed {
-        .Some(v) => v,
-        .None => 0,
+    if n >= 9223372036854775808.0 {
+        return std.u64.MAX
     }
+    std.f64.floor(n).to_u64()
 }
 
 fn timer_key(id: u64, due_ms: u64, repeat: bool, interval_ms: u64) -> str {
@@ -187,24 +195,30 @@ pub fn timer_pending(q: TimerQueue) -> bool {
 // hidden `__timer|id|due|repeat|interval` listener arrays on `document`.
 // The `document` global is created before this runs.
 const TIMERS_BOOTSTRAP: str = r#"
-var __timer_next = 1;
 function __timer_add(fn, delay, repeat) {
   var ms = Number(delay);
-  if (ms < 0 || ms !== ms) { ms = 0; }
+  if (!(ms >= 0) || ms === Infinity) { ms = 0; }
+  else { ms = Math.floor(ms); }
   var ls = document.__listeners;
   var active = 0;
+  var max_id = 0;
   if (ls) {
     for (var k in ls) {
-      if (k.indexOf('__timer|') === 0) { active = active + 1; }
+      if (k.indexOf('__timer|') === 0) {
+        active = active + 1;
+        var parts = k.split('|');
+        var n = Number(parts[1]);
+        if (n > max_id) { max_id = n; }
+      }
     }
   }
-  if (active >= 64) { return 0; }
-  var id = __timer_next;
-  __timer_next = __timer_next + 1;
+  if (active >= 64 || max_id >= 9007199254740991) { return 0; }
+  var id = max_id + 1;
   var due = Number(Date.now()) + ms;
   var kind = '__timer|' + String(id) + '|' + String(due) + '|' + (repeat ? 1 : 0) + '|' + String(ms);
-  document.addEventListener(kind, fn);
-  if (!document.__listeners || !document.__listeners[kind]) { return 0; }
+  if (!ls) { ls = {}; document.__listeners = ls; }
+  ls[kind] = [fn];
+  if (!ls[kind] || ls[kind].length !== 1) { return 0; }
   return id;
 }
 function setTimeout(fn, delay) { return __timer_add(fn, delay, false); }
@@ -222,6 +236,8 @@ function clearInterval(id) { __timer_clear(id); }
 "#
 
 /// Installs the four timer globals on an interpreter with `document` installed.
+/// Audit R2 #23: there is no writable `__timer_next` global; ids are derived
+/// from live timer keys so page scripts cannot hijack the counter.
 pub fn Interp.timers_install(mut ix: Interp) {
     let _ = ix.run_source(TIMERS_BOOTSTRAP)
 }
@@ -251,12 +267,7 @@ fn Interp.timer_new_listeners(mut ix: Interp, doc: u64) -> u64 {
 
 /// Rebuilds the pure TimerQueue from the interpreter's hidden timer state.
 pub fn Interp.timers_collect(ix: Interp) -> TimerQueue {
-    let next = match ix.lookup("__timer_next") {
-        .Number(n) => n.to_u64(),
-        _ => 1,
-    }
-    let start = if next < 1 { 1 } else { next }
-    let q = TimerQueue { entries: [], next_id: start }
+    let q = TimerQueue { entries: [], next_id: 1 }
     let doc = match ix.timer_doc() {
         .Some(h) => h,
         .None => return q,
@@ -268,33 +279,54 @@ pub fn Interp.timers_collect(ix: Interp) -> TimerQueue {
         },
         .None => return q,
     }
+    let seen: Vec<u64> = []
     for prop in ix.heap[listeners].props.clone() {
+        if q.entries.len() >= MAX_TIMERS {
+            break
+        }
         if !prop.key.starts_with(TIMER_KEY_PREFIX) {
             continue
         }
+        // Audit R2 #23: ignore keys whose shape or callback was tampered with.
         let parts = prop.key.split("|")
-        if parts.len() < 5 {
+        if parts.len() != 5 {
             continue
         }
         let id = timer_parse_u64(parts[1])
         let due_ms = timer_parse_u64(parts[2])
-        let repeat = parts[3] == "1"
+        let repeat = parts[3] == "1" || parts[3] == "0"
         let interval_ms = timer_parse_u64(parts[4])
+        if id < 1 || id >= std.u64.MAX || !repeat || due_ms > TIMER_MAX_SAFE_MS {
+            continue
+        }
+        let dup = false
+        for old in seen {
+            if old == id { dup = true }
+        }
+        if dup { continue }
+        seen.push(id)
         let interval = if interval_ms == 0 { 1 } else { interval_ms }
         match prop.value {
             .Obj(a) => {
-                if ix.heap[a].items.len() > 0 {
-                    q.entries.push(TimerEntry {
-                        id,
-                        callback: ix.heap[a].items[0].clone(),
-                        due_ms,
-                        interval_ms: interval,
-                        repeat,
-                    })
+                if ix.heap[a].tag == .Array && ix.heap[a].items.len() == 1 {
+                    let cb = ix.heap[a].items[0].clone()
+                    if is_callable(ix, cb.clone()) {
+                        q.entries.push(TimerEntry {
+                            id,
+                            callback: cb,
+                            due_ms,
+                            interval_ms: interval,
+                            repeat: parts[3] == "1",
+                        })
+                    }
                 }
             },
             _ => {},
         }
+    }
+    let next = q.next_id
+    for e in q.entries {
+        if e.id >= next { q.next_id = e.id + 1 }
     }
     q
 }
@@ -319,7 +351,7 @@ pub fn Interp.timers_store(mut ix: Interp, q: TimerQueue) {
         let key = timer_key(e.id, e.due_ms, e.repeat, e.interval_ms)
         ix.push_prop(listeners, key, Value.Obj(arr))
     }
-    ix.assign("__timer_next", Value.Number(next_id.to_f64()))
+    let _ = next_id
 }
 
 /// Runs every timer due at `now_ms`, in `(due_ms, id)` order. Thrown callback
@@ -334,6 +366,10 @@ pub fn Interp.timers_run_due(mut ix: Interp, now_ms: u64) -> Vec<u64> {
     for id in due {
         match timer_callback(q.clone(), id) {
             .Some(cb) => {
+                // Each timer callback is a fresh task with its own step budget.
+                // Budget RangeErrors are swallowed like other thrown callbacks
+                // so remaining due timers still run (audit R2 #8).
+                ix.steps = 0
                 let outcome: Option<Value> = try {
                     let _ = ix.call(cb, Value.Undefined, [])?
                     Option.None
@@ -356,29 +392,12 @@ pub fn Interp.timers_pending(ix: Interp) -> bool {
 
 // --- DOMContentLoaded ------------------------------------------------------
 
-/// Fires `DOMContentLoaded` on the `document` global (where page scripts
-/// register listeners) and on the arena document wrapper. Returns the number
-/// of listeners invoked. Pure: no capabilities, no panics on thrown listeners.
+/// Fires `DOMContentLoaded` once on the canonical `document` global (where page
+/// scripts register listeners). Audit R2 #22: the arena document wrapper is not
+/// a second dispatch target. Pure: no capabilities, no panics on thrown
+/// listeners. Returns the number of listeners invoked.
 pub fn dispatch_dom_content_loaded(mut ix: Interp, d: cruor.Dom) -> (Interp, u64) {
-    let root = cruor.NO_PARENT
-    let n = cruor.Dom.len(d)
-    for i in 0..n {
-        if cruor.Dom.kind(d, i) == .Document && cruor.Dom.parent(d, i) == cruor.NO_PARENT {
-            root = i
-            break
-        }
-    }
-    if root == cruor.NO_PARENT {
-        for i in 0..n {
-            if cruor.Dom.parent(d, i) == cruor.NO_PARENT {
-                root = i
-                break
-            }
-        }
-    }
-    if root == cruor.NO_PARENT {
-        return (ix.clone(), 0)
-    }
+    let _nodes = cruor.Dom.len(d)
     let fired = 0
     let doc_v = ix.lookup("document")
     match doc_v {
@@ -387,8 +406,5 @@ pub fn dispatch_dom_content_loaded(mut ix: Interp, d: cruor.Dom) -> (Interp, u64
         },
         _ => {},
     }
-    let wrap = ix.dom_wrap(root)
-    fired += ix.dispatch_event_named(wrap, "DOMContentLoaded")
-    ix = ix.clone()
     (ix.clone(), fired)
 }

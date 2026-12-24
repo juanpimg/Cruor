@@ -37,6 +37,13 @@ pub struct Interp {
     // When resuming with throw(e), the yield index to raise at (max = none).
     pub gen_throw_at: u64,
     pub gen_throw_value: Value,
+    // Audit R2 #8: bounded call depth and step budget per top-level evaluation.
+    pub call_depth: u64 = 0,
+    pub max_call_depth: u64 = 256,
+    pub steps: u64 = 0,
+    pub max_steps: u64 = 1_000_000,
+    // Audit R2 #28: cumulative document.write byte budget.
+    pub doc_write_bytes: u64 = 0,
 }
 
 pub enum Flow {
@@ -81,6 +88,11 @@ pub fn Interp.new() -> Interp {
         gen_yielded: [],
         gen_throw_at: std.u64.MAX,
         gen_throw_value: Value.Undefined,
+        call_depth: 0,
+        max_call_depth: 256,
+        steps: 0,
+        max_steps: 1_000_000,
+        doc_write_bytes: 0,
     }
     ix.frames.push(Frame { parent: 0, vars: [], function_scope: true })
     ix.install_globals()
@@ -94,6 +106,16 @@ pub fn Interp.new() -> Interp {
     ix
 }
 
+// Audit R2 #8: charge one step against the budget of the current top-level
+// evaluation. A `while(true){}` or a chain of calls can never hang the shell.
+fn Interp.step(mut ix: Interp) -> () fails { JsError } {
+    if ix.steps >= ix.max_steps {
+        let err = ix.make_error("RangeError", "Maximum step count exceeded")
+        fail JsError.Thrown { value: err }
+    }
+    ix.steps += 1
+}
+
 // Evaluate a whole script; an uncaught throw is recorded in `error` instead of
 // escaping, so host code and tests can inspect it.
 pub fn run(source: str) -> Interp {
@@ -105,6 +127,7 @@ pub fn run_at(source: str, now: f64) -> Interp {
     let ix = Interp.new()
     ix.now = now
     ix.last = Value.Undefined
+    ix.steps = 0
     let tokens = tokenize(source)
     let (stmts, parse_err) = parse_program_checked(tokens)
     match parse_err {
@@ -193,11 +216,21 @@ pub fn eval_bool(source: str) -> bool {
 // --- statements -----------------------------------------------------------
 
 fn Interp.exec(mut ix: Interp, move stmt: Stmt) -> Flow fails { JsError } {
+    ix.step()?
     match move stmt {
         .Empty => Flow.Normal,
         .ExprStmt(e) => {
-            let v = ix.eval(e)?
-            ix.last = v
+            match decode_ast_ext(e.clone()) {
+                // Audit R2 #26: const destructuring encoded via AST extension
+                // (ast.blood is frozen), so TDZ and const semantics apply.
+                .ConstDestructure(names, init, from_object, rest) => {
+                    ix.exec_destructure(names, init, from_object, true, true, rest)?
+                },
+                _ => {
+                    let v = ix.eval(e)?
+                    ix.last = v
+                },
+            }
             Flow.Normal
         },
         .VarGroup(inner) => {
@@ -240,6 +273,7 @@ fn Interp.exec(mut ix: Interp, move stmt: Stmt) -> Flow fails { JsError } {
         },
         .While(cond, body) => {
             while Value.truthy(ix.eval(cond.clone())?) {
+                ix.step()?
                 let flow = ix.exec_block(body.clone())?
                 match move flow {
                     .Normal => {},
@@ -252,6 +286,7 @@ fn Interp.exec(mut ix: Interp, move stmt: Stmt) -> Flow fails { JsError } {
         },
         .DoWhile(body, cond) => {
             while true {
+                ix.step()?
                 let flow = ix.exec_block(body.clone())?
                 match move flow {
                     .Break => break,
@@ -266,7 +301,7 @@ fn Interp.exec(mut ix: Interp, move stmt: Stmt) -> Flow fails { JsError } {
         },
         .For { init, cond, step, body } => ix.exec_for(init, cond, step, body)?,
         .ForIn { name, iterable, body, is_of, declare, lexical } => ix.exec_for_in(name, iterable, body, is_of, declare, lexical)?,
-        .Destructure { names, init, from_object, lexical, rest } => ix.exec_destructure(names, init, from_object, lexical, rest)?,
+        .Destructure { names, init, from_object, lexical, rest } => ix.exec_destructure(names, init, from_object, lexical, false, rest)?,
         .ClassDecl(name, parent, methods) => ix.exec_class(name, parent, methods)?,
         .Switch(subject, cases) => ix.exec_switch(subject, cases)?,
         .Try { block, param, handler, finalizer } => ix.exec_try(block, param, handler, finalizer)?,

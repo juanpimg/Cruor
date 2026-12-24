@@ -96,6 +96,7 @@ pub fn run_browser(start: str) needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, s
         dy_carry: 0.0,
         history_before_pending: History.new(),
         data_dir: with_page.data_dir.clone(),
+        script_host: with_page.script_host,
     }
     let outcome = provide { ui.WindowHost } {
         browser_loop(move state)
@@ -116,11 +117,13 @@ struct Loaded {
     height: u64,
     pixels: Vec<u8>,
     links: Vec<PageLink>,
+    /// Live JS interpreter, kept so `--ui` can run due timers (audit R2 #9).
+    script_host: Option<ScriptHost>,
 }
 
 /// Loads a local document by path; remote navigation goes through
 /// `load_target_cached` so it can use the HTTP cache and cookie jar.
-fn load_target(target: str) -> Loaded needs { std.sys.Fs } {
+fn load_target(target: str) -> Loaded needs { std.sys.Fs, std.sys.Clock } {
     let width: u64 = 1000
     let html = read_document(target.clone())
     if html.len() == 0 {
@@ -130,10 +133,10 @@ fn load_target(target: str) -> Loaded needs { std.sys.Fs } {
             status: "could not read ${target}".clone(),
             title: "Cruor".clone(),
             scripted: false,
-            width: 0, height: 0, pixels: [], links: [],
+            width: 0, height: 0, pixels: [], links: [], script_host: .None,
         }
     }
-    let rendered = render_document(html, width, target.clone())
+    let (rendered, sh) = render_document_hosted(html, width, target.clone(), wall_secs() * 1000)
     Loaded {
         url: target.clone(),
         base: target.clone(),
@@ -144,6 +147,7 @@ fn load_target(target: str) -> Loaded needs { std.sys.Fs } {
         height: rendered.height,
         pixels: rendered.pixels,
         links: rendered.links,
+        script_host: Option.Some(sh),
     }
 }
 
@@ -183,14 +187,14 @@ fn load_target_cached(mut s: State, target: str) -> (State, Loaded) needs { std.
             status: page.error.clone(),
             title: "Cruor".clone(),
             scripted: false,
-            width: 0, height: 0, pixels: [], links: [],
+            width: 0, height: 0, pixels: [], links: [], script_host: .None,
         })
     }
     let base_dir = materialize_base_dir(final_url.clone())
     let d = parse(page.html.clone())
     let base_href = first_base_href(d)
     let _ = materialize_page_remote(d, final_url.clone(), base_href, base_dir.clone(), s.jar.clone(), now)
-    let rendered = render_document(page.html, width, base_dir.clone())
+    let (rendered, sh) = render_document_hosted(page.html, width, base_dir.clone(), now * 1000)
     (s.clone(), Loaded {
         url: final_url.clone(),
         base: base_dir,
@@ -201,15 +205,8 @@ fn load_target_cached(mut s: State, target: str) -> (State, Loaded) needs { std.
         height: rendered.height,
         pixels: rendered.pixels,
         links: rendered.links,
+        script_host: Option.Some(sh),
     })
-}
-
-/// Human status for a finished load: size, link count and inline script result.
-fn load_status(target: str, r: Rendered, status: u64) -> str {
-    let note = if r.script_error.len() > 0 { " · scripts: ${r.script_error}" }
-        else if r.has_scripts { " · ${r.scripts_run} scripts" }
-        else { "" }
-    "loaded ${target} · ${status} · ${r.width}x${r.height} · ${r.links.len()} links${note}".clone()
 }
 
 /// Navigates the window state to `target`, committing history only on success.
@@ -222,9 +219,11 @@ fn navigate(mut s: State, target: str) needs { std.sys.Fs, http.Client, std.sys.
     if loaded.width == 0 && loaded.height == 0 {
         s.status = loaded.status
         s.history = s.history_before_pending.clone()
+        s.script_host = .None
         s.budget = FrameBudget.invalidate(s.budget.clone())
         return
     }
+    s.script_host = loaded.script_host
     s.url = loaded.url.clone()
     s.doc_url = loaded.base.clone()
     s.status = loaded.status
@@ -252,7 +251,7 @@ fn render_to_png(in_path: str, out_path: str, width: u64) needs { std.sys.Fs, ht
     let _ = materialize_remote(d, base.clone())
     let rules = parse_stylesheet(load_sheet_with_imports(d, base.clone(), Viewport.new(width, 600)))
     let styles = compute_all_vp(d, rules, Viewport.new(width, 600))
-    let res = load_images(d, base)
+    let res = load_images_vp(d, base, Viewport.new(width, 600))
     let tree = layout_res(d, styles, width, move res)
     let height = Layout.height(tree)
     let canvas = Canvas.new(width, height)
@@ -268,7 +267,7 @@ fn dump_page(path: str) needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoEr
     let base = effective_base(d, path)
     let rules = parse_stylesheet(load_sheet_with_imports(d, base.clone(), Viewport.new(1024, 600)))
     let styles = compute_all_vp(d, rules, Viewport.new(1024, 600))
-    let res = load_images(d, base)
+    let res = load_images_vp(d, base, Viewport.new(1024, 600))
     let tree = layout_res(d, styles, 1024, move res)
     for i in 0..Layout.box_count(tree) {
         let kind = if Layout.is_block(tree, i) { "B" } else { "T" }
@@ -287,7 +286,7 @@ fn dump_page_online(path: str) needs { std.sys.Fs, std.sys.Stdio, http.Client } 
 fn dump_dom(d: Dom, base: str) needs { std.sys.Fs, std.sys.Stdio } {
     let rules = parse_stylesheet(load_sheet_with_imports(d, base.clone(), Viewport.new(1024, 600)))
     let styles = compute_all_vp(d, rules, Viewport.new(1024, 600))
-    let res = load_images(d, base)
+    let res = load_images_vp(d, base, Viewport.new(1024, 600))
     let tree = layout_res(d, styles, 1024, move res)
     for i in 0..Layout.box_count(tree) {
         let kind = if Layout.is_block(tree, i) { "B" } else { "T" }
@@ -302,7 +301,7 @@ pub fn render_page(in_path: str, width: u64) -> Canvas needs { std.sys.Fs } fail
     let base = effective_base(d, in_path)
     let rules = parse_stylesheet(load_sheet_with_imports(d, base.clone(), Viewport.new(width, 600)))
     let styles = compute_all_vp(d, rules, Viewport.new(width, 600))
-    let res = load_images(d, base)
+    let res = load_images_vp(d, base, Viewport.new(width, 600))
     let tree = layout_res(d, styles, width, move res)
     let height = Layout.height(tree)
     let canvas = Canvas.new(width, height)
@@ -319,7 +318,7 @@ pub fn render_page_online(in_path: str, width: u64) -> Canvas needs { std.sys.Fs
     let _ = materialize_remote(d, base.clone())
     let rules = parse_stylesheet(load_sheet_with_imports(d, base.clone(), Viewport.new(width, 600)))
     let styles = compute_all_vp(d, rules, Viewport.new(width, 600))
-    let res = load_images(d, base)
+    let res = load_images_vp(d, base, Viewport.new(width, 600))
     let tree = layout_res(d, styles, width, move res)
     let height = Layout.height(tree)
     let canvas = Canvas.new(width, height)
@@ -343,6 +342,9 @@ fn browser_loop(move state: State) -> (u8, FrameBudget) needs { ui.WindowHost, s
         r.sh.window(ui.app.MAIN, s.title.clone(), 1000.0, 760.0)
         r.reconcile_windows()
         flush_pending(mut s)
+        // Audit R2 #8/#9: drive due JS timers with the same wall clock used to
+        // start the page; a fired callback repaints and invalidates the frame.
+        tick_script_timers(mut s, wall_secs() * 1000)
         if !opened {
             if !r.is_open(ui.app.MAIN) { clean = true; return (2u8, s.budget.clone()) }
             opened = true

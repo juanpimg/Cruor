@@ -58,9 +58,21 @@ fn content_width_of(st: Style, cb_width: u64) -> u64 {
     let chrome = st.margin.horizontal() + st.padding.horizontal() + st.border.horizontal()
     let w = if chrome < cb_width { cb_width - chrome } else { 0 }
     if st.width > 0 { w = st.width }
-    else if st.width_pct > 0 { w = cb_width * st.width_pct / 100 }
+    else if st.width_pct > 0 { w = std.u64.saturating_mul(cb_width, st.width_pct) / 100 }
     if st.max_width > 0 && w > st.max_width { w = st.max_width }
     w
+}
+
+// Bottom of every box created since `from`, used to measure a laid-out float
+// subtree without double counting its margins.
+fn boxes_bottom(l: Layout, from: u64) -> u64 {
+    let bottom: u64 = 0
+    for i in from..l.boxes.len() {
+        let b = l.boxes[i]
+        let end = std.u64.saturating_add(b.y, b.height)
+        if end > bottom { bottom = end }
+    }
+    bottom
 }
 
 // Left border-box edge. When max-width clamped the content width and both
@@ -70,7 +82,7 @@ fn border_x_of(st: Style, x: u64, cb_width: u64) -> u64 {
     let chrome = st.margin.horizontal() + st.padding.horizontal() + st.border.horizontal()
     let raw = if chrome < cb_width { cb_width - chrome } else { 0 }
     if st.width > 0 { raw = st.width }
-    else if st.width_pct > 0 { raw = cb_width * st.width_pct / 100 }
+    else if st.width_pct > 0 { raw = std.u64.saturating_mul(cb_width, st.width_pct) / 100 }
     let w = raw
     let clamped = false
     if st.max_width > 0 && w > st.max_width {
@@ -97,7 +109,8 @@ fn layout_children_at(mut l: Layout, d: Dom, styles: Vec<Style>, node: u64, pare
     let is_doc = d.kind(node) == .Document
     let collapse_first = !is_doc && pst.border.top == 0 && pst.padding.top == 0
     let collapse_last = !is_doc && pst.border.bottom == 0 && pst.padding.bottom == 0 && resolved_height(pst, cb_height) == 0
-    // Floats share one formatting context with the children of this block.
+    // Floats share one formatting context with the children of this block
+    // (CSS 2.2 §9.5.1); the float's margin box is placed before its subtree.
     let fc = FloatContext.new(FloatRect { x, y, w, h: 0 })
     let pending: u64 = 0
     let first: bool = true
@@ -128,10 +141,11 @@ fn layout_children_at(mut l: Layout, d: Dom, styles: Vec<Style>, node: u64, pare
             let ist = cst
             let f_cb_w = w
             let margin_w: u64 = 0
+            let img_avail: u64 = 0
             let est_h = cst.line_h() + cst.margin.vertical()
             if is_img {
                 if ist.width_pct > 0 {
-                    ist.width = w * ist.width_pct / 100
+                    ist.width = std.u64.saturating_mul(w, ist.width_pct) / 100
                     ist.width_pct = 0
                 }
                 let (iw, ih) = image_target(l, child, ist)
@@ -139,15 +153,16 @@ fn layout_children_at(mut l: Layout, d: Dom, styles: Vec<Style>, node: u64, pare
                 let content_w = if ist.max_width > 0 && raw_w > ist.max_width { ist.max_width } else { raw_w }
                 let chrome = ist.margin.horizontal() + ist.padding.horizontal() + ist.border.horizontal()
                 margin_w = content_w + chrome
+                img_avail = if margin_w > chrome { margin_w - chrome } else { 1 }
                 f_cb_w = content_w + chrome
                 if ih > 0 && iw > 0 {
-                    est_h = ih * content_w / iw + ist.margin.vertical()
+                    est_h = std.u64.saturating_mul(ih, content_w) / iw + ist.margin.vertical()
                 }
             } else {
                 let chrome = cst.margin.horizontal() + cst.padding.horizontal() + cst.border.horizontal()
                 let avail = if chrome < w { w - chrome } else { 0 }
                 let cw = if cst.width > 0 { cst.width }
-                    else if cst.width_pct > 0 { w * cst.width_pct / 100 }
+                    else if cst.width_pct > 0 { std.u64.saturating_mul(w, cst.width_pct) / 100 }
                     else { float_auto_content_w(d, styles, child, avail, w) }
                 let content_w = if cst.max_width > 0 && cw > cst.max_width { cst.max_width } else { cw }
                 f_cb_w = content_w + chrome
@@ -160,21 +175,24 @@ fn layout_children_at(mut l: Layout, d: Dom, styles: Vec<Style>, node: u64, pare
             let by = fy + cst.margin.top
             let end_y: u64 = 0
             if is_img {
-                let (_, ch_h) = layout_image_atom(mut l, d, child, parent_box, fx, by, margin_w, ist)
-                end_y = fy + ch_h
+                // layout_image_atom returns its own margin-inclusive height;
+                // measure the created boxes instead so the bottom margin is
+                // added exactly once, and pass content width (not margin_w).
+                let (_, _) = layout_image_atom(mut l, d, child, parent_box, fx, by, img_avail, ist)
+                end_y = boxes_bottom(l, before) + cst.margin.bottom
             } else {
-                end_y = layout_node(mut l, d, styles, child, parent_box, fx, by, f_cb_w, mut pending_abs, pos_cb, cb_height)
+                end_y = layout_node(mut l, d, styles, child, parent_box, fx, by, f_cb_w, mut pending_abs, pos_cb, cb_height) + cst.margin.bottom
                 if cst.position == .Relative {
                     let (dx, dy) = relative_delta(cst)
                     shift_boxes(mut l, before, dx, dy)
                 }
             }
-            let actual_h = if end_y > fy { end_y - fy + cst.margin.bottom } else { cst.margin.bottom }
+            let actual_h = if end_y > fy { end_y - fy } else { cst.margin.bottom }
             if fc.floats.len() > n_floats {
                 FloatContext.set_last_height(mut fc, actual_h)
             } else {
                 // Budget exhausted: demote this float to an in-flow block.
-                y = end_y + cst.margin.bottom
+                y = end_y
                 pending = 0
                 first = false
                 had_content = true
@@ -199,9 +217,12 @@ fn layout_children_at(mut l: Layout, d: Dom, styles: Vec<Style>, node: u64, pare
             }
             let child_y = y + gap
             // Narrow normal-flow blocks to the interval beside floats whose
-            // margin boxes overlap them (CSS 2.2 §9.5).
-            let (left_ex, right_ex) = float_exclusions_within(
-                fc.floats, fc.cb, child_y, fc.bottom, cst.margin.left, cst.margin.right)
+            // margin boxes overlap the block's vertical extent (CSS 2.2 §9.5).
+            let own_block_h = resolved_height(cst, cb_height)
+                + cst.padding.vertical() + cst.border.vertical()
+            let block_h = if own_block_h > cst.line_h() { own_block_h } else { cst.line_h() }
+            let (left_ex, right_ex) = float_exclusions_in_height(
+                fc.floats, fc.cb, child_y, block_h, fc.bottom, cst.margin.left, cst.margin.right)
             let child_cb_x = x + left_ex
             let child_cb_w = if w > left_ex + right_ex { w - left_ex - right_ex } else { 0 }
             let placed_y = child_y
@@ -333,7 +354,7 @@ fn marker_text(d: Dom, node: u64) -> str {
 // 0 means auto.
 fn resolved_height(st: Style, cb_height: u64) -> u64 {
     if st.height > 0 { st.height }
-    else if st.height_pct > 0 && cb_height > 0 { cb_height * st.height_pct / 100 }
+    else if st.height_pct > 0 && cb_height > 0 { std.u64.saturating_mul(cb_height, st.height_pct) / 100 }
     else { 0 }
 }
 

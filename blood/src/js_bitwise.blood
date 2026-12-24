@@ -5,7 +5,8 @@ namespace js
 //
 // Tags are NUL-prefixed identifier strings. The JS lexer only accepts ASCII
 // letters, digits, `_` and `$` in identifiers, so no script can forge one.
-// Kind bytes: 'b' binary, 'u' unary, 'c' compound assignment, 'k' const decl.
+// Kind bytes: 'b' binary, 'u' unary, 'c' compound assignment, 'k' const decl,
+// 'd' const destructuring.
 // Opcode bytes: '&', '|', '^', 's' (<<), 'S' (>>), 'U' (>>>), '~' (~).
 
 @derive(Copy, Eq)
@@ -16,6 +17,8 @@ pub enum AstExt {
     BitUnary(BitOp, Expr),
     BitCompound(BitOp, AssignTarget, Expr),
     ConstDecl(str, Expr),
+    // names, initializer, from_object, rest (audit R2 #26).
+    ConstDestructure(Vec<str>, Option<Expr>, bool, bool),
     None,
 }
 
@@ -76,6 +79,19 @@ pub fn make_bit_compound(op: BitOp, move target: AssignTarget, move rhs: Expr) -
 
 pub fn make_const_decl(name: str, move init: Expr) -> Expr {
     Expr.Call(Expr.Ident(ext_tag('k', 'k')), [Expr.Str(name.clone()), init])
+}
+
+pub fn make_const_destructure(move name_exprs: Vec<Expr>, move init: Expr, from_object: bool, rest: bool) -> Expr {
+    Expr.Call(Expr.Ident(ext_tag('d', 'k')), [
+        Expr.Array(name_exprs), init, Expr.Bool(from_object), Expr.Bool(rest),
+    ])
+}
+
+pub fn const_destructure_names(e: Expr) -> Vec<str> {
+    match decode_ast_ext(e) {
+        .ConstDestructure(names, _, _, _) => names,
+        _ => [],
+    }
 }
 
 // Read the name bound by a const declaration statement, for TDZ hoisting.
@@ -141,6 +157,36 @@ fn decode_call(tag: str, args: Vec<Expr>) -> AstExt {
     if kind == 'k' && args.len() == 2 {
         match args[0].clone() {
             .Str(name) => return AstExt.ConstDecl(name, args[1].clone()),
+            _ => {},
+        }
+    }
+    if kind == 'd' && args.len() == 4 {
+        match args[0].clone() {
+            .Array(items) => {
+                let names: Vec<str> = []
+                for it in items {
+                    match it {
+                        .Str(n) => {
+                            let piece: view str = n
+                            names.push(piece.to_owned())
+                        },
+                        _ => return AstExt.None,
+                    }
+                }
+                let init: Option<Expr> = match args[1].clone() {
+                    .Undefined => Option.None,
+                    other => Option.Some(other),
+                }
+                let from_object = match args[2].clone() {
+                    .Bool(b) => b,
+                    _ => false,
+                }
+                let rest = match args[3].clone() {
+                    .Bool(b) => b,
+                    _ => false,
+                }
+                return AstExt.ConstDestructure(names, init, from_object, rest)
+            },
             _ => {},
         }
     }
@@ -228,14 +274,35 @@ pub fn Interp.eval_bit_unary(mut ix: Interp, op: BitOp, v: Value) -> Value fails
     Value.Number(js_bitwise_not(x))
 }
 
-fn Interp.eval_bit_target(mut ix: Interp, move target: AssignTarget) -> Value fails { JsError } {
+// Audit R2 #25: resolve a compound-assignment target once so `o[i++] |= 2`
+// evaluates `o` and `i++` a single time (ECMA-262 §13.15.2).
+enum BitTarget {
+    Name(str),
+    Member(Value, Value),
+}
+
+fn Interp.resolve_bit_target(mut ix: Interp, move target: AssignTarget) -> BitTarget fails { JsError } {
+    match target {
+        .Name(n) => BitTarget.Name(n),
+        .Member(obj, key) => {
+            let o = ix.eval(obj)?
+            let k = ix.eval(key)?
+            BitTarget.Member(o, k)
+        },
+    }
+}
+
+fn Interp.bit_target_value(mut ix: Interp, target: BitTarget) -> Value fails { JsError } {
     match target {
         .Name(n) => ix.lookup_checked(n)?,
-        .Member(obj, key) => {
-            let o = ix.eval(obj)?.clone()
-            let k = ix.eval(key)?.clone()
-            ix.get_member(o, k)?
-        },
+        .Member(o, k) => ix.get_member(o, k)?,
+    }
+}
+
+fn Interp.bit_assign(mut ix: Interp, target: BitTarget, move v: Value) -> () fails { JsError } {
+    match target {
+        .Name(n) => ix.assign_checked(n, v)?,
+        .Member(o, k) => ix.set_member(o, k, v)?,
     }
 }
 
@@ -252,10 +319,11 @@ pub fn Interp.eval_ext(mut ix: Interp, e: Expr) -> Option<Value> fails { JsError
             return Option.Some(ix.eval_bit_unary(op, v)?)
         },
         .BitCompound(op, target, rhs) => {
-            let old = ix.eval_bit_target(target.clone())?
+            let resolved = ix.resolve_bit_target(target)?
+            let old = ix.bit_target_value(resolved.clone())?
             let rv = ix.eval(rhs)?
             let nv = ix.eval_bit_binary(op, old, rv)?
-            ix.assign_target(target, nv.clone())?
+            ix.bit_assign(resolved, nv.clone())?
             return Option.Some(nv)
         },
         .ConstDecl(name, init) => {
@@ -263,6 +331,7 @@ pub fn Interp.eval_ext(mut ix: Interp, e: Expr) -> Option<Value> fails { JsError
             ix.define_const(name, v)
             return Option.Some(Value.Undefined)
         },
+        .ConstDestructure(_, _, _, _) => Option.None,
         .None => Option.None,
     }
 }

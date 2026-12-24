@@ -28,6 +28,8 @@ pub struct ScriptHost {
     pub scripts_run: u64,
     pub error: str,
     pub dcl_fired: u64,
+    /// Audit R2 #22: DOMContentLoaded is dispatched at most once per host.
+    pub dcl_dispatched: bool = false,
 }
 
 /// Parses nothing: runs the inline `<script>` elements already in `d` under
@@ -35,7 +37,7 @@ pub struct ScriptHost {
 pub fn ScriptHost.new(move d: Dom, now_ms: u64) -> ScriptHost {
     let out = js.run_scripts_interp(move d, W5_MAX_SCRIPTS, W5_MAX_SCRIPT_BYTES, now_ms)
     let error = if out.errors.len() > 0 { out.errors[0].clone() } else { "" }
-    ScriptHost { ix: out.ix, scripts_run: out.count, error, dcl_fired: 0 }
+    ScriptHost { ix: out.ix, scripts_run: out.count, error, dcl_fired: 0, dcl_dispatched: false }
 }
 
 /// Convenience for hosts that start from raw HTML bytes.
@@ -46,22 +48,29 @@ pub fn ScriptHost.from_html(html: str, now_ms: u64) -> ScriptHost {
 }
 
 /// Fires `DOMContentLoaded` listeners registered on `document`, recording the
-/// number of listeners invoked. Call once after inline scripts finish.
+/// number of listeners invoked. Audit R2 #22: idempotent per ScriptHost.
 pub fn ScriptHost.dispatch_dom_content_loaded(move sh: ScriptHost) -> ScriptHost {
+    if sh.dcl_dispatched { return sh }
     let ix = sh.ix
     let count = sh.scripts_run
     let error = sh.error.clone()
     let dcl_before = sh.dcl_fired
     let d = ix.dom.clone()
     let (ix2, fired) = js.dispatch_dom_content_loaded(mut ix, d)
-    ScriptHost { ix: ix2, scripts_run: count, error, dcl_fired: dcl_before + fired }
+    ScriptHost {
+        ix: ix2,
+        scripts_run: count,
+        error,
+        dcl_fired: dcl_before + fired,
+        dcl_dispatched: true,
+    }
 }
 
 /// Fires all timers due at `now_ms` (ms) in `(due_ms, id)` order and returns
 /// their ids. Repeat timers are rescheduled; one-shots are removed.
 pub fn ScriptHost.run_due(move sh: ScriptHost, now_ms: u64) -> (ScriptHost, Vec<u64>) {
     let fired = sh.ix.timers_run_due(now_ms)
-    (sh.clone(), fired)
+    (sh, fired)
 }
 
 /// Whether any timer callback is still pending (for frame/sleep decisions).
@@ -97,4 +106,63 @@ pub fn run_document_scripts(move d: Dom, html: str) -> (Dom, u64, str) {
     let dom = ix.dom.clone()
     let (ix2, _dcl) = js.dispatch_dom_content_loaded(mut ix, dom)
     (ix2.dom, count, error)
+}
+
+/// Human status for a finished load: size, link count and inline script result.
+pub fn load_status(target: str, r: Rendered, status: u64) -> str {
+    let note = if r.script_error.len() > 0 { " · scripts: ${r.script_error}" }
+        else if r.has_scripts { " · ${r.scripts_run} scripts" }
+        else { "" }
+    "loaded ${target} · ${status} · ${r.width}x${r.height} · ${r.links.len()} links${note}".clone()
+}
+
+/// Runs inline scripts with the host's wall clock, dispatches DOMContentLoaded
+/// once, paints the document and returns both the render and the live host.
+/// Audit R2 #9: keeps the interpreter alive so `--ui` can drive timers.
+pub fn render_document_hosted(html: str, width: u64, base: str, now_ms: u64) -> (Rendered, ScriptHost) needs { std.sys.Fs } {
+    let d = parse(html)
+    let cap = if html.len() < W5_MAX_SCRIPT_BYTES { html.len() } else { W5_MAX_SCRIPT_BYTES }
+    let out = js.run_scripts_interp(move d, W5_MAX_SCRIPTS, cap, now_ms)
+    let count = out.count
+    let error = if out.errors.len() > 0 { out.errors[0].clone() } else { "" }
+    let sh = ScriptHost { ix: out.ix, scripts_run: count, error, dcl_fired: 0, dcl_dispatched: false }
+    let sh = sh.dispatch_dom_content_loaded()
+    let d = sh.ix.dom.clone()
+    let rendered = finish_render(d, width, base, sh.scripts_run, sh.error.clone())
+    (rendered, sh)
+}
+
+/// Repaints the document carried by `s.script_host` after script-driven DOM
+/// mutations (timers, event callbacks) and invalidates the frame budget.
+fn refresh_scripted_document(mut s: State, fired: u64) needs { std.sys.Fs } {
+    let sh = match s.script_host {
+        .Some(x) => x,
+        .None => return,
+    }
+    let d = sh.ix.dom.clone()
+    let width = if s.width > 0 { s.width } else { 1000 }
+    let rendered = finish_render(d, width, s.doc_url.clone(), sh.scripts_run, sh.error.clone())
+    s.width = rendered.width
+    s.height = rendered.height
+    s.pixels = rendered.pixels
+    s.links = rendered.links
+    s.title = rendered.title
+    s.budget = FrameBudget.invalidate(s.budget.clone())
+    s.needs_upload = true
+    s.status = "timers: ${fired}".clone()
+}
+
+/// Drives due timers using `now_ms` and repaints when any callback fired.
+/// Audit R2 #8/#9: uses `ScriptHost.has_timers` to avoid work on idle pages.
+pub fn tick_script_timers(mut s: State, now_ms: u64) needs { std.sys.Fs } {
+    let host = match s.script_host.clone() {
+        .Some(x) => x,
+        .None => return,
+    }
+    if !host.has_timers() { return }
+    let (next, fired) = host.run_due(now_ms)
+    s.script_host = Option.Some(next)
+    if fired.len() > 0 {
+        refresh_scripted_document(mut s, fired.len())
+    }
 }

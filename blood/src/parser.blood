@@ -27,6 +27,15 @@ pub fn parse_program(move tokens: Vec<Token>) -> Vec<Stmt> {
 // Parse, also reporting the first syntax error (None when the program is
 // well formed). Callers that must reject invalid programs use this.
 pub fn parse_program_checked(move tokens: Vec<Token>) -> (Vec<Stmt>, Option<str>) {
+    // Audit R2 #21: the lexer reports unterminated strings and invalid escapes
+    // as an .Eof error token; turn it into a SyntaxError instead of accepting
+    // a truncated program.
+    for i in 0..tokens.len() {
+        if tokens[i].kind == .Eof && tokens[i].text.starts_with(LEX_ERROR_TAG) {
+            let msg = tokens[i].text[LEX_ERROR_TAG.len()..tokens[i].text.len()].clone()
+            return ([], Option.Some(msg))
+        }
+    }
     let p = Parser { tokens, pos: 0, error: Option.None, class_parented: false, no_in: false, in_generator: false }
     let out: Vec<Stmt> = []
     while !p.at_end() && p.error is .None {
@@ -173,11 +182,11 @@ fn Parser.parse_statement(mut p: Parser) -> Stmt {
 
 fn Parser.parse_block(mut p: Parser) -> Vec<Stmt> {
     let out: Vec<Stmt> = []
-    p.eat(.LBrace)
+    p.expect(.LBrace)
     while !p.check(.RBrace) && !p.at_end() {
         out.push(p.parse_statement())
     }
-    p.eat(.RBrace)
+    p.expect(.RBrace)
     out
 }
 
@@ -208,6 +217,22 @@ fn Parser.parse_declarator(mut p: Parser, lexical: bool, is_const: bool) -> Stmt
             Option.Some(p.parse_assignment())
         } else {
             Option.None
+        }
+        if is_const {
+            // Audit R2 #26: const destructuring needs TDZ and const bindings;
+            // ast.blood is frozen so encode it via the AST extension.
+            let value: Expr = match init {
+                .Some(e) => e,
+                .None => {
+                    p.fail("Missing initializer in const declaration")
+                    Expr.Undefined
+                },
+            }
+            let name_exprs: Vec<Expr> = []
+            for n in names {
+                name_exprs.push(Expr.Str(n.clone()))
+            }
+            return Stmt.ExprStmt(js.make_const_destructure(move name_exprs, value, from_object, rest))
         }
         return Stmt.Destructure { names, init, from_object, lexical, rest }
     }
@@ -260,15 +285,15 @@ fn Parser.parse_pattern(mut p: Parser) -> (Vec<str>, bool) {
             p.pos += 1
         }
     }
-    p.eat(close)
+    p.expect(close)
     (names, rest)
 }
 
 fn Parser.parse_if(mut p: Parser) -> Stmt {
     p.pos += 1
-    p.eat(.LParen)
+    p.expect(.LParen)
     let cond = p.parse_expression()
-    p.eat(.RParen)
+    p.expect(.RParen)
     let then_s: Vec<Stmt> = []
     then_s.push(p.parse_statement())
     let else_s: Vec<Stmt> = []
@@ -280,9 +305,9 @@ fn Parser.parse_if(mut p: Parser) -> Stmt {
 
 fn Parser.parse_while(mut p: Parser) -> Stmt {
     p.pos += 1
-    p.eat(.LParen)
+    p.expect(.LParen)
     let cond = p.parse_expression()
-    p.eat(.RParen)
+    p.expect(.RParen)
     let body: Vec<Stmt> = []
     body.push(p.parse_statement())
     Stmt.While(cond, body)
@@ -293,16 +318,16 @@ fn Parser.parse_do_while(mut p: Parser) -> Stmt {
     let body: Vec<Stmt> = []
     body.push(p.parse_statement())
     p.eat_word("while")
-    p.eat(.LParen)
+    p.expect(.LParen)
     let cond = p.parse_expression()
-    p.eat(.RParen)
+    p.expect(.RParen)
     p.finish()
     Stmt.DoWhile(body, cond)
 }
 
 fn Parser.parse_for(mut p: Parser) -> Stmt {
     p.pos += 1
-    p.eat(.LParen)
+    p.expect(.LParen)
     // for ( [var|let|const] name in|of expr ) ...
     let declare = p.word("var") || p.word("let") || p.word("const")
     let lexical = p.word("let") || p.word("const")
@@ -314,7 +339,7 @@ fn Parser.parse_for(mut p: Parser) -> Stmt {
             let is_of = op == "of"
             p.pos = name_at + 2
             let iterable = p.parse_expression()
-            p.eat(.RParen)
+            p.expect(.RParen)
             let body: Vec<Stmt> = []
             body.push(p.parse_statement())
             return Stmt.ForIn { name, iterable, body, is_of, declare, lexical }
@@ -347,7 +372,7 @@ fn Parser.parse_for(mut p: Parser) -> Stmt {
     } else {
         Option.Some(p.parse_expression())
     }
-    p.eat(.RParen)
+    p.expect(.RParen)
     let body: Vec<Stmt> = []
     body.push(p.parse_statement())
     Stmt.For { init, cond, step, body }
@@ -355,19 +380,19 @@ fn Parser.parse_for(mut p: Parser) -> Stmt {
 
 fn Parser.parse_switch(mut p: Parser) -> Stmt {
     p.pos += 1
-    p.eat(.LParen)
+    p.expect(.LParen)
     let subject = p.parse_expression()
-    p.eat(.RParen)
-    p.eat(.LBrace)
+    p.expect(.RParen)
+    p.expect(.LBrace)
     let cases: Vec<SwitchCase> = []
     while !p.check(.RBrace) && !p.at_end() {
         let cond: Option<Expr> = Option.None
         if p.eat_word("case") {
             cond = Option.Some(p.parse_expression())
-            p.eat(.Colon)
+            p.expect(.Colon)
         } else if p.eat_word("default") {
             cond = Option.None
-            p.eat(.Colon)
+            p.expect(.Colon)
         } else {
             p.pos += 1
             continue
@@ -378,7 +403,7 @@ fn Parser.parse_switch(mut p: Parser) -> Stmt {
         }
         cases.push(SwitchCase { cond, body })
     }
-    p.eat(.RBrace)
+    p.expect(.RBrace)
     Stmt.Switch(subject, cases)
 }
 
@@ -394,7 +419,7 @@ fn Parser.parse_try(mut p: Parser) -> Stmt {
                 param = Option.Some(p.text())
                 p.pos += 1
             }
-            p.eat(.RParen)
+            p.expect(.RParen)
         }
         handler = p.parse_block()
     }
