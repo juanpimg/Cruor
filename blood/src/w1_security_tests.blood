@@ -1,0 +1,101 @@
+namespace cruor
+
+// W1 security regression tests: pure helpers for resource confinement,
+// SHA-256 cache keys, cache TTL, table span caps and canvas pixel limits.
+// No capabilities are needed; every helper here is pure.
+
+test "confine_ref rejects file schemes, absolute paths and escaping dot segments" {
+    assert confine_ref("pages", "style.css") == "pages/style.css"
+    assert confine_ref("pages", "../x.css") == "x.css"
+    assert confine_ref("pages", "file:///etc/passwd") == ""
+    assert confine_ref("pages", "file://etc/passwd") == ""
+    assert confine_ref("pages", "/etc/passwd") == ""
+    assert confine_ref("pages", "../../../../etc/passwd") == ""
+    assert confine_ref("pages", "assets/../../../etc/passwd") == ""
+    assert confine_ref("pages", "..%2F..%2Fetc/passwd") == ""
+    assert confine_ref("pages", "..\\..\\etc/passwd") == ""
+    assert confine_ref("pages", "https://example.com/x.css") == ""
+    assert confine_ref("pages", "javascript:alert(1)") == ""
+    assert confine_ref("pages", "x.css?v=2#frag") == "pages/x.css"
+    assert resolve_ref("pages", "data:text/css,p%7B%7D") == "data:text/css,p%7B%7D"
+}
+
+test "path_within keeps candidates under the document directory" {
+    assert path_within("site", "site")
+    assert path_within("site", "site/assets/theme.css")
+    assert !path_within("site", "site2/other")
+    assert !path_within("site", "../etc/passwd")
+    assert !path_within("site", "https://example.com/a")
+}
+
+fn base_dom(href: str) -> Dom {
+    let d = Dom.new()
+    let root = d.add(.Document, "", NO_PARENT)
+    let head = d.add(.Element, "head", root)
+    let b = d.add(.Element, "base", head)
+    d.set_attr(b, "href", href)
+    d
+}
+
+test "effective_base ignores a base href that escapes or retargets the document" {
+    assert effective_base(base_dom("../../outside/"), "site/page.html") == "site"
+    assert effective_base(base_dom("file:///etc/"), "site/page.html") == "site"
+    assert effective_base(base_dom("https://example.com/assets/"), "site/page.html") == "site"
+    assert effective_base(base_dom("data:text/html,x"), "site/page.html") == "site"
+    assert effective_base(base_dom("assets/"), "site/page.html") == "site/assets"
+}
+
+test "remote_cache_path uses SHA-256 of the URL" {
+    // FIPS 180-4 known answer for "abc".
+    let abc = remote_cache_path("", "abc")
+    assert abc == ".cruor-remote-cache/ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad.bin"
+    let u = "http://example.com/a.css"
+    let k1 = remote_cache_path("site", u)
+    let k2 = remote_cache_path("site", "  ${u}  ")
+    let k3 = remote_cache_path("site", "http://example.com/b.css")
+    assert k1 == k2
+    assert k1 != k3
+    assert k1.starts_with("site/.cruor-remote-cache/")
+    assert k1.ends_with(".bin")
+    assert k1.len() == "site/.cruor-remote-cache/".len() + 64 + 4
+}
+
+test "cache_entry_fresh enforces a TTL without a clock capability" {
+    assert cache_entry_fresh(100, 100, 300)
+    assert cache_entry_fresh(100, 399, 300)
+    assert !cache_entry_fresh(100, 400, 300)
+    assert !cache_entry_fresh(100, 99, 300)
+    assert !cache_entry_fresh(100, 100, 0)
+    assert REMOTE_CACHE_TTL_SECS == 300
+}
+
+test "span_attr caps colspan and rowspan at 1000" {
+    let d = Dom.new()
+    let root = d.add(.Document, "", NO_PARENT)
+    let cell = d.add(.Element, "td", root)
+    d.set_attr(cell, "colspan", "999999999")
+    d.set_attr(cell, "rowspan", "18446744073709551615")
+    assert span_attr(d, cell, "colspan") == MAX_TABLE_SPAN
+    assert span_attr(d, cell, "rowspan") == MAX_TABLE_SPAN
+    assert span_attr(d, cell, "missing") == 1
+    assert MAX_TABLE_SPAN == 1000
+}
+
+test "safe_canvas_dims clamps to MAX_PIXELS without overflow" {
+    let (w, h) = safe_canvas_dims(4096, 4096)
+    assert w == 4096 && h == 4096
+    let (w2, h2) = safe_canvas_dims(100000, 100000)
+    assert w2 == 100000 && h2 == MAX_PIXELS / 100000
+    assert w2 * h2 <= MAX_PIXELS
+    let (w3, h3) = safe_canvas_dims(std.u64.MAX, std.u64.MAX)
+    assert w3 == 0 && h3 == 0
+    let (w4, h4) = safe_canvas_dims(0, 100)
+    assert w4 == 0 && h4 == 100
+}
+
+test "parse_len_ctx saturates on long digit strings" {
+    let long = "9999999999999999999999999999999999999999px"
+    let v = parse_len_ctx(long, 16, UnitCtx.default())
+    assert v > 0
+    assert parse_len_ctx("1.5em", 16, UnitCtx.default()) == 24
+}

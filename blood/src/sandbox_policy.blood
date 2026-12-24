@@ -24,6 +24,10 @@ pub const ENV_WRITE_COUNT: str = "CRUOR_SANDBOX_WRITE_COUNT"
 priv const ENV_READ_PREFIX: str = "CRUOR_SANDBOX_READ_"
 priv const ENV_WRITE_PREFIX: str = "CRUOR_SANDBOX_WRITE_"
 
+// Upper bound on the read/write path count decoded from the environment, so an
+// env-derived count cannot drive an unbounded Vec.with_capacity allocation.
+pub const MAX_POLICY_PATHS: u64 = 4096
+
 // Everything a helper needs to know about its isolation, in one owned value.
 @derive(Eq)
 pub struct SandboxPolicy {
@@ -161,8 +165,9 @@ pub fn SandboxPolicy.launch_env(p: SandboxPolicy) -> Vec<(str, str)> {
 pub fn SandboxPolicy.from_launch_env(
     env: [(str, str)],
 ) -> Result<SandboxPolicy, SandboxError> {
-    let .Some(role_value) = lookup(env, ENV_ROLE) else {
-        return .Err(SandboxError.new("no sandbox policy in the environment"))
+    let role_value = match lookup(env, ENV_ROLE)? {
+        .Some(value) => value,
+        .None => return .Err(SandboxError.new("no sandbox policy in the environment")),
     }
     let role = match role_from_str(role_value) {
         .Some(role) => role,
@@ -171,11 +176,11 @@ pub fn SandboxPolicy.from_launch_env(
     // #2390: fail closed. Missing, "0" and unrecognized values deny network.
     // The oracle also warns on stderr for unrecognized values; this decode
     // stays pure (no Stdio service), so the warning is dropped (NOTES.md).
-    let allow_network = match lookup(env, ENV_ALLOW_NETWORK) {
+    let allow_network = match lookup(env, ENV_ALLOW_NETWORK)? {
         .Some(value) => value == "1",
         .None => false,
     }
-    let capabilities = match lookup(env, ENV_CAPABILITIES) {
+    let capabilities = match lookup(env, ENV_CAPABILITIES)? {
         .Some(value) => capabilities_from_str(value)?,
         .None => SandboxCapabilities.NONE,
     }
@@ -193,13 +198,22 @@ pub fn SandboxPolicy.from_process_env() -> Result<SandboxPolicy, SandboxError> n
     SandboxPolicy.from_launch_env(std.sys.Env.vars())
 }
 
-priv fn lookup(env: [(str, str)], key: str) -> Option<str> {
+// Looks up `key` once. Duplicate keys are rejected instead of first-match-wins:
+// an environment carrying shadowed policy entries must fail closed, not grant
+// whatever the parent happened to write first.
+priv fn lookup(env: [(str, str)], key: str) -> Result<Option<str>, SandboxError> {
+    let seen = false
+    let found: Option<str> = .None
     for pair in env {
         if pair.0 == key {
-            return .Some(pair.1.clone())
+            if seen {
+                return .Err(SandboxError.new("duplicate sandbox environment key: $key"))
+            }
+            seen = true
+            found = .Some(pair.1.clone())
         }
     }
-    .None
+    .Ok(found)
 }
 
 priv fn indexed_paths(
@@ -207,7 +221,7 @@ priv fn indexed_paths(
     count_key: str,
     prefix: str,
 ) -> Result<Vec<str>, SandboxError> {
-    let count = match lookup(env, count_key) {
+    let count = match lookup(env, count_key)? {
         .None => 0,
         .Some(value) => {
             let parsed: Option<u64> = try std.num.parse_u64(value)
@@ -217,10 +231,13 @@ priv fn indexed_paths(
             }
         },
     }
+    if count > MAX_POLICY_PATHS {
+        return .Err(SandboxError.new("$count_key exceeds MAX_POLICY_PATHS"))
+    }
     let paths: Vec<str> = Vec.with_capacity(count)
     for index in 0..count {
         let key = "${prefix}${index}"
-        let value = match lookup(env, key) {
+        let value = match lookup(env, key)? {
             .Some(path) => path,
             .None => {
                 return .Err(SandboxError.new("missing $key for the declared $count_key"))

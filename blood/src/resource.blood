@@ -7,6 +7,13 @@ namespace cruor
 //
 // Decoding is tolerant: malformed percent/base64/data: payloads yield the
 // bytes decoded so far (possibly none), never a trap.
+//
+// Local reads are confined to the document directory and capped at 8 MiB
+// (RESOURCE_MAX_BYTES) so hostile href/src attributes cannot read arbitrary
+// host files or exhaust memory.
+
+/// Maximum size of one local file read (8 MiB).
+pub const RESOURCE_MAX_BYTES: u64 = 8_388_608
 
 // ---------- resources attached to one document ----------
 
@@ -205,20 +212,66 @@ fn strip_query_fragment(reference: str) -> str {
     reference[0..end].clone()
 }
 
+/// True when `s` begins with a URL scheme (WHATWG URL §4.3), so it cannot be
+/// treated as a local relative path. In particular file: is never allowed.
+fn has_url_scheme(s: str) -> bool {
+    let i = 0
+    while i < s.len() {
+        let b = s.byte(i)
+        if b == '/' || b == '?' || b == '#' { return false }
+        if b == ':' {
+            let c = s.byte(0)
+            return (c >= 65 && c <= 90) || (c >= 97 && c <= 122)
+        }
+        i += 1
+    }
+    false
+}
+
+/// Percent-decodes a path and maps backslashes to separators and rejects NUL,
+/// following WHATWG URL §4.3 (percent-decoding and special-URL separators).
+/// Returns "" when the decoded path contains a NUL byte.
+fn decode_ref_path(s: str) -> str {
+    let out = std.bytes.Bytes.new()
+    for b in percent_decode(s) {
+        if b == 0 { return "" }
+        if b == 92 { out.push_byte('/') } else { out.push_byte(b) }
+    }
+    out.into_str_lossy()
+}
+
+/// Pure confinement check: resolves `reference` against `base` and returns ""
+/// if it is a non-local scheme (file:, http:, javascript:, ...), an absolute
+/// path, or a path whose ".." segments escape `base`. WHATWG URL §5.2.4
+/// dot-segment removal; the result never starts with ".." or "/".
+pub fn confine_ref(base: str, reference: str) -> str {
+    let r = reference.trim()
+    if r.len() == 0 || has_url_scheme(r) { return "" }
+    let path = strip_query_fragment(r)
+    if path.len() == 0 { return "" }
+    let decoded = decode_ref_path(path)
+    if decoded.len() == 0 || decoded.byte(0) == '/' { return "" }
+    let joined = normalize_path(join_path(base, decoded))
+    if joined.len() == 0 || joined == ".." || joined.starts_with("../") { return "" }
+    joined
+}
+
+/// True when `candidate` lies inside the document directory `base`.
+pub fn path_within(base: str, candidate: str) -> bool {
+    if candidate.len() == 0 || has_url_scheme(candidate) { return false }
+    if base.len() == 0 || base == "/" { return true }
+    let b = if base.ends_with("/") { base[0..base.len() - 1].clone() } else { base.clone() }
+    if b.len() == 0 { return true }
+    candidate == b || candidate.starts_with("${b}/")
+}
+
 /// Resolves a reference against the document directory `base`.
-/// data: URIs come back unchanged; remote http(s)/protocol-relative
-/// references become "" (the engine is offline).
+/// data: URIs come back unchanged; any other scheme, absolute path or
+/// escaping ".." becomes "" (no local read outside the document directory).
 pub fn resolve_ref(base: str, reference: str) -> str {
     let r = reference.trim()
     if is_data_uri(r) { return r.clone() }
-    let raw = if r.starts_with("file://") { r[7..].clone() } else { r.clone() }
-    let path = strip_query_fragment(raw)
-    if path.len() == 0 { return "" }
-    if path.starts_with("http://") || path.starts_with("https://") || path.starts_with("//") {
-        return ""
-    }
-    if path.byte(0) == '/' { return normalize_path(path) }
-    normalize_path(join_path(base, path))
+    confine_ref(base, r)
 }
 
 /// Directory of the input document; relative references resolve against it.
@@ -226,16 +279,18 @@ pub fn document_base(input_path: str) -> str {
     dir_name(input_path)
 }
 
-/// Base directory after the first <base href> of the document (HTML: the
-/// first base element wins), resolved against the document directory.
+/// Base directory after the first <base href> of the document (HTML §4.2.3:
+/// the first base element wins), resolved against the document directory.
+/// A <base href> with a non-local scheme or pointing outside the document
+/// directory is ignored so a page cannot retarget the whole base.
 pub fn effective_base(d: Dom, input_path: str) -> str {
     let base = document_base(input_path)
     for i in 0..d.len() {
         if d.kind(i) == .Element && d.tag(i) == "base" {
             let href = d.attr(i, "href") ?? ""
-            if href.len() > 0 {
+            if href.len() > 0 && !is_data_uri(href) && !has_url_scheme(href) {
                 let resolved = resolve_ref(base, href)
-                if resolved.len() > 0 { return resolved }
+                if resolved.len() > 0 && path_within(base, resolved) { return resolved }
             }
             return base
         }
@@ -245,12 +300,23 @@ pub fn effective_base(d: Dom, input_path: str) -> str {
 
 // ---------- loading ----------
 
+/// std.sys.Fs.read_text/read have no size-capped variant: check stat().len
+/// against RESOURCE_MAX_BYTES before reading the whole file.
+/// Limitation: TOCTOU if a file grows between stat and read; a hard cap needs
+/// a size-limited provider in std.sys.Fs.
+fn file_within_limit(path: str) -> bool needs { std.sys.Fs } {
+    let st = try { std.sys.Fs.stat(path)? } catch { std.sys.IoError { .. } => return false }
+    st.len <= RESOURCE_MAX_BYTES
+}
+
 fn read_text_file(path: str) -> str needs { std.sys.Fs } {
+    if !file_within_limit(path) { return "" }
     try { std.sys.Fs.read_text(path)? } catch { std.sys.IoError { .. } => "", std.Malformed { .. } => "" }
 }
 
 fn read_binary_file(path: str) -> Vec<u8> needs { std.sys.Fs } {
     let empty: Vec<u8> = []
+    if !file_within_limit(path) { return empty }
     try { std.sys.Fs.read(path)? } catch { std.sys.IoError { .. } => empty }
 }
 

@@ -14,6 +14,8 @@ pub const REMOTE_MAX_STYLESHEET_BYTES: u64 = 2_000_000
 pub const REMOTE_MAX_IMAGE_BYTES: u64 = 8_000_000
 pub const REMOTE_MAX_REDIRECTS: u32 = 8
 pub const REMOTE_CACHE_DIR: str = ".cruor-remote-cache"
+/// Heuristic freshness window for cached remote subresources (RFC 9111 §4.2).
+pub const REMOTE_CACHE_TTL_SECS: u64 = 300
 
 /// Whether `reference` addresses a remote http(s) resource.
 pub fn is_remote_ref(reference: str) -> bool {
@@ -21,11 +23,18 @@ pub fn is_remote_ref(reference: str) -> bool {
     r.starts_with("http://") || r.starts_with("https://")
 }
 
-/// Stable cache file for `url` under `base`: same URL, same file.
+/// Stable cache file for `url` under `base`: SHA-256 of the URL (FNV-64 was
+/// trivially collision-prone, allowing one cached file to impersonate another).
 pub fn remote_cache_path(base: str, url: str) -> str {
-    let h = std.hash.Fnv64.new()
-    std.hash.Fnv64.update(mut h, std.bytes.of_str(url.trim()))
-    join_path(join_path(base, REMOTE_CACHE_DIR), "${std.hash.Fnv64.finish(h)}.bin")
+    let digest = std.crypto.sha256(std.bytes.of_str(url.trim()))
+    join_path(join_path(base, REMOTE_CACHE_DIR), "${std.enc.hex_32(digest)}.bin")
+}
+
+/// Pure cache freshness check (RFC 9111 §4.2): `stored_at` and `now` are
+/// seconds since the same epoch. Kept pure so core loaders need no clock
+/// capability; callers with std.sys.Clock can revalidate stale entries.
+pub fn cache_entry_fresh(stored_at: u64, now: u64, ttl: u64) -> bool {
+    now >= stored_at && now - stored_at < ttl
 }
 
 fn remote_timeout() -> http.ClientTimeout {
@@ -72,6 +81,10 @@ fn rel_is_stylesheet(rel: str) -> bool {
     false
 }
 
+/// Existence-only check: core loaders have no std.sys.Clock capability, so
+/// TTL enforcement is delegated to callers using `cache_entry_fresh` on the
+/// entry's mtime (or `std.sys.Fs.remove` to evict stale entries). Read size is
+/// capped by resource.blood's RESOURCE_MAX_BYTES.
 fn is_cached(base: str, reference: str) -> bool needs { std.sys.Fs } {
     try { std.sys.Fs.exists(remote_cache_path(base, reference))? } catch { std.sys.IoError { .. } => false }
 }
