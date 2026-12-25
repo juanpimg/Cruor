@@ -1,0 +1,134 @@
+namespace cruor
+
+// Tests for audit.blood: accessible names, img alt, dead links, WCAG contrast,
+// target size, clean pages, deterministic grouped output and documented caps.
+
+fn audit_kind_count(issues: Vec<AuditIssue>, kind: str) -> u64 {
+    let n: u64 = 0
+    let i: u64 = 0
+    while i < issues.len() {
+        if issues[i].kind == kind { n += 1 }
+        i += 1
+    }
+    n
+}
+
+fn audit_clean_html() -> str {
+    "<html><body><h1>Title</h1><p>Readable text</p><button style=\"display: block; width: 80px; height: 32px\">Save</button><label for=\"q\">Query</label><input id=\"q\" placeholder=\"Search\" style=\"display: block; width: 120px; height: 32px\"><a href=\"/help\" style=\"display: block; width: 80px; height: 32px\">Help</a><img src=\"x.png\" alt=\"Chart\"></body></html>"
+}
+
+test "audit reports unnamed and named interactive elements" {
+    let html = "<html><body><button></button><button aria-label=\"Close\">x</button><button>Save</button><button title=\"Info\">i</button><input type=\"text\"><input type=\"hidden\"><input type=\"text\" placeholder=\"Search\"><label for=\"f\">Name</label><input id=\"f\"></body></html>"
+    let d = parse(html)
+    let styles = compute_all(d, [])
+    let tree = layout(d, styles, 1024)
+    let issues = audit_dom(d, styles, tree)
+    assert audit_kind_count(issues, "unnamed") == 2
+    assert render_audit(issues).contains("unnamed (2)")
+    assert render_audit(issues).contains("<button> has no accessible name")
+    assert render_audit(issues).contains("<input> has no accessible name")
+}
+
+test "audit accepts label[for] and wrapping label as accessible names" {
+    let html = "<html><body><label for=\"a\">Accept</label><input id=\"a\"><label>Browse<input type=\"file\"></label><select aria-label=\"Country\"><option>ES</option></select><textarea title=\"Notes\"></textarea></body></html>"
+    let d = parse(html)
+    let styles = compute_all(d, [])
+    let issues = audit_page(d, styles, 1024)
+    assert audit_kind_count(issues, "unnamed") == 0
+}
+
+test "audit flags missing img alt but allows decorative alt" {
+    let html = "<html><body><img src=\"a.png\"><img src=\"b.png\" alt=\"\"><img src=\"c.png\" alt=\"Logo\"></body></html>"
+    let d = parse(html)
+    let styles = compute_all(d, [])
+    let issues = audit_dom(d, styles, layout(d, styles, 1024))
+    assert audit_kind_count(issues, "missing_alt") == 1
+    assert render_audit(issues).contains("missing_alt (1)")
+    assert render_audit(issues).contains("<img> has no alt attribute")
+}
+
+test "audit flags empty fragment and javascript links" {
+    let html = "<html><body><a href=\"\">Empty</a><a href=\"#\">Top</a><a href=\"  #section  \">Frag</a><a href=\"JAVASCRIPT:alert(1)\">JS</a><a href=\"/ok\">Ok</a></body></html>"
+    let d = parse(html)
+    let styles = compute_all(d, [])
+    let issues = audit_dom(d, styles, layout(d, styles, 1024))
+    assert audit_kind_count(issues, "dead_link") == 4
+    assert render_audit(issues).contains("dead_link (4)")
+}
+
+test "audit checks WCAG contrast at 4.5:1 and 3:1 for large text" {
+    let html = "<html><body><p style=\"color: #eeeeee; background-color: #ffffff\">Faint</p><p style=\"color: #000000\">Black</p><p style=\"color: #888888; font-size: 32px\">Large</p></body></html>"
+    let d = parse(html)
+    let styles = compute_all(d, [])
+    let issues = audit_dom(d, styles, layout(d, styles, 1024))
+    assert audit_kind_count(issues, "hard_to_read") == 1
+    assert render_audit(issues).contains("hard_to_read (1)")
+    assert render_audit(issues).contains("text contrast")
+}
+
+test "audit flags clickable boxes below 24x24" {
+    let html = "<html><body><button style=\"display: block; width: 20px; height: 20px\">A</button><a href=\"/ok\" style=\"display: block; width: 24px; height: 24px\">B</a><button style=\"display: block; width: 40px; height: 10px\">C</button></body></html>"
+    let d = parse(html)
+    let styles = compute_all(d, [])
+    let issues = audit_page(d, styles, 1024)
+    assert audit_kind_count(issues, "small_target") == 2
+    assert render_audit(issues).contains("small_target (2)")
+    assert render_audit(issues).contains("target 20x20 below 24x24")
+    assert render_audit(issues).contains("target 40x10 below 24x24")
+}
+
+test "audit measures plain inline links via their text runs" {
+    let d = parse("<html><body><p><a href=\"/ok\">Hi</a></p></body></html>")
+    let styles = compute_all(d, [])
+    let issues = audit_page(d, styles, 1024)
+    assert audit_kind_count(issues, "small_target") == 1
+}
+
+test "audit of a clean page yields zero issues" {
+    let d = parse(audit_clean_html())
+    let styles = compute_all(d, [])
+    let issues = audit_page(d, styles, 1024)
+    assert audit_count(issues) == 0
+    assert render_audit(issues) == ""
+}
+
+test "render_audit groups by fixed kind order and counts issues" {
+    let issues: Vec<AuditIssue> = []
+    issues.push(AuditIssue { kind: "small_target".clone(), node: 9, message: "small".clone() })
+    issues.push(AuditIssue { kind: "dead_link".clone(), node: 3, message: "dead".clone() })
+    issues.push(AuditIssue { kind: "dead_link".clone(), node: 5, message: "dead2".clone() })
+    assert audit_count(issues) == 3
+    let text = render_audit(issues)
+    assert text.contains("dead_link (2)")
+    assert text.contains("small_target (1)")
+    let d_pos = text.find("dead_link (2)") ?? 0
+    let s_pos = text.find("small_target (1)") ?? 0
+    assert d_pos < s_pos
+    assert text == render_audit(issues)
+}
+
+test "shortcut: issue cap truncates deterministically" {
+    let d = Dom.new()
+    let root = d.add(.Document, "", NO_PARENT)
+    let body = d.add(.Element, "body", root)
+    let i: u64 = 0
+    while i < 8192 {
+        d.add(.Element, "img", body)
+        i += 1
+    }
+    let styles: Vec<Style> = []
+    let issues = audit_dom(d, styles, Layout.new())
+    assert issues.len() == AUDIT_MAX_ISSUES
+    assert audit_count(issues) == AUDIT_MAX_ISSUES
+    assert issues[issues.len() - 1].kind == "truncated"
+    assert render_audit(issues).contains("truncated (1)")
+}
+
+test "shortcut: covered and cut_off are not computed without hit regions" {
+    let html = "<html><body><div style=\"position: relative; width: 100px; height: 100px\"><button style=\"display: block; width: 40px; height: 40px\">A</button><div style=\"position: absolute; left: 0; top: 0; width: 100px; height: 100px\"></div></div></body></html>"
+    let d = parse(html)
+    let styles = compute_all(d, [])
+    let issues = audit_page(d, styles, 1024)
+    assert audit_kind_count(issues, "covered") == 0
+    assert audit_kind_count(issues, "cut_off") == 0
+}

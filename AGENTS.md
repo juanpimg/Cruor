@@ -107,6 +107,12 @@ Prohibiciones clave:
 5. Cambios visuales: golden PNG byte-idéntico salvo decisión explícita con
    md5 antiguo y nuevo en el commit.
 
+**Atajos conocidos (`// shortcut:`)**: todo límite o hueco deliberado se marca
+junto al código con `// shortcut: <límite>, <cuándo subir>`: el límite ha de ser
+medible y la condición concreta (p. ej. `// shortcut: atlas 16 px sin kerning,
+subir con P2.1 fuentes vectoriales`). Un comentario sin límite ni condición no
+documenta nada; cada shortcut nuevo lleva un test que fija el límite observable.
+
 ## 6. Verificación antes de reportar éxito (pega la salida)
     cd blood
     tools/blood1 check
@@ -114,7 +120,7 @@ Prohibiciones clave:
     tools/blood1 build -o out
     tools/check_sizes.sh ../blood/src
     python3 ../tools/check_docs_links.py
-    python3 ../tools/check_no_compile_gates.py   # gates puros Python; 43/43 activos, 14 históricos (#30)
+    python3 ../tools/check_no_compile_gates.py   # gates puros Python; 43/43 activos, 17 históricos (#30)
 Cero advertencias. Reporta cada comando con su código de salida. Nunca digas
 "verde" sin salida pegada. Desde `cd blood`, los scripts Python de la raíz del
 repo se invocan con `../tools/...` (no existen en `blood/tools/`).
@@ -152,7 +158,7 @@ caché/cookies/frames, usa los probes `--cache-probe` y `--frame-probe` de
 - Si el arreglo cruza capas, requiere PR de arquitectura y actualización del
   DAG (§3); no lo agrupes con otros cambios.
 - Con el disco justo, `python3 ../tools/check_no_compile_gates.py` ejecuta los
-  gates puros Python sin invocar `tools/blood1` (43/43 activos en verde; los 14
+  gates puros Python sin invocar `tools/blood1` (43/43 activos en verde; los 17
   gates históricos de Rust están excluidos en `HISTORICAL_GATES`, #30).
 
 ## 9. Recursos de Blood (todos los agentes)

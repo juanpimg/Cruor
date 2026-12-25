@@ -1,0 +1,394 @@
+namespace cruor
+
+// Agent step runner over the pure engine pipeline in-process.
+// Keeps `ScriptHost` (and therefore `js.Interp`, DOM wrappers, listeners,
+// globals and timers) alive across steps so `eval`, `click`, `fill`, `press`
+// and `wait` mutate one persistent JS/DOM context. Each step yields a compact
+// Snapshot diff (`+/-/~/!`) via snapshot.blood.
+//
+// shortcut: `wait` advances a virtual clock with no real sleep and fires due
+// JS timers; press key events target `document` (not the focused node), and
+// coordinate clicks hit the smallest element box (fallback: nearest element
+// ancestor or first element) without z-index/transparency; subir con P1.4
+// audit.blood y P1.5 eventos de teclado al DOM.
+
+pub struct AgentSession {
+    pub st: State,
+    pub host: Option<ScriptHost>,
+    pub snap: Snapshot,
+    pub prev: Snapshot,
+    pub now_ms: u64,
+    pub failed: bool,
+}
+
+pub fn AgentSession.new(move st: State) -> AgentSession {
+    AgentSession {
+        st: move st, host: .None, snap: Snapshot.new(), prev: Snapshot.new(),
+        now_ms: 0, failed: false,
+    }
+}
+
+fn agent_host_with_ix(move host: ScriptHost, move ix: js.Interp) -> ScriptHost {
+    host.ix = move ix
+    host
+}
+
+fn agent_set_failed(move s: AgentSession) -> AgentSession {
+    s.failed = true
+    s
+}
+
+fn agent_dom_of(s: AgentSession) -> Dom {
+    match s.host.clone() {
+        .Some(h) => h.ix.dom.clone(),
+        .None => parse(""),
+    }
+}
+
+// First element of the document, used when no laid-out box covers a coordinate.
+fn agent_first_element(d: Dom) -> Option<u64> {
+    for i in 0..d.len() {
+        if d.kind(i) == .Element { return .Some(i) }
+    }
+    .None
+}
+
+fn agent_nearest_element(d: Dom, mut node: u64) -> Option<u64> {
+    let guard: u64 = 0
+    while node != NO_PARENT && node < d.len() && guard < 256 {
+        if d.kind(node) == .Element { return .Some(node) }
+        node = d.parent(node)
+        guard += 1
+    }
+    agent_first_element(d)
+}
+
+/// Smallest element box containing `(x, y)` under the standard layout pipeline.
+/// shortcut: no z-index/transparency; when no element box covers the point,
+/// resolve to the nearest element ancestor, else the first element in the DOM;
+/// subir con P1.4 audit.blood y display_hit_test.blood.
+fn agent_hit_test(d: Dom, x: u64, y: u64) -> Option<u64> needs { std.sys.Fs } {
+    let rules = parse_stylesheet(load_sheet_with_imports(d.clone(), ".", Viewport.new(1000, 600)))
+    let styles = compute_all_vp(d.clone(), rules, Viewport.new(1000, 600))
+    let res = load_images_vp(d.clone(), ".", Viewport.new(1000, 600))
+    let tree = layout_res(d.clone(), styles, 1000, move res)
+    let best: u64 = NO_PARENT
+    let best_area: u64 = std.u64.MAX
+    let fallback: u64 = NO_PARENT
+    let fallback_area: u64 = std.u64.MAX
+    for i in 0..Layout.box_count(tree) {
+        let bx = Layout.x(tree, i)
+        let by = Layout.y(tree, i)
+        let bw = Layout.width(tree, i)
+        let bh = Layout.height_at(tree, i)
+        if x >= bx && x < std.u64.saturating_add(bx, bw)
+            && y >= by && y < std.u64.saturating_add(by, bh) {
+            let node = Layout.node_at(tree, i)
+            if node >= d.len() { continue }
+            let area = std.u64.saturating_mul(bw, bh)
+            if d.kind(node) == .Element {
+                if area < best_area {
+                    best = node
+                    best_area = area
+                }
+            } else if area < fallback_area {
+                fallback = node
+                fallback_area = area
+            }
+        }
+    }
+    if best != NO_PARENT { return .Some(best) }
+    if fallback != NO_PARENT { return agent_nearest_element(d, mut fallback) }
+    agent_first_element(d)
+}
+
+/// Resolves `eN`, `text=...` or a CSS selector to a DOM node id (pure).
+pub fn agent_resolve_simple(s: AgentSession, target: str) -> Option<u64> {
+    if target.starts_with("e") && target.len() > 1 {
+        let num = std.num.parse_u64(target[1..target.len()].clone()) ?? 0
+        match snap_entry_by_ref(s.snap.clone(), num) {
+            .Some(e) => return .Some(e.node),
+            .None => {},
+        }
+    }
+    if target.starts_with("text=") {
+        let needle = target[5..target.len()].clone()
+        let entries = s.snap.entries
+        for i in 0..entries.len() {
+            if entries[i].name == needle { return .Some(entries[i].node) }
+        }
+        for i in 0..entries.len() {
+            if entries[i].name.contains(needle.clone()) || entries[i].value.contains(needle.clone()) {
+                return .Some(entries[i].node)
+            }
+        }
+        return .None
+    }
+    let sels = parse_query(target.clone())
+    let d = agent_dom_of(s)
+    for i in 0..d.len() {
+        if d.kind(i) == .Element && query_matches(sels.clone(), d, i) {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+/// Resolves `eN`, `text=...`, `x,y` or a CSS selector to a DOM node id.
+pub fn agent_resolve_target(s: AgentSession, target: str) -> Option<u64> needs { std.sys.Fs } {
+    let parts = target.split(",")
+    if parts.len() >= 2 {
+        let x = std.num.parse_u64(parts[0].trim().clone()) ?? std.u64.MAX
+        let y = std.num.parse_u64(parts[1].trim().clone()) ?? std.u64.MAX
+        if x < std.u64.MAX && y < std.u64.MAX {
+            return agent_hit_test(agent_dom_of(s), x, y)
+        }
+    }
+    agent_resolve_simple(s, target)
+}
+
+fn agent_set_focus_node(move s: AgentSession, node: u64) -> AgentSession {
+    let i = 0
+    while i < s.snap.entries.len() {
+        if s.snap.entries[i].node == node {
+            let r = s.snap.entries[i].ref_num
+            s.snap = snapshot_with_focus_ref(s.snap.clone(), r)
+            break
+        }
+        i += 1
+    }
+    s
+}
+
+/// Re-snapshots the live DOM and computes the delta against the previous step.
+fn agent_finish_step(
+    move s: AgentSession, cmd: str, error: str, result: str, want_snapshot: bool,
+) -> (AgentSession, StepOutcome) {
+    let d = agent_dom_of(s)
+    let next = snapshot_dom(d, s.snap.clone())
+    let notes: Vec<str> = []
+    if error.len() > 0 { notes.push(error.clone()) }
+    let lines = diff_with_notes(s.prev.clone(), next.clone(), notes)
+    let snap_text = if want_snapshot { render_snapshot(next.clone()) } else { "" }
+    s.prev = next.clone()
+    s.snap = next
+    let out = StepOutcome {
+        cmd: cmd.clone(), ok: error.len() == 0, diff: render_diff(lines),
+        snapshot: snap_text, result: result.clone(), error: error.clone(),
+    }
+    (s, out)
+}
+
+/// Evaluates `source` in the existing global scope; returns `(ix, result, error)`.
+fn agent_eval_ix(move ix: js.Interp, source: str) -> (js.Interp, str, str) {
+    let thrown = ix.run_source(source)
+    match thrown {
+        .Some(e) => {
+            let msg = ix.inspect(e)
+            (ix, "", msg)
+        }
+        .None => {
+            let val = ix.inspect(ix.last)
+            (ix, val, "")
+        }
+    }
+}
+
+fn agent_click_ix(move ix: js.Interp, node: u64) -> (js.Interp, str) {
+    let target = ix.dom_wrap(node)
+    let thrown: Option<js.Value> = try {
+        let _ = ix.dom_click(target)?
+        Option.None
+    } catch {
+        js.JsError.Thrown { value: e } => Option.Some(e),
+    }
+    match thrown {
+        .Some(e) => {
+            let msg = "click: ${ix.inspect(e)}"
+            (ix, msg)
+        }
+        .None => (ix, ""),
+    }
+}
+
+fn agent_fill_ix(move ix: js.Interp, node: u64, text: str) -> js.Interp {
+    let tag = cruor.Dom.tag(ix.dom, node)
+    if tag == "textarea" {
+        cruor.Dom.remove_children(mut ix.dom, node)
+        if text.len() > 0 {
+            let _ = cruor.Dom.add_text(mut ix.dom, text.clone(), node)
+        }
+    } else {
+        cruor.Dom.put_attr(mut ix.dom, node, "value", text.clone())
+    }
+    let target = ix.dom_wrap(node)
+    let _ = ix.dispatch_event_named(target.clone(), "input")
+    let _ = ix.dispatch_event_named(target, "change")
+    ix
+}
+
+fn agent_press_ix(move ix: js.Interp, key: str, activated: Option<u64>) -> js.Interp {
+    let q = agent_json_quote(key)
+    let src = "var __cruor_ev = {type: \"keydown\", key: ${q}}; document.dispatchEvent(__cruor_ev);"
+    if key.len() == 1 {
+        src.push(" var __cruor_kp = {type: \"keypress\", key: ${q}}; document.dispatchEvent(__cruor_kp);")
+    }
+    src.push(" var __cruor_up = {type: \"keyup\", key: ${q}}; document.dispatchEvent(__cruor_up);")
+    let _ = ix.run_source(src)
+    match activated {
+        .Some(node) => {
+            let (next, _err) = agent_click_ix(move ix, node)
+            next
+        }
+        .None => ix,
+    }
+}
+
+/// Pure step execution (everything except `open`). No capabilities.
+pub fn agent_dom_step(move s: AgentSession, step: AgentStep) -> (AgentSession, StepOutcome) {
+    if step.cmd == .Bad {
+        return agent_finish_step(move s, "bad", step.error.clone(), "", false)
+    }
+    if step.cmd == .Open {
+        return agent_finish_step(move s, "bad", "open needs the shell", "", false)
+    }
+    if s.host.is_none() {
+        return agent_finish_step(move s, agent_cmd_word(step.cmd), "no document open", "", false)
+    }
+    let cmd = agent_cmd_word(step.cmd)
+    match step.cmd {
+        .Snapshot => {
+            agent_finish_step(move s, cmd, "", "", true)
+        }
+        .Click => {
+            match agent_resolve_simple(s, step.arg1.clone()) {
+                .None => agent_finish_step(move s, cmd, "target not found: ${step.arg1}", "", false),
+                .Some(node) => {
+                    let host = match s.host.clone() {
+                        .Some(h) => h,
+                        .None => return agent_finish_step(move s, cmd, "no document open", "", false),
+                    }
+                    let ix = host.ix.clone()
+                    let (ix2, err) = agent_click_ix(move ix, node)
+                    s.host = Option.Some(agent_host_with_ix(move host, move ix2))
+                    let s2 = agent_set_focus_node(move s, node)
+                    agent_finish_step(move s2, cmd, err, "", false)
+                }
+            }
+        }
+        .Fill => {
+            match agent_resolve_simple(s, step.arg1.clone()) {
+                .None => agent_finish_step(move s, cmd, "target not found: ${step.arg1}", "", false),
+                .Some(node) => {
+                    let host = match s.host.clone() {
+                        .Some(h) => h,
+                        .None => return agent_finish_step(move s, cmd, "no document open", "", false),
+                    }
+                    let ix = host.ix.clone()
+                    let ix2 = agent_fill_ix(move ix, node, step.arg2.clone())
+                    s.host = Option.Some(agent_host_with_ix(move host, move ix2))
+                    let s2 = agent_set_focus_node(move s, node)
+                    agent_finish_step(move s2, cmd, "", "", false)
+                }
+            }
+        }
+        .Press => {
+            let host = match s.host.clone() {
+                .Some(h) => h,
+                .None => return agent_finish_step(move s, cmd, "no document open", "", false),
+            }
+            let activated: Option<u64> = if step.arg1 == "Enter" || step.arg1 == " " {
+                match snap_entry_by_ref(s.snap.clone(), s.snap.focus_ref) {
+                    .Some(e) => {
+                        let d = agent_dom_of(s)
+                        let tag = d.tag(e.node)
+                        if tag == "button" || tag == "a" || tag == "input" {
+                            .Some(e.node)
+                        } else { .None }
+                    }
+                    .None => .None,
+                }
+            } else { .None }
+            let ix = host.ix.clone()
+            let ix2 = agent_press_ix(move ix, step.arg1.clone(), activated)
+            s.host = Option.Some(agent_host_with_ix(move host, move ix2))
+            agent_finish_step(move s, cmd, "", "", false)
+        }
+        .Eval => {
+            let host = match s.host.clone() {
+                .Some(h) => h,
+                .None => return agent_finish_step(move s, cmd, "no document open", "", false),
+            }
+            let ix = host.ix.clone()
+            let (ix2, result, err) = agent_eval_ix(move ix, step.arg1.clone())
+            s.host = Option.Some(agent_host_with_ix(move host, move ix2))
+            agent_finish_step(move s, cmd, err, result, false)
+        }
+        .Wait => {
+            let host = match s.host.clone() {
+                .Some(h) => h,
+                .None => return agent_finish_step(move s, cmd, "no document open", "", false),
+            }
+            // shortcut: virtual clock, no wall sleep; raise with real async timers (P3.3).
+            let ms = std.num.parse_u64(step.arg1.trim().clone()) ?? 0
+            s.now_ms += ms
+            let (next_host, _fired) = host.run_due(s.now_ms)
+            s.host = Option.Some(next_host)
+            agent_finish_step(move s, cmd, "", "", false)
+        }
+        .Open => {
+            agent_finish_step(move s, cmd, "open needs the shell", "", false)
+        }
+        .Bad => {
+            agent_finish_step(move s, "bad", step.error.clone(), "", false)
+        }
+    }
+}
+
+fn agent_commit_open(move s: AgentSession, move st: State, move loaded: Loaded) -> AgentSession {
+    s.st = move st
+    s.prev = Snapshot.new()
+    s.snap = Snapshot.new()
+    if loaded.width == 0 && loaded.height == 0 {
+        s.host = .None
+    } else {
+        s.host = loaded.script_host
+    }
+    s
+}
+
+/// Executes one parsed step, returning the updated session and its outcome.
+pub fn agent_exec_step(move s: AgentSession, step: AgentStep) -> (AgentSession, StepOutcome)
+    needs { std.sys.Fs, http.Client, std.sys.Clock } {
+    if step.cmd != .Open {
+        return agent_dom_step(move s, step)
+    }
+    let (st, loaded) = load_target_cached(mut s.st.clone(), step.arg1.clone())
+    let status = loaded.status.clone()
+    let err = if loaded.width == 0 && loaded.height == 0 {
+        if status.len() > 0 { status.clone() } else { "could not open ${step.arg1}".clone() }
+    } else { "" }
+    let result = if err.len() == 0 { status.clone() } else { "" }
+    let next = agent_commit_open(move s, move st, move loaded)
+    agent_finish_step(move next, "open", err, result, true)
+}
+
+fn agent_step_loop(move s: AgentSession, steps: Vec<AgentStep>, start: u64, json: bool) -> u8
+    needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, http.Client } fails { std.sys.IoError } {
+    let idx = start
+    while idx < steps.len() {
+        let (next, out) = agent_exec_step(move s, steps[idx].clone())
+        s = move next
+        if !out.ok { s = agent_set_failed(move s) }
+        agent_emit(out, idx, json)?
+        idx += 1
+    }
+    if s.failed { 1u8 } else { 0u8 }
+}
+
+/// Runs the parsed step sequence and returns the process exit status (0/1).
+pub fn agent_run_steps(move st: State, steps: Vec<AgentStep>, json: bool) -> u8
+    needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, http.Client } fails { std.sys.IoError } {
+    let sess = AgentSession.new(move st)
+    agent_step_loop(move sess, steps, 0, json)?
+}

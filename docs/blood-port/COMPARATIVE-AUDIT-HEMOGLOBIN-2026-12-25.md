@@ -129,7 +129,9 @@ tope 500 respetado), pero `blood/lanes` tiene 59 lanes / 536.605 líneas con
 **308.515 líneas idénticas (1.760 archivos, 407 grupos md5)**; 327 archivos en
 `tools/`, 86 docs, 7 workflows; 17 candidatos a borrar y ~30 módulos sin
 callers (`DEAD-MODULES.md`); `workspace.blood` sin `toolchain`; docs con «14
-históricos» cuando son 17; `libwgpu_native.so` (9,3 MB) y `ui` con 60+ símbolos
+históricos» cuando son 17 (ambos corregidos en P4.3: `toolchain: "0.0.19"` en
+`blood/workspace.blood` y «17 históricos» en la documentación vigente);
+`libwgpu_native.so` (9,3 MB) y `ui` con 60+ símbolos
 FFI hacen imposible el binario libc-only; **ventajas**: CI real que compila y
 testea Blood, paridad medida vs Chrome, ledger de módulos muertos, auditorías.
 

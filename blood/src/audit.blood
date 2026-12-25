@@ -1,0 +1,423 @@
+namespace cruor
+
+// Pure accessibility/quality audit over the DOM, computed styles and layout.
+// No capabilities, no global state: every check is a bounded, deterministic
+// pass over owned values supplied by the caller.
+//
+// Inputs:
+//   d      - arena DOM from `parse` (dom.blood)
+//   styles - one computed `Style` per DOM node from `compute_all(_vp)`
+//   l      - laid-out tree from `layout(_res_vp)` (layout.blood), for target size
+//
+// Issue kinds, in fixed render order:
+//   unnamed       interactive element with no accessible name
+//   missing_alt   <img> without an alt attribute
+//   dead_link     <a href> with empty, fragment-only or javascript: destination
+//   hard_to_read  text below the WCAG 2.x contrast minimum
+//   small_target  clickable box smaller than 24x24 CSS px
+//   truncated     issue cap reached (node 0)
+//
+// Rules referenced: WCAG 2.2 SC 1.1.1, 1.4.3, 2.4.4, 2.5.8; WHATWG HTML §4.10.3.
+
+pub struct AuditIssue {
+    pub kind: str,
+    pub node: u64,
+    pub message: str,
+}
+
+pub const AUDIT_MAX_NODES: u64 = 16384
+pub const AUDIT_MAX_ISSUES: u64 = 4096
+pub const AUDIT_MAX_DEPTH: u64 = 64
+pub const AUDIT_MAX_BOXES: u64 = 32768
+pub const AUDIT_TARGET_MIN: u64 = 24
+pub const AUDIT_CONTRAST_MIN: u64 = 450 // 4.5:1, scaled by 100
+pub const AUDIT_LARGE_CONTRAST_MIN: u64 = 300 // 3:1, scaled by 100
+
+// ---------- string and tree helpers ----------
+
+fn audit_ascii_lower(s: str) -> str {
+    let out = std.bytes.Bytes.new()
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b >= 'A' && b <= 'Z' { out.push_byte(b + 32) } else { out.push_byte(b) }
+    }
+    out.to_str() ?? ""
+}
+
+// Collapses whitespace runs to one space and trims both ends.
+fn audit_collapse(s: str) -> str {
+    let out = std.bytes.Bytes.new()
+    let pending = false
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b == 32 || b == 9 || b == 10 || b == 13 {
+            pending = true
+            continue
+        }
+        if pending && out.len() > 0 { out.push_byte(32) }
+        pending = false
+        out.push_byte(b)
+    }
+    out.to_str() ?? ""
+}
+
+// Byte cap with UTF-8 continuation back-off.
+fn audit_cap(s: str, max: u64) -> str {
+    if s.len() <= max { return s.clone() }
+    let n = max
+    while n > 0 && s.byte(n) >= 0x80 && s.byte(n) <= 0xBF { n -= 1 }
+    let out = s[0..n].clone()
+    out.push("...")
+    out
+}
+
+fn audit_attr(d: Dom, node: u64, name: str) -> str {
+    audit_collapse(d.attr(node, name) ?? "")
+}
+
+fn audit_text_into(d: Dom, node: u64, depth: u64, mut out: str) {
+    if depth >= AUDIT_MAX_DEPTH || out.len() >= 160 || node >= d.len() { return }
+    if d.kind(node) == .Text {
+        out.push(d.text(node))
+        return
+    }
+    let tag = d.tag(node)
+    if tag == "script" || tag == "style" || tag == "template" { return }
+    for i in 0..d.child_count(node) {
+        audit_text_into(d, d.child(node, i), depth + 1, mut out)
+    }
+}
+
+fn audit_text(d: Dom, node: u64) -> str {
+    let out = ""
+    audit_text_into(d, node, 0, mut out)
+    audit_collapse(out)
+}
+
+// ---------- accessible name (WHATWG HTML §4.10.3) ----------
+
+fn audit_label_for_id(d: Dom, target: str) -> str {
+    if target.len() == 0 { return "" }
+    let i: u64 = 0
+    while i < d.len() && i < AUDIT_MAX_NODES {
+        if d.kind(i) == .Element && d.tag(i) == "label" {
+            if audit_attr(d, i, "for") == target { return audit_text(d, i) }
+        }
+        i += 1
+    }
+    ""
+}
+
+fn audit_parent_label(d: Dom, node: u64) -> str {
+    let cur = d.parent(node)
+    let guard: u64 = 0
+    while cur != NO_PARENT && guard < AUDIT_MAX_DEPTH && cur < d.len() {
+        if d.kind(cur) == .Element && d.tag(cur) == "label" { return audit_text(d, cur) }
+        cur = d.parent(cur)
+        guard += 1
+    }
+    ""
+}
+
+fn audit_accessible_name(d: Dom, node: u64) -> str {
+    let aria = audit_attr(d, node, "aria-label")
+    if aria.len() > 0 { return aria }
+    let title = audit_attr(d, node, "title")
+    if title.len() > 0 { return title }
+    let linked = audit_label_for_id(d, audit_attr(d, node, "id"))
+    if linked.len() > 0 { return linked }
+    let wrapping = audit_parent_label(d, node)
+    if wrapping.len() > 0 { return wrapping }
+    let placeholder = audit_attr(d, node, "placeholder")
+    if placeholder.len() > 0 { return placeholder }
+    let alt = audit_attr(d, node, "alt")
+    if alt.len() > 0 { return alt }
+    let ty = audit_ascii_lower(audit_attr(d, node, "type"))
+    if ty == "button" || ty == "submit" || ty == "reset" { return audit_attr(d, node, "value") }
+    audit_text(d, node)
+}
+
+fn audit_is_interactive(d: Dom, node: u64) -> bool {
+    if d.kind(node) != .Element { return false }
+    let tag = d.tag(node)
+    if tag == "button" || tag == "select" || tag == "textarea" { return true }
+    if tag == "a" { return d.has_attr(node, "href") }
+    if tag == "input" { return audit_ascii_lower(audit_attr(d, node, "type")) != "hidden" }
+    let role = audit_ascii_lower(audit_attr(d, node, "role"))
+    role == "button" || role == "link" || role == "checkbox" || role == "radio"
+        || role == "tab" || role == "menuitem"
+}
+
+fn audit_dead_href(href: str) -> bool {
+    let h = audit_collapse(href)
+    if h.len() == 0 || h.starts_with("#") { return true }
+    audit_ascii_lower(h).starts_with("javascript:")
+}
+
+fn audit_is_hidden(d: Dom, styles: Vec<Style>, node: u64) -> bool {
+    let cur = node
+    let guard: u64 = 0
+    while cur != NO_PARENT && guard < AUDIT_MAX_DEPTH && cur < d.len() {
+        if cur < styles.len() && styles[cur].display == .None { return true }
+        if d.kind(cur) == .Element && d.has_attr(cur, "hidden") { return true }
+        cur = d.parent(cur)
+        guard += 1
+    }
+    false
+}
+
+// ---------- contrast (WCAG 2.x, over contrast.blood) ----------
+
+fn audit_alpha_blend(fg: Color, bg: Color) -> Color {
+    if fg.a >= 255 { return fg.clone() }
+    let a = fg.a.to_u64()
+    let inv = 255 - a
+    let r = ((fg.r.to_u64() * a + bg.r.to_u64() * inv + 127) / 255).to_u8()
+    let g = ((fg.g.to_u64() * a + bg.g.to_u64() * inv + 127) / 255).to_u8()
+    let b = ((fg.b.to_u64() * a + bg.b.to_u64() * inv + 127) / 255).to_u8()
+    Color.rgba(r, g, b, 255)
+}
+
+// Nearest opaque background from the ancestor chain over the canvas white.
+// shortcut: bg_layer images/gradients ignored (limit: solid background-color),
+// subir con P2.7 cuando bg_layer esté disponible en el pipeline puro.
+fn audit_effective_bg(d: Dom, styles: Vec<Style>, node: u64) -> Color {
+    let white = Color.rgb(255, 255, 255)
+    let chain: Vec<u64> = []
+    let cur = node
+    let guard: u64 = 0
+    while cur != NO_PARENT && guard < AUDIT_MAX_DEPTH && cur < styles.len() {
+        chain.push(cur)
+        cur = d.parent(cur)
+        guard += 1
+    }
+    let bg = white
+    let i = chain.len()
+    while i > 0 {
+        let k = i - 1
+        let layer = styles[chain[k]].background
+        if layer.a > 0 { bg = audit_alpha_blend(layer, bg) }
+        i = k
+    }
+    bg
+}
+
+fn audit_ratio_str(r: u64) -> str {
+    let whole_num = r / 100
+    let whole = "${whole_num}"
+    let frac = r % 100
+    if frac < 10 { "${whole}.0${frac}" } else { "${whole}.${frac}" }
+}
+
+// ---------- layout box extent (WCAG 2.5.8) ----------
+
+fn audit_in_target(d: Dom, node: u64, target: u64) -> bool {
+    let cur = node
+    let guard: u64 = 0
+    while cur != NO_PARENT && guard < AUDIT_MAX_DEPTH && cur < d.len() {
+        if cur == target { return true }
+        cur = d.parent(cur)
+        guard += 1
+    }
+    false
+}
+
+fn audit_extent_scan(d: Dom, l: Layout, target: u64, own_only: bool) -> Option<(u64, u64)> {
+    let n = Layout.box_count(l)
+    if n > AUDIT_MAX_BOXES { return .None }
+    let x0: u64 = 0xFFFFFFFFFFFFFFFF
+    let y0: u64 = 0xFFFFFFFFFFFFFFFF
+    let x1: u64 = 0
+    let y1: u64 = 0
+    let found = false
+    let i: u64 = 0
+    while i < n {
+        let node = Layout.node_at(l, i)
+        let hit = if node == target {
+            true
+        } else if own_only {
+            false
+        } else if node < d.len() {
+            audit_in_target(d, node, target)
+        } else {
+            false
+        }
+        if hit {
+            let w = Layout.width(l, i)
+            let h = Layout.height_at(l, i)
+            if w > 0 && h > 0 {
+                let bx = Layout.x(l, i)
+                let by = Layout.y(l, i)
+                if bx < x0 { x0 = bx }
+                if by < y0 { y0 = by }
+                if bx + w > x1 { x1 = bx + w }
+                if by + h > y1 { y1 = by + h }
+                found = true
+            }
+        }
+        i += 1
+    }
+    if !found { return .None }
+    let w = x1 - x0
+    let h = y1 - y0
+    .Some((w, h))
+}
+
+// WCAG 2.5.8 measures the target's own box: prefer block/inline-box boxes
+// carrying the element's node id (including every wrapped line), so overflowing
+// descendant text runs cannot inflate a short fixed-height control. Plain
+// inline elements without chrome emit only text-run boxes, hence the fallback.
+fn audit_box_extent(d: Dom, l: Layout, target: u64) -> Option<(u64, u64)> {
+    let own = audit_extent_scan(d, l, target, true)
+    if own is .Some(dims) { return .Some(dims) }
+    audit_extent_scan(d, l, target, false)
+}
+
+// ---------- issue emission ----------
+
+fn audit_add(mut issues: Vec<AuditIssue>, kind: str, node: u64, message: str) {
+    if issues.len() >= AUDIT_MAX_ISSUES { return }
+    if issues.len() == AUDIT_MAX_ISSUES - 1 {
+        let notice = "audit truncated at ${AUDIT_MAX_ISSUES} issues"
+        issues.push(AuditIssue { kind: "truncated".clone(), node: 0, message: notice.clone() })
+        return
+    }
+    issues.push(AuditIssue { kind: kind.clone(), node, message: message.clone() })
+}
+
+fn audit_element(d: Dom, node: u64, mut issues: Vec<AuditIssue>) {
+    let tag = d.tag(node)
+    if audit_is_interactive(d, node) {
+        let name = audit_accessible_name(d, node)
+        if name.len() == 0 {
+            audit_add(mut issues, "unnamed", node, "<${tag}> has no accessible name")
+        }
+    }
+    // WHATWG HTML §4.4.10: a missing alt attribute is distinct from alt="".
+    if tag == "img" {
+        if d.attr(node, "alt") is .None {
+            audit_add(mut issues, "missing_alt", node, "<img> has no alt attribute")
+        }
+    }
+    if tag == "a" && d.has_attr(node, "href") {
+        let href = d.attr(node, "href") ?? ""
+        if audit_dead_href(href) {
+            let shown = audit_cap(href, 64)
+            audit_add(mut issues, "dead_link", node, "<a> href '${shown}' has no destination")
+        }
+    }
+}
+
+fn audit_check_contrast(d: Dom, styles: Vec<Style>, node: u64, mut issues: Vec<AuditIssue>) {
+    if d.kind(node) != .Text || node >= styles.len() { return }
+    let text = audit_collapse(d.text(node))
+    if text.len() == 0 || audit_is_hidden(d, styles, node) { return }
+    let st = styles[node]
+    let bg = audit_effective_bg(d, styles, node)
+    let fg = audit_alpha_blend(st.color, bg)
+    let ratio = contrast_ratio(fg, bg)
+    // WCAG 2.x SC 1.4.3: 3:1 for >=24px or >=19px bold text, else 4.5:1.
+    let large = st.font_size >= 24 || (st.bold && st.font_size >= 19)
+    let min = if large { AUDIT_LARGE_CONTRAST_MIN } else { AUDIT_CONTRAST_MIN }
+    if ratio < min {
+        let shown = audit_ratio_str(ratio)
+        let need = audit_ratio_str(min)
+        let msg = "text contrast ${shown}:1 below ${need}:1"
+        audit_add(mut issues, "hard_to_read", node, msg.clone())
+    }
+}
+
+fn audit_check_target(d: Dom, styles: Vec<Style>, l: Layout, node: u64, mut issues: Vec<AuditIssue>) {
+    if !audit_is_interactive(d, node) || audit_is_hidden(d, styles, node) { return }
+    let extent = audit_box_extent(d, l, node)
+    if extent is .Some((w, h)) {
+        if w == 0 || h == 0 { return }
+        // shortcut: 24x24 minimum without WCAG 2.5.8 spacing exception (limit:
+        // no gap measurement), subir cuando layout exponga distancias entre targets.
+        if w < AUDIT_TARGET_MIN || h < AUDIT_TARGET_MIN {
+            let tag = d.tag(node)
+            let msg = "<${tag}> target ${w}x${h} below ${AUDIT_TARGET_MIN}x${AUDIT_TARGET_MIN}"
+            audit_add(mut issues, "small_target", node, msg.clone())
+        }
+    }
+}
+
+// ---------- public API ----------
+
+/// Bounded, deterministic audit of `d` using computed `styles` and `l`.
+/// Issues are collected in ascending DOM node order within each kind.
+/// shortcut: covered/cut_off/modal are not computed here (limit: they need
+/// painted HitRegions and the clip stack from cruor_display), subir cuando el
+/// pipeline puro exponga regiones de hit-test.
+pub fn audit_dom(d: Dom, styles: Vec<Style>, l: Layout) -> Vec<AuditIssue> {
+    let issues: Vec<AuditIssue> = []
+    let limit = if d.len() < AUDIT_MAX_NODES { d.len() } else { AUDIT_MAX_NODES }
+    // shortcut: caps at AUDIT_MAX_NODES nodes / AUDIT_MAX_BOXES boxes /
+    // AUDIT_MAX_DEPTH depth, subir cuando los fixtures superen esos techos.
+    let i: u64 = 0
+    while i < limit && issues.len() < AUDIT_MAX_ISSUES {
+        if d.kind(i) == .Element { audit_element(d, i, mut issues) }
+        i += 1
+    }
+    let j: u64 = 0
+    while j < limit && issues.len() < AUDIT_MAX_ISSUES {
+        audit_check_contrast(d, styles, j, mut issues)
+        j += 1
+    }
+    let k: u64 = 0
+    while k < limit && issues.len() < AUDIT_MAX_ISSUES {
+        audit_check_target(d, styles, l, k, mut issues)
+        k += 1
+    }
+    issues
+}
+
+/// Convenience wrapper: lays out `d` at `viewport` and calls `audit_dom`.
+pub fn audit_page(d: Dom, styles: Vec<Style>, viewport: u64) -> Vec<AuditIssue> {
+    let tree = layout(d, styles, viewport)
+    audit_dom(d, styles, tree)
+}
+
+fn audit_kind_at(rank: u64) -> str {
+    if rank == 0 { return "unnamed" }
+    if rank == 1 { return "missing_alt" }
+    if rank == 2 { return "dead_link" }
+    if rank == 3 { return "hard_to_read" }
+    if rank == 4 { return "small_target" }
+    if rank == 5 { return "truncated" }
+    ""
+}
+
+/// Deterministic grouped report: fixed kind order, DOM node order in each group.
+/// Returns "" when there are no issues.
+pub fn render_audit(issues: Vec<AuditIssue>) -> str {
+    let out = ""
+    let rank: u64 = 0
+    while rank <= 5 {
+        let kind = audit_kind_at(rank)
+        let count: u64 = 0
+        let i: u64 = 0
+        while i < issues.len() {
+            if issues[i].kind == kind { count += 1 }
+            i += 1
+        }
+        if count > 0 {
+            if out.len() > 0 { out.push("\n") }
+            out.push("${kind} (${count})")
+            let j: u64 = 0
+            while j < issues.len() {
+                let issue = issues[j]
+                if issue.kind == kind {
+                    out.push("\n  node ${issue.node}: ${issue.message}")
+                }
+                j += 1
+            }
+        }
+        rank += 1
+    }
+    out
+}
+
+pub fn audit_count(issues: Vec<AuditIssue>) -> u64 {
+    issues.len()
+}

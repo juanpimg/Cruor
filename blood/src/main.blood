@@ -5,6 +5,7 @@ namespace cruor
 //   cruor page.html [out.png] [width]      render one file to PNG
 //   cruor --dump page.html                 print the box tree
 //   cruor --ui [url-or-path]               open the browser window
+//   cruor [--json] [--once] open <url-or-path> [then <cmd> [args...]]...
 //
 // The shell owns every side effect (filesystem, network, window); the engine
 // itself stays pure (bytes in, bitmap + layout out).
@@ -13,41 +14,58 @@ namespace cruor
 // local harness probes, pass `--allow-private-ips` anywhere on the CLI.
 pub const ALLOW_PRIVATE_IPS: bool = false
 
-pub fn main() needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns } fails { std.sys.IoError, std.Malformed } {
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns } fails { std.sys.IoError, std.Malformed } {
     let args = std.os.args()
     let allow_private = ALLOW_PRIVATE_IPS || nav_has_arg(args.clone(), "--allow-private-ips")
-    let pos = nav_args_without(args, "--allow-private-ips")
+    let json = nav_has_arg(args.clone(), "--json")
+    let pos = nav_args_without(nav_args_without(nav_args_without(args, "--allow-private-ips"), "--json"), "--once")
+    // --once is accepted: the step runner is one-shot by design.
     if pos.len() > 0 && pos[0] == "--ui" {
         let start: str = if pos.len() > 1 { pos[1].clone() } else { "fixtures/01-simple-article.html".clone() }
         provide { http.ClientFetch(http.ClientFetchConfig { allow_http: false, allow_private_ips: allow_private }), http.DnsLookup, ui.WindowHost } {
             run_browser(start)?
         }
-        return
+        return 0u8
     }
     if pos.len() > 0 && pos[0] == "--frame-probe" {
         frame_probe()?
-        return
+        return 0u8
     }
     if pos.len() > 0 && pos[0] == "--cache-probe" {
         let target: str = if pos.len() > 1 { pos[1].clone() } else { "http://127.0.0.1:8765/".clone() }
         provide { http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: allow_private }), http.DnsLookup, ui.Landlock } {
             cache_probe(target)?
         }
-        return
+        return 0u8
     }
     if pos.len() < 1 {
-        std.sys.Stdio.eprintln("usage: cruor [--allow-private-ips] page.html [out.png] [width] | --dump page.html | --ui [url] | --frame-probe")
-        return
+        std.sys.Stdio.eprintln("usage: cruor [--allow-private-ips] page.html [out.png] [width] | --dump page.html | --ui [url] | --frame-probe | [--json] [--once] open <url-or-path> [then <cmd> [args...]]...")
+        return 0u8
     }
     if pos[0] == "--dump" {
         if pos.len() > 1 {
             provide { http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: allow_private }), http.DnsLookup, ui.Landlock } {
-                dump_page_online(pos[1].clone())?
+                // P0.2: headless Landlock applies to --dump too; fail closed.
+                match cruor_sandbox.apply_headless_sandbox(pos[1].clone(), pos[1].clone()) {
+                    .Ok(_) => dump_page_online(pos[1].clone())?,
+                    .Err(e) => {
+                        std.sys.Stdio.eprintln("sandbox: ${e.message}")
+                        return 1u8
+                    }
+                }
             }
         } else {
             std.sys.Stdio.eprintln("usage: --dump page.html")
         }
-        return
+        return 0u8
+    }
+    if pos[0] == "open" {
+        let steps = agent_parse_steps(pos)
+        let st = disk_init_state(mut State.empty())
+        provide { http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: allow_private }), http.DnsLookup } {
+            return agent_run_steps(move st, steps, json)?
+        }
+        return 0u8
     }
     let in_path = pos[0].clone()
     let out_path: str = if pos.len() > 1 { pos[1].clone() } else { "out.png" }
@@ -59,10 +77,11 @@ pub fn main() needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Net, std.s
             .Ok(_) => render_to_png(in_path, out_path, width)?,
             .Err(e) => {
                 std.sys.Stdio.eprintln("sandbox: ${e.message}")
-                return
+                return 1u8
             }
         }
     }
+    0u8
 }
 
 /// Opens the browser window at `start` (an http(s) URL or a local path).
@@ -75,28 +94,12 @@ pub fn run_browser(start: str) needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, s
     let (with_page, first) = load_target_cached(mut initial.clone(), start.clone())
     let h = History.push(History.new(), first.url.clone())
     let state = State {
-        url: first.url.clone(),
-        history: h,
-        status: first.status,
-        title: first.title.clone(),
-        loading: false,
-        doc_url: first.base.clone(),
-        width: first.width,
-        height: first.height,
-        pixels: first.pixels,
-        links: first.links,
-        page_image: ui.ImageId.none(),
-        needs_upload: true,
-        pending: .None,
-        scroll: 0,
-        budget: FrameBudget.new(),
-        cache: with_page.cache,
-        jar: with_page.jar,
-        revision: 1,
-        dy_carry: 0.0,
-        history_before_pending: History.new(),
-        data_dir: with_page.data_dir.clone(),
-        script_host: with_page.script_host,
+        url: first.url.clone(), history: h, status: first.status, title: first.title.clone(),
+        loading: false, doc_url: first.base.clone(), width: first.width, height: first.height,
+        pixels: first.pixels, links: first.links, page_image: ui.ImageId.none(), needs_upload: true,
+        pending: .None, scroll: 0, budget: FrameBudget.new(), cache: with_page.cache, jar: with_page.jar,
+        revision: 1, dy_carry: 0.0, history_before_pending: History.new(),
+        data_dir: with_page.data_dir.clone(), script_host: with_page.script_host,
     }
     let outcome = provide { ui.WindowHost } {
         browser_loop(move state)

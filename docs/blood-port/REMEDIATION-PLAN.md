@@ -240,7 +240,7 @@ Archivos: `src/html.blood`, `src/html_helpers.blood`, `src/html_entities.blood`,
       duplicado y 40 lanes históricas; documentar `libwgpu_native.so` como
       binario opcional de escritorio.
 - [x] **#30b** `python3 tools/check_no_compile_gates.py` → **43/43 activos**,
-      14 gates históricos de Rust excluidos en `HISTORICAL_GATES`; `.github/workflows/docs.yml`
+      17 gates históricos de Rust excluidos en `HISTORICAL_GATES`; `.github/workflows/docs.yml`
       ejecuta `--ci` (incluye `native_hashes`).
 - [x] **#31c** `tools/check_docs_links.py` incluye `AGENTS.md` y `PROGRESS.md`
       en `ROOT_DOCS`.
@@ -284,7 +284,7 @@ tests, build y mediciones ejecutados por el orquestador):
 **Build:** `tools/blood1 build` → `ok: built cruor.main -> cruor`.
 **Tamaños:** `blood/tools/check_sizes.sh blood/src` → exit 0.
 **Gates Python sin compilación:** `python3 tools/check_no_compile_gates.py` →
-**43/43 activos**, 14 históricos excluidos, exit 0.
+**43/43 activos**, 17 históricos excluidos, exit 0.
 
 ### Paridad medida frente a Chrome (W4/W5/W7)
 

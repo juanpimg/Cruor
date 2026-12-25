@@ -1,0 +1,161 @@
+namespace cruor
+
+// Tests for agent_cli.blood and agent_steps.blood: parsing, NDJSON output,
+// stable target resolution, persistent ScriptHost across steps and `!` errors.
+
+const AGENT_FIXTURE: str = "<html><body><h1 id=\"title\">Todos</h1><input id=\"new\" value=\"\"><button id=\"add\">Add</button><p id=\"out\"></p><script>var clicks = 0; document.getElementById('add').addEventListener('click', function () { document.getElementById('out').textContent = document.getElementById('new').getAttribute('value'); clicks = clicks + 1; }); document.addEventListener('keydown', function (e) { document.getElementById('out').setAttribute('key', e.key); }); setTimeout(function () { document.getElementById('title').textContent = 'Done'; }, 50);</script></body></html>"
+
+fn agent_test_session(html: str) -> AgentSession {
+    let sh = ScriptHost.from_html(html, 0)
+    let d = sh.ix.dom.clone()
+    let s = snapshot_dom(d, Snapshot.new())
+    AgentSession {
+        st: State.empty(), host: Option.Some(sh), snap: s.clone(), prev: s,
+        now_ms: 0, failed: false,
+    }
+}
+
+fn agent_test_step(cmd: AgentCmd, a1: str, a2: str) -> AgentStep {
+    AgentStep { cmd, arg1: a1.clone(), arg2: a2.clone(), raw: "${agent_cmd_word(cmd)} ${a1}", error: "" }
+}
+
+fn agent_argv(items: [str]) -> Vec<str> {
+    let out: Vec<str> = []
+    for x in items { out.push(x.clone()) }
+    out
+}
+
+test "agent CLI parses open and then steps" {
+    let steps = agent_parse_steps(agent_argv([
+        "open", "page.html", "then", "snapshot", "then", "click", "e1",
+        "then", "fill", "#name", "Ada Lovelace", "then", "press", "Enter",
+        "then", "eval", "1 + 1", "then", "wait", "50",
+    ]))
+    assert steps.len() == 7
+    assert steps[0].cmd == .Open && steps[0].arg1 == "page.html"
+    assert steps[1].cmd == .Snapshot && steps[1].arg1 == ""
+    assert steps[2].cmd == .Click && steps[2].arg1 == "e1"
+    assert steps[3].cmd == .Fill && steps[3].arg1 == "#name" && steps[3].arg2 == "Ada Lovelace"
+    assert steps[3].raw == "fill #name Ada Lovelace"
+    assert steps[4].cmd == .Press && steps[4].arg1 == "Enter"
+    assert steps[5].cmd == .Eval && steps[5].arg1 == "1 + 1"
+    assert steps[6].cmd == .Wait && steps[6].arg1 == "50"
+}
+
+test "agent CLI rejects malformed step syntax" {
+    assert agent_parse_steps(agent_argv([]))[0].cmd == .Bad
+    assert agent_parse_steps(agent_argv(["open"]))[0].error == "missing open target"
+    assert agent_parse_steps(agent_argv(["snapshot", "x"]))[0].error == "expected 'open'"
+    let missing_then = agent_parse_steps(agent_argv(["open", "a.html", "snapshot"]))
+    assert missing_then.len() == 2 && missing_then[1].cmd == .Bad
+    let unknown = agent_parse_steps(agent_argv(["open", "a.html", "then", "dance"]))
+    assert unknown.len() == 2 && unknown[1].error == "unknown command 'dance'"
+    let missing_args = agent_parse_steps(agent_argv(["open", "a.html", "then", "fill", "#x"]))
+    assert missing_args.len() == 2 && missing_args[1].error == "missing arguments for 'fill'"
+    let trailing = agent_parse_steps(agent_argv(["open", "a.html", "then"]))
+    assert trailing.len() == 2 && trailing[1].error == "missing command after 'then'"
+}
+
+test "agent JSON quoting escapes RFC 8259 specials and keeps UTF-8" {
+    assert agent_json_quote("a\"b\\c\nd\re\tf") == "\"a\\\"b\\\\c\\nd\\re\\tf\""
+    assert agent_json_quote("\u{0001}") == "\"\\u0001\""
+    assert agent_json_quote("café") == "\"café\""
+}
+
+test "agent step JSON emits one flat object with fixed field order" {
+    let line = agent_step_json(2, "click", false, "! target not found", "", "", "missing")
+    assert line == "{\"step\":2,\"cmd\":\"click\",\"ok\":false,\"diff\":\"! target not found\",\"snapshot\":\"\",\"result\":\"\",\"error\":\"missing\"}"
+    let ok = agent_outcome_json(0, StepOutcome {
+        cmd: "snapshot", ok: true, diff: "+ button \"Add\" e3",
+        snapshot: "button \"Add\" e3", result: "", error: "",
+    })
+    assert ok.contains("\"ok\":true") && ok.contains("\"step\":0")
+}
+
+test "agent resolves eN text and CSS selector targets" {
+    let s = agent_test_session(AGENT_FIXTURE)
+    let e = s.snap.entries[2]
+    assert e.tag == "button" && e.ref_num == 3
+    match agent_resolve_simple(s.clone(), "e3") {
+        .Some(n) => assert n == e.node,
+        .None => assert false,
+    }
+    match agent_resolve_simple(s.clone(), "text=Add") {
+        .Some(n) => assert n == e.node,
+        .None => assert false,
+    }
+    match agent_resolve_simple(s.clone(), "#add") {
+        .Some(n) => assert n == e.node,
+        .None => assert false,
+    }
+    assert agent_resolve_simple(s, "text=nope").is_none()
+}
+
+test "agent steps keep ScriptHost alive and mutate DOM and JS" {
+    let s = agent_test_session(AGENT_FIXTURE)
+    let (s, out_fill) = agent_dom_step(move s, agent_test_step(.Fill, "#new", "milk"))
+    assert out_fill.ok && out_fill.error == ""
+    assert out_fill.diff.contains("value=\"milk\"")
+
+    let (s, out_click) = agent_dom_step(move s, agent_test_step(.Click, "e3", ""))
+    assert out_click.ok
+    assert s.host.is_some()
+    assert render_snapshot(s.snap.clone()).contains("text \"milk\"")
+
+    let (s, out_eval) = agent_dom_step(move s, agent_test_step(.Eval, "clicks + 41", ""))
+    assert out_eval.ok && out_eval.result == "42"
+
+    let (s, out_wait) = agent_dom_step(move s, agent_test_step(.Wait, "50", ""))
+    assert out_wait.ok && s.now_ms == 50
+    assert out_wait.diff.contains("~ heading 1 \"Done\" e1")
+
+    let (s, out_press) = agent_dom_step(move s, agent_test_step(.Press, "K", ""))
+    assert out_press.ok
+    let key = match snap_entry_by_mark(s.snap.clone(), "i:p:out") {
+        .Some(e) => match s.host.clone() {
+            .Some(h) => h.ix.dom.clone().attr(e.node, "key") ?? ""
+            .None => "",
+        }
+        .None => "",
+    }
+    assert key == "K"
+}
+
+test "agent snapshot and bad steps return diffs and errors" {
+    let s = agent_test_session(AGENT_FIXTURE)
+    let (s, out_snap) = agent_dom_step(move s, agent_test_step(.Snapshot, "", ""))
+    assert out_snap.ok && out_snap.snapshot.contains("heading 1 \"Todos\" e1")
+    assert out_snap.diff == ""
+
+    let (s, out_bad) = agent_dom_step(move s, AgentStep {
+        cmd: .Bad, arg1: "", arg2: "", raw: "dance", error: "unknown command 'dance'",
+    })
+    assert !out_bad.ok && out_bad.diff.starts_with("! unknown command")
+    let (s, out_missing) = agent_dom_step(move s, agent_test_step(.Click, "#nope", ""))
+    assert !out_missing.ok && out_missing.diff.starts_with("! target not found")
+    let (_, out_throw) = agent_dom_step(move s, agent_test_step(.Eval, "throw new Error('boom')", ""))
+    assert !out_throw.ok && out_throw.diff.starts_with("!")
+    assert out_throw.error.contains("boom")
+}
+
+test "agent shortcut limits are observable" {
+    // shortcut: coordinate click uses smallest element box with fallback to
+    // nearest element ancestor (no z-index/transparency); "5,5" is not a CSS
+    // selector, so .Some proves the coordinate path ran.
+    provide { std.sys.MemFs } {
+        let s = agent_test_session(AGENT_FIXTURE)
+        for coord in ["5,5", " 5 , 5 ", "20,8"] {
+            match agent_resolve_target(s.clone(), coord.clone()) {
+                .Some(n) => match s.host.clone() {
+                    .Some(h) => assert h.ix.dom.clone().kind(n) == .Element
+                    .None => assert false,
+                }
+                .None => assert false,
+            }
+        }
+    }
+    // shortcut: non-numeric wait is a no-op, not an error; raise with P3.3 timers.
+    let s = agent_test_session(AGENT_FIXTURE)
+    let (_, out) = agent_dom_step(move s, agent_test_step(.Wait, "not-a-number", ""))
+    assert out.ok
+}

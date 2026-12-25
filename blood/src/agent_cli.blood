@@ -1,0 +1,189 @@
+namespace cruor
+
+// Agent step CLI: parsing and output rendering for
+//   cruor [--json] [--once] open <url-or-path> [then <command> [args...]]...
+// Pure (no capabilities): parsing, command arity, JSON escaping and step JSON.
+// Execution lives in agent_steps.blood; dispatch lives in main.blood.
+
+@derive(Copy, Eq)
+pub enum AgentCmd { Open, Snapshot, Click, Fill, Press, Eval, Wait, Bad }
+
+pub struct AgentStep {
+    pub cmd: AgentCmd,
+    pub arg1: str,
+    pub arg2: str,
+    pub raw: str,
+    pub error: str,
+}
+
+pub struct StepOutcome {
+    pub cmd: str,
+    pub ok: bool,
+    pub diff: str,
+    pub snapshot: str,
+    pub result: str,
+    pub error: str,
+}
+
+fn agent_bad_step(why: str, raw: str) -> AgentStep {
+    AgentStep { cmd: .Bad, arg1: "", arg2: "", raw: raw.clone(), error: why.clone() }
+}
+
+pub fn agent_cmd_word(cmd: AgentCmd) -> str {
+    match cmd {
+        .Open => "open", .Snapshot => "snapshot", .Click => "click",
+        .Fill => "fill", .Press => "press", .Eval => "eval",
+        .Wait => "wait", .Bad => "bad",
+    }
+}
+
+fn agent_cmd_from_word(word: str) -> AgentCmd {
+    match word {
+        "open" => .Open, "snapshot" => .Snapshot, "click" => .Click,
+        "fill" => .Fill, "press" => .Press, "eval" => .Eval,
+        "wait" => .Wait, _ => .Bad,
+    }
+}
+
+fn agent_cmd_arity(cmd: AgentCmd) -> u64 {
+    match cmd {
+        .Open => 1, .Snapshot => 0, .Click => 1,
+        .Fill => 2, .Press => 1, .Eval => 1,
+        .Wait => 1, .Bad => 0,
+    }
+}
+
+/// Parses `["open", target, "then", "snapshot", ...]` into steps.
+/// `then` separates steps; each command consumes a fixed number of argv items,
+/// so arguments containing the word `then` are not split. A malformed suffix
+/// becomes one `.Bad` step so the runner reports `!` and exits 1.
+pub fn agent_parse_steps(args: Vec<str>) -> Vec<AgentStep> {
+    let out: Vec<AgentStep> = []
+    if args.len() < 1 || args[0] != "open" {
+        out.push(agent_bad_step("expected 'open'", ""))
+        return out
+    }
+    if args.len() < 2 {
+        out.push(agent_bad_step("missing open target", "open"))
+        return out
+    }
+    out.push(AgentStep {
+        cmd: .Open, arg1: args[1].clone(), arg2: "",
+        raw: "open ${args[1]}", error: "",
+    })
+    let i = 2
+    while i < args.len() {
+        if args[i] != "then" {
+            out.push(agent_bad_step("expected 'then', got '${args[i]}'", args[i].clone()))
+            return out
+        }
+        let j = i + 1
+        if j >= args.len() {
+            out.push(agent_bad_step("missing command after 'then'", "then"))
+            return out
+        }
+        let cmd = agent_cmd_from_word(args[j])
+        if cmd == .Bad {
+            out.push(agent_bad_step("unknown command '${args[j]}'", args[j].clone()))
+            return out
+        }
+        let arity = agent_cmd_arity(cmd)
+        if j + 1 + arity > args.len() {
+            out.push(agent_bad_step("missing arguments for '${args[j]}'", args[j].clone()))
+            return out
+        }
+        let a1: str = if arity > 0 { args[j + 1].clone() } else { "" }
+        let a2: str = if arity > 1 { args[j + 2].clone() } else { "" }
+        let raw = agent_join_step(args[j].clone(), j + 1, arity, args.clone())
+        out.push(AgentStep { cmd, arg1: a1, arg2: a2, raw, error: "" })
+        i = j + 1 + arity
+    }
+    out
+}
+
+fn agent_join_step(word: str, start: u64, arity: u64, args: Vec<str>) -> str {
+    let out = word.clone()
+    for k in 0..arity { out.push(" ${args[start + k]}") }
+    out
+}
+
+/// Escapes a string as an RFC 8259 JSON string (also valid as a JS literal).
+pub fn agent_json_quote(s: str) -> str {
+    let hex = "0123456789abcdef"
+    let out = "\""
+    let i: u64 = 0
+    while i < s.len() {
+        let b = s.byte(i)
+        if b == 34 {
+            out.push("\\\"")
+            i += 1
+        } else if b == 92 {
+            out.push("\\\\")
+            i += 1
+        } else if b == 10 {
+            out.push("\\n")
+            i += 1
+        } else if b == 13 {
+            out.push("\\r")
+            i += 1
+        } else if b == 9 {
+            out.push("\\t")
+            i += 1
+        } else if b < 32 {
+            let hi = std.u8.to_u64(b / 16u8)
+            let lo = std.u8.to_u64(b % 16u8)
+            out.push("\\u00${hex[hi..hi + 1].clone()}${hex[lo..lo + 1].clone()}")
+            i += 1
+        } else {
+            // Copy whole UTF-8 sequences so str slices never trap on a boundary.
+            let width: u64 = if b >= 0xF0 { 4 } else if b >= 0xE0 { 3 } else if b >= 0xC0 { 2 } else { 1 }
+            let end = if i + width <= s.len() { i + width } else { s.len() }
+            out.push(s[i..end].clone())
+            i = end
+        }
+    }
+    out.push("\"")
+    out
+}
+
+/// One compact JSON object per step (NDJSON), fixed field order.
+pub fn agent_step_json(
+    idx: u64, cmd: str, ok: bool, diff: str, snapshot: str, result: str, error: str,
+) -> str {
+    let ok_word = if ok { "true" } else { "false" }
+    let out = "{\"step\":${idx},\"cmd\":${agent_json_quote(cmd)},\"ok\":${ok_word}"
+    out.push(",\"diff\":${agent_json_quote(diff)}")
+    out.push(",\"snapshot\":${agent_json_quote(snapshot)}")
+    out.push(",\"result\":${agent_json_quote(result)}")
+    out.push(",\"error\":${agent_json_quote(error)}}")
+    out
+}
+
+pub fn agent_outcome_json(idx: u64, out: StepOutcome) -> str {
+    agent_step_json(
+        idx, out.cmd.clone(), out.ok, out.diff.clone(), out.snapshot.clone(),
+        out.result.clone(), out.error.clone(),
+    )
+}
+
+/// Prints one step result either as NDJSON or as plain diff text.
+pub fn agent_emit(out: StepOutcome, idx: u64, json: bool)
+    needs { std.sys.Stdio } fails { std.sys.IoError } {
+    if json {
+        let line = agent_outcome_json(idx, out)
+        line.push("\n")
+        std.sys.Stdio.write_out(line)?
+    } else {
+        if out.snapshot.len() > 0 {
+            std.sys.Stdio.write_out(out.snapshot.clone())?
+            std.sys.Stdio.write_out("\n")?
+        }
+        if out.result.len() > 0 {
+            std.sys.Stdio.write_out("= ${out.result}\n")?
+        }
+        if out.diff.len() > 0 {
+            std.sys.Stdio.write_out(out.diff.clone())?
+            std.sys.Stdio.write_out("\n")?
+        }
+    }
+}

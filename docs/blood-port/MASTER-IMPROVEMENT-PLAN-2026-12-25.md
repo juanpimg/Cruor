@@ -19,7 +19,8 @@
 | Métrica | Valor |
 |---|---|
 | Motor | `blood/src`: 522 archivos / 101.478 líneas (tope 500 por archivo) |
-| Tests | **2.119** bloques `test` (Blood); 43 gates Python activos, 17 históricos |
+| Toolchain | **0.0.19** fijado en `blood/workspace.blood` y `blood/package.lock`; CI deriva la versión del pin |
+| Tests | **2.153** bloques `test` (Blood, tras W11 batch A; 2.119 en W10); 43 gates Python activos, 17 históricos |
 | Paridad Chrome | **93.57** fixtures / **83.32** sitios reales (barra re-escopada ≥93/≥83) |
 | Seguridad | Landlock V11 enforced en renderer headless; `--ui` sin sandbox |
 | FFI | 62 símbolos `ui` + `libwgpu_native.so` 9,3 MB (hash verificado) |
@@ -86,13 +87,13 @@
 |---|---|---|---|---|
 | **P4.1** | Colapsar 59 lanes: dedupe de 1.760 archivos idénticos (308k líneas), archivar inactivas, gate que prohíba duplicados exactos | `blood/lanes/`, `tools/` | L | 0 duplicados exactos; `check_sizes` sigue verde |
 | **P4.2** | Borrar/archivar 17 candidatos de `DEAD-MODULES.md` y sacar de `src` los módulos «spec reference» sin caller | `blood/src/`, `DEAD-MODULES.md` | M | `blood test` verde; ledger a 0 pendientes |
-| **P4.3** | Fijar `toolchain: "0.0.23"` en `workspace.blood`; CI deriva la versión; corregir «14 históricos» → 17 en docs | `blood/workspace.blood`, `.github/workflows/docs.yml`, `AGENTS.md`, docs | S | check + docs links + gates |
-| **P4.4** | Convención `// shortcut: <límite>, <cuándo subir>` en cada atajo conocido + test por shortcut | `blood/src/` | S | grep + revisión |
+| **P4.3** | Fijar `toolchain: "0.0.19"` en `workspace.blood` (match `package.lock`); CI deriva la versión; corregir «14 históricos» → 17 en docs | `blood/workspace.blood`, `.github/workflows/docs.yml`, `AGENTS.md`, docs | S | check + docs links + gates (**hecho W11 B**, pendiente `docs/AI-QUICKSTART.md:50` fuera de propiedad) |
+| **P4.4** | Convención `// shortcut: <límite>, <cuándo subir>` en cada atajo conocido + test por shortcut | `AGENTS.md`, `blood/src/` | S | convención en AGENTS.md §5 **hecha W11 B**; anotaciones + tests en `blood/src/` pendientes |
 | **P4.5** | Simplificar tooling/docs: retirar gates históricos y sus tests, índice único activo | `tools/`, `docs/` | M | `check_no_compile_gates.py` solo activos |
 | **P4.6** | Packaging: binario headless puro-Blood libc-only (~19 MB) separado del host `--ui` opcional; AppImage 10 MB; deps nativas SHA-pinned | `blood/package.blood`, `packaging/`, `tools/`, `.github/workflows/release.yml` | L | tarball + AppImage en release |
 | **P4.7** | CI: añadir `blood lint` (si existe) y `deslop-please` como jobs bloqueantes; mantener check/test/build | `.github/workflows/docs.yml` | S | PR verde con jobs nuevos |
 | **P4.8** | Gobernanza: issues/PR externos como datos, sin auto-aprobar workflows, atestación clean-room | `AGENTS.md`, `SECURITY.md`, `.github/` | S | doc revisado |
-| **P4.9** | Crear `docs/ENGINEERING-ROADMAP.md` vivo (charter, baseline, deuda, presupuestos, épicas, ADRs) | `docs/` | S | docs links verde |
+| **P4.9** | Crear `docs/ENGINEERING-ROADMAP.md` vivo (charter, baseline, deuda, presupuestos, épicas, ADRs) | `docs/ENGINEERING-ROADMAP.md` | S | docs links verde (**hecho W11 B**) |
 
 ## 2. Orden de ejecución y dependencias
 
@@ -112,7 +113,7 @@ tools/check_sizes.sh ../blood/src
 python3 ../tools/check_docs_links.py
 python3 ../tools/check_no_compile_gates.py
 # paridad H5 y probes H6
-python3 /tmp/opencode/measure_h5.py   # o script versionado equivalente
+python3 /tmp/opencode/measure_h5.py   # PENDIENTE: script versionado equivalente en tools/
 ./cruor --frame-probe && ./cruor --cache-probe
 ```
 - Cero advertencias, 43/43 gates (y los nuevos que se añadan), paridad ≥93.57/83.32 sin regresión y subiendo tras P2.1.
@@ -144,3 +145,32 @@ python3 /tmp/opencode/measure_h5.py   # o script versionado equivalente
 - **No** cambiar licencia ni fusionar código GPLv3.
 - **Mantener** medición vs Chrome, auditorías y gates como ventaja competitiva.
 - **Primero** agentes/CLI/MCP (impacto diario) y seguridad de red/proceso; después fuentes vectoriales y layout.
+
+## 7. Estado de ejecución — W11 (2026-12-25)
+
+Batch A **DONE** (commit `387458072`, `feat(blood): W11 batch A`):
+
+| WP | Entrega | Evidencia |
+|---|---|---|
+| **P0.1** | Landlock de red (`LANDLOCK_ACCESS_NET_BIND_TCP/CONNECT_TCP`, fail-closed ABI<5) y `enforcement_mode` real | `third_party/ui/linux/sandbox_linux.c`, `sandbox_landlock.blood`, `sandbox_linux_decision.blood`, tests `p0_*`/`sandbox_*` |
+| **P0.3** | Caché remoto moved a `$HOME/.cruor-data/remote` | `remote.blood`, `http_disk.blood`, `p0_remote_tests.blood` |
+| **P0.4** | Cookies `SameSite` (Lax por defecto), `__Host-`/`__Secure-`, PSL vendorizada | `cookie.blood`, `cookie_jar.blood`, `p0_cookie_tests.blood` |
+| **P1.1** | Snapshot compacto con refs `e1`, diff `+/-/~/!`, foco y topes | `snapshot.blood`, `snapshot_tests.blood`, `ui_page.blood` |
+
+Batch B **DONE** (verificado en local, 2184/2184 tests, build ok, 43/43 gates):
+
+| WP | Estado | Entrega |
+|---|---|---|
+| **P0.2** | Hecho | `--dump` aplica Landlock (fail-closed, exit 1) y emite `landlock: enforced`; verificado en CLI |
+| **P1.2** | Hecho | Step runner `open URL then snapshot then click e1 ...`, `--json` NDJSON, `--once`, exit 1 si falla un paso; `agent_cli.blood`, `agent_steps.blood`, `agent_cli_tests.blood` |
+| **P1.4** | Hecho | Auditoría de accesibilidad (`audit.blood`: unnamed, missing_alt, dead_link, hard_to_read, small_target, truncated; caps + tests) |
+| **P3.2** | Hecho | `Accept-Encoding: gzip` + decode con `gzip.blood` (CRC32/ISIZE, cap 64 MiB, unsupported passthrough); `nav.blood`, `remote.blood`, `p3_gzip_tests.blood` |
+| **P4.3** | Hecho | `toolchain: "0.0.19"` en `blood/workspace.blood`, CI deriva pin, corrección «14 históricos» → 17 en docs propios |
+| **P4.9** | Hecho | [`ENGINEERING-ROADMAP.md`](../ENGINEERING-ROADMAP.md) creado (charter, baseline, deuda, presupuestos, P0–P4, ADRs, licencia) |
+| **P4.4** | Hecho | Convención `// shortcut: <límite>, <cuándo subir>` en AGENTS.md §5 |
+
+Pendientes documentales y de medición: `docs/AI-QUICKSTART.md:50` aún dice
+«14 historical gates» / «46 active» (fuera de la propiedad exclusiva de este
+batch; requiere actualización a 17/43); **script de paridad versionado** en
+`tools/` (hoy se mide con `/tmp/opencode/measure_h5.py`); anotaciones
+`// shortcut:` en `blood/src` (convención ya vigente en AGENTS.md §5).

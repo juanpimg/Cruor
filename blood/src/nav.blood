@@ -203,6 +203,15 @@ pub fn nav_vary_uncacheable(vary: str) -> bool {
     false
 }
 
+/// Decodes the response body according to `Content-Encoding` (RFC 9110 §8.4)
+/// before charset conversion and before any cache store. Unsupported codings
+/// keep the raw bytes; a corrupt/oversized gzip member fails with `Bad`.
+fn nav_decode_body(resp: http.ClientResponse) -> Vec<u8> fails { Bad } {
+    let raw = http.ClientResponse.bytes(resp.clone())
+    let ce = header_or_empty(resp.headers.clone(), "Content-Encoding")
+    gzip_decode_body(raw, ce)?
+}
+
 fn nav_response_headers(h: http.ClientHeaders) -> (str, str, str, Vec<str>, bool) {
     let etag = header_or_empty(h.clone(), "ETag")
     let cc = header_or_empty(h.clone(), "Cache-Control")
@@ -220,10 +229,11 @@ fn nav_response_headers(h: http.ClientHeaders) -> (str, str, str, Vec<str>, bool
 }
 
 /// Fetches `url` with redirects, sending `Cookie` when `cookie` is non-empty
-/// and decoding the body using the response's `Content-Type` charset.
+/// and `Accept-Encoding: gzip`, then decoding `Content-Encoding` and the
+/// response's `Content-Type` charset.
 ///
 /// `error` is "" on success; otherwise it names the failure (dns, tls, status,
-/// too-large) and `html` is empty. Never traps.
+/// too-large, content decode) and `html` is empty. Never traps.
 pub fn fetch_page_with_cookie(url: str, cookie: str) -> FetchedPage needs { http.Client } {
     let target = url.trim().clone()
     if !is_navigable_url(target) {
@@ -233,6 +243,7 @@ pub fn fetch_page_with_cookie(url: str, cookie: str) -> FetchedPage needs { http
         .with_timeout(nav_timeout())
         .with_max_response_bytes(NAV_MAX_HTML_BYTES)
     let req = nav_with_header(base_req, "Cookie", cookie.clone())
+    let req = nav_with_header(req, "Accept-Encoding", gzip_accept_encoding())
     let result: Result<http.ClientResponse, http.ClientError> = try { http.execute_with_redirects(req, nav_redirects())? }
     let resp = match result {
         .Ok(r) => r,
@@ -244,9 +255,11 @@ pub fn fetch_page_with_cookie(url: str, cookie: str) -> FetchedPage needs { http
     if resp.status < 200 || resp.status >= 300 {
         return fetched_error(final_url, resp.status.to_u64(), "http ${resp.status}")
     }
-    let raw = http.ClientResponse.bytes(resp.clone())
+    let body = try { nav_decode_body(resp.clone())? } catch {
+        Bad { .. } => return fetched_error(final_url, 200, "content decode failed"),
+    }
     let content_type = header_or_empty(resp.headers.clone(), "Content-Type")
-    let utf8 = charset_convert(raw, nav_charset_from_content_type(content_type))
+    let utf8 = charset_convert(body, nav_charset_from_content_type(content_type))
     let html = try { std.text.from_utf8(utf8)? } catch { std.Malformed { .. } => "" }
     if html.len() == 0 {
         return fetched_error(final_url, 200, "undecodable body")
@@ -314,9 +327,10 @@ fn header_or_empty(h: http.ClientHeaders, name: str) -> str {
 
 /// Fetches `url` revalidating the cached entry `cached` (if any).
 ///
-/// Sends `Cookie`, `If-None-Match` and `If-Modified-Since` when applicable; a
-/// `304` answers from the cache with status 200 (RFC 9111 §4.3.4), a `200`
-/// replaces the entry. Freshness is decided by `http_cache.entry_fresh`, so a
+/// Sends `Cookie`, `Accept-Encoding: gzip`, `If-None-Match` and
+/// `If-Modified-Since` when applicable; a `304` answers from the cache with
+/// status 200 (RFC 9111 §4.3.4), a `200` replaces the entry. Freshness is
+/// decided by `http_cache.entry_fresh`, so a
 /// still-fresh body is served without any network round trip. A cached entry is
 /// never reused when `e.url != target`, when `e.no_store` or `e.vary_star` is
 /// set, when `cookie` is non-empty (audit R2 #11: no cross-credential reuse),
@@ -363,6 +377,7 @@ pub fn fetch_page_cached_with_cookie(url: str, cached: Option<CacheEntry>, now: 
         .None => {}
     }
     let req = nav_with_header(req, "Cookie", cookie.clone())
+    let req = nav_with_header(req, "Accept-Encoding", gzip_accept_encoding())
     let result: Result<http.ClientResponse, http.ClientError> = try { http.execute_with_redirects(req, nav_redirects())? }
     let resp = match result {
         .Ok(r) => r,
@@ -400,9 +415,11 @@ pub fn fetch_page_cached_with_cookie(url: str, cached: Option<CacheEntry>, now: 
     if resp.status < 200 || resp.status >= 300 {
         return fetched_error(final_url, resp.status.to_u64(), "http ${resp.status}")
     }
-    let raw = http.ClientResponse.bytes(resp.clone())
+    let body = try { nav_decode_body(resp.clone())? } catch {
+        Bad { .. } => return fetched_error(final_url, 200, "content decode failed"),
+    }
     let content_type = header_or_empty(resp.headers.clone(), "Content-Type")
-    let utf8 = charset_convert(raw, nav_charset_from_content_type(content_type))
+    let utf8 = charset_convert(body, nav_charset_from_content_type(content_type))
     let html = try { std.text.from_utf8(utf8)? } catch { std.Malformed { .. } => "" }
     if html.len() == 0 {
         return fetched_error(final_url, 200, "undecodable body")

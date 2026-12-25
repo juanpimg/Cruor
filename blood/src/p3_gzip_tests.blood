@@ -1,0 +1,186 @@
+namespace cruor
+
+// P3.2 tests: gzip content-encoding negotiation, pure header parsing and
+// RFC 1952 trailer verification (CRC-32 IEEE + ISIZE), with a 64 MiB cap.
+// Members are built in-process with a single final stored DEFLATE block
+// (RFC 1951 §3.2.4), so no compressor or external fixture is needed.
+
+priv fn p3_hex_nibble(b: u8) -> u64 {
+    if b >= '0' && b <= '9' {
+        (b - '0').to_u64()
+    } else if b >= 'a' && b <= 'f' {
+        (b - 'a').to_u64() + 10
+    } else {
+        (b - 'A').to_u64() + 10
+    }
+}
+
+priv fn p3_hex_bytes(s: str) -> Vec<u8> {
+    let out = Vec.with_capacity(s.len() / 2)
+    let i: u64 = 0
+    while i + 1 < s.len() {
+        out.push((p3_hex_nibble(s.byte(i)) * 16 + p3_hex_nibble(s.byte(i + 1))).to_u8())
+        i += 2
+    }
+    out
+}
+
+priv fn p3_expect_bytes(got: [u8], want: [u8]) {
+    assert got.len() == want.len()
+    let i: u64 = 0
+    while i < want.len() {
+        assert got[i] == want[i]
+        i += 1
+    }
+}
+
+// One gzip member carrying `payload` (len <= 65535) in a stored DEFLATE
+// block: 10-byte header + BFINAL/STORED block header + payload + trailer.
+priv fn p3_gzip_stored(payload: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    out.push(0x1F)
+    out.push(0x8B)
+    out.push(0x08)
+    out.push(0x00)
+    out.push(0x00)
+    out.push(0x00)
+    out.push(0x00)
+    out.push(0x00)
+    out.push(0x00)
+    out.push(0x03)
+    let n = payload.len()
+    out.push(0x01)
+    out.push((n & 0xFF).to_u8())
+    out.push(((n >> 8) & 0xFF).to_u8())
+    let nlen = n ^ 0xFFFF
+    out.push((nlen & 0xFF).to_u8())
+    out.push(((nlen >> 8) & 0xFF).to_u8())
+    for b in payload { out.push(b) }
+    let crc = gzip_crc(payload)
+    out.push((crc & 0xFF).to_u8())
+    out.push(((crc >> 8) & 0xFF).to_u8())
+    out.push(((crc >> 16) & 0xFF).to_u8())
+    out.push(((crc >> 24) & 0xFF).to_u8())
+    out.push((n & 0xFF).to_u8())
+    out.push(((n >> 8) & 0xFF).to_u8())
+    out.push(((n >> 16) & 0xFF).to_u8())
+    out.push(((n >> 24) & 0xFF).to_u8())
+    out
+}
+
+priv fn p3_coding_is(c: GzipCoding, want: str) -> bool {
+    match c {
+        .Gzip => want == "gzip",
+        .Identity => want == "identity",
+        .Unsupported => want == "unsupported",
+    }
+}
+
+test "p3 gzip: Accept-Encoding advertises gzip" {
+    assert gzip_accept_encoding() == "gzip"
+    assert GZIP_ACCEPT_ENCODING == "gzip"
+}
+
+test "p3 gzip: Content-Encoding parsing is case-insensitive" {
+    assert p3_coding_is(gzip_content_coding(""), "identity")
+    assert p3_coding_is(gzip_content_coding("identity"), "identity")
+    assert p3_coding_is(gzip_content_coding("IDENTITY"), "identity")
+    assert p3_coding_is(gzip_content_coding("gzip"), "gzip")
+    assert p3_coding_is(gzip_content_coding("GZIP"), "gzip")
+    assert p3_coding_is(gzip_content_coding("  X-Gzip  "), "gzip")
+    assert p3_coding_is(gzip_content_coding("identity, gzip"), "gzip")
+    assert p3_coding_is(gzip_content_coding("gzip, identity"), "gzip")
+}
+
+test "p3 gzip: stacked or unknown codings are left raw" {
+    assert p3_coding_is(gzip_content_coding("br"), "unsupported")
+    assert p3_coding_is(gzip_content_coding("deflate"), "unsupported")
+    assert p3_coding_is(gzip_content_coding("gzip, br"), "unsupported")
+    assert p3_coding_is(gzip_content_coding("gzip, gzip"), "unsupported")
+    // shortcut: single gzip member only, no brotli; lift with P3.3 Brotli.
+}
+
+test "p3 gzip: stored-block round trip verifies CRC and ISIZE" {
+    let payload = b"<html>hola</html>"
+    let member = p3_gzip_stored(payload)
+    assert gzip_is_gzip(member)
+    let decoded = gzip_decode(member)?
+    p3_expect_bytes(decoded, payload)
+}
+
+test "p3 gzip: empty payload member decodes to empty bytes" {
+    let member = p3_gzip_stored(b"")
+    let decoded = gzip_decode(member)?
+    p3_expect_bytes(decoded, b"")
+}
+
+test "p3 gzip: externally generated deflate fixture decodes" {
+    // gzip.compress(b"hello") from Python (fixed Huffman deflate of "hello").
+    let member = p3_hex_bytes("1f8b08000000000002ffcb48cdc9c9070086a6103605000000")
+    let decoded = gzip_decode(member)?
+    p3_expect_bytes(decoded, b"hello")
+}
+
+test "p3 gzip: CRC mismatch is rejected" {
+    let member = p3_gzip_stored(b"payload")
+    member[member.len() - 8] = member[member.len() - 8] ^ 0x01
+    let caught = false
+    try {
+        let _ = gzip_decode(member)?
+    } catch {
+        Bad { .. } => caught = true
+    }
+    assert caught
+}
+
+test "p3 gzip: ISIZE mismatch is rejected" {
+    let member = p3_gzip_stored(b"payload")
+    member[member.len() - 4] = (member[member.len() - 4].to_u64() + 1).to_u8()
+    let caught = false
+    try {
+        let _ = gzip_decode(member)?
+    } catch {
+        Bad { .. } => caught = true
+    }
+    assert caught
+}
+
+test "p3 gzip: truncated trailer is rejected" {
+    let member = p3_gzip_stored(b"payload")
+    let cut = member[0..member.len() - 1]
+    let caught = false
+    try {
+        let _ = gzip_decode(cut)?
+    } catch {
+        Bad { .. } => caught = true
+    }
+    assert caught
+}
+
+test "p3 gzip: output cap is 64 MiB" {
+    assert gzip_max_out == 67_108_864
+    // shortcut: 64 MiB per member; lift when the HTTP body ceiling rises.
+}
+
+test "p3 gzip: decode_body handles identity unsupported and gzip" {
+    let raw = b"plain text"
+    let ident = gzip_decode_body(raw, "")?
+    p3_expect_bytes(ident, raw)
+    let unknown = gzip_decode_body(raw, "br")?
+    p3_expect_bytes(unknown, raw)
+    let member = p3_gzip_stored(raw)
+    let decoded = gzip_decode_body(member, "X-GZIP")?
+    p3_expect_bytes(decoded, raw)
+}
+
+test "p3 gzip: decode_body rejects corrupt gzip" {
+    let member = p3_gzip_stored(b"payload")
+    member[member.len() - 8] = member[member.len() - 8] ^ 0x80
+    let caught = false
+    try {
+        let _ = gzip_decode_body(member, "gzip")?
+    } catch {
+        Bad { .. } => caught = true
+    }
+    assert caught
+}
