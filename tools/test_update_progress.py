@@ -19,7 +19,7 @@ import progress_render  # tools/ is on sys.path after update_progress is importe
 
 def report(counts: dict, total: int, dirs: list[str]) -> dict:
     return {
-        "schema": "megi-wpt-report/1",
+        "schema": "cruor-wpt-report/1",
         "total": total,
         "counts": counts,
         "results": [{"test": f"tests/wpt/{d}/x.html", "subtest": f"s{i}", "status": "PASS"}
@@ -117,7 +117,7 @@ class UpdateProgressWptTest(unittest.TestCase):
         # missing key, never a KeyError/TypeError later in wpt_fields().
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / "wpt.json"
-            write_report(path, {"schema": "megi-wpt-report/1"})
+            write_report(path, {"schema": "cruor-wpt-report/1"})
             with self.assertRaises(ValueError) as caught:
                 wpt_report.load_report(path)
         self.assertIn("epoch", str(caught.exception))
@@ -142,7 +142,7 @@ class UpdateProgressWptTest(unittest.TestCase):
             root = Path(tmp)
             status = root / update_progress.STATUS_DIR
             status.mkdir(parents=True)
-            write_report(status / "wpt.json", {"schema": "megi-wpt-report/1"})
+            write_report(status / "wpt.json", {"schema": "cruor-wpt-report/1"})
             (status / "progress.toml").write_text(
                 '[stats]\ntests = 0\n\n[gate]\nstatus = "PASS"\n', encoding="utf-8"
             )

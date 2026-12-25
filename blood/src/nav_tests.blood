@@ -1,0 +1,165 @@
+namespace cruor
+
+// Tests for the navigation layer: URL joining, history and link hit-testing.
+
+fn nav_eq(a: str, b: str) -> bool { a == b }
+
+test "resolve keeps absolute urls" {
+    assert nav_eq(resolve_nav_url("https://a.test/x/y", "https://b.test/z"), "https://b.test/z")
+    assert nav_eq(resolve_nav_url("https://a.test/x/y", "//cdn.test/l.js"), "https://cdn.test/l.js")
+    assert nav_eq(resolve_nav_url("https://a.test/x/y", "data:text/css,a{}"), "data:text/css,a{}")
+}
+
+test "resolve joins absolute paths against the origin" {
+    assert nav_eq(resolve_nav_url("https://a.test/x/y.html", "/root.css"), "https://a.test/root.css")
+    assert nav_eq(resolve_nav_url("http://a.test:8080/x/y", "/r"), "http://a.test:8080/r")
+}
+
+test "resolve joins relative paths against the directory" {
+    assert nav_eq(resolve_nav_url("https://a.test/dir/page.html", "style.css"), "https://a.test/dir/style.css")
+    assert nav_eq(resolve_nav_url("https://a.test/dir/page.html", "./s.css"), "https://a.test/dir/./s.css")
+    assert nav_eq(resolve_nav_url("https://a.test/page.html", "a.css"), "https://a.test/a.css")
+}
+
+test "resolve strips query and fragment from the base" {
+    assert nav_eq(resolve_nav_url("https://a.test/d/p.html?v=1", "s.css"), "https://a.test/d/s.css")
+    assert nav_eq(resolve_nav_url("https://a.test/d/p.html#frag", "s.css"), "https://a.test/d/s.css")
+}
+
+test "history pushes and drops forward entries" {
+    let h = History.new()
+    let h = History.push(h, "a")
+    let h = History.push(h, "b")
+    let h = History.push(h, "c")
+    assert h.index == 2
+    let (h2, url) = History.back(h)
+    assert url is .Some(u) && nav_eq(u, "b")
+    let h3 = History.push(h2, "d")
+    assert h3.index == 2
+    assert nav_eq(h3.entries[2].clone(), "d")
+    assert !History.can_forward(h3)
+}
+
+test "history back and forward walk the stack" {
+    let h = History.new()
+    let h = History.push(h, "a")
+    let h = History.push(h, "b")
+    assert History.can_back(h)
+    let (h, u1) = History.back(h)
+    assert u1 is .Some(v) && nav_eq(v, "a")
+    assert History.can_forward(h)
+    let (h, u2) = History.forward(h)
+    assert u2 is .Some(v) && nav_eq(v, "b")
+    assert !History.can_forward(h)
+}
+
+test "pushing the current url is a no-op" {
+    let h = History.new()
+    let h = History.push(h, "a")
+    let h = History.push(h, "a")
+    assert h.entries.len() == 1
+}
+
+test "link_at picks the innermost link containing the point" {
+    let links: Vec<PageLink> = [
+        PageLink { x: 0, y: 0, w: 200, h: 40, href: "outer" },
+        PageLink { x: 10, y: 5, w: 50, h: 20, href: "inner" },
+    ]
+    assert link_at(links.clone(), 20, 10) is .Some(h) && nav_eq(h, "inner")
+    assert link_at(links.clone(), 150, 30) is .Some(h) && nav_eq(h, "outer")
+    assert link_at(links.clone(), 300, 300) is .None
+    assert link_at(links.clone(), 0 - 1, 0) is .None
+}
+
+// --- WS-3.2 pure navigation helpers (src/nav_resolve.blood) ---
+
+test "final_url_from_response returns the final redirect hop" {
+    assert nav_eq(final_url_from_response("https://b.test/final", "https://a.test/start"), "https://b.test/final")
+    assert nav_eq(final_url_from_response("  http://127.0.0.1:8765/done  ", "https://a.test/start"), "http://127.0.0.1:8765/done")
+    assert nav_eq(final_url_from_response("https://a.test/1 -> https://b.test/2 -> https://c.test/3", "https://a.test/start"), "https://c.test/3")
+    assert nav_eq(final_url_from_response("", "https://a.test/start"), "https://a.test/start")
+    assert nav_eq(final_url_from_response("   ", "https://a.test/start"), "https://a.test/start")
+    // Invalid response URLs never replace the requested target.
+    assert nav_eq(final_url_from_response("/relative", "https://a.test/start"), "https://a.test/start")
+    assert nav_eq(final_url_from_response("javascript:alert(1)", "https://a.test/start"), "https://a.test/start")
+}
+
+test "resolve_nav_strict strips fragments and removes dot segments" {
+    let u = resolve_nav_strict("https://a.test/dir/page.html#frag", "../css/./main.css#v=2")
+    assert u is .Some(v) && nav_eq(v, "https://a.test/css/main.css")
+    let u = resolve_nav_strict("https://a.test/dir/page.html", "./s.css")
+    assert u is .Some(v) && nav_eq(v, "https://a.test/dir/s.css")
+    let u = resolve_nav_strict("https://a.test/dir/page.html", "/a/../b.css?q=1#top")
+    assert u is .Some(v) && nav_eq(v, "https://a.test/b.css?q=1")
+    let u = resolve_nav_strict("https://a.test/dir/page.html", "//cdn.test/x/../y.js#h")
+    assert u is .Some(v) && nav_eq(v, "https://cdn.test/y.js")
+    let u = resolve_nav_strict("https://a.test/dir/page.html", "https://b.test/./p?q=2#top")
+    assert u is .Some(v) && nav_eq(v, "https://b.test/p?q=2")
+    let u = resolve_nav_strict("http://a.test:8080/dir/page", "../root")
+    assert u is .Some(v) && nav_eq(v, "http://a.test:8080/root")
+    let u = resolve_nav_strict("https://a.test/dir/page.html", "#section")
+    assert u is .Some(v) && nav_eq(v, "https://a.test/dir/page.html")
+}
+
+test "resolve_nav_strict rejects unsupported schemes" {
+    assert resolve_nav_strict("https://a.test/p", "javascript:alert(1)") is .None
+    assert resolve_nav_strict("https://a.test/p", "file:///etc/passwd") is .None
+    assert resolve_nav_strict("https://a.test/p", "mailto:x@y") is .None
+    assert resolve_nav_strict("https://a.test/p", "ftp://a.test/x") is .None
+    assert resolve_nav_strict("file:///tmp/p.html", "x.css") is .None
+    assert resolve_nav_strict("https://a.test/p", "//") is .None
+    assert resolve_nav_strict("", "../x") is .None
+    // data: URLs stay allowed, minus the fragment.
+    let u = resolve_nav_strict("https://a.test/p", "data:text/css,a{}#frag")
+    assert u is .Some(v) && nav_eq(v, "data:text/css,a{}")
+}
+
+test "resolve_nav_strict confines local-file bases to the document directory" {
+    let u = resolve_nav_strict("dir/page.html", "./css/a.css#v")
+    assert u is .Some(v) && nav_eq(v, "dir/css/a.css")
+    let u = resolve_nav_strict("dir/page.html", "../other.css?q=1")
+    assert u is .Some(v) && nav_eq(v, "other.css?q=1")
+    assert resolve_nav_strict("dir/page.html", "../../etc/passwd") is .None
+    assert resolve_nav_strict("page.html", "../secret") is .None
+    assert resolve_nav_strict("dir/page.html", "/etc/passwd") is .None
+    let u = resolve_nav_strict("/home/jp/page.html", "style.css")
+    assert u is .Some(v) && nav_eq(v, "/home/jp/style.css")
+    assert resolve_nav_strict("/home/jp/page.html", "../../etc/passwd") is .None
+}
+
+test "materialize_base_dir is a stable app-local hash of the doc url" {
+    let a = materialize_base_dir("https://a.test/dir/page.html")
+    let b = materialize_base_dir("https://a.test/dir/page.html")
+    let c = materialize_base_dir("https://evil.test/page.html")
+    assert a == b
+    assert a != c
+    assert a.starts_with("${NAV_DOC_CACHE_DIR}/")
+    let name = a[NAV_DOC_CACHE_DIR.len() + 1..a.len()]
+    assert name.len() == 64
+    assert !name.contains("/") && !name.contains("..")
+}
+
+test "resolve_doc_base honors only same-origin http(s) base href" {
+    assert resolve_doc_base("https://a.test/d/page.html", "/assets/") == "https://a.test/assets/"
+    assert resolve_doc_base("https://a.test/d/page.html", "https://a.test/x/") == "https://a.test/x/"
+    assert resolve_doc_base("https://a.test/d/page.html", "https://evil.test/x/") == "https://a.test/d/page.html"
+    assert resolve_doc_base("https://a.test/d/page.html", "file:///etc/") == "https://a.test/d/page.html"
+    assert resolve_doc_base("https://a.test/d/page.html", "data:text/css,a") == "https://a.test/d/page.html"
+    assert resolve_doc_base("https://a.test/d/page.html", "") == "https://a.test/d/page.html"
+}
+
+test "history commit helpers move the cursor only on success" {
+    let h = History.push(History.new(), "https://a.test/1")
+    let h = History.push(h, "https://a.test/2")
+    assert history_peek_back(h) is .Some(u) && nav_eq(u, "https://a.test/1")
+    assert history_peek_forward(h) is .None
+    // Peeking never moves the cursor.
+    assert h.index == 1
+    let pushed = history_commit_push(h.clone(), "https://b.test/3")
+    assert pushed.index == 2 && nav_eq(pushed.entries[2].clone(), "https://b.test/3")
+    let back = history_commit_back(h.clone(), "https://b.test/1-final")
+    assert back.index == 0 && nav_eq(back.entries[0].clone(), "https://b.test/1-final")
+    let fwd = history_commit_forward(back, "https://a.test/2")
+    assert fwd.index == 1 && nav_eq(fwd.entries[1].clone(), "https://a.test/2")
+    assert history_commit_push(h.clone(), "").index == h.index
+}

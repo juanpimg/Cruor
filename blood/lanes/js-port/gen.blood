@@ -1,0 +1,245 @@
+namespace cruor_js
+
+// Generator functions and generator objects.
+//
+// The tree-walking interpreter has no continuations, so a generator body is
+// replayed from the start on every resume: each `yield` counts itself, the
+// yields already consumed return the value the caller sent (their operand is
+// not evaluated again), and the first fresh yield suspends by throwing a
+// sentinel value that the driver catches (try/catch in the body passes it
+// through untouched). The call frame is rebuilt on each resume from the saved
+// arguments. Side effects that run before a yield run again on every resume;
+// that limitation is documented in NOTES.md.
+
+pub fn Interp.make_js_function(mut ix: Interp, move params: Vec<Param>, move body: Vec<Stmt>, name: str, generator: bool) -> Value {
+    let f = ix.make_function(params, body, name)
+    if generator {
+        match f {
+            .Obj(h) => ix.heap[h].generator = true,
+            _ => {},
+        }
+    }
+    f
+}
+
+pub fn Interp.make_generator(mut ix: Interp, f: Value, this_v: Value, args: Vec<Value>) -> Value {
+    let h = ix.alloc_object(Option.Some(GENERATOR_PROTO))
+    ix.heap[h].tag = .Generator
+    ix.heap[h].gen_fn = f.clone()
+    ix.heap[h].gen_this = this_v.clone()
+    ix.heap[h].gen_args = args.clone()
+    let sym = ix.key_of(ix.well_known_symbol("iterator"))
+    ix.push_prop(h, sym, Value.Builtin(.GeneratorSelf))
+    Value.Obj(h)
+}
+
+fn Interp.iter_result(mut ix: Interp, value: Value, done: bool) -> Value {
+    let h = ix.alloc_object(Option.Some(OBJECT_PROTO))
+    ix.define_data(h, "value", value.clone())
+    ix.define_data(h, "done", Value.Bool(done))
+    Value.Obj(h)
+}
+
+fn Interp.is_yield_signal(ix: Interp, v: Value) -> bool {
+    match v {
+        .Obj(h) => h == ix.gen_marker,
+        _ => false,
+    }
+}
+
+// `yield [expr]` / `yield* expr` inside a generator body.
+pub fn Interp.eval_yield(mut ix: Interp, move inner: Option<Expr>, delegate: bool) -> Value fails { JsError } {
+    if !ix.gen_active {
+        let err = ix.make_error("SyntaxError", "yield is only valid in a generator")
+        fail JsError.Thrown { value: err }
+    }
+    if delegate {
+        let src = match move inner {
+            .Some(e) => ix.eval(e)?,
+            .None => Value.Undefined,
+        }
+        let values = ix.iter_values_checked(src)?
+        for v in values {
+            let i = ix.gen_seen
+            ix.gen_seen += 1
+            if i < ix.gen_skip {
+                continue
+            }
+            ix.gen_yielded.push(v.clone())
+            fail JsError.Thrown { value: Value.Obj(ix.gen_marker) }
+        }
+        if ix.gen_skip > 0 && ix.gen_sent.len() > 0 {
+            return ix.gen_sent[ix.gen_sent.len() - 1].clone()
+        }
+        return Value.Undefined
+    }
+    let v = match move inner {
+        .Some(e) => ix.eval(e)?,
+        .None => Value.Undefined,
+    }
+    let i = ix.gen_seen
+    ix.gen_seen += 1
+    if i < ix.gen_skip {
+        return ix.gen_sent[i].clone()
+    }
+    if i == ix.gen_throw_at {
+        ix.gen_throw_at = std.u64.MAX
+        fail JsError.Thrown { value: ix.gen_throw_value.clone() }
+    }
+    ix.gen_yielded.push(v.clone())
+    // Unwind to the driver; the marker value is caught there.
+    fail JsError.Thrown { value: Value.Obj(ix.gen_marker) }
+}
+
+// One resume of generator `h`: method 0 next(v), 1 return(v), 2 throw(e).
+pub fn Interp.gen_resume(mut ix: Interp, h: u64, method: u64, move arg: Value) -> Value fails { JsError } {
+    if ix.heap[h].tag != .Generator {
+        return Value.Undefined
+    }
+    if ix.heap[h].gen_state == 3 {
+        let err = ix.make_error("TypeError", "Generator is already running")
+        fail JsError.Thrown { value: err }
+    }
+    if method == 1 {
+        ix.heap[h].gen_state = 2
+        return ix.iter_result(arg, true)
+    }
+    if ix.heap[h].gen_state == 2 {
+        if method == 2 {
+            fail JsError.Thrown { value: arg }
+        }
+        return ix.iter_result(Value.Undefined, true)
+    }
+    if method == 2 && ix.heap[h].gen_state == 0 {
+        // throw() on a generator that never started does not run the body.
+        ix.heap[h].gen_state = 2
+        fail JsError.Thrown { value: arg }
+    }
+
+    let was_suspended = ix.heap[h].gen_state == 1
+    ix.heap[h].gen_state = 3
+    let fnv = ix.heap[h].gen_fn.clone()
+    let fh = match fnv {
+        .Obj(x) => x,
+        _ => 0,
+    }
+    let parent = ix.heap[fh].env
+    let this_v = ix.heap[h].gen_this.clone()
+    let gen_args = ix.heap[h].gen_args.clone()
+    // Resuming a suspended yield makes the argument the value of that yield.
+    if was_suspended && method == 0 {
+        ix.heap[h].gen_sent.push(arg.clone())
+    }
+    let journal = ix.heap[h].gen_sent.clone()
+    let caller = ix.current
+    ix.frames.push(Frame { parent, vars: [], function_scope: true })
+    let id = ix.frames.len() - 1
+    ix.current = id
+
+    let outer_active = ix.gen_active
+    let outer_seen = ix.gen_seen
+    let outer_skip = ix.gen_skip
+    let outer_sent = ix.gen_sent.clone()
+    let outer_yielded = ix.gen_yielded.clone()
+    let outer_throw_at = ix.gen_throw_at
+    let outer_throw_value = ix.gen_throw_value.clone()
+    ix.gen_active = true
+    ix.gen_seen = 0
+    ix.gen_skip = journal.len()
+    ix.gen_sent = journal.clone()
+    ix.gen_yielded = []
+    ix.gen_throw_at = std.u64.MAX
+    ix.gen_throw_value = Value.Undefined
+    // throw(e) raises at the pending yield (the one after the last sent
+    // value); a completed generator was handled above.
+    if method == 2 {
+        ix.gen_throw_at = journal.len()
+        ix.gen_throw_value = arg.clone()
+    }
+
+    let outcome: Outcome = try {
+        let params = ix.heap[fh].params.clone()
+        let i = 0
+        while i < params.len() {
+            let prm = params[i].clone()
+            if prm.rest {
+                let restv: Vec<Value> = []
+                let j = i
+                while j < gen_args.len() {
+                    restv.push(gen_args[j].clone())
+                    j += 1
+                }
+                let arr = ix.alloc_array(restv)
+                ix.frames[id].vars.push(Binding { name: prm.name.clone(), value: Value.Obj(arr) })
+                break
+            }
+            let a = if i < gen_args.len() {
+                gen_args[i].clone()
+            } else {
+                Value.Undefined
+            }
+            let bound = match prm.default {
+                .Some(e) => match a {
+                    .Undefined => ix.eval(e)?,
+                    other => other,
+                },
+                .None => a,
+            }
+            ix.frames[id].vars.push(Binding { name: prm.name.clone(), value: bound })
+            i += 1
+        }
+        let fname = ix.heap[fh].name.clone()
+        if fname != "" {
+            ix.frames[id].vars.push(Binding { name: fname, value: Value.Obj(fh) })
+        }
+        ix.frames[id].vars.push(Binding { name: "this", value: this_v })
+        let args_arr = ix.alloc_array(gen_args.clone())
+        ix.frames[id].vars.push(Binding { name: "arguments", value: Value.Obj(args_arr) })
+        ix.frames[id].vars.push(Binding { name: "new.target", value: Value.Undefined })
+        let body = ix.heap[fh].body.clone()
+        ix.hoist(body.clone())
+        Outcome.Flow(ix.exec_body(body)?)
+    } catch {
+        JsError.Thrown { value } => Outcome.Thrown(value),
+    }
+    ix.current = caller
+
+    let last_yield = if ix.gen_yielded.len() > 0 {
+        ix.gen_yielded[ix.gen_yielded.len() - 1].clone()
+    } else {
+        Value.Undefined
+    }
+    ix.gen_active = outer_active
+    ix.gen_seen = outer_seen
+    ix.gen_skip = outer_skip
+    ix.gen_sent = outer_sent
+    ix.gen_yielded = outer_yielded
+    ix.gen_throw_at = outer_throw_at
+    ix.gen_throw_value = outer_throw_value
+
+    match outcome {
+        .Flow(flow) => match flow {
+            .Return(v) => {
+                if ix.is_yield_signal(v) {
+                    ix.heap[h].gen_state = 1
+                    return ix.iter_result(last_yield, false)
+                }
+                ix.heap[h].gen_state = 2
+                ix.heap[h].gen_result = v.clone()
+                return ix.iter_result(v, true)
+            },
+            _ => {
+                ix.heap[h].gen_state = 2
+                return ix.iter_result(Value.Undefined, true)
+            },
+        },
+        .Thrown(v) => {
+            if ix.is_yield_signal(v.clone()) {
+                ix.heap[h].gen_state = 1
+                return ix.iter_result(last_yield, false)
+            }
+            ix.heap[h].gen_state = 2
+            fail JsError.Thrown { value: v }
+        },
+    }
+}

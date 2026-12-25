@@ -1,0 +1,481 @@
+namespace cruor
+
+// The Cruor browser window: address bar, navigation, scrolling and the page
+// painted into the window.
+
+@derive(Eq)
+pub enum Msg {
+    SetUrl(str),
+    Go,
+    Back,
+    Forward,
+    Reload,
+    Quit,
+    Click(f32, f32),
+    Wheel(f32),
+    ScrollTo(i64),
+}
+
+pub const VIEW_H: u64 = 560
+
+pub struct State {
+    pub url: str,
+    pub history: History,
+    pub status: str,
+    pub title: str,
+    pub loading: bool,
+    pub doc_url: str,
+    pub width: u64,
+    pub height: u64,
+    pub pixels: Vec<u8>,
+    pub links: Vec<PageLink>,
+    pub page_image: ui.ImageId,
+    pub needs_upload: bool,
+    pub pending: Option<str>,
+    pub scroll: u64,
+    pub budget: FrameBudget,
+    /// HTTP response cache (RFC 9111 subset) shared by all navigations.
+    pub cache: Vec<CacheEntry>,
+    /// Per-browser cookie jar (RFC 6265 subset).
+    pub jar: CookieJar,
+    /// Monotonic navigation counter, part of the frame key so reloads repaint.
+    pub revision: u64,
+    /// Unconsumed sub-point trackpad scroll delta.
+    pub dy_carry: f32,
+    /// History cursor snapshot taken before a pending navigation, restored on failure.
+    pub history_before_pending: History,
+    /// App data directory for on-disk cache and cookie jar persistence (WS-7.2).
+    pub data_dir: str = "",
+    /// Live JS interpreter for the loaded document, kept for timers/events
+    /// (audit R2 #9).
+    pub script_host: Option<ScriptHost> = .None,
+}
+
+pub fn State.empty() -> State {
+    State {
+        url: "".clone(),
+        history: History.new(),
+        status: "ready".clone(),
+        title: "Cruor".clone(),
+        loading: false,
+        doc_url: "".clone(),
+        width: 0,
+        height: 0,
+        pixels: [],
+        links: [],
+        page_image: ui.ImageId.none(),
+        needs_upload: false,
+        pending: .None,
+        scroll: 0,
+        budget: FrameBudget.new(),
+        cache: [],
+        jar: CookieJar.new(),
+        revision: 1,
+        dy_carry: 0.0,
+        history_before_pending: History.new(),
+        data_dir: "".clone(),
+        script_host: .None,
+    }
+}
+
+// --- rendering (pure: bytes in, bitmap + links out) ---
+
+pub struct Rendered {
+    pub width: u64,
+    pub height: u64,
+    pub pixels: Vec<u8>,
+    pub links: Vec<PageLink>,
+    pub base: str,
+    pub title: str,
+    pub has_scripts: bool,
+    pub scripts_run: u64,
+    pub script_error: str,
+}
+
+/// Pure render: no filesystem, so inline styles and CSS from the document only.
+///
+/// Used by tests and by callers that already have the document bytes.
+pub fn render_document_pure(html: str, width: u64, base: str) -> Rendered {
+    let d = parse(html)
+    let (d, scripts_run, script_error) = run_document_scripts(move d, html.clone())
+    let rules = parse_stylesheet(collect_inline_styles(d))
+    let styles = compute_all_vp(d, rules, Viewport.new(width, 600))
+    let tree = layout_vp(d, styles, Viewport.new(width, 600))
+    let height = Layout.height(tree)
+    let canvas = Canvas.new(width, height)
+    canvas.clear(Color.hex(0xFFFFFF))
+    paint(tree, mut canvas)
+    let buf = std.bytes.Bytes.new()
+    buf.push_bytes(canvas.view())
+    Rendered {
+        width,
+        height,
+        pixels: std.bytes.Bytes.into_vec(move buf),
+        links: page_links(d, tree),
+        base: base.clone(),
+        title: document_title(d),
+        has_scripts: document_has_scripts(d),
+        scripts_run,
+        script_error: script_error.clone(),
+    }
+}
+
+/// Lays out and paints `html` at `width` CSS px with the document's own
+/// stylesheets (inline, linked and remote-cached) and images. The pure clock
+/// path (now_ms=0) keeps the existing test signature; the browser shell uses
+/// `render_document_hosted` to keep the interpreter alive.
+pub fn render_document(html: str, width: u64, base: str) -> Rendered needs { std.sys.Fs } {
+    let d = parse(html)
+    let (d, scripts_run, script_error) = run_document_scripts(move d, html.clone())
+    finish_render(d, width, base, scripts_run, script_error)
+}
+
+/// Paints a parsed document whose inline scripts have already been executed.
+/// Shared by `render_document` and `render_document_hosted`.
+pub fn finish_render(d: Dom, width: u64, base: str, scripts_run: u64, script_error: str) -> Rendered needs { std.sys.Fs } {
+    let rules = parse_stylesheet(load_sheet_with_imports(d, base.clone(), Viewport.new(width, 600)))
+    let styles = compute_all_vp(d, rules, Viewport.new(width, 600))
+    let res = load_images_vp(d, base.clone(), Viewport.new(width, 600))
+    let tree = layout_res(d, styles, width, move res)
+    let height = Layout.height(tree)
+    let canvas = Canvas.new(width, height)
+    canvas.clear(Color.hex(0xFFFFFF))
+    paint(tree, mut canvas)
+    let buf = std.bytes.Bytes.new()
+    buf.push_bytes(canvas.view())
+    Rendered {
+        width,
+        height,
+        pixels: std.bytes.Bytes.into_vec(move buf),
+        links: page_links(d, tree),
+        base: base.clone(),
+        title: document_title(d),
+        has_scripts: document_has_scripts(d),
+        scripts_run,
+        script_error: script_error.clone(),
+    }
+}
+
+/// Text of the first `<title>` in document order, or "Cruor" when absent.
+pub fn document_title(d: Dom) -> str {
+    for i in 0..d.len() {
+        if d.kind(i) == .Element && d.tag(i) == "title" {
+            let text = ""
+            for c in 0..d.child_count(i) {
+                let ch = d.child(i, c)
+                if d.kind(ch) == .Text { text.push(d.text(ch)) }
+            }
+            let trimmed = text.trim().clone()
+            if trimmed.len() > 0 { return trimmed }
+        }
+    }
+    "Cruor".clone()
+}
+
+/// Whether the document carries at least one `<script>` element.
+pub fn document_has_scripts(d: Dom) -> bool {
+    for i in 0..d.len() {
+        if d.kind(i) == .Element && d.tag(i) == "script" { return true }
+    }
+    false
+}
+
+// --- view ---
+
+pub fn ui_draw(s: State, mut v: ui.View<Msg>) {
+    v.col("root", ui.Box { gap: 6.0, pad: ui.Insets.all(6.0) }) { mut v =>
+        v.row("bar", ui.Box { gap: 6.0, align: ui.Align.Center }) { mut v =>
+            v.button("back", "<", Msg.Back)
+            v.button("fwd", ">", Msg.Forward)
+            v.button("reload", "R", Msg.Reload)
+            v.field("url", "URL", s.url.clone(), ui.FieldSpec { w: ui.Sizing.Fill }, |move u| Msg.SetUrl(u))
+            v.button("go", "Go", Msg.Go)
+            v.button("quit", "Quit", Msg.Quit)
+        }
+        v.label(s.status_line())
+        v.scroll("page", ui.Box { h: ui.Sizing.Fixed { pt: VIEW_H.to_f32() } }) { mut v =>
+            if s.width > 0 && s.height > 0 && !s.page_image.is_none() {
+                let rows = visible_rows(s.height, VIEW_H, s.scroll)
+                v.image("page", ui.Size { w: s.width.to_f32(), h: rows.to_f32() }, s.page_image)
+            } else {
+                v.label("Nothing loaded yet".clone())
+            }
+        }
+        // Window-level shortcuts and wheel/keyboard scrolling.
+        v.key(ui.KeyIn.Char { ch: 108u32 }, ui.Mods { ctrl: true }, Msg.Go)
+        v.key(ui.KeyIn.Char { ch: 108u32 }, ui.Mods { cmd: true }, Msg.Go)
+        v.key(ui.KeyIn.Enter, ui.Mods {}, Msg.Go)
+        v.key(ui.KeyIn.PageDown, ui.Mods {}, Msg.Wheel(VIEW_H.to_f32()))
+        v.key(ui.KeyIn.PageUp, ui.Mods {}, Msg.Wheel(0.0 - VIEW_H.to_f32()))
+        v.key(ui.KeyIn.Down, ui.Mods {}, Msg.Wheel(60.0))
+        v.key(ui.KeyIn.Up, ui.Mods {}, Msg.Wheel(0.0 - 60.0))
+        v.key(ui.KeyIn.Space, ui.Mods {}, Msg.Wheel(VIEW_H.to_f32()))
+        // Pointer events on the page area: clicks resolve links, wheel scrolls.
+        v.stack("page-input", ui.Box { h: ui.Sizing.Fixed { pt: VIEW_H.to_f32() } }, |mut v| {
+            v.rect("page-hit", ui.Box { w: ui.Sizing.Fill, h: ui.Sizing.Fixed { pt: VIEW_H.to_f32() } })
+            v.on_input(|move e| page_input(s, move e))
+        })
+    }
+}
+
+/// Routes a raw input event on the page area to a message.
+fn page_input(s: State, move e: ui.InputEvent) -> ui.Reply<Msg> {
+    match e.kind {
+        .Down { button, .. } => {
+            if button is .Left { .Send(Msg.Click(e.x, e.y)) } else { .Pass }
+        }
+        .Wheel { dy, .. } => .Send(Msg.Wheel(dy)),
+        _ => .Pass,
+    }
+}
+
+pub fn State.status_line(s: State) -> str {
+    if s.loading { return "...".clone() }
+    if s.status.len() > 0 { return s.status.clone() }
+    "ready".clone()
+}
+
+/// Page coordinate of a viewport click and the link under it, if any.
+pub fn State.link_at_point(s: State, x: f32, y: f32) -> Option<str> {
+    let (px, py) = page_point(x, y, s.scroll)
+    link_at(s.links.clone(), px, py)
+}
+
+/// Uploads the visible band of the page bitmap to the window.
+pub fn sync_page_image(mut s: State, mut w: ui.Window) -> () needs { ui.WindowHost } {
+    if !s.needs_upload { return }
+    if s.width == 0 || s.height == 0 || s.pixels.len() == 0 {
+        s.needs_upload = false
+        return
+    }
+    let rows = visible_rows(s.height, VIEW_H, s.scroll)
+    let band = crop_rows(s.pixels.clone(), s.width, s.height, s.scroll, rows)
+    if band.len() == 0 {
+        s.needs_upload = false
+        return
+    }
+    s.page_image = w.replace_image(s.page_image, band.view_of(), s.width, rows)
+    s.needs_upload = false
+}
+
+// Inline `<style>` text of a document (no filesystem): used by the pure render.
+fn collect_inline_styles(d: Dom) -> str {
+    let out = ""
+    collect_inline_styles_into(mut out, d, 0, 0)
+    out
+}
+
+fn collect_inline_styles_into(mut out: str, d: Dom, node: u64, depth: u64) {
+    if node >= d.len() || depth >= MAX_DOM_DEPTH { return }
+    if d.kind(node) == .Element {
+        let tag = d.tag(node)
+        if tag == "style" {
+            for i in 0..d.child_count(node) {
+                let ch = d.child(node, i)
+                if d.kind(ch) == .Text {
+                    out.push(d.text(ch))
+                }
+            }
+        }
+    }
+    for i in 0..d.child_count(node) {
+        collect_inline_styles_into(mut out, d, d.child(node, i), depth + 1)
+    }
+}
+
+// --- shell navigation state: clock, HTTP cache, cookies and subresources ---
+
+/// Epoch seconds from the wall clock; 0 when the clock is unavailable.
+pub fn wall_secs() -> u64 needs { std.sys.Clock } {
+    let ns = std.sys.Clock.wall().ns
+    if ns <= 0 { return 0 }
+    (ns / 1_000_000_000).to_u64()
+}
+
+/// Stored response for `url` (RFC 9111 §3: no-store is never reusable).
+pub fn find_cache_entry(entries: Vec<CacheEntry>, url: str) -> Option<CacheEntry> {
+    find_cache_entry_with_cookie(entries, url, "".clone())
+}
+
+/// Like `find_cache_entry`, but never reuses a shared entry for a credentialed
+/// request (`cookie` non-empty) or a `Vary: *` entry (audit R2 #11).
+pub fn find_cache_entry_with_cookie(entries: Vec<CacheEntry>, url: str, cookie: str) -> Option<CacheEntry> {
+    if cookie.len() > 0 { return .None }
+    for e in entries {
+        if e.url == url && !e.no_store && !e.vary_star { return .Some(e.clone()) }
+    }
+    .None
+}
+
+/// Stores a successful response under its final URL (RFC 9111 §3: no-store is
+/// never kept), then evicts to the cache's byte and entry budgets.
+pub fn cache_response(entries: Vec<CacheEntry>, page: FetchedPage, target: str, now: u64) -> Vec<CacheEntry> {
+    cache_response_with_cookie(entries, page, target, now, "".clone())
+}
+
+/// Like `cache_response`, but refuses to store responses to credentialed
+/// requests or responses with `Vary: *` / Vary on credentials (audit R2 #11).
+pub fn cache_response_with_cookie(entries: Vec<CacheEntry>, page: FetchedPage, target: str, now: u64, cookie: str) -> Vec<CacheEntry> {
+    let (max_age, no_store, no_cache) = freshness_from_headers(
+        page.cache_control.clone(), "".clone(), now,
+    )
+    if no_store || page.error.len() > 0 || page.vary_star || cookie.len() > 0 {
+        return entries.clone()
+    }
+    let key = final_url_from_response(page.url.clone(), target.clone())
+    let kept: Vec<CacheEntry> = []
+    for e in entries {
+        if e.url != key { kept.push(e.clone()) }
+    }
+    kept.push(CacheEntry {
+        url: key,
+        etag: page.etag.clone(),
+        last_modified: page.last_modified.clone(),
+        body: std.bytes.of_str(page.html.clone()),
+        stored_at: now,
+        max_age,
+        no_store: false,
+        no_cache,
+        vary_star: false,
+    })
+    evict_to_fit(kept, CACHE_MAX_BYTES, CACHE_MAX_ENTRIES)
+}
+
+/// First `<base href>` of the document, or "" (HTML §4.2.3: first wins).
+pub fn first_base_href(d: Dom) -> str {
+    for i in 0..d.len() {
+        if d.kind(i) == .Element && d.tag(i) == "base" {
+            return d.attr(i, "href") ?? ""
+        }
+    }
+    ""
+}
+
+fn w3_rel_is_stylesheet(rel: str) -> bool {
+    for part in rel.split(" ") {
+        if std.text.eq_ignore_ascii_case(part, "stylesheet") { return true }
+    }
+    false
+}
+
+/// Materializes `<link rel=stylesheet>` and `<img>` subresources of an http(s)
+/// page into `base_dir`, resolving relative references against `<base href>`
+/// (or `doc_url`, HTML §4.2.3). Absolute remote references follow the same
+/// `remote_cache_path` convention as `materialize_remote`; relative ones are
+/// written where `resource.blood:confine_ref` will look for them.
+pub fn materialize_page_remote(d: Dom, doc_url: str, base_href: str, base_dir: str, jar: CookieJar, now: u64) -> u64 needs { std.sys.Fs, http.Client } {
+    let base = resolve_doc_base(doc_url.clone(), base_href)
+    let seen = Map.new<str, bool>()
+    let saved = 0
+    for i in 0..d.len() {
+        if d.kind(i) != .Element { continue }
+        let tag = d.tag(i)
+        let (attr, max_bytes) = if tag == "link" {
+            if !w3_rel_is_stylesheet(d.attr(i, "rel") ?? "") { continue }
+            ("href", REMOTE_MAX_STYLESHEET_BYTES)
+        } else if tag == "img" {
+            ("src", REMOTE_MAX_IMAGE_BYTES)
+        } else {
+            continue
+        }
+        let reference = (d.attr(i, attr) ?? "").trim().clone()
+        if reference.len() == 0 || reference.starts_with("data:") { continue }
+        if seen.contains(reference) { continue }
+        seen.insert(reference.clone(), true)
+        let url = match resolve_nav_strict(base.clone(), reference.clone()) {
+            .Some(u) => u,
+            .None => continue,
+        }
+        if !is_navigable_url(url.clone()) { continue }
+        let local = if is_remote_ref(reference.clone()) {
+            remote_cache_path(base_dir.clone(), reference.clone())
+        } else {
+            confine_ref(base_dir.clone(), reference.clone())
+        }
+        if local.len() == 0 { continue }
+        // Audit R2 #17: skip fetching when cached and fresh (TTL 300s).
+        let stored_at = remote_stamp_read(local.clone())
+        let exists: bool = try { std.sys.Fs.exists(local.clone())? } catch {
+            std.sys.IoError { .. } => false,
+        }
+        if exists && now > 0 && cache_entry_fresh(stored_at, now, REMOTE_CACHE_TTL_SECS) {
+            continue
+        }
+        // Same-origin cookie header for the subresource request, if any.
+        let cookie = CookieJar.header_for(
+            jar.clone(),
+            cookie_host_from_url(url.clone()),
+            cookie_path_from_url(url.clone()),
+            cookie_secure_from_url(url.clone()),
+            now,
+        )
+        let bytes = fetch_remote_bytes_with_cookie(url, max_bytes, cookie)
+        if bytes.len() == 0 { continue }
+        let dir = dir_name(local.clone())
+        let ok = try {
+            if dir.len() > 0 { std.sys.Fs.make_dir_all(dir)? }
+            std.sys.Fs.write(local.clone(), bytes)?
+            if now > 0 { let _ = remote_stamp_write(local.clone(), now) }
+            true
+        } catch {
+            std.sys.IoError { .. } => false,
+        }
+        if !ok { continue }
+        saved += 1
+    }
+    saved
+}
+
+/// Commits the history cursor after a successful load: Back/Forward move to
+/// the neighboring entry (updating it to the final URL if redirected), while
+/// Go/Reload/link clicks push a new entry.
+pub fn commit_navigation(h: History, target: str, final_url: str) -> History {
+    if History.can_back(h.clone()) && h.entries[h.index - 1] == target {
+        return history_commit_back(h, final_url)
+    }
+    if History.can_forward(h.clone()) && h.entries[h.index + 1] == target {
+        return history_commit_forward(h, final_url)
+    }
+    history_commit_push(h, final_url)
+}
+
+/// Key of the content currently on screen, including status and revision so a
+/// reload or a failed load always forces a repaint (WS-3.1 #10).
+pub fn frame_key_state(s: State) -> str {
+    "${frame_key(s.url.clone(), s.width, s.height, s.scroll)}|${s.status}|${s.revision}"
+}
+
+/// Reads a document by path; "" when it cannot be read.
+pub fn read_document(path: str) -> str needs { std.sys.Fs } {
+    let text = try { std.sys.Fs.read_text(path.clone())? } catch {
+        std.sys.IoError { .. } => "",
+        std.Malformed { .. } => "",
+    }
+    text
+}
+
+fn show_action(a: FrameAction) -> str {
+    match a {
+        .Repaint => "repaint".clone(),
+        .Skipped => "skipped".clone(),
+    }
+}
+
+/// Same-document `#fragment` jump: keeps the loaded page and history intact,
+/// scrolling to a known anchor or reporting it gracefully (audit R2 #10).
+pub fn jump_to_fragment(mut s: State, href: str) {
+    let frag = href[1..href.len()].clone()
+    match fragment_y(s.links.clone(), frag.clone()) {
+        .Some(y) => {
+            let next = clamp_scroll(s.height, VIEW_H, y.to_i64())
+            if next != s.scroll {
+                s.budget = FrameBudget.invalidate(s.budget.clone())
+                s.needs_upload = true
+            }
+            s.scroll = next
+            s.dy_carry = 0.0
+            s.status = "jumped to #${frag}".clone()
+        }
+        .None => { s.status = "anchor #${frag} not found".clone() }
+    }
+}

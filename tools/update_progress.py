@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Generate Megi's progress status from real repository data.
+"""Generate Cruor's progress status from real repository data.
 
 Produces, deterministically, from `docs/status/progress.toml` plus measured repository
 statistics:
@@ -120,7 +120,7 @@ GATE_SUITES = {
 
 def run_gate(root: Path, manifest_gate: dict[str, str]) -> dict[str, str]:
     """Runs `test_harness --summary` and parses the 4 suites + PASS/FAIL."""
-    result = run(root, ["cargo", "run", "-q", "-p", "megi-test-harness", "--", "--summary"], timeout=900)
+    result = run(root, ["cargo", "run", "-q", "-p", "cruor-test-harness", "--", "--summary"], timeout=900)
     output = result.stdout + result.stderr
     gate = {"status": "FAIL", "verified_commit": ""}
     # If any suite count cannot be parsed from the fresh output, the gate cannot be trusted:
@@ -288,7 +288,7 @@ def print_stats(root: Path, artifacts: dict[str, bytes], stats: dict, gate: dict
 
 
 def main(argv: list[str]) -> int:
-    parser = argparse.ArgumentParser(description="Generate Megi's progress status page (stdlib only).")
+    parser = argparse.ArgumentParser(description="Generate Cruor's progress status page (stdlib only).")
     parser.add_argument("--write", action="store_true", help="regenerate artifacts (default)")
     parser.add_argument("--check", action="store_true", help="verify artifacts are up to date; exit 1 if stale")
     parser.add_argument("--no-count", action="store_true", help="reuse the manifest test count instead of running cargo")

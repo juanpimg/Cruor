@@ -7,7 +7,7 @@ class WorkPackageSchemaTests(unittest.TestCase):
         return {"id": "WP-WPT-abc123", "source": "wpt", "file": "crates/css/src/lib.rs",
                 "expected": "subtest PASS", "actual": "subtest FAIL", "spec": "CSS Syntax L3 §4",
                 "acceptance": "subtest passes and regression test added",
-                "verify_cmd": "cargo test -p megi-css wpt_regression",
+                "verify_cmd": "cargo test -p cruor-css wpt_regression",
                 "metric": "wpt_passed", "milestone": "M0", "impact": 5, "frequency": 3}
 
     def test_valid_work_package_is_accepted(self):

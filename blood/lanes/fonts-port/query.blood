@@ -1,0 +1,338 @@
+namespace cruor_fonts
+
+// Font-family resolution and @font-face alias selection.
+// Ported from crates/fonts/src/db/query.rs.
+
+// Expands a CSS family list into the ordered candidates of the face store.
+// Generic families contribute their documented named fallbacks first and the
+// coarse generic class after them (CSS Fonts 4 §3.1 / §5.2).
+pub fn expand_families(families: [str]) -> Vec<Family> {
+    let expanded: Vec<Family> = []
+    for family in families {
+        // A quoted family name is always literal, never a generic keyword (#1239).
+        let quoted = is_quoted_family(family.clone())
+        let literal = unmark_family(family.clone())
+        let keyword = ascii_lower(literal.clone())
+        if !quoted && keyword == "sans-serif" {
+            // `sans-serif` names the platform default UI face: try the named
+            // defaults first and keep the generic only as a last resort.
+            push_family_names(mut expanded, SANS_FALLBACKS)
+            expanded.push(Family.SansSerif)
+            continue
+        }
+        let is_generic = false
+        if !quoted {
+            match keyword {
+                // system-ui is the platform UI font; do not use the SansSerif
+                // generic (fontdb maps it to Arial, which would outrank Noto).
+                "system-ui" | "ui-sans-serif" => {
+                    push_family_names(mut expanded, SYSTEM_UI_FALLBACKS)
+                }
+                "serif" | "ui-serif" => {
+                    is_generic = true
+                    expanded.push(Family.Serif)
+                    push_family_names(mut expanded, SERIF_FALLBACKS)
+                }
+                "monospace" | "ui-monospace" => {
+                    is_generic = true
+                    expanded.push(Family.Monospace)
+                    push_family_names(mut expanded, MONO_FALLBACKS)
+                }
+                "cursive" => {
+                    is_generic = true
+                    expanded.push(Family.Cursive)
+                    push_family_names(mut expanded, CURSIVE_FALLBACKS)
+                }
+                "fantasy" => {
+                    is_generic = true
+                    expanded.push(Family.Fantasy)
+                    push_family_names(mut expanded, FANTASY_FALLBACKS)
+                }
+                "emoji" => {
+                    is_generic = true
+                    expanded.push(Family.SansSerif)
+                    expanded.push(Family.Name("Noto Color Emoji".clone()))
+                    expanded.push(Family.Name("Apple Color Emoji".clone()))
+                    expanded.push(Family.Name("Segoe UI Emoji".clone()))
+                }
+                "math" => {
+                    is_generic = true
+                    expanded.push(Family.Serif)
+                    expanded.push(Family.Name("STIX Two Math".clone()))
+                    expanded.push(Family.Name("Cambria Math".clone()))
+                    expanded.push(Family.Name("Latin Modern Math".clone()))
+                }
+                "fangsong" => {
+                    expanded.push(Family.Name("FangSong".clone()))
+                    expanded.push(Family.Name("STFangsong".clone()))
+                }
+                _ => {}
+            }
+        }
+        if !is_generic || !generic_families_contains(keyword.clone()) {
+            // Explicit family name (also keeps e.g. "system-ui" as a name).
+            expanded.push(Family.Name(literal.clone()))
+            // Blink accepts only fontconfig's metric-compatible MS-core aliases
+            // for missing named families; a generic answer is rejected in
+            // favour of the UA standard font.
+            match chrome_substitute(keyword) {
+                .Some(substitute) => expanded.push(Family.Name(substitute)),
+                .None => {}
+            }
+        }
+    }
+    expanded
+}
+
+fn push_family_names(mut out: Vec<Family>, names: [str]) {
+    for name in names {
+        out.push(Family.Name(name.clone()))
+    }
+}
+
+// CSS Fonts 4 §4.5 face-matching score against the requested descriptors;
+// lower wins. All penalties are non-negative, so the score is u32 (the oracle
+// uses i32).
+pub fn face_match_score(
+    face: FaceInfo,
+    wanted_style: FontStyle,
+    weight: u16,
+    stretch: Stretch,
+) -> u32 {
+    let style_penalty: u32 = if face.style == wanted_style {
+        0
+    } else if face.style == FontStyle.Italic && wanted_style == FontStyle.Oblique {
+        100
+    } else if face.style == FontStyle.Oblique && wanted_style == FontStyle.Italic {
+        100
+    } else {
+        1000
+    }
+    let weight_penalty = abs_diff_u16(face.weight, weight)
+    let stretch_penalty: u32 = if face.stretch == stretch { 0 } else { 100 }
+    style_penalty + weight_penalty + stretch_penalty
+}
+
+// True when one face's family table mentions `family` (ASCII case-insensitive).
+fn face_has_family(face: FaceInfo, family: str) -> bool {
+    for (name, _) in face.families.clone() {
+        if std.text.eq_ignore_ascii_case(name, family.clone()) {
+            return true
+        }
+    }
+    false
+}
+
+// Resolves a generic candidate to the store's pinned family name.
+fn generic_family_name(store: FaceStore, family: Family) -> str {
+    match family {
+        .Name(name) => name,
+        .Serif => FaceStore.family_name(store, "serif".clone()) ?? "",
+        .SansSerif => FaceStore.family_name(store, "sans-serif".clone()) ?? "",
+        .Monospace => FaceStore.family_name(store, "monospace".clone()) ?? "",
+        .Cursive => FaceStore.family_name(store, "cursive".clone()) ?? "",
+        .Fantasy => FaceStore.family_name(store, "fantasy".clone()) ?? "",
+    }
+}
+
+fn family_list_matches(store: FaceStore, face: FaceInfo, families: Vec<Family>) -> bool {
+    for family in families {
+        if face_has_family(face.clone(), generic_family_name(store.clone(), family)) {
+            return true
+        }
+    }
+    false
+}
+
+// fontdb::Database::query stand-in: the lowest-scoring face whose family
+// table mentions one of the requested families. The exact CSS Fonts 4
+// algorithm lives in the blocked fontdb; this keeps the selection policy the
+// engine relies on (family filter, then the score above).
+pub fn FaceStore.query(
+    store: FaceStore,
+    families: Vec<Family>,
+    weight: u16,
+    style: FontStyle,
+    stretch: Stretch,
+) -> Option<u64> {
+    let best: Option<u64> = .None
+    let best_score: u32 = 0
+    let have = false
+    for face in FaceStore.faces(store.clone()) {
+        if !family_list_matches(store.clone(), face.clone(), families.clone()) {
+            continue
+        }
+        let score = face_match_score(face.clone(), style, weight, stretch)
+        if !have || score < best_score {
+            have = true
+            best_score = score
+            best = .Some(face.id)
+        }
+    }
+    best
+}
+
+// Best @font-face alias face for a family list, with its unicode-range.
+pub fn FontDatabase.alias_face_with_ranges(
+    db: FontDatabase,
+    families: [str],
+    weight: u16,
+    style: FontStyle,
+    stretch: Stretch,
+) -> Option<(u64, Vec<(u32, u32)>)> {
+    for family in families {
+        let name = ascii_lower(unmark_family(family.clone()))
+        match db.aliases.lookup(name) {
+            .Some(entries) => {
+                let best: Option<(u32, u64, Vec<(u32, u32)>)> = .None
+                for entry in entries {
+                    match FaceStore.face(db.store.clone(), entry.id) {
+                        .Some(face) => {
+                            let score = face_match_score(face, style, weight, stretch)
+                            let better = match best.clone() {
+                                .Some(current) => score < current.0,
+                                .None => true,
+                            }
+                            if better {
+                                best = .Some((score, entry.id, entry.unicode_ranges.clone()))
+                            }
+                        }
+                        .None => {}
+                    }
+                }
+                match best {
+                    .Some(chosen) => return .Some((chosen.1, chosen.2)),
+                    .None => {}
+                }
+            }
+            .None => {}
+        }
+    }
+    .None
+}
+
+// Best @font-face alias face without its ranges.
+pub fn FontDatabase.alias_face(
+    db: FontDatabase,
+    families: [str],
+    weight: u16,
+    style: FontStyle,
+    stretch: Stretch,
+) -> Option<u64> {
+    match FontDatabase.alias_face_with_ranges(db, families, weight, style, stretch) {
+        .Some(found) => .Some(found.0),
+        .None => .None,
+    }
+}
+
+// All faces of an @font-face alias, best match first; ties prefer the rule
+// defined last (CSS Fonts 4 §4.5.1).
+pub fn FontDatabase.alias_faces(
+    db: FontDatabase,
+    family: str,
+    weight: u16,
+    style: FontStyle,
+    stretch: Stretch,
+) -> Vec<(u64, Vec<(u32, u32)>)> {
+    let name = ascii_lower(unmark_family(family))
+    let entries = match db.aliases.lookup(name) {
+        .Some(entries) => entries,
+        .None => {
+            let empty: Vec<(u64, Vec<(u32, u32)>)> = []
+            return empty
+        }
+    }
+    let scored: Vec<(u32, u64, u64, Vec<(u32, u32)>)> = []
+    for index in 0..entries.len() {
+        let entry = entries[index].clone()
+        match FaceStore.face(db.store.clone(), entry.id) {
+            .Some(face) => scored.push((
+                face_match_score(face, style, weight, stretch),
+                index,
+                entry.id,
+                entry.unicode_ranges.clone(),
+            )),
+            .None => {}
+        }
+    }
+    scored.sort_by { a, b => compare_scored_face(a, b) }
+    let out: Vec<(u64, Vec<(u32, u32)>)> = []
+    for (_, _, id, ranges) in scored {
+        out.push((id, ranges))
+    }
+    out
+}
+
+// Ascending score, then descending authored index (Rust `Reverse(index)`).
+fn compare_scored_face(
+    a: (u32, u64, u64, Vec<(u32, u32)>),
+    b: (u32, u64, u64, Vec<(u32, u32)>),
+) -> std.Ordering {
+    if a.0 != b.0 {
+        return if a.0 < b.0 { std.Ordering.Less } else { std.Ordering.Greater }
+    }
+    if a.1 != b.1 {
+        return if a.1 > b.1 { std.Ordering.Less } else { std.Ordering.Greater }
+    }
+    std.Ordering.Equal
+}
+
+// unicode-range of the first alias rule registering `id`; empty (all
+// codepoints) when the face was not registered through @font-face.
+pub fn FontDatabase.unicode_ranges_for_face(db: FontDatabase, id: u64) -> Vec<(u32, u32)> {
+    for (_, entries) in db.aliases.clone() {
+        for entry in entries {
+            if entry.id == id && !entry.unicode_ranges.is_empty() {
+                return entry.unicode_ranges.clone()
+            }
+        }
+    }
+    all_codepoints()
+}
+
+// Registered spelling of a family name, if any (ASCII case-insensitive).
+pub fn FontDatabase.resolve_family_name(db: FontDatabase, name: str) -> str {
+    let wanted = unmark_family(name)
+    for id in db.order.clone() {
+        match FaceStore.face(db.store.clone(), id) {
+            .Some(face) => {
+                for (registered, _) in face.families.clone() {
+                    if std.text.eq_ignore_ascii_case(registered.clone(), wanted.clone()) {
+                        return registered
+                    }
+                }
+            }
+            .None => {}
+        }
+    }
+    wanted
+}
+
+// Alias first, then the expanded family list against the face store.
+pub fn FontDatabase.query_face(
+    db: FontDatabase,
+    families: [str],
+    weight: u16,
+    style: FontStyle,
+    stretch: Stretch,
+) -> Option<u64> {
+    let family_list = families.to_vec()
+    match FontDatabase.alias_face(db.clone(), family_list.view_of(), weight, style, stretch) {
+        .Some(id) => return .Some(id),
+        .None => {}
+    }
+    let expanded = expand_families(family_list.view_of())
+    if expanded.is_empty() {
+        return .None
+    }
+    let resolved: Vec<Family> = []
+    for family in expanded {
+        match family {
+            .Name(name) => resolved.push(Family.Name(
+                FontDatabase.resolve_family_name(db.clone(), name),
+            )),
+            other => resolved.push(other),
+        }
+    }
+    FaceStore.query(db.store.clone(), resolved, weight, style, stretch)
+}

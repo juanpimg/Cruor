@@ -17,7 +17,7 @@ from pathlib import Path
 
 from tools import wpt_upstream
 
-LINUX = {"product": "megi", "os": "linux", "version": "6.8", "processor": "x86_64"}
+LINUX = {"product": "cruor", "os": "linux", "version": "6.8", "processor": "x86_64"}
 
 
 def report(results: list[dict], run_info: dict | None = None) -> dict:
@@ -139,7 +139,7 @@ class GenerationTest(unittest.TestCase):
                          [(None, ("TIMEOUT",))])
 
     def test_two_reports_become_conditions(self) -> None:
-        windows = {"product": "megi", "os": "windows", "version": "11", "processor": "x86_64"}
+        windows = {"product": "cruor", "os": "windows", "version": "11", "processor": "x86_64"}
         files = wpt_upstream.generate_metadata(
             [loaded([result("/css/anb.html", "OK", [("even", "FAIL")])]),
              loaded([result("/css/anb.html", "OK", [("even", "PASS")])], windows)],
@@ -212,14 +212,14 @@ class CommandTest(unittest.TestCase):
         wpt_root = tmp / "wpt"
         (wpt_root / "tools/wptrunner/wptrunner/browsers").mkdir(parents=True)
         (wpt_root / "wpt").write_text("#!/usr/bin/env python3\n")
-        binary = tmp / "megi-native"
+        binary = tmp / "cruor-native"
         binary.write_text("#!/bin/sh\n")
         binary.chmod(0o755)
         base = {
             "wpt_root": wpt_root,
             "binary": binary,
             "webdriver_binary": None,
-            "product": "megi",
+            "product": "cruor",
             "tests": tmp / "tests",
             "metadata": tmp / "meta",
             "report": tmp / "wptreport.json",
@@ -240,7 +240,7 @@ class CommandTest(unittest.TestCase):
             "--no-manifest-download", "--no-manifest-update",
             "--log-wptreport", str(args["report"]),
             "--test-types", "testharness",
-            "megi", "css/css-syntax/",
+            "cruor", "css/css-syntax/",
         ])
 
     def test_webdriver_binary_is_forwarded(self) -> None:
@@ -255,12 +255,12 @@ class CommandTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             args = self.args(Path(tmp))
             problems = wpt_upstream.check_inputs(**args)
-        self.assertTrue(any("megi.py" in problem for problem in problems), problems)
+        self.assertTrue(any("cruor.py" in problem for problem in problems), problems)
 
     def test_check_passes_with_product_and_binary(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             args = self.args(Path(tmp))
-            (args["wpt_root"] / "tools/wptrunner/wptrunner/browsers/megi.py").write_text("")
+            (args["wpt_root"] / "tools/wptrunner/wptrunner/browsers/cruor.py").write_text("")
             args["tests"].mkdir(parents=True)
             (args["tests"] / "css/css-syntax").mkdir(parents=True)
             problems = wpt_upstream.check_inputs(**args)
@@ -269,7 +269,7 @@ class CommandTest(unittest.TestCase):
     def test_dry_run_cli_prints_command(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             args = self.args(Path(tmp))
-            (args["wpt_root"] / "tools/wptrunner/wptrunner/browsers/megi.py").write_text("")
+            (args["wpt_root"] / "tools/wptrunner/wptrunner/browsers/cruor.py").write_text("")
             out = io.StringIO()
             with contextlib.redirect_stdout(out):
                 code = wpt_upstream.main([

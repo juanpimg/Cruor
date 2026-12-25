@@ -1,0 +1,205 @@
+namespace cruor_harness
+
+// Test262 suite counts, reporting and gate decisions.
+//
+// Ported from crates/test_harness/src/test262/summary.rs. The oracle's
+// run_suite calls the JS runner; here the run is assembled from results
+// (`SuiteRun.from_results`) and the selection policy is exposed separately.
+
+// Counts for one directory below `test/`.
+@derive(Eq)
+pub struct DirCount {
+    pub dir: str,
+    pub passed: u64,
+    pub failed: u64,
+    pub skipped: u64,
+    pub errors: u64,
+    pub timeouts: u64,
+    pub total: u64,
+}
+
+pub fn DirCount.default() -> DirCount {
+    DirCount { dir: "", passed: 0, failed: 0, skipped: 0, errors: 0, timeouts: 0, total: 0 }
+}
+
+// One complete bounded or full run.
+@derive(Eq)
+pub struct SuiteRun {
+    pub tree_root: str,
+    pub results: Vec<CaseResult>,
+    pub dirs: Vec<DirCount>,
+}
+
+// Directory of a case path ("." for a top-level file).
+pub fn dir_of(case: str) -> str {
+    let at = case.len()
+    let i: u64 = 0
+    while i < case.len() {
+        if case.byte(i) == 47 {
+            at = i
+        }
+        i += 1
+    }
+    if at >= case.len() {
+        return ".".clone()
+    }
+    case[0..at].clone()
+}
+
+pub fn SuiteRun.from_results(tree_root: str, results: Vec<CaseResult>) -> SuiteRun {
+    let dirs: Vec<DirCount> = []
+    for result in results.clone() {
+        let dir = dir_of(result.case.clone())
+        let index: u64 = dirs.len()
+        let i: u64 = 0
+        while i < dirs.len() {
+            if dirs[i].dir == dir {
+                index = i
+                break
+            }
+            i += 1
+        }
+        if index == dirs.len() {
+            let fresh = DirCount.default()
+            fresh.dir = dir.clone()
+            dirs.push(fresh)
+        }
+        let count = dirs[index].clone()
+        count.total += 1
+        match result.outcome {
+            .Pass => count.passed += 1,
+            .Fail(_) => count.failed += 1,
+            .Skip(_) => count.skipped += 1,
+            .Error(_) => count.errors += 1,
+            .Timeout(_) => count.timeouts += 1,
+        }
+        dirs[index] = count
+    }
+    dirs.sort_by { a, b => std.text.cmp(a.dir, b.dir) }
+    SuiteRun { tree_root: tree_root.clone(), results: results.clone(), dirs }
+}
+
+// Total cases that ran.
+pub fn SuiteRun.total(run: SuiteRun) -> u64 {
+    run.results.len()
+}
+
+// Cases whose every variant passed.
+pub fn SuiteRun.passed(run: SuiteRun) -> u64 {
+    let count: u64 = 0
+    for result in run.results.clone() {
+        match result.outcome {
+            .Pass => count += 1,
+            _ => {}
+        }
+    }
+    count
+}
+
+// Cases skipped by a documented host/feature rule.
+pub fn SuiteRun.skipped(run: SuiteRun) -> u64 {
+    let count: u64 = 0
+    for result in run.results.clone() {
+        match result.outcome {
+            .Skip(_) => count += 1,
+            _ => {}
+        }
+    }
+    count
+}
+
+// Cases that did not pass and were not skipped.
+pub fn SuiteRun.failed(run: SuiteRun) -> u64 {
+    let count: u64 = 0
+    for result in run.results.clone() {
+        match result.outcome {
+            .Pass => {}
+            .Skip(_) => {}
+            _ => count += 1,
+        }
+    }
+    count
+}
+
+// Gate failures: every non-pass, non-skip case absent from the allowlist.
+pub fn SuiteRun.gate_failures(run: SuiteRun, allowlist: Vec<AllowEntry>) -> Vec<str> {
+    let known: Set<str> = Set.new<str>()
+    for entry in allowlist {
+        let _ = known.insert(entry.subtest.clone())
+    }
+    let failures: Vec<str> = []
+    for result in run.results.clone() {
+        match result.outcome.clone() {
+            .Pass => {}
+            .Skip(_) => {}
+            other => {
+                if !known.contains(result.case.clone()) {
+                    failures.push(
+                        "Test262 ${result.case}: ${Outcome.label(other.clone())} (${one_line(Outcome.message(other))})",
+                    )
+                }
+            }
+        }
+    }
+    failures
+}
+
+// Collapses whitespace runs and trims, for one-line report messages.
+pub fn one_line(message: str) -> str {
+    let out = ""
+    let in_run = false
+    for ch in message.chars() {
+        let cp: u32 = ch
+        if cp == 32 || cp == 9 || cp == 10 || cp == 13 || cp == 12 {
+            if !in_run && out.len() > 0 {
+                out.push(" ")
+                in_run = true
+            }
+        } else {
+            std.text.push_scalar(mut out, cp)
+            in_run = false
+        }
+    }
+    out.trim().clone()
+}
+
+// One `[STATUS] path` line per case plus a total per directory.
+pub fn SuiteRun.print(run: SuiteRun) needs { std.sys.Stdio } {
+    for dir in run.dirs.clone() {
+        let dir_path = path_join(path_join(run.tree_root.clone(), "test"), dir.dir.clone())
+        std.sys.Stdio.eprintln("--- Test262 ${dir.dir} Suites (${dir_path}) ---")
+        for result in run.results.clone() {
+            if dir_of(result.case.clone()) != dir.dir {
+                continue
+            }
+            let message = one_line(Outcome.message(result.outcome.clone()))
+            if message == "" {
+                std.sys.Stdio.eprintln("  [${Outcome.label(result.outcome.clone())}] ${result.case}")
+            } else {
+                std.sys.Stdio.eprintln(
+                    "  [${Outcome.label(result.outcome.clone())}] ${result.case} -- ${message}",
+                )
+            }
+        }
+        std.sys.Stdio.eprintln("${dir.dir} Total: ${dir.passed} / ${dir.total} tests passed")
+        if dir.skipped > 0 {
+            std.sys.Stdio.eprintln("${dir.dir} Skipped: ${dir.skipped}")
+        }
+    }
+    std.sys.Stdio.eprintln("Test262 subset: ${run.passed()} / ${run.total()} cases passed")
+    if run.failed() > 0 {
+        std.sys.Stdio.eprintln("Test262 failures: ${run.failed()}")
+    }
+    if run.skipped() > 0 {
+        std.sys.Stdio.eprintln("Test262 skipped: ${run.skipped()}")
+    }
+}
+
+// Directories to run: everything for a full run, the manifest defaults
+// otherwise. (The oracle also calls the runner here; that is the seam.)
+pub fn select_paths(manifest: Test262Manifest, full: bool) -> Vec<str> {
+    if full {
+        return [""]
+    }
+    manifest.default_paths.clone()
+}

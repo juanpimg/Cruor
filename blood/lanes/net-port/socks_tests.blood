@@ -1,0 +1,222 @@
+namespace cruor_net
+
+// Tests for socks.blood. Ported from crates/net/src/socks.rs unit tests and
+// the handshake byte layouts of RFC 1928/1929/1929.
+
+test "socks: parses socks5 urls" {
+    let proxy = match SocksProxy.parse("socks5://127.0.0.1:1080") {
+        .Some(p) => p,
+        .None => {
+            assert false
+            SocksProxy { host: "", port: 0, username: Option.None, password: Option.None }
+        }
+    }
+    assert proxy.host == "127.0.0.1"
+    assert proxy.port == 1080
+    assert !proxy.requires_auth()
+
+    let auth = match SocksProxy.parse("socks5h://user:pass@proxy.test:1081") {
+        .Some(p) => p,
+        .None => {
+            assert false
+            SocksProxy { host: "", port: 0, username: Option.None, password: Option.None }
+        }
+    }
+    assert auth.host == "proxy.test"
+    assert auth.port == 1081
+    assert auth.username == Option.Some("user")
+    assert auth.password == Option.Some("pass")
+    assert auth.requires_auth()
+}
+
+test "socks: rejects malformed socks5 urls" {
+    assert SocksProxy.parse("http://proxy:1").is_none()
+    assert SocksProxy.parse("socks5://proxy").is_none()
+    assert SocksProxy.parse("socks5://proxy:0").is_none()
+    assert SocksProxy.parse("socks5://proxy:1/path").is_none()
+    assert SocksProxy.parse("socks5://proxy:1?q").is_none()
+}
+
+test "socks: parses socks4 and socks4a urls" {
+    let p4 = match Socks4Proxy.parse("socks4://127.0.0.1:1080") {
+        .Some(p) => p,
+        .None => {
+            assert false
+            Socks4Proxy { host: "", port: 0, user_id: Option.None }
+        }
+    }
+    assert p4.host == "127.0.0.1"
+    assert p4.port == 1080
+    assert p4.user_id == Option.None
+
+    let p4a = match Socks4Proxy.parse("socks4a://alice@proxy.test:1081") {
+        .Some(p) => p,
+        .None => {
+            assert false
+            Socks4Proxy { host: "", port: 0, user_id: Option.None }
+        }
+    }
+    assert p4a.host == "proxy.test"
+    assert p4a.port == 1081
+    assert p4a.user_id == Option.Some("alice")
+}
+
+test "socks: greeting offers the right methods" {
+    let plain = SocksProxy { host: "p", port: 1, username: Option.None, password: Option.None }
+    let greeting = plain.greeting()
+    assert greeting.len() == 3
+    assert greeting[0] == 5
+    assert greeting[1] == 1
+    assert greeting[2] == 0
+    let with_auth = SocksProxy { host: "p", port: 1, username: Option.Some("u"), password: Option.Some("p") }
+    let g2 = with_auth.greeting()
+    assert g2.len() == 4
+    assert g2[1] == 2
+    assert g2[2] == 0
+    assert g2[3] == 2
+}
+
+test "socks: auth request encoding" {
+    let bytes = match (try socks5_auth_request("u", "p")) {
+        .Ok(v) => v,
+        .Err(_) => {
+            assert false
+            []
+        }
+    }
+    let want: Vec<u8> = [1, 1, 117, 1, 112]
+    assert bytes == want
+    match (try socks5_auth_request(std.text.repeat("x", 256), "p")) {
+        .Err(_) => {}
+        .Ok(_) => assert false,
+    }
+}
+
+test "socks: connect request encodings" {
+    let domain = match (try socks5_connect_request("example.com", 80)) {
+        .Ok(v) => v,
+        .Err(_) => {
+            assert false
+            []
+        }
+    }
+    assert domain[0] == 5
+    assert domain[1] == 1
+    assert domain[3] == 3
+    assert domain[4] == 11
+    assert domain[16] == 0
+    assert domain[17] == 80
+    assert domain.len() == 18
+
+    let ipv4 = match (try socks5_connect_request("127.0.0.1", 8080)) {
+        .Ok(v) => v,
+        .Err(_) => {
+            assert false
+            []
+        }
+    }
+    assert ipv4[3] == 1
+    assert ipv4[4] == 127
+    assert ipv4[7] == 1
+
+    let ipv6 = match (try socks5_connect_request("[::1]", 443)) {
+        .Ok(v) => v,
+        .Err(_) => {
+            assert false
+            []
+        }
+    }
+    assert ipv6[3] == 4
+    assert ipv6.len() == 4 + 16 + 2
+    assert ipv6[4 + 15] == 1
+}
+
+test "socks: ipv6 octets" {
+    let all_zero = match socks_ipv6_octets("::") {
+        .Some(v) => v,
+        .None => {
+            assert false
+            []
+        }
+    }
+    assert all_zero.len() == 16
+    let loopback = match socks_ipv6_octets("::1") {
+        .Some(v) => v,
+        .None => {
+            assert false
+            []
+        }
+    }
+    assert loopback[15] == 1
+    let mapped = match socks_ipv6_octets("::ffff:192.0.2.1") {
+        .Some(v) => v,
+        .None => {
+            assert false
+            []
+        }
+    }
+    assert mapped[10] == 255
+    assert mapped[11] == 255
+    assert mapped[12] == 192
+    assert mapped[15] == 1
+}
+
+test "socks: method and auth replies" {
+    assert socks5_parse_method_reply([5, 0])? == 0
+    assert socks5_parse_method_reply([5, 2])? == 2
+    match (try socks5_parse_method_reply([4, 0])) {
+        .Err(_) => {}
+        .Ok(_) => assert false,
+    }
+    match (try socks5_parse_auth_reply([1, 0])) {
+        .Ok(_) => {}
+        .Err(_) => assert false,
+    }
+    match (try socks5_parse_auth_reply([1, 1])) {
+        .Err(_) => {}
+        .Ok(_) => assert false,
+    }
+}
+
+test "socks: connect reply parsing" {
+    let reply: Vec<u8> = [5, 0, 0, 1, 127, 0, 0, 1, 0, 80]
+    let parsed = match (try socks5_parse_connect_reply(reply)) {
+        .Ok(v) => v,
+        .Err(_) => {
+            assert false
+            ("", 0)
+        }
+    }
+    assert parsed.0 == "127.0.0.1"
+    assert parsed.1 == 80
+    let rejected: Vec<u8> = [5, 5, 0, 1, 0, 0, 0, 0, 0, 0]
+    match (try socks5_parse_connect_reply(rejected)) {
+        .Err(_) => {}
+        .Ok(_) => assert false,
+    }
+}
+
+test "socks: socks4 request and reply" {
+    let proxy = Socks4Proxy { host: "p", port: 1, user_id: Option.None }
+    let request = match (try socks4_connect_request(proxy, "127.0.0.1", 80)) {
+        .Ok(v) => v,
+        .Err(_) => {
+            assert false
+            []
+        }
+    }
+    assert request[0] == 4
+    assert request[1] == 1
+    assert request[2] == 0
+    assert request[3] == 80
+    assert request[4] == 127
+    assert request[7] == 1
+    match (try socks4_parse_connect_reply([0, 90, 0, 0, 0, 0, 0, 0])) {
+        .Ok(_) => {}
+        .Err(_) => assert false,
+    }
+    match (try socks4_parse_connect_reply([0, 91, 0, 0, 0, 0, 0, 0])) {
+        .Err(_) => {}
+        .Ok(_) => assert false,
+    }
+}

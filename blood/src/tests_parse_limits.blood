@@ -1,0 +1,136 @@
+namespace cruor_html
+
+// Ports tests/robustness/parse_limits.rs.
+
+test "robustness limits: default parse options do not fire on normal documents" {
+    let outcome = parse_document_with_options(
+        "<!DOCTYPE html><p class=x>Hello <b>world</b>!</p>",
+        false,
+        ParseOptions.default(),
+    )
+    assert outcome.limit_violations.is_empty()
+    assert find_element_by_name("<p>Hello</p>", "p")
+}
+
+test "robustness limits: depth limit drops further elements" {
+    let input = "<div>".repeat(10000)
+    let options = ParseOptions { max_depth: 64, ..ParseOptions.DEFAULT }
+    let outcome = parse_document_with_options(input, false, options)
+    assert outcome.limit_violations.depth_exceeded > 0
+    assert outcome.limit_violations.nodes_exceeded == 0
+    assert outcome.document.len() < 128
+}
+
+test "robustness limits: node limit stops arena growth" {
+    let input = "<br>".repeat(2000)
+    let options = ParseOptions { max_nodes: 50, ..ParseOptions.DEFAULT }
+    let outcome = parse_document_with_options(input, false, options)
+    assert outcome.limit_violations.nodes_exceeded > 0
+    assert outcome.document.len() <= 56
+}
+
+test "robustness limits: node limit also stops comment allocations" {
+    let input = "<!--x-->".repeat(2000)
+    let options = ParseOptions { max_nodes: 50, ..ParseOptions.DEFAULT }
+    let outcome = parse_document_with_options(input, false, options)
+    assert outcome.limit_violations.nodes_exceeded > 0
+    assert outcome.document.len() <= 56
+}
+
+test "robustness limits: attribute limit truncates element attributes" {
+    let input = "<a"
+    for i in 0..100u64 {
+        input.push(" b${i}")
+    }
+    input.push(">")
+    let options = ParseOptions { max_attributes_per_element: 8, ..ParseOptions.DEFAULT }
+    let outcome = parse_document_with_options(input, false, options)
+    assert outcome.limit_violations.attributes_dropped == 92
+
+    let doc = outcome.document
+    let stack: Vec<cruor_core.NodeId> = [doc.root()]
+    let anchor_attributes: Option<Vec<cruor_core.Attribute>> = .None
+    while stack.len() > 0 {
+        let current = stack.pop() ?? cruor_core.NodeId.from_index(0)
+        for child in doc.children(current) {
+            if doc.node(child).as_element() is .Some(el) {
+                if el.local_name == "a" {
+                    anchor_attributes = .Some(el.attributes.clone())
+                }
+            }
+            stack.push(child)
+        }
+    }
+    assert anchor_attributes.is_some()
+    let attrs = anchor_attributes ?? []
+    assert attrs.len() == 8
+    assert attrs[0].local_name == "b0"
+}
+
+test "robustness limits: input bytes limit truncates trailing input" {
+    let input = "<p>hello</p>"
+    let options = ParseOptions { max_input_bytes: 4, ..ParseOptions.DEFAULT }
+    let outcome = parse_document_with_options(input, false, options)
+    assert outcome.limit_violations.input_truncated
+    assert outcome.limit_violations.total() >= 1
+    assert !outcome.document.is_empty()
+}
+
+test "robustness limits: fragment parser honours parse options" {
+    let options = ParseOptions { max_depth: 8, ..ParseOptions.DEFAULT }
+    let input = "<div>".repeat(1000)
+    let outcome = parse_fragment_with_options(
+        input,
+        cruor_core.Namespace.Html,
+        "div",
+        false,
+        options,
+    )
+    assert outcome.limit_violations.depth_exceeded > 0
+    assert outcome.document.len() < 32
+}
+
+test "robustness limits: selectedcontent cloning respects the node limit" {
+    let option = "<option selected><div>${"<span></span>".repeat(500)}</div></option>"
+    let selectedcontents = "<selectedcontent></selectedcontent>".repeat(200)
+    let input = "<select>${option}${selectedcontents}</select>"
+    let options = ParseOptions { max_nodes: 5000, ..ParseOptions.DEFAULT }
+    let outcome = parse_document_with_options(input, false, options)
+    assert outcome.limit_violations.nodes_exceeded > 0
+    assert outcome.document.len() <= 5000 + 501
+}
+
+test "robustness limits: selectedcontent budget is counted once across selects" {
+    let option = "<option selected><div>${"<span></span>".repeat(200)}</div></option>"
+    let sc = "<selectedcontent></selectedcontent>".repeat(30)
+    let input = "<select>${option}${sc}</select><select>${option}${sc}</select>"
+    let options = ParseOptions { max_nodes: 3000, ..ParseOptions.DEFAULT }
+    let outcome = parse_document_with_options(input, false, options)
+    assert outcome.limit_violations.nodes_exceeded == 1
+}
+
+test "robustness limits: text byte budget bounds a single huge text node" {
+    // #642
+    let input = "x".repeat(200000)
+    let options = ParseOptions { max_text_bytes: 4096, ..ParseOptions.default() }
+    let outcome = parse_document_with_options(input, false, options)
+    let total = collect_text_bytes(outcome.document, outcome.document.root(), 0)
+    assert total <= 4096
+    assert outcome.limit_violations.text_bytes_dropped > 0
+}
+
+test "robustness limits: table text buffer is bounded by the text budget" {
+    let input = "<table>${"y".repeat(50000)}</table>"
+    let options = ParseOptions { max_text_bytes: 2048, ..ParseOptions.default() }
+    let outcome = parse_document_with_options(input, false, options)
+    assert outcome.limit_violations.text_bytes_dropped > 0
+}
+
+test "robustness limits: table text budget counts encoded bytes not chars" {
+    // #1737
+    let input = "<table>${"😀".repeat(5000)}</table>"
+    let options = ParseOptions { max_text_bytes: 2048, ..ParseOptions.default() }
+    let outcome = parse_document_with_options(input, false, options)
+    let total = collect_text_bytes(outcome.document, outcome.document.root(), 0)
+    assert total <= 2048
+}

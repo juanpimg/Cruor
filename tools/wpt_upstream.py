@@ -1,16 +1,16 @@
 #!/usr/bin/env python3
-"""Bridge upstream wptrunner (`wpt run`) and Megi's vendored WPT fixtures.
+"""Bridge upstream wptrunner (`wpt run`) and Cruor's vendored WPT fixtures.
 
-Megi serves WebDriver BiDi (`GET /status`, WebSocket `/session`) and a classic
+Cruor serves WebDriver BiDi (`GET /status`, WebSocket `/session`) and a classic
 W3C WebDriver HTTP subset (session, navigation, execute sync/async, elements,
 windows) on the same loopback port (see `crates/browser/src/webdriver.rs`).
-wptrunner still needs its Megi product module and a bridge to launch the
+wptrunner still needs its Cruor product module and a bridge to launch the
 engine, so this tool ships the engine-independent half that can be validated
 offline:
 
-* `--check` validates a WPT checkout, the `megi` product module, the binary,
+* `--check` validates a WPT checkout, the `cruor` product module, the binary,
   the tests root and any wptreport logs.
-* `--dry-run` prints the exact `wpt run` command (and the Megi BiDi command).
+* `--dry-run` prints the exact `wpt run` command (and the Cruor BiDi command).
 * `--report ... --metadata ...` converts `wptreport.json` logs into per-test
   `.ini` expectation metadata; `--update-expectations` merges into existing
   files instead of rewriting them.
@@ -24,11 +24,11 @@ Once `wpt` is installed:
     git clone https://github.com/web-platform-tests/wpt ~/wpt
     cd ~/wpt && git checkout <tests/wpt/WPT-REVISION.json revision>
     ./wpt make-hosts-file | sudo tee -a /etc/hosts
-    cargo build -p megi-browser --features full
+    cargo build -p cruor-browser --features full
     python3 tools/wpt_upstream.py --check --wpt-root ~/wpt \
-        --binary target/debug/megi-native
+        --binary target/debug/cruor-native
     python3 tools/wpt_upstream.py --dry-run --wpt-root ~/wpt \
-        --binary target/debug/megi-native
+        --binary target/debug/cruor-native
     # after the run (the dry run prints the full command):
     python3 tools/wpt_upstream.py --update-expectations \
         --report wptreport.json --metadata target/wpt-meta --properties product,os
@@ -50,7 +50,7 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 DEFAULT_TESTS = REPO_ROOT / "tests/wpt"
 DEFAULT_METADATA = REPO_ROOT / "target/wpt-meta"
 DEFAULT_REPORT = REPO_ROOT / "target/wptreport.json"
-DEFAULT_PRODUCT = "megi"
+DEFAULT_PRODUCT = "cruor"
 DEFAULT_TEST_PATH = "css/css-syntax/"
 BIDI_PORT = 4444
 STATUSES = (
@@ -150,7 +150,7 @@ def parse_report(payload: object, source: str = "<report>") -> Report:
 
 
 def condition_for(run_info: dict, properties: list[str]) -> str | None:
-    """Render a wptrunner condition such as `os == "linux" and product == "megi"`."""
+    """Render a wptrunner condition such as `os == "linux" and product == "cruor"`."""
     parts = []
     for name in properties:
         if name not in run_info or run_info[name] is None:
@@ -383,7 +383,7 @@ def write_metadata(root: Path, files: dict[str, dict[str, Entry]]) -> None:
 
 
 def build_server_command(binary: Path | None, port: int = BIDI_PORT) -> list[str]:
-    return [str(binary) if binary is not None else "<megi-native>",
+    return [str(binary) if binary is not None else "<cruor-native>",
             "about:blank", "--webdriver-bidi-port", str(port)]
 
 
@@ -399,7 +399,7 @@ def build_run_command(
 ) -> list[str]:
     command = [
         str(Path(wpt_root) / "wpt"), "run",
-        "--binary", str(binary) if binary is not None else "<megi-native>",
+        "--binary", str(binary) if binary is not None else "<cruor-native>",
     ]
     if webdriver_binary is not None:
         command += ["--webdriver-binary", str(webdriver_binary)]
@@ -432,7 +432,7 @@ def check_inputs(
     if not product_file.is_file():
         problems.append(
             f"missing wptrunner product module: {product_file} "
-            "(Megi is not an upstream wpt product yet)")
+            "(Cruor is not an upstream wpt product yet)")
     if binary is not None and not Path(binary).is_file():
         problems.append(f"missing browser binary: {binary}")
     if webdriver_binary is not None and not Path(webdriver_binary).is_file():
@@ -453,9 +453,9 @@ def check_inputs(
 def render_dry_run(args: argparse.Namespace, problems: list[str]) -> str:
     report = args.report[0] if args.report else DEFAULT_REPORT
     lines = [
-        "# Megi serves BiDi and a classic WebDriver HTTP subset on one port;",
-        "# wptrunner still needs a Megi product module + bridge (not upstream yet).",
-        "# 1) Megi WebDriver endpoint:",
+        "# Cruor serves BiDi and a classic WebDriver HTTP subset on one port;",
+        "# wptrunner still needs a Cruor product module + bridge (not upstream yet).",
+        "# 1) Cruor WebDriver endpoint:",
         shlex.join(build_server_command(args.binary)),
         "# 2) wptrunner:",
         shlex.join(build_run_command(
@@ -470,9 +470,9 @@ def _parse_args(argv: list[str] | None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(
         description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--wpt-root", type=Path, default=os.environ.get("WPT_ROOT"))
-    parser.add_argument("--binary", type=Path, help="Megi browser binary")
+    parser.add_argument("--binary", type=Path, help="Cruor browser binary")
     parser.add_argument("--webdriver-binary", type=Path,
-                        help="classic WebDriver server that launches Megi")
+                        help="classic WebDriver server that launches Cruor")
     parser.add_argument("--product", default=DEFAULT_PRODUCT)
     parser.add_argument("--tests", type=Path, default=DEFAULT_TESTS)
     parser.add_argument("--metadata", type=Path, default=None)

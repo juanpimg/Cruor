@@ -23,7 +23,7 @@ exclusión resultante (842 px) dejaba el párrafo a 106 px. El documento medía
 
 | Medición | Antes | Ahora | Comando |
 |---|---:|---:|---|
-| Primer viewport de Wikipedia | 11,7 s (native) / >2 min (Rune) | **1,91 s** | `cargo test --release -p megi-webview --test viewport_first_tests -- --ignored --nocapture` |
+| Primer viewport de Wikipedia | 11,7 s (native) / >2 min (Rune) | **1,91 s** | `cargo test --release -p cruor-webview --test viewport_first_tests -- --ignored --nocapture` |
 | Página completa de Wikipedia (raster 8192) | 16,1 s | **4,19 s** | ídem |
 | Altura del documento | 192 773 px | **86 340 px** (bundled) | ídem |
 | `#bodyContent` y | 604,8 px | **123,6 px** | probe de layout (system fonts) |
@@ -74,7 +74,7 @@ La captura del viewport (PNG live, no golden) pasó de
   (`crates/webview/tests/scroll_band_tests.rs`). Rune la usa desde `Tab.bands` y
   `NavTarget::Region`; `stress::bands` cubre un salto a 9000 px y el descarte de
   bandas al navegar.
-- Cache de scripts por realm (`megi-js`): `scripts_parsed`, `scripts_reused` en
+- Cache de scripts por realm (`cruor-js`): `scripts_parsed`, `scripts_reused` en
   `RenderStats`; el mismo fuente y nombre se evalúa sin reparsear.
 - `scripts_skipped`: scripts descartados por tamaño/tipo/fallo, visibles en el
   shell como “Parte de esta página no se ejecutó (script demasiado grande)”.
@@ -85,10 +85,10 @@ La captura del viewport (PNG live, no golden) pasó de
 cargo fmt --all -- --check                      # 0
 cargo clippy --workspace --all-targets -- -D warnings  # 0
 cargo test --workspace -- --test-threads=1     # 4 678 passed, 0 failed, 3 ignored
-cargo test -p megi-webview --test scroll_band_tests  # 2 passed
-cargo test -p megi-js --test script_cache_tests       # 2 passed
-cargo test -p megi-render --test script_admission_tests # 2 passed
-cargo run --release -p megi-test-harness -- --summary  # Conformance gate: PASS
+cargo test -p cruor-webview --test scroll_band_tests  # 2 passed
+cargo test -p cruor-js --test script_cache_tests       # 2 passed
+cargo test -p cruor-render --test script_admission_tests # 2 passed
+cargo run --release -p cruor-test-harness -- --summary  # Conformance gate: PASS
 python3 tools/check_arch.py                    # OK
 python3 tools/audit_coverage.py --check --strict # 0 pending
 ```

@@ -68,7 +68,7 @@ def side_by_side(first: Path, second: Path, destination: Path) -> None:
 
 def main(argv: list[str]) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("first", type=Path, help="first PNG (e.g. megi render)")
+    parser.add_argument("first", type=Path, help="first PNG (e.g. cruor render)")
     parser.add_argument("second", type=Path, help="second PNG (e.g. Chrome capture)")
     parser.add_argument("--threshold", type=int, default=16)
     parser.add_argument("--side", type=Path, help="write a side-by-side PNG")

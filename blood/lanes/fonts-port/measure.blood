@@ -1,0 +1,337 @@
+namespace cruor_fonts
+
+// Unshaped, fallback-aware text measurement and its metric caches.
+// Ported from crates/fonts/src/db/shape_measure.rs and db/shape_metrics.rs.
+//
+// The oracle's fast path and its lock rounds are concurrency optimizations;
+// this port keeps the resolution order, the cache keys and the cached
+// verdicts (a single-threaded equivalent).
+
+// Fast rotate-xor-multiply hasher for glyph cache keys (performance only: map
+// equality still verifies collisions, so bucket placement is invisible).
+pub struct GlyphKeyHasher { state: u64 }
+
+pub fn GlyphKeyHasher.new() -> GlyphKeyHasher { GlyphKeyHasher { state: 0 } }
+
+fn GlyphKeyHasher.add(mut h: GlyphKeyHasher, word: u64) {
+    h.state = (h.state.rotate_left(5) ^ word).wrapping_mul(0x517cc1b727220a95)
+}
+
+fn read_u64_le(bytes: [u8]) -> u64 {
+    bytes[0].to_u64()
+        | (bytes[1].to_u64() << 8)
+        | (bytes[2].to_u64() << 16)
+        | (bytes[3].to_u64() << 24)
+        | (bytes[4].to_u64() << 32)
+        | (bytes[5].to_u64() << 40)
+        | (bytes[6].to_u64() << 48)
+        | (bytes[7].to_u64() << 56)
+}
+
+pub fn GlyphKeyHasher.write(mut h: GlyphKeyHasher, bytes: [u8]) {
+    let i: u64 = 0
+    while i + 8 <= bytes.len() {
+        h.add(read_u64_le(bytes[i..i + 8]))
+        i += 8
+    }
+    let remainder = bytes.len() - i
+    if remainder > 0 {
+        let tail: [u8; 8] = [0; 8]
+        for k in 0..remainder {
+            tail[k] = bytes[i + k]
+        }
+        h.add(read_u64_le(tail))
+    }
+}
+
+pub fn GlyphKeyHasher.write_u8(mut h: GlyphKeyHasher, value: u8) {
+    h.add(value.to_u64())
+}
+
+pub fn GlyphKeyHasher.write_u32(mut h: GlyphKeyHasher, value: u32) {
+    h.add(value.to_u64())
+}
+
+// Rust `write_usize`; Blood has no pointer-sized integer, so u64.
+pub fn GlyphKeyHasher.write_usize(mut h: GlyphKeyHasher, value: u64) {
+    h.add(value)
+}
+
+pub fn GlyphKeyHasher.finish(h: GlyphKeyHasher) -> u64 { h.state }
+
+// Cache key for a database-wide fallback lookup: the chain hash
+// disambiguates the common case, the stored identity list verifies exactly.
+@derive(Eq, Hash)
+pub struct FallbackMetricKey {
+    pub chain_hash: u64,
+    pub weight: u16,
+    pub style: u8,
+    pub ch: u32,
+}
+
+pub struct FallbackMetricEntry {
+    pub chain: Vec<(u64, u64)>,
+    pub metric: (u16, u16),
+}
+
+fn chain_metric_hash(chain: [Font]) -> u64 {
+    let h = GlyphKeyHasher.new()
+    for font in chain {
+        let identity = font.chain_identity()
+        h.write_usize(identity.0)
+        h.write_usize(identity.1)
+    }
+    h.finish()
+}
+
+// Returns the last fallback chain when the family list, weight and style
+// match; allocation-free compared with the general cache key.
+pub fn FontDatabase.last_chain_match(
+    db: FontDatabase,
+    families: [str],
+    weight: u16,
+    style: FontStyle,
+) -> Option<Vec<Font>> {
+    let entry = match db.last_chain.clone() {
+        .Some(entry) => entry,
+        .None => return .None,
+    }
+    if entry.weight != weight || entry.style != style || entry.families.len() != families.len() {
+        return .None
+    }
+    for i in 0..families.len() {
+        if !std.text.eq_ignore_ascii_case(entry.families[i].clone(), families[i].clone()) {
+            return .None
+        }
+    }
+    .Some(entry.chain)
+}
+
+// Advance of a fallback-resolved glyph: trust a cached metric, else compute it
+// from the face tables (and memoize), else use the search-provided glyph id.
+pub fn fallback_advance(
+    mut db: FontDatabase,
+    font: Font,
+    ch: char,
+    gid: u16,
+) -> u16 {
+    let key = font.glyph_cache_key(ch)
+    match db.glyph_cache.lookup(key) {
+        .Some(entry) => match entry {
+            .Some(metric) => metric.1,
+            .None => match font.tables.glyph_advance(gid) {
+                .Some(advance) => advance,
+                .None => 0,
+            },
+        },
+        .None => {
+            let computed: Option<(u16, u16)> = match font.tables.glyph_index(ch) {
+                .Some(glyph) => .Some((glyph, font.tables.glyph_advance(glyph) ?? 0)),
+                .None => .None,
+            }
+            let _ = db.glyph_cache.insert(key, computed)
+            match computed {
+                .Some(metric) => metric.1,
+                .None => font.tables.glyph_advance(gid) ?? 0,
+            }
+        }
+    }
+}
+
+// Advance and em size of the face's .notdef glyph. `\0` is a control
+// character, so it never collides with a real text glyph key.
+pub fn cached_notdef_metric(mut db: FontDatabase, font: Font) -> (u16, u16) {
+    let key = font.glyph_cache_key('\0')
+    match db.glyph_cache.lookup(key) {
+        .Some(entry) => match entry {
+            .Some(metric) => (metric.1, font.units_per_em()),
+            .None => (0, font.units_per_em()),
+        },
+        .None => {
+            let advance = font.tables.glyph_advance(0) ?? 0
+            let _ = db.glyph_cache.insert(key, .Some((0, advance)))
+            (advance, font.units_per_em())
+        }
+    }
+}
+
+// Database-wide fallback advance/em-size for `ch`, memoized per exact chain,
+// weight, style and codepoint.
+pub fn FontDatabase.cached_fallback_metric(
+    mut db: FontDatabase,
+    ch: char,
+    chain: Vec<Font>,
+    weight: u16,
+    style: FontStyle,
+    notdef: (u16, u16),
+) -> (u16, u16) {
+    let cp: u32 = ch
+    let key = FallbackMetricKey {
+        chain_hash: chain_metric_hash(chain.clone()),
+        weight,
+        style: style_cache_key(style),
+        ch: cp,
+    }
+    match db.fallback_glyph_cache.lookup(key.clone()) {
+        .Some(entry) => {
+            // The chain hash disambiguates; this list verifies it exactly.
+            if entry.chain.len() == chain.len() {
+                let same = true
+                for i in 0..chain.len() {
+                    let identity = chain[i].chain_identity()
+                    if entry.chain[i].0 != identity.0 || entry.chain[i].1 != identity.1 {
+                        same = false
+                        break
+                    }
+                }
+                if same {
+                    return entry.metric
+                }
+            }
+        }
+        .None => {}
+    }
+    let metric = match FontDatabase.find_fallback_face_for_char(
+        db.clone(),
+        ch,
+        chain.clone(),
+        weight,
+        style,
+    ) {
+        .Some((font, gid)) => (fallback_advance(mut db, font.clone(), ch, gid), font.units_per_em()),
+        .None => notdef,
+    }
+    let chain_ids: Vec<(u64, u64)> = []
+    for font in chain {
+        chain_ids.push(font.chain_identity())
+    }
+    let _ = db.fallback_glyph_cache.insert(
+        key,
+        FallbackMetricEntry { chain: chain_ids, metric },
+    )
+    metric
+}
+
+// Fallback-aware, unshaped text width in px at `size_px`: for each distinct
+// character, the first covering face in the fallback chain with a glyph wins,
+// a cached absent verdict moves to the next face, and an exhausted chain uses
+// the database-wide fallback (then .notdef). Kerning/ligatures are not
+// applied; `shape` is the shaped alternative.
+pub fn FontDatabase.measure_text(
+    mut db: FontDatabase,
+    families: [str],
+    weight: u16,
+    style: FontStyle,
+    size_px: f32,
+    text: str,
+) -> Result<f32, FontError> {
+    Font.validate_size(size_px)?
+    let family_list = families.to_vec()
+    let chain = match FontDatabase.last_chain_match(
+        db.clone(),
+        family_list.view_of(),
+        weight,
+        style,
+    ) {
+        .Some(chain) => chain,
+        .None => {
+            let chain = match FontDatabase.cached_fallback_chain(
+                db.clone(),
+                family_list.view_of(),
+                weight,
+                style,
+            ) {
+                .Some(chain) => chain,
+                .None => {
+                    let primary = FontDatabase.font(
+                        db.clone(),
+                        family_list.view_of(),
+                        weight,
+                        style,
+                        Stretch.Normal,
+                    )?
+                    db.clone().fallback_chain(
+                        family_list.view_of(),
+                        weight,
+                        style,
+                        primary,
+                    )
+                }
+            }
+            let stored_families: Vec<str> = []
+            for family in family_list.clone() {
+                stored_families.push(family.clone())
+            }
+            db.last_chain = .Some(LastFallbackChain {
+                families: stored_families,
+                weight,
+                style,
+                chain: chain.clone(),
+            })
+            chain
+        }
+    }
+    let notdef = cached_notdef_metric(mut db, chain[0].clone())
+    // Resolve each distinct character once: glyph id and advance per face.
+    let resolved: Map<u32, (u16, u16)> = Map.new()
+    for ch in text.chars() {
+        let cp: u32 = ch
+        if resolved.contains(cp) {
+            continue
+        }
+        if is_control_char(ch) {
+            // Line breaks and controls have no visible glyph: do not scan
+            // every face for them (#1899).
+            let _ = resolved.insert(cp, notdef)
+            continue
+        }
+        let metric: Option<(u16, u16)> = .None
+        for font in chain.clone() {
+            if !font.covers_codepoint(ch) {
+                continue
+            }
+            let key = font.glyph_cache_key(ch)
+            match db.glyph_cache.lookup(key) {
+                .Some(entry) => match entry {
+                    .Some(found) => {
+                        metric = .Some(found)
+                        break
+                    }
+                    .None => {}
+                },
+                .None => {
+                    let parsed: Option<(u16, u16)> = match font.tables.glyph_index(ch) {
+                        .Some(glyph) => .Some((glyph, font.tables.glyph_advance(glyph) ?? 0)),
+                        .None => .None,
+                    }
+                    let _ = db.glyph_cache.insert(key, parsed)
+                    match parsed {
+                        .Some(found) => {
+                            metric = .Some(found)
+                            break
+                        }
+                        .None => {}
+                    }
+                }
+            }
+        }
+        let metric = match metric {
+            .Some(found) => found,
+            .None => db.clone().cached_fallback_metric(
+                ch,
+                chain.clone(),
+                weight,
+                style,
+                notdef,
+            ),
+        }
+        let _ = resolved.insert(cp, metric)
+    }
+    let width: f32 = 0.0
+    for ch in text.chars() {
+        let cp: u32 = ch
+        let metric = resolved.lookup(cp) ?? notdef
+        width += metric.0.to_f32() * (size_px / at_least_one(metric.1).to_f32())
+    }
+    .Ok(width)
+}

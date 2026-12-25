@@ -1,0 +1,146 @@
+namespace cruor_harness
+
+// Tests for tree_harness.blood: the WPT `parseDat()` state machine, exported
+// JSON cases, fragment contexts and script-mode expansion.
+//
+// The oracle's tree-execution tests need the HTML parser and DOM serializer,
+// so they are replaced by seam tests: compare_tree_document is checked with a
+// document string supplied by the caller.
+
+test "parse_dat_str splits cases on data headings and strips separators" {
+    let raw = "#data\n<p>one\n#errors\nexpected-token\n#document\n| <p>\n#data\n<b>two\n#document\n| <b>\n"
+    let cases = parse_dat_str(raw)
+    assert cases.len() == 2
+    assert cases[0].index == 0
+    assert cases[0].data == "<p>one"
+    assert cases[0].errors == ["expected-token"]
+    assert cases[0].document == "| <p>"
+    assert cases[0].script_mode == ScriptMode.Both
+    assert cases[1].index == 1
+    assert cases[1].data == "<b>two"
+    assert cases[1].document == "| <b>"
+}
+
+test "parse_dat_str keeps description separate from data" {
+    let raw = "#description\nfirst\n#data\nx\n#document\ny\n"
+    let cases = parse_dat_str(raw)
+    assert cases.len() == 1
+    assert cases[0].description is .Some("first")
+    assert cases[0].data == "x"
+}
+
+test "parse_dat_str treats unknown headings as content" {
+    let raw = "#data\n#notaheading\n#document\n| x\n"
+    let cases = parse_dat_str(raw)
+    assert cases.len() == 1
+    assert cases[0].data == "#notaheading"
+}
+
+test "parse_dat_str reads script modes and fragments" {
+    let raw = "#data\np\n#document-fragment\nsvg path\n#script-on\n#document\n| <path>\n"
+    let cases = parse_dat_str(raw)
+    assert cases[0].document_fragment is .Some("svg path")
+    assert cases[0].script_mode == ScriptMode.ScriptOn
+    let off = parse_dat_str("#data\np\n#script-off\n#document\nx\n")
+    assert off[0].script_mode == ScriptMode.ScriptOff
+}
+
+test "parse_dat_str prefers new-errors over errors-new" {
+    let raw = "#data\nx\n#new-errors\nnew\n#errors-new\nold\n#document\ny\n"
+    let cases = parse_dat_str(raw)
+    assert cases[0].new_errors == ["new"]
+    let legacy = parse_dat_str("#data\nx\n#errors-new\nold\n#document\ny\n")
+    assert legacy[0].new_errors == ["old"]
+}
+
+test "parse_dat_str ignores empty error lines" {
+    let raw = "#data\nx\n#errors\na\n\nb\n#document\ny\n"
+    let cases = parse_dat_str(raw)
+    assert cases[0].errors == ["a", "b"]
+}
+
+test "script mode names round-trip" {
+    assert script_mode_from_name("both") == ScriptMode.Both
+    assert script_mode_from_name("script-on") == ScriptMode.ScriptOn
+    assert script_mode_from_name("script-off") == ScriptMode.ScriptOff
+    assert script_mode_from_name("unknown") == ScriptMode.Both
+    assert ScriptMode.Both.name() == "both"
+    assert ScriptMode.ScriptOn.name() == "script-on"
+    assert ScriptMode.ScriptOff.name() == "script-off"
+}
+
+test "script_modes expands the fixture directive" {
+    assert script_modes(ScriptMode.Both) == [false, true]
+    assert script_modes(ScriptMode.ScriptOff) == [false]
+    assert script_modes(ScriptMode.ScriptOn) == [true]
+}
+
+test "parse_fragment_context reads the namespace prefix" {
+    let (ns, name) = parse_fragment_context("svg path")
+    assert ns == FragmentNamespace.Svg
+    assert name == "path"
+    let (ns, name) = parse_fragment_context("math mi")
+    assert ns == FragmentNamespace.MathMl
+    assert name == "mi"
+    let (ns, name) = parse_fragment_context(" div ")
+    assert ns == FragmentNamespace.Html
+    assert name == "div"
+}
+
+test "compare_tree_document records pass and fail" {
+    let case = TreeConstructionCase {
+        index: 7,
+        description: .None,
+        data: "<p>",
+        errors: [],
+        new_errors: [],
+        document_fragment: .None,
+        script_mode: ScriptMode.Both,
+        document: "| <p>",
+    }
+    let plan = TreeRunPlan { file_name: "tests1.dat", case, scripting_enabled: true }
+    let passed = compare_tree_document(plan.clone(), "| <p>")
+    assert passed.passed
+    assert passed.index == 7
+    assert passed.scripting_enabled
+    let failed = compare_tree_document(plan, "| <div>")
+    assert !failed.passed
+    assert failed.expected_document == "| <p>"
+    assert failed.actual_document == "| <div>"
+}
+
+test "tree_case_from_json reads serde field names" {
+    let text = "{\"index\":3,\"description\":\"d\",\"data\":\"<p>\",\"errors\":[\"e1\"],\"new_errors\":[\"e2\"],\"document_fragment\":null,\"script_mode\":\"script-on\",\"document\":\"| <p>\"}"
+    let value = json_parse(text) ?? JsonValue.Null
+    let case = tree_case_from_json(value)?
+    assert case.index == 3
+    assert case.description is .Some("d")
+    assert case.data == "<p>"
+    assert case.errors == ["e1"]
+    assert case.new_errors == ["e2"]
+    assert case.document_fragment is .None
+    assert case.script_mode == ScriptMode.ScriptOn
+    assert case.document == "| <p>"
+}
+
+test "load_tree_dat_file reads through the fs capability" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.write("tree.dat", std.bytes.of_str("#data\nx\n#document\n| x\n"))?
+        let cases = load_tree_dat_file("tree.dat")?
+        assert cases.len() == 1
+        assert cases[0].data == "x"
+        assert cases[0].document == "| x"
+    }
+}
+
+test "load_tree_json_file reads through the fs capability" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.write(
+            "tree.json",
+            std.bytes.of_str("{\"source_file\":\"x.dat\",\"tests\":[{\"index\":0,\"description\":null,\"data\":\"x\",\"errors\":[],\"new_errors\":[],\"document_fragment\":null,\"script_mode\":\"both\",\"document\":\"| x\"}]}"),
+        )?
+        let cases = load_tree_json_file("tree.json")?
+        assert cases.len() == 1
+        assert cases[0].document == "| x"
+    }
+}

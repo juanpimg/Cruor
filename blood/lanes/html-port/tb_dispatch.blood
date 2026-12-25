@@ -1,0 +1,294 @@
+namespace cruor_html
+
+// Token dispatch and early insertion modes (§13.2.6.4.1–§13.2.6.4.8).
+// Ported from crates/html/src/tree_builder/dispatch.rs.
+
+pub fn TreeBuilder.process_token(
+    mut tb: TreeBuilder,
+    token: Token,
+) -> Option<TokenizerState> {
+    if tb.skip_next_lf {
+        tb.skip_next_lf = false
+        if token == Token.Character(0x0A) {
+            return .None
+        }
+    }
+
+    // Anti-DoS: stop growing the tree once a hard limit is reached.
+    match token {
+        .StartTag { .. } => {
+            if tb.open_elements.len() >= tb.parse_options.max_depth {
+                tb.limit_violations.depth_exceeded += 1
+                return .None
+            }
+            if tb.doc.len() >= tb.parse_options.max_nodes {
+                tb.limit_violations.nodes_exceeded += 1
+                return .None
+            }
+        }
+        .Eof => {}
+        _ => {
+            if tb.doc.len() >= tb.parse_options.max_nodes {
+                tb.limit_violations.nodes_exceeded += 1
+                return .None
+            }
+        }
+    }
+
+    if tb.should_dispatch_to_foreign(token.clone()) {
+        tb.process_in_foreign_content(token)
+    } else {
+        tb.process_token_html(token)
+    }
+}
+
+pub fn TreeBuilder.process_token_html(
+    mut tb: TreeBuilder,
+    token: Token,
+) -> Option<TokenizerState> {
+    match tb.mode {
+        .Initial => match token {
+            .Character(cp) if is_ascii_whitespace(cp) => .None,
+            .Comment(data) => {
+                tb.insert_comment(data, .Some(tb.doc.root()))
+                .None
+            }
+            .ProcessingInstruction { target, data } => {
+                let pi_id = tb.doc.create_node(cruor_core.NodeKind.ProcessingInstruction {
+                    target: target.clone(),
+                    data: cruor_core.utf16_units(data),
+                })
+                let _ = tb.doc.append_child(tb.doc.root(), pi_id)
+                .None
+            }
+            .Doctype { name, public_id, system_id, force_quirks } => {
+                tb.doc.quirks_mode = determine_doctype_quirks_mode(
+                    force_quirks,
+                    name.clone(),
+                    public_id.clone(),
+                    system_id.clone(),
+                )
+                let dt_id = tb.doc.create_node(cruor_core.NodeKind.Doctype {
+                    name: match name { .Some(n) => n.clone(), .None => "" },
+                    public_id: match public_id { .Some(n) => n.clone(), .None => "" },
+                    system_id: match system_id { .Some(n) => n.clone(), .None => "" },
+                })
+                let _ = tb.doc.append_child(tb.doc.root(), dt_id)
+                tb.mode = .BeforeHtml
+                .None
+            }
+            other => {
+                tb.doc.quirks_mode = .Quirks
+                tb.mode = .BeforeHtml
+                tb.process_token(other)
+            }
+        },
+
+        .BeforeHtml => match token {
+            .Doctype { .. } => .None,
+            .Comment(data) => {
+                tb.insert_comment(data, .Some(tb.doc.root()))
+                .None
+            }
+            .ProcessingInstruction { target, data } => {
+                let pi_id = tb.doc.create_node(cruor_core.NodeKind.ProcessingInstruction {
+                    target: target.clone(),
+                    data: cruor_core.utf16_units(data),
+                })
+                let _ = tb.doc.append_child(tb.doc.root(), pi_id)
+                .None
+            }
+            .Character(cp) if is_ascii_whitespace(cp) => .None,
+            .StartTag { name, attributes, .. } if name == "html" => {
+                let _ = tb.insert_html_element_owned(name, attributes)
+                tb.html_element_seen = true
+                tb.mode = .BeforeHead
+                .None
+            }
+            .EndTag { name, .. }
+                if name != "head" && name != "body" && name != "html" && name != "br" =>
+            {
+                .None
+            }
+            other => {
+                let _ = tb.insert_html_element("html", [])
+                tb.html_element_seen = true
+                tb.mode = .BeforeHead
+                tb.process_token(other)
+            }
+        },
+
+        .BeforeHead => match token {
+            .Character(cp) if is_ascii_whitespace(cp) => .None,
+            .Comment(data) => {
+                tb.insert_comment(data, .None)
+                .None
+            }
+            .ProcessingInstruction { target, data } => {
+                tb.insert_processing_instruction(target, data)
+                .None
+            }
+            .Doctype { .. } => .None,
+            .StartTag { name, attributes, .. } if name == "html" => tb.process_in_body(Token.StartTag {
+                name: name.clone(),
+                self_closing: false,
+                attributes: attributes.clone(),
+            }),
+            .StartTag { name, attributes, .. } if name == "head" => {
+                let head_id = tb.insert_html_element_owned(name, attributes)
+                tb.head_element = .Some(head_id)
+                tb.mode = .InHead
+                .None
+            }
+            .EndTag { name, .. }
+                if name != "head" && name != "body" && name != "html" && name != "br" =>
+            {
+                .None
+            }
+            other => {
+                let head_id = tb.insert_html_element("head", [])
+                tb.head_element = .Some(head_id)
+                tb.mode = .InHead
+                tb.process_token(other)
+            }
+        },
+
+        .InHead => tb.process_in_head(token),
+
+        .InHeadNoscript => match token {
+            .Doctype { .. } => .None,
+            .StartTag { name, .. } if name == "html" => tb.process_in_body(token),
+            .EndTag { name, .. } if name == "noscript" => {
+                let _ = tb.pop_open_element()
+                tb.mode = .InHead
+                .None
+            }
+            .Character(cp) if is_ascii_whitespace(cp) => tb.process_in_head(token),
+            .Comment(_) | .ProcessingInstruction { .. } => tb.process_in_head(token),
+            .StartTag { name, .. }
+                if name == "basefont"
+                    || name == "bgsound"
+                    || name == "link"
+                    || name == "meta"
+                    || name == "noframes"
+                    || name == "style" =>
+            {
+                tb.process_in_head(token)
+            }
+            .EndTag { name, .. } if name == "br" => {
+                let _ = tb.pop_open_element()
+                tb.mode = .InHead
+                tb.process_token(token)
+            }
+            .StartTag { name, .. } if name == "head" || name == "noscript" => .None,
+            .EndTag { .. } => .None,
+            other => {
+                let _ = tb.pop_open_element()
+                tb.mode = .InHead
+                tb.process_token(other)
+            }
+        },
+
+        .AfterHead => match token {
+            .Character(cp) if is_ascii_whitespace(cp) => {
+                tb.insert_character(cp)
+                .None
+            }
+            .Comment(data) => {
+                tb.insert_comment(data, .None)
+                .None
+            }
+            .ProcessingInstruction { target, data } => {
+                tb.insert_processing_instruction(target, data)
+                .None
+            }
+            .Doctype { .. } => .None,
+            .StartTag { name, .. } if name == "html" => tb.process_in_body(token),
+            .StartTag { name, attributes, .. } if name == "body" => {
+                let _ = tb.insert_html_element_owned(name, attributes)
+                tb.frameset_ok = false
+                tb.mode = .InBody
+                .None
+            }
+            .StartTag { name, attributes, .. } if name == "frameset" => {
+                let _ = tb.insert_html_element_owned(name, attributes)
+                tb.mode = .InFrameset
+                .None
+            }
+            .StartTag { name, .. }
+                if name == "base"
+                    || name == "basefont"
+                    || name == "bgsound"
+                    || name == "link"
+                    || name == "meta"
+                    || name == "noframes"
+                    || name == "script"
+                    || name == "style"
+                    || name == "template"
+                    || name == "title" =>
+            {
+                match tb.head_element {
+                    .Some(head_id) => {
+                        tb.push_open_element(head_id)
+                        let res = tb.process_in_head(token)
+                        if tb.index_of_open_element(head_id) is .Some(pos) {
+                            let _ = tb.remove_open_element(pos)
+                        }
+                        res
+                    }
+                    .None => .None,
+                }
+            }
+            .EndTag { name, .. } if name == "template" => tb.process_in_head(token),
+            .EndTag { name, .. } if name != "body" && name != "html" && name != "br" => .None,
+            .StartTag { name, .. } if name == "head" => .None,
+            other => {
+                let _ = tb.insert_html_element("body", [])
+                tb.mode = .InBody
+                tb.process_token(other)
+            }
+        },
+
+        .InBody => tb.process_in_body(token),
+
+        .Text => match token {
+            .Character(cp) => {
+                tb.insert_character(cp)
+                .None
+            }
+            .Eof => {
+                let _ = tb.pop_open_element()
+                tb.mode = tb.original_mode
+                tb.process_token(Token.Eof)
+            }
+            .EndTag { name, .. } => {
+                let script: Option<cruor_core.NodeId> = if name == "script" {
+                    tb.current_script_element()
+                } else {
+                    Option.None
+                }
+                let _ = tb.pop_open_element()
+                tb.mode = tb.original_mode
+                if script is .Some(script_id) {
+                    tb.execute_parser_inserted_script(script_id)
+                }
+                .None
+            }
+            _ => .None,
+        },
+
+        _ => tb.process_token_html_tail(token),
+    }
+}
+
+// Position of `id` on the open-elements stack (Rust `iter().rposition`).
+pub fn TreeBuilder.index_of_open_element(tb: TreeBuilder, id: cruor_core.NodeId) -> Option<u64> {
+    let i = tb.open_elements.len()
+    while i > 0 {
+        i -= 1
+        if tb.open_elements[i] == id {
+            return .Some(i)
+        }
+    }
+    .None
+}

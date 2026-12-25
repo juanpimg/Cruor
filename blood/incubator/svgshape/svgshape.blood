@@ -1,0 +1,233 @@
+namespace cruor
+
+// SVG shape attributes -> integer geometry.
+//
+// The SVG side of the renderer receives attributes as (name, value) pairs and
+// needs an element's bounding box before it can paint. rect, circle and
+// ellipse all reduce to the same SvgRectShape, and polygon/polyline reduce to
+// a point list, so one module covers every basic shape.
+//
+// Lengths are integer pixels: the numeric prefix of the value is used. "10",
+// "10px" and "10em" all give 10. Only px is meaningful; other units are
+// unsupported and fall back to the number, as the exercise requires.
+// Fractions are truncated at the decimal point and negative lengths clamp
+// to 0.
+
+// Saturating magnitude for parsed numbers: v * 10 + digit stays far from
+// i64 overflow, and no real viewport approaches it.
+const SvgShape_MAX: i64 = 1000000000000
+
+pub struct SvgShapeAttr { name: str, value: str }
+
+pub struct SvgRectShape { x: i64, y: i64, w: u64, h: u64, rx: u64, ry: u64 }
+
+// ---------- number scanning ----------
+
+fn svgshape_is_space(b: u8) -> bool {
+    b == 32 || b == 9 || b == 10 || b == 13 || b == 12
+}
+
+// One number starting at byte `start`: optional sign, digits, and an optional
+// fraction that is consumed but truncated. Returns (value, next byte). With no
+// digit at all it returns the start index unchanged so callers can progress.
+fn svgshape_scan_number(s: str, start: u64) -> (i64, u64) {
+    let n = s.len()
+    let i = start
+    let neg = false
+    if i < n && (s.byte(i) == 45 || s.byte(i) == 43) {
+        neg = s.byte(i) == 45
+        i = i + 1
+    }
+    let v: i64 = 0
+    let digits: u64 = 0
+    let dot = false
+    while i < n {
+        let b = s.byte(i)
+        if b >= 48 && b <= 57 {
+            let d = (b - 48).to_u64().to_i64()
+            if !dot && v < SvgShape_MAX {
+                v = v * 10 + d
+                if v > SvgShape_MAX { v = SvgShape_MAX }
+            }
+            digits = digits + 1
+            i = i + 1
+        } else if b == 46 && !dot {
+            dot = true
+            i = i + 1
+        } else {
+            break
+        }
+    }
+    if digits == 0 { return (0, start) }
+    if neg { (0 - v, i) } else { (v, i) }
+}
+
+// Leading integer of a trimmed string; trailing unit text is ignored.
+fn svgshape_number(t: str) -> Option<i64> {
+    let s = t.trim()
+    let (v, next) = svgshape_scan_number(s, 0)
+    if next == 0 { return .None }
+    .Some(v)
+}
+
+fn svgshape_clamp_u64(v: i64) -> u64 {
+    if v < 0 { 0 } else { v.to_u64() }
+}
+
+// Length attribute as non-negative pixels (numeric prefix, sign dropped).
+fn svgshape_len_value(v: str) -> Option<u64> {
+    match svgshape_number(v) {
+        .Some(n) => .Some(svgshape_clamp_u64(n)),
+        .None => .None,
+    }
+}
+
+// ---------- attribute lookup ----------
+
+// First attribute named `name`, like Dom.attr in src/dom.blood: the list is
+// consumed, so callers that need several attributes clone or scan once.
+pub fn svgshape_attr(attrs: Vec<SvgShapeAttr>, name: str) -> Option<str> {
+    for a in attrs {
+        if a.name == name {
+            return .Some(a.value.clone())
+        }
+    }
+    .None
+}
+
+// Length attribute in pixels, or `fallback` when absent or unparseable.
+pub fn svgshape_len(attrs: Vec<SvgShapeAttr>, name: str, fallback: u64) -> u64 {
+    match svgshape_attr(attrs, name) {
+        .Some(v) => svgshape_len_value(v) ?? fallback,
+        .None => fallback,
+    }
+}
+
+// ---------- rect ----------
+
+// Rect geometry from x/y/width/height/rx/ry. width and height are required
+// (None when either is absent); x and y default to 0 and may be negative.
+// rx and ry default to each other (SVG 2, geometry properties) and to 0.
+pub fn svgshape_rect(attrs: Vec<SvgShapeAttr>) -> Option<SvgRectShape> {
+    let x: Option<str> = Option.None
+    let y: Option<str> = Option.None
+    let w: Option<str> = Option.None
+    let h: Option<str> = Option.None
+    let rx: Option<str> = Option.None
+    let ry: Option<str> = Option.None
+    let i: u64 = 0
+    while i < attrs.len() {
+        if attrs[i].name == "x" && x.is_none() {
+            x = .Some(attrs[i].value.clone())
+        } else if attrs[i].name == "y" && y.is_none() {
+            y = .Some(attrs[i].value.clone())
+        } else if attrs[i].name == "width" && w.is_none() {
+            w = .Some(attrs[i].value.clone())
+        } else if attrs[i].name == "height" && h.is_none() {
+            h = .Some(attrs[i].value.clone())
+        } else if attrs[i].name == "rx" && rx.is_none() {
+            rx = .Some(attrs[i].value.clone())
+        } else if attrs[i].name == "ry" && ry.is_none() {
+            ry = .Some(attrs[i].value.clone())
+        }
+        i = i + 1
+    }
+    let wv = match w {
+        .Some(v) => svgshape_len_value(v) ?? 0,
+        .None => return .None,
+    }
+    let hv = match h {
+        .Some(v) => svgshape_len_value(v) ?? 0,
+        .None => return .None,
+    }
+    let xv = match x {
+        .Some(v) => svgshape_number(v) ?? 0,
+        .None => 0,
+    }
+    let yv = match y {
+        .Some(v) => svgshape_number(v) ?? 0,
+        .None => 0,
+    }
+    // rx wins when both are present; a lone rx or ry is mirrored.
+    let rxv = match rx {
+        .Some(v) => svgshape_len_value(v) ?? 0,
+        .None => match ry {
+            .Some(v) => svgshape_len_value(v) ?? 0,
+            .None => 0,
+        },
+    }
+    let ryv = match ry {
+        .Some(v) => svgshape_len_value(v) ?? rxv,
+        .None => rxv,
+    }
+    .Some(SvgRectShape { x: xv, y: yv, w: wv, h: hv, rx: rxv, ry: ryv })
+}
+
+// ---------- circle and ellipse ----------
+
+// Bounding box of a circle: the rect [cx-r, cx+r) x [cy-r, cy+r) with both
+// corner radii equal to r.
+pub fn svgshape_circle(cx: u64, cy: u64, r: u64) -> SvgRectShape {
+    SvgRectShape {
+        x: cx.to_i64() - r.to_i64(),
+        y: cy.to_i64() - r.to_i64(),
+        w: r * 2,
+        h: r * 2,
+        rx: r,
+        ry: r,
+    }
+}
+
+// Bounding box of an ellipse: [cx-rx, cx+rx) x [cy-ry, cy+ry) with corner
+// radii rx and ry.
+pub fn svgshape_ellipse(cx: u64, cy: u64, rx: u64, ry: u64) -> SvgRectShape {
+    SvgRectShape {
+        x: cx.to_i64() - rx.to_i64(),
+        y: cy.to_i64() - ry.to_i64(),
+        w: rx * 2,
+        h: ry * 2,
+        rx,
+        ry,
+    }
+}
+
+// ---------- polygon / polyline points ----------
+
+// Point list from a points attribute. Numbers are read in order and paired;
+// commas, whitespace and any other junk between numbers are skipped, and an
+// odd trailing number is dropped. Negative coordinates clamp to 0 because the
+// result is unsigned.
+pub fn svgshape_points(value: str) -> Vec<(u64, u64)> {
+    let out: Vec<(u64, u64)> = []
+    let s = value.trim()
+    let n = s.len()
+    let i: u64 = 0
+    let have_x = false
+    let px: u64 = 0
+    while i < n {
+        let b = s.byte(i)
+        if b == 44 || svgshape_is_space(b) {
+            i = i + 1
+            continue
+        }
+        if (b >= 48 && b <= 57) || b == 45 || b == 43 || b == 46 {
+            let (v, next) = svgshape_scan_number(s, i)
+            if next == i {
+                i = i + 1
+                continue
+            }
+            i = next
+            let u = svgshape_clamp_u64(v)
+            if have_x {
+                out.push((px, u))
+                have_x = false
+            } else {
+                px = u
+                have_x = true
+            }
+        } else {
+            i = i + 1
+        }
+    }
+    out
+}

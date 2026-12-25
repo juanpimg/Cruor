@@ -1,0 +1,153 @@
+namespace cruor_fonts
+
+// Ports the selection tests of crates/fonts/src/db/query.rs,
+// tests/font_engine/database.rs and db/tests.rs that do not need real font
+// bytes. Faces are synthetic FaceInfo values.
+
+fn qry_face(id: u64, family: str, weight: u16, style: FontStyle) -> FaceInfo {
+    let families: Vec<(str, u16)> = [(family.clone(), 0x0409)]
+    let bytes: Vec<u8> = [id.to_u8(), 1, 2, 3]
+    FaceInfo {
+        id,
+        source: FaceSource.Binary(bytes),
+        index: 0,
+        families,
+        post_script_name: "${family}-${weight}",
+        style,
+        weight,
+        stretch: Stretch.Normal,
+        monospaced: false,
+    }
+}
+
+fn qry_add_face(mut db: FontDatabase, face: FaceInfo) {
+    let _ = db.store.push_face_info(face.clone())
+    db.order.push(face.id)
+}
+
+fn qry_db() -> FontDatabase {
+    let db = FontDatabase.new()
+    qry_add_face(mut db, qry_face(1, "DejaVu Sans", 400, FontStyle.Normal))
+    qry_add_face(mut db, qry_face(2, "DejaVu Sans", 700, FontStyle.Normal))
+    qry_add_face(mut db, qry_face(3, "Liberation Serif", 400, FontStyle.Normal))
+    qry_add_face(mut db, qry_face(4, "DejaVu Sans Mono", 400, FontStyle.Normal))
+    db
+}
+
+fn qry_tables() -> FaceTables {
+    FaceTables.new(1000, 800, -200, 0)
+}
+
+fn qry_blob(id: u64, family: str, weight: u16) -> FontBlob {
+    let face = qry_face(id, family, weight, FontStyle.Normal)
+    let data: Vec<u8> = [id.to_u8(), 9, 9, 9]
+    FontBlob {
+        data,
+        index: 0,
+        families: face.families.clone(),
+        post_script_name: face.post_script_name.clone(),
+        style: face.style,
+        weight: face.weight,
+        stretch: face.stretch,
+        monospaced: false,
+        tables: qry_tables(),
+    }
+}
+
+test "query resolves by family and weight" {
+    let db = qry_db()
+    assert db.query_face(["dejavu sans".clone()], 700, FontStyle.Normal, Stretch.Normal) == .Some(2)
+    assert db.query_face(["DEJAVU SANS".clone()], 400, FontStyle.Normal, Stretch.Normal) == .Some(1)
+    assert db.query_face(["No Such Family".clone()], 400, FontStyle.Normal, Stretch.Normal).is_none()
+}
+
+test "query follows the family list priority" {
+    let db = qry_db()
+    let families: Vec<str> = ["Missing Family".clone(), "DejaVu Sans".clone()]
+    assert db.query_face(families.view_of(), 400, FontStyle.Normal, Stretch.Normal) == .Some(1)
+}
+
+test "query generic uses the pinned generic family" {
+    let db = qry_db()
+    // pin_generic_families maps serif -> DejaVu Serif, which this DB lacks;
+    // sans-serif -> DejaVu Sans, which it has.
+    assert db.query_face(["sans-serif".clone()], 400, FontStyle.Normal, Stretch.Normal) == .Some(1)
+}
+
+test "alias face wins over the regular query" {
+    let db = FontDatabase.new()
+    db.load_font_data_family("Custom Alias".clone(), qry_blob(11, "Custom Alias", 400))?
+    assert db.has_alias("custom alias")
+    assert db.alias_face(["Custom Alias".clone()], 400, FontStyle.Normal, Stretch.Normal) == .Some(1)
+    let resolved = db.font(["Custom Alias".clone()], 400, FontStyle.Normal, Stretch.Normal)?
+    assert resolved.family_name() == "Custom Alias"
+}
+
+test "alias faces prefer the best score then the last authored rule" {
+    let db = FontDatabase.new()
+    let lower: Vec<(u32, u32)> = [(97u32, 122u32)]
+    let upper: Vec<(u32, u32)> = [(65u32, 90u32)]
+    db.load_font_data_family_with_unicode_ranges("Split".clone(), qry_blob(21, "Split", 400), lower)?
+    db.load_font_data_family_with_unicode_ranges("Split".clone(), qry_blob(22, "Split", 400), upper)?
+    let faces = db.alias_faces("Split".clone(), 400, FontStyle.Normal, Stretch.Normal)
+    assert faces.len() == 2
+    // Same score: the rule defined last comes first (CSS Fonts 4 §4.5.1).
+    assert faces[0].0 == 2
+    assert faces[1].0 == 1
+    assert faces[0].1[0] == (65u32, 90u32)
+    assert faces[1].1[0] == (97u32, 122u32)
+}
+
+test "alias face with ranges returns the winning rule's ranges" {
+    let db = FontDatabase.new()
+    let ranges: Vec<(u32, u32)> = [(97u32, 122u32)]
+    db.load_font_data_family_with_unicode_ranges("Ranged".clone(), qry_blob(31, "Ranged", 400), ranges)?
+    let found = db.alias_face_with_ranges(
+        ["Ranged".clone()],
+        400,
+        FontStyle.Normal,
+        Stretch.Normal,
+    ) ?? (0u64, all_codepoints())
+    assert found.0 == 1
+    assert found.1[0] == (97u32, 122u32)
+}
+
+test "unicode ranges for a face default to all codepoints" {
+    let db = qry_db()
+    assert db.unicode_ranges_for_face(1).is_empty()
+}
+
+test "last resort scores style weight and stretch" {
+    let db = qry_db()
+    // 650 is 50 away from the bold face and 250 from the regular ones.
+    assert db.last_resort_face(650, FontStyle.Normal, Stretch.Normal) == .Some(2)
+    // An italic request prefers nothing here, but stays deterministic.
+    let italic = db.last_resort_face(400, FontStyle.Italic, Stretch.Normal)
+    assert italic.is_some()
+}
+
+test "resolve family name keeps the registered spelling" {
+    let db = qry_db()
+    assert db.resolve_family_name("DEJAVU SANS") == "DejaVu Sans"
+    assert db.resolve_family_name("not registered") == "not registered"
+}
+
+test "face match score orders exact matches first" {
+    let face = qry_face(1, "Scored", 400, FontStyle.Normal)
+    let exact = face_match_score(face.clone(), FontStyle.Normal, 400, Stretch.Normal)
+    assert exact == 0
+    let style_penalty = face_match_score(face.clone(), FontStyle.Italic, 400, Stretch.Normal)
+    assert style_penalty == 1000
+    let weight_penalty = face_match_score(face.clone(), FontStyle.Normal, 700, Stretch.Normal)
+    assert weight_penalty == 300
+    let stretch_penalty = face_match_score(face, FontStyle.Normal, 400, Stretch.Expanded)
+    assert stretch_penalty == 100
+}
+
+test "italic and oblique are close cousins" {
+    let italic = qry_face(1, "Cousin", 400, FontStyle.Italic)
+    assert style_penalty(FontStyle.Italic, FontStyle.Oblique) == 100
+    assert style_penalty(FontStyle.Oblique, FontStyle.Italic) == 100
+    assert style_penalty(FontStyle.Normal, FontStyle.Italic) == 1000
+    assert face_match_score(italic, FontStyle.Oblique, 400, Stretch.Normal) == 100
+}

@@ -1,0 +1,182 @@
+namespace cruor_html
+
+// Canonical #document tree dump for html5lib-tests / WPT serializeTree.
+// Ported from crates/html/src/serializer/tree_dump.rs.
+
+// Hard ceiling for one serialization pass (#647).
+pub const MAX_SERIALIZED_BYTES: u64 = 8388608
+
+// One unit of pending serialization work.
+enum TreeDumpWork {
+    Node { node_id: cruor_core.NodeId, depth: u64 },
+    ChildList { next: Option<cruor_core.NodeId>, depth: u64 },
+}
+
+fn format_attr_name(attr: cruor_core.Attribute) -> str {
+    if attr.r#namespace == cruor_core.Namespace.XLink {
+        "xlink ${attr.local_name}"
+    } else if attr.r#namespace == cruor_core.Namespace.Xml {
+        "xml ${attr.local_name}"
+    } else if attr.r#namespace == cruor_core.Namespace.Xmlns {
+        "xmlns ${attr.local_name}"
+    } else {
+        attr.local_name.clone()
+    }
+}
+
+fn push_child_list(
+    mut stack: Vec<TreeDumpWork>,
+    first_child: Option<cruor_core.NodeId>,
+    depth: u64,
+) {
+    if first_child is .Some(child_id) {
+        stack.push(TreeDumpWork.ChildList { next: .Some(child_id), depth: depth })
+    }
+}
+
+fn dump_serialize_node(
+    doc: cruor_core.Document,
+    node_id: cruor_core.NodeId,
+    depth: u64,
+    indent: str,
+    mut out: str,
+    mut stack: Vec<TreeDumpWork>,
+) {
+    // A stale handle is skipped, not a trap (#32).
+    let node = match doc.try_node(node_id) {
+        .Some(node) => node,
+        .None => return,
+    }
+
+    match node.kind {
+        .Document | .DocumentFragment => push_child_list(mut stack, node.first_child, depth),
+        .Doctype { name, public_id, system_id } => {
+            if public_id.is_empty() && system_id.is_empty() {
+                out.push("| ${indent}<!DOCTYPE ${name}>\n")
+            } else {
+                out.push("| ${indent}<!DOCTYPE ${name} \"${public_id}\" \"${system_id}\">\n")
+            }
+        }
+        .Text(units) => {
+            let text = cruor_core.from_utf16_lossy(units.view_of())
+            out.push("| ${indent}\"${text}\"\n")
+        }
+        .Comment(units) => {
+            let comment = cruor_core.from_utf16_lossy(units.view_of())
+            out.push("| ${indent}<!-- ${comment} -->\n")
+        }
+        .ProcessingInstruction { target, data } => {
+            let data = cruor_core.from_utf16_lossy(data.view_of())
+            out.push("| ${indent}<?${target} ${data}?>\n")
+        }
+        .Element(el) => {
+            let tag_str = if el.r#namespace == cruor_core.Namespace.Svg {
+                "svg ${el.local_name}"
+            } else if el.r#namespace == cruor_core.Namespace.MathMl {
+                "math ${el.local_name}"
+            } else {
+                el.local_name.clone()
+            }
+            out.push("| ${indent}<${tag_str}>\n")
+
+            let attr_indent = "${indent}  "
+            let sorted_attrs: Vec<(str, str)> = []
+            for i in 0..el.attributes.len() {
+                let attr = el.attributes[i].clone()
+                sorted_attrs.push((format_attr_name(attr.clone()), attr.value_str()))
+            }
+            sorted_attrs.sort_by { a, b => std.text.cmp(a.0, b.0) }
+
+            for pair in sorted_attrs {
+                out.push("| ${attr_indent}${pair.0}=\"${pair.1}\"\n")
+            }
+
+            // Children and (for <template>) inert contents in document order.
+            push_child_list(mut stack, node.first_child, depth + 1)
+            if el.r#namespace == cruor_core.Namespace.Html && el.local_name == "template" {
+                if el.template_contents is .Some(frag_id) {
+                    out.push("| ${attr_indent}content\n")
+                    let first: Option<cruor_core.NodeId> = match doc.try_node(frag_id) {
+                        .Some(frag) => frag.first_child,
+                        .None => Option.None,
+                    }
+                    push_child_list(mut stack, first, depth + 2)
+                }
+            }
+        }
+    }
+}
+
+// Cuts `out` down to at most `limit` bytes on a character boundary (#647).
+fn truncate_to_limit(mut out: str, limit: u64) {
+    if out.len() <= limit {
+        return
+    }
+    let cut = limit
+    while cut > 0 && !out.is_char_boundary(cut) {
+        cut -= 1
+    }
+    out = out[0..cut].clone()
+}
+
+pub fn serialize_dom_for_test(doc: cruor_core.Document) -> str {
+    serialize_dom_for_test_with_limit(doc, MAX_SERIALIZED_BYTES)
+}
+
+pub fn serialize_dom_for_test_with_limit(
+    doc: cruor_core.Document,
+    max_output_bytes: u64,
+) -> str {
+    let out = ""
+    let stack: Vec<TreeDumpWork> = []
+    let first: Option<cruor_core.NodeId> = match doc.try_node(doc.root()) {
+        .Some(node) => node.first_child,
+        .None => Option.None,
+    }
+    push_child_list(mut stack, first, 0)
+    let indent = ""
+
+    let max_steps = cruor_core.max_u64(cruor_core.sat_mul(doc.len(), 16), 64)
+    let steps = 0
+    while stack.len() > 0 {
+        let work = stack.pop() ?? TreeDumpWork.ChildList { next: Option.None, depth: 0 }
+        if steps >= max_steps {
+            break
+        }
+        steps += 1
+        if out.len() >= max_output_bytes {
+            truncate_to_limit(mut out, max_output_bytes)
+            out.push("| <!-- output truncated -->\n")
+            break
+        }
+        match work {
+            .ChildList { next: .None, .. } => {}
+            .ChildList { next: .Some(id), depth } => {
+                stack.push(TreeDumpWork.ChildList {
+                    next: match doc.try_node(id) {
+                        .Some(node) => node.next_sibling,
+                        .None => Option.None,
+                    },
+                    depth: depth,
+                })
+                stack.push(TreeDumpWork.Node { node_id: id, depth: depth })
+            }
+            .Node { node_id, depth } => {
+                let wanted = cruor_core.sat_mul(depth, 2)
+                while indent.len() < wanted {
+                    indent.push("  ")
+                }
+                while indent.len() > wanted {
+                    let len = indent.len()
+                    indent = indent[0..len - 2].clone()
+                }
+                dump_serialize_node(doc, node_id, depth, indent, mut out, mut stack)
+            }
+        }
+    }
+
+    if out.ends_with("\n") {
+        out = out[0..out.len() - 1].clone()
+    }
+    out
+}

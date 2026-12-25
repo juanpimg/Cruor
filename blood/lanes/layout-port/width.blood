@@ -1,0 +1,111 @@
+namespace cruor_layout
+
+// Block width solving (CSS 2.2 §10.3.3) and shrink-to-fit (CSS 2.2 §10.3.5).
+// Ported from crates/layout/src/block/width.rs.
+//
+// Blood redesign (see NOTES.md): margins can be negative in CSS, so they are
+// i64; content widths stay u64. `box-sizing` and mixed `calc()` are handled by
+// the style lane before layout, so this port works on already-resolved
+// content-box lengths.
+
+@derive(Copy, Eq)
+pub enum WritingDirection { Ltr, Rtl }
+
+@derive(Copy)
+pub struct HorizontalMargins {
+    pub left_spec: i64,
+    pub right_spec: i64,
+    pub left_auto: bool,
+    pub right_auto: bool,
+}
+
+pub fn HorizontalMargins.new(left: i64, right: i64) -> HorizontalMargins {
+    HorizontalMargins { left_spec: left, right_spec: right, left_auto: false, right_auto: false }
+}
+
+fn w_to_i64(v: u64) -> i64 {
+    if v > 0x7FFFFFFFFFFFFFFF { 0x7FFFFFFFFFFFFFFF } else { v.to_i64() }
+}
+
+fn w_to_u64(v: i64) -> u64 {
+    if v <= 0 { 0 } else { v.to_u64() }
+}
+
+fn w_split(v: i64) -> (u64, u64) {
+    if v <= 0 { (0, 0) } else { ((v / 2).to_u64(), (v - v / 2).to_u64()) }
+}
+
+// Solves the horizontal equation of CSS 2.2 §10.3.3.
+// Returns `(content width, used margin left, used margin right)`. `None`
+// content width means `width: auto`. With no auto values the equation is
+// over-constrained: LTR solves for and ignores margin-right, RTL the reverse.
+pub fn solve_block_width(
+    cb_width: u64,
+    edges_h: u64,
+    content_width: Option<u64>,
+    margins: HorizontalMargins,
+    direction: WritingDirection,
+) -> (u64, i64, i64) {
+    match content_width {
+        .Some(width) => {
+            let underflow = w_to_i64(cb_width) - (width + edges_h).to_i64()
+            if margins.left_auto && margins.right_auto {
+                let (left, right) = w_split(underflow)
+                (width, left.to_i64(), right.to_i64())
+            } else if margins.left_auto {
+                (width, underflow - margins.right_spec, margins.right_spec)
+            } else if margins.right_auto {
+                (width, margins.left_spec, underflow - margins.left_spec)
+            } else if direction == .Ltr {
+                (width, margins.left_spec, underflow - margins.left_spec)
+            } else {
+                (width, underflow - margins.right_spec, margins.right_spec)
+            }
+        }
+        .None => {
+            let raw = w_to_i64(cb_width) - margins.left_spec - margins.right_spec - edges_h.to_i64()
+            (w_to_u64(raw), margins.left_spec, margins.right_spec)
+        }
+    }
+}
+
+// CSS 2.2 §10.4: max applies first, then min (so min wins when max < min).
+pub fn apply_width_constraints(border_box: u64, min_width: Option<u64>, max_width: Option<u64>) -> u64 {
+    let width = border_box
+    match max_width { .Some(max) => if width > max { width = max }, .None => {} }
+    match min_width { .Some(min) => if width < min { width = min }, .None => {} }
+    width
+}
+
+// The two-pass solve of `calculate_block_width`: solve, clamp the border-box
+// width, convert back to the content box and solve again so that e.g.
+// `max-width` with `margin: auto` centres the box.
+pub fn solve_block_width_constrained(
+    cb_width: u64,
+    edges_h: u64,
+    specified_content: Option<u64>,
+    margins: HorizontalMargins,
+    direction: WritingDirection,
+    min_width: Option<u64>,
+    max_width: Option<u64>,
+) -> (u64, i64, i64) {
+    let (tentative, _, _) = solve_block_width(cb_width, edges_h, specified_content, margins, direction)
+    let tentative_border = tentative + edges_h
+    let clamped_border = apply_width_constraints(tentative_border, min_width, max_width)
+    let clamped_content = if clamped_border > edges_h { clamped_border - edges_h } else { 0 }
+    solve_block_width(cb_width, edges_h, .Some(clamped_content), margins, direction)
+}
+
+// Shrink-to-fit (CSS 2.2 §10.3.5): min(max(preferred minimum, available),
+// preferred).
+pub fn shrink_to_fit(preferred_min: u64, preferred: u64, available: u64) -> u64 {
+    let floor = if preferred_min > available { preferred_min } else { available }
+    if preferred < floor { preferred } else { floor }
+}
+
+// Content width left by a containing block after edges and margins,
+// used as the shrink-to-fit available width.
+pub fn available_content_width(cb_width: u64, edges_h: u64, margins: HorizontalMargins) -> u64 {
+    let raw = w_to_i64(cb_width) - edges_h.to_i64() - margins.left_spec - margins.right_spec
+    w_to_u64(raw)
+}

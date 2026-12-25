@@ -1,0 +1,130 @@
+namespace cruor_sandbox
+
+// Ports crates/sandbox/tests/policy_tests.rs: one SandboxPolicy is built by
+// the launcher and read back by the helper, and per-OS descriptors are
+// rendered from that same value.
+//
+// Deviation: `launch_env_preserves_non_utf8_paths` is not expressible because
+// Blood paths are UTF-8 `str` (NOTES.md).
+
+priv fn expect_policy(move r: Result<SandboxPolicy, SandboxError>) -> SandboxPolicy {
+    match r {
+        .Ok(policy) => policy,
+        .Err(error) => {
+            let _ = SandboxError.describe(error)
+            assert false
+            SandboxPolicy.default()
+        },
+    }
+}
+
+test "security matrix reports macos and windows unsupported until measured" {
+    // The production gate has a measured runner only for Linux; the other two
+    // platforms must not be advertised as enforced before their gates run.
+    // This lane has no enforcement backend at all, so Linux is unsupported
+    // here too (NOTES.md).
+    assert render_security_matrix()
+        == "linux: unsupported; macos: unsupported; windows: unsupported"
+    assert SandboxMode.Enforced.as_str() == "enforced"
+}
+
+test "role defaults are conservative and distinct" {
+    let renderer = SandboxPolicy.for_role(SandboxRole.Renderer)
+    assert renderer.role() == SandboxRole.Renderer
+    assert !renderer.allows_network()
+    assert renderer.capabilities().contains(SandboxCapabilities.EXECUTE)
+    assert renderer.read_paths().is_empty()
+    assert renderer.write_paths().is_empty()
+
+    let network = SandboxPolicy.for_role(SandboxRole.NetworkService)
+    assert network.allows_network()
+    assert !network.capabilities().contains(SandboxCapabilities.EXECUTE)
+
+    let image = SandboxPolicy.for_role(SandboxRole.ImageDecoder)
+    assert !image.allows_network()
+    assert !image.capabilities().contains(SandboxCapabilities.EXECUTE)
+
+    assert SandboxPolicy.default() == renderer
+}
+
+test "builder accumulates owned paths and capabilities" {
+    let policy = SandboxPolicy.for_role(SandboxRole.Renderer)
+        .read_only("/docs/index.html")
+        .read_only("/docs/site.css")
+        .read_write("/tmp/cruor-slot")
+        .allow_network(true)
+        .with_capability(SandboxCapabilities.SYSCTL_READ)
+
+    assert policy.read_paths() == ["/docs/index.html", "/docs/site.css"]
+    assert policy.write_paths() == ["/tmp/cruor-slot"]
+    assert policy.allows_network()
+    assert policy.capabilities().contains(SandboxCapabilities.SYSCTL_READ)
+    assert policy.capabilities().contains(SandboxCapabilities.EXECUTE)
+}
+
+test "policy round trips through launch env with the same paths" {
+    // The launcher writes this policy into the child environment and the
+    // helper decodes it unchanged: grants cannot drift between the two sides.
+    let policy = SandboxPolicy.for_role(SandboxRole.Renderer)
+        .read_write("/tmp/cruor-slot")
+        .read_only("/tmp/cruor-doc/index.html")
+        .allow_network(true)
+    let env = policy.launch_env()
+    let helper = expect_policy(SandboxPolicy.from_launch_env(env))
+
+    assert helper == policy
+    assert helper.read_paths() == policy.read_paths()
+    assert helper.write_paths() == policy.write_paths()
+    assert helper.allows_network() == policy.allows_network()
+    assert helper.capabilities() == policy.capabilities()
+}
+
+test "missing or unrecognized network value denies network" {
+    let env = SandboxPolicy.for_role(SandboxRole.NetworkService).launch_env()
+    let without: Vec<(str, str)> = []
+    for i in 0..env.len() {
+        if env[i].0 != ENV_ALLOW_NETWORK {
+            without.push(env[i].clone())
+        }
+    }
+    assert !(expect_policy(SandboxPolicy.from_launch_env(without)).allows_network())
+
+    without.push((ENV_ALLOW_NETWORK, "true"))
+    assert !(expect_policy(SandboxPolicy.from_launch_env(without)).allows_network())
+}
+
+test "truncated policy env is rejected instead of silently narrowed" {
+    let policy = SandboxPolicy.for_role(SandboxRole.Renderer)
+        .read_only("/docs/a.html")
+        .read_only("/docs/b.html")
+    let env = policy.launch_env()
+    let truncated: Vec<(str, str)> = []
+    for i in 0..env.len() {
+        if env[i].0 != "CRUOR_SANDBOX_READ_1" {
+            truncated.push(env[i].clone())
+        }
+    }
+
+    assert SandboxPolicy.from_launch_env(truncated).is_err()
+}
+
+test "prepare launch carries the policy and the host platform descriptor" {
+    let policy = SandboxPolicy.for_role(SandboxRole.Renderer)
+        .read_write("/tmp/cruor-slot")
+        .read_only("/tmp/cruor-doc/index.html")
+        .allow_network(false)
+    let prepared = match prepare_launch(policy) {
+        .Ok(prepared) => prepared,
+        .Err(_) => {
+            assert false
+            return
+        },
+    }
+
+    let helper = expect_policy(SandboxPolicy.from_launch_env(prepared.env()))
+    assert helper == policy
+
+    if std.os.target() is .Linux {
+        assert prepared.platform() == PlatformLaunch.HelperApplied
+    }
+}

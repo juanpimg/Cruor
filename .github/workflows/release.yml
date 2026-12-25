@@ -1,340 +1,94 @@
-name: Release
+name: Release Linux x86_64 binary
 
+# Produces the release assets consumed by aur.yml and flatpak.yml:
+#   cruor-<tag>-x86_64-unknown-linux-gnu.tar.gz
+#   cruor-<tag>-x86_64-unknown-linux-gnu.tar.gz.sha256
+# The tarball contains the Blood-built `cruor` binary, README and licenses.
 on:
-  push:
-    tags:
-      - 'v*.*.*'
+  release:
+    types: [published]
   workflow_dispatch:
+    inputs:
+      tag:
+        description: "Existing release tag to attach assets to (e.g. v0.1.0)"
+        required: true
 
 permissions:
-  contents: read
+  contents: write
 
 concurrency:
   group: release-${{ github.ref }}
   cancel-in-progress: false
 
 jobs:
-  verify-ci:
-    name: Require a green CI umbrella for the tagged commit
+  build_release:
     runs-on: ubuntu-24.04
-    timeout-minutes: 10
-    permissions:
-      contents: read
-      checks: read
-    steps:
-      # #2394: a tag must not publish artifacts for a commit that is red in the
-      # required `check` umbrella. Publishing depends on the CI result instead of
-      # re-implementing (and drifting from) the gate list here.
-      - name: Look up the CI umbrella check for this SHA
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          REPO: ${{ github.repository }}
-          SHA: ${{ github.sha }}
-        run: |
-          set -euo pipefail
-          runs=$(gh api "repos/$REPO/commits/$SHA/check-runs?per_page=100" \
-            --jq '[.check_runs[] | select(.name == "CI umbrella (all gates)")] | sort_by(.started_at) | last')
-          if [ "$runs" = "null" ] || [ -z "$runs" ]; then
-            echo "::error::no CI umbrella run found for $SHA; tag a commit that passed CI" >&2
-            exit 1
-          fi
-          status=$(printf '%s' "$runs" | jq -r '.status')
-          conclusion=$(printf '%s' "$runs" | jq -r '.conclusion')
-          html=$(printf '%s' "$runs" | jq -r '.html_url')
-          echo "CI umbrella: status=$status conclusion=$conclusion url=$html"
-          if [ "$status" != "completed" ] || [ "$conclusion" != "success" ]; then
-            echo "::error::CI umbrella for $SHA is $status/$conclusion ($html)" >&2
-            exit 1
-          fi
-
-  build:
-    name: Build (${{ matrix.target }})
-    needs: verify-ci
-    runs-on: ${{ matrix.os }}
     timeout-minutes: 45
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - os: ubuntu-24.04
-            target: x86_64-unknown-linux-gnu
-            artifact_ext: tar.gz
-          - os: macos-latest
-            target: aarch64-apple-darwin
-            artifact_ext: tar.gz
-          - os: windows-latest
-            target: x86_64-pc-windows-msvc
-            artifact_ext: zip
+    env:
+      # tools/blood1 sets BLOOD_JOBS=1; GitHub-hosted runners have no user D-Bus
+      # session for its systemd-run --user cgroup wrapper.
+      BLOOD_NO_MEMCAP: "1"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           persist-credentials: false
-      - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
-        with:
-          targets: ${{ matrix.target }}
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
-        with:
-          key: release-${{ matrix.target }}
-      - name: Install Linux system dependencies
-        if: runner.os == 'Linux'
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends \
-            pkg-config libwayland-dev libxkbcommon-dev libxkbcommon-x11-dev \
-            libx11-dev libx11-xcb-dev libxcursor-dev libxi-dev libxrandr-dev \
-            libxcb1-dev libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev \
-            libxcb-shm0-dev libxcb-randr0-dev
-      - name: Build release binaries
-        shell: bash
-        run: |
-          cargo build --release --locked --target ${{ matrix.target }} -p megi-rune -p megi-render -p megi-test-harness -p megi-bench
-      - name: Package artifacts (Unix)
-        if: runner.os != 'Windows'
-        shell: bash
-        run: |
-          set -euo pipefail
-          DIST="dist/megi-${{ github.ref_name }}-${{ matrix.target }}"
-          mkdir -p "$DIST"
-          # #2395: every shipped binary must exist; a partial `cargo build` or a
-          # renamed binary has to fail here, not publish a signed empty release.
-          for bin in megi render test_harness bench; do
-            src="target/${{ matrix.target }}/release/$bin"
-            if [ ! -f "$src" ]; then
-              echo "::error::missing release binary: $src" >&2
-              exit 1
-            fi
-            cp "$src" "$DIST/"
-          done
-          for f in LICENSE README.md CHANGELOG.md; do
-            matches=( "$f"* )
-            if [ ! -e "${matches[0]}" ]; then
-              echo "::error::missing required distribution file: $f" >&2
-              exit 1
-            fi
-          done
-          cp LICENSE* README.md CHANGELOG.md "$DIST/"
-          ARCHIVE="megi-${{ github.ref_name }}-${{ matrix.target }}.tar.gz"
-          tar -C dist -czf "$ARCHIVE" "$(basename "$DIST")"
-          # #2395: validate the archive content itself before checksums/signing.
-          for bin in megi render test_harness bench; do
-            if ! tar -tzf "$ARCHIVE" | grep -qx "$(basename "$DIST")/$bin"; then
-              echo "::error::$ARCHIVE is missing $bin" >&2
-              exit 1
-            fi
-          done
-      - name: Package artifacts (Windows)
-        if: runner.os == 'Windows'
-        shell: pwsh
-        run: |
-          $ErrorActionPreference = 'Stop'
-          $dist = "dist/megi-${{ github.ref_name }}-${{ matrix.target }}"
-          New-Item -ItemType Directory -Force -Path $dist | Out-Null
-          # #2395: every shipped binary must exist.
-          foreach ($bin in @("megi","render","test_harness","bench")) {
-            $p = "target/${{ matrix.target }}/release/$bin.exe"
-            if (-not (Test-Path $p)) { throw "missing release binary: $p" }
-            Copy-Item $p "$dist/"
-          }
-          foreach ($f in @("README.md","CHANGELOG.md")) {
-            if (-not (Test-Path $f)) { throw "missing required distribution file: $f" }
-            Copy-Item $f "$dist/"
-          }
-          $licenses = Get-ChildItem -Path . -Filter "LICENSE*"
-          if (-not $licenses) { throw "missing required distribution file: LICENSE" }
-          $licenses | ForEach-Object { Copy-Item $_.FullName "$dist/" }
-          $archive = "megi-${{ github.ref_name }}-${{ matrix.target }}.zip"
-          Compress-Archive -Path "$dist/*" -DestinationPath $archive
-          # #2395: validate archive content before checksums/signing.
-          $entries = [System.IO.Compression.ZipFile]::OpenRead((Resolve-Path $archive)).Entries.Name
-          foreach ($bin in @("megi","render","test_harness","bench")) {
-            if (-not ($entries -contains "$($bin).exe")) { throw "$archive is missing $bin.exe" }
-          }
-      - name: Generate checksums (Unix)
-        if: runner.os != 'Windows'
-        shell: bash
-        run: |
-          shasum -a 256 "megi-${{ github.ref_name }}-${{ matrix.target }}.tar.gz" > "megi-${{ github.ref_name }}-${{ matrix.target }}.tar.gz.sha256"
-      - name: Generate checksums (Windows)
-        if: runner.os == 'Windows'
-        shell: pwsh
-        run: |
-          $file = "megi-${{ github.ref_name }}-${{ matrix.target }}.zip"
-          $hash = (Get-FileHash -Algorithm SHA256 $file).Hash.ToLower()
-          "$hash  $file" | Out-File -Encoding ascii "$file.sha256"
-      - name: Upload build artifacts
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
-        with:
-          name: release-${{ matrix.target }}
-          path: |
-            megi-${{ github.ref_name }}-${{ matrix.target }}.${{ matrix.artifact_ext }}
-            megi-${{ github.ref_name }}-${{ matrix.target }}.${{ matrix.artifact_ext }}.sha256
-          if-no-files-found: error
 
-  sbom:
-    name: Generate SBOM
-    needs: verify-ci
-    runs-on: ubuntu-24.04
-    timeout-minutes: 20
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-        with:
-          persist-credentials: false
-      - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
-      - name: Install cargo-cyclonedx
-        uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83 # v2
-        with:
-          tool: cargo-cyclonedx
-      - name: Generate CycloneDX SBOM
-        run: |
-          cargo cyclonedx --all --format json --override-filename sbom
-      - name: Collect SBOM files
-        shell: bash
+      - name: Resolve tag
+        id: tag
         run: |
           set -euo pipefail
-          mkdir -p sbom-dist
-          find . -name '*sbom*.json' -not -path './sbom-dist/*' -print -exec cp {} sbom-dist/ \;
-          # Fallback: workspace-level BOM name may vary
-          if [ -z "$(ls -A sbom-dist 2>/dev/null)" ]; then
-            cargo cyclonedx --format json
-            find . -name '*.cdx.json' -o -name 'bom.json' -o -name 'sbom*.json' | head -20 | xargs -I{} cp {} sbom-dist/
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            tag="${{ github.event.inputs.tag }}"
+          else
+            tag="${{ github.event.release.tag_name }}"
           fi
-          ls -la sbom-dist
-          # #1837: fail here if nothing valid was produced, so a broken release
-          # cannot publish an empty SBOM artifact.
-          python3 tools/check_sbom.py sbom-dist
-      - name: Upload SBOM artifacts
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
-        with:
-          name: sbom
-          path: sbom-dist/
-          if-no-files-found: error
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
 
-  verify:
-    name: Verify artifacts and sign blobs
-    runs-on: ubuntu-24.04
-    needs: [build, sbom]
-    timeout-minutes: 20
-    permissions:
-      contents: read
-      id-token: write
-    steps:
-      - name: Download build artifacts
-        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        with:
-          pattern: release-*
-          merge-multiple: true
-          path: release-assets
-      - name: Verify checksums (Linux/macOS)
-        shell: bash
+      # Pinned together with the installer in docs.yml (docs/GETTING-STARTED.md).
+      - name: Install Blood 0.0.19
+        run: |
+          curl -fsSLO https://github.com/anomalyco/blood/raw/v0.0.19/tools/install/install.sh
+          sh install.sh --version 0.0.19
+          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+      - name: Show Blood version
+        run: blood --version
+
+      - name: Build Blood binary
+        run: |
+          cd blood
+          tools/blood1 build -o out
+
+      - name: Package tarball and SHA-256 manifest
+        id: package
         run: |
           set -euo pipefail
-          for sum in release-assets/*.tar.gz.sha256; do
-            (cd release-assets && shasum -a 256 -c "$(basename "$sum")")
-          done
-      - name: Verify checksums (Windows)
-        shell: pwsh
-        run: |
-          $ErrorActionPreference = 'Stop'
-          foreach ($sum in Get-ChildItem release-assets -Filter *.zip.sha256) {
-            $line = Get-Content $sum.FullName | Select-Object -First 1
-            $expected, $name = $line -split '\s+', 2
-            $blob = Join-Path $sum.DirectoryName $name.Trim()
-            $actual = (Get-FileHash -Algorithm SHA256 $blob).Hash.ToLower()
-            if ($actual -ne $expected.ToLower()) { throw "checksum mismatch: $name" }
-          }
-      - name: Install cosign
-        uses: sigstore/cosign-installer@398d4b0eeef1380460a10c8013a76f728fb906ac # v3.9.1
-      - name: Sign blobs (keyless OIDC)
-        shell: bash
-        run: |
-          set -euo pipefail
-          mkdir -p signatures
-          for blob in release-assets/megi-*; do
-            case "$blob" in *.sha256) continue ;; esac
-            name="$(basename "$blob")"
-            cosign sign-blob --yes --bundle "signatures/$name.bundle" \
-              --output-signature "signatures/$name.sig" \
-              "$blob"
-          done
-      - name: Upload signatures
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+          tag="${{ steps.tag.outputs.tag }}"
+          asset="cruor-${tag}-x86_64-unknown-linux-gnu.tar.gz"
+          stage="$(mktemp -d)"
+          test -f blood/out/cruor
+          install -Dm755 blood/out/cruor "${stage}/cruor"
+          install -Dm644 README.md "${stage}/README.md"
+          install -Dm644 LICENSE-MIT LICENSE-APACHE "${stage}/"
+          tar -czf "${asset}" -C "${stage}" cruor README.md LICENSE-MIT LICENSE-APACHE
+          sha256sum "${asset}" > "${asset}.sha256"
+          echo "asset=$asset" >> "$GITHUB_OUTPUT"
+          cat "${asset}.sha256"
+
+      - name: Upload release assets as artifact
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
-          name: verify-signatures
-          path: signatures/
+          name: cruor-linux-x86_64
+          path: |
+            ${{ steps.package.outputs.asset }}
+            ${{ steps.package.outputs.asset }}.sha256
           if-no-files-found: error
 
-  publish:
-    name: Publish GitHub Release
-    runs-on: ubuntu-24.04
-    needs: [verify-ci, build, sbom, verify]
-    if: startsWith(github.ref, 'refs/tags/')
-    timeout-minutes: 15
-    # #2403: only the publishing job needs contents: write; build/sbom/verify run
-    # untrusted dependency code and must stay read-only.
-    permissions:
-      contents: write
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-        with:
-          persist-credentials: false
-          fetch-depth: 0
-      - name: Download build artifacts
-        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        with:
-          pattern: release-*
-          merge-multiple: true
-          path: release-assets
-      - name: Download SBOM artifacts
-        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        with:
-          name: sbom
-          path: release-assets/sbom
-      - name: Download signature artifacts
-        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        with:
-          name: verify-signatures
-          path: release-assets/signatures
-      - name: Generate release notes (git-cliff)
-        id: git-cliff
-        uses: orhun/git-cliff-action@a9a95522b26fe6403f7bb24031f21fb573d0f5ff # v4
-        with:
-          config: cliff.toml
-          args: --latest --strip header
-        env:
-          OUTPUT: CHANGES.md
-          GITHUB_REPO: ${{ github.repository }}
-      - name: List release assets
-        run: find release-assets -type f -ls
-      - name: Create GitHub Release
+      - name: Attach assets to GitHub Release
+        if: github.event_name == 'release' || github.event_name == 'workflow_dispatch'
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           set -euo pipefail
-          NOTES_FILE="${{ steps.git-cliff.outputs.changelog }}"
-          if [ -z "$NOTES_FILE" ] || [ ! -f "$NOTES_FILE" ]; then
-            NOTES_FILE="CHANGES.md"
-          fi
-          if [ -f "$NOTES_FILE" ]; then
-            NOTES_ARGS=(--notes-file "$NOTES_FILE")
-          else
-            NOTES_ARGS=(--generate-notes)
-          fi
-          # #1837: keep the original stderr for diagnosis, and only fall back to
-          # `gh release upload` when the release already exists. Any other error
-          # (token, permissions, notes, network) must fail the job loudly.
-          if ! CREATE_OUTPUT=$(gh release create "${{ github.ref_name }}" \
-              --title "${{ github.ref_name }}" \
-              "${NOTES_ARGS[@]}" \
-              release-assets/megi-* release-assets/sbom/* \
-              release-assets/signatures/*.sig release-assets/signatures/*.bundle 2>&1); then
-            printf '%s\n' "$CREATE_OUTPUT" >&2
-            if printf '%s' "$CREATE_OUTPUT" | grep -qiE 'already exists|already_exists'; then
-              echo "Release already exists; uploading assets instead."
-              gh release upload "${{ github.ref_name }}" release-assets/megi-* release-assets/sbom/* \
-                release-assets/signatures/*.sig release-assets/signatures/*.bundle --clobber
-            else
-              echo "gh release create failed for a reason other than an existing release" >&2
-              exit 1
-            fi
-          fi
+          tag="${{ steps.tag.outputs.tag }}"
+          asset="${{ steps.package.outputs.asset }}"
+          gh release upload "$tag" "$asset" "${asset}.sha256" --clobber

@@ -1,0 +1,276 @@
+namespace cruor_render
+
+// CLI argument parsing for the render binary.
+// Ported from crates/render/src/cli_args.rs plus the `Args`/`CliError`/
+// `ScriptBudgetProfile` types and USAGE from src/main.rs.
+
+pub const DEFAULT_WIDTH: u32 = 800
+pub const DEFAULT_HEIGHT: u32 = 600
+
+pub const USAGE: str = "usage: render <url|file> <out.png> [options]\n\n  <url|file>     absolute URL (http/https/file/data) or a local HTML file path\n  <out.png>      output PNG path\n\noptions:\n  --width W      viewport width in CSS pixels (default 800, max 8192)\n  --height H     viewport height in CSS pixels (default 600, max 8192)\n  --base URL     override the base URL used to resolve relative resources\n  --no-network   refuse http(s) resources (only file:// and data: are loaded)\n  --sw-offline   <url|file> is an HTML fixture: register a service worker,\n                 cut the network, reload the cached document and write its PNG\n  --no-scripting ignore <script> elements (no JS execution, no re-render)\n  --system-fonts also load installed system fonts (generic families match Chrome)\n  --cookies      enable a per-render cookie jar (Set-Cookie stored and sent to\n                 subresources/redirects; also enables credentialed CORS)\n  --origin URL   CORS Origin override for subresource fetches (default: the\n                 document origin; cross-origin CORS failures are non-fatal)\n  --json         print machine-readable metadata to stdout\n  --script-budget small|real  JS budget profile (default: real; hard anti-DoS caps apply)\n  --max-script-bytes N        Skip any script larger than N bytes (default: 16 MiB)\n  --profile deterministic|performance  execution profile (default: deterministic)\n  -h, --help     print this help"
+
+// Rust `#[derive(Default)]` with `#[default] Real`.
+@derive(Eq)
+pub enum ScriptBudgetProfile { Real, Small }
+
+pub fn ScriptBudgetProfile.default() -> ScriptBudgetProfile { ScriptBudgetProfile.Real }
+
+// Lives in pipeline/options.rs in the oracle; reproduced here because the CLI
+// is the only consumer in this lane.
+@derive(Eq)
+pub enum ExecutionProfile { Deterministic, Performance }
+
+pub fn ExecutionProfile.default() -> ExecutionProfile { ExecutionProfile.Deterministic }
+
+// The oracle stores `output: PathBuf`; Blood has no path type in this lane, so
+// the path is its text (NOTES.md).
+pub struct Args {
+    pub input: str,
+    pub output: str,
+    pub width: u32,
+    pub height: u32,
+    pub base: Option<str>,
+    pub no_network: bool,
+    pub sw_offline: bool,
+    pub no_scripting: bool,
+    pub system_fonts: bool,
+    pub cookies: bool,
+    pub origin: Option<str>,
+    pub json: bool,
+    pub script_budget: ScriptBudgetProfile,
+    pub max_script_bytes: Option<u64>,
+    pub parallel_threads: Option<u64>,
+    pub color_scheme: str,
+    pub execution_profile: ExecutionProfile,
+    // Whether `--profile` was passed explicitly (extended media scripting
+    // budgets stay tied to an explicit performance request).
+    pub profile_explicit: bool,
+    pub max_image_dim: Option<u32>,
+    pub time_ms: Option<f64>,
+}
+
+@derive(Eq)
+pub enum CliError {
+    Usage(str),
+    Render(str),
+    // The oracle prints USAGE and calls std::process::exit(0) directly;
+    // the parser signals it instead so the library stays exit-free.
+    Help,
+}
+
+pub fn CliError.describe(e: CliError) -> str {
+    match e {
+        .Usage(message) => "usage error: ${message}",
+        .Render(message) => "render error: ${message}",
+        .Help => "help requested",
+    }
+}
+
+// Sequential cursor over the arguments (Rust's `impl Iterator<Item = String>`).
+pub struct ArgCursor { values: Vec<str>, index: u64 }
+
+pub fn ArgCursor.new(values: Vec<str>) -> ArgCursor {
+    ArgCursor { values: values.clone(), index: 0 }
+}
+
+pub fn ArgCursor.next(mut c: ArgCursor) -> Option<str> {
+    if c.index >= c.values.len() {
+        return .None
+    }
+    let value = c.values[c.index].clone()
+    c.index += 1
+    .Some(value)
+}
+
+fn require_value(mut cursor: ArgCursor, message: str) -> Result<str, CliError> {
+    match ArgCursor.next(mut cursor) {
+        .Some(value) => .Ok(value),
+        .None => .Err(CliError.Usage(message.clone())),
+    }
+}
+
+pub fn parse_args(values: Vec<str>) -> Result<Args, CliError> {
+    let positionals: Vec<str> = []
+    let width = DEFAULT_WIDTH
+    let height = DEFAULT_HEIGHT
+    let base: Option<str> = .None
+    let no_network = false
+    let sw_offline = false
+    let no_scripting = false
+    let system_fonts = false
+    let cookies = false
+    let origin: Option<str> = .None
+    let json = false
+    let max_image_dim: Option<u32> = .None
+    let time_ms: Option<f64> = .None
+    let script_budget = ScriptBudgetProfile.Real
+    let max_script_bytes: Option<u64> = .None
+    let parallel_threads: Option<u64> = .None
+    let color_scheme = "light"
+    // Sequential execution is the default: on 2-vCPU hosts the parallel
+    // profile measured slower and produced byte-identical output.
+    let execution_profile = ExecutionProfile.Deterministic
+    let profile_explicit = false
+    let cursor = ArgCursor.new(values)
+    let running = true
+    while running {
+        match ArgCursor.next(mut cursor) {
+            .Some(argument) => {
+                if argument == "-h" || argument == "--help" {
+                    return .Err(CliError.Help)
+                } else if argument == "--no-network" {
+                    no_network = true
+                } else if argument == "--sw-offline" {
+                    sw_offline = true
+                } else if argument == "--no-scripting" {
+                    no_scripting = true
+                } else if argument == "--system-fonts" {
+                    system_fonts = true
+                } else if argument == "--color-scheme" {
+                    let value = require_value(
+                        mut cursor,
+                        "--color-scheme requires light|dark",
+                    )?
+                    if value == "light" || value == "dark" {
+                        color_scheme = value
+                    } else {
+                        return .Err(CliError.Usage(
+                            "unknown --color-scheme value (use light|dark)",
+                        ))
+                    }
+                } else if argument == "--parallel-threads" {
+                    let value = require_value(
+                        mut cursor,
+                        "--parallel-threads requires a worker count",
+                    )?
+                    let count = match parse_u64(value.clone()) {
+                        .Some(count) => count,
+                        .None => return .Err(CliError.Usage(
+                            "--parallel-threads must be a positive worker count",
+                        )),
+                    }
+                    if count == 0 {
+                        return .Err(CliError.Usage(
+                            "--parallel-threads must be a positive worker count",
+                        ))
+                    }
+                    parallel_threads = .Some(count)
+                } else if argument == "--max-script-bytes" {
+                    let value = require_value(
+                        mut cursor,
+                        "--max-script-bytes requires a byte count",
+                    )?
+                    match parse_u64(value) {
+                        .Some(bytes) => max_script_bytes = .Some(bytes),
+                        .None => return .Err(CliError.Usage(
+                            "--max-script-bytes must be a positive byte count",
+                        )),
+                    }
+                } else if argument == "--script-budget" {
+                    let value = require_value(
+                        mut cursor,
+                        "--script-budget requires small|real",
+                    )?
+                    if value == "small" {
+                        script_budget = ScriptBudgetProfile.Small
+                    } else if value == "real" {
+                        script_budget = ScriptBudgetProfile.Real
+                    } else {
+                        return .Err(CliError.Usage(
+                            "unknown --script-budget profile `${value}` (use small|real)",
+                        ))
+                    }
+                } else if argument == "--profile" {
+                    let value = require_value(
+                        mut cursor,
+                        "--profile requires deterministic|performance",
+                    )?
+                    if value == "deterministic" {
+                        execution_profile = ExecutionProfile.Deterministic
+                    } else if value == "performance" {
+                        execution_profile = ExecutionProfile.Performance
+                    } else {
+                        return .Err(CliError.Usage(
+                            "unknown --profile value `${value}` (use deterministic|performance)",
+                        ))
+                    }
+                    profile_explicit = true
+                } else if argument == "--cookies" {
+                    cookies = true
+                } else if argument == "--origin" {
+                    origin = .Some(require_value(mut cursor, "--origin requires a URL")?)
+                } else if argument == "--json" {
+                    json = true
+                } else if argument == "--max-image-dim" {
+                    max_image_dim = .Some(parse_dimension(mut cursor, "--max-image-dim")?)
+                } else if argument == "--time" {
+                    let value = require_value(mut cursor, "--time requires a number")?
+                    let parsed = std.num.parse_f64(value.clone()) ?? std.f64.NAN
+                    if !parsed.is_finite() {
+                        return .Err(CliError.Usage("invalid --time value `${value}`"))
+                    }
+                    time_ms = .Some(parsed)
+                } else if argument == "--width" {
+                    width = parse_dimension(mut cursor, "--width")?
+                } else if argument == "--height" {
+                    height = parse_dimension(mut cursor, "--height")?
+                } else if argument == "--base" {
+                    base = .Some(require_value(mut cursor, "--base requires a URL")?)
+                } else if argument.starts_with("-") {
+                    return .Err(CliError.Usage("unknown option `${argument}`"))
+                } else {
+                    positionals.push(argument)
+                }
+            }
+            .None => running = false,
+        }
+    }
+    if positionals.len() != 2 {
+        return .Err(CliError.Usage(
+            "expected <url|file> <out.png>, got ${positionals.len()} positional argument(s)",
+        ))
+    }
+    .Ok(Args {
+        input: positionals[0].clone(),
+        output: positionals[1].clone(),
+        width,
+        height,
+        base,
+        no_network,
+        sw_offline,
+        no_scripting,
+        system_fonts,
+        cookies,
+        origin,
+        json,
+        script_budget,
+        max_script_bytes,
+        parallel_threads,
+        color_scheme,
+        execution_profile,
+        profile_explicit,
+        max_image_dim,
+        time_ms,
+    })
+}
+
+pub fn parse_dimension(mut cursor: ArgCursor, flag: str) -> Result<u32, CliError> {
+    let value = require_value(mut cursor, "${flag} requires a pixel value")?
+    match parse_u32(value.clone()) {
+        .Some(number) => .Ok(number),
+        .None => .Err(CliError.Usage("invalid ${flag} value `${value}`")),
+    }
+}
+
+pub fn parse_u32(token: str) -> Option<u32> {
+    match parse_u64(token) {
+        .Some(value) => {
+            if value <= 4294967295 {
+                .Some(value.to_u32())
+            } else {
+                .None
+            }
+        }
+        .None => .None,
+    }
+}

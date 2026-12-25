@@ -90,13 +90,13 @@ SPECS: tuple[CapabilitySpec, ...] = (
     ),
     CapabilitySpec(
         id="deep_links",
-        title="Deep links (megi:// y .html)",
+        title="Deep links (cruor:// y .html)",
         module="crates/browser/src/native/deep_links.rs",
-        test_name="deep_links_resolve_megi_scheme_and_reject_unsafe_targets",
+        test_name="deep_links_resolve_cruor_scheme_and_reject_unsafe_targets",
         backends={
-            "linux": ("xdg-mime / .desktop", "megi:// parser + XDG desktop entry"),
-            "macos": ("Info.plist / CFBundleURLTypes", "megi:// parser"),
-            "windows": ("URL Protocol", "megi:// parser"),
+            "linux": ("xdg-mime / .desktop", "cruor:// parser + XDG desktop entry"),
+            "macos": ("Info.plist / CFBundleURLTypes", "cruor:// parser"),
+            "windows": ("URL Protocol", "cruor:// parser"),
         },
     ),
     CapabilitySpec(
@@ -105,9 +105,9 @@ SPECS: tuple[CapabilitySpec, ...] = (
         module="crates/browser/src/native/printing.rs",
         test_name="window_print_end_to_end_produces_deterministic_pdf_1_4",
         backends={
-            "linux": ("lp / megi-pdf", "window.print() + deterministic PDF 1.4"),
-            "macos": ("lpr / megi-pdf", "window.print() + deterministic PDF 1.4"),
-            "windows": ("megi-pdf", "window.print() + deterministic PDF 1.4"),
+            "linux": ("lp / cruor-pdf", "window.print() + deterministic PDF 1.4"),
+            "macos": ("lpr / cruor-pdf", "window.print() + deterministic PDF 1.4"),
+            "windows": ("cruor-pdf", "window.print() + deterministic PDF 1.4"),
         },
     ),
 )
@@ -154,7 +154,7 @@ def measure_matrix(root: Path = ROOT) -> list[dict[str, object]]:
                 "id": spec.id,
                 "title": spec.title,
                 "module": spec.module,
-                "test": f"cargo test -p megi-browser --test native_m11_tests {spec.test_name}",
+                "test": f"cargo test -p cruor-browser --test native_m11_tests {spec.test_name}",
                 "status": per_os,
                 "backends": {os_name: spec.backends[os_name][0] for os_name in SYSTEMS},
                 "notes": {os_name: spec.backends[os_name][1] for os_name in SYSTEMS},
@@ -223,13 +223,13 @@ def render_html(rows: list[dict[str, object]]) -> str:
         "<html lang=\"es\">\n"
         "<head>\n"
         "  <meta charset=\"utf-8\">\n"
-        "  <title>Megi — Matriz de integración nativa (M11)</title>\n"
+        "  <title>Cruor — Matriz de integración nativa (M11)</title>\n"
         "  <style>body{font-family:system-ui,sans-serif;max-width:1100px;margin:2rem auto;padding:0 1rem}"
         "table{border-collapse:collapse;width:100%}th,td{border:1px solid #d0d7de;padding:.5rem;text-align:left}"
         "th{background:#f6f8fa}code{font-size:.9em}</style>\n"
         "</head>\n"
         "<body>\n"
-        "  <h1>Megi — Matriz de integración nativa (M11)</h1>\n"
+        "  <h1>Cruor — Matriz de integración nativa (M11)</h1>\n"
         "  <p>Generada por <code>tools/update_native_matrix.py</code> a partir de módulos y tests reales.</p>\n"
         "  <table>\n"
         "    <thead><tr><th>Capacidad</th><th>Descripción</th><th>Módulo</th>"

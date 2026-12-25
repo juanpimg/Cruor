@@ -1,0 +1,153 @@
+namespace cruor_harness
+
+// Locate and walk a Test262 checkout (`test/` + `harness/`).
+//
+// Ported from crates/test_harness/src/test262/tree.rs. The full upstream tree
+// is not vendored; point CRUOR_TEST262_ROOT at a checkout, otherwise the
+// bounded subset pinned in tests/test262/tree is used. Blood cannot read the
+// environment here without the Env capability, so `discover` takes the
+// already-read value as `from_env`.
+
+// Environment variable naming a full Test262 checkout.
+pub const ROOT_ENV: str = "CRUOR_TEST262_ROOT"
+
+// One usable Test262 checkout.
+@derive(Eq)
+pub struct Test262Tree {
+    root: str,
+}
+
+// True when `path` lists as a directory (Blood's Fs has no stat call in the
+// engine sources this port was written against).
+fn fs_is_dir(path: str) -> bool needs { std.sys.Fs } {
+    let is_dir = false
+    try {
+        let _ = std.sys.Fs.list(path)?
+        is_dir = true
+    } catch { std.sys.IoError { .. } => is_dir = false }
+    is_dir
+}
+
+pub fn Test262Tree.open(root: str) -> Test262Tree needs { std.sys.Fs } fails { std.sys.IoError, HarnessError } {
+    let tree = Test262Tree { root: root.clone() }
+    if !std.sys.Fs.exists(tree.test_dir())? {
+        fail HarnessError.Missing {
+            message: "${root} is not a Test262 checkout: missing test/ (clone it with `git clone https://github.com/tc39/test262.git <dir>` and set ${ROOT_ENV})",
+        }
+    }
+    if !std.sys.Fs.exists(tree.harness_dir())? {
+        fail HarnessError.Missing {
+            message: "${root} is not a Test262 checkout: missing harness/",
+        }
+    }
+    tree
+}
+
+// Resolves explicit path, then the environment value, then the vendored tree.
+pub fn pick_root(explicit: Option<str>, from_env: Option<str>, vendored: str) -> str {
+    match explicit {
+        .Some(path) => path.clone(),
+        .None => match from_env {
+            .Some(path) => path.clone(),
+            .None => vendored.clone(),
+        },
+    }
+}
+
+pub fn Test262Tree.discover(
+    workspace: str,
+    explicit: Option<str>,
+    from_env: Option<str>,
+) -> Test262Tree needs { std.sys.Fs } fails { std.sys.IoError, HarnessError } {
+    let root = pick_root(explicit, from_env, vendored_tree(workspace))
+    Test262Tree.open(root)?
+}
+
+pub fn Test262Tree.root(tree: Test262Tree) -> str {
+    tree.root.clone()
+}
+
+pub fn Test262Tree.test_dir(tree: Test262Tree) -> str {
+    path_join(tree.root.clone(), "test")
+}
+
+pub fn Test262Tree.harness_dir(tree: Test262Tree) -> str {
+    path_join(tree.root.clone(), "harness")
+}
+
+// Every standalone test below the given directories, sorted. `_FIXTURE`
+// files are helpers, never tests (INTERPRETING.md, "Modules").
+pub fn Test262Tree.collect(
+    tree: Test262Tree,
+    relative: Vec<str>,
+) -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError, HarnessError } {
+    let base = tree.test_dir()
+    let tests: Vec<str> = []
+    for entry in relative {
+        if path_has_parent_component(entry.clone()) {
+            fail HarnessError.Invalid { message: "invalid test path ${entry}" }
+        }
+        let path = path_join(base.clone(), entry.clone())
+        if fs_is_dir(path.clone()) {
+            walk_test262(path, base.clone(), mut tests)?
+        } else if std.sys.Fs.exists(path.clone())? {
+            push_test262_test(path, base.clone(), mut tests)?
+        } else {
+            fail HarnessError.Missing { message: "no such Test262 path: ${path}" }
+        }
+    }
+    sorted_unique(tests)
+}
+
+// Every standalone test in the checkout, sorted.
+pub fn Test262Tree.collect_all(
+    tree: Test262Tree,
+) -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError, HarnessError } {
+    let base = tree.test_dir()
+    let tests: Vec<str> = []
+    walk_test262(base.clone(), base, mut tests)?
+    tests.sort()
+    tests
+}
+
+fn walk_test262(
+    dir: str,
+    base: str,
+    mut tests: Vec<str>,
+) needs { std.sys.Fs } fails { std.sys.IoError, HarnessError } {
+    let entries = std.sys.Fs.list(dir.clone())?
+    let names: Vec<str> = []
+    for entry in entries {
+        names.push(entry.name.clone())
+    }
+    names.sort()
+    for name in names {
+        let path = path_join(dir.clone(), name)
+        if fs_is_dir(path.clone()) {
+            walk_test262(path, base.clone(), mut tests)?
+        } else {
+            push_test262_test(path, base.clone(), mut tests)?
+        }
+    }
+}
+
+fn push_test262_test(
+    path: str,
+    base: str,
+    mut tests: Vec<str>,
+) fails { HarnessError } {
+    if path_extension(path.clone()) != "js" {
+        return
+    }
+    let name = path_file_name(path.clone())
+    if name.contains("_FIXTURE") {
+        return
+    }
+    let relative = match path_relative_to(path.clone(), base.clone()) {
+        .Some(rest) => rest,
+        .None => fail HarnessError.Invalid {
+            message: "${path} is outside ${base}",
+        },
+    }
+    tests.push(relative.replace("\\", "/"))
+}

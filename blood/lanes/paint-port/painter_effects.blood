@@ -1,0 +1,292 @@
+namespace cruor_paint
+
+// Effect and mask bookkeeping for the painter (crates/paint/src/painter/effects.rs).
+//
+// Tree-wide classification gathered in one pre-pass (effects / floats /
+// stacking contexts), the rounded overflow clip, the text-mask run collector,
+// the offscreen-effect decision and the inline filtered-solid fast path.
+
+// Maximum number of `background-clip: text` collector slots per paint pass (#2296).
+pub const MAX_TEXT_MASK_COLLECTORS: u64 = 32
+
+// Tree-wide paint classification gathered in one cheap pre-pass.
+@derive(Copy, Eq)
+pub struct TreePaintFlags {
+    pub effects: bool,
+    pub has_floats: bool,
+    pub has_stacking_contexts: bool,
+    // Number of boxes visited, used to size display-list/hit-region buffers.
+    pub boxes: u64,
+}
+
+pub fn TreePaintFlags.default() -> TreePaintFlags {
+    TreePaintFlags { effects: false, has_floats: false, has_stacking_contexts: false, boxes: 0 }
+}
+
+// Single pre-order pass over the box tree. Layout-generated boxes never carry
+// floats, positioning, effects or stacking contexts of their own; text and
+// forced breaks are leaves. Stops as soon as all three flags are set.
+pub fn tree_paint_flags(root: LayoutBox) -> TreePaintFlags {
+    let flags = TreePaintFlags.default()
+    let stack: Vec<(LayoutBox, bool)> = [(root.clone(), true)]
+    while stack.len() > 0 {
+        let entry = stack.pop() ?? (root.clone(), false)
+        let node = entry.0
+        let is_root = entry.1
+        flags.boxes += 1
+        match node.box_type.clone() {
+            .TextNode(_) | .LineBreak => continue,
+            .LineBox | .AnonymousBlock | .AnonymousTableRow | .AnonymousTableCell => {
+                for child in move node.children {
+                    stack.push((child, false))
+                }
+                continue
+            }
+            _ => {}
+        }
+        let effects = has_effects(node.clone())
+        if effects {
+            flags.effects = true
+        }
+        if node.is_float {
+            flags.has_floats = true
+        }
+        if (node.establishes_stacking_context && !is_root)
+            || node.is_top_layer
+            || node.position != Position.Static
+            || effects
+        {
+            flags.has_stacking_contexts = true
+        }
+        if flags.effects && flags.has_floats && flags.has_stacking_contexts {
+            break
+        }
+        for child in move node.children {
+            stack.push((child, false))
+        }
+    }
+    flags
+}
+
+// Rounded clip applied to a box's descendants when `overflow: hidden`/`clip`
+// and `border-radius` are authored.
+//
+// The clipping edge is the padding box and the corner radii are shrunk by the
+// border widths (CSS Overflow 3 §3 / CSS Backgrounds 3 §5.5), so content is
+// clipped by the inner curve, not by the outer border box.
+pub fn overflow_rounded_clip(layout_box: LayoutBox) -> Option<(Rect, BorderRadii)> {
+    let style = match layout_box.style.clone() {
+        .Some(style) => style,
+        .None => return .None,
+    }
+    // A rounded clip narrows both axes, so it is only valid when both hide or
+    // clip; a per-axis clip keeps its rectangular clip (#2327).
+    if !hidden_or_clip(style.overflow_x)
+        || !hidden_or_clip(style.overflow_y)
+        || style.border_radius.is_zero()
+    {
+        return .None
+    }
+    let padding_box = layout_box.dimensions.padding_box()
+    if padding_box.width <= 0.0 || padding_box.height <= 0.0 {
+        return .None
+    }
+    let border = layout_box.dimensions.border
+    let outer = layout_box.dimensions.border_box()
+    // Resolve percent radii against the border box before subtracting the
+    // border; keeping them percent and re-resolving against the padding box
+    // would be wrong.
+    let radii = BorderRadii {
+        top_left: Radius {
+            x: shrink_radius(style.border_radius.top_left.x, border.left, outer.width),
+            y: shrink_radius(style.border_radius.top_left.y, border.top, outer.height),
+        },
+        top_right: Radius {
+            x: shrink_radius(style.border_radius.top_right.x, border.right, outer.width),
+            y: shrink_radius(style.border_radius.top_right.y, border.top, outer.height),
+        },
+        bottom_right: Radius {
+            x: shrink_radius(style.border_radius.bottom_right.x, border.right, outer.width),
+            y: shrink_radius(style.border_radius.bottom_right.y, border.bottom, outer.height),
+        },
+        bottom_left: Radius {
+            x: shrink_radius(style.border_radius.bottom_left.x, border.left, outer.width),
+            y: shrink_radius(style.border_radius.bottom_left.y, border.bottom, outer.height),
+        },
+    }
+    .Some((padding_box, radii))
+}
+
+priv fn hidden_or_clip(overflow: Overflow) -> bool {
+    match overflow {
+        .Hidden | .Clip => true,
+        _ => false,
+    }
+}
+
+priv fn shrink_radius(length: Length, width: f32, area: f32) -> Length {
+    let px = match length {
+        .Px(px) => px,
+        .Percent(pct) => area * pct / 100.0,
+        .Auto => 0.0,
+    }
+    Length.Px((px - width).max(0.0))
+}
+
+// Collects the glyph runs of a box's subtree for a `background-clip: text` mask.
+//
+// Visibility-hidden boxes and empty text nodes are skipped, matching the text
+// items actually painted. Runs are capped at MAX_TEXT_MASK_RUNS; beyond the
+// cap the remaining text does not contribute to the mask (documented).
+pub fn collect_text_mask_runs(layout_box: LayoutBox) -> Vec<TextMaskRun> {
+    let runs: Vec<TextMaskRun> = []
+    let stack: Vec<(LayoutBox, bool)> = []
+    let i = layout_box.children.len()
+    while i > 0 {
+        i -= 1
+        let child = layout_box.children[i].clone()
+        let hidden = effective_hidden(child.clone(), false)
+        stack.push((child, hidden))
+    }
+    while stack.len() > 0 {
+        let entry = stack.pop() ?? (LayoutBox.new(BoxType.AnonymousBlock, Option.None), false)
+        let child = entry.0
+        let hidden = entry.1
+        if hidden {
+            continue
+        }
+        match child.box_type.clone() {
+            .TextNode(text) => {
+                if !text.trim().is_empty() {
+                    let font_size = match child.style.clone() {
+                        .Some(style) => style.font_size,
+                        .None => 16.0,
+                    }
+                    let char_count = char_count(text)
+                    let advance = if char_count > 0 && child.dimensions.content.width > 0.0 {
+                        child.dimensions.content.width / char_count.to_f32()
+                    } else {
+                        0.6 * font_size
+                    }
+                    let font_family = match child.style.clone() {
+                        .Some(style) => style.font_family.clone(),
+                        .None => "sans-serif",
+                    }
+                    let font_weight = match child.style.clone() {
+                        .Some(style) => style.font_weight,
+                        .None => 400,
+                    }
+                    let font_italic = match child.style.clone() {
+                        .Some(style) => match style.font_style {
+                            .Italic | .Oblique => true,
+                            _ => false,
+                        },
+                        .None => false,
+                    }
+                    runs.push(TextMaskRun {
+                        text: text.clone(),
+                        rect: child.dimensions.content,
+                        font_size,
+                        font_family,
+                        font_weight,
+                        font_italic,
+                        advance,
+                        baseline: child.baseline,
+                    })
+                    if runs.len() >= MAX_TEXT_MASK_RUNS {
+                        return runs
+                    }
+                }
+            }
+            _ => {}
+        }
+        let i = child.children.len()
+        while i > 0 {
+            i -= 1
+            let grandchild = child.children[i].clone()
+            let grand_hidden = effective_hidden(grandchild.clone(), hidden)
+            stack.push((grandchild, grand_hidden))
+        }
+    }
+    runs
+}
+
+priv fn char_count(text: str) -> u64 {
+    let count = 0
+    for scalar in text.chars() {
+        count += 1
+    }
+    count
+}
+
+// Whether the box needs an offscreen filter / mix-blend group. Both CSS
+// properties create a stacking context, so the painter routes these boxes
+// through paint_stacking_context (R137).
+pub fn has_effects(layout_box: LayoutBox) -> bool {
+    match layout_box.style.clone() {
+        .Some(style) => {
+            !style.filter.is_empty() || style.mix_blend_mode != MixBlendMode.Normal
+        }
+        .None => false,
+    }
+}
+
+// Extra pixel margin needed around an effect group so blur/drop-shadow can
+// paint outside the source bounds (deterministic box-blur spread).
+pub fn effect_padding(filters: [FilterFunction]) -> f32 {
+    let padding = 0.0
+    let count = if filters.len() < MAX_FILTER_FUNCTIONS {
+        filters.len()
+    } else {
+        MAX_FILTER_FUNCTIONS
+    }
+    for i in 0..count {
+        match filters[i] {
+            .Blur(blur) => {
+                padding = padding.max(blur.max(0.0).min(64.0) * 2.0 + 2.0)
+            }
+            .DropShadow { offset_x, offset_y, blur, .. } => {
+                padding = padding
+                    .max(offset_x.abs().max(offset_y.abs()) + blur.max(0.0).min(64.0) * 2.0 + 2.0)
+            }
+            _ => {}
+        }
+    }
+    padding
+}
+
+// Inline fast path for boxes whose `filter` only affects a solid background.
+//
+// When a box has no children, images, borders, radii or shadows and every
+// filter is a color operation, the filtered result is exactly the filtered
+// background color, so the painter can emit one SolidColor and skip the
+// offscreen EffectGroup (R166). Returns None otherwise.
+pub fn inline_filtered_solid(layout_box: LayoutBox) -> Option<Color> {
+    let style = match layout_box.style.clone() {
+        .Some(style) => style,
+        .None => return .None,
+    }
+    if style.filter.is_empty()
+        || style.mix_blend_mode != MixBlendMode.Normal
+        || !layout_box.children.is_empty()
+        || style.background_image is .Some(_)
+        || !style.mask_layers.is_empty()
+        || style.background_geometry_explicit
+        || !style.box_shadows.is_empty()
+        || !style.border_radius.is_zero()
+        || !style.backdrop_filter.is_empty()
+    {
+        return .None
+    }
+    let border = layout_box.dimensions.border
+    if border.top > 0.0 || border.right > 0.0 || border.bottom > 0.0 || border.left > 0.0 {
+        return .None
+    }
+    for i in 0..style.filter.len() {
+        match style.filter[i] {
+            .Blur(_) | .DropShadow { .. } => return .None,
+            _ => {}
+        }
+    }
+    .Some(filter_solid_color(style.background_color, style.filter))
+}

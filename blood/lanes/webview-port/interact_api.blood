@@ -1,0 +1,440 @@
+namespace cruor_webview
+
+// Public interaction methods on WebView: click, text input, keyboard, and
+// cursor hit-testing.
+//
+// Ported from crates/webview/src/interact_api.rs. Every DOM edit is committed
+// by re-serializing the document into the renderer seam and folding the
+// location actions it reports back into a navigation (NOTES.md).
+
+// Returns the appropriate cursor shape for CSS coordinates `(x, y)`.
+pub fn WebView.cursor_at(w: WebView, x: f32, y: f32) -> CursorKind {
+    let frame = match w.frame {
+        .Some(frame) => frame,
+        .None => return CursorKind.Default,
+    }
+    if WebView.is_point_over_video(w, x, y) {
+        return CursorKind.Pointer
+    }
+    if find_link_at(frame.document, frame.hit_regions, x, y) is .Some(_) {
+        return CursorKind.Pointer
+    }
+    let node_id = match hit_test(frame.hit_regions, x, y) {
+        .Some(node_id) => node_id,
+        .None => return CursorKind.Default,
+    }
+    cursor_for_node(frame.document, node_id)
+}
+
+// Returns whether a text `<input>` or `<textarea>` currently holds DOM focus.
+pub fn WebView.has_focused_input(w: WebView) -> bool {
+    let frame = match w.frame {
+        .Some(frame) => frame,
+        .None => return false,
+    }
+    match find_focused(frame.document) {
+        .Some(id) => is_text_input(frame.document, id),
+        .None => false,
+    }
+}
+
+// Dispatches a primary click at `(x, y)` in CSS pixels.
+pub fn WebView.click_at(
+    mut w: WebView,
+    x: f32,
+    y: f32,
+) -> Result<ClickOutcome, WebError> {
+    if WebView.handle_video_click(mut w, x, y) {
+        return .Ok(ClickOutcome.Updated)
+    }
+    let base_url = ""
+    let hit_node: Option<NodeId> = .None
+    let link_href: Option<str> = .None
+    let doc = Document.new()
+    match w.frame {
+        .Some(frame) => {
+            hit_node = hit_test(frame.hit_regions, x, y)
+            let regions = frame.hit_regions.clone()
+            link_href = match find_link_at(frame.document, regions, x, y) {
+                .Some(link) => .Some(link.href),
+                .None => .None,
+            }
+            base_url = frame.url.clone()
+            doc = frame.document.clone()
+        }
+        .None => return .Ok(ClickOutcome.None),
+    }
+
+    let raw_node = match hit_node {
+        .Some(node) => node,
+        .None => return .Ok(ClickOutcome.None),
+    }
+
+    // Resolve <label> to its associated control when clicked.
+    let target = match find_ancestor_tag(doc, raw_node, ["label"]) {
+        .Some(label_id) => match resolve_label_control(doc, label_id) {
+            .Some(control) => control,
+            .None => raw_node,
+        },
+        .None => raw_node,
+    }
+
+    // Form controls take precedence over enclosing links.
+    match find_ancestor_tag(doc, target, ["input", "textarea", "select", "button"]) {
+        .Some(ctrl_id) => {
+            return WebView.handle_control_click(mut w, doc, ctrl_id, base_url)
+        }
+        .None => {}
+    }
+
+    // Plain <a href> navigation.
+    match link_href {
+        .Some(href) => {
+            let trimmed = href.trim()
+            let lower = ascii_lowercase(trimmed)
+            if trimmed.len() > 0
+                && !trimmed.starts_with("#")
+                && !lower.starts_with("javascript:")
+                && !lower.starts_with("mailto:")
+            {
+                let resolved = resolve_href_against(base_url, trimmed)
+                return .Ok(ClickOutcome.NavigateLink(resolved))
+            }
+        }
+        .None => {}
+    }
+
+    // Generic element click: focus marker + dispatch DOM "click" event for JS
+    // listeners.
+    set_focus_marker(mut doc, .Some(target))
+    let events: Vec<HostDomEvent> = [simple_dom_event("click", true)]
+    match WebView.commit_snapshot(mut w, doc, base_url, events)? {
+        .Some(url) => return .Ok(ClickOutcome.Navigated(url)),
+        .None => {}
+    }
+    .Ok(ClickOutcome.Updated)
+}
+
+priv fn WebView.handle_control_click(
+    mut w: WebView,
+    mut doc: Document,
+    ctrl_id: NodeId,
+    base_url: str,
+) -> Result<ClickOutcome, WebError> {
+    let tag = match Document.node(doc, ctrl_id).as_element() {
+        .Some(element) => element.local_name.clone(),
+        .None => "",
+    }
+
+    if tag == "select" {
+        set_focus_marker(mut doc, .Some(ctrl_id))
+        let _ = cycle_select(mut doc, ctrl_id)
+        let events: Vec<HostDomEvent> = [
+            simple_dom_event("focus", false),
+            input_dom_event(.None, "insertReplacementText"),
+            simple_dom_event("change", true),
+        ]
+        match WebView.commit_snapshot(mut w, doc, base_url, events)? {
+            .Some(url) => return .Ok(ClickOutcome.Navigated(url)),
+            .None => {}
+        }
+        return .Ok(ClickOutcome.Updated)
+    }
+
+    if tag == "input" {
+        let ty = input_type(doc, ctrl_id)
+        if ty == "checkbox" || ty == "radio" {
+            set_focus_marker(mut doc, .Some(ctrl_id))
+            if ty == "checkbox" {
+                toggle_checkbox(mut doc, ctrl_id)
+            } else {
+                select_radio(mut doc, ctrl_id)
+            }
+            let events: Vec<HostDomEvent> = [
+                simple_dom_event("click", true),
+                input_dom_event(.None, "insertReplacementText"),
+                simple_dom_event("change", true),
+            ]
+            match WebView.commit_snapshot(mut w, doc, base_url, events)? {
+                .Some(url) => return .Ok(ClickOutcome.Navigated(url)),
+                .None => {}
+            }
+            return .Ok(ClickOutcome.Updated)
+        } else if ty == "submit" {
+            return WebView.handle_submit_or_button(mut w, doc, ctrl_id, base_url, true)
+        } else if ty == "reset" {
+            match find_ancestor_tag(doc, ctrl_id, ["form"]) {
+                .Some(form_id) => reset_form(mut doc, form_id),
+                .None => {}
+            }
+            set_focus_marker(mut doc, .Some(ctrl_id))
+            let events: Vec<HostDomEvent> = [simple_dom_event("click", true)]
+            match WebView.commit_snapshot(mut w, doc, base_url, events)? {
+                .Some(url) => return .Ok(ClickOutcome.Navigated(url)),
+                .None => {}
+            }
+            return .Ok(ClickOutcome.Updated)
+        } else if ty == "button" {
+            return WebView.handle_submit_or_button(mut w, doc, ctrl_id, base_url, false)
+        } else {
+            set_focus_marker(mut doc, .Some(ctrl_id))
+            let events: Vec<HostDomEvent> = [
+                simple_dom_event("focus", false),
+                simple_dom_event("click", true),
+            ]
+            match WebView.commit_snapshot(mut w, doc, base_url, events)? {
+                .Some(url) => return .Ok(ClickOutcome.Navigated(url)),
+                .None => {}
+            }
+            return .Ok(ClickOutcome.FocusedInput)
+        }
+    }
+
+    if tag == "textarea" {
+        set_focus_marker(mut doc, .Some(ctrl_id))
+        let events: Vec<HostDomEvent> = [
+            simple_dom_event("focus", false),
+            simple_dom_event("click", true),
+        ]
+        match WebView.commit_snapshot(mut w, doc, base_url, events)? {
+            .Some(url) => return .Ok(ClickOutcome.Navigated(url)),
+            .None => {}
+        }
+        return .Ok(ClickOutcome.FocusedInput)
+    }
+
+    // <button>: default type inside a <form> is "submit" (WHATWG HTML §4.10.6).
+    let btn_type = match Document.node(doc, ctrl_id).as_element() {
+        .Some(element) => match ElementData.get_attribute(element, "type") {
+            .Some(value) => value.trim(),
+            .None => "submit",
+        },
+        .None => "submit",
+    }
+    let btn_type = ascii_lowercase(btn_type)
+    if btn_type == "reset" {
+        match find_ancestor_tag(doc, ctrl_id, ["form"]) {
+            .Some(form_id) => reset_form(mut doc, form_id),
+            .None => {}
+        }
+        set_focus_marker(mut doc, .Some(ctrl_id))
+        let events: Vec<HostDomEvent> = [simple_dom_event("click", true)]
+        match WebView.commit_snapshot(mut w, doc, base_url, events)? {
+            .Some(url) => return .Ok(ClickOutcome.Navigated(url)),
+            .None => {}
+        }
+        return .Ok(ClickOutcome.Updated)
+    }
+    let is_submit = btn_type != "button"
+    WebView.handle_submit_or_button(mut w, doc, ctrl_id, base_url, is_submit)
+}
+
+priv fn WebView.handle_submit_or_button(
+    mut w: WebView,
+    mut doc: Document,
+    ctrl_id: NodeId,
+    base_url: str,
+    submit_if_in_form: bool,
+) -> Result<ClickOutcome, WebError> {
+    set_focus_marker(mut doc, .Some(ctrl_id))
+    if submit_if_in_form {
+        match find_ancestor_tag(doc, ctrl_id, ["form"]) {
+            .Some(form_id) => {
+                match build_form_submission(doc, form_id, base_url) {
+                    .Some(submission) => {
+                        let target_url = submission.0.clone()
+                        let _ = WebView.navigate_with_post(
+                            mut w,
+                            target_url.clone(),
+                            submission.1,
+                        )?
+                        return .Ok(ClickOutcome.Navigated(target_url))
+                    }
+                    .None => {}
+                }
+            }
+            .None => {}
+        }
+    }
+    let events: Vec<HostDomEvent> = [simple_dom_event("click", true)]
+    match WebView.commit_snapshot(mut w, doc, base_url, events)? {
+        .Some(url) => return .Ok(ClickOutcome.Navigated(url)),
+        .None => {}
+    }
+    .Ok(ClickOutcome.Updated)
+}
+
+// Inserts UTF-8 text into the currently focused `<input>` or `<textarea>`.
+pub fn WebView.type_text(mut w: WebView, text: str) -> Result<bool, WebError> {
+    if text.len() == 0 {
+        return .Ok(false)
+    }
+    let base_url = ""
+    let doc = Document.new()
+    match w.frame {
+        .Some(frame) => {
+            base_url = frame.url.clone()
+            doc = frame.document.clone()
+        }
+        .None => return .Ok(false),
+    }
+    let focused = match find_focused(doc) {
+        .Some(focused) => focused,
+        .None => return .Ok(false),
+    }
+    if !is_text_input(doc, focused) || !append_text(mut doc, focused, text) {
+        return .Ok(false)
+    }
+    let events: Vec<HostDomEvent> = [input_dom_event(.Some(text.clone()), "insertText")]
+    let _ = WebView.commit_snapshot(mut w, doc, base_url, events)?
+    .Ok(true)
+}
+
+// Dispatches a control/navigation key (`Backspace`, `Enter`, `Escape`, etc.)
+// to the focused element.
+pub fn WebView.key_down(
+    mut w: WebView,
+    key: str,
+    code: str,
+    ctrl: bool,
+    shift: bool,
+    alt: bool,
+    meta: bool,
+) -> Result<KeyOutcome, WebError> {
+    let base_url = ""
+    let doc = Document.new()
+    match w.frame {
+        .Some(frame) => {
+            base_url = frame.url.clone()
+            doc = frame.document.clone()
+        }
+        .None => return .Ok(KeyOutcome.Ignored),
+    }
+    let focused = find_focused(doc)
+    let editable = match focused {
+        .Some(id) => is_text_input(doc, id),
+        .None => false,
+    }
+    if !editable && WebView.handle_video_key(mut w, key) {
+        return .Ok(KeyOutcome.Updated)
+    }
+    let focused = match focused {
+        .Some(focused) => focused,
+        .None => return .Ok(KeyOutcome.Ignored),
+    }
+    let tag = match Document.node(doc, focused).as_element() {
+        .Some(element) => element.local_name.clone(),
+        .None => "",
+    }
+
+    if key == "Escape" {
+        set_focus_marker(mut doc, .None)
+        let events: Vec<HostDomEvent> = [simple_dom_event("blur", false)]
+        let _ = WebView.commit_snapshot(mut w, doc, base_url, events)?
+        return .Ok(KeyOutcome.Updated)
+    }
+    if key == "Backspace" && editable {
+        if !backspace_text(mut doc, focused) {
+            return .Ok(KeyOutcome.Ignored)
+        }
+        let events: Vec<HostDomEvent> = [
+            keyboard_dom_event(key, code, ctrl, shift, alt, meta),
+            input_dom_event(.None, "deleteContentBackward"),
+        ]
+        let _ = WebView.commit_snapshot(mut w, doc, base_url, events)?
+        return .Ok(KeyOutcome.Updated)
+    }
+    if key == "Enter" && editable && tag == "textarea" {
+        let _ = append_text(mut doc, focused, "\n")
+        let events: Vec<HostDomEvent> = [
+            keyboard_dom_event(key, code, ctrl, shift, alt, meta),
+            input_dom_event(.Some("\n"), "insertLineBreak"),
+        ]
+        let _ = WebView.commit_snapshot(mut w, doc, base_url, events)?
+        return .Ok(KeyOutcome.Updated)
+    }
+    if key == "Enter" && editable {
+        match find_ancestor_tag(doc, focused, ["form"]) {
+            .Some(form_id) => {
+                match build_form_submission(doc, form_id, base_url) {
+                    .Some(submission) => {
+                        let target_url = submission.0.clone()
+                        let _ = WebView.navigate_with_post(
+                            mut w,
+                            target_url.clone(),
+                            submission.1,
+                        )?
+                        return .Ok(KeyOutcome.Navigated(target_url))
+                    }
+                    .None => {}
+                }
+            }
+            .None => {}
+        }
+        let events: Vec<HostDomEvent> = [
+            keyboard_dom_event(key, code, ctrl, shift, alt, meta),
+            simple_dom_event("change", true),
+        ]
+        match WebView.commit_snapshot(mut w, doc, base_url, events)? {
+            .Some(url) => return .Ok(KeyOutcome.Navigated(url)),
+            .None => {}
+        }
+        return .Ok(KeyOutcome.Updated)
+    }
+    if editable {
+        let events: Vec<HostDomEvent> = [
+            keyboard_dom_event(key, code, ctrl, shift, alt, meta),
+        ]
+        match WebView.commit_snapshot(mut w, doc, base_url, events)? {
+            .Some(url) => return .Ok(KeyOutcome.Navigated(url)),
+            .None => {}
+        }
+        return .Ok(KeyOutcome.Updated)
+    }
+    .Ok(KeyOutcome.Ignored)
+}
+
+// Re-renders the edited document and turns a requested location change into a
+// navigation; returns the URL navigated to, if any.
+priv fn WebView.commit_snapshot(
+    mut w: WebView,
+    doc: Document,
+    base_url: str,
+    events: Vec<HostDomEvent>,
+) -> Result<Option<str>, WebError> {
+    let data_url = snapshot_data_url(doc)
+    let base_override: Option<str> = if base_url.starts_with("data:") {
+        .None
+    } else {
+        .Some(base_url.clone())
+    }
+    let pair = WebView.render_with(
+        mut w,
+        data_url,
+        base_override,
+        events,
+        .None,
+        .Viewport,
+    )?
+    let frame = pair.0
+    let location_actions = pair.1
+    frame.url = base_url.clone()
+    WebView.commit_frame(mut w, frame)
+    match resolve_location_action(location_actions, base_url) {
+        .Some(redirect) => {
+            let _ = WebView.load(mut w, redirect.clone())?
+            .Ok(.Some(redirect))
+        }
+        .None => .Ok(.None),
+    }
+}
+
+fn resolve_href_against(base_url: str, href: str) -> str {
+    match Url.parse(base_url) {
+        .Ok(base) => match Url.join(base, href) {
+            .Ok(joined) => Url.as_str(joined),
+            .Err(_) => href.clone(),
+        },
+        .Err(_) => href.clone(),
+    }
+}

@@ -1,0 +1,261 @@
+namespace cruor
+
+// Inline content: tokens, inline element groups and line layout.
+
+pub struct Token { text: str, style: Style, group: u64, dy: i64, extra: u64 }
+
+// Bounding rectangle of the text runs of one inline element on one line.
+struct GroupExtent {
+    seen: bool,
+    min_x: u64,
+    max_x: u64,
+    min_y: u64,
+    max_y: u64,
+    ids: Vec<u64>,
+}
+// ---------------------------------------------------------------------------
+// Inline content: tokens with collapsed whitespace, inline element groups.
+
+fn push_space(mut tokens: Vec<Token>, style: Style, group: u64) {
+    if tokens.len() > 0 {
+        let last = tokens[tokens.len() - 1].text
+        if last != " " && last != "\n" {
+            tokens.push(Token { text: " ", style, group, dy: 0, extra: 0 })
+        }
+    }
+}
+
+fn tokenize_text(text: str, style: Style, group: u64, dy: i64, mut tokens: Vec<Token>) {
+    let flat = text.replace("\r", " ").replace("\n", " ").replace("\t", " ")
+    let pending = false
+    for part in flat.split(" ") {
+        if part.len() == 0 {
+            pending = true
+            continue
+        }
+        if pending {
+            push_space(mut tokens, style, group)
+        }
+        pending = false
+        tokens.push(Token { text: part.clone(), style, group, dy, extra: 0 })
+        // Words are separated by the split delimiter; a following word needs
+        // the space. Trailing whitespace is handled after the loop.
+        pending = true
+    }
+    if pending && flat.ends_with(" ") {
+        push_space(mut tokens, style, group)
+    }
+}
+
+fn inline_chrome(st: Style) -> bool {
+    st.background.a > 0
+        || st.padding.horizontal() > 0 || st.padding.vertical() > 0
+        || st.border.horizontal() > 0 || st.border.vertical() > 0
+}
+
+fn collect_tokens(d: Dom, styles: Vec<Style>, node: u64, group: u64, dy: i64, shrink: bool, mut groups: Vec<Style>, mut tokens: Vec<Token>) {
+    let st = styles[node]
+    if d.kind(node) == .Text {
+        let ts = st
+        if shrink {
+            ts.font_size = st.font_size * 13 / 16
+            if ts.font_size < 1 { ts.font_size = 1 }
+        }
+        tokenize_text(d.text(node), ts, group, dy, mut tokens)
+        return
+    }
+    if d.kind(node) == .Element && d.tag(node) == "br" {
+        tokens.push(Token { text: "\n", style: st, group, dy: 0, extra: 0 })
+        return
+    }
+    let next_group = group
+    if d.kind(node) == .Element && inline_chrome(st) {
+        next_group = groups.len()
+        groups.push(st)
+    }
+    let next_dy = dy
+    let next_shrink = shrink
+    if d.kind(node) == .Element {
+        let tag = d.tag(node)
+        if tag == "sup" {
+            next_dy -= (st.font_size / 3).to_i64()
+            next_shrink = true
+        } else if tag == "sub" {
+            next_dy += (st.font_size / 5).to_i64()
+            next_shrink = true
+        }
+    }
+    // Horizontal margins of inline elements still take space in the line.
+    if d.kind(node) == .Element && !is_block_level(st) && st.margin.left > 0 {
+        tokens.push(Token { text: "", style: st, group, dy: 0, extra: st.margin.left })
+    }
+    for i in 0..d.child_count(node) {
+        collect_tokens(d, styles, d.child(node, i), next_group, next_dy, next_shrink, mut groups, mut tokens)
+    }
+    if d.kind(node) == .Element && !is_block_level(st) && st.margin.right > 0 {
+        tokens.push(Token { text: "", style: st, group, dy: 0, extra: st.margin.right })
+    }
+}
+
+fn empty_extents(n: u64) -> Vec<GroupExtent> {
+    let v: Vec<GroupExtent> = []
+    for _ in 0..n {
+        v.push(GroupExtent { seen: false, min_x: 0, max_x: 0, min_y: 0, max_y: 0, ids: [] })
+    }
+    v
+}
+
+// Turns the extents recorded for one line into inline element boxes and moves
+// their text runs under them. `shift` is the alignment offset of the line.
+fn finish_line(mut l: Layout, parent_box: u64, groups: Vec<Style>, extents: Vec<GroupExtent>, shift: u64) {
+    for gi in 0..extents.len() {
+        let e = extents[gi]
+        if !e.seen { continue }
+        let st = groups[gi]
+        let gx = e.min_x + shift - st.padding.left - st.border.left
+        let gy = if e.min_y > st.padding.top { e.min_y - st.padding.top } else { 0 }
+        let gw = (e.max_x - e.min_x) + st.padding.horizontal() + st.border.horizontal()
+        let gh = (e.max_y - e.min_y) + st.padding.vertical() + st.border.vertical()
+        let id = add_box(mut l, 0, false, gx, gy, gw, gh, st, "")
+        l.boxes[id].inline_box = true
+        let ids = e.ids.clone()
+        let old = l.boxes[parent_box].children.clone()
+        let new_children: Vec<u64> = []
+        let inserted = false
+        for c in old {
+            if ids.contains(c) {
+                if !inserted {
+                    new_children.push(id)
+                    inserted = true
+                }
+            } else {
+                new_children.push(c)
+            }
+        }
+        l.boxes[parent_box].children = new_children
+        l.boxes[id].children = ids
+    }
+}
+
+fn align_shift(align: TextAlign, max_w: u64, line_w: u64) -> u64 {
+    if line_w >= max_w {
+        0
+    } else if align == .Center {
+        (max_w - line_w) / 2
+    } else if align == .Right {
+        max_w - line_w
+    } else {
+        0
+    }
+}
+
+fn layout_lines(mut l: Layout, parent_box: u64, tokens: Vec<Token>, groups: Vec<Style>, x: u64, mut y: u64, max_w: u64, align: TextAlign, no_wrap: bool) -> u64 {
+    let limit = if no_wrap { 0xFFFFFFFFFFFFFFFF } else if max_w == 0 { 1 } else { max_w }
+    let line_start = l.boxes.len()
+    let cur_x = x
+    let line_h: u64 = 0
+    let extents = empty_extents(groups.len())
+    let cur_group: u64 = 0
+    let n = tokens.len()
+    for ti in 0..n {
+        let t_text = tokens[ti].text.clone()
+        let t_style = tokens[ti].style
+        let t_group = tokens[ti].group
+        let t_dy = tokens[ti].dy
+        let t_extra = tokens[ti].extra
+        let h = t_style.line_h()
+        if t_text == "\n" {
+            if cur_group > 0 {
+                cur_x += groups[cur_group].padding.right + groups[cur_group].border.right
+            }
+            let shift = align_shift(align, limit, cur_x - x)
+            let end = l.boxes.len()
+            for idx in line_start..end {
+                l.boxes[idx].x += shift
+            }
+            finish_line(mut l, parent_box, groups, extents, shift)
+            y += if line_h > 0 { line_h } else { h }
+            cur_x = x
+            line_h = 0
+            line_start = l.boxes.len()
+            extents = empty_extents(groups.len())
+            cur_group = 0
+            continue
+        }
+        let w = text_width(t_text, t_style.font_size) + t_extra
+        if t_text == " " && cur_x == x {
+            continue
+        }
+        // A space that ends the run (or precedes a hard break) is not painted.
+        if t_text == " " && (ti + 1 == n || tokens[ti + 1].text == "\n") {
+            continue
+        }
+        if !no_wrap && t_text.len() > 0 && cur_x + w > x + limit && cur_x > x {
+            if cur_group > 0 {
+                cur_x += groups[cur_group].padding.right + groups[cur_group].border.right
+            }
+            let shift = align_shift(align, limit, cur_x - x)
+            let end = l.boxes.len()
+            for idx in line_start..end {
+                l.boxes[idx].x += shift
+            }
+            finish_line(mut l, parent_box, groups, extents, shift)
+            y += line_h
+            cur_x = x
+            line_h = 0
+            line_start = l.boxes.len()
+            extents = empty_extents(groups.len())
+            cur_group = 0
+            if t_text == " " {
+                continue
+            }
+        }
+        if t_group != cur_group {
+            if cur_group > 0 {
+                cur_x += groups[cur_group].padding.right + groups[cur_group].border.right
+            }
+            if t_group > 0 {
+                cur_x += groups[t_group].padding.left + groups[t_group].border.left
+                if !extents[t_group].seen {
+                    extents[t_group].min_x = cur_x
+                }
+            }
+            cur_group = t_group
+        }
+        if t_text.len() == 0 {
+            // Pure margin advance.
+            cur_x += w
+            continue
+        }
+        let ty_i = y.to_i64() + t_dy
+        let ty = if ty_i < 0 { 0 } else { ty_i.to_u64() }
+        let id = add_box(mut l, 0, false, cur_x, ty, w, h, t_style, t_text)
+        add_child(mut l, parent_box, id)
+        if t_group > 0 {
+            if !extents[t_group].seen {
+                extents[t_group].seen = true
+                extents[t_group].min_y = ty
+                extents[t_group].max_y = ty + h
+            } else {
+                if ty < extents[t_group].min_y { extents[t_group].min_y = ty }
+                if ty + h > extents[t_group].max_y { extents[t_group].max_y = ty + h }
+            }
+            extents[t_group].max_x = cur_x + w
+            extents[t_group].ids.push(id)
+        }
+        cur_x += w
+        if h > line_h {
+            line_h = h
+        }
+    }
+    if cur_group > 0 {
+        cur_x += groups[cur_group].padding.right + groups[cur_group].border.right
+    }
+    let end = l.boxes.len()
+    let shift = align_shift(align, limit, cur_x - x)
+    for idx in line_start..end {
+        l.boxes[idx].x += shift
+    }
+    finish_line(mut l, parent_box, groups, extents, shift)
+    y + line_h
+}

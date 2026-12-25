@@ -1,0 +1,141 @@
+namespace cruor
+
+// Pure tests for the R2 audit shell/network/sandbox fixes (#9-#17).
+// No filesystem, network, clock or window capability is required.
+
+fn w10_page(url: str, html: str, cc: str, vary: bool) -> FetchedPage {
+    FetchedPage {
+        url: url.clone(),
+        html: html.clone(),
+        status: 200,
+        error: "",
+        etag: "\"v1\"",
+        cache_control: cc.clone(),
+        last_modified: "",
+        set_cookie: [],
+        from_cache: false,
+        vary_star: vary,
+    }
+}
+
+fn w10_entry(url: str, stored_at: u64, max_age: u64, vary: bool) -> CacheEntry {
+    CacheEntry {
+        url: url.clone(),
+        etag: "".clone(),
+        last_modified: "".clone(),
+        body: std.bytes.of_str("body"),
+        stored_at,
+        max_age,
+        no_store: false,
+        no_cache: false,
+        vary_star: vary,
+    }
+}
+
+test "w10 cookies: Max-Age overflow is capped at one year" {
+    let now = 1_700_000_000u64
+    let url = "https://a.test/dir/page.html"
+    let jar = apply_set_cookies(CookieJar.new(),
+        ["s=big; Max-Age=99999999999999999999999999; Path=/".clone()], url, now)
+    assert jar.cookies.len() == 1u64
+    assert jar.cookies[0].expires_at == now + COOKIE_MAX_LIFETIME_SECS
+    assert jar.cookies[0].expires_at > now
+    // Saturating addition never traps even at u64::MAX.
+    assert cookie_saturating_expiry(18_446_744_073_709_551_605u64, COOKIE_MAX_LIFETIME_SECS)
+        == 18_446_744_073_709_551_615u64
+    assert cookie_saturating_expiry(now, 60u64) == now + 60u64
+}
+
+test "w10 cookies: Expires is parsed and past dates delete cookies" {
+    let url = "https://a.test/dir/page.html"
+    let now = 1_700_000_000u64
+    let past = "a=1; Expires=Wed, 21 Oct 2015 07:28:00 GMT; Path=/"
+    let future = "b=2; Expires=Wed, 21 Oct 2035 07:28:00 GMT; Path=/"
+    assert (cookie_expires_from_header(future) ?? 0u64) > now
+    assert (cookie_expires_from_header(past) ?? 0u64) <= now
+    let jar = apply_set_cookies(CookieJar.new(), [past.clone(), future.clone()], url, now)
+    assert jar.cookies.len() == 1u64
+    assert jar.cookies[0].name == "b"
+    assert jar.cookies[0].expires_at == (cookie_expires_from_header(future) ?? 0u64)
+    // Max-Age wins over Expires (RFC 6265 §5.3).
+    let both = "c=3; Max-Age=120; Expires=Wed, 21 Oct 2015 07:28:00 GMT; Path=/"
+    let jar2 = apply_set_cookies(jar, [both.clone()], url, now)
+    assert CookieJar.header_for(jar2.clone(), "a.test", "/dir/page.html", true, now) == "b=2; c=3"
+    assert CookieJar.header_for(jar2, "a.test", "/dir/page.html", true, now + 121u64) == "b=2"
+}
+
+test "w10 cache: credentialed and Vary:* responses are never cached or reused" {
+    let url = "https://a.test/private"
+    let page = w10_page(url, "<p>secret</p>", "max-age=3600", false)
+    assert cache_response_with_cookie([], page.clone(), url, 1000u64, "sid=abc").len() == 0u64
+    let public = cache_response_with_cookie([], page.clone(), url, 1000u64, "")
+    assert public.len() == 1u64
+    assert find_cache_entry_with_cookie(public.clone(), url, "sid=abc") is .None
+    assert find_cache_entry_with_cookie(public.clone(), url, "") is .Some(e) && e.etag == "\"v1\""
+    assert find_cache_entry(public, url) is .Some(e) && e.etag == "\"v1\""
+
+    let vary = w10_page(url, "<p>private</p>", "max-age=3600", true)
+    assert cache_response_with_cookie([], vary, url, 1000u64, "").len() == 0u64
+    assert find_cache_entry([w10_entry(url, 1000u64, 3600u64, true)], url) is .None
+    assert nav_vary_uncacheable("*")
+    assert nav_vary_uncacheable("Accept-Encoding, Cookie")
+    assert nav_vary_uncacheable("Authorization")
+    assert !nav_vary_uncacheable("Accept-Encoding")
+}
+
+test "w10 cookies: PSL-lite rejects public-suffix Domain attributes" {
+    assert cookie_is_public_suffix("com")
+    assert cookie_is_public_suffix("org")
+    assert cookie_is_public_suffix("net")
+    assert cookie_is_public_suffix("io")
+    assert cookie_is_public_suffix("CO.UK")
+    assert !cookie_is_public_suffix("example.com")
+    assert cookie_parse_set_cookie("a=1; Domain=com", "example.com") is .None
+    assert cookie_parse_set_cookie("a=1; Domain=org", "example.org") is .None
+    assert cookie_parse_set_cookie("a=1; Domain=io", "example.io") is .None
+    assert cookie_parse_set_cookie("a=1; Domain=co.uk", "example.co.uk") is .None
+    assert !jar_domain_match("example.com", "com")
+    assert !jar_domain_match("com", "com")
+    assert jar_domain_match("example.com", "example.com")
+    assert jar_domain_match("a.example.com", "example.com")
+    // IP hosts are not subject to the public-suffix rule.
+    assert jar_domain_match("127.0.0.1", "127.0.0.1")
+    let j = CookieJar.store(CookieJar.new(), JarCookie {
+        name: "evil", value: "1", domain: "com", path: "/",
+        secure: false, http_only: false, expires_at: 0u64,
+    })
+    assert j.cookies.len() == 0u64
+}
+
+test "w10 nav: click resolution rejects data: and fragment references" {
+    assert resolve_click_nav("https://a.test/p", "data:text/html,<p>x") is .None
+    assert resolve_click_nav("https://a.test/p", "DATA:text/html,<p>x") is .None
+    assert resolve_click_nav("https://a.test/p", "#section") is .None
+    // Subresource resolution still allows data: (used by nav_tests).
+    assert resolve_nav_strict("https://a.test/p", "data:text/css,a") is .Some("data:text/css,a")
+    let u = resolve_click_nav("https://a.test/dir/page.html", "other.html#sec")
+    assert u is .Some(v) && v == "https://a.test/dir/other.html"
+    let links: Vec<PageLink> = [
+        PageLink { x: 0, y: 128, w: 40, h: 20, href: "#sec" },
+        PageLink { x: 0, y: 0, w: 40, h: 20, href: "https://a.test/next" },
+    ]
+    assert fragment_y(links.clone(), "sec") is .Some(128u64)
+    assert fragment_y(links, "missing") is .None
+}
+
+test "w10 subresources: sidecar stamp and 300s TTL" {
+    assert remote_stamp_path("a.bin") == "a.bin.ts"
+    assert cache_entry_fresh(1_700_000_000u64, 1_700_000_000u64, REMOTE_CACHE_TTL_SECS)
+    assert cache_entry_fresh(1_700_000_000u64, 1_700_000_299u64, REMOTE_CACHE_TTL_SECS)
+    assert !cache_entry_fresh(1_700_000_000u64, 1_700_000_300u64, REMOTE_CACHE_TTL_SECS)
+}
+
+test "w10 disk: absolute app data dirs are validated and anchored" {
+    assert disk_safe_abs_dir("/home/jp/.cruor-data")
+    assert !disk_safe_abs_dir("/home/jp/../etc")
+    assert !disk_safe_abs_dir("relative/path")
+    assert !disk_safe_abs_dir("")
+    assert disk_cache_path("/home/jp/.cruor-data") == "/home/jp/.cruor-data/http-cache.tsv"
+    assert disk_jar_path("/home/jp/.cruor-data") == "/home/jp/.cruor-data/cookie-jar.tsv"
+    assert disk_cache_path("..") == ""
+}

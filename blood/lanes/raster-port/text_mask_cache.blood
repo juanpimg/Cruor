@@ -1,0 +1,171 @@
+namespace cruor_raster
+
+// Process-wide glyph-mask cache with a byte budget and LRU-idle eviction.
+// Ported from crates/raster/src/rasterizer/text/mask_cache.rs.
+//
+// The Rust cache keys face identity by `Font` value (metadata + Arc bytes) and
+// keeps faces alive in an interner. Blood has no hidden reference counts, so
+// the interner stores the face's PostScript name and the parsed faces stay
+// owned by the caller's TextCache (NOTES.md).
+
+// Byte budget of the process-wide glyph-mask cache (16 MiB).
+pub const MASK_CACHE_BUDGET_BYTES: u64 = 16 * 1024 * 1024
+// Bytes charged per entry on top of its coverage buffer.
+pub const MASK_ENTRY_OVERHEAD_BYTES: u64 = 128
+// Paint passes a mask may stay unused before it is dropped (300).
+pub const MASK_CACHE_IDLE_PASSES: u64 = 300
+// Distinct faces the cache interns for the process lifetime.
+pub const MAX_INTERNED_FACES: u64 = 64
+// Horizontal subpixel buckets per pixel (quarter-pixel positioning).
+pub const SUBPIXEL_X_BUCKETS: u8 = 4
+
+// Stable identity of a rasterized mask.
+@derive(Copy, Eq, Hash)
+pub struct MaskKey {
+    pub face: u32,
+    pub glyph_id: u16,
+    pub size_bits: u32,
+    // Horizontal subpixel bucket; 0 is the unshifted integer fast path.
+    pub x_bucket: u8,
+}
+
+// One cached mask plus its accounting state.
+pub struct MaskEntry {
+    pub mask: GlyphMaskEntry,
+    pub bytes: u64,
+    // Monotonic use counter; the LRU order is the sorted `last_used`.
+    pub last_used: u64,
+    // Paint pass that last used the mask, for idle expiry.
+    pub last_pass: u64,
+}
+
+// Byte-budgeted LRU cache of rasterized glyph masks.
+pub struct MaskCache {
+    faces: Vec<str>,
+    face_ids: Map<str, u32>,
+    entries: Map<MaskKey, MaskEntry>,
+    bytes: u64,
+    budget: u64,
+    tick: u64,
+    pass: u64,
+}
+
+// Creates an empty cache with an explicit byte budget.
+pub fn MaskCache.new(budget: u64) -> MaskCache {
+    MaskCache {
+        faces: [],
+        face_ids: Map.new<str, u32>(),
+        entries: Map.new<MaskKey, MaskEntry>(),
+        bytes: 0,
+        budget,
+        tick: 0,
+        pass: 0,
+    }
+}
+
+// Creates an empty cache with the documented process budget.
+pub fn MaskCache.with_default_budget() -> MaskCache {
+    MaskCache.new(MASK_CACHE_BUDGET_BYTES)
+}
+
+// Returns the process-stable id of `font`, interning it on first use, or None
+// once MAX_INTERNED_FACES faces are interned.
+pub fn MaskCache.intern_face(mut cache: MaskCache, font: Font) -> Option<u32> {
+    let identity = font.info.post_script_name
+    if cache.face_ids.lookup(identity) is .Some(id) {
+        return .Some(id)
+    }
+    if cache.faces.len() >= MAX_INTERNED_FACES {
+        return .None
+    }
+    let id = cache.faces.len().to_u32()
+    cache.faces.push(identity)
+    let _ = cache.face_ids.insert(identity, id)
+    .Some(id)
+}
+
+// Starts a new paint pass and drops masks idle for too many passes.
+pub fn MaskCache.begin_pass(mut cache: MaskCache) {
+    cache.pass = cache.pass.saturating_add(1)
+    let pass = cache.pass
+    let idle: Vec<MaskKey> = []
+    for key in cache.entries.keys_view() {
+        let entry = cache.entries.get(key)
+        if pass.saturating_sub(entry.last_pass) > MASK_CACHE_IDLE_PASSES {
+            idle.push(key)
+        }
+    }
+    for key in idle {
+        cache.remove(key)
+    }
+}
+
+// Returns the cached mask for `key`, refreshing its LRU position.
+pub fn MaskCache.get(mut cache: MaskCache, key: MaskKey) -> Option<GlyphMaskEntry> {
+    cache.tick = cache.tick.saturating_add(1)
+    let tick = cache.tick
+    let pass = cache.pass
+    if cache.entries.lookup(key) is .Some(stored) {
+        let entry = stored
+        entry.last_used = tick
+        entry.last_pass = pass
+        let mask = entry.mask
+        let _ = cache.entries.insert(key, entry)
+        return .Some(mask)
+    }
+    .None
+}
+
+// Inserts a rasterized mask, evicting LRU entries until the byte budget holds.
+// A mask larger than the whole budget is not cached.
+pub fn MaskCache.insert(mut cache: MaskCache, key: MaskKey, mask: GlyphMaskEntry) {
+    let bytes = mask.mask.data.len() + MASK_ENTRY_OVERHEAD_BYTES
+    if bytes > cache.budget {
+        return
+    }
+    cache.remove(key)
+    cache.tick = cache.tick.saturating_add(1)
+    let tick = cache.tick
+    let _ = cache.entries.insert(
+        key,
+        MaskEntry { mask, bytes, last_used: tick, last_pass: cache.pass },
+    )
+    cache.bytes = cache.bytes.saturating_add(bytes)
+    while cache.bytes > cache.budget {
+        let victim = cache.oldest_key()
+        match victim {
+            .Some(key) => match cache.entries.remove(key) {
+                .Some(entry) => cache.bytes = cache.bytes.saturating_sub(entry.bytes),
+                .None => break,
+            },
+            .None => break,
+        }
+    }
+}
+
+// Key of the least-recently-used entry, or None when empty.
+fn MaskCache.oldest_key(cache: MaskCache) -> Option<MaskKey> {
+    let oldest: Option<MaskKey> = .None
+    let oldest_tick = std.u64.MAX
+    for key in cache.entries.keys_view() {
+        let entry = cache.entries.get(key)
+        if entry.last_used < oldest_tick {
+            oldest_tick = entry.last_used
+            oldest = .Some(key)
+        }
+    }
+    oldest
+}
+
+// Total coverage + overhead bytes currently held.
+pub fn MaskCache.bytes(cache: MaskCache) -> u64 { cache.bytes }
+
+// Number of cached masks.
+pub fn MaskCache.len(cache: MaskCache) -> u64 { cache.entries.len() }
+
+fn MaskCache.remove(mut cache: MaskCache, key: MaskKey) {
+    match cache.entries.remove(key) {
+        .Some(entry) => cache.bytes = cache.bytes.saturating_sub(entry.bytes),
+        .None => {}
+    }
+}

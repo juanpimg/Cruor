@@ -1,0 +1,411 @@
+namespace cruor_css
+
+// CSS Transforms Level 1: 2D transform parsing (subset, #1539).
+// Ported from crates/css/src/transform.rs.
+//
+// Blood redesign: `impl Transform` methods become companion functions,
+// `const IDENTITY` becomes `Transform.identity()`, `RangeInclusive` arity
+// becomes a `(min, max)` pair, and `Display` is the existing `to_css()`.
+
+// A 2D affine transform matrix, or the identity for the `none`/initial value.
+pub struct Transform {
+    // Horizontal scale.
+    pub a: f32,
+    // Vertical skew.
+    pub b: f32,
+    // Horizontal skew.
+    pub c: f32,
+    // Vertical scale.
+    pub d: f32,
+    // Horizontal translation in px.
+    pub e: f32,
+    // Vertical translation in px.
+    pub f: f32,
+    // Percentage coefficient of e against the reference-box width (#2322).
+    priv ew: f32,
+    // Percentage coefficient of e against the reference-box height (#2322).
+    priv eh: f32,
+    // Percentage coefficient of f against the reference-box width (#2322).
+    priv fw: f32,
+    // Percentage coefficient of f against the reference-box height (#2322).
+    priv fh: f32,
+}
+
+// The identity transform (no visual effect).
+pub fn Transform.identity() -> Transform {
+    Transform {
+        a: 1.0,
+        b: 0.0,
+        c: 0.0,
+        d: 1.0,
+        e: 0.0,
+        f: 0.0,
+        ew: 0.0,
+        eh: 0.0,
+        fw: 0.0,
+        fh: 0.0,
+    }
+}
+
+// Builds an absolute 2D matrix from its six components.
+pub fn Transform.from_components(a: f32, b: f32, c: f32, d: f32, e: f32, f: f32) -> Transform {
+    let base = Transform.identity()
+    Transform { a, b, c, d, e, f, ..base }
+}
+
+// Parses a `transform` declaration value into a composed 2D matrix. Returns
+// None for `none`, malformed values, or non-finite numbers.
+pub fn Transform.parse(value: str) -> Option<Transform> {
+    let trimmed = value.trim()
+    if trimmed.is_empty() || eq_ignore_ascii_case(trimmed, "none") {
+        return .None
+    }
+    let matrix = Transform.identity()
+    for function in split_functions(trimmed)? {
+        let (name_raw, args) = function
+        let name = to_ascii_lowercase(name_raw)
+        let tokens = parse_args(args)?
+        // Strict arity per CSS Transforms 1 (#1667).
+        let kind: ArgKind = if name == "translate" || name == "translate3d" {
+            .Length
+        } else if name == "translatex" || name == "translatey" {
+            .Length
+        } else if name == "scale" || name == "scalex" || name == "scaley" {
+            .Number
+        } else if name == "rotate" || name == "skewx" || name == "skewy" {
+            .Angle
+        } else if name == "matrix" {
+            .Number
+        } else {
+            return .None // unsupported function -> whole value invalid
+        }
+        let (min_arity, max_arity): (u64, u64) = if name == "translate" {
+            (1, 2)
+        } else if name == "translatex" || name == "translatey" {
+            (1, 1)
+        } else if name == "translate3d" {
+            (3, 3)
+        } else if name == "scale" {
+            (1, 2)
+        } else if name == "scalex" || name == "scaley" {
+            (1, 1)
+        } else if name == "rotate" {
+            (1, 1)
+        } else if name == "matrix" {
+            (6, 6)
+        } else if name == "skewx" || name == "skewy" {
+            (1, 1)
+        } else {
+            (0, 0)
+        }
+        let count = tokens.len()
+        if count < min_arity || count > max_arity {
+            return .None
+        }
+        // Validate each token's unit against the function kind.
+        let values: Vec<LengthOrPercent> = []
+        for entry in tokens.clone() {
+            let (number, unit) = entry
+            let parsed: LengthOrPercent = if kind == .Length && (unit == "" || unit == "px") {
+                LengthOrPercent { px: number, percent: 0.0 }
+            } else if kind == .Length && unit == "%" {
+                LengthOrPercent { px: 0.0, percent: number }
+            } else if kind == .Number && unit == "" {
+                LengthOrPercent { px: number, percent: 0.0 }
+            } else if kind == .Angle && unit == "deg" {
+                LengthOrPercent { px: number, percent: 0.0 }
+            } else if kind == .Angle && unit == "rad" {
+                LengthOrPercent { px: to_degrees(number), percent: 0.0 }
+            } else if kind == .Angle && unit == "grad" {
+                LengthOrPercent { px: number * 0.9, percent: 0.0 }
+            } else if kind == .Angle && unit == "turn" {
+                LengthOrPercent { px: number * 360.0, percent: 0.0 }
+            } else {
+                // Unknown units and wrong unit kinds are invalid in this subset.
+                return .None
+            }
+            if !parsed.px.is_finite() || !parsed.percent.is_finite() {
+                return .None
+            }
+            values.push(parsed)
+        }
+        let numbers: Vec<f32> = []
+        for v in values.clone() {
+            numbers.push(v.px)
+        }
+        if name == "translate" || name == "translate3d" {
+            // translate3d(x, y, z): the 2D subset keeps x/y and ignores z.
+            let tx: LengthOrPercent = if values.len() > 0 {
+                values[0]
+            } else {
+                LengthOrPercent.default()
+            }
+            let ty: LengthOrPercent = if values.len() > 1 {
+                values[1]
+            } else {
+                LengthOrPercent.default()
+            }
+            matrix = multiply(matrix, translation_of(tx, ty))
+        } else if name == "translatex" {
+            matrix = multiply(matrix, translation_of(values[0], LengthOrPercent.default()))
+        } else if name == "translatey" {
+            matrix = multiply(matrix, translation_of(LengthOrPercent.default(), values[0]))
+        } else if name == "scale" {
+            let sx: f32 = if numbers.len() > 0 { numbers[0] } else { 1.0 }
+            let sy: f32 = if numbers.len() > 1 { numbers[1] } else { sx }
+            let base = Transform.identity()
+            matrix = multiply(matrix, Transform { a: sx, d: sy, ..base })
+        } else if name == "scalex" {
+            let base = Transform.identity()
+            matrix = multiply(matrix, Transform { a: numbers[0], ..base })
+        } else if name == "scaley" {
+            let base = Transform.identity()
+            matrix = multiply(matrix, Transform { d: numbers[0], ..base })
+        } else if name == "rotate" {
+            let radians = to_radians(numbers[0])
+            let (sin, cos) = std.f32.sin_cos(radians)
+            let base = Transform.identity()
+            matrix = multiply(matrix, Transform { a: cos, b: sin, c: -sin, d: cos, ..base })
+        } else if name == "matrix" {
+            // matrix(a, b, c, d, e, f) maps (x, y) to (a*x + c*y + e, b*x + d*y + f).
+            let base = Transform.identity()
+            matrix = multiply(
+                matrix,
+                Transform {
+                    a: numbers[0],
+                    b: numbers[1],
+                    c: numbers[2],
+                    d: numbers[3],
+                    e: numbers[4],
+                    f: numbers[5],
+                    ..base
+                },
+            )
+        } else if name == "skewx" {
+            // skewX(a) = matrix(1, 0, tan(a), 1, 0, 0).
+            let skew = std.f32.tan(to_radians(numbers[0]))
+            let base = Transform.identity()
+            matrix = multiply(matrix, Transform { c: skew, ..base })
+        } else if name == "skewy" {
+            // skewY(a) = matrix(1, tan(a), 0, 1, 0, 0).
+            let skew = std.f32.tan(to_radians(numbers[0]))
+            let base = Transform.identity()
+            matrix = multiply(matrix, Transform { b: skew, ..base })
+        } else {
+            assert false
+            return .None
+        }
+    }
+    if !is_finite(matrix) {
+        return .None
+    }
+    .Some(matrix)
+}
+
+// Applies this transform about `(origin_x, origin_y)`: T(origin) * self * T(-origin).
+pub fn Transform.around_origin(t: Transform, origin_x: f32, origin_y: f32) -> Transform {
+    if !origin_x.is_finite() || !origin_y.is_finite() {
+        return t.clone()
+    }
+    let base = Transform.identity()
+    let to_origin = Transform { e: origin_x, f: origin_y, ..base }
+    let base2 = Transform.identity()
+    let from_origin = Transform { e: -origin_x, f: -origin_y, ..base2 }
+    multiply(multiply(to_origin, t), from_origin)
+}
+
+// A pure translation, keeping each axis' percentage attached to its box dimension.
+fn translation_of(x: LengthOrPercent, y: LengthOrPercent) -> Transform {
+    let base = Transform.identity()
+    Transform { e: x.px, ew: x.percent, f: y.px, fh: y.percent, ..base }
+}
+
+// Resolves the percentage part of the translation against the reference box.
+pub fn Transform.resolve(t: Transform, width: f32, height: f32) -> Transform {
+    let w = if width.is_finite() { width } else { 0.0 }
+    let h = if height.is_finite() { height } else { 0.0 }
+    let base = t.clone()
+    Transform {
+        e: t.e + t.ew * w / 100.0 + t.eh * h / 100.0,
+        f: t.f + t.fw * w / 100.0 + t.fh * h / 100.0,
+        ew: 0.0,
+        eh: 0.0,
+        fw: 0.0,
+        fh: 0.0,
+        ..base
+    }
+}
+
+// Composes `left` with `right` (`left * right`).
+pub fn multiply(left: Transform, right: Transform) -> Transform {
+    Transform {
+        a: left.a * right.a + left.c * right.b,
+        b: left.b * right.a + left.d * right.b,
+        c: left.a * right.c + left.c * right.d,
+        d: left.b * right.c + left.d * right.d,
+        e: left.a * right.e + left.c * right.f + left.e,
+        f: left.b * right.e + left.d * right.f + left.f,
+        ew: left.a * right.ew + left.c * right.fw + left.ew,
+        eh: left.a * right.eh + left.c * right.fh + left.eh,
+        fw: left.b * right.ew + left.d * right.fw + left.fw,
+        fh: left.b * right.eh + left.d * right.fh + left.fh,
+    }
+}
+
+// Maps a point through the matrix.
+pub fn Transform.apply(t: Transform, x: f32, y: f32) -> (f32, f32) {
+    (t.a * x + t.c * y + t.e, t.b * x + t.d * y + t.f)
+}
+
+// Whether every component is finite.
+pub fn is_finite(t: Transform) -> bool {
+    t.a.is_finite()
+        && t.b.is_finite()
+        && t.c.is_finite()
+        && t.d.is_finite()
+        && t.e.is_finite()
+        && t.f.is_finite()
+        && t.ew.is_finite()
+        && t.eh.is_finite()
+        && t.fw.is_finite()
+        && t.fh.is_finite()
+}
+
+// Serializes to the CSS `matrix(...)` form.
+pub fn Transform.to_css(t: Transform) -> str {
+    "matrix(${fmt_num(t.a)}, ${fmt_num(t.b)}, ${fmt_num(t.c)}, ${fmt_num(t.d)}, ${fmt_num(t.e)}, ${fmt_num(t.f)})"
+}
+
+pub fn fmt_num(value: f32) -> str {
+    let rounded = std.f32.round(value * 1_000_000.0) / 1_000_000.0
+    if std.f32.fract(rounded) == 0.0 {
+        let out: str = ""
+        std.text.push_i64(mut out, rounded.to_i64())
+        out
+    } else {
+        std.text.show(rounded)
+    }
+}
+
+// Splits a function list like `translate(10px) scale(2)` into `(name, args)` pairs.
+fn split_functions(value: str) -> Option<Vec<(str, str)>> {
+    let out: Vec<(str, str)> = []
+    let i: u64 = 0
+    while i < value.len() {
+        while i < value.len() && is_ascii_whitespace_byte(value.byte(i)) {
+            i += 1
+        }
+        if i >= value.len() {
+            break
+        }
+        let name_start = i
+        while i < value.len()
+            && (is_ascii_alphanumeric(value.byte(i).to_u32()) || value.byte(i) == '-')
+        {
+            i += 1
+        }
+        if i == name_start || i >= value.len() || value.byte(i) != '(' {
+            return .None
+        }
+        let name = own_slice(value, name_start, i)
+        i += 1 // '('
+        let args_start = i
+        let depth: u64 = 1
+        while i < value.len() && depth > 0 {
+            let b = value.byte(i)
+            if b == '(' {
+                depth += 1
+            } else if b == ')' {
+                depth -= 1
+            }
+            if depth > 0 {
+                i += 1
+            }
+        }
+        if depth != 0 {
+            return .None
+        }
+        let args = own_slice(value, args_start, i)
+        i += 1 // ')'
+        out.push((name, args))
+        while i < value.len() && is_ascii_whitespace_byte(value.byte(i)) {
+            i += 1
+        }
+    }
+    if out.is_empty() { .None } else { .Some(out) }
+}
+
+// A `<length-percentage>` transform argument (#2322).
+@derive(Copy)
+pub struct LengthOrPercent {
+    pub px: f32,
+    pub percent: f32,
+}
+
+pub fn LengthOrPercent.default() -> LengthOrPercent {
+    LengthOrPercent { px: 0.0, percent: 0.0 }
+}
+
+// The unit kind a transform function expects for its arguments.
+@derive(Copy, Eq)
+pub enum ArgKind {
+    Length,
+    Number,
+    Angle,
+}
+
+// Parses comma/whitespace-separated `<number><unit>` tokens into `(value, unit)`
+// pairs. The whole token must be consumed: a garbage suffix like `qpx` is
+// rejected (#1667).
+fn parse_args(args: str) -> Option<Vec<(f32, str)>> {
+    let out: Vec<(f32, str)> = []
+    let start: u64 = 0
+    let i: u64 = 0
+    while i <= args.len() {
+        let at_end = i == args.len()
+        let is_sep = if at_end {
+            true
+        } else {
+            let b = args.byte(i)
+            b == ',' || is_ascii_whitespace_byte(b)
+        }
+        if is_sep {
+            if i > start {
+                let token = own_slice(args, start, i)
+                let split = token_split(token)
+                let number = own_slice(token, 0, split)
+                if number.is_empty() {
+                    return .None
+                }
+                let value: f32 = match (try std.num.parse_f32(number)) {
+                    .Ok(v) => v,
+                    .Err(_) => return .None,
+                }
+                if !value.is_finite() {
+                    return .None
+                }
+                let unit = to_ascii_lowercase(own_slice(token, split, token.len()))
+                out.push((value, unit))
+            }
+            start = i + 1
+        }
+        if at_end {
+            break
+        }
+        i += 1
+    }
+    if out.is_empty() { .None } else { .Some(out) }
+}
+
+// Index of the first byte that starts the unit (not digit/sign/dot/exponent).
+fn token_split(token: str) -> u64 {
+    for i in 0..token.len() {
+        let b = token.byte(i)
+        let numeric = is_ascii_digit(b.to_u32()) || b == '-' || b == '+' || b == '.' || b == 'e'
+            || b == 'E'
+        if !numeric {
+            return i
+        }
+    }
+    token.len()
+}

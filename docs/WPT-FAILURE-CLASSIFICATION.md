@@ -1,7 +1,7 @@
 # Clasificación de fallos WPT
 
 Plantilla de triaje al estilo de Servo para los fallos del componente WPT del
-harness de Megi. **No cambia el veredicto del gate**: con `allowlist = 0`, todo
+harness de Cruor. **No cambia el veredicto del gate**: con `allowlist = 0`, todo
 resultado distinto de `PASS` es un fallo de gate; este documento sólo decide
 cómo se registra, se reproduce y se cierra.
 
@@ -61,7 +61,7 @@ Cada entrada de las tablas exige, sin excepciones:
 
 1. **Revisión exacta** (`git rev-parse HEAD`, SHA de 40 hex) y rama.
 2. **Comando reproducido** y código de salida. Para el suite completo:
-   `cargo run --release -p megi-test-harness -- --summary`; para un fixture,
+   `cargo run --release -p cruor-test-harness -- --summary`; para un fixture,
    el filtro equivalente o el test de integración `wpt_runner`.
 3. **Salida literal** del subtest (nombre, estado y mensaje), sin recortar el
    mensaje de aserción.

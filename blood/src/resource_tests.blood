@@ -1,0 +1,152 @@
+namespace cruor
+
+// Unit tests for resource.blood: base64/percent decoding, data: URIs and
+// reference resolution.
+
+fn expect_bytes(got: Vec<u8>, want: [u8]) {
+    assert got.len() == want.len()
+    let i: u64 = 0
+    while i < want.len() {
+        assert got[i] == want[i]
+        i += 1
+    }
+}
+
+// Percent-encodes every byte, the inverse of percent_decode. Shared by the
+// resource test files to build data: URIs out of generated images.
+fn percent_encode(bytes: Vec<u8>) -> str {
+    let digits = "0123456789ABCDEF"
+    let out = ""
+    for b in bytes {
+        out.push("%")
+        let hi = (b / 16).to_u64()
+        let lo = (b % 16).to_u64()
+        out.push(digits[hi..hi + 1])
+        out.push(digits[lo..lo + 1])
+    }
+    out
+}
+
+test "base64 decodes standard input" {
+    expect_bytes(base64_decode("aGVsbG8="), b"hello")
+    expect_bytes(base64_decode("SGVsbG8sIFdvcmxkIQ=="), b"Hello, World!")
+}
+
+test "base64 tolerates missing padding, whitespace and junk" {
+    expect_bytes(base64_decode("aGVsbG8"), b"hello")
+    expect_bytes(base64_decode("aG Vs\nbG8="), b"hello")
+    expect_bytes(base64_decode("aGVsbG8=="), b"hello")
+    let junk = base64_decode("!!!!")
+    assert junk.len() == 0
+    let empty = base64_decode("")
+    assert empty.len() == 0
+}
+
+test "percent decoding keeps malformed escapes literal" {
+    expect_bytes(percent_decode("a%20b"), b"a b")
+    expect_bytes(percent_decode("%2F%2f"), b"//")
+    expect_bytes(percent_decode("%zz"), b"%zz")
+    expect_bytes(percent_decode("100%"), b"100%")
+    expect_bytes(percent_decode("%4"), b"%4")
+    expect_bytes(percent_decode(""), b"")
+    // Multi-byte UTF-8 comes back as raw bytes.
+    expect_bytes(percent_decode("%C3%A9"), b"\xC3\xA9")
+}
+
+test "data uri payloads decode" {
+    assert data_uri_text("data:text/css,body%7Bcolor%3Ared%7D") == "body{color:red}"
+    let png = data_uri_bytes("data:image/png;base64,iVBORw0KGgo=")
+    assert png.len() == 8
+    assert png[0] == 137
+    assert png[1] == 80
+    assert png[2] == 78
+    assert png[3] == 71
+    let bad = data_uri_bytes("data:image/png;base64,!!!!")
+    assert bad.len() == 0
+    let no_comma = data_uri_bytes("data:text/css")
+    assert no_comma.len() == 0
+    let not_data = data_uri_bytes("style.css")
+    assert not_data.len() == 0
+    // Invalid UTF-8 text payload: no trap, empty text.
+    assert data_uri_text("data:text/css,%FF").len() == 0
+    assert data_uri_text("not-a-data-uri") == ""
+}
+
+test "paths resolve against the document directory" {
+    assert dir_name("a/b/page.html") == "a/b"
+    assert dir_name("page.html") == ""
+    assert dir_name("/x.html") == "/"
+    assert dir_name("a/b/") == "a/b"
+    assert normalize_path("a/./b/../c") == "a/c"
+    assert normalize_path("/a//b/") == "/a/b"
+    assert normalize_path("../x") == "../x"
+    assert normalize_path("../a/../x") == "../x"
+    assert normalize_path("") == ""
+}
+
+test "references join, normalize and reject remotes" {
+    assert resolve_ref("pages", "style.css") == "pages/style.css"
+    assert resolve_ref("pages", "../x.css") == "x.css"
+    assert resolve_ref("", "x.css") == "x.css"
+    assert resolve_ref("pages", "/abs/x.css") == ""
+    assert resolve_ref("pages", "https://example.com/x.css") == ""
+    assert resolve_ref("pages", "//cdn/x.css") == ""
+    assert resolve_ref("pages", "x.css?v=2#frag") == "pages/x.css"
+    assert resolve_ref("pages", "file:///tmp/x.css") == ""
+    assert resolve_ref("pages", "data:text/css,p%7B%7D").starts_with("data:")
+    assert resolve_ref("pages", "").len() == 0
+}
+
+test "effective base honours the first base element" {
+    let d = Dom.new()
+    let root = d.add(.Document, "", NO_PARENT)
+    let head = d.add(.Element, "head", root)
+    assert effective_base(d, "site/page.html") == "site"
+    let b = d.add(.Element, "base", head)
+    d.set_attr(b, "href", "assets/")
+    assert effective_base(d, "site/page.html") == "site/assets"
+    let b2 = d.add(.Element, "base", head)
+    d.set_attr(b2, "href", "ignored/")
+    assert effective_base(d, "site/page.html") == "site/assets"
+}
+
+test "load_text reads data uris and local files" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.write("a.css", std.bytes.of_str("p { color: red }"))?
+        assert load_text("", "a.css") == "p { color: red }"
+        assert load_text("", "data:text/css,p%7B%7D") == "p{}"
+        assert load_text("", "missing.css") == ""
+    }
+}
+
+test "load_image decodes a local png and rejects junk" {
+    provide { std.sys.MemFs } {
+        let src = Canvas.new(2, 2)
+        src.fill_rect(0, 0, 2, 2, Color.hex(0x112233))
+        std.sys.Fs.write("x.png", encode_png(2, 2, src.view()))?
+        let img = load_image("", "x.png")
+        assert Image.width(img) == 2
+        assert Image.height(img) == 2
+        let uri = "data:image/png,"
+        uri.push(percent_encode(encode_png(2, 2, src.view())))
+        let from_uri = load_image("", uri)
+        assert Image.width(from_uri) == 2
+        assert Image.height(from_uri) == 2
+        let broken = load_image("", "data:image/png;base64,!!!")
+        assert Image.width(broken) == 0
+        let missing = load_image("", "nope.png")
+        assert Image.width(missing) == 0
+    }
+}
+
+test "long base64 png decodes from a data uri" {
+    let uri = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAADwAAAAeCAYAAABwmH1PAAAAYElEQVR4nOXWQQ2AMADAwFIhiJgYtKCNB0rmBUwQIOkp6LPLus+LB53Hxp9JjMRIjMRIjMRIjMRIzDLHePS0/k5iJEZiJEZiJEZiJEZiJEZiJEZiJEZiJEZiJMavA952A/a0BrkEuFMoAAAAAElFTkSuQmCC"
+    let bytes = data_uri_bytes(uri)
+    assert bytes.len() == 153
+    assert bytes[0] == 137
+    provide { std.sys.MemFs } {
+        let img = load_image("", uri)
+        assert Image.width(img) == 60
+        assert Image.height(img) == 30
+    }
+}

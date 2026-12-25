@@ -1,0 +1,256 @@
+namespace cruor
+
+// Block and inline layout, arena based. Every box stores absolute border-box
+// coordinates; text boxes are positioned runs produced by inline layout.
+
+pub struct Token { text: str, style: Style }
+
+pub struct LayoutBox {
+    node: u64,
+    block: bool,
+    x: u64,
+    y: u64,
+    width: u64,
+    height: u64,
+    style: Style,
+    text: str,
+    children: Vec<u64>,
+}
+
+pub struct Layout { boxes: Vec<LayoutBox>, root: u64 }
+
+pub fn Layout.new() -> Layout {
+    let boxes: Vec<LayoutBox> = []
+    Layout { boxes, root: 0 }
+}
+
+fn add_box(mut l: Layout, node: u64, block: bool, x: u64, y: u64, w: u64, h: u64, style: Style, text: str) -> u64 {
+    let id = l.boxes.len()
+    l.boxes.push(LayoutBox { node, block, x, y, width: w, height: h, style, text: text.clone(), children: [] })
+    id
+}
+
+fn add_child(mut l: Layout, parent: u64, child: u64) {
+    l.boxes[parent].children.push(child)
+}
+
+pub fn Layout.height(l: Layout) -> u64 {
+    let max: u64 = 0
+    for b in l.boxes {
+        if b.y + b.height > max {
+            max = b.y + b.height
+        }
+    }
+    max + 8
+}
+
+pub fn Layout.box_count(l: Layout) -> u64 {
+    l.boxes.len()
+}
+
+pub fn Layout.root(l: Layout) -> u64 {
+    l.root
+}
+
+pub fn Layout.is_block(l: Layout, i: u64) -> bool {
+    l.boxes[i].block
+}
+
+pub fn Layout.text_at(l: Layout, i: u64) -> str {
+    l.boxes[i].text.clone()
+}
+
+pub fn Layout.x(l: Layout, i: u64) -> u64 { l.boxes[i].x }
+
+pub fn Layout.y(l: Layout, i: u64) -> u64 { l.boxes[i].y }
+
+pub fn Layout.width(l: Layout, i: u64) -> u64 { l.boxes[i].width }
+
+pub fn Layout.height_at(l: Layout, i: u64) -> u64 { l.boxes[i].height }
+
+fn is_block_level(s: Style) -> bool {
+    s.display == .Block || s.display == .ListItem
+}
+
+fn push_space(mut tokens: Vec<Token>, style: Style) {
+    if tokens.len() > 0 {
+        let last = tokens[tokens.len() - 1]
+        if last.text != " " {
+            tokens.push(Token { text: " ", style })
+        }
+    }
+}
+
+fn tokenize_text(text: str, style: Style, mut tokens: Vec<Token>) {
+    let flat = text.replace("\n", " ").replace("\t", " ")
+    for part in flat.split(" ") {
+        if part.len() > 0 {
+            tokens.push(Token { text: part.clone(), style })
+            push_space(mut tokens, style)
+        }
+    }
+}
+
+fn collect_tokens(d: Dom, styles: Vec<Style>, node: u64, mut tokens: Vec<Token>) {
+    let st = styles[node]
+    if d.kind(node) == .Text {
+        tokenize_text(d.text(node), st, mut tokens)
+        return
+    }
+    if d.tag(node) == "br" {
+        tokens.push(Token { text: "\n", style: st })
+        return
+    }
+    for i in 0..d.child_count(node) {
+        collect_tokens(d, styles, d.child(node, i), mut tokens)
+    }
+}
+
+fn align_shift(align: TextAlign, max_w: u64, line_w: u64) -> u64 {
+    if line_w >= max_w {
+        0
+    } else if align == .Center {
+        (max_w - line_w) / 2
+    } else if align == .Right {
+        max_w - line_w
+    } else {
+        0
+    }
+}
+
+fn layout_lines(mut l: Layout, parent_box: u64, tokens: Vec<Token>, x: u64, mut y: u64, max_w: u64, align: TextAlign) -> u64 {
+    let limit = if max_w == 0 { 1 } else { max_w }
+    let line_start = l.boxes.len()
+    let cur_x = x
+    let line_h: u64 = 0
+    for t in tokens {
+        let h = t.style.line_h()
+        if t.text == "\n" {
+            let shift = align_shift(align, limit, cur_x - x)
+            for idx in line_start..l.boxes.len() {
+                l.boxes[idx].x += shift
+            }
+            y += line_h
+            cur_x = x
+            line_h = 0
+            continue
+        }
+        let w = text_width(t.text, t.style.font_size)
+        if t.text == " " && cur_x == x {
+            continue
+        }
+        if cur_x + w > x + limit && cur_x > x {
+            let shift = align_shift(align, limit, cur_x - x)
+            for idx in line_start..l.boxes.len() {
+                l.boxes[idx].x += shift
+            }
+            y += line_h
+            cur_x = x
+            line_h = 0
+            if t.text == " " {
+                continue
+            }
+        }
+        let id = add_box(mut l, 0, false, cur_x, y, w, h, t.style, t.text)
+        add_child(mut l, parent_box, id)
+        cur_x += w
+        if h > line_h {
+            line_h = h
+        }
+    }
+    y + line_h
+}
+
+fn layout_children(mut l: Layout, d: Dom, styles: Vec<Style>, node: u64, parent_box: u64, x: u64, mut y: u64, w: u64) -> u64 {
+    let n = d.child_count(node)
+    let i: u64 = 0
+    while i < n {
+        let child = d.child(node, i)
+        let cst = styles[child]
+        if cst.display == .None {
+            i += 1
+            continue
+        }
+        if is_block_level(cst) {
+            y = layout_node(mut l, d, styles, child, parent_box, x, mut y, w)
+            i += 1
+        } else {
+            let tokens: Vec<Token> = []
+            let j = i
+            while j < n {
+                let c = d.child(node, j)
+                let s = styles[c]
+                if s.display == .None {
+                    j += 1
+                    continue
+                }
+                if is_block_level(s) {
+                    break
+                }
+                collect_tokens(d, styles, c, mut tokens)
+                j += 1
+            }
+            y = layout_lines(mut l, parent_box, tokens, x, mut y, w, styles[node].text_align)
+            i = j
+        }
+    }
+    y
+}
+
+fn layout_node(mut l: Layout, d: Dom, styles: Vec<Style>, node: u64, parent_box: u64, x: u64, mut y: u64, cb_width: u64) -> u64 {
+    let st = styles[node]
+    if st.display == .None {
+        return y
+    }
+    if !is_block_level(st) {
+        let tokens: Vec<Token> = []
+        collect_tokens(d, styles, node, mut tokens)
+        return layout_lines(mut l, parent_box, tokens, x, mut y, cb_width, st.text_align)
+    }
+
+    let bx = x + st.margin.left
+    let by = y + st.margin.top
+    let content_w = cb_width
+    let chrome = st.margin.horizontal() + st.padding.horizontal() + st.border.horizontal()
+    if chrome < cb_width {
+        content_w = cb_width - chrome
+    }
+    if st.width > 0 {
+        content_w = st.width
+    }
+    if st.max_width > 0 && content_w > st.max_width {
+        content_w = st.max_width
+    }
+    let content_x = bx + st.border.left + st.padding.left
+    let content_top = by + st.border.top + st.padding.top
+    let border_w = content_w + st.padding.horizontal() + st.border.horizontal()
+
+    let idx = add_box(mut l, node, true, bx, by, border_w, 0, st, "")
+    add_child(mut l, parent_box, idx)
+    let inner_y: u64 = content_top
+    let content_y = layout_children(mut l, d, styles, node, idx, content_x, mut inner_y, content_w)
+    let content_h = content_y - content_top
+    let border_h = content_h + st.padding.vertical() + st.border.vertical()
+    if st.height > 0 {
+        border_h = st.height + st.padding.vertical() + st.border.vertical()
+    }
+    l.boxes[idx].height = border_h
+
+    if st.display == .ListItem {
+        let marker = add_box(mut l, 0, false, content_x - 16, content_top, 8, st.line_h(), st, "\u{2022}")
+        add_child(mut l, idx, marker)
+    }
+
+    by + border_h + st.margin.bottom
+}
+
+pub fn layout(d: Dom, styles: Vec<Style>, viewport: u64) -> Layout {
+    let l = Layout.new()
+    let root_style = Style.default()
+    let root = add_box(mut l, 0, true, 0, 0, viewport, 0, root_style, "")
+    l.root = root
+    let start_y: u64 = 0
+    let h = layout_children(mut l, d, styles, 0, root, 0, mut start_y, viewport)
+    l.boxes[root].height = h
+    l
+}

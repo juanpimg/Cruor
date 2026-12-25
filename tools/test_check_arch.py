@@ -60,7 +60,7 @@ class TestCheckArchPredicates(unittest.TestCase):
         # #1763: a fully qualified call in an expression is an import edge
         # even though it does not start with `use`.
         edges = check_arch.qualified_edges(
-            "let out = megi_render::render_url(url, &opts);", {"render"}
+            "let out = cruor_render::render_url(url, &opts);", {"render"}
         )
         self.assertEqual(edges, {"render"})
 
@@ -155,8 +155,8 @@ class TestCheckArchPredicates(unittest.TestCase):
             "cargo check --workspace --all-targets --locked",
             "cargo check --workspace --no-default-features --locked",
             "cargo test --workspace --locked",
-            "cargo test -p megi-webview --no-default-features --locked",
-            "cargo run --release -p megi-test-harness -- --summary",
+            "cargo test -p cruor-webview --no-default-features --locked",
+            "cargo run --release -p cruor-test-harness -- --summary",
             "check_arch.py",
             "check_docs_links.py",
             "update_progress.py --check",
@@ -189,7 +189,7 @@ class TestAliasedCrateImports(unittest.TestCase):
             (root / "Cargo.toml").write_text(
                 '[workspace]\nmembers = ["crates/html", "crates/render"]\n'
             )
-            for member, package in (("html", "megi-html"), ("render", "megi-render")):
+            for member, package in (("html", "cruor-html"), ("render", "cruor-render")):
                 crate = root / "crates" / member
                 (crate / "src").mkdir(parents=True)
                 (crate / "Cargo.toml").write_text(f'[package]\nname = "{package}"\n')
@@ -204,14 +204,14 @@ class TestAliasedCrateImports(unittest.TestCase):
                 check_arch.ROOT, check_arch.BASELINE_PATH = old_root, old_baseline
 
     def test_aliased_use_is_counted_as_forbidden_edge(self):
-        violations, _ = self._scan_with_alias("use megi_render as r;")
+        violations, _ = self._scan_with_alias("use cruor_render as r;")
         self.assertTrue(
             any("forbidden edge: html -> render" in v for v in violations),
             f"aliased import not reported: {violations}",
         )
 
     def test_pub_crate_aliased_use_is_counted_as_forbidden_edge(self):
-        violations, _ = self._scan_with_alias("pub(crate) use megi_render as r;")
+        violations, _ = self._scan_with_alias("pub(crate) use cruor_render as r;")
         self.assertTrue(
             any("forbidden edge: html -> render" in v for v in violations),
             f"pub(crate) aliased import not reported: {violations}",
@@ -234,7 +234,7 @@ class TestOversizedTestFiles(unittest.TestCase):
             crate = root / "crates" / "dummy"
             (crate / "src").mkdir(parents=True)
             (crate / "tests").mkdir()
-            (crate / "Cargo.toml").write_text('[package]\nname = "megi-dummy"\n')
+            (crate / "Cargo.toml").write_text('[package]\nname = "cruor-dummy"\n')
             (crate / "src" / "lib.rs").write_text("// src\n")
             (crate / "tests" / "big.rs").write_text("fn x() {}\n" * 501)
             old_root = check_arch.ROOT

@@ -20,8 +20,8 @@
 #   * Invalid shard values (SHARD_COUNT=0, SHARD_INDEX=-1) are rejected before the
 #     modulo arithmetic that selects the subset.
 #   * `cargo +nightly fuzz` is required (sanitizer instrumentation).
-#   * Boa-backed targets (`js_eval`, `js_module`) run with `-detect_leaks=0`:
-#     Boa keeps a process-lifetime allocation alive, so leak detection reports a
+#   * JS-engine targets (`js_eval`, `js_module`) run with `-detect_leaks=0`:
+#     a constant process-lifetime allocation stays alive, so leak detection reports a
 #     constant false positive (same reason as the nightly workflow).
 #   * A campaign that finds anything exits non-zero and leaves the input under
 #     `$OUT/crashes/<target>/`, which is what the triage steps in docs/FUZZING.md

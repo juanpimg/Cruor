@@ -1,0 +1,356 @@
+namespace cruor_svg
+
+// Deterministic SMIL subset: animation element walking, timing and value
+// progress. Ported from crates/svg/src/document/smil.rs.
+
+// True when the subtree contains an animation element.
+fn has_smil(t: XmlDoc, id: u64) -> bool {
+    for child in t.child_elements(id) {
+        let name = t.local_name_lower(child)
+        if name == "animate" || name == "set" || name == "animatetransform" {
+            return true
+        }
+        if has_smil(t, child) {
+            return true
+        }
+    }
+    false
+}
+
+// Applies the deterministic SMIL subset at `svg_time` seconds.
+//
+// Returns None when the document has no animation elements (so the caller
+// keeps the original tree and output stays byte-identical). Supported:
+// `<animate from/to/by dur repeatCount>`, `<set>` and
+// `<animateTransform translate|rotate|scale>`; `begin` must be absent/zero,
+// no event sync. Numeric values interpolate linearly; non-numeric values
+// switch from `from` to `to` at half the duration.
+pub fn apply_smil(t: XmlDoc, svg_time: f32) -> Option<XmlDoc> fails { SvgError } {
+    if !svg_time.is_finite() {
+        return .None
+    }
+    // Skip the full tree clone when there are no animation elements (#629).
+    if !has_smil(t, t.root) {
+        return .None
+    }
+    let out = t.clone()
+    let count = 0
+    let changed = smil_walk(mut out, t.root, f32_max(svg_time, 0.0), mut count)?
+    if changed { .Some(out) } else { .None }
+}
+
+fn smil_walk(mut out: XmlDoc, id: u64, time: f32, mut count: u64) -> bool fails { SvgError } {
+    let changed = false
+    let children = out.child_elements(id)
+    for i in 0..children.len() {
+        let child = children[i]
+        let name = out.local_name_lower(child)
+        if name == "animate" || name == "set" || name == "animatetransform" {
+            count += 1
+            if count > MAX_SMIL_ELEMENTS {
+                fail SvgError.Limit("too many SMIL animation elements")
+            }
+            changed = true
+            // Snapshot the animation element's attributes: the target's
+            // attributes are borrowed mutably below, and Blood (like Rust)
+            // cannot borrow both through the same tree.
+            let anim_attributes = out.nodes[child].attributes.clone()
+            if name == "animatetransform" {
+                apply_animate_transform(anim_attributes, mut out.nodes[id].attributes, time)
+            } else if name == "set" {
+                match (attribute_value(anim_attributes, "attributeName"), attribute_value(anim_attributes, "to")) {
+                    (.Some(attribute), .Some(value)) => {
+                        if begin_allows(anim_attributes, time) {
+                            set_attribute(mut out.nodes[id].attributes, attribute, value)
+                        }
+                    }
+                    _ => {}
+                }
+            } else {
+                let attributes = out.nodes[id].attributes.clone()
+                match (attribute_value(anim_attributes, "attributeName"), animated_value(anim_attributes, attributes, time)) {
+                    (.Some(attribute), .Some(value)) => {
+                        set_attribute(mut out.nodes[id].attributes, attribute, value)
+                    }
+                    _ => {}
+                }
+            }
+            continue
+        }
+        let nested = smil_walk(mut out, child, time, mut count)?
+        if nested {
+            changed = true
+        }
+    }
+    changed
+}
+
+pub fn set_attribute(mut attributes: Vec<(str, str)>, name: str, value: str) {
+    for i in 0..attributes.len() {
+        if eq_ignore_ascii_case(attributes[i].0, name) {
+            attributes[i].1 = value.clone()
+            return
+        }
+    }
+    attributes.push((name.clone(), value.clone()))
+}
+
+pub fn attribute_value(attributes: Vec<(str, str)>, name: str) -> Option<str> {
+    for i in 0..attributes.len() {
+        if eq_ignore_ascii_case(attributes[i].0, name) {
+            return .Some(attributes[i].1.clone())
+        }
+    }
+    .None
+}
+
+fn parse_clock(value: Option<str>) -> Option<f32> {
+    let raw = match value {
+        .Some(value) => value.trim(),
+        .None => return .None,
+    }
+    match (try raw.strip_suffix("ms")) {
+        .Ok(ms) => {
+            return match (try std.num.parse_f32(ms.trim())) {
+                .Ok(value) => .Some(value / 1000.0),
+                .Err(_) => .None,
+            }
+        }
+        .Err(_) => {}
+    }
+    match (try raw.strip_suffix('s')) {
+        .Ok(seconds) => {
+            return match (try std.num.parse_f32(seconds.trim())) {
+                .Ok(value) => .Some(value),
+                .Err(_) => .None,
+            }
+        }
+        .Err(_) => {}
+    }
+    match (try std.num.parse_f32(raw)) {
+        .Ok(value) => .Some(value),
+        .Err(_) => .None,
+    }
+}
+
+fn begin_allows(attributes: Vec<(str, str)>, time: f32) -> bool {
+    let begin = match parse_clock(attribute_value(attributes.clone(), "begin")) {
+        .Some(value) => value,
+        .None => 0.0,
+    }
+    begin <= time
+}
+
+pub fn animation_fraction(attributes: Vec<(str, str)>, time: f32) -> Option<f32> {
+    if !begin_allows(attributes.clone(), time) {
+        return .None
+    }
+    let duration = match parse_clock(attribute_value(attributes.clone(), "dur")) { .Some(value) => value, .None => return .None }
+    if !duration.is_finite() || duration <= 0.0 {
+        return .None
+    }
+    let begin = match parse_clock(attribute_value(attributes.clone(), "begin")) {
+        .Some(value) => value,
+        .None => 0.0,
+    }
+    let elapsed = time - begin
+    let repeats: Option<f32> = match attribute_value(attributes, "repeatCount") {
+        .Some(raw) => {
+            let value = raw.trim()
+            if eq_ignore_ascii_case(value, "indefinite") {
+                .None
+            } else {
+                match (try std.num.parse_f32(value)) {
+                    .Ok(parsed) => .Some(parsed),
+                    .Err(_) => .None,
+                }
+            }
+        }
+        .None => .None,
+    }
+    match repeats {
+        .Some(count) => {
+            if count.is_finite() && count >= 0.0 {
+                if count == 0.0 {
+                    return .None
+                }
+                if elapsed >= duration * count {
+                    return .Some(1.0)
+                }
+            }
+        }
+        .None => {}
+    }
+    .Some((elapsed % duration) / duration)
+}
+
+pub fn smil_numbers(raw: str) -> Vec<f32> {
+    let out: Vec<f32> = []
+    for part in split_on_bytes(raw, " ,\t\n") {
+        match (try std.num.parse_f32(part.trim())) {
+            .Ok(value) => {
+                if value.is_finite() {
+                    out.push(value)
+                }
+            }
+            .Err(_) => {}
+        }
+        if out.len() >= 1024 {
+            break
+        }
+    }
+    out
+}
+
+@derive(Copy, Eq)
+pub enum CalcMode {
+    Linear,
+    Discrete,
+    Spline,
+}
+
+pub fn calc_mode(attributes: Vec<(str, str)>) -> CalcMode {
+    match attribute_value(attributes, "calcMode") {
+        .Some(raw) => {
+            let value = ascii_lower(raw.trim())
+            if value == "discrete" {
+                .Discrete
+            } else if value == "spline" {
+                .Spline
+            } else {
+                .Linear
+            }
+        }
+        .None => .Linear,
+    }
+}
+
+fn key_times(attributes: Vec<(str, str)>) -> Option<Vec<f32>> {
+    let raw = match attribute_value(attributes, "keyTimes") {
+        .Some(raw) => raw,
+        .None => return .None,
+    }
+    let parts = raw.split(";")
+    if parts.len() > MAX_SMIL_LIST_ENTRIES {
+        return .None
+    }
+    let times: Vec<f32> = []
+    for part in parts {
+        match (try std.num.parse_f32(part.trim())) {
+            .Ok(value) => {
+                if value.is_finite() && value >= 0.0 && value <= 1.0 {
+                    times.push(value)
+                }
+            }
+            .Err(_) => {}
+        }
+    }
+    if times.len() < 2 {
+        return .None
+    }
+    for i in 1..times.len() {
+        if times[i - 1] > times[i] {
+            return .None
+        }
+    }
+    .Some(times)
+}
+
+fn key_splines(attributes: Vec<(str, str)>) -> Vec<[f32; 4]> {
+    let raw = match attribute_value(attributes, "keySplines") {
+        .Some(raw) => raw,
+        .None => return [],
+    }
+    let parts = raw.split(";")
+    if parts.len() > MAX_SMIL_LIST_ENTRIES {
+        return []
+    }
+    let out: Vec<[f32; 4]> = []
+    for part in parts {
+        let values: Vec<f32> = []
+        for piece in split_on_bytes(part, " ,\t") {
+            match (try std.num.parse_f32(piece.trim())) {
+                .Ok(value) => {
+                    if value.is_finite() {
+                        values.push(value)
+                    }
+                }
+                .Err(_) => {}
+            }
+        }
+        if values.len() == 4 {
+            out.push([values[0], values[1], values[2], values[3]])
+        }
+    }
+    out
+}
+
+fn cubic_ease(x: f32, spline: [f32; 4]) -> f32 {
+    let x1 = spline[0]
+    let y1 = spline[1]
+    let x2 = spline[2]
+    let y2 = spline[3]
+    let low = 0.0f32
+    let high = 1.0f32
+    for _ in 0..24 {
+        let mid = (low + high) * 0.5
+        if cubic_sample(mid, x1, x2) < x {
+            low = mid
+        } else {
+            high = mid
+        }
+    }
+    f32_clamp(cubic_sample((low + high) * 0.5, y1, y2), 0.0, 1.0)
+}
+
+fn cubic_sample(tt: f32, p1: f32, p2: f32) -> f32 {
+    let mt = 1.0 - tt
+    3.0 * mt * mt * tt * p1 + 3.0 * mt * tt * tt * p2 + tt * tt * tt
+}
+
+pub fn values_progress(
+    attributes: Vec<(str, str)>,
+    fraction: f32,
+    count: u64,
+) -> Option<(u64, f32)> {
+    if count < 2 {
+        return .None
+    }
+    let times = match key_times(attributes.clone()) {
+        .Some(times) => times,
+        .None => {
+            let generated: Vec<f32> = []
+            for index in 0..count {
+                generated.push(index.to_f32() / (count - 1).to_f32())
+            }
+            generated
+        }
+    }
+    if times.len() != count {
+        return .None
+    }
+    let mode = calc_mode(attributes.clone())
+    let splines = key_splines(attributes)
+    let index = count - 1
+    for candidate in 0..count - 1 {
+        if fraction >= times[candidate] && fraction <= times[candidate + 1] {
+            index = candidate
+            break
+        }
+    }
+    if index >= count - 1 {
+        return .Some((count - 1, 1.0))
+    }
+    let span = f32_max(times[index + 1] - times[index], 1e-6)
+    let local = f32_clamp((fraction - times[index]) / span, 0.0, 1.0)
+    match mode {
+        .Discrete => .Some((index, 0.0)),
+        .Spline => {
+            if index < splines.len() {
+                local = cubic_ease(local, splines[index])
+            }
+            .Some((index, local))
+        }
+        .Linear => .Some((index, local)),
+    }
+}

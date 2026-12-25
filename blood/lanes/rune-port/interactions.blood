@@ -1,0 +1,174 @@
+namespace cruor_rune
+
+// Short press ripples and focus-ring fades, kept on the shell's frame clock.
+//
+// Ported from `crates/cruor-rune/src/state/interactions.rs`. The oracle keys
+// both maps by `&'static str` control keys; Blood has no references, so every
+// key is an owned `str` and the maps are small vectors with explicit lookup.
+
+// How long a press ripple lasts, in seconds (200 ms plus a short settle).
+pub const RIPPLE_SECONDS: f64 = 0.25
+// How long the custom focus ring takes to fade in.
+pub const FOCUS_FADE_SECONDS: f64 = 0.1
+
+// Live interactions plus the frame clock they age against.
+@derive(Eq)
+pub struct InteractionClock {
+    pub clock: f64,
+    // (key, x, y, started)
+    ripples: Vec<(str, f32, f32, f64)>,
+    // (key, started)
+    focus_rings: Vec<(str, f64)>,
+}
+
+pub fn InteractionClock.new() -> InteractionClock {
+    InteractionClock { clock: 0.0, ripples: [], focus_rings: [] }
+}
+
+pub fn InteractionClock.default() -> InteractionClock {
+    InteractionClock.new()
+}
+
+priv fn index_of_key_ripple(items: Vec<(str, f32, f32, f64)>, key: str) -> Option<u64> {
+    let i: u64 = 0
+    while i < items.len() {
+        if items[i].0 == key {
+            return .Some(i)
+        }
+        i += 1
+    }
+    return .None
+}
+
+priv fn index_of_key_ring(items: Vec<(str, f64)>, key: str) -> Option<u64> {
+    let i: u64 = 0
+    while i < items.len() {
+        if items[i].0 == key {
+            return .Some(i)
+        }
+        i += 1
+    }
+    return .None
+}
+
+priv fn clamp_f64(value: f64, lo: f64, hi: f64) -> f64 {
+    if value < lo {
+        lo
+    } else if value > hi {
+        hi
+    } else {
+        value
+    }
+}
+
+// Starts (or restarts) a ripple at the press point of `key`.
+pub fn InteractionClock.start_ripple(mut c: InteractionClock, key: str, x: f32, y: f32) {
+    match index_of_key_ripple(c.ripples.clone(), key.clone()) {
+        .Some(pos) => c.ripples[pos] = (key.clone(), x, y, c.clock),
+        .None => c.ripples.push((key.clone(), x, y, c.clock)),
+    }
+}
+
+// Starts (or restarts) the focus ring of `key`.
+pub fn InteractionClock.start_focus_ring(mut c: InteractionClock, key: str) {
+    match index_of_key_ring(c.focus_rings.clone(), key.clone()) {
+        .Some(pos) => c.focus_rings[pos] = (key.clone(), c.clock),
+        .None => c.focus_rings.push((key.clone(), c.clock)),
+    }
+}
+
+// Advances the clock and drops finished interactions. Returns true while
+// anything is still alive (the shell keeps drawing).
+pub fn InteractionClock.tick(mut c: InteractionClock, clock: f64) -> bool {
+    c.clock = clock
+    let before = c.ripples.len() + c.focus_rings.len()
+    let live_ripples: Vec<(str, f32, f32, f64)> = []
+    for item in c.ripples.clone() {
+        if clock - item.3 < RIPPLE_SECONDS {
+            live_ripples.push(item.clone())
+        }
+    }
+    c.ripples = move live_ripples
+    let live_rings: Vec<(str, f64)> = []
+    for item in c.focus_rings.clone() {
+        if clock - item.1 < FOCUS_FADE_SECONDS {
+            live_rings.push(item.clone())
+        }
+    }
+    c.focus_rings = move live_rings
+    let after = c.ripples.len() + c.focus_rings.len()
+    before != after || after > 0
+}
+
+// (x, y, progress) for the control's live ripple, progress in 0..=1.
+pub fn InteractionClock.ripple(c: InteractionClock, key: str) -> Option<(f32, f32, f32)> {
+    match index_of_key_ripple(c.ripples.clone(), key) {
+        .Some(pos) => {
+            let item = c.ripples[pos].clone()
+            let age = clamp_f64(c.clock - item.3, 0.0, RIPPLE_SECONDS)
+            .Some((item.1, item.2, (age / RIPPLE_SECONDS).to_f32()))
+        }
+        .None => .None,
+    }
+}
+
+// Opacity of the control's focus ring while it fades in.
+pub fn InteractionClock.focus_fade(c: InteractionClock, key: str) -> Option<f32> {
+    match index_of_key_ring(c.focus_rings.clone(), key) {
+        .Some(pos) => {
+            let started = c.focus_rings[pos].1
+            let age = clamp_f64(c.clock - started, 0.0, FOCUS_FADE_SECONDS)
+            .Some((age / FOCUS_FADE_SECONDS).to_f32())
+        }
+        .None => .None,
+    }
+}
+
+test "a ripple lives a quarter second and reports progress" {
+    let c = InteractionClock.new()
+    assert InteractionClock.ripple(c, "reload") == .None
+    InteractionClock.start_ripple(mut c, "reload", 15.0, 15.0)
+    assert InteractionClock.tick(mut c, 0.1)
+    match InteractionClock.ripple(c, "reload") {
+        .Some((x, y, progress)) => {
+            assert x == 15.0 && y == 15.0
+            assert std.f32.abs(progress - 0.4) < 0.0001
+        }
+        .None => assert false,
+    }
+    assert !InteractionClock.tick(mut c, RIPPLE_SECONDS)
+    assert InteractionClock.ripple(c, "reload") == .None
+}
+
+test "restarting a ripple replaces it" {
+    let c = InteractionClock.new()
+    InteractionClock.start_ripple(mut c, "menu", 1.0, 2.0)
+    assert InteractionClock.tick(mut c, 0.2)
+    InteractionClock.start_ripple(mut c, "menu", 5.0, 6.0)
+    match InteractionClock.ripple(c, "menu") {
+        .Some((x, y, progress)) => {
+            assert x == 5.0 && y == 6.0
+            assert progress == 0.0
+        }
+        .None => assert false,
+    }
+}
+
+test "focus rings fade in ten milliseconds" {
+    let c = InteractionClock.new()
+    assert InteractionClock.focus_fade(c, "reload") == .None
+    InteractionClock.start_focus_ring(mut c, "reload")
+    assert InteractionClock.tick(mut c, 0.05)
+    match InteractionClock.focus_fade(c, "reload") {
+        .Some(fade) => assert std.f32.abs(fade - 0.5) < 0.0001,
+        .None => assert false,
+    }
+    assert !InteractionClock.tick(mut c, 0.2)
+    assert InteractionClock.focus_fade(c, "reload") == .None
+}
+
+test "ticking an empty clock reports nothing to draw" {
+    let c = InteractionClock.new()
+    assert !InteractionClock.tick(mut c, 1.0)
+    assert c.clock == 1.0
+}

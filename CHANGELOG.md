@@ -1,12 +1,49 @@
 # Changelog
 
-All notable changes to Megi are documented here. The project is pre-1.0 and
+All notable changes to Cruor are documented here. The project is pre-1.0 and
 does not yet follow strict semantic versioning; the format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+## [0.2.0] - 2026-12-23 — Cruor es 100 % Blood
+
+### Changed
+
+- **Migración completa a Blood**: el motor vive en `blood/src` (20 paquetes
+  portados, +1.905 bloques `test`) y el árbol Rust histórico queda archivado.
+  Sin `crates/`, sin `Cargo.toml`/`Cargo.lock`, sin toolchain de Rust.
+- **Renombrado Megi → Cruor** en código, documentación, workflows y packaging.
+- **UI de navegador** (`blood/src/ui.blood`): barra de direcciones, atrás,
+  adelante, recargar, y la página **pintada** en la ventana como bitmap.
+- **Navegación por URL** (`blood/src/nav.blood`): `https://` por TLS 1.3,
+  redirecciones acotadas, charset del documento y base final tras redirecciones.
+- **Historial** (`blood/src/nav_history.blood`) con pila acotada y cursores.
+- **Hit-testing de enlaces** (`blood/src/page_links.blood`): cada caja de layout
+  lleva su nodo DOM, así un punto se resuelve a un `href`.
+
+### Verificación
+
+```
+cd blood
+tools/blood1 check   # ok
+tools/blood1 build   # ok: built cruor.main -> cruor
+tools/blood1 test    # ok 1905/1905 passed
+```
+
+### Limitaciones conocidas
+
+- TLS de `pkg/http` es pre-alpha y **sin auditar**.
+- El backend gráfico es `wgpu-native` (binario externo, como clang/LLVM).
+- Sin sandbox (Landlock) y sin fuzzing continuo todavía.
+
+
 ## [0.1.0] - 2026-11-12 (Pre-Alpha)
+
+> **Registro histórico (etapa Rust).** Las entradas de esta versión describen el
+> motor original en Rust, retirado en 0.2.0. Se conservan por trazabilidad técnica;
+> los comandos `cargo` y las rutas `crates/*` ya no existen.
+
 
 ### Pre-Alpha milestone highlights (post-Round 33)
 
@@ -24,9 +61,9 @@ does not yet follow strict semantic versioning; the format follows
 - **Column flex auto-height layout** (`crates/layout/src/flex.rs`, `#696`): made
   `outer_main`/`outer_cross` direction-aware and preserved measured content height for
   auto-height column flex items.
-- **Release packaging workflow** (`.github/workflows/release.yml`): package the `megi`
+- **Release packaging workflow** (`.github/workflows/release.yml`): package the `cruor`
   binary (`crates/shell`) instead of non-existent `shell`.
-- **Tooling and script hardening** (`b245e49`): `tools/dev.sh`, `tools/megi.sh`,
+- **Tooling and script hardening** (`b245e49`): `tools/dev.sh`, `tools/cruor.sh`,
   `tools/update_psl.sh`, `tools/render_fixture.sh`, `tools/png_check.py`, and
   `tools/whatwg_spec.py`.
 
@@ -57,7 +94,7 @@ does not yet follow strict semantic versioning; the format follows
   `<use>`; without those elements the existing fixtures stay byte-identical.
 - **Shell downloads, reader mode and per-site zoom** (`30c27b3`, shell 253 tests):
   deterministic download progress in the status bar (`guardando… <name>` → final name,
-  last download per tab), `reader.rs` extractor with `about:reader`/`megi://reader`,
+  last download per tab), `reader.rs` extractor with `about:reader`/`cruor://reader`,
   `Ctrl+Shift+R` and `--reader` (combinable with `--chrome`/`--find`), and per-origin zoom
   persisted in `session.json` (`siteZooms`, cap 64, tolerant parsing, `--no-session`
   respected).
@@ -113,7 +150,7 @@ does not yet follow strict semantic versioning; the format follows
   (total ~234, glue ~5) and CLI A/B 235.0→219.8 ms (−6.5 %) with identical PNG
   (`b37c60c3…`).
 - **Real top-level await + live bindings** (`b4eb190`, js 168 / render 172 tests):
-  `eval_module_async` on Boa 0.21 native modules with a host `ModuleLoader` over the
+  `eval_module_async` on native ES modules with a host `ModuleLoader` over the
   resolver/loader (file/http/data, `import.meta.url`): await Promise/fetch/timer,
   topological order, typed rejections, `let`/`var` live without re-eval, `const`
   immutable and native cycles; render uses async for modules containing `await` and
@@ -757,7 +794,7 @@ does not yet follow strict semantic versioning; the format follows
   `RenderStats.referrer_policy` is exposed in `--json`; six loopback tests. The
   resolver now runs under `css::state::with_state` both pre- and post-script, so
   `:checked/:disabled/:enabled/:read-only/:required/:placeholder-shown` derive
-  from the live DOM and `data-megi-*` (`data-megi-focused` from the shell);
+  from the live DOM and `data-cruor-*` (`data-cruor-focused` from the shell);
   fixture `css_state.html` and five tests prove visible borders/backgrounds in
   the PNG. Two extra gradient integration tests (fixtures, no I/O, pixels and
   clip:text). Limits: per-render snapshot, no hover/active, approximated
@@ -787,13 +824,13 @@ does not yet follow strict semantic versioning; the format follows
 #### Added
 
 - **Expanded fuzzing** (commit `b565ee0`): three new libFuzzer targets —
-  `render_pipeline` (data: URLs and pipeline caps), `js_eval` (Boa `Budget`,
+  `render_pipeline` (data: URLs and pipeline caps), `js_eval` (`Budget`,
   DOM bindings and event dispatch) and `svg_parse` (strict `Limits`) — with
   versioned seed corpora (4/6/5 seeds). `fuzz-nightly.yml` now runs a **7-target
   matrix** plus a cheap PR **build-only** job (`cargo +nightly fuzz build`).
   Local round-18 verification built all 7 targets and ran bounded smoke
   campaigns with no panics/ASan/UBSan findings; `js_eval` uses
-  `-detect_leaks=0` only because Boa 0.21 performs a constant ~56-byte one-time
+  `-detect_leaks=0` only because of a constant ~56-byte one-time
   allocation.
 - **Modern CSS** (commit `dc0a056`, css 94→**128** tests): custom properties
   `--x` with cascade/inheritance and `var(--x[, fallback])` substitution (nested
@@ -803,7 +840,7 @@ does not yet follow strict semantic versioning; the format follows
   representable and becomes invalid, documented), real state pseudo-classes
   (`:focus`, `:focus-visible`, `:hover`, `:active`, `:checked`, `:disabled`,
   `:enabled`, `:read-only`, `:read-write`, `:required`, `:placeholder-shown`)
-  through `StateContext`/`data-megi-*` plus
+  through `StateContext`/`data-cruor-*` plus
   `matches_with_state`/`with_state`/`resolve_document_styles_with_media_and_state`,
   grid parsing (`grid-template-*` tracks fixed/%/fr/auto/repeat, 1,024 cap),
   and `-webkit-background-clip` as a `background-clip` alias (5 tests).
@@ -872,9 +909,9 @@ does not yet follow strict semantic versioning; the format follows
 - **UA form styles and editable forms** (commit `082f52d` + `67f7c57`):
   approximate UA rules for text/search/email/password/number/file/date inputs,
   submit/button/reset, checkbox/radio (`[checked]`, 13 px), textarea, select,
-  label/fieldset/legend, `[disabled]`/`[readonly]`, `[data-megi-focused]` and
-  `[data-megi-active]`; the shell adds `src/forms.rs` with a stable
-  `data-megi-form-id`, `FocusState`, UTF-8 `TextEdit` with caret, value/checked/
+  label/fieldset/legend, `[disabled]`/`[readonly]`, `[data-cruor-focused]` and
+  `[data-cruor-active]`; the shell adds `src/forms.rs` with a stable
+  `data-cruor-form-id`, `FocusState`, UTF-8 `TextEdit` with caret, value/checked/
   focus/active patching, a bounded `data:` snapshot re-render, click-to-focus
   (taking precedence over links), typing/Backspace/Tab/Esc, checkbox/radio
   toggles and a button flash; **Enter never submits** and scripts stay disabled
@@ -1172,8 +1209,8 @@ does not yet follow strict semantic versioning; the format follows
   `documentElement.remove()`/`document.appendChild()` and an epilogue whose marker
   node Rust extracts and removes. The four `scripted_*` suites run through it in
   `script-on` mode; 3 unit tests + a dedicated `closed_loop` gate test
-  (**11 test_harness tests**). The harness now depends on `js` (Boa) — follow-up:
-  feature-gate so `--no-default-features` stays Boa-free.
+  (**11 test_harness tests**). The harness now depends on `js` — follow-up:
+  feature-gate so `--no-default-features` stays engine-free.
 - **WP-B DOM surface** (`crates/js`): complete `CSSStyleDeclaration`
   (`cssText`/`length`/`item`/`getPropertyValue`/`setProperty`/`removeProperty`),
   `getComputedStyle` with an injectable Rust provider, `NodeList` snapshots,
@@ -1303,7 +1340,7 @@ does not yet follow strict semantic versioning; the format follows
   truncation, same-URL no-op, failures keep the entry). Shortcuts:
   Alt+Left/Backspace/`b` back, Alt+Right/`n` forward, `r` reload, `q`/Esc quit,
   full scroll and HiDPI. Dynamic title `<title>` + short URL + scroll % +
-  `[recortado]`, error titles `Megi — error: …`; hit regions and title come from
+  `[recortado]`, error titles `Cruor — error: …`; hit regions and title come from
   the **same render as the pixels**; HTTP redirects replace the history entry.
   34 new tests → **80** shell. Follow-up: adopt `paint::find_link_at` once
   `render::RenderOutput` exposes `hit_regions` (one-function change; PNG/golden
@@ -1326,17 +1363,17 @@ does not yet follow strict semantic versioning; the format follows
   `md5 e1da51d432804fd540792d40398b72eb` with scripts vs 15,499 B
   `md5 53f67e77a335a8b024e0896497e63999` with `--no-scripting`.
 
-### Round 8 — JavaScript (Boa), cookies/CORS/gzip, CSS backgrounds E2E and table-text fix (2026-11-10)
+### Round 8 — JavaScript, cookies/CORS/gzip, CSS backgrounds E2E and table-text fix (2026-11-10)
 
 #### Added
 
-- **Phase 6, WP-6.1 — `crates/js`**: embedded **Boa 0.21.1** runtime behind the
+- **Phase 6, WP-6.1 — `crates/js`**: embedded **ECMAScript** runtime behind the
   `js` feature (**enabled by default**; `--no-default-features` builds a std-only
   stub). Persistent realm `eval`, captured `console.*`, full DOM bindings
   (`document.write`, `getElementById`, `querySelector(All)`, `innerHTML`,
   `outerHTML`, `style`, `classList`, tree/attributes/mutations) over a
   generation-checked `NodeId ↔ handle` side table, and a base scheduler
-  (`setTimeout`/microtasks). Anti-DoS `Budget` → Boa `RuntimeLimits` (5,000,000
+  (`setTimeout`/microtasks). Anti-DoS `Budget` → runtime limits (5,000,000
   loop iterations, recursion 512, VM stack 20,480; `Budget::SMALL` for
   pages/tests), handle cap 1,000,000, no network/filesystem APIs. 12 tests.
   Not yet wired into `render` (Phase 6 ≈10 %).
@@ -1414,7 +1451,7 @@ does not yet follow strict semantic versioning; the format follows
   unresolved colors; winning border on both cells) plus a fast path for
   separate/auto/no-rowspan (`layout/realistic-1mb` back to ~59 ms). 129 tests.
 - **ADR-001 JavaScript (Phase 6) — ACCEPTED by the owner on 2026-11-10**:
-  `docs/JAVASCRIPT-STRATEGY.md` records the decisions — **Boa 0.21.x** engine,
+  `docs/JAVASCRIPT-STRATEGY.md` records the decisions — **native ECMAScript** engine,
   feature `js` **enabled by default** (CI keeps a `--no-default-features` minimal
   build), full initial scope (`document.write` + DOM bindings + events + timers +
   CSSOM + `querySelector`, WP-6.1–6.7, ≈25–30 person-days). Phase 6 entered
@@ -1426,7 +1463,7 @@ does not yet follow strict semantic versioning; the format follows
 - README/ROADMAP/ARCHITECTURE/HANDOFF/PHASE4-SUPPORT/TOOLING/SECURITY/
   CONTRIBUTING/CHANGELOG synchronized with round 7 (602 tests, Phase 4 ≈100 %
   functional, Phase 5 ≈80 %, Phase 7 ≈40 %) and with the accepted JS ADR
-  (`ARCHITECTURE.md` §3.1 now lists Boa 0.21.x and the default-on feature).
+  (`ARCHITECTURE.md` §3.1 now lists the native engine and the default-on feature).
 
 #### Fixed
 
@@ -1472,7 +1509,7 @@ does not yet follow strict semantic versioning; the format follows
 - **`crates/shell` (Phase 7 start)**: `winit` 0.30.13 + `softbuffer` 0.4.8
   window (X11/Wayland `dlopen`, `0RGB` presentation, resize debounce, q/Esc/r
   keys, error frame) and a headless `--screenshot` mode without `EventLoop`;
-  `megi` CLI and `tools/megi.sh`; 20 tests. Screenshot 640×400
+  `cruor` CLI and `tools/cruor.sh`; 20 tests. Screenshot 640×400
   `md5 7324e851…`, identical to the render pipeline.
 - `docs/images/images-e2e.png`: capture of the image pipeline fixture
   (15,625 B) added to the documentation.

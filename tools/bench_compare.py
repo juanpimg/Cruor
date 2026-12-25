@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Compare a fresh benchmark run against the committed baseline (#963).
 
-`tools/bench.sh --json` prints one `megi-bench-v1` document per pass. This script
+`tools/bench.sh --json` prints one `cruor-bench-v1` document per pass. This script
 reads one or more such documents (or several passes, in which case it takes the
 median of medians per row) and diffs every row against
 `docs/status/bench-baseline.json`.
@@ -65,10 +65,10 @@ def load_documents(paths: list[Path]) -> list[dict]:
         except (OSError, json.JSONDecodeError) as exc:
             print(f"error: cannot read {path}: {exc}", file=sys.stderr)
             raise SystemExit(2) from exc
-        if not isinstance(data, dict) or data.get("schema") != "megi-bench-v1":
+        if not isinstance(data, dict) or data.get("schema") != "cruor-bench-v1":
             schema = data.get("schema") if isinstance(data, dict) else type(data).__name__
             print(
-                f"error: {path} is not a megi-bench-v1 document (schema={schema!r})",
+                f"error: {path} is not a cruor-bench-v1 document (schema={schema!r})",
                 file=sys.stderr,
             )
             raise SystemExit(2)
@@ -90,7 +90,7 @@ def per_row_medians(documents: list[dict]) -> dict[str, float]:
 
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("actual", nargs="+", type=Path, help="megi-bench-v1 JSON file(s)")
+    parser.add_argument("actual", nargs="+", type=Path, help="cruor-bench-v1 JSON file(s)")
     parser.add_argument(
         "--baseline",
         type=Path,
@@ -130,7 +130,7 @@ def main() -> int:
     except (OSError, json.JSONDecodeError) as exc:
         print(f"error: cannot read baseline {args.baseline}: {exc}", file=sys.stderr)
         return 2
-    if not isinstance(baseline, dict) or baseline.get("schema") != "megi-bench-baseline-v1":
+    if not isinstance(baseline, dict) or baseline.get("schema") != "cruor-bench-baseline-v1":
         print("error: unexpected baseline schema", file=sys.stderr)
         return 2
     validate_rows(baseline, str(args.baseline), "rows")

@@ -1,0 +1,323 @@
+namespace cruor
+
+// Radiance HDR (.hdr, .pic) decoder: RGBE pixels into the engine's Image.
+// Spec: https://radsite.lbl.gov/radiance/refer/Notes/picture_format.html
+//
+// A file is a text header ("#?RADIANCE" or "#?RGBE", KEY=VALUE lines, an empty
+// line, then a resolution line such as "-Y 512 +X 1024") followed by one
+// scanline per row. A scanline is flat RGBE, old-style RLE or new-style RLE.
+// Output is tight RGBA8 rows with the origin at the top-left, the layout Image
+// and Canvas share.
+//
+// Tone map: the linear radiance of a channel is m * 2^(e-136), where m is the
+// RGBE mantissa and e the shared exponent. The display value is that radiance
+// at unit exposure (linear 1.0 maps to 255), clamped to 8 bits:
+//     out = min(m * 2^(e-128), 255)
+// computed with integer shifts (right shifts truncate). No gamma is applied,
+// e = 0 or a tiny exponent gives black, and alpha is always 255.
+
+const hdr_max_pixels: u64 = 16_777_216
+const hdr_min_rle: u64 = 8
+const hdr_max_rle: u64 = 32_767
+
+// One resolution token: its number, axis byte ('X' or 'Y'), sign and the
+// index just past it.
+priv struct HdrAxis { value: u64, axis: u8, negative: bool, next: u64 }
+
+// Parsed resolution: pixel size plus whether columns/rows are stored reversed.
+priv struct HdrSize { width: u64, height: u64, flip_x: bool, flip_y: bool }
+
+priv fn hdr_u8_at(d: [u8], at: u64) -> u8 fails { Bad } {
+    if at >= d.len() { fail Bad { at } }
+    d[at]
+}
+
+// Content end of the line at `pos`, excluding a trailing CR.
+priv fn hdr_line_end(d: [u8], pos: u64) -> u64 {
+    let i = pos
+    while i < d.len() && d[i] != '\n' { i += 1 }
+    if i > pos && d[i - 1] == '\r' { i - 1 } else { i }
+}
+
+// Index just past the line terminator, or d.len() at end of file.
+priv fn hdr_line_next(d: [u8], pos: u64) -> u64 {
+    let i = pos
+    while i < d.len() && d[i] != '\n' { i += 1 }
+    if i < d.len() { i + 1 } else { i }
+}
+
+// True when d[start..end] spells the ASCII string s.
+priv fn hdr_eq(d: [u8], start: u64, end: u64, s: str) -> bool {
+    if end < start || end - start != s.len() { return false }
+    let i: u64 = 0
+    while i < s.len() {
+        if d[start + i] != s.byte(i) { return false }
+        i += 1
+    }
+    true
+}
+
+priv fn hdr_find_eq(d: [u8], start: u64, end: u64) -> u64 {
+    let i = start
+    while i < end && d[i] != '=' { i += 1 }
+    i
+}
+
+priv fn hdr_skip_space(d: [u8], pos: u64, end: u64) -> u64 {
+    let i = pos
+    while i < end && (d[i] == ' ' || d[i] == '\t') { i += 1 }
+    i
+}
+
+// One RGBE channel at unit exposure, clamped to a byte. Shifts stay below 8,
+// so no shift can be out of range.
+priv fn hdr_scale(m: u8, e: u8) -> u8 {
+    if m == 0 { return 0 }
+    let mm = m.to_u64()
+    let ee = e.to_u64()
+    if ee >= 128 {
+        let k = ee - 128
+        if k >= 8 { return 255 }
+        let v = mm << k
+        if v > 255 { 255 } else { v.to_u8() }
+    } else {
+        let k = 128 - ee
+        if k >= 8 { return 0 }
+        (mm >> k).to_u8()
+    }
+}
+
+// Parses one "[+|-]AXIS <number>" token. At least one space must separate the
+// axis from the number, as in the Radiance resolution line.
+priv fn hdr_axis(d: [u8], pos: u64, end: u64) -> HdrAxis fails { Bad } {
+    let i = hdr_skip_space(d, pos, end)
+    if i >= end { fail Bad { at: i } }
+    let negative = false
+    if d[i] == '-' {
+        negative = true
+        i += 1
+    } else if d[i] == '+' {
+        i += 1
+    }
+    if i >= end { fail Bad { at: i } }
+    let axis = d[i]
+    if axis != 'X' && axis != 'Y' { fail Bad { at: i } }
+    i += 1
+    if i >= end || (d[i] != ' ' && d[i] != '\t') { fail Bad { at: i } }
+    i = hdr_skip_space(d, i, end)
+    let n: u64 = 0
+    let digits: u64 = 0
+    while i < end && d[i] >= '0' && d[i] <= '9' {
+        if n > hdr_max_pixels { fail Bad { at: i } }
+        n = n * 10 + (d[i] - '0').to_u64()
+        digits += 1
+        i += 1
+    }
+    if digits == 0 { fail Bad { at: i } }
+    HdrAxis { value: n, axis: axis, negative: negative, next: i }
+}
+
+// Parses "-Y <h> +X <w>" and the other sign/order combinations. A negative Y
+// means top-down rows; a positive Y means bottom-up (flip_y). A negative X
+// means right-to-left columns (flip_x). Dimensions are capped at 16 Mi pixels.
+priv fn hdr_resolution(d: [u8], start: u64, end: u64) -> HdrSize fails { Bad } {
+    let a = hdr_axis(d, start, end)?
+    let b = hdr_axis(d, a.next, end)?
+    if hdr_skip_space(d, b.next, end) != end { fail Bad { at: b.next } }
+    if a.axis == b.axis { fail Bad { at: start } }
+    let w: u64 = 0
+    let h: u64 = 0
+    let fx = false
+    let fy = false
+    if a.axis == 'X' {
+        w = a.value
+        h = b.value
+        fx = a.negative
+        fy = !b.negative
+    } else {
+        w = b.value
+        h = a.value
+        fx = b.negative
+        fy = !a.negative
+    }
+    if w == 0 || h == 0 { fail Bad { at: start } }
+    if w > hdr_max_pixels || h > hdr_max_pixels || w * h > hdr_max_pixels {
+        fail Bad { at: start }
+    }
+    HdrSize { width: w, height: h, flip_x: fx, flip_y: fy }
+}
+
+// A scanline is new-style RLE when it starts with 2 2 hi lo, hi < 128,
+// hi<<8|lo equals the width, and the width is in 8..32767. A matching prefix
+// with the wrong length is an error, as in the Radiance reference.
+priv fn hdr_is_new_rle(d: [u8], pos: u64, w: u64) -> bool fails { Bad } {
+    if w < hdr_min_rle || w > hdr_max_rle { return false }
+    if pos + 4 > d.len() { return false }
+    if d[pos] != 2 || d[pos + 1] != 2 { return false }
+    if (d[pos + 2] & 128) != 0 { return false }
+    if d[pos + 2].to_u64() * 256 + d[pos + 3].to_u64() != w { fail Bad { at: pos + 2 } }
+    true
+}
+
+// New-style RLE body (the 2 2 hi lo header is already consumed): four channel
+// passes, each a sequence of runs (code > 128: code-128 copies of the next
+// byte) and literals (code < 128: that many bytes). Code 0 would loop forever
+// in the reference decoder, so it is rejected.
+priv fn hdr_new_rle(d: [u8], start: u64, w: u64, mut px: Vec<u8>) -> u64 fails { Bad } {
+    let pos = start
+    let ch: u64 = 0
+    while ch < 4 {
+        let x: u64 = 0
+        while x < w {
+            let code = hdr_u8_at(d, pos)?.to_u64()
+            pos += 1
+            if code > 128 {
+                let run = code & 127
+                let val = hdr_u8_at(d, pos)?
+                pos += 1
+                if x + run > w { fail Bad { at: pos - 2 } }
+                let k: u64 = 0
+                while k < run {
+                    px[(x + k) * 4 + ch] = val
+                    k += 1
+                }
+                x += run
+            } else {
+                if code == 0 || x + code > w { fail Bad { at: pos - 1 } }
+                let k: u64 = 0
+                while k < code {
+                    px[(x + k) * 4 + ch] = hdr_u8_at(d, pos)?
+                    pos += 1
+                    k += 1
+                }
+                x += code
+            }
+        }
+        ch += 1
+    }
+    pos
+}
+
+// Old-style RLE and flat scanlines. A pixel (1,1,1,n) repeats the previous
+// pixel n << shift times, shift growing by 8 for each consecutive repeat
+// marker (Radiance color.c oldreadcolrs). A run is clamped to the row instead
+// of writing past it, and a repeat with nothing before it is an error.
+priv fn hdr_old_rle(d: [u8], start: u64, w: u64, mut px: Vec<u8>) -> u64 fails { Bad } {
+    let pos = start
+    let x: u64 = 0
+    let shift: u64 = 0
+    while x < w {
+        let r = hdr_u8_at(d, pos)?
+        let g = hdr_u8_at(d, pos + 1)?
+        let b = hdr_u8_at(d, pos + 2)?
+        let e = hdr_u8_at(d, pos + 3)?
+        pos += 4
+        if r == 1 && g == 1 && b == 1 {
+            if x == 0 { fail Bad { at: pos - 4 } }
+            if shift >= 64 { fail Bad { at: pos - 1 } }
+            let count = e.to_u64() << shift
+            let k: u64 = 0
+            while k < count && x < w {
+                px[x * 4] = px[(x - 1) * 4]
+                px[x * 4 + 1] = px[(x - 1) * 4 + 1]
+                px[x * 4 + 2] = px[(x - 1) * 4 + 2]
+                px[x * 4 + 3] = px[(x - 1) * 4 + 3]
+                x += 1
+                k += 1
+            }
+            shift += 8
+        } else {
+            px[x * 4] = r
+            px[x * 4 + 1] = g
+            px[x * 4 + 2] = b
+            px[x * 4 + 3] = e
+            x += 1
+            shift = 0
+        }
+    }
+    pos
+}
+
+// One scanline as pixel-major RGBE, plus the index just past it.
+priv fn hdr_scanline(d: [u8], pos: u64, w: u64) -> (Vec<u8>, u64) fails { Bad } {
+    let px: Vec<u8> = Vec.with_capacity(w * 4)
+    let z: u64 = 0
+    while z < w * 4 {
+        px.push(0)
+        z += 1
+    }
+    let next: u64 = 0
+    if hdr_is_new_rle(d, pos, w)? {
+        next = hdr_new_rle(d, pos + 4, w, mut px)?
+    } else {
+        next = hdr_old_rle(d, pos, w, mut px)?
+    }
+    (px, next)
+}
+
+// Converts one RGBE scanline into out at row y, honouring the orientation
+// from the resolution line.
+priv fn hdr_put(mut out: Vec<u8>, px: Vec<u8>, w: u64, y: u64, h: u64, flip_x: bool, flip_y: bool) {
+    let row = if flip_y { h - 1 - y } else { y }
+    let x: u64 = 0
+    while x < w {
+        let col = if flip_x { w - 1 - x } else { x }
+        let di = (row * w + col) * 4
+        let si = x * 4
+        let e = px[si + 3]
+        out[di] = hdr_scale(px[si], e)
+        out[di + 1] = hdr_scale(px[si + 1], e)
+        out[di + 2] = hdr_scale(px[si + 2], e)
+        out[di + 3] = 255
+        x += 1
+    }
+}
+
+/// Decodes a Radiance HDR stream into an Image. The magic, header terminator,
+/// resolution line, non-zero dimensions (at most 16 Mi pixels) and every
+/// scanline are validated. Truncated input fails with Bad at the missing byte
+/// and never traps.
+pub fn hdr_decode(data: [u8]) -> Image fails { Bad } {
+    if data.len() < 3 { fail Bad { at: 0 } }
+    if data[0] != '#' || data[1] != '?' { fail Bad { at: 0 } }
+    let magic_end = hdr_line_end(data, 0)
+    if !hdr_eq(data, 2, magic_end, "RADIANCE") && !hdr_eq(data, 2, magic_end, "RGBE") {
+        fail Bad { at: 2 }
+    }
+    // KEY=VALUE lines (comments and unknown keys ignored) until an empty line.
+    let p = hdr_line_next(data, 0)
+    let seen = false
+    while !seen && p < data.len() {
+        let end = hdr_line_end(data, p)
+        if end == p {
+            seen = true
+        } else {
+            if data[p] != '#' {
+                let eq = hdr_find_eq(data, p, end)
+                if eq < end && hdr_eq(data, p, eq, "FORMAT") {
+                    if !hdr_eq(data, eq + 1, end, "32-bit_rle_rgbe") { fail Bad { at: eq + 1 } }
+                }
+            }
+        }
+        p = hdr_line_next(data, p)
+    }
+    if !seen { fail Bad { at: data.len() } }
+    let size = hdr_resolution(data, p, hdr_line_end(data, p))?
+    let pos = hdr_line_next(data, p)
+    let total = size.width * size.height
+    let out: Vec<u8> = Vec.with_capacity(total * 4)
+    let z: u64 = 0
+    while z < total * 4 {
+        out.push(0)
+        z += 1
+    }
+    let at = pos
+    let y: u64 = 0
+    while y < size.height {
+        let (px, next) = hdr_scanline(data, at, size.width)?
+        at = next
+        hdr_put(mut out, px, size.width, y, size.height, size.flip_x, size.flip_y)
+        y += 1
+    }
+    Image { width: size.width, height: size.height, pixels: out }
+}

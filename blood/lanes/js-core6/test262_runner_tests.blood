@@ -1,0 +1,300 @@
+namespace js
+
+// test262 conformance runner over the trimmed test262 tree checked into this
+// repository.
+//
+// Walks TEST262_ROOT/test, parses each file's metadata front matter, loads the
+// harness files it asks for (assert.js and sta.js by default), runs the test in
+// a fresh interpreter and classifies the result:
+//
+//   pass  the script ran to completion (or, for negative tests, threw the
+//         expected error at runtime)
+//   fail  an uncaught error, an assertion failure, or a wrong error
+//   skip  module/async/raw/tail-call tests, or a harness include we cannot
+//         supply
+//
+// The subset is the checked-in tree. The test at the bottom prints the counts and the failure list
+// and asserts the pass count never drops below the recorded baseline.
+
+const DEFAULT_TEST262_ROOT: str = "/home/jp/Escritorio/Proyectos/Cruor/tests/test262/tree"
+
+// Highest measured pass count; raise it when a batch of fixes lands.
+const BASELINE_PASS: u64 = 193
+
+struct T262Meta {
+    negative: bool,
+    phase: str,
+    ty: str,
+    flags: Vec<str>,
+    features: Vec<str>,
+    includes: Vec<str>,
+}
+
+struct T262Outcome {
+    status: str,
+    detail: str,
+}
+
+fn test262_root() -> str {
+    DEFAULT_TEST262_ROOT
+}
+
+// Index of `needle` in `s`, or `fallback` when absent.
+fn index_of(s: str, needle: str, fallback: u64) -> u64 {
+    try { s.find(needle)? } catch { std.NotFound { .. } => fallback }
+}
+
+fn index_of_from(s: str, needle: str, from: u64, fallback: u64) -> u64 {
+    try { s.find_from(needle, from)? } catch { std.NotFound { .. } => fallback }
+}
+
+fn after_colon(line: str) -> str {
+    let at = index_of(line, ":", 0)
+    if at + 1 >= line.len() { return "" }
+    line[at + 1..line.len()].trim().clone()
+}
+
+// Items of a `key: [a, b]` metadata line.
+fn list_between(line: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let lb = index_of(line, "[", line.len())
+    let rb = index_of_from(line, "]", lb, line.len())
+    if lb >= rb || lb + 1 >= rb { return out }
+    let inner = line[lb + 1..rb].clone()
+    for part in inner.split(",") {
+        let t = part.trim()
+        if !t.is_empty() { out.push(t.clone()) }
+    }
+    out
+}
+
+fn parse_meta(src: str) -> T262Meta {
+    let m = T262Meta { negative: false, phase: "", ty: "", flags: [], features: [], includes: [] }
+    let start = index_of(src, "/*---", src.len())
+    if start >= src.len() { return m }
+    let end = index_of_from(src, "---*/", start, src.len())
+    if end <= start + 5 { return m }
+    let block = src[start + 5..end].clone()
+    for raw in block.lines() {
+        let line = raw.trim()
+        if line.starts_with("negative:") {
+            m.negative = true
+        } else if line.starts_with("phase:") {
+            m.phase = after_colon(line)
+        } else if line.starts_with("type:") {
+            m.ty = after_colon(line)
+        } else if line.starts_with("flags:") {
+            m.flags = list_between(line)
+        } else if line.starts_with("features:") {
+            m.features = list_between(line)
+        } else if line.starts_with("includes:") {
+            m.includes = list_between(line)
+        }
+    }
+    m
+}
+
+fn has_flag(m: T262Meta, f: str) -> bool {
+    for x in m.flags {
+        if x == f { return true }
+    }
+    false
+}
+
+// Tests that cannot run meaningfully in this engine/harness.
+fn has_feature(m: T262Meta, f: str) -> bool {
+    for x in m.features {
+        if x == f { return true }
+    }
+    false
+}
+
+fn skip_reason(m: T262Meta) -> Option<str> {
+    if has_flag(m, "module") { return Option.Some("module") }
+    if has_flag(m, "async") { return Option.Some("async") }
+    if has_flag(m, "raw") { return Option.Some("raw") }
+    // Deep tail recursion overflows the native stack: no TCO yet.
+    if has_feature(m, "tail-call-optimization") { return Option.Some("tail-call-optimization") }
+    Option.None
+}
+
+fn collect_tests(dir: str, mut out: Vec<str>) needs { std.sys.Fs } fails { std.sys.IoError } {
+    for e in std.sys.Fs.list(dir)? {
+        let p = std.path.join(dir, e.name)
+        match e.kind {
+            .Dir => collect_tests(p, mut out)?,
+            .File => {
+                if p.ends_with(".js") { out.push(p) }
+            },
+            _ => {},
+        }
+    }
+}
+
+// assert.js and sta.js are implicit; `includes` adds the rest. None when a
+// requested harness file is missing from the tree.
+fn read_harness(root: str, m: T262Meta) -> Option<str> needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let hdir = std.path.join(root, "harness")
+    let needed: Vec<str> = []
+    needed.push("assert.js")
+    needed.push("sta.js")
+    for inc in m.includes {
+        needed.push(inc.clone())
+    }
+    let out = ""
+    for inc in needed {
+        let p = std.path.join(hdir, inc)
+        if !std.sys.Fs.exists(p)? { return Option.None }
+        out.push(std.sys.Fs.read_text(p)?)
+        out.push("\n")
+    }
+    Option.Some(out)
+}
+
+fn error_field(ix: Interp, key: str) -> str {
+    let v = match ix.error.clone() {
+        .Some(x) => x,
+        .None => return "",
+    }
+    match v {
+        .Obj(h) => match ix.lookup_prop_data(h, key) {
+            .Str(s) => s.clone(),
+            _ => "",
+        },
+        _ => "",
+    }
+}
+
+fn error_present(ix: Interp) -> bool {
+    match ix.error.clone() {
+        .Some(_) => true,
+        .None => false,
+    }
+}
+
+fn clip(s: str, n: u64) -> str {
+    if s.len() <= n { return s.clone() }
+    let cut = s.floor_char_boundary(n)
+    let out = s[0..cut].clone()
+    out.push("...")
+    out
+}
+
+fn error_detail(ix: Interp) -> str {
+    let name = error_field(ix, "name")
+    let msg = error_field(ix, "message")
+    if name == "" && msg == "" { return "uncaught value" }
+    if name == "" { return clip(msg, 300) }
+    if msg == "" { return name.clone() }
+    clip("$name: $msg", 70)
+}
+
+fn run_one(root: str, path: str) -> T262Outcome needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let src = std.sys.Fs.read_text(path)?
+    let m = parse_meta(src)
+    match skip_reason(m) {
+        .Some(why) => return T262Outcome { status: "skip", detail: why },
+        .None => {},
+    }
+    let harness = match read_harness(root, m)? {
+        .Some(t) => t,
+        .None => return T262Outcome { status: "skip", detail: "harness" },
+    }
+    let program = harness.clone()
+    program.push(src)
+    if m.negative && m.phase == "parse" {
+        // Parse-phase negative tests must be rejected before running.
+        match parse_error(program) {
+            .Some(_) => return T262Outcome { status: "pass", detail: "" },
+            .None => return T262Outcome { status: "fail", detail: "negative-parse: expected SyntaxError" },
+        }
+    }
+    let ix = run(program)
+    if m.negative {
+        let got = error_field(ix, "name")
+        if error_present(ix) && got == m.ty {
+            return T262Outcome { status: "pass", detail: "" }
+        }
+        let shown = if got == "" { "none".clone() } else { got.clone() }
+        let want = m.ty.clone()
+        return T262Outcome { status: "fail", detail: "expected $want got $shown" }
+    }
+    if error_present(ix) {
+        T262Outcome { status: "fail", detail: error_detail(ix) }
+    } else {
+        T262Outcome { status: "pass", detail: "" }
+    }
+}
+
+// Dev loop: when test262_focus.txt exists in the lane, run only the paths it
+// lists (one per line) and print each result in full.
+fn focus_paths() -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let out: Vec<str> = []
+    let there = std.sys.Fs.exists("test262_focus.txt")?
+    if !there { return out }
+    for line in std.sys.Fs.read_text("test262_focus.txt")?.lines() {
+        let t = line.trim()
+        if !t.is_empty() { out.push(t.clone()) }
+    }
+    out
+}
+
+fn class_of(detail: str) -> str {
+    let at = index_of(detail, ":", detail.len())
+    if at >= detail.len() { return detail.clone() }
+    detail[0..at].clone()
+}
+
+test "test262 conformance subset" {
+    provide { std.sys.SystemFs } {
+    provide { std.sys.SystemStdio } {
+    let root = test262_root()
+    let there = std.sys.Fs.exists(root)?
+    if !there { return }
+    let files: Vec<str> = []
+    let focus = focus_paths()?
+    let focused = focus.len() > 0
+    if focused {
+        for f in focus { files.push(f.clone()) }
+    } else {
+        collect_tests(std.path.join(root, "test"), mut files)?
+        files.sort()
+    }
+    let total = files.len()
+    let pass: u64 = 0
+    let fail: u64 = 0
+    let skip: u64 = 0
+    let classes = Map.new<str, u64>()
+    let failures: Vec<str> = []
+    for path in files {
+        let out = run_one(root, path)?
+        if focused {
+            std.sys.Stdio.eprintln("$path -> ${out.status} ${out.detail}")
+        }
+        if out.status == "pass" {
+            pass += 1
+        } else if out.status == "skip" {
+            skip += 1
+        } else {
+            fail += 1
+            let cls = class_of(out.detail)
+            let n = classes.lookup(cls) ?? 0
+            classes.insert(cls, n + 1)
+            let why = clip(out.detail, 70)
+            failures.push("$path  [$why]")
+        }
+    }
+    std.sys.Stdio.eprintln("test262: $pass pass, $fail fail, $skip skip (of $total)")
+    std.sys.Stdio.eprintln("failure classes:")
+    for k in classes.keys_view() {
+        let n = classes.lookup(k) ?? 0
+        std.sys.Stdio.eprintln("  $n  $k")
+    }
+    std.sys.Stdio.eprintln("failures:")
+    for f in failures {
+        std.sys.Stdio.eprintln("  $f")
+    }
+    assert pass >= BASELINE_PASS
+    }
+    }
+}

@@ -3,7 +3,7 @@
 `deslop-please` es un linter de arquitectura (deep modules, narrow interfaces)
 que lee el índice SCIP de `rust-analyzer`. Comprueba seis reglas:
 `module-cycle`, `tangle`, `field-leak`, `shallow-module`, `wide-directory` y
-`long-file`. Megi additionally enforces file size (≤500 líneas) and the crate
+`long-file`. Cruor additionally enforces file size (≤500 líneas) and the crate
 DAG with `tools/check_arch.py`.
 
 ## Cómo ejecutarlo
@@ -45,14 +45,14 @@ Sin compilar: `git show a868fb56:.deslop-please.allow` versus el archivo actual.
 El allowlist pasó de **219 a 117 entradas**: se eliminaron 107 y se añadieron 5.
 El conteo se refresca con cada poda real del allowlist (la última, la de las
 entradas que dejaron de aplicar tras los refactors de `window`/`chrome` y de
-`megi_raster`), y este párrafo declara el número vigente para que
+`cruor_raster`), y este párrafo declara el número vigente para que
 `tools/check_deslop_doc.py` pueda comprobarlo.
 De las 13 eliminadas, 8 son del delta original del 2026-11-26 (entre ellas los
 `field-leak` de `Tokenizer::allow_cdata`, `ActiveBody::total_sent` y
 `Host::frame_node_next_handle`, arreglados moviendo la responsabilidad a métodos
 del tipo) y 5 del refactor de capas de `window`/`chrome` (el `module-cycle` de 11
-módulos de `window`, el de 2 de `chrome`, y 4 filas de `megi_raster` que ya estaban
-resueltas en la base). La decimocuarta eliminada es `field-leak megi_fonts::font::Font::data`
+módulos de `window`, el de 2 de `chrome`, y 4 filas de `cruor_raster` que ya estaban
+resueltas en la base). La decimocuarta eliminada es `field-leak cruor_fonts::font::Font::data`
 (2026-12-01): `Font::unicode_ranges` pasó a privado, la base de datos adjunta el
 descriptor con `Font::with_unicode_ranges` y la identidad de cadena de fallback se
 pide con `Font::chain_identity`, así que nadie fuera de `Font` lee esos campos.

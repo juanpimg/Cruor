@@ -1,0 +1,387 @@
+namespace cruor_rune
+
+// The tab strip as a pure collection.
+//
+// Ported from the `State` tab actions in
+// `crates/cruor-rune/src/state/tabs.rs`: creation with a hard cap, selection,
+// reordering, cycling, duplication, closing neighbours and reopening the last
+// closed URL. The oracle keeps `active_tab` as an index; that representation is
+// kept here, including the index fix-up rules.
+//
+// The built-in start/new-tab pages are rendered HTML wrapped in `data:` URLs by
+// the engine, so this lane uses stable placeholder URLs (NOTES.md).
+
+pub const START_URL: str = "https://es.wikipedia.org"
+pub const START_TITLE: str = "Historia de España"
+pub const NEW_TAB_URL: str = "about:new-tab"
+pub const NEW_TAB_TITLE: str = "Nueva pestaña"
+pub const NEW_TAB_SHOWN: str = "nueva pestaña"
+
+// One tab strip with at least one tab.
+@derive(Eq)
+pub struct TabStrip {
+    tabs: Vec<Tab>,
+    // Index of the active tab (the oracle's `active_tab`).
+    active: u64,
+    next_tab_id: u64,
+    last_closed_url: Option<str>,
+}
+
+// The initial strip: one tab showing the start page, next id 2.
+pub fn TabStrip.new() -> TabStrip {
+    TabStrip {
+        tabs: [Tab.new(1, START_TITLE, START_URL, START_URL)],
+        active: 0,
+        next_tab_id: 2,
+        last_closed_url: .None,
+    }
+}
+
+// A strip with one caller-provided tab (tests and the shell's session restore).
+pub fn TabStrip.with_tab(tab: Tab) -> TabStrip {
+    let next = tab.id + 1
+    TabStrip { tabs: [tab.clone()], active: 0, next_tab_id: next, last_closed_url: .None }
+}
+
+// A freshly opened tab, showing the new-tab page.
+priv fn fresh_tab_data(id: u64) -> Tab {
+    Tab.new(id, NEW_TAB_TITLE, NEW_TAB_SHOWN, NEW_TAB_URL)
+}
+
+pub fn TabStrip.tab_count(s: TabStrip) -> u64 {
+    s.tabs.len()
+}
+
+pub fn TabStrip.active_index(s: TabStrip) -> u64 {
+    s.active
+}
+
+// The active tab. Traps like the oracle's `expect("the active tab exists")`.
+pub fn TabStrip.active_tab(s: TabStrip) -> Tab {
+    let index = s.active
+    match TabStrip.tab_at(s, index) {
+        .Some(tab) => tab,
+        .None => {
+            assert false
+            Tab.new(0, "", "", "")
+        }
+    }
+}
+
+// Owned copy of the tab at `index` (Blood has no borrowed returns; NOTES.md).
+pub fn TabStrip.tab_at(s: TabStrip, index: u64) -> Option<Tab> {
+    if index >= s.tabs.len() {
+        return .None
+    }
+    return .Some(s.tabs[index].clone())
+}
+
+pub fn TabStrip.can_add_tab(s: TabStrip) -> bool {
+    s.tabs.len() < MAX_TABS
+}
+
+// Appends a fresh tab and activates it. Returns false at the cap.
+pub fn TabStrip.new_tab(mut s: TabStrip) -> bool {
+    if s.tabs.len() >= MAX_TABS {
+        return false
+    }
+    let id = s.next_tab_id
+    s.next_tab_id += 1
+    s.tabs.push(fresh_tab_data(id))
+    s.active = s.tabs.len() - 1
+    true
+}
+
+// Opens `url` in a fresh tab. Returns false when the cap is reached and
+// nothing was opened, so callers never navigate over the current page.
+pub fn TabStrip.new_tab_with_url(mut s: TabStrip, url: str) -> bool {
+    let before = s.tabs.len()
+    let _ = TabStrip.new_tab(mut s)
+    if s.tabs.len() == before {
+        return false
+    }
+    // The oracle asks the worker to navigate; the pure model records the URL.
+    s.tabs[s.active].loaded_url = url.clone()
+    s.tabs[s.active].url_edit.replace_text(url)
+    true
+}
+
+pub fn TabStrip.position_of(s: TabStrip, id: u64) -> Option<u64> {
+    let i: u64 = 0
+    while i < s.tabs.len() {
+        if s.tabs[i].id == id {
+            return .Some(i)
+        }
+        i += 1
+    }
+    return .None
+}
+
+pub fn TabStrip.last_closed_url(s: TabStrip) -> Option<str> {
+    s.last_closed_url.clone()
+}
+
+// Closes `id`, remembering its URL. The last remaining tab is never closed.
+pub fn TabStrip.close_tab(mut s: TabStrip, id: u64) {
+    if s.tabs.len() <= 1 {
+        return
+    }
+    match TabStrip.position_of(s, id) {
+        .Some(pos) => {
+            s.last_closed_url = .Some(s.tabs[pos].loaded_url.clone())
+            let kept: Vec<Tab> = []
+            let i: u64 = 0
+            while i < s.tabs.len() {
+                if i != pos {
+                    kept.push(s.tabs[i].clone())
+                }
+                i += 1
+            }
+            s.tabs = move kept
+            if s.active >= s.tabs.len() {
+                s.active = s.tabs.len() - 1
+            } else if s.active > pos {
+                s.active -= 1
+            }
+        }
+        .None => {}
+    }
+}
+
+pub fn TabStrip.select_tab(mut s: TabStrip, id: u64) {
+    match TabStrip.position_of(s, id) {
+        .Some(pos) => s.active = pos,
+        .None => {}
+    }
+}
+
+// Activates the tab at `index`; out-of-range indices and no-ops are ignored.
+pub fn TabStrip.select_tab_at(mut s: TabStrip, index: u64) {
+    if index >= s.tabs.len() || index == s.active {
+        return
+    }
+    s.active = index
+}
+
+// Moves tab `from` to slot `to`, preserving the active tab's identity.
+pub fn TabStrip.move_tab(mut s: TabStrip, from: u64, to: u64) -> bool {
+    if from >= s.tabs.len() || to >= s.tabs.len() || from == to {
+        return false
+    }
+    let active_id = s.tabs[s.active].id
+    let moved = s.tabs[from].clone()
+    // Rebuild instead of the fallible `Vec.insert`: drop `from`, then insert
+    // the moved tab before the element at `to` of the shortened list.
+    let without: Vec<Tab> = []
+    let i: u64 = 0
+    while i < s.tabs.len() {
+        if i != from {
+            without.push(s.tabs[i].clone())
+        }
+        i += 1
+    }
+    let rebuilt: Vec<Tab> = []
+    let j: u64 = 0
+    while j < without.len() {
+        if j == to {
+            rebuilt.push(moved.clone())
+        }
+        rebuilt.push(without[j].clone())
+        j += 1
+    }
+    if to >= without.len() {
+        rebuilt.push(moved.clone())
+    }
+    s.tabs = move rebuilt
+    s.active = match TabStrip.position_of(s, active_id) {
+        .Some(pos) => pos,
+        .None => 0,
+    }
+    true
+}
+
+// Moves the active tab by `delta` positions, wrapping around the strip.
+pub fn TabStrip.cycle_tab(mut s: TabStrip, delta: i64) {
+    let count = s.tabs.len().to_i64()
+    if count < 2 || delta == 0 {
+        return
+    }
+    let next = s.active.to_i64() + delta
+    let wrapped = ((next % count) + count) % count
+    TabStrip.select_tab_at(mut s, wrapped.to_u64())
+}
+
+// Duplicates tab `id`: opens a new tab on the same URL. At the cap the original
+// stays selected and nothing else changes.
+pub fn TabStrip.duplicate_tab(mut s: TabStrip, id: u64) -> bool {
+    let pos = match TabStrip.position_of(s, id) {
+        .Some(pos) => pos,
+        .None => return false,
+    }
+    let url = s.tabs[pos].loaded_url.clone()
+    let before = s.tabs.len()
+    let _ = TabStrip.new_tab(mut s)
+    if s.tabs.len() == before {
+        TabStrip.select_tab(mut s, id)
+        return false
+    }
+    s.tabs[s.active].loaded_url = url.clone()
+    s.tabs[s.active].url_edit.replace_text(url)
+    true
+}
+
+// Closes every tab except `id`, then selects it.
+pub fn TabStrip.close_other_tabs(mut s: TabStrip, id: u64) {
+    if TabStrip.position_of(s, id) is .None {
+        return
+    }
+    let to_close: Vec<u64> = []
+    for tab in s.tabs.clone() {
+        if tab.id != id {
+            to_close.push(tab.id)
+        }
+    }
+    for tab_id in to_close {
+        TabStrip.close_tab(mut s, tab_id)
+    }
+    TabStrip.select_tab(mut s, id)
+}
+
+// Closes every tab to the right of `id`.
+pub fn TabStrip.close_tabs_to_right(mut s: TabStrip, id: u64) {
+    let pos = match TabStrip.position_of(s, id) {
+        .Some(pos) => pos,
+        .None => return,
+    }
+    let to_close: Vec<u64> = []
+    let i = pos + 1
+    while i < s.tabs.len() {
+        to_close.push(s.tabs[i].id)
+        i += 1
+    }
+    for tab_id in to_close {
+        TabStrip.close_tab(mut s, tab_id)
+    }
+}
+
+// Reopens the last closed URL in a new tab. The remembered URL is kept, like
+// the oracle (reopening twice opens the same page twice).
+pub fn TabStrip.reopen_last_closed(mut s: TabStrip) -> bool {
+    let url = match s.last_closed_url.clone() {
+        .Some(url) => url,
+        .None => return false,
+    }
+    let before = s.tabs.len()
+    let _ = TabStrip.new_tab(mut s)
+    if s.tabs.len() == before {
+        return false
+    }
+    s.tabs[s.active].loaded_url = url.clone()
+    s.tabs[s.active].url_edit.replace_text(url)
+    true
+}
+
+test "moving a tab keeps the active tab and the order" {
+    let s = TabStrip.new()
+    let _ = TabStrip.new_tab(mut s)
+    let _ = TabStrip.new_tab(mut s)
+    let ids: Vec<u64> = []
+    for tab in s.tabs.clone() {
+        ids.push(tab.id)
+    }
+    TabStrip.select_tab(mut s, ids[1])
+    assert TabStrip.move_tab(mut s, 0, 2)
+    let after: Vec<u64> = []
+    for tab in s.tabs.clone() {
+        after.push(tab.id)
+    }
+    assert after == [ids[1], ids[2], ids[0]]
+    assert TabStrip.active_tab(s).id == ids[1]
+    assert !TabStrip.move_tab(mut s, 0, 0)
+    assert !TabStrip.move_tab(mut s, 0, 9)
+}
+
+test "the tab cap is hard" {
+    let s = TabStrip.new()
+    let opened: u64 = 1
+    while opened < MAX_TABS {
+        assert TabStrip.new_tab(mut s)
+        opened += 1
+    }
+    assert !TabStrip.can_add_tab(s)
+    assert !TabStrip.new_tab(mut s)
+    assert !TabStrip.new_tab_with_url(mut s, "https://example.com")
+    assert TabStrip.tab_count(s) == MAX_TABS
+}
+
+test "closing keeps the active index valid and reopen restores the URL" {
+    let s = TabStrip.new()
+    let _ = TabStrip.new_tab(mut s)
+    let _ = TabStrip.new_tab(mut s)
+    let first = s.tabs[0].id
+    TabStrip.select_tab(mut s, first)
+    TabStrip.close_tab(mut s, first)
+    assert TabStrip.tab_count(s) == 2
+    assert TabStrip.active_tab(s).id == 2
+    assert TabStrip.last_closed_url(s) == .Some(START_URL)
+    assert TabStrip.reopen_last_closed(mut s)
+    assert TabStrip.tab_count(s) == 3
+    assert TabStrip.active_tab(s).loaded_url == START_URL
+}
+
+test "the last tab cannot be closed" {
+    let s = TabStrip.new()
+    TabStrip.close_tab(mut s, 1)
+    assert TabStrip.tab_count(s) == 1
+    assert TabStrip.last_closed_url(s) == .None
+}
+
+test "cycle wraps in both directions" {
+    let s = TabStrip.new()
+    let _ = TabStrip.new_tab(mut s)
+    let _ = TabStrip.new_tab(mut s)
+    TabStrip.select_tab_at(mut s, 0)
+    TabStrip.cycle_tab(mut s, 1)
+    assert TabStrip.active_index(s) == 1
+    TabStrip.cycle_tab(mut s, 1)
+    assert TabStrip.active_index(s) == 2
+    TabStrip.cycle_tab(mut s, 1)
+    assert TabStrip.active_index(s) == 0
+    TabStrip.cycle_tab(mut s, -1)
+    assert TabStrip.active_index(s) == 2
+    TabStrip.cycle_tab(mut s, 5)
+    assert TabStrip.active_index(s) == 1
+}
+
+test "duplicate, close others and close to the right" {
+    let s = TabStrip.new()
+    let _ = TabStrip.new_tab(mut s)
+    let _ = TabStrip.new_tab(mut s)
+    let first = s.tabs[0].id
+    assert TabStrip.duplicate_tab(mut s, first)
+    assert TabStrip.tab_count(s) == 4
+    assert TabStrip.active_tab(s).loaded_url == START_URL
+    let second = s.tabs[1].id
+    TabStrip.close_other_tabs(mut s, second)
+    assert TabStrip.tab_count(s) == 1
+    assert TabStrip.active_tab(s).id == second
+
+    let _ = TabStrip.new_tab(mut s)
+    let _ = TabStrip.new_tab(mut s)
+    TabStrip.close_tabs_to_right(mut s, second)
+    assert TabStrip.tab_count(s) == 1
+    assert TabStrip.active_tab(s).id == second
+}
+
+test "selection ignores out-of-range and no-op indices" {
+    let s = TabStrip.new()
+    let _ = TabStrip.new_tab(mut s)
+    TabStrip.select_tab_at(mut s, 1)
+    assert TabStrip.active_index(s) == 1
+    TabStrip.select_tab_at(mut s, 9)
+    assert TabStrip.active_index(s) == 1
+    TabStrip.select_tab_at(mut s, 1)
+    assert TabStrip.active_index(s) == 1
+    TabStrip.select_tab(mut s, 999)
+    assert TabStrip.active_index(s) == 1
+}

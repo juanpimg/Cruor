@@ -1,0 +1,423 @@
+namespace cruor
+
+// Pure navigation resolution helpers for WS-3.2 (findings #8, #9, #10b,
+// #12b, #13b). No capabilities: the shell owns Fs / http.Client /
+// ui.WindowHost and calls these helpers to decide URLs, cache directories,
+// fractional scroll and history moves.
+//
+// Wiring rules for WS-3.1 / WS-3.2 (main.blood, ui.blood, nav.blood, resource.blood):
+//  * fetch_page(_cached) sets `FetchedPage.url` via `final_url_from_response`;
+//    `load_target` uses it for `Loaded.url` and `s.doc_url`.
+//  * For http(s) pages, resolve subresources via `resolve_doc_base(doc_url,
+//    <base href>)`, materialize into `materialize_base_dir(doc_url)` (never
+//    from `<base href>`) and pass that dir as `base` to render_document.
+//  * `browser_update` resolves click/go URLs with `resolve_nav_strict`;
+//    Msg.Wheel stores the carry returned by `scroll_by_fractional` in State.
+//  * Back/Forward must not move the cursor before a successful load: set
+//    `s.pending` from `history_peek_back`/`history_peek_forward`, then commit
+//    with `history_commit_back`/`history_commit_forward`/`history_commit_push`
+//    only after the load succeeds; a failed load leaves history untouched.
+
+/// App-local root for per-document subresource caches.
+pub const NAV_DOC_CACHE_DIR: str = ".cruor-nav-cache"
+
+/// Lower-cases ASCII A-Z only; leaves non-ASCII bytes untouched.
+fn navres_lower_ascii(s: str) -> str {
+    let out = ""
+    let i = 0
+    while i < s.len() {
+        let b = s.byte(i)
+        if b >= 65 && b <= 90 {
+            out.push(std.text.from_scalar(b.to_u32() + 32))
+        } else if s.is_char_boundary(i + 1) {
+            out.push(s[i..i + 1])
+        }
+        i += 1
+    }
+    out
+}
+
+/// RFC 3986 §3.1 scheme (lower-cased) when `s` starts with `scheme:`, else "".
+fn navres_scheme(s: str) -> str {
+    let i = 0
+    while i < s.len() {
+        let b = s.byte(i)
+        if b == ':' {
+            if i == 0 { return "" }
+            let first = s.byte(0)
+            if !((first >= 65 && first <= 90) || (first >= 97 && first <= 122)) { return "" }
+            let k = 1
+            while k < i {
+                let c = s.byte(k)
+                let alpha = (c >= 65 && c <= 90) || (c >= 97 && c <= 122)
+                let digit = (c >= 48 && c <= 57) || c == '+' || c == '-' || c == '.'
+                if !alpha && !digit { return "" }
+                k += 1
+            }
+            return navres_lower_ascii(s[0..i])
+        }
+        if b == '/' || b == '?' || b == '#' || b == '\\' { return "" }
+        i += 1
+    }
+    ""
+}
+
+/// First byte `ch` in `s`, or `s.len()` when absent.
+fn navres_index_of(s: str, ch: u8) -> u64 {
+    let i = 0
+    while i < s.len() {
+        if s.byte(i) == ch { return i }
+        i += 1
+    }
+    s.len()
+}
+/// Last byte `/` in `s`, or `s.len()` when absent.
+fn navres_last_slash(s: str) -> u64 {
+    let i = s.len()
+    while i > 0 {
+        if s.byte(i - 1) == 47 { return i - 1 }
+        i -= 1
+    }
+    s.len()
+}
+
+fn navres_strip_fragment(s: str) -> str {
+    let at = navres_index_of(s, 35)
+    if at >= s.len() { s.clone() } else { s[0..at].clone() }
+}
+fn navres_strip_query(s: str) -> str {
+    let at = navres_index_of(s, 63)
+    if at >= s.len() { s.clone() } else { s[0..at].clone() }
+}
+/// Splits `s` into (path, "?query" or ""); `#fragment` must already be gone.
+fn navres_split_query(s: str) -> (str, str) {
+    let at = navres_index_of(s, 63)
+    if at >= s.len() { (s.clone(), "") } else { (s[0..at].clone(), s[at..s.len()].clone()) }
+}
+/// Splits `//authority/path` (without the leading `//`) into (authority, rest).
+fn navres_split_authority(s: str) -> (str, str) {
+    let i = 0
+    while i < s.len() {
+        let b = s.byte(i)
+        if b == '/' || b == '?' || b == '#' {
+            return (s[0..i].clone(), s[i..s.len()].clone())
+        }
+        i += 1
+    }
+    (s.clone(), "")
+}
+/// Origin (`scheme://authority`) of an http(s) URL, or "" if absent/invalid.
+/// Query and fragment are ignored and a non-http(s) scheme returns "".
+fn navres_url_origin(url: str) -> str {
+    let scheme = navres_scheme(url)
+    if scheme != "http" && scheme != "https" { return "" }
+    let start = scheme.len() + 3
+    let clean = navres_strip_query(navres_strip_fragment(url))
+    if clean.len() <= start { return "" }
+    let good_prefix = eq_ignore_ascii_case(clean[0..scheme.len()], scheme) && clean[scheme.len()..start] == "://"
+    if !good_prefix { return "" }
+    let slash = navres_index_of(clean[start..clean.len()], 47)
+    if slash == 0 { return "" }
+    clean[0..start + slash].clone()
+}
+
+/// Directory prefix of `s` including its trailing '/', or "" when none.
+fn navres_dir_prefix(s: str) -> str {
+    let slash = navres_last_slash(s)
+    if slash >= s.len() { "" } else { s[0..slash + 1].clone() }
+}
+
+/// Removes `.` and `..` segments (RFC 3986 §5.2.4) and keeps a trailing '/'.
+/// `rooted` clamps `..` at the root; otherwise leading `..` segments remain
+/// so the caller can detect and reject an escape from a local base.
+fn navres_normalize_path(path: str, rooted: bool) -> str {
+    let parts: Vec<str> = []
+    for seg in path.split("/") {
+        if seg.len() == 0 || seg == "." { continue }
+        if seg == ".." {
+            if parts.len() > 0 && parts[parts.len() - 1] != ".." {
+                parts = parts.slice(0, parts.len() - 1)
+            } else if !rooted {
+                parts.push(seg.clone())
+            }
+        } else {
+            parts.push(seg.clone())
+        }
+    }
+    let out = if rooted { "/" } else { "" }
+    for k in 0..parts.len() {
+        if k > 0 && !out.ends_with("/") { out.push("/") }
+        out.push(parts[k])
+    }
+    // RFC 3986 §5.2.4 keeps a trailing slash produced by a final '/' or by a
+    // final "." / ".." segment (needed so later relative links keep the dir).
+    let ends_dot = path.ends_with("/") || path.ends_with("/.") || path.ends_with("/..")
+    let is_dot = path == "." || path == ".."
+    let trailing = path.len() > 0 && (ends_dot || is_dot)
+    if trailing && out.len() > 0 && !out.ends_with("/") { out.push("/") }
+    out
+}
+
+/// Part of `url` starting at the first '/', '?' or '#' after `origin`.
+fn navres_after_origin(origin: str, url: str) -> str {
+    let i = origin.len()
+    while i < url.len() {
+        let b = url.byte(i)
+        if b == '/' || b == '?' || b == '#' { return url[i..url.len()].clone() }
+        i += 1
+    }
+    ""
+}
+/// Normalizes the path of the part after an authority and reattaches its query.
+fn navres_build_url_path(rest: str) -> str {
+    let (path, query) = navres_split_query(rest)
+    let p = if path.len() == 0 { "/" } else { path }
+    "${navres_normalize_path(p, true)}${query}"
+}
+/// True when `s` is an absolute http(s) URL with a non-empty authority.
+fn navres_is_http_url(s: str) -> bool { navres_url_origin(s).len() > 0 }
+
+/// Final hop of an HTTP redirect chain, or `target` when the response URL is
+/// empty or invalid. `http.execute_with_redirects` already reports the final
+/// hop in `resp.url`; a chain written as `"a -> b -> c"` also resolves to `c`.
+pub fn final_url_from_response(resp_url: str, target: str) -> str {
+    let raw = resp_url.trim().clone()
+    let hop = if raw.len() == 0 {
+        ""
+    } else {
+        let last = ""
+        for part in raw.split(" -> ") {
+            last = part.trim().clone()
+        }
+        last
+    }
+    if navres_is_http_url(hop) { hop } else { target.trim().clone() }
+}
+
+/// Strict URL/reference resolution against `base`.
+///
+/// Strips `#fragment` from the destination, removes `.` and `..` segments and
+/// keeps the destination query. Only http(s) and data: schemes are accepted
+/// (data: is for subresources only; `resolve_click_nav` rejects it for clicks);
+/// `file:`, `javascript:`, `mailto:`, `ftp:` and every other scheme return
+/// .None. A local-file base joins the document directory and rejects absolute
+/// references or `..` escapes; an http(s) base joins the directory for
+/// relative references and the origin for a leading `/`.
+pub fn resolve_nav_strict(base: str, reference: str) -> Option<str> {
+    let b = base.trim().clone()
+    let dest = navres_strip_fragment(reference.trim().clone())
+    let origin = navres_url_origin(b)
+    let base_scheme = navres_scheme(b)
+    // A non-http(s) base scheme (file:, data:, javascript:, ...) is invalid.
+    if base_scheme.len() > 0 && origin.len() == 0 { return .None }
+
+    // Reference with an explicit scheme: allow only http(s) and data:.
+    let ref_scheme = navres_scheme(dest)
+    if ref_scheme.len() > 0 {
+        if ref_scheme == "data" { return .Some(dest) }
+        if ref_scheme != "http" && ref_scheme != "https" { return .None }
+        if !navres_is_http_url(dest) { return .None }
+        let o = navres_url_origin(dest)
+        return .Some("${o}${navres_build_url_path(navres_after_origin(o, dest))}")
+    }
+
+    // Empty destination (e.g. href="#section"): the base without its fragment.
+    if dest.len() == 0 {
+        if origin.len() > 0 || b.len() > 0 { return .Some(navres_strip_fragment(b)) }
+        return .None
+    }
+
+    let (ref_path, query) = navres_split_query(dest)
+    if origin.len() > 0 {
+        // Protocol-relative reference inherits the base scheme.
+        if dest.starts_with("//") {
+            let after_slashes: str = "${dest[2..dest.len()]}"
+            let (authority, rest) = navres_split_authority(after_slashes)
+            if authority.len() == 0 { return .None }
+            let scheme = navres_scheme(origin)
+            return .Some("${scheme}://${authority}${navres_build_url_path(rest)}")
+        }
+        let full_path = if ref_path.starts_with("/") {
+            ref_path.clone()
+        } else {
+            let clean_base = navres_strip_query(navres_strip_fragment(b))
+            let base_path = clean_base[origin.len()..clean_base.len()]
+            let dir = navres_dir_prefix(base_path)
+            let d = if dir.len() == 0 { "/" } else { dir }
+            "${d}${ref_path}"
+        }
+        return .Some("${origin}${navres_build_url_path("${full_path}${query}")}")
+    }
+
+    // Local-file base: join the document directory, never an absolute path or
+    // a ".." escape out of it (same confinement as resource.blood:confine_ref).
+    if b.len() == 0 || ref_path.starts_with("/") || ref_path.starts_with("\\") {
+        return .None
+    }
+    let rooted = b.starts_with("/")
+    let clean_base = navres_strip_query(navres_strip_fragment(b))
+    let base_dir = navres_dir_prefix(clean_base)
+    let norm = navres_normalize_path("${base_dir}${ref_path}", rooted)
+    if norm.len() == 0 { return .None }
+    if rooted {
+        if !norm.starts_with(base_dir) { return .None }
+    } else if norm == ".." || norm.starts_with("../") {
+        return .None
+    }
+    .Some("${norm}${query}")
+}
+
+/// Navigation target for a user click (audit R2 #10/#11).
+///
+/// Rejects `data:` (a click must never reach `load_target` as a file path) and
+/// same-document `#fragment` references (handled as a scroll by the shell).
+/// Everything else uses `resolve_nav_strict`.
+pub fn resolve_click_nav(base: str, reference: str) -> Option<str> {
+    let r = reference.trim()
+    if r.starts_with("#") || navres_scheme(r) == "data" { return .None }
+    resolve_nav_strict(base, r)
+}
+
+/// Page y of a link whose href ends with `#fragment`, using the link boxes
+/// collected at render time; .None when no position is known.
+pub fn fragment_y(links: Vec<PageLink>, fragment: str) -> Option<u64> {
+    let suffix = "#${fragment}".clone()
+    for lk in links {
+        if lk.href.ends_with(suffix.clone()) { return .Some(lk.y) }
+    }
+    .None
+}
+
+/// Safe app-local cache directory name for subresources of `doc_url`: the
+/// SHA-256 of the document URL, never a path or `<base href>` from the page.
+pub fn materialize_base_dir(doc_url: str) -> str {
+    let digest = std.crypto.sha256(std.bytes.of_str(doc_url.trim()))
+    join_path(NAV_DOC_CACHE_DIR, std.enc.hex_32(digest))
+}
+
+/// Effective base URL for subresources of `doc_url`, honoring `<base href>`
+/// only when it is an http(s) URL on the same origin (HTML §4.2.3 with an
+/// SSRF guard). Cross-origin, data:, file: and malformed bases are ignored.
+pub fn resolve_doc_base(doc_url: str, base_href: str) -> str {
+    let doc = navres_strip_fragment(doc_url.trim().clone())
+    let doc_origin = navres_url_origin(doc)
+    if doc_origin.len() == 0 { return doc }
+    let href = base_href.trim().clone()
+    if href.len() == 0 { return doc }
+    match resolve_nav_strict(doc, href) {
+        .Some(u) => {
+            if navres_url_origin(u.clone()) == doc_origin { u } else { doc }
+        }
+        .None => doc,
+    }
+}
+
+// ---------- RFC 6265 request attributes for CookieJar.header_for ----------
+//
+// `scroll_by_fractional` lives in `src/ui_view.blood` alongside `scroll_by` and
+// `clamp_scroll`, so there is a single definition in namespace `cruor`.
+
+/// Canonical request host of an http(s) URL (RFC 6265 §5.1.2 / §5.4): ASCII
+/// lower-cased, without userinfo or port; IPv6 brackets are stripped. Returns
+/// "" for any other scheme or an empty authority.
+pub fn cookie_host_from_url(url: str) -> str {
+    let origin = navres_url_origin(url)
+    if origin.len() == 0 { return "" }
+    let scheme = navres_scheme(origin)
+    let authority = origin[scheme.len() + 3..origin.len()].clone()
+    let at = navres_last_byte(authority.clone(), 64)
+    let hostport = if at < authority.len() {
+        authority[at + 1..authority.len()].clone()
+    } else {
+        authority.clone()
+    }
+    let host = if hostport.starts_with("[") {
+        let close = navres_index_of(hostport, 93)
+        if close > 1 && close < hostport.len() {
+            hostport[1..close].clone()
+        } else {
+            hostport.clone()
+        }
+    } else {
+        let colon = navres_index_of(hostport, 58)
+        hostport[0..colon].clone()
+    }
+    navres_lower_ascii(host)
+}
+
+/// Request path of an http(s) URL for cookie path matching (RFC 6265 §5.1.4):
+/// the part after the authority up to (but excluding) '?' or '#', or "/" when
+/// empty. Returns "/" for anything that is not an http(s) URL.
+pub fn cookie_path_from_url(url: str) -> str {
+    let origin = navres_url_origin(url)
+    if origin.len() == 0 { return "/" }
+    let rest = navres_after_origin(origin, url.trim())
+    let (path, _) = navres_split_query(navres_strip_fragment(rest))
+    if path.starts_with("/") { path } else { "/" }
+}
+
+/// Whether an http(s) URL uses the secure scheme (RFC 6265 §5.4: a cookie with
+/// the Secure attribute is only sent over https).
+pub fn cookie_secure_from_url(url: str) -> bool {
+    navres_scheme(url.trim()) == "https"
+}
+
+/// Last byte `ch` in `s`, or `s.len()` when absent.
+fn navres_last_byte(s: str, ch: u8) -> u64 {
+    let i = s.len()
+    while i > 0 {
+        if s.byte(i - 1) == ch { return i - 1 }
+        i -= 1
+    }
+    s.len()
+}
+
+// ---------- history commit after a successful load (WS-3.2 #13b) ----------
+//
+// Rule for WS-3.1: `browser_update` sets `s.pending` from `history_peek_back` /
+// `history_peek_forward` WITHOUT modifying `s.history`. `flush_pending` calls
+// `navigate`; only when the load succeeds does it commit the cursor using
+// `history_commit_back`, `history_commit_forward` or `history_commit_push`
+// with the final URL (`final_url_from_response`). Any failed load returns
+// before the commit, so the cursor never advances on error and Back/Forward
+// can be retried.
+
+/// URL that Back would load, without moving the cursor.
+pub fn history_peek_back(h: History) -> Option<str> {
+    if !History.can_back(h) { return .None }
+    .Some(h.entries[h.index - 1].clone())
+}
+
+/// URL that Forward would load, without moving the cursor.
+pub fn history_peek_forward(h: History) -> Option<str> {
+    if !History.can_forward(h) { return .None }
+    .Some(h.entries[h.index + 1].clone())
+}
+
+/// Replaces the current entry with `final_url` so a redirect does not leave
+/// the obsolete pre-redirect URL in history.
+pub fn history_replace_current(h: History, final_url: str) -> History {
+    if h.entries.len() == 0 || final_url.len() == 0 { return h.clone() }
+    let entries = h.entries.clone()
+    if entries[h.index] == final_url { return h.clone() }
+    entries[h.index] = final_url.clone()
+    History { entries, index: h.index }
+}
+
+/// Commits a Link / Go / Reload navigation after a successful load.
+pub fn history_commit_push(h: History, final_url: str) -> History {
+    if final_url.len() == 0 { return h.clone() }
+    History.push(h, final_url)
+}
+
+/// Commits Back after a successful load, updating the entry to the final URL.
+pub fn history_commit_back(h: History, final_url: str) -> History {
+    let (next, _) = History.back(h)
+    history_replace_current(next, final_url)
+}
+
+/// Commits Forward after a successful load, updating the entry to the final URL.
+pub fn history_commit_forward(h: History, final_url: str) -> History {
+    let (next, _) = History.forward(h)
+    history_replace_current(next, final_url)
+}

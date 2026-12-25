@@ -1,0 +1,191 @@
+namespace cruor
+
+// Tests for cookie.blood. Written to be read, not run in this batch: the
+// instructions forbid compiling or running the Blood toolchain.
+
+// Fallback for a failed parse: an impossible name, so it shows up in the
+// field assertions instead of silently skipping them.
+fn cookie_test_missing() -> Cookie {
+    Cookie {
+        name: "!parse-failed",
+        value: "",
+        domain: "",
+        path: "",
+        secure: false,
+        http_only: false,
+        max_age: 0,
+    }
+}
+
+fn cookie_test_parse(s: str, origin: str) -> Cookie {
+    cookie_parse_set_cookie(s, origin) ?? cookie_test_missing()
+}
+
+test "cookie: simple set-cookie" {
+    let c = cookie_test_parse("sid=abc123", "example.com")
+    assert c.name == "sid"
+    assert c.value == "abc123"
+    assert c.domain == "example.com"
+    assert c.path == "/"
+    assert !c.secure
+    assert !c.http_only
+    assert cookie_is_session(c)
+}
+
+test "cookie: attributes" {
+    let c = cookie_test_parse("id=42; Path=/app; Domain=.example.com; Max-Age=3600; Secure; HttpOnly", "www.example.com")
+    assert c.name == "id"
+    assert c.value == "42"
+    assert c.domain == "example.com"
+    assert c.path == "/app"
+    assert c.secure
+    assert c.http_only
+    assert c.max_age == 3600
+    assert !cookie_is_session(c)
+    assert !cookie_is_expired(c)
+}
+
+test "cookie: attribute names are case-insensitive and values trimmed" {
+    let c = cookie_test_parse("  id = 42 ;  pAtH = /x ; SECURE ; httpOnly ", "example.com")
+    assert c.name == "id"
+    assert c.value == "42"
+    assert c.path == "/x"
+    assert c.secure
+    assert c.http_only
+}
+
+test "cookie: domain reject for a foreign host" {
+    assert cookie_parse_set_cookie("a=1; Domain=evil.com", "example.com") is .None
+    assert cookie_parse_set_cookie("a=1; Domain=ample.com", "example.com") is .None
+    // Exact host and a leading dot are accepted.
+    let exact = cookie_test_parse("a=1; Domain=example.com", "example.com")
+    assert exact.domain == "example.com"
+    let dotted = cookie_test_parse("a=1; Domain=.example.com", "sub.example.com")
+    assert dotted.domain == "example.com"
+    // An empty Domain is ignored: the cookie stays host-only.
+    let empty = cookie_test_parse("a=1; Domain=", "example.com")
+    assert empty.domain == "example.com"
+}
+
+test "cookie: path default and validation" {
+    let c = cookie_test_parse("a=1", "example.com")
+    assert c.path == "/"
+    assert cookie_default_path("") == "/"
+    assert cookie_default_path("/") == "/"
+    assert cookie_default_path("/a") == "/"
+    assert cookie_default_path("/a/b/c") == "/a/b"
+    assert cookie_default_path("/a/") == "/a"
+    assert cookie_default_path("relative") == "/"
+    // An explicit path must start with "/"; otherwise the default stays.
+    let rel = cookie_test_parse("a=1; Path=rel", "example.com")
+    assert rel.path == "/"
+    let deep = cookie_test_parse("a=1; Path=/deep/dir/", "example.com")
+    assert deep.path == "/deep/dir/"
+}
+
+test "cookie: request header parsing" {
+    let cs = cookie_parse_header("a=1; b=2")
+    assert cs.len() == 2
+    assert cs[0].name == "a"
+    assert cs[0].value == "1"
+    assert cs[1].name == "b"
+    assert cs[1].value == "2"
+    assert cs[0].path == ""
+    assert cs[0].domain == ""
+    // Empty and malformed pairs are skipped, the rest survives.
+    let mixed = cookie_parse_header("; a=1 ; novalue ; =2 ; b=x=y ; ")
+    assert mixed.len() == 2
+    assert mixed[0].name == "a"
+    assert mixed[1].name == "b"
+    assert mixed[1].value == "x=y"
+    assert cookie_parse_header("").len() == 0
+}
+
+test "cookie: domain matching" {
+    assert cookie_domain_match("example.com", "example.com")
+    assert cookie_domain_match("www.example.com", "example.com")
+    assert cookie_domain_match("www.example.com", ".example.com")
+    assert cookie_domain_match("EXAMPLE.COM", ".Example.Com")
+    assert !cookie_domain_match("example.com", "www.example.com")
+    assert !cookie_domain_match("badexample.com", "example.com")
+    assert !cookie_domain_match("example.com", "")
+    // IP hosts only match exactly: the suffix rule is forbidden for them.
+    assert cookie_domain_match("127.0.0.1", "127.0.0.1")
+    assert !cookie_domain_match("127.0.0.1", "0.0.1")
+    assert !cookie_domain_match("127.0.0.1", "0.1")
+}
+
+test "cookie: path matching" {
+    assert cookie_path_match("/a/b", "/a/b")
+    assert cookie_path_match("/a/b", "/a")
+    assert cookie_path_match("/a/b", "/a/")
+    assert cookie_path_match("/a/b", "/")
+    assert cookie_path_match("/a/b", "")
+    assert cookie_path_match("/a/", "/a")
+    assert !cookie_path_match("/ab", "/a")
+    assert !cookie_path_match("/a", "/a/b")
+}
+
+test "cookie: jar selects by host, path and secure" {
+    let jar: Vec<Cookie> = []
+    jar.push(cookie_test_parse("a=1; Path=/", "example.com"))
+    jar.push(cookie_test_parse("b=2; Path=/app; Secure", "example.com"))
+    jar.push(cookie_test_parse("c=3", "other.com"))
+    let plain = cookie_jar_get(jar.clone(), "example.com", "/app/x", false)
+    assert plain.len() == 1
+    assert plain[0].name == "a"
+    let secure = cookie_jar_get(jar.clone(), "example.com", "/app/x", true)
+    assert secure.len() == 2
+    // Longest path first (RFC 6265 §5.4 step 2).
+    assert secure[0].name == "b"
+    assert secure[1].name == "a"
+    let elsewhere = cookie_jar_get(jar, "example.com", "/other", true)
+    assert elsewhere.len() == 1
+    assert elsewhere[0].name == "a"
+}
+
+test "cookie: max-age zero deletes" {
+    let c = cookie_test_parse("a=1; Max-Age=0", "example.com")
+    assert c.max_age == 0
+    assert cookie_is_expired(c)
+    let jar: Vec<Cookie> = []
+    jar.push(c)
+    assert cookie_jar_get(jar, "example.com", "/", false).len() == 0
+    // A negative Max-Age is expired too.
+    let neg = cookie_test_parse("a=1; Max-Age=-5", "example.com")
+    assert neg.max_age == -5
+    assert cookie_is_expired(neg)
+    // A positive Max-Age survives.
+    let live = cookie_test_parse("a=1; Max-Age=10", "example.com")
+    assert !cookie_is_expired(live)
+}
+
+test "cookie: malformed input" {
+    assert cookie_parse_set_cookie("", "example.com") is .None
+    assert cookie_parse_set_cookie("justname", "example.com") is .None
+    assert cookie_parse_set_cookie("=value", "example.com") is .None
+    assert cookie_parse_set_cookie("  =  ", "example.com") is .None
+    // A bad Max-Age is ignored; the cookie still parses as a session cookie.
+    let c = cookie_test_parse("a=1; Max-Age=oops", "example.com")
+    assert c.name == "a"
+    assert cookie_is_session(c)
+    // Trailing junk after digits is rejected by the RFC grammar as well.
+    let d = cookie_test_parse("a=1; Max-Age=12x", "example.com")
+    assert cookie_is_session(d)
+    // A huge Max-Age clamps to i64::MAX, which is also the session sentinel:
+    // both mean "never expires while the process lives".
+    let big = cookie_test_parse("a=1; Max-Age=99999999999999999999999", "example.com")
+    assert big.max_age == Cookie.SESSION_MAX_AGE
+}
+
+test "cookie: serialize" {
+    let c = cookie_test_parse("sid=abc; Path=/app; Domain=example.com; Max-Age=60; Secure; HttpOnly", "example.com")
+    assert cookie_serialize(c) == "sid=abc; Max-Age=60; Domain=example.com; Path=/app; Secure; HttpOnly"
+    let s = cookie_test_parse("a=1", "example.com")
+    assert cookie_serialize(s) == "a=1; Domain=example.com; Path=/"
+    let del = cookie_test_parse("a=1; Max-Age=0", "example.com")
+    assert cookie_serialize(del) == "a=1; Max-Age=0; Domain=example.com; Path=/"
+    let header = cookie_parse_header("a=1; b=2")
+    let h0 = header[0].clone()
+    assert cookie_serialize(h0) == "a=1"
+}

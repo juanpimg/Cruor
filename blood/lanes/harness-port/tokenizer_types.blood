@@ -1,0 +1,369 @@
+namespace cruor_harness
+
+// Tokenizer fixture data model and normalization types.
+//
+// Ported from crates/test_harness/src/tokenizer_harness.rs (the half that
+// does not need the HTML tokenizer). `run_tokenizer_suite_file` becomes
+// `plan_tokenizer_runs` + `evaluate_tokenizer_run`: the engine adapter
+// tokenizes `input_cps` from `initial_state` and hands the tokens and parse
+// errors back for comparison.
+
+// Normalized html5lib-tests parse error: code + 1-based line/col.
+@derive(Eq, Ord)
+pub struct NormalizedParseError {
+    pub code: str,
+    pub line: u64,
+    pub col: u64,
+}
+
+// The engine's parse-error payload (cruor_html::tokenizer::ParseError).
+@derive(Eq)
+pub struct ParseErrorRecord {
+    pub code: str,
+    pub line: u64,
+    pub col: u64,
+}
+
+// Converts engine parse errors into html5lib-tests annotation form.
+pub fn normalize_parse_errors(errors: [ParseErrorRecord]) -> Vec<NormalizedParseError> {
+    let out: Vec<NormalizedParseError> = []
+    for error in errors {
+        out.push(NormalizedParseError {
+            code: error.code.clone(),
+            line: error.line,
+            col: error.col,
+        })
+    }
+    out
+}
+
+// Sorts normalized errors so multisets compare independently of emission
+// order (html5lib-tests orders a few stream/tokenizer errors differently).
+pub fn sorted_parse_errors(errors: Vec<NormalizedParseError>) -> Vec<NormalizedParseError> {
+    let out = errors.clone()
+    out.sort()
+    out
+}
+
+// Normalized token from an html5lib-tests expectation or from the engine.
+// Payloads are code points (`u32`) so lone surrogates in doubleEscaped tests
+// survive.
+@derive(Eq)
+pub enum NormalizedToken {
+    Doctype {
+        name: Option<Vec<u32>>,
+        public_id: Option<Vec<u32>>,
+        system_id: Option<Vec<u32>>,
+        correctness: bool,
+    },
+    StartTag {
+        name: Vec<u32>,
+        attributes: Vec<(Vec<u32>, Vec<u32>)>,
+        self_closing: bool,
+    },
+    EndTag { name: Vec<u32> },
+    Comment(Vec<u32>),
+    ProcessingInstruction { target: Vec<u32>, data: Vec<u32> },
+    Character(Vec<u32>),
+}
+
+// The engine token stream (cruor_html::tokenizer::Token), mirrored so this
+// module can normalize it without importing the engine.
+pub enum EngineToken {
+    Doctype {
+        name: Option<str>,
+        public_id: Option<str>,
+        system_id: Option<str>,
+        force_quirks: bool,
+    },
+    StartTag {
+        name: str,
+        self_closing: bool,
+        attributes: Vec<(str, str)>,
+    },
+    EndTag { name: str },
+    Comment(str),
+    ProcessingInstruction { target: str, data: str },
+    Character(u32),
+    Eof,
+}
+
+// Raw JSON schema for a tokenizer/*.test file.
+pub struct RawTokenizerFile {
+    pub tests: Vec<RawTokenizerCase>,
+    pub xml_violation_tests: Vec<RawTokenizerCase>,
+}
+
+// Raw JSON schema for one test case inside a .test file.
+pub struct RawTokenizerCase {
+    pub description: str,
+    pub input: str,
+    pub output: Vec<JsonValue>,
+    pub initial_states: Vec<str>,
+    pub last_start_tag: Option<str>,
+    pub double_escaped: bool,
+    pub errors: Vec<RawTokenizerError>,
+}
+
+@derive(Eq)
+pub struct RawTokenizerError {
+    pub code: str,
+    pub line: u64,
+    pub col: u64,
+}
+
+// Result of one (test case, initial state) execution.
+pub struct TokenizerRunResult {
+    pub file_name: str,
+    pub index: u64,
+    pub description: str,
+    pub initial_state: str,
+    pub passed: bool,
+    pub expected: Vec<NormalizedToken>,
+    pub actual: Vec<NormalizedToken>,
+    pub expected_errors: Vec<NormalizedParseError>,
+    pub actual_errors: Vec<NormalizedParseError>,
+    pub errors_passed: bool,
+    pub errors_in_order: bool,
+}
+
+// One planned run: fixture data plus the tokenizer input/state the engine
+// adapter needs.
+pub struct TokenizerCasePlan {
+    pub file_name: str,
+    pub index: u64,
+    pub description: str,
+    pub initial_state: str,
+    pub input_cps: Vec<u32>,
+    pub last_start_tag: Option<str>,
+    pub xml_violation: bool,
+    pub expected: Vec<NormalizedToken>,
+    pub expected_errors: Vec<NormalizedParseError>,
+}
+
+// Compares one engine run against its plan (both token and error gates).
+pub fn evaluate_tokenizer_run(
+    plan: TokenizerCasePlan,
+    actual: Vec<NormalizedToken>,
+    actual_errors: Vec<NormalizedParseError>,
+) -> TokenizerRunResult {
+    let passed = actual == plan.expected
+    let errors_in_order = actual_errors == plan.expected_errors
+    let errors_passed = sorted_parse_errors(actual_errors.clone())
+        == sorted_parse_errors(plan.expected_errors.clone())
+    TokenizerRunResult {
+        file_name: plan.file_name.clone(),
+        index: plan.index,
+        description: plan.description.clone(),
+        initial_state: plan.initial_state.clone(),
+        passed,
+        expected: plan.expected.clone(),
+        actual: actual.clone(),
+        expected_errors: plan.expected_errors.clone(),
+        actual_errors: actual_errors.clone(),
+        errors_passed,
+        errors_in_order,
+    }
+}
+
+// UTF-8 byte length of a code point.
+fn tokenizer_utf8_len(cp: u32) -> u64 {
+    if cp < 0x80 {
+        1
+    } else if cp < 0x800 {
+        2
+    } else if cp < 0x10000 {
+        3
+    } else {
+        4
+    }
+}
+
+// Four hex digits at byte `at`, bounds-checked.
+fn tokenizer_hex4_at(s: str, at: u64) -> Option<u32> {
+    if at + 4 > s.len() {
+        return .None
+    }
+    let out: u32 = 0
+    let i: u64 = 0
+    while i < 4 {
+        let b = s.byte(at + i)
+        let d: u32 = if b >= 48 && b <= 57 {
+            (b - 48).to_u32()
+        } else if b >= 97 && b <= 102 {
+            (b - 87).to_u32()
+        } else if b >= 65 && b <= 70 {
+            (b - 55).to_u32()
+        } else {
+            return .None
+        }
+        out = (out << 4) | d
+        i += 1
+    }
+    .Some(out)
+}
+
+// Unescapes \uHHHH (when double_escaped) into raw code points, keeping lone
+// surrogates. Non-double-escaped strings are just their code points.
+pub fn decode_test_string(s: str, double_escaped: bool) -> Vec<u32> {
+    if !double_escaped {
+        return str_to_cps(s)
+    }
+    let out: Vec<u32> = Vec.with_capacity(s.len())
+    let i: u64 = 0
+    while i < s.len() {
+        if s.byte(i) == 92 && i + 1 < s.len() {
+            let marker = s.byte(i + 1)
+            if marker == 117 && i + 5 < s.len() {
+                match tokenizer_hex4_at(s.clone(), i + 2) {
+                    .Some(val) => {
+                        out.push(val)
+                        i += 6
+                        continue
+                    }
+                    .None => {}
+                }
+            }
+            if marker == 110 {
+                out.push(0x0A)
+                i += 2
+                continue
+            }
+            if marker == 114 {
+                out.push(0x0D)
+                i += 2
+                continue
+            }
+            if marker == 116 {
+                out.push(0x09)
+                i += 2
+                continue
+            }
+            if marker == 92 {
+                out.push(92)
+                i += 2
+                continue
+            }
+        }
+        let rest = s[i..s.len()].clone()
+        let cp: u32 = 0
+        let got = false
+        for ch in rest.chars() {
+            let c: u32 = ch
+            cp = c
+            got = true
+            break
+        }
+        if !got {
+            break
+        }
+        out.push(cp)
+        i += tokenizer_utf8_len(cp)
+    }
+    out
+}
+
+pub fn str_to_cps(s: str) -> Vec<u32> {
+    let out: Vec<u32> = []
+    for ch in s.chars() {
+        let cp: u32 = ch
+        out.push(cp)
+    }
+    out
+}
+
+// Lexicographic code-point order (BTreeMap<Vec<u32>, _> key order).
+pub fn compare_code_points(a: Vec<u32>, b: Vec<u32>) -> Ordering {
+    let common = if a.len() < b.len() { a.len() } else { b.len() }
+    let i: u64 = 0
+    while i < common {
+        if a[i] != b[i] {
+            if a[i] < b[i] { return Ordering.Less }
+            return Ordering.Greater
+        }
+        i += 1
+    }
+    if a.len() < b.len() { Ordering.Less }
+    else if a.len() > b.len() { Ordering.Greater }
+    else { Ordering.Equal }
+}
+
+// Coalesces adjacent Character tokens, dropping empty ones.
+pub fn coalesce_normalized_tokens(tokens: Vec<NormalizedToken>) -> Vec<NormalizedToken> {
+    let out: Vec<NormalizedToken> = []
+    for tok in tokens {
+        match tok {
+            .Character(cps) => {
+                let merged = false
+                if out.len() > 0 {
+                    match out[out.len() - 1].clone() {
+                        .Character(prev) => {
+                            let _ = out.try_pop()
+                            for cp in cps {
+                                prev.push(cp)
+                            }
+                            out.push(NormalizedToken.Character(prev))
+                            merged = true
+                        }
+                        _ => {}
+                    }
+                }
+                if !merged && cps.len() > 0 {
+                    out.push(NormalizedToken.Character(cps.clone()))
+                }
+            }
+            other => out.push(other.clone()),
+        }
+    }
+    out
+}
+
+// Converts an engine token stream into coalesced normalized tokens.
+pub fn normalize_engine_tokens(tokens: [EngineToken]) -> Vec<NormalizedToken> {
+    let raw: Vec<NormalizedToken> = []
+    for tok in tokens {
+        match tok {
+            .Doctype { name, public_id, system_id, force_quirks } => {
+                let name_cps: Option<Vec<u32>> = match name {
+                    .Some(text) => .Some(str_to_cps(text)),
+                    .None => .None,
+                }
+                let public_cps: Option<Vec<u32>> = match public_id {
+                    .Some(text) => .Some(str_to_cps(text)),
+                    .None => .None,
+                }
+                let system_cps: Option<Vec<u32>> = match system_id {
+                    .Some(text) => .Some(str_to_cps(text)),
+                    .None => .None,
+                }
+                raw.push(NormalizedToken.Doctype {
+                    name: name_cps,
+                    public_id: public_cps,
+                    system_id: system_cps,
+                    correctness: !force_quirks,
+                })
+            }
+            .StartTag { name, self_closing, attributes } => {
+                let attr_pairs: Vec<(Vec<u32>, Vec<u32>)> = []
+                for pair in attributes {
+                    attr_pairs.push((str_to_cps(pair.0), str_to_cps(pair.1)))
+                }
+                attr_pairs.sort_by { a, b => compare_code_points(a.0, b.0) }
+                raw.push(NormalizedToken.StartTag {
+                    name: str_to_cps(name),
+                    attributes: attr_pairs,
+                    self_closing,
+                })
+            }
+            .EndTag { name } => raw.push(NormalizedToken.EndTag { name: str_to_cps(name) }),
+            .Comment(data) => raw.push(NormalizedToken.Comment(str_to_cps(data))),
+            .ProcessingInstruction { target, data } => raw.push(NormalizedToken.ProcessingInstruction {
+                target: str_to_cps(target),
+                data: str_to_cps(data),
+            }),
+            .Character(cp) => raw.push(NormalizedToken.Character([cp])),
+            .Eof => {}
+        }
+    }
+    coalesce_normalized_tokens(raw)
+}

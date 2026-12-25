@@ -1,14 +1,14 @@
 # ADR-003 — Decodificación Brotli en `crates/net` (Fase 5)
 
 - **Estado**: **ACEPTADO (ADR-003, 2026-11-20) — IMPLEMENTADO**. `brotli = "9"` en `crates/net`, `Accept-Encoding: gzip, deflate, br` y tests de cuerpo completo/streaming con límites anti-bomb; #1918 resuelto.
-- **Contexto**: Megi negocia `Content-Encoding` con `Accept-Encoding: gzip` y decodifica `gzip`/`deflate` desde cero en `crates/net/src/compression.rs` (con `megi_image::inflate`). Los sitios modernos servidos por CDN (p. ej. `https://www.hola.com/`, issue #1918) responden sus bundles JavaScript con `Content-Encoding: br` (RFC 7932 / Brotli); al no existir decodificador esos scripts se descartaban; hoy se decodifican con los límites anti-bomb propios. La matriz §3.1 de `docs/ARCHITECTURE.md` no autorizaba explícitamente una dependencia de compresión para `net`.
+- **Contexto**: Cruor negocia `Content-Encoding` con `Accept-Encoding: gzip` y decodifica `gzip`/`deflate` desde cero en `crates/net/src/compression.rs` (con `cruor_image::inflate`). Los sitios modernos servidos por CDN (p. ej. `https://www.hola.com/`, issue #1918) responden sus bundles JavaScript con `Content-Encoding: br` (RFC 7932 / Brotli); al no existir decodificador esos scripts se descartaban; hoy se decodifican con los límites anti-bomb propios. La matriz §3.1 de `docs/ARCHITECTURE.md` no autorizaba explícitamente una dependencia de compresión para `net`.
 
 ## Decisión
 
 Autorizar **`brotli` 9.x** (Rust puro, licencia MIT/Apache-2.0, sin C/FFI) como dependencia de **codificación de bajo nivel** de `crates/net`, junto a la política de compresión existente (`gzip`/`deflate`).
 
 - La dependencia se usa **sólo** para inflar el cuerpo `br` (`brotli::DecompressorReader`/`brotli::decompress`), nunca para producir codificaciones ni para lógica de navegador.
-- Megi conserva la propiedad de: negociar `Accept-Encoding`, parsear `Content-Encoding`, aplicar los límites anti-bomb (`CompressionLimits`: `max_output` y `max_ratio`), el cap `max_response_bytes`, los errores tipados (`FetchError::Decompression`, `DecompressionLimit`, `ResponseTooLarge`) y la distinción entre respuesta completa y streaming.
+- Cruor conserva la propiedad de: negociar `Accept-Encoding`, parsear `Content-Encoding`, aplicar los límites anti-bomb (`CompressionLimits`: `max_output` y `max_ratio`), el cap `max_response_bytes`, los errores tipados (`FetchError::Decompression`, `DecompressionLimit`, `ResponseTooLarge`) y la distinción entre respuesta completa y streaming.
 - Se anuncia `Accept-Encoding: gzip, deflate, br` para que el servidor pueda elegir Brotli, que ahora se decodifica; los servidores que elijan `gzip`/`deflate` siguen por la ruta existente.
 - La ruta de streaming (`fetch_streaming`) buffered el cuerpo `br` y lo decodifica con los mismos límites antes de entregarlo al callback, conservando la semántica anti-DoS.
 

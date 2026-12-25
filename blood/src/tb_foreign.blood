@@ -1,0 +1,214 @@
+namespace cruor_html
+
+// Insertion-mode reset and Foreign Content (SVG/MathML) handling.
+// Ported from crates/html/src/tree_builder/foreign.rs.
+
+pub fn TreeBuilder.reset_insertion_mode_appropriately(mut tb: TreeBuilder) {
+    let idx = tb.open_elements.len()
+    while idx > 0 {
+        idx -= 1
+        let node_id = tb.open_elements[idx]
+        let last = idx == 0
+        let pair = if last && tb.has_fragment_context {
+            (tb.fragment_context_ns, tb.fragment_context_name.clone())
+        } else {
+            match tb.doc.node(node_id).as_element() {
+                .Some(el) => (el.r#namespace, el.local_name),
+                .None => continue,
+            }
+        }
+        let ns = pair.0
+        let name = pair.1
+
+        if ns != cruor_core.Namespace.Html {
+            if last {
+                tb.mode = .InBody
+                return
+            }
+            continue
+        }
+
+        if (name == "td" || name == "th") && !last {
+            tb.mode = .InCell
+            return
+        } else if name == "tr" {
+            tb.mode = .InRow
+            return
+        } else if name == "tbody" || name == "thead" || name == "tfoot" {
+            tb.mode = .InTableBody
+            return
+        } else if name == "caption" {
+            tb.mode = .InCaption
+            return
+        } else if name == "colgroup" {
+            tb.mode = .InColumnGroup
+            return
+        } else if name == "table" {
+            tb.mode = .InTable
+            return
+        } else if name == "template" {
+            if tb.template_modes.len() > 0 {
+                tb.mode = tb.template_modes[tb.template_modes.len() - 1]
+                return
+            }
+        } else if name == "head" && !last {
+            tb.mode = .InHead
+            return
+        } else if name == "body" {
+            tb.mode = .InBody
+            return
+        } else if name == "frameset" {
+            tb.mode = .InFrameset
+            return
+        } else if name == "html" {
+            tb.mode = if tb.head_element.is_none() { .BeforeHead } else { .AfterHead }
+            return
+        }
+        if last {
+            tb.mode = .InBody
+            return
+        }
+    }
+    tb.mode = .InBody
+}
+
+pub fn TreeBuilder.process_in_foreign_content(
+    mut tb: TreeBuilder,
+    token: Token,
+) -> Option<TokenizerState> {
+    let adjusted_node = match tb.adjusted_current_node() {
+        .Some(id) => id,
+        .None => {
+            assert false
+            return .None
+        }
+    }
+    let adjusted_ns = match tb.doc.node(adjusted_node).as_element() {
+        .Some(el) => el.r#namespace,
+        .None => cruor_core.Namespace.Html,
+    }
+
+    match token {
+        .Character(cp) if cp == 0x00 => {
+            tb.insert_character(0xFFFD)
+            .None
+        }
+        .Character(cp) if is_ascii_whitespace(cp) => {
+            tb.insert_character(cp)
+            .None
+        }
+        .Character(cp) => {
+            tb.insert_character(cp)
+            tb.frameset_ok = false
+            .None
+        }
+        .Comment(data) => {
+            tb.insert_comment(data, .None)
+            .None
+        }
+        .ProcessingInstruction { target, data } => {
+            tb.insert_processing_instruction(target, data)
+            .None
+        }
+        .Doctype { .. } => .None,
+        .EndTag { name, .. } if name == "br" || name == "p" => {
+            while tb.current_node() is .Some(curr) {
+                if tb.is_integration_point_or_html(curr) {
+                    break
+                }
+                let _ = tb.pop_open_element()
+            }
+            tb.process_token_html(Token.EndTag {
+                name: name.clone(),
+                attributes: [],
+                self_closing: false,
+            })
+        }
+        .StartTag { name, attributes, self_closing } => {
+            let breakout = is_foreign_breakout_tag(name)
+                || (name == "font"
+                    && (has_attr_name_ci(attributes.clone(), "color")
+                        || has_attr_name_ci(attributes.clone(), "face")
+                        || has_attr_name_ci(attributes.clone(), "size")))
+            if breakout {
+                while tb.current_node() is .Some(curr) {
+                    if tb.is_integration_point_or_html(curr) {
+                        break
+                    }
+                    let _ = tb.pop_open_element()
+                }
+                tb.process_token_html(Token.StartTag {
+                    name: name.clone(),
+                    attributes: attributes.clone(),
+                    self_closing: self_closing,
+                })
+            } else {
+                let _ = tb.insert_foreign_element(adjusted_ns, name, attributes)
+                if self_closing {
+                    let _ = tb.pop_open_element()
+                }
+                .None
+            }
+        }
+        .EndTag { name, .. }
+            if name == "script"
+                && tb.current_node().is_some()
+                && tb.node_is(match tb.current_node() {
+                    .Some(id) => id,
+                    .None => cruor_core.NodeId.from_index(0),
+                }, .Svg, "script") =>
+        {
+            let _ = tb.pop_open_element()
+            .None
+        }
+        .EndTag { name, .. } => {
+            let name_lower = std.text.ascii_lower_str(name)
+            // §13.2.6.5 steps 1-2: check the current node before the loop.
+            if tb.current_node() is .Some(current_id) {
+                if tb.doc.node(current_id).as_element() is .Some(current_el) {
+                    if !std.text.eq_ignore_ascii_case(current_el.local_name, name_lower) {
+                        tb.record_error(
+                            "foreign-end-tag-mismatch: expected </${current_el.local_name}>, got </${name_lower}>",
+                        )
+                    }
+                }
+            }
+            let current_idx = if tb.open_elements.len() == 0 {
+                0
+            } else {
+                tb.open_elements.len() - 1
+            }
+            loop {
+                if current_idx == 0 {
+                    return .None
+                }
+                let node_id = tb.open_elements[current_idx]
+                let el = match tb.doc.node(node_id).as_element() {
+                    .Some(el) => el,
+                    .None => return .None,
+                }
+                if std.text.eq_ignore_ascii_case(el.local_name, name_lower) {
+                    while tb.open_elements.len() > current_idx {
+                        let _ = tb.pop_open_element()
+                    }
+                    return .None
+                }
+                current_idx -= 1
+                let prev_node_id = tb.open_elements[current_idx]
+                let prev_el = match tb.doc.node(prev_node_id).as_element() {
+                    .Some(el) => el,
+                    .None => return .None,
+                }
+                if prev_el.r#namespace != cruor_core.Namespace.Html {
+                    continue
+                }
+                return tb.process_token_html(Token.EndTag {
+                    name: name.clone(),
+                    attributes: [],
+                    self_closing: false,
+                })
+            }
+        }
+        .Eof => tb.process_token_html(Token.Eof),
+    }
+}

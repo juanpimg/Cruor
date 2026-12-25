@@ -1,0 +1,270 @@
+namespace cruor_js
+
+// Object.defineProperty (get/set/value only) and Object.create.
+
+fn Interp.object_define_property(mut ix: Interp, args: Vec<Value>) -> Value {
+    let target = arg(args, 0)
+    let key = ix.key_of(arg(args, 1))
+    match arg(args, 2) {
+        .Obj(dh) => {
+            let getter = ix.lookup_prop_data(dh, "get")
+            let setter = ix.lookup_prop_data(dh, "set")
+            // Descriptor fields default to false (ES2023 6.2.5).
+            let enumerable = Value.truthy(ix.lookup_prop_data(dh, "enumerable"))
+            let writable = Value.truthy(ix.lookup_prop_data(dh, "writable"))
+            let configurable = Value.truthy(ix.lookup_prop_data(dh, "configurable"))
+            match target {
+                .Obj(h) => {
+                    if is_undefined_value(getter) && is_undefined_value(setter) {
+                        let value = ix.lookup_prop_data(dh, "value")
+                        ix.define_data(h, key.clone(), value)
+                    } else {
+                        let g: Option<Value> = if is_undefined_value(getter) {
+                            Option.None
+                        } else {
+                            Option.Some(getter)
+                        }
+                        let st: Option<Value> = if is_undefined_value(setter) {
+                            Option.None
+                        } else {
+                            Option.Some(setter)
+                        }
+                        ix.define_accessor(h, key.clone(), g, st)
+                    }
+                    for i in 0..ix.heap[h].props.len() {
+                        if ix.heap[h].props[i].key == key {
+                            ix.heap[h].props[i].enumerable = enumerable
+                            ix.heap[h].props[i].writable = writable
+                            ix.heap[h].props[i].configurable = configurable
+                        }
+                    }
+                    Value.Obj(h)
+                },
+                _ => Value.Undefined,
+            }
+        },
+        _ => Value.Undefined,
+    }
+}
+
+fn Interp.object_define_properties(mut ix: Interp, args: Vec<Value>) -> Value {
+    let target = arg(args, 0)
+    match arg(args, 1) {
+        .Obj(dh) => {
+            for i in ix.prop_order(dh) {
+                if !ix.heap[dh].props[i].enumerable { continue }
+                let key = ix.heap[dh].props[i].key.clone()
+                let desc = ix.heap[dh].props[i].value.clone()
+                let dargs: Vec<Value> = []
+                dargs.push(target.clone())
+                dargs.push(Value.Str(key))
+                dargs.push(desc)
+                let _ = ix.object_define_property(dargs)
+            }
+        },
+        _ => {},
+    }
+    target
+}
+
+fn Interp.object_create(mut ix: Interp, args: Vec<Value>) -> Value {
+    let proto: Option<u64> = match arg(args, 0) {
+        .Null => Option.None,
+        .Obj(h) => Option.Some(h),
+        _ => Option.Some(OBJECT_PROTO),
+    }
+    Value.Obj(ix.alloc_object(proto))
+}
+
+fn Interp.object_get_own_property_names(mut ix: Interp, v: Value) -> Value {
+    let out: Vec<Value> = []
+    match v {
+        .Obj(h) => {
+            if ix.heap[h].tag == .Array {
+                for i in 0..ix.heap[h].items.len() {
+                    out.push(Value.Str(u64_text(i)))
+                }
+                out.push(Value.Str("length"))
+            }
+            for i in ix.prop_order(h) {
+                out.push(Value.Str(ix.heap[h].props[i].key.clone()))
+            }
+        },
+        _ => {},
+    }
+    Value.Obj(ix.alloc_array(out))
+}
+
+fn Interp.object_get_prototype_of(mut ix: Interp, v: Value) -> Value {
+    match v {
+        .Obj(h) => match ix.heap[h].proto {
+            .Some(parent) => Value.Obj(parent),
+            .None => Value.Null,
+        },
+        _ => Value.Null,
+    }
+}
+
+fn Interp.object_get_own_property_descriptor(mut ix: Interp, args: Vec<Value>) -> Value {
+    let key = ix.key_of(arg(args, 1))
+    match arg(args, 0) {
+        .Obj(h) => match ix.own_slot(h, key) {
+            .Some(prop) => {
+                let d = ix.alloc_object(Option.Some(OBJECT_PROTO))
+                match prop.getter {
+                    .Some(g) => {
+                        ix.push_prop(d, "get", g)
+                        match prop.setter {
+                            .Some(st) => ix.push_prop(d, "set", st),
+                            .None => ix.push_prop(d, "set", Value.Undefined),
+                        }
+                    },
+                    .None => {
+                        ix.push_prop(d, "value", prop.value.clone())
+                        ix.push_prop(d, "writable", Value.Bool(prop.writable))
+                    },
+                }
+                ix.push_prop(d, "enumerable", Value.Bool(prop.enumerable))
+                ix.push_prop(d, "configurable", Value.Bool(prop.configurable))
+                Value.Obj(d)
+            },
+            .None => Value.Undefined,
+        },
+        _ => Value.Undefined,
+    }
+}
+
+fn Interp.object_property_is_enumerable(mut ix: Interp, this_v: Value, args: Vec<Value>) -> Value {
+    let key = ix.key_of(arg(args, 0))
+    match this_v {
+        .Obj(h) => match ix.own_slot(h, key) {
+            .Some(prop) => Value.Bool(prop.enumerable),
+            .None => Value.Bool(false),
+        },
+        _ => Value.Bool(false),
+    }
+}
+
+// Object.entries: array indices first, then own property keys, each as a
+// [key, value] pair.
+fn Interp.object_entries(mut ix: Interp, v: Value) -> Value {
+    let out: Vec<Value> = []
+    match v {
+        .Obj(h) => {
+            if ix.heap[h].tag == .Array {
+                for i in 0..ix.heap[h].items.len() {
+                    let pair: Vec<Value> = []
+                    pair.push(Value.Str(u64_text(i)))
+                    pair.push(ix.heap[h].items[i].clone())
+                    out.push(Value.Obj(ix.alloc_array(pair)))
+                }
+            }
+            for i in ix.prop_order(h) {
+                let pair: Vec<Value> = []
+                pair.push(Value.Str(ix.heap[h].props[i].key.clone()))
+                pair.push(ix.heap[h].props[i].value.clone())
+                out.push(Value.Obj(ix.alloc_array(pair)))
+            }
+        },
+        _ => {},
+    }
+    Value.Obj(ix.alloc_array(out))
+}
+
+fn Interp.object_values(mut ix: Interp, v: Value) -> Value {
+    let out: Vec<Value> = []
+    match v {
+        .Obj(h) => {
+            if ix.heap[h].tag == .Array {
+                for i in 0..ix.heap[h].items.len() {
+                    out.push(ix.heap[h].items[i].clone())
+                }
+            }
+            for i in ix.prop_order(h) {
+                out.push(ix.heap[h].props[i].value.clone())
+            }
+        },
+        _ => {},
+    }
+    Value.Obj(ix.alloc_array(out))
+}
+
+// Object.assign(target, ...sources): own enumerable properties are copied
+// left to right; later sources win. Non-object targets are returned as-is.
+fn Interp.object_assign(mut ix: Interp, args: Vec<Value>) -> Value fails { JsError } {
+    let target = arg(args, 0)
+    for a in 1..args.len() {
+        match args[a].clone() {
+            .Obj(src) => {
+                if ix.heap[src].tag == .Array {
+                    for i in 0..ix.heap[src].items.len() {
+                        let item = ix.heap[src].items[i].clone()
+                        match target.clone() {
+                            .Obj(th) => ix.define_data(th, u64_text(i), item),
+                            _ => {},
+                        }
+                    }
+                }
+                for i in ix.prop_order(src) {
+                    if !ix.heap[src].props[i].enumerable { continue }
+                    let k = ix.heap[src].props[i].key.clone()
+                    let item = match ix.heap[src].props[i].getter.clone() {
+                        .Some(g) => ix.call(g, Value.Obj(src), [])?,
+                        .None => ix.heap[src].props[i].value.clone(),
+                    }
+                    match target.clone() {
+                        .Obj(th) => ix.define_data(th, k, item),
+                        _ => {},
+                    }
+                }
+            },
+            _ => {},
+        }
+    }
+    target
+}
+
+// Define or merge one half of an accessor pair (kind 1 getter, 2 setter), so
+// `{ get x() {}, set x(v) {} }` keeps both.
+pub fn Interp.add_accessor(mut ix: Interp, h: u64, key: str, kind: u64, f: Value) {
+    let getter: Option<Value> = Option.None
+    let setter: Option<Value> = Option.None
+    for i in 0..ix.heap[h].props.len() {
+        if ix.heap[h].props[i].key == key {
+            getter = ix.heap[h].props[i].getter.clone()
+            setter = ix.heap[h].props[i].setter.clone()
+        }
+    }
+    if kind == 1 {
+        getter = Option.Some(f.clone())
+    } else {
+        setter = Option.Some(f.clone())
+    }
+    ix.define_accessor(h, key, getter, setter)
+}
+
+// Object spread: copy own enumerable properties (array slots as index keys),
+// reading accessor properties through their getter.
+pub fn Interp.spread_into(mut ix: Interp, h: u64, v: Value) -> () fails { JsError } {
+    match v {
+        .Obj(src) => {
+            if ix.heap[src].tag == .Array {
+                for i in 0..ix.heap[src].items.len() {
+                    let item = ix.heap[src].items[i].clone()
+                    ix.define_data(h, u64_text(i), item)
+                }
+            }
+            for i in ix.prop_order(src) {
+                if !ix.heap[src].props[i].enumerable { continue }
+                let k = ix.heap[src].props[i].key.clone()
+                let item = match ix.heap[src].props[i].getter.clone() {
+                    .Some(g) => ix.call(g, Value.Obj(src), [])?,
+                    .None => ix.heap[src].props[i].value.clone(),
+                }
+                ix.define_data(h, k, item)
+            }
+        },
+        _ => {},
+    }
+}
+

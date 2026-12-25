@@ -1,0 +1,386 @@
+namespace cruor
+
+// Practical WHATWG URL subset: parse, resolve and serialise file/http/https/
+// data URLs. Percent-encoding is preserved verbatim and never decoded.
+// Supported: scheme detection and lower-casing, `//host:port` authorities
+// (userinfo dropped, IPv6 brackets kept), RFC 3986 dot-segment removal, query
+// and fragment splitting, and default ports omitted on output.
+// Simplifications (see NOTES.md): an empty query or fragment looks absent,
+// host grammar is barely validated and `\` is an ordinary byte. Nothing here
+// traps: every failure is Option.None.
+
+pub struct UrlParts {
+    scheme: str,
+    host: str,
+    port: u64,
+    path: str,
+    query: str,
+    fragment: str,
+}
+
+// ---------- byte helpers ----------
+
+fn url_is_alpha(b: u8) -> bool { (b >= 65 && b <= 90) || (b >= 97 && b <= 122) }
+
+fn url_is_scheme_char(b: u8) -> bool {
+    url_is_alpha(b) || (b >= 48 && b <= 57) || b == 43 || b == 45 || b == 46
+}
+
+// Byte width of the UTF-8 scalar starting at byte `i`.
+fn url_char_len(s: str, i: u64) -> u64 {
+    let end = i + 1
+    while end < s.len() && !s.is_char_boundary(end) {
+        end += 1
+    }
+    end - i
+}
+
+// ASCII-only lower-casing; other scalars are copied whole, never split.
+fn url_lower(s: str) -> str {
+    let out = ""
+    let i = 0
+    while i < s.len() {
+        let b = s.byte(i)
+        let w = url_char_len(s, i)
+        if w == 1 && b >= 65 && b <= 90 {
+            out.push(std.text.from_scalar(b.to_u32() + 32))
+        } else {
+            out.push(s[i..i + w])
+        }
+        i += w
+    }
+    out
+}
+
+// ---------- component splitting ----------
+
+// Text before the first `#` and the fragment after it ("" when absent).
+fn url_split_fragment(s: str) -> (str, str) {
+    let at = s.find("#") ?? s.len()
+    if at >= s.len() {
+        return (s.clone(), "")
+    }
+    (s[0..at].clone(), s[at + 1..].clone())
+}
+
+// Text before the first `?` and the query after it ("" when absent).
+fn url_split_query(s: str) -> (str, str) {
+    let at = s.find("?") ?? s.len()
+    if at >= s.len() {
+        return (s.clone(), "")
+    }
+    (s[0..at].clone(), s[at + 1..].clone())
+}
+
+// ---------- authority ----------
+
+// Index just past the last `@` (userinfo separator), or 0 when there is none.
+fn url_last_at(s: str) -> u64 {
+    let i = s.len()
+    while i > 0 {
+        if s.byte(i - 1) == 64 {
+            return i
+        }
+        i -= 1
+    }
+    0
+}
+
+// Splits an authority into (lower-cased host, port text). The port text is ""
+// when the authority has no `:port`. Userinfo is discarded. A bracketed IPv6
+// host may contain `:` without starting a port.
+fn url_host_port(s: str) -> (str, str) {
+    let start = url_last_at(s)
+    let hostport = s[start..]
+    if hostport.starts_with("[") {
+        let close = hostport.find("]") ?? hostport.len()
+        if close >= hostport.len() { return (url_lower(hostport), "") }
+        let host = url_lower(hostport[0..close + 1])
+        let rest = hostport[close + 1..]
+        if rest.starts_with(":") { return (host, rest[1..].clone()) }
+        return (host, "")
+    }
+    let colon = hostport.find(":") ?? hostport.len()
+    if colon >= hostport.len() { return (url_lower(hostport), "") }
+    let host = url_lower(hostport[0..colon])
+    (host, hostport[colon + 1..].clone())
+}
+
+// Decimal port in 0..=65535. Any non-digit, an empty string or a value above
+// 65535 is rejected; accumulation cannot overflow u64 because the range check
+// runs after every digit (v <= 65535 before each multiply).
+fn url_parse_port(digits: str) -> Option<u64> {
+    if digits.len() == 0 { return Option.None }
+    let v: u64 = 0
+    let i = 0
+    while i < digits.len() {
+        let b = digits.byte(i)
+        if b < 48 || b > 57 {
+            return Option.None
+        }
+        v = v * 10 + (b - 48).to_u64()
+        if v > 65535 {
+            return Option.None
+        }
+        i += 1
+    }
+    Option.Some(v)
+}
+
+fn url_default_port(scheme: str) -> u64 {
+    if scheme == "http" { return 80 }
+    if scheme == "https" { return 443 }
+    0
+}
+
+// ---------- path ----------
+
+// Drops the last segment of `out` (everything after the last `/`).
+fn url_pop_segment(out: str) -> str {
+    let i = out.len()
+    while i > 0 && out.byte(i - 1) != 47 {
+        i -= 1
+    }
+    if i == 0 { return "" }
+    out[0..i - 1].clone()
+}
+
+// RFC 3986 section 5.2.4. Works on absolute and relative inputs and keeps a
+// trailing slash produced by a final `.` or `..`.
+fn url_remove_dot_segments(path: str) -> str {
+    let input = path.clone()
+    let out = ""
+    while input.len() > 0 {
+        if input.starts_with("../") {
+            input = input[3..].clone()
+        } else if input.starts_with("./") {
+            input = input[2..].clone()
+        } else if input.starts_with("/./") {
+            // "/./x" -> "/x": dropping the first two bytes is the same edit.
+            input = input[2..].clone()
+        } else if input.starts_with("/../") {
+            // "/../x" -> "/x" plus the output loses its last segment.
+            input = input[3..].clone()
+            out = url_pop_segment(out)
+        } else if input == "/." {
+            out.push("/")
+            input = input[2..].clone()
+        } else if input == "/.." {
+            out = url_pop_segment(out)
+            out.push("/")
+            input = input[3..].clone()
+        } else if input == "." {
+            input = input[1..].clone()
+        } else if input == ".." {
+            input = input[2..].clone()
+        } else {
+            // Move the first segment (with its leading slash, if any) to out.
+            let start = if input.starts_with("/") { 1 } else { 0 }
+            let rel = input[start..].find("/") ?? (input.len() - start)
+            let end = start + rel
+            out.push(input[0..end])
+            input = input[end..].clone()
+        }
+    }
+    out
+}
+
+// RFC 3986 section 5.2.3: base path minus its last segment, plus the reference.
+fn url_merge_paths(host_present: bool, base_path: str, ref_path: str) -> str {
+    if host_present && base_path.len() == 0 {
+        let p = "/"
+        p.push(ref_path)
+        return p
+    }
+    let i = base_path.len()
+    while i > 0 && base_path.byte(i - 1) != 47 {
+        i -= 1
+    }
+    let out = base_path[0..i].clone()
+    out.push(ref_path)
+    out
+}
+
+// ---------- parse ----------
+
+// Parses an absolute URL (one with a scheme). Relative references go through
+// url_resolve. Returns Option.None for empty input, a missing or malformed
+// scheme, an http(s) URL without a host, or a bad port.
+pub fn url_parse(input: str) -> Option<UrlParts> {
+    let s = input.trim()
+    let n = s.len()
+    if n == 0 { return Option.None }
+    let colon = s.find(":") ?? n
+    if colon == 0 || colon >= n { return Option.None }
+    // RFC 3986 section 3.1: scheme = ALPHA *( ALPHA / DIGIT / "+" / "-" / "." )
+    let i: u64 = 0
+    while i < colon {
+        let b = s.byte(i)
+        if i == 0 {
+            if !url_is_alpha(b) {
+                return Option.None
+            }
+        } else if !url_is_scheme_char(b) {
+            return Option.None
+        }
+        i += 1
+    }
+    let scheme = url_lower(s[0..colon])
+    let rest = s[colon + 1..]
+    let frag = url_split_fragment(rest)
+    let head = frag.0
+    let fragment = frag.1
+    let q = url_split_query(head)
+    let main = q.0
+    let query = q.1
+    let host = ""
+    let port: u64 = 0
+    let path = ""
+    if main.starts_with("//") {
+        let after = main[2..]
+        let slash = after.find("/") ?? after.len()
+        let hp = url_host_port(after[0..slash])
+        let host_text = hp.0
+        let port_text = hp.1
+        if host_text.len() == 0 && (scheme == "http" || scheme == "https") { return Option.None }
+        host = host_text
+        if port_text.len() == 0 {
+            port = url_default_port(scheme)
+        } else {
+            let parsed_port = url_parse_port(port_text)
+            port = match parsed_port {
+                .Some(v) => v,
+                .None => return Option.None,
+            }
+        }
+        path = url_remove_dot_segments(after[slash..])
+        if path.len() == 0 && (scheme == "http" || scheme == "https" || scheme == "file") {
+            path = "/"
+        }
+    } else {
+        // A special scheme needs an authority and a host.
+        if scheme == "http" || scheme == "https" { return Option.None }
+        if scheme == "file" {
+            path = url_remove_dot_segments(main)
+        } else {
+            // Opaque path: data:, mailto:, urn:, ...
+            path = main
+        }
+    }
+    if scheme == "file" {
+        // file URLs never carry a port and always serialise a rooted path.
+        port = 0
+        if path.len() == 0 {
+            path = "/"
+        } else if !path.starts_with("/") {
+            let np = "/"
+            np.push(path)
+            path = np
+        }
+    }
+    Option.Some(UrlParts { scheme, host, port, path, query, fragment })
+}
+
+// ---------- resolve ----------
+
+// Resolves a reference against an absolute base (RFC 3986 section 5.2.2 plus
+// the WHATWG special-scheme quirks used by url_parse). An empty reference
+// returns the base without its fragment.
+pub fn url_resolve(base: UrlParts, reference: str) -> Option<UrlParts> {
+    let s = reference.trim()
+    let frag = url_split_fragment(s)
+    let head = frag.0
+    let fragment = frag.1
+    let npos = 0xFFFFFFFFFFFFFFFF
+    let qmark = head.find("?") ?? npos
+    let q = url_split_query(head)
+    let ref_path = q.0
+    let ref_query = q.1
+    // A colon before any slash starts a scheme: the reference is absolute.
+    let colon = ref_path.find(":") ?? npos
+    let slash = ref_path.find("/") ?? npos
+    if colon != npos && colon > 0 && colon < slash {
+        return url_parse(s)
+    }
+    let scheme = base.scheme.clone()
+    let host = base.host.clone()
+    let port = base.port
+    let path = ""
+    let query = ""
+    if ref_path.starts_with("//") {
+        // Protocol-relative: keep the base scheme, take the reference authority.
+        let after = ref_path[2..]
+        let at = after.find("/") ?? after.len()
+        let hp = url_host_port(after[0..at])
+        host = hp.0
+        let port_text = hp.1
+        if port_text.len() == 0 { port = url_default_port(scheme) } else {
+            let parsed_port = url_parse_port(port_text)
+            port = match parsed_port {
+                .Some(v) => v,
+                .None => return Option.None,
+            }
+        }
+        path = url_remove_dot_segments(after[at..])
+        if path.len() == 0 && (scheme == "http" || scheme == "https" || scheme == "file") {
+            path = "/"
+        }
+        query = ref_query
+    } else if ref_path.starts_with("/") {
+        path = url_remove_dot_segments(ref_path)
+        query = ref_query
+    } else if ref_path.len() == 0 {
+        path = base.path.clone()
+        if qmark != npos { query = ref_query } else { query = base.query.clone() }
+    } else {
+        let merged = url_merge_paths(base.host.len() > 0, base.path.clone(), ref_path)
+        path = url_remove_dot_segments(merged)
+        query = ref_query
+    }
+    if scheme == "file" {
+        port = 0
+        if path.len() == 0 {
+            path = "/"
+        } else if !path.starts_with("/") {
+            let np = "/"
+            np.push(path)
+            path = np
+        }
+    }
+    Option.Some(UrlParts { scheme, host, port, path, query, fragment })
+}
+
+// ---------- serialise ----------
+
+// Rebuilds a URL string. Default ports (and port 0) are omitted, `//` is
+// emitted for file URLs and whenever a host is present.
+pub fn url_to_str(u: UrlParts) -> str {
+    let out = ""
+    out.push(u.scheme)
+    out.push(":")
+    let authority = u.host.len() > 0 || u.scheme == "file"
+    if authority {
+        out.push("//")
+        out.push(u.host)
+        let def = url_default_port(u.scheme)
+        if u.port > 0 && u.port != def {
+            out.push(":")
+            std.text.push_u64(mut out, u.port)
+        }
+    }
+    if u.path.len() > 0 {
+        if authority && !u.path.starts_with("/") {
+            out.push("/")
+        }
+        out.push(u.path)
+    }
+    if u.query.len() > 0 {
+        out.push("?")
+        out.push(u.query)
+    }
+    if u.fragment.len() > 0 {
+        out.push("#")
+        out.push(u.fragment)
+    }
+    out
+}

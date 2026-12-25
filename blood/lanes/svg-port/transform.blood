@@ -1,0 +1,291 @@
+namespace cruor_svg
+
+// 2D affine transforms (SVG `transform`) and number-list parsing.
+// Ported from crates/svg/src/transform.rs.
+
+// Maximum chained transform functions in one `transform` attribute (anti-DoS).
+pub const MAX_TRANSFORM_FUNCTIONS: u64 = 32
+
+// Maximum numbers accepted in one transform function's argument list.
+pub const MAX_TRANSFORM_VALUES: u64 = 64
+
+// A 2D affine transform matrix in SVG order (`a b c d e f`).
+@derive(Copy, Eq)
+pub struct Transform {
+    pub a: f32,
+    pub b: f32,
+    pub c: f32,
+    pub d: f32,
+    pub e: f32,
+    pub f: f32,
+}
+
+// The identity transform.
+pub const Transform.IDENTITY: Transform =
+    Transform { a: 1.0, b: 0.0, c: 0.0, d: 1.0, e: 0.0, f: 0.0 }
+
+pub fn Transform.default() -> Transform { Transform.IDENTITY }
+
+// Translation.
+pub fn Transform.translate(tx: f32, ty: f32) -> Transform {
+    let base = Transform.IDENTITY
+    Transform { e: tx, f: ty, ..base }
+}
+
+// Scale.
+pub fn Transform.scale(sx: f32, sy: f32) -> Transform {
+    let base = Transform.IDENTITY
+    Transform { a: sx, d: sy, ..base }
+}
+
+// Rotation by `angle` radians around `(cx, cy)`.
+pub fn Transform.rotate(angle: f32, cx: f32, cy: f32) -> Transform {
+    let (sin, cos) = sin_cos_f32(angle)
+    Transform {
+        a: cos,
+        b: sin,
+        c: 0.0 - sin,
+        d: cos,
+        e: cx - cos * cx + sin * cy,
+        f: cy - sin * cx - cos * cy,
+    }
+}
+
+// Skew along x.
+pub fn Transform.skew_x(angle: f32) -> Transform {
+    let base = Transform.IDENTITY
+    Transform { c: tan_f32(angle), ..base }
+}
+
+// Skew along y.
+pub fn Transform.skew_y(angle: f32) -> Transform {
+    let base = Transform.IDENTITY
+    Transform { b: tan_f32(angle), ..base }
+}
+
+// Returns `t * other` (apply `other` first, then `t`).
+pub fn Transform.then(t: Transform, other: Transform) -> Transform {
+    Transform {
+        a: t.a * other.a + t.c * other.b,
+        b: t.b * other.a + t.d * other.b,
+        c: t.a * other.c + t.c * other.d,
+        d: t.b * other.c + t.d * other.d,
+        e: t.a * other.e + t.c * other.f + t.e,
+        f: t.b * other.e + t.d * other.f + t.f,
+    }
+}
+
+// Applies the transform to a point.
+pub fn Transform.apply(t: Transform, x: f32, y: f32) -> (f32, f32) {
+    (t.a * x + t.c * y + t.e, t.b * x + t.d * y + t.f)
+}
+
+// Returns the inverse transform, or None when the matrix is degenerate
+// (non-invertible or non-finite).
+pub fn Transform.inverse(t: Transform) -> Option<Transform> {
+    let determinant = t.a * t.d - t.b * t.c
+    if !determinant.is_finite() || f32_abs(determinant) <= SVG_EPSILON {
+        return .None
+    }
+    let inv = 1.0 / determinant
+    let inverse = Transform {
+        a: t.d * inv,
+        b: 0.0 - t.b * inv,
+        c: 0.0 - t.c * inv,
+        d: t.a * inv,
+        e: (t.c * t.f - t.d * t.e) * inv,
+        f: (t.b * t.e - t.a * t.f) * inv,
+    }
+    if inverse.is_finite() { .Some(inverse) } else { .None }
+}
+
+// Whether every component is a finite number.
+pub fn Transform.is_finite(t: Transform) -> bool {
+    t.a.is_finite()
+        && t.b.is_finite()
+        && t.c.is_finite()
+        && t.d.is_finite()
+        && t.e.is_finite()
+        && t.f.is_finite()
+}
+
+// Parses an SVG `transform` attribute (space/comma separated list).
+pub fn Transform.parse(raw: str) -> Option<Transform> {
+    let result = Transform.IDENTITY
+    let index = 0
+    let saw_any = false
+    let functions = 0
+    while index < raw.len() {
+        while index < raw.len() && is_ascii_whitespace_byte(raw.byte(index)) {
+            index += 1
+        }
+        if index >= raw.len() {
+            break
+        }
+        let name_start = index
+        while index < raw.len()
+            && (is_ascii_alphabetic(raw.byte(index).to_u32()) || raw.byte(index) == '_')
+        {
+            index += 1
+        }
+        let name = ascii_lower(raw[name_start..index])
+        if name.len() == 0 {
+            return .None
+        }
+        while index < raw.len() && is_ascii_whitespace_byte(raw.byte(index)) {
+            index += 1
+        }
+        if index >= raw.len() || raw.byte(index) != '(' {
+            return .None
+        }
+        let arguments_start = index + 1
+        let depth = 1
+        index = arguments_start
+        while index < raw.len() && depth > 0 {
+            if raw.byte(index) == '(' {
+                depth += 1
+            } else if raw.byte(index) == ')' {
+                depth -= 1
+            }
+            index += 1
+        }
+        if depth != 0 {
+            return .None
+        }
+        functions += 1
+        if functions > MAX_TRANSFORM_FUNCTIONS {
+            return .None
+        }
+        let arguments = raw[arguments_start..index - 1]
+        let numbers = match parse_number_list_limited(arguments, MAX_TRANSFORM_VALUES) {
+            .Some(numbers) => numbers,
+            .None => return .None,
+        }
+        let count = numbers.len()
+        let parsed: Option<Transform> = if name == "matrix" && count == 6 {
+            .Some(Transform {
+                a: numbers[0],
+                b: numbers[1],
+                c: numbers[2],
+                d: numbers[3],
+                e: numbers[4],
+                f: numbers[5],
+            })
+        } else if name == "translate" && count == 1 {
+            .Some(Transform.translate(numbers[0], 0.0))
+        } else if name == "translate" && count == 2 {
+            .Some(Transform.translate(numbers[0], numbers[1]))
+        } else if name == "scale" && count == 1 {
+            .Some(Transform.scale(numbers[0], numbers[0]))
+        } else if name == "scale" && count == 2 {
+            .Some(Transform.scale(numbers[0], numbers[1]))
+        } else if name == "rotate" && count == 1 {
+            .Some(Transform.rotate(to_radians(numbers[0]), 0.0, 0.0))
+        } else if name == "rotate" && count == 3 {
+            .Some(Transform.rotate(to_radians(numbers[0]), numbers[1], numbers[2]))
+        } else if name == "skewx" && count == 1 {
+            .Some(Transform.skew_x(to_radians(numbers[0])))
+        } else if name == "skewy" && count == 1 {
+            .Some(Transform.skew_y(to_radians(numbers[0])))
+        } else {
+            .None
+        }
+        let transform = match parsed {
+            .Some(transform) => transform,
+            .None => return .None,
+        }
+        result = result.then(transform)
+        saw_any = true
+    }
+    if saw_any || raw.trim().len() == 0 {
+        .Some(result)
+    } else {
+        .None
+    }
+}
+
+// Parses a list of SVG numbers (whitespace/comma separated, exponents
+// allowed).
+pub fn parse_number_list(raw: str) -> Option<Vec<f32>> {
+    parse_number_list_limited(raw, 100_000)
+}
+
+// `parse_number_list` with a maximum element count, checked before
+// allocating more.
+pub fn parse_number_list_limited(raw: str, limit: u64) -> Option<Vec<f32>> {
+    let numbers: Vec<f32> = []
+    let rest = 0
+    loop {
+        while rest < raw.len()
+            && (is_ascii_whitespace_byte(raw.byte(rest)) || raw.byte(rest) == ',')
+        {
+            rest += 1
+        }
+        if rest >= raw.len() {
+            return .Some(numbers)
+        }
+        if numbers.len() >= limit {
+            return .None
+        }
+        let parsed = match parse_one_number_at(raw, rest) {
+            .Some(pair) => pair,
+            .None => return .None,
+        }
+        let (number, consumed) = parsed
+        if !number.is_finite() {
+            return .None
+        }
+        numbers.push(number)
+        rest += consumed
+    }
+}
+
+// Parses one SVG number at the start of `raw`, returning it and the bytes
+// used.
+pub fn parse_one_number(raw: str) -> Option<(f32, u64)> {
+    parse_one_number_at(raw, 0)
+}
+
+pub fn parse_one_number_at(raw: str, start: u64) -> Option<(f32, u64)> {
+    let index = start
+    if index < raw.len() && (raw.byte(index) == '+' || raw.byte(index) == '-') {
+        index += 1
+    }
+    let digits = 0
+    while index < raw.len() && is_ascii_digit(raw.byte(index).to_u32()) {
+        index += 1
+        digits += 1
+    }
+    if index < raw.len() && raw.byte(index) == '.' {
+        index += 1
+        while index < raw.len() && is_ascii_digit(raw.byte(index).to_u32()) {
+            index += 1
+            digits += 1
+        }
+    }
+    if digits == 0 {
+        return .None
+    }
+    if index < raw.len() && (raw.byte(index) == 'e' || raw.byte(index) == 'E') {
+        let exponent_start = index
+        let probe = index + 1
+        if probe < raw.len() && (raw.byte(probe) == '+' || raw.byte(probe) == '-') {
+            probe += 1
+        }
+        let exponent_digits = 0
+        while probe < raw.len() && is_ascii_digit(raw.byte(probe).to_u32()) {
+            probe += 1
+            exponent_digits += 1
+        }
+        if exponent_digits > 0 {
+            index = probe
+        } else {
+            index = exponent_start
+        }
+    }
+    let number: f32 = match (try std.num.parse_f32(raw[start..index])) {
+        .Ok(value) => value,
+        .Err(_) => return .None,
+    }
+    .Some((number, index - start))
+}

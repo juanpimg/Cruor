@@ -1,0 +1,423 @@
+namespace cruor_display
+
+// CSS -> raster geometry transform (owned, no lifetimes).
+//
+// The display list is authored in CSS pixels; when the host rasterizes at a
+// device pixel ratio other than 1, only the raster copy is scaled here.
+// Ported from crates/display/src/scale.rs.
+
+// Smallest accepted raster scale (guards hostile/host values).
+pub const MIN_RASTER_SCALE: f32 = 0.25
+// Largest accepted raster scale (covers 8x HiDPI displays).
+pub const MAX_RASTER_SCALE: f32 = 8.0
+// Bound on nested group items so a hostile display list cannot exhaust the
+// stack while scaling (#27).
+pub const MAX_DISPLAY_DEPTH: u64 = 256
+
+// An owned CSS->raster geometry transform.
+@derive(Copy, Eq)
+@repr(C)
+pub struct RasterScale { factor: f32 }
+
+// No scaling: every geometry value is preserved exactly.
+pub const RasterScale.ONE: RasterScale = RasterScale { factor: 1.0 }
+
+pub fn RasterScale.new(factor: f32) -> RasterScale {
+    if !factor.is_finite() || factor <= 0.0 {
+        RasterScale.ONE
+    } else {
+        RasterScale { factor: factor.clamp(MIN_RASTER_SCALE, MAX_RASTER_SCALE) }
+    }
+}
+
+pub fn RasterScale.factor(s: RasterScale) -> f32 { s.factor }
+
+@export("cruor_display_raster_scale_new")
+pub fn cruor_display_raster_scale_new(factor: f32) -> RasterScale {
+    RasterScale.new(factor)
+}
+
+@export("cruor_display_raster_scale_factor")
+pub fn cruor_display_raster_scale_factor(s: RasterScale) -> f32 {
+    RasterScale.factor(s)
+}
+
+@export("cruor_display_raster_scale_is_identity")
+pub fn cruor_display_raster_scale_is_identity(s: RasterScale) -> bool {
+    RasterScale.is_identity(s)
+}
+
+@export("cruor_display_raster_scale_length")
+pub fn cruor_display_raster_scale_length(s: RasterScale, css_px: f32) -> f32 {
+    RasterScale.length(s, css_px)
+}
+
+pub fn RasterScale.is_identity(s: RasterScale) -> bool { s.factor == 1.0 }
+
+// Scales one CSS length to raster pixels.
+pub fn RasterScale.length(s: RasterScale, css_px: f32) -> f32 { css_px * s.factor }
+
+// Scales one CSS rectangle to raster pixels.
+pub fn RasterScale.rect(s: RasterScale, rect: Rect) -> Rect {
+    Rect.new(s.length(rect.x), s.length(rect.y), s.length(rect.width), s.length(rect.height))
+}
+
+// Returns an owned raster-space copy of `list`. Identity returns a plain
+// clone: all existing scale-1 renders stay byte-identical.
+pub fn RasterScale.apply(s: RasterScale, list: DisplayList) -> DisplayList {
+    if s.is_identity() { return list.clone() }
+    let out = DisplayList.new()
+    for i in 0..list.items.len() {
+        out.items.push(s.scale_item(list.items[i], 0))
+    }
+    for i in 0..list.spatial_nodes.len() {
+        out.spatial_nodes.push(s.scale_spatial_node(list.spatial_nodes[i]))
+    }
+    for i in 0..list.clip_nodes.len() {
+        out.clip_nodes.push(s.scale_clip_node(list.clip_nodes[i]))
+    }
+    out
+}
+
+// Scales a spatial node's translation components and scroll offset: a
+// uniform scale maps M to S*M*S^-1, so the linear part is unchanged and the
+// translation is multiplied by s.
+priv fn RasterScale.scale_spatial_node(s: RasterScale, node: SpatialNode) -> SpatialNode {
+    let transform = node.transform
+    transform[4] = s.length(transform[4])
+    transform[5] = s.length(transform[5])
+    SpatialNode {
+        transform,
+        scroll_offset: (s.length(node.scroll_offset.0), s.length(node.scroll_offset.1)),
+        kind: node.kind,
+    }
+}
+
+// Scales a clip node's rectangle and radii.
+priv fn RasterScale.scale_clip_node(s: RasterScale, node: ClipNode) -> ClipNode {
+    ClipNode { rect: s.rect(node.rect), radii: scale_radii(node.radii, s.factor) }
+}
+
+priv fn RasterScale.scale_item(s: RasterScale, item: DisplayItem, depth: u64) -> DisplayItem {
+    match item {
+        .SolidColor { rect, color } => .SolidColor { rect: s.rect(rect), color },
+        .Border { rect, sides } => .Border { rect: s.rect(rect), sides: scale_sides(sides, s.factor) },
+        .Text {
+            text,
+            rect,
+            color,
+            font_size,
+            font_family,
+            font_weight,
+            font_italic,
+            advance,
+            baseline,
+            letter_spacing,
+            word_spacing,
+        } => .Text {
+            text: text.clone(),
+            rect: s.rect(rect),
+            color,
+            font_size: s.length(font_size),
+            font_family: font_family.clone(),
+            font_weight,
+            font_italic,
+            advance: s.length(advance),
+            baseline: s.length(baseline),
+            letter_spacing: s.length(letter_spacing),
+            word_spacing: s.length(word_spacing),
+        },
+        .RotatedText {
+            text,
+            rect,
+            color,
+            font_size,
+            font_family,
+            font_weight,
+            font_italic,
+            advance,
+            baseline,
+            letter_spacing,
+            word_spacing,
+        } => .RotatedText {
+            text: text.clone(),
+            rect: s.rect(rect),
+            color,
+            font_size: s.length(font_size),
+            font_family: font_family.clone(),
+            font_weight,
+            font_italic,
+            advance: s.length(advance),
+            baseline: s.length(baseline),
+            letter_spacing: s.length(letter_spacing),
+            word_spacing: s.length(word_spacing),
+        },
+        .RotatedText180 {
+            text,
+            rect,
+            color,
+            font_size,
+            font_family,
+            font_weight,
+            font_italic,
+            advance,
+            baseline,
+            letter_spacing,
+            word_spacing,
+        } => .RotatedText180 {
+            text: text.clone(),
+            rect: s.rect(rect),
+            color,
+            font_size: s.length(font_size),
+            font_family: font_family.clone(),
+            font_weight,
+            font_italic,
+            advance: s.length(advance),
+            baseline: s.length(baseline),
+            letter_spacing: s.length(letter_spacing),
+            word_spacing: s.length(word_spacing),
+        },
+        .TextDecoration { rect, color } => .TextDecoration { rect: s.rect(rect), color },
+        .Marker { rect, color, kind } => .Marker { rect: s.rect(rect), color, kind },
+        .BackdropFilter { rect, filters } => {
+            let scaled: Vec<FilterFunction> = []
+            for i in 0..filters.len() { scaled.push(scale_filter(filters[i], s.factor)) }
+            .BackdropFilter { rect: s.rect(rect), filters: scaled }
+        }
+        .EffectGroup { rect, filters, blend, items } => {
+            let scaled_filters: Vec<FilterFunction> = []
+            for i in 0..filters.len() { scaled_filters.push(scale_filter(filters[i], s.factor)) }
+            .EffectGroup { rect: s.rect(rect), filters: scaled_filters, blend, items: s.scale_items(items, depth) }
+        }
+        .OpacityGroup { rect, opacity, items } => {
+            .OpacityGroup { rect: s.rect(rect), opacity, items: s.scale_items(items, depth) }
+        }
+        .Gradient { rect, gradient } => .Gradient {
+            rect: s.rect(rect),
+            gradient: scale_gradient(gradient, s.factor),
+        },
+        .Image { rect, image } => .Image { rect: s.rect(rect), image: image.clone() },
+        .RoundedRect { rect, radii, color } => .RoundedRect {
+            rect: s.rect(rect),
+            radii: scale_radii(radii, s.factor),
+            color,
+        },
+        .RoundedBorder { rect, sides, radii } => .RoundedBorder {
+            rect: s.rect(rect),
+            sides: scale_sides(sides, s.factor),
+            radii: scale_radii(radii, s.factor),
+        },
+        .PushRoundedGroup { rect, radii } => .PushRoundedGroup {
+            rect: s.rect(rect),
+            radii: scale_radii(radii, s.factor),
+        },
+        .PopRoundedGroup => .PopRoundedGroup,
+        .BoxShadow { rect, radii, shadow } => .BoxShadow {
+            rect: s.rect(rect),
+            radii: scale_radii(radii, s.factor),
+            shadow: scale_shadow(shadow, s.factor),
+        },
+        .TextShadow {
+            text,
+            rect,
+            color,
+            font_size,
+            font_family,
+            font_weight,
+            font_italic,
+            advance,
+            baseline,
+            offset_x,
+            offset_y,
+            blur,
+        } => .TextShadow {
+            text: text.clone(),
+            rect: s.rect(rect),
+            color,
+            font_size: s.length(font_size),
+            font_family: font_family.clone(),
+            font_weight,
+            font_italic,
+            advance: s.length(advance),
+            baseline: s.length(baseline),
+            offset_x: s.length(offset_x),
+            offset_y: s.length(offset_y),
+            blur: s.length(blur),
+        },
+        .PushTextMaskGroup { rect, runs } => {
+            let scaled_runs: Vec<TextMaskRun> = []
+            for i in 0..runs.len() { scaled_runs.push(scale_text_mask_run(runs[i], s)) }
+            .PushTextMaskGroup { rect: s.rect(rect), runs: scaled_runs }
+        }
+        .PopTextMaskGroup => .PopTextMaskGroup,
+        .PushMaskGroup { rect, mask } => .PushMaskGroup { rect: s.rect(rect), mask: mask.clone() },
+        .PopMaskGroup => .PopMaskGroup,
+        .PushClip { rect } => .PushClip { rect: s.rect(rect) },
+        .PopClip => .PopClip,
+        .PushTransform { matrix } => .PushTransform {
+            matrix: [
+                matrix[0],
+                matrix[1],
+                matrix[2],
+                matrix[3],
+                s.length(matrix[4]),
+                s.length(matrix[5]),
+            ],
+        },
+        .PopTransform => .PopTransform,
+        // Node references carry no geometry of their own; the side tables
+        // are scaled with the same factor by `apply`.
+        .PushSpatial { id } => .PushSpatial { id },
+        .PopSpatial => .PopSpatial,
+        .PushClipNode { id } => .PushClipNode { id },
+        .PopClipNode => .PopClipNode,
+    }
+}
+
+// Nested items past MAX_DISPLAY_DEPTH are dropped instead of recursing.
+priv fn RasterScale.scale_items(s: RasterScale, items: Vec<DisplayItem>, depth: u64) -> Vec<DisplayItem> {
+    let scaled: Vec<DisplayItem> = []
+    if depth >= MAX_DISPLAY_DEPTH { return scaled }
+    for i in 0..items.len() {
+        scaled.push(s.scale_item(items[i], depth + 1))
+    }
+    scaled
+}
+
+priv fn scale_text_mask_run(run: TextMaskRun, s: RasterScale) -> TextMaskRun {
+    TextMaskRun {
+        text: run.text.clone(),
+        rect: s.rect(run.rect),
+        font_size: s.length(run.font_size),
+        font_family: run.font_family.clone(),
+        font_weight: run.font_weight,
+        font_italic: run.font_italic,
+        advance: s.length(run.advance),
+        baseline: s.length(run.baseline),
+    }
+}
+
+priv fn scale_sides(sides: [BorderSide; 4], factor: f32) -> [BorderSide; 4] {
+    [
+        scale_side(sides[0], factor),
+        scale_side(sides[1], factor),
+        scale_side(sides[2], factor),
+        scale_side(sides[3], factor),
+    ]
+}
+
+priv fn scale_side(side: BorderSide, factor: f32) -> BorderSide {
+    BorderSide { width: side.width * factor, ..side }
+}
+
+priv fn scale_length(length: Length, factor: f32) -> Length {
+    match length {
+        .Px(px) => .Px(px * factor),
+        // Percentages and `auto` are resolved against the already-scaled
+        // rectangle by the rasterizer; they must not be multiplied here.
+        other => other,
+    }
+}
+
+priv fn scale_opt_length(length: Option<Length>, factor: f32) -> Option<Length> {
+    match length {
+        .Some(l) => .Some(scale_length(l, factor)),
+        .None => .None,
+    }
+}
+
+priv fn scale_radius(radius: Radius, factor: f32) -> Radius {
+    Radius { x: scale_length(radius.x, factor), y: scale_length(radius.y, factor) }
+}
+
+priv fn scale_radii(radii: BorderRadii, factor: f32) -> BorderRadii {
+    BorderRadii {
+        top_left: scale_radius(radii.top_left, factor),
+        top_right: scale_radius(radii.top_right, factor),
+        bottom_right: scale_radius(radii.bottom_right, factor),
+        bottom_left: scale_radius(radii.bottom_left, factor),
+    }
+}
+
+priv fn scale_shadow(shadow: BoxShadow, factor: f32) -> BoxShadow {
+    BoxShadow {
+        offset_x: shadow.offset_x * factor,
+        offset_y: shadow.offset_y * factor,
+        blur: shadow.blur * factor,
+        spread: shadow.spread * factor,
+        ..shadow
+    }
+}
+
+priv fn scale_filter(filter: FilterFunction, factor: f32) -> FilterFunction {
+    match filter {
+        // `blur()` and `drop-shadow()` lengths are CSS px; the other filter
+        // functions are dimensionless and must stay untouched.
+        .Blur(radius) => .Blur(radius * factor),
+        .DropShadow { offset_x, offset_y, blur, color } => .DropShadow {
+            offset_x: offset_x * factor,
+            offset_y: offset_y * factor,
+            blur: blur * factor,
+            color,
+        },
+        other => other,
+    }
+}
+
+priv fn scale_gradient(gradient: Gradient, factor: f32) -> Gradient {
+    let stops: Vec<GradientStop> = []
+    for i in 0..gradient.stops.len() {
+        let stop = gradient.stops[i]
+        stops.push(GradientStop {
+            color: stop.color,
+            position: scale_opt_length(stop.position, factor),
+        })
+    }
+    let hints: Vec<Option<Length>> = []
+    for i in 0..gradient.hints.len() {
+        hints.push(scale_opt_length(gradient.hints[i], factor))
+    }
+    let kind = match gradient.kind {
+        .Linear(linear) => GradientKind.Linear(linear.clone()),
+        .Radial(radial) => GradientKind.Radial(scale_radial(radial.clone(), factor)),
+        .Conic(conic) => GradientKind.Conic(scale_conic(conic.clone(), factor)),
+    }
+    Gradient {
+        kind,
+        repeating: gradient.repeating,
+        stops,
+        hints,
+        interpolation: gradient.interpolation,
+    }
+}
+
+priv fn scale_radial(radial: RadialGradient, factor: f32) -> RadialGradient {
+    let extent: Option<RadialExtent> = match radial.extent {
+        .Some(e) => {
+            let scaled = match e {
+                .Explicit(rx, ry) => RadialExtent.Explicit(rx * factor, ry * factor),
+                other => other,
+            }
+            .Some(scaled)
+        }
+        .None => .None,
+    }
+    RadialGradient {
+        shape: radial.shape,
+        extent,
+        position: BackgroundPosition {
+            x: scale_length(radial.position.x, factor),
+            y: scale_length(radial.position.y, factor),
+        },
+    }
+}
+
+priv fn scale_conic(conic: ConicGradient, factor: f32) -> ConicGradient {
+    ConicGradient {
+        from_angle: conic.from_angle,
+        position: BackgroundPosition {
+            x: scale_length(conic.position.x, factor),
+            y: scale_length(conic.position.y, factor),
+        },
+    }
+}

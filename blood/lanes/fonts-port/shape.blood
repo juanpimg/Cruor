@@ -1,0 +1,410 @@
+namespace cruor_fonts
+
+// Public font resolution, shaping and glyph rasterization API.
+// Ported from crates/fonts/src/db/shape.rs (plus Font::shape from font.rs).
+
+fn families_joined(families: [str]) -> str {
+    let out = ""
+    let count: u64 = 0
+    for family in families {
+        if count >= 8 {
+            break
+        }
+        if count > 0 {
+            out.push(", ")
+        }
+        out.push(family.clone())
+        count += 1
+    }
+    out
+}
+
+fn face_matches_ref(face: FaceInfo, info: FontRefInfo) -> bool {
+    face.post_script_name == info.post_script_name
+        && face.weight == info.weight
+        && face.style == info.style
+        && face.stretch == info.stretch
+}
+
+// Rendering-facing resolution: an unknown explicit family falls back to the
+// last-resort face instead of failing the whole text run (#1976). The strict
+// `font` contract is unchanged for callers that ask for a named face.
+fn FontDatabase.font_for_rendering(
+    db: FontDatabase,
+    families: [str],
+    weight: u16,
+    style: FontStyle,
+    stretch: Stretch,
+) -> Result<Font, FontError> {
+    match FontDatabase.font(db.clone(), families, weight, style, stretch) {
+        .Ok(font) => .Ok(font),
+        .Err(error) => match error {
+            .FontNotFound { .. } => match FontDatabase.last_resort_face(db, weight, style, stretch) {
+                .Some(id) => FontDatabase.build_font(db, id),
+                .None => .Err(FontError.NoFontAvailable),
+            },
+            other => .Err(other),
+        },
+    }
+}
+
+// Resolves a CSS family list + weight/style to a concrete face. Unknown
+// explicit families produce FontNotFound; generics and the empty list use
+// the documented last-resort face; an empty database is NoFontAvailable.
+pub fn FontDatabase.font(
+    db: FontDatabase,
+    families: [str],
+    weight: u16,
+    style: FontStyle,
+    stretch: Stretch,
+) -> Result<Font, FontError> {
+    // The oracle debug-asserts the CSS range; the clamp is the release behaviour.
+    let weight = clamp_weight(weight)
+    // A family list is a view; copy it once so every helper gets its own value.
+    let family_list = families.to_vec()
+    // CSS Fonts 4 §3.1: an @font-face alias wins; otherwise system-ui would
+    // consult the system DB (a process-wide global in the oracle, omitted here).
+    match FontDatabase.alias_face_with_ranges(
+        db.clone(),
+        family_list.view_of(),
+        weight,
+        style,
+        stretch,
+    ) {
+        .Some(found) => return FontDatabase.build_font_with_ranges(db, found.0, found.1),
+        .None => {}
+    }
+    match FontDatabase.query_face(db.clone(), family_list.view_of(), weight, style, stretch) {
+        .Some(id) => return FontDatabase.build_font(db, id),
+        .None => {}
+    }
+    // CSS Fonts 4 §5.2: an unsatisfied generic must select a real face of that
+    // class, not the last-resort face. The oracle asks the shared system DB for
+    // generic classes here; that delegation is the documented seam (NOTES.md).
+    let uses_generic = false
+    for family in family_list.clone() {
+        if generic_families_contains(ascii_lower(unmark_family(family))) {
+            uses_generic = true
+            break
+        }
+    }
+    if family_list.is_empty() || uses_generic {
+        return match FontDatabase.last_resort_face(db, weight, style, stretch) {
+            .Some(id) => FontDatabase.build_font(db, id),
+            .None => .Err(FontError.NoFontAvailable),
+        }
+    }
+    .Err(FontError.FontNotFound { families: families_joined(family_list.view_of()) })
+}
+
+// Re-resolves a previously observed FontRefInfo to a Font. The recorded
+// face_key wins when this database still holds that face: several
+// @font-face subsets of one web font share a PostScript name but order their
+// glyphs differently (CSS Fonts 4 §4.5). The name-based scan is the fallback
+// for references recorded by another database.
+//
+// The oracle also searches the shared system DB for faces selected by
+// per-glyph fallback; that part is the documented seam (NOTES.md).
+pub fn FontDatabase.font_by_ref(
+    db: FontDatabase,
+    info: FontRefInfo,
+) -> Result<Font, FontError> {
+    let key = match info.face_key.clone() {
+        .Some(key) => key,
+        .None => "",
+    }
+    let by_key: Option<u64> = .None
+    if key != "" {
+        for face in FaceStore.faces(db.store.clone()) {
+            if face_matches_ref(face.clone(), info.clone()) && "${face.id}" == key {
+                by_key = .Some(face.id)
+                break
+            }
+        }
+    }
+    let found = match by_key {
+        .Some(id) => .Some(id),
+        .None => {
+            let matched: Option<u64> = .None
+            for id in db.order.clone() {
+                match FaceStore.face(db.store.clone(), id) {
+                    .Some(face) => {
+                        if face_matches_ref(face, info.clone()) {
+                            matched = .Some(id)
+                            break
+                        }
+                    }
+                    .None => {}
+                }
+            }
+            matched
+        }
+    }
+    match found {
+        .Some(id) => FontDatabase.build_font(db, id),
+        .None => .Err(FontError.FontNotFound { families: info.family.clone() }),
+    }
+}
+
+// Resolves a shaped run's font reference, consulting the system fallback
+// database when the face came from per-glyph fallback (#1977). The system DB
+// is a global in the oracle; this port only has `db` (NOTES.md).
+pub fn FontDatabase.font_by_ref_or_system(
+    db: FontDatabase,
+    info: FontRefInfo,
+) -> Result<Font, FontError> {
+    FontDatabase.font_by_ref(db, info)
+}
+
+// Metrics of the resolved face at `size_px`.
+pub fn FontDatabase.metrics(
+    db: FontDatabase,
+    families: [str],
+    weight: u16,
+    style: FontStyle,
+    size_px: f32,
+) -> Result<FontMetrics, FontError> {
+    let font = FontDatabase.font(db, families, weight, style, Stretch.Normal)?
+    Font.metrics(font, size_px)
+}
+
+// Full OpenType shaping with per-glyph font fallback. Consecutive characters
+// resolving to different fonts are shaped as separate segments
+// (kerning/ligatures do not cross a fallback boundary).
+pub fn FontDatabase.shape(
+    db: FontDatabase,
+    families: [str],
+    weight: u16,
+    style: FontStyle,
+    size_px: f32,
+    text: str,
+) -> Result<ShapedRun, FontError> {
+    Font.validate_size(size_px)?
+    let family_list = families.to_vec()
+    let primary = FontDatabase.font_for_rendering(
+        db.clone(),
+        family_list.view_of(),
+        weight,
+        style,
+        Stretch.Normal,
+    )?
+    let metrics = Font.metrics(primary.clone(), size_px)?
+    let chain = db.clone().fallback_chain(
+        family_list.view_of(),
+        weight,
+        style,
+        primary,
+    )
+    let fonts: Vec<FontRefInfo> = []
+    for font in chain.clone() {
+        fonts.push(font.info())
+    }
+    if text.is_empty() {
+        let glyphs: Vec<ShapedGlyph> = []
+        return .Ok(ShapedRun {
+            glyphs,
+            width: 0.0,
+            ascent: metrics.ascent,
+            descent: metrics.descent,
+            fonts: [fonts[0].clone()],
+        })
+    }
+    let glyphs: Vec<ShapedGlyph> = []
+    let memo: Map<u32, u64> = Map.new()
+    // Current segment: (font index in `chain`, byte start, segment text).
+    let segment: Option<(u64, u64, str)> = .None
+    let byte_index: u64 = 0
+    for ch in text.chars() {
+        let font_index: u64 = 0
+        let inherited = false
+        if is_combining_mark(ch) {
+            match segment.clone() {
+                .Some(current) => {
+                    if chain[current.0].covers_codepoint(ch)
+                        && chain[current.0].has_glyph(ch)
+                    {
+                        font_index = current.0
+                        inherited = true
+                    }
+                }
+                .None => {}
+            }
+        }
+        if !inherited {
+            let cp: u32 = ch
+            match memo.lookup(cp) {
+                .Some(index) => font_index = index,
+                .None => {
+                    let resolved: Option<u64> = .None
+                    for i in 0..chain.len() {
+                        if chain[i].covers_codepoint(ch) && chain[i].has_glyph(ch) {
+                            resolved = .Some(i)
+                            break
+                        }
+                    }
+                    match resolved {
+                        .Some(index) => font_index = index,
+                        .None => match FontDatabase.find_fallback_face_for_char(
+                            db.clone(),
+                            ch,
+                            chain.clone(),
+                            weight,
+                            style,
+                        ) {
+                            .Some(found) => {
+                                let index = chain.len()
+                                let face = found.0.clone()
+                                fonts.push(face.info())
+                                chain.push(face)
+                                font_index = index
+                            }
+                            .None => font_index = 0,
+                        },
+                    }
+                    let _ = memo.insert(cp, font_index)
+                }
+            }
+        }
+        let one_char = std.text.from_scalar(ch.to_u32())
+        match segment.clone() {
+            .Some(current) => {
+                if current.0 == font_index {
+                    let buffer = current.2.clone()
+                    buffer.push(one_char)
+                    segment = .Some((current.0, current.1, buffer))
+                } else {
+                    let shaped = Font.shape_segment(
+                        chain[current.0].clone(),
+                        size_px,
+                        current.2.clone(),
+                        current.1.to_u32(),
+                        current.0,
+                    )?
+                    for glyph in shaped {
+                        glyphs.push(glyph)
+                    }
+                    segment = .Some((font_index, byte_index, one_char))
+                }
+            }
+            .None => segment = .Some((font_index, byte_index, one_char)),
+        }
+        byte_index += char_utf8_len(ch)
+    }
+    match segment {
+        .Some(current) => {
+            let shaped = Font.shape_segment(
+                chain[current.0].clone(),
+                size_px,
+                current.2.clone(),
+                current.1.to_u32(),
+                current.0,
+            )?
+            for glyph in shaped {
+                glyphs.push(glyph)
+            }
+        }
+        .None => {}
+    }
+    // Only emit faces that shaped at least one glyph, remapping glyph.font
+    // so unused fallback faces do not travel with the run (#610). The primary
+    // face (index 0) is always kept.
+    let used: Vec<bool> = Vec.filled(fonts.len(), false)
+    for glyph in glyphs.clone() {
+        if glyph.font < used.len() {
+            used[glyph.font] = true
+        }
+    }
+    if used.len() > 0 {
+        used[0] = true
+    }
+    let remap: Vec<u64> = Vec.filled(fonts.len(), 0)
+    let compact: Vec<FontRefInfo> = []
+    for index in 0..fonts.len() {
+        if used[index] {
+            remap[index] = compact.len()
+            compact.push(fonts[index].clone())
+        }
+    }
+    for i in 0..glyphs.len() {
+        glyphs[i].font = remap[glyphs[i].font]
+    }
+    let width: f32 = 0.0
+    for glyph in glyphs.clone() {
+        width += glyph.x_advance
+    }
+    .Ok(ShapedRun {
+        glyphs,
+        width,
+        ascent: metrics.ascent,
+        descent: metrics.descent,
+        fonts: compact,
+    })
+}
+
+// Rasterizes a glyph of the primary face into an alpha coverage mask.
+pub fn FontDatabase.rasterize_glyph(
+    db: FontDatabase,
+    families: [str],
+    weight: u16,
+    style: FontStyle,
+    size_px: f32,
+    glyph_id: u16,
+) -> Result<GlyphMask, FontError> {
+    let font = FontDatabase.font(db, families, weight, style, Stretch.Normal)?
+    Font.rasterize_glyph(font, size_px, glyph_id.to_u32())
+}
+
+// Rasterizes the glyph for `ch`, applying per-glyph fallback.
+pub fn FontDatabase.rasterize_char(
+    db: FontDatabase,
+    families: [str],
+    weight: u16,
+    style: FontStyle,
+    size_px: f32,
+    ch: char,
+) -> Result<GlyphMask, FontError> {
+    Font.validate_size(size_px)?
+    let family_list = families.to_vec()
+    let primary = FontDatabase.font(db.clone(), family_list.view_of(), weight, style, Stretch.Normal)?
+    if primary.covers_codepoint(ch) && primary.glyph_id(ch) is .Some(glyph_id) {
+        return Font.rasterize_glyph(primary, size_px, glyph_id.to_u32())
+    }
+    let chain = db.clone().fallback_chain(
+        family_list.view_of(),
+        weight,
+        style,
+        primary,
+    )
+    for font in chain.clone() {
+        if font.covers_codepoint(ch) && font.glyph_id(ch) is .Some(glyph_id) {
+            return Font.rasterize_glyph(font, size_px, glyph_id.to_u32())
+        }
+    }
+    match FontDatabase.find_fallback_face_for_char(db, ch, chain.clone(), weight, style) {
+        .Some(found) => return Font.rasterize_glyph(found.0, size_px, found.1.to_u32()),
+        .None => {}
+    }
+    // No face has the glyph: render the primary face's .notdef box.
+    Font.rasterize_glyph(chain[0].clone(), size_px, 0)
+}
+
+// Convenience alias kept for call sites that resolve one face.
+pub fn FontDatabase.resolve(
+    db: FontDatabase,
+    families: [str],
+    weight: u16,
+    style: FontStyle,
+) -> Result<Font, FontError> {
+    FontDatabase.font(db, families, weight, style, Stretch.Normal)
+}
+
+// Decoration line geometry of the resolved face as em ratios (#2369).
+pub fn FontDatabase.text_decoration_metrics(
+    db: FontDatabase,
+    families: [str],
+    weight: u16,
+    style: FontStyle,
+) -> Result<Option<TextDecorationMetrics>, FontError> {
+    let font = FontDatabase.font(db, families, weight, style, Stretch.Normal)?
+    Font.text_decoration_metrics(font)
+}

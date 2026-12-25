@@ -1,0 +1,169 @@
+namespace cruor
+
+// WS-7.2 pure round-trip and security tests for disk serialization, multiple
+// `Set-Cookie` parsing and the `--allow-private-ips` CLI argument helpers.
+// No filesystem, network or window capability is needed.
+
+fn w7_entry(url: str, etag: str, lm: str, stored_at: u64, max_age: u64, no_store: bool, no_cache: bool, body: str) -> CacheEntry {
+    CacheEntry {
+        url: url.clone(),
+        etag: etag.clone(),
+        last_modified: lm.clone(),
+        body: std.bytes.of_str(body.clone()),
+        stored_at,
+        max_age,
+        no_store,
+        no_cache,
+    }
+}
+
+fn w7_jar_cookie(name: str, value: str, domain: str, path: str, secure: bool, http_only: bool, expires_at: u64) -> JarCookie {
+    JarCookie {
+        name: name.clone(),
+        value: value.clone(),
+        domain: domain.clone(),
+        path: path.clone(),
+        secure,
+        http_only,
+        expires_at,
+    }
+}
+
+test "w7 disk: cache TSV round-trips url, validators, freshness and body" {
+    let entries: Vec<CacheEntry> = [
+        w7_entry("https://a.test/p", "\"v1\"", "Sun, 06 Nov 1994 08:49:37 GMT", 1000u64, 3600u64, false, false, "<h1>hello</h1>"),
+        w7_entry("https://b.test/q?x=1", "", "", 1001u64, 0u64, false, true, "body\twith\ttabs\nand\nnewlines"),
+    ]
+    let text = disk_encode_cache(entries.clone())
+    assert text.len() > 0
+    let back = disk_decode_cache(text)
+    assert back.len() == 2u64
+    assert back[0].url == "https://a.test/p"
+    assert back[0].etag == "\"v1\""
+    assert back[0].last_modified == "Sun, 06 Nov 1994 08:49:37 GMT"
+    assert back[0].stored_at == 1000u64
+    assert back[0].max_age == 3600u64
+    assert !back[0].no_store && !back[0].no_cache
+    assert (std.text.from_utf8(back[0].body.clone()) ?? "") == "<h1>hello</h1>"
+    assert back[1].url == "https://b.test/q?x=1"
+    assert back[1].no_cache
+    assert (std.text.from_utf8(back[1].body.clone()) ?? "") == "body\twith\ttabs\nand\nnewlines"
+}
+
+test "w7 disk: no-store and oversized bodies are not persisted" {
+    let secret = w7_entry("https://a.test/secret", "", "", 1000u64, 60u64, true, false, "secret")
+    let huge = w7_entry("https://a.test/huge", "", "", 1000u64, 60u64, false, false,
+        std.text.repeat("x", DISK_MAX_BODY_BYTES + 1u64))
+    let good = w7_entry("https://a.test/ok", "", "", 1000u64, 60u64, false, false, "ok")
+    let text = disk_encode_cache([secret, huge, good])
+    let back = disk_decode_cache(text)
+    assert back.len() == 1u64
+    assert back[0].url == "https://a.test/ok"
+}
+
+test "w7 disk: cache decoder ignores malformed lines and caps entry count" {
+    let bad = "not-a-tsv-line\nzzzz\t\t\t0\t0\t0\t0\tzz\n"
+    assert disk_decode_cache(bad).len() == 0u64
+    let many = ""
+    let i = 0u64
+    while i < DISK_MAX_CACHE_ENTRIES + 5u64 {
+        let key = disk_hex_str("https://a.test/${i}")
+        many.push("${key}\t\t\t1\t60\t0\t0\t6162\n")
+        i += 1u64
+    }
+    assert disk_decode_cache(many).len() == DISK_MAX_CACHE_ENTRIES
+}
+
+test "w7 disk: cookie jar TSV round-trips flags and hex expires_at" {
+    let jar = CookieJar { cookies: [
+        w7_jar_cookie("sid", "abc=1", "a.test", "/dir", true, true, 0u64),
+        w7_jar_cookie("pref", "a\tb\nc", "a.test", "/", false, false, 18_446_744_073_709_551_615u64),
+    ] }
+    let text = disk_encode_jar(jar.clone())
+    assert text.len() > 0
+    let back = disk_decode_jar(text)
+    assert back.cookies.len() == 2u64
+    assert back.cookies[0].name == "sid"
+    assert back.cookies[0].value == "abc=1"
+    assert back.cookies[0].domain == "a.test"
+    assert back.cookies[0].path == "/dir"
+    assert back.cookies[0].secure && back.cookies[0].http_only
+    assert back.cookies[0].expires_at == 0u64
+    assert back.cookies[1].name == "pref"
+    assert back.cookies[1].value == "a\tb\nc"
+    assert !back.cookies[1].secure && !back.cookies[1].http_only
+    assert back.cookies[1].expires_at == 18_446_744_073_709_551_615u64
+    assert CookieJar.header_for(back.clone(), "a.test", "/dir/page", true, 1000u64) == "sid=abc=1; pref=a\tb\nc"
+}
+
+test "w7 disk: jar decoder ignores malformed lines and keeps bounds" {
+    assert disk_decode_jar("garbage\n\t\t\t\t0\t0\t0\n").cookies.len() == 0u64
+    let many = ""
+    let i = 0u64
+    while i < DISK_MAX_JAR_ENTRIES + 10u64 {
+        let name = disk_hex_str("c${i}")
+        let val = disk_hex_str("1")
+        let dom = disk_hex_str("a.test")
+        let pth = disk_hex_str("/")
+        many.push("${name}\t${val}\t${dom}\t${pth}\t0\t0\t0\n")
+        i += 1u64
+    }
+    assert disk_decode_jar(many).cookies.len() <= DISK_MAX_JAR_ENTRIES
+}
+
+// Text-in / text-out round-trip helper: exercises the exact bytes that
+// save_cache_disk/save_jar_disk write without needing the Fs capability.
+fn w7_cache_text_roundtrip(text: str) -> str {
+    disk_encode_cache(disk_decode_cache(text))
+}
+
+fn w7_jar_text_roundtrip(text: str) -> str {
+    disk_encode_jar(disk_decode_jar(text))
+}
+
+test "w7 disk: text round-trip is stable for cache and jar" {
+    let cache_text = disk_encode_cache([w7_entry("https://a.test/p", "\"v1\"", "", 1000u64, 60u64, false, false, "hi")])
+    assert w7_cache_text_roundtrip(cache_text.clone()) == cache_text
+    let jar_text = disk_encode_jar(CookieJar { cookies: [
+        w7_jar_cookie("sid", "abc", "a.test", "/", true, false, 1_700_000_000u64),
+    ] })
+    assert w7_jar_text_roundtrip(jar_text.clone()) == jar_text
+}
+
+test "w7 disk: paths are confined to a sanitized relative directory" {
+    assert disk_safe_dir(disk_app_dir()) == ".cruor-data"
+    assert disk_safe_dir("a/b-c_1") == "a/b-c_1"
+    assert disk_safe_dir("") == ""
+    assert disk_safe_dir("..") == ""
+    assert disk_safe_dir("a/../b") == ""
+    assert disk_safe_dir("/etc") == ""
+    assert disk_safe_dir("a\\b") == ""
+    assert disk_cache_path("..") == ""
+    assert disk_jar_path("/tmp") == "/tmp/cookie-jar.tsv"
+    assert disk_safe_abs_dir("/tmp/../etc") == false
+    assert disk_cache_path(".cruor-data") == ".cruor-data/http-cache.tsv"
+    assert disk_jar_path(".cruor-data") == ".cruor-data/cookie-jar.tsv"
+}
+
+test "w7 cookies: multiple Set-Cookie headers and comma-folded values" {
+    let headers = nav_split_set_cookie("a=1; Expires=Wed, 21 Oct 2015 07:28:00 GMT, b=2; Path=/")
+    assert headers.len() == 2u64
+    assert headers[0] == "a=1; Expires=Wed, 21 Oct 2015 07:28:00 GMT"
+    assert headers[1] == "b=2; Path=/"
+    assert nav_header_lines(["a=1\nb=2".clone(), "c=3".clone()]).len() == 3u64
+
+    let url = "https://a.test/dir/page.html"
+    let jar = apply_set_cookies(CookieJar.new(), ["a=1; HttpOnly".clone(), "b=2; Path=/".clone()], url, 1000u64)
+    assert jar.cookies.len() == 2u64
+    assert CookieJar.header_for(jar.clone(), "a.test", "/dir/page.html", true, 1000u64) == "a=1; b=2"
+    assert CookieJar.header_for(jar, "a.test", "/", true, 1000u64) == "b=2"
+}
+
+test "w7 cli: --allow-private-ips is opt-in and order-independent" {
+    assert !nav_has_arg(["--ui".clone(), "https://example.test".clone()], "--allow-private-ips")
+    assert nav_has_arg(["--allow-private-ips".clone(), "--ui".clone()], "--allow-private-ips")
+    assert nav_has_arg(["--dump".clone(), "page.html".clone(), "--allow-private-ips".clone()], "--allow-private-ips")
+    let pos = nav_args_without(["--ui".clone(), "--allow-private-ips".clone(), "https://a.test".clone()], "--allow-private-ips")
+    assert pos.len() == 2u64
+    assert pos[0] == "--ui" && pos[1] == "https://a.test"
+}

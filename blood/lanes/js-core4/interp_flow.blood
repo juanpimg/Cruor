@@ -1,0 +1,172 @@
+namespace js
+
+// Control-flow statements that need unwinding support: switch, try/catch/
+// finally and the catch-scope helper.
+
+fn Interp.exec_switch(mut ix: Interp, move subject: Expr, move cases: Vec<SwitchCase>) -> Flow fails { JsError } {
+    let subj = ix.eval(subject)?
+    let start: Option<u64> = Option.None
+    let default_at: Option<u64> = Option.None
+    let i: u64 = 0
+    while i < cases.len() {
+        let cond = cases[i].cond.clone()
+        match cond {
+            .Some(e) => {
+                let v = ix.eval(e)?
+                if Value.strict_eq(subj, v) {
+                    start = Option.Some(i)
+                    break
+                }
+            },
+            .None => default_at = Option.Some(i),
+        }
+        i += 1
+    }
+    let chosen = match start {
+        .Some(s) => Option.Some(s),
+        .None => default_at,
+    }
+    match chosen {
+        .Some(s) => {
+            let j = s
+            while j < cases.len() {
+                let flow = ix.exec_block(cases[j].body.clone())?
+                match move flow {
+                    .Normal => {},
+                    .Break => return Flow.Normal,
+                    other => return other,
+                }
+                j += 1
+            }
+        },
+        .None => {},
+    }
+    Flow.Normal
+}
+
+// try/catch/finally. The finalizer always runs; a non-normal flow or a throw
+// from it overrides whatever the try/catch produced.
+fn Interp.exec_try(
+    mut ix: Interp,
+    move block: Vec<Stmt>,
+    move param: Option<str>,
+    move handler: Vec<Stmt>,
+    move finalizer: Option<Vec<Stmt>>,
+) -> Flow fails { JsError } {
+    let first: Outcome = try {
+        Outcome.Flow(ix.exec_block(block)?)
+    } catch {
+        JsError.Thrown { value } => Outcome.Thrown(value),
+    }
+    let after: Outcome = try {
+        match first {
+            .Flow(f) => Outcome.Flow(f),
+            .Thrown(err) => Outcome.Flow(ix.run_handler(param, handler, err)?),
+        }
+    } catch {
+        JsError.Thrown { value } => Outcome.Thrown(value),
+    }
+    let flow = Flow.Normal
+    let pending: Option<Value> = Option.None
+    match after {
+        .Flow(f) => flow = f,
+        .Thrown(v) => pending = Option.Some(v),
+    }
+    match finalizer {
+        .Some(fin) => {
+            let fflow = ix.exec_block(fin)?
+            match fflow {
+                .Normal => {},
+                other => return other,
+            }
+        },
+        .None => {},
+    }
+    match pending {
+        .Some(v) => fail JsError.Thrown { value: v },
+        .None => {},
+    }
+    flow
+}
+
+// Run a catch block in its own frame with the thrown value bound to `param`.
+fn Interp.run_handler(mut ix: Interp, move param: Option<str>, move handler: Vec<Stmt>, move err: Value) -> Flow fails { JsError } {
+    if handler.len() == 0 {
+        return Flow.Normal
+    }
+    let caller = ix.current
+    ix.frames.push(Frame { parent: caller, vars: [] })
+    let id = ix.frames.len() - 1
+    ix.current = id
+    let outcome: Outcome = try {
+        match param {
+            .Some(name) => ix.define(name, err),
+            .None => {},
+        }
+        Outcome.Flow(ix.exec_block(handler)?)
+    } catch {
+        JsError.Thrown { value } => Outcome.Thrown(value),
+    }
+    ix.current = caller
+    match outcome {
+        .Flow(f) => f,
+        .Thrown(v) => fail JsError.Thrown { value: v },
+    }
+}
+
+// --- for...in / for...of ---------------------------------------------------
+
+// Own enumerable keys: array indices first, then property keys in insertion
+// order. Inherited properties are not enumerated (documented limitation).
+fn Interp.iter_keys(ix: Interp, v: Value) -> Vec<Value> {
+    let out: Vec<Value> = []
+    match v {
+        .Obj(h) => {
+            if ix.heap[h].tag == .Array {
+                for i in 0..ix.heap[h].items.len() {
+                    out.push(Value.Str(u64_text(i)))
+                }
+            }
+            for i in 0..ix.heap[h].props.len() {
+                out.push(Value.Str(ix.heap[h].props[i].key.clone()))
+            }
+        },
+        _ => {},
+    }
+    out
+}
+
+// Iterable values: array elements, Map entries as [key, value] pairs, Set
+// values, or the code points of a string.
+fn Interp.iter_values(mut ix: Interp, v: Value) -> Vec<Value> {
+    let out: Vec<Value> = []
+    match v {
+        .Obj(h) => {
+            if ix.heap[h].tag == .Array {
+                for i in 0..ix.heap[h].items.len() {
+                    out.push(ix.heap[h].items[i].clone())
+                }
+            } else if ix.heap[h].tag == .Map {
+                let i: u64 = 0
+                while i + 1 < ix.heap[h].items.len() {
+                    let pair: Vec<Value> = []
+                    pair.push(ix.heap[h].items[i].clone())
+                    pair.push(ix.heap[h].items[i + 1].clone())
+                    out.push(Value.Obj(ix.alloc_array(pair)))
+                    i += 2
+                }
+            } else if ix.heap[h].tag == .Set {
+                for i in 0..ix.heap[h].items.len() {
+                    out.push(ix.heap[h].items[i].clone())
+                }
+            }
+        },
+        .Str(s) => {
+            for c in s.chars() {
+                out.push(Value.Str(std.text.from_scalar(c)))
+            }
+        },
+        _ => {},
+    }
+    out
+}

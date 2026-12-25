@@ -1,0 +1,555 @@
+namespace cruor_webview
+
+// Zero-relayout 60 fps streaming/MSE video stepping, on-canvas controls,
+// fullscreen management and audio command drainage for WebView.
+//
+// Ported from crates/webview/src/media_playback.rs. Blood has no `&mut`
+// field views across calls, so a WebFrame is taken out of the WebView,
+// updated and put back; every path restores it (NOTES.md).
+
+// Decoded and streaming media state for the active WebFrame.
+pub struct MediaPlaybackState {
+    compositor: VideoLayerCompositor
+    tracks: Vec<RenderedVideoTrack>
+    current_time_secs: f64
+    last_frame_indices: Vec<Option<u64>>
+    pending_audio: Vec<RenderedAudioTrack>
+    stream: Option<LiveStreamController>
+    stream_rect: Option<VideoLayerRect>
+    saved_fullscreen_bg: Option<(u32, u32, Vec<Color>)>
+}
+
+pub fn MediaPlaybackState.default() -> MediaPlaybackState {
+    MediaPlaybackState {
+        compositor: VideoLayerCompositor.new(60),
+        tracks: [],
+        current_time_secs: 0.0,
+        last_frame_indices: [],
+        pending_audio: [],
+        stream: .None,
+        stream_rect: .None,
+        saved_fullscreen_bg: .None,
+    }
+}
+
+pub fn MediaPlaybackState.stop_streams(mut m: MediaPlaybackState) {
+    let stream_now = m.stream
+    m.stream = .None
+    match stream_now {
+        .Some(stream) => LiveStreamController.stop(mut stream),
+        .None => {}
+    }
+}
+
+// Replaces the track list; `preserve_matching_stream` keeps a live stream
+// when the next track list still has the same node and a valid rectangle.
+pub fn MediaPlaybackState.sync_tracks(
+    mut m: MediaPlaybackState,
+    tracks: Vec<RenderedVideoTrack>,
+    preserve_matching_stream: bool,
+) {
+    if preserve_matching_stream {
+        let stream_now = m.stream
+        match stream_now {
+            .Some(existing) => {
+                let next_track: Option<RenderedVideoTrack> = .None
+                for i in 0..tracks.len() {
+                    if tracks[i].stream is .Some(_) {
+                        next_track = .Some(tracks[i].clone())
+                        break
+                    }
+                }
+                match next_track {
+                    .Some(track) => {
+                        if track.node_id == existing.node_id
+                            && track.rect_width > 0
+                            && track.rect_height > 0
+                        {
+                            let rect = VideoLayerRect.new(
+                                track.rect_x,
+                                track.rect_y,
+                                track.rect_width,
+                                track.rect_height,
+                            )
+                            VideoLayerCompositor.register_layer(
+                                mut m.compositor,
+                                track.node_id,
+                                rect,
+                            )
+                            m.stream_rect = .Some(rect)
+                            m.tracks = tracks.clone()
+                            return
+                        }
+                    }
+                    .None => {}
+                }
+            }
+            .None => {}
+        }
+    }
+
+    let stream_now = m.stream
+    m.stream = .None
+    match stream_now {
+        .Some(old) => LiveStreamController.stop(mut old),
+        .None => {}
+    }
+
+    m.compositor = VideoLayerCompositor.new(60)
+    m.tracks = tracks
+    m.current_time_secs = 0.0
+    m.last_frame_indices = []
+    for _ in 0..m.tracks.len() {
+        m.last_frame_indices.push(.None)
+    }
+    m.pending_audio.clear()
+    m.stream_rect = .None
+    m.saved_fullscreen_bg = .None
+
+    for idx in 0..m.tracks.len() {
+        let track = m.tracks[idx].clone()
+        if track.rect_width > 0 && track.rect_height > 0 {
+            let rect = VideoLayerRect.new(
+                track.rect_x,
+                track.rect_y,
+                track.rect_width,
+                track.rect_height,
+            )
+            VideoLayerCompositor.register_layer(mut m.compositor, track.node_id, rect)
+            if track.frames.len() > 0 {
+                let first = track.frames[0].clone()
+                match UploadedVideoFrame.new(first.width, first.height, first.pts_secs, first.rgba) {
+                    .Some(uploaded) => {
+                        if VideoLayerCompositor.upload_frame(
+                            mut m.compositor,
+                            track.node_id,
+                            uploaded,
+                        ) {
+                            m.last_frame_indices[idx] = .Some(0)
+                        }
+                    }
+                    .None => {}
+                }
+            }
+            if m.stream is .None {
+                match track.stream {
+                    .Some(source) => {
+                        m.stream = .Some(LiveStreamController.new(track.node_id, source))
+                        m.stream_rect = .Some(rect)
+                    }
+                    .None => {}
+                }
+            }
+        }
+        match track.audio {
+            .Some(audio) => m.pending_audio.push(audio),
+            .None => {}
+        }
+    }
+}
+
+pub fn MediaPlaybackState.has_active_video(m: MediaPlaybackState) -> bool {
+    match m.stream {
+        .Some(stream) => return LiveStreamController.is_active(stream),
+        .None => {}
+    }
+    for i in 0..m.tracks.len() {
+        let track = m.tracks[i].clone()
+        if track.frames.len() > 1
+            && track.rect_width > 0
+            && track.rect_height > 0
+            && (track.duration_secs <= 0.0 || m.current_time_secs < track.duration_secs)
+        {
+            return true
+        }
+    }
+    false
+}
+
+pub fn MediaPlaybackState.active_display_rect(
+    m: MediaPlaybackState,
+    pixmap_w: u32,
+    pixmap_h: u32,
+) -> Option<VideoLayerRect> {
+    if VideoLayerCompositor.is_fullscreen(m.compositor) {
+        return .Some(VideoLayerRect.new(0, 0, pixmap_w, pixmap_h))
+    }
+    m.stream_rect
+}
+
+// Index of the frame whose pts is at or before `time_secs` (binary search,
+// Rust's `partition_point`).
+pub fn frame_index_at(frames: Vec<RenderedVideoFrame>, time_secs: f64) -> Option<u64> {
+    let lo: u64 = 0
+    let hi = frames.len()
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        if frames[mid].pts_secs <= time_secs {
+            lo = mid + 1
+        } else {
+            hi = mid
+        }
+    }
+    if lo == 0 {
+        if frames.len() > 0 { .Some(0) } else { .None }
+    } else {
+        .Some(lo - 1)
+    }
+}
+
+// Commits a newly rendered frame and refreshes media state.
+pub fn WebView.commit_frame(mut w: WebView, frame: WebFrame) {
+    MediaPlaybackState.sync_tracks(mut w.media, frame.video_tracks.clone(), false)
+    w.frame = .Some(frame)
+}
+
+// Commits a full-page frame while preserving a running stream.
+pub fn WebView.commit_full_page_frame(mut w: WebView, frame: WebFrame) {
+    MediaPlaybackState.sync_tracks(mut w.media, frame.video_tracks.clone(), true)
+    w.frame = .Some(frame)
+}
+
+// Halts active media streams before a fresh navigation.
+pub fn WebView.stop_active_streams(mut w: WebView) {
+    MediaPlaybackState.stop_streams(mut w.media)
+}
+
+// Attaches a streaming/predecoded track onto the loaded frame.
+pub fn WebView.attach_streaming_video_track(mut w: WebView, track: RenderedVideoTrack) {
+    if w.frame is .Some(frame) {
+        let updated = frame
+        updated.video_tracks = [track]
+        w.frame = .Some(updated)
+    }
+    let tracks = match w.frame {
+        .Some(frame) => frame.video_tracks.clone(),
+        .None => [],
+    }
+    MediaPlaybackState.sync_tracks(mut w.media, tracks, false)
+}
+
+pub fn WebView.has_active_video(w: WebView) -> bool {
+    MediaPlaybackState.has_active_video(w.media)
+}
+
+pub fn WebView.has_video_player(w: WebView) -> bool {
+    if w.media.stream is .Some(_) { return true }
+    for i in 0..w.media.tracks.len() {
+        let track = w.media.tracks[i].clone()
+        if track.frames.len() > 1 && track.rect_width > 0 && track.rect_height > 0 {
+            return true
+        }
+    }
+    false
+}
+
+pub fn WebView.is_video_fullscreen(w: WebView) -> bool {
+    VideoLayerCompositor.is_fullscreen(w.media.compositor)
+}
+
+// True when (x, y) in CSS pixels falls inside an interactive video layer.
+pub fn WebView.is_point_over_video(w: WebView, x: f32, y: f32) -> bool {
+    let frame = match w.frame {
+        .Some(frame) => frame,
+        .None => return false,
+    }
+    let rect = match MediaPlaybackState.active_display_rect(
+        w.media,
+        frame.pixmap.width,
+        frame.pixmap.height,
+    ) {
+        .Some(rect) => rect,
+        .None => return false,
+    }
+    x >= VideoLayerRect.x(rect).to_f32()
+        && y >= VideoLayerRect.y(rect).to_f32()
+        && x < sat_add_u32(VideoLayerRect.x(rect), VideoLayerRect.width(rect)).to_f32()
+        && y < sat_add_u32(VideoLayerRect.y(rect), VideoLayerRect.height(rect)).to_f32()
+}
+
+// Advances playback by dt and composites changed frames in place.
+pub fn WebView.advance_video(mut w: WebView, dt_secs: f64) -> bool {
+    if !dt_secs.is_finite() || dt_secs <= 0.0 || !MediaPlaybackState.has_active_video(w.media) {
+        return false
+    }
+
+    if w.media.stream is .Some(_) {
+        let stream_now = w.media.stream
+        w.media.stream = .None
+        match stream_now {
+            .Some(stream) => {
+                let node_id = stream.node_id
+                let (new_frame, hud_dirty) = LiveStreamController.tick(mut stream, dt_secs)
+                let uploaded = false
+                match new_frame {
+                    .Some(frame_data) => {
+                        uploaded = VideoLayerCompositor.upload_frame(
+                            mut w.media.compositor,
+                            node_id,
+                            frame_data,
+                        )
+                    }
+                    .None => {}
+                }
+                w.media.stream = .Some(stream)
+                if !uploaded && !hud_dirty { return false }
+                return WebView.redraw_video_overlay(mut w)
+            }
+            .None => {}
+        }
+    }
+
+    let frame = match w.frame {
+        .Some(frame) => frame,
+        .None => return false,
+    }
+    let max_duration: f64 = 0.0
+    for i in 0..w.media.tracks.len() {
+        let track = w.media.tracks[i].clone()
+        if track.frames.len() > 1 && track.rect_width > 0 && track.rect_height > 0 {
+            if track.duration_secs > max_duration { max_duration = track.duration_secs }
+        }
+    }
+    let next_time = if max_duration > 0.0 {
+        (w.media.current_time_secs + dt_secs).min(max_duration)
+    } else {
+        w.media.current_time_secs + dt_secs
+    }
+    w.media.current_time_secs = next_time
+
+    let any_uploaded = false
+    for idx in 0..w.media.tracks.len() {
+        let track = w.media.tracks[idx].clone()
+        if track.frames.len() == 0 || track.rect_width == 0 || track.rect_height == 0 {
+            continue
+        }
+        let target_idx = match frame_index_at(track.frames.clone(), next_time) {
+            .Some(index) => index,
+            .None => continue,
+        }
+        let already = match w.media.last_frame_indices[idx] {
+            .Some(previous) => previous == target_idx,
+            .None => false,
+        }
+        if already { continue }
+        let media_frame = track.frames[target_idx].clone()
+        match UploadedVideoFrame.new(
+            media_frame.width,
+            media_frame.height,
+            media_frame.pts_secs,
+            media_frame.rgba,
+        ) {
+            .Some(uploaded) => {
+                if VideoLayerCompositor.upload_frame(
+                    mut w.media.compositor,
+                    track.node_id,
+                    uploaded,
+                ) {
+                    w.media.last_frame_indices[idx] = .Some(target_idx)
+                    any_uploaded = true
+                }
+            }
+            .None => {}
+        }
+    }
+    if !any_uploaded {
+        w.frame = .Some(frame)
+        return false
+    }
+    let composited = VideoLayerCompositor.composite_onto(
+        w.media.compositor,
+        mut frame.pixmap,
+    )
+    let updated = frame
+    if composited > 0 {
+        updated.png.clear()
+        w.frame = .Some(updated)
+        true
+    } else {
+        w.frame = .Some(updated)
+        false
+    }
+}
+
+// Handles pointer clicks on the video viewport or bottom controls bar.
+pub fn WebView.handle_video_click(mut w: WebView, x: f32, y: f32) -> bool {
+    let (pixmap_w, pixmap_h) = match w.frame {
+        .Some(frame) => (frame.pixmap.width, frame.pixmap.height),
+        .None => return false,
+    }
+    let rect = match MediaPlaybackState.active_display_rect(w.media, pixmap_w, pixmap_h) {
+        .Some(rect) => rect,
+        .None => return false,
+    }
+    let has_qualities = match w.media.stream {
+        .Some(stream) => LiveStreamController.has_multiple_qualities(stream),
+        .None => false,
+    }
+    let action = match hit_test_video_controls(rect, x, y, has_qualities) {
+        .Some(action) => action,
+        .None => return false,
+    }
+
+    let stream_now = w.media.stream
+    w.media.stream = .None
+    match stream_now {
+        .Some(stream) => {
+            let node_id = stream.node_id
+            let (uploaded_frame, toggle_fs) = LiveStreamController.apply_action(mut stream, action)
+            match uploaded_frame {
+                .Some(uploaded) => {
+                    let _ = VideoLayerCompositor.upload_frame(
+                        mut w.media.compositor,
+                        node_id,
+                        uploaded,
+                    )
+                }
+                .None => {}
+            }
+            w.media.stream = .Some(stream)
+            if toggle_fs { WebView.toggle_video_fullscreen(mut w) }
+        }
+        .None => {}
+    }
+    let _ = WebView.redraw_video_overlay(mut w)
+    true
+}
+
+// Handles keyboard player shortcuts.
+pub fn WebView.handle_video_key(mut w: WebView, key: str) -> bool {
+    let is_fullscreen = VideoLayerCompositor.is_fullscreen(w.media.compositor)
+    let stream_now = w.media.stream
+    match stream_now {
+        .Some(stream) => {
+            let node_id = stream.node_id
+            let (handled, uploaded_frame, toggle_fs) =
+                LiveStreamController.apply_key(mut stream, key, is_fullscreen)
+            w.media.stream = .Some(stream)
+            if !handled { return false }
+            match uploaded_frame {
+                .Some(uploaded) => {
+                    let _ = VideoLayerCompositor.upload_frame(
+                        mut w.media.compositor,
+                        node_id,
+                        uploaded,
+                    )
+                }
+                .None => {}
+            }
+            if toggle_fs { WebView.toggle_video_fullscreen(mut w) }
+        }
+        .None => return false,
+    }
+    let _ = WebView.redraw_video_overlay(mut w)
+    true
+}
+
+// Drains newly committed legacy PCM audio tracks.
+pub fn WebView.take_audio_tracks(mut w: WebView) -> Vec<RenderedAudioTrack> {
+    let out = w.media.pending_audio.clone()
+    w.media.pending_audio.clear()
+    out
+}
+
+// Drains queued real-time streaming audio commands.
+pub fn WebView.take_audio_commands(mut w: WebView) -> Vec<AudioStreamCommand> {
+    let stream_now = w.media.stream
+    w.media.stream = .None
+    let out = match stream_now {
+        .Some(stream) => {
+            let commands = LiveStreamController.take_audio_commands(mut stream)
+            w.media.stream = .Some(stream)
+            commands
+        }
+        .None => [],
+    }
+    out
+}
+
+fn WebView.toggle_video_fullscreen(mut w: WebView) {
+    let node_id = match w.media.stream {
+        .Some(stream) => stream.node_id,
+        .None => return,
+    }
+    if VideoLayerCompositor.is_fullscreen(w.media.compositor) {
+        VideoLayerCompositor.exit_fullscreen(mut w.media.compositor)
+        let saved = w.media.saved_fullscreen_bg
+        w.media.saved_fullscreen_bg = .None
+        match saved {
+            .Some((width, height, pixels)) => match w.frame {
+                .Some(frame) => {
+                    if frame.pixmap.width == width
+                        && frame.pixmap.height == height
+                        && frame.pixmap.pixels.len() == pixels.len()
+                    {
+                        let updated = frame
+                        for i in 0..pixels.len() {
+                            updated.pixmap.pixels[i] = pixels[i]
+                        }
+                        w.frame = .Some(updated)
+                    }
+                }
+                .None => {}
+            },
+            .None => {}
+        }
+    } else {
+        match w.frame {
+            .Some(frame) => {
+                w.media.saved_fullscreen_bg = .Some((
+                    frame.pixmap.width,
+                    frame.pixmap.height,
+                    frame.pixmap.pixels.clone(),
+                ))
+            }
+            .None => {}
+        }
+        let _ = VideoLayerCompositor.enter_fullscreen(mut w.media.compositor, node_id)
+    }
+}
+
+fn WebView.redraw_video_overlay(mut w: WebView) -> bool {
+    let frame = match w.frame {
+        .Some(frame) => frame,
+        .None => return false,
+    }
+    let is_fullscreen = VideoLayerCompositor.is_fullscreen(w.media.compositor)
+    let active_rect = if is_fullscreen {
+        .Some(VideoLayerRect.new(0, 0, frame.pixmap.width, frame.pixmap.height))
+    } else {
+        w.media.stream_rect
+    }
+    let composited = VideoLayerCompositor.composite_onto(
+        w.media.compositor,
+        mut frame.pixmap,
+    )
+    let updated = frame
+    let stream_now = w.media.stream
+    w.media.stream = .None
+    match stream_now {
+        .Some(stream) => {
+            LiveStreamController.clear_redraw(mut stream)
+            match active_rect {
+                .Some(rect) => {
+                    let hud = LiveStreamController.hud_state(stream, is_fullscreen)
+                    draw_video_controls(mut updated.pixmap, rect, hud)
+                    updated.png.clear()
+                    w.frame = .Some(updated)
+                    w.media.stream = .Some(stream)
+                    return true
+                }
+                .None => {}
+            }
+            w.media.stream = .Some(stream)
+        }
+        .None => {}
+    }
+    if composited > 0 {
+        updated.png.clear()
+        w.frame = .Some(updated)
+        true
+    } else {
+        w.frame = .Some(updated)
+        false
+    }
+}

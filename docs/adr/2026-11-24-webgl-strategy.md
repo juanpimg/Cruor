@@ -3,7 +3,7 @@
 - **Estado**: ACEPTADO — decisión (a) del plan vigente, ejecutada en el WP `WP-DEPTH-m6-webgl-software`.
 - **Fecha**: 2026-11-24 (plan), registrado 2026-11-25 con código, tests y WPT medidos.
 - **Hito**: M6, criterio «WebGL 1 por software» (`docs/status/progress.toml:157` antes del cierre).
-- **Referencias**: spec v2 §4.1 (`docs/superpowers/specs/2026-11-24-megi-ambition-design.md:76`); master plan M6 (`docs/superpowers/plans/2026-11-24-megi-ambition-master-plan.md:96`); plan de gráficos, Tasks 1 y 3 (`docs/superpowers/plans/2026-11-24-graphics-media-plan.md:27-37`, `:51-58`); medición WPT (`docs/status/wpt.json`, `docs/status/wpt.md`).
+- **Referencias**: spec v2 §4.1 (`docs/superpowers/specs/2026-11-24-cruor-ambition-design.md:76`); master plan M6 (`docs/superpowers/plans/2026-11-24-cruor-ambition-master-plan.md:96`); plan de gráficos, Tasks 1 y 3 (`docs/superpowers/plans/2026-11-24-graphics-media-plan.md:27-37`, `:51-58`); medición WPT (`docs/status/wpt.json`, `docs/status/wpt.md`).
 
 ## Contexto
 
@@ -24,8 +24,8 @@ Se adopta la **rama (a): rasterizador software en Rust puro**, dentro de `Canvas
 
 ## Evidencia medida
 
-- `cargo +1.99.1 test -p megi-js --test webgl_tests` → **5 passed / 0 failed**, EXIT=0. Incluye `webgl_triangle_rasterises_a_real_surface_region` y `webgl_buffer_sub_data_accepts_nan_offset_without_error`; el primero falló en rojo con `left: "255,0,0,255|255,0,0,255"`, el segundo con `TypeError: not a callable function`.
-- Harness `cargo +1.99.1 run --release -p megi-test-harness -- --summary` → `webgl Total: 1 / 1 tests passed`, sin `[FAIL]`, `Conformance gate: PASS`, EXIT=0.
+- `cargo +1.99.1 test -p cruor-js --test webgl_tests` → **5 passed / 0 failed**, EXIT=0. Incluye `webgl_triangle_rasterises_a_real_surface_region` y `webgl_buffer_sub_data_accepts_nan_offset_without_error`; el primero falló en rojo con `left: "255,0,0,255|255,0,0,255"`, el segundo con `TypeError: not a callable function`.
+- Harness `cargo +1.99.1 run --release -p cruor-test-harness -- --summary` → `webgl Total: 1 / 1 tests passed`, sin `[FAIL]`, `Conformance gate: PASS`, EXIT=0.
 - `tools/wpt_report.py --write` → `wpt.json/wpt.md (596/596)`; `tools/wpt_gate.py --rebaseline` → `rebaselined 596/596` (manifest cambió al adoptar dos archivos nuevos y hubo **0 FAIL**); `tools/wpt_gate.py --check` → `PASS — 596/596 subtests, allowlist clean`; `tools/vendor_wpt.py --check` → `135 declared file(s)`.
 - `tools/render_fixture.sh` → dos md5 `3d079f295aa37f644196272a7bdf12f8`, «byte-identical across two runs» y coincidencia byte-for-byte con el golden, EXIT=0.
 
@@ -47,9 +47,9 @@ Se adopta la **rama (a): rasterizador software en Rust puro**, dentro de `Canvas
 
 ```bash
 PATH=/home/jp/.cargo/bin:$PATH TMPDIR=/var/tmp CARGO_FORK_AUTO_UPDATE=0 \
-  CARGO_BUILD_JOBS=1 nice -n 19 cargo +1.99.1 test -p megi-js --test webgl_tests
+  CARGO_BUILD_JOBS=1 nice -n 19 cargo +1.99.1 test -p cruor-js --test webgl_tests
 PATH=/home/jp/.cargo/bin:$PATH TMPDIR=/var/tmp CARGO_FORK_AUTO_UPDATE=0 \
-  CARGO_BUILD_JOBS=1 nice -n 19 cargo +1.99.1 run --release -p megi-test-harness -- --summary
+  CARGO_BUILD_JOBS=1 nice -n 19 cargo +1.99.1 run --release -p cruor-test-harness -- --summary
 python3 tools/vendor_wpt.py --check
 python3 tools/wpt_gate.py --check
 python3 tools/wpt_report.py --check

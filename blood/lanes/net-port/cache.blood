@@ -1,0 +1,238 @@
+namespace cruor_net
+
+// HTTP cache policy parsing (`Cache-Control`, `Expires`, validators, `Vary`).
+// Ported from crates/net/src/cache.rs.
+//
+// Time is Unix seconds (i64) instead of `std::time::SystemTime`: Blood has no
+// wall-clock value type in a pure function, so the caller passes `now`.
+// Deliberate limitations are the oracle's: only IMF-fixdate `Expires`,
+// one variant per URL, s-maxage as a private-cache fallback.
+
+// Parsed `Cache-Control` freshness policy for one response.
+@derive(Eq)
+pub struct CachePolicy {
+    no_store: bool,
+    no_cache: bool,
+    must_revalidate: bool,
+    max_age: Option<u64>,
+    s_maxage: Option<u64>,
+    age: Option<u64>,
+    expires_at: Option<i64>,
+    expires_invalid: bool,
+    etag: Option<str>,
+    last_modified: Option<str>,
+    vary: Vary,
+}
+
+// Which request headers select the cached variant (`Vary`).
+@derive(Copy, Eq)
+pub struct Vary {
+    accept_encoding: bool,
+    user_agent: bool,
+    star: bool,
+}
+
+pub fn CachePolicy.default() -> CachePolicy {
+    CachePolicy {
+        no_store: false,
+        no_cache: false,
+        must_revalidate: false,
+        max_age: Option.None,
+        s_maxage: Option.None,
+        age: Option.None,
+        expires_at: Option.None,
+        expires_invalid: false,
+        etag: Option.None,
+        last_modified: Option.None,
+        vary: Vary.default(),
+    }
+}
+
+pub fn Vary.default() -> Vary {
+    Vary { accept_encoding: false, user_agent: false, star: false }
+}
+
+pub fn CachePolicy.no_store(p: CachePolicy) -> bool { p.no_store }
+pub fn CachePolicy.no_cache(p: CachePolicy) -> bool { p.no_cache }
+pub fn CachePolicy.must_revalidate(p: CachePolicy) -> bool { p.must_revalidate }
+pub fn CachePolicy.max_age(p: CachePolicy) -> Option<u64> { p.max_age.clone() }
+pub fn CachePolicy.s_maxage(p: CachePolicy) -> Option<u64> { p.s_maxage.clone() }
+pub fn CachePolicy.age(p: CachePolicy) -> Option<u64> { p.age.clone() }
+pub fn CachePolicy.expires_at(p: CachePolicy) -> Option<i64> { p.expires_at.clone() }
+pub fn CachePolicy.expires_invalid(p: CachePolicy) -> bool { p.expires_invalid }
+pub fn CachePolicy.etag(p: CachePolicy) -> Option<str> { p.etag.clone() }
+pub fn CachePolicy.last_modified(p: CachePolicy) -> Option<str> { p.last_modified.clone() }
+pub fn CachePolicy.vary(p: CachePolicy) -> Vary { p.vary }
+pub fn Vary.accept_encoding(v: Vary) -> bool { v.accept_encoding }
+pub fn Vary.user_agent(v: Vary) -> bool { v.user_agent }
+pub fn Vary.star(v: Vary) -> bool { v.star }
+
+// Freshness lifetime from explicit headers. `max-age` wins over `Expires`;
+// `no-cache` forces zero so the entry is always revalidated.
+pub fn CachePolicy.explicit_lifetime(p: CachePolicy, now: i64) -> Option<u64> {
+    if p.no_cache {
+        return Option.Some(0)
+    }
+    match p.max_age.clone() {
+        .Some(max_age) => return Option.Some(max_age),
+        .None => {}
+    }
+    // s-maxage applies to shared caches only (RFC 9111 §5.2.2.1); this is a
+    // private cache, so it is deliberately not used here (#1343).
+    if p.expires_invalid {
+        return Option.Some(0)
+    }
+    match p.expires_at.clone() {
+        .Some(expires) => {
+            if expires <= now {
+                Option.Some(0)
+            } else {
+                Option.Some((expires - now).to_u64())
+            }
+        }
+        .None => Option.None,
+    }
+}
+
+// Freshness lifetime minus the response's `Age` (RFC 9111 §4.2.3).
+pub fn CachePolicy.freshness_lifetime(p: CachePolicy, now: i64) -> Option<u64> {
+    let lifetime = p.explicit_lifetime(now)?
+    let age = match p.age.clone() {
+        .Some(seconds) => seconds,
+        .None => 0,
+    }
+    if age >= lifetime {
+        Option.Some(0)
+    } else {
+        Option.Some(lifetime - age)
+    }
+}
+
+// Only `no-cache` forces revalidation before *every* reuse; `must-revalidate`
+// only forbids serving a stale response (RFC 9111 §5.2.2.2, #1344).
+pub fn CachePolicy.requires_revalidation(p: CachePolicy) -> bool { p.no_cache }
+
+pub fn CachePolicy.uncacheable(p: CachePolicy) -> bool { p.no_store || p.vary.star }
+
+pub fn CachePolicy.has_validators(p: CachePolicy) -> bool {
+    match p.etag.clone() {
+        .Some(_) => true,
+        .None => match p.last_modified.clone() {
+            .Some(_) => true,
+            .None => false,
+        },
+    }
+}
+
+// Parses cache-relevant response headers. `now` is Unix seconds and decides
+// whether a valid `Expires` date is in the future.
+pub fn cache_parse_policy(headers: Vec<(str, str)>, now: i64) -> CachePolicy {
+    let policy = CachePolicy.default()
+    let vary_values: Vec<str> = []
+    for pair in headers {
+        let name = pair.0
+        let value = pair.1
+        if std.text.eq_ignore_ascii_case(name.clone(), "cache-control") {
+            let next = cache_parse_control(value, policy)
+            policy = next
+        } else if std.text.eq_ignore_ascii_case(name.clone(), "expires") {
+            if policy.expires_at.is_none() && !policy.expires_invalid {
+                match http_parse_date(value) {
+                    .Some(date) => policy.expires_at = Option.Some(date),
+                    .None => policy.expires_invalid = true,
+                }
+            }
+        } else if std.text.eq_ignore_ascii_case(name.clone(), "etag") {
+            let trimmed = value.trim()
+            if trimmed.len() > 0 && policy.etag.is_none() {
+                policy.etag = Option.Some(trimmed)
+            }
+        } else if std.text.eq_ignore_ascii_case(name.clone(), "last-modified") {
+            let trimmed = value.trim()
+            if trimmed.len() > 0 && policy.last_modified.is_none() {
+                policy.last_modified = Option.Some(trimmed)
+            }
+        } else if std.text.eq_ignore_ascii_case(name.clone(), "vary") {
+            for token in value.split(",") {
+                vary_values.push(token.trim())
+            }
+        } else if std.text.eq_ignore_ascii_case(name.clone(), "age") && policy.age.is_none() {
+            match url_parse_u64_opt(value.trim()) {
+                .Some(seconds) => policy.age = Option.Some(seconds),
+                .None => {}
+            }
+        }
+    }
+    for token in vary_values {
+        if token == "*" {
+            policy.vary.star = true
+        } else if std.text.eq_ignore_ascii_case(token.clone(), "accept-encoding") {
+            policy.vary.accept_encoding = true
+        } else if std.text.eq_ignore_ascii_case(token.clone(), "user-agent") {
+            policy.vary.user_agent = true
+        } else if token.len() > 0 {
+            // Unsupported Vary header: be conservative and never reuse.
+            policy.vary.star = true
+        }
+    }
+    policy
+}
+
+fn cache_trim_quotes(value: str) -> str {
+    let start: u64 = 0
+    let end = value.len()
+    while start < end && value.byte(start) == 34 {
+        start += 1
+    }
+    while end > start && value.byte(end - 1) == 34 {
+        end -= 1
+    }
+    value[start..end].clone()
+}
+
+fn cache_parse_control(value: str, policy_in: CachePolicy) -> CachePolicy {
+    let policy = policy_in.clone()
+    for raw in value.split(",") {
+        let directive = raw.trim()
+        if directive.len() == 0 {
+            continue
+        }
+        let name = directive.clone()
+        let argument: Option<str> = Option.None
+        match url_split_once(directive.clone(), 61) {
+            .Some(pair) => {
+                name = pair.0.trim()
+                argument = Option.Some(cache_trim_quotes(pair.1.trim()))
+            }
+            .None => {}
+        }
+        if std.text.eq_ignore_ascii_case(name.clone(), "no-store") {
+            policy.no_store = true
+        } else if std.text.eq_ignore_ascii_case(name.clone(), "no-cache") {
+            policy.no_cache = true
+        } else if std.text.eq_ignore_ascii_case(name.clone(), "must-revalidate") {
+            policy.must_revalidate = true
+        } else if std.text.eq_ignore_ascii_case(name.clone(), "max-age") {
+            if policy.max_age.is_none() {
+                match argument {
+                    .Some(text) => match url_parse_u64_opt(text) {
+                        .Some(seconds) => policy.max_age = Option.Some(seconds),
+                        .None => {}
+                    },
+                    .None => {}
+                }
+            }
+        } else if std.text.eq_ignore_ascii_case(name.clone(), "s-maxage") {
+            if policy.s_maxage.is_none() {
+                match argument {
+                    .Some(text) => match url_parse_u64_opt(text) {
+                        .Some(seconds) => policy.s_maxage = Option.Some(seconds),
+                        .None => {}
+                    },
+                    .None => {}
+                }
+            }
+        }
+    }
+    policy
+}

@@ -1,0 +1,281 @@
+namespace js
+
+// BigInt primitive operations at the interpreter boundary: parsing literal
+// text, canonical decimal values, arithmetic and the BigInt() constructor.
+
+// Canonical interpreter value for a literal written with `radix`.
+pub fn big_value_from_digits(text: str, radix: u64) -> Value {
+    Value.BigInt(big_to_decimal(big_from_digits(text, radix)))
+}
+
+// Canonical decimal text of a BigInt primitive.
+pub fn bigint_text(v: Value) -> str {
+    match v {
+        .BigInt(t) => t.clone(),
+        _ => "0",
+    }
+}
+
+pub fn bigint_of_text(text: str, radix: u64) -> Value {
+    let negative = text.starts_with("-")
+    let body = if negative { text[1..text.len()].clone() } else { text.clone() }
+    let b = big_from_digits(body, radix)
+    let signed = if negative { big_neg(b) } else { b }
+    Value.BigInt(big_to_decimal(signed))
+}
+
+pub fn Interp.bigint_ctor(mut ix: Interp, args: Vec<Value>) -> Value fails { JsError } {
+    let v = arg(args, 0)
+    match v {
+        .BigInt(_) => v,
+        .Number(n) => match bigint_from_f64(n) {
+            .Some(b) => b,
+            .None => {
+                let err = ix.make_error("RangeError", "The number cannot be converted to a BigInt because it is not an integer")
+                fail JsError.Thrown { value: err }
+            },
+        },
+        .Bool(b) => if b { Value.BigInt("1") } else { Value.BigInt("0") },
+        .Str(s) => {
+            let ok = bigint_text_valid(s.clone())
+            if !ok {
+                let err = ix.make_error("SyntaxError", "Cannot convert the string to a BigInt")
+                fail JsError.Thrown { value: err }
+            }
+            bigint_of_text(s, 10)
+        },
+        .Obj(h) => match ix.lookup_prop_data(h, "__bigint__") {
+            .BigInt(t) => Value.BigInt(t),
+            _ => {
+                let err = ix.make_error("TypeError", "Cannot convert value to a BigInt")
+                fail JsError.Thrown { value: err }
+            },
+        },
+        _ => {
+            let err = ix.make_error("TypeError", "Cannot convert value to a BigInt")
+            fail JsError.Thrown { value: err }
+        },
+    }
+}
+
+fn bigint_text_valid(s: str) -> bool {
+    if s.len() == 0 {
+        return false
+    }
+    let start: u64 = 0
+    if s.byte(0) == 45 {
+        start = 1
+        if s.len() == 1 {
+            return false
+        }
+    }
+    for i in start..s.len() {
+        let b = s.byte(i)
+        if b < 48 || b > 57 {
+            return false
+        }
+    }
+    true
+}
+pub fn big_literal_value(text: str) -> Value {
+    let body = text.clone()
+    let radix: u64 = 10
+    if text.len() >= 2 && text.byte(0) == 48 {
+        let b1 = text.byte(1)
+        if b1 == 120 || b1 == 88 {
+            radix = 16
+            body = text[2..text.len()].clone()
+        } else if b1 == 111 || b1 == 79 {
+            radix = 8
+            body = text[2..text.len()].clone()
+        } else if b1 == 98 || b1 == 66 {
+            radix = 2
+            body = text[2..text.len()].clone()
+        }
+    }
+    big_value_from_digits(body, radix)
+}
+
+// Parse canonical decimal text (with an optional leading minus).
+pub fn bigint_add(a: Value, b: Value) -> Value {
+    let x = big_of_text(bigint_text(a))
+    let y = big_of_text(bigint_text(b))
+    Value.BigInt(big_to_decimal(big_add(x, y)))
+}
+
+pub fn bigint_sub(a: Value, b: Value) -> Value {
+    let x = big_of_text(bigint_text(a))
+    let y = big_of_text(bigint_text(b))
+    Value.BigInt(big_to_decimal(big_sub(x, y)))
+}
+
+pub fn bigint_mul(a: Value, b: Value) -> Value {
+    let x = big_of_text(bigint_text(a))
+    let y = big_of_text(bigint_text(b))
+    Value.BigInt(big_to_decimal(big_mul(x, y)))
+}
+
+pub fn bigint_neg(a: Value) -> Value {
+    let x = big_of_text(bigint_text(a))
+    Value.BigInt(big_to_decimal(big_neg(x)))
+}
+
+pub fn bigint_cmp(a: Value, b: Value) -> i64 {
+    let x = big_of_text(bigint_text(a))
+    let y = big_of_text(bigint_text(b))
+    big_cmp(x, y)
+}
+
+// Magnitude division: biggest quotient digit per limb via binary search, so
+// no 128-bit intermediate is needed.
+pub fn bigint_divmod(a: Value, b: Value) -> (Value, Value) {
+    let x = big_of_text(bigint_text(a))
+    let y = big_of_text(bigint_text(b))
+    let (q, r) = mag_divmod(x.limbs.clone(), y.limbs.clone())
+    let qv = Value.BigInt(big_to_decimal(big_norm(Big { negative: x.negative != y.negative, limbs: q })))
+    let rv = Value.BigInt(big_to_decimal(big_norm(Big { negative: x.negative, limbs: r })))
+    (qv, rv)
+}
+
+// BigInt(number): the double must be a finite integer. Returns None when it
+// is not (the caller raises RangeError).
+pub fn bigint_from_f64(n: f64) -> Option<Value> {
+    if std.f64.is_nan(n) || std.f64.is_infinite(n) || n != trunc_num(n) {
+        return Option.None
+    }
+    if n == 0.0 {
+        return Option.Some(Value.BigInt("0"))
+    }
+    let negative = n < 0.0
+    let x = if negative { 0.0 - n } else { n }
+    // Split the double into base-1e9 limbs; exact for integers up to 2^53 and
+    // correctly rounded beyond it.
+    let limbs: Vec<u64> = []
+    let rest = x
+    while rest >= 1.0 {
+        let q = trunc_num(rest / 1000000000.0)
+        let r = rest - q * 1000000000.0
+        // Correct the rounding of the f64 split so each limb is in range.
+        if r < 0.0 {
+            limbs.push((r + 1000000000.0).to_u64())
+            rest = q - 1.0
+        } else if r >= 1000000000.0 {
+            limbs.push((r - 1000000000.0).to_u64())
+            rest = q + 1.0
+        } else {
+            limbs.push(r.to_u64())
+            rest = q
+        }
+    }
+    let b = Big { negative, limbs }
+    Option.Some(Value.BigInt(big_to_decimal(big_norm(b))))
+}
+
+// Operators that route BigInt operands through the arbitrary-precision core.
+pub fn is_bigint_value(v: Value) -> bool {
+    match v {
+        .BigInt(_) => true,
+        _ => false,
+    }
+}
+
+// ToNumeric for the arithmetic operators: BigInt stays exact, Numbers use
+// f64, and mixing the two types is a TypeError (ES2023 6.1.6.1).
+fn Interp.numeric_binary(mut ix: Interp, a: Value, b: Value, op: BinaryOp) -> Value fails { JsError } {
+    let pa = ix.to_primitive(a, "number")?
+    let pb = ix.to_primitive(b, "number")?
+    let abig = is_bigint_value(pa.clone())
+    let bbig = is_bigint_value(pb.clone())
+    if abig || bbig {
+        if !(abig && bbig) {
+            let err = ix.make_error("TypeError", "Cannot mix BigInt and other types, use explicit conversions")
+            fail JsError.Thrown { value: err }
+        }
+        if op == .Sub {
+            return bigint_sub(pa, pb)
+        }
+        if op == .Mul {
+            return bigint_mul(pa, pb)
+        }
+        if bigint_text(pb.clone()) == "0" {
+            let err = ix.make_error("RangeError", "Division by zero")
+            fail JsError.Thrown { value: err }
+        }
+        let (q, r) = bigint_divmod(pa, pb)
+        if op == .Mod {
+            return r
+        }
+        return q
+    }
+    if op == .Sub {
+        return Value.Number(ix.to_number(pa) - ix.to_number(pb))
+    }
+    if op == .Mul {
+        return Value.Number(ix.to_number(pa) * ix.to_number(pb))
+    }
+    if op == .Div {
+        return Value.Number(div_num(ix.to_number(pa), ix.to_number(pb)))
+    }
+    Value.Number(mod_num(ix.to_number(pa), ix.to_number(pb)))
+}
+
+fn Interp.relational(mut ix: Interp, a: Value, b: Value, op: BinaryOp) -> Value fails { JsError } {
+    let pa = ix.to_primitive(a, "number")?
+    let pb = ix.to_primitive(b, "number")?
+    if is_bigint_value(pa.clone()) || is_bigint_value(pb.clone()) {
+        let cmp = ix.bigint_cmp_loose(pa, pb)
+        return Value.Bool(match op {
+            .Lt => cmp < 0,
+            .Le => cmp <= 0,
+            .Gt => cmp > 0,
+            _ => cmp >= 0,
+        })
+    }
+    match both_strings(pa.clone(), pb.clone()) {
+        .Some((x, y)) => Value.Bool(match op {
+            .Lt => x < y,
+            .Le => x <= y,
+            .Gt => x > y,
+            _ => x >= y,
+        }),
+        .None => {
+            let x = ix.to_number(pa)
+            let y = ix.to_number(pb)
+            Value.Bool(match op {
+                .Lt => x < y,
+                .Le => x <= y,
+                .Gt => x > y,
+                _ => x >= y,
+            })
+        },
+    }
+}
+
+// Compare a BigInt with a BigInt or Number mathematically.
+fn Interp.bigint_cmp_loose(ix: Interp, a: Value, b: Value) -> i64 {
+    let abig = is_bigint_value(a.clone())
+    let bbig = is_bigint_value(b.clone())
+    if abig && bbig {
+        return bigint_cmp(a, b)
+    }
+    let x = if abig { big_to_f64(big_of_text(bigint_text(a))) } else { ix.to_number(a) }
+    let y = if bbig { big_to_f64(big_of_text(bigint_text(b))) } else { ix.to_number(b) }
+    if x < y {
+        return -1
+    }
+    if x > y {
+        return 1
+    }
+    0
+}
+
+// `key in obj`: walks the prototype chain; a Proxy runs its `has` trap.
+
+// Loose equality of a BigInt and a Number: exact when the double is an
+// integer, false for NaN, infinities and fractions.
+pub fn bigint_eq_number(t: str, n: f64) -> bool {
+    if std.f64.is_nan(n) || std.f64.is_infinite(n) || n != trunc_num(n) {
+        return false
+    }
+    big_to_f64(big_of_text(t)) == n
+}

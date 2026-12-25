@@ -1,0 +1,366 @@
+namespace cruor_css
+
+// Matching environment: the explicit replacement for the oracle's thread-local
+// match budget, scope root, shadow context and sibling-index cache
+// (crates/css/src/selector/chunk1.rs, chunk2.rs).
+//
+// Blood has no global mutable state, so every matching function takes a
+// `MatchEnv` and mutates its budget through a `mut` parameter.
+
+// Maximum selector-match steps for one element resolution or top-level match.
+pub const MAX_MATCH_STEPS: u64 = 200_000
+
+// Maximum steps for one whole style pass over a document (shared budget).
+pub const MAX_PASS_MATCH_STEPS: u64 = 50_000_000
+
+// Maximum nesting depth of functional pseudo-class arguments while parsing.
+pub const MAX_SELECTOR_NESTING: u64 = 32
+
+// Attribute that marks an element as the host of a shadow root.
+pub const SHADOW_HOST_ATTRIBUTE: str = "data-cruor-shadow-host"
+
+// Shadow tree origin of the selector being matched (CSS Scoping Level 1 §3).
+@derive(Copy, Eq)
+pub struct ShadowContext {
+    // Host element of the shadow tree, for `:host`.
+    pub host: Option<cruor_core.NodeId>,
+    // Slot originating a `::slotted()` match.
+    pub slot: Option<cruor_core.NodeId>,
+}
+
+pub fn ShadowContext.default() -> ShadowContext {
+    ShadowContext { host: .None, slot: .None }
+}
+
+// Sibling indices of one parent's element children.
+pub struct SiblingTable {
+    // For each element child: (index from start, from end, same-type from
+    // start, same-type from end); all 1-based.
+    pub entries: Map<cruor_core.NodeId, (u64, u64, u64, u64)>,
+}
+
+// Document-wide sibling-index cache for one style resolution pass.
+pub struct SiblingCache {
+    pub active: bool,
+    // Arena identity of the document the cache applies to.
+    pub document: u64,
+    pub tables: Map<cruor_core.NodeId, SiblingTable>,
+    // How many tables were built (the oracle's test-only SIBLING_TABLES_BUILT).
+    pub tables_built: u64,
+}
+
+pub fn SiblingCache.inactive() -> SiblingCache {
+    SiblingCache { active: false, document: 0, tables: Map.new(), tables_built: 0 }
+}
+
+// Matching environment threaded through selector matching.
+pub struct MatchEnv {
+    pub steps: u64,
+    pub exhausted: bool,
+    pub depth: u64,
+    pub pass_depth: u64,
+    pub scope_root: Option<cruor_core.NodeId>,
+    pub state: StateContext,
+    pub shadow: ShadowContext,
+    pub sibling: SiblingCache,
+}
+
+pub fn MatchEnv.default() -> MatchEnv {
+    MatchEnv {
+        steps: MAX_MATCH_STEPS,
+        exhausted: false,
+        depth: 0,
+        pass_depth: 0,
+        scope_root: .None,
+        state: StateContext.new(),
+        shadow: ShadowContext.default(),
+        sibling: SiblingCache.inactive(),
+    }
+}
+
+pub fn MatchEnv.with_state(state: StateContext) -> MatchEnv {
+    let env = MatchEnv.default()
+    env.state = state
+    env
+}
+
+pub fn MatchEnv.with_scope_root(root: Option<cruor_core.NodeId>) -> MatchEnv {
+    let env = MatchEnv.default()
+    env.scope_root = root
+    env
+}
+
+pub fn MatchEnv.with_shadow(shadow: ShadowContext) -> MatchEnv {
+    let env = MatchEnv.default()
+    env.shadow = shadow
+    env
+}
+
+// The oracle's `with_match_budget` entry: increments depth, resets the budget
+// only when outermost, and returns whether this was the outermost match.
+pub fn MatchEnv.enter_match(mut env: MatchEnv) -> bool {
+    let outermost = env.depth == 0
+    env.depth += 1
+    if outermost {
+        env.steps = MAX_MATCH_STEPS
+        env.exhausted = false
+    }
+    outermost
+}
+
+pub fn MatchEnv.exit_match(mut env: MatchEnv) {
+    if env.depth > 0 {
+        env.depth -= 1
+    }
+}
+
+// The oracle's `match_scope`: resets the per-element budget only outside a pass.
+pub fn MatchEnv.enter_scope(mut env: MatchEnv) {
+    env.depth += 1
+    if env.pass_depth == 0 {
+        env.steps = MAX_MATCH_STEPS
+        env.exhausted = false
+    }
+}
+
+pub fn MatchEnv.exit_scope(mut env: MatchEnv) {
+    if env.depth > 0 {
+        env.depth -= 1
+    }
+}
+
+// The oracle's `style_pass_scope`: the outermost pass installs the shared budget.
+pub fn MatchEnv.enter_pass(mut env: MatchEnv) {
+    let outermost = env.pass_depth == 0
+    env.pass_depth += 1
+    if outermost {
+        env.steps = MAX_PASS_MATCH_STEPS
+        env.exhausted = false
+    }
+}
+
+pub fn MatchEnv.exit_pass(mut env: MatchEnv) {
+    if env.pass_depth > 0 {
+        env.pass_depth -= 1
+    }
+}
+
+pub fn MatchEnv.spend(mut env: MatchEnv) -> bool {
+    if env.steps == 0 {
+        env.exhausted = true
+        false
+    } else {
+        env.steps -= 1
+        true
+    }
+}
+
+// Whether the match hit the step budget (`false` is then not a proof of non-match).
+pub fn MatchEnv.budget_exhausted(env: MatchEnv) -> bool {
+    env.exhausted
+}
+
+// ---------- sibling-index cache (the oracle's DocumentScope) ----------
+
+// Opens a document-wide sibling-index cache (the oracle's `document_scope`).
+pub fn MatchEnv.open_sibling_cache(mut env: MatchEnv) {
+    env.sibling = SiblingCache { active: true, document: 0, tables: Map.new(), tables_built: 0 }
+}
+
+// Ends the sibling-index cache scope.
+pub fn MatchEnv.close_sibling_cache(mut env: MatchEnv) {
+    env.sibling.active = false
+}
+
+// Builds the sibling table of one parent's element children.
+pub fn SiblingTable.build(doc: cruor_core.Document, parent: cruor_core.NodeId) -> SiblingTable {
+    let elements: Vec<(cruor_core.NodeId, (cruor_core.Namespace, str))> = []
+    let totals: Map<(cruor_core.Namespace, str), u64> = Map.new()
+    for child in cruor_core.Document.children(doc, parent) {
+        match cruor_core.Document.node(doc, child).as_element() {
+            .Some(element) => {
+                let name = if element.namespace == cruor_core.Namespace.Html {
+                    to_ascii_lowercase(element.local_name)
+                } else {
+                    element.local_name.clone()
+                }
+                let key = (element.namespace, name)
+                let current = totals.lookup(key.clone()) ?? 0
+                totals.insert(key.clone(), current + 1)
+                elements.push((child, key))
+            }
+            .None => {}
+        }
+    }
+    let seen: Map<(cruor_core.Namespace, str), u64> = Map.new()
+    let entries: Map<cruor_core.NodeId, (u64, u64, u64, u64)> = Map.new()
+    let total = elements.len()
+    for position in 0..elements.len() {
+        let entry = elements[position].clone()
+        let (node, key) = entry
+        let count = (seen.lookup(key.clone()) ?? 0) + 1
+        seen.insert(key.clone(), count)
+        let type_total = totals.lookup(key) ?? 0
+        entries.insert(node, (position + 1, total - position, count, type_total - count + 1))
+    }
+    SiblingTable { entries }
+}
+
+// Cached indices for `node`, when a document scope is active for this document.
+pub fn cached_sibling_indices(
+    doc: cruor_core.Document,
+    node: cruor_core.NodeId,
+    mut env: MatchEnv,
+) -> Option<(u64, u64, u64, u64)> {
+    let parent = match cruor_core.Document.node(doc, node).parent {
+        .Some(p) => p,
+        .None => return .None,
+    }
+    if !env.sibling.active {
+        return .None
+    }
+    let document_id = cruor_core.Document.arena_id(doc)
+    if env.sibling.document == 0 {
+        env.sibling.document = document_id
+    } else if env.sibling.document != document_id {
+        return .None
+    }
+    if env.sibling.tables.lookup(parent).is_none() {
+        let table = SiblingTable.build(doc, parent)
+        env.sibling.tables.insert(parent, table)
+        env.sibling.tables_built += 1
+    }
+    match env.sibling.tables.lookup(parent) {
+        .Some(table) => table.entries.lookup(node),
+        .None => .None,
+    }
+}
+
+// 1-based index of `node_id` among its parent's element children, from the start.
+pub fn element_index_from_start(doc: cruor_core.Document, node_id: cruor_core.NodeId, mut env: MatchEnv) -> Option<u64> {
+    match cached_sibling_indices(doc, node_id, mut env) {
+        .Some((index, _, _, _)) => return .Some(index),
+        .None => {}
+    }
+    let parent_id = match cruor_core.Document.node(doc, node_id).parent {
+        .Some(p) => p,
+        .None => return .None,
+    }
+    let index: u64 = 0
+    for child_id in cruor_core.Document.children(doc, parent_id) {
+        if cruor_core.Document.node(doc, child_id).as_element().is_some() {
+            index += 1
+            if child_id == node_id {
+                return .Some(index)
+            }
+        }
+    }
+    .None
+}
+
+// 1-based index from the end among element children.
+pub fn element_index_from_end(doc: cruor_core.Document, node_id: cruor_core.NodeId, mut env: MatchEnv) -> Option<u64> {
+    match cached_sibling_indices(doc, node_id, mut env) {
+        .Some((_, index, _, _)) => return .Some(index),
+        .None => {}
+    }
+    let parent_id = match cruor_core.Document.node(doc, node_id).parent {
+        .Some(p) => p,
+        .None => return .None,
+    }
+    let index: u64 = 0
+    let siblings = cruor_core.Document.children(doc, parent_id)
+    let i = siblings.len()
+    while i > 0 {
+        i -= 1
+        let child_id = siblings[i]
+        if cruor_core.Document.node(doc, child_id).as_element().is_some() {
+            index += 1
+            if child_id == node_id {
+                return .Some(index)
+            }
+        }
+    }
+    .None
+}
+
+// 1-based index among same-type element siblings, from the start.
+pub fn type_index_from_start(doc: cruor_core.Document, node_id: cruor_core.NodeId, mut env: MatchEnv) -> Option<u64> {
+    match cached_sibling_indices(doc, node_id, mut env) {
+        .Some((_, _, index, _)) => return .Some(index),
+        .None => {}
+    }
+    let parent_id = match cruor_core.Document.node(doc, node_id).parent {
+        .Some(p) => p,
+        .None => return .None,
+    }
+    let index: u64 = 0
+    for child_id in cruor_core.Document.children(doc, parent_id) {
+        if cruor_core.Document.node(doc, child_id).as_element().is_some()
+            && same_element_type(doc, child_id, node_id)
+        {
+            index += 1
+            if child_id == node_id {
+                return .Some(index)
+            }
+        }
+    }
+    .None
+}
+
+// 1-based index among same-type element siblings, from the end.
+pub fn type_index_from_end(doc: cruor_core.Document, node_id: cruor_core.NodeId, mut env: MatchEnv) -> Option<u64> {
+    match cached_sibling_indices(doc, node_id, mut env) {
+        .Some((_, _, _, index)) => return .Some(index),
+        .None => {}
+    }
+    let parent_id = match cruor_core.Document.node(doc, node_id).parent {
+        .Some(p) => p,
+        .None => return .None,
+    }
+    let index: u64 = 0
+    let siblings = cruor_core.Document.children(doc, parent_id)
+    let i = siblings.len()
+    while i > 0 {
+        i -= 1
+        let child_id = siblings[i]
+        if cruor_core.Document.node(doc, child_id).as_element().is_some()
+            && same_element_type(doc, child_id, node_id)
+        {
+            index += 1
+            if child_id == node_id {
+                return .Some(index)
+            }
+        }
+    }
+    .None
+}
+
+// Whether both nodes are elements of the same type (namespace plus a name
+// that is case-insensitive for HTML and case-sensitive for foreign elements).
+pub fn same_element_type(doc: cruor_core.Document, a: cruor_core.NodeId, b: cruor_core.NodeId) -> bool {
+    let ea = match cruor_core.Document.node(doc, a).as_element() {
+        .Some(e) => e,
+        .None => return false,
+    }
+    let eb = match cruor_core.Document.node(doc, b).as_element() {
+        .Some(e) => e,
+        .None => return false,
+    }
+    if ea.namespace != eb.namespace {
+        return false
+    }
+    if ea.namespace == cruor_core.Namespace.Html {
+        eq_ignore_ascii_case(ea.local_name, eb.local_name)
+    } else {
+        ea.local_name == eb.local_name
+    }
+}
+
+// Whether `node_id` is an element marked with SHADOW_HOST_ATTRIBUTE.
+pub fn is_shadow_host(doc: cruor_core.Document, node_id: cruor_core.NodeId) -> bool {
+    match cruor_core.Document.node(doc, node_id).as_element() {
+        .Some(element) => element.get_attribute(SHADOW_HOST_ATTRIBUTE).is_some(),
+        .None => false,
+    }
+}

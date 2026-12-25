@@ -1,0 +1,202 @@
+namespace cruor_core
+
+// Element payload and its attribute helpers (WHATWG DOM §4.9.2).
+// Ported from crates/core/src/node.rs (`ElementData`).
+
+// Maximum number of attributes kept on one element.
+pub const MAX_ATTRIBUTES_PER_ELEMENT: u64 = 256
+
+// Maximum bytes kept for one attribute value (2 MiB).
+//
+// A single attribute can legitimately carry binary data: `data:` URLs for
+// images/fonts, and the synthetic `<img src="data:image/svg+xml;base64,...">`
+// that replaces an inline `<svg>`. The inline-SVG pass accepts up to 1 MiB of
+// serialized markup, whose base64 encoding is ~1.33 MiB, so the old 64 KiB cap
+// silently truncated real pages (sqlite.org ships 50 KiB pikchr diagrams).
+pub const MAX_ATTRIBUTE_VALUE_BYTES: u64 = 2097152
+
+// Payload specific to NodeKind.Element.
+@derive(Eq)
+pub struct ElementData {
+    pub r#namespace: Namespace,
+    pub prefix: Option<str>,
+    pub local_name: str,
+    pub attributes: Vec<Attribute>,
+    // For `<template>` elements in the HTML namespace: the NodeId of its
+    // inert DocumentFragment allocated within the same Document arena.
+    pub template_contents: Option<NodeId>,
+}
+
+pub fn ElementData.new(r#namespace: Namespace, local_name: str) -> ElementData {
+    ElementData {
+        r#namespace: r#namespace,
+        prefix: .None,
+        local_name: local_name.clone(),
+        attributes: [],
+        template_contents: .None,
+    }
+}
+
+// DOM `tagName`: uppercased local name for HTML elements, unchanged for
+// foreign (SVG/MathML) elements (WHATWG DOM §4.4).
+pub fn ElementData.tag_name(e: ElementData) -> str {
+    if e.r#namespace == Namespace.Html {
+        ascii_upper(e.local_name)
+    } else {
+        e.local_name.clone()
+    }
+}
+
+// True when an attribute with `name` is present. HTML elements compare
+// names ASCII case-insensitively (DOM behaviour); foreign elements exactly.
+pub fn ElementData.has_attribute(e: ElementData, name: str) -> bool {
+    ElementData.attribute_position(e, name).is_some()
+}
+
+// Removes the attribute named `name`, returning its previous value
+// (DOM `removeAttribute` semantics).
+pub fn ElementData.remove_attribute(mut e: ElementData, name: str) -> Option<str> {
+    match ElementData.attribute_position(e, name) {
+        .Some(position) => match e.attributes.try_remove(position) {
+            .Some(attribute) => .Some(Attribute.value_str(attribute)),
+            .None => .None,
+        },
+        .None => .None,
+    }
+}
+
+// Names of all attributes, in insertion order.
+pub fn ElementData.attribute_names(e: ElementData) -> Vec<str> {
+    let out: Vec<str> = []
+    for i in 0..e.attributes.len() {
+        out.push(e.attributes[i].local_name.clone())
+    }
+    out
+}
+
+// Compares an attribute name against `name` the way the DOM does (#686).
+priv fn ElementData.attribute_name_matches(
+    e: ElementData,
+    attribute_name: str,
+    name: str,
+) -> bool {
+    if e.r#namespace == Namespace.Html {
+        std.text.eq_ignore_ascii_case(attribute_name, name)
+    } else {
+        attribute_name == name
+    }
+}
+
+// Matches an attribute's qualified name (`prefix:localName` when a prefix is
+// present, otherwise `localName`), independent of the attribute namespace.
+// HTML elements lowercase the whole qualified name before comparing (#686).
+priv fn ElementData.qualified_name_matches(
+    e: ElementData,
+    attribute: Attribute,
+    name: str,
+) -> bool {
+    if attribute.prefix is .Some(prefix) {
+        let colon = match find_colon(name) {
+            .Some(c) => c,
+            .None => return false,
+        }
+        let given_prefix = name[0..colon]
+        let given_local = name[colon + 1..name.len()]
+        e.attribute_name_matches(prefix, given_prefix)
+            && e.attribute_name_matches(attribute.local_name, given_local)
+    } else {
+        e.attribute_name_matches(attribute.local_name, name)
+    }
+}
+
+// Position of the attribute whose qualified name is `name`.
+priv fn ElementData.attribute_position(e: ElementData, name: str) -> Option<u64> {
+    for i in 0..e.attributes.len() {
+        if e.qualified_name_matches(e.attributes[i], name) {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+// Attribute value by qualified name (WHATWG DOM §4.9.2).
+pub fn ElementData.get_attribute(e: ElementData, name: str) -> Option<str> {
+    match ElementData.attribute_position(e, name) {
+        .Some(position) => {
+            if position < e.attributes.len() {
+                .Some(Attribute.value_str(e.attributes[position]))
+            } else {
+                .None
+            }
+        }
+        .None => .None,
+    }
+}
+
+// Raw WTF-16 units of an attribute value. Rust returns `Option<&[u16]>`;
+// Blood owns the result (a clone) because no view can escape the parameter
+// (NOTES.md).
+pub fn ElementData.get_attribute_units(e: ElementData, name: str) -> Option<Vec<u16>> {
+    match ElementData.attribute_position(e, name) {
+        .Some(position) => {
+            if position < e.attributes.len() {
+                .Some(e.attributes[position].value.clone())
+            } else {
+                .None
+            }
+        }
+        .None => .None,
+    }
+}
+
+// Sets an attribute if not already present (HTML parser duplicate-attribute
+// rules) or overwrites if `overwrite` is true. Returns true when it inserted.
+// The "already present" test uses the same case rules as lookup, so
+// `set_attribute("ID")` overwrites an existing `id` instead of duplicating (#686).
+pub fn ElementData.set_attribute(
+    mut e: ElementData,
+    move attr: Attribute,
+    overwrite: bool,
+) -> bool {
+    let position: Option<u64> = {
+        let found: Option<u64> = .None
+        for i in 0..e.attributes.len() {
+            let existing = e.attributes[i].clone()
+            if existing.r#namespace == attr.r#namespace {
+                let matches = if attr.r#namespace == Namespace.None {
+                    e.attribute_name_matches(existing.local_name, attr.local_name)
+                } else {
+                    existing.local_name == attr.local_name
+                }
+                if matches {
+                    found = .Some(i)
+                    break
+                }
+            }
+        }
+        found
+    }
+    match position {
+        .Some(position) => {
+            if overwrite {
+                // Same cap as the insert path (issue #1106): scripted setters use
+                // overwrite=true and must not bypass the anti-DoS bound.
+                if Attribute.value_str(attr).len() > MAX_ATTRIBUTE_VALUE_BYTES {
+                    return false
+                }
+                e.attributes[position].value = attr.value
+            }
+            false
+        }
+        .None => {
+            if e.attributes.len() >= MAX_ATTRIBUTES_PER_ELEMENT {
+                return false
+            }
+            if Attribute.value_str(attr).len() > MAX_ATTRIBUTE_VALUE_BYTES {
+                return false
+            }
+            e.attributes.push(move attr)
+            true
+        }
+    }
+}

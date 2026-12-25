@@ -1,0 +1,408 @@
+namespace cruor_raster
+
+// Display-list contracts: the subset of `cruor-display` value types the raster
+// crate reads. Mirrors `lanes/display-port` (item, node, list) with only the
+// variants the rasterizer matches on. Field names and variants keep the
+// oracle's spelling so the ported code reads like the Rust.
+
+// Hard limits shared by the display list and the rasterizer.
+pub const MAX_SHADOW_BLUR: f32 = 64.0
+pub const MAX_ROUNDED_GROUP_PIXELS: u64 = 16_777_216
+pub const MAX_TEXT_MASK_RUNS: u64 = 64
+pub const MAX_FILTER_FUNCTIONS: u64 = 16
+
+// CSS border styles (CSS Backgrounds 3 §4).
+@derive(Copy, Eq)
+pub enum BorderStyle { None, Hidden, Solid, Dashed, Dotted, Double, Groove, Ridge, Inset, Outset }
+
+// One painted side of a CSS border box.
+@derive(Copy, Eq)
+pub struct BorderSide { pub width: f32, pub style: BorderStyle, pub color: Color }
+
+pub const BorderSide.NONE: BorderSide =
+    BorderSide { width: 0.0, style: BorderStyle.None, color: Color.TRANSPARENT }
+
+pub fn BorderSide.new(width: f32, style: BorderStyle, color: Color) -> BorderSide {
+    BorderSide { width, style, color }
+}
+
+// True when this side contributes pixels.
+pub fn BorderSide.is_visible(s: BorderSide) -> bool {
+    let paints = match s.style {
+        .None => false,
+        .Hidden => false,
+        _ => true,
+    }
+    s.width > 0.0 && s.width.is_finite() && s.color.a > 0 && paints
+}
+
+// Shape of a CSS list marker (CSS 2.2 §12.5).
+@derive(Copy, Eq)
+pub enum MarkerKind { Disc, Circle, Square }
+
+// One `box-shadow` layer (CSS Backgrounds 3 §7).
+@derive(Copy, Eq)
+pub struct BoxShadow {
+    pub offset_x: f32,
+    pub offset_y: f32,
+    pub blur: f32,
+    pub spread: f32,
+    pub color: Color,
+    pub inset: bool,
+}
+
+// One gradient color stop; `position` is the normalized-along-line offset.
+@derive(Copy, Eq)
+pub struct GradientStop { pub color: Color, pub position: Option<Length> }
+
+// CSS Images 4 interpolation spaces the rasterizer implements.
+@derive(Copy, Eq)
+pub enum InterpolationSpace { Srgb, SrgbLinear, Oklab }
+
+// `linear-gradient(<direction>, ...)`.
+@derive(Copy, Eq)
+pub enum LinearDirection {
+    Angle(f32),
+    ToTop,
+    ToRight,
+    ToBottom,
+    ToLeft,
+    ToTopRight,
+    ToTopLeft,
+    ToBottomRight,
+    ToBottomLeft,
+}
+
+@derive(Copy, Eq)
+pub struct LinearGradient { pub direction: LinearDirection }
+
+// Shape/extent keywords of `radial-gradient`.
+@derive(Copy, Eq)
+pub enum RadialShape { Circle, Ellipse }
+
+@derive(Copy, Eq)
+pub enum RadialExtent {
+    ClosestSide,
+    FarthestSide,
+    ClosestCorner,
+    FarthestCorner,
+    Explicit(f32, f32),
+}
+
+// A `<position>` in a gradient box.
+@derive(Copy, Eq)
+pub struct GradientPosition { pub x: Length, pub y: Length }
+
+pub fn GradientPosition.default() -> GradientPosition {
+    GradientPosition { x: Length.Px(0.0), y: Length.Px(0.0) }
+}
+
+@derive(Copy, Eq)
+pub struct RadialGradient {
+    pub shape: Option<RadialShape>,
+    pub extent: Option<RadialExtent>,
+    pub position: GradientPosition,
+}
+
+@derive(Copy, Eq)
+pub struct ConicGradient { pub position: GradientPosition, pub from_angle: f32 }
+
+// The geometry of a gradient tile.
+@derive(Copy, Eq)
+pub enum GradientKind {
+    Linear(LinearGradient),
+    Radial(RadialGradient),
+    Conic(ConicGradient),
+}
+
+// A resolved CSS gradient.
+@derive(Eq)
+pub struct Gradient {
+    pub kind: GradientKind,
+    pub stops: Vec<GradientStop>,
+    pub hints: Vec<Option<Length>>,
+    pub repeating: bool,
+    pub interpolation: InterpolationSpace,
+}
+
+// A decoded RGBA image (PNG/JPEG/... at the display boundary).
+@derive(Eq)
+pub struct RgbaImage { pub width: u32, pub height: u32, pub data: Vec<u8> }
+
+// Validated RGBA image constructor (dimensions must match the byte length).
+pub fn RgbaImage.new(width: u32, height: u32, data: Vec<u8>) -> Result<RgbaImage, str> {
+    if width == 0 || height == 0 {
+        return .Err("empty image")
+    }
+    if data.len() != width.to_u64() * height.to_u64() * 4 {
+        return .Err("RGBA buffer length does not match the declared dimensions")
+    }
+    .Ok(RgbaImage { width, height, data })
+}
+
+pub fn RgbaImage.is_empty(image: RgbaImage) -> bool {
+    image.width == 0 || image.height == 0 || image.data.len() != image.width.to_u64() * image.height.to_u64() * 4
+}
+
+// Decoded mask image (CSS Masking 1): an alpha channel sampled over a rect.
+@derive(Eq)
+pub struct MaskImage { pub width: u32, pub height: u32, pub data: Vec<u8> }
+
+// Mask dimensions as `(width, height)`.
+pub fn MaskImage.dimensions(mask: MaskImage) -> (u32, u32) { (mask.width, mask.height) }
+
+// Alpha byte of the mask at `(x, y)`, or None outside its bounds.
+pub fn MaskImage.pixel(mask: MaskImage, x: u32, y: u32) -> Option<[u8; 4]> {
+    if x >= mask.width || y >= mask.height {
+        return .None
+    }
+    let index = (y.to_u64() * mask.width.to_u64() + x.to_u64()) * 4
+    .Some([mask.data[index], mask.data[index + 1], mask.data[index + 2], mask.data[index + 3]])
+}
+
+// Compositing blend modes (Compositing and Blending 1 §5).
+@derive(Copy, Eq)
+pub enum MixBlendMode { Normal, Multiply, Screen, Overlay, Darken, Lighten }
+
+// CSS filter functions (Filter Effects 1 §8).
+@derive(Copy, Eq)
+pub enum FilterFunction {
+    Blur(f32),
+    Brightness(f32),
+    Contrast(f32),
+    Grayscale(f32),
+    Invert(f32),
+    Opacity(f32),
+    Sepia(f32),
+    Saturate(f32),
+    HueRotate(f32),
+    DropShadow { offset_x: f32, offset_y: f32, blur: f32, color: Color },
+}
+
+// One shaped text run participating in a `background-clip: text` glyph mask.
+@derive(Eq)
+pub struct TextMaskRun {
+    pub text: str,
+    pub rect: Rect,
+    pub font_size: f32,
+    pub font_family: str,
+    pub font_weight: u16,
+    pub font_italic: bool,
+    pub advance: f32,
+    pub baseline: f32,
+}
+
+// Identifier of a SpatialNode in a DisplayList side table.
+@derive(Copy, Eq, Hash)
+pub struct SpatialId { index: u64 }
+
+pub fn SpatialId.from_index(index: u64) -> SpatialId { SpatialId { index } }
+pub fn SpatialId.index(id: SpatialId) -> u64 { id.index }
+
+// Identifier of a ClipNode in a DisplayList side table.
+@derive(Copy, Eq, Hash)
+pub struct ClipId { index: u64 }
+
+pub fn ClipId.from_index(index: u64) -> ClipId { ClipId { index } }
+pub fn ClipId.index(id: ClipId) -> u64 { id.index }
+
+// What a SpatialNode represents.
+@derive(Copy, Eq)
+pub enum SpatialKind { ReferenceFrame, Transform, Scroll, Sticky }
+
+// One reusable coordinate-space node.
+@derive(Copy, Eq)
+pub struct SpatialNode {
+    pub transform: [f32; 6],
+    pub scroll_offset: (f32, f32),
+    pub kind: SpatialKind,
+}
+
+pub const SpatialNode.IDENTITY: [f32; 6] = [1.0, 0.0, 0.0, 1.0, 0.0, 0.0]
+
+// The effective 2x3 matrix including the scroll translation.
+pub fn SpatialNode.matrix(n: SpatialNode) -> [f32; 6] {
+    let a = n.transform[0]
+    let b = n.transform[1]
+    let c = n.transform[2]
+    let d = n.transform[3]
+    let e = n.transform[4]
+    let f = n.transform[5]
+    let dx = n.scroll_offset.0
+    let dy = n.scroll_offset.1
+    [a, b, c, d, a * dx + c * dy + e, b * dx + d * dy + f]
+}
+
+// One reusable clipping node.
+@derive(Copy, Eq)
+pub struct ClipNode { pub rect: Rect, pub radii: BorderRadii }
+
+pub fn ClipNode.rect(rect: Rect) -> ClipNode {
+    ClipNode { rect, radii: BorderRadii.default() }
+}
+
+// A single atomic painting instruction (subset matched by the rasterizer).
+@derive(Eq)
+pub enum DisplayItem {
+    SolidColor { rect: Rect, color: Color },
+    Border { rect: Rect, sides: [BorderSide; 4] },
+    Text {
+        text: str,
+        rect: Rect,
+        color: Color,
+        font_size: f32,
+        font_family: str,
+        font_weight: u16,
+        font_italic: bool,
+        advance: f32,
+        baseline: f32,
+        letter_spacing: f32,
+        word_spacing: f32,
+    },
+    RotatedText {
+        text: str,
+        rect: Rect,
+        color: Color,
+        font_size: f32,
+        font_family: str,
+        font_weight: u16,
+        font_italic: bool,
+        advance: f32,
+        baseline: f32,
+        letter_spacing: f32,
+        word_spacing: f32,
+    },
+    RotatedText180 {
+        text: str,
+        rect: Rect,
+        color: Color,
+        font_size: f32,
+        font_family: str,
+        font_weight: u16,
+        font_italic: bool,
+        advance: f32,
+        baseline: f32,
+        letter_spacing: f32,
+        word_spacing: f32,
+    },
+    TextDecoration { rect: Rect, color: Color },
+    Marker { rect: Rect, color: Color, kind: MarkerKind },
+    BackdropFilter { rect: Rect, filters: Vec<FilterFunction> },
+    EffectGroup {
+        rect: Rect,
+        filters: Vec<FilterFunction>,
+        blend: MixBlendMode,
+        items: Vec<DisplayItem>,
+    },
+    OpacityGroup { rect: Rect, opacity: f32, items: Vec<DisplayItem> },
+    Gradient { rect: Rect, gradient: Gradient },
+    Image { rect: Rect, image: RgbaImage },
+    RoundedRect { rect: Rect, radii: BorderRadii, color: Color },
+    RoundedBorder { rect: Rect, sides: [BorderSide; 4], radii: BorderRadii },
+    PushRoundedGroup { rect: Rect, radii: BorderRadii },
+    PopRoundedGroup,
+    BoxShadow { rect: Rect, radii: BorderRadii, shadow: BoxShadow },
+    TextShadow {
+        text: str,
+        rect: Rect,
+        color: Color,
+        font_size: f32,
+        font_family: str,
+        font_weight: u16,
+        font_italic: bool,
+        advance: f32,
+        baseline: f32,
+        offset_x: f32,
+        offset_y: f32,
+        blur: f32,
+    },
+    PushTextMaskGroup { rect: Rect, runs: Vec<TextMaskRun> },
+    PopTextMaskGroup,
+    PushMaskGroup { rect: Rect, mask: MaskImage },
+    PopMaskGroup,
+    PushClip { rect: Rect },
+    PopClip,
+    PushTransform { matrix: [f32; 6] },
+    PopTransform,
+    PushSpatial { id: SpatialId },
+    PopSpatial,
+    PushClipNode { id: ClipId },
+    PopClipNode,
+}
+
+// Conservative bounds of the item, used for culling.
+pub fn DisplayItem.bounds(item: DisplayItem) -> Option<Rect> {
+    match item {
+        .SolidColor { rect, .. }
+        | .Border { rect, .. }
+        | .RoundedRect { rect, .. }
+        | .RoundedBorder { rect, .. }
+        | .PushRoundedGroup { rect, .. }
+        | .PushTextMaskGroup { rect, .. }
+        | .PushMaskGroup { rect, .. }
+        | .Text { rect, .. }
+        | .RotatedText { rect, .. }
+        | .RotatedText180 { rect, .. }
+        | .TextDecoration { rect, .. }
+        | .Marker { rect, .. }
+        | .Gradient { rect, .. }
+        | .Image { rect, .. }
+        | .OpacityGroup { rect, .. }
+        | .EffectGroup { rect, .. }
+        | .BackdropFilter { rect, .. } => .Some(rect),
+        .BoxShadow { rect, shadow, .. } => {
+            // The three-pass box blur reaches ~1.5 * blur and the rasterizer
+            // expands the shape by `spread` on every side.
+            let blur = shadow.blur.clamp(0.0, MAX_SHADOW_BLUR) * 1.5
+            let spread = shadow.spread.max(0.0)
+            .Some(Rect.new(
+                rect.x + shadow.offset_x.min(0.0) - blur - spread,
+                rect.y + shadow.offset_y.min(0.0) - blur - spread,
+                rect.width + shadow.offset_x.abs() + 2.0 * blur + 2.0 * spread,
+                rect.height + shadow.offset_y.abs() + 2.0 * blur + 2.0 * spread,
+            ))
+        }
+        .TextShadow { rect, offset_x, offset_y, blur, .. } => {
+            let blur = blur.clamp(0.0, MAX_SHADOW_BLUR) * 1.5
+            .Some(Rect.new(
+                rect.x + offset_x.min(0.0) - blur,
+                rect.y + offset_y.min(0.0) - blur,
+                rect.width + offset_x.abs() + 2.0 * blur,
+                rect.height + offset_y.abs() + 2.0 * blur,
+            ))
+        }
+        .PushClip { rect } => .Some(rect),
+        .PopClip
+        | .PopRoundedGroup
+        | .PopTextMaskGroup
+        | .PopMaskGroup
+        | .PushTransform { .. }
+        | .PopTransform
+        | .PushSpatial { .. }
+        | .PopSpatial
+        | .PushClipNode { .. }
+        | .PopClipNode => .None,
+    }
+}
+
+// A display list: items plus the spatial/clip side tables they reference.
+@derive(Eq)
+pub struct DisplayList {
+    pub items: Vec<DisplayItem>,
+    pub spatial_nodes: Vec<SpatialNode>,
+    pub clip_nodes: Vec<ClipNode>,
+}
+
+pub fn DisplayList.new() -> DisplayList {
+    DisplayList { items: [], spatial_nodes: [], clip_nodes: [] }
+}
+
+pub fn DisplayList.len(l: DisplayList) -> u64 { l.items.len() }
+
+pub fn DisplayList.spatial_node(l: DisplayList, id: SpatialId) -> Option<SpatialNode> {
+    if id.index() < l.spatial_nodes.len() { .Some(l.spatial_nodes[id.index()]) } else { .None }
+}
+
+pub fn DisplayList.clip_node(l: DisplayList, id: ClipId) -> Option<ClipNode> {
+    if id.index() < l.clip_nodes.len() { .Some(l.clip_nodes[id.index()]) } else { .None }
+}

@@ -1,0 +1,337 @@
+namespace js
+
+// Bitwise operators (ECMA-262 §12.5.6, §12.9, §12.12) and internal AST
+// extensions for syntax added after ast.blood was frozen in this work package.
+//
+// Tags are NUL-prefixed identifier strings. The JS lexer only accepts ASCII
+// letters, digits, `_` and `$` in identifiers, so no script can forge one.
+// Kind bytes: 'b' binary, 'u' unary, 'c' compound assignment, 'k' const decl,
+// 'd' const destructuring.
+// Opcode bytes: '&', '|', '^', 's' (<<), 'S' (>>), 'U' (>>>), '~' (~).
+
+@derive(Copy, Eq)
+pub enum BitOp { And, Or, Xor, Shl, Shr, UShr, Not }
+
+pub enum AstExt {
+    BitBinary(BitOp, Expr, Expr),
+    BitUnary(BitOp, Expr),
+    BitCompound(BitOp, AssignTarget, Expr),
+    ConstDecl(str, Expr),
+    // names, initializer, from_object, rest (audit R2 #26).
+    ConstDestructure(Vec<str>, Option<Expr>, bool, bool),
+    None,
+}
+
+fn ext_tag(kind: u8, opcode: u8) -> str {
+    let out = std.text.from_scalar(0)
+    out.push(std.text.from_scalar(kind.to_u32()))
+    out.push(std.text.from_scalar(opcode.to_u32()))
+    out
+}
+
+fn op_code(op: BitOp) -> u8 {
+    match op {
+        .And => '&',
+        .Or => '|',
+        .Xor => '^',
+        .Shl => 's',
+        .Shr => 'S',
+        .UShr => 'U',
+        .Not => '~',
+    }
+}
+
+fn op_from_code(code: u8) -> BitOp {
+    match code {
+        '&' => .And,
+        '|' => .Or,
+        '^' => .Xor,
+        's' => .Shl,
+        'S' => .Shr,
+        'U' => .UShr,
+        _ => .Not,
+    }
+}
+
+pub fn make_bit_binary(op: BitOp, move left: Expr, move right: Expr) -> Expr {
+    Expr.Call(Expr.Ident(ext_tag('b', op_code(op))), [left, right])
+}
+
+pub fn make_bit_unary(op: BitOp, move inner: Expr) -> Expr {
+    Expr.Call(Expr.Ident(ext_tag('u', op_code(op))), [inner])
+}
+
+pub fn make_bit_compound(op: BitOp, move target: AssignTarget, move rhs: Expr) -> Expr {
+    let args: Vec<Expr> = []
+    match move target {
+        .Name(n) => {
+            args.push(Expr.Undefined)
+            args.push(Expr.Str(n))
+        },
+        .Member(obj, key) => {
+            args.push(Expr.Bool(true))
+            args.push(Expr.Array([obj, key]))
+        },
+    }
+    args.push(rhs)
+    Expr.Call(Expr.Ident(ext_tag('c', op_code(op))), args)
+}
+
+pub fn make_const_decl(name: str, move init: Expr) -> Expr {
+    Expr.Call(Expr.Ident(ext_tag('k', 'k')), [Expr.Str(name.clone()), init])
+}
+
+pub fn make_const_destructure(move name_exprs: Vec<Expr>, move init: Expr, from_object: bool, rest: bool) -> Expr {
+    Expr.Call(Expr.Ident(ext_tag('d', 'k')), [
+        Expr.Array(name_exprs), init, Expr.Bool(from_object), Expr.Bool(rest),
+    ])
+}
+
+pub fn const_destructure_names(e: Expr) -> Vec<str> {
+    match decode_ast_ext(e) {
+        .ConstDestructure(names, _, _, _) => names,
+        _ => [],
+    }
+}
+
+// Read the name bound by a const declaration statement, for TDZ hoisting.
+pub fn const_decl_name(e: Expr) -> Option<str> {
+    match e {
+        .Call(callee, args) => match callee {
+            .Ident(tag) => {
+                if tag == ext_tag('k', 'k') && args.len() == 2 {
+                    match args[0].clone() {
+                        .Str(name) => Option.Some(name),
+                        _ => Option.None,
+                    }
+                } else {
+                    Option.None
+                }
+            },
+            _ => Option.None,
+        },
+        _ => Option.None,
+    }
+}
+
+pub fn decode_ast_ext(e: Expr) -> AstExt {
+    match e {
+        .Call(callee, args) => match callee {
+            .Ident(tag) => decode_call(tag, args),
+            _ => AstExt.None,
+        },
+        _ => AstExt.None,
+    }
+}
+
+fn decode_call(tag: str, args: Vec<Expr>) -> AstExt {
+    if tag.len() != 3 || tag.byte(0) != 0 {
+        return AstExt.None
+    }
+    let kind = tag.byte(1)
+    let op = op_from_code(tag.byte(2))
+    if kind == 'b' && args.len() == 2 {
+        return AstExt.BitBinary(op, args[0].clone(), args[1].clone())
+    }
+    if kind == 'u' && args.len() == 1 {
+        return AstExt.BitUnary(op, args[0].clone())
+    }
+    if kind == 'c' && args.len() == 3 {
+        match args[0].clone() {
+            .Undefined => match args[1].clone() {
+                .Str(name) => return AstExt.BitCompound(op, AssignTarget.Name(name), args[2].clone()),
+                _ => {},
+            },
+            .Bool(true) => match args[1].clone() {
+                .Array(pair) => {
+                    if pair.len() == 2 {
+                        let target = AssignTarget.Member(pair[0].clone(), pair[1].clone())
+                        return AstExt.BitCompound(op, target, args[2].clone())
+                    }
+                },
+                _ => {},
+            },
+            _ => {},
+        }
+    }
+    if kind == 'k' && args.len() == 2 {
+        match args[0].clone() {
+            .Str(name) => return AstExt.ConstDecl(name, args[1].clone()),
+            _ => {},
+        }
+    }
+    if kind == 'd' && args.len() == 4 {
+        match args[0].clone() {
+            .Array(items) => {
+                let names: Vec<str> = []
+                for it in items {
+                    match it {
+                        .Str(n) => {
+                            let piece: view str = n
+                            names.push(piece.to_owned())
+                        },
+                        _ => return AstExt.None,
+                    }
+                }
+                let init: Option<Expr> = match args[1].clone() {
+                    .Undefined => Option.None,
+                    other => Option.Some(other),
+                }
+                let from_object = match args[2].clone() {
+                    .Bool(b) => b,
+                    _ => false,
+                }
+                let rest = match args[3].clone() {
+                    .Bool(b) => b,
+                    _ => false,
+                }
+                return AstExt.ConstDestructure(names, init, from_object, rest)
+            },
+            _ => {},
+        }
+    }
+    AstExt.None
+}
+
+// --- ToInt32 / ToUint32 and 32-bit operators -------------------------------
+
+// ECMA-262 §7.1.6 ToInt32: NaN, ±0 and ±∞ map to +0; otherwise truncate and
+// wrap modulo 2^32 into the signed range [-2^31, 2^31 - 1].
+pub fn js_to_int32(n: f64) -> f64 {
+    if std.f64.is_nan(n) || std.f64.is_infinite(n) || n == 0.0 {
+        return 0.0
+    }
+    let t = std.f64.trunc(n)
+    let rem = t - std.f64.floor(t / 4294967296.0) * 4294967296.0
+    if rem >= 2147483648.0 { rem - 4294967296.0 } else { rem }
+}
+
+// ECMA-262 §7.1.7 ToUint32.
+pub fn js_to_uint32(n: f64) -> f64 {
+    let i = js_to_int32(n)
+    if i < 0.0 { i + 4294967296.0 } else { i }
+}
+
+fn to_bits(n: f64) -> u64 {
+    js_to_uint32(n).to_u64()
+}
+
+fn from_signed_bits(u: u64) -> f64 {
+    let v = u & 4294967295
+    if v >= 2147483648 { (v.to_i64() - 4294967296).to_f64() } else { v.to_f64() }
+}
+
+pub fn js_bitwise_binary(op: BitOp, a: f64, b: f64) -> f64 {
+    let x = to_bits(a)
+    let y = to_bits(b)
+    // Shift counts use ToUint32(right) & 31 (ECMA-262 §12.9.3-§12.9.5).
+    let s = y & 31
+    match op {
+        .And => from_signed_bits(x & y),
+        .Or => from_signed_bits(x | y),
+        .Xor => from_signed_bits(x ^ y),
+        .Shl => from_signed_bits((x << s) & 4294967295),
+        .Shr => {
+            let shifted = x >> s
+            let fill = if s > 0 && (x & 2147483648) != 0 {
+                (4294967295 << (32 - s)) & 4294967295
+            } else {
+                0
+            }
+            from_signed_bits(shifted | fill)
+        },
+        // >>> returns an unsigned 32-bit value (ECMA-262 §12.9.5).
+        .UShr => (x >> s).to_f64(),
+        .Not => 0.0,
+    }
+}
+
+pub fn js_bitwise_not(a: f64) -> f64 {
+    from_signed_bits(4294967295 ^ to_bits(a))
+}
+
+// --- Interpreter integration ----------------------------------------------
+
+fn Interp.bit_operand(mut ix: Interp, v: Value) -> f64 fails { JsError } {
+    let p = ix.to_primitive(v, "number")?
+    if is_bigint_value(p.clone()) {
+        // BigInt bitwise operators are not implemented; reject mixed operands
+        // with the spec's TypeError rather than silently coercing to Number.
+        let err = ix.make_error("TypeError", "BigInt bitwise operators are not supported")
+        fail JsError.Thrown { value: err }
+    }
+    ix.to_number(p)
+}
+
+pub fn Interp.eval_bit_binary(mut ix: Interp, op: BitOp, a: Value, b: Value) -> Value fails { JsError } {
+    let x = ix.bit_operand(a)?
+    let y = ix.bit_operand(b)?
+    Value.Number(js_bitwise_binary(op, x, y))
+}
+
+pub fn Interp.eval_bit_unary(mut ix: Interp, op: BitOp, v: Value) -> Value fails { JsError } {
+    let x = ix.bit_operand(v)?
+    Value.Number(js_bitwise_not(x))
+}
+
+// Audit R2 #25: resolve a compound-assignment target once so `o[i++] |= 2`
+// evaluates `o` and `i++` a single time (ECMA-262 §13.15.2).
+enum BitTarget {
+    Name(str),
+    Member(Value, Value),
+}
+
+fn Interp.resolve_bit_target(mut ix: Interp, move target: AssignTarget) -> BitTarget fails { JsError } {
+    match target {
+        .Name(n) => BitTarget.Name(n),
+        .Member(obj, key) => {
+            let o = ix.eval(obj)?
+            let k = ix.eval(key)?
+            BitTarget.Member(o, k)
+        },
+    }
+}
+
+fn Interp.bit_target_value(mut ix: Interp, target: BitTarget) -> Value fails { JsError } {
+    match target {
+        .Name(n) => ix.lookup_checked(n)?,
+        .Member(o, k) => ix.get_member(o, k)?,
+    }
+}
+
+fn Interp.bit_assign(mut ix: Interp, target: BitTarget, move v: Value) -> () fails { JsError } {
+    match target {
+        .Name(n) => ix.assign_checked(n, v)?,
+        .Member(o, k) => ix.set_member(o, k, v)?,
+    }
+}
+
+// Dispatched at the top of Interp.eval; returns .None for ordinary AST nodes.
+pub fn Interp.eval_ext(mut ix: Interp, e: Expr) -> Option<Value> fails { JsError } {
+    match decode_ast_ext(e) {
+        .BitBinary(op, l, r) => {
+            let a = ix.eval(l)?
+            let b = ix.eval(r)?
+            return Option.Some(ix.eval_bit_binary(op, a, b)?)
+        },
+        .BitUnary(op, inner) => {
+            let v = ix.eval(inner)?
+            return Option.Some(ix.eval_bit_unary(op, v)?)
+        },
+        .BitCompound(op, target, rhs) => {
+            let resolved = ix.resolve_bit_target(target)?
+            let old = ix.bit_target_value(resolved.clone())?
+            let rv = ix.eval(rhs)?
+            let nv = ix.eval_bit_binary(op, old, rv)?
+            ix.bit_assign(resolved, nv.clone())?
+            return Option.Some(nv)
+        },
+        .ConstDecl(name, init) => {
+            let v = ix.eval(init)?
+            ix.define_const(name, v)
+            return Option.Some(Value.Undefined)
+        },
+        .ConstDestructure(_, _, _, _) => Option.None,
+        .None => Option.None,
+    }
+}

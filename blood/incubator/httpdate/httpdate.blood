@@ -1,0 +1,406 @@
+namespace cruor
+
+// HTTP-date (RFC 9110 section 5.6.7) over Unix milliseconds, UTC.
+//
+// Parsing accepts the three historical wire formats:
+//
+//   IMF-fixdate  Sun, 06 Nov 1994 08:49:37 GMT
+//   RFC 850      Sunday, 06-Nov-94 08:49:37 GMT
+//   asctime      Sun Nov  6 08:49:37 1994
+//
+// Formatting always emits IMF-fixdate. The civil-calendar conversions are
+// Howard Hinnant's era-based algorithms:
+// https://howardhinnant.github.io/date_algorithms.html
+// There is no time zone database and no leap-second table: every day is
+// exactly 86400000 ms. Nothing here traps on junk input; parsers return
+// Option.None.
+
+// Floor division. Blood's `/` and `%` truncate toward zero (like Rust), which
+// lands on the wrong day for instants before 1970, so negatives need this.
+fn httpdate_floor_div(a: i64, b: i64) -> i64 {
+    let q = a / b
+    let r = a % b
+    if r != 0 && ((r < 0) != (b < 0)) {
+        q - 1
+    } else {
+        q
+    }
+}
+
+fn httpdate_is_leap(y: i64) -> bool {
+    (y % 4 == 0 && y % 100 != 0) || y % 400 == 0
+}
+
+// Day count of a month; the caller has already validated m in 1..=12.
+fn httpdate_days_in_month(y: i64, m: i64) -> i64 {
+    if m == 2 && httpdate_is_leap(y) {
+        return 29
+    }
+    if m == 2 {
+        return 28
+    }
+    if m == 4 || m == 6 || m == 9 || m == 11 {
+        return 30
+    }
+    31
+}
+
+// Days since 1970-01-01 for a civil date (proleptic Gregorian, month 1..12).
+// Any i64 year is accepted; range checks on month/day belong to the caller.
+pub fn httpdate_days_from_civil(y: i64, m: i64, d: i64) -> i64 {
+    let yy = if m <= 2 { y - 1 } else { y }
+    let era = httpdate_floor_div(yy, 400)
+    let yoe = yy - era * 400
+    let mp = if m > 2 { m - 3 } else { m + 9 }
+    let doy = (153 * mp + 2) / 5 + d - 1
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy
+    era * 146097 + doe - 719468
+}
+
+// Inverse of httpdate_days_from_civil: (year, month 1..12, day 1..31).
+pub fn httpdate_civil_from_days(days: i64) -> (i64, i64, i64) {
+    let z = days + 719468
+    let era = httpdate_floor_div(z, 146097)
+    let doe = z - era * 146097
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365
+    let y = yoe + era * 400
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100)
+    let mp = (5 * doy + 2) / 153
+    let d = doy - (153 * mp + 2) / 5 + 1
+    let m = if mp < 10 { mp + 3 } else { mp - 9 }
+    let yy = if m <= 2 { y + 1 } else { y }
+    (yy, m, d)
+}
+
+// Exactly n ASCII decimal digits at byte offset `at`.
+fn httpdate_digits_at(s: str, at: u64, n: u64) -> Option<u64> {
+    if at + n > s.len() {
+        return Option.None
+    }
+    let v: u64 = 0
+    let i: u64 = 0
+    while i < n {
+        let b = s.byte(at + i)
+        // ASCII '0'..='9'.
+        if b < 48 || b > 57 {
+            return Option.None
+        }
+        v = v * 10 + (b - 48).to_u64()
+        i += 1
+    }
+    Option.Some(v)
+}
+
+// ASCII-case-insensitive comparison of `want` against s starting at `at`.
+// HTTP-date field names are matched leniently: RFC 9110 fixes the spelling,
+// but real servers vary the case and rejecting them would only lose dates.
+fn httpdate_eq_ci(s: str, at: u64, want: str) -> bool {
+    let n = want.len()
+    if at + n > s.len() {
+        return false
+    }
+    let i: u64 = 0
+    while i < n {
+        let a = s.byte(at + i)
+        let b = want.byte(i)
+        // Fold ASCII lower case to upper case; other bytes compare as-is.
+        let au = if a >= 97 && a <= 122 { a - 32 } else { a }
+        let bu = if b >= 97 && b <= 122 { b - 32 } else { b }
+        if au != bu {
+            return false
+        }
+        i += 1
+    }
+    true
+}
+
+// Month number 1..12 for a three-letter name at `at`; 0 when unknown.
+fn httpdate_month_from_name(s: str, at: u64) -> i64 {
+    if httpdate_eq_ci(s, at, "Jan") { return 1 }
+    if httpdate_eq_ci(s, at, "Feb") { return 2 }
+    if httpdate_eq_ci(s, at, "Mar") { return 3 }
+    if httpdate_eq_ci(s, at, "Apr") { return 4 }
+    if httpdate_eq_ci(s, at, "May") { return 5 }
+    if httpdate_eq_ci(s, at, "Jun") { return 6 }
+    if httpdate_eq_ci(s, at, "Jul") { return 7 }
+    if httpdate_eq_ci(s, at, "Aug") { return 8 }
+    if httpdate_eq_ci(s, at, "Sep") { return 9 }
+    if httpdate_eq_ci(s, at, "Oct") { return 10 }
+    if httpdate_eq_ci(s, at, "Nov") { return 11 }
+    if httpdate_eq_ci(s, at, "Dec") { return 12 }
+    0
+}
+
+fn httpdate_short_weekday(s: str, at: u64) -> bool {
+    httpdate_eq_ci(s, at, "Sun") || httpdate_eq_ci(s, at, "Mon") || httpdate_eq_ci(s, at, "Tue") || httpdate_eq_ci(s, at, "Wed") || httpdate_eq_ci(s, at, "Thu") || httpdate_eq_ci(s, at, "Fri") || httpdate_eq_ci(s, at, "Sat")
+}
+
+// Full weekday name of exactly n letters at the start of s (RFC 850).
+fn httpdate_long_weekday(s: str, n: u64) -> bool {
+    (n == 6 && (httpdate_eq_ci(s, 0, "Sunday") || httpdate_eq_ci(s, 0, "Monday") || httpdate_eq_ci(s, 0, "Friday"))) || (n == 7 && httpdate_eq_ci(s, 0, "Tuesday")) || (n == 8 && (httpdate_eq_ci(s, 0, "Thursday") || httpdate_eq_ci(s, 0, "Saturday"))) || (n == 9 && httpdate_eq_ci(s, 0, "Wednesday"))
+}
+
+// Parses "HH:MM:SS" at `at` into seconds since midnight.
+fn httpdate_parse_time(s: str, at: u64) -> Option<u64> {
+    if at + 8 > s.len() {
+        return Option.None
+    }
+    if s.byte(at + 2) != 58 || s.byte(at + 5) != 58 {
+        return Option.None
+    }
+    let hh = match httpdate_digits_at(s, at, 2) {
+        .Some(v) => v,
+        .None => return Option.None,
+    }
+    let mm = match httpdate_digits_at(s, at + 3, 2) {
+        .Some(v) => v,
+        .None => return Option.None,
+    }
+    let ss = match httpdate_digits_at(s, at + 6, 2) {
+        .Some(v) => v,
+        .None => return Option.None,
+    }
+    if hh > 23 || mm > 59 || ss > 59 {
+        return Option.None
+    }
+    Option.Some(hh * 3600 + mm * 60 + ss)
+}
+
+// Validates the civil fields and combines them with the seconds of day.
+fn httpdate_ms_from_parts(y: i64, m: i64, d: i64, sod: u64) -> Option<i64> {
+    if m < 1 || m > 12 {
+        return Option.None
+    }
+    if d < 1 || d > httpdate_days_in_month(y, m) {
+        return Option.None
+    }
+    let days = httpdate_days_from_civil(y, m, d)
+    Option.Some(days * 86400000 + sod.to_i64() * 1000)
+}
+
+// "Sun, 06 Nov 1994 08:49:37 GMT" (29 bytes).
+fn httpdate_parse_imf(s: str) -> Option<i64> {
+    if s.len() != 29 {
+        return Option.None
+    }
+    // ',' at 3; spaces at 4, 7, 11, 16, 25.
+    if s.byte(3) != 44 || s.byte(4) != 32 || s.byte(7) != 32 || s.byte(11) != 32 || s.byte(16) != 32 || s.byte(25) != 32 {
+        return Option.None
+    }
+    if !httpdate_eq_ci(s, 26, "GMT") || !httpdate_short_weekday(s, 0) {
+        return Option.None
+    }
+    let d = match httpdate_digits_at(s, 5, 2) {
+        .Some(v) => v,
+        .None => return Option.None,
+    }
+    let m = httpdate_month_from_name(s, 8)
+    if m == 0 {
+        return Option.None
+    }
+    let y = match httpdate_digits_at(s, 12, 4) {
+        .Some(v) => v,
+        .None => return Option.None,
+    }
+    let sod = match httpdate_parse_time(s, 17) {
+        .Some(v) => v,
+        .None => return Option.None,
+    }
+    httpdate_ms_from_parts(y.to_i64(), m, d.to_i64(), sod)
+}
+
+// "Sunday, 06-Nov-94 08:49:37 GMT" (weekday length varies, 30..33 bytes).
+fn httpdate_parse_rfc850(s: str) -> Option<i64> {
+    let n = s.len()
+    let comma: u64 = 0
+    let found = false
+    let i: u64 = 0
+    while i < n && !found {
+        if s.byte(i) == 44 {
+            comma = i
+            found = true
+        }
+        i += 1
+    }
+    if !found || comma < 3 || comma > 9 {
+        return Option.None
+    }
+    if comma + 1 >= n || s.byte(comma + 1) != 32 {
+        return Option.None
+    }
+    if !httpdate_long_weekday(s, comma) {
+        return Option.None
+    }
+    let r = comma + 2
+    // "DD-Mon-YY HH:MM:SS GMT" is 22 bytes.
+    if n != r + 22 {
+        return Option.None
+    }
+    if s.byte(r + 2) != 45 || s.byte(r + 6) != 45 || s.byte(r + 9) != 32 || s.byte(r + 12) != 58 || s.byte(r + 15) != 58 || s.byte(r + 18) != 32 {
+        return Option.None
+    }
+    if !httpdate_eq_ci(s, r + 19, "GMT") {
+        return Option.None
+    }
+    let d = match httpdate_digits_at(s, r, 2) {
+        .Some(v) => v,
+        .None => return Option.None,
+    }
+    let m = httpdate_month_from_name(s, r + 3)
+    if m == 0 {
+        return Option.None
+    }
+    let yy = match httpdate_digits_at(s, r + 7, 2) {
+        .Some(v) => v,
+        .None => return Option.None,
+    }
+    // RFC 9110 section 5.6.7: a two-digit year more than 50 years ahead means
+    // the most recent past year with those digits. The stated pivot is
+    // >50 -> 19xx, else 20xx.
+    let y = if yy > 50 { 1900 + yy.to_i64() } else { 2000 + yy.to_i64() }
+    let sod = match httpdate_parse_time(s, r + 10) {
+        .Some(v) => v,
+        .None => return Option.None,
+    }
+    httpdate_ms_from_parts(y, m, d.to_i64(), sod)
+}
+
+// "Sun Nov  6 08:49:37 1994" (24 bytes, day is space-padded).
+fn httpdate_parse_asctime(s: str) -> Option<i64> {
+    if s.len() != 24 {
+        return Option.None
+    }
+    // Spaces at 3, 7, 10, 19; ':' at 13, 16.
+    if s.byte(3) != 32 || s.byte(7) != 32 || s.byte(10) != 32 || s.byte(13) != 58 || s.byte(16) != 58 || s.byte(19) != 32 {
+        return Option.None
+    }
+    if !httpdate_short_weekday(s, 0) {
+        return Option.None
+    }
+    let m = httpdate_month_from_name(s, 4)
+    if m == 0 {
+        return Option.None
+    }
+    let d: u64 = 0
+    if s.byte(8) == 32 {
+        let b = s.byte(9)
+        if b < 49 || b > 57 {
+            return Option.None
+        }
+        d = (b - 48).to_u64()
+    } else {
+        d = match httpdate_digits_at(s, 8, 2) {
+            .Some(v) => v,
+            .None => return Option.None,
+        }
+    }
+    let y = match httpdate_digits_at(s, 20, 4) {
+        .Some(v) => v,
+        .None => return Option.None,
+    }
+    let sod = match httpdate_parse_time(s, 11) {
+        .Some(v) => v,
+        .None => return Option.None,
+    }
+    httpdate_ms_from_parts(y.to_i64(), m, d.to_i64(), sod)
+}
+
+// Parses any of the three HTTP-date formats into Unix milliseconds.
+pub fn httpdate_parse(s: str) -> Option<i64> {
+    match httpdate_parse_imf(s) {
+        .Some(v) => Option.Some(v),
+        .None => match httpdate_parse_rfc850(s) {
+            .Some(v) => Option.Some(v),
+            .None => httpdate_parse_asctime(s),
+        },
+    }
+}
+
+// Appends v as at least `width` digits. v must be non-negative.
+fn httpdate_pad_into(mut out: str, v: i64, width: u64) {
+    let text = ""
+    std.text.push_i64(mut text, v)
+    let need = if text.len() < width { width - text.len() } else { 0 }
+    let i: u64 = 0
+    while i < need {
+        out.push("0")
+        i += 1
+    }
+    out.push(text)
+}
+
+// Four-digit minimum year, with an explicit sign for negative years.
+// Years outside 0..=9999 (unreachable from any parsed HTTP date) still render
+// without trapping, but the result is not a valid IMF-fixdate.
+fn httpdate_pad_year(mut out: str, y: i64) {
+    if y < 0 {
+        out.push("-")
+        httpdate_pad_into(mut out, -y, 4)
+    } else {
+        httpdate_pad_into(mut out, y, 4)
+    }
+}
+
+// Three-letter month name; civil_from_days only yields 1..=12, so the final
+// branch is unreachable.
+fn httpdate_month_name(m: i64) -> str {
+    if m == 2 { return "Feb" }
+    if m == 3 { return "Mar" }
+    if m == 4 { return "Apr" }
+    if m == 5 { return "May" }
+    if m == 6 { return "Jun" }
+    if m == 7 { return "Jul" }
+    if m == 8 { return "Aug" }
+    if m == 9 { return "Sep" }
+    if m == 10 { return "Oct" }
+    if m == 11 { return "Nov" }
+    if m == 12 { return "Dec" }
+    "Jan"
+}
+
+// Weekday index 0=Sunday..6=Saturday for a day count. 1970-01-01 (day 0) was
+// a Thursday, index 4.
+fn httpdate_weekday_index(days: i64) -> i64 {
+    let r = (days + 4) % 7
+    if r < 0 {
+        r + 7
+    } else {
+        r
+    }
+}
+
+// Three-letter weekday name for an index 0..=6 (see httpdate_weekday_index).
+fn httpdate_weekday_name(idx: i64) -> str {
+    if idx == 1 { return "Mon" }
+    if idx == 2 { return "Tue" }
+    if idx == 3 { return "Wed" }
+    if idx == 4 { return "Thu" }
+    if idx == 5 { return "Fri" }
+    if idx == 6 { return "Sat" }
+    "Sun"
+}
+
+// Formats Unix milliseconds as IMF-fixdate, truncating toward the past to a
+// whole second ("Sun, 06 Nov 1994 08:49:37 GMT").
+pub fn httpdate_format(ms: i64) -> str {
+    let secs = httpdate_floor_div(ms, 1000)
+    let days = httpdate_floor_div(secs, 86400)
+    let sod = secs - days * 86400
+    let civil = httpdate_civil_from_days(days)
+    let out = ""
+    out.push(httpdate_weekday_name(httpdate_weekday_index(days)))
+    out.push(", ")
+    httpdate_pad_into(mut out, civil.2, 2)
+    out.push(" ")
+    out.push(httpdate_month_name(civil.1))
+    out.push(" ")
+    httpdate_pad_year(mut out, civil.0)
+    out.push(" ")
+    httpdate_pad_into(mut out, sod / 3600, 2)
+    out.push(":")
+    httpdate_pad_into(mut out, (sod % 3600) / 60, 2)
+    out.push(":")
+    httpdate_pad_into(mut out, sod % 60, 2)
+    out.push(" GMT")
+    out
+}

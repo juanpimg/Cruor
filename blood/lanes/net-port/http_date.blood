@@ -1,0 +1,148 @@
+namespace cruor_net
+
+// IMF-fixdate HTTP date parsing (RFC 9110 §5.6.7) over Unix seconds.
+// Ported from crates/net/src/cache.rs (`parse_http_date`).
+//
+// Only the modern IMF-fixdate form is accepted (`Sun, 06 Nov 1994 08:49:37 GMT`);
+// the obsolete RFC 850 and asctime forms are rejected exactly like the oracle.
+// Civil-calendar conversion is Howard Hinnant's era-based algorithm.
+
+const HTTP_MONTHS: [str; 12] = [
+    "Jan", "Feb", "Mar", "Apr", "May", "Jun",
+    "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+]
+
+fn http_is_leap_year(year: i64) -> bool {
+    (year % 4 == 0 && year % 100 != 0) || year % 400 == 0
+}
+
+fn http_days_in_month(year: i64, month: u64) -> Option<u64> {
+    match month {
+        1 => Option.Some(31),
+        2 => {
+            if http_is_leap_year(year) {
+                Option.Some(29)
+            } else {
+                Option.Some(28)
+            }
+        }
+        3 => Option.Some(31),
+        4 => Option.Some(30),
+        5 => Option.Some(31),
+        6 => Option.Some(30),
+        7 => Option.Some(31),
+        8 => Option.Some(31),
+        9 => Option.Some(30),
+        10 => Option.Some(31),
+        11 => Option.Some(30),
+        12 => Option.Some(31),
+        _ => Option.None,
+    }
+}
+
+// Days since 1970-01-01 for a proleptic Gregorian civil date.
+pub fn http_days_from_civil(year: i64, month: u64, day: u64) -> i64 {
+    let y = if month <= 2 { year - 1 } else { year }
+    let era = if y >= 0 { y } else { y - 399 } / 400
+    let yoe = y - era * 400
+    let m = month.to_i64()
+    let d = day.to_i64()
+    let mp = if m > 2 { m - 3 } else { m + 9 }
+    let doy = (153 * mp + 2) / 5 + d - 1
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy
+    era * 146097 + doe - 719468
+}
+
+// Parses one IMF-fixdate into seconds since the Unix epoch. Returns None for
+// malformed, out-of-range or pre-epoch dates (the cache treats those as "no
+// explicit freshness", like the oracle).
+pub fn http_parse_date(value: str) -> Option<i64> {
+    let text = value.trim()
+    // Exactly six space-separated fields: weekday, day, month, year, time, GMT.
+    let fields: Vec<str> = []
+    for field in text.split(" ") {
+        if field.len() > 0 {
+            fields.push(field.clone())
+        }
+    }
+    if fields.len() != 6 {
+        return Option.None
+    }
+    let weekday = fields[0].clone()
+    if !weekday.ends_with(",") {
+        return Option.None
+    }
+    let day = match url_parse_u64_opt(fields[1].clone()) {
+        .Some(v) => v,
+        .None => return Option.None,
+    }
+    let month_text = fields[2].clone()
+    let month: u64 = 0
+    let found = false
+    let mi: u64 = 0
+    while mi < 12 {
+        if std.text.eq_ignore_ascii_case(month_text.clone(), HTTP_MONTHS[mi].clone()) {
+            month = mi + 1
+            found = true
+            break
+        }
+        mi += 1
+    }
+    if !found {
+        return Option.None
+    }
+    // IMF-fixdate carries a four-digit year; rejecting anything else keeps the
+    // arithmetic far from overflow on a hostile header.
+    if fields[3].len() != 4 {
+        return Option.None
+    }
+    let year = match url_parse_u64_opt(fields[3].clone()) {
+        .Some(v) => v.to_i64(),
+        .None => return Option.None,
+    }
+    if !std.text.eq_ignore_ascii_case(fields[5].clone(), "GMT") {
+        return Option.None
+    }
+    // time = hour ":" minute ":" second
+    let clock = fields[4].clone()
+    let first = url_find_byte(clock.clone(), 58, 0)
+    if first >= clock.len() {
+        return Option.None
+    }
+    let second_at = url_find_byte(clock.clone(), 58, first + 1)
+    if second_at >= clock.len() {
+        return Option.None
+    }
+    if url_find_byte(clock.clone(), 58, second_at + 1) < clock.len() {
+        return Option.None
+    }
+    let hour = match url_parse_u64_opt(clock[0..first]) {
+        .Some(v) => v,
+        .None => return Option.None,
+    }
+    let minute = match url_parse_u64_opt(clock[first + 1..second_at]) {
+        .Some(v) => v,
+        .None => return Option.None,
+    }
+    let second = match url_parse_u64_opt(clock[second_at + 1..]) {
+        .Some(v) => v,
+        .None => return Option.None,
+    }
+    if day < 1 || day > 31 || hour > 23 || minute > 59 || second > 60 {
+        return Option.None
+    }
+    match http_days_in_month(year, month) {
+        .Some(max_day) => {
+            if day > max_day {
+                return Option.None
+            }
+        }
+        .None => return Option.None,
+    }
+    let days = http_days_from_civil(year, month, day)
+    if days < 0 {
+        return Option.None
+    }
+    let seconds = days.to_u64() * 86400 + hour * 3600 + minute * 60 + second
+    Option.Some(seconds.to_i64())
+}

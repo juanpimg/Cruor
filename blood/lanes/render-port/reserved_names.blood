@@ -1,0 +1,176 @@
+namespace cruor_render
+
+// Renaming of `function`-expression bindings that use contextual reserved words.
+// Ported from crates/render/src/scripts/reserved_names.rs.
+//
+// Some ECMAScript parsers reject `function using(…)` / `function let(…)`,
+// which ECMA-262 §14.1.2 allows as function-expression names in sloppy code
+// (#1969). Only the binding name of such function expressions is rewritten;
+// jQuery UI depends on the rewrite.
+
+fn needs_sanitization(source: str) -> bool {
+    std.text.contains(source, "function")
+        && (std.text.contains(source, "using") || std.text.contains(source, "let"))
+}
+
+// Fast path for owned script sources: avoids scanning when neither word is
+// present. (The oracle also asserts the pointer is unchanged; with Blood value
+// semantics the observable statement is that the content is unchanged.)
+pub fn sanitize_reserved_function_names_owned(source: str) -> str {
+    if !needs_sanitization(source) {
+        return source.clone()
+    }
+    sanitize_reserved_function_names(source)
+}
+
+// Renames only the binding name of `function using`/`function let`
+// expressions to `__cruor_<name>`.
+pub fn sanitize_reserved_function_names(source: str) -> str {
+    if !needs_sanitization(source) {
+        return source.clone()
+    }
+    let len = source.len()
+    let out = ""
+    let index = 0
+    while index < len {
+        let byte = source.byte(index)
+        if byte == '"' || byte == '\'' {
+            index = copy_quoted(source, index, byte, mut out)
+        } else if byte == '`' {
+            index = copy_template(source, index, mut out)
+        } else if byte == '/' && byte_at(source, index + 1) == .Some('/') {
+            let start = index
+            index += 2
+            while index < len && source.byte(index) != '\n' {
+                index += 1
+            }
+            out.push(source[start..index])
+        } else if byte == '/' && byte_at(source, index + 1) == .Some('*') {
+            let start = index
+            index += 2
+            while index + 1 < len
+                && !(source.byte(index) == '*' && source.byte(index + 1) == '/')
+            {
+                index += 1
+            }
+            index = min_u64(index + 2, len)
+            out.push(source[start..index])
+        } else {
+            let rewritten = keyword_at(source, index, "function")
+            if rewritten {
+                match reserved_function_call(source, index + "function".len()) {
+                    .Some(span) => {
+                        let (name_start, name_end, paren) = span
+                        out.push(source[index..name_start])
+                        out.push("__cruor_")
+                        out.push(source[name_start..name_end])
+                        out.push(source[name_end..paren])
+                        out.push("(")
+                        index = paren + 1
+                        continue
+                    }
+                    .None => {}
+                }
+            }
+            let width = scalar_len(source, index)
+            out.push(source[index..index + width])
+            index += width
+        }
+    }
+    out
+}
+
+// True when `word` starts at `index` and is not part of a larger identifier.
+fn keyword_at(source: str, index: u64, word: str) -> bool {
+    if !source[index..].starts_with(word) {
+        return false
+    }
+    let before_ok = index == 0 || !is_identifier_continue(source.byte(index - 1))
+    let after = index + word.len()
+    let after_ok = match byte_at(source, after) {
+        .Some(byte) => !is_identifier_continue(byte),
+        .None => true,
+    }
+    before_ok && after_ok
+}
+
+fn is_identifier_continue(byte: u8) -> bool {
+    (byte >= '0' && byte <= '9')
+        || (byte >= 'a' && byte <= 'z')
+        || (byte >= 'A' && byte <= 'Z')
+        || byte == '_'
+        || byte == '$'
+}
+
+fn is_ascii_space(byte: u8) -> bool {
+    byte == ' ' || byte == '\t' || byte == '\n' || byte == '\r' || byte == 12
+}
+
+// Matches `function <name> (` where `<name>` is a contextual reserved word.
+// Returns (name_start, name_end, paren_index).
+fn reserved_function_call(source: str, index: u64) -> Option<(u64, u64, u64)> {
+    let index = index
+    while index < source.len() && is_ascii_space(source.byte(index)) {
+        index += 1
+    }
+    let name_start = index
+    while index < source.len() && is_identifier_continue(source.byte(index)) {
+        index += 1
+    }
+    let name = source[name_start..index]
+    if name != "using" && name != "let" {
+        return .None
+    }
+    let name_end = index
+    while index < source.len() && is_ascii_space(source.byte(index)) {
+        index += 1
+    }
+    if byte_at(source, index) != .Some('(') {
+        return .None
+    }
+    .Some((name_start, name_end, index))
+}
+
+fn copy_quoted(source: str, start: u64, quote: u8, mut out: str) -> u64 {
+    let index = start
+    out.push(std.text.from_scalar(quote.to_u32()))
+    index += 1
+    while index < source.len() {
+        let byte = source.byte(index)
+        if byte == '\\' {
+            let end = min_u64(index + 2, source.len())
+            out.push(source[index..end])
+            index = end
+            continue
+        }
+        let width = scalar_len(source, index)
+        out.push(source[index..index + width])
+        index += width
+        if byte == quote {
+            break
+        }
+    }
+    index
+}
+
+fn copy_template(source: str, start: u64, mut out: str) -> u64 {
+    let index = start
+    out.push("`")
+    index += 1
+    while index < source.len() {
+        let byte = source.byte(index)
+        if byte == '\\' {
+            let end = min_u64(index + 2, source.len())
+            out.push(source[index..end])
+            index = end
+            continue
+        }
+        let width = scalar_len(source, index)
+        out.push(source[index..index + width])
+        index += width
+        if byte == '`' {
+            break
+        }
+    }
+    index
+}

@@ -1,0 +1,251 @@
+namespace cruor_raster
+
+// Content-addressed tile keys and the bleed (context margin) analysis.
+// Ported from crates/raster/src/tiles/key.rs.
+
+// Upper bound on the context margin around a tile.
+pub const MAX_TILE_BLEED: u32 = 512
+
+// Content key of one tile: a 128-bit stable hash.
+@derive(Copy, Eq, Hash)
+pub struct TileKey {
+    high: u64,
+    low: u64,
+}
+
+// Computes the key of `tile` for `list`.
+pub fn TileKey.of(list: DisplayList, tile: Tile) -> TileKey {
+    let bleed = match tile_bleed(list) {
+        .Some(bleed) => bleed,
+        .None => MAX_TILE_BLEED,
+    }
+    TileKeyBuilder.new(list, bleed).key(tile)
+}
+
+// Reusable key builder: one instance per frame keeps any payload memo warm.
+pub struct TileKeyBuilder {
+    list: DisplayList,
+    bleed: u32,
+}
+
+pub fn TileKeyBuilder.new(list: DisplayList, bleed: u32) -> TileKeyBuilder {
+    TileKeyBuilder { list, bleed }
+}
+
+// Current composed transform (identity when the stack is empty).
+fn current_transform(stack: Vec<[f32; 6]>) -> [f32; 6] {
+    if stack.len() == 0 {
+        SpatialNode.IDENTITY
+    } else {
+        stack[stack.len() - 1]
+    }
+}
+
+// Axis-aligned bounds of `rect` after `matrix`.
+pub fn transformed_rect(rect: Rect, matrix: [f32; 6]) -> Rect {
+    let a = matrix[0]
+    let b = matrix[1]
+    let c = matrix[2]
+    let d = matrix[3]
+    let e = matrix[4]
+    let f = matrix[5]
+    if matrix == SpatialNode.IDENTITY {
+        return rect
+    }
+    let xs: [f32; 4] = [
+        a * rect.x + c * rect.y + e,
+        a * (rect.x + rect.width) + c * rect.y + e,
+        a * rect.x + c * (rect.y + rect.height) + e,
+        a * (rect.x + rect.width) + c * (rect.y + rect.height) + e,
+    ]
+    let ys: [f32; 4] = [
+        b * rect.x + d * rect.y + f,
+        b * (rect.x + rect.width) + d * rect.y + f,
+        b * rect.x + d * (rect.y + rect.height) + f,
+        b * (rect.x + rect.width) + d * (rect.y + rect.height) + f,
+    ]
+    let min_x = xs[0].min(xs[1]).min(xs[2]).min(xs[3])
+    let max_x = xs[0].max(xs[1]).max(xs[2]).max(xs[3])
+    let min_y = ys[0].min(ys[1]).min(ys[2]).min(ys[3])
+    let max_y = ys[0].max(ys[1]).max(ys[2]).max(ys[3])
+    Rect.new(min_x, min_y, max_x - min_x, max_y - min_y)
+}
+
+// Key of one tile. Mirrors the paint loop's coordinate state so an item is
+// attributed to the tile it actually paints into.
+pub fn TileKeyBuilder.key(mut builder: TileKeyBuilder, tile: Tile) -> TileKey {
+    let expanded = tile.expanded_rect(builder.bleed)
+    let hasher = StableHasher.new()
+    hasher.write_u32(tile.x)
+    hasher.write_u32(tile.y)
+    hasher.write_u32(tile.width)
+    hasher.write_u32(tile.height)
+
+    let transform: Vec<[f32; 6]> = []
+    let group_depth = 0u64
+    let saved_depths: Vec<u64> = []
+    for item in builder.list.items.view_of() {
+        match item {
+            .PushTransform { matrix } => {
+                hash_item(hasher, item, builder.list)
+                let composed = compose_transform(current_transform(transform), matrix)
+                transform.push(composed)
+                continue
+            }
+            .PopTransform => {
+                hash_item(hasher, item, builder.list)
+                transform.pop()
+                continue
+            }
+            .PushSpatial { id } => {
+                hash_item(hasher, item, builder.list)
+                let matrix = match builder.list.spatial_node(id) {
+                    .Some(node) => SpatialNode.matrix(node),
+                    .None => SpatialNode.IDENTITY,
+                }
+                let composed = compose_transform(current_transform(transform), matrix)
+                transform.push(composed)
+                continue
+            }
+            .PopSpatial => {
+                hash_item(hasher, item, builder.list)
+                transform.pop()
+                continue
+            }
+            // Flat offscreen groups paint into a fresh buffer: include
+            // everything inside conservatively and restore at the pop.
+            .PushRoundedGroup { .. } | .PushTextMaskGroup { .. } | .PushMaskGroup { .. } => {
+                hash_item(hasher, item, builder.list)
+                group_depth += 1
+                saved_depths.push(transform.len())
+                continue
+            }
+            .PopRoundedGroup | .PopTextMaskGroup | .PopMaskGroup => {
+                hash_item(hasher, item, builder.list)
+                group_depth = group_depth.saturating_sub(1)
+                match saved_depths.pop() {
+                    .Some(depth) => transform.truncate(depth),
+                    .None => {}
+                }
+                continue
+            }
+            // Clip state changes never move geometry, but they change the
+            // interpretation of later items.
+            .PushClip { .. } | .PopClip | .PushClipNode { .. } | .PopClipNode => {
+                hash_item(hasher, item, builder.list)
+                continue
+            }
+            _ => {}
+        }
+
+        let include = if group_depth > 0 {
+            true
+        } else {
+            match item.bounds() {
+                .Some(bounds) => {
+                    // Group rects are consumed untransformed by the paint loop.
+                    let reachable = match item {
+                        .EffectGroup { rect, .. } | .OpacityGroup { rect, .. } => rect,
+                        _ => transformed_rect(bounds, current_transform(transform)),
+                    }
+                    rect_overlaps(reachable, expanded)
+                }
+                .None => true,
+            }
+        }
+        if include {
+            hash_item(hasher, item, builder.list)
+        }
+    }
+    let digest = hasher.finish()
+    TileKey { high: digest.0, low: digest.1 }
+}
+
+// Context margin a tile needs for its interior to be exact, or None when the
+// required margin exceeds MAX_TILE_BLEED (fall back to the reference path).
+pub fn tile_bleed(list: DisplayList) -> Option<u32> {
+    let bleed = 1u32 // antialiasing/rounding safety on tile edges
+    let overflow = false
+    bleed_items(list.items.view_of(), bleed, overflow)
+    if !overflow && bleed <= MAX_TILE_BLEED { .Some(bleed) } else { .None }
+}
+
+// Recursively accumulates one item's required bleed. `bleed` is a one-cell
+// accumulator so mutations propagate like the Rust `&mut u32`.
+fn bleed_items(items: [DisplayItem], mut bleed: u32, mut overflow: bool) {
+    for item in items {
+        match item {
+            .Text { font_size, .. } | .RotatedText { font_size, .. } | .RotatedText180 { font_size, .. } => {
+                bleed = bump(bleed, text_bleed(font_size), overflow)
+            }
+            .TextShadow { font_size, blur, .. } => {
+                bleed = bump(bleed, text_bleed(font_size), overflow)
+                bleed = bump(bleed, shadow_padding(blur.clamp(0.0, MAX_SHADOW_BLUR)).to_u32(), overflow)
+            }
+            .BoxShadow { shadow, .. } => {
+                bleed = bump(bleed, shadow_padding(shadow.blur.clamp(0.0, MAX_SHADOW_BLUR)).to_u32(), overflow)
+            }
+            .BackdropFilter { filters, .. } => {
+                for filter in filters {
+                    bleed = bump(bleed, filter_bleed(filter), overflow)
+                }
+            }
+            .EffectGroup { filters, items: group_items, .. } => {
+                for filter in filters {
+                    bleed = bump(bleed, filter_bleed(filter), overflow)
+                }
+                bleed_items(group_items.view_of(), bleed, overflow)
+            }
+            .OpacityGroup { items: group_items, .. } => bleed_items(group_items.view_of(), bleed, overflow),
+            .PushTextMaskGroup { runs, .. } => {
+                for run in runs {
+                    bleed = bump(bleed, text_bleed(run.font_size), overflow)
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+// Saturating max-accumulate; flags values that would exceed any cap.
+fn bump(bleed: u32, value: u32, overflow: bool) -> u32 {
+    let next = bleed.saturating_add(value)
+    if next == std.u32.MAX {
+        overflow = true
+    }
+    next
+}
+
+// Glyph ink can leave the fragment rectangle by about one em; two em is the
+// conservative bound.
+fn text_bleed(font_size: f32) -> u32 {
+    if !font_size.is_finite() || font_size < 0.0 {
+        return std.u32.MAX
+    }
+    (font_size * 2.0).ceil().to_u32()
+}
+
+// Blur support of the deterministic three-pass box blur: radius
+// round(blur/2) capped at 64, three passes, plus one pixel of slack.
+fn blur_support(blur: f32) -> u32 {
+    if !blur.is_finite() {
+        return std.u32.MAX
+    }
+    let radius = (blur.max(0.0) * 0.5).round().to_i64().min(64).to_u32()
+    3 * radius + 1
+}
+
+// Reach of one filter inside an offscreen buffer.
+fn filter_bleed(filter: FilterFunction) -> u32 {
+    match filter {
+        .Blur(blur) => blur_support(blur),
+        .DropShadow { offset_x, offset_y, blur, .. } => {
+            let offset = offset_x.abs().max(offset_y.abs())
+            if !offset.is_finite() {
+                return std.u32.MAX
+            }
+            blur_support(blur).saturating_add(offset.ceil().to_u32()).saturating_add(1)
+        }
+        _ => 0,
+    }
+}

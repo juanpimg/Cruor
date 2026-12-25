@@ -1,0 +1,105 @@
+namespace cruor_net
+
+// Tests for proxy.blood. Ported from crates/net/src/proxy.rs unit tests.
+
+fn proxy_test_url(value: str) -> Url {
+    match (try Url.parse(value)) {
+        .Ok(u) => u,
+        .Err(_) => {
+            assert false
+            url_test_fallback()
+        }
+    }
+}
+
+test "proxy: parses vars and filters invalid schemes" {
+    let config = ProxyConfig.from_vars(
+        Option.Some("http://user:pass@proxy.example:8080"),
+        Option.Some("socks5://proxy.example:1080"),
+        Option.Some("example.com, .internal, 127.0.0.1, [::1], *"),
+    )
+    assert config.http.is_some()
+    assert config.https.is_none()
+    assert config.no_proxy.len() == 5
+}
+
+test "proxy: scheme and no_proxy selection" {
+    let config = ProxyConfig.from_vars(
+        Option.Some("http://proxy:8080"),
+        Option.Some("http://proxy:8080"),
+        Option.Some("example.com,.internal,127.0.0.1"),
+    )
+    assert ProxyConfig.proxy_for(config.clone(), proxy_test_url("http://elsewhere.test/")).is_some()
+    assert ProxyConfig.proxy_for(config.clone(), proxy_test_url("http://example.com/")).is_none()
+    assert ProxyConfig.proxy_for(config.clone(), proxy_test_url("http://api.example.com/")).is_none()
+    assert ProxyConfig.proxy_for(config.clone(), proxy_test_url("http://x.internal/")).is_none()
+    assert ProxyConfig.proxy_for(config.clone(), proxy_test_url("http://127.0.0.1:9/")).is_none()
+    assert ProxyConfig.proxy_for(config.clone(), proxy_test_url("http://notexample.com/")).is_some()
+}
+
+test "proxy: host port and wildcard bypass" {
+    let config = ProxyConfig.from_vars(
+        Option.None,
+        Option.Some("http://proxy:1"),
+        Option.Some("host.test:8080,*"),
+    )
+    assert ProxyConfig.bypasses(config.clone(), "host.test", Option.Some(8080))
+    // A different explicit port does not match; `*` still bypasses everything.
+    assert ProxyConfig.bypasses(config.clone(), "host.test", Option.Some(9090))
+    let wildcard = ProxyConfig.from_vars(
+        Option.None,
+        Option.Some("http://proxy:1"),
+        Option.Some("*"),
+    )
+    assert ProxyConfig.bypasses(wildcard, "anything.test", Option.None)
+    let port_only = ProxyConfig.from_vars(
+        Option.None,
+        Option.Some("http://proxy:1"),
+        Option.Some("host.test:8080"),
+    )
+    assert ProxyConfig.bypasses(port_only.clone(), "host.test", Option.Some(8080))
+    assert !ProxyConfig.bypasses(port_only, "host.test", Option.Some(9090))
+}
+
+test "proxy: basic auth header is percent decoded" {
+    let proxy = proxy_test_url("http://us%65r:p%40ss@proxy.example:8080")
+    assert proxy_authorization(proxy.clone()) == Option.Some("Basic dXNlcjpwQHNz")
+    assert proxy_authorization(proxy_test_url("http://proxy:8080")) == Option.None
+    let config = ProxyConfig.from_vars(Option.Some("http://us%65r:p%40ss@proxy.example:8080"), Option.None, Option.None)
+    assert proxy_authorization_for(config, proxy_test_url("http://target/")) != Option.None
+}
+
+test "proxy: display hides credentials" {
+    let config = ProxyConfig.from_vars(
+        Option.Some("http://user:secret@proxy.example:8080"),
+        Option.None,
+        Option.Some("example.com"),
+    )
+    let rendered = ProxyConfig.to_str(config)
+    assert url_find_byte(rendered.clone(), 115, 0) < rendered.len()
+    assert !rendered.contains("secret")
+    assert rendered.contains("proxy.example:8080")
+}
+
+test "proxy: routes prefer socks then http then direct" {
+    let config = ProxyConfig.from_vars(Option.Some("http://proxy:1"), Option.None, Option.None)
+    let routes = ProxyConfig.routes_for_url(config.clone(), proxy_test_url("http://target/"), Option.None)
+    assert routes.len() == 1
+    match routes[0].clone() {
+        .Http(_) => {}
+        _ => assert false,
+    }
+    let bypass = ProxyConfig.from_vars(Option.Some("http://proxy:1"), Option.None, Option.Some("target"))
+    let direct = ProxyConfig.routes_for_url(bypass, proxy_test_url("http://target/"), Option.None)
+    match direct[0].clone() {
+        .Direct => {}
+        _ => assert false,
+    }
+    // A PAC result overrides the static configuration.
+    let pac: Vec<PacDirective> = [PacDirective.Direct]
+    let pac_routes = ProxyConfig.routes_for_url(config, proxy_test_url("http://target/"), Option.Some(pac))
+    match pac_routes[0].clone() {
+        .Direct => {}
+        _ => assert false,
+    }
+}

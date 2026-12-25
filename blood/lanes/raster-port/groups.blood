@@ -1,0 +1,321 @@
+namespace cruor_raster
+
+// Offscreen group painters: rounded clips, text masks, shadows, opacity and
+// effect groups. Ported from crates/raster/src/rasterizer/{shapes/draw,
+// mask, text/effects, dispatch/entry}.rs.
+
+// Paints a rounded clip group's nested items through its rounded mask.
+pub fn paint_rounded_group(
+    mut pixmap: Pixmap,
+    rect: Rect,
+    radii: BorderRadii,
+    items: [DisplayItem],
+    mut cache: TextCache,
+    font_database: FontDatabase,
+    dx: f32,
+    dy: f32,
+    nodes: NodeTables,
+    mut budget: PaintBudget,
+) {
+    let bounds = match group_bounds(pixmap, rect) {
+        .Some(bounds) => bounds,
+        .None => return,
+    }
+    let x0 = bounds.0
+    let y0 = bounds.1
+    let width = bounds.2
+    let height = bounds.3
+    if !budget.enter(width, height) {
+        // Cap reached: fall back to unmasked painting (documented).
+        let previous = budget.enter_flattened()
+        paint_items(pixmap, items, cache, font_database, dx, dy, nodes, budget, CullingState.default())
+        budget.leave_flattened(previous)
+        return
+    }
+    let buffer = Pixmap.new(width, height)
+    buffer.push_clip(Rect.new(0.0, 0.0, width.to_f32(), height.to_f32()))
+    paint_items(buffer, items, cache, font_database, dx - x0.to_f32(), dy - y0.to_f32(), nodes, budget, CullingState.default())
+    pixmap.composite_rounded_group(rect, radii, buffer, x0, y0)
+    budget.leave(width, height)
+}
+
+// Clipped integer bounds of an offscreen group: (x0, y0, width, height).
+pub fn group_bounds(pixmap: Pixmap, rect: Rect) -> Option<(i64, i64, u32, u32)> {
+    let clip = match pixmap.clip_rect() {
+        .Some(clip) => clip,
+        .None => return .None,
+    }
+    let x0 = rect.x.max(clip.x).floor().max(0.0).to_i64()
+    let y0 = rect.y.max(clip.y).floor().max(0.0).to_i64()
+    let x1 = (rect.x + rect.width).min(clip.x + clip.width).ceil().min(pixmap.width.to_f32()).to_i64()
+    let y1 = (rect.y + rect.height).min(clip.y + clip.height).ceil().min(pixmap.height.to_f32()).to_i64()
+    if x0 >= x1 || y0 >= y1 {
+        return .None
+    }
+    .Some((x0, y0, (x1 - x0).to_u32(), (y1 - y0).to_u32()))
+}
+
+// Paints a `background-clip: text` group: the nested background items are
+// rendered offscreen and composited through the glyph coverage of `runs`.
+pub fn paint_text_mask_group(
+    mut pixmap: Pixmap,
+    rect: Rect,
+    runs: [TextMaskRun],
+    items: [DisplayItem],
+    mut cache: TextCache,
+    font_database: FontDatabase,
+    dx: f32,
+    dy: f32,
+    nodes: NodeTables,
+    mut budget: PaintBudget,
+) {
+    let bounds = match group_bounds(pixmap, rect) {
+        .Some(bounds) => bounds,
+        .None => return,
+    }
+    let x0 = bounds.0
+    let y0 = bounds.1
+    let width = bounds.2
+    let height = bounds.3
+    // The buffer is painted and then masked: two full-size buffers are live.
+    if !budget.enter_buffers(width, height, 2) {
+        let previous = budget.enter_flattened()
+        paint_items(pixmap, items, cache, font_database, dx, dy, nodes, budget, CullingState.default())
+        budget.leave_flattened(previous)
+        return
+    }
+    let buffer = Pixmap.new(width, height)
+    buffer.push_clip(Rect.new(0.0, 0.0, width.to_f32(), height.to_f32()))
+    paint_items(buffer, items, cache, font_database, dx - x0.to_f32(), dy - y0.to_f32(), nodes, budget, CullingState.default())
+    // Build the glyph coverage mask.
+    let mask = Pixmap.new(width, height)
+    mask.push_clip(Rect.new(0.0, 0.0, width.to_f32(), height.to_f32()))
+    let opaque = Color.new(255, 255, 255, 255)
+    let run_index = 0u64
+    while run_index < runs.len() && run_index < MAX_TEXT_MASK_RUNS {
+        let run = runs[run_index]
+        let text_rect = Rect.new(run.rect.x + dx - x0.to_f32(), run.rect.y + dy - y0.to_f32(), run.rect.width, run.rect.height)
+        let rendered = mask.draw_text_cached(cache, font_database, run.text, text_rect, opaque, run.font_size, run.font_family, run.font_weight, run.font_italic, run.baseline)
+        if !rendered {
+            mask.draw_text_run_fallback(run.text, text_rect, opaque, run.font_size, run.advance)
+        }
+        run_index += 1
+    }
+    // Composite the background through the mask.
+    let y = 0u32
+    while y < height {
+        let x = 0u32
+        while x < width {
+            let coverage = mask.pixels[y.to_u64() * width.to_u64() + x.to_u64()].a
+            if coverage != 0 {
+                let src = buffer.pixels[y.to_u64() * width.to_u64() + x.to_u64()]
+                if src.a != 0 {
+                    pixmap.blend_coverage(x0 + x.to_i64(), y0 + y.to_i64(), src, coverage.to_f32() / 255.0)
+                }
+            }
+            x += 1
+        }
+        y += 1
+    }
+    budget.leave_buffers(width, height, 2)
+}
+
+// Paints one `text-shadow` layer: glyph coverage offscreen plus blur.
+pub fn paint_text_shadow(
+    mut pixmap: Pixmap,
+    mut cache: TextCache,
+    font_database: FontDatabase,
+    text: str,
+    rect: Rect,
+    color: Color,
+    font_size: f32,
+    font_family: str,
+    font_weight: u16,
+    font_italic: bool,
+    advance: f32,
+    baseline: f32,
+    offset_x: f32,
+    offset_y: f32,
+    blur: f32,
+    mut budget: PaintBudget,
+) {
+    if color.a == 0 || text.len() == 0 {
+        return
+    }
+    let blur = blur.clamp(0.0, MAX_SHADOW_BLUR)
+    let pad = shadow_padding(blur)
+    let shadow_region = Rect.new(
+        rect.x + offset_x - pad.to_f32(),
+        rect.y + offset_y - pad.to_f32(),
+        rect.width + 2.0 * pad.to_f32(),
+        rect.height + 2.0 * pad.to_f32(),
+    )
+    let clip = match pixmap.clip_rect() {
+        .Some(clip) => clip,
+        .None => return,
+    }
+    let x0 = shadow_region.x.max(clip.x).floor().max(0.0).to_i64()
+    let y0 = shadow_region.y.max(clip.y).floor().max(0.0).to_i64()
+    let x1 = (shadow_region.x + shadow_region.width).min(clip.x + clip.width).ceil().min(pixmap.width.to_f32()).to_i64()
+    let y1 = (shadow_region.y + shadow_region.height).min(clip.y + clip.height).ceil().min(pixmap.height.to_f32()).to_i64()
+    if x0 >= x1 || y0 >= y1 {
+        return
+    }
+    let width = (x1 - x0).to_u32()
+    let height = (y1 - y0).to_u32()
+    if width.to_u64() * height.to_u64() > MAX_ROUNDED_GROUP_PIXELS {
+        return
+    }
+    // The RGBA buffer, the mask and the blur scratch are charged (#1415).
+    let charged = match budget.reserve_shadow(width.to_u64() * height.to_u64()) {
+        .Some(charged) => charged,
+        .None => return,
+    }
+    let buffer = Pixmap.new(width, height)
+    buffer.push_clip(Rect.new(0.0, 0.0, width.to_f32(), height.to_f32()))
+    let text_rect = Rect.new(rect.x + offset_x - x0.to_f32(), rect.y + offset_y - y0.to_f32(), rect.width, rect.height)
+    let opaque = Color.new(255, 255, 255, 255)
+    let rendered = buffer.draw_text_cached(cache, font_database, text, text_rect, opaque, font_size, font_family, font_weight, font_italic, baseline)
+    if !rendered {
+        buffer.draw_text_run_fallback(text, text_rect, opaque, font_size, advance)
+    }
+    let mask: Vec<f32> = []
+    for pixel in buffer.pixels.view_of() {
+        mask.push(pixel.a.to_f32() / 255.0)
+    }
+    blur_mask(mask, width.to_u64(), height.to_u64(), blur)
+    let y = 0u64
+    while y < height.to_u64() {
+        let x = 0u64
+        while x < width.to_u64() {
+            let alpha = mask[y * width.to_u64() + x]
+            if alpha > 0.0 {
+                pixmap.blend_coverage(x0 + x.to_i64(), y0 + y.to_i64(), color, alpha)
+            }
+            x += 1
+        }
+        y += 1
+    }
+    budget.release_shadow(charged)
+}
+
+// Rasterizes an opacity group offscreen and composites it over `pixmap`.
+pub fn paint_opacity_group(
+    mut pixmap: Pixmap,
+    rect: Rect,
+    opacity: f32,
+    items: [DisplayItem],
+    cache: TextCache,
+    font_database: FontDatabase,
+    dx: f32,
+    dy: f32,
+    nodes: NodeTables,
+    mut budget: PaintBudget,
+) {
+    let opacity = opacity.clamp(0.0, 1.0)
+    if opacity <= 0.0 || items.len() == 0 {
+        return
+    }
+    let rect = shift(rect, dx, dy)
+    let clip = match pixmap.clip_rect() {
+        .Some(clip) => clip,
+        .None => return,
+    }
+    let x0 = rect.x.max(clip.x).max(0.0).floor().to_i64()
+    let y0 = rect.y.max(clip.y).max(0.0).floor().to_i64()
+    let x1 = (rect.x + rect.width).min(clip.x + clip.width).min(pixmap.width.to_f32()).ceil().to_i64()
+    let y1 = (rect.y + rect.height).min(clip.y + clip.height).min(pixmap.height.to_f32()).ceil().to_i64()
+    if x0 >= x1 || y0 >= y1 {
+        return
+    }
+    let bx0 = x0
+    let by0 = y0
+    let width = (x1 - x0).to_u32()
+    let height = (y1 - y0).to_u32()
+    if !budget.enter(width, height) {
+        // Cap: paint the layer flat (opacity lost, documented).
+        let previous = budget.enter_flattened()
+        paint_items(pixmap, items, cache, font_database, dx, dy, nodes, budget, CullingState.default())
+        budget.leave_flattened(previous)
+        return
+    }
+
+    let offscreen = Pixmap.new(width, height)
+    paint_items(offscreen, items, cache, font_database, dx - bx0.to_f32(), dy - by0.to_f32(), nodes, budget, CullingState.default())
+
+    // Composite the layer with the extra opacity factor.
+    let stride = pixmap.width.to_u64()
+    let off_stride = offscreen.width.to_u64()
+    let y = 0u32
+    while y < height {
+        let dst_row = (by0.to_u64() + y.to_u64()) * stride + bx0.to_u64()
+        let src_row = y.to_u64() * off_stride
+        let x = 0u32
+        while x < width {
+            let src = offscreen.pixels[src_row + x.to_u64()]
+            if src.a != 0 {
+                let alpha = (src.a.to_f32() * opacity).round().clamp(0.0, 255.0).to_u8()
+                if alpha != 0 {
+                    let dst = pixmap.pixels[dst_row + x.to_u64()]
+                    pixmap.pixels[dst_row + x.to_u64()] = blend_over(dst, with_alpha(src, alpha.to_u32()))
+                }
+            }
+            x += 1
+        }
+        y += 1
+    }
+    budget.leave(width, height)
+}
+
+// Renders an EffectGroup: offscreen buffer -> filters -> blend composite.
+pub fn paint_effect_group(
+    mut pixmap: Pixmap,
+    rect: Rect,
+    filters: [FilterFunction],
+    blend: MixBlendMode,
+    items: [DisplayItem],
+    cache: TextCache,
+    font_database: FontDatabase,
+    dx: f32,
+    dy: f32,
+    nodes: NodeTables,
+    mut budget: PaintBudget,
+) {
+    if items.len() == 0 {
+        return
+    }
+    let rect = shift(rect, dx, dy)
+    let clip = match pixmap.clip_rect() {
+        .Some(clip) => clip,
+        .None => return,
+    }
+    let x0 = rect.x.max(clip.x).max(0.0).floor().to_i64()
+    let y0 = rect.y.max(clip.y).max(0.0).floor().to_i64()
+    let x1 = (rect.x + rect.width).min(clip.x + clip.width).min(pixmap.width.to_f32()).ceil().to_i64()
+    let y1 = (rect.y + rect.height).min(clip.y + clip.height).min(pixmap.height.to_f32()).ceil().to_i64()
+    if x0 >= x1 || y0 >= y1 {
+        return
+    }
+    let width = (x1 - x0).to_u32()
+    let height = (y1 - y0).to_u32()
+    if !budget.enter(width, height) {
+        // Cap: paint the contents unfiltered (documented DoS bound).
+        let previous = budget.enter_flattened()
+        paint_items(pixmap, items, cache, font_database, dx, dy, nodes, budget, CullingState.default())
+        budget.leave_flattened(previous)
+        return
+    }
+    let buffer = Pixmap.new(width, height)
+    paint_items(buffer, items, cache, font_database, dx - x0.to_f32(), dy - y0.to_f32(), nodes, budget, CullingState.default())
+    let limited: Vec<FilterFunction> = []
+    let i = 0u64
+    while i < filters.len() && i < MAX_FILTER_FUNCTIONS {
+        limited.push(filters[i])
+        i += 1
+    }
+    for filter in limited.view_of() {
+        apply_filter(buffer, filter)
+    }
+    composite_effect(pixmap, buffer, x0, y0, blend)
+    budget.leave(width, height)
+}

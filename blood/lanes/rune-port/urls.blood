@@ -1,0 +1,467 @@
+namespace cruor_rune
+
+// URL classification, address-bar decisions and document titles.
+//
+// Ported from crates/cruor-rune/src/state/urls.rs. The oracle delegates URL
+// parsing and relative resolution to `cruor_webview::net::url::Url` (a WHATWG
+// URL implementation living in the net lane). That parser is an engine seam
+// here: this lane ports the parts that are pure text decisions - scheme
+// classification, the URL-versus-search rule, security/error classification,
+// query escaping and title derivation - and keeps a small serialiser for the
+// common cases. Percent-encoding of non-ASCII paths and full relative
+// resolution stay with the net lane (NOTES.md).
+
+// Prefix of the `data:` URL that carries the new-tab page
+// (`static_pages.rs::NEW_TAB_PREFIX`).
+pub const NEW_TAB_PREFIX: str = "data:text/html;charset=utf-8;base64,"
+
+// Security indicator classification for the address bar icon.
+@derive(Copy, Eq)
+pub enum UrlSecurity {
+    Secure,
+    Insecure,
+    Local,
+}
+
+// Classifies a loaded/displayed URL so the chrome icon matches the scheme.
+pub fn url_security(url: str) -> UrlSecurity {
+    let lower = std.text.ascii_lower_str(url.trim())
+    if lower.starts_with("data:text/html;base64,") || lower.starts_with("https://") {
+        UrlSecurity.Secure
+    } else if lower.starts_with("http://") {
+        UrlSecurity.Insecure
+    } else {
+        UrlSecurity.Local
+    }
+}
+
+// High-level network error category for the banner and retry loop.
+@derive(Copy, Eq)
+pub enum NetworkErrorKind {
+    Offline,
+    InvalidCertificate,
+    Timeout,
+    Other,
+}
+
+// Categorizes a renderer/loader error message without fragile exact matching.
+pub fn classify_network_error(message: str) -> NetworkErrorKind {
+    let lower = std.text.ascii_lower_str(message)
+    if lower.contains("cert")
+        || lower.contains("tls")
+        || lower.contains("ssl")
+        || lower.contains("handshake")
+    {
+        NetworkErrorKind.InvalidCertificate
+    } else if lower.contains("timed out") || lower.contains("timeout") {
+        NetworkErrorKind.Timeout
+    } else if lower.contains("offline")
+        || lower.contains("dns")
+        || lower.contains("unreachable")
+        || lower.contains("refused")
+        || lower.contains("name or service")
+        || lower.contains("network is down")
+        || lower.contains("connection")
+        || lower.contains("resolve")
+    {
+        NetworkErrorKind.Offline
+    } else {
+        NetworkErrorKind.Other
+    }
+}
+
+// Returns `(title, detail)` copy tailored for `kind`.
+pub fn error_banner_copy(kind: NetworkErrorKind, raw: str) -> (str, str) {
+    let title = match kind {
+        .Offline => "Sin conexión a Internet",
+        .InvalidCertificate => "Certificado no válido",
+        .Timeout => "Tiempo de espera agotado",
+        .Other => "Error al cargar",
+    }
+    (title, raw)
+}
+
+// Schemes a browser navigates to (or hands to the operating system) instead
+// of searching for. Chromium calls this the "known scheme" test in its URL
+// fixer; the list is deliberately closed so that a typo such as `htp://x`
+// searches.
+pub const NAVIGABLE_SCHEMES: [str; 13] = [
+    "about", "blob", "data", "file", "ftp", "http", "https", "javascript",
+    "mailto", "sms", "tel", "ws", "wss",
+]
+
+// Splits `scheme:rest` the way WHATWG URL §4.4 "scheme start state" does:
+// something that starts with an ASCII alpha and then contains only scheme
+// code points up to a colon. `example.com:8080` matches (`example.com` carries
+// dots, which are legal scheme code points), which is why the caller must also
+// check the scheme against `NAVIGABLE_SCHEMES` before believing it.
+pub fn explicit_scheme(input: str) -> Option<(str, str)> {
+    if input.len() == 0 {
+        return .None
+    }
+    let first = input.byte(0)
+    if !(first >= 65 && first <= 90) && !(first >= 97 && first <= 122) {
+        return .None
+    }
+    let i: u64 = 1
+    while i < input.len() {
+        let ch = input.byte(i)
+        if ch == 58 {
+            return .Some((input[0..i].clone(), input[i + 1..input.len()].clone()))
+        }
+        let alpha = (ch >= 65 && ch <= 90) || (ch >= 97 && ch <= 122)
+        let digit = ch >= 48 && ch <= 57
+        if !alpha && !digit && ch != 43 && ch != 45 && ch != 46 {
+            return .None
+        }
+        i += 1
+    }
+    .None
+}
+
+pub fn is_navigable(scheme: str) -> bool {
+    let i: u64 = 0
+    while i < NAVIGABLE_SCHEMES.len() {
+        if std.text.eq_ignore_ascii_case(scheme.clone(), NAVIGABLE_SCHEMES[i]) {
+            return true
+        }
+        i += 1
+    }
+    false
+}
+
+// True for hosts a browser is willing to guess a scheme for. A single label
+// (`rust`) is a search term; `example.com`, `localhost` and a bracketed IPv6
+// literal are hosts.
+pub fn host_looks_like_a_host(host: str) -> bool {
+    host.contains(".") || host.starts_with("[") || std.text.eq_ignore_ascii_case(host, "localhost")
+}
+
+// Last occurrence of `needle` in `text` (Blood's lane surface exposes
+// `find` but not `rfind`).
+fn rfind_at(text: str, needle: str) -> Option<u64> {
+    let n = needle.len()
+    if n == 0 || text.len() < n {
+        return .None
+    }
+    let i = text.len() - n
+    while i > 0 {
+        if text[i..i + n] == needle {
+            return .Some(i)
+        }
+        i -= 1
+    }
+    if text[0..n] == needle {
+        .Some(0)
+    } else {
+        .None
+    }
+}
+
+// Host part of `text` (everything before the first `/`, `?` or `#`).
+fn candidate_host(text: str) -> str {
+    let i: u64 = 0
+    while i < text.len() {
+        let ch = text[i..i + 1]
+        if ch == "/" || ch == "?" || ch == "#" {
+            return text[0..i].clone()
+        }
+        i += 1
+    }
+    text
+}
+
+// The host a browser would see: userinfo and port stripped, IPv6 brackets kept.
+fn host_for_heuristic(text: str) -> str {
+    let authority = candidate_host(text)
+    let after_at = match rfind_at(authority, "@") {
+        .Some(at) => authority[at + 1..authority.len()].clone(),
+        .None => authority,
+    }
+    if after_at.starts_with("[") {
+        return after_at
+    }
+    match after_at.find(":") {
+        .Some(at) => after_at[0..at].clone(),
+        .None => after_at,
+    }
+}
+
+// Escapes a search term as a query value: `#` would end the query and start a
+// fragment, and spaces/angle brackets/quotes are in the special-query set.
+// Non-ASCII is left to the URL parser (net lane).
+fn escape_query(term: str) -> str {
+    let out = ""
+    for ch in term.chars() {
+        let code: u32 = ch
+        if code == 32 {
+            out.push("%20")
+        } else if code == 35 {
+            out.push("%23")
+        } else if code == 34 {
+            out.push("%22")
+        } else if code == 60 {
+            out.push("%3C")
+        } else if code == 62 {
+            out.push("%3E")
+        } else {
+            std.text.push_scalar(mut out, code)
+        }
+    }
+    out
+}
+
+// Builds the search URL for `term` with an explicit engine prefix.
+pub fn search_url_with(term: str, prefix: str) -> str {
+    "${prefix}${escape_query(term)}"
+}
+
+// Serialises the common cases the parser would return for an `https` URL:
+// the host is kept as typed (lowercasing is the parser's job) and an empty
+// path becomes `/`.
+fn serialize_https(text: str) -> str {
+    let host = candidate_host(text)
+    if host.len() == text.len() {
+        return "https://${text}/"
+    }
+    "https://${text}"
+}
+
+// Normalises what the user types, searching with the configured engine.
+//
+// Follows WHATWG HTML §"navigate": a URL with a known scheme, or a host that
+// parses once `https://` is prepended, navigates; otherwise it is a search for
+// that text (the Chromium rule, so a typo lands on results instead of an
+// error page).
+pub fn normalize_url_with(input: str, search_prefix: str) -> str {
+    let text = input.trim()
+    match explicit_scheme(text.clone()) {
+        .Some(pair) => {
+            if is_navigable(pair.0) {
+                return text
+            }
+        }
+        .None => {}
+    }
+    if text.starts_with("//") {
+        return "https:${text}"
+    }
+    let host = host_for_heuristic(text)
+    if host_looks_like_a_host(host) {
+        return serialize_https(text)
+    }
+    search_url_with(text, search_prefix)
+}
+
+// Resolves a raw `href` against the page's URL for the common cases.
+//
+// WHATWG URL §4.4 "relative state": the base supplies whatever the reference
+// leaves out, an absolute reference replaces it, `#fragment` only replaces the
+// fragment, and a scheme the URL parser does not support (`mailto:`, `tel:`,
+// `ftp:`) is not a relative reference at all - it is returned verbatim so the
+// navigation layer can report it instead of gluing it onto the page
+// directory. Full path normalisation and percent-encoding belong to the net
+// lane's parser (NOTES.md).
+pub fn resolve_href(base: str, href: str) -> str {
+    let reference = href.trim()
+    if reference == "" {
+        return base
+    }
+    match explicit_scheme(reference.clone()) {
+        // An absolute reference replaces the base entirely; schemes the parser
+        // does not support are also returned verbatim (the oracle's `join`
+        // fails and the caller gets the raw href).
+        .Some(_) => return reference,
+        .None => {}
+    }
+    if reference.starts_with("#") {
+        let hash = match base.find("#") {
+            .Some(at) => at,
+            .None => base.len(),
+        }
+        let head = base[0..hash].clone()
+        return "${head}${reference}"
+    }
+    if reference.starts_with("//") {
+        let scheme = match base.find("://") {
+            .Some(at) => base[0..at].clone(),
+            .None => "https",
+        }
+        return "${scheme}:${reference}"
+    }
+    let origin_end = match base.find("://") {
+        .Some(at) => match base[at + 3..base.len()].find("/") {
+            .Some(rest) => at + 3 + rest,
+            .None => base.len(),
+        },
+        .None => 0,
+    }
+    if reference.starts_with("/") {
+        let origin = base[0..origin_end].clone()
+        return "${origin}${reference}"
+    }
+    let dir_end = match base.find("?") {
+        .Some(at) => at,
+        .None => base.len(),
+    }
+    let slash = match rfind_at(base[origin_end..dir_end], "/") {
+        .Some(at) => origin_end + at,
+        .None => origin_end,
+    }
+    let dir = base[0..slash + 1].clone()
+    return "${dir}${reference}"
+}
+
+// Human-friendly address bar display string for a loaded URL.
+pub fn display_url(url: str) -> str {
+    if url.starts_with(NEW_TAB_PREFIX) {
+        "nueva pestaña"
+    } else if url.starts_with("data:text/html;base64,") {
+        "https://es.wikipedia.org"
+    } else if url.starts_with("data:") {
+        "página local"
+    } else {
+        url
+    }
+}
+
+// Derives a fallback tab title from a URL before/without `<title>`.
+pub fn title_from_url(url: str) -> str {
+    if url.starts_with("data:text/html;base64,") {
+        return "Historia de España"
+    }
+    if url.starts_with("data:") {
+        return "Página local"
+    }
+    let after_scheme = match url.find("://") {
+        .Some(at) => url[at + 3..url.len()].clone(),
+        .None => url.clone(),
+    }
+    let authority = match after_scheme.find("/") {
+        .Some(at) => after_scheme[0..at].clone(),
+        .None => after_scheme,
+    }
+    let after_at = match rfind_at(authority, "@") {
+        .Some(at) => authority[at + 1..authority.len()].clone(),
+        .None => authority,
+    }
+    let host = match after_at.find(":") {
+        .Some(at) => after_at[0..at].clone(),
+        .None => after_at,
+    }
+    let trimmed = if host.starts_with("www.") { host[4..host.len()].clone() } else { host }
+    let domains: [str; 8] = [
+        "github.com", "youtube.com", "wikipedia.org", "google.com",
+        "reddit.com", "kotlinlang.org", "figma.com", "developer.mozilla.org",
+    ]
+    let names: [str; 8] = [
+        "GitHub", "YouTube", "Wikipedia", "Google", "Reddit", "Kotlin", "Figma", "MDN Web Docs",
+    ]
+    let i: u64 = 0
+    while i < 8 {
+        if trimmed.ends_with(domains[i]) {
+            return names[i]
+        }
+        i += 1
+    }
+    if trimmed == "" {
+        return "Nueva pestaña"
+    }
+    trimmed
+}
+
+test "security classification follows the scheme" {
+    assert url_security("https://example.com") == UrlSecurity.Secure
+    assert url_security("data:text/html;base64,abc") == UrlSecurity.Secure
+    assert url_security("http://example.com") == UrlSecurity.Insecure
+    assert url_security("file:///tmp/a.html") == UrlSecurity.Local
+}
+
+test "classifies offline certificate timeout and other errors" {
+    assert classify_network_error("DNS lookup failed: offline") == NetworkErrorKind.Offline
+    assert classify_network_error("TLS handshake error: invalid certificate")
+        == NetworkErrorKind.InvalidCertificate
+    assert classify_network_error("request timed out after 10s") == NetworkErrorKind.Timeout
+    assert classify_network_error("HTTP 500 internal error") == NetworkErrorKind.Other
+    let (title, body) = error_banner_copy(
+        NetworkErrorKind.InvalidCertificate,
+        "bad cert on example.com",
+    )
+    assert title.contains("Certificado")
+    assert body.contains("bad cert")
+}
+
+test "explicit scheme splits only scheme-shaped prefixes" {
+    assert explicit_scheme("https://x") == Option.Some(("https", "//x"))
+    assert explicit_scheme("example.com:8080") == Option.Some(("example.com", "8080"))
+    assert explicit_scheme("rust borrow checker").is_none()
+    assert explicit_scheme("1http://x").is_none()
+    assert explicit_scheme("ht_tp://x").is_none()
+}
+
+test "absolute url passes through" {
+    let engine = "https://duckduckgo.com/?q="
+    assert normalize_url_with("https://example.com", engine) == "https://example.com"
+}
+
+test "bare host gets https" {
+    let engine = "https://duckduckgo.com/?q="
+    assert normalize_url_with("example.com", engine) == "https://example.com/"
+    assert normalize_url_with("example.com/docs/x.html", engine) == "https://example.com/docs/x.html"
+}
+
+test "known schemes are respected" {
+    let engine = "https://duckduckgo.com/?q="
+    let inputs: [str; 7] = [
+        "mailto:someone@example.com", "file:/tmp/a.html", "about:blank",
+        "data:text/html,<p>hi</p>", "javascript:void(0)", "tel:+34600000000", "ftp://host/x",
+    ]
+    let i: u64 = 0
+    while i < inputs.len() {
+        let input = inputs[i]
+        assert normalize_url_with(input.clone(), engine) == input
+        i += 1
+    }
+}
+
+test "text with spaces searches" {
+    let engine = "https://duckduckgo.com/?q="
+    assert normalize_url_with("rust borrow checker", engine)
+        == "https://duckduckgo.com/?q=rust%20borrow%20checker"
+}
+
+test "single label is not a host" {
+    let engine = "https://duckduckgo.com/?q="
+    assert normalize_url_with("rust", engine) == "https://duckduckgo.com/?q=rust"
+}
+
+test "localhost and ip hosts are hosts" {
+    let engine = "https://duckduckgo.com/?q="
+    assert normalize_url_with("localhost:8080", engine) == "https://localhost:8080/"
+    assert normalize_url_with("127.0.0.1:3000/x", engine) == "https://127.0.0.1:3000/x"
+}
+
+test "fragment and relative paths resolve against the current url" {
+    let base = "https://example.com/docs/page.html"
+    assert resolve_href(base, "#fragmento") == "https://example.com/docs/page.html#fragmento"
+    assert resolve_href(base, "docs/x.html") == "https://example.com/docs/docs/x.html"
+    assert resolve_href(base, "/wiki/Fenicia") == "https://example.com/wiki/Fenicia"
+    assert resolve_href(base, "//otro.example.com/x") == "https://otro.example.com/x"
+    assert resolve_href(base, "https://absolute.test/z") == "https://absolute.test/z"
+}
+
+test "foreign schemes are not glued to the path" {
+    let base = "https://example.com/dir/page"
+    assert resolve_href(base, "ftp://host/x") == "ftp://host/x"
+    assert resolve_href(base, "tel:+34600000000") == "tel:+34600000000"
+    assert resolve_href(base, "mailto:someone@example.com") == "mailto:someone@example.com"
+}
+
+test "display and title fall back on the url shape" {
+    assert display_url("data:text/html,<p>x</p>") == "página local"
+    assert display_url("https://example.com/a") == "https://example.com/a"
+    assert title_from_url("https://docs.github.com/x") == "GitHub"
+    assert title_from_url("https://www.rust-lang.org") == "rust-lang.org"
+    assert title_from_url("https://user@youtube.com/watch") == "YouTube"
+    assert title_from_url("") == "Nueva pestaña"
+}

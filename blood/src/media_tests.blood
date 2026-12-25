@@ -1,0 +1,169 @@
+namespace cruor_css
+
+// Media query tests, ported 1:1 from crates/css/src/media/chunk2.rs (7 of 8:
+// `media_range_syntax_and_calc_are_supported` waits for the calc module,
+// NOTES.md).
+
+priv fn evaluate_str(query: str, context: MediaContext) -> bool {
+    evaluate_media(parse_media_query_list(query), context)
+}
+
+priv fn screen(width: f32, height: f32) -> MediaContext {
+    MediaContext.with_viewport(width, height)
+}
+
+priv fn opt_media_type_eq(a: Option<MediaType>, b: Option<MediaType>) -> bool {
+    match (a, b) {
+        (.Some(x), .Some(y)) => MediaType.equals(x, y),
+        (.None, .None) => true,
+        _ => false,
+    }
+}
+
+priv fn opt_media_condition_eq(a: Option<MediaCondition>, b: Option<MediaCondition>) -> bool {
+    match (a, b) {
+        (.Some(x), .Some(y)) => MediaCondition.equals(x, y),
+        (.None, .None) => true,
+        _ => false,
+    }
+}
+
+test "invalid_prefers_color_scheme_value_is_never_true" {
+    // #1842: an invalid value makes the media feature evaluate to false,
+    // regardless of the user's color scheme (Media Queries 4 section 5.10).
+    let schemes: Vec<ColorScheme> = []
+    schemes.push(ColorScheme.Light)
+    schemes.push(ColorScheme.Dark)
+    for scheme in schemes {
+        let base = MediaContext.default()
+        let ctx = MediaContext { color_scheme: scheme, ..base }
+        assert !evaluate_str("(prefers-color-scheme: bogus)", ctx)
+        assert !evaluate_str("(prefers-color-scheme: )", ctx)
+        // Valid values keep working under either scheme.
+        assert evaluate_str("(prefers-color-scheme: light)", ctx) == (scheme == ColorScheme.Light)
+        assert evaluate_str("(prefers-color-scheme: dark)", ctx) == (scheme == ColorScheme.Dark)
+    }
+}
+
+test "preference_media_features_work_without_a_viewport" {
+    // #1756: user preferences do not depend on viewport dimensions.
+    let base = MediaContext.default()
+    let ctx = MediaContext { color_scheme: ColorScheme.Dark, reduced_motion: true, ..base }
+    assert evaluate_str("(prefers-color-scheme: dark)", ctx)
+    assert evaluate_str("(prefers-reduced-motion: reduce)", ctx)
+    assert !evaluate_str("(prefers-color-scheme: light)", ctx)
+}
+
+test "deeply_nested_string_media_queries_do_not_overflow" {
+    // `<style media>`/`matchMedia` parse raw strings without the parser's nesting cap.
+    let nested = std.text.repeat("(", 100_000)
+    let list = parse_media_query_list(nested)
+    assert !evaluate_media(list, screen(800.0, 600.0))
+}
+
+test "test_parse_media_query_list_ast" {
+    let list = parse_media_query_list("screen and (min-width: 600px), print")
+    assert list.queries.len() == 2
+    assert opt_media_type_eq(list.queries[0].media_type, .Some(MediaType.Screen))
+    assert opt_media_condition_eq(
+        list.queries[0].condition,
+        .Some(MediaCondition.Feature(MediaFeature.MinWidth(600.0))),
+    )
+    assert opt_media_type_eq(list.queries[1].media_type, .Some(MediaType.Print))
+    assert opt_media_condition_eq(list.queries[1].condition, .None)
+
+    let not_only = parse_media_query_list("not print, only screen")
+    assert not_only.queries[0].qualifier == .Some(MediaQualifier.Not)
+    assert not_only.queries[1].qualifier == .Some(MediaQualifier.Only)
+}
+
+test "test_media_types_and_qualifiers" {
+    let screen_ctx = screen(800.0, 600.0)
+    let print_ctx = MediaContext {
+        viewport: .Some((800.0, 600.0)),
+        resolution: 1.0,
+        screen: false,
+        color_scheme: ColorScheme.Light,
+        reduced_motion: false,
+    }
+    assert evaluate_str("screen", screen_ctx)
+    assert !evaluate_str("print", screen_ctx)
+    assert evaluate_str("print", print_ctx)
+    assert evaluate_str("all", screen_ctx)
+    assert !evaluate_str("speech", screen_ctx)
+    assert !evaluate_str("screen", print_ctx)
+    assert evaluate_str("not screen", print_ctx)
+    assert !evaluate_str("not screen", screen_ctx)
+    assert evaluate_str("only screen", screen_ctx)
+    assert !evaluate_str("only print", screen_ctx)
+    // Empty list matches everything, invalid queries never match.
+    assert evaluate_str("", screen_ctx)
+    assert !evaluate_str("garbage(", screen_ctx)
+    assert evaluate_str("garbage, screen", screen_ctx)
+}
+
+test "test_media_features" {
+    let ctx = screen(800.0, 600.0)
+    assert evaluate_str("(min-width: 600px)", ctx)
+    assert !evaluate_str("(min-width: 900px)", ctx)
+    assert evaluate_str("(max-width: 50em)", ctx) // 50em = 800px
+    assert !evaluate_str("(max-width: 40em)", ctx) // 40em = 640px
+    assert evaluate_str("(max-width: 40em)", screen(600.0, 800.0))
+    assert evaluate_str("(min-height: 500px)", ctx)
+    assert evaluate_str("(max-height: 600px)", ctx)
+    assert !evaluate_str("(height: 500px)", ctx)
+    assert evaluate_str("(orientation: landscape)", ctx)
+    assert !evaluate_str("(orientation: portrait)", ctx)
+    assert evaluate_str("(orientation: portrait)", screen(600.0, 800.0))
+
+    // Unmodelled features are valid syntax but never match.
+    assert !evaluate_str("(resolution: 2dppx)", ctx)
+    assert !evaluate_str("(prefers-color-scheme: dark)", ctx)
+    assert !evaluate_str("(hover)", ctx)
+
+    // Features need a known viewport.
+    let unknown = MediaContext.default()
+    assert !evaluate_str("(min-width: 0px)", unknown)
+    assert !evaluate_str("(orientation: landscape)", unknown)
+    // ... but media types still work without a viewport.
+    assert evaluate_str("screen", unknown)
+}
+
+test "test_media_conditions_and_or_not" {
+    let ctx = screen(800.0, 600.0)
+    assert evaluate_str("screen and (min-width: 600px) and (max-width: 900px)", ctx)
+    assert !evaluate_str("screen and (min-width: 600px) and (max-width: 700px)", ctx)
+    assert evaluate_str("screen and ((min-width: 600px) or (max-width: 700px))", ctx)
+    assert evaluate_str("(min-width: 600px) or (max-width: 100px)", ctx)
+    assert !evaluate_str("(min-width: 900px) or (max-width: 100px)", ctx)
+    assert evaluate_str("not (min-width: 900px)", ctx)
+    assert !evaluate_str("not (min-width: 600px)", ctx)
+    assert evaluate_str("not ((min-width: 900px) and (orientation: portrait))", ctx)
+    assert evaluate_str("screen and (min-width: 600px), print", ctx)
+    assert !evaluate_str("print and (min-width: 600px), print", ctx)
+}
+
+test "media_range_syntax_and_calc_are_supported" {
+    // Media Queries 4 section 4.2: range syntax; section 8: calc() in feature values.
+    let ctx = screen(1024.0, 900.0)
+    assert evaluate_str("(width >= 600px)", ctx)
+    assert !evaluate_str("(width >= 1200px)", ctx)
+    assert evaluate_str("(width <= 1024px)", ctx)
+    assert !evaluate_str("(width <= 1000px)", ctx)
+    assert evaluate_str("(width > 1000px)", ctx)
+    assert !evaluate_str("(width > 1024px)", ctx)
+    assert evaluate_str("(width < 2000px)", ctx)
+    assert !evaluate_str("(width < 1024px)", ctx)
+
+    // calc() with rem (16px initial font size) and nested parens:
+    // 1rem * 2 + (15rem + 2rem) * 2 + 31rem = 2 + 34 + 31 = 67rem = 1072px.
+    let calc = "calc(1rem * 2 + (15rem + 2rem) * 2 + 31rem)"
+    assert !evaluate_str("(width >= ${calc})", ctx) // 1024 < 1072
+    assert evaluate_str("(width >= ${calc})", screen(1200.0, 900.0))
+    assert evaluate_str("(width < ${calc})", ctx)
+    assert !evaluate_str("(width < ${calc})", screen(1200.0, 900.0))
+
+    // Real-world negation form used by MDN.
+    assert !evaluate_str("not (width <= 769px)", screen(600.0, 900.0))
+    assert evaluate_str("not (width <= 769px)", ctx)
+}

@@ -1,0 +1,250 @@
+namespace cruor_harness
+
+// Tests for the tokenizer fixture layer (tokenizer_types.blood and
+// tokenizer_harness.blood). The oracle's single unit test runs the real
+// tokenizer over test3.test #369; here the pure decoding, parsing,
+// normalization and planning are covered, and the engine run is a seam.
+
+test "decode_test_string without double escaping" {
+    assert decode_test_string("a\\tb", false) == [0x61, 92, 0x74, 0x62]
+    assert decode_test_string("é", false) == [0xE9]
+}
+
+test "decode_test_string handles the escapes used by the fixtures" {
+    assert decode_test_string("a\\u0041b", true) == [0x61, 0x41, 0x62]
+    assert decode_test_string("a\\nb", true) == [0x61, 0x0A, 0x62]
+    assert decode_test_string("\\r\\t\\\\", true) == [0x0D, 0x09, 92]
+}
+
+test "decode_test_string keeps lone surrogates" {
+    assert decode_test_string("\\uD800", true) == [0xD800]
+    assert decode_test_string("\\uDC00x", true) == [0xDC00, 0x78]
+}
+
+test "decode_test_string falls back on an invalid escape" {
+    // Rust: the failed \u parse falls through and the backslash is emitted.
+    assert decode_test_string("a\\uZZZZb", true)
+        == [0x61, 92, 0x75, 0x5A, 0x5A, 0x5A, 0x5A, 0x62]
+}
+
+test "parse_expected_token reads and sorts StartTag attributes" {
+    let value = json_parse("[\"StartTag\", \"div\", {\"b\":\"2\",\"a\":\"1\"}, true]") ?? JsonValue.Null
+    let token = parse_expected_token(value, false)?
+    match token {
+        .StartTag { name, attributes, self_closing } => {
+            assert name == [0x64, 0x69, 0x76]
+            assert self_closing
+            assert attributes.len() == 2
+            assert attributes[0].0 == [0x61]
+            assert attributes[0].1 == [0x31]
+            assert attributes[1].0 == [0x62]
+        }
+        _ => assert false,
+    }
+}
+
+test "parse_expected_token reads every token kind" {
+    let character = json_parse("[\"Character\", \"ab\"]") ?? JsonValue.Null
+    match parse_expected_token(character, false)? {
+        .Character(cps) => assert cps == [0x61, 0x62],
+        _ => assert false,
+    }
+    let comment = json_parse("[\"Comment\", \"x\"]") ?? JsonValue.Null
+    match parse_expected_token(comment, false)? {
+        .Comment(data) => assert data == [0x78],
+        _ => assert false,
+    }
+    let end = json_parse("[\"EndTag\", \"p\"]") ?? JsonValue.Null
+    match parse_expected_token(end, false)? {
+        .EndTag { name } => assert name == [0x70],
+        _ => assert false,
+    }
+    let pi = json_parse("[\"ProcessingInstruction\", \"x\"]") ?? JsonValue.Null
+    match parse_expected_token(pi, false)? {
+        .ProcessingInstruction { target, data } => {
+            assert target == [0x78]
+            assert data.len() == 0
+        }
+        _ => assert false,
+    }
+    let doctype = json_parse("[\"DOCTYPE\", \"html\", null, null, true]") ?? JsonValue.Null
+    match parse_expected_token(doctype, false)? {
+        .Doctype { name, public_id, system_id, correctness } => {
+            assert name is .Some(_)
+            assert public_id is .None
+            assert system_id is .None
+            assert correctness
+        }
+        _ => assert false,
+    }
+}
+
+test "coalesce merges adjacent characters and drops empties" {
+    let tokens: Vec<NormalizedToken> = [
+        NormalizedToken.Character([1]),
+        NormalizedToken.Character([2]),
+        NormalizedToken.Character([]),
+        NormalizedToken.Comment([3]),
+        NormalizedToken.Character([4]),
+    ]
+    let out = coalesce_normalized_tokens(tokens)
+    assert out.len() == 3
+    match out[0].clone() {
+        .Character(cps) => assert cps == [1, 2],
+        _ => assert false,
+    }
+    match out[1].clone() {
+        .Comment(data) => assert data == [3],
+        _ => assert false,
+    }
+}
+
+test "normalize_engine_tokens coalesces characters and drops EOF" {
+    let tokens: Vec<EngineToken> = [
+        EngineToken.Character(97),
+        EngineToken.Character(98),
+        EngineToken.Eof,
+        EngineToken.Comment("x".clone()),
+    ]
+    let normalized = normalize_engine_tokens(tokens)
+    assert normalized.len() == 2
+    match normalized[0].clone() {
+        .Character(cps) => assert cps == [97, 98],
+        _ => assert false,
+    }
+}
+
+test "normalize_engine_tokens maps a start tag with attributes" {
+    let tokens: Vec<EngineToken> = [
+        EngineToken.StartTag {
+            name: "div".clone(),
+            self_closing: false,
+            attributes: [("b".clone(), "2".clone()), ("a".clone(), "1".clone())],
+        },
+    ]
+    let normalized = normalize_engine_tokens(tokens)
+    match normalized[0].clone() {
+        .StartTag { attributes, .. } => {
+            assert attributes[0].0 == [0x61]
+            assert attributes[1].0 == [0x62]
+        }
+        _ => assert false,
+    }
+}
+
+test "evaluate_tokenizer_run compares tokens and error sequences" {
+    let plan = TokenizerCasePlan {
+        file_name: "t.test".clone(),
+        index: 0,
+        description: "d".clone(),
+        initial_state: "Data state".clone(),
+        input_cps: [0x61],
+        last_start_tag: .None,
+        xml_violation: false,
+        expected: [NormalizedToken.Character([0x61])],
+        expected_errors: [
+            NormalizedParseError { code: "a".clone(), line: 1, col: 1 },
+            NormalizedParseError { code: "b".clone(), line: 1, col: 2 },
+        ],
+    }
+    let same = evaluate_tokenizer_run(
+        plan.clone(),
+        [NormalizedToken.Character([0x61])],
+        [
+            NormalizedParseError { code: "a".clone(), line: 1, col: 1 },
+            NormalizedParseError { code: "b".clone(), line: 1, col: 2 },
+        ],
+    )
+    assert same.passed
+    assert same.errors_passed
+    assert same.errors_in_order
+
+    // Same multiset in another order: multiset passes, order fails.
+    let reordered = evaluate_tokenizer_run(
+        plan.clone(),
+        [NormalizedToken.Character([0x61])],
+        [
+            NormalizedParseError { code: "b".clone(), line: 1, col: 2 },
+            NormalizedParseError { code: "a".clone(), line: 1, col: 1 },
+        ],
+    )
+    assert reordered.passed
+    assert reordered.errors_passed
+    assert !reordered.errors_in_order
+
+    let wrong = evaluate_tokenizer_run(
+        plan,
+        [NormalizedToken.Character([0x62])],
+        [NormalizedParseError { code: "c".clone(), line: 1, col: 3 }],
+    )
+    assert !wrong.passed
+    assert !wrong.errors_passed
+}
+
+test "load and plan a tokenizer fixture through the fs capability" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.write(
+            "tok.test",
+            std.bytes.of_str("{\"tests\":[{\"description\":\"d\",\"input\":\"a\",\"output\":[[\"Character\",\"a\"]],\"initialStates\":[\"Data state\",\"RCDATA state\"],\"errors\":[{\"code\":\"e\",\"line\":1,\"col\":2}]}]}"),
+        )?
+        let (is_xml, cases) = load_tokenizer_test_file("tok.test")?
+        assert !is_xml
+        assert cases.len() == 1
+        assert cases[0].initial_states.len() == 2
+        let plans = plan_tokenizer_runs("tok.test")?
+        assert plans.len() == 2
+        assert plans[0].initial_state == "Data state"
+        assert plans[1].initial_state == "RCDATA state"
+        assert plans[0].expected_errors.len() == 1
+        assert plans[0].expected_errors[0].code == "e"
+    }
+}
+
+test "default initial state is Data state" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.write(
+            "tok.test",
+            std.bytes.of_str("{\"tests\":[{\"description\":\"d\",\"input\":\"a\",\"output\":[]}]}"),
+        )?
+        let plans = plan_tokenizer_runs("tok.test")?
+        assert plans.len() == 1
+        assert plans[0].initial_state == "Data state"
+        assert plans[0].xml_violation == false
+    }
+}
+
+test "xmlViolationTests select the xml mode" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.write(
+            "xml.test",
+            std.bytes.of_str("{\"xmlViolationTests\":[{\"description\":\"d\",\"input\":\"a\",\"output\":[]}]}"),
+        )?
+        let (is_xml, cases) = load_tokenizer_test_file("xml.test")?
+        assert is_xml
+        assert cases.len() == 1
+        let plans = plan_tokenizer_runs("xml.test")?
+        assert plans[0].xml_violation
+    }
+}
+
+test "a fixture with both test kinds is rejected" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.write(
+            "both.test",
+            std.bytes.of_str("{\"tests\":[{\"description\":\"d\",\"input\":\"a\",\"output\":[]}],\"xmlViolationTests\":[{\"description\":\"d\",\"input\":\"a\",\"output\":[]}]}"),
+        )?
+        let ok = false
+        try {
+            let _ = load_tokenizer_test_file("both.test")?
+            ok = true
+        } catch {
+            std.sys.IoError { .. } => ok = false,
+            HarnessError.Fixture { .. } => ok = false,
+            HarnessError.Json { .. } => ok = false,
+            HarnessError.Missing { .. } => ok = false,
+            HarnessError.Invalid { .. } => ok = false,
+            _ => ok = false,
+        }
+        assert !ok
+    }
+}

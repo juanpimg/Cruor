@@ -57,12 +57,12 @@ class CargoTreeGateTests(unittest.TestCase):
         # No command line may negate a piped `cargo tree` (comments explaining
         # the old failure mode are fine).
         self.assertNotRegex(text, r"(?m)^\s*!\s*cargo tree\b")
-        self.assertIn('tree="$(cargo tree -p megi-webview --no-default-features -e normal)"', text)
+        self.assertIn('tree="$(cargo tree -p cruor-webview --no-default-features -e normal)"', text)
         self.assertIn("set -o pipefail", text)
         # The grep that enforces the policy must read the captured output, not a pipe.
         self.assertRegex(
             text,
-            r"!.*grep -Eqi 'boa\|winit\|softbuffer'",
+            r"!.*grep -Eqi 'winit\|softbuffer'",
         )
 
     def test_gate_fails_closed_when_cargo_tree_fails(self):
@@ -74,7 +74,7 @@ class CargoTreeGateTests(unittest.TestCase):
             [
                 "bash",
                 "-c",
-                'set -e; ! false 2>/dev/null | grep -Eqi "boa|winit|softbuffer"; echo "gate_rc=$?"',
+                'set -e; ! false 2>/dev/null | grep -Eqi "winit|softbuffer"; echo "gate_rc=$?"',
             ],
             capture_output=True,
             text=True,
@@ -85,7 +85,7 @@ class CargoTreeGateTests(unittest.TestCase):
             [
                 "bash",
                 "-c",
-                'set -e; out="$(false)" || exit 1; ! printf "%s" "$out" | grep -Eqi "boa|winit|softbuffer"; echo "gate_rc=$?"',
+                'set -e; out="$(false)" || exit 1; ! printf "%s" "$out" | grep -Eqi "winit|softbuffer"; echo "gate_rc=$?"',
             ],
             capture_output=True,
             text=True,

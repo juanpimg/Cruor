@@ -1,0 +1,97 @@
+namespace cruor_image
+
+// ALPH alpha plane of an extended WebP container (RFC 9649 §2.5.1): raw
+// samples with optional horizontal/vertical/gradient filtering, or a
+// compressed VP8L stream whose green channel is the alpha.
+
+priv fn webp_unfilter_alpha_horizontal(mut plane: Vec<u8>, width: u64) {
+    if width == 0 { return }
+    let height = plane.len() / width
+    let row: u64 = 0
+    while row < height {
+        let previous: u64 = 0
+        if row > 0 { previous = plane[(row - 1) * width].to_u64() }
+        let col: u64 = 0
+        while col < width {
+            let index = row * width + col
+            let reconstructed = (plane[index].to_u64() + previous) & 255
+            plane[index] = reconstructed.to_u8()
+            previous = reconstructed
+            col += 1
+        }
+        row += 1
+    }
+}
+
+// Filtering 2 (vertical) and 3 (gradient): every sample is predicted from
+// already reconstructed neighbours; row 0 falls back to horizontal.
+priv fn webp_unfilter_alpha_plane(mut plane: Vec<u8>, width: u64, height: u64, filtering: u64) {
+    let row: u64 = 0
+    while row < height {
+        let col: u64 = 0
+        while col < width {
+            let index = row * width + col
+            let prediction: u64 = 0
+            if row == 0 {
+                if col > 0 { prediction = plane[index - 1].to_u64() }
+            } else if filtering == 2 {
+                prediction = plane[index - width].to_u64()
+            } else {
+                let a: u64 = if col > 0 { plane[index - 1].to_u64() } else { 0 }
+                let b = plane[index - width].to_u64()
+                let c: u64 = if col > 0 { plane[index - width - 1].to_u64() } else { 0 }
+                prediction = webp_clip255(a.to_i64() + b.to_i64() - c.to_i64()).to_u64()
+            }
+            plane[index] = ((plane[index].to_u64() + prediction) & 255).to_u8()
+            col += 1
+        }
+        row += 1
+    }
+}
+
+// Replaces the alpha channel of `image` with the ALPH payload `alpha`.
+priv fn webp_apply_alpha(mut image: Image, alpha: [u8]) -> u64 fails { Bad } {
+    if alpha.len() < 1 { fail Bad { at: 0 } }
+    let header = alpha[0].to_u64()
+    let compression = header & 3
+    let filtering = (header >> 2) & 3
+    let count = image.width * image.height
+    if compression == 1 {
+        // Method 1: a VP8L stream with implicit dimensions; its green channel
+        // is the alpha. Rebuild the 5-byte VP8L header and reuse the decoder.
+        let packed = (image.width - 1) | ((image.height - 1) << 14) | (1u64 << 28)
+        let stream = std.bytes.Bytes.new()
+        stream.push_byte(0x2F)
+        stream.push_u32_le(packed.to_u32())
+        stream.push_bytes(alpha[1..])
+        let alpha_img = decode_vp8l(stream.view_of())?
+        if alpha_img.width != image.width || alpha_img.height != image.height { fail Bad { at: 0 } }
+        let i: u64 = 0
+        while i < count {
+            image.pixels[i * 4 + 3] = alpha_img.pixels[i * 4 + 1]
+            i += 1
+        }
+        return 0
+    }
+    if compression != 0 { fail Bad { at: 0 } }
+    if alpha.len() - 1 < count { fail Bad { at: 1 } }
+    let plane: Vec<u8> = Vec.with_capacity(count)
+    let i: u64 = 0
+    while i < count {
+        plane.push(alpha[1 + i])
+        i += 1
+    }
+    if filtering == 1 {
+        webp_unfilter_alpha_horizontal(mut plane, image.width)
+    } else if filtering == 2 || filtering == 3 {
+        webp_unfilter_alpha_plane(mut plane, image.width, image.height, filtering)
+    } else if filtering != 0 {
+        fail Bad { at: 0 }
+    }
+    let k: u64 = 0
+    while k < count {
+        image.pixels[k * 4 + 3] = plane[k]
+        k += 1
+    }
+    0
+}

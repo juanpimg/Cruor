@@ -1,0 +1,324 @@
+namespace cruor_js
+
+// Arbitrary-precision integers behind the BigInt primitive.
+//
+// A Big is a sign plus a little-endian magnitude in base 1e9 limbs: a limb
+// product stays below 1e18, so every intermediate fits in u64, and decimal
+// rendering writes each limb directly. Values cross the interpreter boundary
+// as Value.BigInt(canonical decimal text), which makes equal BigInts equal
+// under the engine's handle/identity equality for primitives.
+
+const BIG_BASE: u64 = 1000000000
+const BIG_BASE_DIGITS: u64 = 9
+
+pub struct Big {
+    pub negative: bool,
+    pub limbs: Vec<u64>,
+}
+
+pub fn big_zero() -> Big {
+    Big { negative: false, limbs: [] }
+}
+
+// Drop high zero limbs and normalize the sign of zero.
+pub fn big_norm(move b: Big) -> Big {
+    let n = b.limbs.len()
+    while n > 0 && b.limbs[n - 1] == 0 {
+        n -= 1
+    }
+    b.limbs.truncate(n)
+    if b.limbs.len() == 0 {
+        b.negative = false
+    }
+    b
+}
+
+pub fn big_from_u64(n: u64) -> Big {
+    let limbs: Vec<u64> = []
+    let rest = n
+    while rest > 0 {
+        limbs.push(rest % BIG_BASE)
+        rest = rest / BIG_BASE
+    }
+    Big { negative: false, limbs }
+}
+
+pub fn big_is_zero(b: Big) -> bool {
+    b.limbs.len() == 0
+}
+
+pub fn big_neg(b: Big) -> Big {
+    if big_is_zero(b.clone()) {
+        return b.clone()
+    }
+    Big { negative: !b.negative, limbs: b.limbs.clone() }
+}
+
+fn mag_cmp(a: Vec<u64>, b: Vec<u64>) -> i64 {
+    if a.len() != b.len() {
+        if a.len() < b.len() {
+            return -1
+        }
+        return 1
+    }
+    let i = a.len()
+    while i > 0 {
+        i -= 1
+        if a[i] != b[i] {
+            if a[i] < b[i] {
+                return -1
+            }
+            return 1
+        }
+    }
+    0
+}
+
+pub fn big_cmp(a: Big, b: Big) -> i64 {
+    if a.negative != b.negative {
+        if a.negative {
+            return -1
+        }
+        return 1
+    }
+    let m = mag_cmp(a.limbs.clone(), b.limbs.clone())
+    if a.negative {
+        -m
+    } else {
+        m
+    }
+}
+
+fn mag_add(a: Vec<u64>, b: Vec<u64>) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let carry: u64 = 0
+    let i = 0
+    while i < a.len() || i < b.len() || carry > 0 {
+        let av = if i < a.len() { a[i] } else { 0 }
+        let bv = if i < b.len() { b[i] } else { 0 }
+        let t = av + bv + carry
+        out.push(t % BIG_BASE)
+        carry = t / BIG_BASE
+        i += 1
+    }
+    out
+}
+
+// a - b for magnitudes with a >= b.
+fn mag_sub(a: Vec<u64>, b: Vec<u64>) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let borrow = 0
+    for i in 0..a.len() {
+        let bv = if i < b.len() { b[i] } else { 0 }
+        let t = a[i]
+        let take = bv + borrow
+        if t >= take {
+            out.push(t - take)
+            borrow = 0
+        } else {
+            out.push(t + BIG_BASE - take)
+            borrow = 1
+        }
+    }
+    out
+}
+
+pub fn big_add(a: Big, b: Big) -> Big {
+    if a.negative == b.negative {
+        let limbs = mag_add(a.limbs.clone(), b.limbs.clone())
+        return big_norm(Big { negative: a.negative, limbs })
+    }
+    let m = mag_cmp(a.limbs.clone(), b.limbs.clone())
+    if m == 0 {
+        return big_zero()
+    }
+    if m > 0 {
+        let limbs = mag_sub(a.limbs.clone(), b.limbs.clone())
+        big_norm(Big { negative: a.negative, limbs })
+    } else {
+        let limbs = mag_sub(b.limbs.clone(), a.limbs.clone())
+        big_norm(Big { negative: b.negative, limbs })
+    }
+}
+
+pub fn big_sub(a: Big, b: Big) -> Big {
+    big_add(a, big_neg(b))
+}
+
+pub fn big_mul(a: Big, b: Big) -> Big {
+    if big_is_zero(a.clone()) || big_is_zero(b.clone()) {
+        return big_zero()
+    }
+    let out: Vec<u64> = []
+    for _ in 0..a.limbs.len() + b.limbs.len() {
+        out.push(0)
+    }
+    for i in 0..a.limbs.len() {
+        let carry: u64 = 0
+        for j in 0..b.limbs.len() {
+            let t = out[i + j] + a.limbs[i] * b.limbs[j] + carry
+            out[i + j] = t % BIG_BASE
+            carry = t / BIG_BASE
+        }
+        let k = i + b.limbs.len()
+        while carry > 0 {
+            let t = out[k] + carry
+            out[k] = t % BIG_BASE
+            carry = t / BIG_BASE
+            k += 1
+        }
+    }
+    big_norm(Big { negative: a.negative != b.negative, limbs: out })
+}
+
+fn big_mul_small(a: Big, m: u64) -> Big {
+    if m == 0 || big_is_zero(a.clone()) {
+        return big_zero()
+    }
+    let out: Vec<u64> = []
+    let carry: u64 = 0
+    for i in 0..a.limbs.len() {
+        let t = a.limbs[i] * m + carry
+        out.push(t % BIG_BASE)
+        carry = t / BIG_BASE
+    }
+    while carry > 0 {
+        out.push(carry % BIG_BASE)
+        carry = carry / BIG_BASE
+    }
+    big_norm(Big { negative: a.negative, limbs: out })
+}
+
+fn big_add_small(a: Big, d: u64) -> Big {
+    if d == 0 {
+        return Big { negative: a.negative, limbs: a.limbs.clone() }
+    }
+    let out: Vec<u64> = []
+    let carry = d
+    let i = 0
+    while i < a.limbs.len() {
+        let t = a.limbs[i] + carry
+        out.push(t % BIG_BASE)
+        carry = t / BIG_BASE
+        i += 1
+    }
+    while carry > 0 {
+        out.push(carry % BIG_BASE)
+        carry = carry / BIG_BASE
+    }
+    big_norm(Big { negative: a.negative, limbs: out })
+}
+
+fn digit_value(b: u8) -> u64 {
+    if b >= 48 && b <= 57 {
+        return (b - 48).to_u64()
+    }
+    if b >= 97 && b <= 122 {
+        return (b - 97 + 10).to_u64()
+    }
+    if b >= 65 && b <= 90 {
+        return (b - 65 + 10).to_u64()
+    }
+    99
+}
+
+// Parse unsigned digits (no prefix, no sign) in `radix`.
+pub fn big_from_digits(text: str, radix: u64) -> Big {
+    let out = big_zero()
+    for i in 0..text.len() {
+        let d = digit_value(text.byte(i))
+        if d < radix {
+            out = big_mul_small(out, radix)
+            out = big_add_small(out, d)
+        }
+    }
+    out
+}
+
+fn push_limb_padded(mut out: str, limb: u64) {
+    let s = ""
+    std.text.push_u64(mut s, limb)
+    let pad = BIG_BASE_DIGITS - s.len()
+    for _ in 0..pad {
+        out.push("0")
+    }
+    out.push(s)
+}
+
+pub fn big_to_decimal(b: Big) -> str {
+    if b.limbs.len() == 0 {
+        return "0"
+    }
+    let out = if b.negative { "-" } else { "" }
+    let top = b.limbs[b.limbs.len() - 1]
+    std.text.push_u64(mut out, top)
+    let i = b.limbs.len() - 1
+    while i > 0 {
+        i -= 1
+        push_limb_padded(mut out, b.limbs[i])
+    }
+    out
+}
+
+pub fn big_to_f64(b: Big) -> f64 {
+    let out: f64 = 0.0
+    let scale: f64 = 1000000000.0
+    let i = b.limbs.len()
+    while i > 0 {
+        i -= 1
+        out = out * scale + b.limbs[i].to_f64()
+    }
+    if b.negative {
+        -out
+    } else {
+        out
+    }
+}
+
+pub fn big_of_text(text: str) -> Big {
+    let negative = text.starts_with("-")
+    let body = if negative { text[1..text.len()].clone() } else { text.clone() }
+    let b = big_from_digits(body, 10)
+    if negative {
+        big_neg(b)
+    } else {
+        b
+    }
+}
+
+fn mag_divmod(a: Vec<u64>, b: Vec<u64>) -> (Vec<u64>, Vec<u64>) {
+    let q: Vec<u64> = []
+    for _ in 0..a.len() {
+        q.push(0)
+    }
+    let rem: Vec<u64> = []
+    let i = a.len()
+    while i > 0 {
+        i -= 1
+        let shifted: Vec<u64> = []
+        shifted.push(a[i])
+        for j in 0..rem.len() {
+            shifted.push(rem[j])
+        }
+        rem = big_norm(Big { negative: false, limbs: shifted }).limbs
+        let lo = 0
+        let hi = BIG_BASE - 1
+        while lo < hi {
+            let mid = (lo + hi + 1) / 2
+            let prod = big_mul_small(Big { negative: false, limbs: b.clone() }, mid)
+            if mag_cmp(prod.limbs, rem) <= 0 {
+                lo = mid
+            } else {
+                hi = mid - 1
+            }
+        }
+        q[i] = lo
+        if lo > 0 {
+            let prod = big_mul_small(Big { negative: false, limbs: b.clone() }, lo)
+            rem = big_sub(Big { negative: false, limbs: rem }, prod).limbs
+        }
+    }
+    (q, rem)
+}
+
+// Truncating BigInt division and remainder; the divisor must be nonzero.

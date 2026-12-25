@@ -1,12 +1,12 @@
-# Plan de implementación — Framework de UI propio (`megi-ui`)
+# Plan de implementación — Framework de UI propio (`cruor-ui`)
 
 > **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
 
-**Goal:** Construir `megi-ui`, un crate propio de UI que reutiliza el motor de layout/paint del navegador, y migrar el shell (`crates/browser`) de primitivas manuales a `UiTree`. Sin dependencias externas de UI.
+**Goal:** Construir `cruor-ui`, un crate propio de UI que reutiliza el motor de layout/paint del navegador, y migrar el shell (`crates/browser`) de primitivas manuales a `UiTree`. Sin dependencias externas de UI.
 
-**Architecture:** `megi-ui` es una librería de descripción y renderizado de árboles de UI. Cada `UiNode` se traduce a `LayoutBox`+`ComputedStyle` (reutilizando `megi-css`), se mide/posiciona con `megi-layout` y se pinta con `megi-paint`/`megi-display`. El event loop sigue en `megi-browser`. Theming via tokens CSS `--ui-*`. Accesibilidad via `accesskit`.
+**Architecture:** `cruor-ui` es una librería de descripción y renderizado de árboles de UI. Cada `UiNode` se traduce a `LayoutBox`+`ComputedStyle` (reutilizando `cruor-css`), se mide/posiciona con `cruor-layout` y se pinta con `cruor-paint`/`cruor-display`. El event loop sigue en `cruor-browser`. Theming via tokens CSS `--ui-*`. Accesibilidad via `accesskit`.
 
-**Tech Stack:** Rust 1.91, 17+ crates existentes, `megi-layout`, `megi-paint`, `megi-display`, `megi-css`, `megi-fonts`, `megi-core`, `megi-svg`. Sin deps nuevas.
+**Tech Stack:** Rust 1.91, 17+ crates existentes, `cruor-layout`, `cruor-paint`, `cruor-display`, `cruor-css`, `cruor-fonts`, `cruor-core`, `cruor-svg`. Sin deps nuevas.
 
 **Spec:** `docs/superpowers/specs/2026-12-01-ui-framework-design.md`
 
@@ -16,7 +16,7 @@
 
 ## Global Constraints
 
-- `#![forbid(unsafe_code)]` en `megi-ui`.
+- `#![forbid(unsafe_code)]` en `cruor-ui`.
 - Máximo 10 WPs `in_progress`; el motor de WPs regenera la cola.
 - Cada tarea termina con commit y gate verde; nunca se fusiona con CI roja.
 - Los números publicados son **conseguidos**, nunca planeados.
@@ -76,12 +76,12 @@ Esperado: exit 0.
 - [ ] **Step 4: Commit**
 
 ```bash
-git commit -s -m "arch: add megi-ui crate to the DAG (browser -> ui)"
+git commit -s -m "arch: add cruor-ui crate to the DAG (browser -> ui)"
 ```
 
 ---
 
-## Task 1 — Scaffolding del crate `megi-ui`
+## Task 1 — Scaffolding del crate `cruor-ui`
 
 **Files:**
 - Create: `crates/ui/Cargo.toml`
@@ -95,26 +95,26 @@ git commit -s -m "arch: add megi-ui crate to the DAG (browser -> ui)"
 
 ```toml
 [package]
-name = "megi-ui"
+name = "cruor-ui"
 version = "0.1.0"
 edition = "2021"
 rust-version = "1.91"
-description = "Megi Engine — UI framework for the browser shell, reusing the layout/paint engine"
+description = "Cruor Engine — UI framework for the browser shell, reusing the layout/paint engine"
 
 [lib]
-name = "megi_ui"
+name = "cruor_ui"
 path = "src/lib.rs"
 
 [dependencies]
-megi-core = { path = "../core" }
-megi-css = { path = "../css" }
-megi-display = { path = "../display" }
-megi-fonts = { path = "../fonts" }
-megi-layout = { path = "../layout" }
-megi-paint = { path = "../paint" }
+cruor-core = { path = "../core" }
+cruor-css = { path = "../css" }
+cruor-display = { path = "../display" }
+cruor-fonts = { path = "../fonts" }
+cruor-layout = { path = "../layout" }
+cruor-paint = { path = "../paint" }
 
 [dev-dependencies]
-megi-core = { path = "../core" }
+cruor-core = { path = "../core" }
 
 [features]
 default = []
@@ -122,14 +122,14 @@ default = []
 
 - [ ] **Step 2: Añadir al workspace**
 
-En el `Cargo.toml` raíz, añadir `"crates/ui"` a `members` y `megi-ui = { path = "crates/ui", version = "0.1.0" }` a `[workspace.dependencies]`.
+En el `Cargo.toml` raíz, añadir `"crates/ui"` a `members` y `cruor-ui = { path = "crates/ui", version = "0.1.0" }` a `[workspace.dependencies]`.
 
 - [ ] **Step 3: `lib.rs` mínimo**
 
 ```rust
 #![forbid(unsafe_code)]
-//! Megi UI framework: describe a UI tree, lay it out with `megi-layout`,
-//! paint it with `megi-paint`. No external UI dependencies.
+//! Cruor UI framework: describe a UI tree, lay it out with `cruor-layout`,
+//! paint it with `cruor-paint`. No external UI dependencies.
 
 pub mod node;
 pub mod style;
@@ -147,7 +147,7 @@ Implementar `UiNode`, `UiStyle`, `UiTree` (vacíos pero compilables). `UiTree::l
 - [ ] **Step 5: Verificar**
 
 ```bash
-cargo check -p megi-ui
+cargo check -p cruor-ui
 ```
 
 Esperado: exit 0.
@@ -155,7 +155,7 @@ Esperado: exit 0.
 - [ ] **Step 6: Commit**
 
 ```bash
-git commit -s -m "feat(ui): scaffold megi-ui crate (layout/paint reuse)"
+git commit -s -m "feat(ui): scaffold cruor-ui crate (layout/paint reuse)"
 ```
 
 ---
@@ -186,7 +186,7 @@ Mapeo 1:1 de `UiStyle` a `ComputedStyle` y de `UiNode` a `BoxType`. Usar `BoxTyp
 - [ ] **Step 3: Verificar**
 
 ```bash
-cargo test -p megi-ui --test convert_tests
+cargo test -p cruor-ui --test convert_tests
 ```
 
 Esperado: exit 0.
@@ -225,7 +225,7 @@ fn empty_box_layouts_to_viewport_size() {
 - [ ] **Step 3: Verificar**
 
 ```bash
-cargo test -p megi-ui
+cargo test -p cruor-ui
 ```
 
 Esperado: exit 0.
@@ -233,7 +233,7 @@ Esperado: exit 0.
 - [ ] **Step 4: Commit**
 
 ```bash
-git commit -s -m "feat(ui): UiTree layout and paint via megi-layout/megi-paint"
+git commit -s -m "feat(ui): UiTree layout and paint via cruor-layout/cruor-paint"
 ```
 
 ---
@@ -259,7 +259,7 @@ fn dark_theme_sets_ui_bg_token() {
 - [ ] **Step 3: Verificar**
 
 ```bash
-cargo test -p megi-ui
+cargo test -p cruor-ui
 ```
 
 - [ ] **Step 4: Commit**
@@ -295,7 +295,7 @@ fn button_renders_label_text() {
 - [ ] **Step 3: Verificar**
 
 ```bash
-cargo test -p megi-ui
+cargo test -p cruor-ui
 ```
 
 - [ ] **Step 4: Commit**
@@ -327,7 +327,7 @@ fn button_without_label_fails_a11y() {
 - [ ] **Step 3: Verificar**
 
 ```bash
-cargo test -p megi-ui
+cargo test -p cruor-ui
 ```
 
 - [ ] **Step 4: Commit**
@@ -342,7 +342,7 @@ git commit -s -m "feat(ui): accesskit tree generation and validation"
 
 **Files:**
 - Modify: `crates/browser/src/chrome/rail.rs`
-- Modify: `crates/browser/Cargo.toml` (añadir `megi-ui`)
+- Modify: `crates/browser/Cargo.toml` (añadir `cruor-ui`)
 - Create: `crates/browser/tests/rail_ui_tests.rs`
 
 - [ ] **Step 1: Reescribir `rail.rs`** para construir un `UiTree` con `Stack`+`Button`+`Icon` en vez de coordenadas absolutas.
@@ -360,7 +360,7 @@ cargo test --workspace && cargo clippy --workspace --all-targets -- -D warnings
 - [ ] **Step 4: Commit**
 
 ```bash
-git commit -s -m "refactor(browser): rail built with megi-ui (no absolute coords)"
+git commit -s -m "refactor(browser): rail built with cruor-ui (no absolute coords)"
 ```
 
 ---
@@ -380,7 +380,7 @@ git commit -s -m "refactor(browser): rail built with megi-ui (no absolute coords
 - [ ] **Step 4: Commit**
 
 ```bash
-git commit -s -m "refactor(browser): address bar and tab strip via megi-ui"
+git commit -s -m "refactor(browser): address bar and tab strip via cruor-ui"
 ```
 
 ---
@@ -400,7 +400,7 @@ git commit -s -m "refactor(browser): address bar and tab strip via megi-ui"
 - [ ] **Step 4: Commit**
 
 ```bash
-git commit -s -m "refactor(browser): menus and dropdowns via megi-ui"
+git commit -s -m "refactor(browser): menus and dropdowns via cruor-ui"
 ```
 
 ---
@@ -459,8 +459,8 @@ cargo clippy --workspace --all-targets -- -D warnings
 cargo check --workspace --all-targets
 cargo check --workspace --no-default-features
 cargo test --workspace
-cargo test -p megi-webview --no-default-features
-cargo run --release -p megi-test-harness -- --summary
+cargo test -p cruor-webview --no-default-features
+cargo run --release -p cruor-test-harness -- --summary
 python3 tools/check_arch.py
 python3 tools/check_docs_links.py
 python3 tools/update_progress.py --check
@@ -474,7 +474,7 @@ python3 tools/check_no_compile_gates.py
 - [ ] **Step 3: Commit final**
 
 ```bash
-git commit -s -m "docs(ui): finalize megi-ui framework documentation"
+git commit -s -m "docs(ui): finalize cruor-ui framework documentation"
 ```
 
 ---

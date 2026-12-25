@@ -1,0 +1,224 @@
+namespace cruor
+
+// W10 (audit 2026-12-24-R2, CSS/HTML group): pure conformance tests for
+// comment stripping, !important cascade, selector lists, @media OR branches,
+// custom property inheritance, numeric entities and comment end bangs.
+
+fn w10_text_of(d: Dom, id: u64) -> str {
+    let out = ""
+    let stack: Vec<u64> = []
+    stack.push(id)
+    while stack.len() > 0 {
+        let cur = stack.pop() ?? 0
+        if d.kind(cur) == .Text { out.push(d.text(cur)) }
+        let kids = d.children(cur)
+        let i = kids.len()
+        while i > 0 {
+            i -= 1
+            stack.push(kids[i])
+        }
+    }
+    out
+}
+
+fn w10_body_text(html: str) -> str {
+    let d = parse(html)
+    for i in 0..d.len() {
+        if d.kind(i) == .Element && d.tag(i) == "body" {
+            return w10_text_of(d, i)
+        }
+    }
+    ""
+}
+
+fn w10_style_of(css: str, tag: str) -> Style {
+    let d = Dom.new()
+    let root = d.add(.Document, "", NO_PARENT)
+    let el = d.add(.Element, tag, root)
+    let styles = compute_all(d, parse_stylesheet(css))
+    styles[el]
+}
+
+// ---------- #3 strip_comments ----------
+
+test "w10 strip_comments ignores /* inside strings and escapes" {
+    // CSS Syntax 3 §4.3.2.
+    let s = strip_comments("p { content: \"/* keep */\"; color: #ff0000 /* drop */ }")
+    assert s.contains("\"/* keep */\"")
+    assert !s.contains("/* drop */")
+    let decls = parse_declarations("content: \"/*\"; color: #ff0000")
+    assert decls.len() == 2
+    assert decls[0].value == "\"/*\""
+    assert decls[1].value == "#ff0000"
+    let esc = strip_comments("p { content: \\/\\*; color: #00ff00 }")
+    assert esc.contains("\\/\\*")
+    assert !esc.contains("/*")
+}
+
+// ---------- #14 !important cascade ----------
+
+test "w10 !important beats a higher specificity normal declaration" {
+    // css-cascade-4 §6.4.3.
+    let d = Dom.new()
+    let root = d.add(.Document, "", NO_PARENT)
+    let p = d.add(.Element, "p", root)
+    d.set_attr(p, "id", "x")
+    let css = "p#x { color: #0000ff } p { color: #ff0000 !important }"
+    let styles = compute_all(d, parse_stylesheet(css))
+    assert styles[p].color.r == 255
+    assert styles[p].color.b == 0
+}
+
+test "w10 !important ranks by specificity among important declarations" {
+    let d = Dom.new()
+    let root = d.add(.Document, "", NO_PARENT)
+    let p = d.add(.Element, "p", root)
+    d.set_attr(p, "id", "x")
+    let css = "p#x { color: #0000ff !important } p { color: #ff0000 !important }"
+    let styles = compute_all(d, parse_stylesheet(css))
+    assert styles[p].color.b == 255
+    assert styles[p].color.r == 0
+}
+
+test "w10 author !important beats normal inline style, inline !important wins" {
+    let d = Dom.new()
+    let root = d.add(.Document, "", NO_PARENT)
+    let p = d.add(.Element, "p", root)
+    d.set_attr(p, "style", "color: #00ff00")
+    let css = "p { color: #ff0000 !important }"
+    let styles = compute_all(d, parse_stylesheet(css))
+    assert styles[p].color.r == 255
+    assert styles[p].color.g == 0
+    let d2 = Dom.new()
+    let root2 = d2.add(.Document, "", NO_PARENT)
+    let p2 = d2.add(.Element, "p", root2)
+    d2.set_attr(p2, "style", "color: #00ff00 !important")
+    let styles2 = compute_all(d2, parse_stylesheet(css))
+    assert styles2[p2].color.g == 255
+    assert styles2[p2].color.r == 0
+}
+
+test "w10 ! important allows whitespace and case-insensitive banner" {
+    let decls = parse_declarations("color: #ff0000 ! important")
+    assert decls.len() == 1
+    assert decls[0].important
+    assert decls[0].value == "#ff0000"
+    let s = w10_style_of("p { DISPLAY: BLOCK ! IMPORTANT }", "p")
+    assert s.display == .Block
+}
+
+// ---------- #18 selector list commas ----------
+
+test "w10 selector list keeps commas in strings and escapes" {
+    let d = Dom.new()
+    let root = d.add(.Document, "", NO_PARENT)
+    let el = d.add(.Element, "a", root)
+    d.set_attr(el, "title", "]")
+    let rules = parse_stylesheet("a[title=\"]\"], b { color: #ff0000 }")
+    assert rules.len() == 2
+    assert matches(rules[0], d, el)
+    let escaped_comma = parse_stylesheet("a\\,b, c { color: #00ff00 }")
+    assert escaped_comma.len() == 2
+    let escaped_quote = parse_stylesheet("a[title=\"x\\\",y\"], b { color: #0000ff }")
+    assert escaped_quote.len() == 2
+}
+
+// ---------- #13 @media OR branches ----------
+
+test "w10 @media OR list supports up to 8 branches" {
+    let css = "@media (min-width:900px), (min-width:800px), (min-width:700px), (min-width:600px), (min-width:500px), (min-width:400px), (min-width:300px), (min-width:200px) { p { color: #ff0000 } }"
+    let d = Dom.new()
+    let root = d.add(.Document, "", NO_PARENT)
+    let p = d.add(.Element, "p", root)
+    let styles = compute_all_vp(d, parse_stylesheet(css), Viewport.new(250, 600))
+    assert styles[p].color.r == 255
+    let narrow = Dom.new()
+    let nroot = narrow.add(.Document, "", NO_PARENT)
+    let np = narrow.add(.Element, "p", nroot)
+    let nstyles = compute_all_vp(narrow, parse_stylesheet(css), Viewport.new(100, 600))
+    assert nstyles[np].color.r == 0
+}
+
+// ---------- #20 inherited custom properties ----------
+
+test "w10 inherited custom properties stay computed in child scope" {
+    // css-variables-1 §3: --x is computed on html, where --y is red.
+    let d = Dom.new()
+    let root = d.add(.Document, "", NO_PARENT)
+    let html = d.add(.Element, "html", root)
+    let body = d.add(.Element, "body", html)
+    let p = d.add(.Element, "p", body)
+    let css = "html { --y: #ff0000; --x: var(--y) } p { --y: #0000ff; color: var(--x) }"
+    let styles = compute_all(d, parse_stylesheet(css))
+    assert styles[p].color.r == 255
+    assert styles[p].color.b == 0
+}
+
+// ---------- #34 numeric character references ----------
+
+test "w10 numeric entities strip leading zeros" {
+    // WHATWG HTML §13.5.5.
+    assert decode_entities("&#x00000041;") == "A"
+    assert decode_entities("&#0000000065;") == "A"
+    assert decode_entities("&#x0000000000000041;") == "A"
+    assert decode_entities("&#00000000000000000065;") == "A"
+}
+
+test "w10 numeric entities apply Windows-1252 replacements" {
+    assert decode_entities("&#128;") == std.text.from_scalar(0x20AC)
+    assert decode_entities("&#x80;") == std.text.from_scalar(0x20AC)
+    assert decode_entities("&#145;") == std.text.from_scalar(0x2018)
+    assert decode_entities("&#153;") == std.text.from_scalar(0x2122)
+    assert decode_entities("&#129;") == std.text.from_scalar(129)
+    assert decode_entities("&#65;") == "A"
+}
+
+// ---------- #19 HTML comment end bangs ----------
+
+test "w10 HTML comments close on --!> and -!>" {
+    // WHATWG HTML §13.2.6.4.5.
+    assert w10_body_text("<!-- a --!><p>ok</p>") == "ok"
+    assert w10_body_text("<!-- a -!><p>yes</p>") == "yes"
+    assert w10_body_text("<!-- a --><p>fine</p>") == "fine"
+    assert w10_body_text("<!----><p>empty</p>") == "empty"
+}
+
+// ---------- minor CSS/HTML fixes ----------
+
+test "w10 closed details renders only the first summary" {
+    let d = Dom.new()
+    let root = d.add(.Document, "", NO_PARENT)
+    let det = d.add(.Element, "details", root)
+    let s1 = d.add(.Element, "summary", det)
+    let s2 = d.add(.Element, "summary", det)
+    let p = d.add(.Element, "p", det)
+    let styles = compute_all(d, [])
+    assert styles[s1].display == .Block
+    assert styles[s2].display == .None
+    assert styles[p].display == .None
+}
+
+test "w10 CSS keywords are ASCII case-insensitive" {
+    let s = w10_style_of("p { DISPLAY: BLOCK; WHITE-SPACE: PRE; BORDER-COLLAPSE: COLLAPSE }", "p")
+    assert s.display == .Block
+    assert s.white_space == .Pre
+    assert s.border_spacing == 0
+}
+
+test "w10 border-spacing two values uses horizontal and inherits" {
+    let d = Dom.new()
+    let root = d.add(.Document, "", NO_PARENT)
+    let tbl = d.add(.Element, "table", root)
+    let inner = d.add(.Element, "table", tbl)
+    let styles = compute_all(d, parse_stylesheet("table { border-spacing: 4px 8px }"))
+    assert styles[tbl].border_spacing == 4
+    assert styles[inner].border_spacing == 4
+}
+
+test "w10 parse_len_signed clamps huge values without trapping" {
+    let ctx = UnitCtx.default()
+    let n = parse_len_signed("999999999999999999999999999999px", 16, ctx)
+    assert n == 0x7FFFFFFFFFFFFFFF
+    let m = parse_len_signed("-999999999999999999999999999999px", 16, ctx)
+    assert m == 0 - 0x7FFFFFFFFFFFFFFF
+}

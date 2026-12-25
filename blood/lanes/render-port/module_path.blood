@@ -1,0 +1,401 @@
+namespace cruor_render
+
+// Module-path heuristic: does a module script need the native evaluation path?
+// Ported from crates/render/src/scripts/module_path.rs.
+//
+// The old test was a substring check, `text.contains("await") ||
+// text.contains("import(")`: a minified bundle that merely mentions `await`
+// inside an async function body (or a comment or string) went down the native
+// path and failed there with `TypeError: not a callable function` (#2242).
+//
+// One pass over the text lexes comments, strings, template text and regex
+// literals away and tracks nesting to know whether `await` is at module top
+// level. It is a heuristic, not a parser. Limits (kept from the oracle):
+// regex-versus-division is guessed from the previous token; concise arrow
+// bodies end at the enclosing statement delimiter; Unicode whitespace and
+// escaped keywords are not handled; class bodies are plain blocks.
+
+// Returns true when `text` contains a top-level `await` or a dynamic
+// `import(...)` call.
+pub fn needs_native_module_path(text: str) -> bool {
+    let scanner = Scanner.new(text)
+    scanner.run()
+}
+
+@derive(Copy, Eq)
+pub enum Kind { Ident, Value, TemplateStart, Punct(u8), Arrow, Eof }
+
+@derive(Copy, Eq)
+pub struct Token { pub kind: Kind, pub start: u64, pub end: u64 }
+
+// What a `{` opens; only distinctions that affect `await` scoping are kept.
+@derive(Copy, Eq)
+pub enum Brace { Plain, Object, Function, TemplateSub }
+
+// Nesting counts at which arrow scopes end.
+@derive(Copy, Eq)
+pub struct Depths { pub paren: u64, pub bracket: u64, pub braces: u64 }
+
+const REGEX_KEYWORDS: [str; 14] = [
+    "return", "typeof", "instanceof", "in", "of", "new", "delete", "void",
+    "yield", "await", "case", "throw", "do", "else",
+]
+
+const OBJECT_KEYWORDS: [str; 16] = [
+    "return", "throw", "yield", "await", "case", "in", "of", "typeof",
+    "void", "delete", "instanceof", "new", "const", "let", "var", "static",
+]
+
+const MEMBER_PREFIXES: [str; 4] = ["get", "set", "async", "static"]
+
+const CONTROL_HEADS: [str; 8] = ["if", "while", "for", "switch", "catch", "with", "await", "else"]
+
+pub fn is_word(word: str, list: [str]) -> bool {
+    for i in 0..list.len() {
+        if list[i] == word {
+            return true
+        }
+    }
+    false
+}
+
+pub fn is_ident_start(byte: u8) -> bool {
+    (byte >= 'a' && byte <= 'z')
+        || (byte >= 'A' && byte <= 'Z')
+        || byte == '_'
+        || byte == '$'
+        || byte >= 0x80
+}
+
+pub fn is_ident_continue(byte: u8) -> bool {
+    is_ident_start(byte) || (byte >= '0' && byte <= '9')
+}
+
+pub fn is_whitespace(byte: u8) -> bool {
+    byte == ' ' || byte == '\t' || byte == '\n' || byte == '\r' || byte == 0x0b || byte == 0x0c
+}
+
+pub fn is_ascii_digit(byte: u8) -> bool {
+    byte >= '0' && byte <= '9'
+}
+
+pub fn is_alnum_byte(byte: u8) -> bool {
+    is_ascii_digit(byte) || (byte >= 'a' && byte <= 'z') || (byte >= 'A' && byte <= 'Z')
+}
+
+pub fn object_punct(byte: u8) -> bool {
+    byte == '='
+        || byte == '('
+        || byte == '['
+        || byte == ','
+        || byte == ':'
+        || byte == '?'
+        || byte == '+'
+        || byte == '-'
+        || byte == '*'
+        || byte == '/'
+        || byte == '%'
+        || byte == '&'
+        || byte == '|'
+        || byte == '^'
+        || byte == '!'
+        || byte == '~'
+        || byte == '<'
+}
+
+// `[T].get(i).copied()` without bounds panics.
+pub fn byte_at(s: str, index: u64) -> Option<u8> {
+    if index < s.len() {
+        return .Some(s.byte(index))
+    }
+    .None
+}
+
+pub fn sat_sub(a: u64, b: u64) -> u64 {
+    if a < b { 0 } else { a - b }
+}
+
+pub fn min_u64(a: u64, b: u64) -> u64 {
+    if a < b { a } else { b }
+}
+
+pub fn is_punct(kind: Kind, byte: u8) -> bool {
+    match kind {
+        .Punct(value) => value == byte,
+        _ => false,
+    }
+}
+
+pub struct Scanner {
+    pub src: str,
+    pub pos: u64,
+    pub braces: Vec<Brace>,
+    pub parens: Vec<bool>,
+    pub concise: Vec<Depths>,
+    pub bracket: u64,
+    pub function_depth: u64,
+    pub arrow_pending: bool,
+    pub last_closed_control: bool,
+    pub prev: Option<Token>,
+    pub before_prev: Option<Token>,
+    pub last_closed: Option<Brace>,
+}
+
+pub fn Scanner.new(src: str) -> Scanner {
+    Scanner {
+        src: src.clone(),
+        pos: 0,
+        braces: [],
+        parens: [],
+        concise: [],
+        bracket: 0,
+        function_depth: 0,
+        arrow_pending: false,
+        last_closed_control: false,
+        prev: .None,
+        before_prev: .None,
+        last_closed: .None,
+    }
+}
+
+pub fn Scanner.run(mut s: Scanner) -> bool {
+    loop {
+        let token = Scanner.next_token(mut s)
+        if token.kind == Kind.Eof {
+            return false
+        }
+        if Scanner.process(mut s, token) {
+            return true
+        }
+    }
+}
+
+pub fn Scanner.token(s: Scanner, kind: Kind, start: u64) -> Token {
+    Token { kind, start, end: s.pos }
+}
+
+pub fn Scanner.word(s: Scanner, token: Token) -> str {
+    if token.start <= token.end && token.end <= s.src.len() {
+        return s.src[token.start..token.end].clone()
+    }
+    ""
+}
+
+pub fn Scanner.set_prev(mut s: Scanner, token: Token) {
+    s.before_prev = s.prev
+    s.prev = .Some(token)
+}
+
+pub fn Scanner.depths(s: Scanner) -> Depths {
+    Depths { paren: s.parens.len(), bracket: s.bracket, braces: s.braces.len() }
+}
+
+pub fn Scanner.prev_is(s: Scanner, kind: Kind) -> bool {
+    match s.prev {
+        .Some(prev) => prev.kind == kind,
+        .None => false,
+    }
+}
+
+pub fn Scanner.at_top_level(s: Scanner) -> bool {
+    s.function_depth == 0 && s.concise.is_empty()
+}
+
+pub fn Scanner.process(mut s: Scanner, token: Token) -> bool {
+    if s.arrow_pending {
+        s.arrow_pending = false
+        if token.kind == Kind.Punct('{') {
+            Scanner.push_brace(mut s, Brace.Function)
+            Scanner.set_prev(mut s, token)
+            return false
+        }
+        let depths = Scanner.depths(s)
+        s.concise.push(depths)
+    }
+    let found = false
+    let prev_set = false
+    let scopes_ended = false
+    match token.kind {
+        .Ident => found = Scanner.process_ident(s, token),
+        .Punct(byte) => {
+            if byte == '{' {
+                Scanner.open_brace(mut s)
+            } else if byte == '}' {
+                s.last_closed = match (try s.braces.pop()) {
+                    .Ok(value) => .Some(value),
+                    .Err(_) => .None,
+                }
+                match s.last_closed {
+                    .Some(closed) => {
+                        if closed == Brace.Function {
+                            s.function_depth = sat_sub(s.function_depth, 1)
+                        } else if closed == Brace.TemplateSub {
+                            Scanner.end_concise_scopes(mut s, token)
+                            Scanner.enter_template_text(mut s)
+                            scopes_ended = true
+                            prev_set = true
+                        }
+                    }
+                    .None => {}
+                }
+            } else if byte == '(' {
+                let control = Scanner.is_control_header(s)
+                s.parens.push(control)
+            } else if byte == ')' {
+                s.last_closed_control = match (try s.parens.pop()) {
+                    .Ok(value) => value,
+                    .Err(_) => false,
+                }
+            } else if byte == '[' {
+                s.bracket += 1
+            } else if byte == ']' {
+                s.bracket = sat_sub(s.bracket, 1)
+            }
+        }
+        .Arrow => s.arrow_pending = true,
+        .TemplateStart => {
+            Scanner.enter_template_text(mut s)
+            prev_set = true
+        }
+        _ => {}
+    }
+    if found {
+        return true
+    }
+    if !scopes_ended {
+        Scanner.end_concise_scopes(mut s, token)
+    }
+    if !prev_set {
+        Scanner.set_prev(mut s, token)
+    }
+    false
+}
+
+pub fn Scanner.process_ident(s: Scanner, token: Token) -> bool {
+    let word = Scanner.word(s, token)
+    if word == "await" {
+        return Scanner.at_top_level(s) && !Scanner.await_is_member_name(s)
+    }
+    if word == "import" {
+        return Scanner.is_dynamic_import_call(s)
+    }
+    false
+}
+
+pub fn Scanner.push_brace(mut s: Scanner, brace: Brace) {
+    if brace == Brace.Function {
+        s.function_depth += 1
+    }
+    s.braces.push(brace)
+}
+
+pub fn Scanner.open_brace(mut s: Scanner) {
+    let after_control_or_paren = Scanner.prev_is(s, Kind.Punct(')')) && !s.last_closed_control
+    let after_static = match s.prev {
+        .Some(prev) => prev.kind == Kind.Ident && Scanner.word(s, prev) == "static",
+        .None => false,
+    }
+    let brace = if after_control_or_paren || after_static {
+        Brace.Function
+    } else if Scanner.brace_is_object(s) {
+        Brace.Object
+    } else {
+        Brace.Plain
+    }
+    Scanner.push_brace(mut s, brace)
+}
+
+pub fn Scanner.brace_is_object(s: Scanner) -> bool {
+    let prev = match s.prev {
+        .Some(prev) => prev,
+        .None => return false,
+    }
+    match prev.kind {
+        .Punct(byte) => object_punct(byte),
+        .Ident => is_word(Scanner.word(s, prev), OBJECT_KEYWORDS),
+        _ => false,
+    }
+}
+
+pub fn Scanner.at_member_name_position(s: Scanner) -> bool {
+    let prev = match s.prev {
+        .Some(prev) => prev,
+        .None => return false,
+    }
+    if s.braces.is_empty() {
+        return false
+    }
+    if s.braces[s.braces.len() - 1] != Brace.Object {
+        return false
+    }
+    Scanner.is_member_intro(s, prev)
+}
+
+pub fn Scanner.is_member_intro(s: Scanner, prev: Token) -> bool {
+    match prev.kind {
+        .Punct(byte) => byte == '{' || byte == ',',
+        .Ident => is_word(Scanner.word(s, prev), MEMBER_PREFIXES),
+        _ => false,
+    }
+}
+
+pub fn Scanner.peek(s: Scanner) -> Option<u8> {
+    byte_at(s.src, Scanner.skip_trivia(s, s.pos))
+}
+
+pub fn Scanner.await_is_member_name(s: Scanner) -> bool {
+    if Scanner.prev_is(s, Kind.Punct('.')) {
+        return true
+    }
+    match Scanner.peek(s) {
+        .Some(byte) => (byte == ':' || byte == '(') && Scanner.at_member_name_position(s),
+        .None => false,
+    }
+}
+
+pub fn Scanner.is_dynamic_import_call(s: Scanner) -> bool {
+    match Scanner.peek(s) {
+        .Some(byte) => {
+            byte == '('
+                && !Scanner.prev_is(s, Kind.Punct('.'))
+                && !Scanner.at_member_name_position(s)
+        }
+        .None => false,
+    }
+}
+
+pub fn Scanner.is_control_header(s: Scanner) -> bool {
+    match s.prev {
+        .Some(prev) => prev.kind == Kind.Ident && is_word(Scanner.word(s, prev), CONTROL_HEADS),
+        .None => false,
+    }
+}
+
+pub fn Scanner.end_concise_scopes(mut s: Scanner, token: Token) {
+    while !s.concise.is_empty() {
+        let scope = s.concise[s.concise.len() - 1]
+        let ends = match token.kind {
+            .Punct(byte) => {
+                if byte == ';' {
+                    s.braces.len() <= scope.braces
+                } else if byte == ',' {
+                    Scanner.depths(s) == scope
+                } else if byte == ')' {
+                    s.parens.len() < scope.paren
+                } else if byte == ']' {
+                    s.bracket < scope.bracket
+                } else if byte == '}' {
+                    s.braces.len() < scope.braces
+                } else {
+                    false
+                }
+            }
+            _ => false,
+        }
+        if !ends {
+            break
+        }
+        let _ = try s.concise.pop()
+    }
+}
+

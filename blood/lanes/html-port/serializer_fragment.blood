@@ -1,0 +1,442 @@
+namespace cruor_html
+
+// WHATWG HTML §13.3 serializing HTML fragments (public API).
+// Ported from crates/html/src/serializer/fragment.rs.
+
+// Void elements per WHATWG HTML §13.1.2 (#void-elements).
+const HTML_VOID_ELEMENTS: [str; 18] = [
+    "area", "base", "basefont", "bgsound", "br", "col", "embed", "frame", "hr", "img", "input",
+    "keygen", "link", "meta", "param", "source", "track", "wbr",
+]
+
+// Elements whose text children serialize without escaping (§13.3).
+const HTML_RAWTEXT_ELEMENTS: [str; 7] = [
+    "style", "script", "xmp", "iframe", "noembed", "noframes", "plaintext",
+]
+
+// Options for the §13.3 fragment serializer.
+@derive(Copy, Eq)
+pub struct HtmlSerializeOptions {
+    pub scripting_enabled: bool,
+    pub max_output_bytes: u64,
+}
+
+pub fn HtmlSerializeOptions.scripting_disabled() -> HtmlSerializeOptions {
+    HtmlSerializeOptions {
+        scripting_enabled: false,
+        max_output_bytes: MAX_SERIALIZED_BYTES,
+    }
+}
+
+pub fn HtmlSerializeOptions.with_max_output_bytes(
+    o: HtmlSerializeOptions,
+    limit: u64,
+) -> HtmlSerializeOptions {
+    HtmlSerializeOptions { scripting_enabled: o.scripting_enabled, max_output_bytes: limit }
+}
+
+pub fn HtmlSerializeOptions.scripting_enabled() -> HtmlSerializeOptions {
+    HtmlSerializeOptions { scripting_enabled: true, max_output_bytes: MAX_SERIALIZED_BYTES }
+}
+
+fn push_str_units(mut out: Vec<u16>, s: str) {
+    for unit in cruor_core.utf16_units(s) {
+        out.push(unit)
+    }
+}
+
+// Escapes `&`, U+00A0, `<` and `>` in character data.
+fn escape_text(text: [u16], mut out: Vec<u16>) {
+    let start: u64 = 0
+    for i in 0..text.len() {
+        let unit = text[i]
+        let escaped = if unit == 38 {
+            "&amp;"
+        } else if unit == 0xA0 {
+            "&nbsp;"
+        } else if unit == 60 {
+            "&lt;"
+        } else if unit == 62 {
+            "&gt;"
+        } else {
+            continue
+        }
+        for j in start..i {
+            out.push(text[j])
+        }
+        push_str_units(mut out, escaped)
+        start = i + 1
+    }
+    for j in start..text.len() {
+        out.push(text[j])
+    }
+}
+
+// Escapes `&`, U+00A0 and `"` in attribute values (§13.3).
+fn escape_attribute(value: [u16], mut out: Vec<u16>) {
+    let start: u64 = 0
+    for i in 0..value.len() {
+        let unit = value[i]
+        let escaped = if unit == 38 {
+            "&amp;"
+        } else if unit == 0xA0 {
+            "&nbsp;"
+        } else if unit == 34 {
+            "&quot;"
+        } else {
+            continue
+        }
+        for j in start..i {
+            out.push(value[j])
+        }
+        push_str_units(mut out, escaped)
+        start = i + 1
+    }
+    for j in start..value.len() {
+        out.push(value[j])
+    }
+}
+
+// Tag name to serialize: local name for HTML/MathML/SVG, qualified otherwise.
+fn element_tag_name(el: cruor_core.ElementData) -> str {
+    if el.r#namespace == cruor_core.Namespace.Html
+        || el.r#namespace == cruor_core.Namespace.Svg
+        || el.r#namespace == cruor_core.Namespace.MathMl
+    {
+        el.local_name.clone()
+    } else {
+        match el.prefix {
+            .Some(prefix) => "${prefix}:${el.local_name}",
+            .None => el.local_name.clone(),
+        }
+    }
+}
+
+// Serialized attribute name with namespace prefixes (§13.3 attribute step).
+fn attribute_qualified_name(attr: cruor_core.Attribute) -> str {
+    if attr.r#namespace == cruor_core.Namespace.Xmlns {
+        if attr.local_name == "xmlns" {
+            "xmlns"
+        } else {
+            "xmlns:${attr.local_name}"
+        }
+    } else if attr.r#namespace == cruor_core.Namespace.Xml {
+        "xml:${attr.local_name}"
+    } else if attr.r#namespace == cruor_core.Namespace.XLink {
+        "xlink:${attr.local_name}"
+    } else {
+        match attr.prefix {
+            .Some(prefix) => "${prefix}:${attr.local_name}",
+            .None => attr.local_name.clone(),
+        }
+    }
+}
+
+fn is_void_html_element(el: cruor_core.ElementData) -> bool {
+    el.r#namespace == cruor_core.Namespace.Html && table_has_str(HTML_VOID_ELEMENTS, el.local_name)
+}
+
+fn is_rawtext_element(el: cruor_core.ElementData, options: HtmlSerializeOptions) -> bool {
+    if el.r#namespace != cruor_core.Namespace.Html {
+        return false
+    }
+    if table_has_str(HTML_RAWTEXT_ELEMENTS, el.local_name) {
+        return true
+    }
+    el.local_name == "noscript" && options.scripting_enabled
+}
+
+fn serialize_text_node(units: [u16], rawtext_context: bool, mut out: Vec<u16>) {
+    if rawtext_context {
+        for unit in units {
+            out.push(unit)
+        }
+    } else {
+        escape_text(units, mut out)
+    }
+}
+
+// Truncates unit output to the byte ceiling (decoded length).
+fn truncate_units_to_limit(mut out: Vec<u16>, max_bytes: u64) {
+    let decoded = cruor_core.from_utf16_lossy(out.view_of())
+    if decoded.len() <= max_bytes {
+        return
+    }
+    let end = max_bytes
+    while end > 0 && !decoded.is_char_boundary(end) {
+        end -= 1
+    }
+    let kept_units = cruor_core.utf16_units(decoded[0..end].clone()).len()
+    out.truncate(kept_units)
+}
+
+// One unit of pending DOM serialization work.
+enum HtmlSerializeWork {
+    Node { node_id: cruor_core.NodeId, rawtext_context: bool },
+    ChildList { next: Option<cruor_core.NodeId>, rawtext_context: bool },
+    CloseElement { node_id: cruor_core.NodeId },
+}
+
+pub fn serialize_fragment(doc: cruor_core.Document, root: cruor_core.NodeId) -> str {
+    serialize_fragment_with_options(doc, root, HtmlSerializeOptions.scripting_disabled())
+}
+
+pub fn serialize_fragment_with_options(
+    doc: cruor_core.Document,
+    root: cruor_core.NodeId,
+    options: HtmlSerializeOptions,
+) -> str {
+    cruor_core.from_utf16_lossy(
+        serialize_fragment_units_with_options(doc, root, options).view_of(),
+    )
+}
+
+pub fn serialize_fragment_units(
+    doc: cruor_core.Document,
+    root: cruor_core.NodeId,
+) -> Vec<u16> {
+    serialize_fragment_units_with_options(doc, root, HtmlSerializeOptions.scripting_disabled())
+}
+
+pub fn serialize_fragment_units_with_options(
+    doc: cruor_core.Document,
+    root: cruor_core.NodeId,
+    options: HtmlSerializeOptions,
+) -> Vec<u16> {
+    if !doc.owns(root) {
+        return []
+    }
+    let out: Vec<u16> = []
+    serialize_children(doc, root, options, mut out)
+    out
+}
+
+fn is_rawtext_element_node(
+    doc: cruor_core.Document,
+    node_id: cruor_core.NodeId,
+    options: HtmlSerializeOptions,
+) -> bool {
+    match doc.try_node(node_id) {
+        .Some(node) => match node.as_element() {
+            .Some(el) => is_rawtext_element(el, options),
+            .None => false,
+        },
+        .None => false,
+    }
+}
+
+fn serialize_children(
+    doc: cruor_core.Document,
+    parent_id: cruor_core.NodeId,
+    options: HtmlSerializeOptions,
+    mut out: Vec<u16>,
+) {
+    let child_root = parent_id
+    if doc.node(parent_id).as_element() is .Some(el) {
+        if el.r#namespace == cruor_core.Namespace.Html && el.local_name == "template" {
+            if el.template_contents is .Some(frag) {
+                child_root = frag
+            }
+        }
+    }
+    let stack: Vec<HtmlSerializeWork> = [HtmlSerializeWork.ChildList {
+        next: match doc.try_node(child_root) {
+            .Some(node) => node.first_child,
+            .None => Option.None,
+        },
+        rawtext_context: is_rawtext_element_node(doc, parent_id, options),
+    }]
+    run_serialization(doc, options, mut stack, mut out)
+}
+
+fn run_serialization(
+    doc: cruor_core.Document,
+    options: HtmlSerializeOptions,
+    mut stack: Vec<HtmlSerializeWork>,
+    mut out: Vec<u16>,
+) {
+    let max_steps = cruor_core.max_u64(cruor_core.sat_mul(doc.len(), 16), 64)
+    let steps = 0
+    while stack.len() > 0 {
+        let work = stack.pop() ?? HtmlSerializeWork.ChildList { next: Option.None, rawtext_context: false }
+        if steps >= max_steps {
+            break
+        }
+        steps += 1
+        if cruor_core.sat_mul(out.len(), 2) >= options.max_output_bytes {
+            truncate_units_to_limit(mut out, options.max_output_bytes)
+            push_str_units(mut out, "<!-- output truncated -->")
+            return
+        }
+        match work {
+            .ChildList { next: .None, .. } => {}
+            .ChildList { next: .Some(id), rawtext_context } => {
+                stack.push(HtmlSerializeWork.ChildList {
+                    next: match doc.try_node(id) {
+                        .Some(node) => node.next_sibling,
+                        .None => Option.None,
+                    },
+                    rawtext_context: rawtext_context,
+                })
+                stack.push(HtmlSerializeWork.Node {
+                    node_id: id,
+                    rawtext_context: rawtext_context,
+                })
+            }
+            .CloseElement { node_id } => {
+                match doc.try_node(node_id) {
+                    .Some(node) => {
+                        match node.as_element() {
+                            .Some(el) => {
+                                if !is_void_html_element(el) {
+                                    push_str_units(mut out, "</")
+                                    push_str_units(mut out, element_tag_name(el))
+                                    out.push(62)
+                                }
+                            }
+                            .None => {}
+                        }
+                    }
+                    .None => {}
+                }
+            }
+            .Node { node_id, rawtext_context } => {
+                serialize_node_into(
+                    doc,
+                    node_id,
+                    rawtext_context,
+                    options,
+                    mut out,
+                    mut stack,
+                )
+            }
+        }
+    }
+    if cruor_core.sat_mul(out.len(), 2) >= options.max_output_bytes {
+        truncate_units_to_limit(mut out, options.max_output_bytes)
+        push_str_units(mut out, "<!-- output truncated -->")
+    }
+}
+
+pub fn serialize_html(doc: cruor_core.Document) -> str {
+    serialize_fragment(doc, doc.root())
+}
+
+pub fn serialize_html_with_options(
+    doc: cruor_core.Document,
+    options: HtmlSerializeOptions,
+) -> str {
+    serialize_fragment_with_options(doc, doc.root(), options)
+}
+
+pub fn serialize_outer_html(doc: cruor_core.Document, node_id: cruor_core.NodeId) -> str {
+    serialize_outer_html_with_options(doc, node_id, HtmlSerializeOptions.scripting_disabled())
+}
+
+pub fn serialize_outer_html_with_options(
+    doc: cruor_core.Document,
+    node_id: cruor_core.NodeId,
+    options: HtmlSerializeOptions,
+) -> str {
+    cruor_core.from_utf16_lossy(
+        serialize_outer_html_units_with_options(doc, node_id, options).view_of(),
+    )
+}
+
+pub fn serialize_outer_html_units(
+    doc: cruor_core.Document,
+    node_id: cruor_core.NodeId,
+) -> Vec<u16> {
+    serialize_outer_html_units_with_options(doc, node_id, HtmlSerializeOptions.scripting_disabled())
+}
+
+pub fn serialize_outer_html_units_with_options(
+    doc: cruor_core.Document,
+    node_id: cruor_core.NodeId,
+    options: HtmlSerializeOptions,
+) -> Vec<u16> {
+    if !doc.owns(node_id) {
+        return []
+    }
+    let out: Vec<u16> = []
+    let stack: Vec<HtmlSerializeWork> =
+        [HtmlSerializeWork.Node { node_id: node_id, rawtext_context: false }]
+    run_serialization(doc, options, mut stack, mut out)
+    out
+}
+
+fn serialize_node_into(
+    doc: cruor_core.Document,
+    node_id: cruor_core.NodeId,
+    rawtext_context: bool,
+    options: HtmlSerializeOptions,
+    mut out: Vec<u16>,
+    mut stack: Vec<HtmlSerializeWork>,
+) {
+    let node = match doc.try_node(node_id) {
+        .Some(node) => node,
+        .None => return,
+    }
+    match node.kind {
+        .Document | .DocumentFragment => {
+            stack.push(HtmlSerializeWork.ChildList {
+                next: node.first_child,
+                rawtext_context: rawtext_context,
+            })
+        }
+        // §13.3: serialize only the doctype name (#2318).
+        .Doctype { name, .. } => {
+            push_str_units(mut out, "<!DOCTYPE ")
+            push_str_units(mut out, name)
+            out.push(62)
+        }
+        .Text(units) => serialize_text_node(units.view_of(), rawtext_context, mut out),
+        .Comment(units) => {
+            push_str_units(mut out, "<!--")
+            for unit in units.view_of() {
+                out.push(unit)
+            }
+            push_str_units(mut out, "-->")
+        }
+        .ProcessingInstruction { target, data } => {
+            push_str_units(mut out, "<?")
+            push_str_units(mut out, target)
+            if !data.is_empty() {
+                out.push(32)
+                for unit in data.view_of() {
+                    out.push(unit)
+                }
+            }
+            out.push(62)
+        }
+        .Element(el) => {
+            out.push(60)
+            push_str_units(mut out, element_tag_name(el))
+            for i in 0..el.attributes.len() {
+                let attr = el.attributes[i].clone()
+                out.push(32)
+                push_str_units(mut out, attribute_qualified_name(attr))
+                push_str_units(mut out, "=\"")
+                escape_attribute(attr.value.view_of(), mut out)
+                out.push(34)
+            }
+            out.push(62)
+            if !is_void_html_element(el) {
+                stack.push(HtmlSerializeWork.CloseElement { node_id: node_id })
+                let child_root = node_id
+                if el.r#namespace == cruor_core.Namespace.Html && el.local_name == "template" {
+                    if el.template_contents is .Some(frag) {
+                        child_root = frag
+                    }
+                }
+                stack.push(HtmlSerializeWork.ChildList {
+                    next: match doc.try_node(child_root) {
+                        .Some(n) => n.first_child,
+                        .None => Option.None,
+                    },
+                    rawtext_context: is_rawtext_element(el, options),
+                })
+            }
+        }
+    }
+}

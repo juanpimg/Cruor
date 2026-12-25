@@ -1,0 +1,335 @@
+namespace js
+
+// DOM bindings: behaviour tests, written before the implementation (TDD).
+// The public surface under test is the host bridge
+//   run_scripts(move d: cruor.Dom) -> ScriptRun { dom, errors, logs }
+// plus the JS globals installed for the scripts (`document`, element
+// wrappers, `console.log`). Node ids stay inside the wrappers; scripts only
+// ever see strings, numbers and objects.
+
+fn base_document() -> cruor.Dom {
+    let d = cruor.Dom.new()
+    let doc = cruor.Dom.add(mut d, .Document, "", cruor.NO_PARENT)
+    let app = cruor.Dom.add(mut d, .Element, "div", doc)
+    cruor.Dom.set_attr(mut d, app, "id", "app")
+    d
+}
+
+fn add_element(mut d: cruor.Dom, tag: str, parent: u64, id: str, class: str) -> u64 {
+    let el = cruor.Dom.add(mut d, .Element, tag, parent)
+    if id.len() > 0 {
+        cruor.Dom.set_attr(mut d, el, "id", id)
+    }
+    if class.len() > 0 {
+        cruor.Dom.set_attr(mut d, el, "class", class)
+    }
+    el
+}
+
+fn add_script(mut d: cruor.Dom, parent: u64, src: str) -> u64 {
+    let s = cruor.Dom.add(mut d, .Element, "script", parent)
+    let _ = cruor.Dom.add_text(mut d, src, s)
+    s
+}
+
+// Finds any node by id, attached or not (the JS document only sees attached
+// nodes; tests use this for detached ones too).
+fn find_id(d: cruor.Dom, id: str) -> u64 {
+    let n = cruor.Dom.len(d)
+    for i in 0..n {
+        if cruor.Dom.kind(d, i) == .Element {
+            match cruor.Dom.attr(d, i, "id") {
+                .Some(v) => if v == id { return i },
+                .None => {},
+            }
+        }
+    }
+    cruor.NO_PARENT
+}
+
+fn attr_text(d: cruor.Dom, id: u64, name: str) -> str {
+    match cruor.Dom.attr(d, id, name) {
+        .Some(v) => v,
+        .None => "",
+    }
+}
+
+test "script appends a div with text" {
+    let d = base_document()
+    let _ = add_script(mut d, 0, "var box = document.createElement('div'); box.id = 'box'; box.textContent = 'hello'; document.getElementById('app').appendChild(box);")
+    let out = run_scripts(d)
+    assert out.errors.len() == 0
+    let d2 = out.dom
+    let box = find_id(d2, "box")
+    assert box != cruor.NO_PARENT
+    assert cruor.Dom.tag(d2, box) == "div"
+    assert cruor.Dom.child_count(d2, box) == 1
+    let text = cruor.Dom.child(d2, box, 0)
+    assert cruor.Dom.text(d2, text) == "hello"
+}
+
+test "script changes an attribute" {
+    let d = base_document()
+    let _ = add_script(mut d, 0, "document.getElementById('app').setAttribute('data-x', '42');")
+    let out = run_scripts(d)
+    assert out.errors.len() == 0
+    let d2 = out.dom
+    let app = find_id(d2, "app")
+    assert attr_text(d2, app, "data-x") == "42"
+}
+
+test "script reads textContent" {
+    let d = base_document()
+    let p = add_element(mut d, "p", 0, "p", "")
+    let _ = cruor.Dom.add_text(mut d, "hello world", p)
+    let _ = add_script(mut d, 0, "var t = document.getElementById('p').textContent; document.getElementById('p').setAttribute('data-read', t);")
+    let out = run_scripts(d)
+    assert out.errors.len() == 0
+    let d2 = out.dom
+    assert attr_text(d2, find_id(d2, "p"), "data-read") == "hello world"
+}
+
+test "querySelector finds by id" {
+    let d = base_document()
+    let _ = add_script(mut d, 0, "document.querySelector('#app').setAttribute('found', 'yes');")
+    let out = run_scripts(d)
+    assert out.errors.len() == 0
+    let d2 = out.dom
+    assert attr_text(d2, find_id(d2, "app"), "found") == "yes"
+}
+
+test "querySelector finds by class" {
+    let d = base_document()
+    let _ = add_element(mut d, "span", 0, "", "note")
+    let _ = add_script(mut d, 0, "document.querySelector('.note').setAttribute('hit', '1');")
+    let out = run_scripts(d)
+    assert out.errors.len() == 0
+    let d2 = out.dom
+    let span = find_id(d2, "")
+    assert span == cruor.NO_PARENT
+    // The span has no id: look it up by tag instead.
+    let n = cruor.Dom.len(d2)
+    let found = false
+    for i in 0..n {
+        if cruor.Dom.kind(d2, i) == .Element && cruor.Dom.tag(d2, i) == "span" {
+            if attr_text(d2, i, "hit") == "1" {
+                found = true
+            }
+        }
+    }
+    assert found
+}
+
+test "querySelector finds by tag" {
+    let d = base_document()
+    let _ = add_element(mut d, "span", 0, "s1", "")
+    let _ = add_script(mut d, 0, "document.querySelector('span').setAttribute('hit', 'tag');")
+    let out = run_scripts(d)
+    assert out.errors.len() == 0
+    let d2 = out.dom
+    assert attr_text(d2, find_id(d2, "s1"), "hit") == "tag"
+}
+
+test "querySelectorAll returns every match in order" {
+    let d = base_document()
+    let _ = add_element(mut d, "li", 0, "i0", "item")
+    let _ = add_element(mut d, "li", 0, "i1", "item")
+    let _ = add_script(mut d, 0, "var xs = document.querySelectorAll('.item'); xs[0].setAttribute('pos', '0'); xs[1].setAttribute('pos', '1');")
+    let out = run_scripts(d)
+    assert out.errors.len() == 0
+    let d2 = out.dom
+    assert attr_text(d2, find_id(d2, "i0"), "pos") == "0"
+    assert attr_text(d2, find_id(d2, "i1"), "pos") == "1"
+}
+
+test "getElementsByTagName counts elements" {
+    let d = base_document()
+    let _ = add_element(mut d, "p", 0, "", "")
+    let _ = add_element(mut d, "p", 0, "", "")
+    let _ = add_script(mut d, 0, "var ps = document.getElementsByTagName('p'); document.getElementById('app').setAttribute('count', String(ps.length));")
+    let out = run_scripts(d)
+    assert out.errors.len() == 0
+    let d2 = out.dom
+    assert attr_text(d2, find_id(d2, "app"), "count") == "2"
+}
+
+test "getElementById returns null when missing" {
+    let d = base_document()
+    let _ = add_script(mut d, 0, "var x = document.getElementById('nope'); document.getElementById('app').setAttribute('missing', x === null ? 'null' : 'other');")
+    let out = run_scripts(d)
+    assert out.errors.len() == 0
+    let d2 = out.dom
+    assert attr_text(d2, find_id(d2, "app"), "missing") == "null"
+}
+
+test "detached elements are not in the document" {
+    let d = base_document()
+    let _ = add_script(mut d, 0, "var ghost = document.createElement('div'); ghost.id = 'ghost'; document.getElementById('app').setAttribute('ghost', document.getElementById('ghost') === null ? 'null' : 'found');")
+    let out = run_scripts(d)
+    assert out.errors.len() == 0
+    let d2 = out.dom
+    assert attr_text(d2, find_id(d2, "app"), "ghost") == "null"
+}
+
+test "createElement and createTextNode build a subtree" {
+    let d = base_document()
+    let _ = add_script(mut d, 0, "var s = document.createElement('section'); var t = document.createTextNode('made'); s.appendChild(t); document.getElementById('app').appendChild(s);")
+    let out = run_scripts(d)
+    assert out.errors.len() == 0
+    let d2 = out.dom
+    let app = find_id(d2, "app")
+    assert cruor.Dom.child_count(d2, app) == 1
+    let section = cruor.Dom.child(d2, app, 0)
+    assert cruor.Dom.tag(d2, section) == "section"
+    assert cruor.Dom.child_count(d2, section) == 1
+    let text = cruor.Dom.child(d2, section, 0)
+    assert cruor.Dom.text(d2, text) == "made"
+}
+
+test "removeChild detaches a node" {
+    let d = base_document()
+    let a = add_element(mut d, "b", 1, "a", "")
+    let _ = add_element(mut d, "b", 1, "b", "")
+    let _ = add_script(mut d, 0, "document.getElementById('app').removeChild(document.getElementById('a'));")
+    let out = run_scripts(d)
+    assert out.errors.len() == 0
+    let d2 = out.dom
+    assert cruor.Dom.child_count(d2, find_id(d2, "app")) == 1
+    assert cruor.Dom.parent(d2, a) == cruor.NO_PARENT
+}
+
+test "appendChild reparents a node" {
+    let d = base_document()
+    let holder = add_element(mut d, "div", 0, "holder", "")
+    let _ = add_script(mut d, 0, "var x = document.createElement('span'); x.id = 'moved'; document.getElementById('app').appendChild(x); document.getElementById('holder').appendChild(x);")
+    let out = run_scripts(d)
+    assert out.errors.len() == 0
+    let d2 = out.dom
+    let moved = find_id(d2, "moved")
+    assert cruor.Dom.parent(d2, moved) == holder
+    assert cruor.Dom.child_count(d2, holder) == 1
+    assert cruor.Dom.child_count(d2, find_id(d2, "app")) == 0
+}
+
+test "className reads and writes the class attribute" {
+    let d = base_document()
+    let _ = add_script(mut d, 0, "var e = document.getElementById('app'); e.className = 'big red'; e.setAttribute('data-class', e.className);")
+    let out = run_scripts(d)
+    assert out.errors.len() == 0
+    let d2 = out.dom
+    let app = find_id(d2, "app")
+    assert attr_text(d2, app, "class") == "big red"
+    assert attr_text(d2, app, "data-class") == "big red"
+}
+
+test "textContent assignment replaces children" {
+    let d = base_document()
+    let p = add_element(mut d, "p", 0, "p", "")
+    let _ = cruor.Dom.add_text(mut d, "old", p)
+    let _ = add_script(mut d, 0, "document.getElementById('p').textContent = 'new';")
+    let out = run_scripts(d)
+    assert out.errors.len() == 0
+    let d2 = out.dom
+    let p2 = find_id(d2, "p")
+    assert cruor.Dom.child_count(d2, p2) == 1
+    assert cruor.Dom.text(d2, cruor.Dom.child(d2, p2, 0)) == "new"
+}
+
+test "children only counts elements" {
+    let d = base_document()
+    let app = 1
+    let _ = add_element(mut d, "i", app, "", "")
+    let _ = add_element(mut d, "i", app, "", "")
+    let _ = cruor.Dom.add_text(mut d, "loose", app)
+    let _ = add_script(mut d, 0, "var app = document.getElementById('app'); app.setAttribute('n', String(app.children.length));")
+    let out = run_scripts(d)
+    assert out.errors.len() == 0
+    let d2 = out.dom
+    assert attr_text(d2, find_id(d2, "app"), "n") == "2"
+}
+
+test "a throwing script does not stop the next one" {
+    let d = base_document()
+    let _ = add_script(mut d, 0, "throw 'boom';")
+    let _ = add_script(mut d, 0, "document.getElementById('app').setAttribute('after', 'yes');")
+    let out = run_scripts(d)
+    assert out.errors.len() == 1
+    assert out.errors[0] == "boom"
+    let d2 = out.dom
+    assert attr_text(d2, find_id(d2, "app"), "after") == "yes"
+}
+
+test "globals defined before a throw stay visible" {
+    let d = base_document()
+    let _ = add_script(mut d, 0, "var shared = 7; throw 'stop';")
+    let _ = add_script(mut d, 0, "document.getElementById('app').setAttribute('shared', String(shared));")
+    let out = run_scripts(d)
+    assert out.errors.len() == 1
+    let d2 = out.dom
+    assert attr_text(d2, find_id(d2, "app"), "shared") == "7"
+}
+
+test "scripts run in document order" {
+    let d = base_document()
+    let _ = add_script(mut d, 0, "document.getElementById('app').textContent = 'a';")
+    let _ = add_script(mut d, 0, "var t = document.getElementById('app').textContent; document.getElementById('app').textContent = t + 'b';")
+    let out = run_scripts(d)
+    assert out.errors.len() == 0
+    let d2 = out.dom
+    let app = find_id(d2, "app")
+    assert cruor.Dom.text(d2, cruor.Dom.child(d2, app, 0)) == "ab"
+}
+
+test "style properties write through to the style attribute" {
+    let d = base_document()
+    let _ = add_script(mut d, 0, "var e = document.getElementById('app'); e.style.color = 'red'; e.style.width = '10px'; e.setAttribute('round', e.style.color);")
+    let out = run_scripts(d)
+    assert out.errors.len() == 0
+    let d2 = out.dom
+    let app = find_id(d2, "app")
+    let style = attr_text(d2, app, "style")
+    assert style.contains("color: red")
+    assert style.contains("width: 10px")
+    assert attr_text(d2, app, "round") == "red"
+}
+
+test "console.log output is collected" {
+    let d = base_document()
+    let _ = add_script(mut d, 0, "console.log('one'); console.log(1 + 1);")
+    let out = run_scripts(d)
+    assert out.errors.len() == 0
+    assert out.logs.len() == 2
+    assert out.logs[0] == "one"
+    assert out.logs[1] == "2"
+}
+
+test "text node textContent is readable and writable" {
+    let d = base_document()
+    let _ = add_script(mut d, 0, "var t = document.createTextNode('a'); t.textContent = 'b'; document.getElementById('app').appendChild(t);")
+    let out = run_scripts(d)
+    assert out.errors.len() == 0
+    let d2 = out.dom
+    let app = find_id(d2, "app")
+    assert cruor.Dom.child_count(d2, app) == 1
+    assert cruor.Dom.text(d2, cruor.Dom.child(d2, app, 0)) == "b"
+}
+
+test "full document run changes the tree as expected" {
+    let d = base_document()
+    let main = add_element(mut d, "main", 0, "main", "content")
+    let script = "var m = document.getElementById('main'); m.setAttribute('lang', 'es'); var box = document.createElement('div'); box.className = 'box'; box.textContent = 'hola'; m.appendChild(box);"
+    let _ = add_script(mut d, 0, script)
+    let out = run_scripts(d)
+    assert out.errors.len() == 0
+    let d2 = out.dom
+    let m2 = find_id(d2, "main")
+    assert attr_text(d2, m2, "lang") == "es"
+    assert cruor.Dom.child_count(d2, m2) == 1
+    let box = cruor.Dom.child(d2, m2, 0)
+    assert cruor.Dom.tag(d2, box) == "div"
+    assert attr_text(d2, box, "class") == "box"
+    assert cruor.Dom.text(d2, cruor.Dom.child(d2, box, 0)) == "hola"
+    // `main` was appended to the document root, not to `app`.
+    assert cruor.Dom.parent(d2, m2) == 0
+    assert main == m2
+}

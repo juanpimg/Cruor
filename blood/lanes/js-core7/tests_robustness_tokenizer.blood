@@ -1,0 +1,179 @@
+namespace cruor_html
+
+// Ports tests/robustness/tokenizer.rs.
+// Wall-clock budget assertions are omitted (no clock in a plain test);
+// the correctness assertions are kept unchanged.
+
+test "robustness tokenizer: handles many attributes in linear time" {
+    // Audit F3 / #560: attribute cap bounds memory.
+    let input = "<a"
+    for i in 0..50000u64 {
+        input.push(" b${i}")
+    }
+    input.push(">")
+
+    let tok = Tokenizer.from_str_input(input, TokenizerConfig.default())
+    tok.run()
+
+    let attribute_count: Option<u64> = .None
+    for token in tok.tokens.view_of() {
+        match token {
+            .StartTag { attributes, .. } => {
+                if attribute_count.is_none() {
+                    attribute_count = .Some(attributes.len())
+                }
+            }
+            _ => {}
+        }
+    }
+    assert attribute_count == .Some(4096)
+    assert tok.errors.is_empty()
+}
+
+test "robustness tokenizer: still reports duplicate attributes and keeps the first" {
+    let tok = Tokenizer.from_str_input("<a x=1 x=2 y=3>", TokenizerConfig.default())
+    tok.run()
+    let attributes: Option<Vec<(str, str)>> = .None
+    for token in tok.tokens.view_of() {
+        match token {
+            .StartTag { attributes: attrs, .. } => {
+                if attributes.is_none() {
+                    attributes = .Some(attrs.clone())
+                }
+            }
+            _ => {}
+        }
+    }
+    assert attributes == .Some([("x", "1"), ("y", "3")])
+    let duplicate = false
+    for e in tok.errors.view_of() {
+        if e.code == ParseErrorCode.DuplicateAttribute {
+            duplicate = true
+        }
+    }
+    assert duplicate
+}
+
+test "robustness tokenizer: huge numeric character reference stays out of range" {
+    // #638
+    let run = "9".repeat(200000)
+    let input = "<p>&#${run};</p>"
+    let outcome = parse_document_with_options(input, false, ParseOptions.default())
+    let text = paragraph_text(outcome.document)
+    assert text == "\u{FFFD}"
+
+    // Leading zeros do not consume the significant-digit budget.
+    let zeros = "0".repeat(50)
+    let outcome = parse_document_with_options(
+        "<p>&#x${zeros}41;</p>",
+        false,
+        ParseOptions.default(),
+    )
+    let text = paragraph_text(outcome.document)
+    assert text == "A"
+}
+
+test "robustness tokenizer: token values are capped to the per token budget" {
+    // #636
+    let big = "x".repeat(MAX_TOKEN_BYTES + 4096)
+
+    let tok = Tokenizer.from_str_input("<!--${big}-->", TokenizerConfig.default())
+    tok.run()
+    let comment: Option<str> = .None
+    for token in tok.tokens.view_of() {
+        match token {
+            .Comment(data) => {
+                if comment.is_none() {
+                    comment = .Some(data.clone())
+                }
+            }
+            _ => {}
+        }
+    }
+    assert comment.is_some()
+    assert (comment ?? "").len() == MAX_TOKEN_BYTES
+    assert tok.token_bytes_dropped > 0
+
+    let tok = Tokenizer.from_str_input("<a href=\"${big}\">", TokenizerConfig.default())
+    tok.run()
+    let value_len: Option<u64> = .None
+    for token in tok.tokens.view_of() {
+        match token {
+            .StartTag { attributes, .. } => {
+                for pair in attributes.view_of() {
+                    if pair.0 == "href" && value_len.is_none() {
+                        value_len = .Some(pair.1.len())
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    assert value_len == .Some(MAX_TOKEN_BYTES)
+
+    // #1362 / #1736: PI target is stored in temp_buffer (u32 cps), byte-capped.
+    let tok = Tokenizer.from_str_input(
+        "<?${"x".repeat(MAX_TOKEN_BYTES + 4096)}?>",
+        TokenizerConfig.default(),
+    )
+    tok.run()
+    let target_len: Option<u64> = .None
+    for token in tok.tokens.view_of() {
+        match token {
+            .ProcessingInstruction { target, .. } => {
+                if target_len.is_none() {
+                    target_len = .Some(target.len())
+                }
+            }
+            _ => {}
+        }
+    }
+    assert target_len == .Some(MAX_TOKEN_BYTES / 4)
+    assert tok.token_bytes_dropped > 0
+}
+
+test "robustness tokenizer: active formatting list is bounded" {
+    // #643
+    let input = ""
+    for index in 0..20000u64 {
+        input.push("<b id=${index}>")
+    }
+    input.push("text")
+
+    let outcome = parse_document_with_options(input, false, ParseOptions.DEFAULT)
+    assert outcome.limit_violations.formatting_dropped > 0
+}
+
+test "robustness tokenizer: pi data byte cap holds with multibyte characters" {
+    // #1738
+    let cap: u64 = 1 << 20
+    let source = "<?target ${"é".repeat(cap)}?>"
+    let tok = Tokenizer.from_str_input(source, TokenizerConfig.default())
+    tok.run()
+    let data_len: Option<u64> = .None
+    for token in tok.tokens.view_of() {
+        match token {
+            .ProcessingInstruction { data, .. } => {
+                if data_len.is_none() {
+                    data_len = .Some(data.len())
+                }
+            }
+            _ => {}
+        }
+    }
+    assert data_len.is_some()
+    assert (data_len ?? cap + 1) <= cap
+}
+
+test "robustness tokenizer: non void self closing tag reports a parse error" {
+    // #1735
+    let tok = Tokenizer.from_str_input("<div/><span></span>", TokenizerConfig.default())
+    tok.run()
+    let found = false
+    for e in tok.errors.view_of() {
+        if e.code == ParseErrorCode.NonVoidHtmlElementStartTagWithTrailingSolidus {
+            found = true
+        }
+    }
+    assert found
+}

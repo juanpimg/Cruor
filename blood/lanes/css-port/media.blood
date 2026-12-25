@@ -1,0 +1,288 @@
+namespace cruor_css
+
+// CSS Media Queries Level 3/4 (subset): types, evaluation and equality.
+// Ported from crates/css/src/media.rs and media/chunk1.rs.
+//
+// Blood redesign: the oracle keeps a thread-local color scheme plus a global
+// atomic override (`set_global_color_scheme` / `with_color_scheme`). Blood has
+// no process-wide mutable state, so the override is an explicit
+// `Option<ColorScheme>` parameter of `current_color_scheme` (NOTES.md).
+
+// Environment used to evaluate media queries. `viewport` is `None` by
+// default, which makes width/height/orientation features evaluate to false.
+@derive(Copy, Eq)
+pub enum ColorScheme {
+    Light,
+    Dark,
+}
+
+pub fn ColorScheme.default() -> ColorScheme { .Light }
+
+pub fn ColorScheme.parse(value: str) -> Option<ColorScheme> {
+    let v = to_ascii_lowercase(value.trim())
+    if v == "light" {
+        .Some(.Light)
+    } else if v == "dark" {
+        .Some(.Dark)
+    } else if v == "light dark" || v == "dark light" {
+        .Some(.Light) // default light; OS preference not tracked
+    } else {
+        .None
+    }
+}
+
+// Explicit replacement for the oracle's thread-local/global color scheme
+// accessors (Blood has no global mutable state).
+pub fn current_color_scheme(global_override: Option<ColorScheme>, local: ColorScheme) -> ColorScheme {
+    match global_override {
+        .Some(scheme) => scheme,
+        .None => local,
+    }
+}
+
+pub struct MediaContext {
+    // Viewport size in CSS pixels, if known.
+    pub viewport: Option<(f32, f32)>,
+    // Device resolution in dppx (dots per px).
+    pub resolution: f32,
+    // `true` for the `screen` medium, `false` for `print`.
+    pub screen: bool,
+    // Preferred color scheme.
+    pub color_scheme: ColorScheme,
+    // Whether the user prefers reduced motion.
+    pub reduced_motion: bool,
+}
+
+pub fn MediaContext.default() -> MediaContext {
+    MediaContext {
+        viewport: .None,
+        resolution: 1.0,
+        screen: true,
+        color_scheme: .Light,
+        reduced_motion: false,
+    }
+}
+
+// Creates a screen medium with a known viewport size.
+pub fn MediaContext.with_viewport(width: f32, height: f32) -> MediaContext {
+    MediaContext {
+        viewport: .Some((width, height)),
+        resolution: 1.0,
+        screen: true,
+        color_scheme: .Light,
+        reduced_motion: false,
+    }
+}
+
+// Media type targeted by a query.
+pub enum MediaType {
+    All,
+    Screen,
+    Print,
+    // Any other syntactically valid media type; never matches in this engine.
+    Other(str),
+}
+
+// Qualifier preceding the media type.
+@derive(Copy, Eq)
+pub enum MediaQualifier {
+    Not,
+    Only,
+}
+
+// Orientation values.
+@derive(Copy, Eq)
+pub enum Orientation {
+    Portrait,
+    Landscape,
+}
+
+// A single media feature (`(min-width: 600px)`, `(orientation: landscape)`, ...).
+@derive(Copy)
+pub enum MediaFeature {
+    MinWidth(f32),
+    MaxWidth(f32),
+    Width(f32),
+    MinHeight(f32),
+    MaxHeight(f32),
+    Height(f32),
+    // Strict range syntax `(width > <length>)` (Media Queries 4 section 4.2).
+    WidthGreaterThan(f32),
+    WidthLessThan(f32),
+    HeightGreaterThan(f32),
+    HeightLessThan(f32),
+    Orientation(Orientation),
+    PrefersColorScheme(ColorScheme),
+    PrefersReducedMotion(bool),
+    // Device resolution in dppx (Media Queries 4 section 5.1).
+    Resolution(f32),
+    MinResolution(f32),
+    MaxResolution(f32),
+    // A valid feature this engine does not model; always evaluates to false.
+    Unsupported,
+}
+
+// Evaluates this feature against `context` (viewport in CSS px).
+pub fn MediaFeature.evaluate(f: MediaFeature, context: MediaContext) -> bool {
+    // #1756: user-preference features describe the host environment, not the
+    // viewport, so they are evaluated even when the viewport is unknown.
+    match f {
+        .PrefersColorScheme(scheme) => return scheme == context.color_scheme,
+        .PrefersReducedMotion(value) => return value == context.reduced_motion,
+        .Resolution(value) => return std.f32.abs(context.resolution - value) < 0.01,
+        .MinResolution(value) => return context.resolution >= value,
+        .MaxResolution(value) => return context.resolution <= value,
+        .Unsupported => return false,
+        _ => {}
+    }
+    let .Some((width, height)) = context.viewport else { return false }
+    match f {
+        .MinWidth(value) => width >= value,
+        .MaxWidth(value) => width <= value,
+        .Width(value) => std.f32.abs(width - value) < 0.5,
+        .WidthGreaterThan(value) => width > value,
+        .WidthLessThan(value) => width < value,
+        .MinHeight(value) => height >= value,
+        .MaxHeight(value) => height <= value,
+        .Height(value) => std.f32.abs(height - value) < 0.5,
+        .HeightGreaterThan(value) => height > value,
+        .HeightLessThan(value) => height < value,
+        .Orientation(.Portrait) => height >= width,
+        .Orientation(.Landscape) => width > height,
+        _ => false,
+    }
+}
+
+// Boolean combination of media conditions.
+pub enum MediaCondition {
+    Feature(MediaFeature),
+    Not(Box<MediaCondition>),
+    And(Box<MediaCondition>, Box<MediaCondition>),
+    Or(Box<MediaCondition>, Box<MediaCondition>),
+}
+
+// Evaluates this condition against `context`.
+pub fn MediaCondition.evaluate(c: MediaCondition, context: MediaContext) -> bool {
+    match c {
+        .Feature(feature) => MediaFeature.evaluate(feature, context),
+        .Not(condition) => !MediaCondition.evaluate(condition.get(), context),
+        .And(left, right) =>
+            MediaCondition.evaluate(left.get(), context)
+                && MediaCondition.evaluate(right.get(), context),
+        .Or(left, right) =>
+            MediaCondition.evaluate(left.get(), context)
+                || MediaCondition.evaluate(right.get(), context),
+    }
+}
+
+// One media query: `[not | only]? <media-type> [and <condition>]?` or a condition alone.
+pub struct MediaQuery {
+    // `not` / `only`, if any.
+    pub qualifier: Option<MediaQualifier>,
+    // Media type; `None` for a condition-only query (implicit `all`).
+    pub media_type: Option<MediaType>,
+    // The condition part (`and <condition>` after a type, or the whole condition).
+    pub condition: Option<MediaCondition>,
+}
+
+// A query that never matches (used for invalid entries in a forgiving list).
+pub fn MediaQuery.never() -> MediaQuery {
+    MediaQuery { qualifier: .Some(.Not), media_type: .Some(.All), condition: .None }
+}
+
+// Evaluates this query against `context`.
+pub fn MediaQuery.matches(m: MediaQuery, context: MediaContext) -> bool {
+    let media_type_matches = match m.media_type {
+        .None => true,
+        .Some(.All) => true,
+        .Some(.Screen) => context.screen,
+        .Some(.Print) => !context.screen,
+        .Some(.Other(_)) => false,
+    }
+    let condition_matches = match m.condition {
+        .None => true,
+        .Some(condition) => MediaCondition.evaluate(condition, context),
+    }
+    let matched = media_type_matches && condition_matches
+    match m.qualifier {
+        .Some(.Not) => !matched,
+        _ => matched,
+    }
+}
+
+// A comma-separated media query list.
+pub struct MediaQueryList {
+    pub queries: Vec<MediaQuery>,
+}
+
+pub fn MediaQueryList.default() -> MediaQueryList {
+    MediaQueryList { queries: [] }
+}
+
+// Whether the list is empty (an empty list matches every context).
+pub fn MediaQueryList.is_empty(list: MediaQueryList) -> bool {
+    list.queries.is_empty()
+}
+
+// Evaluates a media query list against a media context: an empty list
+// matches; a list matches when any of its queries matches.
+pub fn evaluate_media(query_list: MediaQueryList, context: MediaContext) -> bool {
+    if query_list.queries.is_empty() {
+        return true
+    }
+    for query in query_list.queries {
+        if MediaQuery.matches(query, context) {
+            return true
+        }
+    }
+    false
+}
+
+// ---------- equality (the oracle derives PartialEq; f32 is not Eq) ----------
+
+pub fn MediaType.equals(a: MediaType, b: MediaType) -> bool {
+    match (a, b) {
+        (.All, .All) => true,
+        (.Screen, .Screen) => true,
+        (.Print, .Print) => true,
+        (.Other(x), .Other(y)) => x == y,
+        _ => false,
+    }
+}
+
+pub fn MediaFeature.equals(a: MediaFeature, b: MediaFeature) -> bool {
+    match (a, b) {
+        (.MinWidth(x), .MinWidth(y)) => x == y,
+        (.MaxWidth(x), .MaxWidth(y)) => x == y,
+        (.Width(x), .Width(y)) => x == y,
+        (.MinHeight(x), .MinHeight(y)) => x == y,
+        (.MaxHeight(x), .MaxHeight(y)) => x == y,
+        (.Height(x), .Height(y)) => x == y,
+        (.WidthGreaterThan(x), .WidthGreaterThan(y)) => x == y,
+        (.WidthLessThan(x), .WidthLessThan(y)) => x == y,
+        (.HeightGreaterThan(x), .HeightGreaterThan(y)) => x == y,
+        (.HeightLessThan(x), .HeightLessThan(y)) => x == y,
+        (.Orientation(x), .Orientation(y)) => x == y,
+        (.PrefersColorScheme(x), .PrefersColorScheme(y)) => x == y,
+        (.PrefersReducedMotion(x), .PrefersReducedMotion(y)) => x == y,
+        (.Resolution(x), .Resolution(y)) => x == y,
+        (.MinResolution(x), .MinResolution(y)) => x == y,
+        (.MaxResolution(x), .MaxResolution(y)) => x == y,
+        (.Unsupported, .Unsupported) => true,
+        _ => false,
+    }
+}
+
+pub fn MediaCondition.equals(a: MediaCondition, b: MediaCondition) -> bool {
+    match (a, b) {
+        (.Feature(x), .Feature(y)) => MediaFeature.equals(x, y),
+        (.Not(x), .Not(y)) => MediaCondition.equals(x.get(), y.get()),
+        (.And(a1, b1), .And(a2, b2)) =>
+            MediaCondition.equals(a1.get(), a2.get())
+                && MediaCondition.equals(b1.get(), b2.get()),
+        (.Or(a1, b1), .Or(a2, b2)) =>
+            MediaCondition.equals(a1.get(), a2.get())
+                && MediaCondition.equals(b1.get(), b2.get()),
+        _ => false,
+    }
+}

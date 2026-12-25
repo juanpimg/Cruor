@@ -17,17 +17,17 @@ The vendored subset is deliberately small. To run the **full** upstream tree ins
 
 ```sh
 git clone https://github.com/tc39/test262.git /path/to/test262
-export MEGI_TEST262_ROOT=/path/to/test262
-cargo run -p megi-test-harness -- --test262-full
-cargo run -p megi-test-harness -- --test262 --test262-filter language/expressions/addition
+export CRUOR_TEST262_ROOT=/path/to/test262
+cargo run -p cruor-test-harness -- --test262-full
+cargo run -p cruor-test-harness -- --test262 --test262-filter language/expressions/addition
 ```
 
-Without `MEGI_TEST262_ROOT` the harness runs the vendored `tree/`; an explicit
+Without `CRUOR_TEST262_ROOT` the harness runs the vendored `tree/`; an explicit
 `--test262-root <dir>` overrides both.
 
 ## Harness behaviour
 
-Each case runs in a fresh Boa realm with a per-case budget. The frontmatter drives:
+Each case runs in a fresh realm with a per-case budget. The frontmatter drives:
 
 - `flags: [module]` → ES module evaluation (relative imports resolve against the test
   directory); `raw` → no harness includes and a single run; `noStrict`/`onlyStrict` →

@@ -1,0 +1,133 @@
+namespace cruor_webview
+
+// Fetching a resource the page points at so the shell can save it.
+//
+// Ported from crates/webview/src/download.rs. The shell decides *when*
+// something is a download; this module turns a URL into a request and turns
+// fetched bytes into a `Download`. The transfer itself (ResourceLoader) is the
+// adapter seam: this lane has no network or file services (NOTES.md).
+//
+// The suggested name comes from the final URL after redirects: names are
+// reduced to `[A-Za-z0-9._-]`, an empty result becomes `descarga`, and the
+// size cap keeps a hostile link from exhausting memory.
+
+// Largest payload a single download may carry (64 MiB; Rust declares usize).
+pub const MAX_DOWNLOAD_BYTES: u64 = 64 * 1024 * 1024
+
+// A fetched resource ready to be written to disk.
+@derive(Eq)
+pub struct Download {
+    pub url: str
+    pub name: str
+    pub content_type: str
+    pub bytes: Vec<u8>
+}
+
+// What the loader returned for a request.
+@derive(Eq)
+pub struct FetchedResource {
+    pub url: Url
+    pub content_type: str
+    pub bytes: Vec<u8>
+}
+
+pub fn FetchedResource.new(url: Url, content_type: str, bytes: Vec<u8>) -> FetchedResource {
+    FetchedResource { url, content_type: content_type.clone(), bytes }
+}
+
+// Why a download could not be planned or built.
+pub enum DownloadError {
+    UnsupportedScheme(str),
+    TooLarge { size: u64, limit: u64 },
+}
+
+// Same messages as the oracle's `String` errors.
+pub fn DownloadError.describe(e: DownloadError) -> str {
+    match e {
+        .UnsupportedScheme(scheme) => "$scheme no se puede descargar",
+        .TooLarge { size, limit } => "el recurso ocupa $size bytes, más del límite de $limit",
+    }
+}
+
+// A transfer the shell can execute.
+@derive(Eq)
+pub struct FetchRequest {
+    pub url: Url
+    pub allow_file: bool
+    pub name: str
+}
+
+// Only http, https and file URLs are fetched (same as the oracle).
+pub fn FetchRequest.plan(url: Url) -> Result<FetchRequest, DownloadError> {
+    match Url.scheme(url) {
+        .Http | .Https | .File => {}
+        other => return .Err(.UnsupportedScheme(Scheme.as_str(other))),
+    }
+    .Ok(FetchRequest {
+        allow_file: Url.is_file(url),
+        name: suggested_name(url),
+        url,
+    })
+}
+
+// Bounds and names a loader result.
+pub fn FetchRequest.finish(
+    request: FetchRequest,
+    resource: FetchedResource,
+) -> Result<Download, DownloadError> {
+    let size = resource.bytes.len()
+    if size > MAX_DOWNLOAD_BYTES {
+        return .Err(.TooLarge { size, limit: MAX_DOWNLOAD_BYTES })
+    }
+    let _ = request
+    .Ok(Download {
+        url: Url.as_str(resource.url),
+        name: suggested_name(resource.url),
+        content_type: resource.content_type.clone(),
+        bytes: resource.bytes.clone(),
+    })
+}
+
+// File name to offer for `url`: the last non-empty path segment, sanitised,
+// trimmed of leading/trailing dots and dashes, or "descarga".
+pub fn suggested_name(url: Url) -> str {
+    let path = percent_decode(Url.path(url))
+    let segments = path.split("/")
+    let last = ""
+    let i = segments.len()
+    while i > 0 {
+        i -= 1
+        if segments[i].len() > 0 {
+            last = segments[i].clone()
+            break
+        }
+    }
+    let cleaned = ""
+    for c in last.chars() {
+        let keep = (c >= 'a' && c <= 'z')
+            || (c >= 'A' && c <= 'Z')
+            || (c >= '0' && c <= '9')
+            || c == '.'
+            || c == '_'
+            || c == '-'
+        if keep {
+            cleaned.push(std.text.from_scalar(c))
+        } else {
+            cleaned.push("-")
+        }
+    }
+    let start: u64 = 0
+    let end = cleaned.len()
+    loop {
+        if start >= end { break }
+        let b = cleaned.byte(start)
+        if b == '.' || b == '-' { start += 1 } else { break }
+    }
+    loop {
+        if end <= start { break }
+        let b = cleaned.byte(end - 1)
+        if b == '.' || b == '-' { end -= 1 } else { break }
+    }
+    let trimmed = cleaned[start..end].clone()
+    if trimmed.len() == 0 { "descarga" } else { trimmed }
+}

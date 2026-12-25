@@ -1,0 +1,308 @@
+namespace cruor_core
+
+// Subtree cloning and slot-releasing removal operations.
+// Ported from crates/core/src/clone.rs.
+
+// Counts the nodes in the subtree rooted at `node_id` (including itself and
+// any `<template>` inert contents), bounded by MAX_CLONE_NODES + 1 and guarded
+// against cyclic links.
+pub fn Document.subtree_size(d: Document, node_id: NodeId) -> u64 {
+    let count = 0
+    let stack: Vec<NodeId> = [node_id]
+    let seen = Set.new<NodeId>()
+    let max_nodes = d.nodes.len()
+    loop {
+        let id = match stack.try_pop() {
+            .Some(id) => id,
+            .None => break,
+        }
+        if !seen.insert(id) {
+            continue
+        }
+        count = sat_add(count, 1)
+        if count > MAX_CLONE_NODES || count > max_nodes {
+            return count
+        }
+        let child = Document.first_child_of(d, id)
+        let steps: u64 = 0
+        loop {
+            let child_id = match child {
+                .Some(child_id) => child_id,
+                .None => break,
+            }
+            steps += 1
+            if steps > max_nodes {
+                break
+            }
+            stack.push(child_id)
+            child = Document.next_sibling_of(d, child_id)
+        }
+        // Template contents are part of the cloned subtree.
+        match Document.template_contents_of(d, id) {
+            .Some(contents) => stack.push(contents),
+            .None => {}
+        }
+    }
+    count
+}
+
+// Clones `node_id`; `deep` also clones the descendants (up to MAX_CLONE_NODES).
+// `<template>` elements always get their own empty inert fragment.
+pub fn Document.clone_node(mut d: Document, node_id: NodeId, deep: bool) -> Option<NodeId> {
+    let budget = d.free_slots() + sat_sub(MAX_SLOTS, d.allocated())
+    Document.clone_node_with_budget(mut d, node_id, deep, budget)
+}
+
+// Same as `clone_node` with an explicit slot budget (Rust keeps this private;
+// Blood tests call it directly instead of materializing a full arena).
+pub fn Document.clone_node_with_budget(
+    mut d: Document,
+    node_id: NodeId,
+    deep: bool,
+    budget: u64,
+) -> Option<NodeId> {
+    // Guard against stale/foreign handles (issue #676).
+    if Document.slot_of(d, node_id) is .None {
+        return .None
+    }
+    // WHATWG DOM §4.4: a Document is the root of its own tree and cannot be
+    // cloned into the arena that already owns it.
+    match d.nodes[node_id.index()].kind {
+        .Document => return .None,
+        _ => {}
+    }
+    // #2299: a clone needs one slot, or two for an HTML <template>.
+    let required_slots = if Document.clone_needs_contents_slot(d, node_id) { 2 } else { 1 }
+    if budget < required_slots {
+        return .None
+    }
+    // Bound clone amplification (#678 / #1111).
+    let deep = deep && Document.subtree_size(d, node_id) <= min_u64(MAX_CLONE_NODES, budget)
+    let cloned_root = Document.clone_node_shallow(mut d, node_id)
+    if !deep {
+        return .Some(cloned_root)
+    }
+    let allocated: u64 = 1
+    let stack: Vec<(NodeId, NodeId)> = []
+    match Document.template_contents_pair(d, node_id, cloned_root) {
+        .Some(pair) => {
+            allocated += 1
+            stack.push(pair)
+        }
+        .None => {}
+    }
+    stack.push((node_id, cloned_root))
+    let max_steps = d.nodes.len()
+    loop {
+        let frame = match stack.try_pop() {
+            .Some(frame) => frame,
+            .None => break,
+        }
+        let source_id = frame.0
+        let clone_id = frame.1
+        let curr = Document.first_child_of(d, source_id)
+        let steps: u64 = 0
+        loop {
+            let child_id = match curr {
+                .Some(child_id) => child_id,
+                .None => break,
+            }
+            steps += 1
+            if steps > max_steps || allocated >= MAX_CLONE_NODES {
+                break
+            }
+            let next = Document.next_sibling_of(d, child_id)
+            let cloned_child = Document.clone_node_shallow(mut d, child_id)
+            allocated += 1
+            let _ = Document.append_child(mut d, clone_id, cloned_child)
+            match Document.template_contents_pair(d, child_id, cloned_child) {
+                .Some(pair) => {
+                    allocated += 1
+                    stack.push(pair)
+                }
+                .None => {}
+            }
+            stack.push((child_id, cloned_child))
+            curr = next
+        }
+    }
+    .Some(cloned_root)
+}
+
+// True when cloning `node_id` also allocates a fresh inert contents fragment.
+pub fn Document.clone_needs_contents_slot(d: Document, node_id: NodeId) -> bool {
+    match Document.kind_of(d, node_id) {
+        .Some(kind) => match kind {
+            .Element(el) => el.r#namespace == Namespace.Html && el.local_name == "template",
+            _ => false,
+        },
+        .None => false,
+    }
+}
+
+// Allocates a shallow clone (no children). HTML `<template>` elements get a
+// freshly allocated empty fragment instead of aliasing the original's.
+pub fn Document.clone_node_shallow(mut d: Document, node_id: NodeId) -> NodeId {
+    let kind = match Document.kind_of(d, node_id) {
+        .Some(kind) => kind,
+        .None => NodeKind.Document,
+    }
+    let cloned_id = d.create_node(move kind)
+    if Document.clone_needs_contents_slot(d, node_id) {
+        let fragment_id = d.create_node(move NodeKind.DocumentFragment)
+        Document.set_template_contents(mut d, cloned_id, .Some(fragment_id))
+    }
+    cloned_id
+}
+
+// (source template contents, clone template contents) when both are HTML
+// `<template>` elements with allocated contents.
+pub fn Document.template_contents_pair(
+    d: Document,
+    source: NodeId,
+    clone: NodeId,
+) -> Option<(NodeId, NodeId)> {
+    let source_contents = match Document.template_contents_of(d, source) {
+        .Some(contents) => contents,
+        .None => return .None,
+    }
+    let clone_contents = match Document.template_contents_of(d, clone) {
+        .Some(contents) => contents,
+        .None => return .None,
+    }
+    .Some((source_contents, clone_contents))
+}
+
+// Removes a single node from the tree and frees its arena slot.
+// - children are re-attached in order where the node was;
+// - an HTML `<template>`'s inert contents are freed too;
+// - the slot goes to the free list and its generation is bumped;
+// - the document root cannot be removed (returns false).
+pub fn Document.remove_node(mut d: Document, node_id: NodeId) -> bool {
+    let slot = match Document.slot_of(d, node_id) {
+        .Some(slot) => slot,
+        .None => return false,
+    }
+    if slot == Document.root(d).index() {
+        return false
+    }
+    let parent = d.nodes[slot].parent
+    let next_sibling = d.nodes[slot].next_sibling
+    // Free a <template>'s inert contents (not reachable through the child chain).
+    match Document.template_contents_of(d, node_id) {
+        .Some(fragment) => {
+            let _ = Document.remove_subtree(mut d, fragment)
+        }
+        .None => {}
+    }
+    let max_steps = d.nodes.len()
+    let steps: u64 = 0
+    let seen = Set.new<NodeId>()
+    let child = d.nodes[slot].first_child
+    loop {
+        let child_id = match child {
+            .Some(child_id) => child_id,
+            .None => break,
+        }
+        steps += 1
+        if child_id == node_id || steps > max_steps || (steps > 32 && !seen.insert(child_id)) {
+            break
+        }
+        let next = Document.next_sibling_of(d, child_id)
+        match parent {
+            .Some(parent_id) => match next_sibling {
+                .Some(anchor) => {
+                    if Document.owns(d, anchor) {
+                        let _ = Document.insert_before(mut d, anchor, child_id)
+                    } else {
+                        let _ = Document.append_child(mut d, parent_id, child_id)
+                    }
+                }
+                .None => {
+                    let _ = Document.append_child(mut d, parent_id, child_id)
+                }
+            },
+            .None => {
+                Document.detach(mut d, child_id)
+            }
+        }
+        child = next
+    }
+    Document.detach(mut d, node_id)
+    let slot = match Document.slot_of(d, node_id) {
+        .Some(slot) => slot,
+        .None => {
+            assert false
+            0u64
+        }
+    }
+    d.nodes[slot].first_child = .None
+    d.nodes[slot].last_child = .None
+    Document.free_slot(mut d, slot)
+    true
+}
+
+// Removes `node_id` and its whole subtree, freeing every slot. Returns the
+// number of freed slots (0 when invalid/stale/foreign or the root).
+pub fn Document.remove_subtree(mut d: Document, node_id: NodeId) -> u64 {
+    let slot = match Document.slot_of(d, node_id) {
+        .Some(slot) => slot,
+        .None => return 0,
+    }
+    if slot == Document.root(d).index() {
+        return 0
+    }
+    Document.detach(mut d, node_id)
+    // Collect the subtree iteratively (arbitrarily deep DOMs are safe).
+    let pending: Vec<NodeId> = [node_id]
+    let to_free: Vec<NodeId> = []
+    loop {
+        let current = match pending.try_pop() {
+            .Some(current) => current,
+            .None => break,
+        }
+        let current_slot = match Document.slot_of(d, current) {
+            .Some(current_slot) => current_slot,
+            .None => continue,
+        }
+        to_free.push(current)
+        // Bound the sibling walk against a cyclic chain in a corrupted arena.
+        let max_steps = d.nodes.len()
+        let steps: u64 = 0
+        let child = d.nodes[current_slot].first_child
+        loop {
+            let child_id = match child {
+                .Some(child_id) => child_id,
+                .None => break,
+            }
+            steps += 1
+            if steps > max_steps || to_free.len() + pending.len() > max_steps * 2 {
+                break
+            }
+            let next = Document.next_sibling_of(d, child_id)
+            pending.push(child_id)
+            child = next
+        }
+        match Document.template_contents_of(d, current) {
+            .Some(fragment) => pending.push(fragment),
+            .None => {}
+        }
+        if to_free.len() > d.nodes.len() {
+            break
+        }
+    }
+    let freed = 0
+    for node in to_free {
+        let slot = match Document.slot_of(d, node) {
+            .Some(slot) => slot,
+            .None => continue,
+        }
+        // Defensive: the root must never be freed.
+        if slot == Document.root(d).index() {
+            continue
+        }
+        Document.free_slot(mut d, slot)
+        freed += 1
+    }
+    freed
+}

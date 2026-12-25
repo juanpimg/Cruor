@@ -1,0 +1,194 @@
+namespace js
+
+// Regular expressions, part 3: the backtracking matcher.
+//
+// The program is a graph of nodes with explicit continuations. Split pushes a
+// choice point (with a snapshot of the capture slots); on failure the loop
+// pops it. A step budget bounds pathological patterns instead of hanging.
+
+pub const MAX_REGEX_STEPS: u64 = 200000
+
+struct ReFrame {
+    pc: u64,
+    pos: u64,
+    caps: Vec<Option<u64>>,
+}
+
+fn is_word_unit(u: u16) -> bool {
+    (u >= 48 && u <= 57) || (u >= 65 && u <= 90) || (u >= 97 && u <= 122) || u == 95
+}
+
+fn unit_eq(a: u32, b: u32, ignore_case: bool) -> bool {
+    if a == b {
+        return true
+    }
+    if ignore_case {
+        ascii_lower_unit(a) == ascii_lower_unit(b)
+    } else {
+        false
+    }
+}
+
+// Match `re` in `tape` (UTF-16 units) starting exactly at `start`.
+pub fn regex_exec_at(re: Regex, tape: Vec<u16>, start: u64) -> Option<Vec<Option<u64>>> {
+    let caps: Vec<Option<u64>> = []
+    let nslots = (re.ngroups + 1) * 2
+    let i = 0
+    while i < nslots {
+        caps.push(Option.None)
+        i += 1
+    }
+    let stack: Vec<ReFrame> = []
+    let pc: u64 = re.entry
+    let pos = start
+    let steps: u64 = 0
+    let ignore_case = (re.flags & RE_FLAG_I) != 0
+    let multiline = (re.flags & RE_FLAG_M) != 0
+    while steps < MAX_REGEX_STEPS {
+        steps += 1
+        let failed = false
+        match re.nodes[pc] {
+            .Char(c, next) => {
+                if pos < tape.len() && unit_eq(tape[pos].to_u32(), c, ignore_case) {
+                    pos += 1
+                    pc = next
+                } else {
+                    failed = true
+                }
+            },
+            .Any(next) => {
+                if pos < tape.len() {
+                    pos += 1
+                    pc = next
+                } else {
+                    failed = true
+                }
+            },
+            .Class(id, next) => {
+                if pos < tape.len() && re.classes[id].matches(tape[pos].to_u32(), ignore_case) {
+                    pos += 1
+                    pc = next
+                } else {
+                    failed = true
+                }
+            },
+            .Start(next) => {
+                if pos == 0 || (multiline && tape[pos - 1] == 10) {
+                    pc = next
+                } else {
+                    failed = true
+                }
+            },
+            .End(next) => {
+                if pos == tape.len() || (multiline && pos < tape.len() && tape[pos] == 10) {
+                    pc = next
+                } else {
+                    failed = true
+                }
+            },
+            .WordB(next, negate) => {
+                let before = pos > 0 && is_word_unit(tape[pos - 1])
+                let after = pos < tape.len() && is_word_unit(tape[pos])
+                let boundary = before != after
+                if boundary == negate {
+                    failed = true
+                } else {
+                    pc = next
+                }
+            },
+            .Save(slot, next) => {
+                caps[slot] = Option.Some(pos)
+                pc = next
+            },
+            .Split(sp) => {
+                let pair = re.splits[sp]
+                stack.push(ReFrame { pc: pair.1, pos, caps: caps.clone() })
+                pc = pair.0
+            },
+            .Match => return Option.Some(caps),
+        }
+        if failed {
+            let top: Option<ReFrame> = try {
+                Option.Some(stack.pop()?)
+            } catch {
+                std.NotFound { .. } => Option.None,
+            }
+            match top {
+                .Some(f) => {
+                    pc = f.pc
+                    pos = f.pos
+                    caps = f.caps
+                },
+                .None => return Option.None,
+            }
+        }
+    }
+    Option.None
+}
+
+// First match at or after `from` (an unanchored search).
+pub fn regex_exec_from(re: Regex, tape: Vec<u16>, from: u64) -> Option<Vec<Option<u64>>> {
+    let at = from
+    while at <= tape.len() {
+        match regex_exec_at(re, tape, at) {
+            .Some(c) => return Option.Some(c),
+            .None => {},
+        }
+        at += 1
+    }
+    Option.None
+}
+
+// Every match, left to right, with the empty-match rule: after an empty match
+// the search resumes one unit later so global loops terminate.
+pub fn regex_search_all(re: Regex, tape: Vec<u16>) -> Vec<Vec<Option<u64>>> {
+    let out: Vec<Vec<Option<u64>>> = []
+    let at = 0
+    let guard: u64 = 0
+    while at <= tape.len() && guard < 100000 {
+        match regex_exec_from(re, tape, at) {
+            .Some(c) => {
+                let a = match c[0] {
+                    .Some(x) => x,
+                    .None => at,
+                }
+                let b = match c[1] {
+                    .Some(x) => x,
+                    .None => a,
+                }
+                out.push(c)
+                if b == a {
+                    at = a + 1
+                } else {
+                    at = b
+                }
+            },
+            .None => break,
+        }
+    }
+    out
+}
+
+// Text of capture group `group` for a match, if it participated.
+pub fn regex_match_text(tape: Vec<u16>, caps: Vec<Option<u64>>, group: u64) -> Option<str> {
+    let slot = group * 2
+    if slot + 1 >= caps.len() {
+        return Option.None
+    }
+    match (caps[slot], caps[slot + 1]) {
+        (.Some(a), .Some(b)) => {
+            if a <= b && b <= tape.len() {
+                let units: Vec<u16> = []
+                let i = a
+                while i < b {
+                    units.push(tape[i])
+                    i += 1
+                }
+                Option.Some(from_utf16(units))
+            } else {
+                Option.None
+            }
+        },
+        _ => Option.None,
+    }
+}

@@ -1,0 +1,336 @@
+namespace cruor_css
+
+// Recursive-descent parser for CSS calc(), min(), max() and clamp().
+// Ported from crates/css/src/calc/parser.rs.
+//
+// Blood redesign: the oracle borrows `&[u8]`; Blood's Parser owns the text
+// (`str`) and indexes bytes, and `usize` becomes `u64`.
+
+// A parsed calc() operand: pixel and percentage components.
+@derive(Copy)
+pub struct Quantity {
+    pub px: f32,
+    pub percent: f32,
+    // true for a plain number (usable as a * / factor).
+    pub unitless: bool,
+}
+
+pub fn Quantity.number(value: f32) -> Quantity {
+    Quantity { px: value, percent: 0.0, unitless: true }
+}
+
+pub fn is_ascii_whitespace_byte(b: u8) -> bool {
+    b == ' ' || b == '\t' || b == '\n' || b == '\r' || b == 0x0c
+}
+
+// Whether the ASCII prefix at byte `start` equals `prefix`, case-insensitively.
+pub fn region_eq_ignore_ascii_case(s: str, start: u64, prefix: str) -> bool {
+    if start + prefix.len() > s.len() {
+        return false
+    }
+    for i in 0..prefix.len() {
+        if ascii_lower(s.byte(start + i).to_u32()) != ascii_lower(prefix.byte(i).to_u32()) {
+            return false
+        }
+    }
+    true
+}
+
+pub struct Parser {
+    pub text: str,
+    pub position: u64,
+    pub context: CalcContext,
+    pub depth: u64,
+}
+
+pub fn Parser.new(text: str, context: CalcContext) -> Parser {
+    Parser { text: text.clone(), position: 0, context, depth: 0 }
+}
+
+pub fn Parser.skip_whitespace(mut p: Parser) {
+    while p.position < p.text.len() && is_ascii_whitespace_byte(p.text.byte(p.position)) {
+        p.position += 1
+    }
+}
+
+pub fn Parser.peek(p: Parser) -> Option<u8> {
+    if p.position < p.text.len() { .Some(p.text.byte(p.position)) } else { .None }
+}
+
+pub fn Parser.expression(mut p: Parser) -> Option<Quantity> {
+    let value = Parser.term(mut p)?
+    loop {
+        Parser.skip_whitespace(mut p)
+        match Parser.peek(p) {
+            .Some(b) if b == '+' => {
+                p.position += 1
+                let right = Parser.term(mut p)?
+                value = Quantity {
+                    px: value.px + right.px,
+                    percent: value.percent + right.percent,
+                    unitless: false,
+                }
+            }
+            .Some(b) if b == '-' => {
+                p.position += 1
+                let right = Parser.term(mut p)?
+                value = Quantity {
+                    px: value.px - right.px,
+                    percent: value.percent - right.percent,
+                    unitless: false,
+                }
+            }
+            _ => return .Some(value),
+        }
+    }
+}
+
+pub fn Parser.term(mut p: Parser) -> Option<Quantity> {
+    let value = Parser.factor(mut p)?
+    loop {
+        Parser.skip_whitespace(mut p)
+        match Parser.peek(p) {
+            .Some(b) if b == '*' => {
+                p.position += 1
+                let right = Parser.factor(mut p)?
+                value = multiply_quantities(value, right)?
+            }
+            .Some(b) if b == '/' => {
+                p.position += 1
+                let right = Parser.factor(mut p)?
+                if !right.unitless || right.px == 0.0 {
+                    return .None
+                }
+                value = Quantity {
+                    px: value.px / right.px,
+                    percent: value.percent / right.px,
+                    unitless: false,
+                }
+            }
+            _ => return .Some(value),
+        }
+    }
+}
+
+pub fn Parser.factor(mut p: Parser) -> Option<Quantity> {
+    Parser.skip_whitespace(mut p)
+    // Accumulate consecutive unary signs without recursion (#1128).
+    let negate = false
+    let saw_sign = false
+    while Parser.peek(p) is .Some(b) && (b == '-' || b == '+') {
+        if b == '-' {
+            negate = !negate
+        }
+        p.position += 1
+        Parser.skip_whitespace(mut p)
+        saw_sign = true
+    }
+    let next = match Parser.peek(p) {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    let value: Quantity = if next == '(' {
+        if p.depth >= 64 {
+            return .None
+        }
+        p.depth += 1
+        p.position += 1
+        let inner = Parser.expression(mut p)?
+        p.depth -= 1
+        Parser.skip_whitespace(mut p)
+        if Parser.peek(p) != .Some(')') {
+            return .None
+        }
+        p.position += 1
+        inner
+    } else if next == 'm' || next == 'M' || next == 'c' || next == 'C' {
+        match Parser.math_function(mut p)? {
+            .Some(v) => v,
+            .None => Parser.number(mut p)?,
+        }
+    } else {
+        Parser.number(mut p)?
+    }
+    if saw_sign && negate {
+        .Some(Quantity { px: -value.px, percent: -value.percent, unitless: value.unitless })
+    } else {
+        .Some(value)
+    }
+}
+
+// Parses math functions calc(), min(), max() and clamp() (#1928, #2172).
+// Returns Some(None) (leaving position untouched) when the upcoming token is
+// none of them, so the caller can fall through to the plain number path.
+pub fn Parser.math_function(mut p: Parser) -> Option<Option<Quantity>> {
+    let start = p.position
+    let name: str = if region_eq_ignore_ascii_case(p.text, start, "clamp") {
+        "clamp"
+    } else if region_eq_ignore_ascii_case(p.text, start, "calc") {
+        "calc"
+    } else if region_eq_ignore_ascii_case(p.text, start, "max") {
+        "max"
+    } else if region_eq_ignore_ascii_case(p.text, start, "min") {
+        "min"
+    } else {
+        return .Some(.None)
+    }
+    let after_name = name.len()
+    // Require an opening parenthesis immediately after the function name.
+    let open = if start + after_name < p.text.len() { p.text.byte(start + after_name) } else { 0 }
+    if open != '(' {
+        return .Some(.None)
+    }
+    if p.depth >= 64 {
+        return .None
+    }
+    p.position = start + after_name + 1
+    p.depth += 1
+    if name == "calc" {
+        // CSS Values 4 section 10.1: a nested calc() takes one <calc-sum> argument.
+        Parser.skip_whitespace(mut p)
+        let value = Parser.expression(mut p)?
+        Parser.skip_whitespace(mut p)
+        if Parser.peek(p) != .Some(')') {
+            return .None
+        }
+        p.position += 1
+        p.depth -= 1
+        return .Some(.Some(value))
+    }
+    let args: Vec<Quantity> = []
+    loop {
+        Parser.skip_whitespace(mut p)
+        args.push(Parser.expression(mut p)?)
+        Parser.skip_whitespace(mut p)
+        match Parser.peek(p) {
+            .Some(b) if b == ',' => {
+                p.position += 1
+            }
+            .Some(b) if b == ')' => {
+                p.position += 1
+                break
+            }
+            _ => return .None,
+        }
+    }
+    p.depth -= 1
+    // CSS Values 4 section 11: min()/max() take two or more arguments; clamp() exactly three.
+    let arity_ok = if name == "clamp" { args.len() == 3 } else { args.len() >= 2 }
+    if !arity_ok {
+        return .None
+    }
+    for q in args {
+        if q.unitless || !q.px.is_finite() || !q.percent.is_finite() {
+            return .None
+        }
+    }
+    // Compare resolved magnitudes using viewport width as the percentage basis;
+    // the selected argument keeps its original units.
+    let basis = p.context.viewport_width
+    let selected: Quantity = if name == "min" {
+        let best = args[0]
+        for i in 1..args.len() {
+            if resolved(args[i], basis) < resolved(best, basis) {
+                best = args[i]
+            }
+        }
+        best
+    } else if name == "max" {
+        let best = args[0]
+        for i in 1..args.len() {
+            if resolved(args[i], basis) >= resolved(best, basis) {
+                best = args[i]
+            }
+        }
+        best
+    } else {
+        // clamp(MIN, VAL, MAX) == max(MIN, min(VAL, MAX)).
+        let low = args[0]
+        let value = args[1]
+        let high = args[2]
+        let inner = if resolved(value, basis) < resolved(high, basis) { value } else { high }
+        if resolved(inner, basis) > resolved(low, basis) { inner } else { low }
+    }
+    .Some(.Some(selected))
+}
+
+fn resolved(q: Quantity, basis: f32) -> f32 {
+    q.px + q.percent * basis / 100.0
+}
+
+pub fn Parser.number(mut p: Parser) -> Option<Quantity> {
+    Parser.skip_whitespace(mut p)
+    let start = p.position
+    while p.position < p.text.len() {
+        let b = p.text.byte(p.position)
+        if is_ascii_digit(b.to_u32()) || b == '.' {
+            p.position += 1
+        } else {
+            break
+        }
+    }
+    if start == p.position {
+        return .None
+    }
+    let slice = own_slice(p.text, start, p.position)
+    let number: f32 = match (try std.num.parse_f32(slice)) {
+        .Ok(v) => v,
+        .Err(_) => return .None,
+    }
+    // #1669: apply the same magnitude cap as Length.parse.
+    if !number.is_finite() || std.f32.abs(number) > MAX_LENGTH_MAGNITUDE {
+        return .None
+    }
+    let unit_start = p.position
+    while p.position < p.text.len() {
+        let b = p.text.byte(p.position)
+        if is_ascii_alphabetic(b.to_u32()) || b == '%' {
+            p.position += 1
+        } else {
+            break
+        }
+    }
+    let unit = to_ascii_lowercase(own_slice(p.text, unit_start, p.position))
+    if unit == "" {
+        .Some(Quantity.number(number))
+    } else if unit == "%" {
+        .Some(Quantity { px: 0.0, percent: number, unitless: false })
+    } else if unit == "px" {
+        .Some(Quantity { px: number, percent: 0.0, unitless: false })
+    } else if unit == "em" {
+        .Some(Quantity { px: number * p.context.font_size, percent: 0.0, unitless: false })
+    } else if unit == "rem" {
+        .Some(Quantity { px: number * p.context.root_font_size, percent: 0.0, unitless: false })
+    } else {
+        // #2325: calc() accepts the same unit set as Length.parse.
+        match unit_factor(
+            unit,
+            p.context.font_size,
+            p.context.root_font_size,
+            p.context.viewport_width,
+            p.context.viewport_height,
+        ) {
+            .Some(factor) =>
+                .Some(Quantity { px: number * factor, percent: 0.0, unitless: false }),
+            .None => .None,
+        }
+    }
+}
+
+pub fn multiply_quantities(left: Quantity, right: Quantity) -> Option<Quantity> {
+    if left.unitless {
+        return .Some(Quantity {
+            px: right.px * left.px,
+            percent: right.percent * left.px,
+            unitless: false,
+        })
+    }
+    if right.unitless {
+        return .Some(Quantity {
+            px: left.px * right.px,
+            percent: left.percent * right.px,
+            unitless: false,
+        })
+    }
+    .None
+}

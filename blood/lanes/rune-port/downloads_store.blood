@@ -1,0 +1,402 @@
+namespace cruor_rune
+
+// Persisted download history plus active in-memory transfers.
+pub struct Downloads {
+    entries: Vec<DownloadEntry>,
+    next_id: u64,
+}
+
+pub fn Downloads.default() -> Downloads {
+    Downloads { entries: [], next_id: 1 }
+}
+
+pub fn format_bytes(bytes: u64) -> str {
+    if bytes >= 1024 * 1024 {
+        let tenths = (bytes.to_f32() * 10.0 / (1024.0 * 1024.0)).round().to_u64()
+        let whole = tenths / 10
+        let frac = tenths % 10
+        "${whole}.${frac} MB"
+    } else if bytes >= 1024 {
+        let kb = bytes / 1024
+        "${kb} KB"
+    } else {
+        "${bytes} B"
+    }
+}
+
+// Reads the list text, ignoring malformed lines.
+pub fn Downloads.from_text(text: str) -> Downloads {
+    let entries: Vec<DownloadEntry> = []
+    let next_id: u64 = 1
+    for line in lines(text) {
+        let fields = line.split("\t")
+        if fields.len() < 3 {
+            continue
+        }
+        let name = fields[0]
+        let url = fields[1]
+        if name == "" || url == "" {
+            continue
+        }
+        entries.push(DownloadEntry.completed(
+            next_id,
+            downloads_unescape(name),
+            downloads_unescape(url),
+            downloads_unescape(fields[2]),
+            0,
+        ))
+        next_id += 1
+    }
+    if entries.len() > DOWNLOADS_MAX_ENTRIES {
+        entries = entries[0..DOWNLOADS_MAX_ENTRIES].to_vec()
+    }
+    Downloads { entries, next_id }
+}
+
+// Serializes only completed transfers as the persisted TSV text.
+pub fn Downloads.to_text(downloads: Downloads) -> str {
+    let text = ""
+    let i: u64 = 0
+    while i < downloads.entries.len() {
+        let entry = downloads.entries[i].clone()
+        match entry.status {
+            .Completed { .. } => {
+                text.push(downloads_escape(entry.name))
+                text.push("\t")
+                text.push(downloads_escape(entry.url))
+                text.push("\t")
+                text.push(downloads_escape(entry.path))
+                text.push("\n")
+            }
+            _ => {}
+        }
+        i += 1
+    }
+    text
+}
+
+// Reads the list at `path`, ignoring missing files and malformed lines.
+pub fn Downloads.load(path: str) -> Downloads needs { std.sys.Fs } {
+    let text = match (try std.sys.Fs.read_text(path)) {
+        .Ok(text) => text,
+        .Err(_) => return Downloads.default(),
+    }
+    Downloads.from_text(text)
+}
+
+// Writes the list to `path`, creating the parent directory.
+pub fn Downloads.save(downloads: Downloads, path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let parent = path_parent(path.clone())
+    if parent != "" {
+        std.sys.Fs.make_dir_all(parent)?
+    }
+    std.sys.Fs.write(path, std.bytes.of_str(downloads.to_text()))?
+}
+
+// Formats a throughput rate as `B/s`, `KB/s` or `MB/s`.
+pub fn Downloads.format_speed(bytes_per_sec: u64) -> str {
+    "${format_bytes(bytes_per_sec)}/s"
+}
+
+// Registers a new active download at the front and returns its identifier.
+pub fn Downloads.start_download(mut downloads: Downloads, name: str, url: str) -> u64 {
+    let id = downloads.next_id
+    downloads.next_id += 1
+    downloads.push(DownloadEntry {
+        id,
+        name,
+        url,
+        path: "",
+        status: DownloadStatus.Downloading {
+            received_bytes: 0,
+            total_bytes: .None,
+            bytes_per_sec: 0,
+        },
+    })
+    id
+}
+
+// Index of the entry with `id`, if any.
+fn index_of(downloads: Downloads, id: u64) -> Option<u64> {
+    let i: u64 = 0
+    while i < downloads.entries.len() {
+        if downloads.entries[i].id == id {
+            return .Some(i)
+        }
+        i += 1
+    }
+    .None
+}
+
+// Updates progress metrics on an active transfer.
+pub fn Downloads.update_progress(
+    mut downloads: Downloads,
+    id: u64,
+    received_bytes: u64,
+    total_bytes: Option<u64>,
+    bytes_per_sec: u64,
+) {
+    let index = match index_of(downloads, id) {
+        .Some(index) => index,
+        .None => return,
+    }
+    if downloads.entries[index].is_active() {
+        downloads.entries[index].status = DownloadStatus.Downloading {
+            received_bytes,
+            total_bytes,
+            bytes_per_sec,
+        }
+    }
+}
+
+// Marks transfer `id` as completed on disk.
+pub fn Downloads.mark_completed(
+    mut downloads: Downloads,
+    id: u64,
+    name: str,
+    path: str,
+    total_bytes: u64,
+) {
+    let index = match index_of(downloads, id) {
+        .Some(index) => index,
+        .None => return,
+    }
+    downloads.entries[index].name = name
+    downloads.entries[index].path = path
+    downloads.entries[index].status = DownloadStatus.Completed { total_bytes }
+}
+
+// Marks transfer `id` as failed with `reason`.
+pub fn Downloads.mark_failed(mut downloads: Downloads, id: u64, reason: str) {
+    let index = match index_of(downloads, id) {
+        .Some(index) => index,
+        .None => return,
+    }
+    downloads.entries[index].status = DownloadStatus.Failed { reason }
+}
+
+// Cancels an active download, returning `true` if its state changed.
+pub fn Downloads.cancel(mut downloads: Downloads, id: u64) -> bool {
+    let index = match index_of(downloads, id) {
+        .Some(index) => index,
+        .None => return false,
+    }
+    if downloads.entries[index].is_active() {
+        downloads.entries[index].status = DownloadStatus.Cancelled
+        return true
+    }
+    false
+}
+
+// Number of transfers currently in progress.
+pub fn Downloads.active_count(downloads: Downloads) -> u64 {
+    let count: u64 = 0
+    let i: u64 = 0
+    while i < downloads.entries.len() {
+        if downloads.entries[i].is_active() {
+            count += 1
+        }
+        i += 1
+    }
+    count
+}
+
+// Records a finished download at the front, draining the oldest past the cap.
+pub fn Downloads.push(mut downloads: Downloads, entry: DownloadEntry) {
+    let _ = downloads.entries.insert(0, entry)
+    downloads.entries.truncate(DOWNLOADS_MAX_ENTRIES)
+}
+
+// Saved downloads, newest first (owned snapshot).
+pub fn Downloads.entries(downloads: Downloads) -> Vec<DownloadEntry> {
+    downloads.entries.clone()
+}
+
+// The entry with `id`, if it still exists.
+pub fn Downloads.entry_by_id(downloads: Downloads, id: u64) -> Option<DownloadEntry> {
+    match index_of(downloads, id) {
+        .Some(index) => .Some(downloads.entries[index].clone()),
+        .None => .None,
+    }
+}
+
+// Forgets every entry (the files stay on disk).
+pub fn Downloads.clear(mut downloads: Downloads) {
+    downloads.entries.clear()
+}
+
+// Directory downloads go to: `$XDG_DOWNLOAD_DIR`, then `$HOME/Downloads`,
+// then `fallback`.
+pub fn default_dir(xdg_download_dir: Option<str>, home: Option<str>, fallback: str) -> str {
+    match xdg_download_dir {
+        .Some(dir) => {
+            if dir.trim() != "" {
+                return dir
+            }
+        }
+        .None => {}
+    }
+    match home {
+        .Some(value) => {
+            if value.trim() != "" {
+                return path_join(value, "Downloads")
+            }
+        }
+        .None => {}
+    }
+    fallback
+}
+
+// Default list location: `$XDG_DATA_HOME/cruor/downloads.tsv`, then
+// `$HOME/.local/share/cruor/downloads.tsv`, then `cruor-downloads.tsv` in `temp`.
+pub fn downloads_default_path(xdg_data_home: Option<str>, home: Option<str>, temp: str) -> str {
+    let base = ""
+    match xdg_data_home {
+        .Some(value) => {
+            if value.trim() != "" {
+                base = value
+            }
+        }
+        .None => {}
+    }
+    if base == "" {
+        match home {
+            .Some(value) => {
+                if value.trim() != "" {
+                    base = path_join(value, ".local/share")
+                }
+            }
+            .None => {}
+        }
+    }
+    if base == "" {
+        base = temp
+    }
+    path_join(path_join(base, "cruor"), "downloads.tsv")
+}
+
+fn downloads_escape(value: str) -> str {
+    value.replace("\\", "\\\\").replace("\t", "\\t").replace("\n", "\\n")
+}
+
+fn downloads_unescape(value: str) -> str {
+    let out = ""
+    // `Chars` is not indexable in Blood; materialise the scalars first.
+    let codes: Vec<u32> = []
+    for ch in value.chars() {
+        let code: u32 = ch
+        codes.push(code)
+    }
+    let i: u64 = 0
+    while i < codes.len() {
+        let code = codes[i]
+        i += 1
+        if code != 92 {
+            std.text.push_scalar(mut out, code)
+            continue
+        }
+        if i >= codes.len() {
+            out.push("\\")
+            break
+        }
+        let next = codes[i]
+        i += 1
+        if next == 116 {
+            out.push("\t")
+        } else if next == 110 {
+            out.push("\n")
+        } else if next == 92 {
+            out.push("\\")
+        } else {
+            std.text.push_scalar(mut out, next)
+        }
+    }
+    out
+}
+
+test "entries round trip through the file" {
+    provide { std.sys.MemFs } {
+        let path = "/mem/downloads/round.tsv"
+        let list = Downloads.default()
+        list.push(DownloadEntry.completed(
+            1,
+            "informe.pdf",
+            "https://example.com/informe.pdf",
+            "/tmp/informe.pdf",
+            0,
+        ))
+        list.save(path.clone())?
+        let loaded = Downloads.load(path)
+        assert loaded.to_text() == list.to_text()
+    }
+}
+
+test "newest entry comes first" {
+    let list = Downloads.default()
+    let names = ["a.txt", "b.txt"]
+    let i: u64 = 0
+    while i < 2 {
+        let name = names[i]
+        list.push(DownloadEntry.completed(
+            i + 1,
+            name,
+            "https://example.com/${name}",
+            "/tmp/${name}",
+            0,
+        ))
+        i += 1
+    }
+    assert list.entries()[0].name == "b.txt"
+}
+
+test "the cap drains the oldest" {
+    let list = Downloads.default()
+    let index: u64 = 0
+    while index < DOWNLOADS_MAX_ENTRIES + 5 {
+        list.push(DownloadEntry.completed(
+            index + 1,
+            "f${index}",
+            "https://example.com",
+            "/tmp",
+            0,
+        ))
+        index += 1
+    }
+    assert list.entries().len() == DOWNLOADS_MAX_ENTRIES
+    assert list.entries()[0].name == "f${DOWNLOADS_MAX_ENTRIES + 4}"
+}
+
+test "malformed lines are skipped" {
+    provide { std.sys.MemFs } {
+        let path = "/mem/downloads/bad.tsv"
+        std.sys.Fs.write(path.clone(), std.bytes.of_str("solo-uno\na\tb\tc\n\tx\ty\n"))?
+        let loaded = Downloads.load(path)
+        assert loaded.entries().len() == 1
+        assert loaded.entries()[0].name == "a"
+    }
+}
+
+test "missing file is an empty list" {
+    provide { std.sys.MemFs } {
+        assert Downloads.load("/no/existe/downloads.tsv").entries().is_empty()
+    }
+}
+
+test "tracks progress speed cancel and active badge count" {
+    let list = Downloads.default()
+    let id1 = list.start_download("video.mp4", "https://example.com/video.mp4")
+    let id2 = list.start_download("notes.pdf", "https://example.com/notes.pdf")
+    assert list.active_count() == 2
+
+    list.update_progress(id1, 512 * 1024, Option.Some(1024 * 1024), 256 * 1024)
+    let first = list.entry_by_id(id1) ?? DownloadEntry.completed(0, "", "", "", 0)
+    assert std.f32.abs((first.progress_fraction() ?? 0.0) - 0.5) < 0.01
+    assert Downloads.format_speed(256 * 1024) == "256 KB/s"
+    assert first.status_label().contains("50%")
+
+    assert list.cancel(id2)
+    assert list.active_count() == 1
+    list.mark_completed(id1, "video.mp4", "/tmp/video.mp4", 1024 * 1024)
+    assert list.active_count() == 0
+    assert !list.cancel(id1)
+}

@@ -504,11 +504,11 @@ class BadgeOwnershipTest(unittest.TestCase):
 
 class ProgressGateCommandTest(unittest.TestCase):
     def test_gate_uses_the_renamed_harness_package(self) -> None:
-        # The modular rename made the package `megi-test-harness`; the old
+        # The modular rename made the package `cruor-test-harness`; the old
         # `test_harness` name makes update_progress.py --check report FAIL.
         root = Path(__file__).resolve().parent.parent
         source = (root / "tools" / "update_progress.py").read_text(encoding="utf-8")
-        self.assertIn('"megi-test-harness"', source)
+        self.assertIn('"cruor-test-harness"', source)
         self.assertNotIn('"-p", "test_harness"', source)
 
 
@@ -519,8 +519,8 @@ class GateFreshnessTests(unittest.TestCase):
         self.tmp = tempfile.TemporaryDirectory()
         self.root = Path(self.tmp.name)
         self._git("init")
-        self._git("config", "user.email", "test@megi.local")
-        self._git("config", "user.name", "Megi Test")
+        self._git("config", "user.email", "test@cruor.local")
+        self._git("config", "user.name", "Cruor Test")
         (self.root / "crates/html/src").mkdir(parents=True)
         (self.root / "crates/html/src/lib.rs").write_text("// html v1\n", encoding="utf-8")
         (self.root / "docs").mkdir(parents=True)

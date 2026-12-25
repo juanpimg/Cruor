@@ -146,8 +146,8 @@ class PlannerTests(unittest.TestCase):
             root = Path(tmp)
             for args in (
                 ["init", "--quiet"],
-                ["config", "user.email", "test@megi.local"],
-                ["config", "user.name", "Megi Test"],
+                ["config", "user.email", "test@cruor.local"],
+                ["config", "user.name", "Cruor Test"],
             ):
                 subprocess.run(["git", "-C", str(root), *args], check=True,
                                capture_output=True, text=True)

@@ -15,7 +15,7 @@ from unittest import mock
 from tools import wpt_report
 
 REPORT = {
-    "schema": "megi-wpt-report/1",
+    "schema": "cruor-wpt-report/1",
     "epoch": {"wpt_revision": "a" * 40, "manifest_sha256": "b" * 64},
     "run_info": {
         "harness": "stub",

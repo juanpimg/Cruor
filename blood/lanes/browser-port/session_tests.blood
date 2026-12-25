@@ -1,0 +1,152 @@
+namespace cruor_browser
+
+// Remaining session tests from crates/browser/src/session/tests_a.rs and
+// tests_b.rs that are not attached to capture/storage/lock.
+//
+// Filesystem-permission and atomic-rename cases are not expressible with
+// `std.sys.Fs` and are documented in NOTES.md instead of being faked.
+
+fn parsed_session(json: str) -> Session {
+    match Session.from_json(json) {
+        .Ok(session) => session,
+        .Err(_) => {
+            assert false
+            sample_session()
+        }
+    }
+}
+
+test "escapes strings and rejects trailing garbage" {
+    let session = sample_session()
+    session.tabs[0].url = "data:text/html,<p>quote\" slash\\ tab\t</p>"
+    let json = session.to_json()
+    let parsed = parsed_session(json)
+    assert parsed.tabs[0].url == session.tabs[0].url
+    assert Session.from_json("{} trailing").is_err()
+    assert Session.from_json("{").is_err()
+    assert Session.from_json("{\"version\":").is_err()
+}
+
+test "corrupt and unsupported versions are tolerated at load" {
+    provide { std.sys.MemFs } {
+        let loaded = load("/definitely/missing/session.json")
+        assert loaded.session == Option.None
+        assert loaded.warning == Option.None
+    }
+    let session = sample_session()
+    session.version = 99
+    assert Session.from_json(session.to_json()).is_err()
+    assert Session.from_json("not json").is_err()
+    assert Session.from_json("{\"version\":1}").is_err()
+}
+
+test "normalization caps history tabs and clamps values" {
+    let tabs: Vec<SessionTab> = []
+    let index: u64 = 0
+    while index < MAX_SESSION_TABS + 5 {
+        let url = "data:text/html,${index}"
+        let history: Vec<str> = []
+        let item: u64 = 0
+        while item < MAX_HISTORY_PER_TAB + 10 {
+            history.push("data:text/html,${index}-${item}")
+            item += 1
+        }
+        tabs.push(SessionTab {
+            url,
+            history,
+            index: 500,
+            zoom: 99.0,
+            scroll: 7,
+            workspace: 2,
+        })
+        index += 1
+    }
+    let session = Session {
+        version: SCHEMA_VERSION,
+        active: 999,
+        tabs,
+        recent: [],
+        site_zooms: [],
+        reader_html: Option.None,
+    }
+    Session.normalize(mut session)
+    assert session.tabs.len() == MAX_SESSION_TABS
+    assert session.tabs[0].history.len() == MAX_HISTORY_PER_TAB
+    assert session.tabs[0].zoom == 3.0
+    assert session.tabs[0].index == MAX_HISTORY_PER_TAB - 1
+    assert session.active == MAX_SESSION_TABS - 1
+}
+
+test "unknown fields are ignored and numbers are clamped" {
+    let json = "{\"version\":1,\"active\":5,\"future\":{\"x\":[1,2]},\"tabs\":[{\"url\":\"data:text/html,x\",\"history\":[\"data:text/html,x\"],\"index\":9,\"zoom\":99,\"scroll\":3,\"unknown\":true}]}"
+    let session = parsed_session(json)
+    assert session.tabs.len() == 1
+    assert session.tabs[0].index < session.tabs[0].history.len()
+    assert session.tabs[0].zoom <= 3.0
+    assert session.active == 0
+}
+
+test "recent history roundtrips through the session" {
+    let session = sample_session()
+    session.recent = [HistoryEntry {
+        title: "Example",
+        url: "https://example.com/",
+        logical_time: 4,
+    }]
+    let parsed = parsed_session(session.to_json())
+    assert parsed.recent == session.recent
+    assert parsed_session(sample_session().to_json()).recent.len() == 0
+}
+
+test "site zooms roundtrip tolerantly" {
+    let session = sample_session()
+    session.site_zooms = [("https://example.com", 1.5), ("file://", 0.75)]
+    let parsed = parsed_session(session.to_json())
+    assert parsed.site_zooms == session.site_zooms
+    let tolerant = parsed_session(
+        "{\"version\":1,\"active\":0,\"tabs\":[],\"siteZooms\":[[\"https://a.example\",9.0],\"bad\",[\"\",1.0]]}",
+    )
+    assert tolerant.site_zooms == [("https://a.example", 3.0)]
+    assert parsed_session("{\"version\":1,\"active\":0,\"tabs\":[]}").site_zooms.len() == 0
+}
+
+test "persisted recent history keeps titles and domains" {
+    let session = sample_session()
+    session.recent = [
+        HistoryEntry { title: "Home", url: "https://example.com/home", logical_time: 1 },
+        HistoryEntry {
+            title: "Docs",
+            url: "https://docs.example/start",
+            logical_time: 2,
+        },
+    ]
+    let parsed = parsed_session(session.to_json())
+    assert parsed.recent == session.recent
+    assert domain_of(parsed.recent[1].url.clone()) == "docs.example"
+    let badge = domain_badge(parsed.recent[1].url.clone())
+    assert badge.0 >= 65 && badge.0 <= 90
+}
+
+test "json roundtrip preserves non ascii strings" {
+    let session = sample_session()
+    session.recent.push(HistoryEntry {
+        title: "café",
+        url: "https://example.com/",
+        logical_time: 1,
+    })
+    let json = session.to_json()
+    let parsed = parsed_session(json)
+    assert parsed.recent[0].title == "café"
+    assert parsed == session
+}
+
+test "json roundtrip preserves four byte scalars" {
+    let session = sample_session()
+    session.recent.push(HistoryEntry {
+        title: "emoji 🚀 fin",
+        url: "https://example.com/",
+        logical_time: 2,
+    })
+    let parsed = parsed_session(session.to_json())
+    assert parsed.recent[0].title == "emoji 🚀 fin"
+}

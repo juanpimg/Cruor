@@ -1,0 +1,119 @@
+namespace js
+
+// Function and constructor calls: frames, parameters, `this`/`arguments`/
+// `super`, hoisting of the body and promise-native callbacks.
+
+// Call a function value with an explicit `this`.
+pub fn Interp.call(mut ix: Interp, move callee: Value, move this_v: Value, args: Vec<Value>) -> Value fails { JsError } {
+    match move callee {
+        .Obj(h) => {
+            if ix.heap[h].tag != .Func {
+                return Value.Undefined
+            }
+            // Native promise callbacks (resolve/reject/collect) carry no body.
+            if ix.heap[h].promise_action != 0 {
+                return ix.run_promise_callback(h, arg(args, 0))
+            }
+            let parent = ix.heap[h].env
+            let caller = ix.current
+            ix.frames.push(Frame { parent, vars: [], function_scope: true })
+            let id = ix.frames.len() - 1
+            ix.current = id
+            let result: Outcome = try {
+                let params = ix.heap[h].params.clone()
+                let i = 0
+                while i < params.len() {
+                    let prm = params[i].clone()
+                    if prm.rest {
+                        let restv: Vec<Value> = []
+                        let j = i
+                        while j < args.len() {
+                            restv.push(args[j].clone())
+                            j += 1
+                        }
+                        let arr = ix.alloc_array(restv)
+                        ix.frames[id].vars.push(Binding { name: prm.name.clone(), value: Value.Obj(arr) })
+                        break
+                    }
+                    let a = if i < args.len() {
+                        args[i].clone()
+                    } else {
+                        Value.Undefined
+                    }
+                    let bound = match prm.default {
+                        .Some(e) => match a {
+                            .Undefined => ix.eval(e)?,
+                            other => other,
+                        },
+                        .None => a,
+                    }
+                    ix.frames[id].vars.push(Binding { name: prm.name.clone(), value: bound })
+                    i += 1
+                }
+                // Arrow functions are transparent for `this` and `arguments`.
+                if !ix.heap[h].arrow {
+                    ix.frames[id].vars.push(Binding { name: "this", value: this_v })
+                    let args_arr = ix.alloc_array(args.clone())
+                    ix.frames[id].vars.push(Binding { name: "arguments", value: Value.Obj(args_arr) })
+                }
+                match ix.heap[h].super_val.clone() {
+                    .Some(sv) => ix.frames[id].vars.push(Binding { name: "super", value: sv }),
+                    .None => {},
+                }
+                let body = ix.heap[h].body.clone()
+                // var/function declarations in the body hoist before it runs.
+                ix.hoist(body.clone())
+                Outcome.Flow(ix.exec_body(body)?)
+            } catch {
+                JsError.Thrown { value } => Outcome.Thrown(value),
+            }
+            ix.current = caller
+            match result {
+                .Flow(flow) => match flow {
+                    .Return(v) => v,
+                    _ => Value.Undefined,
+                },
+                .Thrown(v) => fail JsError.Thrown { value: v },
+            }
+        },
+        .Builtin(b) => ix.call_builtin(b, this_v, args)?,
+        _ => Value.Undefined,
+    }
+}
+
+// `new f(args)`: make an instance inheriting from f.prototype, run f with it
+// as `this`, and keep the instance unless f returns an object.
+pub fn Interp.construct(mut ix: Interp, move callee: Value, args: Vec<Value>) -> Value fails { JsError } {
+    match move callee {
+        .Obj(h) => {
+            if ix.heap[h].tag != .Func {
+                return Value.Undefined
+            }
+            let proto = ix.lookup_prop_data(h, "prototype")
+            let proto_h = match proto {
+                .Obj(ph) => ph,
+                _ => OBJECT_PROTO,
+            }
+            let inst = ix.alloc_object(Option.Some(proto_h))
+            let this_v = Value.Obj(inst)
+            // A derived class without a constructor forwards to its parent.
+            if ix.heap[h].default_ctor {
+                match ix.heap[h].super_val.clone() {
+                    .Some(pv) => {
+                        let _ = ix.call(pv, this_v.clone(), args)?
+                    },
+                    .None => {},
+                }
+            }
+            let f = Value.Obj(h)
+            let r = ix.call(f, this_v.clone(), args)?
+            match r {
+                .Obj(_) => r,
+                _ => this_v,
+            }
+        },
+        .Builtin(b) => ix.call_builtin(b, Value.Undefined, args)?,
+        _ => Value.Undefined,
+    }
+}
+

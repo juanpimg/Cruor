@@ -1,11 +1,11 @@
 #!/usr/bin/env bash
-# Generate the three 1000x700 Megi captures read by tools/check_window_ui.py.
+# Generate the three 1000x700 Cruor captures read by tools/check_window_ui.py.
 # Uses the release binary in headless --screenshot mode: no chrome flag, no
 # display server, no Chromium. Fails clearly when the binary or fixture is
 # missing; never writes a stand-in PNG.
 #
 # Usage: tools/capture_window_ui.sh [output-directory]
-#        MEGI_BIN=/path/to/megi tools/capture_window_ui.sh [output-directory]
+#        CRUOR_BIN=/path/to/cruor tools/capture_window_ui.sh [output-directory]
 set -euo pipefail
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -14,10 +14,10 @@ cd "$REPO_ROOT"
 outdir="${1:-target/ui-captures}"
 mkdir -p "$outdir"
 
-bin="${MEGI_BIN:-$REPO_ROOT/target/release/megi}"
+bin="${CRUOR_BIN:-$REPO_ROOT/target/release/cruor}"
 if [[ ! -x "$bin" ]]; then
     echo "capture_window_ui: missing release binary $bin" >&2
-    echo "capture_window_ui: build it first (cargo build --release -p megi); no capture was fabricated" >&2
+    echo "capture_window_ui: build it first (cargo build --release -p cruor); no capture was fabricated" >&2
     exit 1
 fi
 

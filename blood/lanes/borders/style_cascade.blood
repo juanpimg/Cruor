@@ -1,0 +1,119 @@
+namespace cruor
+
+// Cascade: UA defaults, matched rules by specificity, inline style.
+
+fn compute_one(d: Dom, rules: Vec<Rule>, node: u64, parent: Style, ctx: UnitCtx) -> Style {
+    let s = Style.default()
+    inherit(mut s, parent)
+    if d.kind(node) == .Element {
+        let tag = d.tag(node)
+        apply_ua(mut s, tag)
+        let seen = Map.new<str, u64>()
+        for r in rules {
+            if matches(r, d, node) {
+                let spec = specificity(r.selector)
+                for decl in r.decls {
+                    let prev = seen.lookup(decl.name) ?? 0
+                    if prev <= spec {
+                        apply_decl(mut s, decl.name, decl.value, parent, ctx)
+                        seen.insert(decl.name.clone(), spec)
+                    }
+                }
+            }
+        }
+        let inline = d.attr(node, "style") ?? ""
+        if inline.len() > 0 {
+            for decl in parse_declarations(inline) {
+                apply_decl(mut s, decl.name, decl.value, parent, ctx)
+            }
+        }
+    }
+    s
+}
+
+// One Style per DOM node, in arena order (parents come before children).
+// Kept for callers that do not know the viewport; vw/vh then use the default.
+pub fn compute_all(d: Dom, rules: Vec<Rule>) -> Vec<Style> {
+    compute_all_vp(d, rules, Viewport.default())
+}
+
+// Style computation with a viewport for vw/vh/vmin/vmax and the root font
+// size for rem. The root font size is the computed font-size of the first
+// element child of the document, so `html { font-size: 20px }` scales rem.
+pub fn compute_all_vp(d: Dom, rules: Vec<Rule>, vp: Viewport) -> Vec<Style> {
+    let styles: Vec<Style> = []
+    let root_font: u64 = 16
+    let root_seen = false
+    for i in 0..d.len() {
+        let parent = d.parent(i)
+        let parent_style = if parent == NO_PARENT { Style.default() } else { styles[parent] }
+        styles.push(compute_one(d, rules, i, parent_style, UnitCtx.new(root_font, vp)))
+        if !root_seen && d.kind(i) == .Element
+            && parent != NO_PARENT && d.kind(parent) == .Document {
+            root_font = styles[i].font_size
+            root_seen = true
+        }
+    }
+    styles
+}
+
+// Concatenates the text of every <style> element, for the stylesheet parser.
+pub fn collect_style_text(d: Dom) -> str {
+    let out = ""
+    collect_style_text_into(mut out, d, 0)
+    out
+}
+
+fn collect_style_text_into(mut out: str, d: Dom, node: u64) {
+    if d.kind(node) == .Element && d.tag(node) == "style" {
+        for i in 0..d.child_count(node) {
+            let ch = d.child(node, i)
+            if d.kind(ch) == .Text {
+                out.push(d.text(ch))
+            }
+        }
+    }
+    for i in 0..d.child_count(node) {
+        collect_style_text_into(mut out, d, d.child(node, i))
+    }
+}
+
+// Concatenates <style> text and <link rel=stylesheet> sheets in document
+// order, resolving hrefs against `base` (data: URIs work too).
+pub fn collect_stylesheets(d: Dom, base: str) -> str needs { std.sys.Fs } {
+    let out = ""
+    collect_stylesheets_into(mut out, d, 0, base)
+    out
+}
+
+fn collect_stylesheets_into(mut out: str, d: Dom, node: u64, base: str) needs { std.sys.Fs } {
+    if d.kind(node) == .Element {
+        let tag = d.tag(node)
+        if tag == "style" {
+            for i in 0..d.child_count(node) {
+                let ch = d.child(node, i)
+                if d.kind(ch) == .Text {
+                    out.push(d.text(ch))
+                }
+            }
+        } else if tag == "link" && link_is_stylesheet(d, node) {
+            let href = d.attr(node, "href") ?? ""
+            if href.len() > 0 {
+                out.push(load_text(base, href))
+            }
+        }
+    }
+    for i in 0..d.child_count(node) {
+        collect_stylesheets_into(mut out, d, d.child(node, i), base)
+    }
+}
+
+fn link_is_stylesheet(d: Dom, node: u64) -> bool {
+    let rel = d.attr(node, "rel") ?? ""
+    for part in rel.split(" ") {
+        if eq_ignore_ascii_case(part, "stylesheet") {
+            return true
+        }
+    }
+    false
+}

@@ -1,0 +1,410 @@
+namespace cruor_css
+
+// W3C CSS Syntax Module Level 3 parser: entry points, @import, @font-face and
+// @keyframes prelude parsing (sections 5.4.3 - 5.4.5).
+// Ported from crates/css/src/parser/chunk2.rs.
+
+// Parses a complete CSS stylesheet from a string (section 5.4.3).
+pub fn parse_stylesheet(input: str) -> Stylesheet {
+    let stream = TokenStream.from_input(input)
+    finish_stylesheet(consume_stylesheet_contents(mut stream))
+}
+
+// Parses a stylesheet from component values that were already tokenized.
+pub fn parse_stylesheet_from_values(values: [ComponentValue]) -> Stylesheet {
+    let stream = TokenStream.from_component_values(values)
+    finish_stylesheet(consume_stylesheet_contents(mut stream))
+}
+
+pub fn finish_stylesheet(rules: Vec<Rule>) -> Stylesheet {
+    let imports: Vec<ImportRule> = []
+    let font_faces: Vec<FontFaceRule> = []
+    let keyframes: Vec<KeyframesRule> = []
+    let kept_rules: Vec<Rule> = []
+    let seen_non_import = false
+    for rule in rules {
+        match rule {
+            .At(at) if eq_ignore_ascii_case(at.name, "import") => {
+                // Imports are only valid before any other rule; late, malformed
+                // and unsupported imports are ignored and never reach the cascade.
+                if !seen_non_import {
+                    match parse_import_rule(at) {
+                        .Some(import) => imports.push(import),
+                        .None => {}
+                    }
+                }
+            }
+            .At(at) if eq_ignore_ascii_case(at.name, "font-face") => {
+                seen_non_import = true
+                match parse_font_face_rule(at) {
+                    .Some(parsed) => font_faces.push(parsed),
+                    .None => {}
+                }
+            }
+            .At(at) if eq_ignore_ascii_case(at.name, "keyframes")
+                || eq_ignore_ascii_case(at.name, "-webkit-keyframes") =>
+            {
+                seen_non_import = true
+                match parse_keyframes_rule(at) {
+                    .Some(parsed) => keyframes.push(parsed),
+                    .None => {}
+                }
+            }
+            other => {
+                seen_non_import = true
+                kept_rules.push(other.clone())
+            }
+        }
+    }
+    Stylesheet { imports, font_faces, keyframes, rules: kept_rules }
+}
+
+// Parses an `@keyframes <name> { <selector> { ... } ... }` rule (CSS Animations 1
+// section 3). Invalid keyframe selectors are skipped; a rule with no usable
+// keyframe, an empty name or no block returns None.
+pub fn parse_keyframes_rule(at: AtRule) -> Option<KeyframesRule> {
+    let name = strip_quotes(serialize_component_values(at.prelude).trim())
+    if name.is_empty() {
+        return .None
+    }
+    let block = match at.block {
+        .Some(b) => b,
+        .None => return .None,
+    }
+    let frames: Vec<Keyframe> = []
+    let selector_values: Vec<ComponentValue> = []
+    for value in block.values {
+        match value {
+            .Block(frame_block) => {
+                let selector = serialize_component_values(selector_values).trim()
+                selector_values.clear()
+                match parse_keyframe_offsets(selector) {
+                    .Some(offsets) => {
+                        let declarations = parse_list_of_declarations(
+                            serialize_component_values(frame_block.values),
+                        )
+                        if !declarations.is_empty() {
+                            frames.push(Keyframe { offsets, declarations })
+                        }
+                    }
+                    .None => {}
+                }
+            }
+            other => selector_values.push(other.clone()),
+        }
+    }
+    if frames.is_empty() {
+        .None
+    } else {
+        .Some(KeyframesRule { name, frames })
+    }
+}
+
+// Parses a keyframe selector list (`from`, `to`, percentages; comma-separated).
+pub fn parse_keyframe_offsets(selector: str) -> Option<Vec<f32>> {
+    let offsets: Vec<f32> = []
+    for part in selector.split(",") {
+        let p = part.trim()
+        let offset: f32 = if eq_ignore_ascii_case(p, "from") {
+            0.0
+        } else if eq_ignore_ascii_case(p, "to") {
+            1.0
+        } else {
+            let without_percent = match (try p.strip_suffix("%")) {
+                .Ok(s) => s,
+                .Err(_) => return .None,
+            }
+            let percent = match (try std.num.parse_f64(without_percent.trim())) {
+                .Ok(v) => v.to_f32(),
+                .Err(_) => return .None,
+            }
+            percent / 100.0
+        }
+        if !offset.is_finite() || !(offset >= 0.0 && offset <= 1.0) {
+            return .None
+        }
+        offsets.push(offset)
+    }
+    if offsets.is_empty() { .None } else { .Some(offsets) }
+}
+
+// Parses an `@font-face` at-rule (CSS Fonts 4 section 4.1).
+pub fn parse_font_face_rule(at: AtRule) -> Option<FontFaceRule> {
+    let block = match at.block {
+        .Some(b) => b,
+        .None => return .None,
+    }
+    let text = serialize_component_values(block.values)
+    let declarations = parse_list_of_declarations(text)
+    let family: Option<str> = .None
+    let sources: Vec<(str, str)> = []
+    let weight = "400"
+    let style = "normal"
+    let unicode_ranges: Vec<(u32, u32)> = []
+    for declaration in declarations {
+        let name = to_ascii_lowercase(declaration.name)
+        if name == "font-family" {
+            let value = strip_quotes(declaration.raw_value.trim())
+            if !value.is_empty() {
+                family = .Some(value)
+            }
+        } else if name == "src" {
+            sources = parse_font_sources(declaration.value)
+        } else if name == "font-weight" {
+            weight = normalize_font_weight(declaration.raw_value.trim())
+        } else if name == "font-style" {
+            style = to_ascii_lowercase(declaration.raw_value.trim())
+        } else if name == "unicode-range" {
+            // CSS Fonts 4 section 4.5: an invalid descriptor is ignored as a whole.
+            unicode_ranges = parse_unicode_range_descriptor(declaration.value) ?? []
+        }
+    }
+    let fam = match family {
+        .Some(f) => f,
+        .None => return .None,
+    }
+    if sources.is_empty() {
+        return .None
+    }
+    .Some(FontFaceRule { family: fam, sources, weight, style, unicode_ranges })
+}
+
+// Parses the value of a `unicode-range` descriptor (CSS Fonts 4 section 4.5).
+pub fn parse_unicode_range_descriptor(values: [ComponentValue]) -> Option<Vec<(u32, u32)>> {
+    let ranges: Vec<(u32, u32)> = []
+    let expect_range = true
+    for value in values {
+        match value {
+            .PreservedToken(.Whitespace) => {}
+            .PreservedToken(.UnicodeRange { start, end }) if expect_range => {
+                if start > end || end > 0x10FFFF {
+                    return .None
+                }
+                ranges.push((start, end))
+                expect_range = false
+            }
+            .PreservedToken(.Comma) if !expect_range => expect_range = true,
+            _ => return .None,
+        }
+    }
+    if expect_range || ranges.is_empty() { .None } else { .Some(ranges) }
+}
+
+// Removes one pair of matching surrounding quotes, trimming first.
+pub fn strip_quotes(value: str) -> str {
+    let v: view str = value.trim()
+    if v.len() >= 2 {
+        let first = v.byte(0)
+        let last = v.byte(v.len() - 1)
+        if (first == '"' && last == '"') || (first == '\'' && last == '\'') {
+            let inner: view str = v[1..v.len() - 1]
+            return inner.to_owned()
+        }
+    }
+    v.to_owned()
+}
+
+pub fn normalize_font_weight(value: str) -> str {
+    let lower = to_ascii_lowercase(value)
+    if lower == "normal" || lower == "" {
+        "400"
+    } else if lower == "bold" {
+        "700"
+    } else {
+        lower
+    }
+}
+
+// First <string> or url() argument inside a function's values.
+pub fn function_string_argument(values: [ComponentValue]) -> Option<str> {
+    for value in values {
+        match value {
+            .PreservedToken(token) => match token {
+                .String(text) => return .Some(text.clone()),
+                .Url(text) => return .Some(text.clone()),
+                _ => {}
+            },
+            _ => {}
+        }
+    }
+    .None
+}
+
+// Argument of a `format()` function: a <string> or a bare <ident> keyword.
+pub fn font_format_argument(values: [ComponentValue]) -> Option<str> {
+    for value in values {
+        match value {
+            .PreservedToken(token) => match token {
+                .String(text) => {
+                    let t: view str = text
+                    return .Some(t.to_owned())
+                }
+                .Ident(text) => {
+                    let t: view str = text
+                    return .Some(t.to_owned())
+                }
+                _ => {}
+            },
+            _ => {}
+        }
+    }
+    .None
+}
+
+// Parses the `src` descriptor into `(url, format)` entries in authored order.
+pub fn parse_font_sources(values: [ComponentValue]) -> Vec<(str, str)> {
+    let sources: Vec<(str, str)> = []
+    let pending_url: Option<str> = .None
+    for value in values {
+        match value {
+            .Function(function) if eq_ignore_ascii_case(function.name, "url") => {
+                match function_string_argument(function.values) {
+                    .Some(url) => pending_url = .Some(url),
+                    .None => {}
+                }
+            }
+            .Function(function) if eq_ignore_ascii_case(function.name, "format") => {
+                let format = font_format_argument(function.values) ?? ""
+                match pending_url {
+                    .Some(url) => {
+                        let u: view str = url
+                        sources.push((u.to_owned(), format))
+                        pending_url = .None
+                    }
+                    .None => {}
+                }
+            }
+            .PreservedToken(.Url(url)) => {
+                let u: view str = url
+                pending_url = .Some(u.to_owned())
+            }
+            .PreservedToken(.Comma) => match pending_url {
+                .Some(url) => {
+                    let u: view str = url
+                    sources.push((u.to_owned(), ""))
+                    pending_url = .None
+                }
+                .None => {}
+            },
+            _ => {}
+        }
+    }
+    match pending_url {
+        .Some(url) => sources.push((url, "")),
+        .None => {}
+    }
+    sources
+}
+
+// Parses the prelude of an `@import` at-rule into an ImportRule.
+pub fn parse_import_rule(at: AtRule) -> Option<ImportRule> {
+    let url: Option<str> = .None
+    let rest_start = at.prelude.len()
+    for index in 0..at.prelude.len() {
+        let component = at.prelude[index].clone()
+        if component.is_whitespace() {
+            continue
+        }
+        url = import_url(component)
+        rest_start = index + 1
+        break
+    }
+    let u = url?
+    let layer: Option<Vec<str>> = .None
+    let supports: Option<Vec<ComponentValue>> = .None
+    let media_components: Vec<ComponentValue> = []
+    for index in rest_start..at.prelude.len() {
+        let component = at.prelude[index].clone()
+        match component {
+            .Function(function) if eq_ignore_ascii_case(function.name, "layer") => {
+                let name = serialize_component_values(function.values)
+                let path: Vec<str> = []
+                for segment in name.split(".") {
+                    let s = segment.trim()
+                    if !s.is_empty() {
+                        path.push(to_ascii_lowercase(s))
+                    }
+                }
+                layer = .Some(path)
+            }
+            .Function(function) if eq_ignore_ascii_case(function.name, "supports") => {
+                // `@supports` conditions are parenthesized blocks; rebuild the
+                // block so the normal condition evaluator can consume it.
+                supports = .Some([ComponentValue.Block(SimpleBlock {
+                    associated_token: .LeftParen,
+                    values: function.values,
+                })])
+            }
+            .PreservedToken(.Ident(name)) if eq_ignore_ascii_case(name, "layer") => {
+                layer = .Some([])
+            }
+            other => media_components.push(other),
+        }
+    }
+    let media_text = serialize_component_values(media_components)
+    let media = parse_media_query_list(media_text)
+    .Some(ImportRule { url: u, layer, supports, media })
+}
+
+// Extracts the URL of an `@import` prelude component.
+pub fn import_url(component: ComponentValue) -> Option<str> {
+    match component {
+        .PreservedToken(token) => match token {
+            .String(url) => {
+                let u: view str = url
+                .Some(u.to_owned())
+            }
+            .Url(url) => {
+                let u: view str = url
+                .Some(u.to_owned())
+            }
+            _ => .None,
+        },
+        .Function(function) => {
+            if !eq_ignore_ascii_case(function.name, "url") {
+                return .None
+            }
+            let inner = serialize_component_values(function.values)
+            let trimmed = inner.trim()
+            let quoted = trimmed.len() >= 2
+                && ((trimmed.starts_with("\"") && trimmed.ends_with("\""))
+                    || (trimmed.starts_with("'") && trimmed.ends_with("'")))
+            if quoted {
+                let inner_url: view str = trimmed[1..trimmed.len() - 1]
+                .Some(inner_url.to_owned())
+            } else if trimmed.is_empty() {
+                .None
+            } else {
+                let rest: view str = trimmed
+                .Some(rest.to_owned())
+            }
+        }
+        _ => .None,
+    }
+}
+
+// Parses a list of declarations from a string (section 5.4.5).
+pub fn parse_list_of_declarations(input: str) -> Vec<Declaration> {
+    let stream = TokenStream.from_input(input)
+    let decls: Vec<Declaration> = []
+    while !stream.is_empty() {
+        stream.discard_whitespace()
+        match stream.peek() {
+            .Semicolon => {
+                stream.consume()
+            }
+            .AtKeyword(_) => {
+                let _ = consume_at_rule(mut stream, true)
+            }
+            _ => match consume_declaration(mut stream) {
+                .Some(decl) => decls.push(decl),
+                .None => {
+                    if !stream.is_empty() {
+                        stream.consume()
+                    }
+                }
+            },
+        }
+    }
+    decls
+}

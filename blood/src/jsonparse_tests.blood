@@ -1,0 +1,256 @@
+namespace cruor
+
+// Tests for jsonparse.blood. NOT compiled or run in this task: every block
+// states the observable behaviour of the public API and doubles as the
+// specification.
+
+// ---------- helpers ----------
+
+fn json_test_str(input: str, want: str) {
+    let v = json_parse(input) ?? JsonVal.Null
+    match json_str(v) {
+        .Some(s) => assert s == want,
+        .None => assert false,
+    }
+}
+
+fn json_test_num(input: str, want: f64) {
+    let v = json_parse(input) ?? JsonVal.Null
+    match v {
+        .Num(n) => assert n == want,
+        _ => assert false,
+    }
+}
+
+fn json_test_bool(input: str, want: bool) {
+    let v = json_parse(input) ?? JsonVal.Null
+    match v {
+        .Bool(b) => assert b == want,
+        _ => assert false,
+    }
+}
+
+fn json_test_null(input: str) {
+    let v = json_parse(input) ?? JsonVal.Null
+    match v {
+        .Null => assert true,
+        _ => assert false,
+    }
+}
+
+fn json_test_reject(input: str) {
+    assert json_parse(input) is .None
+}
+
+// `depth` nested arrays around one number.
+fn json_test_nested(depth: u64) -> str {
+    let s: str = ""
+    let i: u64 = 0
+    while i < depth {
+        s.push("[")
+        i += 1
+    }
+    s.push("0")
+    i = 0
+    while i < depth {
+        s.push("]")
+        i += 1
+    }
+    s
+}
+
+// A JSON string holding one raw U+0001 control byte.
+fn json_test_ctrl_input() -> str {
+    let s: str = "\""
+    s.push(std.text.from_scalar(1))
+    s.push("\"")
+    s
+}
+
+// ---------- objects ----------
+
+test "json parse object" {
+    let v = json_parse(r#"{"a":1,"b":true,"c":"x"}"#) ?? JsonVal.Null
+    assert json_u64(json_get(v.clone(), "a") ?? JsonVal.Null) == Option.Some(1)
+    assert json_str(json_get(v.clone(), "c") ?? JsonVal.Null) == Option.Some("x")
+    let b = json_get(v.clone(), "b") ?? JsonVal.Null
+    match b {
+        .Bool(flag) => assert flag,
+        _ => assert false,
+    }
+    assert json_get(v, "missing") is .None
+}
+
+test "json parse empty containers" {
+    let obj = json_parse("{}") ?? JsonVal.Null
+    match obj {
+        .Obj(m) => assert m.len() == 0,
+        _ => assert false,
+    }
+    let arr = json_parse("[]") ?? JsonVal.Null
+    match arr {
+        .Arr(a) => assert a.len() == 0,
+        _ => assert false,
+    }
+}
+
+// ---------- arrays ----------
+
+test "json parse array" {
+    let v = json_parse("[1,-2,3.5]") ?? JsonVal.Null
+    match v {
+        .Arr(items) => {
+            assert items.len() == 3
+            assert json_u64(items[1].clone()) is .None
+            match items[2].clone() {
+                .Num(n) => assert n == 3.5,
+                _ => assert false,
+            }
+        },
+        _ => assert false,
+    }
+}
+
+// ---------- nesting ----------
+
+test "json parse nested" {
+    let v = json_parse(r#"{"a":[1,{"b":2}]}"#) ?? JsonVal.Null
+    let arr = json_get(v, "a") ?? JsonVal.Null
+    let inner = match arr {
+        .Arr(items) => items[1].clone(),
+        _ => JsonVal.Null,
+    }
+    assert json_u64(json_get(inner, "b") ?? JsonVal.Null) == Option.Some(2)
+}
+
+// ---------- strings ----------
+
+test "json parse string escapes" {
+    json_test_str(r#""a\nb""#, "a\nb")
+    json_test_str(r#""\t\r""#, "\t\r")
+    json_test_str(r#""\b""#, std.text.from_scalar(8))
+    json_test_str(r#""\f""#, std.text.from_scalar(12))
+    json_test_str(r#""\/""#, "/")
+    json_test_str(r#""\\""#, "\\")
+    json_test_str("\"\\\"\"", "\"")
+    json_test_str(r#""\u00e9""#, "é")
+    json_test_str(r#""\u20AC""#, "€")
+}
+
+test "json parse surrogate pair" {
+    json_test_str(r#""\uD83D\uDE00""#, "😀")
+    json_test_str(r#""\uD834\uDD1E""#, "𝄞")
+}
+
+test "json parse lone surrogate becomes replacement" {
+    json_test_str(r#""\uD800""#, "�")
+    json_test_str(r#""\uDC00x""#, "�x")
+    json_test_str(r#""\uD800\u0041""#, "�A")
+}
+
+// ---------- numbers ----------
+
+test "json parse number forms" {
+    json_test_num("0", 0.0)
+    json_test_num("-0", 0.0)
+    json_test_num("1", 1.0)
+    json_test_num("-1.5", -1.5)
+    json_test_num("1e3", 1000.0)
+    json_test_num("1E+2", 100.0)
+    json_test_num("2.5e-1", 0.25)
+    json_test_num("-12.75e2", -1275.0)
+}
+
+test "json parse rejects malformed numbers" {
+    json_test_reject("01")
+    json_test_reject("-01")
+    json_test_reject("1.")
+    json_test_reject(".5")
+    json_test_reject("+1")
+    json_test_reject("1e")
+    json_test_reject("1e+")
+    json_test_reject("--1")
+    json_test_reject("NaN")
+    json_test_reject("Infinity")
+}
+
+// ---------- duplicate keys ----------
+
+test "json parse duplicate keys keep last" {
+    let v = json_parse(r#"{"a":1,"a":2,"b":3}"#) ?? JsonVal.Null
+    assert json_u64(json_get(v, "a") ?? JsonVal.Null) == Option.Some(2)
+}
+
+// ---------- rejection ----------
+
+test "json parse rejects trailing garbage" {
+    json_test_reject("{} x")
+    json_test_reject("1 2")
+    json_test_reject("[] []")
+    json_test_reject("truefalse")
+    json_test_reject("nul")
+}
+
+test "json parse rejects malformed documents" {
+    json_test_reject("")
+    json_test_reject("   ")
+    json_test_reject("{")
+    json_test_reject("[")
+    json_test_reject("[1,]")
+    json_test_reject("{\"a\" 1}")
+    json_test_reject("{a:1}")
+    json_test_reject("'x'")
+    json_test_reject(r#""unterminated"#)
+    json_test_reject(r#""bad \x escape""#)
+    json_test_reject(r#""\u12""#)
+    json_test_reject(json_test_ctrl_input())
+}
+
+// ---------- depth cap ----------
+
+test "json depth cap" {
+    assert json_parse(json_test_nested(512)) is .Some(_)
+    assert json_parse(json_test_nested(513)) is .None
+}
+
+// ---------- whitespace and literals ----------
+
+test "json parse whitespace" {
+    assert json_parse(" \t\r\n[ ]\n") is .Some(_)
+    assert json_parse("{\n\"a\" :\t1\r}\n") is .Some(_)
+}
+
+test "json parse literals" {
+    json_test_bool("true", true)
+    json_test_bool("false", false)
+    json_test_null("null")
+}
+
+// ---------- flat helpers ----------
+
+test "json get helper" {
+    let v = json_parse(r#"{"a":1,"nested":{"b":[true]}}"#) ?? JsonVal.Null
+    assert json_get(v.clone(), "a") is .Some(_)
+    assert json_get(v.clone(), "nested") is .Some(_)
+    assert json_get(v.clone(), "b") is .None
+    assert json_get(v, "nested") is .Some(_)
+    assert json_get(JsonVal.Null, "a") is .None
+}
+
+test "json str helper" {
+    assert json_str(JsonVal.Str("x")) == Option.Some("x")
+    assert json_str(JsonVal.Num(1.0)) is .None
+    assert json_str(JsonVal.Null) is .None
+}
+
+test "json u64 helper" {
+    assert json_u64(JsonVal.Num(3.0)) == Option.Some(3)
+    assert json_u64(JsonVal.Num(0.0)) == Option.Some(0)
+    assert json_u64(JsonVal.Num(-0.0)) == Option.Some(0)
+    assert json_u64(JsonVal.Num(-1.0)) is .None
+    assert json_u64(JsonVal.Num(1.5)) is .None
+    assert json_u64(JsonVal.Num(std.f64.NAN)) is .None
+    assert json_u64(JsonVal.Num(std.f64.INFINITY)) is .None
+    assert json_u64(JsonVal.Num(1e20)) is .None
+    assert json_u64(JsonVal.Str("3")) is .None
+}

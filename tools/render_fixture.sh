@@ -42,25 +42,25 @@ check_json() {
 }
 
 echo "==> basic fixture (640x400)"
-cargo run -q -p megi-render -- tests/fixtures/render/basic.html "$outdir/megi-basic.png" \
+cargo run -q -p cruor-render -- tests/fixtures/render/basic.html "$outdir/cruor-basic.png" \
     --width 640 --height 400 --json | check_json
-python3 tools/png_check.py "$outdir/megi-basic.png"
-digest_file "$outdir/megi-basic.png"
+python3 tools/png_check.py "$outdir/cruor-basic.png"
+digest_file "$outdir/cruor-basic.png"
 
 echo "==> backgrounds fixture (800x600, background-image + list-style-image)"
-cargo run -q -p megi-render -- tests/fixtures/render/backgrounds.html "$outdir/megi-backgrounds.png" \
+cargo run -q -p cruor-render -- tests/fixtures/render/backgrounds.html "$outdir/cruor-backgrounds.png" \
     --json | check_json
-python3 tools/png_check.py "$outdir/megi-backgrounds.png"
-digest_file "$outdir/megi-backgrounds.png"
+python3 tools/png_check.py "$outdir/cruor-backgrounds.png"
+digest_file "$outdir/cruor-backgrounds.png"
 
 echo "==> scripting fixture (800x600, inline JS mutates text/colour)"
-cargo run -q -p megi-render -- tests/fixtures/render/js_text.html "$outdir/megi-js-text.png" --json | check_json
-python3 tools/png_check.py "$outdir/megi-js-text.png"
-digest_file "$outdir/megi-js-text.png"
-cargo run -q -p megi-render -- tests/fixtures/render/js_text.html \
-    "$outdir/megi-js-text-disabled.png" --no-scripting --json | check_json
-digest_file "$outdir/megi-js-text-disabled.png"
-if cmp -s "$outdir/megi-js-text.png" "$outdir/megi-js-text-disabled.png"; then
+cargo run -q -p cruor-render -- tests/fixtures/render/js_text.html "$outdir/cruor-js-text.png" --json | check_json
+python3 tools/png_check.py "$outdir/cruor-js-text.png"
+digest_file "$outdir/cruor-js-text.png"
+cargo run -q -p cruor-render -- tests/fixtures/render/js_text.html \
+    "$outdir/cruor-js-text-disabled.png" --no-scripting --json | check_json
+digest_file "$outdir/cruor-js-text-disabled.png"
+if cmp -s "$outdir/cruor-js-text.png" "$outdir/cruor-js-text-disabled.png"; then
     echo "ERROR: scripting did not change the PNG" >&2
     exit 1
 else
@@ -68,34 +68,34 @@ else
 fi
 
 echo "==> SVG image fixture (800x600, rasterized SVG <img>)"
-cargo run -q -p megi-render -- tests/fixtures/render/svg_img.html "$outdir/megi-svg-img.png" --json | check_json
-python3 tools/png_check.py "$outdir/megi-svg-img.png"
-digest_file "$outdir/megi-svg-img.png"
+cargo run -q -p cruor-render -- tests/fixtures/render/svg_img.html "$outdir/cruor-svg-img.png" --json | check_json
+python3 tools/png_check.py "$outdir/cruor-svg-img.png"
+digest_file "$outdir/cruor-svg-img.png"
 
 echo "==> Inline SVG fixture (800x600, <svg> replaced by synthetic <img> data URL)"
-cargo run -q -p megi-render -- tests/fixtures/render/svg_inline_simple.html "$outdir/megi-svg-inline.png" --json | check_json
-python3 tools/png_check.py "$outdir/megi-svg-inline.png"
-digest_file "$outdir/megi-svg-inline.png"
+cargo run -q -p cruor-render -- tests/fixtures/render/svg_inline_simple.html "$outdir/cruor-svg-inline.png" --json | check_json
+python3 tools/png_check.py "$outdir/cruor-svg-inline.png"
+digest_file "$outdir/cruor-svg-inline.png"
 
 echo "==> showcase fixture (1024x768, @import + media + images + backgrounds + table)"
-cargo run -q -p megi-render -- tests/fixtures/render/showcase/index.html \
-    "$outdir/megi-showcase.png" --width 1024 --height 768 --json | check_json
-python3 tools/png_check.py "$outdir/megi-showcase.png"
-digest_file "$outdir/megi-showcase.png"
+cargo run -q -p cruor-render -- tests/fixtures/render/showcase/index.html \
+    "$outdir/cruor-showcase.png" --width 1024 --height 768 --json | check_json
+python3 tools/png_check.py "$outdir/cruor-showcase.png"
+digest_file "$outdir/cruor-showcase.png"
 
 echo "==> full canvas 2D fixture (400x260, paths/gradients/drawImage/alpha/text/getImageData)"
 for run in 1 2; do
-    cargo run -q -p megi-render -- tests/fixtures/render/canvas_full.html \
-        "$outdir/megi-canvas-full-$run.png" --width 400 --height 260 --json | check_json
-    python3 tools/png_check.py "$outdir/megi-canvas-full-$run.png"
-    md5_file "$outdir/megi-canvas-full-$run.png"
+    cargo run -q -p cruor-render -- tests/fixtures/render/canvas_full.html \
+        "$outdir/cruor-canvas-full-$run.png" --width 400 --height 260 --json | check_json
+    python3 tools/png_check.py "$outdir/cruor-canvas-full-$run.png"
+    md5_file "$outdir/cruor-canvas-full-$run.png"
 done
-if ! cmp -s "$outdir/megi-canvas-full-1.png" "$outdir/megi-canvas-full-2.png"; then
+if ! cmp -s "$outdir/cruor-canvas-full-1.png" "$outdir/cruor-canvas-full-2.png"; then
     echo "ERROR: canvas_full md5 differs between the two runs" >&2
     exit 1
 fi
 echo "canvas_full PNG is byte-identical across two runs (md5 above)"
-if cmp -s "$outdir/megi-canvas-full-1.png" tests/fixtures/render/canvas_full/golden.png; then
+if cmp -s "$outdir/cruor-canvas-full-1.png" tests/fixtures/render/canvas_full/golden.png; then
     echo "canvas_full PNG matches the versioned golden byte-for-byte"
 else
     echo "ERROR: canvas_full PNG does not match tests/fixtures/render/canvas_full/golden.png" >&2
@@ -104,17 +104,17 @@ fi
 
 echo "==> software WebGL 1 triangle fixture (400x260, deterministic edge raster)"
 for run in 1 2; do
-    cargo run -q -p megi-render -- tests/fixtures/render/webgl_triangle.html \
-        "$outdir/megi-webgl-triangle-$run.png" --width 400 --height 260 --json | check_json
-    python3 tools/png_check.py "$outdir/megi-webgl-triangle-$run.png"
-    md5_file "$outdir/megi-webgl-triangle-$run.png"
+    cargo run -q -p cruor-render -- tests/fixtures/render/webgl_triangle.html \
+        "$outdir/cruor-webgl-triangle-$run.png" --width 400 --height 260 --json | check_json
+    python3 tools/png_check.py "$outdir/cruor-webgl-triangle-$run.png"
+    md5_file "$outdir/cruor-webgl-triangle-$run.png"
 done
-if ! cmp -s "$outdir/megi-webgl-triangle-1.png" "$outdir/megi-webgl-triangle-2.png"; then
+if ! cmp -s "$outdir/cruor-webgl-triangle-1.png" "$outdir/cruor-webgl-triangle-2.png"; then
     echo "ERROR: webgl_triangle md5 differs between the two runs" >&2
     exit 1
 fi
 echo "webgl_triangle PNG is byte-identical across two runs (md5 above)"
-if cmp -s "$outdir/megi-webgl-triangle-1.png" tests/fixtures/render/webgl_triangle/golden.png; then
+if cmp -s "$outdir/cruor-webgl-triangle-1.png" tests/fixtures/render/webgl_triangle/golden.png; then
     echo "webgl_triangle PNG matches the versioned golden byte-for-byte"
 else
     echo "ERROR: webgl_triangle PNG does not match tests/fixtures/render/webgl_triangle/golden.png" >&2
@@ -122,7 +122,7 @@ else
 fi
 
 echo "==> golden comparison"
-if cmp -s "$outdir/megi-showcase.png" tests/fixtures/render/showcase/golden.png; then
+if cmp -s "$outdir/cruor-showcase.png" tests/fixtures/render/showcase/golden.png; then
     echo "showcase PNG matches the versioned golden byte-for-byte"
 else
     echo "ERROR: showcase PNG does not match tests/fixtures/render/showcase/golden.png" >&2

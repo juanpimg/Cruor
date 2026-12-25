@@ -1,0 +1,478 @@
+namespace cruor_browser
+
+// Ports crates/browser/src/a11y/tests.rs.
+//
+// The oracle parses fixtures with `cruor_webview::html::parse_document`; this
+// lane has no HTML crate, so the tests name the `cruor_html.parse_document`
+// contract of lanes/html-port (the same parser interface). Integration swaps
+// in the real module; nothing else in the tests is engine-dependent.
+
+fn doc(html: str) -> cruor_core.Document {
+    cruor_html.parse_document(html, true)
+}
+
+fn has_role(roles: Vec<str>, wanted: str) -> bool {
+    for role in roles {
+        if role == wanted {
+            return true
+        }
+    }
+    false
+}
+
+fn has_name(nodes: Vec<AccessNode>, wanted: str) -> bool {
+    for node in nodes {
+        if node.name == wanted {
+            return true
+        }
+    }
+    false
+}
+
+fn element_named(
+    document: cruor_core.Document,
+    node: cruor_core.NodeId,
+    wanted: str,
+) -> bool {
+    match document.try_node(node) {
+        .Some(n) => match n.as_element() {
+            .Some(element) => element.local_name == wanted,
+            .None => false,
+        },
+        .None => false,
+    }
+}
+
+test "roles_cover_explicit_and_implicit_tags" {
+    let document = doc(
+        "<button>Go</button><input type=checkbox><a href=/x>link</a><div role=alert>w</div><select multiple><option>a</option></select>",
+    )
+    let body = match document.body() {
+        .Some(body) => body,
+        .None => {
+            assert false
+            document.root()
+        }
+    }
+    let roles: Vec<str> = []
+    for node in document.descendants(body) {
+        if role(document, node) is .Some(role_text) {
+            roles.push(role_text)
+        }
+    }
+    assert has_role(roles.clone(), "button")
+    assert has_role(roles.clone(), "checkbox")
+    assert has_role(roles.clone(), "link")
+    assert has_role(roles.clone(), "alert")
+    assert has_role(roles.clone(), "listbox")
+}
+
+test "names_hidden_and_disabled_states" {
+    let document = doc(
+        "<button aria-label=Save>X</button><button aria-disabled=true>D</button><p aria-hidden=true>hidden</p><span id=l>Label</span><button aria-labelledby=l>Y</button>",
+    )
+    let body = match document.body() {
+        .Some(body) => body,
+        .None => {
+            assert false
+            document.root()
+        }
+    }
+    let buttons: Vec<cruor_core.NodeId> = []
+    for node in document.descendants(body) {
+        if role(document, node) is .Some(role_text) && role_text == "button" {
+            buttons.push(node)
+        }
+    }
+    assert name(document, buttons[0]) == "Save"
+    assert is_disabled(document, buttons[1])
+    assert name(document, buttons[2]) == "Label"
+    let hidden: Option<cruor_core.NodeId> = Option.None
+    for node in document.descendants(body) {
+        if role(document, node).is_none() && element_named(document, node, "p") {
+            hidden = Option.Some(node)
+            break
+        }
+    }
+    match hidden {
+        .Some(node) => assert is_hidden(document, node),
+        .None => assert false,
+    }
+}
+
+test "focus_order_skips_hidden_and_disabled_controls" {
+    let document = doc(
+        "<button>One</button><button disabled>Two</button><button aria-hidden=true>Three</button><a href=/x>Four</a><button aria-disabled=true>Five</button>",
+    )
+    let body = match document.body() {
+        .Some(body) => body,
+        .None => {
+            assert false
+            document.root()
+        }
+    }
+    let order = focus_order(document, body)
+    let names: Vec<str> = []
+    for node in order {
+        names.push(name(document, node))
+    }
+    assert names == ["One", "Four"]
+}
+
+test "access_snapshot_exposes_aria_attributes" {
+    let document = doc(
+        "<main><h1>T</h1><form><input aria-label=Email><button aria-disabled=true>Send</button></form></main>",
+    )
+    let body = match document.body() {
+        .Some(body) => body,
+        .None => {
+            assert false
+            document.root()
+        }
+    }
+    let nodes = collect(document, body)
+    let has_main = false
+    let has_heading = false
+    let has_textbox = false
+    let has_disabled_button = false
+    for node in nodes {
+        if node.role == "main" {
+            has_main = true
+        }
+        if node.role == "heading" && node.name == "T" {
+            has_heading = true
+        }
+        if node.role == "textbox" && node.name == "Email" {
+            has_textbox = true
+        }
+        if node.role == "button" && node.disabled {
+            has_disabled_button = true
+        }
+    }
+    assert has_main
+    assert has_heading
+    assert has_textbox
+    assert has_disabled_button
+}
+
+test "input_types_get_specific_roles" {
+    let document =
+        doc("<input type=checkbox><input type=radio><input type=submit><input type=search><input>")
+    let body = match document.body() {
+        .Some(body) => body,
+        .None => {
+            assert false
+            document.root()
+        }
+    }
+    let roles: Vec<str> = []
+    for node in document.descendants(body) {
+        if role(document, node) is .Some(role_text) {
+            roles.push(role_text)
+        }
+    }
+    assert roles == ["checkbox", "radio", "button", "searchbox", "textbox"]
+}
+
+test "hidden_aria_subtree_is_excluded" {
+    let document = doc("<div aria-hidden=true><button>Hidden</button></div><button>Shown</button>")
+    let body = match document.body() {
+        .Some(body) => body,
+        .None => {
+            assert false
+            document.root()
+        }
+    }
+    let nodes = collect(document, body)
+    assert has_name(nodes.clone(), "Shown")
+    assert !has_name(nodes, "Hidden")
+}
+
+test "html_boolean_hidden_and_inert_ignore_false_value" {
+    // #2386: WHATWG HTML §6.1 — a boolean attribute is true by presence. Only
+    // `aria-hidden` is an ARIA enumerated attribute whose "false" means visible.
+    let document = doc(
+        "<button hidden=\"false\">Hidden</button><button inert=\"false\">Inert</button><button hidden>HiddenBare</button><button aria-hidden=\"false\">Shown</button>",
+    )
+    let body = match document.body() {
+        .Some(body) => body,
+        .None => {
+            assert false
+            document.root()
+        }
+    }
+    let nodes = collect(document, body)
+    let names: Vec<str> = []
+    for node in nodes {
+        names.push(node.name.clone())
+    }
+    let saw_hidden = false
+    let saw_inert = false
+    let saw_hidden_bare = false
+    let saw_shown = false
+    for name_text in names {
+        if name_text == "Hidden" {
+            saw_hidden = true
+        }
+        if name_text == "Inert" {
+            saw_inert = true
+        }
+        if name_text == "HiddenBare" {
+            saw_hidden_bare = true
+        }
+        if name_text == "Shown" {
+            saw_shown = true
+        }
+    }
+    assert !saw_hidden
+    assert !saw_inert
+    assert !saw_hidden_bare
+    assert saw_shown
+
+    let focus_names: Vec<str> = []
+    for node in focus_order(document, body) {
+        focus_names.push(name(document, node))
+    }
+    let focus_hidden = false
+    let focus_inert = false
+    let focus_shown = false
+    for name_text in focus_names {
+        if name_text == "Hidden" {
+            focus_hidden = true
+        }
+        if name_text == "Inert" {
+            focus_inert = true
+        }
+        if name_text == "Shown" {
+            focus_shown = true
+        }
+    }
+    assert !focus_hidden
+    assert !focus_inert
+    assert focus_shown
+}
+
+test "closed_dialog_is_hidden_and_modal_dialog_traps_focus" {
+    let document = doc(
+        "<button>Outside</button><dialog><button>Closed</button></dialog><dialog open data-cruor-modal=1><button>First</button><a href=/next>Next</a></dialog>",
+    )
+    let body = match document.body() {
+        .Some(body) => body,
+        .None => {
+            assert false
+            document.root()
+        }
+    }
+    let names: Vec<str> = []
+    for node in focus_order(document, body) {
+        names.push(name(document, node))
+    }
+    assert names == ["First", "Next"]
+
+    let nodes = collect(document, body)
+    assert nodes[0].role == "dialog"
+    assert has_name(nodes.clone(), "First")
+    assert !has_name(nodes.clone(), "Outside")
+    assert !has_name(nodes, "Closed")
+}
+
+test "snapshot_exposes_identity_parent_and_focusability" {
+    let document = doc(
+        "<main><h1>Title</h1><button id=b>Send</button><span aria-hidden=true>secret</span></main>",
+    )
+    let body = match document.body() {
+        .Some(body) => body,
+        .None => {
+            assert false
+            document.root()
+        }
+    }
+    let nodes = snapshot(document, body)
+    let button = match find_snapshot(nodes.clone(), "Send") {
+        .Some(node) => node,
+        .None => {
+            assert false
+            SnapshotNode {
+                id: document.root(),
+                parent: Option.None,
+                role: "",
+                name: "",
+                disabled: false,
+                hidden: false,
+                focusable: false,
+                checked: Option.None,
+                pressed: Option.None,
+                expanded: Option.None,
+                level: Option.None,
+                value: Option.None,
+                live: Option.None,
+                description: "",
+            }
+        }
+    }
+    assert button.role == "button"
+    assert button.focusable
+    assert button.parent.is_some()
+    assert !has_snapshot_name(nodes, "secret")
+}
+
+fn find_snapshot(nodes: Vec<SnapshotNode>, wanted: str) -> Option<SnapshotNode> {
+    let i: u64 = 0
+    while i < nodes.len() {
+        if nodes[i].name == wanted {
+            return Option.Some(nodes[i].clone())
+        }
+        i += 1
+    }
+    Option.None
+}
+
+fn has_snapshot_name(nodes: Vec<SnapshotNode>, wanted: str) -> bool {
+    for node in nodes {
+        if node.name == wanted {
+            return true
+        }
+    }
+    false
+}
+
+test "serialize_produces_consumable_json" {
+    let document = doc("<button aria-label='Say \"hi\"'>Go</button>")
+    let body = match document.body() {
+        .Some(body) => body,
+        .None => {
+            assert false
+            document.root()
+        }
+    }
+    let json = serialize(document, body)
+    assert json.starts_with("[") && json.ends_with("]")
+    assert json.contains("\"role\":\"button\"")
+    assert json.contains("\"focusable\":true")
+    assert json.contains("\\\"")
+}
+
+test "serialize_escapes_all_c0_controls_in_json" {
+    // RFC 8259 §7: U+0000..U+001F must be escaped; emitted raw they make invalid JSON.
+    let document = doc("<button aria-label='A&#x1;B&#x1b;C'>Go</button>")
+    let body = match document.body() {
+        .Some(body) => body,
+        .None => {
+            assert false
+            document.root()
+        }
+    }
+    let json = serialize(document, body)
+    assert json.contains("\"name\":\"A\\u0001B\\u001bC\"")
+    assert !json.contains(std.text.from_scalar(1))
+    assert !json.contains(std.text.from_scalar(27))
+    // This parser rejects unescaped controls, exactly like JavaScript's JSON.parse.
+    let parsed = json_parse(json)
+    assert parsed.is_some()
+}
+
+test "escape_json_handles_every_c0_control" {
+    // RFC 8259 §7: the whole U+0000..U+001F range, not just \n, \r and \t.
+    let all = ""
+    let code: u32 = 0
+    while code <= 31 {
+        all.push(std.text.from_scalar(code))
+        code += 1
+    }
+    let escaped = escape_json(all)
+    let control: u32 = 0
+    while control <= 31 {
+        if control == 10 {
+            assert escaped.contains("\\n")
+        } else if control == 13 {
+            assert escaped.contains("\\r")
+        } else if control == 9 {
+            assert escaped.contains("\\t")
+        } else {
+            assert escaped.contains("\\u${hex4_for_test(control)}")
+        }
+        control += 1
+    }
+    for ch in escaped.chars() {
+        let scalar: u32 = ch
+        assert scalar >= 32
+    }
+}
+
+fn hex4_for_test(value: u32) -> str {
+    let out = ""
+    push_hex4(mut out, value)
+    out
+}
+
+test "stacked_modal_dialogs_focus_topmost_modal" {
+    let document = doc(
+        "<dialog open data-cruor-modal=1><button>Lower</button></dialog><dialog open data-cruor-modal=2><button>Upper</button></dialog>",
+    )
+    let body = match document.body() {
+        .Some(body) => body,
+        .None => {
+            assert false
+            document.root()
+        }
+    }
+    let names: Vec<str> = []
+    for node in focus_order(document, body) {
+        names.push(name(document, node))
+    }
+    assert names == ["Upper"]
+}
+
+test "snapshot_exposes_widget_states" {
+    let document = doc(
+        "<input type=checkbox checked id=cb> <button aria-pressed=true id=toggle>x</button> <div role=button aria-expanded=false id=tree>x</div> <h2 id=title>Title</h2> <input type=text value=hello id=field>",
+    )
+    let snap = snapshot(document, document.root())
+    let cb = element_id(document, "cb")
+    let toggle = element_id(document, "toggle")
+    let tree = element_id(document, "tree")
+    let title = element_id(document, "title")
+    let field = element_id(document, "field")
+    assert find_by_id(snap.clone(), cb).checked == Option.Some(true)
+    assert find_by_id(snap.clone(), toggle).pressed == Option.Some(true)
+    assert find_by_id(snap.clone(), tree).expanded == Option.Some(false)
+    assert find_by_id(snap.clone(), title).level == Option.Some(2)
+    assert find_by_id(snap, field).value == Option.Some("hello")
+}
+
+fn element_id(document: cruor_core.Document, id: str) -> cruor_core.NodeId {
+    match document.get_element_by_id(id) {
+        .Some(node) => node,
+        .None => {
+            assert false
+            document.root()
+        }
+    }
+}
+
+fn find_by_id(nodes: Vec<SnapshotNode>, id: cruor_core.NodeId) -> SnapshotNode {
+    let i: u64 = 0
+    while i < nodes.len() {
+        if nodes[i].id == id {
+            return nodes[i].clone()
+        }
+        i += 1
+    }
+    assert false
+    SnapshotNode {
+        id,
+        parent: Option.None,
+        role: "",
+        name: "",
+        disabled: false,
+        hidden: false,
+        focusable: false,
+        checked: Option.None,
+        pressed: Option.None,
+        expanded: Option.None,
+        level: Option.None,
+        value: Option.None,
+        live: Option.None,
+        description: "",
+    }
+}

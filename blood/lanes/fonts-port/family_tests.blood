@@ -1,0 +1,233 @@
+namespace cruor_fonts
+
+// Ports the family-list tests of crates/fonts/src/db/tests.rs and
+// db/tests_digest.rs (fontconfig substitution), adapted to Blood's
+// `mut` call-site markers.
+
+fn fam_has_serif(families: Vec<Family>) -> bool {
+    for family in families {
+        match family {
+            .Serif => return true,
+            _ => {}
+        }
+    }
+    false
+}
+
+fn fam_has_name(families: Vec<Family>, name: str) -> bool {
+    for family in families {
+        match family {
+            .Name(found) => {
+                if found == name {
+                    return true
+                }
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
+fn fam_name_position(families: Vec<Family>, name: str) -> Option<u64> {
+    let position: Option<u64> = .None
+    let index: u64 = 0
+    for family in families {
+        match family {
+            .Name(found) => {
+                if found == name && position.is_none() {
+                    position = .Some(index)
+                }
+            }
+            _ => {}
+        }
+        index += 1
+    }
+    position
+}
+
+fn fam_option_is(value: Option<str>, want: str) -> bool {
+    match value {
+        .Some(text) => text == want,
+        .None => false,
+    }
+}
+
+fn fam_repeat(text: str, count: u64) -> str {
+    let out = ""
+    for _ in 0..count {
+        out.push(text.clone())
+    }
+    out
+}
+
+test "generic fallback is appended only when needed" {
+    let explicit = parse_font_families("Arial")
+    ensure_generic_fallback(mut explicit)
+    assert explicit.len() == 2
+    assert explicit[explicit.len() - 1] == "sans-serif"
+
+    let with_generic = parse_font_families("Arial, serif")
+    ensure_generic_fallback(mut with_generic)
+    assert with_generic.len() == 2
+    assert with_generic[with_generic.len() - 1] == "serif"
+
+    // A quoted generic is a literal family name, so the fallback is still needed.
+    let quoted = parse_font_families("\"serif\"")
+    ensure_generic_fallback(mut quoted)
+    assert quoted.len() == 2
+    assert quoted[quoted.len() - 1] == "sans-serif"
+}
+
+test "quoted generic name stays a literal family" {
+    let unquoted = parse_font_families("serif")
+    let quoted = parse_font_families("\"serif\"")
+    assert !is_quoted_family(unquoted[0].clone())
+    assert is_quoted_family(quoted[0].clone())
+    assert unmark_family(quoted[0].clone()) == "serif"
+
+    let expanded_unquoted = expand_families(unquoted.view_of())
+    let expanded_quoted = expand_families(quoted.view_of())
+    assert fam_has_serif(expanded_unquoted.clone())
+    assert !fam_has_serif(expanded_quoted.clone())
+    assert fam_has_name(expanded_quoted, "serif")
+}
+
+test "parse families splits top-level commas and trims" {
+    let parsed = parse_font_families("  Foo , Bar  ")
+    assert parsed.len() == 2
+    assert parsed[0] == "Foo"
+    assert parsed[1] == "Bar"
+    // Empty input gets the documented default generic.
+    let empty = parse_font_families("")
+    assert empty.len() == 1
+    assert empty[0] == "sans-serif"
+}
+
+test "parse families keeps one matched quote pair" {
+    let parsed = parse_font_families("\"a, b\"")
+    assert parsed.len() == 1
+    assert unmark_family(parsed[0].clone()) == "a, b"
+    assert is_quoted_family(parsed[0].clone())
+    // Mismatched quotes stay literal (#605).
+    let mismatched = parse_font_families("\"abc")
+    assert mismatched[0] == "\"abc"
+}
+
+test "parse families unescapes backslashes" {
+    let parsed = parse_font_families("\"a\\\"b\"")
+    assert parsed.len() == 1
+    assert unmark_family(parsed[0].clone()) == "a\"b"
+}
+
+test "parse families caps one entry on a char boundary" {
+    let long = fam_repeat("a".clone(), 300)
+    let parsed = parse_font_families("\"${long}\"")
+    assert parsed.len() == 1
+    assert unmark_family(parsed[0].clone()).len() == 256
+}
+
+test "parse families caps the family count" {
+    let input = ""
+    for _ in 0..300 {
+        input.push("a,")
+    }
+    let parsed = parse_font_families(input)
+    assert parsed.len() == 256
+}
+
+test "fontconfig metrics-critical families match fontconfig" {
+    // Times New Roman must use the metric-compatible Liberation Serif, not a
+    // generic serif; Noto Serif is wider and inflates every legacy page.
+    assert fam_option_is(fontconfig_substitute("times new roman"), "Liberation Serif")
+    assert fam_option_is(fontconfig_substitute("arial"), "Liberation Sans")
+    assert fam_option_is(fontconfig_substitute("helvetica"), "Nimbus Sans")
+    assert fam_option_is(fontconfig_substitute("courier new"), "Liberation Mono")
+    assert fam_option_is(fontconfig_substitute("courier"), "Nimbus Mono PS")
+    assert fam_option_is(fontconfig_substitute("palatino"), "P052")
+    assert fam_option_is(fontconfig_substitute("consolas"), "DejaVu Sans Mono")
+    assert fontconfig_substitute("unknown family").is_none()
+}
+
+test "noto sans aliases are covered" {
+    let aliases: Vec<str> = [
+        "verdana".clone(),
+        "tahoma".clone(),
+        "trebuchet ms".clone(),
+        "calibri".clone(),
+        "segoe ui".clone(),
+        "helvetica neue".clone(),
+        "lucida console".clone(),
+        "lucida sans".clone(),
+        "impact".clone(),
+        "monaco".clone(),
+        "menlo".clone(),
+        "arial black".clone(),
+    ]
+    for family in aliases {
+        assert fam_option_is(fontconfig_substitute(family), "Noto Sans")
+    }
+    assert fam_option_is(fontconfig_substitute("georgia"), "Noto Serif")
+    assert fam_option_is(fontconfig_substitute("comic sans ms"), "Z003")
+}
+
+test "substitute is tried before the generic fallbacks" {
+    let families: Vec<str> = ["Times New Roman".clone(), "serif".clone()]
+    let expanded = expand_families(families.view_of())
+    let literal = fam_name_position(expanded.clone(), "Times New Roman") ?? 999
+    let substitute = fam_name_position(expanded.clone(), "Liberation Serif") ?? 999
+    let generic = fam_name_position(expanded, "DejaVu Serif") ?? 999
+    assert literal < substitute
+    assert substitute < generic
+}
+
+test "chrome default fallback only for unsubstituted named families" {
+    let families: Vec<str> = ["Verdana".clone()]
+    ensure_chrome_default_fallback(mut families)
+    assert families.len() == 2
+    assert families[1] == "Times New Roman"
+
+    // Arial is a metric-compatible MS-core alias: no UA default is appended.
+    let arial: Vec<str> = ["Arial".clone()]
+    ensure_chrome_default_fallback(mut arial)
+    assert arial.len() == 1
+
+    // A generic is the author's choice and wins over the UA default.
+    let generic: Vec<str> = ["sans-serif".clone()]
+    ensure_chrome_default_fallback(mut generic)
+    assert generic.len() == 1
+
+    // Quoted names are literal families, so they still get the default.
+    let quoted = parse_font_families("\"Verdana\"")
+    ensure_chrome_default_fallback(mut quoted)
+    assert quoted.len() == 2
+    assert quoted[1] == "Times New Roman"
+}
+
+test "sans serif expands to named Chrome defaults before the generic" {
+    let families: Vec<str> = ["sans-serif".clone()]
+    let expanded = expand_families(families.view_of())
+    match expanded[0] {
+        .Name(first) => assert first == "Arial",
+        _ => assert false,
+    }
+    match expanded[expanded.len() - 1] {
+        .SansSerif => {}
+        _ => assert false,
+    }
+}
+
+test "system ui is a literal name, not the sans generic" {
+    let families: Vec<str> = ["system-ui".clone()]
+    let expanded = expand_families(families.view_of())
+    assert !fam_has_serif(expanded.clone())
+    let has_sans_generic = false
+    for family in expanded.clone() {
+        match family {
+            .SansSerif => has_sans_generic = true,
+            _ => {}
+        }
+    }
+    assert !has_sans_generic
+    // The literal name is kept as a last resort.
+    assert fam_has_name(expanded, "system-ui")
+}

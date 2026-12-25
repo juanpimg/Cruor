@@ -1,0 +1,415 @@
+namespace cruor
+
+// JavaScript number formatting: ECMA-262 Number::toString (radix 10) and
+// Number.prototype.toFixed.
+//
+// Number::toString prints the shortest decimal string that parses back to the
+// same f64, and switches to exponential form when the decimal exponent is
+// outside [1e-6, 1e21). toFixed rounds to a fixed count of fraction digits.
+//
+// Both are built on the exact decimal expansion of a binary64 value. A finite
+// positive f64 is m * 2^e with m an integer below 2^53, so
+//   e >= 0: value = (m * 2^e)          (an integer)
+//   e <  0: value = (m * 5^-e) / 10^-e (a finite decimal)
+// The numerator is held in a small big integer (base 10^9 limbs in a Vec<u32>)
+// and every digit is therefore exact, no error is accumulated.
+//
+// The shortest representation is found by trying 1..17 significant digits:
+// at each length the floor and the ceiling of the exact value are both
+// rendered and parsed back with std.num.parse_f64; the first one that returns
+// the original value wins. 17 digits always round-trip, so the loop is bounded.
+//
+// Public entry points: numfmt_to_str, numfmt_to_fixed. Everything else is
+// private and prefixed numfmt_.
+
+struct NumFmtDecimal {
+    // Significant decimal digits, no leading zeros.
+    digits: str,
+    // Decimal exponent position: value = digits * 10^(point - digits.len()).
+    point: i64,
+}
+
+const NumFmtDecimal.LIMB_BASE: u64 = 1_000_000_000
+const NumFmtDecimal.MANTISSA_HIDDEN: u64 = 4_503_599_627_370_496
+const NumFmtDecimal.MANTISSA_MASK: u64 = 4_503_599_627_370_495
+const NumFmtDecimal.EXP_MASK: u64 = 2_047
+const NumFmtDecimal.MAX_SIGNIFICANT: u64 = 17
+const NumFmtDecimal.MAX_FRACTION: u64 = 100
+const NumFmtDecimal.EXP_LIMIT: i64 = 21
+const NumFmtDecimal.ZERO_EXPONENT: i64 = 1_074
+
+// ---------------------------------------------------------------- big integer
+
+// Fills limbs (little endian, base 10^9) with the decimal limbs of m.
+fn numfmt_fill_limbs(mut limbs: Vec<u32>, m: u64) {
+    let x = m
+    while x > 0 {
+        limbs.push((x % NumFmtDecimal.LIMB_BASE).to_u32())
+        x = x / NumFmtDecimal.LIMB_BASE
+    }
+    if limbs.len() == 0 {
+        limbs.push(0)
+    }
+}
+
+// limbs *= factor, for a small factor (2 or 5 here).
+fn numfmt_mul_small(mut limbs: Vec<u32>, factor: u64) {
+    let carry: u64 = 0
+    let i: u64 = 0
+    let len = limbs.len()
+    while i < len {
+        let prod = limbs[i].to_u64() * factor + carry
+        limbs[i] = (prod % NumFmtDecimal.LIMB_BASE).to_u32()
+        carry = prod / NumFmtDecimal.LIMB_BASE
+        i += 1
+    }
+    while carry > 0 {
+        limbs.push((carry % NumFmtDecimal.LIMB_BASE).to_u32())
+        carry = carry / NumFmtDecimal.LIMB_BASE
+    }
+}
+
+// Appends x as exactly nine decimal digits.
+fn numfmt_push_padded9(mut out: str, x: u32) {
+    let div: u32 = 100_000_000
+    let v = x
+    while div > 0 {
+        let d = v / div
+        out.push(std.text.from_scalar(d + 48))
+        v = v % div
+        div = div / 10
+    }
+}
+
+// Renders limbs as a decimal digit string without leading zeros.
+fn numfmt_limbs_to_digits(limbs: Vec<u32>) -> str {
+    let out = ""
+    let i = limbs.len()
+    std.text.push_u64(mut out, limbs[i - 1].to_u64())
+    while i > 1 {
+        i -= 1
+        numfmt_push_padded9(mut out, limbs[i - 1])
+    }
+    out
+}
+
+// ------------------------------------------------------- exact decimal value
+
+// Exact decimal expansion of a positive finite f64 (zero is handled by the
+// callers). The result can hold hundreds of digits, e.g. 751 for 5e-324.
+fn numfmt_exact(v: f64) -> NumFmtDecimal {
+    let bits = std.f64.to_bits(v)
+    let exp_field = (bits >> 52) & NumFmtDecimal.EXP_MASK
+    let frac = bits & NumFmtDecimal.MANTISSA_MASK
+    let m: u64 = 0
+    let e2: i64 = 0
+    if exp_field == 0 {
+        m = frac
+        e2 = 0 - NumFmtDecimal.ZERO_EXPONENT
+    } else {
+        m = frac + NumFmtDecimal.MANTISSA_HIDDEN
+        e2 = exp_field.to_i64() - 1_075
+    }
+    let limbs: Vec<u32> = []
+    numfmt_fill_limbs(mut limbs, m)
+    let k: i64 = 0
+    if e2 >= 0 {
+        let i: i64 = 0
+        while i < e2 {
+            numfmt_mul_small(mut limbs, 2)
+            i += 1
+        }
+    } else {
+        k = 0 - e2
+        let i: i64 = 0
+        while i < k {
+            numfmt_mul_small(mut limbs, 5)
+            i += 1
+        }
+    }
+    let digits = numfmt_limbs_to_digits(limbs)
+    let point = digits.len().to_i64() - k
+    NumFmtDecimal { digits, point }
+}
+
+// ------------------------------------------------------------------- helpers
+
+// Drops trailing zeros, keeping at least one digit.
+fn numfmt_trim_zeros(s: str) -> str {
+    let end = s.len()
+    while end > 1 && s.byte(end - 1) == 48 {
+        end -= 1
+    }
+    s[0..end].clone()
+}
+
+// Adds one to a decimal digit string; the result can be one digit longer.
+fn numfmt_increment(s: str) -> str {
+    let end = s.len()
+    let i = end
+    while i > 0 && s.byte(i - 1) == 57 {
+        i -= 1
+    }
+    let out = ""
+    if i == 0 {
+        out.push("1")
+        let z: u64 = 0
+        while z < end {
+            out.push("0")
+            z += 1
+        }
+        return out
+    }
+    out.push(s[0..i - 1])
+    out.push(std.text.from_scalar(s.byte(i - 1).to_u32() + 1))
+    let z = i
+    while z < end {
+        out.push("0")
+        z += 1
+    }
+    out
+}
+
+// Plain (never exponential) decimal rendering, used for the round-trip check.
+fn numfmt_render_plain(s: str, n: i64) -> str {
+    let out = ""
+    let k = s.len().to_i64()
+    if n >= k {
+        out.push(s)
+        let z: i64 = 0
+        while z < n - k {
+            out.push("0")
+            z += 1
+        }
+    } else if n > 0 {
+        out.push(s[0..n.to_u64()])
+        out.push(".")
+        out.push(s[n.to_u64()..])
+    } else {
+        out.push("0.")
+        let z: i64 = 0
+        while z < -n {
+            out.push("0")
+            z += 1
+        }
+        out.push(s)
+    }
+    out
+}
+
+// Fixed-point rendering with exactly f fraction digits.
+fn numfmt_render_fixed(r: str, n: i64, f: u64) -> str {
+    let out = ""
+    if n <= 0 {
+        out.push("0")
+    } else {
+        let i: u64 = 0
+        while i < n.to_u64() {
+            if i < r.len() {
+                out.push(r[i..i + 1])
+            } else {
+                out.push("0")
+            }
+            i += 1
+        }
+    }
+    if f > 0 {
+        out.push(".")
+        let j: u64 = 0
+        while j < f {
+            let idx = n + j.to_i64()
+            if idx >= 0 && idx.to_u64() < r.len() {
+                let at = idx.to_u64()
+                out.push(r[at..at + 1])
+            } else {
+                out.push("0")
+            }
+            j += 1
+        }
+    }
+    out
+}
+
+// Rounds the exact expansion to `keep` significant digits (keep may be <= 0),
+// half away from zero, matching ECMA-262's "if two, pick the larger n".
+fn numfmt_round(dec: NumFmtDecimal, keep: i64) -> NumFmtDecimal {
+    let d = dec.digits
+    let n = dec.point
+    if keep <= 0 {
+        if keep == 0 && d.byte(0) >= 53 {
+            return NumFmtDecimal { digits: "1", point: n + 1 }
+        }
+        return NumFmtDecimal { digits: "0", point: n }
+    }
+    let k = keep.to_u64()
+    if k >= d.len() {
+        return dec.clone()
+    }
+    let head = d[0..k]
+    if d.byte(k) >= 53 {
+        let up = numfmt_increment(head)
+        let up_point = if up.len() > head.len() { n + 1 } else { n }
+        return NumFmtDecimal { digits: up, point: up_point }
+    }
+    NumFmtDecimal { digits: head.clone(), point: n }
+}
+
+// Whether a decimal with these significant digits and point parses back to v.
+fn numfmt_roundtrips(v: f64, digits: str, point: i64) -> bool {
+    let cand = numfmt_render_plain(digits, point)
+    // NaN is never equal to v (v is finite and positive here), so it is a
+    // safe sentinel for a parse failure.
+    let parsed = std.num.parse_f64(cand) ?? std.f64.NAN
+    parsed == v
+}
+
+// Shortest significant-digit string that round-trips to v.
+fn numfmt_shortest(v: f64, dec: NumFmtDecimal) -> NumFmtDecimal {
+    let d = dec.digits
+    let n = dec.point
+    let limit = d.len()
+    if limit > NumFmtDecimal.MAX_SIGNIFICANT {
+        limit = NumFmtDecimal.MAX_SIGNIFICANT
+    }
+    let p: u64 = 1
+    while p <= limit {
+        let head = d[0..p]
+        let floor_digits = numfmt_trim_zeros(head)
+        if numfmt_roundtrips(v, floor_digits, n) {
+            return NumFmtDecimal { digits: floor_digits, point: n }
+        }
+        let ceil_raw = numfmt_increment(head)
+        let ceil_point = if ceil_raw.len() > head.len() { n + 1 } else { n }
+        let ceil_digits = numfmt_trim_zeros(ceil_raw)
+        if numfmt_roundtrips(v, ceil_digits, ceil_point) {
+            return NumFmtDecimal { digits: ceil_digits.clone(), point: ceil_point }
+        }
+        p += 1
+    }
+    // Unreachable for finite v when parse_f64 is correctly rounded; keep a
+    // sane 17-digit truncation as a documented fallback.
+    NumFmtDecimal { digits: numfmt_trim_zeros(d[0..limit]).clone(), point: n }
+}
+
+// ECMA-262 Number::toString layout (radix 10) for significant digits s and
+// decimal exponent position n (value = s * 10^(n - s.len())).
+fn numfmt_format(s: str, n: i64) -> str {
+    let k = s.len().to_i64()
+    let out = ""
+    if k <= n && n <= NumFmtDecimal.EXP_LIMIT {
+        out.push(s)
+        let z: i64 = 0
+        while z < n - k {
+            out.push("0")
+            z += 1
+        }
+        return out
+    }
+    if n > 0 && n <= NumFmtDecimal.EXP_LIMIT {
+        out.push(s[0..n.to_u64()])
+        out.push(".")
+        out.push(s[n.to_u64()..])
+        return out
+    }
+    if n > -6 && n <= 0 {
+        out.push("0.")
+        let z: i64 = 0
+        while z < -n {
+            out.push("0")
+            z += 1
+        }
+        out.push(s)
+        return out
+    }
+    out.push(s[0..1])
+    if k > 1 {
+        out.push(".")
+        out.push(s[1..])
+    }
+    out.push("e")
+    let e = n - 1
+    if e >= 0 {
+        out.push("+")
+    } else {
+        out.push("-")
+    }
+    let mag = if e < 0 { -e } else { e }
+    std.text.push_i64(mut out, mag)
+    out
+}
+
+// -------------------------------------------------------------- entry points
+
+// ECMA-262 Number::toString for radix 10.
+pub fn numfmt_to_str(v: f64) -> str {
+    if std.f64.is_nan(v) {
+        return "NaN"
+    }
+    if v == std.f64.INFINITY {
+        return "Infinity"
+    }
+    if v == std.f64.NEG_INFINITY {
+        return "-Infinity"
+    }
+    if v == 0.0 {
+        // Covers -0: ECMA-262 prints both zeros as "0".
+        return "0"
+    }
+    if v < 0.0 {
+        let out = "-"
+        out.push(numfmt_to_str(0.0 - v))
+        return out
+    }
+    let dec = numfmt_exact(v)
+    let best = numfmt_shortest(v, dec)
+    numfmt_format(best.digits, best.point)
+}
+
+// ECMA-262 Number.prototype.toFixed. Fraction digits are clamped to 100: the
+// spec throws a RangeError above that, and this module has no failure channel.
+pub fn numfmt_to_fixed(v: f64, digits: u64) -> str {
+    if std.f64.is_nan(v) {
+        return "NaN"
+    }
+    if v == std.f64.INFINITY {
+        return "Infinity"
+    }
+    if v == std.f64.NEG_INFINITY {
+        return "-Infinity"
+    }
+    let f = digits
+    if f > NumFmtDecimal.MAX_FRACTION {
+        f = NumFmtDecimal.MAX_FRACTION
+    }
+    let neg = v < 0.0
+    let x = if neg { 0.0 - v } else { v }
+    if x == 0.0 {
+        let out = ""
+        if neg {
+            out.push("-")
+        }
+        out.push("0")
+        if f > 0 {
+            out.push(".")
+            let z: u64 = 0
+            while z < f {
+                out.push("0")
+                z += 1
+            }
+        }
+        return out
+    }
+    let dec = numfmt_exact(x)
+    if dec.point > NumFmtDecimal.EXP_LIMIT {
+        // The spec falls back to ToString above 1e21.
+        return numfmt_to_str(v)
+    }
+    let out = ""
+    if neg {
+        out.push("-")
+    }
+    let keep = dec.point + f.to_i64()
+    let rounded = numfmt_round(dec, keep)
+    out.push(numfmt_render_fixed(rounded.digits, rounded.point, f))
+    out
+}

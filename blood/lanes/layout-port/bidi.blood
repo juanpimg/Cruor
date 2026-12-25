@@ -1,0 +1,388 @@
+namespace cruor_layout
+
+// Simplified Unicode Bidirectional Algorithm (UAX #9) for one paragraph of
+// text runs.
+//
+// Pipeline: paragraph level from the base direction, weak types W1-W7,
+// neutral types N1-N2, implicit levels I1-I2, L1 for trailing whitespace, and
+// L2 reordering. NOTES.md lists every simplification; the main ones are: no
+// explicit embeddings, overrides or isolates (X rules), no bracket pairs
+// (N0), no mirroring (L4), and a small classification subset.
+//
+// Class codes are this module's own compact encoding, NOT the numeric values
+// of the Unicode Bidi_Class property:
+//   L=0 R=1 AL=2 EN=3 AN=4 ES=5 ET=6 CS=7 NSM=8 BN=9 ON=10 WS=11
+
+const Bidi_L: u8 = 0
+const Bidi_R: u8 = 1
+const Bidi_AL: u8 = 2
+const Bidi_EN: u8 = 3
+const Bidi_AN: u8 = 4
+const Bidi_ES: u8 = 5
+const Bidi_ET: u8 = 6
+const Bidi_CS: u8 = 7
+const Bidi_NSM: u8 = 8
+const Bidi_BN: u8 = 9
+const Bidi_ON: u8 = 10
+const Bidi_WS: u8 = 11
+
+// Code point to class, for a useful subset only. Everything outside the
+// subset is ON, which the algorithm treats as neutral. Digits are tested
+// before the Arabic blocks that contain them; B and S are folded into WS.
+pub fn bidi_class(cp: u32) -> u8 {
+    // Arabic-Indic and extended Arabic-Indic digits: AN.
+    if cp >= 0x0660 && cp <= 0x0669 {
+        return Bidi_AN
+    }
+    if cp >= 0x06F0 && cp <= 0x06F9 {
+        return Bidi_AN
+    }
+    // Hebrew block: R. Arabic blocks: AL.
+    if cp >= 0x0590 && cp <= 0x05FF {
+        return Bidi_R
+    }
+    if cp >= 0x0600 && cp <= 0x06FF {
+        return Bidi_AL
+    }
+    if cp >= 0x0750 && cp <= 0x077F {
+        return Bidi_AL
+    }
+    // Combining diacritical marks: NSM.
+    if cp >= 0x0300 && cp <= 0x036F {
+        return Bidi_NSM
+    }
+    // ASCII letters, then ASCII digits.
+    if (cp >= 'A' && cp <= 'Z') || (cp >= 'a' && cp <= 'z') {
+        return Bidi_L
+    }
+    if cp >= '0' && cp <= '9' {
+        return Bidi_EN
+    }
+    // Whitespace: space plus the C0 whitespace controls.
+    if cp == ' ' || cp == '\t' || cp == '\n' || cp == '\r' || cp == 0x0C {
+        return Bidi_WS
+    }
+    // Separators and terminators exercise W4/W5.
+    if cp == '+' || cp == '-' {
+        return Bidi_ES
+    }
+    if cp == '$' || cp == '%' || cp == '#' {
+        return Bidi_ET
+    }
+    if cp == ',' || cp == '.' || cp == '/' || cp == ':' {
+        return Bidi_CS
+    }
+    // Remaining C0 controls and DEL: boundary neutral.
+    if cp < 0x20 || cp == 0x7F {
+        return Bidi_BN
+    }
+    Bidi_ON
+}
+
+// Paragraph embedding level from the base direction: even (0) is LTR, odd
+// (1) is RTL. Only the low bit is used, so any u8 is accepted.
+fn bidi_para_level(base: u8) -> u8 {
+    base % 2
+}
+
+// Start-of-sequence direction as a strong type.
+fn bidi_sos(para: u8) -> u8 {
+    if para == 0 { Bidi_L } else { Bidi_R }
+}
+
+fn bidi_is_strong(t: u8) -> bool {
+    t == Bidi_L || t == Bidi_R || t == Bidi_AL
+}
+
+fn bidi_is_neutral(t: u8) -> bool {
+    t == Bidi_ON || t == Bidi_WS || t == Bidi_BN
+}
+
+// Direction a resolved type contributes to N1: L counts as L, R and both
+// number types count as R.
+fn bidi_n1_dir(t: u8) -> u8 {
+    if t == Bidi_L { Bidi_L } else { Bidi_R }
+}
+
+// Private working copy. Unknown class codes are normalised to ON so the
+// rules below can assume the documented subset.
+fn bidi_copy(classes: Vec<u8>) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(classes.len())
+    for i in 0..classes.len() {
+        if classes[i] > Bidi_WS {
+            out.push(Bidi_ON)
+        } else {
+            out.push(classes[i])
+        }
+    }
+    out
+}
+
+// W1: NSM takes the type of the previous character; at the start that is
+// sos. BN is not removed first, so an NSM after BN copies BN.
+fn bidi_w1(mut types: Vec<u8>, para: u8) {
+    let prev = bidi_sos(para)
+    for i in 0..types.len() {
+        if types[i] == Bidi_NSM {
+            types[i] = prev
+        } else if bidi_is_strong(types[i]) {
+            prev = types[i]
+        }
+    }
+}
+
+// W2: an EN after an AL becomes AN. In this model it changes nothing
+// observable (EN and AN resolve to the same levels) but keeps the type
+// stream faithful for W7.
+fn bidi_w2(mut types: Vec<u8>, para: u8) {
+    let last = bidi_sos(para)
+    for i in 0..types.len() {
+        let t = types[i]
+        if t == Bidi_EN && last == Bidi_AL {
+            types[i] = Bidi_AN
+        }
+        if bidi_is_strong(t) {
+            last = t
+        }
+    }
+}
+
+// W3: AL resolves to R.
+fn bidi_w3(mut types: Vec<u8>) {
+    for i in 0..types.len() {
+        if types[i] == Bidi_AL {
+            types[i] = Bidi_R
+        }
+    }
+}
+
+// W4: a single ES between two ENs becomes EN; a single CS between two ENs
+// becomes EN and between two ANs becomes AN. The scan is sequential, so a
+// resolution can feed the next position (UAX #9 resolves a run at a time).
+fn bidi_w4(mut types: Vec<u8>) {
+    let n = types.len()
+    if n < 3 {
+        return
+    }
+    let last = n - 1
+    for i in 1..last {
+        let before = types[i - 1]
+        let after = types[i + 1]
+        if types[i] == Bidi_ES && before == Bidi_EN && after == Bidi_EN {
+            types[i] = Bidi_EN
+        } else if types[i] == Bidi_CS {
+            if before == Bidi_EN && after == Bidi_EN {
+                types[i] = Bidi_EN
+            } else if before == Bidi_AN && after == Bidi_AN {
+                types[i] = Bidi_AN
+            }
+        }
+    }
+}
+
+// W5: a run of ETs adjacent to an EN becomes EN.
+fn bidi_w5(mut types: Vec<u8>) {
+    let n = types.len()
+    let i = 0
+    while i < n {
+        if types[i] == Bidi_ET {
+            let start = i
+            while i < n && types[i] == Bidi_ET {
+                i += 1
+            }
+            let left = start > 0 && types[start - 1] == Bidi_EN
+            let right = i < n && types[i] == Bidi_EN
+            if left || right {
+                for j in start..i {
+                    types[j] = Bidi_EN
+                }
+            }
+        } else {
+            i += 1
+        }
+    }
+}
+
+// W6: remaining separators and terminators become neutral.
+fn bidi_w6(mut types: Vec<u8>) {
+    for i in 0..types.len() {
+        let t = types[i]
+        if t == Bidi_ES || t == Bidi_ET || t == Bidi_CS {
+            types[i] = Bidi_ON
+        }
+    }
+}
+
+// W7: an EN after a left-to-right strong type becomes L.
+fn bidi_w7(mut types: Vec<u8>, para: u8) {
+    let last = bidi_sos(para)
+    for i in 0..types.len() {
+        let t = types[i]
+        if t == Bidi_EN && last == Bidi_L {
+            types[i] = Bidi_L
+        }
+        if t == Bidi_L || t == Bidi_R {
+            last = t
+        }
+    }
+}
+
+// W1-W7 in order, on the working copy.
+fn bidi_resolve_weak(mut types: Vec<u8>, para: u8) {
+    bidi_w1(mut types, para)
+    bidi_w2(mut types, para)
+    bidi_w3(mut types)
+    bidi_w4(mut types)
+    bidi_w5(mut types)
+    bidi_w6(mut types)
+    bidi_w7(mut types, para)
+}
+
+// N1/N2: a neutral run takes the direction its two neighbours share (numbers
+// count as R); otherwise it takes the embedding direction. sor and eor both
+// equal the paragraph direction for one paragraph, so sos stands for both.
+fn bidi_resolve_neutrals(mut types: Vec<u8>, para: u8) {
+    let n = types.len()
+    let sor = bidi_sos(para)
+    let i = 0
+    while i < n {
+        if bidi_is_neutral(types[i]) {
+            let start = i
+            while i < n && bidi_is_neutral(types[i]) {
+                i += 1
+            }
+            let before = if start == 0 { sor } else { bidi_n1_dir(types[start - 1]) }
+            let after = if i == n { sor } else { bidi_n1_dir(types[i]) }
+            let dir = if before == after { before } else { sor }
+            for j in start..i {
+                types[j] = dir
+            }
+        } else {
+            i += 1
+        }
+    }
+}
+
+// I1 (even paragraph level) and I2 (odd): one implicit level per character.
+// Numbers get two extra levels in LTR text and one in RTL text; R gets one
+// in LTR and L gets one in RTL.
+fn bidi_implicit_level(t: u8, para: u8) -> u8 {
+    let level = para
+    if para % 2 == 0 {
+        if t == Bidi_R {
+            level += 1
+        } else if t == Bidi_EN || t == Bidi_AN {
+            level += 2
+        }
+    } else if t == Bidi_L || t == Bidi_EN || t == Bidi_AN {
+        level += 1
+    }
+    level
+}
+
+fn bidi_implicit_levels(types: Vec<u8>, para: u8) -> Vec<u8> {
+    let levels: Vec<u8> = Vec.with_capacity(types.len())
+    for i in 0..types.len() {
+        levels.push(bidi_implicit_level(types[i], para))
+    }
+    levels
+}
+
+// L1 (simplified): the trailing run of whitespace drops to the paragraph
+// level. B and S are folded into WS and the input is a single paragraph, so
+// there is no other separator to reset. Interior whitespace keeps its
+// N1/N2 level, which is what UAX #9 L1 does for it.
+fn bidi_reset_levels(mut levels: Vec<u8>, classes: Vec<u8>, para: u8) {
+    let i = levels.len()
+    while i > 0 {
+        if classes[i - 1] != Bidi_WS {
+            break
+        }
+        i -= 1
+        levels[i] = para
+    }
+}
+
+fn bidi_max_level(levels: Vec<u8>) -> u8 {
+    let m: u8 = 0
+    for i in 0..levels.len() {
+        if levels[i] > m {
+            m = levels[i]
+        }
+    }
+    m
+}
+
+// Lowest odd level present, or 0 when every level is even.
+fn bidi_min_odd_level(levels: Vec<u8>) -> u8 {
+    let m: u8 = 0
+    for i in 0..levels.len() {
+        let l = levels[i]
+        if l % 2 == 1 && (m == 0 || l < m) {
+            m = l
+        }
+    }
+    m
+}
+
+// Reverses v[lo, hi) in place; hi > lo is guaranteed by the caller.
+fn bidi_reverse_range(mut v: Vec<u64>, lo: u64, hi: u64) {
+    let a = lo
+    let b = hi - 1
+    while a < b {
+        let tmp = v[a]
+        v[a] = v[b]
+        v[b] = tmp
+        a += 1
+        b -= 1
+    }
+}
+
+// Reverses every maximal run of entries at `level` or above, in place.
+fn bidi_reverse_level_runs(mut order: Vec<u64>, levels: Vec<u8>, level: u8) {
+    let n = order.len()
+    let i = 0
+    while i < n {
+        if levels[order[i]] >= level {
+            let start = i
+            while i < n && levels[order[i]] >= level {
+                i += 1
+            }
+            bidi_reverse_range(mut order, start, i)
+        } else {
+            i += 1
+        }
+    }
+}
+
+// Embedding level of every class, in logical order. `base` is the base
+// direction: even (0) is LTR, odd (1) is RTL.
+pub fn bidi_levels(classes: Vec<u8>, base: u8) -> Vec<u8> {
+    let para = bidi_para_level(base)
+    let types = bidi_copy(classes)
+    bidi_resolve_weak(mut types, para)
+    bidi_resolve_neutrals(mut types, para)
+    let levels = bidi_implicit_levels(types, para)
+    bidi_reset_levels(mut levels, classes, para)
+    levels
+}
+
+// Visual order of logical indices (L2): the result lists logical indices
+// from left to right. Runs at or above each level are reversed, from the
+// highest level down to the lowest odd level.
+pub fn bidi_reorder(levels: Vec<u8>) -> Vec<u64> {
+    let order: Vec<u64> = Vec.with_capacity(levels.len())
+    for i in 0..levels.len() {
+        order.push(i)
+    }
+    let min_odd = bidi_min_odd_level(levels)
+    if min_odd == 0 {
+        return order
+    }
+    let level = bidi_max_level(levels)
+    while level >= min_odd {
+        bidi_reverse_level_runs(mut order, levels, level)
+        level -= 1
+    }
+    order
+}

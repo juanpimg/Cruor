@@ -1,0 +1,94 @@
+namespace cruor_svg
+
+// Ports src/gradient/tests.rs.
+
+fn gradient_spec(source: str, id: str) -> Option<GradientSpec> {
+    let doc = match (try parse_document(source, Limits.default())) {
+        .Ok(doc) => doc,
+        .Err(_) => return .None,
+    }
+    let defs = doc.id_map()
+    if !defs.contains(id) {
+        return .None
+    }
+    GradientSpec.resolve(doc, defs, id)
+}
+
+test "decreasing stop offset is clamped and declaration order is preserved" {
+    // SVG 1.1 §13.2.4: a stop below the previous offset is clamped up,
+    // keeping declaration order (sorting inverted the colors, #1863).
+    let source = "<svg><linearGradient id='g'>\
+                  <stop offset='0' stop-color='red'/>\
+                  <stop offset='0.5' stop-color='blue'/>\
+                  <stop offset='0.25' stop-color='green'/>\
+                  </linearGradient></svg>"
+    let spec = gradient_spec(source, "g") ?? GradientSpec.empty()
+    assert spec.stops.len() == 3
+    assert spec.stops[0].offset == 0.0
+    assert spec.stops[1].offset == 0.5
+    assert f32_abs(spec.stops[2].offset - 0.5) < 1e-6
+    assert spec.stops[1].color == Color.rgba(0, 0, 255, 255)
+    assert spec.stops[2].color == Color.rgba(0, 128, 0, 255)
+    // Past the clamped region the last-declared stop (green) wins.
+    assert spec.evaluate(0.7) == Color.rgba(0, 128, 0, 255)
+}
+
+test "linear defaults and stops clamped" {
+    let source = "<svg><linearGradient id='g'><stop offset='100%' stop-color='#0000ff'/>\
+                  <stop offset='0' stop-color='#ff0000'/></linearGradient></svg>"
+    let spec = gradient_spec(source, "g") ?? GradientSpec.empty()
+    assert spec.geometry == GradientGeometry.Linear { x1: 0.0, y1: 0.0, x2: 1.0, y2: 0.0 }
+    // Declaration order preserved; the second stop clamps up to 1.0.
+    assert spec.stops[0].offset == 1.0
+    assert spec.stops[0].color == Color.rgba(0, 0, 255, 255)
+    assert spec.stops[1].offset == 1.0
+    assert spec.stops[1].color == Color.rgba(255, 0, 0, 255)
+    assert spec.evaluate(0.0) == Color.rgba(0, 0, 255, 255)
+    // Both stops sit at 1.0; the first declared one wins the duplicate offset.
+    assert spec.evaluate(1.0) == Color.rgba(0, 0, 255, 255)
+}
+
+test "interpolation and stop opacity" {
+    let source = "<svg><linearGradient id='g'>\
+                  <stop offset='0' stop-color='red' stop-opacity='0.5'/>\
+                  <stop offset='1' stop-color='blue'/></linearGradient></svg>"
+    let spec = gradient_spec(source, "g") ?? GradientSpec.empty()
+    let middle = spec.evaluate(0.5)
+    assert (middle.r.to_i32() - 128).abs() <= 2
+    assert (middle.b.to_i32() - 128).abs() <= 2
+    assert (middle.a.to_i32() - 191).abs() <= 2
+}
+
+test "spread methods clamp reflect repeat" {
+    let source = "<svg><linearGradient id='g' spreadMethod='reflect'>\
+                  <stop offset='0' stop-color='black'/>\
+                  <stop offset='1' stop-color='white'/></linearGradient></svg>"
+    let spec = gradient_spec(source, "g") ?? GradientSpec.empty()
+    assert spec.apply_spread(1.25) == 0.75
+    assert spec.apply_spread(-0.25) == 0.25
+    let repeat_source = source.replace("reflect", "repeat")
+    let repeat = gradient_spec(repeat_source, "g") ?? GradientSpec.empty()
+    assert f32_abs(repeat.apply_spread(1.25) - 0.25) < 1e-6
+}
+
+test "href inheritance and cycles" {
+    let source = "<svg>\
+        <linearGradient id='base'><stop offset='0' stop-color='red'/>\
+        <stop offset='1' stop-color='blue'/></linearGradient>\
+        <linearGradient id='child' href='#base' y2='100%'/></svg>"
+    let child = gradient_spec(source, "child") ?? GradientSpec.empty()
+    assert child.stops.len() == 2
+    assert child.geometry == GradientGeometry.Linear { x1: 0.0, y1: 0.0, x2: 1.0, y2: 1.0 }
+    let cycle = "<svg><linearGradient id='a' href='#b'/><linearGradient id='b' href='#a'/></svg>"
+    assert gradient_spec(cycle, "a") is .None
+}
+
+test "radial parameter and focus" {
+    let source = "<svg><radialGradient id='g'><stop offset='0' stop-color='red'/>\
+                  <stop offset='1' stop-color='blue'/></radialGradient></svg>"
+    let spec = gradient_spec(source, "g") ?? GradientSpec.empty()
+    assert f32_abs(spec.parameter(0.5, 0.5) - 0.0) < 1e-4
+    assert f32_abs(spec.parameter(1.0, 0.5) - 1.0) < 1e-3
+    let far = spec.evaluate(1.5)
+    assert far == Color.rgba(0, 0, 255, 255)
+}

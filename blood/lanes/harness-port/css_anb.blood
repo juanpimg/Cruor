@@ -1,0 +1,226 @@
+namespace cruor_harness
+
+// An+B adoption policy, declaration checks and input-preprocessing plans.
+//
+// Second half of the port of crates/test_harness/src/css_harness.rs and
+// css_harness/expanded.rs; css_harness.blood holds the fixture extraction.
+
+// The 9 upstream anb-parsing inputs CSS Syntax §9 requires to be rejected but
+// that Cruor's selector parser still accepts; they are deliberately not
+// adopted (counting them as PASS would be dishonest).
+pub const UNIMPLEMENTED_ANB_INPUTS: [str; 9] =
+    ["+ n", "+ n-5", "+ n +5", "n 5", "-n 5", "+ n- 5", "+ n + 5", "2 n + 2", "+2 n"]
+
+// Plans the adopted testANB calls of one fixture, validating the exact
+// upstream count and every documented exclusion.
+pub fn anb_fixture_plans(
+    file_name: str,
+    calls: Vec<(Vec<u32>, Vec<u32>)>,
+    upstream_cases: u64,
+    excluded: [str],
+) -> Vec<CssAnbPlan> fails { HarnessError } {
+    if calls.len() != upstream_cases {
+        fail HarnessError.Fixture {
+            message: "WPT fixture ${file_name} drifted: expected ${upstream_cases} `testANB` cases, found ${calls.len()}",
+        }
+    }
+    let seen_excluded: u64 = 0
+    let plans: Vec<CssAnbPlan> = Vec.with_capacity(upstream_cases - excluded.len())
+    for call in calls {
+        let formula = code_points_to_string(call.0.clone())
+        let expected = code_points_to_string(call.1.clone())
+        if css_str_list_contains(excluded, formula.clone()) {
+            if expected != "parse error" {
+                fail HarnessError.Fixture {
+                    message: "${file_name}: excluded input ${formula} no longer expects `parse error` upstream",
+                }
+            }
+            seen_excluded += 1
+            continue
+        }
+        plans.push(CssAnbPlan { file_name: file_name.clone(), formula, expected })
+    }
+    if seen_excluded != excluded.len() {
+        fail HarnessError.Fixture {
+            message: "${file_name}: expected ${excluded.len()} documented exclusions, found ${seen_excluded}",
+        }
+    }
+    plans
+}
+
+fn css_str_list_contains(list: [str], needle: str) -> bool {
+    for item in list {
+        if item == needle {
+            return true
+        }
+    }
+    false
+}
+
+// Compares one An+B plan against the engine's canonical serialization.
+pub fn evaluate_anb_plan(plan: CssAnbPlan, actual: str) -> CssTestResult {
+    CssTestResult {
+        name: "${plan.file_name}: ${plan.formula}",
+        passed: actual == plan.expected,
+        expected: plan.expected.clone(),
+        actual: actual.clone(),
+    }
+}
+
+// Plans the 58 supported checks from anb-parsing.html.
+pub fn plan_wpt_anb_parsing(
+    wpt_dir: str,
+) -> Vec<CssAnbPlan> needs { std.sys.Fs } fails { std.sys.IoError, HarnessError, std.Malformed, std.NotFound } {
+    let content = read_wpt_fixture(wpt_dir, "anb-parsing.html")?
+    let calls = extract_two_arg_js_calls(content, "testANB".clone())?
+    let excluded: Vec<str> = []
+    for input in UNIMPLEMENTED_ANB_INPUTS {
+        excluded.push(input.clone())
+    }
+    anb_fixture_plans("anb-parsing.html".clone(), calls, 67, excluded)?
+}
+
+// Plans all 20 upstream anb-serialization.html assertions.
+pub fn plan_wpt_anb_serialization(
+    wpt_dir: str,
+) -> Vec<CssAnbPlan> needs { std.sys.Fs } fails { std.sys.IoError, HarnessError, std.Malformed, std.NotFound } {
+    let content = read_wpt_fixture(wpt_dir, "anb-serialization.html")?
+    let calls = extract_two_arg_js_calls(content, "testANB".clone())?
+    let excluded: Vec<str> = []
+    anb_fixture_plans("anb-serialization.html".clone(), calls, 20, excluded)?
+}
+
+// Curated anb-parsing cases: (formula, expected a, expected b).
+pub fn curated_anb_pairs() -> Vec<(str, i64, i64)> {
+    [
+        ("odd".clone(), 2, 1),
+        ("even".clone(), 2, 0),
+        ("1".clone(), 0, 1),
+        ("5n".clone(), 5, 0),
+        ("+n".clone(), 1, 0),
+        ("-n".clone(), -1, 0),
+        ("5n-5".clone(), 5, -5),
+        ("n-5".clone(), 1, -5),
+    ]
+}
+
+// Plans a curated subset of anb-parsing.html, checking each expectation
+// against upstream and canonicalizing the curated pair.
+pub fn plan_wpt_anb_parsing_curated(
+    wpt_dir: str,
+) -> Vec<CssCuratedAnbPlan> needs { std.sys.Fs } fails { std.sys.IoError, HarnessError, std.Malformed, std.NotFound } {
+    let content = read_wpt_fixture(wpt_dir, "anb-parsing.html")?
+    let calls = extract_two_arg_js_calls(content, "testANB".clone())?
+    if calls.len() != 67 {
+        fail HarnessError.Fixture {
+            message: "WPT fixture anb-parsing.html drifted: expected 67 `testANB` cases, found ${calls.len()}",
+        }
+    }
+    let plans: Vec<CssCuratedAnbPlan> = []
+    for curated in curated_anb_pairs() {
+        let formula_cps = str_to_cps(curated.0.clone())
+        let expected: Option<str> = find_expected(calls.clone(), formula_cps)
+        let expected_text = match expected {
+            .Some(text) => text,
+            .None => fail HarnessError.Fixture {
+                message: "curated An+B case ${curated.0} not found in vendored anb-parsing.html (fixture drift)",
+            },
+        }
+        if expected_text == "parse error" {
+            fail HarnessError.Fixture {
+                message: "curated An+B case ${curated.0} is expected to be a parse error upstream, but this harness treats it as valid",
+            }
+        }
+        let canonical_expected = format_an_plus_b(AnPlusB { a: curated.1, b: curated.2 })
+        if expected_text != canonical_expected {
+            fail HarnessError.Fixture {
+                message: "curated An+B case ${curated.0} expectation mismatch: WPT expects ${expected_text} but the curated pair canonicalizes to ${canonical_expected}",
+            }
+        }
+        plans.push(CssCuratedAnbPlan {
+            name: "anb-parsing.html: ${curated.0}",
+            formula: curated.0.clone(),
+            expected: expected_text,
+        })
+    }
+    plans
+}
+
+fn find_expected(calls: Vec<(Vec<u32>, Vec<u32>)>, input_cps: Vec<u32>) -> Option<str> {
+    for call in calls {
+        if call.0 == input_cps {
+            return .Some(code_points_to_string(call.1))
+        }
+    }
+    .None
+}
+
+pub fn evaluate_curated_anb(plan: CssCuratedAnbPlan, actual: str) -> CssTestResult {
+    CssTestResult {
+        name: plan.name.clone(),
+        passed: actual == plan.expected,
+        expected: plan.expected.clone(),
+        actual: actual.clone(),
+    }
+}
+
+// The 9 declarations-trim-whitespace checks over an already parsed
+// declaration map (name -> raw value).
+pub fn declaration_trim_results(declarations: Map<str, str>) -> Vec<CssTestResult> {
+    let results: Vec<CssTestResult> = []
+    let i: u64 = 1
+    while i <= 9 {
+        let prop = "--foo-${i}"
+        let actual = declarations.lookup(prop.clone()) ?? ""
+        results.push(CssTestResult {
+            name: "declarations-trim-whitespace.html: ${prop}",
+            passed: actual == "bar",
+            expected: "bar".clone(),
+            actual,
+        })
+        i += 1
+    }
+    results
+}
+
+// Plans the 10 upstream input-preprocessing cases plus the 3 newline
+// normalization cases the upstream JS fixture cannot express.
+pub fn plan_wpt_input_preprocessing(
+    wpt_dir: str,
+) -> Vec<CssPrepCase> needs { std.sys.Fs } fails { std.sys.IoError, HarnessError, std.Malformed, std.NotFound } {
+    let content = read_wpt_fixture(wpt_dir, "input-preprocessing.html")?
+    let calls = extract_two_arg_js_calls(content, "testParsing".clone())?
+    if calls.len() != 10 {
+        fail HarnessError.Fixture {
+            message: "WPT fixture input-preprocessing.html drifted: expected 10 `testParsing` cases, found ${calls.len()}",
+        }
+    }
+    let cases: Vec<CssPrepCase> = []
+    for call in calls {
+        cases.push(CssPrepCase {
+            name: "input-preprocessing.html: ${display_code_points(call.0.clone())}",
+            input_cps: call.0.clone(),
+            expected_cps: call.1.clone(),
+        })
+    }
+    // CSS Syntax §3.3 newline normalization (CRLF / CR / FF => LF).
+    let extra_inputs: Vec<str> = ["foo\r\nbar".clone(), "foo\rbar".clone(), "foo\u{0C}bar".clone()]
+    for input in extra_inputs {
+        cases.push(CssPrepCase {
+            name: "input-preprocessing.html (newline normalization): ${display_code_points(str_to_cps(input.clone()))}",
+            input_cps: str_to_cps(input),
+            expected_cps: str_to_cps("foo\nbar".clone()),
+        })
+    }
+    cases
+}
+
+pub fn evaluate_preprocessing(plan: CssPrepCase, actual_cps: Vec<u32>) -> CssTestResult {
+    CssTestResult {
+        name: plan.name.clone(),
+        passed: actual_cps == plan.expected_cps,
+        expected: display_code_points(plan.expected_cps),
+        actual: display_code_points(actual_cps),
+    }
+}
+

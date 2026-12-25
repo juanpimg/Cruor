@@ -1,0 +1,301 @@
+namespace cruor_raster
+
+// Rounded rects, borders, shadows and clip groups.
+// Ported from crates/raster/src/rasterizer/shapes/draw.rs.
+
+// Blends `color` with `alpha` (0-1) over the pixel, respecting the clip stack.
+pub fn Pixmap.blend_coverage(mut p: Pixmap, x: i64, y: i64, color: Color, alpha: f32) {
+    if x < 0 || y < 0 || x >= p.width.to_i64() || y >= p.height.to_i64() {
+        return
+    }
+    let px = x.to_u32()
+    let py = y.to_u32()
+    if p.is_clipped(px, py) || alpha <= 0.0 {
+        return
+    }
+    let coverage = (alpha.clamp(0.0, 1.0) * 255.0).round().to_u32()
+    if coverage == 0 {
+        return
+    }
+    let out_alpha = ((color.a.to_u32() * coverage + 127) / 255).to_u8()
+    if out_alpha == 0 {
+        return
+    }
+    let src = Color.new(color.r, color.g, color.b, out_alpha)
+    let index = py.to_u64() * p.width.to_u64() + px.to_u64()
+    p.pixels[index] = blend_over(p.pixels[index], src)
+}
+
+// Blends one direct coverage value into a destination color.
+fn blend_direct_coverage(dst: Color, color: Color, alpha: f32) -> Color {
+    if alpha <= 0.0 || color.a == 0 {
+        return dst
+    }
+    let coverage = (alpha.clamp(0.0, 1.0) * 255.0).round().to_u32()
+    if coverage == 0 {
+        return dst
+    }
+    let out_alpha = ((color.a.to_u32() * coverage + 127) / 255).to_u8()
+    if out_alpha == 0 {
+        return dst
+    }
+    blend_over(dst, Color.new(color.r, color.g, color.b, out_alpha))
+}
+
+// Fills an antialiased rounded rectangle, clipped by the active clip stack.
+pub fn Pixmap.fill_rounded_rect(mut p: Pixmap, rect: Rect, radii: BorderRadii, color: Color) {
+    if color.a == 0 || rect.width <= 0.0 || rect.height <= 0.0 {
+        return
+    }
+    if !rect.x.is_finite() || !rect.y.is_finite() || !rect.width.is_finite() || !rect.height.is_finite() {
+        return
+    }
+    let area = (rect.width * rect.height).to_u64()
+    if area > 16_777_216 {
+        return
+    }
+    let safe = RoundedSafeBox.new(rect, radii)
+    let corners = safe.corners
+    let clip = match p.clip_rect() {
+        .Some(clip) => clip,
+        .None => return,
+    }
+    let x0 = rect.x.max(clip.x).floor().max(0.0).to_i64()
+    let y0 = rect.y.max(clip.y).floor().max(0.0).to_i64()
+    let x1 = ((rect.x + rect.width).min(clip.x + clip.width)).ceil().clamp(0.0, p.width.to_f32()).to_i64()
+    let y1 = ((rect.y + rect.height).min(clip.y + clip.height)).ceil().clamp(0.0, p.height.to_f32()).to_i64()
+    if x0 >= x1 || y0 >= y1 {
+        return
+    }
+    let stride = p.width.to_u64()
+    let clip_x1 = clip.x + clip.width
+    let clip_y1 = clip.y + clip.height
+    let cx0 = ((clip.x - 0.5).ceil().to_i64()).max(x0)
+    let cx1 = ((clip_x1 - 0.5).ceil().to_i64()).min(x1)
+    let y = y0
+    while y < y1 {
+        let py = y.to_f32() + 0.5
+        if py < clip.y || py >= clip_y1 {
+            y += 1
+            continue
+        }
+        let row = y.to_u64() * stride
+        let span = safe.span_for_row(y)
+        let interior = if span is .Some(pair) {
+            let lo = pair.0.max(cx0)
+            let hi = pair.1.min(cx1)
+            if lo < hi { .Some((lo, hi)) } else { .None }
+        } else {
+            .None
+        }
+        let edge_a_start = x0
+        let edge_a_end = x1
+        let edge_b_start = 0i64
+        let edge_b_end = 0i64
+        if interior is .Some(pair) {
+            let safe_lo = pair.0
+            let safe_hi = pair.1
+            let x = safe_lo
+            while x < safe_hi {
+                let slot = row + x.to_u64()
+                if color.a == 255 {
+                    p.pixels[slot] = color
+                } else {
+                    p.pixels[slot] = blend_over(p.pixels[slot], color)
+                }
+                x += 1
+            }
+            edge_a_end = safe_lo
+            edge_b_start = safe_hi
+            edge_b_end = x1
+        }
+        let x = edge_a_start
+        while x < edge_a_end {
+            paint_rounded_edge(p, row, rect, corners, x, py, clip.x, clip_x1, color)
+            x += 1
+        }
+        let x2 = edge_b_start
+        while x2 < edge_b_end {
+            paint_rounded_edge(p, row, rect, corners, x2, py, clip.x, clip_x1, color)
+            x2 += 1
+        }
+        y += 1
+    }
+}
+
+// One antialiased edge pixel of a rounded rect.
+fn paint_rounded_edge(
+    mut p: Pixmap,
+    row: u64,
+    rect: Rect,
+    corners: [(f32, f32); 4],
+    x: i64,
+    py: f32,
+    clip_x: f32,
+    clip_x1: f32,
+    color: Color,
+) {
+    let px = x.to_f32() + 0.5
+    if px < clip_x || px >= clip_x1 {
+        return
+    }
+    let coverage = rounded_rect_coverage_with_corners(rect, corners, px, py)
+    let index = row + x.to_u64()
+    p.pixels[index] = blend_direct_coverage(p.pixels[index], color, coverage)
+}
+
+// Draws an antialiased rounded border ring for solid sides.
+pub fn Pixmap.draw_rounded_border(mut p: Pixmap, rect: Rect, sides: [BorderSide; 4], radii: BorderRadii) {
+    let visible = 0u64
+    let side_index = 0u64
+    while side_index < 4 {
+        if sides[side_index].is_visible() {
+            visible += 1
+        }
+        side_index += 1
+    }
+    if visible == 0 {
+        return
+    }
+    if rect.width <= 0.0
+        || rect.height <= 0.0
+        || !rect.x.is_finite()
+        || !rect.y.is_finite()
+        || !rect.width.is_finite()
+        || !rect.height.is_finite()
+    {
+        return
+    }
+    let area = (rect.width * rect.height).to_u64()
+    if area > 16_777_216 {
+        return
+    }
+    let top = sides[0]
+    let right = sides[1]
+    let bottom = sides[2]
+    let left = sides[3]
+    let inner = Rect.new(
+        rect.x + left.width,
+        rect.y + top.width,
+        (rect.width - left.width - right.width).max(0.0),
+        (rect.height - top.width - bottom.width).max(0.0),
+    )
+    // Percent radii resolve against the OUTER box before subtracting the border.
+    let inner_radii = BorderRadii {
+        top_left: Radius { x: shrink_radius(radii.top_left.x, left.width, rect.width), y: shrink_radius(radii.top_left.y, top.width, rect.height) },
+        top_right: Radius { x: shrink_radius(radii.top_right.x, right.width, rect.width), y: shrink_radius(radii.top_right.y, top.width, rect.height) },
+        bottom_right: Radius { x: shrink_radius(radii.bottom_right.x, right.width, rect.width), y: shrink_radius(radii.bottom_right.y, bottom.width, rect.height) },
+        bottom_left: Radius { x: shrink_radius(radii.bottom_left.x, left.width, rect.width), y: shrink_radius(radii.bottom_left.y, bottom.width, rect.height) },
+    }
+    let clip = match p.clip_rect() {
+        .Some(clip) => clip,
+        .None => return,
+    }
+    let x0 = rect.x.max(clip.x).floor().max(0.0).to_i64()
+    let y0 = rect.y.max(clip.y).floor().max(0.0).to_i64()
+    let x1 = ((rect.x + rect.width).min(clip.x + clip.width)).ceil().clamp(0.0, p.width.to_f32()).to_i64()
+    let y1 = ((rect.y + rect.height).min(clip.y + clip.height)).ceil().clamp(0.0, p.height.to_f32()).to_i64()
+    if x0 >= x1 || y0 >= y1 {
+        return
+    }
+    let has_inner = inner.width > 0.0 && inner.height > 0.0
+    let outer_safe = RoundedSafeBox.new(rect, radii)
+    let inner_safe = RoundedSafeBox.new(inner, inner_radii)
+    let stride = p.width.to_u64()
+    let clip_x1 = clip.x + clip.width
+    let clip_y1 = clip.y + clip.height
+    let inner_bottom = inner.y + inner.height
+    let y = y0
+    while y < y1 {
+        let py = y.to_f32() + 0.5
+        if py < clip.y || py >= clip_y1 {
+            y += 1
+            continue
+        }
+        let skip = if has_inner {
+            match outer_safe.span_for_row(y) {
+                .Some(outer_span) => match inner_safe.span_for_row(y) {
+                    .Some(inner_span) => {
+                        let lo = outer_span.0.max(inner_span.0).clamp(x0, x1)
+                        let hi = outer_span.1.min(inner_span.1).clamp(x0, x1)
+                        if lo < hi { .Some((lo, hi)) } else { .None }
+                    }
+                    .None => .None,
+                },
+                .None => .None,
+            }
+        } else {
+            .None
+        }
+        let edge_a_start = x0
+        let edge_a_end = x1
+        let edge_b_start = 0i64
+        let edge_b_end = 0i64
+        if skip is .Some(pair) {
+            edge_a_end = pair.0
+            edge_b_start = pair.1
+            edge_b_end = x1
+        }
+        let row = y.to_u64() * stride
+        let x = edge_a_start
+        while x < edge_a_end {
+            paint_ring_pixel(p, row, rect, outer_safe.corners, inner, inner_safe.corners, has_inner, top, bottom, left, right, inner_bottom, clip.x, clip_x1, x, py)
+            x += 1
+        }
+        let x2 = edge_b_start
+        while x2 < edge_b_end {
+            paint_ring_pixel(p, row, rect, outer_safe.corners, inner, inner_safe.corners, has_inner, top, bottom, left, right, inner_bottom, clip.x, clip_x1, x2, py)
+            x2 += 1
+        }
+        y += 1
+    }
+}
+
+// One pixel of the rounded border ring.
+fn paint_ring_pixel(
+    mut p: Pixmap,
+    row: u64,
+    rect: Rect,
+    outer_corners: [(f32, f32); 4],
+    inner: Rect,
+    inner_corners: [(f32, f32); 4],
+    has_inner: bool,
+    top: BorderSide,
+    bottom: BorderSide,
+    left: BorderSide,
+    right: BorderSide,
+    inner_bottom: f32,
+    clip_x: f32,
+    clip_x1: f32,
+    x: i64,
+    py: f32,
+) {
+    let px = x.to_f32() + 0.5
+    if px < clip_x || px >= clip_x1 {
+        return
+    }
+    let outer = rounded_rect_coverage_with_corners(rect, outer_corners, px, py)
+    if outer <= 0.0 {
+        return
+    }
+    let inner_coverage = if has_inner {
+        rounded_rect_coverage_with_corners(inner, inner_corners, px, py)
+    } else {
+        0.0
+    }
+    let ring = outer - inner_coverage
+    if ring <= 0.0 {
+        return
+    }
+    let color = if py < inner.y {
+        top.color
+    } else if py >= inner_bottom {
+        bottom.color
+    } else if px < inner.x {
+        left.color
+    } else {
+        right.color
+    }
+    let index = row + x.to_u64()
+    p.pixels[index] = blend_direct_coverage(p.pixels[index], color, ring)
+}

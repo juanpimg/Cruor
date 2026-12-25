@@ -1,0 +1,211 @@
+namespace cruor_net
+
+// PAC (Proxy Auto-Config) directive parsing and the per-URL decision cache.
+// Ported from crates/net/src/pac.rs.
+//
+// Evaluating the script itself needs a JavaScript runtime (PacEvaluator); that
+// dependency is injected in the oracle and is out of this lane's scope, as is
+// fetching the PAC script. The parsing of `FindProxyForURL` results and the
+// bounded cache are fully ported; the cache is an explicit value instead of a
+// process-global OnceLock<Mutex<...>> (NOTES.md).
+
+@derive(Eq)
+pub enum PacDirective {
+    Direct,
+    Http(Url),
+    Socks5(SocksProxy),
+    Socks4(Socks4Proxy),
+}
+
+fn pac_trim_quotes(s: str) -> str {
+    let start: u64 = 0
+    let end = s.len()
+    while start < end && s.byte(start) == 34 {
+        start += 1
+    }
+    while end > start && s.byte(end - 1) == 34 {
+        end -= 1
+    }
+    s[start..end].clone()
+}
+
+fn pac_split_whitespace(s: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let start: u64 = 0
+    let i: u64 = 0
+    while i < s.len() {
+        let b = s.byte(i)
+        if b == 32 || b == 9 || b == 10 || b == 12 || b == 13 {
+            if i > start {
+                out.push(s[start..i].clone())
+            }
+            start = i + 1
+        }
+        i += 1
+    }
+    if s.len() > start {
+        out.push(s[start..s.len()].clone())
+    }
+    out
+}
+
+// Parses a FindProxyForURL result: `PROXY host:port; SOCKS5 ...; DIRECT`.
+pub fn pac_parse_directives(result_in: str) -> Vec<PacDirective> fails { NetError } {
+    let result = pac_trim_quotes(result_in.trim())
+    if result.len() == 0 {
+        return [PacDirective.Direct]
+    }
+    let out: Vec<PacDirective> = []
+    for raw in result.split(";") {
+        let directive = raw.trim()
+        if directive.len() == 0 {
+            continue
+        }
+        let parts = pac_split_whitespace(directive.clone())
+        if parts.len() == 0 {
+            continue
+        }
+        let token = parts[0].clone()
+        let rest = ""
+        let i: u64 = 1
+        while i < parts.len() {
+            if i > 1 {
+                rest.push(" ")
+            }
+            rest.push(parts[i].clone())
+            i += 1
+        }
+        let rest = rest.trim()
+        if std.text.eq_ignore_ascii_case(token.clone(), "DIRECT") {
+            out.push(PacDirective.Direct)
+        } else if std.text.eq_ignore_ascii_case(token.clone(), "PROXY")
+            || std.text.eq_ignore_ascii_case(token.clone(), "HTTP")
+        {
+            match (try Url.parse("http://${rest}/")) {
+                .Ok(proxy) => out.push(PacDirective.Http(proxy)),
+                .Err(_) => fail NetError.Unsupported("invalid PAC proxy `${rest}`"),
+            }
+        } else if std.text.eq_ignore_ascii_case(token.clone(), "HTTPS") {
+            match (try Url.parse("https://${rest}/")) {
+                .Ok(proxy) => out.push(PacDirective.Http(proxy)),
+                .Err(_) => fail NetError.Unsupported("invalid PAC https proxy `${rest}`"),
+            }
+        } else if std.text.eq_ignore_ascii_case(token.clone(), "SOCKS5")
+            || std.text.eq_ignore_ascii_case(token.clone(), "SOCKS")
+        {
+            match SocksProxy.parse("socks5://${rest}") {
+                .Some(socks) => out.push(PacDirective.Socks5(socks)),
+                .None => fail NetError.Unsupported("invalid PAC SOCKS5 proxy `${rest}`"),
+            }
+        } else if std.text.eq_ignore_ascii_case(token.clone(), "SOCKS4")
+            || std.text.eq_ignore_ascii_case(token.clone(), "SOCKS4A")
+        {
+            match Socks4Proxy.parse("socks4a://${rest}") {
+                .Some(socks4) => out.push(PacDirective.Socks4(socks4)),
+                .None => fail NetError.Unsupported("invalid PAC SOCKS4 proxy `${rest}`"),
+            }
+        }
+    }
+    if out.len() == 0 {
+        out.push(PacDirective.Direct)
+    }
+    out
+}
+
+// JS string literal escaping for the FindProxyForURL(url, host) call.
+pub fn pac_js_string(value: str) -> str {
+    let out = ""
+    out.push("\"")
+    for ch in value.chars() {
+        let cp = ch
+        if cp == 34 {
+            out.push("\\\"")
+        } else if cp == 92 {
+            out.push("\\\\")
+        } else if cp == 10 {
+            out.push("\\n")
+        } else if cp == 13 {
+            out.push("\\r")
+        } else if cp == 9 {
+            out.push("\\t")
+        } else if cp < 32 || cp == 127 {
+            out.push(" ")
+        } else {
+            out.push(std.text.from_scalar(cp))
+        }
+    }
+    out.push("\"")
+    out
+}
+
+// Cache key: the full target URL, not just its host (#1862).
+pub fn pac_cache_key(target: Url, pac_url: Url) -> (str, str) {
+    (pac_url.as_str(), target.as_str())
+}
+
+// One cached decision: (stored at Unix ms, directives).
+@derive(Eq)
+pub struct PacCache {
+    entries: Map<(str, str), (i64, Vec<PacDirective>)>,
+    max_entries: u64,
+}
+
+pub fn PacCache.new(max_entries: u64) -> PacCache {
+    PacCache { entries: Map.new<(str, str), (i64, Vec<PacDirective>)>(), max_entries }
+}
+
+pub fn PacCache.len(c: PacCache) -> u64 { c.entries.len() }
+
+pub fn PacCache.clear(mut c: PacCache) { c.entries = Map.new<(str, str), (i64, Vec<PacDirective>)>() }
+
+pub fn PacCache.get(c: PacCache, key: (str, str), now_ms: i64, ttl_ms: i64) -> Option<Vec<PacDirective>> {
+    match c.entries.lookup(key.clone()) {
+        .Some(entry) => {
+            if now_ms - entry.0 < ttl_ms {
+                Option.Some(entry.1)
+            } else {
+                Option.None
+            }
+        }
+        .None => Option.None,
+    }
+}
+
+pub fn PacCache.put(mut c: PacCache, key: (str, str), value: Vec<PacDirective>, now_ms: i64, ttl_ms: i64) {
+    // Evict expired entries first, then the oldest one when at capacity.
+    let expired: Vec<(str, str)> = []
+    for k in c.entries.keys_view() {
+        match c.entries.lookup(k.clone()) {
+            .Some(entry) => {
+                if now_ms - entry.0 >= ttl_ms {
+                    expired.push(k.clone())
+                }
+            }
+            .None => {}
+        }
+    }
+    for k in move expired {
+        let _ = c.entries.remove(k)
+    }
+    if c.entries.len() >= c.max_entries && c.entries.len() > 0 {
+        let oldest_key: (str, str) = ("", "")
+        let oldest_at: i64 = 0
+        let have_oldest = false
+        for k in c.entries.keys_view() {
+            match c.entries.lookup(k.clone()) {
+                .Some(entry) => {
+                    if !have_oldest || entry.0 < oldest_at {
+                        have_oldest = true
+                        oldest_key = k.clone()
+                        oldest_at = entry.0
+                    }
+                }
+                .None => {}
+            }
+        }
+        if have_oldest {
+            let _ = c.entries.remove(oldest_key)
+        }
+    }
+    let _ = c.entries.insert(key.clone(), (now_ms, value.clone()))
+}

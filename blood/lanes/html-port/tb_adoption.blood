@@ -1,0 +1,303 @@
+namespace cruor_html
+
+// Adoption Agency Algorithm and table stack resets (§13.2.6.4.7).
+// Ported from crates/html/src/tree_builder/adoption.rs.
+
+pub fn TreeBuilder.run_adoption_agency_algorithm(mut tb: TreeBuilder, subject: str) {
+    if tb.current_node() is .Some(curr) {
+        if tb.node_in_html(curr, subject) {
+            let in_active = false
+            for entry in tb.active_formatting.view_of() {
+                match entry {
+                    .Element { node_id, .. } => {
+                        if node_id == curr {
+                            in_active = true
+                        }
+                    }
+                    .Marker => {}
+                }
+            }
+            if !in_active {
+                let _ = tb.pop_open_element()
+                return
+            }
+        }
+    }
+
+    let outer_loop_counter: u64 = 0
+    loop {
+        if outer_loop_counter >= 8 {
+            return
+        }
+        if !tb.parser_node_budget_allows() {
+            return
+        }
+        outer_loop_counter += 1
+
+        let formatting_idx: Option<u64> = {
+            let found: Option<u64> = .None
+            let i = tb.active_formatting.len()
+            while i > 0 {
+                i -= 1
+                match tb.active_formatting[i].clone() {
+                    .Marker => break,
+                    .Element { tag_name, .. } => {
+                        if tag_name == subject {
+                            found = .Some(i)
+                            break
+                        }
+                    }
+                }
+            }
+            found
+        }
+
+        let fmt_idx = match formatting_idx {
+            .Some(idx) => idx,
+            .None => {
+                tb.process_any_other_end_tag(subject)
+                return
+            }
+        }
+
+        let fmt_pair = match tb.active_formatting[fmt_idx].clone() {
+            .Element { node_id, tag_name, attributes } => (node_id, tag_name, attributes),
+            .Marker => return,
+        }
+        let fmt_node_id = fmt_pair.0
+        let fmt_name = fmt_pair.1
+        let fmt_attrs = fmt_pair.2
+
+        let fmt_stack_pos = match tb.index_of_open_element(fmt_node_id) {
+            .Some(pos) => pos,
+            .None => {
+                let _ = tb.active_formatting.remove(fmt_idx) ?? FormattingEntry.Marker
+                return
+            }
+        }
+
+        if !tb.has_element_in_scope(fmt_name.clone()) {
+            return
+        }
+
+        let furthest_block_idx: Option<u64> = {
+            let found: Option<u64> = .None
+            let p = fmt_stack_pos + 1
+            while p < tb.open_elements.len() {
+                if tb.is_node_special(tb.open_elements[p]) {
+                    found = .Some(p)
+                    break
+                }
+                p += 1
+            }
+            found
+        }
+
+        let furthest_block_pos = match furthest_block_idx {
+            .Some(pos) => pos,
+            .None => {
+                while tb.pop_open_element() is .Some(popped) {
+                    if popped == fmt_node_id {
+                        break
+                    }
+                }
+                match tb.formatting_index_of(fmt_node_id) {
+                    .Some(pos) => {
+                        let _ = tb.active_formatting.remove(pos) ?? FormattingEntry.Marker
+                    }
+                    .None => {}
+                }
+                return
+            }
+        }
+
+        let furthest_block_id = tb.open_elements[furthest_block_pos]
+        // A corrupted stack with the formatting element at the bottom is bailed out.
+        if fmt_stack_pos == 0 {
+            return
+        }
+        let common_ancestor_id = tb.open_elements[fmt_stack_pos - 1]
+
+        let bookmark = fmt_idx
+        let node = furthest_block_id
+        let last_node = furthest_block_id
+        let inner_loop_counter: u64 = 0
+        let bookmark_moved = false
+        let next_node_override: Option<cruor_core.NodeId> = .None
+
+        loop {
+            inner_loop_counter += 1
+
+            let above_node = match next_node_override {
+                .Some(n) => {
+                    next_node_override = .None
+                    n
+                }
+                .None => {
+                    let pos = match tb.index_of_open_element(node) {
+                        .Some(pos) => pos,
+                        .None => break,
+                    }
+                    if pos == 0 {
+                        break
+                    }
+                    tb.open_elements[pos - 1]
+                }
+            }
+            node = above_node
+
+            if node == fmt_node_id {
+                break
+            }
+
+            let node_fmt_idx = tb.formatting_index_of(node)
+            if inner_loop_counter > 3 {
+                match node_fmt_idx {
+                    .Some(idx) => {
+                        let _ = tb.active_formatting.remove(idx) ?? FormattingEntry.Marker
+                        if idx <= bookmark && bookmark > 0 {
+                            bookmark -= 1
+                        }
+                    }
+                    .None => {}
+                }
+            }
+
+            let fmt_entry_pos = match tb.formatting_index_of(node) {
+                .Some(pos) => pos,
+                .None => {
+                    match tb.index_of_open_element(node) {
+                        .Some(pos) => {
+                            next_node_override =
+                                if pos > 0 { .Some(tb.open_elements[pos - 1]) } else { .None }
+                            let _ = tb.remove_open_element(pos)
+                        }
+                        .None => {}
+                    }
+                    continue
+                }
+            }
+
+            let n_pair: (str, Vec<(str, str)>) = match tb.active_formatting[fmt_entry_pos].clone() {
+                .Element { tag_name, attributes, .. } => (tag_name, attributes),
+                .Marker => ("", []),
+            }
+            let n_name = n_pair.0
+            let n_attrs = n_pair.1
+            let new_node = tb.create_html_element(n_name.clone(), n_attrs.clone())
+            tb.active_formatting[fmt_entry_pos] = FormattingEntry.Element {
+                node_id: new_node,
+                tag_name: n_name,
+                attributes: n_attrs,
+            }
+            let stack_pos: u64 = match tb.index_of_open_element(node) {
+                .Some(pos) => pos,
+                .None => {
+                    assert false
+                    0
+                }
+            }
+            let _ = tb.replace_open_element(stack_pos, new_node)
+            node = new_node
+
+            if !bookmark_moved {
+                bookmark = fmt_entry_pos + 1
+                bookmark_moved = true
+            }
+
+            tb.doc.detach(last_node)
+            let _ = tb.doc.append_child(node, last_node)
+            last_node = node
+        }
+
+        let loc = tb.appropriate_place_for_inserting_node(.Some(common_ancestor_id))
+        tb.doc.detach(last_node)
+        match loc.insert_before_sibling {
+            .Some(before) => {
+                let _ = tb.doc.insert_before(before, last_node)
+            }
+            .None => {
+                let _ = tb.doc.append_child(loc.parent, last_node)
+            }
+        }
+
+        let new_element = tb.create_html_element(fmt_name.clone(), fmt_attrs.clone())
+        let moved = tb.doc.reparent_children(furthest_block_id, new_element)
+        assert moved
+        let _ = tb.doc.append_child(furthest_block_id, new_element)
+
+        match tb.formatting_index_of(fmt_node_id) {
+            .Some(old_pos) => {
+                let _ = tb.active_formatting.remove(old_pos) ?? FormattingEntry.Marker
+                if old_pos < bookmark && bookmark > 0 {
+                    bookmark -= 1
+                }
+            }
+            .None => {}
+        }
+        let insert_bookmark = cruor_core.min_u64(bookmark, tb.active_formatting.len())
+        let _ = try {
+            tb.active_formatting.insert(
+                insert_bookmark,
+                FormattingEntry.Element {
+                    node_id: new_element,
+                    tag_name: fmt_name,
+                    attributes: fmt_attrs,
+                },
+            )?
+        } catch { _ => {} }
+
+        match tb.index_of_open_element(fmt_node_id) {
+            .Some(old_stack_pos) => {
+                let _ = tb.remove_open_element(old_stack_pos)
+            }
+            .None => {}
+        }
+        let fb_stack_pos: u64 = match tb.index_of_open_element(furthest_block_id) {
+            .Some(pos) => pos,
+            .None => {
+                assert false
+                0
+            }
+        }
+        tb.insert_open_element(fb_stack_pos + 1, new_element)
+    }
+}
+
+pub fn TreeBuilder.clear_stack_back_to_table_context(mut tb: TreeBuilder) {
+    while tb.current_node() is .Some(curr) {
+        if tb.node_in_html(curr, "table")
+            || tb.node_in_html(curr, "template")
+            || tb.node_in_html(curr, "html")
+        {
+            break
+        }
+        let _ = tb.pop_open_element()
+    }
+}
+
+pub fn TreeBuilder.clear_stack_back_to_table_body_context(mut tb: TreeBuilder) {
+    while tb.current_node() is .Some(curr) {
+        if tb.node_in_html(curr, "tbody")
+            || tb.node_in_html(curr, "tfoot")
+            || tb.node_in_html(curr, "thead")
+            || tb.node_in_html(curr, "template")
+            || tb.node_in_html(curr, "html")
+        {
+            break
+        }
+        let _ = tb.pop_open_element()
+    }
+}
+
+pub fn TreeBuilder.clear_stack_back_to_table_row_context(mut tb: TreeBuilder) {
+    while tb.current_node() is .Some(curr) {
+        if tb.node_in_html(curr, "tr")
+            || tb.node_in_html(curr, "template")
+            || tb.node_in_html(curr, "html")
+        {
+            break
+        }
+        let _ = tb.pop_open_element()
+    }
+}

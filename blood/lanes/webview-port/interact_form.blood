@@ -1,0 +1,238 @@
+namespace cruor_webview
+
+// Form serialization (GET/POST), DOM snapshot encoding and structured host
+// UI events.
+//
+// Ported from crates/webview/src/interact_form.rs, following WHATWG HTML
+// §4.10.21.3 / §4.10.22.3 for `application/x-www-form-urlencoded` encoding.
+// `snapshot_data_url` uses the lane's contract serializer (cruor-html owns the
+// real one, NOTES.md).
+
+// Serializes a `<form>` into `(target_url, optional_post_body)` where the
+// body is `(content_type, bytes)`.
+pub fn build_form_submission(
+    doc: Document,
+    form_id: NodeId,
+    base_url: str,
+) -> Option<(str, Option<(str, Vec<u8>)>)> {
+    let form_el = match Document.kind_of(doc, form_id) {
+        .Some(kind) => match kind {
+            .Element(element) => element,
+            _ => return .None,
+        },
+        .None => return .None,
+    }
+    let action = (ElementData.get_attribute(form_el, "action") ?? "").trim()
+    let method = ascii_lowercase(ElementData.get_attribute(form_el, "method") ?? "get").trim()
+    let resolved_action = if action.len() == 0 {
+        base_url.clone()
+    } else {
+        match Url.parse(base_url) {
+            .Ok(base) => match Url.join(base, action) {
+                .Ok(joined) => Url.as_str(joined),
+                .Err(_) => action.clone(),
+            },
+            .Err(_) => action.clone(),
+        }
+    }
+
+    let pairs: Vec<(str, str)> = []
+    for id in all_elements(doc) {
+        if find_ancestor_tag(doc, id, ["form"]) != Option<NodeId>.Some(form_id) {
+            continue
+        }
+        let element = match Document.kind_of(doc, id) {
+            .Some(kind) => match kind {
+                .Element(element) => element,
+                _ => continue,
+            },
+            .None => continue,
+        }
+        if ElementData.get_attribute(element, "disabled") is .Some(_) { continue }
+        let name = match ElementData.get_attribute(element, "name") {
+            .Some(name) => name,
+            .None => continue,
+        }
+        if name.len() == 0 { continue }
+        if element.local_name == "input" {
+            let ty = input_type(doc, id)
+            if ty == "submit" || ty == "button" || ty == "reset"
+                || ty == "file" || ty == "image"
+            {
+                continue
+            }
+            let checkable = ty == "checkbox" || ty == "radio"
+            if checkable && Document.attribute_of(doc, id, "checked") is .None {
+                continue
+            }
+            let value = match ElementData.get_attribute(element, "value") {
+                .Some(value) => value,
+                .None => if checkable { "on" } else { "" },
+            }
+            pairs.push((name.clone(), value))
+        } else if element.local_name == "textarea" {
+            pairs.push((name.clone(), Document.text_content(doc, id)))
+        } else if element.local_name == "select" {
+            let selected_val: Option<str> = .None
+            let first_val: Option<str> = .None
+            for child in Document.children_ids(doc, id) {
+                let option = match Document.kind_of(doc, child) {
+                    .Some(kind) => match kind {
+                        .Element(option) => option,
+                        _ => continue,
+                    },
+                    .None => continue,
+                }
+                if option.local_name != "option" { continue }
+                let v = match ElementData.get_attribute(option, "value") {
+                    .Some(value) => value,
+                    .None => Document.text_content(doc, child),
+                }
+                if first_val is .None { first_val = .Some(v.clone()) }
+                if ElementData.get_attribute(option, "selected") is .Some(_) {
+                    selected_val = .Some(v)
+                    break
+                }
+            }
+            let chosen = match selected_val {
+                .Some(value) => .Some(value),
+                .None => first_val,
+            }
+            match chosen {
+                .Some(value) => pairs.push((name.clone(), value)),
+                .None => {}
+            }
+        }
+    }
+
+    let encoded = form_urlencode(pairs)
+    if method == "post" {
+        .Some((
+            resolved_action.clone(),
+            .Some(("application/x-www-form-urlencoded", std.bytes.of_str(encoded))),
+        ))
+    } else {
+        let base_no_query = strip_query_and_fragment(resolved_action)
+        let url = if encoded.len() == 0 {
+            base_no_query
+        } else {
+            "${base_no_query}?${encoded}"
+        }
+        .Some((url, .None))
+    }
+}
+
+priv fn strip_query_and_fragment(url: str) -> str {
+    let cut = url.len()
+    let hash = url.find("#") ?? std.u64.MAX
+    let query = url.find("?") ?? std.u64.MAX
+    if hash < cut { cut = hash }
+    if query < cut { cut = query }
+    url[0..cut].clone()
+}
+
+pub fn form_urlencode(pairs: Vec<(str, str)>) -> str {
+    let out = ""
+    for idx in 0..pairs.len() {
+        if idx > 0 { out.push("&") }
+        push_urlencoded(mut out, pairs[idx].0.clone())
+        out.push("=")
+        push_urlencoded(mut out, pairs[idx].1.clone())
+    }
+    out
+}
+
+// Percent-encodes one component (space as `+`, unreserved bytes kept).
+pub fn push_urlencoded(mut out: str, s: str) {
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        let unreserved = (b >= 'A' && b <= 'Z')
+            || (b >= 'a' && b <= 'z')
+            || (b >= '0' && b <= '9')
+            || b == '-'
+            || b == '_'
+            || b == '.'
+            || b == '*'
+        if unreserved {
+            std.text.push_ascii(mut out, b)
+        } else if b == ' ' {
+            std.text.push_ascii(mut out, '+')
+        } else {
+            std.text.push_ascii(mut out, '%')
+            std.text.push_ascii(mut out, hex_digit_upper(b >> 4))
+            std.text.push_ascii(mut out, hex_digit_upper(b & 15))
+        }
+    }
+}
+
+// `data:text/html;base64,` of the current DOM.
+pub fn snapshot_data_url(doc: Document) -> str {
+    let html = Document.serialize_html(doc)
+    "data:text/html;base64,${base64_encode(html)}"
+}
+
+pub fn simple_dom_event(event_type: str, bubbles: bool) -> HostDomEvent {
+    HostDomEvent {
+        event_type: event_type.clone(),
+        target: .Focused,
+        bubbles,
+        cancelable: true,
+        kind: .Simple,
+    }
+}
+
+pub fn input_dom_event(data: Option<str>, input_type: str) -> HostDomEvent {
+    HostDomEvent {
+        event_type: "input",
+        target: .Focused,
+        bubbles: true,
+        cancelable: false,
+        kind: .Input { data, input_type: input_type.clone() },
+    }
+}
+
+pub fn keyboard_dom_event(
+    key: str,
+    code: str,
+    ctrl_key: bool,
+    shift_key: bool,
+    alt_key: bool,
+    meta_key: bool,
+) -> HostDomEvent {
+    HostDomEvent {
+        event_type: "keydown",
+        target: .Focused,
+        bubbles: true,
+        cancelable: true,
+        kind: .Keyboard {
+            key: key.clone(),
+            code: code.clone(),
+            ctrl_key,
+            shift_key,
+            alt_key,
+            meta_key,
+            repeat: false,
+        },
+    }
+}
+
+// Last requested navigation, resolved against the document URL.
+pub fn resolve_location_action(actions: Vec<LocationAction>, base_url: str) -> Option<str> {
+    if actions.len() == 0 { return .None }
+    let action = actions[actions.len() - 1].clone()
+    match action {
+        .Assign(raw) => resolve_location_url(base_url, raw),
+        .Replace(raw) => resolve_location_url(base_url, raw),
+        .Reload => .Some(base_url.clone()),
+    }
+}
+
+priv fn resolve_location_url(base_url: str, raw: str) -> Option<str> {
+    match Url.parse(base_url) {
+        .Ok(base) => match Url.join(base, raw) {
+            .Ok(joined) => .Some(Url.as_str(joined)),
+            .Err(_) => .Some(raw),
+        },
+        .Err(_) => .Some(raw),
+    }
+}

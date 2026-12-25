@@ -1,0 +1,318 @@
+namespace cruor
+
+// Pure tests for W4 / WS-4.2: CSS background declarations and tile geometry.
+
+fn bg_dom(style: str) -> Dom {
+    let d = Dom.new()
+    let root = d.add(.Document, "", NO_PARENT)
+    let body = d.add(.Element, "body", root)
+    let div = d.add(.Element, "div", body)
+    d.set_attr(div, "style", style)
+    d
+}
+
+fn bg_tile_eq(t: (u64, u64, u64, u64), x: u64, y: u64, w: u64, h: u64) -> bool {
+    t.0 == x && t.1 == y && t.2 == w && t.3 == h
+}
+
+fn bg_pct(l: BgLength) -> f32 {
+    match l { .Percent(v) => v, _ => -1.0 }
+}
+
+fn bg_unwrap(l: Option<BgLayer>) -> BgLayer {
+    match l {
+        .Some(x) => x,
+        .None => {
+            assert false
+            BgLayer.default()
+        },
+    }
+}
+
+test "bg repeat tiles clipped to box" {
+    let l = BgLayer.default()
+    let tiles = bg_tile_rects(l, 0, 0, 100, 100, 30, 20)
+    assert tiles.len() == 20
+    assert bg_tile_eq(tiles[0], 0, 0, 30, 20)
+    assert bg_tile_eq(tiles[19], 90, 80, 10, 20)
+}
+
+test "bg no-repeat centered" {
+    let l = BgLayer.default()
+    l.repeat = cruor_css.BackgroundRepeat.no_repeat()
+    l.position = BgPosition { x: .Percent(50.0), y: .Percent(50.0) }
+    let tiles = bg_tile_rects(l, 0, 0, 100, 100, 30, 20)
+    assert tiles.len() == 1
+    assert bg_tile_eq(tiles[0], 35, 40, 30, 20)
+}
+
+test "bg size cover contain explicit" {
+    let l = BgLayer.default()
+    l.repeat = cruor_css.BackgroundRepeat.no_repeat()
+    l.size = .Cover
+    let cover = bg_tile_rects(l, 0, 0, 100, 50, 20, 20)
+    assert cover.len() == 1
+    assert bg_tile_eq(cover[0], 0, 0, 100, 50)
+    l.size = .Contain
+    l.repeat = cruor_css.BackgroundRepeat.repeat()
+    let contain = bg_tile_rects(l, 0, 0, 100, 50, 20, 20)
+    assert contain.len() == 2
+    assert bg_tile_eq(contain[0], 0, 0, 50, 50)
+    l.size = .Explicit(.Percent(50.0), .Percent(100.0))
+    let explicit = bg_tile_rects(l, 0, 0, 100, 60, 30, 30)
+    assert explicit.len() == 2
+    assert bg_tile_eq(explicit[0], 0, 0, 50, 60)
+    assert bg_tile_eq(explicit[1], 50, 0, 50, 60)
+}
+
+test "bg origin and clip boxes" {
+    let l = BgLayer.default()
+    l.repeat = cruor_css.BackgroundRepeat.no_repeat()
+    l.origin = .PaddingBox
+    l.clip = .PaddingBox
+    let border = (0u64, 0u64, 100u64, 100u64)
+    let padding = (10u64, 10u64, 80u64, 80u64)
+    let content = (15u64, 15u64, 70u64, 70u64)
+    let pad_tiles = bg_tile_rects_boxes(l, border, padding, content, 80, 80)
+    assert pad_tiles.len() == 1
+    assert bg_tile_eq(pad_tiles[0], 10, 10, 80, 80)
+    l.origin = .ContentBox
+    l.clip = .ContentBox
+    let content_tiles = bg_tile_rects_boxes(l, border, padding, content, 80, 80)
+    assert content_tiles.len() == 1
+    assert bg_tile_eq(content_tiles[0], 15, 15, 70, 70)
+}
+
+test "bg tiles capped at 4096" {
+    let l = BgLayer.default()
+    l.size = .Explicit(.Px(1.0), .Px(1.0))
+    let tiles = bg_tile_rects(l, 0, 0, 100, 100, 2, 2)
+    assert tiles.len() > 0 && tiles.len() <= MAX_BACKGROUND_TILES
+}
+
+test "bg longhands update Style" {
+    let d = bg_dom("background-color: #ff0000; background-image: url(\"a.png\"); background-repeat: no-repeat; background-position: right bottom; background-size: 50% auto; background-origin: content-box; background-clip: padding-box; background-attachment: fixed")
+    let styles = compute_all(d, [])
+    assert styles[2].background.r == 255
+    let layer = bg_unwrap(styles[2].bg_layer)
+    assert layer.has_image
+    assert layer.repeat.x == .NoRepeat
+    assert layer.repeat.y == .NoRepeat
+    assert layer.origin == .ContentBox
+    assert layer.clip == .PaddingBox
+    assert layer.attachment == .Fixed
+    match layer.size {
+        .Explicit(_, _) => {},
+        _ => assert false,
+    }
+    assert bg_pct(layer.position.x) == 100.0
+    assert bg_pct(layer.position.y) == 100.0
+}
+
+test "bg shorthand parses and resets" {
+    let layer = bg_unwrap(apply_bg_decl(.None, "background",
+        "#123456 url(\"a.png\") center / cover no-repeat padding-box content-box", 16, 16))
+    assert layer.has_image
+    assert layer.repeat.x == .NoRepeat
+    match layer.size {
+        .Cover => {},
+        _ => assert false,
+    }
+    assert bg_pct(layer.position.x) == 50.0
+    assert layer.origin == .PaddingBox
+    assert layer.clip == .ContentBox
+    let r = bg_unwrap(apply_bg_decl(.Some(layer), "background", "#ffffff", 16, 16))
+    assert !r.has_image
+    assert r.repeat.x == .Repeat
+}
+
+test "bg_resolve_for_node reads url and gradient" {
+    let d = bg_dom("background-image: url(\"img/pattern.png\")")
+    let (layer, url, _, _) = bg_resolve_for_node(d, [], 2, 16, 16)
+    match url {
+        .Some(u) => assert u == "img/pattern.png",
+        .None => assert false,
+    }
+    assert bg_unwrap(layer).has_image
+    let gd = bg_dom("background-image: linear-gradient(red 0%, green 50%, blue 100%)")
+    let (glayer, _, stops, angle) = bg_resolve_for_node(gd, [], 2, 16, 16)
+    assert stops.len() == 3
+    assert stops[0].offset == 0
+    assert stops[1].offset == 50
+    assert stops[2].offset == 100
+    assert angle == 90
+    assert bg_unwrap(glayer).has_gradient
+}
+
+test "bg cascade specificity" {
+    let d = bg_dom("")
+    let sheet = parse_stylesheet(".box { background-image: url(\"a.png\") } #main { background-image: url(\"b.png\") }")
+    d.set_attr(2, "class", "box")
+    let (_, url, _, _) = bg_resolve_for_node(d, sheet.clone(), 2, 16, 16)
+    match url {
+        .Some(u) => assert u == "a.png",
+        .None => assert false,
+    }
+    d.set_attr(2, "id", "main")
+    let (_, url2, _, _) = bg_resolve_for_node(d, sheet, 2, 16, 16)
+    match url2 {
+        .Some(u) => assert u == "b.png",
+        .None => assert false,
+    }
+}
+
+// ---------- W7 / WS-7.3: `background-repeat: space` and `round` (§2.4) ----------
+
+test "bg repeat space and round parse" {
+    match cruor_css.BackgroundRepeatAxis.parse("space") {
+        .Some(.Space) => {},
+        _ => assert false,
+    }
+    match cruor_css.BackgroundRepeatAxis.parse("round") {
+        .Some(.Round) => {},
+        _ => assert false,
+    }
+    match cruor_css.BackgroundRepeat.parse("space") {
+        .Some(r) => {
+            assert r.x == .Space
+            assert r.y == .Space
+        },
+        .None => assert false,
+    }
+    match cruor_css.BackgroundRepeat.parse("round") {
+        .Some(r) => {
+            assert r.x == .Round
+            assert r.y == .Round
+        },
+        .None => assert false,
+    }
+    match cruor_css.BackgroundRepeat.parse("space round") {
+        .Some(r) => {
+            assert r.x == .Space
+            assert r.y == .Round
+        },
+        .None => assert false,
+    }
+    match cruor_css.BackgroundRepeat.parse("round no-repeat") {
+        .Some(r) => {
+            assert r.x == .Round
+            assert r.y == .NoRepeat
+        },
+        .None => assert false,
+    }
+    match cruor_css.BackgroundRepeat.parse("no-repeat space") {
+        .Some(r) => {
+            assert r.x == .NoRepeat
+            assert r.y == .Space
+        },
+        .None => assert false,
+    }
+    match cruor_css.BackgroundRepeat.parse("bogus") {
+        .None => {},
+        _ => assert false,
+    }
+}
+
+test "bg space horizontal with no-repeat vertical" {
+    let l = BgLayer.default()
+    match cruor_css.BackgroundRepeat.parse("space no-repeat") {
+        .Some(r) => l.repeat = r,
+        .None => assert false,
+    }
+    // background-position is ignored on the space axis, honored on no-repeat.
+    l.position = BgPosition { x: .Percent(100.0), y: .Percent(50.0) }
+    // CSS Backgrounds 3 §2.4: 100 / 30 -> 3 tiles flush with edges,
+    // gap = (100 - 90) / (3 - 1) = 5 -> origins 0, 35, 70.
+    let tiles = bg_tile_rects(l, 0, 0, 100, 100, 30, 20)
+    assert tiles.len() == 3
+    assert bg_tile_eq(tiles[0], 0, 40, 30, 20)
+    assert bg_tile_eq(tiles[1], 35, 40, 30, 20)
+    assert bg_tile_eq(tiles[2], 70, 40, 30, 20)
+}
+
+test "bg space both axes" {
+    let l = BgLayer.default()
+    l.repeat = cruor_css.BackgroundRepeat { x: .Space, y: .Space }
+    // x: 3 tiles with 5 px gaps (0, 35, 70); y: 5 tiles with 0 gap.
+    let tiles = bg_tile_rects(l, 0, 0, 100, 100, 30, 20)
+    assert tiles.len() == 15
+    assert bg_tile_eq(tiles[0], 0, 0, 30, 20)
+    assert bg_tile_eq(tiles[14], 70, 80, 30, 20)
+}
+
+test "bg round horizontal with no-repeat vertical" {
+    let l = BgLayer.default()
+    match cruor_css.BackgroundRepeat.parse("round no-repeat") {
+        .Some(r) => l.repeat = r,
+        .None => assert false,
+    }
+    l.position = BgPosition { x: .Percent(100.0), y: .Px(10.0) }
+    // round(100 / 60) = 2 -> stretched tile 50, x position ignored.
+    let tiles = bg_tile_rects(l, 0, 0, 100, 100, 60, 20)
+    assert tiles.len() == 2
+    assert bg_tile_eq(tiles[0], 0, 10, 50, 20)
+    assert bg_tile_eq(tiles[1], 50, 10, 50, 20)
+}
+
+test "bg round both axes and two-value space round" {
+    let l = BgLayer.default()
+    match cruor_css.BackgroundRepeat.parse("round") {
+        .Some(r) => l.repeat = r,
+        .None => assert false,
+    }
+    let tiles = bg_tile_rects(l, 0, 0, 100, 100, 60, 60)
+    assert tiles.len() == 4
+    assert bg_tile_eq(tiles[0], 0, 0, 50, 50)
+    assert bg_tile_eq(tiles[1], 50, 0, 50, 50)
+    assert bg_tile_eq(tiles[2], 0, 50, 50, 50)
+    assert bg_tile_eq(tiles[3], 50, 50, 50, 50)
+    let s = BgLayer.default()
+    match cruor_css.BackgroundRepeat.parse("space round") {
+        .Some(r) => s.repeat = r,
+        .None => assert false,
+    }
+    let mixed = bg_tile_rects(s, 0, 0, 100, 100, 30, 60)
+    assert mixed.len() == 6
+    assert bg_tile_eq(mixed[0], 0, 0, 30, 50)
+    assert bg_tile_eq(mixed[1], 35, 0, 30, 50)
+    assert bg_tile_eq(mixed[2], 70, 0, 30, 50)
+    assert bg_tile_eq(mixed[3], 0, 50, 30, 50)
+    assert bg_tile_eq(mixed[5], 70, 50, 30, 50)
+}
+
+test "bg no-repeat round and oversized space" {
+    let l = BgLayer.default()
+    match cruor_css.BackgroundRepeat.parse("no-repeat round") {
+        .Some(r) => l.repeat = r,
+        .None => assert false,
+    }
+    let tiles = bg_tile_rects(l, 0, 0, 100, 100, 30, 60)
+    assert tiles.len() == 2
+    assert bg_tile_eq(tiles[0], 0, 0, 30, 50)
+    assert bg_tile_eq(tiles[1], 0, 50, 30, 50)
+    let big = BgLayer.default()
+    match cruor_css.BackgroundRepeat.parse("space no-repeat") {
+        .Some(r) => big.repeat = r,
+        .None => assert false,
+    }
+    big.position = BgPosition { x: .Percent(50.0), y: .Percent(0.0) }
+    let clipped = bg_tile_rects(big, 0, 0, 100, 100, 120, 20)
+    assert clipped.len() == 1
+    assert bg_tile_eq(clipped[0], 0, 0, 100, 20)
+}
+
+test "bg space and round through declarations and cap" {
+    let d = bg_dom("background-repeat: space round")
+    let (layer, _, _, _) = bg_resolve_for_node(d, [], 2, 16, 16)
+    assert bg_unwrap(layer).repeat.x == .Space
+    assert bg_unwrap(layer).repeat.y == .Round
+    let sh = bg_unwrap(apply_bg_decl(.None, "background", "url(\"a.png\") round space", 16, 16))
+    assert sh.has_image
+    assert sh.repeat.x == .Round
+    assert sh.repeat.y == .Space
+    let l = BgLayer.default()
+    l.repeat = cruor_css.BackgroundRepeat { x: .Space, y: .Space }
+    l.size = .Explicit(.Px(1.0), .Px(1.0))
+    let capped = bg_tile_rects(l, 0, 0, 10000, 10000, 2, 2)
+    assert capped.len() > 0 && capped.len() <= MAX_BACKGROUND_TILES
+}

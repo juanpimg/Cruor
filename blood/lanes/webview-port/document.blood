@@ -1,0 +1,448 @@
+namespace cruor_webview
+
+// Arena-backed DOM document contract for the WebView port.
+//
+// Ported from cruor-core (`lib.rs`, `document.rs`, `mutation.rs`): the same
+// index arena with parent/child/sibling links, but without generation packing
+// or interior mutability. Slots are never reused in this lane, so a stale
+// NodeId resolves to an unoccupied slot instead of aliasing a live one
+// (NOTES.md). Mutating helpers live on Document because Blood has no
+// `&mut Node` views.
+
+pub struct Document {
+    nodes: Vec<Node>
+    occupied: Vec<bool>
+    root: NodeId
+    live: u64
+}
+
+// Creates a Document with its root Document node at slot 0.
+pub fn Document.new() -> Document {
+    let root = NodeId.from_index(0)
+    Document {
+        nodes: [Node {
+            id: root,
+            parent: .None,
+            first_child: .None,
+            last_child: .None,
+            prev_sibling: .None,
+            next_sibling: .None,
+            kind: .Document,
+        }],
+        occupied: [true],
+        root,
+        live: 1,
+    }
+}
+
+pub fn Document.root(d: Document) -> NodeId { d.root }
+
+// Live nodes in the arena (including the root node).
+pub fn Document.len(d: Document) -> u64 { d.live }
+
+pub fn Document.is_empty(d: Document) -> bool { d.live == 0 }
+
+priv fn Document.is_occupied(d: Document, id: NodeId) -> bool {
+    id.index() < d.occupied.len() && d.occupied[id.index()]
+}
+
+// Rust returns `&Node`; Blood returns an owned copy.
+pub fn Document.node(d: Document, id: NodeId) -> Node {
+    assert Document.is_occupied(d, id)
+    d.nodes[id.index()].clone()
+}
+
+// Fallible variant used by traversal and probe code.
+pub fn Document.try_node(d: Document, id: NodeId) -> Option<Node> {
+    if !Document.is_occupied(d, id) { return .None }
+    .Some(d.nodes[id.index()].clone())
+}
+
+pub fn Document.kind_of(d: Document, id: NodeId) -> Option<NodeKind> {
+    match Document.try_node(d, id) {
+        .Some(node) => .Some(node.kind),
+        .None => .None,
+    }
+}
+
+priv fn Document.alloc_kind(mut d: Document, kind: NodeKind) -> NodeId {
+    let id = NodeId.from_index(d.nodes.len())
+    d.nodes.push(Node {
+        id,
+        parent: .None,
+        first_child: .None,
+        last_child: .None,
+        prev_sibling: .None,
+        next_sibling: .None,
+        kind,
+    })
+    d.occupied.push(true)
+    d.live += 1
+    id
+}
+
+// WHATWG DOM §4.6: creates an element with the given namespace, local name
+// and attributes.
+pub fn Document.create_element(
+    mut d: Document,
+    ns: Namespace,
+    local_name: str,
+    attributes: Vec<Attribute>,
+) -> NodeId {
+    Document.alloc_kind(mut d, .Element(ElementData.with_attributes(ns, local_name, attributes)))
+}
+
+pub fn Document.create_text_node(mut d: Document, text: str) -> NodeId {
+    Document.alloc_kind(mut d, .Text(text))
+}
+
+pub fn Document.create_comment(mut d: Document, text: str) -> NodeId {
+    Document.alloc_kind(mut d, .Comment(text))
+}
+
+pub fn Document.create_document_fragment(mut d: Document) -> NodeId {
+    Document.alloc_kind(mut d, .DocumentFragment)
+}
+
+// Unlinks `child` from its current parent without touching the subtree.
+priv fn Document.detach(mut d: Document, child: NodeId) {
+    let parent = match d.nodes[child.index()].parent {
+        .Some(parent) => parent,
+        .None => return,
+    }
+    let prev = d.nodes[child.index()].prev_sibling
+    let next = d.nodes[child.index()].next_sibling
+    match prev {
+        .Some(prev_id) => d.nodes[prev_id.index()].next_sibling = next,
+        .None => d.nodes[parent.index()].first_child = next,
+    }
+    match next {
+        .Some(next_id) => d.nodes[next_id.index()].prev_sibling = prev,
+        .None => d.nodes[parent.index()].last_child = prev,
+    }
+    d.nodes[child.index()].parent = .None
+    d.nodes[child.index()].prev_sibling = .None
+    d.nodes[child.index()].next_sibling = .None
+}
+
+// True when `ancestor` is `node` or one of its parents.
+priv fn Document.is_inclusive_ancestor(d: Document, ancestor: NodeId, node: NodeId) -> bool {
+    let current = node
+    let steps: u64 = 0
+    loop {
+        if current == ancestor { return true }
+        if steps > d.nodes.len() { return false }
+        match d.nodes[current.index()].parent {
+            .Some(parent) => {
+                current = parent
+                steps += 1
+            }
+            .None => return false,
+        }
+    }
+}
+
+// WHATWG DOM §4.2.3 appendChild: detaches `child` and appends it to
+// `parent`. Refuses cycles and unoccupied handles.
+pub fn Document.append_child(mut d: Document, parent: NodeId, child: NodeId) -> bool {
+    if !Document.is_occupied(d, parent) || !Document.is_occupied(d, child) {
+        return false
+    }
+    if parent == child || Document.is_inclusive_ancestor(d, child, parent) {
+        return false
+    }
+    Document.detach(mut d, child)
+    match d.nodes[parent.index()].last_child {
+        .Some(last) => {
+            d.nodes[last.index()].next_sibling = .Some(child)
+            d.nodes[child.index()].prev_sibling = .Some(last)
+        }
+        .None => d.nodes[parent.index()].first_child = .Some(child),
+    }
+    d.nodes[parent.index()].last_child = .Some(child)
+    d.nodes[child.index()].parent = .Some(parent)
+    true
+}
+
+// Removes `id` and its subtree. The slots stay allocated as tombstones so a
+// stale handle can never alias a new node.
+pub fn Document.remove_node(mut d: Document, id: NodeId) {
+    if id == d.root || !Document.is_occupied(d, id) { return }
+    Document.detach(mut d, id)
+    let doomed = Document.descendants_inclusive(d, id)
+    for i in 0..doomed.len() {
+        let slot = doomed[i].index()
+        if slot < d.occupied.len() && d.occupied[slot] {
+            d.occupied[slot] = false
+            d.live -= 1
+        }
+    }
+}
+
+pub fn Document.parent_of(d: Document, id: NodeId) -> Option<NodeId> {
+    match Document.try_node(d, id) {
+        .Some(node) => node.parent,
+        .None => .None,
+    }
+}
+
+pub fn Document.first_child_of(d: Document, id: NodeId) -> Option<NodeId> {
+    match Document.try_node(d, id) {
+        .Some(node) => node.first_child,
+        .None => .None,
+    }
+}
+
+pub fn Document.last_child_of(d: Document, id: NodeId) -> Option<NodeId> {
+    match Document.try_node(d, id) {
+        .Some(node) => node.last_child,
+        .None => .None,
+    }
+}
+
+pub fn Document.next_sibling_of(d: Document, id: NodeId) -> Option<NodeId> {
+    match Document.try_node(d, id) {
+        .Some(node) => node.next_sibling,
+        .None => .None,
+    }
+}
+
+pub fn Document.prev_sibling_of(d: Document, id: NodeId) -> Option<NodeId> {
+    match Document.try_node(d, id) {
+        .Some(node) => node.prev_sibling,
+        .None => .None,
+    }
+}
+
+// Direct children in tree order.
+pub fn Document.children_ids(d: Document, parent: NodeId) -> Vec<NodeId> {
+    let out: Vec<NodeId> = []
+    let current = Document.first_child_of(d, parent)
+    let steps: u64 = 0
+    loop {
+        let child = match current {
+            .Some(child) => child,
+            .None => break,
+        }
+        out.push(child)
+        steps += 1
+        if steps > d.nodes.len() { break }
+        current = Document.next_sibling_of(d, child)
+    }
+    out
+}
+
+// Descendants of `root` in document order (root excluded).
+pub fn Document.descendants(d: Document, root: NodeId) -> Vec<NodeId> {
+    let out = Document.descendants_inclusive(d, root)
+    let tail: Vec<NodeId> = []
+    let i: u64 = 1
+    while i < out.len() {
+        tail.push(out[i])
+        i += 1
+    }
+    tail
+}
+
+// Descendants of `root` in document order, root first.
+pub fn Document.descendants_inclusive(d: Document, root: NodeId) -> Vec<NodeId> {
+    let out: Vec<NodeId> = []
+    let stack: Vec<NodeId> = [root]
+    while stack.len() > 0 {
+        let id = match stack.try_pop() {
+            .Some(id) => id,
+            .None => break,
+        }
+        out.push(id)
+        let children = Document.children_ids(d, id)
+        let i = children.len()
+        while i > 0 {
+            i -= 1
+            stack.push(children[i])
+        }
+    }
+    out
+}
+
+// First element in document order whose `id` attribute equals `id`.
+pub fn Document.get_element_by_id(d: Document, id: str) -> Option<NodeId> {
+    for node_id in Document.descendants_inclusive(d, d.root) {
+        match Document.kind_of(d, node_id) {
+            .Some(kind) => match kind {
+                .Element(element) => match ElementData.get_attribute(element, "id") {
+                    .Some(value) => {
+                        if value == id { return .Some(node_id) }
+                    }
+                    .None => {}
+                },
+                _ => {}
+            },
+            .None => {}
+        }
+    }
+    .None
+}
+
+// Text content (WHATWG DOM §4.4): concatenated descendant text for
+// elements, the payload itself for text/comment nodes.
+pub fn Document.text_content(d: Document, id: NodeId) -> str {
+    match Document.try_node(d, id) {
+        .Some(node) => match node.kind {
+            .Text(text) => text,
+            .Comment(text) => text,
+            .Element(_) => Document.descendant_text(d, id),
+            .Document | .DocumentFragment => Document.descendant_text(d, id),
+            _ => "",
+        },
+        .None => "",
+    }
+}
+
+priv fn Document.descendant_text(d: Document, id: NodeId) -> str {
+    let out = ""
+    for child in Document.children_ids(d, id) {
+        out.push(Document.text_content(d, child))
+    }
+    out
+}
+
+// Replaces a node's kind with a text payload (used by form reset).
+pub fn Document.set_text_of(mut d: Document, id: NodeId, text: str) {
+    if Document.is_occupied(d, id) {
+        d.nodes[id.index()].kind = .Text(text)
+    }
+}
+
+pub fn Document.set_attribute_on(mut d: Document, id: NodeId, attribute: Attribute) {
+    match Document.try_node(d, id) {
+        .Some(node) => match node.kind {
+            .Element(element) => {
+                let updated = ElementData.set_attribute(element, attribute, true)
+                d.nodes[id.index()].kind = .Element(updated)
+            }
+            _ => {}
+        },
+        .None => {}
+    }
+}
+
+pub fn Document.remove_attribute_from(mut d: Document, id: NodeId, local_name: str) {
+    match Document.try_node(d, id) {
+        .Some(node) => match node.kind {
+            .Element(element) => {
+                let updated = ElementData.remove_attribute(element, local_name)
+                d.nodes[id.index()].kind = .Element(updated)
+            }
+            _ => {}
+        },
+        .None => {}
+    }
+}
+
+pub fn Document.attribute_of(d: Document, id: NodeId, local_name: str) -> Option<str> {
+    match Document.kind_of(d, id) {
+        .Some(kind) => match kind {
+            .Element(element) => ElementData.get_attribute(element, local_name),
+            _ => .None,
+        },
+        .None => .None,
+    }
+}
+
+// Serializes the tree as HTML (a debug/inspection helper; cruor-html owns the
+// real serializer, NOTES.md).
+pub fn Document.serialize_html(d: Document) -> str {
+    Document.serialize_into(d, d.root)
+}
+
+priv fn Document.serialize_into(d: Document, id: NodeId) -> str {
+    let node = match Document.try_node(d, id) {
+        .Some(node) => node,
+        .None => return "",
+    }
+    let out = ""
+    match node.kind {
+        .Document | .DocumentFragment => {}
+        .Doctype { name, .. } => out.push("<!DOCTYPE $name>"),
+        .Element(element) => {
+            out.push("<")
+            out.push(element.local_name.clone())
+            for i in 0..element.attributes.len() {
+                let attribute = element.attributes[i].clone()
+                out.push(" ")
+                out.push(attribute.local_name.clone())
+                out.push("=\"")
+                out.push(escape_html_attribute(attribute.value))
+                out.push("\"")
+            }
+            out.push(">")
+            for child in Document.children_ids(d, id) {
+                out.push(Document.serialize_into(d, child))
+            }
+            out.push("</")
+            out.push(element.local_name)
+            out.push(">")
+        }
+        .Text(text) => out.push(escape_html_text(text)),
+        .Comment(text) => {
+            out.push("<!--")
+            out.push(text)
+            out.push("-->")
+        }
+        .ProcessingInstruction { target, data } => {
+            out.push("<?")
+            out.push(target)
+            out.push(" ")
+            out.push(data)
+            out.push("?>")
+        }
+    }
+    out
+}
+
+priv fn escape_html_text(s: str) -> str {
+    let out = ""
+    let start: u64 = 0
+    let i: u64 = 0
+    while i < s.len() {
+        let byte = s.byte(i)
+        let replacement = match byte {
+            '&' => "&amp;",
+            '<' => "&lt;",
+            '>' => "&gt;",
+            _ => "",
+        }
+        if replacement.len() > 0 {
+            out.push(s[start..i])
+            out.push(replacement)
+            start = i + 1
+        }
+        i += 1
+    }
+    out.push(s[start..])
+    out
+}
+
+priv fn escape_html_attribute(s: str) -> str {
+    let out = ""
+    let start: u64 = 0
+    let i: u64 = 0
+    while i < s.len() {
+        let byte = s.byte(i)
+        let replacement = match byte {
+            '&' => "&amp;",
+            '"' => "&quot;",
+            '<' => "&lt;",
+            '>' => "&gt;",
+            _ => "",
+        }
+        if replacement.len() > 0 {
+            out.push(s[start..i])
+            out.push(replacement)
+            start = i + 1
+        }
+        i += 1
+    }
+    out.push(s[start..])
+    out
+}

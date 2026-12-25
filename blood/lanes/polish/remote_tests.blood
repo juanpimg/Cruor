@@ -1,0 +1,143 @@
+namespace cruor
+
+// Tests for remote subresource loading: the http.Client is stubbed in memory
+// (http.Client.Stub) so no socket is opened; the end-to-end run against a real
+// server lives in the harness, not here.
+
+fn net_pixel(c: Canvas, x: u64, y: u64) -> (u8, u8, u8) {
+    let px = Canvas.view(c)
+    let i = (y * Canvas.width(c) + x) * 4
+    (px[i], px[i + 1], px[i + 2])
+}
+
+fn net_dom_with(tag: str, attr: str, value: str) -> (Dom, u64) {
+    let d = Dom.new()
+    let root = d.add(.Document, "", NO_PARENT)
+    let node = d.add(.Element, tag, root)
+    d.set_attr(node, attr, value)
+    (d, node)
+}
+
+test "remote stylesheet is fetched and cached as a local file" {
+    provide { std.sys.MemFs } {
+        provide { http.Client.Stub(http.ClientStubConfig.empty()) } {
+            http.ClientStubCtrl.on_get("/style.css", 200, "body { background: #ff0000 }")
+            let (d, link) = net_dom_with("link", "href", "http://127.0.0.1:8080/style.css")
+            d.set_attr(link, "rel", "stylesheet")
+            let saved = materialize_remote(d, "")
+            assert saved == 1
+            assert std.sys.Fs.exists(remote_cache_path("", "http://127.0.0.1:8080/style.css"))?
+            assert load_text("", "http://127.0.0.1:8080/style.css") == "body { background: #ff0000 }"
+        }
+    }
+}
+
+test "remote image is fetched, cached and decodable" {
+    provide { std.sys.MemFs } {
+        provide { http.Client.Stub(http.ClientStubConfig.empty()) } {
+            let src = Canvas.new(4, 4)
+            src.fill_rect(0, 0, 4, 4, Color.hex(0x00CC00))
+            http.ClientStubCtrl.on_bytes(http.Method.Get, http.StubMatch.Exact { path: "/dot.png" }, 200, encode_png(4, 4, src.view()))
+            let (d, _img) = net_dom_with("img", "src", "http://127.0.0.1:8080/dot.png")
+            let saved = materialize_remote(d, "")
+            assert saved == 1
+            let loaded = load_image("", "http://127.0.0.1:8080/dot.png")
+            assert Image.width(loaded) == 4
+            assert Image.height(loaded) == 4
+        }
+    }
+}
+
+test "a 404 keeps the reference and degrades to no resource" {
+    provide { std.sys.MemFs } {
+        provide { http.Client.Stub(http.ClientStubConfig.empty()) } {
+            http.ClientStubCtrl.on_get("/missing.css", 404, "not found")
+            let (d, link) = net_dom_with("link", "href", "http://127.0.0.1:8080/missing.css")
+            d.set_attr(link, "rel", "stylesheet")
+            let saved = materialize_remote(d, "")
+            assert saved == 0
+            assert !std.sys.Fs.exists(remote_cache_path("", "http://127.0.0.1:8080/missing.css"))?
+            assert load_text("", "http://127.0.0.1:8080/missing.css") == ""
+        }
+    }
+}
+
+test "a timeout keeps the reference and never traps" {
+    provide { std.sys.MemFs } {
+        provide { http.Client.Stub(http.ClientStubConfig.empty()) } {
+            http.ClientStubCtrl.on_error(http.Method.Get, http.StubMatch.Exact { path: "/slow.css" }, http.RequestError.Timeout { phase: http.TimeoutPhase.Total })
+            let (d, link) = net_dom_with("link", "href", "http://127.0.0.1:8080/slow.css")
+            d.set_attr(link, "rel", "stylesheet")
+            let saved = materialize_remote(d, "")
+            assert saved == 0
+            assert load_text("", "http://127.0.0.1:8080/slow.css") == ""
+        }
+    }
+}
+
+test "redirects are followed to the final resource" {
+    provide { std.sys.MemFs } {
+        provide { http.Client.Stub(http.ClientStubConfig.empty()) } {
+            let hdrs: http.ClientHeaders = http.ClientHeaders.new()
+            hdrs.set("Location", "/final.css")?
+            http.ClientStubCtrl.add_route(http.StubRoute.ok(http.Method.Get, http.StubMatch.Exact { path: "/start.css" }, 302, move hdrs, []))
+            http.ClientStubCtrl.on_get("/final.css", 200, "body { background: #0000ff }")
+            let (d, link) = net_dom_with("link", "href", "http://127.0.0.1:8080/start.css")
+            d.set_attr(link, "rel", "stylesheet")
+            let saved = materialize_remote(d, "")
+            assert saved == 1
+            assert load_text("", "http://127.0.0.1:8080/start.css") == "body { background: #0000ff }"
+        }
+    }
+}
+
+test "the same remote reference is fetched once" {
+    provide { std.sys.MemFs } {
+        provide { http.Client.Stub(http.ClientStubConfig.empty()) } {
+            http.ClientStubCtrl.on_get("/style.css", 200, "p { color: red }")
+            let d = Dom.new()
+            let root = d.add(.Document, "", NO_PARENT)
+            let a = d.add(.Element, "img", root)
+            d.set_attr(a, "src", "http://127.0.0.1:8080/style.css")
+            let b = d.add(.Element, "img", root)
+            d.set_attr(b, "src", "http://127.0.0.1:8080/style.css")
+            assert materialize_remote(d, "") == 1
+        }
+    }
+}
+
+test "local paths and data uris are left untouched" {
+    provide { std.sys.MemFs } {
+        provide { http.Client.Stub(http.ClientStubConfig.empty()) } {
+            std.sys.Fs.write("a.css", std.bytes.of_str("p { color: red }"))?
+            let d = Dom.new()
+            let root = d.add(.Document, "", NO_PARENT)
+            let img = d.add(.Element, "img", root)
+            d.set_attr(img, "src", "data:image/png;base64,AAAA")
+            let local = d.add(.Element, "img", root)
+            d.set_attr(local, "src", "pictures/a.png")
+            assert materialize_remote(d, "") == 0
+            assert load_text("", "a.css") == "p { color: red }"
+            assert load_text("", "data:text/css,p%7B%7D") == "p{}"
+        }
+    }
+}
+
+test "online render paints a remote stylesheet background and a remote image" {
+    provide { std.sys.MemFs } {
+        provide { http.Client.Stub(http.ClientStubConfig.empty()) } {
+            http.ClientStubCtrl.on_get("/style.css", 200, "body { background: #ff0000 }")
+            let src = Canvas.new(6, 6)
+            src.fill_rect(0, 0, 6, 6, Color.hex(0x00CC00))
+            http.ClientStubCtrl.on_bytes(http.Method.Get, http.StubMatch.Exact { path: "/dot.png" }, 200, encode_png(6, 6, src.view()))
+            let page = "<html><head><link rel=\"stylesheet\" href=\"http://127.0.0.1:8080/style.css\"></head><body><img src=\"http://127.0.0.1:8080/dot.png\"></body></html>"
+            std.sys.Fs.write("page.html", std.bytes.of_str(page))?
+            let c = render_page_online("page.html", 200)?
+            let (r, g, b) = net_pixel(c, 0, 0)
+            assert r == 255 && g == 0 && b == 0
+            let (r2, g2, b2) = net_pixel(c, 8, 8)
+            assert r2 == 0 && g2 == 204 && b2 == 0
+        }
+    }
+}
+

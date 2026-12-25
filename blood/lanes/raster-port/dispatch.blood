@@ -1,0 +1,321 @@
+namespace cruor_raster
+
+// Display-list entry points and the paint loop.
+// Ported from crates/raster/src/rasterizer/dispatch.rs and dispatch/{entry,nodes}.rs.
+
+// Read-only node side tables of the display list being painted.
+@derive(Copy)
+pub struct NodeTables {
+    spatial: [SpatialNode],
+    clip: [ClipNode],
+}
+
+pub fn NodeTables.new(list: DisplayList) -> NodeTables {
+    NodeTables { spatial: list.spatial_nodes.view_of(), clip: list.clip_nodes.view_of() }
+}
+
+pub fn NodeTables.empty() -> NodeTables {
+    NodeTables { spatial: [], clip: [] }
+}
+
+// Effective matrix of `id` (transform composed with scroll offset). A dangling
+// reference resolves to identity so a truncated list still paints.
+pub fn NodeTables.spatial_matrix(nodes: NodeTables, id: SpatialId) -> [f32; 6] {
+    if id.index() < nodes.spatial.len() {
+        SpatialNode.matrix(nodes.spatial[id.index()])
+    } else {
+        SpatialNode.IDENTITY
+    }
+}
+
+// Clip rectangle of `id`, or None for a dangling reference.
+pub fn NodeTables.clip_rect(nodes: NodeTables, id: ClipId) -> Option<Rect> {
+    if id.index() < nodes.clip.len() {
+        .Some(nodes.clip[id.index()].rect)
+    } else {
+        .None
+    }
+}
+
+// Rasterizes a display list onto a new pixmap with the default config.
+pub fn rasterize_display_list(dl: DisplayList, width: u32, height: u32) -> Pixmap {
+    rasterize_display_list_with_config(dl, width, height, RenderConfig.default())
+}
+
+// Rasterizes with an explicit `RenderConfig`.
+pub fn rasterize_display_list_with_config(dl: DisplayList, width: u32, height: u32, config: RenderConfig) -> Pixmap {
+    let result = rasterize_display_list_with_font_database_and_stats(dl, width, height, config, bundled_font_database())
+    result.0
+}
+
+// Rasterizes with an explicit font database.
+pub fn rasterize_display_list_with_font_database(
+    dl: DisplayList,
+    width: u32,
+    height: u32,
+    config: RenderConfig,
+    font_database: FontDatabase,
+) -> Pixmap {
+    rasterize_display_list_with_font_database_and_stats(dl, width, height, config, font_database).0
+}
+
+// Rasterizes a display list translated by (dx, dy) device pixels.
+pub fn rasterize_display_list_with_font_database_offset(
+    dl: DisplayList,
+    width: u32,
+    height: u32,
+    config: RenderConfig,
+    font_database: FontDatabase,
+    dx: f32,
+    dy: f32,
+) -> Pixmap {
+    let pixmap = new_canvas(width, height, config)
+    let cache = TextCache.default()
+    cache.begin_pass()
+    let budget = PaintBudget.new()
+    paint_items(pixmap, dl.items.view_of(), cache, font_database, dx, dy, NodeTables.new(dl), budget)
+    pixmap
+}
+
+// Rasterizes a display list and returns the text-cache telemetry of the pass.
+pub fn rasterize_display_list_with_font_database_and_stats(
+    dl: DisplayList,
+    width: u32,
+    height: u32,
+    config: RenderConfig,
+    font_database: FontDatabase,
+) -> (Pixmap, RasterStats) {
+    let pixmap = new_canvas(width, height, config)
+    let cache = TextCache.default()
+    cache.begin_pass()
+    let budget = PaintBudget.new()
+    paint_items(pixmap, dl.items.view_of(), cache, font_database, 0.0, 0.0, NodeTables.new(dl), budget)
+    (pixmap, cache.stats)
+}
+
+// Fresh canvas filled with the configured background.
+fn new_canvas(width: u32, height: u32, config: RenderConfig) -> Pixmap {
+    if config.transparent {
+        Pixmap.new(width, height)
+    } else {
+        Pixmap.new_with_background(width, height, config.background)
+    }
+}
+
+// Paints `items` into `pixmap`, translating every rectangle by (dx, dy).
+pub fn paint_items(
+    mut pixmap: Pixmap,
+    items: [DisplayItem],
+    mut cache: TextCache,
+    font_database: FontDatabase,
+    dx: f32,
+    dy: f32,
+    nodes: NodeTables,
+    mut budget: PaintBudget,
+    culling: CullingState,
+) {
+    let index = 0u64
+    while index < items.len() {
+        let item = items[index]
+        match item {
+            // Clip bookkeeping always runs so Push/Pop pairs stay balanced.
+            .PushClip { rect } => {
+                pixmap.push_clip(shift(pixmap.transform_rect(rect), dx, dy))
+                index += 1
+                continue
+            }
+            .PopClip => {
+                pixmap.pop_clip()
+                index += 1
+                continue
+            }
+            .PushClipNode { id } => {
+                let rect = match nodes.clip_rect(id) {
+                    .Some(rect) => shift(pixmap.transform_rect(rect), dx, dy),
+                    .None => Rect.new(0.0, 0.0, pixmap.width.to_f32(), pixmap.height.to_f32()),
+                }
+                pixmap.push_clip(rect)
+                index += 1
+                continue
+            }
+            .PopClipNode => {
+                pixmap.pop_clip()
+                index += 1
+                continue
+            }
+            .PushTransform { matrix } => {
+                pixmap.push_transform(matrix)
+                index += 1
+                continue
+            }
+            .PopTransform => {
+                pixmap.pop_transform()
+                index += 1
+                continue
+            }
+            .PushSpatial { id } => {
+                pixmap.push_transform(nodes.spatial_matrix(id))
+                index += 1
+                continue
+            }
+            .PopSpatial => {
+                pixmap.pop_transform()
+                index += 1
+                continue
+            }
+            .PushRoundedGroup { rect, radii } => {
+                if budget.flatten {
+                    index += 1
+                    continue
+                }
+                let end = group_end(items, index)
+                paint_rounded_group(pixmap, shift(pixmap.transform_rect(rect), dx, dy), radii, items[index + 1..end], cache, font_database, dx, dy, nodes, budget)
+                index = end + 1
+                continue
+            }
+            .PopRoundedGroup => {
+                // Unbalanced pop: ignore defensively.
+                index += 1
+                continue
+            }
+            .PushTextMaskGroup { rect, runs } => {
+                if budget.flatten {
+                    index += 1
+                    continue
+                }
+                let end = group_end(items, index)
+                paint_text_mask_group(pixmap, shift(pixmap.transform_rect(rect), dx, dy), runs, items[index + 1..end], cache, font_database, dx, dy, nodes, budget)
+                index = end + 1
+                continue
+            }
+            .PopTextMaskGroup => {
+                index += 1
+                continue
+            }
+            .PushMaskGroup { rect, mask } => {
+                if budget.flatten {
+                    index += 1
+                    continue
+                }
+                let end = group_end(items, index)
+                paint_mask_group(pixmap, shift(pixmap.transform_rect(rect), dx, dy), mask, items[index + 1..end], cache, font_database, dx, dy, nodes, budget)
+                index = end + 1
+                continue
+            }
+            .PopMaskGroup => {
+                index += 1
+                continue
+            }
+            _ => {}
+        }
+
+        // Cull items that cannot contribute pixels. Tile painting disables it.
+        let bounds = DisplayItem.bounds(item)
+        if !culling.disabled && bounds is .Some(box_bounds) {
+            let bounds = shift(box_bounds, dx, dy)
+            if pixmap.clip_rect() is .Some(clip)
+                && (bounds.x >= clip.x + clip.width
+                    || bounds.y >= clip.y + clip.height
+                    || bounds.x + bounds.width <= clip.x
+                    || bounds.y + bounds.height <= clip.y)
+            {
+                index += 1
+                continue
+            }
+        }
+
+        match item {
+            .SolidColor { rect, color } => pixmap.fill_rect(shift(pixmap.transform_rect(rect), dx, dy), color),
+            .Border { rect, sides } => pixmap.draw_border(shift(pixmap.transform_rect(rect), dx, dy), sides),
+            .RoundedRect { rect, radii, color } => pixmap.fill_rounded_rect(shift(pixmap.transform_rect(rect), dx, dy), radii, color),
+            .RoundedBorder { rect, sides, radii } => pixmap.draw_rounded_border(shift(pixmap.transform_rect(rect), dx, dy), sides, radii),
+            .BoxShadow { rect, radii, shadow } => pixmap.draw_box_shadow(shift(pixmap.transform_rect(rect), dx, dy), radii, shadow, budget),
+            .TextDecoration { rect, color } => pixmap.fill_rect(shift(pixmap.transform_rect(rect), dx, dy), color),
+            .Gradient { rect, gradient } => pixmap.draw_gradient(shift(pixmap.transform_rect(rect), dx, dy), gradient),
+            .Image { rect, image } => pixmap.draw_image(shift(pixmap.transform_rect(rect), dx, dy), image),
+            .Marker { rect, color, kind } => pixmap.draw_marker(shift(pixmap.transform_rect(rect), dx, dy), color, kind),
+            .Text { text, rect, color, font_size, font_family, font_weight, font_italic, advance, baseline, letter_spacing, word_spacing } => {
+                let target = shift(pixmap.transform_rect(rect), dx, dy)
+                let rendered = pixmap.draw_text_cached_with_spacing(cache, font_database, text, target, color, font_size, font_family, font_weight, font_italic, baseline, letter_spacing, word_spacing)
+                if !rendered {
+                    pixmap.draw_text_run_fallback(text, target, color, font_size, advance)
+                }
+            }
+            .RotatedText { text, rect, color, font_size, advance, .. } => {
+                // Vertical writing modes rotate the run 90 degrees clockwise.
+                let target = shift(pixmap.transform_rect(rect), dx, dy)
+                pixmap.draw_text_run_fallback(text, target, color, font_size, advance)
+            }
+            .RotatedText180 { text, rect, color, font_size, advance, .. } => {
+                let target = shift(pixmap.transform_rect(rect), dx, dy)
+                pixmap.draw_text_run_fallback(text, target, color, font_size, advance)
+            }
+            .TextShadow { text, rect, color, font_size, font_family, font_weight, font_italic, advance, baseline, offset_x, offset_y, blur } => {
+                paint_text_shadow(pixmap, cache, font_database, text, shift(pixmap.transform_rect(rect), dx, dy), color, font_size, font_family, font_weight, font_italic, advance, baseline, offset_x, offset_y, blur, budget)
+            }
+            .BackdropFilter { rect, filters } => {
+                paint_backdrop_filter(pixmap, shift(pixmap.transform_rect(rect), dx, dy), filters.view_of())
+            }
+            .EffectGroup { rect, filters, blend, items: group_items } => {
+                if budget.flatten {
+                    // Contents are embedded: paint them bounded instead of dropping.
+                    if budget.flatten_depth < MAX_FLATTEN_DEPTH {
+                        budget.flatten_depth += 1
+                        paint_items(pixmap, group_items.view_of(), cache, font_database, dx, dy, nodes, budget, culling)
+                        budget.flatten_depth -= 1
+                    }
+                } else {
+                    paint_effect_group(pixmap, rect, filters.view_of(), blend, group_items.view_of(), cache, font_database, dx, dy, nodes, budget)
+                }
+            }
+            .OpacityGroup { rect, opacity, items: group_items } => {
+                if budget.flatten {
+                    if budget.flatten_depth < MAX_FLATTEN_DEPTH {
+                        budget.flatten_depth += 1
+                        paint_items(pixmap, group_items.view_of(), cache, font_database, dx, dy, nodes, budget, culling)
+                        budget.flatten_depth -= 1
+                    }
+                } else {
+                    paint_opacity_group(pixmap, rect, opacity, group_items.view_of(), cache, font_database, dx, dy, nodes, budget)
+                }
+            }
+            .PushTransform { .. }
+            | .PopTransform
+            | .PushSpatial { .. }
+            | .PopSpatial
+            | .PushClip { .. }
+            | .PopClip
+            | .PushClipNode { .. }
+            | .PopClipNode
+            | .PushRoundedGroup { .. }
+            | .PopRoundedGroup
+            | .PushTextMaskGroup { .. }
+            | .PopTextMaskGroup
+            | .PushMaskGroup { .. }
+            | .PopMaskGroup => {
+                // Handled above.
+            }
+        }
+        index += 1
+    }
+}
+
+// Index of the Pop matching the group Push at `start` (nesting aware).
+fn group_end(items: [DisplayItem], start: u64) -> u64 {
+    let depth = 1u64
+    let end = start + 1
+    while end < items.len() {
+        match items[end] {
+            .PushRoundedGroup { .. } | .PushTextMaskGroup { .. } | .PushMaskGroup { .. } => depth += 1,
+            .PopRoundedGroup | .PopTextMaskGroup | .PopMaskGroup => {
+                depth -= 1
+                if depth == 0 {
+                    return end
+                }
+            }
+            _ => {}
+        }
+        end += 1
+    }
+    end
+}

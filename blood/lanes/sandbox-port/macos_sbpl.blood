@@ -1,0 +1,73 @@
+namespace cruor_sandbox
+
+// macOS Seatbelt (`sandbox-exec` / SBPL) policy builder.
+// Ported from crates/sandbox/src/macos.rs.
+//
+// The profile text is pure logic and is fully ported. Spawning
+// `/usr/bin/sandbox-exec` and applying the profile needs process/FFI support,
+// which is blocked in this lane (NOTES.md).
+
+// Minimal system runtime paths every renderer may read.
+priv fn base_system_reads() -> Vec<str> {
+    ["/usr/lib", "/System/Library", "/dev/urandom", "/dev/null"]
+}
+
+// Rust rejects non-UTF-8 paths here; Blood paths are already UTF-8 `str`.
+// The remaining checks are identical: no quote, backslash, newline, CR or NUL,
+// and no parent-dir component (checked textually, since Blood has no Path).
+priv fn sanitize_sbpl_path(path: str) -> Result<str, SandboxError> {
+    if path.is_empty() {
+        // Same message the oracle produces for any rejected path (the empty
+        // path is part of its single `raw.is_empty() || ...` condition).
+        return .Err(SandboxError.new(
+            "disallowed path rejected in macOS SBPL profile: $path",
+        ))
+    }
+    for ch in path.chars() {
+        if ch == '"' || ch == '\\' || ch == '\n' || ch == '\r' || ch == 0 {
+            return .Err(SandboxError.new(
+                "disallowed path rejected in macOS SBPL profile: $path",
+            ))
+        }
+    }
+    for segment in path.split("/") {
+        if segment == ".." {
+            return .Err(SandboxError.new(
+                "disallowed path rejected in macOS SBPL profile: $path",
+            ))
+        }
+    }
+    .Ok(path.clone())
+}
+
+// Builds a strict `(version 1) (deny default)` Seatbelt SBPL policy from
+// `policy`: writes are limited to its writable paths, reads to its read paths
+// plus minimal system runtime paths, and network access follows its network
+// grant.
+pub fn build_macos_sbpl_profile(policy: SandboxPolicy) -> Result<str, SandboxError> {
+    let sbpl = "(version 1)\n(deny default)\n"
+    if policy.capabilities().contains(SandboxCapabilities.EXECUTE) {
+        sbpl.push("(allow process-exec)\n")
+    }
+    if policy.capabilities().contains(SandboxCapabilities.SYSCTL_READ) {
+        sbpl.push("(allow sysctl-read)\n")
+    }
+    for sys in base_system_reads() {
+        sbpl.push("(allow file-read* (subpath \"$sys\"))\n")
+    }
+    for read in policy.read_paths() {
+        let safe = sanitize_sbpl_path(read)?
+        sbpl.push("(allow file-read* (literal \"$safe\"))\n")
+    }
+    for write in policy.write_paths() {
+        let safe = sanitize_sbpl_path(write)?
+        sbpl.push("(allow file-read* (subpath \"$safe\"))\n")
+        sbpl.push("(allow file-write* (subpath \"$safe\"))\n")
+    }
+    if policy.allows_network() {
+        sbpl.push("(allow network-outbound)\n")
+    } else {
+        sbpl.push("(deny network*)\n")
+    }
+    .Ok(sbpl)
+}

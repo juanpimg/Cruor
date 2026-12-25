@@ -26,7 +26,14 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 
 # Documents whose links are checked. Everything under `docs/` plus the
 # repository-root Markdown files.
-ROOT_DOCS = ["README.md", "CONTRIBUTING.md", "SECURITY.md", "CHANGELOG.md"]
+ROOT_DOCS = [
+    "AGENTS.md",
+    "README.md",
+    "CONTRIBUTING.md",
+    "PROGRESS.md",
+    "SECURITY.md",
+    "CHANGELOG.md",
+]
 
 INLINE_LINK = re.compile(r"(?<![!\\])\[[^\]]*\]\(([^()\s]+(?:\([^()\s]*\)[^()\s]*)*)(?:\s+\"[^\"]*\")?\)")
 REFERENCE_LINK = re.compile(r"^\s*\[[^\]]+\]:\s*(\S+)", re.MULTILINE)

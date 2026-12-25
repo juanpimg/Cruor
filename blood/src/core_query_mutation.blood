@@ -1,0 +1,376 @@
+namespace cruor_core
+
+// Browser-style child mutation helpers (DOM removeChild, insertBefore, ...).
+// Ported from crates/core/src/query/mutation.rs.
+
+// Removes `child_id` from `parent_id` and returns it (DOM removeChild).
+// The child is detached, not freed: its handle stays valid.
+pub fn Document.remove_child(
+    mut d: Document,
+    parent_id: NodeId,
+    child_id: NodeId,
+) -> Result<NodeId, DomError> {
+    let parent_id = Document.template_contents_target(d, parent_id)
+    if Document.slot_of(d, parent_id) is .None {
+        return .Err(DomError.UnknownNode(parent_id))
+    }
+    if Document.slot_of(d, child_id) is .None {
+        return .Err(DomError.UnknownNode(child_id))
+    }
+    if Document.parent_of(d, child_id) != .Some(parent_id) {
+        return .Err(DomError.NotAChild { parent: parent_id, child: child_id })
+    }
+    Document.detach(mut d, child_id)
+    .Ok(child_id)
+}
+
+// Inserts `new_child_id` under `parent_id` before `reference` (or appends
+// when reference is None), moving it from its previous parent if attached.
+pub fn Document.insert_before_child(
+    mut d: Document,
+    parent_id: NodeId,
+    new_child_id: NodeId,
+    reference: Option<NodeId>,
+) -> Result<NodeId, DomError> {
+    let parent_id = Document.template_contents_target(d, parent_id)
+    if Document.slot_of(d, parent_id) is .None {
+        return .Err(DomError.UnknownNode(parent_id))
+    }
+    if Document.slot_of(d, new_child_id) is .None {
+        return .Err(DomError.UnknownNode(new_child_id))
+    }
+    if !Document.can_have_children(d, parent_id) {
+        return .Err(DomError.CannotHaveChildren(parent_id))
+    }
+    // #1728/#2316 / DOM §4.2.3: when referenceChild is the node, use its next
+    // sibling and continue with the normal insertion.
+    let reference = if reference == .Some(new_child_id) {
+        Document.next_sibling_of(d, new_child_id)
+    } else {
+        reference
+    }
+    let inserted = match reference {
+        .Some(reference_id) => {
+            if Document.slot_of(d, reference_id) is .None {
+                return .Err(DomError.UnknownNode(reference_id))
+            }
+            if Document.parent_of(d, reference_id) != .Some(parent_id) {
+                return .Err(DomError.NotAChild { parent: parent_id, child: reference_id })
+            }
+            Document.insert_before(mut d, reference_id, new_child_id)
+        }
+        .None => Document.append_child(mut d, parent_id, new_child_id),
+    }
+    if !inserted {
+        return .Err(DomError.HierarchyRequest { parent: parent_id, child: new_child_id })
+    }
+    .Ok(new_child_id)
+}
+
+// Validates the parts of an insertion that do not depend on the node being
+// moved: the parent exists and accepts children, and `reference` is one of
+// its children.
+pub fn Document.precheck_insert(
+    d: Document,
+    parent_id: NodeId,
+    reference: Option<NodeId>,
+) -> Result<(), DomError> {
+    if Document.slot_of(d, parent_id) is .None {
+        return .Err(DomError.UnknownNode(parent_id))
+    }
+    if !Document.can_have_children(d, parent_id) {
+        return .Err(DomError.CannotHaveChildren(parent_id))
+    }
+    match reference {
+        .Some(reference_id) => {
+            if Document.slot_of(d, reference_id) is .None {
+                return .Err(DomError.UnknownNode(reference_id))
+            }
+            if Document.parent_of(d, reference_id) != .Some(parent_id) {
+                return .Err(DomError.NotAChild { parent: parent_id, child: reference_id })
+            }
+        }
+        .None => {}
+    }
+    .Ok(())
+}
+
+// DOM §4.2.3 "ensure pre-insert validity" for a Document parent (#1727):
+// no Text children, at most one element and one doctype, doctype first.
+pub fn Document.ensure_document_pre_insert_validity(
+    d: Document,
+    parent_id: NodeId,
+    reference: Option<NodeId>,
+    inserted: [NodeId],
+) -> Result<(), DomError> {
+    let is_document = match Document.kind_of(d, parent_id) {
+        .Some(kind) => match kind {
+            .Document => true,
+            _ => false,
+        },
+        .None => false,
+    }
+    if !is_document {
+        return .Ok(())
+    }
+    let err_child = if inserted.len() > 0 { inserted[0] } else { parent_id }
+    // A Text node can never be a child of a Document.
+    for i in 0..inserted.len() {
+        match Document.kind_of(d, inserted[i]) {
+            .Some(kind) => match kind {
+                .Text(_) => return .Err(DomError.HierarchyRequest { parent: parent_id, child: err_child }),
+                _ => {}
+            },
+            .None => {}
+        }
+    }
+    // Final child order: existing children except the ones being moved, with
+    // `inserted` spliced at the reference position.
+    let base: Vec<NodeId> = []
+    for id in Document.children(d, parent_id) {
+        if !slice_contains_node(inserted, id) {
+            base.push(id)
+        }
+    }
+    let position = match reference {
+        .Some(reference_id) => {
+            let found: Option<u64> = .None
+            for i in 0..base.len() {
+                if base[i] == reference_id {
+                    found = .Some(i)
+                    break
+                }
+            }
+            match found {
+                .Some(position) => position,
+                .None => return .Err(DomError.HierarchyRequest { parent: parent_id, child: err_child }),
+            }
+        }
+        .None => base.len(),
+    }
+    let final_order: Vec<NodeId> = []
+    for i in 0..position {
+        final_order.push(base[i])
+    }
+    for i in 0..inserted.len() {
+        final_order.push(inserted[i])
+    }
+    for i in position..base.len() {
+        final_order.push(base[i])
+    }
+    let element_count: u64 = 0
+    let doctype_count: u64 = 0
+    for id in final_order {
+        match Document.kind_of(d, id) {
+            .Some(kind) => match kind {
+                .Element(_) => element_count += 1,
+                .Doctype { .. } => doctype_count += 1,
+                _ => {}
+            },
+            .None => {}
+        }
+    }
+    if element_count > 1 || doctype_count > 1 {
+        return .Err(DomError.HierarchyRequest { parent: parent_id, child: err_child })
+    }
+    // A doctype must precede the element child.
+    let element_position: Option<u64> = .None
+    let doctype_position: Option<u64> = .None
+    for i in 0..final_order.len() {
+        match Document.kind_of(d, final_order[i]) {
+            .Some(kind) => match kind {
+                .Element(_) => if element_position is .None { element_position = .Some(i) },
+                .Doctype { .. } => if doctype_position is .None { doctype_position = .Some(i) },
+                _ => {}
+            },
+            .None => {}
+        }
+    }
+    match (element_position, doctype_position) {
+        (.Some(element), .Some(doctype)) => {
+            if element < doctype {
+                return .Err(DomError.HierarchyRequest { parent: parent_id, child: err_child })
+            }
+        }
+        _ => {}
+    }
+    .Ok(())
+}
+
+// Inserts one node under a Document, Element or DocumentFragment parent.
+pub fn Document.insert_one(
+    mut d: Document,
+    parent_id: NodeId,
+    node_id: NodeId,
+    reference: Option<NodeId>,
+) -> Result<(), DomError> {
+    if Document.slot_of(d, parent_id) is .None {
+        return .Err(DomError.UnknownNode(parent_id))
+    }
+    if Document.slot_of(d, node_id) is .None {
+        return .Err(DomError.UnknownNode(node_id))
+    }
+    if !Document.can_have_children(d, parent_id) {
+        return .Err(DomError.CannotHaveChildren(parent_id))
+    }
+    Document.ensure_document_pre_insert_validity(d, parent_id, reference, [node_id])?
+    let inserted = match reference {
+        .Some(reference_id) => {
+            if Document.slot_of(d, reference_id) is .None {
+                return .Err(DomError.UnknownNode(reference_id))
+            }
+            if Document.parent_of(d, reference_id) != .Some(parent_id) {
+                return .Err(DomError.NotAChild { parent: parent_id, child: reference_id })
+            }
+            Document.insert_before(mut d, reference_id, node_id)
+        }
+        .None => Document.append_child(mut d, parent_id, node_id),
+    }
+    if !inserted {
+        return .Err(DomError.HierarchyRequest { parent: parent_id, child: node_id })
+    }
+    .Ok(())
+}
+
+// DOM insertion algorithm: a DocumentFragment is expanded into its children
+// (moved from the fragment), any other node is inserted directly. Returns the
+// inserted handles in order (empty fragment ⇒ empty vector).
+pub fn Document.insert_node(
+    mut d: Document,
+    parent_id: NodeId,
+    node_id: NodeId,
+    reference: Option<NodeId>,
+) -> Result<Vec<NodeId>, DomError> {
+    if Document.slot_of(d, node_id) is .None {
+        return .Err(DomError.UnknownNode(node_id))
+    }
+    // #1728 / DOM §4.2.3: pre-insert validity runs before the no-op shortcut.
+    Document.precheck_insert(d, parent_id, reference)?
+    // DOM spec: inserting a node before itself is a successful no-op.
+    if reference == .Some(node_id) {
+        return .Ok([])
+    }
+    let is_fragment = match Document.kind_of(d, node_id) {
+        .Some(kind) => match kind {
+            .DocumentFragment => true,
+            _ => false,
+        },
+        .None => false,
+    }
+    if !is_fragment {
+        Document.insert_one(mut d, parent_id, node_id, reference)?
+        return .Ok([node_id])
+    }
+    let children = Document.children(d, node_id)
+    // Validate the whole expansion before touching the tree (#685).
+    Document.precheck_insert(d, parent_id, reference)?
+    Document.ensure_document_pre_insert_validity(d, parent_id, reference, children.view_of())?
+    for child in children {
+        if child == parent_id || Document.is_ancestor_of(d, child, parent_id) {
+            return .Err(DomError.HierarchyRequest { parent: parent_id, child })
+        }
+    }
+    let inserted: Vec<NodeId> = []
+    for child in children {
+        // Re-inserting each child before the same reference preserves order.
+        Document.insert_one(mut d, parent_id, child, reference)?
+        inserted.push(child)
+    }
+    .Ok(inserted)
+}
+
+// Replaces `old_node` by `new_node` in place (DOM replaceChild); on an
+// insertion failure the old node is restored.
+pub fn Document.replace_node(
+    mut d: Document,
+    parent_id: NodeId,
+    new_node: NodeId,
+    old_node: NodeId,
+) -> Result<NodeId, DomError> {
+    if Document.slot_of(d, old_node) is .None {
+        return .Err(DomError.UnknownNode(old_node))
+    }
+    if Document.parent_of(d, old_node) != .Some(parent_id) {
+        return .Err(DomError.NotAChild { parent: parent_id, child: old_node })
+    }
+    let reference = Document.next_sibling_of(d, old_node)
+    Document.remove_child(mut d, parent_id, old_node)?
+    match Document.insert_node(mut d, parent_id, new_node, reference) {
+        .Ok(_) => .Ok(old_node),
+        .Err(error) => {
+            // Best-effort restore so a failed replacement does not lose the old node.
+            let _ = Document.insert_one(mut d, parent_id, old_node, reference)
+            .Err(error)
+        }
+    }
+}
+
+// Appends a text node to `parent_id`, coalescing with a trailing text node.
+pub fn Document.append_text_node(
+    mut d: Document,
+    parent_id: NodeId,
+    text: str,
+) -> Result<NodeId, DomError> {
+    if Document.slot_of(d, parent_id) is .None {
+        return .Err(DomError.UnknownNode(parent_id))
+    }
+    if !Document.can_have_children(d, parent_id) {
+        return .Err(DomError.CannotHaveChildren(parent_id))
+    }
+    match Document.append_text(mut d, parent_id, text) {
+        .Some(id) => .Ok(id),
+        .None => .Ok(Document.create_text_node(mut d, text)),
+    }
+}
+
+// Replaces every child of `parent_id` with `new_children`, in order.
+// On a hierarchy error the tree may be partially updated (documented
+// simplification in the oracle as well).
+pub fn Document.replace_all_children(
+    mut d: Document,
+    parent_id: NodeId,
+    new_children: [NodeId],
+) -> Result<(), DomError> {
+    let parent_id = Document.template_contents_target(d, parent_id)
+    if Document.slot_of(d, parent_id) is .None {
+        return .Err(DomError.UnknownNode(parent_id))
+    }
+    if !Document.can_have_children(d, parent_id) {
+        return .Err(DomError.CannotHaveChildren(parent_id))
+    }
+    // Validate all new children up front so a later failure cannot leave the
+    // tree half-mutated (#537).
+    for i in 0..new_children.len() {
+        let child = new_children[i]
+        if Document.slot_of(d, child) is .None {
+            return .Err(DomError.UnknownNode(child))
+        }
+        if parent_id == child || Document.is_self_or_ancestor_of(d, child, parent_id) {
+            return .Err(DomError.HierarchyRequest { parent: parent_id, child })
+        }
+    }
+    let old_children = Document.children_ids(d, parent_id)
+    for child in old_children {
+        Document.detach(mut d, child)
+    }
+    for i in 0..new_children.len() {
+        let child = new_children[i]
+        if !Document.append_child(mut d, parent_id, child) {
+            // Roll back: re-attach the previously detached children.
+            for old in old_children {
+                let _ = Document.append_child(mut d, parent_id, old)
+            }
+            return .Err(DomError.HierarchyRequest { parent: parent_id, child })
+        }
+    }
+    .Ok(())
+}
+
+// True when `node_id` is a node kind that can hold children
+// (Document, Element or DocumentFragment).
+pub fn Document.can_have_children(d: Document, node_id: NodeId) -> bool {
+    match Document.kind_of(d, node_id) {
+        .Some(kind) => NodeKind.can_have_children(kind),
+        .None => false,
+    }
+}

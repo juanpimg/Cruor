@@ -1,0 +1,378 @@
+namespace cruor_css
+
+// Background shorthand tokenization for the properties parser.
+// Ported from crates/css/src/properties/parse/chunk2.rs.
+//
+// Blood redesign: `&mut` fields of a struct in a loop (`layer.color.take()`)
+// are direct field assignments by index; `Option::get_or_insert_with`
+// becomes an `is_none` check.
+
+// Parses a comma-separated property list and repeats it cyclically to `count`
+// entries (CSS Backgrounds 3 section 3.1), falling back to `default` for the
+// whole list when the declaration is missing/empty.
+pub fn cycle_property_list<T: Clone>(
+    declaration: Option<Declaration>,
+    parse: str -> Option<T>,
+    count: u64,
+    default: T,
+) -> Vec<T> {
+    // #1672: every component of a comma-separated list must parse.
+    let parsed: Vec<T> = match declaration {
+        .Some(decl) => {
+            let components = split_css_commas(decl.raw_value)
+            if components.is_empty() {
+                []
+            } else {
+                let out: Vec<T> = []
+                let ok = true
+                for component in components {
+                    match parse(component) {
+                        .Some(item) => out.push(item),
+                        .None => {
+                            ok = false
+                            break
+                        }
+                    }
+                }
+                if ok { out } else { [] }
+            }
+        }
+        .None => [],
+    }
+    if parsed.is_empty() {
+        let out: Vec<T> = []
+        for _ in 0..count {
+            out.push(default.clone())
+        }
+        return out
+    }
+    let out: Vec<T> = []
+    for index in 0..count {
+        out.push(parsed[index % parsed.len()].clone())
+    }
+    out
+}
+
+// Tokenised components of one `background` shorthand layer. Values are kept
+// as raw CSS text: shorthand expansion runs before the cascade, where the
+// element font-size is not known yet.
+pub struct BackgroundShorthandTokens {
+    pub color: Option<str>,
+    pub image: Option<str>,
+    pub repeat: Option<str>,
+    pub size: Option<str>,
+    pub position: Option<str>,
+    pub origin: Option<str>,
+    pub clip: Option<str>,
+    pub attachment: Option<str>,
+}
+
+pub fn BackgroundShorthandTokens.default() -> BackgroundShorthandTokens {
+    BackgroundShorthandTokens {
+        color: .None,
+        image: .None,
+        repeat: .None,
+        size: .None,
+        position: .None,
+        origin: .None,
+        clip: .None,
+        attachment: .None,
+    }
+}
+
+// Splits `value` at the first top-level `,` and returns the part before it.
+pub fn first_background_layer(value: str) -> str {
+    let depth: u64 = 0
+    let quote: Option<u32> = .None
+    let escaped = false
+    for index in 0..value.len() {
+        let b = value.byte(index)
+        if escaped {
+            escaped = false
+            continue
+        }
+        match quote {
+            .Some(q) => {
+                if b == '\\' {
+                    escaped = true
+                } else if b.to_u32() == q {
+                    quote = .None
+                }
+                continue
+            }
+            .None => {}
+        }
+        if b == '"' || b == '\'' {
+            quote = .Some(b.to_u32())
+        } else if b == '(' || b == '[' {
+            depth += 1
+        } else if b == ')' || b == ']' {
+            if depth > 0 { depth -= 1 }
+        } else if b == ',' && depth == 0 {
+            return own_slice(value, 0, index)
+        }
+    }
+    own(value)
+}
+
+// Splits a background layer at the top-level `/` separator (`<position> / <size>`).
+pub fn split_background_layer_at_slash(value: str) -> (str, Option<str>) {
+    let depth: u64 = 0
+    let quote: Option<u32> = .None
+    let escaped = false
+    for index in 0..value.len() {
+        let b = value.byte(index)
+        if escaped {
+            escaped = false
+            continue
+        }
+        match quote {
+            .Some(q) => {
+                if b == '\\' {
+                    escaped = true
+                } else if b.to_u32() == q {
+                    quote = .None
+                }
+                continue
+            }
+            .None => {}
+        }
+        if b == '"' || b == '\'' {
+            quote = .Some(b.to_u32())
+        } else if b == '(' || b == '[' {
+            depth += 1
+        } else if b == ')' || b == ']' {
+            if depth > 0 { depth -= 1 }
+        } else if b == '/' && depth == 0 {
+            return (own_slice(value, 0, index), .Some(own_slice(value, index + 1, value.len())))
+        }
+    }
+    (own(value), .None)
+}
+
+pub fn is_background_repeat_keyword(token: str) -> bool {
+    let lower = to_ascii_lowercase(token.trim())
+    lower == "repeat"
+        || lower == "repeat-x"
+        || lower == "repeat-y"
+        || lower == "no-repeat"
+        || lower == "space"
+        || lower == "round"
+}
+
+pub fn is_background_attachment_keyword(token: str) -> bool {
+    let lower = to_ascii_lowercase(token.trim())
+    lower == "scroll" || lower == "fixed" || lower == "local"
+}
+
+pub fn is_background_box_keyword(token: str) -> bool {
+    let lower = to_ascii_lowercase(token.trim())
+    lower == "border-box" || lower == "padding-box" || lower == "content-box"
+}
+
+pub fn is_background_position_keyword(token: str) -> bool {
+    let lower = to_ascii_lowercase(token.trim())
+    lower == "left"
+        || lower == "center"
+        || lower == "right"
+        || lower == "top"
+        || lower == "bottom"
+}
+
+// Heuristic `<length-percentage>` test for shorthand token classification.
+pub fn looks_like_length(token: str) -> bool {
+    let lower = to_ascii_lowercase(token.trim())
+    if lower.is_empty() {
+        return false
+    }
+    if ends_with(lower, "%") {
+        let value = own_slice(lower, 0, lower.len() - 1)
+        return match (try std.num.parse_f32(value.trim())) {
+            .Ok(_) => true,
+            .Err(_) => false,
+        }
+    }
+    // Longest suffix first: `rem` before `em` (#1840); the shared table covers
+    // the full CSS Values 4 unit set (#2325).
+    for unit in length_units() {
+        if ends_with(lower, unit) {
+            let value = own_slice(lower, 0, lower.len() - unit.len())
+            return match (try std.num.parse_f32(value.trim())) {
+                .Ok(_) => true,
+                .Err(_) => false,
+            }
+        }
+    }
+    match (try std.num.parse_f32(lower)) {
+        .Ok(_) => true,
+        .Err(_) => false,
+    }
+}
+
+pub fn is_background_image_token(token: str) -> bool {
+    let lower = to_ascii_lowercase(token.trim())
+    starts_with(lower, "url(")
+        || starts_with(lower, "none")
+        || contains(lower, "gradient(")
+        || starts_with(lower, "image-set(")
+        || starts_with(lower, "cross-fade(")
+}
+
+fn is_css_wide_keyword(token: str) -> bool {
+    let lower = to_ascii_lowercase(token.trim())
+    lower == "inherit"
+        || lower == "initial"
+        || lower == "unset"
+        || lower == "revert"
+        || lower == "revert-layer"
+}
+
+// Parses the components of a `background` shorthand (first layer only).
+// Returns None for CSS-wide keywords or an empty value; unknown components are
+// ignored tolerantly.
+pub fn parse_background_shorthand_tokens(value: str) -> Option<BackgroundShorthandTokens> {
+    let layer = first_background_layer(value)
+    let (layer_before, after_slash) = split_background_layer_at_slash(layer)
+    let before = split_components(layer_before)
+    let after: Vec<str> = match after_slash {
+        .Some(text) => split_components(text),
+        .None => [],
+    }
+    if before.is_empty() && after.is_empty() {
+        return .None
+    }
+    let all_components: Vec<str> = []
+    for component in before.clone() {
+        all_components.push(component.clone())
+    }
+    for component in after.clone() {
+        all_components.push(component.clone())
+    }
+    for component in all_components.clone() {
+        if is_css_wide_keyword(component) {
+            return .None
+        }
+    }
+
+    let tokens = BackgroundShorthandTokens.default()
+    let position_components: Vec<str> = []
+    let size_components: Vec<str> = []
+    let box_keywords: Vec<str> = []
+    for index in 0..all_components.len() {
+        let component = all_components[index].clone()
+        let after_slash_position = index >= before.len()
+        let lower = to_ascii_lowercase(component.trim())
+        if after_slash_position
+            && size_components.len() < 2
+            && (lower == "auto" || lower == "cover" || lower == "contain"
+                || looks_like_length(component))
+            && tokens.size.is_none()
+            && !is_background_position_keyword(component)
+        {
+            size_components.push(component)
+            continue
+        }
+        if tokens.color.is_none()
+            && (Color.parse(component).is_some() || eq_ignore_ascii_case(component.trim(), "currentcolor"))
+        {
+            tokens.color = .Some(component)
+            continue
+        }
+        if tokens.image.is_none() && is_background_image_token(component) {
+            tokens.image = .Some(component)
+            continue
+        }
+        if tokens.repeat.is_none() && is_background_repeat_keyword(component) {
+            let repeat = component.clone()
+            if index + 1 < all_components.len() {
+                let next = all_components[index + 1].clone()
+                let next_axis = BackgroundRepeatAxis.parse(next)
+                let next_lower = to_ascii_lowercase(next.trim())
+                let next_is_axis = match next_axis {
+                    .Some(_) => true,
+                    .None => false,
+                }
+                let repeat_pair_like = next_is_axis
+                    && !(next_lower == "repeat-x" || next_lower == "repeat-y")
+                // Only consume the next token as the second repeat axis when it
+                // was not already classified as a position/size component.
+                if repeat_pair_like
+                    && !(index + 1 >= before.len()
+                        && (next_lower == "auto" || next_lower == "cover" || next_lower == "contain"))
+                {
+                    repeat.push(" ")
+                    repeat.push(next)
+                }
+            }
+            tokens.repeat = .Some(repeat)
+            continue
+        }
+        if is_background_attachment_keyword(component) {
+            if tokens.attachment.is_none() {
+                tokens.attachment = .Some(component)
+            }
+            continue
+        }
+        if is_background_box_keyword(component) && box_keywords.len() < 2 {
+            box_keywords.push(component)
+            continue
+        }
+        if !after_slash_position
+            && position_components.len() < 2
+            && (is_background_position_keyword(component) || looks_like_length(component))
+        {
+            position_components.push(component)
+            continue
+        }
+    }
+    if !position_components.is_empty() {
+        tokens.position = .Some(std.text.join(position_components, " "))
+    }
+    if !size_components.is_empty() {
+        tokens.size = .Some(std.text.join(size_components, " "))
+    }
+    if box_keywords.len() == 1 {
+        tokens.origin = .Some(box_keywords[0].clone())
+        tokens.clip = .Some(box_keywords[0].clone())
+    } else if box_keywords.len() == 2 {
+        tokens.origin = .Some(box_keywords[0].clone())
+        tokens.clip = .Some(box_keywords[1].clone())
+    }
+    .Some(tokens)
+}
+
+// Parses every `background` shorthand layer (comma-separated), keeping source
+// order (top layer first). A colour on a non-last layer is moved to the last.
+pub fn parse_background_shorthand_layers(value: str) -> Option<Vec<BackgroundShorthandTokens>> {
+    let components = split_css_commas(value)
+    if components.is_empty() {
+        return .None
+    }
+    let layers: Vec<BackgroundShorthandTokens> = []
+    for component in components {
+        for token in split_components(component) {
+            if is_css_wide_keyword(token) {
+                return .None
+            }
+        }
+        layers.push(parse_background_shorthand_tokens(component)?)
+    }
+    let last = if layers.len() > 0 { layers.len() - 1 } else { 0 }
+    let moved_color: Option<str> = .None
+    for index in 0..layers.len() {
+        if index != last {
+            match layers[index].color.clone() {
+                .Some(color) => {
+                    moved_color = .Some(color)
+                    layers[index].color = .None
+                }
+                .None => {}
+            }
+        }
+    }
+    match moved_color {
+        .Some(color) => layers[last].color = .Some(color),
+        .None => {}
+    }
+    .Some(layers)
+}

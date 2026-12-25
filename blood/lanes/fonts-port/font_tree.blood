@@ -1,0 +1,180 @@
+namespace cruor_fonts
+
+// Font-tree paths and the metadata fingerprint of the system font scan.
+// Ported from crates/fonts/src/db/font_cache.rs (path helpers, `dedup_roots`,
+// `fingerprint`, `standard_roots`, `is_font_file`, `is_config_file`).
+//
+// The directory walk itself is a host seam: Blood reaches the file system
+// through std.sys.Fs, whose listing surface differs from Rust's
+// `read_dir` + `symlink_metadata`; the caller collects FontTreeEntry values
+// and this module hashes them exactly like the oracle hashes its walk.
+
+// One file or directory under a cache root.
+pub struct FontTreeEntry {
+    pub path: str,
+    pub len: u64,
+    pub modified: u64,
+    pub mode: u32, // 0 file, 1 directory
+}
+
+pub fn FontTreeEntry.file(path: str, len: u64, modified: u64) -> FontTreeEntry {
+    FontTreeEntry { path, len, modified, mode: 0 }
+}
+
+pub fn FontTreeEntry.dir(path: str) -> FontTreeEntry {
+    FontTreeEntry { path, len: 0, modified: 0, mode: 1 }
+}
+
+// Metadata fingerprint of every font file under the roots, plus each root's
+// own state. The oracle uses Rust's DefaultHasher; this port uses the font
+// engine's FNV digest (the cache file is never shared with the Rust engine,
+// and the magic/version check already separates formats).
+pub fn fingerprint(entries: Vec<FontTreeEntry>) -> u64 {
+    let sorted = entries.clone()
+    sorted.sort_by { a, b => std.text.cmp(a.path, b.path) }
+    let digest = FnvDigest.new()
+    for entry in sorted {
+        for i in 0..entry.path.len() {
+            digest.mix(entry.path.byte(i).to_u64())
+        }
+        digest.mix(entry.len)
+        digest.mix(entry.modified)
+        digest.mix(entry.mode.to_u64())
+    }
+    digest.finish()
+}
+
+// Sorts and removes duplicates, then drops every root already covered by a
+// kept parent (walking both would stat and hash the same files twice).
+pub fn dedup_roots(roots: Vec<str>) -> Vec<str> {
+    let sorted = roots.clone()
+    sorted.sort()
+    sorted.dedup()
+    let kept: Vec<str> = []
+    for root in sorted {
+        let covered = false
+        for parent in kept.clone() {
+            if root.starts_with(parent) {
+                covered = true
+                break
+            }
+        }
+        if !covered {
+            kept.push(root)
+        }
+    }
+    kept
+}
+
+// Parent directory of a path, or None for a bare file name.
+pub fn path_parent(path: str) -> Option<str> {
+    let i = path.len()
+    while i > 0 {
+        i -= 1
+        if path.byte(i) == 47 {
+            if i == 0 {
+                return .Some("/".clone())
+            }
+            return .Some(path[0..i])
+        }
+    }
+    .None
+}
+
+// Last path component ("" for a trailing slash).
+pub fn path_file_name(path: str) -> str {
+    let i = path.len()
+    while i > 0 {
+        i -= 1
+        if path.byte(i) == 47 {
+            return path[i + 1..path.len()]
+        }
+    }
+    path
+}
+
+// Extension after the last dot of the file name ("" when absent).
+pub fn path_extension(path: str) -> str {
+    let name = path_file_name(path)
+    let i = name.len()
+    while i > 0 {
+        i -= 1
+        if name.byte(i) == 46 {
+            if i == 0 {
+                // A leading dot is a hidden file, not an extension (Rust Path).
+                return ""
+            }
+            return name[i + 1..name.len()]
+        }
+    }
+    ""
+}
+
+pub fn is_font_file(path: str) -> bool {
+    let extension = ascii_lower(path_extension(path))
+    match extension {
+        "ttf" | "ttc" | "otf" | "otc" => true,
+        _ => false,
+    }
+}
+
+pub fn is_config_file(path: str) -> bool {
+    let name = path_file_name(path)
+    name == "fonts.conf" || name == "local.conf"
+}
+
+// Roots that identify the host scan: standard font directories and the config
+// files that can add dirs. The oracle reads the environment; Blood takes the
+// home/XDG values as arguments (environment access is a host capability).
+pub fn standard_roots(
+    home: Option<str>,
+    xdg_data_home: Option<str>,
+    xdg_config_home: Option<str>,
+) -> Vec<str> {
+    let roots: Vec<str> = [
+        "/usr/share/fonts".clone(),
+        "/usr/local/share/fonts".clone(),
+        "/etc/fonts/fonts.conf".clone(),
+        "/etc/fonts/local.conf".clone(),
+        "/etc/fonts/conf.d".clone(),
+    ]
+    if home is .Some(home_path) {
+        roots.push("${home_path}/.fonts")
+        roots.push("${home_path}/.local/share/fonts")
+        roots.push("${home_path}/.config/fontconfig/fonts.conf")
+        roots.push("${home_path}/.config/fontconfig/conf.d")
+    }
+    if xdg_data_home is .Some(data_path) {
+        roots.push("${data_path}/fonts")
+    }
+    if xdg_config_home is .Some(config_path) {
+        roots.push("${config_path}/fontconfig/fonts.conf")
+        roots.push("${config_path}/fontconfig/conf.d")
+    }
+    roots
+}
+
+// Roots that identify the host scan: the standard roots above plus the parent
+// directory of every file-backed face (covers extra fontconfig directories).
+// Byte-loaded faces contribute nothing. Environment access is the caller's,
+// like `standard_roots`.
+pub fn cache_roots(
+    home: Option<str>,
+    xdg_data_home: Option<str>,
+    xdg_config_home: Option<str>,
+    faces: Vec<FaceInfo>,
+) -> Vec<str> {
+    let roots = standard_roots(home, xdg_data_home, xdg_config_home)
+    for face in faces {
+        match face.source {
+            .File(path) => {
+                match path_parent(path) {
+                    .Some(parent) => roots.push(parent),
+                    .None => {}
+                }
+            }
+            .Binary(_) => {}
+        }
+    }
+    dedup_roots(roots)
+}

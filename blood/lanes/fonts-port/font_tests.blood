@@ -1,0 +1,217 @@
+namespace cruor_fonts
+
+// Ports the tests of crates/fonts/src/font.rs (metric sanitization and
+// direction runs) plus the Font-level parts of tests/font_engine/metrics.rs,
+// em_scale.rs, shaping.rs and database.rs that can be expressed without real
+// font bytes.
+
+fn fnt_tables() -> FaceTables {
+    let tables = FaceTables.new(2048, 1901, -483, 0)
+    tables.x_height = .Some(1063)
+    tables.cap_height = .Some(1493)
+    tables.add_glyph('a'.to_u32(), 1, 1000)
+    tables.add_glyph('b'.to_u32(), 2, 1200)
+    tables.add_glyph(' '.to_u32(), 3, 500)
+    tables.add_glyph(0x645, 4, 800)
+    // .notdef advance, distinct from 0 so missing glyphs are observable.
+    tables.advances[0] = 700
+    tables
+}
+
+fn fnt_font() -> Result<Font, FontError> {
+    let info = FontRefInfo.new(
+        "Test Sans".clone(),
+        "TestSans-Regular".clone(),
+        400,
+        FontStyle.Normal,
+        Stretch.Normal,
+        false,
+    )
+    let ranges: Vec<(u32, u32)> = []
+    let data: Vec<u8> = [0u8, 1, 0, 0]
+    Font.new(data, 1, 0, info, ranges, fnt_tables())
+}
+
+test "validate size accepts finite positive values" {
+    assert Font.validate_size(16.0).is_ok()
+    assert Font.validate_size(0.001).is_ok()
+    assert Font.validate_size(MAX_FONT_SIZE_PX).is_ok()
+    assert Font.validate_size(0.0).is_err()
+    assert Font.validate_size(-12.0).is_err()
+    assert Font.validate_size(std.f32.NAN).is_err()
+    assert Font.validate_size(std.f32.INFINITY).is_err()
+    assert Font.validate_size(MAX_FONT_SIZE_PX + 1.0).is_err()
+}
+
+test "invalid font metrics fall back to em defaults" {
+    assert Font.sanitize_metric(.Some(8.0), 5.0) == 8.0
+    assert Font.sanitize_metric(.None, 5.0) == 5.0
+    assert Font.sanitize_metric(.Some(-1.0), 5.0) == 5.0
+    assert Font.sanitize_metric(.Some(std.f32.NAN), 5.0) == 5.0
+    assert Font.sanitize_metric(.Some(std.f32.INFINITY), 5.0) == 5.0
+    assert Font.sanitize_metric(.Some(0.0), 5.0) == 0.0
+}
+
+test "metrics use whole pixel vertical values" {
+    let font = fnt_font()?
+    let metrics = font.metrics(16.0)?
+    assert metrics.units_per_em == 2048
+    assert metrics.ascent == 15.0
+    assert metrics.descent == 4.0
+    assert metrics.line_gap == 0.0
+    assert metrics.line_height() == 19.0
+    assert metrics.baseline_from_top() == 15.0
+    assert metrics.x_height > 8.0
+    assert metrics.x_height < 8.4
+    assert metrics.cap_height > 11.6
+    assert metrics.cap_height < 11.7
+    // The vertical metrics scale linearly with the size.
+    let double = font.metrics(32.0)?
+    assert double.ascent == 30.0
+    assert double.descent == 8.0
+}
+
+test "missing x height and cap height use em fractions" {
+    let tables = fnt_tables()
+    tables.x_height = .None
+    tables.cap_height = .None
+    let info = FontRefInfo.new(
+        "Test Sans".clone(),
+        "TestSans-Regular".clone(),
+        400,
+        FontStyle.Normal,
+        Stretch.Normal,
+        false,
+    )
+    let ranges: Vec<(u32, u32)> = []
+    let data: Vec<u8> = [0u8, 1, 0, 0]
+    let font = Font.new(data, 1, 0, info, ranges, tables)?
+    let metrics = font.metrics(16.0)?
+    assert metrics.x_height == 8.0
+    assert metrics.cap_height == 11.2
+}
+
+test "glyph advance validates size and glyph id" {
+    let font = fnt_font()?
+    let advance = font.glyph_advance(1, 16.0)?
+    assert (advance - 7.8125).abs() < 0.0001
+    // Wider than u16: typed error, never a silent narrowing (#1409).
+    let too_big = match font.glyph_advance(70000, 16.0) {
+        .Err(error) => error,
+        .Ok(_) => {
+            assert false
+            FontError.NoFontAvailable
+        }
+    }
+    match too_big {
+        .UnsupportedGlyphId { glyph_id } => assert glyph_id == 70000,
+        _ => assert false,
+    }
+    // Inside u16 but past numGlyphs.
+    match font.glyph_advance(100, 16.0) {
+        .Err(.MissingGlyph { .. }) => {}
+        _ => assert false,
+    }
+    // Invalid size wins over the glyph check.
+    assert font.glyph_advance(1, 0.0).is_err()
+}
+
+test "single face measure text is additive and uses notdef" {
+    let font = fnt_font()?
+    let a = font.measure_text(16.0, "a")?
+    let b = font.measure_text(16.0, "b")?
+    let ab = font.measure_text(16.0, "ab")?
+    assert (ab - (a + b)).abs() < 0.0001
+    assert font.measure_text(16.0, "")? == 0.0
+    // 'Z' is unmapped: the .notdef advance.
+    let notdef = font.measure_text(16.0, "Z")?
+    assert (notdef - 700.0 * 16.0 / 2048.0).abs() < 0.0001
+}
+
+test "run direction guesses rtl from the first strong character" {
+    assert Font.run_direction("hello".clone()) == Direction.LeftToRight
+    assert Font.run_direction("مرحبا".clone()) == Direction.RightToLeft
+    assert Font.run_direction("123 مرحبا".clone()) == Direction.RightToLeft
+    assert Font.run_direction("".clone()) == Direction.LeftToRight
+}
+
+test "direction runs split mixed latin and arabic" {
+    let runs = Font.direction_runs("Hello مرحبا world".clone())
+    assert runs.len() == 3
+    assert runs[0].1 == "Hello "
+    assert runs[1].1 == "مرحبا "
+    assert runs[2].1 == "world"
+    assert runs[0].0 == 0
+    assert runs[1].0 == "Hello ".len()
+}
+
+test "direction runs keep neutrals with the previous run" {
+    let runs = Font.direction_runs("abc 123 مرحبا".clone())
+    assert runs.len() == 2
+    assert runs[0].1 == "abc 123 "
+    assert runs[1].1 == "مرحبا"
+}
+
+test "covers codepoint honours unicode ranges" {
+    let font = fnt_font()?
+    assert font.covers_codepoint('a')
+    assert font.covers_codepoint(0x65E5)
+    let ranges: Vec<(u32, u32)> = [(97u32, 122u32)]
+    let ranged = font.clone().with_unicode_ranges(ranges)
+    assert ranged.covers_codepoint('a')
+    assert ranged.covers_codepoint('z')
+    assert !ranged.covers_codepoint('A')
+    assert !ranged.covers_codepoint(0x65E5)
+    // A gap between intervals.
+    let split: Vec<(u32, u32)> = [(65u32, 90u32), (97u32, 122u32)]
+    let split_font = font.with_unicode_ranges(split)
+    assert !split_font.covers_codepoint('`')
+}
+
+test "shape keeps clusters and sums advances" {
+    let font = fnt_font()?
+    let run = font.shape(16.0, "ab".clone())?
+    assert run.glyphs.len() == 2
+    assert run.glyphs[0].glyph_id == 1
+    assert run.glyphs[1].glyph_id == 2
+    assert run.glyphs[0].cluster == 0
+    assert run.glyphs[1].cluster == 1
+    assert run.glyphs[0].font == 0
+    let sum = run.glyphs[0].x_advance + run.glyphs[1].x_advance
+    assert (run.width - sum).abs() < 0.0001
+    assert run.ascent == 15.0
+    assert run.descent == 4.0
+    assert run.fonts.len() == 1
+    assert run.fonts[0].family == "Test Sans"
+}
+
+test "shape empty text still carries the primary face" {
+    let font = fnt_font()?
+    let run = font.shape(16.0, "".clone())?
+    assert run.glyphs.is_empty()
+    assert run.width == 0.0
+    assert run.fonts.len() == 1
+}
+
+test "rtl shape returns visual order with descending clusters" {
+    let font = fnt_font()?
+    let run = font.shape(16.0, "مم".clone())?
+    assert run.glyphs.len() == 2
+    // Each Arabic char is two UTF-8 bytes; visual order is reversed.
+    assert run.glyphs[0].cluster == 2
+    assert run.glyphs[1].cluster == 0
+}
+
+test "font identity keys the caches" {
+    let font = fnt_font()?
+    let other = font.clone()
+    assert font.clone().same_as(other.clone())
+    assert font.glyph_cache_key('a').2 == 'a'.to_u32()
+    assert font.glyph_cache_key('a') != font.glyph_cache_key('b')
+    let identity = font.clone().chain_identity()
+    let ranged = font.clone().with_unicode_ranges([(97u32, 122u32)])
+    let ranged_identity = ranged.chain_identity()
+    // The byte identity stays; the range identity changes.
+    assert identity.0 == ranged_identity.0
+    assert identity.1 != ranged_identity.1
+}

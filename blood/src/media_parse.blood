@@ -1,0 +1,162 @@
+namespace cruor_css
+
+// CSS Media Queries Level 3/4: media query list / query parsing.
+// Ported from crates/css/src/media/chunk1.rs.
+//
+// Blood redesign: `MediaParser<'a>` holds a borrowed token slice in Rust;
+// Blood structs cannot carry lifetimes, so it owns its `Vec<CssToken>` and
+// `peek` returns an owned clone (`u64` positions instead of `usize`).
+
+// Token cursor used by the media query parser.
+pub struct MediaParser {
+    pub tokens: Vec<CssToken>,
+    pub pos: u64,
+}
+
+pub fn MediaParser.new(move tokens: Vec<CssToken>) -> MediaParser {
+    MediaParser { tokens, pos: 0 }
+}
+
+pub fn MediaParser.peek(p: MediaParser) -> Option<CssToken> {
+    if p.pos < p.tokens.len() {
+        .Some(p.tokens[p.pos].clone())
+    } else {
+        .None
+    }
+}
+
+pub fn MediaParser.peek_ident(p: MediaParser) -> Option<str> {
+    match p.peek() {
+        .Some(.Ident(name)) => .Some(name),
+        _ => .None,
+    }
+}
+
+pub fn MediaParser.peek_ident_is(p: MediaParser, keyword: str) -> bool {
+    match p.peek_ident() {
+        .Some(ident) => eq_ignore_ascii_case(ident, keyword),
+        .None => false,
+    }
+}
+
+// Maximum nesting of parenthesized media conditions accepted from a raw string
+// entry point (`<style media>` / `<link media>` / `matchMedia`).
+pub const MAX_MEDIA_NESTING: u64 = 32
+
+// Parses a comma-separated media query list (forgiving: invalid entries never match).
+pub fn parse_media_query_list(input: str) -> MediaQueryList {
+    let list = MediaQueryList.default()
+    for fragment in split_top_level_commas(input) {
+        let text = fragment.trim()
+        if text.is_empty() {
+            continue
+        }
+        let tokens: Vec<CssToken> = []
+        for token in tokenize(text) {
+            if !(token is .Whitespace) && !token.is_eof() {
+                tokens.push(token.clone())
+            }
+        }
+        match parse_media_query(move tokens) {
+            .Some(query) => list.queries.push(query),
+            .None => list.queries.push(MediaQuery.never()),
+        }
+    }
+    list
+}
+
+// Splits a media query list on commas that are not inside parentheses.
+pub fn split_top_level_commas(input: str) -> Vec<str> {
+    let parts: Vec<str> = []
+    let depth: u64 = 0
+    let start: u64 = 0
+    let i: u64 = 0
+    while i < input.len() {
+        let b = input.byte(i)
+        if b == '(' {
+            depth += 1
+        } else if b == ')' {
+            if depth > 0 { depth -= 1 }
+        } else if b == ',' && depth == 0 {
+            let piece: view str = input[start..i]
+            parts.push(piece.to_owned())
+            start = i + 1
+        }
+        i += 1
+    }
+    let tail: view str = input[start..]
+    parts.push(tail.to_owned())
+    parts
+}
+
+// Parses one media query from its token slice (must consume all tokens).
+pub fn parse_media_query(move tokens: Vec<CssToken>) -> Option<MediaQuery> {
+    let parser = MediaParser.new(move tokens)
+
+    // Optional `not` / `only` qualifier. `not` is only a qualifier when a media
+    // type follows; otherwise it starts a condition (`not (min-width: 600px)`).
+    let qualifier: Option<MediaQualifier> = .None
+    if parser.peek_ident_is("not") || parser.peek_ident_is("only") {
+        let qualifier_keyword = to_ascii_lowercase(parser.peek_ident()?.clone())
+        let next_is_media_type = parser.tokens.len() > 1 && parser.tokens[1] is .Ident(_)
+        if next_is_media_type {
+            qualifier = if qualifier_keyword == "not" {
+                .Some(.Not)
+            } else {
+                .Some(.Only)
+            }
+            parser.pos += 1
+        }
+    }
+
+    // Optional media type. A leading `not` starts a condition
+    // (`not (feature)`), and a leading `only` without a media type is invalid.
+    let media_type: Option<MediaType> = match parser.peek_ident() {
+        .Some(ident) => {
+            let lower = to_ascii_lowercase(ident)
+            if lower == "and" || lower == "or" || lower == "only" {
+                return .None
+            } else if lower == "not" {
+                .None
+            } else {
+                parser.pos += 1
+                if lower == "all" {
+                    .Some(.All)
+                } else if lower == "screen" {
+                    .Some(.Screen)
+                } else if lower == "print" {
+                    .Some(.Print)
+                } else {
+                    .Some(.Other(lower))
+                }
+            }
+        }
+        .None => .None,
+    }
+    if qualifier.is_some() && media_type.is_none() {
+        return .None
+    }
+
+    // Optional condition.
+    let condition: Option<MediaCondition> = if media_type.is_some() {
+        if parser.peek().is_none() {
+            .None
+        } else {
+            if !parser.peek_ident_is("and") {
+                return .None
+            }
+            parser.pos += 1
+            .Some(parse_condition(mut parser, 0)?)
+        }
+    } else if parser.peek().is_some() {
+        .Some(parse_condition(mut parser, 0)?)
+    } else {
+        return .None
+    }
+
+    if parser.peek().is_some() {
+        return .None // trailing garbage invalidates the query
+    }
+
+    .Some(MediaQuery { qualifier, media_type, condition })
+}

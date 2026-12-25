@@ -1,0 +1,417 @@
+namespace cruor_webview
+
+// DOM/form interaction helpers for WebView.
+//
+// Ported from crates/webview/src/interact.rs: host pointer clicks and keyboard
+// input become DOM mutations (focus, text editing, checkbox/radio/select
+// state, form submission) and structured HostDomEvents dispatched through the
+// render seam (WHATWG HTML §4.10.5, §4.10.21, §4.10.22).
+
+// Cursor shape requested for a point over the rendered document.
+@derive(Copy, Eq)
+pub enum CursorKind { Default, Pointer, Text }
+
+pub fn CursorKind.default() -> CursorKind { .Default }
+
+// Result of a primary click at (x, y) in CSS pixels.
+@derive(Eq)
+pub enum ClickOutcome {
+    None,
+    Updated,
+    FocusedInput,
+    NavigateLink(str),
+    Navigated(str),
+}
+
+// Result of a key press sent to a focused page control.
+@derive(Eq)
+pub enum KeyOutcome { Ignored, Updated, Navigated(str) }
+
+pub const FOCUS_ATTR: str = "data-cruor-focused"
+
+// Scrollable overflow height of a laid-out document in CSS pixels.
+pub fn scrollable_content_height(root: LayoutBox) -> f32 {
+    let max_bottom = 0.0
+    let stack: Vec<LayoutBox> = [root]
+    loop {
+        let node = match stack.try_pop() {
+            .Some(node) => node,
+            .None => break,
+        }
+        if node.position == .Fixed { continue }
+        let rect = Dimensions.margin_box(node.dimensions)
+        let bottom = rect.y + rect.height
+        if bottom > max_bottom { max_bottom = bottom }
+        for child in node.children {
+            stack.push(child)
+        }
+    }
+    if max_bottom > 0.0 { max_bottom } else { 0.0 }
+}
+
+// Every element NodeId in document order, without recursion.
+pub fn all_elements(doc: Document) -> Vec<NodeId> {
+    let out: Vec<NodeId> = []
+    let stack: Vec<NodeId> = [Document.root(doc)]
+    loop {
+        let id = match stack.try_pop() {
+            .Some(id) => id,
+            .None => break,
+        }
+        match Document.kind_of(doc, id) {
+            .Some(kind) => match kind {
+                .Element(_) => out.push(id),
+                _ => {}
+            },
+            .None => {}
+        }
+        let children = Document.children_ids(doc, id)
+        let i = children.len()
+        while i > 0 {
+            i -= 1
+            stack.push(children[i])
+        }
+    }
+    out
+}
+
+priv fn is_non_text_input_type(ty: str) -> bool {
+    ty == "checkbox"
+        || ty == "radio"
+        || ty == "button"
+        || ty == "submit"
+        || ty == "reset"
+        || ty == "image"
+        || ty == "hidden"
+        || ty == "range"
+        || ty == "color"
+        || ty == "file"
+}
+
+pub fn is_text_input(doc: Document, id: NodeId) -> bool {
+    let element = match Document.kind_of(doc, id) {
+        .Some(kind) => match kind {
+            .Element(element) => element,
+            _ => return false,
+        },
+        .None => return false,
+    }
+    if element.local_name == "textarea" { return true }
+    if element.local_name != "input" { return false }
+    let ty = ascii_lowercase(ElementData.get_attribute(element, "type") ?? "text").trim()
+    !is_non_text_input_type(ty)
+}
+
+pub fn input_type(doc: Document, id: NodeId) -> str {
+    match Document.kind_of(doc, id) {
+        .Some(kind) => match kind {
+            .Element(element) => {
+                ascii_lowercase(ElementData.get_attribute(element, "type") ?? "text").trim()
+            }
+            _ => "text",
+        },
+        .None => "text",
+    }
+}
+
+priv fn is_pointer_element(element: ElementData) -> bool {
+    if contains_str(["a", "button", "select", "input", "label"], element.local_name) {
+        return true
+    }
+    if ElementData.get_attribute(element, "onclick") is .Some(_) { return true }
+    match ElementData.get_attribute(element, "role") {
+        .Some(role) => role == "button",
+        .None => false,
+    }
+}
+
+pub fn cursor_for_node(doc: Document, start: NodeId) -> CursorKind {
+    let current = Option<NodeId>.Some(start)
+    loop {
+        let id = match current {
+            .Some(id) => id,
+            .None => return .Default,
+        }
+        match Document.kind_of(doc, id) {
+            .Some(kind) => match kind {
+                .Element(element) => {
+                    if is_text_input(doc, id) { return .Text }
+                    if is_pointer_element(element) { return .Pointer }
+                }
+                _ => {}
+            },
+            .None => {}
+        }
+        current = Document.parent_of(doc, id)
+    }
+}
+
+// Nearest ancestor (or self) whose element local name is in `tags`.
+pub fn find_ancestor_tag(doc: Document, start: NodeId, tags: [str]) -> Option<NodeId> {
+    let current = Option<NodeId>.Some(start)
+    loop {
+        let id = match current {
+            .Some(id) => id,
+            .None => return .None,
+        }
+        match Document.kind_of(doc, id) {
+            .Some(kind) => match kind {
+                .Element(element) => {
+                    if contains_str(tags, element.local_name) { return .Some(id) }
+                }
+                _ => {}
+            },
+            .None => {}
+        }
+        current = Document.parent_of(doc, id)
+    }
+}
+
+// `<label for=...>` target, or the first labelable descendant.
+pub fn resolve_label_control(doc: Document, label_id: NodeId) -> Option<NodeId> {
+    match Document.kind_of(doc, label_id) {
+        .Some(kind) => match kind {
+            .Element(element) => match ElementData.get_attribute(element, "for") {
+                .Some(for_id) => {
+                    if for_id.len() > 0 {
+                        return Document.get_element_by_id(doc, for_id)
+                    }
+                }
+                .None => {}
+            },
+            _ => {}
+        },
+        .None => {}
+    }
+    let stack: Vec<NodeId> = Document.children_ids(doc, label_id)
+    loop {
+        let id = match stack.try_pop() {
+            .Some(id) => id,
+            .None => break,
+        }
+        match Document.kind_of(doc, id) {
+            .Some(kind) => match kind {
+                .Element(element) => {
+                    if contains_str(["input", "textarea", "select", "button"], element.local_name) {
+                        return .Some(id)
+                    }
+                }
+                _ => {}
+            },
+            .None => {}
+        }
+        let children = Document.children_ids(doc, id)
+        let i = children.len()
+        while i > 0 {
+            i -= 1
+            stack.push(children[i])
+        }
+    }
+    .None
+}
+
+pub fn find_focused(doc: Document) -> Option<NodeId> {
+    for id in all_elements(doc) {
+        if Document.attribute_of(doc, id, FOCUS_ATTR) is .Some(_) {
+            return .Some(id)
+        }
+    }
+    .None
+}
+
+pub fn set_focus_marker(mut doc: Document, target: Option<NodeId>) {
+    for id in all_elements(doc) {
+        Document.remove_attribute_from(mut doc, id, FOCUS_ATTR)
+    }
+    match target {
+        .Some(id) => Document.set_attribute_on(mut doc, id, Attribute.new(FOCUS_ATTR, "true")),
+        .None => {}
+    }
+}
+
+pub fn toggle_checkbox(mut doc: Document, id: NodeId) {
+    if Document.attribute_of(doc, id, "checked") is .Some(_) {
+        Document.remove_attribute_from(mut doc, id, "checked")
+    } else {
+        Document.set_attribute_on(mut doc, id, Attribute.new("checked", ""))
+    }
+}
+
+pub fn select_radio(mut doc: Document, target: NodeId) {
+    let group = Document.attribute_of(doc, target, "name") ?? ""
+    if group.len() > 0 {
+        let form = find_ancestor_tag(doc, target, ["form"])
+        for id in all_elements(doc) {
+            let same_group = match Document.kind_of(doc, id) {
+                .Some(kind) => match kind {
+                    .Element(element) => {
+                        element.local_name == "input"
+                            && input_type(doc, id) == "radio"
+                            && option_equals(Document.attribute_of(doc, id, "name"), group)
+                    }
+                    _ => false,
+                },
+                .None => false,
+            }
+            if same_group && find_ancestor_tag(doc, id, ["form"]) == form {
+                Document.remove_attribute_from(mut doc, id, "checked")
+            }
+        }
+    }
+    Document.set_attribute_on(mut doc, target, Attribute.new("checked", ""))
+}
+
+priv fn option_equals(value: Option<str>, expected: str) -> bool {
+    match value {
+        .Some(text) => text == expected,
+        .None => false,
+    }
+}
+
+// Advances a `<select>` to its next option; false when it has none.
+pub fn cycle_select(mut doc: Document, select_id: NodeId) -> bool {
+    let options: Vec<NodeId> = []
+    let stack: Vec<NodeId> = []
+    let initial = Document.children_ids(doc, select_id)
+    let i = initial.len()
+    while i > 0 {
+        i -= 1
+        stack.push(initial[i])
+    }
+    loop {
+        let id = match stack.try_pop() {
+            .Some(id) => id,
+            .None => break,
+        }
+        let is_option = match Document.kind_of(doc, id) {
+            .Some(kind) => match kind {
+                .Element(element) => element.local_name == "option",
+                _ => false,
+            },
+            .None => false,
+        }
+        if is_option {
+            options.push(id)
+        } else {
+            let children = Document.children_ids(doc, id)
+            let j = children.len()
+            while j > 0 {
+                j -= 1
+                stack.push(children[j])
+            }
+        }
+    }
+    if options.len() == 0 { return false }
+    let current: u64 = 0
+    for idx in 0..options.len() {
+        if Document.attribute_of(doc, options[idx], "selected") is .Some(_) {
+            current = idx
+            break
+        }
+    }
+    let next = (current + 1) % options.len()
+    for idx in 0..options.len() {
+        if idx == next {
+            Document.set_attribute_on(mut doc, options[idx], Attribute.new("selected", ""))
+        } else {
+            Document.remove_attribute_from(mut doc, options[idx], "selected")
+        }
+    }
+    true
+}
+
+pub fn append_text(mut doc: Document, id: NodeId, text: str) -> bool {
+    let tag = match Document.kind_of(doc, id) {
+        .Some(kind) => match kind {
+            .Element(element) => element.local_name,
+            _ => return false,
+        },
+        .None => return false,
+    }
+    if tag == "input" {
+        let value = Document.attribute_of(doc, id, "value") ?? ""
+        value.push(text)
+        Document.set_attribute_on(mut doc, id, Attribute.new("value", value))
+        return true
+    }
+    if tag == "textarea" {
+        let current = Document.text_content(doc, id)
+        current.push(text)
+        replace_element_text(mut doc, id, current)
+        return true
+    }
+    false
+}
+
+pub fn backspace_text(mut doc: Document, id: NodeId) -> bool {
+    let tag = match Document.kind_of(doc, id) {
+        .Some(kind) => match kind {
+            .Element(element) => element.local_name,
+            _ => return false,
+        },
+        .None => return false,
+    }
+    if tag == "input" {
+        let value = Document.attribute_of(doc, id, "value") ?? ""
+        match drop_last(value) {
+            .Some(shortened) => {
+                Document.set_attribute_on(mut doc, id, Attribute.new("value", shortened))
+                return true
+            }
+            .None => return false,
+        }
+    }
+    if tag == "textarea" {
+        let current = Document.text_content(doc, id)
+        match drop_last(current) {
+            .Some(shortened) => {
+                replace_element_text(mut doc, id, shortened)
+                return true
+            }
+            .None => return false,
+        }
+    }
+    false
+}
+
+// Rust `String::pop` on UTF-8: removes the last scalar.
+pub fn drop_last(text: str) -> Option<str> {
+    if text.len() == 0 { return .None }
+    let at = text.floor_char_boundary(text.len() - 1)
+    .Some(text[0..at].clone())
+}
+
+pub fn replace_element_text(mut doc: Document, parent: NodeId, value: str) {
+    for child in Document.children_ids(doc, parent) {
+        Document.remove_node(mut doc, child)
+    }
+    let text_id = Document.create_text_node(mut doc, value)
+    let _ = Document.append_child(mut doc, parent, text_id)
+}
+
+pub fn reset_form(mut doc: Document, form_id: NodeId) {
+    for id in all_elements(doc) {
+        if find_ancestor_tag(doc, id, ["form"]) != Option<NodeId>.Some(form_id) {
+            continue
+        }
+        if is_text_input(doc, id) {
+            let tag = match Document.kind_of(doc, id) {
+                .Some(kind) => match kind {
+                    .Element(element) => element.local_name,
+                    _ => "",
+                },
+                .None => "",
+            }
+            if tag == "input" {
+                Document.set_attribute_on(mut doc, id, Attribute.new("value", ""))
+            } else if tag == "textarea" {
+                replace_element_text(mut doc, id, "")
+            }
+        } else {
+            let ty = input_type(doc, id)
+            if ty == "checkbox" || ty == "radio" {
+                Document.remove_attribute_from(mut doc, id, "checked")
+            }
+        }
+    }
+}

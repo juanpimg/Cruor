@@ -1,0 +1,117 @@
+namespace cruor
+
+// Gzip container reader (RFC 1952) on top of Blood's own std.compress.
+// A member is a 10-byte base header (magic 1f 8b, method 8, flags, MTIME,
+// XFL, OS), optional FEXTRA/FNAME/FCOMMENT/FHCRC fields, a raw DEFLATE
+// payload and an 8-byte trailer (CRC-32 LE, ISIZE LE). The payload is handed
+// to std.compress.deflate.inflate_raw; the trailer CRCs are not verified here
+// (gzip_crc exposes the IEEE CRC-32 that the trailer stores, so a caller can
+// check it). std.hash ships CRC-32C, not the IEEE polynomial, so the CRC is
+// implemented locally.
+
+const gzip_magic0: u8 = 0x1F
+const gzip_magic1: u8 = 0x8B
+const gzip_cm_deflate: u8 = 8
+const gzip_flag_hcrc: u64 = 0x02
+const gzip_flag_extra: u64 = 0x04
+const gzip_flag_name: u64 = 0x08
+const gzip_flag_comment: u64 = 0x10
+// Bits 5-7 are reserved by RFC 1952 and must be zero.
+const gzip_flag_reserved: u64 = 0xE0
+const gzip_header_min: u64 = 10
+const gzip_trailer_size: u64 = 8
+// Same ceiling as std.compress.gzip.DEFAULT_MAX_OUT (64 MiB): a decompression
+// bomb is refused by inflate_raw instead of exhausting memory.
+const gzip_max_out: u64 = 67_108_864
+const gzip_crc_poly: u32 = 0xEDB88320
+
+// Whether `bytes` starts with the gzip magic. Cheap sniff for content
+// negotiation / file detection; does not validate the rest of the header.
+pub fn gzip_is_gzip(bytes: [u8]) -> bool {
+    bytes.len() >= 2 && bytes[0] == gzip_magic0 && bytes[1] == gzip_magic1
+}
+
+// Offset of the first 0x00 at or after `from`, or None when there is none.
+priv fn gzip_zero_at(bytes: [u8], from: u64) -> Option<u64> {
+    let i = from
+    while i < bytes.len() {
+        if bytes[i] == 0 { return Option.Some(i) }
+        i += 1
+    }
+    Option.None
+}
+
+// Length of the header (everything before the DEFLATE payload), or None when
+// the input is truncated or not a gzip member. Validates the magic, the
+// compression method (8 = deflate), the reserved flag bits and the length of
+// every optional field.
+pub fn gzip_header_len(bytes: [u8]) -> Option<u64> {
+    if bytes.len() < gzip_header_min { return Option.None }
+    if bytes[0] != gzip_magic0 || bytes[1] != gzip_magic1 { return Option.None }
+    if bytes[2] != gzip_cm_deflate { return Option.None }
+    let flags = bytes[3].to_u64()
+    if flags & gzip_flag_reserved != 0 { return Option.None }
+    let pos = gzip_header_min
+    if flags & gzip_flag_extra != 0 {
+        // XLEN is little-endian and counts the bytes after the two XLEN bytes.
+        if pos + 2 > bytes.len() { return Option.None }
+        let xlen = bytes[pos].to_u64() + bytes[pos + 1].to_u64() * 256
+        if pos + 2 + xlen > bytes.len() { return Option.None }
+        pos += 2 + xlen
+    }
+    if flags & gzip_flag_name != 0 {
+        // FNAME is a zero-terminated ISO-8859-1 string.
+        let zero = gzip_zero_at(bytes, pos)
+        if zero is Option.None { return Option.None }
+        pos = (zero ?? 0) + 1
+    }
+    if flags & gzip_flag_comment != 0 {
+        let zero = gzip_zero_at(bytes, pos)
+        if zero is Option.None { return Option.None }
+        pos = (zero ?? 0) + 1
+    }
+    if flags & gzip_flag_hcrc != 0 {
+        // Two bytes of header CRC; not verified (see the module comment).
+        if pos + 2 > bytes.len() { return Option.None }
+        pos += 2
+    }
+    Option.Some(pos)
+}
+
+// CRC-32 IEEE (the polynomial and bit order of the gzip trailer, which stores
+// this value little-endian). Bitwise, no table, no allocation; the same
+// routine works on any slice, including the whole member.
+pub fn gzip_crc(bytes: [u8]) -> u32 {
+    let c: u32 = 0xFFFFFFFF
+    for b in bytes {
+        c = c ^ b.to_u32()
+        let k: u64 = 0
+        while k < 8 {
+            if c & 1 == 1 {
+                c = (c >> 1) ^ gzip_crc_poly
+            } else {
+                c = c >> 1
+            }
+            k += 1
+        }
+    }
+    c ^ 0xFFFFFFFF
+}
+
+// Inflates one gzip member: parses the header, feeds the raw DEFLATE payload
+// to std.compress.deflate.inflate_raw and ignores the trailer (CRC-32 and
+// ISIZE are not checked). Fails with Bad on a bad/truncated header or when
+// the DEFLATE stream is malformed, truncated or larger than gzip_max_out.
+pub fn gzip_inflate(bytes: [u8]) -> Vec<u8> fails { Bad } {
+    let start = gzip_header_len(bytes) ?? fail Bad { at: 0 }
+    // The trailer is the last 8 bytes of the member. When it is missing the
+    // rest is still tried, so a stream cut inside the trailer is a deflate
+    // error rather than a silent success.
+    let end = if bytes.len() >= start + gzip_trailer_size {
+        bytes.len() - gzip_trailer_size
+    } else {
+        bytes.len()
+    }
+    let raw: Vec<u8> = std.compress.deflate.inflate_raw(bytes[start..end], gzip_max_out) ?? fail Bad { at: start }
+    raw
+}

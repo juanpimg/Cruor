@@ -1,0 +1,170 @@
+namespace cruor_raster
+
+// DEFLATE / inflate tests.
+// Ports crates/raster/src/deflate/tests.rs and src/inflate.rs `mod tests`.
+
+// `count` zero bytes.
+fn zeros(count: u64) -> Vec<u8> {
+    let out = Vec.with_capacity(count)
+    let i = 0u64
+    while i < count {
+        out.push(0u8)
+        i += 1
+    }
+    out
+}
+
+// 32-bit LCG state step (wrapping multiply/add expressed in u64).
+fn lcg_next(state: u32) -> u32 {
+    ((state.to_u64() * 1_664_525 + 1_013_904_223) & 0xFFFF_FFFF).to_u32()
+}
+
+test "length and distance code tables are consistent" {
+    // Length codes must be monotonically increasing and cover 3..=258.
+    let previous = 0u16
+    let length = MIN_MATCH
+    while length <= MAX_MATCH {
+        let (symbol, extra, value) = length_code(length)
+        let base = length_base_of(symbol)
+        assert base + value.to_u64() == length
+        assert extra <= 5
+        assert symbol <= 285
+        assert symbol >= previous
+        previous = symbol
+        length += 1
+    }
+    // Distance codes must cover powers-of-two boundaries up to 32 KiB.
+    let distances: [u64; 17] = [1, 2, 3, 4, 5, 6, 8, 16, 32, 64, 128, 256, 512, 1024, 4096, 16384, 32768]
+    for distance in distances {
+        let (symbol, extra, value) = distance_code(distance)
+        let base = distance_base_of(symbol)
+        assert base + value.to_u64() == distance
+        assert extra <= 13
+    }
+}
+
+// Base length of a length symbol (inverse of `length_code`).
+fn length_base_of(symbol: u16) -> u64 {
+    let length = MIN_MATCH
+    while length <= MAX_MATCH {
+        let code = length_code(length)
+        if code.0 == symbol {
+            return length - code.2.to_u64()
+        }
+        length += 1
+    }
+    assert false
+    0
+}
+
+// Base distance of a distance symbol (inverse of `distance_code`).
+fn distance_base_of(symbol: u16) -> u64 {
+    let distance = 1u64
+    while distance <= WINDOW_SIZE {
+        let code = distance_code(distance)
+        if code.0 == symbol {
+            return distance - code.2.to_u64()
+        }
+        distance += 1
+    }
+    assert false
+    0
+}
+
+test "zlib header is valid" {
+    let compressed = zlib_compress(b"hello hello hello")
+    assert compressed[0] == 0x78
+    assert ((compressed[0].to_u32() << 8) | compressed[1].to_u32()) % 31 == 0
+}
+
+test "repetitive and random inputs are deterministic" {
+    let pseudo_random = Vec.with_capacity(65_536)
+    let state = 0x1234_5678u32
+    let i = 0u64
+    while i < 65_536 {
+        state = lcg_next(state)
+        pseudo_random.push((state >> 24).to_u8())
+        i += 1
+    }
+    let first = zlib_compress(b"abcabcabcabcabcabc")
+    let second = zlib_compress(b"abcabcabcabcabcabc")
+    assert first == second
+    let empty_first = zlib_compress([])
+    let empty_second = zlib_compress([])
+    assert empty_first == empty_second
+    // Long zero runs (filtered PNG scanlines) compress to a handful of bytes.
+    let compressed = zlib_compress(zeros(1_920_600).view_of())
+    assert compressed.len() < 20_000
+}
+
+test "run encoder round trips through the inflater" {
+    let inputs: Vec<Vec<u8>> = [
+        [],
+        [7],
+        [0, 0],
+        [0, 0, 0],
+        [9; 258],
+        [5; 1_000],
+    ]
+    for input in inputs.view_of() {
+        let compressed = zlib_compress_runs(input.view_of())
+        match inflate_zlib(compressed.view_of()) {
+            .Ok(decoded) => assert decoded == input,
+            .Err(_) => assert false,
+        }
+    }
+}
+
+test "run encoder collapses long runs" {
+    let compressed = zlib_compress_runs(zeros(1_920_600).view_of())
+    assert compressed.len() < 20_000
+}
+
+test "inflate roundtrips empty and short inputs" {
+    let inputs: Vec<Vec<u8>> = [[], [97], [97, 98], [97, 98, 99]]
+    for input in inputs.view_of() {
+        let compressed = zlib_compress(input.view_of())
+        match inflate_zlib(compressed.view_of()) {
+            .Ok(decoded) => assert decoded == input,
+            .Err(_) => assert false,
+        }
+    }
+}
+
+test "inflate roundtrips repetitive and random inputs" {
+    let repetitive = Vec.with_capacity(20_000)
+    let index = 0u64
+    while index < 20_000 {
+        repetitive.push((index % 7).to_u8())
+        index += 1
+    }
+    let pseudo_random = Vec.with_capacity(65_536)
+    let state = 0x9E37_79B9u32
+    let i = 0u64
+    while i < 65_536 {
+        state = lcg_next(state)
+        pseudo_random.push((state >> 24).to_u8())
+        i += 1
+    }
+    let inputs: Vec<Vec<u8>> = [repetitive, pseudo_random]
+    for input in inputs.view_of() {
+        let compressed = zlib_compress(input.view_of())
+        match inflate_zlib(compressed.view_of()) {
+            .Ok(decoded) => assert decoded == input,
+            .Err(_) => assert false,
+        }
+    }
+}
+
+test "inflate rejects corrupted adler and truncated stream" {
+    let compressed = zlib_compress(b"hello")
+    let last = compressed.len() - 1
+    compressed[last] = compressed[last] ^ 0xFF
+    assert inflate_zlib(compressed.view_of()) is .Err(_)
+    let truncated = Vec.with_capacity(4)
+    truncated.push(compressed[0])
+    truncated.push(compressed[1])
+    truncated.push(compressed[2])
+    truncated.push(compressed[3])
+    assert inflate_zlib(truncated.view_of()) is .Err(_)
+}

@@ -1,0 +1,266 @@
+namespace cruor_browser
+
+// Accessibility snapshot, JSON serialization and deterministic Tab order.
+// Ported from crates/browser/src/a11y/snapshot.rs.
+
+// A serializable accessibility node with identity and tree relationships (#1516).
+@derive(Eq)
+pub struct SnapshotNode {
+    // DOM node id (stable within the document snapshot).
+    pub id: cruor_core.NodeId,
+    // Parent snapshot node, if it is also exposed.
+    pub parent: Option<cruor_core.NodeId>,
+    pub role: str,
+    pub name: str,
+    pub disabled: bool,
+    pub hidden: bool,
+    // Whether the node is reachable by keyboard Tab traversal.
+    pub focusable: bool,
+    // Checkbox/radio state from `checked` or `aria-checked`.
+    pub checked: Option<bool>,
+    // Toggle-button state from `aria-pressed`.
+    pub pressed: Option<bool>,
+    // Disclosure state from `aria-expanded`.
+    pub expanded: Option<bool>,
+    // Heading level (h1..h6) or `aria-level`.
+    pub level: Option<u8>,
+    // Current control value (`value` attribute or `aria-valuetext`).
+    pub value: Option<str>,
+    // ARIA live-region politeness; `None` when the node is not a live region.
+    pub live: Option<LivePoliteness>,
+    // Accessible description resolved from `aria-describedby`.
+    pub description: str,
+}
+
+// Builds a complete accessibility snapshot: visible, role-bearing nodes in
+// document order with parent links and focusability. Hidden subtrees and
+// closed dialogs are excluded (#1516).
+pub fn snapshot(
+    document: cruor_core.Document,
+    root: cruor_core.NodeId,
+) -> Vec<SnapshotNode> {
+    let focusable = Set.new<cruor_core.NodeId>()
+    for id in focus_order(document, root) {
+        focusable.insert(id)
+    }
+    let scope = top_modal_dialog(document, root)
+    let out: Vec<SnapshotNode> = []
+    // Walk the same subtree `collect()` uses (modal dialog when one is open).
+    let walk_root = match scope {
+        .Some(modal) => modal,
+        .None => root,
+    }
+    // Map from DOM id to its nearest exposed ancestor by walking the DOM parent chain.
+    for node in document.descendants_inclusive(walk_root) {
+        if is_hidden(document, node) || is_closed_dialog(document, node) {
+            continue
+        }
+        let role_text = match role(document, node) {
+            .Some(role) => role,
+            .None => continue,
+        }
+        let parent: Option<cruor_core.NodeId> = Option.None
+        let current = match document.try_node(node) {
+            .Some(n) => n.parent,
+            .None => Option.None,
+        }
+        while current is .Some(id) {
+            if exposed_contains(out, id) {
+                parent = Option.Some(id)
+                break
+            }
+            current = match document.try_node(id) {
+                .Some(n) => n.parent,
+                .None => Option.None,
+            }
+        }
+        let live = live_politeness(document, node, role_text.clone())
+        out.push(SnapshotNode {
+            id: node,
+            parent,
+            role: role_text,
+            name: name(document, node),
+            disabled: is_disabled(document, node),
+            hidden: false,
+            focusable: focusable.contains(node),
+            checked: bool_attr(document, node, ["aria-checked", "checked"]),
+            pressed: bool_attr(document, node, ["aria-pressed"]),
+            expanded: bool_attr(document, node, ["aria-expanded"]),
+            level: heading_level(document, node),
+            value: match attribute(document, node, "value") {
+                .Some(value) => Option.Some(value),
+                .None => attribute(document, node, "aria-valuetext"),
+            },
+            live,
+            description: description(document, node),
+        })
+    }
+    out
+}
+
+fn exposed_contains(nodes: Vec<SnapshotNode>, id: cruor_core.NodeId) -> bool {
+    for exposed in nodes {
+        if exposed.id == id {
+            return true
+        }
+    }
+    false
+}
+
+fn bool_attr(
+    document: cruor_core.Document,
+    node: cruor_core.NodeId,
+    names: [str],
+) -> Option<bool> {
+    for name in names {
+        if attribute(document, node, name) is .Some(value) {
+            // A bare boolean attribute (`<input checked>`) has an empty value and means true.
+            return Option.Some(value == "" || std.text.eq_ignore_ascii_case(value, "true"))
+        }
+    }
+    Option.None
+}
+
+fn heading_level(document: cruor_core.Document, node: cruor_core.NodeId) -> Option<u8> {
+    if attribute(document, node, "aria-level") is .Some(value) {
+        match (try std.num.parse_u64(value)) {
+            .Ok(level) => return Option.Some(level.to_u8()),
+            .Err(_) => {}
+        }
+    }
+    let tag = document.try_node(node)?.as_element()?.local_name.clone()
+    match tag {
+        "h1" => Option.Some(1),
+        "h2" => Option.Some(2),
+        "h3" => Option.Some(3),
+        "h4" => Option.Some(4),
+        "h5" => Option.Some(5),
+        "h6" => Option.Some(6),
+        _ => Option.None,
+    }
+}
+
+// Serializes a snapshot to JSON (no external crate): an array of nodes with
+// their identity, parent, role, name and states.
+pub fn serialize(document: cruor_core.Document, root: cruor_core.NodeId) -> str {
+    let nodes = snapshot(document, root)
+    let json = "["
+    let index: u64 = 0
+    for node in nodes {
+        if index > 0 {
+            json.push(",")
+        }
+        let parent = match node.parent {
+            .Some(id) => cruor_core.NodeId.get(id),
+            .None => 0,
+        }
+        json.push("{\"id\":")
+        json.push_u64(cruor_core.NodeId.get(node.id))
+        json.push(",\"parent\":")
+        json.push_u64(parent.to_u64())
+        json.push(",\"role\":\"")
+        json.push(escape_json(node.role))
+        json.push("\",\"name\":\"")
+        json.push(escape_json(node.name))
+        json.push("\",\"disabled\":")
+        json.push(if node.disabled { "true" } else { "false" })
+        json.push(",\"hidden\":")
+        json.push(if node.hidden { "true" } else { "false" })
+        json.push(",\"focusable\":")
+        json.push(if node.focusable { "true" } else { "false" })
+        json.push("}")
+        index += 1
+    }
+    json.push("]")
+    json
+}
+
+// Escapes a JSON string body: quotes, backslash, the short escapes and every
+// C0 control. RFC 8259 §7 forbids raw U+0000..U+001F.
+pub fn escape_json(value: str) -> str {
+    let out = ""
+    for ch in value.chars() {
+        let c: u32 = ch
+        if c == 34 {
+            out.push("\\\"")
+        } else if c == 92 {
+            out.push("\\\\")
+        } else if c == 10 {
+            out.push("\\n")
+        } else if c == 13 {
+            out.push("\\r")
+        } else if c == 9 {
+            out.push("\\t")
+        } else if c < 0x20 {
+            out.push("\\u")
+            push_hex4(mut out, c)
+        } else {
+            std.text.push_scalar(mut out, c)
+        }
+    }
+    out
+}
+
+// Deterministic Tab order: focusable, enabled, visible elements with a role,
+// in document order (`tabindex` is only used through its presence; negative
+// values are skipped). An open modal `<dialog>` traps focus.
+pub fn focus_order(
+    document: cruor_core.Document,
+    root: cruor_core.NodeId,
+) -> Vec<cruor_core.NodeId> {
+    let out: Vec<cruor_core.NodeId> = []
+    let scope = match top_modal_dialog(document, root) {
+        .Some(modal) => modal,
+        .None => root,
+    }
+    for node in document.descendants(scope) {
+        if is_hidden(document, node) || is_disabled(document, node) {
+            continue
+        }
+        let role_text = match role(document, node) {
+            .Some(role) => role,
+            .None => continue,
+        }
+        let focusable = match role_text {
+            "link" | "button" | "textbox" | "searchbox" | "checkbox" | "radio"
+            | "combobox" | "listbox" => true,
+            _ => false,
+        }
+        if !focusable {
+            continue
+        }
+        if attribute(document, node, "tabindex") is .Some(value)
+            && value.trim().starts_with("-")
+        {
+            continue
+        }
+        out.push(node)
+    }
+    out
+}
+
+// Resolves `aria-live` with the implicit politeness of alert/status/log roles.
+fn live_politeness(
+    document: cruor_core.Document,
+    node: cruor_core.NodeId,
+    role_text: str,
+) -> Option<LivePoliteness> {
+    if attribute(document, node, "aria-live") is .Some(value) {
+        let trimmed = value.trim()
+        if std.text.eq_ignore_ascii_case(trimmed, "off") {
+            return Option.Some(LivePoliteness.Off)
+        }
+        if std.text.eq_ignore_ascii_case(trimmed, "polite") {
+            return Option.Some(LivePoliteness.Polite)
+        }
+        if std.text.eq_ignore_ascii_case(trimmed, "assertive") {
+            return Option.Some(LivePoliteness.Assertive)
+        }
+        return Option.None
+    }
+    match role_text {
+        "alert" => Option.Some(LivePoliteness.Assertive),
+        "status" | "log" => Option.Some(LivePoliteness.Polite),
+        _ => Option.None,
+    }
+}

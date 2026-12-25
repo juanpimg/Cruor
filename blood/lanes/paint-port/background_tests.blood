@@ -1,0 +1,189 @@
+namespace cruor_paint
+
+// Ports crates/paint/src/background/tests.rs: 14 tests of the pure tiling
+// planner (cap termination, visible-window truncation, space/round maths,
+// sizing and origin/clip box selection).
+
+fn padding(width: f32, height: f32) -> Rect {
+    Rect.new(0.0, 0.0, width, height)
+}
+
+test "round with a sub pixel tile terminates" {
+    // `positioning_length / tile` is infinite for a 1e-38 px tile; the repeat
+    // count used to saturate u64 and the zero-size tiles never intersected.
+    let result = plan_axis(0.0, 100.0, 0.0, 100.0, Length.Px(0.0), 1e-38, BackgroundRepeatAxis.Round, 64)
+    let tile = result.0
+    let origins = result.1
+    assert tile.is_finite()
+    assert origins.len() <= 64
+}
+
+test "space with a sub pixel tile terminates" {
+    // The origin is far outside the clip on purpose: with an intersecting
+    // origin the old loop stopped at `origins.len() == limit`, hiding the hang.
+    let result = plan_axis(1e6, 100.0, 0.0, 100.0, Length.Px(0.0), 1e-38, BackgroundRepeatAxis.Space, 64)
+    let origins = result.1
+    assert origins.is_empty()
+}
+
+test "round truncation starts at the clip" {
+    // The clip is far from the positioning origin: the first `limit` tile
+    // indices do not intersect it, so the window must start at index 4500.
+    let result = plan_axis(0.0, 100.0, 90.0, 10.0, Length.Px(0.0), 0.02, BackgroundRepeatAxis.Round, 10)
+    let tile = result.0
+    let origins = result.1
+    assert (tile - 0.02).abs() < 1e-6
+    assert origins.len() == 10
+    assert (origins[0] - 90.0).abs() < 1e-3
+}
+
+test "space truncation starts at the clip" {
+    let result = plan_axis(0.0, 100.0, 90.0, 10.0, Length.Px(0.0), 1.0, BackgroundRepeatAxis.Space, 8)
+    let origins = result.1
+    assert !origins.is_empty()
+    assert origins[0] >= 89.0
+}
+
+test "round with a finite count over the limit still paints" {
+    // 100 / 0.02 = 5,000 tiles > limit: the tiles that fit the cap must still
+    // be emitted (an earlier guard dropped every tile whenever count > limit).
+    let result = plan_axis(0.0, 100.0, 0.0, 100.0, Length.Px(0.0), 0.02, BackgroundRepeatAxis.Round, 10)
+    let tile = result.0
+    let origins = result.1
+    assert (tile - 0.02).abs() < 1e-6
+    assert origins.len() == 10
+}
+
+test "round on the second axis keeps tiles after the first consumes the budget" {
+    // 800x600 with a 10x10 image: x uses 80 tiles, leaving a y limit of 51 of
+    // its 60 tiles. The y axis must still paint 51 rows (it used to return none).
+    let repeat = BackgroundRepeat { x: .Round, y: .Round }
+    let tiles = background_tiles(
+        padding(800.0, 600.0),
+        (10, 10),
+        repeat,
+        BackgroundSize.Auto,
+        BackgroundPosition.parse("0 0", 10.0, 10.0) ?? BackgroundPosition.ZERO,
+    )
+    assert tiles.len() == 80 * 51
+}
+
+test "repeat with huge offsets does not overflow" {
+    let result = plan_axis(1e38, 100.0, 0.0, 100.0, Length.Px(1e38), 1.0, BackgroundRepeatAxis.Repeat, 64)
+    let tile = result.0
+    let origins = result.1
+    assert tile.is_finite()
+    assert origins.len() <= 64
+}
+
+test "no repeat centered" {
+    let tiles = background_tiles(
+        padding(100.0, 50.0),
+        (16, 16),
+        BackgroundRepeat.NO_REPEAT,
+        BackgroundSize.Auto,
+        BackgroundPosition.parse("center", 16.0, 16.0) ?? BackgroundPosition.ZERO,
+    )
+    assert tiles == [Rect.new(42.0, 17.0, 16.0, 16.0)]
+}
+
+test "cover and contain preserve aspect ratio" {
+    let cover = background_tiles(
+        padding(100.0, 50.0),
+        (20, 20),
+        BackgroundRepeat.NO_REPEAT,
+        BackgroundSize.Cover,
+        BackgroundPosition.parse("center", 16.0, 16.0) ?? BackgroundPosition.ZERO,
+    )
+    assert cover == [Rect.new(0.0, -25.0, 100.0, 100.0)]
+    let contain = background_tiles(
+        padding(100.0, 50.0),
+        (20, 20),
+        BackgroundRepeat.NO_REPEAT,
+        BackgroundSize.Contain,
+        BackgroundPosition.parse("center", 16.0, 16.0) ?? BackgroundPosition.ZERO,
+    )
+    assert contain == [Rect.new(25.0, 0.0, 50.0, 50.0)]
+}
+
+test "repeat axis counts" {
+    let both = background_tiles(
+        padding(12.0, 12.0),
+        (4, 4),
+        BackgroundRepeat.REPEAT,
+        BackgroundSize.Auto,
+        BackgroundPosition.ZERO,
+    )
+    assert both.len() == 9
+    let x_only = background_tiles(
+        padding(12.0, 12.0),
+        (4, 4),
+        BackgroundRepeat.parse("repeat-x") ?? BackgroundRepeat.REPEAT,
+        BackgroundSize.Auto,
+        BackgroundPosition.ZERO,
+    )
+    assert x_only.len() == 3
+    for tile in x_only {
+        assert tile.y == 0.0
+    }
+}
+
+test "explicit sizes and positions" {
+    let half = background_tiles(
+        padding(100.0, 50.0),
+        (20, 20),
+        BackgroundRepeat.NO_REPEAT,
+        BackgroundSize.parse("50%", 16.0, 16.0) ?? BackgroundSize.Auto,
+        BackgroundPosition.parse("50%", 16.0, 16.0) ?? BackgroundPosition.ZERO,
+    )
+    assert half == [Rect.new(25.0, 12.5, 50.0, 25.0)]
+    let px = background_tiles(
+        padding(100.0, 50.0),
+        (20, 20),
+        BackgroundRepeat.NO_REPEAT,
+        BackgroundSize.parse("100px 10px", 16.0, 16.0) ?? BackgroundSize.Auto,
+        BackgroundPosition.parse("10px 0", 16.0, 16.0) ?? BackgroundPosition.ZERO,
+    )
+    assert px == [Rect.new(10.0, 0.0, 100.0, 10.0)]
+}
+
+test "space distributes equal gaps" {
+    // 10px tile in a 45px area: 4 tiles, 3 gaps of (45-40)/3.
+    let tiles = background_tiles(
+        padding(45.0, 10.0),
+        (10, 10),
+        BackgroundRepeat.parse("space") ?? BackgroundRepeat.SPACE,
+        BackgroundSize.Auto,
+        BackgroundPosition.ZERO,
+    )
+    assert tiles.len() == 4
+    assert tiles[0].x == 0.0
+    assert tiles[1].x == 10.0 + 5.0 / 3.0
+    assert (tiles[3].x + tiles[3].width - 45.0).abs() < 1e-4
+}
+
+test "round scales tile to fit" {
+    // 10px tile in a 45px area => round(4.5) = 5 tiles of 9px.
+    let tiles = background_tiles(
+        padding(45.0, 10.0),
+        (10, 10),
+        BackgroundRepeat.parse("round") ?? BackgroundRepeat.ROUND,
+        BackgroundSize.Auto,
+        BackgroundPosition.ZERO,
+    )
+    assert tiles.len() == 5
+    assert (tiles[0].width - 9.0).abs() < 1e-4
+    assert (tiles[4].x + tiles[4].width - 45.0).abs() < 1e-4
+}
+
+test "origin box selects positioning area" {
+    let border = Rect.new(0.0, 0.0, 100.0, 50.0)
+    let padding_box = Rect.new(5.0, 5.0, 90.0, 40.0)
+    let content = Rect.new(10.0, 10.0, 80.0, 30.0)
+    assert background_origin_rect(BackgroundOrigin.ContentBox, border, padding_box, content)
+        == content
+    assert background_clip_rect(BackgroundClip.PaddingBox, border, padding_box, content)
+        == padding_box
+    // `background-clip: text` falls back to the border box.
+    assert background_clip_rect(BackgroundClip.Text, border, padding_box, content) == border
+}

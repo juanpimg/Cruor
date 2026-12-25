@@ -1,0 +1,203 @@
+namespace cruor_render
+
+// Viewport-first ranking for the `<img>` budget.
+// Ported from crates/render/src/images/priority.rs.
+//
+// ImageLimits.max_images bounds how many image references a page may load,
+// so a page that declares more has to lose some. Document order is a bad
+// tie-breaker: a hero image can sit behind a long offscreen list, a fixed
+// header can be the last child of <body>, and flex/grid reordering puts boxes
+// on screen in an order the parser never saw (CSS 2.2 §9.5.1, CSS Grid 1
+// §7.3). A candidate is ranked by the distance between its laid-out box and
+// the viewport (CSS 2.2 §9.9): intersecting boxes first, then the nearest
+// ones, mirroring the viewport-expanded band a browser uses for lazy images
+// (WHATWG HTML §4.8.4.3.6). The ranking is a total order: document order
+// breaks every remaining tie, which keeps the loaded set deterministic.
+
+// Where an image candidate stands relative to the viewport; lower sorts first.
+// `class` is 0 for a box intersecting the viewport, 1 for a box laid out
+// outside it and 2 for a candidate without a box. Then the gap in whole CSS
+// pixels, then the document index, so no two candidates compare equal.
+//
+// The oracle uses the tuple alias `RankKey = (u8, u32, u32)` and relies on
+// Rust's lexicographic tuple ordering; Blood has no ordering on tuples, so
+// this is a named struct with an explicit `before` (NOTES.md).
+@derive(Eq)
+pub struct RankKey {
+    pub class: u8,
+    pub pixels: u32,
+    pub doc_index: u32,
+}
+
+// Lexicographic order of the oracle's tuple.
+pub fn RankKey.before(a: RankKey, b: RankKey) -> bool {
+    if a.class != b.class {
+        return a.class < b.class
+    }
+    if a.pixels != b.pixels {
+        return a.pixels < b.pixels
+    }
+    a.doc_index < b.doc_index
+}
+
+// Ranks one candidate by the distance from `rect` to `viewport`.
+pub fn rank(doc_index: u32, rect: Option<Rect>, viewport: Rect) -> RankKey {
+    let rect = match rect {
+        .Some(value) => value,
+        .None => return RankKey { class: 2, pixels: 0, doc_index },
+    }
+    let dy = axis_distance(
+        rect.y,
+        rect.y + rect.height,
+        viewport.y,
+        viewport.y + viewport.height,
+    )
+    let dx = axis_distance(
+        rect.x,
+        rect.x + rect.width,
+        viewport.x,
+        viewport.x + viewport.width,
+    )
+    let class: u8 = if dy > 0.0 || dx > 0.0 { 1 } else { 0 }
+    RankKey { class, pixels: quantize_pixels(hypot_f32(dy, dx)), doc_index }
+}
+
+// Distance between a [start, end] interval and another one, 0 when they overlap.
+fn axis_distance(start: f32, end: f32, view_start: f32, view_end: f32) -> f32 {
+    if !start.is_finite() || !end.is_finite() {
+        return F32_MAX
+    }
+    if end < view_start {
+        view_start - end
+    } else if start > view_end {
+        start - view_end
+    } else {
+        0.0
+    }
+}
+
+const F32_MAX: f32 = 3.4028235e38
+
+// Quantises a pixel distance for the rank key. Non-finite geometry sorts last.
+fn quantize_pixels(distance: f32) -> u32 {
+    if !distance.is_finite() {
+        return U32_MAX
+    }
+    let clamped = std.f32.clamp(distance.ceil(), 0.0, U32_MAX_AS_F32)
+    clamped.to_u32()
+}
+
+const U32_MAX: u32 = 4294967295
+const U32_MAX_AS_F32: f32 = 4294967295.0
+
+// Width of the band around the viewport in which an <img> is decoded, in
+// screens: two screens is the conservative end of the scroll margin browsers
+// use for lazy images (WHATWG HTML §4.8.4.3.6), measured on the height axis.
+pub const IMAGE_BAND_SCREENS: f32 = 2.0
+
+// Band width in CSS pixels for `viewport`: IMAGE_BAND_SCREENS screens per side.
+pub fn band_margin(viewport: Rect) -> f32 {
+    IMAGE_BAND_SCREENS * viewport.height
+}
+
+// Whether `rect` reaches into the band `margin` CSS pixels wide around
+// `viewport`. A candidate without a box, or with non-finite geometry, is
+// always inside: nothing proves it offscreen, and dropping an unmeasurable
+// reference would show a placeholder the reader can see.
+pub fn within_band(rect: Option<Rect>, viewport: Rect, margin: f32) -> bool {
+    let rect = match rect {
+        .Some(value) => value,
+        .None => return true,
+    }
+    let measurable = rect.x.is_finite()
+        && rect.y.is_finite()
+        && rect.width.is_finite()
+        && rect.height.is_finite()
+        && margin.is_finite()
+    if !measurable || margin < 0.0 {
+        return true
+    }
+    let dx = axis_distance(
+        rect.x,
+        rect.x + rect.width,
+        viewport.x - margin,
+        viewport.x + viewport.width + margin,
+    )
+    let dy = axis_distance(
+        rect.y,
+        rect.y + rect.height,
+        viewport.y - margin,
+        viewport.y + viewport.height + margin,
+    )
+    dx == 0.0 && dy == 0.0
+}
+
+// Collects the content rect of every laid-out box whose node is in `wanted`.
+// The walk is iterative; boxes with no NodeId (anonymous blocks, line boxes,
+// text fragments) are skipped. An <img> that appears more than once keeps its
+// first box, which is the one paint draws.
+pub fn laid_out_rects(root: LayoutBox, wanted: Set<NodeId>) -> Map<NodeId, Rect> {
+    let rects = Map.new<NodeId, Rect>()
+    let stack: Vec<LayoutBox> = [root.clone()]
+    while !stack.is_empty() {
+        let layout_box = match (try stack.pop()) {
+            .Ok(value) => value,
+            // The stack just became empty: the walk is done.
+            .Err(_) => return rects,
+        }
+        match LayoutBox.node_id(layout_box.clone()) {
+            .Some(node) => {
+                if wanted.contains(node) && !rects.contains(node) {
+                    rects.insert(node, layout_box.content)
+                }
+            }
+            .None => {}
+        }
+        for i in 0..layout_box.children.len() {
+            stack.push(layout_box.children[i].clone())
+        }
+    }
+    rects
+}
+
+// Square root by Newton iteration after scaling into [1, 4): the same
+// arithmetic-only stand-in svg-port uses (the corpus has no `f32::sqrt`).
+fn sqrt_f32(x: f32) -> f32 {
+    if !(x > 0.0) || !x.is_finite() {
+        return 0.0
+    }
+    let scaled = x
+    let exponent: i64 = 0
+    while scaled >= 4.0 {
+        scaled = scaled / 4.0
+        exponent += 1
+    }
+    while scaled < 1.0 {
+        scaled = scaled * 4.0
+        exponent -= 1
+    }
+    let guess = scaled
+    for _ in 0..8 {
+        guess = 0.5 * (guess + scaled / guess)
+    }
+    let factor: f32 = 1.0
+    let remaining: i64 = exponent
+    if remaining >= 0 {
+        let i: i64 = 0
+        while i < remaining {
+            factor = factor * 2.0
+            i += 1
+        }
+    } else {
+        let i: i64 = 0
+        while i < 0 - remaining {
+            factor = factor / 2.0
+            i += 1
+        }
+    }
+    guess * factor
+}
+
+fn hypot_f32(x: f32, y: f32) -> f32 {
+    sqrt_f32(x * x + y * y)
+}

@@ -1,0 +1,89 @@
+namespace cruor_layout
+
+// Layout differences that only quirks-mode documents depend on.
+// Ported from crates/layout/src/quirks.rs.
+//
+// In quirks mode Chrome ignores the top margin that the first in-flow block of
+// the body would collapse out of the page (the table-based browsers the mode
+// emulates did not apply it). In standards mode the same document is shifted
+// down by that margin. The body's own margin is part of the page margin and
+// stays; only the collapsed-out descendant chain is zeroed.
+//
+// Blood redesign (see NOTES.md): the Rust oracle walks a recursive
+// `LayoutBox` tree and mutates style Arcs; this port works on the `BoxNode`
+// tree of box_tree.blood and returns a new tree.
+
+pub fn qk_establishes_bfc(b: BoxNode) -> bool {
+    match b.style {
+        .Some(st) => st.display == .Flex || st.display == .InlineBlock || st.position != .Static,
+        .None => false,
+    }
+}
+
+pub fn qk_in_flow(b: BoxNode) -> bool {
+    if b.is_float { return false }
+    match b.style {
+        .Some(st) => st.position != .Absolute,
+        .None => true,
+    }
+}
+
+// CSS 2.2 §8.3.1: the top margin is adjoining with the first in-flow block
+// child's top margin when no top padding/border separates them and the box
+// does not establish a BFC.
+pub fn qk_collapses_with_first_child(b: BoxNode) -> bool {
+    match b.style {
+        .Some(st) => st.padding.top == 0 && st.border.top == 0 && !qk_establishes_bfc(b),
+        .None => true,
+    }
+}
+
+fn qk_first_block_child_index(b: BoxNode) -> u64 {
+    for i in 0..b.children.len() {
+        let child = b.children[i].clone()
+        if (child.is_block() || child.is_block_level_replaced()) && qk_in_flow(child) {
+            return i
+        }
+    }
+    NO_BOX
+}
+
+fn qk_zero_top_margin(b: BoxNode) -> BoxNode {
+    let out = b.clone()
+    match out.style {
+        .Some(st) => {
+            let st2 = st
+            st2.margin.top = 0
+            out.style = .Some(st2)
+        }
+        .None => {}
+    }
+    out
+}
+
+// Zeroes the top margin of `node` and of every descendant in its first-child
+// collapse chain.
+fn qk_zero_collapse_chain(node: BoxNode) -> BoxNode {
+    let out = qk_zero_top_margin(node)
+    if !qk_collapses_with_first_child(out) {
+        return out
+    }
+    let pos = qk_first_block_child_index(out)
+    if pos == NO_BOX { return out }
+    let child = qk_zero_collapse_chain(out.children[pos].clone())
+    out.children[pos] = child
+    out
+}
+
+// The Rust entry point takes the root element box and finds the body; this
+// port takes the body box directly. `quirks` is `Document.quirks_mode ==
+// Quirks` (the Blood Dom does not expose its quirks mode yet).
+pub fn drop_first_block_top_margin(quirks: bool, body: BoxNode) -> BoxNode {
+    if !quirks { return body.clone() }
+    let pos = qk_first_block_child_index(body)
+    if pos == NO_BOX { return body.clone() }
+    let out = body.clone()
+    let child = qk_zero_collapse_chain(out.children[pos].clone())
+    out.children[pos] = child
+    out
+}

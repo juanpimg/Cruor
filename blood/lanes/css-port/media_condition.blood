@@ -1,0 +1,348 @@
+namespace cruor_css
+
+// CSS Media Queries Level 3/4: condition and feature parsing.
+// Ported from crates/css/src/media/chunk2.rs.
+//
+// The `calc()` branch of `parse_length_value` needs the calc/properties
+// modules and is completed with them (NOTES.md); plain length units, zero,
+// and resolution values are complete.
+
+// Comparison operator of a media feature, from range syntax or a colon.
+@derive(Copy, Eq)
+pub enum RangeOp {
+    Exact,
+    Min,
+    Max,
+    Gt,
+    Lt,
+}
+
+// Parses a `<media-condition>`: `not <group>` or `<group> (('and'|'or') <group>)*`.
+pub fn parse_condition(mut parser: MediaParser, depth: u64) -> Option<MediaCondition> {
+    if depth > MAX_MEDIA_NESTING {
+        return .None
+    }
+    if parser.peek_ident_is("not") {
+        parser.pos += 1
+        let inner = parse_condition_group(mut parser, depth)?
+        return .Some(.Not(Box.new(inner)))
+    }
+    let first = parse_condition_group(mut parser, depth)?
+    let using_and = parser.peek_ident_is("and")
+    let using_or = parser.peek_ident_is("or")
+    if using_and {
+        let condition = first
+        while parser.peek_ident_is("and") {
+            parser.pos += 1
+            let right = parse_condition_group(mut parser, depth)?
+            condition = .And(Box.new(condition), Box.new(right))
+        }
+        .Some(condition)
+    } else if using_or {
+        let condition = first
+        while parser.peek_ident_is("or") {
+            parser.pos += 1
+            let right = parse_condition_group(mut parser, depth)?
+            condition = .Or(Box.new(condition), Box.new(right))
+        }
+        .Some(condition)
+    } else {
+        .Some(first)
+    }
+}
+
+// Parses a parenthesized condition group or feature.
+pub fn parse_condition_group(mut parser: MediaParser, depth: u64) -> Option<MediaCondition> {
+    if !cp_is(match parser.peek() { .Some(t) => match t { .LeftParen => .Some('('), _ => .None }, .None => .None }, '(') {
+        return .None
+    }
+    parser.pos += 1
+    let next_is_group = match parser.peek() {
+        .Some(.LeftParen) => true,
+        _ => parser.peek_ident_is("not"),
+    }
+    let inner = if next_is_group {
+        parse_condition(mut parser, depth + 1)?
+    } else {
+        parse_feature(mut parser)?
+    }
+    let closed = match parser.peek() {
+        .Some(.RightParen) => true,
+        _ => false,
+    }
+    if !closed {
+        return .None
+    }
+    parser.pos += 1
+    .Some(inner)
+}
+
+// Parses a single feature inside parentheses, e.g. `min-width: 600px`.
+pub fn parse_feature(mut parser: MediaParser) -> Option<MediaCondition> {
+    let name = to_ascii_lowercase(parser.peek_ident()?)
+    parser.pos += 1
+
+    // Collect every token up to the feature's closing ')'. Nested calc()/group
+    // parentheses must be consumed too, so track depth: a Function token or a
+    // LeftParen opens a group, a RightParen closes one.
+    let value_tokens: Vec<CssToken> = []
+    let depth: u64 = 0
+    while parser.peek() is .Some(token) {
+        match token {
+            .RightParen if depth == 0 => break,
+            .RightParen => {
+                depth -= 1
+                value_tokens.push(token)
+                parser.pos += 1
+            }
+            .Function(_) | .LeftParen => {
+                depth += 1
+                value_tokens.push(token)
+                parser.pos += 1
+            }
+            _ => {
+                value_tokens.push(token)
+                parser.pos += 1
+            }
+        }
+    }
+
+    // Determine operator and the value slice that follows it.
+    let op: RangeOp = .Exact
+    let value_start: u64 = 0
+    if value_tokens.len() > 0 {
+        match value_tokens[0] {
+            .Colon => {
+                op = .Exact
+                value_start = 1
+            }
+            .Delim(c) if c == '>' => {
+                if value_tokens.len() > 1 && match value_tokens[1] { .Delim(e) => e == '=', _ => false } {
+                    op = .Min
+                    value_start = 2
+                } else {
+                    op = .Gt
+                    value_start = 1
+                }
+            }
+            .Delim(c) if c == '<' => {
+                if value_tokens.len() > 1 && match value_tokens[1] { .Delim(e) => e == '=', _ => false } {
+                    op = .Max
+                    value_start = 2
+                } else {
+                    op = .Lt
+                    value_start = 1
+                }
+            }
+            _ => {
+                op = .Exact
+                value_start = 0
+            }
+        }
+    }
+
+    // Range syntax only applies to the width/height/resolution features.
+    if op != .Exact && name != "width" && name != "height" && name != "resolution" {
+        return .None
+    }
+
+    let feature: MediaFeature = if name == "min-width" {
+        .MinWidth(parse_length_value(value_tokens[value_start..])?)
+    } else if name == "max-width" {
+        .MaxWidth(parse_length_value(value_tokens[value_start..])?)
+    } else if name == "width" {
+        match op {
+            .Exact => .Width(parse_length_value(value_tokens[value_start..])?),
+            .Min => .MinWidth(parse_length_value(value_tokens[value_start..])?),
+            .Max => .MaxWidth(parse_length_value(value_tokens[value_start..])?),
+            .Gt => .WidthGreaterThan(parse_length_value(value_tokens[value_start..])?),
+            .Lt => .WidthLessThan(parse_length_value(value_tokens[value_start..])?),
+        }
+    } else if name == "min-height" {
+        .MinHeight(parse_length_value(value_tokens[value_start..])?)
+    } else if name == "max-height" {
+        .MaxHeight(parse_length_value(value_tokens[value_start..])?)
+    } else if name == "height" {
+        match op {
+            .Exact => .Height(parse_length_value(value_tokens[value_start..])?),
+            .Min => .MinHeight(parse_length_value(value_tokens[value_start..])?),
+            .Max => .MaxHeight(parse_length_value(value_tokens[value_start..])?),
+            .Gt => .HeightGreaterThan(parse_length_value(value_tokens[value_start..])?),
+            .Lt => .HeightLessThan(parse_length_value(value_tokens[value_start..])?),
+        }
+    } else if name == "orientation" {
+        let value = to_ascii_lowercase(single_ident(value_tokens[value_start..])?)
+        if value == "portrait" {
+            .Orientation(.Portrait)
+        } else if value == "landscape" {
+            .Orientation(.Landscape)
+        } else {
+            return .None
+        }
+    } else if name == "prefers-color-scheme" {
+        let value = to_ascii_lowercase(single_ident(value_tokens[value_start..])?)
+        if value == "light" {
+            .PrefersColorScheme(.Light)
+        } else if value == "dark" {
+            .PrefersColorScheme(.Dark)
+        } else {
+            // #1842: an invalid value makes the feature evaluate to false.
+            return .None
+        }
+    } else if name == "prefers-reduced-motion" {
+        let value = to_ascii_lowercase(single_ident(value_tokens[value_start..])?)
+        // Media Queries 5 section 5.4: `reduce | no-preference`; invalid values
+        // make the feature evaluate false (#2328).
+        if value == "reduce" {
+            .PrefersReducedMotion(true)
+        } else if value == "no-preference" {
+            .PrefersReducedMotion(false)
+        } else {
+            return .None
+        }
+    } else if name == "resolution" {
+        match op {
+            .Exact => .Resolution(parse_resolution_value(value_tokens[value_start..])?),
+            .Min => .MinResolution(parse_resolution_value(value_tokens[value_start..])?),
+            .Max => .MaxResolution(parse_resolution_value(value_tokens[value_start..])?),
+            .Gt => .MinResolution(parse_resolution_value(value_tokens[value_start..])?),
+            .Lt => .MaxResolution(parse_resolution_value(value_tokens[value_start..])?),
+        }
+    } else if name == "min-resolution" {
+        .MinResolution(parse_resolution_value(value_tokens[value_start..])?)
+    } else if name == "max-resolution" {
+        .MaxResolution(parse_resolution_value(value_tokens[value_start..])?)
+    } else {
+        // Syntactically valid but not modelled: evaluates to false.
+        .Unsupported
+    }
+    .Some(.Feature(feature))
+}
+
+// Extracts the single identifier of a feature value (`(orientation: landscape)`).
+pub fn single_ident(tokens: [CssToken]) -> Option<str> {
+    if tokens.len() != 1 {
+        return .None
+    }
+    match tokens[0] {
+        .Ident(name) => {
+            let n: view str = name
+            .Some(n.to_owned())
+        }
+        _ => .None,
+    }
+}
+
+// Converts a media feature length token to CSS pixels. `em`/`rem` are relative
+// to the initial 16px font size (Media Queries 4 section 1.3); a percentage
+// result is invalid in a media feature length.
+pub fn parse_length_value(tokens: [CssToken]) -> Option<f32> {
+    // `calc()`, `min()`, `max()` and `clamp()` arrive as a Function token plus
+    // its (nested) argument tokens. Re-serialize and evaluate them.
+    if tokens.len() > 0 && match tokens[0] { .Function(_) => true, _ => false } {
+        let text = serialize_tokens(tokens)
+        let context = CalcContext {
+            font_size: 16.0,
+            root_font_size: 16.0,
+            viewport_width: DEFAULT_VIEWPORT_WIDTH,
+            viewport_height: DEFAULT_VIEWPORT_HEIGHT,
+        }
+        let value = evaluate_calc(text, context)?
+        return if value.percent == 0.0 { .Some(value.px) } else { .None }
+    }
+    if tokens.len() != 1 {
+        return .None
+    }
+    match tokens[0] {
+        .Dimension { value, unit, .. } => {
+            let n = value.to_f32()
+            let u = to_ascii_lowercase(unit)
+            if u == "px" {
+                .Some(n)
+            } else if u == "em" || u == "rem" {
+                .Some(n * 16.0)
+            } else if u == "pt" {
+                .Some(n * 96.0 / 72.0)
+            } else if u == "pc" {
+                .Some(n * 16.0)
+            } else if u == "in" {
+                .Some(n * 96.0)
+            } else if u == "cm" {
+                .Some(n * 96.0 / 2.54)
+            } else if u == "mm" {
+                .Some(n * 96.0 / 25.4)
+            } else {
+                .None
+            }
+        }
+        .Number { value, .. } => if value == 0.0 { .Some(0.0) } else { .None },
+        _ => .None,
+    }
+}
+
+// Re-serializes a token slice into CSS text for the calc() evaluator.
+// Operators get surrounding spaces so the byte parser never mistakes a
+// following +/- for a numeric sign.
+pub fn serialize_tokens(tokens: [CssToken]) -> str {
+    let out: str = ""
+    for token in tokens {
+        match token {
+            .Ident(name) => out.push(name),
+            .Function(name) => {
+                out.push(name)
+                out.push("(")
+            }
+            .Dimension { value, unit, .. } => {
+                out.push(format_number(value))
+                out.push(unit)
+            }
+            .Number { value, .. } => out.push(format_number(value)),
+            .Percentage { value, .. } => {
+                out.push(format_number(value))
+                out.push("%")
+            }
+            .Delim(c) => {
+                out.push(" ")
+                std.text.push_scalar(mut out, c)
+                out.push(" ")
+            }
+            .LeftParen => out.push("("),
+            .RightParen => out.push(")"),
+            .Whitespace => out.push(" "),
+            _ => {}
+        }
+    }
+    out
+}
+
+// Parses a `<resolution>` media feature value into dppx.
+pub fn parse_resolution_value(tokens: [CssToken]) -> Option<f32> {
+    if tokens.len() != 1 {
+        return .None
+    }
+    let (number, unit): (f32, str) = match tokens[0] {
+        .Number { value: n, .. } => (n.to_f32(), ""),
+        .Dimension { value: n, unit: u, .. } => {
+            let uv: view str = u
+            (n.to_f32(), uv.to_owned())
+        }
+        _ => return .None,
+    }
+    if !number.is_finite() || number < 0.0 {
+        return .None
+    }
+    let u = to_ascii_lowercase(unit)
+    let dppx: f32 = if u == "" {
+        number
+    } else if u == "dppx" {
+        number
+    } else if u == "dpi" {
+        number / 96.0
+    } else if u == "dpcm" {
+        // 96 / 2.54 = 37.795275590551 dppx per dpcm (CSS Values 4 section 6.3).
+        number / 37.795_276
+    } else {
+        return .None
+    }
+    if dppx.is_finite() { .Some(dppx) } else { .None }
+}

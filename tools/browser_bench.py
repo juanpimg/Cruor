@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Rough same-machine load+render comparison: Megi vs Chrome vs Firefox.
+"""Rough same-machine load+render comparison: Cruor vs Chrome vs Firefox.
 
 Each browser is launched as its normal process and asked for a 1024x768 screenshot,
 so the wall time includes process startup. `about:blank` measures that startup
@@ -16,7 +16,7 @@ import tempfile
 import time
 
 REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-DEFAULT_MEGI = os.path.join(REPO, "target", "release", "render")
+DEFAULT_CRUOR = os.path.join(REPO, "target", "release", "render")
 DEFAULT_SITES = [
     "about:blank",
     "https://example.com",
@@ -54,15 +54,15 @@ def main():
     parser.add_argument("sites", nargs="*", default=DEFAULT_SITES)
     parser.add_argument("--reps", type=int, default=2)
     parser.add_argument("--blank-reps", type=int, default=3)
-    parser.add_argument("--megi", default=os.environ.get("MEGI_RENDER", DEFAULT_MEGI))
+    parser.add_argument("--cruor", default=os.environ.get("CRUOR_RENDER", DEFAULT_CRUOR))
     parser.add_argument("--timeout", type=int, default=120)
     args = parser.parse_args()
 
     chrome = shutil.which("google-chrome") or shutil.which("chromium")
     firefox = shutil.which("firefox")
-    if not os.path.exists(args.megi):
-        sys.exit(f"missing Megi binary: {args.megi} (build with cargo build --release -p megi-render)")
-    out = tempfile.mkdtemp(prefix="megi-browser-bench-")
+    if not os.path.exists(args.cruor):
+        sys.exit(f"missing Cruor binary: {args.cruor} (build with cargo build --release -p cruor-render)")
+    out = tempfile.mkdtemp(prefix="cruor-browser-bench-")
     profile = os.path.join(out, "chrome-profile")
     # Always warm the browser profile before the first target so the startup floor
     # is measured under the same conditions as the pages.
@@ -93,11 +93,11 @@ def main():
             url,
         ]
 
-    def megi_cmd(url, index):
+    def cruor_cmd(url, index):
         return [
-            args.megi,
+            args.cruor,
             url,
-            f"{out}/megi-{index}.png",
+            f"{out}/cruor-{index}.png",
             "--width",
             "1024",
             "--height",
@@ -106,14 +106,14 @@ def main():
         ]
 
     print(f"output: {out}")
-    print(f"{'site':38} {'chrome':>10} {'firefox':>10} {'megi':>10}")
+    print(f"{'site':38} {'chrome':>10} {'firefox':>10} {'cruor':>10}")
     blank = {}
     for site in args.sites:
         reps = args.blank_reps if site == "about:blank" else args.reps
         c = median_ms(lambda i: chrome_cmd(site, i), reps, args.timeout) if chrome else None
         f = median_ms(lambda i: firefox_cmd(site, i), reps, args.timeout) if firefox else None
         m = (
-            median_ms(lambda i: megi_cmd(site, i), reps, args.timeout)
+            median_ms(lambda i: cruor_cmd(site, i), reps, args.timeout)
             if site != "about:blank"
             else None
         )

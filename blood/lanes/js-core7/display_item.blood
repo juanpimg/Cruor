@@ -1,0 +1,193 @@
+namespace cruor_display
+
+// Painted display-list primitives: the atomic drawing commands.
+//
+// String payloads stay owned `str`; `Arc<T>` payloads become owned values
+// (Gradient, RgbaImage, Vec<TextMaskRun>) because Blood has no hidden
+// reference counts (NOTES.md).
+
+// One painted side of a CSS border box.
+@derive(Copy, Eq)
+pub struct BorderSide {
+    pub width: f32,
+    pub style: BorderStyle,
+    pub color: Color,
+}
+
+pub const BorderSide.NONE: BorderSide =
+    BorderSide { width: 0.0, style: BorderStyle.None, color: Color.TRANSPARENT }
+
+pub fn BorderSide.new(width: f32, style: BorderStyle, color: Color) -> BorderSide {
+    BorderSide { width, style, color }
+}
+
+// True when this side contributes pixels.
+pub fn BorderSide.is_visible(s: BorderSide) -> bool {
+    let paints = match s.style {
+        .None => false,
+        .Hidden => false,
+        _ => true,
+    }
+    s.width > 0.0 && s.width.is_finite() && s.color.a > 0 && paints
+}
+
+// Shape of a CSS list marker (CSS 2.2 §12.5).
+@derive(Copy, Eq)
+pub enum MarkerKind { Disc, Circle, Square }
+
+// One shaped text run participating in a `background-clip: text` glyph mask.
+@derive(Eq)
+pub struct TextMaskRun {
+    pub text: str,
+    pub rect: Rect,
+    pub font_size: f32,
+    pub font_family: str,
+    pub font_weight: u16,
+    pub font_italic: bool,
+    pub advance: f32,
+    pub baseline: f32,
+}
+
+// A single atomic painting instruction.
+@derive(Eq)
+pub enum DisplayItem {
+    SolidColor { rect: Rect, color: Color },
+    Border { rect: Rect, sides: [BorderSide; 4] },
+    Text {
+        text: str,
+        rect: Rect,
+        color: Color,
+        font_size: f32,
+        font_family: str,
+        font_weight: u16,
+        font_italic: bool,
+        advance: f32,
+        baseline: f32,
+        letter_spacing: f32,
+        word_spacing: f32,
+    },
+    RotatedText {
+        text: str,
+        rect: Rect,
+        color: Color,
+        font_size: f32,
+        font_family: str,
+        font_weight: u16,
+        font_italic: bool,
+        advance: f32,
+        baseline: f32,
+        letter_spacing: f32,
+        word_spacing: f32,
+    },
+    RotatedText180 {
+        text: str,
+        rect: Rect,
+        color: Color,
+        font_size: f32,
+        font_family: str,
+        font_weight: u16,
+        font_italic: bool,
+        advance: f32,
+        baseline: f32,
+        letter_spacing: f32,
+        word_spacing: f32,
+    },
+    TextDecoration { rect: Rect, color: Color },
+    Marker { rect: Rect, color: Color, kind: MarkerKind },
+    BackdropFilter { rect: Rect, filters: Vec<FilterFunction> },
+    EffectGroup {
+        rect: Rect,
+        filters: Vec<FilterFunction>,
+        blend: MixBlendMode,
+        items: Vec<DisplayItem>,
+    },
+    OpacityGroup { rect: Rect, opacity: f32, items: Vec<DisplayItem> },
+    Gradient { rect: Rect, gradient: Gradient },
+    Image { rect: Rect, image: RgbaImage },
+    RoundedRect { rect: Rect, radii: BorderRadii, color: Color },
+    RoundedBorder { rect: Rect, sides: [BorderSide; 4], radii: BorderRadii },
+    PushRoundedGroup { rect: Rect, radii: BorderRadii },
+    PopRoundedGroup,
+    BoxShadow { rect: Rect, radii: BorderRadii, shadow: BoxShadow },
+    TextShadow {
+        text: str,
+        rect: Rect,
+        color: Color,
+        font_size: f32,
+        font_family: str,
+        font_weight: u16,
+        font_italic: bool,
+        advance: f32,
+        baseline: f32,
+        offset_x: f32,
+        offset_y: f32,
+        blur: f32,
+    },
+    PushTextMaskGroup { rect: Rect, runs: Vec<TextMaskRun> },
+    PopTextMaskGroup,
+    PushMaskGroup { rect: Rect, mask: RgbaImage },
+    PopMaskGroup,
+    PushClip { rect: Rect },
+    PopClip,
+    PushTransform { matrix: [f32; 6] },
+    PopTransform,
+    PushSpatial { id: SpatialId },
+    PopSpatial,
+    PushClipNode { id: ClipId },
+    PopClipNode,
+}
+
+// Conservative bounds of the item, used for culling.
+pub fn DisplayItem.bounds(item: DisplayItem) -> Option<Rect> {
+    match item {
+        .SolidColor { rect, .. }
+        | .Border { rect, .. }
+        | .RoundedRect { rect, .. }
+        | .RoundedBorder { rect, .. }
+        | .PushRoundedGroup { rect, .. }
+        | .PushTextMaskGroup { rect, .. }
+        | .PushMaskGroup { rect, .. }
+        | .Text { rect, .. }
+        | .RotatedText { rect, .. }
+        | .RotatedText180 { rect, .. }
+        | .TextDecoration { rect, .. }
+        | .Marker { rect, .. }
+        | .Gradient { rect, .. }
+        | .Image { rect, .. }
+        | .OpacityGroup { rect, .. }
+        | .EffectGroup { rect, .. }
+        | .BackdropFilter { rect, .. } => .Some(rect),
+        .BoxShadow { rect, shadow, .. } => {
+            // The three-pass box blur reaches ~1.5 * blur and the rasterizer
+            // expands the shape by `spread` on every side (#1716, #2143).
+            let blur = shadow.blur.clamp(0.0, MAX_SHADOW_BLUR) * 1.5
+            let spread = shadow.spread.max(0.0)
+            .Some(Rect.new(
+                rect.x + shadow.offset_x.min(0.0) - blur - spread,
+                rect.y + shadow.offset_y.min(0.0) - blur - spread,
+                rect.width + shadow.offset_x.abs() + 2.0 * blur + 2.0 * spread,
+                rect.height + shadow.offset_y.abs() + 2.0 * blur + 2.0 * spread,
+            ))
+        }
+        .TextShadow { rect, offset_x, offset_y, blur, .. } => {
+            let blur = blur.clamp(0.0, MAX_SHADOW_BLUR) * 1.5
+            .Some(Rect.new(
+                rect.x + offset_x.min(0.0) - blur,
+                rect.y + offset_y.min(0.0) - blur,
+                rect.width + offset_x.abs() + 2.0 * blur,
+                rect.height + offset_y.abs() + 2.0 * blur,
+            ))
+        }
+        .PushClip { rect } => .Some(rect),
+        .PopClip
+        | .PopRoundedGroup
+        | .PopTextMaskGroup
+        | .PopMaskGroup
+        | .PushTransform { .. }
+        | .PopTransform
+        | .PushSpatial { .. }
+        | .PopSpatial
+        | .PushClipNode { .. }
+        | .PopClipNode => .None,
+    }
+}

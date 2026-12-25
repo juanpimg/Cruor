@@ -1,0 +1,238 @@
+namespace cruor_harness
+
+// POSIX-style path helpers over `str`.
+//
+// The oracle uses `std::path::{Path, PathBuf}`; Blood's `std.path` exposes
+// `join` only, and the harness also needs file names, extensions, stems,
+// parent directories, normalization and traversal rejection. Keeping these
+// as plain string operations makes the port independent of the host path
+// flavour (every fixture path in the harness is `/`-separated, even on
+// Windows, because html5lib/WPT manifests are written that way).
+
+pub const PATH_SEP: str = "/"
+
+// Joins two path pieces, avoiding a doubled separator.
+pub fn path_join(base: str, rel: str) -> str {
+    if base == "" {
+        return rel.clone()
+    }
+    if rel == "" {
+        return base.clone()
+    }
+    if base.ends_with("/") {
+        return "${base}${rel}"
+    }
+    "${base}/${rel}"
+}
+
+// Joins every piece in order.
+pub fn path_join_all(parts: Vec<str>) -> str {
+    let out = ""
+    for part in parts {
+        out = path_join(out, part)
+    }
+    out
+}
+
+// Index of the last `/`, or `path.len()` when there is none.
+fn path_last_sep(path: str) -> u64 {
+    let at = path.len()
+    let i: u64 = 0
+    while i < path.len() {
+        if path.byte(i) == 47 {
+            at = i
+        }
+        i += 1
+    }
+    at
+}
+
+// Final component of a path (`""` for a trailing slash).
+pub fn path_file_name(path: str) -> str {
+    let at = path_last_sep(path)
+    if at >= path.len() {
+        return path.clone()
+    }
+    path[at + 1..path.len()].clone()
+}
+
+// Directory containing `path` ("" when there is no separator, "/" at the
+// root). A trailing slash is ignored, like Rust's `Path::parent`.
+pub fn path_parent(path: str) -> str {
+    let trimmed = path_trim_trailing_sep(path)
+    let at = path_last_sep(trimmed)
+    if at >= trimmed.len() {
+        return "".clone()
+    }
+    if at == 0 {
+        return "/".clone()
+    }
+    trimmed[0..at].clone()
+}
+
+fn path_trim_trailing_sep(path: str) -> str {
+    let end = path.len()
+    while end > 1 && path.byte(end - 1) == 47 {
+        end -= 1
+    }
+    path[0..end].clone()
+}
+
+// Extension after the last `.` of the final component, or "".
+pub fn path_extension(path: str) -> str {
+    let name = path_file_name(path)
+    let dot = path_last_dot(name)
+    if dot >= name.len() {
+        return "".clone()
+    }
+    name[dot + 1..name.len()].clone()
+}
+
+// File name without its extension.
+pub fn path_stem(path: str) -> str {
+    let name = path_file_name(path)
+    let dot = path_last_dot(name)
+    if dot >= name.len() {
+        return name
+    }
+    name[0..dot].clone()
+}
+
+fn path_last_dot(name: str) -> u64 {
+    let at = name.len()
+    let i: u64 = 0
+    while i < name.len() {
+        if name.byte(i) == 46 {
+            at = i
+        }
+        i += 1
+    }
+    at
+}
+
+pub fn path_is_absolute(path: str) -> bool {
+    path.starts_with("/")
+}
+
+// True when any component is `..` (path traversal).
+pub fn path_has_parent_component(path: str) -> bool {
+    for part in path.split("/") {
+        if part == ".." {
+            return true
+        }
+    }
+    false
+}
+
+// Lexically removes `.` and `..` components (Rust `Path::components` fold).
+// Relative paths that climb above their start keep the leading `..` pieces.
+pub fn path_normalize(path: str) -> str {
+    let absolute = path.starts_with("/")
+    let parts: Vec<str> = []
+    for part in path.split("/") {
+        if part == "" || part == "." {
+            continue
+        }
+        if part == ".." {
+            match parts.try_pop() {
+                .Some(last) => {
+                    if last == ".." {
+                        parts.push("..".clone())
+                        if !absolute {
+                            parts.push("..".clone())
+                        }
+                    }
+                }
+                .None => {
+                    if !absolute {
+                        parts.push("..".clone())
+                    }
+                }
+            }
+            continue
+        }
+        parts.push(part.clone())
+    }
+    let body = std.text.join(parts, "/")
+    if absolute {
+        return "/${body}"
+    }
+    if body == "" {
+        return ".".clone()
+    }
+    body
+}
+
+// `path` relative to `base` when it is below it, else `Option.None`.
+pub fn path_relative_to(path: str, base: str) -> Option<str> {
+    if path == base {
+        return .Some("".clone())
+    }
+    if base.ends_with("/") {
+        if path.starts_with(base) {
+            return .Some(path[base.len()..path.len()].clone())
+        }
+        return .None
+    }
+    let prefix = "${base}/"
+    if path.starts_with(prefix) {
+        return .Some(path[prefix.len()..path.len()].clone())
+    }
+    .None
+}
+
+// True when `needle` occurs in `haystack` as a path component.
+pub fn path_contains_component(path: str, needle: str) -> bool {
+    for part in path.split("/") {
+        if part == needle {
+            return true
+        }
+    }
+    false
+}
+
+test "path_join avoids doubled separators" {
+    assert path_join("/a", "b") == "/a/b"
+    assert path_join("/a/", "b") == "/a/b"
+    assert path_join("", "b") == "b"
+    assert path_join("/a", "") == "/a"
+}
+
+test "path_file_name_parent_extension_stem" {
+    assert path_file_name("/a/b/test3.test") == "test3.test"
+    assert path_file_name("plain.dat") == "plain.dat"
+    assert path_file_name("/a/b/") == ""
+    assert path_parent("/a/b/test3.test") == "/a/b"
+    assert path_parent("/a") == "/"
+    assert path_parent("a") == ""
+    assert path_extension("/a/b/test3.test") == "test"
+    assert path_extension("/a/b/noext") == ""
+    assert path_stem("/a/b/test3.test") == "test3"
+    assert path_stem("/a/b/noext") == "noext"
+}
+
+test "path_normalize folds dot segments" {
+    assert path_normalize("/a/b/../c/./d.js") == "/a/c/d.js"
+    assert path_normalize("a/./b/") == "a/b"
+    assert path_normalize("../x") == "../x"
+    assert path_normalize("/../x") == "/x"
+    assert path_normalize(".") == "."
+}
+
+test "path_relative_to only accepts descendants" {
+    assert path_relative_to("/w/tests/a.js", "/w") is .Some(_)
+    match path_relative_to("/w/tests/a.js", "/w") {
+        .Some(rest) => assert rest == "tests/a.js",
+        .None => assert false,
+    }
+    assert path_relative_to("/other/a.js", "/w") is .None
+    assert path_relative_to("/w", "/w") is .Some(_)
+}
+
+test "traversal component is detected" {
+    assert path_has_parent_component("../outside")
+    assert path_has_parent_component("dom/../../etc")
+    assert !path_has_parent_component("dom/nodes")
+    assert path_contains_component("a/b/c", "b")
+    assert !path_contains_component("a/bc", "b")
+}

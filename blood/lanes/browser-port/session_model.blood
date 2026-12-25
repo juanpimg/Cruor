@@ -1,0 +1,439 @@
+namespace cruor_browser
+
+// Persistent browser session model: versioned JSON document, normalization and
+// the writer/reader pair.
+// Ported from crates/browser/src/session/model.rs.
+//
+// `usize` becomes `u64` and `PathBuf`/`String` become `str`. The tab and URL
+// types are the lane's frozen platform contract (session_platform.blood).
+
+pub const SCHEMA_VERSION: u32 = 1
+// Maximum number of tabs persisted/restored.
+pub const MAX_SESSION_TABS: u64 = MAX_TABS
+// Maximum history entries stored per tab.
+pub const MAX_HISTORY_PER_TAB: u64 = 64
+// File name used inside the data directory.
+pub const SESSION_FILE_NAME: str = "session.json"
+
+// One persisted tab.
+@derive(Eq)
+pub struct SessionTab {
+    // Current URL.
+    pub url: str,
+    // History URLs (back/forward stack, oldest first).
+    pub history: Vec<str>,
+    // Index of the current entry inside `history`.
+    pub index: u64,
+    // Page zoom factor.
+    pub zoom: f64,
+    // Vertical scroll offset in CSS pixels.
+    pub scroll: u32,
+    // Local workspace index (0–2); missing in older session files.
+    pub workspace: u8,
+}
+
+// Whole persisted session.
+@derive(Eq)
+pub struct Session {
+    // Schema version of the document.
+    pub version: u32,
+    // Index of the active tab.
+    pub active: u64,
+    // Tabs, in order.
+    pub tabs: Vec<SessionTab>,
+    // Global recent history (newest first, optional extension; empty in old files).
+    pub recent: Vec<HistoryEntry>,
+    // Per-origin zoom values (newest first, capped, optional extension).
+    pub site_zooms: Vec<(str, f64)>,
+    // Reader-mode page (a `data:` URL) for the active tab, when it was in reader
+    // mode (#1725). Old sessions without this key parse as `None`.
+    pub reader_html: Option<str>,
+}
+
+// Builds an empty session (no tabs).
+pub fn Session.empty() -> Session {
+    Session {
+        version: SCHEMA_VERSION,
+        active: 0,
+        tabs: [],
+        recent: [],
+        site_zooms: [],
+        reader_html: Option.None,
+    }
+}
+
+// Normalizes a decoded session: caps counts, clamps fields and drops unusable tabs.
+pub fn Session.normalize(mut s: Session) {
+    s.version = SCHEMA_VERSION
+    s.tabs.truncate(MAX_SESSION_TABS)
+    let i: u64 = 0
+    while i < s.tabs.len() {
+        if std.f64.is_nan(s.tabs[i].zoom)
+            || std.f64.is_infinite(s.tabs[i].zoom)
+            || s.tabs[i].zoom <= 0.0
+        {
+            s.tabs[i].zoom = DEFAULT_ZOOM
+        }
+        // Remap the index while dropping unusable URLs so it keeps pointing at
+        // the same entry (retaining a url before it shifted every later index).
+        let new_index = s.tabs[i].index
+        let kept: Vec<str> = []
+        let kept_count: u64 = 0
+        let j: u64 = 0
+        while j < s.tabs[i].history.len() {
+            let url = s.tabs[i].history[j].clone()
+            let usable = match cruor_net.Url.parse(url.clone()) {
+                .Ok(_) => true,
+                .Err(_) => false,
+            }
+            if usable {
+                kept_count += 1
+                kept.push(url)
+            } else if kept_count <= new_index {
+                new_index = new_index.saturating_sub(1)
+            }
+            j += 1
+        }
+        s.tabs[i].history = kept
+        s.tabs[i].index = new_index
+        if s.tabs[i].history.len() > MAX_HISTORY_PER_TAB {
+            let start = s.tabs[i]
+                .index
+                .saturating_sub(MAX_HISTORY_PER_TAB - 1)
+                .min(s.tabs[i].history.len() - MAX_HISTORY_PER_TAB)
+            let kept: Vec<str> = []
+            let j = start
+            while j < s.tabs[i].history.len() {
+                kept.push(s.tabs[i].history[j].clone())
+                j += 1
+            }
+            s.tabs[i].history = kept
+            s.tabs[i].index = s.tabs[i].index.saturating_sub(start)
+            s.tabs[i].history.truncate(MAX_HISTORY_PER_TAB)
+        }
+        s.tabs[i].index = s.tabs[i]
+            .index
+            .min(s.tabs[i].history.len().saturating_sub(1))
+        s.tabs[i].zoom = sanitize_zoom(s.tabs[i].zoom)
+        i += 1
+    }
+    s.active = s.active.min(s.tabs.len().saturating_sub(1))
+    s.recent.truncate(MAX_RECENT_HISTORY)
+    let zooms = s.site_zooms.clone()
+    s.site_zooms = normalize_site_zooms(zooms)
+}
+
+// Serializes the session as deterministic JSON.
+pub fn Session.to_json(s: Session) -> str {
+    let out = "{\"version\":"
+    out.push_u64(s.version.to_u64())
+    out.push(",\"active\":")
+    out.push_u64(s.active)
+    out.push(",\"tabs\":[")
+    let tab_i: u64 = 0
+    while tab_i < s.tabs.len() {
+        if tab_i > 0 {
+            out.push(",")
+        }
+        out.push(SessionTab.to_json(s.tabs[tab_i].clone()))
+        tab_i += 1
+    }
+    out.push("],\"recent\":[")
+    let recent_i: u64 = 0
+    while recent_i < s.recent.len() {
+        if recent_i > 0 {
+            out.push(",")
+        }
+        out.push("{\"title\":")
+        out.push(json_string(s.recent[recent_i].title.clone()))
+        out.push(",\"url\":")
+        out.push(json_string(s.recent[recent_i].url.clone()))
+        out.push(",\"time\":")
+        out.push_u64(s.recent[recent_i].logical_time)
+        out.push("}")
+        recent_i += 1
+    }
+    out.push("],\"siteZooms\":[")
+    let zoom_i: u64 = 0
+    while zoom_i < s.site_zooms.len() {
+        if zoom_i > 0 {
+            out.push(",")
+        }
+        out.push("[")
+        out.push(json_string(s.site_zooms[zoom_i].0.clone()))
+        out.push(",")
+        out.push(json_number(s.site_zooms[zoom_i].1))
+        out.push("]")
+        zoom_i += 1
+    }
+    out.push("]")
+    // #1725: keep the reader-mode page so an `about:reader` tab restores its
+    // content instead of an empty placeholder. Optional key: old sessions
+    // remain parseable.
+    match s.reader_html {
+        .Some(html) => {
+            out.push(",\"readerHtml\":")
+            out.push(json_string(html))
+        }
+        .None => {}
+    }
+    out.push("}")
+    out
+}
+
+fn SessionTab.to_json(tab: SessionTab) -> str {
+    let out = "{\"url\":"
+    out.push(json_string(tab.url))
+    out.push(",\"history\":[")
+    let i: u64 = 0
+    while i < tab.history.len() {
+        if i > 0 {
+            out.push(",")
+        }
+        out.push(json_string(tab.history[i].clone()))
+        i += 1
+    }
+    out.push("],\"index\":")
+    out.push_u64(tab.index)
+    out.push(",\"zoom\":")
+    out.push(json_number(tab.zoom))
+    out.push(",\"scroll\":")
+    out.push_u64(tab.scroll.to_u64())
+    out.push(",\"workspace\":")
+    out.push_u64(tab.workspace.to_u64())
+    out.push("}")
+    out
+}
+
+// Parses and normalizes a session JSON document.
+pub fn Session.from_json(text: str) -> Result<Session, SessionError> {
+    let value = JsonParser.new(text).parse()?
+    let root = match JsonValue.as_object(value) {
+        .Some(entries) => entries,
+        .None => return Result.Err(SessionError.Message("session root is not an object")),
+    }
+    let version = match JsonValue.as_u32(object_get(root.clone(), "version") ?? JsonValue.Null) {
+        .Some(version) => version,
+        .None => return Result.Err(SessionError.Message("missing session version")),
+    }
+    if version != SCHEMA_VERSION {
+        return Result.Err(SessionError.Message(
+            "unsupported session version ${version} (expected ${SCHEMA_VERSION})",
+        ))
+    }
+    let active = (JsonValue.as_u32(object_get(root.clone(), "active") ?? JsonValue.Null)
+        ?? 0)
+        .to_u64()
+    let tabs_value = match object_get(root.clone(), "tabs") {
+        .Some(value) => value,
+        .None => return Result.Err(SessionError.Message("missing session tabs")),
+    }
+    let tabs_array = match JsonValue.as_array(tabs_value) {
+        .Some(values) => values,
+        .None => return Result.Err(SessionError.Message("session tabs is not an array")),
+    }
+    let tabs: Vec<SessionTab> = []
+    let i: u64 = 0
+    while i < tabs_array.len() && i < MAX_SESSION_TABS {
+        let object = match JsonValue.as_object(tabs_array[i].clone()) {
+            .Some(object) => object,
+            .None => {
+                i += 1
+                continue
+            }
+        }
+        let url = match JsonValue.as_str(object_get(object.clone(), "url") ?? JsonValue.Null) {
+            .Some(url) => url,
+            .None => {
+                i += 1
+                continue
+            }
+        }
+        let history: Vec<str> = []
+        let raw_history = object_get(object.clone(), "history") ?? JsonValue.Null
+        if JsonValue.as_array(raw_history) is .Some(items) {
+            let j: u64 = 0
+            while j < items.len() && j < MAX_HISTORY_PER_TAB {
+                if JsonValue.as_str(items[j].clone()) is .Some(item) {
+                    history.push(item)
+                }
+                j += 1
+            }
+        }
+        let index = (JsonValue.as_u32(object_get(object.clone(), "index") ?? JsonValue.Null)
+            ?? 0)
+            .to_u64()
+        let zoom = JsonValue.as_f64(object_get(object.clone(), "zoom") ?? JsonValue.Null)
+            ?? 1.0
+        let scroll = JsonValue.as_u32(object_get(object.clone(), "scroll") ?? JsonValue.Null)
+            ?? 0
+        let max_workspace = MAX_WORKSPACES.to_u32() - 1
+        let workspace = (JsonValue.as_u32(
+            object_get(object, "workspace") ?? JsonValue.Null,
+        ) ?? 0)
+            .min(max_workspace)
+            .to_u8()
+        tabs.push(SessionTab { url, history, index, zoom, scroll, workspace })
+        i += 1
+    }
+    let recent: Vec<HistoryEntry> = []
+    let raw_recent = object_get(root.clone(), "recent") ?? JsonValue.Null
+    if JsonValue.as_array(raw_recent) is .Some(entries) {
+        let entry_i: u64 = 0
+        while entry_i < entries.len() && entry_i < MAX_RECENT_HISTORY {
+            if JsonValue.as_object(entries[entry_i].clone()) is .Some(object) {
+                let title =
+                    JsonValue.as_str(object_get(object.clone(), "title") ?? JsonValue.Null)
+                let url =
+                    JsonValue.as_str(object_get(object.clone(), "url") ?? JsonValue.Null)
+                if title is .Some(title_text) && url is .Some(url_text) {
+                    let time = (JsonValue.as_u32(
+                        object_get(object, "time") ?? JsonValue.Null,
+                    ) ?? 0)
+                        .to_u64()
+                    recent.push(HistoryEntry {
+                        title: title_text,
+                        url: url_text,
+                        logical_time: time,
+                    })
+                }
+            }
+            entry_i += 1
+        }
+    }
+    let site_zooms: Vec<(str, f64)> = []
+    let raw_zooms = object_get(root.clone(), "siteZooms") ?? JsonValue.Null
+    if JsonValue.as_array(raw_zooms) is .Some(entries) {
+        for value in entries {
+            let pair = match JsonValue.as_array(value) {
+                .Some(pair) => pair,
+                .None => continue,
+            }
+            if pair.len() < 2 {
+                continue
+            }
+            let origin = match JsonValue.as_str(pair[0].clone()) {
+                .Some(origin) => origin,
+                .None => continue,
+            }
+            let zoom = match JsonValue.as_f64(pair[1].clone()) {
+                .Some(zoom) => zoom,
+                .None => continue,
+            }
+            site_zooms.push((origin, zoom))
+        }
+    }
+    // #1725: the reader-mode data URL, if this session was saved while in reader mode.
+    let reader_html: Option<str> = match object_get(root, "readerHtml") {
+        .Some(value) => match JsonValue.as_str(value) {
+            .Some(html) => {
+                if html.starts_with("data:text/html,") {
+                    Option.Some(html)
+                } else {
+                    Option.None
+                }
+            }
+            .None => Option.None,
+        },
+        .None => Option.None,
+    }
+    let session = Session {
+        version: SCHEMA_VERSION,
+        active,
+        tabs,
+        recent,
+        site_zooms: normalize_site_zooms(site_zooms),
+        reader_html,
+    }
+    Session.normalize(mut session)
+    Result.Ok(session)
+}
+
+// Shared fixture used by the session tests (the oracle's `tests_a::sample`).
+pub fn sample_session() -> Session {
+    Session {
+        version: SCHEMA_VERSION,
+        active: 1,
+        tabs: [
+            SessionTab {
+                url: "data:text/html,<h1>one</h1>",
+                history: ["data:text/html,<h1>one</h1>"],
+                index: 0,
+                zoom: 1.0,
+                scroll: 0,
+                workspace: 0,
+            },
+            SessionTab {
+                url: "file:///tmp/two.html",
+                history: ["file:///tmp/one.html", "file:///tmp/two.html"],
+                index: 1,
+                zoom: 1.5,
+                scroll: 120,
+                workspace: 1,
+            },
+        ],
+        recent: [],
+        site_zooms: [],
+        reader_html: Option.None,
+    }
+}
+
+test "json roundtrip is deterministic" {
+    let session = sample_session()
+    let json = session.to_json()
+    let parsed = match Session.from_json(json.clone()) {
+        .Ok(parsed) => parsed,
+        .Err(_) => {
+            assert false
+            sample_session()
+        }
+    }
+    assert parsed == session
+    assert parsed.to_json() == json
+}
+
+test "json roundtrip preserves reader html 1725" {
+    let session = sample_session()
+    session.reader_html = Option.Some(
+        "data:text/html,%3Ctitle%3EReader%3C%2Ftitle%3E%3Ch1%3EArticle%3C%2Fh1%3E",
+    )
+    let json = session.to_json()
+    let parsed = match Session.from_json(json.clone()) {
+        .Ok(parsed) => parsed,
+        .Err(_) => {
+            assert false
+            sample_session()
+        }
+    }
+    assert parsed.reader_html == session.reader_html
+    assert parsed.to_json() == json
+}
+
+test "old session without reader html parses 1725" {
+    let session = sample_session()
+    session.reader_html = Option.None
+    let json = session.to_json()
+    assert !json.contains("readerHtml")
+    let parsed = match Session.from_json(json) {
+        .Ok(parsed) => parsed,
+        .Err(_) => {
+            assert false
+            sample_session()
+        }
+    }
+    assert parsed.reader_html == Option.None
+}
+
+test "non data reader html is rejected 1725" {
+    let session = sample_session()
+    session.reader_html = Option.Some("javascript:alert(1)")
+    let json = session.to_json()
+    let parsed = match Session.from_json(json) {
+        .Ok(parsed) => parsed,
+        .Err(_) => {
+            assert false
+            sample_session()
+        }
+    }
+    assert parsed.reader_html == Option.None
+}

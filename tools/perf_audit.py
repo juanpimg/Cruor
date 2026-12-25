@@ -22,7 +22,7 @@ import tempfile
 import time
 from pathlib import Path
 
-SCHEMA = "megi-perf-audit-v1"
+SCHEMA = "cruor-perf-audit-v1"
 VIEWPORT = (1280, 800)
 METRICS = ("total_ms", "scripting_ms", "fonts_ms", "peak_rss_bytes")
 
@@ -164,12 +164,12 @@ def main(argv: list[str] | None = None) -> int:
     if not args.render.exists():
         parser.error(
             f"{args.render} is missing; build it with "
-            "`cargo build --release -p megi-render --bin render`"
+            "`cargo build --release -p cruor-render --bin render`"
         )
     selected = "live" if args.live else "fixtures"
     targets = corpus(selected, args.root)
     records: list[dict] = []
-    with tempfile.TemporaryDirectory(prefix="megi-perf-audit-") as tmp:
+    with tempfile.TemporaryDirectory(prefix="cruor-perf-audit-") as tmp:
         for site, target in targets.items():
             for run in range(args.runs):
                 output = Path(tmp) / f"{site}-{run}.png"

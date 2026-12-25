@@ -1,0 +1,136 @@
+namespace cruor
+
+// Positioning: relative offsets (the box keeps its flow slot) and absolute
+// boxes (out of flow, placed against the nearest positioned ancestor or the
+// initial containing block once every box has its final size).
+
+// `sx`/`sy` are the static position (where the box would have gone in flow),
+// used when neither side of an axis has an offset.
+@derive(Copy)
+struct AbsoluteItem { node: u64, cb: u64, sx: u64, sy: u64 }
+
+fn nonneg(v: i64) -> u64 {
+    if v > 0 { v.to_u64() } else { 0 }
+}
+
+fn shift_u64(v: u64, delta: i64) -> u64 {
+    if delta >= 0 {
+        v + delta.to_u64()
+    } else {
+        let m = (0 - delta).to_u64()
+        if v > m { v - m } else { 0 }
+    }
+}
+
+// Moves every box created since `start` (a subtree in arena order).
+fn shift_boxes(mut l: Layout, start: u64, dx: i64, dy: i64) {
+    if dx == 0 && dy == 0 { return }
+    let i = start
+    while i < l.boxes.len() {
+        l.boxes[i].x = shift_u64(l.boxes[i].x, dx)
+        l.boxes[i].y = shift_u64(l.boxes[i].y, dy)
+        i += 1
+    }
+}
+
+// Relative offsets: `left` wins over `right`, `top` over `bottom`.
+fn relative_delta(st: Style) -> (i64, i64) {
+    let dx: i64 = 0
+    if st.inset.left_set {
+        dx = st.inset.left
+    } else if st.inset.right_set {
+        dx = 0 - st.inset.right
+    }
+    let dy: i64 = 0
+    if st.inset.top_set {
+        dy = st.inset.top
+    } else if st.inset.bottom_set {
+        dy = 0 - st.inset.bottom
+    }
+    (dx, dy)
+}
+
+fn resolve_absolutes(mut l: Layout, d: Dom, styles: Vec<Style>, mut pending: Vec<AbsoluteItem>) {
+    let i: u64 = 0
+    // Absolute descendants discovered while placing another absolute box are
+    // appended and handled by the same loop.
+    while i < pending.len() {
+        let item = pending[i]
+        layout_absolute(mut l, d, styles, mut pending, item)
+        i += 1
+    }
+}
+
+fn layout_absolute(mut l: Layout, d: Dom, styles: Vec<Style>, mut pending: Vec<AbsoluteItem>, item: AbsoluteItem) {
+    let st = styles[item.node]
+    let cb = l.boxes[item.cb]
+    let cb_x = cb.x + cb.style.border.left
+    let cb_y = cb.y + cb.style.border.top
+    let cb_w = if cb.width > cb.style.border.horizontal() {
+        cb.width - cb.style.border.horizontal()
+    } else { cb.width }
+    let cb_h = if cb.height > cb.style.border.vertical() {
+        cb.height - cb.style.border.vertical()
+    } else { cb.height }
+
+    // Space the shrink-to-fit width may use: the containing block minus the
+    // offsets that are already fixed and the margins.
+    let used_x = (if st.inset.left_set { nonneg(st.inset.left) } else { 0 })
+        + (if st.inset.right_set { nonneg(st.inset.right) } else { 0 })
+        + st.margin.horizontal()
+    let avail = if cb_w > used_x { cb_w - used_x } else { 1 }
+
+    let px = if st.inset.left_set { cb_x + nonneg(st.inset.left) } else { item.sx }
+    let py = if st.inset.top_set { cb_y + nonneg(st.inset.top) } else { item.sy }
+    // Auto width with only one offset set: shrink-to-fit, like an inline-block.
+    let layout_w = if st.width_pct > 0 {
+        cb_w
+    } else if st.width == 0 && !(st.inset.left_set && st.inset.right_set) {
+        let pb = st.padding.horizontal() + st.border.horizontal()
+        let avail_content = if avail > pb { avail - pb } else { 0 }
+        let pref = content_extent(d, styles, item.node, 1000000)
+        let minc = content_extent(d, styles, item.node, 1)
+        let fit = if pref < avail_content { pref } else { avail_content }
+        let w = if fit > minc { fit } else { minc }
+        w + pb + st.margin.horizontal()
+    } else {
+        avail
+    }
+    let before = l.boxes.len()
+    layout_node(mut l, d, styles, item.node, item.cb, px, py, layout_w, mut pending, item.cb, cb_h)
+
+    // The element box is the block box created for this node.
+    let bid = NO_BOX
+    let i = before
+    while i < l.boxes.len() {
+        if l.boxes[i].node == item.node && l.boxes[i].block { bid = i }
+        i += 1
+    }
+    if bid == NO_BOX { return }
+    let bw = l.boxes[bid].width
+    let bh = l.boxes[bid].height
+    let bx0 = l.boxes[bid].x
+    let by0 = l.boxes[bid].y
+
+    let fx = if st.inset.left_set {
+        cb_x + nonneg(st.inset.left) + st.margin.left
+    } else if st.inset.right_set {
+        let edge = if cb_w + cb_x > nonneg(st.inset.right) + bw {
+            cb_x + cb_w - nonneg(st.inset.right) - bw
+        } else { 0 }
+        if edge > st.margin.right { edge - st.margin.right } else { 0 }
+    } else {
+        bx0
+    }
+    let fy = if st.inset.top_set {
+        cb_y + nonneg(st.inset.top) + st.margin.top
+    } else if st.inset.bottom_set {
+        let edge = if cb_y + cb_h > nonneg(st.inset.bottom) + bh {
+            cb_y + cb_h - nonneg(st.inset.bottom) - bh
+        } else { 0 }
+        if edge > st.margin.bottom { edge - st.margin.bottom } else { 0 }
+    } else {
+        by0
+    }
+    shift_boxes(mut l, before, fx.to_i64() - bx0.to_i64(), fy.to_i64() - by0.to_i64())
+}

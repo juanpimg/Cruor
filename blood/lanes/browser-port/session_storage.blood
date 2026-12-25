@@ -1,0 +1,264 @@
+namespace cruor_browser
+
+// Session file storage: size-capped loading, saving, temporary naming and
+// path resolution.
+// Ported from crates/browser/src/session/storage.rs.
+//
+// `std.sys.Fs` has no `rename`, `OpenOptions::create_new` or metadata, so the
+// oracle's atomic temporary+rename save, its 0600 file mode and its 0700
+// directory mode are platform seams (NOTES.md). The size cap, tolerance
+// policy, unique-name computation and path resolution are ported.
+
+// Maximum size of a session file accepted from disk (bytes).
+//
+// An unbounded read (`/dev/zero`, a huge file or a FIFO) would read until OOM;
+// the cap also bounds the parsed JSON tree before `normalize` truncates.
+pub const MAX_SESSION_BYTES: u64 = 4 * 1024 * 1024
+
+// Result of loading a session file.
+@derive(Eq)
+pub struct LoadedSession {
+    // Loaded session when the file exists and is valid.
+    pub session: Option<Session>,
+    // Human-readable warning for corrupt/unsupported files.
+    pub warning: Option<str>,
+}
+
+fn session_warning(message: str) -> LoadedSession {
+    LoadedSession {
+        session: Option.None,
+        warning: Option.Some(message),
+    }
+}
+
+// Loads a session file. A missing file is a fresh session without a warning;
+// any corrupt/unsupported content returns `session = None` plus a warning
+// (never traps).
+pub fn load(path: str) -> LoadedSession needs { std.sys.Fs } {
+    let exists = match (try std.sys.Fs.exists(path.clone())) {
+        .Ok(exists) => exists,
+        .Err(error) =>
+            return session_warning("cannot read session file ${path}: ${error}"),
+    }
+    if !exists {
+        return LoadedSession { session: Option.None, warning: Option.None }
+    }
+    let bytes = match (try std.sys.Fs.read(path.clone())) {
+        .Ok(bytes) => bytes,
+        .Err(error) =>
+            return session_warning("cannot read session file ${path}: ${error}"),
+    }
+    if bytes.len() > MAX_SESSION_BYTES {
+        return session_warning(
+            "ignoring session file ${path} larger than ${MAX_SESSION_BYTES} bytes",
+        )
+    }
+    let text = match (try std.text.from_utf8(bytes)) {
+        .Ok(text) => text,
+        .Err(_) => return session_warning("ignoring corrupt session file ${path}: invalid UTF-8"),
+    }
+    match Session.from_json(text) {
+        .Ok(session) => LoadedSession { session: Option.Some(session), warning: Option.None },
+        .Err(error) =>
+            session_warning(
+                "ignoring corrupt session file ${path}: ${SessionError.describe(error)}",
+            ),
+    }
+}
+
+// Saves the session, creating parent directories.
+pub fn save(path: str, session: Session) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let parent = path_parent(path.clone())
+    if parent != "" {
+        std.sys.Fs.make_dir_all(parent)?
+    }
+    let json = session.to_json()
+    if json.len() > MAX_SESSION_BYTES {
+        // `load` rejects files over the cap: writing one would make the next
+        // start discard the session and overwrite the previous file.
+        fail std.sys.io(
+            std.sys.IoKind.Invalid,
+            "session is ${json.len()} bytes, larger than the ${MAX_SESSION_BYTES}-byte read cap",
+        )
+    }
+    std.sys.Fs.write(path, std.bytes.of_str(json))?
+}
+
+// Per-process, per-call temporary path next to `path` (same filesystem, so a
+// future rename would be atomic).
+//
+// The oracle keeps a process-wide atomic sequence; Blood has no global mutable
+// state, so the caller passes the process id and the sequence number.
+pub fn session_temporary_path(path: str, pid: u64, sequence: u64) -> str {
+    let name = path_file_name(path.clone())
+    if name == "" {
+        name = "session.json".clone()
+    }
+    path_with_file_name(path, ".${name}.${pid}.${sequence}.tmp")
+}
+
+// Removes a newly created temporary file unless the write succeeded and the
+// guard was disarmed (issue #1462). Blood has no `Drop`, so `discard` is
+// explicit.
+pub struct TemporaryFileGuard {
+    path: str,
+    remove: bool,
+}
+
+pub fn TemporaryFileGuard.new(path: str) -> TemporaryFileGuard {
+    TemporaryFileGuard { path, remove: true }
+}
+
+pub fn TemporaryFileGuard.keep(guard: TemporaryFileGuard) -> TemporaryFileGuard {
+    let kept = guard
+    kept.remove = false
+    kept
+}
+
+pub fn TemporaryFileGuard.discard(guard: TemporaryFileGuard) needs { std.sys.Fs } {
+    if guard.remove {
+        let _ = try std.sys.Fs.remove(guard.path) catch { std.sys.IoError { .. } => () }
+    }
+}
+
+// Resolves the default session path from environment-like inputs (pure; tested).
+//
+// Order: `$XDG_DATA_HOME/cruor/session.json`, then
+// `$HOME/.local/share/cruor/session.json`. Returns `None` when neither is usable.
+pub fn default_session_path(xdg_data_home: Option<str>, home: Option<str>) -> Option<str> {
+    match xdg_data_home {
+        .Some(xdg) => {
+            if xdg != "" {
+                return Option.Some(path_join(path_join(xdg, "cruor"), SESSION_FILE_NAME))
+            }
+        }
+        .None => {}
+    }
+    match home {
+        .Some(home) => {
+            if home != "" {
+                let standard =
+                    path_join(path_join(path_join(home, ".local"), "share"), "cruor")
+                return Option.Some(path_join(standard, SESSION_FILE_NAME))
+            }
+        }
+        .None => {}
+    }
+    Option.None
+}
+
+// Runtime session path: explicit `--session-file` or the environment-based default.
+//
+// The oracle reads the environment; Blood's `std.sys.Env` surface is not part of
+// this lane, so the two values are explicit parameters (NOTES.md).
+pub fn resolve_session_path(
+    explicit: Option<str>,
+    xdg_data_home: Option<str>,
+    home: Option<str>,
+) -> Option<str> {
+    match explicit {
+        .Some(path) => return Option.Some(path),
+        .None => {}
+    }
+    default_session_path(xdg_data_home, home)
+}
+
+test "save and load roundtrip in a directory" {
+    provide { std.sys.MemFs } {
+        let dir = "/tmp/cruor-session-test"
+        let path = path_join(dir, "session.json")
+        let session = sample_session()
+        save(path.clone(), session.clone())?
+        let loaded = load(path.clone())
+        assert loaded.warning == Option.None
+        assert loaded.session == Option.Some(session)
+        // Corrupt the file: load returns a warning and no session.
+        std.sys.Fs.write(path.clone(), std.bytes.of_str("{broken"))?
+        let corrupt = load(path)
+        assert corrupt.session == Option.None
+        assert corrupt.warning.is_some()
+    }
+}
+
+test "oversized session files are rejected" {
+    provide { std.sys.MemFs } {
+        let path = "/tmp/cruor-session-big.json"
+        let json = "{\"version\":1,\"tabs\":[],\"pad\":\""
+        let i: u64 = 0
+        while i < MAX_SESSION_BYTES {
+            json.push("x")
+            i += 1
+        }
+        json.push("\"}")
+        std.sys.Fs.write(path.clone(), std.bytes.of_str(json))?
+        let loaded = load(path)
+        assert loaded.session == Option.None
+        match loaded.warning {
+            .Some(warning) => assert warning.contains("larger than"),
+            .None => assert false,
+        }
+    }
+}
+
+test "saving an oversized session is rejected instead of written" {
+    provide { std.sys.MemFs } {
+        let dir = "/tmp/cruor-session-over"
+        std.sys.Fs.make_dir_all(dir.clone())?
+        let path = path_join(dir.clone(), "session.json")
+        let session = sample_session()
+        let huge = ""
+        let i: u64 = 0
+        while i < MAX_SESSION_BYTES {
+            huge.push("x")
+            i += 1
+        }
+        session.tabs[0].url = "data:text/html,${huge}"
+        let saved = try save(path.clone(), session)
+        assert saved.is_err()
+        assert !std.sys.Fs.exists(path)?
+    }
+}
+
+test "missing session file is a fresh session without warning" {
+    provide { std.sys.MemFs } {
+        let loaded = load("/definitely/missing/session.json")
+        assert loaded.session == Option.None
+        assert loaded.warning == Option.None
+    }
+}
+
+test "default paths follow xdg then home" {
+    let xdg = "/xdg/data"
+    let home = "/home/user"
+    assert default_session_path(Option.Some(xdg), Option.Some(home))
+        == Option.Some("/xdg/data/cruor/session.json")
+    assert default_session_path(Option.None, Option.Some(home))
+        == Option.Some("/home/user/.local/share/cruor/session.json")
+    assert default_session_path(Option.None, Option.None) == Option.None
+    assert resolve_session_path(Option.Some("/explicit.json"), Option.None, Option.None)
+        == Option.Some("/explicit.json")
+}
+
+test "temporary names are unique per sequence" {
+    let path = "/tmp/cruor/session.json"
+    let first = session_temporary_path(path, 7, 0)
+    let second = session_temporary_path(path, 7, 1)
+    assert first != second
+    assert path_file_name(first).starts_with(".session.json.7.")
+}
+
+test "temporary guard removes a partial file only when discarded" {
+    provide { std.sys.MemFs } {
+        let path = "/tmp/cruor-session-guard/session.json.tmp1"
+        std.sys.Fs.make_dir_all("/tmp/cruor-session-guard")?
+        std.sys.Fs.write(path.clone(), std.bytes.of_str("partial"))?
+        let guard = TemporaryFileGuard.new(path.clone())
+        TemporaryFileGuard.discard(guard)
+        assert !std.sys.Fs.exists(path.clone())?
+        std.sys.Fs.write(path.clone(), std.bytes.of_str("complete"))?
+        let guard = TemporaryFileGuard.new(path.clone())
+        let guard = TemporaryFileGuard.keep(guard)
+        TemporaryFileGuard.discard(guard)
+        assert std.sys.Fs.exists(path)?
+    }
+}

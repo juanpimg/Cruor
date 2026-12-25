@@ -54,7 +54,7 @@ class GeneratorTests(unittest.TestCase):
     @staticmethod
     def _wpt_result(subtest: str = "declarations-trim-whitespace.html: --foo-1",
                     status: str = "FAIL") -> dict:
-        """One result in the exact shape of docs/status/wpt.json (`megi-wpt-report/1`)."""
+        """One result in the exact shape of docs/status/wpt.json (`cruor-wpt-report/1`)."""
         test = "tests/wpt/css/css-syntax/declarations-trim-whitespace.html"
         return {
             "key": hashlib.sha256(f"{test}\0{subtest}".encode("utf-8")).hexdigest(),
@@ -68,10 +68,10 @@ class GeneratorTests(unittest.TestCase):
         for result in results:
             counts[field[result["status"]]] += 1
         self._write("docs/status/wpt.json", json.dumps({
-            "schema": "megi-wpt-report/1",
+            "schema": "cruor-wpt-report/1",
             "epoch": {"wpt_revision": "ab2ef95d3a7c512a6e7321688c80e428086af426",
                       "manifest_sha256": "76c28f3a8e5c527494dc4ef864cb46ca3b7250d80a509d17baa40034c1a2c615"},
-            "run_info": {"harness": "megi-test-harness --summary (CSS Syntax seed)",
+            "run_info": {"harness": "cruor-test-harness --summary (CSS Syntax seed)",
                          "scope": "3 vendored CSS Syntax fixtures; NOT full WPT conformance",
                          "adopted_subtests": len(results),
                          "dirs": ["tests/wpt/css/css-syntax"]},
@@ -435,7 +435,7 @@ class GeneratorTests(unittest.TestCase):
             'verify_cmd = "python3 tools/update_coverage.py --check"\n'
             'metric = "depth_closed"\nmilestone = "M0"\n'
             '[[entry]]\nid = "compile"\ngap = "g"\nspec = "s"\n'
-            'verify_cmd = "cargo test -p megi-html"\n'
+            'verify_cmd = "cargo test -p cruor-html"\n'
             'metric = "depth_closed"\nmilestone = "M0"\n',
         )
         wps = {wp.id: wp for wp in self._generate("depth")}

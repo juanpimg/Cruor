@@ -1,0 +1,96 @@
+namespace cruor_image
+
+// BMP pixel composition: geometry + pixel array -> RGBA8, and the AND mask.
+// Split from bmp.blood to stay near the 400-line target.
+
+// Turns the parsed geometry plus the pixel array into RGBA.
+fn composite_bmp(bytes: [u8], dib: BmpDib) -> RgbaImage fails { ImageError } {
+    let width = dib.width.to_u64()
+    let height = dib.height.to_u64()
+    let stride = bmp_row_stride(dib.bits_per_pixel, dib.width)
+    let needed = stride * height + dib.pixel_offset
+    if needed < stride * height || needed > bytes.len() {
+        fail ImageError.Truncated { context: "bmp pixel data" }
+    }
+    let data = zero_bytes(rgba_len(dib.width, dib.height)?)
+    let any_alpha = false
+    let row: u64 = 0
+    while row < height {
+        let source_row = if dib.top_down { row } else { height - 1 - row }
+        let row_start = dib.pixel_offset + source_row * stride
+        let column: u64 = 0
+        while column < width {
+            let pixel = bmp_pixel_at(dib, bytes, row_start, column)
+            if pixel[3] != 0 {
+                any_alpha = true
+            }
+            let out = (row * width + column) * 4
+            data[out] = pixel[0]
+            data[out + 1] = pixel[1]
+            data[out + 2] = pixel[2]
+            data[out + 3] = pixel[3]
+            column += 1
+        }
+        row += 1
+    }
+    if dib.bits_per_pixel == 32 && !any_alpha {
+        // All-zero alpha: the fourth byte is the reserved field, not transparency.
+        let i: u64 = 3
+        while i < data.len() {
+            data[i] = 255
+            i += 4
+        }
+    }
+    RgbaImage.new(dib.width, dib.height, data)?
+}
+
+// Byte at `at` of the pixel row, or 0 past the row (Rust `unwrap_or(0)`).
+fn bmp_row_byte(bytes: [u8], at: u64) -> u8 {
+    if at < bytes.len() { bytes[at] } else { 0 }
+}
+
+// Reads one pixel of a row.
+fn bmp_pixel_at(dib: BmpDib, bytes: [u8], row_start: u64, column: u64) -> [u8; 4] {
+    if dib.bits_per_pixel <= 8 {
+        let bits = dib.bits_per_pixel.to_u64()
+        let bit_index = column * bits
+        let byte = bmp_row_byte(bytes, row_start + bit_index / 8)
+        let shift = 8 - bits - bit_index % 8
+        let index = (byte.to_u64() >> shift) & ((1u64 << bits) - 1)
+        if index < dib.palette.len() {
+            let entry = dib.palette[index]
+            [entry[0], entry[1], entry[2], 255]
+        } else {
+            [0, 0, 0, 255]
+        }
+    } else if dib.bits_per_pixel == 16 {
+        let base = row_start + column * 2
+        let value = bmp_row_byte(bytes, base).to_u32() | (bmp_row_byte(bytes, base + 1).to_u32() << 8)
+        [
+            bmp_channel(value, dib.red_mask),
+            bmp_channel(value, dib.green_mask),
+            bmp_channel(value, dib.blue_mask),
+            if dib.has_alpha_mask { bmp_channel(value, dib.alpha_mask) } else { 255 },
+        ]
+    } else if dib.bits_per_pixel == 24 {
+        let base = row_start + column * 3
+        let b = bmp_row_byte(bytes, base)
+        let g = bmp_row_byte(bytes, base + 1)
+        let r = bmp_row_byte(bytes, base + 2)
+        [r, g, b, 255]
+    } else if dib.bits_per_pixel == 32 {
+        let base = row_start + column * 4
+        let value = bmp_row_byte(bytes, base).to_u32()
+            | (bmp_row_byte(bytes, base + 1).to_u32() << 8)
+            | (bmp_row_byte(bytes, base + 2).to_u32() << 16)
+            | (bmp_row_byte(bytes, base + 3).to_u32() << 24)
+        [
+            bmp_channel(value, dib.red_mask),
+            bmp_channel(value, dib.green_mask),
+            bmp_channel(value, dib.blue_mask),
+            if dib.has_alpha_mask { bmp_channel(value, dib.alpha_mask) } else { 255 },
+        ]
+    } else {
+        [0, 0, 0, 0]
+    }
+}

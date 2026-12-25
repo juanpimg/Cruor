@@ -82,8 +82,8 @@ class FontModeTests(unittest.TestCase):
         try:
             with tempfile.TemporaryDirectory() as tmp:
                 destination = Path(tmp) / "shot.png"
-                live_parity.megi_capture("https://example.com", destination)
-                live_parity.megi_capture("https://example.com", destination, system_fonts=False)
+                live_parity.cruor_capture("https://example.com", destination)
+                live_parity.cruor_capture("https://example.com", destination, system_fonts=False)
         finally:
             live_parity.subprocess.run, live_parity.RENDER = original_run, original_render
             Path.is_file = original_isfile
@@ -92,7 +92,7 @@ class FontModeTests(unittest.TestCase):
         self.assertNotIn("--system-fonts", calls[1])
 
     def test_render_starts_from_an_empty_cookie_jar(self) -> None:
-        # Chrome's capture carries cookies, so Megi's must be enabled too; a fresh
+        # Chrome's capture carries cookies, so Cruor's must be enabled too; a fresh
         # per-render jar is the equivalent starting state.
         calls: list[list[str]] = []
         original_run, original_render = live_parity.subprocess.run, live_parity.RENDER
@@ -108,7 +108,7 @@ class FontModeTests(unittest.TestCase):
         Path.is_file = lambda self: True
         try:
             with tempfile.TemporaryDirectory() as tmp:
-                live_parity.megi_capture("https://example.com", Path(tmp) / "shot.png")
+                live_parity.cruor_capture("https://example.com", Path(tmp) / "shot.png")
         finally:
             live_parity.subprocess.run, live_parity.RENDER = original_run, original_render
             Path.is_file = original_isfile
@@ -160,7 +160,7 @@ class MarkdownTests(unittest.TestCase):
 class ChallengeTests(unittest.TestCase):
     """A challenged reference capture is not a parity measurement.
 
-    phoronix.com answers Chrome headless with a Cloudflare interstitial while Megi renders
+    phoronix.com answers Chrome headless with a Cloudflare interstitial while Cruor renders
     the real page, so the score punished a faithful render. Such a site must be reported as
     skipped, not scored, and it must not be able to break the table.
     """
@@ -192,7 +192,7 @@ class ChallengeTests(unittest.TestCase):
 
     def test_the_anubis_wall_is_recognised(self) -> None:
         # docs.fedoraproject.org and wiki.archlinux.org answer the reference browser
-        # with Anubis, whose page says "Acceso denegado"; Megi gets the real page.
+        # with Anubis, whose page says "Acceso denegado"; Cruor gets the real page.
         for marker in ("acceso denegado", "anubis from techaro"):
             self.assertIn(marker, live_parity.CHALLENGE_MARKERS)
 

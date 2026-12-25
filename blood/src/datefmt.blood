@@ -1,0 +1,205 @@
+namespace cruor
+
+// Proleptic Gregorian date math over milliseconds since the Unix epoch, UTC.
+// The civil-calendar conversions are Howard Hinnant's era-based algorithms:
+// https://howardhinnant.github.io/date_algorithms.html
+// There is no local time zone and no leap-second table: every day is exactly
+// 86400000 ms. ISO 8601 is the wire format.
+
+// Floor division. Blood's `/` and `%` truncate toward zero (like Rust), which
+// lands on the wrong day for instants before 1970, so negatives need this.
+fn datefmt_floor_div(a: i64, b: i64) -> i64 {
+    let q = a / b
+    let r = a % b
+    if r != 0 && ((r < 0) != (b < 0)) {
+        q - 1
+    } else {
+        q
+    }
+}
+
+fn datefmt_is_leap(y: i64) -> bool {
+    (y % 4 == 0 && y % 100 != 0) || y % 400 == 0
+}
+
+// Day count of a month; the caller has already validated m in 1..=12.
+fn datefmt_days_in_month(y: i64, m: u64) -> u64 {
+    if m == 2 {
+        if datefmt_is_leap(y) {
+            return 29
+        }
+        return 28
+    }
+    if m == 4 || m == 6 || m == 9 || m == 11 {
+        return 30
+    }
+    31
+}
+
+// Exactly n ASCII decimal digits at byte offset `at`.
+fn datefmt_digits_at(s: str, at: u64, n: u64) -> Option<u64> {
+    if at + n > s.len() {
+        return Option.None
+    }
+    let v: u64 = 0
+    let i: u64 = 0
+    while i < n {
+        let b = s.byte(at + i)
+        // ASCII '0'..='9'.
+        if b < 48 || b > 57 {
+            return Option.None
+        }
+        v = v * 10 + (b - 48).to_u64()
+        i += 1
+    }
+    Option.Some(v)
+}
+
+// Days since 1970-01-01 for a civil date (proleptic Gregorian, month 1..12).
+// Any i64 year is accepted; range checks on month/day belong to the caller.
+pub fn datefmt_days_from_civil(y: i64, m: i64, d: i64) -> i64 {
+    let yy = if m <= 2 { y - 1 } else { y }
+    let era = datefmt_floor_div(yy, 400)
+    let yoe = yy - era * 400
+    let mp = if m > 2 { m - 3 } else { m + 9 }
+    let doy = (153 * mp + 2) / 5 + d - 1
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy
+    era * 146097 + doe - 719468
+}
+
+// Inverse of datefmt_days_from_civil: (year, month 1..12, day 1..31).
+pub fn datefmt_civil_from_days(days: i64) -> (i64, i64, i64) {
+    let z = days + 719468
+    let era = datefmt_floor_div(z, 146097)
+    let doe = z - era * 146097
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365
+    let y = yoe + era * 400
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100)
+    let mp = (5 * doy + 2) / 153
+    let d = doy - (153 * mp + 2) / 5 + 1
+    let m = if mp < 10 { mp + 3 } else { mp - 9 }
+    let yy = if m <= 2 { y + 1 } else { y }
+    (yy, m, d)
+}
+
+// Appends v as at least `width` digits. v must be non-negative.
+fn datefmt_pad_into(mut out: str, v: i64, width: u64) {
+    let text = ""
+    std.text.push_i64(mut text, v)
+    let need = if text.len() < width { width - text.len() } else { 0 }
+    let i: u64 = 0
+    while i < need {
+        out.push("0")
+        i += 1
+    }
+    out.push(text)
+}
+
+// Four-digit minimum year, with an explicit sign for negative years, so year
+// -1 renders as "-0001" and year 5 as "0005".
+fn datefmt_pad_year(mut out: str, y: i64) {
+    if y < 0 {
+        out.push("-")
+        datefmt_pad_into(mut out, -y, 4)
+    } else {
+        datefmt_pad_into(mut out, y, 4)
+    }
+}
+
+// "YYYY-MM-DDTHH:MM:SS.mmmZ" for any instant representable as i64 ms.
+pub fn datefmt_iso(ms: i64) -> str {
+    let days = datefmt_floor_div(ms, 86400000)
+    let rem = ms - days * 86400000
+    let civil = datefmt_civil_from_days(days)
+    let out = ""
+    datefmt_pad_year(mut out, civil.0)
+    out.push("-")
+    datefmt_pad_into(mut out, civil.1, 2)
+    out.push("-")
+    datefmt_pad_into(mut out, civil.2, 2)
+    out.push("T")
+    datefmt_pad_into(mut out, rem / 3600000, 2)
+    out.push(":")
+    datefmt_pad_into(mut out, (rem % 3600000) / 60000, 2)
+    out.push(":")
+    datefmt_pad_into(mut out, (rem % 60000) / 1000, 2)
+    out.push(".")
+    datefmt_pad_into(mut out, rem % 1000, 3)
+    out.push("Z")
+    out
+}
+
+// Parses exactly "YYYY-MM-DD" or "YYYY-MM-DDTHH:MM:SS[.mmm]Z".
+// Years are four unsigned digits; the Z suffix is required when a time is
+// present. Out-of-range fields (month 13, Feb 30, hour 24, leap second 60)
+// and any other shape return Option.None.
+pub fn datefmt_parse_iso(s: str) -> Option<i64> {
+    let n = s.len()
+    if n != 10 && n != 20 && n != 24 {
+        return Option.None
+    }
+    // '-' at 4 and 7.
+    if s.byte(4) != 45 || s.byte(7) != 45 {
+        return Option.None
+    }
+    let y = match datefmt_digits_at(s, 0, 4) {
+        .Some(v) => v,
+        .None => return Option.None,
+    }
+    let m = match datefmt_digits_at(s, 5, 2) {
+        .Some(v) => v,
+        .None => return Option.None,
+    }
+    let d = match datefmt_digits_at(s, 8, 2) {
+        .Some(v) => v,
+        .None => return Option.None,
+    }
+    if m < 1 || m > 12 {
+        return Option.None
+    }
+    let dim = datefmt_days_in_month(y.to_i64(), m)
+    if d < 1 || d > dim {
+        return Option.None
+    }
+    let days = datefmt_days_from_civil(y.to_i64(), m.to_i64(), d.to_i64())
+    if n == 10 {
+        return Option.Some(days * 86400000)
+    }
+    // 'T' at 10, ':' at 13 and 16.
+    if s.byte(10) != 84 {
+        return Option.None
+    }
+    if s.byte(13) != 58 || s.byte(16) != 58 {
+        return Option.None
+    }
+    let hh = match datefmt_digits_at(s, 11, 2) {
+        .Some(v) => v,
+        .None => return Option.None,
+    }
+    let mm = match datefmt_digits_at(s, 14, 2) {
+        .Some(v) => v,
+        .None => return Option.None,
+    }
+    let ss = match datefmt_digits_at(s, 17, 2) {
+        .Some(v) => v,
+        .None => return Option.None,
+    }
+    if hh > 23 || mm > 59 || ss > 59 {
+        return Option.None
+    }
+    // 'Z' at 19 without millis, or '.' at 19 and 'Z' at 23 with millis.
+    let milli: u64 = 0
+    if n == 24 {
+        if s.byte(19) != 46 || s.byte(23) != 90 {
+            return Option.None
+        }
+        milli = match datefmt_digits_at(s, 20, 3) {
+            .Some(v) => v,
+            .None => return Option.None,
+        }
+    } else if s.byte(19) != 90 {
+        return Option.None
+    }
+    let total = days * 86400000 + hh.to_i64() * 3600000 + mm.to_i64() * 60000 + ss.to_i64() * 1000 + milli.to_i64()
+    Option.Some(total)
+}

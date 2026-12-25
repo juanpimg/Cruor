@@ -1,0 +1,176 @@
+namespace cruor_net
+
+// Tests for cookies.blood / cookies_jar.blood.
+// Ported from crates/net/src/cookies/tests.rs and
+// tests/browser_features_tests/cookies.rs.
+
+fn cookie_test_url(value: str) -> Url {
+    let text = if value.starts_with("http://") || value.starts_with("https://")
+        || value.starts_with("file:") || value.starts_with("data:")
+    {
+        value
+    } else {
+        "http://${value}/"
+    }
+    match (try Url.parse(text)) {
+        .Ok(u) => u,
+        .Err(_) => {
+            assert false
+            url_test_fallback()
+        }
+    }
+}
+
+fn cookie_test_missing() -> ParsedSetCookie {
+    ParsedSetCookie {
+        name: "!parse-failed",
+        value: "",
+        domain: Option.None,
+        path: Option.None,
+        secure: false,
+        same_site: SameSite.Lax,
+        http_only: false,
+        expires: Option.None,
+    }
+}
+
+fn cookie_test_parse(s: str, origin: str, now: i64) -> ParsedSetCookie {
+    match (try parse_set_cookie(s, cookie_test_url(origin), now)) {
+        .Ok(c) => c,
+        .Err(_) => cookie_test_missing(),
+    }
+}
+
+test "cookie: simple set-cookie" {
+    let c = cookie_test_parse("sid=abc123", "example.com", 1000)
+    assert c.name == "sid"
+    assert c.value == "abc123"
+    assert c.domain == Option.None
+    assert c.path == Option.None
+    assert !c.secure
+    assert !c.http_only
+    assert c.expires == Option.None
+}
+
+test "cookie: attributes" {
+    let c = cookie_test_parse(
+        "id=42; Path=/app; Domain=.example.com; Max-Age=3600; Secure; HttpOnly; SameSite=Strict",
+        "www.example.com",
+        1000,
+    )
+    assert c.name == "id"
+    assert c.value == "42"
+    assert c.domain == Option.Some("example.com")
+    assert c.path == Option.Some("/app")
+    assert c.secure
+    assert c.http_only
+    assert c.same_site == SameSite.Strict
+    assert c.expires == Option.Some(4600)
+}
+
+test "cookie: attribute names are case insensitive and values trimmed" {
+    let c = cookie_test_parse("  id = 42 ;  pAtH = /x ; SECURE ; httpOnly ", "example.com", 0)
+    assert c.name == "id"
+    assert c.value == "42"
+    assert c.path == Option.Some("/x")
+    assert c.secure
+    assert c.http_only
+}
+
+test "cookie: domain reject for a foreign host" {
+    match (try parse_set_cookie("a=1; Domain=evil.com", cookie_test_url("example.com"), 0)) {
+        .Err(.InvalidDomain(_)) => {}
+        _ => assert false,
+    }
+    match (try parse_set_cookie("a=1; Domain=ample.com", cookie_test_url("example.com"), 0)) {
+        .Err(.InvalidDomain(_)) => {}
+        _ => assert false,
+    }
+    let exact = cookie_test_parse("a=1; Domain=example.com", "example.com", 0)
+    assert exact.domain == Option.Some("example.com")
+    let dotted = cookie_test_parse("a=1; Domain=.example.com", "sub.example.com", 0)
+    assert dotted.domain == Option.Some("example.com")
+}
+
+test "cookie: public suffix domain is rejected" {
+    match (try parse_set_cookie("a=1; Domain=co.uk", cookie_test_url("foo.co.uk"), 0)) {
+        .Err(.PublicSuffixDomain(_)) => {}
+        _ => assert false,
+    }
+}
+
+test "cookie: same-site none requires secure" {
+    match (try parse_set_cookie("a=1; SameSite=None", cookie_test_url("example.com"), 0)) {
+        .Err(.SameSiteNoneRequiresSecure) => {}
+        _ => assert false,
+    }
+    let ok = cookie_test_parse("a=1; SameSite=None; Secure", "example.com", 0)
+    assert ok.same_site == SameSite.None
+}
+
+test "cookie: default path and matching" {
+    assert default_cookie_path(cookie_test_url("http://example.com")) == "/"
+    assert default_cookie_path(cookie_test_url("http://example.com/a")) == "/"
+    assert default_cookie_path(cookie_test_url("http://example.com/a/b/c")) == "/a/b"
+    assert default_cookie_path(cookie_test_url("http://example.com/a/")) == "/a"
+    assert domain_matches("www.example.com", "example.com")
+    assert !domain_matches("notexample.com", "example.com")
+    assert path_matches("/a/b", "/a")
+    assert !path_matches("/ab", "/a")
+}
+
+test "cookie: jar stores and builds the header" {
+    let jar = CookieJar.new()
+    let url = cookie_test_url("https://example.com/a/b")
+    assert CookieJar.store_set_cookie(mut jar, url.clone(), "b=2; Path=/a", 100)
+    assert CookieJar.store_set_cookie(mut jar, url.clone(), "a=1; Path=/", 100)
+    assert CookieJar.store_set_cookie(mut jar, url.clone(), "s=3; Path=/; Secure", 100)
+    assert CookieJar.len(jar.clone()) == 3
+    // Longest path first, then creation order.
+    assert CookieJar.header_for_url(jar.clone(), url.clone(), 100) == Option.Some("b=2; a=1; s=3")
+    // Secure cookies are not sent over http.
+    let insecure = cookie_test_url("http://example.com/a/b")
+    assert CookieJar.header_for_url(jar.clone(), insecure, 100) == Option.Some("b=2; a=1")
+}
+
+test "cookie: jar deletes with max-age zero" {
+    let jar = CookieJar.new()
+    let url = cookie_test_url("http://example.com/")
+    assert CookieJar.store_set_cookie(mut jar, url.clone(), "a=1", 100)
+    assert CookieJar.len(jar.clone()) == 1
+    assert CookieJar.store_set_cookie(mut jar, url.clone(), "a=1; Max-Age=0", 100)
+    assert CookieJar.len(jar.clone()) == 0
+}
+
+test "cookie: expired cookies are filtered and purged" {
+    let jar = CookieJar.new()
+    let url = cookie_test_url("http://example.com/")
+    assert CookieJar.store_set_cookie(mut jar, url.clone(), "a=1; Max-Age=10", 100)
+    assert CookieJar.header_for_url(jar.clone(), url.clone(), 105) == Option.Some("a=1")
+    assert CookieJar.header_for_url(jar.clone(), url.clone(), 200) == Option.None
+    assert CookieJar.remove_expired(mut jar, 200) == 1
+}
+
+test "cookie: per-domain cap evicts only that domain" {
+    let jar = CookieJar.new()
+    let url = cookie_test_url("http://example.com/")
+    let other = cookie_test_url("http://other.test/")
+    assert CookieJar.store_set_cookie(mut jar, other.clone(), "keep=1", 100)
+    let i: u64 = 0
+    while i <= COOKIE_MAX_PER_DOMAIN {
+        let header = "c${i}=v"
+        assert CookieJar.store_set_cookie(mut jar, url.clone(), header, 100)
+        i += 1
+    }
+    assert CookieJar.len(jar.clone()) == COOKIE_MAX_PER_DOMAIN + 1
+    assert CookieJar.header_for_url(jar.clone(), other, 100) == Option.Some("keep=1")
+}
+
+test "cookie: document cookies hide httponly" {
+    let jar = CookieJar.new()
+    let url = cookie_test_url("http://example.com/")
+    assert CookieJar.store_set_cookie(mut jar, url.clone(), "visible=1", 100)
+    assert CookieJar.store_set_cookie(mut jar, url.clone(), "hidden=1; HttpOnly", 100)
+    assert CookieJar.document_cookie_string(jar.clone(), url.clone(), 100) == "visible=1"
+    assert CookieJar.header_for_url(jar.clone(), url, 100) == Option.Some("visible=1; hidden=1")
+}

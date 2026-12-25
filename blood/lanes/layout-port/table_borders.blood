@@ -1,0 +1,271 @@
+namespace cruor_layout
+
+// Table border conflict resolution (CSS 2.1 §17.6.2).
+// Ported from crates/layout/src/table/borders.rs.
+//
+// Blood redesign (see NOTES.md): the Rust oracle walks `LayoutBox` cells and
+// reads their `ComputedStyle`; this port takes a plain cell model so the
+// algorithm is testable without a document. `BorderStyle::Empty` is Blood's
+// `none`/`hidden` (the computed style folds both), and it wins the conflict
+// exactly like Rust's `Hidden`.
+
+pub const BORDER_ORIGIN_TABLE: i64 = 0;
+pub const BORDER_ORIGIN_CELL: i64 = 2
+
+@derive(Copy)
+pub struct BorderEdge { pub width: u64, pub style: BorderStyle }
+
+pub fn BorderEdge.none() -> BorderEdge {
+    BorderEdge { width: 0, style: .Empty }
+}
+
+pub fn BorderEdge.new(width: u64, style: BorderStyle) -> BorderEdge {
+    BorderEdge { width, style }
+}
+
+@derive(Copy)
+pub struct BorderCandidate { pub width: u64, pub style: BorderStyle, pub origin: i64 }
+
+@derive(Copy)
+pub struct CellBorders { pub top: u64, pub right: u64, pub bottom: u64, pub left: u64 }
+
+// One table cell for border collapse: grid position, span and its four edges.
+@derive(Copy)
+pub struct CollapseCell {
+    pub row: u64,
+    pub column: u64,
+    pub rowspan: u64,
+    pub colspan: u64,
+    pub top: BorderEdge,
+    pub right: BorderEdge,
+    pub bottom: BorderEdge,
+    pub left: BorderEdge,
+}
+
+// CSS 2.1 §17.6.2 conflict resolution order: hidden wins, then the widest
+// border, then the border style rank, then the origin (cell over table).
+pub fn resolve_border_conflict(candidates: Vec<BorderCandidate>) -> u64 {
+    for candidate in candidates {
+        if candidate.style == .Empty {
+            return 0
+        }
+    }
+    let width: u64 = 0
+    let style = BorderStyle.Empty
+    let origin: i64 = 0 - 1
+    let first = true
+    for candidate in candidates {
+        if first {
+            width = candidate.width
+            style = candidate.style
+            origin = candidate.origin
+            first = false
+            continue
+        }
+        let better = if candidate.width > width {
+            true
+        } else if candidate.width < width {
+            false
+        } else if border_style_rank(candidate.style) > border_style_rank(style) {
+            true
+        } else if border_style_rank(candidate.style) < border_style_rank(style) {
+            false
+        } else {
+            candidate.origin > origin
+        }
+        if better {
+            width = candidate.width
+            style = candidate.style
+            origin = candidate.origin
+        }
+    }
+    width
+}
+
+// CSS 2.1 §17.6.2.1 style precedence: double > solid > dashed > dotted >
+// (groove/ridge/inset/outset, folded into Solid by the computed style) > none.
+pub fn border_style_rank(style: BorderStyle) -> u64 {
+    if style == .Double { return 5 }
+    if style == .Solid { return 4 }
+    if style == .Dashed { return 3 }
+    if style == .Dotted { return 2 }
+    0
+}
+
+fn edge_of(style: BorderStyle, width: u64) -> BorderEdge {
+    BorderEdge.new(width, style)
+}
+
+// Collapsed border width of every cell, in `cells` order.
+// `occupancy[row][column]` is the index of the cell covering that grid slot.
+pub fn compute_collapsed_borders(
+    table_top: BorderEdge,
+    table_right: BorderEdge,
+    table_bottom: BorderEdge,
+    table_left: BorderEdge,
+    cells: Vec<CollapseCell>,
+    occupancy: Vec<Vec<Option<u64>>>,
+    row_count: u64,
+    column_count: u64,
+) -> Vec<CellBorders> {
+    let result: Vec<CellBorders> = []
+    for cell in cells {
+        let own: Vec<BorderEdge> = [cell.top, cell.right, cell.bottom, cell.left]
+        let resolved_top = resolve_side(
+            0, cell, own[0], table_top, cells, occupancy, row_count, column_count,
+        )
+        let resolved_right = resolve_side(
+            1, cell, own[1], table_right, cells, occupancy, row_count, column_count,
+        )
+        let resolved_bottom = resolve_side(
+            2, cell, own[2], table_bottom, cells, occupancy, row_count, column_count,
+        )
+        let resolved_left = resolve_side(
+            3, cell, own[3], table_left, cells, occupancy, row_count, column_count,
+        )
+        result.push(CellBorders {
+            top: resolved_top,
+            right: resolved_right,
+            bottom: resolved_bottom,
+            left: resolved_left,
+        })
+    }
+    result
+}
+
+fn occupancy_at(occupancy: Vec<Vec<Option<u64>>>, row: u64, column: u64) -> Option<u64> {
+    if row < occupancy.len() && column < occupancy[row].len() {
+        occupancy[row][column]
+    } else {
+        .None
+    }
+}
+
+fn cell_at(cells: Vec<CollapseCell>, index: u64) -> CollapseCell {
+    if index < cells.len() { cells[index] } else {
+        CollapseCell {
+            row: 0, column: 0, rowspan: 1, colspan: 1,
+            top: BorderEdge.none(), right: BorderEdge.none(),
+            bottom: BorderEdge.none(), left: BorderEdge.none(),
+        }
+    }
+}
+
+fn resolve_side(
+    side: u64,
+    cell: CollapseCell,
+    own: BorderEdge,
+    table_edge: BorderEdge,
+    cells: Vec<CollapseCell>,
+    occupancy: Vec<Vec<Option<u64>>>,
+    row_count: u64,
+    column_count: u64,
+) -> u64 {
+    let candidates: Vec<BorderCandidate> = [
+        BorderCandidate { width: own.width, style: own.style, origin: BORDER_ORIGIN_CELL },
+    ]
+    if side == 0 {
+        if cell.row == 0 {
+            candidates.push(BorderCandidate {
+                width: table_edge.width, style: table_edge.style, origin: BORDER_ORIGIN_TABLE,
+            })
+        } else {
+            let column = cell.column
+            let end = if cell.column + cell.colspan < column_count {
+                cell.column + cell.colspan
+            } else {
+                column_count
+            }
+            while column < end {
+                match occupancy_at(occupancy, cell.row - 1, column) {
+                    .Some(neighbor) => {
+                        let nb = cell_at(cells, neighbor)
+                        candidates.push(BorderCandidate {
+                            width: nb.bottom.width, style: nb.bottom.style, origin: BORDER_ORIGIN_CELL,
+                        })
+                    }
+                    .None => {}
+                }
+                column += 1
+            }
+        }
+    } else if side == 1 {
+        let right_column = cell.column + cell.colspan
+        if right_column >= column_count {
+            candidates.push(BorderCandidate {
+                width: table_edge.width, style: table_edge.style, origin: BORDER_ORIGIN_TABLE,
+            })
+        } else {
+            let rows_end = if cell.row + cell.rowspan < row_count {
+                cell.row + cell.rowspan
+            } else {
+                row_count
+            }
+            let r = cell.row
+            while r < rows_end {
+                match occupancy_at(occupancy, r, right_column) {
+                    .Some(neighbor) => {
+                        let nb = cell_at(cells, neighbor)
+                        candidates.push(BorderCandidate {
+                            width: nb.left.width, style: nb.left.style, origin: BORDER_ORIGIN_CELL,
+                        })
+                    }
+                    .None => {}
+                }
+                r += 1
+            }
+        }
+    } else if side == 2 {
+        let bottom_row = cell.row + cell.rowspan
+        if bottom_row >= row_count {
+            candidates.push(BorderCandidate {
+                width: table_edge.width, style: table_edge.style, origin: BORDER_ORIGIN_TABLE,
+            })
+        } else {
+            let column = cell.column
+            let end = if cell.column + cell.colspan < column_count {
+                cell.column + cell.colspan
+            } else {
+                column_count
+            }
+            while column < end {
+                match occupancy_at(occupancy, bottom_row, column) {
+                    .Some(neighbor) => {
+                        let nb = cell_at(cells, neighbor)
+                        candidates.push(BorderCandidate {
+                            width: nb.top.width, style: nb.top.style, origin: BORDER_ORIGIN_CELL,
+                        })
+                    }
+                    .None => {}
+                }
+                column += 1
+            }
+        }
+    } else {
+        if cell.column == 0 {
+            candidates.push(BorderCandidate {
+                width: table_edge.width, style: table_edge.style, origin: BORDER_ORIGIN_TABLE,
+            })
+        } else {
+            let rows_end = if cell.row + cell.rowspan < row_count {
+                cell.row + cell.rowspan
+            } else {
+                row_count
+            }
+            let r = cell.row
+            while r < rows_end {
+                match occupancy_at(occupancy, r, cell.column - 1) {
+                    .Some(neighbor) => {
+                        let nb = cell_at(cells, neighbor)
+                        candidates.push(BorderCandidate {
+                            width: nb.right.width, style: nb.right.style, origin: BORDER_ORIGIN_CELL,
+                        })
+                    }
+                    .None => {}
+                }
+                r += 1
+            }
+        }
+    }
+    resolve_border_conflict(candidates)
+}

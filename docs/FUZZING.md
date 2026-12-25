@@ -1,13 +1,13 @@
 # Fuzzing
 
-Megi's parsers process **untrusted input** (HTML, CSS, URL strings), so they are fuzzed
+Cruor's parsers process **untrusted input** (HTML, CSS, URL strings), so they are fuzzed
 with [libFuzzer](https://llvm.org/docs/LibFuzzer.html) through
 [`cargo-fuzz`](https://github.com/rust-fuzz/cargo-fuzz). This document covers the offline
 local workflow, the targets, the corpus and the crash-triage policy. The security policy
 itself (how to report a vulnerability) lives in [`SECURITY.md`](../SECURITY.md).
 
 > **Status**: the harness is wired into CI via
-> [`.github/workflows/fuzz-nightly.yml`](../.github/workflows/fuzz-nightly.yml). The
+> `tests/fixtures` (fuzz targets retirados con el árbol Rust). The
 > scheduled/dispatch run executes **35 harnesses** in the ASan matrix plus **10** in the
 > UBSan smoke matrix (45 scheduled entries over **35** `[[bin]]` targets in
 > `fuzz/Cargo.toml`; all 35 targets now appear in the ASan matrix, including `charset` (#1647)) under the default libFuzzer **AddressSanitizer** build
@@ -57,7 +57,7 @@ fuzz/
 │   ├── text_boundary.rs      # byte -> code-point preprocessor (raw surrogates, >U+10FFFF)
 │   ├── webp.rs               # WebP sniffing, RIFF/VP8/VP8L containers + VP8 decoding
 │   └── woff2_decode.rs       # WOFF2/@font-face decode/validation path
-├── src/lib.rs          # shared helpers (`megi_fuzz`): RIFF/WebP envelope, lossy
+├── src/lib.rs          # shared helpers (`cruor_fuzz`): RIFF/WebP envelope, lossy
 │                       #   char-boundary-safe text, length-prefixed part framing
 └── corpus/<target>/    # versioned seed inputs (small, hand-written where present; 205 files total)
 ```
@@ -88,35 +88,35 @@ cargo +nightly fuzz build          # builds every [[bin]] target
 
 | Target | Public API / surface exercised | Why it matters |
 |---|---|---|
-| `html_parse` | `megi_html::parse_document_with_options`, `megi_html::parse_fragment_with_options`, serializer | Main attack surface; tokenizer, insertion modes, foreign content, templates. Default `ParseOptions` limits are used. |
-| `text_boundary` | `megi_html::input_stream::preprocess_code_points` (raw `u32` code points) and `preprocess_str`, then the tokenizer over the normalized stream | Bytes-native: the input is read as 4-byte LE code points, so lone surrogates, values above U+10FFFF, CR/CRLF and control characters reach the preprocessor as raw code points instead of being normalised to U+FFFD by `from_utf8_lossy` first (#711). |
-| `css_parse` | `megi_css::parse_stylesheet`, `megi_css::parse_list_of_declarations`, `megi_css::tokenize` | Recursive-descent component-value parsing and tokenizer escape/URL handling. |
-| `selectors` | `megi_css::parse_selectors`, matching/specificity, `query_selector`/`query_selector_all`, `try_*` variants, `matches_with_state`/`try_matches_with_state`, `megi_css::resolve_document_styles` | Selector matching is adversarial; small deterministic DOM from input. Document-order querying (`document.querySelector`) and the `StateContext` interaction layer are fuzzed too (#700). |
-| `net_url` | `megi_net::Url::parse`, URL helpers, percent-decode/join paths | URL strings arrive from untrusted markup; must never panic. Never opens sockets. |
-| `render_pipeline` | `megi_render::render_url` with inline `data:` HTML (parse→CSS→layout→paint→PNG) | Integration glue reached by real pages. Viewport (`32..=256`), cap profile (tight vs `RenderOptions::default`), `no_network` and scripting are input-derived; scripting only for documents ≤32 KiB (#842). |
-| `js_eval` | `megi_js::JsRuntime` eval, microtasks, tasks, event dispatch under `megi_js::Budget`, with a hostile host-provider bundle installed (fetch/storage/layout/viewport/media/history/location/computed-style/worker) | Untrusted JS plus attacker-shaped provider glue (#704): providers return typed errors, `status: 0`, conflicting `content-length`, CRLF header values, NUL storage keys, `NaN`/`±∞` layout rects and viewports, and a worker loader capped at two calls. Bounded loops/recursion/stack/timers/events turn hangs into typed budget errors. Events reach real fixture elements and a listener oracle checks element dispatch (#2419). |
-| `svg_parse` | `megi_svg::render_svg_with_limits`, `megi_svg::intrinsic_size_with_limits` (XML parse + values + raster) | Untrusted inline/external SVG. Four `SvgOptions` (absent/zero/derived/`u32::MAX`) × two `Limits` profiles (128 px tight, 1024 px roomy) so the caps are exercised on both sides of the boundary (#705). |
-| `woff2_decode` | `megi_fonts::decode_web_font` / WOFF2 container handling | `@font-face` bytes are untrusted; bounded decode/validation path. |
+| `html_parse` | `cruor_html::parse_document_with_options`, `cruor_html::parse_fragment_with_options`, serializer | Main attack surface; tokenizer, insertion modes, foreign content, templates. Default `ParseOptions` limits are used. |
+| `text_boundary` | `cruor_html::input_stream::preprocess_code_points` (raw `u32` code points) and `preprocess_str`, then the tokenizer over the normalized stream | Bytes-native: the input is read as 4-byte LE code points, so lone surrogates, values above U+10FFFF, CR/CRLF and control characters reach the preprocessor as raw code points instead of being normalised to U+FFFD by `from_utf8_lossy` first (#711). |
+| `css_parse` | `cruor_css::parse_stylesheet`, `cruor_css::parse_list_of_declarations`, `cruor_css::tokenize` | Recursive-descent component-value parsing and tokenizer escape/URL handling. |
+| `selectors` | `cruor_css::parse_selectors`, matching/specificity, `query_selector`/`query_selector_all`, `try_*` variants, `matches_with_state`/`try_matches_with_state`, `cruor_css::resolve_document_styles` | Selector matching is adversarial; small deterministic DOM from input. Document-order querying (`document.querySelector`) and the `StateContext` interaction layer are fuzzed too (#700). |
+| `net_url` | `cruor_net::Url::parse`, URL helpers, percent-decode/join paths | URL strings arrive from untrusted markup; must never panic. Never opens sockets. |
+| `render_pipeline` | `cruor_render::render_url` with inline `data:` HTML (parse→CSS→layout→paint→PNG) | Integration glue reached by real pages. Viewport (`32..=256`), cap profile (tight vs `RenderOptions::default`), `no_network` and scripting are input-derived; scripting only for documents ≤32 KiB (#842). |
+| `js_eval` | `cruor_js::JsRuntime` eval, microtasks, tasks, event dispatch under `cruor_js::Budget`, with a hostile host-provider bundle installed (fetch/storage/layout/viewport/media/history/location/computed-style/worker) | Untrusted JS plus attacker-shaped provider glue (#704): providers return typed errors, `status: 0`, conflicting `content-length`, CRLF header values, NUL storage keys, `NaN`/`±∞` layout rects and viewports, and a worker loader capped at two calls. Bounded loops/recursion/stack/timers/events turn hangs into typed budget errors. Events reach real fixture elements and a listener oracle checks element dispatch (#2419). |
+| `svg_parse` | `cruor_svg::render_svg_with_limits`, `cruor_svg::intrinsic_size_with_limits` (XML parse + values + raster) | Untrusted inline/external SVG. Four `SvgOptions` (absent/zero/derived/`u32::MAX`) × two `Limits` profiles (128 px tight, 1024 px roomy) so the caps are exercised on both sides of the boundary (#705). |
+| `woff2_decode` | `cruor_fonts::decode_web_font` / WOFF2 container handling | `@font-face` bytes are untrusted; bounded decode/validation path. |
 | `image_decode` | `detect_format`, `decode_with_limits` (tight + input-derived roomy profile), `decode`, `decode_scaled`, `decode_scaled_with_limits`, `decode_animated`, `decode_animated_with_limits`, `png::decode_png`, `exif::orientation` | Every public decode entry point, not just one capped call: default caps, scaled decode and the animated (ANIM/ANMF) path were unfuzzed before (#853). |
-| `exif_parse` | `megi_image::exif::orientation` | Dedicated APP1/TIFF orientation parser campaign. |
-| `hpack_decode` | `megi_net::h2::hpack`, `megi_net::h2::frame` parsing/validation helpers | Adversarial HTTP/2 HPACK blocks and frame streams (bounded). |
+| `exif_parse` | `cruor_image::exif::orientation` | Dedicated APP1/TIFF orientation parser campaign. |
+| `hpack_decode` | `cruor_net::h2::hpack`, `cruor_net::h2::frame` parsing/validation helpers | Adversarial HTTP/2 HPACK blocks and frame streams (bounded). |
 | `http_head` | HTTP header/status-line parsing surfaces | Malformed request/response head bytes must be rejected or parsed without panics or unbounded allocation. Scheduled for 300 s in the ASan matrix; not in the UBSan smoke matrix. |
 | `h2_push` | HTTP/2 PUSH_PROMISE/HEADERS/DATA parsing/reassembly helpers | Untrusted server-push/control/data frames under caps. `FrameReader`/`validate_frame` run against every legal max frame size (`64`, `DEFAULT_MAX_FRAME_SIZE`, `MAX_FRAME_SIZE`, `MAX_FRAME_SIZE_LIMIT`), and promised stream id `0` (protocol error) is exercised (#702). |
-| `body_stream` | `megi_net::{RequestBody, BodyProducer, FetchError}` streaming contract | Bounded pull-based producer/backpressure/error behavior (no socket). |
-| `webp` | WebP sniffing, RIFF/VP8/VP8L containers and VP8 lossy/lossless decoding | Single campaign merging the former `webp_vp8` and `webp_lossy` targets (#471) over the union of both corpora. RIFF inputs are decoded as-is and truncated (`/2`, `/4`, `/8`); non-container payloads are re-wrapped as `VP8 ` and `VP8L` with `megi_fuzz::riff_webp` (one shared envelope helper, #859) under a 2048 px, a 64 px and a bounded default-limit profile. |
+| `body_stream` | `cruor_net::{RequestBody, BodyProducer, FetchError}` streaming contract | Bounded pull-based producer/backpressure/error behavior (no socket). |
+| `webp` | WebP sniffing, RIFF/VP8/VP8L containers and VP8 lossy/lossless decoding | Single campaign merging the former `webp_vp8` and `webp_lossy` targets (#471) over the union of both corpora. RIFF inputs are decoded as-is and truncated (`/2`, `/4`, `/8`); non-container payloads are re-wrapped as `VP8 ` and `VP8L` with `cruor_fuzz::riff_webp` (one shared envelope helper, #859) under a 2048 px, a 64 px and a bounded default-limit profile. |
 | `js_module` | `js` module/import-map resolve/load/eval APIs with budgets | Untrusted module/import-map inputs; bounded resolver/loader calls and no network/FS. Parts are **length-prefixed** (`[u16 LE len][bytes]…`) and truncated on char boundaries, so JSON strings and module sources keep embedded NULs/high bytes instead of being clipped (#701). |
 | `charset` | Character-encoding detection/label handling | Untrusted charset labels/byte sequences must resolve or reject without panics or unbounded work. Scheduled for 300 s in the ASan matrix; not in the UBSan smoke matrix. |
 | `compression` | HTTP compression stream handling | Malformed compressed byte streams must not panic, loop, or allocate without bounds. Scheduled for 300 s in the ASan matrix; not in the UBSan smoke matrix. |
-| `container_queries` | `css` parse/tokenize + `megi_css::container` size-query parse/evaluate | `@container`/`@layer` without DOM/layout. Exercises the implemented size-query surface only (`megi_css::container` does not yet parse or evaluate style/scroll-state queries, #1429). Container sizes are input-derived and include the degenerate set (`NaN`, `±∞`, negative, `0`, `f32::MAX`, missing axis). |
-| `dom_mutate` | `megi_core::Document` arena mutations + `validate_invariants()` | Exercises DOM insert/remove/reparent/text-coalesce invariants on arbitrary mutation sequences. |
+| `container_queries` | `css` parse/tokenize + `cruor_css::container` size-query parse/evaluate | `@container`/`@layer` without DOM/layout. Exercises the implemented size-query surface only (`cruor_css::container` does not yet parse or evaluate style/scroll-state queries, #1429). Container sizes are input-derived and include the degenerate set (`NaN`, `±∞`, negative, `0`, `f32::MAX`, missing axis). |
+| `dom_mutate` | `cruor_core::Document` arena mutations + `validate_invariants()` | Exercises DOM insert/remove/reparent/text-coalesce invariants on arbitrary mutation sequences. |
 | `dom_tree` | DOM construction/mutation-oriented parse paths | Exercises DOM tree building/mutation surfaces from fuzzer input and asserts `validate_invariants()` after the bounded mutation stream (#2421). |
 | `font_decode` | `fonts` SFNT/WOFF2 table parsing & decoding | Exercises direct font decoding paths against malformed font tables. |
 | `fonts_shape` | Font/shaping input paths | Exercises font parsing/shaping-related surfaces. |
-| `layout_resolve` | `megi_css::resolve_document_styles_with_viewport` + `megi_layout::layout_document` | Exercises layout length/constraint resolution under adversarial inputs, isolated from paint/raster/JS with a 64 KiB input cap and a 32..=256 viewport (#2420). |
+| `layout_resolve` | `cruor_css::resolve_document_styles_with_viewport` + `cruor_layout::layout_document` | Exercises layout length/constraint resolution under adversarial inputs, isolated from paint/raster/JS with a 64 KiB input cap and a 32..=256 viewport (#2420). |
 | `layout_tree` | Layout tree construction paths | Exercises layout-tree building from parser/style inputs. |
 | `net_surface` | `net` URL/header/cookie/range/HTTP parser surfaces | Exercises network header, cookie, range, and HTTP parsing boundaries. |
 | `paint_display_list` | Paint/display-list generation paths | Exercises display-list/paint command generation. |
-| `ipc_response` | `megi_browser::ipc::validate_response` over untrusted JSON | Untrusted renderer responses with fuzzer-derived baseline generations, including `u64::MAX` saturation, field-bound and stale-generation oracles (#2418). |
+| `ipc_response` | `cruor_browser::ipc::validate_response` over untrusted JSON | Untrusted renderer responses with fuzzer-derived baseline generations, including `u64::MAX` saturation, field-bound and stale-generation oracles (#2418). |
 | `ipc_wire` | Versioned/legacy IPC wire framing decoders | Adversarial framed headers and payload lengths. |
 | `net_file_url` | `file://` URL parsing and `FileGrantTable` containment | Untrusted file URLs must stay inside the granted roots. |
 | `cookie_parse` | RFC 6265 cookie parsing and jar storage | Malformed cookie headers under bounded storage. |
@@ -145,7 +145,7 @@ done
 ```
 
 Notes:
-- `js_eval` and `js_module` need `-detect_leaks=0` because of a constant third-party Boa
+- `js_eval` and `js_module` need `-detect_leaks=0` because of a constant third-party
   one-time allocation (not a host leak that grows per iteration); this does not suppress
   ASan/UBSan signals for actual bugs.
 - `render_pipeline` is expensive (full layout+raster+PNG per iteration): prefer
@@ -223,7 +223,7 @@ When libFuzzer finds a crash it writes the reproducer to
 - **UBSan (UndefinedBehaviorSanitizer):** a dedicated `fuzz-ubsan` smoke matrix runs
   UB checks (120 s) on representative parser/decoder targets
   (`html_parse, css_parse, selectors, net_url, image_decode, hpack_decode, svg_parse,
-  webp, container_queries, text_boundary`), excluding Boa-embedding JS targets with known
+  webp, container_queries, text_boundary`), excluding JS-engine targets with known
   third-party leak/compat constraints under sanitizers. cargo-fuzz 0.13.2 has no
   `undefined` sanitizer value, so the jobs pass `--sanitizer none` and enable UB checks
   with `RUSTFLAGS="-Zub-checks=yes -Cdebug-assertions=on"` (the `fuzz-nightly.yml`
@@ -232,9 +232,9 @@ When libFuzzer finds a crash it writes the reproducer to
   `net_url`, `js_eval` and `js_module` decode with `String::from_utf8_lossy` by design — their
   parsers take `&str`. The raw byte → code-point layer (lone surrogates encoded as `u32`,
   values above U+10FFFF, CR/CRLF, control characters) is covered instead by the bytes-native
-  `text_boundary` target (#711), so a fix in `megi_html::input_stream` cannot hide behind lossy
+  `text_boundary` target (#711), so a fix in `cruor_html::input_stream` cannot hide behind lossy
   decoding.
-- **LSan/leaks:** `js_eval` and `js_module` pass `-detect_leaks=0` for the constant Boa
+- **LSan/leaks:** `js_eval` and `js_module` pass `-detect_leaks=0` for the constant
   one-time allocation noted above; this does not suppress ASan/UBSan bug signals.
 - **Triage:** sanitizer failures upload `fuzz/artifacts/` and corpus snapshots as workflow
   artifacts. Reproduce locally with `cargo +nightly fuzz run <target> <artifact>` (for UB
@@ -250,13 +250,13 @@ Known non-crashes (do not report): the 3 `xmlViolation` tokenizer failures are d
 
 ## CI
 
-[`.github/workflows/fuzz-nightly.yml`](../.github/workflows/fuzz-nightly.yml):
+`tests/fixtures` (fuzz targets retirados con el árbol Rust):
 
 - triggers: `schedule` (daily, 03:17 UTC), `workflow_dispatch`, and `pull_request` when
   `fuzz/**`, `.github/workflows/fuzz-nightly.yml`, engine crates, or root manifests change;
 - **ASan matrix** (`fuzz`): per-target budgets and flags are defined in the `strategy.matrix`
   of `.github/workflows/fuzz-nightly.yml` (the single source of truth); all targets use
-  `-rss_limit_mb=2048 -timeout=25`, with `-detect_leaks=0` for the Boa-embedding targets;
+  `-rss_limit_mb=2048 -timeout=25`, with `-detect_leaks=0` for the JS-engine targets;
 - **UBSan smoke** (`fuzz-ubsan`, 10 targets): 120 s with UB checks enabled via
   `RUSTFLAGS="-Zub-checks=yes -Cdebug-assertions=on"` and `--sanitizer none` on
   representative targets (see Sanitizers above);
@@ -304,11 +304,11 @@ get that:
   `--targets "html_parse css_parse"`, `--out target/soak`. It keeps
   `fuzz/corpus/<target>` between rotations, mirrors any libFuzzer artifact into
   `target/soak/crashes/<target>/`, and exits non-zero if a target run failed.
-  `js_eval`/`js_module` run with `-detect_leaks=0` for the Boa reason above.
+  `js_eval`/`js_module` run with `-detect_leaks=0` for the reason above.
 
 Memory/runtime signals during a soak: libFuzzer already aborts on
 `-rss_limit_mb=4096` and `-timeout=25`, so a runaway allocation or an infinite loop
-shows up as a normal artifact to triage. Leak detection stays on for the non-Boa
+shows up as a normal artifact to triage. Leak detection stays on for the other
 targets; `valgrind`/`heaptrack` on a single reproducer is the next step when an
 artifact looks like a leak rather than a crash:
 

@@ -123,7 +123,7 @@ degrada son los presupuestos de tiempo y los avisos de recursos, no la estructur
   `data:image/svg+xml`.
 
   **Actualización (2026-12-01)**: corregido el truncado. El tope global de
-  `megi-core` para un valor de atributo era 64 KiB y cortaba en seco el
+  `cruor-core` para un valor de atributo era 64 KiB y cortaba en seco el
   `src="data:image/svg+xml;base64,…"` sintético (los pikchr de sqlite rondan
   50 KiB de markup → ~67 KiB en base64). El tope es ahora 2 MiB, suficiente para
   el máximo de 1 MiB de markup inline más su expansión base64. Render local de
@@ -229,8 +229,8 @@ ejecuciones (`sha256 f2b8e932…`). Regresión en
 
 **Actualización 2 (2026-12-01, índice persistente)**: el escaneo en frío ya no
 lee y parsea 993 MB de fuentes en cada proceso. `crates/fonts/src/db/font_cache.rs`
-guarda los `FaceInfo` en `$XDG_CACHE_HOME/megi/system-fonts.idx` (o
-`$HOME/.cache`; `MEGI_FONT_CACHE` lo sobrescribe) y los revalida con un
+guarda los `FaceInfo` en `$XDG_CACHE_HOME/cruor/system-fonts.idx` (o
+`$HOME/.cache`; `CRUOR_FONT_CACHE` lo sobrescribe) y los revalida con un
 fingerprint de rutas + `(len, mtime)` + directorios/configs de fontconfig. Un
 acierto registra las caras desde el índice; solo los ficheros de las familias
 que la página usa se abren después, para medir texto. Medición release con
@@ -243,7 +243,7 @@ con índice:  fonts   105,5 ms · layout 42,0 ms · total   178,2 ms
 ```
 
 PNG byte-idéntico (`sha256 f2b8e932…`). El precio es que **la primera** ejecución
-tras instalar Megi (o tras cambiar una fuente) construye el índice y paga el
+tras instalar Cruor (o tras cambiar una fuente) construye el índice y paga el
 escaneo completo; las siguientes arrancan en frío sin leer las 2.920 fuentes.
 La invalidación y el round-trip están cubiertos por
 `crates/fonts/src/db/font_cache.rs`, tests `round_trip_preserves_faces_and_rejects_a_changed_tree`
@@ -381,7 +381,7 @@ La medición local reproducible está en
 de la mitad de la latencia serial), 45 caras —el caso de rust-lang— terminan en
 menos de la mitad del coste serial, 20 caras nunca superan
 `MAX_BATCH_CONCURRENCY=12`, los fallos avisan en orden de declaración y una cara
-de 9,6 MB ya se registra. `cargo test -p megi-render --test webfont_batch_tests`
+de 9,6 MB ya se registra. `cargo test -p cruor-render --test webfont_batch_tests`
 → **6 passed**. La nota antigua de
 [`REAL-SITE-STYLE-BUDGET.md`](REAL-SITE-STYLE-BUDGET.md) que describe el
 prefetch de 45 URLs como neutral se refiere a otro experimento (pedir todo de
@@ -452,7 +452,7 @@ exactamente un Module Record por URL resuelto):
 
 - el evaluador síncrono creaba su mapa `done` **por llamada**, así que cada
   `<script type="module">` reevaluaba todas sus dependencias;
-- el cargador nativo de Boa cacheaba los `Module` por `(referente, especificador)`
+- el cargador nativo cacheaba los `Module` por `(referente, especificador)`
   y hacía `cache.clear()` al llenarse, de modo que dos importadores del mismo
   archivo recibían Module Records distintos.
 
@@ -493,17 +493,17 @@ exigía que un `max-width:100%` de autor encogiera el control por debajo de 100 
 consecuencia del ancho de 20 px. Chrome mide 504 px en ese mismo markup, así que la guarda
 pasa a exigir que el control no baje de su ancho intrínseco.
 
-## Paridad live Megi vs Chrome
+## Paridad live Cruor vs Chrome
 
 Medición del **2026-12-02** con `tools/live_parity.py` (ver
 [VISUAL-PARITY.md](VISUAL-PARITY.md#por-qué-las-instantáneas-no-pueden-medir-paridad-real)
 para por qué las instantáneas versionadas no sirven para esto): 26 URLs del
 manifiesto, viewport 1024×768, factor de escala 1, 3 s de tiempo virtual en Chrome,
-binario release de Megi (fuentes del sistema, como Chrome), criterio de píxel
+binario release de Cruor (fuentes del sistema, como Chrome), criterio de píxel
 cambiado `max(|ΔR|,|ΔG|,|ΔB|) > 16`. `peor zona` es la baldosa 8×6 con mayor
 diferencia media (coordenada de su esquina superior izquierda), útil para saber
 *dónde* divergen antes de abrir el PNG. `phoronix` queda fuera de la tabla: Chrome
-recibe un muro anti-bot y Megi la página real, así que el número no mediría
+recibe un muro anti-bot y Cruor la página real, así que el número no mediría
 paridad (el script lo marca como omitido).
 
 | id | antes | ahora | diff media | peor zona |
@@ -622,7 +622,7 @@ scripts), no en el layout.
 
 Sitios con errores reales de script, todos identificados y ninguno de maquetación:
 `phoronix` (muro anti-bot de Cloudflare sirve un interstitial a Chrome y la página
-real a Megi), `torproject` (`modernizr.js` llama a una entrada no invocable de
+real a Cruor), `torproject` (`modernizr.js` llama a una entrada no invocable de
 `Modernizr._q`), `adafruit` (una `<video>` con `NotSupportedError` por códec),
 `inter_fonts` (top-level await que no cierra dentro del presupuesto), y el bundle
 `ext.centralNotice` de Wikipedia (`TypeError: not a callable function` dentro de
@@ -645,10 +645,10 @@ sitios con el mismo método:
 | sqlite_lang | 12,42 % | **15,85 %** |
 
 `sqlite.org/lang_select.html` empeoró 3,4 puntos. La captura lado a lado muestra la causa: su
-cabecera usa `.logo { float: left }` y `.menu::before { content: ""; clear: both }`, y Megi coloca el
+cabecera usa `.logo { float: left }` y `.menu::before { content: ""; clear: both }`, y Cruor coloca el
 bloque `.menu` **al lado** del float en vez de dejar que fluya debajo. Un caso mínimo
 (`/tmp/clr.html`: logo flotante a la izquierda + `.menu::before{content:"";clear:both}`) lo confirma:
-Chrome da `left=8`, Megi `left=108`.
+Chrome da `left=8`, Cruor `left=108`.
 
 Arreglarlo de verdad exige que el formato inline evite los floats por sí mismo. Lo probé: quitar el
 desplazamiento del bloque en `crates/layout/src/block/core.rs` hace que el caso mínimo coincida con
@@ -659,7 +659,7 @@ Así que el experimento se revirtió y queda como limitación conocida, no como 
 ### Ronda 52: los iconos SVG (2026-12-03)
 
 Dos defectos hacían que los iconos de cualquier web con sprite salieran vacíos o diminutos.
-Reproducido en mínimo (Chrome 233 px del icono, Megi 0):
+Reproducido en mínimo (Chrome 233 px del icono, Cruor 0):
 
 1. **`<use href="#id">` no veía símbolos de otro `<svg>`.** El patrón de Bootstrap Icons:
    un `<svg width="0" height="0">` lleno de `<symbol>` y, más abajo, iconos sueltos que
@@ -689,15 +689,15 @@ compartido, símbolo local no duplicado, recuadro CSS).
 ### Lectura de la tabla
 
 - **`cnn_lite` 98,6 %** no es un fallo de layout: Chrome pinta un diálogo de
-  consentimiento de cookies inyectado por JS que Megi no llega a montar, y ese
+  consentimiento de cookies inyectado por JS que Cruor no llega a montar, y ese
   panel oscuro cubre casi todo el viewport. El texto de la página coincide línea a
   línea hasta que el panel lo tapa. Es una diferencia **funcional** (la cadena de
-  cookies llega a Chrome y no a Megi), no de pintado.
+  cookies llega a Chrome y no a Cruor), no de pintado.
 - **`adafruit` 64,7 %** acumula defectos funcionales: el carrito ya construye su
   modelo, pero la ficha sigue sin media decodificable (`NotSupportedError`), la
   página no termina de estabilizarse antes del presupuesto de 5 s y los anuncios
   nunca llegan.
-- los sitios donde Megi **compite en pintado puro** son los de contenido estático:
+- los sitios donde Cruor **compite en pintado puro** son los de contenido estático:
   `jim_nielsen` 4,66 %, `rust_book` 4,75 %, `rust` 5,21 %, `httpbin_forms` 6,44 %,
   `wiby` 7,21 %, `example` 7,77 %. El suelo de esta métrica es el *hinting* del
   texto: la página mínima de `example` tiene las cajas a ±1 px de Chrome y aún así
@@ -718,7 +718,7 @@ compartido, símbolo local no duplicado, recuadro CSS).
   puntúan mejor que uno correcto).
 
 Reproducir: `python3 tools/live_parity.py --out /tmp/live-parity`; cada sitio deja
-`<id>-megi.png`, `<id>-chrome.png` y `<id>-side.png` (lado a lado) y el resumen en
+`<id>-cruor.png`, `<id>-chrome.png` y `<id>-side.png` (lado a lado) y el resumen en
 `/tmp/live-parity/parity.md`.
 
 ### Ronda 44 (2026-12-02): `document.implementation.hasFeature` y Modernizr
@@ -791,7 +791,7 @@ las métricas de texto de todo el motor. Barrido completo (`python3 tools/live_p
 
 | Sitio | % cambiados | Diff media | Peor zona |
 |---|---:|---:|---|
-| cnn_lite | 98,60 | 153,3 | consentimiento de cookies (Chrome pinta un panel que Megi no monta) |
+| cnn_lite | 98,60 | 153,3 | consentimiento de cookies (Chrome pinta un panel que Cruor no monta) |
 | adafruit | 73,95 | 104,1 | banner de consentimiento + `<video>` sin decodificar |
 | pjrc_store | 34,41 | 38,0 | imagen del producto desplazada respecto al texto |
 | spacejam | 33,44 | 23,7 | estrellas del fondo (ya a la fase correcta) |
@@ -858,7 +858,7 @@ contenedor flotado de elementos flotados se pinta como en Chrome.
 
 `fedora_docs` y `arch_wiki` puntuaban 99,91 % y 99,89 %: no era el motor, era la
 referencia. Chrome headless recibe el challenge de **Anubis** (prueba de trabajo de
-Techaro) con la página «Acceso denegado», mientras Megi obtiene el documento real. El
+Techaro) con la página «Acceso denegado», mientras Cruor obtiene el documento real. El
 detector de muros de `tools/live_parity.py` ya conocía Cloudflare; ahora reconoce
 `acceso denegado`, `access denied: error code`, `anubis from techaro` y
 `protected by anubis`, y los dos sitios se reportan como omitidos en vez de penalizar
@@ -926,7 +926,7 @@ línea de trabajo de memoria.
 
 ### Ronda 56: el navbar era el mínimo automático del flex (arreglado)
 
-La pista de la ronda anterior apuntaba a `crates/layout/src/flex`, y ahí estaba. Con `MEGI_DBG_FLEX=1` en el
+La pista de la ronda anterior apuntaba a `crates/layout/src/flex`, y ahí estaba. Con `CRUOR_DBG_FLEX=1` en el
 cálculo de la altura de línea salió:
 
     DBG flex row items=9 lines=1 measured=108 sizes=[108.0, 85.0, 85.0, 85.0, 85.0, 85.0, 108.0, 85.0, 85.0]
@@ -1020,7 +1020,7 @@ a 40 px de alto, así que la altura no viene de su contenido. La altura del `ul`
 `nowrap`) **cambia con el modo de envolvimiento**, o sea que se está resolviendo en el reparto de líneas del
 contenedor flex y no en el contenido.
 
-Es un caso de `flex-wrap: wrap` con altura automática que Megi resuelve mal; el siguiente paso es instrumentar
+Es un caso de `flex-wrap: wrap` con altura automática que Cruor resuelve mal; el siguiente paso es instrumentar
 `crates/layout/src/flex` (altura de línea frente a `align-content`) con este fixture mínimo, no seguir mirando
 el CSS de postgresql. Queda abierto con esa pista.
 
@@ -1053,7 +1053,7 @@ descarga de imágenes ocurra antes del stage de scripting; hoy ocurre después.
 
 ### Ronda 51 (2026-12-03): el pico de 1 GB está en el rasterizado
 
-`MEGI_TRACE_PHASES=1` ahora imprime `rss` y `hwm` (`VmHWM`, el máximo del proceso) en cada
+`CRUOR_TRACE_PHASES=1` ahora imprime `rss` y `hwm` (`VmHWM`, el máximo del proceso) en cada
 frontera de etapa, con marcadores nuevos tras rasterizar y tras codificar el PNG. En
 erlang.org (1024×768):
 
@@ -1075,7 +1075,7 @@ imágenes. Tres medidas que lo acotan:
 | sin `filter`/`box-shadow` (override CSS) | 1087 MiB |
 | `--parallel-threads 1` / 2 / 4 | 1087 MiB |
 
-Descartadas por instrumentación directa, todas con `MEGI_TRACE_PHASES=1`:
+Descartadas por instrumentación directa, todas con `CRUOR_TRACE_PHASES=1`:
 
 * `blur_rgba` no se ejecuta en la página (cero llamadas), así que no son los planos `f32`.
 * Ningún `Pixmap::new` pide más de 4 Mpx (el propio lienzo son 786 kpx = 3 MB).
@@ -1096,7 +1096,7 @@ convierte en `["sans-serif"]`, `has_generic` es cierto y `Database::font_for_ren
 llama a `system_generic_font` → `system_fallback_db()` (`crates/fonts/src/db.rs:318`, un `OnceLock<FontDatabase>` con
 `FontDatabase::from_system()`), es decir **carga e indexa todas las fuentes instaladas del host durante el pintado**.
 Encaja con todas las medidas: sólo con scripting (ese texto lo inyecta la página), escala con el viewport porque multiplica
-las bandas que compiten por la misma inicialización, y `~/.cache/megi/` está vacío en este host, así que ni la caché de
+las bandas que compiten por la misma inicialización, y `~/.cache/cruor/` está vacío en este host, así que ni la caché de
 índices amortigua el coste. El backtrace de `system_fallback_db()` lo confirma y precisa la ruta: `FontDatabase::font` ← `measure_text` ←
 `final_stage`, es decir **la carga entra por la MEDICIÓN de texto del layout**, no por el rasterizado. Dos intentos
 descartados en el mismo turno, ambos medidos con el mismo render: (a) preferir la cara local antes de

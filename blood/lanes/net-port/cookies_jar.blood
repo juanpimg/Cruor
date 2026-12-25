@@ -1,0 +1,418 @@
+namespace cruor_net
+
+// Bounded RFC 6265 cookie store. Ported from crates/net/src/cookies/jar.rs.
+// The injectable clock becomes an explicit `now` (Unix seconds) argument.
+
+@derive(Eq)
+pub struct CookieJar {
+    cookies: Vec<Cookie>,
+    next_creation: u64,
+}
+
+pub fn CookieJar.new() -> CookieJar {
+    CookieJar { cookies: [], next_creation: 0 }
+}
+
+pub fn CookieJar.default() -> CookieJar { CookieJar.new() }
+
+pub fn CookieJar.len(j: CookieJar) -> u64 { j.cookies.len() }
+
+pub fn CookieJar.is_empty(j: CookieJar) -> bool { j.cookies.len() == 0 }
+
+pub fn CookieJar.clear(mut j: CookieJar) { j.cookies.clear() }
+
+// Owned snapshot of the stored cookies (Rust returns an iterator of refs).
+pub fn CookieJar.iter(j: CookieJar) -> Vec<Cookie> { j.cookies.clone() }
+
+// Purges expired cookies; returns how many were removed.
+pub fn CookieJar.remove_expired(mut j: CookieJar, now: i64) -> u64 {
+    let before = j.cookies.len()
+    let kept: Vec<Cookie> = []
+    for cookie in j.cookies.clone() {
+        if !cookie.is_expired(now) {
+            kept.push(cookie.clone())
+        }
+    }
+    j.cookies = kept
+    before - j.cookies.len()
+}
+
+// Parses and stores every Set-Cookie header; returns how many were applied.
+pub fn CookieJar.store_from_response(
+    mut j: CookieJar,
+    request_url: Url,
+    headers: Vec<(str, str)>,
+    now: i64,
+) -> u64 {
+    let applied: u64 = 0
+    for pair in headers {
+        if !std.text.eq_ignore_ascii_case(pair.0, "set-cookie") {
+            continue
+        }
+        if j.store_set_cookie(request_url.clone(), pair.1, now) {
+            applied += 1
+        }
+    }
+    applied
+}
+
+pub fn CookieJar.store_set_cookie(
+    mut j: CookieJar,
+    request_url: Url,
+    set_cookie: str,
+    now: i64,
+) -> bool {
+    j.store_set_cookie_inner(request_url, set_cookie, true, now)
+}
+
+// RFC 6265 §5.3 non-HTTP API rules (document.cookie): only http(s) documents,
+// HttpOnly cookies are invisible to script and cannot be overwritten.
+pub fn CookieJar.store_from_document(
+    mut j: CookieJar,
+    document_url: Url,
+    cookie_string: str,
+    now: i64,
+) -> bool {
+    let scheme = document_url.scheme()
+    if (scheme != Scheme.Http && scheme != Scheme.Https) || document_url.host().len() == 0 {
+        return false
+    }
+    j.store_set_cookie_inner(document_url, cookie_string, false, now)
+}
+
+fn CookieJar.store_set_cookie_inner(
+    mut j: CookieJar,
+    request_url: Url,
+    set_cookie: str,
+    from_http: bool,
+    now: i64,
+) -> bool {
+    let parsed = match (try parse_set_cookie(set_cookie, request_url.clone(), now)) {
+        .Ok(p) => p,
+        .Err(_) => return false,
+    }
+    if !from_http && parsed.http_only {
+        return false
+    }
+    if parsed.name.len() + parsed.value.len() > COOKIE_MAX_BYTES {
+        return false
+    }
+    if parsed.secure && request_url.scheme() != Scheme.Https {
+        return false
+    }
+    let name_lower = url_lower(parsed.name.clone())
+    if name_lower.starts_with("__host-") {
+        if !parsed.secure {
+            return false
+        }
+        match parsed.domain.clone() {
+            .Some(_) => return false,
+            .None => {}
+        }
+        match parsed.path.clone() {
+            .Some(path) => {
+                if path != "/" {
+                    return false
+                }
+            }
+            .None => return false,
+        }
+    }
+    if name_lower.starts_with("__secure-") && !parsed.secure {
+        return false
+    }
+    let host = url_lower(request_url.host())
+    let host_only = match parsed.domain.clone() {
+        .Some(_) => false,
+        .None => true,
+    }
+    let domain = match parsed.domain.clone() {
+        .Some(d) => d,
+        .None => host,
+    }
+    let path = match parsed.path.clone() {
+        .Some(p) => p,
+        .None => default_cookie_path(request_url.clone()),
+    }
+    let deleting = match parsed.expires.clone() {
+        .Some(expires) => expires <= now,
+        .None => false,
+    }
+    let existing: Option<u64> = Option.None
+    let index: u64 = 0
+    while index < j.cookies.len() {
+        let c = j.cookies[index].clone()
+        if c.name == parsed.name && c.domain == domain && c.path == path {
+            existing = Option.Some(index)
+            break
+        }
+        index += 1
+    }
+    if !from_http {
+        match existing.clone() {
+            .Some(i) => {
+                if j.cookies[i].http_only {
+                    return false
+                }
+            }
+            .None => {}
+        }
+    }
+    if deleting {
+        match existing.clone() {
+            .Some(i) => {
+                let _ = try j.cookies.remove(i)
+                return true
+            }
+            .None => return false,
+        }
+    }
+    let creation = match existing.clone() {
+        .Some(i) => j.cookies[i].created,
+        .None => {
+            let c = j.next_creation
+            j.next_creation += 1
+            c
+        }
+    }
+    let cookie = Cookie {
+        name: parsed.name,
+        value: parsed.value,
+        domain,
+        host_only,
+        path,
+        secure: parsed.secure,
+        same_site: parsed.same_site,
+        http_only: parsed.http_only,
+        expires: parsed.expires,
+        created: creation,
+    }
+    match existing {
+        .Some(i) => j.cookies[i] = cookie,
+        .None => {
+            let stored_domain = cookie.domain.clone()
+            j.cookies.push(cookie)
+            j.enforce_domain_capacity(stored_domain, now)
+            j.enforce_capacity(now)
+        }
+    }
+    true
+}
+
+// Evicts the oldest cookies of `domain` past the per-domain cap; only that
+// domain is considered, so one origin can never displace another's cookies.
+fn CookieJar.enforce_domain_capacity(mut j: CookieJar, domain: str, now: i64) {
+    let count: u64 = 0
+    for c in j.cookies.clone() {
+        if c.domain == domain {
+            count += 1
+        }
+    }
+    while count > COOKIE_MAX_PER_DOMAIN {
+        let victim: Option<u64> = Option.None
+        let victim_session = false
+        let victim_created: u64 = 0
+        let index: u64 = 0
+        while index < j.cookies.len() {
+            let c = j.cookies[index].clone()
+            if c.domain == domain {
+                let session = match c.expires {
+                    .None => true,
+                    .Some(_) => false,
+                }
+                let better = match victim.clone() {
+                    .None => true,
+                    .Some(_) => {
+                        (session && !victim_session)
+                            || (session == victim_session && c.created < victim_created)
+                    }
+                }
+                if better {
+                    victim = Option.Some(index)
+                    victim_session = session
+                    victim_created = c.created
+                }
+            }
+            index += 1
+        }
+        match victim {
+            .Some(i) => {
+                let _ = try j.cookies.remove(i)
+                count -= 1
+            }
+            .None => break,
+        }
+    }
+    let _ = now
+}
+
+// Global cap: drop expired entries first, then the oldest session cookie (or
+// the oldest persistent one when every cookie is persistent).
+fn CookieJar.enforce_capacity(mut j: CookieJar, now: i64) {
+    if j.cookies.len() <= COOKIE_MAX_COOKIES {
+        return
+    }
+    let kept: Vec<Cookie> = []
+    for c in j.cookies.clone() {
+        if !c.is_expired(now) {
+            kept.push(c.clone())
+        }
+    }
+    j.cookies = kept
+    while j.cookies.len() > COOKIE_MAX_COOKIES {
+        let session_victim: Option<u64> = Option.None
+        let oldest_victim: Option<u64> = Option.None
+        let oldest_created: u64 = 0
+        let index: u64 = 0
+        while index < j.cookies.len() {
+            let c = j.cookies[index].clone()
+            match c.expires.clone() {
+                .None => match session_victim.clone() {
+                    .None => session_victim = Option.Some(index),
+                    .Some(current) => {
+                        if c.created < j.cookies[current].created {
+                            session_victim = Option.Some(index)
+                        }
+                    }
+                },
+                .Some(_) => {}
+            }
+            if oldest_victim.is_none() || c.created < oldest_created {
+                oldest_victim = Option.Some(index)
+                oldest_created = c.created
+            }
+            index += 1
+        }
+        let victim = match session_victim {
+            .Some(i) => i,
+            .None => match oldest_victim {
+                .Some(i) => i,
+                .None => 0,
+            },
+        }
+        let _ = try j.cookies.remove(victim)
+    }
+}
+
+// Cookies that would be sent for `url` at `now`, in RFC 6265 §5.4 order.
+pub fn CookieJar.cookies_for_url(j: CookieJar, url: Url, now: i64) -> Vec<Cookie> {
+    j.cookies_for_url_with_site(url, RequestSite.SameSite, now)
+}
+
+pub fn CookieJar.cookies_for_url_with_site(
+    j: CookieJar,
+    url: Url,
+    site: RequestSite,
+    now: i64,
+) -> Vec<Cookie> {
+    let host = url_lower(url.host())
+    let request_path = url.path()
+    let secure_request = request_is_secure(url)
+    let matching: Vec<Cookie> = []
+    for c in j.cookies.clone() {
+        if c.is_expired(now) {
+            continue
+        }
+        let domain_ok = if c.host_only {
+            c.domain == host
+        } else {
+            domain_matches(host.clone(), c.domain.clone())
+        }
+        if !domain_ok {
+            continue
+        }
+        if !path_matches(request_path.clone(), c.path.clone()) {
+            continue
+        }
+        if c.secure && !secure_request {
+            continue
+        }
+        let same_ok = match c.same_site {
+            .Strict => site == RequestSite.SameSite,
+            .Lax => site != RequestSite.CrossSiteSubresource,
+            .None => true,
+        }
+        if !same_ok {
+            continue
+        }
+        matching.push(c.clone())
+    }
+    // Insertion sort: longest path first, then earliest creation.
+    let i: u64 = 1
+    while i < matching.len() {
+        let item = matching[i].clone()
+        let mut_pos: u64 = i
+        while mut_pos > 0 {
+            let prev = matching[mut_pos - 1].clone()
+            let swap = prev.path.len() < item.path.len()
+                || (prev.path.len() == item.path.len() && prev.created > item.created)
+            if !swap {
+                break
+            }
+            matching[mut_pos] = prev
+            mut_pos -= 1
+        }
+        matching[mut_pos] = item
+        i += 1
+    }
+    matching
+}
+
+pub fn CookieJar.header_for_url(j: CookieJar, url: Url, now: i64) -> Option<str> {
+    j.header_for_url_with_site(url, RequestSite.SameSite, now)
+}
+
+pub fn CookieJar.header_for_url_with_site(
+    j: CookieJar,
+    url: Url,
+    site: RequestSite,
+    now: i64,
+) -> Option<str> {
+    let matching = j.cookies_for_url_with_site(url, site, now)
+    let header = cookie_format_pairs(matching)
+    if header.len() == 0 {
+        Option.None
+    } else {
+        Option.Some(header)
+    }
+}
+
+// Non-HttpOnly cookies visible to DOM scripts at `url`.
+pub fn CookieJar.cookies_for_document(j: CookieJar, url: Url, now: i64) -> Vec<Cookie> {
+    let scheme = url.scheme()
+    if (scheme != Scheme.Http && scheme != Scheme.Https) || url.host().len() == 0 {
+        return []
+    }
+    let visible: Vec<Cookie> = []
+    for c in j.cookies_for_url(url, now) {
+        if !c.http_only {
+            visible.push(c.clone())
+        }
+    }
+    visible
+}
+
+pub fn CookieJar.document_cookie_string(j: CookieJar, url: Url, now: i64) -> str {
+    let matching = j.cookies_for_document(url, now)
+    cookie_format_pairs(matching)
+}
+
+fn cookie_format_pairs(matching: Vec<Cookie>) -> str {
+    if matching.len() == 0 {
+        return ""
+    }
+    let header = ""
+    for pair in matching {
+        let entry_len = pair.name.len() + 1 + pair.value.len()
+        if header.len() + entry_len + 2 > COOKIE_MAX_HEADER_BYTES {
+            break
+        }
+        if header.len() > 0 {
+            header.push("; ")
+        }
+        header.push(pair.name)
+        header.push("=")
+        header.push(pair.value)
+    }
+    header
+}

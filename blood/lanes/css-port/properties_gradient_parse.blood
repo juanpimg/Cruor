@@ -1,0 +1,521 @@
+namespace cruor_css
+
+// Gradient parsing and background-image layer parsing.
+// Ported from crates/css/src/properties/parse/chunk3.rs and chunk4.rs.
+//
+// Blood redesign: `&mut Vec<String>` token removal rebuilds the vector;
+// `Option::take`/`or` become explicit matches; `Arc<Gradient>` becomes
+// `Gradient` (no sharing).
+
+// CSS gradient function form.
+@derive(Copy, Eq)
+pub enum GradientForm {
+    Linear,
+    Radial,
+    Conic,
+}
+
+// Parses one `background-image` layer: a plain url(...) or a CSS gradient.
+pub fn parse_background_image_component(
+    value: str,
+    font_size: f32,
+    root_font_size: f32,
+    current_color: Color,
+) -> (Option<str>, Option<Gradient>) {
+    let v = trim_commas(value.trim()).trim()
+    if v.is_empty() || eq_ignore_ascii_case(v, "none") {
+        return (.None, .None)
+    }
+    match parse_url_component(v) {
+        .Some(url) => return (.Some(url), .None),
+        .None => {}
+    }
+    let lower = to_ascii_lowercase(v)
+    if starts_with(lower, "image-set(") || starts_with(lower, "-webkit-image-set(") {
+        let prefix_len: u64 = if starts_with(lower, "-webkit-") {
+            "-webkit-image-set(".len()
+        } else {
+            "image-set(".len()
+        }
+        return (parse_image_set_url(v, prefix_len), .None)
+    }
+    if starts_with(lower, "linear-gradient(")
+        || starts_with(lower, "repeating-linear-gradient(")
+        || starts_with(lower, "radial-gradient(")
+        || starts_with(lower, "repeating-radial-gradient(")
+        || starts_with(lower, "conic-gradient(")
+        || starts_with(lower, "repeating-conic-gradient(")
+    {
+        return (.None, parse_gradient_component(v, font_size, root_font_size, current_color))
+    }
+    (.None, .None)
+}
+
+// Parses linear-gradient()/radial-gradient()/conic-gradient() and their
+// repeating forms, including color hints and `in <color-space>`.
+pub fn parse_gradient_component(
+    value: str,
+    font_size: f32,
+    root_font_size: f32,
+    current_color: Color,
+) -> Option<Gradient> {
+    let trimmed = value.trim()
+    let lower = to_ascii_lowercase(trimmed)
+    let prefix_len: u64 = 0
+    let repeating = false
+    let form: GradientForm = .Linear
+    if starts_with(lower, "repeating-linear-gradient(") {
+        prefix_len = "repeating-linear-gradient(".len()
+        repeating = true
+        form = .Linear
+    } else if starts_with(lower, "linear-gradient(") {
+        prefix_len = "linear-gradient(".len()
+        repeating = false
+        form = .Linear
+    } else if starts_with(lower, "repeating-radial-gradient(") {
+        prefix_len = "repeating-radial-gradient(".len()
+        repeating = true
+        form = .Radial
+    } else if starts_with(lower, "radial-gradient(") {
+        prefix_len = "radial-gradient(".len()
+        repeating = false
+        form = .Radial
+    } else if starts_with(lower, "repeating-conic-gradient(") {
+        prefix_len = "repeating-conic-gradient(".len()
+        repeating = true
+        form = .Conic
+    } else if starts_with(lower, "conic-gradient(") {
+        prefix_len = "conic-gradient(".len()
+        repeating = false
+        form = .Conic
+    } else {
+        return .None
+    }
+    if !ends_with(own_slice(trimmed, prefix_len - 1, trimmed.len()), ")") {
+        return .None
+    }
+    let inner = own_slice(trimmed, prefix_len, trimmed.len() - 1).trim()
+    let components = split_css_commas(inner)
+    if components.is_empty() {
+        return .None
+    }
+
+    let index: u64 = 0
+    let interpolation: InterpolationSpace = .Srgb
+    let kind: Option<GradientKind> = .None
+    if !starts_with_color_stop(components[0].clone(), current_color) {
+        let prefix_tokens = split_components(components[0].clone())
+        let parsed_interpolation = match take_interpolation_space(mut prefix_tokens) {
+            .Ok(space) => space,
+            .Err(_) => return .None,
+        }
+        interpolation = parsed_interpolation
+        let rest = std.text.join(prefix_tokens, " ").trim()
+        if form == .Linear {
+            let direction = if rest.is_empty() {
+                LinearDirection.default()
+            } else {
+                parse_linear_direction(rest)?
+            }
+            kind = .Some(.Linear(LinearGradient { direction }))
+        } else if form == .Radial {
+            let parsed: (Option<RadialShape>, Option<RadialExtent>, Option<BackgroundPosition>) =
+                if rest.is_empty() {
+                    (.None, .None, .None)
+                } else {
+                    parse_radial_prefix(rest, font_size, root_font_size)?
+                }
+            let (shape, extent, position) = parsed
+            kind = .Some(.Radial(RadialGradient {
+                shape,
+                extent,
+                position: match position {
+                    .Some(p) => p,
+                    .None => BackgroundPosition { x: .Percent(50.0), y: .Percent(50.0) },
+                },
+            }))
+        } else {
+            let parsed: (f32, Option<BackgroundPosition>) = if rest.is_empty() {
+                (0.0, .None)
+            } else {
+                parse_conic_prefix(rest, font_size, root_font_size)?
+            }
+            let (from_angle, position) = parsed
+            kind = .Some(.Conic(ConicGradient {
+                from_angle,
+                position: match position {
+                    .Some(p) => p,
+                    .None => BackgroundPosition { x: .Percent(50.0), y: .Percent(50.0) },
+                },
+            }))
+        }
+        index = 1
+    }
+    let resolved_kind: GradientKind = match kind {
+        .Some(k) => k,
+        .None =>
+            if form == .Linear {
+                .Linear(LinearGradient.default())
+            } else if form == .Radial {
+                .Radial(RadialGradient {
+                    shape: .None,
+                    extent: .None,
+                    position: BackgroundPosition { x: .Percent(50.0), y: .Percent(50.0) },
+                })
+            } else {
+                .Conic(ConicGradient {
+                    from_angle: 0.0,
+                    position: BackgroundPosition { x: .Percent(50.0), y: .Percent(50.0) },
+                })
+            },
+    }
+
+    let (stops, hints) =
+        parse_gradient_stop_list(components[index..], form, font_size, root_font_size, current_color)?
+    .Some(Gradient { kind: resolved_kind, repeating, stops, hints, interpolation })
+}
+
+// Extracts an optional `in <space>` clause from a gradient prefix, removing
+// the tokens. Err(()) for an unknown/malformed interpolation space.
+pub fn take_interpolation_space(mut tokens: Vec<str>) -> Result<InterpolationSpace, ()> {
+    let space: InterpolationSpace = .Srgb
+    let found = false
+    let index: u64 = 0
+    while index < tokens.len() {
+        if eq_ignore_ascii_case(tokens[index].trim(), "in") {
+            if found || index + 1 >= tokens.len() {
+                return .Err(())
+            }
+            let name = to_ascii_lowercase(tokens[index + 1].trim())
+            if name == "srgb" {
+                space = .Srgb
+            } else if name == "srgb-linear" {
+                space = .SrgbLinear
+            } else if name == "oklab" {
+                space = .Oklab
+            } else {
+                return .Err(())
+            }
+            found = true
+            let rebuilt: Vec<str> = []
+            for j in 0..tokens.len() {
+                if j != index && j != index + 1 {
+                    rebuilt.push(tokens[j].clone())
+                }
+            }
+            tokens.clear()
+            for item in rebuilt {
+                tokens.push(item.clone())
+            }
+            continue
+        }
+        index += 1
+    }
+    .Ok(space)
+}
+
+// Parses conic-gradient()'s `[from <angle>]? [at <position>]?` prefix.
+pub fn parse_conic_prefix(
+    value: str,
+    font_size: f32,
+    root_font_size: f32,
+) -> Option<(f32, Option<BackgroundPosition>)> {
+    let tokens = split_components(value)
+    let from_angle: f32 = 0.0
+    let position: Option<BackgroundPosition> = .None
+    let index: u64 = 0
+    while index < tokens.len() {
+        let lower = to_ascii_lowercase(tokens[index].trim())
+        if lower == "from" {
+            if index + 1 >= tokens.len() {
+                return .None
+            }
+            let angle = tokens[index + 1].clone()
+            from_angle = parse_angle_degrees(angle)?
+            index += 1
+        } else if lower == "at" {
+            let position_tokens: Vec<str> = []
+            while index + 1 < tokens.len() && position_tokens.len() < 2 {
+                let next = tokens[index + 1].trim()
+                if eq_ignore_ascii_case(next, "from") || eq_ignore_ascii_case(next, "in") {
+                    break
+                }
+                position_tokens.push(own(next))
+                index += 1
+            }
+            if position_tokens.is_empty() {
+                return .None
+            }
+            position = .Some(BackgroundPosition.parse(
+                std.text.join(position_tokens, " "),
+                font_size,
+                root_font_size,
+            )?)
+        } else {
+            return .None
+        }
+        index += 1
+    }
+    .Some((from_angle, position))
+}
+
+// Parses the color stops (and color hints) of a gradient.
+pub fn parse_gradient_stop_list(
+    components: [str],
+    form: GradientForm,
+    font_size: f32,
+    root_font_size: f32,
+    current_color: Color,
+) -> Option<(Vec<GradientStop>, Vec<Option<Length>>)> {
+    let stops: Vec<GradientStop> = []
+    let hints: Vec<Option<Length>> = []
+    let pending_hint: Option<Length> = .None
+    for component in components {
+        let tokens = split_components(component)
+        if tokens.is_empty() {
+            return .None
+        }
+        let color = parse_stop_color(tokens[0].clone(), current_color)
+        match color {
+            .Some(color) => {
+                let positions: Vec<Length> = []
+                for j in 1..tokens.len() {
+                    positions.push(parse_gradient_stop_position(
+                        tokens[j].clone(),
+                        form,
+                        font_size,
+                        root_font_size,
+                    )?)
+                    if positions.len() > 2 {
+                        return .None
+                    }
+                }
+                if positions.len() == 0 {
+                    push_gradient_stop(
+                        mut stops,
+                        mut hints,
+                        mut pending_hint,
+                        GradientStop { color, position: .None },
+                    )?
+                } else if positions.len() == 1 {
+                    push_gradient_stop(
+                        mut stops,
+                        mut hints,
+                        mut pending_hint,
+                        GradientStop { color, position: .Some(positions[0]) },
+                    )?
+                } else if positions.len() == 2 {
+                    push_gradient_stop(
+                        mut stops,
+                        mut hints,
+                        mut pending_hint,
+                        GradientStop { color, position: .Some(positions[0]) },
+                    )?
+                    // Hard stop: no hint belongs between the two copies.
+                    hints.push(.None)
+                    stops.push(GradientStop { color, position: .Some(positions[1]) })
+                } else {
+                    return .None
+                }
+            }
+            .None => {
+                // A bare position is a color hint between two stops (CSS Images 3 section 3.4.1).
+                if tokens.len() != 1 || stops.is_empty() || pending_hint.is_some() {
+                    return .None
+                }
+                pending_hint = .Some(parse_gradient_stop_position(
+                    tokens[0].clone(),
+                    form,
+                    font_size,
+                    root_font_size,
+                )?)
+            }
+        }
+        if stops.len() > MAX_GRADIENT_STOPS {
+            stops.truncate(MAX_GRADIENT_STOPS)
+            break
+        }
+    }
+    if pending_hint.is_some() || stops.len() < 2 {
+        return .None
+    }
+    let target = if stops.len() > 0 { stops.len() - 1 } else { 0 }
+    hints.truncate(target)
+    while hints.len() < target {
+        hints.push(.None)
+    }
+    .Some((stops, hints))
+}
+
+// Appends one stop, recording the pending hint between it and the previous stop.
+pub fn push_gradient_stop(
+    mut stops: Vec<GradientStop>,
+    mut hints: Vec<Option<Length>>,
+    mut pending_hint: Option<Length>,
+    stop: GradientStop,
+) -> Option<()> {
+    if stops.is_empty() {
+        if pending_hint.is_some() {
+            return .None
+        }
+    } else {
+        hints.push(pending_hint)
+        pending_hint = .None
+    }
+    stops.push(stop.clone())
+    .Some(())
+}
+
+// Parses one gradient stop position: percentages/lengths for linear/radial,
+// angles or percentages of the full turn for conic.
+pub fn parse_gradient_stop_position(
+    token: str,
+    form: GradientForm,
+    font_size: f32,
+    root_font_size: f32,
+) -> Option<Length> {
+    if form == .Conic {
+        let lower = to_ascii_lowercase(token.trim())
+        if ends_with(lower, "%") {
+            // #2140: reject non-finite percentages (1e400%, NaN%).
+            let raw = own_slice(lower, 0, lower.len() - 1)
+            return match (try std.num.parse_f32(raw.trim())) {
+                .Ok(percent) => if percent.is_finite() { .Some(.Percent(percent)) } else { .None },
+                .Err(_) => .None,
+            }
+        }
+        // A unitless zero is accepted for angles (tolerant parsing).
+        match (try std.num.parse_f32(lower)) {
+            .Ok(v) => if v == 0.0 { return .Some(.Percent(0.0)) },
+            .Err(_) => {}
+        }
+        return match parse_angle_degrees(lower) {
+            .Some(degrees) => .Some(.Percent(degrees / 3.6)),
+            .None => .None,
+        }
+    }
+    let length = Length.parse(token, font_size, root_font_size)?
+    match length {
+        .Auto => .None,
+        _ => .Some(length),
+    }
+}
+
+pub fn parse_stop_color(component: str, current_color: Color) -> Option<Color> {
+    parse_color_component(component.trim(), current_color)
+}
+
+pub fn starts_with_color_stop(component: str, current_color: Color) -> bool {
+    let parts = split_components(component)
+    if parts.is_empty() {
+        return false
+    }
+    parse_stop_color(parts[0].clone(), current_color).is_some()
+}
+
+// Parses a linear-gradient() direction argument.
+pub fn parse_linear_direction(value: str) -> Option<LinearDirection> {
+    let lower = to_ascii_lowercase(value.trim())
+    if lower == "to top" {
+        .Some(.ToTop)
+    } else if lower == "to right" {
+        .Some(.ToRight)
+    } else if lower == "to bottom" {
+        .Some(.ToBottom)
+    } else if lower == "to left" {
+        .Some(.ToLeft)
+    } else if lower == "to top right" || lower == "to right top" {
+        .Some(.ToTopRight)
+    } else if lower == "to top left" || lower == "to left top" {
+        .Some(.ToTopLeft)
+    } else if lower == "to bottom right" || lower == "to right bottom" {
+        .Some(.ToBottomRight)
+    } else if lower == "to bottom left" || lower == "to left bottom" {
+        .Some(.ToBottomLeft)
+    } else {
+        match parse_angle_degrees(lower) {
+            .Some(angle) => .Some(.Angle(angle)),
+            .None => .None,
+        }
+    }
+}
+
+// Parses the optional radial-gradient() prefix: `[<shape> || <size>]? [at <position>]?`.
+pub fn parse_radial_prefix(
+    value: str,
+    font_size: f32,
+    root_font_size: f32,
+) -> Option<(Option<RadialShape>, Option<RadialExtent>, Option<BackgroundPosition>)> {
+    let tokens = split_components(value.trim())
+    let shape: Option<RadialShape> = .None
+    let extent: Option<RadialExtent> = .None
+    let position: Option<BackgroundPosition> = .None
+    let explicit: Vec<f32> = []
+    let index: u64 = 0
+    while index < tokens.len() {
+        let token = to_ascii_lowercase(tokens[index].trim())
+        if token == "circle" {
+            shape = .Some(.Circle)
+        } else if token == "ellipse" {
+            shape = .Some(.Ellipse)
+        } else if token == "closest-side" {
+            extent = .Some(.ClosestSide)
+        } else if token == "closest-corner" {
+            extent = .Some(.ClosestCorner)
+        } else if token == "farthest-side" {
+            extent = .Some(.FarthestSide)
+        } else if token == "farthest-corner" {
+            extent = .Some(.FarthestCorner)
+        } else if token == "at" {
+            let position_tokens: Vec<str> = []
+            while index + 1 < tokens.len() && position_tokens.len() < 2 {
+                let next = tokens[index + 1].trim()
+                let next_lower = to_ascii_lowercase(next)
+                if next_lower == "circle"
+                    || next_lower == "ellipse"
+                    || next_lower == "closest-side"
+                    || next_lower == "closest-corner"
+                    || next_lower == "farthest-side"
+                    || next_lower == "farthest-corner"
+                {
+                    break
+                }
+                position_tokens.push(own(next))
+                index += 1
+            }
+            if position_tokens.is_empty() {
+                return .None
+            }
+            position = .Some(BackgroundPosition.parse(
+                std.text.join(position_tokens, " "),
+                font_size,
+                root_font_size,
+            )?)
+        } else {
+            let parsed = Length.parse(token, font_size, root_font_size)?
+            match parsed {
+                .Px(px) => if px >= 0.0 { explicit.push(px) } else { return .None },
+                _ => return .None,
+            }
+        }
+        index += 1
+    }
+    if extent.is_none() && !explicit.is_empty() {
+        if explicit.len() == 1 {
+            if shape.is_none() {
+                shape = .Some(.Circle)
+            }
+            extent = .Some(.Explicit(explicit[0], explicit[0]))
+        } else if explicit.len() == 2 {
+            if shape.is_none() {
+                shape = .Some(.Ellipse)
+            }
+            extent = .Some(.Explicit(explicit[0], explicit[1]))
+        } else {
+            return .None
+        }
+    } else if !explicit.is_empty() {
+        return .None
+    }
+    .Some((shape, extent, position))
+}

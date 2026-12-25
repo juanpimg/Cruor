@@ -1,0 +1,178 @@
+namespace cruor_display
+
+// The display list and its spatial/clip node side tables.
+
+// Hard upper bound on the number of items a DisplayList may hold.
+pub const MAX_DISPLAY_LIST_ITEMS: u64 = 5_000_000
+
+// Hard upper bound on distinct spatial or clip nodes interned per list.
+pub const MAX_NODE_TABLE_ENTRIES: u64 = 4096
+
+// A sequential list of DisplayItems plus the node side tables they reference.
+@derive(Eq)
+pub struct DisplayList {
+    pub items: Vec<DisplayItem>,
+    pub spatial_nodes: Vec<SpatialNode>,
+    pub clip_nodes: Vec<ClipNode>,
+}
+
+pub fn DisplayList.new() -> DisplayList {
+    DisplayList { items: [], spatial_nodes: [], clip_nodes: [] }
+}
+
+pub fn DisplayList.with_capacity(capacity: u64) -> DisplayList {
+    DisplayList {
+        items: Vec.with_capacity(if capacity < MAX_DISPLAY_LIST_ITEMS { capacity } else { MAX_DISPLAY_LIST_ITEMS }),
+        spatial_nodes: [],
+        clip_nodes: [],
+    }
+}
+
+// Appends an item; silently dropped once MAX_DISPLAY_LIST_ITEMS is reached.
+pub fn DisplayList.push(mut l: DisplayList, move item: DisplayItem) {
+    if l.items.len() < MAX_DISPLAY_LIST_ITEMS {
+        l.items.push(move item)
+    }
+}
+
+pub fn DisplayList.len(l: DisplayList) -> u64 { l.items.len() }
+
+pub fn DisplayList.is_empty(l: DisplayList) -> bool { l.items.is_empty() }
+
+// Rust returns `slice::Iter`; Blood returns a slice view (NOTES.md).
+pub fn DisplayList.iter(l: DisplayList) -> [DisplayItem] { l.items.view_of() }
+
+// The already-interned id of `node`, if any.
+pub fn DisplayList.spatial_id(l: DisplayList, node: SpatialNode) -> Option<SpatialId> {
+    for i in 0..l.spatial_nodes.len() {
+        if l.spatial_nodes[i] == node { return .Some(SpatialId.from_index(i)) }
+    }
+    .None
+}
+
+// The already-interned id of `node`, if any.
+pub fn DisplayList.clip_id(l: DisplayList, node: ClipNode) -> Option<ClipId> {
+    for i in 0..l.clip_nodes.len() {
+        if l.clip_nodes[i] == node { return .Some(ClipId.from_index(i)) }
+    }
+    .None
+}
+
+// Interns `node`, or None once the side table is full.
+pub fn DisplayList.try_intern_spatial(mut l: DisplayList, node: SpatialNode) -> Option<SpatialId> {
+    if l.spatial_id(node) is .Some(id) { return .Some(id) }
+    if l.spatial_nodes.len() >= MAX_NODE_TABLE_ENTRIES { return .None }
+    let id = SpatialId.from_index(l.spatial_nodes.len())
+    l.spatial_nodes.push(node)
+    .Some(id)
+}
+
+// Interns `node`, or None once the side table is full.
+pub fn DisplayList.try_intern_clip(mut l: DisplayList, node: ClipNode) -> Option<ClipId> {
+    if l.clip_id(node) is .Some(id) { return .Some(id) }
+    if l.clip_nodes.len() >= MAX_NODE_TABLE_ENTRIES { return .None }
+    let id = ClipId.from_index(l.clip_nodes.len())
+    l.clip_nodes.push(node)
+    .Some(id)
+}
+
+// Rust returns Option<&SpatialNode>; the node is Copy so Blood returns it
+// by value (NOTES.md).
+pub fn DisplayList.spatial_node(l: DisplayList, id: SpatialId) -> Option<SpatialNode> {
+    if id.index() < l.spatial_nodes.len() {
+        .Some(l.spatial_nodes[id.index()])
+    } else {
+        .None
+    }
+}
+
+// Rust returns Option<&ClipNode>; the node is Copy so Blood returns it
+// by value (NOTES.md).
+pub fn DisplayList.clip_node(l: DisplayList, id: ClipId) -> Option<ClipNode> {
+    if id.index() < l.clip_nodes.len() {
+        .Some(l.clip_nodes[id.index()])
+    } else {
+        .None
+    }
+}
+
+// Appends `other`'s items and node tables, remapping ids so every reference
+// resolves in `self`. `other` is borrowed (not consumed) as in the oracle;
+// items are cloned instead of moved out (NOTES.md).
+pub fn DisplayList.merge(mut l: DisplayList, other: DisplayList) {
+    if other.spatial_nodes.is_empty() && other.clip_nodes.is_empty() {
+        let remaining = if l.items.len() >= MAX_DISPLAY_LIST_ITEMS {
+            0
+        } else {
+            MAX_DISPLAY_LIST_ITEMS - l.items.len()
+        }
+        for i in 0..other.items.len() {
+            if i >= remaining { break }
+            l.items.push(other.items[i].clone())
+        }
+        return
+    }
+    let spatial_remap: Vec<SpatialId> = []
+    for i in 0..other.spatial_nodes.len() {
+        spatial_remap.push(l.intern_spatial_unbounded(other.spatial_nodes[i]))
+    }
+    let clip_remap: Vec<ClipId> = []
+    for i in 0..other.clip_nodes.len() {
+        clip_remap.push(l.intern_clip_unbounded(other.clip_nodes[i]))
+    }
+    for i in 0..other.items.len() {
+        let remapped = remap_item_nodes(other.items[i].clone(), spatial_remap, clip_remap)
+        l.push(move remapped)
+    }
+}
+
+// Interns without the side-table cap (merge must never drop a reference).
+priv fn DisplayList.intern_spatial_unbounded(mut l: DisplayList, node: SpatialNode) -> SpatialId {
+    if l.spatial_id(node) is .Some(id) { return id }
+    let id = SpatialId.from_index(l.spatial_nodes.len())
+    l.spatial_nodes.push(node)
+    id
+}
+
+// Interns without the side-table cap (merge must never drop a reference).
+priv fn DisplayList.intern_clip_unbounded(mut l: DisplayList, node: ClipNode) -> ClipId {
+    if l.clip_id(node) is .Some(id) { return id }
+    let id = ClipId.from_index(l.clip_nodes.len())
+    l.clip_nodes.push(node)
+    id
+}
+
+// Rewrites node references inside one item (recursing into embedded groups).
+priv fn remap_item_nodes(move item: DisplayItem, spatial: [SpatialId], clip: [ClipId]) -> DisplayItem {
+    match item {
+        .PushSpatial { id } => {
+            if id.index() < spatial.len() {
+                .PushSpatial { id: spatial[id.index()] }
+            } else {
+                .PushSpatial { id }
+            }
+        }
+        .PushClipNode { id } => {
+            if id.index() < clip.len() {
+                .PushClipNode { id: clip[id.index()] }
+            } else {
+                .PushClipNode { id }
+            }
+        }
+        .EffectGroup { rect, filters, blend, items } => {
+            let out: Vec<DisplayItem> = []
+            for sub in items {
+                out.push(remap_item_nodes(sub.clone(), spatial, clip))
+            }
+            .EffectGroup { rect, filters, blend, items: out }
+        }
+        .OpacityGroup { rect, opacity, items } => {
+            let out: Vec<DisplayItem> = []
+            for sub in items {
+                out.push(remap_item_nodes(sub.clone(), spatial, clip))
+            }
+            .OpacityGroup { rect, opacity, items: out }
+        }
+        other => other,
+    }
+}

@@ -23,7 +23,7 @@ MANIFEST = (
     "passed = 2\ntotal = 2\nallowlist = 0\n"
 )
 REPORT = {
-    "schema": "megi-test262-report/1",
+    "schema": "cruor-test262-report/1",
     "epoch": {"manifest_sha256": SHA, "scope": SCOPE},
     "counts": {"pass": 2, "fail": 0},
     "total": 2,

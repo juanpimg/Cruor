@@ -1,0 +1,170 @@
+namespace cruor_layout
+
+// Used height computation (CSS 2.2 §10.6) and margin collapsing.
+// Ported from crates/layout/src/block/height.rs and block/margin.rs.
+//
+// Blood redesign (see NOTES.md): the Rust oracle works on a recursive
+// `LayoutBox` tree; this lane's arena is flat, so every walk takes a box index
+// and reads the children indices from `Layout.children`. `box-sizing`,
+// `min-height` and `float` are not modelled by the Blood computed style yet;
+// the affected branches are documented below.
+
+// CSS 2.2 §8.3.1: two collapsing margins combine to the maximum of the
+// positive ones plus the minimum of the negative ones.
+pub fn collapse_margins(first: i64, second: i64) -> i64 {
+    let max_positive = if first > second { first } else { second }
+    if max_positive < 0 { max_positive = 0 }
+    let min_negative = if first < second { first } else { second }
+    if min_negative > 0 { min_negative = 0 }
+    max_positive + min_negative
+}
+
+// Content-box origin of a block box.
+fn h_content_y(l: Layout, idx: u64) -> u64 {
+    l.boxes[idx].y + l.boxes[idx].style.border.top + l.boxes[idx].style.padding.top
+}
+
+// A box establishes an independent formatting context when its children's
+// margins must not collapse outward (CSS 2.2 §8.3.1, CSS Display 3). Floats and
+// overflow are not modelled; flex, grid (folded into Flex in the style lane),
+// inline-blocks, table parts and positioned boxes are.
+pub fn Layout.establishes_bfc(l: Layout, idx: u64) -> bool {
+    let st = l.boxes[idx].style
+    st.display == .Flex
+        || st.display == .InlineBlock
+        || st.position != .Static
+}
+
+pub fn Layout.collapses_with_first_child(l: Layout, idx: u64) -> bool {
+    let b = l.boxes[idx]
+    if b.style.padding.top > 0 || b.style.border.top > 0 { return false }
+    !l.establishes_bfc(idx)
+}
+
+pub fn Layout.collapses_with_last_child(l: Layout, idx: u64) -> bool {
+    let b = l.boxes[idx]
+    if b.style.padding.bottom > 0 || b.style.border.bottom > 0 { return false }
+    if l.establishes_bfc(idx) { return false }
+    // `height: auto` with a zero minimum height keeps the bottom margin
+    // adjoining; `min-height` is not modelled.
+    b.style.height == 0 && b.style.height_pct == 0
+}
+
+// A child participates in the normal flow unless it is absolutely positioned
+// (floats are not representable in the Blood style yet).
+pub fn Layout.in_flow(l: Layout, child: u64) -> bool {
+    l.boxes[child].style.position != .Absolute
+}
+
+pub fn Layout.first_block_child(l: Layout, idx: u64) -> u64 {
+    for child in l.boxes[idx].children {
+        let b = l.boxes[child]
+        if b.block && l.in_flow(child) { return child }
+    }
+    NO_BOX
+}
+
+pub fn Layout.last_block_child(l: Layout, idx: u64) -> u64 {
+    let children = l.boxes[idx].children
+    let i = children.len()
+    while i > 0 {
+        i -= 1
+        let child = children[i]
+        if l.boxes[child].block && l.in_flow(child) { return child }
+    }
+    NO_BOX
+}
+
+// CSS 2.2 §10.6.3: content height of a block container with `height: auto`.
+// Out-of-flow children never contribute and must not hide in-flow content.
+pub fn Layout.intrinsic_content_height(l: Layout, idx: u64, is_root: bool) -> u64 {
+    let children = l.boxes[idx].children
+    if children.len() == 0 { return 0 }
+    let in_flow_count: u64 = 0
+    let all_line_boxes = true
+    let last_line_bottom: u64 = 0
+    for child in children {
+        if !l.in_flow(child) { continue }
+        in_flow_count += 1
+        if !l.boxes[child].block {
+            let bottom = l.boxes[child].y + l.boxes[child].height
+            if bottom > last_line_bottom { last_line_bottom = bottom }
+        } else {
+            all_line_boxes = false
+        }
+    }
+    if in_flow_count == 0 { return 0 }
+    let content_y = h_content_y(l, idx)
+    // Inline formatting context: the bottom edge of the last line box.
+    if all_line_boxes {
+        return if last_line_bottom > content_y { last_line_bottom - content_y } else { 0 }
+    }
+    // Block formatting context: to the bottom border edge of the last
+    // in-flow child, plus its bottom margin unless that margin collapses
+    // with the parent's.
+    let last = l.last_block_child(idx)
+    if last == NO_BOX { return 0 }
+    let last_bottom = l.boxes[last].y + l.boxes[last].height
+    let height = if last_bottom > content_y { last_bottom - content_y } else { 0 }
+    if is_root || !l.collapses_with_last_child(idx) {
+        let cb_width = l.boxes[idx].width
+        let st = Style.resolve(l.boxes[last].style, cb_width)
+        return height + st.margin.bottom
+    }
+    height
+}
+
+// min/max-height clamp (CSS 2.2 §10.7). The Blood style carries no
+// `min-height`/`max-height`, so callers pass the resolved values.
+pub fn clamp_height(h: u64, min_h: Option<u64>, max_h: Option<u64>) -> u64 {
+    let out = h
+    match max_h { .Some(v) => if out > v { out = v }, .None => {} }
+    match min_h { .Some(v) => if out < v { out = v }, .None => {} }
+    out
+}
+
+// CSS 2.2 §10.6.2/§10.6.7: the used content height. `definite` is a resolved
+// `height`, `float_extent` the bottom of the floats of a formatting context.
+// `aspect_ratio` is `(width, height)` of the intrinsic ratio, if any.
+// min/max-height are applied by `clamp_height` at the call site.
+pub fn Layout.used_content_height(
+    l: Layout,
+    idx: u64,
+    cb_height: u64,
+    definite: Option<u64>,
+    is_root: bool,
+    float_extent: Option<u64>,
+    aspect_ratio: Option<(u64, u64)>,
+) -> u64 {
+    let b = l.boxes[idx]
+    let content_height = match definite {
+        .Some(h) => h,
+        .None => l.intrinsic_content_height(idx, is_root),
+    }
+    let height = content_height
+    // `aspect-ratio` with a definite width derives an automatic height.
+    if definite.is_none() && b.style.height == 0 && b.style.height_pct == 0 && b.style.width > 0 {
+        match aspect_ratio {
+            .Some(ratio) => {
+                if ratio.0 > 0 {
+                    height = b.width * ratio.1 / ratio.0
+                }
+            }
+            .None => {}
+        }
+    }
+    // The height of a formatting-context root encloses its floats.
+    if definite.is_none() {
+        match float_extent {
+            .Some(extent) => {
+                if is_root || l.establishes_bfc(idx) {
+                    if extent > height { height = extent }
+                }
+            }
+            .None => {}
+        }
+    }
+    // max-height clamp (min-height is not modelled by the Blood style).
+    let _ = cb_height
+    height
+}

@@ -1,0 +1,137 @@
+namespace cruor
+
+// Font metrics: glyph advance tables and the text widths, line heights and
+// ascents derived from them. The atlases and the drawing path live in
+// font.blood; font_data.blood holds the generated tables.
+
+fn hex_nibble(b: u8) -> u64 {
+    if b >= 97 { b.to_u64() - 87 } else { b.to_u64() - 48 }
+}
+
+fn hex_byte(s: str, at: u64) -> u64 {
+    hex_nibble(s.byte(at * 2)) * 16 + hex_nibble(s.byte(at * 2 + 1))
+}
+
+// One glyph advance: two hex bytes, big-endian, in 1/FONT_ADV_UNITS px.
+fn hex_word(s: str, at: u64) -> u64 {
+    hex_byte(s, at * 2) * 256 + hex_byte(s, at * 2 + 1)
+}
+
+fn advance_units(size: u64, units: u64) -> u64 {
+    // Round once per run, to nearest: Chrome keeps fractional advances and
+    // our integer boxes should land on the closest pixel, not always below.
+    let den = FONT_PX * FONT_ADV_UNITS
+    (units * size + den / 2) / den
+}
+
+fn face_or_default(face: u64) -> u64 {
+    if face == FACE_SERIF || face == FACE_MONO { face } else { FACE_SANS }
+}
+
+fn advances_for_face(face: u64, bold: bool) -> str {
+    if face == FACE_SERIF {
+        if bold { BOLD_SERIF_ADVANCES_HEX } else { SERIF_ADVANCES_HEX }
+    } else if face == FACE_MONO {
+        if bold { BOLD_MONO_ADVANCES_HEX } else { MONO_ADVANCES_HEX }
+    } else if bold {
+        BOLD_ADVANCES_HEX
+    } else {
+        ADVANCES_HEX
+    }
+}
+
+// Advances of the face that actually draws: the italic tables for regular
+// italic runs, the upright ones otherwise (bold italic is sheared bold ink, so
+// it keeps the bold advances).
+fn advances_for_face_style(face: u64, bold: bool, font_style: u64) -> str {
+    let f = face_or_default(face)
+    if font_style == FONT_STYLE_ITALIC && !bold {
+        if f == FACE_SERIF {
+            SERIF_ITALIC_ADVANCES_HEX
+        } else if f == FACE_MONO {
+            MONO_ITALIC_ADVANCES_HEX
+        } else {
+            ITALIC_ADVANCES_HEX
+        }
+    } else {
+        advances_for_face(face, bold)
+    }
+}
+
+fn scaled(v: u64, size: u64) -> u64 {
+    v * size / FONT_PX
+}
+
+// Normal line height of `face`: the face's hhea metric (ascent - descent +
+// lineGap) rounded once after scaling, exactly like Chrome. LINE_HEIGHTS_FP
+// holds it in 1/64 px at FONT_PX, so 18 px Times is 18 at 16 px, 21 at 18 px
+// and 17 at 15 px instead of a fixed integer scaled by truncation.
+pub fn line_height_face(size: u64, face: u64) -> u64 {
+    let s = if size < 1 { FONT_PX } else { size }
+    let den = FONT_PX * FONT_ADV_UNITS
+    (LINE_HEIGHTS_FP[face_or_default(face)] * s + den / 2) / den
+}
+
+pub fn line_height(size: u64) -> u64 {
+    line_height_face(size, FACE_SANS)
+}
+
+// Distance from the line top to the baseline, for underline/line-through and
+// the broken-image icon. Matches the ascent baked into the face's atlas.
+pub fn text_ascent_face(size: u64, face: u64) -> u64 {
+    let s = if size < 1 { FONT_PX } else { size }
+    scaled(FACE_ASCENTS[face_or_default(face)], s)
+}
+
+pub fn text_ascent(size: u64) -> u64 {
+    text_ascent_face(size, FACE_SANS)
+}
+
+// Sum of the glyph advances; unknown codepoints contribute nothing.
+pub fn text_width(text: str, size: u64) -> u64 {
+    text_width_styled(text, size, false)
+}
+
+pub fn text_width_bold(text: str, size: u64) -> u64 {
+    text_width_styled(text, size, true)
+}
+
+pub fn text_width_styled(text: str, size: u64, bold: bool) -> u64 {
+    text_width_face(text, size, FACE_SANS, bold)
+}
+
+// Advance units of `text` on the selected face: the exact sum before
+// rounding, scaled by `size`. One px is FONT_PX * FONT_ADV_UNITS of these
+// units, so layout can carry the fraction between runs and round positions
+// once instead of rounding every glyph advance independently.
+pub fn text_width_exact(text: str, size: u64, face: u64, bold: bool) -> u64 {
+    let advances = advances_for_face(face, bold)
+    let total: u64 = 0
+    for cp: u32 in text.chars() {
+        if glyph_index(cp.to_u64()) is .Some(gi) {
+            total += hex_word(advances, gi)
+        }
+    }
+    total * size
+}
+
+// Advance width of `text` on the selected face; unknown faces use sans.
+// Each glyph advance is converted separately: layout sums token widths, so
+// the result must be additive (width(a + b) == width(a) + width(b)) or a line
+// can wrap while its parts claim to fit. text_width_exact keeps the fraction
+// for callers that need Chrome's unrounded positions.
+pub fn text_width_face(text: str, size: u64, face: u64, bold: bool) -> u64 {
+    text_width_face_styled(text, size, face, bold, FONT_STYLE_NORMAL)
+}
+
+// Same, with the run's italic flag: italic uses its own advance table.
+pub fn text_width_face_styled(text: str, size: u64, face: u64, bold: bool, font_style: u64) -> u64 {
+    let advances = advances_for_face_style(face, bold, font_style)
+    let total: u64 = 0
+    for cp: u32 in text.chars() {
+        if glyph_index(cp.to_u64()) is .Some(gi) {
+            total += advance_units(size, hex_word(advances, gi))
+        }
+    }
+    total
+}

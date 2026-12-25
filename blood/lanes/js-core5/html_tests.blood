@@ -1,0 +1,307 @@
+namespace cruor
+
+namespace cruor
+
+// Helpers for walking the arena DOM that `parse` builds.
+
+fn find_child(d: Dom, id: u64, tag: str) -> u64 {
+    for i in 0..Dom.child_count(d, id) {
+        let c = Dom.child(d, id, i)
+        if Dom.kind(d, c) == .Element && Dom.tag(d, c) == tag {
+            return c
+        }
+    }
+    NO_PARENT
+}
+
+fn find_deep(d: Dom, id: u64, tag: str) -> u64 {
+    for i in 0..Dom.child_count(d, id) {
+        let c = Dom.child(d, id, i)
+        if Dom.kind(d, c) == .Element {
+            if Dom.tag(d, c) == tag {
+                return c
+            }
+            let hit = find_deep(d, c, tag)
+            if hit != NO_PARENT {
+                return hit
+            }
+        }
+    }
+    NO_PARENT
+}
+
+fn count_children(d: Dom, id: u64, tag: str) -> u64 {
+    let n = 0
+    for i in 0..Dom.child_count(d, id) {
+        let c = Dom.child(d, id, i)
+        if Dom.kind(d, c) == .Element && Dom.tag(d, c) == tag {
+            n += 1
+        }
+    }
+    n
+}
+
+fn all_text(d: Dom, id: u64) -> str {
+    let out = ""
+    for i in 0..Dom.child_count(d, id) {
+        let c = Dom.child(d, id, i)
+        if Dom.kind(d, c) == .Text {
+            out.push(Dom.text(d, c))
+        } else {
+            out.push(all_text(d, c))
+        }
+    }
+    out
+}
+
+fn first_text(d: Dom, id: u64) -> str {
+    for i in 0..Dom.child_count(d, id) {
+        let c = Dom.child(d, id, i)
+        if Dom.kind(d, c) == .Text {
+            return Dom.text(d, c)
+        }
+    }
+    ""
+}
+
+fn attr_of(d: Dom, id: u64, name: str, fallback: str) -> str {
+    Dom.attr(d, id, name) ?? fallback
+}
+
+fn html_of(d: Dom) -> u64 {
+    find_child(d, 0, "html")
+}
+
+fn head_of(d: Dom) -> u64 {
+    find_child(d, html_of(d), "head")
+}
+
+fn body_of(d: Dom) -> u64 {
+    find_child(d, html_of(d), "body")
+}
+
+fn count_occurrences(d: Dom, parent: u64, id: u64) -> u64 {
+    let n = 0
+    for i in 0..Dom.child_count(d, parent) {
+        if Dom.child(d, parent, i) == id {
+            n += 1
+        }
+    }
+    n
+}
+
+// Every node except the document has one parent that lists it exactly once,
+// and every parent chain reaches the document. Catches cycles and orphans.
+fn check_tree(d: Dom) -> bool {
+    if Dom.parent(d, 0) != NO_PARENT {
+        return false
+    }
+    for id in 1..Dom.len(d) {
+        let p = Dom.parent(d, id)
+        if p == NO_PARENT {
+            return false
+        }
+        if count_occurrences(d, p, id) != 1 {
+            return false
+        }
+        let cur = id
+        let steps: u64 = 0
+        while cur != 0 {
+            let up = Dom.parent(d, cur)
+            if up == NO_PARENT {
+                return false
+            }
+            cur = up
+            steps += 1
+            if steps > Dom.len(d) {
+                return false
+            }
+        }
+    }
+    true
+}
+// ---------- basic tree building ----------
+
+test "simple page builds html body p" {
+    let d = parse("<html><body><p>hello</p></body></html>")
+    let html = find_deep(d, 0, "html")
+    assert html != NO_PARENT
+    let body = find_child(d, html, "body")
+    assert body != NO_PARENT
+    let p = find_child(d, body, "p")
+    assert p != NO_PARENT
+    assert all_text(d, p) == "hello"
+}
+
+test "elements nest by open tags" {
+    let d = parse("<div><span><b>x</b></span></div>")
+    let div = find_deep(d, 0, "div")
+    let span = find_child(d, div, "span")
+    let b = find_child(d, span, "b")
+    assert Dom.parent(d, span) == div
+    assert Dom.parent(d, b) == span
+    assert all_text(d, b) == "x"
+}
+
+test "attributes in all three quoting styles" {
+    let d = parse("<a href=\"x\" title='y' data-z=w disabled>t</a>")
+    let a = find_deep(d, 0, "a")
+    assert attr_of(d, a, "href", "") == "x"
+    assert attr_of(d, a, "title", "") == "y"
+    assert attr_of(d, a, "data-z", "") == "w"
+    assert Dom.has_attr(d, a, "disabled")
+    assert all_text(d, a) == "t"
+}
+
+test "entities decode in text" {
+    let d = parse("<p>a &amp; b &lt; c &#65; &#x42;</p>")
+    let p = find_deep(d, 0, "p")
+    assert all_text(d, p) == "a & b < c A B"
+}
+
+test "named entities in attributes and nbsp" {
+    let d = parse("<p title=\"&quot;q&quot;&apos;\">&nbsp;</p>")
+    let p = find_deep(d, 0, "p")
+    assert attr_of(d, p, "title", "") == "\"q\"'"
+    // U+00A0 is two UTF-8 bytes.
+    assert all_text(d, p).len() == 2
+}
+
+test "unknown entity stays literal" {
+    let d = parse("<p>&foo; & x</p>")
+    let p = find_deep(d, 0, "p")
+    assert all_text(d, p) == "&foo; & x"
+}
+
+test "unclosed tags still nest" {
+    let d = parse("<div><p>hi")
+    let div = find_deep(d, 0, "div")
+    let p = find_deep(d, 0, "p")
+    assert p != NO_PARENT
+    assert Dom.parent(d, p) == div
+    assert all_text(d, p) == "hi"
+}
+
+test "stray text and lone less-than" {
+    let d = parse("hello < world")
+    assert all_text(d, 0) == "hello < world"
+}
+
+test "script and style keep raw text" {
+    let d = parse("<script>if (a < b) { x(); }</script><style>p > a { color: red }</style><p>after</p>")
+    let s = find_deep(d, 0, "script")
+    assert all_text(d, s) == "if (a < b) { x(); }"
+    let st = find_deep(d, 0, "style")
+    assert all_text(d, st) == "p > a { color: red }"
+    assert find_deep(d, 0, "p") != NO_PARENT
+}
+
+test "malformed input never traps" {
+    let d = parse("<div><span></div></p>text")
+    let div = find_deep(d, 0, "div")
+    let span = find_deep(d, 0, "span")
+    assert div != NO_PARENT && span != NO_PARENT
+    assert Dom.parent(d, span) == div
+    assert all_text(d, body_of(d)) == "text"
+    let d2 = parse("<div class=\"x")
+    assert find_deep(d2, 0, "div") != NO_PARENT
+    // The document skeleton is always present: document + html + head + body.
+    let d3 = parse("")
+    assert Dom.len(d3) == 4
+    let d4 = parse("</>")
+    assert Dom.len(d4) == 4
+    assert check_tree(d4)
+}
+
+test "comments and doctype are skipped" {
+    let d = parse("<!doctype html><!-- note --><p>x</p>")
+    assert Dom.child_count(d, 0) == 1
+    assert find_deep(d, 0, "p") != NO_PARENT
+}
+
+test "void elements do not swallow siblings" {
+    let d = parse("<div><br><img src=x></div>")
+    let div = find_deep(d, 0, "div")
+    assert count_children(d, div, "br") == 1
+    assert count_children(d, div, "img") == 1
+    let br = find_child(d, div, "br")
+    assert Dom.child_count(d, br) == 0
+    let img = find_child(d, div, "img")
+    assert attr_of(d, img, "src", "") == "x"
+}
+
+test "implicit closes for li and p" {
+    let d = parse("<ul><li>a<li>b</ul>")
+    let ul = find_deep(d, 0, "ul")
+    assert count_children(d, ul, "li") == 2
+    let first = Dom.child(d, ul, 0)
+    let second = Dom.child(d, ul, 1)
+    assert Dom.parent(d, first) == ul
+    assert Dom.parent(d, second) == ul
+    assert all_text(d, first) == "a"
+    assert all_text(d, second) == "b"
+
+    let d2 = parse("<p>one<p>two")
+    assert count_children(d2, body_of(d2), "p") == 2
+}
+
+test "table cells close each other" {
+    let d = parse("<table><tr><td>a<td>b<tr><td>c</table>")
+    let table = find_deep(d, 0, "table")
+    let tbody = find_child(d, table, "tbody")
+    assert tbody != NO_PARENT
+    assert count_children(d, tbody, "tr") == 2
+    let r0 = find_child(d, tbody, "tr")
+    assert count_children(d, r0, "td") == 2
+}
+// ---------- implicit document structure ----------
+
+test "document skeleton is synthesized" {
+    let d = parse("")
+    assert Dom.len(d) == 4
+    let html = html_of(d)
+    assert html != NO_PARENT
+    assert Dom.parent(d, html) == 0
+    assert count_children(d, html, "head") == 1
+    assert count_children(d, html, "body") == 1
+    assert check_tree(d)
+}
+
+test "explicit html and body merge their attributes" {
+    let d = parse("<html lang=en><body class=x><p>y")
+    let html = html_of(d)
+    assert attr_of(d, html, "lang", "") == "en"
+    let body = body_of(d)
+    assert attr_of(d, body, "class", "") == "x"
+    // Repeating them does not create duplicates or new elements.
+    let d2 = parse("<html lang=a><html lang=b>")
+    assert count_children(d2, 0, "html") == 1
+    assert attr_of(d2, html_of(d2), "lang", "") == "a"
+}
+
+test "head-only elements are routed into head" {
+    let d = parse("<title>T</title><meta charset=utf-8><link rel=x><style>a{}</style><base href=/><p>x</p>")
+    let head = head_of(d)
+    assert count_children(d, head, "title") == 1
+    assert count_children(d, head, "meta") == 1
+    assert count_children(d, head, "link") == 1
+    assert count_children(d, head, "style") == 1
+    assert count_children(d, head, "base") == 1
+    assert all_text(d, find_child(d, head, "title")) == "T"
+    let body = body_of(d)
+    assert find_child(d, body, "p") != NO_PARENT
+    assert count_children(d, body, "title") == 0
+}
+
+test "text before head lands in body" {
+    let d = parse("hello<title>t</title>")
+    assert all_text(d, body_of(d)) == "hello"
+    assert all_text(d, find_child(d, head_of(d), "title")) == "t"
+}
+
+test "head-only element nested in content stays there" {
+    let d = parse("<div><title>t</title></div>")
+    let div = find_deep(d, 0, "div")
+    assert find_child(d, div, "title") != NO_PARENT
+    assert count_children(d, head_of(d), "title") == 0
+}

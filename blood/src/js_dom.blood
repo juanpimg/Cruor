@@ -1,0 +1,234 @@
+namespace js
+
+// Host bridge between the JS interpreter and a Dom arena (dom.blood).
+//
+// Scripts mutate the Dom, so ownership stays explicit: run_scripts consumes
+// the Dom (the interpreter owns it while scripts run) and hands it back in
+// ScriptRun together with the thrown errors and console output. Node ids
+// never leave the host: JS sees wrapper objects carrying the id as a number.
+//
+// Errors in a script are recorded and the next script still runs; inline
+// <script> elements execute in document order, and scripts that add further
+// script elements are picked up in turn.
+
+pub struct ScriptRun {
+    pub dom: cruor.Dom,
+    pub errors: Vec<str>,
+    pub logs: Vec<str>,
+    // Number of inline scripts actually executed (bounded by the caller).
+    pub count: u64,
+}
+
+// Result of running inline scripts while keeping the interpreter alive (so
+// the host can later dispatch DOMContentLoaded and drain due timers).
+pub struct InterpRun {
+    pub ix: Interp,
+    pub errors: Vec<str>,
+    pub logs: Vec<str>,
+    pub count: u64,
+}
+
+// A script that keeps adding scripts cannot run forever.
+const MAX_SCRIPTS: u64 = 10000
+
+pub fn run_scripts(move d: cruor.Dom) -> ScriptRun {
+    run_scripts_bounded(move d, MAX_SCRIPTS, std.u64.MAX)
+}
+
+// Same as `run_scripts`, with explicit script-count and cumulative source-byte
+// budgets. External `<script src>` elements are skipped (their body is empty
+// and they are not inline scripts); scripts that write further scripts are
+// subject to the same bounds because the tree is rescanned each iteration.
+pub fn run_scripts_bounded(
+    move d: cruor.Dom,
+    max_scripts: u64,
+    max_source_bytes: u64,
+) -> ScriptRun {
+    let out = run_scripts_interp(move d, max_scripts, max_source_bytes, 0u64)
+    let dom = out.ix.dom
+    let errors = out.errors
+    let logs = out.logs
+    let count = out.count
+    ScriptRun { dom, errors, logs, count }
+}
+
+// Host-facing variant that keeps `Interp` (and its listener/timer heap state)
+// alive, with a deterministic clock in milliseconds for timer registration.
+pub fn run_scripts_interp(
+    move d: cruor.Dom,
+    max_scripts: u64,
+    max_source_bytes: u64,
+    now_ms: u64,
+) -> InterpRun {
+    let ix = Interp.new()
+    ix.dom = d
+    ix.now = now_ms.to_f64()
+    ix.install_dom()
+    let errors: Vec<str> = []
+    let executed: Vec<u64> = []
+    let count = 0
+    let total_bytes = 0
+    while count < max_scripts {
+        match next_script(ix.dom, executed) {
+            .Some(id) => {
+                executed.push(id)
+                // External scripts have no inline source to execute.
+                if cruor.Dom.attr(ix.dom, id, "src") is .Some(_) {
+                    continue
+                }
+                let src = node_text(ix.dom, id)
+                total_bytes += src.len()
+                if total_bytes > max_source_bytes { break }
+                match ix.run_source(src) {
+                    .Some(v) => {
+                        let text = ix.inspect(v)
+                        errors.push(text)
+                    },
+                    .None => {},
+                }
+                count += 1
+            },
+            .None => break,
+        }
+    }
+    // ECMA-262 §9.5: drain Promise microtasks queued by the inline scripts.
+    ix.drain_jobs()
+    let logs = ix.printed.clone()
+    InterpRun { ix, errors, logs, count }
+}
+
+// Convenience for hosts that only want the mutated tree.
+pub fn run_scripts_dom(move d: cruor.Dom) -> cruor.Dom {
+    let out = run_scripts(d)
+    out.dom
+}
+
+// Run one more script in an existing interpreter and global environment.
+// Returns the thrown value, if any; the interpreter stays usable so the next
+// script still runs.
+pub fn Interp.run_source(mut ix: Interp, source: str) -> Option<Value> {
+    let tokens = tokenize(source)
+    let (stmts, parse_err) = parse_program_checked(tokens)
+    match parse_err {
+        .Some(msg) => {
+            // Syntax errors are thrown, never silently ignored.
+            let err = ix.make_error("SyntaxError", msg)
+            return Option.Some(err)
+        },
+        .None => {},
+    }
+    // var/function declarations are visible before the first statement runs.
+    ix.hoist(stmts.clone())
+    // Each top-level script gets a fresh step budget (audit R2 #8).
+    ix.steps = 0
+    let outcome: Outcome = try {
+        Outcome.Flow(ix.exec_body(stmts)?)
+    } catch {
+        JsError.Thrown { value } => Outcome.Thrown(value),
+    }
+    ix.drain_jobs()
+    match outcome {
+        .Flow(_) => Option.None,
+        .Thrown(v) => Option.Some(v),
+    }
+}
+
+// Install the `document` global. Called by the host bridge; plain `run`
+// keeps its smaller global set. Event listeners on `document` live on this
+// object (it has no __node id), and the timer globals are installed here too.
+pub fn Interp.install_dom(mut ix: Interp) {
+    let doc = ix.alloc_object(Option.Some(OBJECT_PROTO))
+    ix.push_prop(doc, "getElementById", Value.Builtin(.DomGetById))
+    ix.push_prop(doc, "getElementsByTagName", Value.Builtin(.DomGetByTag))
+    ix.push_prop(doc, "querySelector", Value.Builtin(.DomQuery))
+    ix.push_prop(doc, "querySelectorAll", Value.Builtin(.DomQueryAll))
+    ix.push_prop(doc, "createElement", Value.Builtin(.DomCreateElement))
+    ix.push_prop(doc, "createTextNode", Value.Builtin(.DomCreateText))
+    ix.push_prop(doc, "write", Value.Builtin(.DocumentWrite))
+    ix.push_prop(doc, "writeln", Value.Builtin(.DocumentWriteln))
+    ix.push_prop(doc, "addEventListener", Value.Builtin(.DomAddEventListener))
+    ix.push_prop(doc, "removeEventListener", Value.Builtin(.DomRemoveEventListener))
+    ix.push_prop(doc, "dispatchEvent", Value.Builtin(.DomDispatchEvent))
+    ix.define_accessor(doc, "body", Option.Some(Value.Builtin(.DomBodyGet)), Option.None)
+    ix.define_accessor(doc, "documentElement", Option.Some(Value.Builtin(.DomDocumentElementGet)), Option.None)
+    // Audit R2 #23: `document` is a const global, so page scripts cannot
+    // replace it with a mutable object to hijack listeners or timers.
+    ix.define_const("document", Value.Obj(doc))
+    ix.timers_install()
+}
+
+// The node scripts are attached to: the Document node, else the first root.
+fn document_root(d: cruor.Dom) -> u64 {
+    let n = cruor.Dom.len(d)
+    for i in 0..n {
+        if cruor.Dom.kind(d, i) == .Document && cruor.Dom.parent(d, i) == cruor.NO_PARENT {
+            return i
+        }
+    }
+    for i in 0..n {
+        if cruor.Dom.parent(d, i) == cruor.NO_PARENT {
+            return i
+        }
+    }
+    cruor.NO_PARENT
+}
+
+fn is_script(d: cruor.Dom, id: u64) -> bool {
+    cruor.Dom.kind(d, id) == .Element && ascii_case(cruor.Dom.tag(d, id), false) == "script"
+}
+
+fn contains_id(ids: Vec<u64>, id: u64) -> bool {
+    for x in ids {
+        if x == id {
+            return true
+        }
+    }
+    false
+}
+
+// First script in document order that has not run yet. The tree may change
+// between calls (scripts append nodes), so it is recomputed every time.
+fn next_script(d: cruor.Dom, executed: Vec<u64>) -> Option<u64> {
+    let root = document_root(d)
+    if root == cruor.NO_PARENT {
+        return Option.None
+    }
+    let stack: Vec<u64> = []
+    stack.push(root)
+    while stack.len() > 0 {
+        let id = stack.pop() ?? 0
+        // WHATWG HTML §12.4.3.1: scripts created by innerHTML are already
+        // started and must never be scheduled.
+        if is_script(d, id) && !cruor.Dom.script_started(d, id) && !contains_id(executed, id) {
+            return Option.Some(id)
+        }
+        let kids = cruor.Dom.children(d, id)
+        let i = kids.len()
+        while i > 0 {
+            i -= 1
+            stack.push(kids[i])
+        }
+    }
+    Option.None
+}
+
+// Concatenated text of a node and its descendants. For a script element
+// this is its inline source.
+fn node_text(d: cruor.Dom, id: u64) -> str {
+    let out = ""
+    let stack: Vec<u64> = []
+    stack.push(id)
+    while stack.len() > 0 {
+        let cur = stack.pop() ?? 0
+        if cruor.Dom.kind(d, cur) == .Text {
+            out.push(cruor.Dom.text(d, cur))
+        }
+        let kids = cruor.Dom.children(d, cur)
+        let i = kids.len()
+        while i > 0 {
+            i -= 1
+            stack.push(kids[i])
+        }
+    }
+    out
+}

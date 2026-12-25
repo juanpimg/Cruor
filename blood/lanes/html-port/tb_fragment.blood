@@ -1,0 +1,256 @@
+namespace cruor_html
+
+// Fragment parser core and tokenizer driving loop.
+// Ported from crates/html/src/tree_builder/fragment.rs.
+
+// Unicode White_Space (Rust `char::is_whitespace`).
+fn is_unicode_whitespace(cp: u32) -> bool {
+    (cp >= 0x09 && cp <= 0x0D)
+        || cp == 0x20
+        || cp == 0x85
+        || cp == 0xA0
+        || cp == 0x1680
+        || (cp >= 0x2000 && cp <= 0x200A)
+        || cp == 0x2028
+        || cp == 0x2029
+        || cp == 0x202F
+        || cp == 0x205F
+        || cp == 0x3000
+}
+
+// Unicode Cc (Rust `char::is_control`).
+fn is_control_cp(cp: u32) -> bool {
+    (cp >= 0x00 && cp <= 0x1F) || (cp >= 0x7F && cp <= 0x9F)
+}
+
+pub fn run_fragment_parser(
+    mut tb: TreeBuilder,
+    input: str,
+    context_namespace: cruor_core.Namespace,
+    context_local_name: str,
+    scripting_enabled: bool,
+    options: ParseOptions,
+) {
+    // Cap and validate the context tag name (#558).
+    let max_context_name_bytes: u64 = 256
+    let trimmed = std.text.trim(context_local_name)
+    let context_name = "div"
+    if !trimmed.is_empty() {
+        let has_bad = false
+        for c in trimmed.chars() {
+            if is_control_cp(c) || is_unicode_whitespace(c) {
+                has_bad = true
+            }
+        }
+        if !has_bad {
+            if trimmed.len() > max_context_name_bytes {
+                let end = max_context_name_bytes
+                while end > 0 && !trimmed.is_char_boundary(end) {
+                    end -= 1
+                }
+                context_name = trimmed[0..end].clone()
+            } else {
+                context_name = trimmed.clone()
+            }
+        }
+    }
+    if context_namespace == cruor_core.Namespace.Html {
+        context_name = std.text.ascii_lower_str(context_name)
+    }
+    let (truncated_input, input_truncated) = truncate_input(input, options.max_input_bytes)
+    tb.limit_violations.input_truncated = input_truncated
+
+    let initial_tok_state = if context_namespace == cruor_core.Namespace.Html {
+        if context_name == "title" || context_name == "textarea" {
+            TokenizerState.Rcdata
+        } else if context_name == "style"
+            || context_name == "xmp"
+            || context_name == "iframe"
+            || context_name == "noembed"
+            || context_name == "noframes"
+        {
+            TokenizerState.Rawtext
+        } else if context_name == "script" {
+            TokenizerState.ScriptData
+        } else if context_name == "noscript" && scripting_enabled {
+            TokenizerState.Rawtext
+        } else if context_name == "plaintext" {
+            TokenizerState.Plaintext
+        } else {
+            TokenizerState.Data
+        }
+    } else {
+        TokenizerState.Data
+    }
+
+    // No appropriate end tag exists in the fragment case, so last_start_tag is unset.
+    let tok = Tokenizer.from_str_input(
+        truncated_input,
+        TokenizerConfig { initial_state: initial_tok_state, last_start_tag: .None },
+    )
+
+    tb.has_fragment_context = true
+    tb.fragment_context_ns = context_namespace
+    tb.fragment_context_name = context_name.clone()
+    let ctx_node = tb.doc.create_element(context_namespace, context_name, [])
+    tb.fragment_context_node = .Some(ctx_node)
+
+    let html_root = tb.doc.create_element(.Html, "html", [])
+    let _ = tb.doc.append_child(tb.doc.root(), html_root)
+    tb.push_open_element(html_root)
+
+    if context_namespace == cruor_core.Namespace.Html && context_name == "template" {
+        tb.template_modes.push(.InTemplate)
+    }
+    tb.reset_insertion_mode_appropriately()
+
+    drive_tokenizer(mut tok, mut tb)
+
+    // Move the synthetic root's children under doc.root().
+    let root = tb.doc.root()
+    let moved = tb.doc.reparent_children(html_root, root)
+    assert moved
+    tb.doc.detach(html_root)
+    tb.doc.remove_subtree(html_root)
+    if tb.fragment_context_node is .Some(ctx_id) {
+        tb.fragment_context_node = .None
+        tb.doc.remove_subtree(ctx_id)
+    }
+    tb.update_selectedcontent_elements()
+}
+
+// Appends `cp` to a UTF-8 byte run (NUL/invalid code points dropped).
+pub fn push_codepoint_utf8(mut out: Vec<u8>, cp: u32) {
+    if cp == 0 {
+        return
+    }
+    if is_scalar(cp) {
+        out.push_str(cp_to_str(cp))
+    }
+}
+
+fn batches_character_runs(mode: InsertionMode) -> bool {
+    mode == .InBody || mode == .InCell || mode == .InCaption
+}
+
+pub fn drive_tokenizer(mut tok: Tokenizer, mut tb: TreeBuilder) {
+    let char_run: Vec<u8> = []
+    let text_run: Vec<u8> = []
+    let foreign_active = false
+    loop {
+        if tok.state == TokenizerState.Data
+            && batches_character_runs(tb.mode)
+            && tb.doc.len() < tb.parse_options.max_nodes
+            && !tb.may_have_foreign_content()
+        {
+            let consumed = tok.consume_data_run(mut char_run)
+            if consumed > 0 {
+                continue
+            }
+        }
+        if tb.mode == InsertionMode.Text
+            && (tok.state == TokenizerState.Rcdata
+                || tok.state == TokenizerState.Rawtext
+                || tok.state == TokenizerState.ScriptData
+                || tok.state == TokenizerState.Plaintext)
+            && tb.doc.len() < tb.parse_options.max_nodes
+            && !tb.may_have_foreign_content()
+        {
+            let consumed = tok.consume_rawtext_run(mut text_run)
+            if consumed > 0 {
+                continue
+            }
+        }
+        foreign_active = sync_cdata_context(mut tok, tb, foreign_active)
+        let prev_len = tok.tokens.len()
+        tok.step()
+        if tok.tokens.len() > prev_len {
+            let emitted: Vec<Token> = []
+            let i = prev_len
+            while i < tok.tokens.len() {
+                emitted.push(tok.tokens[i].clone())
+                i += 1
+            }
+            tok.tokens.truncate(prev_len)
+            let saw_eof = false
+            for token in emitted {
+                match token {
+                    .Character(cp) => {
+                        if tb.mode == InsertionMode.Text
+                            && tb.doc.len() < tb.parse_options.max_nodes
+                            && !tb.may_have_foreign_content()
+                        {
+                            push_codepoint_utf8(mut text_run, cp)
+                            continue
+                        }
+                        if batches_character_runs(tb.mode)
+                            && tb.doc.len() < tb.parse_options.max_nodes
+                            && (!char_run.is_empty() || !tb.may_have_foreign_content())
+                        {
+                            push_codepoint_utf8(mut char_run, cp)
+                            continue
+                        }
+                    }
+                    _ => {}
+                }
+                if !char_run.is_empty() {
+                    tb.process_character_run(char_run)
+                    char_run.clear()
+                }
+                if !text_run.is_empty() {
+                    tb.process_text_mode_run(text_run)
+                    text_run.clear()
+                }
+                match token {
+                    .Character(cp) => {
+                        match tb.process_token(Token.Character(cp)) {
+                            .Some(new_state) => tok.state = new_state,
+                            .None => {}
+                        }
+                        foreign_active = sync_cdata_context(mut tok, tb, foreign_active)
+                        continue
+                    }
+                    _ => {}
+                }
+                if token == Token.Eof {
+                    saw_eof = true
+                }
+                match tb.process_token(token) {
+                    .Some(new_state) => tok.state = new_state,
+                    .None => {}
+                }
+                if tb.take_pending_written_html() is .Some(written) {
+                    tok.insert_input(written)
+                    saw_eof = false
+                }
+                foreign_active = sync_cdata_context(mut tok, tb, foreign_active)
+            }
+            if saw_eof {
+                break
+            }
+        }
+    }
+}
+
+// Keeps the tokenizer's CDATA allowance in sync with foreign-content nesting.
+fn sync_cdata_context(mut tok: Tokenizer, tb: TreeBuilder, foreign_active: bool) -> bool {
+    let may_be_foreign = tb.may_have_foreign_content()
+    if !may_be_foreign && !foreign_active {
+        return foreign_active
+    }
+    let is_foreign = may_be_foreign && tb.is_adjusted_current_node_foreign()
+    tok.sync_cdata_context((tb.open_elements.len(), tb.current_node()), is_foreign)
+    is_foreign
+}
+
+// Truncates `input` to at most `max_bytes` on a UTF-8 boundary.
+pub fn truncate_input(input: str, max_bytes: u64) -> (str, bool) {
+    if input.len() <= max_bytes {
+        return (input.clone(), false)
+    }
+    let end = max_bytes
+    while end > 0 && !input.is_char_boundary(end) {
+        end -= 1
+    }
+    (input[0..end].clone(), true)
+}

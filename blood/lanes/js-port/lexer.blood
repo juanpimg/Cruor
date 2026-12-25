@@ -1,0 +1,286 @@
+namespace cruor_js
+
+// Hand-written lexer for the JavaScript subset: numbers, strings with simple
+// escapes, identifiers, punctuation and the common multi-character operators.
+
+@derive(Copy, Eq, Show)
+pub enum TokenKind {
+    Number,
+    // A BigInt literal: text holds the digits with their radix prefix, no `n`.
+    BigInt,
+    Str,
+    Ident,
+    LParen,
+    RParen,
+    LBrace,
+    RBrace,
+    LBracket,
+    RBracket,
+    Comma,
+    Dot,
+    Semicolon,
+    Colon,
+    Question,
+    QuestionDot,
+    QuestionQuestion,
+    Plus,
+    Minus,
+    Star,
+    Slash,
+    Percent,
+    Assign,
+    EqEq,
+    NotEq,
+    EqEqEq,
+    NotEqEq,
+    Lt,
+    Le,
+    Gt,
+    Ge,
+    AndAnd,
+    OrOr,
+    Bang,
+    PlusPlus,
+    MinusMinus,
+    PlusAssign,
+    MinusAssign,
+    StarAssign,
+    SlashAssign,
+    PercentAssign,
+    OrAssign,
+    AndAssign,
+    NullishAssign,
+    Arrow,
+    Template,
+    Regex,
+    Eof,
+}
+
+pub struct Token {
+    pub kind: TokenKind,
+    pub text: str,
+    pub num: f64,
+    // Regex literals keep their flags here; every other token leaves it empty.
+    pub flags: str = "",
+}
+
+struct Lexer {
+    src: str,
+    pos: u64,
+    // Previous significant token, used to tell `/` division from a regex.
+    prev_kind: TokenKind,
+    prev_word: str,
+}
+
+pub fn tokenize(src: str) -> Vec<Token> {
+    let l = Lexer { src: src.clone(), pos: 0, prev_kind: .Eof, prev_word: "" }
+    let out: Vec<Token> = []
+    while true {
+        let t = l.token()
+        let done = t.kind == .Eof
+        out.push(t)
+        if done {
+            break
+        }
+    }
+    out
+}
+
+fn byte_at(src: str, i: u64) -> u8 {
+    if i < src.len() {
+        src.byte(i)
+    } else {
+        0
+    }
+}
+
+// Owned one-character slice starting at a byte boundary.
+fn char_at(src: str, i: u64) -> str {
+    if i >= src.len() {
+        return ""
+    }
+    let end = i + 1
+    while end < src.len() && !src.is_char_boundary(end) {
+        end += 1
+    }
+    let piece: str = src[i..end].clone()
+    piece
+}
+
+fn is_space(b: u8) -> bool {
+    // Tab, LF, VT, FF, CR and space are ECMAScript WhiteSpace/LineTerminator.
+    b == 32 || b == 9 || b == 10 || b == 11 || b == 12 || b == 13
+}
+
+fn is_digit(b: u8) -> bool {
+    b >= 48 && b <= 57
+}
+
+fn is_ident_start(b: u8) -> bool {
+    (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || b == 95 || b == 36
+}
+
+fn is_ident_part(b: u8) -> bool {
+    is_ident_start(b) || is_digit(b)
+}
+
+fn Lexer.skip_space(mut l: Lexer) {
+    while l.pos < l.src.len() {
+        let b = l.src.byte(l.pos)
+        if is_space(b) {
+            l.pos += 1
+        } else if b == 194 && byte_at(l.src, l.pos + 1) == 160 {
+            // U+00A0 NO-BREAK SPACE
+            l.pos += 2
+        } else if b == 226 && byte_at(l.src, l.pos + 1) == 128 && (byte_at(l.src, l.pos + 2) == 168 || byte_at(l.src, l.pos + 2) == 169) {
+            // U+2028 LINE SEPARATOR / U+2029 PARAGRAPH SEPARATOR
+            l.pos += 3
+        } else if b == 239 && byte_at(l.src, l.pos + 1) == 187 && byte_at(l.src, l.pos + 2) == 191 {
+            // U+FEFF ZERO WIDTH NO-BREAK SPACE (BOM)
+            l.pos += 3
+        } else if b == 47 && byte_at(l.src, l.pos + 1) == 47 {
+            l.pos += 2
+            while l.pos < l.src.len() && l.src.byte(l.pos) != 10 {
+                l.pos += 1
+            }
+        } else if b == 47 && byte_at(l.src, l.pos + 1) == 42 {
+            l.pos += 2
+            while l.pos < l.src.len() {
+                if l.src.byte(l.pos) == 42 && byte_at(l.src, l.pos + 1) == 47 {
+                    l.pos += 2
+                    break
+                }
+                l.pos += 1
+            }
+        } else {
+            break
+        }
+    }
+}
+
+// Wrapper that records the token as the previous one for the regex/division
+// disambiguation, then hands it back.
+fn Lexer.token(mut l: Lexer) -> Token {
+    let t = l.lex_one()
+    l.prev_kind = t.kind
+    if t.kind == .Ident {
+        l.prev_word = t.text.clone()
+    } else {
+        l.prev_word = ""
+    }
+    t
+}
+
+fn Lexer.lex_one(mut l: Lexer) -> Token {
+    l.skip_space()
+    if l.pos >= l.src.len() {
+        return Token { kind: .Eof, text: "", num: 0.0 }
+    }
+    let b = l.src.byte(l.pos)
+    if b == 47 && l.regex_allowed() {
+        return l.lex_regex()
+    }
+    if is_ident_start(b) {
+        return l.lex_ident()
+    }
+    if is_digit(b) || (b == 46 && byte_at(l.src, l.pos + 1) >= 48 && byte_at(l.src, l.pos + 1) <= 57) {
+        // A leading dot is a number only when a digit follows: `.5` is 0.5,
+        // while `a.b` stays a member access.
+        return l.lex_number()
+    }
+    if b == 39 || b == 34 {
+        return l.lex_string(b)
+    }
+    if b == 96 {
+        return l.lex_template()
+    }
+    l.lex_punct()
+}
+
+fn Lexer.lex_ident(mut l: Lexer) -> Token {
+    let start = l.pos
+    while l.pos < l.src.len() && is_ident_part(l.src.byte(l.pos)) {
+        l.pos += 1
+    }
+    let text: str = l.src[start..l.pos].clone()
+    Token { kind: .Ident, text, num: 0.0 }
+}
+
+fn Lexer.lex_number(mut l: Lexer) -> Token {
+    let start = l.pos
+    // Radix prefixes: 0x, 0o, 0b (either case), with an optional `n` suffix.
+    if l.src.byte(l.pos) == 48 && l.pos + 1 < l.src.len() {
+        let b1 = l.src.byte(l.pos + 1)
+        let radix: u64 = if b1 == 120 || b1 == 88 {
+            16
+        } else if b1 == 111 || b1 == 79 {
+            8
+        } else if b1 == 98 || b1 == 66 {
+            2
+        } else {
+            0
+        }
+        if radix != 0 {
+            l.pos += 2
+            let digits_start = l.pos
+            while l.pos < l.src.len() && digit_value(l.src.byte(l.pos)) < radix {
+                l.pos += 1
+            }
+            let text: str = l.src[start..l.pos].clone()
+            let is_big = l.pos < l.src.len() && l.src.byte(l.pos) == 110
+            if is_big {
+                l.pos += 1
+                return Token { kind: .BigInt, text, num: 0.0 }
+            }
+            let digits: str = l.src[digits_start..l.pos].clone()
+            return Token { kind: .Number, text, num: parse_radix(digits, radix) }
+        }
+    }
+    let int_only = true
+    while l.pos < l.src.len() && is_digit(l.src.byte(l.pos)) {
+        l.pos += 1
+    }
+    if l.pos < l.src.len() && l.src.byte(l.pos) == 46 {
+        int_only = false
+        l.pos += 1
+        while l.pos < l.src.len() && is_digit(l.src.byte(l.pos)) {
+            l.pos += 1
+        }
+    }
+    // Exponent: 1e9, 1.5E-3.
+    if l.pos < l.src.len() && (l.src.byte(l.pos) == 101 || l.src.byte(l.pos) == 69) {
+        let e = l.pos
+        l.pos += 1
+        if l.pos < l.src.len() && (l.src.byte(l.pos) == 43 || l.src.byte(l.pos) == 45) {
+            l.pos += 1
+        }
+        let digits = l.pos
+        while l.pos < l.src.len() && is_digit(l.src.byte(l.pos)) {
+            l.pos += 1
+        }
+        if l.pos == digits {
+            l.pos = e
+        } else {
+            int_only = false
+        }
+    }
+    let text: str = l.src[start..l.pos].clone()
+    if int_only && l.pos < l.src.len() && l.src.byte(l.pos) == 110 {
+        l.pos += 1
+        return Token { kind: .BigInt, text, num: 0.0 }
+    }
+    let num = std.num.parse_f64(text) ?? 0.0
+    Token { kind: .Number, text, num }
+}
+
+fn parse_radix(text: str, radix: u64) -> f64 {
+    let out = 0.0
+    for i in 0..text.len() {
+        let d = digit_value(text.byte(i))
+        if d < radix {
+            out = out * radix.to_f64() + d.to_f64()
+        }
+    }
+    out
+}
+

@@ -1,0 +1,279 @@
+namespace cruor_css
+
+// Border-radius and shadow value parsers.
+// Ported from crates/css/src/properties/parse/chunk1.rs.
+
+// Hard cap on the number of `box-shadow` layers kept in a computed style.
+pub const MAX_BOX_SHADOWS: u64 = 32
+
+// Hard cap on the number of `text-shadow` layers kept in a computed style.
+pub const MAX_TEXT_SHADOWS: u64 = 32
+
+// Splits a `border-radius` value at the top-level `/` separator.
+pub fn split_border_radius_value(value: str) -> (str, Option<str>) {
+    let depth: u64 = 0
+    for index in 0..value.len() {
+        let b = value.byte(index)
+        if b == '(' || b == '[' {
+            depth += 1
+        } else if b == ')' || b == ']' {
+            if depth > 0 { depth -= 1 }
+        } else if b == '/' && depth == 0 {
+            return (own_slice(value, 0, index).trim(), .Some(own_slice(value, index + 1, value.len()).trim()))
+        }
+    }
+    (own(value.trim()), .None)
+}
+
+// Expands 1-4 radius lengths into the four corners (CSS Backgrounds 3 section 5.1).
+pub fn expand_radius_values(
+    value: str,
+    font_size: f32,
+    root_font_size: f32,
+    mut out: [Length; 4],
+) -> Option<()> {
+    let components = split_components(value)
+    if components.is_empty() || components.len() > 4 {
+        return .None
+    }
+    let parsed: Vec<Length> = []
+    for component in components {
+        let length = Length.parse(component, font_size, root_font_size)?
+        match length {
+            .Auto => return .None,
+            .Px(px) => if px < 0.0 { return .None } else { parsed.push(length) },
+            .Percent(pct) => if pct < 0.0 { return .None } else { parsed.push(length) },
+        }
+    }
+    if parsed.len() == 1 {
+        let all = parsed[0]
+        out = [all, all, all, all]
+    } else if parsed.len() == 2 {
+        let first = parsed[0]
+        let second = parsed[1]
+        out = [first, second, first, second]
+    } else if parsed.len() == 3 {
+        let first = parsed[0]
+        let second = parsed[1]
+        let third = parsed[2]
+        out = [first, second, third, second]
+    } else if parsed.len() == 4 {
+        out = [parsed[0], parsed[1], parsed[2], parsed[3]]
+    } else {
+        return .None
+    }
+    .Some(())
+}
+
+// Parses `border-radius`: 1-4 values, optionally followed by `/ 1-4` vertical values.
+pub fn parse_border_radius_shorthand(
+    value: str,
+    font_size: f32,
+    root_font_size: f32,
+) -> Option<BorderRadii> {
+    let (horizontal, vertical) = split_border_radius_value(value)
+    let horizontal_radii: [Length; 4] = [.Px(0.0), .Px(0.0), .Px(0.0), .Px(0.0)]
+    let vertical_radii: [Length; 4] = [.Px(0.0), .Px(0.0), .Px(0.0), .Px(0.0)]
+    expand_radius_values(horizontal, font_size, root_font_size, mut horizontal_radii)?
+    match vertical {
+        .Some(vertical_values) => {
+            expand_radius_values(vertical_values, font_size, root_font_size, mut vertical_radii)?
+        }
+        .None => vertical_radii = horizontal_radii,
+    }
+    .Some(BorderRadii {
+        top_left: Radius { x: horizontal_radii[0], y: vertical_radii[0] },
+        top_right: Radius { x: horizontal_radii[1], y: vertical_radii[1] },
+        bottom_right: Radius { x: horizontal_radii[2], y: vertical_radii[2] },
+        bottom_left: Radius { x: horizontal_radii[3], y: vertical_radii[3] },
+    })
+}
+
+// Parses a shadow `<length>`: only px/em/rem/pt/... units (no auto/percentages).
+pub fn parse_shadow_length(value: str, font_size: f32, root_font_size: f32) -> Option<f32> {
+    match Length.parse(value, font_size, root_font_size)? {
+        .Px(px) => .Some(px),
+        _ => .None,
+    }
+}
+
+// Parses `box-shadow` (`none` or a comma-separated list of shadows). If any
+// layer is invalid (or `none` is combined with others) the whole declaration
+// is invalid (#383).
+pub fn parse_box_shadows(
+    value: str,
+    font_size: f32,
+    root_font_size: f32,
+    current_color: Color,
+) -> Option<Vec<BoxShadow>> {
+    let trimmed = value.trim()
+    if trimmed.is_empty() {
+        return .None
+    }
+    if eq_ignore_ascii_case(trimmed, "none") {
+        return .Some([])
+    }
+    if starts_with(trimmed, ",") || ends_with(trimmed, ",") {
+        return .None
+    }
+    let raw_layers = split_css_commas_strict(trimmed)?
+    let shadows: Vec<BoxShadow> = []
+    for layer in raw_layers {
+        if eq_ignore_ascii_case(layer, "none") {
+            return .None
+        }
+        let inset = false
+        let has_color = false
+        let color: Option<Color> = .None
+        let lengths: Vec<f32> = []
+        let in_lengths = false
+        let lengths_done = false
+        let components = split_components(layer)
+        if components.is_empty() {
+            return .None
+        }
+        for component in components {
+            let component_trimmed = component.trim()
+            if eq_ignore_ascii_case(component_trimmed, "inset") {
+                if inset {
+                    return .None
+                }
+                if in_lengths {
+                    lengths_done = true
+                }
+                inset = true
+                continue
+            }
+            if !has_color
+                && (Color.parse(component_trimmed).is_some()
+                    || eq_ignore_ascii_case(component_trimmed, "currentcolor"))
+            {
+                if in_lengths {
+                    lengths_done = true
+                }
+                has_color = true
+                color = Color.parse(component_trimmed)
+                continue
+            }
+            if !lengths_done && lengths.len() < 4 {
+                match parse_shadow_length(component_trimmed, font_size, root_font_size) {
+                    .Some(length) => {
+                        in_lengths = true
+                        lengths.push(length)
+                        continue
+                    }
+                    .None => {}
+                }
+            }
+            return .None
+        }
+        if lengths.len() < 2 {
+            return .None
+        }
+        if lengths.len() > 2 && lengths[2] < 0.0 {
+            return .None
+        }
+        if shadows.len() < MAX_BOX_SHADOWS {
+            let blur: f32 = if lengths.len() > 2 { std.f32.max(lengths[2], 0.0) } else { 0.0 }
+            let spread: f32 = if lengths.len() > 3 { lengths[3] } else { 0.0 }
+            shadows.push(BoxShadow {
+                offset_x: lengths[0],
+                offset_y: lengths[1],
+                blur,
+                spread,
+                color: match color {
+                    .Some(c) => c,
+                    .None => current_color,
+                },
+                inset,
+            })
+        }
+    }
+    if shadows.is_empty() {
+        return .None
+    }
+    .Some(shadows)
+}
+
+// Parses `text-shadow` (`none` or a comma-separated list of shadows). If any
+// layer is invalid or `none` is mixed in a list, the declaration is invalid (#383).
+pub fn parse_text_shadows(
+    value: str,
+    font_size: f32,
+    root_font_size: f32,
+    current_color: Color,
+) -> Option<Vec<TextShadow>> {
+    let trimmed = value.trim()
+    if trimmed.is_empty() {
+        return .None
+    }
+    if eq_ignore_ascii_case(trimmed, "none") {
+        return .Some([])
+    }
+    if starts_with(trimmed, ",") || ends_with(trimmed, ",") {
+        return .None
+    }
+    let raw_layers = split_css_commas_strict(trimmed)?
+    let shadows: Vec<TextShadow> = []
+    for layer in raw_layers {
+        if eq_ignore_ascii_case(layer, "none") {
+            return .None
+        }
+        let has_color = false
+        let color: Option<Color> = .None
+        let lengths: Vec<f32> = []
+        let in_lengths = false
+        let lengths_done = false
+        let components = split_components(layer)
+        if components.is_empty() {
+            return .None
+        }
+        for component in components {
+            let component_trimmed = component.trim()
+            if !has_color
+                && (Color.parse(component_trimmed).is_some()
+                    || eq_ignore_ascii_case(component_trimmed, "currentcolor"))
+            {
+                if in_lengths {
+                    lengths_done = true
+                }
+                has_color = true
+                color = Color.parse(component_trimmed)
+                continue
+            }
+            if !lengths_done && lengths.len() < 3 {
+                match parse_shadow_length(component_trimmed, font_size, root_font_size) {
+                    .Some(length) => {
+                        in_lengths = true
+                        lengths.push(length)
+                        continue
+                    }
+                    .None => {}
+                }
+            }
+            return .None
+        }
+        if lengths.len() < 2 {
+            return .None
+        }
+        if lengths.len() > 2 && lengths[2] < 0.0 {
+            return .None
+        }
+        if shadows.len() < MAX_TEXT_SHADOWS {
+            let blur: f32 = if lengths.len() > 2 { std.f32.max(lengths[2], 0.0) } else { 0.0 }
+            shadows.push(TextShadow {
+                offset_x: lengths[0],
+                offset_y: lengths[1],
+                blur,
+                color: match color {
+                    .Some(c) => c,
+                    .None => current_color,
+                },
+            })
+        }
+    }
+    if shadows.is_empty() {
+        return .None
+    }
+    .Some(shadows)
+}

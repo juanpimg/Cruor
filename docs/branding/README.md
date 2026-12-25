@@ -1,4 +1,4 @@
-# Megi — branding
+# Cruor — branding
 
 ## Decisión actual (2026-12-02)
 
@@ -30,4 +30,4 @@
 - Vectorización SVG del corte.
 - Versiones a una tinta e invertida.
 - Icono de app (1024) y favicon.
-- Lockup con el nombre Megi y guía de uso.
+- Lockup con el nombre Cruor y guía de uso.

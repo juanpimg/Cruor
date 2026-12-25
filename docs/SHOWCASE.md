@@ -1,12 +1,12 @@
-# 🖼️ Megi Visual Showcase & Gallery
+# 🖼️ Cruor Visual Showcase & Gallery
 
-Esta galería documenta los resultados visuales deterministas producidos por los diferentes componentes y fases del motor **Megi**.
+Esta galería documenta los resultados visuales deterministas producidos por los diferentes componentes y fases del motor **Cruor**.
 
 ---
 
 ## 1. Navegador de Escritorio Interactivo (`crates/browser`)
 
-![Megi Desktop Showcase](images/showcase.png)
+![Cruor Desktop Showcase](images/showcase.png)
 
 Render determinista (1024×768) de una página compleja de prueba que combina:
 - Pestañas dinámicas y barra de navegación (`chrome`).
@@ -16,10 +16,10 @@ Render determinista (1024×768) de una página compleja de prueba que combina:
 
 ```bash
 # Abrir el shell Rune (UI por defecto):
-cargo run --release -p megi-rune
+cargo run --release -p cruor-rune
 
 # Generar captura headless:
-cargo run --release -p megi-native -- tests/fixtures/render/showcase/index.html --screenshot docs/images/showcase.png --width 1024 --height 768
+cargo run --release -p cruor-native -- tests/fixtures/render/showcase/index.html --screenshot docs/images/showcase.png --width 1024 --height 768
 ```
 
 ---
@@ -34,7 +34,7 @@ Prueba del pipeline completo de Fase 5 resolviendo `<base href="...">` y hojas d
 - Aplicación simultánea de `<style>` inline.
 
 ```bash
-cargo run --release -p megi-render -- tests/fixtures/render/basic.html docs/images/render-fixture.png --width 640 --height 400
+cargo run --release -p cruor-render -- tests/fixtures/render/basic.html docs/images/render-fixture.png --width 640 --height 400
 ```
 
 ---
@@ -49,7 +49,7 @@ Demostración del subsistema gráfico multiformato:
 - Soporte integrado y puro en Rust para **PNG, JPEG (con miniaturas EXIF), GIF y WebP (lossless y lossy VP8)**.
 
 ```bash
-cargo run --release -p megi-render -- tests/fixtures/render/images.html docs/images/images-e2e.png
+cargo run --release -p cruor-render -- tests/fixtures/render/images.html docs/images/images-e2e.png
 ```
 
 ---
@@ -63,8 +63,8 @@ Render determinista a 800×600 validando las capacidades fundamentales de raster
 - Bordes independientes por lado (`solid`, `dashed`, `dotted`, `double`).
 - Antialiasing subpíxel y propagación de color de fondo del canvas (CSS 2.2 §14.2).
 - Contextos de apilamiento (*stacking contexts*) con `z-index`, `position: relative` y compositing con `opacity`.
-- Compresión final generada directamente con el codificador PNG propio de Megi.
+- Compresión final generada directamente con el codificador PNG propio de Cruor.
 
 ```bash
-cargo run --release -p megi-paint --example html_to_png -- tests/fixtures/phase4/basic.html /tmp/basic.png
+cargo run --release -p cruor-paint --example html_to_png -- tests/fixtures/phase4/basic.html /tmp/basic.png
 ```

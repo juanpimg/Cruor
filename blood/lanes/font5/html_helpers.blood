@@ -1,0 +1,177 @@
+namespace cruor
+
+// Shared byte helpers, element classification and attribute parsing.
+
+// ---------- byte helpers ----------
+
+fn html_is_space(b: u8) -> bool {
+    b == ' ' || b == '\t' || b == '\n' || b == '\r' || b == 12
+}
+
+fn is_alpha(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z')
+}
+
+fn is_name_byte(b: u8) -> bool {
+    is_alpha(b) || (b >= '0' && b <= '9') || b == '-' || b == '_' || b == ':' || b == '.'
+}
+
+fn html_lower_byte(b: u8) -> u8 {
+    if b >= 'A' && b <= 'Z' { b + 32 } else { b }
+}
+
+fn html_ascii_lower(s: str) -> str {
+    let out = std.bytes.Bytes.new()
+    for i in 0..s.len() {
+        out.push_byte(html_lower_byte(s.byte(i)))
+    }
+    out.to_str() ?? ""
+}
+
+fn matches_ignore_case(input: str, at: u64, pat: str) -> bool {
+    if at + pat.len() > input.len() {
+        return false
+    }
+    for k in 0..pat.len() {
+        if html_lower_byte(input.byte(at + k)) != html_lower_byte(pat.byte(k)) {
+            return false
+        }
+    }
+    true
+}
+
+fn all_space(s: str) -> bool {
+    for i in 0..s.len() {
+        if !html_is_space(s.byte(i)) {
+            return false
+        }
+    }
+    true
+}
+// ---------- element classification ----------
+
+fn is_void(name: str) -> bool {
+    name == "area" || name == "base" || name == "basefont" || name == "bgsound"
+        || name == "br" || name == "col" || name == "embed" || name == "frame"
+        || name == "hr" || name == "img" || name == "input" || name == "keygen"
+        || name == "link" || name == "meta" || name == "param" || name == "source"
+        || name == "track" || name == "wbr"
+}
+
+fn is_heading(name: str) -> bool {
+    name == "h1" || name == "h2" || name == "h3" || name == "h4" || name == "h5" || name == "h6"
+}
+
+fn is_rawtext(name: str) -> bool {
+    name == "script" || name == "style" || name == "xmp" || name == "iframe"
+        || name == "noembed" || name == "noframes"
+}
+
+fn is_rcdata(name: str) -> bool {
+    name == "title" || name == "textarea"
+}
+
+// Elements that belong in <head> when they appear at the document root.
+fn is_head_only(name: str) -> bool {
+    name == "title" || name == "meta" || name == "link" || name == "style" || name == "base"
+}
+
+fn is_block(name: str) -> bool {
+    name == "address" || name == "article" || name == "aside" || name == "blockquote"
+        || name == "details" || name == "div" || name == "dl" || name == "fieldset"
+        || name == "figcaption" || name == "figure" || name == "footer" || name == "form"
+        || name == "header" || name == "hgroup" || name == "hr" || name == "main"
+        || name == "menu" || name == "nav" || name == "ol" || name == "pre"
+        || name == "section" || name == "table" || name == "ul" || is_heading(name)
+}
+
+fn is_section(t: str) -> bool {
+    t == "tbody" || t == "thead" || t == "tfoot"
+}
+
+fn is_table_top(t: str) -> bool {
+    t == "table" || is_section(t) || t == "tr" || t == "colgroup"
+}
+
+// Tags the table insertion modes accept without foster parenting.
+fn is_table_allowed(name: str) -> bool {
+    name == "table" || name == "caption" || name == "colgroup" || name == "col"
+        || name == "tbody" || name == "thead" || name == "tfoot" || name == "tr"
+        || name == "td" || name == "th" || name == "style" || name == "script"
+        || name == "template" || name == "input" || name == "form"
+}
+// ---------- attribute parsing ----------
+
+// Parse attributes from `from` (just after the tag name) up to and including
+// the closing '>'. Returns the position after '>' and whether the tag ended
+// with a self-closing solidus (which HTML ignores for non-foreign elements).
+fn parse_attrs(input: str, from: u64, mut attrs: Vec<Attr>) -> (u64, bool) {
+    let pos = from
+    let slash = false
+    while pos < input.len() {
+        while pos < input.len() && html_is_space(input.byte(pos)) {
+            pos += 1
+        }
+        if pos >= input.len() {
+            break
+        }
+        let b = input.byte(pos)
+        if b == '>' {
+            return (pos + 1, slash)
+        }
+        if b == '/' {
+            slash = true
+            pos += 1
+            continue
+        }
+        slash = false
+        let ns = pos
+        while pos < input.len() {
+            let c = input.byte(pos)
+            if html_is_space(c) || c == '=' || c == '>' || c == '/' {
+                break
+            }
+            pos += 1
+        }
+        let name = html_ascii_lower(input[ns..pos])
+        while pos < input.len() && html_is_space(input.byte(pos)) {
+            pos += 1
+        }
+        let value = ""
+        if pos < input.len() && input.byte(pos) == '=' {
+            pos += 1
+            while pos < input.len() && html_is_space(input.byte(pos)) {
+                pos += 1
+            }
+            if pos < input.len() {
+                let q = input.byte(pos)
+                if q == '"' || q == '\'' {
+                    pos += 1
+                    let vs = pos
+                    while pos < input.len() && input.byte(pos) != q {
+                        pos += 1
+                    }
+                    value = decode_entities(input[vs..pos])
+                    if pos < input.len() {
+                        pos += 1
+                    }
+                } else {
+                    let vs = pos
+                    while pos < input.len() {
+                        let c = input.byte(pos)
+                        if html_is_space(c) || c == '>' {
+                            break
+                        }
+                        pos += 1
+                    }
+                    value = decode_entities(input[vs..pos])
+                }
+            }
+        }
+        // Duplicate attributes: the first occurrence wins.
+        if name.len() > 0 && !has_attr(attrs, name) {
+            attrs.push(Attr { name, value })
+        }
+    }
+    (pos, slash)
+}

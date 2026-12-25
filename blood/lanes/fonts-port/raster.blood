@@ -1,0 +1,250 @@
+namespace cruor_fonts
+
+// Antialiased glyph rasterization.
+// Ported from crates/fonts/src/font.rs (`Font::rasterize_glyph`); the actual
+// outline-to-coverage step is a Blood-native scanline rasterizer (the oracle
+// delegates that to the blocked ab_glyph).
+
+// One polygon edge in pixel space (y-down).
+@derive(Copy)
+pub struct RasterEdge { pub x0: f32, pub y0: f32, pub x1: f32, pub y1: f32 }
+
+// Vertical subsamples per pixel row (horizontal coverage is exact).
+pub const ROW_SUBSAMPLES: u64 = 4
+
+// Closes every flattened contour into edges; horizontal edges contribute no
+// winding change and are dropped.
+fn outline_edges(contours: Vec<Vec<(f32, f32)>>) -> Vec<RasterEdge> {
+    let edges: Vec<RasterEdge> = []
+    for contour in contours {
+        let n = contour.len()
+        if n < 2 {
+            continue
+        }
+        for i in 0..n {
+            let a = contour[i]
+            let b = contour[(i + 1) % n]
+            if a.1 == b.1 {
+                continue
+            }
+            edges.push(RasterEdge { x0: a.0, y0: a.1, x1: b.0, y1: b.1 })
+        }
+    }
+    edges
+}
+
+fn compare_x(a: (f32, i32), b: (f32, i32)) -> std.Ordering {
+    if a.0 < b.0 {
+        std.Ordering.Less
+    } else if a.0 > b.0 {
+        std.Ordering.Greater
+    } else {
+        std.Ordering.Equal
+    }
+}
+
+// Adds the horizontal overlap of [xa, xb) to a pixel-coverage row.
+fn add_span(mut row: Vec<f32>, xa: f32, xb: f32, width: u64) {
+    let a = std.f32.max(xa, 0.0)
+    let b = std.f32.min(xb, width.to_f32())
+    if b <= a {
+        return
+    }
+    let first = a.floor().to_u64()
+    let last = b.ceil().to_u64()
+    let i = first
+    while i < last && i < width {
+        let left = std.f32.max(a, i.to_f32())
+        let right = std.f32.min(b, (i + 1).to_f32())
+        if right > left {
+            row[i] += right - left
+        }
+        i += 1
+    }
+}
+
+// Samples one horizontal line with the non-zero winding rule and accumulates
+// coverage into `row` (one unit per fully covered sub-row span).
+fn accumulate_line(edges: Vec<RasterEdge>, y: f32, width: u64, mut row: Vec<f32>) {
+    let hits: Vec<(f32, i32)> = []
+    for edge in edges {
+        let ymin = std.f32.min(edge.y0, edge.y1)
+        let ymax = std.f32.max(edge.y0, edge.y1)
+        if y < ymin || y >= ymax {
+            continue
+        }
+        let t = (y - edge.y0) / (edge.y1 - edge.y0)
+        let x = edge.x0 + t * (edge.x1 - edge.x0)
+        let dir: i32 = if edge.y1 > edge.y0 { 1 } else { -1 }
+        hits.push((x, dir))
+    }
+    hits.sort_by { a, b => compare_x(a, b) }
+    let winding: i32 = 0
+    let previous: f32 = 0.0
+    for i in 0..hits.len() {
+        let hit = hits[i]
+        if winding != 0 {
+            add_span(mut row, previous, hit.0, width)
+        }
+        winding += hit.1
+        previous = hit.0
+    }
+}
+
+// Rasterizes closed polylines into a width x height coverage buffer.
+pub fn rasterize_contours(contours: Vec<Vec<(f32, f32)>>, width: u64, height: u64) -> Vec<u8> {
+    let edges = outline_edges(contours)
+    let pixels = width * height
+    let data: Vec<u8> = Vec.filled(pixels, 0u8)
+    for y in 0..height {
+        let row: Vec<f32> = Vec.filled(width, 0.0)
+        for sample in 0..ROW_SUBSAMPLES {
+            let sy = y.to_f32() + (sample.to_f32() + 0.5) / ROW_SUBSAMPLES.to_f32()
+            accumulate_line(edges.clone(), sy, width, mut row)
+        }
+        for x in 0..width {
+            let coverage = std.f32.clamp(row[x] / ROW_SUBSAMPLES.to_f32(), 0.0, 1.0)
+            data[y * width + x] = (coverage * 255.0).round().to_u8()
+        }
+    }
+    data
+}
+
+// Scales font-unit contours to pixels: x right, y down (the font is y-up), and
+// translates the ink box to the mask origin.
+fn to_pixel_contours(
+    contours: Vec<Vec<(f32, f32)>>,
+    point_scale: f32,
+    offset_x: f32,
+    offset_y: f32,
+) -> Vec<Vec<(f32, f32)>> {
+    let out: Vec<Vec<(f32, f32)>> = []
+    for contour in contours {
+        let scaled: Vec<(f32, f32)> = []
+        for point in contour {
+            scaled.push((
+                point.0 * point_scale - offset_x,
+                0.0 - point.1 * point_scale - offset_y,
+            ))
+        }
+        out.push(scaled)
+    }
+    out
+}
+
+// Ink box of scaled contours (before translation).
+fn contour_bounds(contours: Vec<Vec<(f32, f32)>>) -> OutlineBox {
+    let box = OutlineBox.empty()
+    let first = true
+    for contour in contours {
+        for point in contour {
+            if first {
+                box.x_min = point.0
+                box.x_max = point.0
+                box.y_min = point.1
+                box.y_max = point.1
+                first = false
+            } else {
+                if point.0 < box.x_min { box.x_min = point.0 }
+                if point.0 > box.x_max { box.x_max = point.0 }
+                if point.1 < box.y_min { box.y_min = point.1 }
+                if point.1 > box.y_max { box.y_max = point.1 }
+            }
+        }
+    }
+    box
+}
+
+// ab_glyph's scale that makes one em exactly `size_px` (CSS Fonts 4 §5.1).
+// ab_glyph converts units with `factor = PxScale / height_unscaled`, so its
+// scale is the font-box height, not the em; multiplying by
+// height_unscaled/units_per_em cancels that. A face whose box height is absent
+// or non-positive keeps the raw size (documented identity when height == upem).
+pub fn Font.outline_scale(f: Font, size_px: f32) -> f32 {
+    let height = FaceTables.height_unscaled(f.tables)
+    let upem = at_least_one(f.units_per_em).to_f32()
+    if height.is_finite() && height > 0.0 {
+        size_px * height / upem
+    } else {
+        size_px
+    }
+}
+
+// Empty mask that still advances the pen (space and other inkless glyphs).
+fn empty_mask(advance: f32) -> GlyphMask {
+    let data: Vec<u8> = []
+    GlyphMask { width: 0, height: 0, left: 0.0, top: 0.0, advance, data }
+}
+
+// Rasterizes `glyph_id` at `size_px` into an 8-bit alpha coverage mask, in
+// y-down pixel coordinates relative to the pen origin on the baseline. Glyph
+// ids wider than u16 are a typed error (#1409); masks over the pixel cap are
+// rejected before allocation.
+pub fn Font.rasterize_glyph(
+    f: Font,
+    size_px: f32,
+    glyph_id: u32,
+) -> Result<GlyphMask, FontError> {
+    if !size_px.is_finite() || size_px <= 0.0 || size_px > MAX_RASTERIZE_SIZE_PX {
+        return .Err(FontError.InvalidSize { size_px })
+    }
+    if glyph_id > 65535 {
+        return .Err(FontError.UnsupportedGlyphId { glyph_id })
+    }
+    let narrow = glyph_id.to_u16()
+    let num_glyphs = f.tables.num_glyphs
+    if narrow >= num_glyphs {
+        return .Err(FontError.MissingGlyph { glyph_id, num_glyphs })
+    }
+    let upem = at_least_one(f.units_per_em).to_f32()
+    let height_unscaled = FaceTables.height_unscaled(f.tables)
+    let em_scale = Font.outline_scale(f.clone(), size_px)
+    let point_scale = if height_unscaled > 0.0 {
+        em_scale / height_unscaled
+    } else {
+        size_px / upem
+    }
+    let advance = match f.tables.glyph_advance(narrow) {
+        .Some(a) => a.to_f32() * (size_px / upem),
+        .None => 0.0,
+    }
+    let outline = match f.tables.outline(narrow) {
+        .Some(outline) => outline,
+        .None => return .Ok(empty_mask(advance)),
+    }
+    let raw = GlyphOutline.flatten(outline)
+    let scaled = to_pixel_contours(raw, point_scale, 0.0, 0.0)
+    let bounds = contour_bounds(scaled.clone())
+    if !bounds.x_min.is_finite() || !bounds.y_min.is_finite()
+        || !bounds.x_max.is_finite() || !bounds.y_max.is_finite()
+    {
+        return .Err(FontError.GlyphTooLarge { width: 0, height: 0 })
+    }
+    let width_f = std.f32.max(bounds.width(), 0.0).ceil()
+    let height_f = std.f32.max(bounds.height(), 0.0).ceil()
+    let width = width_f.to_u32()
+    let height = height_f.to_u32()
+    if width == 0 || height == 0 {
+        return .Ok(empty_mask(advance))
+    }
+    let pixels = width.to_u64().checked_mul(height.to_u64())
+    match pixels {
+        .Some(count) => {
+            if count > MAX_GLYPH_MASK_PIXELS {
+                return .Err(FontError.GlyphTooLarge { width, height })
+            }
+        }
+        .None => return .Err(FontError.GlyphTooLarge { width, height }),
+    }
+    // ab_glyph's grid starts at the ink box minimum: translate it to (0, 0).
+    let translated = to_pixel_contours(scaled, 1.0, bounds.x_min, bounds.y_min)
+    let data = rasterize_contours(translated, width.to_u64(), height.to_u64())
+    .Ok(GlyphMask {
+        width,
+        height,
+        left: bounds.x_min,
+        top: bounds.y_min,
+        advance,
+        data,
+    })
+}

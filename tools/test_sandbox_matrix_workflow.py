@@ -19,7 +19,7 @@ class SandboxMatrixWorkflowTests(unittest.TestCase):
         self.assertIn("ubuntu-latest", text)
         self.assertIn("macos-14", text)
         self.assertIn("windows-latest", text)
-        self.assertIn("megi-sandbox", text)
+        self.assertIn("cruor-sandbox", text)
         self.assertIn("audit_negative_matrix.py", text)
 
 

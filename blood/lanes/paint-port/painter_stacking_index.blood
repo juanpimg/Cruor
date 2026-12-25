@@ -1,0 +1,129 @@
+namespace cruor_paint
+
+// Stacking-context indexing (crates/paint/src/painter/stacking.rs).
+//
+// Single-pass index of every stacking context and its direct context children,
+// bucketed by Appendix E phase. The oracle keys the map by a raw
+// `*const LayoutBox` address; Blood has no pointers, so every visited box gets
+// a pre-order index and the map is keyed by that index (NOTES.md).
+//
+// `paint_stacking_context` itself is not ported: it drives the whole painting
+// pipeline (backgrounds, blocks, inline content, text) and belongs with the
+// painter modules that need the layout/display/raster stack.
+
+// Direct stacking-context children of one context, partitioned by phase.
+@derive(Eq)
+pub struct ContextBuckets {
+    pub negative: Vec<u64>,
+    pub zero: Vec<u64>,
+    pub positive: Vec<u64>,
+}
+
+pub fn ContextBuckets.default() -> ContextBuckets {
+    ContextBuckets { negative: [], zero: [], positive: [] }
+}
+
+// The result of one indexing pass: the flattened boxes, the per-context
+// buckets keyed by pre-order index, and the top-layer boxes in tree order.
+pub struct StackingIndex {
+    pub boxes: Vec<LayoutBox>,
+    pub contexts: Map<u64, ContextBuckets>,
+    pub top_layer: Vec<u64>,
+}
+
+// Indexes every stacking context and its direct context children.
+//
+// Iterative by design: a 20 000-level layout tree must not exhaust the stack.
+// The old code walked the whole descendant subtree once per context (O(N²));
+// this visits each box exactly once (#443).
+pub fn index_stacking_contexts(root: LayoutBox, effects_present: bool) -> StackingIndex {
+    let boxes: Vec<LayoutBox> = [root.clone()]
+    let contexts: Map<u64, ContextBuckets> = Map.new<u64, ContextBuckets>()
+    contexts.insert(0, ContextBuckets.default())
+    let top_layer: Vec<u64> = []
+    let stack: Vec<(LayoutBox, u64, u64)> = []
+    let i = root.children.len()
+    while i > 0 {
+        i -= 1
+        stack.push((root.children[i].clone(), 0, 1))
+    }
+    while stack.len() > 0 {
+        let entry = stack.pop() ?? (root.clone(), 0, 0)
+        let node = entry.0
+        let owner = entry.1
+        let depth = entry.2
+        let node_index = boxes.len()
+        boxes.push(node.clone())
+        let node_phase = phase(node.clone(), effects_present)
+        if node_phase == Phase.TopLayer {
+            top_layer.push(node_index)
+            contexts.insert(node_index, ContextBuckets.default())
+            let i = node.children.len()
+            while i > 0 {
+                i -= 1
+                stack.push((node.children[i].clone(), node_index, 1))
+            }
+            continue
+        }
+        let bucket: u64 = match node_phase {
+            .Negative => 3,
+            .Zero => 1,
+            .Positive => 2,
+            _ => 0,
+        }
+        if bucket > 0 && depth < MAX_STACKING_CONTEXT_DEPTH {
+            contexts.insert(node_index, ContextBuckets.default())
+            let owner_buckets = contexts.lookup(owner) ?? ContextBuckets.default()
+            match bucket {
+                1 => owner_buckets.zero.push(node_index),
+                2 => owner_buckets.positive.push(node_index),
+                _ => owner_buckets.negative.push(node_index),
+            }
+            contexts.insert(owner, owner_buckets)
+            let i = node.children.len()
+            while i > 0 {
+                i -= 1
+                stack.push((node.children[i].clone(), node_index, depth + 1))
+            }
+        } else {
+            // In-flow/float boxes, and contexts past the depth guard, keep the
+            // same owner: their descendants are painted in the owner's passes.
+            let i = node.children.len()
+            while i > 0 {
+                i -= 1
+                stack.push((node.children[i].clone(), owner, depth))
+            }
+        }
+    }
+    StackingIndex { boxes, contexts, top_layer }
+}
+
+// One context's children for a phase, sorted by z-index (stable: ties keep
+// tree order, like Rust's stable `sort_by_key`).
+pub fn StackingIndex.context_children(index: StackingIndex, owner: u64, phase: Phase) -> Vec<u64> {
+    let buckets = index.contexts.lookup(owner) ?? ContextBuckets.default()
+    let out: Vec<u64> = match phase {
+        .Negative => buckets.negative,
+        .Zero => buckets.zero,
+        .Positive => buckets.positive,
+        _ => [],
+    }
+    insertion_sort_by_z(mut out, index.boxes)
+    out
+}
+
+// Stable insertion sort of box indices by ascending z-index.
+priv fn insertion_sort_by_z(mut indices: Vec<u64>, boxes: [LayoutBox]) {
+    let i = 1
+    while i < indices.len() {
+        let key = indices[i]
+        let key_z = boxes[key].z_index
+        let j = i
+        while j > 0 && boxes[indices[j - 1]].z_index > key_z {
+            indices[j] = indices[j - 1]
+            j -= 1
+        }
+        indices[j] = key
+        i += 1
+    }
+}

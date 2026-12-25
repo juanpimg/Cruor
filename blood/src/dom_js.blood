@@ -1,0 +1,196 @@
+namespace cruor
+
+// DOM operations the JavaScript bridge needs but the frozen dom.blood
+// interface does not expose: fragment import, innerHTML serialization and
+// document targets for document.write.
+//
+// The Dom is an arena of nodes referenced by index. Importing a parsed
+// fragment therefore copies nodes into the live document instead of moving
+// arena entries between arenas; the parsed fragment is thrown away after.
+
+// First element (document order) whose tag equals `tag`, or NO_PARENT.
+pub fn Dom.first_tag(d: Dom, tag: str) -> u64 {
+    for i in 0..d.nodes.len() {
+        if d.nodes[i].kind == .Element && d.nodes[i].tag == tag {
+            return i
+        }
+    }
+    NO_PARENT
+}
+
+// Audit R2 #8 and #28: bound HTML import depth and arena growth so a crafted
+// innerHTML/document.write cannot trap the stack or exhaust memory.
+const JS_DOM_MAX_DEPTH: u64 = 256
+const JS_DOM_MAX_GROWTH: u64 = 100_000
+
+// Copy the children of `from` (in `src`) under `parent` in `d`.
+pub fn Dom.import_children(mut d: Dom, src: Dom, from: u64, parent: u64) {
+    let limit = Dom.len(d) + JS_DOM_MAX_GROWTH
+    let kids = src.nodes[from].children.clone()
+    for c in kids {
+        let _ = import_node(mut d, src, c, parent, 0, limit)
+    }
+}
+
+fn import_node(mut d: Dom, src: Dom, id: u64, parent: u64, depth: u64, limit: u64) -> u64 {
+    if depth >= JS_DOM_MAX_DEPTH || Dom.len(d) >= limit {
+        return NO_PARENT
+    }
+    let new = if src.nodes[id].kind == .Text {
+        Dom.add_text(mut d, src.nodes[id].text.clone(), parent)
+    } else {
+        let n = Dom.add(mut d, src.nodes[id].kind, src.nodes[id].tag.clone(), parent)
+        let attrs = src.nodes[id].attrs.clone()
+        for a in attrs {
+            Dom.set_attr(mut d, n, a.name.clone(), a.value.clone())
+        }
+        n
+    }
+    let kids = src.nodes[id].children.clone()
+    for c in kids {
+        let _ = import_node(mut d, src, c, new, depth + 1, limit)
+    }
+    new
+}
+
+// ---------- innerHTML ----------
+
+// Serialize the children of `id` as HTML (the innerHTML getter).
+pub fn Dom.inner_html(d: Dom, id: u64) -> str {
+    let out = ""
+    let kids = d.nodes[id].children.clone()
+    for c in kids {
+        serialize_node(d, c, false, 0, mut out)
+    }
+    out
+}
+
+// Append `text` parsed as an HTML fragment under `parent`. The text is
+// parsed inside a synthetic <div>, so head-only elements and table
+// fragments stay in the fragment instead of being routed to the document's
+// head/body.
+pub fn Dom.append_html(mut d: Dom, parent: u64, text: str) {
+    let wrapped = "<div>"
+    wrapped.push(text)
+    wrapped.push("</div>")
+    let frag = parse(wrapped)
+    let host = Dom.first_tag(frag, "div")
+    if host != NO_PARENT {
+        Dom.import_children(mut d, frag, host, parent)
+    }
+}
+
+// WHATWG HTML §12.4.3.1 ("prepare the script element"): a script created by
+// the innerHTML setter gets its "already started" flag set before insertion,
+// so it is inert and never executes. The hidden attribute records that flag on
+// imported nodes; `Dom.script_started` exposes it to the script scheduler.
+fn mark_inert_scripts(mut d: Dom, start: u64) {
+    let i = start
+    while i < Dom.len(d) {
+        if Dom.kind(d, i) == .Element && html_ascii_lower(Dom.tag(d, i)) == "script" {
+            if !Dom.has_attr(d, i, "__already_started") {
+                Dom.set_attr(mut d, i, "__already_started", "1")
+            }
+        }
+        i += 1
+    }
+}
+
+pub fn Dom.script_started(d: Dom, id: u64) -> bool {
+    Dom.has_attr(d, id, "__already_started")
+}
+
+// Like `append_html`, but marks every imported <script> as already started
+// (the innerHTML fragment case). `document.write` uses `append_html` instead,
+// since its scripts do execute.
+pub fn Dom.append_inert_html(mut d: Dom, parent: u64, text: str) {
+    let start = Dom.len(d)
+    Dom.append_html(mut d, parent, text)
+    mark_inert_scripts(mut d, start)
+}
+
+// Replace the children of `id` with the parsed `text` (the innerHTML
+// setter).
+pub fn Dom.set_inner_html(mut d: Dom, id: u64, text: str) {
+    Dom.remove_children(mut d, id)
+    Dom.append_inert_html(mut d, id, text)
+}
+
+fn serialize_node(d: Dom, id: u64, raw_text: bool, depth: u64, mut out: str) {
+    if depth >= JS_DOM_MAX_DEPTH { return }
+    if d.nodes[id].kind == .Text {
+        if raw_text {
+            out.push(d.nodes[id].text.clone())
+        } else {
+            push_escaped(mut out, d.nodes[id].text.clone(), false)
+        }
+        return
+    }
+    if d.nodes[id].kind == .Document {
+        let kids = d.nodes[id].children.clone()
+        for c in kids {
+            serialize_node(d, c, false, depth + 1, mut out)
+        }
+        return
+    }
+    let tag = d.nodes[id].tag.clone()
+    out.push("<")
+    out.push(tag.clone())
+    let attrs = d.nodes[id].attrs.clone()
+    for a in attrs {
+        if a.name.starts_with("__") {
+            continue
+        }
+        out.push(" ")
+        out.push(a.name.clone())
+        out.push("=\"")
+        push_escaped(mut out, a.value.clone(), true)
+        out.push("\"")
+    }
+    out.push(">")
+    if !is_void(tag.clone()) {
+        // Rawtext children are emitted verbatim so a round trip through the
+        // parser keeps script/style text intact; RCDATA still escapes.
+        let raw = is_rawtext(tag.clone())
+        let kids = d.nodes[id].children.clone()
+        for c in kids {
+            serialize_node(d, c, raw, depth + 1, mut out)
+        }
+        out.push("</")
+        out.push(tag)
+        out.push(">")
+    }
+}
+
+// Copy `s` into `out`, escaping the characters that would change the parse
+// when read back: `&` everywhere, `<`/`>` in text and `"` in attributes.
+// Runs between escapes are pushed whole, so UTF-8 is never split.
+fn push_escaped(mut out: str, s: str, attr: bool) {
+    let start = 0
+    let i = 0
+    while i < s.len() {
+        let b = s.byte(i)
+        let rep = if b == 38 {
+            "&amp;"
+        } else if b == 60 && !attr {
+            "&lt;"
+        } else if b == 62 && !attr {
+            "&gt;"
+        } else if b == 34 && attr {
+            "&quot;"
+        } else {
+            ""
+        }
+        if rep.len() > 0 {
+            if i > start {
+                out.push(s[start..i])
+            }
+            out.push(rep)
+            start = i + 1
+        }
+        i += 1
+    }
+    if start < s.len() {
+        out.push(s[start..])
+    }
+}

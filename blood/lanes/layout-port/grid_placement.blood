@@ -1,0 +1,337 @@
+namespace cruor_layout
+
+// Grid item placement (CSS Grid Layout Level 1 §8.5).
+// Ported from crates/layout/src/grid/placement.rs.
+//
+// Blood redesign (see NOTES.md): the Rust `Occupancy` stores one bit per cell
+// in `Vec<Vec<u64>>`; this port stores one `bool` per cell in `Vec<Vec<bool>>`
+// (same asymptotics, 8x the memory) to keep the indexing readable. `usize::MAX`
+// (unbounded axis) is `UNBOUNDED`. Grid names and style-based line resolution
+// live in the style lane, so a request carries already-resolved line numbers.
+
+pub const UNBOUNDED: u64 = 0xFFFFFFFFFFFFFFFF
+
+@derive(Copy)
+pub struct GridPlacement { pub row: u64, pub column: u64, pub row_span: u64, pub column_span: u64 }
+
+pub fn GridPlacement.default() -> GridPlacement {
+    GridPlacement { row: 0, column: 0, row_span: 1, column_span: 1 }
+}
+
+@derive(Copy, Eq)
+pub enum GridAutoFlow { Row, Column, RowDense, ColumnDense }
+
+// One item's resolved placement request. A `*_start` is a 0-based line index;
+// a `*_end` is the exclusive end line. Unset means `auto`.
+@derive(Copy)
+pub struct GridRequest {
+    pub row_start: Option<u64>,
+    pub row_end: Option<u64>,
+    pub column_start: Option<u64>,
+    pub column_end: Option<u64>,
+    pub row_span: u64,
+    pub column_span: u64,
+}
+
+pub fn GridRequest.auto() -> GridRequest {
+    GridRequest {
+        row_start: .None,
+        row_end: .None,
+        column_start: .None,
+        column_end: .None,
+        row_span: 1,
+        column_span: 1,
+    }
+}
+
+pub struct GridOccupancy { rows: Vec<Vec<bool>>, width: u64 }
+
+pub fn GridOccupancy.new() -> GridOccupancy {
+    GridOccupancy { rows: [], width: 0 }
+}
+
+// Grows the matrix to at least `rows` x `columns` (never shrinks).
+fn occ_ensure(mut o: GridOccupancy, rows: u64, columns: u64) {
+    if o.width < columns {
+        o.width = columns
+        for r in 0..o.rows.len() {
+            while o.rows[r].len() < columns {
+                o.rows[r].push(false)
+            }
+        }
+    }
+    while o.rows.len() < rows {
+        let row: Vec<bool> = []
+        let k: u64 = 0
+        while k < o.width {
+            row.push(false)
+            k += 1
+        }
+        o.rows.push(row)
+    }
+}
+
+// Out-of-range cells are free.
+fn occ_get(o: GridOccupancy, row: u64, column: u64) -> bool {
+    if row < o.rows.len() && column < o.rows[row].len() {
+        o.rows[row][column]
+    } else {
+        false
+    }
+}
+
+fn occ_set(mut o: GridOccupancy, row: u64, column: u64) {
+    if row < o.rows.len() && column < o.rows[row].len() {
+        o.rows[row][column] = true
+    }
+}
+
+fn occ_span_free(o: GridOccupancy, row: u64, column: u64, row_span: u64, column_span: u64) -> bool {
+    for dr in 0..row_span {
+        for dc in 0..column_span {
+            if occ_get(o, row + dr, column + dc) { return false }
+        }
+    }
+    true
+}
+
+fn mark_occupied(mut o: GridOccupancy, placement: GridPlacement, columns: u64) {
+    occ_ensure(mut o, placement.row + placement.row_span, columns.max(placement.column + placement.column_span))
+    for row in placement.row..placement.row + placement.row_span {
+        for column in placement.column..placement.column + placement.column_span {
+            occ_set(mut o, row, column)
+        }
+    }
+}
+
+// Flow-aware free-rectangle search. Row flow scans row-major within a fixed
+// column count; column flow scans column-major within a fixed row count.
+// Returns `(row, column)`.
+fn find_free_spot_flow(
+    mut grid: GridOccupancy,
+    mut row: u64,
+    mut column: u64,
+    row_span: u64,
+    column_span: u64,
+    column_limit_in: u64,
+    row_limit: u64,
+    column_flow: bool,
+) -> (u64, u64) {
+    // Row flow: a span wider than the implicit track count must widen the
+    // limit, otherwise `columns_exceeded` is always true.
+    let column_limit = if column_flow { column_limit_in } else { column_limit_in.max(column_span) }
+    loop {
+        occ_ensure(mut grid, row + row_span, column + column_span)
+        let rows_exceeded = row_limit != UNBOUNDED && row + row_span > row_limit
+        let columns_exceeded = column_limit != UNBOUNDED && column + column_span > column_limit
+        if columns_exceeded && !column_flow {
+            row += 1
+            column = 0
+            continue
+        }
+        if rows_exceeded && column_flow {
+            column += 1
+            row = 0
+            continue
+        }
+        if occ_span_free(grid, row, column, row_span, column_span) {
+            return (row, column)
+        }
+        if column_flow {
+            row += 1
+            if row_limit != UNBOUNDED && row + row_span > row_limit {
+                row = 0
+                column += 1
+            }
+        } else {
+            column += 1
+            if column_limit != UNBOUNDED && column + column_span > column_limit {
+                column = 0
+                row += 1
+            }
+        }
+    }
+}
+
+fn req_column_span(r: GridRequest) -> u64 {
+    let span = match r.column_end {
+        .Some(end) => match r.column_start {
+            .Some(start) => if end > start { end - start } else { 1 },
+            .None => r.column_span,
+        },
+        .None => r.column_span,
+    }
+    span.max(1)
+}
+
+fn req_row_span(r: GridRequest) -> u64 {
+    let span = match r.row_end {
+        .Some(end) => match r.row_start {
+            .Some(start) => if end > start { end - start } else { 1 },
+            .None => r.row_span,
+        },
+        .None => r.row_span,
+    }
+    span.max(1)
+}
+
+// Places all items in order: fully explicit items first, then auto-placement
+// (CSS Grid Level 1 §8.5). Returns `(placements, column count, row count)`.
+pub fn grid_place_items(
+    specs: Vec<GridRequest>,
+    initial_columns: u64,
+    initial_rows: u64,
+    flow: GridAutoFlow,
+) -> (Vec<GridPlacement>, u64, u64) {
+    let columns = initial_columns.max(1)
+    let rows = initial_rows.max(1)
+    let placements: Vec<GridPlacement> = []
+    let placed: Vec<bool> = []
+    for _ in 0..specs.len() {
+        placements.push(GridPlacement.default())
+        placed.push(false)
+    }
+    // Widen the explicit grid for fixed line/end positions.
+    for request in specs {
+        if request.column_start.is_some() {
+            let start = request.column_start ?? 0
+            columns = columns.max(start + request.column_span)
+        }
+        if request.column_end.is_some() {
+            columns = columns.max(request.column_end ?? 0)
+        }
+        if request.row_start.is_some() {
+            let start = request.row_start ?? 0
+            rows = rows.max(start + request.row_span)
+        }
+        if request.row_end.is_some() {
+            rows = rows.max(request.row_end ?? 0)
+        }
+    }
+    let occupancy = GridOccupancy.new()
+
+    // Explicitly placed items first (both axes fixed).
+    for index in 0..specs.len() {
+        let request = specs[index]
+        if request.row_start.is_some() && request.column_start.is_some() {
+            let row = request.row_start ?? 0
+            let column = request.column_start ?? 0
+            let placement = GridPlacement {
+                row,
+                column,
+                row_span: req_row_span(request),
+                column_span: req_column_span(request),
+            }
+            columns = columns.max(placement.column + placement.column_span)
+            rows = rows.max(placement.row + placement.row_span)
+            mark_occupied(mut occupancy, placement, columns)
+            placements[index] = placement
+            placed[index] = true
+        }
+    }
+
+    let column_flow = flow == .Column || flow == .ColumnDense
+    let dense = flow == .RowDense || flow == .ColumnDense
+    let cursor_row: u64 = 0
+    let cursor_column: u64 = 0
+    let column_next_row: Vec<u64> = []
+    let row_next_column: Vec<u64> = []
+
+    for index in 0..specs.len() {
+        if placed[index] { continue }
+        let request = specs[index]
+        let column_span = req_column_span(request)
+        let row_span = req_row_span(request)
+        let row: u64 = 0
+        let column: u64 = 0
+        if request.column_start.is_some() {
+            // Pinned column: scan rows at that column from a per-column cursor.
+            let column_start = request.column_start ?? 0
+            while column_next_row.len() <= column_start {
+                column_next_row.push(0)
+            }
+            let r = if dense { 0 } else { column_next_row[column_start] }
+            loop {
+                occ_ensure(mut occupancy, r + row_span, columns.max(column_start + column_span))
+                columns = columns.max(column_start + column_span)
+                if occ_span_free(occupancy, r, column_start, row_span, column_span) {
+                    row = r
+                    column = column_start
+                    break
+                }
+                r += 1
+            }
+        } else if request.row_start.is_some() {
+            // Pinned row: scan columns at that row from a per-row cursor.
+            let row_start = request.row_start ?? 0
+            while row_next_column.len() <= row_start {
+                row_next_column.push(0)
+            }
+            let c = if dense { 0 } else { row_next_column[row_start] }
+            loop {
+                occ_ensure(mut occupancy, row_start + row_span, c + column_span)
+                if occ_span_free(occupancy, row_start, c, row_span, column_span) {
+                    row = row_start
+                    column = c
+                    break
+                }
+                c += 1
+            }
+        } else {
+            let start_row = cursor_row
+            let start_column = cursor_column
+            if dense {
+                start_row = 0
+                start_column = 0
+            }
+            if request.column_end.is_some() {
+                // End-aligned auto item: scan for a free rectangle ending at `end`.
+                let end = request.column_end ?? 0
+                let span = column_span.min(columns)
+                let start = if end > span { end - span } else { 0 }
+                start_column = if start < columns { start } else { columns - 1 }
+                start_row = 0
+            }
+            let (r, c) = find_free_spot_flow(
+                mut occupancy,
+                mut start_row,
+                mut start_column,
+                row_span,
+                column_span,
+                if column_flow { UNBOUNDED } else { columns },
+                if column_flow { rows.max(row_span) } else { UNBOUNDED },
+                column_flow,
+            )
+            row = r
+            column = c
+        }
+        let placement = GridPlacement { row, column, row_span, column_span }
+        columns = columns.max(column + column_span)
+        rows = rows.max(row + row_span)
+        mark_occupied(mut occupancy, placement, columns)
+        // Advance the pinned-axis cursors: never move backwards (dense
+        // backfills must not regress later forward placements).
+        while column_next_row.len() <= column {
+            column_next_row.push(0)
+        }
+        if row + row_span > column_next_row[column] {
+            column_next_row[column] = row + row_span
+        }
+        while row_next_column.len() <= row {
+            row_next_column.push(0)
+        }
+        if column + column_span > row_next_column[row] {
+            row_next_column[row] = column + column_span
+        }
+        placements[index] = placement
+        placed[index] = true
+        if column_flow {
+            cursor_row = row + row_span
+            cursor_column = column
+        } else {
+            cursor_row = row
+            cursor_column = column + column_span
+        }
+    }
+    (placements, columns, rows)
+}

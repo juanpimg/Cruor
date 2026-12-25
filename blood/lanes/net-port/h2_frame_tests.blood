@@ -1,0 +1,172 @@
+namespace cruor_net
+
+// Tests for h2_frame.blood / h2_frame_parse.blood.
+// Ported from crates/net/src/h2/frame/tests.rs.
+
+fn h2_test_write(frames: Vec<Frame>) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for f in frames {
+        f.write_to(mut out)
+    }
+    out
+}
+
+fn h2_test_read(mut cursor: FrameCursor) -> Option<Frame> {
+    match (try FrameCursor.read_frame(mut cursor)) {
+        .Ok(frame) => frame,
+        .Err(_) => Option.None,
+    }
+}
+
+fn h2_test_read_err(mut cursor: FrameCursor) -> bool {
+    match (try FrameCursor.read_frame(mut cursor)) {
+        .Err(_) => true,
+        .Ok(_) => false,
+    }
+}
+
+test "h2 frame: roundtrip" {
+    let settings_entries: Vec<(u64, u64)> = [(H2_SETTING_MAX_FRAME_SIZE, 16384)]
+    let frames: Vec<Frame> = [
+        Frame.settings(settings_entries),
+        Frame.settings_ack(),
+        Frame.window_update(0, 1000000),
+        Frame.ping([1, 2, 3, 4, 5, 6, 7, 8], false),
+        Frame.headers(1, [0x82, 0x86], true),
+        Frame.data(1, [104, 101, 108, 108, 111], true),
+        Frame.rst_stream(1, H2_CANCEL),
+        Frame.goaway(1, H2_NO_ERROR, [98, 121, 101]),
+    ]
+    let bytes = h2_test_write(frames.clone())
+    let cursor = FrameCursor.new(bytes, H2_DEFAULT_MAX_FRAME_SIZE)
+    let i: u64 = 0
+    while i < frames.len() {
+        let got = match h2_test_read(mut cursor) {
+            .Some(f) => f,
+            .None => {
+                assert false
+                frames[i].clone()
+            }
+        }
+        assert got == frames[i]
+        i += 1
+    }
+    assert h2_test_read(mut cursor) == Option.None
+}
+
+test "h2 frame: assembles continuation headers" {
+    let assembler = HeaderAssembler.default()
+    let headers = Frame.new(H2_KIND_HEADERS, 0, 1, [1, 2])
+    assert HeaderAssembler.feed(mut assembler, headers)? == Option.None
+    let continuation = Frame.continuation(1, [3, 4], false)
+    assert HeaderAssembler.feed(mut assembler, continuation)? == Option.None
+    let last = Frame.continuation(1, [5], true)
+    let done = match (try HeaderAssembler.feed(mut assembler, last)) {
+        .Ok(.Some(pair)) => pair,
+        .Ok(.None) => {
+            assert false
+            ([], false)
+        }
+        .Err(_) => {
+            assert false
+            ([], false)
+        }
+    }
+    let want: Vec<u8> = [1, 2, 3, 4, 5]
+    assert done.0 == want
+    assert !done.1
+}
+
+test "h2 frame: rejects truncated and oversized frames" {
+    let frame = Frame.data(1, [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0], false)
+    let bytes = h2_test_write([frame])
+    let truncated = bytes[0..bytes.len() - 5].to_vec()
+    let cursor = FrameCursor.new(truncated, H2_DEFAULT_MAX_FRAME_SIZE)
+    assert h2_test_read_err(mut cursor)
+
+    let big: Vec<u8> = []
+    let i: u64 = 0
+    while i < 20000 {
+        big.push(0)
+        i += 1
+    }
+    let oversized = h2_test_write([Frame.new(H2_KIND_DATA, 0, 1, big)])
+    let cursor = FrameCursor.new(oversized, H2_DEFAULT_MAX_FRAME_SIZE)
+    assert h2_test_read_err(mut cursor)
+}
+
+test "h2 frame: rejects invalid stream ids and lengths" {
+    let wrong_stream = Frame.new(H2_KIND_DATA, 0, 0, [1])
+    let cursor = FrameCursor.new(h2_test_write([wrong_stream]), H2_DEFAULT_MAX_FRAME_SIZE)
+    assert h2_test_read_err(mut cursor)
+
+    let bad_ping = Frame.new(H2_KIND_PING, 0, 0, [0, 0, 0, 0, 0, 0, 0])
+    let cursor = FrameCursor.new(h2_test_write([bad_ping]), H2_DEFAULT_MAX_FRAME_SIZE)
+    assert h2_test_read_err(mut cursor)
+
+    let bad_settings = Frame.new(H2_KIND_SETTINGS, 0, 0, [0, 0, 0, 0, 0])
+    let cursor = FrameCursor.new(h2_test_write([bad_settings]), H2_DEFAULT_MAX_FRAME_SIZE)
+    assert h2_test_read_err(mut cursor)
+}
+
+test "h2 frame: stream state transitions" {
+    assert StreamState.Open.local_end() == StreamState.HalfClosedLocal
+    assert StreamState.HalfClosedLocal.remote_end() == StreamState.Closed
+    assert StreamState.Idle.remote_end() == StreamState.HalfClosedRemote
+}
+
+test "h2 frame: parses settings and payload metadata" {
+    let entries: Vec<(u64, u64)> = [(H2_SETTING_MAX_FRAME_SIZE, 16384), (H2_SETTING_ENABLE_PUSH, 1)]
+    let frame = Frame.settings(entries.clone())
+    let parsed = match (try frame.parse_settings()) {
+        .Ok(v) => v,
+        .Err(_) => {
+            assert false
+            []
+        }
+    }
+    assert parsed == entries
+    let update = Frame.window_update(3, 1000)
+    assert update.window_increment()? == 1000
+    let rst = Frame.rst_stream(1, H2_CANCEL)
+    assert rst.parse_rst_stream()? == H2_CANCEL
+    let go = Frame.goaway(1, H2_NO_ERROR, [98, 121, 101])
+    let parsed_go = match (try go.parse_goaway()) {
+        .Ok(v) => v,
+        .Err(_) => {
+            assert false
+            (0, 0, [])
+        }
+    }
+    assert parsed_go.0 == 1
+    assert parsed_go.1 == H2_NO_ERROR
+    assert parsed_go.2.len() == 3
+    assert parsed_go.2[0] == 98
+    assert parsed_go.2[1] == 121
+    assert parsed_go.2[2] == 101
+}
+
+test "h2 frame: strips padded headers and data framing" {
+    let block: Vec<u8> = [0x82, 0x86]
+    let padded = Frame.new(H2_KIND_HEADERS, H2_FLAG_PADDED, 1, [2, 0x82, 0x86, 0, 0])
+    let payload = match (try padded.headers_payload()) {
+        .Ok(v) => v,
+        .Err(_) => {
+            assert false
+            []
+        }
+    }
+    assert payload == block
+
+    let data = Frame.new(H2_KIND_DATA, H2_FLAG_PADDED, 1, [1, 65, 66, 0])
+    let body = match (try data.data_payload()) {
+        .Ok(v) => v,
+        .Err(_) => {
+            assert false
+            []
+        }
+    }
+    assert body.len() == 2
+    assert body[0] == 65
+    assert body[1] == 66
+}

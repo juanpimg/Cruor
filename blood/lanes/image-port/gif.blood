@@ -1,0 +1,232 @@
+namespace cruor_image
+
+// GIF (87a/89a) first-frame decoder.
+// Ported from crates/image/src/gif.rs.
+//
+// Supported: logical screen + global/local colour tables, LZW image data
+// (interlaced or not), Graphic Control Extension transparency, first frame
+// only. The returned image is the logical screen; pixels outside the frame
+// stay transparent. Animated GIFs decode their first frame and stop.
+// Rejections are typed errors and never panic.
+
+// Maximum LZW dictionary size (12-bit codes).
+pub const MAX_LZW_CODES: u64 = 4096
+// Defensive cap on skipped extension payloads.
+pub const MAX_GIF_METADATA_BYTES: u64 = 16_777_216
+
+fn gif_u8_at(bytes: [u8], at: u64, context: str) -> u8 fails { ImageError } {
+    if at >= bytes.len() {
+        fail ImageError.Truncated { context }
+    }
+    bytes[at]
+}
+
+fn gif_le_u16(bytes: [u8], at: u64) -> u16 {
+    bytes[at].to_u16() | (bytes[at + 1].to_u16() << 8)
+}
+
+// Reads a colour table of `entries` RGB triples, advancing `index`.
+pub fn read_palette(bytes: [u8], mut index: u64, entries: u64) -> Vec<[u8; 3]> fails { ImageError } {
+    if index + entries * 3 > bytes.len() {
+        fail ImageError.Truncated { context: "GIF colour table" }
+    }
+    let table: Vec<[u8; 3]> = Vec.with_capacity(entries)
+    let i: u64 = 0
+    while i < entries {
+        let at = index + i * 3
+        table.push([bytes[at], bytes[at + 1], bytes[at + 2]])
+        i += 1
+    }
+    index += entries * 3
+    table
+}
+
+// Skips a chain of data sub-blocks, returning the skipped payload size.
+pub fn skip_sub_blocks(bytes: [u8], mut index: u64) -> u64 fails { ImageError } {
+    let total: u64 = 0
+    loop {
+        let size = gif_u8_at(bytes, index, "GIF data sub-block")?.to_u64()
+        index += 1
+        if size == 0 {
+            return total
+        }
+        index += size
+        if index > bytes.len() {
+            fail ImageError.Truncated { context: "GIF data sub-block" }
+        }
+        total += size
+    }
+}
+
+// Reads a chain of data sub-blocks into one buffer, capped at `max_bytes`.
+pub fn read_sub_blocks(bytes: [u8], mut index: u64, max_bytes: u64) -> Vec<u8> fails { ImageError } {
+    let data: Vec<u8> = []
+    loop {
+        let size = gif_u8_at(bytes, index, "GIF data sub-block")?.to_u64()
+        index += 1
+        if size == 0 {
+            return data
+        }
+        if data.len() + size > max_bytes {
+            fail ImageError.LimitExceeded {
+                what: "GIF image data",
+                limit: max_bytes,
+                actual: data.len() + size,
+            }
+        }
+        if index + size > bytes.len() {
+            fail ImageError.Truncated { context: "GIF data sub-block" }
+        }
+        data.push_bytes(bytes[index..index + size])
+        index += size
+    }
+}
+
+// Interlaced GIF row order (GIF89a §20): four passes of 8/8/4/2 rows.
+pub fn interlaced_rows(height: u64) -> Vec<u64> {
+    let rows: Vec<u64> = Vec.with_capacity(height)
+    let starts = [0u64, 4, 2, 1]
+    let steps = [8u64, 8, 4, 2]
+    let pass: u64 = 0
+    while pass < 4 {
+        let row = starts[pass]
+        while row < height {
+            rows.push(row)
+            row += steps[pass]
+        }
+        pass += 1
+    }
+    rows
+}
+
+// LSB-first bit reader for the LZW stream (GIF packs codes
+// least-significant-bit first). `bit` is the running bit offset.
+fn lzw_read(data: [u8], mut bit: u64, count: u8) -> u16 fails { ImageError } {
+    let value = 0u32
+    let shift: u32 = 0
+    while shift < count.to_u32() {
+        let byte_index = bit / 8
+        let bit_index = (bit % 8).to_u8()
+        if byte_index >= data.len() {
+            fail ImageError.Truncated { context: "GIF LZW stream" }
+        }
+        let byte = data[byte_index]
+        value = value | ((byte >> bit_index) & 1).to_u32() << shift
+        bit += 1
+        shift += 1
+    }
+    value.to_u16()
+}
+
+// Resets the LZW dictionary to the literal alphabet.
+fn reset_dictionary(mut dictionary: Vec<(u16, u8)>, clear: u16) {
+    dictionary.clear()
+    dictionary.push((std.u16.MAX, 0)) // code 0 is the first literal
+    let value: u16 = 1
+    while value < clear {
+        dictionary.push((std.u16.MAX, value.to_u8()))
+        value += 1
+    }
+    dictionary.push((std.u16.MAX, 0)) // clear code placeholder (never emitted)
+    dictionary.push((std.u16.MAX, 0)) // end code placeholder
+}
+
+// Emits the string for `code` into `output`, keeping its first byte at
+// `stack[stack.len()-1]`.
+fn emit_code(code: u16, mut dictionary: Vec<(u16, u8)>, mut stack: Vec<u8>, mut output: Vec<u8>, pixel_count: u64) fails { ImageError } {
+    stack.clear()
+    let current = code
+    let guard: u64 = 0
+    while current != std.u16.MAX {
+        if current.to_u64() >= dictionary.len() {
+            fail ImageError.InvalidData { reason: "GIF LZW dictionary index out of range" }
+        }
+        let entry = dictionary[current.to_u64()]
+        stack.push(entry.1)
+        current = entry.0
+        guard += 1
+        if guard > MAX_LZW_CODES {
+            fail ImageError.InvalidData { reason: "GIF LZW cyclic dictionary" }
+        }
+    }
+    // Bound the emitted bytes so a single code cannot overshoot pixel_count.
+    let emitted = stack.len()
+    if output.len() + emitted > pixel_count {
+        let remaining = pixel_count - output.len()
+        let i: u64 = 0
+        while i < remaining {
+            output.push(stack[emitted - 1 - i])
+            i += 1
+        }
+        return
+    }
+    let i = emitted
+    while i > 0 {
+        i -= 1
+        output.push(stack[i])
+    }
+}
+
+// Decompresses GIF LZW image data into palette indices.
+pub fn lzw_decode(min_code_size: u8, data: [u8], pixel_count: u64) -> Vec<u8> fails { ImageError } {
+    if min_code_size < 2 || min_code_size > 8 {
+        fail ImageError.InvalidData { reason: "invalid GIF LZW minimum code size" }
+    }
+    let clear = (1u32 << min_code_size.to_u32()).to_u16()
+    let end = clear + 1
+    let code_size = min_code_size + 1
+    let dictionary: Vec<(u16, u8)> = Vec.with_capacity(MAX_LZW_CODES)
+    reset_dictionary(mut dictionary, clear)
+    let previous: Option<u16> = .None
+    let output: Vec<u8> = Vec.with_capacity(pixel_count)
+    let stack: Vec<u8> = Vec.with_capacity(MAX_LZW_CODES)
+    let bit: u64 = 0
+    while output.len() < pixel_count {
+        let code = lzw_read(data, mut bit, code_size)?
+        if code == clear {
+            reset_dictionary(mut dictionary, clear)
+            code_size = min_code_size + 1
+            previous = .None
+            continue
+        }
+        if code == end {
+            break
+        }
+        if previous == .None {
+            if code >= clear {
+                fail ImageError.InvalidData { reason: "GIF LZW first code is not a literal" }
+            }
+            if output.len() < pixel_count {
+                output.push(code.to_u8())
+            }
+            previous = .Some(code)
+            continue
+        }
+        let previous_code = previous ?? 0
+        if code.to_u64() < dictionary.len() {
+            emit_code(code, mut dictionary, mut stack, mut output, pixel_count)?
+        } else if code.to_u64() == dictionary.len() {
+            // KwKwK case: previous string plus its own first byte.
+            emit_code(previous_code, mut dictionary, mut stack, mut output, pixel_count)?
+            let first = if stack.len() > 0 { stack[stack.len() - 1] } else { 0 }
+            if output.len() < pixel_count {
+                output.push(first)
+            }
+        } else {
+            fail ImageError.InvalidData { reason: "GIF LZW code beyond the dictionary" }
+        }
+        if dictionary.len() < MAX_LZW_CODES {
+            let first = if stack.len() > 0 { stack[stack.len() - 1] } else { 0 }
+            dictionary.push((previous_code, first))
+        }
+        if dictionary.len() == (1u64 << code_size.to_u64()) && code_size < 12 {
+            code_size += 1
+        }
+        previous = .Some(code)
+    }
+    if output.len() != pixel_count {
+        fail ImageError.InvalidData { reason: "GIF LZW pixel count mismatch" }
+    }
+    output.truncate(pixel_count)
+    output
+}

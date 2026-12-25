@@ -1,0 +1,128 @@
+namespace cruor_fonts
+
+// Deterministic identity digest of the loaded faces.
+// Ported from crates/fonts/src/db/load.rs.
+//
+// The digest keys the render layout cache, so it must answer "which face
+// files are loaded". Hashing every byte of every system face cost seconds on
+// hosts with ~1 200 faces, so large faces contribute their length plus a
+// bounded spread sample. Rust reads path/len/mtime metadata from the file
+// system; Blood passes that metadata in (the Fs metadata surface is the host
+// seam, NOTES.md).
+
+// Bytes mixed from each window of a large face.
+pub const IDENTITY_WINDOW_BYTES: u64 = 64
+
+// Faces up to this size are hashed whole.
+pub const IDENTITY_FULL_BYTES: u64 = 64 * 1024
+
+// Number of windows spread over a face larger than IDENTITY_FULL_BYTES.
+pub const IDENTITY_WINDOWS: u64 = 24
+
+// File metadata mixed into the digest (len/mtime) for a file-backed face.
+@derive(Eq)
+pub struct FileStamp {
+    pub len: u64,
+    pub modified_secs: u64,
+    pub modified_nanos: u32,
+}
+
+pub fn FileStamp.none() -> FileStamp {
+    FileStamp { len: 0, modified_secs: 0, modified_nanos: 0 }
+}
+
+// Byte offsets a face contributes to the digest. Faces above IDENTITY_FULL_BYTES
+// contribute IDENTITY_WINDOWS windows of IDENTITY_WINDOW_BYTES spread evenly
+// from the first to the last byte; small faces keep the full-bytes guarantee.
+// Returns the number of offsets written.
+pub fn identity_sample(len: u64, mut out: Vec<u64>) -> u64 {
+    out.clear()
+    if len <= IDENTITY_FULL_BYTES {
+        for i in 0..len {
+            out.push(i)
+        }
+        return len
+    }
+    let last = len - IDENTITY_WINDOW_BYTES
+    for window in 0..IDENTITY_WINDOWS {
+        let start = last * window / (IDENTITY_WINDOWS - 1)
+        for offset in start..start + IDENTITY_WINDOW_BYTES {
+            out.push(offset)
+        }
+    }
+    out.len()
+}
+
+// FNV-1a state used by both the face digest and the font index fingerprint.
+pub struct FnvDigest { hash: u64 }
+
+pub fn FnvDigest.new() -> FnvDigest {
+    FnvDigest { hash: 0xcbf29ce484222325 }
+}
+
+pub fn FnvDigest.mix(mut d: FnvDigest, value: u64) {
+    d.hash = d.hash ^ value
+    d.hash = d.hash.wrapping_mul(0x100000001b3)
+}
+
+pub fn FnvDigest.finish(d: FnvDigest) -> u64 { d.hash }
+
+// Mixes a file-backed face's path and cheap metadata into the digest. The path
+// separates two installations with identical face names; len/mtime detect a
+// replaced font file without reading its bytes.
+pub fn mix_file_identity(mut digest: FnvDigest, path: str, stamp: FileStamp) {
+    for i in 0..path.len() {
+        digest.mix(path.byte(i).to_u64())
+    }
+    digest.mix(stamp.len)
+    digest.mix(stamp.modified_secs)
+    digest.mix(stamp.modified_nanos.to_u64())
+}
+
+fn mix_text(mut digest: FnvDigest, text: str) {
+    for i in 0..text.len() {
+        digest.mix(text.byte(i).to_u64())
+    }
+}
+
+// Deterministic digest of all loaded faces (identities plus sampled face
+// bytes). File-backed faces contribute path and stamp metadata instead of
+// contents: font files do not change during a browser session.
+pub fn FontDatabase.identity_digest(
+    db: FontDatabase,
+    stamps: Map<str, FileStamp>,
+) -> u64 {
+    let digest = FnvDigest.new()
+    let offsets: Vec<u64> = []
+    digest.mix(db.order.len())
+    for id in db.order.clone() {
+        let face = match FaceStore.face(db.store.clone(), id) {
+            .Some(face) => face,
+            .None => continue,
+        }
+        mix_text(mut digest, face.post_script_name.clone())
+        for (name, _) in face.families.clone() {
+            mix_text(mut digest, name)
+        }
+        digest.mix(face.weight.to_u64())
+        digest.mix(style_cache_key(face.style).to_u64())
+        // Enum discriminant (Rust `face.stretch as u8`): the 1..9 scale keeps
+        // every variant distinct.
+        digest.mix(Stretch.to_number(face.stretch))
+        digest.mix(face.index.to_u64())
+        match face.source {
+            .Binary(data) => {
+                digest.mix(data.len())
+                identity_sample(data.len(), mut offsets)
+                for offset in offsets.clone() {
+                    digest.mix(data[offset].to_u64())
+                }
+            }
+            .File(path) => {
+                let stamp = stamps.lookup(path.clone()) ?? FileStamp.none()
+                mix_file_identity(mut digest, path, stamp)
+            }
+        }
+    }
+    digest.finish()
+}

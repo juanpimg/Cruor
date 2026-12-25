@@ -1,0 +1,413 @@
+namespace cruor
+
+// Length parsing and declaration application for the supported properties.
+// Unit parsing lives in style_units.blood; this file dispatches declarations
+// from the cascade onto Style.
+
+fn parse_edges(v: str, base: u64, ctx: UnitCtx) -> Edges {
+    let (px, _) = parse_edges_ctx(v, base, ctx)
+    px
+}
+
+// Signed percentage offset (`-10%`), or none.
+fn inset_pct_of(v: str) -> Option<i64> {
+    let t = v.trim()
+    let neg = false
+    let body = t
+    if t.len() > 0 && t.byte(0) == 45 {
+        neg = true
+        body = t[1..]
+    } else if t.len() > 0 && t.byte(0) == 43 {
+        body = t[1..]
+    }
+    if body.len() == 0 || !body.ends_with("%") { return .None }
+    let n = (std.num.parse_u64(body[0..body.len() - 1]) ?? 0).to_i64()
+    if neg { .Some(0 - n) } else { .Some(n) }
+}
+
+fn set_inset(mut s: Style, side: str, px: i64, pct: i64) {
+    if side == "top" {
+        s.inset.top = px
+        s.inset.top_set = true
+        s.inset_pct.top = pct
+        s.inset_pct.top_set = pct != 0
+    } else if side == "right" {
+        s.inset.right = px
+        s.inset.right_set = true
+        s.inset_pct.right = pct
+        s.inset_pct.right_set = pct != 0
+    } else if side == "bottom" {
+        s.inset.bottom = px
+        s.inset.bottom_set = true
+        s.inset_pct.bottom = pct
+        s.inset_pct.bottom_set = pct != 0
+    } else {
+        s.inset.left = px
+        s.inset.left_set = true
+        s.inset_pct.left = pct
+        s.inset_pct.left_set = pct != 0
+    }
+}
+
+// `12px`, `-4px`, `1em`, `2vw`, `10%`: a percentage is kept for layout, which
+// knows the containing block.
+fn apply_inset(mut s: Style, side: str, value: str, base: u64, ctx: UnitCtx) {
+    let t = value.trim()
+    if t == "auto" || t.len() == 0 { return }
+    if t.ends_with("%") {
+        if inset_pct_of(t) is .Some(p) {
+            set_inset(mut s, side, 0, p)
+        }
+        return
+    }
+    let body = if t.byte(0) == 45 || t.byte(0) == 43 { t[1..] } else { t }
+    if body.len() == 0 || body.byte(0) < 48 || body.byte(0) > 57 { return }
+    set_inset(mut s, side, parse_len_signed(t, base, ctx), 0)
+}
+
+fn apply_decl(mut s: Style, name: str, value: str, parent: Style, ctx: UnitCtx) {
+    let base = s.font_size
+    if name == "display" {
+        if value == "block" { s.display = .Block }
+        else if value == "inline" { s.display = .Inline }
+        else if value == "none" { s.display = .None }
+        else if value == "list-item" { s.display = .ListItem }
+        else if value == "inline-block" { s.display = .InlineBlock }
+        else if value == "flex" || value == "inline-flex" { s.display = .Flex }
+    } else if name == "position" {
+        if value == "relative" { s.position = .Relative }
+        else if value == "absolute" || value == "fixed" { s.position = .Absolute }
+        else if value == "static" { s.position = .Static }
+    } else if name == "top" {
+        apply_inset(mut s, "top", value, base, ctx)
+    } else if name == "right" {
+        apply_inset(mut s, "right", value, base, ctx)
+    } else if name == "bottom" {
+        apply_inset(mut s, "bottom", value, base, ctx)
+    } else if name == "left" {
+        apply_inset(mut s, "left", value, base, ctx)
+    } else if name == "flex-direction" {
+        if value == "column" || value == "column-reverse" { s.flex_direction = .Column }
+        else if value == "row" || value == "row-reverse" { s.flex_direction = .Row }
+    } else if name == "justify-content" {
+        if value == "center" { s.justify = .Center }
+        else if value == "flex-end" || value == "end" || value == "right" { s.justify = .End }
+        else if value == "space-between" { s.justify = .SpaceBetween }
+        else { s.justify = .Start }
+    } else if name == "align-items" {
+        if value == "center" { s.align_items = .Center }
+        else if value == "flex-end" || value == "end" { s.align_items = .End }
+        else if value == "flex-start" || value == "start" || value == "baseline" { s.align_items = .Start }
+        else { s.align_items = .Stretch }
+    } else if name == "gap" || name == "column-gap" || name == "row-gap" {
+        s.gap = parse_len_ctx(value, base, ctx)
+    } else if name == "flex-grow" {
+        s.flex_grow = std.num.parse_u64(value.trim()) ?? 0
+    } else if name == "flex" {
+        // `flex: 1`, `flex: 1 1 0%`, `flex: auto`: only the grow factor matters.
+        let first = value.trim().split(" ")[0].trim()
+        if first == "auto" || first == "none" {
+            if first == "auto" { s.flex_grow = 1 }
+        } else if first.len() > 0 && first.byte(0) >= 48 && first.byte(0) <= 57 {
+            s.flex_grow = std.num.parse_u64(first) ?? 0
+        }
+    } else if name == "color" {
+        let c = parse_color(value)
+        if c is .Some(x) { s.color = x }
+    } else if name == "background" {
+        // Shorthand: the color may sit anywhere among url()/repeat/position.
+        if color_in_value(value) is .Some(x) { s.background = x }
+    } else if name == "background-color" {
+        let c = parse_color(value)
+        if c is .Some(x) { s.background = x }
+    } else if name == "font-size" {
+        let t = value.trim()
+        if font_size_keyword(t, parent.font_size) is .Some(v) {
+            s.font_size = v
+        } else if t == "inherit" {
+            s.font_size = parent.font_size
+        } else if t.len() > 0 && t.byte(0) >= 48 && t.byte(0) <= 57 {
+            s.font_size = parse_len_ctx(t, parent.font_size, ctx)
+        }
+    } else if name == "font-weight" {
+        apply_font_weight(mut s, value)
+    } else if name == "font-style" {
+        let t = value.trim()
+        if t == "italic" || t == "oblique" { s.font_style = 1 }
+        else if t == "normal" { s.font_style = 0 }
+    } else if name == "font-family" {
+        let t = value.trim()
+        if t == "inherit" || t == "unset" {
+            s.font_family = parent.font_family
+        } else if t == "initial" {
+            s.font_family = FACE_SANS
+        } else {
+            s.font_family = parse_font_family(value)
+        }
+    } else if name == "text-decoration" {
+        // Overline is still unsupported; underline and line-through paint.
+        s.underline = value.contains("underline")
+        s.line_through = value.contains("line-through")
+    } else if name == "text-align" {
+        if value == "center" { s.text_align = .Center }
+        else if value == "right" { s.text_align = .Right }
+        else { s.text_align = .Left } // justify (unsupported) and unknown -> left
+    } else if name == "margin" || name == "margin-top" || name == "margin-right"
+        || name == "margin-bottom" || name == "margin-left"
+        || name == "padding" || name == "padding-top" || name == "padding-right"
+        || name == "padding-bottom" || name == "padding-left" {
+        apply_spacing(mut s, name, value, base, ctx)
+    } else if name == "border" {
+        apply_border(mut s, value, base, ctx)
+    } else if name == "border-width" {
+        s.border = parse_edges(value, base, ctx)
+    } else if name == "border-color" {
+        if color_in_value(value) is .Some(x) { s.border_color = x }
+    } else if name == "border-style" {
+        // No style field: paint only draws solid. Keep width and color.
+    } else if name == "border-top" || name == "border-right"
+        || name == "border-bottom" || name == "border-left" {
+        apply_border_side(mut s, name, value, base, ctx)
+    } else if name == "max-width" {
+        let t = value.trim()
+        if t.ends_with("%") {
+            s.max_width = 0
+            s.max_width_pct = std.num.parse_u64(t[0..t.len() - 1]) ?? 0
+        } else if t == "none" {
+            s.max_width = 0
+            s.max_width_pct = 0
+        } else {
+            s.max_width = parse_len_ctx(t, base, ctx)
+            s.max_width_pct = 0
+        }
+    } else if name == "text-transform" {
+        s.text_transform = parse_text_transform(value)
+    } else if name == "letter-spacing" || name == "word-spacing" {
+        let t = value.trim()
+        let n = if t == "normal" { 0 } else { parse_len_signed(t, base, ctx) }
+        if name == "letter-spacing" { s.letter_spacing = n } else { s.word_spacing = n }
+    } else if name == "line-height" {
+        if value == "normal" {
+            s.line_height_pct = 0
+        } else if value.ends_with("px") {
+            let px = parse_len_ctx(value, base, ctx)
+            s.line_height_pct = if base > 0 { px * 100 / base } else { 0 }
+        } else if value.ends_with("%") {
+            s.line_height_pct = std.num.parse_u64(value[0..value.len() - 1]) ?? 0
+        } else {
+            s.line_height_pct = parse_ratio_pct(value)
+        }
+    } else if name == "width" {
+        apply_size(mut s, true, value, ctx)
+    } else if name == "height" {
+        apply_size(mut s, false, value, ctx)
+    }
+}
+
+// width/height: 0 is the auto sentinel. Explicit `auto` resets to it; a value
+// that is not a length (inherit, calc(...), fit-content, ...) leaves the
+// current value alone instead of clobbering it with 0. Percentages need the
+// containing block, which style computation does not know, so they too are
+// left alone.
+fn apply_size(mut s: Style, is_width: bool, value: str, ctx: UnitCtx) {
+    let t = value.trim()
+    if t == "auto" {
+        if is_width { s.width = 0; s.width_pct = 0 } else { s.height = 0; s.height_pct = 0 }
+        return
+    }
+    if t.len() == 0 { return }
+    if t.byte(0) < 48 || t.byte(0) > 57 { return }
+    if t.ends_with("%") {
+        // The containing block is only known at layout time.
+        let pct = std.num.parse_u64(t[0..t.len() - 1]) ?? 0
+        if is_width { s.width = 0; s.width_pct = pct } else { s.height = 0; s.height_pct = pct }
+        return
+    }
+    let v = parse_len_ctx(t, s.font_size, ctx)
+    if is_width { s.width = v; s.width_pct = 0 } else { s.height = v; s.height_pct = 0 }
+}
+
+// margin/padding (and their per-side longhands): percentages are kept for
+// layout, which resolves them against the containing block width.
+fn apply_spacing(mut s: Style, name: str, value: str, base: u64, ctx: UnitCtx) {
+    let (px, pct) = parse_edges_ctx(value, base, ctx)
+    if name == "margin" {
+        s.margin = px
+        s.margin_pct = pct
+    } else if name == "margin-top" {
+        s.margin.top = px.top
+        s.margin_pct.top = pct.top
+    } else if name == "margin-right" {
+        s.margin.right = px.right
+        s.margin_pct.right = pct.right
+    } else if name == "margin-bottom" {
+        s.margin.bottom = px.bottom
+        s.margin_pct.bottom = pct.bottom
+    } else if name == "margin-left" {
+        s.margin.left = px.left
+        s.margin_pct.left = pct.left
+    } else if name == "padding" {
+        s.padding = px
+        s.padding_pct = pct
+    } else if name == "padding-top" {
+        s.padding.top = px.top
+        s.padding_pct.top = pct.top
+    } else if name == "padding-right" {
+        s.padding.right = px.right
+        s.padding_pct.right = pct.right
+    } else if name == "padding-bottom" {
+        s.padding.bottom = px.bottom
+        s.padding_pct.bottom = pct.bottom
+    } else if name == "padding-left" {
+        s.padding.left = px.left
+        s.padding_pct.left = pct.left
+    }
+}
+
+fn pow10(n: u64) -> u64 {
+    let p: u64 = 1
+    for _ in 0..n {
+        p *= 10
+    }
+    p
+}
+
+// "1.55" -> 155, "2" -> 200. Integer math only.
+fn parse_ratio_pct(v: str) -> u64 {
+    let t = v.trim()
+    let dot = t.find(".") ?? 0xFFFFFFFFFFFFFFFF
+    if dot == 0xFFFFFFFFFFFFFFFF {
+        (std.num.parse_u64(t) ?? 1) * 100
+    } else {
+        let whole = std.num.parse_u64(t[0..dot]) ?? 0
+        let frac_s = t[dot + 1..]
+        let frac = std.num.parse_u64(frac_s) ?? 0
+        whole * 100 + frac * 100 / pow10(frac_s.len())
+    }
+}
+
+fn font_size_keyword(t: str, parent: u64) -> Option<u64> {
+    if t == "xx-small" { .Some(9) }
+    else if t == "x-small" { .Some(10) }
+    else if t == "small" { .Some(13) }
+    else if t == "medium" { .Some(16) }
+    else if t == "large" { .Some(18) }
+    else if t == "x-large" { .Some(24) }
+    else if t == "xx-large" { .Some(32) }
+    else if t == "xxx-large" { .Some(48) }
+    else if t == "smaller" { .Some(parent * 5 / 6) }
+    else if t == "larger" { .Some(parent * 6 / 5) }
+    else { .None }
+}
+
+// Strips one pair of matching quotes from a family name.
+fn unquote_family(t: str) -> str {
+    let v = t.trim()
+    if v.len() >= 2 {
+        let first = v.byte(0)
+        let last = v.byte(v.len() - 1)
+        if (first == 34 && last == 34) || (first == 39 && last == 39) {
+            return v[1..v.len() - 1].trim()
+        }
+    }
+    v
+}
+
+// The face a single family name maps to, or none when we have no face for it.
+// Matching is by keyword so every common spelling (Times/Times New Roman,
+// Courier/Courier New, DejaVu Sans Mono, ...) lands on the right face.
+fn family_face(name: str) -> Option<u64> {
+    let n = ascii_lower(name)
+    if n.len() == 0 {
+        .None
+    } else if n.contains("mono") || n.contains("courier") || n.contains("consolas")
+        || n.contains("menlo") || n.contains("monaco") || n.contains("console")
+        || n.contains("code") {
+        .Some(FACE_MONO)
+    } else if n.contains("sans") || n.contains("arial") || n.contains("helvetica")
+        || n.contains("verdana") || n.contains("tahoma") || n.contains("roboto")
+        || n.contains("lato") || n.contains("system-ui") || n == "cursive"
+        || n == "fantasy" || n == "ui-rounded" {
+        .Some(FACE_SANS)
+    } else if n.contains("serif") || n.contains("times") || n.contains("georgia")
+        || n.contains("garamond") || n.contains("palatino") || n.contains("cambria")
+        || n.contains("bookman") || n.contains("baskerville") || n.contains("didot")
+        || n.contains("bodoni") {
+        .Some(FACE_SERIF)
+    } else {
+        .None
+    }
+}
+
+// Resolves a comma-separated `font-family` list to a face. Families we cannot
+// render are skipped, as a browser falls through to the next one; a list with
+// no known family (or an empty value) ends on sans.
+pub fn parse_font_family(v: str) -> u64 {
+    for part in v.split(",") {
+        if family_face(unquote_family(part)) is .Some(face) {
+            return face
+        }
+    }
+    FACE_SANS
+}
+
+fn apply_font_weight(mut s: Style, value: str) {
+    let t = value.trim()
+    if t == "normal" || t == "lighter" {
+        s.bold = false
+    } else if t == "bold" || t == "bolder" {
+        s.bold = true
+    } else {
+        let n = std.num.parse_u64(t) ?? 0
+        if n > 0 { s.bold = n >= 600 }
+        // inherit/initial/unknown (n == 0): keep the inherited value.
+    }
+}
+
+// A border width token, or none when the token is a style/color keyword.
+fn parse_border_width(p: str, base: u64, ctx: UnitCtx) -> Option<u64> {
+    if p == "thin" { .Some(1) }
+    else if p == "medium" { .Some(3) }
+    else if p == "thick" { .Some(5) }
+    else if p == "0" { .Some(0) }
+    else if p.len() >= 2 && (p.ends_with("px") || p.ends_with("em") || p.ends_with("pt")) {
+        .Some(parse_len(p, base))
+    } else if p.len() >= 2 && (p.ends_with("rem") || p.ends_with("vw") || p.ends_with("vh")) {
+        .Some(parse_len_ctx(p, base, ctx))
+    } else { .None }
+}
+
+fn set_border_side(mut s: Style, name: str, w: u64) {
+    if name == "border-top" { s.border.top = w }
+    else if name == "border-right" { s.border.right = w }
+    else if name == "border-bottom" { s.border.bottom = w }
+    else { s.border.left = w }
+}
+
+// `border: 4px solid #333` / `border: none`: tokens are applied independently
+// so a color never hides the width and a style keyword changes nothing.
+fn apply_border(mut s: Style, value: str, base: u64, ctx: UnitCtx) {
+    for p in value.split(" ") {
+        if p.len() == 0 { continue }
+        if p == "none" || p == "hidden" {
+            s.border = Edges.zero()
+        } else if parse_color(p) is .Some(x) {
+            s.border_color = x
+        } else if parse_border_width(p, base, ctx) is .Some(w) {
+            s.border = Edges.all(w)
+        }
+    }
+}
+
+fn apply_border_side(mut s: Style, name: str, value: str, base: u64, ctx: UnitCtx) {
+    for p in value.split(" ") {
+        if p.len() == 0 { continue }
+        if p == "none" || p == "hidden" {
+            set_border_side(mut s, name, 0)
+        } else if parse_color(p) is .Some(x) {
+            s.border_color = x
+        } else if parse_border_width(p, base, ctx) is .Some(w) {
+            set_border_side(mut s, name, w)
+        }
+    }
+}

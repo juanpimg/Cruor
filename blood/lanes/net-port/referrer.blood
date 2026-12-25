@@ -1,0 +1,330 @@
+namespace cruor_net
+
+// `Referrer-Policy` parsing and `Referer` construction (WHATWG Referrer
+// Policy). Ported from crates/net/src/referrer.rs.
+
+@derive(Copy, Eq)
+pub enum ReferrerPolicy {
+    NoReferrer,
+    NoReferrerWhenDowngrade,
+    Origin,
+    OriginWhenCrossOrigin,
+    SameOrigin,
+    StrictOrigin,
+    StrictOriginWhenCrossOrigin,
+    UnsafeUrl,
+}
+
+// The browser default is StrictOriginWhenCrossOrigin.
+pub fn ReferrerPolicy.default() -> ReferrerPolicy { ReferrerPolicy.StrictOriginWhenCrossOrigin }
+
+pub fn ReferrerPolicy.parse(value: str) -> Option<ReferrerPolicy> {
+    let text = value.trim()
+    if std.text.eq_ignore_ascii_case(text.clone(), "no-referrer") {
+        Option.Some(ReferrerPolicy.NoReferrer)
+    } else if std.text.eq_ignore_ascii_case(text.clone(), "no-referrer-when-downgrade") {
+        Option.Some(ReferrerPolicy.NoReferrerWhenDowngrade)
+    } else if std.text.eq_ignore_ascii_case(text.clone(), "origin") {
+        Option.Some(ReferrerPolicy.Origin)
+    } else if std.text.eq_ignore_ascii_case(text.clone(), "origin-when-cross-origin") {
+        Option.Some(ReferrerPolicy.OriginWhenCrossOrigin)
+    } else if std.text.eq_ignore_ascii_case(text.clone(), "same-origin") {
+        Option.Some(ReferrerPolicy.SameOrigin)
+    } else if std.text.eq_ignore_ascii_case(text.clone(), "strict-origin") {
+        Option.Some(ReferrerPolicy.StrictOrigin)
+    } else if std.text.eq_ignore_ascii_case(text.clone(), "strict-origin-when-cross-origin") {
+        Option.Some(ReferrerPolicy.StrictOriginWhenCrossOrigin)
+    } else if std.text.eq_ignore_ascii_case(text.clone(), "unsafe-url") {
+        Option.Some(ReferrerPolicy.UnsafeUrl)
+    } else {
+        Option.None
+    }
+}
+
+pub fn ReferrerPolicy.as_str(p: ReferrerPolicy) -> str {
+    match p {
+        .NoReferrer => "no-referrer",
+        .NoReferrerWhenDowngrade => "no-referrer-when-downgrade",
+        .Origin => "origin",
+        .OriginWhenCrossOrigin => "origin-when-cross-origin",
+        .SameOrigin => "same-origin",
+        .StrictOrigin => "strict-origin",
+        .StrictOriginWhenCrossOrigin => "strict-origin-when-cross-origin",
+        .UnsafeUrl => "unsafe-url",
+    }
+}
+
+// WHATWG Referrer Policy §5: invalid tokens are ignored, the last valid one
+// across all header values wins.
+pub fn ReferrerPolicy.from_headers(headers: Vec<(str, str)>) -> Option<ReferrerPolicy> {
+    let chosen: Option<ReferrerPolicy> = Option.None
+    for pair in headers {
+        if !std.text.eq_ignore_ascii_case(pair.0, "referrer-policy") {
+            continue
+        }
+        for token in pair.1.split(",") {
+            match ReferrerPolicy.parse(token) {
+                .Some(policy) => chosen = Option.Some(policy),
+                .None => {}
+            }
+        }
+    }
+    chosen
+}
+
+fn ref_trim_start(s: str) -> str {
+    let start: u64 = 0
+    while start < s.len() {
+        let b = s.byte(start)
+        if b != 32 && b != 9 && b != 10 && b != 12 && b != 13 {
+            break
+        }
+        start += 1
+    }
+    s[start..].clone()
+}
+
+fn ref_find_ci(haystack: [u8], needle: Vec<u8>) -> Option<u64> {
+    if needle.len() == 0 || haystack.len() < needle.len() {
+        return Option.None
+    }
+    let offset: u64 = 0
+    while offset + needle.len() <= haystack.len() {
+        let equal = true
+        let i: u64 = 0
+        while i < needle.len() {
+            let a = haystack[offset + i]
+            let b = needle[i]
+            let al = if a >= 65 && a <= 90 { a + 32 } else { a }
+            let bl = if b >= 65 && b <= 90 { b + 32 } else { b }
+            if al != bl {
+                equal = false
+                break
+            }
+            i += 1
+        }
+        if equal {
+            return Option.Some(offset)
+        }
+        offset += 1
+    }
+    Option.None
+}
+
+fn ref_bytes(s: str) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let i: u64 = 0
+    while i < s.len() {
+        out.push(s.byte(i))
+        i += 1
+    }
+    out
+}
+
+// Value of one attribute inside a raw start-tag string (quoted or unquoted).
+fn ref_attribute_value(tag: str, attribute: str) -> Option<str> {
+    let lower = url_lower(tag.clone())
+    let search = url_lower(attribute)
+    let at: u64 = 0
+    let found_at: u64 = 0
+    let found = false
+    while at + search.len() <= lower.len() {
+        let equal = true
+        let k: u64 = 0
+        while k < search.len() {
+            if lower.byte(at + k) != search.byte(k) {
+                equal = false
+                break
+            }
+            k += 1
+        }
+        if equal {
+            found = true
+            found_at = at
+            break
+        }
+        at += 1
+    }
+    if !found {
+        return Option.None
+    }
+    let start = found_at
+    let boundary = if start == 0 {
+        true
+    } else {
+        let prev = lower.byte(start - 1)
+        prev == 32 || prev == 9 || prev == 10 || prev == 12 || prev == 13 || prev == 60
+    }
+    let rest = ref_trim_start(tag[start + search.len()..].clone())
+    if !boundary || !rest.starts_with("=") {
+        return Option.None
+    }
+    let value = ref_trim_start(rest[1..].clone())
+    let quote = if value.starts_with("\"") {
+        "\""
+    } else if value.starts_with("'") {
+        "'"
+    } else {
+        ""
+    }
+    if quote.len() > 0 {
+        let inner = value[1..].clone()
+        let end = url_find_byte(inner.clone(), quote.byte(0), 0)
+        return Option.Some(inner[0..end].clone())
+    }
+    let end = url_find_byte_any_ws_gt(value.clone())
+    Option.Some(value[0..end].clone())
+}
+
+fn url_find_byte_any_ws_gt(s: str) -> u64 {
+    let i: u64 = 0
+    while i < s.len() {
+        let b = s.byte(i)
+        if b == 32 || b == 9 || b == 10 || b == 12 || b == 13 || b == 62 {
+            return i
+        }
+        i += 1
+    }
+    s.len()
+}
+
+// Tolerant `<meta name="referrer" content="...">` scan over raw HTML text.
+pub fn ReferrerPolicy.from_meta_html(html: str) -> Option<ReferrerPolicy> {
+    let bytes = ref_bytes(html.clone())
+    let search_from: u64 = 0
+    while search_from < bytes.len() {
+        let meta_offset = match ref_find_ci(bytes.slice(search_from, bytes.len()), ref_bytes("<meta")) {
+            .Some(offset) => offset,
+            .None => return Option.None,
+        }
+        let meta_start = search_from + meta_offset
+        let close = url_find_byte(html.clone(), 62, meta_start)
+        if close >= html.len() {
+            break
+        }
+        let tag = html[meta_start..close]
+        match ref_attribute_value(tag, "name") {
+            .Some(name) => {
+                if std.text.eq_ignore_ascii_case(name, "referrer") {
+                    return match ref_attribute_value(html[meta_start..close].clone(), "content") {
+                        .Some(content) => ReferrerPolicy.parse(content),
+                        .None => Option.None,
+                    }
+                }
+            }
+            .None => {}
+        }
+        search_from = close + 1
+    }
+    Option.None
+}
+
+// Referrer configuration for a fetch.
+@derive(Eq)
+pub struct ReferrerConfig {
+    pub policy: ReferrerPolicy,
+    pub source: Url,
+}
+
+pub fn ReferrerConfig.new(source: Url) -> ReferrerConfig {
+    ReferrerConfig { policy: ReferrerPolicy.default(), source: source.clone() }
+}
+
+pub fn ReferrerConfig.with_policy(source: Url, policy: ReferrerPolicy) -> ReferrerConfig {
+    ReferrerConfig { policy, source: source.clone() }
+}
+
+pub fn ReferrerConfig.referer_for(c: ReferrerConfig, target: Url) -> Option<str> {
+    referer_value(c.policy, c.source, target)
+}
+
+// Full referrer URL: scheme/host/port + path + query, no fragment or userinfo.
+fn full_referrer(url: Url) -> Option<str> {
+    let scheme = url.scheme()
+    if scheme != Scheme.Http && scheme != Scheme.Https {
+        return Option.None
+    }
+    let host = url.host()
+    if host.len() == 0 {
+        return Option.None
+    }
+    let out = ""
+    out.push(scheme.as_str())
+    out.push("://")
+    out.push(host)
+    match url.port() {
+        .Some(port) => {
+            out.push(":")
+            std.text.push_u64(mut out, port)
+        }
+        .None => {}
+    }
+    let path = url.path()
+    if path.len() == 0 {
+        out.push("/")
+    } else {
+        out.push(path)
+    }
+    match url.query() {
+        .Some(query) => {
+            out.push("?")
+            out.push(query)
+        }
+        .None => {}
+    }
+    Option.Some(out)
+}
+
+// Computes the Referer value for a request from `document` to `target`.
+pub fn referer_value(policy: ReferrerPolicy, document: Url, target: Url) -> Option<str> {
+    let target_scheme = target.scheme()
+    if target_scheme != Scheme.Http && target_scheme != Scheme.Https {
+        return Option.None
+    }
+    let same_origin = psl_same_origin(document.clone(), target.clone())
+    let downgrade = document.scheme() == Scheme.Https && target.scheme() == Scheme.Http
+    let full = full_referrer(document.clone())
+    let origin = psl_origin_of(document.clone())
+    match policy {
+        .NoReferrer => Option.None,
+        .NoReferrerWhenDowngrade => {
+            if downgrade {
+                Option.None
+            } else {
+                full
+            }
+        }
+        .Origin => origin,
+        .OriginWhenCrossOrigin => {
+            if same_origin {
+                full
+            } else {
+                origin
+            }
+        }
+        .SameOrigin => {
+            if same_origin {
+                full
+            } else {
+                Option.None
+            }
+        }
+        .StrictOrigin => {
+            if downgrade {
+                Option.None
+            } else {
+                origin
+            }
+        }
+        .StrictOriginWhenCrossOrigin => {
+            if same_origin {
+                full
+            } else if downgrade {
+                Option.None
+            } else {
+                origin
+            }
+        }
+        .UnsafeUrl => full,
+    }
+}

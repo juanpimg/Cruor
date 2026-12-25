@@ -1,0 +1,167 @@
+namespace cruor_display
+
+// Ports tests/nodes.rs: spatial/clip interning, nesting, scroll offsets,
+// merging worker lists and the DPR geometry transform.
+
+fn node_solid() -> DisplayItem {
+    DisplayItem.SolidColor { rect: Rect.new(0.0, 0.0, 4.0, 4.0), color: Color.RED }
+}
+
+// Array equality through std.Eq exists, but element-wise is explicit and
+// keeps the failure readable.
+fn same_matrix(a: [f32; 6], b: [f32; 6]) -> bool {
+    a[0] == b[0] && a[1] == b[1] && a[2] == b[2] && a[3] == b[3] && a[4] == b[4] && a[5] == b[5]
+}
+
+test "interning the same transform reuses the id" {
+    let list = DisplayList.new()
+    let matrix: [f32; 6] = [1.0, 0.0, 0.0, 1.0, 12.0, 8.0]
+    let first = list.try_intern_spatial(SpatialNode.transform(matrix))
+    let second = list.try_intern_spatial(SpatialNode.transform(matrix))
+    assert first == second
+    assert list.spatial_nodes.len() == 1
+
+    let other = list.try_intern_spatial(SpatialNode.transform([1.0, 0.0, 0.0, 1.0, 0.0, 0.0]))
+    assert first != other
+    assert list.spatial_nodes.len() == 2
+}
+
+test "interning the same clip reuses the id" {
+    let list = DisplayList.new()
+    let rect = Rect.new(2.0, 3.0, 10.0, 20.0)
+    let first = list.try_intern_clip(ClipNode.rect(rect))
+    let second = list.try_intern_clip(ClipNode.rect(rect))
+    assert first == second
+    assert list.clip_nodes.len() == 1
+    let id = first ?? ClipId.from_index(0)
+    if list.clip_node(id) is .Some(n) {
+        assert n.rect == rect
+    } else {
+        assert false
+    }
+}
+
+test "nested clip chain resolves in order" {
+    let list = DisplayList.new()
+    let outer = list.try_intern_clip(ClipNode.rect(Rect.new(0.0, 0.0, 100.0, 100.0))) ?? ClipId.from_index(0)
+    let inner = list.try_intern_clip(ClipNode.rect(Rect.new(10.0, 10.0, 20.0, 20.0))) ?? ClipId.from_index(0)
+    assert outer != inner
+    if list.clip_node(outer) is .Some(n) {
+        assert n.rect == Rect.new(0.0, 0.0, 100.0, 100.0)
+    } else {
+        assert false
+    }
+    if list.clip_node(inner) is .Some(n) {
+        assert n.rect == Rect.new(10.0, 10.0, 20.0, 20.0)
+    } else {
+        assert false
+    }
+    assert list.try_intern_clip(ClipNode.rect(Rect.new(0.0, 0.0, 100.0, 100.0))) == .Some(outer)
+}
+
+test "scroll offset is applied as a translation" {
+    let node = SpatialNode.scroll(30.0, -12.0)
+    assert node.kind == .Scroll
+    assert same_matrix(node.matrix(), [1.0, 0.0, 0.0, 1.0, 30.0, -12.0])
+
+    // Scroll composes after a transform: translate first, then the scroll.
+    let node = SpatialNode {
+        transform: [2.0, 0.0, 0.0, 2.0, 5.0, 5.0],
+        scroll_offset: (10.0, 20.0),
+        kind: .Scroll,
+    }
+    assert same_matrix(node.matrix(), [2.0, 0.0, 0.0, 2.0, 25.0, 45.0])
+}
+
+test "node cap falls back but keeps existing ids" {
+    let list = DisplayList.new()
+    let first = list.try_intern_spatial(SpatialNode.transform([1.0, 0.0, 0.0, 1.0, 0.0, 1.0])) ?? SpatialId.from_index(0)
+    for i in 0..MAX_NODE_TABLE_ENTRIES {
+        let node = SpatialNode.transform([1.0, 0.0, 0.0, 1.0, i.to_f32() + 2.0, 0.0])
+        let _ = list.try_intern_spatial(node)
+    }
+    assert list.spatial_nodes.len() == MAX_NODE_TABLE_ENTRIES
+    // A new node is refused (producers fall back to PushTransform)...
+    assert list.try_intern_spatial(SpatialNode.transform([1.0, 0.0, 0.0, 1.0, -1.0, -1.0])) is .None
+    // ...but an already-interned node still resolves to its id.
+    assert list.try_intern_spatial(SpatialNode.transform([1.0, 0.0, 0.0, 1.0, 0.0, 1.0])) == .Some(first)
+}
+
+test "merge remaps worker local ids and deduplicates" {
+    let shared = SpatialNode.transform([1.0, 0.0, 0.0, 1.0, 7.0, 0.0])
+    let main = DisplayList.new()
+    let shared_main = main.try_intern_spatial(shared) ?? SpatialId.from_index(0)
+    main.push(DisplayItem.PushSpatial { id: shared_main })
+    main.push(node_solid())
+    main.push(DisplayItem.PopSpatial)
+
+    // A worker list starts its own table at id 0.
+    let worker = DisplayList.new()
+    let local_shared = worker.try_intern_spatial(shared) ?? SpatialId.from_index(0)
+    assert local_shared == SpatialId.from_index(0)
+    let local_new = worker.try_intern_spatial(SpatialNode.scroll(5.0, 5.0)) ?? SpatialId.from_index(0)
+    worker.push(DisplayItem.PushSpatial { id: local_new })
+    let local_clip = worker.try_intern_clip(ClipNode.rect(Rect.new(1.0, 1.0, 2.0, 2.0))) ?? ClipId.from_index(0)
+    worker.push(DisplayItem.PushClipNode { id: local_clip })
+    worker.push(node_solid())
+    worker.push(DisplayItem.PopClipNode)
+    worker.push(DisplayItem.PopSpatial)
+    worker.push(DisplayItem.PushSpatial { id: local_shared })
+    worker.push(DisplayItem.PopSpatial)
+
+    main.merge(worker)
+    assert main.spatial_nodes.len() == 2
+    match main.items[3] {
+        .PushSpatial { id } => {
+            assert main.spatial_node(id) == .Some(SpatialNode.scroll(5.0, 5.0))
+        }
+        _ => assert false,
+    }
+    match main.items[4] {
+        .PushClipNode { id } => {
+            if main.clip_node(id) is .Some(node) {
+                assert node.rect == Rect.new(1.0, 1.0, 2.0, 2.0)
+            } else {
+                assert false
+            }
+        }
+        _ => assert false,
+    }
+    match main.items[8] {
+        .PushSpatial { id } => assert id == shared_main,
+        _ => assert false,
+    }
+}
+
+test "raster scale scales node tables" {
+    let list = DisplayList.new()
+    let spatial = list.try_intern_spatial(SpatialNode {
+        transform: [1.0, 0.0, 0.0, 1.0, 10.0, 20.0],
+        scroll_offset: (3.0, 4.0),
+        kind: .Scroll,
+    }) ?? SpatialId.from_index(0)
+    let clip = list.try_intern_clip(ClipNode.rect(Rect.new(1.0, 2.0, 10.0, 20.0))) ?? ClipId.from_index(0)
+    list.push(DisplayItem.PushSpatial { id: spatial })
+    list.push(DisplayItem.PushClipNode { id: clip })
+
+    let scaled = RasterScale.new(2.0).apply(list)
+    if scaled.spatial_node(spatial) is .Some(node) {
+        assert same_matrix(node.matrix(), [1.0, 0.0, 0.0, 1.0, 26.0, 48.0])
+    } else {
+        assert false
+    }
+    if scaled.clip_node(clip) is .Some(node) {
+        assert node.rect == Rect.new(2.0, 4.0, 20.0, 40.0)
+    } else {
+        assert false
+    }
+    assert scaled.items.len() == 2
+    match scaled.items[0] {
+        .PushSpatial { .. } => {}
+        _ => assert false,
+    }
+    match scaled.items[1] {
+        .PushClipNode { .. } => {}
+        _ => assert false,
+    }
+}

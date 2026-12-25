@@ -1,0 +1,96 @@
+namespace cruor_net
+
+// Tests for pac.blood. Ported from crates/net/src/pac.rs unit tests
+// (script evaluation needs the JS runtime and is not ported).
+
+fn pac_test_url(value: str) -> Url {
+    match (try Url.parse(value)) {
+        .Ok(u) => u,
+        .Err(_) => {
+            assert false
+            url_test_fallback()
+        }
+    }
+}
+
+fn pac_test_directives(text: str) -> Vec<PacDirective> {
+    match (try pac_parse_directives(text)) {
+        .Ok(v) => v,
+        .Err(_) => {
+            assert false
+            []
+        }
+    }
+}
+
+test "pac: parses proxy socks and direct failover directives" {
+    let directives = pac_test_directives(
+        "PROXY 127.0.0.1:8080; SOCKS5 127.0.0.1:1080; SOCKS4 127.0.0.1:1081; DIRECT",
+    )
+    assert directives.len() == 4
+    match directives[0].clone() {
+        .Http(u) => assert u.port_or_default() == Option.Some(8080),
+        _ => assert false,
+    }
+    match directives[1].clone() {
+        .Socks5(s) => assert s.port == 1080,
+        _ => assert false,
+    }
+    match directives[2].clone() {
+        .Socks4(s) => assert s.port == 1081,
+        _ => assert false,
+    }
+    match directives[3].clone() {
+        .Direct => {}
+        _ => assert false,
+    }
+    let single = pac_test_directives("DIRECT")
+    assert single.len() == 1
+    match single[0].clone() {
+        .Direct => {}
+        _ => assert false,
+    }
+}
+
+test "pac: https directive keeps its scheme" {
+    let directives = pac_test_directives("HTTPS proxy.example:8443")
+    match directives[0].clone() {
+        .Http(u) => assert u.scheme() == Scheme.Https,
+        _ => assert false,
+    }
+}
+
+test "pac: js strings are escaped" {
+    assert pac_js_string("a\"b\\c\n") == r#""a\"b\\c\n""#
+}
+
+test "pac: cache key includes the full url" {
+    let a = pac_test_url("http://intranet.corp.local/a")
+    let b = pac_test_url("http://intranet.corp.local/internal/a")
+    let key_a = pac_cache_key(a.clone(), a.clone())
+    let key_b = pac_cache_key(b.clone(), a.clone())
+    assert key_a != key_b
+    let c = pac_test_url("https://intranet.corp.local/a")
+    assert pac_cache_key(c.clone(), a) != key_a
+}
+
+test "pac: cache stores, expires and evicts the oldest" {
+    let cache = PacCache.new(2)
+    let key1 = ("p", "old")
+    let key2 = ("p", "fresh")
+    let key3 = ("p", "newest")
+    let value: Vec<PacDirective> = [PacDirective.Direct]
+    PacCache.put(mut cache, key1.clone(), value.clone(), 1000, 300000)
+    PacCache.put(mut cache, key2.clone(), value.clone(), 2000, 300000)
+    assert PacCache.len(cache.clone()) == 2
+    assert PacCache.get(cache.clone(), key1.clone(), 1500, 300000) != Option.None
+    // Expired at 1000 + 300000.
+    assert PacCache.get(cache.clone(), key1.clone(), 301000, 300000) == Option.None
+    // A third entry evicts the oldest (key1 at 1000).
+    PacCache.put(mut cache, key3.clone(), value.clone(), 3000, 300000)
+    assert PacCache.len(cache.clone()) == 2
+    assert PacCache.get(cache.clone(), key1, 4000, 300000) == Option.None
+    assert PacCache.get(cache.clone(), key3, 4000, 300000) != Option.None
+    PacCache.clear(mut cache)
+    assert PacCache.len(cache) == 0
+}

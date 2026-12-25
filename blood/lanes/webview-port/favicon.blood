@@ -1,0 +1,263 @@
+namespace cruor_webview
+
+// Tab favicons and deterministic fallback dots.
+//
+// Ported from crates/webview/src/favicon.rs. The shell looks for
+// `<link rel="...icon...">` in the rendered document, resolves it against the
+// document URL and fetches the bytes with the renderer's options (64 KiB cap).
+// Fetching and image decoding are adapter seams in this lane: `plan_fetch`
+// keeps the security decision, `decode_icon` keeps the resize (NOTES.md).
+
+// Favicon size in CSS pixels (drawn in the tab strip).
+pub const ICON_SIZE: u32 = 16
+
+// Bytes in a 16x16 RGBA8 icon.
+pub const ICON_BYTES: u64 = 1024
+
+// Maximum favicon payload accepted (64 KiB).
+pub const MAX_FAVICON_BYTES: u64 = 64 * 1024
+
+// A decoded 16x16 favicon or a deterministic fallback colour.
+@derive(Copy, Eq)
+pub struct Favicon {
+    pub pixels: Option<[u8; 1024]>
+    pub color: [u8; 3]
+}
+
+// Deterministic fallback dot for an origin/key.
+pub fn Favicon.fallback(key: str) -> Favicon {
+    Favicon { pixels: .None, color: color_for(key) }
+}
+
+// Decodes `bytes` into a 16x16 nearest-neighbour favicon; falls back to
+// `key`'s dot. The decoder is an adapter seam, so this is None without one.
+pub fn Favicon.from_bytes(bytes: [u8], key: str) -> Favicon {
+    Favicon { pixels: decode_icon(bytes), color: color_for(key) }
+}
+
+// First `<link rel="...icon...">` URL in `document`, or the conventional
+// `/favicon.ico` next to the document.
+pub fn icon_url(document: Document, page: Url) -> Option<Url> {
+    for node_id in Document.descendants(document, Document.root(document)) {
+        let element = match Document.kind_of(document, node_id) {
+            .Some(kind) => match kind {
+                .Element(element) => element,
+                _ => continue,
+            },
+            .None => continue,
+        }
+        if element.local_name != "link" { continue }
+        let rel = match ElementData.get_attribute(element, "rel") {
+            .Some(value) => value,
+            .None => continue,
+        }
+        let is_icon = false
+        for token in split_ascii_whitespace(rel) {
+            if eq_ignore_ascii_case(token, "icon") { is_icon = true }
+        }
+        if !is_icon { continue }
+        let href = match ElementData.get_attribute(element, "href") {
+            .Some(value) => value,
+            .None => continue,
+        }
+        match Url.join(page, href) {
+            .Ok(url) => return .Some(url),
+            .Err(_) => {}
+        }
+    }
+    match Url.join(page, "favicon.ico") {
+        .Ok(url) => .Some(url),
+        .Err(_) => .None,
+    }
+}
+
+// Where a favicon would be fetched from.
+pub enum FaviconSource {
+    File(str),
+    Remote(Url),
+    None,
+}
+
+// Security decision of `fetch`: `file:` icons are read only when the document
+// itself is `file:` (a remote page can never pull local files), `http(s)` only
+// when networking is enabled, `data:` never.
+pub fn plan_fetch(icon: Url, document_url: Url, no_network: bool) -> FaviconSource {
+    match Url.scheme(icon) {
+        .File => {
+            if Url.scheme(document_url) == .File {
+                .File(percent_decode(Url.path(icon)))
+            } else {
+                .None
+            }
+        }
+        .Http | .Https => if no_network { .None } else { .Remote(icon) },
+        .Data => .None,
+    }
+}
+
+// Builds the tab icon: decoded icon bytes when available, otherwise the
+// origin dot. `icon_bytes` is what the adapter fetched for the planned source.
+pub fn for_page_with(
+    document: Document,
+    document_url: Url,
+    no_network: bool,
+    icon_bytes: Option<Vec<u8>>,
+) -> Favicon {
+    let key = origin_key(document_url)
+    let candidate = match icon_url(document, document_url) {
+        .Some(url) => url,
+        .None => return Favicon.fallback(key),
+    }
+    match plan_fetch(candidate, document_url, no_network) {
+        .None => Favicon.fallback(key),
+        .File(_) | .Remote(_) => match icon_bytes {
+            .Some(bytes) => Favicon.from_bytes(bytes, key),
+            .None => Favicon.fallback(key),
+        },
+    }
+}
+
+// `for_page_with` through `cache`: a hit skips the work entirely.
+pub fn for_page_cached(
+    mut cache: FaviconCache,
+    document: Document,
+    document_url: Url,
+    no_network: bool,
+    icon_bytes: Option<Vec<u8>>,
+) -> Favicon {
+    let key = origin_key(document_url)
+    match FaviconCache.get(cache, key) {
+        .Some(cached) => cached,
+        .None => {
+            let favicon = for_page_with(document, document_url, no_network, icon_bytes)
+            let _ = FaviconCache.insert(mut cache, key, favicon)
+            favicon
+        }
+    }
+}
+
+// Stable cache key for a page (scheme + host + port, or file directory).
+pub fn origin_key(url: Url) -> str {
+    match Url.scheme(url) {
+        .Http | .Https => {
+            let key = ""
+            key.push(Scheme.as_str(Url.scheme(url)))
+            key.push("://")
+            key.push(Url.host(url))
+            match Url.port_or_default(url) {
+                .Some(port) => key.push(":$port"),
+                .None => {}
+            }
+            key
+        }
+        .File => {
+            let path = percent_decode(Url.path(url))
+            let parent = std.path.parent(path) ?? "/"
+            "file://$parent"
+        }
+        .Data => "data:",
+    }
+}
+
+// Deterministic colour from a key (FNV-1a, kept away from near-white/black).
+pub fn color_for(key: str) -> [u8; 3] {
+    let hash: u64 = 0xcbf2_9ce4_8422_2325
+    for i in 0..key.len() {
+        // Rust uses wrapping_mul; Blood arithmetic is checked, so take the
+        // low half of the wide product explicitly.
+        hash = std.u64.mul_wide(hash ^ key.byte(i).to_u64(), 0x0000_0100_0000_01b3).lo
+    }
+    let r = 48 + (hash & 0x7F).to_u8()
+    let g = 48 + ((hash >> 8) & 0x7F).to_u8()
+    let b = 48 + ((hash >> 16) & 0x7F).to_u8()
+    [r, g, b]
+}
+
+// Decodes raster/SVG bytes through the image adapter and resizes to 16x16.
+pub fn decode_icon(bytes: [u8]) -> Option<[u8; 1024]> {
+    match decode_image_with_svg(bytes, ICON_SIZE) {
+        .Some(image) => resize_icon(image),
+        .None => .None,
+    }
+}
+
+// Nearest-neighbour resize to 16x16 RGBA8.
+pub fn resize_icon(image: DecodedImage) -> Option<[u8; 1024]> {
+    if image.width == 0 || image.height == 0 { return .None }
+    let expected = checked_mul_u64(image.width.to_u64(), image.height.to_u64())?
+    let expected = checked_mul_u64(expected, 4)?
+    if image.data.len() < expected { return .None }
+    let pixels: [u8; 1024] = [0; 1024]
+    for y in 0..ICON_SIZE {
+        let source_y = (y.to_u64() * image.height.to_u64() / ICON_SIZE.to_u64()).to_u32()
+        let source_y = min_u32(source_y, image.height - 1)
+        for x in 0..ICON_SIZE {
+            let source_x = (x.to_u64() * image.width.to_u64() / ICON_SIZE.to_u64()).to_u32()
+            let source_x = min_u32(source_x, image.width - 1)
+            let offset = (source_y.to_u64() * image.width.to_u64() + source_x.to_u64()) * 4
+            if offset + 4 > image.data.len() { return .None }
+            let target = (y.to_u64() * ICON_SIZE.to_u64() + x.to_u64()) * 4
+            pixels[target] = image.data[offset]
+            pixels[target + 1] = image.data[offset + 1]
+            pixels[target + 2] = image.data[offset + 2]
+            pixels[target + 3] = image.data[offset + 3]
+        }
+    }
+    .Some(pixels)
+}
+
+// Maximum number of cached favicons.
+pub const MAX_FAVICON_CACHE_ENTRIES: u64 = 64
+
+// In-memory favicon cache keyed by `origin_key`, FIFO eviction.
+pub struct FaviconCache {
+    entries: Map<str, Favicon>
+    order: std.VecDeque<str>
+}
+
+pub fn FaviconCache.new() -> FaviconCache {
+    FaviconCache { entries: Map.new<str, Favicon>(), order: std.VecDeque.new<str>() }
+}
+
+pub fn FaviconCache.default() -> FaviconCache { FaviconCache.new() }
+
+pub fn FaviconCache.len(c: FaviconCache) -> u64 { c.entries.len() }
+
+pub fn FaviconCache.is_empty(c: FaviconCache) -> bool { c.entries.len() == 0 }
+
+pub fn FaviconCache.get(c: FaviconCache, key: str) -> Option<Favicon> {
+    c.entries.lookup(key)
+}
+
+// Inserts a favicon, evicting the oldest entry at the cap; returns the value
+// that was stored under `key` before, like Rust's HashMap::insert.
+pub fn FaviconCache.insert(mut c: FaviconCache, key: str, favicon: Favicon) -> Option<Favicon> {
+    let previous = c.entries.lookup(key)
+    if c.entries.len() >= MAX_FAVICON_CACHE_ENTRIES && previous is .None {
+        match c.order.pop_front() {
+            .Some(oldest) => {
+                let _ = c.entries.remove(oldest)
+            }
+            .None => {}
+        }
+    }
+    c.order.push_back(key.clone())
+    c.entries.insert(key, favicon)
+    previous
+}
+
+// Cached favicon or the result of `load`, stored afterwards.
+pub fn FaviconCache.get_or_insert_with(
+    mut c: FaviconCache,
+    key: str,
+    load: () -> Favicon,
+) -> Favicon {
+    match c.entries.lookup(key) {
+        .Some(cached) => cached,
+        .None => {
+            let favicon = load()
+            let _ = FaviconCache.insert(mut c, key.clone(), favicon)
+            favicon
+        }
+    }
+}

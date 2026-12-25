@@ -1,0 +1,299 @@
+namespace cruor_webview
+
+// Render pipeline contracts consumed by the WebView port.
+//
+// Ported from cruor-render (`pipeline/options.rs`, `pipeline/output.rs`,
+// `scripts/types.rs`, `scripts/classic/types_limits.rs`): the option set the
+// webview fills, the observability counters it reads, and the output record it
+// wraps in a WebFrame. The renderer itself is a seam (`renderer.blood`).
+
+// Why a render request was rejected or could not be served.
+pub enum RenderError {
+    InvalidViewport { width: u32, height: u32 },
+    EngineUnavailable,
+    NetworkDisabled(str),
+    InvalidUrl(str),
+    LimitExceeded(str),
+}
+
+// Rust `Display` for the error; WebError prefixes it.
+pub fn RenderError.describe(e: RenderError) -> str {
+    match e {
+        .InvalidViewport { width, height } => "invalid viewport: ${width}x${height}",
+        .EngineUnavailable => "renderer not available",
+        .NetworkDisabled(url) => "network disabled for $url",
+        .InvalidUrl(url) => "invalid URL: $url",
+        .LimitExceeded(what) => "limit exceeded: $what",
+    }
+}
+
+// Whether classic page scripts run (cruor-render `ScriptingMode`).
+@derive(Copy, Eq)
+pub enum ScriptingMode { Enabled, Disabled }
+
+pub fn ScriptingMode.default() -> ScriptingMode { .Enabled }
+
+// Execution profile selected by the shell.
+@derive(Copy, Eq)
+pub enum ExecutionProfile { Compatibility, Performance }
+
+pub fn ExecutionProfile.default() -> ExecutionProfile { .Performance }
+
+// Hard anti-DoS ceilings for scripting budgets (#1881).
+pub const HARD_MAX_TOTAL_LOOP_ITERATIONS: u64 = 50_000_000
+pub const HARD_MAX_TASKS: u64 = 200_000
+pub const HARD_MAX_VIRTUAL_TIME_MS: u64 = 60_000
+
+// Real-site defaults (10x the conservative ones, still hard-capped).
+pub const REAL_SITE_MAX_TOTAL_LOOP_ITERATIONS: u64 = 10_000_000
+pub const REAL_SITE_MAX_TASKS: u64 = 50_000
+pub const REAL_SITE_MAX_VIRTUAL_TIME_MS: u64 = 5_000
+pub const REAL_SITE_MAX_SCRIPT_BYTES: u64 = 16 * 1024 * 1024
+
+// Defensive caps and budgets applied by the scripting stage. The oracle has
+// many more fields; the port keeps the ones the webview narrows (NOTES.md).
+@derive(Copy, Eq)
+pub struct ScriptingLimits {
+    pub max_virtual_time_ms: u64
+    pub max_script_bytes: u64
+    pub total_loop_iterations: u64
+    pub max_tasks: u64
+}
+
+pub fn ScriptingLimits.default() -> ScriptingLimits {
+    ScriptingLimits {
+        max_virtual_time_ms: 2_000,
+        max_script_bytes: 4 * 1024 * 1024,
+        total_loop_iterations: 1_000_000,
+        max_tasks: 10_000,
+    }
+}
+
+pub fn ScriptingLimits.for_real_sites() -> ScriptingLimits {
+    ScriptingLimits {
+        max_virtual_time_ms: REAL_SITE_MAX_VIRTUAL_TIME_MS,
+        max_script_bytes: REAL_SITE_MAX_SCRIPT_BYTES,
+        total_loop_iterations: REAL_SITE_MAX_TOTAL_LOOP_ITERATIONS,
+        max_tasks: REAL_SITE_MAX_TASKS,
+    }
+}
+
+// Clamps caller-supplied limits to the hard anti-DoS ceilings.
+pub fn ScriptingLimits.clamped(l: ScriptingLimits) -> ScriptingLimits {
+    ScriptingLimits {
+        max_virtual_time_ms: std.num.min(l.max_virtual_time_ms, HARD_MAX_VIRTUAL_TIME_MS),
+        max_script_bytes: l.max_script_bytes,
+        total_loop_iterations: std.num.min(l.total_loop_iterations, HARD_MAX_TOTAL_LOOP_ITERATIONS),
+        max_tasks: std.num.min(l.max_tasks, HARD_MAX_TASKS),
+    }
+}
+
+// Normalized script sources shared across renders of one URL.
+pub struct ScriptSourceCache {
+    pub entries: Map<str, str>
+    pub hits: u64
+}
+
+pub fn ScriptSourceCache.new() -> ScriptSourceCache {
+    ScriptSourceCache { entries: Map.new<str, str>(), hits: 0 }
+}
+
+pub fn ScriptSourceCache.clear(mut c: ScriptSourceCache) {
+    c.entries = Map.new<str, str>()
+}
+
+pub fn ScriptSourceCache.lookup(c: ScriptSourceCache, url: str) -> Option<str> {
+    c.entries.lookup(url)
+}
+
+pub fn ScriptSourceCache.store(mut c: ScriptSourceCache, url: str, source: str) {
+    c.entries.insert(url, source)
+}
+
+// Configuration for one render pass.
+pub struct RenderOptions {
+    pub viewport: Viewport
+    pub scroll_y: f32
+    pub raster_height: Option<u32>
+    pub no_network: bool
+    pub base_override: Option<str>
+    pub scripting: ScriptingMode
+    pub scripting_limits: ScriptingLimits
+    pub execution_profile: ExecutionProfile
+    pub host_dom_events: Vec<HostDomEvent>
+    pub form_post: Option<(str, Vec<u8>)>
+    pub encode_png: bool
+    pub script_source_cache: Option<ScriptSourceCache>
+}
+
+pub fn RenderOptions.default() -> RenderOptions {
+    RenderOptions {
+        viewport: Viewport.default(),
+        scroll_y: 0.0,
+        raster_height: .None,
+        no_network: false,
+        base_override: .None,
+        scripting: .Enabled,
+        scripting_limits: ScriptingLimits.default(),
+        execution_profile: .Performance,
+        host_dom_events: [],
+        form_post: .None,
+        encode_png: true,
+        script_source_cache: .None,
+    }
+}
+
+// Observable cache counters (the oracle's RenderCache::stats).
+@derive(Copy, Eq)
+pub struct RenderCacheStats {
+    pub css_hits: u64
+    pub css_misses: u64
+    pub layout_hits: u64
+    pub layout_misses: u64
+}
+
+// Per-render cache of parsed CSS and laid-out subtrees. The real cache lives
+// in cruor-render; this contract keeps the counters the webview tests observe.
+pub struct RenderCache {
+    css_hits: u64
+    css_misses: u64
+    layout_hits: u64
+    layout_misses: u64
+}
+
+pub fn RenderCache.new() -> RenderCache {
+    RenderCache { css_hits: 0, css_misses: 0, layout_hits: 0, layout_misses: 0 }
+}
+
+pub fn RenderCache.note_hit(mut c: RenderCache) {
+    c.css_hits += 1
+    c.layout_hits += 1
+}
+
+pub fn RenderCache.note_miss(mut c: RenderCache) {
+    c.css_misses += 1
+    c.layout_misses += 1
+}
+
+pub fn RenderCache.stats(c: RenderCache) -> RenderCacheStats {
+    RenderCacheStats {
+        css_hits: c.css_hits,
+        css_misses: c.css_misses,
+        layout_hits: c.layout_hits,
+        layout_misses: c.layout_misses,
+    }
+}
+
+// Wall-clock breakdown of one render, in nanoseconds (Rust Duration).
+@derive(Copy, Eq)
+pub struct RenderTimings {
+    pub fetch: u64
+    pub styles: u64
+    pub fonts: u64
+    pub scripting: u64
+    pub event_loop: u64
+    pub layout: u64
+    pub paint: u64
+    pub raster: u64
+    pub total: u64
+}
+
+pub fn RenderTimings.zero() -> RenderTimings {
+    RenderTimings {
+        fetch: 0,
+        styles: 0,
+        fonts: 0,
+        scripting: 0,
+        event_loop: 0,
+        layout: 0,
+        paint: 0,
+        raster: 0,
+        total: 0,
+    }
+}
+
+// Nanoseconds as fractional milliseconds, for the probe's `timing.*_ms`.
+pub fn millis_of_ns(ns: u64) -> f64 { ns.to_f64() / 1_000_000.0 }
+
+// One console entry captured during scripting.
+@derive(Eq)
+pub struct ConsoleEntry { pub level: str, pub message: str }
+
+pub fn ConsoleEntry.new(level: str, message: str) -> ConsoleEntry {
+    ConsoleEntry { level: level.clone(), message: message.clone() }
+}
+
+// Observability data of one render.
+@derive(Eq)
+pub struct RenderStats {
+    pub timings: RenderTimings
+    pub scripts_executed: u64
+    pub scripts_skipped: u64
+    pub scripts_failed: u64
+    pub script_bytes: u64
+    pub console_errors: u64
+    pub warnings: Vec<str>
+    pub network: Vec<str>
+    pub console: Vec<ConsoleEntry>
+}
+
+pub fn RenderStats.default() -> RenderStats {
+    RenderStats {
+        timings: RenderTimings.zero(),
+        scripts_executed: 0,
+        scripts_skipped: 0,
+        scripts_failed: 0,
+        script_bytes: 0,
+        console_errors: 0,
+        warnings: [],
+        network: [],
+        console: [],
+    }
+}
+
+// Everything one render produces that the WebView keeps.
+pub struct RenderOutput {
+    pub document: Document
+    pub pixmap: Pixmap
+    pub png: Vec<u8>
+    pub hit_regions: Vec<HitRegion>
+    pub layout: LayoutBox
+    pub document_url: Url
+    pub video_tracks: Vec<RenderedVideoTrack>
+    pub stats: RenderStats
+    pub location_actions: Vec<LocationAction>
+}
+
+pub fn RenderOutput.new(
+    document: Document,
+    pixmap: Pixmap,
+    layout: LayoutBox,
+    document_url: Url,
+) -> RenderOutput {
+    RenderOutput {
+        document,
+        pixmap,
+        png: [],
+        hit_regions: [],
+        layout,
+        document_url,
+        video_tracks: [],
+        stats: RenderStats.default(),
+        location_actions: [],
+    }
+}
+
+// A blank render at `viewport`, used by adapters and tests.
+pub fn RenderOutput.simple(url: str, viewport: Viewport) -> RenderOutput {
+    RenderOutput {
+        document: Document.new(),
+        pixmap: Pixmap.new(viewport.width, viewport.height),
+        png: [],
+        hit_regions: [],
+        layout: LayoutBox.new(Dimensions.new(Rect.ZERO)),
+        document_url: Url.parse(url) ?? Url.empty(),
+        video_tracks: [],
+        stats: RenderStats.default(),
+        location_actions: [],
+    }
+}

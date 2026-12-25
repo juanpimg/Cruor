@@ -1,0 +1,131 @@
+namespace cruor_paint
+
+// Color-only CSS filter application.
+//
+// `crates/paint` calls `cruor_raster::rasterizer::filter_solid_color` from its
+// inline fast path (painter/effects.rs). The raster crate is a sibling lane,
+// so this lane carries the same color-matrix math (Filter Effects 1 §3) to
+// keep the decision port complete and testable standalone.
+
+// A normalized [0, 1] channel back to an 8-bit color channel.
+pub fn clamp_channel(value: f32) -> u8 {
+    (value * 255.0).round().max(0.0).min(255.0).to_u8()
+}
+
+// Relative luminance used by the grayscale filter.
+pub fn luma(color: Color) -> f32 {
+    (0.2126 * color.r.to_f32() + 0.7152 * color.g.to_f32() + 0.0722 * color.b.to_f32()) / 255.0
+}
+
+pub fn mix(a: f32, b: f32, amount: f32) -> f32 { a + (b - a) * amount }
+
+// Whether the filter only changes color/alpha per pixel (no spatial kernel).
+pub fn is_color_filter(filter: FilterFunction) -> bool {
+    match filter {
+        .Blur(_) | .DropShadow { .. } => false,
+        _ => true,
+    }
+}
+
+// Applies one color-only filter to `color`. Spatial filters are no-ops here
+// (the inline fast path never selects them).
+pub fn apply_color_filter(color: Color, filter: FilterFunction) -> Color {
+    let pixel = color
+    match filter {
+        .Brightness(k) => {
+            pixel.r = clamp_channel(pixel.r.to_f32() / 255.0 * k)
+            pixel.g = clamp_channel(pixel.g.to_f32() / 255.0 * k)
+            pixel.b = clamp_channel(pixel.b.to_f32() / 255.0 * k)
+        }
+        .Contrast(k) => {
+            pixel.r = contrast_channel(pixel.r, k)
+            pixel.g = contrast_channel(pixel.g, k)
+            pixel.b = contrast_channel(pixel.b, k)
+        }
+        .Grayscale(amount_raw) => {
+            let amount = amount_raw.max(0.0).min(1.0)
+            let gray = luma(pixel)
+            pixel.r = clamp_channel(mix(pixel.r.to_f32() / 255.0, gray, amount))
+            pixel.g = clamp_channel(mix(pixel.g.to_f32() / 255.0, gray, amount))
+            pixel.b = clamp_channel(mix(pixel.b.to_f32() / 255.0, gray, amount))
+        }
+        .Invert(amount_raw) => {
+            let amount = amount_raw.max(0.0).min(1.0)
+            pixel.r = invert_channel(pixel.r, amount)
+            pixel.g = invert_channel(pixel.g, amount)
+            pixel.b = invert_channel(pixel.b, amount)
+        }
+        .Opacity(amount_raw) => {
+            let amount = amount_raw.max(0.0).min(1.0)
+            pixel.a = (pixel.a.to_f32() * amount).round().max(0.0).min(255.0).to_u8()
+        }
+        .Sepia(amount_raw) => {
+            let amount = amount_raw.max(0.0).min(1.0)
+            let r = pixel.r.to_f32() / 255.0
+            let g = pixel.g.to_f32() / 255.0
+            let b = pixel.b.to_f32() / 255.0
+            let sepia_r = 0.393 * r + 0.769 * g + 0.189 * b
+            let sepia_g = 0.349 * r + 0.686 * g + 0.168 * b
+            let sepia_b = 0.272 * r + 0.534 * g + 0.131 * b
+            pixel.r = clamp_channel(mix(r, sepia_r, amount))
+            pixel.g = clamp_channel(mix(g, sepia_g, amount))
+            pixel.b = clamp_channel(mix(b, sepia_b, amount))
+        }
+        .Saturate(amount_raw) => {
+            let amount = amount_raw.max(0.0)
+            let r = pixel.r.to_f32() / 255.0
+            let g = pixel.g.to_f32() / 255.0
+            let b = pixel.b.to_f32() / 255.0
+            let lum = 0.2126 * r + 0.7152 * g + 0.0722 * b
+            pixel.r = clamp_channel(lum + amount * (r - lum))
+            pixel.g = clamp_channel(lum + amount * (g - lum))
+            pixel.b = clamp_channel(lum + amount * (b - lum))
+        }
+        .HueRotate(degrees) => {
+            let radians = degrees * std.f32.PI / 180.0
+            let cos = radians.cos()
+            let sin = radians.sin()
+            let m00 = 0.213 + cos * 0.787 - sin * 0.213
+            let m01 = 0.715 - cos * 0.715 - sin * 0.715
+            let m02 = 0.072 - cos * 0.072 + sin * 0.928
+            let m10 = 0.213 - cos * 0.213 + sin * 0.143
+            let m11 = 0.715 + cos * 0.285 + sin * 0.140
+            let m12 = 0.072 - cos * 0.072 - sin * 0.283
+            let m20 = 0.213 - cos * 0.213 - sin * 0.787
+            let m21 = 0.715 - cos * 0.715 + sin * 0.715
+            let m22 = 0.072 + cos * 0.928 + sin * 0.072
+            let r = pixel.r.to_f32() / 255.0
+            let g = pixel.g.to_f32() / 255.0
+            let b = pixel.b.to_f32() / 255.0
+            pixel.r = clamp_channel(m00 * r + m01 * g + m02 * b)
+            pixel.g = clamp_channel(m10 * r + m11 * g + m12 * b)
+            pixel.b = clamp_channel(m20 * r + m21 * g + m22 * b)
+        }
+        .Blur(_) | .DropShadow { .. } => {}
+    }
+    pixel
+}
+
+priv fn contrast_channel(channel: u8, k: f32) -> u8 {
+    clamp_channel((channel.to_f32() / 255.0 - 0.5) * k + 0.5)
+}
+
+priv fn invert_channel(channel: u8, amount: f32) -> u8 {
+    let value = channel.to_f32() / 255.0
+    clamp_channel(mix(value, 1.0 - value, amount))
+}
+
+// Applies a chain of filters to a single solid color, capped at
+// MAX_FILTER_FUNCTIONS like the oracle.
+pub fn filter_solid_color(color: Color, filters: [FilterFunction]) -> Color {
+    let result = color
+    let count = if filters.len() < MAX_FILTER_FUNCTIONS {
+        filters.len()
+    } else {
+        MAX_FILTER_FUNCTIONS
+    }
+    for i in 0..count {
+        result = apply_color_filter(result, filters[i])
+    }
+    result
+}

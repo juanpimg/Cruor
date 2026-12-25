@@ -1,0 +1,261 @@
+namespace js
+
+// Property accessors: member get/set/delete, property order and symbol keys.
+// Split from heap.blood to stay under the size cap.
+
+// Property write, in place: arrays grow with `undefined` holes, `length`
+// truncates or extends, data keys are appended when new, and accessor
+// properties call their setter (on the object that owns the accessor, with
+// the original object as `this`).
+pub fn Interp.set_member(mut ix: Interp, base: Value, key: Value, move item: Value) -> () fails { JsError } {
+    match base {
+        .Obj(h) => {
+            let k = ix.key_of(key)
+            if ix.heap[h].tag == .Proxy {
+                ix.proxy_set(h, k, item)?
+                return
+            }
+            if ix.heap[h].tag == .Array {
+                if k == "length" {
+                    let raw = ix.to_number(item)
+                    let n = if std.f64.is_nan(raw) || raw < 0.0 {
+                        0
+                    } else if raw > MAX_ARRAY_LEN.to_f64() {
+                        MAX_ARRAY_LEN
+                    } else {
+                        raw.to_u64()
+                    }
+                    if ix.heap[h].items.len() > n {
+                        ix.heap[h].items.truncate(n)
+                    }
+                    while ix.heap[h].items.len() < n {
+                        ix.heap[h].items.push(Value.Undefined)
+                    }
+                    return
+                }
+                match parse_index(k) {
+                    .Some(idx) => {
+                        if idx < MAX_ARRAY_LEN {
+                            while ix.heap[h].items.len() <= idx {
+                                ix.heap[h].items.push(Value.Undefined)
+                            }
+                            ix.heap[h].items[idx] = item
+                        }
+                        return
+                    },
+                    .None => {},
+                }
+            }
+            match ix.own_slot(h, k) {
+                .Some(prop) => {
+                    match prop.setter.clone() {
+                        .Some(s) => {
+                            let args: Vec<Value> = []
+                            args.push(item.clone())
+                            let _ = ix.call(s, Value.Obj(h), args)?
+                            return
+                        },
+                        .None => {},
+                    }
+                    if prop.getter.is_some() {
+                        return
+                    }
+                    for i in 0..ix.heap[h].props.len() {
+                        if ix.heap[h].props[i].key == k {
+                            ix.heap[h].props[i].value = item.clone()
+                            return
+                        }
+                    }
+                    return
+                },
+                .None => {},
+            }
+            let cur = match ix.heap[h].proto {
+                .Some(parent) => parent,
+                .None => {
+                    ix.heap[h].props.push(new_data_prop(k, item))
+                    return
+                },
+            }
+            let depth: u64 = 0
+            while depth < 64 {
+                match ix.own_slot(cur, k) {
+                    .Some(prop) => {
+                        match prop.setter.clone() {
+                            .Some(s) => {
+                                let args: Vec<Value> = []
+                                args.push(item.clone())
+                                let _ = ix.call(s, Value.Obj(h), args)?
+                                return
+                            },
+                            .None => {
+                                if prop.getter.is_some() {
+                                    return
+                                }
+                                break
+                            },
+                        }
+                    },
+                    .None => {},
+                }
+                match ix.heap[cur].proto {
+                    .Some(parent) => cur = parent,
+                    .None => break,
+                }
+                depth += 1
+            }
+            ix.heap[h].props.push(new_data_prop(k, item))
+        },
+        _ => {},
+    }
+}
+
+// Property read by value key. Strings answer `length` and their methods
+// directly; everything else goes through the heap.
+pub fn Interp.get_member(mut ix: Interp, v: Value, key: Value) -> Value fails { JsError } {
+    let k = ix.key_of(key)
+    match v {
+        .Str(s) => string_member(s, k),
+        .Number(_) => number_member(k),
+        .Obj(h) => {
+            if ix.heap[h].tag == .Proxy {
+                ix.proxy_get(h, k)?
+            } else {
+                ix.lookup_prop(h, h, k)?
+            }
+        },
+        // Date.now / Promise.resolve & friends: the constructors are callable
+        // builtins without a property table of their own.
+        .Builtin(b) => {
+            if b == .DateCtor && k == "now" {
+                Value.Builtin(.DateNow)
+            } else if b == .FunctionCtor && k == "prototype" {
+                Value.Obj(FUNCTION_PROTO)
+            } else if b == .SymbolCtor {
+                ix.well_known_symbol(k)
+            } else if b == .ProxyCtor && k == "revocable" {
+                Value.Builtin(.ProxyRevocable)
+            } else if b == .PromiseCtor {
+                if k == "resolve" {
+                    Value.Builtin(.PromiseResolve)
+                } else if k == "reject" {
+                    Value.Builtin(.PromiseReject)
+                } else if k == "all" {
+                    Value.Builtin(.PromiseAll)
+                } else if k == "race" {
+                    Value.Builtin(.PromiseRace)
+                } else {
+                    Value.Undefined
+                }
+            } else {
+                // Builtin functions still inherit Function.prototype
+                // (call/apply/bind/toString).
+                ix.lookup_prop(FUNCTION_PROTO, FUNCTION_PROTO, k)?
+            }
+        },
+        _ => Value.Undefined,
+    }
+}
+
+// `delete obj[key]`: array slots become holes (length is kept), object
+// properties are removed. Always reports success like JavaScript's sloppy mode.
+pub fn Interp.delete_member(mut ix: Interp, base: Value, key: Value) -> Value {
+    match base {
+        .Obj(h) => {
+            let k = ix.key_of(key)
+            if ix.heap[h].tag == .Proxy {
+                match ix.heap[h].proxy_target {
+                    .Some(t) => return ix.delete_member(Value.Obj(t), Value.Str(k)),
+                    .None => return Value.Bool(true),
+                }
+            }
+            if ix.heap[h].tag == .Array {
+                match parse_index(k) {
+                    .Some(idx) => {
+                        if idx < ix.heap[h].items.len() {
+                            ix.heap[h].items[idx] = Value.Undefined
+                        }
+                        return Value.Bool(true)
+                    },
+                    .None => {},
+                }
+            }
+            let kept: Vec<Prop> = []
+            for i in 0..ix.heap[h].props.len() {
+                if ix.heap[h].props[i].key != k {
+                    kept.push(ix.heap[h].props[i].clone())
+                }
+            }
+            ix.heap[h].props = kept
+            Value.Bool(true)
+        },
+        _ => Value.Bool(true),
+    }
+}
+
+// Own property positions in property-key order (ES2023 10.1.11): array
+// indices ascending, then other string keys in insertion order, then symbols.
+pub fn Interp.prop_order(ix: Interp, h: u64) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let max_n: u64 = 0
+    for i in 0..ix.heap[h].props.len() {
+        match parse_index(ix.heap[h].props[i].key.clone()) {
+            .Some(n) => {
+                if n + 1 > max_n { max_n = n + 1 }
+            },
+            .None => {},
+        }
+    }
+    let n: u64 = 0
+    while n < max_n {
+        for i in 0..ix.heap[h].props.len() {
+            match parse_index(ix.heap[h].props[i].key.clone()) {
+                .Some(m) => {
+                    if m == n { out.push(i) }
+                },
+                .None => {},
+            }
+        }
+        n += 1
+    }
+    for i in 0..ix.heap[h].props.len() {
+        let k = ix.heap[h].props[i].key.clone()
+        if !is_symbol_key(k.clone()) && parse_index(k) is .None {
+            out.push(i)
+        }
+    }
+    for i in 0..ix.heap[h].props.len() {
+        if is_symbol_key(ix.heap[h].props[i].key.clone()) { out.push(i) }
+    }
+    out
+}
+
+// Property key of a symbol: a private string no source text can spell, so
+// symbol keys never collide with ordinary ones. Object.keys skips it.
+pub fn symbol_key(h: u64) -> str {
+    let out = "\u{0}symbol:"
+    std.text.push_u64(mut out, h)
+    out
+}
+
+pub fn is_symbol_key(k: str) -> bool {
+    k.starts_with("\u{0}symbol:")
+}
+
+// Keys are strings in JavaScript; objects stringify through ToString.
+pub fn Interp.key_of(ix: Interp, v: Value) -> str {
+    match v {
+        .Obj(h) => {
+            if ix.heap[h].tag == .Symbol {
+                symbol_key(h)
+            } else {
+                ix.to_js_string(Value.Obj(h))
+            }
+        },
+        .Builtin(_) => "function",
+        other => Value.key_string(other),
+    }
+}
+
+// String members: `length` (in UTF-16 code units) plus the method set,
+// returned as builtins that receive the string as `this`.

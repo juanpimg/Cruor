@@ -1,0 +1,443 @@
+namespace cruor_svg
+
+// Stroke decomposition and 4x4 sub-pixel stamping. Ported from
+// crates/svg/src/raster/stroke.rs.
+
+// Stroke parameters shared by every stamped piece.
+pub struct StrokeStyle {
+    pub width: f32,
+    pub cap: LineCap,
+    pub join: LineJoin,
+    pub miter_limit: f32,
+}
+
+// Stamps the stroke outline of a flattened polyline into the coverage buffer.
+pub fn stamp_stroke(
+    subpaths: Vec<SubPath>,
+    style: StrokeStyle,
+    canvas_width: u64,
+    canvas_height: u64,
+    mut coverage: Vec<f32>,
+) {
+    let width = style.width
+    let cap = style.cap
+    let join = style.join
+    let miter_limit = style.miter_limit
+    let half = width * 0.5
+    if half <= 0.0 || !half.is_finite() {
+        return
+    }
+    for subpath_index in 0..subpaths.len() {
+        let points: Vec<(f32, f32)> = subpaths[subpath_index].points.clone()
+        let closed = subpaths[subpath_index].closed
+        if closed && points.len() > 1 && points[0] == points[points.len() - 1] {
+            points.pop()
+        }
+        if points.len() < 2 {
+            continue
+        }
+        let segment_count = if closed { points.len() } else { points.len() - 1 }
+        // Segment bodies.
+        for index in 0..segment_count {
+            let a = points[index]
+            let b = points[(index + 1) % points.len()]
+            let start_point = a
+            let end_point = b
+            if cap == LineCap.Square && !closed {
+                match direction(a, b) {
+                    .Some(dir) => {
+                        let extend = (dir.0 * half, dir.1 * half)
+                        let is_first = index == 0
+                        let is_last = index + 1 == segment_count
+                        if is_first {
+                            start_point = (a.0 - extend.0, a.1 - extend.1)
+                        }
+                        if is_last {
+                            end_point = (b.0 + extend.0, b.1 + extend.1)
+                        }
+                    }
+                    .None => {}
+                }
+            }
+            match direction(start_point, end_point) {
+                .Some(dir) => {
+                    let normal = (0.0 - dir.1 * half, dir.0 * half)
+                    let quad: Vec<(f32, f32)> = [
+                        (start_point.0 + normal.0, start_point.1 + normal.1),
+                        (end_point.0 + normal.0, end_point.1 + normal.1),
+                        (end_point.0 - normal.0, end_point.1 - normal.1),
+                        (start_point.0 - normal.0, start_point.1 - normal.1),
+                    ]
+                    stamp_polygon(quad, canvas_width, canvas_height, mut coverage)
+                }
+                .None => {}
+            }
+        }
+        // Joins.
+        let join_count = if closed {
+            points.len()
+        } else {
+            sat_sub(points.len(), 2)
+        }
+        for index in 0..join_count {
+            let previous = points[index]
+            let vertex = points[(index + 1) % points.len()]
+            let next = points[(index + 2) % points.len()]
+            stamp_join(
+                previous,
+                vertex,
+                next,
+                half,
+                join,
+                miter_limit,
+                canvas_width,
+                canvas_height,
+                mut coverage,
+            )
+        }
+        // Caps on open paths (square caps are already part of the end quads).
+        if !closed && cap == LineCap.Round {
+            stamp_disc(points[0], half, canvas_width, canvas_height, mut coverage)
+            stamp_disc(points[points.len() - 1], half, canvas_width, canvas_height, mut coverage)
+        }
+    }
+}
+
+// Unit direction from `a` to `b`, or None for a degenerate segment.
+fn direction(a: (f32, f32), b: (f32, f32)) -> Option<(f32, f32)> {
+    let dx = b.0 - a.0
+    let dy = b.1 - a.1
+    let length = sqrt_f32(dx * dx + dy * dy)
+    if length > 1e-6 && length.is_finite() {
+        .Some((dx / length, dy / length))
+    } else {
+        .None
+    }
+}
+
+// Stamps one line join (both sides) at `vertex`.
+fn stamp_join(
+    previous: (f32, f32),
+    vertex: (f32, f32),
+    next: (f32, f32),
+    half: f32,
+    join: LineJoin,
+    miter_limit: f32,
+    width: u64,
+    height: u64,
+    mut coverage: Vec<f32>,
+) {
+    let d0 = match direction(previous, vertex) {
+        .Some(dir) => dir,
+        .None => return,
+    }
+    let d1 = match direction(vertex, next) {
+        .Some(dir) => dir,
+        .None => return,
+    }
+    match join {
+        .Round => stamp_disc(vertex, half, width, height, mut coverage),
+        .Bevel => {
+            let sides: Vec<f32> = [1.0, -1.0]
+            for i in 0..sides.len() {
+                let side = sides[i]
+                let n0 = (0.0 - d0.1 * half * side, d0.0 * half * side)
+                let n1 = (0.0 - d1.1 * half * side, d1.0 * half * side)
+                let triangle: Vec<(f32, f32)> = [
+                    vertex,
+                    (vertex.0 + n0.0, vertex.1 + n0.1),
+                    (vertex.0 + n1.0, vertex.1 + n1.1),
+                ]
+                stamp_polygon(triangle, width, height, mut coverage)
+            }
+        }
+        .Miter => {
+            let cross = d0.0 * d1.1 - d0.1 * d1.0
+            if f32_abs(cross) < 1e-6 {
+                return
+            }
+            let sides: Vec<f32> = [1.0, -1.0]
+            for i in 0..sides.len() {
+                let side = sides[i]
+                let n0 = (0.0 - d0.1 * side, d0.0 * side)
+                let n1 = (0.0 - d1.1 * side, d1.0 * side)
+                // Intersect v + n0*t with v + n1*u (unit normals at `half`).
+                let denominator = n0.0 * n1.1 - n0.1 * n1.0
+                let tip: Option<(f32, f32)> = if f32_abs(denominator) < 1e-6 {
+                    .None
+                } else {
+                    let tt = ((n1.0 - n0.0) * n1.1 - (n1.1 - n0.1) * n1.0) / denominator
+                    let distance = hypot_f32(tt * n0.0, tt * n0.1)
+                    if distance <= miter_limit * half {
+                        .Some((vertex.0 + tt * n0.0 * half, vertex.1 + tt * n0.1 * half))
+                    } else {
+                        .None
+                    }
+                }
+                match tip {
+                    .Some(tip_point) => {
+                        let quad: Vec<(f32, f32)> = [
+                            vertex,
+                            (vertex.0 + n0.0 * half, vertex.1 + n0.1 * half),
+                            tip_point,
+                            (vertex.0 + n1.0 * half, vertex.1 + n1.1 * half),
+                        ]
+                        stamp_polygon(quad, width, height, mut coverage)
+                    }
+                    .None => {
+                        let triangle: Vec<(f32, f32)> = [
+                            vertex,
+                            (vertex.0 + n0.0 * half, vertex.1 + n0.1 * half),
+                            (vertex.0 + n1.0 * half, vertex.1 + n1.1 * half),
+                        ]
+                        stamp_polygon(triangle, width, height, mut coverage)
+                    }
+                }
+            }
+        }
+    }
+}
+
+// Adds one sub-row's inside-sample counts for [l, r) (or [l, r] when
+// `right_inclusive`) into per-pixel counts.
+fn accumulate_interval(
+    mut counts: Vec<u32>,
+    first_x: u64,
+    l: f32,
+    r: f32,
+    right_inclusive: bool,
+) {
+    let step = 1.0 / STAMP_SAMPLES.to_f32()
+    let first = max_u64(l.floor().to_u64(), first_x)
+    let last = min_u64(r.ceil().to_u64(), first_x + counts.len())
+    for px in first..last {
+        let base = px - first_x
+        let sample0 = px.to_f32() + 0.5 * step
+        let sample_last = px.to_f32() + (STAMP_SAMPLES.to_f32() - 0.5) * step
+        let inside_last = if right_inclusive { sample_last <= r } else { sample_last < r }
+        if sample0 >= l && inside_last {
+            counts[base] += STAMP_SAMPLES
+            continue
+        }
+        for k in 0..STAMP_SAMPLES {
+            let sx = px.to_f32() + (k.to_f32() + 0.5) * step
+            let inside = if right_inclusive { sx <= r } else { sx < r }
+            if sx >= l && inside {
+                counts[base] += 1
+            }
+        }
+    }
+}
+
+// Whether `points` form a convex polygon (collinear vertices allowed).
+fn polygon_is_convex(points: Vec<(f32, f32)>) -> bool {
+    let n = points.len()
+    let sign = 0i32
+    for i in 0..n {
+        let a = points[i]
+        let b = points[(i + 1) % n]
+        let c = points[(i + 2) % n]
+        let cross = (b.0 - a.0) * (c.1 - b.1) - (b.1 - a.1) * (c.0 - b.0)
+        if cross > 0.0 {
+            if sign < 0 {
+                return false
+            }
+            sign = 1
+        } else if cross < 0.0 {
+            if sign > 0 {
+                return false
+            }
+            sign = -1
+        }
+    }
+    true
+}
+
+// Flushes one pixel row of accumulated sample counts into `coverage`
+// (union by max, as the per-sample stamp did).
+fn flush_stamp_row(
+    counts: Vec<u32>,
+    first_x: u64,
+    pixel_y: u64,
+    width: u64,
+    mut coverage: Vec<f32>,
+) {
+    let base = pixel_y * width + first_x
+    let divisor = (STAMP_SAMPLES * STAMP_SAMPLES).to_f32()
+    for offset in 0..counts.len() {
+        let count = counts[offset]
+        if count > 0 {
+            let value = count.to_f32() / divisor
+            let index = base + offset
+            if value > coverage[index] {
+                coverage[index] = value
+            }
+        }
+    }
+}
+
+// Stamps a convex polygon with 4x4 supersampling, unioned with max, via
+// scanline intervals. Non-convex inputs fall back to the per-sample point test.
+pub fn stamp_polygon(
+    points: Vec<(f32, f32)>,
+    width: u64,
+    height: u64,
+    mut coverage: Vec<f32>,
+) {
+    if points.len() < 3 {
+        return
+    }
+    let min_x = f32_infinity()
+    let min_y = f32_infinity()
+    let max_x = f32_neg_infinity()
+    let max_y = f32_neg_infinity()
+    for i in 0..points.len() {
+        let point = points[i]
+        if !point.0.is_finite() || !point.1.is_finite() {
+            return
+        }
+        min_x = f32_min(min_x, point.0)
+        min_y = f32_min(min_y, point.1)
+        max_x = f32_max(max_x, point.0)
+        max_y = f32_max(max_y, point.1)
+    }
+    let first_x = min_u64(f32_max(min_x, 0.0).floor().to_u64(), width)
+    // A finite coordinate above u64::MAX saturates on the cast; the following
+    // +1 would then overflow, so saturate.
+    let last_x = min_u64(sat_add(f32_max(max_x, 0.0).ceil().to_u64(), 1), width)
+    let first_y = min_u64(f32_max(min_y, 0.0).floor().to_u64(), height)
+    let last_y = min_u64(sat_add(f32_max(max_y, 0.0).ceil().to_u64(), 1), height)
+    if first_x >= last_x || first_y >= last_y {
+        return
+    }
+    if !polygon_is_convex(points) {
+        stamp_polygon_samples(points, first_x, last_x, first_y, last_y, width, mut coverage)
+        return
+    }
+    let counts: Vec<u32> = Vec.filled(last_x - first_x, 0u32)
+    let count = points.len()
+    for pixel_y in first_y..last_y {
+        for i in 0..counts.len() {
+            counts[i] = 0
+        }
+        for sub_y in 0..STAMP_SAMPLES {
+            let y = pixel_y.to_f32() + (sub_y.to_f32() + 0.5) / STAMP_SAMPLES.to_f32()
+            // Crossings of the horizontal line at y, same half-open edge rule
+            // as point_in_polygon; a convex polygon yields 0 or 2.
+            let crossings: [f32; 2] = [0.0; 2]
+            let n_cross = 0
+            let previous = count - 1
+            for current in 0..count {
+                let (xi, yi) = points[current]
+                let (xj, yj) = points[previous]
+                if (yi > y) != (yj > y) {
+                    let tt = (y - yi) / (yj - yi)
+                    if n_cross < 2 {
+                        crossings[n_cross] = xi + tt * (xj - xi)
+                    }
+                    n_cross += 1
+                }
+                previous = current
+            }
+            if n_cross != 2 {
+                continue
+            }
+            let left = f32_min(crossings[0], crossings[1])
+            let right = f32_max(crossings[0], crossings[1])
+            accumulate_interval(mut counts, first_x, left, right, false)
+        }
+        flush_stamp_row(counts, first_x, pixel_y, width, mut coverage)
+    }
+}
+
+// Per-sample point-test stamping (fallback for non-convex polygons).
+fn stamp_polygon_samples(
+    points: Vec<(f32, f32)>,
+    first_x: u64,
+    last_x: u64,
+    first_y: u64,
+    last_y: u64,
+    width: u64,
+    mut coverage: Vec<f32>,
+) {
+    let samples = (STAMP_SAMPLES * STAMP_SAMPLES).to_f32()
+    for pixel_y in first_y..last_y {
+        for pixel_x in first_x..last_x {
+            let inside = 0u32
+            for sub_y in 0..STAMP_SAMPLES {
+                let y = pixel_y.to_f32() + (sub_y.to_f32() + 0.5) / STAMP_SAMPLES.to_f32()
+                for sub_x in 0..STAMP_SAMPLES {
+                    let x = pixel_x.to_f32() + (sub_x.to_f32() + 0.5) / STAMP_SAMPLES.to_f32()
+                    if point_in_polygon(points, x, y) {
+                        inside += 1
+                    }
+                }
+            }
+            if inside > 0 {
+                let index = pixel_y * width + pixel_x
+                let value = inside.to_f32() / samples
+                if value > coverage[index] {
+                    coverage[index] = value
+                }
+            }
+        }
+    }
+}
+
+// Stamps a filled disc with 4x4 supersampling, unioned with max.
+pub fn stamp_disc(
+    center: (f32, f32),
+    radius: f32,
+    width: u64,
+    height: u64,
+    mut coverage: Vec<f32>,
+) {
+    if radius <= 0.0 || !radius.is_finite() {
+        return
+    }
+    let first_x = min_u64(f32_max(center.0 - radius, 0.0).floor().to_u64(), width)
+    let last_x = min_u64(sat_add(f32_max(center.0 + radius, 0.0).ceil().to_u64(), 1), width)
+    let first_y = min_u64(f32_max(center.1 - radius, 0.0).floor().to_u64(), height)
+    let last_y = min_u64(sat_add(f32_max(center.1 + radius, 0.0).ceil().to_u64(), 1), height)
+    if first_x >= last_x || first_y >= last_y {
+        return
+    }
+    let counts: Vec<u32> = Vec.filled(last_x - first_x, 0u32)
+    let radius_squared = radius * radius
+    for pixel_y in first_y..last_y {
+        for i in 0..counts.len() {
+            counts[i] = 0
+        }
+        for sub_y in 0..STAMP_SAMPLES {
+            let y = pixel_y.to_f32() + (sub_y.to_f32() + 0.5) / STAMP_SAMPLES.to_f32()
+            let dy = y - center.1
+            let h_squared = radius_squared - dy * dy
+            if h_squared < 0.0 {
+                continue
+            }
+            let h = sqrt_f32(h_squared)
+            accumulate_interval(mut counts, first_x, center.0 - h, center.0 + h, true)
+        }
+        flush_stamp_row(counts, first_x, pixel_y, width, mut coverage)
+    }
+}
+
+// Even-odd point-in-polygon test (stroke primitive stamping).
+fn point_in_polygon(points: Vec<(f32, f32)>, x: f32, y: f32) -> bool {
+    let inside = false
+    let count = points.len()
+    let previous = count - 1
+    for current in 0..count {
+        let (xi, yi) = points[current]
+        let (xj, yj) = points[previous]
+        if (yi > y) != (yj > y) {
+            let tt = (y - yi) / (yj - yi)
+            let crossing = xi + tt * (xj - xi)
+            if x < crossing {
+                inside = !inside
+            }
+        }
+        previous = current
+    }
+    inside
+}

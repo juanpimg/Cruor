@@ -1,0 +1,306 @@
+namespace cruor_css
+
+// Background image/repeat/size/position/attachment value types.
+// Ported from crates/css/src/properties/values/background.rs.
+//
+// Blood redesign: `Option<Arc<Gradient>>` becomes `Option<Gradient>`: the
+// engine never shares the gradient across threads (Arc was only a cheap
+// clone), and Blood's Gradient is an ordinary value.
+
+// Per-axis CSS `background-repeat` style (CSS Backgrounds 3 section 2.3).
+@derive(Copy, Eq)
+pub enum BackgroundRepeatAxis {
+    // Tile repeatedly on this axis (initial value).
+    Repeat,
+    // Do not tile on this axis.
+    NoRepeat,
+    // Distribute tiles with equal gaps (parsed; paint treats it as Repeat).
+    Space,
+    // Scale the tile so a whole number of tiles fits (paint treats it as Repeat).
+    Round,
+}
+
+pub fn BackgroundRepeatAxis.default() -> BackgroundRepeatAxis { .Repeat }
+
+// Parses one axis keyword.
+pub fn BackgroundRepeatAxis.parse(value: str) -> Option<BackgroundRepeatAxis> {
+    let lower = to_ascii_lowercase(value.trim())
+    match lower {
+        "repeat" => .Some(.Repeat),
+        "no-repeat" => .Some(.NoRepeat),
+        "space" => .Some(.Space),
+        "round" => .Some(.Round),
+        _ => .None,
+    }
+}
+
+// Computed `background-repeat`: one style per axis.
+@derive(Copy, Eq)
+pub struct BackgroundRepeat {
+    // Repetition on the horizontal axis.
+    pub x: BackgroundRepeatAxis,
+    // Repetition on the vertical axis.
+    pub y: BackgroundRepeatAxis,
+}
+
+// `repeat` on both axes (the CSS initial value).
+pub fn BackgroundRepeat.repeat() -> BackgroundRepeat {
+    BackgroundRepeat { x: .Repeat, y: .Repeat }
+}
+
+// `no-repeat` on both axes.
+pub fn BackgroundRepeat.no_repeat() -> BackgroundRepeat {
+    BackgroundRepeat { x: .NoRepeat, y: .NoRepeat }
+}
+
+pub fn BackgroundRepeat.default() -> BackgroundRepeat {
+    BackgroundRepeat.repeat()
+}
+
+// Parses `repeat`, `repeat-x`, `repeat-y`, `no-repeat`, `space`, `round` or
+// the two-value form.
+pub fn BackgroundRepeat.parse(value: str) -> Option<BackgroundRepeat> {
+    let components = split_components(value)
+    if components.len() == 1 {
+        let lower = to_ascii_lowercase(components[0].trim())
+        if lower == "repeat-x" {
+            .Some(BackgroundRepeat { x: .Repeat, y: .NoRepeat })
+        } else if lower == "repeat-y" {
+            .Some(BackgroundRepeat { x: .NoRepeat, y: .Repeat })
+        } else {
+            let axis = BackgroundRepeatAxis.parse(lower)?
+            .Some(BackgroundRepeat { x: axis, y: axis })
+        }
+    } else if components.len() == 2 {
+        .Some(BackgroundRepeat {
+            x: BackgroundRepeatAxis.parse(components[0].clone())?,
+            y: BackgroundRepeatAxis.parse(components[1].clone())?,
+        })
+    } else {
+        .None
+    }
+}
+
+// Computed `background-size` (CSS Backgrounds 3 section 2.4).
+pub enum BackgroundSize {
+    // Both axes use the image's intrinsic size (initial `auto`).
+    Auto,
+    // Scale to cover the positioning area, preserving the aspect ratio.
+    Cover,
+    // Scale to fit inside the positioning area, preserving the aspect ratio.
+    Contain,
+    // Explicit `(width, height)`; `Length.Auto` keeps that axis proportional.
+    Explicit(Length, Length),
+}
+
+pub fn BackgroundSize.default() -> BackgroundSize { .Auto }
+
+fn parse_size_component(component: str, font_size: f32, root_font_size: f32) -> Option<Length> {
+    let lower = to_ascii_lowercase(component.trim())
+    if lower == "auto" {
+        return .Some(.Auto)
+    }
+    if lower == "cover" || lower == "contain" {
+        return .None
+    }
+    let length = Length.parse(component, font_size, root_font_size)?
+    match length {
+        .Percent(pct) => if pct < 0.0 { .None } else { .Some(length) },
+        .Px(px) => if px < 0.0 { .None } else { .Some(length) },
+        .Auto => .Some(length),
+    }
+}
+
+// Parses `auto`, `cover`, `contain`, one length (both axes) or two values.
+pub fn BackgroundSize.parse(value: str, font_size: f32, root_font_size: f32) -> Option<BackgroundSize> {
+    let components = split_components(value)
+    if components.len() == 1 {
+        let lower = to_ascii_lowercase(components[0].trim())
+        if lower == "auto" {
+            .Some(.Auto)
+        } else if lower == "cover" {
+            .Some(.Cover)
+        } else if lower == "contain" {
+            .Some(.Contain)
+        } else {
+            let length = Length.parse(components[0].clone(), font_size, root_font_size)?
+            .Some(.Explicit(length, length))
+        }
+    } else if components.len() == 2 {
+        .Some(.Explicit(
+            parse_size_component(components[0].clone(), font_size, root_font_size)?,
+            parse_size_component(components[1].clone(), font_size, root_font_size)?,
+        ))
+    } else {
+        .None
+    }
+}
+
+// Computed `background-position` per axis (CSS Backgrounds 3 section 2.5).
+@derive(Copy)
+pub struct BackgroundPosition {
+    // Horizontal position within the positioning area.
+    pub x: Length,
+    // Vertical position within the positioning area.
+    pub y: Length,
+}
+
+// `0% 0%` (the CSS initial value).
+pub fn BackgroundPosition.zero() -> BackgroundPosition {
+    BackgroundPosition { x: .Percent(0.0), y: .Percent(0.0) }
+}
+
+pub fn BackgroundPosition.default() -> BackgroundPosition {
+    BackgroundPosition.zero()
+}
+
+// Parses one or two `<position>` components; invalid combinations (two
+// horizontal or two vertical keywords) are rejected.
+pub fn BackgroundPosition.parse(value: str, font_size: f32, root_font_size: f32) -> Option<BackgroundPosition> {
+    let components = split_components(value)
+    let x: Option<Length> = .None
+    let y: Option<Length> = .None
+    // Track which axis a keyword already claimed: two horizontal or two
+    // vertical keywords are invalid even though the slots are still free.
+    let x_keyword = false
+    let y_keyword = false
+    let take = if components.len() < 2 { components.len() } else { 2 }
+    for index in 0..take {
+        let component = components[index].clone()
+        let lower = to_ascii_lowercase(component.trim())
+        if lower == "left" || lower == "right" {
+            if x.is_some() {
+                return .None
+            }
+            x = .Some(.Percent(if eq_ignore_ascii_case(component, "right") { 100.0 } else { 0.0 }))
+            x_keyword = true
+        } else if lower == "top" || lower == "bottom" {
+            if y.is_some() {
+                return .None
+            }
+            y = .Some(.Percent(if eq_ignore_ascii_case(component, "bottom") { 100.0 } else { 0.0 }))
+            y_keyword = true
+        } else if lower == "center" {
+            if x.is_none() {
+                x = .Some(.Percent(50.0))
+                x_keyword = true
+            } else if y.is_none() {
+                y = .Some(.Percent(50.0))
+                y_keyword = true
+            } else if !(x_keyword && y_keyword) {
+                return .None
+            }
+        } else {
+            let length = Length.parse(component, font_size, root_font_size)?
+            if length is .Auto {
+                return .None
+            }
+            // Lengths/percentages fill the first free axis (x first).
+            if x.is_none() {
+                x = .Some(length)
+            } else if y.is_none() {
+                y = .Some(length)
+            } else {
+                return .None
+            }
+        }
+    }
+    if components.is_empty() || components.len() > 2 {
+        return .None
+    }
+    .Some(BackgroundPosition {
+        x: match x { .Some(v) => v, .None => .Percent(50.0) },
+        y: match y { .Some(v) => v, .None => .Percent(50.0) },
+    })
+}
+
+// Computed `background-origin` (CSS Backgrounds 3 section 2.7).
+@derive(Copy, Eq)
+pub enum BackgroundOrigin {
+    BorderBox,
+    PaddingBox,
+    ContentBox,
+}
+
+pub fn BackgroundOrigin.default() -> BackgroundOrigin { .PaddingBox }
+
+pub fn BackgroundOrigin.parse(value: str) -> Option<BackgroundOrigin> {
+    let lower = to_ascii_lowercase(value.trim())
+    match lower {
+        "border-box" => .Some(.BorderBox),
+        "padding-box" => .Some(.PaddingBox),
+        "content-box" => .Some(.ContentBox),
+        _ => .None,
+    }
+}
+
+// Computed `background-clip` (CSS Backgrounds 3 section 2.7).
+@derive(Copy, Eq)
+pub enum BackgroundClip {
+    BorderBox,
+    PaddingBox,
+    ContentBox,
+    // `background-clip: text` (parsed; paint falls back to the border box).
+    Text,
+}
+
+pub fn BackgroundClip.default() -> BackgroundClip { .BorderBox }
+
+pub fn BackgroundClip.parse(value: str) -> Option<BackgroundClip> {
+    let lower = to_ascii_lowercase(value.trim())
+    match lower {
+        "border-box" => .Some(.BorderBox),
+        "padding-box" => .Some(.PaddingBox),
+        "content-box" => .Some(.ContentBox),
+        "text" => .Some(.Text),
+        _ => .None,
+    }
+}
+
+// Computed `background-attachment` (CSS Backgrounds 3 section 2.6).
+@derive(Copy, Eq)
+pub enum BackgroundAttachment {
+    Scroll,
+    Fixed,
+}
+
+pub fn BackgroundAttachment.default() -> BackgroundAttachment { .Scroll }
+
+pub fn BackgroundAttachment.parse(value: str) -> Option<BackgroundAttachment> {
+    let lower = to_ascii_lowercase(value.trim())
+    match lower {
+        "scroll" => .Some(.Scroll),
+        "fixed" => .Some(.Fixed),
+        _ => .None,
+    }
+}
+
+// One computed `background-image` layer (CSS Backgrounds 3 section 3.1).
+// Multi-layer backgrounds are stored bottom-to-top; the painter iterates the
+// list in reverse order because CSS lists the top layer first.
+pub struct BackgroundLayer {
+    // `background-image` URL of this layer (raw, unresolved); None for `none`,
+    // gradients and unsupported image types.
+    pub image: Option<str>,
+    // Parsed gradient for this layer, if any.
+    pub gradient: Option<Gradient>,
+    pub repeat: BackgroundRepeat,
+    pub size: BackgroundSize,
+    pub position: BackgroundPosition,
+    pub origin: BackgroundOrigin,
+    pub clip: BackgroundClip,
+    pub attachment: BackgroundAttachment,
+}
+
+pub fn BackgroundLayer.default() -> BackgroundLayer {
+    BackgroundLayer {
+        image: .None,
+        gradient: .None,
+        repeat: BackgroundRepeat.repeat(),
+        size: .Auto,
+        position: BackgroundPosition.zero(),
+        origin: .PaddingBox,
+        clip: .BorderBox,
+        attachment: .Scroll,
+    }
+}

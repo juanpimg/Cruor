@@ -1,0 +1,131 @@
+namespace cruor_fonts
+
+// The ordered fallback chain and its caches.
+// Ported from crates/fonts/src/db/query.rs (fallback_chain) and db.rs
+// (fallback cache key).
+
+// One-entry fallback-chain cache shared by text measurements.
+pub struct LastFallbackChain {
+    pub families: Vec<str>,
+    pub weight: u16,
+    pub style: FontStyle,
+    pub chain: Vec<Font>,
+}
+
+// Cache key of the fallback chain: lowercased families plus weight/style.
+// Rust keys a HashMap with (Vec<String>, u16, u8); the joined string is the
+// same key without relying on Vec hashing.
+pub fn fallback_cache_key(families: [str], weight: u16, style: FontStyle) -> str {
+    let key = ""
+    for family in families {
+        key.push(ascii_lower(family.clone()))
+        key.push("\u{1}")
+    }
+    key.push("\u{2}")
+    std.text.push_u64(mut key, weight.to_u64())
+    key.push("\u{3}")
+    std.text.push_u64(mut key, style_cache_key(style).to_u64())
+    key
+}
+
+pub fn FontDatabase.clear_fallback_glyph_cache(mut db: FontDatabase) {
+    db.fallback_glyph_cache.clear()
+}
+
+// Returns the cached fallback chain for a family list, when one exists.
+pub fn FontDatabase.cached_fallback_chain(
+    db: FontDatabase,
+    families: [str],
+    weight: u16,
+    style: FontStyle,
+) -> Option<Vec<Font>> {
+    db.fallback_cache.lookup(fallback_cache_key(families, weight, style))
+}
+
+// Builds the ordered fallback chain (primary first) for per-glyph fallback.
+pub fn FontDatabase.fallback_chain(
+    mut db: FontDatabase,
+    families: [str],
+    weight: u16,
+    style: FontStyle,
+    primary: Font,
+) -> Vec<Font> {
+    let cache_key = fallback_cache_key(families, weight, style)
+    match db.fallback_cache.lookup(cache_key.clone()) {
+        .Some(cached) => return cached,
+        .None => {}
+    }
+    let chain: Vec<Font> = [primary]
+    // Dedup by the underlying face bytes plus unicode-range, not the
+    // PostScript name: distinct subset faces can share a name (#612).
+    let seen: Set<(u64, u64)> = Set.new()
+    let _ = seen.insert(chain[0].chain_identity())
+    for family in families {
+        let alias_faces = FontDatabase.alias_faces(
+            db.clone(),
+            family.clone(),
+            weight,
+            style,
+            Stretch.Normal,
+        )
+        if alias_faces.is_empty() {
+            let single: [str] = [family.clone()]
+            match FontDatabase.font(db.clone(), single, weight, style, Stretch.Normal) {
+                .Ok(font) => {
+                    if seen.insert(font.chain_identity()) {
+                        chain.push(font)
+                    }
+                }
+                .Err(_) => {}
+            }
+            continue
+        }
+        for (id, unicode_ranges) in alias_faces {
+            match FontDatabase.build_font_with_ranges(db.clone(), id, unicode_ranges) {
+                .Ok(font) => {
+                    if seen.insert(font.chain_identity()) {
+                        chain.push(font)
+                    }
+                }
+                .Err(_) => {}
+            }
+        }
+    }
+    if chain.len() == 1 {
+        let extra: u64 = 0
+        for face in FaceStore.faces(db.store.clone()) {
+            if extra >= MAX_EXTRA_FALLBACKS {
+                break
+            }
+            // Weight distance and style proximity instead of an exact match
+            // (#616); italic and oblique are close cousins.
+            let style_penalty: u32 = if face.style == style {
+                0
+            } else if face.style == FontStyle.Italic && style == FontStyle.Oblique {
+                100
+            } else if face.style == FontStyle.Oblique && style == FontStyle.Italic {
+                100
+            } else {
+                1000
+            }
+            if std.u64.saturating_add(
+                abs_diff_u16(face.weight, weight).to_u64(),
+                style_penalty.to_u64(),
+            ) > 1300 {
+                continue
+            }
+            let ranges = FontDatabase.unicode_ranges_for_face(db.clone(), face.id)
+            match FontDatabase.build_font_with_ranges(db.clone(), face.id, ranges) {
+                .Ok(font) => {
+                    if seen.insert(font.chain_identity()) {
+                        chain.push(font)
+                        extra += 1
+                    }
+                }
+                .Err(_) => {}
+            }
+        }
+    }
+    let _ = db.fallback_cache.insert(cache_key, chain.clone())
+    chain
+}

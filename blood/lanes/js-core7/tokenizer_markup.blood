@@ -1,0 +1,174 @@
+namespace cruor_html
+
+// CDATA section and processing instruction states (§13.2.5.69–§13.2.5.76).
+// Ported from crates/html/src/tokenizer/markup.rs.
+
+// Appends a code point to PI data only if its encoded width fits the byte cap.
+pub fn push_pi_data_bounded(mut data: str, cp: u32, cap: u64) {
+    let ch = cp_to_str(cp)
+    if data.len() + ch.len() <= cap {
+        data.push(ch)
+    }
+}
+
+pub fn Tokenizer.step_markup_states(mut t: Tokenizer) -> bool {
+    match t.state {
+        // 13.2.5.69 CDATA section state
+        .CdataSection => match t.consume_next() {
+            .Some(cp) if cp == 0x5D => t.state = .CdataSectionBracket,
+            .None => {
+                t.record_error(ParseErrorCode.EofInCdata)
+                t.tokens.push(Token.Eof)
+            }
+            .Some(cp) => t.emit_char(cp),
+        },
+
+        // 13.2.5.70 CDATA section bracket state
+        .CdataSectionBracket => match t.consume_next() {
+            .Some(cp) if cp == 0x5D => t.state = .CdataSectionEnd,
+            _ => {
+                t.emit_char(0x5D)
+                t.reconsume = true
+                t.state = .CdataSection
+            }
+        },
+
+        // 13.2.5.71 CDATA section end state
+        .CdataSectionEnd => match t.consume_next() {
+            .Some(cp) if cp == 0x5D => t.emit_char(0x5D),
+            .Some(cp) if cp == 0x3E => t.state = .Data,
+            _ => {
+                t.emit_char(0x5D)
+                t.emit_char(0x5D)
+                t.reconsume = true
+                t.state = .CdataSection
+            }
+        },
+
+        // 13.2.5.72 Processing instruction open state
+        .ProcessingInstructionOpen => match t.consume_next() {
+            .Some(cp) if is_ascii_alpha_cp(cp) || cp == 0x5F => {
+                t.reconsume = true
+                t.state = .ProcessingInstructionTarget
+            }
+            .None => {
+                t.record_error(ParseErrorCode.EofInProcessingInstruction)
+                t.tokens.push(Token.Eof)
+            }
+            .Some(_) => {
+                t.record_error(ParseErrorCode.InvalidFirstCharacterOfProcessingInstructionTarget)
+                t.convert_temp_buffer_to_comment()
+                t.reconsume = true
+                t.state = .BogusComment
+            }
+        },
+
+        // 13.2.5.73 Processing instruction target state
+        .ProcessingInstructionTarget => match t.consume_next() {
+            .Some(cp) if cp == 0x09 || cp == 0x0A || cp == 0x0C || cp == 0x20 || cp == 0x3F
+                || cp == 0x3E =>
+            {
+                let target = ""
+                for i in 0..t.temp_buffer.len() {
+                    target.push(cp_to_str(t.temp_buffer[i]))
+                }
+                if std.text.eq_ignore_ascii_case(target, "xml")
+                    || std.text.eq_ignore_ascii_case(target, "xml-stylesheet")
+                {
+                    t.record_error(ParseErrorCode.DisallowedProcessingInstructionTarget)
+                    t.convert_temp_buffer_to_comment()
+                    t.reconsume = true
+                    t.state = .BogusComment
+                } else {
+                    t.pending_pi_target = target
+                    t.pending_pi_data.clear()
+                    t.pi_data_start = .Some(t.current_position())
+                    t.reconsume = true
+                    t.state = .AfterProcessingInstructionTarget
+                }
+            }
+            .Some(cp) if is_ascii_alnum_cp(cp) || cp == 0x2D || cp == 0x5F => t.push_temp(cp),
+            .None => {
+                t.record_error(ParseErrorCode.EofInProcessingInstruction)
+                t.tokens.push(Token.Eof)
+            }
+            .Some(_) => {
+                t.record_error(ParseErrorCode.InvalidProcessingInstructionTarget)
+                t.convert_temp_buffer_to_comment()
+                t.reconsume = true
+                t.state = .BogusComment
+            }
+        },
+
+        // 13.2.5.74 After processing instruction target state
+        .AfterProcessingInstructionTarget => match t.consume_next() {
+            .Some(cp) if is_ascii_whitespace(cp) => {}
+            _ => {
+                t.reconsume = true
+                t.state = .ProcessingInstructionData
+            }
+        },
+
+        // 13.2.5.75 Processing instruction data state
+        .ProcessingInstructionData => match t.consume_next() {
+            .Some(cp) if cp == 0x3F => t.state = .ProcessingInstructionQuestionable,
+            .Some(cp) if cp == 0x3E => {
+                t.state = .Data
+                t.emit_current_pi()
+            }
+            .None => {
+                t.record_error(ParseErrorCode.EofInProcessingInstruction)
+                t.tokens.push(Token.Eof)
+            }
+            .Some(cp) => push_pi_data_bounded(mut t.pending_pi_data, cp, MAX_PI_DATA_BYTES),
+        },
+
+        // 13.2.5.76 Processing instruction questionable state
+        .ProcessingInstructionQuestionable => match t.consume_next() {
+            .Some(cp) if cp == 0x3E => {
+                t.state = .Data
+                t.emit_current_pi()
+            }
+            .None => {
+                t.record_error(ParseErrorCode.EofInProcessingInstruction)
+                t.tokens.push(Token.Eof)
+            }
+            _ => {
+                push_pi_data_bounded(mut t.pending_pi_data, 0x3F, MAX_PI_DATA_BYTES)
+                t.reconsume = true
+                t.state = .ProcessingInstructionData
+            }
+        },
+        _ => return false,
+    }
+    true
+}
+
+// ---------------------------------------------------------------------------
+// Tests (ports src/tokenizer/markup.rs mod tests).
+// ---------------------------------------------------------------------------
+
+test "tokenizer markup: pi data never overshoots the byte cap" {
+    // #1738: a 4-byte code point at cap-1 must not push the buffer past the cap.
+    let cap = 7
+    let data = "abcd"
+    push_pi_data_bounded(mut data, 0x1F600, cap)
+    assert data.len() <= cap
+    assert data == "abcd"
+    push_pi_data_bounded(mut data, 0x61, cap)
+    assert data == "abcda"
+}
+
+test "tokenizer markup: pi questionable respects max pi data bytes" {
+    let questions = "?".repeat(MAX_PI_DATA_BYTES + 100)
+    let html = "<?pi ${questions}x"
+    let tok = Tokenizer.from_str_input(html, TokenizerConfig.default())
+    let max_len = 0
+    while !tok.at_eof() {
+        tok.step()
+        if tok.pending_pi_data.len() > max_len {
+            max_len = tok.pending_pi_data.len()
+        }
+    }
+    assert max_len <= MAX_PI_DATA_BYTES
+}

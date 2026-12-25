@@ -1,0 +1,258 @@
+namespace cruor_layout
+
+// Intrinsic width collection (CSS 2.2 §10.3.5, CSS Sizing 3 §5).
+// Ported from crates/layout/src/block/intrinsic.rs.
+//
+// Blood redesign (see NOTES.md):
+// - the Rust oracle threads `&mut f32` accumulators; Blood scalars are
+//   values, so `intr_collect` returns the updated `(minimum, maximum)` pair.
+// - the pass memo (`IntrinsicMemo`) is a performance cache only and is not
+//   ported; every probe recomputes.
+// - `box-sizing` is not part of the Blood computed style, so the definite
+//   width contribution is always content-box.
+// - lengths are u64 pixels, like the rest of this lane.
+
+fn intr_max(a: u64, b: u64) -> u64 { if a > b { a } else { b } }
+
+fn intr_horizontal_edges(st: Style) -> u64 {
+    st.margin.horizontal() + st.padding.horizontal() + st.border.horizontal()
+}
+
+fn intr_is_absolutely_positioned(st: Style) -> bool {
+    st.position == .Absolute
+}
+
+// CSS Text 3 §4.1.1: collapsible white space becomes one space (edges are
+// handled separately by the caller). Preformatted text keeps its bytes.
+// The Rust oracle rewrites every whitespace run as one space and keeps the
+// leading/trailing ones; the Blood join through `split_whitespace` also trims
+// the edges (documented in NOTES.md). For max-content that only differs for a
+// text node whose own edges are whitespace, which the contributing-range
+// filter already drops at the box level in the common case.
+fn intr_collapse_whitespace(text: str) -> str {
+    let out = ""
+    let first = true
+    for word in text.split_whitespace() {
+        if !first { out.push(" ") }
+        out.push(word)
+        first = false
+    }
+    out
+}
+
+// Widest word of a collapsed run, in the run's own style.
+fn intr_min_text(text: str, st: Style) -> u64 {
+    if st.white_space == .Pre {
+        return run_width(text, st)
+    }
+    let widest: u64 = 0
+    for word in text.split_whitespace() {
+        let w = run_width(word, st)
+        if w > widest { widest = w }
+    }
+    widest
+}
+
+// The `width` a box contributes to an ancestor's intrinsic width, if
+// definite. Percentages behave as `auto` while intrinsic sizes are computed
+// (CSS Sizing 3 §5.2.1, cyclic percentages).
+fn intr_definite_width(st: Style) -> Option<u64> {
+    if st.width > 0 { return .Some(st.width) }
+    .None
+}
+
+// Indices of the first and last children that contribute to intrinsic
+// widths. An all-whitespace child list yields `(len, 0)`, which skips every
+// index (`i >= len` is false for all `i < len`).
+fn intr_contributing_range(children: Vec<BoxNode>) -> (u64, u64) {
+    let first = children.len()
+    let last: u64 = 0
+    for i in 0..children.len() {
+        if !is_collapsible_whitespace_box(children[i].clone()) {
+            first = i
+            break
+        }
+    }
+    let i = children.len()
+    while i > 0 {
+        i -= 1
+        if !is_collapsible_whitespace_box(children[i].clone()) {
+            last = i
+            break
+        }
+    }
+    (first, last)
+}
+
+fn intr_inline_level(b: BoxNode) -> bool {
+    match b.style {
+        .Some(st) => st.display == .Inline || st.display == .InlineBlock || b.is_inline(),
+        .None => b.is_inline(),
+    }
+}
+
+fn intr_in_flow(b: BoxNode) -> bool {
+    if b.is_float { return false }
+    match b.style {
+        .Some(st) => st.position == .Static || st.position == .Relative,
+        .None => true,
+    }
+}
+
+fn intr_collect(d: Dom, styles: Vec<Style>, b: BoxNode, cb_width: u64, acc: (u64, u64)) -> (u64, u64) {
+    let minimum = acc.0
+    let maximum = acc.1
+    match b.kind {
+        .TextNode => {
+            let st = match b.style {
+                .Some(style) => Style.resolve(style, cb_width),
+                .None => Style.default(),
+            }
+            let pre = st.white_space == .Pre
+            let collapsed = if pre { b.text.clone() } else { intr_collapse_whitespace(b.text) }
+            let max_content = run_width(collapsed, st)
+            let min_content = if st.white_space == .Normal { intr_min_text(collapsed, st) } else { max_content }
+            (intr_max(minimum, min_content), intr_max(maximum, max_content))
+        }
+        .InlineNode => {
+            match b.style {
+                .Some(raw) => {
+                    let st = Style.resolve(raw, cb_width)
+                    let edges = intr_horizontal_edges(st)
+                    let nowrap = st.white_space != .Normal
+                    let inner_min: u64 = 0
+                    let inner_max: u64 = 0
+                    let (first, last) = intr_contributing_range(b.children)
+                    for i in 0..b.children.len() {
+                        if i < first || i > last { continue }
+                        let child = b.children[i].clone()
+                        match child.style {
+                            .Some(cst) => {
+                                if intr_is_absolutely_positioned(cst) { continue }
+                            }
+                            .None => {}
+                        }
+                        let inner = intr_collect(d, styles, child, cb_width, (0, 0))
+                        inner_min = if nowrap { inner_min + inner.0 } else { intr_max(inner_min, inner.0) }
+                        inner_max += inner.1
+                    }
+                    (intr_max(minimum, inner_min + edges), intr_max(maximum, inner_max + edges))
+                }
+                .None => (minimum, maximum),
+            }
+        }
+        .BlockNode => intr_block(d, styles, b, cb_width, acc),
+        .AnonymousBlock => intr_block(d, styles, b, cb_width, acc),
+        .InlineBlock => intr_block(d, styles, b, cb_width, acc),
+        .TableCell => intr_block(d, styles, b, cb_width, acc),
+        .TableCaption => intr_block(d, styles, b, cb_width, acc),
+        .Table => intr_block(d, styles, b, cb_width, acc),
+        .InlineTable => intr_block(d, styles, b, cb_width, acc),
+        .TableRowGroup => intr_block(d, styles, b, cb_width, acc),
+        .TableRow => intr_block(d, styles, b, cb_width, acc),
+        .AnonymousTableRow => intr_block(d, styles, b, cb_width, acc),
+        .AnonymousTableCell => intr_block(d, styles, b, cb_width, acc),
+        .Replaced => {
+            let natural_width = if b.intrinsic_width > 0 { b.intrinsic_width } else { 300 }
+            let natural_height = if b.intrinsic_height > 0 { b.intrinsic_height } else { 150 }
+            let (margins, decoration) = match b.style {
+                .Some(raw) => {
+                    let st = Style.resolve(raw, cb_width)
+                    (st.margin.horizontal(), st.padding.horizontal() + st.border.horizontal())
+                }
+                .None => (0, 0),
+            }
+            let specified_width: Option<u64> = match b.style {
+                .Some(st) => intr_definite_width(st),
+                .None => .None,
+            }
+            let specified_height: Option<u64> = match b.style {
+                .Some(st) => if st.height > 0 { .Some(st.height) } else { .None },
+                .None => .None,
+            }
+            let content_width = match specified_width {
+                .Some(w) => w,
+                .None => match specified_height {
+                    .Some(h) => if natural_height > 0 { h * natural_width / natural_height } else { natural_width },
+                    .None => natural_width,
+                },
+            }
+            let contribution = content_width + margins + decoration
+            (intr_max(minimum, contribution), intr_max(maximum, contribution))
+        }
+        .LineBox => (minimum, maximum),
+        .LineBreak => (minimum, maximum),
+        .TableColumn => (minimum, maximum),
+    }
+}
+
+fn intr_block(d: Dom, styles: Vec<Style>, b: BoxNode, cb_width: u64, acc: (u64, u64)) -> (u64, u64) {
+    let minimum = acc.0
+    let maximum = acc.1
+    match b.style {
+        .Some(raw) => {
+            let st = Style.resolve(raw, cb_width)
+            let edges = intr_horizontal_edges(st)
+            let margins = st.margin.horizontal()
+            let decoration = st.padding.horizontal() + st.border.horizontal()
+            let is_flex_row = st.display == .Flex && st.flex_direction == .Row
+            let inner_min: u64 = 0
+            let inner_max: u64 = 0
+            let flex_items: u64 = 0
+            let (first, last) = intr_contributing_range(b.children)
+            for i in 0..b.children.len() {
+                if i < first || i > last { continue }
+                let child = b.children[i].clone()
+                match child.style {
+                    .Some(cst) => {
+                        if intr_is_absolutely_positioned(cst) { continue }
+                    }
+                    .None => {}
+                }
+                if (b.kind == .Table || b.kind == .InlineTable) && child.kind == .TableCaption {
+                    continue
+                }
+                let inner = intr_collect(d, styles, child, cb_width, (0, 0))
+                if is_flex_row {
+                    flex_items += 1
+                    inner_max += inner.1
+                    inner_min = if st.flex_direction == .Row { inner_min + inner.0 } else { intr_max(inner_min, inner.0) }
+                } else if child.is_float {
+                    inner_min = intr_max(inner_min, inner.0)
+                    inner_max += inner.1
+                } else if intr_inline_level(child) && intr_in_flow(child) {
+                    inner_min = intr_max(inner_min, inner.0)
+                    inner_max += inner.1
+                } else {
+                    inner_min = intr_max(inner_min, inner.0)
+                    inner_max = intr_max(inner_max, inner.1)
+                }
+            }
+            if is_flex_row && flex_items > 1 {
+                let total_gap = st.gap * (flex_items - 1)
+                inner_max += total_gap
+                inner_min += total_gap
+            }
+            let min_out = intr_max(minimum, inner_min + edges)
+            let max_out = intr_max(maximum, inner_max + edges)
+            match intr_definite_width(st) {
+                .Some(specified) => {
+                    let content = specified
+                    if st.max_width > 0 && content > st.max_width { content = st.max_width }
+                    let contribution = content + decoration + margins
+                    min_out = intr_max(min_out, contribution)
+                    max_out = intr_max(max_out, contribution)
+                }
+                .None => {}
+            }
+            (min_out, max_out)
+        }
+        .None => (minimum, maximum),
+    }
+}
+
+// Approximate intrinsic content widths: `(preferred minimum, preferred
+// maximum)`.
+pub fn intrinsic_content_widths(d: Dom, styles: Vec<Style>, b: BoxNode, cb_width: u64) -> (u64, u64) {
+    intr_collect(d, styles, b, cb_width, (0, 0))
+}

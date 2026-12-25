@@ -1,0 +1,86 @@
+namespace cruor
+
+// BMP decoder: uncompressed (BI_RGB) 8-bit palette, 24-bit and 32-bit
+// bitmaps, bottom-up or top-down, with a BITMAPINFOHEADER or the 12-byte
+// core header. RLE compression is out of scope.
+// 32-bit BI_RGB alpha is not standard: it is honoured only when at least
+// one alpha byte is non-zero, otherwise the image is opaque.
+
+priv fn decode_bmp(data: [u8]) -> Image fails { Bad } {
+    if data.len() < 26 { fail Bad { at: 0 } }
+    let offset = le_u32(data, 10)?.to_u64()
+    let dib = le_u32(data, 14)?.to_u64()
+    if dib < 12 { fail Bad { at: 14 } }
+    let width: i64 = 0
+    let height: i64 = 0
+    let bpp: u64 = 0
+    let compression: u64 = 0
+    if dib == 12 {
+        width = le_u16(data, 18)?.to_i64()
+        height = le_u16(data, 20)?.to_i64()
+        bpp = le_u16(data, 24)?.to_u64()
+    } else {
+        width = le_u32(data, 18)?.to_i32().to_i64()
+        height = le_u32(data, 22)?.to_i32().to_i64()
+        bpp = le_u16(data, 28)?.to_u64()
+        compression = le_u32(data, 30)?.to_u64()
+    }
+    if width <= 0 || height == 0 { fail Bad { at: 18 } }
+    if compression != 0 { fail Bad { at: 30 } }
+    if bpp != 8 && bpp != 24 && bpp != 32 { fail Bad { at: 28 } }
+    let w = width.to_u64()
+    let top_down = height < 0
+    let h = if top_down { (-height).to_u64() } else { height.to_u64() }
+    if w * h > MAX_PIXELS { fail Bad { at: 0 } }
+    let row = ((w * bpp + 31) / 32) * 4
+    if offset > data.len() || row * h > data.len() - offset { fail Bad { at: offset } }
+    let pal_at = 14 + dib
+    let entry: u64 = if dib == 12 { 3 } else { 4 }
+    if bpp == 8 && pal_at >= offset { fail Bad { at: pal_at } }
+    let colors = if bpp == 8 { (offset - pal_at) / entry } else { 0 }
+    let use_alpha = false
+    if bpp == 32 {
+        let sy: u64 = 0
+        while sy < h && !use_alpha {
+            let base = offset + sy * row
+            let sx: u64 = 0
+            while sx < w {
+                if data[base + sx * 4 + 3] != 0 { use_alpha = true }
+                sx += 1
+            }
+            sy += 1
+        }
+    }
+    let out: Vec<u8> = Vec.with_capacity(w * h * 4)
+    let y: u64 = 0
+    while y < h {
+        let base = offset + (if top_down { y } else { h - 1 - y }) * row
+        let x: u64 = 0
+        while x < w {
+            if bpp == 24 {
+                let bi = base + x * 3
+                out.push(data[bi + 2])
+                out.push(data[bi + 1])
+                out.push(data[bi])
+                out.push(255)
+            } else if bpp == 32 {
+                let bi = base + x * 4
+                out.push(data[bi + 2])
+                out.push(data[bi + 1])
+                out.push(data[bi])
+                if use_alpha { out.push(data[bi + 3]) } else { out.push(255) }
+            } else {
+                let idx = data[base + x].to_u64()
+                if idx >= colors { fail Bad { at: base + x } }
+                let at = pal_at + idx * entry
+                out.push(data[at + 2])
+                out.push(data[at + 1])
+                out.push(data[at])
+                out.push(255)
+            }
+            x += 1
+        }
+        y += 1
+    }
+    Image { width: w, height: h, pixels: out }
+}

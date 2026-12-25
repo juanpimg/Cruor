@@ -1,0 +1,105 @@
+namespace cruor_raster
+
+// DEFLATE constants and Huffman/length/distance code helpers.
+// Ported from crates/raster/src/deflate/tables.rs.
+//
+// The Rust tables are `const fn`-built arrays baked at compile time. Blood has
+// no const evaluation, so the values are computed on the fly from the same
+// formulas: the emitted bits are identical, only the lookup cost changes
+// (NOTES.md).
+
+// LZ77 window size (RFC 1951: max backward distance 32 768).
+pub const WINDOW_SIZE: u64 = 32_768
+// Minimum match length worth a length/distance pair.
+pub const MIN_MATCH: u64 = 3
+// Maximum match length (RFC 1951 §3.2.5).
+pub const MAX_MATCH: u64 = 258
+// Hash table size for 3-byte prefixes (2^15 buckets).
+pub const HASH_BITS: u32 = 15
+pub const HASH_SIZE: u64 = 32_768
+// Hash chain traversal budget.
+pub const MAX_CHAIN: u64 = 12
+// Greedy "nice length": stop searching at this match length.
+pub const NICE_LENGTH: u64 = 128
+
+// Length bases (RFC 1951 §3.2.5): symbol, extra bits and smallest length.
+const LENGTH_SYMBOLS: [u16; 29] = [
+    257, 258, 259, 260, 261, 262, 263, 264, 265, 266, 267, 268, 269, 270, 271, 272, 273, 274,
+    275, 276, 277, 278, 279, 280, 281, 282, 283, 284, 285,
+]
+const LENGTH_EXTRA: [u32; 29] = [
+    0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3, 4, 4, 4, 4, 5, 5, 5, 5, 0,
+]
+const LENGTH_MIN: [u64; 29] = [
+    3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 15, 17, 19, 23, 27, 31, 35, 43, 51, 59, 67, 83, 99, 115,
+    131, 163, 195, 227, 258,
+]
+
+// Fixed-Huffman literal/length code of a symbol (RFC 1951 §3.2.6), in the
+// canonical MSB-first numbering; `write_huffman` reverses it for the stream.
+pub fn fixed_code_bits(symbol: u64) -> (u32, u32) {
+    if symbol <= 143 {
+        (0x30 + symbol.to_u32(), 8)
+    } else if symbol <= 255 {
+        (0x190 + (symbol - 144).to_u32(), 9)
+    } else if symbol <= 279 {
+        ((symbol - 256).to_u32(), 7)
+    } else {
+        (0xC0 + (symbol - 280).to_u32(), 8)
+    }
+}
+
+// Writes one literal/length symbol with the fixed Huffman table.
+pub fn write_fixed_literal(mut writer: BitWriter, symbol: u16) {
+    let (code, length) = fixed_code_bits(symbol.to_u64())
+    writer.write_huffman(code, length)
+}
+
+// Writes one 5-bit fixed-Huffman distance code (symbol == canonical code).
+pub fn write_fixed_distance(mut writer: BitWriter, symbol: u16) {
+    writer.write_huffman(symbol.to_u32(), 5)
+}
+
+// Length symbol, extra-bit count and extra value for a match length (3..=258).
+pub fn length_code(length: u64) -> (u16, u32, u32) {
+    let index = 0u64
+    let candidate = 0u64
+    while candidate < 29 {
+        if LENGTH_MIN[candidate] <= length {
+            index = candidate
+        }
+        candidate += 1
+    }
+    (LENGTH_SYMBOLS[index], LENGTH_EXTRA[index], (length - LENGTH_MIN[index]).to_u32())
+}
+
+// Distance symbol, extra-bit count and extra value for a distance (1..=32768).
+pub fn distance_code(distance: u64) -> (u16, u32, u32) {
+    let adjusted = distance - 1
+    if adjusted < 4 {
+        return (adjusted.to_u16(), 0, 0)
+    }
+    // category = floor(log2(adjusted)), computed without leading_zeros.
+    let category = 0u64
+    let value = adjusted
+    while value > 1 {
+        value = value >> 1
+        category += 1
+    }
+    let symbol = (2 * category).to_u16() + ((adjusted >> (category - 1)) & 1).to_u16()
+    let extra = category - 1
+    let extra_value = if extra == 0 {
+        0
+    } else {
+        (adjusted & ((1u64 << extra) - 1)).to_u32()
+    }
+    (symbol, extra.to_u32(), extra_value)
+}
+
+// 3-byte rolling hash used by the LZ77 match finder.
+pub fn hash3(data: [u8], position: u64) -> u64 {
+    let a = data[position].to_u64()
+    let b = data[position + 1].to_u64()
+    let c = data[position + 2].to_u64()
+    ((a << 10) ^ (b << 5) ^ c) & (HASH_SIZE - 1)
+}

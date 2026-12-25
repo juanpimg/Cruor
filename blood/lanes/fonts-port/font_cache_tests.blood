@@ -1,0 +1,127 @@
+namespace cruor_fonts
+
+// Ports crates/fonts/src/db/font_cache/tests.rs over the Blood Fs capability
+// (std.sys.MemFs in tests). Real font files are not needed: the index stores
+// metadata only.
+
+fn fcx_face(path: str, families: Vec<(str, u16)>) -> FaceInfo {
+    FaceInfo {
+        id: 0,
+        source: FaceSource.File(path),
+        index: 0,
+        families,
+        post_script_name: "Synthetic-Regular".clone(),
+        style: FontStyle.Normal,
+        weight: 400,
+        stretch: Stretch.Normal,
+        monospaced: false,
+    }
+}
+
+test "default path honours override xdg and home" {
+    assert (default_path(.Some("/tmp/x".clone()), .Some("/xdg".clone()), .Some("/home".clone())) ?? "")
+        == "/tmp/x"
+    assert (default_path(.None, .Some("/xdg".clone()), .Some("/home".clone())) ?? "")
+        == "/xdg/cruor/system-fonts.idx"
+    assert (default_path(.None, .None, .Some("/home".clone())) ?? "")
+        == "/home/.cache/cruor/system-fonts.idx"
+    assert default_path(.None, .None, .None).is_none()
+}
+
+test "round trip preserves faces and rejects a changed tree" {
+    provide { std.sys.MemFs } {
+        let dir = "font-cache-test"
+        std.sys.Fs.make_dir_all(dir.clone())?
+        let roots: Vec<str> = [dir.clone()]
+        let entries: Vec<FontTreeEntry> = [FontTreeEntry.dir(dir.clone())]
+        let families: Vec<(str, u16)> = [("DejaVu Sans".clone(), 0x0409)]
+        let faces: Vec<FaceInfo> = [fcx_face("${dir}/face.ttf", families)]
+        let cache = "${dir}/cache.idx"
+        store(cache.clone(), roots.clone(), faces.clone(), entries.clone())
+
+        let loaded: Vec<FaceInfo> = load(cache.clone(), entries.clone()) ?? []
+        assert loaded.len() == 1
+        assert loaded[0].post_script_name == "Synthetic-Regular"
+        assert loaded[0].families[0].0 == "DejaVu Sans"
+        assert loaded[0].families[0].1 == 0x0409
+        assert loaded[0].weight == 400
+        assert loaded[0].stretch == Stretch.Normal
+        match loaded[0].source {
+            .File(_) => {}
+            .Binary(_) => assert false,
+        }
+
+        // A new file changes the directory fingerprint: the next process rescans.
+        let changed: Vec<FontTreeEntry> = [
+            FontTreeEntry.file("${dir}/new.ttf".clone(), 12, 34),
+            FontTreeEntry.dir(dir.clone()),
+        ]
+        assert load(cache, changed).is_none()
+    }
+}
+
+test "round trip preserves the family language tag" {
+    provide { std.sys.MemFs } {
+        let dir = "font-cache-languages"
+        std.sys.Fs.make_dir_all(dir.clone())?
+        let roots: Vec<str> = [dir.clone()]
+        let entries: Vec<FontTreeEntry> = [FontTreeEntry.dir(dir.clone())]
+        let families: Vec<(str, u16)> = [
+            ("Synthetic Sans".clone(), 0x0409),
+            ("合成ゴシック".clone(), 0x0411),
+            ("Synthetic Untagged".clone(), 0),
+        ]
+        let faces: Vec<FaceInfo> = [fcx_face("${dir}/synthetic.ttf", families.clone())]
+        let cache = "${dir}/cache.idx"
+        store(cache.clone(), roots, faces, entries.clone())
+        let loaded: Vec<FaceInfo> = load(cache, entries) ?? []
+        assert loaded.len() == 1
+        assert loaded[0].families == families
+    }
+}
+
+test "legacy index version is discarded" {
+    provide { std.sys.MemFs } {
+        let entries: Vec<FontTreeEntry> = []
+        std.sys.Fs.write("legacy.idx".clone(), std.bytes.of_str("CRUORFNT1"))?
+        assert load("legacy.idx".clone(), entries).is_none()
+    }
+}
+
+test "corrupt or truncated cache is rejected" {
+    provide { std.sys.MemFs } {
+        let entries: Vec<FontTreeEntry> = []
+        std.sys.Fs.write("corrupt.idx".clone(), std.bytes.of_str("not a cruorfont cache"))?
+        assert load("corrupt.idx".clone(), entries.clone()).is_none()
+        // Correct magic but no payload.
+        std.sys.Fs.write("magic-only.idx".clone(), std.bytes.of_str("CRUORFNT2"))?
+        assert load("magic-only.idx".clone(), entries).is_none()
+    }
+}
+
+test "in-memory faces are not persisted" {
+    provide { std.sys.MemFs } {
+        let dir = "font-cache-binary"
+        std.sys.Fs.make_dir_all(dir.clone())?
+        let entries: Vec<FontTreeEntry> = [FontTreeEntry.dir(dir.clone())]
+        let roots: Vec<str> = [dir.clone()]
+        let families: Vec<(str, u16)> = [("In Memory".clone(), 0x0409)]
+        let bytes: Vec<u8> = [1u8, 2, 3, 4]
+        let faces: Vec<FaceInfo> = [FaceInfo {
+            id: 0,
+            source: FaceSource.Binary(bytes),
+            index: 0,
+            families,
+            post_script_name: "InMemory-Regular".clone(),
+            style: FontStyle.Normal,
+            weight: 400,
+            stretch: Stretch.Normal,
+            monospaced: false,
+        }]
+        let cache = "${dir}/cache.idx"
+        store(cache.clone(), roots, faces, entries.clone())
+        // The writer skips Binary faces, so the file has zero faces and the
+        // reader treats an empty index as a miss.
+        assert load(cache, entries).is_none()
+    }
+}

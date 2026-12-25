@@ -1,0 +1,191 @@
+namespace cruor
+
+// Inline content: tokens, inline element groups and line layout.
+
+// `atom` marks an atomic inline-level box (inline-block): the token is a
+// placeholder and the node is laid out as a block when the line places it.
+pub struct Token { text: str, style: Style, group: u64, dy: i64, extra: u64, atom: u64, node: u64 }
+
+// Bounding rectangle of the text runs of one inline element on one line.
+struct GroupExtent {
+    seen: bool,
+    node: u64,
+    min_x: u64,
+    max_x: u64,
+    min_y: u64,
+    max_y: u64,
+    ids: Vec<u64>,
+}
+// ---------------------------------------------------------------------------
+// Inline content: tokens with collapsed whitespace, inline element groups.
+
+fn push_space(mut tokens: Vec<Token>, style: Style, group: u64) {
+    if tokens.len() > 0 {
+        let last = tokens[tokens.len() - 1].text
+        if last != " " && last != "\n" {
+            tokens.push(Token { text: " ", style, group, dy: 0, extra: 0, atom: NO_BOX, node: NO_BOX })
+        }
+    }
+}
+
+// Tokenizes `text` (owned by DOM node `node`) and stamps that node on every
+// run it produces, so hit-testing can map a laid-out box back to the element.
+fn tokenize_text_at(text: str, style: Style, group: u64, dy: i64, node: u64, mut tokens: Vec<Token>) {
+    let start = tokens.len()
+    tokenize_text_impl(text, style, group, dy, mut tokens)
+    while start < tokens.len() {
+        tokens[start].node = node
+        start += 1
+    }
+}
+
+fn tokenize_text_impl(text: str, style: Style, group: u64, dy: i64, mut tokens: Vec<Token>) {
+    if style.white_space == .Pre {
+        tokenize_pre(text, style, group, dy, mut tokens)
+        return
+    }
+    let flat = text.replace("\r", " ").replace("\n", " ").replace("\t", " ")
+    // text-transform is applied before measurement, so wrapping, run widths
+    // and painting all see the same transformed text.
+    let shown = transform_text(flat, style.text_transform)
+    let pending = false
+    for part in shown.split(" ") {
+        if part.len() == 0 {
+            pending = true
+            continue
+        }
+        if pending {
+            push_space(mut tokens, style, group)
+        }
+        pending = false
+        tokens.push(Token { text: part.clone(), style, group, dy, extra: 0, atom: NO_BOX, node: NO_BOX })
+        // Words are separated by the split delimiter; a following word needs
+        // the space. Trailing whitespace is handled after the loop.
+        pending = true
+    }
+    if pending && shown.ends_with(" ") {
+        push_space(mut tokens, style, group)
+    }
+}
+
+// white-space: pre. Normalises the line endings, then keeps every line verbatim
+// (space runs included) as one token and every newline as a hard break. Tabs
+// expand to four spaces, the same width layout_pre gives them.
+fn tokenize_pre(text: str, style: Style, group: u64, dy: i64, mut tokens: Vec<Token>) {
+    let norm = text.replace("\r\n", "\n").replace("\r", "\n").replace("\t", "    ")
+    let shown = transform_text(norm, style.text_transform)
+    let k: u64 = 0
+    for line in shown.split("\n") {
+        if k > 0 {
+            tokens.push(Token { text: "\n", style, group, dy: 0, extra: 0, atom: NO_BOX, node: NO_BOX })
+        }
+        if line.len() > 0 {
+            tokens.push(Token { text: line.clone(), style, group, dy, extra: 0, atom: NO_BOX, node: NO_BOX })
+        }
+        k += 1
+    }
+}
+
+fn inline_chrome(st: Style) -> bool {
+    st.background.a > 0
+        || st.padding.horizontal() > 0 || st.padding.vertical() > 0
+        || st.border.horizontal() > 0 || st.border.vertical() > 0
+}
+
+// Number of <q> elements on the path to `node`, including itself: 1 for the
+// outermost quote, 2 for one nested inside it, ... CSS `quotes` defaults.
+fn quote_depth(d: Dom, node: u64) -> u64 {
+    let n: u64 = 0
+    let p = node
+    while p != NO_PARENT {
+        if d.kind(p) == .Element && d.tag(p) == "q" {
+            n += 1
+        }
+        p = d.parent(p)
+    }
+    n
+}
+
+fn quote_token(mut tokens: Vec<Token>, open: bool, depth: u64, st: Style, group: u64) {
+    let text = if depth % 2 == 1 {
+        if open { "\u{201C}" } else { "\u{201D}" }
+    } else if open {
+        "\u{2018}"
+    } else {
+        "\u{2019}"
+    }
+    tokens.push(Token { text, style: st, group, dy: 0, extra: 0, atom: NO_BOX, node: NO_BOX })
+}
+
+fn collect_tokens(d: Dom, styles: Vec<Style>, node: u64, group: u64, dy: i64, shrink: bool, cb_width: u64, mut groups: Vec<Style>, mut tokens: Vec<Token>) {
+    collect_tokens_at(d, styles, node, group, dy, shrink, cb_width, mut groups, mut tokens, 0)
+}
+
+fn collect_tokens_at(d: Dom, styles: Vec<Style>, node: u64, group: u64, dy: i64, shrink: bool, cb_width: u64, mut groups: Vec<Style>, mut tokens: Vec<Token>, depth: u64) {
+    if depth >= MAX_DOM_DEPTH { return }
+    let st = Style.resolve(styles[node], cb_width)
+    if d.kind(node) == .Text {
+        let ts = st
+        if shrink {
+            ts.font_size = st.font_size * 13 / 16
+            if ts.font_size < 1 { ts.font_size = 1 }
+        }
+        tokenize_text_at(d.text(node), ts, group, dy, node, mut tokens)
+        return
+    }
+    if d.kind(node) == .Element && d.tag(node) == "br" {
+        tokens.push(Token { text: "\n", style: st, group, dy: 0, extra: 0, atom: NO_BOX, node: NO_BOX })
+        return
+    }
+    // <img> is an atomic inline: one token, laid out by layout_image_atom.
+    if d.kind(node) == .Element && d.tag(node) == "img" {
+        tokens.push(Token { text: "", style: st, group, dy: 0, extra: 0, atom: node, node })
+        return
+    }
+    // Atomic inline-level box: it takes part in the line but its children are
+    // laid out as a block around it, never flattened into the token stream.
+    // Its horizontal margins need no tokens: the atom's advance includes
+    // margin.horizontal and the box is placed at x + margin.left.
+    if d.kind(node) == .Element && st.display == .InlineBlock {
+        tokens.push(Token { text: "", style: st, group, dy: 0, extra: 0, atom: node, node })
+        return
+    }
+    let next_group = group
+    if d.kind(node) == .Element && inline_chrome(st) {
+        next_group = groups.len()
+        groups.push(st)
+    }
+    let next_dy = dy
+    let next_shrink = shrink
+    let is_q = d.kind(node) == .Element && d.tag(node) == "q"
+    let q_depth = if is_q { quote_depth(d, node) } else { 0 }
+    if d.kind(node) == .Element {
+        let tag = d.tag(node)
+        if tag == "sup" {
+            next_dy -= (st.font_size / 3).to_i64()
+            next_shrink = true
+        } else if tag == "sub" {
+            next_dy += (st.font_size / 5).to_i64()
+            next_shrink = true
+        }
+    }
+    // Horizontal margins of inline elements still take space in the line.
+    if d.kind(node) == .Element && !is_block_level(st) && st.margin.left > 0 {
+        tokens.push(Token { text: "", style: st, group, dy: 0, extra: st.margin.left, atom: NO_BOX, node: NO_BOX })
+    }
+    // <q> generates its opening quote as inline content before its children.
+    if is_q {
+        quote_token(mut tokens, true, q_depth, st, next_group)
+    }
+    for i in 0..d.child_count(node) {
+        collect_tokens_at(d, styles, d.child(node, i), next_group, next_dy, next_shrink, cb_width, mut groups, mut tokens, depth + 1)
+    }
+    if is_q {
+        quote_token(mut tokens, false, q_depth, st, next_group)
+    }
+    if d.kind(node) == .Element && !is_block_level(st) && st.margin.right > 0 {
+        tokens.push(Token { text: "", style: st, group, dy: 0, extra: st.margin.right, atom: NO_BOX, node: NO_BOX })
+    }
+}
+
+

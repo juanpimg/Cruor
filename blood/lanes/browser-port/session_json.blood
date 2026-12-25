@@ -1,0 +1,456 @@
+namespace cruor_browser
+
+// Minimal JSON codec used by the session file.
+// Ported from crates/browser/src/session/json.rs.
+//
+// The oracle uses `std` only, so this is a direct port: a recursive-descent
+// parser with a depth cap, UTF-8 scalar decoding and a small value tree.
+// `usize` positions become `u64`.
+
+// Parse/validation error (the oracle returns `String`).
+@derive(Eq)
+pub enum SessionError {
+    Message(str),
+}
+
+pub fn SessionError.describe(e: SessionError) -> str {
+    match e {
+        .Message(message) => message,
+    }
+}
+
+impl std.Show for SessionError {
+    fn show(x: Self, mut s: str) {
+        s.push(SessionError.describe(x))
+    }
+}
+
+fn session_error(message: str) -> SessionError {
+    SessionError.Message(message)
+}
+
+// Appends `value` as a quoted JSON string.
+pub fn json_string(value: str) -> str {
+    let out = "\""
+    for ch in value.chars() {
+        let c: u32 = ch
+        if c == 34 {
+            out.push("\\\"")
+        } else if c == 92 {
+            out.push("\\\\")
+        } else if c == 10 {
+            out.push("\\n")
+        } else if c == 13 {
+            out.push("\\r")
+        } else if c == 9 {
+            out.push("\\t")
+        } else if c < 0x20 {
+            out.push("\\u")
+            push_hex4(mut out, c)
+        } else {
+            std.text.push_scalar(mut out, c)
+        }
+    }
+    out.push("\"")
+    out
+}
+
+// Rust's `format!("{value}")` / `{value:.1}` for the values a session stores.
+// Integral values below 1e9 render with one decimal, like the oracle.
+pub fn json_number(value: f64) -> str {
+    if std.f64.is_nan(value) || std.f64.is_infinite(value) {
+        return "${value}"
+    }
+    if std.f64.trunc(value) == value && value.abs() < 1e9 {
+        let whole = value.to_i64()
+        if whole < 0 {
+            return "${whole}.0"
+        }
+        return "${whole}.0"
+    }
+    "${value}"
+}
+
+// Minimal JSON value used by the session parser.
+pub enum JsonValue {
+    Null,
+    Bool(bool),
+    Number(f64),
+    Str(str),
+    Arr(Vec<JsonValue>),
+    Obj(Vec<(str, JsonValue)>),
+}
+
+pub fn JsonValue.as_u32(v: JsonValue) -> Option<u32> {
+    match v {
+        .Number(number) => {
+            if std.f64.is_nan(number) || std.f64.is_infinite(number) || number < 0.0 {
+                return Option.None
+            }
+            if number >= std.u32.MAX.to_f64() {
+                return Option.Some(std.u32.MAX)
+            }
+            Option.Some(number.to_u32())
+        }
+        _ => Option.None,
+    }
+}
+
+pub fn JsonValue.as_f64(v: JsonValue) -> Option<f64> {
+    match v {
+        .Number(number) => Option.Some(number),
+        _ => Option.None,
+    }
+}
+
+pub fn JsonValue.as_str(v: JsonValue) -> Option<str> {
+    match v {
+        .Str(value) => Option.Some(value),
+        _ => Option.None,
+    }
+}
+
+pub fn JsonValue.as_array(v: JsonValue) -> Option<Vec<JsonValue>> {
+    match v {
+        .Arr(values) => Option.Some(values),
+        _ => Option.None,
+    }
+}
+
+pub fn JsonValue.as_object(v: JsonValue) -> Option<Vec<(str, JsonValue)>> {
+    match v {
+        .Obj(entries) => Option.Some(entries),
+        _ => Option.None,
+    }
+}
+
+// First member named `key` (the oracle's `iter().find`).
+pub fn object_get(entries: Vec<(str, JsonValue)>, key: str) -> Option<JsonValue> {
+    for pair in entries {
+        if pair.0 == key {
+            return Option.Some(pair.1)
+        }
+    }
+    Option.None
+}
+
+// Recursive-descent JSON parser with a depth cap (rejects deeply nested input).
+pub struct JsonParser {
+    src: str,
+    pos: u64,
+    depth: u64,
+}
+
+pub fn JsonParser.new(text: str) -> JsonParser {
+    JsonParser { src: text, pos: 0, depth: 0 }
+}
+
+pub fn JsonParser.parse(mut jp: JsonParser) -> JsonValue fails { SessionError } {
+    jp.skip_whitespace()
+    let value = jp.parse_value()?
+    jp.skip_whitespace()
+    if jp.pos != jp.src.len() {
+        fail session_error("trailing characters after JSON value")
+    }
+    value
+}
+
+pub fn JsonParser.parse_value(mut jp: JsonParser) -> JsonValue fails { SessionError } {
+    if jp.depth > 64 {
+        fail session_error("JSON nesting too deep")
+    }
+    jp.skip_whitespace()
+    let byte = match jp.peek() {
+        .Some(byte) => byte,
+        .None => fail session_error("unexpected end of JSON"),
+    }
+    if byte == 123 {
+        return jp.parse_object()
+    }
+    if byte == 91 {
+        return jp.parse_array()
+    }
+    if byte == 34 {
+        return JsonValue.Str(jp.parse_string()?)
+    }
+    if byte == 116 {
+        jp.expect_literal("true")?
+        return JsonValue.Bool(true)
+    }
+    if byte == 102 {
+        jp.expect_literal("false")?
+        return JsonValue.Bool(false)
+    }
+    if byte == 110 {
+        jp.expect_literal("null")?
+        return JsonValue.Null
+    }
+    if byte == 45 || (byte >= 48 && byte <= 57) {
+        return jp.parse_number()
+    }
+    fail session_error("invalid JSON value")
+}
+
+pub fn JsonParser.parse_object(mut jp: JsonParser) -> JsonValue fails { SessionError } {
+    jp.depth += 1
+    jp.pos += 1 // '{'
+    let entries: Vec<(str, JsonValue)> = []
+    jp.skip_whitespace()
+    if jp.peek() == Option.Some(125) {
+        jp.pos += 1
+        jp.depth -= 1
+        return JsonValue.Obj(entries)
+    }
+    loop {
+        jp.skip_whitespace()
+        let key = jp.parse_string()?
+        jp.skip_whitespace()
+        if jp.next() != Option.Some(58) {
+            fail session_error("expected ':' in JSON object")
+        }
+        let value = jp.parse_value()?
+        entries.push((key, value))
+        jp.skip_whitespace()
+        match jp.next() {
+            .Some(44) => continue,
+            .Some(125) => break,
+            _ => fail session_error("expected ',' or '}' in JSON object"),
+        }
+    }
+    jp.depth -= 1
+    JsonValue.Obj(entries)
+}
+
+pub fn JsonParser.parse_array(mut jp: JsonParser) -> JsonValue fails { SessionError } {
+    jp.depth += 1
+    jp.pos += 1 // '['
+    let values: Vec<JsonValue> = []
+    jp.skip_whitespace()
+    if jp.peek() == Option.Some(93) {
+        jp.pos += 1
+        jp.depth -= 1
+        return JsonValue.Arr(values)
+    }
+    loop {
+        values.push(jp.parse_value()?)
+        jp.skip_whitespace()
+        match jp.next() {
+            .Some(44) => continue,
+            .Some(93) => break,
+            _ => fail session_error("expected ',' or ']' in JSON array"),
+        }
+    }
+    jp.depth -= 1
+    JsonValue.Arr(values)
+}
+
+pub fn JsonParser.parse_string(mut jp: JsonParser) -> str fails { SessionError } {
+    if jp.next() != Option.Some(34) {
+        fail session_error("expected JSON string")
+    }
+    let out = ""
+    loop {
+        let byte = match jp.next() {
+            .Some(byte) => byte,
+            .None => fail session_error("unterminated JSON string"),
+        }
+        if byte == 34 {
+            break
+        }
+        if byte == 92 {
+            let escape = match jp.next() {
+                .Some(escape) => escape,
+                .None => fail session_error("unterminated JSON string"),
+            }
+            if escape == 34 {
+                out.push("\"")
+            } else if escape == 92 {
+                out.push("\\")
+            } else if escape == 47 {
+                out.push("/")
+            } else if escape == 110 {
+                out.push("\n")
+            } else if escape == 114 {
+                out.push("\r")
+            } else if escape == 116 {
+                out.push("\t")
+            } else if escape == 98 {
+                out.push(std.text.from_scalar(8))
+            } else if escape == 102 {
+                out.push(std.text.from_scalar(12))
+            } else if escape == 117 {
+                let hex = jp.take(4)?
+                let code: u64 = try std.num.parse_u64_radix(hex, 16) catch { _ => 0 }
+                if code > 0x10FFFF {
+                    out.push(std.text.from_scalar(0xFFFD))
+                } else if code >= 0xD800 && code <= 0xDFFF {
+                    out.push(std.text.from_scalar(0xFFFD))
+                } else {
+                    out.push(std.text.from_scalar(code.to_u32()))
+                }
+            } else {
+                fail session_error("invalid JSON escape")
+            }
+        } else if byte < 0x20 {
+            fail session_error("control character in JSON string")
+        } else {
+            // Decode the whole UTF-8 scalar: pushing each byte as a `char`
+            // turned every non-ASCII literal into Latin-1 mojibake.
+            let start = jp.pos - 1
+            let width = utf8_width(byte)
+            if width == 0 || start + width > jp.src.len() {
+                fail session_error("invalid UTF-8 in JSON string")
+            }
+            out.push(jp.src[start..start + width])
+            jp.pos = start + width
+        }
+    }
+    out
+}
+
+pub fn JsonParser.parse_number(mut jp: JsonParser) -> JsonValue fails { SessionError } {
+    let start = jp.pos
+    if jp.peek() == Option.Some(45) {
+        jp.pos += 1
+    }
+    while jp.peek() is .Some(byte) {
+        if byte < 48 || byte > 57 {
+            break
+        }
+        jp.pos += 1
+    }
+    if jp.peek() == Option.Some(46) {
+        jp.pos += 1
+        while jp.peek() is .Some(byte) {
+            if byte < 48 || byte > 57 {
+                break
+            }
+            jp.pos += 1
+        }
+    }
+    if jp.peek() is .Some(byte) && (byte == 101 || byte == 69) {
+        jp.pos += 1
+        if jp.peek() is .Some(sign) && (sign == 43 || sign == 45) {
+            jp.pos += 1
+        }
+        while jp.peek() is .Some(digit) {
+            if digit < 48 || digit > 57 {
+                break
+            }
+            jp.pos += 1
+        }
+    }
+    let text = jp.src[start..jp.pos].clone()
+    match (try std.num.parse_f64(text.clone())) {
+        .Ok(number) => JsonValue.Number(number),
+        .Err(_) => fail session_error("invalid JSON number `${text}`"),
+    }
+}
+
+pub fn JsonParser.expect_literal(mut jp: JsonParser, literal: str) fails { SessionError } {
+    if jp.pos + literal.len() > jp.src.len()
+        || jp.src[jp.pos..jp.pos + literal.len()] != literal
+    {
+        fail session_error("expected JSON literal `${literal}`")
+    }
+    jp.pos += literal.len()
+}
+
+pub fn JsonParser.skip_whitespace(mut jp: JsonParser) {
+    while jp.peek() is .Some(byte) {
+        if !(byte == 32 || byte == 9 || byte == 10 || byte == 13 || byte == 12) {
+            break
+        }
+        jp.pos += 1
+    }
+}
+
+pub fn JsonParser.peek(jp: JsonParser) -> Option<u8> {
+    if jp.pos < jp.src.len() {
+        return Option.Some(jp.src.byte(jp.pos))
+    }
+    Option.None
+}
+
+pub fn JsonParser.next(mut jp: JsonParser) -> Option<u8> {
+    let byte = jp.peek()
+    if byte.is_some() {
+        jp.pos += 1
+    }
+    byte
+}
+
+pub fn JsonParser.take(mut jp: JsonParser, count: u64) -> str fails { SessionError } {
+    if jp.pos + count > jp.src.len() {
+        fail truncated_json_error()
+    }
+    let out = jp.src[jp.pos..jp.pos + count].clone()
+    jp.pos += count
+    out
+}
+
+fn truncated_json_error() -> SessionError {
+    SessionError.Message("truncated JSON")
+}
+
+// Length of the UTF-8 scalar starting with `byte` (0 for a continuation/invalid lead).
+pub fn utf8_width(byte: u8) -> u64 {
+    if byte <= 0x7F {
+        1
+    } else if byte >= 0xC2 && byte <= 0xDF {
+        2
+    } else if byte >= 0xE0 && byte <= 0xEF {
+        3
+    } else if byte >= 0xF0 && byte <= 0xF4 {
+        4
+    } else {
+        0
+    }
+}
+
+// Convenience wrapper for tests that only need to know whether the text parses.
+pub fn json_parse(text: str) -> Option<JsonValue> {
+    let parser = JsonParser.new(text)
+    match (try parser.parse()) {
+        .Ok(value) => Option.Some(value),
+        .Err(_) => Option.None,
+    }
+}
+
+test "parser accepts objects arrays strings and numbers" {
+    let value = json_parse("{\"a\":[1,2.5,true,null,\"x\"]}") ?? JsonValue.Null
+    let entries: Vec<(str, JsonValue)> = JsonValue.as_object(value) ?? []
+    let list: Vec<JsonValue> = JsonValue.as_array(object_get(entries, "a") ?? JsonValue.Null) ?? []
+    assert list.len() == 5
+    assert JsonValue.as_u32(list[0].clone()) == Option.Some(1)
+    assert JsonValue.as_f64(list[1].clone()) == Option.Some(2.5)
+    match list[2].clone() {
+        .Bool(flag) => assert flag,
+        _ => assert false,
+    }
+    assert JsonValue.as_str(list[4].clone()) == Option.Some("x")
+}
+
+test "parser rejects trailing garbage and truncation" {
+    assert json_parse("{} trailing").is_none()
+    assert json_parse("{").is_none()
+    assert json_parse("{\"version\":").is_none()
+    assert json_parse("not json").is_none()
+}
+
+test "parser decodes non ascii and four byte scalars" {
+    let value = json_parse("\"café 🚀\"") ?? JsonValue.Null
+    assert JsonValue.as_str(value) == Option.Some("café 🚀")
+}
+
+test "json string escapes quotes backslashes and controls" {
+    let raw = ""
+    raw.push(std.text.from_scalar(1))
+    raw.push(std.text.from_scalar(27))
+    let encoded = json_string("a\"b\\c\n${raw}")
+    assert encoded.contains("\\\"")
+    assert encoded.contains("\\\\")
+    assert encoded.contains("\\n")
+    assert encoded.contains("\\u0001")
+    assert encoded.contains("\\u001b")
+}

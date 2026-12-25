@@ -1,0 +1,397 @@
+namespace cruor_harness
+
+// WPT CSS Syntax fixture extraction and An+B expectations.
+//
+// Ported from crates/test_harness/src/css_harness.rs and
+// css_harness/expanded.rs. The fixtures encode their expectations as JS calls
+// (`testParsing(...)`, `testANB(...)`), so this module decodes those calls from
+// the vendored source. The parts that replay them through Cruor's CSS engine
+// become plans: an engine adapter returns the preprocessed code points or the
+// serialized An+B and `evaluate_*` compares them.
+//
+// Spec: <https://drafts.csswg.org/css-syntax/#the-anb-type> and
+// <https://drafts.csswg.org/css-syntax/#serializing-anb>
+
+// Result of executing one CSS test expectation.
+@derive(Eq)
+pub struct CssTestResult {
+    pub name: str,
+    pub passed: bool,
+    pub expected: str,
+    pub actual: str,
+}
+
+// Parsed An+B pair (cruor_css::AnPlusB in the oracle).
+@derive(Eq)
+pub struct AnPlusB {
+    pub a: i64,
+    pub b: i64,
+}
+
+// One adopted `testANB(input, expected)` assertion.
+pub struct CssAnbPlan {
+    pub file_name: str,
+    pub formula: str,
+    pub expected: str,
+}
+
+// One `testParsing(input, expected)` case (code points).
+pub struct CssPrepCase {
+    pub name: str,
+    pub input_cps: Vec<u32>,
+    pub expected_cps: Vec<u32>,
+}
+
+// One curated anb-parsing case with the engine-independent expectation.
+pub struct CssCuratedAnbPlan {
+    pub name: str,
+    pub formula: str,
+    pub expected: str,
+}
+
+// Reads a vendored WPT fixture from disk; a missing file is a loud error.
+pub fn read_wpt_fixture(wpt_dir: str, file_name: str) -> str needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let path = path_join(wpt_dir, file_name)
+    let text = std.sys.Fs.read_text(path)?
+    text
+}
+
+pub fn skip_js_whitespace(source: str, from: u64) -> u64 {
+    let idx = from
+    while idx < source.len() {
+        let b = source.byte(idx)
+        if b == 32 || b == 9 || b == 10 || b == 13 {
+            idx += 1
+        } else {
+            break
+        }
+    }
+    idx
+}
+
+// Byte value of one hex digit, or U+FFFF when invalid.
+fn css_hex_digit(b: u8) -> u32 {
+    if b >= 48 && b <= 57 {
+        return (b - 48).to_u32()
+    }
+    if b >= 97 && b <= 102 {
+        return (b - 87).to_u32()
+    }
+    if b >= 65 && b <= 70 {
+        return (b - 55).to_u32()
+    }
+    0xFFFF
+}
+
+// Decodes `len` hex digits at byte `start`.
+fn css_hex(source: str, start: u64, len: u64) -> u32 fails { HarnessError } {
+    if start + len > source.len() {
+        fail HarnessError.Fixture { message: "truncated hexadecimal escape in WPT fixture" }
+    }
+    let out: u32 = 0
+    let i = start
+    while i < start + len {
+        let digit = css_hex_digit(source.byte(i))
+        if digit == 0xFFFF {
+            fail HarnessError.Fixture { message: "invalid hexadecimal escape in WPT fixture" }
+        }
+        out = (out << 4) | digit
+        i += 1
+    }
+    out
+}
+
+// Decodes a hexadecimal string (inside \u{...}).
+fn css_hex_text(hex: str) -> u32 fails { HarnessError } {
+    let out: u32 = 0
+    let i: u64 = 0
+    if hex.len() == 0 {
+        fail HarnessError.Fixture { message: "invalid \\u{} escape" }
+    }
+    while i < hex.len() {
+        let digit = css_hex_digit(hex.byte(i))
+        if digit == 0xFFFF {
+            fail HarnessError.Fixture { message: "invalid \\u{${hex}} escape" }
+        }
+        out = (out << 4) | digit
+        i += 1
+    }
+    out
+}
+
+// First code point of `s` (0 when empty).
+fn css_first_code_point(s: str) -> u32 {
+    for ch in s.chars() {
+        let cp: u32 = ch
+        return cp
+    }
+    0
+}
+
+// Last code point of `s` (0 when empty).
+fn last_code_point(s: str) -> u32 {
+    let last: u32 = 0
+    for ch in s.chars() {
+        let cp: u32 = ch
+        last = cp
+    }
+    last
+}
+
+// Decodes a JS double-quoted string literal starting at `start` (the opening
+// quote). Returns raw code points (lone surrogates preserved, adjacent pairs
+// combined) and the byte index just past the closing quote.
+pub fn decode_js_string(source: str, start: u64) -> (Vec<u32>, u64) fails { HarnessError, std.NotFound } {
+    if start >= source.len() || source.byte(start) != 34 {
+        fail HarnessError.Fixture {
+            message: "expected a double-quoted JS string at byte ${start} of the WPT fixture",
+        }
+    }
+    let code_points: Vec<u32> = []
+    let idx = start + 1
+    while idx < source.len() {
+        let b = source.byte(idx)
+        if b == 34 {
+            return (combine_surrogate_pairs(code_points), idx + 1)
+        }
+        if b == 92 {
+            idx += 1
+            if idx >= source.len() {
+                fail HarnessError.Fixture { message: "unterminated escape in WPT fixture" }
+            }
+            let escape = source.byte(idx)
+            if escape == 34 {
+                code_points.push(34)
+            } else if escape == 39 {
+                code_points.push(39)
+            } else if escape == 92 {
+                code_points.push(92)
+            } else if escape == 47 {
+                code_points.push(47)
+            } else if escape == 110 {
+                code_points.push(0x0A)
+            } else if escape == 114 {
+                code_points.push(0x0D)
+            } else if escape == 116 {
+                code_points.push(0x09)
+            } else if escape == 48 {
+                code_points.push(0)
+            } else if escape == 120 {
+                code_points.push(css_hex(source, idx + 1, 2)?)
+                idx += 2
+            } else if escape == 117 {
+                if idx + 1 < source.len() && source.byte(idx + 1) == 123 {
+                    let rel = match (try source[idx + 2..source.len()].find("}")) {
+                        .Ok(r) => r,
+                        .Err(_) => fail HarnessError.Fixture {
+                            message: "unterminated \\u{...} escape",
+                        },
+                    }
+                    let close = rel + idx + 2
+                    let hex = source[idx + 2..close].clone()
+                    code_points.push(css_hex_text(hex)?)
+                    idx = close
+                } else {
+                    code_points.push(css_hex(source, idx + 1, 4)?)
+                    idx += 4
+                }
+            } else {
+                fail HarnessError.Fixture {
+                    message: "unsupported JS escape in WPT fixture: \\${escape.to_u32()}",
+                }
+            }
+            idx += 1
+        } else {
+            let cp = css_first_code_point(source[idx..source.len()].clone())
+            code_points.push(cp)
+            idx += utf8_len(cp)
+        }
+    }
+    fail HarnessError.Fixture { message: "unterminated JS string literal in WPT fixture" }
+}
+
+// Combines adjacent UTF-16 surrogate escapes into scalar code points; lone
+// surrogates are preserved so the CSS preprocessor can be asked to replace
+// them.
+pub fn combine_surrogate_pairs(code_points: Vec<u32>) -> Vec<u32> {
+    let out: Vec<u32> = Vec.with_capacity(code_points.len())
+    let idx: u64 = 0
+    while idx < code_points.len() {
+        let cp = code_points[idx]
+        let next: Option<u32> = if idx + 1 < code_points.len() {
+            .Some(code_points[idx + 1])
+        } else {
+            .None
+        }
+        match next {
+            .Some(low) => {
+                if cp >= 0xD800 && cp <= 0xDBFF && low >= 0xDC00 && low <= 0xDFFF {
+                    out.push(0x1_0000 + ((cp - 0xD800) << 10) + (low - 0xDC00))
+                    idx += 2
+                } else {
+                    out.push(cp)
+                    idx += 1
+                }
+            }
+            .None => {
+                out.push(cp)
+                idx += 1
+            }
+        }
+    }
+    out
+}
+
+// Collects every `func("arg1", "arg2")` call in a fixture source (HTML/JS
+// included). A malformed call is an error, never a silent skip.
+pub fn extract_two_arg_js_calls(
+    source: str,
+    func: str,
+) -> Vec<(Vec<u32>, Vec<u32>)> fails { HarnessError, std.NotFound } {
+    let calls: Vec<(Vec<u32>, Vec<u32>)> = []
+    let search_from: u64 = 0
+    loop {
+        let rel = match (try source[search_from..source.len()].find(func.clone())) {
+            .Ok(r) => r,
+            .Err(_) => break,
+        }
+        let func_start = search_from + rel
+        let before = source[0..func_start].clone()
+        let is_identifier_char = false
+        if func_start > 0 {
+            let previous = last_code_point(before.clone())
+            if js_ident_char(previous) {
+                is_identifier_char = true
+            }
+        }
+        // Skip `function testParsing(...)` / `function testANB(...)`.
+        let is_declaration = before.trim_end().ends_with("function")
+        if is_identifier_char || is_declaration {
+            search_from = func_start + func.len()
+            continue
+        }
+        let idx = skip_js_whitespace(source, func_start + func.len())
+        if idx >= source.len() || source.byte(idx) != 40 {
+            fail HarnessError.Fixture {
+                message: "malformed `${func}` call in WPT fixture: expected `(` at byte ${idx}",
+            }
+        }
+        let idx = skip_js_whitespace(source, idx + 1)
+        let (first, next) = decode_js_string(source, idx)?
+        let idx = skip_js_whitespace(source, next)
+        if idx >= source.len() || source.byte(idx) != 44 {
+            fail HarnessError.Fixture {
+                message: "malformed `${func}` call in WPT fixture: expected `,` at byte ${idx}",
+            }
+        }
+        let idx = skip_js_whitespace(source, idx + 1)
+        let (second, next) = decode_js_string(source, idx)?
+        let idx = skip_js_whitespace(source, next)
+        if idx >= source.len() || source.byte(idx) != 41 {
+            fail HarnessError.Fixture {
+                message: "malformed `${func}` call in WPT fixture: expected `)` at byte ${idx}",
+            }
+        }
+        calls.push((first, second))
+        search_from = idx + 1
+    }
+    calls
+}
+
+// JS identifier character (ASCII fast path + any non-ASCII letter).
+fn js_ident_char(cp: u32) -> bool {
+    if cp >= 128 {
+        return true
+    }
+    (cp >= 48 && cp <= 57) || (cp >= 65 && cp <= 90) || (cp >= 97 && cp <= 122)
+        || cp == 95 || cp == 36
+}
+
+// Code points to text, replacing lone surrogates with U+FFFD.
+pub fn code_points_to_string(code_points: [u32]) -> str {
+    let out = ""
+    for cp in code_points {
+        std.text.push_scalar(mut out, scalar_or_replacement(cp))
+    }
+    out
+}
+
+pub fn scalar_or_replacement(cp: u32) -> u32 {
+    if cp < 0x110000 && !(cp >= 0xD800 && cp <= 0xDFFF) {
+        cp
+    } else {
+        0xFFFD
+    }
+}
+
+// Exposed for tests: renders a code-point sequence for test names.
+pub fn display_code_points(code_points: [u32]) -> str {
+    let out = "\""
+    for cp in code_points {
+        if cp >= 32 && cp <= 126 && cp != 34 && cp != 92 {
+            std.text.push_scalar(mut out, cp)
+        } else if cp == 34 {
+            out.push("\\\"")
+        } else if cp == 92 {
+            out.push("\\\\")
+        } else if cp == 10 {
+            out.push("\\n")
+        } else if cp == 13 {
+            out.push("\\r")
+        } else if cp == 9 {
+            out.push("\\t")
+        } else {
+            out.push("\\u{")
+            out.push(hex_upper_min4(cp))
+            out.push("}")
+        }
+    }
+    out.push("\"")
+    out
+}
+
+// Canonicalizes an An+B pair into the selector text WPT uses.
+pub fn format_an_plus_b(anb: AnPlusB) -> str {
+    if anb.a == 0 {
+        return "${anb.b}"
+    }
+    let out = if anb.a == 1 {
+        "n".clone()
+    } else if anb.a == -1 {
+        "-n".clone()
+    } else {
+        "${anb.a}n"
+    }
+    if anb.b > 0 {
+        out.push("+")
+        out.push("${anb.b}")
+    } else if anb.b < 0 {
+        out.push("${anb.b}")
+    }
+    out
+}
+
+// Upper-case hexadecimal with a minimum width of four digits.
+pub fn hex_upper_min4(n: u32) -> str {
+    let digits: Vec<u32> = []
+    let value = n
+    if value == 0 {
+        digits.push(0)
+    }
+    while value > 0 {
+        digits.push(value & 15)
+        value = value >> 4
+    }
+    while digits.len() < 4 {
+        digits.push(0)
+    }
+    let out = ""
+    let i = digits.len()
+    while i > 0 {
+        i -= 1
+        let d = digits[i]
+        let c: u32 = if d < 10 { 48 + d } else { 55 + d }
+        std.text.push_scalar(mut out, c)
+    }
+    out
+}

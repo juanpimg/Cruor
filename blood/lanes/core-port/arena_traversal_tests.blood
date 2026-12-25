@@ -1,0 +1,257 @@
+namespace cruor_core
+
+// Ports src/unit_tests/arena_traversal.rs (first half): iterators,
+// invariants, stats and lookups.
+
+test "deep iterators are iterative and sized" {
+    let doc = Document.new()
+    let parent = doc.root()
+    let ids: Vec<NodeId> = Vec.with_capacity(100000)
+    for _ in 0..100000 {
+        let element = doc.create_element(Namespace.Html, "div", [])
+        let _ = doc.append_child(parent, element)
+        ids.push(element)
+        parent = element
+    }
+    assert doc.descendants(doc.root()).len() == 100000
+    assert doc.descendants_inclusive(doc.root()).len() == 100001
+    assert doc.ancestors(ids[99999]).len() == 100000
+    assert doc.validate_invariants().is_ok()
+}
+
+test "iterators terminate on corrupted cycles" {
+    let doc = Document.new()
+    let root = doc.root()
+    let a = doc.create_element(Namespace.Html, "div", [])
+    let b = doc.create_element(Namespace.Html, "span", [])
+    let _ = doc.append_child(root, a)
+    let _ = doc.append_child(a, b)
+    // Corrupt the parent chain into a cycle b -> a -> b.
+    doc.nodes[a.index()].parent = .Some(b)
+    assert doc.validate_invariants().is_err()
+    assert doc.ancestors(b).len() <= doc.len() + 1
+    assert doc.ancestors(a).len() <= doc.len() + 1
+}
+
+test "validate invariants detects corruption" {
+    let doc = Document.new()
+    let root = doc.root()
+    let a = doc.create_element(Namespace.Html, "div", [])
+    let b = doc.create_element(Namespace.Html, "span", [])
+    let _ = doc.append_child(root, a)
+    let _ = doc.append_child(a, b)
+    assert doc.validate_invariants().is_ok()
+
+    // Sibling asymmetry.
+    doc.nodes[a.index()].next_sibling = .Some(b)
+    assert doc.validate_invariants().is_err()
+    doc.nodes[a.index()].next_sibling = .None
+    assert doc.validate_invariants().is_ok()
+
+    // Child does not point back to its parent.
+    doc.nodes[b.index()].parent = .Some(root)
+    assert doc.validate_invariants().is_err()
+    doc.nodes[b.index()].parent = .Some(a)
+    assert doc.validate_invariants().is_ok()
+
+    // A detached node is a valid intermediate state for the parser.
+    let detached = doc.create_element(Namespace.Html, "p", [])
+    assert doc.validate_invariants().is_ok()
+    let _ = doc.append_child(root, detached)
+    assert doc.validate_invariants().is_ok()
+
+    // Broken free-list bookkeeping: a freed slot marked occupied again.
+    let victim = doc.create_element(Namespace.Html, "em", [])
+    let _ = doc.append_child(root, victim)
+    assert doc.remove_node(victim)
+    let victim_slot = victim.index()
+    doc.occupied[victim_slot] = true
+    assert doc.validate_invariants().is_err()
+    doc.occupied[victim_slot] = false
+    assert doc.validate_invariants().is_ok()
+}
+
+test "validate invariants rejects children under non containers" {
+    let doc = Document.new()
+    let root = doc.root()
+    let text = doc.create_text_node("hello")
+    let child = doc.create_element(Namespace.Html, "span", [])
+    let _ = doc.append_child(root, text)
+    assert doc.validate_invariants().is_ok()
+    // Build the corruption the way a broken arena import would (#385).
+    doc.nodes[text.index()].first_child = .Some(child)
+    doc.nodes[text.index()].last_child = .Some(child)
+    doc.nodes[child.index()].parent = .Some(text)
+    let error = match doc.validate_invariants() {
+        .Err(error) => error,
+        .Ok(_) => {
+            assert false
+            ""
+        }
+    }
+    assert error.contains("non-container node holds children")
+}
+
+test "stats and estimate bytes" {
+    let doc = Document.new()
+    let root = doc.root()
+    assert doc.len() == 1
+    assert doc.allocated() == 1
+    assert doc.free_slots() == 0
+    let empty_estimate = doc.estimate_bytes()
+    assert empty_estimate >= std.mem.size_of<Document>()
+
+    let ids: Vec<NodeId> = []
+    for index in 0..32 {
+        let element =
+            doc.create_element(Namespace.Html, "div", [Attribute.new("id", "n${index}")])
+        let _ = doc.append_child(root, element)
+        ids.push(element)
+    }
+    assert doc.len() == 33
+    assert doc.allocated() == 33
+    assert doc.free_slots() == 0
+    let populated_estimate = doc.estimate_bytes()
+    assert populated_estimate > empty_estimate
+
+    for i in 0..10 {
+        assert doc.remove_node(ids[i])
+    }
+    assert doc.len() == 23
+    assert doc.free_slots() == 10
+    assert doc.allocated() == 33
+    assert doc.estimate_bytes() < populated_estimate
+
+    for _ in 0..10 {
+        let element = doc.create_element(Namespace.Html, "div", [])
+        let _ = doc.append_child(root, element)
+    }
+    assert doc.len() == 33
+    assert doc.allocated() == 33
+    assert doc.validate_invariants().is_ok()
+}
+
+test "many create remove cycles keep invariants" {
+    let doc = Document.new()
+    let root = doc.root()
+    for round in 0..2000 {
+        let element = doc.create_element(Namespace.Html, "div", [])
+        let _ = doc.append_child(root, element)
+        if round % 2 == 0 {
+            assert doc.remove_node(element)
+        }
+    }
+    assert doc.validate_invariants().is_ok()
+    assert doc.allocated() <= 2002
+}
+
+test "document element head body and lookups" {
+    let doc = Document.new()
+    let root = doc.root()
+    let html = doc.create_element(Namespace.Html, "html", [])
+    let head = doc.create_element(Namespace.Html, "head", [])
+    let body = doc.create_element(Namespace.Html, "body", [])
+    let _ = doc.append_child(root, html)
+    let _ = doc.append_child(html, head)
+    let _ = doc.append_child(html, body)
+    let nav = doc.create_element(
+        Namespace.Html,
+        "nav",
+        [Attribute.new("id", "main-nav"), Attribute.new("class", "top primary")],
+    )
+    let p = doc.create_element(Namespace.Html, "p", [])
+    let svg = doc.create_element(Namespace.Svg, "circle", [])
+    let _ = doc.append_child(body, nav)
+    let _ = doc.append_child(body, p)
+    let _ = doc.append_child(body, svg)
+
+    assert doc.document_element() == .Some(html)
+    assert doc.head() == .Some(head)
+    assert doc.body() == .Some(body)
+    assert doc.get_element_by_id("main-nav") == .Some(nav)
+    assert doc.get_element_by_id("missing") == .None
+    // HTML tag lookup is case-insensitive; foreign tags match exactly.
+    assert doc.get_elements_by_tag_name("P") == [p]
+    assert doc.get_elements_by_tag_name("nav") == [nav]
+    assert doc.get_elements_by_tag_name("circle") == [svg]
+    // "*" matches every element in any namespace, in document order (#688).
+    assert doc.get_elements_by_tag_name("*") == [html, head, body, nav, p, svg]
+    assert doc.get_elements_by_tag_name("nope*").is_empty()
+
+    // Attribute names are ASCII case-insensitive on HTML elements for every
+    // operation (#686): get/has/remove/set must agree.
+    let nav_element = match doc.node(nav).as_element() {
+        .Some(element) => element,
+        .None => {
+            assert false
+            ElementData.new(Namespace.Html, "")
+        }
+    }
+    assert nav_element.get_attribute("ID") == .Some("main-nav")
+    assert nav_element.has_attribute("Id")
+    assert nav_element.get_attribute("class") == .Some("top primary")
+    let probe = ElementData.new(Namespace.Html, "div")
+    probe.attributes.push(Attribute.new("id", "lower"))
+    // set_attribute returns true when it inserted, false when it overwrote.
+    assert !probe.set_attribute(Attribute.new("id", "lower"), true)
+    assert !probe.set_attribute(Attribute.new("ID", "upper"), true)
+    assert probe.attribute_names() == ["id"]
+    assert probe.get_attribute("id") == .Some("upper")
+    assert probe.get_attribute("Id") == .Some("upper")
+    assert probe.remove_attribute("iD") == .Some("upper")
+    assert probe.get_attribute("id") == .None
+
+    assert doc.get_elements_by_class_name("primary") == [nav]
+    assert doc.get_elements_by_class_name("top primary") == [nav]
+    assert doc.get_elements_by_class_name("top missing").is_empty()
+    assert doc.get_elements_by_class_name("  ").is_empty()
+}
+
+test "attribute helpers and tag name" {
+    let doc = Document.new()
+    let div = doc.create_element(
+        Namespace.Html,
+        "div",
+        [
+            Attribute.new("id", "x"),
+            Attribute.new("Class", "a"),
+            Attribute.new("data-n", "1"),
+        ],
+    )
+    let svg = doc.create_element(Namespace.Svg, "linearGradient", [])
+    let element = match doc.node(div).as_element() {
+        .Some(element) => element,
+        .None => {
+            assert false
+            ElementData.new(Namespace.Html, "")
+        }
+    }
+    assert element.tag_name() == "DIV"
+    // HTML attribute names are case-insensitive.
+    assert element.has_attribute("ID")
+    assert element.has_attribute("class")
+    assert !element.has_attribute("missing")
+    assert element.attribute_names() == ["id", "Class", "data-n"]
+    let foreign = match doc.node(svg).as_element() {
+        .Some(element) => element,
+        .None => {
+            assert false
+            ElementData.new(Namespace.Svg, "")
+        }
+    }
+    assert foreign.tag_name() == "linearGradient"
+    assert !foreign.has_attribute("lineargradient")
+
+    // Rust mutates through node_mut().as_element_mut(); Blood uses a
+    // Document helper (NOTES.md).
+    let removed = doc.remove_attribute_from(div, "class")
+    assert removed == .Some("a")
+    let names: Vec<str> = match doc.node(div).as_element() {
+        .Some(element) => element.attribute_names(),
+        .None => {
+            assert false
+            []
+        }
+    }
+    assert names == ["id", "data-n"]
+}

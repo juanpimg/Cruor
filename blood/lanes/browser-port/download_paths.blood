@@ -1,0 +1,408 @@
+namespace cruor_browser
+
+// Download naming and path policy.
+// Ported from crates/browser/src/download/paths.rs.
+//
+// `Path`/`PathBuf` are plain `str` (paths.blood). `exists()` is a filesystem
+// capability in Blood, so the collision-free name search is fallible here;
+// the oracle reads the host filesystem directly.
+
+pub const MAX_HOST_CHARS: u64 = 40
+
+// Prefix of every generated download.
+pub const DOWNLOAD_PREFIX: str = "cruor"
+
+// POSIX temporary directory, the oracle's `std::env::temp_dir()` fallback.
+pub const TEMP_DIR: str = "/tmp"
+
+// Kind of exported file.
+@derive(Copy, Eq)
+pub enum DownloadKind {
+    // Rendered page as PNG.
+    Png,
+    // Rendered DOM serialized as HTML.
+    Html,
+    // A rendered page image resource (`<img>` bytes fetched on demand).
+    Image,
+    // A fetched stylesheet resource.
+    Css,
+    // A fetched JavaScript resource.
+    Script,
+    // A fetched web-font resource.
+    Font,
+}
+
+pub fn DownloadKind.extension(self_) -> str {
+    match self_ {
+        .Png => "png",
+        .Html => "html",
+        .Image => "image",
+        .Css => "css",
+        .Script => "js",
+        .Font => "woff2",
+    }
+}
+
+// Metadata of a successful save.
+@derive(Eq)
+pub struct SavedDownload {
+    // Written path.
+    pub path: str,
+    // File size in bytes.
+    pub bytes: u64,
+    // Exported kind.
+    pub kind: DownloadKind,
+}
+
+pub fn SavedDownload.notice(self_) -> str {
+    "saved ${self_.kind.extension()} (${self_.bytes} bytes) to ${self_.path}"
+}
+
+fn is_host_char(c: u32) -> bool {
+    (c >= 48 && c <= 57)
+        || (c >= 65 && c <= 90)
+        || (c >= 97 && c <= 122)
+        || c == 46
+        || c == 45
+}
+
+// Byte width of the UTF-8 scalar at `i`.
+fn char_width(s: str, i: u64) -> u64 {
+    let end = i + 1
+    while end < s.len() && !s.is_char_boundary(end) {
+        end += 1
+    }
+    end - i
+}
+
+// First `limit` scalars of `s`.
+fn take_chars(s: str, limit: u64) -> str {
+    let out = ""
+    let i: u64 = 0
+    let count: u64 = 0
+    while i < s.len() && count < limit {
+        let width = char_width(s.clone(), i)
+        out.push(s[i..i + width])
+        i += width
+        count += 1
+    }
+    out
+}
+
+// Rust `str::trim_matches(match_char)` for one ASCII character.
+fn trim_ends(s: str, match_char: str) -> str {
+    let start = 0
+    while start < s.len() && s[start..start + 1] == match_char {
+        start += 1
+    }
+    let end = s.len()
+    while end > start && s[end - 1..end] == match_char {
+        end -= 1
+    }
+    s[start..end].clone()
+}
+
+// Sanitizes a URL into the host component used in download names.
+//
+// `https://example.com/x` -> `example.com`; `file:` URLs -> `local`; `data:`
+// URLs -> `page`; everything else is lowercased and reduced to `[a-z0-9-]`,
+// capped at MAX_HOST_CHARS.
+pub fn sanitize_host(url: cruor_net.Url) -> str {
+    let raw = match url.scheme() {
+        .File => "local".clone(),
+        .Data => "page".clone(),
+        _ => std.text.lower(url.host()),
+    }
+    let mapped = ""
+    for ch in raw.chars() {
+        let c: u32 = ch
+        if is_host_char(c) {
+            std.text.push_scalar(mut mapped, c)
+        } else {
+            mapped.push("-")
+        }
+    }
+    // Truncate before collapsing runs: the replace loop is quadratic on a long
+    // hostile host, so bound the input first (#426).
+    let sanitized = take_chars(mapped, MAX_HOST_CHARS)
+    while sanitized.contains("--") {
+        sanitized = sanitized.replace("--", "-")
+    }
+    let sanitized = trim_ends(sanitized, "-")
+    if sanitized == "" {
+        "page".clone()
+    } else {
+        sanitized
+    }
+}
+
+pub fn download_file_name(host: str, number: u32, extension: str) -> str {
+    "${DOWNLOAD_PREFIX}-${host}-${number}.${extension}"
+}
+
+// Rejects extensions that could escape the download directory.
+fn safe_extension(extension: str) -> bool {
+    !extension.contains("/") && !extension.contains("\\") && !extension.contains("..")
+}
+
+// Finds the first free `cruor-<host>-<n>.<extension>` path in `dir`.
+//
+// Naming is deterministic: it starts at 1 and increments while the candidate exists.
+pub fn next_download_path(
+    dir: str,
+    url: cruor_net.Url,
+    extension: str,
+) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let host = sanitize_host(url)
+    if !safe_extension(extension.clone()) {
+        return path_join(dir, download_file_name(host, 1, "png"))
+    }
+    let number: u32 = 1
+    while number <= 1024 {
+        let candidate = path_join(dir.clone(), download_file_name(host.clone(), number, extension.clone()))
+        if !std.sys.Fs.exists(candidate.clone())? {
+            return candidate
+        }
+        number += 1
+    }
+    path_join(dir, "${DOWNLOAD_PREFIX}-${host}-overflow.${extension}")
+}
+
+// Returns `--download-dir` when provided, else `$HOME/Downloads`, else the temp directory.
+pub fn default_download_dir(explicit: Option<str>, home: Option<str>) -> str {
+    match explicit {
+        .Some(dir) => return dir,
+        .None => {}
+    }
+    match home {
+        .Some(home) if home != "" => path_join(home, "Downloads"),
+        _ => TEMP_DIR.clone(),
+    }
+}
+
+// Maximum length of a user-supplied Save-as name (before the extension).
+pub const MAX_SAVE_AS_CHARS: u64 = 80
+
+fn is_name_char(c: u32) -> bool {
+    (c >= 48 && c <= 57)
+        || (c >= 65 && c <= 90)
+        || (c >= 97 && c <= 122)
+        || c == 46
+        || c == 45
+        || c == 95
+}
+
+// Last path component after `/` or `\`.
+fn leaf_name(input: str) -> str {
+    let at: u64 = 0
+    let i: u64 = 0
+    while i < input.len() {
+        let b = input.byte(i)
+        if b == 47 || b == 92 {
+            at = i + 1
+        }
+        i += 1
+    }
+    input[at..input.len()].clone()
+}
+
+// Strips leading `-`/`.` and trailing `-`/`.`.
+fn trim_name_ends(s: str) -> str {
+    let start = 0
+    while start < s.len() {
+        let b = s.byte(start)
+        if b == 45 || b == 46 {
+            start += 1
+        } else {
+            break
+        }
+    }
+    let end = s.len()
+    while end > start {
+        let b = s.byte(end - 1)
+        if b == 45 || b == 46 {
+            end -= 1
+        } else {
+            break
+        }
+    }
+    s[start..end].clone()
+}
+
+// Strips leading dots (`extension.trim_start_matches('.')`).
+fn strip_leading_dots(s: str) -> str {
+    let start = 0
+    while start < s.len() && s.byte(start) == 46 {
+        start += 1
+    }
+    s[start..s.len()].clone()
+}
+
+// Sanitizes a user-entered Save-as name into a safe file leaf name (F7-SAVE-AS / #988).
+//
+// Path separators and `..` are rejected, runs of unsafe characters collapse to
+// `-`, and the result is capped at MAX_SAVE_AS_CHARS. The extension is appended
+// when missing.
+pub fn sanitize_save_as_name(input: str, extension: str) -> str {
+    let leaf = leaf_name(input)
+    let mapped = ""
+    for ch in leaf.chars() {
+        let c: u32 = ch
+        if is_name_char(c) {
+            std.text.push_scalar(mut mapped, c)
+        } else {
+            mapped.push("-")
+        }
+    }
+    let name = take_chars(mapped, MAX_SAVE_AS_CHARS)
+    while name.contains("--") {
+        name = name.replace("--", "-")
+    }
+    let name = trim_name_ends(name)
+    let base = if name == "" { "download".clone() } else { name }
+    if extension == "" || extension.contains("/") || extension.contains("\\") {
+        return base
+    }
+    let extension = strip_leading_dots(extension)
+    let dot = last_dot(base.clone())
+    if dot < base.len() {
+        let existing = base[dot + 1..base.len()].clone()
+        if std.text.eq_ignore_ascii_case(existing, extension) {
+            return base
+        }
+    }
+    "${base}.${extension}"
+}
+
+fn last_dot(s: str) -> u64 {
+    let at = s.len()
+    let i: u64 = 0
+    while i < s.len() {
+        if s.byte(i) == 46 {
+            at = i
+        }
+        i += 1
+    }
+    at
+}
+
+// Finds the first free `<name>-<n>.<ext>` (or `<name>.<ext>`) path in `dir`.
+pub fn next_named_download_path(
+    dir: str,
+    name: str,
+) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let path = path_join(dir.clone(), name.clone())
+    if !std.sys.Fs.exists(path.clone())? {
+        return path
+    }
+    let dot = last_dot(name.clone())
+    let stem = if dot >= name.len() { name.clone() } else { name[0..dot].clone() }
+    let extension: Option<str> = if dot >= name.len() {
+        Option.None
+    } else {
+        Option.Some(name[dot + 1..name.len()].clone())
+    }
+    let number: u32 = 1
+    while number <= 1024 {
+        let candidate = match extension {
+            .Some(extension) =>
+                path_join(dir.clone(), "${stem}-${number}.${extension}"),
+            .None => path_join(dir.clone(), "${stem}-${number}"),
+        }
+        if !std.sys.Fs.exists(candidate.clone())? {
+            return candidate
+        }
+        number += 1
+    }
+    path_join(dir, "${stem}-overflow")
+}
+
+test "sanitize_host covers http file and data" {
+    let http = test_url("https://Example.COM/path")
+    assert sanitize_host(http) == "example.com"
+    let file = test_url("file:///tmp/page.html")
+    assert sanitize_host(file) == "local"
+    let data = test_url("data:text/html,x")
+    assert sanitize_host(data) == "page"
+    let underscores = test_url("https://a__b__c/")
+    assert sanitize_host(underscores) == "a-b-c"
+}
+
+test "long host is truncated before collapsing dashes" {
+    // A hostile host must be bounded before the quadratic replace loop (#426).
+    let raw = "https://"
+    let i: u64 = 0
+    while i < 100 {
+        raw.push("a-")
+        i += 1
+    }
+    raw.push("/")
+    let url = test_url(raw)
+    let host = sanitize_host(url)
+    assert host.len() <= MAX_HOST_CHARS
+    assert !host.contains("--")
+}
+
+test "download names start at one and avoid collisions" {
+    provide { std.sys.MemFs } {
+        let dir = "/tmp/cruor-download-names"
+        std.sys.Fs.make_dir_all(dir.clone())?
+        let page = test_url("https://example.com/page")
+        assert next_download_path(dir.clone(), page.clone(), "png")?
+            == path_join(dir.clone(), "cruor-example.com-1.png")
+        std.sys.Fs.write(
+            path_join(dir.clone(), "cruor-example.com-1.png"),
+            std.bytes.of_str("x"),
+        )?
+        assert next_download_path(dir.clone(), page, "png")?
+            == path_join(dir.clone(), "cruor-example.com-2.png")
+        assert download_file_name("h", 3, "html") == "cruor-h-3.html"
+    }
+}
+
+test "safe extension falls back to png" {
+    provide { std.sys.MemFs } {
+        let dir = "/tmp/cruor-download-ext"
+        std.sys.Fs.make_dir_all(dir.clone())?
+        let url = test_url("https://example.com/")
+        assert next_download_path(dir.clone(), url, "../evil")?
+            == path_join(dir, "cruor-example.com-1.png")
+    }
+}
+
+test "default download directory uses explicit home or temp" {
+    assert default_download_dir(Option.Some("/tmp/dl"), Option.Some("/home/user")) == "/tmp/dl"
+    assert default_download_dir(Option.None, Option.Some("/home/user")) == "/home/user/Downloads"
+    assert default_download_dir(Option.None, Option.None) == TEMP_DIR
+}
+
+test "save_as_name_is_sanitized_and_extension_appended" {
+    assert sanitize_save_as_name("My Page", "html") == "My-Page.html"
+    assert sanitize_save_as_name("report.html", "html") == "report.html"
+    assert sanitize_save_as_name("../../etc/passwd", "png") == "passwd.png"
+    assert sanitize_save_as_name("a//b\\c.jpg", "png") == "c.jpg.png"
+    assert sanitize_save_as_name("../..", "png") == "download.png"
+    assert sanitize_save_as_name("  a___b  ", "png") == "a___b.png"
+    let long = ""
+    let i: u64 = 0
+    while i < 200 {
+        long.push("x")
+        i += 1
+    }
+    assert sanitize_save_as_name(long, "png").len() <= MAX_SAVE_AS_CHARS + 4
+}
+
+test "named download paths avoid collisions" {
+    provide { std.sys.MemFs } {
+        let dir = "/tmp/cruor-named-download"
+        std.sys.Fs.make_dir_all(dir.clone())?
+        let first = next_named_download_path(dir.clone(), "page.html")?
+        assert path_file_name(first.clone()) == "page.html"
+        std.sys.Fs.write(first, std.bytes.of_str("x"))?
+        let second = next_named_download_path(dir, "page.html")?
+        assert path_file_name(second) == "page-1.html"
+    }
+}
+
+// Test-only URL parse helper: a failure is a trap, so the recursive fallback
+// is unreachable (the oracle's tests use `.expect`).

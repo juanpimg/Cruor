@@ -1,0 +1,139 @@
+namespace cruor_harness
+
+// Tests for css_harness.blood: JS string decoding, call extraction, surrogate
+// handling, An+B formatting and the plan/evaluate seams.
+//
+// The oracle's tests need Cruor's CSS parser to replay the fixtures; here the
+// extraction is tested on synthetic fixture text and the replay is a plan.
+
+test "format_an_plus_b canonicalizes" {
+    assert format_an_plus_b(AnPlusB { a: 2, b: 1 }) == "2n+1"
+    assert format_an_plus_b(AnPlusB { a: 2, b: 0 }) == "2n"
+    assert format_an_plus_b(AnPlusB { a: 1, b: 0 }) == "n"
+    assert format_an_plus_b(AnPlusB { a: -1, b: 0 }) == "-n"
+    assert format_an_plus_b(AnPlusB { a: 1, b: -5 }) == "n-5"
+    assert format_an_plus_b(AnPlusB { a: 5, b: -5 }) == "5n-5"
+    assert format_an_plus_b(AnPlusB { a: 0, b: 7 }) == "7"
+}
+
+test "combine_surrogate_pairs keeps lone surrogates" {
+    let paired = combine_surrogate_pairs([0xD83D, 0xDE00, 0x41])
+    assert paired == [0x1F600, 0x41]
+    let lone = combine_surrogate_pairs([0xD800, 0x41, 0xDC00])
+    assert lone == [0xD800, 0x41, 0xDC00]
+}
+
+test "code_points_to_string replaces lone surrogates" {
+    assert code_points_to_string([0x61, 0xD800, 0x62]) == "a�b"
+    assert code_points_to_string([0x1F600]) == "😀"
+}
+
+test "display_code_points escapes controls" {
+    assert display_code_points([0x61]) == "\"a\""
+    assert display_code_points([0x0A]) == "\"\\n\""
+    assert display_code_points([0x22]) == "\"\\\"\""
+    assert display_code_points([0xD800]) == "\"\\u{D800}\""
+}
+
+test "hex_upper_min4 pads to four digits" {
+    assert hex_upper_min4(0) == "0000"
+    assert hex_upper_min4(0xA) == "000A"
+    assert hex_upper_min4(0xFFFF) == "FFFF"
+    assert hex_upper_min4(0x1F600) == "1F600"
+}
+
+test "decode_js_string handles escapes and returns the end index" {
+    let (cps, next) = decode_js_string("\"a\\nb\"", 0)?
+    assert cps == [0x61, 0x0A, 0x62]
+    assert next == 6
+    let (cps, _) = decode_js_string("\"\\x41\"", 0)?
+    assert cps == [0x41]
+    let (cps, _) = decode_js_string("\"\\uD83D\\uDE00\"", 0)?
+    assert cps == [0x1F600]
+    let (cps, _) = decode_js_string("\"\\u{1F600}\"", 0)?
+    assert cps == [0x1F600]
+    let (cps, _) = decode_js_string("\"\\\"\"", 0)?
+    assert cps == [0x22]
+}
+
+test "extract_two_arg_js_calls skips declarations and identifier prefixes" {
+    let source = "testParsing(\"a\", \"b\");\nfunction testParsing(input, expected) {}\nmytestParsing(\"c\", \"d\");\ntestParsing(\"e\", \"f\");"
+    let calls = extract_two_arg_js_calls(source, "testParsing".clone())?
+    assert calls.len() == 2
+    assert calls[0].0 == [0x61]
+    assert calls[0].1 == [0x62]
+    assert calls[1].0 == [0x65]
+    assert calls[1].1 == [0x66]
+}
+
+test "extract_two_arg_js_calls decodes escapes" {
+    let source = "testANB(\"odd\", \"2n+1\");"
+    let calls = extract_two_arg_js_calls(source, "testANB".clone())?
+    assert calls.len() == 1
+    assert code_points_to_string(calls[0].0.clone()) == "odd"
+    assert code_points_to_string(calls[0].1.clone()) == "2n+1"
+}
+
+test "anb_fixture_plans validates counts and exclusions" {
+    let calls: Vec<(Vec<u32>, Vec<u32>)> = [
+        (str_to_cps("+ n"), str_to_cps("parse error")),
+        (str_to_cps("2n+1"), str_to_cps("2n+1")),
+        (str_to_cps("odd"), str_to_cps("2n+1")),
+    ]
+    let excluded: Vec<str> = ["+ n".clone()]
+    let plans = anb_fixture_plans("anb-parsing.html".clone(), calls, 3, excluded)?
+    assert plans.len() == 2
+    assert plans[0].formula == "2n+1"
+    assert plans[1].formula == "odd"
+    let result = evaluate_anb_plan(plans[0].clone(), "2n+1")
+    assert result.passed
+    let failed = evaluate_anb_plan(plans[0].clone(), "2n")
+    assert !failed.passed
+    assert failed.expected == "2n+1"
+}
+
+test "preprocessing plan adds the three newline cases" {
+    provide { std.sys.MemFs } {
+        let fixture = ""
+        let i: u64 = 0
+        while i < 10 {
+            fixture.push("testParsing(\"a\", \"b\");\n")
+            i += 1
+        }
+        std.sys.Fs.write("wpt/input-preprocessing.html", std.bytes.of_str(fixture))?
+        let plans = plan_wpt_input_preprocessing("wpt")?
+        assert plans.len() == 13
+        // the appended CRLF case normalizes to LF
+        let last_input = plans[12].input_cps.clone()
+        assert last_input[3] == 0x0D
+        assert plans[12].expected_cps == str_to_cps("foo\nbar")
+    }
+}
+
+test "declaration trim results check all nine custom properties" {
+    let declarations: Map<str, str> = Map.new<str, str>()
+    let i: u64 = 1
+    while i <= 9 {
+        declarations.insert("--foo-${i}", "bar".clone())
+        i += 1
+    }
+    let results = declaration_trim_results(declarations.clone())
+    assert results.len() == 9
+    for result in results {
+        assert result.passed
+    }
+    declarations.insert("--foo-3", "baz".clone())
+    let again = declaration_trim_results(declarations)
+    assert !again[2].passed
+    assert again[2].actual == "baz"
+}
+
+test "evaluate_preprocessing compares code points" {
+    let plan = CssPrepCase {
+        name: "case",
+        input_cps: [0x0D, 0x0A],
+        expected_cps: [0x0A],
+    }
+    assert evaluate_preprocessing(plan.clone(), [0x0A]).passed
+    assert !evaluate_preprocessing(plan, [0x0D, 0x0A]).passed
+}

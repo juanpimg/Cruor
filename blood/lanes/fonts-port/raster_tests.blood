@@ -1,0 +1,199 @@
+namespace cruor_fonts
+
+// Ports tests/font_engine/raster.rs and the mask-assembly half of
+// crates/fonts/src/font.rs (`Font::rasterize_glyph`), with synthetic outlines
+// in place of the blocked ab_glyph.
+
+fn ras_point(x: f32, y: f32) -> OutlinePoint {
+    OutlinePoint { x, y, on_curve: true }
+}
+
+fn ras_rect_contour(min_x: f32, min_y: f32, max_x: f32, max_y: f32) -> Vec<OutlinePoint> {
+    let out: Vec<OutlinePoint> = [
+        ras_point(min_x, min_y),
+        ras_point(max_x, min_y),
+        ras_point(max_x, max_y),
+        ras_point(min_x, max_y),
+    ]
+    out
+}
+
+fn ras_triangle_contour() -> Vec<OutlinePoint> {
+    let out: Vec<OutlinePoint> = [
+        ras_point(0.0, 0.0),
+        ras_point(10.0, 0.0),
+        ras_point(0.0, 10.0),
+    ]
+    out
+}
+
+fn ras_tables() -> FaceTables {
+    let tables = FaceTables.new(10, 8, -2, 0)
+    // Glyph 1: 10 x 10 square.
+    let square: Vec<Vec<OutlinePoint>> = [ras_rect_contour(0.0, 0.0, 10.0, 10.0)]
+    let _ = tables.outlines.insert(1, GlyphOutline.from_contours(square))
+    // Glyph 2: right triangle with a diagonal edge.
+    let triangle: Vec<Vec<OutlinePoint>> = [ras_triangle_contour()]
+    let _ = tables.outlines.insert(2, GlyphOutline.from_contours(triangle))
+    // Glyph 4: far too large for the per-glyph pixel cap.
+    let huge: Vec<Vec<OutlinePoint>> = [ras_rect_contour(0.0, 0.0, 10000.0, 10000.0)]
+    let _ = tables.outlines.insert(4, GlyphOutline.from_contours(huge))
+    // Glyph 5: offset ink box (2,3)-(5,7).
+    let offset: Vec<Vec<OutlinePoint>> = [ras_rect_contour(2.0, 3.0, 5.0, 7.0)]
+    let _ = tables.outlines.insert(5, GlyphOutline.from_contours(offset))
+    tables.add_glyph('A'.to_u32(), 1, 10)
+    tables.add_glyph('B'.to_u32(), 2, 10)
+    // Glyph 3 has an advance but no outline.
+    tables.add_glyph('C'.to_u32(), 3, 7)
+    tables.add_glyph('D'.to_u32(), 4, 10)
+    tables.add_glyph('E'.to_u32(), 5, 10)
+    tables
+}
+
+fn ras_font() -> Result<Font, FontError> {
+    let info = FontRefInfo.new(
+        "Raster Sans".clone(),
+        "RasterSans".clone(),
+        400,
+        FontStyle.Normal,
+        Stretch.Normal,
+        false,
+    )
+    let ranges: Vec<(u32, u32)> = []
+    let data: Vec<u8> = [0u8, 1, 0, 0]
+    Font.new(data, 1, 0, info, ranges, ras_tables())
+}
+
+test "square outline covers its area" {
+    let font = ras_font()?
+    let mask = font.rasterize_glyph(10.0, 1)?
+    assert mask.width == 10
+    assert mask.height == 10
+    assert mask.data.len() == mask.width.to_u64() * mask.height.to_u64()
+    assert mask.left == 0.0
+    assert mask.top == -10.0
+    assert (mask.advance - 10.0).abs() < 0.0001
+    // Interior and corner pixels are fully covered.
+    assert mask.coverage_at(5, 5) == 255
+    assert mask.coverage_at(0, 0) == 255
+    assert mask.coverage_at(9, 9) == 255
+    // Outside the mask.
+    assert mask.coverage_at(10, 0) == 0
+    assert mask.coverage_at(0, 10) == 0
+}
+
+test "triangle diagonal produces antialiased partial coverage" {
+    let font = ras_font()?
+    let mask = font.rasterize_glyph(10.0, 2)?
+    assert mask.width == 10
+    assert mask.height == 10
+    let partial = false
+    let max_alpha: u8 = 0
+    for alpha in mask.data.clone() {
+        if alpha > 0 && alpha < 255 {
+            partial = true
+        }
+        if alpha > max_alpha {
+            max_alpha = alpha
+        }
+    }
+    assert partial
+    assert max_alpha == 255
+}
+
+test "outline-less glyph keeps its advance" {
+    let font = ras_font()?
+    let mask = font.rasterize_glyph(10.0, 3)?
+    assert mask.is_empty()
+    assert mask.data.is_empty()
+    assert (mask.advance - 7.0).abs() < 0.0001
+}
+
+test "mask left and top follow the ink box" {
+    let font = ras_font()?
+    let mask = font.rasterize_glyph(10.0, 5)?
+    assert mask.width == 3
+    assert mask.height == 4
+    assert mask.left == 2.0
+    assert mask.top == -7.0
+}
+
+test "huge masks are rejected by the pixel cap" {
+    let font = ras_font()?
+    let error = match font.rasterize_glyph(10.0, 4) {
+        .Err(error) => error,
+        .Ok(_) => {
+            assert false
+            FontError.NoFontAvailable
+        }
+    }
+    match error {
+        .GlyphTooLarge { .. } => {}
+        _ => assert false,
+    }
+}
+
+test "raster size and glyph id validation" {
+    let font = ras_font()?
+    // Above MAX_RASTERIZE_SIZE_PX (4096), even though validate_size allows it.
+    match font.rasterize_glyph(100000.0, 1) {
+        .Err(.InvalidSize { .. }) => {}
+        _ => assert false,
+    }
+    match font.rasterize_glyph(0.0, 1) {
+        .Err(.InvalidSize { .. }) => {}
+        _ => assert false,
+    }
+    // Wider than u16.
+    match font.rasterize_glyph(10.0, 70000) {
+        .Err(.UnsupportedGlyphId { glyph_id }) => assert glyph_id == 70000,
+        _ => assert false,
+    }
+    // Inside u16 but past numGlyphs.
+    match font.rasterize_glyph(10.0, 100) {
+        .Err(.MissingGlyph { .. }) => {}
+        _ => assert false,
+    }
+}
+
+test "outline scale maps one em to the size" {
+    let font = ras_font()?
+    // height_unscaled = 8 - (-2) = 10, upem 10: em scale == size.
+    assert (font.outline_scale(16.0) - 16.0).abs() < 0.0001
+    assert (font.outline_scale(10.0) - 10.0).abs() < 0.0001
+}
+
+test "flatten keeps curves inside the control point hull" {
+    // A single quadratic from (0,0) via (5,10) to (10,0): every flattened
+    // point stays in y [0, 10] and ends at the last on-curve point.
+    let contour: Vec<OutlinePoint> = [
+        ras_point(0.0, 0.0),
+        OutlinePoint { x: 5.0, y: 10.0, on_curve: false },
+        ras_point(10.0, 0.0),
+    ]
+    let contours: Vec<Vec<OutlinePoint>> = [contour]
+    let outline = GlyphOutline.from_contours(contours)
+    let flattened = outline.flatten()
+    assert flattened.len() == 1
+    let poly = flattened[0]
+    for point in poly.clone() {
+        assert point.1 >= 0.0
+        assert point.1 <= 10.0
+    }
+    // Flattening closes the contour back at its start point.
+    assert poly[poly.len() - 1] == (0.0, 0.0)
+    let reached_end = false
+    for point in poly {
+        if point == (10.0, 0.0) {
+            reached_end = true
+        }
+    }
+    assert reached_end
+}
+
+test "empty outline has no bounds" {
+    let outline = GlyphOutline.empty()
+    let box = outline.bounds()
+    assert box.width() == 0.0
+    assert box.height() == 0.0
+}

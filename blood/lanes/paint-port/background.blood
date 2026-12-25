@@ -1,0 +1,412 @@
+namespace cruor_paint
+
+// CSS `background-image` geometry: layers, tiling, sizing, positioning.
+//
+// Ported from crates/paint/src/background.rs (CSS Backgrounds Level 3
+// §2.3-2.7). Pure geometry: given the positioning area, the clip area, an
+// intrinsic image size and the three computed properties, it returns the
+// unclipped placement rectangles of every tile intersecting the clip area in
+// row-major order.
+//
+// Tiling is capped at MAX_BACKGROUND_TILES rects (deterministically
+// truncated) to keep hostile `background-size: 0.01px; repeat` pages bounded.
+// `background-clip: text` falls back to the border box here; the painter
+// documents that limitation.
+
+// Hard cap on the number of tile rectangles generated for one background layer.
+pub const MAX_BACKGROUND_TILES: u64 = 4096
+
+// Resolves the box used as the positioning area for a layer.
+pub fn background_origin_rect(
+    origin: BackgroundOrigin,
+    border_box: Rect,
+    padding_box: Rect,
+    content_box: Rect,
+) -> Rect {
+    match origin {
+        .BorderBox => border_box,
+        .PaddingBox => padding_box,
+        .ContentBox => content_box,
+    }
+}
+
+// Resolves the box used as the painting clip for a layer.
+//
+// `background-clip: text` is not implemented by the software painter; it falls
+// back to the border box (documented Phase 7 limitation).
+pub fn background_clip_rect(
+    clip: BackgroundClip,
+    border_box: Rect,
+    padding_box: Rect,
+    content_box: Rect,
+) -> Rect {
+    match clip {
+        .BorderBox | .Text => border_box,
+        .PaddingBox => padding_box,
+        .ContentBox => content_box,
+    }
+}
+
+// Resolves the drawn size of one background tile, in CSS px, against the
+// positioning area.
+//
+// `cover`/`contain` preserve the intrinsic aspect ratio; explicit lengths and
+// percentages are resolved against the corresponding axis (an `auto` axis
+// keeps the intrinsic ratio).
+pub fn background_tile_size(
+    positioning_area: Rect,
+    image_size: (u32, u32),
+    size: BackgroundSize,
+) -> (f32, f32) {
+    let intrinsic_width = image_size.0.to_f32()
+    let intrinsic_height = image_size.1.to_f32()
+    if intrinsic_width <= 0.0 || intrinsic_height <= 0.0 {
+        return (0.0, 0.0)
+    }
+    let area_width = positioning_area.width.max(0.0)
+    let area_height = positioning_area.height.max(0.0)
+    let resolved = match size {
+        .Auto => (intrinsic_width, intrinsic_height),
+        .Cover => {
+            if area_width <= 0.0 || area_height <= 0.0 {
+                (intrinsic_width, intrinsic_height)
+            } else {
+                let scale = (area_width / intrinsic_width).max(area_height / intrinsic_height)
+                (intrinsic_width * scale, intrinsic_height * scale)
+            }
+        }
+        .Contain => {
+            if area_width <= 0.0 || area_height <= 0.0 {
+                (intrinsic_width, intrinsic_height)
+            } else {
+                let scale = (area_width / intrinsic_width).min(area_height / intrinsic_height)
+                (intrinsic_width * scale, intrinsic_height * scale)
+            }
+        }
+        .Explicit(width, height) => {
+            let resolved_width = resolve_axis_length(width, area_width)
+            let resolved_height = resolve_axis_length(height, area_height)
+            match (resolved_width, resolved_height) {
+                (.Some(w), .Some(h)) => (w, h),
+                (.Some(w), .None) => (w, w * intrinsic_height / intrinsic_width),
+                (.None, .Some(h)) => (h * intrinsic_width / intrinsic_height, h),
+                (.None, .None) => (intrinsic_width, intrinsic_height),
+            }
+        }
+    }
+    let width = resolved.0
+    let height = resolved.1
+    (
+        if width.is_finite() { width.max(0.0) } else { 0.0 },
+        if height.is_finite() { height.max(0.0) } else { 0.0 },
+    )
+}
+
+priv fn resolve_axis_length(length: Length, area: f32) -> Option<f32> {
+    match length {
+        .Px(px) => .Some(px.max(0.0)),
+        .Percent(pct) => .Some((area * pct / 100.0).max(0.0)),
+        .Auto => .None,
+    }
+}
+
+// Resolves one `background-position` component to an offset from the
+// positioning-area origin. Percentages place the tile proportionally to the
+// leftover space.
+priv fn resolve_position(value: Length, area: f32, tile: f32) -> f32 {
+    let offset = match value {
+        .Px(px) => px,
+        .Percent(pct) => (area - tile) * (pct / 100.0),
+        .Auto => 0.0,
+    }
+    if offset.is_finite() { offset } else { 0.0 }
+}
+
+priv fn overlaps(a: Rect, b: Rect) -> bool {
+    a.x < b.x + b.width && a.x + a.width > b.x && a.y < b.y + b.height && a.y + a.height > b.y
+}
+
+priv fn intersects_clip(origin: f32, tile: f32, clip_origin: f32, clip_end: f32) -> bool {
+    origin < clip_end && origin + tile > clip_origin
+}
+
+// f32 -> i64 with Rust's saturating `as` semantics (NaN maps to 0).
+priv fn saturating_i64(value: f32) -> i64 {
+    if value.is_nan() {
+        return 0
+    }
+    if value >= 9_223_372_036_854_775_807.0 {
+        return 9_223_372_036_854_775_807
+    }
+    if value <= -9_223_372_036_854_775_808.0 {
+        return -9_223_372_036_854_775_808
+    }
+    value.to_i64()
+}
+
+// Plans one axis: returns the adjusted tile length and the tile origins whose
+// rects intersect `clip` (CSS Backgrounds 3 §2.3).
+pub fn plan_axis(
+    positioning_origin: f32,
+    positioning_length: f32,
+    clip_origin: f32,
+    clip_length: f32,
+    position: Length,
+    tile_size: f32,
+    repeat: BackgroundRepeatAxis,
+    limit: u64,
+) -> (f32, Vec<f32>) {
+    let tile = tile_size
+    let origins: Vec<f32> = []
+    // Early-return on non-finite inputs (issue #538).
+    if !positioning_origin.is_finite()
+        || !positioning_length.is_finite()
+        || !clip_origin.is_finite()
+        || !clip_length.is_finite()
+        || !tile.is_finite()
+    {
+        return (positioning_length, origins)
+    }
+    let clip_end = clip_origin + clip_length
+    match repeat {
+        .Repeat => {
+            let base = positioning_origin + resolve_position(position, positioning_length, tile)
+            if tile > 0.0 {
+                // Huge offsets saturate the float -> int casts; `±1` must not overflow.
+                let start = saturating_i64(((clip_origin - base - tile) / tile).floor()).saturating_sub(1)
+                let end = saturating_i64(((clip_end - base) / tile).ceil()).saturating_add(1)
+                // Huge quotients saturate the casts; `end - start` can then overflow.
+                let span = end.saturating_sub(start)
+                let count = if span <= 0 { 0 } else { span.to_u64().min(limit) }
+                for step in 0..count {
+                    let origin = base + (start + step.to_i64()).to_f32() * tile
+                    if intersects_clip(origin, tile, clip_origin, clip_end) {
+                        origins.push(origin)
+                    }
+                }
+            } else if intersects_clip(base, tile, clip_origin, clip_end) {
+                origins.push(base)
+            }
+        }
+        .NoRepeat => {
+            let base = positioning_origin + resolve_position(position, positioning_length, tile)
+            if intersects_clip(base, tile, clip_origin, clip_end) {
+                origins.push(base)
+            }
+        }
+        .Round => {
+            // Scale the tile so a whole number of copies fits the positioning area.
+            if tile > 0.0 && positioning_length > 0.0 {
+                let count_f = (positioning_length / tile).round().max(1.0)
+                // A sub-pixel background-size makes `count` infinite and the
+                // rescaled tile 0: bound the iteration at the tile cap instead.
+                if !count_f.is_finite() {
+                    return (positioning_length / count_f.max(1.0), origins)
+                }
+                let adjusted = positioning_length / count_f
+                // Start at the first tile that can reach the clip: truncating the
+                // first `limit` indices would drop every visible tile when the
+                // clip is far from the positioning origin.
+                let total = count_f.to_u64()
+                let start = if adjusted > 0.0 {
+                    (((clip_origin - positioning_origin) / adjusted).floor().max(0.0).to_u64())
+                        .min(total)
+                } else {
+                    0
+                }
+                let end = total.min(start.saturating_add(limit))
+                for index in start..end {
+                    if origins.len() >= limit {
+                        break
+                    }
+                    let origin = positioning_origin + index.to_f32() * adjusted
+                    if intersects_clip(origin, adjusted, clip_origin, clip_end) {
+                        origins.push(origin)
+                    }
+                }
+                return (adjusted, origins)
+            } else if intersects_clip(positioning_origin, tile, clip_origin, clip_end) {
+                origins.push(positioning_origin)
+            }
+        }
+        .Space => {
+            // Distribute whole tiles with equal interior gaps; a single tile is
+            // centred and a too-large tile behaves like no-repeat (CSS Backgrounds 3 §2.3).
+            if tile > 0.0 && positioning_length >= tile {
+                let count_f = (positioning_length / tile).floor().max(1.0)
+                if !count_f.is_finite() {
+                    return (tile, origins)
+                }
+                let count = count_f.to_u64()
+                if count == 1 {
+                    let origin = positioning_origin + (positioning_length - tile) / 2.0
+                    if intersects_clip(origin, tile, clip_origin, clip_end) {
+                        origins.push(origin)
+                    }
+                } else {
+                    let gap = (positioning_length - count.to_f32() * tile)
+                        / (count - 1).to_f32()
+                    if !gap.is_finite() {
+                        return (tile, origins)
+                    }
+                    let step = tile + gap
+                    let start = if step > 0.0 {
+                        (((clip_origin - positioning_origin) / step).floor().max(0.0).to_u64())
+                            .min(count)
+                    } else {
+                        0
+                    }
+                    let end = count.min(start.saturating_add(limit))
+                    for index in start..end {
+                        if origins.len() >= limit {
+                            break
+                        }
+                        let origin = positioning_origin + index.to_f32() * (tile + gap)
+                        if intersects_clip(origin, tile, clip_origin, clip_end) {
+                            origins.push(origin)
+                        }
+                    }
+                }
+            } else if intersects_clip(positioning_origin, tile, clip_origin, clip_end) {
+                origins.push(positioning_origin)
+            }
+        }
+    }
+    if origins.len() > limit {
+        origins.truncate(limit)
+    }
+    (tile, origins)
+}
+
+// Computes the placement rectangles of a single `background-image` layer.
+//
+// `positioning_area` is selected by `background-origin` (or the viewport for
+// `background-attachment: fixed`); `clip_area` by `background-clip`. Returned
+// rects are not clipped: the painter pushes a clip to `clip_area` around the
+// whole layer. Only tiles intersecting `clip_area` are returned, row-major,
+// capped to MAX_BACKGROUND_TILES.
+pub fn background_tiles_with_origin(
+    positioning_area: Rect,
+    clip_area: Rect,
+    image_size: (u32, u32),
+    repeat: BackgroundRepeat,
+    size: BackgroundSize,
+    position: BackgroundPosition,
+) -> Vec<Rect> {
+    if positioning_area.width <= 0.0
+        || positioning_area.height <= 0.0
+        || clip_area.width <= 0.0
+        || clip_area.height <= 0.0
+    {
+        return []
+    }
+    let (base_width, base_height) = background_tile_size(positioning_area, image_size, size)
+    tiles_for_resolved_size(positioning_area, clip_area, base_width, base_height, repeat, position)
+}
+
+// Computes the tiles of a gradient background layer.
+//
+// CSS gradients have no intrinsic dimensions (CSS Images 3 §3.2.1), so
+// `auto`/`cover`/`contain` resolve to the whole positioning area; explicit
+// lengths/percentages scale the gradient tile as usual.
+pub fn background_gradient_tiles(
+    positioning_area: Rect,
+    clip_area: Rect,
+    repeat: BackgroundRepeat,
+    size: BackgroundSize,
+    position: BackgroundPosition,
+) -> Vec<Rect> {
+    if positioning_area.width <= 0.0
+        || positioning_area.height <= 0.0
+        || clip_area.width <= 0.0
+        || clip_area.height <= 0.0
+    {
+        return []
+    }
+    let (base_width, base_height) = match size {
+        .Auto | .Cover | .Contain => (positioning_area.width, positioning_area.height),
+        .Explicit(width, height) => (
+            resolve_gradient_axis(width, positioning_area.width),
+            resolve_gradient_axis(height, positioning_area.height),
+        ),
+    }
+    tiles_for_resolved_size(positioning_area, clip_area, base_width, base_height, repeat, position)
+}
+
+// Resolves one explicit gradient-size axis: `auto` fills the positioning area.
+priv fn resolve_gradient_axis(length: Length, area: f32) -> f32 {
+    match length {
+        .Px(px) => px.max(0.0),
+        .Percent(pct) => (area * pct / 100.0).max(0.0),
+        .Auto => area,
+    }
+}
+
+// Cartesian product of the per-axis tile origins for a resolved tile size.
+priv fn tiles_for_resolved_size(
+    positioning_area: Rect,
+    clip_area: Rect,
+    base_width: f32,
+    base_height: f32,
+    repeat: BackgroundRepeat,
+    position: BackgroundPosition,
+) -> Vec<Rect> {
+    if base_width <= 0.0 || base_height <= 0.0 {
+        return []
+    }
+    let x_result = plan_axis(
+        positioning_area.x,
+        positioning_area.width,
+        clip_area.x,
+        clip_area.width,
+        position.x,
+        base_width,
+        repeat.x,
+        MAX_BACKGROUND_TILES,
+    )
+    let tile_width = x_result.0
+    let x_origins = x_result.1
+    let x_count = if x_origins.len() > 0 { x_origins.len() } else { 1 }
+    let remaining = MAX_BACKGROUND_TILES / x_count
+    let y_result = plan_axis(
+        positioning_area.y,
+        positioning_area.height,
+        clip_area.y,
+        clip_area.height,
+        position.y,
+        base_height,
+        repeat.y,
+        if remaining > 0 { remaining } else { 1 },
+    )
+    let tile_height = y_result.0
+    let y_origins = y_result.1
+    let tiles: Vec<Rect> = []
+    for yi in 0..y_origins.len() {
+        for xi in 0..x_origins.len() {
+            if tiles.len() >= MAX_BACKGROUND_TILES {
+                return tiles
+            }
+            let tile = Rect.new(x_origins[xi], y_origins[yi], tile_width, tile_height)
+            if overlaps(tile, clip_area) {
+                tiles.push(tile)
+            }
+        }
+    }
+    tiles
+}
+
+// Backwards-compatible single-box variant: positioning area and clip both `box`.
+pub fn background_tiles(
+    box_rect: Rect,
+    image_size: (u32, u32),
+    repeat: BackgroundRepeat,
+    size: BackgroundSize,
+    position: BackgroundPosition,
+) -> Vec<Rect> {
+    background_tiles_with_origin(box_rect, box_rect, image_size, repeat, size, position)
+}
+
+// Whether the layer's `background-attachment` positions it against the viewport.
+pub fn uses_viewport_positioning(attachment: BackgroundAttachment) -> bool {
+    attachment == BackgroundAttachment.Fixed
+}

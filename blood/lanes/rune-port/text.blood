@@ -1,0 +1,333 @@
+namespace cruor_rune
+
+// Small text helpers shared by the shell model.
+//
+// The oracle is Rust and leans on `String`/`str` methods (`replace`, `split`,
+// `to_ascii_lowercase`, `lines`, ...). Blood's `str` API is intentionally
+// smaller, so this file provides exactly the operations the ported modules
+// need, byte-oriented and allocation-explicit.
+
+// Byte values used by the text splitters. Numeric so calls stay u8-clean.
+pub const BYTE_TAB: u8 = 9
+pub const BYTE_LF: u8 = 10
+pub const BYTE_SLASH: u8 = 47
+pub const BYTE_COLON: u8 = 58
+pub const BYTE_EQ: u8 = 61
+
+// Owns a slice of `s`: the slice is a `view str`, so `to_owned` materialises it.
+pub fn own_slice(s: str, start: u64, end: u64) -> str {
+    let piece: view str = s[start..end]
+    piece.to_owned()
+}
+
+// Byte width of the UTF-8 scalar starting at byte `i`.
+pub fn char_len_at(s: str, i: u64) -> u64 {
+    let end = i + 1
+    while end < s.len() && !s.is_char_boundary(end) {
+        end += 1
+    }
+    end - i
+}
+
+// ASCII-only lowercase; other scalars are copied unchanged
+// (Rust `str::to_ascii_lowercase`).
+pub fn ascii_lower(s: str) -> str {
+    let out: str = ""
+    for ch in s.chars() {
+        let c: u32 = ch
+        if c >= 'A' && c <= 'Z' {
+            std.text.push_scalar(mut out, c + 32)
+        } else {
+            std.text.push_scalar(mut out, c)
+        }
+    }
+    out
+}
+
+// ASCII-only lowercase of one code point.
+pub fn ascii_lower_cp(c: u32) -> u32 {
+    if c >= 'A' && c <= 'Z' { c + 32 } else { c }
+}
+
+// Rust `str::eq_ignore_ascii_case`.
+pub fn eq_ignore_ascii_case(a: str, b: str) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    let i: u64 = 0
+    while i < a.len() {
+        if ascii_lower_cp(a.byte(i).to_u32()) != ascii_lower_cp(b.byte(i).to_u32()) {
+            return false
+        }
+        i += 1
+    }
+    true
+}
+
+// First occurrence of byte `needle`, or None (Rust `str::find(char)`).
+pub fn find_byte(s: str, needle: u8) -> Option<u64> {
+    let i: u64 = 0
+    while i < s.len() {
+        if s.byte(i) == needle {
+            return .Some(i)
+        }
+        i += 1
+    }
+    return .None
+}
+
+// First occurrence at or after `from`.
+pub fn find_byte_from(s: str, needle: u8, from: u64) -> Option<u64> {
+    let i = from
+    while i < s.len() {
+        if s.byte(i) == needle {
+            return .Some(i)
+        }
+        i += 1
+    }
+    return .None
+}
+
+// Last occurrence of byte `needle` (Rust `rsplit`/`rfind` half).
+pub fn rfind_byte(s: str, needle: u8) -> Option<u64> {
+    let i = s.len()
+    while i > 0 {
+        if s.byte(i - 1) == needle {
+            return .Some(i - 1)
+        }
+        i -= 1
+    }
+    return .None
+}
+
+// Splits on one byte separator, keeping empty fields (Rust `str::split`).
+pub fn split_on(s: str, sep: u8) -> Vec<str> {
+    let out: Vec<str> = []
+    let start: u64 = 0
+    let i: u64 = 0
+    while i < s.len() {
+        if s.byte(i) == sep {
+            out.push(own_slice(s, start, i))
+            start = i + 1
+        }
+        i += 1
+    }
+    out.push(own_slice(s, start, s.len()))
+    out
+}
+
+// Splits on `\n` (Rust `str::lines`): a trailing newline opens no extra line
+// and a `\r\n` ending loses its `\r`.
+pub fn lines(s: str) -> Vec<str> {
+    let parts = split_on(s, BYTE_LF)
+    let out: Vec<str> = []
+    let i: u64 = 0
+    while i < parts.len() {
+        if i + 1 == parts.len() && parts[i].len() == 0 {
+            // A trailing newline does not open an extra line.
+        } else {
+            let part = parts[i].clone()
+            if part.ends_with("\r") {
+                out.push(own_slice(part, 0, part.len() - 1))
+            } else {
+                out.push(part)
+            }
+        }
+        i += 1
+    }
+    out
+}
+
+// Splits once at the first `sep` (Rust `str::split_once`).
+pub fn split_once(s: str, sep: u8) -> Option<(str, str)> {
+    match find_byte(s, sep) {
+        .Some(at) => .Some((own_slice(s, 0, at), own_slice(s, at + 1, s.len()))),
+        .None => .None,
+    }
+}
+
+// Parses a decimal `u64`, rejecting empty text and non-digits
+// (Rust `str::parse::<u64>`).
+pub fn parse_u64_digits(s: str) -> Option<u64> {
+    let text = s.trim()
+    if text.len() == 0 {
+        return .None
+    }
+    let value: u64 = 0
+    let i: u64 = 0
+    while i < text.len() {
+        let b = text.byte(i)
+        if b < 48 || b > 57 {
+            return .None
+        }
+        value = value * 10 + (b - 48).to_u64()
+        i += 1
+    }
+    return .Some(value)
+}
+
+// `value` rounded to two decimals as text (`1.25` -> "1.25", `1.0` -> "1.00").
+// Rust uses `format!("{zoom:.2}")` for the settings file.
+pub fn format_2dp(value: f32) -> str {
+    let scaled = (value * 100.0).round().to_u64()
+    let whole = scaled / 100
+    let frac = scaled % 100
+    let out: str = ""
+    std.text.push_u64(mut out, whole)
+    out.push(".")
+    if frac < 10 {
+        out.push("0")
+    }
+    std.text.push_u64(mut out, frac)
+    out
+}
+
+// Escapes a TSV field: backslash, tab and newline (bookmark/history store).
+pub fn escape_tsv(field: str) -> str {
+    let out: str = ""
+    for ch in field.chars() {
+        let c: u32 = ch
+        if c == '\\' {
+            out.push("\\\\")
+        } else if c == '\t' {
+            out.push("\\t")
+        } else if c == '\n' {
+            out.push("\\n")
+        } else {
+            std.text.push_scalar(mut out, c)
+        }
+    }
+    out
+}
+
+// Inverse of `escape_tsv`; an unknown escape keeps the escaped byte.
+pub fn unescape_tsv(field: str) -> str {
+    let out: str = ""
+    let i: u64 = 0
+    while i < field.len() {
+        let b = field.byte(i)
+        if b != '\\' {
+            let w = char_len_at(field, i)
+            out.push(own_slice(field, i, i + w))
+            i += w
+            continue
+        }
+        if i + 1 >= field.len() {
+            out.push("\\")
+            i += 1
+            continue
+        }
+        let next = field.byte(i + 1)
+        if next == 't' {
+            out.push("\t")
+            i += 2
+        } else if next == 'n' {
+            out.push("\n")
+            i += 2
+        } else {
+            // Unknown escape (including `\\`): keep the whole escaped scalar.
+            let w = char_len_at(field, i + 1)
+            out.push(own_slice(field, i + 1, i + 1 + w))
+            i += 1 + w
+        }
+    }
+    out
+}
+
+// Drops the first `n` items of a vector (Rust `Vec::drain(..n)`).
+pub fn drop_front(v: Vec<str>, n: u64) -> Vec<str> {
+    let out: Vec<str> = []
+    let i = n
+    while i < v.len() {
+        out.push(v[i].clone())
+        i += 1
+    }
+    out
+}
+
+// Index of `needle` in `items`, or None (Rust `iter().position`).
+pub fn position_str(items: Vec<str>, needle: str) -> Option<u64> {
+    let i: u64 = 0
+    while i < items.len() {
+        if items[i] == needle {
+            return .Some(i)
+        }
+        i += 1
+    }
+    return .None
+}
+
+// True when `haystack` starts with `prefix` at byte offset `at`.
+pub fn starts_with_at(haystack: str, prefix: str, at: u64) -> bool {
+    if at + prefix.len() > haystack.len() {
+        return false
+    }
+    let i: u64 = 0
+    while i < prefix.len() {
+        if haystack.byte(at + i) != prefix.byte(i) {
+            return false
+        }
+        i += 1
+    }
+    true
+}
+
+test "ascii case folding leaves non-ascii bytes alone" {
+    assert ascii_lower("ABC") == "abc"
+    assert ascii_lower("AñB") == "añb"
+    assert eq_ignore_ascii_case("Content-Type", "content-type")
+    assert !eq_ignore_ascii_case("a", "á")
+    assert ascii_lower_cp(90) == 122
+}
+
+test "split and lines keep the documented empty fields" {
+    let fields = split_on("a\tb\t", BYTE_TAB)
+    assert fields.len() == 3
+    assert fields[0] == "a"
+    assert fields[2] == ""
+    assert lines("a\nb\n") == ["a", "b"]
+    assert lines("a\n\nb") == ["a", "", "b"]
+    assert lines("").len() == 0
+    assert split_once("k=v=w", BYTE_EQ) == .Some(("k", "v=w"))
+    assert split_once("bare", BYTE_EQ) == .None
+}
+
+test "find helpers mirror str find and rfind" {
+    assert find_byte("a/b/c", BYTE_SLASH) == .Some(1)
+    assert find_byte_from("a/b/c", BYTE_SLASH, 2) == .Some(3)
+    assert rfind_byte("a/b/c", BYTE_SLASH) == .Some(3)
+    assert find_byte("abc", 120) == .None
+}
+
+test "parse and format numbers" {
+    assert parse_u64_digits(" 42 ") == .Some(42)
+    assert parse_u64_digits("") == .None
+    assert parse_u64_digits("4x") == .None
+    assert format_2dp(1.0) == "1.00"
+    assert format_2dp(1.25) == "1.25"
+    assert format_2dp(0.5) == "0.50"
+}
+
+test "tsv escapes round-trip" {
+    let raw = "a\tb\nc\\d"
+    let escaped = escape_tsv(raw)
+    assert escaped == "a\\tb\\nc\\\\d"
+    assert unescape_tsv(escaped) == raw
+    assert unescape_tsv("x\\q") == "xq"
+}
+
+test "slice ownership and prefix checks" {
+    let s = "héllo"
+    assert own_slice(s, 0, 3) == "hé"
+    assert char_len_at(s, 0) == 1
+    assert char_len_at(s, 1) == 2
+    assert starts_with_at(s, "llo", 3)
+    assert !starts_with_at(s, "llo", 4)
+}
+
+test "position and drop_front" {
+    assert position_str(["a", "b", "c"], "b") == .Some(1)
+    assert position_str(["a"], "z") == .None
+    assert drop_front(["a", "b", "c"], 2) == ["c"]
+    assert drop_front(["a"], 5).len() == 0
+}

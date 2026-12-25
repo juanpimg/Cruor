@@ -1,0 +1,481 @@
+namespace cruor
+
+// W4 / WS-4.2: CSS background layers (CSS Backgrounds 3 §2.3-2.7).
+// Tile geometry adapted from lanes/paint-port/background.blood to u64 rects.
+// Style is @derive(Copy, Eq), which forbids str/Vec fields, so BgLayer keeps
+// copyable geometry/flags while URLs and gradient stops live in Resources.
+// Limitations: radial/conic/repeating -> linear ramp;
+// background-clip: text -> border box; local/fixed -> scroll.
+
+pub const MAX_BACKGROUND_TILES: u64 = 4096
+
+@derive(Copy, Eq)
+pub enum BgLength { Px(f32), Percent(f32), Auto }
+
+@derive(Copy, Eq)
+pub struct BgPosition { x: BgLength, y: BgLength }
+
+@derive(Copy, Eq)
+pub enum BgSize { Auto, Cover, Contain, Explicit(BgLength, BgLength) }
+
+@derive(Copy, Eq)
+pub struct BgLayer {
+    pub has_image: bool,
+    pub has_gradient: bool,
+    pub repeat: cruor_css.BackgroundRepeat,
+    pub size: BgSize,
+    pub position: BgPosition,
+    pub origin: cruor_css.BackgroundOrigin,
+    pub clip: cruor_css.BackgroundClip,
+    pub attachment: cruor_css.BackgroundAttachment,
+}
+
+pub fn BgLayer.default() -> BgLayer {
+    BgLayer {
+        has_image: false,
+        has_gradient: false,
+        repeat: cruor_css.BackgroundRepeat.repeat(),
+        size: .Auto,
+        position: BgPosition { x: .Percent(0.0), y: .Percent(0.0) },
+        origin: .PaddingBox,
+        clip: .BorderBox,
+        attachment: .Scroll,
+    }
+}
+
+fn bg_len(l: cruor_css.Length) -> BgLength {
+    match l { .Px(v) => .Px(v), .Percent(v) => .Percent(v), .Auto => .Auto }
+}
+
+fn bg_size(s: cruor_css.BackgroundSize) -> BgSize {
+    match s {
+        .Auto => .Auto, .Cover => .Cover, .Contain => .Contain,
+        .Explicit(w, h) => .Explicit(bg_len(w), bg_len(h)),
+    }
+}
+
+fn bg_pos(p: cruor_css.BackgroundPosition) -> BgPosition {
+    BgPosition { x: bg_len(p.x), y: bg_len(p.y) }
+}
+
+fn bg_image_token(value: str, shorthand: bool) -> str {
+    let parts = cruor_css.split_css_commas(value)
+    if parts.len() == 0 { return "" }
+    let first = parts[0].clone()
+    if !shorthand { return first.trim().clone() }
+    for comp in cruor_css.split_components(first) {
+        let c = cruor_css.trim_commas(comp).trim()
+        let low = ascii_lower(c)
+        if low.starts_with("url(") || low.contains("gradient(") || low.starts_with("image-set(") {
+            return c.clone()
+        }
+    }
+    ""
+}
+
+fn bg_image_of(comp: str, font: u64, root: u64) -> (Option<str>, Option<cruor_css.Gradient>) {
+    if comp.len() == 0 { return (.None, .None) }
+    cruor_css.parse_background_image_component(comp, font.to_f32(), root.to_f32(), cruor_css.Color.black())
+}
+
+// Parses the `background` shorthand into a fresh layer (CSS Backgrounds 3 §3.11:
+// omitted longhands reset to their initial values).
+fn bg_size_tok(t: str) -> bool {
+    let low = ascii_lower(t)
+    low == "auto" || low == "cover" || low == "contain" || (t.len() > 0 && t.byte(0) >= 48
+        && t.byte(0) <= 57 && cruor_css.Length.parse(t, 16.0, 16.0).is_some())
+}
+
+// Finds the top-level `/` of `<bg-position> / <bg-size>` (CSS Backgrounds 3
+// §3.11), mirroring cruor_css.split_components' paren/quote state so
+// `url(assets/a.png)` and `url(https://...)` never split the shorthand.
+
+fn bg_parse_shorthand(value: str, font: u64, root: u64) -> BgLayer {
+    let l = BgLayer.default()
+    let parts = cruor_css.split_css_commas(value)
+    if parts.len() == 0 { return l }
+    let v = parts[0].clone()
+    let slash = bg_shorthand_slash(v)
+    // In `position / size`, only the 1-2 tokens right after '/' are the size.
+    let empty_tail: Vec<str> = []
+    let (head, tail) = match slash {
+        .Some(pos) => (v[0..pos].trim().clone(), cruor_css.split_components(v[pos + 1..])),
+        .None => (v.clone(), empty_tail),
+    }
+    let n_size: u64 = if tail.len() >= 2 && bg_size_tok(tail[0]) && bg_size_tok(tail[1]) { 2 }
+        else if tail.len() >= 1 && bg_size_tok(tail[0]) { 1 } else { 0 }
+    if n_size > 0 {
+        let sz = if n_size == 1 { tail[0].clone() } else { "${tail[0]} ${tail[1]}" }
+        if cruor_css.BackgroundSize.parse(sz, font.to_f32(), root.to_f32()) is .Some(s) { l.size = bg_size(s) }
+    }
+    for k in n_size..tail.len() {
+        head.push(" ")
+        head.push(tail[k].clone())
+    }
+    let (u, g) = bg_image_of(bg_image_token(head.clone(), true), font, root)
+    l.has_image = u.is_some()
+    l.has_gradient = g.is_some()
+    let pos_parts: str = ""
+    let boxes: Vec<str> = []
+    let comps = cruor_css.split_components(head)
+    let ci: u64 = 0
+    while ci < comps.len() {
+        let comp = comps[ci].clone()
+        ci += 1
+        let c = cruor_css.trim_commas(comp).trim()
+        let low = ascii_lower(c)
+        if low == "none" || low.starts_with("url(") || low.contains("gradient(")
+            || low.starts_with("image-set(") || parse_color(c) is .Some(_) { continue }
+        if cruor_css.BackgroundRepeat.parse(c) is .Some(r) {
+            // CSS Backgrounds 3 §2.4: `<repeat-style>{1,2}`, e.g. `space round`.
+            let rep = r
+            if ci < comps.len() {
+                let next_raw = comps[ci].clone()
+                let next = cruor_css.trim_commas(next_raw).trim()
+                let low_next = ascii_lower(next)
+                if low_next != "repeat-x" && low_next != "repeat-y"
+                    && cruor_css.BackgroundRepeatAxis.parse(next) is .Some(axis) {
+                    rep.y = axis
+                    ci += 1
+                }
+            }
+            l.repeat = rep
+            continue
+        }
+        if low == "border-box" || low == "padding-box" || low == "content-box" {
+            boxes.push(low.clone())
+            continue
+        }
+        if low == "text" { l.clip = .Text; continue }
+        if cruor_css.BackgroundAttachment.parse(low) is .Some(a) { l.attachment = a; continue }
+        if pos_parts.len() > 0 { pos_parts.push(" ") }
+        pos_parts.push(c)
+    }
+    if pos_parts.len() > 0 {
+        if cruor_css.BackgroundPosition.parse(pos_parts, font.to_f32(), root.to_f32()) is .Some(p) {
+            l.position = bg_pos(p)
+        }
+    }
+    if boxes.len() >= 1 {
+        if cruor_css.BackgroundOrigin.parse(boxes[0]) is .Some(o) { l.origin = o }
+        let clip_s = if boxes.len() >= 2 { boxes[1].clone() } else { boxes[0].clone() }
+        if cruor_css.BackgroundClip.parse(clip_s) is .Some(c) { l.clip = c }
+    }
+    l
+}
+
+// Applies one background declaration to a Style layer (the first declaration
+// creates the default layer). Returns None only for unknown property names.
+pub fn apply_bg_decl(layer: Option<BgLayer>, name: str, value: str, font: u64, root: u64) -> Option<BgLayer> {
+    if name == "background" { return .Some(bg_parse_shorthand(value, font, root)) }
+    let l = match layer { .Some(x) => x, .None => BgLayer.default() }
+    if name == "background-color" { return .Some(l) }
+    let ff = font.to_f32()
+    let rf = root.to_f32()
+    if name == "background-image" {
+        let (u, g) = bg_image_of(bg_image_token(value, false), font, root)
+        l.has_image = u.is_some()
+        l.has_gradient = g.is_some()
+    } else if name == "background-repeat" {
+        if cruor_css.BackgroundRepeat.parse(value) is .Some(r) { l.repeat = r }
+    } else if name == "background-position" {
+        if cruor_css.BackgroundPosition.parse(value, ff, rf) is .Some(p) { l.position = bg_pos(p) }
+    } else if name == "background-size" {
+        if cruor_css.BackgroundSize.parse(value, ff, rf) is .Some(s) { l.size = bg_size(s) }
+    } else if name == "background-origin" {
+        if cruor_css.BackgroundOrigin.parse(value) is .Some(o) { l.origin = o }
+    } else if name == "background-clip" {
+        if cruor_css.BackgroundClip.parse(value) is .Some(c) { l.clip = c }
+    } else if name == "background-attachment" {
+        if cruor_css.BackgroundAttachment.parse(value) is .Some(a) { l.attachment = a }
+    }
+    .Some(l)
+}
+
+fn bg_is_property(name: str) -> bool {
+    name == "background" || name == "background-image" || name == "background-repeat"
+        || name == "background-position" || name == "background-size" || name == "background-origin"
+        || name == "background-clip" || name == "background-attachment" || name == "background-color"
+}
+
+fn bg_vec_len(l: BgLength, area: f32) -> f32 { bg_axis_len(l, area) ?? area }
+
+fn bg_grad_angle(kind: cruor_css.GradientKind) -> u64 {
+    let deg = match kind {
+        .Linear(lin) => match lin.direction {
+            .Angle(a) => a, .ToTop => 0.0, .ToTopRight => 45.0, .ToRight => 90.0,
+            .ToBottomRight => 135.0, .ToBottom => 180.0, .ToBottomLeft => 225.0,
+            .ToLeft => 270.0, .ToTopLeft => 315.0,
+        },
+        _ => 180.0,
+    }
+    // CSS 0deg points up; grad_fill_linear 0deg points right.
+    let norm = if deg < 0.0 { deg + 360.0 } else { deg }
+    ((((norm.to_i64() % 360 + 360) % 360) + 270) % 360).to_u64()
+}
+
+// Approximate length of the gradient line of a tile in px, matching
+// grad_fill_linear's `w*|dx| + h*|dy|` extent (CSS Images 3 §3.2.1).
+fn bg_grad_extent_px(w: u64, h: u64, angle: u64) -> f32 {
+    let (dx, dy) = grad_direction(angle)
+    ((w * grad_abs(dx) + h * grad_abs(dy)) / 1_000_000).to_f32()
+}
+
+// CSS Images 3 §3.4 stop-position fixup -> GradStop offsets in 0..100.
+// Absolute (`px`) stops are converted against the gradient line length
+// `axis_px` rather than a hardcoded 1024 px box.
+pub fn bg_grad_stops_raw(stops: Vec<cruor_css.GradientStop>, axis_px: f32) -> Vec<GradStop> {
+    let out: Vec<GradStop> = []
+    let n: u64 = if stops.len() > 64 { 64 } else { stops.len() }
+    if n == 0 { return out }
+    let axis = if axis_px.is_finite() && axis_px > 0.0 { axis_px } else { 1024.0 }
+    let offs: Vec<f32> = []
+    for i in 0..n {
+        let p = match stops[i].position {
+            .Some(.Percent(v)) => v,
+            .Some(.Px(v)) => v * 100.0 / axis,
+            _ => -1.0,
+        }
+        offs.push(p)
+    }
+    if offs[0] < 0.0 { offs[0] = 0.0 }
+    if offs[n - 1] < 0.0 { offs[n - 1] = 100.0 }
+    let i: u64 = 0
+    while i < n {
+        if offs[i] < 0.0 {
+            let j = i + 1
+            while j < n && offs[j] < 0.0 { j += 1 }
+            let lo = offs[i - 1]
+            let hi = offs[j]
+            let span = (j - i + 1).to_f32()
+            let k: u64 = 0
+            while k < j - i {
+                offs[i + k] = lo + (hi - lo) * (k + 1).to_f32() / span
+                k += 1
+            }
+            i = j
+        } else { i += 1 }
+    }
+    let prev: f32 = 0.0
+    for i in 0..n {
+        prev = std.f32.max(offs[i], prev)
+        let c = stops[i].color
+        out.push(GradStop.new(prev.to_u64(), Color.rgba(c.r, c.g, c.b, c.a)))
+    }
+    out
+}
+
+fn bg_grad_stops(g: cruor_css.Gradient, axis_px: f32) -> Vec<GradStop> { bg_grad_stops_raw(g.stops, axis_px) }
+
+// Cascade lookup for background declarations of one element, mirroring
+// compute_one in style_cascade.blood (specificity + inline style last).
+// The 5-arg form keeps the historical 1024x600 viewport for tests;
+// load_images_vp uses the _vp form so @media matches the real viewport.
+pub fn bg_resolve_for_node(d: Dom, rules: Vec<Rule>, node: u64, font: u64, root: u64) -> (Option<BgLayer>, Option<str>, Vec<GradStop>, u64) {
+    let (l, u, s, a, _) = bg_resolve_for_node_vp(d, rules, node, font, root, Viewport.new(1024, 600))
+    (l, u, s, a)
+}
+
+pub fn bg_resolve_for_node_vp(d: Dom, rules: Vec<Rule>, node: u64, font: u64, root: u64, vp: Viewport) -> (Option<BgLayer>, Option<str>, Vec<GradStop>, u64, Vec<cruor_css.GradientStop>) {
+    if d.kind(node) != .Element { return (.None, .None, [], 90, []) }
+    let layer: Option<BgLayer> = .None
+    let url: Option<str> = .None
+    let stops: Vec<GradStop> = []
+    let raw_stops: Vec<cruor_css.GradientStop> = []
+    let angle: u64 = 90
+    let seen = Map.new<str, u64>()
+    let decls: Vec<Decl> = []
+    for r in rules {
+        if !media_matches(r.media, vp) || !matches(r, d, node) { continue }
+        let spec = specificity(r.selector)
+        for decl in r.decls {
+            if (seen.lookup(decl.name) ?? 0) <= spec {
+                decls.push(decl.clone())
+                seen.insert(decl.name.clone(), spec)
+            }
+        }
+    }
+    for decl in parse_declarations(d.attr(node, "style") ?? "") { decls.push(decl.clone()) }
+    for decl in decls {
+        if !bg_is_property(decl.name) { continue }
+        layer = apply_bg_decl(layer, decl.name, decl.value, font, root)
+        if decl.name == "background-image" || decl.name == "background" {
+            let (u, g) = bg_image_of(bg_image_token(decl.value, decl.name == "background"), font, root)
+            url = u
+            stops = []
+            raw_stops = []
+            angle = 90
+            if g is .Some(grad) {
+                // At resolve time no element box exists yet: use the viewport
+                // extent as the fallback gradient line. paint_background_layer
+                // recomputes px stops against the real box via bg_grad_stops_raw.
+                let axis = vp.width.to_f32() + vp.height.to_f32()
+                stops = bg_grad_stops(grad, axis)
+                raw_stops = grad.stops.clone()
+                angle = bg_grad_angle(grad.kind)
+            }
+        }
+    }
+    (layer, url, stops, angle, raw_stops)
+}
+// ---------- pure tile geometry (u64 rectangles: x, y, w, h) ----------
+fn bg_sat_i64(v: f32) -> i64 {
+    if v.is_nan() { return 0 }
+    if v >= 9_223_372_036_854_775_807.0 { return 9_223_372_036_854_775_807 }
+    if v <= -9_223_372_036_854_775_808.0 { return -9_223_372_036_854_775_808 }
+    v.to_i64()
+}
+fn bg_to_u64(v: f32) -> u64 {
+    if !v.is_finite() || v <= 0.0 { 0 }
+    else if v >= 18_446_744_073_709_551_615.0 { std.u64.MAX } else { v.to_u64() }
+}
+fn bg_axis_len(l: BgLength, area: f32) -> Option<f32> {
+    match l {
+        .Px(px) => .Some(std.f32.max(px, 0.0)), .Percent(pct) => .Some(std.f32.max(area * pct / 100.0, 0.0)), .Auto => .None,
+    }
+}
+fn bg_position_off(l: BgLength, area: f32, tile: f32) -> f32 {
+    let off = match l {
+        .Px(px) => px, .Percent(pct) => (area - tile) * pct / 100.0, .Auto => 0.0,
+    }
+    if off.is_finite() { off } else { 0.0 }
+}
+fn bg_tile_size(area_w: f32, area_h: f32, img_w: u64, img_h: u64, size: BgSize) -> (f32, f32) {
+    let iw = img_w.to_f32()
+    let ih = img_h.to_f32()
+    if iw <= 0.0 || ih <= 0.0 { return (0.0, 0.0) }
+    let scale = match size {
+        .Auto => return (iw, ih),
+        .Cover => if area_w > 0.0 && area_h > 0.0 { std.f32.max(area_w / iw, area_h / ih) } else { 1.0 },
+        .Contain => if area_w > 0.0 && area_h > 0.0 { std.f32.min(area_w / iw, area_h / ih) } else { 1.0 },
+        .Explicit(w, h) => {
+            let rw = bg_axis_len(w, area_w)
+            let rh = bg_axis_len(h, area_h)
+            match (rw, rh) {
+                (.Some(a), .Some(b)) => return (a.max(0.0), b.max(0.0)),
+                (.Some(a), .None) => return (a.max(0.0), a.max(0.0) * ih / iw),
+                (.None, .Some(b)) => return (b.max(0.0) * iw / ih, b.max(0.0)),
+                (.None, .None) => return (iw, ih),
+            }
+        }
+    }
+    (iw * scale, ih * scale)
+}
+// Clamps a computed whole-tile count into 1..=cap (CSS Backgrounds 3 §2.4).
+fn bg_tile_count(fit: f32, cap: i64) -> i64 {
+    let hi = if cap < 1 { 1 } else { cap }
+    if !fit.is_finite() || fit >= hi.to_f32() { hi }
+    else if fit <= 1.0 { 1 }
+    else { let n = bg_sat_i64(fit); if n < 1 { 1 } else if n > hi { hi } else { n } }
+}
+// Tile origins on one axis whose rectangles intersect the clip interval.
+fn bg_plan_axis(pos_origin: f32, pos_len: f32, clip_origin: f32, clip_len: f32, position: BgLength, tile: f32, repeat: cruor_css.BackgroundRepeatAxis, limit: u64) -> (f32, Vec<f32>) {
+    let origins: Vec<f32> = []
+    if !pos_origin.is_finite() || !pos_len.is_finite() || !clip_origin.is_finite()
+        || !clip_len.is_finite() || !tile.is_finite() {
+        return (pos_len, origins)
+    }
+    let clip_end = clip_origin + clip_len
+    let base = pos_origin + bg_position_off(position, pos_len, tile)
+    if repeat == .NoRepeat {
+        if base < clip_end && base + tile > clip_origin { origins.push(base) }
+        return (tile, origins)
+    }
+    // CSS Backgrounds 3 §2.4: `space` and `round` ignore background-position,
+    // except `space` with an oversized image (placed as for `no-repeat`).
+    if repeat == .Space || repeat == .Round {
+        let cap_i = bg_sat_i64(limit.to_f32())
+        let cap = if cap_i < 1 { 1 } else { cap_i }
+        if pos_len <= 0.0 { return (tile, origins) }
+        if tile <= 0.0 || (repeat == .Space && tile > pos_len) {
+            if base < clip_end && base + tile > clip_origin { origins.push(base) }
+            return (tile, origins)
+        }
+        if repeat == .Space {
+            // CSS Backgrounds 3 §2.4: first and last tiles touch the edges;
+            // with n > 1 the leftover is divided into n-1 interior gaps.
+            let n = bg_tile_count((pos_len / tile).floor(), cap)
+            if n == 1 {
+                if base < clip_end && base + tile > clip_origin { origins.push(base) }
+                return (tile, origins)
+            }
+            let gap = (pos_len - n.to_f32() * tile) / (n.to_f32() - 1.0)
+            let step = tile + gap
+            let i: i64 = 0
+            while i < n {
+                let o = pos_origin + i.to_f32() * step
+                if o < clip_end && o + tile > clip_origin { origins.push(o) }
+                i += 1
+            }
+            return (tile, origins)
+        }
+        let n = bg_tile_count((pos_len / tile).round(), cap)
+        let stretched = pos_len / n.to_f32()
+        let i: i64 = 0
+        while i < n {
+            let o = pos_origin + i.to_f32() * stretched
+            if o < clip_end && o + stretched > clip_origin { origins.push(o) }
+            i += 1
+        }
+        return (stretched, origins)
+    }
+    if tile > 0.0 {
+        let start = bg_sat_i64(((clip_origin - base - tile) / tile).floor()).saturating_sub(1)
+        let end = bg_sat_i64(((clip_end - base) / tile).ceil()).saturating_add(1)
+        let span = end.saturating_sub(start)
+        let count: u64 = if span <= 0 { 0 } else {
+            let c = span.to_u64()
+            if c > limit { limit } else { c }
+        }
+        for step in 0..count {
+            let o = base + (start + step.to_i64()).to_f32() * tile
+            if o < clip_end && o + tile > clip_origin { origins.push(o) }
+        }
+    } else if base < clip_end && base + tile > clip_origin { origins.push(base) }
+    (tile, origins)
+}
+fn bg_tiles_for_size(pos: (f32, f32, f32, f32), clip: (f32, f32, f32, f32), tw: f32, th: f32, layer: BgLayer) -> Vec<(u64, u64, u64, u64)> {
+    let tiles: Vec<(u64, u64, u64, u64)> = []
+    if tw <= 0.0 || th <= 0.0 { return tiles }
+    let xr = bg_plan_axis(pos.0, pos.2, clip.0, clip.2, layer.position.x, tw, layer.repeat.x, MAX_BACKGROUND_TILES)
+    let xc = if xr.1.len() > 0 { xr.1.len() } else { 1 }
+    let rem = MAX_BACKGROUND_TILES / xc
+    let yr = bg_plan_axis(pos.1, pos.3, clip.1, clip.3, layer.position.y, th, layer.repeat.y, if rem > 0 { rem } else { 1 })
+    let cx1 = clip.0 + clip.2
+    let cy1 = clip.1 + clip.3
+    for y in yr.1 {
+        for x in xr.1 {
+            if tiles.len() >= MAX_BACKGROUND_TILES { return tiles }
+            let x0 = std.f32.max(x, clip.0)
+            let y0 = std.f32.max(y, clip.1)
+            let x1 = std.f32.min(x + xr.0, cx1)
+            let y1 = std.f32.min(y + yr.0, cy1)
+            if x1 > x0 && y1 > y0 {
+                tiles.push((bg_to_u64(x0), bg_to_u64(y0), bg_to_u64(x1 - x0), bg_to_u64(y1 - y0)))
+            }
+        }
+    }
+    tiles
+}
+// Placement rects for one layer, given the border/padding/content boxes.
+pub fn bg_tile_rects_boxes(layer: BgLayer, border_box: (u64, u64, u64, u64), padding_box: (u64, u64, u64, u64), content_box: (u64, u64, u64, u64), img_w: u64, img_h: u64) -> Vec<(u64, u64, u64, u64)> {
+    if img_w == 0 || img_h == 0 || border_box.2 == 0 || border_box.3 == 0 { return [] }
+    let pos_b = match layer.origin { .BorderBox => border_box, .PaddingBox => padding_box, _ => content_box }
+    let clip_b = match layer.clip { .PaddingBox => padding_box, .ContentBox => content_box, _ => border_box }
+    if pos_b.2 == 0 || pos_b.3 == 0 || clip_b.2 == 0 || clip_b.3 == 0 { return [] }
+    let pos = (pos_b.0.to_f32(), pos_b.1.to_f32(), pos_b.2.to_f32(), pos_b.3.to_f32())
+    let clip = (clip_b.0.to_f32(), clip_b.1.to_f32(), clip_b.2.to_f32(), clip_b.3.to_f32())
+    let (tw, th) = if layer.has_gradient {
+        // CSS Images 3 §3.2.1: gradients have no intrinsic dimensions.
+        match layer.size {
+            .Auto | .Cover | .Contain => (pos.2, pos.3),
+            .Explicit(w, h) => (bg_vec_len(w, pos.2), bg_vec_len(h, pos.3)),
+        }
+    } else { bg_tile_size(pos.2, pos.3, img_w, img_h, layer.size) }
+    bg_tiles_for_size(pos, clip, tw, th, layer)
+}
+// Single-box variant: positioning area and clip both (x, y, w, h).
+pub fn bg_tile_rects(layer: BgLayer, x: u64, y: u64, w: u64, h: u64, img_w: u64, img_h: u64) -> Vec<(u64, u64, u64, u64)> {
+    let b = (x, y, w, h)
+    bg_tile_rects_boxes(layer, b, b, b, img_w, img_h)
+}

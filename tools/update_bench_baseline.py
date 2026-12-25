@@ -4,7 +4,7 @@
 The committed top-level `rows` array stays the full-suite baseline (r36). An
 addendum only records rows actually measured in a later, narrower window: it
 never overwrites the full-suite numbers and never invents missing rows. Each
-addendum is recomputed from the raw `megi-bench-v1` pass documents, so it is
+addendum is recomputed from the raw `cruor-bench-v1` pass documents, so it is
 reproducible from gitignored artifacts with `--check`.
 
 Usage:
@@ -43,8 +43,8 @@ def load_documents(paths: list[Path]) -> list[dict]:
             data = json.loads(path.read_text(encoding="utf-8"))
         except (OSError, json.JSONDecodeError) as exc:
             fail(f"cannot read {path}: {exc}")
-        if not isinstance(data, dict) or data.get("schema") != "megi-bench-v1":
-            fail(f"{path} is not a megi-bench-v1 document")
+        if not isinstance(data, dict) or data.get("schema") != "cruor-bench-v1":
+            fail(f"{path} is not a cruor-bench-v1 document")
         if not isinstance(data.get("results"), list):
             fail(f"{path} has no results list")
         documents.append(data)
@@ -151,7 +151,7 @@ def main() -> int:
         baseline = json.loads(args.baseline.read_text(encoding="utf-8"))
     except (OSError, json.JSONDecodeError) as exc:
         fail(f"cannot read baseline {args.baseline}: {exc}")
-    if not isinstance(baseline, dict) or baseline.get("schema") != "megi-bench-baseline-v1":
+    if not isinstance(baseline, dict) or baseline.get("schema") != "cruor-bench-baseline-v1":
         fail(f"{args.baseline}: unexpected baseline schema")
     if not isinstance(baseline.get("rows"), list):
         fail(f"{args.baseline}: rows is not a list")

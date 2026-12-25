@@ -1,0 +1,376 @@
+namespace cruor_net
+
+// WHATWG URL subset parser (`http`, `https`, `file` and opaque `data`).
+// Ported from crates/net/src/url.rs.
+//
+// Documented differences from the full standard (same subset as the oracle):
+// legacy forms like `http:/foo` are simplified, non-ASCII/IDNA hosts are
+// rejected, octal/hex IPv4 forms are rejected, and `blob:`/`ftp:` are not
+// supported. Bracketed IPv6 hosts are structurally validated but not
+// re-serialized in canonical compressed form (NOTES.md).
+
+// Error type of the URL parser (Rust `UrlError`).
+@derive(Eq)
+pub enum UrlError {
+    EmptyInput,
+    MissingScheme,
+    UnsupportedScheme(str),
+    MissingHost,
+    InvalidHost(str),
+    InvalidPort(str),
+}
+
+// URL schemes supported by this bootstrap.
+@derive(Copy, Eq)
+pub enum Scheme {
+    Http,
+    Https,
+    File,
+    Data,
+}
+
+pub fn Scheme.as_str(s: Scheme) -> str {
+    match s {
+        .Http => "http",
+        .Https => "https",
+        .File => "file",
+        .Data => "data",
+    }
+}
+
+// Default port of a special scheme.
+pub fn Scheme.default_port(s: Scheme) -> Option<u64> {
+    match s {
+        .Http => Option.Some(80),
+        .Https => Option.Some(443),
+        .File => Option.None,
+        .Data => Option.None,
+    }
+}
+
+// Parses a scheme name (ASCII case-insensitive).
+pub fn Scheme.from_name(name: str) -> Option<Scheme> {
+    if std.text.eq_ignore_ascii_case(name, "http") {
+        Option.Some(Scheme.Http)
+    } else if std.text.eq_ignore_ascii_case(name, "https") {
+        Option.Some(Scheme.Https)
+    } else if std.text.eq_ignore_ascii_case(name, "file") {
+        Option.Some(Scheme.File)
+    } else if std.text.eq_ignore_ascii_case(name, "data") {
+        Option.Some(Scheme.Data)
+    } else {
+        Option.None
+    }
+}
+
+// Whether backslashes behave as slashes (WHATWG "special" scheme).
+pub fn Scheme.is_special(s: Scheme) -> bool {
+    match s {
+        .Http => true,
+        .Https => true,
+        .File => true,
+        .Data => false,
+    }
+}
+
+// Whether the scheme has an authority component (`data:` has none).
+pub fn Scheme.has_authority(s: Scheme) -> bool {
+    match s {
+        .Http => true,
+        .Https => true,
+        .File => true,
+        .Data => false,
+    }
+}
+
+// A parsed absolute URL. Every component is already normalized and
+// percent-encoded, so `as_str` is a stable serialization and
+// `request_target` can be written verbatim on a request line.
+@derive(Eq)
+pub struct Url {
+    scheme: Scheme,
+    username: str,
+    password: str,
+    host: str,
+    port: Option<u64>,
+    path: str,
+    query: Option<str>,
+    fragment: Option<str>,
+}
+
+// Parses an absolute URL string. Tab/LF/CR anywhere in the input are removed
+// and surrounding controls/whitespace are trimmed (WHATWG URL parser prelude).
+pub fn Url.parse(input: str) -> Url fails { UrlError } {
+    let cleaned = url_clean_input(input)
+    if cleaned.len() == 0 {
+        fail UrlError.EmptyInput
+    }
+    let scheme_text = ""
+    let rest = ""
+    match url_split_scheme(cleaned.clone()) {
+        .Some(pair) => {
+            scheme_text = pair.0
+            rest = pair.1
+        }
+        .None => fail UrlError.MissingScheme,
+    }
+    let scheme = match Scheme.from_name(scheme_text) {
+        .Some(s) => s,
+        .None => fail UrlError.UnsupportedScheme(url_lower(scheme_text)),
+    }
+    Url.parse_after_scheme(scheme, rest)?
+}
+
+// Parses the part after `scheme:` (which may start with `//authority`).
+fn Url.parse_after_scheme(scheme: Scheme, rest: str) -> Url fails { UrlError } {
+    if scheme == Scheme.Data {
+        // `data:` is opaque: the payload keeps its raw bytes and only the
+        // fragment is split off.
+        let payload = ""
+        let fragment: Option<str> = Option.None
+        let pair = url_split_fragment(rest)
+        payload = pair.0
+        fragment = pair.1
+        return Url {
+            scheme,
+            username: "",
+            password: "",
+            host: "",
+            path: payload,
+            port: Option.None,
+            query: Option.None,
+            fragment,
+        }
+    }
+    let normalized = if scheme.is_special() {
+        url_replace_path_backslashes(rest)
+    } else {
+        rest
+    }
+    let authority = ""
+    let after = ""
+    if normalized.starts_with("//") {
+        let pair = url_split_authority(normalized[2..])
+        authority = pair.0
+        after = pair.1
+    } else if scheme == Scheme.File {
+        // `file:/path` is accepted as an empty-authority file URL.
+        after = normalized
+    } else {
+        // `http:host/path` is treated like `http://host/path`.
+        let pair = url_split_authority(normalized)
+        authority = pair.0
+        after = pair.1
+    }
+    let username = ""
+    let password = ""
+    let host = ""
+    let port: Option<u64> = Option.None
+    let auth = url_parse_authority(scheme, authority)?
+    username = auth.0
+    password = auth.1
+    host = auth.2
+    port = auth.3
+    let triple = url_split_path_query_fragment(after)
+    let path_input = if triple.0.len() == 0 { "/" } else { triple.0 }
+    let path = url_normalize_path(url_encode_path(path_input))
+    let query: Option<str> = match triple.1 {
+        .Some(q) => Option.Some(url_encode_query(q, scheme.is_special())),
+        .None => Option.None,
+    }
+    let fragment: Option<str> = match triple.2 {
+        .Some(f) => Option.Some(url_encode_fragment(f)),
+        .None => Option.None,
+    }
+    Url { scheme, username, password, host, port, path, query, fragment }
+}
+
+// Resolves `input` (absolute or relative) against this URL (WHATWG relative
+// state).
+pub fn Url.join(u: Url, input: str) -> Url fails { UrlError } {
+    let cleaned = url_clean_input(input)
+    if cleaned.len() == 0 {
+        let copy = u.clone()
+        copy.fragment = Option.None
+        return copy
+    }
+    if cleaned.starts_with("#") {
+        let copy = u.clone()
+        copy.fragment = Option.Some(url_encode_fragment(cleaned[1..]))
+        return copy
+    }
+    if cleaned.starts_with("?") {
+        let copy = u.clone()
+        let pair = url_split_fragment(cleaned[1..])
+        copy.query = Option.Some(url_encode_query(pair.0, u.scheme.is_special()))
+        copy.fragment = match pair.1 {
+            .Some(f) => Option.Some(url_encode_fragment(f)),
+            .None => Option.None,
+        }
+        return copy
+    }
+    match url_split_scheme(cleaned.clone()) {
+        .Some(pair) => {
+            let scheme = match Scheme.from_name(pair.0) {
+                .Some(s) => s,
+                .None => fail UrlError.UnsupportedScheme(url_lower(pair.0)),
+            }
+            return Url.parse_after_scheme(scheme, pair.1)?
+        }
+        .None => {}
+    }
+    // `data:` URLs are opaque and cannot act as a base.
+    if u.scheme == Scheme.Data {
+        fail UrlError.UnsupportedScheme("data")
+    }
+    let relative = if u.scheme.is_special() {
+        url_replace_path_backslashes(cleaned)
+    } else {
+        cleaned
+    }
+    if relative.starts_with("//") {
+        return Url.parse_after_scheme(u.scheme, "//${relative[2..]}")?
+    }
+    let triple = url_split_path_query_fragment(relative)
+    let path_raw = triple.0
+    let encoded_path = if path_raw.starts_with("/") {
+        url_encode_path(path_raw)
+    } else {
+        let base_dir = url_base_dir(u.path)
+        url_encode_path("${base_dir}${path_raw}")
+    }
+    let path = url_normalize_path(encoded_path)
+    let query: Option<str> = match triple.1 {
+        .Some(q) => Option.Some(url_encode_query(q, u.scheme.is_special())),
+        .None => Option.None,
+    }
+    let fragment: Option<str> = match triple.2 {
+        .Some(f) => Option.Some(url_encode_fragment(f)),
+        .None => Option.None,
+    }
+    Url {
+        scheme: u.scheme,
+        username: u.username.clone(),
+        password: u.password.clone(),
+        host: u.host.clone(),
+        port: u.port.clone(),
+        path,
+        query,
+        fragment,
+    }
+}
+
+// Directory part of a path (through the last slash), or "/".
+fn url_base_dir(path: str) -> str {
+    let at = url_rfind_byte(path.clone(), 47, path.len())
+    if at >= path.len() {
+        return "/"
+    }
+    path[0..at + 1].clone()
+}
+
+pub fn Url.scheme(u: Url) -> Scheme { u.scheme }
+
+pub fn Url.username(u: Url) -> str { u.username.clone() }
+
+pub fn Url.password(u: Url) -> str { u.password.clone() }
+
+// Serialized host: lowercase domain, dotted IPv4 or bracketed IPv6. Empty for
+// `file:///...`.
+pub fn Url.host(u: Url) -> str { u.host.clone() }
+
+// Host suitable for DNS: IPv6 brackets stripped.
+pub fn Url.host_for_dns(u: Url) -> str {
+    let host = u.host.clone()
+    if host.starts_with("[") && host.ends_with("]") {
+        return host[1..host.len() - 1].clone()
+    }
+    host
+}
+
+// Explicit, non-default port (elided when it equals the scheme default).
+pub fn Url.port(u: Url) -> Option<u64> { u.port.clone() }
+
+// Effective port, falling back to the scheme default.
+pub fn Url.port_or_default(u: Url) -> Option<u64> {
+    match u.port.clone() {
+        .Some(port) => Option.Some(port),
+        .None => u.scheme.default_port(),
+    }
+}
+
+pub fn Url.path(u: Url) -> str { u.path.clone() }
+
+pub fn Url.query(u: Url) -> Option<str> { u.query.clone() }
+
+pub fn Url.fragment(u: Url) -> Option<str> { u.fragment.clone() }
+
+// HTTP request target: path plus `?query` when present.
+pub fn Url.request_target(u: Url) -> str {
+    match u.query.clone() {
+        .Some(query) => "${u.path}?${query}",
+        .None => u.path.clone(),
+    }
+}
+
+// URL serialized without fragment or credentials (cache key / fetch identity).
+pub fn Url.cache_key(u: Url) -> str {
+    let copy = u.clone()
+    copy.fragment = Option.None
+    copy.username = ""
+    copy.password = ""
+    copy.as_str()
+}
+
+pub fn Url.is_file(u: Url) -> bool { u.scheme == Scheme.File }
+
+// WHATWG URL serializer subset.
+pub fn Url.as_str(u: Url) -> str {
+    let out = ""
+    if u.scheme == Scheme.Data {
+        out.push("data:")
+        out.push(u.path.clone())
+        match u.fragment.clone() {
+            .Some(fragment) => {
+                out.push("#")
+                out.push(fragment)
+            }
+            .None => {}
+        }
+        return out
+    }
+    out.push(u.scheme.as_str())
+    out.push("://")
+    if u.username.len() > 0 || u.password.len() > 0 {
+        out.push(u.username.clone())
+        if u.password.len() > 0 {
+            out.push(":")
+            out.push(u.password.clone())
+        }
+        out.push("@")
+    }
+    out.push(u.host.clone())
+    match u.port.clone() {
+        .Some(port) => {
+            out.push(":")
+            std.text.push_u64(mut out, port)
+        }
+        .None => {}
+    }
+    out.push(u.path.clone())
+    match u.query.clone() {
+        .Some(query) => {
+            out.push("?")
+            out.push(query)
+        }
+        .None => {}
+    }
+    match u.fragment.clone() {
+        .Some(fragment) => {
+            out.push("#")
+            out.push(fragment)
+        }
+        .None => {}
+    }
+    out
+}

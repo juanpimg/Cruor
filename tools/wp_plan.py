@@ -148,7 +148,7 @@ def finish(root: Path, wid: str, metric: str) -> int:
 
 
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(description="Plan Megi work packages")
+    parser = argparse.ArgumentParser(description="Plan Cruor work packages")
     parser.add_argument("--board", action="store_true", help="regenerate BOARD.md")
     parser.add_argument("--select", action="store_true", help="print the next WPs")
     parser.add_argument("--claim", metavar="WP_ID", help="reserve one WP (cap: 10)")

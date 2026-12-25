@@ -1,0 +1,165 @@
+namespace cruor_html
+
+// WHATWG HTML §13.2.3.5 preprocessing the input stream.
+// Ported from crates/html/src/input_stream.rs.
+//
+// `usize` counters become `u64` (Blood has no usize).
+
+// True if `cp` is a Unicode noncharacter per WHATWG Infra §4.5:
+// U+FDD0..=U+FDEF, or any code point ending in 0xFFFE/0xFFFF up to 0x10FFFF.
+pub fn is_noncharacter(cp: u32) -> bool {
+    (cp >= 0xFDD0 && cp <= 0xFDEF) || ((cp & 0xFFFE) == 0xFFFE && cp <= 0x10FFFF)
+}
+
+// ASCII whitespace (`\t`, `\n`, `\x0C`, `\r`, space).
+pub fn is_ascii_whitespace(cp: u32) -> bool {
+    cp == 0x09 || cp == 0x0A || cp == 0x0C || cp == 0x0D || cp == 0x20
+}
+
+// Control character other than ASCII whitespace and U+0000 NULL.
+pub fn is_control_character_in_stream(cp: u32) -> bool {
+    (cp >= 0x0001 && cp <= 0x0008)
+        || cp == 0x000B
+        || (cp >= 0x000E && cp <= 0x001F)
+        || (cp >= 0x007F && cp <= 0x009F)
+}
+
+// UTF-16 surrogate code point (U+D800..=U+DFFF).
+pub fn is_surrogate(cp: u32) -> bool {
+    cp >= 0xD800 && cp <= 0xDFFF
+}
+
+// True if `cp` is a Unicode scalar value (not a surrogate, in range).
+pub fn is_scalar(cp: u32) -> bool {
+    cp < 0x110000 && !is_surrogate(cp)
+}
+
+// Encodes one code point as UTF-8 text; invalid code points become U+FFFD
+// (Rust `char::from_u32(ch).unwrap_or('\u{FFFD}')`).
+pub fn cp_to_str(cp: u32) -> str {
+    if is_scalar(cp) {
+        std.text.from_scalar(cp)
+    } else {
+        std.text.from_scalar(0xFFFD)
+    }
+}
+
+// Appends `cp` to `buf`; invalid code points become U+FFFD.
+// Rust `Tokenizer::push_cp_to_string` / `String::push(char)`.
+pub fn push_cp(mut buf: str, cp: u32) {
+    buf.push(cp_to_str(cp))
+}
+
+// Records an input-stream parse error while honoring the tokenizer's global cap.
+fn push_input_error(mut errors: Vec<ParseError>, line: u64, col: u64, code: ParseErrorCode) {
+    if errors.len() < MAX_PARSE_ERRORS {
+        errors.push(ParseError { code, line, col })
+    }
+}
+
+// Preprocesses raw code points (§13.2.3.5): CRLF/CR become LF, input-stream
+// errors are recorded, and line starts are tracked.
+pub fn preprocess_stream(raw: [u32]) -> (Vec<u32>, Vec<ParseError>, Vec<u32>, bool) {
+    let out: Vec<u32> = []
+    let errors: Vec<ParseError> = []
+    let line_starts: Vec<u32> = [0]
+    let has_wide = false
+    let line: u64 = 1
+    let col: u64 = 0
+    let i = 0
+    while i < raw.len() {
+        let cp = raw[i]
+        if cp == 0x0D {
+            if i + 1 < raw.len() && raw[i + 1] == 0x0A {
+                i += 1
+            }
+            cp = 0x0A
+        }
+        i += 1
+        if cp == 0x0A {
+            out.push(cp)
+            line_starts.push(out.len().to_u32())
+            line += 1
+            col = 0
+            continue
+        }
+        col += 1
+        if is_surrogate(cp) {
+            push_input_error(mut errors, line, col, ParseErrorCode.SurrogateInInputStream)
+        } else if is_noncharacter(cp) {
+            push_input_error(mut errors, line, col, ParseErrorCode.NoncharacterInInputStream)
+        } else if is_control_character_in_stream(cp) {
+            push_input_error(mut errors, line, col, ParseErrorCode.ControlCharacterInInputStream)
+        }
+        if cp > 0xFFFF {
+            has_wide = true
+        }
+        out.push(cp)
+    }
+    (out, errors, line_starts, has_wide)
+}
+
+// Public slice wrapper (Rust `preprocess_code_points`).
+pub fn preprocess_code_points(raw: [u32]) -> (Vec<u32>, Vec<ParseError>) {
+    let (out, errors, _line_starts, _has_wide) = preprocess_stream(raw)
+    (out, errors)
+}
+
+// Convenience helper for UTF-8 input (Rust `preprocess_str`).
+pub fn preprocess_str(input: str) -> (Vec<u32>, Vec<ParseError>) {
+    let (out, errors, _line_starts, _has_wide) = preprocess_str_with_line_starts(input)
+    (out, errors)
+}
+
+// UTF-8 input variant that also returns line starts (single pass in the
+// oracle; here the scalar decode is done by the str iterator, same result).
+pub fn preprocess_str_with_line_starts(
+    input: str,
+) -> (Vec<u32>, Vec<ParseError>, Vec<u32>, bool) {
+    let cps: Vec<u32> = []
+    for c in input.chars() {
+        cps.push(c.to_u64().to_u32())
+    }
+    preprocess_stream(cps.view_of())
+}
+
+// ---------------------------------------------------------------------------
+// Tests (ports src/input_stream.rs mod tests).
+// ---------------------------------------------------------------------------
+
+test "input stream: crlf and cr normalization" {
+    let (cps, errs) = preprocess_str("a\r\nb\rc\nd")
+    assert errs.is_empty()
+    let s = ""
+    for cp in cps {
+        if is_scalar(cp) {
+            s.push(cp_to_str(cp))
+        }
+    }
+    assert s == "a\nb\nc\nd"
+}
+
+test "input stream: detects surrogate noncharacter and control" {
+    let raw: Vec<u32> = [0xD800, 0xFDD0, 0x0007]
+    let (cps, errs) = preprocess_code_points(raw.view_of())
+    assert cps == raw
+    assert errs.len() == 3
+    assert errs[0].code == ParseErrorCode.SurrogateInInputStream
+    assert errs[1].code == ParseErrorCode.NoncharacterInInputStream
+    assert errs[2].code == ParseErrorCode.ControlCharacterInInputStream
+}
+
+test "input stream: preprocessing parse errors are capped" {
+    // #1734: preprocessing inserts ParseError directly, so it must honor the cap.
+    let control_count = MAX_PARSE_ERRORS * 4
+    let control_stream = "\u{0007}".repeat(control_count)
+    let (_, str_errors) = preprocess_str(control_stream)
+    assert str_errors.len() <= MAX_PARSE_ERRORS
+
+    let raw: Vec<u32> = []
+    for _ in 0..control_count {
+        raw.push(0x0007)
+    }
+    let (_, code_point_errors) = preprocess_code_points(raw.view_of())
+    assert code_point_errors.len() <= MAX_PARSE_ERRORS
+}

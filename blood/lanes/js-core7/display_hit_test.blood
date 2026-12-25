@@ -1,0 +1,192 @@
+namespace cruor_display
+
+// Hit testing: regions emitted in painting order, clipped at emission time,
+// then queried by point. Ported from crates/display/src/hit_test.rs.
+//
+// Rectangles are half-open on their right/bottom edges
+// (`x <= px < x + width`), so adjacent boxes never claim the same point twice.
+
+// Coarse kind of painted primitive that produced a HitRegion.
+@derive(Copy, Eq)
+pub enum HitKind { Background, Border, Text, Decoration, Image, Marker }
+
+// One painted rectangle tagged with the DOM node that generated it.
+@derive(Copy, Eq)
+pub struct HitRegion {
+    pub rect: Rect,
+    pub node_id: Option<NodeId>,
+    pub kind: HitKind,
+}
+
+// A `<a href>` found under the hit point.
+@derive(Eq)
+pub struct HitLink { pub node_id: NodeId, pub href: str }
+
+// Clip-stack aware collector used by the painter to emit HitRegions.
+pub struct RegionCollector {
+    regions: Vec<HitRegion>,
+    clip_stack: Vec<Option<(Rect, Rect)>>,
+}
+
+pub fn RegionCollector.new() -> RegionCollector {
+    RegionCollector { regions: [], clip_stack: [] }
+}
+
+// Every push narrows the clip; an already-empty clip stays empty (#1712).
+pub fn RegionCollector.push_clip(mut c: RegionCollector, rect: Rect) {
+    let n = c.clip_stack.len()
+    let current = if n == 0 {
+        rect
+    } else {
+        let entry: Option<(Rect, Rect)> = c.clip_stack[n - 1]
+        match entry {
+            .Some(pair) => pair.1,
+            .None => return,
+        }
+    }
+    let x0 = current.x.max(rect.x)
+    let y0 = current.y.max(rect.y)
+    let x1 = (current.x + current.width).min(rect.x + rect.width)
+    let y1 = (current.y + current.height).min(rect.y + rect.height)
+    let running = Rect.new(x0, y0, (x1 - x0).max(0.0), (y1 - y0).max(0.0))
+    c.clip_stack.push(.Some((rect, running)))
+}
+
+pub fn RegionCollector.pop_clip(mut c: RegionCollector) {
+    let n = c.clip_stack.len()
+    if n > 0 { c.clip_stack.truncate(n - 1) }
+}
+
+// Intersection of the whole clip stack, if any clip is active.
+priv fn RegionCollector.current_clip(c: RegionCollector) -> Option<Rect> {
+    let n = c.clip_stack.len()
+    if n == 0 { return .None }
+    let entry: Option<(Rect, Rect)> = c.clip_stack[n - 1]
+    match entry {
+        .Some(pair) => .Some(pair.1),
+        .None => .Some(Rect.new(0.0, 0.0, 0.0, 0.0)),
+    }
+}
+
+// Records `rect` clipped by the current clip stack.
+pub fn RegionCollector.record(mut c: RegionCollector, rect: Rect, node_id: Option<NodeId>, kind: HitKind) {
+    if !rect.x.is_finite()
+        || !rect.y.is_finite()
+        || !rect.width.is_finite()
+        || !rect.height.is_finite()
+        || rect.width <= 0.0
+        || rect.height <= 0.0
+    {
+        return
+    }
+    let clipped = match c.current_clip() {
+        .None => rect,
+        .Some(clip) => intersect(rect, clip),
+    }
+    if clipped.width > 0.0 && clipped.height > 0.0 {
+        c.regions.push(HitRegion { rect: clipped, node_id, kind })
+    }
+}
+
+// Intersection of the whole clip stack, if any clip is active.
+pub fn RegionCollector.active_clip(c: RegionCollector) -> Option<Rect> {
+    c.current_clip()
+}
+
+// Reserves room for `additional` hit regions.
+pub fn RegionCollector.reserve(mut c: RegionCollector, additional: u64) {
+    c.regions.reserve(additional)
+}
+
+// Appends pre-clipped regions collected by a worker in order.
+// Rust takes `impl IntoIterator`; Blood takes the collected Vec (NOTES.md).
+pub fn RegionCollector.extend_regions(mut c: RegionCollector, regions: Vec<HitRegion>) {
+    for i in 0..regions.len() { c.regions.push(regions[i]) }
+}
+
+// Moves the collected regions out.
+pub fn RegionCollector.take_regions(mut c: RegionCollector) -> Vec<HitRegion> {
+    let out = c.regions.clone()
+    c.regions.clear()
+    out
+}
+
+// Intersects two rectangles; returns a zero-sized rect when disjoint.
+priv fn intersect(a: Rect, b: Rect) -> Rect {
+    let x0 = a.x.max(b.x)
+    let y0 = a.y.max(b.y)
+    let x1 = (a.x + a.width).min(b.x + b.width)
+    let y1 = (a.y + a.height).min(b.y + b.height)
+    if x0 >= x1 || y0 >= y1 {
+        Rect.new(0.0, 0.0, 0.0, 0.0)
+    } else {
+        Rect.new(x0, y0, x1 - x0, y1 - y0)
+    }
+}
+
+// True when (x, y) is inside `rect` (half-open right/bottom edges).
+priv fn contains(rect: Rect, x: f32, y: f32) -> bool {
+    x >= rect.x && x < rect.x + rect.width && y >= rect.y && y < rect.y + rect.height
+}
+
+// Returns the topmost DOM node under (x, y): the last painted containing
+// region wins.
+pub fn hit_test(regions: [HitRegion], x: f32, y: f32) -> Option<NodeId> {
+    let i = regions.len()
+    while i > 0 {
+        let j = i - 1
+        let r = regions[j]
+        if r.node_id is .Some(n) {
+            if contains(r.rect, x, y) { return .Some(n) }
+        }
+        i = j
+    }
+    .None
+}
+
+// Returns every region containing (x, y), top-most first.
+// Rust returns Vec<&HitRegion>; HitRegion is Copy so Blood returns copies
+// (NOTES.md).
+pub fn hit_test_all(regions: [HitRegion], x: f32, y: f32) -> Vec<HitRegion> {
+    let out: Vec<HitRegion> = []
+    let i = regions.len()
+    while i > 0 {
+        let j = i - 1
+        if contains(regions[j].rect, x, y) { out.push(regions[j]) }
+        i = j
+    }
+    out
+}
+
+// Finds the nearest HTML `<a href>` under (x, y), walking up from the hit node.
+pub fn find_link_at(doc: Document, regions: [HitRegion], x: f32, y: f32) -> Option<HitLink> {
+    let hit = hit_test(regions, x, y)
+    if hit is .None { return .None }
+    let node = hit ?? NodeId.from_index(0)
+    let current = node
+    loop {
+        let doc_node = doc.node(current)
+        let element_opt = doc_node.element.clone()
+        if element_opt is .Some(element) {
+            if eq_ignore_ascii_case(element.local_name, "a") && element.r#namespace == .Html {
+                if element.get_attribute("href") is .Some(raw) {
+                    let href = raw.trim().clone()
+                    if !href.is_empty() {
+                        return .Some(HitLink { node_id: current, href })
+                    }
+                }
+            }
+        }
+        match doc_node.parent {
+            .Some(parent) => {
+                let parent_node = doc.node(parent)
+                if parent_node.element.is_some() {
+                    current = parent
+                } else {
+                    return .None
+                }
+            }
+            .None => return .None,
+        }
+    }
+}

@@ -1,0 +1,252 @@
+namespace cruor_raster
+
+// Gradient tile rasterization.
+// Ported from crates/raster/src/rasterizer/gradients/draw.rs.
+
+// Resolution of the precomputed gradient lookup table.
+const GRADIENT_LUT_LEN: u64 = 512
+
+// Precomputed gradient colors over the resolved stop range.
+struct GradientLut {
+    colors: [Color; 512],
+    first: f32,
+    inv_len: f32,
+    repeating: bool,
+}
+
+pub fn GradientLut.build(
+    resolved: [(f32, Color)],
+    hints: [Option<f32>],
+    repeating: bool,
+    interpolation: InterpolationSpace,
+) -> Option<GradientLut> {
+    if resolved.len() == 0 {
+        return .None
+    }
+    let first = resolved[0].0
+    let last = resolved[resolved.len() - 1].0
+    let len = last - first
+    if len <= 1e-6 {
+        return .None
+    }
+    let colors: [Color; 512] = [Color.TRANSPARENT; 512]
+    let max_idx = (GRADIENT_LUT_LEN - 1).to_f32()
+    let i = 0u64
+    while i < GRADIENT_LUT_LEN {
+        let t = first + (i.to_f32() / max_idx) * len
+        colors[i] = sample_gradient(resolved, hints, false, t, interpolation)
+        i += 1
+    }
+    .Some(GradientLut { colors, first, inv_len: 1.0 / len, repeating })
+}
+
+pub fn GradientLut.sample(lut: GradientLut, t: f32) -> Color {
+    let max_idx = (GRADIENT_LUT_LEN - 1).to_f32()
+    if lut.repeating {
+        let phase = wrap_positive((t - lut.first) * lut.inv_len, 1.0)
+        return lut.colors[((phase * max_idx + 0.5).to_u64()).min(GRADIENT_LUT_LEN - 1)]
+    }
+    if !t.is_finite() {
+        return lut.colors[GRADIENT_LUT_LEN - 1]
+    }
+    let phase = ((t - lut.first) * lut.inv_len).clamp(0.0, 1.0)
+    lut.colors[(phase * max_idx + 0.5).to_u64()]
+}
+
+// Returns the first `limit` entries of a stop list.
+fn take_stops(stops: [GradientStop], limit: u64) -> Vec<GradientStop> {
+    let out: Vec<GradientStop> = []
+    let i = 0u64
+    while i < stops.len() && i < limit {
+        out.push(stops[i])
+        i += 1
+    }
+    out
+}
+
+// Returns the first `limit` hints.
+fn take_hints(hints: [Option<Length>], limit: u64) -> Vec<Option<Length>> {
+    let out: Vec<Option<Length>> = []
+    let i = 0u64
+    while i < hints.len() && i < limit {
+        out.push(hints[i])
+        i += 1
+    }
+    out
+}
+
+// Rasterizes one CSS gradient tile with analytic edge antialiasing.
+pub fn Pixmap.draw_gradient(mut p: Pixmap, rect: Rect, gradient: Gradient) {
+    if gradient.stops.len() < 2
+        || rect.width <= 0.0
+        || rect.height <= 0.0
+        || !rect.x.is_finite()
+        || !rect.y.is_finite()
+        || !rect.width.is_finite()
+        || !rect.height.is_finite()
+    {
+        return
+    }
+    let area = (rect.width * rect.height).to_u64()
+    if area > 16_777_216 {
+        return
+    }
+    let stops = take_stops(gradient.stops.view_of(), MAX_GRADIENT_STOPS)
+    let linear_axis: Option<(f32, f32, f32, f32, f32)> = .None
+    let radial_geometry: Option<(f32, f32, f32, f32)> = .None
+    let conic_geometry: Option<(f32, f32, f32)> = .None
+    match gradient.kind {
+        .Linear(linear) => linear_axis = .Some(linear_gradient_axis(rect, linear.direction)),
+        .Radial(radial) => radial_geometry = radial_gradient_geometry(rect, radial),
+        .Conic(conic) => conic_geometry = .Some((
+            resolve_gradient_position(conic.position.x, rect.x, rect.width),
+            resolve_gradient_position(conic.position.y, rect.y, rect.height),
+            conic.from_angle,
+        )),
+    }
+    let clip = match p.clip_rect() {
+        .Some(clip) => clip,
+        .None => return,
+    }
+    let line_length = if linear_axis is .Some(axis) {
+        axis.4
+    } else if radial_geometry is .Some(radial) {
+        (radial.2 + radial.3) / 2.0
+    } else if conic_geometry is .Some(_) {
+        1.0
+    } else {
+        return
+    }
+    let resolved = resolve_gradient_stops(stops.view_of(), line_length)
+    let hint_slice = take_hints(gradient.hints.view_of(), MAX_GRADIENT_STOPS - 1)
+    let hints = resolve_gradient_hints(hint_slice.view_of(), line_length)
+    let x0 = rect.x.max(clip.x).floor().max(0.0).to_u32()
+    let y0 = rect.y.max(clip.y).floor().max(0.0).to_u32()
+    let x1 = ((rect.x + rect.width).min(clip.x + clip.width)).ceil().clamp(0.0, p.width.to_f32()).to_u32()
+    let y1 = ((rect.y + rect.height).min(clip.y + clip.height)).ceil().clamp(0.0, p.height.to_f32()).to_u32()
+    if x0 >= x1 || y0 >= y1 {
+        return
+    }
+    let rect_x1 = rect.x + rect.width
+    let rect_y1 = rect.y + rect.height
+    let first_cov_x = overlap_coverage(rect.x.max(x0.to_f32()), rect_x1.min(x0.to_f32() + 1.0))
+    let last_cov_x = if x1 - x0 > 1 {
+        overlap_coverage(rect.x.max((x1 - 1).to_f32()), rect_x1.min(x1.to_f32()))
+    } else {
+        first_cov_x
+    }
+    let stride = p.width.to_u64()
+    let use_lut = (x1 - x0).to_u64() * (y1 - y0).to_u64() > 64
+    let lut = if use_lut {
+        GradientLut.build(resolved.view_of(), hints.view_of(), gradient.repeating, gradient.interpolation)
+    } else {
+        .None
+    }
+    let y = y0
+    while y < y1 {
+        let py = y.to_f32() + 0.5
+        let coverage_y = overlap_coverage(rect.y.max(y.to_f32()), rect_y1.min(y.to_f32() + 1.0))
+        if coverage_y != 0 {
+            let row = y.to_u64() * stride
+            let full_row = coverage_y == 256
+            // Fast path for purely vertical linear gradients (dx == 0.0).
+            let handled = false
+            if linear_axis is .Some(axis) {
+                if axis.2 == 0.0 {
+                    let center_y = axis.1
+                    let dy = axis.3
+                    let line = axis.4
+                    let t = ((py - center_y) * dy / line) + 0.5
+                    let color = sample_gradient(resolved.view_of(), hints.view_of(), gradient.repeating, t, gradient.interpolation)
+                    let has_left = !full_row || first_cov_x != 256
+                    let has_right = (x1 - x0 > 1) && (!full_row || last_cov_x != 256)
+                    let full_begin = x0 + if first_cov_x != 256 { 1 } else { 0 }
+                    let full_end = x1 - if x1 - x0 > 1 && last_cov_x != 256 { 1 } else { 0 }
+                    if full_row && full_begin < full_end {
+                        let x = full_begin
+                        while x < full_end {
+                            let slot = row + x.to_u64()
+                            if color.a == 255 {
+                                p.pixels[slot] = color
+                            } else if color.a > 0 {
+                                p.pixels[slot] = blend_over(p.pixels[slot], color)
+                            }
+                            x += 1
+                        }
+                        if has_left && first_cov_x > 0 {
+                            let cov = (first_cov_x.to_u32() * 256).to_f32() / 65536.0
+                            let alpha = (color.a.to_f32() * cov).round().to_u8()
+                            let slot = row + x0.to_u64()
+                            p.pixels[slot] = blend_over(p.pixels[slot], Color.new(color.r, color.g, color.b, alpha))
+                        }
+                        if has_right && last_cov_x > 0 {
+                            let cov = (last_cov_x.to_u32() * 256).to_f32() / 65536.0
+                            let alpha = (color.a.to_f32() * cov).round().to_u8()
+                            let slot = row + (x1 - 1).to_u64()
+                            p.pixels[slot] = blend_over(p.pixels[slot], Color.new(color.r, color.g, color.b, alpha))
+                        }
+                        handled = true
+                    }
+                }
+            }
+            if !handled {
+                let x = x0
+                while x < x1 {
+                    let coverage_x = if x == x0 {
+                        first_cov_x
+                    } else if x + 1 == x1 {
+                        last_cov_x
+                    } else {
+                        256
+                    }
+                    if coverage_x != 0 {
+                        let px = x.to_f32() + 0.5
+                        let t = 0.0f32
+                        let computable = true
+                        if linear_axis is .Some(axis) {
+                            t = (((px - axis.0) * axis.2 + (py - axis.1) * axis.3) / axis.4) + 0.5
+                        } else if radial_geometry is .Some(radial) {
+                            let dx = (px - radial.0) / radial.2
+                            let dy = (py - radial.1) / radial.3
+                            t = (dx * dx + dy * dy).sqrt()
+                        } else if conic_geometry is .Some(conic) {
+                            // CSS conic angles start at the top and grow clockwise.
+                            let angle = (px - conic.0).atan2(-(py - conic.1)).to_degrees()
+                            t = wrap_positive(angle - conic.2, 360.0) / 360.0
+                        } else {
+                            computable = false
+                        }
+                        if computable {
+                            let color = if lut is .Some(lut_value) {
+                                lut_value.sample(t)
+                            } else {
+                                sample_gradient(resolved.view_of(), hints.view_of(), gradient.repeating, t, gradient.interpolation)
+                            }
+                            if color.a != 0 {
+                                if full_row && coverage_x == 256 {
+                                    let slot = row + x.to_u64()
+                                    if color.a == 255 {
+                                        p.pixels[slot] = color
+                                    } else {
+                                        p.pixels[slot] = blend_over(p.pixels[slot], color)
+                                    }
+                                } else {
+                                    let coverage = (coverage_x.to_u32() * coverage_y.to_u32()).to_f32() / 65536.0
+                                    if coverage > 0.0 {
+                                        let alpha = (color.a.to_f32() * coverage).round().to_u8()
+                                        if alpha > 0 {
+                                            let slot = row + x.to_u64()
+                                            p.pixels[slot] = blend_over(p.pixels[slot], Color.new(color.r, color.g, color.b, alpha))
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    x += 1
+                }
+            }
+        }
+        y += 1
+    }
+}

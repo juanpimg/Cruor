@@ -1,0 +1,415 @@
+namespace cruor_js
+
+// Expression parsing: precedence climbing over the token stream, plus
+// literals, function expressions, argument lists, assignment forms and the
+// comma operator.
+
+fn precedence(k: TokenKind) -> u64 {
+    if k == .OrOr || k == .QuestionQuestion {
+        1
+    } else if k == .AndAnd {
+        2
+    } else if k == .EqEq || k == .NotEq || k == .EqEqEq || k == .NotEqEq {
+        3
+    } else if k == .Lt || k == .Le || k == .Gt || k == .Ge {
+        4
+    } else if k == .Plus || k == .Minus {
+        5
+    } else if k == .Star || k == .Slash || k == .Percent {
+        6
+    } else {
+        0
+    }
+}
+
+fn binary_op(k: TokenKind) -> BinaryOp {
+    if k == .Plus {
+        .Add
+    } else if k == .Minus {
+        .Sub
+    } else if k == .Star {
+        .Mul
+    } else if k == .Slash {
+        .Div
+    } else if k == .Percent {
+        .Mod
+    } else if k == .EqEq {
+        .Eq
+    } else if k == .NotEq {
+        .Ne
+    } else if k == .EqEqEq {
+        .StrictEq
+    } else if k == .NotEqEq {
+        .StrictNe
+    } else if k == .Lt {
+        .Lt
+    } else if k == .Le {
+        .Le
+    } else if k == .Gt {
+        .Gt
+    } else {
+        .Ge
+    }
+}
+
+fn make_binary(k: TokenKind, move left: Expr, move right: Expr) -> Expr {
+    if k == .OrOr {
+        return Expr.Logical(.Or, left, right)
+    }
+    if k == .AndAnd {
+        return Expr.Logical(.And, left, right)
+    }
+    if k == .QuestionQuestion {
+        return Expr.Logical(.Nullish, left, right)
+    }
+    Expr.Binary(binary_op(k), left, right)
+}
+
+// Assignment only accepts identifiers and members; anything else parses as a
+// plain expression (the assignment is then dropped, matching a JS early error
+// being ignored by this subset).
+fn to_target(move e: Expr) -> AssignTarget {
+    match e {
+        .Ident(name) => AssignTarget.Name(name),
+        .Member(obj, key) => AssignTarget.Member(obj, key),
+        _ => AssignTarget.Name(""),
+    }
+}
+
+// Whether an expression ends in an optional chain: such a chain is not a
+// valid assignment target and cannot be updated (ES2023 13.4.1).
+fn has_optional_chain(e: Expr) -> bool {
+    match e {
+        .OptMember(_, _) => true,
+        .OptCall(_, _) => true,
+        .Member(base, _) => has_optional_chain(base),
+        .Call(callee, _) => has_optional_chain(callee),
+        _ => false,
+    }
+}
+
+fn Parser.parse_expression(mut p: Parser) -> Expr {
+    let out = p.parse_assignment()
+    while p.eat(.Comma) {
+        let right = p.parse_assignment()
+        out = Expr.Sequence(out, right)
+    }
+    out
+}
+
+// Tokens that end a `yield` with no operand.
+fn Parser.yield_ends(p: Parser) -> bool {
+    let k = p.kind()
+    k == .Semicolon || k == .RParen || k == .RBrace || k == .Comma || k == .Colon || k == .RBracket || k == .Eof
+}
+
+// Lookahead helpers for arrow recognition: `x =>` and `( params ) =>`.
+fn Parser.peek_kind(p: Parser, off: u64) -> TokenKind {
+    let i = p.pos + off
+    if i < p.tokens.len() {
+        p.tokens[i].kind
+    } else {
+        .Eof
+    }
+}
+
+fn Parser.matching_paren(p: Parser) -> u64 {
+    let depth: u64 = 0
+    let i = p.pos
+    while i < p.tokens.len() {
+        let k = p.tokens[i].kind
+        if k == .LParen {
+            depth += 1
+        } else if k == .RParen {
+            depth -= 1
+            if depth == 0 {
+                return i
+            }
+        } else if k == .Eof {
+            return i
+        }
+        i += 1
+    }
+    p.tokens.len()
+}
+
+fn Parser.try_arrow(mut p: Parser) -> Option<Expr> {
+    if p.kind() == .Ident && p.peek_kind(1) == .Arrow {
+        let name = p.text()
+        p.pos += 2
+        let params: Vec<Param> = []
+        params.push(Param { name, default: Option.None, rest: false })
+        let pl = ParamList { params, prologue: [] }
+        return Option.Some(p.arrow_body(pl))
+    }
+    if p.kind() == .LParen {
+        let close = p.matching_paren()
+        if close + 1 < p.tokens.len() && p.tokens[close + 1].kind == .Arrow {
+            let pl = p.parse_params()
+            p.eat(.Arrow)
+            return Option.Some(p.arrow_body(pl))
+        }
+    }
+    Option.None
+}
+
+// Expression bodies become `return expr` so both forms execute the same way.
+fn Parser.arrow_body(mut p: Parser, pl: ParamList) -> Expr {
+    if p.check(.LBrace) {
+        let body = p.parse_block()
+        Expr.Arrow(pl.params.clone(), prologue_then(pl.prologue.clone(), body))
+    } else {
+        let e = p.parse_assignment()
+        let body: Vec<Stmt> = []
+        body.push(Stmt.Return(Option.Some(e)))
+        Expr.Arrow(pl.params.clone(), prologue_then(pl.prologue.clone(), body))
+    }
+}
+
+fn Parser.parse_assignment(mut p: Parser) -> Expr {
+    if p.in_generator && p.word("yield") {
+        p.pos += 1
+        let delegate = p.eat(.Star)
+        let value: Option<Expr> = if p.yield_ends() {
+            Option.None
+        } else {
+            Option.Some(p.parse_assignment())
+        }
+        return Expr.Yield(value, delegate)
+    }
+    match p.try_arrow() {
+        .Some(a) => return a,
+        .None => {},
+    }
+    let left = p.parse_ternary()
+    if p.eat(.Assign) {
+        if has_optional_chain(left.clone()) {
+            p.fail("Invalid left-hand side in assignment")
+        }
+        let right = p.parse_assignment()
+        return Expr.Assign(to_target(left), right)
+    }
+    if p.eat(.PlusAssign) {
+        if has_optional_chain(left.clone()) {
+            p.fail("Invalid left-hand side in assignment")
+        }
+        return Expr.Compound(to_target(left), .Add, p.parse_assignment())
+    }
+    if p.eat(.MinusAssign) {
+        return Expr.Compound(to_target(left), .Sub, p.parse_assignment())
+    }
+    if p.eat(.StarAssign) {
+        return Expr.Compound(to_target(left), .Mul, p.parse_assignment())
+    }
+    if p.eat(.SlashAssign) {
+        return Expr.Compound(to_target(left), .Div, p.parse_assignment())
+    }
+    if p.eat(.PercentAssign) {
+        return Expr.Compound(to_target(left), .Mod, p.parse_assignment())
+    }
+    if p.eat(.OrAssign) {
+        return Expr.LogicalAssign(to_target(left), .Or, p.parse_assignment())
+    }
+    if p.eat(.AndAssign) {
+        return Expr.LogicalAssign(to_target(left), .And, p.parse_assignment())
+    }
+    if p.eat(.NullishAssign) {
+        return Expr.LogicalAssign(to_target(left), .Nullish, p.parse_assignment())
+    }
+    left
+}
+
+fn Parser.parse_ternary(mut p: Parser) -> Expr {
+    let cond = p.parse_binary(1)
+    if p.eat(.Question) {
+        // The middle branch is [+In]; the last keeps the caller's [NoIn].
+        let saved = p.no_in
+        p.no_in = false
+        let yes = p.parse_assignment()
+        p.no_in = saved
+        p.eat(.Colon)
+        let no = p.parse_assignment()
+        return Expr.Ternary(cond, yes, no)
+    }
+    cond
+}
+
+fn Parser.parse_binary(mut p: Parser, min_prec: u64) -> Expr {
+    let left = p.parse_unary()
+    while true {
+        let k = p.kind()
+        // [NoIn]: `in` is not an operator in a for-loop init expression.
+        if p.no_in && k == .Ident && p.text() == "in" {
+            break
+        }
+        let prec = p.binary_precedence()
+        if prec == 0 || prec < min_prec {
+            break
+        }
+        let word = if k == .Ident { p.text() } else { "" }
+        p.pos += 1
+        let right = p.parse_binary(prec + 1)
+        left = combine_binary(k, word, move left, move right)
+    }
+    left
+}
+
+// `in` and `instanceof` are keyword operators at relational precedence.
+fn Parser.binary_precedence(p: Parser) -> u64 {
+    let k = p.kind()
+    if k == .Ident {
+        let w = p.text()
+        if w == "in" || w == "instanceof" {
+            return 4
+        }
+        return 0
+    }
+    precedence(k)
+}
+
+fn combine_binary(k: TokenKind, word: str, move left: Expr, move right: Expr) -> Expr {
+    if k == .Ident {
+        if word == "in" {
+            return Expr.Binary(.In, left, right)
+        }
+        return Expr.Binary(.InstanceOf, left, right)
+    }
+    make_binary(k, left, right)
+}
+
+fn Parser.parse_unary(mut p: Parser) -> Expr {
+    if p.eat(.Minus) {
+        return Expr.Unary(.Neg, p.parse_unary())
+    }
+    if p.eat(.Bang) {
+        return Expr.Unary(.Not, p.parse_unary())
+    }
+    if p.eat(.Plus) {
+        return Expr.Unary(.Plus, p.parse_unary())
+    }
+    if p.eat(.PlusPlus) {
+        let t = p.parse_unary()
+        if has_optional_chain(t.clone()) {
+            p.fail("Invalid left-hand side expression in prefix operation")
+        }
+        return Expr.Update(true, true, to_target(t))
+    }
+    if p.eat(.MinusMinus) {
+        let t = p.parse_unary()
+        if has_optional_chain(t.clone()) {
+            p.fail("Invalid left-hand side expression in prefix operation")
+        }
+        return Expr.Update(true, false, to_target(t))
+    }
+    if p.eat_word("typeof") {
+        return Expr.Unary(.Typeof, p.parse_unary())
+    }
+    if p.eat_word("delete") {
+        return Expr.Unary(.Delete, p.parse_unary())
+    }
+    if p.eat_word("void") {
+        return Expr.Unary(.Void, p.parse_unary())
+    }
+    p.parse_postfix()
+}
+
+fn Parser.parse_postfix(mut p: Parser) -> Expr {
+    let base = if p.word("new") { p.parse_new() } else { p.parse_primary() }
+    let out = p.parse_tail(move base)
+    if p.check(.Template) && has_optional_chain(out.clone()) {
+        p.fail("Optional chaining cannot appear in the tag of tagged template expressions")
+    }
+    if p.eat(.PlusPlus) {
+        if has_optional_chain(out.clone()) {
+            p.fail("Invalid left-hand side expression in postfix operation")
+        }
+        return Expr.Update(false, true, to_target(out))
+    }
+    if p.eat(.MinusMinus) {
+        if has_optional_chain(out.clone()) {
+            p.fail("Invalid left-hand side expression in postfix operation")
+        }
+        return Expr.Update(false, false, to_target(out))
+    }
+    out
+}
+
+fn Parser.parse_primary(mut p: Parser) -> Expr {
+    match p.kind() {
+        .Number => {
+            let n = p.tokens[p.pos].num
+            p.pos += 1
+            Expr.Number(n)
+        },
+        .BigInt => {
+            let t: str = p.tokens[p.pos].text.clone()
+            p.pos += 1
+            Expr.BigInt(t)
+        },
+        .Str => {
+            let s: str = p.tokens[p.pos].text.clone()
+            p.pos += 1
+            Expr.Str(s)
+        },
+        .Ident => {
+            let word = p.text()
+            if word == "true" {
+                p.pos += 1
+                Expr.Bool(true)
+            } else if word == "false" {
+                p.pos += 1
+                Expr.Bool(false)
+            } else if word == "null" {
+                p.pos += 1
+                Expr.Null
+            } else if word == "undefined" {
+                p.pos += 1
+                Expr.Undefined
+            } else if word == "this" {
+                p.pos += 1
+                Expr.This
+            } else if word == "function" {
+                p.parse_function_expr()
+            } else if word == "class" {
+                p.parse_class_expr()
+            } else if word == "async" && p.peek_kind(1) == .Ident && p.tokens[p.pos + 1].text == "function" {
+                // Async functions parse as ordinary functions; `await` is not
+                // an operator in this engine yet.
+                p.pos += 1
+                p.parse_function_expr()
+            } else {
+                p.pos += 1
+                Expr.Ident(word)
+            }
+        },
+        .LParen => {
+            p.pos += 1
+            // A parenthesized expression is [+In] even in a for-loop head.
+            let saved = p.no_in
+            p.no_in = false
+            let e = p.parse_expression()
+            p.no_in = saved
+            p.eat(.RParen)
+            e
+        },
+        .LBracket => p.parse_array_literal(),
+        .LBrace => p.parse_object_literal(),
+        .Template => {
+            let raw: str = p.tokens[p.pos].text.clone()
+            p.pos += 1
+            parse_template(raw)
+        },
+        .Regex => {
+            let pattern: str = p.tokens[p.pos].text.clone()
+            let flags: str = p.tokens[p.pos].flags.clone()
+            p.pos += 1
+            Expr.Regex(pattern, flags)
+        },
+        _ => {
+            let bad = p.kind()
+            p.pos += 1
+            p.fail("Unexpected token: $bad")
+            Expr.Undefined
+        },
+    }
+}

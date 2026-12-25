@@ -1,0 +1,326 @@
+namespace cruor_html
+
+// Ports the inline test modules of src/tree_builder.rs:
+// robustness regressions, invalid-codepoint context, parser node cap,
+// context name boundary and fragment isolation.
+
+// Recomputes the incremental bookkeeping from the stack and compares it with
+// the maintained counters/sets.
+fn tb_test_active_counts(tb: TreeBuilder) -> Map<str, u64> {
+    let active = Map.new<str, u64>()
+    for name in tb.open_html_counts.keys_view() {
+        let count = tb.open_html_counts.get(name.clone()) ?? 0
+        if count > 0 {
+            let _ = active.insert(name.clone(), count)
+        }
+    }
+    active
+}
+
+fn tb_test_assert_bookkeeping_consistent(tb: TreeBuilder) {
+    let expected: Map<str, u64> = Map.new<str, u64>()
+    let expected_ids: Set<cruor_core.NodeId> = Set.new<cruor_core.NodeId>()
+    for id in tb.open_elements.view_of() {
+        let _ = expected_ids.insert(id)
+        if tb.doc.node(id).as_element() is .Some(el) {
+            if el.r#namespace == cruor_core.Namespace.Html {
+                let current = expected.lookup(el.local_name.clone()) ?? 0
+                let _ = expected.insert(el.local_name.clone(), current + 1)
+            }
+        }
+    }
+    assert tb.open_ids.len() == expected_ids.len()
+    for id in expected_ids.items_view() {
+        assert tb.open_ids.contains(id)
+    }
+    assert tb_test_active_counts(tb) == expected
+}
+
+test "tree builder: open element bookkeeping stays consistent" {
+    let tb = TreeBuilder.new(false)
+    let div = tb.doc.create_element(.Html, "div", [])
+    let span = tb.doc.create_element(.Html, "span", [])
+    let svg = tb.doc.create_element(.Svg, "circle", [])
+    let tmpl = tb.doc.create_element(.Html, "template", [])
+
+    tb.push_open_element(div)
+    tb.push_open_element(span)
+    tb.push_open_element(svg)
+    tb_test_assert_bookkeeping_consistent(tb)
+    assert tb.open_html_count("div") == 1
+    assert tb.open_html_count("circle") == 0
+
+    assert tb.pop_open_element() == .Some(svg)
+    tb_test_assert_bookkeeping_consistent(tb)
+
+    tb.insert_open_element(0, svg)
+    tb.insert_open_element(1, tmpl)
+    tb_test_assert_bookkeeping_consistent(tb)
+    assert tb.has_open_html_element("template")
+    let removed = tb.remove_open_element(1)
+    assert removed == tmpl
+    tb_test_assert_bookkeeping_consistent(tb)
+    assert !tb.has_open_html_element("template")
+
+    while tb.pop_open_element().is_some() {}
+    assert tb.open_elements.is_empty()
+    assert tb.open_ids.is_empty()
+    assert tb.open_html_counts.is_empty()
+}
+
+test "tree builder: read only accessors reflect state and keep mirrors in sync" {
+    let tb = TreeBuilder.new(false)
+    assert tb.document().root() == tb.doc.root()
+    assert tb.mode() == InsertionMode.Initial
+    assert tb.open_elements().is_empty()
+    assert tb.active_formatting().is_empty()
+    assert tb.template_modes().is_empty()
+    assert tb.head_element() == .None
+    assert tb.form_element() == .None
+
+    let div = tb.doc.create_element(.Html, "div", [])
+    let bold = tb.doc.create_element(.Html, "b", [])
+    tb.push_open_element(div)
+    tb.mode = .InBody
+    tb.head_element = .Some(div)
+    tb.form_element = .Some(bold)
+    tb.template_modes.push(.InTemplate)
+    tb.active_formatting.push(FormattingEntry.Element {
+        node_id: bold,
+        tag_name: "b",
+        attributes: [],
+    })
+
+    assert tb.mode() == InsertionMode.InBody
+    assert tb.open_elements() == [div]
+    assert tb.head_element() == .Some(div)
+    assert tb.form_element() == .Some(bold)
+    assert tb.template_modes() == [InsertionMode.InTemplate]
+    assert tb.active_formatting().len() == 1
+    tb_test_assert_bookkeeping_consistent(tb)
+
+    tb.insert_open_element(0, bold)
+    assert tb.open_elements() == [bold, div]
+    tb_test_assert_bookkeeping_consistent(tb)
+    assert tb.pop_open_element() == .Some(div)
+    assert tb.open_elements() == [bold]
+    tb_test_assert_bookkeeping_consistent(tb)
+    assert tb.remove_open_element(0) == bold
+    assert tb.open_elements().is_empty()
+    tb_test_assert_bookkeeping_consistent(tb)
+}
+
+test "tree builder: adoption agency does not underflow on bottom most formatting element" {
+    let tb = TreeBuilder.new(false)
+    let bold = tb.doc.create_element(.Html, "b", [])
+    let div = tb.doc.create_element(.Html, "div", [])
+    tb.push_open_element(bold)
+    tb.push_open_element(div)
+    tb.active_formatting.push(FormattingEntry.Element {
+        node_id: bold,
+        tag_name: "b",
+        attributes: [],
+    })
+    tb.run_adoption_agency_algorithm("b")
+    tb_test_assert_bookkeeping_consistent(tb)
+}
+
+fn tb_test_scope_boundary(
+    el: cruor_core.ElementData,
+    scope_list: Vec<(str, cruor_core.Namespace)>,
+    extra_html_tags: Vec<str>,
+) -> bool {
+    for pair in scope_list {
+        if el.r#namespace == pair.1 && el.local_name == pair.0 {
+            return true
+        }
+    }
+    el.r#namespace == cruor_core.Namespace.Html && extra_html_tags.contains(el.local_name)
+}
+
+// Independent reference implementation of "has element in scope" (§13.2.4.2).
+fn tb_test_brute_force_scope(
+    tb: TreeBuilder,
+    target_name: str,
+    is_boundary: |cruor_core.ElementData| -> bool,
+) -> bool {
+    let i = tb.open_elements.len()
+    while i > 0 {
+        i -= 1
+        let node_id = tb.open_elements[i]
+        let el = match tb.doc.node(node_id).as_element() {
+            .Some(el) => el,
+            .None => continue,
+        }
+        if el.r#namespace == cruor_core.Namespace.Html && el.local_name == target_name {
+            return true
+        }
+        if is_boundary(el) {
+            return false
+        }
+    }
+    false
+}
+
+fn tb_test_scope_list() -> Vec<(str, cruor_core.Namespace)> {
+    let list: Vec<(str, cruor_core.Namespace)> = []
+    for pair in DEFAULT_SCOPE_ELEMENTS {
+        list.push((pair.0.clone(), pair.1))
+    }
+    list
+}
+
+test "tree builder: scope fast paths agree with full scan" {
+    let tb = TreeBuilder.new(false)
+    let div = tb.doc.create_element(.Html, "div", [])
+    let button = tb.doc.create_element(.Html, "button", [])
+    let table = tb.doc.create_element(.Html, "table", [])
+    let p = tb.doc.create_element(.Html, "p", [])
+    for id in [div, button, table, p] {
+        tb.push_open_element(id)
+    }
+
+    let table_scope: Vec<(str, cruor_core.Namespace)> =
+        [("html", .Html), ("table", .Html), ("template", .Html)]
+
+    for target in ["p", "div", "table", "li", "select", "html"] {
+        assert tb.has_element_in_scope(target)
+            == tb_test_brute_force_scope(tb, target, { el => tb_test_scope_boundary(el, tb_test_scope_list(), []) })
+        assert tb.has_element_in_button_scope(target)
+            == tb_test_brute_force_scope(tb, target, { el => tb_test_scope_boundary(el, tb_test_scope_list(), ["button"]) })
+        assert tb.has_element_in_list_item_scope(target)
+            == tb_test_brute_force_scope(tb, target, { el => tb_test_scope_boundary(el, tb_test_scope_list(), ["ol", "ul"]) })
+        assert tb.has_element_in_table_scope(target)
+            == tb_test_brute_force_scope(tb, target, { el => tb_test_scope_boundary(el, table_scope.clone(), []) })
+    }
+}
+
+fn tb_test_text_after(tokens: Vec<Token>) -> str {
+    let builder = TreeBuilder.new(false)
+    for token in tokens {
+        let _ = builder.process_token(token)
+    }
+    let doc = builder.doc
+    let text = ""
+    let stack: Vec<cruor_core.NodeId> = [doc.root()]
+    while stack.len() > 0 {
+        let id = stack.pop() ?? cruor_core.NodeId.from_index(0)
+        if doc.try_node(id) is .Some(node) {
+            if node.as_text() is .Some(t) {
+                text.push(t)
+            }
+            for child in doc.children(id) {
+                stack.push(child)
+            }
+        }
+    }
+    text
+}
+
+fn tb_test_start(name: str) -> Token {
+    Token.StartTag { name: name.clone(), self_closing: false, attributes: [] }
+}
+
+test "tree builder: surrogate is dropped in table text and body alike" {
+    // A lone surrogate must not become U+FFFD just because the mode is table text (#411).
+    let body = tb_test_text_after([Token.Character(0xD800), Token.Eof])
+    let table = tb_test_text_after([tb_test_start("table"), Token.Character(0xD800), Token.Eof])
+    assert !body.contains("\u{FFFD}")
+    assert !table.contains("\u{FFFD}")
+    assert body == table
+}
+
+test "tree builder: formatting reconstruction respects max nodes" {
+    let options = ParseOptions { max_nodes: 8, ..ParseOptions.default() }
+    let tb = TreeBuilder.with_options(false, options)
+    let html = tb.doc.create_element(.Html, "html", [])
+    let body = tb.doc.create_element(.Html, "body", [])
+    let _ = tb.doc.append_child(tb.doc.root(), html)
+    let _ = tb.doc.append_child(html, body)
+    tb.open_elements.push(html)
+    tb.open_elements.push(body)
+    let n: u64 = 0
+    while n < 4 {
+        let stale = tb.doc.create_element(.Html, "b", [])
+        tb.active_formatting.push(FormattingEntry.Element {
+            node_id: stale,
+            tag_name: "b",
+            attributes: [],
+        })
+        n += 1
+    }
+    let before = tb.doc.len()
+    assert before < options.max_nodes
+    tb.reconstruct_active_formatting_elements()
+    assert tb.doc.len() <= options.max_nodes
+    assert tb.limit_violations.nodes_exceeded > 0
+}
+
+test "tree builder: multibyte context name is clipped on a char boundary" {
+    // 90 * U+6F22 = 270 bytes; byte 256 is inside a char (#1444).
+    let name = "漢".repeat(90)
+    assert name.len() > 256
+    let outcome = parse_fragment_with_options(
+        "<b>ok</b>",
+        cruor_core.Namespace.Html,
+        name,
+        false,
+        ParseOptions.default(),
+    )
+    let root = match outcome.document.node(outcome.document.root()).first_child {
+        .Some(child) => child,
+        .None => {
+            assert false
+            outcome.document.root()
+        }
+    }
+    assert outcome.document.text_content(root) == "ok"
+
+    let caller = cruor_core.Document.new()
+    let kept = caller.create_element(.Html, "p", [])
+    let _ = caller.append_child(caller.root(), kept)
+    let _ = parse_fragment_into(
+        mut caller,
+        "<i>x</i>",
+        cruor_core.Namespace.Html,
+        name,
+        false,
+        ParseOptions.default(),
+    )
+    assert caller.owns(kept)
+}
+
+test "tree builder: caller document survives a fragment parse failure" {
+    let doc = cruor_core.Document.new()
+    let html = doc.create_element(.Html, "html", [])
+    let body = doc.create_element(.Html, "body", [])
+    let _ = doc.append_child(doc.root(), html)
+    let _ = doc.append_child(html, body)
+    let kept = doc.create_element(.Html, "p", [])
+    let _ = doc.append_child(body, kept)
+
+    let bad_name = "漢".repeat(90)
+    let options = ParseOptions { max_text_bytes: 0, ..ParseOptions.default() }
+    let _ = parse_fragment_into(
+        mut doc,
+        "<b>x</b>",
+        cruor_core.Namespace.Html,
+        bad_name,
+        false,
+        options,
+    )
+
+    assert doc.owns(kept)
+    let body_after = doc.get_elements_by_tag_name("body")[0]
+    let first = match doc.node(body_after).first_child {
+        .Some(child) => child,
+        .None => {
+            assert false
+            body_after
+        }
+    }
+    match doc.node(first).as_element() {
+        .Some(el) => assert el.local_name == "p",
+        .None => assert false,
+    }
+}

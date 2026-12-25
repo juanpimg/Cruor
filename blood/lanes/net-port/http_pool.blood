@@ -1,0 +1,151 @@
+namespace cruor_net
+
+// HTTP/1.1 keep-alive connection pool bookkeeping.
+// Ported from crates/net/src/http/pool.rs (`H1Pool`), with opaque connection
+// ids instead of live transports: the socket type is not ported (NOTES.md).
+// `Instant` becomes an explicit `now_ms` argument.
+
+const POOL_MAX_ORIGINS: u64 = 64
+
+@derive(Eq)
+pub struct PooledH1 {
+    id: u64,
+    last_used_ms: i64,
+}
+
+@derive(Eq)
+pub struct H1Pool {
+    entries: Map<str, Vec<PooledH1>>,
+    max_per_origin: u64,
+    idle_timeout_ms: i64,
+}
+
+pub fn H1Pool.new(max_per_origin: u64, idle_timeout_ms: i64) -> H1Pool {
+    H1Pool {
+        entries: Map.new<str, Vec<PooledH1>>(),
+        max_per_origin: if max_per_origin < 1 { 1 } else { max_per_origin },
+        idle_timeout_ms,
+    }
+}
+
+// Oldest pooled connection of an origin, dropping expired entries.
+pub fn H1Pool.take(mut p: H1Pool, origin: str, now_ms: i64) -> Option<u64> {
+    let list: Vec<PooledH1> = match p.entries.lookup(origin.clone()) {
+        .Some(v) => v,
+        .None => return Option.None,
+    }
+    // Rust pops from the back: prefer the most recently added live entry.
+    let chosen: Option<u64> = Option.None
+    let chosen_index: Option<u64> = Option.None
+    let i: u64 = 0
+    while i < list.len() {
+        if now_ms - list[i].last_used_ms < p.idle_timeout_ms {
+            chosen = Option.Some(list[i].id)
+            chosen_index = Option.Some(i)
+        }
+        i += 1
+    }
+    let kept: Vec<PooledH1> = []
+    let j: u64 = 0
+    while j < list.len() {
+        match chosen_index {
+            .Some(index) => {
+                if j != index {
+                    kept.push(list[j].clone())
+                }
+            }
+            .None => kept.push(list[j].clone()),
+        }
+        j += 1
+    }
+    if kept.len() == 0 {
+        let _ = p.entries.remove(origin.clone())
+    } else {
+        let _ = p.entries.insert(origin.clone(), kept)
+    }
+    chosen
+}
+
+pub fn H1Pool.put(mut p: H1Pool, origin: str, id: u64, now_ms: i64) {
+    p.prune_expired(now_ms)
+    let known = p.entries.contains(origin.clone())
+    if !known && p.entries.len() >= POOL_MAX_ORIGINS {
+        // Evict the origin whose oldest connection has been idle the longest.
+        let oldest_origin: str = ""
+        let oldest_at: i64 = 0
+        let have_oldest = false
+        for key in p.entries.keys_view() {
+            match p.entries.lookup(key.clone()) {
+                .Some(list) => {
+                    if list.len() > 0 {
+                        if !have_oldest || list[0].last_used_ms < oldest_at {
+                            have_oldest = true
+                            oldest_origin = key.clone()
+                            oldest_at = list[0].last_used_ms
+                        }
+                    }
+                }
+                .None => {}
+            }
+        }
+        if have_oldest {
+            let _ = p.entries.remove(oldest_origin)
+        }
+    }
+    let list: Vec<PooledH1> = match p.entries.lookup(origin.clone()) {
+        .Some(v) => v,
+        .None => [],
+    }
+    if list.len() >= p.max_per_origin {
+        let _ = try list.remove(0)
+    }
+    list.push(PooledH1 { id, last_used_ms: now_ms })
+    let _ = p.entries.insert(origin.clone(), list)
+}
+
+// Drops expired idle connections.
+pub fn H1Pool.prune_expired(mut p: H1Pool, now_ms: i64) {
+    // Snapshot the keys first: the map is mutated inside the loop.
+    let keys: Vec<str> = []
+    for key in p.entries.keys_view() {
+        keys.push(key.clone())
+    }
+    for key in move keys {
+        match p.entries.lookup(key.clone()) {
+            .Some(list) => {
+                let kept: Vec<PooledH1> = []
+                for item in list {
+                    if now_ms - item.last_used_ms < p.idle_timeout_ms {
+                        kept.push(item.clone())
+                    }
+                }
+                if kept.len() == 0 {
+                    let _ = p.entries.remove(key)
+                } else {
+                    let _ = p.entries.insert(key, kept)
+                }
+            }
+            .None => {}
+        }
+    }
+}
+
+// Number of idle connections currently pooled.
+pub fn H1Pool.idle_connections(p: H1Pool) -> u64 {
+    let total: u64 = 0
+    for key in p.entries.keys_view() {
+        match p.entries.lookup(key) {
+            .Some(list) => total += list.len(),
+            .None => {}
+        }
+    }
+    total
+}
+
+// Idle connections available for a URL's origin.
+pub fn H1Pool.idle_for_url(p: H1Pool, url: Url) -> u64 {
+    match p.entries.lookup(http_origin_key(url)) {
+        .Some(list) => list.len(),
+        .None => 0,
+    }
+}

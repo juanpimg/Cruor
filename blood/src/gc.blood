@@ -1,0 +1,173 @@
+namespace cruor
+
+// Mark-and-sweep over an explicit object graph.
+//
+// This is the design note the JS engine needs before it has a shadow stack:
+// instead of walking interpreter values, the collector is handed a graph of
+// object handles plus a list of roots, and answers three questions:
+//
+//   * gc_mark(heap, roots)  -> which objects are reachable?
+//   * gc_sweep(mark)        -> which object indices can be freed?
+//   * gc_cycle_check(...)   -> does the subgraph reachable from one object
+//                             contain a directed cycle?
+//
+// Every traversal uses an explicit stack (a Vec) and never recurses, so a
+// chain of ten thousand objects is as safe as a chain of ten. A handle is an
+// index into `edges`; a handle outside the table is ignored rather than
+// trapping, because a heap can be partially built or hold stale edges while
+// the engine is still collecting.
+
+// One heap object per index: edges[i] lists the objects reachable from i.
+// finalizable[i] marks objects that need a finalizer before their storage is
+// freed; it is metadata for the collector's finalizer stage and may be
+// shorter than edges (a missing entry means "not finalizable").
+pub struct GcHeap {
+    edges: Vec<Vec<u64>>,
+    finalizable: Vec<bool>,
+}
+
+// Builds a heap from its edge table and finalizer flags. Pass an empty flag
+// vector when nothing is finalizable.
+pub fn GcHeap.new(move edges: Vec<Vec<u64>>, move finalizable: Vec<bool>) -> GcHeap {
+    GcHeap { edges, finalizable }
+}
+
+// Number of objects in the heap. The edge table is the source of truth; the
+// finalizer flags never decide how many objects exist.
+pub fn GcHeap.len(heap: GcHeap) -> u64 {
+    heap.edges.len()
+}
+
+// A vector of `n` falses. Built by hand so the module depends only on Vec's
+// push/len/index, never on a stdlib constructor.
+fn gc_false_vec(n: u64) -> Vec<bool> {
+    let out: Vec<bool> = []
+    let i: u64 = 0
+    while i < n {
+        out.push(false)
+        i += 1
+    }
+    out
+}
+
+// Reachability: returns a mark bitmap with one entry per object in the heap.
+//
+// A root (or an edge target) outside the heap is ignored. An object is marked
+// the first time it is reached, so duplicate edges and shared children only
+// enqueue it once. The worklist is a Vec used as a LIFO stack: the traversal
+// is iterative and its depth is bounded by the heap size, not by the shape of
+// the graph.
+pub fn gc_mark(heap: GcHeap, roots: Vec<u64>) -> Vec<bool> {
+    let n = heap.edges.len()
+    let mark = gc_false_vec(n)
+    let work: Vec<u64> = []
+    let i: u64 = 0
+    while i < roots.len() {
+        let root = roots[i]
+        if root < n && !mark[root] {
+            mark[root] = true
+            work.push(root)
+        }
+        i += 1
+    }
+    while work.len() > 0 {
+        let current = work.pop() ?? 0
+        let j: u64 = 0
+        while j < heap.edges[current].len() {
+            let child = heap.edges[current][j]
+            if child < n && !mark[child] {
+                mark[child] = true
+                work.push(child)
+            }
+            j += 1
+        }
+    }
+    mark
+}
+
+// Sweep: every unmarked index, in ascending order, is storage that can be
+// freed. The bitmap comes from gc_mark (one entry per object); sweeping only
+// reads it, so the same bitmap can drive finalization first.
+pub fn gc_sweep(mark: Vec<bool>) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let i: u64 = 0
+    while i < mark.len() {
+        if !mark[i] {
+            out.push(i)
+        }
+        i += 1
+    }
+    out
+}
+
+// Finalizer stage: unmarked objects that carry a finalizer flag, in ascending
+// order. These are the objects the sweep must not free until the finalizer has
+// run; a finalizer may resurrect an object, which is why it runs before the
+// sweep. All three tables are bounds-checked, so a short finalizable vector is
+// safe.
+pub fn gc_finalize(heap: GcHeap, mark: Vec<bool>) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let i: u64 = 0
+    while i < heap.edges.len() {
+        if i < mark.len() {
+            if i < heap.finalizable.len() {
+                if !mark[i] && heap.finalizable[i] {
+                    out.push(i)
+                }
+            }
+        }
+        i += 1
+    }
+    out
+}
+
+// Cycle check from `start`: true when the subgraph reachable from `start`
+// contains a directed cycle (a self-loop counts).
+//
+// Iterative depth-first search with three colours kept in a byte vector:
+// 0 = unseen, 1 = on the current path (grey), 2 = finished (black). Reaching a
+// grey node means an edge points back into the current path, which is exactly
+// a cycle. `next` remembers which edge of each stacked node to visit next, so
+// the DFS state lives in two Vecs instead of on the call stack.
+pub fn gc_cycle_check(heap: GcHeap, start: u64) -> bool {
+    let n = heap.edges.len()
+    if start >= n {
+        return false
+    }
+    let color: Vec<u8> = []
+    let i: u64 = 0
+    while i < n {
+        color.push(0)
+        i += 1
+    }
+    let stack: Vec<u64> = []
+    let next: Vec<u64> = []
+    color[start] = 1
+    stack.push(start)
+    next.push(0)
+    while stack.len() > 0 {
+        let top = stack.len() - 1
+        let current = stack[top]
+        let cursor = next[top]
+        if cursor < heap.edges[current].len() {
+            next[top] = cursor + 1
+            let child = heap.edges[current][cursor]
+            if child >= n {
+                continue
+            }
+            if color[child] == 1 {
+                return true
+            }
+            if color[child] == 0 {
+                color[child] = 1
+                stack.push(child)
+                next.push(0)
+            }
+        } else {
+            color[current] = 2
+            let _ = stack.pop() ?? 0
+            let _ = next.pop() ?? 0
+        }
+    }
+    false
+}

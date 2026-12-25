@@ -1,0 +1,274 @@
+namespace cruor_browser
+
+// Session capture and restore between the live tab state and the persisted
+// document.
+// Ported from crates/browser/src/session/model.rs (`capture`, `restore`).
+//
+// `TabsState` is the lane's frozen platform contract (session_platform.blood):
+// `active_mut()` becomes `active()` + `set_active()`, because Blood has no
+// mutable references.
+
+// Captures the live tabs into a session document (caps history and tab counts).
+pub fn Session.capture(tabs: TabsState) -> Session {
+    let session_tabs: Vec<SessionTab> = []
+    for tab in move TabsState.snapshots(tabs.clone(), MAX_SESSION_TABS) {
+        let index = tab.index
+        if tab.history.len() > MAX_HISTORY_PER_TAB {
+            let start = index
+                .saturating_sub(MAX_HISTORY_PER_TAB - 1)
+                .min(tab.history.len() - MAX_HISTORY_PER_TAB)
+            let kept: Vec<str> = []
+            let i = start
+            while i < tab.history.len() {
+                kept.push(tab.history[i].clone())
+                i += 1
+            }
+            tab.history = kept
+            tab.history.truncate(MAX_HISTORY_PER_TAB)
+            index = index.saturating_sub(start)
+        }
+        let index = index.min(tab.history.len().saturating_sub(1))
+        let zoom = if std.f64.is_nan(tab.zoom)
+            || std.f64.is_infinite(tab.zoom)
+            || tab.zoom <= 0.0
+        {
+            1.0
+        } else {
+            tab.zoom
+        }
+        session_tabs.push(SessionTab {
+            url: tab.url,
+            history: tab.history,
+            index,
+            zoom,
+            scroll: tab.scroll,
+            workspace: tab.workspace,
+        })
+    }
+    let active = tabs
+        .active_index()
+        .min(session_tabs.len().saturating_sub(1))
+    Session {
+        version: SCHEMA_VERSION,
+        active,
+        tabs: session_tabs,
+        recent: [],
+        site_zooms: [],
+        reader_html: Option.None,
+    }
+}
+
+// Restores the session into a usable `TabsState` (no network is touched here).
+pub fn Session.restore(s: Session) -> TabsState {
+    let restored: Vec<Tab> = []
+    for session_tab in s.tabs {
+        let history: Vec<cruor_net.Url> = []
+        for raw in session_tab.history {
+            match cruor_net.Url.parse(raw) {
+                .Ok(url) => history.push(url),
+                .Err(_) => {}
+            }
+        }
+        let url = if session_tab.url == "" {
+            if session_tab.index >= history.len() {
+                continue
+            }
+            history[session_tab.index].as_str()
+        } else {
+            session_tab.url.clone()
+        }
+        let navigation = NavigationState.from_history(history, session_tab.index)
+        // Preserve the scroll offset until the first frame reports the content height.
+        let scroll = ScrollState.new(session_tab.scroll.saturating_add(1), 1)
+        let _ = ScrollState.scroll_to(mut scroll, session_tab.scroll)
+        let restored_tab = Tab.restored(navigation, url, session_tab.zoom, scroll)
+        restored_tab.workspace = session_tab.workspace.min(MAX_WORKSPACES - 1)
+        restored.push(restored_tab)
+    }
+    if restored.len() == 0 {
+        TabsState.new(BLANK_TAB_URL)
+    } else {
+        TabsState.from_parts(restored, s.active)
+    }
+}
+
+// Current URL of the active tab, if any.
+fn active_url(tabs: TabsState) -> Option<str> {
+    NavigationState.current_url(tabs.active().navigation)
+}
+
+test "capture and restore keep tabs zoom scroll and history" {
+    let tabs = TabsState.from_urls(["data:text/html,one", "file:///tmp/two.html"])
+    assert tabs.activate(1)
+    let tab = tabs.active()
+    tab.zoom = 1.5
+    tab.scroll = ScrollState.new(200, 100)
+    let _ = ScrollState.scroll_to(mut tab.scroll, 80)
+    let url = match cruor_net.Url.parse("file:///tmp/three.html") {
+        .Ok(url) => url,
+        .Err(_) => {
+            assert false
+            match cruor_net.Url.parse("file:///tmp/two.html") {
+                .Ok(url) => url,
+                .Err(_) => return,
+            }
+        }
+    }
+    let _ = NavigationState.navigate_to(mut tab.navigation, url)
+    tab.url = "file:///tmp/three.html"
+    tabs.set_active(tab)
+
+    let session = Session.capture(tabs)
+    assert session.tabs.len() == 2
+    assert session.active == 1
+    assert session.tabs[1].zoom == 1.5
+    assert session.tabs[1].scroll == 80
+    assert session.tabs[1].history.len() == 2
+
+    let restored = Session.restore(session)
+    assert TabsState.len(restored.clone()) == 2
+    assert TabsState.active_index(restored.clone()) == 1
+    assert TabsState.active(restored.clone()).url == "file:///tmp/three.html"
+    assert (TabsState.active(restored.clone()).zoom - 1.5).abs() < 0.000001
+    assert NavigationState.len(TabsState.active(restored.clone()).navigation) == 2
+    assert NavigationState.index(TabsState.active(restored.clone()).navigation) == 1
+    assert TabsState.active(restored).scroll.offset() > 0
+}
+
+test "empty session restores a blank tab" {
+    let restored = Session.restore(Session.empty())
+    assert TabsState.len(restored.clone()) == 1
+    assert TabsState.active(restored).url == BLANK_TAB_URL
+    assert Session.empty().to_json().contains("\"tabs\":[]")
+}
+
+test "capture remaps the history index and keeps the current entry" {
+    let tabs = TabsState.new("data:text/html,0")
+    let index: u64 = 1
+    while index < 100 {
+        let url = match cruor_net.Url.parse("data:text/html,${index}") {
+            .Ok(url) => url,
+            .Err(_) => {
+                assert false
+                match cruor_net.Url.parse("data:text/html,0") {
+                    .Ok(url) => url,
+                    .Err(_) => return,
+                }
+            }
+        }
+        let tab = tabs.active()
+        let _ = NavigationState.navigate_to(mut tab.navigation, url)
+        tabs.set_active(tab)
+        index += 1
+    }
+    let back: u64 = 0
+    while back < 90 {
+        let tab = tabs.active()
+        let _ = NavigationState.back(mut tab.navigation)
+        tabs.set_active(tab)
+        back += 1
+    }
+    let current = match active_url(tabs.clone()) {
+        .Some(url) => url,
+        .None => {
+            assert false
+            ""
+        }
+    }
+    let session = Session.capture(tabs)
+    let tab = session.tabs[0].clone()
+    assert tab.history.len() == MAX_HISTORY_PER_TAB
+    assert tab.index < tab.history.len()
+    assert tab.history[tab.index] == current
+}
+
+test "capture slides the window when the current entry is late" {
+    let tabs = TabsState.new("data:text/html,0")
+    let index: u64 = 1
+    while index < 256 {
+        let url = match cruor_net.Url.parse("data:text/html,${index}") {
+            .Ok(url) => url,
+            .Err(_) => {
+                assert false
+                match cruor_net.Url.parse("data:text/html,0") {
+                    .Ok(url) => url,
+                    .Err(_) => return,
+                }
+            }
+        }
+        let tab = tabs.active()
+        let _ = NavigationState.navigate_to(mut tab.navigation, url)
+        tabs.set_active(tab)
+        index += 1
+    }
+    let current = match active_url(tabs.clone()) {
+        .Some(url) => url,
+        .None => {
+            assert false
+            ""
+        }
+    }
+    let session = Session.capture(tabs)
+    let tab = session.tabs[0].clone()
+    assert tab.history.len() == MAX_HISTORY_PER_TAB
+    assert tab.index == MAX_HISTORY_PER_TAB - 1
+    assert tab.history[tab.index] == current
+}
+
+test "normalize remaps the index after dropping invalid urls" {
+    let json = "{\"version\":1,\"active\":0,\"tabs\":[{\"url\":\"https://a/\",\"history\":[\"not a url\",\"https://a/\",\"https://b/\"],\"index\":1,\"zoom\":1.0,\"scroll\":0}]}"
+    let session = match Session.from_json(json) {
+        .Ok(session) => session,
+        .Err(_) => {
+            assert false
+            sample_session()
+        }
+    }
+    let tab = session.tabs[0].clone()
+    assert tab.index == 0
+    assert tab.history[tab.index] == "https://a/"
+    let restored = Session.restore(session)
+    assert active_url(restored) == Option.Some("https://a/")
+}
+
+test "normalize moves the index off an invalid url" {
+    let json = "{\"version\":1,\"active\":0,\"tabs\":[{\"url\":\"https://b/\",\"history\":[\"https://a/\",\"not a url\",\"https://b/\"],\"index\":1,\"zoom\":1.0,\"scroll\":0}]}"
+    let session = match Session.from_json(json) {
+        .Ok(session) => session,
+        .Err(_) => {
+            assert false
+            sample_session()
+        }
+    }
+    let tab = session.tabs[0].clone()
+    assert tab.history.len() == 2
+    assert tab.index == 0
+    assert tab.history[tab.index] == "https://a/"
+}
+
+test "normalize and restore preserve valid tabs across corrupt entries" {
+    let session = sample_session()
+    session.tabs.push(SessionTab {
+        url: "",
+        history: [],
+        index: 99,
+        scroll: 0,
+        zoom: std.f64.NAN,
+        workspace: 0,
+    })
+    session.tabs.push(SessionTab {
+        url: "https://example.org/",
+        history: ["https://example.org/"],
+        index: 0,
+        scroll: 0,
+        zoom: -5.0,
+        workspace: 0,
+    })
+    Session.normalize(mut session)
+    assert session.tabs.len() == 4
+    assert session.tabs[2].zoom == 1.0
+    assert session.tabs[3].zoom == 1.0
+    let restored = Session.restore(session)
+    assert TabsState.len(restored.clone()) == 3
+    assert TabsState.url_labels(restored)[2] == "https://example.org/"
+}

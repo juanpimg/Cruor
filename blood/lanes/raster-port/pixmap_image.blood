@@ -1,0 +1,154 @@
+namespace cruor_raster
+
+// Image scaling and CSS list-marker rasterization.
+// Ported from crates/raster/src/rasterizer/pixmap/image.rs.
+
+// Paints a CSS list marker (disc, circle or square) with 4x4 supersampling.
+const MARKER_SAMPLES: u32 = 4
+
+// Draws a decoded RGBA image stretched into `rect` (object-fit: fill).
+// Bilinear sampling with clamp-to-edge; edge pixels get fractional coverage.
+pub fn Pixmap.draw_image(mut p: Pixmap, rect: Rect, image: RgbaImage) {
+    if image.is_empty() || rect.width <= 0.0 || rect.height <= 0.0 {
+        return
+    }
+    if !rect.x.is_finite() || !rect.y.is_finite() || !rect.width.is_finite() || !rect.height.is_finite() {
+        return
+    }
+    let clip = match p.clip_rect() {
+        .Some(clip) => clip,
+        .None => return,
+    }
+    let x0f = rect.x.max(clip.x).max(0.0)
+    let y0f = rect.y.max(clip.y).max(0.0)
+    let x1f = (rect.x + rect.width).min(clip.x + clip.width).min(p.width.to_f32())
+    let y1f = (rect.y + rect.height).min(clip.y + clip.height).min(p.height.to_f32())
+    if x0f >= x1f || y0f >= y1f {
+        return
+    }
+    let ix0 = x0f.floor().to_u32()
+    let iy0 = y0f.floor().to_u32()
+    let ix1 = (x1f.ceil().to_i64()).clamp(0, p.width.to_i64()).to_u32()
+    let iy1 = (y1f.ceil().to_i64()).clamp(0, p.height.to_i64()).to_u32()
+    if ix0 >= ix1 || iy0 >= iy1 {
+        return
+    }
+
+    let image_width = image.width.to_f32()
+    let image_height = image.height.to_f32()
+    // Integer-aligned 1:1 draw: copy the source pixel directly.
+    if rect.width == image_width
+        && rect.height == image_height
+        && rect.x.fract() == 0.0
+        && rect.y.fract() == 0.0
+        && x0f == rect.x
+        && y0f == rect.y
+        && x1f == rect.x + rect.width
+        && y1f == rect.y + rect.height
+    {
+        let stride = p.width.to_u64()
+        let image_stride = image.width.to_u64() * 4
+        let source_x = ix0.to_u64() - rect.x.to_u64()
+        let source_y = iy0.to_u64() - rect.y.to_u64()
+        let y = iy0
+        while y < iy1 {
+            let row = y.to_u64() * stride
+            let source_row = (source_y + (y - iy0).to_u64()) * image_stride + source_x * 4
+            let x = ix0
+            while x < ix1 {
+                let offset = source_row + (x - ix0).to_u64() * 4
+                if image.data[offset + 3] != 0 {
+                    let src = Color.new(image.data[offset], image.data[offset + 1], image.data[offset + 2], image.data[offset + 3])
+                    p.pixels[row + x.to_u64()] = blend_over(p.pixels[row + x.to_u64()], src)
+                }
+                x += 1
+            }
+            y += 1
+        }
+        return
+    }
+    let stride = p.width.to_u64()
+    let y = iy0
+    while y < iy1 {
+        let py = y.to_f32()
+        let coverage_y = overlap_coverage(y0f.max(py), y1f.min(py + 1.0))
+        if coverage_y != 0 {
+            // Sample position in image space (pixel centres).
+            let v = ((py + 0.5 - rect.y) / rect.height) * image_height - 0.5
+            let v = v.clamp(0.0, image_height - 1.0)
+            let row = y.to_u64() * stride
+            let x = ix0
+            while x < ix1 {
+                let px = x.to_f32()
+                let coverage_x = overlap_coverage(x0f.max(px), x1f.min(px + 1.0))
+                if coverage_x != 0 {
+                    let u = ((px + 0.5 - rect.x) / rect.width) * image_width - 0.5
+                    let u = u.clamp(0.0, image_width - 1.0)
+                    if bilinear_sample(image, u, v) is .Some(sample) {
+                        if sample[3] != 0 {
+                            let alpha = (sample[3].to_u32() * coverage_x.to_u32() * coverage_y.to_u32() + 32_768) >> 16
+                            if alpha != 0 {
+                                let src = Color.new(sample[0], sample[1], sample[2], alpha.min(255).to_u8())
+                                p.pixels[row + x.to_u64()] = blend_over(p.pixels[row + x.to_u64()], src)
+                            }
+                        }
+                    }
+                }
+                x += 1
+            }
+        }
+        y += 1
+    }
+}
+
+// Paints a CSS list marker with analytic supersampled coverage.
+pub fn Pixmap.draw_marker(mut p: Pixmap, rect: Rect, color: Color, kind: MarkerKind) {
+    if color.a == 0 || rect.width <= 0.0 || rect.height <= 0.0 {
+        return
+    }
+    if !rect.x.is_finite() || !rect.y.is_finite() || !rect.width.is_finite() || !rect.height.is_finite() {
+        return
+    }
+    let clip = match p.clip_rect() {
+        .Some(clip) => clip,
+        .None => return,
+    }
+    let x0 = rect.x.max(clip.x).max(0.0).floor().to_i64()
+    let y0 = rect.y.max(clip.y).max(0.0).floor().to_i64()
+    let x1 = (rect.x + rect.width).min(clip.x + clip.width).min(p.width.to_f32()).ceil().to_i64()
+    let y1 = (rect.y + rect.height).min(clip.y + clip.height).min(p.height.to_f32()).ceil().to_i64()
+    if x0 >= x1 || y0 >= y1 {
+        return
+    }
+    let stride = p.width.to_u64()
+    let y = y0
+    while y < y1 {
+        let x = x0
+        while x < x1 {
+            let hits = 0u32
+            let sy = 0u32
+            while sy < MARKER_SAMPLES {
+                let py = y.to_f32() + (sy.to_f32() + 0.5) / MARKER_SAMPLES.to_f32()
+                let sx = 0u32
+                while sx < MARKER_SAMPLES {
+                    let px = x.to_f32() + (sx.to_f32() + 0.5) / MARKER_SAMPLES.to_f32()
+                    if marker_sample_inside(rect, px, py, kind) {
+                        hits += 1
+                    }
+                    sx += 1
+                }
+                sy += 1
+            }
+            if hits != 0 {
+                let coverage = (hits * 256) / (MARKER_SAMPLES * MARKER_SAMPLES)
+                let alpha = (color.a.to_u32() * coverage.to_u32() + 127) / 255
+                if alpha != 0 {
+                    let index = y.to_u64() * stride + x.to_u64()
+                    p.pixels[index] = blend_over(p.pixels[index], with_alpha(color, alpha))
+                }
+            }
+            x += 1
+        }
+        y += 1
+    }
+}

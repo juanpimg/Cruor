@@ -1,0 +1,250 @@
+namespace cruor_core
+
+// Ports src/unit_tests/shadow_root.rs: the shadow root model (WHATWG DOM §4.8).
+
+fn shadow_mode(doc: Document, host: NodeId) -> ShadowRootMode {
+    match doc.shadow_root_data(host) {
+        .Some(data) => data.mode,
+        .None => {
+            assert false
+            ShadowRootMode.Open
+        }
+    }
+}
+
+test "attach shadow registers a fragment host pair" {
+    let doc = Document.new()
+    let host = doc.create_element(Namespace.Html, "div", [])
+    let root = expect_node(doc.attach_shadow(host, .Open))
+    assert doc.shadow_root(host) == .Some(root)
+    assert doc.shadow_host(root) == .Some(host)
+    match doc.node(root).kind {
+        .DocumentFragment => {}
+        _ => assert false,
+    }
+    assert shadow_mode(doc, host) == .Open
+}
+
+test "a host has at most one shadow root" {
+    let doc = Document.new()
+    let host = doc.create_element(Namespace.Html, "div", [])
+    let root = expect_node(doc.attach_shadow(host, .Open))
+    assert doc.attach_shadow(host, .Closed).is_err()
+    assert doc.shadow_root(host) == .Some(root)
+    assert shadow_mode(doc, host) == .Open
+}
+
+test "only elements host shadow roots" {
+    let doc = Document.new()
+    let root = doc.root()
+    assert doc.attach_shadow(root, .Open).is_err()
+    let text = doc.create_text_node("x")
+    assert doc.attach_shadow(text, .Open).is_err()
+}
+
+test "distributes light children to matching slots" {
+    let doc = Document.new()
+    let host = doc.create_element(Namespace.Html, "div", [])
+    let root = expect_node(doc.attach_shadow(host, .Open))
+    let default_slot = doc.create_element(Namespace.Html, "slot", [])
+    let title_slot = doc.create_element(Namespace.Html, "slot", [Attribute.new("name", "title")])
+    let _ = doc.append_child(root, default_slot)
+    let _ = doc.append_child(root, title_slot)
+    let span = doc.create_element(Namespace.Html, "span", [])
+    let text = doc.create_text_node("hello")
+    let named = doc.create_element(Namespace.Html, "b", [Attribute.new("slot", "title")])
+    let unmatched = doc.create_element(Namespace.Html, "i", [Attribute.new("slot", "unknown")])
+    let children: Vec<NodeId> = [span, text, named, unmatched]
+    for child in children {
+        let _ = doc.append_child(host, child)
+    }
+    assert doc.assigned_nodes(default_slot) == [span, text]
+    assert doc.assigned_nodes(title_slot) == [named]
+    assert doc.assigned_slot(span) == .Some(default_slot)
+    assert doc.assigned_slot(text) == .Some(default_slot)
+    assert doc.assigned_slot(named) == .Some(title_slot)
+    assert doc.assigned_slot(unmatched) == .None
+}
+
+test "only the first slot with a name receives nodes" {
+    let doc = Document.new()
+    let host = doc.create_element(Namespace.Html, "div", [])
+    let root = expect_node(doc.attach_shadow(host, .Open))
+    let first = doc.create_element(Namespace.Html, "slot", [])
+    let second = doc.create_element(Namespace.Html, "slot", [])
+    let _ = doc.append_child(root, first)
+    let _ = doc.append_child(root, second)
+    let child = doc.create_element(Namespace.Html, "span", [])
+    let _ = doc.append_child(host, child)
+    assert doc.assigned_nodes(first) == [child]
+    assert doc.assigned_nodes(second).is_empty()
+}
+
+test "slots outside a shadow tree assign nothing" {
+    let doc = Document.new()
+    let html = doc.create_element(Namespace.Html, "html", [])
+    let slot = doc.create_element(Namespace.Html, "slot", [])
+    let child = doc.create_element(Namespace.Html, "span", [])
+    let _ = doc.append_child(doc.root(), html)
+    let _ = doc.append_child(html, slot)
+    let _ = doc.append_child(html, child)
+    assert doc.assigned_nodes(slot).is_empty()
+    assert doc.assigned_slot(child) == .None
+}
+
+test "assigned slot is hidden for closed shadow roots" {
+    let doc = Document.new()
+    let host = doc.create_element(Namespace.Html, "div", [])
+    let root = expect_node(doc.attach_shadow(host, .Closed))
+    let slot = doc.create_element(Namespace.Html, "slot", [])
+    let _ = doc.append_child(root, slot)
+    let child = doc.create_element(Namespace.Html, "span", [])
+    let _ = doc.append_child(host, child)
+    // The slot still distributes internally, but the public accessor hides it.
+    assert doc.assigned_nodes(slot) == [child]
+    assert doc.assigned_slot(child) == .None
+}
+
+test "retargets event targets across shadow boundaries" {
+    let doc = Document.new()
+    let html = doc.create_element(Namespace.Html, "html", [])
+    let _ = doc.append_child(doc.root(), html)
+    let host = doc.create_element(Namespace.Html, "div", [])
+    let _ = doc.append_child(html, host)
+    let root = expect_node(doc.attach_shadow(host, .Open))
+    let inner = doc.create_element(Namespace.Html, "span", [])
+    let _ = doc.append_child(root, inner)
+    // Observers outside the shadow tree see the host instead of the inner node.
+    assert doc.retarget(doc.root(), inner) == host
+    assert doc.retarget(html, inner) == host
+    // Observers inside the same shadow tree see the real target.
+    assert doc.retarget(root, inner) == inner
+    assert doc.retarget(inner, inner) == inner
+    // Light-DOM targets are never retargeted.
+    assert doc.retarget(doc.root(), host) == host
+}
+
+test "retargeting crosses nested shadow roots one boundary at a time" {
+    let doc = Document.new()
+    let html = doc.create_element(Namespace.Html, "html", [])
+    let _ = doc.append_child(doc.root(), html)
+    let outer_host = doc.create_element(Namespace.Html, "div", [])
+    let _ = doc.append_child(html, outer_host)
+    let outer_root = expect_node(doc.attach_shadow(outer_host, .Open))
+    let inner_host = doc.create_element(Namespace.Html, "section", [])
+    let _ = doc.append_child(outer_root, inner_host)
+    let inner_root = expect_node(doc.attach_shadow(inner_host, .Open))
+    let target = doc.create_element(Namespace.Html, "span", [])
+    let _ = doc.append_child(inner_root, target)
+    assert doc.retarget(doc.root(), target) == outer_host
+    assert doc.retarget(outer_root, target) == inner_host
+    assert doc.retarget(inner_root, target) == target
+}
+
+test "manual slot assignment overrides automatic distribution" {
+    let doc = Document.new()
+    let host = doc.create_element(Namespace.Html, "div", [])
+    let root = expect_node(doc.attach_shadow(host, .Open))
+    let named = doc.create_element(Namespace.Html, "slot", [Attribute.new("name", "title")])
+    let default_slot = doc.create_element(Namespace.Html, "slot", [])
+    let _ = doc.append_child(root, named)
+    let _ = doc.append_child(root, default_slot)
+    let span = doc.create_element(Namespace.Html, "span", [])
+    let bold = doc.create_element(Namespace.Html, "b", [Attribute.new("slot", "title")])
+    let _ = doc.append_child(host, span)
+    let _ = doc.append_child(host, bold)
+    // `named.assign(span)` claims the span before automatic distribution.
+    expect_unit(doc.assign_slot(named, [span]))
+    assert doc.assigned_slot(span) == .Some(named)
+    assert doc.assigned_nodes(named) == [span, bold]
+    assert doc.assigned_nodes(default_slot).is_empty()
+    // Assigning an empty list restores the automatic distribution.
+    expect_unit(doc.assign_slot(named, []))
+    assert doc.assigned_slot(span) == .Some(default_slot)
+    assert doc.assigned_nodes(named) == [bold]
+    assert doc.assigned_nodes(default_slot) == [span]
+}
+
+test "only the first manual slot claims a node" {
+    let doc = Document.new()
+    let host = doc.create_element(Namespace.Html, "div", [])
+    let root = expect_node(doc.attach_shadow(host, .Open))
+    let first = doc.create_element(Namespace.Html, "slot", [])
+    let second = doc.create_element(Namespace.Html, "slot", [])
+    let _ = doc.append_child(root, first)
+    let _ = doc.append_child(root, second)
+    let child = doc.create_element(Namespace.Html, "span", [])
+    let _ = doc.append_child(host, child)
+    expect_unit(doc.assign_slot(first, [child]))
+    expect_unit(doc.assign_slot(second, [child]))
+    assert doc.assigned_nodes(first) == [child]
+    assert doc.assigned_nodes(second).is_empty()
+    assert doc.assigned_slot(child) == .Some(first)
+}
+
+test "assigning a non slot is rejected" {
+    let doc = Document.new()
+    let span = doc.create_element(Namespace.Html, "span", [])
+    assert doc.assign_slot(span, []).is_err()
+}
+
+test "composed children flatten shadow trees and slots" {
+    let doc = Document.new()
+    let html = doc.create_element(Namespace.Html, "html", [])
+    let _ = doc.append_child(doc.root(), html)
+    let host = doc.create_element(Namespace.Html, "div", [])
+    let _ = doc.append_child(html, host)
+    let root = expect_node(doc.attach_shadow(host, .Open))
+    let slot = doc.create_element(Namespace.Html, "slot", [])
+    let _ = doc.append_child(root, slot)
+    let light = doc.create_element(Namespace.Html, "span", [])
+    let _ = doc.append_child(host, light)
+    // The host presents its shadow tree, and the slot presents its light child.
+    assert doc.composed_children(host) == [slot]
+    assert doc.composed_children(slot) == [light]
+    // A plain node keeps its regular children.
+    assert doc.composed_children(html) == [host]
+}
+
+test "composed children keep unassigned light children out and use fallback" {
+    let doc = Document.new()
+    let host = doc.create_element(Namespace.Html, "div", [])
+    let root = expect_node(doc.attach_shadow(host, .Open))
+    let slot = doc.create_element(Namespace.Html, "slot", [Attribute.new("name", "named")])
+    let _ = doc.append_child(root, slot)
+    let fallback = doc.create_element(Namespace.Html, "b", [])
+    let _ = doc.append_child(slot, fallback)
+    let unmatched = doc.create_element(Namespace.Html, "span", [])
+    let _ = doc.append_child(host, unmatched)
+    // Nothing matches the named slot, so it shows its fallback content.
+    assert doc.composed_children(slot) == [fallback]
+    assert doc.composed_children(host) == [slot]
+}
+
+test "recorded distribution survives flattening" {
+    let doc = Document.new()
+    let host = doc.create_element(Namespace.Html, "div", [])
+    let root = expect_node(doc.attach_shadow(host, .Open))
+    let slot = doc.create_element(Namespace.Html, "slot", [])
+    let _ = doc.append_child(root, slot)
+    let child = doc.create_element(Namespace.Html, "span", [])
+    let _ = doc.append_child(host, child)
+    assert doc.slotted_slot(child) == .Some(slot)
+    doc.record_slot_distribution()
+    // Materializing the tree drops the live relationships but keeps the record.
+    doc.clear_shadow_roots()
+    assert doc.shadow_root(host) == .None
+    assert doc.slotted_slot(child) == .Some(slot)
+}
+
+test "shadow tree is separate from light children" {
+    let doc = Document.new()
+    let host = doc.create_element(Namespace.Html, "div", [])
+    let light = doc.create_element(Namespace.Html, "span", [])
+    let _ = doc.append_child(host, light)
+    let root = expect_node(doc.attach_shadow(host, .Open))
+    let inside = doc.create_element(Namespace.Html, "b", [])
+    let _ = doc.append_child(root, inside)
+    assert doc.children(host) == [light]
+    assert doc.children(root) == [inside]
+}

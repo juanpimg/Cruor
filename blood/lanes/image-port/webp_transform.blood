@@ -1,0 +1,282 @@
+namespace cruor_image
+
+// VP8L transforms (RFC 9649 §3.5): decoding of the transform descriptions and
+// their inverse application to ARGB pixels. Transforms are undone in reverse
+// order; each one may change the image width (colour indexing).
+
+// One transform description. `kind`: 0 predictor, 1 colour, 2 subtract-green,
+// 3 colour indexing. `data` is the transform's entropy image (palette for 3).
+struct WebpTransform {
+    kind: u64,
+    width: u64,
+    height: u64,
+    bits: u64,
+    data: Vec<u32>,
+    palette: Vec<u32>,
+}
+
+// RFC 9649 §3.5.1-3.5.3: reads one transform and updates `width` for colour
+// indexing (the entropy-coded image is then narrower than the output).
+priv fn webp_decode_transform(mut br: WebpBits, data: [u8], mut width: u64, height: u64) -> WebpTransform fails { Bad } {
+    let kind = webp_bits_read(mut br, data, 2)?
+    if kind == 0 || kind == 1 {
+        let bits = 2 + webp_bits_read(mut br, data, 3)?
+        let tile = 1u64 << bits
+        let tw = (width + tile - 1) / tile
+        let th = (height + tile - 1) / tile
+        let tdata = webp_decode_entropy_image(mut br, data, tw, th)?
+        return WebpTransform { kind, width, height, bits, data: tdata, palette: Vec.new<u32>() }
+    }
+    if kind == 2 {
+        return WebpTransform { kind, width, height, bits: 0, data: Vec.new<u32>(), palette: Vec.new<u32>() }
+    }
+    // Colour indexing: a palette of 1..=256 colours packed `bits` per pixel.
+    let num_colors = webp_bits_read(mut br, data, 8)? + 1
+    let bits: u64 = if num_colors > 16 { 0 } else if num_colors > 4 { 1 } else if num_colors > 2 { 2 } else { 3 }
+    let per = 1u64 << bits
+    let input_width = (width + per - 1) / per
+    let map = webp_decode_entropy_image(mut br, data, num_colors, 1)?
+    let palette: Vec<u32> = Vec.with_capacity(num_colors)
+    let expanded: [u8; 4] = [0; 4]
+    let index: u64 = 0
+    while index < map.len() {
+        let color = map[index]
+        let b0 = color.to_u8()
+        let b1 = (color >> 8).to_u8()
+        let b2 = (color >> 16).to_u8()
+        let b3 = (color >> 24).to_u8()
+        if index == 0 {
+            expanded[0] = b0
+            expanded[1] = b1
+            expanded[2] = b2
+            expanded[3] = b3
+        } else {
+            // Palette entries are deltas, accumulated per byte modulo 256.
+            expanded[0] = ((expanded[0].to_u64() + b0.to_u64()) & 255).to_u8()
+            expanded[1] = ((expanded[1].to_u64() + b1.to_u64()) & 255).to_u8()
+            expanded[2] = ((expanded[2].to_u64() + b2.to_u64()) & 255).to_u8()
+            expanded[3] = ((expanded[3].to_u64() + b3.to_u64()) & 255).to_u8()
+        }
+        let argb = (expanded[3].to_u32() << 24) | (expanded[2].to_u32() << 16) | (expanded[1].to_u32() << 8) | expanded[0].to_u32()
+        palette.push(argb)
+        index += 1
+    }
+    // The stored width is the output width; the caller continues with the
+    // narrower packed width.
+    let transform = WebpTransform { kind, width, height, bits, data: Vec.new<u32>(), palette }
+    width = input_width
+    transform
+}
+
+// Applies one transform to the entropy-decoded pixels.
+pub fn WebpTransform.apply(t: WebpTransform, pixels: Vec<u32>) -> Vec<u32> fails { Bad } {
+    if t.kind == 0 { return webp_apply_predictor(t, pixels)? }
+    if t.kind == 1 { return webp_apply_color(t, pixels) }
+    if t.kind == 2 { return webp_apply_subtract_green(pixels) }
+    webp_apply_indexing(t, pixels)?
+}
+
+// Sign-extends the low byte of `v` (the `as i8` of the reference decoder).
+priv fn webp_signed_byte(v: u64) -> i64 {
+    let b = v & 0xff
+    if b >= 128 { b.to_i64() - 256 } else { b.to_i64() }
+}
+
+// Per-channel 8-bit truncation of a signed value.
+priv fn webp_clip255(value: i64) -> u32 {
+    if value < 0 { 0 } else if value > 255 { 255 } else { value.to_u32() }
+}
+
+priv fn webp_avg2(a: u32, b: u32) -> u32 {
+    let result: u64 = 0
+    let shift: u64 = 0
+    while shift < 32 {
+        let ca = (a.to_u64() >> shift) & 0xff
+        let cb = (b.to_u64() >> shift) & 0xff
+        result = result | (((ca + cb) >> 1) << shift)
+        shift += 8
+    }
+    result.to_u32()
+}
+
+priv fn webp_add_pixels(a: u32, b: u32) -> u32 {
+    let result: u64 = 0
+    let shift: u64 = 0
+    while shift < 32 {
+        let ca = (a.to_u64() >> shift) & 0xff
+        let cb = (b.to_u64() >> shift) & 0xff
+        result = result | (((ca + cb) & 0xff) << shift)
+        shift += 8
+    }
+    result.to_u32()
+}
+
+priv fn webp_clamped_add_subtract_full(a: u32, b: u32, c: u32) -> u32 {
+    let result: u64 = 0
+    let shift: u64 = 0
+    while shift < 32 {
+        let ca = ((a.to_u64() >> shift) & 0xff).to_i64()
+        let cb = ((b.to_u64() >> shift) & 0xff).to_i64()
+        let cc = ((c.to_u64() >> shift) & 0xff).to_i64()
+        result = result | (webp_clip255(ca + cb - cc).to_u64() << shift)
+        shift += 8
+    }
+    result.to_u32()
+}
+
+priv fn webp_clamped_add_subtract_half(a: u32, b: u32) -> u32 {
+    let average = webp_avg2(a, b)
+    let result: u64 = 0
+    let shift: u64 = 0
+    while shift < 32 {
+        let ca = ((average.to_u64() >> shift) & 0xff).to_i64()
+        let cb = ((b.to_u64() >> shift) & 0xff).to_i64()
+        result = result | (webp_clip255(ca + (ca - cb) / 2).to_u64() << shift)
+        shift += 8
+    }
+    result.to_u32()
+}
+
+// Picks `a` or `b`, whichever is closer to `c` summed over channels.
+priv fn webp_select(a: u32, b: u32, c: u32) -> u32 {
+    let sum: i64 = 0
+    let shift: u64 = 0
+    while shift < 32 {
+        let ca = ((a.to_u64() >> shift) & 0xff).to_i64()
+        let cb = ((b.to_u64() >> shift) & 0xff).to_i64()
+        let cc = ((c.to_u64() >> shift) & 0xff).to_i64()
+        sum += abs_i64(cb - cc) - abs_i64(ca - cc)
+        shift += 8
+    }
+    if sum <= 0 { a } else { b }
+}
+
+// RFC 9649 §3.5.2: the 14 predictor modes.
+priv fn webp_predictor_mode(mode: u64, left: u32, top: u32, top_left: u32, top_right: u32) -> u32 {
+    if mode == 0 { return 0xff000000 }
+    if mode == 1 { return left }
+    if mode == 2 { return top }
+    if mode == 3 { return top_right }
+    if mode == 4 { return top_left }
+    if mode == 5 { return webp_avg2(webp_avg2(left, top_right), top) }
+    if mode == 6 { return webp_avg2(left, top_left) }
+    if mode == 7 { return webp_avg2(left, top) }
+    if mode == 8 { return webp_avg2(top_left, top) }
+    if mode == 9 { return webp_avg2(top, top_right) }
+    if mode == 10 { return webp_avg2(webp_avg2(left, top_left), webp_avg2(top, top_right)) }
+    if mode == 11 { return webp_select(top, left, top_left) }
+    if mode == 12 { return webp_clamped_add_subtract_full(left, top, top_left) }
+    if mode == 13 { return webp_clamped_add_subtract_half(webp_avg2(left, top), top_left) }
+    0xff000000
+}
+
+// RFC 9649 §3.5.2: per-block predictor modes over already reconstructed
+// pixels; the first row/column use their left/top neighbour.
+priv fn webp_apply_predictor(t: WebpTransform, pixels: Vec<u32>) -> Vec<u32> fails { Bad } {
+    let width = t.width
+    let height = t.height
+    let bits = t.bits
+    let tile = 1u64 << bits
+    let tiles_w = (width + tile - 1) / tile
+    let out: Vec<u32> = Vec.with_capacity(pixels.len())
+    let y: u64 = 0
+    while y < height {
+        let x: u64 = 0
+        while x < width {
+            let residual = pixels[y * width + x]
+            let prediction: u32 = 0xff000000
+            if y == 0 && x == 0 {
+                prediction = 0xff000000
+            } else if y == 0 {
+                prediction = out[out.len() - 1]
+            } else if x == 0 {
+                prediction = out[(y - 1) * width]
+            } else {
+                let mode_index = (y >> bits) * tiles_w + (x >> bits)
+                if mode_index >= t.data.len() { fail Bad { at: mode_index } }
+                let mode = ((t.data[mode_index] >> 8) & 0xf).to_u64()
+                if mode >= 14 { fail Bad { at: mode_index } }
+                let left = out[y * width + x - 1]
+                let top = out[(y - 1) * width + x]
+                let top_left = out[(y - 1) * width + x - 1]
+                let top_right = if x + 1 < width { out[(y - 1) * width + x + 1] } else { top }
+                prediction = webp_predictor_mode(mode, left, top, top_left, top_right)
+            }
+            out.push(webp_add_pixels(residual, prediction))
+            x += 1
+        }
+        y += 1
+    }
+    out
+}
+
+// RFC 9649 §3.5.3: cross-channel decorrelation per tile.
+priv fn webp_apply_color(t: WebpTransform, pixels: Vec<u32>) -> Vec<u32> {
+    let width = t.width
+    let bits = t.bits
+    let tile = 1u64 << bits
+    let tiles_w = (width + tile - 1) / tile
+    let out: Vec<u32> = Vec.with_capacity(pixels.len())
+    let i: u64 = 0
+    while i < pixels.len() {
+        let argb = pixels[i]
+        let x = i % width
+        let y = i / width
+        let code = t.data[(y >> bits) * tiles_w + (x >> bits)]
+        let green_to_red = webp_signed_byte(code.to_u64())
+        let green_to_blue = webp_signed_byte((code >> 8).to_u64())
+        let red_to_blue = webp_signed_byte((code >> 16).to_u64())
+        let green = webp_signed_byte((argb >> 8).to_u64())
+        let red = ((argb >> 16) & 0xff).to_i64()
+        let blue = (argb & 0xff).to_i64()
+        let new_red = (red + ((green_to_red * green) >> 5)) & 0xff
+        let new_red_signed = webp_signed_byte(new_red.to_u64())
+        let new_blue = (blue + ((green_to_blue * green) >> 5) + ((red_to_blue * new_red_signed) >> 5)) & 0xff
+        out.push((argb & 0xff00ff00) | (new_red.to_u32() << 16) | new_blue.to_u32())
+        i += 1
+    }
+    out
+}
+
+// RFC 9649 §3.5.4: green becomes the reference channel.
+priv fn webp_apply_subtract_green(pixels: Vec<u32>) -> Vec<u32> {
+    let out: Vec<u32> = Vec.with_capacity(pixels.len())
+    for argb in pixels {
+        let green = (argb >> 8) & 0xff
+        let red = (((argb >> 16) & 0xff) + green) & 0xff
+        let blue = ((argb & 0xff) + green) & 0xff
+        out.push((argb & 0xff00ff00) | (red << 16) | blue)
+    }
+    out
+}
+
+// RFC 9649 §3.5.1: unpack palette indices, `bits` per pixel.
+priv fn webp_apply_indexing(t: WebpTransform, pixels: Vec<u32>) -> Vec<u32> fails { Bad } {
+    let width = t.width
+    let height = t.height
+    let bits = t.bits
+    if height == 0 { fail Bad { at: 0 } }
+    let input_width = pixels.len() / height
+    let per = 1u64 << bits
+    let bits_per_index = 8 >> bits
+    let mask = (1u64 << bits_per_index) - 1
+    let out: Vec<u32> = Vec.with_capacity(width * height)
+    let y: u64 = 0
+    while y < height {
+        let x: u64 = 0
+        while x < input_width {
+            let packed = ((pixels[y * input_width + x] >> 8) & 0xff).to_u64()
+            let slot: u64 = 0
+            while slot < per {
+                if x * per + slot >= width { break }
+                let index = (packed >> (slot * bits_per_index)) & mask
+                if index >= t.palette.len() { fail Bad { at: index } }
+                out.push(t.palette[index])
+                slot += 1
+            }
+            x += 1
+        }
+        y += 1
+    }
+    out
+}

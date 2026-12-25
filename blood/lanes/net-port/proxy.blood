@@ -1,0 +1,442 @@
+namespace cruor_net
+
+// HTTP(S) proxy configuration, no_proxy matching and Proxy-Authorization.
+// Ported from crates/net/src/proxy.rs.
+//
+// `from_env` is not ported: reading process environment is a host capability
+// (std.sys.Env) and the pure `from_vars` helper it delegates to is ported in
+// full; callers read the variables and pass them in (NOTES.md).
+
+@derive(Eq)
+pub enum ProxyRoute {
+    Direct,
+    Http(Url),
+    Socks5(SocksProxy),
+    Socks4(Socks4Proxy),
+}
+
+@derive(Eq)
+pub struct ProxyConfig {
+    pub http: Option<Url>,
+    pub https: Option<Url>,
+    pub no_proxy: Vec<str>,
+    pub socks: Option<SocksProxy>,
+    pub pac_url: Option<Url>,
+}
+
+pub fn ProxyConfig.default() -> ProxyConfig {
+    ProxyConfig {
+        http: Option.None,
+        https: Option.None,
+        no_proxy: [],
+        socks: Option.None,
+        pac_url: Option.None,
+    }
+}
+
+fn proxy_normalize_host(host: str) -> str {
+    let start: u64 = 0
+    let end = host.len()
+    while start < end {
+        let b = host.byte(start)
+        if b != 91 {
+            break
+        }
+        start += 1
+    }
+    while end > start {
+        let b = host.byte(end - 1)
+        if b != 93 && b != 46 {
+            break
+        }
+        end -= 1
+    }
+    url_lower(host[start..end])
+}
+
+// Splits a no_proxy list on commas and ASCII whitespace.
+fn proxy_split_list(list: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let start: u64 = 0
+    let i: u64 = 0
+    while i < list.len() {
+        let b = list.byte(i)
+        if b == 44 || b == 32 || b == 9 {
+            if i > start {
+                out.push(list[start..i].clone())
+            }
+            start = i + 1
+        }
+        i += 1
+    }
+    if list.len() > start {
+        out.push(list[start..list.len()].clone())
+    }
+    out
+}
+
+// Pure helper behind from_env (deterministic, used by tests).
+pub fn ProxyConfig.from_vars(
+    http_proxy: Option<str>,
+    https_proxy: Option<str>,
+    no_proxy: Option<str>,
+) -> ProxyConfig {
+    let config = ProxyConfig.default()
+    match http_proxy {
+        .Some(value) => {
+            if value.trim().len() > 0 {
+                config.http = proxy_parse_url(value)
+            }
+        }
+        .None => {}
+    }
+    match https_proxy {
+        .Some(value) => {
+            if value.trim().len() > 0 {
+                config.https = proxy_parse_url(value)
+            }
+        }
+        .None => {}
+    }
+    match no_proxy {
+        .Some(list) => {
+            for entry in proxy_split_list(list) {
+                config.no_proxy.push(entry.clone())
+            }
+        }
+        .None => {}
+    }
+    config
+}
+
+// Parses a proxy URL, accepting only http/https with an empty path/query.
+fn proxy_parse_url(value: str) -> Option<Url> {
+    let url = match (try Url.parse(value.trim())) {
+        .Ok(u) => u,
+        .Err(_) => return Option.None,
+    }
+    if url.path() != "/" {
+        return Option.None
+    }
+    match url.query() {
+        .Some(_) => return Option.None,
+        .None => {}
+    }
+    match url.fragment() {
+        .Some(_) => return Option.None,
+        .None => {}
+    }
+    let scheme = url.scheme()
+    if scheme == Scheme.Http || scheme == Scheme.Https {
+        Option.Some(url)
+    } else {
+        Option.None
+    }
+}
+
+// One no_proxy entry against a target host/port.
+fn proxy_no_proxy_matches(entry_in: str, host: str, port: Option<u64>) -> bool {
+    let entry_trimmed = entry_in.trim()
+    if entry_trimmed == "*" {
+        return true
+    }
+    let entry = url_lower(entry_trimmed)
+    let stripped = ""
+    if entry.starts_with("http://") {
+        stripped = entry[7..]
+    } else if entry.starts_with("https://") {
+        stripped = entry[8..]
+    } else {
+        stripped = entry
+    }
+    let entry_host = ""
+    let entry_port: Option<u64> = Option.None
+    if stripped.starts_with("[") {
+        let close = url_find_byte(stripped.clone(), 93, 0)
+        if close >= stripped.len() {
+            entry_host = stripped[1..]
+        } else {
+            entry_host = stripped[0..close]
+            let tail = stripped[close + 1..]
+            if tail.len() > 0 {
+                if tail.starts_with(":") {
+                    match url_parse_u64_opt(tail[1..]) {
+                        .Some(p) => entry_port = Option.Some(p),
+                        .None => return false,
+                    }
+                } else {
+                    return false
+                }
+            }
+        }
+    } else {
+        let colons: u64 = 0
+        let i: u64 = 0
+        while i < stripped.len() {
+            if stripped.byte(i) == 58 {
+                colons += 1
+            }
+            i += 1
+        }
+        if colons == 1 {
+            let pair = match url_split_once(stripped.clone(), 58) {
+                .Some(p) => p,
+                .None => return false,
+            }
+            entry_host = pair.0
+            if pair.1.len() > 0 {
+                match url_parse_u64_opt(pair.1) {
+                    .Some(p) => entry_port = Option.Some(p),
+                    .None => return false,
+                }
+            }
+        } else {
+            entry_host = stripped
+        }
+    }
+    match entry_port {
+        .Some(expected) => match port {
+            .Some(actual) => {
+                if expected != actual {
+                    return false
+                }
+            }
+            .None => return false,
+        },
+        .None => {}
+    }
+    let normalized = proxy_normalize_host(entry_host)
+    if normalized.len() == 0 {
+        return false
+    }
+    if proxy_is_ip_host(normalized.clone()) {
+        return normalized == host
+    }
+    let bare = if normalized.starts_with(".") { normalized[1..].clone() } else { normalized.clone() }
+    if host == bare {
+        return true
+    }
+    if host.ends_with(bare.clone()) {
+        let prefix_len = host.len() - bare.len()
+        return prefix_len > 0 && host.byte(prefix_len - 1) == 46
+    }
+    false
+}
+
+fn proxy_is_ip_host(host: str) -> bool {
+    if host.starts_with("[") || url_find_byte(host.clone(), 58, 0) < host.len() {
+        return true
+    }
+    socks_is_ipv4(host)
+}
+
+pub fn ProxyConfig.bypasses(c: ProxyConfig, host: str, port: Option<u64>) -> bool {
+    let normalized = proxy_normalize_host(host)
+    for entry in c.no_proxy {
+        if proxy_no_proxy_matches(entry, normalized.clone(), port.clone()) {
+            return true
+        }
+    }
+    false
+}
+
+// Proxy for `url` by scheme, or None when no_proxy bypasses it.
+pub fn ProxyConfig.proxy_for(c: ProxyConfig, url: Url) -> Option<Url> {
+    let proxy: Option<Url> = match url.scheme() {
+        .Http => c.http.clone(),
+        .Https => c.https.clone(),
+        .File => Option.None,
+        .Data => Option.None,
+    }
+    let chosen = match proxy {
+        .Some(p) => p,
+        .None => return Option.None,
+    }
+    if c.clone().bypasses(url.host(), url.port_or_default()) {
+        Option.None
+    } else {
+        Option.Some(chosen)
+    }
+}
+
+pub fn ProxyConfig.socks_for(c: ProxyConfig, url: Url) -> Option<SocksProxy> {
+    let socks = match c.socks.clone() {
+        .Some(s) => s,
+        .None => return Option.None,
+    }
+    let scheme = url.scheme()
+    if scheme != Scheme.Http && scheme != Scheme.Https {
+        return Option.None
+    }
+    if c.clone().bypasses(url.host(), url.port_or_default()) {
+        Option.None
+    } else {
+        Option.Some(socks)
+    }
+}
+
+// Ordered failover route. `pac_directives` is the already-evaluated PAC result
+// (the JS runtime is not part of this lane); None or an empty list falls back
+// to the static configuration.
+pub fn ProxyConfig.routes_for_url(
+    c: ProxyConfig,
+    url: Url,
+    pac_directives: Option<Vec<PacDirective>>,
+) -> Vec<ProxyRoute> {
+    let scheme = url.scheme()
+    if (scheme != Scheme.Http && scheme != Scheme.Https)
+        || c.bypasses(url.host(), url.port_or_default())
+    {
+        return [ProxyRoute.Direct]
+    }
+    match pac_directives.clone() {
+        .Some(directives) => {
+            if directives.len() > 0 {
+                let routes: Vec<ProxyRoute> = []
+                for directive in move directives {
+                    routes.push(match directive {
+                        .Direct => ProxyRoute.Direct,
+                        .Http(proxy) => ProxyRoute.Http(proxy),
+                        .Socks5(socks) => ProxyRoute.Socks5(socks),
+                        .Socks4(socks4) => ProxyRoute.Socks4(socks4),
+                    })
+                }
+                return routes
+            }
+        }
+        .None => {}
+    }
+    match c.clone().socks_for(url.clone()) {
+        .Some(socks) => return [ProxyRoute.Socks5(socks)],
+        .None => {}
+    }
+    match c.clone().proxy_for(url) {
+        .Some(proxy) => [ProxyRoute.Http(proxy)],
+        .None => [ProxyRoute.Direct],
+    }
+}
+
+// Effective proxy URL for `url` (PAC result first when supplied).
+pub fn ProxyConfig.proxy_for_url(
+    c: ProxyConfig,
+    url: Url,
+    pac_directives: Option<Vec<PacDirective>>,
+) -> Option<Url> {
+    let scheme = url.scheme()
+    if (scheme != Scheme.Http && scheme != Scheme.Https)
+        || c.bypasses(url.host(), url.port_or_default())
+    {
+        return Option.None
+    }
+    match pac_directives.clone() {
+        .Some(directives) => {
+            if directives.len() > 0 {
+                match directives[0].clone() {
+                    .Http(proxy) => return Option.Some(proxy),
+                    // DIRECT is terminal: no fallback to static config (#1257).
+                    .Direct => return Option.None,
+                    _ => return Option.None,
+                }
+            }
+        }
+        .None => {}
+    }
+    c.proxy_for(url)
+}
+
+fn proxy_base64_encode(data: Vec<u8>) -> str {
+    let alphabet: Vec<u8> = [
+        65, 66, 67, 68, 69, 70, 71, 72, 73, 74, 75, 76, 77, 78, 79, 80,
+        81, 82, 83, 84, 85, 86, 87, 88, 89, 90, 97, 98, 99, 100, 101, 102,
+        103, 104, 105, 106, 107, 108, 109, 110, 111, 112, 113, 114, 115,
+        116, 117, 118, 119, 120, 121, 122, 48, 49, 50, 51, 52, 53, 54, 55,
+        56, 57, 43, 47,
+    ]
+    let out = ""
+    let i: u64 = 0
+    while i + 3 <= data.len() {
+        let n = (data[i].to_u64() << 16) | (data[i + 1].to_u64() << 8) | data[i + 2].to_u64()
+        out.push(std.text.from_scalar(alphabet[(n >> 18) & 63].to_u32()))
+        out.push(std.text.from_scalar(alphabet[(n >> 12) & 63].to_u32()))
+        out.push(std.text.from_scalar(alphabet[(n >> 6) & 63].to_u32()))
+        out.push(std.text.from_scalar(alphabet[n & 63].to_u32()))
+        i += 3
+    }
+    let remaining = data.len() - i
+    if remaining == 1 {
+        let n = data[i].to_u64() << 16
+        out.push(std.text.from_scalar(alphabet[(n >> 18) & 63].to_u32()))
+        out.push(std.text.from_scalar(alphabet[(n >> 12) & 63].to_u32()))
+        out.push("=")
+        out.push("=")
+    } else if remaining == 2 {
+        let n = (data[i].to_u64() << 16) | (data[i + 1].to_u64() << 8)
+        out.push(std.text.from_scalar(alphabet[(n >> 18) & 63].to_u32()))
+        out.push(std.text.from_scalar(alphabet[(n >> 12) & 63].to_u32()))
+        out.push(std.text.from_scalar(alphabet[(n >> 6) & 63].to_u32()))
+        out.push("=")
+    }
+    out
+}
+
+fn proxy_str_bytes(s: str) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let i: u64 = 0
+    while i < s.len() {
+        out.push(s.byte(i))
+        i += 1
+    }
+    out
+}
+
+// Proxy-Authorization value from proxy URL userinfo (Basic, percent-decoded).
+pub fn proxy_authorization(proxy: Url) -> Option<str> {
+    if proxy.username().len() == 0 {
+        return Option.None
+    }
+    let user = percent_decode(proxy.username())
+    let password = percent_decode(proxy.password())
+    let credentials = "${user}:${password}"
+    Option.Some("Basic ${proxy_base64_encode(proxy_str_bytes(credentials))}")
+}
+
+pub fn proxy_authorization_for(c: ProxyConfig, url: Url) -> Option<str> {
+    match c.proxy_for(url) {
+        .Some(proxy) => proxy_authorization(proxy),
+        .None => Option.None,
+    }
+}
+
+// Renders the configuration without credentials (for logs).
+pub fn ProxyConfig.to_str(c: ProxyConfig) -> str {
+    let http = proxy_render(c.http.clone())
+    let https = proxy_render(c.https.clone())
+    let pac = proxy_render(c.pac_url.clone())
+    let socks = match c.socks.clone() {
+        .Some(s) => "socks5://${s.host}:${s.port}",
+        .None => "none",
+    }
+    let bypass = ""
+    let i: u64 = 0
+    while i < c.no_proxy.len() {
+        if i > 0 {
+            bypass.push(", ")
+        }
+        bypass.push(c.no_proxy[i].clone())
+        i += 1
+    }
+    "ProxyConfig { http: ${http}, https: ${https}, socks: ${socks}, pac: ${pac}, no_proxy: [${bypass}] }"
+}
+
+fn proxy_render(url: Option<Url>) -> str {
+    match url.clone() {
+        .Some(proxy) => {
+            let port = match proxy.port_or_default() {
+                .Some(p) => p,
+                .None => 0,
+            }
+            "${proxy.scheme().as_str()}://${proxy.host()}:${port}"
+        }
+        .None => "none",
+    }
+}

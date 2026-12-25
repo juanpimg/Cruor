@@ -1,0 +1,427 @@
+namespace cruor
+
+// Extended CSS colour parsing, returning the engine Color (raster.blood).
+//
+// Supported: #rgb/#rgba/#rrggbb/#rrggbbaa, rgb()/rgba() with numbers or
+// percentages (comma or space/slash syntax), hsl()/hsla() with a unitless or
+// `deg` hue plus percentage saturation/lightness, the full CSS named-colour
+// list and `transparent`. HSL -> RGB is integer math only.
+//
+// This file lives in incubator/color2: it is written against the cruor package
+// and expects Color (raster.blood) in that same package when integrated.
+
+// ---------- byte and number helpers ----------
+
+fn col2_lower_byte(b: u8) -> u8 {
+    if b >= 65 && b <= 90 { b + 32 } else { b }
+}
+
+fn col2_ascii_lower(s: str) -> str {
+    let out = std.bytes.Bytes.new()
+    let i = 0
+    while i < s.len() {
+        out.push_byte(col2_lower_byte(s.byte(i)))
+        i = i + 1
+    }
+    (out.to_str() catch { std.Malformed { .. } => "" }).clone()
+}
+
+fn col2_pow10(n: u64) -> u64 {
+    let p: u64 = 1
+    for _ in 0..n {
+        p *= 10
+    }
+    p
+}
+
+// "1.5" -> 150. A ratio in hundredths, integer math only.
+fn col2_ratio_pct(v: str) -> u64 {
+    let t = v.trim()
+    let dot = t.find(".") ?? 0xFFFFFFFFFFFFFFFF
+    if dot == 0xFFFFFFFFFFFFFFFF {
+        (std.num.parse_u64(t) ?? 0) * 100
+    } else {
+        let whole = std.num.parse_u64(t[0..dot]) ?? 0
+        let frac_s = t[dot + 1..]
+        let frac = std.num.parse_u64(frac_s) ?? 0
+        whole * 100 + frac * 100 / col2_pow10(frac_s.len())
+    }
+}
+
+fn col2_clamp_u8(v: u64) -> u8 {
+    if v > 255 { 255 } else { v.to_u8() }
+}
+
+// 0..100 (percent) -> 0..255, rounded to the nearest channel value.
+fn col2_pct_u8(v: u64) -> u8 {
+    col2_clamp_u8((v * 255 + 50) / 100)
+}
+
+// "50%", "50" or "50.5%" -> 50 (or 51), clamped to 100. Decimals are
+// rounded through the hundredths ratio, still integer math.
+fn col2_pct(v: str) -> u64 {
+    let t = v.trim()
+    let raw = if t.ends_with("%") { t[0..t.len() - 1].clone() } else { t.clone() }
+    let n = (col2_ratio_pct(raw) + 50) / 100
+    if n > 100 { 100 } else { n }
+}
+
+// "1", "0.5" or "50%" -> alpha byte.
+fn col2_alpha(v: str) -> u8 {
+    let t = v.trim()
+    if t.ends_with("%") {
+        col2_pct_u8(col2_pct(t))
+    } else {
+        let p = col2_ratio_pct(t)
+        col2_pct_u8(if p > 100 { 100 } else { p })
+    }
+}
+
+// Hue in degrees: "120", "120deg" (unit case-insensitive).
+fn col2_angle(v: str) -> u64 {
+    let t = col2_ascii_lower(v.trim())
+    if t.ends_with("deg") {
+        std.num.parse_u64(t[0..t.len() - 3]) ?? 0
+    } else {
+        std.num.parse_u64(t) ?? 0
+    }
+}
+
+fn col2_abs_diff(a: u64, b: u64) -> u64 {
+    if a > b { a - b } else { b - a }
+}
+
+// ---------- HSL -> RGB ----------
+
+// h in degrees, s/l in 0..100, a is the alpha byte. Integer HSL: chroma,
+// second-largest component and the lightness offset are all computed in
+// 0..100 and only scaled to bytes at the end.
+pub fn col2_hsl(h: u64, s: u64, l: u64, a: u8) -> Color {
+    let hh = h % 360
+    let ss = if s > 100 { 100 } else { s }
+    let ll = if l > 100 { 100 } else { l }
+    let chroma = ss * (100 - col2_abs_diff(2 * ll, 100)) / 100
+    let x = chroma * (60 - col2_abs_diff(hh % 120, 60)) / 60
+    let half = chroma / 2
+    let m = if half > ll { 0 } else { ll - half }
+    let sector = hh / 60
+    let rp = 0
+    let gp = 0
+    let bp = 0
+    if sector == 0 {
+        rp = chroma
+        gp = x
+    } else if sector == 1 {
+        rp = x
+        gp = chroma
+    } else if sector == 2 {
+        gp = chroma
+        bp = x
+    } else if sector == 3 {
+        gp = x
+        bp = chroma
+    } else if sector == 4 {
+        rp = x
+        bp = chroma
+    } else {
+        rp = chroma
+        bp = x
+    }
+    Color.rgba(col2_pct_u8(rp + m), col2_pct_u8(gp + m), col2_pct_u8(bp + m), a)
+}
+
+// ---------- hex ----------
+
+fn col2_hex_digit(c: u8) -> u64 {
+    if c >= 48 && c <= 57 { (c - 48).to_u64() }
+    else if c >= 97 && c <= 102 { (c - 87).to_u64() }
+    else if c >= 65 && c <= 70 { (c - 55).to_u64() }
+    else { 0 }
+}
+
+fn col2_is_hex(c: u8) -> bool {
+    (c >= 48 && c <= 57) || (c >= 97 && c <= 102) || (c >= 65 && c <= 70)
+}
+
+fn col2_hex_pair(v: str, i: u64) -> u64 {
+    col2_hex_digit(v.byte(i)) * 16 + col2_hex_digit(v.byte(i + 1))
+}
+
+fn col2_hex_nibble(v: str, i: u64) -> u64 {
+    col2_hex_digit(v.byte(i)) * 17
+}
+
+fn col2_hex_color(v: str) -> Option<Color> {
+    let n = v.len()
+    if n != 4 && n != 5 && n != 7 && n != 9 { return .None }
+    let i = 1
+    while i < n {
+        if !col2_is_hex(v.byte(i)) { return .None }
+        i = i + 1
+    }
+    if n == 4 {
+        .Some(Color.rgb(col2_hex_nibble(v, 1).to_u8(), col2_hex_nibble(v, 2).to_u8(), col2_hex_nibble(v, 3).to_u8()))
+    } else if n == 5 {
+        .Some(Color.rgba(col2_hex_nibble(v, 1).to_u8(), col2_hex_nibble(v, 2).to_u8(), col2_hex_nibble(v, 3).to_u8(), col2_hex_nibble(v, 4).to_u8()))
+    } else if n == 7 {
+        .Some(Color.rgb(col2_hex_pair(v, 1).to_u8(), col2_hex_pair(v, 3).to_u8(), col2_hex_pair(v, 5).to_u8()))
+    } else {
+        .Some(Color.rgba(col2_hex_pair(v, 1).to_u8(), col2_hex_pair(v, 3).to_u8(), col2_hex_pair(v, 5).to_u8(), col2_hex_pair(v, 7).to_u8()))
+    }
+}
+
+// ---------- functional notation ----------
+
+fn col2_rgb_component(v: str) -> u8 {
+    let t = v.trim()
+    if t.ends_with("%") {
+        col2_pct_u8(col2_pct(t))
+    } else {
+        col2_clamp_u8(std.num.parse_u64(t) ?? 0)
+    }
+}
+
+// Text between the first "(" and the final ")". Empty when malformed.
+fn col2_body(t: str) -> str {
+    let open = t.find("(") ?? 0
+    if t.len() < open + 2 { return "" }
+    if t.byte(t.len() - 1) != 41 { return "" }
+    t[open + 1..t.len() - 1].clone()
+}
+
+fn col2_rgb_body(t: str) -> Option<Color> {
+    let inner = col2_body(t)
+    if inner.len() == 0 { return .None }
+    let parts = inner.split(",")
+    if parts.len() == 1 { return col2_space(inner, false) }
+    if parts.len() == 4 {
+        .Some(Color.rgba(col2_rgb_component(parts[0]), col2_rgb_component(parts[1]), col2_rgb_component(parts[2]), col2_alpha(parts[3])))
+    } else if parts.len() == 3 {
+        .Some(Color.rgb(col2_rgb_component(parts[0]), col2_rgb_component(parts[1]), col2_rgb_component(parts[2])))
+    } else {
+        .None
+    }
+}
+
+fn col2_hsl_body(t: str) -> Option<Color> {
+    let inner = col2_body(t)
+    if inner.len() == 0 { return .None }
+    let parts = inner.split(",")
+    if parts.len() == 1 { return col2_space(inner, true) }
+    if parts.len() == 4 {
+        .Some(col2_hsl(col2_angle(parts[0]), col2_pct(parts[1]), col2_pct(parts[2]), col2_alpha(parts[3])))
+    } else if parts.len() == 3 {
+        .Some(col2_hsl(col2_angle(parts[0]), col2_pct(parts[1]), col2_pct(parts[2]), 255))
+    } else {
+        .None
+    }
+}
+
+// Space-separated form with an optional "/ alpha": `rgb(1 2 3 / 50%)`,
+// `hsl(120 50% 50%)`. `is_hsl` selects how the three components are read.
+fn col2_space(inner: str, is_hsl: bool) -> Option<Color> {
+    let tokens = inner.split(" ")
+    let p0 = ""
+    let p1 = ""
+    let p2 = ""
+    let pa = ""
+    let has_alpha = false
+    let n: u64 = 0
+    let i = 0
+    while i < tokens.len() {
+        let tok = tokens[i].trim()
+        i = i + 1
+        if tok.len() == 0 { continue }
+        if tok == "/" {
+            has_alpha = true
+            continue
+        }
+        if has_alpha {
+            if pa.len() > 0 { return .None }
+            pa = tok.clone()
+        } else if n == 0 {
+            p0 = tok.clone()
+            n = 1
+        } else if n == 1 {
+            p1 = tok.clone()
+            n = 2
+        } else if n == 2 {
+            p2 = tok.clone()
+            n = 3
+        } else {
+            return .None
+        }
+    }
+    if n != 3 { return .None }
+    if has_alpha && pa.len() == 0 { return .None }
+    let alpha: u8 = if has_alpha { col2_alpha(pa) } else { 255 }
+    if is_hsl {
+        .Some(col2_hsl(col2_angle(p0), col2_pct(p1), col2_pct(p2), alpha))
+    } else {
+        .Some(Color.rgba(col2_rgb_component(p0), col2_rgb_component(p1), col2_rgb_component(p2), alpha))
+    }
+}
+
+// ---------- public entry points ----------
+
+pub fn col2_parse(v: str) -> Option<Color> {
+    let t = v.trim()
+    if t.len() == 0 { return .None }
+    if t.starts_with("#") { return col2_hex_color(t) }
+    let low = col2_ascii_lower(t)
+    if low.starts_with("rgb(") || low.starts_with("rgba(") { return col2_rgb_body(t) }
+    if low.starts_with("hsl(") || low.starts_with("hsla(") { return col2_hsl_body(t) }
+    col2_named_lower(low)
+}
+
+pub fn col2_named(name: str) -> Option<Color> {
+    col2_named_lower(col2_ascii_lower(name.trim()))
+}
+
+// ---------- named colours (CSS Color 4, case-insensitive) ----------
+
+fn col2_named_lower(t: str) -> Option<Color> {
+    if t == "transparent" { .Some(Color.rgba(0, 0, 0, 0)) }
+    else if t == "aliceblue" { .Some(Color.hex(0xF0F8FF)) }
+    else if t == "antiquewhite" { .Some(Color.hex(0xFAEBD7)) }
+    else if t == "aqua" { .Some(Color.hex(0x00FFFF)) }
+    else if t == "aquamarine" { .Some(Color.hex(0x7FFFD4)) }
+    else if t == "azure" { .Some(Color.hex(0xF0FFFF)) }
+    else if t == "beige" { .Some(Color.hex(0xF5F5DC)) }
+    else if t == "bisque" { .Some(Color.hex(0xFFE4C4)) }
+    else if t == "black" { .Some(Color.hex(0x000000)) }
+    else if t == "blanchedalmond" { .Some(Color.hex(0xFFEBCD)) }
+    else if t == "blue" { .Some(Color.hex(0x0000FF)) }
+    else if t == "blueviolet" { .Some(Color.hex(0x8A2BE2)) }
+    else if t == "brown" { .Some(Color.hex(0xA52A2A)) }
+    else if t == "burlywood" { .Some(Color.hex(0xDEB887)) }
+    else if t == "cadetblue" { .Some(Color.hex(0x5F9EA0)) }
+    else if t == "chartreuse" { .Some(Color.hex(0x7FFF00)) }
+    else if t == "chocolate" { .Some(Color.hex(0xD2691E)) }
+    else if t == "coral" { .Some(Color.hex(0xFF7F50)) }
+    else if t == "cornflowerblue" { .Some(Color.hex(0x6495ED)) }
+    else if t == "cornsilk" { .Some(Color.hex(0xFFF8DC)) }
+    else if t == "crimson" { .Some(Color.hex(0xDC143C)) }
+    else if t == "cyan" { .Some(Color.hex(0x00FFFF)) }
+    else if t == "darkblue" { .Some(Color.hex(0x00008B)) }
+    else if t == "darkcyan" { .Some(Color.hex(0x008B8B)) }
+    else if t == "darkgoldenrod" { .Some(Color.hex(0xB8860B)) }
+    else if t == "darkgray" || t == "darkgrey" { .Some(Color.hex(0xA9A9A9)) }
+    else if t == "darkgreen" { .Some(Color.hex(0x006400)) }
+    else if t == "darkkhaki" { .Some(Color.hex(0xBDB76B)) }
+    else if t == "darkmagenta" { .Some(Color.hex(0x8B008B)) }
+    else if t == "darkolivegreen" { .Some(Color.hex(0x556B2F)) }
+    else if t == "darkorange" { .Some(Color.hex(0xFF8C00)) }
+    else if t == "darkorchid" { .Some(Color.hex(0x9932CC)) }
+    else if t == "darkred" { .Some(Color.hex(0x8B0000)) }
+    else if t == "darksalmon" { .Some(Color.hex(0xE9967A)) }
+    else if t == "darkseagreen" { .Some(Color.hex(0x8FBC8F)) }
+    else if t == "darkslateblue" { .Some(Color.hex(0x483D8B)) }
+    else if t == "darkslategray" || t == "darkslategrey" { .Some(Color.hex(0x2F4F4F)) }
+    else if t == "darkturquoise" { .Some(Color.hex(0x00CED1)) }
+    else if t == "darkviolet" { .Some(Color.hex(0x9400D3)) }
+    else if t == "deeppink" { .Some(Color.hex(0xFF1493)) }
+    else if t == "deepskyblue" { .Some(Color.hex(0x00BFFF)) }
+    else if t == "dimgray" || t == "dimgrey" { .Some(Color.hex(0x696969)) }
+    else if t == "dodgerblue" { .Some(Color.hex(0x1E90FF)) }
+    else if t == "firebrick" { .Some(Color.hex(0xB22222)) }
+    else if t == "floralwhite" { .Some(Color.hex(0xFFFAF0)) }
+    else if t == "forestgreen" { .Some(Color.hex(0x228B22)) }
+    else if t == "fuchsia" { .Some(Color.hex(0xFF00FF)) }
+    else if t == "gainsboro" { .Some(Color.hex(0xDCDCDC)) }
+    else if t == "ghostwhite" { .Some(Color.hex(0xF8F8FF)) }
+    else if t == "gold" { .Some(Color.hex(0xFFD700)) }
+    else if t == "goldenrod" { .Some(Color.hex(0xDAA520)) }
+    else if t == "gray" || t == "grey" { .Some(Color.hex(0x808080)) }
+    else if t == "green" { .Some(Color.hex(0x008000)) }
+    else if t == "greenyellow" { .Some(Color.hex(0xADFF2F)) }
+    else if t == "honeydew" { .Some(Color.hex(0xF0FFF0)) }
+    else if t == "hotpink" { .Some(Color.hex(0xFF69B4)) }
+    else if t == "indianred" { .Some(Color.hex(0xCD5C5C)) }
+    else if t == "indigo" { .Some(Color.hex(0x4B0082)) }
+    else if t == "ivory" { .Some(Color.hex(0xFFFFF0)) }
+    else if t == "khaki" { .Some(Color.hex(0xF0E68C)) }
+    else if t == "lavender" { .Some(Color.hex(0xE6E6FA)) }
+    else if t == "lavenderblush" { .Some(Color.hex(0xFFF0F5)) }
+    else if t == "lawngreen" { .Some(Color.hex(0x7CFC00)) }
+    else if t == "lemonchiffon" { .Some(Color.hex(0xFFFACD)) }
+    else if t == "lightblue" { .Some(Color.hex(0xADD8E6)) }
+    else if t == "lightcoral" { .Some(Color.hex(0xF08080)) }
+    else if t == "lightcyan" { .Some(Color.hex(0xE0FFFF)) }
+    else if t == "lightgoldenrodyellow" { .Some(Color.hex(0xFAFAD2)) }
+    else if t == "lightgray" || t == "lightgrey" { .Some(Color.hex(0xD3D3D3)) }
+    else if t == "lightgreen" { .Some(Color.hex(0x90EE90)) }
+    else if t == "lightpink" { .Some(Color.hex(0xFFB6C1)) }
+    else if t == "lightsalmon" { .Some(Color.hex(0xFFA07A)) }
+    else if t == "lightseagreen" { .Some(Color.hex(0x20B2AA)) }
+    else if t == "lightskyblue" { .Some(Color.hex(0x87CEFA)) }
+    else if t == "lightslategray" || t == "lightslategrey" { .Some(Color.hex(0x778899)) }
+    else if t == "lightsteelblue" { .Some(Color.hex(0xB0C4DE)) }
+    else if t == "lightyellow" { .Some(Color.hex(0xFFFFE0)) }
+    else if t == "lime" { .Some(Color.hex(0x00FF00)) }
+    else if t == "limegreen" { .Some(Color.hex(0x32CD32)) }
+    else if t == "linen" { .Some(Color.hex(0xFAF0E6)) }
+    else if t == "magenta" { .Some(Color.hex(0xFF00FF)) }
+    else if t == "maroon" { .Some(Color.hex(0x800000)) }
+    else if t == "mediumaquamarine" { .Some(Color.hex(0x66CDAA)) }
+    else if t == "mediumblue" { .Some(Color.hex(0x0000CD)) }
+    else if t == "mediumorchid" { .Some(Color.hex(0xBA55D3)) }
+    else if t == "mediumpurple" { .Some(Color.hex(0x9370DB)) }
+    else if t == "mediumseagreen" { .Some(Color.hex(0x3CB371)) }
+    else if t == "mediumslateblue" { .Some(Color.hex(0x7B68EE)) }
+    else if t == "mediumspringgreen" { .Some(Color.hex(0x00FA9A)) }
+    else if t == "mediumturquoise" { .Some(Color.hex(0x48D1CC)) }
+    else if t == "mediumvioletred" { .Some(Color.hex(0xC71585)) }
+    else if t == "midnightblue" { .Some(Color.hex(0x191970)) }
+    else if t == "mintcream" { .Some(Color.hex(0xF5FFFA)) }
+    else if t == "mistyrose" { .Some(Color.hex(0xFFE4E1)) }
+    else if t == "moccasin" { .Some(Color.hex(0xFFE4B5)) }
+    else if t == "navajowhite" { .Some(Color.hex(0xFFDEAD)) }
+    else if t == "navy" { .Some(Color.hex(0x000080)) }
+    else if t == "oldlace" { .Some(Color.hex(0xFDF5E6)) }
+    else if t == "olive" { .Some(Color.hex(0x808000)) }
+    else if t == "olivedrab" { .Some(Color.hex(0x6B8E23)) }
+    else if t == "orange" { .Some(Color.hex(0xFFA500)) }
+    else if t == "orangered" { .Some(Color.hex(0xFF4500)) }
+    else if t == "orchid" { .Some(Color.hex(0xDA70D6)) }
+    else if t == "palegoldenrod" { .Some(Color.hex(0xEEE8AA)) }
+    else if t == "palegreen" { .Some(Color.hex(0x98FB98)) }
+    else if t == "paleturquoise" { .Some(Color.hex(0xAFEEEE)) }
+    else if t == "palevioletred" { .Some(Color.hex(0xDB7093)) }
+    else if t == "papayawhip" { .Some(Color.hex(0xFFEFD5)) }
+    else if t == "peachpuff" { .Some(Color.hex(0xFFDAB9)) }
+    else if t == "peru" { .Some(Color.hex(0xCD853F)) }
+    else if t == "pink" { .Some(Color.hex(0xFFC0CB)) }
+    else if t == "plum" { .Some(Color.hex(0xDDA0DD)) }
+    else if t == "powderblue" { .Some(Color.hex(0xB0E0E6)) }
+    else if t == "purple" { .Some(Color.hex(0x800080)) }
+    else if t == "rebeccapurple" { .Some(Color.hex(0x663399)) }
+    else if t == "red" { .Some(Color.hex(0xFF0000)) }
+    else if t == "rosybrown" { .Some(Color.hex(0xBC8F8F)) }
+    else if t == "royalblue" { .Some(Color.hex(0x4169E1)) }
+    else if t == "saddlebrown" { .Some(Color.hex(0x8B4513)) }
+    else if t == "salmon" { .Some(Color.hex(0xFA8072)) }
+    else if t == "sandybrown" { .Some(Color.hex(0xF4A460)) }
+    else if t == "seagreen" { .Some(Color.hex(0x2E8B57)) }
+    else if t == "seashell" { .Some(Color.hex(0xFFF5EE)) }
+    else if t == "sienna" { .Some(Color.hex(0xA0522D)) }
+    else if t == "silver" { .Some(Color.hex(0xC0C0C0)) }
+    else if t == "skyblue" { .Some(Color.hex(0x87CEEB)) }
+    else if t == "slateblue" { .Some(Color.hex(0x6A5ACD)) }
+    else if t == "slategray" || t == "slategrey" { .Some(Color.hex(0x708090)) }
+    else if t == "snow" { .Some(Color.hex(0xFFFAFA)) }
+    else if t == "springgreen" { .Some(Color.hex(0x00FF7F)) }
+    else if t == "steelblue" { .Some(Color.hex(0x4682B4)) }
+    else if t == "tan" { .Some(Color.hex(0xD2B48C)) }
+    else if t == "teal" { .Some(Color.hex(0x008080)) }
+    else if t == "thistle" { .Some(Color.hex(0xD8BFD8)) }
+    else if t == "tomato" { .Some(Color.hex(0xFF6347)) }
+    else if t == "turquoise" { .Some(Color.hex(0x40E0D0)) }
+    else if t == "violet" { .Some(Color.hex(0xEE82EE)) }
+    else if t == "wheat" { .Some(Color.hex(0xF5DEB3)) }
+    else if t == "white" { .Some(Color.hex(0xFFFFFF)) }
+    else if t == "whitesmoke" { .Some(Color.hex(0xF5F5F5)) }
+    else if t == "yellow" { .Some(Color.hex(0xFFFF00)) }
+    else if t == "yellowgreen" { .Some(Color.hex(0x9ACD32)) }
+    else { .None }
+}

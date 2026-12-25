@@ -1,20 +1,46 @@
 #!/usr/bin/env python3
-"""Unit tests for tools/check_no_compile_gates.py (Python only)."""
+"""Unit tests for the Blood-era tools/check_no_compile_gates.py runner.
+
+All gate executions are mocked: this module is itself discovered as a
+compile-free gate test, so calling the real runner from here would recurse.
+"""
 from __future__ import annotations
 
 import importlib.util
-import subprocess
+import io
 import sys
 import tempfile
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
+from unittest import mock
 
 MODULE_PATH = Path(__file__).with_name("check_no_compile_gates.py")
 _spec = importlib.util.spec_from_file_location("check_no_compile_gates", MODULE_PATH)
 runner = importlib.util.module_from_spec(_spec)
 sys.modules["check_no_compile_gates"] = runner
 _spec.loader.exec_module(runner)
+REAL_RUN_GATES = runner.run_gates
+
+ACTIVE_GATES = {
+    "check_docs_links", "check_sizes", "native_hashes", "doc_tool_refs",
+    "workflow_scripts", "main_guard", "parity_schema", "parity_baseline",
+    "parity_docs", "parity_inventory", "parity_ledger", "real_site_snapshots",
+    "tool_test_coverage", "real_site_manifest", "status_json", "work_packages",
+    "depth_inventory", "python_syntax", "progress_consistency",
+    "wp_board", "wpt_artifacts", "real_site_report", "conformance_freshness",
+    "status_badges", "doc_images", "coverage_json", "real_site_html",
+    "workflow_metadata", "coverage_svg", "progress_svg",
+    "conformance_badges", "coverage_html_areas", "test262_artifacts",
+    "milestone_index", "wp_schema_docs", "wp_generators", "wpt_report_md",
+    "real_site_md5", "wp_generator_functions", "fixture_hashes",
+    "milestone", "production_allowlists", "python_tests",
+}
+
+
+def ok_run(command, **kwargs):
+    """Fake subprocess.run that records nothing and always succeeds."""
+    return SimpleNamespace(returncode=0, stdout="ok\n", stderr="")
 
 
 class GateDefinitionTests(unittest.TestCase):
@@ -22,58 +48,31 @@ class GateDefinitionTests(unittest.TestCase):
         for name, command in runner.GATES:
             self.assertNotIn("cargo", command, f"{name} must not compile")
 
-    def test_all_expected_gates_are_present(self) -> None:
-        names = {name for name, _ in runner.GATES}
-        self.assertEqual(
-            names,
-            {
-                "check_arch", "check_docs_links", "audit_coverage", "update_coverage",
-                "parity_schema", "parity_baseline", "parity_docs", "parity_inventory",
-                "parity_ledger", "deslop_doc", "real_site_snapshots", "doc_tool_refs",
-                "tool_test_coverage", "real_site_manifest", "status_json",
-                "work_packages", "python_syntax", "progress_consistency", "wp_board",
-                "wpt_artifacts", "real_site_report", "conformance_freshness",
-                "deslop_allowlist", "agent_index_refs", "workflow_scripts",
-                "status_badges", "doc_images", "coverage_json", "real_site_html", "closed_work_packages", "toolchain_config", "workflow_metadata", "coverage_svg", "progress_svg", "conformance_badges", "coverage_html_areas", "fuzz_manifest", "fixture_links", "test262_artifacts", "milestone_index", "wp_schema_docs", "wp_generators", "wpt_manifest_files", "changelog_version", "wpt_report_md", "real_site_md5", "wp_generator_functions", "agents_constraints", "window_ui",
-                "fixture_hashes", "milestone", "sbom", "production_allowlists",
-                "production_dashboard", "python_tests", "main_guard", "depth_inventory",
-                "wp_dashboard",
-            },
-        )
+    def test_active_gate_count_and_names(self) -> None:
+        self.assertEqual(len(runner.GATES), 43)
+        self.assertEqual({name for name, _ in runner.GATES}, ACTIVE_GATES)
 
-    def test_ci_mode_drops_duplicate_tests_and_relaxes_the_audit_ledger(self) -> None:
-        gates = dict(runner.ci_gates())
-        self.assertNotIn("python_tests", gates)
-        self.assertEqual(
-            gates["audit_coverage"], (runner.PY, "tools/audit_coverage.py", "--check")
-        )
-        # Everything else still blocks, including the newest structural gates.
-        self.assertIn("main_guard", gates)
-        self.assertIn("depth_inventory", gates)
-        self.assertIn("production_dashboard", gates)
+    def test_historical_gates_are_documented_and_disjoint(self) -> None:
+        self.assertEqual(len(runner.HISTORICAL_GATES), 17)
+        for name, reason in runner.HISTORICAL_GATES.items():
+            self.assertTrue(reason.strip(), f"{name} needs an exclusion reason")
+        self.assertTrue(set(runner.HISTORICAL_GATES).isdisjoint(ACTIVE_GATES))
 
-    def test_ci_mode_has_no_cargo(self) -> None:
-        for name, command in runner.ci_gates():
+    def test_ci_gates_drops_only_duplicate_python_tests(self) -> None:
+        ci = dict(runner.ci_gates())
+        self.assertEqual(len(ci), 42)
+        self.assertNotIn("python_tests", ci)
+        self.assertEqual(set(ci), ACTIVE_GATES - {"python_tests"})
+        for name in ("check_docs_links", "check_sizes", "native_hashes", "workflow_scripts"):
+            self.assertIn(name, ci)
+        for name, command in ci.items():
             self.assertNotIn("cargo", command, f"{name} must not compile")
 
-    def test_self_test_module_is_not_included_to_avoid_recursion(self) -> None:
-        self.assertNotIn("tools.test_check_no_compile_gates", runner.TEST_MODULES)
+    def test_self_test_module_is_discovered(self) -> None:
+        self.assertNotIn("test_check_no_compile_gates", runner.EXCLUDED_TEST_MODULES)
+        self.assertIn("tools.test_check_no_compile_gates", runner.discover_test_modules(runner.REPO_ROOT))
 
-    def test_all_unittest_modules_are_discovered(self) -> None:
-        # #2446: the old hand-written list silently skipped failing modules.
-        for module in (
-            "tools.test_wpt_gate",
-            "tools.test_check_arch",
-            "tools.test_audit_coverage",
-            "tools.test_real_site_check",
-            "tools.test_wp_generate",
-            "tools.test_vendor_wpt",
-            "tools.test_bench_compare",
-        ):
-            with self.subTest(module=module):
-                self.assertIn(module, runner.TEST_MODULES)
-
-    def test_discovery_excludes_only_documented_non_test_modules(self) -> None:
+    def test_discovery_excludes_only_documented_modules(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             (root / "tools").mkdir()
@@ -82,12 +81,13 @@ class GateDefinitionTests(unittest.TestCase):
                 "test_beta.py",
                 "test_check_no_compile_gates.py",
                 "test_inspector.py",
+                "test_check_arch.py",
                 "not_a_test.py",
             ):
                 (root / "tools" / name).write_text("# stub\n", encoding="utf-8")
             self.assertEqual(
                 runner.discover_test_modules(root),
-                ("tools.test_alpha", "tools.test_beta"),
+                ("tools.test_alpha", "tools.test_beta", "tools.test_check_no_compile_gates"),
             )
 
     def test_every_check_tool_is_represented_in_a_gate(self) -> None:
@@ -110,6 +110,8 @@ class GateDefinitionTests(unittest.TestCase):
                 self.assertTrue(
                     name in script_args
                     or f"tools.test_{name}" in test_args
+                    or name in runner.HISTORICAL_GATES
+                    or name.removeprefix("check_") in runner.HISTORICAL_GATES
                     or name in runner.NON_GATE_TOOLS,
                     f"{name} has no compile-free gate and no documented exclusion",
                 )
@@ -125,7 +127,9 @@ class RunGatesTests(unittest.TestCase):
 
         def fake(command, **kwargs):
             calls.append(command)
-            return SimpleNamespace(returncode=0 if len(calls) == 1 else 1, stdout="ok\n", stderr="")
+            return SimpleNamespace(
+                returncode=0 if len(calls) == 1 else 1, stdout="ok\n", stderr=""
+            )
 
         gates = (("first", ("python", "a.py")), ("second", ("python", "b.py")))
         results = runner.run_gates(Path("/repo"), gates, fake)
@@ -136,14 +140,57 @@ class RunGatesTests(unittest.TestCase):
 
 
 class CliTests(unittest.TestCase):
-    def test_real_run_passes_all_gates(self) -> None:
-        result = subprocess.run([sys.executable, str(MODULE_PATH)], capture_output=True, text=True)
-        self.assertEqual(result.returncode, 0, result.stderr + result.stdout)
-        self.assertIn(
-            f"{len(runner.GATES)}/{len(runner.GATES)} compile-free gates passed",
-            result.stdout,
-        )
-        self.assertNotIn("FAIL", result.stdout)
+    def test_main_reports_active_blood_era_summary(self) -> None:
+        seen: list[tuple[tuple[str, tuple[str, ...]], ...]] = []
+
+        def fake_run_gates(root, gates, run=None):
+            seen.append(gates)
+            return REAL_RUN_GATES(root, gates, ok_run)
+
+        with (
+            mock.patch.object(runner, "build_blood_view"),
+            mock.patch.object(runner, "run_gates", side_effect=fake_run_gates),
+            mock.patch("sys.stdout", new_callable=io.StringIO) as out,
+        ):
+            self.assertEqual(runner.main([]), 0)
+        text = out.getvalue()
+        self.assertEqual(len(seen[0]), 43)
+        self.assertIn("43/43 active Blood-era compile-free gates passed", text)
+        self.assertIn("17 historical Rust-era gates excluded (HISTORICAL_GATES)", text)
+        self.assertNotIn("FAIL", text)
+
+    def test_ci_mode_runs_subset_without_duplicate_tests(self) -> None:
+        seen: list[tuple[tuple[str, tuple[str, ...]], ...]] = []
+
+        def fake_run_gates(root, gates, run=None):
+            seen.append(gates)
+            return REAL_RUN_GATES(root, gates, ok_run)
+
+        with (
+            mock.patch.object(runner, "build_blood_view"),
+            mock.patch.object(runner, "run_gates", side_effect=fake_run_gates),
+            mock.patch("sys.stdout", new_callable=io.StringIO) as out,
+        ):
+            self.assertEqual(runner.main(["--ci"]), 0)
+        self.assertEqual(len(seen[0]), 42)
+        self.assertNotIn("python_tests", dict(seen[0]))
+        self.assertIn("42/42 active Blood-era compile-free gates passed", out.getvalue())
+
+    def test_failing_gate_returns_nonzero(self) -> None:
+        def fail_first(root, gates, run=None):
+            results = REAL_RUN_GATES(root, gates, ok_run)
+            results[0]["code"] = 1
+            results[0]["stderr"] = "broken link\n"
+            return results
+
+        with (
+            mock.patch.object(runner, "build_blood_view"),
+            mock.patch.object(runner, "run_gates", side_effect=fail_first),
+            mock.patch("sys.stdout", new_callable=io.StringIO) as out,
+        ):
+            self.assertEqual(runner.main([]), 1)
+        self.assertIn("FAIL check_docs_links (exit 1)", out.getvalue())
+        self.assertIn("42/43 active Blood-era compile-free gates passed", out.getvalue())
 
     def test_runner_has_no_cargo_in_its_own_source(self) -> None:
         source = MODULE_PATH.read_text(encoding="utf-8")

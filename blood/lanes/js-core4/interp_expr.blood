@@ -1,0 +1,450 @@
+namespace js
+
+// Expression evaluation, calls, constructors and operators.
+
+pub fn Interp.eval_args(mut ix: Interp, move exprs: Vec<Expr>) -> Vec<Value> fails { JsError } {
+    let out: Vec<Value> = []
+    for e in move exprs {
+        match e {
+            .Spread(inner) => {
+                let v = ix.eval(inner)?
+                let vals = ix.iter_values(v)
+                for item in move vals {
+                    out.push(item)
+                }
+            },
+            other => out.push(ix.eval(other)?),
+        }
+    }
+    out
+}
+
+pub fn Interp.eval(mut ix: Interp, move expr: Expr) -> Value fails { JsError } {
+    match move expr {
+        .Number(n) => Value.Number(n),
+        .Str(s) => Value.Str(s),
+        .Bool(b) => Value.Bool(b),
+        .Null => Value.Null,
+        .Undefined => Value.Undefined,
+        .This => ix.lookup("this"),
+        .Ident(name) => ix.lookup(name),
+        .Array(items) => {
+            let out: Vec<Value> = []
+            for e in move items {
+                match e {
+                    .Spread(inner) => {
+                        let v = ix.eval(inner)?
+                        let vals = ix.iter_values(v)
+                        for item in move vals {
+                            out.push(item)
+                        }
+                    },
+                    other => out.push(ix.eval(other)?),
+                }
+            }
+            let h = ix.alloc_array(out)
+            Value.Obj(h)
+        },
+        .Object(entries) => {
+            let out: Vec<Prop> = []
+            for entry in move entries {
+                let k = entry.0
+                let e = entry.1
+                let v = ix.eval(e)?
+                out.push(new_data_prop(k, v))
+            }
+            let h = ix.alloc_object(Option.Some(OBJECT_PROTO))
+            ix.heap[h].props = out
+            Value.Obj(h)
+        },
+        .Unary(op, e) => {
+            if op == .Delete {
+                match e {
+                    .Member(obj, key) => {
+                        let o = ix.eval(obj)?
+                        let k = ix.eval(key)?
+                        ix.delete_member(o, k)
+                    },
+                    other => {
+                        let _ = ix.eval(other)?
+                        Value.Bool(true)
+                    },
+                }
+            } else {
+                let v = ix.eval(e)?
+                ix.unary(op, v)
+            }
+        },
+        .Binary(op, l, r) => {
+            let a = ix.eval(l)?
+            let b = ix.eval(r)?
+            ix.binary(op, a, b)
+        },
+        .Logical(op, l, r) => {
+            let a = ix.eval(l)?
+            if op == .And {
+                if !Value.truthy(a) {
+                    return a
+                }
+            } else {
+                if Value.truthy(a) {
+                    return a
+                }
+            }
+            ix.eval(r)?
+        },
+        .Sequence(a, b) => {
+            let _ = ix.eval(a)?
+            ix.eval(b)?
+        },
+        // Spread only appears inside call arguments and array literals; if it
+        // is evaluated directly it behaves like its inner expression.
+        .Spread(inner) => ix.eval(inner)?,
+        .Ternary(c, yes, no) => {
+            let cond = ix.eval(c)?
+            if Value.truthy(cond) {
+                ix.eval(yes)?
+            } else {
+                ix.eval(no)?
+            }
+        },
+        .Assign(target, e) => {
+            let v = ix.eval(e)?
+            ix.assign_target(target, v.clone())?
+            v
+        },
+        .Compound(target, op, e) => {
+            match target {
+                .Name(n) => {
+                    let old = ix.lookup(n)
+                    let rhs = ix.eval(e)?
+                    let v = ix.binary(op, old, rhs)
+                    ix.assign(n, v.clone())
+                    v
+                },
+                .Member(obj, key) => {
+                    let o = ix.eval(obj)?
+                    let k = ix.eval(key)?
+                    let old = ix.get_member(o, k)?
+                    let rhs = ix.eval(e)?
+                    let v = ix.binary(op, old, rhs)
+                    ix.set_member(o, k, v.clone())?
+                    v
+                },
+            }
+        },
+        .Update(prefix, increment, target) => {
+            match target {
+                .Name(n) => {
+                    let old = ix.to_number(ix.lookup(n))
+                    let v = step_number(old, increment)
+                    ix.assign(n, v.clone())
+                    if prefix { v } else { Value.Number(old) }
+                },
+                .Member(obj, key) => {
+                    let o = ix.eval(obj)?
+                    let k = ix.eval(key)?
+                    let old = ix.to_number(ix.get_member(o, k)?)
+                    let v = step_number(old, increment)
+                    ix.set_member(o, k, v.clone())?
+                    if prefix { v } else { Value.Number(old) }
+                },
+            }
+        },
+        .Member(obj, key) => {
+            let o = ix.eval(obj)?
+            let k = ix.eval(key)?
+            ix.get_member(o, k)?
+        },
+        .Call(callee, arg_exprs) => {
+            let callee_is_super = expr_is_ident(callee, "super")
+            match callee {
+                .Member(obj, key) => {
+                    let is_super_member = expr_is_ident(obj, "super")
+                    let base = ix.eval(obj)?
+                    let k = ix.eval(key)?
+                    let f = ix.get_member(base, k)?
+                    let args = ix.eval_args(arg_exprs)?
+                    if is_super_member {
+                        // super.m(): the method runs with the current `this`.
+                        let recv = ix.lookup("this")
+                        ix.call(f, recv, args)?
+                    } else {
+                        ix.call(f, base, args)?
+                    }
+                },
+                other => {
+                    let f = ix.eval(other)?
+                    let args = ix.eval_args(arg_exprs)?
+                    // super(...) applies the parent constructor to `this`.
+                    let recv = if callee_is_super { ix.lookup("this") } else { Value.Undefined }
+                    ix.call(f, recv, args)?
+                },
+            }
+        },
+        .New(callee, arg_exprs) => {
+            let c = ix.eval(callee)?
+            let args = ix.eval_args(arg_exprs)?
+            ix.construct(c, args)?
+        },
+        .Func(params, body) => ix.make_function(params, body, ""),
+        .Arrow(params, body) => {
+            let f = ix.make_function(params, body, "")
+            match f {
+                .Obj(h) => ix.heap[h].arrow = true,
+                _ => {},
+            }
+            f
+        },
+        .Template(parts) => {
+            let out = ""
+            for part in move parts {
+                let v = ix.eval(part)?
+                out.push(ix.to_js_string(v))
+            }
+            Value.Str(out)
+        },
+        .Regex(pattern, flags) => ix.make_regex(pattern, flags)?,
+    }
+}
+
+fn expr_is_ident(e: Expr, name: str) -> bool {
+    match e.clone() {
+        .Ident(n) => n == name,
+        _ => false,
+    }
+}
+
+fn step_number(n: f64, increment: bool) -> Value {
+    if increment {
+        Value.Number(n + 1.0)
+    } else {
+        Value.Number(n - 1.0)
+    }
+}
+
+fn Interp.assign_target(mut ix: Interp, move target: AssignTarget, move v: Value) -> () fails { JsError } {
+    match move target {
+        .Name(n) => ix.assign(n, v),
+        .Member(obj, key) => {
+            let o = ix.eval(obj)?
+            let k = ix.eval(key)?
+            ix.set_member(o, k, v)?
+        },
+    }
+}
+
+// Call a function value with an explicit `this`.
+pub fn Interp.call(mut ix: Interp, move callee: Value, move this_v: Value, args: Vec<Value>) -> Value fails { JsError } {
+    match move callee {
+        .Obj(h) => {
+            if ix.heap[h].tag != .Func {
+                return Value.Undefined
+            }
+            let parent = ix.heap[h].env
+            let caller = ix.current
+            ix.frames.push(Frame { parent, vars: [] })
+            let id = ix.frames.len() - 1
+            ix.current = id
+            let result: Outcome = try {
+                let params = ix.heap[h].params.clone()
+                let i = 0
+                while i < params.len() {
+                    let prm = params[i].clone()
+                    if prm.rest {
+                        let restv: Vec<Value> = []
+                        let j = i
+                        while j < args.len() {
+                            restv.push(args[j].clone())
+                            j += 1
+                        }
+                        let arr = ix.alloc_array(restv)
+                        ix.frames[id].vars.push(Binding { name: prm.name.clone(), value: Value.Obj(arr) })
+                        break
+                    }
+                    let a = if i < args.len() {
+                        args[i].clone()
+                    } else {
+                        Value.Undefined
+                    }
+                    let bound = match prm.default {
+                        .Some(e) => match a {
+                            .Undefined => ix.eval(e)?,
+                            other => other,
+                        },
+                        .None => a,
+                    }
+                    ix.frames[id].vars.push(Binding { name: prm.name.clone(), value: bound })
+                    i += 1
+                }
+                // Arrow functions are transparent for `this` and `arguments`.
+                if !ix.heap[h].arrow {
+                    ix.frames[id].vars.push(Binding { name: "this", value: this_v })
+                    let args_arr = ix.alloc_array(args.clone())
+                    ix.frames[id].vars.push(Binding { name: "arguments", value: Value.Obj(args_arr) })
+                }
+                match ix.heap[h].super_val.clone() {
+                    .Some(sv) => ix.frames[id].vars.push(Binding { name: "super", value: sv }),
+                    .None => {},
+                }
+                let body = ix.heap[h].body.clone()
+                Outcome.Flow(ix.exec_block(body)?)
+            } catch {
+                JsError.Thrown { value } => Outcome.Thrown(value),
+            }
+            ix.current = caller
+            match result {
+                .Flow(flow) => match flow {
+                    .Return(v) => v,
+                    _ => Value.Undefined,
+                },
+                .Thrown(v) => fail JsError.Thrown { value: v },
+            }
+        },
+        .Builtin(b) => ix.call_builtin(b, this_v, args)?,
+        _ => Value.Undefined,
+    }
+}
+
+// `new f(args)`: make an instance inheriting from f.prototype, run f with it
+// as `this`, and keep the instance unless f returns an object.
+pub fn Interp.construct(mut ix: Interp, move callee: Value, args: Vec<Value>) -> Value fails { JsError } {
+    match move callee {
+        .Obj(h) => {
+            if ix.heap[h].tag != .Func {
+                return Value.Undefined
+            }
+            let proto = ix.lookup_prop_data(h, "prototype")
+            let proto_h = match proto {
+                .Obj(ph) => ph,
+                _ => OBJECT_PROTO,
+            }
+            let inst = ix.alloc_object(Option.Some(proto_h))
+            let this_v = Value.Obj(inst)
+            // A derived class without a constructor forwards to its parent.
+            if ix.heap[h].default_ctor {
+                match ix.heap[h].super_val.clone() {
+                    .Some(pv) => {
+                        let _ = ix.call(pv, this_v.clone(), args)?
+                    },
+                    .None => {},
+                }
+            }
+            let f = Value.Obj(h)
+            let r = ix.call(f, this_v.clone(), args)?
+            match r {
+                .Obj(_) => r,
+                _ => this_v,
+            }
+        },
+        .Builtin(b) => ix.call_builtin(b, Value.Undefined, args)?,
+        _ => Value.Undefined,
+    }
+}
+
+pub fn Interp.unary(ix: Interp, op: UnaryOp, v: Value) -> Value {
+    match op {
+        .Neg => Value.Number(0.0 - ix.to_number(v)),
+        .Plus => Value.Number(ix.to_number(v)),
+        .Not => Value.Bool(!Value.truthy(v)),
+        .Typeof => Value.Str(ix.type_of(v)),
+        // `delete` is handled on member expressions in eval; anything else
+        // deletes nothing and reports success.
+        .Delete => Value.Bool(true),
+    }
+}
+
+// Both operands as strings, when both are strings (for relational operators).
+fn both_strings(a: Value, b: Value) -> Option<(str, str)> {
+    match a {
+        .Str(x) => match b {
+            .Str(y) => Option.Some((x.clone(), y.clone())),
+            _ => Option.None,
+        },
+        _ => Option.None,
+    }
+}
+
+pub fn Interp.binary(ix: Interp, op: BinaryOp, a: Value, b: Value) -> Value {
+    match op {
+        .Add => {
+            if Value.is_string(a) || Value.is_string(b) || Value.is_obj(a) || Value.is_obj(b) {
+                let out = ix.to_js_string(a)
+                out.push(ix.to_js_string(b))
+                Value.Str(out)
+            } else {
+                Value.Number(ix.to_number(a) + ix.to_number(b))
+            }
+        },
+        .Sub => Value.Number(ix.to_number(a) - ix.to_number(b)),
+        .Mul => Value.Number(ix.to_number(a) * ix.to_number(b)),
+        .Div => Value.Number(div_num(ix.to_number(a), ix.to_number(b))),
+        .Mod => Value.Number(mod_num(ix.to_number(a), ix.to_number(b))),
+        .Eq => Value.Bool(ix.loose_eq(a, b)),
+        .Ne => Value.Bool(!ix.loose_eq(a, b)),
+        .StrictEq => Value.Bool(Value.strict_eq(a, b)),
+        .StrictNe => Value.Bool(!Value.strict_eq(a, b)),
+        .Lt => match both_strings(a, b) {
+            .Some((x, y)) => Value.Bool(x < y),
+            .None => Value.Bool(ix.to_number(a) < ix.to_number(b)),
+        },
+        .Le => match both_strings(a, b) {
+            .Some((x, y)) => Value.Bool(x <= y),
+            .None => Value.Bool(ix.to_number(a) <= ix.to_number(b)),
+        },
+        .Gt => match both_strings(a, b) {
+            .Some((x, y)) => Value.Bool(x > y),
+            .None => Value.Bool(ix.to_number(a) > ix.to_number(b)),
+        },
+        .Ge => match both_strings(a, b) {
+            .Some((x, y)) => Value.Bool(x >= y),
+            .None => Value.Bool(ix.to_number(a) >= ix.to_number(b)),
+        },
+        .In => Value.Bool(ix.contains_key(b, a)),
+        .InstanceOf => Value.Bool(ix.instance_of(a, b)),
+    }
+}
+
+// `key in obj`: walks the prototype chain.
+fn Interp.contains_key(ix: Interp, obj: Value, key: Value) -> bool {
+    let k = ix.key_of(key)
+    match obj {
+        .Obj(h) => ix.has_prop(h, k),
+        _ => false,
+    }
+}
+
+// `obj instanceof ctor`: ctor.prototype appears in obj's prototype chain.
+fn Interp.instance_of(ix: Interp, obj: Value, ctor: Value) -> bool {
+    match obj {
+        .Obj(h) => match ctor {
+            .Obj(ch) => {
+                if ix.heap[ch].tag != .Func {
+                    return false
+                }
+                match ix.lookup_prop_data(ch, "prototype") {
+                    .Obj(want) => {
+                        let cur: Option<u64> = ix.heap[h].proto
+                        let depth: u64 = 0
+                        while depth < 64 {
+                            match cur {
+                                .Some(ph) => {
+                                    if ph == want {
+                                        return true
+                                    }
+                                    cur = ix.heap[ph].proto
+                                },
+                                .None => return false,
+                            }
+                            depth += 1
+                        }
+                        false
+                    },
+                    _ => false,
+                }
+            },
+            _ => false,
+        },
+        _ => false,
+    }
+}

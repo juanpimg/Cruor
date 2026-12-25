@@ -1,0 +1,381 @@
+namespace cruor_harness
+
+// JSON codec for the conformance fixtures.
+//
+// The oracle uses serde/serde_json; this port has no external dependencies,
+// so fixtures are read with a small RFC 8259 parser (same decisions as the
+// project's incubator/jsonparse: capped recursion, last duplicate key wins,
+// surrogate pairs combined, lone surrogates replaced by U+FFFD) and written
+// back with an encoder.
+//
+// Numbers keep their source lexeme instead of an f64: the harness compares
+// counts, indices and error positions exactly, and round-tripping the text
+// avoids depending on a float formatter. `as_f64`/`as_u64` convert on demand.
+
+// Maximum number of nested arrays/objects.
+const JSON_DEPTH_CAP: u64 = 512
+
+// Cursor over the source: `pos` is the next unread byte, `depth` the number
+// of containers currently open.
+struct JsonParser {
+    src: str,
+    pos: u64,
+    depth: u64,
+}
+
+// ---------- byte helpers ----------
+
+fn json_is_ws(b: u8) -> bool {
+    b == 32 || b == 9 || b == 10 || b == 13
+}
+
+fn json_is_digit(b: u8) -> bool {
+    b >= 48 && b <= 57
+}
+
+// Byte width of the UTF-8 scalar starting at `i`; requires i < s.len().
+fn json_char_len(s: str, i: u64) -> u64 {
+    let end = i + 1
+    while end < s.len() && !s.is_char_boundary(end) {
+        end += 1
+    }
+    end - i
+}
+
+fn json_hex_digit(b: u8) -> Option<u32> {
+    if b >= 48 && b <= 57 {
+        return .Some((b - 48).to_u32())
+    }
+    if b >= 97 && b <= 102 {
+        return .Some((b - 87).to_u32())
+    }
+    if b >= 65 && b <= 70 {
+        return .Some((b - 55).to_u32())
+    }
+    .None
+}
+
+// Four hex digits at byte `at`, bounds-checked.
+fn json_hex4(s: str, at: u64) -> Option<u32> {
+    let v: u32 = 0
+    let i: u64 = 0
+    while i < 4 {
+        if at + i >= s.len() {
+            return .None
+        }
+        match json_hex_digit(s.byte(at + i)) {
+            .Some(d) => v = (v << 4) | d,
+            .None => return .None,
+        }
+        i += 1
+    }
+    .Some(v)
+}
+
+// ---------- parser ----------
+
+fn JsonParser.skip_ws(mut jp: JsonParser) {
+    while jp.pos < jp.src.len() && json_is_ws(jp.src.byte(jp.pos)) {
+        jp.pos += 1
+    }
+}
+
+// Match `word` at the cursor and advance past it.
+fn JsonParser.expect(mut jp: JsonParser, word: str) -> bool {
+    if jp.pos + word.len() > jp.src.len() {
+        return false
+    }
+    let i: u64 = 0
+    while i < word.len() {
+        if jp.src.byte(jp.pos + i) != word.byte(i) {
+            return false
+        }
+        i += 1
+    }
+    jp.pos += word.len()
+    true
+}
+
+// One value: literal, number, string, array or object.
+fn JsonParser.value(mut jp: JsonParser) -> Option<JsonValue> {
+    jp.skip_ws()
+    if jp.pos >= jp.src.len() {
+        return .None
+    }
+    let b = jp.src.byte(jp.pos)
+    if b == 123 || b == 91 {
+        if jp.depth >= JSON_DEPTH_CAP {
+            return .None
+        }
+        jp.depth += 1
+        let out: Option<JsonValue> = if b == 123 { jp.object() } else { jp.array() }
+        jp.depth -= 1
+        return out
+    }
+    if b == 34 {
+        let s = match jp.string() {
+            .Some(s) => s,
+            .None => return .None,
+        }
+        return .Some(JsonValue.Str(s))
+    }
+    if b == 116 {
+        if !jp.expect("true") {
+            return .None
+        }
+        return .Some(JsonValue.Bool(true))
+    }
+    if b == 102 {
+        if !jp.expect("false") {
+            return .None
+        }
+        return .Some(JsonValue.Bool(false))
+    }
+    if b == 110 {
+        if !jp.expect("null") {
+            return .None
+        }
+        return .Some(JsonValue.Null)
+    }
+    jp.number()
+}
+
+// -?(0|[1-9][0-9]*)(\.[0-9]+)?([eE][+-]?[0-9]+)?
+fn JsonParser.number(mut jp: JsonParser) -> Option<JsonValue> {
+    let start = jp.pos
+    let n = jp.src.len()
+    if jp.pos < n && jp.src.byte(jp.pos) == 45 {
+        jp.pos += 1
+    }
+    if jp.pos >= n {
+        return .None
+    }
+    let b = jp.src.byte(jp.pos)
+    if b == 48 {
+        jp.pos += 1
+        // A leading zero stands alone: 01 is not a JSON number.
+        if jp.pos < n && json_is_digit(jp.src.byte(jp.pos)) {
+            return .None
+        }
+    } else if b >= 49 && b <= 57 {
+        jp.pos += 1
+        while jp.pos < n && json_is_digit(jp.src.byte(jp.pos)) {
+            jp.pos += 1
+        }
+    } else {
+        return .None
+    }
+    if jp.pos < n && jp.src.byte(jp.pos) == 46 {
+        jp.pos += 1
+        if jp.pos >= n || !json_is_digit(jp.src.byte(jp.pos)) {
+            return .None
+        }
+        while jp.pos < n && json_is_digit(jp.src.byte(jp.pos)) {
+            jp.pos += 1
+        }
+    }
+    if jp.pos < n && (jp.src.byte(jp.pos) == 101 || jp.src.byte(jp.pos) == 69) {
+        jp.pos += 1
+        if jp.pos < n && (jp.src.byte(jp.pos) == 43 || jp.src.byte(jp.pos) == 45) {
+            jp.pos += 1
+        }
+        if jp.pos >= n || !json_is_digit(jp.src.byte(jp.pos)) {
+            return .None
+        }
+        while jp.pos < n && json_is_digit(jp.src.byte(jp.pos)) {
+            jp.pos += 1
+        }
+    }
+    .Some(JsonValue.Num(jp.src[start..jp.pos].clone()))
+}
+
+// A quoted string at the cursor. Raw control bytes below 0x20 are rejected.
+fn JsonParser.string(mut jp: JsonParser) -> Option<str> {
+    if jp.pos >= jp.src.len() || jp.src.byte(jp.pos) != 34 {
+        return .None
+    }
+    jp.pos += 1
+    let out = ""
+    while jp.pos < jp.src.len() {
+        let b = jp.src.byte(jp.pos)
+        if b == 34 {
+            jp.pos += 1
+            return .Some(out)
+        }
+        if b == 92 {
+            if !jp.escape(mut out) {
+                return .None
+            }
+        } else if b < 32 {
+            return .None
+        } else {
+            let w = json_char_len(jp.src, jp.pos)
+            out.push(jp.src[jp.pos..jp.pos + w])
+            jp.pos += w
+        }
+    }
+    .None
+}
+
+// Cook one escape sequence; the cursor is on the backslash. False when the
+// escape is malformed or truncated.
+fn JsonParser.escape(mut jp: JsonParser, mut out: str) -> bool {
+    jp.pos += 1
+    if jp.pos >= jp.src.len() {
+        return false
+    }
+    let e = jp.src.byte(jp.pos)
+    jp.pos += 1
+    let cooked: str = match e {
+        34 => "\"",
+        92 => "\\",
+        47 => "/",
+        98 => std.text.from_scalar(8),
+        102 => std.text.from_scalar(12),
+        110 => "\n",
+        114 => "\r",
+        116 => "\t",
+        _ => "",
+    }
+    if cooked != "" {
+        out.push(cooked)
+        return true
+    }
+    if e != 117 {
+        return false
+    }
+    let cp = match json_hex4(jp.src, jp.pos) {
+        .Some(c) => c,
+        .None => return false,
+    }
+    jp.pos += 4
+    // A high surrogate followed by a low surrogate is one scalar.
+    if cp >= 55296 && cp <= 56319 {
+        if jp.pos + 1 < jp.src.len() && jp.src.byte(jp.pos) == 92 && jp.src.byte(jp.pos + 1) == 117 {
+            let lo = match json_hex4(jp.src, jp.pos + 2) {
+                .Some(c) => c,
+                .None => 0,
+            }
+            if lo >= 56320 && lo <= 57343 {
+                jp.pos += 6
+                std.text.push_scalar(mut out, 65536 + ((cp - 55296) << 10) + (lo - 56320))
+                return true
+            }
+        }
+    }
+    let shown: u32 = if cp >= 55296 && cp <= 57343 { 65533 } else { cp }
+    std.text.push_scalar(mut out, shown)
+    true
+}
+
+// Insert a member: an existing key keeps its position and takes the new
+// value; a new key is appended.
+fn json_obj_put(mut pairs: Vec<(str, JsonValue)>, key: str, move value: JsonValue) {
+    let found: Option<u64> = .None
+    let i: u64 = 0
+    while i < pairs.len() {
+        if pairs[i].0 == key {
+            found = .Some(i)
+        }
+        i += 1
+    }
+    match found {
+        .Some(at) => {
+            let k = pairs[at].0.clone()
+            pairs[at] = (k, value)
+        }
+        .None => pairs.push((key.clone(), value)),
+    }
+}
+
+fn JsonParser.object(mut jp: JsonParser) -> Option<JsonValue> {
+    jp.pos += 1
+    let pairs: Vec<(str, JsonValue)> = []
+    jp.skip_ws()
+    if jp.pos < jp.src.len() && jp.src.byte(jp.pos) == 125 {
+        jp.pos += 1
+        return .Some(JsonValue.Obj(pairs))
+    }
+    while jp.pos < jp.src.len() {
+        jp.skip_ws()
+        let key = match jp.string() {
+            .Some(k) => k,
+            .None => return .None,
+        }
+        jp.skip_ws()
+        if jp.pos >= jp.src.len() || jp.src.byte(jp.pos) != 58 {
+            return .None
+        }
+        jp.pos += 1
+        let value = match jp.value() {
+            .Some(v) => v,
+            .None => return .None,
+        }
+        json_obj_put(mut pairs, key, move value)
+        jp.skip_ws()
+        if jp.pos >= jp.src.len() {
+            return .None
+        }
+        let b = jp.src.byte(jp.pos)
+        if b == 44 {
+            jp.pos += 1
+            continue
+        }
+        if b == 125 {
+            jp.pos += 1
+            return .Some(JsonValue.Obj(pairs))
+        }
+        return .None
+    }
+    .None
+}
+
+fn JsonParser.array(mut jp: JsonParser) -> Option<JsonValue> {
+    jp.pos += 1
+    let items: Vec<JsonValue> = []
+    jp.skip_ws()
+    if jp.pos < jp.src.len() && jp.src.byte(jp.pos) == 93 {
+        jp.pos += 1
+        return .Some(JsonValue.Arr(items))
+    }
+    while jp.pos < jp.src.len() {
+        let value = match jp.value() {
+            .Some(v) => v,
+            .None => return .None,
+        }
+        items.push(value)
+        jp.skip_ws()
+        if jp.pos >= jp.src.len() {
+            return .None
+        }
+        let b = jp.src.byte(jp.pos)
+        if b == 44 {
+            jp.pos += 1
+            continue
+        }
+        if b == 93 {
+            jp.pos += 1
+            return .Some(JsonValue.Arr(items))
+        }
+        return .None
+    }
+    .None
+}
+
+// ---------- public API ----------
+
+// Parse a complete JSON document. `.None` on any syntax error, on trailing
+// garbage, or past JSON_DEPTH_CAP nesting.
+pub fn json_parse(input: str) -> Option<JsonValue> {
+    let jp = JsonParser { src: input.clone(), pos: 0, depth: 0 }
+    let value = match jp.value() {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    jp.skip_ws()
+    if jp.pos != jp.src.len() {
+        return .None
+    }
+    .Some(value)
+}
+

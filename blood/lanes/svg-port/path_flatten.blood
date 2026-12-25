@@ -1,0 +1,228 @@
+namespace cruor_svg
+
+// Curve flattening for SVG path data. Ported from
+// crates/svg/src/path/flatten.rs.
+
+// Maximum recursion depth for one cubic/quadratic segment.
+const MAX_CURVE_DEPTH: u64 = 12
+// Flattening tolerance in user units.
+const FLATTEN_TOLERANCE: f32 = 0.2
+
+fn midpoint(a: (f32, f32), b: (f32, f32)) -> (f32, f32) {
+    ((a.0 + b.0) * 0.5, (a.1 + b.1) * 0.5)
+}
+
+// Flattens a cubic Bezier into `out`.
+pub fn flatten_cubic(
+    p0: (f32, f32),
+    p1: (f32, f32),
+    p2: (f32, f32),
+    p3: (f32, f32),
+    mut out: Vec<(f32, f32)>,
+) {
+    let points: Vec<(f32, f32)> = []
+    flatten_cubic_into(p0, p1, p2, p3, 0, mut points)
+    if out.len() == 0 || out[out.len() - 1] != p0 {
+        out.push(p0)
+    }
+    for i in 1..points.len() {
+        out.push(points[i])
+    }
+}
+
+fn flatten_cubic_into(
+    p0: (f32, f32),
+    p1: (f32, f32),
+    p2: (f32, f32),
+    p3: (f32, f32),
+    depth: u64,
+    mut out: Vec<(f32, f32)>,
+) {
+    if depth >= MAX_CURVE_DEPTH || is_flat_cubic(p0, p1, p2, p3) {
+        if out.len() == 0 {
+            out.push(p0)
+        }
+        out.push(p3)
+        return
+    }
+    let p01 = midpoint(p0, p1)
+    let p12 = midpoint(p1, p2)
+    let p23 = midpoint(p2, p3)
+    let p012 = midpoint(p01, p12)
+    let p123 = midpoint(p12, p23)
+    let p0123 = midpoint(p012, p123)
+    flatten_cubic_into(p0, p01, p012, p0123, depth + 1, mut out)
+    flatten_cubic_into(p0123, p123, p23, p3, depth + 1, mut out)
+}
+
+fn is_flat_cubic(p0: (f32, f32), p1: (f32, f32), p2: (f32, f32), p3: (f32, f32)) -> bool {
+    let d1 = distance_to_line(p1, p0, p3)
+    let d2 = distance_to_line(p2, p0, p3)
+    f32_max(d1, d2) <= FLATTEN_TOLERANCE
+}
+
+fn distance_to_line(point: (f32, f32), start: (f32, f32), end: (f32, f32)) -> f32 {
+    let dx = end.0 - start.0
+    let dy = end.1 - start.1
+    let length = sqrt_f32(dx * dx + dy * dy)
+    if length <= SVG_EPSILON {
+        let px = point.0 - start.0
+        let py = point.1 - start.1
+        return sqrt_f32(px * px + py * py)
+    }
+    f32_abs((point.0 - start.0) * dy - (point.1 - start.1) * dx) / length
+}
+
+// Flattens a quadratic Bezier (converted to a cubic first).
+pub fn flatten_quadratic(
+    p0: (f32, f32),
+    control: (f32, f32),
+    p1: (f32, f32),
+    mut out: Vec<(f32, f32)>,
+) {
+    let c1 = (
+        p0.0 + 2.0 / 3.0 * (control.0 - p0.0),
+        p0.1 + 2.0 / 3.0 * (control.1 - p0.1),
+    )
+    let c2 = (
+        p1.0 + 2.0 / 3.0 * (control.0 - p1.0),
+        p1.1 + 2.0 / 3.0 * (control.1 - p1.1),
+    )
+    flatten_cubic(p0, c1, c2, p1, mut out)
+}
+
+// Angle between vectors u and v, signed by their cross product.
+fn arc_angle(ux: f32, uy: f32, vx: f32, vy: f32) -> f32 {
+    let dot = ux * vx + uy * vy
+    let length = sqrt_f32(ux * ux + uy * uy) * sqrt_f32(vx * vx + vy * vy)
+    if length <= SVG_EPSILON {
+        return 0.0
+    }
+    let value = acos_f32(f32_clamp(dot / length, -1.0, 1.0))
+    if ux * vy - uy * vx < 0.0 {
+        value = 0.0 - value
+    }
+    value
+}
+
+fn arc_point(
+    cx: f32,
+    cy: f32,
+    rx: f32,
+    ry: f32,
+    cos_phi: f32,
+    sin_phi: f32,
+    sin: f32,
+    cos: f32,
+) -> (f32, f32) {
+    (
+        cx + rx * cos * cos_phi - ry * sin * sin_phi,
+        cy + rx * cos * sin_phi + ry * sin * cos_phi,
+    )
+}
+
+fn arc_derivative(
+    rx: f32,
+    ry: f32,
+    cos_phi: f32,
+    sin_phi: f32,
+    sin: f32,
+    cos: f32,
+) -> (f32, f32) {
+    (
+        0.0 - rx * sin * cos_phi - ry * cos * sin_phi,
+        0.0 - rx * sin * sin_phi + ry * cos * cos_phi,
+    )
+}
+
+// Converts an elliptical arc (SVG endpoint parameterization) to flattened
+// points (SVG 1.1 implementation notes F.6).
+pub fn arc_to_cubics(
+    start: (f32, f32),
+    end: (f32, f32),
+    rx_in: f32,
+    ry_in: f32,
+    rotation_degrees: f32,
+    large_arc: bool,
+    sweep: bool,
+    mut out: Vec<(f32, f32)>,
+) {
+    let rx = f32_abs(rx_in)
+    let ry = f32_abs(ry_in)
+    if rx <= SVG_EPSILON
+        || ry <= SVG_EPSILON
+        || !start.0.is_finite()
+        || !start.1.is_finite()
+        || !end.0.is_finite()
+        || !end.1.is_finite()
+    {
+        out.push(end)
+        return
+    }
+    if f32_abs(start.0 - end.0) <= SVG_EPSILON && f32_abs(start.1 - end.1) <= SVG_EPSILON {
+        return
+    }
+    let (sin_phi, cos_phi) = sin_cos_f32(to_radians(rotation_degrees))
+    let dx = (start.0 - end.0) * 0.5
+    let dy = (start.1 - end.1) * 0.5
+    let x1 = cos_phi * dx + sin_phi * dy
+    let y1 = 0.0 - sin_phi * dx + cos_phi * dy
+    // Scale radii up when too small (SVG implementation notes F.6.6).
+    let lambda = (x1 * x1) / (rx * rx) + (y1 * y1) / (ry * ry)
+    let scaled_rx = rx
+    let scaled_ry = ry
+    if lambda > 1.0 {
+        let scale = sqrt_f32(lambda)
+        scaled_rx = rx * scale
+        scaled_ry = ry * scale
+    }
+    let rx = scaled_rx
+    let ry = scaled_ry
+    // F.6.5 step 3: coefficient = -1 when large_arc == sweep, +1 otherwise
+    // (#2248: the inverted predicate turned near-straight chords into blobs).
+    let sign: f32 = if large_arc == sweep { -1.0 } else { 1.0 }
+    let numerator = (rx * rx * ry * ry) - (rx * rx * y1 * y1) - (ry * ry * x1 * x1)
+    let denominator = (rx * rx * y1 * y1) + (ry * ry * x1 * x1)
+    let coefficient: f32 = if denominator <= SVG_EPSILON {
+        0.0
+    } else {
+        sign * sqrt_f32(f32_max(numerator, 0.0) / denominator)
+    }
+    let cx1 = coefficient * (rx * y1 / ry)
+    let cy1 = coefficient * (0.0 - ry * x1 / rx)
+    let cx = cos_phi * cx1 - sin_phi * cy1 + (start.0 + end.0) * 0.5
+    let cy = sin_phi * cx1 + cos_phi * cy1 + (start.1 + end.1) * 0.5
+    let ux = (x1 - cx1) / rx
+    let uy = (y1 - cy1) / ry
+    let vx = (0.0 - x1 - cx1) / rx
+    let vy = (0.0 - y1 - cy1) / ry
+    let start_angle = arc_angle(1.0, 0.0, ux, uy)
+    let sweep_angle = arc_angle(ux, uy, vx, vy)
+    if !sweep && sweep_angle > 0.0 {
+        sweep_angle -= SVG_TAU
+    } else if sweep && sweep_angle < 0.0 {
+        sweep_angle += SVG_TAU
+    }
+    let segments = (f32_ceil(f32_abs(sweep_angle) / SVG_FRAC_PI_2)).to_u64()
+    if segments < 1 {
+        segments = 1
+    }
+    let delta = sweep_angle / segments.to_f32()
+    if out.len() < 2 || out[out.len() - 1] != start {
+        out.push(start)
+    }
+    for segment in 0..segments {
+        let theta1 = start_angle + delta * segment.to_f32()
+        let theta2 = theta1 + delta
+        let alpha = 4.0 / 3.0 * tan_f32((theta2 - theta1) * 0.25)
+        let (sin1, cos1) = sin_cos_f32(theta1)
+        let (sin2, cos2) = sin_cos_f32(theta2)
+        let p0 = arc_point(cx, cy, rx, ry, cos_phi, sin_phi, sin1, cos1)
+        let p3 = arc_point(cx, cy, rx, ry, cos_phi, sin_phi, sin2, cos2)
+        let d0 = arc_derivative(rx, ry, cos_phi, sin_phi, sin1, cos1)
+        let d1 = arc_derivative(rx, ry, cos_phi, sin_phi, sin2, cos2)
+        let c1 = (p0.0 + alpha * d0.0, p0.1 + alpha * d0.1)
+        let c2 = (p3.0 - alpha * d1.0, p3.1 - alpha * d1.1)
+        flatten_cubic(p0, c1, c2, p3, mut out)
+    }
+}

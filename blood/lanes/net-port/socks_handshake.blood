@@ -1,0 +1,345 @@
+namespace cruor_net
+
+// SOCKS4/4a/5 handshake message codecs over buffers.
+// Split from socks_url.blood to honour the 500-line cap.
+
+pub fn SocksProxy.greeting(p: SocksProxy) -> Vec<u8> {
+    let out: Vec<u8> = [5]
+    if p.requires_auth() {
+        out.push(2)
+    } else {
+        out.push(1)
+    }
+    out.push(0)
+    if p.requires_auth() {
+        out.push(2)
+    }
+    out
+}
+
+// RFC 1929 username/password sub-negotiation request.
+pub fn socks5_auth_request(username: str, password: str) -> Vec<u8> fails { NetError } {
+    if username.len() > 255 || password.len() > 255 {
+        fail NetError.ProxyConnect("SOCKS5 username/password longer than 255 bytes")
+    }
+    let out: Vec<u8> = [1]
+    out.push(username.len().to_u8())
+    http_push_str(mut out, username)
+    out.push(password.len().to_u8())
+    http_push_str(mut out, password)
+    out
+}
+
+// Validates the 2-byte method-selection reply (0 = no auth, 2 = user/pass).
+pub fn socks5_parse_method_reply(reply: Vec<u8>) -> u8 fails { NetError } {
+    if reply.len() != 2 {
+        fail NetError.ProxyConnect("SOCKS5 method reply must be 2 bytes")
+    }
+    if reply[0] != 5 {
+        fail NetError.ProxyConnect("SOCKS5 proxy replied with a non-5 version")
+    }
+    if reply[1] != 0 && reply[1] != 2 {
+        fail NetError.ProxyConnect("SOCKS5 proxy selected unsupported auth method")
+    }
+    reply[1]
+}
+
+// Validates the 2-byte username/password reply.
+pub fn socks5_parse_auth_reply(reply: Vec<u8>) -> () fails { NetError } {
+    if reply.len() != 2 {
+        fail NetError.ProxyConnect("SOCKS5 auth reply must be 2 bytes")
+    }
+    if reply[0] != 1 || reply[1] != 0 {
+        fail NetError.ProxyConnect("SOCKS5 username/password authentication failed")
+    }
+}
+
+fn socks_is_ipv4(host: str) -> bool {
+    let parts: Vec<str> = []
+    for part in host.split(".") {
+        parts.push(part.clone())
+    }
+    if parts.len() != 4 {
+        return false
+    }
+    for part in parts {
+        if part.len() == 0 || part.len() > 3 {
+            return false
+        }
+        match url_parse_u64_opt(part) {
+            .Some(v) => {
+                if v > 255 {
+                    return false
+                }
+            }
+            .None => return false,
+        }
+    }
+    true
+}
+
+fn socks_push_ipv4(mut out: Vec<u8>, host: str) {
+    for part in host.split(".") {
+        let v = std.num.parse_u64(part) ?? 0
+        out.push(v.to_u8())
+    }
+}
+
+fn socks_hex_group(text: str) -> Option<u64> {
+    if text.len() == 0 || text.len() > 4 {
+        return Option.None
+    }
+    let value: u64 = 0
+    let i: u64 = 0
+    while i < text.len() {
+        let digit = match url_hex_value(text.byte(i)) {
+            .Some(d) => d.to_u64(),
+            .None => return Option.None,
+        }
+        value = value * 16 + digit
+        i += 1
+    }
+    Option.Some(value)
+}
+
+fn socks_parse_groups(text: str, mut out: Vec<u64>) -> bool {
+    if text.len() == 0 {
+        return true
+    }
+    for group in text.split(":") {
+        if group.len() == 0 {
+            return false
+        }
+        if url_find_byte(group.clone(), 46, 0) < group.len() {
+            // Embedded IPv4 tail occupies two 16-bit groups.
+            if !socks_is_ipv4(group.clone()) {
+                return false
+            }
+            let parts: Vec<str> = []
+            for part in group.split(".") {
+                parts.push(part.clone())
+            }
+            let a = std.num.parse_u64(parts[0].clone()) ?? 0
+            let b = std.num.parse_u64(parts[1].clone()) ?? 0
+            let c = std.num.parse_u64(parts[2].clone()) ?? 0
+            let d = std.num.parse_u64(parts[3].clone()) ?? 0
+            out.push((a << 8) | b)
+            out.push((c << 8) | d)
+        } else {
+            match socks_hex_group(group) {
+                .Some(v) => out.push(v),
+                .None => return false,
+            }
+        }
+    }
+    true
+}
+
+// 16 address bytes of an IPv6 literal (without brackets), or None.
+pub fn socks_ipv6_octets(text: str) -> Option<Vec<u8>> {
+    let left_text = ""
+    let right_text = ""
+    let has_double = false
+    let i: u64 = 0
+    while i + 1 < text.len() {
+        if text.byte(i) == 58 && text.byte(i + 1) == 58 {
+            left_text = text[0..i]
+            right_text = text[i + 2..]
+            has_double = true
+            break
+        }
+        i += 1
+    }
+    if !has_double {
+        left_text = text
+    }
+    let left: Vec<u64> = []
+    let right: Vec<u64> = []
+    if !socks_parse_groups(left_text, mut left) {
+        return Option.None
+    }
+    if has_double && !socks_parse_groups(right_text, mut right) {
+        return Option.None
+    }
+    let total = left.len() + right.len()
+    if has_double {
+        if total > 8 {
+            return Option.None
+        }
+    } else if total != 8 {
+        return Option.None
+    }
+    let groups: Vec<u64> = []
+    for g in left {
+        groups.push(g)
+    }
+    if has_double {
+        let zeros = 8 - total
+        let z: u64 = 0
+        while z < zeros {
+            groups.push(0)
+            z += 1
+        }
+    }
+    for g in right {
+        groups.push(g)
+    }
+    let out: Vec<u8> = []
+    for g in groups {
+        out.push(((g >> 8) & 255).to_u8())
+        out.push((g & 255).to_u8())
+    }
+    Option.Some(out)
+}
+
+// SOCKS5 CONNECT request (RFC 1928 §4): ATYP 1 IPv4, 4 IPv6, 3 domain.
+pub fn socks5_connect_request(target_host: str, target_port: u64) -> Vec<u8> fails { NetError } {
+    let out: Vec<u8> = [5, 1, 0]
+    let host = socks_strip_brackets(target_host)
+    if socks_is_ipv4(host.clone()) {
+        out.push(1)
+        socks_push_ipv4(mut out, host)
+    } else if url_find_byte(host.clone(), 58, 0) < host.len() {
+        let octets = match socks_ipv6_octets(host) {
+            .Some(v) => v,
+            .None => fail NetError.ProxyConnect("invalid SOCKS5 IPv6 target"),
+        }
+        out.push(4)
+        for b in octets {
+            out.push(b)
+        }
+    } else {
+        if host.len() > 255 {
+            fail NetError.ProxyConnect("SOCKS5 target host longer than 255 bytes")
+        }
+        out.push(3)
+        out.push(host.len().to_u8())
+        http_push_str(mut out, host)
+    }
+    out.push(((target_port >> 8) & 255).to_u8())
+    out.push((target_port & 255).to_u8())
+    out
+}
+
+fn socks_latin1(bytes: Vec<u8>) -> str {
+    let out = ""
+    for b in bytes {
+        out.push(std.text.from_scalar(b.to_u32()))
+    }
+    out
+}
+
+fn socks_strip_brackets(host: str) -> str {
+    let start: u64 = 0
+    let end = host.len()
+    if start < end && host.byte(start) == 91 {
+        start += 1
+    }
+    if end > start && host.byte(end - 1) == 93 {
+        end -= 1
+    }
+    host[start..end].clone()
+}
+
+// Parses a complete SOCKS5 CONNECT reply (header + bound address) and returns
+// the bound (host, port) text.
+pub fn socks5_parse_connect_reply(reply: Vec<u8>) -> (str, u64) fails { NetError } {
+    if reply.len() < 4 {
+        fail NetError.ProxyConnect("SOCKS5 CONNECT reply shorter than 4 bytes")
+    }
+    if reply[0] != 5 {
+        fail NetError.ProxyConnect("SOCKS5 proxy replied with a non-5 version")
+    }
+    if reply[1] != 0 {
+        fail NetError.ProxyConnect("SOCKS5 CONNECT failed")
+    }
+    let atyp = reply[3]
+    let at = 4
+    let host = ""
+    if atyp == 1 {
+        if reply.len() < 4 + 4 + 2 {
+            fail NetError.ProxyConnect("truncated SOCKS5 IPv4 bound address")
+        }
+        host = "${reply[4]}.${reply[5]}.${reply[6]}.${reply[7]}"
+        at = 8
+    } else if atyp == 3 {
+        if reply.len() < 5 {
+            fail NetError.ProxyConnect("truncated SOCKS5 domain bound address")
+        }
+        let len = reply[4].to_u64()
+        if reply.len() < 5 + len + 2 {
+            fail NetError.ProxyConnect("truncated SOCKS5 domain bound address")
+        }
+        let domain: Vec<u8> = []
+        let i: u64 = 0
+        while i < len {
+            domain.push(reply[5 + i])
+            i += 1
+        }
+        host = socks_latin1(domain)
+        at = 5 + len
+    } else if atyp == 4 {
+        if reply.len() < 4 + 16 + 2 {
+            fail NetError.ProxyConnect("truncated SOCKS5 IPv6 bound address")
+        }
+        host = "[::]"
+        at = 20
+    } else {
+        fail NetError.ProxyConnect("SOCKS5 CONNECT reply has unsupported address type")
+    }
+    let port = (reply[at].to_u64() << 8) | reply[at + 1].to_u64()
+    (host, port)
+}
+
+// SOCKS4/4a CONNECT request.
+pub fn socks4_connect_request(
+    proxy: Socks4Proxy,
+    target_host: str,
+    target_port: u64,
+) -> Vec<u8> fails { NetError } {
+    let host = socks_strip_brackets(target_host)
+    if url_find_byte(host.clone(), 0, 0) < host.len() {
+        fail NetError.ProxyConnect("SOCKS4 target host contains NUL byte")
+    }
+    let user = match proxy.user_id.clone() {
+        .Some(u) => u,
+        .None => "",
+    }
+    if url_find_byte(user.clone(), 0, 0) < user.len() {
+        fail NetError.ProxyConnect("SOCKS4 user id contains NUL byte")
+    }
+    let out: Vec<u8> = [4, 1]
+    out.push(((target_port >> 8) & 255).to_u8())
+    out.push((target_port & 255).to_u8())
+    if socks_is_ipv4(host.clone()) {
+        socks_push_ipv4(mut out, host)
+        http_push_str(mut out, user)
+        out.push(0)
+    } else {
+        if host.len() > 255 {
+            fail NetError.ProxyConnect("SOCKS4a target host longer than 255 bytes")
+        }
+        out.push(0)
+        out.push(0)
+        out.push(0)
+        out.push(1)
+        http_push_str(mut out, user)
+        out.push(0)
+        http_push_str(mut out, host)
+        out.push(0)
+    }
+    out
+}
+
+// Validates the 8-byte SOCKS4 CONNECT reply.
+pub fn socks4_parse_connect_reply(reply: Vec<u8>) -> () fails { NetError } {
+    if reply.len() != 8 {
+        fail NetError.ProxyConnect("SOCKS4 CONNECT reply must be 8 bytes")
+    }
+    if reply[0] != 0 {
+        fail NetError.ProxyConnect("SOCKS4 proxy returned invalid reply version")
+    }
+    if reply[1] != 90 {
+        fail NetError.ProxyConnect("SOCKS4 CONNECT rejected")
+    }
+}

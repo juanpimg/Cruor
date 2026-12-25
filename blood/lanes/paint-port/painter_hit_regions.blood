@@ -1,0 +1,167 @@
+namespace cruor_paint
+
+// Clip/mask group emission mirrored into the hit-region collector
+// (crates/paint/src/painter/hit_regions.rs).
+//
+// The Rust oracle threads a shared `&PaintResources` holding
+// `RefCell<RegionCollector>`; Blood has no interior mutability, so the
+// collector is an owned field and the helpers take `mut resources`
+// (NOTES.md). The emitted display items are identical.
+
+// Per-pass painting resources the group helpers touch.
+// The oracle also holds image/background maps and a `RefCell` collector; the
+// lane carries the state this file reads (NOTES.md).
+pub struct PaintResources {
+    pub viewport: Rect,
+    pub effects_present: bool,
+    pub has_floats: bool,
+    pub parallel_threads: u64,
+    // Hit-testing sink; Option.None for the classic painting entry points.
+    pub regions: Option<RegionCollector>,
+    // `background-clip: text` collector slots claimed by this pass (#2296).
+    pub text_mask_collectors: u64,
+}
+
+pub fn PaintResources.new(viewport: Rect) -> PaintResources {
+    PaintResources {
+        viewport,
+        effects_present: false,
+        has_floats: false,
+        parallel_threads: 1,
+        regions: .None,
+        text_mask_collectors: 0,
+    }
+}
+
+// Claims one `background-clip: text` collector slot for this pass. Returns
+// false once the budget is exhausted (per-pass cap #658/#2296).
+pub fn PaintResources.claim_text_mask_collector(mut r: PaintResources) -> bool {
+    let claimed = r.text_mask_collectors
+    r.text_mask_collectors += 1
+    claimed < MAX_TEXT_MASK_COLLECTORS
+}
+
+// Records a painted primitive for hit-testing (no-op when regions are off).
+pub fn PaintResources.record(mut r: PaintResources, rect: Rect, node_id: Option<NodeId>, kind: HitKind) {
+    let has_regions = r.regions is .Some(_)
+    if has_regions {
+        let collector = r.regions ?? RegionCollector.new()
+        collector.record(rect, node_id, kind)
+        r.regions = .Some(collector)
+    }
+}
+
+pub fn PaintResources.push_clip(mut r: PaintResources, rect: Rect) {
+    let has_regions = r.regions is .Some(_)
+    if has_regions {
+        let collector = r.regions ?? RegionCollector.new()
+        collector.push_clip(rect)
+        r.regions = .Some(collector)
+    }
+}
+
+pub fn PaintResources.pop_clip(mut r: PaintResources) {
+    let has_regions = r.regions is .Some(_)
+    if has_regions {
+        let collector = r.regions ?? RegionCollector.new()
+        collector.pop_clip()
+        r.regions = .Some(collector)
+    }
+}
+
+// Emits a PushClip display item and mirrors it into the hit-region clip stack.
+pub fn push_clip_item(mut list: DisplayList, mut resources: PaintResources, rect: Rect) {
+    list.push(DisplayItem.PushClip { rect })
+    resources.push_clip(rect)
+}
+
+// Emits a PopClip display item and mirrors it into the hit-region clip stack.
+pub fn pop_clip_item(mut list: DisplayList, mut resources: PaintResources) {
+    list.push(DisplayItem.PopClip)
+    resources.pop_clip()
+}
+
+// Emits a clip-node reference for `rect` when the side table has room, and
+// mirrors the clip into the hit-region stack. Returns true when the node form
+// was emitted, so the matching pop can mirror it.
+pub fn push_clip_node_item(
+    mut list: DisplayList,
+    mut resources: PaintResources,
+    rect: Rect,
+) -> bool {
+    let node = ClipNode.rect(rect)
+    let interned = list.try_intern_clip(node)
+    let is_node = match interned {
+        .Some(id) => {
+            list.push(DisplayItem.PushClipNode { id })
+            true
+        }
+        .None => {
+            list.push(DisplayItem.PushClip { rect })
+            false
+        }
+    }
+    resources.push_clip(rect)
+    is_node
+}
+
+// Pops the clip pushed by push_clip_node_item, in the same form.
+pub fn pop_clip_node_item(mut list: DisplayList, mut resources: PaintResources, is_node: bool) {
+    if is_node {
+        list.push(DisplayItem.PopClipNode)
+    } else {
+        list.push(DisplayItem.PopClip)
+    }
+    resources.pop_clip()
+}
+
+// Emits a PushRoundedGroup item and mirrors its bounding rect into the clip stack.
+pub fn push_rounded_group(
+    mut list: DisplayList,
+    mut resources: PaintResources,
+    rect: Rect,
+    radii: BorderRadii,
+) {
+    list.push(DisplayItem.PushRoundedGroup { rect, radii })
+    resources.push_clip(rect)
+}
+
+// Emits a PopRoundedGroup item and pops its mirrored clip.
+pub fn pop_rounded_group(mut list: DisplayList, mut resources: PaintResources) {
+    list.push(DisplayItem.PopRoundedGroup)
+    resources.pop_clip()
+}
+
+// Emits a PushTextMaskGroup item and mirrors its bounding rect into the clip stack.
+pub fn push_text_mask_group(
+    mut list: DisplayList,
+    mut resources: PaintResources,
+    rect: Rect,
+    move runs: Vec<TextMaskRun>,
+) {
+    list.push(DisplayItem.PushTextMaskGroup { rect, runs })
+    resources.push_clip(rect)
+}
+
+// Emits a PopTextMaskGroup item and pops its mirrored clip.
+pub fn pop_text_mask_group(mut list: DisplayList, mut resources: PaintResources) {
+    list.push(DisplayItem.PopTextMaskGroup)
+    resources.pop_clip()
+}
+
+// Emits a PushMaskGroup item (CSS Masking 1 §6.1) and mirrors its rect.
+pub fn push_mask_group(
+    mut list: DisplayList,
+    mut resources: PaintResources,
+    rect: Rect,
+    move mask: RgbaImage,
+) {
+    list.push(DisplayItem.PushMaskGroup { rect, mask })
+    resources.push_clip(rect)
+}
+
+// Emits a PopMaskGroup item and pops its mirrored clip.
+pub fn pop_mask_group(mut list: DisplayList, mut resources: PaintResources) {
+    list.push(DisplayItem.PopMaskGroup)
+    resources.pop_clip()
+}

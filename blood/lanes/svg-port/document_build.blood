@@ -1,0 +1,162 @@
+namespace cruor_svg
+
+// Builds the SVG document model from the parsed XML root in one pass.
+// Ported from crates/svg/src/document/build.rs.
+
+pub fn Document.build(
+    t: XmlDoc,
+    limits: Limits,
+    svg_time: f32,
+    fonts: Option<FontDatabase>,
+) -> Document fails { SvgError } {
+    let animated = apply_smil(t, svg_time)?
+    let source = match animated {
+        .Some(doc) => doc,
+        .None => t,
+    }
+    let root = source.root
+    let root_name = source.local_name_lower(root)
+    if root_name != "svg" {
+        fail SvgError.Invalid("root element is not <svg>")
+    }
+    let view_box = parse_view_box(source.attribute(root, "viewBox"))
+    let width: f32 = match parse_length(source.attribute(root, "width"), 0.0) {
+        .Some(width) => width,
+        .None => match view_box {
+            .Some(view) => view.width,
+            .None => 300.0,
+        },
+    }
+    let height: f32 = match parse_length(source.attribute(root, "height"), 0.0) {
+        .Some(height) => height,
+        .None => match view_box {
+            .Some(view) => view.height,
+            .None => 150.0,
+        },
+    }
+    if !width.is_finite() || !height.is_finite() || width <= 0.0 || height <= 0.0 {
+        fail SvgError.Invalid("non-positive intrinsic size")
+    }
+    let preserve = parse_preserve_aspect_ratio(source.attribute(root, "preserveAspectRatio"))
+    let defs = source.id_map()
+    let rules = parse_stylesheet(collect_style_text(source, root))
+    let gradient_result = build_gradients(source, defs)
+    let gradients = gradient_result.0
+    let gradient_ids = gradient_result.1
+    let pattern_ids: Map<str, u32> = Map.new<str, u32>()
+    let pattern_elements = collect_pattern_elements(source, defs)
+    for index in 0..pattern_elements.len() {
+        pattern_ids.insert(pattern_elements[index].0.clone(), index.to_u32())
+    }
+    let clip_elements = collect_effect_elements(source, defs, "clippath")
+    let mask_elements = collect_effect_elements(source, defs, "mask")
+    let filter_elements = collect_effect_elements(source, defs, "filter")
+    let clip_ids = id_map(clip_elements)
+    let mask_ids = id_map(mask_elements)
+    let filter_ids = id_map(filter_elements)
+    // One document-wide selector budget shared by every nested builder.
+    let selector_checks = 0
+    let clip_paths = build_clip_paths(
+        source,
+        defs,
+        rules.clone(),
+        gradient_ids,
+        pattern_ids,
+        clip_elements,
+        limits,
+        mut selector_checks,
+    )?
+    let masks = build_masks(
+        source,
+        defs,
+        rules.clone(),
+        gradient_ids,
+        pattern_ids,
+        mask_elements,
+        limits,
+        mut selector_checks,
+    )?
+    let filters = build_filters(source, filter_elements)
+    let builder = Builder {
+        defs: defs.clone(),
+        viewport: (width, height),
+        rules: rules.clone(),
+        gradient_ids: gradient_ids.clone(),
+        pattern_ids: pattern_ids.clone(),
+        clip_ids,
+        mask_ids,
+        filter_ids,
+        clip_paths: clip_paths.clone(),
+        masks: masks.clone(),
+        filters: filters.clone(),
+        limits,
+        fonts,
+        selector_checks_used: selector_checks,
+        shapes: [],
+        texts: [],
+        use_stack: [],
+        use_expansions: 0,
+        active_clips: [],
+        active_masks: [],
+        active_filter: Option.None,
+        group_bbox_stack: [],
+        segments_used: 0,
+    }
+    let style = Style.default()
+    let selector_budget = SelectorBudget {
+        used: 0,
+        max: limits.max_selector_checks,
+    }
+    let no_ancestors: Vec<u64> = []
+    style.apply(
+        source,
+        root,
+        rules.clone(),
+        no_ancestors,
+        gradient_ids,
+        pattern_ids,
+        mut selector_budget,
+    )?
+    // #1659: the root accepts percentage opacity like every other element.
+    let root_opacity: f32 = match source.attribute(root, "opacity") {
+        .Some(raw) => match parse_opacity(raw) {
+            .Some(value) => value,
+            .None => 1.0,
+        },
+        .None => 1.0,
+    }
+    let ancestors: Vec<u64> = [root]
+    builder.visit_children(
+        source,
+        root,
+        mut ancestors,
+        Transform.IDENTITY,
+        style,
+        root_opacity,
+        0,
+    )?
+    selector_checks = builder.selector_checks_used
+    let patterns = build_patterns(
+        source,
+        defs,
+        rules,
+        gradient_ids,
+        pattern_ids,
+        limits,
+        fonts,
+        mut selector_checks,
+    )?
+    Document {
+        width,
+        height,
+        view_box,
+        preserve,
+        shapes: builder.shapes,
+        gradients,
+        patterns,
+        texts: builder.texts,
+        clip_paths,
+        masks,
+        filters,
+    }
+}

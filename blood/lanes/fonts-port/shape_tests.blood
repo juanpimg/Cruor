@@ -1,0 +1,202 @@
+namespace cruor_fonts
+
+// Ports tests/font_engine/shaping.rs and database.rs (alias/unicode-range and
+// font_by_ref cases) that can run without real font bytes, plus the
+// FontDatabase-level shaping/raster tests of crates/fonts/src/db/shape.rs.
+
+fn shp_blob(id: u64, family: str, weight: u16, tables: FaceTables) -> FontBlob {
+    let data: Vec<u8> = [id.to_u8(), 3, 3, 3]
+    let families: Vec<(str, u16)> = [(family.clone(), 0x0409)]
+    FontBlob {
+        data,
+        index: 0,
+        families,
+        post_script_name: "${family}-${weight}",
+        style: FontStyle.Normal,
+        weight,
+        stretch: Stretch.Normal,
+        monospaced: false,
+        tables,
+    }
+}
+
+fn shp_tables_ab() -> FaceTables {
+    let tables = FaceTables.new(1000, 800, -200, 0)
+    tables.add_glyph('a'.to_u32(), 1, 500)
+    tables.add_glyph('b'.to_u32(), 2, 600)
+    tables.add_glyph('c'.to_u32(), 3, 700)
+    tables
+}
+
+fn shp_tables_az() -> FaceTables {
+    let tables = FaceTables.new(1000, 800, -200, 0)
+    tables.add_glyph('a'.to_u32(), 1, 500)
+    tables.add_glyph('A'.to_u32(), 2, 700)
+    tables
+}
+
+fn shp_tables_alpha() -> FaceTables {
+    let tables = FaceTables.new(1000, 800, -200, 0)
+    tables.add_glyph(0x03B1u32, 1, 550)
+    tables
+}
+
+fn shp_tables_square() -> FaceTables {
+    let tables = FaceTables.new(10, 8, -2, 0)
+    let contour: Vec<OutlinePoint> = [
+        OutlinePoint { x: 0.0, y: 0.0, on_curve: true },
+        OutlinePoint { x: 10.0, y: 0.0, on_curve: true },
+        OutlinePoint { x: 10.0, y: 10.0, on_curve: true },
+        OutlinePoint { x: 0.0, y: 10.0, on_curve: true },
+    ]
+    let contours: Vec<Vec<OutlinePoint>> = [contour]
+    let _ = tables.outlines.insert(1, GlyphOutline.from_contours(contours))
+    tables.add_glyph('H'.to_u32(), 1, 10)
+    tables
+}
+
+test "shape falls back for characters without glyphs" {
+    let db = FontDatabase.new()
+    db.load_font_data(shp_blob(1, "Fallback Sans", 400, shp_tables_ab()))?
+    let run = db.shape(["Fallback Sans".clone()], 400, FontStyle.Normal, 16.0, "abZ".clone())?
+    assert run.glyphs.len() == 3
+    // Unmapped character shapes as .notdef, never fails.
+    assert run.glyphs[2].glyph_id == 0
+    assert run.fonts.len() == 1
+    assert run.width > 0.0
+}
+
+test "combining mark stays attached to the base font" {
+    let db = FontDatabase.new()
+    let tables = shp_tables_ab()
+    tables.add_glyph(0x0301u32, 4, 0)
+    db.load_font_data(shp_blob(1, "Combining Sans", 400, tables))?
+    let run = db.shape(
+        ["Combining Sans".clone()],
+        400,
+        FontStyle.Normal,
+        16.0,
+        "a\u{0301}".clone(),
+    )?
+    assert run.fonts.len() == 1
+    for glyph in run.glyphs.clone() {
+        assert glyph.font == 0
+    }
+}
+
+test "unicode range limits which alias face is chosen per codepoint" {
+    let db = FontDatabase.new()
+    let lower: Vec<(u32, u32)> = [('a'.to_u32(), 'z'.to_u32())]
+    let upper: Vec<(u32, u32)> = [('A'.to_u32(), 'Z'.to_u32())]
+    db.load_font_data_family_with_unicode_ranges(
+        "Ranged".clone(),
+        shp_blob(1, "Ranged", 400, shp_tables_az()),
+        lower,
+    )?
+    db.load_font_data_family_with_unicode_ranges(
+        "Ranged".clone(),
+        shp_blob(2, "Ranged", 700, shp_tables_az()),
+        upper,
+    )?
+    let run = db.shape(["Ranged".clone()], 400, FontStyle.Normal, 16.0, "aA".clone())?
+    assert run.glyphs.len() == 2
+    assert run.glyphs[0].font != run.glyphs[1].font
+    let lower_name = run.fonts[run.glyphs[0].font].post_script_name.clone()
+    let upper_name = run.fonts[run.glyphs[1].font].post_script_name.clone()
+    assert lower_name == "Ranged-400"
+    assert upper_name == "Ranged-700"
+
+    // Measurement follows the same per-codepoint face choice.
+    let both = db.measure_text(["Ranged".clone()], 400, FontStyle.Normal, 16.0, "aA".clone())?
+    let a = db.measure_text(["Ranged".clone()], 400, FontStyle.Normal, 16.0, "a".clone())?
+    let big_a = db.measure_text(["Ranged".clone()], 400, FontStyle.Normal, 16.0, "A".clone())?
+    assert (both - (a + big_a)).abs() < 0.001
+}
+
+test "codepoint outside alias ranges falls back to the next family" {
+    let db = FontDatabase.new()
+    db.load_font_data(shp_blob(1, "DejaVu Sans", 400, shp_tables_alpha()))?
+    let cjk: Vec<(u32, u32)> = [(0x4E00u32, 0x9FFFu32)]
+    db.load_font_data_family_with_unicode_ranges(
+        "CJK Only".clone(),
+        shp_blob(2, "CJK Face", 700, shp_tables_alpha()),
+        cjk,
+    )?
+    let run = db.shape(
+        ["CJK Only".clone(), "DejaVu Sans".clone()],
+        400,
+        FontStyle.Normal,
+        16.0,
+        "α".clone(),
+    )?
+    assert run.glyphs.len() == 1
+    assert run.fonts[run.glyphs[0].font].family == "DejaVu Sans"
+    assert run.fonts[run.glyphs[0].font].post_script_name == "DejaVu Sans-400"
+}
+
+test "unknown explicit family renders with the last resort face" {
+    let db = FontDatabase.new()
+    db.load_font_data(shp_blob(1, "Only Face", 400, shp_tables_ab()))?
+    let run = db.shape(["Arial".clone()], 400, FontStyle.Normal, 16.0, "abc".clone())?
+    assert run.glyphs.len() == 3
+    assert run.fonts[0].family == "Only Face"
+}
+
+test "font by ref round trips the face key" {
+    let db = FontDatabase.new()
+    db.load_font_data(shp_blob(1, "Ref Sans", 400, shp_tables_ab()))?
+    let font = db.font(["Ref Sans".clone()], 400, FontStyle.Normal, Stretch.Normal)?
+    let info = font.info()
+    assert info.face_key.is_some()
+    let resolved = db.font_by_ref(info.clone())?
+    assert resolved.same_as(font)
+    let via_system = db.font_by_ref_or_system(info)?
+    assert via_system.family_name() == "Ref Sans"
+}
+
+test "database metrics resolve the face at the requested size" {
+    let db = FontDatabase.new()
+    db.load_font_data(shp_blob(1, "Metric Sans", 400, shp_tables_ab()))?
+    let metrics = db.metrics(["Metric Sans".clone()], 400, FontStyle.Normal, 16.0)?
+    assert metrics.units_per_em == 1000
+    assert metrics.ascent == 13.0
+    assert metrics.descent == 3.0
+    let double = db.metrics(["Metric Sans".clone()], 400, FontStyle.Normal, 32.0)?
+    assert double.ascent == 26.0
+    assert double.descent == 6.0
+}
+
+test "rasterize char agrees with the face raster" {
+    let db = FontDatabase.new()
+    db.load_font_data(shp_blob(1, "DejaVu Sans", 400, shp_tables_square()))?
+    let font = db.font(["DejaVu Sans".clone()], 400, FontStyle.Normal, Stretch.Normal)?
+    let glyph_id = font.glyph_id('H') ?? 0
+    let expected = font.rasterize_glyph(10.0, glyph_id.to_u32())?
+    let actual = db.rasterize_char(["sans-serif".clone()], 400, FontStyle.Normal, 10.0, 'H')?
+    assert actual.width == expected.width
+    assert actual.height == expected.height
+    assert actual.data == expected.data
+    assert (actual.advance - expected.advance).abs() < 0.0001
+}
+
+test "huge font size rejects masks over the pixel cap through the database" {
+    let db = FontDatabase.new()
+    db.load_font_data(shp_blob(1, "DejaVu Sans", 400, shp_tables_square()))?
+    let error = match db.rasterize_char(
+        ["DejaVu Sans".clone()],
+        400,
+        FontStyle.Normal,
+        100000.0,
+        'H',
+    ) {
+        .Err(error) => error,
+        .Ok(_) => {
+            assert false
+            FontError.NoFontAvailable
+        }
+    }
+    match error {
+        .GlyphTooLarge { .. } | .InvalidSize { .. } => {}
+        _ => assert false,
+    }
+}

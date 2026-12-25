@@ -1,0 +1,143 @@
+namespace cruor_html
+
+// Character/text insertion and coalescing (§13.2.6.1).
+// Ported from crates/html/src/tree_builder/text.rs.
+
+// Returns how many bytes of `text` fit in the text budget, recording dropped
+// bytes when exhausted (#642). The oracle returns a sub-slice; Blood returns
+// the kept byte count and callers slice.
+pub fn TreeBuilder.take_text_budget(mut tb: TreeBuilder, text: str) -> u64 {
+    let remaining = cruor_core.sat_sub(tb.parse_options.max_text_bytes, tb.text_bytes)
+    if text.len() <= remaining {
+        tb.text_bytes += text.len()
+        return text.len()
+    }
+    let cut = cruor_core.min_u64(remaining, text.len())
+    while cut > 0 && !text.is_char_boundary(cut) {
+        cut -= 1
+    }
+    tb.limit_violations.text_bytes_dropped += text.len() - cut
+    if cut == 0 {
+        return 0
+    }
+    tb.text_bytes += cut
+    cut
+}
+
+pub fn TreeBuilder.insert_character(mut tb: TreeBuilder, cp: u32) {
+    if !is_scalar(cp) {
+        return
+    }
+    let s = cp_to_str(cp)
+    let kept = tb.take_text_budget(s.clone())
+    if kept == 0 {
+        return
+    }
+    let s = s[0..kept].clone()
+    if !tb.foster_parenting {
+        if tb.current_node() is .Some(current) {
+            if tb.doc.node(current).as_element() is .Some(element) {
+                let is_template_with_contents = element.r#namespace == cruor_core.Namespace.Html
+                    && element.local_name == "template"
+                    && element.template_contents.is_some()
+                if !is_template_with_contents {
+                    let _ = tb.doc.append_text(current, s)
+                    return
+                }
+            }
+        }
+    }
+    let loc = tb.appropriate_place_for_inserting_node(.None)
+    if loc.parent == tb.doc.root() {
+        tb.limit_violations.detached_insertions += 1
+        return
+    }
+    match loc.insert_before_sibling {
+        .Some(sib) => {
+            let _ = tb.doc.insert_text_before(sib, s)
+        }
+        .None => {
+            let _ = tb.doc.append_text(loc.parent, s)
+        }
+    }
+}
+
+// Handles a run of consecutive character tokens in "in body" mode.
+pub fn TreeBuilder.process_character_run(mut tb: TreeBuilder, bytes: [u8]) {
+    let start = if tb.skip_next_lf {
+        tb.skip_next_lf = false
+        if bytes.len() > 0 && bytes[0] == 0x0A { 1 } else { 0 }
+    } else {
+        0
+    }
+    if bytes.len() <= start {
+        return
+    }
+    let slice = bytes[start..bytes.len()]
+    let text = try { std.text.from_utf8_slice(slice)? } catch { std.Malformed { .. } => return }
+    let has_non_whitespace = {
+        let found = false
+        for b in slice {
+            if !(b == 0x09 || b == 0x0A || b == 0x0C || b == 0x0D || b == 0x20) {
+                found = true
+            }
+        }
+        found
+    }
+    tb.reconstruct_active_formatting_elements()
+    if has_non_whitespace && tb.template_modes.is_empty() {
+        tb.frameset_ok = false
+    }
+    tb.insert_text_run(text)
+}
+
+// Handles a run in the "text" insertion mode (RCDATA/RAWTEXT/script/PLAINTEXT).
+pub fn TreeBuilder.process_text_mode_run(mut tb: TreeBuilder, bytes: [u8]) {
+    let start = if tb.skip_next_lf {
+        tb.skip_next_lf = false
+        if bytes.len() > 0 && bytes[0] == 0x0A { 1 } else { 0 }
+    } else {
+        0
+    }
+    if bytes.len() <= start {
+        return
+    }
+    let slice = bytes[start..bytes.len()]
+    let text = try { std.text.from_utf8_slice(slice)? } catch { std.Malformed { .. } => return }
+    tb.insert_text_run(text)
+}
+
+// Multi-character version of insert_character.
+pub fn TreeBuilder.insert_text_run(mut tb: TreeBuilder, text: str) {
+    let kept = tb.take_text_budget(text.clone())
+    if kept == 0 {
+        return
+    }
+    let text = text[0..kept].clone()
+    if !tb.foster_parenting {
+        if tb.current_node() is .Some(current) {
+            if tb.doc.node(current).as_element() is .Some(element) {
+                let is_template_with_contents = element.r#namespace == cruor_core.Namespace.Html
+                    && element.local_name == "template"
+                    && element.template_contents.is_some()
+                if !is_template_with_contents {
+                    let _ = tb.doc.append_text(current, text)
+                    return
+                }
+            }
+        }
+    }
+    let loc = tb.appropriate_place_for_inserting_node(.None)
+    if loc.parent == tb.doc.root() {
+        tb.limit_violations.detached_insertions += 1
+        return
+    }
+    match loc.insert_before_sibling {
+        .Some(sib) => {
+            let _ = tb.doc.insert_text_before(sib, text)
+        }
+        .None => {
+            let _ = tb.doc.append_text(loc.parent, text)
+        }
+    }
+}

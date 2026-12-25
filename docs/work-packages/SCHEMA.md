@@ -1,6 +1,6 @@
 # Work Package Schema
 
-> Fuente: `docs/superpowers/specs/2026-11-24-megi-ambition-design.md` §4.3.
+> Fuente: `docs/superpowers/specs/2026-11-24-cruor-ambition-design.md` §4.3.
 > Validador: `tools/wp_schema.py` (`validate_wp`).
 
 Un **work package (WP)** es la unidad atómica de trabajo para los agentes de IA. Todo WP debe mover una métrica al cerrarse; los que no la mueven se rechazan.
@@ -50,4 +50,4 @@ Prioridad = `impact × frequency`.
 
 ## Estado de implementación
 
-Los siete generadores tienen parsers y validan cada WP antes de escribirlo. Sus artefactos son `docs/status/wpt.json` (informe real `megi-wpt-report/1`, con `tests/wpt/results/latest.json` como feed heredado), `tests/test262/results/latest.json`, `docs/status/real-sites.json`, `fuzz/artifacts/*.json`, `docs/audit/coverage.tsv`, `docs/work-packages/depth-inventory.toml` (generado por `tools/depth_inventory.py` desde `docs/status/progress.toml`) y `docs/work-packages/user-reports.json` (o `gh issue list`). Los WPT usan la clave canónica del subtest y deduplican por ID; su `verify_cmd` es `tools/wpt_gate.py --check` (rojo con un fallo no incluido en la allowlist, verde al pasarlo). Con artefactos ausentes, cada generador devuelve cero WPs: nunca inventan trabajo.
+Los siete generadores tienen parsers y validan cada WP antes de escribirlo. Sus artefactos son `docs/status/wpt.json` (informe real `cruor-wpt-report/1`, con `tests/wpt/results/latest.json` como feed heredado), `tests/test262/results/latest.json`, `docs/status/real-sites.json`, `fuzz/artifacts/*.json`, `docs/audit/coverage.tsv`, `docs/work-packages/depth-inventory.toml` (generado por `tools/depth_inventory.py` desde `docs/status/progress.toml`) y `docs/work-packages/user-reports.json` (o `gh issue list`). Los WPT usan la clave canónica del subtest y deduplican por ID; su `verify_cmd` es `tools/wpt_gate.py --check` (rojo con un fallo no incluido en la allowlist, verde al pasarlo). Con artefactos ausentes, cada generador devuelve cero WPs: nunca inventan trabajo.

@@ -1,0 +1,519 @@
+namespace cruor
+
+// Tolerant HTML parser: tokenizes markup and text, decodes entities and builds
+// an arena DOM (see dom.blood). It follows the WHATWG HTML tokenizer/tree
+// builder in spirit but stays small: malformed input is recovered, never
+// trapped on. Void elements, raw-text elements and the common implied end tags
+// (p, li, dt/dd, option, table rows/cells) are handled.
+
+// ---------- byte helpers ----------
+
+fn html_is_space(b: u8) -> bool {
+    b == ' ' || b == '\t' || b == '\n' || b == '\r' || b == 12
+}
+
+fn is_alpha(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z')
+}
+
+fn is_name_byte(b: u8) -> bool {
+    is_alpha(b) || (b >= '0' && b <= '9') || b == '-' || b == '_' || b == ':' || b == '.'
+}
+
+fn html_lower_byte(b: u8) -> u8 {
+    if b >= 'A' && b <= 'Z' { b + 32 } else { b }
+}
+
+fn html_ascii_lower(s: str) -> str {
+    let out = std.bytes.Bytes.new()
+    for i in 0..s.len() {
+        out.push_byte(html_lower_byte(s.byte(i)))
+    }
+    out.to_str() ?? ""
+}
+
+fn matches_ignore_case(input: str, at: u64, pat: str) -> bool {
+    if at + pat.len() > input.len() {
+        return false
+    }
+    for k in 0..pat.len() {
+        if html_lower_byte(input.byte(at + k)) != html_lower_byte(pat.byte(k)) {
+            return false
+        }
+    }
+    true
+}
+
+// ---------- entity decoding ----------
+
+fn find_semi(s: str, from: u64) -> u64 {
+    let i = from
+    let limit = from + 32
+    while i < s.len() && i < limit {
+        let b = s.byte(i)
+        if b == ';' {
+            return i
+        }
+        if html_is_space(b) || b == '&' || b == '<' {
+            return 0
+        }
+        i += 1
+    }
+    0
+}
+
+fn parse_dec(v: str) -> Option<u64> {
+    if v.len() == 0 || v.len() > 8 {
+        return .None
+    }
+    let n: u64 = 0
+    for i in 0..v.len() {
+        let b = v.byte(i)
+        if b < '0' || b > '9' {
+            return .None
+        }
+        n = n * 10 + (b - '0').to_u64()
+    }
+    .Some(n)
+}
+
+fn parse_hex(v: str) -> Option<u64> {
+    if v.len() == 0 || v.len() > 6 {
+        return .None
+    }
+    let n: u64 = 0
+    for i in 0..v.len() {
+        let b = v.byte(i)
+        let d: u64 = 0
+        if b >= '0' && b <= '9' {
+            d = (b - '0').to_u64()
+        } else if b >= 'a' && b <= 'f' {
+            d = (b - 'a').to_u64() + 10
+        } else if b >= 'A' && b <= 'F' {
+            d = (b - 'A').to_u64() + 10
+        } else {
+            return .None
+        }
+        n = n * 16 + d
+    }
+    .Some(n)
+}
+
+fn entity_codepoint(ent: str) -> Option<u64> {
+    if ent == "amp" { return .Some(38) }
+    if ent == "lt" { return .Some(60) }
+    if ent == "gt" { return .Some(62) }
+    if ent == "quot" { return .Some(34) }
+    if ent == "apos" { return .Some(39) }
+    if ent == "nbsp" { return .Some(160) }
+    if ent == "middot" { return .Some(183) }
+    if ent == "mdash" { return .Some(8212) }
+    if ent == "ndash" { return .Some(8211) }
+    if ent == "hellip" { return .Some(8230) }
+    if ent == "copy" { return .Some(169) }
+    if ent == "reg" { return .Some(174) }
+    if ent == "trade" { return .Some(8482) }
+    if ent == "laquo" { return .Some(171) }
+    if ent == "raquo" { return .Some(187) }
+    if ent == "ldquo" { return .Some(8220) }
+    if ent == "rdquo" { return .Some(8221) }
+    if ent == "lsquo" { return .Some(8216) }
+    if ent == "rsquo" { return .Some(8217) }
+    if ent == "deg" { return .Some(176) }
+    if ent == "euro" { return .Some(8364) }
+    if ent == "pound" { return .Some(163) }
+    if ent == "yen" { return .Some(165) }
+    if ent == "cent" { return .Some(162) }
+    if ent == "times" { return .Some(215) }
+    if ent == "divide" { return .Some(247) }
+    if ent == "bull" { return .Some(8226) }
+    if ent == "sect" { return .Some(167) }
+    if ent == "para" { return .Some(182) }
+    if ent == "plusmn" { return .Some(177) }
+    if ent == "frac12" { return .Some(189) }
+    if ent == "frac14" { return .Some(188) }
+    if ent == "frac34" { return .Some(190) }
+    if ent == "sup2" { return .Some(178) }
+    if ent == "sup3" { return .Some(179) }
+    if ent == "micro" { return .Some(181) }
+    if ent == "dagger" { return .Some(8224) }
+    if ent == "iexcl" { return .Some(161) }
+    if ent == "iquest" { return .Some(191) }
+    if ent == "aacute" { return .Some(225) }
+    if ent == "eacute" { return .Some(233) }
+    if ent == "iacute" { return .Some(237) }
+    if ent == "oacute" { return .Some(243) }
+    if ent == "uacute" { return .Some(250) }
+    if ent == "ntilde" { return .Some(241) }
+    if ent == "uuml" { return .Some(252) }
+    if ent == "Aacute" { return .Some(193) }
+    if ent == "Eacute" { return .Some(201) }
+    if ent == "Iacute" { return .Some(205) }
+    if ent == "Oacute" { return .Some(211) }
+    if ent == "Uacute" { return .Some(218) }
+    if ent == "Ntilde" { return .Some(209) }
+    if ent == "Uuml" { return .Some(220) }
+    if ent.len() > 1 && ent.byte(0) == '#' {
+        if ent.byte(1) == 'x' || ent.byte(1) == 'X' {
+            return parse_hex(ent[2..])
+        }
+        return parse_dec(ent[1..])
+    }
+    .None
+}
+
+fn push_codepoint(mut out: std.bytes.Bytes, cp: u64) {
+    let c = cp
+    // U+0000, surrogates and out-of-range values become U+FFFD.
+    if c == 0 || c > 0x10FFFF || (c >= 0xD800 && c <= 0xDFFF) {
+        c = 65533
+    }
+    if c < 0x80 {
+        out.push_byte(c.to_u8())
+    } else if c < 0x800 {
+        out.push_byte((0xC0 | (c >> 6)).to_u8())
+        out.push_byte((0x80 | (c & 0x3F)).to_u8())
+    } else if c < 0x10000 {
+        out.push_byte((0xE0 | (c >> 12)).to_u8())
+        out.push_byte((0x80 | ((c >> 6) & 0x3F)).to_u8())
+        out.push_byte((0x80 | (c & 0x3F)).to_u8())
+    } else {
+        out.push_byte((0xF0 | (c >> 18)).to_u8())
+        out.push_byte((0x80 | ((c >> 12) & 0x3F)).to_u8())
+        out.push_byte((0x80 | ((c >> 6) & 0x3F)).to_u8())
+        out.push_byte((0x80 | (c & 0x3F)).to_u8())
+    }
+}
+
+fn decode_entities(s: str) -> str from {} {
+    let out = std.bytes.Bytes.new()
+    let i = 0
+    while i < s.len() {
+        let b = s.byte(i)
+        if b == '&' {
+            let semi = find_semi(s, i + 1)
+            if semi > i + 1 {
+                let cp = entity_codepoint(s[i + 1..semi])
+                if cp is .Some(v) {
+                    push_codepoint(mut out, v)
+                    i = semi + 1
+                } else {
+                    out.push_byte(b)
+                    i += 1
+                }
+            } else {
+                out.push_byte(b)
+                i += 1
+            }
+        } else {
+            out.push_byte(b)
+            i += 1
+        }
+    }
+    out.to_str() ?? ""
+}
+
+// ---------- element classification ----------
+
+fn is_void(name: str) -> bool {
+    name == "area" || name == "base" || name == "basefont" || name == "bgsound"
+        || name == "br" || name == "col" || name == "embed" || name == "frame"
+        || name == "hr" || name == "img" || name == "input" || name == "keygen"
+        || name == "link" || name == "meta" || name == "param" || name == "source"
+        || name == "track" || name == "wbr"
+}
+
+fn is_heading(name: str) -> bool {
+    name == "h1" || name == "h2" || name == "h3" || name == "h4" || name == "h5" || name == "h6"
+}
+
+fn is_rawtext(name: str) -> bool {
+    name == "script" || name == "style"
+}
+
+fn is_block(name: str) -> bool {
+    name == "address" || name == "article" || name == "aside" || name == "blockquote"
+        || name == "details" || name == "div" || name == "dl" || name == "fieldset"
+        || name == "figcaption" || name == "figure" || name == "footer" || name == "form"
+        || name == "header" || name == "hgroup" || name == "hr" || name == "main"
+        || name == "menu" || name == "nav" || name == "ol" || name == "pre"
+        || name == "section" || name == "table" || name == "ul" || is_heading(name)
+}
+
+fn should_close(top: str, new: str) -> bool {
+    if top == "p" && (is_block(new) || new == "p") {
+        return true
+    }
+    if top == "li" && new == "li" {
+        return true
+    }
+    if (top == "dt" || top == "dd") && (new == "dt" || new == "dd") {
+        return true
+    }
+    if top == "option" && (new == "option" || new == "optgroup") {
+        return true
+    }
+    if top == "optgroup" && new == "optgroup" {
+        return true
+    }
+    if top == "tr" && new == "tr" {
+        return true
+    }
+    if (top == "td" || top == "th") && (new == "td" || new == "th" || new == "tr"
+        || new == "tbody" || new == "thead" || new == "tfoot") {
+        return true
+    }
+    if (top == "thead" || top == "tbody" || top == "tfoot") && (new == "thead"
+        || new == "tbody" || new == "tfoot") {
+        return true
+    }
+    if top == "tr" && (new == "tbody" || new == "thead" || new == "tfoot") {
+        return true
+    }
+    if is_heading(top) && is_heading(new) {
+        return true
+    }
+    false
+}
+
+// ---------- scanning ----------
+
+fn starts_markup(input: str, at: u64) -> bool {
+    if input.byte(at) != '<' || at + 1 >= input.len() {
+        return false
+    }
+    let b = input.byte(at + 1)
+    b == '!' || b == '/' || b == '?' || is_alpha(b)
+}
+
+fn skip_to_gt(input: str, from: u64) -> u64 {
+    let i = from
+    while i < input.len() {
+        if input.byte(i) == '>' {
+            return i + 1
+        }
+        i += 1
+    }
+    input.len()
+}
+
+fn find_raw_end(input: str, from: u64, name: str) -> u64 {
+    let i = from
+    while i + 1 < input.len() {
+        if input.byte(i) == '<' && input.byte(i + 1) == '/' && matches_ignore_case(input, i + 2, name) {
+            return i
+        }
+        i += 1
+    }
+    input.len()
+}
+
+fn has_attr(attrs: Vec<Attr>, name: str) -> bool {
+    for a in attrs {
+        if a.name == name {
+            return true
+        }
+    }
+    false
+}
+
+// Parse attributes from `from` (just after the tag name) up to and including
+// the closing '>'. Returns the position after '>' and whether the tag ended
+// with a self-closing solidus.
+fn parse_attrs(input: str, from: u64, mut attrs: Vec<Attr>) -> (u64, bool) {
+    let pos = from
+    let slash = false
+    while pos < input.len() {
+        while pos < input.len() && html_is_space(input.byte(pos)) {
+            pos += 1
+        }
+        if pos >= input.len() {
+            break
+        }
+        let b = input.byte(pos)
+        if b == '>' {
+            return (pos + 1, slash)
+        }
+        if b == '/' {
+            slash = true
+            pos += 1
+            continue
+        }
+        slash = false
+        let ns = pos
+        while pos < input.len() {
+            let c = input.byte(pos)
+            if html_is_space(c) || c == '=' || c == '>' || c == '/' {
+                break
+            }
+            pos += 1
+        }
+        let name = html_ascii_lower(input[ns..pos])
+        while pos < input.len() && html_is_space(input.byte(pos)) {
+            pos += 1
+        }
+        let value = ""
+        if pos < input.len() && input.byte(pos) == '=' {
+            pos += 1
+            while pos < input.len() && html_is_space(input.byte(pos)) {
+                pos += 1
+            }
+            if pos < input.len() {
+                let q = input.byte(pos)
+                if q == '"' || q == '\'' {
+                    pos += 1
+                    let vs = pos
+                    while pos < input.len() && input.byte(pos) != q {
+                        pos += 1
+                    }
+                    value = decode_entities(input[vs..pos])
+                    if pos < input.len() {
+                        pos += 1
+                    }
+                } else {
+                    let vs = pos
+                    while pos < input.len() {
+                        let c = input.byte(pos)
+                        if html_is_space(c) || c == '>' {
+                            break
+                        }
+                        pos += 1
+                    }
+                    value = decode_entities(input[vs..pos])
+                }
+            }
+        }
+        if name.len() > 0 && !has_attr(attrs, name) {
+            attrs.push(Attr { name, value })
+        }
+    }
+    (pos, slash)
+}
+
+// The frozen dom.blood copy predates the current compiler's move checking on
+// its mutators, so this package uses dom_local.blood (same interface, with
+// `.clone()` fixes) and builds nodes through the ordinary DOM API.
+fn apply_attrs(mut d: Dom, id: u64, attrs: Vec<Attr>) {
+    for a in attrs {
+        Dom.set_attr(mut d, id, a.name.clone(), a.value.clone())
+    }
+}
+
+// Close the nearest open element named `name`, popping everything above it.
+// An end tag with no matching open element is ignored.
+fn close_element(name: str, mut stack: Vec<u64>, mut tags: Vec<str>) {
+    let i = tags.len()
+    while i > 1 {
+        i -= 1
+        if tags[i] == name {
+            while stack.len() > i {
+                let _ = stack.pop() ?? 0
+                let _ = tags.pop() ?? ""
+            }
+            return
+        }
+    }
+}
+
+// ---------- parser ----------
+
+pub fn parse(input: str) -> Dom {
+    let d = Dom.new()
+    let doc = Dom.add(mut d, .Document, "", NO_PARENT)
+    let stack: Vec<u64> = [doc]
+    let tags: Vec<str> = [""]
+    let pos = 0
+    while pos < input.len() {
+        if starts_markup(input, pos) {
+            let b1 = input.byte(pos + 1)
+            if b1 == '!' {
+                if pos + 3 < input.len() && input.byte(pos + 2) == '-' && input.byte(pos + 3) == '-' {
+                    // Comment: skip through "-->".
+                    let i = pos + 4
+                    let done = false
+                    while i + 2 < input.len() {
+                        if input.byte(i) == '-' && input.byte(i + 1) == '-' && input.byte(i + 2) == '>' {
+                            pos = i + 3
+                            done = true
+                            break
+                        }
+                        i += 1
+                    }
+                    if !done {
+                        pos = input.len()
+                    }
+                } else {
+                    // Doctype or other declaration: skip to '>'.
+                    pos = skip_to_gt(input, pos + 2)
+                }
+            } else if b1 == '?' {
+                pos = skip_to_gt(input, pos + 2)
+            } else if b1 == '/' {
+                let q = pos + 2
+                let ns = q
+                while q < input.len() && is_name_byte(input.byte(q)) {
+                    q += 1
+                }
+                let name = html_ascii_lower(input[ns..q])
+                pos = skip_to_gt(input, q)
+                if name.len() > 0 {
+                    close_element(name, mut stack, mut tags)
+                }
+            } else {
+                let q = pos + 1
+                let ns = q
+                while q < input.len() && is_name_byte(input.byte(q)) {
+                    q += 1
+                }
+                let name = html_ascii_lower(input[ns..q])
+                let attrs: Vec<Attr> = []
+                let res = parse_attrs(input, q, mut attrs)
+                let after = res.0
+                let self_closing = res.1
+                if name.len() == 0 {
+                    pos = after
+                } else if is_rawtext(name) && !self_closing {
+                    let parent = stack[stack.len() - 1]
+                    let cend = find_raw_end(input, after, name)
+                    let id = Dom.add(mut d, .Element, name, parent)
+                    apply_attrs(mut d, id, attrs)
+                    if cend > after {
+                        Dom.add_text(mut d, input[after..cend].clone(), id)
+                    }
+                    pos = if cend >= input.len() { input.len() } else { skip_to_gt(input, cend) }
+                } else {
+                    let void = is_void(name)
+                    while stack.len() > 1 && should_close(tags[tags.len() - 1], name) {
+                        let _ = stack.pop() ?? 0
+                        let _ = tags.pop() ?? ""
+                    }
+                    let parent = stack[stack.len() - 1]
+                    let id = Dom.add(mut d, .Element, name, parent)
+                    apply_attrs(mut d, id, attrs)
+                    if !self_closing && !void {
+                        stack.push(id)
+                        tags.push(Dom.tag(d, id))
+                    }
+                    pos = after
+                }
+            }
+        } else {
+            // Text run: every '<' that does not start markup is plain text.
+            let start = pos
+            let p = pos
+            while p < input.len() {
+                if input.byte(p) == '<' && starts_markup(input, p) {
+                    break
+                }
+                p += 1
+            }
+            let text = decode_entities(input[start..p])
+            if text.len() > 0 {
+                let parent = stack[stack.len() - 1]
+                Dom.add_text(mut d, text, parent)
+            }
+            pos = p
+        }
+    }
+    d
+}

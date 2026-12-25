@@ -1,0 +1,519 @@
+namespace js
+
+// Hand-written lexer for the JavaScript subset: numbers, strings with simple
+// escapes, identifiers, punctuation and the common multi-character operators.
+
+@derive(Copy, Eq, Show)
+pub enum TokenKind {
+    Number,
+    Str,
+    Ident,
+    LParen,
+    RParen,
+    LBrace,
+    RBrace,
+    LBracket,
+    RBracket,
+    Comma,
+    Dot,
+    Semicolon,
+    Colon,
+    Question,
+    QuestionDot,
+    QuestionQuestion,
+    Plus,
+    Minus,
+    Star,
+    Slash,
+    Percent,
+    Assign,
+    EqEq,
+    NotEq,
+    EqEqEq,
+    NotEqEq,
+    Lt,
+    Le,
+    Gt,
+    Ge,
+    AndAnd,
+    OrOr,
+    Bang,
+    PlusPlus,
+    MinusMinus,
+    PlusAssign,
+    MinusAssign,
+    StarAssign,
+    SlashAssign,
+    PercentAssign,
+    OrAssign,
+    AndAssign,
+    NullishAssign,
+    Arrow,
+    Template,
+    Regex,
+    Eof,
+}
+
+pub struct Token {
+    pub kind: TokenKind,
+    pub text: str,
+    pub num: f64,
+    // Regex literals keep their flags here; every other token leaves it empty.
+    pub flags: str = "",
+}
+
+struct Lexer {
+    src: str,
+    pos: u64,
+    // Previous significant token, used to tell `/` division from a regex.
+    prev_kind: TokenKind,
+    prev_word: str,
+}
+
+pub fn tokenize(src: str) -> Vec<Token> {
+    let l = Lexer { src: src.clone(), pos: 0, prev_kind: .Eof, prev_word: "" }
+    let out: Vec<Token> = []
+    while true {
+        let t = l.token()
+        let done = t.kind == .Eof
+        out.push(t)
+        if done {
+            break
+        }
+    }
+    out
+}
+
+fn byte_at(src: str, i: u64) -> u8 {
+    if i < src.len() {
+        src.byte(i)
+    } else {
+        0
+    }
+}
+
+// Owned one-character slice starting at a byte boundary.
+fn char_at(src: str, i: u64) -> str {
+    if i >= src.len() {
+        return ""
+    }
+    let end = i + 1
+    while end < src.len() && !src.is_char_boundary(end) {
+        end += 1
+    }
+    let piece: str = src[i..end].clone()
+    piece
+}
+
+fn is_space(b: u8) -> bool {
+    // Tab, LF, VT, FF, CR and space are ECMAScript WhiteSpace/LineTerminator.
+    b == 32 || b == 9 || b == 10 || b == 11 || b == 12 || b == 13
+}
+
+fn is_digit(b: u8) -> bool {
+    b >= 48 && b <= 57
+}
+
+fn is_ident_start(b: u8) -> bool {
+    (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || b == 95 || b == 36
+}
+
+fn is_ident_part(b: u8) -> bool {
+    is_ident_start(b) || is_digit(b)
+}
+
+fn Lexer.skip_space(mut l: Lexer) {
+    while l.pos < l.src.len() {
+        let b = l.src.byte(l.pos)
+        if is_space(b) {
+            l.pos += 1
+        } else if b == 194 && byte_at(l.src, l.pos + 1) == 160 {
+            // U+00A0 NO-BREAK SPACE
+            l.pos += 2
+        } else if b == 226 && byte_at(l.src, l.pos + 1) == 128 && (byte_at(l.src, l.pos + 2) == 168 || byte_at(l.src, l.pos + 2) == 169) {
+            // U+2028 LINE SEPARATOR / U+2029 PARAGRAPH SEPARATOR
+            l.pos += 3
+        } else if b == 239 && byte_at(l.src, l.pos + 1) == 187 && byte_at(l.src, l.pos + 2) == 191 {
+            // U+FEFF ZERO WIDTH NO-BREAK SPACE (BOM)
+            l.pos += 3
+        } else if b == 47 && byte_at(l.src, l.pos + 1) == 47 {
+            l.pos += 2
+            while l.pos < l.src.len() && l.src.byte(l.pos) != 10 {
+                l.pos += 1
+            }
+        } else if b == 47 && byte_at(l.src, l.pos + 1) == 42 {
+            l.pos += 2
+            while l.pos < l.src.len() {
+                if l.src.byte(l.pos) == 42 && byte_at(l.src, l.pos + 1) == 47 {
+                    l.pos += 2
+                    break
+                }
+                l.pos += 1
+            }
+        } else {
+            break
+        }
+    }
+}
+
+// Wrapper that records the token as the previous one for the regex/division
+// disambiguation, then hands it back.
+fn Lexer.token(mut l: Lexer) -> Token {
+    let t = l.lex_one()
+    l.prev_kind = t.kind
+    if t.kind == .Ident {
+        l.prev_word = t.text.clone()
+    } else {
+        l.prev_word = ""
+    }
+    t
+}
+
+fn Lexer.lex_one(mut l: Lexer) -> Token {
+    l.skip_space()
+    if l.pos >= l.src.len() {
+        return Token { kind: .Eof, text: "", num: 0.0 }
+    }
+    let b = l.src.byte(l.pos)
+    if b == 47 && l.regex_allowed() {
+        return l.lex_regex()
+    }
+    if is_ident_start(b) {
+        return l.lex_ident()
+    }
+    if is_digit(b) || (b == 46 && byte_at(l.src, l.pos + 1) >= 48 && byte_at(l.src, l.pos + 1) <= 57) {
+        // A leading dot is a number only when a digit follows: `.5` is 0.5,
+        // while `a.b` stays a member access.
+        return l.lex_number()
+    }
+    if b == 39 || b == 34 {
+        return l.lex_string(b)
+    }
+    if b == 96 {
+        return l.lex_template()
+    }
+    l.lex_punct()
+}
+
+fn Lexer.lex_ident(mut l: Lexer) -> Token {
+    let start = l.pos
+    while l.pos < l.src.len() && is_ident_part(l.src.byte(l.pos)) {
+        l.pos += 1
+    }
+    let text: str = l.src[start..l.pos].clone()
+    Token { kind: .Ident, text, num: 0.0 }
+}
+
+fn Lexer.lex_number(mut l: Lexer) -> Token {
+    let start = l.pos
+    while l.pos < l.src.len() && is_digit(l.src.byte(l.pos)) {
+        l.pos += 1
+    }
+    if l.pos < l.src.len() && l.src.byte(l.pos) == 46 {
+        l.pos += 1
+        while l.pos < l.src.len() && is_digit(l.src.byte(l.pos)) {
+            l.pos += 1
+        }
+    }
+    // Exponent: 1e9, 1.5E-3.
+    if l.pos < l.src.len() && (l.src.byte(l.pos) == 101 || l.src.byte(l.pos) == 69) {
+        let e = l.pos
+        l.pos += 1
+        if l.pos < l.src.len() && (l.src.byte(l.pos) == 43 || l.src.byte(l.pos) == 45) {
+            l.pos += 1
+        }
+        let digits = l.pos
+        while l.pos < l.src.len() && is_digit(l.src.byte(l.pos)) {
+            l.pos += 1
+        }
+        if l.pos == digits {
+            l.pos = e
+        }
+    }
+    let text: str = l.src[start..l.pos].clone()
+    let num = std.num.parse_f64(text) ?? 0.0
+    Token { kind: .Number, text, num }
+}
+
+fn Lexer.lex_string(mut l: Lexer, quote: u8) -> Token {
+    l.pos += 1
+    let out = ""
+    while l.pos < l.src.len() {
+        let b = l.src.byte(l.pos)
+        if b == quote {
+            l.pos += 1
+            break
+        }
+        if b == 92 {
+            l.pos += 1
+            if l.pos < l.src.len() {
+                let e = l.src.byte(l.pos)
+                if e == 110 {
+                    out.push("\n")
+                    l.pos += 1
+                } else if e == 116 {
+                    out.push("\t")
+                    l.pos += 1
+                } else if e == 114 {
+                    out.push("\r")
+                    l.pos += 1
+                } else if e == 117 || e == 120 {
+                    let n = if e == 117 { 4 } else { 2 }
+                    match hex_value(l.src, l.pos + 1, n) {
+                        .Some(cp) => {
+                            l.pos += 1 + n
+                            let scalar = l.combine_surrogate(cp)
+                            let shown = if is_surrogate(scalar) { 65533 } else { scalar }
+                            out.push(std.text.from_scalar(shown))
+                        },
+                        .None => {
+                            out.push("u")
+                            l.pos += 1
+                        },
+                    }
+                } else {
+                    let c = char_at(l.src, l.pos)
+                    out.push(c)
+                    l.pos += 1
+                }
+            }
+        } else {
+            let c = char_at(l.src, l.pos)
+            let width = c.len()
+            out.push(c)
+            l.pos += width
+        }
+    }
+    Token { kind: .Str, text: out, num: 0.0 }
+}
+
+// After a \uXXXX high surrogate, a following \uXXXX low surrogate combines
+// into one scalar; anything else keeps the single code unit.
+fn Lexer.combine_surrogate(mut l: Lexer, cp: u32) -> u32 {
+    if cp < 55296 || cp > 56319 {
+        return cp
+    }
+    if l.pos + 1 < l.src.len() && l.src.byte(l.pos) == 92 && l.src.byte(l.pos + 1) == 117 {
+        match hex_value(l.src, l.pos + 2, 4) {
+            .Some(lo) => {
+                if lo >= 56320 && lo <= 57343 {
+                    l.pos += 6
+                    return 65536 + ((cp - 55296) << 10) + (lo - 56320)
+                }
+                cp
+            },
+            .None => cp,
+        }
+    } else {
+        cp
+    }
+}
+
+fn is_surrogate(cp: u32) -> bool {
+    cp >= 55296 && cp <= 57343
+}
+
+// Template literals become one token holding the raw text between the
+// backticks; parser_template splits it into chunks and `${...}` expressions.
+// `${` opens a substitution whose braces are balanced while scanning.
+fn Lexer.lex_template(mut l: Lexer) -> Token {
+    l.pos += 1
+    let start = l.pos
+    let depth: u64 = 0
+    while l.pos < l.src.len() {
+        let b = l.src.byte(l.pos)
+        if b == 92 {
+            l.pos += 2
+        } else if depth == 0 && b == 96 {
+            let raw: str = l.src[start..l.pos].clone()
+            l.pos += 1
+            return Token { kind: .Template, text: raw, num: 0.0 }
+        } else if b == 36 && byte_at(l.src, l.pos + 1) == 123 {
+            depth += 1
+            l.pos += 2
+        } else if depth > 0 && b == 123 {
+            depth += 1
+            l.pos += 1
+        } else if depth > 0 && b == 125 {
+            depth -= 1
+            l.pos += 1
+        } else if depth > 0 && (b == 39 || b == 34) {
+            l.pos = skip_quoted(l.src, l.pos, b)
+        } else {
+            l.pos += 1
+        }
+    }
+    let tail: str = l.src[start..l.pos].clone()
+    Token { kind: .Template, text: tail, num: 0.0 }
+}
+
+// Byte index just past the quoted string starting at `at` (quote excluded).
+fn skip_quoted(src: str, at: u64, quote: u8) -> u64 {
+    let i = at + 1
+    while i < src.len() {
+        let b = src.byte(i)
+        if b == 92 {
+            i += 2
+        } else if b == quote {
+            return i + 1
+        } else {
+            i += 1
+        }
+    }
+    src.len()
+}
+
+// Punctuation with maximal munch. Returns the token kind and how many bytes it
+// consumed via assignment to the lexer position.
+fn Lexer.lex_punct(mut l: Lexer) -> Token {
+    let b = l.src.byte(l.pos)
+    let nb = byte_at(l.src, l.pos + 1)
+    let nnb = byte_at(l.src, l.pos + 2)
+    let kind: TokenKind = .Eof
+    let width: u64 = 1
+    if b == 61 {
+        if nb == 61 {
+            if nnb == 61 {
+                kind = .EqEqEq
+                width = 3
+            } else {
+                kind = .EqEq
+                width = 2
+            }
+        } else if nb == 62 {
+            kind = .Arrow
+            width = 2
+        } else {
+            kind = .Assign
+        }
+    } else if b == 33 {
+        if nb == 61 {
+            if nnb == 61 {
+                kind = .NotEqEq
+                width = 3
+            } else {
+                kind = .NotEq
+                width = 2
+            }
+        } else {
+            kind = .Bang
+        }
+    } else if b == 60 {
+        if nb == 61 {
+            kind = .Le
+            width = 2
+        } else {
+            kind = .Lt
+        }
+    } else if b == 62 {
+        if nb == 61 {
+            kind = .Ge
+            width = 2
+        } else {
+            kind = .Gt
+        }
+    } else if b == 38 {
+        if nb == 38 {
+            if nnb == 61 {
+                kind = .AndAssign
+                width = 3
+            } else {
+                kind = .AndAnd
+                width = 2
+            }
+        }
+    } else if b == 124 {
+        if nb == 124 {
+            if nnb == 61 {
+                kind = .OrAssign
+                width = 3
+            } else {
+                kind = .OrOr
+                width = 2
+            }
+        }
+    } else if b == 43 {
+        if nb == 43 {
+            kind = .PlusPlus
+            width = 2
+        } else if nb == 61 {
+            kind = .PlusAssign
+            width = 2
+        } else {
+            kind = .Plus
+        }
+    } else if b == 45 {
+        if nb == 45 {
+            kind = .MinusMinus
+            width = 2
+        } else if nb == 61 {
+            kind = .MinusAssign
+            width = 2
+        } else {
+            kind = .Minus
+        }
+    } else if b == 42 {
+        if nb == 61 {
+            kind = .StarAssign
+            width = 2
+        } else {
+            kind = .Star
+        }
+    } else if b == 47 {
+        if nb == 61 {
+            kind = .SlashAssign
+            width = 2
+        } else {
+            kind = .Slash
+        }
+    } else if b == 37 {
+        if nb == 61 {
+            kind = .PercentAssign
+            width = 2
+        } else {
+            kind = .Percent
+        }
+    } else if b == 40 {
+        kind = .LParen
+    } else if b == 41 {
+        kind = .RParen
+    } else if b == 123 {
+        kind = .LBrace
+    } else if b == 125 {
+        kind = .RBrace
+    } else if b == 91 {
+        kind = .LBracket
+    } else if b == 93 {
+        kind = .RBracket
+    } else if b == 44 {
+        kind = .Comma
+    } else if b == 46 {
+        kind = .Dot
+    } else if b == 59 {
+        kind = .Semicolon
+    } else if b == 58 {
+        kind = .Colon
+    } else if b == 63 {
+        if nb == 46 {
+            // `?.` but not before a digit: `a ? .5 : b` stays a ternary.
+            if nnb >= 48 && nnb <= 57 {
+                kind = .Question
+            } else {
+                kind = .QuestionDot
+                width = 2
+            }
+        } else if nb == 63 {
+            if nnb == 61 {
+                kind = .NullishAssign
+                width = 3
+            } else {
+                kind = .QuestionQuestion
+                width = 2
+            }
+        } else {
+            kind = .Question
+        }
+    }
+    l.pos += width
+    Token { kind, text: "", num: 0.0 }
+}

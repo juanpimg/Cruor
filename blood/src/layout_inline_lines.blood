@@ -1,0 +1,332 @@
+namespace cruor
+
+// Line assembly and extent settlement for inline layout.
+// Split from layout_inline.blood to stay under the size cap.
+
+fn empty_extents(n: u64) -> Vec<GroupExtent> {
+    let v: Vec<GroupExtent> = []
+    for _ in 0..n {
+        v.push(GroupExtent { seen: false, node: 0xFFFFFFFFFFFFFFFF, min_x: 0, max_x: 0, min_y: 0, max_y: 0, ids: [] })
+    }
+    v
+}
+
+// Turns the extents recorded for one line into inline element boxes and moves
+// their text runs under them. `shift` is the alignment offset of the line.
+fn finish_line(mut l: Layout, parent_box: u64, groups: Vec<Style>, extents: Vec<GroupExtent>, shift: u64) {
+    for gi in 0..extents.len() {
+        let e = extents[gi]
+        if !e.seen { continue }
+        let st = groups[gi]
+        let gx = e.min_x + shift - st.padding.left - st.border.left
+        let gy = if e.min_y > st.padding.top { e.min_y - st.padding.top } else { 0 }
+        let gw = (e.max_x - e.min_x) + st.padding.horizontal() + st.border.horizontal()
+        let gh = (e.max_y - e.min_y) + st.padding.vertical() + st.border.vertical()
+        let id = add_box(mut l, e.node, false, gx, gy, gw, gh, st, "")
+        l.boxes[id].inline_box = true
+        let ids = e.ids.clone()
+        let old = l.boxes[parent_box].children.clone()
+        let new_children: Vec<u64> = []
+        let inserted = false
+        for c in old {
+            if ids.contains(c) {
+                if !inserted {
+                    new_children.push(id)
+                    inserted = true
+                }
+            } else {
+                new_children.push(c)
+            }
+        }
+        l.boxes[parent_box].children = new_children
+        l.boxes[id].children = ids
+    }
+}
+
+fn align_shift(align: TextAlign, max_w: u64, line_w: u64) -> u64 {
+    if line_w >= max_w {
+        0
+    } else if align == .Center {
+        (max_w - line_w) / 2
+    } else if align == .Right {
+        max_w - line_w
+    } else {
+        0
+    }
+}
+
+// Grows a finished line to contain runs raised or lowered by `dy` (sup/sub):
+// boxes placed above the line top are pushed down together, and the height
+// covers both the raise and the lower. Returns the height the line occupies.
+fn settle_line(mut l: Layout, line_start: u64, over: u64, line_h: u64, bottom: u64) -> u64 {
+    if over > 0 {
+        let idx = line_start
+        while idx < l.boxes.len() {
+            l.boxes[idx].y += over
+            idx += 1
+        }
+    }
+    let h = if bottom > line_h { bottom } else { line_h }
+    over + h
+}
+
+// Ends a line: shifts raised boxes down (settle_line) and advances y by the
+// line height in 1/100 px. Chrome keeps fractional line boxes (a 26.4 px
+// pitch), so the remainder carries to the next line instead of being
+// truncated away on every line.
+fn end_line(mut l: Layout, line_start: u64, over: u64, h_fp: u64, bottom: u64, y: u64, rem: u64) -> (u64, u64) {
+    let _ = settle_line(mut l, line_start, over, (h_fp + 99) / 100, bottom)
+    let bottom_fp = bottom * 100
+    let line_fp = if bottom_fp > h_fp { bottom_fp } else { h_fp }
+    let total = rem + over * 100 + line_fp
+    (y + total / 100, total % 100)
+}
+
+fn layout_lines(mut l: Layout, d: Dom, styles: Vec<Style>, parent_box: u64, tokens: Vec<Token>, groups: Vec<Style>, x: u64, mut y: u64, max_w: u64, align: TextAlign, no_wrap: bool) -> u64 {
+    let limit = if no_wrap { 0xFFFFFFFFFFFFFFFF } else if max_w == 0 { 1 } else { max_w }
+    let line_start = l.boxes.len()
+    let cur_x = x
+    let line_h: u64 = 0
+    let line_h_fp: u64 = 0
+    let y_rem: u64 = 0
+    // Fraction of the pen position, in 1/1024 px (see text_width_exact).
+    let rem: i64 = 0
+    // The per-glyph rounded pen: wrap decisions keep Chrome's line breaks
+    // stable while boxes are placed on the exact pen above.
+    let wrap_x = x
+    let line_over: u64 = 0
+    let line_bottom: u64 = 0
+    let extents = empty_extents(groups.len())
+    let cur_group: u64 = 0
+    let n = tokens.len()
+    for ti in 0..n {
+        let t_text = tokens[ti].text.clone()
+        let t_style = tokens[ti].style
+        let t_group = tokens[ti].group
+        let t_dy = tokens[ti].dy
+        let t_extra = tokens[ti].extra
+        let t_atom = tokens[ti].atom
+        let t_node = tokens[ti].node
+        let h = t_style.line_h()
+        let h_fp = t_style.line_h_fp()
+        if t_text == "\n" {
+            if cur_group > 0 {
+                cur_x += groups[cur_group].padding.right + groups[cur_group].border.right
+            }
+            let shift = align_shift(align, limit, cur_x - x)
+            let end = l.boxes.len()
+            for idx in line_start..end {
+                l.boxes[idx].x += shift
+            }
+            finish_line(mut l, parent_box, groups, extents, shift)
+            let (ny, nr) = end_line(mut l, line_start, line_over, if line_h_fp > 0 { line_h_fp } else { h_fp }, line_bottom, y, y_rem)
+            y = ny
+            y_rem = nr
+            rem = 0
+            wrap_x = x
+cur_x = x
+            line_h = 0
+            line_h_fp = 0
+            line_over = 0
+            line_bottom = 0
+            line_start = l.boxes.len()
+            extents = empty_extents(groups.len())
+            cur_group = 0
+            continue
+        }
+        if t_atom != NO_BOX {
+            if d.kind(t_atom) == .Element && d.tag(t_atom) == "img" {
+                let ist = Style.resolve(styles[t_atom], max_w)
+                let natural = image_atom_outer(l, d, t_atom, ist)
+                if !no_wrap && wrap_x > x && wrap_x + natural > x + limit {
+                    if cur_group > 0 {
+                        cur_x += groups[cur_group].padding.right + groups[cur_group].border.right
+                    }
+                    let shift = align_shift(align, limit, cur_x - x)
+                    let end = l.boxes.len()
+                    for idx in line_start..end {
+                        l.boxes[idx].x += shift
+                    }
+                    finish_line(mut l, parent_box, groups, extents, shift)
+                    let (ny, nr) = end_line(mut l, line_start, line_over, line_h_fp, line_bottom, y, y_rem)
+                    y = ny
+                    y_rem = nr
+                    rem = 0
+                    wrap_x = x
+cur_x = x
+                    line_h = 0
+                    line_h_fp = 0
+                    line_over = 0
+                    line_bottom = 0
+                    line_start = l.boxes.len()
+                    extents = empty_extents(groups.len())
+                    cur_group = 0
+                }
+                let avail2 = if no_wrap { 1000000 } else if x + limit > cur_x { x + limit - cur_x } else { 1 }
+                let (iw, ih) = layout_image_atom(mut l, d, t_atom, parent_box, cur_x, y, avail2, ist)
+                cur_x += iw
+                wrap_x += iw
+                if ih > line_h { line_h = ih }
+                if ih * 100 > line_h_fp { line_h_fp = ih * 100 }
+                continue
+            }
+            let avail = if no_wrap { 1000000 } else if x + limit > cur_x { x + limit - cur_x } else { 1 }
+            let ast = Style.resolve(styles[t_atom], avail)
+            let outer = inline_block_width(d, styles, t_atom, avail, l.res)
+            if !no_wrap && wrap_x > x && wrap_x + outer > x + limit {
+                if cur_group > 0 {
+                    cur_x += groups[cur_group].padding.right + groups[cur_group].border.right
+                }
+                let shift = align_shift(align, limit, cur_x - x)
+                let end = l.boxes.len()
+                for idx in line_start..end {
+                    l.boxes[idx].x += shift
+                }
+                finish_line(mut l, parent_box, groups, extents, shift)
+                let (ny, nr) = end_line(mut l, line_start, line_over, line_h_fp, line_bottom, y, y_rem)
+                y = ny
+                y_rem = nr
+                rem = 0
+                wrap_x = x
+cur_x = x
+                line_h = 0
+                line_h_fp = 0
+                line_over = 0
+                line_bottom = 0
+                line_start = l.boxes.len()
+                extents = empty_extents(groups.len())
+                cur_group = 0
+            }
+            let avail2 = if no_wrap { 1000000 } else if x + limit > cur_x { x + limit - cur_x } else { 1 }
+            let target = inline_block_target(d, styles, t_atom, avail2, l.res)
+            let before = l.boxes.len()
+            let abs_pending: Vec<AbsoluteItem> = []
+            layout_node(mut l, d, styles, t_atom, parent_box, cur_x, y + ast.margin.top, target, mut abs_pending, parent_box, 0)
+            let iw: u64 = 0
+            let ih: u64 = 0
+            let k = before
+            while k < l.boxes.len() {
+                if l.boxes[k].node == t_atom && l.boxes[k].block {
+                    iw = l.boxes[k].width
+                    ih = l.boxes[k].height
+                }
+                k += 1
+            }
+            cur_x += iw + ast.margin.horizontal()
+            wrap_x += iw + ast.margin.horizontal()
+            if ih + ast.margin.vertical() > line_h { line_h = ih + ast.margin.vertical() }
+            if (ih + ast.margin.vertical()) * 100 > line_h_fp { line_h_fp = (ih + ast.margin.vertical()) * 100 }
+            continue
+        }
+        let w = run_width(t_text, t_style) + t_extra
+        let collapsing = t_style.white_space == .Normal
+        if collapsing && t_text == " " && wrap_x == x {
+            continue
+        }
+        // A space that ends the run (or precedes a hard break) is not painted.
+        if collapsing && t_text == " " && (ti + 1 == n || tokens[ti + 1].text == "\n") {
+            continue
+        }
+        if !no_wrap && collapsing && t_text.len() > 0 && wrap_x + w > x + limit && wrap_x > x {
+            if cur_group > 0 {
+                cur_x += groups[cur_group].padding.right + groups[cur_group].border.right
+            }
+            let shift = align_shift(align, limit, cur_x - x)
+            let end = l.boxes.len()
+            for idx in line_start..end {
+                l.boxes[idx].x += shift
+            }
+            finish_line(mut l, parent_box, groups, extents, shift)
+            let (ny, nr) = end_line(mut l, line_start, line_over, line_h_fp, line_bottom, y, y_rem)
+            y = ny
+            y_rem = nr
+            rem = 0
+            wrap_x = x
+cur_x = x
+            line_h = 0
+            line_h_fp = 0
+            line_over = 0
+            line_bottom = 0
+            line_start = l.boxes.len()
+            extents = empty_extents(groups.len())
+            cur_group = 0
+            if t_text == " " {
+                continue
+            }
+        }
+        if t_group != cur_group {
+            if cur_group > 0 {
+                cur_x += groups[cur_group].padding.right + groups[cur_group].border.right
+                wrap_x += groups[cur_group].padding.right + groups[cur_group].border.right
+            }
+            if t_group > 0 {
+                cur_x += groups[t_group].padding.left + groups[t_group].border.left
+                wrap_x += groups[t_group].padding.left + groups[t_group].border.left
+                if !extents[t_group].seen {
+                    extents[t_group].min_x = cur_x
+                }
+            }
+            cur_group = t_group
+        }
+        if t_text.len() == 0 {
+            // Pure margin advance.
+            cur_x += w
+            wrap_x += w
+            continue
+        }
+        // Exact pen: carry the fraction of the advance sum so this run starts
+        // where Chrome's fractional layout puts it, instead of on the drift
+        // of rounding every glyph advance separately.
+        let extra_i = spacing_extra(t_text, t_style) + t_extra.to_i64()
+        let exact = text_width_exact(t_text, t_style.font_size, t_style.font_family, t_style.bold)
+        let start_fp = cur_x.to_i64() * 1024 + rem
+        let end_fp = start_fp + exact.to_i64() + extra_i * 1024
+        let start = if start_fp > 0 { ((start_fp + 512) / 1024).to_u64() } else { 0 }
+        let end = if end_fp > 0 { ((end_fp + 512) / 1024).to_u64() } else { 0 }
+        rem = end_fp - end.to_i64() * 1024
+        let ty_i = y.to_i64() + t_dy
+        let ty = if ty_i < 0 { 0 } else { ty_i.to_u64() }
+        // Raised runs (sup) extend the line above its top; lowered ones (sub)
+        // below its bottom. Both are settled when the line ends.
+        if t_dy < 0 {
+            let over = (0 - t_dy).to_u64()
+            if over > line_over { line_over = over }
+        } else if t_dy > 0 {
+            let bottom = t_dy.to_u64() + h
+            if bottom > line_bottom { line_bottom = bottom }
+        }
+        let id = add_box(mut l, t_node, false, start, ty, w, h, t_style, t_text)
+        add_child(mut l, parent_box, id)
+        if t_group > 0 {
+            if !extents[t_group].seen {
+                extents[t_group].seen = true
+                extents[t_group].min_y = ty
+                extents[t_group].max_y = ty + h
+            } else {
+                if ty < extents[t_group].min_y { extents[t_group].min_y = ty }
+                if ty + h > extents[t_group].max_y { extents[t_group].max_y = ty + h }
+            }
+            extents[t_group].max_x = start + w
+            extents[t_group].ids.push(id)
+        }
+        cur_x = end
+        wrap_x += w
+        if h > line_h {
+            line_h = h
+        }
+        if h_fp > line_h_fp {
+            line_h_fp = h_fp
+        }
+    }
+    if cur_group > 0 {
+        cur_x += groups[cur_group].padding.right + groups[cur_group].border.right
+    }
+    let end = l.boxes.len()
+    let shift = align_shift(align, limit, cur_x - x)
+    for idx in line_start..end {
+        l.boxes[idx].x += shift
+    }
+    finish_line(mut l, parent_box, groups, extents, shift)
+    let (ny, _) = end_line(mut l, line_start, line_over, line_h_fp, line_bottom, y, y_rem)
+    ny
+}

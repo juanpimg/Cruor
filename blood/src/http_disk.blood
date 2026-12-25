@@ -1,0 +1,318 @@
+namespace cruor
+
+// WS-7.2 disk persistence for the HTTP response cache (RFC 9111) and the
+// cookie jar (RFC 6265).
+//
+// Format: one TSV line per entry. Every text field is hex-encoded so no tab,
+// newline or separator inside a URL, validator or cookie value can corrupt a
+// row; `expires_at` is hex-encoded as well.
+//
+//   cache: url_hex \t etag_hex \t last_modified_hex \t stored_at \t max_age
+//          \t no_store(0|1) \t no_cache(0|1) \t body_hex
+//   jar:   name_hex \t value_hex \t domain_hex \t path_hex
+//          \t secure(0|1) \t http_only(0|1) \t expires_at_hex
+//
+// Security (W1, audit R2 #16): paths are anchored to `$HOME/.cruor-data` when
+// Env is available (falling back to the CWD-relative `.cruor-data`), symlinks
+// on the data directory are rejected via lstat, and reads are size-capped at
+// 8 MiB. Both files are bounded by DISK_MAX_BYTES on write.
+//
+// LIMITATION: `std.sys.Fs` has no `rename` or `remove` operation (verified by
+// grep across src/), so an atomic temp-file + rename write is not expressible
+// in Blood. `disk_write` therefore truncates in place; a crash mid-write may
+// leave a partial final line, which the TSV decoders ignore. True atomic
+// persistence requires adding `Fs.rename` to the Blood standard library.
+
+pub const DISK_MAX_BYTES: u64 = 2_097_152
+pub const DISK_READ_MAX_BYTES: u64 = 8_388_608
+pub const DISK_MAX_BODY_BYTES: u64 = 524_288
+pub const DISK_MAX_CACHE_ENTRIES: u64 = 64
+pub const DISK_MAX_JAR_ENTRIES: u64 = 180
+
+/// Default app data directory name, relative to the current working directory.
+/// Used as a fallback when `$HOME` is unavailable.
+pub fn disk_app_dir() -> str {
+    ".cruor-data".clone()
+}
+
+/// Anchors persistent state to the user's home directory (`$HOME/.cruor-data`)
+/// so session cookies planted in an arbitrary CWD cannot be picked up.
+/// Falls back to the CWD-relative `.cruor-data` when Env is unavailable.
+pub fn disk_user_app_dir() -> str needs { std.sys.Env } {
+    let home = (std.sys.Env.var("HOME") ?? "").trim().clone()
+    let dir = if home.len() > 0 && home.len() <= 128 && home.starts_with("/") {
+        cruor.join_path(home, disk_app_dir())
+    } else {
+        ""
+    }
+    if disk_safe_abs_dir(dir.clone()) { dir } else { disk_app_dir() }
+}
+
+/// Whether `dir` is a safe absolute path with no `..` segments, backslashes or
+/// unusual bytes (the parent directories are assumed trusted).
+pub fn disk_safe_abs_dir(dir: str) -> bool {
+    if dir.len() == 0 || dir.len() > 256 || !dir.starts_with("/") { return false }
+    for part in dir.split("/") {
+        if part.len() == 0 { continue }
+        if part == "." || part == ".." { return false }
+        for i in 0..part.len() {
+            let b = part.byte(i)
+            let ok = (b >= 97 && b <= 122) || (b >= 65 && b <= 90)
+                || (b >= 48 && b <= 57) || b == 45 || b == 95 || b == 46
+            if !ok { return false }
+        }
+    }
+    true
+}
+
+/// Returns `dir` only when it is a safe relative path with no `..`, absolute
+/// prefix, backslash or unusual byte; "" otherwise (W1 confinement).
+pub fn disk_safe_dir(dir: str) -> str {
+    let t = dir.trim().clone()
+    if t.len() == 0 || t.len() > 128 || t.starts_with("/") || t.starts_with("\\") { return "" }
+    for part in t.split("/") {
+        if part.len() == 0 || part == "." || part == ".." { return "" }
+        for i in 0..part.len() {
+            let b = part.byte(i)
+            let ok = (b >= 97 && b <= 122) || (b >= 65 && b <= 90)
+                || (b >= 48 && b <= 57) || b == 45 || b == 95 || b == 46
+            if !ok { return "" }
+        }
+    }
+    t
+}
+
+fn disk_data_path(dir: str, file: str) -> str {
+    let safe = disk_safe_dir(dir.clone())
+    if safe.len() > 0 { return "${safe}/${file}".clone() }
+    if disk_safe_abs_dir(dir.clone()) { return cruor.join_path(dir, file) }
+    ""
+}
+
+pub fn disk_cache_path(dir: str) -> str {
+    disk_data_path(dir, "http-cache.tsv")
+}
+
+pub fn disk_jar_path(dir: str) -> str {
+    disk_data_path(dir, "cookie-jar.tsv")
+}
+
+// --- pure TSV codecs (testable without filesystem capability) ---
+
+fn disk_hex_str(s: str) -> str {
+    std.text.to_hex(std.bytes.of_str(s.clone()))
+}
+
+fn disk_unhex_str(s: str) -> str {
+    let bs: Vec<u8> = try { std.text.from_hex(s)? } catch { std.Malformed { .. } => [] }
+    let out: str = try { std.text.from_utf8(bs)? } catch { std.Malformed { .. } => "" }
+    out
+}
+
+fn disk_hex_u64(v: u64) -> str {
+    if v == 0 { return "0".clone() }
+    let digits = "0123456789abcdef"
+    let rev = ""
+    let cur = v
+    while cur > 0 {
+        let n = cur % 16
+        rev.push(digits[n..n + 1])
+        cur /= 16
+    }
+    let out = ""
+    let i = rev.len()
+    while i > 0 {
+        out.push(rev[i - 1..i])
+        i -= 1
+    }
+    out
+}
+
+fn disk_u64_from_hex(s: str) -> u64 {
+    let parsed: Option<u64> = try std.num.parse_u64_radix(s, 16u8)
+    parsed ?? 0
+}
+
+fn disk_num(s: str, fallback: u64) -> u64 {
+    let parsed: Option<u64> = try std.num.parse_u64(s)
+    parsed ?? fallback
+}
+
+fn disk_bit(b: bool) -> str {
+    if b { "1".clone() } else { "0".clone() }
+}
+
+fn disk_from_bit(s: str) -> bool {
+    s == "1"
+}
+
+/// Serializes cache entries into a size-capped line-based TSV (oldest first).
+/// `no_store` entries and oversized bodies are never written (RFC 9111 §3).
+pub fn disk_encode_cache(entries: Vec<CacheEntry>) -> str {
+    let out = ""
+    let total: u64 = 0
+    for i in 0..entries.len() {
+        if i >= DISK_MAX_CACHE_ENTRIES { break }
+        let e = entries[i]
+        if e.no_store || e.body.len() > DISK_MAX_BODY_BYTES { continue }
+        let line = "${disk_hex_str(e.url.clone())}\t${disk_hex_str(e.etag.clone())}\t${disk_hex_str(e.last_modified.clone())}\t${e.stored_at}\t${e.max_age}\t${disk_bit(e.no_store)}\t${disk_bit(e.no_cache)}\t${std.text.to_hex(e.body.clone())}\n"
+        if total + line.len() > DISK_MAX_BYTES { break }
+        out.push(line)
+        total += line.len()
+    }
+    out
+}
+
+/// Parses a cache TSV; malformed lines are ignored and budgets are enforced.
+pub fn disk_decode_cache(text: str) -> Vec<CacheEntry> {
+    let out: Vec<CacheEntry> = []
+    let total: u64 = 0
+    for raw in text.split("\n") {
+        if out.len() >= DISK_MAX_CACHE_ENTRIES || total > DISK_MAX_BYTES { break }
+        let line = raw.trim().clone()
+        if line.len() == 0 { continue }
+        let cols = line.split("\t")
+        if cols.len() != 8 { continue }
+        let url = disk_unhex_str(cols[0])
+        if !url.starts_with("http://") && !url.starts_with("https://") { continue }
+        let body: Vec<u8> = try { std.text.from_hex(cols[7])? } catch { std.Malformed { .. } => [] }
+        if body.len() > DISK_MAX_BODY_BYTES { continue }
+        if total + line.len() > DISK_MAX_BYTES { break }
+        out.push(CacheEntry {
+            url,
+            etag: disk_unhex_str(cols[1]),
+            last_modified: disk_unhex_str(cols[2]),
+            body,
+            stored_at: disk_num(cols[3], 0),
+            max_age: disk_num(cols[4], 0),
+            no_store: disk_from_bit(cols[5]),
+            no_cache: disk_from_bit(cols[6]),
+        })
+        total += line.len()
+    }
+    out
+}
+
+/// Serializes the cookie jar into a size-capped line-based TSV.
+pub fn disk_encode_jar(jar: CookieJar) -> str {
+    let out = ""
+    let total: u64 = 0
+    for i in 0..jar.cookies.len() {
+        if i >= DISK_MAX_JAR_ENTRIES { break }
+        let c = jar.cookies[i]
+        if c.name.len() == 0 || c.value.len() == 0 { continue }
+        let line = "${disk_hex_str(c.name.clone())}\t${disk_hex_str(c.value.clone())}\t${disk_hex_str(c.domain.clone())}\t${disk_hex_str(c.path.clone())}\t${disk_bit(c.secure)}\t${disk_bit(c.http_only)}\t${disk_hex_u64(c.expires_at)}\n"
+        if total + line.len() > DISK_MAX_BYTES { break }
+        out.push(line)
+        total += line.len()
+    }
+    out
+}
+
+/// Parses a cookie TSV; malformed lines are ignored and bounds are enforced.
+pub fn disk_decode_jar(text: str) -> CookieJar {
+    let cookies: Vec<JarCookie> = []
+    let total: u64 = 0
+    for raw in text.split("\n") {
+        if cookies.len() >= DISK_MAX_JAR_ENTRIES || total > DISK_MAX_BYTES { break }
+        let line = raw.trim().clone()
+        if line.len() == 0 { continue }
+        let cols = line.split("\t")
+        if cols.len() != 7 { continue }
+        let name = disk_unhex_str(cols[0])
+        let value = disk_unhex_str(cols[1])
+        if name.len() == 0 { continue }
+        if total + line.len() > DISK_MAX_BYTES { break }
+        cookies.push(JarCookie {
+            name,
+            value,
+            domain: disk_unhex_str(cols[2]),
+            path: disk_unhex_str(cols[3]),
+            secure: disk_from_bit(cols[4]),
+            http_only: disk_from_bit(cols[5]),
+            expires_at: disk_u64_from_hex(cols[6]),
+        })
+        total += line.len()
+    }
+    CookieJar.purge_expired(CookieJar { cookies }, 0)
+}
+
+// --- confined filesystem access ---
+
+fn disk_read_capped(path: str) -> str needs { std.sys.Fs } {
+    let meta: Option<std.sys.Stat> = try { .Some(std.sys.Fs.lstat(path.clone())?) } catch {
+        std.sys.IoError { .. } => .None,
+    }
+    match meta {
+        .None => return "",
+        .Some(m) => {
+            if m.kind != .File || m.len > DISK_READ_MAX_BYTES { return "" }
+        }
+    }
+    let text = try { std.sys.Fs.read_text(path)? } catch {
+        std.sys.IoError { .. } => "",
+        std.Malformed { .. } => "",
+    }
+    if text.len() > DISK_READ_MAX_BYTES { return "" }
+    text
+}
+
+fn disk_write(path: str, text: str) -> bool needs { std.sys.Fs } {
+    if path.len() == 0 || text.len() > DISK_MAX_BYTES { return false }
+    let ok = try {
+        std.sys.Fs.write(path, std.bytes.of_str(text))?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    ok
+}
+
+pub fn load_cache_disk(dir: str) -> Vec<CacheEntry> needs { std.sys.Fs } {
+    disk_decode_cache(disk_read_capped(disk_cache_path(dir)))
+}
+
+pub fn save_cache_disk(dir: str, entries: Vec<CacheEntry>) -> bool needs { std.sys.Fs } {
+    disk_write(disk_cache_path(dir), disk_encode_cache(entries))
+}
+
+pub fn load_jar_disk(dir: str) -> CookieJar needs { std.sys.Fs } {
+    disk_decode_jar(disk_read_capped(disk_jar_path(dir)))
+}
+
+pub fn save_jar_disk(dir: str, jar: CookieJar) -> bool needs { std.sys.Fs } {
+    disk_write(disk_jar_path(dir), disk_encode_jar(jar))
+}
+
+/// Creates the app data dir and loads the persisted cache and jar into `s`,
+/// purging expired cookies against the wall clock (audit R2 #16).
+pub fn disk_init_state(mut s: State) -> State needs { std.sys.Fs, std.sys.Env, std.sys.Clock } {
+    let dir = disk_user_app_dir()
+    if disk_jar_path(dir.clone()).len() == 0 { return s.clone() }
+    let ok = try {
+        std.sys.Fs.make_dir_all(dir.clone())?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    if !ok { return s.clone() }
+    let dmeta: Option<std.sys.Stat> = try { .Some(std.sys.Fs.lstat(dir.clone())?) } catch {
+        std.sys.IoError { .. } => .None,
+    }
+    match dmeta {
+        .None => return s.clone(),
+        .Some(m) => { if m.kind == .Symlink { return s.clone() } }
+    }
+    s.data_dir = dir.clone()
+    s.cache = load_cache_disk(dir.clone())
+    let now = wall_secs()
+    s.jar = CookieJar.purge_expired(load_jar_disk(dir), now)
+    s.clone()
+}
+
+/// Saves the in-memory cache and jar to `s.data_dir`, ignoring I/O errors.
+pub fn disk_persist_state(s: State) needs { std.sys.Fs } {
+    if s.data_dir.len() == 0 { return }
+    let _ = save_cache_disk(s.data_dir.clone(), s.cache.clone())
+    let _ = save_jar_disk(s.data_dir.clone(), s.jar.clone())
+}

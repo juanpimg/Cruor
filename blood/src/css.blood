@@ -1,0 +1,154 @@
+namespace cruor
+
+namespace cruor
+
+// CSS lane: a small, tolerant stylesheet/declaration parser plus selector matching.
+//
+// Selector shape (extended from the first port wave; the frozen interface
+// functions parse_stylesheet / parse_declarations / matches / specificity keep
+// their signatures):
+//
+//   Compound {
+//       tag: str,                  // "" means any element (universal)
+//       id: str,                   // "" means none
+//       classes: Vec<str>,
+//       attrs: Vec<AttrSelector>,  // [attr], [attr=value], ... with optional `i`
+//       pseudos: Vec<Pseudo>,      // structural pseudo-classes; Never never matches
+//       nots: Vec<Compound>,       // :not(<compound>) arguments (each must NOT match)
+//       has_pseudo_element: bool,  // ::before etc. never match an element
+//   }
+//   AttrSelector { name: str, op: AttrOp, value: str, case_insensitive: bool }
+//   Pseudo { FirstChild, LastChild, OnlyChild, NthChild { a, b }, FirstOfType, LastOfType, Never }
+//   Selector { parts: Vec<Compound>, combinators: Vec<Combinator> }
+//   Combinator { Descendant, Child, Adjacent, Sibling }
+//   combinators[i] joins parts[i] and parts[i+1].
+//
+// Scope (documented simplifications versus the Rust oracle in crates/css):
+// - Attribute names are ASCII-lowercased before lookup (the Dom stores names
+//   verbatim). Attribute values support no CSS escapes beyond `\x` inside quotes.
+// - Pseudo-classes that depend on interaction or document state (`:hover`,
+//   `:focus`, `:active`, `:visited`, `:link`, `:target`, ...) and unknown ones
+//   are Pseudo.Never: in a static render they never match. Pseudo-elements
+//   (`::before`, legacy `:before`, ...) set has_pseudo_element and never match.
+// - `@media` rules are kept with their condition (see css_media.blood); other
+//   `@`-rules are skipped wholesale, including their block.
+// - `!important` is recorded in `Decl.important` (default false for existing
+//   literals) and applied by the two-pass cascade in style_cascade.blood.
+// - Specificity is the frozen simple formula: id*10000 + class*100 + tag per
+//   compound, summed over the selector's parts, where attribute selectors and
+//   pseudo-classes count like classes, pseudo-elements count like tags, and
+//   :not(<compound>) contributes the specificity of its argument.
+
+// ---------- frozen interface types ----------
+
+// The default keeps existing `Decl { name, value }` literals valid.
+pub struct Decl { name: str, value: str, important: bool = false }
+
+// `media` is the @media condition the rule was nested in (MediaQuery.any()
+// for a top-level rule); the cascade checks it against the Viewport before
+// matching. This is the only extension to the frozen representation.
+pub struct Rule { selector: Selector, decls: Vec<Decl>, order: u64, media: MediaQuery }
+
+// ---------- selector data types ----------
+
+@derive(Copy, Eq)
+pub enum AttrOp { Exists, Equals, Includes, DashMatch, Prefix, Suffix, Substring }
+
+pub struct AttrSelector { name: str, op: AttrOp, value: str, case_insensitive: bool }
+
+@derive(Copy, Eq)
+pub enum Pseudo {
+    FirstChild,
+    LastChild,
+    OnlyChild,
+    NthChild { a: i64, b: i64 },
+    FirstOfType,
+    LastOfType,
+    Never,
+}
+
+@derive(Copy, Eq)
+pub enum Combinator { Descendant, Child, Adjacent, Sibling }
+
+// One compound selector like `div.note#x[hidden]:first-child`; tag "" means any
+// element, id "" means none.
+pub struct Compound {
+    tag: str,
+    id: str,
+    classes: Vec<str>,
+    attrs: Vec<AttrSelector>,
+    pseudos: Vec<Pseudo>,
+    nots: Vec<Compound>,
+    has_pseudo_element: bool,
+}
+
+// parts[0] is the leftmost (ancestor) compound; combinators[i] joins parts[i]
+// and parts[i+1].
+pub struct Selector { parts: Vec<Compound>, combinators: Vec<Combinator> }
+
+// ---------- stylesheet ----------
+
+pub fn parse_stylesheet(input: str) -> Vec<Rule> {
+    let css = strip_comments(input)
+    let rules: Vec<Rule> = []
+    parse_rules(css, 0, css.len(), MediaQuery.any(), mut rules, 0)
+    rules
+}
+
+// Parses the rule list in css[start..end]; @media blocks recurse with their
+// combined condition. Returns the next source order.
+fn parse_rules(css: str, start: u64, end: u64, media: MediaQuery, mut rules: Vec<Rule>, first_order: u64) -> u64 {
+    let order = first_order
+    let i = start
+    while i < end {
+        let b = css.byte(i)
+        if is_space(b) {
+            i = i + 1
+        } else if b == 125 {
+            i = i + 1
+        } else if b == 64 {
+            let name_end = at_name_end(css, i + 1)
+            let name = ascii_lower(css[i + 1..name_end])
+            if name == "media" {
+                let open = scan_to_brace(css, name_end)
+                if open >= end { return order }
+                let close = matching_brace(css, open)
+                let block_end = if close < end { close } else { end }
+                let inner = MediaQuery.combine(media, parse_media_query(css[name_end..open]))
+                order = parse_rules(css, open + 1, block_end, inner, mut rules, order)
+                i = if close < end { close + 1 } else { end }
+            } else {
+                i = skip_at_rule(css, i, end)
+            }
+        } else {
+            let open = scan_to_brace(css, i)
+            if open >= end {
+                i = end
+            } else if css.byte(open) == 125 {
+                i = open + 1
+            } else {
+                let prelude = css[i..open]
+                let close = matching_brace(css, open)
+                let block_end = if close < end { close } else { end }
+                let block = css[open + 1..block_end]
+                let decls = parse_declarations(block)
+                let sels = parse_selector_list(prelude)
+                for sel in move sels {
+                    rules.push(Rule { selector: sel, decls: decls.clone(), order, media })
+                    order = order + 1
+                }
+                i = if close < end { close + 1 } else { end }
+            }
+        }
+    }
+    order
+}
+
+// Index just past the at-rule name starting at `from` (`media`, `font-face`).
+fn at_name_end(css: str, from: u64) -> u64 {
+    let i = from
+    while i < css.len() {
+        if is_ident_char(css.byte(i)) { i = i + 1 } else { return i }
+    }
+    i
+}

@@ -1,0 +1,300 @@
+namespace cruor
+
+// 2D CSS transforms in pure integer arithmetic.
+//
+// No floating point and no libm are needed: angles are whole degrees,
+// scale/skew/matrix factors are thousandths (1.0 == 1000) and point
+// coordinates are whole pixels (i64).
+//
+// Rotation uses a 91-entry quarter-circle sine table (sin 0..90 degrees scaled
+// by 1000) and folds any angle into that quarter with the usual sign rules.
+// The residual error is about one thousandth of a pixel per rotated
+// coordinate; it is documented in NOTES.md together with the other limits.
+
+// One transform function. `a` and `b` are interpreted per kind:
+//   Translate: a = tx px, b = ty px
+//   Scale:     a = sx milli, b = sy milli
+//   Rotate:    a = degrees, b = 0
+//   SkewX:     a = degrees, b = 0
+//   SkewY:     a = degrees, b = 0
+//   Matrix:    a = packed(m11, m12, m21), b = packed(m22, m31, m32),
+//              every entry in thousandths. CSS matrix(a,b,c,d,e,f) maps to
+//              m11=a m12=b m21=c m22=d m31=e m32=f.
+@derive(Copy, Eq)
+pub enum TfKind { Translate, Scale, Rotate, SkewX, SkewY, Matrix }
+
+@derive(Copy, Eq)
+pub struct Tf { pub kind: TfKind, pub a: i64, pub b: i64 }
+
+@derive(Copy, Eq)
+pub struct TfPoint { pub x: i64, pub y: i64 }
+
+pub fn Tf.new(kind: TfKind, a: i64, b: i64) -> Tf {
+    Tf { kind, a, b }
+}
+
+pub fn TfPoint.new(x: i64, y: i64) -> TfPoint {
+    TfPoint { x, y }
+}
+
+// ---------- fixed point ----------
+
+const Tf_ONE: i64 = 1000
+
+// A matrix entry is packed in a 21-bit lane so three of them fit in one i64
+// (3 * 21 = 63 bits). Lanes are unsigned; sign is restored on unpack.
+const Tf_LANE: i64 = 2097152
+const Tf_LANE_HALF: i64 = 1048576
+const Tf_LANE_SQ: i64 = 4398046511104
+
+fn tf_mask_lane(v: i64) -> i64 {
+    let r = v % Tf_LANE
+    if r < 0 { r + Tf_LANE } else { r }
+}
+
+fn tf_pack3(v0: i64, v1: i64, v2: i64) -> i64 {
+    tf_mask_lane(v0) + tf_mask_lane(v1) * Tf_LANE + tf_mask_lane(v2) * Tf_LANE_SQ
+}
+
+fn tf_unpack(packed: i64, lane: i64) -> i64 {
+    let lane_size: i64 = 1
+    let i: i64 = 0
+    while i < lane {
+        lane_size *= Tf_LANE
+        i += 1
+    }
+    let raw = packed / lane_size % Tf_LANE
+    if raw >= Tf_LANE_HALF { raw - Tf_LANE } else { raw }
+}
+
+// ---------- parsing ----------
+
+fn tf_lower_byte(b: u8) -> u8 {
+    if b >= 65 && b <= 90 { b + 32 } else { b }
+}
+
+// Whether `name` equals `want`, ignoring ASCII case (CSS function names are
+// case-insensitive).
+fn tf_name_is(name: str, want: str) -> bool {
+    if name.len() != want.len() { return false }
+    let i: u64 = 0
+    while i < name.len() {
+        if tf_lower_byte(name.byte(i)) != tf_lower_byte(want.byte(i)) { return false }
+        i += 1
+    }
+    true
+}
+
+fn tf_is_name_byte(b: u8) -> bool {
+    (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || b == 45
+}
+
+fn tf_is_space(b: u8) -> bool {
+    b == 32 || b == 9 || b == 10 || b == 12 || b == 13
+}
+
+// Comma or space separated arguments, trimmed and without empty pieces.
+fn tf_args(args: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for chunk in args.split(",") {
+        for piece in chunk.split(" ") {
+            let t = piece.trim()
+            if t.len() > 0 { out.push(t.clone()) }
+        }
+    }
+    out
+}
+
+// Signed number in thousandths. Reads an optional sign, digits and a decimal
+// part, then stops at the first unit letter ("px", "deg", ...). Junk reads as 0.
+fn tf_num(t: str) -> i64 {
+    let whole: i64 = 0
+    let frac: i64 = 0
+    let frac_scale: i64 = 1
+    let neg = false
+    let dot = false
+    let i: u64 = 0
+    if t.len() > 0 && (t.byte(0) == 45 || t.byte(0) == 43) {
+        neg = t.byte(0) == 45
+        i = 1
+    }
+    while i < t.len() {
+        let b = t.byte(i)
+        if b >= 48 && b <= 57 {
+            let d = (b - 48).to_u64().to_i64()
+            if dot {
+                if frac_scale < Tf_ONE {
+                    frac = frac * 10 + d
+                    frac_scale *= 10
+                }
+            } else {
+                whole = whole * 10 + d
+            }
+        } else if b == 46 {
+            dot = true
+        } else {
+            break
+        }
+        i += 1
+    }
+    let v = whole * Tf_ONE + frac * Tf_ONE / frac_scale
+    if neg { 0 - v } else { v }
+}
+
+// First argument as whole degrees (fractions of a degree are truncated).
+fn tf_angle(parts: Vec<str>) -> i64 {
+    if parts.len() == 0 { return 0 }
+    tf_num(parts[0]) / Tf_ONE
+}
+
+// Builds one Tf from a function name and its raw argument text. Unknown names
+// and malformed argument lists yield None so the caller can skip them.
+fn tf_make(name: str, args: str) -> Option<Tf> {
+    let parts = tf_args(args)
+    if tf_name_is(name, "translate") {
+        let tx: i64 = 0
+        let ty: i64 = 0
+        if parts.len() > 0 { tx = tf_num(parts[0]) / Tf_ONE }
+        if parts.len() > 1 { ty = tf_num(parts[1]) / Tf_ONE }
+        .Some(Tf.new(.Translate, tx, ty))
+    } else if tf_name_is(name, "scale") {
+        if parts.len() == 0 { return .None }
+        let sx = tf_num(parts[0])
+        let sy = sx
+        if parts.len() > 1 { sy = tf_num(parts[1]) }
+        .Some(Tf.new(.Scale, sx, sy))
+    } else if tf_name_is(name, "rotate") {
+        .Some(Tf.new(.Rotate, tf_angle(parts), 0))
+    } else if tf_name_is(name, "skewx") {
+        .Some(Tf.new(.SkewX, tf_angle(parts), 0))
+    } else if tf_name_is(name, "skewy") {
+        .Some(Tf.new(.SkewY, tf_angle(parts), 0))
+    } else if tf_name_is(name, "matrix") {
+        if parts.len() < 6 { return .None }
+        let m11 = tf_num(parts[0])
+        let m12 = tf_num(parts[1])
+        let m21 = tf_num(parts[2])
+        let m22 = tf_num(parts[3])
+        let m31 = tf_num(parts[4])
+        let m32 = tf_num(parts[5])
+        .Some(Tf.new(.Matrix, tf_pack3(m11, m12, m21), tf_pack3(m22, m31, m32)))
+    } else {
+        .None
+    }
+}
+
+// Parses a transform list such as
+// "translate(10px, 5px) scale(2) rotate(45deg)". Junk tokens are skipped.
+pub fn tf_parse(s: str) -> Vec<Tf> {
+    let out: Vec<Tf> = []
+    let i: u64 = 0
+    while i < s.len() {
+        if !tf_is_name_byte(s.byte(i)) {
+            i += 1
+            continue
+        }
+        let start = i
+        while i < s.len() && tf_is_name_byte(s.byte(i)) { i += 1 }
+        let name = s[start..i].clone()
+        while i < s.len() && tf_is_space(s.byte(i)) { i += 1 }
+        if i >= s.len() || s.byte(i) != 40 { continue }
+        i += 1
+        let arg_start = i
+        while i < s.len() && s.byte(i) != 41 { i += 1 }
+        let args = s[arg_start..i].clone()
+        if i < s.len() { i += 1 }
+        let t = tf_make(name, args)
+        if t is .Some(v) { out.push(v) }
+    }
+    out
+}
+
+// ---------- trigonometry ----------
+
+// sin(0..90 degrees) * 1000, rounded to the nearest integer.
+const Tf_SIN: [i64; 91] = [
+    0, 17, 35, 52, 70, 87, 105, 122, 139, 156,
+    174, 191, 208, 225, 242, 259, 276, 292, 309, 326,
+    342, 358, 375, 391, 407, 423, 438, 454, 469, 485,
+    500, 515, 530, 545, 559, 574, 588, 602, 616, 629,
+    643, 656, 669, 682, 695, 707, 719, 731, 743, 755,
+    766, 777, 788, 799, 809, 819, 829, 839, 848, 857,
+    866, 875, 883, 891, 899, 906, 914, 921, 927, 934,
+    940, 946, 951, 956, 961, 966, 970, 974, 978, 982,
+    985, 988, 990, 993, 995, 996, 998, 999, 999, 1000,
+    1000,
+]
+
+// sin(deg) * 1000 for any whole angle, from the quarter-circle table.
+fn tf_sin(deg: i64) -> i64 {
+    let d = deg % 360
+    if d < 0 { d = d + 360 }
+    if d <= 90 {
+        Tf_SIN[d.to_u64()]
+    } else if d <= 180 {
+        Tf_SIN[(180 - d).to_u64()]
+    } else if d <= 270 {
+        0 - Tf_SIN[(d - 180).to_u64()]
+    } else {
+        0 - Tf_SIN[(360 - d).to_u64()]
+    }
+}
+
+// tan(deg) * 1000. At 90 and 270 degrees, where tan is undefined, it is 0.
+fn tf_tan(deg: i64) -> i64 {
+    let c = tf_sin(deg + 90)
+    if c == 0 { return 0 }
+    tf_sin(deg) * Tf_ONE / c
+}
+
+// ---------- applying ----------
+
+fn tf_rotate(x: i64, y: i64, deg: i64) -> TfPoint {
+    let s = tf_sin(deg)
+    let c = tf_sin(deg + 90)
+    TfPoint.new((x * c - y * s) / Tf_ONE, (x * s + y * c) / Tf_ONE)
+}
+
+fn tf_matrix(x: i64, y: i64, t: Tf) -> TfPoint {
+    let m11 = tf_unpack(t.a, 0)
+    let m12 = tf_unpack(t.a, 1)
+    let m21 = tf_unpack(t.a, 2)
+    let m22 = tf_unpack(t.b, 0)
+    let m31 = tf_unpack(t.b, 1)
+    let m32 = tf_unpack(t.b, 2)
+    TfPoint.new(
+        (m11 * x + m21 * y + m31) / Tf_ONE,
+        (m12 * x + m22 * y + m32) / Tf_ONE,
+    )
+}
+
+fn tf_one(x: i64, y: i64, t: Tf) -> TfPoint {
+    if t.kind == .Translate {
+        TfPoint.new(x + t.a, y + t.b)
+    } else if t.kind == .Scale {
+        TfPoint.new(x * t.a / Tf_ONE, y * t.b / Tf_ONE)
+    } else if t.kind == .Rotate {
+        tf_rotate(x, y, t.a)
+    } else if t.kind == .SkewX {
+        TfPoint.new(x + y * tf_tan(t.a) / Tf_ONE, y)
+    } else if t.kind == .SkewY {
+        TfPoint.new(x, y + x * tf_tan(t.a) / Tf_ONE)
+    } else {
+        tf_matrix(x, y, t)
+    }
+}
+
+// Applies every transform to the point, walking the list left to right: the
+// first entry is applied first and each result feeds the next entry. An empty
+// list is the identity. See NOTES.md for how this differs from full CSS
+// matrix multiplication order.
+pub fn tf_apply(p: TfPoint, ts: Vec<Tf>) -> TfPoint {
+    let x = p.x
+    let y = p.y
+    for t in ts {
+        let q = tf_one(x, y, t)
+        x = q.x
+        y = q.y
+    }
+    TfPoint.new(x, y)
+}

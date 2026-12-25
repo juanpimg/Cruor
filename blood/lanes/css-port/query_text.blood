@@ -1,0 +1,252 @@
+namespace cruor_core
+
+// Document position comparison and text-content accessors.
+// Ported from crates/core/src/query/text.rs.
+
+// Implements the compareDocumentPosition bit mask subset (same document).
+pub fn Document.compare_document_position(d: Document, a: NodeId, b: NodeId) -> u16 {
+    let disconnected: u16 = 1
+    let preceding: u16 = 2
+    let following: u16 = 4
+    let contains: u16 = 8
+    let contained_by: u16 = 16
+    let implementation_specific: u16 = 32
+    if a == b {
+        return 0
+    }
+    // One walk per node, capped by the arena size: a corrupted parent link
+    // cannot make this loop forever.
+    let max_steps = d.nodes.len() + 1
+    let a_chain: Vec<NodeId> = []
+    let node = a
+    for _ in 0..max_steps {
+        match Document.parent_of(d, node) {
+            .Some(parent) => {
+                a_chain.push(parent)
+                node = parent
+            }
+            .None => break,
+        }
+    }
+    let b_chain: Vec<NodeId> = []
+    let node = b
+    for _ in 0..max_steps {
+        match Document.parent_of(d, node) {
+            .Some(parent) => {
+                b_chain.push(parent)
+                node = parent
+            }
+            .None => break,
+        }
+    }
+    // `a` is an ancestor of `b`: `b` is contained by it and follows it.
+    if b_chain.contains(a) {
+        return contained_by | following
+    }
+    if a_chain.contains(b) {
+        return contains | preceding
+    }
+    // Both chains run leaf -> root, so the shared ancestors form a suffix:
+    // walk them from the root end and keep the last node that matches.
+    let index_a = a_chain.len()
+    let index_b = b_chain.len()
+    let common: Option<NodeId> = .None
+    while index_a > 0 && index_b > 0 {
+        let candidate = a_chain[index_a - 1]
+        if candidate != b_chain[index_b - 1] {
+            break
+        }
+        common = .Some(candidate)
+        index_a -= 1
+        index_b -= 1
+    }
+    let common = match common {
+        .Some(common) => common,
+        // DOM §4.4: a disconnected comparison still reports exactly one of
+        // PRECEDING/FOLLOWING; pick PRECEDING (#1822).
+        .None => return disconnected | implementation_specific | preceding,
+    }
+    // The child of `common` on each path.
+    let child_a = if index_a == 0 { a } else { a_chain[index_a - 1] }
+    let child_b = if index_b == 0 { b } else { b_chain[index_b - 1] }
+    let current = Document.first_child_of(d, common)
+    for _ in 0..max_steps {
+        let child = match current {
+            .Some(child) => child,
+            .None => break,
+        }
+        if child == child_a {
+            return following
+        }
+        if child == child_b {
+            return preceding
+        }
+        current = Document.next_sibling_of(d, child)
+    }
+    preceding
+}
+
+// Byte cap for textContent (16 MiB, anti-DoS).
+pub const Document.MAX_TEXT_CONTENT_BYTES: u64 = 16777216
+
+// Concatenated text of all descendant text nodes (DOM textContent).
+pub fn Document.text_content(d: Document, node_id: NodeId) -> str {
+    let text = from_utf16_lossy(Document.text_content_units(d, node_id).view_of())
+    if text.len() <= Document.MAX_TEXT_CONTENT_BYTES {
+        return text
+    }
+    let end = Document.MAX_TEXT_CONTENT_BYTES
+    while end > 0 && !text.is_char_boundary(end) {
+        end -= 1
+    }
+    text[0..end].clone()
+}
+
+// `text_content` in raw WTF-16 units (lone surrogates preserved), bounded by
+// unit count at the same budget.
+pub fn Document.text_content_units(d: Document, node_id: NodeId) -> Vec<u16> {
+    let kind = match Document.kind_of(d, node_id) {
+        .Some(kind) => kind,
+        .None => return [],
+    }
+    // #1729 / DOM §4.4: textContent is `data` for any CharacterData node.
+    match kind.clone() {
+        .Text(units) => return capped_units(units),
+        .Comment(units) => return capped_units(units),
+        .ProcessingInstruction { data, .. } => return capped_units(data),
+        .Document => return [],
+        _ => {}
+    }
+    let max_nodes = d.nodes.len()
+    let text: Vec<u16> = []
+    let pair = Document.bounded_children_vec(d, node_id)
+    let pending = pair.0
+    pending.reverse()
+    let visited: u64 = 0
+    loop {
+        let current = match pending.try_pop() {
+            .Some(current) => current,
+            .None => break,
+        }
+        visited += 1
+        if visited > max_nodes {
+            break
+        }
+        let kind = match Document.kind_of(d, current) {
+            .Some(kind) => kind,
+            .None => continue,
+        }
+        match kind {
+            .Text(data) => {
+                let remaining = sat_sub(Document.MAX_TEXT_CONTENT_BYTES, text.len())
+                let take = min_u64(remaining, data.len())
+                for i in 0..take {
+                    text.push(data[i])
+                }
+                if text.len() >= Document.MAX_TEXT_CONTENT_BYTES {
+                    pending.clear()
+                }
+            }
+            .Element(_) | .DocumentFragment => {
+                let children = Document.bounded_children_vec(d, current).0
+                children.reverse()
+                for child_id in children {
+                    pending.push(child_id)
+                }
+            }
+            _ => {}
+        }
+    }
+    text
+}
+
+priv fn capped_units(units: Vec<u16>) -> Vec<u16> {
+    let n = min_u64(units.len(), Document.MAX_TEXT_CONTENT_BYTES)
+    units[..n].to_vec()
+}
+
+// Replaces the child nodes of `node_id` with a single text node (DOM
+// textContent setter). Previous children are detached and kept alive;
+// Text/Comment/PI nodes update their data in place.
+pub fn Document.set_text_content(
+    mut d: Document,
+    node_id: NodeId,
+    text: str,
+) -> Result<(), DomError> {
+    Document.set_text_content_units(mut d, node_id, utf16_units(text).view_of())
+}
+
+// `set_text_content` from raw WTF-16 units.
+pub fn Document.set_text_content_units(
+    mut d: Document,
+    node_id: NodeId,
+    units: [u16],
+) -> Result<(), DomError> {
+    let kind = match Document.kind_of(d, node_id) {
+        .Some(kind) => kind,
+        .None => return .Err(DomError.UnknownNode(node_id)),
+    }
+    let slot = node_id.index()
+    match kind {
+        .Text(_) => {
+            d.nodes[slot].kind = .Text(units.to_vec())
+            .Ok(())
+        }
+        .Comment(_) => {
+            d.nodes[slot].kind = .Comment(units.to_vec())
+            .Ok(())
+        }
+        .ProcessingInstruction { target, .. } => {
+            d.nodes[slot].kind = .ProcessingInstruction { target, data: units.to_vec() }
+            .Ok(())
+        }
+        .Element(_) | .DocumentFragment => {
+            let target = Document.template_contents_target(d, node_id)
+            let old_children = Document.children_ids(d, target)
+            for child in old_children {
+                Document.detach(mut d, child)
+            }
+            if units.len() > 0 {
+                let text_id = Document.create_text_node_units(mut d, units)
+                let _ = Document.append_child(mut d, target, text_id)
+            }
+            .Ok(())
+        }
+        // #1729 / DOM §4.4: setting textContent on Document or Doctype is a no-op.
+        .Document | .Doctype { .. } => .Ok(()),
+    }
+}
+
+// The node whose children represent `node_id`'s content: its inert contents
+// fragment for HTML `<template>` elements, or the node itself otherwise.
+pub fn Document.template_contents_target(d: Document, node_id: NodeId) -> NodeId {
+    match Document.kind_of(d, node_id) {
+        .Some(kind) => match kind {
+            .Element(element) => {
+                if element.r#namespace == Namespace.Html
+                    && std.text.eq_ignore_ascii_case(element.local_name, "template")
+                {
+                    match element.template_contents {
+                        .Some(fragment) => fragment,
+                        .None => node_id,
+                    }
+                } else {
+                    node_id
+                }
+            }
+            _ => node_id,
+        },
+        .None => node_id,
+    }
+}
+
+// The `template_contents` handle of a node, if it is an element carrying one.
+pub fn Document.template_contents_of(d: Document, id: NodeId) -> Option<NodeId> {
+    match Document.kind_of(d, id) {
+        .Some(kind) => match kind {
+            .Element(element) => element.template_contents,
+            _ => .None,
+        },
+        .None => .None,
+    }
+}

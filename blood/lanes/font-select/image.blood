@@ -1,0 +1,114 @@
+namespace cruor
+
+// Image decoding (PNG, BMP, GIF) and compositing onto a Canvas.
+// Decoded pixels are tight RGBA8 rows with the origin at the top-left,
+// the same layout Canvas uses.
+
+/// Why a byte stream is not a decodable image. `at` is the byte offset where
+/// the decoder gave up (0 when the position is unknown).
+pub struct Bad { at: u64 = 0 }
+
+pub struct Image { width: u64, height: u64, pixels: Vec<u8> }
+
+/// Largest accepted image: 16 Mi pixels, or 64 MiB as RGBA8.
+const MAX_PIXELS: u64 = 16_777_216
+
+pub fn Image.width(img: Image) -> u64 { img.width }
+
+pub fn Image.height(img: Image) -> u64 { img.height }
+
+/// Decodes the first frame of a PNG, BMP, GIF or JPEG stream. The format is
+/// sniffed from magic bytes.
+pub fn decode(data: [u8]) -> Image fails { Bad } {
+    if png_magic(data) {
+        decode_png(data)?
+    } else if bmp_magic(data) {
+        decode_bmp(data)?
+    } else if gif_magic(data) {
+        decode_gif(data)?
+    } else if data.len() >= 3 && data[0] == 0xFF && data[1] == 0xD8 && data[2] == 0xFF {
+        decode_jpeg(data)?
+    } else {
+        fail Bad { at: 0 }
+    }
+}
+
+/// Alpha-blends `img` over the canvas with its top-left corner at (x, y),
+/// clipping anything outside the canvas.
+pub fn Image.draw(mut c: Canvas, img: Image, x: u64, y: u64) {
+    if x >= c.width || y >= c.height { return }
+    let row: u64 = 0
+    while row < img.height {
+        let sy = y + row
+        if sy < c.height {
+            let col: u64 = 0
+            while col < img.width {
+                let sx = x + col
+                if sx < c.width {
+                    let si = (row * img.width + col) * 4
+                    let di = (sy * c.width + sx) * 4
+                    let sa = img.pixels[si + 3].to_u64()
+                    if sa == 255 {
+                        c.pixels[di] = img.pixels[si]
+                        c.pixels[di + 1] = img.pixels[si + 1]
+                        c.pixels[di + 2] = img.pixels[si + 2]
+                        c.pixels[di + 3] = 255
+                    } else if sa > 0 {
+                        let da = c.pixels[di + 3].to_u64()
+                        let out_a = sa + da * (255 - sa) / 255
+                        if out_a > 0 {
+                            let dr = c.pixels[di]
+                            let dg = c.pixels[di + 1]
+                            let db = c.pixels[di + 2]
+                            c.pixels[di] = blend(img.pixels[si], sa, dr, da, out_a)
+                            c.pixels[di + 1] = blend(img.pixels[si + 1], sa, dg, da, out_a)
+                            c.pixels[di + 2] = blend(img.pixels[si + 2], sa, db, da, out_a)
+                            c.pixels[di + 3] = out_a.to_u8()
+                        }
+                    }
+                }
+                col += 1
+            }
+        }
+        row += 1
+    }
+}
+
+priv fn blend(sc: u8, sa: u64, dc: u8, da: u64, out_a: u64) -> u8 {
+    ((sc.to_u64() * sa + dc.to_u64() * da * (255 - sa) / 255) / out_a).to_u8()
+}
+
+priv fn png_magic(d: [u8]) -> bool { d.len() >= 8 && d[0] == 137 && d[1] == 80 && d[2] == 78 && d[3] == 71 && d[4] == 13 && d[5] == 10 && d[6] == 26 && d[7] == 10 }
+
+priv fn bmp_magic(d: [u8]) -> bool { d.len() >= 2 && d[0] == 'B' && d[1] == 'M' }
+
+priv fn gif_magic(d: [u8]) -> bool { d.len() >= 6 && d[0] == 'G' && d[1] == 'I' && d[2] == 'F' && d[3] == '8' && (d[4] == '7' || d[4] == '9') && d[5] == 'a' }
+
+priv fn u8_at(d: [u8], at: u64) -> u8 fails { Bad } {
+    if at >= d.len() { fail Bad { at } }
+    d[at]
+}
+
+priv fn be_u16(d: [u8], at: u64) -> u16 fails { Bad } {
+    u8_at(d, at)?.to_u16() * 256 + u8_at(d, at + 1)?.to_u16()
+}
+
+priv fn be_u32(d: [u8], at: u64) -> u32 fails { Bad } {
+    be_u16(d, at)?.to_u32() * 65536 + be_u16(d, at + 2)?.to_u32()
+}
+
+priv fn le_u16(d: [u8], at: u64) -> u16 fails { Bad } {
+    u8_at(d, at)?.to_u16() + u8_at(d, at + 1)?.to_u16() * 256
+}
+
+priv fn le_u32(d: [u8], at: u64) -> u32 fails { Bad } {
+    le_u16(d, at)?.to_u32() + le_u16(d, at + 2)?.to_u32() * 65536
+}
+
+priv fn zero_rgba(w: u64, h: u64) -> Vec<u8> {
+    let out = Vec.with_capacity(w * h * 4)
+    for _ in 0..(w * h * 4) {
+        out.push(0)
+    }
+    out
+}

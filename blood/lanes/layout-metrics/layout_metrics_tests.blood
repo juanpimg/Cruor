@@ -1,0 +1,254 @@
+namespace cruor
+
+// Tests for text measurement in layout: every run is measured with its own
+// face and weight (font-family / font-weight), and shrink-to-fit measurement
+// sees the real image resources of the document.
+
+fn css_width(width: u64, css: str) -> str {
+    let s = "margin: 0; width: "
+    s.push_u64(width)
+    s.push("px; ")
+    s.push(css)
+    s
+}
+
+fn family_css(family: str) -> str {
+    let s = "font-family: "
+    s.push(family)
+    s
+}
+
+fn layout_paragraph(text: str, width: u64, css: str) -> Layout {
+    let d = Dom.new()
+    let root = d.add(.Document, "", NO_PARENT)
+    let body = d.add(.Element, "body", root)
+    let p = d.add(.Element, "p", body)
+    d.set_attr(p, "style", css_width(width, css))
+    d.add_text(text, p)
+    let styles = compute_all(d, [])
+    layout(d, styles, 800)
+}
+
+fn wrapped_between(tree: Layout, first: str, second: str) -> bool {
+    let (_, ay, _) = find_text(tree, first) ?? (0, 0, 0)
+    let (_, by, _) = find_text(tree, second) ?? (0, 0, 0)
+    by > ay
+}
+
+fn find_atom_of(tree: Layout, node: u64) -> Option<(u64, u64, u64, u64)> {
+    for i in 0..Layout.box_count(tree) {
+        if !Layout.is_block(tree, i) && tree.boxes[i].node == node {
+            return .Some((Layout.x(tree, i), Layout.y(tree, i), Layout.width(tree, i), Layout.height_at(tree, i)))
+        }
+    }
+    .None
+}
+
+fn find_by_id(d: Dom, want: str) -> u64 {
+    for i in 0..d.len() {
+        if d.kind(i) == .Element && (d.attr(i, "id") ?? "") == want {
+            return i
+        }
+    }
+    NO_PARENT
+}
+
+// Parses `page`, loads its images and lays it out at `width`.
+fn layout_page(page: str, width: u64) -> (Dom, Layout) needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    std.sys.Fs.write("page.html", std.bytes.of_str(page))?
+    let html = std.sys.Fs.read_text("page.html")?
+    let d = parse(html)
+    let base = effective_base(d, "page.html")
+    let styles = compute_all(d, parse_stylesheet(collect_stylesheets(d, base)))
+    let res = load_images(d, base)
+    (d, layout_res(d, styles, width, move res))
+}
+
+fn image_uri(w: u64, h: u64) -> str {
+    let src = Canvas.new(w, h)
+    src.fill_rect(0, 0, w, h, Color.hex(0x00AA00))
+    let uri = "data:image/png,"
+    uri.push(percent_encode(encode_png(w, h, src.view())))
+    uri
+}
+
+// ---------------------------------------------------------------------------
+// Inline runs
+
+test "bold run reserves the bold advance" {
+    let d = Dom.new()
+    let root = d.add(.Document, "", NO_PARENT)
+    let body = d.add(.Element, "body", root)
+    let reg = d.add(.Element, "p", body)
+    d.set_attr(reg, "style", "margin: 0")
+    d.add_text("Hello", reg)
+    let bo = d.add(.Element, "p", body)
+    d.set_attr(bo, "style", "margin: 0; font-weight: bold")
+    d.add_text("Hello", bo)
+    let styles = compute_all(d, [])
+    let tree = layout(d, styles, 800)
+    let widths: Vec<u64> = []
+    for i in 0..Layout.box_count(tree) {
+        if Layout.text_at(tree, i) == "Hello" {
+            widths.push(Layout.width(tree, i))
+        }
+    }
+    assert widths.len() == 2
+    assert widths[0] == text_width("Hello", 16)
+    assert widths[1] == text_width_face("Hello", 16, FACE_SANS, true)
+    assert widths[1] > widths[0]
+}
+
+test "bold wraps earlier than regular" {
+    let text = "alpha beta"
+    let w = text_width(text, 16)
+    let reg = layout_paragraph(text, w, "")
+    let bo = layout_paragraph(text, w, "font-weight: bold")
+    assert !wrapped_between(reg, "alpha", "beta")
+    assert wrapped_between(bo, "alpha", "beta")
+}
+
+test "mono and serif wrap on their own advances" {
+    // Pick, per face, a text whose face total differs from its sans total so
+    // exactly one of the two layouts must wrap at the shared width.
+    let candidates: Vec<str> = ["alpha beta", "MMMM WWWW", "iiii WWWW", "The quick brown"]
+    let faces: Vec<u64> = [FACE_MONO, FACE_SERIF]
+    for face in faces {
+        let text = ""
+        let ss: u64 = 0
+        let sf: u64 = 0
+        for cand in candidates {
+            let a = text_width(cand, 16)
+            let b = text_width_face(cand, 16, face, false)
+            if b != a {
+                text = cand.clone()
+                ss = a
+                sf = b
+                break
+            }
+        }
+        assert text.len() > 0
+        // Exactly one of the two layouts wraps: the one whose total is wider.
+        let w = if sf > ss { ss } else { sf }
+        let sans_tree = layout_paragraph(text, w, "")
+        let family = if face == FACE_MONO { "monospace" } else { "serif" }
+        let face_tree = layout_paragraph(text, w, family_css(family))
+        let words = text.split(" ")
+        assert wrapped_between(sans_tree, words[0], words[1])
+            != wrapped_between(face_tree, words[0], words[1])
+        let (_, _, aw) = find_text(face_tree, words[0]) ?? (0, 0, 0)
+        assert aw == text_width_face(words[0], 16, face, false)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Table cells
+
+fn table_first_cell_width(bold: bool) -> u64 {
+    let d = Dom.new()
+    let root = d.add(.Document, "", NO_PARENT)
+    let body = d.add(.Element, "body", root)
+    let table = d.add(.Element, "table", body)
+    d.set_attr(table, "style", "width: 1000px")
+    let tr = d.add(.Element, "tr", table)
+    let td1 = d.add(.Element, "td", tr)
+    if bold {
+        d.set_attr(td1, "style", "font-weight: bold")
+    }
+    d.add_text("aa", td1)
+    let td2 = d.add(.Element, "td", tr)
+    d.add_text("WWWW", td2)
+    let styles = compute_all(d, [])
+    let tree = layout(d, styles, 800)
+    let (_, _, w, _) = find_block_of(tree, td1) ?? (0, 0, 0, 0)
+    w
+}
+
+test "table cell grows with bold content" {
+    assert table_first_cell_width(true) > table_first_cell_width(false)
+}
+
+// ---------------------------------------------------------------------------
+// Shrink-to-fit
+
+fn inline_block_text_width(bold: bool) -> u64 {
+    let d = Dom.new()
+    let root = d.add(.Document, "", NO_PARENT)
+    let body = d.add(.Element, "body", root)
+    let span = d.add(.Element, "span", body)
+    let css = "display: inline-block"
+    if bold {
+        css.push("; font-weight: bold")
+    }
+    d.set_attr(span, "style", css)
+    d.add_text("MMMM", span)
+    let styles = compute_all(d, [])
+    let tree = layout(d, styles, 800)
+    let (_, _, w, _) = find_block_of(tree, span) ?? (0, 0, 0, 0)
+    w
+}
+
+test "inline-block shrink-to-fit uses bold advances" {
+    assert inline_block_text_width(true) > inline_block_text_width(false)
+}
+
+fn broken_image_width(bold: bool) -> u64 {
+    let d = Dom.new()
+    let root = d.add(.Document, "", NO_PARENT)
+    let body = d.add(.Element, "body", root)
+    let img = d.add(.Element, "img", body)
+    d.set_attr(img, "alt", "MMMM")
+    if bold {
+        d.set_attr(img, "style", "font-weight: bold")
+    }
+    let styles = compute_all(d, [])
+    let tree = layout(d, styles, 800)
+    let (_, _, w, _) = find_atom_of(tree, img) ?? (0, 0, 0, 0)
+    w
+}
+
+test "broken image placeholder measures the alt run's style" {
+    assert broken_image_width(true) > broken_image_width(false)
+}
+
+// ---------------------------------------------------------------------------
+// Resources during shrink-to-fit measurement
+
+test "inline-block shrink-to-fit sees real image sizes" {
+    provide { std.sys.MemFs } {
+        let page = "<html><body><span id=\"target\" style=\"display: inline-block\"><img src=\""
+        page.push(image_uri(40, 10))
+        page.push("\" alt=\"x\"></span></body></html>")
+        let (d, tree) = layout_page(page, 800)?
+        let target = find_by_id(d, "target")
+        assert target != NO_PARENT
+        let (_, _, w, _) = find_block_of(tree, target) ?? (0, 0, 0, 0)
+        assert w == 40
+    }
+}
+
+test "flex item shrink-to-fit sees real image sizes" {
+    provide { std.sys.MemFs } {
+        let page = "<html><body><div style=\"display: flex\"><div id=\"target\"><img src=\""
+        page.push(image_uri(40, 10))
+        page.push("\" alt=\"x\"></div></div></body></html>")
+        let (d, tree) = layout_page(page, 800)?
+        let target = find_by_id(d, "target")
+        assert target != NO_PARENT
+        let (_, _, w, _) = find_block_of(tree, target) ?? (0, 0, 0, 0)
+        assert w == 40
+    }
+}
+
+test "absolute shrink-to-fit sees real image sizes" {
+    provide { std.sys.MemFs } {
+        let page = "<html><body><div style=\"position: relative; width: 300px\"><div id=\"target\" style=\"position: absolute; left: 0\"><img src=\""
+        page.push(image_uri(40, 10))
+        page.push("\" alt=\"x\"></div></div></body></html>")
+        let (d, tree) = layout_page(page, 800)?
+        let target = find_by_id(d, "target")
+        assert target != NO_PARENT
+        let (_, _, w, _) = find_block_of(tree, target) ?? (0, 0, 0, 0)
+        assert w == 40
+    }
+}

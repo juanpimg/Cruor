@@ -1,14 +1,14 @@
 # ADR-002 — Backend de accesibilidad de plataforma (F7-A11Y)
 
-- **Estado**: **ACEPTADO (ADR-002, 2026-11-20) — PARCIAL**. El árbol de accesibilidad del motor (`crates/browser/src/a11y/`) sigue siendo la fuente de verdad y está cubierto por tests; el backend `accesskit` que lo publicaba al bus del sistema se retiró junto con el shell de ventana legacy (`cde4e033`), así que hoy no hay publicación AT. F7-A11Y vuelve a `partial` hasta que `megi-rune` cablee su propio backend.
-- **Contexto**: `crates/js` expone un árbol de accesibilidad determinista (`A11yNode`, `AccessibilityTree`, `window.__megiAccessibilityTree()`) con roles, nombres accesibles, estados y jerarquía. El puente a la API de accesibilidad del sistema operativo (AT-SPI en Linux, UI Automation en Windows, NSAccessibility en macOS) ya está implementado mediante `accesskit`; F7-A11Y sigue `partial` únicamente por la verificación en CI con un bus AT real y los widgets nativos.
+- **Estado**: **ACEPTADO (ADR-002, 2026-11-20) — PARCIAL**. El árbol de accesibilidad del motor (`crates/browser/src/a11y/`) sigue siendo la fuente de verdad y está cubierto por tests; el backend `accesskit` que lo publicaba al bus del sistema se retiró junto con el shell de ventana legacy (`cde4e033`), así que hoy no hay publicación AT. F7-A11Y vuelve a `partial` hasta que `cruor-rune` cablee su propio backend.
+- **Contexto**: `crates/js` expone un árbol de accesibilidad determinista (`A11yNode`, `AccessibilityTree`, `window.__cruorAccessibilityTree()`) con roles, nombres accesibles, estados y jerarquía. El puente a la API de accesibilidad del sistema operativo (AT-SPI en Linux, UI Automation en Windows, NSAccessibility en macOS) ya está implementado mediante `accesskit`; F7-A11Y sigue `partial` únicamente por la verificación en CI con un bus AT real y los widgets nativos.
 
 ## Decisión
 
 Autorizar **`accesskit` 0.25.x** (y sus adaptadores de plataforma `accesskit_unix`, `accesskit_windows`, `accesskit_macos`) como dependencias externas de bajo nivel **exclusivamente en `crates/browser`**, tras la matriz §3.1 de `docs/ARCHITECTURE.md`.
 
-- `accesskit` es una biblioteca de infraestructura de accesibilidad multiplataforma, **Rust puro**, sin FFI escrita a mano en los crates de Megi; expone una API segura (`Tree`, `Node`, `Role`, `Action`, `TreeUpdate`) que respeta `#![forbid(unsafe_code)]` en nuestro código.
-- La responsabilidad de Megi sigue siendo propia: construir el árbol semántico desde el DOM (ya hecho en `crates/js`), mapear roles/estados/nombres a AccessKit, decidir qué nodos se publican y gestionar el ciclo de vida del adaptedor por pestaña.
+- `accesskit` es una biblioteca de infraestructura de accesibilidad multiplataforma, **Rust puro**, sin FFI escrita a mano en los crates de Cruor; expone una API segura (`Tree`, `Node`, `Role`, `Action`, `TreeUpdate`) que respeta `#![forbid(unsafe_code)]` en nuestro código.
+- La responsabilidad de Cruor sigue siendo propia: construir el árbol semántico desde el DOM (ya hecho en `crates/js`), mapear roles/estados/nombres a AccessKit, decidir qué nodos se publican y gestionar el ciclo de vida del adaptedor por pestaña.
 - La dependencia se añade **detrás de una feature `a11y`** (no incluida en el build mínimo `--no-default-features`), de modo que el Motor JS-free y los builds embebidos no arrastren el adaptador de plataforma.
 - El adaptador de plataforma se activa **sólo en la ventana interactiva** (`crates/browser`), nunca en `crates/render` (que permanece con cero dependencias externas nuevas) ni en el pipeline headless determinista (los goldens PNG no cambian).
 
@@ -40,7 +40,7 @@ Autorizar **`accesskit` 0.25.x** (y sus adaptadores de plataforma `accesskit_uni
   y nunca reenvían el resto (patrón `TreeUpdate` de AccessKit con caché central, el
   mismo que usa Servo). Añadir o quitar un hijo refresca el nodo padre porque su
   lista de hijos forma parte del nodo.
-- Pendiente: el backend AccessKit **feature-gateado en `megi-rune`**. El shell
+- Pendiente: el backend AccessKit **feature-gateado en `cruor-shell`**. El shell
   construirá `AccessibilityTree::from_snapshot(...)` con `SnapshotNode`, aplicará
   `diff` contra su caché y enviará el `TreeUpdate` resultante al adaptador de
   plataforma. No hay backend del sistema operativo todavía y esta ADR no cambia de

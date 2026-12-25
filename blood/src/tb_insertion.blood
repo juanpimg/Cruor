@@ -1,0 +1,447 @@
+namespace cruor_html
+
+// Node/attribute insertion, foster parenting and script execution.
+// Ported from crates/html/src/tree_builder/insertion.rs.
+
+// "Appropriate place for inserting a node" (§13.2.6.1), with foster parenting.
+pub fn TreeBuilder.appropriate_place_for_inserting_node(
+    tb: TreeBuilder,
+    override_target: Option<cruor_core.NodeId>,
+) -> AdjustedInsertionLocation {
+    let target = match override_target {
+        .Some(id) => id,
+        .None => match tb.current_node() {
+            .Some(id) => id,
+            .None => tb.doc.root(),
+        },
+    }
+    let is_foster_target = false
+    if tb.foster_parenting {
+        if tb.doc.node(target).as_element() is .Some(el) {
+            is_foster_target = el.r#namespace == cruor_core.Namespace.Html
+                && (el.local_name == "table"
+                    || el.local_name == "tbody"
+                    || el.local_name == "tfoot"
+                    || el.local_name == "thead"
+                    || el.local_name == "tr")
+        }
+    }
+
+    let loc = AdjustedInsertionLocation {
+        parent: target,
+        insert_before_sibling: .None,
+    }
+    if is_foster_target {
+        let last_template: Option<u64> = .None
+        let last_table: Option<u64> = .None
+        let i = tb.open_elements.len()
+        while i > 0 {
+            i -= 1
+            if last_template.is_none() && tb.node_in_html(tb.open_elements[i], "template") {
+                last_template = .Some(i)
+            }
+            if last_table.is_none() && tb.node_in_html(tb.open_elements[i], "table") {
+                last_table = .Some(i)
+            }
+        }
+        if last_template is .Some(tmpl_idx) {
+            let after_table = match last_table {
+                .Some(tbl_idx) => tmpl_idx > tbl_idx,
+                .None => true,
+            }
+            if after_table {
+                let tmpl_id = tb.open_elements[tmpl_idx]
+                let frag_id = match tb.doc.node(tmpl_id).as_element() {
+                    .Some(el) => match el.template_contents {
+                        .Some(frag) => frag,
+                        .None => tmpl_id,
+                    },
+                    .None => tmpl_id,
+                }
+                return AdjustedInsertionLocation {
+                    parent: frag_id,
+                    insert_before_sibling: .None,
+                }
+            }
+        }
+        if last_table is .Some(tbl_idx) {
+            let table_id = tb.open_elements[tbl_idx]
+            match tb.doc.parent_of(table_id) {
+                .Some(parent_id) => {
+                    loc = AdjustedInsertionLocation {
+                        parent: parent_id,
+                        insert_before_sibling: .Some(table_id),
+                    }
+                }
+                .None => {
+                    let prev_idx = if tbl_idx > 0 { tbl_idx - 1 } else { 0 }
+                    loc = AdjustedInsertionLocation {
+                        parent: tb.open_elements[prev_idx],
+                        insert_before_sibling: .None,
+                    }
+                }
+            }
+        } else {
+            let first = if tb.open_elements.len() > 0 {
+                tb.open_elements[0]
+            } else {
+                tb.doc.root()
+            }
+            loc = AdjustedInsertionLocation { parent: first, insert_before_sibling: .None }
+        }
+    }
+
+    // Inside a <template>, redirect to its template contents.
+    if tb.open_html_count("template") > 0 || tb.fragment_context_node.is_some() {
+        if tb.doc.node(loc.parent).as_element() is .Some(el) {
+            if el.r#namespace == cruor_core.Namespace.Html && el.local_name == "template" {
+                if el.template_contents is .Some(frag_id) {
+                    loc.parent = frag_id
+                    loc.insert_before_sibling = .None
+                }
+            }
+        }
+    }
+    loc
+}
+
+// The current node when it is the HTML <script> whose text was just tokenized.
+pub fn TreeBuilder.current_script_element(
+    tb: TreeBuilder,
+) -> Option<cruor_core.NodeId> {
+    let current = match tb.current_node() {
+        .Some(id) => id,
+        .None => return .None,
+    }
+    match tb.doc.node(current).as_element() {
+        .Some(element) => {
+            if element.r#namespace == cruor_core.Namespace.Html && element.local_name == "script" {
+                .Some(current)
+            } else {
+                .None
+            }
+        }
+        .None => .None,
+    }
+}
+
+// Executes a parser-inserted <script> element (inline scripts only, WP-6.4).
+pub fn TreeBuilder.execute_parser_inserted_script(
+    mut tb: TreeBuilder,
+    script_id: cruor_core.NodeId,
+) {
+    if !tb.scripting_enabled || !tb.script_executor.installed {
+        return
+    }
+    let has_src = false
+    if tb.doc.node(script_id).as_element() is .Some(element) {
+        if element.get_attribute("src") is .Some(_) {
+            has_src = true
+        }
+    }
+    if has_src {
+        return
+    }
+    if tb.script_executions >= tb.parse_options.max_script_executions {
+        tb.limit_violations.scripts_skipped =
+            cruor_core.sat_add(tb.limit_violations.scripts_skipped, 1)
+        return
+    }
+    tb.script_executions += 1
+    let limit = tb.parse_options.max_script_text_bytes
+    let script_text = ""
+    let child = tb.doc.first_child_of(script_id)
+    while child is .Some(child_id) {
+        if tb.doc.node(child_id).as_text() is .Some(data) {
+            if script_text.len() < limit {
+                script_text.push(data)
+                if script_text.len() > limit {
+                    let end = limit
+                    while end > 0 && !script_text.is_char_boundary(end) {
+                        end -= 1
+                    }
+                    script_text = script_text[0..end].clone()
+                }
+            }
+        }
+        child = tb.doc.next_sibling_of(child_id)
+    }
+    // Take the executor out as a local so the `mut` receiver and `mut tb.doc`
+    // have distinct roots, then write the mutated executor back (its `runs`
+    // and `small_writes_remaining` counters must survive the call).
+    let exec = tb.script_executor.clone()
+    let execution = ScriptExecutor.execute(
+        mut exec,
+        mut tb.doc,
+        script_text.clone(),
+        "<script>",
+    )
+    tb.script_executor = exec
+    tb.script_log.push(script_text.clone())
+    if !execution.written_html.is_empty() {
+        let remaining =
+            cruor_core.sat_sub(tb.parse_options.max_written_bytes, tb.written_bytes)
+        if execution.written_html.len() > remaining {
+            let end = remaining
+            while end > 0 && !execution.written_html.is_char_boundary(end) {
+                end -= 1
+            }
+            tb.limit_violations.written_bytes_dropped = cruor_core.sat_add(
+                tb.limit_violations.written_bytes_dropped,
+                execution.written_html.len() - end,
+            )
+            tb.written_bytes = tb.parse_options.max_written_bytes
+            if end > 0 {
+                tb.pending_written_html
+                    .push(execution.written_html[0..end].clone())
+            }
+        } else {
+            tb.written_bytes += execution.written_html.len()
+            tb.pending_written_html.push(execution.written_html.clone())
+        }
+    }
+    match execution.error {
+        .Some(error) => tb.script_errors.push(error),
+        .None => {}
+    }
+    tb.prune_stale_open_elements()
+}
+
+pub fn TreeBuilder.insert_node_at_adjusted_location(
+    mut tb: TreeBuilder,
+    node_id: cruor_core.NodeId,
+) {
+    // Fast path: no foster parenting, no open template, no fragment context.
+    if !tb.foster_parenting
+        && tb.fragment_context_node.is_none()
+        && tb.open_html_count("template") == 0
+    {
+        if tb.current_node() is .Some(current) {
+            if current != tb.doc.root() {
+                let _ = tb.doc.append_child(current, node_id)
+                return
+            }
+        }
+    }
+    let loc = tb.appropriate_place_for_inserting_node(.None)
+    // Once a script detached the document element, drop such tokens.
+    if loc.parent == tb.doc.root() && tb.html_element_seen {
+        tb.limit_violations.detached_insertions += 1
+        return
+    }
+    match loc.insert_before_sibling {
+        .Some(sib) => {
+            let _ = tb.doc.insert_before(sib, node_id)
+        }
+        .None => {
+            let _ = tb.doc.append_child(loc.parent, node_id)
+        }
+    }
+}
+
+// Truncates raw attributes to the per-element limit, counting violations.
+pub fn TreeBuilder.cap_attribute_slice(
+    mut tb: TreeBuilder,
+    raw_attrs: [(str, str)],
+) -> u64 {
+    let max = tb.parse_options.max_attributes_per_element
+    if raw_attrs.len() > max {
+        tb.limit_violations.attributes_dropped += raw_attrs.len() - max
+        max
+    } else {
+        raw_attrs.len()
+    }
+}
+
+pub fn TreeBuilder.build_attributes(
+    mut tb: TreeBuilder,
+    raw_attrs: [(str, str)],
+) -> Vec<cruor_core.Attribute> {
+    if raw_attrs.is_empty() {
+        return []
+    }
+    let kept = tb.cap_attribute_slice(raw_attrs.clone())
+    let out: Vec<cruor_core.Attribute> = []
+    let i = 0
+    while i < kept {
+        out.push(cruor_core.Attribute.new_utf8(
+            raw_attrs[i].0.clone(),
+            raw_attrs[i].1.clone(),
+        ))
+        i += 1
+    }
+    out
+}
+
+pub fn TreeBuilder.insert_element(
+    mut tb: TreeBuilder,
+    ns: cruor_core.Namespace,
+    name: str,
+    raw_attrs: [(str, str)],
+) -> cruor_core.NodeId {
+    if ns == cruor_core.Namespace.Html && name == "select" {
+        tb.has_select_element = true
+    }
+    let attrs = tb.build_attributes(raw_attrs)
+    let el_id = tb.doc.create_element(ns, name.clone(), attrs)
+    tb.insert_node_at_adjusted_location(el_id)
+    if ns == cruor_core.Namespace.Html {
+        tb.push_open_html_element(el_id, name)
+    } else {
+        tb.push_open_element(el_id)
+    }
+    el_id
+}
+
+// Same max_depth/max_nodes gates as inbound tokens for internally created nodes.
+pub fn TreeBuilder.parser_node_budget_allows(mut tb: TreeBuilder) -> bool {
+    if tb.open_elements.len() >= tb.parse_options.max_depth {
+        tb.limit_violations.depth_exceeded =
+            cruor_core.sat_add(tb.limit_violations.depth_exceeded, 1)
+        return false
+    }
+    if tb.doc.len() >= tb.parse_options.max_nodes {
+        tb.limit_violations.nodes_exceeded =
+            cruor_core.sat_add(tb.limit_violations.nodes_exceeded, 1)
+        return false
+    }
+    true
+}
+
+pub fn TreeBuilder.insert_html_element(
+    mut tb: TreeBuilder,
+    name: str,
+    raw_attrs: [(str, str)],
+) -> cruor_core.NodeId {
+    tb.insert_element(.Html, name, raw_attrs)
+}
+
+// Converts owned token attributes into Attributes, enforcing the cap.
+pub fn TreeBuilder.build_attributes_owned(
+    mut tb: TreeBuilder,
+    raw_attrs: Vec<(str, str)>,
+) -> Vec<cruor_core.Attribute> {
+    if raw_attrs.is_empty() {
+        return []
+    }
+    let max = tb.parse_options.max_attributes_per_element
+    if raw_attrs.len() > max {
+        tb.limit_violations.attributes_dropped += raw_attrs.len() - max
+    }
+    let out: Vec<cruor_core.Attribute> = []
+    let limit = cruor_core.min_u64(raw_attrs.len(), max)
+    let i = 0
+    while i < limit {
+        let name = raw_attrs[i].0.clone()
+        let value = raw_attrs[i].1.clone()
+        out.push(cruor_core.Attribute.new_utf8(name, value))
+        i += 1
+    }
+    out
+}
+
+pub fn TreeBuilder.insert_html_element_owned(
+    mut tb: TreeBuilder,
+    name: str,
+    raw_attrs: Vec<(str, str)>,
+) -> cruor_core.NodeId {
+    if name == "select" {
+        tb.has_select_element = true
+    }
+    let attrs = tb.build_attributes_owned(raw_attrs)
+    let el_id = tb.doc.create_element(.Html, name.clone(), attrs)
+    tb.insert_node_at_adjusted_location(el_id)
+    tb.push_open_element(el_id)
+    el_id
+}
+
+pub fn TreeBuilder.create_html_element(
+    mut tb: TreeBuilder,
+    name: str,
+    raw_attrs: [(str, str)],
+) -> cruor_core.NodeId {
+    let attrs = tb.build_attributes(raw_attrs)
+    tb.doc.create_element(.Html, name, attrs)
+}
+
+pub fn TreeBuilder.create_foreign_element(
+    mut tb: TreeBuilder,
+    ns: cruor_core.Namespace,
+    mut name: str,
+    raw_attrs: [(str, str)],
+) -> cruor_core.NodeId {
+    if ns == cruor_core.Namespace.Svg {
+        let name_lower = std.text.ascii_lower_str(name)
+        match svg_element_name_adjustment(name_lower) {
+            .Some(adjusted) => name = adjusted,
+            .None => {}
+        }
+    }
+    let kept = tb.cap_attribute_slice(raw_attrs.clone())
+    let attrs: Vec<cruor_core.Attribute> = []
+    let i = 0
+    while i < kept {
+        let raw_k = raw_attrs[i].0.clone()
+        let v = raw_attrs[i].1.clone()
+        let k = raw_k
+        if ns == cruor_core.Namespace.MathMl && k == "definitionurl" {
+            k = "definitionURL"
+        }
+        if ns == cruor_core.Namespace.Svg {
+            let k_lower = std.text.ascii_lower_str(k)
+            match svg_attribute_adjustment(k_lower) {
+                .Some(adjusted) => k = adjusted,
+                .None => {}
+            }
+        }
+        match foreign_attribute_adjustment(k) {
+            .Some(adjustment) => attrs.push(cruor_core.Attribute {
+                r#namespace: adjustment.2,
+                prefix: adjustment.0,
+                local_name: adjustment.1,
+                value: cruor_core.utf16_units(v),
+            }),
+            .None => attrs.push(cruor_core.Attribute.new_utf8(k, v)),
+        }
+        i += 1
+    }
+    tb.doc.create_element(ns, name, attrs)
+}
+
+pub fn TreeBuilder.insert_foreign_element(
+    mut tb: TreeBuilder,
+    ns: cruor_core.Namespace,
+    name: str,
+    raw_attrs: [(str, str)],
+) -> cruor_core.NodeId {
+    let el_id = tb.create_foreign_element(ns, mut name.clone(), raw_attrs)
+    tb.insert_node_at_adjusted_location(el_id)
+    tb.push_open_element(el_id)
+    el_id
+}
+
+pub fn TreeBuilder.insert_comment(
+    mut tb: TreeBuilder,
+    data: str,
+    override_parent: Option<cruor_core.NodeId>,
+) {
+    let comment_id = tb.doc.create_node(cruor_core.NodeKind.Comment(cruor_core.utf16_units(data)))
+    match override_parent {
+        .Some(parent_id) => {
+            let _ = tb.doc.append_child(parent_id, comment_id)
+        }
+        .None => tb.insert_node_at_adjusted_location(comment_id),
+    }
+}
+
+pub fn TreeBuilder.insert_processing_instruction(
+    mut tb: TreeBuilder,
+    target: str,
+    data: str,
+) {
+    let pi_id = tb.doc.create_node(cruor_core.NodeKind.ProcessingInstruction {
+        target: target.clone(),
+        data: cruor_core.utf16_units(data),
+    })
+    tb.insert_node_at_adjusted_location(pi_id)
+}

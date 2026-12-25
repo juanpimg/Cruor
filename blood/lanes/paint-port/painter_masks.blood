@@ -1,0 +1,155 @@
+namespace cruor_paint
+
+// Alpha masks built from computed `mask-image` layers (CSS Masking 1 §6.1, #2332).
+//
+// `mask-image` is a comma-separated list of `<image>` layers. `url()` layers
+// were already decoded by the render crate into the same image cache as
+// `background-image`; gradient layers are rasterized by the raster lane.
+// Multiple layers are composited with `mask-composite: add` (source-over: the
+// first, top layer covers the ones below it). The result is an alpha-only mask
+// consumed by the rasterizer's PushMaskGroup.
+//
+// Ported from crates/paint/src/painter/masks.rs. The image paths are complete;
+// gradient rasterization needs the sibling raster lane (NOTES.md).
+
+// Largest mask bitmap edge: mirrors the gradient rasterization budget so a
+// hostile box cannot allocate an unbounded pixmap.
+pub const MAX_MASK_DIMENSION: u32 = 4096
+
+// Builds the composed alpha mask for a box's border box, if it has any usable
+// `mask-image` layer.
+//
+// Layer order is top-first, as computed. Single-layer boxes take a fast path
+// that reuses the decoded bitmap or gradient raster verbatim, so documents
+// written before multi-layer support keep their exact pixels. A layer whose
+// `url()` was not fetched/decoded is transparent black per CSS Masking 1 and
+// adds no coverage; when no layer yields a bitmap the box paints unmasked.
+pub fn mask_bitmap_for_box(
+    border: Rect,
+    layers: [MaskLayer],
+    backgrounds: Map<str, RgbaImage>,
+) -> Option<RgbaImage> {
+    match layers.len() {
+        0 => .None,
+        1 => match layers[0].clone() {
+            .Image(url) => non_empty_lookup(backgrounds, url),
+            .Gradient(gradient) => gradient_mask_bitmap(border, gradient),
+        },
+        _ => composite_mask_bitmap(border, layers, backgrounds),
+    }
+}
+
+priv fn non_empty_lookup(backgrounds: Map<str, RgbaImage>, url: str) -> Option<RgbaImage> {
+    match backgrounds.lookup(url) {
+        .Some(image) => {
+            if image.is_empty() { .None } else { .Some(image) }
+        }
+        .None => .None,
+    }
+}
+
+// Size of every bitmap generated for a box mask (its border box, capped).
+pub fn mask_dimensions(border: Rect) -> (u32, u32) {
+    let width = border.width.ceil().max(1.0).min(MAX_MASK_DIMENSION.to_f32()).to_u32()
+    let height = border.height.ceil().max(1.0).min(MAX_MASK_DIMENSION.to_f32()).to_u32()
+    (width, height)
+}
+
+// Rasterizes a `mask-image` gradient into an RGBA alpha mask.
+//
+// Needs the raster lane's gradient rasterizer (`rasterize_display_list_with_config`),
+// which is not part of this lane; gradient layers therefore contribute no
+// coverage here (NOTES.md). The image-layer path is unaffected.
+pub fn gradient_mask_bitmap(border: Rect, gradient: Gradient) -> Option<RgbaImage> {
+    .None
+}
+
+// Composites every usable layer into one alpha bitmap (`mask-composite: add`).
+pub fn composite_mask_bitmap(
+    border: Rect,
+    layers: [MaskLayer],
+    backgrounds: Map<str, RgbaImage>,
+) -> Option<RgbaImage> {
+    let dimensions = mask_dimensions(border)
+    let width = dimensions.0
+    let height = dimensions.1
+    let pixel_count = width.to_u64().checked_mul(height.to_u64()) catch { _ => return .None }
+    let coverage: Vec<u8> = []
+    let i = 0
+    while i < pixel_count {
+        coverage.push(0)
+        i += 1
+    }
+    let has_layer = false
+    // Source-over in list order: paint the bottom layer first, then cover it
+    // with the layers above, like the CSS `add` compositing operator.
+    let i = layers.len()
+    while i > 0 {
+        i -= 1
+        let source: Option<RgbaImage> = match layers[i].clone() {
+            .Image(url) => non_empty_lookup(backgrounds.clone(), url),
+            .Gradient(gradient) => gradient_mask_bitmap(border, gradient),
+        }
+        match source {
+            .Some(bitmap) => {
+                has_layer = true
+                composite_source_over(mut coverage, width, height, bitmap)
+            }
+            .None => {}
+        }
+    }
+    if !has_layer {
+        return .None
+    }
+    let data: Vec<u8> = []
+    for alpha in coverage {
+        data.push(0xFF)
+        data.push(0xFF)
+        data.push(0xFF)
+        data.push(alpha)
+    }
+    // The buffer is exactly width*height*4 bytes, so construction cannot fail;
+    // the blank fallback only satisfies the `fails` signature.
+    .Some(RgbaImage.new(width, height, data) ?? RgbaImage.blank())
+}
+
+// Composites `source` over `coverage` with the source-over operator.
+//
+// The mask is stretch-fitted to the box using the same pixel mapping as the
+// rasterizer's paint_mask_group, so a multi-layer mask samples its bitmaps
+// identically to a single-layer one.
+pub fn composite_source_over(
+    mut coverage: Vec<u8>,
+    width: u32,
+    height: u32,
+    source: RgbaImage,
+) {
+    let dimensions = source.dimensions()
+    if dimensions.0 == 0 || dimensions.1 == 0 {
+        return
+    }
+    let source_width = dimensions.0.to_u64()
+    let source_height = dimensions.1.to_u64()
+    for y in 0..height {
+        let source_y = (y.to_u64() * source_height / height.to_u64())
+            .min(source_height - 1)
+            .to_u32()
+        for x in 0..width {
+            let source_x = (x.to_u64() * source_width / width.to_u64())
+                .min(source_width - 1)
+                .to_u32()
+            let pixel = match source.pixel(source_x, source_y) {
+                .Some(pixel) => pixel,
+                .None => continue,
+            }
+            let source_alpha = pixel[3].to_u32()
+            if source_alpha == 0 {
+                continue
+            }
+            let index = y.to_u64() * width.to_u64() + x.to_u64()
+            let destination = coverage[index].to_u32()
+            let composited = source_alpha + destination * (255 - source_alpha) / 255
+            coverage[index] = composited.min(255).to_u8()
+        }
+    }
+}

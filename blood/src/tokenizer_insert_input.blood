@@ -1,0 +1,95 @@
+namespace cruor_html
+
+// document.write input insertion and the line-start table merge.
+// Split from tokenizer_helpers.blood to stay under the size cap.
+
+// Inserts `html` into the input stream at the current position (document.write).
+pub fn Tokenizer.insert_input(mut t: Tokenizer, html: str) {
+    if html.is_empty() {
+        return
+    }
+    let (inserted, errors, inserted_line_starts, inserted_has_wide) =
+        preprocess_str_with_line_starts(html)
+    let remaining = MAX_PARSE_ERRORS - t.errors.len()
+    let take = cruor_core.min_u64(errors.len(), remaining)
+    let i = 0
+    while i < take {
+        t.errors.push(errors[i].clone())
+        i += 1
+    }
+    if inserted.is_empty() {
+        return
+    }
+    // A reconsume request means the next character to process is at `pos - 1`.
+    let insert_at = cruor_core.min_u64(
+        if t.reconsume { cruor_core.sat_sub(t.pos, 1) } else { t.pos },
+        t.input.len(),
+    )
+    let inserted_len = inserted.len()
+
+    // Merge line starts: keep entries at or before the insertion point, then
+    // the inserted ones (shifted), then the rest (shifted by the inserted length).
+    let split = partition_point_le(t.line_starts.view_of(), insert_at)
+    let merged: Vec<u32> = []
+    let j = 0
+    while j < split {
+        merged.push(t.line_starts[j])
+        j += 1
+    }
+    let k = 1
+    while k < inserted_line_starts.len() {
+        merged.push((insert_at + inserted_line_starts[k].to_u64()).to_u32())
+        k += 1
+    }
+    let m = split
+    while m < t.line_starts.len() {
+        merged.push((t.line_starts[m].to_u64() + inserted_len).to_u32())
+        m += 1
+    }
+    t.line_starts = merged
+
+    // Splice the inserted code points into the input.
+    let spliced: Vec<u32> = []
+    let p = 0
+    while p < insert_at {
+        spliced.push(t.input[p])
+        p += 1
+    }
+    for cp in inserted.view_of() {
+        spliced.push(cp)
+    }
+    let q = insert_at
+    while q < t.input.len() {
+        spliced.push(t.input[q])
+        q += 1
+    }
+    t.input = spliced
+    if t.reconsume {
+        t.pos += inserted_len
+    }
+
+    // Rebuild the UTF-16 column prefix table when astral code points exist.
+    if !t.wide_prefix.is_empty() || inserted_has_wide {
+        let prefix: Vec<u32> = [0]
+        for cp in t.input.view_of() {
+            let previous = prefix[prefix.len() - 1]
+            prefix.push(previous + if cp > 0xFFFF { 1 } else { 0 })
+        }
+        t.wide_prefix = prefix
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Tests (ports src/tokenizer/helpers.rs mod tests).
+// ---------------------------------------------------------------------------
+
+test "tokenizer helpers: push temp enforces a byte cap on u32 buffers" {
+    // #1736: temp_buffer stores u32 code points (4 bytes each); the cap is bytes.
+    let tokenizer = Tokenizer.from_str_input("", TokenizerConfig.default())
+    tokenizer.max_token_bytes = 8
+    tokenizer.push_temp(0x61)
+    tokenizer.push_temp(0x62)
+    tokenizer.push_temp(0x63)
+    assert tokenizer.temp_buffer == [0x61, 0x62]
+    assert tokenizer.token_bytes_dropped == 1
+}

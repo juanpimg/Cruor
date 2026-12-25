@@ -1,0 +1,498 @@
+namespace cruor_svg
+
+// RGBA canvas, coverage compositing and pattern tiling.
+// Ported from crates/svg/src/raster/canvas.rs.
+
+// RGBA canvas with a reusable coverage buffer.
+pub struct Canvas {
+    pub width: u64,
+    pub height: u64,
+    pub pixels: Vec<u8>,
+    pub coverage: Vec<f32>,
+    // Device-pixel bounds `(x0, y0, x1, y1)` (max exclusive) of the coverage
+    // written since the last clear; None means the whole buffer is zero.
+    pub coverage_bounds: Option<(u64, u64, u64, u64)>,
+}
+
+pub fn Canvas.new(width: u64, height: u64) -> Canvas {
+    let pixel_count = width * height
+    Canvas {
+        width,
+        height,
+        pixels: Vec.filled(pixel_count * 4, 0u8),
+        coverage: Vec.filled(pixel_count, 0.0f32),
+        coverage_bounds: Option.None,
+    }
+}
+
+// Records that coverage was written in [x0, x1) x [y0, y1) (must be clamped).
+pub fn Canvas.mark_coverage(mut c: Canvas, x0: u64, y0: u64, x1: u64, y1: u64) {
+    if x0 >= x1 || y0 >= y1 {
+        return
+    }
+    c.coverage_bounds = match c.coverage_bounds {
+        Option.None => Option.Some((x0, y0, x1, y1)),
+        Option.Some(existing) => {
+            let (ax0, ay0, ax1, ay1) = existing
+            Option.Some((
+                min_u64(ax0, x0),
+                min_u64(ay0, y0),
+                max_u64(ax1, x1),
+                max_u64(ay1, y1),
+            ))
+        }
+    }
+}
+
+// Records that coverage may have been written anywhere on the canvas.
+pub fn Canvas.mark_full_coverage(mut c: Canvas) {
+    c.coverage_bounds = Option.Some((0, 0, c.width, c.height))
+}
+
+pub fn Canvas.clear_coverage(mut c: Canvas) {
+    match c.coverage_bounds {
+        Option.Some(bounds) => {
+            let (x0, y0, x1, y1) = bounds
+            for y in y0..y1 {
+                let row = y * c.width
+                for x in x0..x1 {
+                    c.coverage[row + x] = 0.0
+                }
+            }
+            c.coverage_bounds = Option.None
+        }
+        Option.None => {}
+    }
+}
+
+// Composites the current coverage buffer with a resolved paint.
+pub fn Canvas.composite_paint(
+    mut c: Canvas,
+    paint: PreparedPaint,
+    opacity: f32,
+    context: PaintContext,
+    resources: RenderResources,
+    mut budget: PatternBudget,
+) fails { SvgError } {
+    match paint {
+        .Solid(color) => {
+            let alpha = (color.a.to_f32() / 255.0) * f32_clamp(opacity, 0.0, 1.0)
+            c.composite(color, alpha)
+        }
+        .Gradient(index, inverse) => {
+            c.composite_gradient(
+                resources.gradients[index],
+                inverse,
+                f32_clamp(opacity, 0.0, 1.0),
+            )
+        }
+        .Pattern(index) => c.composite_pattern(
+            resources.patterns[index],
+            opacity,
+            context,
+            resources,
+            mut budget,
+        ),
+    }
+}
+
+// Tiles a pattern over the current coverage (clipped by it), rendering the
+// pattern content once per tile. Tile count is capped by MAX_PATTERN_TILES.
+fn Canvas.composite_pattern(
+    mut c: Canvas,
+    spec: PatternSpec,
+    opacity: f32,
+    context: PaintContext,
+    resources: RenderResources,
+    mut budget: PatternBudget,
+) fails { SvgError } {
+    if context.depth >= MAX_PATTERN_DEPTH || !spec.usable() {
+        return
+    }
+    let tile = spec.tile_box(context.bbox)
+    let (px, py, width, height) = tile
+    if f32_abs(width) < MIN_PATTERN_TILE || f32_abs(height) < MIN_PATTERN_TILE {
+        return
+    }
+    let content = spec.content_transform(context.bbox)
+    // Pattern space -> device pixels (patternTransform applies to the whole pattern).
+    let base = context.viewport.then(context.shape_transform).then(spec.transform)
+    let inverse = match Transform.inverse(base) {
+        .Some(inverse) => inverse,
+        .None => return,
+    }
+    let min_x = f32_infinity()
+    let min_y = f32_infinity()
+    let max_x = f32_neg_infinity()
+    let max_y = f32_neg_infinity()
+    let canvas_w = c.width.to_f32()
+    let canvas_h = c.height.to_f32()
+    let corners: Vec<(f32, f32)> = [(0.0, 0.0), (canvas_w, 0.0), (0.0, canvas_h), (canvas_w, canvas_h)]
+    for i in 0..corners.len() {
+        let (x, y) = inverse.apply(corners[i].0, corners[i].1)
+        if !x.is_finite() || !y.is_finite() {
+            return
+        }
+        min_x = f32_min(min_x, x)
+        min_y = f32_min(min_y, y)
+        max_x = f32_max(max_x, x)
+        max_y = f32_max(max_y, y)
+    }
+    // Tile span in f32: a huge but finite patternTransform can exceed i64, and
+    // clamping the absolute index would silently move or drop a valid pattern.
+    let i0f = ((min_x - px) / width).floor()
+    let i1f = ((max_x - px) / width).ceil()
+    let j0f = ((min_y - py) / height).floor()
+    let j1f = ((max_y - py) / height).ceil()
+    let columns = i1f - i0f + 3.0
+    let rows = j1f - j0f + 3.0
+    if !columns.is_finite()
+        || !rows.is_finite()
+        || columns * rows > MAX_PATTERN_TILES.to_f32()
+    {
+        fail SvgError.Limit("pattern tile budget exceeded (too many repetitions)")
+    }
+    if columns <= 0.0 || rows <= 0.0 {
+        return
+    }
+    // Charge the whole tile grid against the global budget before any work (#439).
+    let tiles = sat_mul(columns.ceil().to_u64(), rows.ceil().to_u64())
+    if tiles > budget.tiles {
+        fail SvgError.Limit("global pattern tile budget exceeded")
+    }
+    budget.tiles -= tiles
+    let i0 = sat_sub_i64(i0f.to_i64(), 1)
+    let i1 = sat_add_i64(i1f.to_i64(), 1)
+    let j0 = sat_sub_i64(j0f.to_i64(), 1)
+    let j1 = sat_add_i64(j1f.to_i64(), 1)
+    let column = i0
+    while column <= i1 {
+        let row = j0
+        while row <= j1 {
+            let origin = Transform.translate(
+                px + column.to_f32() * width,
+                py + row.to_f32() * height,
+            )
+            let content_to_device = base.then(origin).then(content)
+            // Tile quad in device pixels for clipping/canvas sizing.
+            let quad = base.then(origin)
+            let tile_min_x = f32_infinity()
+            let tile_min_y = f32_infinity()
+            let tile_max_x = f32_neg_infinity()
+            let tile_max_y = f32_neg_infinity()
+            let quad_corners: Vec<(f32, f32)> =
+                [(0.0, 0.0), (width, 0.0), (0.0, height), (width, height)]
+            for i in 0..quad_corners.len() {
+                let (dx, dy) = quad.apply(quad_corners[i].0, quad_corners[i].1)
+                if !dx.is_finite() || !dy.is_finite() {
+                    continue
+                }
+                tile_min_x = f32_min(tile_min_x, dx)
+                tile_min_y = f32_min(tile_min_y, dy)
+                tile_max_x = f32_max(tile_max_x, dx)
+                tile_max_y = f32_max(tile_max_y, dy)
+            }
+            if tile_min_x.is_finite() && tile_min_y.is_finite() {
+                let x0 = max_i64(tile_min_x.floor().to_i64(), 0)
+                let y0 = max_i64(tile_min_y.floor().to_i64(), 0)
+                let x1 = min_i64(tile_max_x.ceil().to_i64(), c.width.to_i64())
+                let y1 = min_i64(tile_max_y.ceil().to_i64(), c.height.to_i64())
+                if x1 > x0 && y1 > y0 {
+                    let tile_width = (x1 - x0).to_u64()
+                    let tile_height = (y1 - y0).to_u64()
+                    let tile_pixels = sat_mul(tile_width, tile_height)
+                    if tile_pixels > budget.pixels {
+                        fail SvgError.Limit("global pattern tile pixel budget exceeded")
+                    }
+                    budget.pixels -= tile_pixels
+                    let tile_canvas = Canvas.new(tile_width, tile_height)
+                    let local = Transform
+                        .translate(0.0 - x0.to_f32(), 0.0 - y0.to_f32())
+                        .then(content_to_device)
+                    for shape_index in 0..spec.shapes.len() {
+                        let shape = spec.shapes[shape_index].clone()
+                        let shape_context = PaintContext {
+                            shape_transform: shape.transform,
+                            bbox: shape.bbox,
+                            viewport: local,
+                            depth: context.depth + 1,
+                        }
+                        draw_shape(
+                            mut tile_canvas,
+                            shape,
+                            shape_context,
+                            resources,
+                            mut budget,
+                        )?
+                    }
+                    // Composite the tile only where the main shape coverage is positive.
+                    for ty in 0..tile_height {
+                        for tx in 0..tile_width {
+                            let main_x = x0.to_u64() + tx
+                            let main_y = y0.to_u64() + ty
+                            let main_index = main_y * c.width + main_x
+                            let coverage = f32_clamp(c.coverage[main_index], 0.0, 1.0)
+                            if coverage <= 0.0 {
+                                continue
+                            }
+                            let tile_index = (ty * tile_width + tx) * 4
+                            let alpha = tile_canvas.pixels[tile_index + 3].to_f32() / 255.0
+                            if alpha <= 0.0 {
+                                continue
+                            }
+                            let color = Color {
+                                r: tile_canvas.pixels[tile_index],
+                                g: tile_canvas.pixels[tile_index + 1],
+                                b: tile_canvas.pixels[tile_index + 2],
+                                a: 255,
+                            }
+                            composite_pixel(
+                                mut c.pixels,
+                                main_index * 4,
+                                color,
+                                alpha * coverage * f32_clamp(opacity, 0.0, 1.0),
+                            )
+                        }
+                    }
+                }
+            }
+            row += 1
+        }
+        column += 1
+    }
+}
+
+// Composites another canvas's straight-RGBA pixels over this one (source-over).
+pub fn Canvas.composite_layer(mut c: Canvas, layer: Canvas) {
+    let bounds = match layer.coverage_bounds {
+        .Some(bounds) => bounds,
+        .None => return,
+    }
+    let (x0, y0, x1, y1) = bounds
+    let width = layer.width
+    for y in y0..y1 {
+        for x in x0..x1 {
+            let index = y * width + x
+            let base = index * 4
+            let alpha = layer.pixels[base + 3].to_f32() / 255.0
+            if alpha <= 0.0 {
+                continue
+            }
+            let color = Color {
+                r: layer.pixels[base],
+                g: layer.pixels[base + 1],
+                b: layer.pixels[base + 2],
+                a: 255,
+            }
+            composite_pixel(mut c.pixels, index * 4, color, alpha)
+        }
+    }
+}
+
+// Adds a glyph coverage mask at the given device position (max coverage).
+pub fn Canvas.add_mask(mut c: Canvas, x: f32, y: f32, mask: GlyphMask) {
+    // A far-off-canvas glyph origin (e.g. x='1e38') saturated the i64 cast and
+    // then overflowed when adding the glyph offsets.
+    if !x.is_finite() || !y.is_finite() {
+        return
+    }
+    let canvas_width = c.width.to_f32()
+    let canvas_height = c.height.to_f32()
+    let rounded_x = std.f32.round(x)
+    let rounded_y = std.f32.round(y)
+    if rounded_x + mask.width.to_f32() <= 0.0
+        || rounded_y + mask.height.to_f32() <= 0.0
+        || rounded_x >= canvas_width
+        || rounded_y >= canvas_height
+    {
+        return
+    }
+    let origin_x = rounded_x.to_i64()
+    let origin_y = rounded_y.to_i64()
+    let x0 = max_i64(origin_x, 0).to_u64()
+    let x1 = min_i64(origin_x + mask.width.to_i64(), c.width.to_i64()).to_u64()
+    let y0 = max_i64(origin_y, 0).to_u64()
+    let y1 = min_i64(origin_y + mask.height.to_i64(), c.height.to_i64()).to_u64()
+    c.mark_coverage(x0, y0, x1, y1)
+    for row in 0..mask.height {
+        let py = origin_y + row.to_i64()
+        if py < 0 || py >= c.height.to_i64() {
+            continue
+        }
+        for column in 0..mask.width {
+            let px = origin_x + column.to_i64()
+            if px < 0 || px >= c.width.to_i64() {
+                continue
+            }
+            let value = mask.data[(row.to_u64() * mask.width.to_u64() + column.to_u64())]
+            if value == 0 {
+                continue
+            }
+            let index = py.to_u64() * c.width + px.to_u64()
+            let alpha = value.to_f32() / 255.0
+            if alpha > c.coverage[index] {
+                c.coverage[index] = alpha
+            }
+        }
+    }
+}
+
+// Adds a glyph mask rotated by `angle` radians around its baseline origin.
+pub fn Canvas.add_mask_rotated(mut c: Canvas, x: f32, y: f32, mask: GlyphMask, angle: f32) {
+    if f32_abs(angle) < 1e-4 {
+        c.add_mask(x, y, mask)
+        return
+    }
+    let (sin, cos) = sin_cos_f32(angle)
+    if !x.is_finite() || !y.is_finite() {
+        return
+    }
+    let canvas_width = c.width.to_f32()
+    let canvas_height = c.height.to_f32()
+    let margin = 2.0 * f32_max(mask.width.to_f32(), mask.height.to_f32()) + 2.0
+    let rounded_x = std.f32.round(x)
+    let rounded_y = std.f32.round(y)
+    if rounded_x < 0.0 - margin
+        || rounded_y < 0.0 - margin
+        || rounded_x > canvas_width + margin
+        || rounded_y > canvas_height + margin
+    {
+        return
+    }
+    let origin_x = rounded_x.to_i64()
+    let origin_y = rounded_y.to_i64()
+    let reach = f32_max(
+        f32_abs(mask.left),
+        f32_abs(mask.left + mask.width.to_f32()),
+    ) + f32_max(
+        f32_abs(mask.top),
+        f32_abs(mask.top + mask.height.to_f32()),
+    ) + 2.0
+    let extent = reach.ceil().to_i64()
+    let x0 = max_i64(origin_x - extent, 0).to_u64()
+    let x1 = min_i64(max_i64(origin_x + extent, 0), c.width.to_i64()).to_u64()
+    let y0 = max_i64(origin_y - extent, 0).to_u64()
+    let y1 = min_i64(max_i64(origin_y + extent, 0), c.height.to_i64()).to_u64()
+    c.mark_coverage(x0, y0, x1, y1)
+    for row in 0..mask.height {
+        for column in 0..mask.width {
+            let value = mask.data[(row.to_u64() * mask.width.to_u64() + column.to_u64())]
+            if value == 0 {
+                continue
+            }
+            let local_x = column.to_f32() + mask.left
+            let local_y = row.to_f32() + mask.top
+            let dx = local_x * cos - local_y * sin
+            let dy = local_x * sin + local_y * cos
+            let px = sat_add_i64(origin_x, std.f32.round(dx).to_i64())
+            let py = sat_add_i64(origin_y, std.f32.round(dy).to_i64())
+            if px < 0 || py < 0 || px >= c.width.to_i64() || py >= c.height.to_i64() {
+                continue
+            }
+            let index = py.to_u64() * c.width + px.to_u64()
+            let alpha = value.to_f32() / 255.0
+            if alpha > c.coverage[index] {
+                c.coverage[index] = alpha
+            }
+        }
+    }
+}
+
+// Coverage of a stroke contour: morphological dilation of the glyph coverage
+// by a disc of `radius` pixels, minus the glyph itself (SVG 1.1 §20.2).
+pub fn Canvas.stroke_coverage(c: Canvas, radius: i64) -> Vec<f32> {
+    let stroke: Vec<f32> = Vec.filled(c.coverage.len(), 0.0f32)
+    if radius <= 0 || c.width == 0 || c.height == 0 {
+        return stroke
+    }
+    let squared = radius * radius
+    for index in 0..c.coverage.len() {
+        let alpha = c.coverage[index]
+        if alpha <= 0.0 {
+            continue
+        }
+        let x = (index % c.width).to_i64()
+        let y = (index / c.width).to_i64()
+        let dy = 0 - radius
+        while dy <= radius {
+            let target_y = y + dy
+            if target_y >= 0 && target_y < c.height.to_i64() {
+                let dx = 0 - radius
+                while dx <= radius {
+                    let target_x = x + dx
+                    if target_x >= 0
+                        && target_x < c.width.to_i64()
+                        && dx * dx + dy * dy <= squared
+                    {
+                        let target = target_y.to_u64() * c.width + target_x.to_u64()
+                        stroke[target] = f32_max(stroke[target], alpha)
+                    }
+                    dx += 1
+                }
+            }
+            dy += 1
+        }
+    }
+    for i in 0..stroke.len() {
+        stroke[i] = f32_max(stroke[i] - c.coverage[i], 0.0)
+    }
+    stroke
+}
+
+// Composites a gradient: evaluates it at each covered pixel centre.
+fn Canvas.composite_gradient(
+    mut c: Canvas,
+    spec: GradientSpec,
+    inverse: Transform,
+    opacity: f32,
+) {
+    let bounds = match c.coverage_bounds {
+        .Some(bounds) => bounds,
+        .None => return,
+    }
+    let (x0, y0, x1, y1) = bounds
+    let width = c.width
+    for y in y0..y1 {
+        let row = y * width
+        for x in x0..x1 {
+            let index = row + x
+            let coverage = f32_clamp(c.coverage[index], 0.0, 1.0)
+            if coverage <= 0.0 {
+                continue
+            }
+            let px = (index % width).to_f32() + 0.5
+            let py = (index / width).to_f32() + 0.5
+            let (tx, ty) = inverse.apply(px, py)
+            if !tx.is_finite() || !ty.is_finite() {
+                continue
+            }
+            let color = spec.evaluate(spec.parameter(tx, ty))
+            let src_a = coverage * opacity * (color.a.to_f32() / 255.0)
+            if src_a <= 0.0 {
+                continue
+            }
+            composite_pixel(mut c.pixels, index * 4, color, src_a)
+        }
+    }
+}
+
+// Composites the current coverage buffer with `color` (source-over).
+pub fn Canvas.composite(mut c: Canvas, color: Color, alpha: f32) {
+    let bounds = match c.coverage_bounds {
+        .Some(bounds) => bounds,
+        .None => return,
+    }
+    let (x0, y0, x1, y1) = bounds
+    let width = c.width
+    for y in y0..y1 {
+        let row = y * width
+        for x in x0..x1 {
+            let index = row + x
+            let src_a = f32_clamp(c.coverage[index], 0.0, 1.0) * alpha
+            if src_a <= 0.0 {
+                continue
+            }
+            composite_pixel(mut c.pixels, index * 4, color, src_a)
+        }
+    }
+}

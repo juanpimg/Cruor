@@ -1,0 +1,303 @@
+namespace cruor_css
+
+// CSS `content` generated-value types and counter parsing.
+// Ported from crates/css/src/properties/values/content.rs.
+//
+// Blood redesign: `HashMap<String, i32>` becomes `Map<str, i32>`; the
+// `Peekable<CharIndices>` string decoder works on byte offsets decoded with
+// `std.text.decode_char` (same code points). `&self` accessors take the value
+// and return owned strings.
+
+// One item of a computed CSS `content` list (CSS Generated Content Level 3).
+@derive(Eq)
+pub enum ContentItem {
+    // Literal quoted string (CSS escapes decoded).
+    String(str),
+    // `attr(<name>)` evaluated against the originating element's attribute.
+    Attr(str),
+    // `counter(<name>)` evaluated against the current counter scope.
+    Counter(str),
+    // `open-quote` (true) or `close-quote` (false).
+    Quote(bool),
+    // `url(<url>)` image content (raw CSS URL as authored).
+    Url(str),
+}
+
+// Computed value of the CSS `content` property (#1540).
+pub enum Content {
+    // Initial value `normal`.
+    Normal,
+    // `none`.
+    None,
+    // Ordered list of content items (even "" generates a box).
+    Items(Vec<ContentItem>),
+}
+
+pub fn Content.default() -> Content { .Normal }
+
+// Parses CSS `content` (normal, none, quoted strings, attr(), counter(),
+// open-quote, close-quote, url()).
+pub fn Content.parse(raw: str) -> Option<Content> {
+    let trimmed = raw.trim()
+    if trimmed.is_empty() {
+        return .None
+    }
+    if eq_ignore_ascii_case(trimmed, "normal") {
+        return .Some(.Normal)
+    }
+    if eq_ignore_ascii_case(trimmed, "none") {
+        return .Some(.None)
+    }
+
+    let items: Vec<ContentItem> = []
+    let i: u64 = 0
+    while i < trimmed.len() {
+        while i < trimmed.len() && is_ascii_whitespace_code(trimmed.byte(i).to_u32()) {
+            i += 1
+        }
+        if i >= trimmed.len() {
+            break
+        }
+        // Optional alt-text separator: stop before fallback alt text.
+        if trimmed.byte(i) == '/' {
+            break
+        }
+        if trimmed.byte(i) == '"' || trimmed.byte(i) == '\'' {
+            let quote = trimmed.byte(i).to_u32()
+            i += 1
+            let out: str = ""
+            let closed = false
+            while i < trimmed.len() {
+                let dec = std.text.decode_char(trimmed, i)
+                let ch: u32 = dec.c
+                let ch_len = dec.len
+                if ch == quote {
+                    i += ch_len
+                    closed = true
+                    break
+                }
+                if ch == '\\' {
+                    let next_at = i + ch_len
+                    if next_at < trimmed.len() {
+                        let next_dec = std.text.decode_char(trimmed, next_at)
+                        let next: u32 = next_dec.c
+                        if next == '\n' {
+                            i = next_at + next_dec.len
+                        } else if is_ascii_hexdigit(next) {
+                            let at = next_at
+                            let code: u32 = 0
+                            let digits: u64 = 0
+                            while digits < 6 && at < trimmed.len() {
+                                let d = std.text.decode_char(trimmed, at)
+                                let dc: u32 = d.c
+                                if !is_ascii_hexdigit(dc) {
+                                    break
+                                }
+                                at += d.len
+                                code = code * 16 + hex_value(dc)
+                                digits += 1
+                            }
+                            // Optional single whitespace terminates the hex escape.
+                            if at < trimmed.len() {
+                                let ws = std.text.decode_char(trimmed, at)
+                                let wc: u32 = ws.c
+                                if is_ascii_whitespace_code(wc) {
+                                    at += ws.len
+                                }
+                            }
+                            if code != 0 && code <= 0x10FFFF && !(code >= 0xD800 && code <= 0xDFFF)
+                            {
+                                std.text.push_scalar(mut out, code)
+                            } else {
+                                std.text.push_scalar(mut out, 0xFFFD)
+                            }
+                            i = at
+                        } else {
+                            std.text.push_scalar(mut out, next)
+                            i = next_at + next_dec.len
+                        }
+                    } else {
+                        i = next_at
+                    }
+                } else {
+                    std.text.push_scalar(mut out, ch)
+                    i += ch_len
+                }
+            }
+            if !closed {
+                return .None
+            }
+            items.push(.String(out))
+            continue
+        }
+
+        // Read a keyword or function token (attr(), counter(), url(), open-quote, ...).
+        let start = i
+        let has_paren = false
+        while i < trimmed.len() && !is_ascii_whitespace_code(trimmed.byte(i).to_u32())
+            && trimmed.byte(i) != '/'
+        {
+            if trimmed.byte(i) == '(' {
+                has_paren = true
+                i += 1
+                let depth: u64 = 1
+                let quote_in_fn: Option<u32> = .None
+                while i < trimmed.len() && depth > 0 {
+                    let b = trimmed.byte(i)
+                    match quote_in_fn {
+                        .Some(q) => {
+                            if b == '\\' && i + 1 < trimmed.len() {
+                                i += 2
+                                continue
+                            }
+                            if b.to_u32() == q {
+                                quote_in_fn = .None
+                            }
+                            i += 1
+                            continue
+                        }
+                        .None => {}
+                    }
+                    if b == '"' || b == '\'' {
+                        quote_in_fn = .Some(b.to_u32())
+                    } else if b == '(' {
+                        depth += 1
+                    } else if b == ')' {
+                        depth -= 1
+                    }
+                    i += 1
+                }
+                if depth != 0 {
+                    return .None
+                }
+                break
+            }
+            i += 1
+        }
+        let token = own_slice(trimmed, start, i)
+        if has_paren {
+            let lower = to_ascii_lowercase(token)
+            if starts_with(lower, "attr(") && ends_with(token, ")") {
+                let inner = own_slice(token, 5, token.len() - 1).trim()
+                if inner.is_empty() {
+                    return .None
+                }
+                items.push(.Attr(own(inner)))
+            } else if starts_with(lower, "counter(") && ends_with(token, ")") {
+                let inner = own_slice(token, 8, token.len() - 1).trim()
+                let name = {
+                    let parts = inner.split(",")
+                    if parts.len() > 0 { own(parts[0].trim()) } else { "" }
+                }
+                if name.is_empty() {
+                    return .None
+                }
+                items.push(.Counter(name))
+            } else if starts_with(lower, "url(") && ends_with(token, ")") {
+                let url = parse_image_value(token)?
+                items.push(.Url(url))
+            } else {
+                return .None
+            }
+        } else {
+            let lower = to_ascii_lowercase(token)
+            if lower == "open-quote" {
+                items.push(.Quote(true))
+            } else if lower == "close-quote" {
+                items.push(.Quote(false))
+            } else if lower == "no-open-quote" || lower == "no-close-quote" {
+                items.push(.String(""))
+            } else {
+                return .None
+            }
+        }
+    }
+    if items.is_empty() { .None } else { .Some(.Items(items)) }
+}
+
+// True if this content generates a pseudo-element box (Items).
+pub fn Content.generates_box(c: Content) -> bool {
+    c is .Items(_)
+}
+
+// First url(...) item in content, if any.
+pub fn Content.image_url(c: Content) -> Option<str> {
+    match c {
+        .Items(items) => {
+            for item in items {
+                match item {
+                    .Url(url) => return .Some(url.clone()),
+                    _ => {}
+                }
+            }
+            .None
+        }
+        _ => .None,
+    }
+}
+
+// Resolves textual content items against an originating element and counter map.
+pub fn Content.resolve_text(
+    c: Content,
+    doc: cruor_core.Document,
+    originating: cruor_core.NodeId,
+    counters: Map<str, i32>,
+) -> Option<str> {
+    let items = match c {
+        .Items(items) => items,
+        _ => return .None,
+    }
+    let element = doc.node(originating).as_element()
+    let out: str = ""
+    for item in items {
+        match item {
+            .String(s) => out.push(s),
+            .Attr(name) =>
+                match element.clone() {
+                    .Some(el) => match el.get_attribute(name) {
+                        .Some(val) => out.push(val),
+                        .None => {}
+                    },
+                    .None => {}
+                },
+            .Counter(name) => {
+                let value = counters.lookup(name) ?? 0
+                std.text.push_i64(mut out, value.to_i64())
+            }
+            .Quote(open) => std.text.push_scalar(mut out, if open { 0x201C } else { 0x201D }),
+            .Url(_) => {}
+        }
+    }
+    .Some(out)
+}
+
+// Parses counter-reset / counter-increment values (`none` or `<name> [<integer>]`).
+pub fn parse_counter_list(raw: str, default_value: i32) -> Vec<(str, i32)> {
+    let trimmed = raw.trim()
+    if trimmed.is_empty() || eq_ignore_ascii_case(trimmed, "none") {
+        return []
+    }
+    let tokens = split_ascii_whitespace(trimmed)
+    let result: Vec<(str, i32)> = []
+    let i: u64 = 0
+    while i < tokens.len() {
+        let name = tokens[i].clone()
+        let value: i32 = if i + 1 < tokens.len() {
+            match parse_i32_opt(tokens[i + 1].clone()) {
+                .Some(parsed) => {
+                    i += 2
+                    parsed
+                }
+                .None => {
+                    i += 1
+                    default_value
+                }
+            }
+        } else {
+            i += 1
+            default_value
+        }
+        result.push((name, value))
+    }
+    result
+}

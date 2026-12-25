@@ -1,0 +1,199 @@
+namespace cruor_html
+
+// Ports src/serializer/tests.rs and tests/serializer_tests.rs.
+
+fn ser_find_element(doc: cruor_core.Document, local_name: str) -> cruor_core.NodeId {
+    let stack: Vec<cruor_core.NodeId> = [doc.root()]
+    while stack.len() > 0 {
+        let id = stack.pop() ?? cruor_core.NodeId.from_index(0)
+        let node_opt = doc.try_node(id)
+        if node_opt is .Some(node) {
+            if node.as_element() is .Some(el) {
+                if el.local_name == local_name {
+                    return id
+                }
+            }
+        }
+        let child: Option<cruor_core.NodeId> = match doc.try_node(id) {
+            .Some(node) => node.first_child,
+            .None => Option.None,
+        }
+        while child is .Some(c) {
+            stack.push(c)
+            child = match doc.try_node(c) {
+                .Some(node) => node.next_sibling,
+                .None => Option.None,
+            }
+        }
+    }
+    assert false
+    doc.root()
+}
+
+fn ser_find_first(doc: cruor_core.Document, local_name: str) -> Option<cruor_core.NodeId> {
+    for id in doc.descendants(doc.root()) {
+        match doc.node(id).as_element() {
+            .Some(e) => {
+                if e.local_name == local_name {
+                    return .Some(id)
+                }
+            }
+            .None => {}
+        }
+    }
+    Option.None
+}
+
+fn ser_roundtrip(input: str) -> str {
+    serialize_html(parse_document(input, false))
+}
+
+test "serializer: skips stale template contents handle" {
+    // #32: a stale template_contents id must be skipped, not trap.
+    let doc = parse_document(
+        "<html><body><template><p>inside</p></template></body></html>",
+        false,
+    )
+    let template = ser_find_element(doc, "template")
+    let frag = match doc.node(template).as_element() {
+        .Some(el) => match el.template_contents {
+            .Some(frag) => frag,
+            .None => {
+                assert false
+                doc.root()
+            }
+        },
+        .None => {
+            assert false
+            doc.root()
+        }
+    }
+    let _ = doc.remove_subtree(frag)
+    assert !doc.owns(frag)
+
+    let dump = serialize_dom_for_test(doc)
+    assert dump.contains("template")
+    let fragment = serialize_fragment(doc, template)
+    assert !fragment.contains("inside")
+}
+
+test "serializer: serializes document with spec escaping and void elements" {
+    let doc = parse_document(
+        "<!DOCTYPE html><html><head><title>a &amp; b</title></head><body><p class=\"x\">Hi &lt;there&gt; &amp; bye<br><img src=\"a\"></p><script>if (a < b) {}</script></body></html>",
+        false,
+    )
+    assert serialize_html(doc)
+        == "<!DOCTYPE html><html><head><title>a &amp; b</title></head><body><p class=\"x\">Hi &lt;there&gt; &amp; bye<br><img src=\"a\"></p><script>if (a < b) {}</script></body></html>"
+}
+
+test "serializer: serializes template contents and outer html" {
+    let doc = parse_document("<body><template><span>x</span></template></body>", false)
+    let template = ser_find_element(doc, "template")
+    assert serialize_fragment(doc, template) == "<span>x</span>"
+    assert serialize_outer_html(doc, template) == "<template><span>x</span></template>"
+}
+
+test "serializer: escapes attribute values and non breaking spaces" {
+    let doc = parse_document("<p title=\"a&\"b\">x\u{00A0}y</p>", false)
+    let body = ser_find_element(doc, "body")
+    let html = serialize_fragment(doc, body)
+    assert html.contains("title=\"a&amp;\"") || html.contains("title=\"a&amp")
+    assert html.contains("x&nbsp;y")
+}
+
+test "serializer: script text is serialized without escaping" {
+    let doc = parse_document("<body><script>a < b && c > d</script></body>", false)
+    let body = ser_find_element(doc, "body")
+    assert serialize_fragment(doc, body) == "<script>a < b && c > d</script>"
+}
+
+test "serializer tests: void elements have no end tag and no children" {
+    let out = ser_roundtrip("<!DOCTYPE html><p>a<br>b<img src=\"x.png\">")
+    assert out.contains("<br>")
+    assert !out.contains("</br>")
+    assert out.contains("<img src=\"x.png\">")
+    assert !out.contains("</img>")
+}
+
+test "serializer tests: text values escape ampersand lower greater and nbsp" {
+    let out = ser_roundtrip("<p>a &amp; b &lt; c &gt; d\u{a0}e</p>")
+    assert out.contains("a &amp; b &lt; c &gt; d&nbsp;e")
+}
+
+test "serializer tests: attribute values escape ampersand quote and nbsp" {
+    let out = ser_roundtrip("<p title=\"a&amp;b &quot;q&quot; x\u{a0}y\">t</p>")
+    assert out.contains("title=\"a&amp;b &quot;q&quot; x&nbsp;y\"")
+}
+
+test "serializer tests: raw text elements keep their content verbatim" {
+    let out = ser_roundtrip(
+        "<script>if (a < b && c > d) {}</script><style>a > b { color: red }</style>",
+    )
+    assert out.contains("if (a < b && c > d) {}")
+    assert out.contains("a > b { color: red }")
+}
+
+test "serializer tests: doctype and comments round trip" {
+    let out = ser_roundtrip("<!DOCTYPE html><!--note--><p>x</p>")
+    assert out.starts_with("<!DOCTYPE html>")
+    assert out.contains("<!--note-->")
+}
+
+test "serializer tests: pre newlines follow the parse and serialize rules" {
+    let stripped = ser_roundtrip("<pre>\nline</pre>")
+    assert stripped.contains("<pre>line</pre>")
+    let kept = ser_roundtrip("<pre>\n\nline</pre>")
+    assert kept.contains("<pre>\nline</pre>")
+}
+
+test "serializer tests: boolean attributes serialize with an empty value" {
+    let out = ser_roundtrip("<input disabled>")
+    assert out.contains("disabled=\"\"")
+}
+
+test "serializer tests: outer html of a detached element serializes that element only" {
+    let doc = parse_document("<!DOCTYPE html><div id=\"host\"><span class=\"a\">x</span></div>", false)
+    let host = ser_find_first(doc, "div") ?? doc.root()
+    let span = match doc.node(host).first_child {
+        .Some(child) => child,
+        .None => {
+            assert false
+            host
+        }
+    }
+    assert serialize_outer_html(doc, span) == "<span class=\"a\">x</span>"
+    assert serialize_outer_html(doc, doc.root()) == serialize_html(doc)
+}
+
+test "serializer tests: an unknown element serializes with its children" {
+    let out = ser_roundtrip("<p><my-widget>text</my-widget></p>")
+    assert out.contains("<my-widget>text</my-widget>")
+}
+
+test "serializer tests: leaf root respects max output bytes" {
+    let doc = cruor_core.Document.new()
+    let big = "a".repeat(2048)
+    let text_id = doc.create_text_node(big)
+    let comment_id = doc.create_comment(big)
+    let void_id = doc.create_element(
+        .Html,
+        "img",
+        [cruor_core.Attribute.new("alt", big)],
+    )
+    let opts = HtmlSerializeOptions.scripting_disabled().with_max_output_bytes(128)
+    for id in [text_id, comment_id, void_id] {
+        let out = serialize_outer_html_with_options(doc, id, opts)
+        assert out.contains("<!-- output truncated -->")
+        assert out.len() <= 128 + "<!-- output truncated -->".len()
+    }
+}
+
+test "serializer tests: legacy doctype serializes without public or system ids" {
+    // #2318 / §13.3
+    let out = ser_roundtrip(
+        "<!DOCTYPE HTML PUBLIC \"-//W3C//DTD HTML 4.01 Transitional//EN\" \"http://www.w3.org/TR/html4/loose.dtd\"><p>x</p>",
+    )
+    assert out.starts_with("<!DOCTYPE html>")
+    assert !out.contains("PUBLIC")
+    assert !out.contains("SYSTEM")
+}

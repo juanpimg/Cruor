@@ -1,0 +1,456 @@
+namespace cruor_browser
+
+// The slice of the browser shell that session persistence reads and rebuilds.
+//
+// The oracle's session module sits on tabs.rs, navigation.rs, scroll.rs,
+// history.rs and zoom.rs (all in crates/browser but outside this lane). Rather
+// than porting those modules wholesale, this file reproduces exactly the
+// surface `Session::capture`/`normalize`/`restore` and their tests touch, with
+// the same field names and semantics (deep modules, narrow interface). When the
+// real modules exist in the integrated tree they replace this file.
+
+pub const MAX_TABS: u64 = 32
+pub const MAX_WORKSPACES: u8 = 3
+pub const MAX_HISTORY: u64 = 256
+pub const BLANK_TAB_URL: str = "data:text/html,%3Ctitle%3ENew%20Tab%3C%2Ftitle%3E"
+
+pub const MIN_ZOOM: f64 = 0.5
+pub const MAX_ZOOM: f64 = 3.0
+pub const DEFAULT_ZOOM: f64 = 1.0
+pub const MAX_SITE_ZOOMS: u64 = 64
+
+// Sanitizes a zoom factor: non-finite/non-positive values fall back to the
+// default, everything else is clamped to MIN_ZOOM..=MAX_ZOOM.
+pub fn sanitize_zoom(zoom: f64) -> f64 {
+    if std.f64.is_nan(zoom) || std.f64.is_infinite(zoom) || zoom <= 0.0 {
+        DEFAULT_ZOOM
+    } else {
+        zoom.clamp(MIN_ZOOM, MAX_ZOOM)
+    }
+}
+
+// Tolerant normalization of persisted site zooms: valid origins, sanitized
+// zoom values, newest-first order preserved, duplicates collapsed, capped.
+pub fn normalize_site_zooms(entries: Vec<(str, f64)>) -> Vec<(str, f64)> {
+    let out: Vec<(str, f64)> = []
+    for pair in entries {
+        let origin = std.text.lower(pair.0.trim())
+        if origin == "" || contains_origin(out.clone(), origin.clone()) {
+            continue
+        }
+        out.push((origin, sanitize_zoom(pair.1)))
+        if out.len() == MAX_SITE_ZOOMS {
+            break
+        }
+    }
+    out
+}
+
+fn contains_origin(entries: Vec<(str, f64)>, origin: str) -> bool {
+    for pair in entries {
+        if pair.0 == origin {
+            return true
+        }
+    }
+    false
+}
+
+// One recorded history entry (crates/browser/src/history.rs).
+@derive(Eq)
+pub struct HistoryEntry {
+    pub title: str,
+    pub url: str,
+    pub logical_time: u64,
+}
+
+pub const MAX_RECENT_HISTORY: u64 = 10
+
+// Domain shown for a URL in the history menu.
+pub fn domain_of(url: str) -> str {
+    let parsed = match cruor_net.Url.parse(url.clone()) {
+        .Ok(parsed) => parsed,
+        .Err(_) => {
+            let out = ""
+            let i: u64 = 0
+            while i < url.len() && i < 24 {
+                let width = utf8_width_at(url.clone(), i)
+                out.push(url[i..i + width])
+                i += width
+            }
+            return out
+        }
+    }
+    match parsed.scheme() {
+        .Http | .Https => {
+            let host = parsed.host()
+            if host == "" { "local" } else { host }
+        }
+        .File => "file",
+        .Data => "data",
+    }
+}
+
+fn utf8_width_at(s: str, i: u64) -> u64 {
+    let end = i + 1
+    while end < s.len() && !s.is_char_boundary(end) {
+        end += 1
+    }
+    end - i
+}
+
+// Deterministic thumbnail badge for a URL: one uppercase letter plus a stable
+// RGB colour derived from the domain (no images, no randomness).
+pub fn domain_badge(url: str) -> (u32, [u8; 3]) {
+    let palette: [[u8; 3]; 8] = [
+        [0x1F, 0x6F, 0xEB],
+        [0x2D, 0xA4, 0x4E],
+        [0xBF, 0x39, 0x83],
+        [0xD2, 0x4D, 0x1F],
+        [0x7C, 0x3A, 0xED],
+        [0x0E, 0x8A, 0x8A],
+        [0xB4, 0x53, 0x09],
+        [0x52, 0x5B, 0x66],
+    ]
+    let domain = domain_of(url)
+    let letter: u32 = 65
+    if domain.len() > 0 {
+        letter = domain.byte(0).to_u32()
+        if letter >= 97 && letter <= 122 {
+            letter -= 32
+        } else if letter < 65 || letter > 90 {
+            letter = 35
+        }
+    }
+    let hash = fnv1a64(domain)
+    (letter, palette[hash % 8])
+}
+
+fn fnv1a64(text: str) -> u64 {
+    let hash: u64 = 0xCBF29CE484222325
+    let i: u64 = 0
+    while i < text.len() {
+        hash = hash ^ text.byte(i).to_u64()
+        hash = hash * 0x100000001B3
+        i += 1
+    }
+    hash
+}
+
+// Outcome of a committed navigation.
+@derive(Copy, Eq)
+pub enum NavigationOutcome {
+    Pushed,
+    SameUrl,
+}
+
+// Session history of one window: visited URLs plus the current position.
+@derive(Eq)
+pub struct NavigationState {
+    history: Vec<cruor_net.Url>,
+    index: u64,
+}
+
+pub fn NavigationState.new() -> NavigationState {
+    NavigationState { history: [], index: 0 }
+}
+
+// Owned current URL (the oracle returns `Option<&Url>`).
+pub fn NavigationState.current(n: NavigationState) -> Option<cruor_net.Url> {
+    if n.index >= n.history.len() {
+        return Option.None
+    }
+    Option.Some(n.history[n.index].clone())
+}
+
+pub fn NavigationState.current_url(n: NavigationState) -> Option<str> {
+    match NavigationState.current(n) {
+        .Some(url) => Option.Some(url.as_str()),
+        .None => Option.None,
+    }
+}
+
+pub fn NavigationState.len(n: NavigationState) -> u64 {
+    n.history.len()
+}
+
+pub fn NavigationState.index(n: NavigationState) -> u64 {
+    n.index
+}
+
+// Owned history snapshot (the oracle returns `&[Url]`).
+pub fn NavigationState.history(n: NavigationState) -> Vec<cruor_net.Url> {
+    n.history.clone()
+}
+
+pub fn NavigationState.can_go_back(n: NavigationState) -> bool {
+    n.index > 0
+}
+
+pub fn NavigationState.can_go_forward(n: NavigationState) -> bool {
+    n.index + 1 < n.history.len()
+}
+
+// Commits a navigation to `url`, truncating forward entries when navigating
+// from the past and appending a new entry. Same URL is a no-op.
+pub fn NavigationState.navigate_to(
+    mut n: NavigationState,
+    url: cruor_net.Url,
+) -> NavigationOutcome {
+    if NavigationState.current(n.clone()) == Option.Some(url.clone()) {
+        return NavigationOutcome.SameUrl
+    }
+    n.history.truncate(n.index + 1)
+    n.history.push(url)
+    if n.history.len() > MAX_HISTORY {
+        let excess = n.history.len() - MAX_HISTORY
+        let kept: Vec<cruor_net.Url> = []
+        let i = excess
+        while i < n.history.len() {
+            kept.push(n.history[i].clone())
+            i += 1
+        }
+        n.history = kept
+    }
+    n.index = n.history.len() - 1
+    NavigationOutcome.Pushed
+}
+
+// Moves back one entry and returns the new current URL.
+pub fn NavigationState.back(mut n: NavigationState) -> Option<cruor_net.Url> {
+    if !NavigationState.can_go_back(n.clone()) {
+        return Option.None
+    }
+    n.index -= 1
+    NavigationState.current(n)
+}
+
+// Rebuilds from persisted history, dropping the oldest entries over the cap.
+pub fn NavigationState.from_history(history: Vec<cruor_net.Url>, index: u64) -> NavigationState {
+    let kept = history
+    let index = index
+    if kept.len() > MAX_HISTORY {
+        let excess = kept.len() - MAX_HISTORY
+        let trimmed: Vec<cruor_net.Url> = []
+        let i = excess
+        while i < kept.len() {
+            trimmed.push(kept[i].clone())
+            i += 1
+        }
+        kept = trimmed
+        index = index.saturating_sub(excess)
+    }
+    let index = if kept.len() == 0 { 0 } else { index.min(kept.len() - 1) }
+    NavigationState { history: kept, index }
+}
+
+// Clamped vertical scroll state of the window.
+@derive(Copy, Eq)
+pub struct ScrollState {
+    offset: u32,
+    content_height: u32,
+    viewport_height: u32,
+}
+
+pub fn ScrollState.new(content_height: u32, viewport_height: u32) -> ScrollState {
+    let state = ScrollState { offset: 0, content_height, viewport_height }
+    ScrollState.clamp(mut state)
+    state
+}
+
+pub fn ScrollState.default() -> ScrollState {
+    ScrollState { offset: 0, content_height: 0, viewport_height: 0 }
+}
+
+pub fn ScrollState.max_offset(s: ScrollState) -> u32 {
+    s.content_height.saturating_sub(s.viewport_height)
+}
+
+pub fn ScrollState.offset(s: ScrollState) -> u32 {
+    s.offset
+}
+
+pub fn ScrollState.clamp(mut s: ScrollState) -> bool {
+    let clamped = s.offset.min(ScrollState.max_offset(s.clone()))
+    let changed = clamped != s.offset
+    s.offset = clamped
+    changed
+}
+
+pub fn ScrollState.scroll_to(mut s: ScrollState, offset: u32) -> bool {
+    let new = offset.min(ScrollState.max_offset(s.clone()))
+    let changed = new != s.offset
+    s.offset = new
+    changed
+}
+
+// One tab: its own history, URL, scroll, zoom and workspace.
+@derive(Eq)
+pub struct Tab {
+    pub navigation: NavigationState,
+    pub url: str,
+    pub scroll: ScrollState,
+    pub zoom: f64,
+    pub workspace: u8,
+}
+
+// Creates a tab for `url`, which must be an absolute URL the window can render.
+pub fn Tab.new(url: str) -> Option<Tab> {
+    let parsed = match cruor_net.Url.parse(url.clone()) {
+        .Ok(parsed) => parsed,
+        .Err(_) => return Option.None,
+    }
+    let navigation = NavigationState.new()
+    let _ = NavigationState.navigate_to(mut navigation, parsed)
+    Option.Some(Tab {
+        navigation,
+        url,
+        scroll: ScrollState.default(),
+        zoom: DEFAULT_ZOOM,
+        workspace: 0,
+    })
+}
+
+pub fn Tab.blank() -> Tab {
+    match Tab.new(BLANK_TAB_URL) {
+        .Some(tab) => tab,
+        .None => Tab {
+            navigation: NavigationState.new(),
+            url: BLANK_TAB_URL.clone(),
+            scroll: ScrollState.default(),
+            zoom: DEFAULT_ZOOM,
+            workspace: 0,
+        },
+    }
+}
+
+// Rebuilds a tab from persisted session state (history, URL, zoom, scroll).
+pub fn Tab.restored(
+    navigation: NavigationState,
+    url: str,
+    zoom: f64,
+    scroll: ScrollState,
+) -> Tab {
+    Tab {
+        navigation,
+        url,
+        scroll,
+        zoom: sanitize_zoom(zoom),
+        workspace: 0,
+    }
+}
+
+// Bounded, ordered collection of tabs plus the active index.
+@derive(Eq)
+pub struct TabsState {
+    tabs: Vec<Tab>,
+    active: u64,
+}
+
+pub fn TabsState.new(url: str) -> TabsState {
+    let tab = match Tab.new(url) {
+        .Some(tab) => tab,
+        .None => Tab.blank(),
+    }
+    TabsState { tabs: [tab], active: 0 }
+}
+
+pub fn TabsState.from_urls(urls: Vec<str>) -> TabsState {
+    let tabs: Vec<Tab> = []
+    for url in urls {
+        match Tab.new(url) {
+            .Some(tab) => tabs.push(tab),
+            .None => {}
+        }
+    }
+    tabs.truncate(MAX_TABS)
+    if tabs.len() == 0 {
+        tabs.push(Tab.blank())
+    }
+    TabsState { tabs, active: 0 }
+}
+
+// Builds a tab state from restored tabs (caps the count and clamps the active index).
+pub fn TabsState.from_parts(tabs: Vec<Tab>, active: u64) -> TabsState {
+    if tabs.len() == 0 {
+        return TabsState.new(BLANK_TAB_URL)
+    }
+    let kept: Vec<Tab> = []
+    let i: u64 = 0
+    while i < tabs.len() && i < MAX_TABS {
+        kept.push(tabs[i].clone())
+        i += 1
+    }
+    let active = active.min(kept.len() - 1)
+    TabsState { tabs: kept, active }
+}
+
+pub fn TabsState.len(t: TabsState) -> u64 {
+    t.tabs.len()
+}
+
+pub fn TabsState.active_index(t: TabsState) -> u64 {
+    t.active
+}
+
+// Owned copy of the active tab (no references in Blood).
+pub fn TabsState.active(t: TabsState) -> Tab {
+    t.tabs[t.active].clone()
+}
+
+// Writes a mutated tab back (replaces the oracle's `&mut Tab` view).
+pub fn TabsState.set_active(mut t: TabsState, tab: Tab) {
+    t.tabs[t.active] = tab
+}
+
+pub fn TabsState.activate(mut t: TabsState, index: u64) -> bool {
+    if index >= t.tabs.len() {
+        return false
+    }
+    t.active = index
+    true
+}
+
+pub fn TabsState.url_labels(t: TabsState) -> Vec<str> {
+    let out: Vec<str> = []
+    for tab in t.tabs {
+        out.push(tab.url)
+    }
+    out
+}
+
+// Owned snapshots of up to `limit` leading tabs, for session persistence.
+pub fn TabsState.snapshots(t: TabsState, limit: u64) -> Vec<TabSnapshot> {
+    let out: Vec<TabSnapshot> = []
+    let i: u64 = 0
+    while i < t.tabs.len() && i < limit {
+        out.push(TabSnapshot.of(t.tabs[i].clone()))
+        i += 1
+    }
+    out
+}
+
+// Owned tab data for callers that persist or summarize tabs without borrowing them.
+@derive(Eq)
+pub struct TabSnapshot {
+    pub url: str,
+    pub history: Vec<str>,
+    pub index: u64,
+    pub zoom: f64,
+    pub scroll: u32,
+    pub workspace: u8,
+}
+
+pub fn TabSnapshot.of(tab: Tab) -> TabSnapshot {
+    let history: Vec<str> = []
+    for url in tab.navigation.history() {
+        history.push(url.as_str())
+    }
+    TabSnapshot {
+        url: tab.url,
+        history,
+        index: tab.navigation.index(),
+        zoom: tab.zoom,
+        scroll: tab.scroll.offset(),
+        workspace: tab.workspace,
+    }
+}

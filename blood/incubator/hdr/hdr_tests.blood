@@ -1,0 +1,167 @@
+namespace cruor
+
+// HDR fixtures are assembled from the header text plus raw RGBE bytes:
+// "#?RADIANCE\n", "FORMAT=32-bit_rle_rgbe\n", an empty line, the resolution
+// line, then one scanline per row. Expected pixels are RGBA8, row-major,
+// top-left origin, after the documented unit-exposure tone map.
+
+priv fn hdr_hex_nibble(b: u8) -> u64 {
+    if b >= '0' && b <= '9' {
+        (b - '0').to_u64()
+    } else if b >= 'a' && b <= 'f' {
+        (b - 'a').to_u64() + 10
+    } else {
+        (b - 'A').to_u64() + 10
+    }
+}
+
+priv fn hdr_push_str(mut out: Vec<u8>, s: str) {
+    let i: u64 = 0
+    while i < s.len() {
+        out.push(s.byte(i))
+        i += 1
+    }
+}
+
+priv fn hdr_push_hex(mut out: Vec<u8>, s: str) {
+    let i: u64 = 0
+    while i + 1 < s.len() {
+        out.push((hdr_hex_nibble(s.byte(i)) * 16 + hdr_hex_nibble(s.byte(i + 1))).to_u8())
+        i += 2
+    }
+}
+
+// A well-formed header ending in the resolution line, ready for pixel bytes.
+priv fn hdr_header(res: str) -> Vec<u8> {
+    let out = Vec.new<u8>()
+    hdr_push_str(mut out, "#?RADIANCE\n")
+    hdr_push_str(mut out, "FORMAT=32-bit_rle_rgbe\n")
+    hdr_push_str(mut out, "\n")
+    hdr_push_str(mut out, res)
+    out
+}
+
+priv fn hdr_expect_rgba(img: Image, want: [u8]) {
+    assert img.pixels.len() == want.len()
+    let i: u64 = 0
+    while i < want.len() {
+        assert img.pixels[i] == want[i]
+        i += 1
+    }
+}
+
+// Decoding `d` must fail with Bad (never trap).
+priv fn hdr_expect_bad(d: [u8]) {
+    let caught = false
+    try {
+        let _ = hdr_decode(d)?
+    } catch { Bad { .. } => caught = true }
+    assert caught
+}
+
+test "hdr 1x1 flat rgbe" {
+    // "-Y 1 +X 1"; RGBE(255, 0, 128, 128) -> RGBA(255, 0, 128, 255).
+    let d = hdr_header("-Y 1 +X 1\n")
+    hdr_push_hex(mut d, "ff008080")
+    let img = hdr_decode(d)?
+    assert Image.width(img) == 1
+    assert Image.height(img) == 1
+    hdr_expect_rgba(img, [255, 0, 128, 255])
+}
+
+test "hdr 2x1 flat rgbe" {
+    // e = 128 keeps the mantissas; e = 129 doubles them (10,20,30 -> 20,40,60).
+    let d = hdr_header("-Y 1 +X 2\n")
+    hdr_push_hex(mut d, "804020800a141e81")
+    let img = hdr_decode(d)?
+    assert Image.width(img) == 2
+    assert Image.height(img) == 1
+    hdr_expect_rgba(img, [128, 64, 32, 255, 20, 40, 60, 255])
+}
+
+test "hdr new-style rle scanline" {
+    // 8x1: header 2 2 0 8; R run of 8 x 0x80; G literal 8 bytes 0x10..0x17;
+    // B run of 8 x 0x40; E run of 8 x 0x80.
+    let d = hdr_header("-Y 1 +X 8\n")
+    hdr_push_hex(mut d, "02020008")
+    hdr_push_hex(mut d, "8880")
+    hdr_push_hex(mut d, "081011121314151617")
+    hdr_push_hex(mut d, "8840")
+    hdr_push_hex(mut d, "8880")
+    let img = hdr_decode(d)?
+    assert Image.width(img) == 8
+    assert Image.height(img) == 1
+    let x: u64 = 0
+    while x < 8 {
+        assert img.pixels[x * 4] == 128
+        assert img.pixels[x * 4 + 1] == (16 + x).to_u8()
+        assert img.pixels[x * 4 + 2] == 64
+        assert img.pixels[x * 4 + 3] == 255
+        x += 1
+    }
+}
+
+test "hdr old-style rle repeats the previous pixel" {
+    // 4x1 (too narrow for new RLE): RGBE(10, 20, 30, 128), then (1,1,1,3).
+    let d = hdr_header("-Y 1 +X 4\n")
+    hdr_push_hex(mut d, "0a141e8001010103")
+    let img = hdr_decode(d)?
+    hdr_expect_rgba(img, [10, 20, 30, 255, 10, 20, 30, 255, 10, 20, 30, 255, 10, 20, 30, 255])
+}
+
+test "hdr bottom-up rows are flipped" {
+    // "+Y 2 +X 1": the first file row is the bottom one.
+    let d = hdr_header("+Y 2 +X 1\n")
+    hdr_push_hex(mut d, "ff0000800000ff80")
+    let img = hdr_decode(d)?
+    hdr_expect_rgba(img, [0, 0, 255, 255, 255, 0, 0, 255])
+}
+
+test "hdr malformed header is bad" {
+    // Wrong magic.
+    let a = Vec.new<u8>()
+    hdr_push_str(mut a, "#?NOPE\n")
+    hdr_push_str(mut a, "\n-Y 1 +X 1\n")
+    hdr_push_hex(mut a, "ff008080")
+    hdr_expect_bad(a)
+    // Missing the empty line that ends the header.
+    let b = Vec.new<u8>()
+    hdr_push_str(mut b, "#?RADIANCE\n")
+    hdr_push_str(mut b, "FORMAT=32-bit_rle_rgbe\n")
+    hdr_expect_bad(b)
+    // Unsupported FORMAT.
+    let c = Vec.new<u8>()
+    hdr_push_str(mut c, "#?RADIANCE\n")
+    hdr_push_str(mut c, "FORMAT=32-bit_rle_xyze\n")
+    hdr_push_str(mut c, "\n-Y 1 +X 1\n")
+    hdr_push_hex(mut c, "ff008080")
+    hdr_expect_bad(c)
+}
+
+test "hdr truncated data is bad" {
+    // Two pixels declared, only one present.
+    let d = hdr_header("-Y 1 +X 2\n")
+    hdr_push_hex(mut d, "80402080")
+    hdr_expect_bad(d)
+    // Eight pixels declared, the R run is complete but G has no bytes left.
+    let r = hdr_header("-Y 1 +X 8\n")
+    hdr_push_hex(mut r, "02020008")
+    hdr_push_hex(mut r, "8880")
+    hdr_expect_bad(r)
+}
+
+test "hdr zero dimensions are bad" {
+    hdr_expect_bad(hdr_header("-Y 0 +X 2\n"))
+    hdr_expect_bad(hdr_header("-Y 2 +X 0\n"))
+}
+
+test "hdr malformed rle is bad" {
+    // New-style run longer than the row: code 255 is a run of 127.
+    let a = hdr_header("-Y 1 +X 8\n")
+    hdr_push_hex(mut a, "02020008ff80")
+    hdr_expect_bad(a)
+    // Old-style repeat marker with no previous pixel.
+    let b = hdr_header("-Y 1 +X 4\n")
+    hdr_push_hex(mut b, "01010102")
+    hdr_expect_bad(b)
+}

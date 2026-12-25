@@ -1,11 +1,11 @@
 # ADR: Decisión y degradación explícita para DRM / EME (M12)
 
 - **Estado**: Aprobado (degradación explícita sin CDM propietario)
-- **Ámbito**: `megi-js` (`navigator.requestMediaKeySystemAccess`, `MediaSource`/`SourceBuffer`)
+- **Ámbito**: `cruor-js` (`navigator.requestMediaKeySystemAccess`, `MediaSource`/`SourceBuffer`)
 
 ## Contexto
 
-Los streams cifrados (Widevine, PlayReady, FairPlay, ClearKey con contenido CENC) requieren un Content Decryption Module (CDM) o manejo específico de claves. Megi no distribuye ningún CDM propietario ni intenta decodificar bytes cifrados a través del backend de vídeo.
+Los streams cifrados (Widevine, PlayReady, FairPlay, ClearKey con contenido CENC) requieren un Content Decryption Module (CDM) o manejo específico de claves. Cruor no distribuye ningún CDM propietario ni intenta decodificar bytes cifrados a través del backend de vídeo.
 
 ## Decisión
 

@@ -1,0 +1,194 @@
+namespace cruor_core
+
+// Ports src/unit_tests/fragment_insertion.rs: parsed-fragment insertion.
+
+fn fi_container_children(document: Document, parent: NodeId) -> Vec<str> {
+    let out: Vec<str> = []
+    for child in document.children(parent) {
+        match document.node(child).kind {
+            .Element(element) => out.push(element.local_name.clone()),
+            .Text(units) => out.push("#text:${from_utf16_lossy(units.view_of())}"),
+            _ => {}
+        }
+    }
+    out
+}
+
+fn fi_setup() -> (Document, NodeId, NodeId) {
+    let document = Document.new()
+    let root = document.root()
+    let html = document.create_element(Namespace.Html, "html", [])
+    let _ = document.append_child(root, html)
+    let body = document.create_element(Namespace.Html, "body", [])
+    let _ = document.append_child(html, body)
+    (document, body, html)
+}
+
+fn fi_element(mut document: Document, name: str) -> NodeId {
+    document.create_element(Namespace.Html, name, [])
+}
+
+test "append child with fragment expands children in order" {
+    let pair = fi_setup()
+    let document = pair.0
+    let body = pair.1
+    let fragment = document.create_document_fragment()
+    let a = fi_element(mut document, "a")
+    let b = fi_element(mut document, "b")
+    let _ = document.append_child(fragment, a)
+    let _ = document.append_child(fragment, b)
+    let inserted = expect_vec(document.insert_node(body, fragment, .None))
+    assert inserted == [a, b]
+    assert fi_container_children(document, body) == ["a", "b"]
+    assert fi_container_children(document, fragment) == []
+}
+
+test "self reference insert validates parent before noop" {
+    // #1728 / DOM §4.2.3: pre-insert validity runs before the
+    // "referenceChild is node" adjustment, so a bogus parent must still fail.
+    let doc = Document.new()
+    let body = doc.create_element(Namespace.Html, "body", [])
+    let _ = doc.append_child(doc.root(), body)
+    let child = doc.create_element(Namespace.Html, "div", [])
+    let _ = doc.append_child(body, child)
+    let text_parent = doc.create_text_node("text")
+
+    let bogus = NodeId.from_index(9999)
+    match doc.insert_node(bogus, child, .Some(child)) {
+        .Err(.UnknownNode(_)) => {}
+        _ => assert false,
+    }
+    match doc.insert_node(text_parent, child, .Some(child)) {
+        .Err(.CannotHaveChildren(_)) => {}
+        _ => assert false,
+    }
+    // A valid parent yields a successful no-op.
+    assert doc.insert_node(body, child, .Some(child)) == .Ok([])
+
+    // insert_before_child with reference == node is a no-op, not HierarchyRequest.
+    assert doc.insert_before_child(body, child, .Some(child)) == .Ok(child)
+    assert doc.children(body) == [child]
+    assert doc.validate_invariants().is_ok()
+}
+
+test "insert before with fragment keeps reference position" {
+    let pair = fi_setup()
+    let document = pair.0
+    let body = pair.1
+    let first = fi_element(mut document, "first")
+    let last = fi_element(mut document, "last")
+    let _ = document.append_child(body, first)
+    let _ = document.append_child(body, last)
+    let fragment = document.create_document_fragment()
+    let x = fi_element(mut document, "x")
+    let y = fi_element(mut document, "y")
+    let _ = document.append_child(fragment, x)
+    let _ = document.append_child(fragment, y)
+    let _ = expect_vec(document.insert_node(body, fragment, .Some(last)))
+    assert fi_container_children(document, body) == ["first", "x", "y", "last"]
+}
+
+test "replace node keeps position and expands fragments" {
+    let pair = fi_setup()
+    let document = pair.0
+    let body = pair.1
+    let a = fi_element(mut document, "a")
+    let b = fi_element(mut document, "b")
+    let c = fi_element(mut document, "c")
+    for node in [a, b, c] {
+        let _ = document.append_child(body, node)
+    }
+    let fragment = document.create_document_fragment()
+    let x = fi_element(mut document, "x")
+    let y = fi_element(mut document, "y")
+    let _ = document.append_child(fragment, x)
+    let _ = document.append_child(fragment, y)
+    let _ = expect_node(document.replace_node(body, fragment, b))
+    assert fi_container_children(document, body) == ["a", "x", "y", "c"]
+}
+
+test "insert node accepts a document parent" {
+    let pair = fi_setup()
+    let document = pair.0
+    let html = pair.2
+    let body = match document.body() {
+        .Some(body) => body,
+        .None => {
+            assert false
+            NodeId.from_index(0)
+        }
+    }
+    let _ = expect_node(document.remove_child(html, body))
+    let _ = expect_node(document.remove_child(document.root(), html))
+    let _ = expect_vec(document.insert_node(document.root(), html, .None))
+    assert document.children(document.root()) == [html]
+    assert document.document_element() == .Some(html)
+}
+
+test "replace node rejects non children" {
+    let pair = fi_setup()
+    let document = pair.0
+    let body = pair.1
+    let orphan = fi_element(mut document, "orphan")
+    let new_node = fi_element(mut document, "new")
+    expect_not_a_child(document.replace_node(body, new_node, orphan))
+}
+
+test "insert before moving the previous sibling keeps the chain" {
+    let doc = Document.new()
+    let body = doc.create_element(Namespace.Html, "body", [])
+    let _ = doc.append_child(doc.root(), body)
+    let a = doc.create_element(Namespace.Html, "a", [])
+    let b = doc.create_element(Namespace.Html, "b", [])
+    let _ = doc.append_child(body, a)
+    let _ = doc.append_child(body, b)
+    assert doc.insert_before(a, b)
+    assert doc.children(body) == [b, a]
+    assert doc.validate_invariants().is_ok()
+    assert doc.insert_before(b, a)
+    assert doc.children(body) == [a, b]
+    assert doc.validate_invariants().is_ok()
+}
+
+test "the document node cannot become a child or be freed" {
+    let doc = Document.new()
+    let div = doc.create_element(Namespace.Html, "div", [])
+    let _ = doc.append_child(doc.root(), div)
+    assert !doc.append_child(div, doc.root())
+    assert doc.remove_subtree(doc.root()) == 0
+    assert doc.validate_invariants().is_ok()
+}
+
+test "normalize handles a very deep chain iteratively" {
+    let doc = Document.new()
+    let body = doc.create_element(Namespace.Html, "body", [])
+    let _ = doc.append_child(doc.root(), body)
+    let parent = body
+    for _ in 0..50000 {
+        let child = doc.create_element(Namespace.Html, "div", [])
+        let _ = doc.append_child(parent, child)
+        parent = child
+    }
+    let text = doc.create_text_node("hello")
+    let _ = doc.append_child(parent, text)
+    let removed = doc.normalize(body)
+    assert removed == 0
+    assert doc.validate_invariants().is_ok()
+}
+
+test "normalize keeps removed text nodes alive" {
+    let doc = Document.new()
+    let body = doc.create_element(Namespace.Html, "body", [])
+    let _ = doc.append_child(doc.root(), body)
+    let paragraph = doc.create_element(Namespace.Html, "p", [])
+    let _ = doc.append_child(body, paragraph)
+    let first = doc.create_text_node("a")
+    let second = doc.create_text_node("b")
+    let _ = doc.append_child(paragraph, first)
+    let _ = doc.append_child(paragraph, second)
+    assert doc.normalize(paragraph) == 1
+    assert doc.node(second).as_text() == .Some("b")
+    assert doc.node(second).parent == .None
+    assert doc.node(first).as_text() == .Some("ab")
+    assert doc.validate_invariants().is_ok()
+}

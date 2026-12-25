@@ -2,19 +2,19 @@
 import PackageDescription
 
 let package = Package(
-    name: "MegiWebViewKit",
+    name: "CruorWebViewKit",
     platforms: [.iOS(.v15)],
     products: [
-        .library(name: "MegiWebViewKit", targets: ["MegiWebViewKit"]),
+        .library(name: "CruorWebViewKit", targets: ["CruorWebViewKit"]),
     ],
     targets: [
         .binaryTarget(
-            name: "MegiWebViewXCFramework",
-            path: "MegiWebView.xcframework"
+            name: "CruorWebViewXCFramework",
+            path: "CruorWebView.xcframework"
         ),
         .target(
-            name: "MegiWebViewKit",
-            dependencies: ["MegiWebViewXCFramework"],
+            name: "CruorWebViewKit",
+            dependencies: ["CruorWebViewXCFramework"],
             path: "."
         ),
     ]

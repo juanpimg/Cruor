@@ -1,0 +1,147 @@
+namespace cruor_fonts
+
+// Last-resort and per-glyph fallback face search.
+// Ported from crates/fonts/src/db/query.rs.
+
+// Style proximity of a candidate face: exact match, italic/oblique cousins
+// (100) or unrelated (1000).
+pub fn style_penalty(actual: FontStyle, wanted: FontStyle) -> u32 {
+    if actual == wanted {
+        0
+    } else if actual == FontStyle.Italic && wanted == FontStyle.Oblique {
+        100
+    } else if actual == FontStyle.Oblique && wanted == FontStyle.Italic {
+        100
+    } else {
+        1000
+    }
+}
+
+pub fn compare_score_id(a: (u32, u64), b: (u32, u64)) -> std.Ordering {
+    if a.0 < b.0 {
+        std.Ordering.Less
+    } else if a.0 > b.0 {
+        std.Ordering.Greater
+    } else if a.1 < b.1 {
+        std.Ordering.Less
+    } else if a.1 > b.1 {
+        std.Ordering.Greater
+    } else {
+        std.Ordering.Equal
+    }
+}
+
+// Any registered face, scored by style/weight/stretch proximity. Used when a
+// family list resolves to nothing and a generic was requested.
+pub fn FontDatabase.last_resort_face(
+    db: FontDatabase,
+    weight: u16,
+    style: FontStyle,
+    stretch: Stretch,
+) -> Option<u64> {
+    let best: Option<(u32, u64)> = .None
+    for face in FaceStore.faces(db.store.clone()) {
+        let style_score = style_penalty(face.style, style)
+        let weight_score = abs_diff_u16(face.weight, weight)
+        let stretch_score: u32 = if face.stretch == stretch { 0 } else { 100 }
+        let score = style_score + weight_score + stretch_score
+        match best.clone() {
+            .Some(current) => {
+                if score < current.0 {
+                    best = .Some((score, face.id))
+                }
+            }
+            .None => best = .Some((score, face.id)),
+        }
+    }
+    match best {
+        .Some(chosen) => .Some(chosen.1),
+        .None => .None,
+    }
+}
+
+// Cheap cmap lookup of one face. The oracle caches the raw cmap table range to
+// avoid a full ttf-parser parse per candidate; FaceTables is already parsed,
+// so the cache has no analogue (NOTES.md).
+pub fn FontDatabase.face_cmap_glyph(
+    db: FontDatabase,
+    id: u64,
+    ch: char,
+) -> Option<u16> {
+    match db.face_tables.lookup(id) {
+        .Some(tables) => tables.glyph_index(ch),
+        .None => .None,
+    }
+}
+
+// First scored candidate covering `ch`, preserving candidate order and
+// unicode-range semantics. Only the winning face is built.
+pub fn FontDatabase.find_covering_candidate(
+    db: FontDatabase,
+    ch: char,
+    candidates: Vec<(u32, u64)>,
+) -> Option<(Font, u16)> {
+    let cp: u32 = ch
+    for (_, id) in candidates {
+        let ranges = FontDatabase.unicode_ranges_for_face(db.clone(), id)
+        if !ranges_cover(ranges.clone(), cp, true) {
+            continue
+        }
+        let glyph_id = match FontDatabase.face_cmap_glyph(db.clone(), id, ch) {
+            .Some(glyph) => glyph,
+            .None => continue,
+        }
+        match FontDatabase.build_font_with_ranges(db.clone(), id, ranges) {
+            .Ok(font) => {
+                if font.covers_codepoint(ch) && font.glyph_id(ch).is_some() {
+                    return .Some((font, glyph_id))
+                }
+            }
+            .Err(_) => {}
+        }
+    }
+    .None
+}
+
+// Scans all loaded faces (not yet in `chain`) for a glyph matching `ch`.
+pub fn FontDatabase.scan_faces_for_char(
+    db: FontDatabase,
+    ch: char,
+    chain: [Font],
+    weight: u16,
+    style: FontStyle,
+) -> Option<(Font, u16)> {
+    let candidates: Vec<(u32, u64)> = []
+    for face in FaceStore.faces(db.store.clone()) {
+        let in_chain = false
+        for font in chain.clone() {
+            if font.info().post_script_name == face.post_script_name {
+                in_chain = true
+                break
+            }
+        }
+        if in_chain {
+            continue
+        }
+        let penalty = style_penalty(face.style, style)
+        let distance = abs_diff_u16(face.weight, weight)
+        candidates.push((penalty + distance, face.id))
+    }
+    candidates.sort_by { a, b => compare_score_id(a, b) }
+    FontDatabase.find_covering_candidate(db, ch, candidates)
+}
+
+// First matching face for `ch`, scanning this database only.
+//
+// The oracle additionally falls back to a process-wide system database when
+// this one holds only bundled/web faces. Blood has no global mutable state,
+// so that delegation is the documented seam (NOTES.md).
+pub fn FontDatabase.find_fallback_face_for_char(
+    db: FontDatabase,
+    ch: char,
+    chain: [Font],
+    weight: u16,
+    style: FontStyle,
+) -> Option<(Font, u16)> {
+    FontDatabase.scan_faces_for_char(db, ch, chain, weight, style)
+}

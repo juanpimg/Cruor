@@ -1,0 +1,121 @@
+namespace cruor
+
+// Floyd-Steinberg dithering and simple quantization for the engine Canvas
+// (src/raster.blood): RGBA8 pixels, origin top-left.
+//
+// Each channel is quantized independently to `levels` evenly spaced steps
+// over 0..255. dither_fs diffuses the quantization error over the classic
+// Floyd-Steinberg neighbourhood:
+//
+//         *     7/16
+//    3/16  5/16  1/16
+//
+// The 7/16 goes to the right neighbour of the same row; the other weights go
+// to the row below (down-left, down, down-right). Two i64 error rows are kept
+// per channel so the error can be negative and the contributions to the
+// current row never mix with those for the next one. Every adjusted sample is
+// clamped to 0..255 before quantization, so the filter never traps. At the
+// left and right edges the weights that would fall off-canvas are accumulated
+// into padding slots that are never read. The scan is left-to-right on every
+// row (not serpentine). Alpha is never touched.
+
+// Upper bound on quantization steps: one step per byte value.
+const dither_max_levels: u64 = 256
+
+// Quantize one channel to `levels` evenly spaced steps over 0..255, taking the
+// nearest step. levels is clamped to at most 256 (identity). Fewer than two
+// levels leaves the value unchanged (there is nothing to choose between).
+pub fn dither_quantize(v: u8, levels: u64) -> u8 {
+    if levels < 2 {
+        return v
+    }
+    let n = if levels > dither_max_levels { dither_max_levels } else { levels }
+    let index = (v.to_u64() * (n - 1) + 127) / 255
+    (index * 255 / (n - 1)).to_u8()
+}
+
+// Clamp an error-adjusted sample back into the byte range.
+priv fn dither_clamp(v: i64) -> u8 {
+    if v < 0 {
+        return 0
+    }
+    if v > 255 {
+        return 255
+    }
+    v.to_u8()
+}
+
+// One-bit per channel: 255 when the channel is above the threshold, else 0.
+priv fn dither_threshold_channel(v: u8, threshold: u8) -> u8 {
+    if v > threshold { 255 } else { 0 }
+}
+
+// Hard threshold every colour channel; alpha is preserved.
+pub fn dither_threshold(mut c: Canvas, threshold: u8) {
+    let y = 0
+    while y < c.height {
+        let x = 0
+        while x < c.width {
+            let i = (y * c.width + x) * 4
+            c.pixels[i] = dither_threshold_channel(c.pixels[i], threshold)
+            c.pixels[i + 1] = dither_threshold_channel(c.pixels[i + 1], threshold)
+            c.pixels[i + 2] = dither_threshold_channel(c.pixels[i + 2], threshold)
+            x += 1
+        }
+        y += 1
+    }
+}
+
+// Floyd-Steinberg on one channel. `cur` holds the pending error for this row
+// (from the row above plus the 7/16 already spread to the right); `next`
+// collects the 3/16, 5/16 and 1/16 for the row below. Buffer index x + 1 is
+// column x, so slots 0 and width + 1 absorb the off-canvas weights.
+priv fn dither_fs_channel(mut c: Canvas, levels: u64, channel: u64) {
+    let width = c.width
+    let height = c.height
+    let span = width + 2
+    let cur: Vec<i64> = Vec.with_capacity(span)
+    let next: Vec<i64> = Vec.with_capacity(span)
+    let k = 0
+    while k < span {
+        cur.push(0)
+        next.push(0)
+        k += 1
+    }
+    let y = 0
+    while y < height {
+        let x = 0
+        while x < width {
+            let i = (y * width + x) * 4 + channel
+            let adj = c.pixels[i].to_i64() + cur[x + 1]
+            let q = dither_quantize(dither_clamp(adj), levels)
+            c.pixels[i] = q
+            let err = adj - q.to_i64()
+            cur[x + 2] += err * 7 / 16
+            next[x] += err * 3 / 16
+            next[x + 1] += err * 5 / 16
+            next[x + 2] += err * 1 / 16
+            x += 1
+        }
+        // The row below becomes the current row; the old one is reused.
+        let z = 0
+        while z < span {
+            cur[z] = next[z]
+            next[z] = 0
+            z += 1
+        }
+        y += 1
+    }
+}
+
+// Floyd-Steinberg dither of every colour channel; alpha is preserved.
+pub fn dither_fs(mut c: Canvas, levels: u64) {
+    if c.width == 0 || c.height == 0 {
+        return
+    }
+    let ch: u64 = 0
+    while ch < 3 {
+        dither_fs_channel(mut c, levels, ch)
+        ch += 1
+    }
+}

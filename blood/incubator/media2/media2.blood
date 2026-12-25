@@ -1,0 +1,167 @@
+namespace cruor
+
+// Extended @media query matching (a media queries level 4 subset).
+//
+// This module is the richer sibling of `css_media.blood`, not a replacement:
+// `Mq2` keeps every supported feature in its own field and `mq2_matches`
+// evaluates all of them against a Viewport. No symbol is shared with
+// `MediaQuery`.
+//
+// Supported: min/max-width and min/max-height (px and em), orientation,
+// prefers-color-scheme, the media types screen/print and `and` chains. Every
+// field is 0 when unset, so `mq2_parse("")` is the "matches everything" query.
+//
+// Documented simplifications:
+// - Only the first query of a comma list is read; the others are OR branches.
+// - `not` is not negated; a missing or unknown media type matches like `all`.
+// - Unknown features are ignored.
+// - 0 means "unset", so an explicit `(max-width: 0)` acts like no bound.
+// - 1em is 16px (the initial font size); unknown units count as px.
+// - The environment is a light screen: `print` and a dark
+//   `prefers-color-scheme` request are recorded but can never match.
+
+@derive(Copy, Eq)
+pub struct Mq2 {
+    min_width: u64,
+    max_width: u64,
+    min_height: u64,
+    max_height: u64,
+    orientation: u64,
+    prefers_dark: u64,
+    print: u64,
+}
+
+pub fn mq2_parse(s: str) -> Mq2 {
+    let q = Mq2 {
+        min_width: 0,
+        max_width: 0,
+        min_height: 0,
+        max_height: 0,
+        orientation: 0,
+        prefers_dark: 0,
+        print: 0,
+    }
+    // A comma list is an OR; keep the first query, like parse_media_query.
+    let comma = s.find(",") ?? s.len()
+    let text = mq2_lower(s[0..comma])
+    if mq2_has_word(text, "print") { q.print = 1 }
+    if mq2_feature(text, "min-width") is .Some(v) { q.min_width = v }
+    if mq2_feature(text, "max-width") is .Some(v) { q.max_width = v }
+    if mq2_feature(text, "min-height") is .Some(v) { q.min_height = v }
+    if mq2_feature(text, "max-height") is .Some(v) { q.max_height = v }
+    // orientation: 1 = portrait, 2 = landscape.
+    let orient = mq2_feature_value(text, "orientation")
+    if orient.starts_with("portrait") { q.orientation = 1 }
+    else if orient.starts_with("landscape") { q.orientation = 2 }
+    // The environment is light: a dark request is recorded and never matches;
+    // a light request stays 0, i.e. it matches.
+    let scheme = mq2_feature_value(text, "prefers-color-scheme")
+    if scheme.starts_with("dark") { q.prefers_dark = 1 }
+    q
+}
+
+pub fn mq2_matches(q: Mq2, vp: Viewport) -> bool {
+    // We render a light screen, so print and dark can never match.
+    if q.print > 0 { return false }
+    if q.prefers_dark > 0 { return false }
+    if q.min_width > 0 && vp.width < q.min_width { return false }
+    if q.max_width > 0 && vp.width > q.max_width { return false }
+    if q.min_height > 0 && vp.height < q.min_height { return false }
+    if q.max_height > 0 && vp.height > q.max_height { return false }
+    // Portrait when height >= width, landscape when width > height
+    // (mediaqueries-4 §3), so a square viewport is portrait.
+    if q.orientation == 1 && vp.width > vp.height { return false }
+    if q.orientation == 2 && vp.width <= vp.height { return false }
+    true
+}
+
+// ASCII-only lowercasing; other scalars are copied unchanged.
+fn mq2_lower(s: str) -> str {
+    let out = ""
+    let i = 0
+    while i < s.len() {
+        let b = s.byte(i)
+        let w = mq2_char_len(s, i)
+        if w == 1 && b >= 65 && b <= 90 {
+            out.push(std.text.from_scalar(b.to_u32() + 32))
+        } else {
+            out.push(s[i..i + w])
+        }
+        i += w
+    }
+    out
+}
+
+// Byte width of the UTF-8 scalar starting at byte `i`.
+fn mq2_char_len(s: str, i: u64) -> u64 {
+    let end = i + 1
+    while end < s.len() && !s.is_char_boundary(end) {
+        end += 1
+    }
+    end - i
+}
+
+// The trimmed text after "<key>:", or "" when the feature is absent.
+fn mq2_feature_value(s: str, key: str) -> str {
+    let npos = 0xFFFFFFFFFFFFFFFF
+    let at = s.find(key) ?? npos
+    if at == npos { return "" }
+    let rest = s[at + key.len()..]
+    let colon = rest.find(":") ?? rest.len()
+    if colon >= rest.len() { return "" }
+    rest[colon + 1..].trim().clone()
+}
+
+// Numeric value of a length feature in pixels, or .None when absent.
+fn mq2_feature(s: str, key: str) -> Option<u64> {
+    let v = mq2_feature_value(s, key)
+    if v.len() == 0 { return .None }
+    .Some(mq2_px(v))
+}
+
+// "800px" / "50em" / "50.5em" to pixels. Stops at the first non-number, so the
+// trailing ")" and the next `and` clause are ignored. 1em = 16px; a bare
+// number or an unknown unit counts as px.
+fn mq2_px(v: str) -> u64 {
+    let whole: u64 = 0
+    let frac: u64 = 0
+    let den: u64 = 1
+    let seen_dot = false
+    let i: u64 = 0
+    while i < v.len() {
+        let b = v.byte(i)
+        if b >= 48 && b <= 57 {
+            let d = (b - 48).to_u64()
+            if seen_dot {
+                frac = frac * 10 + d
+                den = den * 10
+            } else {
+                whole = whole * 10 + d
+            }
+        } else if b == 46 && !seen_dot {
+            seen_dot = true
+        } else {
+            break
+        }
+        i += 1
+    }
+    let num = whole * den + frac
+    let unit = v[i..].trim()
+    let scale = if unit.starts_with("em") { 16 } else { 1 }
+    num * scale / den
+}
+
+// Whole-word search: "print" must not match "printable".
+fn mq2_has_word(s: str, word: str) -> bool {
+    let npos = 0xFFFFFFFFFFFFFFFF
+    let at = s.find(word) ?? npos
+    if at == npos { return false }
+    let before_ok = if at > 0 { !mq2_ident_byte(s.byte(at - 1)) } else { true }
+    let end = at + word.len()
+    let after_ok = if end < s.len() { !mq2_ident_byte(s.byte(end)) } else { true }
+    before_ok && after_ok
+}
+
+fn mq2_ident_byte(b: u8) -> bool {
+    (b >= 97 && b <= 122) || (b >= 65 && b <= 90) || (b >= 48 && b <= 57) || b == 45
+}

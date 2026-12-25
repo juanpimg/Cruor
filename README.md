@@ -1,69 +1,89 @@
 <p align="center">
-  <img src="docs/branding/logo/dragon-final-512.png" width="300" alt="Megi, el dragón">
+  <img src="docs/branding/logo/dragon-final-512.png" width="300" alt="Cruor, el dragón">
 </p>
 
-<h1 align="center">Megi Web Engine</h1>
+<h1 align="center">Cruor Web Engine</h1>
 
 <p align="center">
-  <strong>Un motor de navegación web open source, escrito desde cero en Rust.</strong><br>
-  Sin forks de Blink, WebKit ni Gecko. Conformidad WHATWG/W3C verificada contra WPT.
+  <strong>Un motor de navegación web open source, escrito íntegramente en Blood (sin Rust).</strong><br>
+  Sin forks de Blink, WebKit ni Gecko. Especificaciones WHATWG/W3C como objetivo;
+  paridad real medida frente a Chrome en <a href="docs/blood-port/H5-PARITY.md">H5-PARITY.md</a>.
 </p>
 
 <p align="center">
-  <a href="https://www.rust-lang.org/"><img src="https://img.shields.io/badge/Rust-Edition%202024%20(MSRV%201.91%2B)-orange.svg?logo=rust" alt="Rust"></a>
-  <a href="https://github.com/juanpimg/Megi/actions/workflows/ci.yml"><img src="https://github.com/juanpimg/Megi/actions/workflows/ci.yml/badge.svg" alt="CI"></a>
+  <a href="https://github.com/anomalyco/blood"><img src="https://img.shields.io/badge/Blood-0.0.19-crimson.svg" alt="Blood"></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT%20OR%20Apache--2.0-blue.svg" alt="License"></a>
-  <a href="PROGRESS.md"><img src="docs/status/badge-tests.svg" alt="Tests"></a>
-  <a href="PROGRESS.md"><img src="docs/status/badge-conformance.svg" alt="Conformance"></a>
-  <a href="PROGRESS.md"><img src="docs/status/badge-crates.svg" alt="Crates"></a>
-  <a href="PROGRESS.md"><img src="docs/status/badge-unsafe.svg" alt="unsafe"></a>
-  <a href="https://github.com/juanpimg/Megi/actions/workflows/fuzz-nightly.yml"><img src="https://github.com/juanpimg/Megi/actions/workflows/fuzz-nightly.yml/badge.svg" alt="Fuzz nightly"></a>
 </p>
 
 <p align="center">
-  <a href="PROGRESS.md"><strong>Estado vivo</strong></a> ·
+  <a href="docs/blood-port/H5-PARITY.md"><strong>Paridad medida</strong></a> ·
+  <a href="docs/blood-port/BROWSER-ROADMAP.md"><strong>Hoja de ruta</strong></a> ·
   <a href="docs/GETTING-STARTED.md"><strong>Empezar</strong></a> ·
-  <a href="docs/ARCHITECTURE.md"><strong>Arquitectura</strong></a> ·
-  <a href="docs/AGENT-INDEX.md"><strong>Hoja de ruta</strong></a> ·
-  <a href="https://juanpimg.github.io/Megi-web/"><strong>Web del proyecto</strong></a>
+  <a href="docs/AGENT-INDEX.md"><strong>Índice (histórico Rust)</strong></a>
 </p>
 
-> **Pre-Alpha `v0.1.0`** · **18 crates** (18/18 con `#![forbid(unsafe_code)]`) · gate de conformidad **PASS** (4 suites).
-> La estrategia vigente es **M0–M12**; las cifras antiguas (Q1–Q4, «anti-objetivos», «12 meses», topes de subtests) no son válidas. Todo número publicado es **conseguido** y verificable en [`PROGRESS.md`](PROGRESS.md).
+> **Pre-Alpha `v0.1.0`** · **motor 100 % Blood, sin Rust** (el árbol Rust está retirado en `crates/_retired/`).
+> `tools/blood1 check`, `tools/blood1 build` y `tools/blood1 test` (**2119** bloques `test` en
+> `blood/src/*.blood`; ver gate vigente). **Landlock FFI activo en el renderer headless**
+> (hallazgo #33: `landlock: enforced` vía `third_party/ui/linux/sandbox_linux.c`); el shell
+> de una sola ventana `--ui` no está bajo Landlock. Caché HTTP y cookies persisten en disco
+> (`.cruor-data`) y están conectados a `--ui` ([`H6-CACHE-COOKIES-FRAMES.md`](docs/blood-port/H6-CACHE-COOKIES-FRAMES.md)).
+> Paridad medida vs Chrome: **93.57** en fixtures y **83.32** en sitios reales;
+> **H5 CERRADO CON RE-ESCOPO** (≥ 93 / ≥ 83) y **H6 CERRADO**
+> ([`H5-PARITY.md`](docs/blood-port/H5-PARITY.md),
+> [`H6-CACHE-COOKIES-FRAMES.md`](docs/blood-port/H6-CACHE-COOKIES-FRAMES.md)).
 
-## ¿Qué es Megi?
+## ¿Qué es Cruor?
 
-Megi es un motor de navegación web moderno, open source e independiente, construido desde cero en **Rust (Edición 2024)**. No es un fork: implementa el pipeline completo —HTML, CSS, layout, paint, raster, red, JavaScript y shell de escritorio— con las especificaciones **WHATWG/W3C** como contrato y **WPT / `html5lib-tests`** como verificación continua.
+Cruor es un motor de navegación web moderno, open source e independiente, construido desde cero en **Blood**. No es un fork ni contiene Rust activo: implementa el pipeline completo —HTML, CSS, layout, paint, raster, red, JavaScript y shell de escritorio— con las especificaciones **WHATWG/W3C** como contrato.
 
 - **Motor completo**: del tokenizador HTML al rasterizado, sin motores ajenos.
-- **Conformidad medible**: HTML5 100 % (4 suites), CSS Syntax WPT 30/30, gate PASS.
-- **Base sólida**: 18 crates, cero `unsafe`, DAG acíclico y pruebas deterministas.
+- **Paridad medida, no prometida**: 93.57 en fixtures y 83.32 en sitios reales frente a Chrome ([`H5-PARITY.md`](docs/blood-port/H5-PARITY.md)); H5 cerrado con re-escopo (≥ 93 / ≥ 83) y H6 cerrado.
+- **Base Blood**: cero `unsafe`, arena de nodos con `NodeId`, DAG acíclico y pruebas deterministas.
 
 ## Estado del proyecto
 
-![Mapa de progreso M0–M12 (criterios verificados)](docs/status/progress.svg)
+El estado vivo —paridad medida, limitaciones y work packages abiertos— está en
+[`docs/blood-port/BROWSER-ROADMAP.md`](docs/blood-port/BROWSER-ROADMAP.md),
+[`H5-PARITY.md`](docs/blood-port/H5-PARITY.md) y
+[`H6-CACHE-COOKIES-FRAMES.md`](docs/blood-port/H6-CACHE-COOKIES-FRAMES.md).
 
-El estado vivo —tests, hitos cerrados y pendientes— está en **[`PROGRESS.md`](PROGRESS.md)**. La cobertura de capacidades es un informe aparte ([`coverage.html`](docs/status/coverage.html)); el aspecto real en webs se publica en **[`real-sites.html`](docs/status/real-sites.html)**. Historial de versiones: **[`CHANGELOG.md`](CHANGELOG.md)**.
+Historial de versiones: **[`CHANGELOG.md`](CHANGELOG.md)**. El plan operativo de remediación es
+[`docs/blood-port/REMEDIATION-PLAN.md`](docs/blood-port/REMEDIATION-PLAN.md), con la auditoría en
+[`AUDIT-2026-12-24.md`](docs/blood-port/AUDIT-2026-12-24.md).
 
-> **Hoja de ruta vigente:** [estrategia y barra de producción](docs/superpowers/specs/2026-11-24-megi-ambition-design.md) · [master plan M0–M12](docs/superpowers/plans/2026-11-24-megi-ambition-master-plan.md) · [índice operativo](docs/AGENT-INDEX.md) · [tablero de work packages](docs/work-packages/BOARD.md).
+> **Documentos históricos (etapa Rust, retirada):** [`PROGRESS.md`](PROGRESS.md) (cabecera vigente,
+> cuerpo histórico), [`docs/AGENT-INDEX.md`](docs/AGENT-INDEX.md),
+> [spec v2](docs/superpowers/specs/2026-11-24-cruor-ambition-design.md) y
+> [master plan M0–M12](docs/superpowers/plans/2026-11-24-cruor-ambition-master-plan.md).
 
 ## Empieza en 60 segundos
 
-Requisitos: **Rust Edición 2024** (MSRV 1.91+; lo exige `boa_engine` 0.22). Para la ventana gráfica, X11 o Wayland.
+Requisitos: **Blood 0.0.19+**. Para la ventana gráfica, X11 o Wayland.
 
 ```bash
-# Shell Rune (UI por defecto): abre la ventana y usa la barra de direcciones
-cargo run --release -p megi-rune
+cd blood
 
-# Captura headless (sin servidor gráfico)
-cargo run --release -p megi-native -- https://example.com --screenshot out.png --width 1024 --height 768
+# Compilar el motor y la UI (BLOOD_CC opcional: wrapper de clang con
+# ensamblador GNU y libwgpu_native; se respeta el valor del entorno si existe)
+BLOOD_CC="${BLOOD_CC:-/ruta/al/clang-wrap}" tools/blood1 build
 
-# Tests y gate de conformidad
-cargo test --workspace
-cargo run --release -p megi-test-harness -- --summary
+# Abrir la ventana del navegador (campo de URL, Go, vista con scroll)
+./cruor --ui
+
+# Renderizar una página a PNG (modo headless)
+tools/blood1 run -- fixtures/01-simple-article.html out.png 800
+
+# Tests y comprobación estática
+tools/blood1 test
+tools/blood1 check
 ```
 
-> `megi-rune` es el shell interactivo. `megi-native` es el CLI headless (capturas, PDF, WebDriver e IPC); `megi-browser` queda como librería de servicios.
+> `./cruor --ui` es la ventana del navegador y `./cruor page.html out.png W` el render headless a PNG.
+> `cruor-rune`, `cruor-native` y `cruor-browser` son nombres del árbol Rust retirado.
+> Los `<script>` inline, timers y `DOMContentLoaded` se ejecutan durante la navegación;
+> la caché HTTP y las cookies persisten en `.cruor-data` y están conectadas a `--ui`
+> ([`H6-CACHE-COOKIES-FRAMES.md`](docs/blood-port/H6-CACHE-COOKIES-FRAMES.md)).
 
 Guía completa: [`docs/GETTING-STARTED.md`](docs/GETTING-STARTED.md).
 
@@ -71,57 +91,59 @@ Guía completa: [`docs/GETTING-STARTED.md`](docs/GETTING-STARTED.md).
 
 ![Render determinista de una página de prueba](docs/images/showcase.png)
 
-Render determinista de una página compleja: CSS externo con `@import` y media queries, tablas, posicionamiento y PNG decodificado. Más capturas en [`docs/SHOWCASE.md`](docs/SHOWCASE.md).
+Captura histórica. El fixture complejo `showcase` pasó de **25.05 → 86.23** frente
+a Chrome al integrar `float`, `background-image`, `var()` y `@media`; ver
+[`H5-PARITY.md`](docs/blood-port/H5-PARITY.md). Más capturas en [`docs/SHOWCASE.md`](docs/SHOWCASE.md).
 
 ## Arquitectura
 
-El workspace es un **DAG acíclico de 18 crates** especializados. Cada capa tiene un contrato estrecho y se verifica de forma independiente.
+El workspace es un **DAG acíclico de paquetes Blood** especializados. Cada capa tiene un contrato estrecho y se verifica de forma independiente; el código vive en `blood/src` y los ports por capa en `blood/lanes`.
 
 ```mermaid
 graph TD
-    render["crates/render (Pipeline Orquestador)"]
-    render --> html["crates/html (Parser WHATWG)"]
-    render --> css["crates/css (Syntax, Cascade & Layers)"]
-    render --> layout["crates/layout (BFC, IFC, Grid & Tables)"]
-    render --> display["crates/display (Contrato de Display List)"]
-    render --> raster["crates/raster (Rasterizador & PNG)"]
-    render --> paint["crates/paint (Construcción de Display List)"]
-    render --> net["crates/net (HTTP/2, TLS & Cache)"]
-    render --> js["crates/js (Boa Runtime & DOM Bindings)"]
-    render --> fonts["crates/fonts (Tipografía & WOFF2)"]
-    render --> image["crates/image (PNG, JPEG, GIF, WebP)"]
-    render --> svg["crates/svg (Parser & Rasterizer)"]
+    render["blood/src (pipeline) (Pipeline Orquestador)"]
+    render --> html["blood/src/html (Parser WHATWG)"]
+    render --> css["blood/src/css (Syntax, Cascade & Layers)"]
+    render --> layout["blood/src/layout (BFC, IFC, Grid & Tables)"]
+    render --> display["blood/src/display (Contrato de Display List)"]
+    render --> raster["blood/src/raster (Rasterizador & PNG)"]
+    render --> paint["blood/src/paint (Construcción de Display List)"]
+    render --> net["blood/src/net (HTTP/2, TLS & Cache)"]
+    render --> js["blood/src/js (JS Runtime & DOM Bindings)"]
+    render --> fonts["blood/src/fonts (Tipografía & WOFF2)"]
+    render --> image["blood/src/image (PNG, JPEG, GIF, WebP)"]
+    render --> svg["blood/src/svg (Parser & Rasterizer)"]
 
-    webview["crates/webview (API embebible)"] --> render
-    browser["crates/browser (UI & Ventana)"] --> webview & sandbox["crates/sandbox (Aislamiento del renderer)"]
-    html --> dom["crates/core (Arena de Nodos)"]
+    webview["blood/src/webview (API embebible)"] --> render
+    browser["blood/src/browser (UI & Ventana)"] --> webview & sandbox["blood/src/sandbox (Aislamiento del renderer)"]
+    html --> dom["blood/src/core (Arena de Nodos)"]
     layout --> dom
     paint --> image
 ```
 
 <details>
-<summary><strong>Ver los 18 crates y sus responsabilidades</strong></summary>
+<summary><strong>Ver los paquetes y sus responsabilidades</strong></summary>
 
-| Crate | Responsabilidad | Concurrencia / Seguridad |
+| Paquete | Responsabilidad | Seguridad |
 |---|---|:---:|
-| [`crates/core`](crates/core) | Arena de nodos DOM contigua con `NodeId` generacional libre de ciclos. | `#![forbid(unsafe_code)]` |
-| [`crates/html`](crates/html) | Tokenizador y árbol WHATWG HTML5 con conformidad 100 %. | `#![forbid(unsafe_code)]` |
-| [`crates/css`](crates/css) | Parser CSS Syntax L3, Cascade Layers, Selectors L4 y Bloom pruning. | `#![forbid(unsafe_code)]` |
-| [`crates/layout`](crates/layout) | Árbol de cajas, BFC, IFC, CSS Grid, Flexbox y Container Queries. | `#![forbid(unsafe_code)]` |
-| [`crates/display`](crates/display) | Contrato puro de DisplayList compartido por paint y raster. | `#![forbid(unsafe_code)]` |
-| [`crates/paint`](crates/paint) | Construcción de DisplayList y orden de pintado CSS 2.2. | `#![forbid(unsafe_code)]` |
-| [`crates/raster`](crates/raster) | Rasterizado 2D AA y codificación PNG determinista. | `#![forbid(unsafe_code)]` |
-| [`crates/webview`](crates/webview) | API embebible sin ventana: load/frame/eventos/hit-test. | `#![forbid(unsafe_code)]` |
-| [`crates/image`](crates/image) | Decodificadores y codificador PNG, JPEG, GIF y WebP deterministas. | `#![forbid(unsafe_code)]` |
-| [`crates/fonts`](crates/fonts) | Shaping de texto, fuentes del sistema y WOFF2. | `#![forbid(unsafe_code)]` |
-| [`crates/svg`](crates/svg) | Parser XML de SVG y rasterizador vectorial analítico scanline. | `#![forbid(unsafe_code)]` |
-| [`crates/net`](crates/net) | URL WHATWG, HTTP/1.1, HTTP/2 multiplexado y TLS puro. | `#![forbid(unsafe_code)]` |
-| [`crates/js`](crates/js) | Motor ECMAScript con Boa, bindings DOM y Web Workers. | `#![forbid(unsafe_code)]` |
-| [`crates/render`](crates/render) | Orquestador del pipeline completo de renderizado. | `#![forbid(unsafe_code)]` |
-| [`crates/browser`](crates/browser) | Aplicación de escritorio con pestañas, address bar y hotkeys. | `#![forbid(unsafe_code)]` |
-| [`crates/sandbox`](crates/sandbox) | Aislamiento del renderer (Landlock), hoja del DAG. | `#![forbid(unsafe_code)]` |
-| [`crates/bench`](crates/bench) | Benchmarks reproducibles del pipeline. | `#![forbid(unsafe_code)]` |
-| [`crates/test_harness`](crates/test_harness) | Runner de conformidad frente a WPT. | `#![forbid(unsafe_code)]` |
+| `blood/src/core` | Arena de nodos DOM contigua con `NodeId` generacional libre de ciclos. | cero `unsafe` |
+| `blood/src/html` | Tokenizador y árbol WHATWG HTML5 (conformidad en medición, ver `H5-PARITY.md`). | cero `unsafe` |
+| `blood/src/css` | Parser CSS Syntax L3, Cascade Layers, Selectors L4 y Bloom pruning. | cero `unsafe` |
+| `blood/src/layout` | Árbol de cajas, BFC, IFC, CSS Grid, Flexbox y Container Queries. | cero `unsafe` |
+| `blood/src/display` | Contrato puro de DisplayList compartido por paint y raster. | cero `unsafe` |
+| `blood/src/paint` | Construcción de DisplayList y orden de pintado CSS 2.2. | cero `unsafe` |
+| `blood/src/raster` | Rasterizado 2D AA y codificación PNG determinista. | cero `unsafe` |
+| `blood/src/webview` | API embebible sin ventana: load/frame/eventos/hit-test. | cero `unsafe` |
+| `blood/src/image` | Decodificadores y codificador PNG, JPEG, GIF y WebP deterministas. | cero `unsafe` |
+| `blood/src/fonts` | Shaping de texto, fuentes del sistema y WOFF2. | cero `unsafe` |
+| `blood/src/svg` | Parser XML de SVG y rasterizador vectorial analítico scanline. | cero `unsafe` |
+| `blood/src/net` | URL WHATWG, HTTP/1.1, HTTP/2 multiplexado y TLS puro. | cero `unsafe` |
+| `blood/src/js` | Motor ECMAScript nativo, bindings DOM y Web Workers. | cero `unsafe` |
+| `blood/src/main.blood` | Orquestador del pipeline completo de renderizado. | cero `unsafe` |
+| `blood/src/browser` | Ventana `--ui` con barra de direcciones y vista pintada (sin pestañas). | cero `unsafe` |
+| `blood/src/sandbox` | Landlock FFI en `sandbox_landlock.blood` + `sandbox_linux.c`: **enforced** en renderer headless; `--ui` sin Landlock (#33). | cero `unsafe` |
+| `blood/lanes/bench-port` | Benchmarks reproducibles del pipeline. | cero `unsafe` |
+| `blood/lanes/harness-port` | Runner de conformidad frente a WPT. | cero `unsafe` |
 
 </details>
 
@@ -130,12 +152,11 @@ graph TD
 <details>
 <summary><strong>HTML, CSS, red, JavaScript, render y shell</strong></summary>
 
-- **HTML5 100 %**: tokenizador (7.050/7.050), árbol DOM (3.904/3.904) y serializador (230/230) verificados contra `html5lib-tests`.
-- **CSS**: CSS Syntax WPT (30/30), Selectors L4 con Bloom pruning, Cascade Layers (`@layer`) y Container Queries (`@container`).
-- **Red**: HTTP/1.0/1.1 y HTTP/2 multiplexado, TLS 1.2/1.3 (`rustls` + `webpki-roots`), caché HTTP (RFC 9111), cookies (RFC 6265), CORS, Range y proxies HTTP/HTTPS/SOCKS5. PAC/WPAD es opt-in (`feature = "pac"`).
-- **JavaScript**: Boa 0.22, bindings de DOM, eventos, temporizadores y Web Workers cooperativos.
-- **Render**: arena DOM con `NodeId` generacional, rasterizado CPU con AA, codificador PNG propio, pipeline determinista y bajo consumo.
-- **Shell**: ventana nativa X11/Wayland (`winit`), pestañas, zoom, historial y modo screenshot headless.
+- **HTML/CSS**: tokenizador, árbol DOM y cascada propios; `float`, `background-image`, `var()`, `@media` con comas y `<details>` colapsado implementados; la brecha residual es de rasterizado tipográfico (atlas bitmap 16 px vs Skia, ver [`H5-PARITY.md`](docs/blood-port/H5-PARITY.md)).
+- **Red**: HTTP sobre `pkg/http` y `pkg/tls`, detección de charset, caché HTTP y cookies **persistidas en disco (`.cruor-data`) y conectadas a `--ui`** ([`H6-CACHE-COOKIES-FRAMES.md`](docs/blood-port/H6-CACHE-COOKIES-FRAMES.md)).
+- **JavaScript**: motor ECMAScript e intérprete con bindings de DOM; `<script>` inline, timers (`setTimeout`/`setInterval`) y `DOMContentLoaded` se ejecutan durante la navegación.
+- **Render**: arena DOM con `NodeId` generacional, rasterizado CPU con AA y codificador PNG propio; `FrameBudget` evita repintados redundantes en `--ui`.
+- **Shell**: ventana `--ui` (barra de direcciones, navegación, historial y página pintada), con Landlock en el renderer headless (#33) y modo headless `./cruor page.html out.png W`.
 
 </details>
 
@@ -146,9 +167,15 @@ graph TD
 - [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) — arquitectura, modelo de memoria del DOM y política de dependencias.
 - [`docs/SHOWCASE.md`](docs/SHOWCASE.md) — galería de capturas y fixtures visuales.
 
-**Estado y rendimiento**
-- [`PROGRESS.md`](PROGRESS.md) — estado vivo, hitos y evidencia.
-- [`docs/AGENT-INDEX.md`](docs/AGENT-INDEX.md) — índice operativo M0–M12 y planes.
+**Estado y remediación (vigente)**
+- [`docs/blood-port/BROWSER-ROADMAP.md`](docs/blood-port/BROWSER-ROADMAP.md) — hitos H1–H6 y Estado abierto/verde.
+- [`docs/blood-port/H5-PARITY.md`](docs/blood-port/H5-PARITY.md) — paridad medida frente a Chrome.
+- [`docs/blood-port/H6-CACHE-COOKIES-FRAMES.md`](docs/blood-port/H6-CACHE-COOKIES-FRAMES.md) — caché, cookies y frame budget.
+- [`docs/blood-port/REMEDIATION-PLAN.md`](docs/blood-port/REMEDIATION-PLAN.md) — plan de remediación de la auditoría.
+
+**Documentación histórica (etapa Rust)**
+- [`PROGRESS.md`](PROGRESS.md) — cabecera vigente y cuerpo generado por el árbol Rust retirado.
+- [`docs/AGENT-INDEX.md`](docs/AGENT-INDEX.md) — índice histórico M0–M12.
 - [`docs/PERFORMANCE.md`](docs/PERFORMANCE.md) — metodología de benchmarks.
 - [`docs/FUZZING.md`](docs/FUZZING.md) — fuzzing continuo y triaje.
 
@@ -160,30 +187,34 @@ graph TD
 
 ## Marca y mascota
 
-La mascota oficial de Megi es un dragón curioso y valiente. La ficha de marca, los archivos y las variantes están en [`docs/branding/README.md`](docs/branding/README.md).
+La mascota oficial de Cruor es un dragón curioso y valiente. La ficha de marca, los archivos y las variantes están en [`docs/branding/README.md`](docs/branding/README.md).
 
 ## Contribuir
 
-Megi es pre-alpha y el trabajo se organiza en **work packages (WPs)** atómicos y verificables:
+Cruor es pre-alpha y el trabajo se organiza en **work packages (WPs)** atómicos y verificables:
 
 - [`docs/work-packages/BOARD.md`](docs/work-packages/BOARD.md) — cola priorizada por impacto × frecuencia.
 - [`docs/work-packages/SCHEMA.md`](docs/work-packages/SCHEMA.md) — campos, criterio de aceptación y comando de verificación.
-- [`docs/AGENT-INDEX.md`](docs/AGENT-INDEX.md) — hitos, planes y orden de lectura.
+- [`docs/blood-port/REMEDIATION-PLAN.md`](docs/blood-port/REMEDIATION-PLAN.md) — work streams W1–W6 con puertas de aceptación.
 
-Para elegir trabajo: `python3 tools/wp_plan.py --board --profile light` (o `heavy`). Si la cola está vacía, `python3 tools/wp_generate.py --all` la rellena desde los artefactos. Los agentes preparan PRs, nunca fusionan.
+Para elegir trabajo: `python3 tools/wp_plan.py --board --profile light` (o `heavy`, heredado de la etapa Rust). Los agentes preparan PRs, nunca fusionan.
 
-## Seguridad
+## Seguridad / limitaciones
+
+**Sandbox (#33):** Landlock (ABI V11) está **enforced** en el renderer headless (`landlock: enforced`, deny-by-default salvo raíz de recursos y directorio de salida); el shell `--ui` de un solo proceso no aplica Landlock porque necesita acceso a Wayland/GPU/fuentes del sistema. macOS Seatbelt y Windows Job Object siguen `Unsupported`. TLS es pre-alpha sin auditar. No trates Cruor como un navegador seguro para navegación de producción.
+
+**Cadena de suministro FFI (#34):** `blood/third_party/ui/lib/libwgpu_native.so` es un binario **opcional de escritorio** (~9,7 MB, solo necesario para `--ui`). Su SHA-256 está registrado en `blood/third_party/ui/lib/libwgpu_native.so.sha256` y **verificado automáticamente** por `tools/check_native_hashes.py` (gate activo `native_hashes` en `tools/check_no_compile_gates.py`); `package.lock` no admite aún hashes de artefactos nativos. El hardening ELF (`RELRO`, `NOW`, stack protector) proviene de la **política de linker por defecto de Blood**. Ver [`REMEDIATION-PLAN.md`](docs/blood-port/REMEDIATION-PLAN.md).
 
 Para reportar vulnerabilidades, **no abras un issue público**. Usa un aviso de seguridad privado en GitHub o consulta [`SECURITY.md`](SECURITY.md):
 
-- [Abrir aviso privado](https://github.com/juanpimg/Megi/security/advisories/new)
+- [Abrir aviso privado](https://github.com/juanpimg/Cruor/security/advisories/new)
 - Política, severidad (CVSS 3.1) y plazos de divulgación en [`SECURITY.md`](SECURITY.md).
 
 ## Licencia
 
-Megi se distribuye bajo doble licencia, a tu elección:
+Cruor se distribuye bajo doble licencia, a tu elección:
 
 - **MIT** — [`LICENSE-MIT`](LICENSE-MIT)
 - **Apache 2.0** — [`LICENSE-APACHE`](LICENSE-APACHE)
 
-*(La fuente DejaVu Sans incluida en los recursos de pruebas conserva su propia licencia en `crates/fonts/tests/fixtures/LICENSE-DejaVu.txt`).*
+*(La fuente DejaVu Sans incluida en los recursos de pruebas conserva su propia licencia en `blood/src/fonts/tests/fixtures/LICENSE-DejaVu.txt`).*

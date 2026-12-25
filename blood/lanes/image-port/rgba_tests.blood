@@ -1,0 +1,146 @@
+namespace cruor_image
+
+// Ports the RGBA-image accessor test (`src/tests.rs`) and
+// `src/orientation_tests.rs`.
+
+test "rgba image accessors are bounds checked" {
+    let image = RgbaImage.new(2, 2, zero_bytes(16)) ?? RgbaImage { width: 0, height: 0, data: [] }
+    assert RgbaImage.dimensions(image) == (2, 2)
+    assert !RgbaImage.is_empty(image)
+    assert RgbaImage.pixel(image, 1, 1) == .Some([0, 0, 0, 0])
+    assert RgbaImage.pixel(image, 2, 0) == .None
+    assert RgbaImage.pixel(image, 0, 2) == .None
+    let row_len = match RgbaImage.row(image, 1) {
+        .Some(row) => row.len(),
+        .None => 0,
+    }
+    assert row_len == 8
+    assert RgbaImage.row(image, 2) == .None
+    assert RgbaImage.len_bytes(image) == 16
+    let short_failed = false
+    try {
+        let _ = RgbaImage.new(2, 2, zero_bytes(15))?
+    } catch {
+        _ => short_failed = true,
+    }
+    assert short_failed
+    let empty_failed = false
+    try {
+        let _ = RgbaImage.new(0, 2, [])?
+    } catch {
+        _ => empty_failed = true,
+    }
+    assert empty_failed
+}
+
+// 4x2 image whose red channel encodes the source index, so every transform
+// can be checked against its exact destination pixel.
+fn orientation_indexed_image() -> RgbaImage {
+    let data: Vec<u8> = []
+    let y: u8 = 0
+    while y < 2 {
+        let x: u8 = 0
+        while x < 4 {
+            let index = y * 4 + x
+            data.push(index)
+            data.push(index)
+            data.push(index)
+            data.push(255)
+            x += 1
+        }
+        y += 1
+    }
+    RgbaImage.new(4, 2, data) ?? RgbaImage { width: 0, height: 0, data: [] }
+}
+
+// Red channel of every pixel, in row-major order.
+fn orientation_reds(image: RgbaImage) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let i: u64 = 0
+    while i < image.data.len() {
+        out.push(image.data[i])
+        i += 4
+    }
+    out
+}
+
+test "applies all eight orientations" {
+    // Source indices: [0 1 2 3 / 4 5 6 7]
+    let o1 = apply_orientation(orientation_indexed_image(), .Some(1)) ?? orientation_indexed_image()
+    assert o1.width == 4 && o1.height == 2
+    assert orientation_reds(o1) == [0, 1, 2, 3, 4, 5, 6, 7]
+
+    let o2 = apply_orientation(orientation_indexed_image(), .Some(2)) ?? orientation_indexed_image()
+    assert o2.width == 4 && o2.height == 2
+    assert orientation_reds(o2) == [3, 2, 1, 0, 7, 6, 5, 4]
+
+    let o3 = apply_orientation(orientation_indexed_image(), .Some(3)) ?? orientation_indexed_image()
+    assert o3.width == 4 && o3.height == 2
+    assert orientation_reds(o3) == [7, 6, 5, 4, 3, 2, 1, 0]
+
+    let o4 = apply_orientation(orientation_indexed_image(), .Some(4)) ?? orientation_indexed_image()
+    assert o4.width == 4 && o4.height == 2
+    assert orientation_reds(o4) == [4, 5, 6, 7, 0, 1, 2, 3]
+
+    let o5 = apply_orientation(orientation_indexed_image(), .Some(5)) ?? orientation_indexed_image()
+    assert o5.width == 2 && o5.height == 4
+    assert orientation_reds(o5) == [0, 4, 1, 5, 2, 6, 3, 7]
+
+    let o6 = apply_orientation(orientation_indexed_image(), .Some(6)) ?? orientation_indexed_image()
+    assert o6.width == 2 && o6.height == 4
+    assert orientation_reds(o6) == [4, 0, 5, 1, 6, 2, 7, 3]
+
+    let o7 = apply_orientation(orientation_indexed_image(), .Some(7)) ?? orientation_indexed_image()
+    assert o7.width == 2 && o7.height == 4
+    assert orientation_reds(o7) == [7, 3, 6, 2, 5, 1, 4, 0]
+
+    let o8 = apply_orientation(orientation_indexed_image(), .Some(8)) ?? orientation_indexed_image()
+    assert o8.width == 2 && o8.height == 4
+    assert orientation_reds(o8) == [3, 7, 2, 6, 1, 5, 0, 4]
+
+    let identity = apply_orientation(orientation_indexed_image(), .None) ?? orientation_indexed_image()
+    assert orientation_reds(identity) == [0, 1, 2, 3, 4, 5, 6, 7]
+}
+
+test "rejects an orientation outside 1-8" {
+    let caught = false
+    try {
+        let _ = apply_orientation(orientation_indexed_image(), .Some(9))?
+    } catch {
+        ImageError.InvalidData { .. } => caught = true,
+        _ => {},
+    }
+    assert caught
+}
+
+test "rejects rgba buffer inconsistent with dimensions" {
+    // #2300: the fields are public, so a caller can build an image whose buffer
+    // is shorter than width * height * 4; the transform must report an error.
+    let malformed = RgbaImage { width: 2, height: 2, data: zero_bytes(4) }
+    let caught = false
+    try {
+        let _ = apply_orientation(malformed, .Some(6))?
+    } catch {
+        ImageError.InvalidData { .. } => caught = true,
+        _ => {},
+    }
+    assert caught
+}
+
+fn rgba_len_fails(width: u32, height: u32) -> bool {
+    try {
+        let _ = rgba_len(width, height)?
+        false
+    } catch {
+        _ => true,
+    }
+}
+
+test "rgba_len rejects zero and overflowing dimensions" {
+    assert rgba_len_fails(0, 2)
+    assert rgba_len_fails(2, 0)
+    assert (rgba_len(2, 3) ?? 0) == 24
+    assert (rgba_len(1, 1) ?? 0) == 4
+    // u32::MAX squared overflows u64 only after the *4 multiply.
+    assert rgba_len_fails(0xFFFF_FFFF, 0xFFFF_FFFF)
+}

@@ -1,0 +1,170 @@
+namespace cruor
+
+// Remote subresources: http(s) references are fetched once through
+// http.Client and cached under `<base>/.cruor-remote-cache/<digest>.bin`.
+// load_text/load_image (resource.blood) map a remote reference to that same
+// path, so the offline loader reads the cached bytes like any other file and
+// local paths / data: URIs keep working unchanged.
+//
+// Every failure (bad URL, DNS, TLS, timeout, non-2xx, oversized body, cache
+// write) leaves no cache file behind and never traps: the page falls back to
+// the offline behavior (no style / broken-image placeholder).
+
+pub const REMOTE_MAX_STYLESHEET_BYTES: u64 = 2_000_000
+pub const REMOTE_MAX_IMAGE_BYTES: u64 = 8_000_000
+pub const REMOTE_MAX_REDIRECTS: u32 = 8
+pub const REMOTE_CACHE_DIR: str = ".cruor-remote-cache"
+/// Heuristic freshness window for cached remote subresources (RFC 9111 §4.2).
+pub const REMOTE_CACHE_TTL_SECS: u64 = 300
+
+/// Whether `reference` addresses a remote http(s) resource.
+pub fn is_remote_ref(reference: str) -> bool {
+    let r = reference.trim()
+    r.starts_with("http://") || r.starts_with("https://")
+}
+
+/// Stable cache file for `url` under `base`: SHA-256 of the URL (FNV-64 was
+/// trivially collision-prone, allowing one cached file to impersonate another).
+pub fn remote_cache_path(base: str, url: str) -> str {
+    let digest = std.crypto.sha256(std.bytes.of_str(url.trim()))
+    join_path(join_path(base, REMOTE_CACHE_DIR), "${std.enc.hex_32(digest)}.bin")
+}
+
+/// Pure cache freshness check (RFC 9111 §4.2): `stored_at` and `now` are
+/// seconds since the same epoch. Kept pure so core loaders need no clock
+/// capability; callers with std.sys.Clock can revalidate stale entries.
+pub fn cache_entry_fresh(stored_at: u64, now: u64, ttl: u64) -> bool {
+    now >= stored_at && now - stored_at < ttl
+}
+
+fn remote_timeout() -> http.ClientTimeout {
+    http.ClientTimeout { connect_ms: 3_000, headers_ms: 5_000, total_ms: 8_000, idle_ms: 3_000 }
+}
+
+fn remote_redirects() -> http.RedirectConfig {
+    http.RedirectConfig { max_redirects: REMOTE_MAX_REDIRECTS, strip_sensitive_cross_origin: true, allow_https_downgrade: false }
+}
+
+fn owned_bytes(data: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for b in data { out.push(b) }
+    out
+}
+
+/// Fetches `url` (following redirects) with an optional `Cookie` request
+/// header (audit R2 #17) and returns at most `max_bytes` of a 2xx body.
+/// Any failure returns no bytes; it never traps.
+pub fn fetch_remote_bytes_with_cookie(url: str, max_bytes: u64, cookie: str) -> Vec<u8> needs { http.Client } {
+    let empty: Vec<u8> = []
+    let base = http.ClientRequest.get(url.clone())
+        .with_timeout(remote_timeout())
+        .with_max_response_bytes(max_bytes)
+    let req = nav_with_header(base, "Cookie", cookie)
+    let resp = try {
+        http.execute_with_redirects(req, remote_redirects())?
+    } catch {
+        _ => return empty,
+    }
+    if resp.status < 200 || resp.status >= 300 { return empty }
+    owned_bytes(http.ClientResponse.bytes(resp))
+}
+
+/// Fetches `url` without credentials.
+pub fn fetch_remote_bytes(url: str, max_bytes: u64) -> Vec<u8> needs { http.Client } {
+    fetch_remote_bytes_with_cookie(url, max_bytes, "".clone())
+}
+
+/// Text form of `fetch_remote_bytes`; "" on failure or invalid UTF-8.
+pub fn fetch_remote_text(url: str, max_bytes: u64) -> str needs { http.Client } {
+    let bytes = fetch_remote_bytes(url, max_bytes)
+    if bytes.len() == 0 { return "" }
+    try { std.text.from_utf8(bytes)? } catch { std.Malformed { .. } => "" }
+}
+
+fn rel_is_stylesheet(rel: str) -> bool {
+    for part in rel.split(" ") {
+        if eq_ignore_ascii_case(part, "stylesheet") { return true }
+    }
+    false
+}
+
+/// Sidecar storing the epoch-seconds timestamp of a cached subresource;
+/// `std.sys.Stat` has no mtime, so freshness is tracked explicitly (R2 #17).
+pub fn remote_stamp_path(cache_path: str) -> str {
+    "${cache_path}.ts".clone()
+}
+
+pub fn remote_stamp_read(cache_path: str) -> u64 needs { std.sys.Fs } {
+    let text = try { std.sys.Fs.read_text(remote_stamp_path(cache_path))? } catch {
+        std.sys.IoError { .. } => "",
+        std.Malformed { .. } => "",
+    }
+    let parsed: Option<u64> = try std.num.parse_u64(text.trim())
+    parsed ?? 0
+}
+
+pub fn remote_stamp_write(cache_path: str, now: u64) -> bool needs { std.sys.Fs } {
+    let text = ""
+    std.text.push_u64(mut text, now)
+    let ok = try {
+        std.sys.Fs.write(remote_stamp_path(cache_path), std.bytes.of_str(text))?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    ok
+}
+
+fn cache_remote(base: str, reference: str, max_bytes: u64, now: u64) -> bool needs { std.sys.Fs, http.Client } {
+    if !is_remote_ref(reference) { return false }
+    let path = remote_cache_path(base, reference)
+    // Audit R2 #17: no re-fetch while the cached body is fresh (TTL 300s).
+    let stored_at = remote_stamp_read(path.clone())
+    if now > 0 && stored_at > 0 && cache_entry_fresh(stored_at, now, REMOTE_CACHE_TTL_SECS)
+        && (try { std.sys.Fs.exists(path.clone())? } catch { std.sys.IoError { .. } => false }) {
+        return true
+    }
+    let bytes = fetch_remote_bytes(reference.trim(), max_bytes)
+    if bytes.len() == 0 { return false }
+    try {
+        std.sys.Fs.make_dir_all(join_path(base, REMOTE_CACHE_DIR))?
+        std.sys.Fs.write(path.clone(), bytes)?
+        if now > 0 { let _ = remote_stamp_write(path, now) }
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+/// Like `materialize_remote`, with a wall-clock `now` for TTL enforcement.
+pub fn materialize_remote_at(d: Dom, base: str, now: u64) -> u64 needs { std.sys.Fs, http.Client } {
+    let seen = Map.new<str, bool>()
+    let saved: u64 = 0
+    for i in 0..d.len() {
+        if d.kind(i) != .Element { continue }
+        let tag = d.tag(i)
+        let (attr, max_bytes) = if tag == "link" {
+            if !rel_is_stylesheet(d.attr(i, "rel") ?? "") { continue }
+            ("href", REMOTE_MAX_STYLESHEET_BYTES)
+        } else if tag == "img" {
+            ("src", REMOTE_MAX_IMAGE_BYTES)
+        } else {
+            continue
+        }
+        let reference = d.attr(i, attr) ?? ""
+        if !is_remote_ref(reference) { continue }
+        if seen.contains(reference) { continue }
+        seen.insert(reference.clone(), true)
+        if cache_remote(base, reference, max_bytes, now) { saved += 1 }
+    }
+    saved
+}
+
+/// Fetches every remote <link rel=stylesheet href> and <img src> of the
+/// document into the cache under `base`, returning how many distinct
+/// references now resolve locally. Failures are skipped silently.
+/// Without a clock (`now = 0`), existing cache files are re-fetched so the
+/// legacy callers keep their previous behavior.
+pub fn materialize_remote(d: Dom, base: str) -> u64 needs { std.sys.Fs, http.Client } {
+    materialize_remote_at(d, base, 0)
+}

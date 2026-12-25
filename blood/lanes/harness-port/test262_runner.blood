@@ -1,0 +1,121 @@
+namespace cruor_harness
+
+// Test262 case selection, skip policy and variant folding.
+//
+// Ported from crates/test_harness/src/test262/runner.rs. The oracle's
+// run_paths/run_case/run_variant execute JavaScript through cruor_js; this
+// lane ports the host-independent policy (which cases may run, which
+// strictness variants they need, how variant outcomes fold) and leaves the
+// evaluation loop to a JS-lane adapter.
+
+// Test262 features the host cannot provide, with the reason (flattened from
+// the oracle's nested table).
+pub const UNSUPPORTED_FEATURES: [(str, str); 15] = [
+    ("cross-realm", "the host has no $262.createRealm"),
+    ("host-gc-required", "the host exposes no GC hook to Test262"),
+    ("WeakRef", "the host exposes no GC hook to Test262"),
+    ("FinalizationRegistry", "the host exposes no GC hook to Test262"),
+    ("Atomics", "the host runs a single agent without shared memory"),
+    ("SharedArrayBuffer", "the host runs a single agent without shared memory"),
+    ("agent", "the host runs a single agent"),
+    ("Temporal", "the runtime has no Temporal implementation"),
+    ("tail-call-optimization", "the runtime does not implement proper tail calls"),
+    ("IsHTMLDDA", "the host has no [[IsHTMLDDA]] object"),
+    ("source-phase-imports", "module source imports are not supported"),
+    ("source-phase-imports-module-source", "module source imports are not supported"),
+    ("import-defer", "import defer is not supported"),
+    ("decorators", "decorators are not supported"),
+    ("explicit-resource-management", "using declarations are not implemented"),
+]
+
+// Host-defined `$262` members documented as unsupported.
+pub const UNSUPPORTED_HOST_APIS: [str; 6] = [
+    "$262.createRealm",
+    "$262.gc",
+    "$262.detachArrayBuffer",
+    "$262.agent",
+    "$262.IsHTMLDDA",
+    "$262.AbstractModuleSource",
+]
+
+// Why this case must not run, if any.
+pub fn skip_reason(metadata: Metadata, source: str) -> Option<str> {
+    if metadata.has_flag("CanBlockIsTrue") {
+        return .Some("flags: [CanBlockIsTrue] needs a blocking agent".clone())
+    }
+    for feature in metadata.features.clone() {
+        for pair in UNSUPPORTED_FEATURES {
+            if pair.0 == feature {
+                return .Some("unsupported feature ${feature}: ${pair.1}")
+            }
+        }
+    }
+    for api in UNSUPPORTED_HOST_APIS {
+        if source.contains(api.clone()) {
+            return .Some("${api} is not provided by this host")
+        }
+    }
+    .None
+}
+
+// Strictness variants a case must pass.
+@derive(Eq)
+pub enum Variant {
+    Sloppy,
+    Strict,
+    // One run: raw, module, noStrict via Sloppy or onlyStrict.
+    Default,
+}
+
+pub fn Variant.label(variant: Variant) -> str {
+    match variant {
+        .Sloppy => "sloppy".clone(),
+        .Strict => "strict".clone(),
+        .Default => "default".clone(),
+    }
+}
+
+pub fn variants(metadata: Metadata) -> Vec<Variant> {
+    if metadata.has_flag("raw")
+        || metadata.has_flag("module")
+        || metadata.has_flag("noStrict")
+        || metadata.has_flag("onlyStrict")
+    {
+        if metadata.has_flag("onlyStrict") {
+            return [Variant.Strict]
+        }
+        if metadata.has_flag("noStrict") {
+            return [Variant.Sloppy]
+        }
+        return [Variant.Default]
+    }
+    [Variant.Sloppy, Variant.Strict]
+}
+
+// Folds per-variant outcomes into one case status: harness errors and
+// timeouts win over a plain failure, and every failure message is kept.
+pub fn fold_variants(outcomes: Vec<(Variant, Outcome)>) -> Outcome {
+    let failures: Vec<str> = []
+    for pair in outcomes.clone() {
+        match pair.1 {
+            .Pass => {}
+            other => failures.push("${Variant.label(pair.0.clone())}: ${Outcome.message(other)}"),
+        }
+    }
+    if failures.len() == 0 {
+        return Outcome.Pass
+    }
+    for pair in outcomes.clone() {
+        match pair.1 {
+            .Error(message) => return Outcome.Error(message.clone()),
+            _ => {}
+        }
+    }
+    for pair in outcomes.clone() {
+        match pair.1 {
+            .Timeout(message) => return Outcome.Timeout(message.clone()),
+            _ => {}
+        }
+    }
+    Outcome.Fail(std.text.join(failures, "; "))
+}

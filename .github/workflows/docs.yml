@@ -1,9 +1,12 @@
 name: Docs
 
-# The published documentation site lives in another repository; this workflow
-# only keeps the workspace rustdoc building warning-free. It never deploys.
+# Documentation quality gate: the docs tree must have no broken relative links
+# and the size cap must hold. It never deploys (the published site lives in
+# another repository).
 on:
   push:
+    branches: [main]
+  pull_request:
     branches: [main]
   workflow_dispatch:
 
@@ -15,19 +18,70 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
-  build:
+  links:
     runs-on: ubuntu-24.04
-    timeout-minutes: 20
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           persist-credentials: false
-      - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v6
         with:
-          toolchain: 1.99.1
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
-      - uses: ./.github/actions/install-system-deps
-      - name: Build rustdoc
-        env:
-          RUSTDOCFLAGS: -D warnings
-        run: cargo doc --workspace --no-deps --locked
+          python-version: "3.13"
+      - name: Run active compile-free gates (links, sizes, native hashes)
+        # Includes check_docs_links, check_sizes and native_hashes (CI subset:
+        # python_tests already runs as an explicit step in the blood job).
+        run: python3 tools/check_no_compile_gates.py --ci
+
+  blood:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    env:
+      # tools/blood1 still sets BLOOD_JOBS=1; skip its systemd-run --user cgroup
+      # wrapper because GitHub-hosted runners have no user D-Bus session.
+      # Each step below runs serially so check, test and build never overlap.
+      BLOOD_NO_MEMCAP: "1"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v6
+        with:
+          python-version: "3.13"
+      # Blood 0.0.19+ is required (docs/GETTING-STARTED.md). Both the installer
+      # script and the toolchain version are pinned to the v0.0.19 release: the
+      # installer verifies the archive SHA-256 against SHA256SUMS.txt and ships
+      # a Linux x86_64 binary. Bump both pins together when updating Blood.
+      - name: Install clang 19 (C23 #embed) and native headers
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y clang-19 libfreetype6-dev libharfbuzz-dev libfontconfig1-dev libwayland-dev libxkbcommon-dev libxcb1-dev libxcb-randr0-dev libdbus-1-dev
+          # Blood emits -fno-gnu-inline-asm; pkg/ui needs GNU inline asm.
+          printf '%s\n' '#!/bin/sh' 'args=""' 'for arg in "$@"; do' '    case "$arg" in' '        -fno-gnu-inline-asm|-fno-asm-blocks) ;;' '        *) args="$args $arg" ;;' '    esac' 'done' 'exec /usr/bin/clang-19 -fgnu-inline-asm -L"$GITHUB_WORKSPACE/blood/third_party/ui/lib" -Wl,-rpath,"$GITHUB_WORKSPACE/blood/third_party/ui/lib" $args' > "$RUNNER_TEMP/blood-cc-wrap"
+          chmod +x "$RUNNER_TEMP/blood-cc-wrap"
+          echo "BLOOD_CC=$RUNNER_TEMP/blood-cc-wrap" >> "$GITHUB_ENV"
+      - name: Install Blood 0.0.19
+        run: |
+          curl -fsSLO https://github.com/anomalyco/blood/raw/v0.0.19/tools/install/install.sh
+          sh install.sh --version 0.0.19
+          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+      - name: Show Blood version
+        run: |
+          /usr/bin/clang-19 --version | head -1
+          blood --version
+      - name: Fetch official Blood packages
+        run: |
+          cd blood
+          blood pkg fetch
+      - name: Typecheck and ownership-check Blood
+        run: |
+          cd blood
+          tools/blood1 check
+      - name: Run Blood tests
+        run: |
+          cd blood
+          tools/blood1 test
+      - name: Build Blood binary
+        run: |
+          cd blood
+          tools/blood1 build -o out

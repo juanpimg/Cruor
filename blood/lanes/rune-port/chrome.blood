@@ -1,0 +1,264 @@
+namespace cruor_rune
+
+// Chrome state: floating panels, zoom, fullscreen, hover and the toast clock.
+//
+// Ported from the `State` fields and methods in
+// `crates/cruor-rune/src/state.rs`, `state/viewport.rs`, `state/toast.rs` and
+// `state/hover.rs` that do not need the UI framework. The oracle mixes these
+// flags with a `WebView`, `TextEdit` and Rune elements; this model keeps the
+// flags and their transition rules.
+
+// How long a toast stays up when the caller does not say otherwise.
+pub const TOAST_SECONDS: f64 = 2.0
+// Seconds the scrollbar stays visible after a scroll.
+pub const SCROLLBAR_SECONDS: u64 = 2
+pub const MIN_ZOOM: f32 = 0.25
+pub const MAX_ZOOM: f32 = 3.0
+
+// Every piece of chrome state the pure shell logic touches.
+@derive(Eq)
+pub struct Chrome {
+    pub viewport_w: f32,
+    pub viewport_h: f32,
+    pub panels: PanelSet,
+    pub zoom: f32,
+    pub fullscreen: bool,
+    pub url_edit_focused: bool,
+    // The skip link is invisible until it has keyboard focus.
+    pub skip_focused: bool,
+    pub hover_url: Option<str>,
+    pub hover_link: bool,
+    // Unix second until which the scrollbar stays visible after a scroll.
+    pub scrollbar_until: u64,
+    // (message, expiry clock)
+    pub toast: Option<(str, f64)>,
+    pub clock: f64,
+}
+
+pub fn Chrome.new() -> Chrome {
+    Chrome {
+        viewport_w: 1280.0,
+        viewport_h: 800.0,
+        panels: PanelSet.none(),
+        zoom: 1.0,
+        fullscreen: false,
+        url_edit_focused: false,
+        skip_focused: false,
+        hover_url: .None,
+        hover_link: false,
+        scrollbar_until: 0,
+        toast: .None,
+        clock: 0.0,
+    }
+}
+
+// Shows or hides one floating panel.
+pub fn Chrome.toggle_panel(mut c: Chrome, kind: PanelKind) {
+    match kind {
+        .Help => c.panels.help = !c.panels.help,
+        .Settings => c.panels.settings = !c.panels.settings,
+        .Devtools => c.panels.devtools = !c.panels.devtools,
+        .Bookmarks => c.panels.bookmarks = !c.panels.bookmarks,
+        .History => c.panels.history = !c.panels.history,
+        .Downloads => c.panels.downloads = !c.panels.downloads,
+    }
+}
+
+// Hides one floating panel.
+pub fn Chrome.close_panel(mut c: Chrome, kind: PanelKind) {
+    match kind {
+        .Help => c.panels.help = false,
+        .Settings => c.panels.settings = false,
+        .Devtools => c.panels.devtools = false,
+        .Bookmarks => c.panels.bookmarks = false,
+        .History => c.panels.history = false,
+        .Downloads => c.panels.downloads = false,
+    }
+}
+
+// Closes the first open panel, innermost first; returns which one.
+pub fn Chrome.dismiss_panel(mut c: Chrome) -> Option<PanelKind> {
+    match PanelSet.first_open(c.panels) {
+        .Some(kind) => {
+            match kind {
+                .Help => c.panels.help = false,
+                .Settings => c.panels.settings = false,
+                .Devtools => c.panels.devtools = false,
+                .Bookmarks => c.panels.bookmarks = false,
+                .History => c.panels.history = false,
+                .Downloads => c.panels.downloads = false,
+            }
+            return .Some(kind)
+        }
+        .None => .None,
+    }
+}
+
+// Zooms in by one step, capped at 300 %.
+pub fn Chrome.zoom_in(mut c: Chrome) {
+    c.zoom = std.f32.min(c.zoom + 0.1, MAX_ZOOM)
+}
+
+// Zooms out by one step, floored at 25 %.
+pub fn Chrome.zoom_out(mut c: Chrome) {
+    c.zoom = std.f32.max(c.zoom - 0.1, MIN_ZOOM)
+}
+
+pub fn Chrome.zoom_reset(mut c: Chrome) {
+    c.zoom = 1.0
+}
+
+// True when the zoom indicator should be hidden (100 %).
+pub fn Chrome.zoom_is_default(c: Chrome) -> bool {
+    std.f32.abs(c.zoom - 1.0) < 0.000001
+}
+
+// Toggles fullscreen (F11), returning the toast message the oracle shows.
+pub fn Chrome.toggle_fullscreen(mut c: Chrome) -> str {
+    c.fullscreen = !c.fullscreen
+    if c.fullscreen {
+        "Pantalla completa (F11 para salir)"
+    } else {
+        "Saliste de pantalla completa"
+    }
+}
+
+// Records the shell window's size.
+pub fn Chrome.on_window_layout(mut c: Chrome, width: f32, height: f32) {
+    c.viewport_w = width
+    c.viewport_h = height
+}
+
+// Shows a toast until `now + seconds`.
+pub fn Chrome.show_toast(mut c: Chrome, message: str, now: f64, seconds: f64) {
+    c.toast = .Some((message.clone(), now + seconds))
+}
+
+// Drops an expired toast; returns whether it did.
+pub fn Chrome.expire_toast(mut c: Chrome, now: f64) -> bool {
+    match c.toast.clone() {
+        .Some((_, until)) => {
+            if now >= until {
+                c.toast = .None
+                return true
+            }
+        }
+        .None => {}
+    }
+    false
+}
+
+pub fn Chrome.toast_message(c: Chrome) -> Option<str> {
+    match c.toast.clone() {
+        .Some((message, _)) => .Some(message),
+        .None => .None,
+    }
+}
+
+// Keeps the scrollbar visible for two seconds after a scroll.
+pub fn Chrome.note_scroll(mut c: Chrome, now_secs: u64) {
+    c.scrollbar_until = now_secs + SCROLLBAR_SECONDS
+}
+
+pub fn Chrome.scrollbar_active(c: Chrome, now_secs: u64) -> bool {
+    c.scrollbar_until > now_secs
+}
+
+// Clears link hover state (`State::clear_hover`).
+pub fn Chrome.clear_hover(mut c: Chrome) {
+    c.hover_link = false
+    c.hover_url = .None
+}
+
+// Records a hovered link URL.
+pub fn Chrome.set_hover(mut c: Chrome, url: str) {
+    c.hover_link = true
+    c.hover_url = .Some(url.clone())
+}
+
+// Advances the shell clock (the frame timestamp).
+pub fn Chrome.tick(mut c: Chrome, clock: f64) {
+    c.clock = clock
+}
+
+test "panels toggle and dismiss in order" {
+    let c = Chrome.new()
+    assert !PanelSet.any(c.panels)
+    Chrome.toggle_panel(mut c, PanelKind.Settings)
+    Chrome.toggle_panel(mut c, PanelKind.History)
+    assert c.panels.settings && c.panels.history
+    assert Chrome.dismiss_panel(mut c) == .Some(PanelKind.Settings)
+    assert !c.panels.settings && c.panels.history
+    assert Chrome.dismiss_panel(mut c) == .Some(PanelKind.History)
+    assert Chrome.dismiss_panel(mut c) == .None
+    Chrome.toggle_panel(mut c, PanelKind.Help)
+    Chrome.toggle_panel(mut c, PanelKind.Help)
+    assert !c.panels.help
+    Chrome.toggle_panel(mut c, PanelKind.Help)
+    Chrome.close_panel(mut c, PanelKind.Help)
+    assert !c.panels.help
+}
+
+test "zoom steps clamp and reset" {
+    let c = Chrome.new()
+    assert Chrome.zoom_is_default(c)
+    Chrome.zoom_in(mut c)
+    assert std.f32.abs(c.zoom - 1.1) < 0.000001
+    Chrome.zoom_reset(mut c)
+    assert Chrome.zoom_is_default(c)
+    let i: u64 = 0
+    while i < 40 {
+        Chrome.zoom_in(mut c)
+        i += 1
+    }
+    assert c.zoom == MAX_ZOOM
+    let j: u64 = 0
+    while j < 40 {
+        Chrome.zoom_out(mut c)
+        j += 1
+    }
+    assert c.zoom == MIN_ZOOM
+}
+
+test "fullscreen toggles with its messages" {
+    let c = Chrome.new()
+    assert !c.fullscreen
+    assert Chrome.toggle_fullscreen(mut c) == "Pantalla completa (F11 para salir)"
+    assert c.fullscreen
+    assert Chrome.toggle_fullscreen(mut c) == "Saliste de pantalla completa"
+    assert !c.fullscreen
+}
+
+test "toasts expire at their deadline" {
+    let c = Chrome.new()
+    assert Chrome.toast_message(c) == .None
+    Chrome.show_toast(mut c, "Hola", 10.0, TOAST_SECONDS)
+    assert Chrome.toast_message(c) == .Some("Hola")
+    assert !Chrome.expire_toast(mut c, 11.9)
+    assert Chrome.expire_toast(mut c, 12.0)
+    assert Chrome.toast_message(c) == .None
+    assert !Chrome.expire_toast(mut c, 99.0)
+}
+
+test "the scrollbar timer and hover state" {
+    let c = Chrome.new()
+    assert !Chrome.scrollbar_active(c, 0)
+    Chrome.note_scroll(mut c, 100)
+    assert Chrome.scrollbar_active(c, 101)
+    assert Chrome.scrollbar_active(c, 101)
+    assert !Chrome.scrollbar_active(c, 102)
+    Chrome.set_hover(mut c, "https://example.com")
+    assert c.hover_link
+    assert c.hover_url == .Some("https://example.com")
+    Chrome.clear_hover(mut c)
+    assert !c.hover_link
+    assert c.hover_url == .None
+}
+
+test "window layout and clock are recorded" {
+    let c = Chrome.new()
+    Chrome.on_window_layout(mut c, 640.0, 480.0)
+    assert c.viewport_w == 640.0 && c.viewport_h == 480.0
+    Chrome.tick(mut c, 12.5)
+    assert c.clock == 12.5
+}

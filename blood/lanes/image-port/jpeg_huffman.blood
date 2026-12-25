@@ -1,0 +1,176 @@
+namespace cruor_image
+
+// Entropy-coded bit reader and Huffman tables for the JPEG decoder.
+// Ported from crates/image/src/jpeg/{huffman,constants}.rs and the proven
+// engine port (ITU T.81 Annex F): MSB-first bits, 0xFF 0x00 unstuffing,
+// marker padding.
+
+// Typed "invalid JPEG data at byte `at`" error.
+pub fn jpeg_error(at: u64) -> ImageError {
+    ImageError.InvalidData { reason: "invalid JPEG data at byte ${at}" }
+}
+
+// MSB-first bit reservoir over the entropy-coded segment.
+@derive(Copy)
+pub struct JpegBits { pub pos: u64, pub buf: u64, pub n: u64, pub marker: bool }
+
+pub fn jpeg_bits_new() -> JpegBits {
+    JpegBits { pos: 0, buf: 0, n: 0, marker: false }
+}
+
+// Next entropy-coded byte, unstuffing 0xFF 0x00. At a marker, rewinds to the
+// 0xFF, remembers it and answers None.
+fn jpeg_bits_byte(mut b: JpegBits, data: [u8]) -> Option<u8> {
+    while b.pos < data.len() {
+        let v = data[b.pos]
+        b.pos += 1
+        if v == 0xFF {
+            if b.pos < data.len() && data[b.pos] == 0 {
+                b.pos += 1
+                return .Some(0xFF)
+            }
+            b.pos -= 1
+            b.marker = true
+            return .None
+        }
+        return .Some(v)
+    }
+    b.marker = true
+    .None
+}
+
+// Refills to more than 56 buffered bits; past a marker it pads with zero bits
+// so the tail of the last entropy byte still decodes.
+fn jpeg_bits_fill(mut b: JpegBits, data: [u8]) {
+    while b.n <= 56 {
+        match jpeg_bits_byte(mut b, data) {
+            .Some(v) => b.buf = (b.buf << 8) | v.to_u64(),
+            .None => b.buf = b.buf << 8,
+        }
+        b.n += 8
+    }
+}
+
+// Reads `k` bits (k <= 32), refilling as needed.
+pub fn jpeg_bits_get(mut b: JpegBits, data: [u8], k: u64) -> u64 fails { ImageError } {
+    if k == 0 {
+        return 0
+    }
+    if k > 32 {
+        fail jpeg_error(b.pos)
+    }
+    if b.n < k {
+        jpeg_bits_fill(mut b, data)
+    }
+    b.n -= k
+    (b.buf >> b.n) & ((1u64 << k) - 1)
+}
+
+// Byte-aligns and skips forward to the next RSTn marker (n == want).
+pub fn jpeg_bits_restart(mut b: JpegBits, data: [u8], want: u64) -> bool {
+    b.buf = 0
+    b.n = 0
+    let pos = b.pos
+    while pos + 1 < data.len() {
+        if data[pos] == 0xFF && data[pos + 1] == 0xD0 + want.to_u8() {
+            b.pos = pos + 2
+            b.marker = false
+            return true
+        }
+        pos += 1
+    }
+    false
+}
+
+// Up to eight Huffman tables (four DC at 0..3, four AC at 4..7), stored flat:
+// counts at t * 16 + i, derived codes at t * 17 + i, values at t * 256 + i.
+pub struct JpegHuff {
+    pub used: [bool; 8],
+    pub counts: [u8; 128],
+    pub first_code: [u32; 136],
+    pub first_index: [u32; 136],
+    pub values: [u8; 2048],
+}
+
+pub fn jpeg_huff_new() -> JpegHuff {
+    JpegHuff {
+        used: [false; 8],
+        counts: [0; 128],
+        first_code: [0; 136],
+        first_index: [0; 136],
+        values: [0; 2048],
+    }
+}
+
+// Parses a DHT segment body (data[start..end]) into `h`.
+pub fn jpeg_huff_parse(mut h: JpegHuff, data: [u8], start: u64, end: u64) -> () fails { ImageError } {
+    let p = start
+    while p < end {
+        if p + 17 > end {
+            fail jpeg_error(p)
+        }
+        let tc = (data[p] >> 4).to_u64()
+        let th = (data[p] & 15).to_u64()
+        if tc > 1 || th > 3 {
+            fail jpeg_error(p)
+        }
+        let ti = tc * 4 + th
+        h.used[ti] = true
+        let code: u32 = 0
+        let idx: u32 = 0
+        let total: u64 = 0
+        let i: u64 = 0
+        while i < 16 {
+            let c = data[p + 1 + i].to_u32()
+            h.counts[ti * 16 + i] = c.to_u8()
+            h.first_code[ti * 17 + i + 1] = code
+            h.first_index[ti * 17 + i + 1] = idx
+            code = (code + c) << 1
+            idx += c
+            total += c.to_u64()
+            i += 1
+        }
+        if total > 256 || p + 17 + total > end {
+            fail jpeg_error(p)
+        }
+        let j: u64 = 0
+        while j < total {
+            h.values[ti * 256 + j] = data[p + 17 + j]
+            j += 1
+        }
+        p += 17 + total
+    }
+}
+
+// Decodes one Huffman symbol from table `ti`, MSB first (T.81 F.2.2.3).
+pub fn jpeg_huff_decode(h: JpegHuff, ti: u64, mut br: JpegBits, data: [u8]) -> u64 fails { ImageError } {
+    if ti >= 8 || !h.used[ti] {
+        fail jpeg_error(br.pos)
+    }
+    let code: u32 = 0
+    let len: u64 = 1
+    while len <= 16 {
+        code = (code << 1) | jpeg_bits_get(mut br, data, 1)?.to_u32()
+        let n = h.counts[ti * 16 + len - 1].to_u32()
+        let fc = h.first_code[ti * 17 + len]
+        if code >= fc && code - fc < n {
+            let at = h.first_index[ti * 17 + len] + (code - fc)
+            return h.values[ti * 256 + at.to_u64()].to_u64()
+        }
+        len += 1
+    }
+    fail jpeg_error(br.pos)
+}
+
+// Sign-extends an s-bit magnitude v (T.81 F.2.2.1 EXTEND).
+pub fn jpeg_extend(v: u64, s: u64) -> i64 {
+    if s == 0 {
+        return 0
+    }
+    let span = 1u64 << s
+    if v < (span >> 1) {
+        v.to_i64() - span.to_i64() + 1
+    } else {
+        v.to_i64()
+    }
+}

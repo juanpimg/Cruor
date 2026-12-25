@@ -1,0 +1,108 @@
+namespace cruor_html
+
+// Ports tests/robustness/deep_tree.rs.
+// The oracle runs deep cases on a small worker-thread stack to catch
+// recursion; this port is iterative by construction and runs them directly
+// (no thread spawn or stack-size control is needed).
+
+test "robustness deep tree: deeply nested divs do not abort with default limits" {
+    // Audit F1
+    for nesting in [100000u64, 200000] {
+        let input = "<div>".repeat(nesting)
+        let outcome = parse_document_with_options(input, false, ParseOptions.default())
+        assert outcome.limit_violations.depth_exceeded > 0
+        assert outcome.document.len() <= ParseOptions.DEFAULT.max_depth + 16
+    }
+}
+
+test "robustness deep tree: select postprocessing is iterative on deep trees" {
+    // Audit F1: 12k elements below a <select>.
+    let input = "<select><option selected>One</option></select>"
+    input.push("<span>".repeat(12000))
+    let options = ParseOptions {
+        max_depth: 20000,
+        max_nodes: 100000,
+        ..ParseOptions.DEFAULT
+    }
+    let outcome = parse_document_with_options(input, false, options)
+    assert outcome.limit_violations.is_empty()
+    assert outcome.document.len() > 12000
+}
+
+test "robustness deep tree: selectedcontent fixup still populates selected option content" {
+    let doc = parse_document(
+        "<select><selectedcontent></selectedcontent><option selected>One</option><option>Two</option></select>",
+        false,
+    )
+    let stack: Vec<cruor_core.NodeId> = [doc.root()]
+    let selected_content_text: Option<str> = .None
+    while stack.len() > 0 {
+        let current = stack.pop() ?? cruor_core.NodeId.from_index(0)
+        for child in doc.children(current) {
+            if doc.node(child).as_element() is .Some(el) {
+                if el.local_name == "selectedcontent" {
+                    let first = doc.children(child)
+                    if first.len() > 0 {
+                        selected_content_text = doc.node(first[0]).as_text()
+                    } else {
+                        selected_content_text = Option.None
+                    }
+                }
+            }
+            stack.push(child)
+        }
+    }
+    assert selected_content_text == .Some("One")
+}
+
+test "robustness deep tree: serializer handles deep dom iteratively" {
+    // Audit F6
+    let input = "<span>".repeat(4000)
+    let options = ParseOptions {
+        max_depth: 10000,
+        max_nodes: 100000,
+        ..ParseOptions.DEFAULT
+    }
+    let outcome = parse_document_with_options(input, false, options)
+    let dump = serialize_dom_for_test_with_limit(outcome.document, 64 * 1024 * 1024)
+    assert dump.lines().len() == 3 + 4000
+    assert dump.starts_with("| <html>")
+    assert dump.ends_with("<span>")
+}
+
+test "robustness deep tree: serialization has an output budget and reports truncation" {
+    // #647
+    let doc = cruor_core.Document.new()
+    let root = doc.root()
+    let body = doc.create_element(.Html, "body", [])
+    let _ = doc.append_child(root, body)
+    let div = doc.create_element(.Html, "div", [])
+    let _ = doc.append_child(body, div)
+    let text = doc.create_text_node("x".repeat(64 * 1024))
+    let _ = doc.append_child(div, text)
+
+    let options = HtmlSerializeOptions.scripting_disabled().with_max_output_bytes(4 * 1024)
+    let out = serialize_html_with_options(doc, options)
+    assert out.len() <= 4 * 1024 + 32
+    assert out.ends_with("<!-- output truncated -->")
+
+    let small = serialize_html(doc)
+    assert small.contains("<div>")
+    assert !small.contains("truncated")
+}
+
+test "robustness deep tree: deep serialization does not allocate per node indent" {
+    let doc = cruor_core.Document.new()
+    let root = doc.root()
+    let body = doc.create_element(.Html, "body", [])
+    let _ = doc.append_child(root, body)
+    let parent = body
+    for _ in 0..4000u64 {
+        let child = doc.create_element(.Html, "div", [])
+        let _ = doc.append_child(parent, child)
+        parent = child
+    }
+    let out = serialize_dom_for_test(doc)
+    assert !out.is_empty()
+    assert out.len() <= MAX_SERIALIZED_BYTES + 64
+}

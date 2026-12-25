@@ -1,0 +1,142 @@
+namespace cruor_raster
+
+// Glyph mask, subpixel positioning and mask-cache tests.
+// Ports text/cache.rs and text/mask_cache.rs test modules.
+
+// One-row glyph mask from coverage bytes.
+fn row(data: Vec<u8>) -> GlyphMask {
+    GlyphMask { width: data.len().to_u32(), height: 1, data, left: 0.0, top: 0.0, advance: 0.0 }
+}
+
+// Solid width x height mask entry.
+fn entry(width: u32, height: u32) -> GlyphMaskEntry {
+    let data = Vec.with_capacity(width.to_u64() * height.to_u64())
+    let i = 0u64
+    while i < width.to_u64() * height.to_u64() {
+        data.push(0xFF)
+        i += 1
+    }
+    GlyphMaskEntry.new(GlyphMask { width, height, data, left: 0.0, top: 0.0, advance: 0.0 })
+}
+
+fn key(face: u32) -> MaskKey {
+    MaskKey { face, glyph_id: 1, size_bits: 16, x_bucket: 0 }
+}
+
+fn bucket_key(face: u32, x_bucket: u8) -> MaskKey {
+    MaskKey { face, glyph_id: 1, size_bits: 16, x_bucket }
+}
+
+// Budget that fits exactly one 10x10 mask.
+fn one_mask_budget() -> u64 {
+    MASK_ENTRY_OVERHEAD_BYTES + 100
+}
+
+test "subpixel origins quantize to the nearest quarter pixel" {
+    assert subpixel_origin(10.0) == (10i32, 0u8)
+    assert subpixel_origin(10.1) == (10i32, 0u8)
+    assert subpixel_origin(10.2) == (10i32, 1u8)
+    assert subpixel_origin(10.5) == (10i32, 2u8)
+    // 0.9 rounds up to the next whole pixel, where the bucket wraps to 0.
+    assert subpixel_origin(10.9) == (11i32, 0u8)
+}
+
+test "fractional advances land in different buckets but whole pixels do not" {
+    assert subpixel_origin(10.0).1 != subpixel_origin(10.25).1
+    assert subpixel_origin(10.0).1 == subpixel_origin(11.0).1
+}
+
+test "bucket zero is the unshifted fast path" {
+    let mask = row([10u8, 200].to_vec())
+    let shifted = shift_mask_x(mask, 0)
+    assert shifted.width == mask.width
+    assert shifted.data == mask.data
+}
+
+test "a half pixel bucket splits coverage across neighbouring columns" {
+    let mask = row([255u8, 0].to_vec())
+    let shifted = shift_mask_x(mask, 2)
+    assert shifted.width == 3
+    assert shifted.data == [128u8, 128, 0]
+}
+
+test "a quarter pixel bucket keeps three quarters of the coverage" {
+    let mask = row([255u8, 0].to_vec())
+    let shifted = shift_mask_x(mask, 1)
+    assert shifted.data == [191u8, 64, 0]
+}
+
+test "lru evicts the least recently used mask" {
+    let cache = MaskCache.new(one_mask_budget())
+    cache.insert(key(1), entry(10, 10))
+    cache.insert(key(2), entry(10, 10))
+    assert cache.len() == 1
+    assert cache.get(key(1)) is .None
+    assert cache.get(key(2)) is .Some(_)
+    assert cache.bytes() <= cache.budget
+}
+
+test "hits refresh the lru order" {
+    let cache = MaskCache.new(2 * one_mask_budget())
+    cache.insert(key(1), entry(10, 10))
+    cache.insert(key(2), entry(10, 10))
+    assert cache.get(key(1)) is .Some(_)
+    cache.insert(key(3), entry(10, 10))
+    assert cache.get(key(1)) is .Some(_)
+    assert cache.get(key(2)) is .None
+    assert cache.get(key(3)) is .Some(_)
+}
+
+test "masks idle across paint passes expire" {
+    let cache = MaskCache.new(MASK_CACHE_BUDGET_BYTES)
+    cache.insert(key(1), entry(10, 10))
+    let pass = 0u64
+    while pass <= MASK_CACHE_IDLE_PASSES {
+        cache.begin_pass()
+        pass += 1
+    }
+    assert cache.get(key(1)) is .None
+    assert cache.len() == 0
+    assert cache.bytes() == 0
+}
+
+test "masks used every pass survive idle expiry" {
+    let cache = MaskCache.new(MASK_CACHE_BUDGET_BYTES)
+    cache.insert(key(1), entry(10, 10))
+    let pass = 0u64
+    while pass < MASK_CACHE_IDLE_PASSES * 2 {
+        cache.begin_pass()
+        assert cache.get(key(1)) is .Some(_)
+        pass += 1
+    }
+}
+
+test "a mask larger than the budget is not cached" {
+    let cache = MaskCache.new(one_mask_budget())
+    cache.insert(key(1), entry(10, 10))
+    assert cache.len() == 1
+    // 20x20 = 400 coverage bytes + overhead > one-mask budget.
+    cache.insert(key(2), entry(20, 20))
+    assert cache.len() == 1
+    assert cache.get(key(2)) is .None
+}
+
+test "the byte budget is never exceeded" {
+    let budget = 4 * one_mask_budget()
+    let cache = MaskCache.new(budget)
+    let face = 0u32
+    while face < 64 {
+        cache.insert(key(face), entry(10, 10))
+        assert cache.bytes() <= budget
+        face += 1
+    }
+}
+
+test "masks with different subpixel buckets are distinct entries" {
+    let cache = MaskCache.new(MASK_CACHE_BUDGET_BYTES)
+    cache.insert(bucket_key(1, 0), entry(10, 10))
+    cache.insert(bucket_key(1, 1), entry(10, 10))
+    assert cache.len() == 2
+    assert cache.get(bucket_key(1, 0)) is .Some(_)
+    assert cache.get(bucket_key(1, 1)) is .Some(_)
+}

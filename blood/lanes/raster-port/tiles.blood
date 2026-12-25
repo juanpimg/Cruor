@@ -1,0 +1,70 @@
+namespace cruor_raster
+
+// Tile-based damage tracking: the additive layer over the reference rasterizer.
+// Ported from crates/raster/src/tiles/mod.rs.
+//
+// The frame is split into a TileGrid, every tile gets a content TileKey, and a
+// TileCache keeps the rasterized interiors so an unchanged tile is copied
+// instead of repainted. The reference path is untouched: the tile path falls
+// back whenever exactness cannot be guaranteed.
+
+// Rasterizes `list` into a `width`x`height` frame, reusing cached tiles.
+// Cached tiles are copied verbatim; misses are painted into a canvas grown by
+// the list's required bleed and only their interior is stored and composited.
+pub fn rasterize_with_tiles(list: DisplayList, width: u32, height: u32, mut cache: TileCache) -> Pixmap {
+    if width == 0 || height == 0 || pixel_count(width, height) is .None {
+        cache.record_fallback()
+        return rasterize_display_list(list, width, height)
+    }
+    let bleed = match tile_bleed(list) {
+        .Some(bleed) => bleed,
+        .None => {
+            cache.record_fallback()
+            return rasterize_display_list(list, width, height)
+        }
+    }
+    let grid = TileGrid.new(width, height)
+    let output = Pixmap.new_with_background(width, height, Color.WHITE)
+    let text_cache = TextCache.default()
+    text_cache.begin_pass()
+    let database = bundled_font_database()
+    let keys = TileKeyBuilder.new(list, bleed)
+    for tile in grid.iter() {
+        let tile_key = keys.key(tile)
+        if cache.copy_into(tile_key, tile, output) {
+            continue
+        }
+        let canvas_width = tile.width + 2 * bleed
+        let canvas_height = tile.height + 2 * bleed
+        let canvas = Pixmap.new_with_background(canvas_width, canvas_height, Color.WHITE)
+        let dx = bleed.to_f32() - tile.x.to_f32()
+        let dy = bleed.to_f32() - tile.y.to_f32()
+        // The reference canvas is the page: it clips shadows, backdrop filters
+        // and offscreen groups at the page edge. Clip the tile canvas back to
+        // the page rect (in tile-local coordinates) for the same context.
+        canvas.push_clip(Rect.new(dx, dy, width.to_f32(), height.to_f32()))
+        let budget = PaintBudget.new()
+        // The reference path may cull by untransformed bounds; a tile cannot.
+        paint_items(canvas, list.items.view_of(), text_cache, database, dx, dy, NodeTables.new(list), budget, CullingState { disabled: true })
+        let row = tile.width.to_u64()
+        let pixels = Vec.with_capacity(row * tile.height.to_u64())
+        let y = 0u32
+        while y < tile.height {
+            let src = ((y + bleed).to_u64() * canvas_width.to_u64() + bleed.to_u64())
+            let x = 0u64
+            while x < row {
+                pixels.push(canvas.pixels[src + x])
+                x += 1
+            }
+            let dst = ((tile.y + y).to_u64() * width.to_u64() + tile.x.to_u64())
+            let x = 0u64
+            while x < row {
+                output.pixels[dst + x] = pixels[(y.to_u64() * row) + x]
+                x += 1
+            }
+            y += 1
+        }
+        cache.store(tile_key, tile, pixels)
+    }
+    output
+}

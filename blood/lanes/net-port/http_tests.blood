@@ -1,0 +1,298 @@
+namespace cruor_net
+
+// Tests for http.blood, http_chunked.blood and http_response.blood.
+// Ported from crates/net/src/http tests and tests/browser_features_tests.
+
+fn http_test_bytes(s: str) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let i: u64 = 0
+    while i < s.len() {
+        out.push(s.byte(i))
+        i += 1
+    }
+    out
+}
+
+fn http_test_text(bytes: Vec<u8>) -> str { http_decode_header_text(bytes) }
+
+fn http_test_url(value: str) -> Url {
+    match (try Url.parse(value)) {
+        .Ok(u) => u,
+        .Err(_) => {
+            assert false
+            url_test_fallback()
+        }
+    }
+}
+
+fn http_test_empty_response() -> HttpResponse {
+    HttpResponse {
+        status: 0,
+        reason: "",
+        headers: [],
+        body: [],
+        final_url: url_test_fallback(),
+        content_range: Option.None,
+        accept_ranges: false,
+        trailers: [],
+    }
+}
+
+fn http_test_response(input: str, url: str) -> (HttpResponse, u64) {
+    match (try http_parse_response(http_test_bytes(input), http_test_url(url), HttpOptions.default())) {
+        .Ok(pair) => pair,
+        .Err(_) => {
+            assert false
+            (http_test_empty_response(), 0)
+        }
+    }
+}
+
+fn http_test_response_err(input: str, url: str) -> bool {
+    match (try http_parse_response(http_test_bytes(input), http_test_url(url), HttpOptions.default())) {
+        .Err(_) => true,
+        .Ok(_) => false,
+    }
+}
+
+fn http_test_chunked(input: str) -> (Vec<u8>, Vec<(str, str)>) {
+    let reader = HttpChunkedReader.new(http_test_bytes(input))
+    match (try HttpChunkedReader.read_chunked(mut reader, 65536, 65536)) {
+        .Ok(pair) => pair,
+        .Err(_) => {
+            assert false
+            ([], [])
+        }
+    }
+}
+
+fn http_test_chunked_err(input: str) -> bool {
+    let reader = HttpChunkedReader.new(http_test_bytes(input))
+    match (try HttpChunkedReader.read_chunked(mut reader, 65536, 65536)) {
+        .Err(_) => true,
+        .Ok(_) => false,
+    }
+}
+
+test "http: parses a response head" {
+    let head = http_test_bytes("HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nX-A: b\r\n\r\n")
+    let parsed = match (try http_parse_head_verbose(head)) {
+        .Ok(h) => h,
+        .Err(_) => {
+            assert false
+            HttpHead { minor: 0, status: 0, reason: "", headers: [] }
+        }
+    }
+    assert parsed.minor == 1
+    assert parsed.status == 200
+    assert parsed.reason == "OK"
+    assert parsed.headers.len() == 2
+    assert parsed.headers[0].0 == "Content-Type"
+    assert parsed.headers[0].1 == "text/html"
+}
+
+test "http: rejects malformed heads" {
+    assert http_parse_head_is_valid(http_test_bytes("HTTP/1.1 200 OK\r\nA: b\r\n\r\n"))
+    assert !http_parse_head_is_valid(http_test_bytes("HTTP/1.1 200 OK\r\nA b\r\n\r\n"))
+    assert !http_parse_head_is_valid(http_test_bytes("HTTP/1.1 200 OK\r\n A: b\r\n\r\n"))
+    assert !http_parse_head_is_valid(http_test_bytes("HTTP/2.0 200 OK\r\n\r\n"))
+    assert !http_parse_head_is_valid(http_test_bytes("HTTP/1.1 20 OK\r\n\r\n"))
+    assert !http_parse_head_is_valid(http_test_bytes("HTTP/1.1 200 OK\r\nBad Name: x\r\n\r\n"))
+}
+
+test "http: content length rejects conflicting duplicates" {
+    let single: Vec<(str, str)> = [("Content-Length", "5")]
+    let single_len = match (try http_content_length(single)) {
+        .Ok(v) => v,
+        .Err(_) => Option.None,
+    }
+    assert single_len == Option.Some(5)
+    let same: Vec<(str, str)> = [("Content-Length", "5"), ("content-length", "5")]
+    let same_len = match (try http_content_length(same)) {
+        .Ok(v) => v,
+        .Err(_) => Option.None,
+    }
+    assert same_len == Option.Some(5)
+    let conflict: Vec<(str, str)> = [("Content-Length", "5"), ("Content-Length", "6")]
+    match (try http_content_length(conflict)) {
+        .Err(_) => {}
+        .Ok(_) => assert false,
+    }
+    let plus: Vec<(str, str)> = [("Content-Length", "+5")]
+    match (try http_content_length(plus)) {
+        .Err(_) => {}
+        .Ok(_) => assert false,
+    }
+}
+
+test "http: transfer codings" {
+    let chunked: Vec<(str, str)> = [("Transfer-Encoding", "gzip, chunked")]
+    let parsed = match (try http_transfer_codings(chunked)) {
+        .Ok(v) => v,
+        .Err(_) => {
+            assert false
+            (false, [])
+        }
+    }
+    assert parsed.0
+    assert parsed.1.len() == 1
+    assert parsed.1[0] == ContentEncoding.Gzip
+    let not_final: Vec<(str, str)> = [("Transfer-Encoding", "chunked, gzip")]
+    match (try http_transfer_codings(not_final)) {
+        .Err(_) => {}
+        .Ok(_) => assert false,
+    }
+}
+
+test "http: builds the request head" {
+    let url = http_test_url("http://example.com/a?b=1")
+    let built = match (try http_build_request(HttpOptions.default(), url, "GET", [])) {
+        .Ok(v) => v,
+        .Err(_) => {
+            assert false
+            ("", [])
+        }
+    }
+    let head = built.0
+    assert head.starts_with("GET /a?b=1 HTTP/1.1\r\nHost: example.com\r\n")
+    assert head.ends_with("Connection: close\r\n\r\n")
+    assert built.1.len() == 3
+    // A caller-supplied Host is always rejected.
+    match (try http_build_request(
+        HttpOptions.default(),
+        http_test_url("http://example.com/"),
+        "GET",
+        [("Host", "evil.test")],
+    )) {
+        .Err(_) => {}
+        .Ok(_) => assert false,
+    }
+}
+
+test "http: decodes chunked bodies with trailers" {
+    let plain = http_test_chunked("4\r\nWiki\r\n5\r\npedia\r\n0\r\n\r\n")
+    assert http_test_text(plain.0) == "Wikipedia"
+    assert plain.1.len() == 0
+    let trailers = http_test_chunked("1\r\na\r\n0\r\nX-T: 1\r\n\r\n")
+    assert http_test_text(trailers.0) == "a"
+    assert trailers.1.len() == 1
+    assert trailers.1[0].0 == "X-T"
+    assert trailers.1[0].1 == "1"
+    // Chunk extensions are ignored.
+    let extended = http_test_chunked("2;ext=1\r\nab\r\n0\r\n\r\n")
+    assert http_test_text(extended.0) == "ab"
+}
+
+test "http: rejects malformed chunked bodies" {
+    assert http_test_chunked_err("zz\r\na\r\n0\r\n\r\n")
+    assert http_test_chunked_err("3\r\nab")
+    assert http_test_chunked_err("1\r\na\r\n")
+    assert http_test_chunked_err("1\r\naXX0\r\n\r\n")
+}
+
+test "http: chunked encode roundtrip" {
+    let encoded = http_chunked_encode(http_test_bytes("abc"), [("X-T", "1")])
+    assert http_test_text(encoded.clone()) == "3\r\nabc\r\n0\r\nX-T: 1\r\n\r\n"
+    let decoded = http_test_chunked(http_test_text(encoded))
+    assert http_test_text(decoded.0) == "abc"
+    assert decoded.1.len() == 1
+}
+
+test "http: parses a content-length response and reports consumed bytes" {
+    let input = "HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nhelloNEXT"
+    let input_len = input.len()
+    let pair = http_test_response(input, "http://example.com/")
+    let response = pair.0.clone()
+    assert response.status == 200
+    assert http_test_text(response.body) == "hello"
+    assert pair.1 == input_len - 4
+}
+
+test "http: parses a chunked response" {
+    let input = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n3\r\nabc\r\n0\r\n\r\n"
+    let input_len = input.len()
+    let pair = http_test_response(input, "http://example.com/")
+    let response = pair.0.clone()
+    assert http_test_text(response.body) == "abc"
+    assert pair.1 == input_len
+}
+
+test "http: rejects an incomplete body" {
+    assert http_test_response_err(
+        "HTTP/1.1 200 OK\r\nContent-Length: 10\r\n\r\nshort",
+        "http://example.com/",
+    )
+}
+
+test "http: parses content-range and accept-ranges metadata" {
+    let input = "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 6-10/11\r\nAccept-Ranges: bytes\r\nContent-Length: 5\r\n\r\nworld"
+    let pair = http_test_response(input, "http://example.com/")
+    let response = pair.0.clone()
+    assert response.status == 206
+    assert response.accept_ranges
+    match response.content_range {
+        .Some(r) => {
+            assert r.start == 6
+            assert r.end == 10
+            assert r.total == Option.Some(11)
+        }
+        .None => assert false,
+    }
+}
+
+test "http: redirect resolution and downgrade guard" {
+    let current = http_test_url("https://example.com/a/b")
+    let headers: Vec<(str, str)> = [("Location", "../c")]
+    let next = match (try http_next_redirect(current.clone(), 302, headers, false)) {
+        .Ok(.Some(u)) => u,
+        .Ok(.None) => {
+            assert false
+            current.clone()
+        }
+        .Err(_) => {
+            assert false
+            current.clone()
+        }
+    }
+    assert next.as_str() == "https://example.com/c"
+    let downgrade: Vec<(str, str)> = [("Location", "http://example.com/")]
+    match (try http_next_redirect(current.clone(), 302, downgrade.clone(), false)) {
+        .Err(.HttpsDowngradeBlocked(_)) => {}
+        _ => assert false,
+    }
+    match (try http_next_redirect(current, 302, downgrade, true)) {
+        .Ok(.Some(u)) => assert u.scheme() == Scheme.Http,
+        .Ok(.None) => assert false,
+        .Err(_) => assert false,
+    }
+    let no_location: Vec<(str, str)> = []
+    match (try http_next_redirect(http_test_url("http://example.com/"), 302, no_location, false)) {
+        .Err(.RedirectWithoutLocation) => {}
+        _ => assert false,
+    }
+    // 200 is not a redirect.
+    match (try http_next_redirect(http_test_url("http://example.com/"), 200, [], false)) {
+        .Ok(value) => assert value == Option.None,
+        .Err(_) => assert false,
+    }
+}
+
+test "http pool: put take expire and evict" {
+    let pool = H1Pool.new(2, 1000)
+    H1Pool.put(mut pool, "http://a:80", 1, 0)
+    H1Pool.put(mut pool, "http://a:80", 2, 0)
+    // Third connection evicts the oldest of the origin.
+    H1Pool.put(mut pool, "http://a:80", 3, 0)
+    assert H1Pool.idle_connections(pool.clone()) == 2
+    // The most recently added live entry is preferred.
+    assert H1Pool.take(mut pool, "http://a:80", 10) == Option.Some(3)
+    assert H1Pool.take(mut pool, "http://a:80", 10) == Option.Some(2)
+    assert H1Pool.take(mut pool, "http://a:80", 10) == Option.None
+    H1Pool.put(mut pool, "http://a:80", 4, 100)
+    // Expired entries are dropped instead of returned.
+    assert H1Pool.take(mut pool, "http://a:80", 2000) == Option.None
+    H1Pool.put(mut pool, "http://b:80", 5, 3000)
+    assert H1Pool.idle_for_url(pool.clone(), http_test_url("http://b:80/x")) == 1
+    H1Pool.prune_expired(mut pool, 5000)
+    assert H1Pool.idle_connections(pool.clone()) == 0
+}

@@ -1,0 +1,121 @@
+namespace cruor
+
+// Group opacity for a rectangular region of a Canvas.
+//
+// A child subtree is painted with group opacity in three steps:
+//   1. op_save(c, x, y, w, h)          copy the backdrop under the group
+//   2. paint the children normally    Canvas.fill_rect, Canvas.set, ...
+//   3. op_restore(mut c, ..., saved, alpha)  composite the group with alpha
+//
+// op_restore lerps every channel between the saved backdrop and the painted
+// result: out = saved * (255 - alpha) + painted * alpha.  alpha is the opacity
+// of the group, not of the saved pixels: alpha 0 keeps the saved region
+// (the group is invisible), alpha 255 keeps the painted region (a no-op).
+//
+// This is exact for an opaque group.  When the children themselves blend with
+// the backdrop the true result needs the group rendered into a transparent
+// layer and composited once; Canvas is opaque RGBA8 with no separate layer, so
+// the lerp is the standard approximation.  It is exact wherever the group
+// covers the region opaquely, which is the common case for UI subtrees.
+//
+// Regions are clipped to the canvas once.  op_save stores only the clipped
+// pixels, row-major RGBA, so op_restore must be called with the same x, y, w, h
+// and the canvas must keep its size; a length mismatch is ignored.
+
+// Width of a region at x still inside the canvas.
+priv fn op_clip_width(c: Canvas, x: u64, w: u64) -> u64 {
+    let cw = Canvas.width(c)
+    if x >= cw { return 0 }
+    let avail = cw - x
+    if w > avail { return avail }
+    w
+}
+
+// Height of a region at y still inside the canvas.
+priv fn op_clip_height(c: Canvas, y: u64, h: u64) -> u64 {
+    let ch = Canvas.height(c)
+    if y >= ch { return 0 }
+    let avail = ch - y
+    if h > avail { return avail }
+    h
+}
+
+// Copies the already-clipped region into a fresh row-major RGBA buffer.
+priv fn op_region_copy(c: Canvas, x: u64, y: u64, rw: u64, rh: u64) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(rw * rh * 4)
+    if rw == 0 || rh == 0 { return out }
+    let stride = Canvas.width(c)
+    let v = Canvas.view(c)
+    let span = rw * 4
+    let row: u64 = 0
+    while row < rh {
+        let i = ((y + row) * stride + x) * 4
+        let end = i + span
+        while i < end {
+            out.push(v[i])
+            i += 1
+        }
+        row += 1
+    }
+    out
+}
+
+// Copies the clipped region out of the canvas. The returned buffer is what
+// op_restore expects back for the same x, y, w, h.
+pub fn op_save(c: Canvas, x: u64, y: u64, w: u64, h: u64) -> Vec<u8> {
+    let rw = op_clip_width(c, x, w)
+    let rh = op_clip_height(c, y, h)
+    op_region_copy(c, x, y, rw, rh)
+}
+
+// Composites the painted region back over the saved backdrop with the group's
+// alpha. `saved` must come from op_save with the same x, y, w, h.
+pub fn op_restore(mut c: Canvas, x: u64, y: u64, w: u64, h: u64, saved: Vec<u8>, alpha: u8) {
+    // alpha 255 keeps the painted pixels: nothing to do.
+    if alpha == 255 { return }
+    let rw = op_clip_width(c, x, w)
+    let rh = op_clip_height(c, y, h)
+    let span = rw * 4
+    if span == 0 || rh == 0 { return }
+    // A saved buffer from a different region or canvas size: ignore it.
+    if saved.len() != span * rh { return }
+    let cur = op_region_copy(c, x, y, rw, rh)
+    let a = alpha.to_u64()
+    let inv = 255 - a
+    let row: u64 = 0
+    while row < rh {
+        let px: u64 = 0
+        while px < rw {
+            let k = (row * rw + px) * 4
+            let r = ((saved[k].to_u64() * inv + cur[k].to_u64() * a) / 255).to_u8()
+            let g = ((saved[k + 1].to_u64() * inv + cur[k + 1].to_u64() * a) / 255).to_u8()
+            let b = ((saved[k + 2].to_u64() * inv + cur[k + 2].to_u64() * a) / 255).to_u8()
+            let al = ((saved[k + 3].to_u64() * inv + cur[k + 3].to_u64() * a) / 255).to_u8()
+            c.set(x + px, y + row, Color.rgba(r, g, b, al))
+            px += 1
+        }
+        row += 1
+    }
+}
+
+// Multiplies the alpha channel of every pixel in the region by alpha; colour
+// is untouched. alpha 255 is a no-op, alpha 0 makes the region transparent.
+pub fn op_apply(mut c: Canvas, x: u64, y: u64, w: u64, h: u64, alpha: u8) {
+    if alpha == 255 { return }
+    let rw = op_clip_width(c, x, w)
+    let rh = op_clip_height(c, y, h)
+    if rw == 0 || rh == 0 { return }
+    let cur = op_region_copy(c, x, y, rw, rh)
+    let a = alpha.to_u64()
+    let row: u64 = 0
+    while row < rh {
+        let px: u64 = 0
+        while px < rw {
+            let k = (row * rw + px) * 4
+            let na = (cur[k + 3].to_u64() * a / 255).to_u8()
+            c.set(x + px, y + row, Color.rgba(cur[k], cur[k + 1], cur[k + 2], na))
+            px += 1
+        }
+        row += 1
+    }
+}

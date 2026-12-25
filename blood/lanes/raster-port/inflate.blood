@@ -1,0 +1,227 @@
+namespace cruor_raster
+
+// Minimal zlib/DEFLATE decoder used as a dependency-free roundtrip oracle.
+// Ported from crates/raster/src/inflate.rs.
+//
+// Supports the subset the in-tree encoder emits: stored (BTYPE=00) and fixed
+// Huffman (BTYPE=01) blocks behind the zlib wrapper, with Adler-32
+// validation. Dynamic Huffman blocks are rejected.
+
+// Maximum decoded output accepted by `inflate_zlib` (64 MiB).
+const MAX_OUTPUT: u64 = 64 * 1024 * 1024
+
+// Length bases/extra bits for symbols 257..=285 (RFC 1951 §3.2.5).
+const LENGTH_BASE: [u64; 29] = [
+    3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 15, 17, 19, 23, 27, 31, 35, 43, 51, 59, 67, 83, 99, 115,
+    131, 163, 195, 227, 258,
+]
+const LENGTH_EXTRA_BITS: [u32; 29] = [
+    0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3, 4, 4, 4, 4, 5, 5, 5, 5, 0,
+]
+// Distance bases/extra bits for symbols 0..=29 (RFC 1951 §3.2.5).
+const DISTANCE_BASE: [u64; 30] = [
+    1, 2, 3, 4, 5, 7, 9, 13, 17, 25, 33, 49, 65, 97, 129, 193, 257, 385, 513, 769, 1025, 1537,
+    2049, 3073, 4097, 6145, 8193, 12289, 16385, 24577,
+]
+const DISTANCE_EXTRA: [u32; 30] = [
+    0, 0, 0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6, 7, 7, 8, 8, 9, 9, 10, 10, 11, 11, 12, 12,
+    13, 13,
+]
+
+// LSB-first bit reader over a byte slice.
+pub struct BitReader {
+    data: [u8],
+    position: u64,
+    bit_buffer: u32,
+    bit_count: u32,
+}
+
+pub fn BitReader.new(data: [u8]) -> BitReader {
+    BitReader { data, position: 0, bit_buffer: 0, bit_count: 0 }
+}
+
+// Reads `count` bits, least-significant bit first.
+pub fn BitReader.read_bits(mut reader: BitReader, count: u32) -> Result<u32, str> {
+    while reader.bit_count < count {
+        if reader.position >= reader.data.len() {
+            return .Err("unexpected end of DEFLATE stream")
+        }
+        let byte = reader.data[reader.position]
+        reader.position += 1
+        reader.bit_buffer |= byte.to_u32() << reader.bit_count
+        reader.bit_count += 8
+    }
+    let mask = if count == 32 { std.u32.MAX } else { (1u32 << count) - 1 }
+    let value = reader.bit_buffer & mask
+    reader.bit_buffer >>= count
+    reader.bit_count -= count
+    .Ok(value)
+}
+
+// Drops the bits up to the next byte boundary.
+pub fn BitReader.align_to_byte(mut reader: BitReader) {
+    let drop = reader.bit_count % 8
+    reader.bit_buffer >>= drop
+    reader.bit_count -= drop
+}
+
+// Decodes a stored block into `output` (RFC 1951 §3.2.4).
+pub fn inflate_stored_block(mut reader: BitReader, mut output: Vec<u8>) -> Result<(), str> {
+    reader.align_to_byte()
+    let len = reader.read_bits(16)?
+    let nlen = reader.read_bits(16)?
+    if len != (!nlen & 0xFFFF) {
+        return .Err("stored block LEN/NLEN mismatch")
+    }
+    if output.len() + len.to_u64() > MAX_OUTPUT {
+        return .Err("inflated output exceeds MAX_OUTPUT")
+    }
+    let index = 0u32
+    while index < len {
+        output.push(reader.read_bits(8)?.to_u8())
+        index += 1
+    }
+    .Ok(())
+}
+
+// Decodes one symbol from the fixed literal/length Huffman table.
+pub fn read_fixed_literal(mut reader: BitReader) -> Result<u16, str> {
+    let code = 0u32
+    let bits_read = 1u32
+    while bits_read <= 9 {
+        code = (code << 1) | reader.read_bits(1)?
+        if bits_read == 7 && code <= 23 {
+            return .Ok(256 + code.to_u16())
+        }
+        if bits_read == 8 && code >= 48 && code <= 191 {
+            return .Ok((code - 48).to_u16())
+        }
+        if bits_read == 8 && code >= 192 && code <= 199 {
+            return .Ok(280 + (code - 192).to_u16())
+        }
+        if bits_read == 9 && code >= 400 && code <= 511 {
+            return .Ok(144 + (code - 400).to_u16())
+        }
+        bits_read += 1
+    }
+    .Err("invalid fixed Huffman literal")
+}
+
+// Reads a fixed 5-bit distance code (canonical value, MSB first).
+pub fn read_fixed_distance(mut reader: BitReader) -> Result<u64, str> {
+    let code = 0u64
+    let index = 0u32
+    while index < 5 {
+        code = (code << 1) | reader.read_bits(1)?.to_u64()
+        index += 1
+    }
+    if code > 29 {
+        return .Err("invalid fixed distance code")
+    }
+    .Ok(code)
+}
+
+// Length base and extra-bit count for a length symbol (257..=285).
+pub fn length_from_symbol(symbol: u16) -> Result<(u64, u32), str> {
+    if symbol < 257 || symbol > 285 {
+        return .Err("invalid length symbol")
+    }
+    let index = (symbol - 257).to_u64()
+    .Ok((LENGTH_BASE[index], LENGTH_EXTRA_BITS[index]))
+}
+
+// Distance base and extra-bit count for a distance code (0..=29).
+pub fn distance_from_symbol(symbol: u64) -> Result<(u64, u32), str> {
+    if symbol > 29 {
+        return .Err("invalid distance symbol")
+    }
+    .Ok((DISTANCE_BASE[symbol], DISTANCE_EXTRA[symbol]))
+}
+
+// Decodes one fixed-Huffman block into `output`.
+pub fn inflate_fixed_block(mut reader: BitReader, mut output: Vec<u8>) -> Result<(), str> {
+    loop {
+        let symbol = read_fixed_literal(reader)?
+        if symbol <= 255 {
+            if output.len() >= MAX_OUTPUT {
+                return .Err("inflated output exceeds MAX_OUTPUT")
+            }
+            output.push(symbol.to_u8())
+        } else if symbol == 256 {
+            return .Ok(())
+        } else {
+            let (length, length_extra) = length_from_symbol(symbol)?
+            let extra = reader.read_bits(length_extra)?.to_u64()
+            let length = length + extra
+            let distance_symbol = read_fixed_distance(reader)?
+            let (distance, distance_extra) = distance_from_symbol(distance_symbol)?
+            let extra = reader.read_bits(distance_extra)?.to_u64()
+            let distance = distance + extra
+            if distance == 0 || distance > output.len() {
+                return .Err("invalid LZ77 distance")
+            }
+            if output.len() + length > MAX_OUTPUT {
+                return .Err("inflated output exceeds MAX_OUTPUT")
+            }
+            let start = output.len() - distance
+            let index = 0u64
+            while index < length {
+                let byte = output[start + index]
+                output.push(byte)
+                index += 1
+            }
+        }
+    }
+}
+
+// Decodes a zlib stream produced by `zlib_compress` (RFC 1950).
+pub fn inflate_zlib(data: [u8]) -> Result<Vec<u8>, str> {
+    if data.len() < 6 {
+        return .Err("zlib stream too short")
+    }
+    let cmf = data[0]
+    let flg = data[1]
+    if cmf & 0x0F != 8 {
+        return .Err("zlib CM is not deflate")
+    }
+    if ((cmf.to_u32() << 8) | flg.to_u32()) % 31 != 0 {
+        return .Err("zlib FCHECK invalid")
+    }
+    if flg & 0x20 != 0 {
+        return .Err("zlib preset dictionary not supported")
+    }
+
+    let payload = Vec.with_capacity(data.len() - 6)
+    let i = 2u64
+    while i < data.len() - 4 {
+        payload.push(data[i])
+        i += 1
+    }
+    let reader = BitReader.new(payload)
+    let output: Vec<u8> = []
+    loop {
+        let is_final = reader.read_bits(1)? == 1
+        let block_type = reader.read_bits(2)?
+        if block_type == 0 {
+            inflate_stored_block(reader, output)?
+        } else if block_type == 1 {
+            inflate_fixed_block(reader, output)?
+        } else if block_type == 2 {
+            return .Err("dynamic Huffman blocks are not supported")
+        } else {
+            return .Err("invalid DEFLATE block type")
+        }
+        if is_final {
+            break
+        }
+    }
+    let stored = data.len()
+    let stored_adler = (data[stored - 4].to_u32() << 24)
+        | (data[stored - 3].to_u32() << 16)
+        | (data[stored - 2].to_u32() << 8)
+        | data[stored - 1].to_u32()
+    if stored_adler != adler32(output.view_of()) {
+        return .Err("zlib Adler-32 mismatch")
+    }
+    .Ok(output)
+}

@@ -1,0 +1,69 @@
+namespace cruor_core
+
+// Ports the `tests` module of src/clone.rs: arena budgets on cloning.
+
+// Grows the arena to MAX_SLOTS with payload-free tombstones so the next
+// alloc_slot would trap, leaving `free` slots on the free list.
+fn clone_exhaust_arena(mut doc: Document, free: u64) {
+    while doc.nodes.len() < MAX_SLOTS {
+        let slot = doc.nodes.len()
+        doc.nodes.push(tombstone_node(slot, 0))
+        doc.generations.push(0)
+        doc.occupied.push(false)
+    }
+    doc.free_list.clear()
+    let i = 0
+    while i < free {
+        doc.free_list.push((MAX_SLOTS - 1 - i).to_u32())
+        i += 1
+    }
+}
+
+test "clone falls back to shallow when the arena budget is too small" {
+    // #1726: a subtree within MAX_CLONE_NODES can still exceed the
+    // destination's free slots; cloning must degrade to shallow.
+    let doc = Document.new()
+    let div = doc.create_element(Namespace.Html, "div", [])
+    let _ = doc.append_child(doc.root(), div)
+    for _ in 0..5 {
+        let child = doc.create_element(Namespace.Html, "span", [])
+        let _ = doc.append_child(div, child)
+    }
+    let shallow = match doc.clone_node_with_budget(div, true, 2) {
+        .Some(id) => id,
+        .None => {
+            assert false
+            NodeId.from_index(0)
+        }
+    }
+    assert doc.node(shallow).first_child.is_none()
+    let deep = match doc.clone_node_with_budget(div, true, 64) {
+        .Some(id) => id,
+        .None => {
+            assert false
+            NodeId.from_index(0)
+        }
+    }
+    assert doc.node(deep).first_child.is_some()
+}
+
+test "clone node returns none when the arena is full" {
+    // #2299: a zero budget must be reported as None, not trap in alloc_slot.
+    let doc = Document.new()
+    let div = doc.create_element(Namespace.Html, "div", [])
+    clone_exhaust_arena(mut doc, 0)
+    assert doc.free_slots() == 0
+    assert doc.allocated() == MAX_SLOTS
+    assert doc.clone_node(div, false) == .None
+}
+
+test "clone template returns none when budget cannot cover contents" {
+    // #2299: an HTML <template> needs two slots (element + inert fragment);
+    // with one free slot the clone must fail instead of trapping midway.
+    let doc = Document.new()
+    let template = doc.create_element(Namespace.Html, "template", [])
+    clone_exhaust_arena(mut doc, 1)
+    assert doc.free_slots() == 1
+    assert doc.clone_node(template, false) == .None
+    assert doc.free_slots() == 1
+}

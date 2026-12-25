@@ -69,8 +69,8 @@ def render(data: dict) -> str:
     lines = [
         "<!doctype html>",
         '<html lang="es"><head><meta charset="utf-8">',
-        "<title>Megi — work packages</title></head><body>",
-        "<h1>Megi — work packages</h1>",
+        "<title>Cruor — work packages</title></head><body>",
+        "<h1>Cruor — work packages</h1>",
         "<p>Contado desde mensajes de commit y archivos de la cola; sin estimaciones.</p>",
         "<table><thead><tr><th>Métrica</th><th>Valor</th></tr></thead><tbody>",
     ]

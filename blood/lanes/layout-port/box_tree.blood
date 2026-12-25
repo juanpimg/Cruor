@@ -1,0 +1,215 @@
+namespace cruor_layout
+
+// CSS box tree: box classification and the tree fix-up rules
+// (CSS 2.2 §9.2.1.1, CSS Display 3 §2.5, CSS 2.1 §17.2.1).
+// Ported from crates/layout/src/box_tree.rs and tree_builder/fixups.rs.
+//
+// Blood redesign (see NOTES.md): the Rust `BoxType` payloads carry `NodeId`
+// and `LayoutBox` owns a `Vec<LayoutBox>` children list. Here `BoxKind` is a
+// payload-free tag, the DOM handle is the `node` field, and text payloads are
+// `text`. Generated boxes use `NO_PARENT` as their node handle.
+
+@derive(Copy, Eq)
+pub enum BoxKind {
+    BlockNode,
+    InlineNode,
+    AnonymousBlock,
+    TextNode,
+    LineBox,
+    LineBreak,
+    InlineBlock,
+    Replaced,
+    Table,
+    InlineTable,
+    TableRowGroup,
+    TableRow,
+    TableCell,
+    TableCaption,
+    TableColumn,
+    AnonymousTableRow,
+    AnonymousTableCell,
+}
+
+@derive(Copy, Eq)
+pub enum FloatSide { None, Left, Right }
+
+// One node of the box tree. `style` is the computed style of the element that
+// generated the box (generated boxes inherit a reduced style, see
+// `anonymous_style_from`).
+pub struct BoxNode {
+    pub node: u64,
+    pub kind: BoxKind,
+    pub style: Option<Style>,
+    pub text: str,
+    pub colspan: u64,
+    pub rowspan: u64,
+    pub intrinsic_width: u64,
+    pub intrinsic_height: u64,
+    pub baseline: i64,
+    pub is_float: bool,
+    pub float_side: FloatSide,
+    pub is_pseudo: bool,
+    pub children: Vec<BoxNode>,
+}
+
+pub fn BoxNode.new(kind: BoxKind, node: u64, style: Option<Style>) -> BoxNode {
+    BoxNode {
+        node,
+        kind,
+        style,
+        text: "",
+        colspan: 1,
+        rowspan: 1,
+        intrinsic_width: 0,
+        intrinsic_height: 0,
+        baseline: 0,
+        is_float: false,
+        float_side: .None,
+        is_pseudo: false,
+        children: [],
+    }
+}
+
+// A generated box (anonymous block, line box, table fix-up boxes): no DOM
+// node and no style of its own.
+pub fn BoxNode.generated(kind: BoxKind, inherited: Option<Style>) -> BoxNode {
+    BoxNode.new(kind, NO_PARENT, inherited)
+}
+
+// A text fragment box. The text node keeps its DOM handle so intrinsic
+// measurement can read its attributes when needed.
+pub fn BoxNode.text_box(node: u64, text: str, style: Style) -> BoxNode {
+    let b = BoxNode.new(.TextNode, node, .Some(style))
+    b.text = text.clone()
+    b
+}
+
+// CSS 2.2 §9.2.1.1: a block-level box participates in a block formatting
+// context. Table parts are laid out as block-level boxes too.
+pub fn BoxNode.is_block(b: BoxNode) -> bool {
+    match b.kind {
+        .BlockNode => true,
+        .AnonymousBlock => true,
+        .Table => true,
+        .TableRowGroup => true,
+        .TableRow => true,
+        .TableCell => true,
+        .TableCaption => true,
+        .TableColumn => true,
+        .AnonymousTableRow => true,
+        .AnonymousTableCell => true,
+        _ => false,
+    }
+}
+
+// CSS 2.2 §9.2.2: a replaced element with `display: block` is block-level in
+// the normal flow even though its box kind stays `Replaced`.
+pub fn BoxNode.is_block_level_replaced(b: BoxNode) -> bool {
+    if b.kind != .Replaced { return false }
+    match b.style {
+        .Some(style) => style.display == .Block,
+        .None => false,
+    }
+}
+
+// CSS 2.2 §9.2.2: boxes that take part in an inline formatting context.
+pub fn BoxNode.is_inline(b: BoxNode) -> bool {
+    match b.kind {
+        .InlineNode => true,
+        .TextNode => true,
+        .LineBreak => true,
+        .InlineBlock => true,
+        .Replaced => true,
+        .InlineTable => true,
+        _ => false,
+    }
+}
+
+// Atomic inline-level boxes take part in the line as one unbreakable unit.
+pub fn BoxNode.is_atomic_inline(b: BoxNode) -> bool {
+    match b.kind {
+        .InlineBlock => true,
+        .Replaced => true,
+        .InlineTable => true,
+        _ => false,
+    }
+}
+
+pub fn BoxNode.is_table_part(b: BoxNode) -> bool {
+    match b.kind {
+        .Table => true,
+        .InlineTable => true,
+        .TableRowGroup => true,
+        .TableRow => true,
+        .TableCell => true,
+        .TableCaption => true,
+        .TableColumn => true,
+        .AnonymousTableRow => true,
+        .AnonymousTableCell => true,
+        _ => false,
+    }
+}
+
+pub fn BoxNode.is_anonymous(b: BoxNode) -> bool {
+    b.kind == .AnonymousBlock
+}
+
+pub fn BoxNode.is_line_box(b: BoxNode) -> bool {
+    b.kind == .LineBox
+}
+
+// DOM handle of the box when it was generated for an element (Rust
+// `LayoutBox::node_id`); generated boxes return `.None`.
+pub fn BoxNode.node_id(b: BoxNode) -> Option<u64> {
+    match b.kind {
+        .BlockNode => .Some(b.node),
+        .InlineNode => .Some(b.node),
+        .InlineBlock => .Some(b.node),
+        .Replaced => .Some(b.node),
+        .Table => .Some(b.node),
+        .InlineTable => .Some(b.node),
+        .TableRowGroup => .Some(b.node),
+        .TableRow => .Some(b.node),
+        .TableCell => .Some(b.node),
+        .TableCaption => .Some(b.node),
+        .TableColumn => .Some(b.node),
+        _ => .None,
+    }
+}
+
+// CSS 2.2 §9.2.1.1: properties of anonymous boxes are inherited from the
+// enclosing box; non-inherited properties take their initial value. The Rust
+// oracle delegates to `ComputedStyle::inherit_from`; Blood lists the inherited
+// properties the computed style models.
+pub fn anonymous_style_from(parent: Style) -> Style {
+    let style = Style.default()
+    style.color = parent.color
+    style.font_size = parent.font_size
+    style.bold = parent.bold
+    style.underline = parent.underline
+    style.line_through = parent.line_through
+    style.font_style = parent.font_style
+    style.font_family = parent.font_family
+    style.line_height_pct = parent.line_height_pct
+    style.text_align = parent.text_align
+    style.white_space = parent.white_space
+    style.text_transform = parent.text_transform
+    style
+}
+
+fn bt_ascii_whitespace(c: u32) -> bool {
+    c == 32 || c == 9 || c == 10 || c == 13 || c == 12
+}
+
+// CSS 2.2 §9.2.1.1 and §16.6.1: a text box made only of collapsible ASCII
+// whitespace is insignificant between block-level siblings.
+pub fn is_collapsible_whitespace_box(b: BoxNode) -> bool {
+    if b.kind != .TextNode || b.text.len() == 0 {
+        return false
+    }
+    for c: u32 in b.text.chars() {
+        if !bt_ascii_whitespace(c) { return false }
+    }
+    true
+}
+

@@ -1,0 +1,241 @@
+namespace cruor_harness
+
+// JSON value tree, accessors and encoder.
+//
+// The oracle uses serde_json::Value; this is the dependency-free equivalent.
+// Numbers keep their source lexeme instead of an f64 so the harness compares
+// counts, indices and error positions exactly (see json.blood for the parser).
+
+// One parsed JSON value. Strings and containers are owned; the tree never
+// references the source text.
+pub enum JsonValue {
+    Null,
+    Bool(bool),
+    // The validated source lexeme (RFC 8259 number grammar).
+    Num(str),
+    Str(str),
+    Arr(Vec<JsonValue>),
+    Obj(Vec<(str, JsonValue)>),
+}
+
+// Member `key` of an object. `.None` for a missing key or a non-object; with
+// duplicate keys in the tree the last one wins.
+pub fn JsonValue.get(v: JsonValue, key: str) -> Option<JsonValue> {
+    match v {
+        .Obj(pairs) => {
+            let found: Option<JsonValue> = .None
+            let i: u64 = 0
+            while i < pairs.len() {
+                if pairs[i].0 == key {
+                    found = .Some(pairs[i].1.clone())
+                }
+                i += 1
+            }
+            found
+        }
+        _ => .None,
+    }
+}
+
+// `index`-th element of an array.
+pub fn JsonValue.at(v: JsonValue, index: u64) -> Option<JsonValue> {
+    match v {
+        .Arr(items) => {
+            if index >= items.len() {
+                return .None
+            }
+            .Some(items[index].clone())
+        }
+        _ => .None,
+    }
+}
+
+pub fn JsonValue.as_str(v: JsonValue) -> Option<str> {
+    match v {
+        .Str(s) => .Some(s.clone()),
+        _ => .None,
+    }
+}
+
+pub fn JsonValue.as_bool(v: JsonValue) -> Option<bool> {
+    match v {
+        .Bool(b) => .Some(b),
+        _ => .None,
+    }
+}
+
+// Number lexeme, unconverted.
+pub fn JsonValue.as_num(v: JsonValue) -> Option<str> {
+    match v {
+        .Num(n) => .Some(n.clone()),
+        _ => .None,
+    }
+}
+
+// Exact non-negative integer below 2^64. Fractions and exponents are
+// accepted only when they denote an exact integer (1e3 -> 1000, 1.5 ->
+// .None), matching serde_json's `as_u64` for small integers.
+pub fn JsonValue.as_u64(v: JsonValue) -> Option<u64> {
+    match v {
+        .Num(text) => {
+            match json_decimal_u64(text) {
+                .Some(n) => return .Some(n),
+                .None => {}
+            }
+            let n = std.num.parse_f64(text) ?? std.f64.NAN
+            if std.f64.is_nan(n) || std.f64.is_infinite(n) || n < 0.0 {
+                return .None
+            }
+            // 2^64: the first f64 past the u64 range.
+            if n >= std.u64.MAX.to_f64() + 1.0 {
+                return .None
+            }
+            let whole = n.to_u64()
+            if whole.to_f64() != n {
+                return .None
+            }
+            .Some(whole)
+        }
+        _ => .None,
+    }
+}
+
+// Plain decimal digits only (no sign, fraction or exponent), overflow-safe.
+fn json_decimal_u64(text: str) -> Option<u64> {
+    if text.len() == 0 {
+        return .None
+    }
+    let out: u64 = 0
+    let i: u64 = 0
+    while i < text.len() {
+        let b = text.byte(i)
+        if b < 48 || b > 57 {
+            return .None
+        }
+        let digit = (b - 48).to_u64()
+        if out > (std.u64.MAX - digit) / 10 {
+            return .None
+        }
+        out = out * 10 + digit
+        i += 1
+    }
+    .Some(out)
+}
+
+pub fn JsonValue.as_f64(v: JsonValue) -> Option<f64> {
+    match v {
+        .Num(text) => {
+            let n = std.num.parse_f64(text) ?? std.f64.NAN
+            if std.f64.is_nan(n) {
+                return .None
+            }
+            .Some(n)
+        }
+        _ => .None,
+    }
+}
+
+pub fn JsonValue.as_array(v: JsonValue) -> Option<Vec<JsonValue>> {
+    match v {
+        .Arr(items) => .Some(items.clone()),
+        _ => .None,
+    }
+}
+
+pub fn JsonValue.as_object(v: JsonValue) -> Option<Vec<(str, JsonValue)>> {
+    match v {
+        .Obj(pairs) => .Some(pairs.clone()),
+        _ => .None,
+    }
+}
+
+pub fn JsonValue.is_null(v: JsonValue) -> bool {
+    match v {
+        .Null => true,
+        _ => false,
+    }
+}
+
+// Serializes a value back to JSON. Object members keep their stored order.
+pub fn JsonValue.encode(v: JsonValue) -> str {
+    match v {
+        .Null => "null".clone(),
+        .Bool(b) => if b { "true".clone() } else { "false".clone() },
+        .Num(text) => text.clone(),
+        .Str(s) => json_encode_string(s),
+        .Arr(items) => {
+            let out = "["
+            let i: u64 = 0
+            while i < items.len() {
+                if i > 0 {
+                    out.push(",")
+                }
+                out.push(items[i].encode())
+                i += 1
+            }
+            out.push("]")
+            out
+        }
+        .Obj(pairs) => {
+            let out = "{"
+            let i: u64 = 0
+            while i < pairs.len() {
+                if i > 0 {
+                    out.push(",")
+                }
+                out.push(json_encode_string(pairs[i].0.clone()))
+                out.push(":")
+                out.push(pairs[i].1.encode())
+                i += 1
+            }
+            out.push("}")
+            out
+        }
+    }
+}
+
+// JSON string literal with the mandatory escapes.
+pub fn json_encode_string(s: str) -> str {
+    let out = "\""
+    for ch in s.chars() {
+        let cp: u32 = ch
+        if cp == 34 {
+            out.push("\\\"")
+        } else if cp == 92 {
+            out.push("\\\\")
+        } else if cp == 10 {
+            out.push("\\n")
+        } else if cp == 13 {
+            out.push("\\r")
+        } else if cp == 9 {
+            out.push("\\t")
+        } else if cp == 8 {
+            out.push("\\b")
+        } else if cp == 12 {
+            out.push("\\f")
+        } else if cp < 32 {
+            out.push("\\u")
+            out.push(json_hex4_text(cp))
+        } else {
+            std.text.push_scalar(mut out, cp)
+        }
+    }
+    out.push("\"")
+    out
+}
+
+// Four lower-case hex digits of a code point below 0x10000.
+fn json_hex4_text(cp: u32) -> str {
+    let out = ""
+    let shift: u32 = 12
+    loop {
+        let nibble = (cp >> shift) & 15
+        let digit: u32 = if nibble < 10 { 48 + nibble } else { 87 + nibble }
+        std.text.push_scalar(mut out, digit)
+        if shift == 0 {
+            break
+        }
+        shift -= 4
+    }
+    out
+}

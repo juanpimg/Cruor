@@ -1,0 +1,369 @@
+namespace cruor_rune
+
+// Keyboard routing table.
+//
+// Ported from the decision half of `on_key` / `dismiss_open_panel` in
+// `crates/cruor-rune/src/state/input.rs`. The oracle mutates `State` and returns
+// `bool`; this model returns the action as data so the routing order is
+// testable without a web view, a UI or a clock.
+
+// Floating chrome panels, in the order `dismiss_open_panel` checks them.
+@derive(Copy, Eq)
+pub enum PanelKind {
+    Help,
+    Settings,
+    Devtools,
+    Bookmarks,
+    History,
+    Downloads,
+}
+
+// Which panels are showing. The oracle keeps one bool per panel on `State`.
+@derive(Eq)
+pub struct PanelSet {
+    pub help: bool,
+    pub settings: bool,
+    pub devtools: bool,
+    pub bookmarks: bool,
+    pub history: bool,
+    pub downloads: bool,
+}
+
+pub fn PanelSet.none() -> PanelSet {
+    PanelSet {
+        help: false,
+        settings: false,
+        devtools: false,
+        bookmarks: false,
+        history: false,
+        downloads: false,
+    }
+}
+
+pub fn PanelSet.any(p: PanelSet) -> bool {
+    p.help || p.settings || p.devtools || p.bookmarks || p.history || p.downloads
+}
+
+// The first open panel in dismissal order (innermost first, as the oracle
+// documents: the panels are siblings, so only one is normally open).
+pub fn PanelSet.first_open(p: PanelSet) -> Option<PanelKind> {
+    if p.help {
+        return .Some(PanelKind.Help)
+    }
+    if p.settings {
+        return .Some(PanelKind.Settings)
+    }
+    if p.devtools {
+        return .Some(PanelKind.Devtools)
+    }
+    if p.bookmarks {
+        return .Some(PanelKind.Bookmarks)
+    }
+    if p.history {
+        return .Some(PanelKind.History)
+    }
+    if p.downloads {
+        return .Some(PanelKind.Downloads)
+    }
+    return .None
+}
+
+// Closes one panel.
+pub fn PanelSet.close(mut p: PanelSet, kind: PanelKind) {
+    match kind {
+        .Help => p.help = false,
+        .Settings => p.settings = false,
+        .Devtools => p.devtools = false,
+        .Bookmarks => p.bookmarks = false,
+        .History => p.history = false,
+        .Downloads => p.downloads = false,
+    }
+}
+
+// Flips one panel.
+pub fn PanelSet.toggle(mut p: PanelSet, kind: PanelKind) {
+    match kind {
+        .Help => p.help = !p.help,
+        .Settings => p.settings = !p.settings,
+        .Devtools => p.devtools = !p.devtools,
+        .Bookmarks => p.bookmarks = !p.bookmarks,
+        .History => p.history = !p.history,
+        .Downloads => p.downloads = !p.downloads,
+    }
+}
+
+// What the shell should do for one key event.
+@derive(Eq)
+pub enum KeyAction {
+    Shortcut(Shortcut),
+    // Insert text into the focused page input.
+    TypeInWeb(str),
+    // Forward a named key to the focused page input (key name == code).
+    SendToWeb(str),
+    // Escape went to the page and the shell input lost focus.
+    SendEscapeAndUnfocus,
+    // A panel claimed Escape; the page input also loses focus.
+    DismissPanelAndUnfocus(PanelKind),
+    CloseFindBar,
+    DismissMenu,
+    DismissPanel(PanelKind),
+    RestoreUrlBar,
+    // With a video playing, Escape goes to the player first.
+    SendEscapeThenRestoreUrlBar,
+    ScrollBy(f32),
+    ScrollPage(f32),
+    ScrollTo(f32),
+    Ignore,
+}
+
+// Everything the routing decision reads from the shell state.
+@derive(Eq)
+pub struct KeyContext {
+    pub web_input_focused: bool,
+    pub help_open: bool,
+    pub find_bar_open: bool,
+    pub has_video: bool,
+    pub menus_open: bool,
+    pub panels: PanelSet,
+}
+
+pub fn KeyContext.new() -> KeyContext {
+    KeyContext {
+        web_input_focused: false,
+        help_open: false,
+        find_bar_open: false,
+        has_video: false,
+        menus_open: false,
+        panels: PanelSet.none(),
+    }
+}
+
+// Text keys the video player claims (space, k/j/l/m/f and the digits).
+priv fn video_text_key(t: str) -> bool {
+    if t == " " {
+        return true
+    }
+    match ascii_lower(t) {
+        "k" | "j" | "l" | "m" | "f" => true,
+        "0" | "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9" => true,
+        _ => false,
+    }
+}
+
+// Routes one key event, mirroring the oracle's branch order.
+pub fn route_key(ctx: KeyContext, event: KeyEvent) -> KeyAction {
+    match shortcut_for(event.clone()) {
+        .Some(shortcut) => return .Shortcut(shortcut),
+        .None => {}
+    }
+    let key = event.key.clone()
+    let mods = event.mods
+    // The help reference answers Escape before anything else owns it.
+    if ctx.help_open && key == Key.Escape {
+        return .DismissPanel(PanelKind.Help)
+    }
+    // Typing and edit keys go to a focused web <input>/<textarea>.
+    if ctx.web_input_focused {
+        match key.clone() {
+            .Text(t) => {
+                if !mods.ctrl && !mods.cmd {
+                    return .TypeInWeb(t)
+                }
+            }
+            .Backspace => return .SendToWeb("Backspace"),
+            .Delete => return .SendToWeb("Delete"),
+            .Left => {
+                if !mods.alt {
+                    return .SendToWeb("ArrowLeft")
+                }
+            }
+            .Right => {
+                if !mods.alt {
+                    return .SendToWeb("ArrowRight")
+                }
+            }
+            .Up => {
+                if !mods.alt {
+                    return .SendToWeb("ArrowUp")
+                }
+            }
+            .Down => {
+                if !mods.alt {
+                    return .SendToWeb("ArrowDown")
+                }
+            }
+            .Home => return .SendToWeb("Home"),
+            .End => return .SendToWeb("End"),
+            .Enter => return .SendToWeb("Enter"),
+            .Escape => {
+                // A page popup may want Escape, but shell panels sit above the
+                // page, so an open panel wins.
+                match PanelSet.first_open(ctx.panels) {
+                    .Some(kind) => return .DismissPanelAndUnfocus(kind),
+                    .None => return .SendEscapeAndUnfocus,
+                }
+            }
+            _ => {}
+        }
+    }
+    // Unmodified media keys drive a playing video when no input owns the keyboard.
+    if !ctx.web_input_focused && ctx.has_video && !mods.ctrl && !mods.cmd && !mods.alt {
+        match key.clone() {
+            .Text(t) => {
+                if video_text_key(t.clone()) {
+                    return .SendToWeb(t)
+                }
+            }
+            .Left => return .SendToWeb("ArrowLeft"),
+            .Right => return .SendToWeb("ArrowRight"),
+            _ => {}
+        }
+    }
+    match key {
+        .Escape => {
+            if ctx.find_bar_open {
+                return .CloseFindBar
+            }
+            if ctx.menus_open {
+                return .DismissMenu
+            }
+            match PanelSet.first_open(ctx.panels) {
+                .Some(kind) => return .DismissPanel(kind),
+                .None => {}
+            }
+            if ctx.has_video {
+                return .SendEscapeThenRestoreUrlBar
+            }
+            return .RestoreUrlBar
+        }
+        .Down => .ScrollBy(48.0),
+        .Up => .ScrollBy(-48.0),
+        .PageDown => .ScrollPage(1.0),
+        .PageUp => .ScrollPage(-1.0),
+        .Home => .ScrollTo(0.0),
+        .End => .ScrollTo(std.f32.INFINITY),
+        .Text(t) => {
+            if t == " " && !mods.ctrl && !mods.cmd {
+                .ScrollPage(if mods.shift { -1.0 } else { 1.0 })
+            } else {
+                .Ignore
+            }
+        }
+        _ => .Ignore,
+    }
+}
+
+priv fn panels_all_open() -> PanelSet {
+    PanelSet {
+        help: true,
+        settings: true,
+        devtools: true,
+        bookmarks: true,
+        history: true,
+        downloads: true,
+    }
+}
+
+test "shortcuts win over a focused web input" {
+    let ctx = KeyContext { web_input_focused: true, ..KeyContext.new() }
+    let action = route_key(ctx, KeyEvent.command(116))
+    assert action == KeyAction.Shortcut(Shortcut.NewTab)
+    // Ctrl+L is a shortcut; plain 'l' is typed into the input.
+    let typed = route_key(
+        KeyContext { web_input_focused: true, ..KeyContext.new() },
+        KeyEvent.from(Key.Text("l")),
+    )
+    assert typed == KeyAction.TypeInWeb("l")
+}
+
+test "help reference claims escape first" {
+    let ctx = KeyContext { help_open: true, ..KeyContext.new() }
+    assert route_key(ctx, KeyEvent.from(Key.Escape)) == KeyAction.DismissPanel(PanelKind.Help)
+}
+
+test "web input receives edit keys and escape" {
+    let ctx = KeyContext { web_input_focused: true, ..KeyContext.new() }
+    assert route_key(ctx.clone(), KeyEvent.from(Key.Backspace)) == KeyAction.SendToWeb("Backspace")
+    assert route_key(ctx.clone(), KeyEvent.from(Key.Delete)) == KeyAction.SendToWeb("Delete")
+    assert route_key(ctx.clone(), KeyEvent.from(Key.Left)) == KeyAction.SendToWeb("ArrowLeft")
+    assert route_key(ctx.clone(), KeyEvent.from(Key.Up)) == KeyAction.SendToWeb("ArrowUp")
+    assert route_key(ctx.clone(), KeyEvent.from(Key.Enter)) == KeyAction.SendToWeb("Enter")
+    assert route_key(ctx, KeyEvent.from(Key.Escape)) == KeyAction.SendEscapeAndUnfocus
+    // Alt+Left is a shortcut (back), not an edit key.
+    let alt_left = KeyEvent.new(Key.Left, Mods { alt: true, ..Mods.default() })
+    assert route_key(
+        KeyContext { web_input_focused: true, ..KeyContext.new() },
+        alt_left,
+    ) == KeyAction.Shortcut(Shortcut.Back)
+}
+
+test "escape in a web input dismisses the first open panel" {
+    let panels = PanelSet.none()
+    panels.settings = true
+    panels.history = true
+    let ctx = KeyContext { web_input_focused: true, panels, ..KeyContext.new() }
+    assert route_key(ctx, KeyEvent.from(Key.Escape))
+        == KeyAction.DismissPanelAndUnfocus(PanelKind.Settings)
+}
+
+test "video keys only without a focused input or modifiers" {
+    let ctx = KeyContext { has_video: true, ..KeyContext.new() }
+    assert route_key(ctx.clone(), KeyEvent.from(Key.Text(" "))) == KeyAction.SendToWeb(" ")
+    assert route_key(ctx.clone(), KeyEvent.from(Key.Text("K"))) == KeyAction.SendToWeb("K")
+    assert route_key(ctx.clone(), KeyEvent.from(Key.Left)) == KeyAction.SendToWeb("ArrowLeft")
+    // Ctrl+Left is not a media key.
+    let ctrl_left = KeyEvent.new(Key.Left, Mods { ctrl: true, ..Mods.default() })
+    assert route_key(ctx.clone(), ctrl_left) == KeyAction.Ignore
+    // A focused web input takes the key instead.
+    let focused = KeyContext { has_video: true, web_input_focused: true, ..KeyContext.new() }
+    assert route_key(focused, KeyEvent.from(Key.Text("k"))) == KeyAction.TypeInWeb("k")
+}
+
+test "final escape order: find bar, menu, panel, url bar" {
+    let find = KeyContext { find_bar_open: true, ..KeyContext.new() }
+    assert route_key(find, KeyEvent.from(Key.Escape)) == KeyAction.CloseFindBar
+    let menu = KeyContext { menus_open: true, ..KeyContext.new() }
+    assert route_key(menu, KeyEvent.from(Key.Escape)) == KeyAction.DismissMenu
+    let panels = PanelSet.none()
+    panels.bookmarks = true
+    let panel = KeyContext { panels, ..KeyContext.new() }
+    assert route_key(panel, KeyEvent.from(Key.Escape)) == KeyAction.DismissPanel(PanelKind.Bookmarks)
+    let plain = KeyContext.new()
+    assert route_key(plain.clone(), KeyEvent.from(Key.Escape)) == KeyAction.RestoreUrlBar
+    let video = KeyContext { has_video: true, ..KeyContext.new() }
+    assert route_key(video, KeyEvent.from(Key.Escape))
+        == KeyAction.SendEscapeThenRestoreUrlBar
+}
+
+test "scroll keys map to pixel and page deltas" {
+    let ctx = KeyContext.new()
+    assert route_key(ctx.clone(), KeyEvent.from(Key.Down)) == KeyAction.ScrollBy(48.0)
+    assert route_key(ctx.clone(), KeyEvent.from(Key.Up)) == KeyAction.ScrollBy(-48.0)
+    assert route_key(ctx.clone(), KeyEvent.from(Key.PageDown)) == KeyAction.ScrollPage(1.0)
+    assert route_key(ctx.clone(), KeyEvent.from(Key.PageUp)) == KeyAction.ScrollPage(-1.0)
+    assert route_key(ctx.clone(), KeyEvent.from(Key.Home)) == KeyAction.ScrollTo(0.0)
+    assert route_key(ctx.clone(), KeyEvent.from(Key.End)) == KeyAction.ScrollTo(std.f32.INFINITY)
+    assert route_key(ctx.clone(), KeyEvent.from(Key.Text(" "))) == KeyAction.ScrollPage(1.0)
+    let shift_space = KeyEvent.new(Key.Text(" "), Mods { shift: true, ..Mods.default() })
+    assert route_key(ctx.clone(), shift_space) == KeyAction.ScrollPage(-1.0)
+    let ctrl_space = KeyEvent.new(Key.Text(" "), Mods { ctrl: true, ..Mods.default() })
+    assert route_key(ctx, ctrl_space) == KeyAction.Ignore
+}
+
+test "panel dismissal order is help, settings, devtools, bookmarks, history, downloads" {
+    let panels = panels_all_open()
+    assert PanelSet.first_open(panels) == .Some(PanelKind.Help)
+    panels.help = false
+    assert PanelSet.first_open(panels) == .Some(PanelKind.Settings)
+    panels.settings = false
+    assert PanelSet.first_open(panels) == .Some(PanelKind.Devtools)
+    panels.devtools = false
+    assert PanelSet.first_open(panels) == .Some(PanelKind.Bookmarks)
+    panels.bookmarks = false
+    assert PanelSet.first_open(panels) == .Some(PanelKind.History)
+    panels.history = false
+    assert PanelSet.first_open(panels) == .Some(PanelKind.Downloads)
+    panels.downloads = false
+    assert PanelSet.first_open(panels) == .None
+    assert !PanelSet.any(panels)
+}

@@ -1,0 +1,280 @@
+namespace cruor_net
+
+// HTTP/2 frame types and constructors (RFC 9113 §4–§6).
+// Ported from crates/net/src/h2/frame.rs and h2/frame/codec.rs.
+
+pub const H2_FRAME_HEADER_LEN: u64 = 9
+pub const H2_DEFAULT_MAX_FRAME_SIZE: u64 = 16384
+pub const H2_MAX_HEADER_BLOCK_BYTES: u64 = 65536
+pub const H2_MAX_FRAME_SIZE_LIMIT: u64 = 16777215
+pub const H2_CONNECTION_PREFACE: str = "PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n"
+
+// Frame type codes (RFC 9113 §6).
+pub const H2_KIND_DATA: u8 = 0
+pub const H2_KIND_HEADERS: u8 = 1
+pub const H2_KIND_PRIORITY: u8 = 2
+pub const H2_KIND_RST_STREAM: u8 = 3
+pub const H2_KIND_SETTINGS: u8 = 4
+pub const H2_KIND_PUSH_PROMISE: u8 = 5
+pub const H2_KIND_PING: u8 = 6
+pub const H2_KIND_GOAWAY: u8 = 7
+pub const H2_KIND_WINDOW_UPDATE: u8 = 8
+pub const H2_KIND_CONTINUATION: u8 = 9
+
+// Frame flag bits (RFC 9113 §6).
+pub const H2_FLAG_ACK: u8 = 1
+pub const H2_FLAG_END_STREAM: u8 = 1
+pub const H2_FLAG_END_HEADERS: u8 = 4
+pub const H2_FLAG_PADDED: u8 = 8
+pub const H2_FLAG_PRIORITY: u8 = 32
+
+// SETTINGS identifiers (RFC 9113 §6.5.2).
+pub const H2_SETTING_HEADER_TABLE_SIZE: u64 = 1
+pub const H2_SETTING_ENABLE_PUSH: u64 = 2
+pub const H2_SETTING_MAX_CONCURRENT_STREAMS: u64 = 3
+pub const H2_SETTING_INITIAL_WINDOW_SIZE: u64 = 4
+pub const H2_SETTING_MAX_FRAME_SIZE: u64 = 5
+pub const H2_SETTING_MAX_HEADER_LIST_SIZE: u64 = 6
+
+// HTTP/2 error codes (RFC 9113 §7).
+pub const H2_NO_ERROR: u64 = 0
+pub const H2_PROTOCOL_ERROR: u64 = 1
+pub const H2_INTERNAL_ERROR: u64 = 2
+pub const H2_FLOW_CONTROL_ERROR: u64 = 3
+pub const H2_STREAM_CLOSED: u64 = 5
+pub const H2_FRAME_SIZE_ERROR: u64 = 6
+pub const H2_REFUSED_STREAM: u64 = 7
+pub const H2_CANCEL: u64 = 8
+pub const H2_COMPRESSION_ERROR: u64 = 9
+
+fn h2_be16(a: u8, b: u8) -> u64 {
+    (a.to_u64() << 8) | b.to_u64()
+}
+
+fn h2_be24(a: u8, b: u8, c: u8) -> u64 {
+    (a.to_u64() << 16) | (b.to_u64() << 8) | c.to_u64()
+}
+
+fn h2_be32(a: u8, b: u8, c: u8, d: u8) -> u64 {
+    (a.to_u64() << 24) | (b.to_u64() << 16) | (c.to_u64() << 8) | d.to_u64()
+}
+
+fn h2_push_be16(mut out: Vec<u8>, value: u64) {
+    out.push(((value >> 8) & 255).to_u8())
+    out.push((value & 255).to_u8())
+}
+
+fn h2_push_be24(mut out: Vec<u8>, value: u64) {
+    out.push(((value >> 16) & 255).to_u8())
+    out.push(((value >> 8) & 255).to_u8())
+    out.push((value & 255).to_u8())
+}
+
+fn h2_push_be32(mut out: Vec<u8>, value: u64) {
+    out.push(((value >> 24) & 255).to_u8())
+    out.push(((value >> 16) & 255).to_u8())
+    out.push(((value >> 8) & 255).to_u8())
+    out.push((value & 255).to_u8())
+}
+
+// Parsed 9-byte frame header (24-bit length, type, flags, 31-bit stream id).
+@derive(Copy, Eq)
+pub struct FrameHeader {
+    pub length: u64,
+    pub kind: u8,
+    pub flags: u8,
+    pub stream_id: u64,
+}
+
+pub fn FrameHeader.write(h: FrameHeader, mut out: Vec<u8>) {
+    h2_push_be24(mut out, h.length & 16777215)
+    out.push(h.kind)
+    out.push(h.flags)
+    h2_push_be32(mut out, h.stream_id & 2147483647)
+}
+
+// A complete frame: header plus payload bytes.
+@derive(Eq)
+pub struct Frame {
+    pub header: FrameHeader,
+    pub payload: Vec<u8>,
+}
+
+pub fn Frame.new(kind: u8, flags: u8, stream_id: u64, payload: Vec<u8>) -> Frame {
+    assert payload.len() <= 16777215
+    Frame {
+        header: FrameHeader { length: payload.len(), kind, flags, stream_id },
+        payload: payload.clone(),
+    }
+}
+
+// Fallible variant: returns None when the payload exceeds the 24-bit limit.
+pub fn Frame.try_new(kind: u8, flags: u8, stream_id: u64, payload: Vec<u8>) -> Option<Frame> {
+    if payload.len() > 16777215 {
+        return Option.None
+    }
+    Option.Some(Frame {
+        header: FrameHeader { length: payload.len(), kind, flags, stream_id },
+        payload: payload.clone(),
+    })
+}
+
+pub fn Frame.data(stream_id: u64, data: Vec<u8>, end_stream: bool) -> Frame {
+    Frame.new(
+        H2_KIND_DATA,
+        if end_stream { H2_FLAG_END_STREAM } else { 0 },
+        stream_id,
+        data,
+    )
+}
+
+// HEADERS frame carrying `block` (this MVP never fragments outgoing blocks).
+pub fn Frame.headers(stream_id: u64, block: Vec<u8>, end_stream: bool) -> Frame {
+    let flags = H2_FLAG_END_HEADERS
+    if end_stream {
+        flags = flags | H2_FLAG_END_STREAM
+    }
+    Frame.new(H2_KIND_HEADERS, flags, stream_id, block)
+}
+
+pub fn Frame.headers_with_priority(
+    stream_id: u64,
+    block: Vec<u8>,
+    end_stream: bool,
+    exclusive: bool,
+    depends_on: u64,
+    weight: u64,
+) -> Frame {
+    let flags = H2_FLAG_END_HEADERS | H2_FLAG_PRIORITY
+    if end_stream {
+        flags = flags | H2_FLAG_END_STREAM
+    }
+    let payload: Vec<u8> = []
+    let dependency = (depends_on & 2147483647)
+        | if exclusive { 2147483648 } else { 0 }
+    h2_push_be32(mut payload, dependency)
+    let w = if weight < 1 { 1 } else if weight > 256 { 256 } else { weight }
+    payload.push((w - 1).to_u8())
+    let i: u64 = 0
+    while i < block.len() {
+        payload.push(block[i])
+        i += 1
+    }
+    Frame.new(H2_KIND_HEADERS, flags, stream_id, payload)
+}
+
+pub fn Frame.priority(stream_id: u64, exclusive: bool, depends_on: u64, weight: u64) -> Frame {
+    let payload: Vec<u8> = []
+    let dependency = (depends_on & 2147483647)
+        | if exclusive { 2147483648 } else { 0 }
+    h2_push_be32(mut payload, dependency)
+    let w = if weight < 1 { 1 } else if weight > 256 { 256 } else { weight }
+    payload.push((w - 1).to_u8())
+    Frame.new(H2_KIND_PRIORITY, 0, stream_id, payload)
+}
+
+pub fn Frame.push_promise(stream_id: u64, promised_id: u64, block: Vec<u8>) -> Frame {
+    let payload: Vec<u8> = []
+    h2_push_be32(mut payload, promised_id & 2147483647)
+    let i: u64 = 0
+    while i < block.len() {
+        payload.push(block[i])
+        i += 1
+    }
+    Frame.new(H2_KIND_PUSH_PROMISE, H2_FLAG_END_HEADERS, stream_id, payload)
+}
+
+pub fn Frame.push_promise_with_priority(
+    stream_id: u64,
+    promised_id: u64,
+    block: Vec<u8>,
+    depends_on: u64,
+    weight: u64,
+    exclusive: bool,
+) -> Frame {
+    let payload: Vec<u8> = []
+    h2_push_be32(mut payload, promised_id & 2147483647)
+    let dependency = (depends_on & 2147483647)
+        | if exclusive { 2147483648 } else { 0 }
+    h2_push_be32(mut payload, dependency)
+    let w = if weight < 1 { 1 } else if weight > 256 { 256 } else { weight }
+    payload.push((w - 1).to_u8())
+    let i: u64 = 0
+    while i < block.len() {
+        payload.push(block[i])
+        i += 1
+    }
+    Frame.new(
+        H2_KIND_PUSH_PROMISE,
+        H2_FLAG_END_HEADERS | H2_FLAG_PRIORITY,
+        stream_id,
+        payload,
+    )
+}
+
+pub fn Frame.continuation(stream_id: u64, block: Vec<u8>, end_headers: bool) -> Frame {
+    Frame.new(
+        H2_KIND_CONTINUATION,
+        if end_headers { H2_FLAG_END_HEADERS } else { 0 },
+        stream_id,
+        block,
+    )
+}
+
+pub fn Frame.settings(entries: Vec<(u64, u64)>) -> Frame {
+    let payload: Vec<u8> = []
+    for pair in entries {
+        h2_push_be16(mut payload, pair.0)
+        h2_push_be32(mut payload, pair.1)
+    }
+    Frame.new(H2_KIND_SETTINGS, 0, 0, payload)
+}
+
+pub fn Frame.settings_ack() -> Frame {
+    Frame.new(H2_KIND_SETTINGS, H2_FLAG_ACK, 0, [])
+}
+
+pub fn Frame.window_update(stream_id: u64, increment: u64) -> Frame {
+    let payload: Vec<u8> = []
+    h2_push_be32(mut payload, increment & 2147483647)
+    Frame.new(H2_KIND_WINDOW_UPDATE, 0, stream_id, payload)
+}
+
+pub fn Frame.ping(payload: [u8; 8], ack: bool) -> Frame {
+    let bytes: Vec<u8> = []
+    let i: u64 = 0
+    while i < 8 {
+        bytes.push(payload[i])
+        i += 1
+    }
+    Frame.new(H2_KIND_PING, if ack { H2_FLAG_ACK } else { 0 }, 0, bytes)
+}
+
+pub fn Frame.rst_stream(stream_id: u64, code: u64) -> Frame {
+    let payload: Vec<u8> = []
+    h2_push_be32(mut payload, code)
+    Frame.new(H2_KIND_RST_STREAM, 0, stream_id, payload)
+}
+
+pub fn Frame.goaway(last_stream_id: u64, code: u64, debug: Vec<u8>) -> Frame {
+    let payload: Vec<u8> = []
+    h2_push_be32(mut payload, last_stream_id & 2147483647)
+    h2_push_be32(mut payload, code)
+    let i: u64 = 0
+    while i < debug.len() {
+        payload.push(debug[i])
+        i += 1
+    }
+    Frame.new(H2_KIND_GOAWAY, 0, 0, payload)
+}
+
+// Serializes the frame (header + payload) into `out`.
+pub fn Frame.write_to(f: Frame, mut out: Vec<u8>) {
+    f.header.write(mut out)
+    let i: u64 = 0
+    while i < f.payload.len() {
+        out.push(f.payload[i])
+        i += 1
+    }
+}
+

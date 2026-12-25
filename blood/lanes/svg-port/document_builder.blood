@@ -1,0 +1,291 @@
+namespace cruor_svg
+
+// The document builder: state accumulated while walking the XML tree once,
+// and the effect/bbox bookkeeping. Ported from crates/svg/src/document.rs
+// (`Builder`, `GroupBboxFrame`) and crates/svg/src/document/builder.rs.
+
+// One open group's descendant bounding-box accumulator.
+pub struct GroupBboxFrame {
+    // Running union of the transformed descendant points, if any.
+    pub bbox: Option<(f32, f32, f32, f32)>,
+    // False for groups without effects, where no bbox is ever needed.
+    pub active: bool,
+}
+
+// Single-pass builder over the XML arena.
+pub struct Builder {
+    pub defs: Map<str, u64>,
+    // Intrinsic viewport, used as the `<use>` viewport when a referenced
+    // `<symbol>` declares no size of its own (SVG 2 §5.2, §7.2).
+    pub viewport: (f32, f32),
+    pub rules: Vec<StyleRule>,
+    pub gradient_ids: Map<str, u32>,
+    pub pattern_ids: Map<str, u32>,
+    pub clip_ids: Map<str, u32>,
+    pub mask_ids: Map<str, u32>,
+    pub filter_ids: Map<str, u32>,
+    pub clip_paths: Vec<ClipPathSpec>,
+    pub masks: Vec<MaskSpec>,
+    pub filters: Vec<FilterSpec>,
+    pub limits: Limits,
+    // Caller-supplied font database for `<text>` metrics.
+    pub fonts: Option<FontDatabase>,
+    // Selector evaluations performed by the in-SVG stylesheet cascade.
+    pub selector_checks_used: u64,
+    // Path segments budget tracker.
+    pub segments_used: u64,
+    pub shapes: Vec<Shape>,
+    pub texts: Vec<TextSpec>,
+    pub use_stack: Vec<str>,
+    pub use_expansions: u64,
+    pub active_clips: Vec<EffectRef>,
+    pub active_masks: Vec<EffectRef>,
+    pub active_filter: Option<EffectRef>,
+    // Incremental `objectBoundingBox` accumulators for the open groups.
+    pub group_bbox_stack: Vec<GroupBboxFrame>,
+}
+
+// Resolves the element's own clip-path/mask/filter references into effect
+// refs. `group` selects group semantics for `objectBoundingBox` units.
+pub fn Builder.own_effects(
+    b: Builder,
+    style: Style,
+    transform: Transform,
+    bbox: Option<(f32, f32, f32, f32)>,
+    group: bool,
+) -> (Vec<EffectRef>, Vec<EffectRef>, Option<EffectRef>) {
+    let clips: Vec<EffectRef> = []
+    match style.clip_path {
+        .Some(id) => {
+            match b.clip_ids.get(id) {
+                .Some(index) => {
+                    let units = b.clip_paths[index.to_u64()].units
+                    let (resolved_units, resolved_transform, resolved_bbox) =
+                        effect_reference(units, transform, bbox, group)
+                    clips.push(EffectRef {
+                        index,
+                        units: resolved_units,
+                        bbox: resolved_bbox,
+                        transform: resolved_transform,
+                    })
+                }
+                .None => {}
+            }
+        }
+        .None => {}
+    }
+    let masks: Vec<EffectRef> = []
+    match style.mask {
+        .Some(id) => {
+            match b.mask_ids.get(id) {
+                .Some(index) => {
+                    let units = b.masks[index.to_u64()].mask_units
+                    let (resolved_units, resolved_transform, resolved_bbox) =
+                        effect_reference(units, transform, bbox, group)
+                    masks.push(EffectRef {
+                        index,
+                        units: resolved_units,
+                        bbox: resolved_bbox,
+                        transform: resolved_transform,
+                    })
+                }
+                .None => {}
+            }
+        }
+        .None => {}
+    }
+    let filter: Option<EffectRef> = .None
+    match style.filter {
+        .Some(id) => {
+            match b.filter_ids.get(id) {
+                .Some(index) => {
+                    let units = b.filters[index.to_u64()].filter_units
+                    let (resolved_units, resolved_transform, resolved_bbox) =
+                        effect_reference(units, transform, bbox, group)
+                    filter = .Some(EffectRef {
+                        index,
+                        units: resolved_units,
+                        bbox: resolved_bbox,
+                        transform: resolved_transform,
+                    })
+                }
+                .None => {}
+            }
+        }
+        .None => {}
+    }
+    (clips, masks, filter)
+}
+
+fn effect_reference(
+    units: Units,
+    transform: Transform,
+    bbox: Option<(f32, f32, f32, f32)>,
+    group: bool,
+) -> (Units, Transform, (f32, f32, f32, f32)) {
+    if group && units == Units.ObjectBoundingBox {
+        (units, Transform.IDENTITY, (0.0, 0.0, 0.0, 0.0))
+    } else {
+        let resolved_bbox = match bbox {
+            .Some(value) => value,
+            .None => (0.0, 0.0, 0.0, 0.0),
+        }
+        (units, transform, resolved_bbox)
+    }
+}
+
+pub fn Builder.push_effects(
+    mut b: Builder,
+    clips: Vec<EffectRef>,
+    masks: Vec<EffectRef>,
+    filter: Option<EffectRef>,
+) -> (u64, u64, Option<EffectRef>) {
+    let previous = (b.active_clips.len(), b.active_masks.len(), b.active_filter)
+    for i in 0..clips.len() {
+        b.active_clips.push(clips[i])
+    }
+    for i in 0..masks.len() {
+        b.active_masks.push(masks[i])
+    }
+    match filter {
+        .Some(filter_ref) => b.active_filter = .Some(filter_ref),
+        .None => {}
+    }
+    previous
+}
+
+pub fn Builder.pop_effects(mut b: Builder, previous: (u64, u64, Option<EffectRef>)) {
+    b.active_clips.truncate(previous.0)
+    b.active_masks.truncate(previous.1)
+    b.active_filter = previous.2
+}
+
+// Folds the most recently emitted shape into every open group's running bbox.
+pub fn Builder.record_shape_bbox(mut b: Builder) {
+    let any_active = false
+    for i in 0..b.group_bbox_stack.len() {
+        if b.group_bbox_stack[i].active {
+            any_active = true
+        }
+    }
+    if !any_active {
+        return
+    }
+    if b.shapes.len() == 0 {
+        return
+    }
+    let shape_index = b.shapes.len() - 1
+    let min_x = f32_infinity()
+    let min_y = f32_infinity()
+    let max_x = f32_neg_infinity()
+    let max_y = f32_neg_infinity()
+    for subpath in b.shapes[shape_index].subpaths.clone() {
+        for point in subpath.points {
+            if point.0.is_finite() && point.1.is_finite() {
+                min_x = f32_min(min_x, point.0)
+                min_y = f32_min(min_y, point.1)
+                max_x = f32_max(max_x, point.0)
+                max_y = f32_max(max_y, point.1)
+            }
+        }
+    }
+    if !min_x.is_finite() || !min_y.is_finite() {
+        return
+    }
+    for frame_index in 0..b.group_bbox_stack.len() {
+        if !b.group_bbox_stack[frame_index].active {
+            continue
+        }
+        match b.group_bbox_stack[frame_index].bbox {
+            .None => b.group_bbox_stack[frame_index].bbox =
+                .Some((min_x, min_y, max_x - min_x, max_y - min_y)),
+            .Some(region) => {
+                let (x, y, w, h) = region
+                b.group_bbox_stack[frame_index].bbox = .Some((
+                    f32_min(x, min_x),
+                    f32_min(y, min_y),
+                    f32_max(x + w, max_x) - f32_min(x, min_x),
+                    f32_max(y + h, max_y) - f32_min(y, min_y),
+                ))
+            }
+        }
+    }
+}
+
+// Copies the group's descendant bbox into its `objectBoundingBox` effect refs.
+pub fn Builder.apply_group_bbox(
+    mut b: Builder,
+    start: u64,
+    clips: Vec<EffectRef>,
+    masks: Vec<EffectRef>,
+    filter: Option<EffectRef>,
+    bbox: Option<(f32, f32, f32, f32)>,
+) {
+    if clips.len() == 0 && masks.len() == 0 && filter is .None {
+        return
+    }
+    let resolved: Option<(f32, f32, f32, f32)> = match bbox {
+        .Some(value) => .Some(value),
+        .None => computed_group_bbox(b, start),
+    }
+    let region = match resolved {
+        .Some(region) => region,
+        .None => return,
+    }
+    for shape_index in start..b.shapes.len() {
+        for effect_index in 0..b.shapes[shape_index].clip.len() {
+            for reference_index in 0..clips.len() {
+                if effect_refs_match(clips[reference_index], b.shapes[shape_index].clip[effect_index]) {
+                    b.shapes[shape_index].clip[effect_index].bbox = region
+                }
+            }
+        }
+        for effect_index in 0..b.shapes[shape_index].mask.len() {
+            for reference_index in 0..masks.len() {
+                if effect_refs_match(masks[reference_index], b.shapes[shape_index].mask[effect_index]) {
+                    b.shapes[shape_index].mask[effect_index].bbox = region
+                }
+            }
+        }
+        let existing = b.shapes[shape_index].filter
+        match (filter, existing) {
+            (.Some(reference), .Some(effect)) => {
+                if effect_refs_match(reference, effect) {
+                    b.shapes[shape_index].filter = .Some(EffectRef {
+                        bbox: region,
+                        ..effect
+                    })
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+fn effect_refs_match(a: EffectRef, b: EffectRef) -> bool {
+    a.index == b.index && a.transform == b.transform
+}
+
+fn computed_group_bbox(b: Builder, start: u64) -> Option<(f32, f32, f32, f32)> {
+    let min_x = f32_infinity()
+    let min_y = f32_infinity()
+    let max_x = f32_neg_infinity()
+    let max_y = f32_neg_infinity()
+    for shape_index in start..b.shapes.len() {
+        for subpath in b.shapes[shape_index].subpaths.clone() {
+            for point in subpath.points {
+                if point.0.is_finite() && point.1.is_finite() {
+                    min_x = f32_min(min_x, point.0)
+                    min_y = f32_min(min_y, point.1)
+                    max_x = f32_max(max_x, point.0)
+                    max_y = f32_max(max_y, point.1)
+                }
+            }
+        }
+    }
+    if min_x.is_finite() && min_y.is_finite() {
+        .Some((min_x, min_y, f32_max(max_x - min_x, 0.0), f32_max(max_y - min_y, 0.0)))
+    } else {
+        .None
+    }
+}

@@ -1,0 +1,378 @@
+namespace cruor_svg
+
+// Filter pixel operations: straight-alpha conversion, compositing, blending,
+// colour matrices, box blur and offset. Ported from
+// crates/svg/src/raster/filter.rs.
+
+// Reads one straight RGBA pixel as premultiplied floats.
+pub fn premultiply(pixels: Vec<u8>, offset: u64) -> [f32; 4] {
+    let alpha = pixels[offset + 3].to_f32() / 255.0
+    [
+        pixels[offset].to_f32() / 255.0 * alpha,
+        pixels[offset + 1].to_f32() / 255.0 * alpha,
+        pixels[offset + 2].to_f32() / 255.0 * alpha,
+        alpha,
+    ]
+}
+
+pub fn unpremultiply(premultiplied: [f32; 4]) -> [u8; 4] {
+    let alpha = f32_clamp(premultiplied[3], 0.0, 1.0)
+    if alpha <= 0.0 {
+        return [0, 0, 0, 0]
+    }
+    [
+        round_clamp_u8(f32_clamp(premultiplied[0], 0.0, 1.0) / alpha * 255.0),
+        round_clamp_u8(f32_clamp(premultiplied[1], 0.0, 1.0) / alpha * 255.0),
+        round_clamp_u8(f32_clamp(premultiplied[2], 0.0, 1.0) / alpha * 255.0),
+        round_clamp_u8(alpha * 255.0),
+    ]
+}
+
+pub fn composite_over(src: Vec<u8>, dst: Vec<u8>) -> Vec<u8> {
+    let out: Vec<u8> = Vec.filled(src.len(), 0u8)
+    for index in 0..src.len() / 4 {
+        let offset = index * 4
+        let s = premultiply(src, offset)
+        let d = premultiply(dst, offset)
+        let alpha = s[3] + d[3] * (1.0 - s[3])
+        let result: [f32; 4] = [0.0; 4]
+        for channel in 0..3 {
+            result[channel] = s[channel] + d[channel] * (1.0 - s[3])
+        }
+        result[3] = alpha
+        let pixel = unpremultiply(result)
+        for channel in 0..4 {
+            out[offset + channel] = pixel[channel]
+        }
+    }
+    out
+}
+
+pub fn composite_images_ext(
+    src: Vec<u8>,
+    dst: Vec<u8>,
+    operator: CompositeOperator,
+) -> Vec<u8> {
+    let out: Vec<u8> = Vec.filled(src.len(), 0u8)
+    for index in 0..src.len() / 4 {
+        let offset = index * 4
+        let s = premultiply(src, offset)
+        let d = premultiply(dst, offset)
+        let alpha: f32 = match operator {
+            .Over => s[3] + d[3] * (1.0 - s[3]),
+            .In => s[3] * d[3],
+            .Out => s[3] * (1.0 - d[3]),
+            .Atop => d[3],
+            .Arithmetic(k) => k[0] * s[3] * d[3] + k[1] * s[3] + k[2] * d[3] + k[3],
+        }
+        let alpha = f32_clamp(alpha, 0.0, 1.0)
+        let result: [f32; 4] = [0.0; 4]
+        match operator {
+            .Over => {
+                for channel in 0..3 {
+                    result[channel] = s[channel] + d[channel] * (1.0 - s[3])
+                }
+            }
+            .In => {
+                for channel in 0..3 {
+                    result[channel] = s[channel] * d[3]
+                }
+            }
+            .Out => {
+                for channel in 0..3 {
+                    result[channel] = s[channel] * (1.0 - d[3])
+                }
+            }
+            .Atop => {
+                for channel in 0..3 {
+                    result[channel] = s[channel] * d[3] + d[channel] * (1.0 - s[3])
+                }
+            }
+            .Arithmetic(k) => {
+                for channel in 0..3 {
+                    result[channel] = k[0] * s[channel] * d[channel]
+                        + k[1] * s[channel]
+                        + k[2] * d[channel]
+                        + k[3]
+                }
+            }
+        }
+        result[3] = alpha
+        let pixel = unpremultiply(result)
+        for channel in 0..4 {
+            out[offset + channel] = pixel[channel]
+        }
+    }
+    out
+}
+
+pub fn blend_images(src: Vec<u8>, dst: Vec<u8>, mode: BlendMode) -> Vec<u8> {
+    let out: Vec<u8> = Vec.filled(src.len(), 0u8)
+    for index in 0..src.len() / 4 {
+        let offset = index * 4
+        let s = premultiply(src, offset)
+        let d = premultiply(dst, offset)
+        let alpha = s[3] + d[3] * (1.0 - s[3])
+        let result: [f32; 4] = [0.0; 4]
+        for channel in 0..3 {
+            let src_channel = if s[3] > 0.0 { s[channel] / s[3] } else { 0.0 }
+            let dst_channel = if d[3] > 0.0 { d[channel] / d[3] } else { 0.0 }
+            let blended = match mode {
+                .Normal => src_channel,
+                .Multiply => src_channel * dst_channel,
+                .Screen => src_channel + dst_channel - src_channel * dst_channel,
+                .Darken => f32_min(src_channel, dst_channel),
+                .Lighten => f32_max(src_channel, dst_channel),
+            }
+            // CSS compositing formula for feBlend.
+            result[channel] =
+                (1.0 - d[3]) * s[channel] + (1.0 - s[3]) * d[channel] + s[3] * d[3] * blended
+        }
+        result[3] = alpha
+        let pixel = unpremultiply(result)
+        for channel in 0..4 {
+            out[offset + channel] = pixel[channel]
+        }
+    }
+    out
+}
+
+fn saturate_matrix(s: f32) -> [f32; 20] {
+    [
+        0.213 + 0.787 * s,
+        0.715 - 0.715 * s,
+        0.072 - 0.072 * s,
+        0.0,
+        0.0,
+        0.213 - 0.213 * s,
+        0.715 + 0.285 * s,
+        0.072 - 0.072 * s,
+        0.0,
+        0.0,
+        0.213 - 0.213 * s,
+        0.715 - 0.715 * s,
+        0.072 + 0.928 * s,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        1.0,
+        0.0,
+    ]
+}
+
+fn hue_matrix(angle_deg: f32) -> [f32; 20] {
+    let angle = to_radians(angle_deg)
+    let cos = cos_f32(angle)
+    let sin = sin_f32(angle)
+    [
+        0.213 + cos * 0.787 - sin * 0.213,
+        0.715 - cos * 0.715 - sin * 0.715,
+        0.072 - cos * 0.072 + sin * 0.928,
+        0.0,
+        0.0,
+        0.213 - cos * 0.213 + sin * 0.143,
+        0.715 + cos * 0.285 + sin * 0.140,
+        0.072 - cos * 0.072 - sin * 0.283,
+        0.0,
+        0.0,
+        0.213 - cos * 0.213 - sin * 0.787,
+        0.715 - cos * 0.715 + sin * 0.715,
+        0.072 + cos * 0.928 + sin * 0.072,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        1.0,
+        0.0,
+    ]
+}
+
+pub fn apply_color_matrix(pixels: Vec<u8>, kind: ColorMatrixKind) -> Vec<u8> {
+    let matrix: Vec<f32> = match kind {
+        .Matrix(values) => {
+            let out: Vec<f32> = []
+            for i in 0..20 {
+                out.push(values[i])
+            }
+            out
+        }
+        .Saturate(value) => {
+            let values = saturate_matrix(value)
+            let out: Vec<f32> = []
+            for i in 0..20 {
+                out.push(values[i])
+            }
+            out
+        }
+        .HueRotate(angle) => {
+            let values = hue_matrix(angle)
+            let out: Vec<f32> = []
+            for i in 0..20 {
+                out.push(values[i])
+            }
+            out
+        }
+        .LuminanceToAlpha => {
+            let out: Vec<f32> = [
+                0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0,
+                0.2126, 0.7152, 0.0722, 0.0,
+            ]
+            out
+        }
+    }
+    let out: Vec<u8> = Vec.filled(pixels.len(), 0u8)
+    for index in 0..pixels.len() / 4 {
+        let offset = index * 4
+        let r = pixels[offset].to_f32() / 255.0
+        let g = pixels[offset + 1].to_f32() / 255.0
+        let b = pixels[offset + 2].to_f32() / 255.0
+        let a = pixels[offset + 3].to_f32() / 255.0
+        let channels: [f32; 5] = [r, g, b, a, 1.0]
+        for row in 0..4 {
+            let item = row * 5
+            channels[row] = f32_clamp(
+                matrix[item] * r
+                    + matrix[item + 1] * g
+                    + matrix[item + 2] * b
+                    + matrix[item + 3] * a
+                    + matrix[item + 4],
+                0.0,
+                1.0,
+            )
+        }
+        let is_luminance = match kind {
+            .LuminanceToAlpha => true,
+            _ => false,
+        }
+        if is_luminance {
+            let luminance = 0.2126 * r + 0.7152 * g + 0.0722 * b
+            channels = [0.0, 0.0, 0.0, luminance, 1.0]
+        }
+        out[offset] = round_clamp_u8(channels[0] * 255.0)
+        out[offset + 1] = round_clamp_u8(channels[1] * 255.0)
+        out[offset + 2] = round_clamp_u8(channels[2] * 255.0)
+        out[offset + 3] = round_clamp_u8(channels[3] * 255.0)
+    }
+    out
+}
+
+// Deterministic separable box blur (3 passes ~ Gaussian) on straight RGBA.
+pub fn box_blur(mut pixels: Vec<u8>, width: u64, height: u64, sigma: f32) {
+    if width == 0 || height == 0 || !sigma.is_finite() || sigma <= 0.0 {
+        return
+    }
+    // Three separable box passes (H+V each) approximate a Gaussian; pick the
+    // radius whose accumulated variance matches sigma^2.
+    let radius = f32_round((sqrt_f32(1.0 + 2.0 * sigma * sigma) - 1.0) * 0.5).to_u64()
+    let radius = min_u64(max_u64(radius, 1), MAX_BLUR_RADIUS.to_u64())
+    let area = sat_mul(width, height)
+    // Anti-DoS: cap the per-pass sample budget by shrinking radius on big layers.
+    let budget = 64_000_000u64
+    let per_pass = area * radius * 2
+    let capped_radius = if per_pass == 0 {
+        return
+    } else if per_pass > budget {
+        max_u64(budget / (area * 2), 1).to_u32()
+    } else {
+        radius.to_u32()
+    }
+    for _ in 0..3 {
+        blur_pass(mut pixels, width, height, capped_radius, true)
+        blur_pass(mut pixels, width, height, capped_radius, false)
+    }
+}
+
+fn clamp_index(index: i64, length: u64) -> u64 {
+    if index < 0 {
+        0
+    } else if index >= length.to_i64() {
+        length - 1
+    } else {
+        index.to_u64()
+    }
+}
+
+fn blur_pass(mut pixels: Vec<u8>, width: u64, height: u64, radius: u32, horizontal: bool) {
+    if radius == 0 {
+        return
+    }
+    let temp = pixels.clone()
+    let length = if horizontal { width } else { height }
+    let lines = if horizontal { height } else { width }
+    let radius = radius.to_i64()
+    let window = (2 * radius + 1).to_u32()
+    for line in 0..lines {
+        let accum: [u32; 4] = [0; 4]
+        // Seed the window for the first pixel (edge-clamped).
+        let offset = 0 - radius
+        while offset <= radius {
+            let index = clamp_index(offset, length)
+            let (x, y) = if horizontal { (index, line) } else { (line, index) }
+            let pixel = (y * width + x) * 4
+            for channel in 0..4 {
+                accum[channel] += pixels[pixel + channel].to_u32()
+            }
+            offset += 1
+        }
+        for offset in 0..length {
+            let (x, y) = if horizontal { (offset, line) } else { (line, offset) }
+            let pixel = (y * width + x) * 4
+            for channel in 0..4 {
+                // Round to nearest: three passes each way would otherwise
+                // truncate up to six times and bias blurred layers darker.
+                temp[pixel + channel] = ((accum[channel] + window / 2) / window).to_u8()
+            }
+            let remove = clamp_index(offset.to_i64() - radius, length)
+            let add = clamp_index(offset.to_i64() + radius + 1, length)
+            let (rx, ry) = if horizontal { (remove, line) } else { (line, remove) }
+            let (ax, ay) = if horizontal { (add, line) } else { (line, add) }
+            let remove_pixel = (ry * width + rx) * 4
+            let add_pixel = (ay * width + ax) * 4
+            for channel in 0..4 {
+                accum[channel] = sat_sub(
+                    accum[channel].to_u64() + pixels[add_pixel + channel].to_u64(),
+                    pixels[remove_pixel + channel].to_u64(),
+                )
+                .to_u32()
+            }
+        }
+    }
+    for i in 0..pixels.len() {
+        pixels[i] = temp[i]
+    }
+}
+
+fn abs_i64(v: i64) -> u64 {
+    if v < 0 { (0 - v).to_u64() } else { v.to_u64() }
+}
+
+pub fn offset_pixels(mut pixels: Vec<u8>, width: u64, height: u64, dx: i64, dy: i64) {
+    // A shift at least as large as the layer moves every pixel off-canvas.
+    if abs_i64(dx) >= width || abs_i64(dy) >= height {
+        for i in 0..pixels.len() {
+            pixels[i] = 0
+        }
+        return
+    }
+    let source = pixels.clone()
+    for i in 0..pixels.len() {
+        pixels[i] = 0
+    }
+    for y in 0..height.to_i64() {
+        for x in 0..width.to_i64() {
+            let sx = x - dx
+            let sy = y - dy
+            if sx < 0 || sy < 0 || sx >= width.to_i64() || sy >= height.to_i64() {
+                continue
+            }
+            let source_index = (sy.to_u64() * width + sx.to_u64()) * 4
+            let target_index = (y.to_u64() * width + x.to_u64()) * 4
+            for channel in 0..4 {
+                pixels[target_index + channel] = source[source_index + channel]
+            }
+        }
+    }
+}

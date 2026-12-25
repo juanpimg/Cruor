@@ -1,0 +1,252 @@
+namespace cruor
+
+// PNG decoder (ISO/IEC 15948): colour types 0/2/3/4/6, bit depths 1/2/4/8,
+// all five row filters, Adam7 interlacing and tRNS transparency. 16-bit
+// samples are out of scope.
+
+const ADAM7_X0: [u64; 7] = [0, 4, 0, 2, 0, 1, 0]
+const ADAM7_Y0: [u64; 7] = [0, 0, 4, 0, 2, 0, 1]
+const ADAM7_DX: [u64; 7] = [8, 8, 4, 4, 2, 2, 1]
+const ADAM7_DY: [u64; 7] = [8, 8, 8, 4, 4, 2, 2]
+
+priv fn decode_png(data: [u8]) -> Image fails { Bad } {
+    let pos: u64 = 8
+    let width: u64 = 0
+    let height: u64 = 0
+    let depth: u64 = 0
+    let color: u64 = 0
+    let interlace: u64 = 0
+    let have_ihdr = false
+    let palette = Vec.new<u8>()
+    let trns = Vec.new<u8>()
+    let idat = std.bytes.Bytes.new()
+    let done = false
+    while pos < data.len() && !done {
+        if pos + 12 > data.len() { fail Bad { at: pos } }
+        let len = be_u32(data, pos)?.to_u64()
+        if len > data.len() || pos + 12 + len > data.len() { fail Bad { at: pos } }
+        if !chunk_crc_ok(data, pos, len) { fail Bad { at: pos } }
+        let kind = pos + 4
+        if tag_is(data, kind, b"IHDR") {
+            if have_ihdr || len != 13 { fail Bad { at: pos } }
+            width = be_u32(data, pos + 8)?.to_u64()
+            height = be_u32(data, pos + 12)?.to_u64()
+            depth = data[pos + 16].to_u64()
+            color = data[pos + 17].to_u64()
+            if data[pos + 18] != 0 || data[pos + 19] != 0 || data[pos + 20] > 1 { fail Bad { at: pos } }
+            interlace = data[pos + 20].to_u64()
+            have_ihdr = true
+        } else if tag_is(data, kind, b"PLTE") {
+            if len % 3 != 0 || len == 0 { fail Bad { at: pos } }
+            let i: u64 = 0
+            while i < len {
+                palette.push(data[pos + 8 + i])
+                i += 1
+            }
+        } else if tag_is(data, kind, b"tRNS") {
+            let i: u64 = 0
+            while i < len {
+                trns.push(data[pos + 8 + i])
+                i += 1
+            }
+        } else if tag_is(data, kind, b"IDAT") {
+            if !have_ihdr { fail Bad { at: pos } }
+            idat.push_bytes(data[pos + 8..pos + 8 + len])
+        } else if tag_is(data, kind, b"IEND") {
+            done = true
+        }
+        pos += 12 + len
+    }
+    if !have_ihdr || width == 0 || height == 0 { fail Bad { at: 0 } }
+    if !valid_depth(color, depth) { fail Bad { at: 0 } }
+    if width * height > MAX_PIXELS { fail Bad { at: 0 } }
+    if color == 3 && palette.len() == 0 { fail Bad { at: 0 } }
+    let channels = channels_of(color)
+    let bpp = if channels * depth >= 8 { channels * depth / 8 } else { 1 }
+    let expected: u64 = 0
+    if interlace == 0 {
+        expected = height * (row_bytes(width, channels, depth) + 1)
+    } else {
+        let pass: u64 = 0
+        while pass < 7 {
+            let pw = pass_size(width, ADAM7_X0[pass], ADAM7_DX[pass])
+            let ph = pass_size(height, ADAM7_Y0[pass], ADAM7_DY[pass])
+            if pw > 0 && ph > 0 { expected += ph * (row_bytes(pw, channels, depth) + 1) }
+            pass += 1
+        }
+    }
+    let opts = std.compress.deflate.Options.default()
+    opts.max_out = expected + 16
+    opts.size_hint = expected
+    let raw: Vec<u8> = std.compress.deflate.inflate_zlib(idat.view_of(), opts) ?? []
+    if raw.len() != expected { fail Bad { at: 0 } }
+    let out = zero_rgba(width, height)
+    if interlace == 0 {
+        unfilter(mut raw, 0, height, row_bytes(width, channels, depth), bpp)
+        expand(mut out, raw, 0, width, width, height, 0, 0, 1, 1, depth, color, palette.view_of(), trns.view_of())?
+    } else {
+        let at: u64 = 0
+        let pass: u64 = 0
+        while pass < 7 {
+            let pw = pass_size(width, ADAM7_X0[pass], ADAM7_DX[pass])
+            let ph = pass_size(height, ADAM7_Y0[pass], ADAM7_DY[pass])
+            if pw > 0 && ph > 0 {
+                let stride = row_bytes(pw, channels, depth)
+                unfilter(mut raw, at, ph, stride, bpp)
+                expand(mut out, raw, at, width, pw, ph, ADAM7_X0[pass], ADAM7_Y0[pass], ADAM7_DX[pass], ADAM7_DY[pass], depth, color, palette.view_of(), trns.view_of())?
+                at += ph * (stride + 1)
+            }
+            pass += 1
+        }
+    }
+    Image { width, height, pixels: out }
+}
+
+priv fn channels_of(color: u64) -> u64 {
+    if color == 2 { 3 } else if color == 4 { 2 } else if color == 6 { 4 } else { 1 }
+}
+
+priv fn valid_depth(color: u64, depth: u64) -> bool {
+    if color == 0 || color == 3 {
+        depth == 1 || depth == 2 || depth == 4 || depth == 8
+    } else {
+        depth == 8 && (color == 2 || color == 4 || color == 6)
+    }
+}
+
+priv fn row_bytes(width: u64, channels: u64, depth: u64) -> u64 {
+    (width * channels * depth + 7) / 8
+}
+
+priv fn pass_size(full: u64, start: u64, step: u64) -> u64 {
+    if full <= start { 0 } else { (full - start + step - 1) / step }
+}
+
+priv fn tag_is(d: [u8], at: u64, tag: [u8]) -> bool {
+    d[at] == tag[0] && d[at + 1] == tag[1] && d[at + 2] == tag[2] && d[at + 3] == tag[3]
+}
+
+priv fn chunk_crc_ok(d: [u8], pos: u64, len: u64) -> bool {
+    let want = be_u32(d, pos + 8 + len) ?? 0
+    std.hash.crc32(d[pos + 4..pos + 8 + len]) == want
+}
+
+// Reverses the per-row filters in place: raw[start..] holds `rows` scanlines
+// of one filter byte plus `stride` bytes each.
+priv fn unfilter(mut raw: Vec<u8>, start: u64, rows: u64, stride: u64, bpp: u64) {
+    let y: u64 = 0
+    while y < rows {
+        let base = start + y * (stride + 1)
+        let filter = raw[base]
+        let x: u64 = 0
+        while x < stride {
+            let i = base + 1 + x
+            let a: u8 = if x >= bpp { raw[i - bpp] } else { 0 }
+            let b: u8 = if y > 0 { raw[i - stride - 1] } else { 0 }
+            let c: u8 = if y > 0 && x >= bpp { raw[i - stride - 1 - bpp] } else { 0 }
+            raw[i] = recon(raw[i], a, b, c, filter)
+            x += 1
+        }
+        y += 1
+    }
+}
+
+priv fn recon(x: u8, a: u8, b: u8, c: u8, filter: u8) -> u8 {
+    let v: u64 = 0
+    if filter == 0 {
+        v = x.to_u64()
+    } else if filter == 1 {
+        v = x.to_u64() + a.to_u64()
+    } else if filter == 2 {
+        v = x.to_u64() + b.to_u64()
+    } else if filter == 3 {
+        v = x.to_u64() + (a.to_u64() + b.to_u64()) / 2
+    } else {
+        v = x.to_u64() + paeth(a, b, c).to_u64()
+    }
+    (v & 255).to_u8()
+}
+
+priv fn paeth(a: u8, b: u8, c: u8) -> u8 {
+    let ai = a.to_i64()
+    let bi = b.to_i64()
+    let ci = c.to_i64()
+    let p = ai + bi - ci
+    let pa = abs_i64(p - ai)
+    let pb = abs_i64(p - bi)
+    let pc = abs_i64(p - ci)
+    if pa <= pb && pa <= pc { a } else if pb <= pc { b } else { c }
+}
+
+priv fn abs_i64(v: i64) -> i64 {
+    if v < 0 { -v } else { v }
+}
+
+// Expands one (interlaced or not) set of unfiltered rows into `out`, an
+// RGBA8 image of width `ow`, placing pass pixel (x, y) at
+// (x0 + x * dx, y0 + y * dy).
+priv fn expand(mut out: Vec<u8>, raw: [u8], start: u64, ow: u64, pw: u64, ph: u64, x0: u64, y0: u64, dx: u64, dy: u64, depth: u64, color: u64, palette: [u8], trns: [u8]) -> u64 fails { Bad } {
+    let channels = channels_of(color)
+    let stride = row_bytes(pw, channels, depth)
+    let y: u64 = 0
+    while y < ph {
+        let base = start + y * (stride + 1) + 1
+        let x: u64 = 0
+        while x < pw {
+            let col = pixel_at(raw, base, x, depth, color, palette, trns)?
+            let oi = ((y0 + y * dy) * ow + x0 + x * dx) * 4
+            out[oi] = col.r
+            out[oi + 1] = col.g
+            out[oi + 2] = col.b
+            out[oi + 3] = col.a
+            x += 1
+        }
+        y += 1
+    }
+    0
+}
+
+priv fn pixel_at(d: [u8], base: u64, x: u64, depth: u64, color: u64, palette: [u8], trns: [u8]) -> Color fails { Bad } {
+    if color == 3 {
+        let idx = sample(d, base, x, depth)
+        let at = idx * 3
+        if at + 2 >= palette.len() { fail Bad { at: base + x } }
+        let a: u8 = 255
+        if idx < trns.len() { a = trns[idx] }
+        Color { r: palette[at], g: palette[at + 1], b: palette[at + 2], a }
+    } else if color == 0 {
+        let v = sample(d, base, x, depth)
+        let g = scale_gray(v, depth)
+        let a: u8 = 255
+        if trns.len() >= 2 && v == trns[1].to_u64() { a = 0 }
+        Color { r: g, g: g, b: g, a }
+    } else if color == 2 {
+        let r = d[base + x * 3]
+        let g = d[base + x * 3 + 1]
+        let b = d[base + x * 3 + 2]
+        let a: u8 = 255
+        if trns.len() >= 6 && r == trns[1] && g == trns[3] && b == trns[5] { a = 0 }
+        Color { r, g, b, a }
+    } else if color == 4 {
+        let g = d[base + x * 2]
+        let a = d[base + x * 2 + 1]
+        Color { r: g, g: g, b: g, a }
+    } else {
+        Color { r: d[base + x * 4], g: d[base + x * 4 + 1], b: d[base + x * 4 + 2], a: d[base + x * 4 + 3] }
+    }
+}
+
+priv fn sample(d: [u8], base: u64, i: u64, depth: u64) -> u64 {
+    if depth == 8 {
+        d[base + i].to_u64()
+    } else {
+        let bit = i * depth
+        let byte = d[base + bit / 8]
+        let shift = 8 - depth - bit % 8
+        (byte.to_u64() >> shift) & ((1u64 << depth) - 1)
+    }
+}
+
+priv fn scale_gray(v: u64, depth: u64) -> u8 {
+    if depth == 8 { v.to_u8() } else if depth == 4 { (v * 17).to_u8() } else if depth == 2 { (v * 85).to_u8() } else { (v * 255).to_u8() }
+}

@@ -1,0 +1,343 @@
+namespace cruor_svg
+
+// Shape flattening: rect/circle/ellipse/line/polyline/polygon/path into
+// root-user-space sub-paths, and pushing one painted shape. Ported from
+// crates/svg/src/document/shapes.rs.
+
+pub fn Builder.push_shape(
+    mut b: Builder,
+    t: XmlDoc,
+    element: u64,
+    name: str,
+    transform: Transform,
+    style: Style,
+    opacity: f32,
+) fails { SvgError } {
+    let limits = b.limits
+    let subpaths: Vec<SubPath> = []
+    if name == "rect" {
+        subpaths.push(rect_subpath(t, element))
+    } else if name == "circle" {
+        subpaths.push(ellipse_subpath(t, element, true))
+    } else if name == "ellipse" {
+        subpaths.push(ellipse_subpath(t, element, false))
+    } else if name == "line" {
+        subpaths.push(line_subpath(t, element))
+    } else if name == "polyline" {
+        subpaths.push(polyline_subpath(t, element, false, limits, mut b.segments_used)?)
+    } else if name == "polygon" {
+        subpaths.push(polyline_subpath(t, element, true, limits, mut b.segments_used)?)
+    } else if name == "path" {
+        match t.attribute(element, "d") {
+            .Some(data) => subpaths = parse_path_data(data, limits, mut b.segments_used)?,
+            .None => {}
+        }
+    } else {
+        return
+    }
+    if !(name == "path" || name == "polyline" || name == "polygon") {
+        // Basic shapes have a handful of points each, but thousands still
+        // count against the document-wide budget.
+        let points = 0
+        for i in 0..subpaths.len() {
+            points += subpaths[i].points.len()
+        }
+        b.segments_used = sat_add(b.segments_used, points)
+        if b.segments_used > limits.max_path_segments {
+            fail SvgError.Limit("document exceeds the flattened segment budget")
+        }
+    }
+    let kept: Vec<SubPath> = []
+    for i in 0..subpaths.len() {
+        if subpaths[i].points.len() >= 2 {
+            kept.push(subpaths[i].clone())
+        }
+    }
+    let subpaths = kept
+    if subpaths.len() == 0 {
+        return
+    }
+    // Local (pre-transform) bounding box for `objectBoundingBox` gradients.
+    let min_x = f32_infinity()
+    let min_y = f32_infinity()
+    let max_x = f32_neg_infinity()
+    let max_y = f32_neg_infinity()
+    for i in 0..subpaths.len() {
+        for j in 0..subpaths[i].points.len() {
+            let point = subpaths[i].points[j]
+            if !point.0.is_finite() || !point.1.is_finite() {
+                continue
+            }
+            min_x = f32_min(min_x, point.0)
+            min_y = f32_min(min_y, point.1)
+            max_x = f32_max(max_x, point.0)
+            max_y = f32_max(max_y, point.1)
+        }
+    }
+    let bbox: (f32, f32, f32, f32) = if min_x.is_finite() && min_y.is_finite() {
+        (min_x, min_y, f32_max(max_x - min_x, 0.0), f32_max(max_y - min_y, 0.0))
+    } else {
+        (0.0, 0.0, 0.0, 0.0)
+    }
+    let determinant = transform.a * transform.d - transform.b * transform.c
+    if !determinant.is_finite() {
+        return
+    }
+    let scale = sqrt_f32(f32_abs(determinant))
+    for i in 0..subpaths.len() {
+        for j in 0..subpaths[i].points.len() {
+            let point = subpaths[i].points[j]
+            let (x, y) = transform.apply(point.0, point.1)
+            subpaths[i].points[j] = (x, y)
+        }
+        let finite: Vec<(f32, f32)> = []
+        for j in 0..subpaths[i].points.len() {
+            let point = subpaths[i].points[j]
+            if point.0.is_finite() && point.1.is_finite() {
+                finite.push(point)
+            }
+        }
+        subpaths[i].points = finite
+    }
+    let kept2: Vec<SubPath> = []
+    for i in 0..subpaths.len() {
+        if subpaths[i].points.len() >= 2 {
+            kept2.push(subpaths[i].clone())
+        }
+    }
+    let subpaths = kept2
+    if subpaths.len() == 0 || !scale.is_finite() {
+        return
+    }
+    let (own_clips, own_masks, own_filter) =
+        b.own_effects(style, transform, .Some(bbox), false)
+    let clips = b.active_clips.clone()
+    for i in 0..own_clips.len() {
+        clips.push(own_clips[i])
+    }
+    clips.truncate(MAX_EFFECT_SHAPES)
+    let masks = b.active_masks.clone()
+    for i in 0..own_masks.len() {
+        masks.push(own_masks[i])
+    }
+    masks.truncate(MAX_EFFECT_SHAPES)
+    let filter: Option<EffectRef> = match own_filter {
+        .Some(effect) => .Some(effect),
+        .None => b.active_filter,
+    }
+    b.shapes.push(Shape {
+        subpaths,
+        fill: style.fill,
+        fill_opacity: style.fill_opacity,
+        stroke: style.stroke,
+        stroke_opacity: style.stroke_opacity,
+        stroke_width: style.stroke_width * scale,
+        linecap: style.linecap,
+        linejoin: style.linejoin,
+        miter_limit: style.miter_limit,
+        fill_rule: style.fill_rule,
+        opacity: f32_clamp(opacity, 0.0, 1.0),
+        transform,
+        bbox,
+        clip: clips,
+        mask: masks,
+        filter,
+    })
+    b.record_shape_bbox()
+}
+
+// Builds a rounded rect sub-path directly (no serialize/re-parse).
+fn rect_subpath(t: XmlDoc, element: u64) -> SubPath {
+    let x = length_attr(t, element, "x")
+    let y = length_attr(t, element, "y")
+    let width = length_attr(t, element, "width")
+    let height = length_attr(t, element, "height")
+    let rx = length_attr(t, element, "rx")
+    let ry = length_attr(t, element, "ry")
+    if width <= 0.0 || height <= 0.0 {
+        return SubPath.default()
+    }
+    if rx <= 0.0 && ry > 0.0 {
+        rx = ry
+    }
+    if ry <= 0.0 && rx > 0.0 {
+        ry = rx
+    }
+    rx = f32_max(f32_min(rx, width * 0.5), 0.0)
+    ry = f32_max(f32_min(ry, height * 0.5), 0.0)
+    let subpath = SubPath.default()
+    if rx <= 0.0 || ry <= 0.0 {
+        let points: Vec<(f32, f32)> = [
+            (x, y),
+            (x + width, y),
+            (x + width, y + height),
+            (x, y + height),
+            (x, y),
+        ]
+        subpath.points = points
+        subpath.closed = true
+        return subpath
+    }
+    let kappa = 0.5522848
+    let kx = rx * kappa
+    let ky = ry * kappa
+    // Start at the top edge after the top-left corner, clockwise.
+    subpath.points.push((x + rx, y))
+    subpath.points.push((x + width - rx, y))
+    flatten_arc(
+        mut subpath.points,
+        (x + width - rx, y),
+        (x + width, y + ry),
+        (kx, 0.0),
+        (0.0, -ky),
+        (x + width - rx + kx, y),
+    )
+    subpath.points.push((x + width, y + height - ry))
+    flatten_arc(
+        mut subpath.points,
+        (x + width, y + height - ry),
+        (x + width - rx, y + height),
+        (0.0, ky),
+        (kx, 0.0),
+        (x + width, y + height - ry + ky),
+    )
+    subpath.points.push((x + rx, y + height))
+    flatten_arc(
+        mut subpath.points,
+        (x + rx, y + height),
+        (x, y + height - ry),
+        (-kx, 0.0),
+        (0.0, ky),
+        (x + rx - kx, y + height),
+    )
+    subpath.points.push((x, y + ry))
+    flatten_arc(
+        mut subpath.points,
+        (x, y + ry),
+        (x + rx, y),
+        (0.0, -ky),
+        (-kx, 0.0),
+        (x, y + ry - ky),
+    )
+    subpath.points.push((x + rx, y))
+    subpath.closed = true
+    subpath
+}
+
+// Appends one quarter-circle-ish cubic arc from `from` to `to`.
+fn flatten_arc(
+    mut points: Vec<(f32, f32)>,
+    from: (f32, f32),
+    to: (f32, f32),
+    control1: (f32, f32),
+    control2: (f32, f32),
+    anchor: (f32, f32),
+) {
+    let _ = anchor
+    if points.len() == 0 || points[points.len() - 1] != from {
+        points.push(from)
+    }
+    let c1 = (from.0 + control1.0, from.1 + control1.1)
+    let c2 = (to.0 + control2.0, to.1 + control2.1)
+    let temp: Vec<(f32, f32)> = []
+    flatten_cubic(from, c1, c2, to, mut temp)
+    for i in 1..temp.len() {
+        points.push(temp[i])
+    }
+}
+
+fn append_arc(
+    mut points: Vec<(f32, f32)>,
+    from: (f32, f32),
+    c1: (f32, f32),
+    c2: (f32, f32),
+    to: (f32, f32),
+) {
+    let temp: Vec<(f32, f32)> = []
+    flatten_cubic(from, c1, c2, to, mut temp)
+    for i in 1..temp.len() {
+        points.push(temp[i])
+    }
+}
+
+fn circle_points(cx: f32, cy: f32, rx: f32, ry: f32) -> Vec<(f32, f32)> {
+    let kappa = 0.5522848
+    let kx = rx * kappa
+    let ky = ry * kappa
+    let points: Vec<(f32, f32)> = [(cx + rx, cy)]
+    append_arc(mut points, (cx + rx, cy), (cx + rx, cy + ky), (cx + kx, cy + ry), (cx, cy + ry))
+    append_arc(mut points, (cx, cy + ry), (cx - kx, cy + ry), (cx - rx, cy + ky), (cx - rx, cy))
+    append_arc(mut points, (cx - rx, cy), (cx - rx, cy - ky), (cx - kx, cy - ry), (cx, cy - ry))
+    append_arc(mut points, (cx, cy - ry), (cx + kx, cy - ry), (cx + rx, cy - ky), (cx + rx, cy))
+    points
+}
+
+fn ellipse_subpath(t: XmlDoc, element: u64, circle: bool) -> SubPath {
+    let cx = length_attr(t, element, "cx")
+    let cy = length_attr(t, element, "cy")
+    let rx = length_attr(t, element, "rx")
+    let ry = length_attr(t, element, "ry")
+    if circle {
+        let r = length_attr(t, element, "r")
+        rx = r
+        ry = r
+    }
+    if rx <= 0.0 || ry <= 0.0 {
+        return SubPath.default()
+    }
+    let points = circle_points(cx, cy, rx, ry)
+    let first = if points.len() > 0 { points[0] } else { (cx, cy) }
+    points.push(first)
+    SubPath { points, closed: true }
+}
+
+fn line_subpath(t: XmlDoc, element: u64) -> SubPath {
+    SubPath {
+        points: [
+            (length_attr(t, element, "x1"), length_attr(t, element, "y1")),
+            (length_attr(t, element, "x2"), length_attr(t, element, "y2")),
+        ],
+        closed: false,
+    }
+}
+
+fn polyline_subpath(
+    t: XmlDoc,
+    element: u64,
+    polygon: bool,
+    limits: Limits,
+    mut segments_used: u64,
+) -> SubPath fails { SvgError } {
+    let text = match t.attribute(element, "points") {
+        .Some(value) => value,
+        .None => "",
+    }
+    let numbers: Vec<f32> = match parse_number_list(text) {
+        .Some(numbers) => numbers,
+        .None => {
+            if text.trim().len() == 0 {
+                []
+            } else {
+                fail SvgError.Limit("points list exceeds limit")
+            }
+        }
+    }
+    let points: Vec<(f32, f32)> = []
+    let i = 0
+    while i + 1 < numbers.len() {
+        let point = (numbers[i], numbers[i + 1])
+        if point.0.is_finite() && point.1.is_finite() {
+            points.push(point)
+        }
+        i += 2
+    }
+    if polygon && points.len() >= 2 && points[0] != points[points.len() - 1] {
+        points.push(points[0])
+    }
+    // Charge the document-wide budget (including the closure vertex).
+    segments_used = sat_add(segments_used, points.len())
+    if segments_used > limits.max_path_segments {
+        fail SvgError.Limit("document exceeds the flattened segment budget")
+    }
+    SubPath { points, closed: polygon }
+}

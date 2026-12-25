@@ -1,0 +1,160 @@
+namespace cruor_paint
+
+// Core painter classification and small pure helpers.
+//
+// Ported from crates/paint/src/painter.rs: the Appendix E phase a box belongs
+// to, the canvas-background propagation choice, opacity scaling, effective
+// visibility and painted-bounds union.
+
+// Maximum nesting of stacking contexts the painter recurses into. Deeper
+// contexts are painted as flat in-flow content; this bounds stack usage for
+// hostile documents (browsers cap far earlier).
+pub const MAX_STACKING_CONTEXT_DEPTH: u64 = 256
+
+// Maximum nesting of floats the painter follows recursively.
+pub const MAX_FLOAT_DEPTH: u64 = 64
+
+// Fill color used for a replaced element whose image was not decoded.
+pub const IMAGE_PLACEHOLDER: Color = Color.new(0xD9, 0xD9, 0xD9, 255)
+
+// Background color propagated from the root element or `body` to the canvas.
+@derive(Copy, Eq)
+pub enum CanvasBackground {
+    // Nothing to propagate; the renderer default canvas color applies.
+    None,
+    // `html` paints the canvas; the root box must skip its own background.
+    Root(Color),
+    // `html` is transparent and `body` paints the canvas; `body` must skip
+    // its own background.
+    Body { color: Color, node: NodeId },
+}
+
+// Whether the root/`body` background painting should be skipped.
+@derive(Copy, Eq)
+pub struct PaintSkip {
+    pub root_background: bool,
+    pub body_node: Option<NodeId>,
+}
+
+// Appendix E phase a box belongs to inside its nearest stacking context.
+@derive(Copy, Eq)
+pub enum Phase {
+    // In-flow, non-positioned: steps 4 (blocks) and 6 (inline).
+    InFlow,
+    // Non-positioned float: step 5.
+    Float,
+    // Stacking context with a negative z-index: step 3.
+    Negative,
+    // Positioned z-index auto/0 or z-index 0 context: step 7.
+    Zero,
+    // Stacking context with a positive z-index: step 8.
+    Positive,
+    // Top-layer modal element rendered after the whole stacking tree.
+    TopLayer,
+}
+
+// Appendix E phase of `layout_box` inside its nearest stacking context.
+pub fn phase(layout_box: LayoutBox, effects_present: bool) -> Phase {
+    if layout_box.is_top_layer {
+        return .TopLayer
+    }
+    if layout_box.establishes_stacking_context {
+        if layout_box.z_index < 0 {
+            .Negative
+        } else if layout_box.z_index > 0 {
+            .Positive
+        } else {
+            .Zero
+        }
+    } else if layout_box.position != Position.Static {
+        // Positioned with z-index auto: painted in step 7 as if it created a
+        // stacking context for ordering purposes (CSS 2.2 Appendix E step 8).
+        .Zero
+    } else if effects_present && has_effects(layout_box) {
+        // filter/mix-blend-mode create a stacking context (CSS Filter Effects
+        // 1 §2 / Compositing 1 §5): paint it in the zero/negative/positive phase.
+        if layout_box.z_index < 0 {
+            .Negative
+        } else if layout_box.z_index > 0 {
+            .Positive
+        } else {
+            .Zero
+        }
+    } else if layout_box.is_float {
+        .Float
+    } else {
+        .InFlow
+    }
+}
+
+// Applies `alpha_scale` to a color's alpha (flat-opacity fallback).
+pub fn scaled(color: Color, alpha_scale: f32) -> Color {
+    if alpha_scale >= 1.0 {
+        return color
+    }
+    let alpha = (color.a.to_f32() * alpha_scale.max(0.0)).round().to_u8()
+    Color.new(color.r, color.g, color.b, alpha)
+}
+
+// Clip that applies to a box's own background/border (#1713).
+//
+// A box that establishes clipping carries its own padding box in `clip`; CSS
+// 2.2 §11.1.1 excludes that part from clipping its own background, so use only
+// the clip inherited from ancestors in that case.
+pub fn own_background_clip(layout_box: LayoutBox) -> Option<Rect> {
+    let own_clip = match layout_box.style.clone() {
+        .Some(style) => style.clips(),
+        .None => false,
+    }
+    if own_clip { layout_box.inherited_clip } else { layout_box.clip }
+}
+
+// True when the box's own style is hidden (CSS 2.2 §11.2 `visibility`).
+pub fn is_hidden(layout_box: LayoutBox) -> bool {
+    match layout_box.style.clone() {
+        .Some(style) => match style.visibility {
+            .Hidden | .Collapse => true,
+            _ => false,
+        },
+        .None => false,
+    }
+}
+
+// Effective visibility for painting (CSS 2.2 §11.2): `visibility` is inherited
+// but overridable, so an explicit `visible` on a descendant resets the state
+// handed down by hidden ancestors (#1715).
+pub fn effective_hidden(layout_box: LayoutBox, inherited_hidden: bool) -> bool {
+    match layout_box.style.clone() {
+        .Some(style) => match style.visibility {
+            .Visible => false,
+            _ => inherited_hidden || is_hidden(layout_box),
+        },
+        .None => inherited_hidden || is_hidden(layout_box),
+    }
+}
+
+// Union of the painted bounds of `items` (clip items ignored).
+pub fn items_bounds(items: [DisplayItem]) -> Option<Rect> {
+    let bounds: Option<Rect> = .None
+    for i in 0..items.len() {
+        let item = items[i].clone()
+        let rect = match item {
+            .PushClip { .. } | .PopClip => .None,
+            .OpacityGroup { rect, .. } => .Some(rect),
+            other => other.bounds(),
+        }
+        if rect is .Some(r) && r.width > 0.0 && r.height > 0.0 {
+            bounds = match bounds {
+                .None => .Some(r),
+                .Some(current) => {
+                    let x0 = current.x.min(r.x)
+                    let y0 = current.y.min(r.y)
+                    let x1 = (current.x + current.width).max(r.x + r.width)
+                    let y1 = (current.y + current.height).max(r.y + r.height)
+                    .Some(Rect.new(x0, y0, x1 - x0, y1 - y0))
+                }
+            }
+        }
+    }
+    bounds
+}

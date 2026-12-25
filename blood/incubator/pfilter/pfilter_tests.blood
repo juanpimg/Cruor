@@ -1,0 +1,221 @@
+namespace cruor
+
+// Tests for the encode-side PNG row filters. Each vector is checked against
+// values worked out by hand (and against the decoder rule for round trips).
+// These tests are not wired into the package yet and were never executed.
+
+fn pf_test_eq(got: [u8], want: [u8]) {
+    assert got.len() == want.len()
+    let i: u64 = 0
+    while i < got.len() {
+        assert got[i] == want[i]
+        i += 1
+    }
+}
+
+fn pf_test_out(filter: u8, row: [u8], prev: [u8], bpp: u64) -> Vec<u8> {
+    let out = Vec.new<u8>()
+    pf_filter_row(filter, row, prev, bpp, mut out)
+    out
+}
+
+fn pf_test_expect(filter: u8, row: [u8], prev: [u8], bpp: u64, want: [u8]) {
+    let out = pf_test_out(filter, row, prev, bpp)
+    pf_test_eq(out.view_of(), want)
+}
+
+fn pf_test_abs(v: i64) -> i64 {
+    if v < 0 { -v } else { v }
+}
+
+fn pf_test_paeth(a: u8, b: u8, c: u8) -> u8 {
+    let ai = a.to_i64()
+    let bi = b.to_i64()
+    let ci = c.to_i64()
+    let p = ai + bi - ci
+    let pa = pf_test_abs(p - ai)
+    let pb = pf_test_abs(p - bi)
+    let pc = pf_test_abs(p - ci)
+    if pa <= pb && pa <= pc { a } else if pb <= pc { b } else { c }
+}
+
+// Filters one row and undoes it with the png_dec rule, then checks the pixels.
+fn pf_test_roundtrip(filter: u8, row: [u8], prev: [u8], bpp: u64) {
+    let out = pf_test_out(filter, row, prev, bpp)
+    let back = Vec.new<u8>()
+    let i: u64 = 0
+    while i < row.len() {
+        let a: u8 = if i >= bpp { back[i - bpp] } else { 0 }
+        let b: u8 = if i < prev.len() { prev[i] } else { 0 }
+        let c: u8 = if i >= bpp && i - bpp < prev.len() { prev[i - bpp] } else { 0 }
+        let pred: u64 = 0
+        if filter == 1 {
+            pred = a.to_u64()
+        } else if filter == 2 {
+            pred = b.to_u64()
+        } else if filter == 3 {
+            pred = (a.to_u64() + b.to_u64()) / 2
+        } else if filter == 4 {
+            pred = pf_test_paeth(a, b, c).to_u64()
+        }
+        back.push(((out[i].to_u64() + pred) & 255).to_u8())
+        i += 1
+    }
+    pf_test_eq(back.view_of(), row)
+}
+
+test "filter 0 is the identity" {
+    let row: Vec<u8> = [10, 20, 30, 40]
+    let prev: Vec<u8> = [1, 2, 3, 4]
+    let want: Vec<u8> = [10, 20, 30, 40]
+    pf_test_expect(0, row.view_of(), prev.view_of(), 4, want.view_of())
+}
+
+test "sub filter uses the byte bpp to the left" {
+    let row: Vec<u8> = [10, 20, 30, 40]
+    let none: Vec<u8> = []
+    let want: Vec<u8> = [10, 10, 10, 10]
+    pf_test_expect(1, row.view_of(), none.view_of(), 1, want.view_of())
+}
+
+test "sub filter with bpp 3 and bpp 4" {
+    let row3: Vec<u8> = [1, 2, 3, 4, 5, 6]
+    let none: Vec<u8> = []
+    let want3: Vec<u8> = [1, 2, 3, 3, 3, 3]
+    pf_test_expect(1, row3.view_of(), none.view_of(), 3, want3.view_of())
+    let row4: Vec<u8> = [1, 2, 3, 4, 5, 6, 7, 8]
+    let want4: Vec<u8> = [1, 2, 3, 4, 4, 4, 4, 4]
+    pf_test_expect(1, row4.view_of(), none.view_of(), 4, want4.view_of())
+}
+
+test "up filter subtracts the previous row" {
+    let row: Vec<u8> = [10, 20, 30]
+    let prev: Vec<u8> = [1, 2, 3]
+    let want: Vec<u8> = [9, 18, 27]
+    pf_test_expect(2, row.view_of(), prev.view_of(), 1, want.view_of())
+    // An empty prev is a zero row, so Up degenerates to None.
+    let none: Vec<u8> = []
+    let same: Vec<u8> = [10, 20, 30]
+    pf_test_expect(2, row.view_of(), none.view_of(), 1, same.view_of())
+}
+
+test "up tolerates mismatched prev lengths" {
+    let row: Vec<u8> = [10, 20, 30]
+    let short: Vec<u8> = [5]
+    let want_short: Vec<u8> = [5, 20, 30]
+    pf_test_expect(2, row.view_of(), short.view_of(), 1, want_short.view_of())
+    let two: Vec<u8> = [10, 20]
+    let long: Vec<u8> = [1, 2, 3, 4]
+    let want_long: Vec<u8> = [9, 18]
+    pf_test_expect(2, two.view_of(), long.view_of(), 1, want_long.view_of())
+}
+
+test "average filter" {
+    let row: Vec<u8> = [10, 20, 30, 40]
+    let prev: Vec<u8> = [1, 2, 3, 4]
+    let want: Vec<u8> = [10, 14, 19, 23]
+    pf_test_expect(3, row.view_of(), prev.view_of(), 1, want.view_of())
+}
+
+test "average filter with bpp 3" {
+    let row: Vec<u8> = [1, 2, 3, 10, 20, 30]
+    let prev: Vec<u8> = [4, 5, 6, 7, 8, 9]
+    let want: Vec<u8> = [255, 0, 0, 6, 15, 24]
+    pf_test_expect(3, row.view_of(), prev.view_of(), 3, want.view_of())
+}
+
+test "paeth filter" {
+    let row: Vec<u8> = [10, 20, 30, 40]
+    let prev: Vec<u8> = [1, 2, 3, 4]
+    let want: Vec<u8> = [9, 10, 10, 10]
+    pf_test_expect(4, row.view_of(), prev.view_of(), 1, want.view_of())
+    // 10 - 20 wraps to 246 (mod 256).
+    let one: Vec<u8> = [10]
+    let above: Vec<u8> = [20]
+    let wrapped: Vec<u8> = [246]
+    pf_test_expect(4, one.view_of(), above.view_of(), 1, wrapped.view_of())
+}
+
+test "paeth filter with bpp 3" {
+    let row: Vec<u8> = [1, 2, 3, 10, 20, 30]
+    let prev: Vec<u8> = [4, 5, 6, 7, 8, 9]
+    let want: Vec<u8> = [253, 253, 253, 6, 15, 24]
+    pf_test_expect(4, row.view_of(), prev.view_of(), 3, want.view_of())
+}
+
+test "paeth filter with bpp 4" {
+    let row: Vec<u8> = [10, 20, 30, 40, 15, 25, 35, 45]
+    let prev: Vec<u8> = [1, 2, 3, 4, 5, 6, 7, 8]
+    let want: Vec<u8> = [9, 18, 27, 36, 5, 5, 5, 5]
+    pf_test_expect(4, row.view_of(), prev.view_of(), 4, want.view_of())
+}
+
+test "unknown filter id encodes as none" {
+    let row: Vec<u8> = [7, 8, 9]
+    let prev: Vec<u8> = [1, 2, 3]
+    let want: Vec<u8> = [7, 8, 9]
+    pf_test_expect(9, row.view_of(), prev.view_of(), 1, want.view_of())
+}
+
+test "score sums signed magnitudes" {
+    let row: Vec<u8> = [1, 2, 3]
+    let none: Vec<u8> = []
+    assert pf_score(0, row.view_of(), none.view_of(), 1) == 6
+    let grad: Vec<u8> = [10, 20, 30]
+    assert pf_score(1, grad.view_of(), none.view_of(), 1) == 30
+    // A filtered byte of 246 counts as 10, not 246.
+    let one: Vec<u8> = [10]
+    let above: Vec<u8> = [20]
+    assert pf_score(4, one.view_of(), above.view_of(), 1) == 10
+    let same: Vec<u8> = [5, 6]
+    assert pf_score(2, same.view_of(), same.view_of(), 1) == 0
+}
+
+test "choose picks none for an all-zero flat row" {
+    let flat: Vec<u8> = [0, 0, 0, 0]
+    let none: Vec<u8> = []
+    assert pf_choose(flat.view_of(), none.view_of(), 1) == 0
+    assert pf_choose(flat.view_of(), flat.view_of(), 1) == 0
+}
+
+test "choose picks sub for a gradient" {
+    // Sub and Paeth both score 40 here; the lower filter id wins the tie.
+    let row: Vec<u8> = [10, 20, 30, 40]
+    let none: Vec<u8> = []
+    assert pf_choose(row.view_of(), none.view_of(), 1) == 1
+}
+
+test "choose with bpp 3" {
+    let row: Vec<u8> = [10, 11, 12, 20, 21, 22]
+    let none: Vec<u8> = []
+    assert pf_choose(row.view_of(), none.view_of(), 3) == 1
+}
+
+test "choose picks up when the row repeats the previous one" {
+    let row: Vec<u8> = [7, 8, 9]
+    assert pf_choose(row.view_of(), row.view_of(), 1) == 2
+    let row4: Vec<u8> = [10, 20, 30, 40, 50, 60, 70, 80]
+    assert pf_choose(row4.view_of(), row4.view_of(), 4) == 2
+}
+
+test "choose never traps on mismatched prev lengths" {
+    let row: Vec<u8> = [10, 20, 30]
+    let short: Vec<u8> = [1]
+    let long: Vec<u8> = [1, 2, 3, 4, 5]
+    assert pf_choose(row.view_of(), short.view_of(), 3) < 5
+    assert pf_choose(row.view_of(), long.view_of(), 3) < 5
+}
+
+test "every filter round-trips through the decoder rule" {
+    let row: Vec<u8> = [10, 250, 3, 200, 7, 90, 1, 255]
+    let prev: Vec<u8> = [1, 2, 3, 4, 5, 6, 7, 8]
+    let short: Vec<u8> = [9, 8]
+    let f: u8 = 0
+    while f < 5 {
+        pf_test_roundtrip(f, row.view_of(), prev.view_of(), 1)
+        pf_test_roundtrip(f, row.view_of(), prev.view_of(), 3)
+        pf_test_roundtrip(f, row.view_of(), prev.view_of(), 4)
+        pf_test_roundtrip(f, row.view_of(), short.view_of(), 4)
+        f += 1
+    }
+}

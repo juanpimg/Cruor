@@ -1,0 +1,55 @@
+namespace cruor_image
+
+// WebP lossless (VP8L) image decoder: the 5-byte header, the transform list
+// and the entropy-coded main image (RFC 9649 §3.2-3.9). The result is RGBA8
+// with the origin at the top-left, ready for `Image`.
+
+/// Decodes one `VP8L` chunk payload (signature + bitstream) into an Image.
+pub fn decode_vp8l(payload: [u8]) -> Image fails { Bad } {
+    if payload.len() < 5 { fail Bad { at: 0 } }
+    if payload[0] != 0x2F { fail Bad { at: 0 } }
+    let data = payload[1..]
+    let br = webp_bits_new()
+    let orig_width = webp_bits_read(mut br, data, 14)? + 1
+    let height = webp_bits_read(mut br, data, 14)? + 1
+    let _alpha_used = webp_bits_read(mut br, data, 1)?
+    let version = webp_bits_read(mut br, data, 3)?
+    if version != 0 { fail Bad { at: 0 } }
+    if orig_width * height > MAX_PIXELS { fail Bad { at: 0 } }
+    let width = orig_width
+    let transforms: Vec<WebpTransform> = Vec.new<WebpTransform>()
+    let more = true
+    while more {
+        if webp_bits_read(mut br, data, 1)? == 0 {
+            more = false
+        } else {
+            if transforms.len() >= 4 { fail Bad { at: br.pos / 8 } }
+            let t = webp_decode_transform(mut br, data, mut width, height)?
+            transforms.push(t)
+        }
+    }
+    let pixels = webp_decode_main_pixels(mut br, data, width, height)?
+    // Undo transforms newest first (RFC 9649 §3.4).
+    transforms.reverse()
+    for t in move transforms {
+        pixels = t.apply(pixels)?
+    }
+    if pixels.len() != orig_width * height { fail Bad { at: 0 } }
+    // Only zero padding may follow the last symbol (RFC 9649 §3.9.2).
+    let total_bits = data.len() * 8
+    let p = br.pos
+    let bit_pos = p
+    while bit_pos < total_bits {
+        let byte = data[bit_pos / 8].to_u64()
+        if (byte >> (bit_pos % 8)) & 1 != 0 { fail Bad { at: bit_pos / 8 } }
+        bit_pos += 1
+    }
+    let rgba: Vec<u8> = Vec.with_capacity(orig_width * height * 4)
+    for argb in pixels {
+        rgba.push((argb >> 16).to_u8())
+        rgba.push((argb >> 8).to_u8())
+        rgba.push(argb.to_u8())
+        rgba.push((argb >> 24).to_u8())
+    }
+    Image { width: orig_width, height, pixels: rgba }
+}

@@ -1,0 +1,183 @@
+namespace cruor
+
+// Length units and percentage resolution.
+//
+// A length token is parsed with a `UnitCtx`: the root font size (for rem) and
+// the viewport (for vw/vh/vmin/vmax). Percentages that depend on the
+// containing block (margins, paddings, insets, max-width) cannot be resolved
+// while styling, so Style keeps them in parallel `*_pct` fields and
+// `Style.resolve(st, cb_width)` folds them in as soon as layout knows the
+// containing block width.
+
+@derive(Copy)
+pub struct UnitCtx { root_font: u64, vp: Viewport }
+
+pub fn UnitCtx.new(root_font: u64, vp: Viewport) -> UnitCtx {
+    UnitCtx { root_font, vp }
+}
+
+pub fn UnitCtx.default() -> UnitCtx {
+    UnitCtx { root_font: 16, vp: Viewport.default() }
+}
+
+// One-to-four value shorthand to four edges.
+pub fn edges4(vals: Vec<u64>) -> Edges {
+    if vals.len() == 1 {
+        Edges.all(vals[0])
+    } else if vals.len() == 2 {
+        Edges { top: vals[0], right: vals[1], bottom: vals[0], left: vals[1] }
+    } else if vals.len() == 3 {
+        Edges { top: vals[0], right: vals[1], bottom: vals[2], left: vals[1] }
+    } else if vals.len() >= 4 {
+        Edges { top: vals[0], right: vals[1], bottom: vals[2], left: vals[3] }
+    } else {
+        Edges.zero()
+    }
+}
+
+// Splits "1.5em" into (15, 10, "em"): integer numerator, denominator and the
+// unit suffix. No digits means 0.
+fn split_number(t: str) -> (u64, u64, str) {
+    let num: u64 = 0
+    let den: u64 = 1
+    let seen_dot = false
+    let i: u64 = 0
+    while i < t.len() {
+        let b = t.byte(i)
+        if b >= 48 && b <= 57 {
+            num = num * 10 + (b - 48).to_u64()
+            if seen_dot { den *= 10 }
+        } else if b == 46 {
+            seen_dot = true
+        } else {
+            break
+        }
+        i += 1
+    }
+    (num, den, t[i..].clone())
+}
+
+// (multiplier, divisor) that turns the numeric part into pixels.
+fn unit_scale(unit: str, base: u64, ctx: UnitCtx) -> (u64, u64) {
+    if unit == "px" { (1, 1) }
+    else if unit == "em" { (base, 1) }
+    else if unit == "rem" { (ctx.root_font, 1) }
+    else if unit == "ex" || unit == "ch" { (base, 2) }
+    else if unit == "pt" { (4, 3) }
+    else if unit == "pc" { (16, 1) }
+    else if unit == "in" { (96, 1) }
+    else if unit == "cm" { (9600, 254) }
+    else if unit == "mm" { (960, 254) }
+    else if unit == "q" { (240, 254) }
+    else if unit == "vw" { (ctx.vp.width, 100) }
+    else if unit == "vh" { (ctx.vp.height, 100) }
+    else if unit == "vmin" { (Viewport.min_side(ctx.vp), 100) }
+    else if unit == "vmax" { (Viewport.max_side(ctx.vp), 100) }
+    else if unit == "%" { (base, 100) }
+    else { (1, 1) } // unitless and unknown units count as px, like before
+}
+
+pub fn parse_len_ctx(v: str, base: u64, ctx: UnitCtx) -> u64 {
+    let t = v.trim()
+    if t.len() == 0 { return 0 }
+    let (num, den, unit) = split_number(t)
+    let (mul, div) = unit_scale(unit, base, ctx)
+    num * mul / (den * div)
+}
+
+// Signed length for properties that accept negative values (letter-spacing,
+// word-spacing, insets).
+pub fn parse_len_signed(v: str, base: u64, ctx: UnitCtx) -> i64 {
+    let t = v.trim()
+    if t.len() == 0 { return 0 }
+    let neg = false
+    let body = t
+    if t.byte(0) == 45 {
+        neg = true
+        body = t[1..]
+    } else if t.byte(0) == 43 {
+        body = t[1..]
+    }
+    let n = parse_len_ctx(body, base, ctx).to_i64()
+    if neg { 0 - n } else { n }
+}
+
+// A box shorthand with mixed units: margins, paddings. Returns the pixel and
+// the percentage components; the caller stores them in separate Style fields.
+pub fn parse_edges_ctx(v: str, base: u64, ctx: UnitCtx) -> (Edges, Edges) {
+    let parts = v.trim().split(" ")
+    let px: Vec<u64> = []
+    let pct: Vec<u64> = []
+    for p in parts {
+        if p.len() == 0 { continue }
+        if p.ends_with("%") {
+            px.push(0)
+            pct.push(std.num.parse_u64(p[0..p.len() - 1]) ?? 0)
+        } else {
+            px.push(parse_len_ctx(p, base, ctx))
+            pct.push(0)
+        }
+    }
+    (edges4(px), edges4(pct))
+}
+
+// Compatibility form with the initial unit context.
+pub fn parse_len(v: str, base: u64) -> u64 {
+    parse_len_ctx(v, base, UnitCtx.default())
+}
+
+fn add_pct_edges(px: Edges, pct: Edges, cb: u64) -> Edges {
+    if pct.top == 0 && pct.right == 0 && pct.bottom == 0 && pct.left == 0 {
+        return px
+    }
+    Edges {
+        top: px.top + pct.top * cb / 100,
+        right: px.right + pct.right * cb / 100,
+        bottom: px.bottom + pct.bottom * cb / 100,
+        left: px.left + pct.left * cb / 100,
+    }
+}
+
+fn has_pct_edges(e: Edges) -> bool {
+    e.top > 0 || e.right > 0 || e.bottom > 0 || e.left > 0
+}
+
+pub fn Style.has_pct(s: Style) -> bool {
+    has_pct_edges(s.margin_pct)
+        || has_pct_edges(s.padding_pct)
+        || s.max_width_pct > 0
+        || s.inset_pct.left_set || s.inset_pct.right_set
+        || s.inset_pct.top_set || s.inset_pct.bottom_set
+}
+
+// Folds containing-block percentages into the used pixel values. Called when
+// a style enters layout, where the containing block width is known.
+pub fn Style.resolve(s: Style, cb_width: u64) -> Style {
+    if !Style.has_pct(s) {
+        return s
+    }
+    let r = s
+    r.margin = add_pct_edges(s.margin, s.margin_pct, cb_width)
+    r.padding = add_pct_edges(s.padding, s.padding_pct, cb_width)
+    // Idempotent: a second resolve must not add the percentages twice.
+    r.margin_pct = Edges.zero()
+    r.padding_pct = Edges.zero()
+    r.inset_pct = Insets.none()
+    if s.max_width_pct > 0 {
+        r.max_width = cb_width * s.max_width_pct / 100
+        r.max_width_pct = 0
+    }
+    if s.inset_pct.left_set {
+        r.inset.left = s.inset.left + cb_width.to_i64() * s.inset_pct.left / 100
+    }
+    if s.inset_pct.right_set {
+        r.inset.right = s.inset.right + cb_width.to_i64() * s.inset_pct.right / 100
+    }
+    if s.inset_pct.top_set {
+        r.inset.top = s.inset.top + cb_width.to_i64() * s.inset_pct.top / 100
+    }
+    if s.inset_pct.bottom_set {
+        r.inset.bottom = s.inset.bottom + cb_width.to_i64() * s.inset_pct.bottom / 100
+    }
+    r
+}

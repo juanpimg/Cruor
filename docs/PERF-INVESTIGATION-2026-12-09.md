@@ -38,13 +38,13 @@ Notas de método:
   no solo el parseo: el HTML de fedora (20 KB) parsea en 2,8 ms y maqueta en 3,2 ms
   aislado, así que sus 9,6 s live son casi todos espera de red.
 - `scripting` en una página trivial (`rust.html`, un script de 38 bytes) es ~1,6 s
-  debug / 219 ms release de inicialización de Boa; en fedora/tokio son bundles reales.
-- La VM nativa es ~5× más rápida que Boa en bucles (microbenchmarks), y los bindings
+  debug / 219 ms release de inicialización del motor; en fedora/tokio son bundles reales.
+- La VM nativa es ~5× más rápida que el motor anterior en bucles (microbenchmarks), y los bindings
   DOM son el siguiente cuello (`js/hot-bindings` 9,5 s vs `js/hot-engine` 5,2 s).
 
-## A/B motor Boa vs motor nativo (snapshots offline, release, misma máquina)
+## A/B motor anterior vs motor nativo (snapshots offline, release, misma máquina)
 
-| Snapshot | Boa total / scripting | Nativo total / scripting | PNG md5 | Errores nativos |
+| Snapshot | Anterior total / scripting | Nativo total / scripting | PNG md5 | Errores nativos |
 |---|---:|---:|---|---|
 | rust | 371 ms / 237 ms | 407 ms / 284 ms | idéntico | 0 |
 | wikipedia | 348 ms / 205 ms | 364 ms / 235 ms | idéntico | 1 |
@@ -53,7 +53,7 @@ Notas de método:
 El motor nativo pinta exactamente igual pero aún es más lento de extremo a extremo
 (el coste de inicialización de su realm y el intérprete en scripts reales superan
 la ventaja de los microbenchmarks) y en wikipedia emite un error de consola que
-Boa no produce. Decisión: no activarlo por defecto; la migración sigue, pero no
+el motor anterior no produce. Decisión: no activarlo por defecto; la migración sigue, pero no
 es todavía una palanca de rendimiento.
 
 ## Rodada 2026-12-09 (2): tokio.rs y shim XHR
@@ -76,7 +76,7 @@ Dos pasadas alternas por motor:
 
 | Motor | total | scripting | errores de consola | PNG |
 |---|---|---:|---:|---|
-| Boa | 27,7 / 26,7 s | 13,0 / 11,6 s | **0** | idéntico |
+| Anterior | 27,7 / 26,7 s | 13,0 / 11,6 s | **0** | idéntico |
 | Nativo | 27,8 / 25,5 s | 12,0 / 11,0 s | **7** | idéntico |
 
 El nativo ejecutaba el scripting ~1 s más rápido, pero introducía 7 errores de
@@ -84,22 +84,22 @@ consola. Esos errores eran huecos del motor nativo (parser de bundles Next.js y
 `Function` global), corregidos después: el bundle real de webpack ya se ejecuta
 entero sin warnings. Repetición del A/B con los arreglos:
 
-| Sitio | Boa total / scripting | Nativo total / scripting | Errores | PNG |
+| Sitio | Anterior total / scripting | Nativo total / scripting | Errores | PNG |
 |---|---:|---:|---:|---|
 | tokio.rs | 27,5 s / 12,3 s | **24,7 s / 10,6 s** | 0 / 0 | idéntico |
 | docs.fedoraproject.org | 35,4 s / 23,5 s | 35,9 s / 23,7 s | 0 / 0 | idéntico |
 
 El nativo gana claro en tokio y empata en fedora, con fidelidad idéntica y sin
-errores en ambos. Decisión aplicada: `megi-render` elige el motor nativo cuando
+errores en ambos. Decisión aplicada: `cruor-render` elige el motor nativo cuando
 el documento carga **≥128 KiB de scripts**; por debajo (donde su inicialización
-pesa más) sigue Boa. Verificación del umbral: `nodejs_about` (244 KB inline) pasa
+pesa más) sigue el motor anterior. Verificación del umbral: `nodejs_about` (244 KB inline) pasa
 de 570 ms a 525 ms con PNG byte-idéntico (`c3704983…`) y 0 errores de consola,
-mientras rust/wikipedia siguen en Boa sin cambios (244/279 ms, mismos md5).
+mientras rust/wikipedia siguen en el motor anterior sin cambios (244/279 ms, mismos md5).
 
 ## Gap-API prelude: split perezoso aplicado
 
-La medición original era con Boa (`install_globals` 219 ms, ~108 ms de prelude).
-Tras eliminar Boa (`a3556768`), el mismo prelude se evalúa en cada
+La medición original era con el motor anterior (`install_globals` 219 ms, ~108 ms de prelude).
+Tras eliminarlo (`a3556768`), el mismo prelude se evalúa en cada
 `DomRuntime::new` en la VM nativa, y seguía dominando: experimento temporal
 (saltar el eval del prelude) bajó el scripting de rust/wikipedia de
 266/223 ms a **12/11 ms**. El prelude era ~95 % del scripting en páginas ligeras.
@@ -108,20 +108,20 @@ Estructura aprovechada: un IIFE externo que se cierra en la línea ~1007 de la
 concatenación; lo que sigue corre a nivel superior. Enumeración dinámica previa
 (`define` instrumentado): la región del IIFE tras `function Headers` (línea 292)
 escribe `Headers`, `AbortSignal`, `AbortController`, `ReadableStream`,
-`Response`, `__megi_test_pattern`, `FormData`, `Request`, `fetch`. De ellos, el
+`Response`, `__cruor_test_pattern`, `FormData`, `Request`, `fetch`. De ellos, el
 valor efectivo tras el restore de snapshot es el de la prelude en 7 (`Headers`,
-`AbortSignal`, `ReadableStream`, `Response`, `__megi_test_pattern`, `Request`,
+`AbortSignal`, `ReadableStream`, `Response`, `__cruor_test_pattern`, `Request`,
 `fetch`); `AbortController` y `FormData` quedan en sus nativos (621/626).
 
 Split aplicado (`vm/preludes/` en tres ficheros concatenados en un solo eval):
 `prelude_early.js` (hasta `Headers`, más el instalador), `prelude_late.js`
-(el cuerpo tardío dentro de la función `__megiLateBody`, que la VM parsea
+(el cuerpo tardío dentro de la función `__cruorLateBody`, que la VM parsea
 perezosamente), `prelude_after.js` (cierre del IIFE, accessors perezosos para
 los 7 globals y el resto de secciones a nivel superior). Los parches
 `Response.json`/`Headers[Symbol.iterator]`/`AbortSignal.timeout`, que vivían en
 la cola eager y habrían forzado la instalación al hacer `typeof`, se movieron
 al cuerpo tardío. El host guarda los nativos de `AbortController`/`FormData`
-como `__megi_native_*` y el instalador los restaura tras ejecutar el cuerpo,
+como `__cruor_native_*` y el instalador los restaura tras ejecutar el cuerpo,
 igual que hacía el restore eager.
 
 Resultados (release, medianas de 5, `--no-network`):
@@ -132,7 +132,7 @@ Resultados (release, medianas de 5, `--no-network`):
 | wikipedia | 447,8 / 222,8 ms | **114,9 / 19,4 ms** | `4dead94c…` idéntico |
 | nodejs_about | — | ~260 / ~33 ms | `c3704983…` idéntico, 0 errores |
 
-Verificación: suite `megi-js` completa y `megi-js-native` (prelude/eval) verdes;
+Verificación: suite `cruor-js` completa y `cruor-js-native` (prelude/eval) verdes;
 probe con acceso a los 7 globals (`fetch` rechaza sin red, `Headers`/`Request`/
 `ReadableStream`/`AbortSignal.timeout`/`Response.json` funcionales) y página sin
 tocarlos (scripting 24 ms). Nota preexistente, no de este cambio: el constructor
@@ -148,19 +148,19 @@ scripting. A diferencia del grupo fetch, no solo definen globals: parchean
 `pause`), `document` (`pictureInPicture*`, `exitPictureInPicture`),
 `navigator` (`mediaCapabilities`, `requestMediaKeySystemAccess`) y
 `URL.createObjectURL`/`revokeObjectURL`. Split aplicado con el mismo patrón:
-cada prelude es ahora el cuerpo de una función (`__megiMediaBody` /
-`__megiMseBody`, lazy-parsed) tras instaladores `__megiInstallMedia` /
-`__megiInstallMse` con accessors en los globals (`HTMLMediaElement`, …,
+cada prelude es ahora el cuerpo de una función (`__cruorMediaBody` /
+`__cruorMseBody`, lazy-parsed) tras instaladores `__cruorInstallMedia` /
+`__cruorInstallMse` con accessors en los globals (`HTMLMediaElement`, …,
 `MediaSource`, `SourceBuffer`, `SourceBufferList`) y accessors virtuales en
 los objetos anfitriónes parcheados. El instalador media cablea además las
-cadenas `<video>`/`<audio>` (tag-protos nativos desde `__megiTagProtos`,
+cadenas `<video>`/`<audio>` (tag-protos nativos desde `__cruorTagProtos`,
 ahora también espejado en `window`) sobre los prototipos del prelude, como
 hacía el wiring eager en Rust; MSE se instala al primer toque media, porque
 parchea la interfaz ya creada.
 
 Resultados (release, medianas de 5): rust scripting 22,7 → **19,5 ms**,
 wikipedia 19,5 → **16,9 ms**, PNG md5 idénticos (`72b2f01a…` / `3951a411…`),
-suite `megi-js` completa verde y probe de media/MSE (instanceof, métodos,
+suite `cruor-js` completa verde y probe de media/MSE (instanceof, métodos,
 `MediaSource.isTypeSupported`) con 0 errores.
 
 Fidelidad tras el lazy (corregido en paralelo, `49d6c595`): los instaladores
@@ -407,7 +407,7 @@ sin commitear: sin ganancia medible, no se deja superficie muerta paralela.
 ### Restore de snapshot y disparo de `Intl`: descartados como cuello
 
 Dos hipótesis más sobre el eval frío (~28-35 ms), medidas y descartadas:
-(1) `__megiInstallLateGap` no se dispara durante el propio eval (marcador
+(1) `__cruorInstallLateGap` no se dispara durante el propio eval (marcador
 temporal `LATEFIRED`: 0 disparos, 1 entrada de consola por el propio
 marcador); el cuerpo late no corre en setup. (2) El restore de snapshot
 posterior (164 globales nativos, lectura cruda por shape) cuesta
@@ -476,7 +476,7 @@ no se justifica frente a ganancias estimadas <1 ms por realm.
 Batch por fases: styles suma 2960 ms (p90 56 ms, máx. ~407 ms) y es
 la fase no-scripting mayor. En wiki_tls_en/wiki_jpeg_xl el subfase
 `resolve` es 370-400 ms de ~425 ms (collection ~4-10 ms, inline_svg
-20-46 ms). El profiler interno de cascada (`MEGI_TRACE_PHASES=1`)
+20-46 ms). El profiler interno de cascada (`CRUOR_TRACE_PHASES=1`)
 reparte el resolve secuencial: match 153-195 ms (54-59 %),
 sharing 35-55 ms (666k probes en tls), compute 11-31 ms, pseudo
 24-76 ms, index 12-21 ms, resto ~86 ms en wiki_tls_en.

@@ -1,0 +1,356 @@
+namespace cruor_bench
+
+// Benchmark registry, timing aggregation and environment metadata.
+// Ported from crates/bench/src/runner.rs.
+//
+// The runner owns three concerns in the oracle:
+//
+// 1. Registering named benchmarks (`BenchEntry`) that own their pre-built
+//    fixtures (fixture construction is deliberately *not* timed).
+// 2. Running each registered closure `warmup + iterations` times and
+//    summarising the samples with median and minimum.
+// 3. Capturing the environment (commit, worktree dirtiness, CPU, timestamp)
+//    so a baseline document can state exactly what was measured.
+//
+// Blood has no trait objects and no process/clock access in a pure lane, so
+// (2) keeps the aggregation half (`Measurement`) and takes pre-timed samples,
+// and (3) becomes explicit `Meta` data (NOTES.md).
+
+// The measured operation of one benchmark.
+//
+// Rust stores each row's body as `Box<dyn FnMut()>` capturing its fixtures.
+// Blood has no trait objects, so the body is an enum: it owns the same fixture
+// payloads and names the engine entry point an executor dispatches on.
+pub enum BenchOp {
+    // cruor_html::parse_document(input, false) (production limits).
+    HtmlParse { input: str },
+    // cruor_html::parse_document_with_options(input, false, GENEROUS_PARSE).
+    HtmlParseGenerous { input: str },
+    // cruor_css::parse_stylesheet(sheet).
+    CssParse { sheet: str },
+    // cruor_css::resolve_document_styles(parse(markup), Some(author_css)).
+    ResolveStyles { markup: str, author_css: str },
+    // cruor_css::parse_selectors(selectors), matched against every element.
+    SelectorMatch { markup: str, selectors: str },
+    // cruor_layout::layout_document(parse(markup), styles, viewport).
+    Layout { markup: str },
+    // cruor_paint::build_display_list(layout_root, viewport).
+    BuildDisplayList { markup: str },
+    // cruor_paint::rasterize_display_list(display_list, width, height).
+    Rasterize { markup: str },
+    // Rasterize, then Pixmap::to_png.
+    RenderToPng { markup: str },
+    // Parse + styles + layout + display list + raster + PNG.
+    Pipeline { markup: str },
+    // cruor_paint::filter_scanlines(width, height, rgba).
+    PngFilter { width: u64, height: u64, rgba: Vec<u8> },
+    // cruor_paint::zlib_compress(filtered); the executor filters `rgba` once
+    // outside the timed window, like the oracle's pre-filtered fixture.
+    PngDeflate { width: u64, height: u64, rgba: Vec<u8> },
+    // cruor_paint::encode_rgba(width, height, rgba).
+    PngEncode { width: u64, height: u64, rgba: Vec<u8> },
+    // JsRuntime::eval(script) without a document; `setup` runs once before
+    // the timed window (shim allocation).
+    JsEngine { setup: str, script: str },
+    // JsRuntime::with_document(parse(html), url).eval(script).
+    JsBindings { html: str, script: str },
+    // JsRuntime::with_document(parse(corpus_html), url).eval(corpus_script).
+    JsCorpus { html: str, script: str },
+}
+
+// Amount of work performed per run, used to derive throughput.
+pub struct Work {
+    pub count: f64,
+    pub unit: str,
+}
+
+// One registered benchmark.
+pub struct BenchEntry {
+    // Stable identifier, e.g. `html/nested-div-64k`.
+    pub name: str,
+    // Coarse group used by `--filter`, e.g. `html`.
+    pub group: str,
+    // Human-readable workload description (sizes, counts, viewport).
+    pub detail: str,
+    // Work performed per run, used to derive throughput.
+    pub work: Option<Work>,
+    // Heavy benchmarks get fewer timed iterations to keep the suite short.
+    pub heavy: bool,
+    // The measured body (see `BenchOp`).
+    pub op: BenchOp,
+}
+
+// Creates an entry from its metadata and body. The body owns its fixtures.
+pub fn BenchEntry.new(name: str, group: str, detail: str, op: BenchOp) -> BenchEntry {
+    BenchEntry { name: name.clone(), group: group.clone(), detail: detail.clone(), work: .None, heavy: false, op: op.clone() }
+}
+
+// Declares the amount of work per run so the report can show throughput.
+pub fn BenchEntry.with_units(entry: BenchEntry, count: f64, unit: str) -> BenchEntry {
+    let out = entry.clone()
+    out.work = .Some(Work { count, unit: unit.clone() })
+    out
+}
+
+// Marks the benchmark as expensive (caps timed iterations at three).
+pub fn BenchEntry.heavy(entry: BenchEntry) -> BenchEntry {
+    let out = entry.clone()
+    out.heavy = true
+    out
+}
+
+// A benchmark that cannot run in this environment (fixture absent, optional
+// feature disabled, ...). Skipped entries are reported, not hidden.
+pub struct Skipped {
+    pub name: str,
+    pub reason: str,
+}
+
+// The ordered benchmark suite under construction.
+pub struct Suite {
+    pub entries: Vec<BenchEntry>,
+    pub skipped: Vec<Skipped>,
+}
+
+pub fn Suite.new() -> Suite {
+    Suite { entries: [], skipped: [] }
+}
+
+pub fn Suite.add(mut s: Suite, entry: BenchEntry) {
+    s.entries.push(entry.clone())
+}
+
+// Records a benchmark that cannot run here; skipped entries are reported.
+pub fn Suite.skip(mut s: Suite, name: str, reason: str) {
+    s.skipped.push(Skipped { name: name.clone(), reason: reason.clone() })
+}
+
+// Names of every registered benchmark (used by `--list`).
+pub fn Suite.names(s: Suite) -> Vec<str> {
+    let out = Vec.new<str>()
+    for i in 0..s.entries.len() {
+        out.push(s.entries[i].name.clone())
+    }
+    out
+}
+
+// One benchmark selected for a run, with its heavy-capped iteration counts.
+pub struct Planned {
+    pub entry: BenchEntry,
+    pub iterations: u64,
+    pub warmup: u64,
+}
+
+// Applies the `--filter` and the heavy caps, in registration order.
+pub fn Suite.plan(s: Suite, opts: Options) -> Vec<Planned> {
+    let planned = Vec.new<Planned>()
+    let filter = opts.filter.clone()
+    for i in 0..s.entries.len() {
+        let entry = s.entries[i].clone()
+        let keep = match filter.clone() {
+            .Some(text) => entry.name.contains(text) || entry.group.contains(text),
+            .None => true,
+        }
+        if !keep {
+            continue
+        }
+        let iterations = if entry.heavy && opts.iterations > 3 {
+            3
+        } else {
+            opts.iterations
+        }
+        let warmup = if entry.heavy && opts.warmup > 1 {
+            1
+        } else {
+            opts.warmup
+        }
+        planned.push(Planned { entry, iterations, warmup })
+    }
+    planned
+}
+
+// Skipped rows that match the filter (Rust filters them after the run).
+pub fn Suite.filtered_skipped(s: Suite, opts: Options) -> Vec<Skipped> {
+    let out = Vec.new<Skipped>()
+    let filter = opts.filter.clone()
+    for i in 0..s.skipped.len() {
+        let skip = s.skipped[i].clone()
+        let keep = match filter.clone() {
+            .Some(text) => skip.name.contains(text),
+            .None => true,
+        }
+        if keep {
+            out.push(skip)
+        }
+    }
+    out
+}
+
+// Timed samples of one benchmark plus the summary the report prints.
+pub struct Measurement {
+    pub samples: Vec<f64>,
+    pub median_ms: f64,
+    pub min_ms: f64,
+}
+
+// Summarises already-timed samples (milliseconds).
+//
+// The Rust oracle times each run with `Instant` inside `measure`; the timed
+// loop needs a clock and the engine executor, so this lane keeps the pure
+// aggregation half and the executor supplies the samples (NOTES.md).
+pub fn Measurement.new(samples: Vec<f64>) -> Measurement {
+    let s = samples.clone()
+    let median_ms = median(s.view_of())
+    let min_ms = std.f64.INFINITY
+    for i in 0..s.len() {
+        if s[i] < min_ms {
+            min_ms = s[i]
+        }
+    }
+    Measurement { samples: s, median_ms, min_ms }
+}
+
+// Median of `samples` (mean of the two central values for even counts).
+pub fn median(samples: [f64]) -> f64 {
+    if samples.len() == 0 {
+        return 0.0
+    }
+    let sorted = sort_f64(samples)
+    let middle = sorted.len() / 2
+    if sorted.len() % 2 == 0 {
+        (sorted[middle - 1] + sorted[middle]) / 2.0
+    } else {
+        sorted[middle]
+    }
+}
+
+// Insertion sort. Rust sorts with `f64::total_cmp`; measured samples are
+// never NaN, where the two orders agree.
+fn sort_f64(samples: [f64]) -> Vec<f64> {
+    let out = Vec.with_capacity(samples.len())
+    for i in 0..samples.len() {
+        out.push(samples[i])
+    }
+    let i: u64 = 1
+    while i < out.len() {
+        let key = out[i]
+        let j = i
+        while j > 0 && out[j - 1] > key {
+            out[j] = out[j - 1]
+            j -= 1
+        }
+        out[j] = key
+        i += 1
+    }
+    out
+}
+
+// Derived throughput for benchmarks that declare their work amount.
+pub struct Throughput {
+    pub count: f64,
+    pub unit: str,
+    pub per_second: f64,
+}
+
+// One benchmark result.
+pub struct BenchResult {
+    pub name: str,
+    pub group: str,
+    pub detail: str,
+    pub iterations: u64,
+    pub median_ms: f64,
+    pub min_ms: f64,
+    pub samples_ms: Vec<f64>,
+    pub throughput: Option<Throughput>,
+}
+
+// Environment captured when the suite finished.
+//
+// Rust fills this from git, `rustc` and `/proc/cpuinfo` and stamps the clock.
+// Blood has no process/clock access here, so the caller supplies the values.
+pub struct Meta {
+    pub commit: str,
+    // `None` when git could not be queried: unknown must not be reported as
+    // clean (#1463).
+    pub dirty: Option<bool>,
+    pub rustc: str,
+    pub cpu: str,
+    pub cores: u64,
+    pub generated_unix_ms: u64,
+}
+
+// Everything produced by one suite run.
+pub struct RunOutcome {
+    pub results: Vec<BenchResult>,
+    pub skipped: Vec<Skipped>,
+    pub meta: Meta,
+    pub setup_ms: f64,
+    pub total_median_ms: f64,
+    pub scale: f64,
+    pub iterations: u64,
+    pub warmup: u64,
+}
+
+// Runs the bookkeeping half of the Rust `Suite::run`.
+//
+// `samples` supplies one pre-timed sample vector per benchmark name (missing
+// names summarise as empty). Filtering, heavy caps, throughput, skipped rows
+// and the total are exactly the oracle's post-timing work.
+pub fn Suite.run(
+    s: Suite,
+    opts: Options,
+    setup_ms: f64,
+    meta: Meta,
+    samples: Map<str, Vec<f64>>,
+) -> RunOutcome {
+    let results = Vec.new<BenchResult>()
+    let planned = s.plan(opts.clone())
+    for i in 0..planned.len() {
+        let plan = planned[i].clone()
+        let iterations = plan.iterations
+        let entry = plan.entry
+        let raw: Vec<f64> = match samples.lookup(entry.name.clone()) {
+            .Some(values) => values,
+            .None => [],
+        }
+        let measurement = Measurement.new(raw)
+        let work = entry.work.clone()
+        let throughput: Option<Throughput> = match work {
+            .Some(work) => .Some(Throughput {
+                count: work.count,
+                per_second: if measurement.median_ms > 0.0 {
+                    work.count * 1000.0 / measurement.median_ms
+                } else {
+                    std.f64.INFINITY
+                },
+                unit: work.unit,
+            }),
+            .None => .None,
+        }
+        results.push(BenchResult {
+            name: entry.name,
+            group: entry.group,
+            detail: entry.detail,
+            iterations: iterations,
+            median_ms: measurement.median_ms,
+            min_ms: measurement.min_ms,
+            samples_ms: measurement.samples,
+            throughput,
+        })
+    }
+    let skipped = s.filtered_skipped(opts.clone())
+    let total_median_ms: f64 = 0.0
+    for i in 0..results.len() {
+        total_median_ms += results[i].median_ms
+    }
+    RunOutcome {
+        results,
+        skipped,
+        meta: meta.clone(),
+        setup_ms,
+        total_median_ms,
+        scale: opts.scale,
+        iterations: opts.iterations,
+        warmup: opts.warmup,
+    }
+}

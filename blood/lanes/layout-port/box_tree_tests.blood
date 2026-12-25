@@ -1,0 +1,169 @@
+namespace cruor_layout
+
+// Tests for box_tree.blood. They port the Rust unit tests of
+// crates/layout/src/tree_builder/fixups.rs and box_tree.rs.
+
+fn bt_inline_text(node: u64, text: str) -> BoxNode {
+    BoxNode.text_box(node, text, Style.default())
+}
+
+fn bt_block(node: u64) -> BoxNode {
+    BoxNode.new(.BlockNode, node, .None)
+}
+
+test "box tree: block, inline and table classification" {
+    let block = BoxNode.new(.BlockNode, 1, .None)
+    let cell = BoxNode.new(.TableCell, 2, .None)
+    let text = BoxNode.text_box(3, "x", Style.default())
+    let atom = BoxNode.new(.InlineBlock, 4, .None)
+    let row = BoxNode.new(.AnonymousTableRow, NO_PARENT, .None)
+    let anon = BoxNode.new(.AnonymousBlock, NO_PARENT, .None)
+    assert block.is_block()
+    assert cell.is_block()
+    assert row.is_block()
+    assert text.is_inline()
+    assert atom.is_inline()
+    assert atom.is_atomic_inline()
+    assert cell.is_table_part()
+    assert !block.is_inline()
+    assert !text.is_block()
+    assert anon.is_anonymous()
+    assert !block.is_anonymous()
+    assert block.node_id() == .Some(1)
+    assert row.node_id() == .None
+}
+
+test "box tree: whitespace-only text boxes are collapsible" {
+    assert is_collapsible_whitespace_box(bt_inline_text(1, " \n\t"))
+    assert !is_collapsible_whitespace_box(bt_inline_text(2, " x"))
+    // An empty text box is not "collapsible whitespace": Rust requires non-empty.
+    assert !is_collapsible_whitespace_box(bt_inline_text(3, ""))
+    // A block box with the same text is never a whitespace text box.
+    let block = BoxNode.new(.BlockNode, 4, .None)
+    assert !is_collapsible_whitespace_box(block)
+}
+
+test "box tree: anonymous style inherits font but resets the box model" {
+    let parent = Style.default()
+    parent.font_size = 20
+    parent.bold = true
+    parent.margin = Edges.all(7)
+    let anon = anonymous_style_from(parent)
+    assert anon.font_size == 20
+    assert anon.bold
+    assert anon.margin.top == 0
+    assert anon.display == .Inline
+}
+
+test "box tree: inline runs between blocks are wrapped" {
+    let children: Vec<BoxNode> = [
+        bt_inline_text(1, "a"),
+        bt_block(2),
+        bt_inline_text(3, "b"),
+        bt_inline_text(4, "c"),
+    ]
+    let out = normalize_block_children(children, .None)
+    assert out.len() == 3
+    assert out[0].kind == .AnonymousBlock
+    assert out[1].kind == .BlockNode
+    assert out[2].kind == .AnonymousBlock
+    assert out[0].children.len() == 1
+    assert out[2].children.len() == 2
+}
+
+test "box tree: pure inline or pure block children are unchanged" {
+    let mixed: Vec<BoxNode> = [bt_inline_text(1, "a"), bt_block(2)]
+    let only_inline: Vec<BoxNode> = [bt_inline_text(3, "b")]
+    let only_block: Vec<BoxNode> = [bt_block(4)]
+    assert normalize_block_children(mixed, .None).len() == 2
+    assert normalize_block_children(only_inline, .None).len() == 1
+    assert normalize_block_children(only_block, .None).len() == 1
+}
+
+test "box tree: whitespace-only inline runs are dropped between blocks" {
+    let children: Vec<BoxNode> = [
+        bt_block(1),
+        bt_inline_text(2, "\n  "),
+        bt_block(3),
+    ]
+    let out = normalize_block_children(children, .None)
+    assert out.len() == 2
+    assert out[0].kind == .BlockNode
+    assert out[1].kind == .BlockNode
+}
+
+test "box tree: blocks are split out of an inline box" {
+    let inline = BoxNode.new(.InlineNode, 10, .None)
+    inline.children.push(bt_inline_text(11, "x"))
+    inline.children.push(bt_block(12))
+    inline.children.push(bt_inline_text(13, "y"))
+    let children: Vec<BoxNode> = [inline]
+    let out = split_blocks_out_of_inlines(children)
+    assert out.len() == 3
+    assert out[0].kind == .InlineNode
+    assert out[1].kind == .BlockNode
+    assert out[2].kind == .InlineNode
+    assert out[0].children[0].text == "x"
+    assert out[2].children[0].text == "y"
+}
+
+test "box tree: inline without block children passes through" {
+    let inline = BoxNode.new(.InlineNode, 10, .None)
+    inline.children.push(bt_inline_text(11, "x"))
+    let children: Vec<BoxNode> = [inline]
+    assert split_blocks_out_of_inlines(children).len() == 1
+}
+
+test "box tree: table fixup wraps stray cells in an anonymous row" {
+    let children: Vec<BoxNode> = [
+        BoxNode.new(.TableCell, 1, .None),
+        BoxNode.new(.TableRow, 2, .None),
+    ]
+    let out = table_fixup_children(children, .None)
+    assert out.len() == 2
+    assert out[0].kind == .AnonymousTableRow
+    assert out[0].children[0].kind == .TableCell
+    assert out[1].kind == .TableRow
+}
+
+test "box tree: table fixup wraps other content in a row and cell" {
+    let children: Vec<BoxNode> = [bt_block(1)]
+    let out = table_fixup_children(children, .None)
+    assert out.len() == 1
+    assert out[0].kind == .AnonymousTableRow
+    assert out[0].children[0].kind == .AnonymousTableCell
+    assert out[0].children[0].children[0].kind == .BlockNode
+}
+
+test "box tree: table fixup drops whitespace between rows" {
+    let children: Vec<BoxNode> = [
+        BoxNode.new(.TableRow, 1, .None),
+        bt_inline_text(2, "\n  "),
+        BoxNode.new(.TableRow, 3, .None),
+    ]
+    let out = table_fixup_children(children, .None)
+    assert out.len() == 2
+}
+
+test "box tree: row group fixup wraps non-row children" {
+    let children: Vec<BoxNode> = [
+        BoxNode.new(.TableCell, 1, .None),
+        BoxNode.new(.TableRow, 2, .None),
+    ]
+    let out = row_group_fixup_children(children, .None)
+    assert out.len() == 2
+    assert out[0].kind == .AnonymousTableRow
+    assert out[1].kind == .TableRow
+}
+
+test "box tree: row fixup appends stray content as an anonymous cell" {
+    let children: Vec<BoxNode> = [
+        BoxNode.new(.TableCell, 1, .None),
+        bt_block(2),
+    ]
+    let out = row_fixup_children(children, .None)
+    assert out.len() == 2
+    assert out[0].kind == .TableCell
+    assert out[1].kind == .AnonymousTableCell
+    assert out[1].children[0].kind == .BlockNode
+}

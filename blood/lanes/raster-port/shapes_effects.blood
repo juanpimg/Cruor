@@ -1,0 +1,234 @@
+namespace cruor_raster
+
+// Box shadows and rounded-group compositing.
+// Ported from crates/raster/src/rasterizer/shapes/draw.rs.
+
+// Draws one `box-shadow` layer (outer or inset) with a deterministic blur.
+pub fn Pixmap.draw_box_shadow(
+    mut p: Pixmap,
+    rect: Rect,
+    radii: BorderRadii,
+    shadow: BoxShadow,
+    mut budget: PaintBudget,
+) {
+    if shadow.color.a == 0 || rect.width <= 0.0 || rect.height <= 0.0 {
+        return
+    }
+    let blur = shadow.blur.clamp(0.0, MAX_SHADOW_BLUR)
+    let spread = shadow.spread
+    let pad = shadow_padding(blur)
+    // Silhouette rectangle in device space.
+    let shape = if shadow.inset {
+        rect
+    } else {
+        Rect.new(
+            rect.x + shadow.offset_x - spread,
+            rect.y + shadow.offset_y - spread,
+            (rect.width + 2.0 * spread).max(0.0),
+            (rect.height + 2.0 * spread).max(0.0),
+        )
+    }
+    let shape_radii = if shadow.inset { radii } else { expand_radii(radii, spread) }
+    let shadow_region = Rect.new(
+        shape.x - pad.to_f32(),
+        shape.y - pad.to_f32(),
+        shape.width + 2.0 * pad.to_f32(),
+        shape.height + 2.0 * pad.to_f32(),
+    )
+    let clip = match p.clip_rect() {
+        .Some(clip) => clip,
+        .None => return,
+    }
+    let x0 = shadow_region.x.max(clip.x).floor().max(0.0).to_i64()
+    let y0 = shadow_region.y.max(clip.y).floor().max(0.0).to_i64()
+    let x1 = (shadow_region.x + shadow_region.width).min(clip.x + clip.width).ceil().min(p.width.to_f32()).to_i64()
+    let y1 = (shadow_region.y + shadow_region.height).min(clip.y + clip.height).ceil().min(p.height.to_f32()).to_i64()
+    if x0 >= x1 || y0 >= y1 {
+        return
+    }
+    let width = (x1 - x0).to_u64()
+    let height = (y1 - y0).to_u64()
+    if width.saturating_mul(height) > MAX_ROUNDED_GROUP_PIXELS {
+        // Defensive cap: skip pathological shadow regions (documented).
+        return
+    }
+    // The mask and blur scratch are charged; past the cap the decoration is
+    // dropped rather than allocating per layer (#1415).
+    let charged = match budget.reserve_shadow(width.saturating_mul(height)) {
+        .Some(charged) => charged,
+        .None => return,
+    }
+    let corners = resolve_corner_radii(shape, shape_radii)
+    let has_hole = shadow.inset
+    let hole_rect = Rect.new(
+        rect.x + shadow.offset_x + spread,
+        rect.y + shadow.offset_y + spread,
+        (rect.width - 2.0 * spread).max(0.0),
+        (rect.height - 2.0 * spread).max(0.0),
+    )
+    let hole_radii = expand_radii(radii, -spread)
+    let mask = Vec.with_capacity(width * height)
+    let i = 0u64
+    while i < width * height {
+        mask.push(0.0)
+        i += 1
+    }
+    let local_y = 0u64
+    while local_y < height {
+        let y = y0 + local_y.to_i64()
+        let local_x = 0u64
+        while local_x < width {
+            let x = x0 + local_x.to_i64()
+            let px = x.to_f32() + 0.5
+            let py = y.to_f32() + 0.5
+            let outer = if point_in_rounded_rect(shape, corners, px, py) { 1.0 } else { 0.0 }
+            let value = if has_hole {
+                let hole_corners = resolve_corner_radii(hole_rect, hole_radii)
+                if point_in_rounded_rect(hole_rect, hole_corners, px, py) { 0.0 } else { outer }
+            } else {
+                outer
+            }
+            mask[local_y * width + local_x] = value
+            local_x += 1
+        }
+        local_y += 1
+    }
+    blur_mask(mask, width, height, blur)
+    // CSS Backgrounds 3 §7.1: an outer shadow is drawn outside the border edge
+    // only; it is clipped inside the border box (sharp edge, after the blur).
+    if !shadow.inset {
+        let box_corners = resolve_corner_radii(rect, radii)
+        let local_y = 0u64
+        while local_y < height {
+            let y = y0 + local_y.to_i64()
+            let local_x = 0u64
+            while local_x < width {
+                let x = x0 + local_x.to_i64()
+                let px = x.to_f32() + 0.5
+                let py = y.to_f32() + 0.5
+                if point_in_rounded_rect(rect, box_corners, px, py) {
+                    mask[local_y * width + local_x] = 0.0
+                }
+                local_x += 1
+            }
+            local_y += 1
+        }
+    }
+    let local_y = 0u64
+    while local_y < height {
+        let y = y0 + local_y.to_i64()
+        let local_x = 0u64
+        while local_x < width {
+            let x = x0 + local_x.to_i64()
+            let alpha = mask[local_y * width + local_x]
+            if shadow.inset {
+                // Keep the inset shadow inside the border box shape.
+                alpha = alpha * rounded_rect_coverage(rect, radii, x.to_f32() + 0.5, y.to_f32() + 0.5)
+            }
+            p.blend_coverage(x, y, shadow.color, alpha.min(1.0))
+            local_x += 1
+        }
+        local_y += 1
+    }
+    budget.release_shadow(charged)
+}
+
+// Applies a rounded-clip group: composites the offscreen `buffer` through an
+// antialiased rounded mask.
+pub fn Pixmap.composite_rounded_group(
+    mut p: Pixmap,
+    rect: Rect,
+    radii: BorderRadii,
+    buffer: Pixmap,
+    origin_x: i64,
+    origin_y: i64,
+) {
+    let clip = match p.clip_rect() {
+        .Some(clip) => clip,
+        .None => return,
+    }
+    let safe = RoundedSafeBox.new(rect, radii)
+    let corners = safe.corners
+    let clip_x0 = (clip.x - 0.5).ceil().max(0.0).to_i64()
+    let clip_y0 = (clip.y - 0.5).ceil().max(0.0).to_i64()
+    let clip_x1 = ((clip.x + clip.width - 0.5).ceil().to_i64()).min(p.width.to_i64())
+    let clip_y1 = ((clip.y + clip.height - 0.5).ceil().to_i64()).min(p.height.to_i64())
+    let y_start = (clip_y0 - origin_y).clamp(0, buffer.height.to_i64()).to_u32()
+    let y_end = (clip_y1 - origin_y).clamp(0, buffer.height.to_i64()).to_u32()
+    let x_start = (clip_x0 - origin_x).clamp(0, buffer.width.to_i64()).to_u32()
+    let x_end = (clip_x1 - origin_x).clamp(0, buffer.width.to_i64()).to_u32()
+    let dst_stride = p.width.to_u64()
+    let src_stride = buffer.width.to_u64()
+    let y = y_start
+    while y < y_end {
+        let dest_y = origin_y + y.to_i64()
+        let py = dest_y.to_f32() + 0.5
+        let dst_row = dest_y.to_u64() * dst_stride
+        let src_row = y.to_u64() * src_stride
+        let sx_lo = 0u32
+        let sx_hi = 0u32
+        let has_interior = false
+        match safe.span_for_row(dest_y) {
+            .Some(pair) => {
+                let lo = (pair.0 - origin_x).clamp(x_start.to_i64(), x_end.to_i64()).to_u32()
+                let hi = (pair.1 - origin_x).clamp(x_start.to_i64(), x_end.to_i64()).to_u32()
+                if lo < hi {
+                    sx_lo = lo
+                    sx_hi = hi
+                    has_interior = true
+                }
+            }
+            .None => {}
+        }
+        let edge_a_start = x_start
+        let edge_a_end = x_end
+        let edge_b_start = 0u32
+        let edge_b_end = 0u32
+        if has_interior {
+            let x = sx_lo
+            while x < sx_hi {
+                let src = buffer.pixels[src_row + x.to_u64()]
+                if src.a != 0 {
+                    let dst_lo = (origin_x + x.to_i64()).to_u64()
+                    p.pixels[dst_row + dst_lo] = blend_over(p.pixels[dst_row + dst_lo], src)
+                }
+                x += 1
+            }
+            edge_a_end = sx_lo
+            edge_b_start = sx_hi
+            edge_b_end = x_end
+        }
+        let x = edge_a_start
+        while x < edge_a_end {
+            composite_rounded_edge(p, dst_row, rect, corners, origin_x, x, py, buffer, src_row)
+            x += 1
+        }
+        let x2 = edge_b_start
+        while x2 < edge_b_end {
+            composite_rounded_edge(p, dst_row, rect, corners, origin_x, x2, py, buffer, src_row)
+            x2 += 1
+        }
+        y += 1
+    }
+}
+
+fn composite_rounded_edge(
+    mut p: Pixmap,
+    dst_row: u64,
+    rect: Rect,
+    corners: [(f32, f32); 4],
+    origin_x: i64,
+    x: u32,
+    py: f32,
+    buffer: Pixmap,
+    src_row: u64,
+) {
+    let src = buffer.pixels[src_row + x.to_u64()]
+    if src.a == 0 {
+        return
+    }
+    let dest_x = origin_x + x.to_i64()
+    let coverage = rounded_rect_coverage_with_corners(rect, corners, dest_x.to_f32() + 0.5, py)
+    let index = dst_row + dest_x.to_u64()
+    p.pixels[index] = blend_direct_coverage(p.pixels[index], src, coverage)
+}

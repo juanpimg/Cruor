@@ -1,0 +1,204 @@
+namespace cruor_core
+
+// Ports src/unit_tests/arena_core.rs (first half): arena identity, handle
+// validity and core mutations.
+
+test "corrupt free list entry is skipped in release too" {
+    let doc = Document.new()
+    let a = doc.create_text_node("a")
+    let occupied = a.index()
+    // Inject a corrupt entry pointing at a live slot (#1467).
+    doc.free_list.push(occupied.to_u32())
+    let b = doc.create_text_node("b")
+    assert b.index() != occupied
+    assert doc.node(a).as_text() == .Some("a")
+}
+
+test "node id handle is four bytes" {
+    // Rust also asserts `size_of::<Option<NodeId>>() == 4` through NonZeroU32's
+    // niche. Blood's Option has no niche optimisation: it is 8 bytes here
+    // (NOTES.md).
+    assert std.mem.size_of<NodeId>() == 4
+    assert std.mem.size_of<Option<NodeId>>() == 8
+}
+
+test "append insert before and detach preserve sibling invariants" {
+    let doc = Document.new()
+    let root = doc.root()
+    let div = doc.create_element(Namespace.Html, "div", [])
+    let p1 = doc.create_element(Namespace.Html, "p", [])
+    let p2 = doc.create_element(Namespace.Html, "p", [])
+    let span = doc.create_element(Namespace.Html, "span", [])
+    let _ = doc.append_child(root, div)
+    let _ = doc.append_child(div, p1)
+    let _ = doc.append_child(div, p2)
+    let _ = doc.insert_before(p2, span)
+    assert doc.children(div) == [p1, span, p2]
+    assert doc.node(div).first_child == .Some(p1)
+    assert doc.node(div).last_child == .Some(p2)
+    assert doc.node(span).prev_sibling == .Some(p1)
+    assert doc.node(span).next_sibling == .Some(p2)
+    // Detach middle child and verify the O(1) splice.
+    doc.detach(span)
+    assert doc.children(div) == [p1, p2]
+    assert doc.node(p1).next_sibling == .Some(p2)
+    assert doc.node(p2).prev_sibling == .Some(p1)
+    assert doc.node(span).parent == .None
+}
+
+test "append text and insert text before coalesce adjacent text nodes" {
+    let doc = Document.new()
+    let body = doc.create_element(Namespace.Html, "body", [])
+    let table = doc.create_element(Namespace.Html, "table", [])
+    let _ = doc.append_child(doc.root(), body)
+    let t1 = doc.append_text(body, "Hello") ?? NodeId.from_index(0)
+    let t2 = doc.append_text(body, " ") ?? NodeId.from_index(0)
+    let _ = doc.append_child(body, table)
+    // t1 and t2 must have coalesced into the same Text node.
+    assert t1 == t2
+    // Foster parenting simulation: insert text before <table>.
+    let t3 = doc.insert_text_before(table, "World!") ?? NodeId.from_index(0)
+    assert t1 == t3
+    assert doc.node(t1).kind == NodeKind.Text(utf16_units("Hello World!"))
+}
+
+test "template element allocates inert document fragment" {
+    let doc = Document.new()
+    let tmpl = doc.create_element(Namespace.Html, "template", [])
+    let frag_id = match doc.node(tmpl).as_element() {
+        .Some(el) => match el.template_contents {
+            .Some(frag) => frag,
+            .None => {
+                assert false
+                NodeId.from_index(0)
+            }
+        },
+        .None => {
+            assert false
+            NodeId.from_index(0)
+        }
+    }
+    assert doc.node(frag_id).kind == NodeKind.DocumentFragment
+}
+
+test "reparent children rejects cycles without partial moves" {
+    // #683: moving a parent's children under a target inside the moved set.
+    let doc = Document.new()
+    let root = doc.root()
+    let a = doc.create_element(Namespace.Html, "div", [])
+    let b = doc.create_element(Namespace.Html, "div", [])
+    let d = doc.create_element(Namespace.Html, "div", [])
+    let c = doc.create_element(Namespace.Html, "div", [])
+    let _ = doc.append_child(root, a)
+    let _ = doc.append_child(a, b)
+    let _ = doc.append_child(a, c)
+    let _ = doc.append_child(b, d)
+    assert !doc.reparent_children(a, d)
+    assert doc.node(a).first_child == .Some(b)
+    assert doc.node(b).first_child == .Some(d)
+    assert doc.node(d).first_child == .None
+    // The trivial variant: the target is a direct child.
+    assert !doc.reparent_children(a, b)
+    assert doc.node(a).first_child == .Some(b)
+    assert doc.node(b).first_child == .Some(d)
+    // A legal move still works.
+    let target = doc.create_element(Namespace.Html, "section", [])
+    let _ = doc.append_child(root, target)
+    assert doc.reparent_children(a, target)
+    assert doc.node(a).first_child == .None
+    assert doc.node(target).first_child == .Some(b)
+    assert doc.node(target).last_child == .Some(c)
+    assert doc.validate_invariants().is_ok()
+}
+
+test "insert node fragment expansion is all or nothing" {
+    // #685: a fragment whose second child cannot move must leave both the
+    // fragment and the destination untouched.
+    let doc = Document.new()
+    let root = doc.root()
+    let anc = doc.create_element(Namespace.Html, "div", [])
+    let p = doc.create_element(Namespace.Html, "p", [])
+    let _ = doc.append_child(root, anc)
+    let _ = doc.append_child(anc, p)
+    let fragment = doc.create_document_fragment()
+    let x = doc.create_element(Namespace.Html, "span", [])
+    let _ = doc.append_child(fragment, x)
+    let _ = doc.append_child(fragment, anc)
+    let err = match doc.insert_node(p, fragment, .None) {
+        .Err(err) => err,
+        .Ok(_) => {
+            assert false
+            DomError.NodeLimitExceeded
+        }
+    }
+    match err {
+        .HierarchyRequest { .. } => {}
+        _ => assert false,
+    }
+    assert doc.node(fragment).first_child == .Some(x)
+    assert doc.node(x).parent == .Some(fragment)
+    assert doc.node(p).first_child == .None
+    assert doc.node(anc).parent == .Some(fragment)
+    assert doc.validate_invariants().is_ok()
+}
+
+test "reparent children moves entire child chain" {
+    let doc = Document.new()
+    let old_p = doc.create_element(Namespace.Html, "b", [])
+    let new_p = doc.create_element(Namespace.Html, "i", [])
+    let c1 = doc.create_element(Namespace.Html, "span", [])
+    let c2 = doc.create_element(Namespace.Html, "em", [])
+    let _ = doc.append_child(old_p, c1)
+    let _ = doc.append_child(old_p, c2)
+    let _ = doc.reparent_children(old_p, new_p)
+    assert doc.children(old_p).len() == 0
+    assert doc.children(new_p) == [c1, c2]
+    assert doc.node(c1).parent == .Some(new_p)
+    assert doc.node(c2).parent == .Some(new_p)
+}
+
+test "append child rejects self and ancestor cycles in release" {
+    let doc = Document.new()
+    let root = doc.root()
+    let outer = doc.create_element(Namespace.Html, "div", [])
+    let inner = doc.create_element(Namespace.Html, "p", [])
+    let grandchild = doc.create_element(Namespace.Html, "span", [])
+    assert doc.append_child(root, outer)
+    assert doc.append_child(outer, inner)
+    assert doc.append_child(inner, grandchild)
+    // Self-insertion must be rejected, not corrupt the arena.
+    assert !doc.append_child(inner, inner)
+    assert doc.node(inner).parent == .Some(outer)
+    // Ancestor under descendant must be rejected (would create a cycle).
+    assert !doc.append_child(grandchild, outer)
+    assert !doc.append_child(inner, outer)
+    assert doc.node(outer).parent == .Some(root)
+    assert doc.node(outer).first_child == .Some(inner)
+    assert doc.children(root) == [outer]
+    // ancestors() terminates on the intact tree.
+    assert doc.ancestors(grandchild) == [inner, outer, root]
+}
+
+test "insert before detached reference does not panic" {
+    let doc = Document.new()
+    let root = doc.root()
+    let detached_ref = doc.create_element(Namespace.Html, "b", [])
+    let node = doc.create_element(Namespace.Html, "i", [])
+    let sibling = doc.create_element(Namespace.Html, "u", [])
+    let _ = doc.append_child(root, sibling)
+    // Reference sibling without a parent: clean early return, no panic.
+    assert !doc.insert_before(detached_ref, node)
+    assert doc.node(node).parent == .None
+    assert doc.node(sibling).parent == .Some(root)
+    // Self-insertion and ancestor-into-descendant are rejected too.
+    assert doc.insert_before(sibling, node)
+    assert doc.children(root) == [node, sibling]
+    assert !doc.insert_before(node, node)
+    let nested = doc.create_element(Namespace.Html, "div", [])
+    let child = doc.create_element(Namespace.Html, "em", [])
+    assert doc.append_child(nested, child)
+    assert doc.append_child(root, nested)
+    // `nested` is an ancestor of `child`; inserting it before would cycle.
+    assert !doc.insert_before(child, nested)
+    assert doc.node(nested).parent == .Some(root)
+}

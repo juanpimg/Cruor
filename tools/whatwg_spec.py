@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-Megi Engine — WHATWG & W3C Specification Fetcher, Cache Manager & Normative Extractor.
+Cruor Engine — WHATWG & W3C Specification Fetcher, Cache Manager & Normative Extractor.
 
 Fetches, caches, indexes, and extracts formal algorithm sections and error tables
 from the official WHATWG HTML Living Standard (https://html.spec.whatwg.org/multipage/),
@@ -113,7 +113,7 @@ def ensure_cached(
     url = SPEC_URLS[filename]
     req = urllib.request.Request(
         url,
-        headers={"User-Agent": "MegiBrowserEngine-SpecTool/0.1 (+https://github.com/juanpimg/Megi)"},
+        headers={"User-Agent": "CruorBrowserEngine-SpecTool/0.1 (+https://github.com/juanpimg/Cruor)"},
     )
     tmp_path: Optional[Path] = None
     sidecar_tmp: Optional[Path] = None

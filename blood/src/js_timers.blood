@@ -1,0 +1,410 @@
+namespace js
+
+// W7 / WS-7.1: bounded timer queue, timer-capable globals and DOMContentLoaded.
+//
+// The pure queue (`TimerQueue`, `timer_set`, `timer_clear`, `timer_due`,
+// `timer_pending`) owns callback Values without capabilities: due times are
+// absolute milliseconds supplied by the caller, and callbacks are invoked only
+// by the host-side `Interp.timers_run_due`.
+//
+// `Interp` has no timer field in interp.blood (outside this work package), so
+// the persistent state lives in the interpreter heap: `install_dom` installs
+// `setTimeout` / `setInterval` / `clearTimeout` / `clearInterval` as JS
+// functions that store their callback Values in hidden `__timer|...` listener
+// arrays on the `document` global (reusing js_dom_events.blood storage).
+// `Interp.timers_collect` / `timers_store` materialize a pure TimerQueue from
+// that heap state so host code can inspect or drive it deterministically.
+//
+// WHATWG HTML §8.1.6 (timers), §13.2.6.4.7 / DOM §4.6 (DOMContentLoaded).
+
+/// Hard cap on simultaneously pending timers, one-shot and repeating alike.
+pub const MAX_TIMERS: u64 = 64
+
+const TIMER_KEY_PREFIX: str = "__timer|"
+const TIMER_MAX_SAFE_MS: u64 = 9_007_199_254_740_992
+
+pub struct TimerEntry {
+    pub id: u64,
+    pub callback: Value,
+    pub due_ms: u64,
+    pub interval_ms: u64,
+    pub repeat: bool,
+}
+
+pub struct TimerQueue {
+    pub entries: Vec<TimerEntry>,
+    pub next_id: u64,
+}
+
+pub fn TimerQueue.new() -> TimerQueue {
+    TimerQueue { entries: [], next_id: 1 }
+}
+
+fn timer_sat_add(a: u64, b: u64) -> u64 {
+    if a > std.u64.MAX - b { std.u64.MAX } else { a + b }
+}
+
+/// Parses a decimal or exponent integer string into a saturated u64.
+/// Audit R2 #24: `String(due)` for large timers uses scientific notation, so
+/// parse_f64 (not parse_u64) is required to recover the due time.
+fn timer_parse_u64(s: str) -> u64 {
+    timer_coerce_delay(std.num.parse_f64(s) ?? 0.0)
+}
+
+/// WHATWG HTML §8.1.6: coerce a delay to a non-negative integer millisecond
+/// count (floor for fractional delays, clamp non-finite to 0, saturate large).
+pub fn timer_coerce_delay(n: f64) -> u64 {
+    if !n.is_finite() || n <= 0.0 {
+        return 0
+    }
+    if n >= 9223372036854775808.0 {
+        return std.u64.MAX
+    }
+    std.f64.floor(n).to_u64()
+}
+
+fn timer_key(id: u64, due_ms: u64, repeat: bool, interval_ms: u64) -> str {
+    let out = TIMER_KEY_PREFIX.clone()
+    std.text.push_u64(mut out, id)
+    out.push("|")
+    std.text.push_u64(mut out, due_ms)
+    out.push("|")
+    out.push(if repeat { "1" } else { "0" })
+    out.push("|")
+    std.text.push_u64(mut out, interval_ms)
+    out
+}
+
+/// Schedules `callback` at `now_ms + delay_ms`. Returns `(queue, id)`, where
+/// `id == 0` means the queue is full (MAX_TIMERS) and nothing was added.
+/// Repeating timers never have a zero interval, so they cannot spin a host
+/// loop that polls with `timer_due`.
+pub fn timer_set(
+    move q: TimerQueue,
+    move callback: Value,
+    delay_ms: u64,
+    repeat: bool,
+    now_ms: u64,
+) -> (TimerQueue, u64) {
+    if q.entries.len() >= MAX_TIMERS {
+        return (q, 0)
+    }
+    let id = q.next_id
+    if id == 0 || id == std.u64.MAX {
+        return (q, 0)
+    }
+    q.next_id = id + 1
+    let interval = if delay_ms == 0 { 1 } else { delay_ms }
+    q.entries.push(TimerEntry {
+        id,
+        callback,
+        due_ms: timer_sat_add(now_ms, delay_ms),
+        interval_ms: interval,
+        repeat,
+    })
+    (q, id)
+}
+
+/// Removes the timer with `id` (no-op for unknown ids).
+pub fn timer_clear(move q: TimerQueue, id: u64) -> TimerQueue {
+    let next_id = q.next_id
+    let kept: Vec<TimerEntry> = []
+    for e in q.entries {
+        if e.id != id {
+            kept.push(e.clone())
+        }
+    }
+    TimerQueue { entries: kept, next_id }
+}
+
+/// Callback Value registered under `id`, if still pending.
+pub fn timer_callback(q: TimerQueue, id: u64) -> Option<Value> {
+    for e in q.entries {
+        if e.id == id {
+            return Option.Some(e.callback.clone())
+        }
+    }
+    Option.None
+}
+
+/// Returns `(remaining_queue, due_ids)` for all timers whose `due_ms <= now_ms`.
+/// Due IDs are ordered by `(due_ms, id)`. One-shot due timers are removed;
+/// repeating due timers are advanced to their next `due_ms > now_ms`.
+pub fn timer_due(move q: TimerQueue, now_ms: u64) -> (TimerQueue, Vec<u64>) {
+    let next_id = q.next_id
+    let kept: Vec<TimerEntry> = []
+    let due: Vec<TimerEntry> = []
+    for e in q.entries {
+        if e.due_ms <= now_ms {
+            due.push(e.clone())
+        } else {
+            kept.push(e.clone())
+        }
+    }
+    // Insertion sort by (due_ms, id): stable and tiny (MAX_TIMERS entries).
+    let i = 1
+    while i < due.len() {
+        let cur = due[i].clone()
+        let j = i
+        while j > 0 && (
+            due[j - 1].due_ms > cur.due_ms ||
+            (due[j - 1].due_ms == cur.due_ms && due[j - 1].id > cur.id)
+        ) {
+            due[j] = due[j - 1].clone()
+            j -= 1
+        }
+        due[j] = cur
+        i += 1
+    }
+    let due_ids: Vec<u64> = []
+    for e in due {
+        due_ids.push(e.id)
+        if e.repeat {
+            let step = if e.interval_ms == 0 { 1 } else { e.interval_ms }
+            let next_due = timer_sat_add(e.due_ms, step)
+            let mut_due = next_due
+            let steps: u64 = 0
+            while mut_due <= now_ms && steps < 1024 {
+                mut_due = timer_sat_add(mut_due, step)
+                steps += 1
+            }
+            if mut_due <= now_ms {
+                mut_due = timer_sat_add(now_ms, step)
+            }
+            let updated = TimerEntry {
+                id: e.id,
+                callback: e.callback.clone(),
+                due_ms: mut_due,
+                interval_ms: step,
+                repeat: true,
+            }
+            kept.push(updated)
+        }
+    }
+    (TimerQueue { entries: kept, next_id }, due_ids)
+}
+
+/// Whether any timer is still pending.
+pub fn timer_pending(q: TimerQueue) -> bool {
+    q.entries.len() > 0
+}
+
+// --- interpreter-backed persistent state ---------------------------------
+
+// Installed by `Interp.install_dom`: page-visible timer globals backed by
+// hidden `__timer|id|due|repeat|interval` listener arrays on `document`.
+// The `document` global is created before this runs.
+const TIMERS_BOOTSTRAP: str = r#"
+function __timer_add(fn, delay, repeat) {
+  var ms = Number(delay);
+  if (!(ms >= 0) || ms === Infinity) { ms = 0; }
+  else { ms = Math.floor(ms); }
+  var ls = document.__listeners;
+  var active = 0;
+  var max_id = 0;
+  if (ls) {
+    for (var k in ls) {
+      if (k.indexOf('__timer|') === 0) {
+        active = active + 1;
+        var parts = k.split('|');
+        var n = Number(parts[1]);
+        if (n > max_id) { max_id = n; }
+      }
+    }
+  }
+  if (active >= 64 || max_id >= 9007199254740991) { return 0; }
+  var id = max_id + 1;
+  var due = Number(Date.now()) + ms;
+  var kind = '__timer|' + String(id) + '|' + String(due) + '|' + (repeat ? 1 : 0) + '|' + String(ms);
+  if (!ls) { ls = {}; document.__listeners = ls; }
+  ls[kind] = [fn];
+  if (!ls[kind] || ls[kind].length !== 1) { return 0; }
+  return id;
+}
+function setTimeout(fn, delay) { return __timer_add(fn, delay, false); }
+function setInterval(fn, delay) { return __timer_add(fn, delay, true); }
+function __timer_clear(id) {
+  var ls = document.__listeners;
+  if (!ls) { return; }
+  var prefix = '__timer|' + String(id) + '|';
+  for (var k in ls) {
+    if (k.indexOf(prefix) === 0) { delete ls[k]; }
+  }
+}
+function clearTimeout(id) { __timer_clear(id); }
+function clearInterval(id) { __timer_clear(id); }
+"#
+
+/// Installs the four timer globals on an interpreter with `document` installed.
+/// Audit R2 #23: there is no writable `__timer_next` global; ids are derived
+/// from live timer keys so page scripts cannot hijack the counter.
+pub fn Interp.timers_install(mut ix: Interp) {
+    let _ = ix.run_source(TIMERS_BOOTSTRAP)
+}
+
+fn Interp.timer_doc(ix: Interp) -> Option<u64> {
+    match ix.lookup("document") {
+        .Obj(h) => Option.Some(h),
+        _ => Option.None,
+    }
+}
+
+fn Interp.timer_listeners(mut ix: Interp, doc: u64) -> u64 {
+    match ix.own_prop(doc, "__listeners") {
+        .Some(v) => match v {
+            .Obj(h) => h,
+            _ => ix.timer_new_listeners(doc),
+        },
+        .None => ix.timer_new_listeners(doc),
+    }
+}
+
+fn Interp.timer_new_listeners(mut ix: Interp, doc: u64) -> u64 {
+    let h = ix.alloc_object(Option.Some(OBJECT_PROTO))
+    ix.set_event_prop(doc, "__listeners", Value.Obj(h))
+    h
+}
+
+/// Rebuilds the pure TimerQueue from the interpreter's hidden timer state.
+pub fn Interp.timers_collect(ix: Interp) -> TimerQueue {
+    let q = TimerQueue { entries: [], next_id: 1 }
+    let doc = match ix.timer_doc() {
+        .Some(h) => h,
+        .None => return q,
+    }
+    let listeners = match ix.own_prop(doc, "__listeners") {
+        .Some(v) => match v {
+            .Obj(h) => h,
+            _ => return q,
+        },
+        .None => return q,
+    }
+    let seen: Vec<u64> = []
+    for prop in ix.heap[listeners].props.clone() {
+        if q.entries.len() >= MAX_TIMERS {
+            break
+        }
+        if !prop.key.starts_with(TIMER_KEY_PREFIX) {
+            continue
+        }
+        // Audit R2 #23: ignore keys whose shape or callback was tampered with.
+        let parts = prop.key.split("|")
+        if parts.len() != 5 {
+            continue
+        }
+        let id = timer_parse_u64(parts[1])
+        let due_ms = timer_parse_u64(parts[2])
+        let repeat = parts[3] == "1" || parts[3] == "0"
+        let interval_ms = timer_parse_u64(parts[4])
+        if id < 1 || id >= std.u64.MAX || !repeat || due_ms > TIMER_MAX_SAFE_MS {
+            continue
+        }
+        let dup = false
+        for old in seen {
+            if old == id { dup = true }
+        }
+        if dup { continue }
+        seen.push(id)
+        let interval = if interval_ms == 0 { 1 } else { interval_ms }
+        match prop.value {
+            .Obj(a) => {
+                if ix.heap[a].tag == .Array && ix.heap[a].items.len() == 1 {
+                    let cb = ix.heap[a].items[0].clone()
+                    if is_callable(ix, cb.clone()) {
+                        q.entries.push(TimerEntry {
+                            id,
+                            callback: cb,
+                            due_ms,
+                            interval_ms: interval,
+                            repeat: parts[3] == "1",
+                        })
+                    }
+                }
+            },
+            _ => {},
+        }
+    }
+    let next = q.next_id
+    for e in q.entries {
+        if e.id >= next { q.next_id = e.id + 1 }
+    }
+    q
+}
+
+/// Replaces the interpreter's hidden timer state with `q`.
+pub fn Interp.timers_store(mut ix: Interp, q: TimerQueue) {
+    let doc = match ix.timer_doc() {
+        .Some(h) => h,
+        .None => return,
+    }
+    let listeners = ix.timer_listeners(doc)
+    let kept: Vec<Prop> = []
+    for p in ix.heap[listeners].props.clone() {
+        if !p.key.starts_with(TIMER_KEY_PREFIX) {
+            kept.push(p.clone())
+        }
+    }
+    ix.heap[listeners].props = kept
+    let next_id = q.next_id
+    for e in q.entries {
+        let arr = ix.alloc_array([e.callback.clone()])
+        let key = timer_key(e.id, e.due_ms, e.repeat, e.interval_ms)
+        ix.push_prop(listeners, key, Value.Obj(arr))
+    }
+    let _ = next_id
+}
+
+/// Runs every timer due at `now_ms`, in `(due_ms, id)` order. Thrown callback
+/// errors are swallowed so remaining due timers still run. Returns fired ids.
+pub fn Interp.timers_run_due(mut ix: Interp, now_ms: u64) -> Vec<u64> {
+    ix.now = now_ms.to_f64()
+    let q = ix.timers_collect()
+    let (remaining, due) = timer_due(q.clone(), now_ms)
+    // Store first so callbacks may register or cancel timers of their own.
+    ix.timers_store(remaining)
+    let fired: Vec<u64> = []
+    for id in due {
+        match timer_callback(q.clone(), id) {
+            .Some(cb) => {
+                // Each timer callback is a fresh task with its own step budget.
+                // Budget RangeErrors are swallowed like other thrown callbacks
+                // so remaining due timers still run (audit R2 #8).
+                ix.steps = 0
+                let outcome: Option<Value> = try {
+                    let _ = ix.call(cb, Value.Undefined, [])?
+                    Option.None
+                } catch {
+                    JsError.Thrown { value } => Option.Some(value),
+                }
+                let _ = outcome
+                fired.push(id)
+            },
+            .None => {},
+        }
+    }
+    fired
+}
+
+/// Whether the interpreter has any pending timer callback.
+pub fn Interp.timers_pending(ix: Interp) -> bool {
+    timer_pending(ix.timers_collect())
+}
+
+// --- DOMContentLoaded ------------------------------------------------------
+
+/// Fires `DOMContentLoaded` once on the canonical `document` global (where page
+/// scripts register listeners). Audit R2 #22: the arena document wrapper is not
+/// a second dispatch target. Pure: no capabilities, no panics on thrown
+/// listeners. Returns the number of listeners invoked.
+pub fn dispatch_dom_content_loaded(mut ix: Interp, d: cruor.Dom) -> (Interp, u64) {
+    let _nodes = cruor.Dom.len(d)
+    let fired = 0
+    let doc_v = ix.lookup("document")
+    match doc_v {
+        .Obj(_) => {
+            fired += ix.dispatch_event_named(doc_v, "DOMContentLoaded")
+        },
+        _ => {},
+    }
+    (ix.clone(), fired)
+}

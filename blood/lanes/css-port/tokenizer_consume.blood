@@ -1,0 +1,213 @@
+namespace cruor_css
+
+// W3C CSS Syntax Module Level 3 tokenizer: numeric, string, url, ident-like and
+// unicode-range token consumption (sections 4.3.3 - 4.3.15).
+// Ported from crates/css/src/tokenizer/chunk2.rs.
+
+// Consumes a number per section 4.3.13.
+pub fn CssTokenizer.consume_number(mut t: CssTokenizer) -> (f64, NumberType, Option<u32>) {
+    let type_flag: NumberType = .Integer
+    let repr: str = ""
+    let sign: Option<u32> = .None
+    if t.peek() is .Some(ch) && (ch == '+' || ch == '-') {
+        sign = .Some(ch)
+        std.text.push_scalar(mut repr, ch)
+        t.consume()
+    }
+    while t.peek() is .Some(ch) && is_digit(ch) {
+        std.text.push_scalar(mut repr, ch)
+        t.consume()
+    }
+    if cp_is(t.peek(), '.') && (t.peek2() is .Some(ch) && is_digit(ch)) {
+        type_flag = .Number
+        std.text.push_scalar(mut repr, '.')
+        t.consume() // '.'
+        while t.peek() is .Some(d) && is_digit(d) {
+            std.text.push_scalar(mut repr, d)
+            t.consume()
+        }
+    }
+    if cp_is(t.peek(), 'e') || cp_is(t.peek(), 'E') {
+        let next2 = t.peek2()
+        let next3 = t.peek3()
+        let has_exp = (next2 is .Some(d) && is_digit(d))
+            || ((cp_is(next2, '+') || cp_is(next2, '-')) && next3 is .Some(d3) && is_digit(d3))
+        if has_exp {
+            type_flag = .Number
+            let e = t.consume() ?? 0
+            std.text.push_scalar(mut repr, e) // 'e' or 'E'
+            if t.peek() is .Some(s) && (s == '+' || s == '-') {
+                std.text.push_scalar(mut repr, s)
+                t.consume()
+            }
+            while t.peek() is .Some(d) && is_digit(d) {
+                std.text.push_scalar(mut repr, d)
+                t.consume()
+            }
+        }
+    }
+    let value = std.num.parse_f64(repr) ?? 0.0
+    (value, type_flag, sign)
+}
+
+// Consumes a numeric token per section 4.3.3.
+pub fn CssTokenizer.consume_numeric_token(mut t: CssTokenizer) -> CssToken {
+    let (value, type_flag, sign) = t.consume_number()
+    if starts_ident_sequence(t.peek(), t.peek2(), t.peek3()) {
+        let unit = t.consume_ident_sequence()
+        .Dimension { value, type_flag, sign, unit }
+    } else if cp_is(t.peek(), '%') {
+        t.consume()
+        .Percentage { value, sign }
+    } else {
+        .Number { value, type_flag, sign }
+    }
+}
+
+// Consumes a string token per section 4.3.5. Assumes the initial quote was consumed.
+pub fn CssTokenizer.consume_string_token(mut t: CssTokenizer, ending_code_point: u32) -> CssToken {
+    let string: str = ""
+    while t.consume() is .Some(ch) {
+        if ch == ending_code_point {
+            return .String(string)
+        }
+        if ch == '\n' {
+            t.reconsume()
+            return .BadString
+        }
+        if ch == '\\' {
+            if t.peek().is_none() {
+                // EOF after backslash: nothing to add.
+            } else if cp_is(t.peek(), '\n') {
+                t.consume() // escaped newline: line continuation
+            } else {
+                let escaped = t.consume_escaped_code_point()
+                std.text.push_scalar(mut string, escaped)
+            }
+        } else {
+            std.text.push_scalar(mut string, ch)
+        }
+    }
+    .String(string)
+}
+
+// Consumes the remnants of a bad url per section 4.3.15.
+pub fn CssTokenizer.consume_remnants_of_bad_url(mut t: CssTokenizer) {
+    while t.consume() is .Some(ch) {
+        if ch == ')' {
+            break
+        }
+        if is_valid_escape(.Some(ch), t.peek()) {
+            t.consume_escaped_code_point()
+        }
+    }
+}
+
+// Consumes a url token per section 4.3.6. Assumes `url(` was consumed.
+pub fn CssTokenizer.consume_url_token(mut t: CssTokenizer) -> CssToken {
+    while t.peek() is .Some(c) && is_whitespace(c) {
+        t.consume()
+    }
+    let url: str = ""
+    while t.consume() is .Some(ch) {
+        if ch == ')' {
+            return .Url(url)
+        }
+        if is_whitespace(ch) {
+            while t.peek() is .Some(c) && is_whitespace(c) {
+                t.consume()
+            }
+            if cp_is(t.peek(), ')') {
+                t.consume()
+                return .Url(url)
+            }
+            if t.peek().is_none() {
+                return .Url(url)
+            }
+            t.consume_remnants_of_bad_url()
+            return .BadUrl
+        }
+        if ch == '"' || ch == '\'' || ch == '(' {
+            t.consume_remnants_of_bad_url()
+            return .BadUrl
+        }
+        if ch == '\\' {
+            if is_valid_escape(.Some(ch), t.peek()) {
+                let escaped = t.consume_escaped_code_point()
+                std.text.push_scalar(mut url, escaped)
+            } else {
+                t.consume_remnants_of_bad_url()
+                return .BadUrl
+            }
+        } else if is_non_printable(ch) {
+            t.consume_remnants_of_bad_url()
+            return .BadUrl
+        } else {
+            std.text.push_scalar(mut url, ch)
+        }
+    }
+    .Url(url)
+}
+
+// Consumes an ident-like token per section 4.3.4.
+pub fn CssTokenizer.consume_ident_like_token(mut t: CssTokenizer) -> CssToken {
+    let string = t.consume_ident_sequence()
+    if eq_ignore_ascii_case(string, "url") && cp_is(t.peek(), '(') {
+        t.consume() // '('
+        let ws_offset: u64 = 0
+        while at(t.input, t.pos + ws_offset) is .Some(c) && is_whitespace(c) {
+            ws_offset += 1
+        }
+        let next_non_ws = at(t.input, t.pos + ws_offset)
+        if cp_is(next_non_ws, '"') || cp_is(next_non_ws, '\'') {
+            .Function(string)
+        } else {
+            t.consume_url_token()
+        }
+    } else if cp_is(t.peek(), '(') {
+        t.consume() // '('
+        .Function(string)
+    } else {
+        .Ident(string)
+    }
+}
+
+// Consumes a unicode-range token per section 4.3.14. The input is at `U`
+// (already reconsumed); produces the inclusive `(start, end)` interval.
+pub fn CssTokenizer.consume_unicode_range_token(mut t: CssTokenizer) -> CssToken {
+    t.consume() // 'U' | 'u'
+    t.consume() // '+'
+    let start_digits: str = ""
+    while start_digits.len() < 6 {
+        if t.peek() is .Some(ch) && is_hex_digit(ch) {
+            std.text.push_scalar(mut start_digits, ch)
+            t.consume()
+        } else {
+            break
+        }
+    }
+    let wildcards: u64 = 0
+    while wildcards + start_digits.len() < 6 && cp_is(t.peek(), '?') {
+        t.consume()
+        wildcards += 1
+    }
+    let end_digits = start_digits.clone()
+    if wildcards > 0 {
+        for _ in 0..wildcards {
+            std.text.push_scalar(mut start_digits, '0')
+            std.text.push_scalar(mut end_digits, 'F')
+        }
+    } else if cp_is(t.peek(), '-') && (t.peek2() is .Some(c) && is_hex_digit(c)) {
+        t.consume() // '-'
+        end_digits = ""
+        while end_digits.len() < 6 {
+            if t.peek() is .Some(ch) && is_hex_digit(ch) {
+                std.text.push_scalar(mut end_digits, ch)
+                t.consume()
+            } else {
+                break
+            }
+        }
+    }
+    .UnicodeRange { start: hex_digits(start_digits), end: hex_digits(end_digits) }
+}

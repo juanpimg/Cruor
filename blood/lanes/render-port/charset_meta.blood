@@ -1,0 +1,189 @@
+namespace cruor_render
+
+// <meta charset> prescan and the CSS @charset declaration scan.
+// Ported from crates/render/src/charset.rs.
+
+// Maximum number of leading bytes scanned for a <meta charset> declaration.
+const META_PRESCAN_BYTES: u64 = 1024
+
+// Recognizes the exact `@charset "LABEL";` byte sequence from CSS Syntax §3.2.
+// The declaration must be at the very start, use double quotes and no
+// whitespace before the semicolon; the label is printable ASCII excluding `"`
+// and control characters.
+pub fn charset_from_css_declaration(bytes: [u8]) -> Option<str> {
+    let window = prefix_bytes(bytes, META_PRESCAN_BYTES)
+    let directive = b"@charset \""
+    if !starts_with_bytes(window.view_of(), directive) {
+        return .None
+    }
+    let rest = window[directive.len()..]
+    let end = match std.bytes.find_byte_opt(rest, '"') {
+        .Some(at) => at,
+        .None => return .None,
+    }
+    if end + 1 >= rest.len() || rest[end + 1] != ';' {
+        return .None
+    }
+    let label = rest[..end]
+    if label.is_empty() {
+        return .None
+    }
+    for i in 0..label.len() {
+        let byte = label[i]
+        let printable = (byte >= 0x01 && byte <= 0x11) || (byte >= 0x23 && byte <= 0x7F)
+        if !printable {
+            return .None
+        }
+    }
+    .Some(utf8_lossy(label))
+}
+
+// Finds an attribute name in a lowercased <meta> tag. WHATWG HTML §13.1.2.3
+// requires whitespace before an attribute name, so names buried inside
+// another attribute's value do not count.
+pub fn find_attribute(tag: str, name: str) -> Option<u64> {
+    let from = 0
+    while from <= tag.len() {
+        let pos = match (try tag[from..].find(name)) {
+            .Ok(pos) => pos,
+            .Err(_) => return .None,
+        }
+        let index = from + pos
+        // WHATWG HTML §13.2.3.2: a `;` parameter delimiter also introduces
+        // `charset`, including the compact `text/html;charset=...` form.
+        if index == 0
+            || is_ascii_whitespace(tag.byte(index - 1))
+            || tag.byte(index - 1) == ';'
+        {
+            return .Some(index)
+        }
+        from = index + 1
+    }
+    .None
+}
+
+// Reads an attribute value from a lowercased tag, accepting quoted and
+// unquoted values.
+pub fn attribute_value(tag: str, name: str) -> Option<str> {
+    let index = match find_attribute(tag, name) {
+        .Some(at) => at,
+        .None => return .None,
+    }
+    let rest = tag[index + name.len()..].trim_start()
+    if !rest.starts_with("=") {
+        return .None
+    }
+    let rest = rest[1..].trim_start()
+    if rest.is_empty() {
+        return .None
+    }
+    let first = rest.byte(0)
+    if first == '"' || first == '\'' {
+        let body = rest[1..]
+        let end = match find_byte(body, first) {
+            .Some(at) => at,
+            .None => return .None,
+        }
+        return .Some(body[..end].clone())
+    }
+    let end = 0
+    while end < rest.len() {
+        let b = rest.byte(end)
+        if is_ascii_whitespace(b) || b == '>' {
+            break
+        }
+        end += 1
+    }
+    .Some(rest[..end].clone())
+}
+
+// Prescans the first 1024 bytes for <meta charset> / <meta http-equiv> charset.
+pub fn charset_from_meta(bytes: [u8]) -> Option<str> {
+    let window = prefix_bytes(bytes, META_PRESCAN_BYTES)
+    let lower: Vec<u8> = []
+    for byte in window {
+        if byte >= 'A' && byte <= 'Z' {
+            lower.push(byte + 32)
+        } else {
+            lower.push(byte)
+        }
+    }
+    let haystack = utf8_lossy(lower.view_of())
+    // Only scan inside real <meta> tags, skipping comments and tag-like names
+    // such as <metadata> so a commented-out declaration cannot win.
+    let search_start = 0
+    loop {
+        match (try haystack[search_start..].find("<!--")) {
+            .Ok(pos) => {
+                let comment_start = search_start + pos
+                match (try haystack[comment_start + 4..].find("-->")) {
+                    .Ok(close_pos) => {
+                        search_start = comment_start + 4 + close_pos + 3
+                        continue
+                    }
+                    .Err(_) => {}
+                }
+            }
+            .Err(_) => {}
+        }
+        let meta_pos = match (try haystack[search_start..].find("<meta")) {
+            .Ok(pos) => pos,
+            // No more tags: nothing was declared.
+            .Err(_) => return .None,
+        }
+        let meta_start = search_start + meta_pos
+        if meta_start + 5 < haystack.len() {
+            let next = haystack.byte(meta_start + 5)
+            if is_ascii_alphanumeric(next) || next == '-' {
+                search_start = meta_start + 5
+                continue
+            }
+        }
+        // A `<meta` without a closing `>` is truncated input: stop scanning
+        // instead of slicing one byte past the end of the window (#1212).
+        let close = match (try haystack[meta_start..].find(">")) {
+            .Ok(pos) => pos,
+            .Err(_) => return .None,
+        }
+        let tag_end = meta_start + close
+        let tag = haystack[meta_start..tag_end + 1]
+        let declared: Option<str> = .None
+        if find_attribute(tag, "charset") is .Some(charset_pos) {
+            let rest = tag[charset_pos + "charset".len()..].trim_start()
+            // A `charset` substring without `=` is not a declaration.
+            if rest.starts_with("=") {
+                let rest = trim_start_quote_space(rest[1..])
+                let label = ""
+                for scalar in rest.chars() {
+                    let keep = (scalar >= '0' && scalar <= '9')
+                        || (scalar >= 'a' && scalar <= 'z')
+                        || (scalar >= 'A' && scalar <= 'Z')
+                        || scalar == '-'
+                        || scalar == '_'
+                        || scalar == '.'
+                    if !keep {
+                        break
+                    }
+                    label.push(std.text.from_scalar(scalar))
+                }
+                if !label.is_empty() {
+                    declared = .Some(label)
+                }
+            }
+        }
+        if declared.is_none() {
+            match attribute_value(tag, "content") {
+                // WHATWG HTML §13.2.3.2: for http-equiv=Content-Type, the
+                // charset is a parameter of `content`.
+                .Some(content) => declared = charset_from_parameters(content, false),
+                .None => {}
+            }
+        }
+        match declared {
+            .Some(label) => return .Some(label),
+            .None => {}
+        }
+        search_start = tag_end + 1
+    }
+    .None
+}

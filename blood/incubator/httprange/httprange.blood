@@ -1,0 +1,217 @@
+namespace cruor
+
+// HTTP byte ranges: RFC 9110 section 14.1 (Range), 14.2 (Accept-Ranges) and
+// 14.4 (Content-Range).
+//
+// A RangeSpec is an inclusive [start, end] interval of byte offsets into a
+// representation of known length `total`. Ranges are always resolved against
+// a non-empty representation: with total == 0 nothing is satisfiable, so the
+// parsers return Option.None.
+//
+// Only the "bytes" range unit is understood, and only the first range-spec of
+// a multi-range request is used: this module models a caller that answers with
+// a single 206 part (multipart/byteranges is out of scope). All arithmetic on
+// header-supplied numbers saturates at u64.MAX, so an absurdly long digit
+// string can never wrap or trap.
+
+pub struct RangeSpec { start: u64, end: u64 }
+
+// ---------- byte helpers ----------
+
+// HTTP optional whitespace (OWS) is SP / HTAB (RFC 9110 section 5.6.3).
+fn range_is_ows(b: u8) -> bool {
+    b == 32 || b == 9
+}
+
+// First non-OWS offset in s[at..end], never past end.
+fn range_trim_start(s: str, at: u64, end: u64) -> u64 {
+    let i = at
+    while i < end && range_is_ows(s.byte(i)) {
+        i += 1
+    }
+    i
+}
+
+// End offset with trailing OWS removed, never before at.
+fn range_trim_end(s: str, at: u64, end: u64) -> u64 {
+    let i = end
+    while i > at && range_is_ows(s.byte(i - 1)) {
+        i -= 1
+    }
+    i
+}
+
+// Offset of the first `want` byte in s[at..end], or end when absent.
+fn range_find_byte(s: str, at: u64, end: u64, want: u8) -> u64 {
+    let i = at
+    while i < end {
+        if s.byte(i) == want {
+            return i
+        }
+        i += 1
+    }
+    end
+}
+
+// ASCII-case-insensitive comparison of `want` (already lowercase) against s
+// starting at `at`. Bounds-checked, so a short string never traps.
+fn range_eq_ci(s: str, at: u64, want: str) -> bool {
+    if at > s.len() || want.len() > s.len() - at {
+        return false
+    }
+    let i: u64 = 0
+    while i < want.len() {
+        let a = s.byte(at + i)
+        let b = want.byte(i)
+        // Fold uppercase ASCII to lowercase; other bytes compare as-is.
+        let al = if a >= 65 && a <= 90 { a + 32 } else { a }
+        if al != b {
+            return false
+        }
+        i += 1
+    }
+    true
+}
+
+// Decimal digits in s[at..end] as a u64, saturating at u64.MAX.
+// Option.None when the span is empty or holds anything but digits.
+fn range_parse_num(s: str, at: u64, end: u64) -> Option<u64> {
+    if at >= end {
+        return Option.None
+    }
+    let v: u64 = 0
+    let i = at
+    while i < end {
+        let b = s.byte(i)
+        // ASCII '0'..='9'.
+        if b < 48 || b > 57 {
+            return Option.None
+        }
+        let d = (b - 48).to_u64()
+        if v > (std.u64.MAX - d) / 10 {
+            v = std.u64.MAX
+        } else {
+            v = v * 10 + d
+        }
+        i += 1
+    }
+    Option.Some(v)
+}
+
+// One range-spec, already trimmed and comma-free: "start-end", "start-" or
+// "-suffix" (RFC 9110 section 14.1.2 -- int-range and suffix-range).
+fn range_parse_one(s: str, at: u64, end: u64, total: u64) -> Option<RangeSpec> {
+    if s.byte(at) == 45 {
+        // "-suffix": the last `suffix` bytes. When the representation is
+        // shorter than the suffix, the whole representation is used, i.e.
+        // span = min(n, total) -- total is never 0 here, so total - 1 is safe.
+        let n = match range_parse_num(s, at + 1, end) {
+            .Some(v) => v,
+            .None => return Option.None,
+        }
+        // A zero-length suffix selects no byte: unsatisfiable.
+        if n == 0 {
+            return Option.None
+        }
+        let span = if n < total { n } else { total }
+        return Option.Some(RangeSpec { start: total - span, end: total - 1 })
+    }
+    let dash = range_find_byte(s, at, end, 45)
+    if dash >= end {
+        return Option.None
+    }
+    let first = match range_parse_num(s, at, dash) {
+        .Some(v) => v,
+        .None => return Option.None,
+    }
+    // start >= total cannot select a byte: unsatisfiable range.
+    if first >= total {
+        return Option.None
+    }
+    if dash + 1 == end {
+        // "start-": from start through the end of the representation.
+        return Option.Some(RangeSpec { start: first, end: total - 1 })
+    }
+    let last = match range_parse_num(s, dash + 1, end) {
+        .Some(v) => v,
+        .None => return Option.None,
+    }
+    // last < start is an invalid range-spec: the header is ignored.
+    if last < first {
+        return Option.None
+    }
+    // A last-byte-pos past the end means "through the last byte"
+    // (RFC 9110 section 14.1.2), so clamp instead of rejecting.
+    let clamped = if last < total { last } else { total - 1 }
+    Option.Some(RangeSpec { start: first, end: clamped })
+}
+
+// Parses a Range field value against a representation of `total` bytes.
+//
+// Accepted: "bytes=start-end", "bytes=start-" and "bytes=-suffix", with OWS
+// around the value and after "=", the unit matched case-insensitively, and
+// only the first range-spec of a comma-separated list considered.
+//
+// Rejected (Option.None): total == 0, any unit other than "bytes", an empty
+// or malformed spec, "-0", start > end, and start >= total.
+pub fn range_parse(header: str, total: u64) -> Option<RangeSpec> {
+    if total == 0 {
+        return Option.None
+    }
+    let at = range_trim_start(header, 0, header.len())
+    let end = range_trim_end(header, at, header.len())
+    // Shortest span that can hold the unit and its '=': 6 bytes.
+    if end - at < 6 {
+        return Option.None
+    }
+    if !range_eq_ci(header, at, "bytes") || header.byte(at + 5) != 61 {
+        return Option.None
+    }
+    let first = range_trim_start(header, at + 6, end)
+    // Multi-range: keep only the first range-spec; the rest is ignored.
+    let comma = range_find_byte(header, first, end, 44)
+    let last = range_trim_end(header, first, comma)
+    if first >= last {
+        return Option.None
+    }
+    range_parse_one(header, first, last, total)
+}
+
+// Formats a RangeSpec as one closed range: "bytes=start-end". The spec is not
+// validated; pass a resolved (start <= end) range.
+pub fn range_serialize(r: RangeSpec) -> str {
+    let out = "bytes="
+    std.text.push_u64(mut out, r.start)
+    out.push("-")
+    std.text.push_u64(mut out, r.end)
+    out
+}
+
+// Content-Range for a 206 response: "bytes start-end/total" after clamping,
+// or "bytes */total" when the range is unsatisfiable (RFC 9110 section 14.4).
+pub fn range_content_range(r: RangeSpec, total: u64) -> str {
+    let out = "bytes "
+    match range_apply(r, total) {
+        .Some(a) => {
+            std.text.push_u64(mut out, a.start)
+            out.push("-")
+            std.text.push_u64(mut out, a.end)
+        }
+        .None => out.push("*"),
+    }
+    out.push("/")
+    std.text.push_u64(mut out, total)
+    out
+}
+
+// Clamps a range to the bytes the representation actually has: start is kept
+// and end is capped at total - 1. Option.None when the range selects nothing
+// (total == 0, start >= total, or end < start). A start past the end is not
+// clamped into an empty range: RFC 9110 calls that an unsatisfiable range.
+pub fn range_apply(r: RangeSpec, total: u64) -> Option<RangeSpec> {
+    if total == 0 || r.start >= total || r.end < r.start {
+        return Option.None
+    }
+    let end = if r.end < total { r.end } else { total - 1 }
+    Option.Some(RangeSpec { start: r.start, end: end })
+}

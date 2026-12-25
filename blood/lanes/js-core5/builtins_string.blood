@@ -1,0 +1,299 @@
+namespace js
+
+// String methods layered on the UTF-16 helpers.
+
+fn clamp_unit(n: f64, len: u64) -> u64 {
+    if std.f64.is_nan(n) || n < 0.0 {
+        0
+    } else if n > len.to_f64() {
+        len
+    } else {
+        trunc_num(n).to_u64()
+    }
+}
+
+// substring swaps reversed bounds and clamps both to [0, length].
+fn Interp.str_substring(ix: Interp, this_v: Value, args: Vec<Value>) -> Value {
+    let s = ix.to_js_string(this_v)
+    let len = utf16_len(s)
+    let a = clamp_unit(ix.to_number(arg(args, 0)), len)
+    let b = if args.len() > 1 {
+        clamp_unit(ix.to_number(args[1].clone()), len)
+    } else {
+        len
+    }
+    if a < b {
+        Value.Str(utf16_slice(s, a, b))
+    } else {
+        Value.Str(utf16_slice(s, b, a))
+    }
+}
+
+// replace: a RegExp pattern goes through the regex engine (builtins_regex);
+// a string pattern replaces its first occurrence only, like JavaScript.
+fn Interp.str_replace(mut ix: Interp, this_v: Value, args: Vec<Value>) -> Value fails { JsError } {
+    let s = ix.to_js_string(this_v)
+    let rep = arg(args, 1)
+    match arg(args, 0) {
+        .Obj(h) => {
+            if ix.heap[h].regex.is_some() {
+                return ix.regex_replace(h, s, rep)?
+            }
+        },
+        _ => {},
+    }
+    let pat = ix.to_js_string(arg(args, 0))
+    let rep_text = ix.to_js_string(rep)
+    if pat.len() == 0 {
+        return Value.Str(s)
+    }
+    let at = str_index_of(s, pat, 0)
+    if at < 0.0 {
+        return Value.Str(s)
+    }
+    let i = at.to_u64()
+    let out = ""
+    out.push(s[0..i])
+    out.push(rep_text)
+    out.push(s[i + pat.len()..])
+    Value.Str(out)
+}
+
+// padStart/padEnd over UTF-16 units. The target length is capped to keep a
+// runaway request from exhausting memory.
+fn Interp.str_pad(ix: Interp, this_v: Value, args: Vec<Value>, at_start: bool) -> Value {
+    let s = ix.to_js_string(this_v)
+    let len = utf16_len(s)
+    let target_raw = ix.to_number(arg(args, 0))
+    if std.f64.is_nan(target_raw) || target_raw <= len.to_f64() {
+        return Value.Str(s)
+    }
+    let target = trunc_num(target_raw).to_u64()
+    if target > MAX_ARRAY_LEN {
+        target = MAX_ARRAY_LEN
+    }
+    let pad = if args.len() > 1 { ix.to_js_string(args[1].clone()) } else { " " }
+    if pad.len() == 0 {
+        return Value.Str(s)
+    }
+    let pad_units = utf16_units(pad)
+    let filler: Vec<u16> = []
+    let i = 0
+    let need = target - len
+    while i < need {
+        filler.push(pad_units[i % pad_units.len()])
+        i += 1
+    }
+    let out: Vec<u16> = []
+    if at_start {
+        for u in filler {
+            out.push(u)
+        }
+        for u in utf16_units(s) {
+            out.push(u)
+        }
+    } else {
+        for u in utf16_units(s) {
+            out.push(u)
+        }
+        for u in filler {
+            out.push(u)
+        }
+    }
+    Value.Str(from_utf16(out))
+}
+
+// startsWith/endsWith are code-unit based; the position argument clamps like
+// JavaScript's.
+fn Interp.str_starts_with(ix: Interp, this_v: Value, args: Vec<Value>) -> Value {
+    let s = ix.to_js_string(this_v)
+    let needle = ix.to_js_string(arg(args, 0))
+    let len = utf16_len(s)
+    let raw = if args.len() > 1 { ix.to_number(args[1].clone()) } else { 0.0 }
+    let pos = clamp_unit(raw, len)
+    let nlen = utf16_len(needle)
+    if pos + nlen > len {
+        return Value.Bool(false)
+    }
+    Value.Bool(utf16_slice(s, pos, pos + nlen) == needle)
+}
+
+fn Interp.str_ends_with(ix: Interp, this_v: Value, args: Vec<Value>) -> Value {
+    let s = ix.to_js_string(this_v)
+    let needle = ix.to_js_string(arg(args, 0))
+    let len = utf16_len(s)
+    let raw = if args.len() > 1 { ix.to_number(args[1].clone()) } else { len.to_f64() }
+    let end = clamp_unit(raw, len)
+    let nlen = utf16_len(needle)
+    if nlen > end {
+        return Value.Bool(false)
+    }
+    Value.Bool(utf16_slice(s, end - nlen, end) == needle)
+}
+
+// repeat(n): the total size is capped so a runaway count cannot exhaust
+// memory; negative or infinite counts throw like JavaScript.
+fn Interp.str_repeat(mut ix: Interp, this_v: Value, args: Vec<Value>) -> Value fails { JsError } {
+    let s = ix.to_js_string(this_v)
+    let raw = ix.to_number(arg(args, 0))
+    if std.f64.is_nan(raw) {
+        return Value.Str("")
+    }
+    if raw < 0.0 || std.f64.is_infinite(raw) {
+        let err = ix.make_error("Invalid count value")
+        fail JsError.Thrown { value: err }
+    }
+    let n = if raw > MAX_ARRAY_LEN.to_f64() {
+        MAX_ARRAY_LEN
+    } else {
+        trunc_num(raw).to_u64()
+    }
+    let out = ""
+    let i: u64 = 0
+    while i < n {
+        if out.len() + s.len() > MAX_ARRAY_LEN {
+            break
+        }
+        out.push(s.clone())
+        i += 1
+    }
+    Value.Str(out)
+}
+
+fn pow10_u64(d: u64) -> u64 {
+    let out: u64 = 1
+    for _ in 0..d {
+        out = out * 10
+    }
+    out
+}
+
+// Number.prototype.toFixed over at most 15 fraction digits (u64 fraction
+// math; larger requests fall back to the default rendering).
+fn to_fixed_text(n: f64, digits: u64) -> str {
+    if std.f64.is_nan(n) {
+        return "NaN"
+    }
+    if std.f64.is_infinite(n) {
+        return format_number(n)
+    }
+    let scale: f64 = 1.0
+    let d: u64 = 0
+    while d < digits {
+        scale = scale * 10.0
+        d += 1
+    }
+    let scaled = n * scale
+    if abs_num(scaled) >= 1000000000000000.0 {
+        return format_number(n)
+    }
+    let rounded = if scaled >= 0.0 {
+        floor_num(scaled + 0.5)
+    } else {
+        0.0 - floor_num(0.0 - scaled + 0.5)
+    }
+    let negative = rounded < 0.0
+    let mag = abs_num(rounded).to_i64().to_u64()
+    let base = pow10_u64(digits)
+    let whole = mag / base
+    let frac = mag % base
+    let out = ""
+    if negative {
+        out.push("-")
+    }
+    std.text.push_u64(mut out, whole)
+    if digits > 0 {
+        out.push(".")
+        let fs = ""
+        std.text.push_u64(mut fs, frac)
+        let pad = digits - fs.len()
+        for _ in 0..pad {
+            out.push("0")
+        }
+        out.push(fs)
+    }
+    out
+}
+
+fn Interp.num_to_fixed(ix: Interp, this_v: Value, args: Vec<Value>) -> Value {
+    let n = ix.to_number(this_v)
+    let raw = ix.to_number(arg(args, 0))
+    let digits = if std.f64.is_nan(raw) || raw < 0.0 {
+        0
+    } else if raw > 15.0 {
+        15
+    } else {
+        trunc_num(raw).to_u64()
+    }
+    Value.Str(to_fixed_text(n, digits))
+}
+
+fn number_member(k: str) -> Value {
+    if k == "toFixed" {
+        Value.Builtin(.NumToFixed)
+    } else if k == "toString" || k == "valueOf" {
+        Value.Builtin(.ToString)
+    } else {
+        Value.Undefined
+    }
+}
+
+fn string_member(s: str, k: str) -> Value {
+    if k == "length" {
+        return Value.Number(utf16_len(s).to_f64())
+    }
+    if is_index_text(k) {
+        match parse_index(k) {
+            .Some(idx) => {
+                if idx < utf16_len(s) {
+                    return Value.Str(utf16_char_at(s, idx))
+                }
+                return Value.Undefined
+            },
+            .None => {},
+        }
+    }
+    if k == "charAt" {
+        Value.Builtin(.StrCharAt)
+    } else if k == "charCodeAt" {
+        Value.Builtin(.StrCharCodeAt)
+    } else if k == "codePointAt" {
+        Value.Builtin(.StrCodePointAt)
+    } else if k == "indexOf" {
+        Value.Builtin(.StrIndexOf)
+    } else if k == "slice" {
+        Value.Builtin(.StrSlice)
+    } else if k == "substring" {
+        Value.Builtin(.StrSubstring)
+    } else if k == "replace" {
+        Value.Builtin(.StrReplace)
+    } else if k == "match" {
+        Value.Builtin(.StrMatch)
+    } else if k == "search" {
+        Value.Builtin(.StrSearch)
+    } else if k == "padStart" {
+        Value.Builtin(.StrPadStart)
+    } else if k == "padEnd" {
+        Value.Builtin(.StrPadEnd)
+    } else if k == "toUpperCase" {
+        Value.Builtin(.StrUpper)
+    } else if k == "toLowerCase" {
+        Value.Builtin(.StrLower)
+    } else if k == "trim" {
+        Value.Builtin(.StrTrim)
+    } else if k == "split" {
+        Value.Builtin(.StrSplit)
+    } else if k == "includes" {
+        Value.Builtin(.StrIncludes)
+    } else if k == "startsWith" {
+        Value.Builtin(.StrStartsWith)
+    } else if k == "endsWith" {
+        Value.Builtin(.StrEndsWith)
+    } else if k == "repeat" {
+        Value.Builtin(.StrRepeat)
+    } else if k == "toString" || k == "valueOf" {
+        Value.Builtin(.ToString)
+    } else {
+        Value.Undefined
+    }
+}

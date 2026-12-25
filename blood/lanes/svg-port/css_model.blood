@@ -1,0 +1,208 @@
+namespace cruor_svg
+
+// Minimal CSS subset used by inline SVG `<style>` elements: the model.
+// Ported from crates/svg/src/css/model.rs.
+//
+// Supported: type (`rect`), class (`.foo`) and id (`#bar`) compound
+// selectors, descendant (`g .foo rect`) and child (`svg > g`) combinators,
+// selector lists (`a, b`) and declaration blocks. Unsupported constructs are
+// skipped without trapping. Matching runs against the XML arena.
+
+pub const MAX_RULES: u64 = 4096
+pub const MAX_SELECTORS_PER_RULE: u64 = 64
+pub const MAX_SELECTOR_PARTS: u64 = 16
+pub const MAX_STYLESHEET_BYTES: u64 = 1024 * 1024
+pub const MAX_DECLARATIONS_PER_RULE: u64 = 256
+
+// Document-wide budget for selector evaluations in the in-SVG cascade.
+pub struct SelectorBudget {
+    pub used: u64,
+    pub max: u64,
+}
+
+// Charges one selector evaluation, failing once the budget is exhausted.
+pub fn SelectorBudget.charge(mut b: SelectorBudget) fails { SvgError } {
+    b.used = sat_add(b.used, 1)
+    if b.used > b.max {
+        fail SvgError.Limit("stylesheet selector budget exceeded")
+    }
+}
+
+// One `name: value` declaration.
+pub struct Declaration {
+    pub name: str,
+    pub value: str,
+}
+
+// A compound selector: `tag.class#id`.
+pub struct SimpleSelector {
+    // Element local name (None = universal `*` or class/id-only compound).
+    pub tag: Option<str>,
+    pub id: Option<str>,
+    pub classes: Vec<str>,
+}
+
+// True when the compound matches `element` (no ancestor constraints).
+pub fn SimpleSelector.matches(s: SimpleSelector, t: XmlDoc, element: u64) -> bool {
+    match s.tag {
+        .Some(tag) => {
+            if !eq_ignore_ascii_case(local_name(t.nodes[element].name), tag) {
+                return false
+            }
+        }
+        .None => {}
+    }
+    match s.id {
+        .Some(id) => {
+            if t.attribute(element, "id") != .Some(id) {
+                return false
+            }
+        }
+        .None => {}
+    }
+    if s.classes.len() > 0 {
+        let class_attribute = match t.attribute(element, "class") {
+            .Some(value) => value,
+            .None => "",
+        }
+        for i in 0..s.classes.len() {
+            let wanted = s.classes[i]
+            let found = false
+            for candidate in split_ascii_whitespace(class_attribute) {
+                if candidate == wanted {
+                    found = true
+                }
+            }
+            if !found {
+                return false
+            }
+        }
+    }
+    true
+}
+
+// Specificity contribution: `(ids, classes, tags)`.
+pub fn SimpleSelector.specificity(s: SimpleSelector) -> (u32, u32, u32) {
+    let ids: u32 = 0
+    let tags: u32 = 0
+    if s.id is .Some(_) {
+        ids = 1
+    }
+    if s.tag is .Some(_) {
+        tags = 1
+    }
+    (ids, s.classes.len().to_u32(), tags)
+}
+
+// How a compound relates to the compound on its left (Selectors L4 §4.2).
+@derive(Copy, Eq)
+pub enum Combinator {
+    Descendant,
+    Child,
+}
+
+// One compound plus the combinator connecting it to the preceding compound.
+pub struct SelectorPart {
+    pub compound: SimpleSelector,
+    // Relation to the previous (left) compound; unused on the first part.
+    pub combinator: Combinator,
+}
+
+// A selector: compounds separated by descendant or child combinators.
+pub struct Selector {
+    // Compounds from left (outer) to right (subject).
+    pub parts: Vec<SelectorPart>,
+}
+
+// Packed specificity key: ids >> classes >> tags.
+pub fn Selector.specificity(s: Selector) -> u32 {
+    let ids: u32 = 0
+    let classes: u32 = 0
+    let tags: u32 = 0
+    for i in 0..s.parts.len() {
+        let (i_count, c_count, t_count) = s.parts[i].compound.specificity()
+        ids += i_count
+        classes += c_count
+        tags += t_count
+    }
+    let capped_ids = if ids > 0x3ff { 0x3ff } else { ids }
+    let capped_classes = if classes > 0x3ff { 0x3ff } else { classes }
+    let capped_tags = if tags > 0x3ff { 0x3ff } else { tags }
+    (capped_ids << 20) | (capped_classes << 10) | capped_tags
+}
+
+// True when the selector matches `element`, walking its ancestor chain.
+//
+// `anchors[j]` marks the ancestor indices where `parts[j]` can sit while the
+// suffix still matches. A child combinator only admits the immediate parent;
+// a descendant combinator admits any ancestor.
+pub fn Selector.matches(
+    s: Selector,
+    t: XmlDoc,
+    element: u64,
+    ancestors: Vec<u64>,
+) -> bool {
+    if s.parts.len() == 0 {
+        return false
+    }
+    let subject = s.parts[s.parts.len() - 1]
+    if !subject.compound.matches(t, element) {
+        return false
+    }
+    // Index `ancestors.len()` represents the subject element itself.
+    let anchors: Vec<bool> = Vec.filled(ancestors.len() + 1, false)
+    anchors[ancestors.len()] = true
+    let index = s.parts.len() - 1
+    while index > 0 {
+        index -= 1
+        let relation = s.parts[index + 1].combinator
+        let compound = s.parts[index].compound
+        let next: Vec<bool> = Vec.filled(ancestors.len() + 1, false)
+        for anchor in 0..anchors.len() {
+            if !anchors[anchor] {
+                continue
+            }
+            match relation {
+                .Child => {
+                    if anchor > 0 && compound.matches(t, ancestors[anchor - 1]) {
+                        next[anchor - 1] = true
+                    }
+                }
+                .Descendant => {
+                    for candidate in 0..anchor {
+                        if compound.matches(t, ancestors[candidate]) {
+                            next[candidate] = true
+                        }
+                    }
+                }
+            }
+        }
+        let any = false
+        for i in 0..next.len() {
+            if next[i] {
+                any = true
+            }
+        }
+        if !any {
+            return false
+        }
+        anchors = next
+    }
+    true
+}
+
+// One parsed style rule.
+pub struct StyleRule {
+    pub selectors: Vec<Selector>,
+    pub declarations: Vec<Declaration>,
+    // Source order (also used for cascade tie-breaking).
+    pub order: u64,
+}
+
+// A declaration that matched an element during the cascade.
+pub struct MatchedDeclaration {
+    pub specificity: u32,
+    pub order: u64,
+    pub name: str,
+    pub value: str,
+}

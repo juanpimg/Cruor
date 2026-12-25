@@ -1,0 +1,118 @@
+namespace cruor_raster
+
+// zlib (RFC 1950) wrapper and Adler-32 checksum over the DEFLATE encoders.
+// Ported from crates/raster/src/deflate.rs.
+
+const ADLER_MOD: u32 = 65_521
+const ADLER_CHUNK: u64 = 5_552
+
+// Appends every byte of `source` to `out`.
+fn push_all(mut out: Vec<u8>, source: [u8]) {
+    let index = 0u64
+    while index < source.len() {
+        out.push(source[index])
+        index += 1
+    }
+}
+
+// Adler-32 of `bytes` (RFC 1950 §9).
+pub fn adler32(bytes: [u8]) -> u32 {
+    let a = 1u32
+    let b = 0u32
+    let index = 0u64
+    while index < bytes.len() {
+        let end = (index + ADLER_CHUNK).min(bytes.len())
+        let tail = index
+        while end - tail >= 8 {
+            let sum = 0u32
+            let weighted = 0u32
+            let k = 0u64
+            while k < 8 {
+                let byte = bytes[tail + k].to_u32()
+                sum += byte
+                weighted += (8 - k.to_u32()) * byte
+                k += 1
+            }
+            b += 8 * a + weighted
+            a += sum
+            tail += 8
+        }
+        while tail < end {
+            a += bytes[tail].to_u32()
+            b += a
+            tail += 1
+        }
+        a = a % ADLER_MOD
+        b = b % ADLER_MOD
+        index = end
+    }
+    (b << 16) | a
+}
+
+// Big-endian four bytes of `value`.
+fn push_u32_be(mut out: Vec<u8>, value: u32) {
+    out.push((value >> 24).to_u8())
+    out.push((value >> 16).to_u8())
+    out.push((value >> 8).to_u8())
+    out.push(value.to_u8())
+}
+
+// Compresses `data` into a zlib stream with a fixed-Huffman DEFLATE payload.
+pub fn zlib_compress(data: [u8]) -> Vec<u8> {
+    let out = Vec.with_capacity(data.len() / 4 + 64)
+    out.push(0x78)
+    out.push(0x01)
+    push_all(out, deflate_fixed(data))
+    push_u32_be(out, adler32(data))
+    out
+}
+
+// Compresses `data` into a zlib stream using only run matches (distance 1).
+pub fn zlib_compress_runs(data: [u8]) -> Vec<u8> {
+    let out = Vec.with_capacity(data.len() / 2 + 64)
+    out.push(0x78)
+    out.push(0x01)
+    push_all(out, deflate_runs(data))
+    push_u32_be(out, adler32(data))
+    out
+}
+
+// Raw DEFLATE payload of `zlib_compress_runs`: one final fixed-Huffman block.
+fn deflate_runs(data: [u8]) -> Vec<u8> {
+    let writer = BitWriter.with_capacity(data.len() / 2 + 64)
+    // BFINAL=1, BTYPE=01 (fixed Huffman codes).
+    writer.write_bits(1, 1)
+    writer.write_bits(1, 2)
+    let position = 0u64
+    while position < data.len() {
+        if position > 0 && data[position] == data[position - 1] {
+            // A distance-1 match copies the byte before `position`.
+            let previous = data[position - 1]
+            let run = 1u64
+            while run < MAX_MATCH && position + run < data.len() && data[position + run] == previous {
+                run += 1
+            }
+            if run >= MIN_MATCH {
+                let (length_symbol, extra_bits, extra_value) = length_code(run)
+                write_fixed_literal(writer, length_symbol)
+                if extra_bits > 0 {
+                    writer.write_bits(extra_value, extra_bits)
+                }
+                // Distance 1 is distance symbol 0 with no extra bits.
+                writer.write_huffman(0, 5)
+                position += run
+                continue
+            }
+        }
+        write_fixed_literal(writer, data[position].to_u16())
+        position += 1
+    }
+    // End-of-block symbol.
+    write_fixed_literal(writer, 256)
+    writer.finish()
+}
+
+// Compresses `data` and returns the DEFLATE payload only (tests).
+pub fn deflate(data: [u8]) -> Vec<u8> {
+    deflate_fixed(data)
+}

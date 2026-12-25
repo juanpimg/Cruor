@@ -1,0 +1,192 @@
+namespace cruor_image
+
+// WebP container (RIFF/WEBP, RFC 9649 §2): locates chunks, decodes VP8L
+// lossless images, applies ALPH alpha planes and composites the first frame
+// of ANIM/ANMF animations. VP8 lossy bitstreams are not decoded.
+
+@derive(Copy)
+struct WebpChunk { data_at: u64, len: u64 }
+
+/// True when `d` starts with a RIFF/WEBP header (the WebP magic).
+pub fn is_webp(d: [u8]) -> bool {
+    d.len() >= 12 && tag_is(d, 0, b"RIFF") && tag_is(d, 8, b"WEBP")
+}
+
+priv fn webp_read_u24(data: [u8], at: u64) -> u64 {
+    data[at].to_u64() | (data[at + 1].to_u64() << 8) | (data[at + 2].to_u64() << 16)
+}
+
+// Walks the chunk list in data[start..end] and returns the first chunk `tag`.
+// A chunk shorter than its declared size is a truncated file, not a skip.
+priv fn webp_find_chunk(data: [u8], start: u64, end: u64, tag: [u8]) -> Option<WebpChunk> fails { Bad } {
+    let pos = start
+    while pos + 8 <= end {
+        let len = le_u32(data, pos + 4)?.to_u64()
+        if len > end || pos + 8 + len > end { fail Bad { at: pos } }
+        if tag_is(data, pos, tag) {
+            return .Some(WebpChunk { data_at: pos + 8, len })
+        }
+        pos += 8 + len + (len & 1)
+    }
+    .None
+}
+
+// Decodes the VP8L (or rejects the VP8) payload inside data[start..end].
+priv fn webp_decode_inner(data: [u8], start: u64, end: u64) -> Image fails { Bad } {
+    let vp8l = webp_find_chunk(data, start, end, b"VP8L")?
+    if vp8l is .Some(c) {
+        return decode_vp8l(data[c.data_at..c.data_at + c.len])?
+    }
+    let vp8 = webp_find_chunk(data, start, end, b"VP8 ")?
+    if vp8 is .Some(c) {
+        // Lossy VP8 is out of scope for this decoder (documented limitation).
+        fail Bad { at: c.data_at }
+    }
+    fail Bad { at: start }
+}
+
+/// Decodes a WebP file: a VP8L still image, an extended still image (with an
+/// optional ALPH alpha plane) or the first composited frame of an animation.
+pub fn webp_decode_legacy(data: [u8]) -> Image fails { Bad } {
+    if !is_webp(data) { fail Bad { at: 0 } }
+    let declared = le_u32(data, 4)?.to_u64()
+    if declared != data.len() - 8 { fail Bad { at: 4 } }
+    let end = data.len()
+    let vp8x = webp_find_chunk(data, 12, end, b"VP8X")?
+    if vp8x is .Some(c) {
+        if c.len < 10 { fail Bad { at: c.data_at } }
+        let flags = data[c.data_at].to_u64()
+        let canvas_w = 1 + webp_read_u24(data, c.data_at + 4)
+        let canvas_h = 1 + webp_read_u24(data, c.data_at + 7)
+        if canvas_w * canvas_h > MAX_PIXELS { fail Bad { at: c.data_at } }
+        if flags & 2 != 0 {
+            return webp_first_frame(data, canvas_w, canvas_h)?
+        }
+        let img = webp_decode_inner(data, 12, end)?
+        if img.width != canvas_w || img.height != canvas_h { fail Bad { at: 0 } }
+        let alph = webp_find_chunk(data, 12, end, b"ALPH")?
+        if alph is .Some(a) {
+            webp_apply_alpha(mut img, data[a.data_at..a.data_at + a.len])?
+        } else if flags & 0x10 != 0 {
+            // VP8L carries alpha in its own bitstream; only a lossy image
+            // needs the separate ALPH chunk.
+            if webp_find_chunk(data, 12, end, b"VP8L")? is .None { fail Bad { at: c.data_at } }
+        }
+        return img
+    }
+    webp_decode_inner(data, 12, end)?
+}
+
+// First frame of an animation: the ANMF sub-image is decoded and composited
+// onto a canvas filled with the ANIM background colour.
+priv fn webp_first_frame(data: [u8], canvas_w: u64, canvas_h: u64) -> Image fails { Bad } {
+    let bg: [u8; 4] = [0, 0, 0, 0]
+    let anim = webp_find_chunk(data, 12, data.len(), b"ANIM")?
+    if anim is .Some(a) {
+        if a.len < 6 { fail Bad { at: a.data_at } }
+        // ANIM stores the background as BGRA.
+        bg[0] = data[a.data_at + 2]
+        bg[1] = data[a.data_at + 1]
+        bg[2] = data[a.data_at]
+        bg[3] = data[a.data_at + 3]
+    }
+    let canvas: Vec<u8> = Vec.with_capacity(canvas_w * canvas_h * 4)
+    let n: u64 = 0
+    while n < canvas_w * canvas_h {
+        canvas.push(bg[0])
+        canvas.push(bg[1])
+        canvas.push(bg[2])
+        canvas.push(bg[3])
+        n += 1
+    }
+    let found = webp_find_chunk(data, 12, data.len(), b"ANMF")?
+    let f = found ?? WebpChunk { data_at: 0, len: 0 }
+    if f.len < 16 { fail Bad { at: f.data_at } }
+    let fx = webp_read_u24(data, f.data_at) * 2
+    let fy = webp_read_u24(data, f.data_at + 3) * 2
+    let fw = 1 + webp_read_u24(data, f.data_at + 6)
+    let fh = 1 + webp_read_u24(data, f.data_at + 9)
+    let flags = data[f.data_at + 15].to_u64()
+    if fx + fw > canvas_w || fy + fh > canvas_h { fail Bad { at: f.data_at } }
+    let sub_start = f.data_at + 16
+    let sub_end = f.data_at + f.len
+    let img = webp_decode_inner(data, sub_start, sub_end)?
+    if img.width != fw || img.height != fh { fail Bad { at: f.data_at } }
+    let alph = webp_find_chunk(data, sub_start, sub_end, b"ALPH")?
+    if alph is .Some(a) {
+        webp_apply_alpha(mut img, data[a.data_at..a.data_at + a.len])?
+    }
+    webp_composite(mut canvas, canvas_w, img, fx, fy, flags & 2 != 0)
+    Image { width: canvas_w, height: canvas_h, pixels: canvas }
+}
+
+// Source-over (or straight copy with `no_blend`) of `img` onto the canvas.
+priv fn webp_composite(mut canvas: Vec<u8>, canvas_w: u64, img: Image, fx: u64, fy: u64, no_blend: bool) {
+    let y: u64 = 0
+    while y < img.height {
+        let x: u64 = 0
+        while x < img.width {
+            let si = (y * img.width + x) * 4
+            let di = ((fy + y) * canvas_w + fx + x) * 4
+            let sa = img.pixels[si + 3].to_u64()
+            if no_blend || sa == 255 {
+                canvas[di] = img.pixels[si]
+                canvas[di + 1] = img.pixels[si + 1]
+                canvas[di + 2] = img.pixels[si + 2]
+                canvas[di + 3] = img.pixels[si + 3]
+            } else if sa > 0 {
+                let da = canvas[di + 3].to_u64()
+                let inv = 255 - sa
+                let out_a = sa + (da * inv + 127) / 255
+                if out_a == 0 {
+                    canvas[di] = 0
+                    canvas[di + 1] = 0
+                    canvas[di + 2] = 0
+                    canvas[di + 3] = 0
+                } else {
+                    canvas[di] = webp_blend_channel(img.pixels[si], sa, canvas[di], da, inv, out_a)
+                    canvas[di + 1] = webp_blend_channel(img.pixels[si + 1], sa, canvas[di + 1], da, inv, out_a)
+                    canvas[di + 2] = webp_blend_channel(img.pixels[si + 2], sa, canvas[di + 2], da, inv, out_a)
+                    let a8 = if out_a > 255 { 255 } else { out_a }
+                    canvas[di + 3] = a8.to_u8()
+                }
+            }
+            x += 1
+        }
+        y += 1
+    }
+}
+
+priv fn webp_blend_channel(sc: u8, sa: u64, dc: u8, da: u64, inv: u64, out_a: u64) -> u8 {
+    let num = sc.to_u64() * sa * 255 + dc.to_u64() * da * inv
+    let den = out_a * 255
+    let v = (num + out_a * 127) / den
+    if v > 255 { 255u8 } else { v.to_u8() }
+}
+
+// Public lane API: decodes a WebP file and converts the carried-over
+// decoder's bridge types into the crate contract (`RgbaImage` /
+// `ImageError`). See NOTES.md.
+pub fn decode_webp(bytes: [u8], limits: PngLimits) -> RgbaImage fails { ImageError } {
+    let decoded: Image = try {
+        webp_decode_legacy(bytes)?
+    } catch {
+        Bad { at } => {
+            fail ImageError.InvalidData { reason: "invalid WebP data at byte ${at}" }
+            Image { width: 0, height: 0, pixels: [] }
+        }
+    }
+    if decoded.width > limits.max_dimension.to_u64() || decoded.height > limits.max_dimension.to_u64() {
+        let largest = if decoded.width > decoded.height { decoded.width } else { decoded.height }
+        fail ImageError.LimitExceeded {
+            what: "WebP dimension",
+            limit: limits.max_dimension.to_u64(),
+            actual: largest,
+        }
+    }
+    let pixels = decoded.width * decoded.height
+    if pixels > limits.max_pixels {
+        fail ImageError.LimitExceeded { what: "WebP pixels", limit: limits.max_pixels, actual: pixels }
+    }
+    return RgbaImage.new(decoded.width.to_u32(), decoded.height.to_u32(), decoded.pixels)?
+}

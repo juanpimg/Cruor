@@ -1,0 +1,322 @@
+namespace cruor
+
+// CSS `calc()` evaluator: a recursive-descent parser over length expressions.
+//
+// Grammar (white space is allowed around every operator):
+//
+//     sum     := product (('+' | '-') product)*
+//     product := term (('*' | '/') term)*
+//     term    := 'calc(' sum ')' | '(' sum ')' | number unit?
+//     number  := ('+' | '-')? digit+
+//     unit    := '%' | 'px' | 'em' | 'rem' | 'vw' | 'vh'
+//
+// `calc(...)` is accepted wherever a term is, so `calc(10px)` and
+// `calc(10px) + 2px` both parse, and wrappers may nest.
+//
+// The evaluator is integer-only and saturating: overflow, division by zero
+// and malformed input never panic. Intermediates live in a signed range
+// [-CALC_MAX, CALC_MAX] so `-10px + 20px` is 10; the final u64 clamps at 0
+// because a used length cannot be negative.
+//
+// `base` is the percentage basis (the containing block width) and `font` is
+// the em basis. `%` resolves as base/100. `vw` and `vh` are approximated as
+// base/100 too: the evaluator has no viewport, so both behave like `%` until
+// one is threaded through (documented in NOTES.md).
+
+const CALC_MAX: i64 = 9223372036854775807
+const CALC_MAX_MAG: u64 = 9223372036854775807
+
+// Hard cap on nested parentheses / calc() wrappers. Each level costs several
+// stack frames, so an adversarial string could otherwise exhaust the stack.
+const CALC_MAX_DEPTH: u64 = 64
+
+const CALC_PLUS: u8 = 43
+const CALC_MINUS: u8 = 45
+const CALC_STAR: u8 = 42
+const CALC_SLASH: u8 = 47
+const CALC_LPAREN: u8 = 40
+const CALC_RPAREN: u8 = 41
+const CALC_PERCENT: u8 = 37
+const CALC_ZERO: u8 = 48
+const CALC_NINE: u8 = 57
+const CALC_LOWER_A: u8 = 97
+const CALC_LOWER_Z: u8 = 122
+
+// Parser state: source, cursor, unit context, nesting depth and an error
+// latch. `ok` is cleared on the first problem; the caller then returns 0.
+struct CalcParser {
+    src: str,
+    pos: u64,
+    base: u64,
+    font: u64,
+    depth: u64,
+    ok: bool,
+}
+
+fn CalcParser.new(src: str, base: u64, font: u64) -> CalcParser {
+    CalcParser { src: src.clone(), pos: 0, base, font, depth: 0, ok: true }
+}
+
+fn CalcParser.at_end(p: CalcParser) -> bool {
+    p.pos >= p.src.len()
+}
+
+// Current byte, or NUL past the end (callers guard with `at_end`).
+fn CalcParser.peek(p: CalcParser) -> u8 {
+    if p.pos < p.src.len() { p.src.byte(p.pos) } else { 0 }
+}
+
+fn CalcParser.skip_ws(mut p: CalcParser) {
+    while !p.at_end() && calc_is_space(p.peek()) {
+        p.pos += 1
+    }
+}
+
+// sum := product (('+' | '-') product)*
+fn CalcParser.sum(mut p: CalcParser) -> i64 {
+    let acc = p.product()
+    let more = true
+    while more && p.ok {
+        p.skip_ws()
+        if p.at_end() {
+            more = false
+        } else {
+            let b = p.peek()
+            if b == CALC_PLUS {
+                p.pos += 1
+                acc = calc_sat_add(acc, p.product())
+            } else if b == CALC_MINUS {
+                p.pos += 1
+                acc = calc_sat_sub(acc, p.product())
+            } else {
+                more = false
+            }
+        }
+    }
+    acc
+}
+
+// product := term (('*' | '/') term)*
+fn CalcParser.product(mut p: CalcParser) -> i64 {
+    let acc = p.term()
+    let more = true
+    while more && p.ok {
+        p.skip_ws()
+        if p.at_end() {
+            more = false
+        } else {
+            let b = p.peek()
+            if b == CALC_STAR {
+                p.pos += 1
+                acc = calc_sat_mul(acc, p.term())
+            } else if b == CALC_SLASH {
+                p.pos += 1
+                let d = p.term()
+                if d == 0 {
+                    // Division by zero is invalid at computed-value time.
+                    p.ok = false
+                } else {
+                    acc = calc_sat_div(acc, d)
+                }
+            } else {
+                more = false
+            }
+        }
+    }
+    acc
+}
+
+// term := 'calc(' sum ')' | '(' sum ')' | number unit?
+fn CalcParser.term(mut p: CalcParser) -> i64 {
+    p.skip_ws()
+    if p.at_end() {
+        p.ok = false
+        return 0
+    }
+    if p.depth >= CALC_MAX_DEPTH {
+        p.ok = false
+        return 0
+    }
+    let b = p.peek()
+    if b == CALC_LPAREN {
+        p.depth += 1
+        p.pos += 1
+        let v = p.sum()
+        p.depth -= 1
+        p.skip_ws()
+        if p.at_end() || p.peek() != CALC_RPAREN {
+            p.ok = false
+            return 0
+        }
+        p.pos += 1
+        return v
+    }
+    if calc_has_calc_prefix(p) {
+        p.depth += 1
+        p.pos += 5
+        let v = p.sum()
+        p.depth -= 1
+        p.skip_ws()
+        if p.at_end() || p.peek() != CALC_RPAREN {
+            p.ok = false
+            return 0
+        }
+        p.pos += 1
+        return v
+    }
+    p.number_with_unit()
+}
+
+// number unit?: an optional sign, digits, then an optional unit suffix.
+fn CalcParser.number_with_unit(mut p: CalcParser) -> i64 {
+    let neg = false
+    if !p.at_end() {
+        let b = p.peek()
+        if b == CALC_MINUS {
+            neg = true
+            p.pos += 1
+        } else if b == CALC_PLUS {
+            p.pos += 1
+        }
+    }
+    if p.at_end() || !calc_is_digit(p.peek()) {
+        p.ok = false
+        return 0
+    }
+    let n: u64 = 0
+    let overflow = false
+    while !p.at_end() && calc_is_digit(p.peek()) {
+        let d = (p.peek() - CALC_ZERO).to_u64()
+        if n > (std.u64.MAX - d) / 10 {
+            overflow = true
+        } else {
+            n = n * 10 + d
+        }
+        p.pos += 1
+    }
+    let v = if overflow { CALC_MAX } else { calc_u64_to_i64(n) }
+    let signed = if neg { 0 - v } else { v }
+    p.apply_unit(signed)
+}
+
+// Scales `v` by the unit suffix at the cursor (none means px-equivalent).
+fn CalcParser.apply_unit(mut p: CalcParser, v: i64) -> i64 {
+    if !p.at_end() && p.peek() == CALC_PERCENT {
+        p.pos += 1
+        return calc_scale_base(v, p.base)
+    }
+    let start = p.pos
+    while !p.at_end() && calc_is_unit_letter(p.peek()) {
+        p.pos += 1
+    }
+    let unit = p.src[start..p.pos].clone()
+    if unit.len() == 0 {
+        v
+    } else if unit == "px" {
+        v
+    } else if unit == "em" {
+        calc_sat_mul(v, calc_u64_to_i64(p.font))
+    } else if unit == "rem" {
+        calc_sat_mul(v, 16)
+    } else if unit == "vw" || unit == "vh" {
+        calc_scale_base(v, p.base)
+    } else {
+        // Unknown units are invalid rather than silently treated as px.
+        p.ok = false
+        0
+    }
+}
+
+// Evaluates a CSS calc() expression to a non-negative pixel length.
+// `expr` may or may not include the `calc(...)` wrapper.
+// An unparseable expression, a division by zero or an unknown unit yields 0.
+pub fn calc_eval(expr: str, base: u64, font: u64) -> u64 {
+    let p = CalcParser.new(expr.trim(), base, font)
+    p.skip_ws()
+    let v = p.sum()
+    p.skip_ws()
+    if !p.ok || !p.at_end() {
+        return 0
+    }
+    if v <= 0 { 0 } else { v.to_u64() }
+}
+
+fn calc_is_space(b: u8) -> bool {
+    b == 32 || b == 9 || b == 10 || b == 12 || b == 13
+}
+
+fn calc_is_digit(b: u8) -> bool {
+    b >= CALC_ZERO && b <= CALC_NINE
+}
+
+fn calc_is_unit_letter(b: u8) -> bool {
+    b >= CALC_LOWER_A && b <= CALC_LOWER_Z
+}
+
+// True when the cursor sits on the literal "calc(" prefix.
+fn calc_has_calc_prefix(p: CalcParser) -> bool {
+    if p.pos >= p.src.len() || p.src.len() - p.pos < 5 {
+        return false
+    }
+    p.src.byte(p.pos) == 99
+        && p.src.byte(p.pos + 1) == 97
+        && p.src.byte(p.pos + 2) == 108
+        && p.src.byte(p.pos + 3) == 99
+        && p.src.byte(p.pos + 4) == CALC_LPAREN
+}
+
+fn calc_u64_to_i64(n: u64) -> i64 {
+    if n > CALC_MAX_MAG { CALC_MAX } else { n.to_i64() }
+}
+
+// i64 arithmetic saturated to [-CALC_MAX, CALC_MAX]; MIN is never produced,
+// which keeps every negation below overflow-free.
+fn calc_sat_add(a: i64, b: i64) -> i64 {
+    if b >= 0 {
+        if a > CALC_MAX - b { CALC_MAX } else { a + b }
+    } else if a < (0 - CALC_MAX) - b {
+        0 - CALC_MAX
+    } else {
+        a + b
+    }
+}
+
+fn calc_sat_sub(a: i64, b: i64) -> i64 {
+    // b >= -CALC_MAX, so negating it cannot overflow.
+    calc_sat_add(a, 0 - b)
+}
+
+fn calc_abs_u64(a: i64) -> u64 {
+    if a < 0 { (0 - a).to_u64() } else { a.to_u64() }
+}
+
+fn calc_sat_mul_u64(a: u64, b: u64) -> u64 {
+    if a == 0 || b == 0 {
+        0
+    } else if a > std.u64.MAX / b {
+        std.u64.MAX
+    } else {
+        a * b
+    }
+}
+
+fn calc_sat_mul(a: i64, b: i64) -> i64 {
+    if a == 0 || b == 0 {
+        return 0
+    }
+    let m = calc_sat_mul_u64(calc_abs_u64(a), calc_abs_u64(b))
+    if m > CALC_MAX_MAG {
+        m = CALC_MAX_MAG
+    }
+    let n = m.to_i64()
+    if (a < 0) != (b < 0) { 0 - n } else { n }
+}
+
+fn calc_sat_div(a: i64, b: i64) -> i64 {
+    if b == 0 { 0 } else { a / b }
+}
+
+// v * base / 100, shared by %, vw and vh.
+fn calc_scale_base(v: i64, base: u64) -> i64 {
+    calc_sat_div(calc_sat_mul(v, calc_u64_to_i64(base)), 100)
+}

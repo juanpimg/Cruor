@@ -1,0 +1,384 @@
+namespace cruor_svg
+
+// Effect definitions: `<clipPath>`, `<mask>` and `<filter>` collection,
+// flattening and parsing. Ported from crates/svg/src/document/effects.rs.
+
+// Collects effect definitions (`clipPath`, `mask`, `filter`) in deterministic
+// id order.
+pub fn collect_effect_elements(t: XmlDoc, defs: Map<str, u64>, tag: str) -> Vec<(str, u64)> {
+    let ids: Vec<str> = []
+    for id in defs.keys_view() {
+        ids.push(id.clone())
+    }
+    ids.sort()
+    let out: Vec<(str, u64)> = []
+    for i in 0..ids.len() {
+        let element = defs.get(ids[i]) ?? 0
+        if eq_ignore_ascii_case(local_name(t.nodes[element].name), tag) {
+            out.push((ids[i].clone(), element))
+        }
+    }
+    out
+}
+
+// Assigns stable indices to effect definitions, in sorted-id order.
+pub fn id_map(elements: Vec<(str, u64)>) -> Map<str, u32> {
+    let map: Map<str, u32> = Map.new<str, u32>()
+    for i in 0..elements.len() {
+        map.insert(elements[i].0.clone(), i.to_u32())
+    }
+    map
+}
+
+// Flattens an effect element's children into shapes (clip/mask content).
+fn build_effect_shapes(
+    t: XmlDoc,
+    defs: Map<str, u64>,
+    rules: Vec<StyleRule>,
+    gradient_ids: Map<str, u32>,
+    pattern_ids: Map<str, u32>,
+    element: u64,
+    limits: Limits,
+    mut checks: u64,
+) -> Vec<Shape> fails { SvgError } {
+    let no_ids: Map<str, u32> = Map.new<str, u32>()
+    let no_clips: Vec<ClipPathSpec> = []
+    let no_masks: Vec<MaskSpec> = []
+    let no_filters: Vec<FilterSpec> = []
+    let builder = Builder {
+        viewport: (0.0, 0.0),
+        defs: defs.clone(),
+        rules: rules.clone(),
+        gradient_ids: gradient_ids.clone(),
+        pattern_ids: pattern_ids.clone(),
+        clip_ids: no_ids,
+        mask_ids: no_ids,
+        filter_ids: no_ids,
+        clip_paths: no_clips,
+        masks: no_masks,
+        filters: no_filters,
+        limits,
+        // Clip/mask content only contributes shapes: `<text>` children are
+        // dropped, so fonts cannot influence the result.
+        fonts: Option.None,
+        selector_checks_used: checks,
+        shapes: [],
+        texts: [],
+        use_stack: [],
+        use_expansions: 0,
+        active_clips: [],
+        active_masks: [],
+        active_filter: Option.None,
+        group_bbox_stack: [],
+        segments_used: 0,
+    }
+    let style = Style {
+        clip_path: Option.None,
+        mask: Option.None,
+        filter: Option.None,
+        ..Style.default()
+    }
+    let ancestors: Vec<u64> = [element]
+    builder.visit_children(t, element, mut ancestors, Transform.IDENTITY, style, 1.0, 0)?
+    checks = builder.selector_checks_used
+    builder.shapes
+}
+
+// Builds every `<clipPath>` (child geometry flattened in clip-path user space).
+pub fn build_clip_paths(
+    t: XmlDoc,
+    defs: Map<str, u64>,
+    rules: Vec<StyleRule>,
+    gradient_ids: Map<str, u32>,
+    pattern_ids: Map<str, u32>,
+    elements: Vec<(str, u64)>,
+    limits: Limits,
+    mut checks: u64,
+) -> Vec<ClipPathSpec> fails { SvgError } {
+    let specs: Vec<ClipPathSpec> = []
+    for i in 0..elements.len() {
+        let element = elements[i].1
+        let shapes = build_effect_shapes(
+            t,
+            defs: defs.clone(),
+            rules.clone(),
+            gradient_ids: gradient_ids.clone(),
+            pattern_ids: pattern_ids.clone(),
+            element,
+            limits,
+            mut checks,
+        )?
+        if shapes.len() > MAX_EFFECT_SHAPES {
+            fail SvgError.Limit("too many shapes in clipPath")
+        }
+        let fill_rule = match t.attribute(element, "clip-rule") {
+            .Some(value) => {
+                if eq_ignore_ascii_case(value, "evenodd") {
+                    FillRule.EvenOdd
+                } else {
+                    FillRule.NonZero
+                }
+            }
+            .None => FillRule.NonZero,
+        }
+        specs.push(ClipPathSpec {
+            units: Units.parse(t.attribute(element, "clipPathUnits")),
+            fill_rule,
+            shapes,
+        })
+    }
+    specs
+}
+
+// Parses `maskUnits`/`filterUnits` (initial value `objectBoundingBox`, unlike
+// `clipPathUnits`/`maskContentUnits`).
+fn parse_object_box_units(raw: Option<str>) -> Units {
+    match raw {
+        .Some(value) => {
+            if eq_ignore_ascii_case(value.trim(), "userSpaceOnUse") {
+                Units.UserSpaceOnUse
+            } else {
+                Units.ObjectBoundingBox
+            }
+        }
+        .None => Units.ObjectBoundingBox,
+    }
+}
+
+// Builds every `<mask>`.
+pub fn build_masks(
+    t: XmlDoc,
+    defs: Map<str, u64>,
+    rules: Vec<StyleRule>,
+    gradient_ids: Map<str, u32>,
+    pattern_ids: Map<str, u32>,
+    elements: Vec<(str, u64)>,
+    limits: Limits,
+    mut checks: u64,
+) -> Vec<MaskSpec> fails { SvgError } {
+    let specs: Vec<MaskSpec> = []
+    for i in 0..elements.len() {
+        let element = elements[i].1
+        let shapes = build_effect_shapes(
+            t,
+            defs: defs.clone(),
+            rules.clone(),
+            gradient_ids: gradient_ids.clone(),
+            pattern_ids: pattern_ids.clone(),
+            element,
+            limits,
+            mut checks,
+        )?
+        if shapes.len() > MAX_EFFECT_SHAPES {
+            fail SvgError.Limit("too many shapes in mask")
+        }
+        specs.push(MaskSpec {
+            mask_units: parse_object_box_units(t.attribute(element, "maskUnits")),
+            content_units: Units.parse(t.attribute(element, "maskContentUnits")),
+            x: RegionLength.parse(t.attribute(element, "x"), RegionLength.Percent(-0.1)),
+            y: RegionLength.parse(t.attribute(element, "y"), RegionLength.Percent(-0.1)),
+            width: RegionLength.parse(t.attribute(element, "width"), RegionLength.Percent(1.2)),
+            height: RegionLength.parse(t.attribute(element, "height"), RegionLength.Percent(1.2)),
+            shapes,
+        })
+    }
+    specs
+}
+
+fn filter_input(value: Option<str>, default: FilterInput) -> FilterInput {
+    let raw = match value {
+        .Some(value) => value.trim(),
+        .None => return default,
+    }
+    if raw == "SourceGraphic" || raw == "sourceGraphic" {
+        FilterInput.SourceGraphic
+    } else if raw == "SourceAlpha" || raw == "sourceAlpha" {
+        FilterInput.SourceAlpha
+    } else if raw == "*" || raw == "" {
+        default
+    } else {
+        FilterInput.Named(raw.clone())
+    }
+}
+
+fn filter_result(t: XmlDoc, child: u64) -> Option<str> {
+    match t.attribute(child, "result") {
+        .Some(value) => {
+            let trimmed = value.trim()
+            if trimmed.len() > 0 { .Some(trimmed.clone()) } else { .None }
+        }
+        .None => .None,
+    }
+}
+
+fn parse_color_matrix(t: XmlDoc, child: u64) -> Option<ColorMatrixKind> {
+    let kind = ascii_lower(match t.attribute(child, "type") {
+        .Some(value) => value.trim(),
+        .None => "matrix",
+    })
+    if kind == "saturate" {
+        let value = first_number(t.attribute(child, "values"))
+        if value.is_finite() { .Some(ColorMatrixKind.Saturate(value)) } else { .None }
+    } else if kind == "huerotate" {
+        let value = first_number(t.attribute(child, "values"))
+        if value.is_finite() { .Some(ColorMatrixKind.HueRotate(value)) } else { .None }
+    } else if kind == "luminancetoalpha" {
+        .Some(ColorMatrixKind.LuminanceToAlpha)
+    } else if kind == "matrix" {
+        let raw = match t.attribute(child, "values") {
+            .Some(raw) => raw,
+            .None => return .None,
+        }
+        let values: Vec<f32> = []
+        for part in split_on_bytes(raw, " ,\t\n") {
+            match (try std.num.parse_f32(part.trim())) {
+                .Ok(value) => {
+                    if value.is_finite() {
+                        values.push(value)
+                    }
+                }
+                .Err(_) => {}
+            }
+        }
+        if values.len() != 20 {
+            return .None
+        }
+        let matrix: [f32; 20] = [0.0; 20]
+        for i in 0..20 {
+            matrix[i] = values[i]
+        }
+        .Some(ColorMatrixKind.Matrix(matrix))
+    } else {
+        .None
+    }
+}
+
+fn parse_blend_mode(raw: Option<str>) -> BlendMode {
+    let value = match raw {
+        .Some(value) => ascii_lower(value.trim()),
+        .None => return BlendMode.Normal,
+    }
+    if value == "multiply" {
+        BlendMode.Multiply
+    } else if value == "screen" {
+        BlendMode.Screen
+    } else if value == "darken" {
+        BlendMode.Darken
+    } else if value == "lighten" {
+        BlendMode.Lighten
+    } else {
+        BlendMode.Normal
+    }
+}
+
+fn parse_composite_operator(t: XmlDoc, child: u64) -> CompositeOperator {
+    let value = ascii_lower(match t.attribute(child, "operator") {
+        .Some(value) => value.trim(),
+        .None => "over",
+    })
+    if value == "in" {
+        CompositeOperator.In
+    } else if value == "out" {
+        CompositeOperator.Out
+    } else if value == "atop" {
+        CompositeOperator.Atop
+    } else if value == "arithmetic" {
+        let k: [f32; 4] = [
+            first_number(t.attribute(child, "k1")),
+            first_number(t.attribute(child, "k2")),
+            first_number(t.attribute(child, "k3")),
+            first_number(t.attribute(child, "k4")),
+        ]
+        CompositeOperator.Arithmetic(k)
+    } else {
+        CompositeOperator.Over
+    }
+}
+
+pub fn build_filters(t: XmlDoc, elements: Vec<(str, u64)>) -> Vec<FilterSpec> {
+    let specs: Vec<FilterSpec> = []
+    for i in 0..elements.len() {
+        let element = elements[i].1
+        let primitives: Vec<FilterPrimitive> = []
+        for child in t.child_elements(element) {
+            if primitives.len() >= MAX_FILTER_PRIMITIVES {
+                break
+            }
+            let name = t.local_name_lower(child)
+            if name == "fegaussianblur" {
+                let std_deviation = first_number(t.attribute(child, "stdDeviation"))
+                if std_deviation.is_finite() && std_deviation > 0.0 {
+                    primitives.push(FilterPrimitive.GaussianBlur {
+                        std_deviation,
+                        input: filter_input(t.attribute(child, "in"), FilterInput.Previous),
+                        result: filter_result(t, child),
+                    })
+                }
+            } else if name == "feoffset" {
+                let dx = first_number(t.attribute(child, "dx"))
+                let dy = first_number(t.attribute(child, "dy"))
+                if dx.is_finite() && dy.is_finite() {
+                    primitives.push(FilterPrimitive.Offset {
+                        dx,
+                        dy,
+                        input: filter_input(t.attribute(child, "in"), FilterInput.Previous),
+                        result: filter_result(t, child),
+                    })
+                }
+            } else if name == "feflood" {
+                let color = match t.attribute(child, "flood-color") {
+                    .Some(raw) => parse_color(raw) ?? Color.BLACK,
+                    .None => Color.BLACK,
+                }
+                let opacity = match t.attribute(child, "flood-opacity") {
+                    .Some(raw) => parse_opacity(raw) ?? 1.0,
+                    .None => 1.0,
+                }
+                primitives.push(FilterPrimitive.Flood { color, opacity, result: filter_result(t, child) })
+            } else if name == "fecolormatrix" {
+                match parse_color_matrix(t, child) {
+                    .Some(kind) => primitives.push(FilterPrimitive.ColorMatrix {
+                        kind,
+                        input: filter_input(t.attribute(child, "in"), FilterInput.Previous),
+                        result: filter_result(t, child),
+                    }),
+                    .None => {}
+                }
+            } else if name == "feblend" {
+                primitives.push(FilterPrimitive.Blend {
+                    mode: parse_blend_mode(t.attribute(child, "mode")),
+                    input: filter_input(t.attribute(child, "in"), FilterInput.Previous),
+                    input2: filter_input(t.attribute(child, "in2"), FilterInput.SourceGraphic),
+                    result: filter_result(t, child),
+                })
+            } else if name == "femerge" {
+                let inputs: Vec<FilterInput> = []
+                for node in t.child_elements(child) {
+                    if t.local_name_lower(node) == "femergenode" {
+                        inputs.push(filter_input(t.attribute(node, "in"), FilterInput.Previous))
+                    }
+                    if inputs.len() >= MAX_FILTER_PRIMITIVES {
+                        break
+                    }
+                }
+                primitives.push(FilterPrimitive.Merge { inputs, result: filter_result(t, child) })
+            } else if name == "fecomposite" {
+                primitives.push(FilterPrimitive.Composite {
+                    operator: parse_composite_operator(t, child),
+                    input: filter_input(t.attribute(child, "in"), FilterInput.Previous),
+                    input2: filter_input(t.attribute(child, "in2"), FilterInput.SourceGraphic),
+                    result: filter_result(t, child),
+                })
+            }
+        }
+        specs.push(FilterSpec {
+            filter_units: parse_object_box_units(t.attribute(element, "filterUnits")),
+            x: RegionLength.parse(t.attribute(element, "x"), RegionLength.Percent(-0.1)),
+            y: RegionLength.parse(t.attribute(element, "y"), RegionLength.Percent(-0.1)),
+            width: RegionLength.parse(t.attribute(element, "width"), RegionLength.Percent(1.2)),
+            height: RegionLength.parse(t.attribute(element, "height"), RegionLength.Percent(1.2)),
+            primitives,
+        })
+    }
+    specs
+}
