@@ -1,0 +1,146 @@
+# Plan maestro de mejoras de Cruor (2026-12-25)
+
+> Base: [`COMPARATIVE-AUDIT-HEMOGLOBIN-2026-12-25.md`](COMPARATIVE-AUDIT-HEMOGLOBIN-2026-12-25.md),
+> [`AUDIT-2026-12-24-R2.md`](AUDIT-2026-12-24-R2.md),
+> [`H5-PARITY.md`](H5-PARITY.md) y [`REMEDIATION-PLAN.md`](REMEDIATION-PLAN.md).
+> Sin fechas: cada ola se cierra cuando su puerta de aceptación está verde.
+> **Regla de oro**: Hemoglobin es GPLv3; solo se adoptan **ideas y patrones**,
+> toda implementación es *clean-room* desde WHATWG/W3C/ECMA/OpenType.
+>
+> **Modelo de dirección (CEO)**: el agente orquestador no escribe código. Divide
+> el trabajo en workstreams con **propiedad exclusiva de archivos**, lanza
+> subagentes en paralelo (solo lectura para auditar; edición para implementar;
+> **nunca compilan**), y compila un solo batch por ola con `blood/tools/blood1`
+> (RAM protegida). Cada entrega exige: qué cambió, comandos + códigos de salida,
+> gate pegado y limitaciones por nombre.
+
+## 0. Línea base medida (2026-12-25)
+
+| Métrica | Valor |
+|---|---|
+| Motor | `blood/src`: 522 archivos / 101.478 líneas (tope 500 por archivo) |
+| Tests | **2.119** bloques `test` (Blood); 43 gates Python activos, 17 históricos |
+| Paridad Chrome | **93.57** fixtures / **83.32** sitios reales (barra re-escopada ≥93/≥83) |
+| Seguridad | Landlock V11 enforced en renderer headless; `--ui` sin sandbox |
+| FFI | 62 símbolos `ui` + `libwgpu_native.so` 9,3 MB (hash verificado) |
+| Deuda | 59 lanes con 308.515 líneas duplicadas; 17 candidatos a borrar; 327 tools |
+
+## 1. Fases y workstreams
+
+### Fase P0 — Seguridad y aislamiento (primero)
+
+| WP | Qué | Archivos | Esf. | Aceptación |
+|---|---|---|---|---|
+| **P0.1** | Landlock de red: `LANDLOCK_ACCESS_NET_BIND_TCP/CONNECT_TCP` cuando `allow_network=false` (ABI≥5), fail-closed en ABI<5; `enforcement_mode` real | `third_party/ui/linux/sandbox_linux.c`, `src/sandbox_landlock.blood`, `src/sandbox_linux_decision.blood` | S/M | probe: render headless no puede conectar; tests puros |
+| **P0.2** | Aplicar Landlock también a `--dump` (hoy lo provee y no lo llama); quitar aviso obsoleto «NO SANDBOX» de `sandbox_launch.blood` | `src/main.blood`, `src/sandbox_launch.blood` | S | `--dump` imprime `landlock: enforced`; falla cerrado |
+| **P0.3** | Mover caché remoto fuera del directorio del documento (a `$HOME/.cruor-data/remote`) | `src/remote.blood`, `src/http_disk.blood` | S | tests de ruta; sin escritura en el árbol de la página |
+| **P0.4** | Cookies: `SameSite` (Lax por defecto), `__Host-`/`__Secure-`, PSL real (vendorizada) | `src/cookie.blood`, `src/cookie_jar.blood` | M | tests RFC 6265bis |
+| **P0.5** | Seccomp-BPF + `RLIMIT_AS` + `PR_SET_DUMPABLE=0` + `PDEATHSIG` en el backend C del renderer headless | `third_party/ui/linux/sandbox_linux.c`, `src/sandbox_landlock.blood` | M | driver C: `read /etc/passwd` denegado + syscall fuera de allowlist mata; guard x86-64 |
+| **P0.6** | Frontera de capacidades: extraer pipeline puro HTML/CSS/JS/layout/paint a paquete `caps: []` (como `engine/package.blood`) | `blood/package.blood`, `blood/workspace.blood`, `blood/src/*` | L | `blood check` sin caps en motor; shell conserva Fs/Net/Env/FFI |
+| **P0.7** | Proceso por documento + IPC tipado (`In`/`Out`) reutilizando `SandboxPolicy`/`prepare_launch`; entorno vacío | `src/sandbox_launch.blood`, `src/sandbox_protocol.blood` (nuevo), `src/main.blood` | L | página en proceso sellado; `--ui` protegido; test de crash aislado |
+| **P0.8** | CSP y Trusted Types mínimos en el motor | `src/style_cascade.blood`, `src/js_dom*.blood` | M | tests de política |
+
+### Fase P1 — Interfaz para agentes y shell usable (mayor ROI)
+
+| WP | Qué | Archivos | Esf. | Aceptación |
+|---|---|---|---|---|
+| **P1.1** | Snapshot compacto con refs estables `e1` + diff `+/-/~/!` + foco + `(focused)` + topes | `src/snapshot.blood` (nuevo), `src/ui_page.blood` | S | golden de snapshot/diff; refs sobreviven recreación |
+| **P1.2** | Step runner: `cruor open URL then snapshot then click e1 ...`, `--once`, `--json`, exit 1 en fallo; comandos `open/snapshot/click/fill/press/eval/audit/network/wait/resize` | `src/agent_cli.blood`, `src/agent_steps.blood` (nuevos), `src/main.blood` | S/M | 10 pasos E2E con fixtures locales; `--json` por paso |
+| **P1.3** | MCP NDJSON: 4 tools (`open`, `do`, `look`, `eval`), JSON-RPC 2.0 por stdio | `src/agent_mcp.blood` (nuevo), `src/main.blood` | M | prueba con cliente MCP; PNG base64; serializado |
+| **P1.4** | Auditoría de accesibilidad: cubierto, cortado, sin nombre/label/alt, enlace muerto, contraste WCAG, target <24×24, modal | `src/audit.blood` (nuevo) sobre `Dom`, `display_hit_test.blood`, `contrast.blood`, `page_links.blood` | S/M | `cruor audit fixture.html` lista fallos |
+| **P1.5** | Shell: tabs (`Ctrl+T/W/Shift+T/Tab`), find (`Ctrl+F`), zoom (`Ctrl+/-/0`), tema oscuro, eventos de teclado al DOM; dividir `ui.blood` (480 líneas) | `src/ui.blood` → `shell_state.blood`, `shell_view.blood`, `main.blood` | S/M | tests de estado + captura; ≤500 líneas |
+| **P1.6** | Modo privado, bookmarks, historial visible, descargas y persistencia en `.cruor-data` | `src/profile_store.blood` (nuevo), `http_disk.blood`, `ui*.blood` | M | privado no toca disco; round-trip de perfil |
+| **P1.7** | Log de red/consola, `location` (timezone/geo), `resize`, PDF export con `@media print` | `src/net_log.blood`, `src/emulation.blood`, `src/agent_cli.blood` | M | `network`/`location`/`resize` en CLI |
+| **P1.8** | `--session NAME` (daemon Unix socket) + subconjunto BiDi mínimo (`session.new`, `browsingContext.navigate/captureScreenshot/close`, `script.evaluate`, `input.performActions`) | `src/agent_session.blood`, `src/driver_bidi.blood` | L | Playwright básico conecta; sin métodos no implementados |
+
+### Fase P2 — Fidelidad del motor (H5 → 97+)
+
+| WP | Qué | Archivos | Esf. | Aceptación |
+|---|---|---|---|---|
+| **P2.1** | Fuentes vectoriales propias: parseo TTF `cmap/head/hhea/hmtx/loca/glyf` + CFF + WOFF/WOFF2, rasterizado AA a máscara cacheada por `(face,glyph,size,quarter-pixel)`, fallback stroke propio, adelantos `FONT_ADV_UNITS` | `src/font_vector.blood` (nuevo), `font.blood`, `font_advances.blood`, `font_data.blood` | M/L | paridad ≥97 en `01-simple-article` y 7 simples; tests de outline/caché |
+| **P2.2** | `@font-face` + fuentes web (WOFF/WOFF2) y fallback por familia | `src/style_cascade.blood`, `src/resource.blood`, `font_vector.blood` | M | fixture con `@font-face`; topes de tablas/glifos |
+| **P2.3** | Cablear `grid.blood` en `Display.Grid` y layout (track sizing §12, gaps, placement; subgrid diferido) | `src/style.blood`, `layout_block.blood`, `grid.blood`, `layout.blood` | M | fixture grid vs Chrome |
+| **P2.4** | Intrinsic sizing (min/max-content) compartido para flex/grid/float/table | `src/layout_flex.blood`, `float_flow.blood`, `layout_block.blood` | M | tests de shrink-to-fit |
+| **P2.5** | At-rules tipadas: `@supports`, `@layer`, `@container`, `@scope`, `@keyframes`, `@import` con orden; `Effect::{None,Paint,Layout}` para invalidación | `src/css.blood`, `src/parser_entry.blood`, `src/style_cascade.blood` | L | fixtures por at-rule; cascada con capas |
+| **P2.6** | Modelo `Pane` para scroll/sticky/transform/clip y stacking (Apéndice E) | `src/layout*.blood`, `src/paint*.blood`, `src/clip.blood` | M | fixtures position/sticky/overflow |
+| **P2.7** | SVG paths/vector, gradientes radial/cónico completos, `background-clip: text` | `src/svg*.blood`, `background_paint.blood`, `paint.blood` | M | comparativa vs Chrome |
+| **P2.8** | PDF escritor/lector y streaming de media (AV1/VP9/H.264/MP4/WebM/audio) | `src/pdf*.blood`, `src/media*.blood` | L | solo tras P2.1–P2.7 |
+
+### Fase P3 — JS, WASM, red y event loop
+
+| WP | Qué | Archivos | Esf. | Aceptación |
+|---|---|---|---|---|
+| **P3.1** | `Set-Cookie` en todos los saltos de redirección con su URL + `SameSite` | `src/nav.blood`, `src/cookie_jar.blood`, `src/main.blood` | S | test 302 con cookie por salto |
+| **P3.2** | `Accept-Encoding: gzip` + decode con `gzip.blood` (CRC + cap 64 MiB), después Brotli | `src/nav.blood`, `src/remote.blood`, `src/gzip.blood`, `blood/package.blood` | S/M | servidor local gzip; bomba capada |
+| **P3.3** | `Promise` completo: `queueMicrotask`, unhandled rejections, `async`/`await`, rAF y cola de tareas única | `src/builtins_promise.blood`, `src/parser_expr.blood`, `src/interp*.blood` | M | tests de orden microtask/task y await |
+| **P3.4** | `fetch`/`Headers`/`Request`/`Response` (GET) con descriptor puro + cola que el shell ejecuta (cookies/caché); XHR después | `src/js_fetch.blood` (nuevo), `src/w5_script_host.blood`, `src/main.blood` | M | fixture fetch determinista; JS sin `http` |
+| **P3.5** | `<script src>` externo con fetch, tope de bytes y orden de ejecución | `src/js_dom.blood`, `w5_script_host.blood` | S/M | fixture con script externo |
+| **P3.6** | WebSocket (framing RFC 6455 §5.2 en el shell, `WebSocket` JS como máquina de estados) | `src/ws.blood` (nuevo), `src/net*.blood` | M | eco local |
+| **P3.7** | HTTP/2 vía upgrade de `pkg/http` o propio; TLS 1.2 fallback solo con auditoría externa | `blood/package.blood`, `blood/package.lock` | L | negociación ALPN h2 |
+| **P3.8** | WASM MVP con fuel (decode/validate/compile, Memory/Table/Global) | `src/wasm*.blood` | L | tests MVP + trap/fuel |
+| **P3.9** | VM de bytecode pausable con fuel (sustituir tree-walking) | `src/interp*.blood` | L | paridad de tests JS actuales |
+
+### Fase P4 — Proceso, simplicidad, build y gobernanza
+
+| WP | Qué | Archivos | Esf. | Aceptación |
+|---|---|---|---|---|
+| **P4.1** | Colapsar 59 lanes: dedupe de 1.760 archivos idénticos (308k líneas), archivar inactivas, gate que prohíba duplicados exactos | `blood/lanes/`, `tools/` | L | 0 duplicados exactos; `check_sizes` sigue verde |
+| **P4.2** | Borrar/archivar 17 candidatos de `DEAD-MODULES.md` y sacar de `src` los módulos «spec reference» sin caller | `blood/src/`, `DEAD-MODULES.md` | M | `blood test` verde; ledger a 0 pendientes |
+| **P4.3** | Fijar `toolchain: "0.0.23"` en `workspace.blood`; CI deriva la versión; corregir «14 históricos» → 17 en docs | `blood/workspace.blood`, `.github/workflows/docs.yml`, `AGENTS.md`, docs | S | check + docs links + gates |
+| **P4.4** | Convención `// shortcut: <límite>, <cuándo subir>` en cada atajo conocido + test por shortcut | `blood/src/` | S | grep + revisión |
+| **P4.5** | Simplificar tooling/docs: retirar gates históricos y sus tests, índice único activo | `tools/`, `docs/` | M | `check_no_compile_gates.py` solo activos |
+| **P4.6** | Packaging: binario headless puro-Blood libc-only (~19 MB) separado del host `--ui` opcional; AppImage 10 MB; deps nativas SHA-pinned | `blood/package.blood`, `packaging/`, `tools/`, `.github/workflows/release.yml` | L | tarball + AppImage en release |
+| **P4.7** | CI: añadir `blood lint` (si existe) y `deslop-please` como jobs bloqueantes; mantener check/test/build | `.github/workflows/docs.yml` | S | PR verde con jobs nuevos |
+| **P4.8** | Gobernanza: issues/PR externos como datos, sin auto-aprobar workflows, atestación clean-room | `AGENTS.md`, `SECURITY.md`, `.github/` | S | doc revisado |
+| **P4.9** | Crear `docs/ENGINEERING-ROADMAP.md` vivo (charter, baseline, deuda, presupuestos, épicas, ADRs) | `docs/` | S | docs links verde |
+
+## 2. Orden de ejecución y dependencias
+
+1. **P0.1–P0.4** (seguridad rápida) → **P1.1–P1.4** (snapshot/CLI/MCP/audit: ROI inmediato) en paralelo si los archivos no se solapan.
+2. **P0.5–P0.8** (jail C, capacidades, proceso, CSP) → **P2.1–P2.2** (fuentes vectoriales, desbloquea 97+).
+3. **P3.1–P3.5** (red/JS básico) → **P1.5–P1.8** (shell y sesión/BiDi) → **P2.3–P2.7** (layout/CSS) → **P3.6–P3.9**.
+4. **P4** en paralelo continuo (P4.1–P4.3 al inicio; P4.6–P4.9 al final de cada trimestre lógico).
+
+## 3. Puertas de aceptación globales
+
+```
+cd blood
+BLOOD_CC="${BLOOD_CC:-/ruta/al/clang-wrap}" tools/blood1 check
+BLOOD_CC="${BLOOD_CC:-/ruta/al/clang-wrap}" tools/blood1 test
+BLOOD_CC="${BLOOD_CC:-/ruta/al/clang-wrap}" tools/blood1 build -o out
+tools/check_sizes.sh ../blood/src
+python3 ../tools/check_docs_links.py
+python3 ../tools/check_no_compile_gates.py
+# paridad H5 y probes H6
+python3 /tmp/opencode/measure_h5.py   # o script versionado equivalente
+./cruor --frame-probe && ./cruor --cache-probe
+```
+- Cero advertencias, 43/43 gates (y los nuevos que se añadan), paridad ≥93.57/83.32 sin regresión y subiendo tras P2.1.
+- Cada ola se entrega con commit atómico `-s`, salida pegada y limitaciones conocidas.
+
+## 4. Delegación a subagentes (modelo CEO)
+
+- **Auditoría / análisis**: subagentes en solo lectura, sin compilar ni editar; informe con `file:line`, severidad y arreglo mínimo.
+- **Implementación**: workstreams con **propiedad exclusiva** de archivos; nunca dos agentes sobre el mismo fichero; todos con `opencode-go/hy4-flash`.
+- **Compilación y verificación**: solo el orquestador, un batch por ola con `tools/blood1` (RAM protegida); corrige errores mecánicos y valida.
+- **Reglas de archivo**: cada `.blood` ≤500 líneas; si un archivo crece, se divide antes de tocar.
+- **Licencia**: prohibido copiar/adaptar código, comentarios, docs, tests o assets de Hemoglobin (GPLv3); solo se citan ideas y se implementa desde especificaciones.
+
+## 5. Riesgos principales
+
+| Riesgo | Mitigación |
+|---|---|
+| Refactor `caps: []` y proceso por documento rompen el shell `--ui` | Hacerlo detrás de feature flag; conservar el modo headless y tests E2E |
+| Fuentes vectoriales rompen goldens de layout | Mantener adelantos en `FONT_ADV_UNITS`; comparar paridad por fixture tras cada paso |
+| seccomp-BPF bloquea allocador/FFI del shell | Aplicar solo en proceso hijo headless; allowlist probada en CI |
+| Copiar sin querer código GPLv3 | Revisión de licencia en cada PR; implementación desde specs + tests propios |
+| Explosión de alcance (PDF/WASM/media antes de tiempo) | Prioridad estricta P0→P1→P2→P3; lo demás es «cuando toque» |
+| Deuda de lanes/tools distrae | P4.1–P4.3 en paralelo desde el inicio |
+
+## 6. Decisiones ya tomadas (ADRs informales)
+
+- **No** reescribir el motor desde cero ni adoptar la arquitectura completa de Hemoglobin.
+- **Sí** adoptar su filosofía: seguridad por diseño, simplicidad, agentes primero, honestidad.
+- **No** cambiar licencia ni fusionar código GPLv3.
+- **Mantener** medición vs Chrome, auditorías y gates como ventaja competitiva.
+- **Primero** agentes/CLI/MCP (impacto diario) y seguridad de red/proceso; después fuentes vectoriales y layout.
