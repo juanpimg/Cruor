@@ -1,0 +1,456 @@
+namespace cruor
+
+// MCP server over stdio: JSON-RPC 2.0 NDJSON, clean-room from the MCP spec
+// (2025-06-18 / 2024-11-05) and JSON-RPC 2.0 (https://www.jsonrpc.org/specification),
+// with RFC 8259 JSON. One JSON object per line in/out; notifications emit
+// nothing. The loop is single-threaded and serializes requests over one
+// persistent AgentSession.
+//
+// shortcut: `look` PNG uses `State.pixels` (last navigation paint), so DOM
+// mutations from `do` are not repainted into the image; subir con
+// repaint-on-step cuando los pasos pinten el frame.
+// shortcut: `do.sequence` splits on whitespace with `then` as separator; use
+// `do.argv` for arguments with spaces; subir con un lexer de tokens.
+
+pub const MCP_PROTOCOL_VERSION: str = "2025-06-18"
+pub const MCP_SERVER_NAME: str = "cruor"
+pub const MCP_SERVER_VERSION: str = "0.1.0"
+// JSON-RPC 2.0 §5.1 error codes.
+pub const MCP_ERR_PARSE: i64 = -32700
+pub const MCP_ERR_REQUEST: i64 = -32600
+pub const MCP_ERR_METHOD: i64 = -32601
+pub const MCP_ERR_PARAMS: i64 = -32602
+
+pub struct McpServer { pub sess: AgentSession, pub initialized: bool }
+pub struct McpCall { pub payload: str, pub code: i64, pub message: str, pub is_error: bool }
+
+pub fn McpServer.new(move st: State) -> McpServer {
+    McpServer { sess: AgentSession.new(move st), initialized: false }
+}
+
+fn mcp_call_ok(move payload: str) -> McpCall {
+    McpCall { payload, code: 0i64, message: "", is_error: false }
+}
+
+fn mcp_call_err(code: i64, move message: str) -> McpCall {
+    McpCall { payload: "", code, message, is_error: true }
+}
+
+fn mcp_is_obj(v: JsonVal) -> bool {
+    match v { .Obj(_) => true, _ => false }
+}
+
+// ---------- JSON-RPC 2.0 envelopes (RFC 8259 via agent_json_quote) ----------
+
+fn mcp_json_write(v: JsonVal) -> str {
+    match v {
+        .Null => "null", .Bool(b) => mcp_bool(b),
+        .Num(n) => {
+            if std.f64.is_nan(n) || std.f64.is_infinite(n) { "null" } else {
+                // JSON-RPC 2.0 §4: echo integral ids as integers, not "1.0".
+                if n == std.f64.trunc(n) && std.f64.abs(n) <= 9_007_199_254_740_992.0 {
+                    let out = ""
+                    std.text.push_i64(mut out, n.to_i64())
+                    out
+                } else { std.text.show(n) }
+            }
+        }
+        .Str(s) => agent_json_quote(s),
+        .Arr(items) => {
+            let out = "["
+            for i in 0..items.len() {
+                if i > 0 { out.push(",") }
+                out.push(mcp_json_write(items[i].clone()))
+            }
+            out.push("]")
+            out
+        }
+        .Obj(pairs) => {
+            let out = "{"
+            for i in 0..pairs.len() {
+                if i > 0 { out.push(",") }
+                out.push("${agent_json_quote(pairs[i].0.clone())}:${mcp_json_write(pairs[i].1.clone())}")
+            }
+            out.push("}")
+            out
+        }
+    }
+}
+
+fn mcp_ok(id: str, result: str) -> str {
+    "{\"jsonrpc\":\"2.0\",\"id\":${id},\"result\":${result}}"
+}
+
+fn mcp_err(id: str, code: i64, message: str) -> str {
+    "{\"jsonrpc\":\"2.0\",\"id\":${id},\"error\":{\"code\":${code},\"message\":${agent_json_quote(message)}}}"
+}
+
+fn mcp_bool(b: bool) -> str { if b { "true" } else { "false" } }
+
+fn mcp_content(text: str, png_b64: Option<str>, is_error: bool) -> str {
+    let out = "{\"content\":[{\"type\":\"text\",\"text\":${agent_json_quote(text)}}"
+    match png_b64 {
+        .Some(data) => out.push(",{\"type\":\"image\",\"mimeType\":\"image/png\",\"data\":${agent_json_quote(data)}}"),
+        .None => {},
+    }
+    out.push("],\"isError\":${mcp_bool(is_error)}}")
+    out
+}
+
+// ---------- MCP method payloads ----------
+
+fn mcp_initialize_result() -> str {
+    "{\"protocolVersion\":${agent_json_quote(MCP_PROTOCOL_VERSION)},\"capabilities\":{\"tools\":{\"listChanged\":false}},\"serverInfo\":{\"name\":${agent_json_quote(MCP_SERVER_NAME)},\"version\":${agent_json_quote(MCP_SERVER_VERSION)}}}"
+}
+
+fn mcp_tool_desc(name: str, desc: str, required: str, props: str) -> str {
+    "{\"name\":${agent_json_quote(name)},\"description\":${agent_json_quote(desc)},\"inputSchema\":{\"type\":\"object\",\"properties\":${props},\"required\":${required}}}"
+}
+
+/// MCP `tools/list`: exactly four tools mapped onto the P1.2 step runner.
+pub fn mcp_tools_list_result() -> str {
+    let out = "{\"tools\":["
+    out.push(mcp_tool_desc("open", "Open a URL or local HTML path and snapshot it",
+        "[\"url\"]", "{\"url\":{\"type\":\"string\",\"description\":\"http(s) URL or local file path\"}}"))
+    out.push(",")
+    out.push(mcp_tool_desc("do", "Run steps (click, fill, press, wait, snapshot, eval)",
+        "[]", "{\"argv\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}},\"sequence\":{\"type\":\"string\"},\"command\":{\"type\":\"string\"},\"target\":{\"type\":\"string\"},\"value\":{\"type\":\"string\"}}"))
+    out.push(",")
+    out.push(mcp_tool_desc("look", "Return snapshot, diff and PNG image", "[]", "{}"))
+    out.push(",")
+    out.push(mcp_tool_desc("eval", "Evaluate a JS expression in the page",
+        "[\"expression\"]", "{\"expression\":{\"type\":\"string\"}}"))
+    out.push("]}")
+    out
+}
+
+// ---------- tool argument decoding ----------
+
+fn mcp_str_field(args: JsonVal, keys: [str]) -> Option<str> {
+    for k in keys {
+        match json_get(args.clone(), k.clone()) {
+            .Some(v) => return json_str(v),
+            .None => {},
+        }
+    }
+    Option.None
+}
+
+fn mcp_split_words(s: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for word in s.split(" ") {
+        let w = word.trim()
+        if w.len() > 0 { out.push(w.clone()) }
+    }
+    out
+}
+
+fn mcp_do_argv(args: JsonVal) -> Option<Vec<str>> {
+    match json_get(args.clone(), "argv") {
+        .Some(JsonVal.Arr(items)) => {
+            let out: Vec<str> = []
+            for item in items {
+                match json_str(item) { .Some(s) => out.push(s), .None => return Option.None }
+            }
+            if out.len() > 0 { return Option.Some(out) }
+            return Option.None
+        }
+        .Some(_) => return Option.None,
+        .None => {},
+    }
+    match mcp_str_field(args.clone(), ["sequence"]) {
+        .Some(seq) => Option.Some(mcp_split_words(seq)),
+        .None => match mcp_str_field(args.clone(), ["command"]) {
+            .Some(cmd) => {
+                let out = mcp_split_words(cmd)
+                match mcp_str_field(args.clone(), ["target"]) {
+                    .Some(v) => out.push(v),
+                    .None => {},
+                }
+                match mcp_str_field(args, ["value"]) {
+                    .Some(v) => out.push(v),
+                    .None => {},
+                }
+                Option.Some(out)
+            }
+            .None => Option.None,
+        },
+    }
+}
+
+// Standard base64 (RFC 4648 §4) over raw bytes, including padding.
+pub fn mcp_base64(data: [u8]) -> str {
+    let alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+    let out = ""
+    let i = 0
+    while i < data.len() {
+        let b0 = std.u8.to_u64(data[i])
+        let b1: u64 = if i + 1 < data.len() { std.u8.to_u64(data[i + 1]) } else { 0 }
+        let b2: u64 = if i + 2 < data.len() { std.u8.to_u64(data[i + 2]) } else { 0 }
+        let triple = (b0 << 16) | (b1 << 8) | b2
+        out.push(alphabet[((triple >> 18) & 63)..((triple >> 18) & 63) + 1])
+        out.push(alphabet[((triple >> 12) & 63)..((triple >> 12) & 63) + 1])
+        if i + 1 < data.len() {
+            out.push(alphabet[((triple >> 6) & 63)..((triple >> 6) & 63) + 1])
+        } else { out.push("=") }
+        if i + 2 < data.len() {
+            out.push(alphabet[(triple & 63)..(triple & 63) + 1])
+        } else { out.push("=") }
+        i += 3
+    }
+    out
+}
+
+fn mcp_push_line(move text: str, part: str) -> str {
+    if part.len() > 0 {
+        if text.len() > 0 { text.push("\n") }
+        text.push(part.clone())
+    }
+    text
+}
+
+fn mcp_step_text(out: StepOutcome) -> str {
+    let text = mcp_push_line("", out.result.clone())
+    let text = mcp_push_line(move text, out.snapshot.clone())
+    let text = mcp_push_line(move text, out.diff.clone())
+    if out.error.len() > 0 {
+        if text.len() > 0 { text.push("\n") }
+        text.push("! ${out.error}")
+    }
+    text
+}
+
+// ---------- tool execution (one AgentSession across calls) ----------
+
+fn mcp_tool_open(move srv: McpServer, args: JsonVal) -> (McpServer, McpCall)
+    needs { std.sys.Fs, std.sys.Clock, http.Client } {
+    match mcp_str_field(args, ["url", "path", "target"]) {
+        .None => (move srv, mcp_call_err(MCP_ERR_PARAMS, "open requires a 'url' string")),
+        .Some(target) => {
+            let step = AgentStep {
+                cmd: .Open, arg1: target.clone(), arg2: "", raw: "open ${target}", error: "",
+            }
+            let (next, out) = agent_exec_step(move srv.sess, step)
+            srv.sess = move next
+            (move srv, mcp_call_ok(mcp_content(mcp_step_text(out.clone()), Option.None, !out.ok)))
+        }
+    }
+}
+
+fn mcp_tool_do(move srv: McpServer, args: JsonVal) -> (McpServer, McpCall)
+    needs { std.sys.Fs, std.sys.Clock, http.Client } {
+    let argv = match mcp_do_argv(args) {
+        .Some(v) => v,
+        .None => return (move srv, mcp_call_err(MCP_ERR_PARAMS, "do requires argv, sequence or command")),
+    }
+    let steps = agent_parse_do(argv)
+    let text = ""
+    for step in steps {
+        if step.cmd == .Bad {
+            return (move srv, mcp_call_err(MCP_ERR_PARAMS, step.error.clone()))
+        }
+        let (next, out) = agent_exec_step(move srv.sess, step)
+        srv.sess = move next
+        let part = mcp_step_text(out.clone())
+        if part.len() > 0 {
+            if text.len() > 0 { text.push("\n") }
+            text.push(part)
+        }
+        if !out.ok { return (move srv, mcp_call_ok(mcp_content(text, Option.None, true))) }
+    }
+    (move srv, mcp_call_ok(mcp_content(text, Option.None, false)))
+}
+
+fn mcp_tool_look(move srv: McpServer) -> (McpServer, McpCall) {
+    let step = AgentStep { cmd: .Snapshot, arg1: "", arg2: "", raw: "snapshot", error: "" }
+    let (next, out) = agent_dom_step(move srv.sess, step)
+    srv.sess = move next
+    let png: Option<str> = if srv.sess.st.width > 0 && srv.sess.st.height > 0
+        && srv.sess.st.pixels.len() == srv.sess.st.width * srv.sess.st.height * 4 {
+        let png = encode_png(srv.sess.st.width, srv.sess.st.height, srv.sess.st.pixels.view_of())
+        Option.Some(mcp_base64(png.view_of()))
+    } else { Option.None }
+    (move srv, mcp_call_ok(mcp_content(mcp_step_text(out.clone()), png, !out.ok)))
+}
+
+fn mcp_tool_eval(move srv: McpServer, args: JsonVal) -> (McpServer, McpCall) {
+    match mcp_str_field(args, ["expression", "code", "source"]) {
+        .None => (move srv, mcp_call_err(MCP_ERR_PARAMS, "eval requires an 'expression' string")),
+        .Some(expr) => {
+            let step = AgentStep { cmd: .Eval, arg1: expr.clone(), arg2: "", raw: "eval ${expr}", error: "" }
+            let (next, out) = agent_dom_step(move srv.sess, step)
+            srv.sess = move next
+            let text = if out.ok { out.result.clone() } else { "! ${out.error}".clone() }
+            (move srv, mcp_call_ok(mcp_content(text, Option.None, !out.ok)))
+        }
+    }
+}
+
+fn mcp_tool_call(move srv: McpServer, params: JsonVal) -> (McpServer, McpCall)
+    needs { std.sys.Fs, std.sys.Clock, http.Client } {
+    let name = match json_get(params.clone(), "name") {
+        .Some(v) => match json_str(v) {
+            .Some(s) => s,
+            .None => return (move srv, mcp_call_err(MCP_ERR_PARAMS, "tool name must be a string")),
+        },
+        .None => return (move srv, mcp_call_err(MCP_ERR_PARAMS, "missing tool name")),
+    }
+    let args = match json_get(params.clone(), "arguments") {
+        .Some(v) => {
+            if !mcp_is_obj(v.clone()) {
+                return (move srv, mcp_call_err(MCP_ERR_PARAMS, "arguments must be an object"))
+            }
+            v
+        }
+        .None => JsonVal.Obj([]),
+    }
+    match name {
+        "open" => mcp_tool_open(move srv, args),
+        "do" => mcp_tool_do(move srv, args),
+        "look" => mcp_tool_look(move srv),
+        "eval" => mcp_tool_eval(move srv, args),
+        _ => (move srv, mcp_call_err(MCP_ERR_PARAMS, "unknown tool '${name}'")),
+    }
+}
+
+// ---------- JSON-RPC 2.0 dispatch ----------
+
+/// Handles one NDJSON line; returns `(updated server, response line)` where an
+/// empty response means a notification (no output on stdout).
+/// JSON-RPC 2.0 §4–§5; MCP lifecycle and tool methods.
+pub fn mcp_dispatch(move srv: McpServer, line: str) -> (McpServer, str)
+    needs { std.sys.Fs, std.sys.Clock, http.Client } {
+    let parsed = match json_parse(line) {
+        .Some(v) => v,
+        .None => return (move srv, mcp_err("null", MCP_ERR_PARSE, "parse error")),
+    }
+    if !mcp_is_obj(parsed.clone()) {
+        return (move srv, mcp_err("null", MCP_ERR_REQUEST, "invalid request"))
+    }
+    let ver = match json_get(parsed.clone(), "jsonrpc") {
+        .Some(v) => match json_str(v) { .Some(s) => s == "2.0", .None => false },
+        .None => false,
+    }
+    let method = json_get(parsed.clone(), "method")
+    let id_val = json_get(parsed.clone(), "id")
+    let id = match id_val.clone() {
+        .Some(v) => mcp_json_write(v),
+        .None => "null".clone(),
+    }
+    let method: Option<str> = match method {
+        .Some(v) => json_str(v),
+        .None => Option.None,
+    }
+    if !ver || method.is_none() {
+        if id_val.is_none() { return (move srv, "") }
+        return (move srv, mcp_err(id, MCP_ERR_REQUEST, "invalid request"))
+    }
+    // JSON-RPC 2.0 §4.1: a request without `id` is a notification; no response.
+    if id_val.is_none() { return (move srv, "") }
+    let method = match method { .Some(m) => m, .None => return (move srv, "") }
+    let params = json_get(parsed.clone(), "params") ?? JsonVal.Obj([])
+    if method == "initialize" {
+        srv.initialized = true
+        return (move srv, mcp_ok(id, mcp_initialize_result()))
+    }
+    if method == "notifications/initialized" || method == "ping" {
+        return (move srv, mcp_ok(id, "{}"))
+    }
+    if method == "tools/list" {
+        return (move srv, mcp_ok(id, mcp_tools_list_result()))
+    }
+    if method == "tools/call" {
+        if !mcp_is_obj(params.clone()) {
+            return (move srv, mcp_err(id, MCP_ERR_PARAMS, "params must be an object"))
+        }
+        let (next, call) = mcp_tool_call(move srv, params)
+        let resp = if call.is_error {
+            mcp_err(id, call.code, call.message)
+        } else { mcp_ok(id, call.payload) }
+        return (move next, resp)
+    }
+    // JSON-RPC 2.0 §5.1 -32601: method not found.
+    (move srv, mcp_err(id, MCP_ERR_METHOD, "method not found"))
+}
+
+// ---------- stdio loop and fail-closed sandbox ----------
+
+fn mcp_find_byte(data: [u8], needle: u8, start: u64) -> u64 {
+    let i = start
+    while i < data.len() && data[i] != needle { i += 1 }
+    i
+}
+
+fn mcp_emit(line: str) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    if line.len() > 0 {
+        let out = line.clone()
+        out.push("\n")
+        std.sys.Stdio.write_out(out)?
+    }
+}
+
+/// Applies the MCP headless Landlock domain (cwd and app data, network allowed
+/// so `open` can reach URLs) and fails closed when Landlock is unavailable.
+/// Notices go to stderr only: stdout is reserved for NDJSON.
+pub fn mcp_sandbox() -> u8 needs { ui.Landlock, std.sys.Stdio, std.sys.Env } {
+    let pol = cruor_sandbox.SandboxPolicy.default()
+        .read_only(".").read_write(".").read_write(disk_user_app_dir())
+        .allow_network(true)
+    match cruor_sandbox.apply_sandbox_enforced(pol) {
+        .Ok(mode) => {
+            std.sys.Stdio.eprintln("landlock: ${mode.as_str()} (fs confined, network allowed)")
+            0u8
+        }
+        .Err(e) => {
+            std.sys.Stdio.eprintln("sandbox: ${e.message}")
+            1u8
+        }
+    }
+}
+
+/// Reads one NDJSON request per line from stdin until EOF, serializing each
+/// request over one persistent AgentSession. Returns 0 on EOF.
+pub fn mcp_serve_loop(move st: State) -> u8
+    needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock, http.Client }
+    fails { std.sys.IoError } {
+    let srv = McpServer.new(move st)
+    let pending = std.bytes.Bytes.new()
+    loop {
+        let chunk = std.bytes.Bytes.new()
+        let n = std.sys.Stdio.read_in(mut chunk)?
+        if n == 0 { break }
+        pending.push_bytes(chunk.view_of())
+        let view = pending.view_of()
+        let nl = mcp_find_byte(view, 10u8, 0)
+        if nl >= view.len() { continue }
+        let raw_opt: Option<str> = try { Option.Some(std.text.from_utf8_slice(view[0..nl])?) } catch { std.Malformed { .. } => Option.None }
+        let raw = match raw_opt {
+            .Some(s) => s,
+            .None => {
+                mcp_emit(mcp_err("null", MCP_ERR_PARSE, "invalid utf-8"))?
+                let rest = std.bytes.Bytes.new()
+                rest.push_bytes(view[nl + 1..view.len()])
+                pending = move rest
+                continue
+            }
+        }
+        let (next, resp) = mcp_dispatch(move srv, raw)
+        srv = move next
+        mcp_emit(resp)?
+        let rest = std.bytes.Bytes.new()
+        rest.push_bytes(view[nl + 1..view.len()])
+        pending = move rest
+    }
+    let tail = pending.view_of()
+    if tail.len() > 0 {
+        let tail_opt: Option<str> = try { Option.Some(std.text.from_utf8_slice(tail)?) } catch { std.Malformed { .. } => Option.None }
+        match tail_opt {
+            .Some(s) => {
+                let (_next, resp) = mcp_dispatch(move srv, s)
+                mcp_emit(resp)?
+            }
+            .None => { mcp_emit(mcp_err("null", MCP_ERR_PARSE, "invalid utf-8"))? },
+        }
+    }
+    0u8
+}

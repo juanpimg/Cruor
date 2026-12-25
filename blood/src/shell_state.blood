@@ -1,0 +1,458 @@
+namespace cruor
+
+// P1.5 shell state: tabs, keyboard command decisions, zoom and find/theme
+// toggles. Pure Blood over `std`: no capabilities, no FFI and no mutable
+// globals. Every transition returns a new `ShellState` so the whole shell
+// model is unit-testable without a window or a JS interpreter.
+
+pub const SHELL_MAX_TABS: u64 = 32
+pub const SHELL_MAX_CLOSED: u64 = 32
+pub const SHELL_FIND_MAX_QUERY: u64 = 256
+pub const SHELL_BLANK_URL: str = "about:blank"
+pub const SHELL_ZOOM_MIN: f32 = 0.5
+pub const SHELL_ZOOM_MAX: f32 = 3.0
+pub const SHELL_ZOOM_STEP: f32 = 0.1
+
+/// A non-overlapping match in one line of the document's readable text.
+@derive(Eq)
+pub struct FindMatch {
+    pub line: u64,
+    pub start: u64,
+    pub end: u64,
+}
+
+/// Identity and viewport position of one browser tab.
+@derive(Eq)
+pub struct ShellTab {
+    pub url: str,
+    pub title: str,
+    pub scroll: u64,
+}
+
+/// A closed tab retained for Ctrl/Cmd+Shift+T restoration.
+@derive(Eq)
+pub struct ShellClosedTab {
+    pub tab: ShellTab,
+    pub index: u64,
+}
+
+/// Normalized key code; ASCII letters are lowercased under Ctrl/Cmd.
+@derive(Eq, Copy)
+pub enum ShellKeyCode {
+    Char { ch: u32 }
+    Tab
+    Escape
+    Enter
+    Other
+}
+
+/// Key plus modifier state, independent of the `ui` package.
+@derive(Eq, Copy)
+pub struct ShellKey {
+    pub code: ShellKeyCode,
+    pub ctrl: bool = false,
+    pub shift: bool = false,
+    pub opt: bool = false,
+    pub cmd: bool = false,
+}
+
+/// Browser-level command decided from a key event.
+@derive(Eq, Copy)
+pub enum ShellCommand {
+    None
+    NewTab
+    CloseTab
+    ReopenTab
+    NextTab
+    PrevTab
+    ShellSelect(u64)
+    OpenFind
+    CloseFind
+    FindNext
+    FindPrev
+    ZoomIn
+    ZoomOut
+    ZoomReset
+    ToggleDark
+}
+
+/// One shortcut in the pure binding table.
+@derive(Eq, Copy)
+pub struct ShellBinding {
+    pub key: ShellKey,
+    pub cmd: ShellCommand,
+}
+
+/// All shell state owned by the browser window.
+@derive(Eq)
+pub struct ShellState {
+    pub tabs: Vec<ShellTab>,
+    pub active: u64,
+    pub closed: Vec<ShellClosedTab>,
+    pub zoom: f32,
+    pub dark: bool,
+    pub find_open: bool,
+    pub find_query: str,
+    /// Status shown in the find bar ("2/5", "0/0" or "find").
+    pub find_status: str,
+    /// Readable text lines and matches of the active document, for next/prev.
+    pub find_lines: Vec<str>,
+    pub find_matches: Vec<FindMatch>,
+    pub find_index: u64,
+}
+
+pub fn ShellState.new(url: str, title: str) -> ShellState {
+    let tabs: Vec<ShellTab> = []
+    tabs.push(ShellTab { url: url.clone(), title: title.clone(), scroll: 0 })
+    ShellState {
+        tabs,
+        active: 0,
+        closed: [],
+        zoom: 1.0,
+        dark: false,
+        find_open: false,
+        find_query: "".clone(),
+        find_status: "find".clone(),
+        find_lines: [],
+        find_matches: [],
+        find_index: 0,
+    }
+}
+
+pub fn ShellState.empty() -> ShellState {
+    ShellState.new("".clone(), "Cruor".clone())
+}
+
+/// Active tab index, clamped to the tab list (0 when there are no tabs).
+pub fn ShellState.active_index(s: ShellState) -> u64 {
+    if s.tabs.len() == 0 { return 0 }
+    if s.active < s.tabs.len() { s.active } else { s.tabs.len() - 1 }
+}
+
+/// Active tab, or a blank placeholder when every tab has been closed.
+pub fn ShellState.active_tab(s: ShellState) -> ShellTab {
+    if s.tabs.len() == 0 {
+        return ShellTab { url: "".clone(), title: "Cruor".clone(), scroll: 0 }
+    }
+    s.tabs[s.active_index()].clone()
+}
+
+/// Opens a new tab immediately after the active one and selects it.
+pub fn ShellState.new_tab(move s: ShellState, url: str, title: str) -> ShellState {
+    // shortcut: at most 32 tabs, raise with P1.6 profile/tab persistence.
+    if s.tabs.len() >= SHELL_MAX_TABS { return s }
+    let at = if s.tabs.len() == 0 { 0 } else { s.active_index() + 1 }
+    let tab = ShellTab { url: url.clone(), title: title.clone(), scroll: 0 }
+    let out: Vec<ShellTab> = []
+    for i in 0..s.tabs.len() {
+        if i == at { out.push(tab.clone()) }
+        out.push(s.tabs[i].clone())
+    }
+    if at >= s.tabs.len() { out.push(tab) }
+    s.tabs = out
+    s.active = at
+    s.find_open = false
+    s.find_query = "".clone()
+    s.find_status = "find".clone()
+    s
+}
+
+/// Closes the active tab, remembering its position for reopen, and selects
+/// the neighbour to its right if one exists (otherwise the one to its left).
+pub fn ShellState.close_tab(move s: ShellState) -> ShellState {
+    if s.tabs.len() == 0 { return s }
+    let at = s.active_index()
+    let removed = s.tabs[at].clone()
+    let out: Vec<ShellTab> = []
+    for i in 0..s.tabs.len() {
+        if i != at { out.push(s.tabs[i].clone()) }
+    }
+    s.closed.push(ShellClosedTab { tab: removed, index: at })
+    // shortcut: at most 32 closed tabs, raise with P1.6 session restore.
+    if s.closed.len() > SHELL_MAX_CLOSED {
+        let kept: Vec<ShellClosedTab> = []
+        for i in 1..s.closed.len() { kept.push(s.closed[i].clone()) }
+        s.closed = kept
+    }
+    let remaining = out.len()
+    s.tabs = out
+    if remaining == 0 {
+        s.active = 0
+    } else if at < remaining {
+        s.active = at
+    } else {
+        s.active = remaining - 1
+    }
+    s.find_open = false
+    s.find_query = "".clone()
+    s.find_status = "find".clone()
+    s
+}
+
+/// Selects a tab by index (clamped), closing the find bar.
+pub fn ShellState.select_tab(move s: ShellState, index: u64) -> ShellState {
+    if s.tabs.len() == 0 { return s }
+    s.active = if index >= s.tabs.len() { s.tabs.len() - 1 } else { index }
+    s.find_open = false
+    s
+}
+
+/// Cycles to the next tab, wrapping from the last to the first.
+pub fn ShellState.next_tab(move s: ShellState) -> ShellState {
+    if s.tabs.len() <= 1 { return s }
+    let at = s.active_index()
+    let next = if at + 1 >= s.tabs.len() { 0 } else { at + 1 }
+    ShellState.select_tab(move s, next)
+}
+
+/// Cycles to the previous tab, wrapping from the first to the last.
+pub fn ShellState.prev_tab(move s: ShellState) -> ShellState {
+    if s.tabs.len() <= 1 { return s }
+    let at = s.active_index()
+    let prev = if at == 0 { s.tabs.len() - 1 } else { at - 1 }
+    ShellState.select_tab(move s, prev)
+}
+
+/// Restores the most recently closed tab at its original position (clamped).
+pub fn ShellState.reopen_tab(move s: ShellState) -> ShellState {
+    // shortcut: at most 32 tabs, raise with P1.6 profile/tab persistence.
+    if s.closed.len() == 0 || s.tabs.len() >= SHELL_MAX_TABS { return s }
+    let last = s.closed.len() - 1
+    let item = s.closed[last].clone()
+    let kept: Vec<ShellClosedTab> = []
+    for i in 0..last { kept.push(s.closed[i].clone()) }
+    s.closed = kept
+    let at = if item.index < s.tabs.len() { item.index } else { s.tabs.len() }
+    let out: Vec<ShellTab> = []
+    for i in 0..s.tabs.len() {
+        if i == at { out.push(item.tab.clone()) }
+        out.push(s.tabs[i].clone())
+    }
+    if at >= s.tabs.len() { out.push(item.tab.clone()) }
+    s.tabs = out
+    s.active = at
+    s
+}
+
+/// Updates the URL and title of the active tab, keeping its scroll offset.
+pub fn ShellState.set_tab_url(move s: ShellState, url: str, title: str) -> ShellState {
+    if s.tabs.len() == 0 {
+        s.tabs.push(ShellTab { url: url.clone(), title: title.clone(), scroll: 0 })
+        s.active = 0
+        return s
+    }
+    let at = s.active_index()
+    let scroll = s.tabs[at].scroll
+    s.tabs[at] = ShellTab { url: url.clone(), title: title.clone(), scroll: scroll }
+    s
+}
+
+/// Updates the scroll offset of the active tab.
+pub fn ShellState.set_tab_scroll(move s: ShellState, scroll: u64) -> ShellState {
+    if s.tabs.len() == 0 { return s }
+    let at = s.active_index()
+    let cur = s.tabs[at].clone()
+    s.tabs[at] = ShellTab { url: cur.url, title: cur.title, scroll: scroll }
+    s
+}
+
+pub fn ShellState.open_find(move s: ShellState) -> ShellState {
+    s.find_open = true
+    s
+}
+
+pub fn ShellState.close_find(move s: ShellState) -> ShellState {
+    s.find_open = false
+    s
+}
+
+/// UTF-8-safe query bound: never cuts inside a multi-byte scalar.
+pub fn shell_query_clamp(q: str) -> str {
+    if q.len() <= SHELL_FIND_MAX_QUERY { return q.clone() }
+    let out: str = ""
+    let i = 0
+    while i < q.len() {
+        let dec = std.text.decode_char(q, i)
+        if i + dec.len > SHELL_FIND_MAX_QUERY { break }
+        std.text.push_scalar(mut out, dec.c)
+        i += dec.len
+    }
+    out
+}
+
+pub fn ShellState.set_find_query(move s: ShellState, q: str) -> ShellState {
+    s.find_query = shell_query_clamp(q)
+    s.find_index = 0
+    s
+}
+
+pub fn ShellState.set_find_status(move s: ShellState, status: str) -> ShellState {
+    s.find_status = status.clone()
+    s
+}
+
+/// Updates the cached find lines, matches and status for the active page.
+pub fn ShellState.set_find_data(
+    move s: ShellState,
+    lines: Vec<str>,
+    matches: Vec<FindMatch>,
+    status: str,
+) -> ShellState {
+    s.find_lines = lines.clone()
+    s.find_matches = matches.clone()
+    s.find_status = status.clone()
+    if s.find_index >= s.find_matches.len() { s.find_index = 0 }
+    s
+}
+
+/// Active match, wrapping from the last to the first.
+pub fn ShellState.next_match(move s: ShellState) -> ShellState {
+    if s.find_matches.len() > 0 {
+        s.find_index = if s.find_index + 1 >= s.find_matches.len() { 0 } else { s.find_index + 1 }
+        s.find_status = "${s.find_index + 1}/${s.find_matches.len()}".clone()
+    }
+    s
+}
+
+/// Previous match, wrapping from the first to the last.
+pub fn ShellState.prev_match(move s: ShellState) -> ShellState {
+    if s.find_matches.len() > 0 {
+        s.find_index = if s.find_index == 0 { s.find_matches.len() - 1 } else { s.find_index - 1 }
+        s.find_status = "${s.find_index + 1}/${s.find_matches.len()}".clone()
+    }
+    s
+}
+
+/// Text of the active match, or "" when there is no match.
+pub fn ShellState.active_find_text(s: ShellState) -> str {
+    if s.find_matches.len() == 0 || s.find_index >= s.find_matches.len() { return "" }
+    let m = s.find_matches[s.find_index]
+    if m.line >= s.find_lines.len() { return "" }
+    let line = s.find_lines[m.line]
+    if m.end > line.len() || m.start > m.end { return "" }
+    line[m.start..m.end].clone()
+}
+
+/// Rounds to one decimal and clamps to [0.5, 3.0]; non-finite becomes 1.0.
+pub fn shell_clamp_zoom(z: f32) -> f32 {
+    if !z.is_finite() { return 1.0 }
+    // shortcut: zoom clamped to 0.5..3.0 in 0.1 steps, raise with P2 zoom-aware layout.
+    std.f32.clamp((z * 10.0).round() / 10.0, SHELL_ZOOM_MIN, SHELL_ZOOM_MAX)
+}
+
+pub fn ShellState.set_zoom(move s: ShellState, z: f32) -> ShellState {
+    s.zoom = shell_clamp_zoom(z)
+    s
+}
+
+pub fn ShellState.zoom_in(move s: ShellState) -> ShellState {
+    s.zoom = shell_clamp_zoom(s.zoom + SHELL_ZOOM_STEP)
+    s
+}
+
+pub fn ShellState.zoom_out(move s: ShellState) -> ShellState {
+    s.zoom = shell_clamp_zoom(s.zoom - SHELL_ZOOM_STEP)
+    s
+}
+
+pub fn ShellState.zoom_reset(move s: ShellState) -> ShellState {
+    s.zoom = 1.0
+    s
+}
+
+pub fn ShellState.toggle_dark(move s: ShellState) -> ShellState {
+    s.dark = !s.dark
+    s
+}
+
+/// Lowercases ASCII letters while Ctrl/Cmd is held (Windows/macOS produce
+/// uppercase `T` for Ctrl+Shift+T).
+pub fn shell_normalize_key(k: ShellKey) -> ShellKey {
+    let code: ShellKeyCode = match k.code {
+        .Char { ch } => if (k.ctrl || k.cmd) && ch >= 'A' && ch <= 'Z' {
+            .Char { ch: ch + 32u32 }
+        } else {
+            .Char { ch }
+        },
+        _ => k.code,
+    }
+    ShellKey { code: code, ctrl: k.ctrl, shift: k.shift, opt: k.opt, cmd: k.cmd }
+}
+
+/// Pure shortcut table: Ctrl on Linux/Windows, Cmd on macOS. Enter advances
+/// the active find match only while the find bar is open.
+pub fn shell_bindings() -> Vec<ShellBinding> {
+    let out: Vec<ShellBinding> = []
+    out.push(ShellBinding { key: ShellKey { code: .Char { ch: 't' }, ctrl: true }, cmd: .NewTab })
+    out.push(ShellBinding { key: ShellKey { code: .Char { ch: 't' }, cmd: true }, cmd: .NewTab })
+    out.push(ShellBinding { key: ShellKey { code: .Char { ch: 'w' }, ctrl: true }, cmd: .CloseTab })
+    out.push(ShellBinding { key: ShellKey { code: .Char { ch: 'w' }, cmd: true }, cmd: .CloseTab })
+    out.push(ShellBinding { key: ShellKey { code: .Char { ch: 't' }, ctrl: true, shift: true }, cmd: .ReopenTab })
+    out.push(ShellBinding { key: ShellKey { code: .Char { ch: 't' }, cmd: true, shift: true }, cmd: .ReopenTab })
+    out.push(ShellBinding { key: ShellKey { code: .Tab, ctrl: true }, cmd: .NextTab })
+    out.push(ShellBinding { key: ShellKey { code: .Tab, cmd: true }, cmd: .NextTab })
+    out.push(ShellBinding { key: ShellKey { code: .Tab, ctrl: true, shift: true }, cmd: .PrevTab })
+    out.push(ShellBinding { key: ShellKey { code: .Tab, cmd: true, shift: true }, cmd: .PrevTab })
+    out.push(ShellBinding { key: ShellKey { code: .Char { ch: 'f' }, ctrl: true }, cmd: .OpenFind })
+    out.push(ShellBinding { key: ShellKey { code: .Char { ch: 'f' }, cmd: true }, cmd: .OpenFind })
+    out.push(ShellBinding { key: ShellKey { code: .Escape }, cmd: .CloseFind })
+    out.push(ShellBinding { key: ShellKey { code: .Enter }, cmd: .FindNext })
+    out.push(ShellBinding { key: ShellKey { code: .Enter, shift: true }, cmd: .FindPrev })
+    // '+' and '=' both occur for zoom-in across keyboard layouts.
+    out.push(ShellBinding { key: ShellKey { code: .Char { ch: '+' }, ctrl: true }, cmd: .ZoomIn })
+    out.push(ShellBinding { key: ShellKey { code: .Char { ch: '+' }, cmd: true }, cmd: .ZoomIn })
+    out.push(ShellBinding { key: ShellKey { code: .Char { ch: '=' }, ctrl: true }, cmd: .ZoomIn })
+    out.push(ShellBinding { key: ShellKey { code: .Char { ch: '=' }, cmd: true }, cmd: .ZoomIn })
+    out.push(ShellBinding { key: ShellKey { code: .Char { ch: '-' }, ctrl: true }, cmd: .ZoomOut })
+    out.push(ShellBinding { key: ShellKey { code: .Char { ch: '-' }, cmd: true }, cmd: .ZoomOut })
+    out.push(ShellBinding { key: ShellKey { code: .Char { ch: '0' }, ctrl: true }, cmd: .ZoomReset })
+    out.push(ShellBinding { key: ShellKey { code: .Char { ch: '0' }, cmd: true }, cmd: .ZoomReset })
+    out.push(ShellBinding { key: ShellKey { code: .Char { ch: 'd' }, ctrl: true, shift: true }, cmd: .ToggleDark })
+    out.push(ShellBinding { key: ShellKey { code: .Char { ch: 'd' }, cmd: true, shift: true }, cmd: .ToggleDark })
+    out
+}
+
+/// Decides the browser command for a key, or `.None` when the key belongs to
+/// the page/DOM. Exact modifier match prevents Ctrl+Shift+T from closing a tab.
+pub fn shell_command(key: ShellKey, find_open: bool) -> ShellCommand {
+    let k = shell_normalize_key(key)
+    for b in shell_bindings() {
+        if b.key == k {
+            if b.cmd is .FindNext || b.cmd is .FindPrev {
+                if find_open { return b.cmd }
+            } else {
+                return b.cmd
+            }
+        }
+    }
+    .None
+}
+
+/// Whether the browser consumes `key` (and therefore should not forward it to
+/// the document's keydown/keyup listeners).
+pub fn shell_is_browser_shortcut(key: ShellKey, find_open: bool) -> bool {
+    !(shell_command(key, find_open) is .None)
+}
+
+/// Applies one command to the pure shell state. Returns whether the command
+/// was recognized. `FindNext`/`FindPrev` match advancement is done by
+/// `ShellState.next_match`/`prev_match` above.
+pub fn shell_apply(move s: ShellState, cmd: ShellCommand) -> (ShellState, bool) {
+    match cmd {
+        .None => return (s, false),
+        .NewTab => return (ShellState.new_tab(move s, SHELL_BLANK_URL.clone(), "Cruor".clone()), true),
+        .CloseTab => return (ShellState.close_tab(move s), true),
+        .ReopenTab => return (ShellState.reopen_tab(move s), true),
+        .NextTab => return (ShellState.next_tab(move s), true),
+        .PrevTab => return (ShellState.prev_tab(move s), true),
+        .ShellSelect(i) => return (ShellState.select_tab(move s, i), true),
+        .OpenFind => return (ShellState.open_find(move s), true),
+        .CloseFind => return (ShellState.close_find(move s), true),
+        .ZoomIn => return (ShellState.zoom_in(move s), true),
+        .ZoomOut => return (ShellState.zoom_out(move s), true),
+        .ZoomReset => return (ShellState.zoom_reset(move s), true),
+        .ToggleDark => return (ShellState.toggle_dark(move s), true),
+        .FindNext => return (s, true),
+        .FindPrev => return (s, true),
+    }
+}

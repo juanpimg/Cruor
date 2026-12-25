@@ -1,13 +1,14 @@
 namespace cruor_sandbox
 
-// Pure decision helpers from the Linux Landlock backend.
+// Pure decision helpers from the Linux Landlock + process-hardening backend.
 // Ported from crates/sandbox/src/linux.rs, extended for WP P0.1 network
-// confinement and honest enforcement reporting.
+// confinement and WP P0.5 seccomp/rlimit/prctl enforcement reporting.
 //
-// Blocked: the Landlock backend itself (`landlock` crate, `rustix` syscalls,
-// ABI probing, PathFd rules, restrict_self, no_new_privs, dumpable) needs FFI.
-// What is portable is the logic that decides whether an obtained ruleset
-// counts as a real sandbox; it is ported and tested here (NOTES.md).
+// The syscall backend itself (Landlock ABI probing, PathFd rules,
+// restrict_self, prctl, setrlimit, seccomp-BPF) lives in the C FFI module
+// `third_party/ui/linux/sandbox_linux.c`. What is portable is the logic that
+// decides whether an obtained domain and hardening count as a real sandbox;
+// it is defined and tested here.
 
 // Landlock ABI that introduced `handled_access_net` with
 // `LANDLOCK_ACCESS_NET_BIND_TCP` / `LANDLOCK_ACCESS_NET_CONNECT_TCP`
@@ -21,6 +22,30 @@ pub const LANDLOCK_MODE_FS_AND_NET: i64 = 1i64
 pub const LANDLOCK_MODE_FS_ONLY: i64 = 2i64
 pub const LANDLOCK_ERR_ERROR: i64 = -1i64
 pub const LANDLOCK_ERR_NET_UNAVAILABLE: i64 = -2i64
+
+// WP P0.5: distinct hardening failure codes returned by
+// `blood_cruor_landlock_apply` (CRUOR_HARDEN_ERR_* + CRUOR_LANDLOCK_HARDEN_BASE
+// = -2 in `third_party/ui/linux/sandbox_linux.h`). Fails closed with a specific
+// reason rather than reporting a partially hardened renderer.
+pub const HARDEN_ERR_INVALID_LIMIT: i64 = -3i64
+pub const HARDEN_ERR_PRCTL: i64 = -4i64
+pub const HARDEN_ERR_RLIMIT: i64 = -5i64
+pub const HARDEN_ERR_ARCH: i64 = -6i64
+pub const HARDEN_ERR_SECCOMP: i64 = -7i64
+
+// AUDIT_ARCH_* from <linux/audit.h>: EM_X86_64 (62) / EM_AARCH64 (183) ORed
+// with __AUDIT_ARCH_64BIT (0x80000000) and __AUDIT_ARCH_LE (0x40000000).
+pub const AUDIT_ARCH_X86_64: u64 = 0xC000003Eu64
+pub const AUDIT_ARCH_AARCH64: u64 = 0xC00000B7u64
+
+// Clean-room rlimit caps mirrored from `sandbox_linux.h` (setrlimit(2)).
+// shortcut: RLIMIT_AS 2 GiB fijo, subir con P2.1 fuentes vectoriales y documentos grandes.
+pub const CRUOR_AS_LIMIT_DEFAULT: u64 = 2147483648u64
+// shortcut: RLIMIT_AS mínimo 64 MiB, subir con P2.1 fuentes vectoriales.
+pub const CRUOR_AS_LIMIT_MIN: u64 = 67108864u64
+// shortcut: RLIMIT_NOFILE 256 / mínimo 64, subir con P0.7 proceso por documento.
+pub const CRUOR_NOFILE_LIMIT_DEFAULT: u64 = 256u64
+pub const CRUOR_NOFILE_LIMIT_MIN: u64 = 64u64
 
 // Decides whether the obtained restriction is a real filesystem sandbox.
 // `all_threads` is requested only when the kernel can grant it; the renderer
@@ -89,10 +114,72 @@ pub fn enforcement_mode_with_network(
     }
 }
 
+// Whether the seccomp-BPF arch guard covers this AUDIT_ARCH_* value.
+// x32 (0x4000003E) and 32-bit architectures are not covered: fail closed.
+pub fn seccomp_arch_supported(arch: u64) -> bool {
+    arch == AUDIT_ARCH_X86_64 || arch == AUDIT_ARCH_AARCH64
+}
+
+// Mirrors `blood_cruor_sandbox_harden_process` limit resolution: 0 selects the
+// default, anything below the minimum is rejected before touching the process.
+pub fn as_limit_from_request(requested: u64) -> u64 {
+    if requested == 0u64 { CRUOR_AS_LIMIT_DEFAULT } else { requested }
+}
+
+pub fn as_limit_ok(limit: u64) -> bool { limit >= CRUOR_AS_LIMIT_MIN }
+
+pub fn nofile_limit_from_request(requested: u64) -> u64 {
+    if requested == 0u64 { CRUOR_NOFILE_LIMIT_DEFAULT } else { requested }
+}
+
+pub fn nofile_limit_ok(limit: u64) -> bool { limit >= CRUOR_NOFILE_LIMIT_MIN }
+
+// True for every -3..-7 hardening failure (and any unknown code below -2).
+pub fn hardening_failed(rc: i64) -> bool { rc <= HARDEN_ERR_INVALID_LIMIT }
+
+// Distinct, honest reason for a C hardening failure (prctl(2), setrlimit(2),
+// seccomp(2); cf. kernel man pages for each errno).
+pub fn hardening_error_message(rc: i64) -> str {
+    if rc == HARDEN_ERR_INVALID_LIMIT {
+        "sandbox hardening: invalid rlimit cap (below sanity minimum)"
+    } else if rc == HARDEN_ERR_PRCTL {
+        "sandbox hardening: prctl(dumpable/pdeathsig/no_new_privs) failed"
+    } else if rc == HARDEN_ERR_RLIMIT {
+        "sandbox hardening: setrlimit(AS/NOFILE/CORE) failed"
+    } else if rc == HARDEN_ERR_ARCH {
+        "sandbox hardening: seccomp unsupported CPU architecture"
+    } else if rc == HARDEN_ERR_SECCOMP {
+        "sandbox hardening: seccomp-BPF filter could not be installed"
+    } else {
+        "sandbox hardening: unknown failure"
+    }
+}
+
+// Honest post-hardening status: never claims seccomp enforcement without both
+// an Enforced Landlock domain and a supported AUDIT_ARCH_* guard.
+pub fn hardened_enforcement_mode(mode: SandboxMode, arch: u64) -> Result<SandboxMode, SandboxError> {
+    if mode != SandboxMode.Enforced {
+        return .Err(SandboxError.new("landlock not enforced; refusing to claim seccomp hardening"))
+    }
+    if !seccomp_arch_supported(arch) {
+        return .Err(SandboxError.new(hardening_error_message(HARDEN_ERR_ARCH)))
+    }
+    .Ok(SandboxMode.Enforced)
+}
+
+// Single-line report printed by the headless renderer after successful apply.
+pub fn hardening_status_line(arch: u64, as_limit: u64, nofile_limit: u64) -> str {
+    "seccomp: enforced (arch=${arch}; RLIMIT_AS=${as_limit}; RLIMIT_NOFILE=${nofile_limit}; RLIMIT_CORE=0; dumpable=0; PDEATHSIG=SIGKILL)"
+}
+
 // Maps a `blood_cruor_landlock_apply` return code to an honest result.
 // Fails closed on 0 (unavailable), -1 (ruleset error), -2 (network denial
-// unsupported by kernel ABI), and on any code inconsistent with `allow_network`.
+// unsupported by kernel ABI), -3..-7 (process hardening failure), and on any
+// code inconsistent with `allow_network`.
 pub fn landlock_mode_from_rc(rc: i64, allow_network: bool) -> Result<SandboxMode, SandboxError> {
+    if hardening_failed(rc) {
+        return .Err(SandboxError.new(hardening_error_message(rc)))
+    }
     if rc == LANDLOCK_MODE_UNSUPPORTED {
         return .Err(SandboxError.new("landlock unavailable; refusing unsandboxed render"))
     }

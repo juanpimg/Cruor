@@ -36,7 +36,7 @@ Invariantes no negociables ([AGENTS.md](../AGENTS.md) §2):
 |---|---|---|
 | Toolchain | `0.0.19` fijado en `blood/workspace.blood` y `blood/package.lock` | `blood/workspace.blood`, `.github/workflows/docs.yml` |
 | Motor | `blood/src`: **522 archivos / 101.478 líneas** (mediana 170, p90 381, tope 500) | [COMPARATIVE-AUDIT-HEMOGLOBIN-2026-12-25.md](blood-port/COMPARATIVE-AUDIT-HEMOGLOBIN-2026-12-25.md) §6 |
-| Tests Blood | **2184** bloques `test` tras W11 batch B (2119 en W10) | `blood/src/*.blood`, commit W11 batch B |
+| Tests Blood | **2256** bloques `test` tras W11 batch C (2119 en W10) | `blood/src/*.blood`, commit W11 batch C |
 | Gates Python | **43/43 activos**, **17 históricos** excluidos en `HISTORICAL_GATES` (#30) | `tools/check_no_compile_gates.py`, [REMEDIATION-PLAN.md](blood-port/REMEDIATION-PLAN.md) |
 | Paridad Chrome | **93.57** fixtures / **83.32** sitios reales; H5 cerrado con re-escopo (≥93/≥83), H6 cerrado | [H5-PARITY.md](blood-port/H5-PARITY.md), [H6-CACHE-COOKIES-FRAMES.md](blood-port/H6-CACHE-COOKIES-FRAMES.md) |
 | Seguridad | Landlock V11 `enforced` en renderer headless; `--ui` sin sandbox | [REMEDIATION-PLAN.md](blood-port/REMEDIATION-PLAN.md) (#33) |

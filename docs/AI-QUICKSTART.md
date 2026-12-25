@@ -47,7 +47,7 @@ You are working on Cruor, a from-scratch browser engine written 100% in Blood (n
   python3 ../tools/check_docs_links.py
 - Report failures by name with their exit codes. Never claim a green suite without pasting the command output.
 - For visual/parity changes, re-measure against Chrome following docs/blood-port/H5-PARITY.md; for cache/cookies/frames use `./cruor --cache-probe` and `./cruor --frame-probe` as in docs/blood-port/H6-CACHE-COOKIES-FRAMES.md.
-- Do NOT use historical Rust gates (cargo fmt/clippy/test/check, tools/check_arch.py, tools/update_progress.py --check, tools/update_coverage.py --check, tools/audit_coverage.py --check --strict): 14 historical gates in tools/check_no_compile_gates.py are excluded via HISTORICAL_GATES (#30); 46 active Blood-era compile-free gates pass.
+- Do NOT use historical Rust gates (cargo fmt/clippy/test/check, tools/check_arch.py, tools/update_progress.py --check, tools/update_coverage.py --check, tools/audit_coverage.py --check --strict): 17 historical gates in tools/check_no_compile_gates.py are excluded via HISTORICAL_GATES (#30); 43 active Blood-era compile-free gates pass.
 
 4) IF YOUR CHANGE AFFECTS MEASURED NUMBERS
 - Update the relevant doc in docs/blood-port/ with the newly measured result (never with a planned or Rust-era number). Keep the ledger of known gaps honest.

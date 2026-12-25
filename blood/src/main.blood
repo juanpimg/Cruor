@@ -6,6 +6,7 @@ namespace cruor
 //   cruor --dump page.html                 print the box tree
 //   cruor --ui [url-or-path]               open the browser window
 //   cruor [--json] [--once] open <url-or-path> [then <cmd> [args...]]...
+//   cruor --mcp                            MCP JSON-RPC 2.0 NDJSON on stdio
 //
 // The shell owns every side effect (filesystem, network, window); the engine
 // itself stays pure (bytes in, bitmap + layout out).
@@ -38,8 +39,15 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Net,
         }
         return 0u8
     }
+    if pos.len() > 0 && (pos[0] == "--mcp" || pos[0] == "mcp") {
+        provide { http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: allow_private }), http.DnsLookup, ui.Landlock } {
+            if mcp_sandbox() != 0u8 { return 1u8 }
+            let st = disk_init_state(mut State.empty())
+            return mcp_serve_loop(move st)?
+        }
+    }
     if pos.len() < 1 {
-        std.sys.Stdio.eprintln("usage: cruor [--allow-private-ips] page.html [out.png] [width] | --dump page.html | --ui [url] | --frame-probe | [--json] [--once] open <url-or-path> [then <cmd> [args...]]...")
+        std.sys.Stdio.eprintln("usage: cruor [--allow-private-ips] page.html [out.png] [width] | --dump page.html | --ui [url] | --frame-probe | --mcp | [--json] [--once] open <url-or-path> [then <cmd> [args...]]...")
         return 0u8
     }
     if pos[0] == "--dump" {
@@ -100,6 +108,7 @@ pub fn run_browser(start: str) needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, s
         pending: .None, scroll: 0, budget: FrameBudget.new(), cache: with_page.cache, jar: with_page.jar,
         revision: 1, dy_carry: 0.0, history_before_pending: History.new(),
         data_dir: with_page.data_dir.clone(), script_host: with_page.script_host,
+        shell: Option.Some(ShellState.new(first.url.clone(), first.title.clone())),
     }
     let outcome = provide { ui.WindowHost } {
         browser_loop(move state)
@@ -177,11 +186,12 @@ fn load_target_cached(mut s: State, target: str) -> (State, Loaded) needs { std.
         now,
     )
     let cached = find_cache_entry_with_cookie(s.cache.clone(), req_url.clone(), cookie.clone())
-    let page = fetch_page_cached_with_cookie(req_url.clone(), cached, now, cookie.clone())
+    // P3.1: commit Set-Cookie from every redirect hop, not just the final page.
+    let (page, next_jar, _hops) = fetch_page_cached_with_cookie_and_jar(req_url.clone(), cached, now, cookie.clone(), s.jar.clone())
     let final_url = final_url_from_response(page.url.clone(), req_url.clone())
     // Audit R2 #11: credentialed requests never read or write the shared cache.
     s.cache = cache_response_with_cookie(s.cache.clone(), page.clone(), req_url.clone(), now, cookie.clone())
-    s.jar = apply_set_cookies(s.jar.clone(), page.set_cookie.clone(), final_url.clone(), now)
+    s.jar = next_jar
     disk_persist_state(s.clone())
     if page.error.len() > 0 {
         return (s.clone(), Loaded {
@@ -241,6 +251,7 @@ fn navigate(mut s: State, target: str) needs { std.sys.Fs, http.Client, std.sys.
     s.budget = FrameBudget.invalidate(s.budget.clone())
     s.needs_upload = true
     s.history = commit_navigation(s.history.clone(), target.clone(), loaded.url)
+    shell_sync_tab(mut s)
 }
 
 // ---------- CLI rendering ----------
@@ -262,20 +273,6 @@ fn render_to_png(in_path: str, out_path: str, width: u64) needs { std.sys.Fs, ht
     paint(tree, mut canvas)
     let png = encode_png(width, height, canvas.view())
     std.sys.Fs.write(out_path, png)?
-}
-
-fn dump_page(path: str) needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, std.Malformed } {
-    let html = std.sys.Fs.read_text(path.clone())?
-    let d = parse(html)
-    let base = effective_base(d, path)
-    let rules = parse_stylesheet(load_sheet_with_imports(d, base.clone(), Viewport.new(1024, 600)))
-    let styles = compute_all_vp(d, rules, Viewport.new(1024, 600))
-    let res = load_images_vp(d, base, Viewport.new(1024, 600))
-    let tree = layout_res(d, styles, 1024, move res)
-    for i in 0..Layout.box_count(tree) {
-        let kind = if Layout.is_block(tree, i) { "B" } else { "T" }
-        std.sys.Stdio.eprintln("$kind ${Layout.x(tree, i)},${Layout.y(tree, i)} ${Layout.width(tree, i)}x${Layout.height_at(tree, i)} ${Layout.text_at(tree, i)}")
-    }
 }
 
 fn dump_page_online(path: str) needs { std.sys.Fs, std.sys.Stdio, http.Client } fails { std.sys.IoError, std.Malformed } {
@@ -401,6 +398,7 @@ fn browser_loop(move state: State) -> (u8, FrameBudget) needs { ui.WindowHost, s
 
 /// Applies one message to the browser state.
 fn browser_update(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
+    shell_sync_tab(mut s)
     match move msg {
         Msg.SetUrl(u) => {
             s.url = u
@@ -474,6 +472,10 @@ fn browser_update(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
             s.scroll = next
             s.dy_carry = 0.0
         }
+        Msg.KeyEvent(k, m, up) => shell_handle_key(mut s, k, m, up),
+        Msg.ShellCommand(cmd) => { let _ = shell_run_command(mut s, cmd) },
+        Msg.ShellFind(q) => shell_set_find(mut s, q),
+        Msg.ShellSelect(i) => shell_select_tab(mut s, i),
         Msg.Quit => { cmds.quit() }
     }
 }

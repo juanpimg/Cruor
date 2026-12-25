@@ -112,17 +112,36 @@ pub fn landlock_encode_policy(policy: SandboxPolicy) -> Vec<u8> {
     buf
 }
 
-/// Applies `policy` to the current process via Landlock.
+/// AUDIT_ARCH_* expected by the C seccomp-BPF arch guard on this host CPU.
+/// Returns 0 on CPUs not covered by the allowlist (fail closed).
+pub fn seccomp_arch_for_host() -> u64 {
+    let cpu = std.os.host_cpu()
+    if cpu is std.os.CpuArch.X86_64 { AUDIT_ARCH_X86_64 }
+    else if cpu is std.os.CpuArch.Aarch64 { AUDIT_ARCH_AARCH64 }
+    else { 0u64 }
+}
+
+/// Applies `policy` to the current process via Landlock plus process hardening.
+///
+/// `ui.Landlock.apply` installs the Landlock domain (WP P0.1) and then calls
+/// `blood_cruor_sandbox_harden_process` (WP P0.5: PR_SET_DUMPABLE=0,
+/// PR_SET_PDEATHSIG=SIGKILL, RLIMIT_AS/NOFILE/CORE and seccomp-BPF). Distinct
+/// negative return codes are decoded by `landlock_mode_from_rc` so every
+/// failure is fail-closed with its specific reason.
 ///
 /// Returns `.Ok(SandboxMode.Enforced)` when a kernel domain matching the policy
 /// was installed: with `allow_network == false`, this means both filesystem
 /// isolation and TCP bind/connect denial (ABI v4+). With `allow_network == true`,
 /// `.Enforced` describes the filesystem domain while network is intentionally
 /// unrestricted (`handled_access_net = 0`); it never claims TCP confinement.
-/// Returns `.Err(...)` when Landlock is unavailable, the ABI cannot deny a
-/// requested network, or the ruleset could not be applied: the caller must
-/// abort rather than run unsandboxed.
+/// Returns `.Err(...)` when the CPU lacks a seccomp arch guard, Landlock is
+/// unavailable, the ABI cannot deny a requested network, or hardening could
+/// not be applied: the caller must abort rather than run unsandboxed.
 pub fn apply_sandbox_enforced(policy: SandboxPolicy) -> Result<SandboxMode, SandboxError> needs { ui.Landlock } {
+    let arch = seccomp_arch_for_host()
+    if !seccomp_arch_supported(arch) {
+        return .Err(SandboxError.new(hardening_error_message(HARDEN_ERR_ARCH)))
+    }
     let version = ui.Landlock.version()
     if version == 0 {
         return .Err(SandboxError.new("landlock unavailable; refusing unsandboxed render"))
@@ -151,14 +170,25 @@ pub fn headless_sandbox_policy(in_path: str, out_path: str) -> SandboxPolicy {
         .read_write(sandbox_dir_or_dot(out_path.clone()))
 }
 
-/// Applies deny-by-default filesystem isolation plus TCP bind/connect denial
-/// for a headless render job: clamped read-only document root, writable output
-/// directory and no network. Returns `.Err` on any failure so `cruor.main`
-/// aborts before rendering; `landlock: enforced` therefore means filesystem
-/// AND network confinement, never a filesystem-only domain.
+/// Applies deny-by-default filesystem isolation, TCP bind/connect denial and
+/// process hardening for a headless render job: clamped read-only document
+/// root, writable output directory, no network, dumpable=0, PDEATHSIG=SIGKILL,
+/// RLIMIT_AS/NOFILE/CORE and a seccomp-BPF allowlist. Returns `.Err` on any
+/// failure so `cruor.main` aborts before rendering; the two status lines report
+/// exactly what was enforced (`landlock: enforced` means filesystem AND network
+/// confinement plus hardening, never a filesystem-only domain).
 pub fn apply_headless_sandbox(in_path: str, out_path: str) -> Result<SandboxMode, SandboxError> needs { ui.Landlock, std.sys.Stdio } {
     let pol = headless_sandbox_policy(in_path.clone(), out_path.clone())
     let mode = apply_sandbox_enforced(pol)?
-    std.sys.Stdio.eprintln("landlock: ${mode.as_str()}")
-    .Ok(mode)
+    let arch = seccomp_arch_for_host()
+    let hardened = hardened_enforcement_mode(mode, arch)?
+    std.sys.Stdio.eprintln("landlock: ${hardened.as_str()}")
+    std.sys.Stdio.eprintln(
+        hardening_status_line(
+            arch,
+            as_limit_from_request(0u64),
+            nofile_limit_from_request(0u64),
+        ),
+    )
+    .Ok(hardened)
 }

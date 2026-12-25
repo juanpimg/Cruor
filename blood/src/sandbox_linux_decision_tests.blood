@@ -128,3 +128,97 @@ test "landlock_mode_from_rc reports enforced only for matching domains" {
     assert (landlock_mode_from_rc(LANDLOCK_MODE_FS_ONLY, true).ok() ?? SandboxMode.BestEffort)
         == SandboxMode.Enforced
 }
+
+test "hardening rc codes fail closed with distinct reasons" {
+    // P0.5: -3..-7 come from CRUOR_HARDEN_ERR_* + CRUOR_LANDLOCK_HARDEN_BASE (-2).
+    assert HARDEN_ERR_INVALID_LIMIT == -3i64
+    assert HARDEN_ERR_PRCTL == -4i64
+    assert HARDEN_ERR_RLIMIT == -5i64
+    assert HARDEN_ERR_ARCH == -6i64
+    assert HARDEN_ERR_SECCOMP == -7i64
+    assert !hardening_failed(LANDLOCK_ERR_NET_UNAVAILABLE)
+    assert hardening_failed(HARDEN_ERR_INVALID_LIMIT)
+    assert hardening_failed(HARDEN_ERR_SECCOMP)
+    assert hardening_failed(-99i64)
+
+    let bad_limit = match landlock_mode_from_rc(HARDEN_ERR_INVALID_LIMIT, false) {
+        .Err(error) => error,
+        .Ok(_) => { assert false; SandboxError.new("unexpected mode") },
+    }
+    assert bad_limit.message.contains("rlimit cap")
+
+    let bad_prctl = match landlock_mode_from_rc(HARDEN_ERR_PRCTL, false) {
+        .Err(error) => error,
+        .Ok(_) => { assert false; SandboxError.new("unexpected mode") },
+    }
+    assert bad_prctl.message.contains("prctl")
+
+    let bad_rlimit = match landlock_mode_from_rc(HARDEN_ERR_RLIMIT, false) {
+        .Err(error) => error,
+        .Ok(_) => { assert false; SandboxError.new("unexpected mode") },
+    }
+    assert bad_rlimit.message.contains("setrlimit")
+
+    let bad_arch = match landlock_mode_from_rc(HARDEN_ERR_ARCH, false) {
+        .Err(error) => error,
+        .Ok(_) => { assert false; SandboxError.new("unexpected mode") },
+    }
+    assert bad_arch.message.contains("architecture")
+
+    let bad_seccomp = match landlock_mode_from_rc(HARDEN_ERR_SECCOMP, false) {
+        .Err(error) => error,
+        .Ok(_) => { assert false; SandboxError.new("unexpected mode") },
+    }
+    assert bad_seccomp.message.contains("seccomp-BPF")
+}
+
+test "seccomp arch guard accepts only x86_64 and aarch64 AUDIT_ARCH values" {
+    assert AUDIT_ARCH_X86_64 == 0xC000003Eu64
+    assert AUDIT_ARCH_AARCH64 == 0xC00000B7u64
+    assert seccomp_arch_supported(AUDIT_ARCH_X86_64)
+    assert seccomp_arch_supported(AUDIT_ARCH_AARCH64)
+    // x32 bit (0x40000000), 32-bit ELF and big-endian are all rejected.
+    assert !seccomp_arch_supported(0x4000003Eu64)
+    assert !seccomp_arch_supported(0x00000003u64)
+    assert !seccomp_arch_supported(0x800000B7u64)
+    assert !seccomp_arch_supported(0u64)
+}
+
+test "rlimit defaults and sanity minimums match the C backend" {
+    // shortcut: RLIMIT_AS 2 GiB / mínimo 64 MiB y RLIMIT_NOFILE 256 / mínimo 64.
+    assert CRUOR_AS_LIMIT_DEFAULT == 2u64 * 1024u64 * 1024u64 * 1024u64
+    assert CRUOR_AS_LIMIT_MIN == 64u64 * 1024u64 * 1024u64
+    assert CRUOR_NOFILE_LIMIT_DEFAULT == 256u64
+    assert CRUOR_NOFILE_LIMIT_MIN == 64u64
+    assert as_limit_from_request(0u64) == CRUOR_AS_LIMIT_DEFAULT
+    assert as_limit_from_request(134217728u64) == 134217728u64
+    assert as_limit_ok(CRUOR_AS_LIMIT_MIN)
+    assert !as_limit_ok(CRUOR_AS_LIMIT_MIN - 1u64)
+    // Only MIN is enforced: values just below the default are still valid.
+    assert as_limit_ok(as_limit_from_request(0u64) - 1u64)
+    assert !as_limit_ok(0u64)
+    assert nofile_limit_from_request(0u64) == CRUOR_NOFILE_LIMIT_DEFAULT
+    assert nofile_limit_from_request(128u64) == 128u64
+    assert nofile_limit_ok(CRUOR_NOFILE_LIMIT_MIN)
+    assert !nofile_limit_ok(CRUOR_NOFILE_LIMIT_MIN - 1u64)
+}
+
+test "hardened_enforcement_mode never claims seccomp without enforced Landlock" {
+    assert (hardened_enforcement_mode(SandboxMode.Enforced, AUDIT_ARCH_X86_64).ok() ?? SandboxMode.Unsupported)
+        == SandboxMode.Enforced
+    assert (hardened_enforcement_mode(SandboxMode.Enforced, AUDIT_ARCH_AARCH64).ok() ?? SandboxMode.Unsupported)
+        == SandboxMode.Enforced
+    assert hardened_enforcement_mode(SandboxMode.BestEffort, AUDIT_ARCH_X86_64).is_err()
+    assert hardened_enforcement_mode(SandboxMode.Unsupported, AUDIT_ARCH_AARCH64).is_err()
+    assert hardened_enforcement_mode(SandboxMode.Enforced, 0u64).is_err()
+}
+
+test "hardening_status_line reports exact prctl and rlimit state" {
+    let line = hardening_status_line(AUDIT_ARCH_X86_64, CRUOR_AS_LIMIT_DEFAULT, CRUOR_NOFILE_LIMIT_DEFAULT)
+    assert line.starts_with("seccomp: enforced")
+    assert line.contains("RLIMIT_AS=2147483648")
+    assert line.contains("RLIMIT_NOFILE=256")
+    assert line.contains("RLIMIT_CORE=0")
+    assert line.contains("dumpable=0")
+    assert line.contains("PDEATHSIG=SIGKILL")
+}

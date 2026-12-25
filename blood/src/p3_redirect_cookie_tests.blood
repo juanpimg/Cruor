@@ -1,0 +1,341 @@
+namespace cruor
+
+// WP P3.1: `Set-Cookie` applied at every redirect hop with that hop's URL and
+// SameSite context (clean-room from RFC 6265bis draft and RFC 9110 §15.4).
+// Network tests use `http.Client.Stub` so no socket is opened.
+
+fn p3_headers(pairs: Vec<(str, str)>) -> http.ClientHeaders {
+    let h = http.ClientHeaders.new()
+    for p in pairs {
+        h.append(p.0.clone(), p.1.clone()) ?? ()
+    }
+    h
+}
+
+fn p3_route(url: str, status: u16, headers: http.ClientHeaders, body: str) -> http.StubRoute {
+    http.StubRoute.ok(http.Method.Get, http.StubMatch.Url { url: url.clone() },
+        status, headers.clone(), std.bytes.of_str(body))
+}
+
+fn p3_req_cookie(req: http.ClientRequest) -> str {
+    match req.headers.get("Cookie") {
+        .Some(v) => v.clone(),
+        .None => "",
+    }
+}
+
+fn p3_find_cookie(jar: CookieJar, name: str) -> Option<JarCookie> {
+    for i in 0..jar.cookies.len() {
+        let c = jar.cookies[i]
+        if c.name == name { return .Some(c.clone()) }
+    }
+    .None
+}
+
+fn p3_has_cookie(jar: CookieJar, name: str) -> bool {
+    p3_find_cookie(jar, name) is .Some(_)
+}
+
+test "p3.1: 302 chain applies Set-Cookie at each hop with the hop URL" {
+    let h0 = p3_headers([
+        ("Location", "http://a.test/mid/page"),
+        ("Set-Cookie", "hop1=one; Path=/mid"),
+    ])
+    let h1 = p3_headers([
+        ("Location", "http://a.test/final"),
+        ("Set-Cookie", "hop2=two; Path=/"),
+    ])
+    let h2 = p3_headers([("Set-Cookie", "hop3=three; Path=/")])
+    let cfg = http.ClientStubConfig.empty()
+        .with_route(p3_route("http://a.test/dir/start", 302, h0, ""))
+        .with_route(p3_route("http://a.test/mid/page", 302, h1, ""))
+        .with_route(p3_route("http://a.test/final", 200, h2, "<p>ok</p>"))
+    provide { http.Client.Stub(move cfg) } {
+        let (page, jar, hops) = fetch_page_with_cookie_and_jar(
+            "http://a.test/dir/start", "", CookieJar.new(), 0)
+        assert page.error == "" && page.status == 200
+        assert page.url == "http://a.test/final" && page.html == "<p>ok</p>"
+        // FetchedPage.set_cookie stays the final hop's headers; intermediate
+        // ones are returned in the hop list for the caller's jar.
+        assert page.set_cookie == ["hop3=three; Path=/"]
+        assert hops.len() == 3u64
+        assert hops[0].url == "http://a.test/dir/start"
+        assert hops[1].url == "http://a.test/mid/page"
+        assert hops[2].url == "http://a.test/final"
+        assert hops[1].headers == ["hop2=two; Path=/"]
+        assert jar.cookies.len() == 3u64
+        assert p3_find_cookie(jar, "hop1") is .Some(c) && c.domain == "a.test" && c.path == "/mid"
+        assert p3_find_cookie(jar, "hop2") is .Some(c) && c.domain == "a.test" && c.path == "/"
+        assert p3_find_cookie(jar, "hop3") is .Some(c) && c.value == "three"
+        let replayed = CookieJar.apply_cookie_hops(CookieJar.new(), hops.clone(), 0)
+        assert CookieJar.header_for_url(replayed, "http://a.test/final", 0, false)
+            == CookieJar.header_for_url(jar.clone(), "http://a.test/final", 0, false)
+        let sent = http.ClientStubCtrl.requests()
+        assert sent.len() == 3u64
+        assert p3_req_cookie(sent[0]) == ""
+        assert p3_req_cookie(sent[1]) == "hop1=one"
+        // RFC 6265 §5.4: /mid does not path-match /final, so only hop2 is sent.
+        assert p3_req_cookie(sent[2]) == "hop2=two"
+    }
+}
+
+test "p3.1: an intermediate hop's default path uses that hop's URL" {
+    let h0 = p3_headers([("Location", "http://a.test/deep/nested/landing")])
+    let h1 = p3_headers([
+        ("Location", "http://a.test/other"),
+        ("Set-Cookie", "fromhop=1"),
+    ])
+    let cfg = http.ClientStubConfig.empty()
+        .with_route(p3_route("http://a.test/start", 302, h0, ""))
+        .with_route(p3_route("http://a.test/deep/nested/landing", 302, h1, ""))
+        .with_route(http.StubRoute.text(http.Method.Get,
+            http.StubMatch.Url { url: "http://a.test/other" }, 200, "ok"))
+    provide { http.Client.Stub(move cfg) } {
+        let (page, jar, hops) = fetch_page_with_cookie_and_jar(
+            "http://a.test/start", "", CookieJar.new(), 0)
+        assert page.error == "" && hops.len() == 3u64
+        assert p3_find_cookie(jar, "fromhop") is .Some(c)
+            && c.domain == "a.test" && c.path == "/deep/nested"
+        // RFC 6265 §5.1.4 default-path: /deep/nested does not match /other.
+        assert CookieJar.header_for_url(jar.clone(), "http://a.test/other", 0, false) == ""
+        assert CookieJar.header_for_url(jar, "http://a.test/deep/nested/landing", 0, false) == "fromhop=1"
+    }
+}
+
+test "p3.1: cross-origin redirect does not leak cookies" {
+    let h0 = p3_headers([
+        ("Location", "https://b.test/final"),
+        ("Set-Cookie", "strict=s; Path=/; SameSite=Strict"),
+        ("Set-Cookie", "domain=d; Domain=a.test; Path=/"),
+    ])
+    let h1 = p3_headers([("Set-Cookie", "b=2; Path=/")])
+    let cfg = http.ClientStubConfig.empty()
+        .with_route(p3_route("https://a.test/start", 302, h0, ""))
+        .with_route(p3_route("https://b.test/final", 200, h1, "ok"))
+    provide { http.Client.Stub(move cfg) } {
+        let (page, jar, hops) = fetch_page_with_cookie_and_jar(
+            "https://a.test/start", "initial=1", CookieJar.new(), 0)
+        assert page.error == "" && page.url == "https://b.test/final"
+        assert hops.len() == 2u64
+        let sent = http.ClientStubCtrl.requests()
+        assert p3_req_cookie(sent[0]) == "initial=1"
+        // Host-only and Domain=a.test cookies (including the seeded explicit
+        // Cookie header) never cross to b.test.
+        assert p3_req_cookie(sent[1]) == ""
+        assert CookieJar.header_for_url(jar.clone(), "https://b.test/final", 0, false) == "b=2"
+        assert p3_has_cookie(jar, "strict") && p3_has_cookie(jar, "domain")
+    }
+}
+
+test "p3.1: same-site cross-origin redirect sends a domain cookie" {
+    let h0 = p3_headers([
+        ("Location", "https://shop.example.com/final"),
+        ("Set-Cookie", "shared=1; Domain=example.com; Path=/; SameSite=Lax"),
+    ])
+    let cfg = http.ClientStubConfig.empty()
+        .with_route(p3_route("https://www.example.com/start", 302, h0, ""))
+        .with_route(http.StubRoute.text(http.Method.Get,
+            http.StubMatch.Url { url: "https://shop.example.com/final" }, 200, "ok"))
+    provide { http.Client.Stub(move cfg) } {
+        let (page, jar, _) = fetch_page_with_cookie_and_jar(
+            "https://www.example.com/start", "", CookieJar.new(), 0)
+        assert page.error == ""
+        assert p3_find_cookie(jar, "shared") is .Some(c) && c.same_site == COOKIE_SAMESITE_LAX
+        assert p3_req_cookie(http.ClientStubCtrl.requests()[1]) == "shared=1"
+    }
+}
+
+test "p3.1: Secure cookie over http is rejected, __Host- prefix enforced" {
+    let plain = apply_set_cookie_headers(CookieJar.new(),
+        ["a=1".clone(), "s=1; Secure".clone(), "__Host-h=1; Secure; Path=/".clone(),
+         "__Secure-k=1; Secure".clone()],
+        "http://a.test/p", 0)
+    assert plain.cookies.len() == 1u64
+    assert p3_find_cookie(plain, "a") is .Some(_)
+    assert !p3_has_cookie(plain, "s") && !p3_has_cookie(plain, "__Host-h")
+    assert !p3_has_cookie(plain, "__Secure-k")
+
+    let secure = apply_set_cookie_headers(CookieJar.new(),
+        ["a=1".clone(), "s=1; Secure".clone(), "__Host-h=1; Secure; Path=/".clone(),
+         "__Host-bad=1; Secure; Path=/sub".clone(),
+         "__Host-bad2=1; Path=/".clone(),
+         "__Host-bad3=1; Secure; Path=/; Domain=a.test".clone(),
+         "__Secure-k=1; Secure".clone(), "__Secure-bad=1".clone(),
+         "none=1; SameSite=None".clone(), "none-ok=1; SameSite=None; Secure".clone()],
+        "https://a.test/p", 0)
+    assert secure.cookies.len() == 5u64
+    assert p3_has_cookie(secure, "a") && p3_has_cookie(secure, "s")
+    assert p3_find_cookie(secure, "__Host-h") is .Some(c) && c.secure && c.path == "/" && c.domain == "a.test"
+    assert p3_has_cookie(secure, "__Secure-k") && p3_has_cookie(secure, "none-ok")
+    assert !p3_has_cookie(secure, "__Host-bad") && !p3_has_cookie(secure, "__Host-bad2")
+    assert !p3_has_cookie(secure, "__Host-bad3") && !p3_has_cookie(secure, "__Secure-bad")
+    assert !p3_has_cookie(secure, "none")
+}
+
+test "p3.1: max hops bounded by NAV_MAX_REDIRECTS" {
+    // shortcut: NAV_MAX_REDIRECTS = 10; raise when a site needs longer
+    // legitimate redirect chains (optimizer/SSO), with a matching byte cap.
+    let redir_headers = p3_headers([("Location", "/next")])
+    let cfg = http.ClientStubConfig.empty().with_default_reply(
+        http.StubReply.Ok { status: 302u16, headers: redir_headers, body: [] })
+    provide { http.Client.Stub(move cfg) } {
+        let (page, _, hops) = fetch_page_with_cookie_and_jar(
+            "http://a.test/start", "", CookieJar.new(), 0)
+        assert page.error == "too many redirects"
+        assert hops.len() == NAV_MAX_REDIRECTS.to_u64() + 1u64
+        assert http.ClientStubCtrl.request_count() == NAV_MAX_REDIRECTS.to_u64() + 1u64
+    }
+}
+
+test "p3.1: https downgrade and multiple Location headers are refused" {
+    let h0 = p3_headers([("Location", "http://a.test/down")])
+    let cfg = http.ClientStubConfig.empty()
+        .with_route(p3_route("https://a.test/start", 302, h0, ""))
+        .with_route(http.StubRoute.text(http.Method.Get,
+            http.StubMatch.Url { url: "http://a.test/down" }, 200, "ok"))
+    provide { http.Client.Stub(move cfg) } {
+        let (page, _, _) = fetch_page_with_cookie_and_jar(
+            "https://a.test/start", "", CookieJar.new(), 0)
+        assert page.error == "https downgrade"
+        assert http.ClientStubCtrl.request_count() == 1u64
+    }
+    let h1 = p3_headers([("Location", "/one"), ("Location", "/two")])
+    let cfg2 = http.ClientStubConfig.empty()
+        .with_route(p3_route("https://a.test/dup", 302, h1, ""))
+    provide { http.Client.Stub(move cfg2) } {
+        let (page2, _, _) = fetch_page_with_cookie_and_jar(
+            "https://a.test/dup", "", CookieJar.new(), 0)
+        assert page2.error == "multiple Location headers"
+    }
+}
+
+test "p3.1: pure site-for-cookies decision helper (RFC 6265bis 5.2.3/5.8.3)" {
+    assert cookie_site_for_url("https://a.example.com/x") == "example.com"
+    assert cookie_site_for_url("https://b.example.com/y") == "example.com"
+    assert cookie_site_for_url("https://example.com/y") == "example.com"
+    assert cookie_site_for_url("https://a.test/x") == "a.test"
+    assert cookie_site_for_url("https://b.test/y") == "b.test"
+    assert cookie_site_for_url("http://127.0.0.1:8080/") == "127.0.0.1"
+    assert cookie_site_for_url("ftp://a.test/x") == ""
+    // shortcut: bounded exact-match PSL, no wildcard/exception rules; full PSL
+    // has *.ck, so bar.baz.ck would be a public suffix and its own site.
+    assert cookie_site_for_url("https://foo.github.io/x") == "github.io"
+    assert cookie_site_for_url("https://bar.baz.ck/x") == "baz.ck"
+
+    let jar = apply_set_cookie_headers(CookieJar.new(),
+        ["l=1; Domain=example.com; Path=/; SameSite=Lax".clone(),
+         "s=1; Domain=example.com; Path=/; SameSite=Strict".clone(),
+         "n=1; Domain=example.com; Path=/; SameSite=None; Secure".clone()],
+        "https://a.example.com/start", 0)
+    // shortcut: nav's hop context is top-level safe GET; Lax and None ride
+    // along, Strict is withheld (raise with a full navigation context).
+    assert CookieJar.header_for_context(jar.clone(), "b.example.com", "/", true, 0, true, true, true) == "l=1; n=1"
+    assert CookieJar.header_for_context(jar.clone(), "b.example.com", "/", true, 0, false, false, false) == "l=1; s=1; n=1"
+    assert CookieJar.header_for_url(jar, "https://b.example.com/", 0, true) == "l=1; n=1"
+}
+
+test "p3.1: seeded Cookie header is host-only and SameSite=Strict" {
+    // shortcut: an explicit Cookie string carries no attributes, so seeded
+    // cookies never follow parent domains or Lax cross-site top-level
+    // redirects; raise when nav receives the CookieJar directly.
+    let jar = nav_seed_cookie_header(CookieJar.new(), "a=1; b=2", "https://a.example.com/dir/page")
+    assert p3_find_cookie(jar.clone(), "a") is .Some(c)
+        && c.domain == "a.example.com" && c.path == "/dir" && c.same_site == COOKIE_SAMESITE_STRICT
+    assert CookieJar.header_for_url(jar.clone(), "https://sub.a.example.com/dir/x", 0, false) == ""
+    assert CookieJar.header_for_url(jar.clone(), "https://a.example.com/dir/x", 0, false) == "a=1; b=2"
+    assert CookieJar.header_for_url(jar, "https://a.example.com/other", 0, false) == ""
+}
+
+test "p3.1: host-only Set-Cookie does not match subdomains, Domain cookie does" {
+    let jar = apply_set_cookie_headers(CookieJar.new(),
+        ["host=s; Path=/".clone(), "dom=d; Domain=a.test; Path=/".clone()],
+        "https://a.test/start", 0)
+    assert p3_find_cookie(jar.clone(), "host") is .Some(c) && c.host_only
+    assert p3_find_cookie(jar.clone(), "dom") is .Some(c) && !c.host_only
+    assert CookieJar.header_for_url(jar.clone(), "https://a.test/start", 0, false) == "host=s; dom=d"
+    assert CookieJar.header_for_url(jar.clone(), "https://sub.a.test/start", 0, false) == "dom=d"
+    // RFC 6265 §5.3: overwrite key is name/domain/path; host_only is not part of it.
+    let over = CookieJar.store(jar, JarCookie { name: "host", value: "2", domain: "a.test",
+        path: "/", secure: false, http_only: false, expires_at: 0,
+        same_site: COOKIE_SAMESITE_LAX, host_only: false })
+    assert over.cookies.len() == 2u64
+    assert p3_find_cookie(over, "host") is .Some(c) && c.value == "2"
+}
+
+test "p3.1: hop application honors overwrite and deletion order" {
+    let hops: Vec<CookieHop> = [
+        CookieHop { url: "https://a.test/1", headers: ["k=first; Path=/".clone()] },
+        CookieHop { url: "https://a.test/2", headers: ["k=second; Path=/".clone()] },
+        CookieHop { url: "https://a.test/3", headers: ["k=; Max-Age=0; Path=/".clone()] },
+    ]
+    let jar = CookieJar.apply_cookie_hops(CookieJar.new(), hops, 0)
+    assert jar.cookies.len() == 0u64
+    let two = CookieJar.apply_cookie_hops(CookieJar.new(), [hops[0].clone(), hops[1].clone()], 0)
+    assert p3_find_cookie(two, "k") is .Some(c) && c.value == "second"
+}
+
+test "p3.1: cached path fresh hit leaves jar unchanged and makes no request" {
+    let entry = CacheEntry { url: "http://a.test/start", etag: "", last_modified: "",
+        body: std.bytes.of_str("<p>cached</p>"), stored_at: 1_000, max_age: 60,
+        no_store: false, no_cache: false }
+    let jar = CookieJar.store(CookieJar.new(), JarCookie { name: "keep", value: "1",
+        domain: "a.test", path: "/", secure: false, http_only: false,
+        expires_at: 0, same_site: COOKIE_SAMESITE_LAX })
+    let cfg = http.ClientStubConfig.empty().with_default_reply(
+        http.StubReply.Ok { status: 500u16, body: [] })
+    provide { http.Client.Stub(move cfg) } {
+        let (page, out_jar, hops) = fetch_page_cached_with_cookie_and_jar(
+            "http://a.test/start", .Some(entry), 1_010, "", jar.clone())
+        assert page.error == "" && page.from_cache && page.status == 200
+        assert page.url == "http://a.test/start" && page.html == "<p>cached</p>"
+        assert page.cache_control == "max-age=60"
+        assert hops.len() == 0u64
+        assert CookieJar.header_for_url(out_jar, "http://a.test/start", 1_010, false) == "keep=1"
+        assert http.ClientStubCtrl.request_count() == 0u64
+    }
+}
+
+test "p3.1: cached path network run commits intermediate hop cookie to jar" {
+    let h0 = p3_headers([
+        ("Location", "http://a.test/final"),
+        ("Set-Cookie", "mid=from-hop; Max-Age=60; Path=/"),
+    ])
+    let h1 = p3_headers([("Set-Cookie", "final=1; Path=/")])
+    let cfg = http.ClientStubConfig.empty()
+        .with_route(p3_route("http://a.test/start", 302, h0, ""))
+        .with_route(p3_route("http://a.test/final", 200, h1, "<p>final</p>"))
+    let now = 1_700_000_000u64
+    let jar = CookieJar.store(CookieJar.new(), JarCookie { name: "pre", value: "0",
+        domain: "a.test", path: "/", secure: false, http_only: false,
+        expires_at: 0, same_site: COOKIE_SAMESITE_LAX })
+    provide { http.Client.Stub(move cfg) } {
+        let (page, out_jar, hops) = fetch_page_cached_with_cookie_and_jar(
+            "http://a.test/start", .None, now, "", jar.clone())
+        assert page.error == "" && page.url == "http://a.test/final"
+        assert page.html == "<p>final</p>" && page.set_cookie == ["final=1; Path=/"]
+        assert hops.len() == 2u64
+        assert hops[0].url == "http://a.test/start" && hops[1].url == "http://a.test/final"
+        assert p3_find_cookie(out_jar.clone(), "mid") is .Some(c)
+            && c.domain == "a.test" && c.path == "/" && c.expires_at == now + 60u64
+        assert p3_has_cookie(out_jar.clone(), "pre") && p3_has_cookie(out_jar, "final")
+        assert p3_req_cookie(http.ClientStubCtrl.requests()[1]) == "pre=0; mid=from-hop"
+    }
+}
+
+test "p3.1: cached path with Cookie header bypasses cache and keeps caller jar clean" {
+    let h0 = p3_headers([("Set-Cookie", "hop=1; Path=/")])
+    let cfg = http.ClientStubConfig.empty()
+        .with_route(p3_route("http://a.test/start", 200, h0, "<p>net</p>"))
+    let entry = CacheEntry { url: "http://a.test/start", etag: "", last_modified: "",
+        body: std.bytes.of_str("<p>cached</p>"), stored_at: 1_000, max_age: 60,
+        no_store: false, no_cache: false }
+    provide { http.Client.Stub(move cfg) } {
+        let (page, out_jar, hops) = fetch_page_cached_with_cookie_and_jar(
+            "http://a.test/start", .Some(entry), 1_010, "explicit=1", CookieJar.new())
+        assert page.error == "" && !page.from_cache && page.html == "<p>net</p>"
+        assert hops.len() == 1u64
+        assert out_jar.cookies.len() == 1u64
+        assert p3_find_cookie(out_jar, "hop") is .Some(c) && c.value == "1"
+        assert p3_req_cookie(http.ClientStubCtrl.requests()[0]) == "explicit=1"
+    }
+}

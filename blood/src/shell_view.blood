@@ -1,0 +1,490 @@
+namespace cruor
+
+// P1.5 shell view: find-in-page over the readable text of a document, zoom and
+// theme values, pure key translation and the thin browser-window view.
+// Rendering uses `ui` value types only; no capabilities are needed here.
+
+pub const SHELL_FIND_MAX_MATCHES: u64 = 500
+pub const SHELL_MAX_ZOOM_DIM: u64 = 16384
+pub const SHELL_LINE_CAP: u64 = 5000
+
+/// Find-in-page state: query, all matches and the active match index.
+@derive(Eq)
+pub struct FindState {
+    pub lines: Vec<str>,
+    pub open: bool,
+    pub query: str,
+    pub matches: Vec<FindMatch>,
+    pub index: u64,
+}
+
+/// Case-insensitive ASCII substring matches over display lines (HTML §13.2
+/// find-in-page operates on rendered text; here on the readable text view).
+pub fn shell_find_matches(lines: Vec<str>, query: str) -> Vec<FindMatch> {
+    let out: Vec<FindMatch> = []
+    // shortcut: ASCII case folding only, raise with Unicode case folding in P2.
+    let q = shell_query_clamp(cruor_css.to_ascii_lowercase(query))
+    if q.len() == 0 { return out }
+    // shortcut: at most 500 matches, raise with DOM-range incremental find in P2.
+    for li in 0..lines.len() {
+        if out.len() >= SHELL_FIND_MAX_MATCHES { break }
+        let low = cruor_css.to_ascii_lowercase(lines[li])
+        let from = 0
+        while from < low.len() && out.len() < SHELL_FIND_MAX_MATCHES {
+            let rel = low[from..low.len()].find(q) ?? low.len() - from
+            let at = from + rel
+            if at + q.len() > low.len() { break }
+            out.push(FindMatch { line: li, start: at, end: at + q.len() })
+            from = at + q.len()
+        }
+    }
+    out
+}
+
+pub fn FindState.new() -> FindState {
+    FindState { lines: [], open: false, query: "".clone(), matches: [], index: 0 }
+}
+
+pub fn FindState.from_lines(move f: FindState, lines: Vec<str>) -> FindState {
+    f.lines = lines.clone()
+    f.matches = shell_find_matches(f.lines.clone(), f.query.clone())
+    if f.matches.len() == 0 {
+        f.index = 0
+    } else if f.index >= f.matches.len() {
+        f.index = f.matches.len() - 1
+    }
+    f
+}
+
+pub fn FindState.from_html(html: str) -> FindState {
+    let f = FindState.new()
+    FindState.from_lines(move f, ui_page_lines(html))
+}
+
+pub fn FindState.open(move f: FindState) -> FindState {
+    f.open = true
+    f
+}
+
+pub fn FindState.close(move f: FindState) -> FindState {
+    f.open = false
+    f
+}
+
+pub fn FindState.set_query(move f: FindState, q: str) -> FindState {
+    f.query = shell_query_clamp(q)
+    f.matches = shell_find_matches(f.lines.clone(), f.query.clone())
+    f.index = 0
+    f
+}
+
+/// Advances to the next match, wrapping from the last to the first.
+pub fn FindState.next(move f: FindState) -> FindState {
+    if f.matches.len() > 0 {
+        f.index = if f.index + 1 >= f.matches.len() { 0 } else { f.index + 1 }
+    }
+    f
+}
+
+/// Moves to the previous match, wrapping from the first to the last.
+pub fn FindState.prev(move f: FindState) -> FindState {
+    if f.matches.len() > 0 {
+        f.index = if f.index == 0 { f.matches.len() - 1 } else { f.index - 1 }
+    }
+    f
+}
+
+pub fn FindState.active(f: FindState) -> Option<FindMatch> {
+    if f.matches.len() == 0 || f.index >= f.matches.len() { return .None }
+    .Some(f.matches[f.index].clone())
+}
+
+pub fn FindState.status(f: FindState) -> str {
+    if f.matches.len() == 0 {
+        return if f.query.len() == 0 { "find".clone() } else { "0/0".clone() }
+    }
+    "${f.index + 1}/${f.matches.len()}".clone()
+}
+
+/// The matched substring from its source line (byte range from `find`).
+pub fn FindState.line_text(f: FindState, m: FindMatch) -> str {
+    if m.line >= f.lines.len() { return "" }
+    let line = f.lines[m.line]
+    if m.end > line.len() || m.start > m.end { return "" }
+    line[m.start..m.end].clone()
+}
+
+/// Neutral dark/light chrome palette for the shell.
+pub fn shell_theme(dark: bool) -> ui.Theme {
+    if dark { ui.Theme.dark() } else { ui.Theme.light() }
+}
+
+pub fn shell_root_style(dark: bool) -> ui.Style {
+    let t = shell_theme(dark)
+    ui.Style { bg: .Some(t.bg), color: .Some(t.text), border: .Some(t.border), ..ui.Style.plain() }
+}
+
+pub fn shell_bar_style(dark: bool) -> ui.Style {
+    let t = shell_theme(dark)
+    ui.Style { bg: .Some(t.surface), color: .Some(t.text), border: .Some(t.border), ..ui.Style.plain() }
+}
+
+/// Percentage label for the zoom indicator ("100%").
+pub fn shell_zoom_label(zoom: f32) -> str {
+    let pct = (shell_clamp_zoom(zoom) * 100.0).round().to_i64().to_u64()
+    let out: str = ""
+    std.text.push_u64(mut out, pct)
+    out.push("%")
+    out
+}
+
+fn shell_scale_dim(v: u64, z: f32) -> u64 {
+    let scaled = (v.to_f32() * z).round().to_i64().to_u64()
+    if scaled > SHELL_MAX_ZOOM_DIM { SHELL_MAX_ZOOM_DIM } else { scaled }
+}
+
+/// Scaled display size for zoomed page bitmaps.
+pub fn shell_zoom_dim(w: u64, h: u64, zoom: f32) -> (u64, u64) {
+    // shortcut: zoom scales the displayed box, not the 1000px layout width;
+    // raise with zoom-aware layout in P2.
+    let z = shell_clamp_zoom(zoom)
+    (shell_scale_dim(w, z), shell_scale_dim(h, z))
+}
+
+/// Maps a `ui.KeyIn` + `ui.Mods` into the pure shell key representation.
+pub fn key_from_ui(key: ui.KeyIn, mods: ui.Mods) -> ShellKey {
+    let code: ShellKeyCode = match key {
+        .Char { ch } => .Char { ch },
+        .Tab => .Tab,
+        .Escape => .Escape,
+        .Enter => .Enter,
+        _ => .Other,
+    }
+    ShellKey { code: code, ctrl: mods.ctrl, shift: mods.shift, opt: mods.opt, cmd: mods.cmd }
+}
+
+/// Inverse of `key_from_ui`, for declaring `View.key` bindings in `ui.blood`.
+pub fn ui_key_for(k: ShellKey) -> (ui.KeyIn, ui.Mods) {
+    let key = match k.code {
+        .Char { ch } => ui.KeyIn.Char { ch },
+        .Tab => ui.KeyIn.Tab,
+        .Escape => ui.KeyIn.Escape,
+        .Enter => ui.KeyIn.Enter,
+        .Other => ui.KeyIn.Char { ch: 0u32 },
+    }
+    (key, ui.Mods { ctrl: k.ctrl, shift: k.shift, opt: k.opt, cmd: k.cmd })
+}
+
+/// `KeyboardEvent.key` value for a host key (UI Events §3.4).
+pub fn shell_key_name(key: ui.KeyIn) -> str {
+    match key {
+        .Tab => "Tab".clone(),
+        .Enter => "Enter".clone(),
+        .Escape => "Escape".clone(),
+        .Backspace => "Backspace".clone(),
+        .Space => " ".clone(),
+        .Delete => "Delete".clone(),
+        .Home => "Home".clone(),
+        .End => "End".clone(),
+        .PageUp => "PageUp".clone(),
+        .PageDown => "PageDown".clone(),
+        .Left => "ArrowLeft".clone(),
+        .Right => "ArrowRight".clone(),
+        .Up => "ArrowUp".clone(),
+        .Down => "ArrowDown".clone(),
+        .F { n } => "F${std.u8.to_u64(n)}".clone(),
+        .Char { ch } => std.text.from_scalar(ch),
+        .Hotkey { .. } => "".clone(),
+    }
+}
+
+/// JS source dispatching a KeyboardEvent-shaped event on `document`.
+/// `kind` is "keydown" or "keyup"; "keypress" is emitted for single-character
+/// keys by the caller (WHATWG UI Events §5.1).
+pub fn shell_dom_key_event(kind: str, key: ui.KeyIn, mods: ui.Mods) -> str {
+    if kind != "keydown" && kind != "keyup" && kind != "keypress" { return "" }
+    let name = shell_key_name(key)
+    if name.len() == 0 { return "" }
+    let c = if mods.ctrl { "true" } else { "false" }
+    let s = if mods.shift { "true" } else { "false" }
+    let a = if mods.opt { "true" } else { "false" }
+    let m = if mods.cmd { "true" } else { "false" }
+    "var __cruor_k = {type: \"${kind}\", key: ${agent_json_quote(name)}, ctrlKey: ${c}, shiftKey: ${s}, altKey: ${a}, metaKey: ${m}}; document.dispatchEvent(__cruor_k);"
+}
+
+/// Whether the current `State` has find bar open.
+pub fn State.shell_find_open(s: State) -> bool {
+    match s.shell {
+        .Some(sh) => sh.find_open,
+        .None => false,
+    }
+}
+
+/// Keyboard reply for the page-input overlay: sends every non-repeat key
+/// down/up as `Msg.KeyEvent` so `shell_handle_key` can either run a browser
+/// shortcut or dispatch DOM `keydown`/`keyup` to the active ScriptHost.
+// shortcut: auto-repeat keydowns are ignored and keys only reach on_input when
+// the page area holds focus, raise with a window-level key hook in P1.6.
+pub fn shell_key_reply(e: ui.InputEvent) -> ui.Reply<Msg> {
+    match e.kind {
+        .Key { key, repeat } => if repeat { .Pass } else { .Send(Msg.KeyEvent(key, e.mods, false)) },
+        .KeyUp { key } => .Send(Msg.KeyEvent(key, e.mods, true)),
+        _ => .Pass,
+    }
+}
+
+/// Readable text lines of an already parsed `Dom` (ui_page.blood folds
+/// whitespace with `snap_collapse`; skips script/style/template subtrees).
+fn shell_dom_lines(d: Dom) -> Vec<str> {
+    let out: Vec<str> = []
+    shell_dom_lines_walk(d, 0, mut out, 0)
+    out
+}
+
+fn shell_dom_lines_walk(d: Dom, node: u64, mut out: Vec<str>, depth: u64) {
+    if node >= d.len() || out.len() >= SHELL_LINE_CAP || depth >= MAX_DOM_DEPTH { return }
+    if d.kind(node) == .Text {
+        let text = snap_collapse(d.text(node))
+        if text.len() > 0 { out.push(text) }
+        return
+    }
+    if d.kind(node) == .Element {
+        let tag = d.tag(node)
+        if tag == "script" || tag == "style" || tag == "template" { return }
+    }
+    for i in 0..d.child_count(node) {
+        shell_dom_lines_walk(d, d.child(node, i), mut out, depth + 1)
+    }
+}
+
+/// Recomputes find matches from the loaded document's DOM and refreshes the
+/// find bar status. Pure: reads `s.script_host`'s arena, no capabilities.
+pub fn shell_refresh_find(mut s: State) {
+    let sh = match s.shell.clone() { .Some(x) => x, .None => return }
+    let lines: Vec<str> = match s.script_host {
+        .Some(host) => shell_dom_lines(host.ix.dom.clone()),
+        .None => [],
+    }
+    let matches = shell_find_matches(lines.clone(), sh.find_query.clone())
+    let status = if sh.find_query.len() == 0 { "find".clone() }
+        else if matches.len() == 0 { "0/0".clone() }
+        else { "${sh.find_index + 1}/${matches.len()}".clone() }
+    s.shell = Option.Some(ShellState.set_find_data(move sh, lines, matches, status))
+}
+
+/// Runs a JS source string in the active document's interpreter, if any.
+fn shell_run_js(mut s: State, src: str) {
+    if src.len() == 0 { return }
+    let sh = match s.script_host.clone() {
+        .Some(x) => x,
+        .None => return,
+    }
+    let _ = sh.ix.run_source(src)
+    s.script_host = Option.Some(sh)
+}
+
+/// Dispatches a DOM KeyboardEvent-shaped event on `document` (WHATWG UI Events
+/// §5.1), reusing the `document.dispatchEvent` bridge of `agent_steps.blood`.
+pub fn shell_dispatch_dom_key(mut s: State, kind: str, key: ui.KeyIn, mods: ui.Mods) {
+    shell_run_js(mut s, shell_dom_key_event(kind, key, mods))
+}
+
+/// Keeps the active tab's URL, title and scroll in sync with the loaded page.
+pub fn shell_sync_tab(mut s: State) {
+    let sh = match s.shell.clone() { .Some(x) => x, .None => return }
+    let sh = ShellState.set_tab_url(move sh, s.url.clone(), s.title.clone())
+    let sh = ShellState.set_tab_scroll(move sh, s.scroll)
+    s.shell = Option.Some(sh)
+}
+
+/// Shows the active tab's document after a tab switch. `about:blank` clears
+/// the viewport; any other URL is queued for `flush_pending` in the loop.
+fn shell_activate_tab(mut s: State) {
+    let sh = match s.shell.clone() { .Some(x) => x, .None => return }
+    let url = ShellState.active_tab(sh).url
+    s.scroll = 0
+    s.dy_carry = 0.0
+    s.needs_upload = true
+    s.budget = FrameBudget.invalidate(s.budget.clone())
+    if url.len() == 0 || url == SHELL_BLANK_URL {
+        s.url = SHELL_BLANK_URL.clone()
+        s.title = "Cruor".clone()
+        s.status = "new tab".clone()
+        s.width = 0
+        s.height = 0
+        s.pixels = []
+        s.links = []
+        s.script_host = .None
+        s.history = History.new()
+        return
+    }
+    // shortcut: per-tab history is not kept; switching queues a fresh
+    // navigation into the shared history (raise with P1.6 session restore).
+    s.history_before_pending = s.history.clone()
+    s.url = url.clone()
+    s.status = "loading ${url}...".clone()
+    s.pending = .Some(url)
+}
+
+/// Applies a `ShellCommand` to the browser window (pure). Saves the outgoing
+/// tab, runs the transition and activates the resulting tab if needed.
+pub fn shell_run_command(mut s: State, cmd: ShellCommand) -> bool {
+    let sh = match s.shell.clone() {
+        .Some(x) => x,
+        .None => ShellState.new(s.url.clone(), s.title.clone()),
+    }
+    let sh = ShellState.set_tab_url(move sh, s.url.clone(), s.title.clone())
+    let sh = ShellState.set_tab_scroll(move sh, s.scroll)
+    let applied = shell_apply(move sh, cmd)
+    let handled = applied.1
+    let sh = applied.0
+    s.shell = Option.Some(sh.clone())
+    if !handled { return false }
+    match cmd {
+        .OpenFind => {
+            shell_refresh_find(mut s)
+            let sh = match s.shell.clone() { .Some(x) => x, .None => return true }
+            s.status = if sh.find_matches.len() > 0 { "find: ${sh.find_status}".clone() }
+                else { "find: no matches".clone() }
+            return true
+        }
+        .FindNext => {
+            sh = ShellState.next_match(move sh)
+            s.shell = Option.Some(sh.clone())
+            s.status = if sh.find_matches.len() > 0 {
+                "find: ${ShellState.active_find_text(sh.clone())} (${sh.find_status})".clone()
+            } else { "find: no matches".clone() }
+            return true
+        }
+        .FindPrev => {
+            sh = ShellState.prev_match(move sh)
+            s.shell = Option.Some(sh.clone())
+            s.status = if sh.find_matches.len() > 0 {
+                "find: ${ShellState.active_find_text(sh.clone())} (${sh.find_status})".clone()
+            } else { "find: no matches".clone() }
+            return true
+        }
+        _ => {},
+    }
+    if cmd is .NewTab || cmd is .CloseTab || cmd is .ReopenTab || cmd is .NextTab || cmd is .PrevTab {
+        shell_activate_tab(mut s)
+    }
+    s.budget = FrameBudget.invalidate(s.budget.clone())
+    true
+}
+
+/// Selects a tab by index from the tab strip.
+pub fn shell_select_tab(mut s: State, index: u64) {
+    shell_sync_tab(mut s)
+    let sh = match s.shell.clone() { .Some(x) => x, .None => return }
+    let applied = shell_apply(move sh, .ShellSelect(index))
+    if applied.1 {
+        s.shell = Option.Some(applied.0)
+        shell_activate_tab(mut s)
+    }
+}
+
+/// Updates the find query and recomputes matches against the active DOM.
+pub fn shell_set_find(mut s: State, q: str) {
+    let sh = match s.shell.clone() { .Some(x) => x, .None => return }
+    let sh = ShellState.set_find_query(move sh, q)
+    s.shell = Option.Some(sh)
+    shell_refresh_find(mut s)
+    s.budget = FrameBudget.invalidate(s.budget.clone())
+}
+
+/// Routes a host key event: browser shortcut → `shell_run_command`;
+/// otherwise dispatches DOM keydown/keyup (and keypress for single characters)
+/// to the active document's `ScriptHost`.
+pub fn shell_handle_key(mut s: State, key: ui.KeyIn, mods: ui.Mods, up: bool) {
+    let find_open = State.shell_find_open(s)
+    let cmd = shell_command(key_from_ui(key, mods), find_open)
+    if !(cmd is .None) {
+        if !up { let _ = shell_run_command(mut s, cmd) }
+        return
+    }
+    let kind = if up { "keyup".clone() } else { "keydown".clone() }
+    shell_dispatch_dom_key(mut s, kind, key, mods)
+    if !up && shell_key_name(key).len() == 1 {
+        shell_dispatch_dom_key(mut s, "keypress".clone(), key, mods)
+    }
+}
+
+/// Draws the browser window: interactive tabs, address/find bars, zoom and
+/// theme controls, status and the page. `s.shell` is optional so existing
+/// `State` literals keep compiling unchanged.
+pub fn shell_ui_view(s: State, mut v: ui.View<Msg>) {
+    let sh = match s.shell.clone() {
+        .Some(x) => x,
+        .None => ShellState.new(s.url.clone(), s.title.clone()),
+    }
+    let root_st = v.style(shell_root_style(sh.dark))
+    let bar_st = v.style(shell_bar_style(sh.dark))
+    v.col("root", ui.Box { gap: 6.0, pad: ui.Insets.all(6.0), style: root_st }) { mut v =>
+        v.row("tabs", ui.Box { gap: 6.0, style: bar_st }) { mut v =>
+            for i in 0..sh.tabs.len() {
+                let mark = if i == sh.active_index() { "* " } else { "  " }
+                v.button("tab-${i}", "${mark}${sh.tabs[i].title}".clone(), Msg.ShellSelect(i))
+            }
+            v.button("new-tab", "+", Msg.ShellCommand(.NewTab))
+            v.button("close-tab", "x", Msg.ShellCommand(.CloseTab))
+        }
+        v.row("bar", ui.Box { gap: 6.0, align: ui.Align.Center, style: bar_st }) { mut v =>
+            v.button("back", "<", Msg.Back)
+            v.button("fwd", ">", Msg.Forward)
+            v.button("reload", "R", Msg.Reload)
+            v.field("url", "URL", s.url.clone(), ui.FieldSpec { w: ui.Sizing.Fill }, |move u| Msg.SetUrl(u))
+            v.button("go", "Go", Msg.Go)
+            let theme_label = if sh.dark { "Light" } else { "Dark" }
+            v.button("theme", theme_label, Msg.ShellCommand(.ToggleDark))
+            v.button("quit", "Quit", Msg.Quit)
+        }
+        if sh.find_open {
+            v.row("find", ui.Box { gap: 6.0, align: ui.Align.Center, style: bar_st }) { mut v =>
+                v.field("find", "Find", sh.find_query.clone(), ui.FieldSpec { w: ui.Sizing.Fill }, |move q| Msg.ShellFind(q))
+                v.label("${sh.find_status}".clone())
+                v.button("find-prev", "Prev", Msg.ShellCommand(.FindPrev))
+                v.button("find-next", "Next", Msg.ShellCommand(.FindNext))
+                v.button("find-close", "x", Msg.ShellCommand(.CloseFind))
+            }
+        }
+        v.row("zoom", ui.Box { gap: 6.0, align: ui.Align.Center, style: bar_st }) { mut v =>
+            v.button("zoom-out", "-", Msg.ShellCommand(.ZoomOut))
+            v.label("${shell_zoom_label(sh.zoom)}".clone())
+            v.button("zoom-in", "+", Msg.ShellCommand(.ZoomIn))
+            v.button("zoom-reset", "100%", Msg.ShellCommand(.ZoomReset))
+        }
+        v.label(s.status_line())
+        v.scroll("page", ui.Box { h: ui.Sizing.Fixed { pt: VIEW_H.to_f32() } }) { mut v =>
+            if s.width > 0 && s.height > 0 && !s.page_image.is_none() {
+                let (dw, dh) = shell_zoom_dim(s.width, s.height, sh.zoom)
+                let rows = visible_rows(dh, VIEW_H, s.scroll)
+                v.image("page", ui.Size { w: dw.to_f32(), h: rows.to_f32() }, s.page_image)
+            } else {
+                v.label("Nothing loaded yet".clone())
+            }
+        }
+        // Window-level shortcuts and wheel/keyboard scrolling.
+        v.key(ui.KeyIn.Char { ch: 108u32 }, ui.Mods { ctrl: true }, Msg.Go)
+        v.key(ui.KeyIn.Char { ch: 108u32 }, ui.Mods { cmd: true }, Msg.Go)
+        v.key(ui.KeyIn.Enter, ui.Mods {}, Msg.Go)
+        v.key(ui.KeyIn.PageDown, ui.Mods {}, Msg.Wheel(VIEW_H.to_f32()))
+        v.key(ui.KeyIn.PageUp, ui.Mods {}, Msg.Wheel(0.0 - VIEW_H.to_f32()))
+        v.key(ui.KeyIn.Down, ui.Mods {}, Msg.Wheel(60.0))
+        v.key(ui.KeyIn.Up, ui.Mods {}, Msg.Wheel(0.0 - 60.0))
+        v.key(ui.KeyIn.Space, ui.Mods {}, Msg.Wheel(VIEW_H.to_f32()))
+        // Shell shortcut table. Enter/Shift+Enter are skipped here so Enter→Go
+        // keeps working; find's next/prev keys arrive via page_input.on_input.
+        // shortcut: Enter/Shift+Enter advance a find match only while the page
+        // area holds focus, raise with a focused find field binding in P1.6.
+        for b in shell_bindings() {
+            if b.cmd is .FindNext || b.cmd is .FindPrev { continue }
+            let (k, mods) = ui_key_for(b.key)
+            v.key(k, mods, Msg.KeyEvent(k, mods, false))
+        }
+        v.stack("page-input", ui.Box { h: ui.Sizing.Fixed { pt: VIEW_H.to_f32() } }, |mut v| {
+            v.rect("page-hit", ui.Box { w: ui.Sizing.Fill, h: ui.Sizing.Fixed { pt: VIEW_H.to_f32() } })
+            v.on_input(|move e| page_input(s, move e))
+        })
+    }
+}

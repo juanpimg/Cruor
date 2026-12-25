@@ -169,8 +169,17 @@ Batch B **DONE** (verificado en local, 2184/2184 tests, build ok, 43/43 gates):
 | **P4.9** | Hecho | [`ENGINEERING-ROADMAP.md`](../ENGINEERING-ROADMAP.md) creado (charter, baseline, deuda, presupuestos, P0–P4, ADRs, licencia) |
 | **P4.4** | Hecho | Convención `// shortcut: <límite>, <cuándo subir>` en AGENTS.md §5 |
 
-Pendientes documentales y de medición: `docs/AI-QUICKSTART.md:50` aún dice
-«14 historical gates» / «46 active» (fuera de la propiedad exclusiva de este
-batch; requiere actualización a 17/43); **script de paridad versionado** en
+Batch C **DONE** (verificado en local, 2256/2256 tests, build ok, 43/43 gates):
+
+| WP | Estado | Entrega |
+|---|---|---|
+| **P0.5** | Hecho | Seccomp-BPF + `RLIMIT_AS/NOFILE/CORE` + `PR_SET_DUMPABLE=0` + `PDEATHSIG=SIGKILL` en `sandbox_linux.c`; probe C: `ptrace` mata con SIGSYS (159); `--dump` emite `seccomp: enforced` |
+| **P1.3** | Hecho | Servidor MCP JSON-RPC 2.0 por stdio (`--mcp`/`mcp`, 4 tools `open/do/look/eval`, NDJSON, PNG base64); `agent_mcp.blood`, `agent_mcp_tests.blood` |
+| **P1.5** | Hecho | Shell: pestañas (`Ctrl+T/W/Shift+T/Tab`), find (`Ctrl+F`), zoom (`Ctrl+/-/0`), tema oscuro, eventos de teclado al DOM; `shell_state.blood`, `shell_view.blood`, `shell_tests.blood`, `ui.blood`, `main.blood` |
+| **P2.3** | Hecho | Grid cableado: `display: grid/inline-grid`, `grid-template-*` (px/fr/auto/repeat), gaps, placement, auto rows; hook en `style_decl.blood`; `grid_layout_tests.blood` |
+| **P3.1** | Hecho | `Set-Cookie` por cada salto de redirección con URL del salto y SameSite, `host_only` real, default-path RFC 6265 §5.1.4, variante cacheada con jar; `nav.blood`, `cookie_jar.blood`, `p3_redirect_cookie_tests.blood` |
+
+Pendientes documentales y de medición: **script de paridad versionado** en
 `tools/` (hoy se mide con `/tmp/opencode/measure_h5.py`); anotaciones
-`// shortcut:` en `blood/src` (convención ya vigente en AGENTS.md §5).
+`// shortcut:` en `blood/src` (convención ya vigente en AGENTS.md §5);
+`docs/AI-QUICKSTART.md` actualizado a 17/43 en Batch C.

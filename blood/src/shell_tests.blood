@@ -1,0 +1,467 @@
+namespace cruor
+
+// Pure P1.5 shell tests: key bindings, tab model, zoom clamps, find wrap and
+// DOM key descriptors. No FFI, no window and no compilation gates.
+
+fn test_key(ch: u32, ctrl: bool, shift: bool, cmd: bool) -> ShellKey {
+    ShellKey { code: .Char { ch }, ctrl: ctrl, shift: shift, cmd: cmd }
+}
+
+test "shell_bindings table has exact 25 shortcuts" {
+    let all = shell_bindings()
+    assert all.len() == 25
+    assert shell_command(test_key('t', true, false, false), false) is .NewTab
+    assert shell_command(test_key('t', false, false, true), false) is .NewTab
+    assert shell_command(test_key('w', true, false, false), false) is .CloseTab
+    assert shell_command(test_key('w', false, false, true), false) is .CloseTab
+    assert shell_command(test_key('t', true, true, false), false) is .ReopenTab
+    assert shell_command(test_key('T', true, true, false), false) is .ReopenTab
+    assert shell_command(test_key('t', false, true, true), false) is .ReopenTab
+    assert shell_command(ShellKey { code: .Tab, ctrl: true }, false) is .NextTab
+    assert shell_command(ShellKey { code: .Tab, cmd: true }, false) is .NextTab
+    assert shell_command(ShellKey { code: .Tab, ctrl: true, shift: true }, false) is .PrevTab
+    assert shell_command(ShellKey { code: .Tab, cmd: true, shift: true }, false) is .PrevTab
+    assert shell_command(test_key('f', true, false, false), false) is .OpenFind
+    assert shell_command(test_key('f', false, false, true), false) is .OpenFind
+    assert shell_command(ShellKey { code: .Escape }, true) is .CloseFind
+    assert shell_command(ShellKey { code: .Enter }, true) is .FindNext
+    assert shell_command(ShellKey { code: .Enter, shift: true }, true) is .FindPrev
+    assert shell_command(ShellKey { code: .Enter }, false) is .None
+    assert shell_command(test_key('+', true, false, false), false) is .ZoomIn
+    assert shell_command(test_key('=', true, false, false), false) is .ZoomIn
+    assert shell_command(test_key('+', false, false, true), false) is .ZoomIn
+    assert shell_command(test_key('-', true, false, false), false) is .ZoomOut
+    assert shell_command(test_key('-', false, false, true), false) is .ZoomOut
+    assert shell_command(test_key('0', true, false, false), false) is .ZoomReset
+    assert shell_command(test_key('0', false, false, true), false) is .ZoomReset
+    assert shell_command(test_key('d', true, true, false), false) is .ToggleDark
+    assert shell_command(test_key('d', false, true, true), false) is .ToggleDark
+}
+
+test "plain keys and mismatched modifiers go to the DOM" {
+    assert shell_command(test_key('a', false, false, false), false) is .None
+    assert shell_command(test_key('t', false, false, false), false) is .None
+    assert shell_command(test_key('w', true, true, false), false) is .None
+    assert !shell_is_browser_shortcut(test_key('a', false, false, false), false)
+    assert shell_is_browser_shortcut(test_key('t', true, false, false), false)
+    assert shell_normalize_key(test_key('T', true, true, false)) == test_key('t', true, true, false)
+}
+
+test "new tab inserts after active and remembers url, title and scroll" {
+    let s = ShellState.new("https://a.test".clone(), "A".clone())
+    s = ShellState.set_tab_scroll(move s, 120)
+    s = ShellState.new_tab(move s, "https://b.test".clone(), "B".clone())
+    assert s.tabs.len() == 2 && s.active == 1
+    assert ShellState.active_tab(s).url == "https://b.test"
+    let first = s.tabs[0].clone()
+    assert first.url == "https://a.test" && first.title == "A" && first.scroll == 120
+    s = ShellState.select_tab(move s, 0)
+    s = ShellState.new_tab(move s, "https://c.test".clone(), "C".clone())
+    assert s.active == 1 && s.tabs.len() == 3
+    assert s.tabs[1].url == "https://c.test" && s.tabs[2].url == "https://b.test"
+    s = ShellState.set_tab_url(move s, "https://c2.test".clone(), "C2".clone())
+    assert ShellState.active_tab(s).title == "C2"
+    assert s.tabs[1].scroll == 0
+}
+
+test "close tab selects neighbor and reopen restores its original position" {
+    let s = ShellState.new("https://a.test".clone(), "A".clone())
+    s = ShellState.new_tab(move s, "https://b.test".clone(), "B".clone())
+    s = ShellState.new_tab(move s, "https://c.test".clone(), "C".clone())
+    s = ShellState.select_tab(move s, 0)
+    s = ShellState.close_tab(move s)
+    assert s.tabs.len() == 2 && s.active == 0
+    assert s.tabs[0].url == "https://b.test"
+    assert s.closed.len() == 1 && s.closed[0].index == 0
+    s = ShellState.reopen_tab(move s)
+    assert s.tabs.len() == 3 && s.active == 0
+    assert s.tabs[0].url == "https://a.test" && s.closed.len() == 0
+    // Closing the last tab selects the one on the left.
+    s = ShellState.select_tab(move s, 2)
+    s = ShellState.close_tab(move s)
+    assert s.active == 1 && s.tabs.len() == 2
+    s = ShellState.reopen_tab(move s)
+    assert s.active == 2 && s.tabs[2].url == "https://c.test"
+}
+
+test "close and reopen the last tab leaves no tabs until reopen" {
+    let s = ShellState.new("https://only.test".clone(), "Only".clone())
+    s = ShellState.close_tab(move s)
+    assert s.tabs.len() == 0 && s.active == 0 && s.closed.len() == 1
+    assert ShellState.active_tab(s).title == "Cruor"
+    s = ShellState.reopen_tab(move s)
+    assert s.tabs.len() == 1 && s.active == 0
+    assert ShellState.active_tab(s).url == "https://only.test"
+}
+
+test "next_tab and prev_tab wrap around" {
+    let s = ShellState.new("a".clone(), "A".clone())
+    s = ShellState.new_tab(move s, "b".clone(), "B".clone())
+    s = ShellState.new_tab(move s, "c".clone(), "C".clone())
+    assert s.active == 2
+    s = ShellState.next_tab(move s)
+    assert s.active == 0
+    s = ShellState.prev_tab(move s)
+    assert s.active == 2
+    s = ShellState.select_tab(move s, 99)
+    assert s.active == 2
+    // ShellState.empty() holds one blank tab, so cycling is a no-op.
+    let blank = ShellState.empty()
+    assert blank.tabs.len() == 1 && ShellState.active_index(blank) == 0
+    let n = ShellState.next_tab(move blank)
+    assert n.tabs.len() == 1 && n.active == 0
+    let p = ShellState.prev_tab(move n)
+    assert p.tabs.len() == 1 && p.active == 0
+}
+
+test "shell tab cap is 32 and closed tab cap is 32" {
+    // shortcut: at most 32 tabs, raise with P1.6 profile/tab persistence.
+    let s = ShellState.empty()
+    for i in 0..SHELL_MAX_TABS {
+        s = ShellState.new_tab(s.clone(), "https://t.test".clone(), "T".clone())
+    }
+    assert s.tabs.len() == SHELL_MAX_TABS && s.active == SHELL_MAX_TABS - 1
+    s = ShellState.new_tab(move s, "https://extra.test".clone(), "Extra".clone())
+    assert s.tabs.len() == SHELL_MAX_TABS
+    assert ShellState.active_tab(s).url == "https://t.test"
+    // shortcut: at most 32 closed tabs, raise with P1.6 session restore.
+    let c = ShellState.new("https://live.test".clone(), "Live".clone())
+    for i in 0..SHELL_MAX_CLOSED {
+        c.closed.push(ShellClosedTab {
+            tab: ShellTab { url: "https://old.test".clone(), title: "Old".clone(), scroll: 0 },
+            index: 0,
+        })
+    }
+    c = ShellState.close_tab(move c)
+    assert c.closed.len() == SHELL_MAX_CLOSED
+    assert c.closed[0].tab.url == "https://old.test"
+    assert c.closed[SHELL_MAX_CLOSED - 1].tab.url == "https://live.test"
+}
+
+test "shell_apply drives every command and reports recognized keys" {
+    let s = ShellState.new("https://a.test".clone(), "A".clone())
+    let r1 = shell_apply(move s, .NewTab)
+    assert r1.1
+    s = r1.0
+    assert s.tabs.len() == 2
+    let r2 = shell_apply(move s, .ZoomIn)
+    assert r2.1
+    s = r2.0
+    assert s.zoom > 1.0
+    let r3 = shell_apply(move s, .ToggleDark)
+    assert r3.1
+    s = r3.0
+    assert s.dark
+    let r4 = shell_apply(move s, .OpenFind)
+    assert r4.1
+    s = r4.0
+    assert s.find_open
+    let r5 = shell_apply(move s, .FindNext)
+    assert r5.1
+    s = r5.0
+    assert s.find_open
+    let r6 = shell_apply(move s, .CloseFind)
+    assert r6.1
+    s = r6.0
+    assert !s.find_open
+    let r7 = shell_apply(move s, .None)
+    assert !r7.1
+}
+
+test "shell zoom clamps to 0.5..3.0 in 0.1 steps" {
+    // shortcut: zoom clamped to 0.5..3.0 in 0.1 steps, raise with P2 zoom-aware layout.
+    let s = ShellState.empty()
+    assert s.zoom == 1.0
+    for i in 0..40 {
+        let next = ShellState.zoom_in(move s)
+        s = next
+    }
+    assert s.zoom == SHELL_ZOOM_MAX
+    for i in 0..60 {
+        let next = ShellState.zoom_out(move s)
+        s = next
+    }
+    assert s.zoom == SHELL_ZOOM_MIN
+    s = ShellState.zoom_in(move s)
+    assert s.zoom == 0.6
+    s = ShellState.zoom_reset(move s)
+    assert s.zoom == 1.0
+    s = ShellState.set_zoom(move s, std.f32.NAN)
+    assert s.zoom == 1.0
+    assert shell_zoom_label(1.0) == "100%"
+    assert shell_zoom_label(2.5) == "250%"
+    assert shell_zoom_label(99.0) == "300%"
+}
+
+test "shell_zoom_dim scales images and caps at 16384" {
+    // shortcut: zoom scales the displayed box, not the 1000px layout width;
+    // raise with zoom-aware layout in P2.
+    let (w, h) = shell_zoom_dim(1000, 600, 1.5)
+    assert w == 1500 && h == 900
+    let (cw, ch) = shell_zoom_dim(10000, 10000, 3.0)
+    assert cw == SHELL_MAX_ZOOM_DIM && ch == SHELL_MAX_ZOOM_DIM
+}
+
+test "find matches are ASCII case-insensitive and non-overlapping" {
+    // shortcut: ASCII case folding only, raise with Unicode case folding in P2.
+    let lines: Vec<str> = ["The Cat sat", "cat CAT"]
+    let found = shell_find_matches(lines.clone(), "CAT")
+    assert found.len() == 3
+    assert found[0].line == 0 && found[0].start == 4 && found[0].end == 7
+    assert found[1].line == 1 && found[1].start == 0 && found[1].end == 3
+    assert found[2].line == 1 && found[2].start == 4 && found[2].end == 7
+    assert shell_find_matches(lines.clone(), "aaa").len() == 0
+    assert shell_find_matches(lines, "").len() == 0
+}
+
+test "find caps at 500 matches" {
+    // shortcut: at most 500 matches, raise with DOM-range incremental find in P2.
+    let lines: Vec<str> = ["x x x x x x x x x x"]
+    let many: Vec<str> = []
+    for i in 0..100 { many.push(lines[0].clone()) }
+    let found = shell_find_matches(many, "x")
+    assert found.len() == SHELL_FIND_MAX_MATCHES
+}
+
+test "FindState next prev wrap and active match" {
+    let html = "<html><body><p>Alpha beta alpha</p><p>ALPHA</p><script>alpha</script></body></html>"
+    let f = FindState.from_html(html)
+    f = FindState.set_query(move f, "alpha".clone())
+    f = FindState.open(move f)
+    assert f.open && f.matches.len() == 3
+    assert FindState.status(f) == "1/3"
+    let first = FindState.active(f) ?? FindMatch { line: 99, start: 0, end: 0 }
+    assert first.line == 0 && FindState.line_text(f, first) == "Alpha"
+    f = FindState.next(move f)
+    assert f.index == 1 && FindState.status(f) == "2/3"
+    f = FindState.next(move f)
+    assert f.index == 2 && FindState.status(f) == "3/3"
+    f = FindState.next(move f)
+    assert f.index == 0 && FindState.status(f) == "1/3"
+    f = FindState.prev(move f)
+    assert f.index == 2 && FindState.status(f) == "3/3"
+    f = FindState.set_query(move f, "beta".clone())
+    assert f.matches.len() == 1 && f.index == 0
+    f = FindState.next(move f)
+    assert f.index == 0
+    f = FindState.prev(move f)
+    assert f.index == 0
+    f = FindState.set_query(move f, "missing".clone())
+    assert f.matches.len() == 0 && FindState.status(f) == "0/0"
+    assert FindState.active(f) is .None
+    f = FindState.close(move f)
+    assert !f.open
+}
+
+test "find query is capped at 256 bytes on a UTF-8 boundary" {
+    let long = std.text.repeat("a", SHELL_FIND_MAX_QUERY + 10u64)
+    assert shell_query_clamp(long).len() == SHELL_FIND_MAX_QUERY
+    let base = FindState.new()
+    let f = FindState.from_lines(move base, ["ééé".clone()])
+    let unicode = std.text.repeat("é", 200u64)
+    f = FindState.set_query(move f, unicode)
+    assert f.query.len() <= SHELL_FIND_MAX_QUERY && f.query.len() > 0
+}
+
+test "theme styles and zoom helpers return pure values" {
+    assert shell_theme(true) == ui.Theme.dark()
+    assert shell_theme(false) == ui.Theme.light()
+    let dark_root = shell_root_style(true)
+    let light_root = shell_root_style(false)
+    assert dark_root.bg != light_root.bg
+    assert dark_root.color != light_root.color
+    let dark_bar = shell_bar_style(true)
+    assert dark_bar.bg == .Some(ui.Theme.dark().surface)
+}
+
+test "key_from_ui and ui_key_for round-trip" {
+    let m = ui.Mods { ctrl: true, shift: true }
+    let k = key_from_ui(ui.KeyIn.Char { ch: 't' }, m)
+    assert k == ShellKey { code: .Char { ch: 't' }, ctrl: true, shift: true }
+    let (back, mods) = ui_key_for(k)
+    assert back == ui.KeyIn.Char { ch: 't' } && mods == m
+    assert key_from_ui(ui.KeyIn.Tab, ui.Mods {}).code == .Tab
+    assert key_from_ui(ui.KeyIn.Escape, ui.Mods {}).code == .Escape
+    assert key_from_ui(ui.KeyIn.Enter, ui.Mods {}).code == .Enter
+    assert key_from_ui(ui.KeyIn.Space, ui.Mods {}).code == .Other
+}
+
+test "shell key names and DOM keyboard event source" {
+    assert shell_key_name(ui.KeyIn.Enter) == "Enter"
+    assert shell_key_name(ui.KeyIn.Space) == " "
+    assert shell_key_name(ui.KeyIn.Left) == "ArrowLeft"
+    assert shell_key_name(ui.KeyIn.Down) == "ArrowDown"
+    assert shell_key_name(ui.KeyIn.F { n: 5u8 }) == "F5"
+    assert shell_key_name(ui.KeyIn.Char { ch: 'a' }) == "a"
+    assert shell_key_name(ui.KeyIn.Hotkey { id: 1u32 }) == ""
+    // DOM keyboard payload uses the same document.dispatchEvent bridge as
+    // agent_steps.blood:232; shell_handle_key delivers it to ScriptHost.
+    let down = shell_dom_key_event("keydown", ui.KeyIn.Char { ch: 'a' }, ui.Mods { ctrl: true, shift: true })
+    assert down.contains("\"keydown\"") && down.contains("\"a\"")
+    assert down.contains("ctrlKey: true") && down.contains("shiftKey: true")
+    assert down.contains("document.dispatchEvent")
+    let up = shell_dom_key_event("keyup", ui.KeyIn.Enter, ui.Mods {})
+    assert up.contains("\"keyup\"") && up.contains("\"Enter\"")
+    assert shell_dom_key_event("invalid", ui.KeyIn.Enter, ui.Mods {}) == ""
+}
+
+test "State without shell state reports find closed" {
+    let s = State.empty()
+    assert s.shell is .None
+    assert !State.shell_find_open(s)
+    let sh = ShellState.empty()
+    s.shell = Option.Some(ShellState.open_find(move sh))
+    assert State.shell_find_open(s)
+}
+
+// --- P1.5 follow-up: live shell activation -------------------------------
+
+fn shell_test_state(s: State) -> ShellState {
+    match s.shell {
+        .Some(sh) => sh.clone(),
+        .None => ShellState.empty(),
+    }
+}
+
+fn shell_test_node_by_id(d: Dom, id: str) -> u64 {
+    for i in 0..d.len() {
+        if d.kind(i) == .Element && d.attr(i, "id") == .Some(id.clone()) { return i }
+    }
+    0
+}
+
+fn shell_test_host(s: State) -> ScriptHost {
+    match s.script_host {
+        .Some(x) => x.clone(),
+        .None => ScriptHost.from_html("<html><body></body></html>", 0),
+    }
+}
+
+test "new tab defaults to about:blank and activate switches the viewport" {
+    let sh = ShellState.new("https://a.test".clone(), "A".clone())
+    sh = ShellState.set_tab_url(move sh, "https://a.test".clone(), "A".clone())
+    let (next, handled) = shell_apply(move sh, .NewTab)
+    assert handled
+    assert next.tabs.len() == 2 && next.active == 1
+    assert next.tabs[0].url == "https://a.test"
+    assert next.tabs[1].url == SHELL_BLANK_URL && next.tabs[1].title == "Cruor"
+
+    let s = State.empty()
+    s.url = "https://a.test".clone()
+    s.title = "A".clone()
+    s.shell = Option.Some(ShellState.new(s.url.clone(), s.title.clone()))
+    assert shell_run_command(mut s, .NewTab)
+    assert s.url == SHELL_BLANK_URL && s.status == "new tab"
+    assert s.script_host is .None
+    assert shell_test_state(s).active == 1
+    assert shell_run_command(mut s, .CloseTab)
+    let sh = shell_test_state(s)
+    assert sh.tabs.len() == 1 && sh.active == 0
+    assert sh.closed.len() == 1 && sh.closed[0].tab.url == SHELL_BLANK_URL
+    let pending = s.pending.clone()
+    assert pending == .Some("https://a.test")
+    assert shell_run_command(mut s, .ReopenTab)
+    assert shell_test_state(s).active == 1
+    assert shell_run_command(mut s, .NextTab)
+    assert shell_test_state(s).active == 0
+}
+
+test "shell_sync_tab saves url title and scroll of the active tab" {
+    let s = State.empty()
+    s.url = "https://a.test".clone()
+    s.title = "A".clone()
+    s.scroll = 250
+    s.shell = Option.Some(ShellState.new(s.url.clone(), s.title.clone()))
+    shell_sync_tab(mut s)
+    let sh = shell_test_state(s)
+    assert sh.tabs[0].url == "https://a.test" && sh.tabs[0].title == "A"
+    assert sh.tabs[0].scroll == 250
+    s.url = "https://b.test".clone()
+    s.title = "B".clone()
+    s.scroll = 0
+    shell_sync_tab(mut s)
+    assert shell_test_state(s).tabs[0].url == "https://b.test"
+}
+
+test "shell commands apply zoom dark and tab selection" {
+    let s = State.empty()
+    s.url = "https://a.test".clone()
+    s.title = "A".clone()
+    s.shell = Option.Some(ShellState.new(s.url.clone(), s.title.clone()))
+    assert shell_run_command(mut s, .ZoomIn)
+    assert shell_test_state(s).zoom == 1.1
+    assert shell_run_command(mut s, .ToggleDark)
+    assert shell_test_state(s).dark
+    let base = ShellState.new("https://a.test".clone(), "A".clone())
+    let sh = ShellState.new_tab(move base, SHELL_BLANK_URL.clone(), "Cruor".clone())
+    s.shell = Option.Some(sh)
+    shell_select_tab(mut s, 0)
+    assert shell_test_state(s).active == 0
+    let pending = s.pending.clone()
+    assert pending == .Some("https://a.test")
+    // shortcut: per-tab history is not kept; switching to about:blank resets
+    // the shared history (raise with P1.6 session restore).
+    shell_select_tab(mut s, 1)
+    assert shell_test_state(s).active == 1
+    assert s.history.entries.len() == 0
+}
+
+test "find is computed from the live DOM and wraps through shell commands" {
+    let html = "<html><body><p>Alpha beta alpha</p><script>var x = 'alpha';</script></body></html>"
+    let s = State.empty()
+    s.script_host = Option.Some(ScriptHost.from_html(html, 0))
+    s.shell = Option.Some(ShellState.new("https://a.test".clone(), "A".clone()))
+    shell_set_find(mut s, "alpha".clone())
+    assert shell_run_command(mut s, .OpenFind)
+    let sh = shell_test_state(s)
+    assert sh.find_open && sh.find_matches.len() == 2 && sh.find_status == "1/2"
+    assert ShellState.active_find_text(sh) == "Alpha"
+    assert shell_run_command(mut s, .FindNext)
+    let sh = shell_test_state(s)
+    assert sh.find_index == 1 && sh.find_status == "2/2"
+    assert ShellState.active_find_text(sh) == "alpha"
+    assert shell_run_command(mut s, .FindNext)
+    assert shell_test_state(s).find_index == 0
+    assert shell_run_command(mut s, .FindPrev)
+    assert shell_test_state(s).find_index == 1
+    assert shell_run_command(mut s, .CloseFind)
+    assert !shell_test_state(s).find_open
+}
+
+test "shell_handle_key dispatches DOM keydown keypress and keyup" {
+    let html = "<html><body><p id=\"out\">x</p><script>document.addEventListener('keydown', function (e) { document.getElementById('out').setAttribute('key', e.key); }); document.addEventListener('keyup', function (e) { document.getElementById('out').setAttribute('up', e.key); });</script></body></html>"
+    let s = State.empty()
+    s.script_host = Option.Some(ScriptHost.from_html(html, 0))
+    s.shell = Option.Some(ShellState.new("https://a.test".clone(), "A".clone()))
+    // 'k' with no modifiers is not a shell binding: it reaches the DOM.
+    shell_handle_key(mut s, ui.KeyIn.Char { ch: 'k' }, ui.Mods { ctrl: true }, false)
+    let sh = shell_test_host(s)
+    let node = shell_test_node_by_id(sh.ix.dom.clone(), "out".clone())
+    assert sh.ix.dom.attr(node, "key") == .Some("k")
+    shell_handle_key(mut s, ui.KeyIn.Char { ch: 'k' }, ui.Mods {}, true)
+    let sh = shell_test_host(s)
+    let node = shell_test_node_by_id(sh.ix.dom.clone(), "out".clone())
+    assert sh.ix.dom.attr(node, "up") == .Some("k")
+    let js = shell_dom_key_event("keydown", ui.KeyIn.Char { ch: 'k' }, ui.Mods { ctrl: true })
+    assert js.contains("\"keypress\"") == false && js.contains("ctrlKey: true")
+}
+
+test "shell_key_reply routes key down/up and ignores auto-repeat" {
+    // shortcut: auto-repeat keydowns are ignored, raise with a window-level
+    // key hook in P1.6.
+    let down = shell_key_reply(shell_test_input(.Key { key: ui.KeyIn.Char { ch: 'a' }, repeat: false }))
+    assert !(down is .Pass)
+    let up = shell_key_reply(shell_test_input(.KeyUp { key: ui.KeyIn.Char { ch: 'a' } }))
+    assert !(up is .Pass)
+    let repeat = shell_key_reply(shell_test_input(.Key { key: ui.KeyIn.Char { ch: 'a' }, repeat: true }))
+    assert repeat is .Pass
+    let other = shell_key_reply(shell_test_input(.Move))
+    assert other is .Pass
+}
+
+fn shell_test_input(move kind: ui.InputKind) -> ui.InputEvent {
+    ui.InputEvent {
+        kind,
+        x: 0.0, y: 0.0, rect: ui.Rect.zero(), mods: ui.Mods {}, time_ns: 0,
+    }
+}

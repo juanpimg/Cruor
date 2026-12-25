@@ -1,0 +1,257 @@
+namespace cruor
+
+// Pure/deterministic tests for agent_mcp.blood (JSON-RPC 2.0 + MCP NDJSON).
+// All dispatch calls use in-memory stubs (MemFs, fixed clock, stub HTTP), so
+// no host filesystem, network or real stdio is touched.
+
+const MCP_FIXTURE: str = "<html><body><h1 id=\"title\">Todos</h1><input id=\"new\" value=\"\"><button id=\"add\">Add</button><p id=\"out\"></p><script>var clicks = 0; document.getElementById('add').addEventListener('click', function () { document.getElementById('out').textContent = document.getElementById('new').getAttribute('value'); clicks = clicks + 1; });</script></body></html>"
+
+fn mcp_dispatch_call(move srv: McpServer, line: str) -> (McpServer, str) {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        mcp_dispatch(move srv, line)
+    }
+}
+
+fn mcp_call_line(line: str) -> str {
+    let (_srv, resp) = mcp_dispatch_call(McpServer.new(State.empty()), line)
+    resp
+}
+
+fn mcp_error_code(resp: str) -> f64 {
+    match json_parse(resp) {
+        .Some(v) => match json_get(v, "error") {
+            .Some(e) => match json_get(e, "code") {
+                .Some(JsonVal.Num(n)) => n,
+                _ => 0.0,
+            },
+            _ => 0.0,
+        },
+        _ => 0.0,
+    }
+}
+
+fn mcp_result_of(resp: str) -> Option<JsonVal> {
+    match json_parse(resp) {
+        .Some(v) => json_get(v, "result"),
+        _ => Option.None,
+    }
+}
+
+fn mcp_text_field(resp: str) -> str {
+    match mcp_result_of(resp) {
+        .Some(r) => match json_get(r, "content") {
+            .Some(JsonVal.Arr(items)) => {
+                if items.len() > 0 {
+                    match json_get(items[0].clone(), "text") {
+                        .Some(JsonVal.Str(s)) => s,
+                        _ => "",
+                    }
+                } else { "" }
+            }
+            _ => "",
+        },
+        _ => "",
+    }
+}
+
+fn mcp_png_data(resp: str) -> str {
+    match mcp_result_of(resp) {
+        .Some(r) => match json_get(r, "content") {
+            .Some(JsonVal.Arr(items)) => {
+                let out = ""
+                for item in items {
+                    match json_get(item, "data") {
+                        .Some(JsonVal.Str(d)) => out = d,
+                        _ => {},
+                    }
+                }
+                out
+            }
+            _ => "",
+        },
+        _ => "",
+    }
+}
+
+fn mcp_test_server(html: str, with_pixels: bool) -> McpServer {
+    let sh = ScriptHost.from_html(html, 0)
+    let d = sh.ix.dom.clone()
+    let snap = snapshot_dom(d, Snapshot.new())
+    let st = State.empty()
+    let st = if with_pixels {
+        let buf = std.bytes.Bytes.new()
+        for _ in 0..16 { buf.push_byte(255u8) }
+        let with_px = State {
+            width: 2, height: 2, pixels: std.bytes.Bytes.into_vec(move buf),
+            ..st
+        }
+        with_px
+    } else { st }
+    McpServer {
+        sess: AgentSession {
+            st, host: Option.Some(sh), snap: snap.clone(), prev: snap,
+            now_ms: 0, failed: false,
+        },
+        initialized: true,
+    }
+}
+
+test "MCP initialize returns protocolVersion, capabilities.tools and cruor serverInfo" {
+    let line = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2025-06-18\",\"capabilities\":{},\"clientInfo\":{\"name\":\"probe\",\"version\":\"1\"}}}"
+    let resp = mcp_call_line(line)
+    assert resp.starts_with("{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{")
+    match mcp_result_of(resp) {
+        .Some(r) => {
+            match json_get(r.clone(), "protocolVersion") {
+                .Some(JsonVal.Str(v)) => assert v == "2025-06-18",
+                _ => assert false,
+            }
+            match json_get(r.clone(), "capabilities") {
+                .Some(c) => assert json_get(c, "tools").is_some(),
+                _ => assert false,
+            }
+            match json_get(r, "serverInfo") {
+                .Some(info) => match json_get(info, "name") {
+                    .Some(JsonVal.Str(name)) => assert name == "cruor",
+                    _ => assert false,
+                },
+                _ => assert false,
+            }
+        }
+        _ => assert false,
+    }
+}
+
+test "MCP tools/list exposes exactly four tools with input schemas" {
+    let resp = mcp_call_line("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/list\"}")
+    match mcp_result_of(resp) {
+        .Some(r) => match json_get(r, "tools") {
+            .Some(JsonVal.Arr(items)) => {
+                assert items.len() == 4
+                let names: Vec<str> = []
+                for t in items {
+                    match json_get(t.clone(), "name") {
+                        .Some(JsonVal.Str(n)) => names.push(n),
+                        _ => assert false,
+                    }
+                    assert json_get(t, "inputSchema").is_some()
+                }
+                assert names[0] == "open" && names[1] == "do"
+                assert names[2] == "look" && names[3] == "eval"
+            }
+            _ => assert false,
+        },
+        _ => assert false,
+    }
+}
+
+test "MCP tools/call rejects unknown tool with -32602 invalid params" {
+    let resp = mcp_call_line("{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{\"name\":\"nope\",\"arguments\":{}}}")
+    assert mcp_error_code(resp) == -32602.0
+    let bad_args = mcp_call_line("{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"tools/call\",\"params\":{\"name\":\"open\",\"arguments\":{\"url\":7}}}")
+    assert mcp_error_code(bad_args) == -32602.0
+}
+
+test "MCP malformed JSON returns -32700 parse error with null id" {
+    let resp = mcp_call_line("{not json")
+    assert mcp_error_code(resp) == -32700.0
+    assert resp.contains("\"id\":null")
+    let trailing = mcp_call_line("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"ping\"} extra")
+    assert mcp_error_code(trailing) == -32700.0
+}
+
+test "MCP ping returns empty result and echoes string id" {
+    let resp = mcp_call_line("{\"jsonrpc\":\"2.0\",\"id\":\"req-\\\"1\",\"method\":\"ping\"}")
+    assert resp.contains("\"id\":\"req-\\\"1\"")
+    match mcp_result_of(resp) {
+        .Some(JsonVal.Obj(pairs)) => assert pairs.len() == 0,
+        _ => assert false,
+    }
+}
+
+test "MCP notification with no id produces no response" {
+    let (_srv, init) = mcp_dispatch_call(McpServer.new(State.empty()),
+        "{\"jsonrpc\":\"2.0\",\"method\":\"initialize\",\"params\":{}}")
+    assert init == ""
+    let (srv, note) = mcp_dispatch_call(McpServer.new(State.empty()),
+        "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}")
+    assert note == ""
+    assert !srv.initialized
+    let unknown = mcp_dispatch_call(McpServer.new(State.empty()),
+        "{\"jsonrpc\":\"2.0\",\"method\":\"does/not/exist\"}")
+    assert unknown.1 == ""
+    let bad = mcp_dispatch_call(McpServer.new(State.empty()), "{\"jsonrpc\":\"1.0\",\"method\":\"ping\"}")
+    assert bad.1 == ""
+}
+
+test "MCP unknown method returns -32601 and invalid request returns -32600" {
+    assert mcp_error_code(mcp_call_line("{\"jsonrpc\":\"2.0\",\"id\":9,\"method\":\"browser/click\"}")) == -32601.0
+    assert mcp_error_code(mcp_call_line("{\"jsonrpc\":\"1.0\",\"id\":9,\"method\":\"ping\"}")) == -32600.0
+    assert mcp_error_code(mcp_call_line("[1,2,3]")) == -32600.0
+}
+
+test "MCP JSON string quoting escapes RFC 8259 specials and base64 pads correctly" {
+    assert agent_json_quote("a\"b\\c\nd\re\tf") == "\"a\\\"b\\\\c\\nd\\re\\tf\""
+    assert agent_json_quote("\u{0001}café") == "\"\\u0001café\""
+    assert mcp_json_write(JsonVal.Str("a\"b")) == "\"a\\\"b\""
+    assert mcp_json_write(JsonVal.Bool(true)) == "true"
+    assert mcp_json_write(JsonVal.Null) == "null"
+    assert mcp_base64(b"") == ""
+    assert mcp_base64(b"f") == "Zg=="
+    assert mcp_base64(b"fo") == "Zm8="
+    assert mcp_base64(b"foo") == "Zm9v"
+}
+
+test "MCP looks and evaluates against a fixture DOM with one persistent session" {
+    let srv = mcp_test_server(MCP_FIXTURE, true)
+    let (srv, init) = mcp_dispatch_call(move srv,
+        "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\"}")
+    assert init.contains("\"protocolVersion\":\"2025-06-18\"")
+    assert srv.initialized
+    let (srv, r1) = mcp_dispatch_call(move srv,
+        "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"eval\",\"arguments\":{\"expression\":\"var x = 40\"}}}")
+    assert r1.contains("\"isError\":false")
+    let (srv, r2) = mcp_dispatch_call(move srv,
+        "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{\"name\":\"eval\",\"arguments\":{\"expression\":\"x + 2\"}}}")
+    assert r2.contains("\"text\":\"42\"")
+    let (_srv, look) = mcp_dispatch_call(move srv,
+        "{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"tools/call\",\"params\":{\"name\":\"look\",\"arguments\":{}}}")
+    assert look.contains("\"type\":\"image\",\"mimeType\":\"image/png\"")
+    assert look.contains("iVBORw0KGgo")
+    assert mcp_text_field(look).contains("heading 1 \"Todos\"")
+}
+
+test "MCP do runs step sequences and stops on a failing step" {
+    let srv = mcp_test_server(MCP_FIXTURE, false)
+    let (srv, ok) = mcp_dispatch_call(move srv,
+        "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"do\",\"arguments\":{\"sequence\":\"fill #new Ada then click #add\"}}}")
+    assert ok.contains("\"isError\":false")
+    let (_srv, bad) = mcp_dispatch_call(move srv,
+        "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"do\",\"arguments\":{\"sequence\":\"click #missing\"}}}")
+    assert bad.contains("\"isError\":true")
+    assert bad.contains("target not found")
+}
+
+test "MCP shortcut limits are observable" {
+    // shortcut: `do.sequence` splits on whitespace, so a value with spaces
+    // becomes a stray token; use `do.argv` for such values (lexer later).
+    let srv = mcp_test_server(MCP_FIXTURE, false)
+    let (srv, seq) = mcp_dispatch_call(move srv,
+        "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"do\",\"arguments\":{\"sequence\":\"fill #new Ada Lovelace\"}}}")
+    assert mcp_error_code(seq) == -32602.0
+    let (_srv, argv) = mcp_dispatch_call(move srv,
+        "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"do\",\"arguments\":{\"argv\":[\"fill\",\"#new\",\"Ada Lovelace\"]}}}")
+    assert argv.contains("\"isError\":false")
+    // shortcut: `look` PNG encodes last navigation paint, so a DOM mutation
+    // from `do`/`eval` leaves the image bytes unchanged; repaint-on-step later.
+    let srv = mcp_test_server(MCP_FIXTURE, true)
+    let (srv, before) = mcp_dispatch_call(move srv,
+        "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{\"name\":\"look\",\"arguments\":{}}}")
+    let (srv, _edited) = mcp_dispatch_call(move srv,
+        "{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"tools/call\",\"params\":{\"name\":\"do\",\"arguments\":{\"sequence\":\"fill #new changed\"}}}")
+    let (_srv, after) = mcp_dispatch_call(move srv,
+        "{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"tools/call\",\"params\":{\"name\":\"look\",\"arguments\":{}}}")
+    assert mcp_png_data(before).starts_with("iVBORw0KGgo")
+    assert mcp_png_data(before) == mcp_png_data(after)
+    assert mcp_text_field(after).contains("value=\"changed\"")
+}

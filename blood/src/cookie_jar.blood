@@ -9,8 +9,10 @@ namespace cruor
 // Caps are enforced on insertion: JAR_MAX_PER_HOST, JAR_MAX_BYTES and
 // JAR_MAX_COOKIES; expired cookies are purged whenever possible.
 // SameSite is stored on every JarCookie (Lax default) and set by
-// apply_set_cookies; see `header_for` for the current request-context
-// limitation and `JarCookie.allows_request` for the pure decision helper.
+// apply_set_cookie_headers; see `header_for` for the current request-context
+// limitation and `JarCookie.allows_request` / `header_for_context` for the
+// SameSite-aware decision helpers. Redirect hops are recorded as `CookieHop`
+// so every Set-Cookie is applied with the URL of the hop that sent it.
 
 pub const JAR_MAX_COOKIES: u64 = 180
 pub const JAR_MAX_PER_HOST: u64 = 50
@@ -32,6 +34,8 @@ pub struct JarCookie {
     /// RFC 6265bis §5.4.7: "Lax" (absent/invalid default), "Strict" or "None".
     /// Defaults to Lax so existing struct literals stay valid.
     pub same_site: str = "Lax",
+    /// RFC 6265bis §5.7 host-only-flag: true when no Domain attribute was set.
+    pub host_only: bool = false,
 }
 
 pub struct CookieJar {
@@ -57,6 +61,13 @@ pub fn jar_domain_match(host: str, domain: str) -> bool {
     if h == d { return true }
     // Reuse the IP-aware suffix rule of the pure cookie layer.
     cookie_domain_match(h, d)
+}
+
+/// Domain check for one stored cookie (RFC 6265bis §5.7 host-only-flag).
+fn jar_cookie_domain_match(host: str, c: JarCookie) -> bool {
+    if !c.host_only { return jar_domain_match(host, c.domain) }
+    let h = jar_normalize(host.clone())
+    h.len() > 0 && h == jar_normalize(c.domain.clone())
 }
 
 /// Whether a request path matches a cookie path (RFC 6265 §5.1.4).
@@ -112,17 +123,15 @@ pub fn JarCookie.allows_request(c: JarCookie, cross_site: bool, top_level: bool,
 /// cookies on a non-https request. Entries are ordered by descending path
 /// length (RFC 6265 §5.4 step 2); ties keep jar order.
 ///
-/// shortcut: no same-site / navigation context reaches `header_for`, so every
-/// request is currently treated as top-level same-site; Lax and Strict cookies
-/// are therefore both sent on cross-site subresources. SameSite=None cookies
-/// already require Secure at parse time and so cannot leak over http. Full
-/// SameSite filtering needs the request's site-for-cookies and HTTP method in
-/// the callers (`main.blood`, `ui.blood`) and is deferred to a later WP.
+/// shortcut: no same-site / navigation context reaches `header_for`, so all
+/// requests are treated as top-level same-site; nav uses `header_for_context`.
+/// SameSite=None requires Secure at parse time. Wiring `main.blood`/`ui.blood`
+/// to pass their request context is a later WP.
 pub fn CookieJar.header_for(jar: CookieJar, host: str, path: str, secure: bool, now: u64) -> str {
     let matched: Vec<(u64, u64, str)> = []
     for i in 0..jar.cookies.len() {
         let c = jar.cookies[i]
-        if !jar_domain_match(host.clone(), c.domain.clone()) { continue }
+        if !jar_cookie_domain_match(host.clone(), c.clone()) { continue }
         if !jar_path_match(path.clone(), c.path.clone()) { continue }
         if c.secure && !secure { continue }
         if jar_is_expired_at(c.clone(), now) { continue }
@@ -134,6 +143,96 @@ pub fn CookieJar.header_for(jar: CookieJar, host: str, path: str, secure: bool, 
         parts.push(entry.2.clone())
     }
     std.text.join(parts, "; ")
+}
+
+/// One redirect hop's `Set-Cookie` header values and the URL that produced
+/// them. RFC 6265bis §5.4/§5.5: storage attributes (default Domain, default
+/// Path, Secure scheme) come from this hop's URL, not the final URL.
+pub struct CookieHop {
+    pub url: str,
+    pub headers: Vec<str>,
+}
+
+/// Registrable "site-for-cookies" of an http(s) URL (RFC 6265bis §5.2.3),
+/// approximated with the bounded vendored PSL from `cookie.blood`.
+///
+/// shortcut: bounded exact-match PSL (no wildcard/exception/IDN rules); raise
+/// with the full PSL when a site-for-cookies decision needs those suffixes.
+pub fn cookie_site_for_url(url: str) -> str {
+    let host = cookie_host_from_url(url)
+    if host.len() == 0 || cookie_is_ip(host) || cookie_is_public_suffix(host) { return host }
+    let dots: Vec<u64> = []
+    let i = 0
+    while i < host.len() {
+        if host.byte(i) == 46 { dots.push(i) }
+        i += 1
+    }
+    if dots.len() == 0 { return host }
+    let best = dots.len() - 1
+    for k in 0..dots.len() {
+        if cookie_is_public_suffix(host[dots[k] + 1..host.len()].clone()) { best = k }
+    }
+    if best == 0 { return host }
+    host[dots[best - 1] + 1..host.len()].clone()
+}
+
+/// `header_for` with an explicit RFC 6265bis §5.8.3 SameSite navigation
+/// context (`cross_site` vs the initiating site, `top_level`, `safe_method`).
+pub fn CookieJar.header_for_context(
+    jar: CookieJar, host: str, path: str, secure: bool, now: u64,
+    cross_site: bool, top_level: bool, safe_method: bool,
+) -> str {
+    let eligible: Vec<JarCookie> = []
+    for i in 0..jar.cookies.len() {
+        let c = jar.cookies[i]
+        if c.allows_request(cross_site, top_level, safe_method) { eligible.push(c.clone()) }
+    }
+    CookieJar.header_for(CookieJar { cookies: eligible }, host, path, secure, now)
+}
+
+/// `header_for_context` deriving host, path and secure scheme from `url`.
+/// Nav issues top-level safe GET (RFC 6265bis §5.8.3): Lax rides along,
+/// Strict is withheld cross-site.
+pub fn CookieJar.header_for_url(jar: CookieJar, url: str, now: u64, cross_site: bool) -> str {
+    CookieJar.header_for_context(jar.clone(), cookie_host_from_url(url.clone()),
+        cookie_path_from_url(url.clone()), cookie_secure_from_url(url.clone()),
+        now, cross_site, true, true)
+}
+
+/// Seeds `jar` with the pairs of an explicit `Cookie` header for `url` so a
+/// redirect loop can track them hop by hop; attributes are unknown, so entries
+/// are host-only to `url` and conservatively SameSite=Strict.
+/// shortcut: seeded cookies never follow parent domains or Lax cross-site
+/// top-level redirects; raise when nav receives the `CookieJar` directly.
+pub fn nav_seed_cookie_header(jar: CookieJar, cookie: str, url: str) -> CookieJar {
+    let host = cookie_host_from_url(url)
+    if host.len() == 0 { return jar.clone() }
+    // RFC 6265 §5.1.4 default-path for the request URL.
+    let path = cookie_default_path(cookie_path_from_url(url))
+    let out = jar.clone()
+    for c in cookie_parse_header(cookie) {
+        out = CookieJar.store(out, JarCookie { name: c.name.clone(), value: c.value.clone(),
+            domain: host.clone(), path: path.clone(), secure: false, http_only: false,
+            expires_at: 0, same_site: COOKIE_SAMESITE_STRICT, host_only: true })
+    }
+    out
+}
+
+/// Sets or strips `Cookie` (and Authorization/Proxy-Authorization on a
+/// cross-origin hop) on `req` using `jar`; returns `req` and the cookie value.
+pub fn CookieJar.headers_for_request(
+    jar: CookieJar, req: http.ClientRequest, now: u64, cross_site: bool,
+) -> (http.ClientRequest, str) {
+    let value = CookieJar.header_for_url(jar, req.url.clone(), now, cross_site)
+    let h = req.headers.clone()
+    h.remove("Cookie")
+    if cross_site { h.remove("Authorization"); h.remove("Proxy-Authorization") }
+    if value.len() > 0 {
+        let _ = try { h.set("Cookie", value.clone())? } catch { _ => {} }
+    }
+    let out = http.ClientRequest { method: req.method, url: req.url.clone(), headers: h,
+        body: req.body.clone(), timeout: req.timeout, max_response_bytes: req.max_response_bytes }
+    (out, value)
 }
 
 // Stable selection sort: longest cookie path first (RFC 6265 §5.4 step 2).
@@ -304,21 +403,31 @@ pub fn cookie_expires_from_header(header: str) -> Option<u64> {
     .None
 }
 
-/// Applies all `Set-Cookie` headers to the jar. The default path comes from
-/// the request URL when a header has no Path attribute. Max-Age wins over
-/// Expires when both are present (RFC 6265 §5.3); an expired cookie deletes
-/// the matching entry via `CookieJar.store_at`. SameSite, __Host- and
-/// __Secure- are enforced by `cookie_parse_set_cookie` (RFC 6265bis).
+/// Applies all `Set-Cookie` headers to the jar using `resp_url` as the request
+/// URL. Delegates to `apply_set_cookie_headers` so the Secure scheme check of
+/// RFC 6265bis §5.7 applies to direct responses as well as redirect hops.
 pub fn apply_set_cookies(jar: CookieJar, headers: Vec<str>, resp_url: str, now: u64) -> CookieJar {
+    apply_set_cookie_headers(jar, headers, resp_url, now)
+}
+
+/// Applies one redirect hop's `Set-Cookie` headers with that hop's URL.
+/// The URL supplies the host, default path and secure scheme (RFC 6265bis
+/// §5.4/§5.5/§5.7); absent/empty Domain yields a host-only cookie, and `Secure`
+/// over http is ignored. Max-Age wins over Expires (RFC 6265 §5.3).
+pub fn apply_set_cookie_headers(jar: CookieJar, headers: Vec<str>, hop_url: str, now: u64) -> CookieJar {
     let out = jar.clone()
-    let host = cookie_host_from_url(resp_url.clone())
+    let host = cookie_host_from_url(hop_url.clone())
     if host.len() == 0 { return out }
-    let req_path = cookie_path_from_url(resp_url.clone())
+    let secure = cookie_secure_from_url(hop_url.clone())
+    let req_path = cookie_path_from_url(hop_url.clone())
     for raw in nav_header_lines(headers) {
         let line = raw.trim().clone()
         if line.len() == 0 { continue }
         match cookie_parse_set_cookie(line.clone(), host.clone()) {
             .Some(c) => {
+                // RFC 6265bis §5.7 (Storage Model): a Secure cookie can only be
+                // stored from a secure-protocol request.
+                if c.secure && !secure { continue }
                 let path = set_cookie_path(line.clone(), c.path.clone(), req_path.clone())
                 let expires: u64 = if c.max_age == Cookie.SESSION_MAX_AGE {
                     match cookie_expires_from_header(line.clone()) {
@@ -337,7 +446,7 @@ pub fn apply_set_cookies(jar: CookieJar, headers: Vec<str>, resp_url: str, now: 
                     name: c.name.clone(),
                     value: c.value.clone(),
                     domain: c.domain.clone(),
-                    path: cruor_css.own(path.clone()),
+                    path: cruor_css.own(path.clone()), host_only: !set_cookie_has_domain(line.clone()),
                     secure: c.secure,
                     http_only: c.http_only,
                     expires_at: expires,
@@ -349,6 +458,29 @@ pub fn apply_set_cookies(jar: CookieJar, headers: Vec<str>, resp_url: str, now: 
         }
     }
     out
+}
+
+/// Applies every hop's `Set-Cookie` headers in order, so a later hop can
+/// overwrite or delete a cookie set by an earlier one (RFC 6265bis §5.4/§5.7).
+pub fn CookieJar.apply_cookie_hops(jar: CookieJar, hops: Vec<CookieHop>, now: u64) -> CookieJar {
+    let out = jar.clone()
+    for hop in hops {
+        out = apply_set_cookie_headers(out.clone(), hop.headers.clone(), hop.url.clone(), now)
+    }
+    out
+}
+
+/// Whether a non-empty `Domain` attribute is present (RFC 6265bis §5.7).
+fn set_cookie_has_domain(header: str) -> bool {
+    let semi = header.find(";") ?? header.len()
+    if semi >= header.len() { return false }
+    let attrs = header[semi + 1..header.len()].clone()
+    for part in attrs.split(";") {
+        let p = part.trim().clone()
+        if p.len() >= 7 && std.text.eq_ignore_ascii_case(p[0..7], "domain=")
+            && p[7..p.len()].trim().len() > 0 { return true }
+    }
+    false
 }
 
 fn set_cookie_path(header: str, parsed_path: str, req_path: str) -> str {
