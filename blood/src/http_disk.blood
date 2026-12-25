@@ -12,10 +12,12 @@ namespace cruor
 //   jar:   name_hex \t value_hex \t domain_hex \t path_hex
 //          \t secure(0|1) \t http_only(0|1) \t expires_at_hex
 //
-// Security (W1, audit R2 #16): paths are anchored to `$HOME/.cruor-data` when
-// Env is available (falling back to the CWD-relative `.cruor-data`), symlinks
-// on the data directory are rejected via lstat, and reads are size-capped at
-// 8 MiB. Both files are bounded by DISK_MAX_BYTES on write.
+// Security (W1, audit R2 #16; P0.3): paths are anchored to `$HOME/.cruor-data`
+// when Env is available (falling back to the CWD-relative `.cruor-data`),
+// symlinks on the data directory are rejected via lstat, and reads are
+// size-capped at 8 MiB. Both files are bounded by DISK_MAX_BYTES on write.
+// The remote subresource cache (`remote.blood`) lives in the `<app-data>/remote`
+// subtree so untrusted document directories are never written to.
 //
 // LIMITATION: `std.sys.Fs` has no `rename` or `remove` operation (verified by
 // grep across src/), so an atomic temp-file + rename write is not expressible
@@ -35,17 +37,25 @@ pub fn disk_app_dir() -> str {
     ".cruor-data".clone()
 }
 
-/// Anchors persistent state to the user's home directory (`$HOME/.cruor-data`)
-/// so session cookies planted in an arbitrary CWD cannot be picked up.
-/// Falls back to the CWD-relative `.cruor-data` when Env is unavailable.
-pub fn disk_user_app_dir() -> str needs { std.sys.Env } {
-    let home = (std.sys.Env.var("HOME") ?? "").trim().clone()
-    let dir = if home.len() > 0 && home.len() <= 128 && home.starts_with("/") {
-        cruor.join_path(home, disk_app_dir())
+/// Pure counterpart of `disk_user_app_dir`: app data root for a given `home`.
+/// Validates that the home path is a safe absolute directory before anchoring
+/// to `<home>/.cruor-data`; otherwise falls back to the CWD-relative
+/// `.cruor-data`. Shared by the remote subresource cache (P0.3).
+pub fn disk_user_app_dir_from(home: str) -> str {
+    let h = home.trim().clone()
+    let dir = if h.len() > 0 && h.len() <= 128 && h.starts_with("/") {
+        cruor.join_path(h, disk_app_dir())
     } else {
         ""
     }
     if disk_safe_abs_dir(dir.clone()) { dir } else { disk_app_dir() }
+}
+
+/// Anchors persistent state to the user's home directory (`$HOME/.cruor-data`)
+/// so session cookies planted in an arbitrary CWD cannot be picked up.
+/// Falls back to the CWD-relative `.cruor-data` when Env is unavailable.
+pub fn disk_user_app_dir() -> str needs { std.sys.Env } {
+    disk_user_app_dir_from(std.sys.Env.var("HOME") ?? "")
 }
 
 /// Whether `dir` is a safe absolute path with no `..` segments, backslashes or
@@ -82,7 +92,10 @@ pub fn disk_safe_dir(dir: str) -> str {
     t
 }
 
-fn disk_data_path(dir: str, file: str) -> str {
+/// Pure confinement for a file under `dir`: accepts a safe relative directory
+/// or a safe absolute directory (e.g. `$HOME/.cruor-data`), and returns ""
+/// for any path containing `..`, backslashes or unusual bytes (W1, P0.3).
+pub fn disk_data_path(dir: str, file: str) -> str {
     let safe = disk_safe_dir(dir.clone())
     if safe.len() > 0 { return "${safe}/${file}".clone() }
     if disk_safe_abs_dir(dir.clone()) { return cruor.join_path(dir, file) }

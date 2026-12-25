@@ -30,3 +30,101 @@ test "enforcement accepts single thread ruleset on pre v8 kernels" {
     assert enforcement_mode(false, true, true, false, true) == SandboxMode.Enforced
     assert enforcement_mode(true, true, true, false, true) == SandboxMode.BestEffort
 }
+
+test "landlock network rights require ABI v4" {
+    assert LANDLOCK_NET_ABI == 4u64
+    assert !landlock_network_abi_supported(0u64)
+    assert !landlock_network_abi_supported(1u64)
+    assert !landlock_network_abi_supported(3u64)
+    assert landlock_network_abi_supported(4u64)
+    assert landlock_network_abi_supported(5u64)
+    assert landlock_network_abi_supported(11u64)
+
+    assert landlock_net_confined(3u64, false) == false
+    assert landlock_net_confined(4u64, false)
+    assert landlock_net_confined(11u64, false)
+    // An explicit network grant never claims TCP confinement.
+    assert landlock_net_confined(4u64, true) == false
+    assert landlock_net_confined(11u64, true) == false
+}
+
+test "landlock_effective_abi clamps to the running kernel" {
+    assert landlock_effective_abi(0u64, 11u64) == 11u64
+    assert landlock_effective_abi(4u64, 11u64) == 4u64
+    assert landlock_effective_abi(11u64, 4u64) == 4u64
+    assert landlock_effective_abi(3u64, 3u64) == 3u64
+    assert landlock_effective_abi(0u64, 0u64) == 0u64
+}
+
+test "enforcement_mode_with_network downgrades fs-only domain on old ABI" {
+    assert enforcement_mode_with_network(SandboxMode.BestEffort, 11u64, false)
+        == SandboxMode.BestEffort
+    assert enforcement_mode_with_network(SandboxMode.Unsupported, 11u64, false)
+        == SandboxMode.Unsupported
+    // Denied network on ABI v4+: full filesystem + TCP confinement.
+    assert enforcement_mode_with_network(SandboxMode.Enforced, 4u64, false)
+        == SandboxMode.Enforced
+    assert enforcement_mode_with_network(SandboxMode.Enforced, 11u64, false)
+        == SandboxMode.Enforced
+    // Denied network on ABI < v4: filesystem-only is never Enforced.
+    assert enforcement_mode_with_network(SandboxMode.Enforced, 0u64, false)
+        == SandboxMode.BestEffort
+    assert enforcement_mode_with_network(SandboxMode.Enforced, 3u64, false)
+        == SandboxMode.BestEffort
+    // Network intentionally allowed: filesystem-only is full policy enforcement.
+    assert enforcement_mode_with_network(SandboxMode.Enforced, 3u64, true)
+        == SandboxMode.Enforced
+    assert enforcement_mode_with_network(SandboxMode.Enforced, 11u64, true)
+        == SandboxMode.Enforced
+}
+
+test "landlock_mode_from_rc fails closed on unsupported or inconsistent replies" {
+    let unavailable = match landlock_mode_from_rc(LANDLOCK_MODE_UNSUPPORTED, false) {
+        .Err(error) => error,
+        .Ok(_) => {
+            assert false
+            SandboxError.new("unexpected mode")
+        },
+    }
+    assert unavailable.message.contains("unavailable")
+
+    let old_abi = match landlock_mode_from_rc(LANDLOCK_ERR_NET_UNAVAILABLE, false) {
+        .Err(error) => error,
+        .Ok(_) => {
+            assert false
+            SandboxError.new("unexpected mode")
+        },
+    }
+    assert old_abi.message.contains("v4+")
+
+    let failed = match landlock_mode_from_rc(LANDLOCK_ERR_ERROR, false) {
+        .Err(error) => error,
+        .Ok(_) => {
+            assert false
+            SandboxError.new("unexpected mode")
+        },
+    }
+    assert failed.message.contains("ruleset")
+
+    // A filesystem-only domain never satisfies a policy that denies network.
+    let fs_only = match landlock_mode_from_rc(LANDLOCK_MODE_FS_ONLY, false) {
+        .Err(error) => error,
+        .Ok(_) => {
+            assert false
+            SandboxError.new("unexpected mode")
+        },
+    }
+    assert fs_only.message.contains("did not confine network")
+
+    // Conflicting FFI replies (net confined with allow_network, or net
+    // unrestricted on an unknown code) must not be reported as Enforced.
+    assert landlock_mode_from_rc(LANDLOCK_MODE_FS_AND_NET, true).is_err()
+    assert landlock_mode_from_rc(99i64, false).is_err()
+}
+
+test "landlock_mode_from_rc reports enforced only for matching domains" {
+    assert (landlock_mode_from_rc(LANDLOCK_MODE_FS_AND_NET, false).ok() ?? SandboxMode.BestEffort)
+        == SandboxMode.Enforced
+    assert (landlock_mode_from_rc(LANDLOCK_MODE_FS_ONLY, true).ok() ?? SandboxMode.BestEffort)
+        == SandboxMode.Enforced
+}

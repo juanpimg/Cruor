@@ -1,0 +1,205 @@
+namespace cruor
+
+// Pure RFC 6265bis tests for work package P0.4: SameSite, cookie name
+// prefixes, and the bounded vendored public-suffix list. No clock, network
+// or filesystem capability is required.
+
+fn p0_test_cookie(s: str, origin: str) -> Cookie {
+    cookie_parse_set_cookie(s, origin) ?? p0_parse_failed()
+}
+
+// Fallback for an unexpected rejection: an impossible name so assertions on
+// the field values fail with a clear signal.
+fn p0_parse_failed() -> Cookie {
+    Cookie {
+        name: "!parse-failed",
+        value: "",
+        domain: "",
+        path: "",
+        secure: false,
+        http_only: false,
+        max_age: 0,
+        same_site: COOKIE_SAMESITE_LAX,
+    }
+}
+
+test "p0 cookie: SameSite defaults to Lax and parses Strict/None" {
+    let c = p0_test_cookie("a=1", "example.com")
+    assert c.same_site == COOKIE_SAMESITE_LAX
+    let lax = p0_test_cookie("a=1; SameSite=Lax", "example.com")
+    assert lax.same_site == COOKIE_SAMESITE_LAX
+    let lax_ci = p0_test_cookie("a=1; SAMESITE = lAx", "example.com")
+    assert lax_ci.same_site == COOKIE_SAMESITE_LAX
+    let strict = p0_test_cookie("a=1; SameSite=Strict", "example.com")
+    assert strict.same_site == COOKIE_SAMESITE_STRICT
+    let strict_ci = p0_test_cookie("a=1; samesite=STRICT", "example.com")
+    assert strict_ci.same_site == COOKIE_SAMESITE_STRICT
+    let none = p0_test_cookie("a=1; SameSite=None; Secure", "example.com")
+    assert none.same_site == COOKIE_SAMESITE_NONE
+    assert none.secure
+    // RFC 6265bis §5.4.7: "Default" and unrecognized values fold into Lax.
+    let def = p0_test_cookie("a=1; SameSite=Default", "example.com")
+    assert def.same_site == COOKIE_SAMESITE_LAX
+    let bogus = p0_test_cookie("a=1; SameSite=Bogus", "example.com")
+    assert bogus.same_site == COOKIE_SAMESITE_LAX
+}
+
+test "p0 cookie: SameSite=None without Secure is rejected in any order" {
+    assert cookie_parse_set_cookie("a=1; SameSite=None", "example.com") is .None
+    assert cookie_parse_set_cookie("a=1; SameSite=none", "example.com") is .None
+    assert cookie_parse_set_cookie("a=1; SameSite=None; HttpOnly", "example.com") is .None
+    assert cookie_parse_set_cookie("a=1; SameSite=None; Secure", "example.com") is .Some(c) && c.same_site == COOKIE_SAMESITE_NONE
+    assert cookie_parse_set_cookie("a=1; Secure; SameSite=NONE", "example.com") is .Some(c) && c.same_site == COOKIE_SAMESITE_NONE
+}
+
+test "p0 cookie: __Host- prefix requires Secure, Path=/ and no Domain" {
+    // RFC 6265bis §5.4.4.
+    let ok = p0_test_cookie("__Host-sid=1; Secure; Path=/", "example.com")
+    assert ok.name == "__Host-sid" && ok.secure && ok.path == "/"
+    assert cookie_parse_set_cookie("__Host-sid=1", "example.com") is .None
+    assert cookie_parse_set_cookie("__Host-sid=1; Path=/", "example.com") is .None
+    assert cookie_parse_set_cookie("__Host-sid=1; Secure; Path=/app", "example.com") is .None
+    assert cookie_parse_set_cookie("__Host-sid=1; Secure; Domain=example.com", "example.com") is .None
+    assert cookie_parse_set_cookie("__Host-sid=1; Secure; Path=/; Domain=example.com", "www.example.com") is .None
+    // An empty Domain attribute is ignored (RFC 6265 §5.2.3), so the
+    // host-only cookie remains valid.
+    assert cookie_parse_set_cookie("__Host-sid=1; Secure; Path=/; Domain=", "example.com") is .Some(c) && c.domain == "example.com"
+    // Prefix matching is case-sensitive (§5.4.4).
+    let mixed = p0_test_cookie("__host-sid=1", "example.com")
+    assert mixed.name == "__host-sid"
+}
+
+test "p0 cookie: __Secure- prefix requires Secure" {
+    // RFC 6265bis §5.4.3.
+    let ok = p0_test_cookie("__Secure-sid=1; Secure", "example.com")
+    assert ok.name == "__Secure-sid" && ok.secure
+    assert cookie_parse_set_cookie("__Secure-sid=1", "example.com") is .None
+    assert cookie_parse_set_cookie("__Secure-sid=1; Path=/", "example.com") is .None
+    let mixed = p0_test_cookie("__secure-sid=1", "example.com")
+    assert mixed.name == "__secure-sid"
+    // Combined prefix + SameSite=None.
+    let both = p0_test_cookie("__Host-sid=1; Secure; Path=/; SameSite=None", "example.com")
+    assert both.same_site == COOKIE_SAMESITE_NONE
+    assert cookie_parse_set_cookie("__Host-sid=1; Path=/; SameSite=None", "example.com") is .None
+}
+
+test "p0 cookie: bounded vendored PSL covers common suffixes" {
+    let suffixes: Vec<str> = [
+        "com", "org", "net", "io", "edu", "gov", "co.uk", "org.uk", "ac.uk",
+        "gov.uk", "me.uk", "com.au", "edu.au", "co.jp", "ne.jp", "co.nz",
+        "com.br", "com.cn", "com.hk", "com.sg", "co.in", "com.mx", "com.tr",
+        "co.za", "com.tw", "co.kr", "co.id", "co.il", "com.sa", "com.my",
+        "com.ph", "co.th", "com.vn", "com.pk", "com.bd", "github.io",
+        "gitlab.io", "pages.dev", "netlify.app", "vercel.app",
+        "herokuapp.com", "azurewebsites.net", "blogspot.com", "workers.dev",
+        "CO.UK", ".COM",
+    ]
+    for s in suffixes {
+        assert cookie_is_public_suffix(s.clone())
+    }
+    let not_suffixes: Vec<str> = [
+        "example.com", "a.co.uk", "www.example.com", "foo.github.io",
+        "my.pages.dev", "sub.netlify.app", "a.test", "localhost", "",
+    ]
+    for s in not_suffixes {
+        assert !cookie_is_public_suffix(s.clone())
+    }
+    // Rejection at the parsing, domain-matching and jar layers.
+    assert cookie_parse_set_cookie("a=1; Domain=github.io", "foo.github.io") is .None
+    assert cookie_parse_set_cookie("a=1; Domain=com.au", "example.com.au") is .None
+    assert !jar_domain_match("foo.github.io", "github.io")
+    let jar = CookieJar.store(CookieJar.new(), JarCookie {
+        name: "evil", value: "1", domain: "github.io", path: "/",
+        secure: true, http_only: false, expires_at: 0u64,
+        same_site: COOKIE_SAMESITE_NONE,
+    })
+    assert jar.cookies.len() == 0u64
+}
+
+test "p0 cookie: pure SameSite decision helper (RFC 6265bis 5.8.3)" {
+    let lax = p0_test_cookie("a=1", "example.com")
+    let strict = p0_test_cookie("a=1; SameSite=Strict", "example.com")
+    let none = p0_test_cookie("a=1; SameSite=None; Secure", "example.com")
+    // Same-site requests always carry the cookie.
+    assert cookie_samesite_allows(lax.same_site.clone(), false, false, false)
+    assert cookie_samesite_allows(strict.same_site.clone(), false, false, false)
+    assert cookie_samesite_allows(none.same_site.clone(), false, false, false)
+    // Cross-site subresource: only None.
+    assert !cookie_samesite_allows(lax.same_site.clone(), true, false, true)
+    assert !cookie_samesite_allows(strict.same_site.clone(), true, false, true)
+    assert cookie_samesite_allows(none.same_site.clone(), true, false, true)
+    // Cross-site safe top-level navigation: Lax and None, not Strict.
+    assert cookie_samesite_allows(lax.same_site.clone(), true, true, true)
+    assert !cookie_samesite_allows(strict.same_site.clone(), true, true, true)
+    assert cookie_samesite_allows(none.same_site.clone(), true, true, true)
+    // Unsafe cross-site navigation (POST): Lax is withheld.
+    assert !cookie_samesite_allows(lax.same_site.clone(), true, true, false)
+    // Unknown or empty values obey the Lax default.
+    assert !cookie_samesite_allows("", true, false, true)
+    assert cookie_samesite_allows("", true, true, true)
+
+    let jc = JarCookie {
+        name: "a", value: "1", domain: "example.com", path: "/",
+        secure: true, http_only: false, expires_at: 0u64,
+        same_site: COOKIE_SAMESITE_STRICT,
+    }
+    assert !jc.clone().allows_request(true, true, true)
+    assert jc.allows_request(false, false, false)
+}
+
+test "p0 cookie: apply_set_cookies carries SameSite into JarCookie" {
+    let now = 1_700_000_000u64
+    let url = "https://a.test/dir/page.html"
+    let headers: Vec<str> = [
+        "d=default; Path=/".clone(),
+        "s=strict; Path=/; SameSite=Strict".clone(),
+        "n=none; Path=/; SameSite=None; Secure".clone(),
+        "__Host-h=1; Path=/; Secure".clone(),
+        "__Secure-p=1; Path=/; Secure; SameSite=Lax".clone(),
+        "bad=1; Path=/; SameSite=None".clone(),
+        "evil=1; Path=/; Domain=github.io".clone(),
+    ]
+    let jar = apply_set_cookies(CookieJar.new(), headers, url, now)
+    assert jar.cookies.len() == 5u64
+    // header_for has no site context, so it keeps current behaviour (top-level
+    // navigation treated as same-site); SameSite=None still requires Secure.
+    let expected = "d=default; s=strict; n=none; __Host-h=1; __Secure-p=1"
+    assert CookieJar.header_for(jar.clone(), "a.test", "/", true, now) == expected
+    assert !CookieJar.header_for(jar.clone(), "a.test", "/", false, now).contains("n=none")
+
+    let found_default = false
+    let found_strict = false
+    let found_none = false
+    let found_host = false
+    let found_secure = false
+    let snapshot = jar.clone()
+    for c in snapshot.cookies {
+        if c.name == "d" {
+            found_default = true
+            assert c.same_site == COOKIE_SAMESITE_LAX
+        } else if c.name == "s" {
+            found_strict = true
+            assert c.same_site == COOKIE_SAMESITE_STRICT
+        } else if c.name == "n" {
+            found_none = true
+            assert c.same_site == COOKIE_SAMESITE_NONE && c.secure
+        } else if c.name == "__Host-h" {
+            found_host = true
+            assert c.same_site == COOKIE_SAMESITE_LAX && c.secure && c.path == "/"
+        } else if c.name == "__Secure-p" {
+            found_secure = true
+            assert c.same_site == COOKIE_SAMESITE_LAX && c.secure
+        }
+    }
+    assert found_default && found_strict && found_none && found_host && found_secure
+
+    // Defense in depth: store_at refuses a manually built SameSite=None cookie
+    // without Secure, leaving the stored one untouched.
+    let bad = JarCookie {
+        name: "n", value: "2", domain: "a.test", path: "/",
+        secure: false, http_only: false, expires_at: 0u64,
+        same_site: COOKIE_SAMESITE_NONE,
+    }
+    let j2 = CookieJar.store(jar, bad)
+    assert CookieJar.header_for(j2, "a.test", "/", true, now) == expected
+}

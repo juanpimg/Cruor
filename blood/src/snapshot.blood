@@ -1,0 +1,481 @@
+namespace cruor
+// Pure, compact accessibility/interaction snapshot of a parsed DOM with stable
+// element references (`e1`, `e2`, ...) and a delta diff for agents.
+// No capabilities, no global state: the caller owns the Dom and the previous
+// Snapshot. Marks (tag + id/name/role + text prefix) map to monotonic refs:
+// a disappearing node retires its ref, never reassigned, while recreation of
+// the same mark keeps its ref across parses.
+pub const SNAP_MAX_SHOWN: u64 = 600
+pub const SNAP_MAX_TEXT: u64 = 120
+pub const SNAP_MAX_MARKS: u64 = 4096
+pub const SNAP_MAX_DEPTH: u64 = 64
+@derive(Copy, Eq)
+pub enum SnapRole { Heading, Textbox, Button, Checkbox, Radio, Link, Row, Cell, Text, Generic, Error }
+@derive(Eq)
+pub struct SnapEntry {
+    pub ref_num: u64, pub node: u64, pub mark: str, pub tag: str, pub ordinal: u64,
+    pub role: SnapRole, pub name: str, pub value: str, pub state: str, pub focused: bool,
+}
+pub struct Snapshot {
+    pub entries: Vec<SnapEntry>, pub next_ref: u64, pub marks: Map<str, u64>,
+    pub focus_ref: u64, pub truncated: bool, pub errors: Vec<str>,
+}
+@derive(Copy, Eq)
+pub enum DiffKind { Add, Remove, Change, Note }
+@derive(Eq)
+pub struct DiffLine { pub kind: DiffKind, pub ref_num: u64, pub role: SnapRole, pub text: str }
+pub fn Snapshot.new() -> Snapshot {
+    let marks: Map<str, u64> = Map.new()
+    Snapshot { entries: [], next_ref: 1, marks, focus_ref: 0, truncated: false, errors: [] }
+}
+// Collapses whitespace runs to one space and trims both ends.
+pub fn snap_collapse(s: str) -> str {
+    let out = std.bytes.Bytes.new()
+    let pending = false
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b == 32 || b == 9 || b == 10 || b == 13 {
+            pending = true
+            continue
+        }
+        if pending && out.len() > 0 { out.push_byte(32) }
+        pending = false
+        out.push_byte(b)
+    }
+    out.to_str() ?? ""
+}
+// shortcut: byte cap with UTF-8 boundary back-off and ASCII ellipsis; raise
+// when agents need full text of long nodes.
+fn snap_cap(s: str, max: u64) -> str {
+    if s.len() <= max { return s.clone() }
+    let n = max
+    while n > 0 && s.byte(n) >= 0x80 && s.byte(n) <= 0xBF { n -= 1 }
+    let out = s[0..n].clone()
+    out.push("...")
+    out
+}
+fn snap_lower(s: str) -> str {
+    let out = std.bytes.Bytes.new()
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b >= 'A' && b <= 'Z' { out.push_byte(b + 32) } else { out.push_byte(b) }
+    }
+    out.to_str() ?? ""
+}
+// Strips the trailing ` e<N>` and `(focused)` suffix for shape comparison.
+fn snap_strip_ref(s: str) -> str {
+    let out = s.clone()
+    if out.ends_with(" (focused)") { out = out[0..out.len() - 10].clone() }
+    let i = out.len()
+    while i > 0 && out.byte(i - 1) >= '0' && out.byte(i - 1) <= '9' { i -= 1 }
+    if i >= 2 && i < out.len() && out.byte(i - 1) == 'e' && out.byte(i - 2) == ' ' {
+        out = out[0..i - 2].clone()
+    }
+    out
+}
+// Digits become `#` so repeated rows with the same shape compact together.
+fn snap_shape(s: str) -> str {
+    let base = snap_strip_ref(s)
+    let out = std.bytes.Bytes.new()
+    for i in 0..base.len() {
+        let b = base.byte(i)
+        if b >= '0' && b <= '9' { out.push_byte('#') } else { out.push_byte(b) }
+    }
+    out.to_str() ?? ""
+}
+fn snap_role_word(role: SnapRole) -> str {
+    match role {
+        .Heading => "heading", .Textbox => "textbox", .Button => "button",
+        .Checkbox => "checkbox", .Radio => "radio", .Link => "link",
+        .Row => "row", .Cell => "cell", .Text => "text",
+        .Generic => "generic", .Error => "error",
+    }
+}
+pub fn snap_ref_str(ref_num: u64) -> str { "e${ref_num}" }
+// `<role> "<name>"[ value="..."] e<N>[ -> href][ [state]][ (focused)]`;
+// headings put their level before the quoted name.
+pub fn snap_entry_line(e: SnapEntry) -> str {
+    let out = ""
+    if e.role == .Heading {
+        out.push("heading ${e.state} \"${e.name}\"")
+    } else if e.role == .Row {
+        out.push("row: ${e.name}")
+    } else {
+        out.push("${snap_role_word(e.role)} \"${e.name}\"")
+    }
+    if e.value.len() > 0 { out.push(" value=\"${e.value}\"") }
+    if e.ref_num > 0 { out.push(" ${snap_ref_str(e.ref_num)}") }
+    if e.role == .Link && e.state.len() > 0 {
+        out.push(" -> ${e.state}")
+    } else if e.state.len() > 0 && e.role != .Heading {
+        out.push(" [${e.state}]")
+    }
+    if e.focused { out.push(" (focused)") }
+    out
+}
+fn snap_line(mut out: str, text: str) {
+    if out.len() > 0 { out.push("\n") }
+    out.push(text)
+}
+pub fn render_snapshot(s: Snapshot) -> str {
+    let out = ""
+    for i in 0..s.entries.len() { snap_line(mut out, snap_entry_line(s.entries[i].clone())) }
+    for i in 0..s.errors.len() {
+        let msg = "! "
+        msg.push(s.errors[i].clone())
+        snap_line(mut out, msg)
+    }
+    if s.truncated { snap_line(mut out, "! snapshot truncated at ${SNAP_MAX_SHOWN} entries") }
+    out
+}
+pub fn snap_entry_by_ref(s: Snapshot, ref_num: u64) -> Option<SnapEntry> {
+    if ref_num == 0 { return .None }
+    for i in 0..s.entries.len() {
+        if s.entries[i].ref_num == ref_num { return .Some(s.entries[i].clone()) }
+    }
+    .None
+}
+pub fn snap_entry_by_mark(s: Snapshot, mark: str) -> Option<SnapEntry> {
+    for i in 0..s.entries.len() {
+        if s.entries[i].mark == mark { return .Some(s.entries[i].clone()) }
+    }
+    .None
+}
+fn snap_attr(d: Dom, node: u64, name: str) -> str { snap_collapse(d.attr(node, name) ?? "") }
+fn snap_collect_text(d: Dom, node: u64, depth: u64, mut out: str) {
+    if depth >= SNAP_MAX_DEPTH || out.len() >= SNAP_MAX_TEXT + 16 || node >= d.len() { return }
+    if d.kind(node) == .Text {
+        out.push(d.text(node))
+        return
+    }
+    let tag = d.tag(node)
+    if tag == "script" || tag == "style" || tag == "template" { return }
+    for i in 0..d.child_count(node) {
+        snap_collect_text(d, d.child(node, i), depth + 1, mut out)
+    }
+}
+fn snap_node_text(d: Dom, node: u64) -> str {
+    let out = ""
+    snap_collect_text(d, node, 0, mut out)
+    snap_cap(snap_collapse(out), SNAP_MAX_TEXT)
+}
+fn snap_label_for_id(d: Dom, target: str) -> str {
+    if target.len() == 0 { return "" }
+    for i in 0..d.len() {
+        if d.kind(i) != .Element || d.tag(i) != "label" { continue }
+        if snap_attr(d, i, "for") == target { return snap_node_text(d, i) }
+    }
+    ""
+}
+fn snap_parent_label(d: Dom, node: u64) -> str {
+    let cur = d.parent(node)
+    let guard: u64 = 0
+    while cur != NO_PARENT && guard < SNAP_MAX_DEPTH {
+        if d.kind(cur) == .Element && d.tag(cur) == "label" { return snap_node_text(d, cur) }
+        cur = d.parent(cur)
+        guard += 1
+    }
+    ""
+}
+// WHATWG HTML §4.10.3: accessible name from aria-label, title, associated
+// label, placeholder or alt, in that order.
+fn snap_resolved_label(d: Dom, node: u64) -> str {
+    let aria = snap_attr(d, node, "aria-label")
+    if aria.len() > 0 { return snap_cap(aria, SNAP_MAX_TEXT) }
+    let title = snap_attr(d, node, "title")
+    if title.len() > 0 { return snap_cap(title, SNAP_MAX_TEXT) }
+    let by_id = snap_label_for_id(d, snap_attr(d, node, "id"))
+    if by_id.len() > 0 { return by_id }
+    let parent_label = snap_parent_label(d, node)
+    if parent_label.len() > 0 { return parent_label }
+    let placeholder = snap_attr(d, node, "placeholder")
+    if placeholder.len() > 0 { return placeholder }
+    snap_attr(d, node, "alt")
+}
+// shortcut: row cells flatten to text; nested widgets still emit their own entries.
+fn snap_row_text(d: Dom, node: u64) -> str {
+    let out = ""
+    for i in 0..d.child_count(node) {
+        let c = d.child(node, i)
+        let tag = d.tag(c)
+        if tag != "td" && tag != "th" { continue }
+        let val = snap_node_text(d, c)
+        if val.len() == 0 { continue }
+        if out.len() > 0 { out.push(" | ") }
+        out.push(val)
+    }
+    snap_cap(out, SNAP_MAX_TEXT)
+}
+fn snap_is_text_tag(tag: str) -> bool {
+    tag == "p" || tag == "li" || tag == "dt" || tag == "dd" || tag == "blockquote"
+        || tag == "figcaption" || tag == "summary" || tag == "caption"
+        || tag == "pre" || tag == "div" || tag == "span" || tag == "strong"
+        || tag == "em" || tag == "b" || tag == "i" || tag == "code" || tag == "small"
+}
+// shortcut: ARIA roles limited to the snapshot role vocabulary.
+fn snap_aria_role(aria: str) -> SnapRole {
+    match aria {
+        "heading" => .Heading, "textbox" => .Textbox, "searchbox" => .Textbox,
+        "button" => .Button, "checkbox" => .Checkbox, "radio" => .Radio,
+        "link" => .Link, "row" => .Row, "cell" => .Cell, _ => .Text,
+    }
+}
+struct SnapRaw {
+    role: SnapRole, name: str, value: str, state: str, tag: str,
+    emit: bool, descend: bool,
+}
+fn snap_named_or(raw_name: str, fallback: str) -> str {
+    if raw_name.len() > 0 { raw_name.clone() } else { fallback.clone() }
+}
+fn snap_make(role: SnapRole, name: str, value: str, state: str, tag: str, emit: bool) -> SnapRaw {
+    SnapRaw { role, name: name.clone(), value: value.clone(), state: state.clone(), tag: tag.clone(), emit, descend: true }
+}
+fn snap_classify(d: Dom, node: u64) -> SnapRaw {
+    let tag = d.tag(node)
+    let raw = snap_make(.Generic, "", "", "", tag.clone(), false)
+    if tag == "script" || tag == "style" || tag == "template" || tag == "head"
+        || tag == "meta" || tag == "title" || tag == "link" {
+        raw.descend = false
+        return raw
+    }
+    let aria = snap_lower(snap_attr(d, node, "role"))
+    let label = snap_resolved_label(d, node)
+    let text = snap_node_text(d, node)
+    if tag == "input" {
+        let ty = snap_lower(snap_attr(d, node, "type"))
+        if ty == "hidden" {
+            raw.descend = false
+            return raw
+        }
+        if ty == "checkbox" || ty == "radio" {
+            let role: SnapRole = if ty == "checkbox" { .Checkbox } else { .Radio }
+            let state = if d.has_attr(node, "checked") || snap_attr(d, node, "aria-checked") == "true" { "checked" } else { "" }
+            raw = snap_make(role, snap_named_or(label, snap_attr(d, node, "value")), "", state, tag.clone(), true)
+        } else if ty == "button" || ty == "submit" || ty == "reset" {
+            raw = snap_make(.Button, snap_named_or(label, snap_attr(d, node, "value")), "", "", tag.clone(), true)
+        } else {
+            raw = snap_make(.Textbox, label, snap_attr(d, node, "value"), "", tag.clone(), true)
+        }
+    } else if tag == "textarea" {
+        raw = snap_make(.Textbox, snap_named_or(label, snap_attr(d, node, "placeholder")), text.clone(), "", tag.clone(), true)
+    } else if tag == "button" {
+        raw = snap_make(.Button, snap_named_or(label, text.clone()), "", "", tag.clone(), true)
+    } else if tag == "a" && d.has_attr(node, "href") {
+        raw = snap_make(.Link, snap_named_or(label, text.clone()), "", snap_attr(d, node, "href"), tag.clone(), true)
+    } else if tag.len() == 2 && tag.byte(0) == 'h' && tag.byte(1) >= '1' && tag.byte(1) <= '6' {
+        let name = snap_named_or(label, text.clone())
+        raw = snap_make(.Heading, name.clone(), "", tag[1..2].clone(), tag.clone(), name.len() > 0)
+    } else if tag == "tr" {
+        raw = snap_make(.Row, snap_row_text(d, node), "", "", tag.clone(), true)
+    } else if tag == "img" {
+        let alt = snap_attr(d, node, "alt")
+        if alt.len() > 0 { raw = snap_make(.Text, alt, "", "", tag.clone(), true) }
+        raw.descend = false
+    } else if aria.len() > 0 && aria != "generic" && aria != "presentation" && aria != "none" {
+        let role = snap_aria_role(aria)
+        let state = if role == .Checkbox || role == .Radio { snap_attr(d, node, "aria-checked") } else { "" }
+        raw = snap_make(role, snap_named_or(label, text.clone()), "", state, tag.clone(), true)
+    } else if snap_is_text_tag(tag) && text.len() > 0 {
+        raw = snap_make(.Text, snap_named_or(label, text.clone()), "", "", tag.clone(), true)
+    }
+    raw
+}
+// Identity from tag + id/name/role + text prefix. With id/name or on rows,
+// mutable text is excluded so edits produce a `~` change on the same ref.
+fn snap_base_mark(d: Dom, node: u64, raw: SnapRaw) -> str {
+    let id = snap_attr(d, node, "id")
+    let name_attr = snap_attr(d, node, "name")
+    let role_attr = snap_attr(d, node, "role")
+    let word = snap_role_word(raw.role)
+    let prefix = snap_cap(raw.name.clone(), 40)
+    let m = if id.len() > 0 { "i:${raw.tag}:${id}" }
+        else if name_attr.len() > 0 { "n:${raw.tag}:${name_attr}" }
+        else if raw.role == .Row { "r:row" }
+        else { "t:${raw.tag}:${word}:${prefix}" }
+    if role_attr.len() > 0 {
+        m.push(":")
+        m.push(role_attr)
+    }
+    snap_cap(m, 160)
+}
+fn snap_walk(d: Dom, node: u64, depth: u64, mut s: Snapshot, mut counts: Map<str, u64>) {
+    if depth >= SNAP_MAX_DEPTH || node >= d.len() || s.entries.len() >= SNAP_MAX_SHOWN { return }
+    if d.kind(node) == .Text { return }
+    let raw = snap_classify(d, node)
+    if raw.emit {
+        let base = snap_base_mark(d, node, raw)
+        let ordinal = counts.lookup(base.clone()) ?? 0
+        counts.insert(base.clone(), ordinal + 1)
+        let mark = base.clone()
+        if raw.role == .Row || ordinal > 0 { mark.push("#${ordinal}") }
+        let existing = s.marks.lookup(mark.clone())
+        let ref_num = match existing {
+            .Some(r) => r,
+            .None => {
+                let r = s.next_ref
+                s.next_ref += 1
+                // shortcut: registry capped at SNAP_MAX_MARKS; overflow refs still never reuse.
+                if s.marks.len() < SNAP_MAX_MARKS { s.marks.insert(mark.clone(), r) }
+                r
+            }
+        }
+        s.entries.push(SnapEntry {
+            ref_num, node, mark, tag: raw.tag.clone(), ordinal, role: raw.role,
+            name: snap_cap(raw.name.clone(), SNAP_MAX_TEXT),
+            value: snap_cap(raw.value.clone(), SNAP_MAX_TEXT),
+            state: snap_cap(raw.state.clone(), SNAP_MAX_TEXT),
+            focused: false,
+        })
+    }
+    if raw.descend {
+        let kids = d.children(node)
+        for c in kids {
+            if s.entries.len() >= SNAP_MAX_SHOWN {
+                s.truncated = true
+                return
+            }
+            snap_walk(d, c, depth + 1, mut s, mut counts)
+        }
+    }
+}
+pub fn snapshot_dom_focused(d: Dom, prev: Snapshot, focused: Option<u64>) -> Snapshot {
+    let next_ref = prev.next_ref
+    let focus_ref = prev.focus_ref
+    let marks = prev.marks.clone()
+    let s = Snapshot { entries: [], next_ref, marks, focus_ref, truncated: false, errors: [] }
+    let counts: Map<str, u64> = Map.new()
+    snap_walk(d, 0, 0, mut s, mut counts)
+    match focused {
+        .Some(node) => {
+            let i = 0
+            while i < s.entries.len() {
+                if s.entries[i].node == node {
+                    s.focus_ref = s.entries[i].ref_num
+                    break
+                }
+                i += 1
+            }
+        }
+        .None => {}
+    }
+    snap_mark_focus(mut s)
+    s
+}
+pub fn snapshot_dom(d: Dom, prev: Snapshot) -> Snapshot { snapshot_dom_focused(d, prev, .None) }
+pub fn snapshot_with_focus_ref(s: Snapshot, ref_num: u64) -> Snapshot {
+    let out = s.clone()
+    out.focus_ref = ref_num
+    snap_mark_focus(mut out)
+    out
+}
+fn snap_mark_focus(mut s: Snapshot) {
+    let i = 0
+    while i < s.entries.len() {
+        s.entries[i].focused = s.focus_ref > 0 && s.entries[i].ref_num == s.focus_ref
+        i += 1
+    }
+}
+fn snap_find_exact(prev: Snapshot, used: Vec<bool>, mark: str) -> Option<u64> {
+    for i in 0..prev.entries.len() {
+        if !used[i] && prev.entries[i].mark == mark { return .Some(i) }
+    }
+    .None
+}
+// Fallback pairing by tag + role + ordinal so text edits on text-keyed marks
+// surface as `~` instead of a remove/add pair.
+fn snap_find_loose(prev: Snapshot, used: Vec<bool>, e: SnapEntry) -> Option<u64> {
+    for i in 0..prev.entries.len() {
+        let p = prev.entries[i]
+        if !used[i] && p.mark.starts_with("t:") && e.mark.starts_with("t:")
+            && p.tag == e.tag && p.role == e.role && p.ordinal == e.ordinal {
+            return .Some(i)
+        }
+    }
+    .None
+}
+// shortcut: compacts runs of >=3 consecutive added/removed simple rows of one shape.
+fn snap_compact_rows(lines: Vec<DiffLine>) -> Vec<DiffLine> {
+    let out: Vec<DiffLine> = []
+    let i: u64 = 0
+    while i < lines.len() {
+        let kind = lines[i].kind
+        if (kind == .Add || kind == .Remove) && lines[i].role == .Row {
+            let shape = snap_shape(lines[i].text.clone())
+            let j = i + 1
+            while j < lines.len() && lines[j].kind == kind && lines[j].role == .Row
+                && snap_shape(lines[j].text.clone()) == shape {
+                j += 1
+            }
+            let count = j - i
+            if count >= 3 {
+                let first = snap_strip_ref(lines[i].text.clone())
+                let last = snap_strip_ref(lines[j - 1].text.clone())
+                out.push(DiffLine { kind, ref_num: 0, role: .Row, text: "${count} rows: ${first} .. ${last}" })
+                i = j
+                continue
+            }
+        }
+        out.push(lines[i].clone())
+        i += 1
+    }
+    out
+}
+pub fn diff_with_notes(prev: Snapshot, next: Snapshot, notes: Vec<str>) -> Vec<DiffLine> {
+    let used: Vec<bool> = []
+    for i in 0..prev.entries.len() { used.push(false) }
+    let raw: Vec<DiffLine> = []
+    for i in 0..next.entries.len() {
+        let e = next.entries[i].clone()
+        let exact = snap_find_exact(prev, used, e.mark.clone())
+        let idx: Option<u64> = match exact { .Some(k) => .Some(k), .None => snap_find_loose(prev, used, e.clone()) }
+        match idx {
+            .Some(k) => {
+                used[k] = true
+                let old = prev.entries[k].clone()
+                if snap_entry_line(old.clone()) != snap_entry_line(e.clone()) {
+                    raw.push(DiffLine { kind: .Change, ref_num: e.ref_num, role: e.role, text: snap_entry_line(e) })
+                }
+            }
+            .None => {
+                raw.push(DiffLine { kind: .Add, ref_num: e.ref_num, role: e.role, text: snap_entry_line(e) })
+            }
+        }
+    }
+    for i in 0..prev.entries.len() {
+        if !used[i] {
+            let e = prev.entries[i].clone()
+            raw.push(DiffLine { kind: .Remove, ref_num: e.ref_num, role: e.role, text: snap_entry_line(e) })
+        }
+    }
+    if prev.focus_ref != next.focus_ref {
+        let fref = snap_ref_str(next.focus_ref)
+        let focus_text = if next.focus_ref > 0 { "focus ${fref}" } else { "focus none" }
+        raw.push(DiffLine { kind: .Note, ref_num: next.focus_ref, role: .Generic, text: focus_text })
+    }
+    for i in 0..next.errors.len() {
+        raw.push(DiffLine { kind: .Note, ref_num: 0, role: .Error, text: next.errors[i].clone() })
+    }
+    for i in 0..notes.len() {
+        raw.push(DiffLine { kind: .Note, ref_num: 0, role: .Error, text: notes[i].clone() })
+    }
+    if next.truncated && !prev.truncated {
+        raw.push(DiffLine { kind: .Note, ref_num: 0, role: .Error, text: "snapshot truncated at ${SNAP_MAX_SHOWN} entries" })
+    }
+    snap_compact_rows(raw)
+}
+pub fn diff(prev: Snapshot, next: Snapshot) -> Vec<DiffLine> {
+    let notes: Vec<str> = []
+    diff_with_notes(prev, next, notes)
+}
+pub fn render_diff(lines: Vec<DiffLine>) -> str {
+    let out = ""
+    for i in 0..lines.len() {
+        if i > 0 { out.push("\n") }
+        let l = lines[i]
+        let mark = match l.kind { .Add => "+", .Remove => "-", .Change => "~", .Note => "!" }
+        out.push(mark)
+        out.push(" ")
+        out.push(l.text.clone())
+    }
+    out
+}

@@ -1,0 +1,99 @@
+namespace cruor
+
+// P0.3: remote subresource cache lives in the user app data tree
+// (`$HOME/.cruor-data/remote`, or `.cruor-data/remote` without Env), never
+// inside the untrusted document directory. Pure path tests need no capability;
+// the MemFs test verifies no file is created under the document base.
+
+fn p0_abc_hash() -> str {
+    // FIPS 180-4 known answer for "abc".
+    "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+}
+
+fn p0_remote_dom(tag: str, attr: str, value: str) -> (Dom, u64) {
+    let d = Dom.new()
+    let root = d.add(.Document, "", NO_PARENT)
+    let node = d.add(.Element, tag, root)
+    d.set_attr(node, attr, value)
+    (d, node)
+}
+
+test "p0.3 remote_cache_root anchors to HOME/.cruor-data/remote" {
+    assert remote_cache_root("/home/jp") == "/home/jp/.cruor-data/remote"
+    assert remote_cache_root("  /home/jp  ") == "/home/jp/.cruor-data/remote"
+    assert remote_cache_root("/home/jp").starts_with(disk_user_app_dir_from("/home/jp"))
+    assert disk_user_app_dir_from("/home/jp") == "/home/jp/.cruor-data"
+    // Unsafe or unavailable HOME falls back to the shared CWD-relative tree.
+    assert remote_cache_root("") == ".cruor-data/remote"
+    assert remote_cache_root("relative") == ".cruor-data/remote"
+    assert remote_cache_root("/home/../etc") == ".cruor-data/remote"
+    assert remote_cache_root("/home/bad space") == ".cruor-data/remote"
+    assert remote_cache_root_default() == ".cruor-data/remote"
+    assert REMOTE_CACHE_DIR == "remote"
+}
+
+test "p0.3 remote_cache_path_in uses deterministic SHA-256 of the trimmed URL" {
+    let root = remote_cache_root("/home/jp")
+    let abc = remote_cache_path_in(root, "abc")
+    assert abc == "/home/jp/.cruor-data/remote/${p0_abc_hash()}.bin"
+    assert remote_cache_path_in(root, "  abc  ") == abc
+
+    let u = "http://example.com/a.css"
+    let k1 = remote_cache_path_in(root, u)
+    let k2 = remote_cache_path_in(root, "  ${u}  ")
+    let k3 = remote_cache_path_in(root, "http://example.com/b.css")
+    assert k1 == k2
+    assert k1 != k3
+    assert k1.starts_with("${root}/")
+    assert k1.ends_with(".bin")
+    assert k1.len() == "${root}/".len() + 64 + 4
+    assert k1.starts_with("/home/jp/.cruor-data/remote/")
+    assert !k1.contains("..")
+}
+
+test "p0.3 remote_cache_path ignores the document base" {
+    let u = "http://example.com/a.css"
+    let expected = ".cruor-data/remote/${p0_abc_hash()}.bin"
+    assert remote_cache_path("", "abc") == expected
+    let a = remote_cache_path("site/page.html", u)
+    let b = remote_cache_path("other/nested/deep/page.html", u)
+    let c = remote_cache_path("/untrusted/doc/dir", u)
+    assert a == b && b == c
+    assert a == remote_cache_path_in(remote_cache_root_default(), u)
+    assert !a.contains(".cruor-remote-cache")
+    assert !a.contains("site/")
+    assert !a.contains("other/")
+    assert !a.contains("untrusted")
+}
+
+test "p0.3 remote cache paths reject unsafe roots" {
+    let u = "http://example.com/a.css"
+    assert remote_cache_path_in("", u) == ""
+    assert remote_cache_path_in("..", u) == ""
+    assert remote_cache_path_in("a/../b", u) == ""
+    assert remote_cache_path_in("/home/../etc", u) == ""
+    assert remote_cache_path_in("a\\b", u) == ""
+    assert remote_cache_path_in("bad name", u) == ""
+    assert disk_data_path("..", "a.bin") == ""
+    assert disk_data_path(".cruor-data/remote", "a.bin") == ".cruor-data/remote/a.bin"
+    assert disk_data_path("/home/jp/.cruor-data/remote", "a.bin") == "/home/jp/.cruor-data/remote/a.bin"
+    assert disk_safe_abs_dir(remote_cache_root("/home/jp"))
+    assert !disk_safe_abs_dir("relative/path")
+}
+
+test "p0.3 materialize_remote never writes inside the document directory" {
+    provide { std.sys.MemFs } {
+        provide { http.Client.Stub(http.ClientStubConfig.empty()) } {
+            http.ClientStubCtrl.on_get("/style.css", 200, "body { background: #ff0000 }")
+            let (d, link) = p0_remote_dom("link", "href", "http://127.0.0.1:8080/style.css")
+            d.set_attr(link, "rel", "stylesheet")
+            let url = "http://127.0.0.1:8080/style.css"
+            let cached = remote_cache_path("pages/index.html", url)
+            assert materialize_remote(d, "pages/index.html") == 1
+            assert std.sys.Fs.exists(cached)?
+            assert load_text("pages/index.html", url) == "body { background: #ff0000 }"
+            assert !std.sys.Fs.exists("pages")?
+            assert !std.sys.Fs.exists("pages/.cruor-remote-cache")?
+        }
+    }
+}

@@ -1,17 +1,32 @@
 namespace cruor_sandbox
 
 // Pure decision helpers from the Linux Landlock backend.
-// Ported from crates/sandbox/src/linux.rs.
+// Ported from crates/sandbox/src/linux.rs, extended for WP P0.1 network
+// confinement and honest enforcement reporting.
 //
 // Blocked: the Landlock backend itself (`landlock` crate, `rustix` syscalls,
 // ABI probing, PathFd rules, restrict_self, no_new_privs, dumpable) needs FFI.
 // What is portable is the logic that decides whether an obtained ruleset
 // counts as a real sandbox; it is ported and tested here (NOTES.md).
 
-// Decides whether the obtained restriction is a real sandbox. `all_threads`
-// is requested only when the kernel can grant it; the renderer applies the
-// policy before spawning any worker thread, so a fully enforced single-thread
-// ruleset is still Enforced (M3#4).
+// Landlock ABI that introduced `handled_access_net` with
+// `LANDLOCK_ACCESS_NET_BIND_TCP` / `LANDLOCK_ACCESS_NET_CONNECT_TCP`
+// (Linux userspace API, "TCP bind and connect (ABI < 4)").
+pub const LANDLOCK_NET_ABI: u64 = 4u64
+
+// Return codes of `blood_cruor_landlock_apply` in
+// `third_party/ui/linux/sandbox_linux.c`.
+pub const LANDLOCK_MODE_UNSUPPORTED: i64 = 0i64
+pub const LANDLOCK_MODE_FS_AND_NET: i64 = 1i64
+pub const LANDLOCK_MODE_FS_ONLY: i64 = 2i64
+pub const LANDLOCK_ERR_ERROR: i64 = -1i64
+pub const LANDLOCK_ERR_NET_UNAVAILABLE: i64 = -2i64
+
+// Decides whether the obtained restriction is a real filesystem sandbox.
+// `all_threads` is requested only when the kernel can grant it; the renderer
+// applies the policy before spawning any worker thread, so a fully enforced
+// single-thread ruleset is still Enforced (M3#4). This helper is filesystem
+// scoped: network confinement is checked by `enforcement_mode_with_network`.
 pub fn enforcement_mode(
     all_threads_requested: bool,
     ruleset_fully_enforced: bool,
@@ -37,4 +52,67 @@ pub fn ruleset_or_error<T>(move chosen: Option<T>) -> Result<T, SandboxError> {
             "no Landlock ruleset could be built: renderer has no sandbox",
         )),
     }
+}
+
+// Whether this kernel ABI can deny TCP bind/connect via `handled_access_net`.
+pub fn landlock_network_abi_supported(abi: u64) -> bool { abi >= LANDLOCK_NET_ABI }
+
+// Whether a domain on `abi` actually confines network for this policy.
+pub fn landlock_net_confined(abi: u64, allow_network: bool) -> bool {
+    !allow_network && landlock_network_abi_supported(abi)
+}
+
+// ABI actually used by the C backend: a zero `requested` means "use the
+// kernel's version", and any request above `kernel` is clamped down.
+pub fn landlock_effective_abi(requested: u64, kernel: u64) -> u64 {
+    if requested == 0u64 || requested > kernel { kernel } else { requested }
+}
+
+// Extends `enforcement_mode` with the network dimension so `.Enforced` never
+// claims TCP confinement the kernel did not install.
+//
+// When `allow_network` is true, `.Enforced` describes full enforcement of the
+// requested policy (filesystem only; network is intentionally unrestricted and
+// `handled_access_net` is 0). When the policy denies network, `.Enforced`
+// requires ABI >= 4; a filesystem-only domain on an older kernel is
+// `BestEffort`, and the caller must fail closed rather than render.
+pub fn enforcement_mode_with_network(
+    fs_mode: SandboxMode,
+    abi: u64,
+    allow_network: bool,
+) -> SandboxMode {
+    if fs_mode != SandboxMode.Enforced { return fs_mode }
+    if allow_network || landlock_net_confined(abi, false) {
+        SandboxMode.Enforced
+    } else {
+        SandboxMode.BestEffort
+    }
+}
+
+// Maps a `blood_cruor_landlock_apply` return code to an honest result.
+// Fails closed on 0 (unavailable), -1 (ruleset error), -2 (network denial
+// unsupported by kernel ABI), and on any code inconsistent with `allow_network`.
+pub fn landlock_mode_from_rc(rc: i64, allow_network: bool) -> Result<SandboxMode, SandboxError> {
+    if rc == LANDLOCK_MODE_UNSUPPORTED {
+        return .Err(SandboxError.new("landlock unavailable; refusing unsandboxed render"))
+    }
+    if rc == LANDLOCK_ERR_NET_UNAVAILABLE {
+        return .Err(SandboxError.new(
+            "landlock ABI v4+ required to deny network; refusing unsandboxed render",
+        ))
+    }
+    if rc == LANDLOCK_MODE_FS_AND_NET {
+        if allow_network {
+            return .Err(SandboxError.new("inconsistent landlock reply: network confinement with allow_network"))
+        }
+        return .Ok(SandboxMode.Enforced)
+    }
+    if rc == LANDLOCK_MODE_FS_ONLY {
+        if !allow_network {
+            return .Err(SandboxError.new("landlock did not confine network; refusing unsandboxed render"))
+        }
+        // Filesystem enforced; network intentionally unrestricted by policy.
+        return .Ok(SandboxMode.Enforced)
+    }
+    .Err(SandboxError.new("landlock ruleset could not be applied"))
 }

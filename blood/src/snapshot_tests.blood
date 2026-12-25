@@ -1,0 +1,142 @@
+namespace cruor
+
+// Tests for snapshot.blood: stable refs, role mapping, delta diff, focus and caps.
+
+const SNAP_TODO_HTML: str = "<html><body><h1 id=\"title\">Todos</h1><input type=\"text\" id=\"new\" placeholder=\"What needs doing?\"><button id=\"add\">Add</button><label for=\"buy\">Buy bread</label><input type=\"checkbox\" id=\"buy\"><a id=\"docs\" href=\"/help\">Help</a><table><tbody><tr><td>A</td><td>1</td></tr></tbody></table></body></html>"
+
+test "snapshot collapse normalizes whitespace" {
+    assert snap_collapse("  a\t\n  b   ") == "a b"
+    assert snap_collapse("   ") == ""
+    assert snap_ref_str(7) == "e7"
+}
+
+test "snapshot maps roles labels values and href" {
+    let d = parse(SNAP_TODO_HTML)
+    let s = snapshot_dom(d, Snapshot.new())
+    let text = render_snapshot(s)
+    assert text.contains("heading 1 \"Todos\" e1")
+    assert text.contains("textbox \"What needs doing?\" e2")
+    assert text.contains("button \"Add\" e3")
+    assert text.contains("checkbox \"Buy bread\" e4")
+    assert text.contains("link \"Help\" e5 -> /help")
+    assert text.contains("row: A | 1 e6")
+    let e = s.entries[1]
+    assert e.ref_num == 2
+    assert d.tag(e.node) == "input"
+    assert snap_entry_by_mark(s, e.mark).is_some()
+}
+
+test "snapshot captures checked state and input value" {
+    let d = parse("<html><body><input type=\"text\" id=\"q\" value=\"milk\"><label for=\"c\">Buy</label><input type=\"checkbox\" id=\"c\" checked></body></html>")
+    let s = snapshot_dom(d, Snapshot.new())
+    let text = render_snapshot(s)
+    assert text.contains("textbox \"\" value=\"milk\" e1")
+    assert text.contains("checkbox \"Buy\" e2 [checked]")
+}
+
+test "snapshot refs survive DOM recreation" {
+    let d1 = parse(SNAP_TODO_HTML)
+    let s1 = snapshot_dom(d1, Snapshot.new())
+    let d2 = parse(SNAP_TODO_HTML)
+    let s2 = snapshot_dom(d2, s1)
+    assert s1.entries.len() == 6
+    assert s2.entries.len() == 6
+    assert s2.next_ref == s1.next_ref
+    let i = 0
+    while i < s1.entries.len() {
+        assert s1.entries[i].ref_num == s2.entries[i].ref_num
+        assert s1.entries[i].mark == s2.entries[i].mark
+        i += 1
+    }
+}
+
+test "snapshot retires refs and never reuses them" {
+    let d1 = parse("<html><body><button id=\"a\">A</button><button id=\"b\">B</button></body></html>")
+    let s1 = snapshot_dom(d1, Snapshot.new())
+    assert snap_entry_by_mark(s1, "i:button:a").is_some()
+    let d2 = parse("<html><body><button id=\"b\">B</button><button id=\"c\">C</button></body></html>")
+    let s2 = snapshot_dom(d2, s1)
+    assert s2.entries[0].mark == "i:button:b"
+    assert s2.entries[0].ref_num == 2
+    assert s2.entries[1].mark == "i:button:c"
+    assert s2.entries[1].ref_num == 3
+    assert s2.next_ref == 4
+    assert s2.entries.len() == 2
+}
+
+test "snapshot focused marker survives into next snapshot" {
+    let d = parse(SNAP_TODO_HTML)
+    let base = snapshot_dom(d, Snapshot.new())
+    let e = base.entries[2]
+    let s = snapshot_dom_focused(d, base, .Some(e.node))
+    assert render_snapshot(s).contains("button \"Add\" e3 (focused)")
+    assert s.focus_ref == 3
+    let next = snapshot_dom(d, s)
+    assert render_snapshot(next).contains("button \"Add\" e3 (focused)")
+    let cleared = snapshot_with_focus_ref(next, 0)
+    assert !render_snapshot(cleared).contains("(focused)")
+}
+
+test "diff emits add remove and change lines" {
+    let before = "<html><body><h1 id=\"t\">Todos</h1><input type=\"checkbox\" id=\"c\"><label for=\"c\">Buy bread</label><button id=\"r\">Remove</button></body></html>"
+    let after = "<html><body><h1 id=\"t\">Todos</h1><input type=\"checkbox\" id=\"c\" checked><label for=\"c\">Buy bread</label><button id=\"a\">Add</button></body></html>"
+    let s1 = snapshot_dom(parse(before), Snapshot.new())
+    let s2 = snapshot_dom(parse(after), s1)
+    let out = render_diff(diff(s1, s2))
+    assert out.contains("~ checkbox \"Buy bread\" e2 [checked]")
+    assert out.contains("+ button \"Add\" e4")
+    assert out.contains("- button \"Remove\" e3")
+}
+
+test "diff keeps stable ref on text edit with id" {
+    let s1 = snapshot_dom(parse("<html><body><h1 id=\"t\">A</h1></body></html>"), Snapshot.new())
+    let s2 = snapshot_dom(parse("<html><body><h1 id=\"t\">B</h1></body></html>"), s1)
+    assert render_diff(diff(s1, s2)) == "~ heading 1 \"B\" e1"
+    assert s2.entries[0].ref_num == 1
+}
+
+test "diff marks focus and external notes with bang" {
+    let d = parse(SNAP_TODO_HTML)
+    let s1 = snapshot_with_focus_ref(snapshot_dom(d, Snapshot.new()), 1)
+    let s2 = snapshot_with_focus_ref(snapshot_dom(d, s1), 3)
+    let notes: Vec<str> = ["link /help is dead"]
+    let out = render_diff(diff_with_notes(s1, s2, notes))
+    assert out.contains("! focus e3")
+    assert out.contains("! link /help is dead")
+}
+
+test "snapshot caps shown entries and text length" {
+    let html = "<html><body>"
+    let i: u64 = 0
+    while i < 700 {
+        html.push("<p>item ${i}</p>")
+        i += 1
+    }
+    html.push("</body></html>")
+    let s = snapshot_dom(parse(html), Snapshot.new())
+    assert s.entries.len() == SNAP_MAX_SHOWN
+    assert s.truncated
+    let long = ""
+    let k: u64 = 0
+    while k < 300 {
+        long.push("a")
+        k += 1
+    }
+    let s2 = snapshot_dom(parse("<html><body><p>${long}</p></body></html>"), Snapshot.new())
+    assert s2.entries[0].name.len() == SNAP_MAX_TEXT + 3
+    assert s2.entries[0].name.ends_with("...")
+}
+
+test "diff compacts repeated simple rows" {
+    let s1 = Snapshot.new()
+    let html = "<html><body><table><tbody>"
+    let i: u64 = 0
+    while i < 5 {
+        html.push("<tr><td>item ${i}</td><td>${i}</td></tr>")
+        i += 1
+    }
+    html.push("</tbody></table></body></html>")
+    let s2 = snapshot_dom(parse(html), s1)
+    let out = render_diff(diff(s1, s2))
+    assert out.contains("5 rows: row: item 0 | 0 .. row: item 4 | 4")
+}

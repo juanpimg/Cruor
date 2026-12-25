@@ -1,12 +1,16 @@
 namespace cruor
 
-// Per-site cookie jar (RFC 6265 subset) used by the browser shell.
+// Per-site cookie jar (RFC 6265 / RFC 6265bis subset) used by the browser
+// shell.
 //
 // The jar is scoped to an origin so a page cannot read another site's cookies.
 // Expiry uses epoch seconds; `0` means "session cookie" (kept until the jar is
 // dropped), matching what most sites expect from a fresh browser session.
 // Caps are enforced on insertion: JAR_MAX_PER_HOST, JAR_MAX_BYTES and
 // JAR_MAX_COOKIES; expired cookies are purged whenever possible.
+// SameSite is stored on every JarCookie (Lax default) and set by
+// apply_set_cookies; see `header_for` for the current request-context
+// limitation and `JarCookie.allows_request` for the pure decision helper.
 
 pub const JAR_MAX_COOKIES: u64 = 180
 pub const JAR_MAX_PER_HOST: u64 = 50
@@ -25,6 +29,9 @@ pub struct JarCookie {
     pub http_only: bool,
     /// Epoch seconds; 0 for a session cookie.
     pub expires_at: u64,
+    /// RFC 6265bis §5.4.7: "Lax" (absent/invalid default), "Strict" or "None".
+    /// Defaults to Lax so existing struct literals stay valid.
+    pub same_site: str = "Lax",
 }
 
 pub struct CookieJar {
@@ -44,7 +51,8 @@ pub fn jar_domain_match(host: str, domain: str) -> bool {
     let h = jar_normalize(host.clone())
     let d = jar_normalize(domain.clone())
     if d.len() == 0 || h.len() == 0 { return false }
-    // PSL-lite (audit R2 #13): no non-IP host may carry a public-suffix cookie.
+    // Bounded vendored PSL (audit R2 #13): no non-IP host may carry a
+    // public-suffix cookie.
     if cookie_is_public_suffix(d.clone()) && !cookie_is_ip(h.clone()) { return false }
     if h == d { return true }
     // Reuse the IP-aware suffix rule of the pure cookie layer.
@@ -91,11 +99,25 @@ pub fn jar_is_expired_at(c: JarCookie, now: u64) -> bool {
     now > 0 && now >= c.expires_at
 }
 
+/// RFC 6265bis §5.8.3 SameSite decision for this stored cookie; delegates to
+/// `cookie_samesite_allows`. Callers with site-for-cookies / navigation context
+/// can filter `jar.cookies` with this before sending them.
+pub fn JarCookie.allows_request(c: JarCookie, cross_site: bool, top_level: bool, safe_method: bool) -> bool {
+    cookie_samesite_allows(c.same_site.clone(), cross_site, top_level, safe_method)
+}
+
 /// The `Cookie` header value for a request to `host` with `path`.
 ///
 /// Cookies that expired by `now` (when `now > 0`) are skipped, as are `secure`
 /// cookies on a non-https request. Entries are ordered by descending path
 /// length (RFC 6265 §5.4 step 2); ties keep jar order.
+///
+/// shortcut: no same-site / navigation context reaches `header_for`, so every
+/// request is currently treated as top-level same-site; Lax and Strict cookies
+/// are therefore both sent on cross-site subresources. SameSite=None cookies
+/// already require Secure at parse time and so cannot leak over http. Full
+/// SameSite filtering needs the request's site-for-cookies and HTTP method in
+/// the callers (`main.blood`, `ui.blood`) and is deferred to a later WP.
 pub fn CookieJar.header_for(jar: CookieJar, host: str, path: str, secure: bool, now: u64) -> str {
     let matched: Vec<(u64, u64, str)> = []
     for i in 0..jar.cookies.len() {
@@ -143,7 +165,8 @@ pub fn CookieJar.store(jar: CookieJar, c: JarCookie) -> CookieJar {
 /// cookies expired at `now` as well as deletion cookies.
 pub fn CookieJar.store_at(jar: CookieJar, c: JarCookie, now: u64) -> CookieJar {
     let base = CookieJar.purge_expired(jar, now)
-    // PSL-lite (audit R2 #13): never persist a public-suffix domain cookie.
+    // Bounded vendored PSL (audit R2 #13): never persist a public-suffix domain
+    // cookie.
     if cookie_is_public_suffix(c.domain.clone()) { return base }
     if jar_is_expired_at(c.clone(), now) {
         // RFC 6265 §5.3: a cookie already expired deletes the matching cookie.
@@ -157,6 +180,10 @@ pub fn CookieJar.store_at(jar: CookieJar, c: JarCookie, now: u64) -> CookieJar {
         }
         return CookieJar { cookies: jar_enforce_bounds(out) }
     }
+    // RFC 6265bis §5.4.7: defense in depth for manually constructed or
+    // disk-decoded cookies (parsing already rejects SameSite=None without
+    // Secure).
+    if c.same_site == COOKIE_SAMESITE_NONE && !c.secure { return base }
     let out: Vec<JarCookie> = []
     let replaced = false
     for i in 0..base.cookies.len() {
@@ -280,7 +307,8 @@ pub fn cookie_expires_from_header(header: str) -> Option<u64> {
 /// Applies all `Set-Cookie` headers to the jar. The default path comes from
 /// the request URL when a header has no Path attribute. Max-Age wins over
 /// Expires when both are present (RFC 6265 §5.3); an expired cookie deletes
-/// the matching entry via `CookieJar.store_at`.
+/// the matching entry via `CookieJar.store_at`. SameSite, __Host- and
+/// __Secure- are enforced by `cookie_parse_set_cookie` (RFC 6265bis).
 pub fn apply_set_cookies(jar: CookieJar, headers: Vec<str>, resp_url: str, now: u64) -> CookieJar {
     let out = jar.clone()
     let host = cookie_host_from_url(resp_url.clone())
@@ -313,6 +341,7 @@ pub fn apply_set_cookies(jar: CookieJar, headers: Vec<str>, resp_url: str, now: 
                     secure: c.secure,
                     http_only: c.http_only,
                     expires_at: expires,
+                    same_site: c.same_site.clone(),
                 }
                 out = CookieJar.store_at(out, jc, now)
             }
