@@ -43,6 +43,9 @@ HISTORICAL_GATES: dict[str, str] = {
     "deslop_doc": "deslop-please allowlist and doc were written for the Rust tree",
     "deslop_allowlist": "rules such as time-in-test belong to the retired Rust allowlist",
     "agent_index_refs": "docs/AGENT-INDEX.md lists Rust-era paths, not docs/blood-port/*",
+    "wp_dashboard": "Rust work-package generator matrix (docs/work-packages/BOARD.md is generated)",
+    "closed_work_packages": "Rust work-package ledger (absent in the Blood tree)",
+    "window_ui": "Rust chrome/ui golden fixtures (tests/fixtures/chrome/ui/ retired)",
     "toolchain_config": "requires rust-toolchain.toml or Cargo.toml",
     "fuzz_manifest": "requires fuzz/Cargo.toml (cargo-fuzz)",
     "fixture_links": "render asset symlinks point into retired crates/image/tests",
@@ -189,7 +192,6 @@ GATES: tuple[tuple[str, tuple[str, ...]], ...] = (
     ("real_site_manifest", (PY, "tools/check_real_site_manifest.py")),
     ("status_json", (PY, "tools/check_status_json.py")),
     ("work_packages", (PY, "tools/check_work_packages.py")),
-    ("wp_dashboard", (PY, "tools/wp_dashboard.py", "--check")),
     ("depth_inventory", (PY, "tools/depth_inventory.py", "--check")),
     ("python_syntax", (PY, "tools/check_python_syntax.py")),
     ("progress_consistency", (PY, "tools/check_progress_consistency.py")),
@@ -201,7 +203,6 @@ GATES: tuple[tuple[str, tuple[str, ...]], ...] = (
     ("doc_images", (PY, "tools/check_doc_images.py")),
     ("coverage_json", (PY, "tools/check_coverage_json.py")),
     ("real_site_html", (PY, "tools/check_real_site_html.py")),
-    ("closed_work_packages", (PY, "tools/check_closed_work_packages.py")),
     ("workflow_metadata", (PY, "tools/check_workflow_metadata.py")),
     ("coverage_svg", (PY, "tools/check_coverage_svg.py")),
     ("progress_svg", (PY, "tools/check_progress_svg.py")),
@@ -216,7 +217,6 @@ GATES: tuple[tuple[str, tuple[str, ...]], ...] = (
     ("wp_generator_functions", (PY, "tools/check_wp_generator_functions.py")),
     # Synthetic contract tests of the checkers whose real `--check` needs
     # artifacts that are not versioned in the Blood port.
-    ("window_ui", (PY, "-m", "unittest", "tools.test_check_window_ui")),
     ("fixture_hashes", (PY, "tools/check_fixture_hashes.py")),
     ("milestone", (PY, "-m", "unittest", "tools.test_check_milestone")),
     ("production_allowlists", (PY, "tools/production_gate.py", "--check-allowlists")),
