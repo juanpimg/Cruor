@@ -2,7 +2,18 @@ namespace cruor
 
 // Sandboxed renderer worker entrypoint (`cruor --renderer-worker`).
 // Enforces fail-closed Landlock confinement with zero network access before
-// servicing pure HTML-to-RGBA/layout render requests over stdin/stdout or fd 3.
+// servicing framed `WorkerIn` -> `WorkerOut` IPC messages over `WORKER_CHILD_FD` (fd 3).
+
+/// Mutable document state held inside one isolated renderer worker.
+pub struct RendererWorkerState {
+    pub html: str,
+    pub width: u64,
+    pub closed: bool,
+}
+
+pub fn RendererWorkerState.new() -> RendererWorkerState {
+    RendererWorkerState { html: "<html><head><title>Cruor</title></head><body></body></html>", width: 1024u64, closed: false }
+}
 
 /// Builds a minimal deny-by-default sandbox policy for renderer workers:
 /// no filesystem writes and no network access.
@@ -27,4 +38,86 @@ pub fn worker_apply_sandbox() -> u8 needs { ui.Landlock, std.sys.Stdio } {
 /// Runs one pure render pass for a worker request (no Fs, no Net).
 pub fn worker_render_pure(html: str, width: u64) -> Rendered {
     render_document_pure(html, width, "")
+}
+
+/// Dispatches one decoded `WorkerIn` message against `st` and returns the
+/// matching framed `WorkerOut` response. Pure (no Fs, no Net).
+pub fn worker_dispatch_frame(id: u64, msg: WorkerIn, mut st: RendererWorkerState) -> SandboxFrame {
+    match msg {
+        .Ping => SandboxFrame.Out { id, msg: WorkerOut.Pong },
+        .Open { url, width, headers: _ } => {
+            let w: u64 = if width > 0u32 { width.to_u64() } else { 1024u64 }
+            st.width = w
+            if url.starts_with("<") {
+                st.html = url.clone()
+            } else {
+                st.html = "<html><head><title>${url}</title></head><body>${url}</body></html>"
+            }
+            let r = render_document_pure(st.html.clone(), st.width, "")
+            SandboxFrame.Out { id, msg: WorkerOut.Snapshot { text: r.title, diff: Option.None } }
+        }
+        .Snapshot => {
+            let r = render_document_pure(st.html.clone(), st.width, "")
+            SandboxFrame.Out { id, msg: WorkerOut.Snapshot { text: r.title, diff: Option.None } }
+        }
+        .Eval { source } => {
+            let ix = js.run(source)
+            match ix.error {
+                .Some(err) => SandboxFrame.Out { id, msg: WorkerOut.Error { code: 1u32, message: ix.inspect(err) } },
+                .None => {
+                    let out = if ix.printed.len() > 0u64 { ix.printed[ix.printed.len() - 1u64].clone() } else { "".clone() }
+                    SandboxFrame.Out { id, msg: WorkerOut.Result { value: out } }
+                }
+            }
+        }
+        .Close => {
+            st.closed = true
+            SandboxFrame.Out { id, msg: WorkerOut.Closed }
+        }
+        .Step { cmd: _, target: _, value: _ } => SandboxFrame.Out { id, msg: WorkerOut.Ready },
+        .SetPolicy { env: _ } => SandboxFrame.Out { id, msg: WorkerOut.Ready },
+    }
+}
+
+/// Services length-prefixed `SandboxFrame` requests over `WORKER_CHILD_FD` (fd 3)
+/// until `WorkerIn.Close`, EOF, or a fatal IPC error.
+pub fn worker_serve_ipc() -> u8 needs { WorkerProcess } {
+    let st = RendererWorkerState.new()
+    let pending: Vec<u8> = []
+    let buf: Vec<u8> = []
+    let k: u64 = 0u64
+    while k < 4096u64 {
+        buf.push(0u8)
+        k += 1u64
+    }
+    while !st.closed {
+        let n = worker_recv_msg(WORKER_CHILD_FD, mut buf, 30000i64)
+        if n <= 0i64 { break }
+        let i: u64 = 0u64
+        while i < n.to_u64() {
+            pending.push(buf[i])
+            i += 1u64
+        }
+        match sandbox_frame_decode_in(pending.view_of()) {
+            .Some((id, msg, consumed)) => {
+                let rem: Vec<u8> = []
+                let j = consumed
+                while j < pending.len() {
+                    rem.push(pending[j])
+                    j += 1u64
+                }
+                pending = rem
+                let resp = worker_dispatch_frame(id, msg, mut st)
+                match resp {
+                    .Out { id: rid, msg: out_msg } => {
+                        let wire = sandbox_frame_encode_out(rid, move out_msg)
+                        let _ = worker_send_msg(WORKER_CHILD_FD, wire.view_of())
+                    }
+                    .In { id: _, msg: _ } => {},
+                }
+            }
+            .None => {},
+        }
+    }
+    0u8
 }
