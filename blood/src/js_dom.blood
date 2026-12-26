@@ -52,13 +52,24 @@ pub fn run_scripts_bounded(
     ScriptRun { dom, errors, logs, count }
 }
 
-// Host-facing variant that keeps `Interp` (and its listener/timer heap state)
-// alive, with a deterministic clock in milliseconds for timer registration.
-pub fn run_scripts_interp(
+fn lookup_external_script(sources: Vec<(str, str)>, raw_src: str) -> Option<str> {
+    let want = raw_src.trim().clone()
+    for pair in sources {
+        if pair.0 == want || pair.0 == raw_src {
+            return .Some(pair.1.clone())
+        }
+    }
+    .None
+}
+
+// Host-facing variant that executes both inline `<script>` elements and
+// pre-fetched external `<script src="...">` sources in document order.
+pub fn run_scripts_interp_with_externals(
     move d: cruor.Dom,
     max_scripts: u64,
     max_source_bytes: u64,
     now_ms: u64,
+    external_sources: Vec<(str, str)>,
 ) -> InterpRun {
     let ix = Interp.new()
     ix.dom = d
@@ -73,29 +84,45 @@ pub fn run_scripts_interp(
         match next_script(ix.dom, executed) {
             .Some(id) => {
                 executed.push(id)
-                // External scripts have no inline source to execute.
-                if cruor.Dom.attr(ix.dom, id, "src") is .Some(_) {
-                    continue
+                let src_opt: Option<str> = match cruor.Dom.attr(ix.dom, id, "src") {
+                    .Some(raw_src) => lookup_external_script(external_sources.clone(), raw_src),
+                    .None => .Some(node_text(ix.dom, id)),
                 }
-                let src = node_text(ix.dom, id)
-                total_bytes += src.len()
-                if total_bytes > max_source_bytes { break }
-                match ix.run_source(src) {
-                    .Some(v) => {
-                        let text = ix.inspect(v)
-                        errors.push(text)
+                match src_opt {
+                    .Some(src) => {
+                        total_bytes += src.len()
+                        if total_bytes > max_source_bytes { break }
+                        match ix.run_source(src) {
+                            .Some(v) => {
+                                let text = ix.inspect(v)
+                                errors.push(text)
+                            },
+                            .None => {},
+                        }
+                        count += 1
                     },
-                    .None => {},
+                    .None => continue,
                 }
-                count += 1
             },
             .None => break,
         }
     }
-    // ECMA-262 §9.5: drain Promise microtasks queued by the inline scripts.
+    // ECMA-262 §9.5: drain Promise microtasks queued by scripts.
     ix.drain_jobs()
     let logs = ix.printed.clone()
     InterpRun { ix, errors, logs, count }
+}
+
+// Host-facing variant that keeps `Interp` (and its listener/timer heap state)
+// alive, with a deterministic clock in milliseconds for timer registration.
+pub fn run_scripts_interp(
+    move d: cruor.Dom,
+    max_scripts: u64,
+    max_source_bytes: u64,
+    now_ms: u64,
+) -> InterpRun {
+    let none_ext: Vec<(str, str)> = []
+    run_scripts_interp_with_externals(move d, max_scripts, max_source_bytes, now_ms, none_ext)
 }
 
 // Convenience for hosts that only want the mutated tree.

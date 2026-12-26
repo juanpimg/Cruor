@@ -1,0 +1,178 @@
+namespace cruor
+
+// Interactive HTML form controls: hit-testing boxes, mutating input/checkbox
+// state in the DOM, and resolving submit buttons into `FormRequest` objects.
+// Clean-room from WHATWG HTML §4.10.21 (Form submission algorithm).
+
+pub struct PageControl {
+    pub x: u64,
+    pub y: u64,
+    pub w: u64,
+    pub h: u64,
+    pub node: u64,
+    pub tag: str,
+    pub kind: str,
+    pub name: str,
+    pub form_id: u64,
+}
+
+fn ctrl_find_form(d: Dom, node: u64) -> u64 {
+    let cur = node
+    let depth: u64 = 0
+    while cur != NO_PARENT && cur < d.len() && depth < MAX_DOM_DEPTH {
+        if d.kind(cur) == .Element && cruor_css.to_ascii_lowercase(d.tag(cur)) == "form" {
+            return cur
+        }
+        cur = d.parent(cur)
+        depth += 1
+    }
+    NO_PARENT
+}
+
+fn page_controls_walk(d: Dom, l: Layout, idx: u64, mut out: Vec<PageControl>, depth: u64) {
+    if depth >= MAX_DOM_DEPTH || idx >= l.boxes.len() { return }
+    let b = l.boxes[idx]
+    if b.node < d.len() && d.kind(b.node) == .Element {
+        let tag = cruor_css.to_ascii_lowercase(d.tag(b.node))
+        if tag == "input" || tag == "textarea" || tag == "select" || tag == "button" {
+            let kind = match d.attr(b.node, "type") {
+                .Some(t) => cruor_css.to_ascii_lowercase(t),
+                .None => if tag == "button" { "submit".clone() } else { "text".clone() },
+            }
+            let name = match d.attr(b.node, "name") { .Some(v) => v, .None => "".clone() }
+            let form_id = ctrl_find_form(d, b.node)
+            out.push(PageControl {
+                x: b.x,
+                y: b.y,
+                w: b.width,
+                h: b.height,
+                node: b.node,
+                tag,
+                kind,
+                name,
+                form_id,
+            })
+        }
+    }
+    let children = b.children.clone()
+    for ch in children {
+        page_controls_walk(d, l, ch, mut out, depth + 1)
+    }
+}
+
+/// Collects every interactive form control box from `l` in tree order.
+pub fn page_controls(d: Dom, l: Layout) -> Vec<PageControl> {
+    let out: Vec<PageControl> = []
+    if l.boxes.len() > 0 {
+        page_controls_walk(d, l, l.root(), mut out, 0)
+    }
+    out
+}
+
+/// Returns the topmost (last in tree order) form control containing `(px, py)`.
+pub fn control_at(controls: Vec<PageControl>, px: u64, py: u64) -> Option<PageControl> {
+    let i = controls.len()
+    while i > 0 {
+        i -= 1
+        let c = controls[i].clone()
+        if px >= c.x && px < c.x + c.w && py >= c.y && py < c.y + c.h {
+            return .Some(c)
+        }
+    }
+    .None
+}
+
+fn dom_replace_attr(mut d: Dom, node: u64, name: str, value: str) {
+    let kept: Vec<Attr> = []
+    let target = cruor_css.to_ascii_lowercase(name.clone())
+    for a in d.nodes[node].attrs.clone() {
+        if cruor_css.to_ascii_lowercase(a.name.clone()) != target {
+            kept.push(a.clone())
+        }
+    }
+    kept.push(Attr { name: name.clone(), value: value.clone() })
+    d.nodes[node].attrs = kept
+}
+
+fn dom_remove_attr(mut d: Dom, node: u64, name: str) {
+    let kept: Vec<Attr> = []
+    let target = cruor_css.to_ascii_lowercase(name.clone())
+    for a in d.nodes[node].attrs.clone() {
+        if cruor_css.to_ascii_lowercase(a.name.clone()) != target {
+            kept.push(a.clone())
+        }
+    }
+    d.nodes[node].attrs = kept
+}
+
+/// Updates the editable value of an `<input>` or `<textarea>` node.
+pub fn form_set_input_value(mut d: Dom, node: u64, value: str) -> bool {
+    if node >= d.len() || d.kind(node) != .Element { return false }
+    let tag = cruor_css.to_ascii_lowercase(d.tag(node))
+    if tag == "input" {
+        dom_replace_attr(mut d, node, "value", value)
+        return true
+    }
+    if tag == "textarea" {
+        let found = false
+        for i in 0..d.child_count(node) {
+            let ch = d.child(node, i)
+            if d.kind(ch) == .Text {
+                d.set_text(ch, value.clone())
+                found = true
+                break
+            }
+        }
+        if !found {
+            let _ = d.add_text(value, node)
+        }
+        return true
+    }
+    false
+}
+
+/// Toggles the `checked` state of an `<input type="checkbox">` node.
+/// Returns the new checked state (`false` if node is not a checkbox).
+pub fn form_toggle_checkbox(mut d: Dom, node: u64) -> bool {
+    if node >= d.len() || d.kind(node) != .Element { return false }
+    if cruor_css.to_ascii_lowercase(d.tag(node)) != "input" { return false }
+    let kind = match d.attr(node, "type") { .Some(t) => cruor_css.to_ascii_lowercase(t), .None => "".clone() }
+    if kind != "checkbox" { return false }
+    match d.attr(node, "checked") {
+        .Some(_) => {
+            dom_remove_attr(mut d, node, "checked")
+            false
+        }
+        .None => {
+            dom_replace_attr(mut d, node, "checked", "checked")
+            true
+        }
+    }
+}
+
+/// Resolves a clicked submit button (`<button>` or `<input type="submit">`)
+/// inside a `<form>` into a ready-to-execute `FormRequest`.
+pub fn form_submit_for_control(d: Dom, ctrl: PageControl, base_url: str) -> Option<FormRequest> {
+    if ctrl.form_id == NO_PARENT || ctrl.form_id >= d.len() { return .None }
+    let is_submit = (ctrl.tag == "button" && ctrl.kind != "button" && ctrl.kind != "reset")
+        || (ctrl.tag == "input" && ctrl.kind == "submit")
+    if !is_submit { return .None }
+    let raw_action = match d.attr(ctrl.form_id, "action") { .Some(a) => a.trim().clone(), .None => "".clone() }
+    let action_url: str = if raw_action.len() == 0 {
+        base_url.trim().clone()
+    } else if raw_action.starts_with("http://") || raw_action.starts_with("https://") {
+        raw_action
+    } else if base_url.trim().len() > 0 {
+        let resolved: Option<str> = try {
+            let base = http.parse_url(base_url.trim().clone())?
+            let next = http.resolve_location(base, raw_action.clone())?
+            Option.Some(http.url_text(next))
+        } catch { _ => Option.None }
+        match resolved { .Some(u) => u, .None => raw_action }
+    } else {
+        raw_action
+    }
+    let method = match d.attr(ctrl.form_id, "method") { .Some(m) => m, .None => "GET".clone() }
+    let fields = form_collect_fields(d, ctrl.form_id)
+    .Some(form_build_request(action_url, method, fields))
+}
