@@ -117,7 +117,7 @@ python3 ../tools/check_no_compile_gates.py
 python3 /tmp/opencode/measure_h5.py   # PENDIENTE: script versionado equivalente en tools/
 ./cruor --frame-probe && ./cruor --cache-probe
 ```
-- Cero advertencias, 43/43 gates (y los nuevos que se añadan), paridad ≥93.57/83.32 sin regresión y subiendo tras P2.1.
+- Cero advertencias, 44/44 gates (y los nuevos que se añadan), paridad ≥93.57/83.32 sin regresión y subiendo tras P2.1.
 - Cada ola se entrega con commit atómico `-s`, salida pegada y limitaciones conocidas.
 
 ## 4. Delegación a subagentes (modelo CEO)
@@ -212,3 +212,19 @@ fail-closed) y paridad visual medida (93,57/83,32). Adopciones prioritarias
 Evitar: copiar el TLS 1.2 propio de BB (sin auditar), tratar procesos como
 sandbox, o importar su alcance/datos de terceros. `SECURITY.md` corregido
 para reflejar Landlock/seccomp enforced en headless y `caps: []` pendiente.
+
+
+## 9. Estado de ejecución — W12 (Batch D, 2026-12-26)
+
+Batch D **DONE** (2314/2314 tests, build ok, 44/44 gates):
+
+| WP | Estado | Entrega |
+|---|---|---|
+| **P0.6a** | Hecho | `blood/pkg/base` real (geometría extraída) + 11 esqueletos de paquete; `netio` con caps, `app` con FFI allowlist; workspace con 12 members |
+| **P0.6 gate** | Hecho | `tools/check_caps_boundary.py` + tests + registered (`44/44` activos); `caps boundary OK (12 packages)` |
+| **P0.9a/b** | Hecho | `src/net_policy.blood` (IANA/metadatos, IPv4/IPv6, mapped/NAT64/6to4) + guard en nav/remote/agent; flags `--allow-private-networks` y `--allow-origin`; metadata/loopback bloqueados por defecto verificado en CLI; DNS-rebinding y relays pendientes (`// shortcut:`) |
+| **P4.10a** | Hecho | `tools/measure_h5.py` versionado (93,57/83,32) + `tools/test_measure_h5.py` (9 tests) |
+| **P4.10b** | Hecho | `docs/ARCHITECTURE.md` actual (157 líneas), histórico en `docs/archive/ARCHITECTURE-RUST.md`, `docs/SUPPORT.md` |
+| **Pipeline W13/W14/W15** | En curso | `sandbox_protocol.blood` (IPC framing), `extract*.blood` (texto/markdown/links/tablas/metadata), `font_vector_tables*.blood` (sfnt/cmap/loca/glyf) con tests |
+
+Pendiente W12: P0.6b (extraer capas restantes a `pkg/*`, grants estrechos, FFI allowlist de `app`), DNS-rebinding (P0.9b.1), sub-recursos remotos con flag.

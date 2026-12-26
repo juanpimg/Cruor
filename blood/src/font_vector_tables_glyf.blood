@@ -1,0 +1,216 @@
+namespace cruor
+
+pub struct GlyphPoint {
+    pub x: i16 = 0
+    pub y: i16 = 0
+    pub on_curve: bool = false
+}
+pub struct GlyphComponent {
+    pub glyph_id: u16 = 0
+    pub flags: u16 = 0
+    pub dx: i16 = 0
+    pub dy: i16 = 0
+    pub xx: f32 = 1.0
+    pub xy: f32 = 0.0
+    pub yx: f32 = 0.0
+    pub yy: f32 = 1.0
+}
+pub struct GlyphOutline {
+    pub num_contours: i16 = 0
+    pub x_min: i16 = 0
+    pub y_min: i16 = 0
+    pub x_max: i16 = 0
+    pub y_max: i16 = 0
+    pub points: Vec<GlyphPoint> = []
+    pub contour_ends: Vec<u16> = []
+    pub components: Vec<GlyphComponent> = []
+    pub is_composite: bool = false
+}
+fn sfnt_parse_simple_glyph(bytes: [u8], start: u64, length: u64) -> Option<GlyphOutline> {
+    if length < 10 || start + length > bytes.len() { return .None }
+    let num_contours = match sfnt_read_i16(bytes, start) { .Some(v) => v, .None => return .None }
+    if num_contours < 0 { return .None }
+    let x_min = match sfnt_read_i16(bytes, start + 2) { .Some(v) => v, .None => return .None }
+    let y_min = match sfnt_read_i16(bytes, start + 4) { .Some(v) => v, .None => return .None }
+    let x_max = match sfnt_read_i16(bytes, start + 6) { .Some(v) => v, .None => return .None }
+    let y_max = match sfnt_read_i16(bytes, start + 8) { .Some(v) => v, .None => return .None }
+    let out = GlyphOutline { num_contours: num_contours, x_min: x_min, y_min: y_min, x_max: x_max, y_max: y_max, points: [], contour_ends: [], components: [], is_composite: false }
+    if num_contours == 0 { return .Some(out) }
+    let nc = num_contours.to_u64()
+    let pos = start + 10
+    if pos + nc * 2 + 2 > start + length { return .None }
+    let i: u64 = 0
+    let last_end: i64 = -1
+    while i < nc {
+        let e = match sfnt_read_u16(bytes, pos) { .Some(v) => v, .None => return .None }
+        if (e.to_i64()) <= last_end { return .None }
+        last_end = e.to_i64()
+        out.contour_ends.push(e)
+        pos += 2
+        i += 1
+    }
+    let num_points = (last_end + 1).to_u64()
+    if pos + 2 > start + length { return .None }
+    let instr_len = match sfnt_read_u16(bytes, pos) { .Some(v) => v.to_u64(), .None => return .None }
+    pos += 2
+    if pos + instr_len > start + length { return .None }
+    pos += instr_len
+    let flags: Vec<u8> = []
+    while flags.len() < num_points {
+        if pos >= start + length { return .None }
+        let fl = bytes[pos]
+        pos += 1
+        flags.push(fl)
+        if (fl & 8) != 0 {
+            if pos >= start + length { return .None }
+            let rep = bytes[pos].to_u64()
+            pos += 1
+            let r: u64 = 0
+            while r < rep && flags.len() < num_points { flags.push(fl); r += 1 }
+        }
+    }
+    let xs: Vec<i16> = []
+    let x_acc: i32 = 0
+    let fi: u64 = 0
+    while fi < num_points {
+        let fl = flags[fi]
+        if (fl & 2) != 0 {
+            if pos >= start + length { return .None }
+            let v = bytes[pos].to_i32()
+            pos += 1
+            if (fl & 16) != 0 { x_acc += v } else { x_acc -= v }
+        } else if (fl & 16) == 0 {
+            if pos + 2 > start + length { return .None }
+            let v = match sfnt_read_i16(bytes, pos) { .Some(x) => x.to_i32(), .None => return .None }
+            pos += 2
+            x_acc += v
+        }
+        xs.push(x_acc.to_i16())
+        fi += 1
+    }
+    let ys: Vec<i16> = []
+    let y_acc: i32 = 0
+    fi = 0
+    while fi < num_points {
+        let fl = flags[fi]
+        if (fl & 4) != 0 {
+            if pos >= start + length { return .None }
+            let v = bytes[pos].to_i32()
+            pos += 1
+            if (fl & 32) != 0 { y_acc += v } else { y_acc -= v }
+        } else if (fl & 32) == 0 {
+            if pos + 2 > start + length { return .None }
+            let v = match sfnt_read_i16(bytes, pos) { .Some(x) => x.to_i32(), .None => return .None }
+            pos += 2
+            y_acc += v
+        }
+        ys.push(y_acc.to_i16())
+        fi += 1
+    }
+    fi = 0
+    while fi < num_points {
+        out.points.push(GlyphPoint { x: xs[fi], y: ys[fi], on_curve: (flags[fi] & 1) != 0 })
+        fi += 1
+    }
+    .Some(out)
+}
+fn sfnt_parse_composite_glyph(bytes: [u8], start: u64, length: u64) -> Option<GlyphOutline> {
+    if length < 10 || start + length > bytes.len() { return .None }
+    let num_contours = match sfnt_read_i16(bytes, start) { .Some(v) => v, .None => return .None }
+    if num_contours >= 0 { return .None }
+    let x_min = match sfnt_read_i16(bytes, start + 2) { .Some(v) => v, .None => return .None }
+    let y_min = match sfnt_read_i16(bytes, start + 4) { .Some(v) => v, .None => return .None }
+    let x_max = match sfnt_read_i16(bytes, start + 6) { .Some(v) => v, .None => return .None }
+    let y_max = match sfnt_read_i16(bytes, start + 8) { .Some(v) => v, .None => return .None }
+    let out = GlyphOutline { num_contours: num_contours, x_min: x_min, y_min: y_min, x_max: x_max, y_max: y_max, points: [], contour_ends: [], components: [], is_composite: true }
+    let pos = start + 10
+    let end = start + length
+    let more = true
+    while more && pos + 4 <= end {
+        let flags = match sfnt_read_u16(bytes, pos) { .Some(v) => v, .None => return .None }
+        let glyph_id = match sfnt_read_u16(bytes, pos + 2) { .Some(v) => v, .None => return .None }
+        pos += 4
+        let words = (flags & 1) != 0
+        let signed = (flags & 2) != 0
+        let dx: i16 = 0
+        let dy: i16 = 0
+        if words {
+            if pos + 4 > end { return .None }
+            let a = if signed { match sfnt_read_i16(bytes, pos) { .Some(v) => v, .None => return .None } } else { match sfnt_read_u16(bytes, pos) { .Some(v) => v.to_i16(), .None => return .None } }
+            let b = if signed { match sfnt_read_i16(bytes, pos + 2) { .Some(v) => v, .None => return .None } } else { match sfnt_read_u16(bytes, pos + 2) { .Some(v) => v.to_i16(), .None => return .None } }
+            dx = a
+            dy = b
+            pos += 4
+        } else {
+            if pos + 2 > end { return .None }
+            let raw_a = bytes[pos].to_i32()
+            let raw_b = bytes[pos + 1].to_i32()
+            let a_s = if signed && raw_a > 127 { raw_a - 256 } else { raw_a }
+            let b_s = if signed && raw_b > 127 { raw_b - 256 } else { raw_b }
+            dx = a_s.to_i16()
+            dy = b_s.to_i16()
+            pos += 2
+        }
+        let xx: f32 = 1.0
+        let xy: f32 = 0.0
+        let yx: f32 = 0.0
+        let yy: f32 = 1.0
+        if (flags & 8) != 0 {
+            let sc = match sfnt_read_i16(bytes, pos) { .Some(v) => v, .None => return .None }
+            let f = sc.to_f32() / 16384.0
+            xx = f
+            yy = f
+            pos += 2
+        } else if (flags & 0x40) != 0 {
+            let sc1 = match sfnt_read_i16(bytes, pos) { .Some(v) => v, .None => return .None }
+            let sc2 = match sfnt_read_i16(bytes, pos + 2) { .Some(v) => v, .None => return .None }
+            xx = sc1.to_f32() / 16384.0
+            yy = sc2.to_f32() / 16384.0
+            pos += 4
+        } else if (flags & 0x80) != 0 {
+            let a = match sfnt_read_i16(bytes, pos) { .Some(v) => v, .None => return .None }
+            let b = match sfnt_read_i16(bytes, pos + 2) { .Some(v) => v, .None => return .None }
+            let c = match sfnt_read_i16(bytes, pos + 4) { .Some(v) => v, .None => return .None }
+            let d = match sfnt_read_i16(bytes, pos + 6) { .Some(v) => v, .None => return .None }
+            xx = a.to_f32() / 16384.0
+            yx = b.to_f32() / 16384.0
+            xy = c.to_f32() / 16384.0
+            yy = d.to_f32() / 16384.0
+            pos += 8
+        }
+        out.components.push(GlyphComponent { glyph_id: glyph_id, flags: flags, dx: dx, dy: dy, xx: xx, xy: xy, yx: yx, yy: yy })
+        more = (flags & 0x20) != 0
+    }
+    .Some(out)
+}
+pub fn sfnt_parse_glyph_at(bytes: [u8], offset: u64, length: u64) -> Option<GlyphOutline> {
+    if length == 0 { return .Some(GlyphOutline { num_contours: 0, x_min: 0, y_min: 0, x_max: 0, y_max: 0, points: [], contour_ends: [], components: [], is_composite: false }) }
+    if offset + length > bytes.len() { return .None }
+    let nc = match sfnt_read_i16(bytes, offset) { .Some(v) => v, .None => return .None }
+    if nc >= 0 { sfnt_parse_simple_glyph(bytes, offset, length) } else { sfnt_parse_composite_glyph(bytes, offset, length) }
+}
+pub fn sfnt_parse_glyph_outline(bytes: [u8], tables: SfntTables, glyph_id: u16) -> Option<GlyphOutline> {
+    let ng = match sfnt_parse_maxp(bytes, tables) { .Some(m) => m.num_glyphs.to_u64(), .None => 0 }
+    let loca = if ng > 0 {
+        match sfnt_parse_loca(bytes, tables, ng) { .Some(l) => l, .None => return .None }
+    } else {
+        let sp = tables.loca
+        let head = match sfnt_parse_head(bytes, tables) { .Some(h) => h, .None => return .None }
+        let long = head.index_to_loc_format == 1
+        let cnt = if long { sp.length / 4 } else { sp.length / 2 }
+        if cnt == 0 { return .None }
+        let n = cnt - 1
+        match sfnt_parse_loca(bytes, tables, n) { .Some(l) => l, .None => return .None }
+    }
+    let gid = glyph_id.to_u64()
+    if gid + 1 >= loca.offsets.len() { return .None }
+    let start = loca.offsets[gid]
+    let end = loca.offsets[gid + 1]
+    let base = tables.glyf.offset
+    if end <= start { return .Some(GlyphOutline { num_contours: 0, x_min: 0, y_min: 0, x_max: 0, y_max: 0, points: [], contour_ends: [], components: [], is_composite: false }) }
+    let gstart = base + start
+    let glen = end - start
+    if gstart + glen > bytes.len() { return .None }
+    sfnt_parse_glyph_at(bytes, gstart, glen)
+}
+pub fn sfnt_parse_glyf(bytes: [u8], tables: SfntTables, glyph_id: u16) -> Option<GlyphOutline> { sfnt_parse_glyph_outline(bytes, tables, glyph_id) }

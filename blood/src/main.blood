@@ -14,12 +14,12 @@ namespace cruor
 // SSRF guard: loopback/private IP targets are denied by default. To opt in for
 // local harness probes, pass `--allow-private-ips` anywhere on the CLI.
 pub const ALLOW_PRIVATE_IPS: bool = false
-
 pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns } fails { std.sys.IoError, std.Malformed } {
     let args = std.os.args()
     let allow_private = ALLOW_PRIVATE_IPS || nav_has_arg(args.clone(), "--allow-private-ips")
+        || nav_has_arg(args.clone(), "--allow-private-networks")
     let json = nav_has_arg(args.clone(), "--json")
-    let pos = nav_args_without(nav_args_without(nav_args_without(args, "--allow-private-ips"), "--json"), "--once")
+    let pos = agent_strip_egress_flags(args.clone())
     // --once is accepted: the step runner is one-shot by design.
     if pos.len() > 0 && pos[0] == "--ui" {
         let start: str = if pos.len() > 1 { pos[1].clone() } else { "fixtures/01-simple-article.html".clone() }
@@ -43,7 +43,8 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Net,
         provide { http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: allow_private }), http.DnsLookup, ui.Landlock } {
             if mcp_sandbox() != 0u8 { return 1u8 }
             let st = disk_init_state(mut State.empty())
-            return mcp_serve_loop(move st)?
+            let allowed_origins = agent_collect_allowed_origins(args.clone())
+            return mcp_serve_loop_policy(move st, allow_private, allowed_origins)?
         }
     }
     if pos.len() < 1 {
@@ -70,8 +71,9 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Net,
     if pos[0] == "open" {
         let steps = agent_parse_steps(pos)
         let st = disk_init_state(mut State.empty())
+        let allowed_origins = agent_collect_allowed_origins(args.clone())
         provide { http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: allow_private }), http.DnsLookup } {
-            return agent_run_steps(move st, steps, json)?
+            return agent_run_steps_policy(move st, steps, json, allow_private, allowed_origins)?
         }
         return 0u8
     }
@@ -91,7 +93,6 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Net,
     }
     0u8
 }
-
 /// Opens the browser window at `start` (an http(s) URL or a local path).
 ///
 /// Navigation happens here, in `main`: the window callbacks cannot hold
@@ -132,7 +133,6 @@ struct Loaded {
     /// Live JS interpreter, kept so `--ui` can run due timers (audit R2 #9).
     script_host: Option<ScriptHost>,
 }
-
 /// Loads a local document by path; remote navigation goes through
 /// `load_target_cached` so it can use the HTTP cache and cookie jar.
 fn load_target(target: str) -> Loaded needs { std.sys.Fs, std.sys.Clock } {
@@ -162,7 +162,6 @@ fn load_target(target: str) -> Loaded needs { std.sys.Fs, std.sys.Clock } {
         script_host: Option.Some(sh),
     }
 }
-
 /// Loads `target` with the shell's HTTP cache and cookie jar, returning the
 /// updated state alongside the painted document.
 ///
@@ -170,12 +169,13 @@ fn load_target(target: str) -> Loaded needs { std.sys.Fs, std.sys.Clock } {
 /// `Loaded.base` is the safe app-local directory where remote subresources are
 /// materialized (WS-3.2 #9). `State.url` keeps the final URL for link and
 /// cookie resolution; `State.doc_url` keeps the materialized base for rendering.
-fn load_target_cached(mut s: State, target: str) -> (State, Loaded) needs { std.sys.Fs, http.Client, std.sys.Clock } {
+pub fn load_target_cached_policy(mut s: State, target: str, allow_private: bool, allowed_origins: Vec<str>) -> (State, Loaded) needs { std.sys.Fs, http.Client, std.sys.Clock } {
     let width: u64 = 1000
     if !is_navigable_url(target.clone()) {
         let loaded = load_target(target)
         return (s.clone(), loaded)
     }
+    let __oh = agent_host_from_url(target.clone()); if !agent_origin_allowed(__oh.clone(), allowed_origins.clone()) { return (s.clone(), Loaded { url: target.clone(), base: target.clone(), status: "blocked by origin policy: ${__oh}".clone(), title: "Cruor".clone(), scripted: false, width: 0, height: 0, pixels: [], links: [], script_host: .None }) }
     let req_url = target.trim().clone()
     let now = wall_secs()
     let cookie = CookieJar.header_for(
@@ -187,7 +187,7 @@ fn load_target_cached(mut s: State, target: str) -> (State, Loaded) needs { std.
     )
     let cached = find_cache_entry_with_cookie(s.cache.clone(), req_url.clone(), cookie.clone())
     // P3.1: commit Set-Cookie from every redirect hop, not just the final page.
-    let (page, next_jar, _hops) = fetch_page_cached_with_cookie_and_jar(req_url.clone(), cached, now, cookie.clone(), s.jar.clone())
+    let (page, next_jar, _hops) = fetch_page_cached_with_cookie_and_jar_policy(req_url.clone(), cached, now, cookie.clone(), s.jar.clone(), allow_private)
     let final_url = final_url_from_response(page.url.clone(), req_url.clone())
     // Audit R2 #11: credentialed requests never read or write the shared cache.
     s.cache = cache_response_with_cookie(s.cache.clone(), page.clone(), req_url.clone(), now, cookie.clone())
@@ -222,8 +222,14 @@ fn load_target_cached(mut s: State, target: str) -> (State, Loaded) needs { std.
     })
 }
 
+fn load_target_cached(mut s: State, target: str) -> (State, Loaded) needs { std.sys.Fs, http.Client, std.sys.Clock, std.sys.Env } {
+    let allow_private = agent_args_allow_private(std.os.args())
+    let allowed_origins = agent_collect_allowed_origins(std.os.args())
+    load_target_cached_policy(mut s, target, allow_private, allowed_origins)
+}
+
 /// Navigates the window state to `target`, committing history only on success.
-fn navigate(mut s: State, target: str) needs { std.sys.Fs, http.Client, std.sys.Clock } {
+fn navigate(mut s: State, target: str) needs { std.sys.Fs, http.Client, std.sys.Clock, std.sys.Env } {
     s.loading = true
     s.status = "loading ${target}...".clone()
     let (next_state, loaded) = load_target_cached(mut s.clone(), target.clone())
@@ -255,7 +261,6 @@ fn navigate(mut s: State, target: str) needs { std.sys.Fs, http.Client, std.sys.
 }
 
 // ---------- CLI rendering ----------
-
 /// Reads `in_path`, loads remote subresources when the file is a local page
 /// with http(s) references, and writes the painted page to `out_path`.
 fn render_to_png(in_path: str, out_path: str, width: u64) needs { std.sys.Fs, http.Client } fails { std.sys.IoError, std.Malformed } {
@@ -274,7 +279,6 @@ fn render_to_png(in_path: str, out_path: str, width: u64) needs { std.sys.Fs, ht
     let png = encode_png(width, height, canvas.view())
     std.sys.Fs.write(out_path, png)?
 }
-
 fn dump_page_online(path: str) needs { std.sys.Fs, std.sys.Stdio, http.Client } fails { std.sys.IoError, std.Malformed } {
     let html = std.sys.Fs.read_text(path.clone())?
     let d = parse(html)
@@ -282,7 +286,6 @@ fn dump_page_online(path: str) needs { std.sys.Fs, std.sys.Stdio, http.Client } 
     let _ = materialize_remote(d, base.clone())
     dump_dom(d, base)
 }
-
 fn dump_dom(d: Dom, base: str) needs { std.sys.Fs, std.sys.Stdio } {
     let rules = parse_stylesheet(load_sheet_with_imports(d, base.clone(), Viewport.new(1024, 600)))
     let styles = compute_all_vp(d, rules, Viewport.new(1024, 600))
@@ -293,7 +296,6 @@ fn dump_dom(d: Dom, base: str) needs { std.sys.Fs, std.sys.Stdio } {
         std.sys.Stdio.eprintln("$kind ${Layout.x(tree, i)},${Layout.y(tree, i)} ${Layout.width(tree, i)}x${Layout.height_at(tree, i)} ${Layout.text_at(tree, i)}")
     }
 }
-
 /// Convenience wrapper kept for tests: paints a local page to a Canvas.
 pub fn render_page(in_path: str, width: u64) -> Canvas needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
     let html = std.sys.Fs.read_text(in_path.clone())?
@@ -309,7 +311,6 @@ pub fn render_page(in_path: str, width: u64) -> Canvas needs { std.sys.Fs } fail
     paint(tree, mut canvas)
     canvas
 }
-
 /// Like `render_page`, but fetches remote subresources into the cache first.
 pub fn render_page_online(in_path: str, width: u64) -> Canvas needs { std.sys.Fs, http.Client } fails { std.sys.IoError, std.Malformed } {
     let html = std.sys.Fs.read_text(in_path.clone())?
@@ -326,10 +327,9 @@ pub fn render_page_online(in_path: str, width: u64) -> Canvas needs { std.sys.Fs
     paint(tree, mut canvas)
     canvas
 }
-
 /// Drives the window: draws the page, uploads the bitmap once per navigation
 /// and routes messages. Mirrors `ui.app.run`, adding the image upload step.
-fn browser_loop(move state: State) -> (u8, FrameBudget) needs { ui.WindowHost, std.sys.Fs, std.sys.Clock, http.Client } {
+fn browser_loop(move state: State) -> (u8, FrameBudget) needs { ui.WindowHost, std.sys.Fs, std.sys.Clock, http.Client, std.sys.Env } {
     let r = ui.app.Runner.open<ui.app.Main, Msg>()
     defer r.close()
     let s = move state
@@ -395,7 +395,6 @@ fn browser_loop(move state: State) -> (u8, FrameBudget) needs { ui.WindowHost, s
     }
     (0u8, s.budget.clone())
 }
-
 /// Applies one message to the browser state.
 fn browser_update(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
     shell_sync_tab(mut s)
@@ -479,11 +478,10 @@ fn browser_update(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
         Msg.Quit => { cmds.quit() }
     }
 }
-
 /// Performs a queued navigation. Runs in the loop body, which holds `Fs`,
 /// `http.Client` and `std.sys.Clock`; the message handlers cannot, so they
 /// only set `pending`.
-fn flush_pending(mut s: State) needs { std.sys.Fs, std.sys.Clock, http.Client } {
+fn flush_pending(mut s: State) needs { std.sys.Fs, std.sys.Clock, http.Client, std.sys.Env } {
     let target = match s.pending.clone() {
         .Some(t) => t,
         .None => return,

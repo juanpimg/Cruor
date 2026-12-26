@@ -1,0 +1,382 @@
+namespace cruor
+
+// P0.9a (W12 S2): pure egress/network policy. Clean-room from IANA
+// Special-Purpose Address Registries (RFC 6890), RFC 8190, WHATWG fetch
+// private-network concepts and cloud metadata IPs. No I/O, no DNS: callers
+// resolve the host first (P0.9b) and then classify the resulting IpAddr.
+
+// shortcut: delegates strict textual parsing to http.parse_ip (RFC 4291); this
+// module adds classification, unwrapping and policy on top. Table limits are
+// pinned by net_policy_tests.blood.
+
+@derive(Copy, Eq)
+pub enum IpAddr {
+    V4 { addr: u32 },
+    V6 { hi: u64, lo: u64 },
+}
+
+@derive(Copy, Eq)
+pub enum IpClass {
+    Public,
+    Private,
+    Loopback,
+    LinkLocal,
+    Cgnat,
+    UniqueLocal,
+    Multicast,
+    Documentation,
+    Benchmarking,
+    Reserved,
+    Metadata,
+    Unspecified,
+    Broadcast,
+}
+
+// ---------- IPv4 classification ----------
+
+pub fn net_ipv4_class(addr: u32) -> IpClass {
+    let o0: u32 = addr >> 24
+    let o1: u32 = (addr >> 16) & 255
+    let o2: u32 = (addr >> 8) & 255
+    if addr == 0u32 {
+        return IpClass.Unspecified
+    }
+    if o0 == 0 {
+        return IpClass.Reserved
+    }
+    if o0 == 10 {
+        return IpClass.Private
+    }
+    if o0 == 100 && o1 >= 64 && o1 <= 127 {
+        return IpClass.Cgnat
+    }
+    if o0 == 127 {
+        return IpClass.Loopback
+    }
+    if o0 == 169 && o1 == 254 {
+        if addr == 0xA9FEA9FEu32 {
+            return IpClass.Metadata
+        }
+        return IpClass.LinkLocal
+    }
+    if o0 == 172 && o1 >= 16 && o1 <= 31 {
+        return IpClass.Private
+    }
+    if o0 == 192 && o1 == 0 {
+        if o2 == 2 {
+            return IpClass.Documentation
+        }
+        return IpClass.Reserved
+    }
+    if o0 == 192 && o1 == 88 && o2 == 99 {
+        return IpClass.Reserved
+    }
+    if o0 == 192 && o1 == 168 {
+        return IpClass.Private
+    }
+    if o0 == 198 && (o1 == 18 || o1 == 19) {
+        return IpClass.Benchmarking
+    }
+    if o0 == 198 && o1 == 51 && o2 == 100 {
+        return IpClass.Documentation
+    }
+    if o0 == 203 && o1 == 0 && o2 == 113 {
+        return IpClass.Documentation
+    }
+    if o0 >= 224 {
+        if addr == 0xFFFFFFFFu32 {
+            return IpClass.Broadcast
+        }
+        if o0 <= 239 {
+            return IpClass.Multicast
+        }
+        return IpClass.Reserved
+    }
+    IpClass.Public
+}
+
+pub fn net_is_public_ipv4(addr: u32) -> bool {
+    net_ipv4_class(addr) == IpClass.Public
+}
+
+pub fn net_is_public_ipv4_addr(addr: IpAddr) -> bool {
+    match addr {
+        IpAddr.V4 { addr: a } => net_is_public_ipv4(a),
+        _ => false,
+    }
+}
+
+// ---------- IPv6 classification ----------
+
+pub fn net_ipv6_class(hi: u64, lo: u64) -> IpClass {
+    if hi == 0u64 && lo == 0u64 {
+        return IpClass.Unspecified
+    }
+    if hi == 0u64 && lo == 1u64 {
+        return IpClass.Loopback
+    }
+    if hi == 0u64 && (lo >> 32) == 0x0000_ffffu64 {
+        return IpClass.Private
+    }
+    if hi == 0u64 && (lo >> 32) == 0xffff_0000u64 {
+        return IpClass.Private
+    }
+    if hi == 0u64 && (lo >> 32) == 0u64 && lo != 0u64 {
+        return IpClass.Private
+    }
+    if hi == 0x0064_ff9b_0000_0000u64 && (lo >> 32) == 0u64 {
+        return IpClass.Private
+    }
+    if (hi >> 16) == 0x0064_ff9b_0001u64 {
+        return IpClass.Private
+    }
+    if hi == 0x0100_0000_0000_0000u64 {
+        return IpClass.Reserved
+    }
+    if (hi >> 32) == 0x2001_0000u64 {
+        return IpClass.Reserved
+    }
+    if (hi >> 36) == 0x2001_001u64 || (hi >> 36) == 0x2001_002u64 {
+        return IpClass.Reserved
+    }
+    if (hi >> 16) == 0x2001_0002_0000u64 {
+        return IpClass.Benchmarking
+    }
+    if (hi >> 32) == 0x2001_0db8u64 {
+        return IpClass.Documentation
+    }
+    if (hi >> 48) == 0x2002u64 {
+        return IpClass.Private
+    }
+    if (hi >> 57) == 0x7eu64 {
+        if hi == 0xfd00_0ec2_0000_0000u64 && lo == 0x0000_0000_0000_0254u64 {
+            return IpClass.Metadata
+        }
+        return IpClass.UniqueLocal
+    }
+    if (hi >> 54) == 0x3fau64 {
+        return IpClass.LinkLocal
+    }
+    if (hi >> 54) == 0x3fbu64 {
+        return IpClass.Reserved
+    }
+    if (hi >> 56) == 0xffu64 {
+        return IpClass.Multicast
+    }
+    IpClass.Public
+}
+
+pub fn net_is_public_ipv6(hi: u64, lo: u64) -> bool {
+    net_ipv6_class(hi, lo) == IpClass.Public
+}
+
+pub fn net_is_public_ipv6_addr(addr: IpAddr) -> bool {
+    match addr {
+        IpAddr.V6 { hi, lo } => net_is_public_ipv6(hi, lo),
+        _ => false,
+    }
+}
+
+pub fn net_ip_class(addr: IpAddr) -> IpClass {
+    match addr {
+        IpAddr.V4 { addr: a } => net_ipv4_class(a),
+        IpAddr.V6 { hi, lo } => net_ipv6_class(hi, lo),
+    }
+}
+
+pub fn net_is_public_ip(addr: IpAddr) -> bool {
+    match addr {
+        IpAddr.V4 { addr: a } => net_is_public_ipv4(a),
+        IpAddr.V6 { hi, lo } => net_is_public_ipv6(hi, lo),
+    }
+}
+
+// ---------- parsing ----------
+
+pub fn net_parse_ip(s: str) -> Option<IpAddr> {
+    let t = s.trim()
+    if t.len() == 0 {
+        return Option.None
+    }
+    let bare: str = if t.starts_with("[") && t.ends_with("]") && t.len() >= 2 {
+        t[1..t.len() - 1].clone()
+    } else {
+        t.clone()
+    }
+    if bare.contains("%") {
+        return Option.None
+    }
+    match http.parse_ip(bare) {
+        Option.Some { value: http.Ip.V4 { addr } } => Option.Some(IpAddr.V4 { addr }),
+        Option.Some { value: http.Ip.V6 { hi, lo } } => Option.Some(IpAddr.V6 { hi, lo }),
+        _ => Option.None,
+    }
+}
+
+// ---------- unwrapping helpers ----------
+
+pub fn net_ipv4_from_ip(addr: IpAddr) -> Option<u32> {
+    match addr {
+        IpAddr.V4 { addr: a } => Option.Some(a),
+        IpAddr.V6 { hi, lo } => {
+            if hi == 0u64 && (lo >> 32) == 0x0000_ffffu64 {
+                return Option.Some((lo & 0xFFFFFFFFu64).to_u32())
+            }
+            if hi == 0u64 && (lo >> 32) == 0xffff_0000u64 {
+                return Option.Some((lo & 0xFFFFFFFFu64).to_u32())
+            }
+            if hi == 0x0064_ff9b_0000_0000u64 && (lo >> 32) == 0u64 {
+                return Option.Some((lo & 0xFFFFFFFFu64).to_u32())
+            }
+            if hi == 0u64 && (lo >> 32) == 0u64 && lo != 0u64 {
+                return Option.Some((lo & 0xFFFFFFFFu64).to_u32())
+            }
+            Option.None
+        }
+    }
+}
+
+// shortcut: unwrap helpers cover mapped/translated/NAT64 only; 6to4 and Teredo
+// are not unwrapped (classified as Private/Reserved). Raise if P0.9b needs them.
+
+pub fn net_unwrap_ip(addr: IpAddr) -> IpAddr {
+    match net_ipv4_from_ip(addr) {
+        Option.Some { value: v4 } => IpAddr.V4 { addr: v4 },
+        Option.None => addr,
+    }
+}
+
+// ---------- policy ----------
+
+pub fn net_policy_allows(addr: IpAddr, allow_private: bool, allow_loopback: bool) -> bool {
+    let class = net_ip_class(addr)
+    match class {
+        IpClass.Public => true,
+        IpClass.Loopback => allow_loopback,
+        IpClass.Metadata => false,
+        _ => allow_private,
+    }
+}
+
+// ---------- host literal handling ----------
+
+fn net_host_looks_like_ip_literal(host: str) -> bool {
+    let t = host.trim()
+    let s: str = if t.starts_with("[") && t.ends_with("]") && t.len() >= 2 {
+        t[1..t.len() - 1].clone()
+    } else {
+        t.clone()
+    }
+    if s.len() == 0 {
+        return false
+    }
+    let base: str = if s.contains("%") {
+        let pct = s.find("%") ?? s.len()
+        s[0..pct].clone()
+    } else {
+        s.clone()
+    }
+    let has_digit = false
+    let has_sep = false
+    let i: u64 = 0
+    while i < base.len() {
+        let b = base.byte(i)
+        let ok = (b >= 48 && b <= 57) || (b >= 65 && b <= 70) || (b >= 97 && b <= 102)
+            || b == 46 || b == 58
+        if !ok {
+            return false
+        }
+        if b >= 48 && b <= 57 {
+            has_digit = true
+        }
+        if b == 46 || b == 58 {
+            has_sep = true
+        }
+        i += 1
+    }
+    has_digit && has_sep
+}
+
+pub fn net_host_literal_class(host: str) -> Option<IpClass> {
+    let t = host.trim()
+    if t.len() == 0 {
+        return Option.None
+    }
+    if t.starts_with("[") && t.ends_with("]") && t.len() >= 2 {
+        let inner = t[1..t.len() - 1].clone()
+        let base: str = if inner.contains("%") {
+            let pct = inner.find("%") ?? inner.len()
+            inner[0..pct].clone()
+        } else {
+            inner.clone()
+        }
+        let zoned = inner.contains("%")
+        match net_parse_ip(base) {
+            Option.Some { value: IpAddr.V6 { hi, lo } } => {
+                if zoned {
+                    return Option.Some(IpClass.LinkLocal)
+                }
+                Option.Some(net_ipv6_class(hi, lo))
+            }
+            _ => Option.None,
+        }
+    } else {
+        let base: str = if t.contains("%") {
+            let pct = t.find("%") ?? t.len()
+            t[0..pct].clone()
+        } else {
+            t.clone()
+        }
+        let zoned = t.contains("%")
+        match net_parse_ip(base) {
+            Option.Some { value: IpAddr.V4 { addr: a } } => Option.Some(net_ipv4_class(a)),
+            Option.Some { value: IpAddr.V6 { hi, lo } } => {
+                if zoned {
+                    Option.Some(IpClass.LinkLocal)
+                } else {
+                    Option.Some(net_ipv6_class(hi, lo))
+                }
+            }
+            _ => Option.None,
+        }
+    }
+}
+
+pub fn net_host_literal_policy(host: str, allow_private: bool, allow_loopback: bool) -> bool {
+    match net_host_literal_class(host) {
+        Option.Some { value: class } => {
+            match class {
+                IpClass.Public => true,
+                IpClass.Loopback => allow_loopback,
+                IpClass.Metadata => false,
+                _ => allow_private,
+            }
+        }
+        Option.None => {
+            if net_host_looks_like_ip_literal(host) {
+                false
+            } else {
+                true
+            }
+        }
+    }
+}
+
+// ---------- aliases ----------
+
+pub fn net_classify_ip(addr: IpAddr) -> IpClass { net_ip_class(addr) }
+pub fn net_classify(addr: IpAddr) -> IpClass { net_ip_class(addr) }
+pub fn net_classify_addr(addr: IpAddr) -> IpClass { net_ip_class(addr) }
+pub fn net_parse_ip_addr(s: str) -> Option<IpAddr> { net_parse_ip(s) }
+pub fn net_parse_addr(s: str) -> Option<IpAddr> { net_parse_ip(s) }
+pub fn parse_ip(s: str) -> Option<IpAddr> { net_parse_ip(s) }
+pub fn net_host_class(host: str) -> Option<IpClass> { net_host_literal_class(host) }
+pub fn net_classify_host(host: str) -> Option<IpClass> { net_host_literal_class(host) }
+pub fn net_host_ip_class(host: str) -> Option<IpClass> { net_host_literal_class(host) }
+pub fn net_host_policy(host: str, allow_private: bool, allow_loopback: bool) -> bool {
+    net_host_literal_policy(host, allow_private, allow_loopback)
+}
+pub fn net_policy_allow(addr: IpAddr, allow_private: bool, allow_loopback: bool) -> bool {
+    net_policy_allows(addr, allow_private, allow_loopback)
+}
+

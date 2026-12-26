@@ -1,0 +1,428 @@
+namespace cruor
+// sfnt/OpenType table parser (clean-room). Pure data, bounds-checked.
+const SFNT_MAX_FILE_BYTES: u64 = 67108864
+const SFNT_MAX_TABLES: u64 = 64
+const SFNT_MAX_GLYPHS: u64 = 65535
+pub fn sfnt_read_u8(bytes: [u8], at: u64) -> Option<u8> {
+    if at >= bytes.len() { .None } else { .Some(bytes[at]) }
+}
+pub fn sfnt_read_u16(bytes: [u8], at: u64) -> Option<u16> {
+    if at + 2 > bytes.len() { .None } else { .Some((bytes[at].to_u16() << 8) | bytes[at + 1].to_u16()) }
+}
+pub fn sfnt_read_i16(bytes: [u8], at: u64) -> Option<i16> {
+    match sfnt_read_u16(bytes, at) { .Some(v) => .Some(v.to_i16()), .None => .None }
+}
+pub fn sfnt_read_u32(bytes: [u8], at: u64) -> Option<u32> {
+    if at + 4 > bytes.len() { .None } else { .Some((bytes[at].to_u32() << 24) | (bytes[at + 1].to_u32() << 16) | (bytes[at + 2].to_u32() << 8) | bytes[at + 3].to_u32()) }
+}
+pub fn sfnt_read_i32(bytes: [u8], at: u64) -> Option<i32> {
+    match sfnt_read_u32(bytes, at) { .Some(v) => .Some(v.to_i32()), .None => .None }
+}
+pub fn sfnt_read_fixed16_16(bytes: [u8], at: u64) -> Option<f32> {
+    match sfnt_read_i32(bytes, at) { .Some(raw) => .Some(raw.to_f32() / 65536.0), .None => .None }
+}
+@derive(Copy)
+pub struct SfntTableRef {
+    pub tag: u32
+    pub offset: u64
+    pub length: u64
+}
+@derive(Copy)
+pub struct TableSpan {
+    pub offset: u64
+    pub length: u64
+}
+pub struct SfntTables {
+    pub version: u32 = 0
+    pub num_tables: u64 = 0
+    pub tables: Vec<SfntTableRef> = []
+    pub head: TableSpan = TableSpan { offset: 0, length: 0 }
+    pub hhea: TableSpan = TableSpan { offset: 0, length: 0 }
+    pub maxp: TableSpan = TableSpan { offset: 0, length: 0 }
+    pub hmtx: TableSpan = TableSpan { offset: 0, length: 0 }
+    pub cmap: TableSpan = TableSpan { offset: 0, length: 0 }
+    pub loca: TableSpan = TableSpan { offset: 0, length: 0 }
+    pub glyf: TableSpan = TableSpan { offset: 0, length: 0 }
+    pub os2: TableSpan = TableSpan { offset: 0, length: 0 }
+}
+pub fn sfnt_parse_directory(bytes: [u8]) -> Option<SfntTables> {
+    if bytes.len() == 0 || bytes.len() > SFNT_MAX_FILE_BYTES { return .None }
+    let base: u64 = 0
+    let first_word = match sfnt_read_u32(bytes, 0) { .Some(v) => v, .None => return .None }
+    if first_word == 0x74746366 {
+        if bytes.len() < 16 { return .None }
+        let num_fonts = match sfnt_read_u32(bytes, 8) { .Some(v) => v.to_u64(), .None => return .None }
+        if num_fonts == 0 { return .None }
+        let off = match sfnt_read_u32(bytes, 12) { .Some(v) => v.to_u64(), .None => return .None }
+        if off == 0 || off >= bytes.len() { return .None }
+        base = off
+    }
+    if base + 12 > bytes.len() { return .None }
+    let version = match sfnt_read_u32(bytes, base) { .Some(v) => v, .None => return .None }
+    if version != 0x00010000 && version != 0x4F54544F && version != 0x74727565 { return .None }
+    let num_tables = match sfnt_read_u16(bytes, base + 4) { .Some(v) => v.to_u64(), .None => return .None }
+    if num_tables == 0 || num_tables > SFNT_MAX_TABLES { return .None }
+    if base + 12 + num_tables * 16 > bytes.len() { return .None }
+    let t = SfntTables { version: version, num_tables: num_tables, tables: [], head: TableSpan { offset: 0, length: 0 }, hhea: TableSpan { offset: 0, length: 0 }, maxp: TableSpan { offset: 0, length: 0 }, hmtx: TableSpan { offset: 0, length: 0 }, cmap: TableSpan { offset: 0, length: 0 }, loca: TableSpan { offset: 0, length: 0 }, glyf: TableSpan { offset: 0, length: 0 }, os2: TableSpan { offset: 0, length: 0 } }
+    let i: u64 = 0
+    while i < num_tables {
+        let rec = base + 12 + i * 16
+        let tag = match sfnt_read_u32(bytes, rec) { .Some(v) => v, .None => return .None }
+        let _checksum = match sfnt_read_u32(bytes, rec + 4) { .Some(v) => v, .None => return .None }
+        let off = match sfnt_read_u32(bytes, rec + 8) { .Some(v) => v.to_u64(), .None => return .None }
+        let len = match sfnt_read_u32(bytes, rec + 12) { .Some(v) => v.to_u64(), .None => return .None }
+        if off + len > bytes.len() { return .None }
+        t.tables.push(SfntTableRef { tag: tag, offset: off, length: len })
+        if tag == 0x68656164 { t.head = TableSpan { offset: off, length: len } }
+        else if tag == 0x68686561 { t.hhea = TableSpan { offset: off, length: len } }
+        else if tag == 0x6D617870 { t.maxp = TableSpan { offset: off, length: len } }
+        else if tag == 0x686D7478 { t.hmtx = TableSpan { offset: off, length: len } }
+        else if tag == 0x636D6170 { t.cmap = TableSpan { offset: off, length: len } }
+        else if tag == 0x6C6F6361 { t.loca = TableSpan { offset: off, length: len } }
+        else if tag == 0x676C7966 { t.glyf = TableSpan { offset: off, length: len } }
+        else if tag == 0x4F532F32 { t.os2 = TableSpan { offset: off, length: len } }
+        i += 1
+    }
+    .Some(t)
+}
+pub struct SfntHead {
+    pub units_per_em: u16 = 0
+    pub index_to_loc_format: i16 = 0
+    pub flags: u16 = 0
+    pub x_min: i16 = 0
+    pub y_min: i16 = 0
+    pub x_max: i16 = 0
+    pub y_max: i16 = 0
+}
+pub fn sfnt_parse_head(bytes: [u8], tables: SfntTables) -> Option<SfntHead> {
+    let sp = tables.head
+    if sp.length == 0 || sp.length < 54 || sp.offset + sp.length > bytes.len() { return .None }
+    let upem = match sfnt_read_u16(bytes, sp.offset + 18) { .Some(v) => v, .None => return .None }
+    if upem < 16 || upem > 16384 { return .None }
+    let loc = match sfnt_read_i16(bytes, sp.offset + 50) { .Some(v) => v, .None => return .None }
+    if loc != 0 && loc != 1 { return .None }
+    let flags = match sfnt_read_u16(bytes, sp.offset + 16) { .Some(v) => v, .None => return .None }
+    let x_min = match sfnt_read_i16(bytes, sp.offset + 36) { .Some(v) => v, .None => return .None }
+    let y_min = match sfnt_read_i16(bytes, sp.offset + 38) { .Some(v) => v, .None => return .None }
+    let x_max = match sfnt_read_i16(bytes, sp.offset + 40) { .Some(v) => v, .None => return .None }
+    let y_max = match sfnt_read_i16(bytes, sp.offset + 42) { .Some(v) => v, .None => return .None }
+    .Some(SfntHead { units_per_em: upem, index_to_loc_format: loc, flags: flags, x_min: x_min, y_min: y_min, x_max: x_max, y_max: y_max })
+}
+pub struct SfntMaxp { pub num_glyphs: u16 = 0 }
+pub fn sfnt_parse_maxp(bytes: [u8], tables: SfntTables) -> Option<SfntMaxp> {
+    let sp = tables.maxp
+    if sp.length < 6 || sp.offset + sp.length > bytes.len() { return .None }
+    let n = match sfnt_read_u16(bytes, sp.offset + 4) { .Some(v) => v, .None => return .None }
+    if n.to_u64() > SFNT_MAX_GLYPHS { return .None }
+    .Some(SfntMaxp { num_glyphs: n })
+}
+pub struct SfntHhea {
+    pub ascender: i16 = 0
+    pub descender: i16 = 0
+    pub line_gap: i16 = 0
+    pub num_hmetrics: u16 = 0
+}
+pub fn sfnt_parse_hhea(bytes: [u8], tables: SfntTables) -> Option<SfntHhea> {
+    let sp = tables.hhea
+    if sp.length < 36 || sp.offset + sp.length > bytes.len() { return .None }
+    let asc = match sfnt_read_i16(bytes, sp.offset + 4) { .Some(v) => v, .None => return .None }
+    let desc = match sfnt_read_i16(bytes, sp.offset + 6) { .Some(v) => v, .None => return .None }
+    let lg = match sfnt_read_i16(bytes, sp.offset + 8) { .Some(v) => v, .None => return .None }
+    let num = match sfnt_read_u16(bytes, sp.offset + 34) { .Some(v) => v, .None => return .None }
+    .Some(SfntHhea { ascender: asc, descender: desc, line_gap: lg, num_hmetrics: num })
+}
+pub struct SfntHmtx {
+    pub advances: Vec<u16> = []
+    pub lsbs: Vec<i16> = []
+}
+pub fn sfnt_parse_hmtx(bytes: [u8], tables: SfntTables) -> Option<SfntHmtx> {
+    let sp = tables.hmtx
+    let hhea = match sfnt_parse_hhea(bytes, tables) { .Some(h) => h, .None => return .None }
+    let num = hhea.num_hmetrics.to_u64()
+    if num == 0 || sp.length == 0 || sp.offset + num * 4 > bytes.len() { return .None }
+    let out = SfntHmtx { advances: [], lsbs: [] }
+    let i: u64 = 0
+    while i < num {
+        let at = sp.offset + i * 4
+        let adv = match sfnt_read_u16(bytes, at) { .Some(v) => v, .None => return .None }
+        let lsb = match sfnt_read_i16(bytes, at + 2) { .Some(v) => v, .None => return .None }
+        out.advances.push(adv)
+        out.lsbs.push(lsb)
+        i += 1
+    }
+    .Some(out)
+}
+// ---------- cmap ----------
+pub struct CmapGroup {
+    pub start_codepoint: u32 = 0
+    pub end_codepoint: u32 = 0
+    pub start_glyph: u32 = 0
+}
+pub struct SfntCmap {
+    pub format: u16 = 0
+    pub data: Vec<u8> = []
+    pub seg_count: u16 = 0
+    pub end_codes: Vec<u16> = []
+    pub start_codes: Vec<u16> = []
+    pub id_deltas: Vec<i16> = []
+    pub id_range_offsets: Vec<u16> = []
+    pub glyph_id_array_offset: u64 = 0
+    pub groups: Vec<CmapGroup> = []
+}
+pub fn sfnt_cmap_lookup(cmap: SfntCmap, codepoint: u32) -> Option<u16> {
+    if cmap.format == 4 {
+        let n = cmap.seg_count.to_u64()
+        let i: u64 = 0
+        while i < n {
+            if codepoint <= cmap.end_codes[i].to_u32() { break }
+            i += 1
+        }
+        if i >= n { return .None }
+        if codepoint < cmap.start_codes[i].to_u32() { return .None }
+        let range_offset = cmap.id_range_offsets[i].to_u64()
+        if range_offset == 0 {
+            let glyph = (codepoint.to_i32() + cmap.id_deltas[i].to_i32()) & 0xFFFF
+            return .Some(glyph.to_u16())
+        }
+        let idx = range_offset / 2 + (codepoint.to_u64() - cmap.start_codes[i].to_u64()) - (n - i)
+        let pos = cmap.glyph_id_array_offset + idx * 2
+        if pos + 2 > cmap.data.len() { return .None }
+        let g = match sfnt_read_u16(cmap.data, pos) { .Some(v) => v.to_u32(), .None => return .None }
+        if g == 0 { return .Some(0) }
+        let glyph = (g + cmap.id_deltas[i].to_u32()) & 0xFFFF
+        .Some(glyph.to_u16())
+    } else if cmap.format == 12 {
+        let i: u64 = 0
+        while i < cmap.groups.len() {
+            let g = cmap.groups[i]
+            if codepoint >= g.start_codepoint && codepoint <= g.end_codepoint {
+                return .Some((g.start_glyph + (codepoint - g.start_codepoint)).to_u16())
+            }
+            if codepoint < g.start_codepoint { break }
+            i += 1
+        }
+        .None
+    } else { .None }
+}
+fn sfnt_parse_cmap_format4(bytes: [u8], sub_offset: u64) -> Option<SfntCmap> {
+    if sub_offset + 16 > bytes.len() { return .None }
+    let format = match sfnt_read_u16(bytes, sub_offset) { .Some(v) => v, .None => return .None }
+    if format != 4 { return .None }
+    let length = match sfnt_read_u16(bytes, sub_offset + 2) { .Some(v) => v.to_u64(), .None => return .None }
+    if length < 16 || sub_offset + length > bytes.len() { return .None }
+    let seg_count_x2 = match sfnt_read_u16(bytes, sub_offset + 6) { .Some(v) => v.to_u64(), .None => return .None }
+    if seg_count_x2 == 0 || seg_count_x2 % 2 != 0 { return .None }
+    let seg_count = seg_count_x2 / 2
+    let end_codes_base = sub_offset + 14
+    let start_codes_base = end_codes_base + seg_count_x2 + 2
+    let deltas_base = start_codes_base + seg_count_x2
+    let range_base = deltas_base + seg_count_x2
+    let glyph_array_base = range_base + seg_count_x2
+    let dv: Vec<u8> = []
+    let k: u64 = 0
+    while k < length { dv.push(bytes[sub_offset + k]); k += 1 }
+    let cmap = SfntCmap { format: 4, data: dv, seg_count: seg_count.to_u16(), end_codes: [], start_codes: [], id_deltas: [], id_range_offsets: [], glyph_id_array_offset: glyph_array_base - sub_offset, groups: [] }
+    let i: u64 = 0
+    while i < seg_count {
+        let ec = match sfnt_read_u16(bytes, end_codes_base + i * 2) { .Some(v) => v, .None => return .None }
+        cmap.end_codes.push(ec); i += 1
+    }
+    i = 0
+    while i < seg_count {
+        let sc = match sfnt_read_u16(bytes, start_codes_base + i * 2) { .Some(v) => v, .None => return .None }
+        cmap.start_codes.push(sc); i += 1
+    }
+    i = 0
+    while i < seg_count {
+        let dlt = match sfnt_read_i16(bytes, deltas_base + i * 2) { .Some(v) => v, .None => return .None }
+        cmap.id_deltas.push(dlt); i += 1
+    }
+    i = 0
+    while i < seg_count {
+        let ro = match sfnt_read_u16(bytes, range_base + i * 2) { .Some(v) => v, .None => return .None }
+        cmap.id_range_offsets.push(ro); i += 1
+    }
+    .Some(cmap)
+}
+fn sfnt_parse_cmap_format12(bytes: [u8], sub_offset: u64) -> Option<SfntCmap> {
+    if sub_offset + 16 > bytes.len() { return .None }
+    let format = match sfnt_read_u16(bytes, sub_offset) { .Some(v) => v, .None => return .None }
+    if format != 12 { return .None }
+    let length = match sfnt_read_u32(bytes, sub_offset + 4) { .Some(v) => v.to_u64(), .None => return .None }
+    if length < 16 || sub_offset + length > bytes.len() { return .None }
+    let num_groups = match sfnt_read_u32(bytes, sub_offset + 12) { .Some(v) => v.to_u64(), .None => return .None }
+    if num_groups > 100000 { return .None }
+    let dv: Vec<u8> = []
+    let k: u64 = 0
+    while k < length { dv.push(bytes[sub_offset + k]); k += 1 }
+    let cmap = SfntCmap { format: 12, data: dv, seg_count: 0, end_codes: [], start_codes: [], id_deltas: [], id_range_offsets: [], glyph_id_array_offset: 0, groups: [] }
+    let groups_base = sub_offset + 16
+    let i: u64 = 0
+    while i < num_groups {
+        let at = groups_base + i * 12
+        if at + 12 > bytes.len() { return .None }
+        let sc = match sfnt_read_u32(bytes, at) { .Some(v) => v, .None => return .None }
+        let ec = match sfnt_read_u32(bytes, at + 4) { .Some(v) => v, .None => return .None }
+        let sg = match sfnt_read_u32(bytes, at + 8) { .Some(v) => v, .None => return .None }
+        if sc > ec { return .None }
+        cmap.groups.push(CmapGroup { start_codepoint: sc, end_codepoint: ec, start_glyph: sg })
+        i += 1
+    }
+    .Some(cmap)
+}
+pub fn sfnt_parse_cmap(bytes: [u8], tables: SfntTables) -> Option<SfntCmap> {
+    let sp = tables.cmap
+    if sp.length == 0 || sp.offset + sp.length > bytes.len() { return .None }
+    let num_sub = match sfnt_read_u16(bytes, sp.offset + 2) { .Some(v) => v.to_u64(), .None => return .None }
+    if num_sub == 0 { return .None }
+    let i: u64 = 0
+    while i < num_sub {
+        let rec = sp.offset + 4 + i * 8
+        if rec + 8 > bytes.len() { return .None }
+        let off = match sfnt_read_u32(bytes, rec + 4) { .Some(v) => v.to_u64(), .None => return .None }
+        let sub_offset = sp.offset + off
+        let fmt = match sfnt_read_u16(bytes, sub_offset) { .Some(v) => v, .None => 999 }
+        if fmt == 4 {
+            match sfnt_parse_cmap_format4(bytes, sub_offset) { .Some(c) => return .Some(c), .None => {} }
+        } else if fmt == 12 {
+            match sfnt_parse_cmap_format12(bytes, sub_offset) { .Some(c) => return .Some(c), .None => {} }
+        }
+        i += 1
+    }
+    .None
+}
+// ---------- loca ----------
+pub struct SfntLoca {
+    pub offsets: Vec<u64> = []
+    pub long_format: bool = false
+}
+pub fn sfnt_parse_loca(bytes: [u8], tables: SfntTables, num_glyphs: u64) -> Option<SfntLoca> {
+    let sp = tables.loca
+    let head = match sfnt_parse_head(bytes, tables) { .Some(h) => h, .None => return .None }
+    let long = head.index_to_loc_format == 1
+    if sp.length == 0 || num_glyphs == 0 || num_glyphs > SFNT_MAX_GLYPHS { return .None }
+    let count = num_glyphs + 1
+    if long {
+        if sp.offset + count * 4 > bytes.len() { return .None }
+        let out = SfntLoca { offsets: [], long_format: true }
+        let i: u64 = 0
+        while i < count { let v = match sfnt_read_u32(bytes, sp.offset + i * 4) { .Some(x) => x.to_u64(), .None => return .None }; out.offsets.push(v); i += 1 }
+        .Some(out)
+    } else {
+        if sp.offset + count * 2 > bytes.len() { return .None }
+        let out = SfntLoca { offsets: [], long_format: false }
+        let i: u64 = 0
+        while i < count { let v = match sfnt_read_u16(bytes, sp.offset + i * 2) { .Some(x) => x.to_u64(), .None => return .None }; out.offsets.push(v * 2); i += 1 }
+        .Some(out)
+    }
+}
+// ---------- OS/2 ----------
+// ---------- glyf ----------
+
+pub struct SfntOs2 {
+    pub x_avg_char_width: i16 = 0
+    pub weight_class: u16 = 0
+    pub typo_ascender: i16 = 0
+    pub typo_descender: i16 = 0
+    pub typo_line_gap: i16 = 0
+    pub cap_height: i16 = 0
+    pub x_height: i16 = 0
+}
+pub fn sfnt_parse_os2(bytes: [u8], tables: SfntTables) -> Option<SfntOs2> {
+    let sp = tables.os2
+    if sp.length < 78 || sp.offset + sp.length > bytes.len() { return .None }
+    let xavg = match sfnt_read_i16(bytes, sp.offset + 2) { .Some(v) => v, .None => return .None }
+    let wc = match sfnt_read_u16(bytes, sp.offset + 4) { .Some(v) => v, .None => return .None }
+    let asc = match sfnt_read_i16(bytes, sp.offset + 68) { .Some(v) => v, .None => return .None }
+    let desc = match sfnt_read_i16(bytes, sp.offset + 70) { .Some(v) => v, .None => return .None }
+    let lg = match sfnt_read_i16(bytes, sp.offset + 72) { .Some(v) => v, .None => return .None }
+    let cap = if sp.length >= 90 { match sfnt_read_i16(bytes, sp.offset + 88) { .Some(v) => v, .None => 0 } } else { 0 }
+    let xh = if sp.length >= 88 { match sfnt_read_i16(bytes, sp.offset + 86) { .Some(v) => v, .None => 0 } } else { 0 }
+    .Some(SfntOs2 { x_avg_char_width: xavg, weight_class: wc, typo_ascender: asc, typo_descender: desc, typo_line_gap: lg, cap_height: cap, x_height: xh })
+}
+
+pub struct WoffHeader {
+    pub signature: u32 = 0
+    pub flavor: u32 = 0
+    pub length: u32 = 0
+    pub num_tables: u16 = 0
+    pub reserved: u16 = 0
+    pub total_sfnt_size: u32 = 0
+    pub major_version: u16 = 0
+    pub minor_version: u16 = 0
+    pub meta_offset: u32 = 0
+    pub meta_length: u32 = 0
+    pub priv_offset: u32 = 0
+    pub priv_length: u32 = 0
+}
+pub fn woff_parse_header(bytes: [u8]) -> Option<WoffHeader> {
+    if bytes.len() < 44 { return .None }
+    let sig = match sfnt_read_u32(bytes, 0) { .Some(v) => v, .None => return .None }
+    if sig != 0x774F4646 && sig != 0x774F4632 { return .None }
+    let flavor = match sfnt_read_u32(bytes, 4) { .Some(v) => v, .None => return .None }
+    let len = match sfnt_read_u32(bytes, 8) { .Some(v) => v, .None => return .None }
+    let num = match sfnt_read_u16(bytes, 12) { .Some(v) => v, .None => return .None }
+    let reserved = match sfnt_read_u16(bytes, 14) { .Some(v) => v, .None => return .None }
+    if reserved != 0 { return .None }
+    let total = match sfnt_read_u32(bytes, 16) { .Some(v) => v, .None => return .None }
+    let major = match sfnt_read_u16(bytes, 20) { .Some(v) => v, .None => return .None }
+    let minor = match sfnt_read_u16(bytes, 22) { .Some(v) => v, .None => return .None }
+    let meta_off = match sfnt_read_u32(bytes, 24) { .Some(v) => v, .None => return .None }
+    let meta_len = match sfnt_read_u32(bytes, 28) { .Some(v) => v, .None => return .None }
+    let priv_off = match sfnt_read_u32(bytes, 32) { .Some(v) => v, .None => return .None }
+    let priv_len = match sfnt_read_u32(bytes, 36) { .Some(v) => v, .None => return .None }
+    if len.to_u64() > bytes.len() { return .None }
+    .Some(WoffHeader { signature: sig, flavor: flavor, length: len, num_tables: num, reserved: reserved, total_sfnt_size: total, major_version: major, minor_version: minor, meta_offset: meta_off, meta_length: meta_len, priv_offset: priv_off, priv_length: priv_len })
+}
+
+pub fn sfnt_parse_loca_at(bytes: [u8], offset: u64, num_glyphs: u64, long_format: bool) -> Option<SfntLoca> {
+    if num_glyphs == 0 || num_glyphs > SFNT_MAX_GLYPHS { return .None }
+    let count = num_glyphs + 1
+    if long_format {
+        if offset + count * 4 > bytes.len() { return .None }
+        let out = SfntLoca { offsets: [], long_format: true }
+        let i: u64 = 0
+        while i < count { let v = match sfnt_read_u32(bytes, offset + i * 4) { .Some(x) => x.to_u64(), .None => return .None }; out.offsets.push(v); i += 1 }
+        .Some(out)
+    } else {
+        if offset + count * 2 > bytes.len() { return .None }
+        let out = SfntLoca { offsets: [], long_format: false }
+        let i: u64 = 0
+        while i < count { let v = match sfnt_read_u16(bytes, offset + i * 2) { .Some(x) => x.to_u64(), .None => return .None }; out.offsets.push(v * 2); i += 1 }
+        .Some(out)
+    }
+}
+
+pub fn sfnt_parse_maxp_at(bytes: [u8], offset: u64, length: u64) -> Option<SfntMaxp> {
+    if length < 6 || offset + length > bytes.len() { return .None }
+    let n = match sfnt_read_u16(bytes, offset + 4) { .Some(v) => v, .None => return .None }
+    if n.to_u64() > SFNT_MAX_GLYPHS { return .None }
+    .Some(SfntMaxp { num_glyphs: n })
+}
+
+pub fn sfnt_parse_head_at(bytes: [u8], offset: u64, length: u64) -> Option<SfntHead> {
+    let t = SfntTables { version: 0, num_tables: 0, tables: [], head: TableSpan { offset: offset, length: length }, hhea: TableSpan { offset: 0, length: 0 }, maxp: TableSpan { offset: 0, length: 0 }, hmtx: TableSpan { offset: 0, length: 0 }, cmap: TableSpan { offset: 0, length: 0 }, loca: TableSpan { offset: 0, length: 0 }, glyf: TableSpan { offset: 0, length: 0 }, os2: TableSpan { offset: 0, length: 0 } }
+    sfnt_parse_head(bytes, t)
+}
+pub fn sfnt_parse_hhea_at(bytes: [u8], offset: u64, length: u64) -> Option<SfntHhea> {
+    let t = SfntTables { version: 0, num_tables: 0, tables: [], head: TableSpan { offset: 0, length: 0 }, hhea: TableSpan { offset: offset, length: length }, maxp: TableSpan { offset: 0, length: 0 }, hmtx: TableSpan { offset: 0, length: 0 }, cmap: TableSpan { offset: 0, length: 0 }, loca: TableSpan { offset: 0, length: 0 }, glyf: TableSpan { offset: 0, length: 0 }, os2: TableSpan { offset: 0, length: 0 } }
+    sfnt_parse_hhea(bytes, t)
+}
+pub fn sfnt_parse_hmtx_at(bytes: [u8], offset: u64, length: u64, num_hmetrics: u64) -> Option<SfntHmtx> {
+    if num_hmetrics == 0 || offset + num_hmetrics * 4 > bytes.len() { return .None }
+    let out = SfntHmtx { advances: [], lsbs: [] }
+    let i: u64 = 0
+    while i < num_hmetrics {
+        let at = offset + i * 4
+        let adv = match sfnt_read_u16(bytes, at) { .Some(v) => v, .None => return .None }
+        let lsb = match sfnt_read_i16(bytes, at + 2) { .Some(v) => v, .None => return .None }
+        out.advances.push(adv)
+        out.lsbs.push(lsb)
+        i += 1
+    }
+    .Some(out)
+}
+pub fn sfnt_parse_cmap_at(bytes: [u8], offset: u64, length: u64) -> Option<SfntCmap> {
+    let t = SfntTables { version: 0, num_tables: 0, tables: [], head: TableSpan { offset: 0, length: 0 }, hhea: TableSpan { offset: 0, length: 0 }, maxp: TableSpan { offset: 0, length: 0 }, hmtx: TableSpan { offset: 0, length: 0 }, cmap: TableSpan { offset: offset, length: length }, loca: TableSpan { offset: 0, length: 0 }, glyf: TableSpan { offset: 0, length: 0 }, os2: TableSpan { offset: 0, length: 0 } }
+    sfnt_parse_cmap(bytes, t)
+}

@@ -77,6 +77,22 @@ ningún «PASS» de 97/85.
   cabeceras `Set-Cookie` por respuesta (`src/http_disk.blood`, `src/nav.blood`).
 - Flag CLI `--allow-private-ips` (opt-in, default `false`).
 
+## Reproducir con el script versionado
+
+```bash
+python3 tools/measure_h5.py                       # fixtures + sitios reales
+python3 tools/measure_h5.py --fixtures-only       # solo los 8 fixtures
+python3 tools/measure_h5.py --sites-only          # solo los 3 sitios reales
+python3 tools/measure_h5.py --out /tmp/measure-h5 --json report.json
+```
+
+Campos de salida por entrada: `changed_pct`, `changed_pixels`, `mean_abs_diff`,
+`size`, `threshold`, `parity` (= `100 - changed_pct`). Agregados:
+`aggregates.fixtures.mean_parity` y `aggregates.sites.mean_parity`
+(medición válida actual: **93.57** y **83.32**). El comando sale con código 0
+si se produce una medición válida y con código distinto de 0 (con error claro)
+si falta el binario de Cruor, Chrome o algún fichero de entrada.
+
 ## Reproducir
 
 ```bash

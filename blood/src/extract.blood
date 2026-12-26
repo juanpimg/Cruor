@@ -1,0 +1,420 @@
+namespace cruor
+
+// Pure content extraction over Cruor's Dom + Styles + Layout. Clean-room from
+// WHATWG HTML textContent/innerText semantics, RFC 3986 URL resolution and
+// Markdown conventions. No external deps; no capabilities.
+
+pub const EXTRACT_MAX_DEPTH: u64 = 256
+// shortcut: output cap defaults to 256 KiB; raise via ExtractOptions.max_chars
+// for full-page dumps (memory/output budget).
+pub const EXTRACT_DEFAULT_MAX_CHARS: u64 = 262144
+pub const EXTRACT_LINK_CAP: u64 = 8192
+
+pub struct ExtractOptions {
+    pub max_chars: u64,
+    pub include_links: bool,
+    pub base_url: str,
+}
+
+pub fn ExtractOptions.default() -> ExtractOptions {
+    ExtractOptions { max_chars: EXTRACT_DEFAULT_MAX_CHARS, include_links: true, base_url: "" }
+}
+
+pub fn ExtractOptions.new(max_chars: u64, include_links: bool, base_url: str) -> ExtractOptions {
+    ExtractOptions { max_chars, include_links, base_url: base_url.clone() }
+}
+
+pub struct LinkInfo {
+    pub text: str,
+    pub href: str,
+    pub resolved: str,
+}
+
+pub struct Metadata {
+    pub title: str,
+    pub description: str,
+    pub canonical: str,
+    pub lang: str,
+    pub meta: Vec<(str, str)>,
+}
+
+pub fn Metadata.default() -> Metadata {
+    let meta: Vec<(str, str)> = []
+    Metadata { title: "", description: "", canonical: "", lang: "", meta }
+}
+
+// ---------- helpers ----------
+
+fn ex_lower_tag(t: str) -> str {
+    let out = ""
+    for ch in t.chars() {
+        let c: u32 = ch
+        if c >= 'A' && c <= 'Z' { std.text.push_scalar(mut out, c + 32) } else { std.text.push_scalar(mut out, c) }
+    }
+    out
+}
+
+fn is_skip_tag(tag: str) -> bool {
+    let t = ex_lower_tag(tag)
+    t == "script" || t == "style" || t == "head" || t == "noscript"
+        || t == "template" || t == "title" || t == "meta" || t == "link"
+}
+
+fn is_block_tag(tag: str) -> bool {
+    let t = ex_lower_tag(tag)
+    t == "p" || t == "div" || t == "section" || t == "article" || t == "main"
+        || t == "header" || t == "footer" || t == "nav" || t == "aside"
+        || t == "h1" || t == "h2" || t == "h3" || t == "h4" || t == "h5"
+        || t == "h6" || t == "li" || t == "ul" || t == "ol" || t == "blockquote"
+        || t == "pre" || t == "code" || t == "table" || t == "tr" || t == "td"
+        || t == "th" || t == "br" || t == "hr" || t == "figure" || t == "figcaption"
+        || t == "address" || t == "details" || t == "summary" || t == "dt" || t == "dd"
+        || t == "dl"
+}
+
+fn is_block_display(styles: Vec<Style>, node: u64) -> bool {
+    if node >= styles.len() { return false }
+    let d = styles[node].display
+    d == .Block || d == .ListItem || d == .Flex || d == .Grid || d == .InlineGrid || d == .InlineBlock
+}
+
+fn is_hidden(d: Dom, styles: Vec<Style>, node: u64) -> bool {
+    if node >= d.len() { return false }
+    if d.kind(node) == .Element {
+        if d.has_attr(node, "hidden") { return true }
+        let ah = d.attr(node, "aria-hidden") ?? ""
+        if ah == "true" { return true }
+    }
+    if node < styles.len() && styles[node].display == .None { return true }
+    false
+}
+
+fn collapse_ws(s: str) -> str {
+    let out: str = ""
+    let pending = false
+    for ch in s.chars() {
+        let c: u32 = ch
+        if c == 32 || c == 9 || c == 10 || c == 13 || c == 12 {
+            pending = true
+            continue
+        }
+        if pending && out.len() > 0 { out.push(" ") }
+        pending = false
+        std.text.push_scalar(mut out, c)
+    }
+    out
+}
+
+fn escape_pipe(s: str) -> str {
+    let out: str = ""
+    for ch in s.chars() {
+        let c: u32 = ch
+        if c == '|' {
+            out.push("\\|")
+        } else {
+            std.text.push_scalar(mut out, c)
+        }
+    }
+    out
+}
+
+fn truncate_output(s: str, max: u64) -> str {
+    // shortcut: byte cap with UTF-8 boundary back-off and ASCII ellipsis; raise
+    // max_chars when full output is needed.
+    if max == 0 || s.len() <= max { return s.clone() }
+    let n = max
+    while n > 0 && n < s.len() && s.byte(n) >= 0x80 && s.byte(n) <= 0xBF {
+        n -= 1
+    }
+    if n == 0 { return "" }
+    let out = s[0..n].clone()
+    out.push("...")
+    out
+}
+
+fn resolve_href(base: str, href: str) -> str {
+    let h = href.trim().clone()
+    if h.len() == 0 { return "" }
+    let frag = ""
+    let main = h.clone()
+    let fi: u64 = 0
+    let found = false
+    while fi < h.len() {
+        if h.byte(fi) == 35 { found = true; break }
+        fi += 1
+    }
+    if found {
+        main = h[0..fi].clone()
+        frag = h[fi + 1..h.len()].clone()
+    }
+    let b = base.trim().clone()
+    if b.len() == 0 {
+        if frag.len() > 0 { return "${main}#${frag}" }
+        return main
+    }
+    let resolved = ""
+    match resolve_nav_strict(b, main) {
+        .Some(u) => { resolved = u.clone() }
+        .None => { resolved = resolve_nav_url(b, main) }
+    }
+    if frag.len() > 0 { "${resolved}#${frag}" } else { resolved }
+}
+
+fn flat_text(d: Dom, styles: Vec<Style>, node: u64, depth: u64) -> str {
+    if depth > EXTRACT_MAX_DEPTH { return "" }
+    if node >= d.len() { return "" }
+    if is_hidden(d, styles, node) { return "" }
+    if d.kind(node) == .Text {
+        return collapse_ws(d.text(node))
+    }
+    if d.kind(node) != .Element { return "" }
+    let tag = d.tag(node)
+    if is_skip_tag(tag) { return "" }
+    let out: str = ""
+    let children = d.children(node)
+    for c in children {
+        let r = flat_text(d, styles, c, depth + 1)
+        if r.len() > 0 {
+            if out.len() > 0 && !out.ends_with(" ") && !r.starts_with(" ") {
+                out.push(" ")
+            }
+            out.push(r)
+        }
+    }
+    out
+}
+
+// ---------- extract_text ----------
+
+fn flat_text_no_style(d: Dom, node: u64, depth: u64) -> str {
+    if depth > EXTRACT_MAX_DEPTH { return "" }
+    if node >= d.len() { return "" }
+    if d.kind(node) == .Element && d.has_attr(node, "hidden") { return "" }
+    if d.kind(node) == .Element && (d.attr(node, "aria-hidden") ?? "") == "true" { return "" }
+    if d.kind(node) == .Text {
+        let out: str = ""
+        let pending = false
+        for ch in d.text(node).chars() {
+            let c: u32 = ch
+            if c == 32 || c == 9 || c == 10 || c == 13 || c == 12 { pending = true; continue }
+            if pending && out.len() > 0 { out.push(" ") }
+            pending = false
+            std.text.push_scalar(mut out, c)
+        }
+        return out
+    }
+    if d.kind(node) != .Element { return "" }
+    let tag = d.tag(node)
+    if is_skip_tag(tag) { return "" }
+    let out: str = ""
+    let children = d.children(node)
+    for c in children {
+        let r = flat_text_no_style(d, c, depth + 1)
+        if r.len() > 0 {
+            if out.len() > 0 && !out.ends_with(" ") && !r.starts_with(" ") { out.push(" ") }
+            out.push(r)
+        }
+    }
+    out
+}
+
+fn links_walk(d: Dom, node: u64, base_url: str, mut out: Vec<LinkInfo>, depth: u64) {
+    if depth > EXTRACT_MAX_DEPTH { return }
+    if node >= d.len() { return }
+    if d.kind(node) == .Element && d.has_attr(node, "hidden") { return }
+    if d.kind(node) == .Element && (d.attr(node, "aria-hidden") ?? "") == "true" { return }
+    if d.kind(node) == .Document {
+        let children = d.children(node)
+        for c in children { links_walk(d, c, base_url, mut out, depth + 1) }
+        return
+    }
+    if d.kind(node) == .Element && d.tag(node) == "a" {
+        let href_raw = d.attr(node, "href") ?? ""
+        let href = href_raw.trim().clone()
+        if href.len() > 0 && !href.starts_with("#") {
+            let lower = ex_lower_tag(href)
+            if !lower.starts_with("javascript:") {
+                if out.len() < EXTRACT_LINK_CAP {
+                    let txt = flat_text_no_style(d, node, depth + 1)
+                    let resolved = resolve_href(base_url, href)
+                    out.push(LinkInfo { text: txt, href: href, resolved: resolved })
+                }
+            }
+        }
+    }
+    if d.kind(node) == .Element {
+        let children = d.children(node)
+        for c in children {
+            links_walk(d, c, base_url, mut out, depth + 1)
+        }
+    }
+}
+
+pub fn extract_links(d: Dom, base_url: str, opts: ExtractOptions) -> Vec<LinkInfo> {
+    let out: Vec<LinkInfo> = []
+    if d.len() > 0 {
+        links_walk(d, 0, base_url, mut out, 0)
+    }
+    out
+}
+
+// ---------- extract_tables ----------
+
+pub fn extract_tables(d: Dom) -> str {
+    let tables: Vec<u64> = []
+    if d.len() > 0 { collect_table_nodes(d, 0, 0, mut tables) }
+    let out: str = ""
+    let ti: u64 = 0
+    while ti < tables.len() {
+        let tb = tables[ti]
+        let rows: Vec<Vec<str>> = []
+        collect_table_rows(d, empty_styles(), tb, tb, 0, mut rows)
+        if rows.len() > 0 {
+            if out.len() > 0 { out.push("\n\n") }
+            let i: u64 = 0
+            while i < rows.len() {
+                let row = rows[i].clone()
+                out.push("| ")
+                let j: u64 = 0
+                while j < row.len() {
+                    if j > 0 { out.push(" | ") }
+                    out.push(row[j].clone())
+                    j += 1
+                }
+                out.push(" |\n")
+                if i == 0 {
+                    out.push("|")
+                    let j2: u64 = 0
+                    while j2 < row.len() {
+                        out.push(" --- |")
+                        j2 += 1
+                    }
+                    out.push("\n")
+                }
+                i += 1
+            }
+            if out.ends_with("\n") { out = out[0..out.len() - 1].clone() }
+        }
+        ti += 1
+    }
+    out
+}
+
+
+fn collect_table_rows(d: Dom, styles: Vec<Style>, table: u64, node: u64, depth: u64, mut rows: Vec<Vec<str>>) {
+    if depth > EXTRACT_MAX_DEPTH { return }
+    if node >= d.len() { return }
+    if node != table && d.kind(node) == .Element && d.tag(node) == "table" { return }
+    if is_hidden(d, styles, node) { return }
+    if d.kind(node) == .Element && d.tag(node) == "tr" {
+        let cells: Vec<str> = []
+        let children = d.children(node)
+        for c in children {
+            if d.kind(c) == .Element && (d.tag(c) == "td" || d.tag(c) == "th") {
+                let ct = flat_text(d, styles, c, depth + 1)
+                cells.push(escape_pipe(collapse_ws(ct)))
+            }
+        }
+        if cells.len() > 0 { rows.push(cells) }
+        return
+    }
+    if d.kind(node) == .Element {
+        let children = d.children(node)
+        for c in children {
+            collect_table_rows(d, styles, table, c, depth + 1, mut rows)
+        }
+    }
+}
+
+fn collect_table_nodes(d: Dom, node: u64, depth: u64, mut tables: Vec<u64>) {
+    if depth > EXTRACT_MAX_DEPTH { return }
+    if node >= d.len() { return }
+    if d.kind(node) == .Document {
+        let children = d.children(node)
+        for c in children { collect_table_nodes(d, c, depth + 1, mut tables) }
+        return
+    }
+    if d.kind(node) == .Element && d.tag(node) == "table" {
+        tables.push(node)
+        return
+    }
+    if d.kind(node) == .Element {
+        let children = d.children(node)
+        for c in children { collect_table_nodes(d, c, depth + 1, mut tables) }
+    }
+}
+
+fn empty_styles() -> Vec<Style> {
+    let v: Vec<Style> = []
+    v
+}
+
+// ---------- extract_metadata ----------
+
+
+fn collect_text_metadata(d: Dom, n: u64, depth: u64, mut t: str) {
+    if depth > EXTRACT_MAX_DEPTH { return }
+    if n >= d.len() { return }
+    if d.kind(n) == .Text {
+        let c = collapse_ws(d.text(n))
+        if c.len() > 0 {
+            if t.len() > 0 && !t.ends_with(" ") { t.push(" ") }
+            t.push(c)
+        }
+        return
+    }
+    if d.kind(n) == .Element {
+        let ch = d.children(n)
+        for x in ch { collect_text_metadata(d, x, depth + 1, mut t) }
+    }
+}
+
+fn walk_metadata(d: Dom, node: u64, depth: u64, mut m: Metadata) {
+    if depth > EXTRACT_MAX_DEPTH { return }
+    if node >= d.len() { return }
+    if d.kind(node) == .Document {
+        let children = d.children(node)
+        for c in children { walk_metadata(d, c, depth + 1, mut m) }
+        return
+    }
+    if d.kind(node) == .Element {
+        let tag = d.tag(node)
+        if tag == "html" {
+            let l = d.attr(node, "lang") ?? ""
+            if l.len() > 0 && m.lang.len() == 0 { m.lang = l }
+        }
+        if tag == "title" {
+            if m.title.len() == 0 {
+                let t: str = ""
+                collect_text_metadata(d, node, 0, mut t)
+                m.title = t
+            }
+        }
+        if tag == "meta" {
+            let name = d.attr(node, "name") ?? ""
+            let prop = d.attr(node, "property") ?? ""
+            let key = if name.len() > 0 { name } else { prop }
+            let content = d.attr(node, "content") ?? ""
+            if key.len() > 0 && content.len() > 0 {
+                m.meta.push((key.clone(), content.clone()))
+                if key == "description" { m.description = content.clone() }
+            }
+        }
+        if tag == "link" {
+            let rel = d.attr(node, "rel") ?? ""
+            let lower_rel = ex_lower_tag(rel)
+            if lower_rel.contains("canonical") {
+                let href = d.attr(node, "href") ?? ""
+                if href.len() > 0 && m.canonical.len() == 0 { m.canonical = href }
+            }
+        }
+        let children = d.children(node)
+        for c in children { walk_metadata(d, c, depth + 1, mut m) }
+    }
+}
+
+pub fn extract_metadata(d: Dom) -> Metadata {
+    let m = Metadata.default()
+    if d.len() > 0 { walk_metadata(d, 0, 0, mut m) }
+    m
+}

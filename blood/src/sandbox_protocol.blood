@@ -1,0 +1,472 @@
+namespace cruor
+
+// Pure typed IPC protocol between the Cruor front/service process and a
+// per-document worker child.
+//
+// Clean-room: no code is taken from any third-party browser. Framing is a
+// simple length-prefixed binary encoding (u32 little-endian length, max frame
+// 1 MiB) with a version byte and a u64 request id for correlation. Messages
+// carry only owned values (str / Vec / Option); no pointers or borrowed state.
+//
+// Spec citations: POSIX read(2)/write(2) byte streams; JSON-RPC 2.0 framing
+// ideas (request id correlation) from https://www.jsonrpc.org/specification.
+
+// ---------- limits ----------
+
+// Version of the framing format. Bump on incompatible changes.
+pub const SANDBOX_PROTOCOL_VERSION: u8 = 1
+
+// Maximum number of bytes in a frame body (after the 4-byte length prefix).
+// // shortcut: 1 MiB body cap, raise with a larger streaming/chunked Png path.
+pub const SANDBOX_MAX_FRAME_BYTES: u64 = 1024 * 1024
+
+// Maximum size of a single encoded string field.
+// // shortcut: 64 KiB per string, raise if large HTML snapshots need more.
+pub const SANDBOX_MAX_STRING_BYTES: u64 = 64 * 1024
+
+// Maximum number of items in an encoded Vec field.
+// // shortcut: 1024 items per vec, raise for huge header lists.
+pub const SANDBOX_MAX_VEC_ITEMS: u64 = 1024
+
+// ---------- message types ----------
+
+@derive(Eq)
+pub enum WorkerIn {
+    Open { url: str, width: u32, headers: Vec<(str, str)> },
+    Snapshot,
+    Step { cmd: str, target: str, value: str },
+    Eval { source: str },
+    Close,
+    Ping,
+    SetPolicy { env: Vec<(str, str)> },
+}
+
+@derive(Eq)
+pub enum WorkerOut {
+    Ready,
+    Snapshot { text: str, diff: Option<str> },
+    Result { value: str },
+    Png { w: u32, h: u32, bytes: Vec<u8> },
+    Error { code: u32, message: str },
+    Pong,
+    Closed,
+}
+
+// A framed message plus its correlation id and direction.
+@derive(Eq)
+pub enum SandboxFrame {
+    In { id: u64, msg: WorkerIn },
+    Out { id: u64, msg: WorkerOut },
+}
+
+// Tag classification for a frame's type byte.
+@derive(Eq)
+pub enum SandboxFrameType {
+    InOpen,
+    InSnapshot,
+    InStep,
+    InEval,
+    InClose,
+    InPing,
+    InSetPolicy,
+    OutReady,
+    OutSnapshot,
+    OutResult,
+    OutPng,
+    OutError,
+    OutPong,
+    OutClosed,
+}
+
+// ---------- tag constants ----------
+
+pub const FRAME_TAG_IN_OPEN: u8 = 1
+pub const FRAME_TAG_IN_SNAPSHOT: u8 = 2
+pub const FRAME_TAG_IN_STEP: u8 = 3
+pub const FRAME_TAG_IN_EVAL: u8 = 4
+pub const FRAME_TAG_IN_CLOSE: u8 = 5
+pub const FRAME_TAG_IN_PING: u8 = 6
+pub const FRAME_TAG_IN_SET_POLICY: u8 = 7
+
+pub const FRAME_TAG_OUT_READY: u8 = 0x81
+pub const FRAME_TAG_OUT_SNAPSHOT: u8 = 0x82
+pub const FRAME_TAG_OUT_RESULT: u8 = 0x83
+pub const FRAME_TAG_OUT_PNG: u8 = 0x84
+pub const FRAME_TAG_OUT_ERROR: u8 = 0x85
+pub const FRAME_TAG_OUT_PONG: u8 = 0x86
+pub const FRAME_TAG_OUT_CLOSED: u8 = 0x87
+
+// ---------- tag helper ----------
+
+pub fn sandbox_frame_type(tag: u8) -> Option<SandboxFrameType> {
+    if tag == FRAME_TAG_IN_OPEN { return .Some(SandboxFrameType.InOpen) }
+    if tag == FRAME_TAG_IN_SNAPSHOT { return .Some(SandboxFrameType.InSnapshot) }
+    if tag == FRAME_TAG_IN_STEP { return .Some(SandboxFrameType.InStep) }
+    if tag == FRAME_TAG_IN_EVAL { return .Some(SandboxFrameType.InEval) }
+    if tag == FRAME_TAG_IN_CLOSE { return .Some(SandboxFrameType.InClose) }
+    if tag == FRAME_TAG_IN_PING { return .Some(SandboxFrameType.InPing) }
+    if tag == FRAME_TAG_IN_SET_POLICY { return .Some(SandboxFrameType.InSetPolicy) }
+    if tag == FRAME_TAG_OUT_READY { return .Some(SandboxFrameType.OutReady) }
+    if tag == FRAME_TAG_OUT_SNAPSHOT { return .Some(SandboxFrameType.OutSnapshot) }
+    if tag == FRAME_TAG_OUT_RESULT { return .Some(SandboxFrameType.OutResult) }
+    if tag == FRAME_TAG_OUT_PNG { return .Some(SandboxFrameType.OutPng) }
+    if tag == FRAME_TAG_OUT_ERROR { return .Some(SandboxFrameType.OutError) }
+    if tag == FRAME_TAG_OUT_PONG { return .Some(SandboxFrameType.OutPong) }
+    if tag == FRAME_TAG_OUT_CLOSED { return .Some(SandboxFrameType.OutClosed) }
+    .None
+}
+
+// ---------- primitive writers ----------
+
+priv fn frame_write_str(mut out: std.bytes.Bytes, s: str) {
+    let bytes = std.bytes.of_str(s)
+    out.push_u32_le(bytes.len().to_u32())
+    out.push_bytes(bytes.view_of())
+}
+
+priv fn frame_write_opt_str(mut out: std.bytes.Bytes, v: Option<str>) {
+    match v {
+        .None => out.push_byte(0),
+        .Some(s) => {
+            out.push_byte(1)
+            frame_write_str(mut out, s.clone())
+        },
+    }
+}
+
+priv fn frame_write_str_vec(mut out: std.bytes.Bytes, v: Vec<str>) {
+    out.push_u32_le(v.len().to_u32())
+    let i: u64 = 0
+    while i < v.len() {
+        frame_write_str(mut out, v[i].clone())
+        i += 1
+    }
+}
+
+priv fn frame_write_pairs(mut out: std.bytes.Bytes, v: Vec<(str, str)>) {
+    out.push_u32_le(v.len().to_u32())
+    let i: u64 = 0
+    while i < v.len() {
+        frame_write_str(mut out, v[i].0.clone())
+        frame_write_str(mut out, v[i].1.clone())
+        i += 1
+    }
+}
+
+priv fn frame_write_bytes(mut out: std.bytes.Bytes, v: Vec<u8>) {
+    out.push_u32_le(v.len().to_u32())
+    out.push_bytes(v.view_of())
+}
+
+// ---------- primitive readers ----------
+
+priv fn read_u8(buf: [u8], pos: u64, end: u64) -> Option<(u8, u64)> {
+    if pos >= end { return .None }
+    .Some((buf[pos], pos + 1))
+}
+
+priv fn read_u32_le(buf: [u8], pos: u64, end: u64) -> Option<(u32, u64)> {
+    if pos + 4 > end { return .None }
+    let v = buf[pos].to_u32()
+        | (buf[pos + 1].to_u32() << 8)
+        | (buf[pos + 2].to_u32() << 16)
+        | (buf[pos + 3].to_u32() << 24)
+    .Some((v, pos + 4))
+}
+
+priv fn read_u64_le(buf: [u8], pos: u64, end: u64) -> Option<(u64, u64)> {
+    if pos + 8 > end { return .None }
+    let v: u64 = 0
+    let i: u64 = 0
+    while i < 8 {
+        v = v | (buf[pos + i].to_u64() << (i * 8))
+        i += 1
+    }
+    .Some((v, pos + 8))
+}
+
+priv fn try_from_utf8(bytes: Vec<u8>) -> Option<str> {
+    try {
+        .Some(std.text.from_utf8(bytes)?)
+    } catch {
+        std.Malformed { .. } => .None
+    }
+}
+
+priv fn read_str(buf: [u8], pos: u64, end: u64) -> Option<(str, u64)> {
+    let (n, p1) = match read_u32_le(buf, pos, end) { .Some(x) => x, .None => return .None }
+    if n.to_u64() > SANDBOX_MAX_STRING_BYTES { return .None }
+    if p1 + n.to_u64() > end { return .None }
+    let bytes: Vec<u8> = Vec.with_capacity(n.to_u64())
+    let i: u64 = 0
+    while i < n.to_u64() {
+        bytes.push(buf[p1 + i])
+        i += 1
+    }
+    let s = match try_from_utf8(bytes) {
+        .Some(s) => s,
+        .None => return .None,
+    }
+    .Some((s, p1 + n.to_u64()))
+}
+
+priv fn read_opt_str(buf: [u8], pos: u64, end: u64) -> Option<(Option<str>, u64)> {
+    let (flag, p1) = match read_u8(buf, pos, end) { .Some(x) => x, .None => return .None }
+    if flag == 0 { return .Some((.None, p1)) }
+    if flag != 1 { return .None }
+    let (s, p2) = match read_str(buf, p1, end) { .Some(x) => x, .None => return .None }
+    .Some((.Some(s), p2))
+}
+
+priv fn read_str_vec(buf: [u8], pos: u64, end: u64) -> Option<(Vec<str>, u64)> {
+    let (count, p0) = match read_u32_le(buf, pos, end) { .Some(x) => x, .None => return .None }
+    if count.to_u64() > SANDBOX_MAX_VEC_ITEMS { return .None }
+    let out: Vec<str> = Vec.with_capacity(count.to_u64())
+    let cursor: u64 = p0
+    let i: u64 = 0
+    while i < count.to_u64() {
+        let (s, np) = match read_str(buf, cursor, end) { .Some(x) => x, .None => return .None }
+        out.push(s)
+        cursor = np
+        i += 1
+    }
+    .Some((out, cursor))
+}
+
+priv fn read_pairs(buf: [u8], pos: u64, end: u64) -> Option<(Vec<(str, str)>, u64)> {
+    let (count, p0) = match read_u32_le(buf, pos, end) { .Some(x) => x, .None => return .None }
+    if count.to_u64() > SANDBOX_MAX_VEC_ITEMS { return .None }
+    let out: Vec<(str, str)> = Vec.with_capacity(count.to_u64())
+    let cursor: u64 = p0
+    let i: u64 = 0
+    while i < count.to_u64() {
+        let (a, p1) = match read_str(buf, cursor, end) { .Some(x) => x, .None => return .None }
+        let (b, p2) = match read_str(buf, p1, end) { .Some(x) => x, .None => return .None }
+        out.push((a, b))
+        cursor = p2
+        i += 1
+    }
+    .Some((out, cursor))
+}
+
+priv fn read_bytes_vec(buf: [u8], pos: u64, end: u64) -> Option<(Vec<u8>, u64)> {
+    let (n, p1) = match read_u32_le(buf, pos, end) { .Some(x) => x, .None => return .None }
+    if n.to_u64() > SANDBOX_MAX_FRAME_BYTES { return .None }
+    if p1 + n.to_u64() > end { return .None }
+    let out: Vec<u8> = Vec.with_capacity(n.to_u64())
+    let i: u64 = 0
+    while i < n.to_u64() {
+        out.push(buf[p1 + i])
+        i += 1
+    }
+    .Some((out, p1 + n.to_u64()))
+}
+
+// ---------- encode ----------
+
+pub fn sandbox_frame_encode(move frame: SandboxFrame) -> Vec<u8> {
+    let body = std.bytes.Bytes.new()
+    body.push_byte(SANDBOX_PROTOCOL_VERSION)
+    match frame {
+        SandboxFrame.In { id, msg } => {
+            match msg {
+                WorkerIn.Open { url, width, headers } => {
+                    body.push_byte(FRAME_TAG_IN_OPEN)
+                    body.push_u64_le(id)
+                    frame_write_str(mut body, url.clone())
+                    body.push_u32_le(width)
+                    frame_write_pairs(mut body, headers)
+                },
+                WorkerIn.Snapshot => {
+                    body.push_byte(FRAME_TAG_IN_SNAPSHOT)
+                    body.push_u64_le(id)
+                },
+                WorkerIn.Step { cmd, target, value } => {
+                    body.push_byte(FRAME_TAG_IN_STEP)
+                    body.push_u64_le(id)
+                    frame_write_str(mut body, cmd.clone())
+                    frame_write_str(mut body, target.clone())
+                    frame_write_str(mut body, value.clone())
+                },
+                WorkerIn.Eval { source } => {
+                    body.push_byte(FRAME_TAG_IN_EVAL)
+                    body.push_u64_le(id)
+                    frame_write_str(mut body, source.clone())
+                },
+                WorkerIn.Close => {
+                    body.push_byte(FRAME_TAG_IN_CLOSE)
+                    body.push_u64_le(id)
+                },
+                WorkerIn.Ping => {
+                    body.push_byte(FRAME_TAG_IN_PING)
+                    body.push_u64_le(id)
+                },
+                WorkerIn.SetPolicy { env } => {
+                    body.push_byte(FRAME_TAG_IN_SET_POLICY)
+                    body.push_u64_le(id)
+                    frame_write_pairs(mut body, env)
+                },
+            }
+        },
+        SandboxFrame.Out { id, msg } => {
+            match msg {
+                WorkerOut.Ready => {
+                    body.push_byte(FRAME_TAG_OUT_READY)
+                    body.push_u64_le(id)
+                },
+                WorkerOut.Snapshot { text, diff } => {
+                    body.push_byte(FRAME_TAG_OUT_SNAPSHOT)
+                    body.push_u64_le(id)
+                    frame_write_str(mut body, text.clone())
+                    frame_write_opt_str(mut body, diff.clone())
+                },
+                WorkerOut.Result { value } => {
+                    body.push_byte(FRAME_TAG_OUT_RESULT)
+                    body.push_u64_le(id)
+                    frame_write_str(mut body, value.clone())
+                },
+                WorkerOut.Png { w, h, bytes } => {
+                    body.push_byte(FRAME_TAG_OUT_PNG)
+                    body.push_u64_le(id)
+                    body.push_u32_le(w)
+                    body.push_u32_le(h)
+                    frame_write_bytes(mut body, bytes)
+                },
+                WorkerOut.Error { code, message } => {
+                    body.push_byte(FRAME_TAG_OUT_ERROR)
+                    body.push_u64_le(id)
+                    body.push_u32_le(code)
+                    frame_write_str(mut body, message.clone())
+                },
+                WorkerOut.Pong => {
+                    body.push_byte(FRAME_TAG_OUT_PONG)
+                    body.push_u64_le(id)
+                },
+                WorkerOut.Closed => {
+                    body.push_byte(FRAME_TAG_OUT_CLOSED)
+                    body.push_u64_le(id)
+                },
+            }
+        },
+    }
+    let out = std.bytes.Bytes.new()
+    out.push_u32_le(body.len().to_u32())
+    out.push_bytes(body.view_of())
+    std.bytes.Bytes.into_vec(move out)
+}
+
+// ---------- decode ----------
+
+pub fn sandbox_frame_decode(buf: [u8]) -> Option<(SandboxFrame, u64)> {
+    if buf.len() < 4 { return .None }
+    let (len, _) = match read_u32_le(buf, 0, buf.len()) { .Some(x) => x, .None => return .None }
+    if len == 0 { return .None }
+    if len.to_u64() > SANDBOX_MAX_FRAME_BYTES { return .None }
+    let total = 4 + len.to_u64()
+    if buf.len() < total { return .None }
+    let end = total
+    // version at offset 4
+    if buf[4] != SANDBOX_PROTOCOL_VERSION { return .None }
+    let tag = buf[5]
+    let typ = match sandbox_frame_type(tag) { .Some(t) => t, .None => return .None }
+    // need at least version+tag+id = 10 bytes in body
+    if len < 10 { return .None }
+    let (id, _) = match read_u64_le(buf, 6, end) { .Some(x) => x, .None => return .None }
+    let pos: u64 = 14
+    let frame = match typ {
+        SandboxFrameType.InOpen => {
+            let (url, p1) = match read_str(buf, pos, end) { .Some(x) => x, .None => return .None }
+            let (width, p2) = match read_u32_le(buf, p1, end) { .Some(x) => x, .None => return .None }
+            let (headers, p3) = match read_pairs(buf, p2, end) { .Some(x) => x, .None => return .None }
+            pos = p3
+            SandboxFrame.In { id: id, msg: WorkerIn.Open { url: url, width: width, headers: headers } }
+        },
+        SandboxFrameType.InSnapshot => {
+            SandboxFrame.In { id: id, msg: WorkerIn.Snapshot }
+        },
+        SandboxFrameType.InStep => {
+            let (cmd, p1) = match read_str(buf, pos, end) { .Some(x) => x, .None => return .None }
+            let (target, p2) = match read_str(buf, p1, end) { .Some(x) => x, .None => return .None }
+            let (value, p3) = match read_str(buf, p2, end) { .Some(x) => x, .None => return .None }
+            pos = p3
+            SandboxFrame.In { id: id, msg: WorkerIn.Step { cmd: cmd, target: target, value: value } }
+        },
+        SandboxFrameType.InEval => {
+            let (source, p1) = match read_str(buf, pos, end) { .Some(x) => x, .None => return .None }
+            pos = p1
+            SandboxFrame.In { id: id, msg: WorkerIn.Eval { source: source } }
+        },
+        SandboxFrameType.InClose => {
+            SandboxFrame.In { id: id, msg: WorkerIn.Close }
+        },
+        SandboxFrameType.InPing => {
+            SandboxFrame.In { id: id, msg: WorkerIn.Ping }
+        },
+        SandboxFrameType.InSetPolicy => {
+            let (env, p1) = match read_pairs(buf, pos, end) { .Some(x) => x, .None => return .None }
+            pos = p1
+            SandboxFrame.In { id: id, msg: WorkerIn.SetPolicy { env: env } }
+        },
+        SandboxFrameType.OutReady => {
+            SandboxFrame.Out { id: id, msg: WorkerOut.Ready }
+        },
+        SandboxFrameType.OutSnapshot => {
+            let (text, p1) = match read_str(buf, pos, end) { .Some(x) => x, .None => return .None }
+            let (diff, p2) = match read_opt_str(buf, p1, end) { .Some(x) => x, .None => return .None }
+            pos = p2
+            SandboxFrame.Out { id: id, msg: WorkerOut.Snapshot { text: text, diff: diff } }
+        },
+        SandboxFrameType.OutResult => {
+            let (value, p1) = match read_str(buf, pos, end) { .Some(x) => x, .None => return .None }
+            pos = p1
+            SandboxFrame.Out { id: id, msg: WorkerOut.Result { value: value } }
+        },
+        SandboxFrameType.OutPng => {
+            let (w, p1) = match read_u32_le(buf, pos, end) { .Some(x) => x, .None => return .None }
+            let (h, p2) = match read_u32_le(buf, p1, end) { .Some(x) => x, .None => return .None }
+            let (bytes, p3) = match read_bytes_vec(buf, p2, end) { .Some(x) => x, .None => return .None }
+            pos = p3
+            SandboxFrame.Out { id: id, msg: WorkerOut.Png { w: w, h: h, bytes: bytes } }
+        },
+        SandboxFrameType.OutError => {
+            let (code, p1) = match read_u32_le(buf, pos, end) { .Some(x) => x, .None => return .None }
+            let (message, p2) = match read_str(buf, p1, end) { .Some(x) => x, .None => return .None }
+            pos = p2
+            SandboxFrame.Out { id: id, msg: WorkerOut.Error { code: code, message: message } }
+        },
+        SandboxFrameType.OutPong => {
+            SandboxFrame.Out { id: id, msg: WorkerOut.Pong }
+        },
+        SandboxFrameType.OutClosed => {
+            SandboxFrame.Out { id: id, msg: WorkerOut.Closed }
+        },
+    }
+    if pos != end { return .None }
+    // Trailing bytes in `buf` beyond `total` are allowed: a caller may
+    // concatenate frames and use `consumed` to advance to the next one.
+    .Some((frame, total))
+}
+
+// ---------- convenience helpers ----------
+
+pub fn sandbox_frame_encode_in(id: u64, move msg: WorkerIn) -> Vec<u8> {
+    sandbox_frame_encode(SandboxFrame.In { id: id, msg: msg })
+}
+
+pub fn sandbox_frame_encode_out(id: u64, move msg: WorkerOut) -> Vec<u8> {
+    sandbox_frame_encode(SandboxFrame.Out { id: id, msg: msg })
+}
+
+pub fn sandbox_frame_decode_in(buf: [u8]) -> Option<(u64, WorkerIn, u64)> {
+    match sandbox_frame_decode(buf) {
+        .Some((SandboxFrame.In { id, msg }, consumed)) => .Some((id, msg, consumed)),
+        _ => .None,
+    }
+}
+
+pub fn sandbox_frame_decode_out(buf: [u8]) -> Option<(u64, WorkerOut, u64)> {
+    match sandbox_frame_decode(buf) {
+        .Some((SandboxFrame.Out { id, msg }, consumed)) => .Some((id, msg, consumed)),
+        _ => .None,
+    }
+}

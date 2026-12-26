@@ -1,0 +1,52 @@
+# Soporte y estado de Cruor
+
+> Documento honesto de capacidades: qué funciona hoy (con evidencia) y qué aún no.
+> El estado vivo de paridad y work packages está en
+> [`blood-port/BROWSER-ROADMAP.md`](blood-port/BROWSER-ROADMAP.md),
+> [`blood-port/H5-PARITY.md`](blood-port/H5-PARITY.md) y
+> [`blood-port/H6-CACHE-COOKIES-FRAMES.md`](blood-port/H6-CACHE-COOKIES-FRAMES.md).
+> Histórico Rust: [`archive/ARCHITECTURE-RUST.md`](archive/ARCHITECTURE-RUST.md).
+
+## Funciona (con evidencia)
+
+| Capacidad | Evidencia |
+|---|---|
+| HTML (tokenizador + árbol) | `../blood/src/html.blood`, `../blood/src/html_tests.blood`; conformidad medida en [`blood-port/H5-PARITY.md`](blood-port/H5-PARITY.md) |
+| CSS (syntax, selectores, cascada, valores) | `../blood/src/css.blood`, `../blood/src/css_tests.blood` |
+| Layout (block, inline, tablas, flex, grid básico) | `../blood/src/layout.blood`, `../blood/src/grid.blood`, `../blood/src/layout_tests.blood`, `../blood/src/grid_tests.blood` |
+| Paint / raster / PNG determinista | `../blood/src/paint.blood`, `../blood/src/raster.blood`, `../blood/src/paint_tests.blood` |
+| Paridad visual vs Chrome | **93.57** fixtures / **83.32** sitios reales; H5 cerrado con re-escopo (≥ 93 / ≥ 83) — [`blood-port/H5-PARITY.md`](blood-port/H5-PARITY.md) |
+| Landlock + seccomp en renderer headless | `../blood/src/sandbox_landlock.blood`, `../blood/third_party/ui/linux/sandbox_linux.c`; `landlock: enforced` (#33); detalles en [`../SECURITY.md`](../SECURITY.md) |
+| MCP (4 tools: `open`, `do`, `look`, `eval`) | `../blood/src/agent_mcp.blood`, `../blood/src/agent_mcp_tests.blood`; [`blood-port/MASTER-IMPROVEMENT-PLAN-2026-12-25.md`](blood-port/MASTER-IMPROVEMENT-PLAN-2026-12-25.md) |
+| Step runner (`--once`, `then`, `--json`) | `../blood/src/agent_cli.blood`, `../blood/src/agent_steps.blood`, `../blood/src/agent_cli_tests.blood` |
+| Auditoría pura (`cruor audit`) | `../blood/src/audit.blood`, `../blood/src/audit_tests.blood` |
+| gzip (RFC 1952) | `../blood/src/gzip.blood`, `../blood/src/gzip_tests.blood`, `../blood/src/p3_gzip_tests.blood` |
+| Cookies por hop / persistencia | `../blood/src/cookie.blood`, `../blood/src/cookie_jar.blood`, `../blood/src/cookie_tests.blood`, `../blood/src/p0_cookie_tests.blood`; [`blood-port/H6-CACHE-COOKIES-FRAMES.md`](blood-port/H6-CACHE-COOKIES-FRAMES.md) |
+| Grid básico (tracks, gaps, auto-placement) | `../blood/src/grid.blood`, `../blood/src/grid_tests.blood`, `../blood/src/grid_layout_tests.blood` |
+| SVG (paths y shapes básicos) | `../blood/src/svgpath.blood`, `../blood/src/svgshape.blood`, `../blood/src/svgpath_tests.blood` |
+
+## Aún no (limitaciones conocidas)
+
+| Capacidad | Estado |
+|---|---|
+| Fuentes vectoriales / web fonts (WOFF2) | No implementado; atlas bitmap 16 px; ver [`blood-port/H5-PARITY.md`](blood-port/H5-PARITY.md) y [`../SECURITY.md`](../SECURITY.md) |
+| Grid completo / subgrid | Solo MVP (tracks fixed/%/fr/auto, gaps, auto-placement); subgrid y áreas avanzadas pendientes |
+| `fetch` API (JS), WASM, WebSocket, HTTP/2 | No implementado; red HTTP/1.1 vía `pkg/http` |
+| CDP / WebDriver / BiDi | No implementado (BiDi de texto existe, no protocolo) |
+| Audio / video | Fuera de alcance actual |
+| PDF | No implementado |
+| WebGL / Canvas 2D | No implementado |
+| Pestañas del shell (`--ui`) | Limitadas (máx. 32, sin aislamiento por pestaña); ver [`../SECURITY.md`](../SECURITY.md) |
+| Shell `--ui` sin sandbox | Un solo proceso; Landlock no aplicado (Wayland/GPU/fuentes) — #33 |
+| Proceso por documento | Pendiente (P0.7); página y shell comparten proceso en `--ui` |
+
+## Comandos de verificación
+
+```bash
+cd blood
+tools/blood1 check
+tools/blood1 test
+tools/blood1 build -o out
+```
+
+Véase [`../AGENTS.md`](../AGENTS.md) y [`ARCHITECTURE.md`](ARCHITECTURE.md) para el DAG y las reglas.

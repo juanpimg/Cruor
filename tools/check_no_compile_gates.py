@@ -220,6 +220,7 @@ GATES: tuple[tuple[str, tuple[str, ...]], ...] = (
     ("fixture_hashes", (PY, "tools/check_fixture_hashes.py")),
     ("milestone", (PY, "-m", "unittest", "tools.test_check_milestone")),
     ("production_allowlists", (PY, "tools/production_gate.py", "--check-allowlists")),
+    ("caps_boundary", (PY, "tools/check_caps_boundary.py")),
     ("python_tests", (PY, "-m", "unittest", *discover_test_modules(REPO_ROOT))),
 )
 

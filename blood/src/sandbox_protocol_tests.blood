@@ -1,0 +1,218 @@
+namespace cruor
+
+// Pure tests for the sandbox IPC protocol framing.
+
+priv fn expect_frame(buf: Vec<u8>) -> (SandboxFrame, u64) {
+    match sandbox_frame_decode(buf) {
+        .Some(x) => x,
+        .None => {
+            assert false
+            (SandboxFrame.In { id: 0, msg: WorkerIn.Ping }, 0)
+        },
+    }
+}
+
+test "round trip workerin open with headers" {
+    let expected = WorkerIn.Open {
+        url: "https://example.test/x",
+        width: 800,
+        headers: [("User-Agent", "cruor"), ("Accept", "text/html")],
+    }
+    let buf = sandbox_frame_encode(SandboxFrame.In { id: 42, msg: expected.clone() })
+    let (frame, consumed) = expect_frame(buf.clone())
+    assert consumed == buf.len()
+    match frame {
+        SandboxFrame.In { id, msg } => {
+            assert id == 42
+            assert msg == expected
+        },
+        _ => assert false,
+    }
+}
+
+test "round trip workerin variants" {
+    let cases: Vec<WorkerIn> = [
+        WorkerIn.Snapshot,
+        WorkerIn.Step { cmd: "click", target: "#btn", value: "" },
+        WorkerIn.Eval { source: "1+2" },
+        WorkerIn.Close,
+        WorkerIn.Ping,
+        WorkerIn.SetPolicy { env: [("CRUOR_SANDBOX_ROLE", "renderer")] },
+    ]
+    let i: u64 = 0
+    while i < cases.len() {
+        let m = cases[i].clone()
+        let buf = sandbox_frame_encode(SandboxFrame.In { id: i + 1, msg: m.clone() })
+        let (frame, consumed) = expect_frame(buf.clone())
+        assert consumed == buf.len()
+        match frame {
+            SandboxFrame.In { id, msg } => {
+                assert id == i + 1
+                assert msg == m
+            },
+            _ => assert false,
+        }
+        i += 1
+    }
+}
+
+test "round trip workerout variants" {
+    let png_bytes: Vec<u8> = [1, 2, 3, 4]
+    let cases: Vec<WorkerOut> = [
+        WorkerOut.Ready,
+        WorkerOut.Snapshot { text: "hello", diff: .Some("diff") },
+        WorkerOut.Snapshot { text: "hello", diff: .None },
+        WorkerOut.Result { value: "42" },
+        WorkerOut.Png { w: 2, h: 2, bytes: png_bytes.clone() },
+        WorkerOut.Error { code: 7, message: "boom" },
+        WorkerOut.Pong,
+        WorkerOut.Closed,
+    ]
+    let i: u64 = 0
+    while i < cases.len() {
+        let m = cases[i].clone()
+        let buf = sandbox_frame_encode(SandboxFrame.Out { id: i + 10, msg: m.clone() })
+        let (frame, consumed) = expect_frame(buf.clone())
+        assert consumed == buf.len()
+        match frame {
+            SandboxFrame.Out { id, msg } => {
+                assert id == i + 10
+                assert msg == m
+            },
+            _ => assert false,
+        }
+        i += 1
+    }
+}
+
+test "correlation id preserved" {
+    let buf = sandbox_frame_encode(SandboxFrame.Out { id: 99, msg: WorkerOut.Pong })
+    let (frame, _) = expect_frame(buf)
+    match frame {
+        SandboxFrame.Out { id, msg } => {
+            assert id == 99
+            assert msg == WorkerOut.Pong
+        },
+        _ => assert false,
+    }
+}
+
+test "frame bytes deterministic" {
+    let a = sandbox_frame_encode(SandboxFrame.In { id: 7, msg: WorkerIn.Ping })
+    let b = sandbox_frame_encode(SandboxFrame.In { id: 7, msg: WorkerIn.Ping })
+    assert a == b
+}
+
+test "truncated frame rejected" {
+    let buf = sandbox_frame_encode(SandboxFrame.In { id: 1, msg: WorkerIn.Ping })
+    let t: Vec<u8> = []
+    let i: u64 = 0
+    while i + 1 < buf.len() {
+        t.push(buf[i])
+        i += 1
+    }
+    assert sandbox_frame_decode(t).is_none()
+}
+
+test "oversized length rejected" {
+    let buf: Vec<u8> = []
+    let n = SANDBOX_MAX_FRAME_BYTES + 1
+    buf.push((n & 0xFF).to_u8())
+    buf.push(((n >> 8) & 0xFF).to_u8())
+    buf.push(((n >> 16) & 0xFF).to_u8())
+    buf.push(((n >> 24) & 0xFF).to_u8())
+    assert sandbox_frame_decode(buf).is_none()
+}
+
+test "unknown tag rejected" {
+    let buf = sandbox_frame_encode(SandboxFrame.In { id: 1, msg: WorkerIn.Ping })
+    let bad = buf.clone()
+    bad[5] = 0xFF
+    assert sandbox_frame_decode(bad).is_none()
+}
+
+test "version mismatch rejected" {
+    let buf = sandbox_frame_encode(SandboxFrame.In { id: 1, msg: WorkerIn.Ping })
+    let bad = buf.clone()
+    bad[4] = 0x02
+    assert sandbox_frame_decode(bad).is_none()
+}
+
+test "trailing bytes leave a remainder (streaming)" {
+    // Length-prefixed framing returns `consumed`, so a buffer may hold more
+    // than one frame; trailing bytes after a complete frame are not an error.
+    let buf = sandbox_frame_encode(SandboxFrame.In { id: 1, msg: WorkerIn.Ping })
+    let bad = buf.clone()
+    bad.push(0x00)
+    let (frame, consumed) = match sandbox_frame_decode(bad.clone()) {
+        .Some(x) => x,
+        .None => { assert false; return }
+    }
+    assert consumed == buf.len()
+    assert consumed < bad.len()
+    match frame {
+        SandboxFrame.In { id, msg } => {
+            assert id == 1
+            assert msg == WorkerIn.Ping
+        },
+        _ => assert false,
+    }
+}
+
+test "convenience in/out helpers" {
+    let buf = sandbox_frame_encode_in(5, WorkerIn.Close)
+    let (id, msg, consumed) = match sandbox_frame_decode_in(buf.clone()) {
+        .Some(x) => x,
+        .None => { assert false; return }
+    }
+    assert id == 5
+    assert msg == WorkerIn.Close
+    assert consumed == buf.len()
+
+    let buf2 = sandbox_frame_encode_out(6, WorkerOut.Ready)
+    let (id2, msg2, consumed2) = match sandbox_frame_decode_out(buf2.clone()) {
+        .Some(x) => x,
+        .None => { assert false; return }
+    }
+    assert id2 == 6
+    assert msg2 == WorkerOut.Ready
+    assert consumed2 == buf2.len()
+}
+
+test "frame type helper" {
+    assert sandbox_frame_type(FRAME_TAG_IN_OPEN) == .Some(SandboxFrameType.InOpen)
+    assert sandbox_frame_type(FRAME_TAG_OUT_CLOSED) == .Some(SandboxFrameType.OutClosed)
+    assert sandbox_frame_type(0x00).is_none()
+    assert sandbox_frame_type(0xFF).is_none()
+}
+
+test "max vec items enforced" {
+    // Craft a SetPolicy frame with count = SANDBOX_MAX_VEC_ITEMS + 1 (empty pairs).
+    // Build length prefix after; simpler: decode a manually built body.
+    let buf: Vec<u8> = []
+    // length placeholder filled later; build body first in a separate vec
+    let body: Vec<u8> = []
+    body.push(SANDBOX_PROTOCOL_VERSION)
+    body.push(FRAME_TAG_IN_SET_POLICY)
+    // id u64 (8 bytes)
+    let k: u64 = 0
+    while k < 8 { body.push(0); k += 1 }
+    // count = MAX + 1
+    let cnt = SANDBOX_MAX_VEC_ITEMS + 1
+    body.push((cnt & 0xFF).to_u8())
+    body.push(((cnt >> 8) & 0xFF).to_u8())
+    body.push(((cnt >> 16) & 0xFF).to_u8())
+    body.push(((cnt >> 24) & 0xFF).to_u8())
+    // length prefix
+    let n = body.len().to_u32()
+    buf.push((n & 0xFF).to_u8())
+    buf.push(((n >> 8) & 0xFF).to_u8())
+    buf.push(((n >> 16) & 0xFF).to_u8())
+    buf.push(((n >> 24) & 0xFF).to_u8())
+    let i: u64 = 0
+    while i < body.len() {
+        buf.push(body[i])
+        i += 1
+    }
+    assert sandbox_frame_decode(buf).is_none()
+}

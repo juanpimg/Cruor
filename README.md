@@ -23,7 +23,7 @@
 </p>
 
 > **Pre-Alpha `v0.1.0`** · **motor 100 % Blood, sin Rust** (el árbol Rust está retirado en `crates/_retired/`).
-> `tools/blood1 check`, `tools/blood1 build` y `tools/blood1 test` (**2256** bloques `test` en
+> `tools/blood1 check`, `tools/blood1 build` y `tools/blood1 test` (**2314** bloques `test` en
 > `blood/src/*.blood` tras W11 batch A; ver gate vigente). **Landlock FFI activo en el renderer headless**
 > (hallazgo #33: `landlock: enforced` vía `third_party/ui/linux/sandbox_linux.c`); el shell
 > de una sola ventana `--ui` no está bajo Landlock. Caché HTTP y cookies persisten en disco
@@ -166,6 +166,7 @@ graph TD
 **Empezar**
 - [`docs/GETTING-STARTED.md`](docs/GETTING-STARTED.md) — instalación, compilación y primeros pasos.
 - [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) — arquitectura, modelo de memoria del DOM y política de dependencias.
+- [`docs/SUPPORT.md`](docs/SUPPORT.md) — capacidades soportadas y limitaciones conocidas.
 - [`docs/SHOWCASE.md`](docs/SHOWCASE.md) — galería de capturas y fixtures visuales.
 
 **Estado y remediación (vigente)**
@@ -173,6 +174,8 @@ graph TD
 - [`docs/blood-port/H5-PARITY.md`](docs/blood-port/H5-PARITY.md) — paridad medida frente a Chrome.
 - [`docs/blood-port/H6-CACHE-COOKIES-FRAMES.md`](docs/blood-port/H6-CACHE-COOKIES-FRAMES.md) — caché, cookies y frame budget.
 - [`docs/blood-port/REMEDIATION-PLAN.md`](docs/blood-port/REMEDIATION-PLAN.md) — plan de remediación de la auditoría.
+- [`docs/blood-port/CATCH-UP-BLOOD-BROWSER-PLAN-2026-12-26.md`](docs/blood-port/CATCH-UP-BLOOD-BROWSER-PLAN-2026-12-26.md) — plan de catching-up y superación.
+- [`docs/blood-port/PARALLEL-EXECUTION-PLAYBOOK.md`](docs/blood-port/PARALLEL-EXECUTION-PLAYBOOK.md) — playbook de ejecución paralela.
 
 **Documentación histórica (etapa Rust)**
 - [`PROGRESS.md`](PROGRESS.md) — cabecera vigente y cuerpo generado por el árbol Rust retirado.

@@ -36,6 +36,11 @@
    refactor en verde. El orquestador solo arregla errores mecánicos triviales
    (`let mut`, `move`, `mut` en call-site, imports); todo lo demás vuelve al
    subagente dueño.
+8. **Modelo fijo de subagentes:** todos los subagentes usan
+   `opencode-go/beam-contributor` (sin excepción). El orquestador verifica el
+   modelo real de cada sesión hija en `session_v2.model` antes de integrar
+   (`providerID=opencode-go`, `id=beam-contributor`). Un subagente con otro
+   modelo se descarta y se relanza.
 
 ## 1. Roles
 

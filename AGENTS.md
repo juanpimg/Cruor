@@ -14,6 +14,8 @@ El motor es **100 % Blood** (sin Rust activo; el árbol Rust está retirado en
 `docs/blood-port/H5-PARITY.md` y el estado de H6 en
 `docs/blood-port/H6-CACHE-COOKIES-FRAMES.md`. `README.md` declara **Landlock
 enforced en el renderer headless** (#33); el shell `--ui` sigue sin sandbox.
+Plan de catching-up: `docs/blood-port/CATCH-UP-BLOOD-BROWSER-PLAN-2026-12-26.md`;
+playbook: `docs/blood-port/PARALLEL-EXECUTION-PLAYBOOK.md`; soporte: `docs/SUPPORT.md`.
 
 - **Los documentos de `docs/superpowers/` y `docs/AGENT-INDEX.md` son históricos
   (etapa Rust)**: conservan la barra de producción del spec §2 como referencia,
@@ -120,7 +122,7 @@ documenta nada; cada shortcut nuevo lleva un test que fija el límite observable
     tools/blood1 build -o out
     tools/check_sizes.sh ../blood/src
     python3 ../tools/check_docs_links.py
-    python3 ../tools/check_no_compile_gates.py   # gates puros Python; 43/43 activos, 17 históricos (#30)
+    python3 ../tools/check_no_compile_gates.py   # gates puros Python; 44/44 activos, 17 históricos (#30)
 Cero advertencias. Reporta cada comando con su código de salida. Nunca digas
 "verde" sin salida pegada. Desde `cd blood`, los scripts Python de la raíz del
 repo se invocan con `../tools/...` (no existen en `blood/tools/`).
@@ -158,7 +160,7 @@ caché/cookies/frames, usa los probes `--cache-probe` y `--frame-probe` de
 - Si el arreglo cruza capas, requiere PR de arquitectura y actualización del
   DAG (§3); no lo agrupes con otros cambios.
 - Con el disco justo, `python3 ../tools/check_no_compile_gates.py` ejecuta los
-  gates puros Python sin invocar `tools/blood1` (43/43 activos en verde; los 17
+  gates puros Python sin invocar `tools/blood1` (44/44 activos en verde; los 17
   gates históricos de Rust están excluidos en `HISTORICAL_GATES`, #30).
 
 ## 9. Recursos de Blood (todos los agentes)
@@ -185,4 +187,6 @@ caché/cookies/frames, usa los probes `--cache-probe` y `--frame-probe` de
   placeholder por la ruta local del wrapper):
   `BLOOD_CC="${BLOOD_CC:-/ruta/al/clang-wrap}" tools/blood1 build`.
 - **Almacenes bajo `/home`** (`~/.cache/blood`), nunca en `/tmp` (tmpfs de RAM).
+- **Subagentes**: siempre `opencode-go/beam-contributor`; el orquestador
+  verifica `session_v2.model` (`providerID`/`id`) de cada sesión hija.
 

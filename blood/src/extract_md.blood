@@ -1,0 +1,252 @@
+namespace cruor
+
+// Markdown extraction helpers and entry point.
+
+fn md_ensure_gap(mut out: str) {
+    if out.len() == 0 { return }
+    if out.ends_with("\n\n") { return }
+    if out.ends_with("\n") {
+        out.push("\n")
+    } else {
+        out.push("\n\n")
+    }
+}
+
+fn heading_level(tag: str) -> u64 {
+    let t = ex_lower_tag(tag)
+    if t.len() == 2 && t.byte(0) == 'h' {
+        let c = t.byte(1)
+        if c >= '1' && c <= '6' { return (c - '0').to_u64() }
+    }
+    0
+}
+
+fn inline_wrap(tag: str, st: Style) -> (str, str) {
+    let t = ex_lower_tag(tag)
+    if t == "b" || t == "strong" || st.bold {
+        return ("**", "**")
+    }
+    if t == "i" || t == "em" || st.font_style == 1 {
+        return ("*", "*")
+    }
+    if t == "code" || t == "kbd" || t == "tt" || t == "samp" || st.font_family == FACE_MONO {
+        return ("`", "`")
+    }
+    ("", "")
+}
+
+fn inline_render(d: Dom, styles: Vec<Style>, node: u64, opts: ExtractOptions, depth: u64) -> str {
+    if depth > EXTRACT_MAX_DEPTH { return "" }
+    if node >= d.len() { return "" }
+    if is_hidden(d, styles, node) { return "" }
+    if d.kind(node) == .Text {
+        return collapse_ws(d.text(node))
+    }
+    if d.kind(node) != .Element { return "" }
+    let tag = d.tag(node)
+    if is_skip_tag(tag) { return "" }
+    let t = ex_lower_tag(tag)
+    if t == "br" { return "\n" }
+    if t == "a" {
+        let href = d.attr(node, "href") ?? ""
+        let text = flat_text(d, styles, node, depth + 1)
+        if opts.include_links {
+            let resolved = resolve_href(opts.base_url, href)
+            return "[${text}](${resolved})"
+        }
+        return text
+    }
+    let out: str = ""
+    let children = d.children(node)
+    for c in children {
+        let r = inline_render(d, styles, c, opts, depth + 1)
+        if r.len() > 0 {
+            if out.len() > 0 && !out.ends_with(" ") && !out.ends_with("\n")
+                && !r.starts_with(" ") && !r.starts_with("\n") {
+                out.push(" ")
+            }
+            out.push(r)
+        }
+    }
+    if out.len() == 0 { return "" }
+    let st = if node < styles.len() { styles[node] } else { Style.default() }
+    let (pre, suf) = inline_wrap(tag, st)
+    "${pre}${out}${suf}"
+}
+
+fn md_walk(d: Dom, styles: Vec<Style>, node: u64, opts: ExtractOptions, mut out: str, depth: u64) {
+    if depth > EXTRACT_MAX_DEPTH { return }
+    if node >= d.len() { return }
+    if is_hidden(d, styles, node) { return }
+    if d.kind(node) == .Text {
+        let t = collapse_ws(d.text(node))
+        if t.len() > 0 {
+            md_ensure_gap(mut out)
+            out.push(t)
+        }
+        return
+    }
+    if d.kind(node) == .Document {
+        let children = d.children(node)
+        for c in children { md_walk(d, styles, c, opts, mut out, depth + 1) }
+        return
+    }
+    if d.kind(node) != .Element { return }
+    let tag = d.tag(node)
+    if is_skip_tag(tag) { return }
+    let t = ex_lower_tag(tag)
+    if t == "ul" || t == "ol" {
+        let children = d.children(node)
+        for c in children {
+            if d.kind(c) == .Element && d.tag(c) == "li" {
+                md_ensure_gap(mut out)
+                out.push("- ")
+                out.push(inline_render(d, styles, c, opts, depth + 1))
+            } else {
+                md_walk(d, styles, c, opts, mut out, depth + 1)
+            }
+        }
+        return
+    }
+    if t == "table" {
+        let tb = render_table_md(d, styles, node, opts, depth + 1)
+        if tb.len() > 0 {
+            md_ensure_gap(mut out)
+            out.push(tb)
+        }
+        return
+    }
+    if t == "pre" {
+        let code = flat_text(d, styles, node, depth + 1)
+        md_ensure_gap(mut out)
+        out.push("```\n")
+        out.push(code)
+        out.push("\n```")
+        return
+    }
+    let hl = heading_level(tag)
+    if hl > 0 {
+        md_ensure_gap(mut out)
+        let i: u64 = 0
+        while i < hl { out.push("#"); i += 1 }
+        out.push(" ")
+        let content: str = ""
+        let children = d.children(node)
+        for c in children {
+            let r = inline_render(d, styles, c, opts, depth + 1)
+            if r.len() > 0 {
+                if content.len() > 0 && !content.ends_with(" ") && !content.ends_with("\n")
+                    && !r.starts_with(" ") && !r.starts_with("\n") {
+                    content.push(" ")
+                }
+                content.push(r)
+            }
+        }
+        if content.len() == 0 {
+            content = collapse_ws(flat_text(d, styles, node, depth + 1))
+        }
+        out.push(content)
+        return
+    }
+    if t == "blockquote" {
+        md_ensure_gap(mut out)
+        out.push("> ")
+        out.push(inline_render(d, styles, node, opts, depth + 1))
+        return
+    }
+    if t == "li" {
+        md_ensure_gap(mut out)
+        out.push("- ")
+        out.push(inline_render(d, styles, node, opts, depth + 1))
+        return
+    }
+    let block = is_block_tag(tag) || is_block_display(styles, node)
+    if block {
+        let children = d.children(node)
+        let has_block_child = false
+        for c in children {
+            if d.kind(c) == .Element {
+                let ct = d.tag(c)
+                if is_block_tag(ct) || is_block_display(styles, c) { has_block_child = true }
+            }
+        }
+        if has_block_child {
+            for c in children {
+                md_walk(d, styles, c, opts, mut out, depth + 1)
+            }
+            return
+        }
+        let ir = inline_render(d, styles, node, opts, depth + 1)
+        let trimmed = collapse_ws(ir)
+        if trimmed.len() > 0 {
+            md_ensure_gap(mut out)
+            out.push(ir)
+        }
+        return
+    }
+    let ir = inline_render(d, styles, node, opts, depth + 1)
+    let trimmed = collapse_ws(ir)
+    if trimmed.len() > 0 {
+        md_ensure_gap(mut out)
+        out.push(ir)
+    }
+}
+
+pub fn extract_markdown(d: Dom, styles: Vec<Style>, opts: ExtractOptions) -> str {
+    let out: str = ""
+    if d.len() > 0 {
+        md_walk(d, styles, 0, opts, mut out, 0)
+    }
+    let cleaned: str = ""
+    let pending_nl: u64 = 0
+    for ch in out.chars() {
+        let c: u32 = ch
+        if c == 10 {
+            pending_nl += 1
+            if pending_nl <= 2 { std.text.push_scalar(mut cleaned, c) }
+            continue
+        }
+        pending_nl = 0
+        std.text.push_scalar(mut cleaned, c)
+    }
+    let end = cleaned.len()
+    let e = end
+    while e > 0 {
+        let b = cleaned.byte(e - 1)
+        if b == 10 || b == 32 || b == 13 || b == 9 { e -= 1 } else { break }
+    }
+    let trimmed = if e == 0 { "" } else { cleaned[0..e].clone() }
+    truncate_output(trimmed, opts.max_chars)
+}
+
+
+fn render_table_md(d: Dom, styles: Vec<Style>, table: u64, opts: ExtractOptions, depth: u64) -> str {
+    let rows: Vec<Vec<str>> = []
+    collect_table_rows(d, styles, table, table, 0, mut rows)
+    if rows.len() == 0 { return "" }
+    let out: str = ""
+    let i: u64 = 0
+    while i < rows.len() {
+        let row = rows[i].clone()
+        out.push("| ")
+        let j: u64 = 0
+        while j < row.len() {
+            if j > 0 { out.push(" | ") }
+            out.push(row[j].clone())
+            j += 1
+        }
+        out.push(" |\n")
+        if i == 0 {
+            out.push("|")
+            let j2: u64 = 0
+            while j2 < row.len() {
+                out.push(" --- |")
+                j2 += 1
+            }
+            out.push("\n")
+        }
+        i += 1
+    }
+    if out.ends_with("\n") { out = out[0..out.len() - 1].clone() }
+    out
+}
