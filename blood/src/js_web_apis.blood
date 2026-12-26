@@ -1,0 +1,421 @@
+namespace js
+
+// Phase 2: Core Web Platform JS APIs installed alongside `document` when
+// `Interp.install_dom` runs. Pure ES5 bootstrap so it runs deterministically
+// inside Cruor's JS interpreter without capabilities or DAG violations.
+//
+// Specs (clean-room):
+//   - WHATWG HTML §11.2 (Web Storage: localStorage, sessionStorage)
+//   - WHATWG DOM §2.2 / §2.3 (Event, CustomEvent, DOMTokenList / classList)
+//   - WHATWG URL §4 / §5 (URL, URLSearchParams)
+//   - WHATWG Fetch §5 (Headers, Response, fetch)
+
+const WEB_APIS_MARKER: str = "__cruor_web_apis_installed"
+const ELEMENT_APIS_HELPER: str = "__cruor_attach_element_apis"
+
+const WEB_APIS_BOOTSTRAP: str = r#"
+var __cruor_web_apis_installed = true;
+var window = this;
+var self = this;
+var globalThis = this;
+
+var navigator = {
+  userAgent: 'Cruor/0.1.0',
+  appName: 'Cruor',
+  language: 'en-US',
+  languages: ['en-US', 'en'],
+  onLine: true,
+  cookieEnabled: true,
+  platform: 'Linux x86_64'
+};
+
+var history = {
+  length: 1,
+  state: null,
+  pushState: function (state, title, url) {
+    this.state = state;
+    this.length = this.length + 1;
+    if (url !== undefined && url !== null) { location.href = String(url); }
+  },
+  replaceState: function (state, title, url) {
+    this.state = state;
+    if (url !== undefined && url !== null) { location.href = String(url); }
+  },
+  back: function () {},
+  forward: function () {},
+  go: function () {}
+};
+
+function __cruor_make_storage() {
+  var keys = [];
+  var vals = {};
+  var s = {
+    getItem: function (k) {
+      var key = String(k);
+      for (var i = 0; i < keys.length; i++) {
+        if (keys[i] === key) { return vals[key]; }
+      }
+      return null;
+    },
+    setItem: function (k, v) {
+      var key = String(k);
+      var val = String(v);
+      var found = false;
+      for (var i = 0; i < keys.length; i++) {
+        if (keys[i] === key) { found = true; break; }
+      }
+      if (!found) { keys.push(key); }
+      vals[key] = val;
+    },
+    removeItem: function (k) {
+      var key = String(k);
+      var next = [];
+      for (var i = 0; i < keys.length; i++) {
+        if (keys[i] !== key) { next.push(keys[i]); }
+      }
+      keys = next;
+      delete vals[key];
+    },
+    clear: function () {
+      keys = [];
+      vals = {};
+    },
+    key: function (idx) {
+      var i = Number(idx);
+      if (i >= 0 && i < keys.length) { return keys[i]; }
+      return null;
+    }
+  };
+  Object.defineProperty(s, 'length', {
+    get: function () { return keys.length; }
+  });
+  return s;
+}
+
+var localStorage = __cruor_make_storage();
+var sessionStorage = __cruor_make_storage();
+
+function Event(type, opts) {
+  var o = opts || {};
+  this.type = String(type);
+  this.bubbles = Boolean(o.bubbles);
+  this.cancelable = Boolean(o.cancelable);
+  this.defaultPrevented = false;
+  this.cancelBubble = false;
+  this.target = null;
+  this.currentTarget = null;
+}
+Event.prototype.preventDefault = function () {
+  this.defaultPrevented = true;
+};
+Event.prototype.stopPropagation = function () {
+  this.cancelBubble = true;
+};
+
+function CustomEvent(type, opts) {
+  var o = opts || {};
+  Event.call(this, type, o);
+  this.detail = o.detail === undefined ? null : o.detail;
+}
+CustomEvent.prototype = Object.create(Event.prototype);
+CustomEvent.prototype.constructor = CustomEvent;
+
+function __cruor_dec(s) {
+  var str = String(s).replace(/\+/g, ' ');
+  if (typeof decodeURIComponent === 'function') {
+    try { return decodeURIComponent(str); } catch (e) { return str; }
+  }
+  return str;
+}
+function __cruor_enc(s) {
+  var str = String(s);
+  if (typeof encodeURIComponent === 'function') {
+    return encodeURIComponent(str).replace(/%20/g, '+');
+  }
+  var hex = '0123456789ABCDEF';
+  var out = '';
+  for (var i = 0; i < str.length; i++) {
+    var c = str.charCodeAt(i);
+    if (c === 32) { out = out + '+'; }
+    else if ((c >= 65 && c <= 90) || (c >= 97 && c <= 122) || (c >= 48 && c <= 57)
+      || c === 42 || c === 45 || c === 46 || c === 95) {
+      out = out + str.charAt(i);
+    } else {
+      out = out + '%' + hex.charAt((c >> 4) & 15) + hex.charAt(c & 15);
+    }
+  }
+  return out;
+}
+
+function URLSearchParams(init) {
+  this._pairs = [];
+  if (init === undefined || init === null) { return; }
+  var raw = String(init);
+  if (raw.length > 0 && raw.charAt(0) === '?') { raw = raw.slice(1); }
+  if (raw.length === 0) { return; }
+  var parts = raw.split('&');
+  for (var i = 0; i < parts.length; i++) {
+    var p = parts[i];
+    if (p.length === 0) { continue; }
+    var eq = p.indexOf('=');
+    if (eq >= 0) {
+      this._pairs.push([__cruor_dec(p.slice(0, eq)), __cruor_dec(p.slice(eq + 1))]);
+    } else {
+      this._pairs.push([__cruor_dec(p), '']);
+    }
+  }
+}
+URLSearchParams.prototype.append = function (k, v) {
+  this._pairs.push([String(k), String(v)]);
+};
+URLSearchParams.prototype.get = function (k) {
+  var key = String(k);
+  for (var i = 0; i < this._pairs.length; i++) {
+    if (this._pairs[i][0] === key) { return this._pairs[i][1]; }
+  }
+  return null;
+};
+URLSearchParams.prototype.getAll = function (k) {
+  var key = String(k);
+  var out = [];
+  for (var i = 0; i < this._pairs.length; i++) {
+    if (this._pairs[i][0] === key) { out.push(this._pairs[i][1]); }
+  }
+  return out;
+};
+URLSearchParams.prototype.has = function (k) {
+  return this.get(k) !== null;
+};
+URLSearchParams.prototype.set = function (k, v) {
+  var key = String(k);
+  var val = String(v);
+  var out = [];
+  var replaced = false;
+  for (var i = 0; i < this._pairs.length; i++) {
+    if (this._pairs[i][0] === key) {
+      if (!replaced) { out.push([key, val]); replaced = true; }
+    } else {
+      out.push(this._pairs[i]);
+    }
+  }
+  if (!replaced) { out.push([key, val]); }
+  this._pairs = out;
+};
+URLSearchParams.prototype.delete = function (k) {
+  var key = String(k);
+  var out = [];
+  for (var i = 0; i < this._pairs.length; i++) {
+    if (this._pairs[i][0] !== key) { out.push(this._pairs[i]); }
+  }
+  this._pairs = out;
+};
+URLSearchParams.prototype.toString = function () {
+  var out = '';
+  for (var i = 0; i < this._pairs.length; i++) {
+    if (i > 0) { out = out + '&'; }
+    out = out + __cruor_enc(this._pairs[i][0]) + '=' + __cruor_enc(this._pairs[i][1]);
+  }
+  return out;
+};
+
+function URL(input, base) {
+  var s = String(input);
+  var schemeEnd = s.indexOf('://');
+  if (schemeEnd < 0 && base !== undefined && base !== null) {
+    var b = String(base);
+    var bse = b.indexOf('://');
+    if (bse >= 0) {
+      var bRest = b.slice(bse + 3);
+      var bSlash = bRest.indexOf('/');
+      var bOrigin = bSlash >= 0 ? b.slice(0, bse + 3 + bSlash) : b;
+      if (s.charAt(0) === '/') { s = bOrigin + s; }
+      else {
+        var lastSlash = b.lastIndexOf('/');
+        s = (lastSlash > bse + 2 ? b.slice(0, lastSlash + 1) : bOrigin + '/') + s;
+      }
+      schemeEnd = s.indexOf('://');
+    }
+  }
+  if (schemeEnd < 0) { throw new TypeError('Invalid URL'); }
+  this.protocol = s.slice(0, schemeEnd + 1).toLowerCase();
+  var rest = s.slice(schemeEnd + 3);
+  var hashIdx = rest.indexOf('#');
+  this.hash = hashIdx >= 0 ? rest.slice(hashIdx) : '';
+  if (hashIdx >= 0) { rest = rest.slice(0, hashIdx); }
+  var qIdx = rest.indexOf('?');
+  this.search = qIdx >= 0 ? rest.slice(qIdx) : '';
+  if (qIdx >= 0) { rest = rest.slice(0, qIdx); }
+  var slashIdx = rest.indexOf('/');
+  this.host = slashIdx >= 0 ? rest.slice(0, slashIdx) : rest;
+  this.pathname = slashIdx >= 0 ? rest.slice(slashIdx) : '/';
+  var colonIdx = this.host.indexOf(':');
+  this.hostname = colonIdx >= 0 ? this.host.slice(0, colonIdx) : this.host;
+  this.port = colonIdx >= 0 ? this.host.slice(colonIdx + 1) : '';
+  this.origin = this.protocol + '//' + this.host;
+  this.searchParams = new URLSearchParams(this.search);
+  this.href = this.origin + this.pathname + this.search + this.hash;
+}
+URL.prototype.toString = function () { return this.href; };
+
+var location = new URL('about://blank/');
+
+function Headers(init) {
+  this._map = {};
+  if (init && typeof init === 'object') {
+    var ks = Object.keys(init);
+    for (var i = 0; i < ks.length; i++) {
+      this._map[String(ks[i]).toLowerCase()] = String(init[ks[i]]);
+    }
+  }
+}
+Headers.prototype.get = function (k) {
+  var key = String(k).toLowerCase();
+  return this._map[key] === undefined ? null : this._map[key];
+};
+Headers.prototype.set = function (k, v) {
+  this._map[String(k).toLowerCase()] = String(v);
+};
+Headers.prototype.append = function (k, v) {
+  var key = String(k).toLowerCase();
+  if (this._map[key] === undefined) { this._map[key] = String(v); }
+  else { this._map[key] = this._map[key] + ', ' + String(v); }
+};
+Headers.prototype.has = function (k) {
+  return this._map[String(k).toLowerCase()] !== undefined;
+};
+Headers.prototype.delete = function (k) {
+  delete this._map[String(k).toLowerCase()];
+};
+
+function Response(body, init) {
+  var o = init || {};
+  this._body = body === undefined || body === null ? '' : String(body);
+  this.status = o.status === undefined ? 200 : Number(o.status);
+  this.statusText = o.statusText === undefined ? '' : String(o.statusText);
+  this.ok = this.status >= 200 && this.status < 300;
+  this.url = o.url === undefined ? '' : String(o.url);
+  this.headers = new Headers(o.headers);
+}
+Response.prototype.text = function () { return Promise.resolve(this._body); };
+Response.prototype.json = function () {
+  var selfBody = this._body;
+  try { return Promise.resolve(JSON.parse(selfBody)); }
+  catch (e) { return Promise.reject(e); }
+};
+
+function fetch(url, init) {
+  if (typeof globalThis.__cruor_fetch_handler === 'function') {
+    try { return Promise.resolve(globalThis.__cruor_fetch_handler(String(url), init || {})); }
+    catch (e) { return Promise.reject(e); }
+  }
+  return Promise.reject(new TypeError('fetch unavailable in offline context'));
+}
+
+function __cruor_class_tokens(el) {
+  var raw = el.getAttribute('class');
+  if (raw === null || raw === '') { return []; }
+  var parts = String(raw).split(' ');
+  var out = [];
+  for (var i = 0; i < parts.length; i++) {
+    var t = parts[i].trim();
+    if (t.length > 0) { out.push(t); }
+  }
+  return out;
+}
+
+function __cruor_attach_element_apis(el) {
+  if (!el || el.__cruor_el_apis) { return el; }
+  el.__cruor_el_apis = true;
+  el.hasAttribute = function (name) {
+    return el.getAttribute(name) !== null;
+  };
+  el.removeAttribute = function (name) {
+    el.setAttribute(name, '');
+  };
+  Object.defineProperty(el, 'value', {
+    get: function () {
+      var v = el.getAttribute('value');
+      return v === null ? '' : String(v);
+    },
+    set: function (v) { el.setAttribute('value', String(v)); }
+  });
+  Object.defineProperty(el, 'checked', {
+    get: function () {
+      var v = el.getAttribute('checked');
+      return v !== null && v !== '' && v !== 'false';
+    },
+    set: function (v) { el.setAttribute('checked', v ? 'checked' : ''); }
+  });
+  el.classList = {
+    contains: function (cls) {
+      var list = __cruor_class_tokens(el);
+      for (var i = 0; i < list.length; i++) {
+        if (list[i] === String(cls)) { return true; }
+      }
+      return false;
+    },
+    add: function (cls) {
+      var list = __cruor_class_tokens(el);
+      var name = String(cls);
+      for (var i = 0; i < list.length; i++) {
+        if (list[i] === name) { return; }
+      }
+      list.push(name);
+      el.setAttribute('class', list.join(' '));
+    },
+    remove: function (cls) {
+      var list = __cruor_class_tokens(el);
+      var name = String(cls);
+      var next = [];
+      for (var i = 0; i < list.length; i++) {
+        if (list[i] !== name) { next.push(list[i]); }
+      }
+      el.setAttribute('class', next.join(' '));
+    },
+    toggle: function (cls) {
+      if (this.contains(cls)) { this.remove(cls); return false; }
+      this.add(cls);
+      return true;
+    },
+    replace: function (oldCls, newCls) {
+      if (!this.contains(oldCls)) { return false; }
+      this.remove(oldCls);
+      this.add(newCls);
+      return true;
+    },
+    toString: function () {
+      var v = el.getAttribute('class');
+      return v === null ? '' : String(v);
+    }
+  };
+  return el;
+}
+"#
+
+fn web_apis_present(ix: Interp) -> bool {
+    match ix.lookup(WEB_APIS_MARKER) {
+        .Bool(true) => true,
+        _ => false,
+    }
+}
+
+/// Installs Phase 2 Web Platform globals (`window`, `navigator`, `location`,
+/// `history`, `localStorage`, `sessionStorage`, `Event`, `CustomEvent`, `URL`,
+/// `URLSearchParams`, `Headers`, `Response`, `fetch`) idempotently.
+pub fn Interp.install_web_apis(mut ix: Interp) {
+    if web_apis_present(ix) { return }
+    let _ = ix.run_source(WEB_APIS_BOOTSTRAP)
+}
+
+/// Attaches `classList`, `hasAttribute`, `removeAttribute`, `value` and
+/// `checked` to a wrapped DOM element when `install_web_apis` has run.
+pub fn Interp.attach_element_web_apis(mut ix: Interp, h: u64) {
+    let helper = ix.lookup(ELEMENT_APIS_HELPER)
+    match helper {
+        .Obj(_) => {
+            let args: Vec<Value> = [Value.Obj(h)]
+            let _ = try { ix.call(helper, Value.Undefined, args)? } catch { JsError.Thrown { .. } => Value.Undefined }
+        }
+        _ => {},
+    }
+}

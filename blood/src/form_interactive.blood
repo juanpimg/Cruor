@@ -181,14 +181,21 @@ pub fn form_submit_for_control(d: Dom, ctrl: PageControl, base_url: str) -> Opti
 /// Returns `true` when a form control consumed the click.
 pub fn handle_form_click(mut s: State, x: f32, y: f32) -> bool {
     let (px, py) = page_point(x, y, s.scroll)
-    if px < 0 || py < 0 { return false }
+    if px < 0 || py < 0 {
+        s.focused_control = .None
+        return false
+    }
     let ctrl = match control_at(s.controls.clone(), px.to_u64(), py.to_u64()) {
         .Some(c) => c,
-        .None => return false,
+        .None => {
+            s.focused_control = .None
+            return false
+        }
     }
     match s.script_host.clone() {
         .Some(sh) => {
             if ctrl.tag == "input" && ctrl.kind == "checkbox" {
+                s.focused_control = .None
                 let checked = form_toggle_checkbox(mut sh.ix.dom, ctrl.node)
                 s.script_host = .Some(sh)
                 s.status = if checked { "checked".clone() } else { "unchecked".clone() }
@@ -197,24 +204,173 @@ pub fn handle_form_click(mut s: State, x: f32, y: f32) -> bool {
             }
             match form_submit_for_control(sh.ix.dom.clone(), ctrl.clone(), s.url.clone()) {
                 .Some(req) => {
+                    s.focused_control = .None
                     if req.method == "GET" {
                         s.history_before_pending = s.history.clone()
                         s.pending = .Some(req.url.clone())
                         s.status = "submitting form...".clone()
                         return true
                     }
-                    s.status = "form POST queued (${req.url})".clone()
+                    s.pending_post = .Some(req)
+                    s.status = "submitting POST...".clone()
                     return true
                 }
                 .None => {
-                    s.status = "focused ${ctrl.tag}".clone()
+                    if ctrl.tag == "textarea" || (ctrl.tag == "input" && ctrl.kind != "submit" && ctrl.kind != "button" && ctrl.kind != "reset") {
+                        s.focused_control = .Some(ctrl.clone())
+                        s.status = "typing in ${ctrl.tag}".clone()
+                    } else {
+                        s.focused_control = .None
+                        s.status = "focused ${ctrl.tag}".clone()
+                    }
                     return true
                 }
             }
         }
         .None => {
+            s.focused_control = .None
             s.status = "focused ${ctrl.tag}".clone()
             return true
         }
     }
+}
+
+fn form_read_control_value(d: Dom, node: u64, tag: str) -> str {
+    if node >= d.len() { return "".clone() }
+    if tag == "input" {
+        match d.attr(node, "value") { .Some(v) => v, .None => "".clone() }
+    } else if tag == "textarea" {
+        let out = ""
+        for i in 0..d.child_count(node) {
+            let ch = d.child(node, i)
+            if d.kind(ch) == .Text { out.push(d.text(ch)) }
+        }
+        out
+    } else {
+        "".clone()
+    }
+}
+
+fn form_pop_last_char(s: str) -> str {
+    if s.len() == 0 { return "".clone() }
+    let i: u64 = 0
+    let last_start: u64 = 0
+    while i < s.len() {
+        last_start = i
+        let (_, n) = char_at(s, i)
+        if n == 0 { break }
+        i += n
+    }
+    s[0..last_start].clone()
+}
+
+/// Routes keyboard typing to the currently focused `<input>`/`<textarea>`.
+/// Returns `true` when the key event was consumed by the form control.
+pub fn handle_form_key(mut s: State, key: ui.KeyIn, mods: ui.Mods, up: bool) -> bool {
+    if up || mods.ctrl || mods.opt || mods.cmd { return false }
+    let ctrl = match s.focused_control.clone() {
+        .Some(c) => c,
+        .None => return false,
+    }
+    match key {
+        .Escape => {
+            s.focused_control = .None
+            s.status = "unfocused".clone()
+            true
+        }
+        .Enter => {
+            let sh = match s.script_host.clone() { .Some(x) => x, .None => return false }
+            if ctrl.form_id == NO_PARENT || ctrl.form_id >= sh.ix.dom.len() { return false }
+            let raw_action = match sh.ix.dom.attr(ctrl.form_id, "action") { .Some(a) => a.trim().clone(), .None => "".clone() }
+            let action_url = if raw_action.len() == 0 { s.url.trim().clone() } else { raw_action }
+            let method = match sh.ix.dom.attr(ctrl.form_id, "method") { .Some(m) => m, .None => "GET".clone() }
+            let fields = form_collect_fields(sh.ix.dom.clone(), ctrl.form_id)
+            let req = form_build_request(action_url, method, fields)
+            s.focused_control = .None
+            if req.method == "POST" {
+                s.pending_post = .Some(req)
+                s.status = "submitting POST...".clone()
+            } else {
+                s.history_before_pending = s.history.clone()
+                s.pending = .Some(req.url.clone())
+                s.status = "submitting form...".clone()
+            }
+            true
+        }
+        .Backspace => {
+            let sh = match s.script_host.clone() { .Some(x) => x, .None => return false }
+            let cur = form_read_control_value(sh.ix.dom, ctrl.node, ctrl.tag.clone())
+            let next = form_pop_last_char(cur)
+            let _ = form_set_input_value(mut sh.ix.dom, ctrl.node, next.clone())
+            s.script_host = .Some(sh)
+            s.status = "input: ${next}".clone()
+            s.needs_upload = true
+            true
+        }
+        .Space => {
+            let sh = match s.script_host.clone() { .Some(x) => x, .None => return false }
+            let cur = form_read_control_value(sh.ix.dom, ctrl.node, ctrl.tag.clone())
+            cur.push(" ")
+            let _ = form_set_input_value(mut sh.ix.dom, ctrl.node, cur.clone())
+            s.script_host = .Some(sh)
+            s.status = "input: ${cur}".clone()
+            s.needs_upload = true
+            true
+        }
+        .Char { ch } => {
+            if ch < 32u32 { return false }
+            let sh = match s.script_host.clone() { .Some(x) => x, .None => return false }
+            let cur = form_read_control_value(sh.ix.dom, ctrl.node, ctrl.tag.clone())
+            cur.push(std.text.from_scalar(ch))
+            let _ = form_set_input_value(mut sh.ix.dom, ctrl.node, cur.clone())
+            s.script_host = .Some(sh)
+            s.status = "input: ${cur}".clone()
+            s.needs_upload = true
+            true
+        }
+        _ => false,
+    }
+}
+
+/// Executes a queued POST form submission in the loop body (which holds
+/// `http.Client`, `Fs`, `Clock`, `Env`). Returns `true` if a POST ran.
+pub fn flush_pending_post(mut s: State) -> bool needs { std.sys.Fs, std.sys.Clock, http.Client, std.sys.Env } {
+    let req = match s.pending_post.clone() {
+        .Some(r) => r,
+        .None => return false,
+    }
+    s.pending_post = .None
+    let allow_private = agent_args_allow_private(std.os.args())
+    s.status = "posting ${req.url}...".clone()
+    match form_submit_execute(req.clone(), allow_private) {
+        .Some(resp) => {
+            let html_opt: Option<str> = try {
+                Option.Some(std.text.from_utf8_slice(resp.body.view_of())?)
+            } catch { std.Malformed { .. } => Option.None }
+            let html = match html_opt { .Some(t) => t, .None => "".clone() }
+            let width: u64 = if s.width > 0 { s.width } else { 1000 }
+            let now = wall_secs()
+            let (rendered, sh) = render_document_hosted(html, width, resp.url.clone(), now * 1000)
+            s.url = resp.url.clone()
+            s.doc_url = resp.url.clone()
+            s.title = rendered.title
+            s.width = rendered.width
+            s.height = rendered.height
+            s.pixels = rendered.pixels
+            s.links = rendered.links
+            s.controls = rendered.controls
+            s.script_host = .Some(sh)
+            s.scroll = 0
+            s.dy_carry = 0.0
+            s.revision += 1
+            s.budget = FrameBudget.invalidate(s.budget.clone())
+            s.needs_upload = true
+            s.status = "POST ${resp.status} ${resp.url}".clone()
+        }
+        .None => {
+            s.status = "POST failed: ${req.url}".clone()
+            s.budget = FrameBudget.invalidate(s.budget.clone())
+        }
+    }
+    true
 }
