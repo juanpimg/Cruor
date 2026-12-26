@@ -2,7 +2,8 @@
 
 > Fuente: [`COMPARATIVE-AUDIT-BLOOD-BROWSER-2026-12-26.md`](COMPARATIVE-AUDIT-BLOOD-BROWSER-2026-12-26.md),
 > [`MASTER-IMPROVEMENT-PLAN-2026-12-25.md`](MASTER-IMPROVEMENT-PLAN-2026-12-25.md),
-> [`H5-PARITY.md`](H5-PARITY.md), [`ENGINEERING-ROADMAP.md`](../ENGINEERING-ROADMAP.md).
+> [`H5-PARITY.md`](H5-PARITY.md), [`ENGINEERING-ROADMAP.md`](../ENGINEERING-ROADMAP.md),
+> y el diseño operativo [`PARALLEL-EXECUTION-PLAYBOOK.md`](PARALLEL-EXECUTION-PLAYBOOK.md).
 > Sin fechas: cada ola se cierra cuando su puerta de aceptación está verde.
 > **Regla de oro**: Blood Browser es MIT; se adoptan **ideas, patrones y
 > algoritmos desde WHATWG/W3C/ECMA/RFC/MCP/OpenType**, nunca código,
@@ -415,20 +416,34 @@ python3 tools/measure_h5.py
 - Ninguna ola reduce paridad H5/H6 ni apaga gates; los nuevos gates suben el
   total activo (objetivo ≥55).
 
-## 7. Modelo de ejecución (CEO + subagentes)
+## 7. Modelo de ejecución paralela (CEO + subagentes)
 
-1. **Orquestador (CEO):** no escribe código; divide en WPs con propiedad
-   exclusiva de archivos, lanza subagentes `hy4-flash` en paralelo, integra,
-   compila **un batch por ola** con `tools/blood1` (cgroup 5 GB), corrige
-   errores mecánicos, ejecuta puertas, commit atómico `-s` y push.
-2. **Subagentes:** nunca compilan/ejecutan Blood; leen su contexto, escriben
-   tests primero (TDD), implementan en ≤500 líneas/archivo, marcan cada
-   shortcut con `// shortcut: <límite>, <cuándo subir>` + test, y documentan
-   limitaciones por nombre. Si un archivo crece, lo dividen o lo reportan.
-3. **Revisión:** cada ola cierra con auditoría de otro subagente (solo lectura)
-   contra su puerta de aceptación y `deslop-please --allow
-   .deslop-please.allow`; los hallazgos nuevos se corrigen antes del commit.
-4. **Licencia:** cada WP cita solo especificaciones (WHATWG/W3C/ECMA/RFC/
+El detalle operativo está en
+[`PARALLEL-EXECUTION-PLAYBOOK.md`](PARALLEL-EXECUTION-PLAYBOOK.md):
+rondas `dispatch → sync → integrate → compile → test → build/gates → review →
+commit`, con pipeline de dos carriles (mientras se compila la ola N, los
+subagentes editan solo archivos disjuntos de la ola N+1).
+
+1. **Orquestador (CEO):** no escribe código; publica la tabla de propiedad de
+   archivos por ronda, lanza hasta 6 implementadores `hy4-flash` en paralelo,
+   integra hooks en hotspots con un único stream integrador, compila **un
+   batch por ola** con `tools/blood1` (cgroup 5 GB), corrige solo errores
+   mecánicos triviales, ejecuta puertas, commit atómico `-s` y push.
+2. **Contratos primero:** cada stream recibe en el prompt las firmas `pub`
+   exactas que produce/consume; si hay dependencia, el productor crea primero
+   el archivo con firmas y tests mínimos. Los hotspots (`main.blood`,
+   `package.blood`, `workspace.blood`, `style_decl.blood`, `layout.blood`,
+   `interp.blood`, `w5_script_host.blood`, `agent_steps.blood`, `ui.blood`,
+   workflows, `tools/*`) tienen un solo dueño por ronda (tabla en el playbook).
+3. **Subagentes:** nunca compilan/ejecutan Blood; TDD, ≤500 líneas/archivo,
+   `// shortcut: <límite>, <cuándo subir>` + test, reporte con archivos +
+   líneas, API, limitaciones por nombre y bloqueos.
+4. **Fix paralelo:** los errores de `check`/`test` se agrupan por archivo dueño
+   y se reparten en paralelo a los subagentes originales (follow-up); máximo 2
+   rondas de fix por batch antes de dividir/revertir el WP.
+5. **Revisión:** revisor solo lectura contra la puerta de aceptación de la ola
+   y `deslop-please --allow .deslop-please.allow`; cero hallazgos nuevos.
+6. **Licencia:** cada WP cita solo especificaciones (WHATWG/W3C/ECMA/RFC/
    OpenType/MCP); prohibido copiar de `/home/jp/.cache/blood-browser-audit` o
    Hemoglobin; nota de clean-room en el commit cuando aplique.
 
@@ -470,16 +485,28 @@ brecha arquitectónica. Si hay que recortar, W20 (WebGL/AVIF/media) y W17
 check/test o añade >5.000 líneas sin métrica verde, se divide o se revierte
 el WP y se re-planifica en el master plan.
 
-## 10. Primeros 3 batches concretos (arranque inmediato)
+## 10. Primeros 3 batches concretos (arranque inmediato, en paralelo)
 
-- **Batch D (W12):** P0.6a — crear `blood/pkg/{base,dom,html,css,fonts,layout,
-  paint,raster,net,engine}/package.blood` y mover solo la capa `core/base` +
-  gate `check_caps_boundary`; P0.9 `net_policy.blood` con tabla IANA y check
-  de IP resuelta; P4.10 `tools/measure_h5.py` + mover histórico de
-  `ARCHITECTURE.md`.
-- **Batch E (W12b/W13):** terminar P0.6 (mover capas restantes, grants
-  estrechos, FFI allowlist) y P0.7a (protocolo `In`/`Out` + spawn de hijo con
-  Landlock/seccomp por hijo, test de crash aislado).
-- **Batch F (W14):** P1.3b catálogo de tools + P1.4b `audit` cableado +
-  `extract.blood` + `cruor audit`/`--json`/`--timings`; en paralelo P2.1a
-  parser TTF `cmap/head/hhea/hmtx/loca/glyf` con tests de outline.
+- **Batch D (W12, Ronda 1 con 5 streams):**
+  - S1 `pkg_core`: `blood/pkg/{base,dom,html,css}/package.blood` + mover capa
+    core/base/dom/html/css; dueño de `blood/workspace.blood` y
+    `blood/package.blood`.
+  - S2 `net_policy`: nuevo `blood/src/net_policy.blood` +
+    `net_policy_tests.blood` (IANA/metadatos/IP resuelta), sin tocar aún
+    nav/remote.
+  - S3 `parity_tool`: `tools/measure_h5.py` + docs de paridad.
+  - S4 `cap_gate`: `tools/check_caps_boundary.py` +
+    `tools/check_no_compile_gates.py` (dueño único de gates).
+  - S5 `arch_docs`: `docs/ARCHITECTURE.md` (histórico a `docs/archive/`),
+    `docs/SUPPORT.md`, enlaces en `README.md`/`AGENTS.md`.
+  - Integración (S6): hooks de `net_policy` + `--allow-origin`/
+    `--allow-private-networks` en `nav.blood`, `remote.blood`,
+    `agent_steps.blood`, `agent_mcp.blood`, `main.blood`.
+- **Batch E (W12b/W13, en carril siguiente):** terminar P0.6 (mover capas
+  restantes, grants estrechos, FFI allowlist) || P0.7a (protocolo `In`/`Out`
+  puro, helpers C por hijo, `process_pool.blood`, launch/env) → integrador
+  `main.blood` + tests E2E de crash aislado/escape + probe seccomp C.
+- **Batch F (W14 || W15a):** catálogo de tools, `audit` cableado,
+  `extract.blood`, `agent_http.blood`, `driver_bidi.blood`, emulación, docs
+  npm/Docker/MCP (6 streams) || en otro carril S7 `font_vector_tables.blood`
+  (parser TTF + tests de outline, archivos nuevos disjuntos).
