@@ -30,6 +30,7 @@ const PROMISE_REJECTED: u64 = 2
 const ACT_RESOLVE: u64 = 1
 const ACT_REJECT: u64 = 2
 const ACT_COLLECT: u64 = 3
+const ACT_QUEUE_MICROTASK: u64 = 4
 
 fn Interp.is_promise(ix: Interp, v: Value) -> Option<u64> {
     match v {
@@ -59,12 +60,30 @@ fn Interp.promise_settle(mut ix: Interp, h: u64, state: u64, value: Value) {
     ix.heap[h].promise_state = state
     ix.heap[h].promise_value = value.clone()
     let reactions = ix.heap[h].promise_reactions.clone()
+    if state == PROMISE_REJECTED {
+        // ECMA-262 §27.2.1.7 / HTML §8.1.6.2: a rejection with no attached
+        // error handler (or finally callback) is a candidate unhandled
+        // rejection at the next microtask checkpoint.
+        let has_handler: bool = false
+        for r in reactions {
+            if ix.is_callable(r.on_err.clone()) || ix.is_callable(r.finally_cb.clone()) {
+                has_handler = true
+            }
+        }
+        if !has_handler {
+            ix.promise_track_rejection(h, value.clone())
+        }
+    }
     for r in reactions {
         ix.enqueue_reaction(r, state, value.clone())
     }
 }
 
 fn Interp.enqueue_reaction(mut ix: Interp, r: PromiseReaction, state: u64, value: Value) {
+    if ix.jobs.len() - ix.job_head >= PROMISE_MAX_JOBS {
+        // shortcut: cap at 4096 pending microtasks per interpreter; raise with a measured starvation/budget study (P3.3b).
+        return
+    }
     ix.jobs.push(Microtask {
         on_ok: r.on_ok.clone(),
         on_err: r.on_err.clone(),
@@ -108,6 +127,11 @@ fn Interp.promise_then(mut ix: Interp, this_v: Value, args: Vec<Value>) -> Value
     let r = PromiseReaction { on_ok: arg(args, 0), on_err: arg(args, 1), child, finally_cb: Value.Undefined }
     let state = ix.heap[ph].promise_state
     ix.heap[ph].promise_reactions.push(r.clone())
+    if ix.is_callable(r.on_err.clone()) {
+        // HTML §8.1.6.2: attaching a rejection handler marks the rejection
+        // handled, even after the microtask checkpoint already reported it.
+        let _ = ix.promise_handle_rejection(ph)
+    }
     if state != PROMISE_PENDING {
         ix.enqueue_reaction(r, state, ix.heap[ph].promise_value.clone())
     }
@@ -130,6 +154,9 @@ fn Interp.promise_finally(mut ix: Interp, this_v: Value, args: Vec<Value>) -> Va
     let r = PromiseReaction { on_ok: Value.Undefined, on_err: Value.Undefined, child, finally_cb: arg(args, 0) }
     let state = ix.heap[ph].promise_state
     ix.heap[ph].promise_reactions.push(r.clone())
+    if ix.is_callable(r.finally_cb.clone()) {
+        let _ = ix.promise_handle_rejection(ph)
+    }
     if state != PROMISE_PENDING {
         ix.enqueue_reaction(r, state, ix.heap[ph].promise_value.clone())
     }
@@ -291,6 +318,8 @@ fn Interp.run_promise_callback(mut ix: Interp, h: u64, v: Value) -> Value {
         let col = ix.heap[h].env
         let idx = ix.heap[h].promise_index
         ix.collect_item(col, idx, v)
+    } else if action == ACT_QUEUE_MICROTASK {
+        ix.queue_microtask_value(v)
     }
     Value.Undefined
 }
@@ -342,4 +371,128 @@ pub fn Interp.drain_jobs(mut ix: Interp) {
         ix.job_head += 1
         ix.run_job(job)
     }
+}
+
+// W18 / P3.3b: budgeted drain so a host can run a bounded number of
+// microtasks and resume later without starving the rest of the system.
+pub fn Interp.drain_jobs_budget(mut ix: Interp, budget: u64) -> u64 {
+    let drained: u64 = 0
+    while drained < budget && ix.job_head < ix.jobs.len() {
+        let job = ix.jobs[ix.job_head].clone()
+        ix.job_head += 1
+        ix.run_job(job)
+        drained += 1
+    }
+    drained
+}
+
+// W18 / P3.3b: number of microtasks still queued (not yet drained).
+pub fn Interp.promise_microtasks_pending(ix: Interp) -> u64 {
+    if ix.job_head >= ix.jobs.len() {
+        0
+    } else {
+        ix.jobs.len() - ix.job_head
+    }
+}
+
+// W18 / P3.3b: schedule an arbitrary callback as a microtask
+// (queueMicrotask primitive). The callback receives `undefined`; its
+// completion settles an internal promise that nothing awaits.
+// shortcut: non-callable callbacks are ignored here; raise with a JsError
+// failure path once the low-level API can fail (JS wrapper already throws TypeError).
+pub fn Interp.queue_microtask_value(mut ix: Interp, callback: Value) {
+    if !ix.is_callable(callback.clone()) || ix.jobs.len() - ix.job_head >= PROMISE_MAX_JOBS {
+        return
+    }
+    let child = ix.alloc_promise()
+    ix.jobs.push(Microtask {
+        on_ok: callback.clone(),
+        on_err: Value.Undefined,
+        value: Value.Undefined,
+        rejected: false,
+        child: child,
+        finally_cb: Value.Undefined,
+    })
+}
+
+// --- ECMA-262 §27.2 job model (pure, deterministic) -------------------------
+// Clean-room from ECMA-262 Promise Jobs / HostEnqueuePromiseJob; live JS jobs
+// stay in Interp.jobs, this typed queue models kinds, FIFO, reentrancy and caps.
+
+// shortcut: 4096 pending jobs per queue; raise with a measured starvation/budget study (P3.3b).
+pub const PROMISE_MAX_JOBS: u64 = 4096
+
+@derive(Copy, Eq)
+pub enum PromiseJobKind {
+    Then,       // PromiseReactionJob invoking a user handler.
+    Assimilate, // PromiseResolveThenableJob.
+    Call,       // queueMicrotask / callable job.
+    Reaction,   // Internal forwarding of an outcome to a child promise.
+}
+
+pub struct PromiseJob {
+    pub kind: PromiseJobKind,
+    pub seq: u64,
+    pub target: Option<u64>,
+    pub callback: Value,
+    pub value: Value,
+    pub rejected: bool,
+    pub finally_cb: Value,
+}
+
+pub struct PromiseJobQueue {
+    pub jobs: Vec<PromiseJob>,
+    pub draining: bool,
+    pub max_jobs: u64,
+}
+
+pub fn promise_job_queue_new() -> PromiseJobQueue {
+    PromiseJobQueue { jobs: [], draining: false, max_jobs: PROMISE_MAX_JOBS }
+}
+
+pub fn PromiseJobQueue.enqueue(mut q: PromiseJobQueue, move job: PromiseJob) -> bool {
+    if q.jobs.len() >= q.max_jobs { return false }
+    q.jobs.push(move job)
+    true
+}
+
+pub fn PromiseJobQueue.drain_one(mut q: PromiseJobQueue) -> Option<PromiseJob> {
+    if q.draining || q.jobs.len() == 0u64 { return Option.None }
+    q.draining = true
+    let popped: Option<PromiseJob> = try { Option.Some(q.jobs.remove(0u64)?) } catch { _ => .None }
+    q.draining = false
+    popped
+}
+
+pub fn PromiseJobQueue.drain_all(mut q: PromiseJobQueue, budget: u64) -> Vec<PromiseJob> {
+    let out: Vec<PromiseJob> = []
+    if q.draining { return out }
+    q.draining = true
+    let taken: u64 = 0u64
+    while taken < budget && q.jobs.len() > 0u64 {
+        let popped: Option<PromiseJob> = try { Option.Some(q.jobs.remove(0u64)?) } catch { _ => .None }
+        match popped {
+            .Some(job) => out.push(move job),
+            .None => break,
+        }
+        taken += 1u64
+    }
+    q.draining = false
+    out
+}
+
+pub fn promise_job_queue_enqueue(mut q: PromiseJobQueue, move job: PromiseJob) -> bool {
+    PromiseJobQueue.enqueue(mut q, move job)
+}
+
+pub fn promise_job_queue_drain_one(mut q: PromiseJobQueue) -> Option<PromiseJob> {
+    PromiseJobQueue.drain_one(mut q)
+}
+
+pub fn promise_job_queue_drain_all(mut q: PromiseJobQueue, budget: u64) -> Vec<PromiseJob> {
+    PromiseJobQueue.drain_all(mut q, budget)
+}
+
+pub fn promise_job_queue_pending(q: PromiseJobQueue) -> u64 {
+    q.jobs.len()
 }

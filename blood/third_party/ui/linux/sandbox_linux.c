@@ -44,9 +44,15 @@
 #include <sys/types.h>
 #include "sandbox_linux.h"
 #ifdef __linux__
+#include <limits.h>
+#include <poll.h>
+#include <spawn.h>
+#include <time.h>
 #include <sys/prctl.h>
 #include <sys/resource.h>
 #include <sys/ioctl.h>
+#include <sys/socket.h>
+#include <sys/wait.h>
 #include <signal.h>
 #include <linux/landlock.h>
 #include <linux/seccomp.h>
@@ -416,6 +422,311 @@ int64_t blood_cruor_landlock_apply(uint64_t abi, const uint8_t *buf, uint64_t le
     if (hrc != CRUOR_HARDEN_OK) return hrc + CRUOR_LANDLOCK_HARDEN_BASE;
     return deny_net ? 1 : 2;
 }
+
+/* --- WP P0.7d: per-document worker spawn + bounded IPC --------------------
+ * Clean-room from POSIX.1-2017 and the Linux man-pages: posix_spawn(3),
+ * posix_spawn_file_actions_add{dup2,close}(3), socketpair(2), fcntl(2),
+ * send(2), recv(2), poll(2), clock_gettime(2), nanosleep(2), waitpid(2),
+ * kill(2). No third-party source is used.
+ *
+ * The child receives a single AF_UNIX stream socket at CRUOR_WORKER_CHILD_FD
+ * (3). Parent end has FD_CLOEXEC; child end is moved to fd 3 by dup2, which
+ * clears FD_CLOEXEC there, and both original socketpair fds are closed in the
+ * child. The parent never closes its end until worker_close. A failed spawn
+ * closes both ends and destroys the file-actions object before returning.
+ * // shortcut: posix_spawn no instala PR_SET_PDEATHSIG (no hay pre-exec hook
+ * POSIX); el proceso hijo debe llamar blood_cruor_sandbox_harden_process al
+ * arrancar, subir con P0.7c cuando el arranque del worker lo invoque.
+ */
+
+static int64_t cruor_worker_now_ns(void) {
+    struct timespec ts;
+    if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0) return -1;
+    return (int64_t)ts.tv_sec * 1000000000LL + (int64_t)ts.tv_nsec;
+}
+
+int64_t blood_cruor_spawn_worker(
+    const char *exe,
+    char *const argv[],
+    char *const envp[],
+    int *out_child_fd,
+    int64_t *out_pid
+) {
+    if (out_child_fd != NULL) *out_child_fd = -1;
+    if (out_pid != NULL) *out_pid = 0;
+    if (exe == NULL || exe[0] == '\0' || argv == NULL || argv[0] == NULL
+        || envp == NULL || out_child_fd == NULL || out_pid == NULL) {
+        return CRUOR_WORKER_ERR_INVALID;
+    }
+    int sv[2] = { -1, -1 };
+    if (socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, sv) != 0) {
+        return CRUOR_WORKER_ERR_SOCKET;
+    }
+    int parent_end = sv[0];
+    int child_end = sv[1];
+    /* dup2(n, n) is a no-op that does NOT clear FD_CLOEXEC, so move child_end
+     * off the fixed fd first: dup2(child_end -> 3) then always clears it in
+     * the child while our parent end keeps FD_CLOEXEC. */
+    if (child_end == CRUOR_WORKER_CHILD_FD) {
+        int moved = fcntl(child_end, F_DUPFD_CLOEXEC, CRUOR_WORKER_CHILD_FD + 1);
+        close(child_end);
+        if (moved < 0) {
+            close(parent_end);
+            return CRUOR_WORKER_ERR_FCNTL;
+        }
+        child_end = moved;
+    }
+    /* Defense in depth for kernels without SOCK_CLOEXEC: never leak the
+     * parent end across exec. */
+    int fd_flags = fcntl(parent_end, F_GETFD);
+    if (fd_flags < 0 || fcntl(parent_end, F_SETFD, fd_flags | FD_CLOEXEC) != 0) {
+        close(parent_end);
+        close(child_end);
+        return CRUOR_WORKER_ERR_FCNTL;
+    }
+    posix_spawn_file_actions_t fa;
+    int rc = posix_spawn_file_actions_init(&fa);
+    if (rc != 0) {
+        close(parent_end);
+        close(child_end);
+        return CRUOR_WORKER_ERR_ACTIONS;
+    }
+    /* dup2 clears FD_CLOEXEC on CRUOR_WORKER_CHILD_FD in the child. If
+     * parent_end == 3, dup2(child_end -> 3) replaces it before any close
+     * action, so closing parent_end again would kill the child's IPC fd. */
+    rc = posix_spawn_file_actions_adddup2(&fa, child_end, CRUOR_WORKER_CHILD_FD);
+    if (rc == 0 && child_end != CRUOR_WORKER_CHILD_FD) {
+        rc = posix_spawn_file_actions_addclose(&fa, child_end);
+    }
+    if (rc == 0 && parent_end != CRUOR_WORKER_CHILD_FD) {
+        rc = posix_spawn_file_actions_addclose(&fa, parent_end);
+    }
+    pid_t spawned = 0;
+    int actions_done = 0;
+    if (rc == 0) {
+        actions_done = 1;
+        rc = posix_spawn(&spawned, exe, &fa, NULL, argv, envp);
+    }
+    posix_spawn_file_actions_destroy(&fa);
+    close(child_end);
+    if (rc != 0) {
+        close(parent_end);
+        return actions_done ? CRUOR_WORKER_ERR_SPAWN : CRUOR_WORKER_ERR_ACTIONS;
+    }
+    *out_child_fd = parent_end;
+    *out_pid = (int64_t)spawned;
+    return CRUOR_WORKER_OK;
+}
+
+int64_t blood_cruor_worker_send(int send_fd, const uint8_t *buf, int64_t len) {
+    if (send_fd < 0 || len < 0 || len > CRUOR_WORKER_MAX_MSG
+        || (len > 0 && buf == NULL)) {
+        return CRUOR_WORKER_ERR_INVALID;
+    }
+    int64_t sent = 0;
+    while (sent < len) {
+        ssize_t n = send(send_fd, buf + sent, (size_t)(len - sent), MSG_NOSIGNAL);
+        if (n > 0) { sent += (int64_t)n; continue; }
+        if (n == 0) return CRUOR_WORKER_ERR_CLOSED;
+        if (errno == EINTR) continue;
+        if (errno == EAGAIN || errno == EWOULDBLOCK) return CRUOR_WORKER_ERR_AGAIN;
+        if (errno == EPIPE || errno == ECONNRESET) return CRUOR_WORKER_ERR_CLOSED;
+        return CRUOR_WORKER_ERR_IO;
+    }
+    return sent;
+}
+
+int64_t blood_cruor_worker_recv(int recv_fd, uint8_t *out, int64_t cap, int64_t timeout_ms) {
+    if (recv_fd < 0 || cap < 0 || cap > CRUOR_WORKER_MAX_MSG || timeout_ms < 0
+        || (cap > 0 && out == NULL)) {
+        return CRUOR_WORKER_ERR_INVALID;
+    }
+    if (cap == 0) return 0;
+    int64_t start_ns = cruor_worker_now_ns();
+    if (start_ns < 0 || timeout_ms > (INT64_MAX - start_ns) / 1000000LL) {
+        return CRUOR_WORKER_ERR_INVALID;
+    }
+    int64_t end_ns = start_ns + timeout_ms * 1000000LL;
+    for (;;) {
+        int64_t now_ns = cruor_worker_now_ns();
+        if (now_ns < 0) return CRUOR_WORKER_ERR_IO;
+        int64_t rem_ns = end_ns - now_ns;
+        if (rem_ns <= 0 && timeout_ms > 0) return CRUOR_WORKER_ERR_TIMEOUT;
+        int ms = 0;
+        if (timeout_ms > 0) {
+            ms = (int)((rem_ns + 999999LL) / 1000000LL);
+            if (ms < 1) ms = 1;
+            if (ms > 1000) ms = 1000;
+        }
+        struct pollfd pfd;
+        memset(&pfd, 0, sizeof pfd);
+        pfd.fd = recv_fd;
+        pfd.events = POLLIN;
+        int pr = poll(&pfd, 1, ms);
+        if (pr < 0) {
+            if (errno == EINTR) continue;
+            return CRUOR_WORKER_ERR_IO;
+        }
+        if (pr == 0) return CRUOR_WORKER_ERR_TIMEOUT;
+        if ((pfd.revents & POLLIN) == 0) {
+            if ((pfd.revents & POLLNVAL) != 0) return CRUOR_WORKER_ERR_INVALID;
+            return CRUOR_WORKER_ERR_CLOSED;
+        }
+        ssize_t n = recv(recv_fd, out, (size_t)cap, MSG_NOSIGNAL);
+        if (n > 0) return (int64_t)n;
+        if (n == 0) return CRUOR_WORKER_ERR_CLOSED;
+        if (errno == EINTR) continue;
+        if (errno == EAGAIN || errno == EWOULDBLOCK) {
+            if (timeout_ms == 0) return CRUOR_WORKER_ERR_TIMEOUT;
+            continue;
+        }
+        return CRUOR_WORKER_ERR_IO;
+    }
+}
+
+int64_t blood_cruor_worker_close(int close_fd) {
+    if (close_fd < 0) return CRUOR_WORKER_ERR_INVALID;
+    return close(close_fd) == 0 ? CRUOR_WORKER_OK : CRUOR_WORKER_ERR_IO;
+}
+
+int64_t blood_cruor_worker_wait(int wait_pid, int64_t timeout_ms) {
+    if (wait_pid <= 0 || timeout_ms < 0) { errno = EINVAL; return -1; }
+    int64_t start_ns = cruor_worker_now_ns();
+    if (start_ns < 0 || timeout_ms > (INT64_MAX - start_ns) / 1000000LL) {
+        errno = EINVAL;
+        return -1;
+    }
+    int64_t end_ns = start_ns + timeout_ms * 1000000LL;
+    for (;;) {
+        int status = 0;
+        pid_t r = waitpid((pid_t)wait_pid, &status, WNOHANG);
+        if (r == (pid_t)wait_pid) {
+            if (WIFEXITED(status)) return (int64_t)WEXITSTATUS(status) + 1;
+            if (WIFSIGNALED(status)) {
+                return CRUOR_WORKER_WAIT_SIGNAL_BASE + (int64_t)WTERMSIG(status);
+            }
+            errno = ECHILD;
+            return -1;
+        }
+        if (r < 0) {
+            if (errno == EINTR) continue;
+            return -1;
+        }
+        if (timeout_ms == 0) return CRUOR_WORKER_OK; /* alive */
+        int64_t now_ns = cruor_worker_now_ns();
+        if (now_ns < 0) { errno = EIO; return -1; }
+        int64_t rem_ns = end_ns - now_ns;
+        if (rem_ns <= 0) return CRUOR_WORKER_OK; /* alive */
+        int64_t step_ns = rem_ns < 2000000LL ? rem_ns : 2000000LL;
+        struct timespec req;
+        memset(&req, 0, sizeof req);
+        req.tv_sec = (time_t)(step_ns / 1000000000LL);
+        req.tv_nsec = (long)(step_ns % 1000000000LL);
+        nanosleep(&req, NULL);
+    }
+}
+
+int64_t blood_cruor_worker_kill(int kill_pid, int sig) {
+    if (kill_pid <= 0 || sig < 0) return CRUOR_WORKER_ERR_INVALID;
+    return kill((pid_t)kill_pid, sig) == 0 ? CRUOR_WORKER_OK : CRUOR_WORKER_ERR_IO;
+}
+
+/* Splits a packed [NUL][NUL]-terminated vector of C strings without heap
+ * allocation. The returned pointers alias `buf`, which stays alive for the
+ * duration of the outer FFI call. */
+static int cruor_split_cstrs(
+    const uint8_t *buf,
+    size_t len,
+    char **out,
+    uint32_t cap,
+    uint32_t *count,
+    int allow_empty
+) {
+    if (buf == NULL) {
+        if (len == 0u && allow_empty) { *count = 0U; return 1; }
+        return 0;
+    }
+    size_t pos = 0u;
+    uint32_t n = 0U;
+    while (pos < len) {
+        size_t end = pos;
+        while (end < len && buf[end] != 0) end++;
+        if (end >= len) return 0; /* unterminated string */
+        if (end == pos) {
+            /* Empty string is the vector terminator: must be the final byte. */
+            if (pos + 1u != len) return 0;
+            break;
+        }
+        if (n >= cap) return 0;
+        out[n++] = (char *)(buf + pos);
+        pos = end + 1u;
+    }
+    if (n == 0U && !allow_empty) return 0;
+    *count = n;
+    return 1;
+}
+
+int64_t blood_cruor_worker_spawn_ffi(
+    const uint8_t *exe_ptr, size_t exe_len,
+    const uint8_t *argv_ptr, size_t argv_len,
+    const uint8_t *env_ptr, size_t env_len,
+    int32_t *out_fd_ptr, size_t out_fd_len,
+    int64_t *out_pid_ptr, size_t out_pid_len
+) {
+    if (out_fd_ptr != NULL && out_fd_len >= 1u) out_fd_ptr[0] = -1;
+    if (out_pid_ptr != NULL && out_pid_len >= 1u) out_pid_ptr[0] = 0;
+    if (exe_ptr == NULL || exe_len == 0u || exe_len > (size_t)CRUOR_WORKER_EXE_MAX
+        || out_fd_ptr == NULL || out_fd_len < 1u
+        || out_pid_ptr == NULL || out_pid_len < 1u) {
+        return CRUOR_WORKER_ERR_INVALID;
+    }
+    char exe[CRUOR_WORKER_EXE_MAX + 1u];
+    for (size_t i = 0u; i < exe_len; i++) {
+        if (exe_ptr[i] == 0) return CRUOR_WORKER_ERR_INVALID;
+        exe[i] = (char)exe_ptr[i];
+    }
+    exe[exe_len] = '\0';
+    char *argv[CRUOR_WORKER_MAX_ARGS + 1u];
+    char *envp[CRUOR_WORKER_MAX_ENV + 1u];
+    uint32_t argc = 0U;
+    uint32_t envc = 0U;
+    if (!cruor_split_cstrs(argv_ptr, argv_len, argv, CRUOR_WORKER_MAX_ARGS, &argc, 0)
+        || !cruor_split_cstrs(env_ptr, env_len, envp, CRUOR_WORKER_MAX_ENV, &envc, 1)) {
+        return CRUOR_WORKER_ERR_INVALID;
+    }
+    argv[argc] = NULL;
+    envp[envc] = NULL;
+    int fd = -1;
+    int64_t pid = 0;
+    int64_t rc = blood_cruor_spawn_worker(exe, argv, envp, &fd, &pid);
+    out_fd_ptr[0] = (int32_t)fd;
+    out_pid_ptr[0] = pid;
+    return rc;
+}
+
+int64_t blood_cruor_worker_send_ffi(int32_t fd, const uint8_t *buf, size_t len) {
+    if (len > (size_t)CRUOR_WORKER_MAX_MSG) return CRUOR_WORKER_ERR_INVALID;
+    return blood_cruor_worker_send((int)fd, buf, (int64_t)len);
+}
+
+int64_t blood_cruor_worker_recv_ffi(int32_t fd, uint8_t *out, size_t cap, int64_t timeout_ms) {
+    if (cap > (size_t)CRUOR_WORKER_MAX_MSG) return CRUOR_WORKER_ERR_INVALID;
+    return blood_cruor_worker_recv((int)fd, out, (int64_t)cap, timeout_ms);
+}
+
+int64_t blood_cruor_worker_close_ffi(int32_t fd) {
+    return blood_cruor_worker_close((int)fd);
+}
+
+int64_t blood_cruor_worker_wait_ffi(int64_t pid, int64_t timeout_ms) {
+    if (pid <= 0 || pid > (int64_t)INT_MAX) { errno = EINVAL; return -1; }
+    return blood_cruor_worker_wait((int)pid, timeout_ms);
+}
+
+int64_t blood_cruor_worker_kill_ffi(int64_t pid, int32_t sig) {
+    if (pid <= 0 || pid > (int64_t)INT_MAX) return CRUOR_WORKER_ERR_INVALID;
+    return blood_cruor_worker_kill((int)pid, (int)sig);
+}
 #else
 uint64_t blood_cruor_landlock_version(void) { return 0u; }
 int64_t blood_cruor_landlock_apply(uint64_t abi, const uint8_t *buf, uint64_t len, uint64_t allow_network) {
@@ -425,5 +736,59 @@ int64_t blood_cruor_landlock_apply(uint64_t abi, const uint8_t *buf, uint64_t le
 int64_t blood_cruor_sandbox_harden_process(uint64_t as_limit_bytes, uint64_t nofile_limit, uint64_t allow_network) {
     (void)as_limit_bytes; (void)nofile_limit; (void)allow_network;
     return CRUOR_HARDEN_ERR_ARCH;
+}
+int64_t blood_cruor_spawn_worker(const char *exe, char *const argv[], char *const envp[], int *out_child_fd, int64_t *out_pid) {
+    (void)exe; (void)argv; (void)envp;
+    if (out_child_fd != NULL) *out_child_fd = -1;
+    if (out_pid != NULL) *out_pid = 0;
+    return CRUOR_WORKER_ERR_UNSUPPORTED;
+}
+int64_t blood_cruor_worker_send(int fd, const uint8_t *buf, int64_t len) {
+    (void)fd; (void)buf; (void)len;
+    return CRUOR_WORKER_ERR_UNSUPPORTED;
+}
+int64_t blood_cruor_worker_recv(int fd, uint8_t *out, int64_t cap, int64_t timeout_ms) {
+    (void)fd; (void)out; (void)cap; (void)timeout_ms;
+    return CRUOR_WORKER_ERR_UNSUPPORTED;
+}
+int64_t blood_cruor_worker_close(int fd) {
+    (void)fd;
+    return CRUOR_WORKER_ERR_UNSUPPORTED;
+}
+int64_t blood_cruor_worker_wait(int pid, int64_t timeout_ms) {
+    (void)pid; (void)timeout_ms;
+    return CRUOR_WORKER_ERR_UNSUPPORTED;
+}
+int64_t blood_cruor_worker_kill(int pid, int sig) {
+    (void)pid; (void)sig;
+    return CRUOR_WORKER_ERR_UNSUPPORTED;
+}
+int64_t blood_cruor_worker_spawn_ffi(const uint8_t *exe_ptr, size_t exe_len,
+    const uint8_t *argv_ptr, size_t argv_len, const uint8_t *env_ptr, size_t env_len,
+    int32_t *out_fd_ptr, size_t out_fd_len, int64_t *out_pid_ptr, size_t out_pid_len) {
+    (void)exe_ptr; (void)exe_len; (void)argv_ptr; (void)argv_len; (void)env_ptr; (void)env_len;
+    if (out_fd_ptr != NULL && out_fd_len >= 1u) out_fd_ptr[0] = -1;
+    if (out_pid_ptr != NULL && out_pid_len >= 1u) out_pid_ptr[0] = 0;
+    return CRUOR_WORKER_ERR_UNSUPPORTED;
+}
+int64_t blood_cruor_worker_send_ffi(int32_t fd, const uint8_t *buf, size_t len) {
+    (void)fd; (void)buf; (void)len;
+    return CRUOR_WORKER_ERR_UNSUPPORTED;
+}
+int64_t blood_cruor_worker_recv_ffi(int32_t fd, uint8_t *out, size_t cap, int64_t timeout_ms) {
+    (void)fd; (void)out; (void)cap; (void)timeout_ms;
+    return CRUOR_WORKER_ERR_UNSUPPORTED;
+}
+int64_t blood_cruor_worker_close_ffi(int32_t fd) {
+    (void)fd;
+    return CRUOR_WORKER_ERR_UNSUPPORTED;
+}
+int64_t blood_cruor_worker_wait_ffi(int64_t pid, int64_t timeout_ms) {
+    (void)pid; (void)timeout_ms;
+    return CRUOR_WORKER_ERR_UNSUPPORTED;
+}
+int64_t blood_cruor_worker_kill_ffi(int64_t pid, int32_t sig) {
+    (void)pid; (void)sig;
+    return CRUOR_WORKER_ERR_UNSUPPORTED;
 }
 #endif

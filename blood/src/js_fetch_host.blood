@@ -1,0 +1,285 @@
+namespace cruor
+
+// WP P3.4b (W20 Stream S2): host bridge from pure FetchRequest/FetchResponse
+// descriptors (js_fetch.blood) to Cruor's `http.Client`. Env-free: all SSRF
+// policy is carried by the explicit `allow_private` parameter. Clean-room from
+// WHATWG Fetch (§2.2 headers, §4.4 HTTP-redirect fetch, §5.4 fetch) and
+// RFC 9110 (§9.3.1 GET/HEAD, §15.4 redirection) / RFC 9111 (§4.3.4 URL).
+// No JS engine, no cookies, no cache, no global state; every failure is None.
+
+/// Bounded redirect hops (matches NAV_MAX_REDIRECTS).
+pub const FETCH_HOST_MAX_REDIRECTS: u32 = 10u32
+
+// ---------- pure descriptor helpers ----------
+
+/// Maps a normalized FetchMethod onto `http.Method`. `Track` has no HTTP/1.1
+/// method code (WHATWG Fetch forbids it on the wire), so it maps to None.
+pub fn fetch_host_method(m: FetchMethod) -> Option<http.Method> {
+    match m {
+        FetchMethod.Get => Option.Some(http.Method.Get),
+        FetchMethod.Post => Option.Some(http.Method.Post),
+        FetchMethod.Put => Option.Some(http.Method.Put),
+        FetchMethod.Delete => Option.Some(http.Method.Delete),
+        FetchMethod.Head => Option.Some(http.Method.Head),
+        FetchMethod.Options => Option.Some(http.Method.Options),
+        FetchMethod.Patch => Option.Some(http.Method.Patch),
+        FetchMethod.Connect => Option.Some(http.Method.Connect),
+        FetchMethod.Trace => Option.Some(http.Method.Trace),
+        FetchMethod.Track => Option.None,
+    }
+}
+
+/// Case-insensitive read of one `http.ClientHeaders` entry, trimmed ("" when absent).
+fn fetch_host_header_or_empty(h: http.ClientHeaders, name: str) -> str {
+    match h.get(name) {
+        .Some(v) => v.trim().clone(),
+        .None => "".clone(),
+    }
+}
+
+/// Egress gate for one literal host: metadata is always blocked, private and
+/// loopback literals require the caller's explicit opt-in. Hostnames that are
+/// not IP literals pass here; the transport resolves and re-checks DNS.
+fn fetch_host_policy_ok(host: str, allow_private: bool) -> bool {
+    net_host_literal_policy(host, allow_private, allow_private)
+}
+
+/// Final URL after redirects: the transport's last hop when it is http(s),
+/// otherwise the requested URL (RFC 9111 §4.3.4).
+fn fetch_host_final_url(resp_url: str, fallback: str) -> str {
+    let u = resp_url.trim()
+    if u.len() > 0u64 && (u.starts_with("http://") || u.starts_with("https://")) {
+        u.clone()
+    } else {
+        fallback.clone()
+    }
+}
+
+fn fetch_host_is_https(url: str) -> bool {
+    url.trim().starts_with("https://")
+}
+
+/// Converts a `FetchRequest` into a buffered single-hop `http.ClientRequest`.
+/// Returns None on any invalid URL/method/header/body or egress-policy refusal.
+///
+/// WHATWG Fetch §5.4 rejects a body on GET/HEAD; RFC 9110 §12.5.3 allows the
+/// client to request `Accept-Encoding: gzip` unless the caller set it already.
+/// `timeout_ms` bounds every phase; `max_bytes` bounds the wire response body.
+// shortcut: `mode`, `credentials`, `cache` y `signal_id` no se traducen al
+// descriptor de transporte (sin CORS ni AbortSignal); subir con P3.4c cuando
+// el shell --ui integre política CORS y cancelación.
+pub fn fetch_host_request_desc(req: FetchRequest, allow_private: bool) -> Option<http.ClientRequest> {
+    if fetch_request_validate(req.clone()) is Option.Some(_) {
+        return Option.None
+    }
+    let method_norm: FetchMethod = match fetch_method_normalize(req.method.clone()) {
+        .Some(m) => m,
+        .None => return Option.None,
+    }
+    if (method_norm == FetchMethod.Get || method_norm == FetchMethod.Head) && req.body.len() > 0u64 {
+        return Option.None
+    }
+    let method: http.Method = match fetch_host_method(method_norm) {
+        .Some(m) => m,
+        .None => return Option.None,
+    }
+    let target = req.url.trim().clone()
+    let base: http.Url = match (try http.parse_url(target.clone())) {
+        .Ok(u) => u,
+        .Err(_) => return Option.None,
+    }
+    if !fetch_host_policy_ok(base.host.clone(), allow_private) {
+        return Option.None
+    }
+    let out = http.ClientHeaders.new()
+    let hdrs = req.headers.clone()
+    for pair in hdrs.entries {
+        let ok = try { out.append(pair.0.clone(), pair.1.clone())?; true } catch {
+            _ => false,
+        }
+        if !ok { return Option.None }
+    }
+    if !fetch_headers_has(req.headers.clone(), "accept-encoding") {
+        let ok = try { out.append("Accept-Encoding", gzip_accept_encoding())?; true } catch {
+            _ => false,
+        }
+        if !ok { return Option.None }
+    }
+    let body: http.ClientBody = if req.body.len() == 0u64 {
+        http.ClientBody.Empty
+    } else {
+        http.ClientBody.Bytes { data: req.body.clone() }
+    }
+    let timeout = http.ClientTimeout {
+        connect_ms: req.timeout_ms,
+        headers_ms: req.timeout_ms,
+        total_ms: req.timeout_ms,
+        idle_ms: req.timeout_ms,
+    }
+    Option.Some(http.ClientRequest {
+        method,
+        url: target,
+        headers: out,
+        body,
+        timeout,
+        max_response_bytes: req.max_bytes,
+    })
+}
+
+/// Maps `http.ClientHeaders` into `FetchHeaders` with the `Response` guard:
+/// forbidden response-header names (`Set-Cookie`, `Set-Cookie2`) and over-cap
+/// entries are dropped by `fetch_headers_append` (WHATWG Fetch §2.2.3).
+/// The `MAX_HEADER_COUNT`, `MAX_HEADER_NAME` and `MAX_HEADER_VALUE` caps apply.
+// shortcut: valores con octetos no UTF-8 (obs-text, RFC 9110 §5.5) se omiten
+// porque FetchHeaders guarda `str`; subir cuando FetchHeaders use bytes ISO-8859-1.
+pub fn fetch_host_response_headers(h: http.ClientHeaders) -> FetchHeaders {
+    let out = fetch_headers_new(FetchHeaderGuard.Response)
+    let entries: [http.ClientHeader] = h.entries()
+    for entry in entries {
+        let val: Option<str> = try {
+            Option.Some(std.text.from_utf8_slice(entry.value.view_of())?)
+        } catch {
+            std.Malformed { .. } => Option.None,
+        }
+        match val {
+            .Some(v) => fetch_headers_append(mut out, entry.name.clone(), v),
+            .None => (),
+        }
+    }
+    out
+}
+
+/// Decodes `Content-Encoding` on a buffered response (RFC 9110 §8.4) using the
+/// Cruor gzip hook. Bodiless responses (204/304) skip decoding. Returns None
+/// on a corrupt/oversized gzip member; the decoded size is bounded by `max_bytes`.
+fn fetch_host_decode(resp: http.ClientResponse, max_bytes: u64) -> Option<Vec<u8>> {
+    let resp_copy = resp.clone()
+    let raw = http.ClientResponse.bytes(resp_copy)
+    let ce = fetch_host_header_or_empty(resp.headers.clone(), "Content-Encoding")
+    let decoded: Vec<u8> = if raw.len() == 0u64 {
+        []
+    } else {
+        try { gzip_decode_body(raw, ce)? } catch {
+            Bad { .. } => return Option.None,
+        }
+    }
+    if decoded.len() > max_bytes { return Option.None }
+    Option.Some(decoded)
+}
+
+/// Plans one redirect hop from `resp` (RFC 9110 §15.4, WHATWG Fetch §4.4):
+/// resolves `Location`, enforces the egress policy and the no-https-downgrade
+/// rule, strips `Authorization`/`Proxy-Authorization`/`Cookie` cross-origin,
+/// and rewrites method/body/representation headers when `redirects_to_get`.
+fn fetch_host_redirect(
+    status: u16,
+    resp: http.ClientResponse,
+    cur: http.ClientRequest,
+    allow_private: bool,
+) -> Option<http.ClientRequest> {
+    let locs = resp.headers.get_all("Location")
+    if locs.len() != 1u64 { return Option.None }
+    let loc = locs[0].trim().clone()
+    let base: http.Url = match (try http.parse_url(cur.url.clone())) {
+        .Ok(u) => u,
+        .Err(_) => return Option.None,
+    }
+    let next: http.Url = match (try http.resolve_location(base, loc)) {
+        .Ok(u) => u,
+        .Err(_) => return Option.None,
+    }
+    let next_url = http.url_text(next.clone())
+    if !fetch_host_policy_ok(next.host.clone(), allow_private) { return Option.None }
+    if fetch_host_is_https(cur.url.clone()) && !fetch_host_is_https(next_url.clone()) {
+        return Option.None
+    }
+    let headers = cur.headers.clone()
+    if !http.same_origin(base, next.clone()) {
+        headers.remove("Authorization")
+        headers.remove("Proxy-Authorization")
+        headers.remove("Cookie")
+    }
+    let to_get = http.redirects_to_get(status, cur.method)
+    let next_method = if to_get { http.Method.Get } else { cur.method }
+    let next_body = if to_get {
+        headers.remove("Content-Length")
+        headers.remove("Content-Type")
+        headers.remove("Content-Encoding")
+        headers.remove("Content-Language")
+        headers.remove("Content-Location")
+        headers.remove("Expect")
+        headers.remove("Trailer")
+        headers.remove("Transfer-Encoding")
+        http.ClientBody.Empty
+    } else {
+        cur.body.clone()
+    }
+    Option.Some(http.ClientRequest {
+        method: next_method,
+        url: next_url,
+        headers,
+        body: next_body,
+        timeout: cur.timeout,
+        max_response_bytes: cur.max_response_bytes,
+    })
+}
+
+/// Executes a pure `FetchRequest` over `http.Client`, returning None on any
+/// validation, egress, transport, status-line, decode or cap failure (never traps).
+///
+/// `FetchRedirect.Follow` follows up to `FETCH_HOST_MAX_REDIRECTS` hops;
+/// `Location` resolution, cross-origin stripping and downgrade refusal mirror
+/// `nav_execute_hops_impl` / RFC 9110 §15.4 and RFC 9111 §4.3.4.
+/// Response headers go through `fetch_host_response_headers` (Response guard).
+// shortcut: `mode`/`credentials`/`cache`/`signal_id` no se aplican (sin CORS,
+// jar ni AbortSignal); error/manual devuelven el 3xx textual; subir con P3.4c.
+// shortcut: `status_text` usa `http.reason` (RFC 9110 §15), "" para códigos
+// sin frase estándar; subir cuando http.Client exponga la línea de estado cruda.
+pub fn fetch_host_execute(req: FetchRequest, allow_private: bool) -> Option<FetchResponse> needs { http.Client } {
+    let first: http.ClientRequest = match fetch_host_request_desc(req.clone(), allow_private) {
+        .Some(r) => r,
+        .None => return Option.None,
+    }
+    let none_resp: Option<FetchResponse> = Option.None
+    loop (
+        cur: http.ClientRequest = first,
+        hops: u32 = 0u32,
+        redirected: bool = false,
+    ) {
+        let outcome: Result<http.ClientResponse, http.ClientError> = try { http.Client.execute(cur.clone())? }
+        let resp = match outcome {
+            .Ok(r) => r,
+            .Err(_) => break none_resp.clone(),
+        }
+        let body: Vec<u8> = match fetch_host_decode(resp.clone(), req.max_bytes) {
+            .Some(b) => b,
+            .None => break none_resp.clone(),
+        }
+        let status = resp.status
+        let final_url = fetch_host_final_url(resp.url.clone(), cur.url.clone())
+        let locs = resp.headers.get_all("Location")
+        if locs.len() > 1u64 && http.is_redirect(status) {
+            break none_resp.clone()
+        }
+        if req.redirect == FetchRedirect.Follow && http.is_redirect(status) && locs.len() == 1u64 {
+            if hops >= FETCH_HOST_MAX_REDIRECTS {
+                break none_resp.clone()
+            }
+            let next_req: http.ClientRequest = match fetch_host_redirect(status, resp.clone(), cur.clone(), allow_private) {
+                .Some(r) => r,
+                .None => break none_resp.clone(),
+            }
+            continue(next_req, hops + 1u32, true)
+        }
+        let out_headers = fetch_host_response_headers(resp.headers.clone())
+        break Option.Some(FetchResponse {
+            url: final_url,
+            status,
+            status_text: http.reason(status),
+            headers: out_headers,
+            body,
+            redirected,
+            response_type: FetchResponseType.Default,
+        })
+    }
+}

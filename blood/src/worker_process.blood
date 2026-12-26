@@ -1,0 +1,263 @@
+namespace cruor
+
+// WP P0.7d (W13 Stream S3): real child-process spawn/IPC primitive for
+// per-document workers. Clean-room from POSIX.1-2017 / Linux man-pages:
+// posix_spawn(3), posix_spawn_file_actions_add{dup2,close}(3), socketpair(2),
+// send(2), recv(2), poll(2), waitpid(2), kill(2), prctl(2).
+//
+// The C backend lives in `third_party/ui/linux/sandbox_linux.c` and is
+// declared in `third_party/ui/linux/sandbox_linux.h`; its slice-based `_ffi`
+// bridges are wired here as `WorkerProcess` and admitted by
+// `package.blood` ffi.symbols. Linux only (same host source as ui.Landlock).
+//
+// Contract: the parent owns the AF_UNIX socket end (`fd`), the child gets fd 3
+// (CRUOR_WORKER_CHILD_FD). Messages are bounded to 64 KiB; send/recv return
+// byte counts, and every negative code is a distinct POSIX failure reason.
+// // shortcut: posix_spawn no instala PR_SET_PDEATHSIG (sin pre-exec hook
+// POSIX); el hijo debe aplicar blood_cruor_sandbox_harden_process al arrancar,
+// subir con P0.7c cuando el arranque del worker lo invoque.
+
+/// Native FFI service for the Linux worker backend. Binds the `_ffi` bridges
+/// (ptr + len pairs) generated for `extern service` slices; wire with
+/// `provide { WorkerProcess }` at the capability root (as `ui.Landlock`).
+pub extern service WorkerProcess {
+    fn spawn(
+        exe: [u8],
+        argv: [u8],
+        env: [u8],
+        mut out_fd: [i32],
+        mut out_pid: [i64],
+    ) -> i64 = "blood_cruor_worker_spawn_ffi"
+    fn send(fd: i32, buf: [u8]) -> i64 = "blood_cruor_worker_send_ffi"
+    fn recv(fd: i32, mut out: [u8], timeout_ms: i64) -> i64 = "blood_cruor_worker_recv_ffi"
+    fn close(fd: i32) -> i64 = "blood_cruor_worker_close_ffi"
+    fn wait(pid: i64, timeout_ms: i64) -> i64 = "blood_cruor_worker_wait_ffi"
+    fn kill(pid: i64, sig: i32) -> i64 = "blood_cruor_worker_kill_ffi"
+}
+
+/// Fixed IPC descriptor in the spawned child (0..2 are stdio).
+pub const WORKER_CHILD_FD: i32 = 3i32
+/// Maximum bytes per send/recv call (same bound as the C backend).
+pub const WORKER_MAX_MSG: i64 = 65536i64
+/// Same bound as an unsigned byte count for pure length checks.
+pub const WORKER_MAX_MSG_U: u64 = 65536u64
+/// Maximum length of the executable path (C stack buffer is EXE_MAX + 1).
+pub const WORKER_EXE_MAX: u64 = 4095u64
+/// Maximum number of argv entries (C stack pointer array).
+pub const WORKER_MAX_ARGS: u64 = 256u64
+/// Maximum number of envp entries (C stack pointer array).
+pub const WORKER_MAX_ENV: u64 = 512u64
+/// Base of signal-death wait results: SIGNAL_BASE + WTERMSIG(status).
+pub const WORKER_WAIT_SIGNAL_BASE: i64 = 257i64
+
+/// Status codes mirrored from sandbox_linux.h.
+pub const WORKER_OK: i64 = 0i64
+pub const WORKER_ERR_INVALID: i64 = -1i64
+pub const WORKER_ERR_SOCKET: i64 = -2i64
+pub const WORKER_ERR_FCNTL: i64 = -3i64
+pub const WORKER_ERR_ACTIONS: i64 = -4i64
+pub const WORKER_ERR_SPAWN: i64 = -5i64
+pub const WORKER_ERR_IO: i64 = -6i64
+pub const WORKER_ERR_AGAIN: i64 = -7i64
+pub const WORKER_ERR_CLOSED: i64 = -8i64
+pub const WORKER_ERR_TIMEOUT: i64 = -9i64
+pub const WORKER_ERR_UNSUPPORTED: i64 = -10i64
+
+@derive(Copy, Eq)
+pub struct WorkerHandle {
+    pub fd: i32
+    pub pid: i64
+}
+
+pub fn WorkerHandle.fd(h: WorkerHandle) -> i32 { h.fd }
+pub fn WorkerHandle.pid(h: WorkerHandle) -> i64 { h.pid }
+
+/// Decoded `worker_wait` result: 0 = alive, 1..256 = 1 + exit status,
+/// 257+sig = killed by signal, negative = error.
+@derive(Copy, Eq)
+pub enum WorkerWait {
+    Alive
+    Exited(u64)
+    Signaled(u64)
+    Err(i64)
+}
+
+/// Whether `s` contains an embedded NUL byte (which would truncate a C string).
+pub fn worker_has_nul(s: str) -> bool {
+    for b in std.bytes.of_str(s) {
+        if b == 0u8 { return true }
+    }
+    false
+}
+
+/// Absolute, non-empty executable path fitting the C copy buffer and free of NUL.
+/// posix_spawn(3) does not search PATH, so relative names are rejected here.
+pub fn worker_path_ok(exe: str) -> bool {
+    if exe.len() == 0u64 || exe.len() > WORKER_EXE_MAX { return false }
+    if !exe.starts_with("/") { return false }
+    !worker_has_nul(exe)
+}
+
+/// One argv entry: every element must be NUL-free, and argv[0] must be non-empty
+/// (POSIX requires argv[0] to exist).
+pub fn worker_argv_entry_ok(arg: str, first: bool) -> bool {
+    if first && arg.len() == 0u64 { return false }
+    !worker_has_nul(arg)
+}
+
+/// Number of bytes produced by `worker_encode_cstr_list` for `items`
+/// (every string plus its NUL, plus the final empty-string terminator).
+pub fn worker_cstr_list_len(items: Vec<str>) -> u64 {
+    let total: u64 = 1u64
+    for item in items.view_of() {
+        total += item.len() + 1u64
+    }
+    total
+}
+
+pub fn worker_argv_ok(argv: Vec<str>) -> bool {
+    if argv.len() == 0u64 || argv.len() > WORKER_MAX_ARGS { return false }
+    if worker_cstr_list_len(argv.clone()) > WORKER_MAX_MSG_U { return false }
+    let first: bool = true
+    for arg in argv.view_of() {
+        if !worker_argv_entry_ok(arg.clone(), first) { return false }
+        first = false
+    }
+    true
+}
+
+/// Whether `env` is a valid NAME=VALUE vector for `worker_encode_env`.
+pub fn worker_env_ok(env: Vec<(str, str)>) -> bool {
+    if env.len() > WORKER_MAX_ENV { return false }
+    let total: u64 = 1u64
+    for pair in env {
+        let (raw_name, raw_value) = pair.clone()
+        let name = raw_name.trim().clone()
+        if name.len() == 0u64 || name.contains("=") { return false }
+        if worker_has_nul(name.clone()) || worker_has_nul(raw_value.clone()) { return false }
+        total += name.len() + 1u64 + raw_value.len() + 1u64
+        if total > WORKER_MAX_MSG_U { return false }
+    }
+    true
+}
+
+/// Pure pre-flight check for `worker_spawn_validated`.
+pub fn worker_spawn_plan_ok(
+    exe: str,
+    argv: Vec<str>,
+    env: Vec<(str, str)>,
+) -> bool {
+    let ok_exe = worker_path_ok(exe)
+    let ok_argv = worker_argv_ok(argv)
+    let ok_env = worker_env_ok(env)
+    ok_exe && ok_argv && ok_env
+}
+
+/// Encodes `items` as a packed NUL-terminated C string vector ending in an
+/// empty string (double NUL at the end), matching `cruor_split_cstrs` in C.
+/// An empty vector encodes as one `0u8` (empty envp).
+pub fn worker_encode_cstr_list(items: Vec<str>, mut out: Vec<u8>) -> Vec<u8> {
+    for item in items {
+        for b in std.bytes.of_str(item) {
+            out.push(b)
+        }
+        out.push(0u8)
+    }
+    out.push(0u8)
+    out.clone()
+}
+
+/// Encodes `env` as NAME=VALUE packed C strings; returns `[0u8]` when empty.
+pub fn worker_encode_env(env: Vec<(str, str)>) -> Vec<u8> {
+    let items: Vec<str> = []
+    for pair in env {
+        let (raw_name, raw_value) = pair.clone()
+        let name = raw_name.trim().clone()
+        items.push("${name}=${raw_value}".clone())
+    }
+    let buf: Vec<u8> = []
+    worker_encode_cstr_list(items, mut buf)
+}
+
+/// Byte count of `worker_encode_env(env)` (includes the final terminator).
+pub fn worker_env_bytes(env: Vec<(str, str)>) -> u64 {
+    let total: u64 = 1u64
+    for pair in env {
+        let (raw_name, raw_value) = pair.clone()
+        total += raw_name.trim().len() + 1u64 + raw_value.len() + 1u64
+    }
+    total
+}
+
+/// Whether a send/recv length is within the 64 KiB C bound.
+pub fn worker_msg_len_ok(len: i64) -> bool {
+    len >= 0i64 && len <= WORKER_MAX_MSG
+}
+
+/// Whether a poll/wait deadline is non-negative (negative timeouts are errors).
+pub fn worker_timeout_ok(timeout_ms: i64) -> bool {
+    timeout_ms >= 0i64
+}
+
+/// Decodes a `worker_wait` status into its observable outcome.
+pub fn worker_wait_status(rc: i64) -> WorkerWait {
+    if rc == WORKER_OK { return WorkerWait.Alive }
+    if rc < WORKER_OK { return WorkerWait.Err(rc) }
+    if rc <= 256i64 { return WorkerWait.Exited((rc - 1i64).to_u64()) }
+    WorkerWait.Signaled((rc - WORKER_WAIT_SIGNAL_BASE).to_u64())
+}
+
+/// Validates the spawn plan purely before touching the FFI, then spawns the
+/// child with argv/env encoded as packed C string vectors. Returns the parent
+/// socket fd and child pid, or the C error code on failure.
+pub fn worker_spawn_validated(
+    exe: str,
+    argv: Vec<str>,
+    env: Vec<(str, str)>,
+) -> Result<WorkerHandle, i64> needs { WorkerProcess } {
+    if !worker_spawn_plan_ok(exe.clone(), argv.clone(), env.clone()) {
+        return .Err(WORKER_ERR_INVALID)
+    }
+    let path = std.bytes.of_str(exe)
+    let argv_out: Vec<u8> = []
+    let argv_buf = worker_encode_cstr_list(argv, mut argv_out)
+    let env_buf = worker_encode_env(env)
+    provide { std.mem.Arena } {
+        let fds: [i32] = std.slice.new<i32>(1u64, -1i32)
+        let pids: [i64] = std.slice.new<i64>(1u64, 0i64)
+        let rc = WorkerProcess.spawn(path, argv_buf, env_buf, mut fds, mut pids)
+        if rc != WORKER_OK { return .Err(rc) }
+        .Ok(WorkerHandle { fd: fds[0u64], pid: pids[0u64] })
+    }
+}
+
+/// Bounded send; rejects oversized buffers before the FFI call.
+pub fn worker_send_msg(fd: i32, buf: [u8]) -> i64 needs { WorkerProcess } {
+    if !worker_msg_len_ok(buf.len().to_i64()) { return WORKER_ERR_INVALID }
+    WorkerProcess.send(fd, buf)
+}
+
+/// Bounded recv with a millisecond deadline; rejects oversized sinks.
+pub fn worker_recv_msg(fd: i32, mut out: [u8], timeout_ms: i64) -> i64 needs { WorkerProcess } {
+    if !worker_msg_len_ok(out.len().to_i64()) || !worker_timeout_ok(timeout_ms) {
+        return WORKER_ERR_INVALID
+    }
+    WorkerProcess.recv(fd, mut out, timeout_ms)
+}
+
+/// Closes the parent socket end.
+pub fn worker_close_msg(fd: i32) -> i64 needs { WorkerProcess } {
+    WorkerProcess.close(fd)
+}
+
+/// Waits up to `timeout_ms` for the child; 0 = alive, >0 = terminated.
+pub fn worker_wait_child(pid: i64, timeout_ms: i64) -> i64 needs { WorkerProcess } {
+    if !worker_timeout_ok(timeout_ms) { return WORKER_ERR_INVALID }
+    WorkerProcess.wait(pid, timeout_ms)
+}
+
+/// Signals the child (does not reap; call `worker_wait_child` afterwards).
+pub fn worker_kill_child(pid: i64, sig: i32) -> i64 needs { WorkerProcess } {
+    if pid <= 0i64 || sig < 0i32 { return WORKER_ERR_INVALID }
+    WorkerProcess.kill(pid, sig)
+}

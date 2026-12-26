@@ -1,0 +1,414 @@
+namespace cruor
+
+// Tests for js_fetch_host.blood. All network calls go through the pure
+// in-memory http.Client.Stub, so these are deterministic and open no sockets.
+// NOT compiled or run in this task.
+
+fn jfhost_expect(r: Option<FetchResponse>) -> FetchResponse {
+    assert r is Option.Some(_)
+    match r {
+        .Some(v) => v.clone(),
+        .None => fetch_response_new(0u16, "", fetch_headers_new(FetchHeaderGuard.None), []),
+    }
+}
+
+fn jfhost_headers(pairs: Vec<(str, str)>) -> http.ClientHeaders {
+    let h = http.ClientHeaders.new()
+    for p in pairs {
+        h.append(p.0.clone(), p.1.clone()) ?? ()
+    }
+    h
+}
+
+fn jfhost_route(method: http.Method, url: str, status: u16, headers: http.ClientHeaders, body: str) -> http.StubRoute {
+    http.StubRoute.ok(method, http.StubMatch.Url { url: url.clone() }, status, headers.clone(), std.bytes.of_str(body))
+}
+
+fn jfhost_route_bytes(method: http.Method, url: str, status: u16, headers: http.ClientHeaders, body: Vec<u8>) -> http.StubRoute {
+    http.StubRoute.ok(method, http.StubMatch.Url { url: url.clone() }, status, headers.clone(), body.clone())
+}
+
+fn jfhost_hex_nibble(b: u8) -> u64 {
+    if b >= '0' && b <= '9' {
+        (b - '0').to_u64()
+    } else if b >= 'a' && b <= 'f' {
+        (b - 'a').to_u64() + 10u64
+    } else {
+        (b - 'A').to_u64() + 10u64
+    }
+}
+
+fn jfhost_hex_bytes(s: str) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let i: u64 = 0
+    while i + 1u64 < s.len() {
+        out.push((jfhost_hex_nibble(s.byte(i)) * 16u64 + jfhost_hex_nibble(s.byte(i + 1u64))).to_u8())
+        i += 2u64
+    }
+    out
+}
+
+// One gzip member carrying `payload` (len <= 65535) in a stored DEFLATE block
+// (RFC 1951 §3.2.4, RFC 1952 §2.3.1): no external compressor needed.
+fn jfhost_gzip_stored(payload: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    out.push(0x1F)
+    out.push(0x8B)
+    out.push(0x08)
+    out.push(0x00)
+    out.push(0x00)
+    out.push(0x00)
+    out.push(0x00)
+    out.push(0x00)
+    out.push(0x00)
+    out.push(0x03)
+    let n = payload.len()
+    out.push(0x01)
+    out.push((n & 0xFFu64).to_u8())
+    out.push(((n >> 8u64) & 0xFFu64).to_u8())
+    let nlen = n ^ 0xFFFFu64
+    out.push((nlen & 0xFFu64).to_u8())
+    out.push(((nlen >> 8u64) & 0xFFu64).to_u8())
+    for b in payload { out.push(b) }
+    let crc = gzip_crc(payload)
+    out.push((crc & 0xFFu32).to_u8())
+    out.push(((crc >> 8u32) & 0xFFu32).to_u8())
+    out.push(((crc >> 16u32) & 0xFFu32).to_u8())
+    out.push(((crc >> 24u32) & 0xFFu32).to_u8())
+    out.push((n & 0xFFu64).to_u8())
+    out.push(((n >> 8u64) & 0xFFu64).to_u8())
+    out.push(((n >> 16u64) & 0xFFu64).to_u8())
+    out.push(((n >> 24u64) & 0xFFu64).to_u8())
+    out
+}
+
+// ---------- descriptor ----------
+
+test "jfhost: descriptor maps method, caps and Accept-Encoding" {
+    let req = fetch_request_new("http://a.test/x", "post")
+    req.body = std.bytes.of_str("ok")
+    req.timeout_ms = 1234u64
+    req.max_bytes = 4096u64
+    let d = fetch_host_request_desc(req, false) ?? http.ClientRequest.get("")
+    assert d.method == http.Method.Post
+    assert d.url == "http://a.test/x"
+    assert d.max_response_bytes == 4096u64
+    assert d.timeout.total_ms == 1234u64
+    assert d.timeout.connect_ms == 1234u64
+    assert d.headers.get("Accept-Encoding") == Option.Some("gzip".clone())
+    assert d.body == http.ClientBody.Bytes { data: std.bytes.of_str("ok") }
+}
+
+test "jfhost: descriptor honors caller Accept-Encoding" {
+    let req = fetch_request_new("http://a.test/x")
+    let h = fetch_headers_new(FetchHeaderGuard.None)
+    fetch_headers_append(mut h, "Accept-Encoding", "identity")
+    req.headers = h
+    let d = fetch_host_request_desc(req, false) ?? http.ClientRequest.get("")
+    assert d.headers.get("Accept-Encoding") == Option.Some("identity".clone())
+}
+
+test "jfhost: descriptor rejects body on GET/HEAD" {
+    let get = fetch_request_new("http://a.test/x")
+    get.body = std.bytes.of_str("nope")
+    assert fetch_host_request_desc(get, false) is Option.None
+    let head = fetch_request_new("http://a.test/x", "HEAD")
+    head.body = std.bytes.of_str("nope")
+    assert fetch_host_request_desc(head, false) is Option.None
+}
+
+test "jfhost: descriptor rejects bad scheme and forbidden method" {
+    assert fetch_host_request_desc(fetch_request_new("ftp://a.test"), false) is Option.None
+    assert fetch_host_request_desc(fetch_request_new("http://a.test", "CONNECT"), false) is Option.None
+    assert fetch_host_request_desc(fetch_request_new("http://a.test", "TRACK"), false) is Option.None
+}
+
+// ---------- GET text / json ----------
+
+test "jfhost: GET 200 text maps status, url and sent headers" {
+    provide { http.Client.Stub(http.ClientStubConfig.empty()) } {
+        http.ClientStubCtrl.on_get("/hello", 200, "hello")
+        let req = fetch_request_new("http://a.test/hello")
+        // shortcut limit: mode/credentials/cache do not alter transport behavior.
+        req.mode = FetchMode.NoCors
+        req.credentials = FetchCredentials.Include
+        req.cache = FetchCache.NoStore
+        let resp = jfhost_expect(fetch_host_execute(req, false))
+        assert resp.status == 200u16 && resp.status_text == "OK"
+        assert resp.url == "http://a.test/hello" && !resp.redirected
+        assert fetch_response_text(resp.clone()) == "hello"
+        assert fetch_headers_guard(resp.headers.clone()) == FetchHeaderGuard.Response
+        let sent = http.ClientStubCtrl.requests()
+        assert sent.len() == 1u64
+        assert sent[0].method == http.Method.Get
+        assert sent[0].timeout.total_ms == FETCH_TIMEOUT_MS
+        assert sent[0].max_response_bytes == FETCH_MAX_BYTES
+        assert sent[0].headers.get("Accept-Encoding") == Option.Some("gzip".clone())
+    }
+}
+
+test "jfhost: GET 200 json is valid FetchResponse json" {
+    let h = jfhost_headers([("Content-Type", "application/json")])
+    let cfg = http.ClientStubConfig.empty()
+        .with_route(jfhost_route(http.Method.Get, "http://a.test/data", 200, h, "{\"a\":1}"))
+    provide { http.Client.Stub(move cfg) } {
+        let resp = jfhost_expect(fetch_host_execute(fetch_request_new("http://a.test/data"), false))
+        assert fetch_response_ok(resp.clone())
+        assert fetch_response_json_valid(resp.clone())
+        assert fetch_headers_get(resp.headers, "content-type") == Option.Some("application/json".clone())
+    }
+}
+
+// ---------- gzip / caps ----------
+
+test "jfhost: gzip Content-Encoding is decoded" {
+    let gz = jfhost_gzip_stored(b"hello gzip")
+    let h = jfhost_headers([("Content-Encoding", "gzip")])
+    let cfg = http.ClientStubConfig.empty()
+        .with_route(jfhost_route_bytes(http.Method.Get, "http://a.test/gz", 200, h, gz))
+    provide { http.Client.Stub(move cfg) } {
+        let resp = jfhost_expect(fetch_host_execute(fetch_request_new("http://a.test/gz"), false))
+        assert fetch_response_text(resp.clone()) == "hello gzip"
+        assert fetch_headers_get(resp.headers, "content-encoding") == Option.Some("gzip".clone())
+    }
+}
+
+test "jfhost: corrupt gzip returns None without trapping" {
+    let h = jfhost_headers([("Content-Encoding", "gzip")])
+    let cfg = http.ClientStubConfig.empty()
+        .with_route(jfhost_route_bytes(http.Method.Get, "http://a.test/badgz", 200, h, b"not gzip"))
+    provide { http.Client.Stub(move cfg) } {
+        assert fetch_host_execute(fetch_request_new("http://a.test/badgz"), false) is Option.None
+    }
+}
+
+test "jfhost: wire cap and decoded body cap are enforced" {
+    // 24-byte gzip wire body of 200 'a' bytes: wire < 100 < decoded.
+    let gz = jfhost_hex_bytes("1f8b08000000000002ff4b4c1c1e000058f09a59c8000000")
+    let h = jfhost_headers([("Content-Encoding", "gzip")])
+    let cfg = http.ClientStubConfig.empty()
+        .with_route(jfhost_route_bytes(http.Method.Get, "http://a.test/gzbig", 200, h.clone(), gz.clone()))
+        .with_route(http.StubRoute.text(http.Method.Get, http.StubMatch.Url { url: "http://a.test/small".clone() }, 200, "0123456789"))
+    provide { http.Client.Stub(move cfg) } {
+        let r1 = fetch_request_new("http://a.test/gzbig")
+        r1.max_bytes = 100u64
+        assert fetch_host_execute(r1, false) is Option.None
+        let r2 = fetch_request_new("http://a.test/gzbig")
+        r2.max_bytes = 200u64
+        let ok = jfhost_expect(fetch_host_execute(r2, false))
+        assert fetch_response_text(ok.clone()).len() == 200u64
+        let r3 = fetch_request_new("http://a.test/small")
+        r3.max_bytes = 4u64
+        assert fetch_host_execute(r3, false) is Option.None
+    }
+}
+
+// ---------- POST body ----------
+
+test "jfhost: POST body is forwarded" {
+    let cfg = http.ClientStubConfig.empty()
+        .with_route(jfhost_route(http.Method.Post, "http://a.test/post", 201, http.ClientHeaders.new(), "created"))
+    provide { http.Client.Stub(move cfg) } {
+        let req = fetch_request_new("http://a.test/post", "post")
+        req.body = std.bytes.of_str("payload")
+        let resp = jfhost_expect(fetch_host_execute(req, false))
+        assert resp.status == 201u16 && resp.status_text == "Created"
+        let sent = http.ClientStubCtrl.requests()
+        assert sent.len() == 1u64
+        assert sent[0].method == http.Method.Post
+        assert sent[0].body == http.ClientBody.Bytes { data: std.bytes.of_str("payload") }
+    }
+}
+
+// ---------- egress policy ----------
+
+test "jfhost: metadata always blocked, private only with allow_private" {
+    provide { http.Client.Stub(http.ClientStubConfig.empty()) } {
+        http.ClientStubCtrl.on_get("/m", 200, "secret")
+        assert fetch_host_execute(fetch_request_new("http://169.254.169.254/m"), false) is Option.None
+        assert fetch_host_execute(fetch_request_new("http://169.254.169.254/m"), true) is Option.None
+        assert http.ClientStubCtrl.request_count() == 0u64
+        assert fetch_host_execute(fetch_request_new("http://127.0.0.1/m"), false) is Option.None
+        let ok = jfhost_expect(fetch_host_execute(fetch_request_new("http://127.0.0.1/m"), true))
+        assert ok.status == 200u16
+        assert http.ClientStubCtrl.request_count() == 1u64
+    }
+}
+
+test "jfhost: redirect to metadata host is blocked" {
+    let h = jfhost_headers([("Location", "http://169.254.169.254/latest")])
+    let cfg = http.ClientStubConfig.empty()
+        .with_route(jfhost_route(http.Method.Get, "http://a.test/go", 302, h, ""))
+    provide { http.Client.Stub(move cfg) } {
+        assert fetch_host_execute(fetch_request_new("http://a.test/go"), true) is Option.None
+        assert http.ClientStubCtrl.request_count() == 1u64
+    }
+}
+
+test "jfhost: https downgrade on redirect is refused" {
+    let h = jfhost_headers([("Location", "http://a.test/down")])
+    let cfg = http.ClientStubConfig.empty()
+        .with_route(jfhost_route(http.Method.Get, "https://a.test/start", 302, h, ""))
+    provide { http.Client.Stub(move cfg) } {
+        assert fetch_host_execute(fetch_request_new("https://a.test/start"), true) is Option.None
+        assert http.ClientStubCtrl.request_count() == 1u64
+    }
+}
+
+// ---------- redirects ----------
+
+test "jfhost: redirect chain strips credentials cross-origin" {
+    let h0 = jfhost_headers([("Location", "http://b.test/mid")])
+    let h1 = jfhost_headers([("Location", "/final")])
+    let cfg = http.ClientStubConfig.empty()
+        .with_route(jfhost_route(http.Method.Get, "http://a.test/start", 302, h0, ""))
+        .with_route(jfhost_route(http.Method.Get, "http://b.test/mid", 301, h1, ""))
+        .with_route(jfhost_route(http.Method.Get, "http://b.test/final", 200, http.ClientHeaders.new(), "done"))
+    provide { http.Client.Stub(move cfg) } {
+        let req = fetch_request_new("http://a.test/start")
+        // Guard None lets the harness seed first-hop credentials that the
+        // Request guard would otherwise forbid (WHATWG Fetch §2.2.2).
+        req.headers.guard = FetchHeaderGuard.None
+        fetch_headers_append(mut req.headers, "Authorization", "Bearer tok")
+        fetch_headers_append(mut req.headers, "Cookie", "sid=1")
+        let resp = jfhost_expect(fetch_host_execute(req, false))
+        assert resp.status == 200u16 && resp.redirected
+        assert resp.url == "http://b.test/final"
+        assert fetch_response_text(resp.clone()) == "done"
+        let sent = http.ClientStubCtrl.requests()
+        assert sent.len() == 3u64
+        assert sent[0].headers.get("Authorization") == Option.Some("Bearer tok".clone())
+        assert sent[1].headers.get("Authorization") is Option.None
+        assert sent[1].headers.get("Cookie") is Option.None
+        assert sent[2].headers.get("Authorization") is Option.None
+        assert sent[2].headers.get("Cookie") is Option.None
+        assert sent[1].headers.get("Accept-Encoding") == Option.Some("gzip".clone())
+    }
+}
+
+test "jfhost: same-origin redirect preserves Authorization" {
+    let h = jfhost_headers([("Location", "/next")])
+    let cfg = http.ClientStubConfig.empty()
+        .with_route(jfhost_route(http.Method.Get, "http://a.test/start", 302, h, ""))
+        .with_route(jfhost_route(http.Method.Get, "http://a.test/next", 200, http.ClientHeaders.new(), "ok"))
+    provide { http.Client.Stub(move cfg) } {
+        let req = fetch_request_new("http://a.test/start")
+        fetch_headers_append(mut req.headers, "Authorization", "Bearer same")
+        let resp = jfhost_expect(fetch_host_execute(req, false))
+        assert resp.status == 200u16 && resp.redirected
+        let sent = http.ClientStubCtrl.requests()
+        assert sent[1].headers.get("Authorization") == Option.Some("Bearer same".clone())
+    }
+}
+
+test "jfhost: 303 rewrites POST to GET and drops body" {
+    let h = jfhost_headers([("Location", "/done")])
+    let cfg = http.ClientStubConfig.empty()
+        .with_route(jfhost_route(http.Method.Post, "http://a.test/post", 303, h, ""))
+        .with_route(jfhost_route(http.Method.Get, "http://a.test/done", 200, http.ClientHeaders.new(), "ok"))
+    provide { http.Client.Stub(move cfg) } {
+        let req = fetch_request_new("http://a.test/post", "POST")
+        req.body = std.bytes.of_str("payload")
+        let resp = jfhost_expect(fetch_host_execute(req, false))
+        assert resp.status == 200u16 && resp.redirected
+        let sent = http.ClientStubCtrl.requests()
+        assert sent[0].method == http.Method.Post
+        assert sent[1].method == http.Method.Get
+        let final_req = sent[1].clone()
+        assert http.ClientBody.is_empty(final_req.body)
+    }
+}
+
+test "jfhost: redirect loop capped at 10 hops" {
+    let cfg = http.ClientStubConfig.empty()
+    let i: u64 = 0
+    while i < 10u64 {
+        let next_i = i + 1u64
+        let loc = jfhost_headers([("Location", "/${next_i}".clone())])
+        cfg = cfg.with_route(jfhost_route(http.Method.Get, "http://a.test/${i}", 302, loc, ""))
+        i += 1u64
+    }
+    cfg = cfg.with_route(jfhost_route(http.Method.Get, "http://a.test/10", 200, http.ClientHeaders.new(), "ok"))
+    provide { http.Client.Stub(move cfg) } {
+        let resp = jfhost_expect(fetch_host_execute(fetch_request_new("http://a.test/0"), false))
+        assert resp.status == 200u16 && resp.redirected
+        assert resp.url == "http://a.test/10"
+        assert http.ClientStubCtrl.request_count() == 11u64
+    }
+}
+
+test "jfhost: an 11th redirect returns None" {
+    let cfg = http.ClientStubConfig.empty()
+    let i: u64 = 0
+    while i <= 10u64 {
+        let next_i = i + 1u64
+        let loc = jfhost_headers([("Location", "/${next_i}".clone())])
+        cfg = cfg.with_route(jfhost_route(http.Method.Get, "http://a.test/${i}", 302, loc, ""))
+        i += 1u64
+    }
+    cfg = cfg.with_route(jfhost_route(http.Method.Get, "http://a.test/11", 200, http.ClientHeaders.new(), "ok"))
+    provide { http.Client.Stub(move cfg) } {
+        assert fetch_host_execute(fetch_request_new("http://a.test/0"), false) is Option.None
+        assert http.ClientStubCtrl.request_count() == 11u64
+    }
+}
+
+test "jfhost: multiple Location headers are refused" {
+    let h = jfhost_headers([("Location", "http://a.test/one")])
+    h.append("Location", "http://a.test/two") ?? ()
+    let cfg = http.ClientStubConfig.empty()
+        .with_route(jfhost_route(http.Method.Get, "http://a.test/start", 302, h, ""))
+    provide { http.Client.Stub(move cfg) } {
+        assert fetch_host_execute(fetch_request_new("http://a.test/start"), false) is Option.None
+    }
+}
+
+// ---------- response header mapping and shortcut limits ----------
+
+test "jfhost: response headers honor FetchHeaders Response guard" {
+    let h = jfhost_headers([
+        ("Content-Type", "application/json"),
+        ("X-Multi", "a"),
+        ("X-Multi", "b"),
+        ("Set-Cookie", "s=1"),
+        ("Set-Cookie2", "s=2"),
+    ])
+    h.append_bytes("X-Raw", b"\xff") ?? ()
+    let cfg = http.ClientStubConfig.empty()
+        .with_route(jfhost_route(http.Method.Get, "http://a.test/h", 200, h, "{}"))
+    provide { http.Client.Stub(move cfg) } {
+        let resp = jfhost_expect(fetch_host_execute(fetch_request_new("http://a.test/h"), false))
+        assert fetch_headers_guard(resp.headers.clone()) == FetchHeaderGuard.Response
+        assert fetch_headers_get(resp.headers.clone(), "content-type") == Option.Some("application/json".clone())
+        assert fetch_headers_get(resp.headers.clone(), "x-multi") == Option.Some("a, b".clone())
+        assert !fetch_headers_has(resp.headers.clone(), "set-cookie")
+        assert !fetch_headers_has(resp.headers.clone(), "set-cookie2")
+        assert !fetch_headers_has(resp.headers.clone(), "x-raw")
+    }
+}
+
+test "jfhost: manual mode returns 3xx verbatim" {
+    let h = jfhost_headers([("Location", "http://b.test/final")])
+    let cfg = http.ClientStubConfig.empty()
+        .with_route(jfhost_route(http.Method.Get, "http://a.test/start", 302, h, "moved"))
+    provide { http.Client.Stub(move cfg) } {
+        let req = fetch_request_new("http://a.test/start")
+        req.redirect = FetchRedirect.Manual
+        let resp = jfhost_expect(fetch_host_execute(req, false))
+        assert resp.status == 302u16 && resp.status_text == "Found"
+        assert !resp.redirected && fetch_response_text(resp.clone()) == "moved"
+        assert http.ClientStubCtrl.request_count() == 1u64
+    }
+}
+
+test "jfhost: unknown status has empty status_text and transport error is None" {
+    provide { http.Client.Stub(http.ClientStubConfig.empty()) } {
+        http.ClientStubCtrl.on_get("/weird", 599, "x")
+        let resp = jfhost_expect(fetch_host_execute(fetch_request_new("http://a.test/weird"), false))
+        assert resp.status == 599u16 && resp.status_text == ""
+        http.ClientStubCtrl.on_error(http.Method.Get,
+            http.StubMatch.Exact { path: "/err".clone() },
+            http.RequestError.Timeout { phase: http.TimeoutPhase.Total })
+        assert fetch_host_execute(fetch_request_new("http://a.test/err"), false) is Option.None
+    }
+}

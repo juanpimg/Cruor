@@ -1,0 +1,242 @@
+namespace cruor
+
+// W18 / P3.3c: host adapter connecting the pure event loop model
+// (event_loop.blood) to millisecond host timers and the virtual clock.
+//
+// Clean-room: no code is taken from any third-party browser or from the
+// retired Rust tree. This module is pure state: it owns a `LoopScheduler`
+// and converts host milliseconds to nanoseconds (1 ms = 1_000_000 ns).
+// The host supplies `now_ms` and drives `loop_host_advance` /
+// `loop_host_run_until`; there is no real sleep or wall clock.
+//
+// WHATWG HTML §8.1.6 (timers), §13.2.6.4 (event loop processing model):
+// timer tasks are ordered by their due time and registration rank; the
+// microtask checkpoint drains after each batch of due tasks.
+
+/// Nanoseconds per millisecond.
+pub const LOOP_HOST_NS_PER_MS: u64 = 1_000_000u64
+
+pub struct LoopHost {
+    pub sched: LoopScheduler,
+    pub host_now_ms: u64,
+    /// (alarm id, callback Value) for every live timer registered on the host.
+    pub callbacks: Vec<(u64, js.Value)>,
+}
+
+pub fn loop_host_new() -> LoopHost {
+    LoopHost {
+        sched: loop_scheduler_new(),
+        host_now_ms: 0u64,
+        callbacks: [],
+    }
+}
+
+pub fn LoopHost.new() -> LoopHost {
+    loop_host_new()
+}
+
+/// Converts a host millisecond value to nanoseconds (saturating).
+pub fn loop_host_now_ns(host_ms: u64) -> u64 {
+    if host_ms > (std.u64.MAX / LOOP_HOST_NS_PER_MS) {
+        std.u64.MAX
+    } else {
+        host_ms * LOOP_HOST_NS_PER_MS
+    }
+}
+
+/// Binds `cb` to a live timer `id` (returns false for unknown or zero id).
+// shortcut: bare host timers carry js.Value.Undefined callback until bound
+// here or imported from a js.TimerQueue; subir con P3.3 integración del shell --ui.
+pub fn loop_host_bind_callback(mut h: LoopHost, id: u64, cb: js.Value) -> bool {
+    if id == 0u64 {
+        return false
+    }
+    let found: bool = false
+    for p in h.callbacks.clone() {
+        if p.0 == id { found = true }
+    }
+    if !found { return false }
+    let kept: Vec<(u64, js.Value)> = []
+    for p in h.callbacks.clone() {
+        if p.0 != id { kept.push(p.clone()) }
+    }
+    h.callbacks = kept
+    h.callbacks.push((id, cb.clone()))
+    true
+}
+
+fn loop_host_callback_value(callbacks: Vec<(u64, js.Value)>, id: u64) -> js.Value {
+    for p in callbacks {
+        if p.0 == id { return p.1.clone() }
+    }
+    js.Value.Undefined
+}
+
+/// Callback bound to a timer id, or `js.Value.Undefined` when unbound.
+pub fn loop_host_callback(h: LoopHost, id: u64) -> js.Value {
+    loop_host_callback_value(h.callbacks.clone(), id)
+}
+
+/// Schedules a host timer in milliseconds (0 interval = one-shot).
+/// Returns the alarm id, or 0 when the scheduler alarm cap is reached.
+pub fn loop_host_set_timer(mut h: LoopHost, delay_ms: u64, interval_ms: u64) -> u64 {
+    // Keep the underlying scheduler aligned with the host virtual clock.
+    let now_ns = loop_host_now_ns(h.host_now_ms)
+    loop_advance_to(mut h.sched, now_ns)
+
+    let delay_ns = loop_host_now_ns(delay_ms)
+    let interval_ns = loop_host_now_ns(interval_ms)
+    let id = loop_schedule_timer(mut h.sched, delay_ns, interval_ns)
+    if id == 0u64 {
+        return 0u64
+    }
+    h.callbacks.push((id, js.Value.Undefined))
+    id
+}
+
+/// Cancels a pending timer and drops its callback mapping. Idempotent.
+pub fn loop_host_clear_timer(mut h: LoopHost, id: u64) -> bool {
+    let cancelled = loop_cancel_alarm(mut h.sched, id)
+    let kept: Vec<(u64, js.Value)> = []
+    for p in h.callbacks.clone() {
+        if p.0 != id { kept.push(p.clone()) }
+    }
+    h.callbacks = kept
+    cancelled
+}
+
+/// Advances the virtual clock to `now_ms` and returns due `(timer_id, callback)`
+/// pairs in the scheduler's deterministic `(due_ns, rank, id)` order.
+// shortcut: host granularity is whole ms and sub-ms wake remainders are floored
+// by loop_host_next_timeout_ms; subir con P3.3 sub-ms scheduler del shell.
+pub fn loop_host_advance(mut h: LoopHost, now_ms: u64) -> Vec<(u64, js.Value)> {
+    let effective_ms = if now_ms > h.host_now_ms { now_ms } else { h.host_now_ms }
+    h.host_now_ms = effective_ms
+    let now_ns = loop_host_now_ns(effective_ms)
+
+    let due_alarms = loop_take_due(mut h.sched, now_ns)
+    let due: Vec<(u64, js.Value)> = []
+    for a in due_alarms {
+        due.push((a.id, loop_host_callback_value(h.callbacks.clone(), a.id)))
+    }
+
+    // Drop mappings for alarms that fired (one-shots) or were cancelled.
+    let kept: Vec<(u64, js.Value)> = []
+    for p in h.callbacks.clone() {
+        let live: bool = false
+        for a in h.sched.alarms {
+            if a.id == p.0 && !a.cancelled { live = true }
+        }
+        if live { kept.push(p.clone()) }
+    }
+    h.callbacks = kept
+    due
+}
+
+/// Milliseconds until the next alarm or frame wake, relative to `host_now_ms`.
+/// Returns `.None` when nothing is pending.
+pub fn loop_host_next_timeout_ms(h: LoopHost) -> Option<u64> {
+    match loop_next_wake_time(h.sched.clone()) {
+        .Some(best_ns) => {
+            let base_ns = loop_host_now_ns(h.host_now_ms)
+            let diff = if best_ns > base_ns { best_ns - base_ns } else { 0u64 }
+            .Some(diff / LOOP_HOST_NS_PER_MS)
+        },
+        .None => .None,
+    }
+}
+
+/// Runs one bounded microtask checkpoint (LOOP_MICRO_BUDGET tasks at most).
+pub fn loop_host_drain_microtasks(mut h: LoopHost) -> u64 {
+    loop_microtask_checkpoint(mut h.sched)
+}
+
+/// Drives the virtual clock up to `target_ms` with at most `max_steps` wake
+/// steps, collecting all due `(timer_id, callback)` pairs. No real sleep.
+/// A step budget of 0 never advances the clock.
+pub fn loop_host_run_until(mut h: LoopHost, target_ms: u64, max_steps: u64) -> Vec<(u64, js.Value)> {
+    let target = if target_ms > h.host_now_ms { target_ms } else { h.host_now_ms }
+    let target_ns = loop_host_now_ns(target)
+    let steps: u64 = 0u64
+    let due_all: Vec<(u64, js.Value)> = []
+    while steps < max_steps && h.host_now_ms < target {
+        match loop_next_wake_time(h.sched.clone()) {
+            .Some(best_ns) => {
+                let step_ns = if best_ns > target_ns { target_ns } else { best_ns }
+                let step_ms = step_ns / LOOP_HOST_NS_PER_MS
+                if step_ns % LOOP_HOST_NS_PER_MS > 0u64 { step_ms += 1u64 }
+                if step_ms > target { step_ms = target }
+                if step_ms < h.host_now_ms { step_ms = h.host_now_ms }
+                let due = loop_host_advance(mut h, step_ms)
+                for event in due {
+                    due_all.push(event.clone())
+                }
+                steps += 1u64
+            },
+            .None => {
+                h.host_now_ms = target
+                loop_advance_to(mut h.sched, target_ns)
+                let _ = loop_host_drain_microtasks(mut h)
+                steps += 1u64
+            },
+        }
+    }
+    // Only finish the jump to target when the step budget was not exhausted.
+    if steps < max_steps && h.host_now_ms < target {
+        h.host_now_ms = target
+        loop_advance_to(mut h.sched, target_ns)
+    }
+    let _ = loop_host_drain_microtasks(mut h)
+    due_all
+}
+
+// --- bridge to js_timers (one-way import of pending timers) -----------------
+
+/// Imports a pure `js.TimerQueue` into `h` with base clock `now_ms`.
+/// Absolute queue due times become host-relative delays; callbacks are bound
+/// to the new alarm ids (js.TimerQueue ids are not reused).
+pub fn loop_host_import_timer_queue(h: LoopHost, q: js.TimerQueue, now_ms: u64) -> LoopHost {
+    let host = h.clone()
+    let base = if now_ms > host.host_now_ms { now_ms } else { host.host_now_ms }
+    host.host_now_ms = base
+    loop_advance_to(mut host.sched, loop_host_now_ns(base))
+    for e in q.entries.clone() {
+        let delay = if e.due_ms > base { e.due_ms - base } else { 0u64 }
+        let interval = if e.repeat { e.interval_ms } else { 0u64 }
+        let id = loop_host_set_timer(mut host, delay, interval)
+        if id != 0u64 {
+            let _ = loop_host_bind_callback(mut host, id, e.callback.clone())
+        }
+    }
+    host
+}
+
+// ---------- associated wrappers (compat) ----------
+
+pub fn LoopHost.loop_host_advance(mut h: LoopHost, now_ms: u64) -> Vec<(u64, js.Value)> {
+    loop_host_advance(mut h, now_ms)
+}
+
+pub fn LoopHost.loop_host_set_timer(mut h: LoopHost, delay_ms: u64, interval_ms: u64) -> u64 {
+    loop_host_set_timer(mut h, delay_ms, interval_ms)
+}
+
+pub fn LoopHost.loop_host_clear_timer(mut h: LoopHost, id: u64) -> bool {
+    loop_host_clear_timer(mut h, id)
+}
+
+pub fn LoopHost.loop_host_bind_callback(mut h: LoopHost, id: u64, cb: js.Value) -> bool {
+    loop_host_bind_callback(mut h, id, cb.clone())
+}
+
+pub fn LoopHost.loop_host_next_timeout_ms(h: LoopHost) -> Option<u64> {
+    loop_host_next_timeout_ms(h.clone())
+}
+
+pub fn LoopHost.loop_host_drain_microtasks(mut h: LoopHost) -> u64 {
+    loop_host_drain_microtasks(mut h)
+}
+
+pub fn LoopHost.loop_host_run_until(mut h: LoopHost, target_ms: u64, max_steps: u64) -> Vec<(u64, js.Value)> {
+    loop_host_run_until(mut h, target_ms, max_steps)
+}

@@ -1,0 +1,249 @@
+namespace js
+
+// W18 / P3.3b (W18 Stream S1): deterministic job queue, queueMicrotask and
+// unhandled rejection reporting tests.
+
+fn pj_test_job(kind: PromiseJobKind, seq: u64) -> PromiseJob {
+    PromiseJob {
+        kind,
+        seq,
+        target: Option.None,
+        callback: Value.Builtin(.Print),
+        value: Value.Number(seq.to_f64()),
+        rejected: false,
+        finally_cb: Value.Undefined,
+    }
+}
+
+test "promise jobs fifo" {
+    let q = promise_job_queue_new()
+    assert q.draining == false
+    assert q.max_jobs == PROMISE_MAX_JOBS
+    assert promise_job_queue_enqueue(mut q, pj_test_job(.Call, 1u64))
+    assert promise_job_queue_enqueue(mut q, pj_test_job(.Then, 2u64))
+    assert promise_job_queue_enqueue(mut q, pj_test_job(.Assimilate, 3u64))
+    assert promise_job_queue_pending(q) == 3u64
+    let out = PromiseJobQueue.drain_all(mut q, 10u64)
+    assert out.len() == 3u64
+    assert out[0].seq == 1u64
+    assert out[0].kind == .Call
+    assert out[1].seq == 2u64
+    assert out[1].kind == .Then
+    assert out[2].seq == 3u64
+    assert out[2].kind == .Assimilate
+    assert promise_job_queue_pending(q) == 0u64
+    assert q.draining == false
+}
+
+test "promise jobs budget cap and resume" {
+    let q = promise_job_queue_new()
+    let i: u64 = 1u64
+    while i <= 5u64 {
+        assert PromiseJobQueue.enqueue(mut q, pj_test_job(.Reaction, i))
+        i += 1u64
+    }
+    let first = promise_job_queue_drain_all(mut q, 2u64)
+    assert first.len() == 2u64
+    assert first[0].seq == 1u64
+    assert first[1].seq == 2u64
+    assert promise_job_queue_pending(q) == 3u64
+    // Follow-up job enqueued while resuming keeps FIFO order.
+    assert PromiseJobQueue.enqueue(mut q, pj_test_job(.Call, 6u64))
+    let second = PromiseJobQueue.drain_all(mut q, 10u64)
+    assert second.len() == 4u64
+    assert second[0].seq == 3u64
+    assert second[1].seq == 4u64
+    assert second[2].seq == 5u64
+    assert second[3].seq == 6u64
+    assert promise_job_queue_pending(q) == 0u64
+}
+
+test "promise jobs drain one and double drain idempotent" {
+    let q = promise_job_queue_new()
+    assert PromiseJobQueue.enqueue(mut q, pj_test_job(.Then, 1u64))
+    assert PromiseJobQueue.enqueue(mut q, pj_test_job(.Call, 2u64))
+    let a = PromiseJobQueue.drain_one(mut q)
+    match a {
+        .Some(j) => assert j.seq == 1u64,
+        .None => assert false,
+    }
+    let b = promise_job_queue_drain_one(mut q)
+    match b {
+        .Some(j) => assert j.seq == 2u64,
+        .None => assert false,
+    }
+    match PromiseJobQueue.drain_one(mut q) {
+        .Some(_) => assert false,
+        .None => assert true,
+    }
+    // Draining an already-empty queue twice yields nothing.
+    assert PromiseJobQueue.drain_all(mut q, 8u64).len() == 0u64
+    assert promise_job_queue_drain_all(mut q, 8u64).len() == 0u64
+    assert q.draining == false
+}
+
+test "promise jobs max cap shortcut" {
+    let q = promise_job_queue_new()
+    q.max_jobs = 3u64
+    assert PromiseJobQueue.enqueue(mut q, pj_test_job(.Call, 1u64))
+    assert PromiseJobQueue.enqueue(mut q, pj_test_job(.Call, 2u64))
+    assert PromiseJobQueue.enqueue(mut q, pj_test_job(.Call, 3u64))
+    assert !PromiseJobQueue.enqueue(mut q, pj_test_job(.Call, 4u64))
+    assert promise_job_queue_pending(q) == 3u64
+    // Same cap guards the live interpreter queue.
+    let ix = Interp.new()
+    let i: u64 = 0u64
+    while i < PROMISE_MAX_JOBS {
+        ix.jobs.push(Microtask {
+            on_ok: Value.Undefined, on_err: Value.Undefined,
+            value: Value.Undefined, rejected: false, child: 0u64,
+            finally_cb: Value.Undefined,
+        })
+        i += 1u64
+    }
+    ix.queue_microtask_value(Value.Builtin(.Print))
+    assert ix.jobs.len() == PROMISE_MAX_JOBS
+    assert ix.promise_microtasks_pending() == PROMISE_MAX_JOBS
+}
+
+test "then reaction ordering" {
+    let r = run("print('sync'); Promise.resolve(1).then(function (v) { print('then ' + v); return v + 1 }).then(function (v) { print('next ' + v) })")
+    assert r.error is .None
+    assert r.printed.len() == 3u64
+    assert r.printed[0] == "sync"
+    assert r.printed[1] == "then 1"
+    assert r.printed[2] == "next 2"
+    assert r.promise_microtasks_pending() == 0u64
+    // A queued reaction with a user handler projects as .Then; forwarding as .Reaction.
+    let ix = Interp.new()
+    let fn_cb = ix.make_promise_cb(ACT_RESOLVE, Option.None, 0u64, 0u64)
+    ix.promise_schedule_reaction(PromiseReaction {
+        on_ok: fn_cb, on_err: Value.Undefined,
+        child: 1u64, finally_cb: Value.Undefined,
+    }, PROMISE_FULFILLED, Value.Number(1.0))
+    ix.promise_schedule_reaction(PromiseReaction {
+        on_ok: Value.Undefined, on_err: Value.Undefined,
+        child: 2u64, finally_cb: Value.Undefined,
+    }, PROMISE_FULFILLED, Value.Number(2.0))
+    let snap = ix.promise_job_queue()
+    assert snap.jobs.len() == 2u64
+    assert snap.jobs[0].kind == .Then
+    assert snap.jobs[0].seq == 0u64
+    assert snap.jobs[1].kind == .Reaction
+    assert snap.jobs[1].seq == 1u64
+}
+
+test "interp budget cap and drain resume" {
+    let ix = Interp.new()
+    let i: u64 = 1u64
+    while i <= 3u64 {
+        let child = ix.alloc_promise()
+        ix.jobs.push(Microtask {
+            on_ok: Value.Builtin(.Print), on_err: Value.Undefined,
+            value: Value.Number(i.to_f64()), rejected: false,
+            child, finally_cb: Value.Undefined,
+        })
+        i += 1u64
+    }
+    assert ix.drain_jobs_budget(2u64) == 2u64
+    assert ix.promise_microtasks_pending() == 1u64
+    assert ix.printed.len() == 2u64
+    assert ix.printed[0] == "1"
+    assert ix.printed[1] == "2"
+    assert ix.drain_jobs_budget(10u64) == 1u64
+    assert ix.promise_microtasks_pending() == 0u64
+    assert ix.printed[2] == "3"
+    // Double-drain is idempotent.
+    assert ix.drain_jobs_budget(10u64) == 0u64
+    assert ix.drain_jobs_budget(10u64) == 0u64
+    ix.drain_jobs()
+    assert ix.printed.len() == 3u64
+}
+
+test "queue microtask js registration fifo" {
+    let ix = run_promise_jobs_script("print('a'); queueMicrotask(function () { print('b'); queueMicrotask(function () { print('d') }) }); queueMicrotask(function () { print('c') }); print('start')")
+    assert ix.error is .None
+    assert ix.printed.len() == 5u64
+    assert ix.printed[0] == "a"
+    assert ix.printed[1] == "start"
+    assert ix.printed[2] == "b"
+    assert ix.printed[3] == "c"
+    assert ix.printed[4] == "d"
+    assert ix.promise_microtasks_pending() == 0u64
+    assert ix.drain_jobs_budget(10u64) == 0u64
+    // Non-callable argument throws TypeError (ECMA-262 §27.1.1.3).
+    let bad = run_promise_jobs_script("var msg = ''; try { queueMicrotask(42) } catch (e) { msg = e.name } print(msg)")
+    assert bad.error is .None
+    assert bad.printed[0] == "TypeError"
+}
+
+test "unhandled vs handled marking" {
+    let q = promise_rejection_queue_new()
+    promise_note_rejection(mut q, 7u64, Value.Str("boom"))
+    promise_note_rejection(mut q, 7u64, Value.Str("ignored"))
+    promise_note_rejection(mut q, 8u64, Value.Str("late"))
+    assert q.entries.len() == 2u64
+    let first = promise_take_unhandled(mut q)
+    assert first.len() == 2u64
+    assert first[0].id == 1u64
+    assert first[0].promise == 7u64
+    assert !first[0].handled
+    assert promise_take_unhandled(mut q).len() == 0u64
+    assert promise_mark_handled(mut q, 7u64)
+    assert !promise_mark_handled(mut q, 7u64)
+    let handled = promise_take_handled(mut q)
+    assert handled.len() == 1u64
+    assert promise_unhandled_summary(handled[0].reason.clone()) == "boom"
+    assert promise_take_handled(mut q).len() == 0u64
+    // Handled before reporting: neither unhandledrejection nor rejectionhandled.
+    promise_note_rejection(mut q, 9u64, Value.Str("early"))
+    assert !promise_mark_handled(mut q, 9u64)
+    assert promise_take_unhandled(mut q).len() == 0u64
+    assert promise_take_handled(mut q).len() == 0u64
+}
+
+test "rejectionhandled after late catch" {
+    let ix = run("var p = Promise.reject('bad')")
+    let events = ix.promise_take_unhandled_events()
+    assert events.len() == 1u64
+    assert events[0].event_type == "unhandledrejection"
+    assert events[0].summary == "bad"
+    let promise_h = events[0].promise
+    assert promise_h > 0u64
+    assert ix.promise_take_unhandled_events().len() == 0u64
+    // Late catch on the same promise produces rejectionhandled.
+    let thrown = ix.run_source("p.catch(function (e) { print(e) })")
+    assert thrown is .None
+    assert ix.printed[0] == "bad"
+    let late = ix.promise_take_handled_events()
+    assert late.len() == 1u64
+    assert late[0].event_type == "rejectionhandled"
+    assert late[0].promise == promise_h
+    assert late[0].summary == "bad"
+    assert ix.promise_take_handled_events().len() == 0u64
+}
+
+test "handled before checkpoint emits no events" {
+    let ix = run("Promise.reject('early').catch(function (e) { print(e) })")
+    assert ix.printed[0] == "early"
+    assert ix.promise_take_unhandled_events().len() == 0u64
+    assert ix.promise_take_handled_events().len() == 0u64
+}
+
+test "unhandled rejection summary never invokes getters" {
+    let ix = run("var o = {}; Object.defineProperty(o, 'toString', { get: function () { throw 'getter ran' } }); Promise.reject(o)")
+    assert ix.error is .None
+    let events = ix.promise_take_unhandled_events()
+    assert events.len() == 1u64
+    assert events[0].summary == "[object Object]"
+    assert promise_unhandled_summary(Value.Str("short")) == "short"
+    assert promise_unhandled_summary(Value.Bool(false)) == "false"
+    assert promise_unhandled_summary(Value.Undefined) == "undefined"
+    let long: str = ""
+    let i: u64 = 0u64
+    while i < 200u64 {
+        long.push("x")
+        i += 1u64
+    }
+    assert promise_unhandled_summary(Value.Str(long)) == "<reason omitted: too long>"
+}

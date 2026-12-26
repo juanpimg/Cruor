@@ -187,6 +187,9 @@ caché/cookies/frames, usa los probes `--cache-probe` y `--frame-probe` de
   placeholder por la ruta local del wrapper):
   `BLOOD_CC="${BLOOD_CC:-/ruta/al/clang-wrap}" tools/blood1 build`.
 - **Almacenes bajo `/home`** (`~/.cache/blood`), nunca en `/tmp` (tmpfs de RAM).
-- **Subagentes**: siempre `opencode-go/beam-contributor`; el orquestador
-  verifica `session_v2.model` (`providerID`/`id`) de cada sesión hija.
+- **Subagentes**: preferido `opencode-go/beam-contributor`; si hay rate-limit,
+  fallback aprobado `opencode-go/hy4-flash` (Hy4.1 Flash). El orquestador
+  verifica `session_v2.model` de cada sesión hija:
+  `{"providerID":"opencode-go","id":"beam-contributor"}` o
+  `{"providerID":"opencode-go","id":"hy4-flash"}`.
 

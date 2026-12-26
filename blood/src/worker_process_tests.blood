@@ -1,0 +1,139 @@
+namespace cruor
+
+// Pure unit tests for WP P0.7d (per-document worker spawn/IPC validation and
+// encoding). No FFI or host capability is required; the C backend is verified
+// separately by the orchestrator's probe.
+
+test "worker_has_nul detects embedded NUL bytes" {
+    assert !worker_has_nul("/bin/cruor")
+    assert worker_has_nul("/bin\0/cruor")
+    assert worker_has_nul("\0")
+    assert !worker_has_nul("")
+}
+
+test "worker_path_ok requires an absolute, NUL-free path within the C cap" {
+    assert worker_path_ok("/bin/cruor")
+    assert worker_path_ok("/home/jp/Escritorio/Proyectos/Cruor/blood/cruor")
+    assert !worker_path_ok("")
+    assert !worker_path_ok("cruor")
+    assert !worker_path_ok("./cruor")
+    assert !worker_path_ok("/bin\0/cruor")
+    // "/a" * 2047 = 4094 bytes (fits); * 2048 = 4096 bytes (exceeds 4095).
+    assert worker_path_ok(std.text.repeat("/a", 2047u64))
+    assert !worker_path_ok(std.text.repeat("/a", 2048u64))
+}
+
+test "worker_argv_ok requires argv[0] and bounds count and packed size" {
+    assert worker_argv_ok(["/bin/cruor"])
+    assert worker_argv_ok(["/bin/cruor", "--worker", ""])
+    assert !worker_argv_ok([])
+    assert !worker_argv_ok([""])
+    assert !worker_argv_ok(["/bin/cruor", "bad\0arg"])
+    assert !worker_argv_ok(["/bin\0/cruor"])
+    assert !worker_argv_ok([std.text.repeat("a", 70000)])
+    let many: Vec<str> = []
+    for _ in 0..WORKER_MAX_ARGS + 1u64 {
+        many.push("x".clone())
+    }
+    assert many.len() == 257u64
+    assert !worker_argv_ok(many)
+    let exact: Vec<str> = []
+    for _ in 0..WORKER_MAX_ARGS {
+        exact.push("x".clone())
+    }
+    assert worker_argv_ok(exact)
+}
+
+test "worker_env_ok validates NAME=VALUE pairs and caps" {
+    assert worker_env_ok([])
+    assert worker_env_ok([("PATH", "/usr/bin"), ("HOME", "/home/jp")])
+    assert worker_env_ok([("  PATH  ", "/usr/bin")])
+    assert !worker_env_ok([("", "/usr/bin")])
+    assert !worker_env_ok([("   ", "/usr/bin")])
+    assert !worker_env_ok([("PA=TH", "/usr/bin")])
+    assert !worker_env_ok([("PATH\0X", "/usr/bin")])
+    assert !worker_env_ok([("PATH", "/bin\0evil")])
+    assert !worker_env_ok([("PATH", std.text.repeat("a", 70000))])
+    let many: Vec<(str, str)> = []
+    for _ in 0..WORKER_MAX_ENV + 1u64 {
+        many.push(("K", "V"))
+    }
+    assert !worker_env_ok(many)
+}
+
+test "worker_encode_cstr_list writes NUL separators and a double-NUL terminator" {
+    let empty: Vec<u8> = []
+    let e = worker_encode_cstr_list([], mut empty)
+    assert e == [0u8]
+    assert worker_cstr_list_len([]) == 1u64
+
+    let buf: Vec<u8> = []
+    let out = worker_encode_cstr_list(["/bin/cruor", "--worker"], mut buf)
+    // "/bin/cruor" (10) + NUL + "--worker" (8) + NUL + terminator NUL.
+    assert out.len() == 21u64
+    assert worker_cstr_list_len(["/bin/cruor", "--worker"]) == 21u64
+    assert out[10u64] == 0u8
+    assert out[19u64] == 0u8
+    assert out[20u64] == 0u8
+    assert out[0u64] == 47u8
+    assert out[11u64] == 45u8
+}
+
+test "worker_encode_env encodes trimmed names and matches its byte counter" {
+    let empty: Vec<u8> = []
+    assert worker_encode_env([]) == [0u8]
+    assert worker_env_bytes([]) == 1u64
+
+    let env: Vec<(str, str)> = [("  PATH  ", "/usr/bin"), ("HOME", "/home/jp")]
+    let buf = worker_encode_env(env.clone())
+    assert worker_env_bytes(env) == buf.len()
+    // "PATH=/usr/bin" (13) + NUL + "HOME=/home/jp" (13) + NUL + final NUL.
+    assert buf.len() == 29u64
+    assert buf[0u64] == 80u8
+    assert buf[13u64] == 0u8
+    assert buf[27u64] == 0u8
+    assert buf[28u64] == 0u8
+}
+
+test "worker_spawn_plan_ok combines exe, argv and env validation" {
+    assert worker_spawn_plan_ok("/bin/cruor", ["/bin/cruor", "render"], [("PATH", "/usr/bin")])
+    assert !worker_spawn_plan_ok("cruor", ["cruor"], [])
+    assert !worker_spawn_plan_ok("/bin/cruor", [], [])
+    assert !worker_spawn_plan_ok("/bin/cruor", ["/bin/cruor\0"], [])
+    assert !worker_spawn_plan_ok("/bin/cruor", ["/bin/cruor"], [("BAD=NAME", "1")])
+}
+
+test "worker_msg_len_ok and worker_timeout_ok enforce the C bounds" {
+    assert worker_msg_len_ok(0i64)
+    assert worker_msg_len_ok(WORKER_MAX_MSG)
+    assert !worker_msg_len_ok(-1i64)
+    assert !worker_msg_len_ok(WORKER_MAX_MSG + 1i64)
+    assert worker_timeout_ok(0i64)
+    assert worker_timeout_ok(5000i64)
+    assert !worker_timeout_ok(-1i64)
+}
+
+test "worker_wait_status decodes alive, exit, signal and error codes" {
+    assert worker_wait_status(WORKER_OK) == WorkerWait.Alive
+    assert worker_wait_status(WORKER_ERR_INVALID) == WorkerWait.Err(WORKER_ERR_INVALID)
+    assert worker_wait_status(WORKER_ERR_UNSUPPORTED) == WorkerWait.Err(WORKER_ERR_UNSUPPORTED)
+    match (worker_wait_status(1i64)) {
+        WorkerWait.Exited(code) => assert code == 0u64,
+        _ => assert false,
+    }
+    match (worker_wait_status(256i64)) {
+        WorkerWait.Exited(code) => assert code == 255u64,
+        _ => assert false,
+    }
+    match (worker_wait_status(WORKER_WAIT_SIGNAL_BASE + 9i64)) {
+        WorkerWait.Signaled(sig) => assert sig == 9u64,
+        _ => assert false,
+    }
+}
+
+test "worker_handle exposes the parent fd and child pid" {
+    let h = WorkerHandle { fd: 7i32, pid: 4242i64 }
+    assert h.fd() == 7i32
+    assert h.pid() == 4242i64
+    assert WORKER_CHILD_FD == 3i32
+}

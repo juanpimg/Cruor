@@ -1,0 +1,300 @@
+namespace cruor
+
+// Tests for event_loop_host.blood (host adapter + virtual clock).
+
+test "ms to ns conversion" {
+    assert loop_host_now_ns(0u64) == 0u64
+    assert loop_host_now_ns(1u64) == 1_000_000u64
+    assert loop_host_now_ns(2u64) == 2_000_000u64
+    assert loop_host_now_ns(10u64) == 10_000_000u64
+    // Saturates instead of wrapping on huge inputs.
+    assert loop_host_now_ns(std.u64.MAX) == std.u64.MAX
+}
+
+test "new host empty" {
+    let h = loop_host_new()
+    assert h.host_now_ms == 0u64
+    assert h.callbacks.len() == 0u64
+    assert h.sched.alarms.len() == 0u64
+    assert h.sched.now_ns == 0u64
+}
+
+test "set timer returns id and maps" {
+    let h = loop_host_new()
+    let id = loop_host_set_timer(mut h, 10u64, 0u64)
+    assert id != 0u64
+    assert h.callbacks.len() == 1u64
+    let mapped = h.callbacks[0].clone()
+    assert mapped.0 == id
+    assert js.Value.strict_eq(mapped.1, js.Value.Undefined)
+    assert h.sched.alarms.len() == 1u64
+}
+
+test "set timer uses host now" {
+    let h = loop_host_new()
+    h.host_now_ms = 5u64
+    let id = loop_host_set_timer(mut h, 2u64, 0u64)
+    assert id != 0u64
+    // due at 7 ms => 7_000_000 ns
+    let found: u64 = 0u64
+    for a in h.sched.alarms {
+        if a.id == id { found = a.due_ns }
+    }
+    assert found == 7_000_000u64
+}
+
+test "bind callback and unbound default" {
+    let h = loop_host_new()
+    let id = loop_host_set_timer(mut h, 3u64, 0u64)
+    let cb = loop_host_callback(h.clone(), id)
+    assert js.Value.strict_eq(cb, js.Value.Undefined)
+    assert loop_host_bind_callback(mut h, id, js.Value.Str("tick"))
+    assert !loop_host_bind_callback(mut h, 0u64, js.Value.Str("none"))
+    assert !loop_host_bind_callback(mut h, 999u64, js.Value.Str("none"))
+    let due = loop_host_advance(mut h, 3u64)
+    assert due.len() == 1u64
+    let pair = due[0].clone()
+    assert pair.0 == id
+    assert js.Value.strict_eq(pair.1, js.Value.Str("tick"))
+}
+
+test "clear idempotence" {
+    let h = loop_host_new()
+    let id = loop_host_set_timer(mut h, 5u64, 0u64)
+    assert loop_host_clear_timer(mut h, id)
+    assert !loop_host_clear_timer(mut h, id)
+    assert h.callbacks.len() == 0u64
+}
+
+test "clear unknown returns false" {
+    let h = loop_host_new()
+    assert !loop_host_clear_timer(mut h, 999u64)
+}
+
+test "due ordering ties" {
+    let h = loop_host_new()
+    let a = loop_host_set_timer(mut h, 5u64, 0u64)
+    let b = loop_host_set_timer(mut h, 5u64, 0u64)
+    let _ = loop_host_bind_callback(mut h, a, js.Value.Str("a"))
+    let _ = loop_host_bind_callback(mut h, b, js.Value.Str("b"))
+    let due = loop_host_advance(mut h, 10u64)
+    assert due.len() == 2u64
+    let first = due[0].clone()
+    let second = due[1].clone()
+    assert first.0 == a
+    assert second.0 == b
+    assert js.Value.strict_eq(first.1, js.Value.Str("a"))
+    assert js.Value.strict_eq(second.1, js.Value.Str("b"))
+}
+
+test "due ordering by due time then registration" {
+    let h = loop_host_new()
+    let late = loop_host_set_timer(mut h, 9u64, 0u64)
+    let early = loop_host_set_timer(mut h, 2u64, 0u64)
+    let same = loop_host_set_timer(mut h, 2u64, 0u64)
+    let due = loop_host_advance(mut h, 20u64)
+    assert due.len() == 3u64
+    let p0 = due[0].clone()
+    let p1 = due[1].clone()
+    let p2 = due[2].clone()
+    assert p0.0 == early
+    assert p1.0 == same
+    assert p2.0 == late
+}
+
+test "take_due removes one-shot mapping" {
+    let h = loop_host_new()
+    let id = loop_host_set_timer(mut h, 1u64, 0u64)
+    let due = loop_host_advance(mut h, 5u64)
+    assert due.len() == 1u64
+    let pair = due[0].clone()
+    assert pair.0 == id
+    assert h.callbacks.len() == 0u64
+}
+
+test "host interval reschedules" {
+    let h = loop_host_new()
+    let id = loop_host_set_timer(mut h, 5u64, 5u64)
+    let due1 = loop_host_advance(mut h, 10u64)
+    assert due1.len() == 1u64
+    let first = due1[0].clone()
+    assert first.0 == id
+    assert h.callbacks.len() == 1u64
+    let due2 = loop_host_advance(mut h, 20u64)
+    assert due2.len() == 1u64
+    let second = due2[0].clone()
+    assert second.0 == id
+}
+
+test "host interval skips missed to future" {
+    let h = loop_host_new()
+    let id = loop_host_set_timer(mut h, 1u64, 2u64)
+    let _ = loop_host_advance(mut h, 100u64)
+    let found: bool = false
+    for p in h.callbacks {
+        if p.0 == id { found = true }
+    }
+    assert found
+}
+
+test "cancelled not due" {
+    let h = loop_host_new()
+    let id = loop_host_set_timer(mut h, 1u64, 0u64)
+    assert loop_host_clear_timer(mut h, id)
+    let due = loop_host_advance(mut h, 5u64)
+    assert due.len() == 0u64
+}
+
+test "next timeout computation" {
+    let h = loop_host_new()
+    let _ = loop_host_set_timer(mut h, 10u64, 0u64)
+    assert loop_host_next_timeout_ms(h.clone()) == .Some(10u64)
+    let _ = loop_host_advance(mut h, 3u64)
+    assert loop_host_next_timeout_ms(h) == .Some(7u64)
+}
+
+test "next timeout none when empty" {
+    let h = loop_host_new()
+    assert loop_host_next_timeout_ms(h) == .None
+}
+
+test "next timeout clamps to now" {
+    let h = loop_host_new()
+    let _ = loop_host_set_timer(mut h, 0u64, 0u64)
+    h.host_now_ms = 5u64
+    loop_advance_to(mut h.sched, loop_host_now_ns(5u64))
+    assert loop_host_next_timeout_ms(h) == .Some(0u64)
+}
+
+test "sub-ms wake floors to whole milliseconds" {
+    // shortcut: host granularity is whole ms; a 1.5 ms alarm reports 1 ms and
+    // fires on the 2 ms step.
+    let h = loop_host_new()
+    h.sched.alarms.push(LoopAlarm {
+        id: 7u64, due_ns: 1_500_000u64, interval_ns: 0u64, rank: 7u64, cancelled: false,
+    })
+    h.sched.next_id = 8u64
+    h.callbacks.push((7u64, js.Value.Str("sub")))
+    assert loop_host_next_timeout_ms(h.clone()) == .Some(1u64)
+    let due = loop_host_run_until(mut h, 3u64, 10u64)
+    assert h.host_now_ms == 3u64
+    assert due.len() == 1u64
+    let pair = due[0].clone()
+    assert pair.0 == 7u64
+    assert js.Value.strict_eq(pair.1, js.Value.Str("sub"))
+}
+
+test "run_until reaches target" {
+    let h = loop_host_new()
+    let _ = loop_host_set_timer(mut h, 1u64, 1u64)
+    let due = loop_host_run_until(mut h, 5u64, 100u64)
+    assert h.host_now_ms == 5u64
+    assert due.len() == 5u64
+}
+
+test "run_until max_steps cap" {
+    let h = loop_host_new()
+    let _ = loop_host_set_timer(mut h, 1u64, 1u64)
+    let due = loop_host_run_until(mut h, 10u64, 2u64)
+    assert h.host_now_ms == 2u64
+    assert due.len() == 2u64
+}
+
+test "run_until fires zero-delay timer" {
+    let h = loop_host_new()
+    let id = loop_host_set_timer(mut h, 0u64, 0u64)
+    let due = loop_host_run_until(mut h, 3u64, 10u64)
+    assert h.host_now_ms == 3u64
+    assert due.len() == 1u64
+    let pair = due[0].clone()
+    assert pair.0 == id
+}
+
+test "run_until no timers jumps to target" {
+    let h = loop_host_new()
+    let due = loop_host_run_until(mut h, 7u64, 10u64)
+    assert h.host_now_ms == 7u64
+    assert due.len() == 0u64
+}
+
+test "run_until max_steps zero does not advance" {
+    let h = loop_host_new()
+    let _ = loop_host_set_timer(mut h, 1u64, 1u64)
+    let due = loop_host_run_until(mut h, 10u64, 0u64)
+    assert h.host_now_ms == 0u64
+    assert due.len() == 0u64
+}
+
+test "microtask budget" {
+    let h = loop_host_new()
+    let i: u64 = 0u64
+    while i < LOOP_MICRO_BUDGET + 5u64 {
+        loop_queue_microtask(mut h.sched, i, i)
+        i += 1u64
+    }
+    let drained = loop_host_drain_microtasks(mut h)
+    assert drained == LOOP_MICRO_BUDGET
+    assert h.sched.micro.len() == 5u64
+}
+
+test "advance drains microtasks" {
+    let h = loop_host_new()
+    let _ = loop_host_set_timer(mut h, 1u64, 0u64)
+    loop_queue_microtask(mut h.sched, 42u64, 7u64)
+    let due = loop_host_advance(mut h, 5u64)
+    assert due.len() == 1u64
+    assert h.sched.micro.len() == 0u64
+}
+
+test "deterministic replay" {
+    let a = loop_host_new()
+    let b = loop_host_new()
+    let _ = loop_host_set_timer(mut a, 3u64, 2u64)
+    let _ = loop_host_set_timer(mut b, 3u64, 2u64)
+    let da = loop_host_advance(mut a, 10u64)
+    let db = loop_host_advance(mut b, 10u64)
+    assert a.host_now_ms == b.host_now_ms
+    assert da.len() == db.len()
+    assert a.callbacks.len() == b.callbacks.len()
+    assert loop_host_next_timeout_ms(a) == loop_host_next_timeout_ms(b)
+}
+
+test "bridge empty queue" {
+    let q = js.TimerQueue.new()
+    let h = q.to_loop_host(0u64)
+    assert h.callbacks.len() == 0u64
+    assert h.host_now_ms == 0u64
+}
+
+test "bridge carries callbacks and relative due times" {
+    let q = js.TimerQueue.new()
+    let (q, _id_a) = js.timer_set(q, js.Value.Str("a"), 10u64, false, 50u64)
+    let (q, _id_b) = js.timer_set(q, js.Value.Str("b"), 20u64, true, 50u64)
+    let h = q.to_loop_host(50u64)
+    assert h.host_now_ms == 50u64
+    assert h.callbacks.len() == 2u64
+    assert loop_host_next_timeout_ms(h.clone()) == .Some(10u64)
+    let due1 = loop_host_advance(mut h, 60u64)
+    assert due1.len() == 1u64
+    let first = due1[0].clone()
+    assert js.Value.strict_eq(first.1, js.Value.Str("a"))
+    assert loop_host_next_timeout_ms(h.clone()) == .Some(10u64)
+    let due2 = loop_host_advance(mut h, 70u64)
+    assert due2.len() == 1u64
+    let second = due2[0].clone()
+    assert js.Value.strict_eq(second.1, js.Value.Str("b"))
+    assert loop_host_next_timeout_ms(h) == .Some(20u64)
+}
+
+test "associated wrappers" {
+    let h = loop_host_new()
+    let id = LoopHost.loop_host_set_timer(mut h, 10u64, 0u64)
+    assert id != 0u64
+    assert LoopHost.loop_host_bind_callback(mut h, id, js.Value.Str("w"))
+    assert LoopHost.loop_host_next_timeout_ms(h.clone()) == .Some(10u64)
+    assert LoopHost.loop_host_clear_timer(mut h, id)
+    assert LoopHost.loop_host_next_timeout_ms(h.clone()) == .None
+    let due = LoopHost.loop_host_run_until(mut h, 20u64, 5u64)
+    assert due.len() == 0u64
+    assert LoopHost.loop_host_advance(mut h, 20u64).len() == 0u64
+}

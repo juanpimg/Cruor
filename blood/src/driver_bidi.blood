@@ -1,0 +1,328 @@
+namespace cruor
+
+// Pure WebDriver BiDi subset protocol model/router. Transport-agnostic:
+// commands arrive as one JSON object per line and leave as one JSON object per
+// line. Clean-room from the W3C WebDriver BiDi spec (session, browsingContext,
+// script, input) plus RFC 8259 JSON via jsonparse.blood and agent_json_quote.
+// Types, envelope and result builders live in driver_bidi_types.blood.
+// No IO, no sockets, no host binding: the engine is plugged in later through
+// BidiDriverState placeholders (contexts, PNG bytes/base64, eval result).
+//
+// shortcut: script.evaluate returns the RemoteValue directly instead of the
+// spec's {type:"success",value} / exceptionDetails envelope; subir con
+// EvaluateResult completo cuando el motor JS real esté cableado.
+// shortcut: input.performActions valida la forma de `actions` pero no ejecuta
+// pasos de teclado/puntero; subir con el ejecutor de acciones en P1.8b.
+// shortcut: session.subscribe solo registra nombres de eventos sin emitir
+// notificaciones; subir con el bus de eventos del session daemon.
+// shortcut: captureScreenshot usa el PNG estático de state (o un 1x1 PNG por
+// defecto), no el raster del frame; subir con captura del frame renderizado.
+// shortcut: session.new devuelve un conjunto fijo de capabilities y el tree es
+// plano (sin children ni parent); subir con capabilities/topo reales al
+// conectar el daemon y la arena de contextos.
+
+/// Handles one BiDi command line, mutating `state` in place. Returns the
+/// serialized response, or Option.None for a notification (no `id` member).
+pub fn bidi_dispatch(request_json: str, mut state: BidiDriverState) -> Option<str> {
+    let req = match bidi_parse_request(request_json.clone()) {
+        .Ok(r) => r,
+        .Err(msg) => {
+            let resp = bidi_err(Option.None, "invalid argument", msg)
+            return Option.Some(bidi_serialize_response(resp))
+        }
+    }
+    if req.id.is_none() { return Option.None }
+    let id = match req.id { .Some(n) => n, .None => 0i64 }
+    let method = req.method.clone()
+    let params = req.params.clone()
+    if method == "" {
+        let resp = bidi_invalid(id, "missing method")
+        return Option.Some(bidi_serialize_response(resp))
+    }
+    if !bidi_is_obj(params.clone()) {
+        let resp = bidi_invalid(id, "params must be an object")
+        return Option.Some(bidi_serialize_response(resp))
+    }
+
+    // session.status (W3C BiDi §session.status)
+    if method == "session.status" {
+        let resp = bidi_ok(id, "{\"ready\":true,\"message\":\"\"}")
+        return Option.Some(bidi_serialize_response(resp))
+    }
+
+    // session.new (W3C BiDi §session.new)
+    if method == "session.new" {
+        match json_get(params.clone(), "capabilities") {
+            .Some(v) => {
+                if !bidi_is_obj(v.clone()) {
+                    let resp = bidi_invalid(id, "capabilities must be an object")
+                    return Option.Some(bidi_serialize_response(resp))
+                }
+            }
+            .None => {},
+        }
+        state.session_counter += 1
+        let sid = "session-".clone()
+        sid.push(bidi_u64_str(state.session_counter))
+        state.session_id = sid.clone()
+        state.session_created = true
+        state.context_counter = 0
+        state.contexts = []
+        state.current_context = ""
+        state.context_counter += 1
+        let ctx_id = "context-".clone()
+        ctx_id.push(bidi_u64_str(state.context_counter))
+        state.contexts.push(BidiContext { id: ctx_id.clone(), url: "about:blank", title: "" })
+        state.current_context = ctx_id
+        let caps = "{\"acceptInsecureCerts\":false,\"browserName\":\"cruor\",\"browserVersion\":\"0.1.0\",\"platformName\":\"linux\"}"
+        let result = "{\"sessionId\":${agent_json_quote(state.session_id.clone())},\"capabilities\":${caps}}"
+        let resp = bidi_ok(id, result)
+        return Option.Some(bidi_serialize_response(resp))
+    }
+
+    // session.subscribe (minimal event name registry)
+    if method == "session.subscribe" {
+        let events = match json_get(params.clone(), "events") {
+            .Some(JsonVal.Arr(items)) => items,
+            .Some(_) => {
+                let resp = bidi_invalid(id, "events must be an array of strings")
+                return Option.Some(bidi_serialize_response(resp))
+            }
+            .None => {
+                let resp = bidi_invalid(id, "missing events")
+                return Option.Some(bidi_serialize_response(resp))
+            }
+        }
+        for it in events {
+            match json_str(it.clone()) {
+                .Some(ev) => {
+                    let found = false
+                    for s in state.subscriptions.clone() {
+                        if s == ev { found = true }
+                    }
+                    if !found { state.subscriptions.push(ev) }
+                }
+                .None => {
+                    let resp = bidi_invalid(id, "events must be an array of strings")
+                    return Option.Some(bidi_serialize_response(resp))
+                }
+            }
+        }
+        let resp = bidi_ok(id, "{}")
+        return Option.Some(bidi_serialize_response(resp))
+    }
+
+    // browsingContext.getTree (W3C BiDi §browsingContext.getTree)
+    if method == "browsingContext.getTree" {
+        let resp = bidi_ok(id, bidi_tree_result(state.clone()))
+        return Option.Some(bidi_serialize_response(resp))
+    }
+
+    // browsingContext.create (W3C BiDi §browsingContext.create)
+    if method == "browsingContext.create" {
+        match bidi_json_str_field(params.clone(), "type") {
+            .Some(t) => {
+                if t != "tab" && t != "window" {
+                    let resp = bidi_invalid(id, "invalid type")
+                    return Option.Some(bidi_serialize_response(resp))
+                }
+            }
+            .None => {},
+        }
+        state.context_counter += 1
+        let ctx_id = "context-".clone()
+        ctx_id.push(bidi_u64_str(state.context_counter))
+        state.contexts.push(BidiContext { id: ctx_id.clone(), url: "about:blank", title: "" })
+        if state.current_context == "" { state.current_context = ctx_id.clone() }
+        let result = "{\"context\":${agent_json_quote(ctx_id)}}"
+        let resp = bidi_ok(id, result)
+        return Option.Some(bidi_serialize_response(resp))
+    }
+
+    // browsingContext.navigate (W3C BiDi §browsingContext.navigate)
+    if method == "browsingContext.navigate" {
+        let ctx_id = match bidi_json_str_field(params.clone(), "context") {
+            .Some(s) => s,
+            .None => {
+                let resp = bidi_invalid(id, "missing context")
+                return Option.Some(bidi_serialize_response(resp))
+            }
+        }
+        let url = match bidi_json_str_field(params.clone(), "url") {
+            .Some(s) => s,
+            .None => {
+                let resp = bidi_invalid(id, "missing url")
+                return Option.Some(bidi_serialize_response(resp))
+            }
+        }
+        match bidi_json_str_field(params.clone(), "wait") {
+            .Some(w) => {
+                if w != "none" && w != "interactive" && w != "complete" {
+                    let resp = bidi_invalid(id, "invalid wait")
+                    return Option.Some(bidi_serialize_response(resp))
+                }
+            }
+            .None => {},
+        }
+        let idx = match bidi_find_context(state.clone(), ctx_id.clone()) {
+            .Some(i) => i,
+            .None => {
+                let resp = bidi_no_such_frame(id, ctx_id)
+                return Option.Some(bidi_serialize_response(resp))
+            }
+        }
+        let c = state.contexts[idx].clone()
+        c.url = url.clone()
+        state.contexts[idx] = c
+        let result = "{\"url\":${agent_json_quote(url)}}"
+        let resp = bidi_ok(id, result)
+        return Option.Some(bidi_serialize_response(resp))
+    }
+
+    // browsingContext.captureScreenshot (W3C BiDi §captureScreenshot)
+    if method == "browsingContext.captureScreenshot" {
+        let ctx_id = match bidi_json_str_field(params.clone(), "context") {
+            .Some(s) => s,
+            .None => {
+                let resp = bidi_invalid(id, "missing context")
+                return Option.Some(bidi_serialize_response(resp))
+            }
+        }
+        match bidi_json_str_field(params.clone(), "origin") {
+            .Some(o) => {
+                if o != "viewport" && o != "document" {
+                    let resp = bidi_invalid(id, "invalid origin")
+                    return Option.Some(bidi_serialize_response(resp))
+                }
+            }
+            .None => {},
+        }
+        if bidi_find_context(state.clone(), ctx_id.clone()).is_none() {
+            let resp = bidi_no_such_frame(id, ctx_id)
+            return Option.Some(bidi_serialize_response(resp))
+        }
+        let data = bidi_screenshot_data(state.clone(), params)
+        let result = "{\"data\":${agent_json_quote(data)}}"
+        let resp = bidi_ok(id, result)
+        return Option.Some(bidi_serialize_response(resp))
+    }
+
+    // browsingContext.close (W3C BiDi §browsingContext.close)
+    if method == "browsingContext.close" {
+        let ctx_id = match bidi_json_str_field(params.clone(), "context") {
+            .Some(s) => s,
+            .None => {
+                let resp = bidi_invalid(id, "missing context")
+                return Option.Some(bidi_serialize_response(resp))
+            }
+        }
+        let idx = match bidi_find_context(state.clone(), ctx_id.clone()) {
+            .Some(i) => i,
+            .None => {
+                let resp = bidi_no_such_frame(id, ctx_id)
+                return Option.Some(bidi_serialize_response(resp))
+            }
+        }
+        bidi_remove_context(mut state, idx)
+        if state.current_context == ctx_id {
+            if state.contexts.len() > 0 {
+                state.current_context = state.contexts[0].id.clone()
+            } else {
+                state.current_context = ""
+            }
+        }
+        let resp = bidi_ok(id, "{}")
+        return Option.Some(bidi_serialize_response(resp))
+    }
+
+    // script.evaluate (W3C BiDi §script.evaluate)
+    if method == "script.evaluate" {
+        let expression = match bidi_json_str_field(params.clone(), "expression") {
+            .Some(s) => s,
+            .None => {
+                let resp = bidi_invalid(id, "missing expression")
+                return Option.Some(bidi_serialize_response(resp))
+            }
+        }
+        match json_get(params.clone(), "awaitPromise") {
+            .Some(JsonVal.Bool(_)) => {},
+            .Some(_) => {
+                let resp = bidi_invalid(id, "invalid awaitPromise")
+                return Option.Some(bidi_serialize_response(resp))
+            }
+            .None => {},
+        }
+        let target = match json_get(params.clone(), "target") {
+            .Some(v) => v,
+            .None => {
+                let resp = bidi_invalid(id, "missing target")
+                return Option.Some(bidi_serialize_response(resp))
+            }
+        }
+        if !bidi_is_obj(target.clone()) {
+            let resp = bidi_invalid(id, "target must be an object")
+            return Option.Some(bidi_serialize_response(resp))
+        }
+        let ctx_id = match bidi_json_str_field(target, "context") {
+            .Some(s) => s,
+            .None => {
+                let resp = bidi_invalid(id, "missing context")
+                return Option.Some(bidi_serialize_response(resp))
+            }
+        }
+        if bidi_find_context(state.clone(), ctx_id.clone()).is_none() {
+            let resp = bidi_no_such_frame(id, ctx_id)
+            return Option.Some(bidi_serialize_response(resp))
+        }
+        let rtype = state.eval_type.clone()
+        let rvalue = state.eval_value.clone()
+        let rexc = state.eval_exception.clone()
+        if rtype == "" {
+            let (t, v, e) = bidi_eval_minimal(expression.clone())
+            rtype = t
+            rvalue = v
+            rexc = e
+        }
+        let result = bidi_eval_result(rtype, rvalue, rexc, expression)
+        let resp = bidi_ok(id, result)
+        return Option.Some(bidi_serialize_response(resp))
+    }
+
+    // input.performActions (W3C BiDi §input.performActions)
+    if method == "input.performActions" {
+        let ctx_id = match bidi_json_str_field(params.clone(), "context") {
+            .Some(s) => s,
+            .None => {
+                let resp = bidi_invalid(id, "missing context")
+                return Option.Some(bidi_serialize_response(resp))
+            }
+        }
+        let actions = match json_get(params.clone(), "actions") {
+            .Some(JsonVal.Arr(items)) => items,
+            .Some(_) => {
+                let resp = bidi_invalid(id, "actions must be an array")
+                return Option.Some(bidi_serialize_response(resp))
+            }
+            .None => {
+                let resp = bidi_invalid(id, "missing actions")
+                return Option.Some(bidi_serialize_response(resp))
+            }
+        }
+        for a in actions {
+            if !bidi_is_obj(a.clone()) {
+                let resp = bidi_invalid(id, "actions must be objects")
+                return Option.Some(bidi_serialize_response(resp))
+            }
+        }
+        if bidi_find_context(state.clone(), ctx_id.clone()).is_none() {
+            let resp = bidi_no_such_frame(id, ctx_id)
+            return Option.Some(bidi_serialize_response(resp))
+        }
+        let resp = bidi_ok(id, "{}")
+        return Option.Some(bidi_serialize_response(resp))
+    }
+
+    // Out-of-scope methods fail explicitly (P1.8 acceptance).
+    let resp = bidi_unsupported(id)
+    Option.Some(bidi_serialize_response(resp))
+}

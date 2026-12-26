@@ -1,0 +1,330 @@
+namespace cruor
+
+// Pure/deterministic tests for the WebDriver BiDi subset
+// (driver_bidi.blood + driver_bidi_types.blood). No IO, sockets or host state.
+// No helper returns state: callers own a local `BidiDriverState` and pass it
+// by `mut` so mutations stay in the caller's frame.
+
+fn bidi_resp(line: str, mut st: BidiDriverState) -> str {
+    let resp = bidi_dispatch(line.clone(), mut st)
+    match resp { .Some(s) => s, .None => "" }
+}
+
+fn bidi_field(resp: str, key: str) -> Option<JsonVal> {
+    match json_parse(resp.clone()) {
+        .Some(v) => json_get(v, key.clone()),
+        .None => Option.None,
+    }
+}
+
+fn bidi_error(resp: str) -> str {
+    match bidi_field(resp.clone(), "error") {
+        .Some(JsonVal.Str(s)) => s,
+        _ => "",
+    }
+}
+
+test "BiDi session.status returns ready" {
+    let st = BidiDriverState.new()
+    let r = bidi_resp("{\"id\":1,\"method\":\"session.status\",\"params\":{}}", mut st)
+    assert r == "{\"id\":1,\"result\":{\"ready\":true,\"message\":\"\"}}"
+}
+
+test "BiDi session.new returns sessionId and capabilities" {
+    let st = BidiDriverState.new()
+    let r = bidi_resp("{\"id\":1,\"method\":\"session.new\",\"params\":{}}", mut st)
+    match bidi_field(r, "result") {
+        .Some(res) => {
+            match json_get(res.clone(), "sessionId") {
+                .Some(JsonVal.Str(sid)) => assert sid == "session-1",
+                _ => assert false,
+            }
+            match json_get(res.clone(), "capabilities") {
+                .Some(caps) => {
+                    match json_get(caps.clone(), "browserName") {
+                        .Some(JsonVal.Str(n)) => assert n == "cruor",
+                        _ => assert false,
+                    }
+                    match json_get(caps, "acceptInsecureCerts") {
+                        .Some(JsonVal.Bool(b)) => assert !b,
+                        _ => assert false,
+                    }
+                }
+                _ => assert false,
+            }
+            assert json_get(res, "ready").is_none()
+        }
+        _ => assert false,
+    }
+    assert st.session_created
+    assert st.session_id == "session-1"
+    assert st.contexts.len() == 1
+    assert st.contexts[0].id == "context-1"
+    assert st.contexts[0].url == "about:blank"
+    assert st.current_context == "context-1"
+    assert r.contains("\"browserVersion\":\"0.1.0\"")
+    assert r.contains("\"platformName\":\"linux\"")
+}
+
+test "BiDi session.new increments counter and resets contexts" {
+    let st = BidiDriverState.new()
+    let _ = bidi_resp("{\"id\":1,\"method\":\"session.new\",\"params\":{}}", mut st)
+    let _ = bidi_resp("{\"id\":30,\"method\":\"browsingContext.create\",\"params\":{\"type\":\"tab\"}}", mut st)
+    assert st.contexts.len() == 2
+    let r = bidi_resp("{\"id\":31,\"method\":\"session.new\",\"params\":{}}", mut st)
+    assert r.contains("\"sessionId\":\"session-2\"")
+    assert st.session_counter == 2
+    assert st.contexts.len() == 1
+    assert st.current_context == "context-1"
+}
+
+test "BiDi unknown method returns unsupported command" {
+    let st = BidiDriverState.new()
+    let r = bidi_resp("{\"id\":2,\"method\":\"nope.method\",\"params\":{}}", mut st)
+    assert r == "{\"id\":2,\"error\":\"unsupported command\",\"message\":\"unsupported command\"}"
+    assert bidi_field(r, "result").is_none()
+}
+
+test "BiDi invalid params return invalid argument" {
+    let st = BidiDriverState.new()
+    let _ = bidi_resp("{\"id\":1,\"method\":\"session.new\",\"params\":{}}", mut st)
+    let r1 = bidi_resp("{\"id\":3,\"method\":\"browsingContext.navigate\",\"params\":{\"context\":\"context-1\"}}", mut st)
+    assert r1 == "{\"id\":3,\"error\":\"invalid argument\",\"message\":\"missing url\"}"
+    let r2 = bidi_resp("{\"id\":4,\"method\":\"browsingContext.navigate\",\"params\":{\"context\":\"context-1\",\"url\":\"https://x\",\"wait\":\"later\"}}", mut st)
+    assert r2 == "{\"id\":4,\"error\":\"invalid argument\",\"message\":\"invalid wait\"}"
+    let r3 = bidi_resp("{\"id\":5,\"method\":\"script.evaluate\",\"params\":{\"target\":{\"context\":\"context-1\"}}}", mut st)
+    assert bidi_error(r3) == "invalid argument"
+    let r4 = bidi_resp("{\"id\":6,\"method\":\"session.status\",\"params\":7}", mut st)
+    assert r4 == "{\"id\":6,\"error\":\"invalid argument\",\"message\":\"params must be an object\"}"
+    let r5 = bidi_resp("{\"id\":7,\"params\":{}}", mut st)
+    assert r5 == "{\"id\":7,\"error\":\"invalid argument\",\"message\":\"missing method\"}"
+    let r6 = bidi_resp("{\"id\":\"abc\",\"method\":\"session.status\"}", mut st)
+    assert r6 == "{\"id\":null,\"error\":\"invalid argument\",\"message\":\"invalid id\"}"
+}
+
+test "BiDi navigate getTree close" {
+    let st = BidiDriverState.new()
+    let _ = bidi_resp("{\"id\":1,\"method\":\"session.new\",\"params\":{}}", mut st)
+    let nav = bidi_resp("{\"id\":4,\"method\":\"browsingContext.navigate\",\"params\":{\"context\":\"context-1\",\"url\":\"https://example.com\",\"wait\":\"complete\"}}", mut st)
+    assert nav == "{\"id\":4,\"result\":{\"url\":\"https://example.com\"}}"
+    assert st.contexts[0].url == "https://example.com"
+    let tree = bidi_resp("{\"id\":5,\"method\":\"browsingContext.getTree\",\"params\":{}}", mut st)
+    assert tree.contains("\"url\":\"https://example.com\"")
+    let close = bidi_resp("{\"id\":6,\"method\":\"browsingContext.close\",\"params\":{\"context\":\"context-1\"}}", mut st)
+    assert close == "{\"id\":6,\"result\":{}}"
+    assert st.current_context == ""
+    let tree2 = bidi_resp("{\"id\":7,\"method\":\"browsingContext.getTree\",\"params\":{}}", mut st)
+    assert tree2 == "{\"id\":7,\"result\":{\"contexts\":[]}}"
+}
+
+test "BiDi getTree reports every context with id url and title" {
+    let st = BidiDriverState.new()
+    let _ = bidi_resp("{\"id\":1,\"method\":\"session.new\",\"params\":{}}", mut st)
+    let _ = bidi_resp("{\"id\":40,\"method\":\"browsingContext.create\",\"params\":{\"type\":\"window\"}}", mut st)
+    let _ = bidi_resp("{\"id\":41,\"method\":\"browsingContext.navigate\",\"params\":{\"context\":\"context-2\",\"url\":\"https://a.test\"}}", mut st)
+    let r = bidi_resp("{\"id\":42,\"method\":\"browsingContext.getTree\",\"params\":{}}", mut st)
+    match bidi_field(r, "result") {
+        .Some(res) => match json_get(res, "contexts") {
+            .Some(JsonVal.Arr(items)) => {
+                assert items.len() == 2
+                match json_get(items[0].clone(), "context") {
+                    .Some(JsonVal.Str(s)) => assert s == "context-1",
+                    _ => assert false,
+                }
+                match json_get(items[1].clone(), "url") {
+                    .Some(JsonVal.Str(s)) => assert s == "https://a.test",
+                    _ => assert false,
+                }
+                assert json_get(items[1].clone(), "title").is_some()
+            }
+            _ => assert false,
+        },
+        _ => assert false,
+    }
+}
+
+test "BiDi no such frame for unknown context" {
+    let st = BidiDriverState.new()
+    let _ = bidi_resp("{\"id\":1,\"method\":\"session.new\",\"params\":{}}", mut st)
+    let r1 = bidi_resp("{\"id\":8,\"method\":\"browsingContext.navigate\",\"params\":{\"context\":\"missing\",\"url\":\"https://x\"}}", mut st)
+    assert r1 == "{\"id\":8,\"error\":\"no such frame\",\"message\":\"no such frame: missing\"}"
+    let r2 = bidi_resp("{\"id\":9,\"method\":\"browsingContext.captureScreenshot\",\"params\":{\"context\":\"missing\"}}", mut st)
+    assert bidi_error(r2) == "no such frame"
+    let r3 = bidi_resp("{\"id\":10,\"method\":\"browsingContext.close\",\"params\":{\"context\":\"missing\"}}", mut st)
+    assert bidi_error(r3) == "no such frame"
+    let r4 = bidi_resp("{\"id\":11,\"method\":\"script.evaluate\",\"params\":{\"expression\":\"1\",\"target\":{\"context\":\"missing\"}}}", mut st)
+    assert bidi_error(r4) == "no such frame"
+    let r5 = bidi_resp("{\"id\":12,\"method\":\"input.performActions\",\"params\":{\"context\":\"missing\",\"actions\":[]}}", mut st)
+    assert bidi_error(r5) == "no such frame"
+}
+
+test "BiDi captureScreenshot encodes provided state png bytes as base64" {
+    let st = BidiDriverState.new()
+    let _ = bidi_resp("{\"id\":1,\"method\":\"session.new\",\"params\":{}}", mut st)
+    st.png_bytes = [0x89, 0x50, 0x4E, 0x47]
+    let r = bidi_resp("{\"id\":9,\"method\":\"browsingContext.captureScreenshot\",\"params\":{\"context\":\"context-1\"}}", mut st)
+    assert r == "{\"id\":9,\"result\":{\"data\":\"iVBORw==\"}}"
+    assert st.png_bytes.len() == 4
+}
+
+test "BiDi captureScreenshot uses state base64 or 1x1 PNG default" {
+    let st = BidiDriverState.new()
+    let _ = bidi_resp("{\"id\":1,\"method\":\"session.new\",\"params\":{}}", mut st)
+    st.png_base64 = "AAAA"
+    let r1 = bidi_resp("{\"id\":10,\"method\":\"browsingContext.captureScreenshot\",\"params\":{\"context\":\"context-1\"}}", mut st)
+    assert r1 == "{\"id\":10,\"result\":{\"data\":\"AAAA\"}}"
+
+    let st2 = BidiDriverState.new()
+    let _ = bidi_resp("{\"id\":1,\"method\":\"session.new\",\"params\":{}}", mut st2)
+    let r2 = bidi_resp("{\"id\":11,\"method\":\"browsingContext.captureScreenshot\",\"params\":{\"context\":\"context-1\",\"origin\":\"viewport\",\"data\":\"BBBB\"}}", mut st2)
+    assert r2 == "{\"id\":11,\"result\":{\"data\":\"BBBB\"}}"
+    let r3 = bidi_resp("{\"id\":12,\"method\":\"browsingContext.captureScreenshot\",\"params\":{\"context\":\"context-1\",\"origin\":\"bogus\"}}", mut st2)
+    assert r3 == "{\"id\":12,\"error\":\"invalid argument\",\"message\":\"invalid origin\"}"
+
+    let st3 = BidiDriverState.new()
+    let _ = bidi_resp("{\"id\":1,\"method\":\"session.new\",\"params\":{}}", mut st3)
+    let r4 = bidi_resp("{\"id\":13,\"method\":\"browsingContext.captureScreenshot\",\"params\":{\"context\":\"context-1\"}}", mut st3)
+    assert r4 == "{\"id\":13,\"result\":{\"data\":\"${BIDI_DEFAULT_PNG_B64}\"}}"
+    assert BIDI_DEFAULT_PNG_B64.starts_with("iVBORw0KGgo")
+}
+
+test "BiDi script.evaluate placeholder types" {
+    let st = BidiDriverState.new()
+    let _ = bidi_resp("{\"id\":1,\"method\":\"session.new\",\"params\":{}}", mut st)
+    st.eval_type = "string"
+    st.eval_value = "hello \"quoted\""
+    let r1 = bidi_resp("{\"id\":11,\"method\":\"script.evaluate\",\"params\":{\"expression\":\"x\",\"awaitPromise\":false,\"target\":{\"context\":\"context-1\"}}}", mut st)
+    assert r1 == "{\"id\":11,\"result\":{\"type\":\"string\",\"value\":\"hello \\\"quoted\\\"\"}}"
+
+    st.eval_type = "number"
+    st.eval_value = "42"
+    let r2 = bidi_resp("{\"id\":12,\"method\":\"script.evaluate\",\"params\":{\"expression\":\"x\",\"target\":{\"context\":\"context-1\"}}}", mut st)
+    assert r2 == "{\"id\":12,\"result\":{\"type\":\"number\",\"value\":42}}"
+
+    st.eval_value = "3.5"
+    let r3 = bidi_resp("{\"id\":13,\"method\":\"script.evaluate\",\"params\":{\"expression\":\"x\",\"target\":{\"context\":\"context-1\"}}}", mut st)
+    assert r3 == "{\"id\":13,\"result\":{\"type\":\"number\",\"value\":3.5}}"
+
+    st.eval_type = "boolean"
+    st.eval_value = "true"
+    let r4 = bidi_resp("{\"id\":14,\"method\":\"script.evaluate\",\"params\":{\"expression\":\"x\",\"target\":{\"context\":\"context-1\"}}}", mut st)
+    assert r4 == "{\"id\":14,\"result\":{\"type\":\"boolean\",\"value\":true}}"
+
+    st.eval_value = "false"
+    let r5 = bidi_resp("{\"id\":15,\"method\":\"script.evaluate\",\"params\":{\"expression\":\"x\",\"target\":{\"context\":\"context-1\"}}}", mut st)
+    assert r5 == "{\"id\":15,\"result\":{\"type\":\"boolean\",\"value\":false}}"
+
+    st.eval_type = "undefined"
+    let r6 = bidi_resp("{\"id\":16,\"method\":\"script.evaluate\",\"params\":{\"expression\":\"x\",\"target\":{\"context\":\"context-1\"}}}", mut st)
+    assert r6 == "{\"id\":16,\"result\":{\"type\":\"undefined\"}}"
+
+    st.eval_type = "exception"
+    st.eval_exception = "boom"
+    let r7 = bidi_resp("{\"id\":17,\"method\":\"script.evaluate\",\"params\":{\"expression\":\"x\",\"target\":{\"context\":\"context-1\"}}}", mut st)
+    assert r7 == "{\"id\":17,\"result\":{\"type\":\"exception\",\"text\":\"boom\"}}"
+}
+
+test "BiDi script.evaluate minimal fallback" {
+    let st = BidiDriverState.new()
+    let _ = bidi_resp("{\"id\":1,\"method\":\"session.new\",\"params\":{}}", mut st)
+    let r1 = bidi_resp("{\"id\":15,\"method\":\"script.evaluate\",\"params\":{\"expression\":\"42\",\"target\":{\"context\":\"context-1\"}}}", mut st)
+    assert r1 == "{\"id\":15,\"result\":{\"type\":\"number\",\"value\":42}}"
+    let r2 = bidi_resp("{\"id\":16,\"method\":\"script.evaluate\",\"params\":{\"expression\":\"true\",\"target\":{\"context\":\"context-1\"}}}", mut st)
+    assert r2 == "{\"id\":16,\"result\":{\"type\":\"boolean\",\"value\":true}}"
+    let r3 = bidi_resp("{\"id\":17,\"method\":\"script.evaluate\",\"params\":{\"expression\":\"undefined\",\"target\":{\"context\":\"context-1\"}}}", mut st)
+    assert r3 == "{\"id\":17,\"result\":{\"type\":\"undefined\"}}"
+    let r4 = bidi_resp("{\"id\":18,\"method\":\"script.evaluate\",\"params\":{\"expression\":\"throw boom\",\"target\":{\"context\":\"context-1\"}}}", mut st)
+    assert r4 == "{\"id\":18,\"result\":{\"type\":\"exception\",\"text\":\"throw boom\"}}"
+    let r5 = bidi_resp("{\"id\":19,\"method\":\"script.evaluate\",\"params\":{\"expression\":\"\\\"hi\\\"\",\"target\":{\"context\":\"context-1\"}}}", mut st)
+    assert r5 == "{\"id\":19,\"result\":{\"type\":\"string\",\"value\":\"hi\"}}"
+    let r6 = bidi_resp("{\"id\":20,\"method\":\"script.evaluate\",\"params\":{\"expression\":\"1\",\"awaitPromise\":\"no\",\"target\":{\"context\":\"context-1\"}}}", mut st)
+    assert r6 == "{\"id\":20,\"error\":\"invalid argument\",\"message\":\"invalid awaitPromise\"}"
+}
+
+test "BiDi no id is a notification and arbitrary ids are echoed" {
+    let st = BidiDriverState.new()
+    let r = bidi_resp("{\"method\":\"session.status\",\"params\":{}}", mut st)
+    assert r == ""
+    assert !st.session_created
+    let r2 = bidi_resp("{\"id\":4242,\"method\":\"session.status\"}", mut st)
+    assert r2 == "{\"id\":4242,\"result\":{\"ready\":true,\"message\":\"\"}}"
+    match bidi_field(r2, "id") {
+        .Some(JsonVal.Num(n)) => assert n == 4242.0,
+        _ => assert false,
+    }
+}
+
+test "BiDi malformed JSON returns invalid argument with null id" {
+    let st = BidiDriverState.new()
+    let r1 = bidi_resp("{bad", mut st)
+    assert r1 == "{\"id\":null,\"error\":\"invalid argument\",\"message\":\"malformed JSON\"}"
+    let r2 = bidi_resp("{\"id\":1,\"method\":\"session.status\"} trailing", mut st)
+    assert r2 == "{\"id\":null,\"error\":\"invalid argument\",\"message\":\"malformed JSON\"}"
+    let r3 = bidi_resp("[1,2]", mut st)
+    assert r3 == "{\"id\":null,\"error\":\"invalid argument\",\"message\":\"request must be an object\"}"
+}
+
+test "BiDi serialization is deterministic and parses as JSON" {
+    let st = BidiDriverState.new()
+    let r1 = bidi_resp("{\"id\":20,\"method\":\"session.status\",\"params\":{}}", mut st)
+    let r2 = bidi_resp("{\"id\":20,\"method\":\"session.status\",\"params\":{}}", mut st)
+    assert r1 == r2
+    assert r1.contains("\"ready\":true,\"message\":\"\"")
+    let e1 = bidi_resp("{\"id\":21,\"method\":\"nope.method\"}", mut st)
+    let e2 = bidi_resp("{\"id\":21,\"method\":\"nope.method\"}", mut st)
+    assert e1 == e2
+    assert bidi_field(e1, "jsonrpc").is_none()
+    assert bidi_error(e1) == "unsupported command"
+}
+
+test "BiDi input.performActions validates shape" {
+    let st = BidiDriverState.new()
+    let _ = bidi_resp("{\"id\":1,\"method\":\"session.new\",\"params\":{}}", mut st)
+    let r1 = bidi_resp("{\"id\":21,\"method\":\"input.performActions\",\"params\":{\"context\":\"context-1\",\"actions\":[]}}", mut st)
+    assert r1 == "{\"id\":21,\"result\":{}}"
+    let r2 = bidi_resp("{\"id\":22,\"method\":\"input.performActions\",\"params\":{\"context\":\"context-1\",\"actions\":[{\"type\":\"key\",\"id\":\"k\",\"actions\":[]}]}}", mut st)
+    assert r2 == "{\"id\":22,\"result\":{}}"
+    let r3 = bidi_resp("{\"id\":23,\"method\":\"input.performActions\",\"params\":{\"context\":\"context-1\",\"actions\":\"nope\"}}", mut st)
+    assert r3 == "{\"id\":23,\"error\":\"invalid argument\",\"message\":\"actions must be an array\"}"
+    let r4 = bidi_resp("{\"id\":24,\"method\":\"input.performActions\",\"params\":{\"context\":\"context-1\",\"actions\":[7]}}", mut st)
+    assert r4 == "{\"id\":24,\"error\":\"invalid argument\",\"message\":\"actions must be objects\"}"
+}
+
+test "BiDi create context and subscribe registry" {
+    let st = BidiDriverState.new()
+    let _ = bidi_resp("{\"id\":1,\"method\":\"session.new\",\"params\":{}}", mut st)
+    let r1 = bidi_resp("{\"id\":22,\"method\":\"browsingContext.create\",\"params\":{\"type\":\"tab\"}}", mut st)
+    assert r1 == "{\"id\":22,\"result\":{\"context\":\"context-2\"}}"
+    assert st.contexts.len() == 2
+    let bad = bidi_resp("{\"id\":23,\"method\":\"browsingContext.create\",\"params\":{\"type\":\"iframe\"}}", mut st)
+    assert bad == "{\"id\":23,\"error\":\"invalid argument\",\"message\":\"invalid type\"}"
+    let r2 = bidi_resp("{\"id\":24,\"method\":\"session.subscribe\",\"params\":{\"events\":[\"browsingContext.load\",\"browsingContext.load\"]}}", mut st)
+    assert r2 == "{\"id\":24,\"result\":{}}"
+    assert st.subscriptions.len() == 1
+    assert st.subscriptions[0] == "browsingContext.load"
+    let bad2 = bidi_resp("{\"id\":25,\"method\":\"session.subscribe\",\"params\":{}}", mut st)
+    assert bad2 == "{\"id\":25,\"error\":\"invalid argument\",\"message\":\"missing events\"}"
+}
+
+test "BiDi request parser and response serializer" {
+    match bidi_parse_request("{\"id\":7,\"method\":\"session.status\",\"params\":{\"a\":1}}") {
+        .Ok(req) => {
+            assert req.id == .Some(7i64)
+            assert req.method == "session.status"
+            assert bidi_is_obj(req.params)
+        }
+        .Err(_) => assert false,
+    }
+    match bidi_parse_request("{\"method\":\"session.status\"}") {
+        .Ok(req) => assert req.id.is_none(),
+        .Err(_) => assert false,
+    }
+    match bidi_parse_request("{bad") {
+        .Ok(_) => assert false,
+        .Err(msg) => assert msg == "malformed JSON",
+    }
+    let err = bidi_serialize_response(bidi_err(Option.Some(9i64), "no such frame", "bad \"frame\""))
+    assert err == "{\"id\":9,\"error\":\"no such frame\",\"message\":\"bad \\\"frame\\\"\"}"
+    let ok = bidi_serialize_response(bidi_ok(9i64, "{}"))
+    assert ok == "{\"id\":9,\"result\":{}}"
+}

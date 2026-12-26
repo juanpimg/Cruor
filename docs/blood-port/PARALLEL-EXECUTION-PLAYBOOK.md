@@ -36,20 +36,21 @@
    refactor en verde. El orquestador solo arregla errores mecánicos triviales
    (`let mut`, `move`, `mut` en call-site, imports); todo lo demás vuelve al
    subagente dueño.
-8. **Modelo fijo de subagentes:** todos los subagentes usan
-   `opencode-go/beam-contributor` (sin excepción). El orquestador verifica el
-   modelo real de cada sesión hija en `session_v2.model` antes de integrar
-   (`providerID=opencode-go`, `id=beam-contributor`). Un subagente con otro
-   modelo se descarta y se relanza.
+8. **Modelo de subagentes:** preferido `opencode-go/beam-contributor`; con
+   rate-limit, fallback aprobado `opencode-go/hy4-flash` (Hy4.1 Flash). El
+   orquestador verifica `session_v2.model` antes de integrar: debe ser
+   `{"providerID":"opencode-go","id":"beam-contributor"}` o
+   `{"providerID":"opencode-go","id":"hy4-flash"}`. Otro modelo se descarta y
+   se relanza.
 
 ## 1. Roles
 
 | Rol | Quién | Puede editar | Puede compilar/ejecutar | Responsabilidad |
 |---|---|---|---|---|
 | **Orquestador (CEO)** | sesión principal | nada (solo parches mecánicos triviales y docs de estado) | sí, `tools/blood1` en serie | repartir, fijar propiedad, integrar, compilar, verificar, commit/push, reportar |
-| **Implementador** | subagente `hy4-flash` | solo sus archivos asignados | nunca | tests + implementación + `// shortcut:` + reporte con archivos/líneas/limitaciones |
-| **Integrador** | subagente `hy4-flash` (1 por ronda) | lista corta de hotspots asignada | nunca | hooks de una línea, wiring, resolver tipos entre streams |
-| **Revisor** | subagente `hy4-flash` solo lectura | ninguno | nunca | auditar contra la puerta de aceptación y `AGENTS.md`; hallazgos con `file:line` |
+| **Implementador** | subagente (§0.8) | solo sus archivos asignados | nunca | tests + implementación + `// shortcut:` + reporte con archivos/líneas/limitaciones |
+| **Integrador** | subagente (§0.8, 1 por ronda) | lista corta de hotspots asignada | nunca | hooks de una línea, wiring, resolver tipos entre streams |
+| **Revisor** | subagente (§0.8, solo lectura) | ninguno | nunca | auditar contra la puerta de aceptación y `AGENTS.md`; hallazgos con `file:line` |
 | **Fixer** | mismo subagente dueño (follow-up) | sus archivos | nunca | corregir errores de `check`/`test` reportados textualmente |
 
 ## 2. Ronda y pipeline (dos carriles)

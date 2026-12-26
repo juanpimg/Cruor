@@ -1,0 +1,281 @@
+namespace cruor
+
+// Types, JSON envelope and result builders for the WebDriver BiDi subset
+// (driver_bidi.blood). Clean-room from the W3C WebDriver BiDi spec and RFC 8259
+// JSON via jsonparse.blood and agent_json_quote. No IO and no global state.
+
+pub const BIDI_DEFAULT_PNG_B64: str = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+X2XcAAAAASUVORK5CYII="
+
+pub struct BidiContext {
+    pub id: str,
+    pub url: str,
+    pub title: str,
+}
+
+// One parsed incoming command (or notification when id is Option.None).
+pub struct BidiRequest {
+    pub id: Option<i64>,
+    pub method: str,
+    pub params: JsonVal,
+}
+
+// One WebDriver BiDi response. Errors use `{id,error,message}`, NOT JSON-RPC 2.0.
+pub struct BidiResponse {
+    pub id: Option<i64>,
+    pub result: str,
+    pub error: str,
+    pub message: str,
+}
+
+pub struct BidiDriverState {
+    pub session_counter: u64,
+    pub session_id: str,
+    pub session_created: bool,
+    pub context_counter: u64,
+    pub contexts: Vec<BidiContext>,
+    pub current_context: str,
+    pub png_bytes: [u8],
+    pub png_base64: str,
+    pub eval_type: str,
+    pub eval_value: str,
+    pub eval_exception: str,
+    pub subscriptions: Vec<str>,
+}
+
+pub fn BidiDriverState.new() -> BidiDriverState {
+    BidiDriverState {
+        session_counter: 0,
+        session_id: "",
+        session_created: false,
+        context_counter: 0,
+        contexts: [],
+        current_context: "",
+        png_bytes: [],
+        png_base64: "",
+        eval_type: "",
+        eval_value: "",
+        eval_exception: "",
+        subscriptions: [],
+    }
+}
+
+// ---------- JSON helpers ----------
+
+fn bidi_is_obj(v: JsonVal) -> bool {
+    match v { .Obj(_) => true, _ => false }
+}
+
+fn bidi_i64_str(n: i64) -> str {
+    let out = ""
+    std.text.push_i64(mut out, n)
+    out
+}
+
+fn bidi_u64_str(n: u64) -> str {
+    let out = ""
+    std.text.push_u64(mut out, n)
+    out
+}
+
+fn bidi_json_i64(v: JsonVal) -> Option<i64> {
+    match v {
+        .Num(n) => {
+            if std.f64.is_nan(n) || std.f64.is_infinite(n) { return Option.None }
+            if n != std.f64.trunc(n) { return Option.None }
+            Option.Some(n.to_i64())
+        }
+        _ => Option.None,
+    }
+}
+
+fn bidi_json_str_field(params: JsonVal, key: str) -> Option<str> {
+    match json_get(params.clone(), key.clone()) {
+        .Some(v) => json_str(v),
+        .None => Option.None,
+    }
+}
+
+// Integral numbers below 2^53 print without ".0"; non-finite, unparseable or
+// failing placeholder numbers coerce to 0 so the response is always valid JSON.
+fn bidi_num_json(s: str) -> str {
+    let parsed: Option<f64> = try { Option.Some(std.num.parse_f64(s.clone())?) } catch { _ => Option.None }
+    match parsed {
+        .Some(n) => {
+            if std.f64.is_nan(n) || std.f64.is_infinite(n) { return "0" }
+            if n == std.f64.trunc(n) && std.f64.abs(n) <= 9_007_199_254_740_992.0 {
+                let out = ""
+                std.text.push_i64(mut out, n.to_i64())
+                out
+            } else { std.text.show(n) }
+        }
+        .None => "0",
+    }
+}
+
+fn bidi_bool_json(s: str) -> str {
+    let t = s.trim().clone()
+    if t == "true" || t == "1" { "true" } else { "false" }
+}
+
+fn bidi_eval_minimal(expr: str) -> (str, str, str) {
+    let t = expr.trim().clone()
+    if t == "undefined" { return ("undefined", "", "") }
+    if t == "null" { return ("null", "", "") }
+    if t == "true" || t == "false" { return ("boolean", t.clone(), "") }
+    if t.starts_with("\"") && t.ends_with("\"") && t.len() >= 2 {
+        return ("string", t[1..t.len() - 1].clone(), "")
+    }
+    if t.starts_with("throw") { return ("exception", "", t.clone()) }
+    let parsed: Option<f64> = try { Option.Some(std.num.parse_f64(t.clone())?) } catch { _ => Option.None }
+    match parsed {
+        .Some(n) => {
+            if !std.f64.is_nan(n) && !std.f64.is_infinite(n) {
+                return ("number", t.clone(), "")
+            }
+        }
+        .None => {},
+    }
+    ("string", t.clone(), "")
+}
+
+// ---------- envelope ----------
+
+/// Parses one NDJSON command/notification line into BidiRequest.
+/// Err carries the BiDi error message for malformed JSON, non-object requests,
+/// or a non-integral id. Missing/non-string method is reported as method == "".
+pub fn bidi_parse_request(line: str) -> Result<BidiRequest, str> {
+    let parsed = match json_parse(line.clone()) {
+        .Some(v) => v,
+        .None => return Result.Err("malformed JSON"),
+    }
+    if !bidi_is_obj(parsed.clone()) {
+        return Result.Err("request must be an object")
+    }
+    let id: Option<i64> = match json_get(parsed.clone(), "id") {
+        .Some(v) => match bidi_json_i64(v) {
+            .Some(n) => Option.Some(n),
+            .None => return Result.Err("invalid id"),
+        },
+        .None => Option.None,
+    }
+    let method = match json_get(parsed.clone(), "method") {
+        .Some(v) => match json_str(v) { .Some(m) => m, .None => "" },
+        .None => "",
+    }
+    let params = json_get(parsed.clone(), "params") ?? JsonVal.Obj([])
+    Result.Ok(BidiRequest { id, method, params })
+}
+
+/// Deterministic serialization: fixed member order, agent_json_quote strings.
+pub fn bidi_serialize_response(resp: BidiResponse) -> str {
+    let id = match resp.id {
+        .Some(n) => bidi_i64_str(n),
+        .None => "null",
+    }
+    if resp.error != "" {
+        "{\"id\":${id},\"error\":${agent_json_quote(resp.error.clone())},\"message\":${agent_json_quote(resp.message.clone())}}"
+    } else {
+        "{\"id\":${id},\"result\":${resp.result.clone()}}"
+    }
+}
+
+fn bidi_ok(id: i64, result: str) -> BidiResponse {
+    BidiResponse { id: Option.Some(id), result: result.clone(), error: "", message: "" }
+}
+
+fn bidi_err(id: Option<i64>, code: str, message: str) -> BidiResponse {
+    BidiResponse { id, result: "", error: code.clone(), message: message.clone() }
+}
+
+fn bidi_invalid(id: i64, message: str) -> BidiResponse {
+    bidi_err(Option.Some(id), "invalid argument", message.clone())
+}
+
+fn bidi_no_such_frame(id: i64, ctx_id: str) -> BidiResponse {
+    bidi_err(Option.Some(id), "no such frame", "no such frame: ${ctx_id}")
+}
+
+fn bidi_unsupported(id: i64) -> BidiResponse {
+    bidi_err(Option.Some(id), "unsupported command", "unsupported command")
+}
+
+// ---------- state helpers ----------
+
+fn bidi_find_context(state: BidiDriverState, id: str) -> Option<u64> {
+    let i: u64 = 0
+    while i < state.contexts.len() {
+        if state.contexts[i].id == id { return Option.Some(i) }
+        i += 1
+    }
+    Option.None
+}
+
+fn bidi_remove_context(mut state: BidiDriverState, idx: u64) {
+    let out: Vec<BidiContext> = []
+    let n = state.contexts.len()
+    let i: u64 = 0
+    while i < n {
+        if i != idx {
+            let c = BidiContext {
+                id: state.contexts[i].id.clone(),
+                url: state.contexts[i].url.clone(),
+                title: state.contexts[i].title.clone(),
+            }
+            out.push(move c)
+        }
+        i += 1
+    }
+    state.contexts = out
+}
+
+// ---------- result builders ----------
+
+fn bidi_tree_result(state: BidiDriverState) -> str {
+    let out = "{\"contexts\":[".clone()
+    let i: u64 = 0
+    while i < state.contexts.len() {
+        if i > 0 { out.push(",") }
+        let c = state.contexts[i].clone()
+        out.push("{\"context\":")
+        out.push(agent_json_quote(c.id.clone()))
+        out.push(",\"url\":")
+        out.push(agent_json_quote(c.url.clone()))
+        out.push(",\"title\":")
+        out.push(agent_json_quote(c.title.clone()))
+        out.push("}")
+        i += 1
+    }
+    out.push("]}")
+    out
+}
+
+fn bidi_screenshot_data(state: BidiDriverState, params: JsonVal) -> str {
+    if state.png_bytes.len() > 0 { return mcp_base64(state.png_bytes.clone()) }
+    if state.png_base64.len() > 0 { return state.png_base64.clone() }
+    match bidi_json_str_field(params.clone(), "data") {
+        .Some(s) => return s,
+        .None => {},
+    }
+    match bidi_json_str_field(params.clone(), "pngBase64") {
+        .Some(s) => return s,
+        .None => {},
+    }
+    BIDI_DEFAULT_PNG_B64.clone()
+}
+
+fn bidi_eval_result(rtype: str, rvalue: str, rexc: str, expr: str) -> str {
+    if rtype == "exception" {
+        let msg = if rexc == "" { expr.clone() } else { rexc.clone() }
+        return "{\"type\":\"exception\",\"text\":${agent_json_quote(msg.clone())}}"
+    }
+    if rtype == "undefined" || rtype == "null" {
+        return "{\"type\":${agent_json_quote(rtype.clone())}}"
+    }
+    if rtype == "number" {
+        return "{\"type\":\"number\",\"value\":${bidi_num_json(rvalue.clone())}}"
+    }
+    if rtype == "boolean" {
+        return "{\"type\":\"boolean\",\"value\":${bidi_bool_json(rvalue.clone())}}"
+    }
+    "{\"type\":\"string\",\"value\":${agent_json_quote(rvalue.clone())}}"
+}
