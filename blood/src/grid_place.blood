@@ -1,0 +1,190 @@
+namespace cruor
+
+// CSS Grid placement (CSS Grid Layout Level 1 §8.3 / §8.5) with bitset
+// occupancy (Vec<u64>) supporting >64 tracks per axis and sparse/dense modes.
+
+// Reuse GridRequest/GridArea from grid.blood (defined there).
+
+pub const GRID_LAYOUT_MAX_ROWS: u64 = 256
+
+// ---------- bitset occupancy ----------
+
+fn grid_bitset_ensure(mut occ: Vec<u64>, cells: u64) {
+    while occ.len() * 64 < cells {
+        occ.push(0)
+    }
+}
+fn grid_bitset_get(occ: Vec<u64>, idx: u64) -> bool {
+    let w = idx >> 6
+    if w >= occ.len() { return false }
+    let bit: u64 = 1 << (idx & 63)
+    (occ[w] & bit) != 0
+}
+fn grid_bitset_set(mut occ: Vec<u64>, idx: u64) {
+    let w = idx >> 6
+    if w >= occ.len() { return }
+    let bit: u64 = 1 << (idx & 63)
+    occ[w] = occ[w] | bit
+}
+
+fn grid_free_bitset(occ: Vec<u64>, cols: u64, row: u64, col: u64, rs: u64, cs: u64) -> bool {
+    let r: u64 = 0
+    while r < rs {
+        let c: u64 = 0
+        while c < cs {
+            let at = (row + r) * cols + (col + c)
+            if grid_bitset_get(occ, at) { return false }
+            c += 1
+        }
+        r += 1
+    }
+    true
+}
+
+fn grid_occupy_bitset(mut occ: Vec<u64>, cols: u64, rows: u64, a: GridArea) {
+    grid_bitset_ensure(mut occ, rows * cols)
+    let r: u64 = 0
+    while r < a.row_span {
+        let c: u64 = 0
+        while c < a.col_span {
+            let at = (a.row + r) * cols + (a.col + c)
+            grid_bitset_set(mut occ, at)
+            c += 1
+        }
+        r += 1
+    }
+}
+
+// Sparse placement (existing behaviour): row-major auto-placement.
+pub fn grid_place_items_sparse(requests: Vec<GridRequest>, col_count: u64) -> (Vec<GridArea>, u64, u64) {
+    grid_place_items_impl(requests, col_count, false)
+}
+
+// Dense placement: auto items reset to (0,0) search each time.
+pub fn grid_place_items_dense(requests: Vec<GridRequest>, col_count: u64) -> (Vec<GridArea>, u64, u64) {
+    grid_place_items_impl(requests, col_count, true)
+}
+
+// Flow flag selects dense backtracking.
+pub fn grid_place_items_impl(requests: Vec<GridRequest>, col_count: u64, dense: bool) -> (Vec<GridArea>, u64, u64) {
+    let cols_init = if col_count > 0 { col_count } else { 1 }
+    let cols = cols_init
+    let rows: u64 = 1
+    let n = requests.len()
+    let areas: Vec<GridArea> = []
+    let placed: Vec<bool> = []
+    let i: u64 = 0
+    while i < n {
+        let q = requests[i]
+        let cs = if q.col_span > 0 { q.col_span } else { 1 }
+        let rs = if q.row_span > 0 { q.row_span } else { 1 }
+        if q.col_start > 0 { cols = grid_max(cols, q.col_start - 1 + cs) }
+        if q.row_start > 0 { rows = grid_max(rows, q.row_start - 1 + rs) }
+        areas.push(GridArea { row: 0, col: 0, row_span: 1, col_span: 1 })
+        placed.push(false)
+        i += 1
+    }
+    let occ: Vec<u64> = []
+    grid_bitset_ensure(mut occ, rows * cols)
+    // Step 1: both axes fixed.
+    i = 0
+    while i < n {
+        let q = requests[i]
+        if q.col_start > 0 && q.row_start > 0 {
+            let a = GridArea {
+                row: q.row_start - 1,
+                col: q.col_start - 1,
+                row_span: if q.row_span > 0 { q.row_span } else { 1 },
+                col_span: if q.col_span > 0 { q.col_span } else { 1 },
+            }
+            let max_col = if cols > a.col + a.col_span { cols } else { a.col + a.col_span }
+            grid_bitset_ensure(mut occ, (a.row + a.row_span) * max_col)
+            let rr = rows
+            if a.row + a.row_span > rr { rr = a.row + a.row_span }
+            if rr > rows { rows = rr }
+            if a.col + a.col_span > cols { cols = a.col + a.col_span }
+            grid_occupy_bitset(mut occ, cols, rows, a)
+            areas[i] = a
+            placed[i] = true
+        }
+        i += 1
+    }
+    let cursor_row: u64 = 0
+    let cursor_col: u64 = 0
+    i = 0
+    while i < n {
+        if !placed[i] {
+            let q = requests[i]
+            let cs = grid_min(if q.col_span > 0 { q.col_span } else { 1 }, cols)
+            let rs = if q.row_span > 0 { q.row_span } else { 1 }
+            let a = GridArea { row: 0, col: 0, row_span: rs, col_span: cs }
+            let found = false
+            if q.col_start > 0 {
+                a.col = q.col_start - 1
+                let r: u64 = 0
+                while r < GRID_LAYOUT_MAX_ROWS && !found {
+                    grid_bitset_ensure(mut occ, (r + rs) * cols)
+                    if grid_free_bitset(occ, cols, r, a.col, rs, cs) {
+                        a.row = r
+                        found = true
+                    }
+                    r += 1
+                }
+            } else if q.row_start > 0 {
+                let r0 = q.row_start - 1
+                let r = r0
+                while r < GRID_LAYOUT_MAX_ROWS && !found {
+                    let c: u64 = 0
+                    while c + cs <= cols && !found {
+                        grid_bitset_ensure(mut occ, (r + rs) * cols)
+                        if grid_free_bitset(occ, cols, r, c, rs, cs) {
+                            a.row = r
+                            a.col = c
+                            found = true
+                        }
+                        c += 1
+                    }
+                    r += 1
+                }
+            } else {
+                let r: u64 = if dense { 0 } else { cursor_row }
+                let rlimit = if dense { grid_min(rows + rs + 1, GRID_LAYOUT_MAX_ROWS) } else { grid_min(rows + rs + 1, GRID_LAYOUT_MAX_ROWS) }
+                while r < rlimit && !found {
+                    let c: u64 = if (!dense) && r == cursor_row { cursor_col } else { 0 }
+                    while c + cs <= cols && !found {
+                        grid_bitset_ensure(mut occ, (r + rs) * cols)
+                        if grid_free_bitset(occ, cols, r, c, rs, cs) {
+                            a.row = r
+                            a.col = c
+                            found = true
+                        }
+                        c += 1
+                    }
+                    r += 1
+                }
+            }
+            if !found {
+                a.row = grid_min(rows, GRID_LAYOUT_MAX_ROWS - 1)
+                a.col = 0
+            }
+            if a.row + a.row_span > rows { rows = a.row + a.row_span }
+            if a.col + a.col_span > cols { cols = a.col + a.col_span }
+            grid_bitset_ensure(mut occ, rows * cols)
+            grid_occupy_bitset(mut occ, cols, rows, a)
+            areas[i] = a
+            placed[i] = true
+            cursor_row = a.row
+            cursor_col = a.col + cs
+        }
+        i += 1
+    }
+    (areas, cols, rows)
+}
+
+// Bitset-backed implementation with selectable dense mode.
+pub fn grid_place_items_bitset(requests: Vec<GridRequest>, col_count: u64, dense: bool) -> (Vec<GridArea>, u64, u64) {
+    grid_place_items_impl(requests, col_count, dense)
+}
+pub fn grid_place_items_flow(requests: Vec<GridRequest>, col_count: u64, dense: bool) -> (Vec<GridArea>, u64, u64) {
+    grid_place_items_impl(requests, col_count, dense)
+}

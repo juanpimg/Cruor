@@ -1,0 +1,109 @@
+namespace cruor
+
+// Vector font face layer over sfnt tables + glyph_mask rasterizer.
+// Clean-room over OpenType: owns the parsed font bytes and derived metrics,
+// exposes glyph id / advance / outline / cached mask.
+
+pub struct VectorFace {
+    pub bytes: Vec<u8>,
+    pub tables: SfntTables,
+    pub units_per_em: u64,
+    pub ascender: i64,
+    pub descender: i64,
+    pub line_gap: i64,
+    pub num_glyphs: u64,
+    pub cmap: SfntCmap,
+    pub hmtx: SfntHmtx,
+}
+
+const VECTOR_FACE_MAX_BYTES: u64 = 67108864
+
+pub fn vector_face_from_bytes(bytes: [u8]) -> Option<VectorFace> {
+    if bytes.len() == 0 || bytes.len() > VECTOR_FACE_MAX_BYTES { return .None }
+    let tables = match sfnt_parse_directory(bytes) { .Some(t) => t, .None => return .None }
+    if tables.head.length == 0 || tables.hhea.length == 0 || tables.maxp.length == 0
+        || tables.cmap.length == 0 || tables.loca.length == 0 || tables.glyf.length == 0
+        || tables.hmtx.length == 0 { return .None }
+    let head = match sfnt_parse_head(bytes, tables) { .Some(h) => h, .None => return .None }
+    let hhea = match sfnt_parse_hhea(bytes, tables) { .Some(h) => h, .None => return .None }
+    let maxp = match sfnt_parse_maxp(bytes, tables) { .Some(m) => m, .None => return .None }
+    let num_glyphs = maxp.num_glyphs.to_u64()
+    if num_glyphs == 0 { return .None }
+    if hhea.num_hmetrics.to_u64() == 0 || hhea.num_hmetrics.to_u64() > num_glyphs { return .None }
+    let cmap = match sfnt_parse_cmap(bytes, tables) { .Some(c) => c, .None => return .None }
+    let loca = match sfnt_parse_loca(bytes, tables, num_glyphs) { .Some(l) => l, .None => return .None }
+    let last = loca.offsets[loca.offsets.len() - 1]
+    if tables.glyf.offset + last > bytes.len() { return .None }
+    let hmtx = match sfnt_parse_hmtx(bytes, tables) { .Some(h) => h, .None => return .None }
+    .Some(VectorFace {
+        bytes: bytes.to_vec(),
+        tables: tables,
+        units_per_em: head.units_per_em.to_u64(),
+        ascender: hhea.ascender.to_i64(),
+        descender: hhea.descender.to_i64(),
+        line_gap: hhea.line_gap.to_i64(),
+        num_glyphs: num_glyphs,
+        cmap: cmap,
+        hmtx: hmtx,
+    })
+}
+
+pub fn vector_face_glyph_id(face: VectorFace, codepoint: u64) -> Option<u64> {
+    if codepoint > 0xFFFFFFFF { return .None }
+    match sfnt_cmap_lookup(face.cmap, codepoint.to_u32()) {
+        .Some(g) => .Some(g.to_u64()),
+        .None => .None,
+    }
+}
+
+pub fn vector_face_advance_units(face: VectorFace, glyph_id: u64) -> Option<u64> {
+    if glyph_id >= face.num_glyphs { return .None }
+    let advs = face.hmtx.advances
+    if advs.len() == 0 { return .None }
+    let idx = if glyph_id < advs.len() { glyph_id } else { advs.len() - 1 }
+    .Some(advs[idx].to_u64())
+}
+
+pub fn vector_face_outline(face: VectorFace, glyph_id: u64) -> Option<GlyphOutline> {
+    if glyph_id >= face.num_glyphs { return .None }
+    if glyph_id > 65535 { return .None }
+    sfnt_parse_glyph_outline(face.bytes, face.tables, glyph_id.to_u16())
+}
+
+pub fn vector_face_mask(mut cache: GlyphCache, face: VectorFace, glyph_id: u64, size_px: u32, quarter_px: u8, contrast: u8) -> Option<GlyphMask> {
+    if glyph_id >= face.num_glyphs { return .None }
+    if size_px == 0 { return .None }
+    let upem = face.units_per_em
+    if upem == 0 { return .None }
+    let face_id = face.bytes.len()
+    // scale in 1/64 px per font unit (rounded), 1/64 convention.
+    // shortcut: rounding the scale to 1/64 px loses sub-1/64 precision; raise with P2.1f.
+    let scale64 = (size_px.to_u64() * 64 + upem / 2) / upem
+    let ol = match vector_face_outline(face, glyph_id) { .Some(o) => o, .None => return .None }
+    // Scale outline coordinates from font units to pixels.
+    let scaled_points: Vec<GlyphPoint> = []
+    for p in ol.points.clone() {
+        let nx = (p.x.to_f64() * scale64.to_f64() / 64.0).round().to_i16()
+        let ny = (p.y.to_f64() * scale64.to_f64() / 64.0).round().to_i16()
+        scaled_points.push(GlyphPoint { x: nx, y: ny, on_curve: p.on_curve })
+    }
+    let sx_min = (ol.x_min.to_f64() * scale64.to_f64() / 64.0).round().to_i16()
+    let sy_min = (ol.y_min.to_f64() * scale64.to_f64() / 64.0).round().to_i16()
+    let sx_max = (ol.x_max.to_f64() * scale64.to_f64() / 64.0).round().to_i16()
+    let sy_max = (ol.y_max.to_f64() * scale64.to_f64() / 64.0).round().to_i16()
+    let scaled = GlyphOutline {
+        num_contours: ol.num_contours,
+        x_min: sx_min,
+        y_min: sy_min,
+        x_max: sx_max,
+        y_max: sy_max,
+        points: scaled_points,
+        contour_ends: ol.contour_ends.clone(),
+        components: ol.components.clone(),
+        is_composite: ol.is_composite,
+    }
+    // shortcut: composite glyphs are not resolved into their components; treated as empty masks.
+    let key = GlyphKey { face: face_id, glyph: glyph_id, size_px: size_px, quarter_px: quarter_px, contrast: contrast }
+    let mask = cache.get_or_insert(key, scaled)
+    .Some(mask)
+}

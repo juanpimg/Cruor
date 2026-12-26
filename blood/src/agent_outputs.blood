@@ -1,0 +1,171 @@
+namespace cruor
+
+// Agent output helpers: CLI rendering moved from main.blood plus pure
+// extraction/audit output strings for step commands. No new global state.
+
+// ---------- moved CLI rendering helpers ----------
+
+fn render_to_png(in_path: str, out_path: str, width: u64) needs { std.sys.Fs, http.Client } fails { std.sys.IoError, std.Malformed } {
+    let html = std.sys.Fs.read_text(in_path.clone())?
+    let d = parse(html)
+    let base = effective_base(d, in_path.clone())
+    let _ = materialize_remote(d, base.clone())
+    let rules = parse_stylesheet(load_sheet_with_imports(d, base.clone(), Viewport.new(width, 600)))
+    let styles = compute_all_vp(d, rules, Viewport.new(width, 600))
+    let res = load_images_vp(d, base, Viewport.new(width, 600))
+    let tree = layout_res(d, styles, width, move res)
+    let height = Layout.height(tree)
+    let canvas = Canvas.new(width, height)
+    canvas.clear(Color.hex(0xFFFFFF))
+    paint(tree, mut canvas)
+    let png = encode_png(width, height, canvas.view())
+    std.sys.Fs.write(out_path, png)?
+}
+
+fn dump_page_online(path: str) needs { std.sys.Fs, std.sys.Stdio, http.Client } fails { std.sys.IoError, std.Malformed } {
+    let html = std.sys.Fs.read_text(path.clone())?
+    let d = parse(html)
+    let base = effective_base(d, path)
+    let _ = materialize_remote(d, base.clone())
+    dump_dom(d, base)
+}
+
+fn dump_dom(d: Dom, base: str) needs { std.sys.Fs, std.sys.Stdio } {
+    let rules = parse_stylesheet(load_sheet_with_imports(d, base.clone(), Viewport.new(1024, 600)))
+    let styles = compute_all_vp(d, rules, Viewport.new(1024, 600))
+    let res = load_images_vp(d, base, Viewport.new(1024, 600))
+    let tree = layout_res(d, styles, 1024, move res)
+    for i in 0..Layout.box_count(tree) {
+        let kind = if Layout.is_block(tree, i) { "B" } else { "T" }
+        std.sys.Stdio.eprintln("$kind ${Layout.x(tree, i)},${Layout.y(tree, i)} ${Layout.width(tree, i)}x${Layout.height_at(tree, i)} ${Layout.text_at(tree, i)}")
+    }
+}
+
+/// Convenience wrapper kept for tests: paints a local page to a Canvas.
+pub fn render_page(in_path: str, width: u64) -> Canvas needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let html = std.sys.Fs.read_text(in_path.clone())?
+    let d = parse(html)
+    let base = effective_base(d, in_path)
+    let rules = parse_stylesheet(load_sheet_with_imports(d, base.clone(), Viewport.new(width, 600)))
+    let styles = compute_all_vp(d, rules, Viewport.new(width, 600))
+    let res = load_images_vp(d, base, Viewport.new(width, 600))
+    let tree = layout_res(d, styles, width, move res)
+    let height = Layout.height(tree)
+    let canvas = Canvas.new(width, height)
+    canvas.clear(Color.hex(0xFFFFFF))
+    paint(tree, mut canvas)
+    canvas
+}
+
+/// Like `render_page`, but fetches remote subresources into the cache first.
+pub fn render_page_online(in_path: str, width: u64) -> Canvas needs { std.sys.Fs, http.Client } fails { std.sys.IoError, std.Malformed } {
+    let html = std.sys.Fs.read_text(in_path.clone())?
+    let d = parse(html)
+    let base = effective_base(d, in_path)
+    let _ = materialize_remote(d, base.clone())
+    let rules = parse_stylesheet(load_sheet_with_imports(d, base.clone(), Viewport.new(width, 600)))
+    let styles = compute_all_vp(d, rules, Viewport.new(width, 600))
+    let res = load_images_vp(d, base, Viewport.new(width, 600))
+    let tree = layout_res(d, styles, width, move res)
+    let height = Layout.height(tree)
+    let canvas = Canvas.new(width, height)
+    canvas.clear(Color.hex(0xFFFFFF))
+    paint(tree, mut canvas)
+    canvas
+}
+
+// ---------- pure extraction/audit output strings for step commands ----------
+
+pub fn agent_render_links(links: Vec<LinkInfo>) -> str {
+    let out = ""
+    for l in links {
+        if out.len() > 0 { out.push("\n") }
+        out.push("${l.text} -> ${l.resolved}")
+    }
+    out
+}
+
+pub fn agent_render_metadata(m: Metadata) -> str {
+    let out = ""
+    if m.title.len() > 0 { out.push("title: ${m.title}\n") }
+    if m.description.len() > 0 { out.push("description: ${m.description}\n") }
+    if m.canonical.len() > 0 { out.push("canonical: ${m.canonical}\n") }
+    if m.lang.len() > 0 { out.push("lang: ${m.lang}\n") }
+    for pair in m.meta {
+        out.push("${pair.0}: ${pair.1}\n")
+    }
+    if out.len() > 0 && out.ends_with("\n") {
+        out = out[0..out.len() - 1].clone()
+    }
+    out
+}
+
+pub fn agent_audit_output(d: Dom) -> str {
+    let styles = compute_all(d, [])
+    let issues = audit_page(d, styles, 1024)
+    render_audit(issues)
+}
+
+pub fn agent_text_output(d: Dom) -> str {
+    let styles = compute_all(d, [])
+    let opts = ExtractOptions.default()
+    extract_text(d, styles, opts)
+}
+
+pub fn agent_markdown_output(d: Dom) -> str {
+    let styles = compute_all(d, [])
+    extract_markdown(d, styles, ExtractOptions.default())
+}
+
+pub fn agent_links_output(d: Dom) -> str {
+    let links = extract_links(d, "", ExtractOptions.default())
+    agent_render_links(links)
+}
+
+pub fn agent_tables_output(d: Dom) -> str {
+    extract_tables(d)
+}
+
+pub fn agent_metadata_output(d: Dom) -> str {
+    let m = extract_metadata(d)
+    agent_render_metadata(m)
+}
+
+// ---------- CLI audit command ----------
+
+pub fn audit_cli(path: str, allow_private: bool) -> u8
+    needs { std.sys.Fs, std.sys.Stdio, http.Client } fails { std.sys.IoError } {
+    let html: str = ""
+    if is_navigable_url(path.clone()) {
+        let (page, _jar, _hops) = fetch_page_with_cookie_and_jar_policy(path.clone(), "", CookieJar.new(), 0, allow_private)
+        if page.error.len() > 0 {
+            std.sys.Stdio.eprintln("audit: ${page.error}")
+            return 1u8
+        }
+        html = page.html
+    } else {
+        let text = try { std.sys.Fs.read_text(path.clone())? } catch {
+            std.sys.IoError { .. } => {
+                std.sys.Stdio.eprintln("audit: could not read ${path}")
+                return 1u8
+            }
+            std.Malformed { .. } => {
+                std.sys.Stdio.eprintln("audit: could not read ${path}")
+                return 1u8
+            }
+        }
+        html = text
+    }
+    let d = parse(html)
+    let base = if is_navigable_url(path.clone()) { path.clone() } else { effective_base(d.clone(), path.clone()) }
+    let _ = materialize_remote(d.clone(), base.clone())
+    let rules = parse_stylesheet(load_sheet_with_imports(d.clone(), base.clone(), Viewport.new(1024, 600)))
+    let styles = compute_all_vp(d.clone(), rules, Viewport.new(1024, 600))
+    let issues = audit_page(d, styles, 1024)
+    let report = render_audit(issues)
+    if report.len() > 0 {
+        std.sys.Stdio.write_out(report)?
+        std.sys.Stdio.write_out("\n")?
+    }
+    if audit_count(issues) > 0 { 1u8 } else { 0u8 }
+}

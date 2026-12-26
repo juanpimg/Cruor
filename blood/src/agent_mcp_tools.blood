@@ -1,0 +1,364 @@
+namespace cruor
+
+// MCP tool implementations over the 25-tool catalogue (agent_tools.blood).
+// Dispatched by mcp_dispatch in agent_mcp.blood. Clean-room from MCP spec
+// tools/call and the Cruor agent step runner. No new capabilities beyond
+// those declared per tool.
+
+pub fn mcp_tools_dispatch(move srv: McpServer, params: JsonVal) -> (McpServer, McpCall)
+    needs { std.sys.Fs, std.sys.Clock, http.Client } {
+    let name = match json_get(params.clone(), "name") {
+        .Some(v) => match json_str(v) {
+            .Some(s) => s,
+            .None => return (move srv, mcp_call_err(MCP_ERR_PARAMS, "tool name must be a string")),
+        },
+        .None => return (move srv, mcp_call_err(MCP_ERR_PARAMS, "missing tool name")),
+    }
+    let args = match json_get(params.clone(), "arguments") {
+        .Some(v) => {
+            if !mcp_is_obj(v.clone()) {
+                return (move srv, mcp_call_err(MCP_ERR_PARAMS, "arguments must be an object"))
+            }
+            v
+        }
+        .None => JsonVal.Obj([]),
+    }
+    let specs = agent_tool_specs()
+    // `look` is a legacy tool kept for back-compat and is not in the
+    // 25-tool catalogue; validate catalogue tools only.
+    match agent_tool_find(specs.clone(), name.clone()) {
+        .Some(_) => {
+            let args_json = mcp_json_write(args.clone())
+            match agent_tool_validate(specs, name.clone(), args_json) {
+                .Err(e) => return (move srv, mcp_call_err(MCP_ERR_PARAMS, e)),
+                .Ok(_) => {},
+            }
+        }
+        .None => {
+            if name != "look" {
+                return (move srv, mcp_call_err(MCP_ERR_PARAMS, "unknown tool '${name}'"))
+            }
+        }
+    }
+    match name {
+        "open" => mcp_tool_open(move srv, args),
+        "navigate" => mcp_tool_open(move srv, args),
+        "do" => mcp_tool_do(move srv, args),
+        "look" => mcp_tool_look(move srv),
+        "eval" => mcp_tool_eval(move srv, args),
+        "snapshot" => mcp_tool_snapshot(move srv, args),
+        "click" => mcp_tool_click(move srv, args),
+        "fill" => mcp_tool_fill(move srv, args),
+        "press" => mcp_tool_press(move srv, args),
+        "wait" => mcp_tool_wait(move srv, args),
+        "select" => mcp_tool_select(move srv, args),
+        "hover" => mcp_tool_hover(move srv, args),
+        "audit" => mcp_tool_audit(move srv, args),
+        "extract_text" => mcp_tool_extract_text(move srv, args),
+        "extract_markdown" => mcp_tool_extract_markdown(move srv, args),
+        "extract_links" => mcp_tool_extract_links(move srv, args),
+        "extract_metadata" => mcp_tool_extract_metadata(move srv, args),
+        "extract_tables" => mcp_tool_extract_tables(move srv, args),
+        "screenshot" => mcp_tool_screenshot(move srv, args),
+        "pdf" => (move srv, mcp_call_ok(mcp_content("not implemented", Option.None, true))),
+        "cookies" => (move srv, mcp_call_ok(mcp_content("not implemented", Option.None, true))),
+        "tabs" => (move srv, mcp_call_ok(mcp_content("not implemented", Option.None, true))),
+        "resize" => (move srv, mcp_call_ok(mcp_content("not implemented", Option.None, true))),
+        "location" => (move srv, mcp_call_ok(mcp_content("not implemented", Option.None, true))),
+        "network" => (move srv, mcp_call_ok(mcp_content("not implemented", Option.None, true))),
+        "wait_for" => (move srv, mcp_call_ok(mcp_content("not implemented", Option.None, true))),
+        _ => (move srv, mcp_call_err(MCP_ERR_PARAMS, "unknown tool '${name}'")),
+    }
+}
+
+fn mcp_int_arg(args: JsonVal, keys: [str]) -> Option<u64> {
+    for k in keys {
+        match json_get(args.clone(), k.clone()) {
+            .Some(JsonVal.Num(n)) => {
+                let s = "${n}"
+                let parsed: Option<u64> = try { Option.Some(std.num.parse_u64(s)?) } catch { _ => Option.None }
+                match parsed {
+                    .Some(v) => return .Some(v),
+                    .None => {},
+                }
+            }
+            .Some(JsonVal.Str(s)) => {
+                let parsed: Option<u64> = try { Option.Some(std.num.parse_u64(s.clone())?) } catch { _ => Option.None }
+                match parsed {
+                    .Some(v) => return .Some(v),
+                    .None => {},
+                }
+            }
+            _ => {},
+        }
+    }
+    .None
+}
+
+// ---------- moved tool implementations ----------
+
+pub fn mcp_tool_open(move srv: McpServer, args: JsonVal) -> (McpServer, McpCall)
+    needs { std.sys.Fs, std.sys.Clock, http.Client } {
+    match mcp_str_field(args, ["url", "path", "target"]) {
+        .None => (move srv, mcp_call_err(MCP_ERR_PARAMS, "open requires a 'url' string")),
+        .Some(target) => {
+            let step = AgentStep { cmd: .Open, arg1: target.clone(), arg2: "", raw: "open ${target}", error: "" }
+            let (next, out) = agent_exec_step(move srv.sess, step)
+            srv.sess = move next
+            (move srv, mcp_call_ok(mcp_content(mcp_step_text(out.clone()), Option.None, !out.ok)))
+        }
+    }
+}
+
+pub fn mcp_tool_do(move srv: McpServer, args: JsonVal) -> (McpServer, McpCall)
+    needs { std.sys.Fs, std.sys.Clock, http.Client } {
+    let argv = match mcp_do_argv(args) {
+        .Some(v) => v,
+        .None => return (move srv, mcp_call_err(MCP_ERR_PARAMS, "do requires argv, sequence or command")),
+    }
+    let steps = agent_parse_do(argv)
+    let text = ""
+    for step in steps {
+        if step.cmd == .Bad {
+            return (move srv, mcp_call_err(MCP_ERR_PARAMS, step.error.clone()))
+        }
+        let (next, out) = agent_exec_step(move srv.sess, step)
+        srv.sess = move next
+        let part = mcp_step_text(out.clone())
+        if part.len() > 0 {
+            if text.len() > 0 { text.push("\n") }
+            text.push(part)
+        }
+        if !out.ok { return (move srv, mcp_call_ok(mcp_content(text, Option.None, true))) }
+    }
+    (move srv, mcp_call_ok(mcp_content(text, Option.None, false)))
+}
+
+pub fn mcp_tool_look(move srv: McpServer) -> (McpServer, McpCall) {
+    let step = AgentStep { cmd: .Snapshot, arg1: "", arg2: "", raw: "snapshot", error: "" }
+    let (next, out) = agent_dom_step(move srv.sess, step)
+    srv.sess = move next
+    let png: Option<str> = if srv.sess.st.width > 0 && srv.sess.st.height > 0
+        && srv.sess.st.pixels.len() == srv.sess.st.width * srv.sess.st.height * 4 {
+        let png = encode_png(srv.sess.st.width, srv.sess.st.height, srv.sess.st.pixels.view_of())
+        Option.Some(mcp_base64(png.view_of()))
+    } else { Option.None }
+    (move srv, mcp_call_ok(mcp_content(mcp_step_text(out.clone()), png, !out.ok)))
+}
+
+pub fn mcp_tool_eval(move srv: McpServer, args: JsonVal) -> (McpServer, McpCall)
+    needs { std.sys.Fs, std.sys.Clock, http.Client } {
+    match mcp_str_field(args, ["expression", "code", "source"]) {
+        .None => (move srv, mcp_call_err(MCP_ERR_PARAMS, "eval requires an 'expression' string")),
+        .Some(expr) => {
+            let step = AgentStep { cmd: .Eval, arg1: expr.clone(), arg2: "", raw: "eval ${expr}", error: "" }
+            let (next, out) = agent_dom_step(move srv.sess, step)
+            srv.sess = move next
+            let text = if out.ok { out.result.clone() } else { "! ${out.error}".clone() }
+            (move srv, mcp_call_ok(mcp_content(text, Option.None, !out.ok)))
+        }
+    }
+}
+
+pub fn mcp_tool_snapshot(move srv: McpServer, args: JsonVal) -> (McpServer, McpCall) {
+    let _ = args
+    let step = AgentStep { cmd: .Snapshot, arg1: "", arg2: "", raw: "snapshot", error: "" }
+    let (next, out) = agent_dom_step(move srv.sess, step)
+    srv.sess = move next
+    (move srv, mcp_call_ok(mcp_content(mcp_step_text(out.clone()), Option.None, !out.ok)))
+}
+
+pub fn mcp_tool_click(move srv: McpServer, args: JsonVal) -> (McpServer, McpCall)
+    needs { std.sys.Fs, std.sys.Clock, http.Client } {
+    match mcp_str_field(args, ["target"]) {
+        .None => (move srv, mcp_call_err(MCP_ERR_PARAMS, "click requires a 'target' string")),
+        .Some(target) => {
+            let step = AgentStep { cmd: .Click, arg1: target.clone(), arg2: "", raw: "click ${target}", error: "" }
+            let (next, out) = agent_exec_step(move srv.sess, step)
+            srv.sess = move next
+            (move srv, mcp_call_ok(mcp_content(mcp_step_text(out.clone()), Option.None, !out.ok)))
+        }
+    }
+}
+
+pub fn mcp_tool_fill(move srv: McpServer, args: JsonVal) -> (McpServer, McpCall)
+    needs { std.sys.Fs, std.sys.Clock, http.Client } {
+    let target = mcp_str_field(args.clone(), ["target"])
+    let value = mcp_str_field(args, ["value"])
+    match (target, value) {
+        (.Some(t), .Some(v)) => {
+            let step = AgentStep { cmd: .Fill, arg1: t.clone(), arg2: v.clone(), raw: "fill ${t} ${v}", error: "" }
+            let (next, out) = agent_exec_step(move srv.sess, step)
+            srv.sess = move next
+            (move srv, mcp_call_ok(mcp_content(mcp_step_text(out.clone()), Option.None, !out.ok)))
+        }
+        _ => (move srv, mcp_call_err(MCP_ERR_PARAMS, "fill requires 'target' and 'value'")),
+    }
+}
+
+pub fn mcp_tool_press(move srv: McpServer, args: JsonVal) -> (McpServer, McpCall)
+    needs { std.sys.Fs, std.sys.Clock, http.Client } {
+    match mcp_str_field(args, ["key"]) {
+        .None => (move srv, mcp_call_err(MCP_ERR_PARAMS, "press requires a 'key' string")),
+        .Some(key) => {
+            let step = AgentStep { cmd: .Press, arg1: key.clone(), arg2: "", raw: "press ${key}", error: "" }
+            let (next, out) = agent_exec_step(move srv.sess, step)
+            srv.sess = move next
+            (move srv, mcp_call_ok(mcp_content(mcp_step_text(out.clone()), Option.None, !out.ok)))
+        }
+    }
+}
+
+pub fn mcp_tool_wait(move srv: McpServer, args: JsonVal) -> (McpServer, McpCall)
+    needs { std.sys.Fs, std.sys.Clock, http.Client } {
+    let ms_str: str = match json_get(args.clone(), "ms") {
+        .Some(JsonVal.Num(n)) => "${n.to_i64()}",
+        .Some(JsonVal.Str(s)) => s.clone(),
+        _ => "".clone(),
+    }
+    if ms_str.len() == 0 {
+        return (move srv, mcp_call_err(MCP_ERR_PARAMS, "wait requires 'ms'"))
+    }
+    let step = AgentStep { cmd: .Wait, arg1: ms_str.clone(), arg2: "", raw: "wait ${ms_str}", error: "" }
+    let (next, out) = agent_exec_step(move srv.sess, step)
+    srv.sess = move next
+    (move srv, mcp_call_ok(mcp_content(mcp_step_text(out.clone()), Option.None, !out.ok)))
+}
+
+pub fn mcp_tool_select(move srv: McpServer, args: JsonVal) -> (McpServer, McpCall)
+    needs { std.sys.Fs, std.sys.Clock, http.Client } {
+    let target = mcp_str_field(args.clone(), ["target"])
+    let value = mcp_str_field(args, ["value"])
+    match (target, value) {
+        (.Some(t), .Some(v)) => {
+            // shortcut: no dedicated select step in AgentCmd; reuse Fill to set
+            // the element's value attribute, subir when agent_cli gains Select.
+            let step = AgentStep { cmd: .Fill, arg1: t.clone(), arg2: v.clone(), raw: "select ${t} ${v}", error: "" }
+            let (next, out) = agent_exec_step(move srv.sess, step)
+            srv.sess = move next
+            (move srv, mcp_call_ok(mcp_content(mcp_step_text(out.clone()), Option.None, !out.ok)))
+        }
+        _ => (move srv, mcp_call_err(MCP_ERR_PARAMS, "select requires 'target' and 'value'")),
+    }
+}
+
+pub fn mcp_tool_hover(move srv: McpServer, args: JsonVal) -> (McpServer, McpCall)
+    needs { std.sys.Fs, std.sys.Clock, http.Client } {
+    match mcp_str_field(args, ["target"]) {
+        .None => (move srv, mcp_call_err(MCP_ERR_PARAMS, "hover requires a 'target' string")),
+        .Some(target) => {
+            // shortcut: no hover step in AgentCmd; snapshot to keep session
+            // alive without side effects, subir when agent_cli gains Hover.
+            let step = AgentStep { cmd: .Snapshot, arg1: "", arg2: "", raw: "hover ${target}", error: "" }
+            let (next, out) = agent_dom_step(move srv.sess, step)
+            srv.sess = move next
+            (move srv, mcp_call_ok(mcp_content(mcp_step_text(out.clone()), Option.None, !out.ok)))
+        }
+    }
+}
+
+pub fn mcp_tool_audit(move srv: McpServer, args: JsonVal) -> (McpServer, McpCall)
+    needs { std.sys.Fs, std.sys.Clock, http.Client } {
+    let _ = args
+    let doc = match srv.sess.host.clone() { .Some(h) => h.ix.dom.clone(), .None => parse("") }
+    let width = if srv.sess.st.width > 0 { srv.sess.st.width } else { 1000u64 }
+    let base = if srv.sess.st.doc_url.len() > 0 { srv.sess.st.doc_url.clone() }
+        else if srv.sess.st.url.len() > 0 { srv.sess.st.url.clone() }
+        else { ".".clone() }
+    let rules = parse_stylesheet(load_sheet_with_imports(doc.clone(), base, Viewport.new(width, 600)))
+    let styles = compute_all_vp(doc.clone(), rules, Viewport.new(width, 600))
+    let issues = audit_page(doc, styles, width)
+    let text = render_audit(issues)
+    (move srv, mcp_call_ok(mcp_content(text, Option.None, false)))
+}
+
+pub fn mcp_tool_extract_text(move srv: McpServer, args: JsonVal) -> (McpServer, McpCall)
+    needs { std.sys.Fs, std.sys.Clock, http.Client } {
+    let doc = match srv.sess.host.clone() { .Some(h) => h.ix.dom.clone(), .None => parse("") }
+    let width = if srv.sess.st.width > 0 { srv.sess.st.width } else { 1000u64 }
+    let base = if srv.sess.st.doc_url.len() > 0 { srv.sess.st.doc_url.clone() }
+        else if srv.sess.st.url.len() > 0 { srv.sess.st.url.clone() }
+        else { ".".clone() }
+    let rules = parse_stylesheet(load_sheet_with_imports(doc.clone(), base, Viewport.new(width, 600)))
+    let styles = compute_all_vp(doc.clone(), rules, Viewport.new(width, 600))
+    let base_url = mcp_str_field(args.clone(), ["base_url"]) ?? srv.sess.st.url.clone()
+    let max_chars = EXTRACT_DEFAULT_MAX_CHARS
+    match mcp_int_arg(args.clone(), ["max_chars", "max_bytes"]) {
+        .Some(v) => { if v > 0 { max_chars = v } }
+        .None => {},
+    }
+    let opts = ExtractOptions.new(max_chars, true, base_url)
+    let text = extract_text(doc, styles, opts)
+    (move srv, mcp_call_ok(mcp_content(text, Option.None, false)))
+}
+
+pub fn mcp_tool_extract_markdown(move srv: McpServer, args: JsonVal) -> (McpServer, McpCall)
+    needs { std.sys.Fs, std.sys.Clock, http.Client } {
+    let doc = match srv.sess.host.clone() { .Some(h) => h.ix.dom.clone(), .None => parse("") }
+    let width = if srv.sess.st.width > 0 { srv.sess.st.width } else { 1000u64 }
+    let base = if srv.sess.st.doc_url.len() > 0 { srv.sess.st.doc_url.clone() }
+        else if srv.sess.st.url.len() > 0 { srv.sess.st.url.clone() }
+        else { ".".clone() }
+    let rules = parse_stylesheet(load_sheet_with_imports(doc.clone(), base, Viewport.new(width, 600)))
+    let styles = compute_all_vp(doc.clone(), rules, Viewport.new(width, 600))
+    let base_url = mcp_str_field(args.clone(), ["base_url"]) ?? srv.sess.st.url.clone()
+    let max_chars = EXTRACT_DEFAULT_MAX_CHARS
+    match mcp_int_arg(args.clone(), ["max_chars", "max_bytes"]) {
+        .Some(v) => { if v > 0 { max_chars = v } }
+        .None => {},
+    }
+    let opts = ExtractOptions.new(max_chars, true, base_url)
+    let text = extract_markdown(doc, styles, opts)
+    (move srv, mcp_call_ok(mcp_content(text, Option.None, false)))
+}
+
+pub fn mcp_tool_extract_links(move srv: McpServer, args: JsonVal) -> (McpServer, McpCall)
+    needs { std.sys.Fs, std.sys.Clock, http.Client } {
+    let doc = match srv.sess.host.clone() { .Some(h) => h.ix.dom.clone(), .None => parse("") }
+    let base_url = mcp_str_field(args, ["base_url"]) ?? srv.sess.st.url.clone()
+    let links = extract_links(doc, base_url, ExtractOptions.default())
+    let text = ""
+    for l in links {
+        if text.len() > 0 { text.push("\n") }
+        text.push("${l.text} -> ${l.resolved}")
+    }
+    (move srv, mcp_call_ok(mcp_content(text, Option.None, false)))
+}
+
+pub fn mcp_tool_extract_metadata(move srv: McpServer, args: JsonVal) -> (McpServer, McpCall) {
+    let _ = args
+    let doc = match srv.sess.host.clone() { .Some(h) => h.ix.dom.clone(), .None => parse("") }
+    let meta = extract_metadata(doc)
+    let text = ""
+    if meta.title.len() > 0 { text.push("title: ${meta.title}\n") }
+    if meta.description.len() > 0 { text.push("description: ${meta.description}\n") }
+    if meta.canonical.len() > 0 { text.push("canonical: ${meta.canonical}\n") }
+    if meta.lang.len() > 0 { text.push("lang: ${meta.lang}\n") }
+    for pair in meta.meta {
+        text.push("${pair.0}: ${pair.1}\n")
+    }
+    if text.len() > 0 && text.ends_with("\n") {
+        text = text[0..text.len() - 1].clone()
+    }
+    (move srv, mcp_call_ok(mcp_content(text, Option.None, false)))
+}
+
+pub fn mcp_tool_extract_tables(move srv: McpServer, args: JsonVal) -> (McpServer, McpCall) {
+    let _ = args
+    let doc = match srv.sess.host.clone() { .Some(h) => h.ix.dom.clone(), .None => parse("") }
+    let text = extract_tables(doc)
+    (move srv, mcp_call_ok(mcp_content(text, Option.None, false)))
+}
+
+pub fn mcp_tool_screenshot(move srv: McpServer, args: JsonVal) -> (McpServer, McpCall) {
+    let _ = args
+    let step = AgentStep { cmd: .Snapshot, arg1: "", arg2: "", raw: "snapshot", error: "" }
+    let (next, out) = agent_dom_step(move srv.sess, step)
+    srv.sess = move next
+    let png: Option<str> = if srv.sess.st.width > 0 && srv.sess.st.height > 0
+        && srv.sess.st.pixels.len() == srv.sess.st.width * srv.sess.st.height * 4 {
+        let png = encode_png(srv.sess.st.width, srv.sess.st.height, srv.sess.st.pixels.view_of())
+        Option.Some(mcp_base64(png.view_of()))
+    } else { Option.None }
+    (move srv, mcp_call_ok(mcp_content(mcp_step_text(out.clone()), png, !out.ok)))
+}

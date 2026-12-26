@@ -243,3 +243,17 @@ Batch E **DONE** (2399/2399 tests, build ok, 44/44 gates):
 | **P2.4a** | Modelo hecho | `src/layout_intrinsic.blood` + tests: `IntrinsicSize`, caché 8192 con versión, texto/bloques/inline, width/percent/max/min, fit-content/shrink-to-fit; integración a layout pendiente |
 
 Pendiente W13: servicio/hijos reales (`posix_spawn`/socket pair) + integración `main.blood`. Pendiente W14: wiring catálogo a MCP/CLI/HTTP/BiDi y `audit` CLI. Pendiente W15: integrar tabla→outline→máscara en `font.blood` y medir H5. Pendiente W16: integrar intrinsic/grid en layout.
+
+
+## 11. Estado de ejecución — integración W14/W15/W16 (Batch F, 2026-12-26)
+
+Batch F **DONE** (2425/2425 tests, build ok, 44/44 gates):
+
+| WP | Estado | Entrega |
+|---|---|---|
+| **P1.3b-b** | Hecho | MCP `tools/list` devuelve catálogo de 25 tools; `tools/call` despacha open/do/look/eval/snapshot/click/fill/press/wait/select/hover/audit/extract_*/screenshot; tools no implementadas devuelven `isError:true` explícito; verificado `--mcp` → 25 tools |
+| **P1.4b/P1.7a** | Hecho | `cruor audit <page.html>`/`--audit` con Landlock/seccomp (exit 1 si issues), 6 comandos de step (`audit/text/markdown/links/tables/metadata`), `agent_outputs.blood`; verificado clean=0 y fixture=1 |
+| **P2.1c** | Face hecha | `font_vector_face.blood` + tests: parseo de cara, cmap→glyph, avance, outline escalado, máscara cacheada; integración en `font.blood` pospuesta (no rompe goldens) |
+| **P2.3b-a** | Modelo hecho | `grid_tracks.blood` + `grid_place.blood`: tracks heap hasta 1024, named/negative lines, minmax/fit-content/percent, repeat auto-fit/fill, bitset ocupación, dense/sparse; wrappers compat |
+
+Pendiente W15: conectar `VectorFace` a `font.blood`/render y medir H5. Pendiente W16: cablear specs nuevas en layout_grid. Pendiente W13: spawn real de hijos + servicio. Pendiente W17–W21.

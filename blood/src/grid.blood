@@ -1,186 +1,85 @@
 namespace cruor
 
-// CSS grid track sizing as pure functions (CSS Grid Layout Level 1 §7.2 and
-// the simplified track sizing of §12.6-§12.8). There is no Layout dependency:
-// everything works on plain numbers, so the module can be unit tested without
-// a document.
-//
-// Ported from Cruor's Rust layout crate. See NOTES.md for the assumptions, the
-// parser caps and the documented simplifications.
+// Compatibility layer: preserves the historical grid.blood API (GridRequest,
+// GridArea, grid_place_items, grid_parse_placement, ...) while the heavy
+// lifting lives in grid_tracks.blood and grid_place.blood (CSS Grid §7.2/§8.3/§12).
 
-// ---------- limits ----------
-
-// Caps that keep every u64 product below in range (see NOTES.md). They are
-// far above any real grid: 1024 tracks of 1e6 fr still fit comfortably.
-fn grid_max_tracks() -> u64 { 1024 }
-
-fn grid_max_fr() -> u64 { 1000000 }
-
-fn grid_max_length() -> u64 { 1000000000 }
-
-// ---------- small helpers ----------
-
-fn grid_sat_add(a: u64, b: u64) -> u64 {
-    if a > std.u64.MAX - b { std.u64.MAX } else { a + b }
-}
-
-fn grid_sat_mul(a: u64, b: u64) -> u64 {
-    if a == 0 || b == 0 { 0 }
-    else if a > std.u64.MAX / b { std.u64.MAX }
-    else { a * b }
-}
-
-fn grid_sat_sub(a: u64, b: u64) -> u64 {
-    if a < b { 0 } else { a - b }
-}
-
-fn grid_clamp(v: u64, max: u64) -> u64 {
-    if v > max { max } else { v }
-}
-
-// ASCII whitespace, the token separator of the track list grammar.
-fn grid_is_space(b: u8) -> bool {
-    b == 32 || b == 9 || b == 10 || b == 12 || b == 13
-}
-
-fn grid_lower(b: u8) -> u8 {
-    if b >= 65 && b <= 90 { b + 32 } else { b }
-}
-
-// ASCII case-insensitive comparison, as CSS keywords require.
-fn grid_eq_ci(s: str, lit: str) -> bool {
-    if s.len() != lit.len() { return false }
-    let i = 0
-    while i < s.len() {
-        if grid_lower(s.byte(i)) != grid_lower(lit.byte(i)) { return false }
-        i += 1
-    }
-    true
-}
-
-// Decimal prefix of `tok`: (value, bytes consumed). Saturates instead of
-// overflowing on absurd digit strings.
-fn grid_leading_number(tok: str) -> (u64, u64) {
-    let v: u64 = 0
-    let i = 0
-    while i < tok.len() {
-        let b = tok.byte(i)
-        if b < 48 || b > 57 { break }
-        let d = (b - 48).to_u64()
-        if v > (std.u64.MAX - d) / 10 {
-            v = std.u64.MAX
-        } else {
-            v = v * 10 + d
-        }
-        i += 1
-    }
-    (v, i)
-}
-
-// ---------- tracks ----------
-
-// One grid track. `auto` marks a content-sized track (its `size` is the
-// content hint, 0 for a plain `auto`), `fr` marks a flexible track, and every
-// other track is fixed at `size` pixels.
 @derive(Copy)
-pub struct GridTrack { auto: bool, size: u64, fr: u64 }
-
-// Constructor for callers that provide a content hint for an auto track (the
-// parser always produces a hint of 0).
-pub fn GridTrack.new(is_auto: bool, size: u64, fr: u64) -> GridTrack {
-    GridTrack { auto: is_auto, size, fr }
+pub struct GridRequest {
+    pub col_start: u64,
+    pub col_span: u64,
+    pub row_start: u64,
+    pub row_span: u64,
 }
 
-fn grid_no_track() -> GridTrack { GridTrack { auto: false, size: 0, fr: 0 } }
-
-// Parses one whitespace-delimited track token. The bool is false for junk.
-// `auto`, `min-content` and `max-content` become auto tracks; `<n>px` (or a
-// bare integer) a fixed track; `<n>fr` a flexible track. Percentages and every
-// other unit are junk because no containing block is available here.
-fn grid_parse_token(tok: str) -> (GridTrack, bool) {
-    if grid_eq_ci(tok, "auto") || grid_eq_ci(tok, "min-content") || grid_eq_ci(tok, "max-content") {
-        return (GridTrack { auto: true, size: 0, fr: 0 }, true)
-    }
-    let (v, used) = grid_leading_number(tok)
-    if used == 0 { return (grid_no_track(), false) }
-    let suffix = tok[used..]
-    if grid_eq_ci(suffix, "fr") {
-        return (GridTrack { auto: false, size: 0, fr: grid_clamp(v, grid_max_fr()) }, true)
-    }
-    if suffix == "" || grid_eq_ci(suffix, "px") {
-        return (GridTrack { auto: false, size: grid_clamp(v, grid_max_length()), fr: 0 }, true)
-    }
-    (grid_no_track(), false)
+pub fn GridRequest.new(col_start: u64, col_span: u64, row_start: u64, row_span: u64) -> GridRequest {
+    GridRequest { col_start, col_span, row_start, row_span }
 }
 
-fn grid_min(a: u64, b: u64) -> u64 { if a < b { a } else { b } }
-
-fn grid_max(a: u64, b: u64) -> u64 { if a > b { a } else { b } }
-
-// Parses a track list such as "100px 1fr 2fr auto", expanding `repeat()`
-// (CSS Grid Layout Level 1 §7.2.1). Junk tokens are skipped.
-pub fn grid_parse_tracks(s: str) -> Vec<GridTrack> {
-    grid_parse_tracks_at(s, 0)
+@derive(Copy)
+pub struct GridArea {
+    pub row: u64,
+    pub col: u64,
+    pub row_span: u64,
+    pub col_span: u64,
 }
 
-fn grid_parse_tracks_at(s: str, depth: u64) -> Vec<GridTrack> {
-    let out: Vec<GridTrack> = []
-    if depth > 4 { return out }
-    let i = 0
-    let n = s.len()
-    while i < n {
-        while i < n && grid_is_space(s.byte(i)) { i += 1 }
-        if i >= n { break }
-        let start = i
-        let parens: u64 = 0
-        // A token runs to the next whitespace outside parentheses, so
-        // `repeat(2, 100px 1fr)` is one token.
-        while i < n {
-            let b = s.byte(i)
-            if b == 40 {
-                parens += 1
-                i += 1
-            } else if b == 41 && parens > 0 {
-                parens -= 1
-                i += 1
-                if parens == 0 { break }
-            } else if parens == 0 && grid_is_space(b) {
-                break
-            } else {
-                i += 1
-            }
-        }
-        let tok = s[start..i]
-        if tok.len() > 7 && grid_eq_ci(tok[0..7], "repeat(") && tok.ends_with(")") {
-            let body = tok[7..tok.len() - 1]
-            let comma = body.find(",") ?? body.len()
-            let (times, used) = grid_leading_number(body[0..comma].trim())
-            if comma < body.len() && used > 0 && times > 0 {
-                let inner = grid_parse_tracks_at(body[comma + 1..], depth + 1)
-                let rep: u64 = 0
-                while rep < times && out.len() < grid_max_tracks() {
-                    for t in inner {
-                        out.push(t)
-                        if out.len() >= grid_max_tracks() { break }
-                    }
-                    rep += 1
-                }
+// Parses a `grid-column` / `grid-row` value such as "2", "1 / 3",
+// "span 2", "auto / span 3", "-1", "span 2 / 4". Returns (start, span)
+// with 0 = auto. Negative starts are returned as 0 here; use
+// grid_resolve_line for negative line resolution (CSS Grid §8.3).
+pub fn grid_parse_placement(s: str) -> (u64, u64) {
+    let t = s.trim()
+    if t.len() == 0 || grid_eq_ci(t, "auto") { return (0, 0) }
+    let start: u64 = 0
+    let span: u64 = 0
+    let st: u64 = 0
+    let sp: u64 = 0
+    let pending_span = false
+    for part in t.split("/") {
+        for tok in part.split(" ") {
+            let w = tok.trim().clone()
+            if w.len() == 0 { continue }
+            if grid_eq_ci(w, "span") {
+                pending_span = true
                 continue
             }
+            // handle optional leading minus
+            let neg = false
+            let body = w.clone()
+            if body.len() > 0 && body.byte(0) == 45 {
+                neg = true
+                body = body[1..].clone()
+            }
+            let (n, used) = grid_leading_number(body)
+            if used == 0 { continue }
+            if pending_span {
+                sp = n
+                pending_span = false
+            } else if st == 0 {
+                if neg { st = 0 } else { st = n }
+            } else {
+                if n > st { sp = n - st } else { sp = 1 }
+            }
         }
-        let (t, ok) = grid_parse_token(tok)
-        if ok {
-            out.push(t)
-            if out.len() >= grid_max_tracks() { break }
-        }
+    }
+    (st, sp)
+}
+
+// Legacy track parser (converts rich specs to GridTrack).
+pub fn grid_parse_tracks(s: str) -> Vec<GridTrack> {
+    let specs = grid_parse_track_specs(s)
+    let out: Vec<GridTrack> = []
+    for t in specs {
+        if grid_spec_to_track(t) is .Some(tr) { out.push(tr) }
     }
     out
 }
 
-// Resolves the tracks to pixel widths inside `available`, with `gap` between
-// neighbours. Fixed tracks keep their size, auto tracks get their content
-// hint, and the rest is split among the fr tracks proportionally. The integer
-// remainder of the fr split goes to the last fr track, so the sum is exact.
+// Sparse auto-placement (default) wrapper over the bitset implementation.
+pub fn grid_place_items(requests: Vec<GridRequest>, col_count: u64) -> (Vec<GridArea>, u64, u64) {
+    grid_place_items_bitset(requests, col_count, false)
+}
 pub fn grid_resolve(tracks: Vec<GridTrack>, available: u64, gap: u64) -> Vec<u64> {
     let widths: Vec<u64> = []
     let n = tracks.len()
@@ -194,21 +93,28 @@ pub fn grid_resolve(tracks: Vec<GridTrack>, available: u64, gap: u64) -> Vec<u64
         let t = tracks[i]
         if t.auto {
             widths.push(t.size)
-            pre_used = grid_sat_add(pre_used, t.size)
+            // pre_used accumulation via parallel vec not possible; recompute below
         } else if t.fr > 0 {
             widths.push(0)
-            total_fr = grid_sat_add(total_fr, t.fr)
         } else {
             widths.push(t.size)
-            pre_used = grid_sat_add(pre_used, t.size)
         }
         i += 1
     }
-    let remaining = grid_sat_sub(content, pre_used)
-    if total_fr > 0 {
-        // Base share: remaining / total_fr fits because fr <= total_fr, so
-        // base * fr never exceeds remaining.
-        let base = remaining / total_fr
+    // compute pre_used
+    let pu: u64 = 0
+    let tf: u64 = 0
+    i = 0
+    while i < n {
+        let t = tracks[i]
+        if t.auto { pu = grid_sat_add(pu, t.size) }
+        else if t.fr > 0 { tf = grid_sat_add(tf, t.fr) }
+        else { pu = grid_sat_add(pu, t.size) }
+        i += 1
+    }
+    let remaining = grid_sat_sub(content, pu)
+    if tf > 0 {
+        let base = remaining / tf
         let used: u64 = 0
         i = 0
         while i < n {
@@ -220,9 +126,7 @@ pub fn grid_resolve(tracks: Vec<GridTrack>, available: u64, gap: u64) -> Vec<u64
             }
             i += 1
         }
-        // Leftover (< total_fr) is spread with cumulative targets; the caps
-        // guarantee leftover * acc fits in u64.
-        let leftover = remaining - used
+        let leftover = grid_sat_sub(remaining, used)
         let acc: u64 = 0
         let prev: u64 = 0
         i = 0
@@ -230,7 +134,7 @@ pub fn grid_resolve(tracks: Vec<GridTrack>, available: u64, gap: u64) -> Vec<u64
             let t = tracks[i]
             if !t.auto && t.fr > 0 {
                 acc += t.fr
-                let target = leftover * acc / total_fr
+                let target = leftover * acc / tf
                 widths[i] += target - prev
                 prev = target
             }
@@ -240,8 +144,6 @@ pub fn grid_resolve(tracks: Vec<GridTrack>, available: u64, gap: u64) -> Vec<u64
     widths
 }
 
-// Start offset of track `i`. For an index past the end it returns the end
-// edge of the whole track list (last width included, no trailing gap).
 pub fn grid_offset(widths: Vec<u64>, gap: u64, i: u64) -> u64 {
     let n = widths.len()
     if n == 0 { return 0 }
@@ -254,203 +156,4 @@ pub fn grid_offset(widths: Vec<u64>, gap: u64, i: u64) -> u64 {
     }
     if stop == 0 { return 0 }
     grid_sat_add(off, grid_sat_mul(gap, stop))
-}
-
-// ---------- item placement (CSS Grid Layout Level 1 §8.5) ----------
-
-// Cap on implicit rows generated by auto-placement; keeps the occupancy
-// matrix bounded for hostile documents.
-pub const GRID_LAYOUT_MAX_ROWS: u64 = 256
-
-// One item's placement request. `col_start`/`row_start` are 1-based line
-// numbers (0 = auto); `col_span`/`row_span` are 0 for auto (one track) or a
-// positive track count.
-@derive(Copy)
-pub struct GridRequest {
-    pub col_start: u64,
-    pub col_span: u64,
-    pub row_start: u64,
-    pub row_span: u64,
-}
-
-pub fn GridRequest.new(col_start: u64, col_span: u64, row_start: u64, row_span: u64) -> GridRequest {
-    GridRequest { col_start, col_span, row_start, row_span }
-}
-
-// Occupied rectangle of one grid item, 0-based row/column indices.
-@derive(Copy)
-pub struct GridArea {
-    pub row: u64,
-    pub col: u64,
-    pub row_span: u64,
-    pub col_span: u64,
-}
-
-// Parses a `grid-column` / `grid-row` value such as "2", "1 / 3",
-// "span 2" or "auto / span 3". Returns (start, span) with 0 = auto.
-// shortcut: negative line numbers and named lines are unsupported, raise with
-// containing-block line resolution (CSS Grid §8.3).
-pub fn grid_parse_placement(s: str) -> (u64, u64) {
-    let t = s.trim()
-    if t.len() == 0 || grid_eq_ci(t, "auto") { return (0, 0) }
-    let start: u64 = 0
-    let span: u64 = 0
-    let pending_span = false
-    for part in t.split("/") {
-        for tok in part.split(" ") {
-            let w = tok.trim()
-            if w.len() == 0 { continue }
-            if grid_eq_ci(w, "span") {
-                pending_span = true
-                continue
-            }
-            let (n, used) = grid_leading_number(w)
-            if used == 0 { continue }
-            if pending_span {
-                span = n
-                pending_span = false
-            } else if start == 0 {
-                start = n
-            } else {
-                span = if n > start { n - start } else { 1 }
-            }
-        }
-    }
-    (start, span)
-}
-
-fn grid_free(occ: Vec<bool>, cols: u64, row: u64, col: u64, rs: u64, cs: u64) -> bool {
-    let r: u64 = 0
-    while r < rs {
-        let c: u64 = 0
-        while c < cs {
-            let at = (row + r) * cols + col + c
-            if at < occ.len() && occ[at] { return false }
-            c += 1
-        }
-        r += 1
-    }
-    true
-}
-
-fn grid_occupy(mut occ: Vec<bool>, cols: u64, rows: u64, a: GridArea) {
-    while occ.len() < rows * cols { occ.push(false) }
-    let r: u64 = 0
-    while r < a.row_span {
-        let c: u64 = 0
-        while c < a.col_span {
-            let at = (a.row + r) * cols + a.col + c
-            if at < occ.len() { occ[at] = true }
-            c += 1
-        }
-        r += 1
-    }
-}
-
-// Sparse auto-placement in row-major order (CSS Grid §8.5): explicitly
-// positioned items first, then auto items from a forward-only cursor.
-// `col_count` is the number of explicit column tracks (0 means one implicit).
-// Returns (areas, column count, row count).
-// shortcut: implicit rows are capped at GRID_LAYOUT_MAX_ROWS and auto spans
-// are clamped to the explicit column count; raise with full §8.5 implicit track
-// creation.
-pub fn grid_place_items(requests: Vec<GridRequest>, col_count: u64) -> (Vec<GridArea>, u64, u64) {
-    let cols = if col_count > 0 { col_count } else { 1 }
-    let rows: u64 = 1
-    let n = requests.len()
-    let areas: Vec<GridArea> = []
-    let placed: Vec<bool> = []
-    let i: u64 = 0
-    while i < n {
-        let q = requests[i]
-        let cs = if q.col_span > 0 { q.col_span } else { 1 }
-        let rs = if q.row_span > 0 { q.row_span } else { 1 }
-        // Fix the column stride before any cell is marked occupied.
-        if q.col_start > 0 { cols = grid_max(cols, q.col_start - 1 + cs) }
-        if q.row_start > 0 { rows = grid_max(rows, q.row_start - 1 + rs) }
-        areas.push(GridArea { row: 0, col: 0, row_span: 1, col_span: 1 })
-        placed.push(false)
-        i += 1
-    }
-    let occ: Vec<bool> = []
-    // Step 1: items with both axes fixed.
-    i = 0
-    while i < n {
-        let q = requests[i]
-        if q.col_start > 0 && q.row_start > 0 {
-            let a = GridArea {
-                row: q.row_start - 1,
-                col: q.col_start - 1,
-                row_span: if q.row_span > 0 { q.row_span } else { 1 },
-                col_span: if q.col_span > 0 { q.col_span } else { 1 },
-            }
-            grid_occupy(mut occ, cols, rows, a)
-            areas[i] = a
-            placed[i] = true
-        }
-        i += 1
-    }
-    let cursor_row: u64 = 0
-    let cursor_col: u64 = 0
-    i = 0
-    while i < n {
-        if !placed[i] {
-            let q = requests[i]
-            let cs = grid_min(if q.col_span > 0 { q.col_span } else { 1 }, cols)
-            let rs = if q.row_span > 0 { q.row_span } else { 1 }
-            let a = GridArea { row: 0, col: 0, row_span: rs, col_span: cs }
-            let found = false
-            if q.col_start > 0 {
-                a.col = q.col_start - 1
-                let r: u64 = 0
-                while r < GRID_LAYOUT_MAX_ROWS && !found {
-                    if grid_free(occ, cols, r, a.col, rs, cs) {
-                        a.row = r
-                        found = true
-                    }
-                    r += 1
-                }
-            } else if q.row_start > 0 {
-                let r: u64 = q.row_start - 1
-                while r < GRID_LAYOUT_MAX_ROWS && !found {
-                    let c: u64 = 0
-                    while c + cs <= cols && !found {
-                        if grid_free(occ, cols, r, c, rs, cs) {
-                            a.row = r
-                            a.col = c
-                            found = true
-                        }
-                        c += 1
-                    }
-                    r += 1
-                }
-            } else {
-                let r: u64 = cursor_row
-                while r < grid_min(rows + rs + 1, GRID_LAYOUT_MAX_ROWS) && !found {
-                    let c: u64 = if r == cursor_row { cursor_col } else { 0 }
-                    while c + cs <= cols && !found {
-                        if grid_free(occ, cols, r, c, rs, cs) {
-                            a.row = r
-                            a.col = c
-                            found = true
-                        }
-                        c += 1
-                    }
-                    r += 1
-                }
-            }
-            if !found {
-                a.row = grid_min(rows, GRID_LAYOUT_MAX_ROWS - 1)
-                a.col = 0
-            }
-            rows = grid_max(rows, a.row + rs)
-            grid_occupy(mut occ, cols, rows, a)
-            areas[i] = a
-            placed[i] = true
-            cursor_row = a.row
-            cursor_col = a.col + cs
-        }
-        i += 1
-    }
-    (areas, cols, rows)
 }

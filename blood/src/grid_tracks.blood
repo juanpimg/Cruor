@@ -1,0 +1,466 @@
+namespace cruor
+
+// CSS Grid track model (CSS Grid Layout Level 1 §7.2 / §8.3 / §12).
+// Heap-backed track specs (up to grid_max_tracks per axis) and pure parsers.
+// Helpers shared with grid.blood / grid_place.blood live here.
+
+// ---------- limits ----------
+
+fn grid_max_tracks() -> u64 { 1024 }
+fn grid_max_fr() -> u64 { 1000000 }
+fn grid_max_length() -> u64 { 1000000000 }
+
+fn grid_sat_add(a: u64, b: u64) -> u64 {
+    if a > std.u64.MAX - b { std.u64.MAX } else { a + b }
+}
+fn grid_sat_mul(a: u64, b: u64) -> u64 {
+    if a == 0 || b == 0 { 0 }
+    else if a > std.u64.MAX / b { std.u64.MAX }
+    else { a * b }
+}
+fn grid_sat_sub(a: u64, b: u64) -> u64 {
+    if a < b { 0 } else { a - b }
+}
+fn grid_clamp(v: u64, max: u64) -> u64 {
+    if v > max { max } else { v }
+}
+fn grid_min(a: u64, b: u64) -> u64 { if a < b { a } else { b } }
+fn grid_max(a: u64, b: u64) -> u64 { if a > b { a } else { b } }
+
+fn grid_is_space(b: u8) -> bool {
+    b == 32 || b == 9 || b == 10 || b == 12 || b == 13
+}
+fn grid_lower(b: u8) -> u8 {
+    if b >= 65 && b <= 90 { b + 32 } else { b }
+}
+fn grid_eq_ci(s: str, lit: str) -> bool {
+    if s.len() != lit.len() { return false }
+    let i = 0
+    while i < s.len() {
+        if grid_lower(s.byte(i)) != grid_lower(lit.byte(i)) { return false }
+        i += 1
+    }
+    true
+}
+fn grid_leading_number(tok: str) -> (u64, u64) {
+    let v: u64 = 0
+    let i = 0
+    while i < tok.len() {
+        let b = tok.byte(i)
+        if b < 48 || b > 57 { break }
+        let d = (b - 48).to_u64()
+        if v > (std.u64.MAX - d) / 10 {
+            v = std.u64.MAX
+        } else {
+            v = v * 10 + d
+        }
+        i += 1
+    }
+    (v, i)
+}
+
+// ---------- tracks (legacy compat) ----------
+
+@derive(Copy)
+pub struct GridTrack { auto: bool, size: u64, fr: u64 }
+
+pub fn GridTrack.new(is_auto: bool, size: u64, fr: u64) -> GridTrack {
+    GridTrack { auto: is_auto, size, fr }
+}
+
+fn grid_no_track() -> GridTrack { GridTrack { auto: false, size: 0, fr: 0 } }
+
+// ---------- track specs (new model) ----------
+
+// CSS Grid track sizing function (§7.2). Each variant carries its length in
+// pixels (or fr count / percent). MinMax nests two specs so min/max can be
+// any sizing function, including fr on the max side.
+pub enum GridTrackSpec {
+    Px(u64),
+    Fr(u64),
+    Auto,
+    MinContent,
+    MaxContent,
+    Percent(u64),
+    FitContent(u64),
+    MinMax(GridTrackSpec, GridTrackSpec),
+}
+
+pub fn GridTrackSpec.px(n: u64) -> GridTrackSpec { GridTrackSpec.Px(grid_clamp(n, grid_max_length())) }
+pub fn GridTrackSpec.fr(n: u64) -> GridTrackSpec { GridTrackSpec.Fr(grid_clamp(n, grid_max_fr())) }
+pub fn GridTrackSpec.auto() -> GridTrackSpec { GridTrackSpec.Auto }
+pub fn GridTrackSpec.percent(n: u64) -> GridTrackSpec { GridTrackSpec.Percent(grid_clamp(n, 100)) }
+pub fn GridTrackSpec.fit_content(n: u64) -> GridTrackSpec { GridTrackSpec.FitContent(grid_clamp(n, grid_max_length())) }
+pub fn GridTrackSpec.minmax(move a: GridTrackSpec, move b: GridTrackSpec) -> GridTrackSpec { GridTrackSpec.MinMax(a, b) }
+
+// Convert a rich spec to the legacy GridTrack used by layout.blood.
+// Returns .None for Percent tracks, which the legacy resolver cannot represent
+// (percentages are ignored there, CSS Grid §7.2).
+pub fn grid_spec_to_track(t: GridTrackSpec) -> Option<GridTrack> {
+    match t {
+        GridTrackSpec.Px(n) => .Some(GridTrack { auto: false, size: n, fr: 0 }),
+        GridTrackSpec.Fr(n) => .Some(GridTrack { auto: false, size: 0, fr: n }),
+        GridTrackSpec.Auto => .Some(GridTrack { auto: true, size: 0, fr: 0 }),
+        GridTrackSpec.MinContent => .Some(GridTrack { auto: true, size: 0, fr: 0 }),
+        GridTrackSpec.MaxContent => .Some(GridTrack { auto: true, size: 0, fr: 0 }),
+        GridTrackSpec.Percent(_) => .None,
+        GridTrackSpec.FitContent(n) => .Some(GridTrack { auto: true, size: n, fr: 0 }),
+        GridTrackSpec.MinMax(a, b) => {
+            // Best-effort: keep the min as the content hint and a fr max if present.
+            let fr: u64 = 0
+            match b { GridTrackSpec.Fr(x) => { fr = x }, _ => {} }
+            let sz: u64 = 0
+            match a { GridTrackSpec.Px(x) => { sz = x }, GridTrackSpec.Percent(x) => { sz = x }, _ => {} }
+            .Some(GridTrack { auto: fr == 0, size: sz, fr: fr })
+        },
+    }
+}
+
+// ---------- parsing helpers ----------
+
+// Parse one track-spec token (may contain parentheses).
+fn grid_parse_track_spec_token(tok: str) -> (GridTrackSpec, bool) {
+    let t = tok.trim()
+    if t.len() == 0 { return (GridTrackSpec.Auto, false) }
+    let low = t  // case-insensitive handled manually for keywords
+    if grid_eq_ci(t, "auto") { return (GridTrackSpec.Auto, true) }
+    if grid_eq_ci(t, "min-content") { return (GridTrackSpec.MinContent, true) }
+    if grid_eq_ci(t, "max-content") { return (GridTrackSpec.MaxContent, true) }
+    // minmax(...)
+    if t.len() > 8 && grid_eq_ci(t[0..7], "minmax(") && t.ends_with(")") {
+        let body = t[7..t.len() - 1]
+        // split on top-level comma
+        let comma = body.find(",") ?? body.len()
+        if comma < body.len() {
+            let (a, oka) = grid_parse_track_spec_token(body[0..comma].trim())
+            let (b, okb) = grid_parse_track_spec_token(body[comma + 1..].trim())
+            if oka && okb { return (GridTrackSpec.MinMax(a, b), true) }
+        }
+        return (GridTrackSpec.Auto, false)
+    }
+    // fit-content(...)
+    if t.len() > 13 && grid_eq_ci(t[0..12], "fit-content(") && t.ends_with(")") {
+        let body = t[12..t.len() - 1].trim()
+        let (v, used) = grid_leading_number(body)
+        if used > 0 {
+            let suffix = body[used..].trim()
+            if suffix == "" || grid_eq_ci(suffix, "px") {
+                return (GridTrackSpec.FitContent(grid_clamp(v, grid_max_length())), true)
+            }
+        }
+        return (GridTrackSpec.Auto, false)
+    }
+    // percent
+    let (v, used) = grid_leading_number(t)
+    if used > 0 {
+        let suffix = t[used..].trim()
+        if suffix == "%" {
+            return (GridTrackSpec.Percent(grid_clamp(v, 100)), true)
+        }
+        if grid_eq_ci(suffix, "fr") {
+            return (GridTrackSpec.Fr(grid_clamp(v, grid_max_fr())), true)
+        }
+        if suffix == "" || grid_eq_ci(suffix, "px") {
+            return (GridTrackSpec.Px(grid_clamp(v, grid_max_length())), true)
+        }
+    }
+    (GridTrackSpec.Auto, false)
+}
+
+// Parse a track list into specs, expanding numeric repeat() (§7.2.1).
+// auto-fit/auto-fill are expanded by grid_parse_track_specs_available.
+pub fn grid_parse_track_specs(s: str) -> Vec<GridTrackSpec> {
+    grid_parse_track_specs_at(s, 0)
+}
+
+fn grid_parse_track_specs_at(s: str, depth: u64) -> Vec<GridTrackSpec> {
+    let out: Vec<GridTrackSpec> = []
+    if depth > 4 { return out }
+    let i: u64 = 0
+    let n = s.len()
+    while i < n {
+        while i < n && grid_is_space(s.byte(i)) { i += 1 }
+        if i >= n { break }
+        let start = i
+        let parens: u64 = 0
+        while i < n {
+            let b = s.byte(i)
+            if b == 40 { parens += 1; i += 1 }
+            else if b == 41 && parens > 0 { parens -= 1; i += 1; if parens == 0 { break } }
+            else if parens == 0 && grid_is_space(b) { break }
+            else { i += 1 }
+        }
+        let tok = s[start..i]
+        if tok.len() > 7 && grid_eq_ci(tok[0..7], "repeat(") && tok.ends_with(")") {
+            let body = tok[7..tok.len() - 1]
+            let comma = body.find(",") ?? body.len()
+            let head = body[0..comma].trim()
+            // numeric repeat
+            let (times, used) = grid_leading_number(head)
+            if comma < body.len() && used > 0 && times > 0 {
+                let inner = grid_parse_track_specs_at(body[comma + 1..], depth + 1)
+                let rep: u64 = 0
+                let inner_copy = inner.clone()
+                while rep < times && out.len() < grid_max_tracks() {
+                    let k: u64 = 0
+                    while k < inner_copy.len() {
+                        out.push(inner_copy[k].clone())
+                        if out.len() >= grid_max_tracks() { break }
+                        k += 1
+                    }
+                    rep += 1
+                }
+                continue
+            }
+            // auto-fit / auto-fill: defer to available-aware parser; here emit
+            // nothing (caller should use grid_parse_track_specs_available).
+            if grid_eq_ci(head, "auto-fit") || grid_eq_ci(head, "auto-fill") {
+                // marker: store the inner pattern as a single Auto track placeholder
+                // is not representable; skip to avoid bogus tracks.
+                continue
+            }
+        }
+        let (t, ok) = grid_parse_track_spec_token(tok)
+        if ok {
+            out.push(move t)
+            if out.len() >= grid_max_tracks() { break }
+        }
+    }
+    out
+}
+
+// Available-aware parsing: expands auto-fit/auto-fill by fitting as many
+// repetitions of the (single) inner track as `available` allows (§7.2.3).
+pub fn grid_parse_track_specs_available(s: str, available: u64, gap: u64) -> Vec<GridTrackSpec> {
+    // First expand numeric repeats via the base parser, but detect auto-repeat
+    // tokens and expand them here.
+    let out: Vec<GridTrackSpec> = []
+    let i: u64 = 0
+    let n = s.len()
+    while i < n {
+        while i < n && grid_is_space(s.byte(i)) { i += 1 }
+        if i >= n { break }
+        let start = i
+        let parens: u64 = 0
+        while i < n {
+            let b = s.byte(i)
+            if b == 40 { parens += 1; i += 1 }
+            else if b == 41 && parens > 0 { parens -= 1; i += 1; if parens == 0 { break } }
+            else if parens == 0 && grid_is_space(b) { break }
+            else { i += 1 }
+        }
+        let tok = s[start..i]
+        if tok.len() > 7 && grid_eq_ci(tok[0..7], "repeat(") && tok.ends_with(")") {
+            let body = tok[7..tok.len() - 1]
+            let comma = body.find(",") ?? body.len()
+            let head = body[0..comma].trim()
+            if grid_eq_ci(head, "auto-fit") || grid_eq_ci(head, "auto-fill") {
+                let inner = grid_parse_track_specs_at(body[comma + 1..], 1)
+                // min size of inner pattern
+                let min_size: u64 = 0
+                let mi: u64 = 0
+                let inner_n = inner.len()
+                while mi < inner_n {
+                    match inner[mi] {
+                        GridTrackSpec.Px(x) => { if x > min_size { min_size = x } },
+                        GridTrackSpec.Percent(x) => {},
+                        GridTrackSpec.FitContent(x) => { if x > min_size { min_size = x } },
+                        GridTrackSpec.MinMax(a, b) => {
+                            // min side
+                            match a {
+                                GridTrackSpec.Px(x) => { if x > min_size { min_size = x } },
+                                _ => {},
+                            }
+                        },
+                        _ => {},
+                    }
+                    mi += 1
+                }
+                if min_size == 0 { min_size = 1 }
+                let inner_len = if inner.len() > 0 { inner.len() } else { 1 }
+                // how many repetitions fit
+                let count: u64 = 1
+                if available > min_size {
+                    let per = min_size + gap
+                    if per > 0 {
+                        count = (available + gap) / per
+                    }
+                }
+                if count < 1 { count = 1 }
+                if count > grid_max_tracks() / inner_len { count = grid_max_tracks() / inner_len }
+                if count < 1 { count = 1 }
+                let rep: u64 = 0
+                while rep < count && out.len() < grid_max_tracks() {
+                    let k: u64 = 0
+                    while k < inner_n {
+                        out.push(inner[k].clone())
+                        if out.len() >= grid_max_tracks() { break }
+                        k += 1
+                    }
+                    rep += 1
+                }
+                continue
+            }
+            // numeric repeat fallback
+            let (times, used) = grid_leading_number(head)
+            if comma < body.len() && used > 0 && times > 0 {
+                let inner = grid_parse_track_specs_at(body[comma + 1..], 1)
+                let rep: u64 = 0
+                let inner_copy = inner.clone()
+                while rep < times && out.len() < grid_max_tracks() {
+                    let k: u64 = 0
+                    while k < inner_copy.len() {
+                        out.push(inner_copy[k].clone())
+                        if out.len() >= grid_max_tracks() { break }
+                        k += 1
+                    }
+                    rep += 1
+                }
+                continue
+            }
+        }
+        let (t, ok) = grid_parse_track_spec_token(tok)
+        if ok {
+            out.push(move t)
+            if out.len() >= grid_max_tracks() { break }
+        }
+    }
+    out
+}
+
+// Aliases for convenience.
+pub fn grid_parse_tracks_spec(s: str) -> Vec<GridTrackSpec> { grid_parse_track_specs(s) }
+pub fn grid_parse_track_list(s: str) -> Vec<GridTrackSpec> { grid_parse_track_specs(s) }
+
+// ---------- named lines ----------
+
+// A named grid line: (name, 1-based line index).
+pub fn grid_parse_named_lines(s: str) -> Vec<(str, u64)> {
+    let out: Vec<(str, u64)> = []
+    let line: u64 = 1
+    let i: u64 = 0
+    let n = s.len()
+    // We walk tokens; brackets name the current line.
+    while i < n {
+        while i < n && grid_is_space(s.byte(i)) { i += 1 }
+        if i >= n { break }
+        if s.byte(i) == 91 { // '['
+            // parse bracket
+            let j = i + 1
+            while j < n && s.byte(j) != 93 { j += 1 }
+            let content = s[i + 1..j].clone()
+            for name in content.split(" ") {
+                let nm = name.trim()
+                if nm.len() > 0 { out.push((nm.clone(), line)) }
+            }
+            i = if j < n { j + 1 } else { n }
+            continue
+        }
+        // otherwise parse a track token (skip to next space/bracket)
+        let start = i
+        let parens: u64 = 0
+        while i < n {
+            let b = s.byte(i)
+            if b == 40 { parens += 1; i += 1 }
+            else if b == 41 && parens > 0 { parens -= 1; i += 1 }
+            else if parens == 0 && (grid_is_space(b) || b == 91) { break }
+            else { i += 1 }
+        }
+        let tok = s[start..i].trim()
+        if tok.len() > 0 {
+            // advance line count by repeat expansion if applicable
+            if tok.len() > 7 && grid_eq_ci(tok[0..7], "repeat(") && tok.ends_with(")") {
+                let body = tok[7..tok.len() - 1]
+                let comma = body.find(",") ?? body.len()
+                let head = body[0..comma].trim()
+                let (times, used) = grid_leading_number(head)
+                if used > 0 && times > 0 {
+                    // count inner tracks roughly: split inner by whitespace top-level
+                    let inner = body[comma + 1..]
+                    let ic: u64 = 0
+                    // count tokens in inner (best effort)
+                    let k: u64 = 0
+                    let pc: u64 = 0
+                    let has = false
+                    while k < inner.len() {
+                        while k < inner.len() && grid_is_space(inner.byte(k)) { k += 1 }
+                        if k >= inner.len() { break }
+                        // skip bracket tokens
+                        if inner.byte(k) == 91 {
+                            while k < inner.len() && inner.byte(k) != 93 { k += 1 }
+                            k += 1
+                            continue
+                        }
+                        let st = k
+                        let pp: u64 = 0
+                        while k < inner.len() {
+                            let bb = inner.byte(k)
+                            if bb == 40 { pp += 1; k += 1 }
+                            else if bb == 41 && pp > 0 { pp -= 1; k += 1 }
+                            else if pp == 0 && grid_is_space(bb) { break }
+                            else { k += 1 }
+                        }
+                        ic += 1
+                        has = true
+                    }
+                    if !has { ic = 1 }
+                    line += times * ic
+                    continue
+                } else {
+                    // auto-repeat: assume 1 repetition placeholder
+                    line += 1
+                    continue
+                }
+            } else {
+                line += 1
+            }
+        }
+    }
+    out
+}
+
+pub fn grid_find_named_line(names: Vec<(str, u64)>, name: str) -> Option<u64> {
+    let i: u64 = 0
+    while i < names.len() {
+        let pair = names[i]
+        if pair.0 == name { return .Some(pair.1) }
+        i += 1
+    }
+    .None
+}
+
+// Negative line resolution (CSS Grid §8.3): negative indices count from the end.
+pub fn grid_resolve_line(index: i64, track_count: u64) -> u64 {
+    let lines = track_count + 1
+    if index > 0 {
+        let u = index.to_u64()
+        if u > lines { lines } else { u }
+    } else if index < 0 {
+        let neg = (-index).to_u64()
+        if neg > lines { 1 } else { lines + 1 - neg }
+    } else {
+        0
+    }
+}
+
+// Legacy track parsing (wrapper-friendly) kept as spec parser returning GridTrack
+// via conversion is in grid.blood; here provide conversion batch.
+pub fn grid_parse_tracks_specs(s: str) -> Vec<GridTrackSpec> { grid_parse_track_specs(s) }
+pub fn grid_parse_track_specs_list(s: str) -> Vec<GridTrackSpec> { grid_parse_track_specs(s) }
+pub fn grid_parse_track_spec(s: str) -> GridTrackSpec {
+    let (t, _) = grid_parse_track_spec_token(s.trim())
+    t
+}
+
+// Resolve a spec list to pixel widths (basic: px/fixed/auto hint/fr/percent).
+pub fn grid_resolve_specs(tracks: Vec<GridTrackSpec>, available: u64, gap: u64) -> Vec<u64> {
+    // Convert to legacy tracks for resolution (minmax/percent best-effort).
+    let legacy: Vec<GridTrack> = []
+    for t in tracks {
+        if grid_spec_to_track(t) is .Some(tr) { legacy.push(tr) }
+    }
+    grid_resolve(legacy, available, gap)
+}
+
+// grid_resolve legacy is defined in grid.blood wrapper; but to avoid circular
+// dependency declare a local copy here too.

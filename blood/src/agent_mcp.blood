@@ -49,7 +49,7 @@ fn mcp_is_obj(v: JsonVal) -> bool {
 
 // ---------- JSON-RPC 2.0 envelopes (RFC 8259 via agent_json_quote) ----------
 
-fn mcp_json_write(v: JsonVal) -> str {
+pub fn mcp_json_write(v: JsonVal) -> str {
     match v {
         .Null => "null", .Bool(b) => mcp_bool(b),
         .Num(n) => {
@@ -94,7 +94,7 @@ fn mcp_err(id: str, code: i64, message: str) -> str {
 
 fn mcp_bool(b: bool) -> str { if b { "true" } else { "false" } }
 
-fn mcp_content(text: str, png_b64: Option<str>, is_error: bool) -> str {
+pub fn mcp_content(text: str, png_b64: Option<str>, is_error: bool) -> str {
     let out = "{\"content\":[{\"type\":\"text\",\"text\":${agent_json_quote(text)}}"
     match png_b64 {
         .Some(data) => out.push(",{\"type\":\"image\",\"mimeType\":\"image/png\",\"data\":${agent_json_quote(data)}}"),
@@ -114,26 +114,14 @@ fn mcp_tool_desc(name: str, desc: str, required: str, props: str) -> str {
     "{\"name\":${agent_json_quote(name)},\"description\":${agent_json_quote(desc)},\"inputSchema\":{\"type\":\"object\",\"properties\":${props},\"required\":${required}}}"
 }
 
-/// MCP `tools/list`: exactly four tools mapped onto the P1.2 step runner.
+/// MCP `tools/list`: the full 25-tool catalogue from agent_tools.blood.
 pub fn mcp_tools_list_result() -> str {
-    let out = "{\"tools\":["
-    out.push(mcp_tool_desc("open", "Open a URL or local HTML path and snapshot it",
-        "[\"url\"]", "{\"url\":{\"type\":\"string\",\"description\":\"http(s) URL or local file path\"}}"))
-    out.push(",")
-    out.push(mcp_tool_desc("do", "Run steps (click, fill, press, wait, snapshot, eval)",
-        "[]", "{\"argv\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}},\"sequence\":{\"type\":\"string\"},\"command\":{\"type\":\"string\"},\"target\":{\"type\":\"string\"},\"value\":{\"type\":\"string\"}}"))
-    out.push(",")
-    out.push(mcp_tool_desc("look", "Return snapshot, diff and PNG image", "[]", "{}"))
-    out.push(",")
-    out.push(mcp_tool_desc("eval", "Evaluate a JS expression in the page",
-        "[\"expression\"]", "{\"expression\":{\"type\":\"string\"}}"))
-    out.push("]}")
-    out
+    agent_tools_list_json()
 }
 
 // ---------- tool argument decoding ----------
 
-fn mcp_str_field(args: JsonVal, keys: [str]) -> Option<str> {
+pub fn mcp_str_field(args: JsonVal, keys: [str]) -> Option<str> {
     for k in keys {
         match json_get(args.clone(), k.clone()) {
             .Some(v) => return json_str(v),
@@ -152,7 +140,7 @@ fn mcp_split_words(s: str) -> Vec<str> {
     out
 }
 
-fn mcp_do_argv(args: JsonVal) -> Option<Vec<str>> {
+pub fn mcp_do_argv(args: JsonVal) -> Option<Vec<str>> {
     match json_get(args.clone(), "argv") {
         .Some(JsonVal.Arr(items)) => {
             let out: Vec<str> = []
@@ -216,7 +204,7 @@ fn mcp_push_line(move text: str, part: str) -> str {
     text
 }
 
-fn mcp_step_text(out: StepOutcome) -> str {
+pub fn mcp_step_text(out: StepOutcome) -> str {
     let text = mcp_push_line("", out.result.clone())
     let text = mcp_push_line(move text, out.snapshot.clone())
     let text = mcp_push_line(move text, out.diff.clone())
@@ -227,98 +215,7 @@ fn mcp_step_text(out: StepOutcome) -> str {
     text
 }
 
-// ---------- tool execution (one AgentSession across calls) ----------
-
-fn mcp_tool_open(move srv: McpServer, args: JsonVal) -> (McpServer, McpCall)
-    needs { std.sys.Fs, std.sys.Clock, http.Client } {
-    match mcp_str_field(args, ["url", "path", "target"]) {
-        .None => (move srv, mcp_call_err(MCP_ERR_PARAMS, "open requires a 'url' string")),
-        .Some(target) => {
-            let step = AgentStep {
-                cmd: .Open, arg1: target.clone(), arg2: "", raw: "open ${target}", error: "",
-            }
-            let (next, out) = agent_exec_step(move srv.sess, step)
-            srv.sess = move next
-            (move srv, mcp_call_ok(mcp_content(mcp_step_text(out.clone()), Option.None, !out.ok)))
-        }
-    }
-}
-
-fn mcp_tool_do(move srv: McpServer, args: JsonVal) -> (McpServer, McpCall)
-    needs { std.sys.Fs, std.sys.Clock, http.Client } {
-    let argv = match mcp_do_argv(args) {
-        .Some(v) => v,
-        .None => return (move srv, mcp_call_err(MCP_ERR_PARAMS, "do requires argv, sequence or command")),
-    }
-    let steps = agent_parse_do(argv)
-    let text = ""
-    for step in steps {
-        if step.cmd == .Bad {
-            return (move srv, mcp_call_err(MCP_ERR_PARAMS, step.error.clone()))
-        }
-        let (next, out) = agent_exec_step(move srv.sess, step)
-        srv.sess = move next
-        let part = mcp_step_text(out.clone())
-        if part.len() > 0 {
-            if text.len() > 0 { text.push("\n") }
-            text.push(part)
-        }
-        if !out.ok { return (move srv, mcp_call_ok(mcp_content(text, Option.None, true))) }
-    }
-    (move srv, mcp_call_ok(mcp_content(text, Option.None, false)))
-}
-
-fn mcp_tool_look(move srv: McpServer) -> (McpServer, McpCall) {
-    let step = AgentStep { cmd: .Snapshot, arg1: "", arg2: "", raw: "snapshot", error: "" }
-    let (next, out) = agent_dom_step(move srv.sess, step)
-    srv.sess = move next
-    let png: Option<str> = if srv.sess.st.width > 0 && srv.sess.st.height > 0
-        && srv.sess.st.pixels.len() == srv.sess.st.width * srv.sess.st.height * 4 {
-        let png = encode_png(srv.sess.st.width, srv.sess.st.height, srv.sess.st.pixels.view_of())
-        Option.Some(mcp_base64(png.view_of()))
-    } else { Option.None }
-    (move srv, mcp_call_ok(mcp_content(mcp_step_text(out.clone()), png, !out.ok)))
-}
-
-fn mcp_tool_eval(move srv: McpServer, args: JsonVal) -> (McpServer, McpCall) {
-    match mcp_str_field(args, ["expression", "code", "source"]) {
-        .None => (move srv, mcp_call_err(MCP_ERR_PARAMS, "eval requires an 'expression' string")),
-        .Some(expr) => {
-            let step = AgentStep { cmd: .Eval, arg1: expr.clone(), arg2: "", raw: "eval ${expr}", error: "" }
-            let (next, out) = agent_dom_step(move srv.sess, step)
-            srv.sess = move next
-            let text = if out.ok { out.result.clone() } else { "! ${out.error}".clone() }
-            (move srv, mcp_call_ok(mcp_content(text, Option.None, !out.ok)))
-        }
-    }
-}
-
-fn mcp_tool_call(move srv: McpServer, params: JsonVal) -> (McpServer, McpCall)
-    needs { std.sys.Fs, std.sys.Clock, http.Client } {
-    let name = match json_get(params.clone(), "name") {
-        .Some(v) => match json_str(v) {
-            .Some(s) => s,
-            .None => return (move srv, mcp_call_err(MCP_ERR_PARAMS, "tool name must be a string")),
-        },
-        .None => return (move srv, mcp_call_err(MCP_ERR_PARAMS, "missing tool name")),
-    }
-    let args = match json_get(params.clone(), "arguments") {
-        .Some(v) => {
-            if !mcp_is_obj(v.clone()) {
-                return (move srv, mcp_call_err(MCP_ERR_PARAMS, "arguments must be an object"))
-            }
-            v
-        }
-        .None => JsonVal.Obj([]),
-    }
-    match name {
-        "open" => mcp_tool_open(move srv, args),
-        "do" => mcp_tool_do(move srv, args),
-        "look" => mcp_tool_look(move srv),
-        "eval" => mcp_tool_eval(move srv, args),
-        _ => (move srv, mcp_call_err(MCP_ERR_PARAMS, "unknown tool '${name}'")),
-    }
-}
+// ---------- tool execution lives in agent_mcp_tools.blood ----------
 
 // ---------- JSON-RPC 2.0 dispatch ----------
 
@@ -370,7 +267,7 @@ pub fn mcp_dispatch(move srv: McpServer, line: str) -> (McpServer, str)
         if !mcp_is_obj(params.clone()) {
             return (move srv, mcp_err(id, MCP_ERR_PARAMS, "params must be an object"))
         }
-        let (next, call) = mcp_tool_call(move srv, params)
+        let (next, call) = mcp_tools_dispatch(move srv, params)
         let resp = if call.is_error {
             mcp_err(id, call.code, call.message)
         } else { mcp_ok(id, call.payload) }
