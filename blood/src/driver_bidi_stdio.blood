@@ -1,0 +1,68 @@
+namespace cruor
+
+// NDJSON stdio transport for the WebDriver BiDi subset driver
+// (`driver_bidi.blood`). Reads one JSON command object per line from stdin,
+// dispatches it via `bidi_dispatch`, and writes non-empty JSON responses back
+// to stdout terminated with '\n'.
+
+fn bidi_find_byte(data: [u8], needle: u8, start: u64) -> u64 {
+    let i = start
+    while i < data.len() && data[i] != needle { i += 1 }
+    i
+}
+
+fn bidi_emit(line: str) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    if line.len() > 0 {
+        let out = line.clone()
+        out.push("\n")
+        std.sys.Stdio.write_out(out)?
+    }
+}
+
+fn bidi_handle_line(raw: str, mut state: BidiDriverState) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    if raw.trim().len() == 0 { return }
+    match bidi_dispatch(raw, mut state) {
+        .Some(resp) => bidi_emit(resp)?,
+        .None => {},
+    }
+}
+
+/// Runs the BiDi NDJSON command loop over stdin/stdout until EOF.
+pub fn bidi_serve_loop() -> u8
+    needs { std.sys.Stdio }
+    fails { std.sys.IoError } {
+    let state = BidiDriverState.new()
+    let pending = std.bytes.Bytes.new()
+    loop {
+        let chunk = std.bytes.Bytes.new()
+        let n = std.sys.Stdio.read_in(mut chunk)?
+        if n == 0 { break }
+        pending.push_bytes(chunk.view_of())
+        let view = pending.view_of()
+        let nl = bidi_find_byte(view, 10u8, 0)
+        if nl >= view.len() { continue }
+        let raw_opt: Option<str> = try { Option.Some(std.text.from_utf8_slice(view[0..nl])?) } catch { std.Malformed { .. } => Option.None }
+        match raw_opt {
+            .Some(s) => bidi_handle_line(s, mut state)?,
+            .None => {
+                let resp = bidi_err(Option.None, "invalid argument", "invalid utf-8")
+                bidi_emit(bidi_serialize_response(resp))?
+            }
+        }
+        let rest = std.bytes.Bytes.new()
+        rest.push_bytes(view[nl + 1..view.len()])
+        pending = move rest
+    }
+    let tail = pending.view_of()
+    if tail.len() > 0 {
+        let tail_opt: Option<str> = try { Option.Some(std.text.from_utf8_slice(tail)?) } catch { std.Malformed { .. } => Option.None }
+        match tail_opt {
+            .Some(s) => bidi_handle_line(s, mut state)?,
+            .None => {
+                let resp = bidi_err(Option.None, "invalid argument", "invalid utf-8")
+                bidi_emit(bidi_serialize_response(resp))?
+            }
+        }
+    }
+    0u8
+}

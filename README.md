@@ -11,7 +11,7 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/anomalyco/blood"><img src="https://img.shields.io/badge/Blood-0.0.19-crimson.svg" alt="Blood"></a>
+  <a href="https://github.com/anomalyco/blood"><img src="https://img.shields.io/badge/Blood-0.0.23-crimson.svg" alt="Blood"></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT%20OR%20Apache--2.0-blue.svg" alt="License"></a>
 </p>
 
@@ -23,8 +23,8 @@
 </p>
 
 > **Pre-Alpha `v0.1.0`** · **motor 100 % Blood, sin Rust** (el árbol Rust está retirado en `crates/_retired/`).
-> `tools/blood1 check`, `tools/blood1 build` y `tools/blood1 test` (**2519** bloques `test` en
-> `blood/src/*.blood` tras W18-W20 batch G; ver gate vigente). **Landlock FFI activo en el renderer headless**
+> `tools/blood1 check`, `tools/blood1 build` y `tools/blood1 test` (**2609** bloques `test` en
+> `blood/src/*.blood`; ver gate vigente). **Landlock FFI activo en el renderer headless**
 > (hallazgo #33: `landlock: enforced` vía `third_party/ui/linux/sandbox_linux.c`); el shell
 > de una sola ventana `--ui` no está bajo Landlock. Caché HTTP y cookies persisten en disco
 > (`.cruor-data`) y están conectados a `--ui` ([`H6-CACHE-COOKIES-FRAMES.md`](docs/blood-port/H6-CACHE-COOKIES-FRAMES.md)).
@@ -59,7 +59,7 @@ Historial de versiones: **[`CHANGELOG.md`](CHANGELOG.md)**. El plan operativo de
 
 ## Empieza en 60 segundos
 
-Requisitos: **Blood 0.0.19** (fijado en `blood/workspace.blood` y `blood/package.lock`;
+Requisitos: **Blood 0.0.23** (fijado en `blood/workspace.blood` y `blood/package.lock`;
 el CLI cambia de toolchain automáticamente según ese pin). Para la ventana gráfica, X11 o Wayland.
 
 ```bash
