@@ -1,0 +1,208 @@
+namespace cruor
+
+// Core at-rule parsing: kinds, raw AtRule, specific layer/container/scope parsers.
+
+const MAX_ATRULE_DEPTH: u64 = 32
+const MAX_ATRULE_NESTING: u64 = 16
+
+@derive(Copy, Eq)
+pub enum AtRuleKind {
+    Supports,
+    Layer,
+    Container,
+    Scope,
+    Import,
+    Charset,
+    Unknown,
+}
+
+pub struct AtRule {
+    pub kind: AtRuleKind,
+    pub name: str,
+    pub prelude: str,
+    pub block: Option<str>,
+    pub body: str,
+    pub content: str,
+    pub has_block: bool,
+    pub raw: str,
+}
+
+// (structs moved to css_atrules_extra.blood)
+
+// ---------- byte helpers ----------
+
+fn atr_is_space(b: u8) -> bool {
+    b == 32 || b == 9 || b == 10 || b == 13
+}
+
+fn atr_is_ident_char(b: u8) -> bool {
+    (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || b == 95 || b == 45 || (b >= 48 && b <= 57) || b >= 128
+}
+
+fn atr_eq_ignore_ascii_case(a: str, b: str) -> bool {
+    if a.len() != b.len() { return false }
+    let i: u64 = 0
+    while i < a.len() {
+        let x = a.byte(i)
+        let y = b.byte(i)
+        let xl = if x >= 65 && x <= 90 { x + 32 } else { x }
+        let yl = if y >= 65 && y <= 90 { y + 32 } else { y }
+        if xl != yl { return false }
+        i += 1
+    }
+    true
+}
+
+fn to_ascii_lowercase(s: str) -> str {
+    let out = std.bytes.Bytes.new()
+    let i: u64 = 0
+    while i < s.len() {
+        let b = s.byte(i)
+        if b >= 65 && b <= 90 {
+            out.push_byte(b + 32)
+        } else {
+            out.push_byte(b)
+        }
+        i += 1
+    }
+    (out.to_str() catch { std.Malformed { .. } => "" }).clone()
+}
+
+fn skip_ws_str(s: str, from: u64) -> u64 {
+    let i = from
+    while i < s.len() && atr_is_space(s.byte(i)) {
+        i += 1
+    }
+    i
+}
+
+fn atr_balanced(s: str) -> bool {
+    let depth_paren: u64 = 0
+    let depth_brace: u64 = 0
+    let quote: u8 = 0
+    let i: u64 = 0
+    let n = s.len()
+    while i < n {
+        let b = s.byte(i)
+        if quote != 0 {
+            if b == 92 {
+                i += 2
+                continue
+            }
+            if b == quote {
+                quote = 0
+            }
+            i += 1
+            continue
+        }
+        if b == 34 || b == 39 {
+            quote = b
+            i += 1
+            continue
+        }
+        if b == 92 {
+            i += 2
+            continue
+        }
+        if b == 40 {
+            depth_paren += 1
+            if depth_paren > MAX_ATRULE_DEPTH { return false }
+            i += 1
+            continue
+        }
+        if b == 41 {
+            if depth_paren == 0 { return false }
+            depth_paren -= 1
+            i += 1
+            continue
+        }
+        if b == 123 {
+            depth_brace += 1
+            if depth_brace > MAX_ATRULE_DEPTH { return false }
+            i += 1
+            continue
+        }
+        if b == 125 {
+            if depth_brace == 0 { return false }
+            depth_brace -= 1
+            i += 1
+            continue
+        }
+        i += 1
+    }
+    quote == 0 && depth_paren == 0 && depth_brace == 0
+}
+
+fn atr_extract_block(text: str, open_idx: u64) -> Option<(str, u64)> {
+    if open_idx >= text.len() || text.byte(open_idx) != 123 {
+        return .None
+    }
+    let depth: u64 = 1
+    let paren_depth: u64 = 0
+    let quote: u8 = 0
+    let i: u64 = open_idx + 1
+    let n = text.len()
+    while i < n {
+        let b = text.byte(i)
+        if quote != 0 {
+            if b == 92 {
+                i += 2
+                continue
+            }
+            if b == quote {
+                quote = 0
+            }
+            i += 1
+            continue
+        }
+        if b == 34 || b == 39 {
+            quote = b
+            i += 1
+            continue
+        }
+        if b == 92 {
+            i += 2
+            continue
+        }
+        if b == 40 {
+            paren_depth += 1
+            if paren_depth > MAX_ATRULE_DEPTH { return .None }
+            i += 1
+            continue
+        }
+        if b == 41 {
+            if paren_depth == 0 { return .None }
+            paren_depth -= 1
+            i += 1
+            continue
+        }
+        if b == 123 {
+            depth += 1
+            if depth > MAX_ATRULE_DEPTH { return .None }
+            i += 1
+            continue
+        }
+        if b == 125 {
+            depth -= 1
+            if depth == 0 {
+                let body = text[open_idx + 1..i].clone()
+                return .Some((body, i + 1))
+            }
+            i += 1
+            continue
+        }
+        i += 1
+    }
+    .None
+}
+
+fn kind_from_name(name: str) -> AtRuleKind {
+    if atr_eq_ignore_ascii_case(name, "supports") { return .Supports }
+    if atr_eq_ignore_ascii_case(name, "layer") { return .Layer }
+    if atr_eq_ignore_ascii_case(name, "container") { return .Container }
+    if atr_eq_ignore_ascii_case(name, "scope") { return .Scope }
+    if atr_eq_ignore_ascii_case(name, "import") { return .Import }
+    if atr_eq_ignore_ascii_case(name, "charset") { return .Charset }
+    .Unknown
+}
+

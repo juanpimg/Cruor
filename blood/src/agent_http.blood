@@ -1,0 +1,282 @@
+namespace cruor
+
+// Pure HTTP service front-end model (routing, auth, origin, sessions, OpenAPI
+// generation). Clean-room from HTTP/1.1 semantics (RFC 7230/7231/7235),
+// OpenAPI 3.0.3 and MCP conventions. No I/O, no network, no global state.
+//
+// shortcut: bearer comparison folds lengths and bytes without short-circuit on
+// mismatch, but is not crypto-grade (no std.crypto.ct_eq in Blood); subir when
+// a constant-time primitive is available.
+// shortcut: rate limiter is a pure (count, elapsed_ms, limit) predicate, not a
+// token bucket with state; callers track counters; subir with a stateful limiter.
+// shortcut: session keys are validated (alphanumerics + - _), max 128 bytes;
+// richer sanitisation (base64url) subir with P1.7b.
+
+pub struct HttpServiceConfig {
+    pub bind_host: str = "127.0.0.1",
+    pub port: u64 = 9222,
+    pub token: str = "",
+    pub allow_private: bool = false,
+    pub allowed_origins: Vec<str> = [],
+    pub max_body_bytes: u64 = 1048576,
+    pub rate_limit_per_s: u64 = 256,
+}
+
+pub struct ServiceRequest {
+    pub method: str,
+    pub path: str,
+    pub query: str = "",
+    pub headers: Vec<(str, str)> = [],
+    pub body: str = "",
+    pub remote_addr: str = "",
+}
+
+pub struct ServiceResponse {
+    pub status: u64,
+    pub content_type: str,
+    pub headers: Vec<(str, str)> = [],
+    pub body: str = "",
+}
+
+// ---------- helpers ----------
+
+fn service_lower(s: str) -> str {
+    let out = ""
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b >= 65 && b <= 90 { out.push_byte(b + 32) } else { out.push_byte(b) }
+    }
+    out
+}
+
+fn service_upper(s: str) -> str {
+    let out = ""
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b >= 97 && b <= 122 { out.push_byte(b - 32) } else { out.push_byte(b) }
+    }
+    out
+}
+
+pub fn service_default_config() -> HttpServiceConfig {
+    HttpServiceConfig {
+        bind_host: "127.0.0.1".clone(),
+        port: 9222,
+        token: "".clone(),
+        allow_private: false,
+        allowed_origins: [],
+        max_body_bytes: 1048576,
+        rate_limit_per_s: 256,
+    }
+}
+
+pub fn service_header(req: ServiceRequest, name: str) -> Option<str> {
+    let target = service_lower(name)
+    for pair in req.headers {
+        if service_lower(pair.0.clone()) == target {
+            return Option.Some(pair.1.trim().clone())
+        }
+    }
+    Option.None
+}
+
+pub fn service_ct_eq(a: str, b: str) -> bool {
+    if a.len() != b.len() { return false }
+    let diff: u64 = 0
+    let i: u64 = 0
+    while i < a.len() {
+        if a.byte(i) != b.byte(i) { diff = 1 }
+        i += 1
+    }
+    diff == 0
+}
+
+pub fn service_is_loopback_addr(addr: str) -> bool {
+    let t = addr.trim()
+    if t.len() == 0 { return false }
+    match net_parse_ip(t) {
+        .Some(ip) => net_ip_class(ip) == IpClass.Loopback,
+        .None => service_lower(t) == "localhost",
+    }
+}
+
+pub fn service_rate_allow(count: u64, elapsed_ms: u64, limit: u64) -> bool {
+    if limit == 0 { return count == 0 }
+    count * 1000 <= elapsed_ms * limit
+}
+
+fn service_json(status: u64, body: str) -> ServiceResponse {
+    ServiceResponse { status, content_type: "application/json".clone(), headers: [], body: body.clone() }
+}
+
+fn service_text(status: u64, content_type: str, body: str) -> ServiceResponse {
+    ServiceResponse { status, content_type: content_type.clone(), headers: [], body: body.clone() }
+}
+
+fn service_origin_host_allowed(origin: str, allowed: Vec<str>) -> bool {
+    if allowed.len() == 0 { return true }
+    let host = agent_host_from_url(origin.clone())
+    let h = if host.len() > 0 { host } else { origin.trim().clone() }
+    if h == "null" { return false }
+    agent_origin_allowed(h, allowed)
+}
+
+// ---------- session key ----------
+
+fn service_parse_cookie(cookie_header: str, name: str) -> Option<str> {
+    let target = service_lower(name)
+    for part in cookie_header.split(";") {
+        let p = part.trim()
+        if p.len() == 0 { continue }
+        let eq = p.find("=") ?? p.len()
+        if eq >= p.len() { continue }
+        let n = p[0..eq].trim()
+        if service_lower(n.clone()) != target { continue }
+        let v = p[eq + 1..p.len()].trim()
+        // strip surrounding quotes
+        let val = if v.len() >= 2 && v.byte(0) == 34 && v.byte(v.len() - 1) == 34 {
+            v[1..v.len() - 1].clone()
+        } else { v.clone() }
+        return Option.Some(val)
+    }
+    Option.None
+}
+
+fn service_sanitize_session_key(raw: str) -> Option<str> {
+    let t = raw.trim()
+    if t.len() == 0 || t.len() > 128 { return Option.None }
+    let out = ""
+    for i in 0..t.len() {
+        let b = t.byte(i)
+        let ok = (b >= 48 && b <= 57) || (b >= 65 && b <= 90)
+            || (b >= 97 && b <= 122) || b == 45 || b == 95
+        if !ok { return Option.None }
+        out.push_byte(b)
+    }
+    Option.Some(out)
+}
+
+pub fn service_session_key(headers: Vec<(str, str)>) -> Option<str> {
+    // X-Cruor-Session header takes precedence.
+    let candidate: Option<str> = Option.None
+    for pair in headers.clone() {
+        if service_lower(pair.0.clone()) == "x-cruor-session" {
+            candidate = Option.Some(pair.1.clone())
+        }
+    }
+    if candidate.is_none() {
+        for pair in headers {
+            if service_lower(pair.0.clone()) == "cookie" {
+                let c = service_parse_cookie(pair.1.clone(), "X-Cruor-Session")
+                if c.is_some() { candidate = c; break }
+                let c2 = service_parse_cookie(pair.1.clone(), "cruor_session")
+                if c2.is_some() { candidate = c2; break }
+            }
+        }
+    }
+    match candidate {
+        .Some(raw) => service_sanitize_session_key(raw),
+        .None => Option.None,
+    }
+}
+
+// ---------- OpenAPI ----------
+
+pub fn service_openapi_json() -> str {
+    let ops: Vec<str> = []
+    ops.push("html".clone()); ops.push("text".clone()); ops.push("markdown".clone())
+    ops.push("links".clone()); ops.push("metadata".clone()); ops.push("tables".clone())
+    ops.push("extract".clone()); ops.push("evaluate".clone())
+    let entries: Vec<str> = []
+    entries.push("\"/health\":{\"get\":{\"responses\":{\"200\":{\"description\":\"OK\"}}}}".clone())
+    entries.push("\"/ready\":{\"get\":{\"responses\":{\"200\":{\"description\":\"OK\"}}}}".clone())
+    entries.push("\"/metrics\":{\"get\":{\"responses\":{\"200\":{\"description\":\"OK\"}}}}".clone())
+    entries.push("\"/openapi.json\":{\"get\":{\"responses\":{\"200\":{\"description\":\"OK\"}}}}".clone())
+    for op in ops {
+        let e = "\"/v1/${op}\":{\"get\":{\"responses\":{\"200\":{\"description\":\"OK\"}}},\"post\":{\"responses\":{\"200\":{\"description\":\"OK\"}}}}"
+        entries.push(e.clone())
+    }
+    let paths = ""
+    for i in 0..entries.len() {
+        if i > 0 { paths.push(",") }
+        paths.push(entries[i].clone())
+    }
+    "{\"openapi\":\"3.0.3\",\"info\":{\"title\":\"Cruor HTTP Service\",\"version\":\"0.1.0\"},\"paths\":{${paths}}}"
+}
+
+// ---------- router ----------
+
+pub fn service_route(req: ServiceRequest, cfg: HttpServiceConfig) -> ServiceResponse {
+    // body size cap (413)
+    if req.body.len() > cfg.max_body_bytes {
+        return service_json(413, "{\"error\":\"payload too large\"}")
+    }
+    // origin check
+    match service_header(req.clone(), "Origin") {
+        .Some(origin) => {
+            if cfg.allowed_origins.len() > 0
+                && !service_origin_host_allowed(origin, cfg.allowed_origins.clone()) {
+                return service_json(403, "{\"error\":\"origin not allowed\"}")
+            }
+        }
+        .None => {},
+    }
+    // auth
+    if cfg.token.len() > 0 {
+        match service_header(req.clone(), "Authorization") {
+            .Some(auth) => {
+                let prefix = "bearer "
+                let lower = service_lower(auth.clone())
+                if auth.len() < prefix.len() || !lower.starts_with(prefix) {
+                    return service_json(401, "{\"error\":\"unauthorized\"}")
+                }
+                let provided = auth[prefix.len()..auth.len()].trim().clone()
+                if !service_ct_eq(provided, cfg.token.clone()) {
+                    return service_json(401, "{\"error\":\"unauthorized\"}")
+                }
+            }
+            .None => return service_json(401, "{\"error\":\"unauthorized\"}"),
+        }
+    } else {
+        if !service_is_loopback_addr(req.remote_addr.clone()) {
+            return service_json(403, "{\"error\":\"forbidden: non-loopback requires token\"}")
+        }
+    }
+    let method = service_upper(req.method.clone())
+    let path = req.path.clone()
+
+    if path == "/health" {
+        if method != "GET" { return service_json(405, "{\"error\":\"method not allowed\"}") }
+        return service_json(200, "{\"status\":\"ok\"}")
+    }
+    if path == "/ready" {
+        if method != "GET" { return service_json(405, "{\"error\":\"method not allowed\"}") }
+        return service_json(200, "{\"status\":\"ready\"}")
+    }
+    if path == "/metrics" {
+        if method != "GET" { return service_json(405, "{\"error\":\"method not allowed\"}") }
+        let body = "cruor_up 1\ncruor_requests_total 0\n"
+        return service_text(200, "text/plain".clone(), body)
+    }
+    if path == "/openapi.json" {
+        if method != "GET" { return service_json(405, "{\"error\":\"method not allowed\"}") }
+        return service_json(200, service_openapi_json())
+    }
+    let ops: Vec<str> = []
+    ops.push("html".clone()); ops.push("text".clone()); ops.push("markdown".clone())
+    ops.push("links".clone()); ops.push("metadata".clone()); ops.push("tables".clone())
+    ops.push("extract".clone()); ops.push("evaluate".clone())
+    if path.starts_with("/v1/") {
+        let op = path[4..path.len()].clone()
+        let known = false
+        for o in ops { if o == op { known = true } }
+        if !known {
+            return service_json(404, "{\"error\":\"not found\"}")
+        }
+        if method != "GET" && method != "POST" {
+            return service_json(405, "{\"error\":\"method not allowed\"}")
+        }
+        return service_json(200, "{\"status\":\"ok\",\"operation\":\"${op}\"}")
+    }
+    service_json(404, "{\"error\":\"not found\"}")
+}

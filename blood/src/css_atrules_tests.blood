@@ -1,0 +1,211 @@
+namespace cruor
+
+// Tests for css_atrules.blood / css_atrules_layers.blood.
+
+fn atr_test_env(props: Vec<str>) -> SupportsEnv {
+    SupportsEnv { known_properties: props.clone(), custom_props: [] }
+}
+
+test "parse supports at-rule" {
+    let r = parse_at_rule("@supports (display: grid) { .a { width: 1px } }")
+    assert r is .Some(_)
+    let .Some(rule) = r else { assert false; return }
+    assert rule.kind == .Supports
+    assert rule.has_block
+    assert rule.prelude == "(display: grid)"
+    assert rule.body.contains("width")
+}
+
+test "parse supports specific" {
+    let r = parse_supports("@supports (display: grid) { }")
+    assert r is .Some(_)
+    let .Some(s) = r else { assert false; return }
+    assert s.condition == "(display: grid)"
+}
+
+test "parse layer block and statement" {
+    let r1 = parse_layer("@layer base, theme { }")
+    assert r1 is .Some(_)
+    let .Some(l1) = r1 else { assert false; return }
+    assert l1.names.len() == 2
+    assert l1.names[0] == "base"
+    assert l1.names[1] == "theme"
+    assert l1.has_block
+    let r2 = parse_layer("@layer base, theme;")
+    assert r2 is .Some(_)
+    let .Some(l2) = r2 else { assert false; return }
+    assert !l2.has_block
+}
+
+test "parse container at-rule" {
+    let r = parse_container("@container (min-width: 400px) { .x { color: red } }")
+    assert r is .Some(_)
+    let .Some(c) = r else { assert false; return }
+    assert c.name is .None
+    assert c.condition == "(min-width: 400px)"
+    let r2 = parse_container("@container sidebar (min-width: 400px) { }")
+    assert r2 is .Some(_)
+    let .Some(c2) = r2 else { assert false; return }
+    assert c2.name == .Some("sidebar")
+}
+
+test "parse scope at-rule" {
+    let r = parse_scope("@scope (.root) to (.limit) { }")
+    assert r is .Some(_)
+    let .Some(s) = r else { assert false; return }
+    assert s.root == "(.root)"
+    assert s.limit == "(.limit)"
+    let r2 = parse_scope("@scope to (.limit) { }")
+    assert r2 is .Some(_)
+    let .Some(s2) = r2 else { assert false; return }
+    assert s2.root == ""
+    assert s2.limit == "(.limit)"
+}
+
+test "parse import at-rule" {
+    let r = parse_import("@import url(\"a.css\") layer(base) supports(display: grid) screen and (min-width: 1px);")
+    assert r is .Some(_)
+    let .Some(imp) = r else { assert false; return }
+    assert imp.url == "a.css"
+    assert imp.layer is .Some(_)
+    let .Some(layer) = imp.layer else { assert false; return }
+    assert layer.len() == 1
+    assert layer[0] == "base"
+    assert imp.supports is .Some(_)
+    assert imp.media.contains("screen")
+}
+
+test "parse import anonymous layer" {
+    let r = parse_import("@import url(b.css) layer;")
+    assert r is .Some(_)
+    let .Some(imp) = r else { assert false; return }
+    assert imp.layer is .Some(_)
+    let .Some(layer) = imp.layer else { assert false; return }
+    assert layer.len() == 0
+}
+
+test "parse at-rules list" {
+    let r = parse_at_rules("@charset \"utf-8\"; @import url(x.css); p { color: red }")
+    assert r is .Some(_)
+    let .Some(rules) = r else { assert false; return }
+    assert rules.len() == 3
+    assert rules[0].kind == .Charset
+    assert rules[1].kind == .Import
+}
+
+test "malformed unbalanced" {
+    assert parse_at_rule("@supports (display: grid { }").is_none()
+    assert parse_at_rule("@layer a { } }").is_none()
+    assert parse_at_rule("@container (min-width: 1px { }").is_none()
+}
+
+test "depth cap" {
+    let prefix = "@supports "
+    let mutbuf = prefix
+    let i: u64 = 0
+    while i < 40 {
+        mutbuf.push("(")
+        i += 1
+    }
+    mutbuf.push("a: b")
+    let j: u64 = 0
+    while j < 40 {
+        mutbuf.push(")")
+        j += 1
+    }
+    mutbuf.push(" { }")
+    assert parse_at_rule(mutbuf).is_none()
+}
+
+test "supports truth table" {
+    let env = atr_test_env(["display", "color"])
+    assert supports_eval("(display: grid)", env)
+    assert supports_eval("(color: red)", env)
+    assert !supports_eval("(foo: bar)", env)
+    assert supports_eval("not (foo: bar)", env)
+    assert supports_eval("(display: grid) and (color: red)", env)
+    assert !supports_eval("(display: grid) and (foo: bar)", env)
+    assert supports_eval("(foo: bar) or (display: grid)", env)
+    assert supports_eval("not ((foo: bar) and (bar: baz))", env)
+}
+
+test "supports nested parens" {
+    let env = atr_test_env(["display"])
+    assert supports_eval("((display: grid))", env)
+    assert supports_eval("not (not (display: grid))", env)
+}
+
+test "supports custom props" {
+    let env = SupportsEnv { known_properties: [], custom_props: ["--x"] }
+    assert supports_eval("(--x: 1)", env)
+    assert !supports_eval("(--y: 1)", env)
+}
+
+test "supports selector function" {
+    let env = atr_test_env([])
+    assert supports_eval("selector(.foo)", env)
+}
+
+test "layer ordering" {
+    let order = LayerOrder.new()
+    order.push("base")
+    order.push("theme")
+    order.push("utilities")
+    assert layer_rank(order, "base") == 0
+    assert layer_rank(order, "theme") == 1
+    assert layer_rank(order, "utilities") == 2
+    assert layer_rank(order, "missing") == 3
+    assert layer_priority_compare("base", "theme", order) == .Less
+    assert layer_priority_compare("theme", "base", order) == .Greater
+    assert layer_priority_compare("base", "base", order) == .Equal
+}
+
+test "layer flatten nested" {
+    let parts: Vec<str> = ["a", "b", "c"]
+    assert layer_flatten(parts) == "a.b.c"
+    let name = layer_name_flatten("A.B")
+    assert name == "a.b"
+}
+
+test "layer reverse for important" {
+    let order = LayerOrder.new()
+    order.push("base")
+    order.push("theme")
+    let p1 = CascadePriority { origin: .Author, important: false, layer_rank: layer_rank(order, "base"), specificity: 1, source_order: 1 }
+    let p2 = CascadePriority { origin: .Author, important: false, layer_rank: layer_rank(order, "theme"), specificity: 1, source_order: 2 }
+    assert cascade_priority_compare(p1, p2) == .Less
+    let i1 = CascadePriority { origin: .Author, important: true, layer_rank: layer_rank(order, "base"), specificity: 1, source_order: 1 }
+    let i2 = CascadePriority { origin: .Author, important: true, layer_rank: layer_rank(order, "theme"), specificity: 1, source_order: 2 }
+    assert cascade_priority_compare(i1, i2) == .Greater
+}
+
+test "cascade origin ordering" {
+    let ua = CascadePriority { origin: .UserAgent, important: false, layer_rank: 0, specificity: 0, source_order: 0 }
+    let author = CascadePriority { origin: .Author, important: false, layer_rank: 0, specificity: 0, source_order: 0 }
+    assert cascade_priority_compare(ua, author) == .Less
+    let author_imp = CascadePriority { origin: .Author, important: true, layer_rank: 0, specificity: 0, source_order: 0 }
+    assert cascade_priority_compare(author, author_imp) == .Less
+}
+
+test "imports valid ordering" {
+    let r = parse_at_rules("@import url(a.css); @layer x; p { color: red }")
+    assert r is .Some(_)
+    let .Some(rules) = r else { assert false; return }
+    assert imports_valid(rules)
+    let r2 = parse_at_rules("p { color: red } @import url(a.css);")
+    assert r2 is .Some(_)
+    let .Some(rules2) = r2 else { assert false; return }
+    assert !imports_valid(rules2)
+}
+
+test "imports valid names" {
+    assert imports_valid_names(["style", "import"]) == false
+    assert imports_valid_names(["charset", "import", "layer-statement"]) == true
+}
+
+test "anonymous layer note" {
+    let order = LayerOrder.new()
+    order.push("")
+    order.push("")
+    assert order.names.len() >= 1
+}

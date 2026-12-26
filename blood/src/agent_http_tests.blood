@@ -1,0 +1,189 @@
+namespace cruor
+
+// Tests for agent_http.blood: config defaults/caps, routing, auth, origin,
+// non-loopback guard, body cap, 404/405, health/ready/metrics, openapi,
+// rate helper, session key.
+
+fn http_cfg_default() -> HttpServiceConfig { service_default_config() }
+
+fn http_req(method: str, path: str, remote: str) -> ServiceRequest {
+    ServiceRequest { method: method.clone(), path: path.clone(), query: "", headers: [], body: "", remote_addr: remote.clone() }
+}
+
+fn http_req_body(method: str, path: str, body: str, remote: str) -> ServiceRequest {
+    ServiceRequest { method: method.clone(), path: path.clone(), query: "", headers: [], body: body.clone(), remote_addr: remote.clone() }
+}
+
+fn http_req_headers(method: str, path: str, headers: Vec<(str, str)>, remote: str) -> ServiceRequest {
+    ServiceRequest { method: method.clone(), path: path.clone(), query: "", headers: headers.clone(), body: "", remote_addr: remote.clone() }
+}
+
+test "config safe defaults" {
+    let c = service_default_config()
+    assert c.bind_host == "127.0.0.1"
+    assert c.port == 9222
+    assert c.token == ""
+    assert !c.allow_private
+    assert c.allowed_origins.len() == 0
+    assert c.max_body_bytes == 1048576
+    assert c.rate_limit_per_s == 256
+}
+
+test "ct eq helper" {
+    assert service_ct_eq("abc", "abc")
+    assert !service_ct_eq("abc", "abd")
+    assert !service_ct_eq("abc", "abcd")
+    assert service_ct_eq("", "")
+}
+
+test "rate helper boundaries" {
+    assert service_rate_allow(0, 0, 256)
+    assert service_rate_allow(256, 1000, 256)
+    assert !service_rate_allow(257, 1000, 256)
+    assert !service_rate_allow(1, 0, 256)
+    // limit 0 only allows zero
+    assert service_rate_allow(0, 1000, 0)
+    assert !service_rate_allow(1, 1000, 0)
+}
+
+test "loopback addr detection" {
+    assert service_is_loopback_addr("127.0.0.1")
+    assert service_is_loopback_addr("::1")
+    assert service_is_loopback_addr("localhost")
+    assert !service_is_loopback_addr("8.8.8.8")
+    assert !service_is_loopback_addr("")
+}
+
+test "health ready metrics routes" {
+    let c = http_cfg_default()
+    let r = service_route(http_req("GET", "/health", "127.0.0.1"), c.clone())
+    assert r.status == 200
+    assert r.content_type == "application/json"
+    assert r.body.contains("ok")
+
+    let r2 = service_route(http_req("GET", "/ready", "127.0.0.1"), c.clone())
+    assert r2.status == 200
+    assert r2.body.contains("ready")
+
+    let r3 = service_route(http_req("GET", "/metrics", "127.0.0.1"), c.clone())
+    assert r3.status == 200
+    assert r3.content_type.contains("text/plain")
+    assert r3.body.contains("cruor_up")
+}
+
+test "openapi route and determinism" {
+    let c = http_cfg_default()
+    let r = service_route(http_req("GET", "/openapi.json", "127.0.0.1"), c)
+    assert r.status == 200
+    assert r.content_type == "application/json"
+    match json_parse(r.body.clone()) {
+        .Some(v) => {
+            assert json_get(v.clone(), "openapi").is_some()
+            match json_get(v.clone(), "paths") {
+                .Some(JsonVal.Obj(_)) => {},
+                _ => assert false,
+            }
+            let paths = json_get(v.clone(), "paths") ?? JsonVal.Obj([])
+            // check a few paths
+            assert json_get(paths.clone(), "/health").is_some()
+            assert json_get(paths.clone(), "/ready").is_some()
+            assert json_get(paths.clone(), "/metrics").is_some()
+            assert json_get(paths.clone(), "/v1/html").is_some()
+            assert json_get(paths.clone(), "/v1/evaluate").is_some()
+        }
+        .None => assert false,
+    }
+    let a = service_openapi_json()
+    let b = service_openapi_json()
+    assert a == b
+}
+
+test "v1 routes get and post" {
+    let c = http_cfg_default()
+    let ops: Vec<str> = []
+    ops.push("html".clone()); ops.push("text".clone()); ops.push("markdown".clone())
+    ops.push("links".clone()); ops.push("metadata".clone()); ops.push("tables".clone())
+    ops.push("extract".clone()); ops.push("evaluate".clone())
+    for op in ops {
+        let path = "/v1/${op}"
+        let r1 = service_route(http_req("GET", path.clone(), "127.0.0.1"), c.clone())
+        assert r1.status == 200
+        assert r1.content_type == "application/json"
+        let r2 = service_route(http_req("POST", path.clone(), "127.0.0.1"), c.clone())
+        assert r2.status == 200
+    }
+}
+
+test "unknown route 404" {
+    let c = http_cfg_default()
+    let r = service_route(http_req("GET", "/nope", "127.0.0.1"), c)
+    assert r.status == 404
+    assert r.content_type == "application/json"
+}
+
+test "method not allowed 405" {
+    let c = http_cfg_default()
+    let r = service_route(http_req("POST", "/health", "127.0.0.1"), c.clone())
+    assert r.status == 405
+    let r2 = service_route(http_req("DELETE", "/v1/html", "127.0.0.1"), c)
+    assert r2.status == 405
+}
+
+test "body cap 413" {
+    let c = http_cfg_default()
+    c.max_body_bytes = 4
+    let r = service_route(http_req_body("POST", "/v1/html", "12345", "127.0.0.1"), c)
+    assert r.status == 413
+}
+
+test "auth 401 and 403" {
+    let c = http_cfg_default()
+    c.token = "secret".clone()
+    // missing
+    let r = service_route(http_req("GET", "/health", "127.0.0.1"), c.clone())
+    assert r.status == 401
+    // wrong
+    let headers: Vec<(str, str)> = [("Authorization".clone(), "Bearer wrong".clone())]
+    let r2 = service_route(http_req_headers("GET", "/health", headers, "127.0.0.1"), c.clone())
+    assert r2.status == 401
+    // correct
+    let headers2: Vec<(str, str)> = [("Authorization".clone(), "Bearer secret".clone())]
+    let r3 = service_route(http_req_headers("GET", "/health", headers2, "127.0.0.1"), c)
+    assert r3.status == 200
+}
+
+test "origin allow and deny" {
+    let c = http_cfg_default()
+    c.allowed_origins = ["example.com".clone()]
+    // denied
+    let headers: Vec<(str, str)> = [("Origin".clone(), "http://evil.com".clone())]
+    let r = service_route(http_req_headers("GET", "/health", headers, "127.0.0.1"), c.clone())
+    assert r.status == 403
+    // allowed
+    let headers2: Vec<(str, str)> = [("Origin".clone(), "http://example.com".clone())]
+    let r2 = service_route(http_req_headers("GET", "/health", headers2, "127.0.0.1"), c)
+    assert r2.status == 200
+}
+
+test "non-loopback empty token 403" {
+    let c = http_cfg_default() // token empty
+    let r = service_route(http_req("GET", "/health", "8.8.8.8"), c)
+    assert r.status == 403
+}
+
+test "session key from header and cookie" {
+    let headers: Vec<(str, str)> = [("X-Cruor-Session".clone(), "abc-123".clone())]
+    assert service_session_key(headers.clone()) == Option.Some("abc-123".clone())
+
+    let headers2: Vec<(str, str)> = [("Cookie".clone(), "foo=bar; X-Cruor-Session=sess_42".clone())]
+    assert service_session_key(headers2) == Option.Some("sess_42".clone())
+
+    // invalid chars
+    let headers3: Vec<(str, str)> = [("X-Cruor-Session".clone(), "bad value".clone())]
+    assert service_session_key(headers3).is_none()
+
+    // too long
+    let long = "a".repeat(200)
+    let headers4: Vec<(str, str)> = [("X-Cruor-Session".clone(), long)]
+    assert service_session_key(headers4).is_none()
+}

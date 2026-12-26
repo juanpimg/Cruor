@@ -257,3 +257,18 @@ Batch F **DONE** (2425/2425 tests, build ok, 44/44 gates):
 | **P2.3b-a** | Modelo hecho | `grid_tracks.blood` + `grid_place.blood`: tracks heap hasta 1024, named/negative lines, minmax/fit-content/percent, repeat auto-fit/fill, bitset ocupación, dense/sparse; wrappers compat |
 
 Pendiente W15: conectar `VectorFace` a `font.blood`/render y medir H5. Pendiente W16: cablear specs nuevas en layout_grid. Pendiente W13: spawn real de hijos + servicio. Pendiente W17–W21.
+
+
+## 12. Estado de ejecución — módulos W14/W15/W17/W18/W20 (Batch G, 2026-12-26)
+
+Batch G **DONE** (2519/2519 tests, build ok, 44/44 gates):
+
+| WP | Estado | Entrega |
+|---|---|---|
+| **P3.3a** | Modelo hecho | `src/event_loop.blood` + tests: scheduler de timers/microtasks/rAF (334+226 líneas) |
+| **P3.4a** | Modelo hecho | `src/js_fetch.blood` + tests: `FetchHeaders` con guards/caps, descriptores `Request`/`Response` (361+232) |
+| **P1.7a** | Modelo hecho | `src/agent_http.blood` + tests: rutas `/v1`, auth, origin, límites, OpenAPI (282+188) |
+| **P2.1d** | API hecha | `src/font.blood` integración `VectorFont` + `src/font_vector_render.blood` (434 + 110 + tests) |
+| **P2.5a** | Modelo hecho | `src/css_atrules*.blood` + tests: parseo de `@supports`/`@layer`/`@container`/`@scope`/`@import`, evaluación de `supports`, orden de capas, archivos partidos ≤500 |
+
+Pendiente de integración: `event_loop` en `js_timers`/host; `fetch` en el shell JS; listener HTTP; fuente vectorial en layout/paint; at-rules en parser/cascade. Pendiente W13: spawn real de hijos + servicio. Pendiente W16: cablear specs nuevas en layout_grid. Pendiente W19/W21.

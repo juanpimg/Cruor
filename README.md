@@ -23,8 +23,8 @@
 </p>
 
 > **Pre-Alpha `v0.1.0`** · **motor 100 % Blood, sin Rust** (el árbol Rust está retirado en `crates/_retired/`).
-> `tools/blood1 check`, `tools/blood1 build` y `tools/blood1 test` (**2425** bloques `test` en
-> `blood/src/*.blood` tras W11 batch A; ver gate vigente). **Landlock FFI activo en el renderer headless**
+> `tools/blood1 check`, `tools/blood1 build` y `tools/blood1 test` (**2519** bloques `test` en
+> `blood/src/*.blood` tras W18-W20 batch G; ver gate vigente). **Landlock FFI activo en el renderer headless**
 > (hallazgo #33: `landlock: enforced` vía `third_party/ui/linux/sandbox_linux.c`); el shell
 > de una sola ventana `--ui` no está bajo Landlock. Caché HTTP y cookies persisten en disco
 > (`.cruor-data`) y están conectados a `--ui` ([`H6-CACHE-COOKIES-FRAMES.md`](docs/blood-port/H6-CACHE-COOKIES-FRAMES.md)).

@@ -1,0 +1,335 @@
+namespace cruor
+
+// W18 / P3.3a: pure typed event loop / scheduler model.
+//
+// Clean-room from WHATWG HTML event loop ideas (tasks, microtasks, timers,
+// requestAnimationFrame, microtask checkpoint) and Cruor audit patterns.
+// No code is taken from any third-party browser or from the retired Rust tree.
+// This module is pure state: no capabilities, no FFI, no wall clock. The host
+// supplies `now_ns` and drives `loop_take_due` / `loop_microtask_checkpoint`.
+//
+// Types are owned and Copy where possible; `LoopScheduler` carries `Vec`s and
+// is therefore not `Copy`, but every scalar field is Copy-friendly.
+
+// ---------- constants ----------
+
+/// Frame period for one rendering opportunity (~60 Hz).
+// // shortcut: fixed 16.666 ms frame, no adaptive refresh; raise with P3.3b.
+pub const LOOP_FRAME_NS: u64 = 16_666_667u64
+
+/// Microtask budget per checkpoint (starvation guard).
+// // shortcut: 100k microtasks per checkpoint; raise with a measured budget study.
+pub const LOOP_MICRO_BUDGET: u64 = 100_000u64
+
+/// Hard cap on simultaneously pending alarms.
+// // shortcut: 4096 alarms; raise only with an architecture review.
+pub const LOOP_MAX_ALARMS: u64 = 4096u64
+
+// ---------- types ----------
+
+@derive(Copy, Eq)
+pub enum LoopTaskKind {
+    Script,
+    Event,
+    Callback,
+    Frame,
+    Evaluate,
+    Network,
+    HtmlResources,
+}
+
+@derive(Copy, Eq)
+pub enum LoopCallback {
+    Microtask,
+    Timer,
+    Animation,
+    Idle,
+    Abort,
+    Rejection,
+    Platform,
+    Service,
+}
+
+@derive(Copy, Eq)
+pub struct LoopAlarm {
+    pub id: u64,
+    pub due_ns: u64,
+    pub interval_ns: u64,
+    pub rank: u64,
+    pub cancelled: bool,
+}
+
+@derive(Eq)
+pub struct LoopScheduler {
+    pub now_ns: u64,
+    pub alarms: Vec<LoopAlarm>,
+    pub micro: Vec<(u64, u64)>,
+    pub next_id: u64,
+    pub micro_budget: u64,
+    pub frame_ns: u64,
+    pub next_frame_due_ns: u64,
+}
+
+@derive(Copy, Eq)
+pub struct LoopCounts {
+    pub alarms: u64,
+    pub microtasks: u64,
+    pub frames: u64,
+}
+
+// ---------- helpers ----------
+
+fn loop_sat_add(a: u64, b: u64) -> u64 {
+    if a > std.u64.MAX - b { std.u64.MAX } else { a + b }
+}
+
+// ---------- core API ----------
+
+pub fn loop_scheduler_new() -> LoopScheduler {
+    LoopScheduler {
+        now_ns: 0u64,
+        alarms: [],
+        micro: [],
+        next_id: 1u64,
+        micro_budget: LOOP_MICRO_BUDGET,
+        frame_ns: 0u64,
+        next_frame_due_ns: 0u64,
+    }
+}
+
+pub fn LoopScheduler.new() -> LoopScheduler {
+    loop_scheduler_new()
+}
+
+pub fn loop_advance_to(mut s: LoopScheduler, now_ns: u64) {
+    if now_ns > s.now_ns {
+        s.now_ns = now_ns
+    }
+}
+
+pub fn loop_schedule_timer(mut s: LoopScheduler, delay_ns: u64, interval_ns: u64) -> u64 {
+    let active: u64 = 0u64
+    for a in s.alarms {
+        if !a.cancelled { active += 1u64 }
+    }
+    if active >= LOOP_MAX_ALARMS {
+        return 0u64
+    }
+    let id = s.next_id
+    if id == 0u64 || id == std.u64.MAX {
+        return 0u64
+    }
+    s.next_id = id + 1u64
+    let due = loop_sat_add(s.now_ns, delay_ns)
+    s.alarms.push(LoopAlarm {
+        id: id,
+        due_ns: due,
+        interval_ns: interval_ns,
+        rank: id,
+        cancelled: false,
+    })
+    id
+}
+
+pub fn loop_cancel_alarm(mut s: LoopScheduler, id: u64) -> bool {
+    let i: u64 = 0u64
+    while i < s.alarms.len() {
+        if s.alarms[i].id == id && !s.alarms[i].cancelled {
+            let a = s.alarms[i]
+            a.cancelled = true
+            s.alarms[i] = a
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+pub fn loop_queue_microtask(mut s: LoopScheduler, task_id: u64, seq: u64) {
+    s.micro.push((task_id, seq))
+}
+
+pub fn loop_next_wake_time(s: LoopScheduler) -> Option<u64> {
+    let best: u64 = 0u64
+    let have: bool = false
+    for a in s.alarms {
+        if a.cancelled { continue }
+        if !have || a.due_ns < best {
+            best = a.due_ns
+            have = true
+        }
+    }
+    if s.next_frame_due_ns > 0u64 {
+        if !have || s.next_frame_due_ns < best {
+            best = s.next_frame_due_ns
+            have = true
+        }
+    }
+    if !have {
+        return .None
+    }
+    if best < s.now_ns {
+        best = s.now_ns
+    }
+    .Some(best)
+}
+
+pub fn loop_microtask_checkpoint(mut s: LoopScheduler) -> u64 {
+    s.micro_budget = LOOP_MICRO_BUDGET
+    let drained: u64 = 0u64
+    while drained < s.micro_budget && s.micro.len() > 0u64 {
+        let _ = try s.micro.remove(0u64)
+        drained += 1u64
+    }
+    s.micro_budget = s.micro_budget - drained
+    drained
+}
+
+pub fn loop_take_due(mut s: LoopScheduler, now_ns: u64) -> Vec<LoopAlarm> {
+    loop_advance_to(mut s, now_ns)
+
+    // Collect due (non-cancelled) alarms.
+    let due: Vec<LoopAlarm> = []
+    for a in s.alarms {
+        if !a.cancelled && a.due_ns <= s.now_ns {
+            due.push(a.clone())
+        }
+    }
+
+    // Insertion sort by (due_ns, rank, id).
+    let i: u64 = 1u64
+    while i < due.len() {
+        let cur = due[i].clone()
+        let j = i
+        while j > 0u64 && (
+            due[j - 1u64].due_ns > cur.due_ns ||
+            (due[j - 1u64].due_ns == cur.due_ns && due[j - 1u64].rank > cur.rank) ||
+            (due[j - 1u64].due_ns == cur.due_ns && due[j - 1u64].rank == cur.rank && due[j - 1u64].id > cur.id)
+        ) {
+            due[j] = due[j - 1u64].clone()
+            j -= 1u64
+        }
+        due[j] = cur
+        i += 1u64
+    }
+
+    // Reschedule repeating alarms; drop one-shots and due entries.
+    let kept: Vec<LoopAlarm> = []
+    for a in s.alarms {
+        if a.cancelled {
+            kept.push(a.clone())
+            continue
+        }
+        let is_due: bool = false
+        for d in due {
+            if d.id == a.id { is_due = true }
+        }
+        if !is_due {
+            kept.push(a.clone())
+            continue
+        }
+        if a.interval_ns > 0u64 {
+            let nd = loop_sat_add(a.due_ns, a.interval_ns)
+            let steps: u64 = 0u64
+            while nd <= s.now_ns && steps < 1024u64 {
+                nd = loop_sat_add(nd, a.interval_ns)
+                steps += 1u64
+            }
+            if nd <= s.now_ns {
+                nd = loop_sat_add(s.now_ns, a.interval_ns)
+            }
+            kept.push(LoopAlarm {
+                id: a.id,
+                due_ns: nd,
+                interval_ns: a.interval_ns,
+                rank: a.rank,
+                cancelled: false,
+            })
+        }
+        // one-shot: dropped
+    }
+    s.alarms = kept
+
+    // Microtask checkpoint (budget cap).
+    let _ = loop_microtask_checkpoint(mut s)
+
+    due
+}
+
+pub fn loop_schedule_frame(mut s: LoopScheduler, now_ns: u64) {
+    let now = if now_ns < s.now_ns { s.now_ns } else { now_ns }
+    if s.next_frame_due_ns == 0u64 || now >= s.next_frame_due_ns {
+        s.frame_ns = loop_sat_add(now, LOOP_FRAME_NS)
+        s.next_frame_due_ns = s.frame_ns
+    }
+}
+
+pub fn loop_next_frame(s: LoopScheduler, now_ns: u64) -> Option<u64> {
+    if s.frame_ns == 0u64 {
+        return .None
+    }
+    let now = if now_ns < s.now_ns { s.now_ns } else { now_ns }
+    if now >= s.frame_ns {
+        .Some(s.frame_ns)
+    } else {
+        .None
+    }
+}
+
+pub fn loop_pending_counts(s: LoopScheduler) -> LoopCounts {
+    let alarms: u64 = 0u64
+    for a in s.alarms {
+        if !a.cancelled { alarms += 1u64 }
+    }
+    let frames: u64 = 0u64
+    if s.frame_ns > 0u64 {
+        frames = 1u64
+    }
+    LoopCounts {
+        alarms: alarms,
+        microtasks: s.micro.len(),
+        frames: frames,
+    }
+}
+
+// ---------- associated wrappers (compat) ----------
+
+pub fn LoopScheduler.loop_advance_to(mut s: LoopScheduler, now_ns: u64) {
+    loop_advance_to(mut s, now_ns)
+}
+
+pub fn LoopScheduler.loop_schedule_timer(mut s: LoopScheduler, delay_ns: u64, interval_ns: u64) -> u64 {
+    loop_schedule_timer(mut s, delay_ns, interval_ns)
+}
+
+pub fn LoopScheduler.loop_cancel_alarm(mut s: LoopScheduler, id: u64) -> bool {
+    loop_cancel_alarm(mut s, id)
+}
+
+pub fn LoopScheduler.loop_queue_microtask(mut s: LoopScheduler, task_id: u64, seq: u64) {
+    loop_queue_microtask(mut s, task_id, seq)
+}
+
+pub fn LoopScheduler.loop_next_wake_time(s: LoopScheduler) -> Option<u64> {
+    loop_next_wake_time(s)
+}
+
+pub fn LoopScheduler.loop_microtask_checkpoint(mut s: LoopScheduler) -> u64 {
+    loop_microtask_checkpoint(mut s)
+}
+
+pub fn LoopScheduler.loop_take_due(mut s: LoopScheduler, now_ns: u64) -> Vec<LoopAlarm> {
+    loop_take_due(mut s, now_ns)
+}
+
+pub fn LoopScheduler.loop_schedule_frame(mut s: LoopScheduler, now_ns: u64) {
+    loop_schedule_frame(mut s, now_ns)
+}
+
+pub fn LoopScheduler.loop_next_frame(s: LoopScheduler, now_ns: u64) -> Option<u64> {
+    loop_next_frame(s, now_ns)
+}
+
+pub fn LoopScheduler.loop_pending_counts(s: LoopScheduler) -> LoopCounts {
+    loop_pending_counts(s)
+}

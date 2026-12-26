@@ -1,0 +1,227 @@
+namespace cruor
+
+// Tests for event_loop.blood (pure scheduler model).
+
+test "constants have expected values" {
+    assert LOOP_FRAME_NS == 16_666_667u64
+    assert LOOP_MICRO_BUDGET == 100_000u64
+    assert LOOP_MAX_ALARMS == 4096u64
+}
+
+test "new scheduler empty" {
+    let s = loop_scheduler_new()
+    assert s.now_ns == 0u64
+    assert s.alarms.len() == 0u64
+    assert s.micro.len() == 0u64
+    assert s.next_id == 1u64
+    assert s.micro_budget == LOOP_MICRO_BUDGET
+    assert s.frame_ns == 0u64
+    assert s.next_frame_due_ns == 0u64
+}
+
+test "schedule timer returns id and sets due" {
+    let s = loop_scheduler_new()
+    let id = loop_schedule_timer(mut s, 10u64, 0u64)
+    assert id == 1u64
+    assert s.alarms.len() == 1u64
+    assert s.alarms[0].id == 1u64
+    assert s.alarms[0].due_ns == 10u64
+    assert s.alarms[0].interval_ns == 0u64
+    assert !s.alarms[0].cancelled
+}
+
+test "schedule uses current now" {
+    let s = loop_scheduler_new()
+    loop_advance_to(mut s, 100u64)
+    let id = loop_schedule_timer(mut s, 5u64, 0u64)
+    assert id == 1u64
+    assert s.alarms[0].due_ns == 105u64
+}
+
+test "cancel alarm" {
+    let s = loop_scheduler_new()
+    let id = loop_schedule_timer(mut s, 5u64, 0u64)
+    assert loop_cancel_alarm(mut s, id)
+    assert !loop_cancel_alarm(mut s, id)
+    assert s.alarms[0].cancelled
+    let c = loop_pending_counts(s)
+    assert c.alarms == 0u64
+}
+
+test "wake time earliest alarm or frame" {
+    let s = loop_scheduler_new()
+    let _ = loop_schedule_timer(mut s, 10u64, 0u64)
+    loop_schedule_frame(mut s, 0u64)
+    let w = loop_next_wake_time(s)
+    assert w == .Some(10u64)
+}
+
+test "wake time none when empty" {
+    let s = loop_scheduler_new()
+    assert loop_next_wake_time(s) == .None
+}
+
+test "wake time clamps to now" {
+    let s = loop_scheduler_new()
+    let _ = loop_schedule_timer(mut s, 0u64, 0u64)
+    loop_advance_to(mut s, 50u64)
+    let w = loop_next_wake_time(s)
+    assert w == .Some(50u64)
+}
+
+test "due sorting by due, rank, id" {
+    let s = loop_scheduler_new()
+    let a = loop_schedule_timer(mut s, 10u64, 0u64)
+    let b = loop_schedule_timer(mut s, 5u64, 0u64)
+    let same1 = loop_schedule_timer(mut s, 5u64, 0u64)
+    let due = loop_take_due(mut s, 10u64)
+    assert due.len() == 3u64
+    assert due[0].id == b
+    assert due[1].id == same1
+    assert due[2].id == a
+    let _ = a
+}
+
+test "take_due removes one-shot alarms" {
+    let s = loop_scheduler_new()
+    let _ = loop_schedule_timer(mut s, 1u64, 0u64)
+    let due = loop_take_due(mut s, 5u64)
+    assert due.len() == 1u64
+    assert s.alarms.len() == 0u64
+}
+
+test "interval reschedules" {
+    let s = loop_scheduler_new()
+    let id = loop_schedule_timer(mut s, 5u64, 5u64)
+    let due = loop_take_due(mut s, 10u64)
+    assert due.len() == 1u64
+    assert due[0].id == id
+    let found: bool = false
+    for a in s.alarms {
+        if a.id == id {
+            found = true
+            assert a.due_ns > 10u64
+            assert !a.cancelled
+        }
+    }
+    assert found
+}
+
+test "interval skips missed to future" {
+    let s = loop_scheduler_new()
+    let id = loop_schedule_timer(mut s, 1u64, 2u64)
+    let _ = loop_take_due(mut s, 100u64)
+    let found_due: u64 = 0u64
+    for a in s.alarms {
+        if a.id == id { found_due = a.due_ns }
+    }
+    assert found_due > 100u64
+}
+
+test "cancelled alarms not due" {
+    let s = loop_scheduler_new()
+    let id = loop_schedule_timer(mut s, 1u64, 0u64)
+    let _ = loop_cancel_alarm(mut s, id)
+    let due = loop_take_due(mut s, 5u64)
+    assert due.len() == 0u64
+}
+
+test "microtask queue and checkpoint budget" {
+    let s = loop_scheduler_new()
+    let i: u64 = 0u64
+    while i < LOOP_MICRO_BUDGET + 5u64 {
+        loop_queue_microtask(mut s, i, i)
+        i += 1u64
+    }
+    let drained = loop_microtask_checkpoint(mut s)
+    assert drained == LOOP_MICRO_BUDGET
+    let c = loop_pending_counts(s)
+    assert c.microtasks == 5u64
+}
+
+test "take_due drains microtasks" {
+    let s = loop_scheduler_new()
+    let _ = loop_schedule_timer(mut s, 1u64, 0u64)
+    loop_queue_microtask(mut s, 42u64, 7u64)
+    let due = loop_take_due(mut s, 5u64)
+    assert due.len() == 1u64
+    assert loop_pending_counts(s).microtasks == 0u64
+}
+
+test "monotonic clock clamp" {
+    let s = loop_scheduler_new()
+    loop_advance_to(mut s, 100u64)
+    assert s.now_ns == 100u64
+    loop_advance_to(mut s, 50u64)
+    assert s.now_ns == 100u64
+    loop_advance_to(mut s, 200u64)
+    assert s.now_ns == 200u64
+}
+
+test "take_due clamps now" {
+    let s = loop_scheduler_new()
+    let _ = loop_schedule_timer(mut s, 5u64, 0u64)
+    let _ = loop_take_due(mut s, 3u64)
+    assert s.now_ns == 3u64
+    // timer not due yet
+    assert s.alarms.len() == 1u64
+}
+
+test "frame sharing no duplicate" {
+    let s = loop_scheduler_new()
+    loop_schedule_frame(mut s, 0u64)
+    let first = s.frame_ns
+    // second schedule before due is ignored
+    loop_schedule_frame(mut s, 1u64)
+    assert s.frame_ns == first
+    assert s.next_frame_due_ns == first
+}
+
+test "frame not due until its time" {
+    let s = loop_scheduler_new()
+    loop_schedule_frame(mut s, 0u64)
+    let due = s.frame_ns
+    assert loop_next_frame(s, 0u64) == .None
+    assert loop_next_frame(s, due) == .Some(due)
+}
+
+test "frame no catch-up on big jump" {
+    let s = loop_scheduler_new()
+    loop_schedule_frame(mut s, 0u64)
+    let first = s.frame_ns
+    // Jump far past the frame; scheduling a new frame creates exactly one.
+    loop_schedule_frame(mut s, 100_000_000u64)
+    assert s.frame_ns > 100_000_000u64
+    assert s.frame_ns != first
+    // And not multiple frames: next_frame_due_ns tracks the single new frame.
+    assert s.next_frame_due_ns == s.frame_ns
+}
+
+test "max alarms cap" {
+    let s = loop_scheduler_new()
+    let i: u64 = 0u64
+    while i < LOOP_MAX_ALARMS {
+        let id = loop_schedule_timer(mut s, 1u64, 0u64)
+        assert id != 0u64
+        i += 1u64
+    }
+    let id = loop_schedule_timer(mut s, 1u64, 0u64)
+    assert id == 0u64
+}
+
+test "pending counts" {
+    let s = loop_scheduler_new()
+    let _ = loop_schedule_timer(mut s, 1u64, 0u64)
+    loop_queue_microtask(mut s, 1u64, 2u64)
+    loop_schedule_frame(mut s, 0u64)
+    let c = loop_pending_counts(s)
+    assert c.alarms == 1u64
+    assert c.microtasks == 1u64
+    assert c.frames == 1u64
+}
+
+test "loop task kinds and callbacks exist" {
+    let _k = LoopTaskKind.Frame
+    let _c = LoopCallback.Animation
+    assert true
+}

@@ -1,0 +1,361 @@
+namespace cruor
+
+// Pure fetch descriptor layer for JavaScript: Headers, Request, Response
+// (WHATWG Fetch, clean-room). No network, no JS engine coupling.
+
+// ---------- caps ----------
+pub const MAX_HEADER_COUNT: u64 = 128
+pub const MAX_HEADER_NAME: u64 = 256
+pub const MAX_HEADER_VALUE: u64 = 8192
+pub const FETCH_MAX_URL: u64 = 8192
+pub const FETCH_MAX_BODY: u64 = 16_777_216
+pub const FETCH_TIMEOUT_MS: u64 = 30_000
+pub const FETCH_MAX_BYTES: u64 = 16_777_216
+
+// ---------- enums ----------
+@derive(Copy, Eq)
+pub enum FetchHeaderGuard { None, Request, RequestNoCors, Response, Immutable }
+
+@derive(Copy, Eq)
+pub enum FetchMethod { Get, Post, Put, Delete, Head, Options, Patch, Connect, Trace, Track }
+
+@derive(Copy, Eq)
+pub enum FetchMode { Cors, NoCors, SameOrigin, Navigate }
+
+@derive(Copy, Eq)
+pub enum FetchCredentials { Omit, SameOrigin, Include }
+
+@derive(Copy, Eq)
+pub enum FetchRedirect { Follow, Error, Manual }
+
+@derive(Copy, Eq)
+pub enum FetchCache { Default, NoStore, Reload, NoCache, ForceCache, OnlyIfCached }
+
+@derive(Copy, Eq)
+pub enum FetchResponseType { Basic, Cors, Default, Error, Opaque, OpaqueRedirect }
+
+// ---------- headers ----------
+pub struct FetchHeaders {
+    pub entries: Vec<(str, str)>,
+    pub guard: FetchHeaderGuard,
+}
+
+fn fetch_ascii_lower(s: str) -> str {
+    let out = std.bytes.Bytes.new()
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b >= 65 && b <= 90 { out.push_byte(b + 32) } else { out.push_byte(b) }
+    }
+    out.to_str() ?? ""
+}
+
+fn fetch_ascii_upper(s: str) -> str {
+    let out = std.bytes.Bytes.new()
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b >= 97 && b <= 122 { out.push_byte(b - 32) } else { out.push_byte(b) }
+    }
+    out.to_str() ?? ""
+}
+
+pub fn fetch_header_name_normalize(name: str) -> str {
+    fetch_ascii_lower(name.trim())
+}
+
+fn fetch_header_value_trim(v: str) -> str {
+    v.trim().clone()
+}
+
+pub fn fetch_header_is_forbidden(name: str, guard: FetchHeaderGuard) -> bool {
+    let n = fetch_header_name_normalize(name)
+    if guard == FetchHeaderGuard.Immutable { return true }
+    if guard == FetchHeaderGuard.Request || guard == FetchHeaderGuard.RequestNoCors {
+        if n == "accept-charset" || n == "accept-encoding" || n == "access-control-request-headers"
+            || n == "access-control-request-method" || n == "connection" || n == "content-length"
+            || n == "cookie" || n == "cookie2" || n == "date" || n == "dnt" || n == "expect"
+            || n == "host" || n == "keep-alive" || n == "origin" || n == "referer"
+            || n == "set-cookie" || n == "te" || n == "trailer" || n == "transfer-encoding"
+            || n == "upgrade" || n == "user-agent" || n == "via" {
+            return true
+        }
+        if n.starts_with("proxy-") || n.starts_with("sec-") { return true }
+    }
+    if guard == FetchHeaderGuard.Response {
+        if n == "set-cookie" || n == "set-cookie2" { return true }
+    }
+    false
+}
+
+fn fetch_header_name_valid(name: str) -> bool {
+    let n = fetch_header_name_normalize(name)
+    if n.len() == 0 { return false }
+    if n.len() > MAX_HEADER_NAME { return false }
+    for i in 0..n.len() {
+        let b = n.byte(i)
+        if b == 0 || b == 10 || b == 13 { return false }
+    }
+    true
+}
+
+fn fetch_header_value_valid(value: str) -> bool {
+    if value.len() > MAX_HEADER_VALUE { return false }
+    for i in 0..value.len() {
+        let b = value.byte(i)
+        if b == 0 || b == 10 || b == 13 { return false }
+    }
+    true
+}
+
+pub fn fetch_headers_new(guard: FetchHeaderGuard = FetchHeaderGuard.None) -> FetchHeaders {
+    FetchHeaders { entries: [], guard: guard }
+}
+
+pub fn fetch_headers_clone(h: FetchHeaders) -> FetchHeaders {
+    FetchHeaders { entries: h.entries.clone(), guard: h.guard }
+}
+
+pub fn fetch_headers_guard(h: FetchHeaders) -> FetchHeaderGuard {
+    h.guard
+}
+
+pub fn fetch_headers_len(h: FetchHeaders) -> u64 {
+    h.entries.len()
+}
+
+pub fn fetch_headers_get(h: FetchHeaders, name: str) -> Option<str> {
+    let target = fetch_header_name_normalize(name)
+    let out: Vec<str> = []
+    for pair in h.entries {
+        if pair.0 == target { out.push(pair.1.clone()) }
+    }
+    if out.len() == 0 { return Option.None }
+    let s = out[0].clone()
+    let i: u64 = 1
+    while i < out.len() {
+        s = "${s}, ${out[i]}"
+        i += 1
+    }
+    Option.Some(s)
+}
+
+pub fn fetch_headers_has(h: FetchHeaders, name: str) -> bool {
+    let target = fetch_header_name_normalize(name)
+    for pair in h.entries {
+        if pair.0 == target { return true }
+    }
+    false
+}
+
+pub fn fetch_headers_set(mut h: FetchHeaders, name: str, value: str) {
+    let n = fetch_header_name_normalize(name)
+    if !fetch_header_name_valid(n.clone()) { return }
+    let v = fetch_header_value_trim(value)
+    if !fetch_header_value_valid(v.clone()) { return }
+    if h.guard == FetchHeaderGuard.Immutable { return }
+    if fetch_header_is_forbidden(n.clone(), h.guard) { return }
+    let new_entries: Vec<(str, str)> = []
+    let existed = false
+    for pair in h.entries {
+        if pair.0 == n {
+            existed = true
+        } else {
+            new_entries.push((pair.0.clone(), pair.1.clone()))
+        }
+    }
+    if !existed && new_entries.len() >= MAX_HEADER_COUNT { return }
+    new_entries.push((n, v))
+    h.entries = new_entries
+}
+
+pub fn fetch_headers_append(mut h: FetchHeaders, name: str, value: str) {
+    let n = fetch_header_name_normalize(name)
+    if !fetch_header_name_valid(n.clone()) { return }
+    let v = fetch_header_value_trim(value)
+    if !fetch_header_value_valid(v.clone()) { return }
+    if h.guard == FetchHeaderGuard.Immutable { return }
+    if fetch_header_is_forbidden(n.clone(), h.guard) { return }
+    if h.entries.len() >= MAX_HEADER_COUNT { return }
+    h.entries.push((n, v))
+}
+
+pub fn fetch_headers_delete(mut h: FetchHeaders, name: str) {
+    let n = fetch_header_name_normalize(name)
+    if h.guard == FetchHeaderGuard.Immutable { return }
+    if fetch_header_is_forbidden(n.clone(), h.guard) { return }
+    let new_entries: Vec<(str, str)> = []
+    for pair in h.entries {
+        if pair.0 != n {
+            new_entries.push((pair.0.clone(), pair.1.clone()))
+        }
+    }
+    h.entries = new_entries
+}
+
+// ---------- method helpers ----------
+pub fn fetch_method_normalize(input: str) -> Option<FetchMethod> {
+    let s = fetch_ascii_upper(input.trim())
+    if s == "GET" { return Option.Some(FetchMethod.Get) }
+    if s == "POST" { return Option.Some(FetchMethod.Post) }
+    if s == "PUT" { return Option.Some(FetchMethod.Put) }
+    if s == "DELETE" { return Option.Some(FetchMethod.Delete) }
+    if s == "HEAD" { return Option.Some(FetchMethod.Head) }
+    if s == "OPTIONS" { return Option.Some(FetchMethod.Options) }
+    if s == "PATCH" { return Option.Some(FetchMethod.Patch) }
+    if s == "CONNECT" { return Option.Some(FetchMethod.Connect) }
+    if s == "TRACE" { return Option.Some(FetchMethod.Trace) }
+    if s == "TRACK" { return Option.Some(FetchMethod.Track) }
+    Option.None
+}
+
+pub fn fetch_method_name(m: FetchMethod) -> str {
+    match m {
+        FetchMethod.Get => "GET",
+        FetchMethod.Post => "POST",
+        FetchMethod.Put => "PUT",
+        FetchMethod.Delete => "DELETE",
+        FetchMethod.Head => "HEAD",
+        FetchMethod.Options => "OPTIONS",
+        FetchMethod.Patch => "PATCH",
+        FetchMethod.Connect => "CONNECT",
+        FetchMethod.Trace => "TRACE",
+        FetchMethod.Track => "TRACK",
+    }
+}
+
+pub fn fetch_method_is_forbidden(m: FetchMethod) -> bool {
+    match m {
+        FetchMethod.Connect => true,
+        FetchMethod.Trace => true,
+        FetchMethod.Track => true,
+        _ => false,
+    }
+}
+
+// ---------- request ----------
+pub struct FetchRequest {
+    pub url: str,
+    pub method: str,
+    pub headers: FetchHeaders,
+    pub body: Vec<u8>,
+    pub body_used: bool,
+    pub mode: FetchMode,
+    pub credentials: FetchCredentials,
+    pub redirect: FetchRedirect,
+    pub cache: FetchCache,
+    pub signal_id: u64,
+    pub timeout_ms: u64,
+    pub max_bytes: u64,
+}
+
+pub fn fetch_request_new(url: str, method: str = "GET") -> FetchRequest {
+    let m = fetch_ascii_upper(method.trim())
+    let method_out = if m.len() > 0 { m } else { "GET".clone() }
+    FetchRequest {
+        url: url.trim().clone(),
+        method: method_out,
+        headers: fetch_headers_new(FetchHeaderGuard.Request),
+        body: [],
+        body_used: false,
+        mode: FetchMode.Cors,
+        credentials: FetchCredentials.SameOrigin,
+        redirect: FetchRedirect.Follow,
+        cache: FetchCache.Default,
+        signal_id: 0,
+        timeout_ms: FETCH_TIMEOUT_MS,
+        max_bytes: FETCH_MAX_BYTES,
+    }
+}
+
+pub fn fetch_request_clone(req: FetchRequest) -> FetchRequest {
+    FetchRequest {
+        url: req.url.clone(),
+        method: req.method.clone(),
+        headers: fetch_headers_clone(req.headers),
+        body: req.body.clone(),
+        body_used: false,
+        mode: req.mode,
+        credentials: req.credentials,
+        redirect: req.redirect,
+        cache: req.cache,
+        signal_id: req.signal_id,
+        timeout_ms: req.timeout_ms,
+        max_bytes: req.max_bytes,
+    }
+}
+
+pub fn fetch_request_validate(req: FetchRequest) -> Option<str> {
+    if !is_navigable_url(req.url.clone()) { return Option.Some("invalid url".clone()) }
+    if req.url.len() > FETCH_MAX_URL { return Option.Some("url too long".clone()) }
+    match fetch_method_normalize(req.method.clone()) {
+        Option.Some(m) => {
+            if fetch_method_is_forbidden(m) { return Option.Some("forbidden method".clone()) }
+        },
+        Option.None => { return Option.Some("unknown method".clone()) },
+    }
+    if req.headers.entries.len() > MAX_HEADER_COUNT { return Option.Some("too many headers".clone()) }
+    for pair in req.headers.entries {
+        if pair.0.len() > MAX_HEADER_NAME { return Option.Some("header name too long".clone()) }
+        if pair.1.len() > MAX_HEADER_VALUE { return Option.Some("header value too long".clone()) }
+    }
+    if req.body.len() > FETCH_MAX_BODY { return Option.Some("body too large".clone()) }
+    if req.timeout_ms == 0 || req.timeout_ms > FETCH_TIMEOUT_MS { return Option.Some("invalid timeout".clone()) }
+    if req.max_bytes == 0 || req.max_bytes > FETCH_MAX_BYTES { return Option.Some("invalid max_bytes".clone()) }
+    Option.None
+}
+
+// ---------- response ----------
+pub struct FetchResponse {
+    pub url: str,
+    pub status: u16,
+    pub status_text: str,
+    pub headers: FetchHeaders,
+    pub body: Vec<u8>,
+    pub redirected: bool,
+    pub response_type: FetchResponseType,
+}
+
+pub fn fetch_response_new(status: u16, status_text: str, headers: FetchHeaders, body: Vec<u8>) -> FetchResponse {
+    FetchResponse {
+        url: "".clone(),
+        status: status,
+        status_text: status_text.clone(),
+        headers: fetch_headers_clone(headers),
+        body: body.clone(),
+        redirected: false,
+        response_type: FetchResponseType.Default,
+    }
+}
+
+pub fn fetch_response_ok(r: FetchResponse) -> bool {
+    r.status >= 200 && r.status <= 299
+}
+
+pub fn fetch_response_text(r: FetchResponse) -> str {
+    let s = try { std.text.from_utf8(r.body.clone())? } catch { std.Malformed { .. } => "" }
+    s
+}
+
+pub fn fetch_response_json_valid(r: FetchResponse) -> bool {
+    let text = fetch_response_text(r)
+    match json_parse(text) {
+        Option.Some(_) => true,
+        Option.None => false,
+    }
+}
+
+pub fn fetch_response_clone(r: FetchResponse) -> FetchResponse {
+    FetchResponse {
+        url: r.url.clone(),
+        status: r.status,
+        status_text: r.status_text.clone(),
+        headers: fetch_headers_clone(r.headers),
+        body: r.body.clone(),
+        redirected: r.redirected,
+        response_type: r.response_type,
+    }
+}
+
+// URL helper
+pub fn fetch_resolve_url(base: str, reference: str) -> str {
+    resolve_nav_url(base, reference)
+}

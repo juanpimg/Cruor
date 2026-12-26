@@ -1,0 +1,111 @@
+namespace cruor
+
+// Bridge helpers connecting VectorFont (OpenType sfnt) to GlyphMask rasterizer.
+// Keeps the 16 px atlas path in font.blood untouched; vector glyphs flow through
+// font_vector_glyph_bitmap -> vector_face_mask -> GlyphCache.
+
+pub struct VectorGlyphMetrics {
+    pub glyph_id: u64,
+    pub size_px: u64,
+    pub advance_px: u64,
+    pub advance_64ths: u64,
+    pub left: i32,
+    pub top: i32,
+    pub width: u32,
+    pub height: u32,
+}
+
+// Advance in 1/64 px for a glyph at the given size (OpenType hmtx, units_per_em).
+fn vfr_advance_64ths(font: VectorFont, glyph_id: u64, size_px: u64) -> Option<u64> {
+    if glyph_id >= font.num_glyphs { return .None }
+    let advs = font.hmtx.advances
+    if advs.len() == 0 { return .None }
+    let idx = if glyph_id < advs.len() { glyph_id } else { advs.len() - 1 }
+    let adv = advs[idx].to_u64()
+    let upem = font.units_per_em
+    if upem == 0 { return .None }
+    let sz = if size_px == 0 { 1 } else { size_px }
+    .Some(std.u64.saturating_mul(std.u64.saturating_mul(adv, sz), 64) / upem)
+}
+
+// Metrics from outline bounds without rasterising (cheap, no cache needed).
+// OpenType: bbox in font units scaled by size/units_per_em, quantised to 1/64 px
+// to match vector_face_mask (GLYPH_MASK_MAX_DIM cap on the mask).
+pub fn font_vector_metrics(font: VectorFont, glyph_id: u64, size_px: u64) -> Option<VectorGlyphMetrics> {
+    if glyph_id >= font.num_glyphs { return .None }
+    let upem = font.units_per_em
+    if upem == 0 { return .None }
+    let sz = if size_px == 0 { 1 } else { size_px }
+    let scale64 = (sz * 64 + upem / 2) / upem
+    let adv64 = match vfr_advance_64ths(font, glyph_id, sz) { .Some(v) => v, .None => 0 }
+    let width: u32 = 0
+    let height: u32 = 0
+    let left: i32 = 0
+    let top: i32 = 0
+    if glyph_id <= 65535 {
+        match sfnt_parse_glyph_outline(font.bytes, font.tables, glyph_id.to_u16()) {
+            .Some(ol) => {
+                let sxmin_f = ol.x_min.to_f64() * scale64.to_f64() / 64.0
+                let sxmax_f = ol.x_max.to_f64() * scale64.to_f64() / 64.0
+                let symin_f = ol.y_min.to_f64() * scale64.to_f64() / 64.0
+                let symax_f = ol.y_max.to_f64() * scale64.to_f64() / 64.0
+                let origin_x = sxmin_f.floor()
+                let origin_y = symin_f.floor()
+                let wf = (sxmax_f - origin_x).ceil()
+                let hf = (symax_f - origin_y).ceil()
+                if wf > 0.0 { width = wf.to_u32() }
+                if hf > 0.0 { height = hf.to_u32() }
+                if width > GLYPH_MASK_MAX_DIM { width = 0 }
+                if height > GLYPH_MASK_MAX_DIM { height = 0 }
+                left = origin_x.to_i32()
+                top = origin_y.to_i32()
+            }
+            .None => {}
+        }
+    }
+    .Some(VectorGlyphMetrics {
+        glyph_id: glyph_id,
+        size_px: sz,
+        advance_px: (adv64 + 32) / 64,
+        advance_64ths: adv64,
+        left: left,
+        top: top,
+        width: width,
+        height: height,
+    })
+}
+
+// Rasterise (or fetch from cache) a vector glyph mask, attaching the advance.
+pub fn font_vector_glyph_bitmap(font: VectorFont, mut cache: GlyphCache, glyph_id: u64, size_px: u32, quarter_px: u8, contrast: u8) -> Option<GlyphMask> {
+    if glyph_id >= font.num_glyphs { return .None }
+    if size_px == 0 { return .None }
+    let vf = VectorFace {
+        bytes: font.bytes.clone(),
+        tables: font.tables.clone(),
+        units_per_em: font.units_per_em,
+        ascender: font.ascender,
+        descender: font.descender,
+        line_gap: font.line_gap,
+        num_glyphs: font.num_glyphs,
+        cmap: font.cmap.clone(),
+        hmtx: font.hmtx.clone(),
+    }
+    match vector_face_mask(mut cache, vf, glyph_id, size_px, quarter_px, contrast) {
+        .Some(m) => {
+            let adv64 = match vfr_advance_64ths(font, glyph_id, size_px.to_u64()) { .Some(v) => v, .None => 0 }
+            let adv_f = adv64.to_f64() / 64.0
+            .Some(GlyphMask {
+                width: m.width,
+                height: m.height,
+                advance_px: adv_f,
+                left: m.left,
+                top: m.top,
+                coverage: m.coverage,
+            })
+        }
+        .None => .None
+    }
+}
+
+// shortcut: no Canvas/Image conversion yet (WP P2.1d optional); callers use
+// GlyphMask.coverage directly. Add when paint lane consumes vector masks.
