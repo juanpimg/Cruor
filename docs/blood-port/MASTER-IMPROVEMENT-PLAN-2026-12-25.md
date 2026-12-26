@@ -188,7 +188,9 @@ Pendientes documentales y de medición: **script de paridad versionado** en
 ## 8. Revisión Blood Browser (2026-12-26)
 
 Informe completo en
-[`COMPARATIVE-AUDIT-BLOOD-BROWSER-2026-12-26.md`](COMPARATIVE-AUDIT-BLOOD-BROWSER-2026-12-26.md).
+[`COMPARATIVE-AUDIT-BLOOD-BROWSER-2026-12-26.md`](COMPARATIVE-AUDIT-BLOOD-BROWSER-2026-12-26.md)
+y plan ejecutable de catching-up/superación en
+[`CATCH-UP-BLOOD-BROWSER-PLAN-2026-12-26.md`](CATCH-UP-BLOOD-BROWSER-PLAN-2026-12-26.md).
 Blood Browser (MIT, ~352k líneas, Blood 0.0.21) es la referencia de alcance y
 producto; Cruor conserva ventaja en aislamiento OS (Landlock+seccomp
 fail-closed) y paridad visual medida (93,57/83,32). Adopciones prioritarias
