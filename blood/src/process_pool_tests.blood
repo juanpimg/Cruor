@@ -1,0 +1,229 @@
+namespace cruor
+
+// Tests for process_pool.blood (pure state machine).
+
+test "constants have expected values" {
+    assert DEFAULT_MAX_SLOTS == 8u64
+    assert HARD_MAX_SLOTS == 64u64
+    assert MAX_WINDOWS_PER_GROUP == 20u64
+    assert DEFAULT_RSS_LIMIT_BYTES == 512u64 * 1024u64 * 1024u64
+    assert IDLE_TIMEOUT_MS == 30000u64
+}
+
+test "new clamps max slots and rss limit" {
+    let p = WorkerPool.new(0u64, 0u64)
+    assert p.max_slots == 1u64
+    assert p.rss_limit_bytes == DEFAULT_RSS_LIMIT_BYTES
+    let p2 = WorkerPool.new(1000u64, 1u64)
+    assert p2.max_slots == HARD_MAX_SLOTS
+    assert p2.rss_limit_bytes == 1u64
+    let p3 = WorkerPool.new(4u64, 100u64)
+    assert p3.max_slots == 4u64
+    assert p3.rss_limit_bytes == 100u64
+    assert p3.slots.len() == 0u64
+}
+
+test "accepts group windows up to cap" {
+    assert pool_accepts_group(0u64)
+    assert pool_accepts_group(20u64)
+    assert !pool_accepts_group(21u64)
+}
+
+test "acquire on empty pool spawns" {
+    let p = WorkerPool.new(2u64, DEFAULT_RSS_LIMIT_BYTES)
+    let d = pool_acquire(mut p, 1u64, 10u64)
+    assert d == PoolDecision.SpawnNew
+    assert p.slots.len() == 1u64
+    assert p.slots[0].state == WorkerState.Starting
+}
+
+test "acquire spawns when ready slot present (reuse only after free)" {
+    let p = WorkerPool.new(2u64, DEFAULT_RSS_LIMIT_BYTES)
+    let _ = pool_acquire(mut p, 1u64, 10u64)
+    pool_mark_ready(mut p, 100u64, 1u64)
+    assert p.slots[0].state == WorkerState.Ready
+    let d = pool_acquire(mut p, 1u64, 20u64)
+    assert d == PoolDecision.SpawnNew
+}
+
+test "acquire reuses free slot" {
+    let p = WorkerPool.new(2u64, DEFAULT_RSS_LIMIT_BYTES)
+    let _ = pool_acquire(mut p, 1u64, 10u64)
+    pool_mark_ready(mut p, 100u64, 1u64)
+    pool_mark_free(mut p, 0u64)
+    let d = pool_acquire(mut p, 1u64, 20u64)
+    assert d == PoolDecision.ReuseSlot { id: 0u64 }
+}
+
+test "acquire rejects too many windows" {
+    let p = WorkerPool.new(2u64, DEFAULT_RSS_LIMIT_BYTES)
+    let d = pool_acquire(mut p, 21u64, 10u64)
+    match d {
+        PoolDecision.Reject { msg } => assert msg.len() > 0u64,
+        _ => assert false,
+    }
+}
+
+test "max slots evicts or rejects" {
+    let p = WorkerPool.new(1u64, DEFAULT_RSS_LIMIT_BYTES)
+    let _ = pool_acquire(mut p, 1u64, 10u64)
+    pool_mark_ready(mut p, 100u64, 1u64)
+    pool_mark_busy(mut p, 0u64)
+    // slot busy, at capacity -> reject
+    let d = pool_acquire(mut p, 1u64, 20u64)
+    match d {
+        PoolDecision.Reject { .. } => assert true,
+        _ => assert false,
+    }
+}
+
+test "max slots evicts ready victim" {
+    let p = WorkerPool.new(1u64, DEFAULT_RSS_LIMIT_BYTES)
+    let _ = pool_acquire(mut p, 1u64, 10u64)
+    pool_mark_ready(mut p, 100u64, 1u64)
+    // not busy, ready -> evict
+    let d = pool_acquire(mut p, 1u64, 20u64)
+    assert d == PoolDecision.EvictSlot { id: 0u64 }
+}
+
+test "heartbeat rss exceed returns evict id" {
+    let p = WorkerPool.new(2u64, 100u64)
+    let _ = pool_acquire(mut p, 1u64, 10u64)
+    pool_mark_ready(mut p, 100u64, 1u64)
+    let ev = pool_heartbeat(mut p, 0u64, 200u64, 20u64)
+    assert ev == .Some(0u64)
+    assert p.slots[0].state == WorkerState.Retiring
+    assert p.slots[0].rss_bytes == 200u64
+}
+
+test "heartbeat idle timeout returns evict id" {
+    let p = WorkerPool.new(2u64, DEFAULT_RSS_LIMIT_BYTES)
+    let _ = pool_acquire(mut p, 1u64, 10u64)
+    pool_mark_ready(mut p, 100u64, 1u64)
+    // last_used_ms 0, now far future
+    let ev = pool_heartbeat(mut p, 0u64, 10u64, IDLE_TIMEOUT_MS + 1u64)
+    assert ev == .Some(0u64)
+}
+
+test "heartbeat normal updates last_used" {
+    let p = WorkerPool.new(2u64, DEFAULT_RSS_LIMIT_BYTES)
+    let _ = pool_acquire(mut p, 1u64, 10u64)
+    pool_mark_ready(mut p, 100u64, 1u64)
+    let ev = pool_heartbeat(mut p, 0u64, 10u64, 20u64)
+    assert ev == .None
+    assert p.slots[0].last_used_ms == 20u64
+    assert p.slots[0].rss_bytes == 10u64
+}
+
+test "reap collects dead and idle pids" {
+    let p = WorkerPool.new(2u64, DEFAULT_RSS_LIMIT_BYTES)
+    let _ = pool_acquire(mut p, 1u64, 10u64)
+    pool_mark_ready(mut p, 100u64, 1u64)
+    pool_mark_dead(mut p, 0u64)
+    // pid was cleared? mark_dead keeps pid; but reap clears. Ensure pid set.
+    // mark_dead does not clear pid, so reap collects 100.
+    let reaped = pool_reap(mut p, 100u64)
+    // slot dead -> collected (pid 100)
+    assert reaped.len() == 1u64
+    assert reaped[0] == 100u64
+    assert p.slots[0].pid == 0u64
+    assert p.slots[0].state == WorkerState.Dead
+}
+
+test "reap collects idle by timeout" {
+    let p = WorkerPool.new(2u64, DEFAULT_RSS_LIMIT_BYTES)
+    let _ = pool_acquire(mut p, 1u64, 10u64)
+    pool_mark_ready(mut p, 200u64, 1u64)
+    // set last_used_ms via heartbeat
+    let _ = pool_heartbeat(mut p, 0u64, 1u64, 5u64)
+    let reaped = pool_reap(mut p, 5u64 + IDLE_TIMEOUT_MS + 1u64)
+    assert reaped.len() == 1u64
+    assert reaped[0] == 200u64
+}
+
+test "dead increments generation" {
+    let p = WorkerPool.new(2u64, DEFAULT_RSS_LIMIT_BYTES)
+    let _ = pool_acquire(mut p, 1u64, 10u64)
+    pool_mark_ready(mut p, 100u64, 5u64)
+    let g0 = p.slots[0].generation
+    pool_mark_dead(mut p, 0u64)
+    assert p.slots[0].generation == g0 + 1u64
+}
+
+test "fresh per page no reuse" {
+    let p = WorkerPool.new(2u64, DEFAULT_RSS_LIMIT_BYTES)
+    pool_set_fresh_per_page(mut p, true)
+    assert p.fresh_per_page
+    let d1 = pool_acquire(mut p, 1u64, 10u64)
+    assert d1 == PoolDecision.SpawnNew
+    pool_mark_ready(mut p, 100u64, 1u64)
+    // even with a ready slot, fresh mode spawns new
+    let d2 = pool_acquire(mut p, 1u64, 20u64)
+    assert d2 == PoolDecision.SpawnNew
+}
+
+test "fresh per page requires retiring before recycle at cap" {
+    let p = WorkerPool.new(1u64, DEFAULT_RSS_LIMIT_BYTES)
+    pool_set_fresh_per_page(mut p, true)
+    let _ = pool_acquire(mut p, 1u64, 10u64)
+    pool_mark_ready(mut p, 100u64, 1u64)
+    pool_mark_busy(mut p, 0u64)
+    // at cap and busy -> reject
+    let d = pool_acquire(mut p, 1u64, 20u64)
+    match d {
+        PoolDecision.Reject { .. } => assert true,
+        _ => assert false,
+    }
+}
+
+test "counts by state" {
+    let p = WorkerPool.new(4u64, DEFAULT_RSS_LIMIT_BYTES)
+    let _ = pool_acquire(mut p, 1u64, 10u64)
+    pool_mark_ready(mut p, 100u64, 1u64)
+    let c = pool_counts(p)
+    assert c.total == 1u64
+    assert c.ready == 1u64
+    assert c.free == 0u64
+}
+
+test "generation next increments" {
+    let p = WorkerPool.new(2u64, DEFAULT_RSS_LIMIT_BYTES)
+    let g1 = pool_generation_next(mut p)
+    let g2 = pool_generation_next(mut p)
+    assert g2 == g1 + 1u64
+}
+
+test "mark methods bounds safe" {
+    let p = WorkerPool.new(2u64, DEFAULT_RSS_LIMIT_BYTES)
+    pool_mark_busy(mut p, 99u64)
+    pool_mark_free(mut p, 99u64)
+    pool_mark_dead(mut p, 99u64)
+    pool_mark_retiring(mut p, 99u64)
+    assert p.slots.len() == 0u64
+}
+
+test "heartbeat out of range returns none" {
+    let p = WorkerPool.new(2u64, DEFAULT_RSS_LIMIT_BYTES)
+    let ev = pool_heartbeat(mut p, 5u64, 1u64, 1u64)
+    assert ev == .None
+}
+
+test "reap idempotent no duplicates after pid cleared" {
+    let p = WorkerPool.new(2u64, DEFAULT_RSS_LIMIT_BYTES)
+    let _ = pool_acquire(mut p, 1u64, 10u64)
+    pool_mark_ready(mut p, 100u64, 1u64)
+    pool_mark_dead(mut p, 0u64)
+    let r1 = pool_reap(mut p, 1u64)
+    let r2 = pool_reap(mut p, 1u64)
+    assert r1.len() == 1u64
+    assert r2.len() == 0u64
+}
+
+test "associated wrappers work" {
+    let p = WorkerPool.new(2u64, DEFAULT_RSS_LIMIT_BYTES)
+    assert WorkerPool.pool_accepts_group(5u64)
+    let _ = WorkerPool.pool_acquire(mut p, 1u64, 10u64)
+    WorkerPool.pool_mark_ready(mut p, 100u64, 1u64)
+    let c = WorkerPool.pool_counts(p)
+    assert c.total == 1u64
+}

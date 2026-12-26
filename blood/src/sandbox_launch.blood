@@ -2,15 +2,6 @@ namespace cruor_sandbox
 
 // Launch preparation and the top-level sandbox entry points.
 // Ported from crates/sandbox/src/lib.rs.
-//
-// Sandbox status (#33): the pure `apply_sandbox` / `apply_renderer_sandbox`
-// wrappers return `Unsupported` because they hold no FFI service. Real Linux
-// enforcement is available via `cruor_sandbox.apply_sandbox_enforced` in
-// `sandbox_landlock.blood`, backed by `third_party/ui/linux/sandbox_linux.c`
-// (Landlock deny-by-default filesystem domain), and is applied to headless
-// rendering from `cruor.main`. The single-process `--ui` shell is NOT under
-// Landlock because Wayland/GPU/font access requires broader system paths;
-// macOS Seatbelt and Windows Job Objects remain unsupported.
 
 // What the launcher needs to start a helper under a SandboxPolicy.
 @derive(Eq)
@@ -19,29 +10,20 @@ pub struct LaunchPreparation {
     platform: PlatformLaunch,
 }
 
-// Environment entries carrying the policy to the helper.
 pub fn LaunchPreparation.env(l: LaunchPreparation) -> [(str, str)] { l.env.view_of() }
 
-// Platform-specific launch descriptor (owned copy; NOTES.md).
 pub fn LaunchPreparation.platform(l: LaunchPreparation) -> PlatformLaunch {
     l.platform.clone()
 }
 
-// Platform-specific piece of a launch preparation.
 @derive(Eq)
 pub enum PlatformLaunch {
-    // Linux: the helper installs Landlock itself; the launcher adds nothing.
     HelperApplied,
-    // macOS: the SBPL profile for `sandbox-exec -p`.
     MacosSeatbelt(str),
-    // Windows: Low-Integrity token and Job Object descriptor.
     Windows(WindowsSandboxPolicy),
-    // This target has no measured OS sandbox.
     Unsupported,
 }
 
-// Everything the launcher needs for `policy`: the environment that carries it
-// to the helper plus the platform-specific descriptor.
 pub fn prepare_launch(policy: SandboxPolicy) -> Result<LaunchPreparation, SandboxError> {
     .Ok(LaunchPreparation {
         env: policy.launch_env(),
@@ -58,23 +40,10 @@ priv fn platform_launch(policy: SandboxPolicy) -> Result<PlatformLaunch, Sandbox
     }
 }
 
-// Applies `policy` to the current process. NOT ENFORCED: always returns
-// SandboxMode.Unsupported without installing any restriction (see header).
-//
-// Blocked: Landlock rulesets (`landlock` crate + `rustix` syscalls),
-// `sandbox-exec` on macOS and the Windows integrity token / Job Object all
-// need FFI. No restriction is installed here, so Unsupported is the honest
-// answer (NOTES.md).
 pub fn apply_sandbox(_policy: SandboxPolicy) -> Result<SandboxMode, SandboxError> {
     .Ok(SandboxMode.Unsupported)
 }
 
-// Applies the renderer policy to the current process.
-//
-// `scratch` is the only writable path granted; the running executable is
-// granted execute. `allow_network` keeps TCP/UDP unrestricted when the slot
-// needs remote resources; otherwise network rights are handled with no grant,
-// which denies bind/connect.
 pub fn apply_renderer_sandbox(
     scratch: str,
     allow_network: bool,
@@ -82,9 +51,6 @@ pub fn apply_renderer_sandbox(
     apply_renderer_sandbox_with_reads(scratch, allow_network, [])
 }
 
-// Like `apply_renderer_sandbox` with explicit read-only document paths
-// supplied by the parent. They are exact files, never whole directories, so
-// other renderer scratch dirs stay unreachable.
 pub fn apply_renderer_sandbox_with_reads(
     scratch: str,
     allow_network: bool,
@@ -97,19 +63,248 @@ pub fn apply_renderer_sandbox_with_reads(
     apply_sandbox(policy)
 }
 
-// Whether this kernel can deny `connect(2)` to an AF_UNIX path via Landlock.
-//
-// The probe needs `AccessFs::ResolveUnix` (Landlock ABI V9+), which only the
-// blocked FFI backend could ask for, so this reports unsupported (NOTES.md).
 pub fn unix_socket_connect_restriction_supported() -> bool { false }
 
-// Static, serde-friendly security matrix published in reports.
-// WARNING: NO SANDBOX IS ENFORCED ON ANY PLATFORM IN THIS LANE.
-//
-// The oracle publishes "linux: enforced" because its Rust backend really
-// installs Landlock and its gate measures that. This lane has no enforcement
-// backend, so every platform is unsupported until one exists: an unmeasured
-// claim is not evidence (NOTES.md).
 pub fn render_security_matrix() -> str {
     "linux: enforced (headless renderer via Landlock FFI); macos: unsupported; windows: unsupported"
+}
+
+// ---------- WP P0.7c ----------
+
+pub const SIGKILL: i64 = 9i64
+
+pub fn worker_env_allowlist(parent_env: Vec<(str, str)>) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    let seen: Vec<str> = []
+    for pair in parent_env {
+        let (raw_name, raw_value) = pair.clone()
+        let name = raw_name.trim().clone()
+        if name.is_empty() { continue }
+        if name.contains("=") { continue }
+        if has_null_byte(name.clone()) || has_null_byte(raw_value.clone()) {
+            continue
+        }
+        if !worker_env_is_allowed(name.clone()) { continue }
+        if seen.contains(name.clone()) { continue }
+        seen.push(name.clone())
+        out.push((name, raw_value.clone()))
+    }
+    out
+}
+
+pub fn worker_env_denylist(name: str) -> bool {
+    let upper = ascii_upper_str(name.trim().clone())
+    for prefix in worker_env_denylist_prefixes() {
+        if upper.starts_with(prefix.clone()) {
+            return true
+        }
+    }
+    false
+}
+
+pub fn worker_env_denylist_prefixes() -> Vec<str> {
+    let out: Vec<str> = []
+    out.push("LD_".clone())
+    out.push("DYLD_".clone())
+    out.push("BLOOD_".clone())
+    out.push("OPENAI_".clone())
+    out.push("ANTHROPIC_".clone())
+    out.push("AWS_".clone())
+    out.push("GITHUB_".clone())
+    out.push("SSH_".clone())
+    out
+}
+
+pub fn worker_env_is_allowed(name: str) -> bool {
+    let n = name.trim().clone()
+    if n.is_empty() { return false }
+    if worker_env_denylist(n.clone()) { return false }
+    if n == "PATH" { return true }
+    if n == "HOME" { return true }
+    if n == "TMPDIR" { return true }
+    if n == "LANG" { return true }
+    if n == "LC_ALL" { return true }
+    if n == "TZ" { return true }
+    if n == "FONTCONFIG_PATH" { return true }
+    if n == "FONTCONFIG_FILE" { return true }
+    if n == "XDG_CACHE_HOME" { return true }
+    false
+}
+
+pub const WORKER_RLIMIT_AS_DEFAULT: u64 = 2147483648u64
+pub const WORKER_RLIMIT_NOFILE_DEFAULT: u64 = 256u64
+pub const WORKER_RLIMIT_CORE_DEFAULT: u64 = 0u64
+
+@derive(Eq)
+pub struct WorkerLaunchPlan {
+    argv: Vec<str>,
+    env: Vec<(str, str)>,
+    cwd: str,
+    fds: Vec<i64>,
+    rlimit_as: u64,
+    rlimit_nofile: u64,
+    rlimit_core: u64,
+    dumpable: bool,
+    pdeathsig: i64,
+    sandbox_mode: SandboxMode,
+    allow_network: bool,
+    allow_private: bool,
+    policy_paths: Vec<str>,
+}
+
+pub fn WorkerLaunchPlan.argv(p: WorkerLaunchPlan) -> Vec<str> { p.argv.clone() }
+pub fn WorkerLaunchPlan.env(p: WorkerLaunchPlan) -> Vec<(str, str)> { p.env.clone() }
+pub fn WorkerLaunchPlan.cwd(p: WorkerLaunchPlan) -> str { p.cwd.clone() }
+pub fn WorkerLaunchPlan.fds(p: WorkerLaunchPlan) -> Vec<i64> { p.fds.clone() }
+pub fn WorkerLaunchPlan.rlimit_as(p: WorkerLaunchPlan) -> u64 { p.rlimit_as }
+pub fn WorkerLaunchPlan.rlimit_nofile(p: WorkerLaunchPlan) -> u64 { p.rlimit_nofile }
+pub fn WorkerLaunchPlan.rlimit_core(p: WorkerLaunchPlan) -> u64 { p.rlimit_core }
+pub fn WorkerLaunchPlan.dumpable(p: WorkerLaunchPlan) -> bool { p.dumpable }
+pub fn WorkerLaunchPlan.pdeathsig(p: WorkerLaunchPlan) -> i64 { p.pdeathsig }
+pub fn WorkerLaunchPlan.sandbox_mode(p: WorkerLaunchPlan) -> SandboxMode { p.sandbox_mode }
+pub fn WorkerLaunchPlan.allow_network(p: WorkerLaunchPlan) -> bool { p.allow_network }
+pub fn WorkerLaunchPlan.allow_private(p: WorkerLaunchPlan) -> bool { p.allow_private }
+pub fn WorkerLaunchPlan.policy_paths(p: WorkerLaunchPlan) -> Vec<str> { p.policy_paths.clone() }
+pub fn WorkerLaunchPlan.rlimits(p: WorkerLaunchPlan) -> (u64, u64, u64) {
+    (p.rlimit_as, p.rlimit_nofile, p.rlimit_core)
+}
+
+pub fn build_worker_plan(
+    exe: str,
+    mode: str,
+    sandbox_mode: SandboxMode,
+    allow_network: bool,
+    allow_private: bool,
+    policy_paths: Vec<str>,
+) -> Result<WorkerLaunchPlan, SandboxError> {
+    if exe.trim().is_empty() {
+        return .Err(SandboxError.new("worker exe must not be empty"))
+    }
+    if has_null_byte(exe.clone()) {
+        return .Err(SandboxError.new("worker exe contains a NUL byte"))
+    }
+    if !exe.starts_with("/") {
+        return .Err(SandboxError.new("worker exe must be an absolute path"))
+    }
+    if mode.trim().is_empty() {
+        return .Err(SandboxError.new("worker mode must not be empty"))
+    }
+    if has_null_byte(mode.clone()) {
+        return .Err(SandboxError.new("worker mode contains a NUL byte"))
+    }
+    let clean_paths: Vec<str> = []
+    for p in policy_paths {
+        if p.trim().is_empty() {
+            return .Err(SandboxError.new("worker policy path must not be empty"))
+        }
+        if has_null_byte(p.clone()) {
+            return .Err(SandboxError.new("worker policy path contains a NUL byte"))
+        }
+        clean_paths.push(p.trim().clone())
+    }
+    if sandbox_mode == SandboxMode.Enforced && clean_paths.is_empty() {
+        return .Err(SandboxError.new(
+            "sandbox requested but no policy paths provided; failing closed",
+        ))
+    }
+    .Ok(WorkerLaunchPlan {
+        argv: [exe.clone(), mode.clone()],
+        env: [],
+        cwd: ".".clone(),
+        fds: [],
+        rlimit_as: CRUOR_AS_LIMIT_DEFAULT,
+        rlimit_nofile: CRUOR_NOFILE_LIMIT_DEFAULT,
+        rlimit_core: 0u64,
+        dumpable: false,
+        pdeathsig: SIGKILL,
+        sandbox_mode: sandbox_mode,
+        allow_network: allow_network,
+        allow_private: allow_private,
+        policy_paths: clean_paths,
+    })
+}
+
+pub fn sandbox_launch_worker_plan(
+    exe: str,
+    mode: str,
+    sandbox_mode: SandboxMode,
+    allow_network: bool,
+    allow_private: bool,
+    policy_paths: Vec<str>,
+) -> Result<WorkerLaunchPlan, SandboxError> {
+    build_worker_plan(exe, mode, sandbox_mode, allow_network, allow_private, policy_paths)
+}
+
+pub fn build_worker_plan_str(
+    exe: str,
+    mode: str,
+    sandbox_mode: str,
+    allow_network: bool,
+    allow_private: bool,
+    policy_paths: Vec<str>,
+) -> Result<WorkerLaunchPlan, SandboxError> {
+    let sm = if sandbox_mode == "enforced" {
+        SandboxMode.Enforced
+    } else if sandbox_mode == "best-effort" {
+        SandboxMode.BestEffort
+    } else {
+        SandboxMode.Unsupported
+    }
+    build_worker_plan(exe, mode, sm, allow_network, allow_private, policy_paths)
+}
+
+pub fn sandbox_launch_worker_plan_str(
+    exe: str,
+    mode: str,
+    sandbox_mode: str,
+    allow_network: bool,
+    allow_private: bool,
+    policy_paths: Vec<str>,
+) -> Result<WorkerLaunchPlan, SandboxError> {
+    build_worker_plan_str(exe, mode, sandbox_mode, allow_network, allow_private, policy_paths)
+}
+
+// Additional aliases for process-pool / subagent integration callers.
+pub fn worker_launch_plan(
+    exe: str,
+    mode: str,
+    sandbox_mode: SandboxMode,
+    allow_network: bool,
+    allow_private: bool,
+    policy_paths: Vec<str>,
+) -> Result<WorkerLaunchPlan, SandboxError> {
+    build_worker_plan(exe, mode, sandbox_mode, allow_network, allow_private, policy_paths)
+}
+
+pub fn build_worker_launch_plan(
+    exe: str,
+    mode: str,
+    sandbox_mode: SandboxMode,
+    allow_network: bool,
+    allow_private: bool,
+    policy_paths: Vec<str>,
+) -> Result<WorkerLaunchPlan, SandboxError> {
+    build_worker_plan(exe, mode, sandbox_mode, allow_network, allow_private, policy_paths)
+}
+
+priv fn has_null_byte(s: str) -> bool {
+    for b in std.bytes.of_str(s) {
+        if b == 0u8 {
+            return true
+        }
+    }
+    false
+}
+
+priv fn ascii_upper_str(s: str) -> str {
+    let out: str = ""
+    for ch in s.chars() {
+        let c: u32 = ch
+        if c >= 'a' && c <= 'z' {
+            std.text.push_scalar(mut out, c - 32)
+        } else {
+            std.text.push_scalar(mut out, c)
+        }
+    }
+    out
 }

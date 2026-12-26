@@ -29,7 +29,7 @@ Para construir un motor web robusto sin perderse en la complejidad de la web mod
   ```bash
   cd blood
   tools/blood1 check     # typecheck + ownership
-  tools/blood1 test      # 2314 bloques `test` en blood/src/*.blood tras W12 batch D (ver gate vigente)
+  tools/blood1 test      # 2399 bloques `test` en blood/src/*.blood tras W13 batch E (ver gate vigente)
   tools/blood1 build     # binario `cruor`
   tools/check_sizes.sh ../blood/src
   ```

@@ -1,0 +1,194 @@
+namespace cruor
+
+// Tests for agent_tools.blood: catalogue size/uniqueness, schema JSON validity,
+// required args, type checks, byte caps, annotations and determinism.
+
+fn tool_spec_by_name(name: str) -> ToolSpec {
+    match agent_tool_find(agent_tool_specs(), name) {
+        .Some(s) => s,
+        .None => panic_tool(name),
+    }
+}
+
+fn panic_tool(name: str) -> ToolSpec {
+    // unreachable in passing tests; provide empty spec
+    ToolSpec.new(name, "", [], ToolAnnotations.new(false, false, false, false))
+}
+
+test "tool catalogue has at least 24 unique tools" {
+    let specs = agent_tool_specs()
+    assert agent_tool_count() >= 24
+    assert agent_tool_names().len() == specs.len()
+    let seen: Vec<str> = []
+    for s in specs {
+        for prev in seen {
+            assert prev != s.name
+        }
+        seen.push(s.name.clone())
+    }
+}
+
+test "every tool has description and annotations and schema JSON parses" {
+    for s in agent_tool_specs() {
+        assert s.description.len() > 0
+        // annotations object present via schema
+        let j = agent_tool_schema_json(s.clone())
+        match json_parse(j) {
+            .Some(v) => {
+                assert json_get(v.clone(), "name").is_some()
+                assert json_get(v.clone(), "description").is_some()
+                let schema = json_get(v.clone(), "inputSchema")
+                assert schema.is_some()
+                match schema {
+                    .Some(sc) => {
+                        assert json_get(sc.clone(), "type").is_some()
+                        assert json_get(sc.clone(), "properties").is_some()
+                        assert json_get(sc.clone(), "required").is_some()
+                    }
+                    .None => assert false,
+                }
+                assert json_get(v, "annotations").is_some()
+            }
+            .None => assert false,
+        }
+    }
+}
+
+test "tools list JSON parses and has matching count" {
+    let j = agent_tools_list_json()
+    match json_parse(j) {
+        .Some(v) => {
+            match json_get(v, "tools") {
+                .Some(JsonVal.Arr(items)) => assert items.len() == agent_tool_count(),
+                _ => assert false,
+            }
+        }
+        .None => assert false,
+    }
+}
+
+test "required args are enforced" {
+    let specs = agent_tool_specs()
+    // open requires url
+    match agent_tool_validate(specs.clone(), "open", "{}") {
+        .Err(_) => {},
+        .Ok(_) => assert false,
+    }
+    match agent_tool_validate(specs.clone(), "open", "{\"url\":\"http://x\"}") {
+        .Ok(_) => {},
+        .Err(e) => assert false,
+    }
+    // resize requires width/height
+    match agent_tool_validate(specs.clone(), "resize", "{\"width\":10}") {
+        .Err(_) => {},
+        .Ok(_) => assert false,
+    }
+    match agent_tool_validate(specs, "resize", "{\"width\":10,\"height\":20}") {
+        .Ok(_) => {},
+        .Err(_) => assert false,
+    }
+}
+
+test "unknown tool is rejected" {
+    let specs = agent_tool_specs()
+    match agent_tool_validate(specs, "nope", "{}") {
+        .Err(msg) => assert msg.contains("unknown tool"),
+        .Ok(_) => assert false,
+    }
+}
+
+test "string array int bool type checks" {
+    let specs = agent_tool_specs()
+    // string check
+    match agent_tool_validate(specs.clone(), "open", "{\"url\":7}") {
+        .Err(_) => {},
+        .Ok(_) => assert false,
+    }
+    // bool check
+    match agent_tool_validate(specs.clone(), "screenshot", "{\"full_page\":\"yes\"}") {
+        .Err(_) => {},
+        .Ok(_) => assert false,
+    }
+    match agent_tool_validate(specs.clone(), "screenshot", "{\"full_page\":true}") {
+        .Ok(_) => {},
+        .Err(_) => assert false,
+    }
+    // int check
+    match agent_tool_validate(specs.clone(), "wait", "{\"ms\":\"5\"}") {
+        .Err(_) => {},
+        .Ok(_) => assert false,
+    }
+    match agent_tool_validate(specs.clone(), "wait", "{\"ms\":5}") {
+        .Ok(_) => {},
+        .Err(_) => assert false,
+    }
+    // array check
+    match agent_tool_validate(specs.clone(), "do", "{\"argv\":\"x\"}") {
+        .Err(_) => {},
+        .Ok(_) => assert false,
+    }
+    match agent_tool_validate(specs.clone(), "do", "{\"argv\":[\"click\",\"e1\"]}") {
+        .Ok(_) => {},
+        .Err(_) => assert false,
+    }
+    // invalid JSON
+    match agent_tool_validate(specs.clone(), "open", "{not json") {
+        .Err(_) => {},
+        .Ok(_) => assert false,
+    }
+    // non-object
+    match agent_tool_validate(specs, "open", "[1,2]") {
+        .Err(_) => {},
+        .Ok(_) => assert false,
+    }
+}
+
+test "byte caps are enforced" {
+    let specs = agent_tool_specs()
+    // url cap 8192
+    let long = "a".repeat(9000)
+    let arg = "{\"url\":\""
+    arg.push(long.clone())
+    arg.push("\"}")
+    match agent_tool_validate(specs.clone(), "open", arg) {
+        .Err(_) => {},
+        .Ok(_) => assert false,
+    }
+    // small cap on key (64) via a capped arg; use screenshot path? path cap 4096, ok. Test capped helper directly via spec? Use press key cap 64
+    let longkey = "k".repeat(100)
+    let arg2 = "{\"key\":\""
+    arg2.push(longkey.clone())
+    arg2.push("\"}")
+    match agent_tool_validate(specs, "press", arg2) {
+        .Err(_) => {},
+        .Ok(_) => assert false,
+    }
+}
+
+test "agent_tool_find returns spec and names" {
+    let specs = agent_tool_specs()
+    match agent_tool_find(specs.clone(), "extract_metadata") {
+        .Some(s) => assert s.name == "extract_metadata" && s.args.len() == 0,
+        .None => assert false,
+    }
+    assert agent_tool_find(specs, "ghost").is_none()
+}
+
+test "deterministic JSON output" {
+    let s = tool_spec_by_name("fill")
+    let j1 = agent_tool_schema_json(s.clone())
+    let j2 = agent_tool_schema_json(s)
+    assert j1 == j2
+    let l1 = agent_tools_list_json()
+    let l2 = agent_tools_list_json()
+    assert l1 == l2
+}
+
+test "shortcut caps documented" {
+    // shortcut: Enum kind treated as string; no value list yet.
+    let specs = agent_tool_specs()
+    match agent_tool_validate(specs, "cookies", "{\"action\":123}") {
+        .Err(_) => {},
+        .Ok(_) => assert false,
+    }
+}

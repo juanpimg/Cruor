@@ -1,0 +1,470 @@
+namespace cruor
+
+// Pure per-document process pool / supervisor model.
+//
+// Clean-room: POSIX/OS process supervision ideas only; no code is taken from
+// any third-party browser. This module is pure state (no syscalls, no FFI):
+// the supervisor decides spawn/reuse/evict/reap; the shell owns the actual
+// fork/exec/kill. Types are owned and Copy where possible; no global state.
+
+// ---------- constants ----------
+
+// Default number of worker slots in a fresh pool.
+// // shortcut: 8 slots default, raise with P0.7b process pool tuning.
+pub const DEFAULT_MAX_SLOTS: u64 = 8u64
+
+// Hard ceiling on slots; a request above this is clamped.
+// // shortcut: 64 hard cap, raise only with an architecture review.
+pub const HARD_MAX_SLOTS: u64 = 64u64
+
+// Maximum windows sharing one worker group (opener chains).
+pub const MAX_WINDOWS_PER_GROUP: u64 = 20u64
+
+// Default RSS limit per worker (512 MiB).
+// // shortcut: 512 MiB RSS per worker, raise with P2.1 large documents.
+pub const DEFAULT_RSS_LIMIT_BYTES: u64 = 512u64 * 1024u64 * 1024u64
+
+// Idle slot recycle timeout.
+// // shortcut: 30 s idle recycle, tune with P0.7b measurements.
+pub const IDLE_TIMEOUT_MS: u64 = 30000u64
+
+// ---------- types ----------
+
+@derive(Copy, Eq)
+pub enum WorkerState {
+    Free,
+    Starting,
+    Ready,
+    Busy,
+    Retiring,
+    Dead,
+}
+
+@derive(Copy, Eq)
+pub struct WorkerSlot {
+    pub id: u64,
+    pub state: WorkerState,
+    pub pid: u64,
+    pub generation: u64,
+    pub rss_bytes: u64,
+    pub last_used_ms: u64,
+    pub group_id: u64,
+}
+
+@derive(Eq)
+pub struct WorkerPool {
+    pub slots: Vec<WorkerSlot>,
+    pub max_slots: u64,
+    pub max_windows_per_group: u64,
+    pub rss_limit_bytes: u64,
+    pub next_pid: u64,
+    pub fresh_per_page: bool = false,
+    pub next_generation: u64 = 1u64,
+}
+
+@derive(Eq)
+pub enum PoolDecision {
+    SpawnNew,
+    ReuseSlot { id: u64 },
+    EvictSlot { id: u64 },
+    Reject { msg: str },
+}
+
+@derive(Copy, Eq)
+pub struct PoolCounts {
+    pub total: u64,
+    pub free: u64,
+    pub starting: u64,
+    pub ready: u64,
+    pub busy: u64,
+    pub retiring: u64,
+    pub dead: u64,
+}
+
+// ---------- helpers ----------
+
+fn pool_find_state(p: WorkerPool, target: WorkerState) -> i64 {
+    let i: u64 = 0
+    while i < p.slots.len() {
+        if p.slots[i].state == target {
+            return i.to_i64()
+        }
+        i += 1
+    }
+    -1i64
+}
+
+fn pool_find_evictable(p: WorkerPool) -> i64 {
+    let best: i64 = -1i64
+    let best_last: u64 = 0
+    let first = true
+    let i: u64 = 0
+    while i < p.slots.len() {
+        let st = p.slots[i].state
+        let eligible = st == WorkerState.Free
+            || st == WorkerState.Ready
+            || st == WorkerState.Dead
+            || st == WorkerState.Retiring
+        if eligible {
+            if first || p.slots[i].last_used_ms < best_last {
+                best = i.to_i64()
+                best_last = p.slots[i].last_used_ms
+                first = false
+            }
+        }
+        i += 1
+    }
+    best
+}
+
+// ---------- core API ----------
+
+pub fn WorkerPool.new(max_slots: u64, rss_limit: u64) -> WorkerPool {
+    let ms = max_slots
+    if ms == 0u64 { ms = 1u64 }
+    if ms > HARD_MAX_SLOTS { ms = HARD_MAX_SLOTS }
+    let rl = rss_limit
+    if rl == 0u64 { rl = DEFAULT_RSS_LIMIT_BYTES }
+    WorkerPool {
+        slots: [],
+        max_slots: ms,
+        max_windows_per_group: MAX_WINDOWS_PER_GROUP,
+        rss_limit_bytes: rl,
+        next_pid: 1u64,
+        fresh_per_page: false,
+        next_generation: 1u64,
+    }
+}
+
+pub fn pool_accepts_group_impl(windows: u64) -> bool {
+    windows <= MAX_WINDOWS_PER_GROUP
+}
+
+pub fn pool_acquire_impl(mut p: WorkerPool, group_windows: u64, now_ms: u64) -> PoolDecision {
+    if !pool_accepts_group_impl(group_windows) {
+        return PoolDecision.Reject { msg: "group exceeds MAX_WINDOWS_PER_GROUP".clone() }
+    }
+
+    if p.fresh_per_page {
+        if p.slots.len() < p.max_slots {
+            let gen = p.next_generation
+            p.next_generation += 1u64
+            let slot = WorkerSlot {
+                id: p.slots.len(),
+                state: WorkerState.Starting,
+                pid: 0u64,
+                generation: gen,
+                rss_bytes: 0u64,
+                last_used_ms: now_ms,
+                group_id: 0u64,
+            }
+            p.slots.push(slot)
+            return PoolDecision.SpawnNew
+        }
+        let victim = pool_find_evictable(p)
+        if victim >= 0i64 {
+            let idx = victim.to_u64()
+            let slot = p.slots[idx]
+            slot.state = WorkerState.Retiring
+            p.slots[idx] = slot
+            return PoolDecision.EvictSlot { id: idx }
+        }
+        return PoolDecision.Reject { msg: "no available worker slot".clone() }
+    }
+
+    let free_idx = pool_find_state(p, WorkerState.Free)
+    if free_idx >= 0i64 {
+        let idx = free_idx.to_u64()
+        let slot = p.slots[idx]
+        slot.state = WorkerState.Busy
+        slot.last_used_ms = now_ms
+        p.slots[idx] = slot
+        return PoolDecision.ReuseSlot { id: idx }
+    }
+
+    if p.slots.len() < p.max_slots {
+        let gen = p.next_generation
+        p.next_generation += 1u64
+        let slot = WorkerSlot {
+            id: p.slots.len(),
+            state: WorkerState.Starting,
+            pid: 0u64,
+            generation: gen,
+            rss_bytes: 0u64,
+            last_used_ms: now_ms,
+            group_id: 0u64,
+        }
+        p.slots.push(slot)
+        return PoolDecision.SpawnNew
+    }
+
+    let victim = pool_find_evictable(p)
+    if victim >= 0i64 {
+        let idx = victim.to_u64()
+        let slot = p.slots[idx]
+        slot.state = WorkerState.Retiring
+        p.slots[idx] = slot
+        return PoolDecision.EvictSlot { id: idx }
+    }
+
+    PoolDecision.Reject { msg: "all worker slots busy".clone() }
+}
+
+pub fn pool_mark_ready_impl(mut p: WorkerPool, pid: u64, generation: u64) {
+    let found: i64 = -1i64
+    let i: u64 = 0
+    while i < p.slots.len() {
+        if p.slots[i].state == WorkerState.Starting {
+            if generation != 0u64 && p.slots[i].generation == generation {
+                found = i.to_i64()
+                break
+            }
+            if found < 0i64 && p.slots[i].pid == 0u64 {
+                found = i.to_i64()
+            }
+        }
+        i += 1
+    }
+    if found >= 0i64 {
+        let idx = found.to_u64()
+        let slot = p.slots[idx]
+        slot.state = WorkerState.Ready
+        if pid != 0u64 { slot.pid = pid }
+        if generation != 0u64 { slot.generation = generation }
+        slot.last_used_ms = 0u64
+        p.slots[idx] = slot
+        if pid >= p.next_pid { p.next_pid = pid + 1u64 }
+        return
+    }
+    if p.slots.len() < p.max_slots {
+        let gen = if generation != 0u64 { generation } else { p.next_generation }
+        if generation == 0u64 { p.next_generation += 1u64 }
+        let slot = WorkerSlot {
+            id: p.slots.len(),
+            state: WorkerState.Ready,
+            pid: pid,
+            generation: gen,
+            rss_bytes: 0u64,
+            last_used_ms: 0u64,
+            group_id: 0u64,
+        }
+        p.slots.push(slot)
+        if pid >= p.next_pid { p.next_pid = pid + 1u64 }
+    }
+}
+
+pub fn pool_mark_busy_impl(mut p: WorkerPool, slot_id: u64) {
+    if slot_id < p.slots.len() {
+        let slot = p.slots[slot_id]
+        slot.state = WorkerState.Busy
+        p.slots[slot_id] = slot
+    }
+}
+
+pub fn pool_mark_free_impl(mut p: WorkerPool, slot_id: u64) {
+    if slot_id < p.slots.len() {
+        let slot = p.slots[slot_id]
+        slot.state = WorkerState.Free
+        p.slots[slot_id] = slot
+    }
+}
+
+pub fn pool_mark_retiring_impl(mut p: WorkerPool, slot_id: u64) {
+    if slot_id < p.slots.len() {
+        let slot = p.slots[slot_id]
+        slot.state = WorkerState.Retiring
+        p.slots[slot_id] = slot
+    }
+}
+
+pub fn pool_mark_dead_impl(mut p: WorkerPool, slot_id: u64) {
+    if slot_id < p.slots.len() {
+        let slot = p.slots[slot_id]
+        slot.state = WorkerState.Dead
+        slot.generation += 1u64
+        p.slots[slot_id] = slot
+    }
+}
+
+pub fn pool_heartbeat_impl(mut p: WorkerPool, slot_id: u64, rss_bytes: u64, now_ms: u64) -> Option<u64> {
+    if slot_id >= p.slots.len() { return .None }
+    let slot = p.slots[slot_id]
+    let old_last = slot.last_used_ms
+    slot.rss_bytes = rss_bytes
+    let evict = false
+    if rss_bytes > p.rss_limit_bytes {
+        evict = true
+    } else if (slot.state == WorkerState.Free || slot.state == WorkerState.Ready)
+        && now_ms >= old_last + IDLE_TIMEOUT_MS {
+        evict = true
+    }
+    if evict {
+        slot.state = WorkerState.Retiring
+        p.slots[slot_id] = slot
+        return .Some(slot_id)
+    }
+    slot.last_used_ms = now_ms
+    p.slots[slot_id] = slot
+    .None
+}
+
+pub fn pool_reap_impl(mut p: WorkerPool, now_ms: u64) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let i: u64 = 0
+    while i < p.slots.len() {
+        let slot = p.slots[i]
+        let collect = false
+        if slot.state == WorkerState.Dead || slot.state == WorkerState.Retiring {
+            collect = true
+        } else if (slot.state == WorkerState.Free || slot.state == WorkerState.Ready)
+            && now_ms >= slot.last_used_ms + IDLE_TIMEOUT_MS {
+            collect = true
+            slot.state = WorkerState.Dead
+            slot.generation += 1u64
+        }
+        if collect {
+            if slot.pid != 0u64 {
+                out.push(slot.pid)
+            }
+            slot.pid = 0u64
+            if slot.state != WorkerState.Dead {
+                slot.state = WorkerState.Dead
+                slot.generation += 1u64
+            }
+            p.slots[i] = slot
+        }
+        i += 1
+    }
+    out
+}
+
+pub fn pool_counts_impl(p: WorkerPool) -> PoolCounts {
+    let c = PoolCounts {
+        total: p.slots.len(),
+        free: 0u64, starting: 0u64, ready: 0u64,
+        busy: 0u64, retiring: 0u64, dead: 0u64,
+    }
+    let i: u64 = 0
+    while i < p.slots.len() {
+        match p.slots[i].state {
+            WorkerState.Free => c.free += 1u64,
+            WorkerState.Starting => c.starting += 1u64,
+            WorkerState.Ready => c.ready += 1u64,
+            WorkerState.Busy => c.busy += 1u64,
+            WorkerState.Retiring => c.retiring += 1u64,
+            WorkerState.Dead => c.dead += 1u64,
+        }
+        i += 1
+    }
+    c
+}
+
+pub fn pool_generation_next_impl(mut p: WorkerPool) -> u64 {
+    let g = p.next_generation
+    p.next_generation += 1u64
+    g
+}
+
+pub fn pool_set_fresh_per_page_impl(mut p: WorkerPool, enabled: bool) {
+    p.fresh_per_page = enabled
+}
+
+// ---------- free wrappers (compat) ----------
+
+pub fn pool_accepts_group(windows: u64) -> bool {
+    pool_accepts_group_impl(windows)
+}
+
+pub fn pool_acquire(mut p: WorkerPool, group_windows: u64, now_ms: u64) -> PoolDecision {
+    pool_acquire_impl(mut p, group_windows, now_ms)
+}
+
+pub fn pool_mark_ready(mut p: WorkerPool, pid: u64, generation: u64) {
+    pool_mark_ready_impl(mut p, pid, generation)
+}
+
+pub fn pool_mark_busy(mut p: WorkerPool, slot_id: u64) {
+    pool_mark_busy_impl(mut p, slot_id)
+}
+
+pub fn pool_mark_free(mut p: WorkerPool, slot_id: u64) {
+    pool_mark_free_impl(mut p, slot_id)
+}
+
+pub fn pool_mark_retiring(mut p: WorkerPool, slot_id: u64) {
+    pool_mark_retiring_impl(mut p, slot_id)
+}
+
+pub fn pool_mark_dead(mut p: WorkerPool, slot_id: u64) {
+    pool_mark_dead_impl(mut p, slot_id)
+}
+
+pub fn pool_heartbeat(mut p: WorkerPool, slot_id: u64, rss_bytes: u64, now_ms: u64) -> Option<u64> {
+    pool_heartbeat_impl(mut p, slot_id, rss_bytes, now_ms)
+}
+
+pub fn pool_reap(mut p: WorkerPool, now_ms: u64) -> Vec<u64> {
+    pool_reap_impl(mut p, now_ms)
+}
+
+pub fn pool_counts(p: WorkerPool) -> PoolCounts {
+    pool_counts_impl(p)
+}
+
+pub fn pool_generation_next(mut p: WorkerPool) -> u64 {
+    pool_generation_next_impl(mut p)
+}
+
+pub fn pool_set_fresh_per_page(mut p: WorkerPool, enabled: bool) {
+    pool_set_fresh_per_page_impl(mut p, enabled)
+}
+
+// ---------- associated wrappers (compat) ----------
+
+pub fn WorkerPool.pool_acquire(mut p: WorkerPool, group_windows: u64, now_ms: u64) -> PoolDecision {
+    pool_acquire_impl(mut p, group_windows, now_ms)
+}
+
+pub fn WorkerPool.pool_mark_ready(mut p: WorkerPool, pid: u64, generation: u64) {
+    pool_mark_ready_impl(mut p, pid, generation)
+}
+
+pub fn WorkerPool.pool_mark_busy(mut p: WorkerPool, slot_id: u64) {
+    pool_mark_busy_impl(mut p, slot_id)
+}
+
+pub fn WorkerPool.pool_mark_free(mut p: WorkerPool, slot_id: u64) {
+    pool_mark_free_impl(mut p, slot_id)
+}
+
+pub fn WorkerPool.pool_mark_retiring(mut p: WorkerPool, slot_id: u64) {
+    pool_mark_retiring_impl(mut p, slot_id)
+}
+
+pub fn WorkerPool.pool_mark_dead(mut p: WorkerPool, slot_id: u64) {
+    pool_mark_dead_impl(mut p, slot_id)
+}
+
+pub fn WorkerPool.pool_heartbeat(mut p: WorkerPool, slot_id: u64, rss_bytes: u64, now_ms: u64) -> Option<u64> {
+    pool_heartbeat_impl(mut p, slot_id, rss_bytes, now_ms)
+}
+
+pub fn WorkerPool.pool_reap(mut p: WorkerPool, now_ms: u64) -> Vec<u64> {
+    pool_reap_impl(mut p, now_ms)
+}
+
+pub fn WorkerPool.pool_counts(p: WorkerPool) -> PoolCounts {
+    pool_counts_impl(p)
+}
+
+pub fn WorkerPool.pool_generation_next(mut p: WorkerPool) -> u64 {
+    pool_generation_next_impl(mut p)
+}
+
+pub fn WorkerPool.pool_accepts_group(windows: u64) -> bool {
+    pool_accepts_group_impl(windows)
+}
+
+pub fn WorkerPool.pool_set_fresh_per_page(mut p: WorkerPool, enabled: bool) {
+    pool_set_fresh_per_page_impl(mut p, enabled)
+}

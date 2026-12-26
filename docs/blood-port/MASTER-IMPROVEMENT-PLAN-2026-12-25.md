@@ -228,3 +228,18 @@ Batch D **DONE** (2314/2314 tests, build ok, 44/44 gates):
 | **Pipeline W13/W14/W15** | En curso | `sandbox_protocol.blood` (IPC framing), `extract*.blood` (texto/markdown/links/tablas/metadata), `font_vector_tables*.blood` (sfnt/cmap/loca/glyf) con tests |
 
 Pendiente W12: P0.6b (extraer capas restantes a `pkg/*`, grants estrechos, FFI allowlist de `app`), DNS-rebinding (P0.9b.1), sub-recursos remotos con flag.
+
+
+## 10. Estado de ejecución — W13/W14/W15/W16 ronda E (Batch E, 2026-12-26)
+
+Batch E **DONE** (2399/2399 tests, build ok, 44/44 gates):
+
+| WP | Estado | Entrega |
+|---|---|---|
+| **P0.7b** | Modelo hecho | `src/process_pool.blood` + tests: slots Free/Starting/Ready/Busy/Retiring/Dead, pool secuencial, reuse solo tras Free, `--process-per-page`, RSS 512 MiB, idle 30 s, max 8/64 slots, 20 ventanas/grupo; wrappers sin recursión |
+| **P0.7c** | Modelo hecho | `sandbox_launch.blood` + tests: allowlist de entorno estricta (PATH/HOME/TMPDIR/LANG/…), denylist de prefijos, `WorkerLaunchPlan` con rlimits/dumpable/pdeathsig; integración de spawn pendiente |
+| **P1.3b-a** | Catálogo hecho | `src/agent_tools.blood` + tests: 25 tools con schema JSON MCP, anotaciones, validación de tipos/required/byte caps; wiring a MCP/CLI pendiente |
+| **P2.1b** | Máscara hecha | `src/glyph_mask.blood` + tests: rasterizado AA 8-bit desde `GlyphOutline` (líneas/Bézier), sublote 4x, escala quarter-pixel, caché LRU 48 MB con eviction; integración a `font.blood` pendiente |
+| **P2.4a** | Modelo hecho | `src/layout_intrinsic.blood` + tests: `IntrinsicSize`, caché 8192 con versión, texto/bloques/inline, width/percent/max/min, fit-content/shrink-to-fit; integración a layout pendiente |
+
+Pendiente W13: servicio/hijos reales (`posix_spawn`/socket pair) + integración `main.blood`. Pendiente W14: wiring catálogo a MCP/CLI/HTTP/BiDi y `audit` CLI. Pendiente W15: integrar tabla→outline→máscara en `font.blood` y medir H5. Pendiente W16: integrar intrinsic/grid en layout.

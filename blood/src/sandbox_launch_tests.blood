@@ -32,3 +32,158 @@ test "pure apply_sandbox reports unsupported without an FFI backend" {
 test "unix socket connect restriction is not implemented in the pure launcher" {
     assert !unix_socket_connect_restriction_supported()
 }
+
+// ---------- WP P0.7c tests ----------
+
+priv fn expect_plan(move r: Result<WorkerLaunchPlan, SandboxError>) -> WorkerLaunchPlan {
+    match r {
+        .Ok(p) => p,
+        .Err(e) => {
+            let _ = SandboxError.describe(e)
+            assert false
+            WorkerLaunchPlan {
+                argv: [],
+                env: [],
+                cwd: ".".clone(),
+                fds: [],
+                rlimit_as: 0u64,
+                rlimit_nofile: 0u64,
+                rlimit_core: 0u64,
+                dumpable: false,
+                pdeathsig: 0i64,
+                sandbox_mode: SandboxMode.Unsupported,
+                allow_network: false,
+                allow_private: false,
+                policy_paths: [],
+            }
+        },
+    }
+}
+
+test "worker env allowlist keeps only safe vars" {
+    let env: Vec<(str, str)> = [
+        ("PATH", "/bin"),
+        ("HOME", "/home"),
+        ("SECRET_TOKEN", "x"),
+        ("LD_PRELOAD", "evil"),
+        ("LANG", "C"),
+        ("FOO", "bar"),
+    ]
+    let out = worker_env_allowlist(env)
+    assert out.len() == 3
+    assert out[0].0 == "PATH"
+    assert out[1].0 == "HOME"
+    assert out[2].0 == "LANG"
+}
+
+test "worker env denylist catches dangerous prefixes" {
+    assert worker_env_denylist("LD_PRELOAD")
+    assert worker_env_denylist("DYLD_INSERT_LIBRARIES")
+    assert worker_env_denylist("BLOOD_FOO")
+    assert worker_env_denylist("OPENAI_API_KEY")
+    assert worker_env_denylist("ANTHROPIC_KEY")
+    assert worker_env_denylist("AWS_SECRET_ACCESS_KEY")
+    assert worker_env_denylist("GITHUB_TOKEN")
+    assert worker_env_denylist("SSH_AUTH_SOCK")
+    assert !worker_env_denylist("PATH")
+    assert worker_env_denylist("ld_preload")
+}
+
+test "worker env denylist prefixes list is stable" {
+    let prefixes = worker_env_denylist_prefixes()
+    assert prefixes.len() == 8
+    assert prefixes.contains("LD_".clone())
+    assert prefixes.contains("SSH_".clone())
+}
+
+test "worker env allowlist normalizes and dedupes" {
+    let env: Vec<(str, str)> = [
+        ("  PATH  ", "/bin"),
+        ("PATH", "/usr/bin"),
+        ("HOME", " /home "),
+    ]
+    let out = worker_env_allowlist(env)
+    assert out.len() == 2
+    assert out[0].0 == "PATH"
+    assert out[0].1 == "/bin"
+    assert out[1].0 == "HOME"
+    assert out[1].1 == " /home "
+}
+
+test "worker env allowlist drops null bytes" {
+    let env: Vec<(str, str)> = [("PATH", "/bin\0evil")]
+    let out = worker_env_allowlist(env)
+    assert out.is_empty()
+}
+
+test "worker plan requires absolute exe" {
+    let r = build_worker_plan("cruor", "render", SandboxMode.Enforced, false, false, ["/tmp"])
+    assert r.is_err()
+}
+
+test "worker plan rejects null bytes in mode" {
+    let r = build_worker_plan("/bin/cruor", "render\0", SandboxMode.Enforced, false, false, ["/tmp"])
+    assert r.is_err()
+}
+
+test "worker plan defaults rlimits and sandbox fields" {
+    let plan = expect_plan(build_worker_plan(
+        "/bin/cruor",
+        "render",
+        SandboxMode.Enforced,
+        true,
+        true,
+        ["/tmp/scratch"],
+    ))
+    assert plan.rlimit_as() == CRUOR_AS_LIMIT_DEFAULT
+    assert plan.rlimit_nofile() == CRUOR_NOFILE_LIMIT_DEFAULT
+    assert plan.rlimit_core() == 0u64
+    assert !plan.dumpable()
+    assert plan.pdeathsig() == SIGKILL
+    assert plan.argv().len() == 2
+    assert plan.argv()[0] == "/bin/cruor"
+    assert plan.argv()[1] == "render"
+    assert plan.allow_network()
+    assert plan.allow_private()
+    assert plan.sandbox_mode() == SandboxMode.Enforced
+    assert plan.fds().is_empty()
+}
+
+test "worker plan fail closed without paths when sandbox requested" {
+    let r = build_worker_plan("/bin/cruor", "render", SandboxMode.Enforced, false, false, [])
+    assert r.is_err()
+}
+
+test "worker plan allows empty paths without sandbox" {
+    let plan = expect_plan(build_worker_plan(
+        "/bin/cruor",
+        "render",
+        SandboxMode.Unsupported,
+        false,
+        false,
+        [],
+    ))
+    assert plan.policy_paths().is_empty()
+    assert plan.rlimits().0 == CRUOR_AS_LIMIT_DEFAULT
+}
+
+test "worker plan alias and str variant" {
+    let plan = expect_plan(sandbox_launch_worker_plan(
+        "/bin/cruor",
+        "render",
+        SandboxMode.Enforced,
+        false,
+        false,
+        ["/tmp/scratch"],
+    ))
+    assert plan.cwd() == "."
+    let plan2 = expect_plan(build_worker_plan_str(
+        "/bin/cruor",
+        "render",
+        "enforced",
+        false,
+        false,
+        ["/tmp/scratch"],
+    ))
+    assert plan2.sandbox_mode() == SandboxMode.Enforced
+}

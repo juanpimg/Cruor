@@ -1,0 +1,365 @@
+namespace cruor
+
+namespace cruor
+
+// Pure intrinsic sizing model (CSS Sizing 3 §5): min-content / max-content,
+// fit-content, shrink-to-fit and percentage resolution. No Dom or Layout
+// dependency, so it can be unit tested in isolation. Arithmetic saturates.
+
+pub const INTRINSIC_CACHE_CAP: u64 = 8192
+
+// Saturating helpers (local, so callers never overflow on hostile inputs).
+pub fn intrinsic_sat_add(a: u64, b: u64) -> u64 {
+    std.u64.saturating_add(a, b)
+}
+pub fn intrinsic_sat_mul(a: u64, b: u64) -> u64 {
+    std.u64.saturating_mul(a, b)
+}
+
+@derive(Copy, Eq)
+pub struct IntrinsicSize {
+    pub min_w: u64,
+    pub max_w: u64,
+}
+
+pub fn IntrinsicSize.new(min_w: u64, max_w: u64) -> IntrinsicSize {
+    IntrinsicSize { min_w, max_w }
+}
+
+pub fn IntrinsicSize.zero() -> IntrinsicSize {
+    IntrinsicSize { min_w: 0, max_w: 0 }
+}
+
+// Key for a cached intrinsic result. `width_available_pct` is 0 when the
+// containing width is unknown (cyclic percentage -> auto, CSS Sizing 3 §5.2.1).
+pub struct IntrinsicKey {
+    pub node: u64,
+    pub width_available_pct: u64,
+}
+
+pub fn IntrinsicKey.new(node: u64, width_available_pct: u64) -> IntrinsicKey {
+    IntrinsicKey { node, width_available_pct }
+}
+
+pub struct IntrinsicCache {
+    pub entries: Vec<(u64, IntrinsicSize)>,
+    pub version: u64,
+    pub max_entries: u64,
+}
+
+pub fn IntrinsicCache.new(max_entries: u64) -> IntrinsicCache {
+    let entries: Vec<(u64, IntrinsicSize)> = []
+    let cap = if max_entries == 0 { INTRINSIC_CACHE_CAP } else { max_entries }
+    IntrinsicCache { entries, version: 0, max_entries: cap }
+}
+
+pub fn IntrinsicCache.default() -> IntrinsicCache {
+    IntrinsicCache.new(INTRINSIC_CACHE_CAP)
+}
+
+pub fn IntrinsicCache.len(c: IntrinsicCache) -> u64 {
+    c.entries.len()
+}
+
+pub fn IntrinsicCache.version_of(c: IntrinsicCache) -> u64 {
+    c.version
+}
+
+pub fn IntrinsicCache.contains(c: IntrinsicCache, node: u64) -> bool {
+    let i: u64 = 0
+    while i < c.entries.len() {
+        if c.entries[i].0 == node { return true }
+        i += 1
+    }
+    false
+}
+
+pub fn IntrinsicCache.lookup(c: IntrinsicCache, node: u64) -> Option<IntrinsicSize> {
+    let i: u64 = 0
+    while i < c.entries.len() {
+        if c.entries[i].0 == node {
+            return .Some(c.entries[i].1)
+        }
+        i += 1
+    }
+    .None
+}
+
+pub fn IntrinsicCache.insert(c: IntrinsicCache, node: u64, size: IntrinsicSize) -> IntrinsicCache {
+    let next = c.clone()
+    // Update an existing entry in place.
+    let i: u64 = 0
+    while i < next.entries.len() {
+        if next.entries[i].0 == node {
+            next.entries[i].1 = size
+            return next
+        }
+        i += 1
+    }
+    // Cap: drop the oldest entry when full.
+    // shortcut: FIFO eviction at 8192 entries; LRU would need access stamps.
+    if next.max_entries > 0 && next.entries.len() >= next.max_entries {
+        let _ = try next.entries.remove(0)
+    }
+    if next.max_entries > 0 {
+        next.entries.push((node, size))
+    }
+    next
+}
+
+pub fn IntrinsicCache.invalidate(c: IntrinsicCache) -> IntrinsicCache {
+    IntrinsicCache.bump_version(c)
+}
+
+pub fn IntrinsicCache.bump_version(c: IntrinsicCache) -> IntrinsicCache {
+    let next = c.clone()
+    next.version = intrinsic_sat_add(next.version, 1)
+    next.entries.clear()
+    next
+}
+
+pub fn IntrinsicCache.clear(c: IntrinsicCache) -> IntrinsicCache {
+    let next = c.clone()
+    next.entries.clear()
+    next
+}
+
+// ---------------------------------------------------------------------------
+// Text intrinsic sizing.
+
+fn intr_char_count(s: str) -> u64 {
+    let n: u64 = 0
+    for _cp: u32 in s.chars() {
+        n += 1
+    }
+    n
+}
+
+fn intr_max_u64(a: u64, b: u64) -> u64 {
+    if a > b { a } else { b }
+}
+
+pub fn intrinsic_for_text(text: str, font_size: u64, face: u64, bold: bool, fallback_permille: u64) -> IntrinsicSize {
+    let size = if font_size == 0 { 16 } else { font_size }
+    let normalized = text.replace("\r", " ").replace("\n", " ").replace("\t", " ")
+    let min_w: u64 = 0
+    let max_w: u64 = 0
+    if fallback_permille == 0 {
+        max_w = text_width_face(normalized.clone(), size, face, bold)
+        for word in normalized.split(" ") {
+            if word.len() == 0 { continue }
+            let w = text_width_face(word.clone(), size, face, bold)
+            if w > min_w { min_w = w }
+        }
+    } else {
+        let adv = size * fallback_permille / 1000
+        let a = if adv == 0 { 1 } else { adv }
+        // max-content: whole run as one line.
+        max_w = intrinsic_sat_mul(intr_char_count(normalized.clone()), a)
+        for word in normalized.split(" ") {
+            if word.len() == 0 { continue }
+            let w = intrinsic_sat_mul(intr_char_count(word.clone()), a)
+            if w > min_w { min_w = w }
+        }
+    }
+    // Empty text contributes nothing.
+    if normalized.trim().len() == 0 {
+        min_w = 0
+        max_w = 0
+    }
+    IntrinsicSize { min_w, max_w }
+}
+
+// Convenience: font metrics, default face.
+pub fn intrinsic_for_text_simple(text: str, font_size: u64) -> IntrinsicSize {
+    intrinsic_for_text(text, font_size, 0, false, 0)
+}
+
+// Convenience: 0.6em fallback.
+pub fn intrinsic_for_text_fallback(text: str, font_size: u64, permille: u64) -> IntrinsicSize {
+    intrinsic_for_text(text, font_size, 0, false, permille)
+}
+
+// ---------------------------------------------------------------------------
+// Box intrinsic sizing.
+
+pub fn intrinsic_for_box(
+    children: Vec<IntrinsicSize>,
+    inline: bool,
+    gap: u64,
+    width_px: u64,
+    width_pct: u64,
+    max_width_px: u64,
+    max_width_pct: u64,
+    min_width_px: u64,
+    containing_width: u64,
+) -> IntrinsicSize {
+    let min_w: u64 = 0
+    let max_w: u64 = 0
+    if inline {
+        let n = children.len()
+        let i: u64 = 0
+        while i < n {
+            let c = children[i]
+            if c.min_w > min_w { min_w = c.min_w }
+            max_w = intrinsic_sat_add(max_w, c.max_w)
+            if i + 1 < n {
+                max_w = intrinsic_sat_add(max_w, gap)
+            }
+            i += 1
+        }
+    } else {
+        let n = children.len()
+        let i: u64 = 0
+        while i < n {
+            let c = children[i]
+            if c.min_w > min_w { min_w = c.min_w }
+            if c.max_w > max_w { max_w = c.max_w }
+            i += 1
+        }
+    }
+    // Explicit width.
+    if width_px > 0 {
+        if width_px > min_w { min_w = width_px }
+        if width_px > max_w { max_w = width_px }
+    }
+    if width_pct > 0 {
+        let resolved = intrinsic_sat_mul(containing_width, width_pct) / 100
+        if resolved > min_w { min_w = resolved }
+        if resolved > max_w { max_w = resolved }
+    }
+    // min-width constraint.
+    if min_width_px > 0 {
+        if min_width_px > min_w { min_w = min_width_px }
+        if min_width_px > max_w { max_w = min_width_px }
+    }
+    // max-width constraint.
+    let effective_max: u64 = max_width_px
+    if max_width_pct > 0 {
+        let r = intrinsic_sat_mul(containing_width, max_width_pct) / 100
+        if effective_max == 0 || r < effective_max {
+            effective_max = r
+        }
+    }
+    if effective_max > 0 {
+        if min_w > effective_max { min_w = effective_max }
+        if max_w > effective_max { max_w = effective_max }
+    }
+    IntrinsicSize { min_w, max_w }
+}
+
+// Block convenience: children stack vertically.
+pub fn intrinsic_for_block(children: Vec<IntrinsicSize>, gap: u64, width_px: u64, width_pct: u64, max_width_px: u64, max_width_pct: u64, min_width_px: u64, containing_width: u64) -> IntrinsicSize {
+    intrinsic_for_box(children, false, gap, width_px, width_pct, max_width_px, max_width_pct, min_width_px, containing_width)
+}
+
+// Inline convenience.
+pub fn intrinsic_for_inline(children: Vec<IntrinsicSize>, gap: u64, width_px: u64, width_pct: u64, max_width_px: u64, max_width_pct: u64, min_width_px: u64, containing_width: u64) -> IntrinsicSize {
+    intrinsic_for_box(children, true, gap, width_px, width_pct, max_width_px, max_width_pct, min_width_px, containing_width)
+}
+
+// ---------------------------------------------------------------------------
+// fit-content / shrink-to-fit.
+
+pub fn intrinsic_fit_content(min_w: u64, max_w: u64, available: u64) -> u64 {
+    // min(max(min_w, available), max_w) with saturation.
+    let inner = intr_max_u64(min_w, available)
+    if inner > max_w { max_w } else { inner }
+}
+
+pub fn intrinsic_shrink_to_fit(min_w: u64, max_w: u64, available: u64) -> u64 {
+    intrinsic_fit_content(min_w, max_w, available)
+}
+
+// ---------------------------------------------------------------------------
+// Percentage resolution.
+
+pub fn intrinsic_resolve_pct(pct: u64, containing_width: u64) -> u64 {
+    intrinsic_sat_mul(containing_width, pct) / 100
+}
+
+pub fn intrinsic_pct(pct: u64, containing_width: u64) -> u64 {
+    intrinsic_resolve_pct(pct, containing_width)
+}
+
+pub fn intrinsic_percentage(pct: u64, containing_width: u64) -> u64 {
+    intrinsic_resolve_pct(pct, containing_width)
+}
+
+// ---------------------------------------------------------------------------
+// Chrome (margin/border/padding) addition.
+
+pub fn intrinsic_add_margin(s: IntrinsicSize, margin: u64) -> IntrinsicSize {
+    IntrinsicSize { min_w: intrinsic_sat_add(s.min_w, margin), max_w: intrinsic_sat_add(s.max_w, margin) }
+}
+
+pub fn intrinsic_add_border(s: IntrinsicSize, border: u64) -> IntrinsicSize {
+    IntrinsicSize { min_w: intrinsic_sat_add(s.min_w, border), max_w: intrinsic_sat_add(s.max_w, border) }
+}
+
+pub fn intrinsic_add_padding(s: IntrinsicSize, padding: u64) -> IntrinsicSize {
+    IntrinsicSize { min_w: intrinsic_sat_add(s.min_w, padding), max_w: intrinsic_sat_add(s.max_w, padding) }
+}
+
+pub fn intrinsic_add_chrome(s: IntrinsicSize, margin: u64, border: u64, padding: u64) -> IntrinsicSize {
+    let total = intrinsic_sat_add(intrinsic_sat_add(margin, border), padding)
+    IntrinsicSize { min_w: intrinsic_sat_add(s.min_w, total), max_w: intrinsic_sat_add(s.max_w, total) }
+}
+
+pub fn intrinsic_add_edges(s: IntrinsicSize, edges: u64) -> IntrinsicSize {
+    IntrinsicSize { min_w: intrinsic_sat_add(s.min_w, edges), max_w: intrinsic_sat_add(s.max_w, edges) }
+}
+
+// Aliases: intrinsic_margin / intrinsic_border / intrinsic_padding (add).
+pub fn intrinsic_margin(s: IntrinsicSize, v: u64) -> IntrinsicSize { intrinsic_add_margin(s, v) }
+pub fn intrinsic_border(s: IntrinsicSize, v: u64) -> IntrinsicSize { intrinsic_add_border(s, v) }
+pub fn intrinsic_padding(s: IntrinsicSize, v: u64) -> IntrinsicSize { intrinsic_add_padding(s, v) }
+
+pub fn intrinsic_margin_add(s: IntrinsicSize, v: u64) -> IntrinsicSize { intrinsic_add_margin(s, v) }
+pub fn intrinsic_border_add(s: IntrinsicSize, v: u64) -> IntrinsicSize { intrinsic_add_border(s, v) }
+pub fn intrinsic_padding_add(s: IntrinsicSize, v: u64) -> IntrinsicSize { intrinsic_add_padding(s, v) }
+
+pub fn intrinsic_chrome(s: IntrinsicSize, margin: u64, border: u64, padding: u64) -> IntrinsicSize {
+    intrinsic_add_chrome(s, margin, border, padding)
+}
+
+pub fn intrinsic_edges(s: IntrinsicSize, edges: u64) -> IntrinsicSize { intrinsic_add_edges(s, edges) }
+
+// ---------------------------------------------------------------------------
+// Clamping.
+
+pub fn intrinsic_clamp(value: u64, lo: u64, hi: u64) -> u64 {
+    let v = value
+    if v < lo { v = lo }
+    if hi > 0 && v > hi { v = hi }
+    v
+}
+
+pub fn intrinsic_clamp_size(s: IntrinsicSize, lo: u64, hi: u64) -> IntrinsicSize {
+    IntrinsicSize {
+        min_w: intrinsic_clamp(s.min_w, lo, hi),
+        max_w: intrinsic_clamp(s.max_w, lo, hi),
+    }
+}
+
+pub fn intrinsic_clamp_min_max(min_w: u64, max_w: u64, lo: u64, hi: u64) -> (u64, u64) {
+    (intrinsic_clamp(min_w, lo, hi), intrinsic_clamp(max_w, lo, hi))
+}
+
+// ---------------------------------------------------------------------------
+// Version helpers exposed for tests.
+
+pub fn intrinsic_cache_cap() -> u64 { INTRINSIC_CACHE_CAP }
+
+// Aliases for cache operations (compatibility).
+pub fn IntrinsicCache.get(c: IntrinsicCache, node: u64) -> Option<IntrinsicSize> { IntrinsicCache.lookup(c, node) }
+pub fn IntrinsicCache.find(c: IntrinsicCache, node: u64) -> Option<IntrinsicSize> { IntrinsicCache.lookup(c, node) }
+pub fn IntrinsicCache.put(c: IntrinsicCache, node: u64, size: IntrinsicSize) -> IntrinsicCache { IntrinsicCache.insert(c, node, size) }
+pub fn IntrinsicCache.set(c: IntrinsicCache, node: u64, size: IntrinsicSize) -> IntrinsicCache { IntrinsicCache.insert(c, node, size) }
+pub fn IntrinsicCache.bump(c: IntrinsicCache) -> IntrinsicCache { IntrinsicCache.bump_version(c) }
+pub fn IntrinsicCache.version_bump(c: IntrinsicCache) -> IntrinsicCache { IntrinsicCache.bump_version(c) }
+pub fn IntrinsicCache.increment_version(c: IntrinsicCache) -> IntrinsicCache { IntrinsicCache.bump_version(c) }
+pub fn IntrinsicCache.lookup_if_version(c: IntrinsicCache, node: u64, version: u64) -> Option<IntrinsicSize> {
+    if version != c.version { return .None }
+    IntrinsicCache.lookup(c, node)
+}
