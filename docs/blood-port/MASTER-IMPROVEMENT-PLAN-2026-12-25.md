@@ -1,6 +1,7 @@
 # Plan maestro de mejoras de Cruor (2026-12-25)
 
 > Base: [`COMPARATIVE-AUDIT-HEMOGLOBIN-2026-12-25.md`](COMPARATIVE-AUDIT-HEMOGLOBIN-2026-12-25.md),
+> [`COMPARATIVE-AUDIT-BLOOD-BROWSER-2026-12-26.md`](COMPARATIVE-AUDIT-BLOOD-BROWSER-2026-12-26.md),
 > [`AUDIT-2026-12-24-R2.md`](AUDIT-2026-12-24-R2.md),
 > [`H5-PARITY.md`](H5-PARITY.md) y [`REMEDIATION-PLAN.md`](REMEDIATION-PLAN.md).
 > Sin fechas: cada ola se cierra cuando su puerta de aceptación está verde.
@@ -183,3 +184,29 @@ Pendientes documentales y de medición: **script de paridad versionado** en
 `tools/` (hoy se mide con `/tmp/opencode/measure_h5.py`); anotaciones
 `// shortcut:` en `blood/src` (convención ya vigente en AGENTS.md §5);
 `docs/AI-QUICKSTART.md` actualizado a 17/43 en Batch C.
+
+## 8. Revisión Blood Browser (2026-12-26)
+
+Informe completo en
+[`COMPARATIVE-AUDIT-BLOOD-BROWSER-2026-12-26.md`](COMPARATIVE-AUDIT-BLOOD-BROWSER-2026-12-26.md).
+Blood Browser (MIT, ~352k líneas, Blood 0.0.21) es la referencia de alcance y
+producto; Cruor conserva ventaja en aislamiento OS (Landlock+seccomp
+fail-closed) y paridad visual medida (93,57/83,32). Adopciones prioritarias
+(ideas clean-room, nunca código):
+
+| Orden | WP | Cambio propuesto |
+|---|---|---|
+| 1 | P0.6 | Paquete motor `caps: []` + `net` puro vs `netio` con autoridad; `test_caps` solo en tests |
+| 2 | P0.7 | Proceso por documento/grupo con IPC tipado, pool secuencial, supervisor RSS y entorno vacío; Landlock/seccomp por hijo |
+| 3 | P2.1/P2.2 | Fuentes vectoriales (`outline → Path` em), caché 8-bit por glifo/tamaño, autofit, `@font-face` perezoso |
+| 4 | P3.3 | Scheduler tipado `Task`/`Callback`, microtasks, timers raíz, rAF, unhandled rejections; después async/await |
+| 5 | P1.3/P1.4 | Catálogo único de tools CLI/MCP con schemas/annotaciones, `audit` cableado, `nextOffset`, `--tools`, repaint en `look` |
+| 6 | P0.9 (nuevo) | Egress por IP resuelta (anti-DNS-rebinding), bloques IANA/metadatos, proxies; cookies CHIPS |
+| 7 | P3.4/P3.5 | `fetch` puro con descriptor + ejecución en shell; `<script src>` externo con tope y orden |
+| 8 | P2.3–P2.7 | Grid con tracks en heap/named lines/auto-fit, intrinsic sizing cacheado, `Pane`/stacking, at-rules, SVG vectorial |
+| 9 | P4.6/P4.7 | Instaladores SHA-256, Docker `read_only`/`cap_drop`, CI `required` + CodeQL |
+| 10 | P1.8/P3.7 | Token `ct_eq` + Origin/loopback; TLS de transporte auditado |
+
+Evitar: copiar el TLS 1.2 propio de BB (sin auditar), tratar procesos como
+sandbox, o importar su alcance/datos de terceros. `SECURITY.md` corregido
+para reflejar Landlock/seccomp enforced en headless y `caps: []` pendiente.

@@ -37,9 +37,10 @@ after a fix is available.
   (`tools/blood1 check`), and the DAG in `AGENTS.md` §3 keeps capability
   boundaries explicit: parsers cannot reach the network or the filesystem.
 - **Capabilities**: side effects are service capabilities (`std.sys.Fs`,
-  `std.sys.Net`, `std.sys.Clock`, `ui.WindowHost`, `http.Client`). A module
-  that consumes untrusted input (HTML, CSS, SVG, images, JS bytecode) has no
-  grant for them, so a parser bug cannot escalate into I/O.
+  `std.sys.Net`, `std.sys.Clock`, `ui.WindowHost`, `http.Client`). Modules
+  follow the DAG in `AGENTS.md` §3 so parsers stay pure by review; the
+  compiler-enforced `caps: []` package split is still pending (P0.6), so the
+  boundary is a design invariant, not yet a compiler proof.
 - **Network security**: transport lives in `pkg/http` over `pkg/tls`
   (TLS 1.3). **The TLS and cryptography in `pkg/http` are early pre-alpha and
   unaudited** — the package says so itself; do not treat them as production
@@ -59,8 +60,11 @@ after a fix is available.
 These are open, tracked limitations — not fixed behavior:
 
 - **TLS/cripto sin auditar** (`pkg/http`, `pkg/tls`): pre-alpha.
-- **Sin sandbox del renderer**: no Landlock/seccomp isolation yet; the shell
-  runs with the user's full capabilities.
+- **Sin sandbox del shell `--ui`**: Landlock + seccomp + rlimits están
+  *enforced* en el renderer headless (`--dump`, PNG y `--mcp` con Landlock fs);
+  el shell `--ui` de un solo proceso sigue sin aislamiento (Wayland/GPU/fuentes).
+- **Sin proceso por documento**: la página y el shell comparten proceso en
+  `--ui`; el aislamiento por proceso con IPC tipado es P0.7.
 - **Sin fuzzing continuo**: the previous fuzz targets were retired with the
   engine rewrite; new Blood targets are pending.
 - **Fuentes web**: no WOFF2 support yet, so no font-decoder attack surface, but
