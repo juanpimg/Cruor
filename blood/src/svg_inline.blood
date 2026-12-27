@@ -1,0 +1,130 @@
+namespace cruor
+
+// Inline `<svg>` renderer for HTML documents.
+// Walks laid-out `<svg>` boxes and paints basic vector primitives (`<rect>`,
+// `<circle>`, `<line>`) directly onto the document `Canvas`.
+
+fn svg_inline_num(d: Dom, node: u64, attr: str, fallback: i64) -> i64 {
+    match d.attr(node, attr) {
+        .Some(raw) => {
+            let t = raw.trim().clone()
+            let f_opt: Option<f64> = try { Option.Some(std.num.parse_f64(t)?) } catch { _ => Option.None }
+            match f_opt {
+                .Some(f) => f.to_i64(),
+                .None => fallback,
+            }
+        }
+        .None => fallback,
+    }
+}
+
+fn svg_inline_color(d: Dom, node: u64, attr: str) -> Option<Color> {
+    match d.attr(node, attr) {
+        .Some(raw) => {
+            let t = cruor_css.to_ascii_lowercase(raw.trim().clone())
+            if t == "none" || t == "transparent" || t.len() == 0 { .None }
+            else { parse_color(t) }
+        }
+        .None => .None,
+    }
+}
+
+fn paint_svg_circle(mut c: Canvas, cx: i64, cy: i64, r: i64, color: Color) {
+    if r <= 0 || color.a == 0u8 { return }
+    let r2 = r * r
+    let y = cy - r
+    while y <= cy + r {
+        let dy = y - cy
+        let x = cx - r
+        while x <= cx + r {
+            let dx = x - cx
+            if dx * dx + dy * dy <= r2 && x >= 0 && y >= 0 {
+                c.set(x.to_u64(), y.to_u64(), color)
+            }
+            x += 1
+        }
+        y += 1
+    }
+}
+
+fn paint_svg_line(mut c: Canvas, x0_in: i64, y0_in: i64, x1: i64, y1: i64, color: Color) {
+    if color.a == 0u8 { return }
+    let x0 = x0_in
+    let y0 = y0_in
+    let dx = if x1 >= x0 { x1 - x0 } else { x0 - x1 }
+    let dy = if y1 >= y0 { y0 - y1 } else { y1 - y0 }
+    let sx: i64 = if x0 < x1 { 1 } else { -1 }
+    let sy: i64 = if y0 < y1 { 1 } else { -1 }
+    let err = dx + dy
+    let steps: u64 = 0
+    while steps < 16384 {
+        if x0 >= 0 && y0 >= 0 { c.set(x0.to_u64(), y0.to_u64(), color) }
+        if x0 == x1 && y0 == y1 { break }
+        let e2 = 2 * err
+        if e2 >= dy { err += dy; x0 += sx }
+        if e2 <= dx { err += dx; y0 += sy }
+        steps += 1
+    }
+}
+
+fn paint_svg_children(d: Dom, node: u64, ox: i64, oy: i64, mut c: Canvas, depth: u64) {
+    if depth >= 32 || node >= d.len() { return }
+    for i in 0..d.child_count(node) {
+        let ch = d.child(node, i)
+        if d.kind(ch) != .Element { continue }
+        let tag = cruor_css.to_ascii_lowercase(d.tag(ch))
+        if tag == "rect" {
+            let rx = ox + svg_inline_num(d, ch, "x", 0)
+            let ry = oy + svg_inline_num(d, ch, "y", 0)
+            let rw = svg_inline_num(d, ch, "width", 0)
+            let rh = svg_inline_num(d, ch, "height", 0)
+            if rw > 0 && rh > 0 && rx >= 0 && ry >= 0 {
+                match svg_inline_color(d, ch, "fill") {
+                    .Some(col) => c.fill_rect(rx.to_u64(), ry.to_u64(), rw.to_u64(), rh.to_u64(), col),
+                    .None => {},
+                }
+            }
+        } else if tag == "circle" {
+            let cx = ox + svg_inline_num(d, ch, "cx", 0)
+            let cy = oy + svg_inline_num(d, ch, "cy", 0)
+            let r = svg_inline_num(d, ch, "r", 0)
+            match svg_inline_color(d, ch, "fill") {
+                .Some(col) => paint_svg_circle(mut c, cx, cy, r, col),
+                .None => {},
+            }
+        } else if tag == "line" {
+            let x1 = ox + svg_inline_num(d, ch, "x1", 0)
+            let y1 = oy + svg_inline_num(d, ch, "y1", 0)
+            let x2 = ox + svg_inline_num(d, ch, "x2", 0)
+            let y2 = oy + svg_inline_num(d, ch, "y2", 0)
+            match svg_inline_color(d, ch, "stroke") {
+                .Some(col) => paint_svg_line(mut c, x1, y1, x2, y2, col),
+                .None => {},
+            }
+        } else if tag == "g" {
+            paint_svg_children(d, ch, ox, oy, mut c, depth + 1)
+        }
+    }
+}
+
+fn paint_inline_svgs_walk(d: Dom, l: Layout, idx: u64, mut c: Canvas, depth: u64) {
+    if depth >= MAX_DOM_DEPTH || idx >= l.boxes.len() { return }
+    let b = l.boxes[idx]
+    if b.node < d.len() && d.kind(b.node) == .Element {
+        if cruor_css.to_ascii_lowercase(d.tag(b.node)) == "svg" {
+            paint_svg_children(d, b.node, b.x.to_i64(), b.y.to_i64(), mut c, 0)
+            return
+        }
+    }
+    let children = b.children.clone()
+    for ch in children {
+        paint_inline_svgs_walk(d, l, ch, mut c, depth + 1)
+    }
+}
+
+/// Paints inline `<svg>` primitives (`rect`, `circle`, `line`, `g`) inside `l`.
+pub fn paint_inline_svgs(d: Dom, l: Layout, mut c: Canvas) {
+    if l.boxes.len() > 0 {
+        paint_inline_svgs_walk(d, l, l.root(), mut c, 0)
+    }
+}
