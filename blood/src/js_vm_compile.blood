@@ -1,0 +1,364 @@
+namespace js
+
+// Clean-room AST -> Bytecode compiler targeting `js_vm.blood` (`VmChunk`).
+// Translates the parsed JS subset (variables, assignments, arithmetic,
+// comparisons, logical short-circuiting, if/else, while, for, functions,
+// recursive calls, return, print) into deterministic stack bytecode.
+
+struct VmCompiler {
+    chunk: VmChunk,
+    globals: Vec<str>,
+    locals: Vec<str>,
+    in_func: bool,
+    error: str,
+}
+
+fn VmCompiler.new() -> VmCompiler {
+    VmCompiler {
+        chunk: VmChunk.new(),
+        globals: [],
+        locals: [],
+        in_func: false,
+        error: "".clone(),
+    }
+}
+
+fn VmCompiler.fail(mut c: VmCompiler, msg: str) {
+    if c.error.len() == 0 { c.error = msg.clone() }
+}
+
+fn VmCompiler.find_local(c: VmCompiler, name: str) -> Option<u64> {
+    if !c.in_func { return .None }
+    let i = c.locals.len()
+    while i > 0 {
+        i -= 1
+        if c.locals[i] == name { return .Some(i) }
+    }
+    .None
+}
+
+fn VmCompiler.find_global(c: VmCompiler, name: str) -> Option<u64> {
+    for i in 0..c.globals.len() {
+        if c.globals[i] == name { return .Some(i) }
+    }
+    .None
+}
+
+fn VmCompiler.ensure_global(mut c: VmCompiler, name: str) -> u64 {
+    match c.find_global(name.clone()) {
+        .Some(idx) => idx,
+        .None => {
+            let idx = c.globals.len()
+            c.globals.push(name.clone())
+            c.chunk.num_globals = c.globals.len()
+            idx
+        }
+    }
+}
+
+fn VmCompiler.ensure_local(mut c: VmCompiler, name: str) -> u64 {
+    match c.find_local(name.clone()) {
+        .Some(idx) => idx,
+        .None => {
+            let idx = c.locals.len()
+            c.locals.push(name.clone())
+            idx
+        }
+    }
+}
+
+fn VmCompiler.emit_load_name(mut c: VmCompiler, name: str) {
+    match c.find_local(name.clone()) {
+        .Some(slot) => { let _ = c.chunk.emit(VmOp.LoadLocal, slot) }
+        .None => {
+            match c.find_global(name.clone()) {
+                .Some(slot) => { let _ = c.chunk.emit(VmOp.LoadGlobal, slot) }
+                .None => {
+                    let slot = c.ensure_global(name)
+                    let _ = c.chunk.emit(VmOp.LoadGlobal, slot)
+                }
+            }
+        }
+    }
+}
+
+fn VmCompiler.emit_store_name(mut c: VmCompiler, name: str) {
+    match c.find_local(name.clone()) {
+        .Some(slot) => { let _ = c.chunk.emit(VmOp.StoreLocal, slot) }
+        .None => {
+            let slot = c.ensure_global(name)
+            let _ = c.chunk.emit(VmOp.StoreGlobal, slot)
+        }
+    }
+}
+
+fn VmCompiler.compile_expr(mut c: VmCompiler, expr: Expr) {
+    if c.error.len() > 0 { return }
+    match expr {
+        .Number(n) => {
+            let idx = c.chunk.add_const(VmVal.Num(n))
+            let _ = c.chunk.emit(VmOp.Const, idx)
+        }
+        .Str(s) => {
+            let idx = c.chunk.add_const(VmVal.Str(s.clone()))
+            let _ = c.chunk.emit(VmOp.Const, idx)
+        }
+        .Bool(b) => {
+            let idx = c.chunk.add_const(VmVal.Bool(b))
+            let _ = c.chunk.emit(VmOp.Const, idx)
+        }
+        .Null => {
+            let idx = c.chunk.add_const(VmVal.Null)
+            let _ = c.chunk.emit(VmOp.Const, idx)
+        }
+        .Undefined => {
+            let idx = c.chunk.add_const(VmVal.Undef)
+            let _ = c.chunk.emit(VmOp.Const, idx)
+        }
+        .Ident(name) => c.emit_load_name(name),
+        .Unary(op, inner) => {
+            c.compile_expr(inner)
+            match op {
+                .Neg => { let _ = c.chunk.emit(VmOp.Neg, 0) }
+                .Not => { let _ = c.chunk.emit(VmOp.Not, 0) }
+                _ => c.fail("unsupported unary op in vm".clone()),
+            }
+        }
+        .Binary(op, lhs, rhs) => {
+            c.compile_expr(lhs)
+            c.compile_expr(rhs)
+            match op {
+                .Add => { let _ = c.chunk.emit(VmOp.Add, 0) }
+                .Sub => { let _ = c.chunk.emit(VmOp.Sub, 0) }
+                .Mul => { let _ = c.chunk.emit(VmOp.Mul, 0) }
+                .Div => { let _ = c.chunk.emit(VmOp.Div, 0) }
+                .Mod => { let _ = c.chunk.emit(VmOp.Mod, 0) }
+                .Eq => { let _ = c.chunk.emit(VmOp.Eq, 0) }
+                .StrictEq => { let _ = c.chunk.emit(VmOp.Eq, 0) }
+                .Ne => { let _ = c.chunk.emit(VmOp.Neq, 0) }
+                .StrictNe => { let _ = c.chunk.emit(VmOp.Neq, 0) }
+                .Lt => { let _ = c.chunk.emit(VmOp.Lt, 0) }
+                .Le => { let _ = c.chunk.emit(VmOp.Lte, 0) }
+                .Gt => { let _ = c.chunk.emit(VmOp.Gt, 0) }
+                .Ge => { let _ = c.chunk.emit(VmOp.Gte, 0) }
+                _ => c.fail("unsupported binary op in vm".clone()),
+            }
+        }
+        .Logical(op, lhs, rhs) => {
+            c.compile_expr(lhs)
+            let _ = c.chunk.emit(VmOp.Dup, 0)
+            match op {
+                .And => {
+                    let jmp_end = c.chunk.emit(VmOp.JumpIfFalse, 0)
+                    let _ = c.chunk.emit(VmOp.Pop, 0)
+                    c.compile_expr(rhs)
+                    c.chunk.patch(jmp_end, c.chunk.code.len())
+                }
+                .Or => {
+                    let jmp_rhs = c.chunk.emit(VmOp.JumpIfFalse, 0)
+                    let jmp_end = c.chunk.emit(VmOp.Jump, 0)
+                    c.chunk.patch(jmp_rhs, c.chunk.code.len())
+                    let _ = c.chunk.emit(VmOp.Pop, 0)
+                    c.compile_expr(rhs)
+                    c.chunk.patch(jmp_end, c.chunk.code.len())
+                }
+                _ => c.fail("unsupported logical op in vm".clone()),
+            }
+        }
+        .Assign(target, val) => {
+            match target {
+                .Name(name) => {
+                    c.compile_expr(val)
+                    let _ = c.chunk.emit(VmOp.Dup, 0)
+                    c.emit_store_name(name)
+                }
+                _ => c.fail("unsupported assign target in vm".clone()),
+            }
+        }
+        .Compound(target, op, val) => {
+            match target {
+                .Name(name) => {
+                    c.emit_load_name(name.clone())
+                    c.compile_expr(val)
+                    match op {
+                        .Add => { let _ = c.chunk.emit(VmOp.Add, 0) }
+                        .Sub => { let _ = c.chunk.emit(VmOp.Sub, 0) }
+                        .Mul => { let _ = c.chunk.emit(VmOp.Mul, 0) }
+                        .Div => { let _ = c.chunk.emit(VmOp.Div, 0) }
+                        .Mod => { let _ = c.chunk.emit(VmOp.Mod, 0) }
+                        _ => c.fail("unsupported compound op in vm".clone()),
+                    }
+                    let _ = c.chunk.emit(VmOp.Dup, 0)
+                    c.emit_store_name(name)
+                }
+                _ => c.fail("unsupported compound target in vm".clone()),
+            }
+        }
+        .Ternary(cond, then_e, else_e) => {
+            c.compile_expr(cond)
+            let jmp_else = c.chunk.emit(VmOp.JumpIfFalse, 0)
+            c.compile_expr(then_e)
+            let jmp_end = c.chunk.emit(VmOp.Jump, 0)
+            c.chunk.patch(jmp_else, c.chunk.code.len())
+            c.compile_expr(else_e)
+            c.chunk.patch(jmp_end, c.chunk.code.len())
+        }
+        .Call(callee, args) => {
+            match callee {
+                .Ident(name) => {
+                    if name == "print" {
+                        for a in args {
+                            c.compile_expr(a)
+                            let _ = c.chunk.emit(VmOp.Print, 0)
+                        }
+                        let idx = c.chunk.add_const(VmVal.Undef)
+                        let _ = c.chunk.emit(VmOp.Const, idx)
+                        return
+                    }
+                    c.emit_load_name(name)
+                }
+                _ => c.compile_expr(callee),
+            }
+            let argc = args.len()
+            for a in args {
+                c.compile_expr(a)
+            }
+            let _ = c.chunk.emit(VmOp.Call, argc)
+        }
+        _ => c.fail("unsupported expression in vm".clone()),
+    }
+}
+
+fn VmCompiler.compile_stmt(mut c: VmCompiler, stmt: Stmt) {
+    if c.error.len() > 0 { return }
+    match stmt {
+        .Empty => {},
+        .ExprStmt(e) => {
+            c.compile_expr(e)
+            let _ = c.chunk.emit(VmOp.Pop, 0)
+        }
+        .Var(name, init_opt, _) => {
+            match init_opt {
+                .Some(e) => c.compile_expr(e),
+                .None => {
+                    let idx = c.chunk.add_const(VmVal.Undef)
+                    let _ = c.chunk.emit(VmOp.Const, idx)
+                }
+            }
+            if c.in_func {
+                let slot = c.ensure_local(name)
+                let _ = c.chunk.emit(VmOp.StoreLocal, slot)
+            } else {
+                let slot = c.ensure_global(name)
+                let _ = c.chunk.emit(VmOp.StoreGlobal, slot)
+            }
+        }
+        .VarGroup(items) => {
+            for s in items { c.compile_stmt(s) }
+        }
+        .Block(items) => {
+            for s in items { c.compile_stmt(s) }
+        }
+        .If(cond, then_body, else_body) => {
+            c.compile_expr(cond)
+            let jmp_else = c.chunk.emit(VmOp.JumpIfFalse, 0)
+            for s in then_body { c.compile_stmt(s) }
+            if else_body.len() > 0 {
+                let jmp_end = c.chunk.emit(VmOp.Jump, 0)
+                c.chunk.patch(jmp_else, c.chunk.code.len())
+                for s in else_body { c.compile_stmt(s) }
+                c.chunk.patch(jmp_end, c.chunk.code.len())
+            } else {
+                c.chunk.patch(jmp_else, c.chunk.code.len())
+            }
+        }
+        .While(cond, body) => {
+            let loop_ip = c.chunk.code.len()
+            c.compile_expr(cond)
+            let jmp_end = c.chunk.emit(VmOp.JumpIfFalse, 0)
+            for s in body { c.compile_stmt(s) }
+            let _ = c.chunk.emit(VmOp.Jump, loop_ip)
+            c.chunk.patch(jmp_end, c.chunk.code.len())
+        }
+        .For { init, cond, step, body } => {
+            match init { .Some(i_stmt) => c.compile_stmt(i_stmt), .None => {} }
+            let loop_ip = c.chunk.code.len()
+            let jmp_end: Option<u64> = match cond {
+                .Some(ce) => {
+                    c.compile_expr(ce)
+                    .Some(c.chunk.emit(VmOp.JumpIfFalse, 0))
+                }
+                .None => .None,
+            }
+            for s in body { c.compile_stmt(s) }
+            match step {
+                .Some(se) => {
+                    c.compile_expr(se)
+                    let _ = c.chunk.emit(VmOp.Pop, 0)
+                }
+                .None => {},
+            }
+            let _ = c.chunk.emit(VmOp.Jump, loop_ip)
+            match jmp_end {
+                .Some(j) => c.chunk.patch(j, c.chunk.code.len()),
+                .None => {},
+            }
+        }
+        .Return(opt_e) => {
+            match opt_e {
+                .Some(e) => c.compile_expr(e),
+                .None => {
+                    let idx = c.chunk.add_const(VmVal.Undef)
+                    let _ = c.chunk.emit(VmOp.Const, idx)
+                }
+            }
+            let _ = c.chunk.emit(VmOp.Return, 0)
+        }
+        .FuncDecl(name, params, body, _) => {
+            let gslot = c.ensure_global(name.clone())
+            let jmp_over = c.chunk.emit(VmOp.Jump, 0)
+            let entry_ip = c.chunk.code.len()
+            let fid = c.chunk.add_func(name.clone(), params.len(), params.len(), entry_ip)
+            let prev_in = c.in_func
+            let prev_locals = c.locals.clone()
+            c.in_func = true
+            c.locals = []
+            for p in params { c.locals.push(p.name.clone()) }
+            for s in body { c.compile_stmt(s) }
+            let undef_c = c.chunk.add_const(VmVal.Undef)
+            let _ = c.chunk.emit(VmOp.Const, undef_c)
+            let _ = c.chunk.emit(VmOp.Return, 0)
+            let total_locals = c.locals.len()
+            c.chunk.funcs[fid].locals = total_locals
+            c.in_func = prev_in
+            c.locals = prev_locals
+            c.chunk.patch(jmp_over, c.chunk.code.len())
+            let fconst = c.chunk.add_const(VmVal.Func(fid))
+            let _ = c.chunk.emit(VmOp.Const, fconst)
+            let _ = c.chunk.emit(VmOp.StoreGlobal, gslot)
+        }
+        _ => c.fail("unsupported statement in vm".clone()),
+    }
+}
+
+/// Compiles JS source text directly into a `VmChunk` and runs it on `vm_exec`.
+pub fn vm_compile_source(source: str) -> Result<VmChunk, str> {
+    let tokens = tokenize(source)
+    let (stmts, parse_err) = parse_program_checked(tokens)
+    match parse_err {
+        .Some(msg) => return .Err(msg),
+        .None => {},
+    }
+    let c = VmCompiler.new()
+    for s in stmts { c.compile_stmt(s) }
+    let _ = c.chunk.emit(VmOp.Halt, 0)
+    if c.error.len() > 0 { .Err(c.error) } else { .Ok(c.chunk) }
+}
+
+/// Convenience: compiles and executes JS source on the bytecode VM.
+pub fn vm_run(source: str, budget: u64 = VM_DEFAULT_BUDGET) -> VmResult {
+    match vm_compile_source(source) {
+        .Ok(chunk) => vm_exec(chunk, 0, budget),
+        .Err(msg) => VmResult { ok: false, value: VmVal.Undef, printed: [], steps: 0, error: msg },
+    }
+}
