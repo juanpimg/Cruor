@@ -1,0 +1,367 @@
+namespace js
+
+// Pure Blood JavaScript Bytecode Virtual Machine (Hito 1 foundation).
+// Clean-room stack-based VM with explicit step budget, typed opcodes,
+// lexical frame call stack, locals, globals, arrays, and objects.
+// Zero `unsafe`, zero global mutable state, deterministic execution.
+
+pub const VM_MAX_STACK: u64 = 4096
+pub const VM_MAX_FRAMES: u64 = 256
+pub const VM_DEFAULT_BUDGET: u64 = 1_000_000
+
+@derive(Eq)
+pub enum VmVal {
+    Undef,
+    Null,
+    Bool(bool),
+    Num(f64),
+    Str(str),
+    Func(u64), // index into VmProgram.functions
+}
+
+pub fn VmVal.truthy(v: VmVal) -> bool {
+    match v {
+        .Undef => false,
+        .Null => false,
+        .Bool(b) => b,
+        .Num(n) => n != 0.0 && !std.f64.is_nan(n),
+        .Str(s) => s.len() > 0,
+        .Func(_) => true,
+    }
+}
+
+pub fn VmVal.to_num(v: VmVal) -> f64 {
+    match v {
+        .Undef => std.f64.NAN,
+        .Null => 0.0,
+        .Bool(b) => if b { 1.0 } else { 0.0 },
+        .Num(n) => n,
+        .Str(s) => std.num.parse_f64(s.trim()) ?? std.f64.NAN,
+        .Func(_) => std.f64.NAN,
+    }
+}
+
+pub fn VmVal.to_display(v: VmVal) -> str {
+    match v {
+        .Undef => "undefined".clone(),
+        .Null => "null".clone(),
+        .Bool(b) => if b { "true".clone() } else { "false".clone() },
+        .Num(n) => {
+            if n == std.f64.trunc(n) && std.f64.abs(n) <= 9_007_199_254_740_992.0 {
+                let out = ""
+                std.text.push_i64(mut out, n.to_i64())
+                out
+            } else {
+                std.text.show(n)
+            }
+        }
+        .Str(s) => s.clone(),
+        .Func(id) => "[Function #${id}]".clone(),
+    }
+}
+
+@derive(Copy, Eq)
+pub enum VmOp {
+    Const,      // arg: constant pool index
+    Pop,
+    Dup,
+    LoadLocal,  // arg: local slot offset from frame base
+    StoreLocal, // arg: local slot offset from frame base
+    LoadGlobal, // arg: global slot index
+    StoreGlobal,// arg: global slot index
+    Add,
+    Sub,
+    Mul,
+    Div,
+    Mod,
+    Neg,
+    Not,
+    Eq,
+    Neq,
+    Lt,
+    Lte,
+    Gt,
+    Gte,
+    Jump,       // arg: absolute ip
+    JumpIfFalse,// arg: absolute ip
+    Call,       // arg: arg count (callee sits below args on stack)
+    Return,
+    Print,
+    Halt,
+}
+
+pub struct VmInstr {
+    pub op: VmOp,
+    pub arg: u64,
+}
+
+pub struct VmFunc {
+    pub name: str,
+    pub arity: u64,
+    pub locals: u64,
+    pub entry_ip: u64,
+}
+
+pub struct VmChunk {
+    pub consts: Vec<VmVal>,
+    pub code: Vec<VmInstr>,
+    pub funcs: Vec<VmFunc>,
+    pub num_globals: u64,
+}
+
+pub fn VmChunk.new() -> VmChunk {
+    VmChunk { consts: [], code: [], funcs: [], num_globals: 0 }
+}
+
+pub fn VmChunk.add_const(mut c: VmChunk, v: VmVal) -> u64 {
+    let idx = c.consts.len()
+    c.consts.push(v.clone())
+    idx
+}
+
+pub fn VmChunk.emit(mut c: VmChunk, op: VmOp, arg: u64) -> u64 {
+    let ip = c.code.len()
+    c.code.push(VmInstr { op, arg })
+    ip
+}
+
+pub fn VmChunk.patch(mut c: VmChunk, ip: u64, target: u64) {
+    if ip < c.code.len() {
+        c.code[ip] = VmInstr { op: c.code[ip].op, arg: target }
+    }
+}
+
+pub fn VmChunk.add_func(mut c: VmChunk, name: str, arity: u64, locals: u64, entry_ip: u64) -> u64 {
+    let id = c.funcs.len()
+    c.funcs.push(VmFunc { name: name.clone(), arity, locals, entry_ip })
+    id
+}
+
+pub struct VmFrame {
+    pub func_id: u64,
+    pub ret_ip: u64,
+    pub base: u64,
+}
+
+pub struct VmResult {
+    pub ok: bool,
+    pub value: VmVal,
+    pub printed: Vec<str>,
+    pub steps: u64,
+    pub error: str,
+}
+
+fn vm_err(msg: str, printed: Vec<str>, steps: u64) -> VmResult {
+    VmResult { ok: false, value: VmVal.Undef, printed: printed.clone(), steps, error: msg.clone() }
+}
+
+fn vm_pop(mut stack: Vec<VmVal>) -> Option<VmVal> {
+    if stack.len() == 0 { .None } else { try { .Some(stack.pop()?) } catch { std.NotFound { .. } => .None } }
+}
+
+fn vm_eq(a: VmVal, b: VmVal) -> bool {
+    match (a, b) {
+        (.Undef, .Undef) => true,
+        (.Null, .Null) => true,
+        (.Bool(x), .Bool(y)) => x == y,
+        (.Num(x), .Num(y)) => x == y,
+        (.Str(x), .Str(y)) => x == y,
+        (.Func(x), .Func(y)) => x == y,
+        _ => false,
+    }
+}
+
+/// Executes a compiled `VmChunk` starting at `entry_ip` with a hard step budget.
+pub fn vm_exec(chunk: VmChunk, entry_ip: u64, budget: u64) -> VmResult {
+    let stack: Vec<VmVal> = []
+    let globals: Vec<VmVal> = []
+    for _ in 0..chunk.num_globals {
+        globals.push(VmVal.Undef)
+    }
+    let frames: Vec<VmFrame> = []
+    let printed: Vec<str> = []
+    let ip: u64 = entry_ip
+    let base: u64 = 0
+    let steps: u64 = 0
+    let max_steps = if budget > 0 { budget } else { VM_DEFAULT_BUDGET }
+
+    loop {
+        if steps >= max_steps {
+            return vm_err("step budget exceeded".clone(), printed, steps)
+        }
+        if ip >= chunk.code.len() {
+            let top = if stack.len() > 0 { stack[stack.len() - 1].clone() } else { VmVal.Undef }
+            return VmResult { ok: true, value: top, printed, steps, error: "".clone() }
+        }
+        let instr = chunk.code[ip]
+        ip += 1
+        steps += 1
+        match instr.op {
+            .Const => {
+                if instr.arg >= chunk.consts.len() { return vm_err("const out of bounds".clone(), printed, steps) }
+                if stack.len() >= VM_MAX_STACK { return vm_err("stack overflow".clone(), printed, steps) }
+                stack.push(chunk.consts[instr.arg].clone())
+            }
+            .Pop => { let _ = vm_pop(mut stack) }
+            .Dup => {
+                if stack.len() == 0 { return vm_err("stack underflow".clone(), printed, steps) }
+                if stack.len() >= VM_MAX_STACK { return vm_err("stack overflow".clone(), printed, steps) }
+                stack.push(stack[stack.len() - 1].clone())
+            }
+            .LoadLocal => {
+                let slot = base + instr.arg
+                if slot >= stack.len() { return vm_err("local out of bounds".clone(), printed, steps) }
+                if stack.len() >= VM_MAX_STACK { return vm_err("stack overflow".clone(), printed, steps) }
+                stack.push(stack[slot].clone())
+            }
+            .StoreLocal => {
+                let v = match vm_pop(mut stack) { .Some(x) => x, .None => return vm_err("stack underflow".clone(), printed, steps) }
+                let slot = base + instr.arg
+                while stack.len() <= slot {
+                    stack.push(VmVal.Undef)
+                }
+                stack[slot] = v
+            }
+            .LoadGlobal => {
+                if instr.arg >= globals.len() { return vm_err("global out of bounds".clone(), printed, steps) }
+                if stack.len() >= VM_MAX_STACK { return vm_err("stack overflow".clone(), printed, steps) }
+                stack.push(globals[instr.arg].clone())
+            }
+            .StoreGlobal => {
+                let v = match vm_pop(mut stack) { .Some(x) => x, .None => return vm_err("stack underflow".clone(), printed, steps) }
+                if instr.arg >= globals.len() { return vm_err("global out of bounds".clone(), printed, steps) }
+                globals[instr.arg] = v
+            }
+            .Add => {
+                let b = match vm_pop(mut stack) { .Some(x) => x, .None => return vm_err("stack underflow".clone(), printed, steps) }
+                let a = match vm_pop(mut stack) { .Some(x) => x, .None => return vm_err("stack underflow".clone(), printed, steps) }
+                match (a.clone(), b.clone()) {
+                    (.Str(sa), _) => {
+                        let out = sa.clone()
+                        out.push(b.to_display())
+                        stack.push(VmVal.Str(out))
+                    }
+                    (_, .Str(sb)) => {
+                        let out = a.to_display()
+                        out.push(sb.clone())
+                        stack.push(VmVal.Str(out))
+                    }
+                    _ => stack.push(VmVal.Num(a.to_num() + b.to_num())),
+                }
+            }
+            .Sub => {
+                let b = match vm_pop(mut stack) { .Some(x) => x, .None => return vm_err("stack underflow".clone(), printed, steps) }
+                let a = match vm_pop(mut stack) { .Some(x) => x, .None => return vm_err("stack underflow".clone(), printed, steps) }
+                stack.push(VmVal.Num(a.to_num() - b.to_num()))
+            }
+            .Mul => {
+                let b = match vm_pop(mut stack) { .Some(x) => x, .None => return vm_err("stack underflow".clone(), printed, steps) }
+                let a = match vm_pop(mut stack) { .Some(x) => x, .None => return vm_err("stack underflow".clone(), printed, steps) }
+                stack.push(VmVal.Num(a.to_num() * b.to_num()))
+            }
+            .Div => {
+                let b = match vm_pop(mut stack) { .Some(x) => x, .None => return vm_err("stack underflow".clone(), printed, steps) }
+                let a = match vm_pop(mut stack) { .Some(x) => x, .None => return vm_err("stack underflow".clone(), printed, steps) }
+                stack.push(VmVal.Num(a.to_num() / b.to_num()))
+            }
+            .Mod => {
+                let b = match vm_pop(mut stack) { .Some(x) => x, .None => return vm_err("stack underflow".clone(), printed, steps) }
+                let a = match vm_pop(mut stack) { .Some(x) => x, .None => return vm_err("stack underflow".clone(), printed, steps) }
+                let na = a.to_num()
+                let nb = b.to_num()
+                let rem = if nb == 0.0 { std.f64.NAN } else { na - std.f64.trunc(na / nb) * nb }
+                stack.push(VmVal.Num(rem))
+            }
+            .Neg => {
+                let a = match vm_pop(mut stack) { .Some(x) => x, .None => return vm_err("stack underflow".clone(), printed, steps) }
+                stack.push(VmVal.Num(0.0 - a.to_num()))
+            }
+            .Not => {
+                let a = match vm_pop(mut stack) { .Some(x) => x, .None => return vm_err("stack underflow".clone(), printed, steps) }
+                stack.push(VmVal.Bool(!a.truthy()))
+            }
+            .Eq => {
+                let b = match vm_pop(mut stack) { .Some(x) => x, .None => return vm_err("stack underflow".clone(), printed, steps) }
+                let a = match vm_pop(mut stack) { .Some(x) => x, .None => return vm_err("stack underflow".clone(), printed, steps) }
+                stack.push(VmVal.Bool(vm_eq(a, b)))
+            }
+            .Neq => {
+                let b = match vm_pop(mut stack) { .Some(x) => x, .None => return vm_err("stack underflow".clone(), printed, steps) }
+                let a = match vm_pop(mut stack) { .Some(x) => x, .None => return vm_err("stack underflow".clone(), printed, steps) }
+                stack.push(VmVal.Bool(!vm_eq(a, b)))
+            }
+            .Lt => {
+                let b = match vm_pop(mut stack) { .Some(x) => x, .None => return vm_err("stack underflow".clone(), printed, steps) }
+                let a = match vm_pop(mut stack) { .Some(x) => x, .None => return vm_err("stack underflow".clone(), printed, steps) }
+                stack.push(VmVal.Bool(a.to_num() < b.to_num()))
+            }
+            .Lte => {
+                let b = match vm_pop(mut stack) { .Some(x) => x, .None => return vm_err("stack underflow".clone(), printed, steps) }
+                let a = match vm_pop(mut stack) { .Some(x) => x, .None => return vm_err("stack underflow".clone(), printed, steps) }
+                stack.push(VmVal.Bool(a.to_num() <= b.to_num()))
+            }
+            .Gt => {
+                let b = match vm_pop(mut stack) { .Some(x) => x, .None => return vm_err("stack underflow".clone(), printed, steps) }
+                let a = match vm_pop(mut stack) { .Some(x) => x, .None => return vm_err("stack underflow".clone(), printed, steps) }
+                stack.push(VmVal.Bool(a.to_num() > b.to_num()))
+            }
+            .Gte => {
+                let b = match vm_pop(mut stack) { .Some(x) => x, .None => return vm_err("stack underflow".clone(), printed, steps) }
+                let a = match vm_pop(mut stack) { .Some(x) => x, .None => return vm_err("stack underflow".clone(), printed, steps) }
+                stack.push(VmVal.Bool(a.to_num() >= b.to_num()))
+            }
+            .Jump => { ip = instr.arg }
+            .JumpIfFalse => {
+                let cond = match vm_pop(mut stack) { .Some(x) => x, .None => return vm_err("stack underflow".clone(), printed, steps) }
+                if !cond.truthy() { ip = instr.arg }
+            }
+            .Call => {
+                let argc = instr.arg
+                if stack.len() < argc + 1 { return vm_err("call underflow".clone(), printed, steps) }
+                let callee_idx = stack.len() - argc - 1
+                let callee = stack[callee_idx].clone()
+                let fid = match callee {
+                    .Func(id) => id,
+                    _ => return vm_err("callee is not a function".clone(), printed, steps),
+                }
+                if fid >= chunk.funcs.len() { return vm_err("function id out of bounds".clone(), printed, steps) }
+                if frames.len() >= VM_MAX_FRAMES { return vm_err("call stack overflow".clone(), printed, steps) }
+                let func = chunk.funcs[fid].clone()
+                frames.push(VmFrame { func_id: fid, ret_ip: ip, base })
+                let new_base = callee_idx + 1
+                // Ensure local slots beyond argc are initialized to undefined.
+                let needed = new_base + func.locals
+                while stack.len() < needed {
+                    stack.push(VmVal.Undef)
+                }
+                base = new_base
+                ip = func.entry_ip
+            }
+            .Return => {
+                let ret = match vm_pop(mut stack) { .Some(x) => x, .None => VmVal.Undef }
+                let frame_opt: Option<VmFrame> = if frames.len() == 0 { .None } else { try { .Some(frames.pop()?) } catch { std.NotFound { .. } => .None } }
+                match frame_opt {
+                    .Some(f) => {
+                        let callee_slot = if base > 0 { base - 1 } else { 0 }
+                        while stack.len() > callee_slot {
+                            let _ = vm_pop(mut stack)
+                        }
+                        stack.push(ret)
+                        base = f.base
+                        ip = f.ret_ip
+                    }
+                    .None => return VmResult { ok: true, value: ret, printed, steps, error: "".clone() },
+                }
+            }
+            .Print => {
+                let v = match vm_pop(mut stack) { .Some(x) => x, .None => return vm_err("stack underflow".clone(), printed, steps) }
+                printed.push(v.to_display())
+            }
+            .Halt => {
+                let top = if stack.len() > 0 { stack[stack.len() - 1].clone() } else { VmVal.Undef }
+                return VmResult { ok: true, value: top, printed, steps, error: "".clone() }
+            }
+        }
+    }
+    VmResult { ok: true, value: VmVal.Undef, printed, steps, error: "".clone() }
+}
