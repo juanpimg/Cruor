@@ -1,0 +1,216 @@
+namespace cruor
+
+// Real DOM hit-testing, URL bar normalization, <details>/<select> toggling,
+// and unified click handling (DOM click events -> links -> form controls).
+
+pub struct HitBox {
+    pub x: u64,
+    pub y: u64,
+    pub w: u64,
+    pub h: u64,
+    pub node: u64,
+}
+
+const HIT_BOX_CAP: u64 = 16384
+
+/// Collects every non-empty painted box paired with its DOM element id.
+/// Text runs resolve to their parent element so clicks on text hit the owning
+/// button, summary, link, or container.
+pub fn page_hit_boxes(d: Dom, l: Layout) -> Vec<HitBox> {
+    let out: Vec<HitBox> = []
+    let n = l.boxes.len()
+    let i: u64 = 0
+    while i < n && out.len() < HIT_BOX_CAP {
+        let b = l.boxes[i]
+        if b.width > 0 && b.height > 0 && b.node < d.len() {
+            let nid = if d.kind(b.node) == .Text {
+                let par = d.parent(b.node)
+                if par != NO_PARENT && par < d.len() { par } else { b.node }
+            } else {
+                b.node
+            }
+            if d.kind(nid) == .Element {
+                out.push(HitBox { x: b.x, y: b.y, w: b.width, h: b.height, node: nid })
+            }
+        }
+        i += 1
+    }
+    out
+}
+
+/// Returns the topmost (last in paint order) DOM element containing `(px, py)`.
+pub fn hit_node_at(boxes: Vec<HitBox>, px: u64, py: u64) -> Option<u64> {
+    let i = boxes.len()
+    while i > 0 {
+        i -= 1
+        let b = boxes[i]
+        if px >= b.x && px < b.x + b.w && py >= b.y && py < b.y + b.h {
+            return .Some(b.node)
+        }
+    }
+    .None
+}
+
+/// Normalizes user-entered URL bar targets: bare domains like `example.com`
+/// or `example.com/path` become `https://...` when no matching local file exists.
+pub fn normalize_user_url(input: str, local_exists: bool) -> str {
+    let trimmed = input.trim().clone()
+    if trimmed.len() == 0 || local_exists { return trimmed }
+    let low = cruor_css.to_ascii_lowercase(trimmed.clone())
+    if low.starts_with("http://") || low.starts_with("https://")
+        || low.starts_with("about:") || trimmed.starts_with("#")
+        || trimmed.starts_with("/") || trimmed.starts_with("./")
+        || trimmed.starts_with("../") {
+        return trimmed
+    }
+    for i in 0..trimmed.len() {
+        let b = trimmed.byte(i)
+        if b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8 { return trimmed }
+    }
+    let slash_pos = trimmed.len()
+    let cut = trimmed.len()
+    for i in 0..trimmed.len() {
+        let b = trimmed.byte(i)
+        if b == 47u8 { slash_pos = i; cut = i; break }
+        if b == 63u8 || b == 35u8 { cut = i; break }
+    }
+    let host = trimmed[0..cut].clone()
+    if host == "." || host == ".." || !host.contains(".") { return trimmed }
+    let has_slash = slash_pos < trimmed.len()
+    let host_low = cruor_css.to_ascii_lowercase(host)
+    if !has_slash && (host_low.ends_with(".html") || host_low.ends_with(".htm")) {
+        return trimmed
+    }
+    "https://${trimmed}".clone()
+}
+
+/// Toggles the enclosing `<details open>` when `node` lies inside a `<summary>`.
+pub fn toggle_details_at(mut d: Dom, node: u64) -> bool {
+    let cur = node
+    let guard: u64 = 0
+    while cur != NO_PARENT && cur < d.len() && guard < MAX_DOM_DEPTH {
+        if d.kind(cur) == .Element && cruor_css.to_ascii_lowercase(d.tag(cur)) == "summary" {
+            let par = d.parent(cur)
+            if par != NO_PARENT && par < d.len() && d.kind(par) == .Element
+                && cruor_css.to_ascii_lowercase(d.tag(par)) == "details" {
+                match d.attr(par, "open") {
+                    .Some(_) => dom_remove_attr(mut d, par, "open"),
+                    .None => dom_replace_attr(mut d, par, "open", ""),
+                }
+                return true
+            }
+        }
+        cur = d.parent(cur)
+        guard += 1
+    }
+    false
+}
+
+fn collect_select_options(d: Dom, node: u64, mut opts: Vec<u64>, depth: u64) {
+    if node >= d.len() || depth >= MAX_DOM_DEPTH { return }
+    if d.kind(node) == .Element && cruor_css.to_ascii_lowercase(d.tag(node)) == "option" {
+        opts.push(node)
+        return
+    }
+    for i in 0..d.child_count(node) {
+        collect_select_options(d, d.child(node, i), mut opts, depth + 1)
+    }
+}
+
+/// Advances a `<select>` element to the next `<option>` and returns its label.
+pub fn cycle_select_option(mut d: Dom, select_node: u64) -> Option<str> {
+    if select_node >= d.len() || d.kind(select_node) != .Element { return .None }
+    if cruor_css.to_ascii_lowercase(d.tag(select_node)) != "select" { return .None }
+    let opts: Vec<u64> = []
+    collect_select_options(d, select_node, mut opts, 0)
+    if opts.len() == 0 { return .None }
+    let cur: u64 = 0
+    let found = false
+    for i in 0..opts.len() {
+        match d.attr(opts[i], "selected") {
+            .Some(_) => {
+                if !found { cur = i; found = true }
+            }
+            .None => {},
+        }
+    }
+    let next = if opts.len() > 1 { (cur + 1) % opts.len() } else { 0 }
+    for i in 0..opts.len() {
+        dom_remove_attr(mut d, opts[i], "selected")
+    }
+    dom_replace_attr(mut d, opts[next], "selected", "selected")
+    .Some(form_selected_option_text(d, select_node))
+}
+
+/// Unified left-click handler for the page viewport: adjusts for zoom,
+/// dispatches DOM `click` (respecting `preventDefault()`), toggles
+/// `<details>/<summary>`, follows links, and activates form controls.
+pub fn browser_handle_click(mut s: State, x: f32, y: f32) {
+    let zoom = match s.shell {
+        .Some(sh) => shell_clamp_zoom(sh.zoom),
+        .None => 1.0,
+    }
+    let vx = x / zoom
+    let vy = y / zoom
+    let (px, py) = page_point(vx, vy, s.scroll)
+    let hit_node: Option<u64> = if px >= 0 && py >= 0 {
+        hit_node_at(s.hit_boxes.clone(), px.to_u64(), py.to_u64())
+    } else {
+        .None
+    }
+    let ran_js = false
+    match hit_node {
+        .Some(nid) => {
+            match s.script_host.clone() {
+                .Some(sh) => {
+                    let (ran, prevented) = sh.ix.dispatch_node_click(nid)
+                    s.script_host = .Some(sh)
+                    if ran {
+                        ran_js = true
+                        s.needs_relayout = true
+                        s.budget = FrameBudget.invalidate(s.budget.clone())
+                    }
+                    if prevented {
+                        s.status = "click handled".clone()
+                        return
+                    }
+                }
+                .None => {},
+            }
+            match s.script_host.clone() {
+                .Some(sh) => {
+                    if toggle_details_at(mut sh.ix.dom, nid) {
+                        s.script_host = .Some(sh)
+                        s.needs_relayout = true
+                        s.budget = FrameBudget.invalidate(s.budget.clone())
+                        s.status = "toggled details".clone()
+                        return
+                    }
+                }
+                .None => {},
+            }
+        }
+        .None => {},
+    }
+    match s.link_at_point(vx, vy) {
+        .Some(href) => {
+            s.focused_control = .None
+            if href.starts_with("#") {
+                jump_to_fragment(mut s, href)
+            } else {
+                match resolve_click_nav(s.url.clone(), href) {
+                    .Some(u) => {
+                        s.history_before_pending = s.history.clone()
+                        s.pending = .Some(u)
+                    }
+                    .None => { s.status = "blocked link".clone() }
+                }
+            }
+            return
+        }
+        .None => {},
+    }
+    if !handle_form_click(mut s, vx, vy) && !ran_js {
+        s.status = "no link here".clone()
+    }
+}

@@ -1,0 +1,179 @@
+namespace cruor
+
+// Unit tests for Batch 1 browser interactivity:
+// visible form control layout, URL normalization, DOM click dispatch,
+// <details>/<summary> toggle, <select> cycling, zoom clicks, reactive relayout.
+
+test "browser_interact: visible form control layout hides type=hidden and display:none" {
+    let html = "<html><body><input name=\"q\" value=\"hi\" placeholder=\"Search\"><input type=\"password\" value=\"abc\"><input type=\"checkbox\" checked><input type=\"hidden\" name=\"h\" value=\"1\"><input style=\"display:none\" name=\"x\"><button>Go</button><textarea>note</textarea><select><option>One</option><option selected>Two</option></select></body></html>"
+    let r = render_document_pure(html, 800, "")
+    assert r.controls.len() == 6
+    let saw_input = false
+    let saw_btn = false
+    let saw_ta = false
+    let saw_sel = false
+    let saw_cb = false
+    let saw_pw = false
+    for c in r.controls {
+        assert c.w > 0 && c.h > 0
+        if c.tag == "input" && c.kind == "text" { saw_input = true }
+        if c.tag == "input" && c.kind == "password" { saw_pw = true }
+        if c.tag == "input" && c.kind == "checkbox" { saw_cb = true }
+        if c.tag == "button" { saw_btn = true }
+        if c.tag == "textarea" { saw_ta = true }
+        if c.tag == "select" { saw_sel = true }
+    }
+    assert saw_input && saw_pw && saw_cb && saw_btn && saw_ta && saw_sel
+}
+
+test "browser_interact: password masking and select text helpers" {
+    let html = "<html><body><select id=\"s\"><option>Alpha</option><option selected>Beta</option></select></body></html>"
+    let d = parse(html)
+    let sel_node: u64 = 0
+    for i in 0..d.len() {
+        if d.kind(i) == .Element && d.tag(i) == "select" { sel_node = i }
+    }
+    assert form_selected_option_text(d, sel_node) == "Beta"
+    assert form_mask_password("secret") == "******"
+}
+
+test "browser_interact: normalize_user_url resolves bare domains without breaking local files" {
+    assert normalize_user_url("example.com", false) == "https://example.com"
+    assert normalize_user_url("example.com/docs", false) == "https://example.com/docs"
+    assert normalize_user_url("fixtures/01-simple-article.html", true) == "fixtures/01-simple-article.html"
+    assert normalize_user_url("page.html", false) == "page.html"
+    assert normalize_user_url("page.htm", false) == "page.htm"
+    assert normalize_user_url("http://example.com", false) == "http://example.com"
+    assert normalize_user_url("https://example.com", false) == "https://example.com"
+    assert normalize_user_url("about:blank", false) == "about:blank"
+    assert normalize_user_url("./local.html", false) == "./local.html"
+    assert normalize_user_url("not a url", false) == "not a url"
+}
+
+test "browser_interact: DOM click listener, inline onclick, and preventDefault on link" {
+    let html = "<html><body><button id=\"b\" onclick=\"document.getElementById('out').textContent = 'inline';\">Click</button><a id=\"lnk\" href=\"https://example.com/next\">Next</a><div id=\"out\">0</div><script>document.getElementById('lnk').addEventListener('click', function(e) { e.preventDefault(); document.getElementById('out').textContent = 'prevented'; });</script></body></html>"
+    let d = parse(html)
+    let sh = ScriptHost.new(move d, 0u64)
+    let r = render_document_pure(html, 800, "https://example.com/")
+    let btn_box = PageControl { x: 0, y: 0, w: 0, h: 0, node: 0, tag: "", kind: "", name: "", form_id: NO_PARENT }
+    let found_btn = false
+    for c in r.controls {
+        if c.tag == "button" { btn_box = c.clone(); found_btn = true }
+    }
+    assert found_btn
+    let s = State.empty()
+    s.url = "https://example.com/".clone()
+    s.script_host = .Some(sh)
+    s.controls = r.controls.clone()
+    s.links = r.links.clone()
+    s.hit_boxes = r.hit_boxes.clone()
+
+    // Click button -> runs inline onclick and marks needs_relayout.
+    browser_handle_click(mut s, (btn_box.x + 2).to_f32(), (btn_box.y + 2).to_f32())
+    assert s.needs_relayout
+    match s.script_host.clone() {
+        .Some(h) => {
+            let txt = h.ix.eval_str_expr("document.getElementById('out').textContent")
+            assert txt == "inline"
+        }
+        .None => assert false,
+    }
+
+    // Click link -> addEventListener('click') calls preventDefault(), blocking navigation.
+    assert s.links.len() > 0
+    let lk = s.links[0].clone()
+    s.needs_relayout = false
+    s.pending = .None
+    browser_handle_click(mut s, (lk.x + 2).to_f32(), (lk.y + 2).to_f32())
+    assert s.needs_relayout
+    assert s.pending is .None
+    match s.script_host.clone() {
+        .Some(h) => {
+            let txt = h.ix.eval_str_expr("document.getElementById('out').textContent")
+            assert txt == "prevented"
+        }
+        .None => assert false,
+    }
+}
+
+test "browser_interact: details toggle, checkbox toggle, select cycle, and zoom hit coords" {
+    let html = "<html><body><details><summary>More</summary><p>Hidden</p></details><input type=\"checkbox\" name=\"c\"><select><option>One</option><option>Two</option></select></body></html>"
+    let r = render_document_pure(html, 800, "")
+    let d = parse(html)
+    let sh = ScriptHost.new(move d, 0u64)
+    let s = State.empty()
+    s.script_host = .Some(sh)
+    s.controls = r.controls.clone()
+    s.hit_boxes = r.hit_boxes.clone()
+    s.shell = .Some(ShellState.set_zoom(ShellState.new("".clone(), "Cruor".clone()), 1.5))
+
+    // Toggle <details> via <summary> hit box at 1.5x zoom.
+    let sum_hit: Option<HitBox> = .None
+    for hb in r.hit_boxes {
+        match s.script_host.clone() {
+            .Some(h) => {
+                if h.ix.dom.kind(hb.node) == .Element && h.ix.dom.tag(hb.node) == "summary" {
+                    sum_hit = .Some(hb)
+                }
+            }
+            .None => {},
+        }
+    }
+    match sum_hit {
+        .Some(hb) => {
+            browser_handle_click(mut s, (hb.x + 2).to_f32() * 1.5, (hb.y + 2).to_f32() * 1.5)
+            assert s.needs_relayout
+            assert s.status == "toggled details"
+        }
+        .None => assert false,
+    }
+
+    // Cycle <select> at 1.5x zoom.
+    let sel_ctrl: Option<PageControl> = .None
+    let cb_ctrl: Option<PageControl> = .None
+    for c in r.controls {
+        if c.tag == "select" { sel_ctrl = .Some(c.clone()) }
+        if c.tag == "input" && c.kind == "checkbox" { cb_ctrl = .Some(c.clone()) }
+    }
+    match sel_ctrl {
+        .Some(c) => {
+            s.needs_relayout = false
+            browser_handle_click(mut s, (c.x + 4).to_f32() * 1.5, (c.y + 4).to_f32() * 1.5)
+            assert s.needs_relayout
+            assert s.status == "selected: Two"
+        }
+        .None => assert false,
+    }
+    match cb_ctrl {
+        .Some(c) => {
+            s.needs_relayout = false
+            browser_handle_click(mut s, (c.x + 4).to_f32() * 1.5, (c.y + 4).to_f32() * 1.5)
+            assert s.needs_relayout
+            assert s.status == "checked"
+        }
+        .None => assert false,
+    }
+}
+
+test "browser_interact: typing in input sets needs_relayout and updates rendered layout" {
+    let html = "<html><body><input name=\"q\" value=\"a\"></body></html>"
+    let r = render_document_pure(html, 800, "")
+    let d = parse(html)
+    let sh = ScriptHost.new(move d, 0u64)
+    let s = State.empty()
+    s.script_host = .Some(sh)
+    s.controls = r.controls.clone()
+    s.hit_boxes = r.hit_boxes.clone()
+    assert r.controls.len() == 1
+    let c = r.controls[0].clone()
+    assert handle_form_click(mut s, (c.x + 4).to_f32(), (c.y + 4).to_f32())
+    assert handle_form_key(mut s, ui.KeyIn.Char { ch: 105u32 }, ui.Mods {}, false) // 'i'
+    assert s.needs_relayout
+    match s.script_host.clone() {
+        .Some(h) => {
+            let val = h.ix.dom.attr(c.node, "value") ?? ""
+            assert val == "ai"
+        }
+        .None => assert false,
+    }
+}

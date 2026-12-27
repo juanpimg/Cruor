@@ -24,7 +24,7 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Net,
     // --once is accepted: the step runner is one-shot by design.
     if pos.len() > 0 && pos[0] == "--ui" {
         let start: str = if pos.len() > 1 { pos[1].clone() } else { "fixtures/01-simple-article.html".clone() }
-        provide { http.ClientFetch(http.ClientFetchConfig { allow_http: false, allow_private_ips: allow_private }), http.DnsLookup, ui.WindowHost } {
+        provide { http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: allow_private }), http.DnsLookup, ui.WindowHost } {
             run_browser(start)?
         }
         return 0u8
@@ -153,9 +153,10 @@ pub fn run_browser(start: str) needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, s
         pixels: first.pixels, links: first.links, page_image: ui.ImageId.none(), needs_upload: true,
         pending: .None, scroll: 0, budget: FrameBudget.new(), cache: with_page.cache, jar: with_page.jar,
         revision: 1, dy_carry: 0.0, history_before_pending: History.new(),
-        data_dir: with_page.data_dir.clone(), script_host: with_page.script_host,
+        data_dir: with_page.data_dir.clone(), script_host: first.script_host,
         shell: Option.Some(ShellState.new(first.url.clone(), first.title.clone())),
         controls: first.controls,
+        hit_boxes: first.hit_boxes,
     }
     let outcome = provide { ui.WindowHost } {
         browser_loop(move state)
@@ -179,6 +180,7 @@ struct Loaded {
     /// Live JS interpreter, kept so `--ui` can run due timers (audit R2 #9).
     script_host: Option<ScriptHost>,
     controls: Vec<PageControl> = [],
+    hit_boxes: Vec<HitBox> = [],
 }
 /// Loads a local document by path; remote navigation goes through
 /// `load_target_cached` so it can use the HTTP cache and cookie jar.
@@ -207,6 +209,8 @@ fn load_target(target: str) -> Loaded needs { std.sys.Fs, std.sys.Clock } {
         pixels: rendered.pixels,
         links: rendered.links,
         script_host: Option.Some(sh),
+        controls: rendered.controls,
+        hit_boxes: rendered.hit_boxes,
     }
 }
 /// Loads `target` with the shell's HTTP cache and cookie jar, returning the
@@ -218,6 +222,8 @@ fn load_target(target: str) -> Loaded needs { std.sys.Fs, std.sys.Clock } {
 /// cookie resolution; `State.doc_url` keeps the materialized base for rendering.
 pub fn load_target_cached_policy(mut s: State, target: str, allow_private: bool, allowed_origins: Vec<str>) -> (State, Loaded) needs { std.sys.Fs, http.Client, std.sys.Clock } {
     let width: u64 = 1000
+    let local_exists: bool = try { std.sys.Fs.exists(target.trim().clone())? } catch { std.sys.IoError { .. } => false }
+    let target = normalize_user_url(target, local_exists)
     if !is_navigable_url(target.clone()) {
         let loaded = load_target(target)
         return (s.clone(), loaded)
@@ -269,6 +275,7 @@ pub fn load_target_cached_policy(mut s: State, target: str, allow_private: bool,
         links: rendered.links,
         script_host: Option.Some(sh),
         controls: rendered.controls,
+        hit_boxes: rendered.hit_boxes,
     })
 }
 
@@ -304,6 +311,8 @@ fn navigate(mut s: State, target: str) needs { std.sys.Fs, http.Client, std.sys.
     s.pixels = loaded.pixels
     s.links = loaded.links
     s.controls = loaded.controls
+    s.hit_boxes = loaded.hit_boxes
+    s.focused_control = .None
     s.revision += 1
     s.budget = FrameBudget.invalidate(s.budget.clone())
     s.needs_upload = true
@@ -356,6 +365,10 @@ fn browser_loop(move state: State) -> (u8, FrameBudget) needs { ui.WindowHost, s
                     let leased = r.take_slot(slot)
                     if move leased is .Some(lw) {
                         defer r.restore_slot(slot, move lw)
+                        if s.needs_relayout {
+                            s.needs_relayout = false
+                            relayout_script_dom(mut s)
+                        }
                         // Frame budget: only upload and repaint when the visible
                         // content actually changed (H6 no-redundant-repaint proof).
                         let key = frame_key_state(s)
@@ -418,30 +431,7 @@ fn browser_update(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
             s.history_before_pending = s.history.clone()
             s.pending = .Some(s.url.clone())
         }
-        Msg.Click(x, y) => {
-            match s.link_at_point(x, y) {
-                .Some(href) => {
-                    if href.starts_with("#") {
-                        jump_to_fragment(mut s, href)
-                    } else {
-                        // Audit R2 #10/#11: no `data:` into load_target, no
-                        // reload for same-document fragments.
-                        match resolve_click_nav(s.url.clone(), href) {
-                            .Some(u) => {
-                                s.history_before_pending = s.history.clone()
-                                s.pending = .Some(u)
-                            }
-                            .None => { s.status = "blocked link".clone() }
-                        }
-                    }
-                }
-                .None => {
-                    if !handle_form_click(mut s, x, y) {
-                        s.status = "no link here".clone()
-                    }
-                }
-            }
-        }
+        Msg.Click(x, y) => browser_handle_click(mut s, x, y),
         Msg.Wheel(dy) => {
             let (top, carry) = scroll_by_fractional(s.height, VIEW_H, s.scroll, dy, s.dy_carry)
             let changed = top != s.scroll
