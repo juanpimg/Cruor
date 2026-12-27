@@ -17,6 +17,8 @@ pub enum VmVal {
     Num(f64),
     Str(str),
     Func(u64), // index into VmProgram.functions
+    Arr(u64),  // index into VmHeap.arrays
+    Obj(u64),  // index into VmHeap.objects
 }
 
 pub fn VmVal.truthy(v: VmVal) -> bool {
@@ -27,6 +29,8 @@ pub fn VmVal.truthy(v: VmVal) -> bool {
         .Num(n) => n != 0.0 && !std.f64.is_nan(n),
         .Str(s) => s.len() > 0,
         .Func(_) => true,
+        .Arr(_) => true,
+        .Obj(_) => true,
     }
 }
 
@@ -37,7 +41,7 @@ pub fn VmVal.to_num(v: VmVal) -> f64 {
         .Bool(b) => if b { 1.0 } else { 0.0 },
         .Num(n) => n,
         .Str(s) => std.num.parse_f64(s.trim()) ?? std.f64.NAN,
-        .Func(_) => std.f64.NAN,
+        _ => std.f64.NAN,
     }
 }
 
@@ -57,6 +61,8 @@ pub fn VmVal.to_display(v: VmVal) -> str {
         }
         .Str(s) => s.clone(),
         .Func(id) => "[Function #${id}]".clone(),
+        .Arr(id) => "[Array #${id}]".clone(),
+        .Obj(id) => "[Object #${id}]".clone(),
     }
 }
 
@@ -87,6 +93,10 @@ pub enum VmOp {
     Call,       // arg: arg count (callee sits below args on stack)
     Return,
     Print,
+    NewArray,   // arg: element count popped from stack
+    NewObject,  // arg: key-value pair count popped from stack
+    GetProp,    // pops key, target; pushes value
+    SetProp,    // pops val, key, target; pushes val
     Halt,
 }
 
@@ -167,6 +177,8 @@ fn vm_eq(a: VmVal, b: VmVal) -> bool {
         (.Num(x), .Num(y)) => x == y,
         (.Str(x), .Str(y)) => x == y,
         (.Func(x), .Func(y)) => x == y,
+        (.Arr(x), .Arr(y)) => x == y,
+        (.Obj(x), .Obj(y)) => x == y,
         _ => false,
     }
 }
@@ -178,6 +190,8 @@ pub fn vm_exec(chunk: VmChunk, entry_ip: u64, budget: u64) -> VmResult {
     for _ in 0..chunk.num_globals {
         globals.push(VmVal.Undef)
     }
+    let arrays: Vec<Vec<VmVal>> = []
+    let objects: Vec<Vec<(str, VmVal)>> = []
     let frames: Vec<VmFrame> = []
     let printed: Vec<str> = []
     let ip: u64 = entry_ip
@@ -356,6 +370,115 @@ pub fn vm_exec(chunk: VmChunk, entry_ip: u64, budget: u64) -> VmResult {
             .Print => {
                 let v = match vm_pop(mut stack) { .Some(x) => x, .None => return vm_err("stack underflow".clone(), printed, steps) }
                 printed.push(v.to_display())
+            }
+            .NewArray => {
+                let count = instr.arg
+                let rev: Vec<VmVal> = []
+                for _ in 0..count {
+                    let v = match vm_pop(mut stack) { .Some(x) => x, .None => return vm_err("stack underflow".clone(), printed, steps) }
+                    rev.push(v)
+                }
+                let elems: Vec<VmVal> = []
+                let i = rev.len()
+                while i > 0 {
+                    i -= 1
+                    elems.push(rev[i].clone())
+                }
+                let id = arrays.len()
+                arrays.push(elems)
+                stack.push(VmVal.Arr(id))
+            }
+            .NewObject => {
+                let pairs = instr.arg
+                let rev_k: Vec<str> = []
+                let rev_v: Vec<VmVal> = []
+                for _ in 0..pairs {
+                    let val = match vm_pop(mut stack) { .Some(x) => x, .None => return vm_err("stack underflow".clone(), printed, steps) }
+                    let key = match vm_pop(mut stack) { .Some(x) => x, .None => return vm_err("stack underflow".clone(), printed, steps) }
+                    rev_k.push(key.to_display())
+                    rev_v.push(val)
+                }
+                let props: Vec<(str, VmVal)> = []
+                let i = rev_k.len()
+                while i > 0 {
+                    i -= 1
+                    props.push((rev_k[i].clone(), rev_v[i].clone()))
+                }
+                let id = objects.len()
+                objects.push(props)
+                stack.push(VmVal.Obj(id))
+            }
+            .GetProp => {
+                let key = match vm_pop(mut stack) { .Some(x) => x, .None => return vm_err("stack underflow".clone(), printed, steps) }
+                let target = match vm_pop(mut stack) { .Some(x) => x, .None => return vm_err("stack underflow".clone(), printed, steps) }
+                let kstr = key.to_display()
+                match target {
+                    .Arr(id) => {
+                        if id >= arrays.len() { return vm_err("array id out of bounds".clone(), printed, steps) }
+                        if kstr == "length" {
+                            stack.push(VmVal.Num(arrays[id].len().to_f64()))
+                        } else {
+                            let idx_opt: Option<u64> = try { .Some(std.num.parse_u64(kstr.trim())?) } catch { _ => .None }
+                            match idx_opt {
+                                .Some(idx) => {
+                                    if idx < arrays[id].len() { stack.push(arrays[id][idx].clone()) }
+                                    else { stack.push(VmVal.Undef) }
+                                }
+                                .None => stack.push(VmVal.Undef),
+                            }
+                        }
+                    }
+                    .Obj(id) => {
+                        if id >= objects.len() { return vm_err("object id out of bounds".clone(), printed, steps) }
+                        let found: VmVal = VmVal.Undef
+                        for p in objects[id].clone() {
+                            if p.0 == kstr { found = p.1.clone() }
+                        }
+                        stack.push(found)
+                    }
+                    .Str(s) => {
+                        if kstr == "length" { stack.push(VmVal.Num(s.len().to_f64())) }
+                        else { stack.push(VmVal.Undef) }
+                    }
+                    _ => stack.push(VmVal.Undef),
+                }
+            }
+            .SetProp => {
+                let val = match vm_pop(mut stack) { .Some(x) => x, .None => return vm_err("stack underflow".clone(), printed, steps) }
+                let key = match vm_pop(mut stack) { .Some(x) => x, .None => return vm_err("stack underflow".clone(), printed, steps) }
+                let target = match vm_pop(mut stack) { .Some(x) => x, .None => return vm_err("stack underflow".clone(), printed, steps) }
+                let kstr = key.to_display()
+                match target {
+                    .Arr(id) => {
+                        if id >= arrays.len() { return vm_err("array id out of bounds".clone(), printed, steps) }
+                        let sidx_opt: Option<u64> = try { .Some(std.num.parse_u64(kstr.trim())?) } catch { _ => .None }
+                        match sidx_opt {
+                            .Some(idx) => {
+                                while arrays[id].len() <= idx {
+                                    arrays[id].push(VmVal.Undef)
+                                }
+                                arrays[id][idx] = val.clone()
+                            }
+                            .None => {},
+                        }
+                    }
+                    .Obj(id) => {
+                        if id >= objects.len() { return vm_err("object id out of bounds".clone(), printed, steps) }
+                        let updated = false
+                        let i: u64 = 0
+                        while i < objects[id].len() {
+                            if objects[id][i].0 == kstr {
+                                objects[id][i] = (kstr.clone(), val.clone())
+                                updated = true
+                                break
+                            }
+                            i += 1
+                        }
+                        if !updated { objects[id].push((kstr, val.clone())) }
+                    }
+                    _ => {},
+                }
+                stack.push(val)
             }
             .Halt => {
                 let top = if stack.len() > 0 { stack[stack.len() - 1].clone() } else { VmVal.Undef }
