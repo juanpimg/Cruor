@@ -1,0 +1,190 @@
+namespace cruor
+
+// Budgeted real-web subresource loading and TLS 1.2 apex -> TLS 1.3 www fallback.
+// Keeps heavy production pages (News, Next.js, Wikipedia, etc.) responsive by
+// prioritizing stylesheets, bounding total wall-clock time, and skipping slow
+// third-party analytics/ad hosts during initial paint.
+
+pub const SUBRES_MAX_STYLESHEETS: u64 = 12
+pub const SUBRES_MAX_IMAGES: u64 = 20
+pub const SUBRES_BUDGET_CSS_SECS: u64 = 4
+pub const SUBRES_BUDGET_TOTAL_SECS: u64 = 5
+pub const SCRIPT_MAX_EXTERNAL: u64 = 8
+pub const SCRIPT_MAX_EACH_BYTES: u64 = 262_144
+pub const SCRIPT_MAX_TOTAL_BYTES: u64 = 524_288
+pub const SCRIPT_TIMEOUT_MS: u64 = 2_500
+pub const SCRIPT_BUDGET_SECS: u64 = 3
+
+/// When an apex `https://<host><rest>` fails TLS 1.3 handshake (common on
+/// legacy TLS 1.2 Apache redirectors like `hola.com` -> `www.hola.com`),
+/// returns `Some("https://www.<host><rest>")` for single-dot hosts without `www.`.
+pub fn nav_www_fallback_url(url: str) -> Option<str> {
+    let u = url.trim().clone()
+    if !u.starts_with("https://") { return .None }
+    let rest = u[8..u.len()].clone()
+    let cut = rest.len()
+    for i in 0..rest.len() {
+        let b = rest.byte(i)
+        if b == 47u8 || b == 63u8 || b == 35u8 { cut = i; break }
+    }
+    let host = rest[0..cut].clone()
+    let low = cruor_css.to_ascii_lowercase(host.clone())
+    if low.len() == 0 || low.starts_with("www.") || low.contains(":") { return .None }
+    let dots: u64 = 0
+    for i in 0..low.len() {
+        if low.byte(i) == 46u8 { dots += 1 }
+    }
+    if dots != 1 { return .None }
+    let tail = if cut < rest.len() { rest[cut..rest.len()].clone() } else { "".clone() }
+    .Some("https://www.${host}${tail}".clone())
+}
+
+/// True for well-known third-party ad/analytics hosts that stall initial page load.
+pub fn nav_is_tracker_host(url: str) -> bool {
+    let low = cruor_css.to_ascii_lowercase(url.trim().clone())
+    low.contains("googletagmanager.com")
+        || low.contains("google-analytics.com")
+        || low.contains("doubleclick.net")
+        || low.contains("googlesyndication.com")
+        || low.contains("connect.facebook.net")
+        || low.contains("taboola.com")
+        || low.contains("outbrain.com")
+        || low.contains("chartbeat.com")
+        || low.contains("scorecardresearch.com")
+        || low.contains("hotjar.com")
+        || low.contains("clarity.ms")
+        || low.contains("amazon-adsystem.com")
+        || low.contains("criteo.com")
+}
+
+fn materialize_one_subresource(
+    base: str,
+    base_dir: str,
+    reference: str,
+    max_bytes: u64,
+    jar: CookieJar,
+    now: u64,
+) -> bool needs { std.sys.Fs, http.Client } {
+    let url = match resolve_nav_strict(base, reference.clone()) {
+        .Some(u) => u,
+        .None => return false,
+    }
+    if !is_navigable_url(url.clone()) || nav_is_tracker_host(url.clone()) { return false }
+    let local = if is_remote_ref(reference.clone()) {
+        remote_cache_path(base_dir, reference)
+    } else {
+        confine_ref(base_dir, reference)
+    }
+    if local.len() == 0 { return false }
+    let stored_at = remote_stamp_read(local.clone())
+    let exists: bool = try { std.sys.Fs.exists(local.clone())? } catch {
+        std.sys.IoError { .. } => false,
+    }
+    if exists && now > 0 && cache_entry_fresh(stored_at, now, REMOTE_CACHE_TTL_SECS) {
+        return false
+    }
+    let cookie = CookieJar.header_for(
+        jar,
+        cookie_host_from_url(url.clone()),
+        cookie_path_from_url(url.clone()),
+        cookie_secure_from_url(url.clone()),
+        now,
+    )
+    let bytes = fetch_remote_bytes_with_cookie(url, max_bytes, cookie)
+    if bytes.len() == 0 { return false }
+    let dir = dir_name(local.clone())
+    try {
+        if dir.len() > 0 { std.sys.Fs.make_dir_all(dir)? }
+        std.sys.Fs.write(local.clone(), bytes)?
+        if now > 0 { let _ = remote_stamp_write(local, now) }
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+/// Budgeted subresource materializer: fetches stylesheets first, then images,
+/// bounded by per-kind counts and a strict wall-clock budget so large pages
+/// never hang the UI.
+pub fn materialize_page_remote_budgeted(
+    d: Dom,
+    doc_url: str,
+    base_href: str,
+    base_dir: str,
+    jar: CookieJar,
+    now: u64,
+) -> u64 needs { std.sys.Fs, http.Client, std.sys.Clock } {
+    let base = resolve_doc_base(doc_url, base_href)
+    let seen = Map.new<str, bool>()
+    let start_s = wall_secs()
+    let saved: u64 = 0
+    let css_count: u64 = 0
+    for i in 0..d.len() {
+        if css_count >= SUBRES_MAX_STYLESHEETS { break }
+        if start_s > 0 && wall_secs() >= start_s + SUBRES_BUDGET_CSS_SECS { break }
+        if d.kind(i) != .Element || d.tag(i) != "link" { continue }
+        if !w3_rel_is_stylesheet(d.attr(i, "rel") ?? "") { continue }
+        let reference = (d.attr(i, "href") ?? "").trim().clone()
+        if reference.len() == 0 || reference.starts_with("data:") || seen.contains(reference) { continue }
+        seen.insert(reference.clone(), true)
+        css_count += 1
+        if materialize_one_subresource(base.clone(), base_dir.clone(), reference, REMOTE_MAX_STYLESHEET_BYTES, jar.clone(), now) {
+            saved += 1
+        }
+    }
+    let img_count: u64 = 0
+    for i in 0..d.len() {
+        if img_count >= SUBRES_MAX_IMAGES { break }
+        if start_s > 0 && wall_secs() >= start_s + SUBRES_BUDGET_TOTAL_SECS { break }
+        if d.kind(i) != .Element || d.tag(i) != "img" { continue }
+        let reference = (d.attr(i, "src") ?? "").trim().clone()
+        if reference.len() == 0 || reference.starts_with("data:") || seen.contains(reference) { continue }
+        seen.insert(reference.clone(), true)
+        img_count += 1
+        if materialize_one_subresource(base.clone(), base_dir.clone(), reference, REMOTE_MAX_IMAGE_BYTES, jar.clone(), now) {
+            saved += 1
+        }
+    }
+    saved
+}
+
+/// Budgeted external `<script src>` fetcher: skips ad/analytics trackers and
+/// bounds script count, byte size, per-script timeout, and total wall-clock time.
+pub fn fetch_external_scripts_budgeted(
+    d: Dom,
+    base_url: str,
+    allow_private: bool,
+) -> Vec<(str, str)> needs { http.Client, std.sys.Clock } {
+    let out: Vec<(str, str)> = []
+    let urls = script_extract_external_srcs(d, base_url)
+    let start_s = wall_secs()
+    let total_bytes: u64 = 0
+    let fetched: u64 = 0
+    for url in urls {
+        if fetched >= SCRIPT_MAX_EXTERNAL || total_bytes >= SCRIPT_MAX_TOTAL_BYTES { break }
+        if start_s > 0 && wall_secs() >= start_s + SCRIPT_BUDGET_SECS { break }
+        if nav_is_tracker_host(url.clone()) { continue }
+        fetched += 1
+        let req = fetch_request_new(url.clone(), "GET")
+        req.timeout_ms = SCRIPT_TIMEOUT_MS
+        req.max_bytes = SCRIPT_MAX_EACH_BYTES
+        match fetch_host_execute(req, allow_private) {
+            .Some(resp) => {
+                if resp.status == 200u16 && resp.body.len() > 0u64 && resp.body.len() <= SCRIPT_MAX_EACH_BYTES {
+                    let src_opt: Option<str> = try {
+                        Option.Some(std.text.from_utf8_slice(resp.body.view_of())?)
+                    } catch { std.Malformed { .. } => Option.None }
+                    match src_opt {
+                        .Some(src) => {
+                            total_bytes += src.len()
+                            out.push((url.clone(), src))
+                        }
+                        .None => {},
+                    }
+                }
+            }
+            .None => {},
+        }
+    }
+    out
+}
