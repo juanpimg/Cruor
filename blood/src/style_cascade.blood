@@ -17,16 +17,12 @@ fn first_summary(d: Dom, parent: u64) -> u64 {
     NO_PARENT
 }
 
-fn compute_one(d: Dom, rules: Vec<Rule>, node: u64, parent: Style, ctx: UnitCtx, inherited: VarEnv) -> (Style, VarEnv) {
+fn compute_one_indexed(d: Dom, ix: RuleIndex, node: u64, parent: Style, ctx: UnitCtx, inherited: VarEnv) -> (Style, VarEnv) {
     let s = Style.default()
     inherit(mut s, parent)
     if d.kind(node) == .Element {
         let tag = d.tag(node)
         apply_ua(mut s, tag)
-        // WHATWG HTML §4.11.1: in a closed <details>, only the FIRST <summary>
-        // is rendered; other <summary> children and all other content are
-        // hidden. Chrome collapses disclosure content by default (curl.se's
-        // navigation is built entirely from <details>/<summary>).
         let par = d.parent(node)
         if par != NO_PARENT && d.kind(par) == .Element && d.tag(par) == "details" {
             if !d.has_attr(par, "open") {
@@ -37,20 +33,16 @@ fn compute_one(d: Dom, rules: Vec<Rule>, node: u64, parent: Style, ctx: UnitCtx,
                 }
             }
         }
-        // HTML presentational hints sit between the UA sheet and author CSS.
         apply_presentational(mut s, d, node, ctx)
-        // CSS Cascade 4 §6.4: track each property's winning rank (importance,
-        // inline, specificity, source order) while still feeding every winning
-        // declaration in source order to apply_decl (so an unparseable later
-        // value cannot clobber an earlier valid one).
         let seen_imp = Map.new<str, bool>()
         let seen_spec = Map.new<str, u64>()
         let seen_inline = Map.new<str, bool>()
         let decls: Vec<Decl> = []
-        for r in rules {
-            if !media_matches(r.media, ctx.vp) { continue }
+        let cands = candidate_rules_for(ix, d, node)
+        for ri in cands {
+            let r = ix.rules[ri]
             if matches(r, d, node) {
-                let spec = specificity(r.selector)
+                let spec = ix.specs[ri]
                 for decl in r.decls {
                     let prev_imp = seen_imp.lookup(decl.name) ?? false
                     let prev_spec = seen_spec.lookup(decl.name) ?? 0
@@ -111,9 +103,9 @@ pub fn compute_all(d: Dom, rules: Vec<Rule>) -> Vec<Style> {
 }
 
 // Style computation with a viewport for vw/vh/vmin/vmax and the root font
-// size for rem. The root font size is the computed font-size of the first
-// element child of the document, so `html { font-size: 20px }` scales rem.
+// size for rem. Uses an indexed rule table for O(local candidates) matching.
 pub fn compute_all_vp(d: Dom, rules: Vec<Rule>, vp: Viewport) -> Vec<Style> {
+    let ix = build_rule_index(rules, vp)
     let styles: Vec<Style> = []
     let envs: Vec<VarEnv> = []
     let root_font: u64 = 16
@@ -121,12 +113,24 @@ pub fn compute_all_vp(d: Dom, rules: Vec<Rule>, vp: Viewport) -> Vec<Style> {
     for i in 0..d.len() {
         let parent = d.parent(i)
         let parent_style = if parent == NO_PARENT { Style.default() } else { styles[parent] }
+        let kind = d.kind(i)
+        if kind != .Element {
+            let st = Style.default()
+            inherit(mut st, parent_style)
+            styles.push(st)
+            if kind == .Text {
+                envs.push(var_env_new())
+            } else {
+                let parent_env = if parent == NO_PARENT { var_env_new() } else { envs[parent].clone() }
+                envs.push(parent_env)
+            }
+            continue
+        }
         let parent_env = if parent == NO_PARENT { var_env_new() } else { envs[parent].clone() }
-        let (st, env) = compute_one(d, rules, i, parent_style, UnitCtx.new(root_font, vp), parent_env)
+        let (st, env) = compute_one_indexed(d, ix, i, parent_style, UnitCtx.new(root_font, vp), parent_env)
         styles.push(st)
         envs.push(env)
-        if !root_seen && d.kind(i) == .Element
-            && parent != NO_PARENT && d.kind(parent) == .Document {
+        if !root_seen && parent != NO_PARENT && d.kind(parent) == .Document {
             root_font = styles[i].font_size
             root_seen = true
         }

@@ -1,0 +1,126 @@
+namespace cruor
+
+// Indexed CSS rule lookup by rightmost compound selector (#id, .class, tag, *).
+// Turns cascade matching from O(DOM * rules) into O(DOM * local_candidates)
+// while preserving exact stylesheet source-order tie-breaking.
+
+pub struct RuleIndex {
+    pub rules: Vec<Rule>,
+    pub specs: Vec<u64>,
+    pub by_id: Map<str, Vec<u64>>,
+    pub by_class: Map<str, Vec<u64>>,
+    pub by_tag: Map<str, Vec<u64>>,
+    pub universal: Vec<u64>,
+}
+
+fn rule_index_push(mut m: Map<str, Vec<u64>>, key: str, idx: u64) {
+    match m.lookup(key.clone()) {
+        .Some(v) => {
+            let next = v.clone()
+            next.push(idx)
+            m.insert(key.clone(), move next)
+        }
+        .None => {
+            let next: Vec<u64> = []
+            next.push(idx)
+            m.insert(key.clone(), move next)
+        }
+    }
+}
+
+/// Builds a viewport-filtered, pre-specificity rule index for one cascade pass.
+pub fn build_rule_index(rules: Vec<Rule>, vp: Viewport) -> RuleIndex {
+    let out = RuleIndex {
+        rules: [],
+        specs: [],
+        by_id: Map.new<str, Vec<u64>>(),
+        by_class: Map.new<str, Vec<u64>>(),
+        by_tag: Map.new<str, Vec<u64>>(),
+        universal: [],
+    }
+    for r in rules {
+        if !media_matches(r.media, vp) { continue }
+        let nparts = r.selector.parts.len()
+        if nparts == 0 { continue }
+        let last = r.selector.parts[nparts - 1]
+        if last.has_pseudo_element { continue }
+        let idx = out.rules.len()
+        let spec = specificity(r.selector)
+        out.rules.push(r.clone())
+        out.specs.push(spec)
+        if last.id != "" {
+            rule_index_push(mut out.by_id, last.id.clone(), idx)
+        } else if last.classes.len() > 0 {
+            rule_index_push(mut out.by_class, last.classes[0].clone(), idx)
+        } else if last.tag != "" {
+            rule_index_push(mut out.by_tag, cruor_css.to_ascii_lowercase(last.tag.clone()), idx)
+        } else {
+            out.universal.push(idx)
+        }
+    }
+    out
+}
+
+fn append_bucket(mut dst: Vec<u64>, src: Vec<u64>) {
+    for x in src {
+        dst.push(x)
+    }
+}
+
+/// Returns sorted, deduplicated candidate rule indices for element `node`.
+pub fn candidate_rules_for(ix: RuleIndex, d: Dom, node: u64) -> Vec<u64> {
+    let out: Vec<u64> = []
+    append_bucket(mut out, ix.universal)
+    let tag_low = cruor_css.to_ascii_lowercase(d.tag(node))
+    match ix.by_tag.lookup(tag_low) {
+        .Some(v) => append_bucket(mut out, v),
+        .None => {},
+    }
+    match d.attr(node, "id") {
+        .Some(id) => {
+            if id.len() > 0 {
+                match ix.by_id.lookup(id) {
+                    .Some(v) => append_bucket(mut out, v),
+                    .None => {},
+                }
+            }
+        }
+        .None => {},
+    }
+    match d.attr(node, "class") {
+        .Some(cls_attr) => {
+            if cls_attr.len() > 0 {
+                for part in cls_attr.split(" ") {
+                    let cls = part.trim().clone()
+                    if cls.len() == 0 { continue }
+                    match ix.by_class.lookup(cls) {
+                        .Some(v) => append_bucket(mut out, v),
+                        .None => {},
+                    }
+                }
+            }
+        }
+        .None => {},
+    }
+    // Insertion sort ascending to preserve exact stylesheet source order.
+    let i: u64 = 1
+    while i < out.len() {
+        let key = out[i]
+        let j = i
+        while j > 0 && out[j - 1] > key {
+            out[j] = out[j - 1]
+            j -= 1
+        }
+        out[j] = key
+        i += 1
+    }
+    if out.len() <= 1 { return out }
+    let dedup: Vec<u64> = []
+    dedup.push(out[0])
+    let k: u64 = 1
+    while k < out.len() {
+        if out[k] != out[k - 1] { dedup.push(out[k]) }
+        k += 1
+    }
+    dedup
+}

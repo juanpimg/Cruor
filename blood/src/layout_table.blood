@@ -145,7 +145,20 @@ fn table_cells(d: Dom, styles: Vec<Style>, rows: Vec<TableRow>) -> Vec<TableCell
     cells
 }
 
+fn cell_has_blocks(d: Dom, styles: Vec<Style>, cell: u64) -> bool {
+    for i in 0..d.child_count(cell) {
+        let c = d.child(cell, i)
+        if d.kind(c) == .Element && styles[c].display != .None && is_block_node(d, styles, c) {
+            return true
+        }
+    }
+    false
+}
+
 fn table_column_widths(d: Dom, styles: Vec<Style>, cells: Vec<TableCell>, ncols: u64, target: u64, separate: bool) -> Vec<u64> {
+    if ncols <= 1 {
+        return [target]
+    }
     let pref: Vec<u64> = []
     for _ in 0..ncols { pref.push(0) }
     for cell in cells {
@@ -266,6 +279,85 @@ fn layout_table(mut l: Layout, d: Dom, styles: Vec<Style>, node: u64, parent_box
     for cell in cells { if cell.col + cell.colspan > ncols { ncols = cell.col + cell.colspan } }
     // CSS Tables 3 §4.1: border_spacing == 0 is the collapsed border model.
     let separate = st.border_spacing != 0
+    let any_block = false
+    for cell in cells {
+        if cell_has_blocks(d, styles, cell.node) {
+            any_block = true
+            break
+        }
+    }
+    if any_block {
+        let cols = table_column_widths(d, styles, cells, ncols, content_w, separate)
+        let caption_h: u64 = 0
+        let gap = st.border_spacing
+        let rows_top = content_top + caption_h
+        let col_x: Vec<u64> = []
+        let xx = content_x
+        for k in 0..ncols {
+            col_x.push(xx)
+            xx += cols[k] + gap
+        }
+        let table_w = if ncols > 0 { xx - content_x - gap } else { 0 }
+        let yy = rows_top
+        for r in 0..rows.len() {
+            let rstyle = Style.resolve(styles[rows[r].node], content_w)
+            let row_box = add_box(mut l, rows[r].node, true, content_x, yy, table_w, 0, rstyle, "")
+            add_child(mut l, idx, row_box)
+            let row_h: u64 = 0
+            let row_cell_boxes: Vec<u64> = []
+            for cell in cells {
+                if cell.row != r { continue }
+                let cx = col_x[cell.col]
+                let cw: u64 = if cell.colspan > 1 { (cell.colspan - 1) * gap } else { 0 }
+                for k in 0..cell.colspan { cw += cols[cell.col + k] }
+                let cs = Style.resolve(cell.style, cw)
+                if gap == 0 {
+                    if cell.col + cell.colspan < ncols { cs.border.right = 0 }
+                    if cell.row + cell.rowspan < rows.len() { cs.border.bottom = 0 }
+                }
+                let cell_box = add_box(mut l, cell.node, true, cx, yy, cw, 0, cs, "")
+                add_child(mut l, idx, cell_box)
+                let inner_x = cx + cs.border.left + cs.padding.left
+                let inner_y = yy + cs.border.top + cs.padding.top
+                let inner_y0 = inner_y
+                let inner_w = if cw > cs.padding.horizontal() + cs.border.horizontal() {
+                    cw - cs.padding.horizontal() - cs.border.horizontal()
+                } else { 1 }
+                let content_h: u64 = 0
+                if cell_has_blocks(d, styles, cell.node) && l.depth < MAX_DOM_DEPTH {
+                    l.depth += 1
+                    let pending_abs: Vec<AbsoluteItem> = []
+                    let end_y = layout_children(mut l, d, styles, cell.node, cell_box, inner_x, mut inner_y, inner_w, mut pending_abs, cell_box, 0)
+                    l.depth -= 1
+                    content_h = if end_y > inner_y0 { end_y - inner_y0 } else { 0 }
+                } else {
+                    let tokens: Vec<Token> = []
+                    let groups: Vec<Style> = [Style.default()]
+                    collect_cell_tokens(d, styles, cell.node, inner_w, mut groups, mut tokens)
+                    let end_y = layout_lines(mut l, d, styles, cell_box, tokens, groups, inner_x, mut inner_y, inner_w, cs.text_align, false)
+                    content_h = if end_y > inner_y0 { end_y - inner_y0 } else { 0 }
+                }
+                let ch = content_h + cs.padding.vertical() + cs.border.vertical()
+                if cs.height > 0 && cs.height + cs.padding.vertical() + cs.border.vertical() > ch {
+                    ch = cs.height + cs.padding.vertical() + cs.border.vertical()
+                }
+                l.boxes[cell_box].height = ch
+                if cell.rowspan == 1 {
+                    row_cell_boxes.push(cell_box)
+                    if ch > row_h { row_h = ch }
+                }
+            }
+            l.boxes[row_box].height = row_h
+            for cb in row_cell_boxes {
+                l.boxes[cb].height = row_h
+            }
+            yy += row_h + gap
+        }
+        let table_rows_h = if rows.len() > 0 && yy > rows_top + gap { yy - rows_top - gap } else if yy > rows_top { yy - rows_top } else { 0 }
+        let border_h = caption_h + table_rows_h + st.padding.vertical() + st.border.vertical()
+        l.boxes[idx].height = border_h
+        return by + border_h
+    }
     let cols = table_column_widths(d, styles, cells, ncols, content_w, separate)
     let heights = table_row_heights(d, styles, cells, rows.len(), cols, separate)
 
