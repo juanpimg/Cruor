@@ -48,6 +48,7 @@ class TestMeasureH5Helpers(unittest.TestCase):
     def test_curated_counts(self):
         self.assertEqual(len(measure_h5.FIXTURES), 8)
         self.assertEqual(len(measure_h5.SITES), 3)
+        self.assertEqual(len(measure_h5.EXTENDED_SITES), 20)
 
 
 class TestMeasureH5CLI(unittest.TestCase):
