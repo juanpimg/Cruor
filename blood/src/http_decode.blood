@@ -1,0 +1,70 @@
+namespace cruor
+
+// Full HTTP Content-Encoding decoder (RFC 9110 §8.4): gzip/x-gzip (RFC 1952),
+// deflate (RFC 1950 zlib with RFC 1951 raw fallback), and Brotli (RFC 7932 via
+// first-party `pkg/brotli`), plus stacked codings decoded in reverse order.
+// Keeps `gzip_decode_body` in `gzip.blood` untouched for P3.2 contract tests.
+
+pub const HTTP_ACCEPT_ENCODING: str = "gzip, deflate, br"
+
+pub fn http_accept_encoding() -> str {
+    HTTP_ACCEPT_ENCODING
+}
+
+fn http_decode_deflate(bytes: [u8]) -> Vec<u8> fails { Bad } {
+    let opts = std.compress.deflate.Options { max_out: gzip_max_out }
+    let out: Vec<u8> = []
+    match try std.compress.deflate.inflate_zlib_into(bytes, opts, mut out) {
+        .Ok(_) => out,
+        .Err(.OutputTooLarge) => fail Bad { at: 0 },
+        .Err(_) => {
+            out.clear()
+            match try std.compress.deflate.inflate_into(bytes, opts, mut out) {
+                .Ok(_) => out,
+                .Err(_) => fail Bad { at: 0 },
+            }
+        }
+    }
+}
+
+fn http_decode_brotli(bytes: [u8]) -> Vec<u8> fails { Bad } {
+    let out: Vec<u8> = []
+    try {
+        let _ = brotli.decompress_into(bytes, gzip_max_out, mut out)?
+    } catch {
+        _ => fail Bad { at: 0 },
+    }
+    out
+}
+
+/// Decodes an HTTP response body according to `Content-Encoding` (RFC 9110 §8.4).
+/// Supports `gzip`/`x-gzip`, `deflate`, `br`, `identity`, and up to 4 stacked
+/// codings applied in reverse order. Unknown codings pass raw bytes through so
+/// servers emitting non-standard tokens do not break page loads.
+pub fn http_decode_body(raw: [u8], content_encoding: str) -> Vec<u8> fails { Bad } {
+    let codings: Vec<u8> = []
+    for part in content_encoding.split(",") {
+        let tok = gzip_lower(part.trim())
+        if tok.len() == 0 || tok == "identity" { continue }
+        if tok == "gzip" || tok == "x-gzip" { codings.push(1u8) }
+        else if tok == "deflate" { codings.push(2u8) }
+        else if tok == "br" { codings.push(3u8) }
+        else { return gzip_copy_bytes(raw) }
+    }
+    if codings.len() == 0 { return gzip_copy_bytes(raw) }
+    if codings.len() > 4 { fail Bad { at: 0 } }
+    let cur = gzip_copy_bytes(raw)
+    let i = codings.len()
+    while i > 0 {
+        i -= 1
+        let c = codings[i]
+        cur = if c == 1u8 {
+            gzip_decode(cur)?
+        } else if c == 2u8 {
+            http_decode_deflate(cur)?
+        } else {
+            http_decode_brotli(cur)?
+        }
+    }
+    cur
+}
