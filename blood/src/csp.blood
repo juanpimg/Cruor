@@ -179,7 +179,8 @@ fn csp_url_source_matches(token: str, source_url: str, page_url: str) -> bool {
     if t == "*" { return true }
     if t.ends_with(":") && !t.starts_with("'") {
         let scheme = csp_lower(t[0..t.len() - 1].clone())
-        return csp_scheme_of(source_url) == scheme
+        let src = csp_lower(source_url.clone())
+        return src.starts_with("${scheme}:")
     }
     if t.starts_with("'") { return false }
     csp_host_matches(t, source_url)
@@ -358,6 +359,62 @@ fn csp_rel_is_stylesheet(rel: str) -> bool {
     false
 }
 
+
+fn csp_policy_effective(policy: str, directive: str) -> Option<str> {
+    match csp_directive_value(policy.clone(), "${directive}-src".clone()) {
+        Option.Some(v) => Option.Some(v),
+        Option.None => if directive != "default" {
+            csp_directive_value(policy, "default-src".clone())
+        } else { Option.None },
+    }
+}
+
+/// Whether every policy allows eval/new Function (script-src/default-src has
+/// 'unsafe-eval'; absent directives allow).
+pub fn csp_allows_eval(csp: Csp) -> bool {
+    for p in csp.policies {
+        match csp_policy_effective(p, "script".clone()) {
+            Option.None => {},
+            Option.Some(v) => {
+                let found = false
+                for t in csp_tokens(v) {
+                    if csp_lower(t) == "'unsafe-eval'" { found = true }
+                }
+                if !found { return false }
+            },
+        }
+    }
+    true
+}
+
+fn csp_policy_allows_event_handler(policy: str) -> bool {
+    match csp_policy_effective(policy, "script".clone()) {
+        Option.None => true,
+        Option.Some(v) => {
+            let has_unsafe = false
+            let has_nonce_hash = false
+            for t in csp_tokens(v) {
+                let low = csp_lower(t)
+                if low == "'unsafe-inline'" { has_unsafe = true }
+                if low.starts_with("'nonce-") || low.starts_with("'sha256-") || low.starts_with("'sha384-") || low.starts_with("'sha512-") {
+                    has_nonce_hash = true
+                }
+            }
+            has_unsafe && !has_nonce_hash
+        },
+    }
+}
+
+/// Inline event handler attributes (`onclick`, `onload`, ...) need
+/// script-src 'unsafe-inline' in every policy (nonce/hash does not apply).
+pub fn csp_event_handler_allowed(csp: Csp, content: str) -> bool {
+    let _ = content
+    for p in csp.policies {
+        if !csp_policy_allows_event_handler(p) { return false }
+    }
+    true
+}
+
 /// Applies style-src/img-src/script-src to the DOM before script execution,
 /// style/layout and image loading. Blocked scripts get a non-JS type so the
 /// interpreter and external-script fetcher skip them.
@@ -400,6 +457,14 @@ pub fn csp_filter_dom(move d: Dom, csp: Csp, page_url: str) -> Dom {
         if style_attr.len() > 0 {
             if !csp_style_allowed(csp.clone(), page_url.clone(), "".clone(), nonce, style_attr, true) {
                 csp_remove_attr(mut d, i, "style")
+            }
+        }
+        for a in d.nodes[i].attrs.clone() {
+            let name = csp_lower(a.name.clone())
+            if name.len() > 2 && name.byte(0) == 111 && name.byte(1) == 110 {
+                if !csp_event_handler_allowed(csp.clone(), a.value.clone()) {
+                    csp_remove_attr(mut d, i, a.name.clone())
+                }
             }
         }
     }
