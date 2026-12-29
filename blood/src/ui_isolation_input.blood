@@ -1,0 +1,200 @@
+namespace cruor
+
+// Parent-side input routing for isolated documents: clicks and key events are
+// forwarded to the sandboxed child, whose re-render result replaces the tab's
+// bitmap/metadata. Links and scrolling stay in the parent.
+
+/// Sends one input/tick event to the child and collects its new render.
+pub fn iso_send_event(
+    mut session: IsolationSession,
+    kind: str,
+    x: i64,
+    y: i64,
+    value: str,
+    now_ms: u64,
+    jar: CookieJar,
+) -> (IsoLoaded, str) needs { std.sys.Fs, http.Client, WorkerProcess } {
+    let id = session.next_id
+    session.next_id += 1u64
+    if !worker_client_send(session.handle, id, WorkerIn.Event {
+        kind: kind.clone(),
+        x,
+        y,
+        value: value.clone(),
+        now_ms,
+    }) {
+        iso_abort_for_input(session.handle)
+        return (IsoLoaded.empty(), "renderer crashed or timed out".clone())
+    }
+    iso_collect_response(
+        mut session,
+        id,
+        session.page_url.clone(),
+        session.base_dir.clone(),
+        jar,
+        now_ms / 1000u64,
+    )
+}
+
+fn iso_abort_for_input(h: WorkerHandle) needs { WorkerProcess } {
+    let _ = worker_kill_child(h.pid, 9i32)
+    let _ = worker_close_msg(h.fd)
+    let _ = worker_wait_child(h.pid, 1000i64)
+}
+
+pub fn iso_apply_loaded(mut s: State, move loaded: IsoLoaded) {
+    let form = loaded.form.clone()
+    s.title = loaded.title
+    s.width = loaded.width
+    s.height = loaded.height
+    s.pixels = loaded.pixels
+    s.links = loaded.links
+    s.controls = loaded.controls
+    s.hit_boxes = loaded.hit_boxes
+    s.budget = FrameBudget.invalidate(s.budget.clone())
+    s.needs_upload = true
+    match form {
+        .Some(req) => {
+            s.focused_control = Option.None
+            if req.method == "GET" {
+                s.history_before_pending = s.history.clone()
+                s.pending = Option.Some(req.url.clone())
+                s.status = "submitting form...".clone()
+            } else {
+                s.status = "POST form submission not supported in isolated mode".clone()
+            }
+        }
+        .None => {},
+    }
+}
+
+fn iso_fail_page(mut s: State, reason: str) {
+    let r = iso_error_page(s.width)
+    s.title = r.title
+    s.width = r.width
+    s.height = r.height
+    s.pixels = r.pixels
+    s.links = r.links
+    s.controls = r.controls
+    s.hit_boxes = r.hit_boxes
+    s.status = reason.clone()
+    s.iso = Option.None
+    s.budget = FrameBudget.invalidate(s.budget.clone())
+    s.needs_upload = true
+}
+
+/// Click routing for `--isolated`: forwards the hit node to the child, then
+/// handles link navigation in the parent. Returns true when isolated.
+pub fn iso_browser_click(mut s: State, x: f32, y: f32, jar: CookieJar) -> bool needs { std.sys.Fs, std.sys.Clock, http.Client, WorkerProcess } {
+    let session_opt = match s.iso.clone() {
+        .Some(x) => x,
+        .None => return false,
+    }
+    let zoom = match s.shell {
+        .Some(sh) => shell_clamp_zoom(sh.zoom),
+        .None => 1.0,
+    }
+    let vx = x / zoom
+    let vy = y / zoom
+    let (px, py) = page_point(vx, vy, s.scroll)
+    let hit_node: Option<u64> = if px >= 0 && py >= 0 {
+        hit_node_at(s.hit_boxes.clone(), px.to_u64(), py.to_u64())
+    } else {
+        Option.None
+    }
+    let session = session_opt
+    match hit_node {
+        .Some(nid) => {
+            let (loaded, err) = iso_send_event(
+                mut session, "click".clone(), nid.to_i64(), 0i64, "".clone(), wall_secs() * 1000u64, jar.clone(),
+            )
+            if err.len() > 0u64 {
+                iso_fail_page(mut s, err)
+                return true
+            }
+            s.iso = Option.Some(session)
+            let has_form = loaded.form is .Some(_)
+            iso_apply_loaded(mut s, move loaded)
+            if has_form { return true }
+        }
+        .None => {},
+    }
+    match s.link_at_point(vx, vy) {
+        .Some(href) => {
+            s.focused_control = Option.None
+            if href.starts_with("#") {
+                jump_to_fragment(mut s, href)
+            } else {
+                match resolve_click_nav(s.url.clone(), href) {
+                    .Some(u) => {
+                        s.history_before_pending = s.history.clone()
+                        s.pending = Option.Some(u)
+                    }
+                    .None => { s.status = "blocked link".clone() },
+                }
+            }
+            return true
+        }
+        .None => {},
+    }
+    if hit_node is .None { s.status = "no link here".clone() }
+    true
+}
+
+/// Key routing for `--isolated`: focused form controls are edited inside the
+/// child and re-rendered; Enter submits the owning form.
+pub fn iso_browser_key(mut s: State, k: ui.KeyIn, mods: ui.Mods, up: bool, jar: CookieJar) -> bool needs { std.sys.Fs, std.sys.Clock, http.Client, WorkerProcess } {
+    let session_opt = match s.iso.clone() {
+        .Some(x) => x,
+        .None => return false,
+    }
+    if up || mods.ctrl || mods.opt || mods.cmd { return false }
+    let ctrl = match s.focused_control.clone() {
+        .Some(c) => c,
+        .None => return false,
+    }
+    let value = match k {
+        .Escape => {
+            s.focused_control = Option.None
+            s.status = "unfocused".clone()
+            return true
+        }
+        .Enter => "enter".clone(),
+        .Backspace => "backspace".clone(),
+        .Space => "space".clone(),
+        .Char { ch } => {
+            if ch < 32u32 { return false }
+            std.text.from_scalar(ch)
+        }
+        _ => return false,
+    }
+    let session = session_opt
+    let (loaded, err) = iso_send_event(
+        mut session,
+        "key".clone(),
+        ctrl.node.to_i64(),
+        ctrl.form_id.to_i64(),
+        value,
+        wall_secs() * 1000u64,
+        jar,
+    )
+    if err.len() > 0u64 {
+        iso_fail_page(mut s, err)
+        return true
+    }
+    s.iso = Option.Some(session)
+    let has_form = loaded.form is .Some(_)
+    iso_apply_loaded(mut s, move loaded)
+    if !has_form {
+        match control_at(s.controls.clone(), ctrl.x, ctrl.y) {
+            .Some(c) => {
+                if c.node == ctrl.node {
+                    s.focused_control = Option.Some(c)
+                    s.status = "input".clone()
+                }
+            }
+            .None => {},
+        }
+    }
+    true
+}

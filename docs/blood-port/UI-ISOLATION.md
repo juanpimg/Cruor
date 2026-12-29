@@ -85,10 +85,29 @@ frame sigue limitado a `SANDBOX_MAX_FRAME_BYTES` (1 MiB).
   se detecta como error recuperable.
 - `--ui --isolated <url>` manual contra fixture local.
 
-## 5. Límites conocidos (estado actual)
+## 5. Estado y límites conocidos
 
-- Se activa sólo con `--isolated`; no es el modo por defecto.
-- Límites de tamaño por shortcut: documento 512 KiB, recurso 512 KiB, meta
-  60 KiB, bitmap 64 MiB, timeout de carga 10 s (tests fijan cada límite).
-- Porción 1 y 2 completas; porciones 3–5 según lo indicado en el reporte de
-  entrega (ver sección «Estado» al pie cuando se actualice).
+- **Modo**: `--isolated` explícito (`cruor --ui --isolated <url|ruta>`). El
+  modo por defecto del shell sigue en un proceso porque faltan piezas de la
+  porción 4 (abajo).
+- **Porción 1 (estática) — completa**: HTML se carga en el padre y se renderiza
+  en el hijo con `MemFs`; meta + píxeles troceados vuelven validados.
+- **Porción 2 (subrecursos) — completa**: el hijo pide por IPC
+  `<link rel=stylesheet>`, `<img>`, `<script src>`, `@import` y `url(...)`; el
+  padre aplica origen/egress/cookies/límites y responde; el hijo materializa
+  en memoria.
+- **Porción 3 (entrada/scroll/formularios) — parcial**: scroll y enlaces en el
+  padre; click/tecla y edición de `input`/`textarea`, checkbox, select y
+  submit GET reenviados al hijo. Submit POST queda bloqueado explícitamente en
+  modo aislado (no se renderiza contenido POST en el padre).
+- **Porción 4 (JS vivo/fetch/localStorage) — parcial**: scripts inline y
+  externos se ejecutan en el hijo; `tick` existe en el protocolo pero el padre
+  aún no programa timers, y `fetch()`/`localStorage` no están mediados por IPC
+  (no hay fuga de red/disco: simplemente no completan/persisten).
+- **Porción 5 (crash/recarga) — completa**: timeout/muerte del hijo ⇒ página
+  de error local generada por el padre y `Reload` relanza un hijo; el bucle de
+  ventana sigue vivo. Verificado con `cruor --isolation-probe` (proceso real:
+  `fs_denied=true net_denied=true`, render, evento, kill + respawn).
+- **Límites por shortcut**: documento 512 KiB, recurso 512 KiB, meta 60 KiB,
+  bitmap 64 MiB, 64 peticiones/4 MiB por carga, timeout de carga 10 s, cap de
+  handshake 5 s. Tests puros en `ui_isolation_tests.blood`.

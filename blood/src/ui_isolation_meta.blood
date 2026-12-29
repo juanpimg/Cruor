@@ -1,0 +1,272 @@
+namespace cruor
+
+// Bounded JSON metadata exchanged by the isolated renderer child and the
+// browser parent. The child is treated as hostile: the parent parses every
+// field with explicit type, length, count and range checks and fails closed on
+// any violation.
+
+// // shortcut: 60 KiB metadata cap, raise with chunked/streamed metadata frames.
+pub const ISO_META_MAX_BYTES: u64 = 60_000u64
+// // shortcut: 1024 links/controls and 4096 hit boxes in metadata, raise with paging.
+pub const ISO_META_MAX_LINKS: u64 = 1024u64
+pub const ISO_META_MAX_CONTROLS: u64 = 1024u64
+pub const ISO_META_MAX_HITS: u64 = 4096u64
+pub const ISO_META_MAX_TEXT: u64 = 4096u64
+pub const ISO_META_MAX_COORD: f64 = 1_000_000_000.0
+pub const ISO_META_MAX_REQUEST_URL: u64 = 2048u64
+
+fn iso_meta_hex_digit(n: u8) -> u8 {
+    if n < 10u8 { 48u8 + n } else { 87u8 + n }
+}
+
+pub fn iso_json_quote(s: str) -> str {
+    let out = "\""
+    let i: u64 = 0
+    while i < s.len() {
+        let b = s.byte(i)
+        if b == 34u8 {
+            out.push("\\\"")
+        } else if b == 92u8 {
+            out.push("\\\\")
+        } else if b == 10u8 {
+            out.push("\\n")
+        } else if b == 13u8 {
+            out.push("\\r")
+        } else if b == 9u8 {
+            out.push("\\t")
+        } else if b < 32u8 {
+            out.push("\\u00")
+            out.push_byte(iso_meta_hex_digit(b >> 4u8))
+            out.push_byte(iso_meta_hex_digit(b & 15u8))
+            i += 1
+        } else {
+            let width: u64 = if b >= 0xF0u8 { 4u64 } else if b >= 0xE0u8 { 3u64 } else if b >= 0xC0u8 { 2u64 } else { 1u64 }
+            let end = if i + width <= s.len() { i + width } else { s.len() }
+            out.push(s[i..end].clone())
+            i = end
+        }
+    }
+    out.push("\"")
+    out
+}
+
+fn iso_meta_push_bool(mut out: str, v: bool) {
+    if v { out.push("true") } else { out.push("false") }
+}
+
+fn iso_meta_fits(base: u64, item: str, tail: u64) -> bool {
+    base + item.len() + tail <= ISO_META_MAX_BYTES
+}
+
+/// Encodes rendered metadata as bounded JSON, truncating trailing entries that
+/// would exceed `ISO_META_MAX_BYTES`.
+pub fn iso_meta_encode(r: Rendered) -> str {
+    iso_meta_encode_with_form(r, Option.None)
+}
+
+pub fn iso_meta_encode_with_form(r: Rendered, form: Option<FormRequest>) -> str {
+    let out = "{\"title\":"
+    let title = if r.title.len() > ISO_META_MAX_TEXT { r.title[0..r.title.floor_char_boundary(ISO_META_MAX_TEXT)].clone() } else { r.title.clone() }
+    out.push(iso_json_quote(title))
+    out.push(",\"width\":${r.width},\"height\":${r.height}")
+    out.push(",\"has_scripts\":")
+    iso_meta_push_bool(mut out, r.has_scripts)
+    out.push(",\"scripts_run\":${r.scripts_run}")
+    out.push(",\"script_error\":")
+    let err = if r.script_error.len() > ISO_META_MAX_TEXT { r.script_error[0..r.script_error.floor_char_boundary(ISO_META_MAX_TEXT)].clone() } else { r.script_error.clone() }
+    out.push(iso_json_quote(err))
+    out.push(",\"links\":[")
+    let first = true
+    let n: u64 = 0
+    for l in r.links {
+        if n >= ISO_META_MAX_LINKS { break }
+        let href = if l.href.len() > ISO_META_MAX_TEXT { l.href[0..l.href.floor_char_boundary(ISO_META_MAX_TEXT)].clone() } else { l.href.clone() }
+        let item = "[${l.x},${l.y},${l.w},${l.h},${iso_json_quote(href)}]"
+        let sep = if first { "" } else { "," }
+        if !iso_meta_fits(out.len(), sep, 256) || !iso_meta_fits(out.len() + sep.len(), item, 256) { break }
+        out.push(sep)
+        out.push(item)
+        first = false
+        n += 1
+    }
+    out.push("],\"controls\":[")
+    first = true
+    n = 0
+    for c in r.controls {
+        if n >= ISO_META_MAX_CONTROLS { break }
+        let tag = if c.tag.len() > 64u64 { c.tag[0..c.tag.floor_char_boundary(64u64)].clone() } else { c.tag.clone() }
+        let kind = if c.kind.len() > 64u64 { c.kind[0..c.kind.floor_char_boundary(64u64)].clone() } else { c.kind.clone() }
+        let name = if c.name.len() > 512u64 { c.name[0..c.name.floor_char_boundary(512u64)].clone() } else { c.name.clone() }
+        let item = "[${c.x},${c.y},${c.w},${c.h},${c.node},${iso_json_quote(tag)},${iso_json_quote(kind)},${iso_json_quote(name)},${c.form_id}]"
+        let sep = if first { "" } else { "," }
+        if !iso_meta_fits(out.len(), sep, 256) || !iso_meta_fits(out.len() + sep.len(), item, 256) { break }
+        out.push(sep)
+        out.push(item)
+        first = false
+        n += 1
+    }
+    out.push("],\"hit_boxes\":[")
+    first = true
+    n = 0
+    for h in r.hit_boxes {
+        if n >= ISO_META_MAX_HITS { break }
+        let item = "[${h.x},${h.y},${h.w},${h.h},${h.node}]"
+        let sep = if first { "" } else { "," }
+        if !iso_meta_fits(out.len(), sep, 8) || !iso_meta_fits(out.len() + sep.len(), item, 8) { break }
+        out.push(sep)
+        out.push(item)
+        first = false
+        n += 1
+    }
+    out.push("],\"form\":")
+    match form {
+        .Some(f) => {
+            if f.method.len() <= 16u64 && f.url.len() <= ISO_META_MAX_REQUEST_URL && f.content_type.len() <= 256u64 && f.body.len() <= 8192u64 {
+                out.push("{\"method\":${iso_json_quote(f.method.clone())},\"url\":${iso_json_quote(f.url.clone())},\"content_type\":${iso_json_quote(f.content_type.clone())},\"body\":${iso_json_quote(f.body.clone())}}")
+            } else {
+                out.push("null")
+            }
+        }
+        .None => out.push("null"),
+    }
+    out.push("}")
+    out
+}
+
+fn iso_meta_u64(v: JsonVal, max: u64) -> Option<u64> {
+    match v {
+        .Num(n) => {
+            if n.is_finite() && n >= 0.0 && n <= max.to_f64() { .Some(n.to_u64()) } else { .None }
+        }
+        _ => .None,
+    }
+}
+
+fn iso_meta_str(v: JsonVal, max: u64) -> Option<str> {
+    match v {
+        .Str(s) => if s.len() <= max { .Some(s.clone()) } else { .None },
+        _ => .None,
+    }
+}
+
+fn iso_meta_u64_at(arr: Vec<JsonVal>, i: u64, max: u64) -> Option<u64> {
+    if i >= arr.len() { return .None }
+    iso_meta_u64(arr[i].clone(), max)
+}
+
+pub struct IsoMeta {
+    pub title: str,
+    pub width: u64,
+    pub height: u64,
+    pub links: Vec<PageLink>,
+    pub controls: Vec<PageControl>,
+    pub hit_boxes: Vec<HitBox>,
+    pub has_scripts: bool,
+    pub scripts_run: u64,
+    pub script_error: str,
+    pub form: Option<FormRequest>,
+}
+
+/// Parses and validates child metadata. Returns `.None` on any malformed,
+/// oversized or out-of-range field so the parent can fail closed.
+pub fn iso_meta_decode(meta: str) -> Option<IsoMeta> {
+    if meta.len() == 0 || meta.len() > ISO_META_MAX_BYTES { return .None }
+    let root = match json_parse(meta) {
+        .Some(JsonVal.Obj(pairs)) => JsonVal.Obj(pairs),
+        _ => return .None,
+    }
+    let title = match iso_meta_str(json_get(root.clone(), "title") ?? JsonVal.Null, ISO_META_MAX_TEXT) {
+        .Some(t) => t,
+        .None => return .None,
+    }
+    let width = match iso_meta_u64(json_get(root.clone(), "width") ?? JsonVal.Null, 4096u64) {
+        .Some(n) => n,
+        .None => return .None,
+    }
+    let height = match iso_meta_u64(json_get(root.clone(), "height") ?? JsonVal.Null, 65536u64) {
+        .Some(n) => n,
+        .None => return .None,
+    }
+    let has_scripts = match json_get(root.clone(), "has_scripts") ?? JsonVal.Null {
+        .Bool(b) => b,
+        _ => return .None,
+    }
+    let scripts_run = match iso_meta_u64(json_get(root.clone(), "scripts_run") ?? JsonVal.Null, 1_000_000u64) {
+        .Some(n) => n,
+        .None => return .None,
+    }
+    let script_error = match iso_meta_str(json_get(root.clone(), "script_error") ?? JsonVal.Null, ISO_META_MAX_TEXT) {
+        .Some(s) => s,
+        .None => return .None,
+    }
+    let links: Vec<PageLink> = []
+    match json_get(root.clone(), "links") ?? JsonVal.Null {
+        .Arr(items) => {
+            if items.len() > ISO_META_MAX_LINKS { return .None }
+            for it in items {
+                let a = match it { .Arr(v) => v, _ => return .None }
+                if a.len() != 5u64 { return .None }
+                let x = match iso_meta_u64_at(a.clone(), 0u64, ISO_META_MAX_COORD.to_u64()) { .Some(v) => v, .None => return .None }
+                let y = match iso_meta_u64_at(a.clone(), 1u64, ISO_META_MAX_COORD.to_u64()) { .Some(v) => v, .None => return .None }
+                let w = match iso_meta_u64_at(a.clone(), 2u64, ISO_META_MAX_COORD.to_u64()) { .Some(v) => v, .None => return .None }
+                let h = match iso_meta_u64_at(a.clone(), 3u64, ISO_META_MAX_COORD.to_u64()) { .Some(v) => v, .None => return .None }
+                let href = match iso_meta_str(a[4u64].clone(), ISO_META_MAX_TEXT) { .Some(s) => s, .None => return .None }
+                links.push(PageLink { x, y, w, h, href })
+            }
+        }
+        _ => return .None,
+    }
+    let controls: Vec<PageControl> = []
+    match json_get(root.clone(), "controls") ?? JsonVal.Null {
+        .Arr(items) => {
+            if items.len() > ISO_META_MAX_CONTROLS { return .None }
+            for it in items {
+                let a = match it { .Arr(v) => v, _ => return .None }
+                if a.len() != 9u64 { return .None }
+                let x = match iso_meta_u64_at(a.clone(), 0u64, ISO_META_MAX_COORD.to_u64()) { .Some(v) => v, .None => return .None }
+                let y = match iso_meta_u64_at(a.clone(), 1u64, ISO_META_MAX_COORD.to_u64()) { .Some(v) => v, .None => return .None }
+                let w = match iso_meta_u64_at(a.clone(), 2u64, ISO_META_MAX_COORD.to_u64()) { .Some(v) => v, .None => return .None }
+                let h = match iso_meta_u64_at(a.clone(), 3u64, ISO_META_MAX_COORD.to_u64()) { .Some(v) => v, .None => return .None }
+                let node = match iso_meta_u64_at(a.clone(), 4u64, ISO_META_MAX_COORD.to_u64()) { .Some(v) => v, .None => return .None }
+                let tag = match iso_meta_str(a[5u64].clone(), 64u64) { .Some(s) => s, .None => return .None }
+                let kind = match iso_meta_str(a[6u64].clone(), 64u64) { .Some(s) => s, .None => return .None }
+                let name = match iso_meta_str(a[7u64].clone(), 512u64) { .Some(s) => s, .None => return .None }
+                let form_id = match iso_meta_u64_at(a.clone(), 8u64, ISO_META_MAX_COORD.to_u64()) { .Some(v) => v, .None => return .None }
+                controls.push(PageControl { x, y, w, h, node, tag, kind, name, form_id })
+            }
+        }
+        _ => return .None,
+    }
+    let hit_boxes: Vec<HitBox> = []
+    match json_get(root, "hit_boxes") ?? JsonVal.Null {
+        .Arr(items) => {
+            if items.len() > ISO_META_MAX_HITS { return .None }
+            for it in items {
+                let a = match it { .Arr(v) => v, _ => return .None }
+                if a.len() != 5u64 { return .None }
+                let x = match iso_meta_u64_at(a.clone(), 0u64, ISO_META_MAX_COORD.to_u64()) { .Some(v) => v, .None => return .None }
+                let y = match iso_meta_u64_at(a.clone(), 1u64, ISO_META_MAX_COORD.to_u64()) { .Some(v) => v, .None => return .None }
+                let w = match iso_meta_u64_at(a.clone(), 2u64, ISO_META_MAX_COORD.to_u64()) { .Some(v) => v, .None => return .None }
+                let h = match iso_meta_u64_at(a.clone(), 3u64, ISO_META_MAX_COORD.to_u64()) { .Some(v) => v, .None => return .None }
+                let node = match iso_meta_u64_at(a.clone(), 4u64, ISO_META_MAX_COORD.to_u64()) { .Some(v) => v, .None => return .None }
+                hit_boxes.push(HitBox { x, y, w, h, node })
+            }
+        }
+        _ => return .None,
+    }
+    let form: Option<FormRequest> = Option.None
+    match json_get(root, "form") ?? JsonVal.Null {
+        .Null => {},
+        .Obj(pairs) => {
+            let fv = JsonVal.Obj(pairs)
+            let method = match iso_meta_str(json_get(fv.clone(), "method") ?? JsonVal.Null, 16u64) { .Some(v) => v, .None => return .None }
+            if method != "GET" && method != "POST" { return .None }
+            let url = match iso_meta_str(json_get(fv.clone(), "url") ?? JsonVal.Null, ISO_META_MAX_REQUEST_URL) { .Some(v) => v, .None => return .None }
+            let content_type = match iso_meta_str(json_get(fv.clone(), "content_type") ?? JsonVal.Null, 256u64) { .Some(v) => v, .None => return .None }
+            let body = match iso_meta_str(json_get(fv, "body") ?? JsonVal.Null, 8192u64) { .Some(v) => v, .None => return .None }
+            form = Option.Some(FormRequest { method, url, content_type, body })
+        }
+        _ => return .None,
+    }
+    .Some(IsoMeta { title, width, height, links, controls, hit_boxes, has_scripts, scripts_run, script_error, form })
+}

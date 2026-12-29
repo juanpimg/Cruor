@@ -9,10 +9,11 @@ pub struct RendererWorkerState {
     pub html: str,
     pub width: u64,
     pub closed: bool,
+    pub iso: Option<IsoWorkerDoc> = .None,
 }
 
 pub fn RendererWorkerState.new() -> RendererWorkerState {
-    RendererWorkerState { html: "<html><head><title>Cruor</title></head><body></body></html>", width: 1024u64, closed: false }
+    RendererWorkerState { html: "<html><head><title>Cruor</title></head><body></body></html>", width: 1024u64, closed: false, iso: .None }
 }
 
 /// Builds a minimal explicit deny-all-filesystem sandbox policy for renderer
@@ -78,6 +79,12 @@ pub fn worker_dispatch_frame(id: u64, msg: WorkerIn, mut st: RendererWorkerState
         }
         .Step { cmd: _, target: _, value: _ } => SandboxFrame.Out { id, msg: WorkerOut.Ready },
         .SetPolicy { env: _ } => SandboxFrame.Out { id, msg: WorkerOut.Ready },
+        .Load { html: _, url: _, base: _, width: _, now_ms: _, storage: _ } =>
+            SandboxFrame.Out { id, msg: WorkerOut.Error { code: 1u32, message: "load handled by isolation worker".clone() } },
+        .Resource { req_id: _, kind: _, status: _, url: _, local_path: _, bytes: _ } =>
+            SandboxFrame.Out { id, msg: WorkerOut.Error { code: 1u32, message: "resource reply unexpected".clone() } },
+        .Event { kind: _, x: _, y: _, value: _, now_ms: _ } =>
+            SandboxFrame.Out { id, msg: WorkerOut.Error { code: 1u32, message: "event handled by isolation worker".clone() } },
     }
 }
 
@@ -118,7 +125,7 @@ pub fn worker_ipc_exit_code(l: WorkerIpcLoop) -> u8 {
 
 /// Services length-prefixed `SandboxFrame` requests over `WORKER_CHILD_FD` (fd 3)
 /// until `WorkerIn.Close`, EOF, or a fatal IPC error.
-pub fn worker_serve_ipc() -> u8 needs { WorkerProcess } {
+pub fn worker_serve_ipc() -> u8 needs { WorkerProcess, std.sys.Fs, std.sys.Net } {
     let st = RendererWorkerState.new()
     let loop_state = WorkerIpcLoop.new()
     let buf: Vec<u8> = []
@@ -144,13 +151,15 @@ pub fn worker_serve_ipc() -> u8 needs { WorkerProcess } {
         let fi: u64 = 0u64
         while fi < frames.len() && !st.closed {
             let (id, msg) = frames[fi].clone()
-            let resp = worker_dispatch_frame(id, msg, mut st)
-            match resp {
-                .Out { id: rid, msg: out_msg } => {
-                    let wire = sandbox_frame_encode_out(rid, move out_msg)
-                    let _ = worker_send_msg(WORKER_CHILD_FD, wire.view_of())
+            let resps = worker_iso_handle(id, msg, mut st)
+            for resp in resps {
+                match resp.clone() {
+                    .Out { id: rid, msg: out_msg } => {
+                        let wire = sandbox_frame_encode_out(rid, move out_msg)
+                        let _ = worker_send_wire(WORKER_CHILD_FD, wire)
+                    }
+                    .In { id: _, msg: _ } => {},
                 }
-                .In { id: _, msg: _ } => {},
             }
             fi += 1u64
         }
