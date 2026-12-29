@@ -15,10 +15,12 @@ pub fn RendererWorkerState.new() -> RendererWorkerState {
     RendererWorkerState { html: "<html><head><title>Cruor</title></head><body></body></html>", width: 1024u64, closed: false }
 }
 
-/// Builds a minimal deny-by-default sandbox policy for renderer workers:
-/// no filesystem writes and no network access.
+/// Builds a minimal explicit deny-all-filesystem sandbox policy for renderer
+/// workers: a zero-rule Landlock domain, no filesystem writes and no network.
 pub fn worker_sandbox_policy() -> cruor_sandbox.SandboxPolicy {
-    cruor_sandbox.SandboxPolicy.default().allow_network(false)
+    cruor_sandbox.SandboxPolicy.default()
+        .allow_network(false)
+        .deny_all_filesystem()
 }
 
 /// Applies the fail-closed renderer worker sandbox. Returns 0 on success, 1 on failure.
@@ -79,45 +81,79 @@ pub fn worker_dispatch_frame(id: u64, msg: WorkerIn, mut st: RendererWorkerState
     }
 }
 
+/// Incremental server-side framing state for the worker IPC loop.
+pub struct WorkerIpcLoop {
+    pub pending: Vec<u8>,
+    pub failed: bool,
+}
+
+pub fn WorkerIpcLoop.new() -> WorkerIpcLoop {
+    WorkerIpcLoop { pending: [], failed: false }
+}
+
+/// Appends `chunk` bytes, drains all complete `WorkerIn` frames, and flags
+/// `failed` (clearing buffered bytes) on invalid framing.
+pub fn worker_ipc_ingest(mut l: WorkerIpcLoop, chunk: [u8]) -> Vec<(u64, WorkerIn)> {
+    let i: u64 = 0u64
+    while i < chunk.len() {
+        l.pending.push(chunk[i])
+        i += 1u64
+    }
+    let batch = worker_drain_in(l.pending.view_of())
+    if batch.invalid {
+        l.failed = true
+        l.pending.clear()
+        return []
+    }
+    let frames = batch.frames.clone()
+    let rest = batch.rest.clone()
+    l.pending = move rest
+    frames
+}
+
+/// Exit status for the IPC loop: 1 after invalid framing, 0 on clean EOF/close.
+pub fn worker_ipc_exit_code(l: WorkerIpcLoop) -> u8 {
+    if l.failed { 1u8 } else { 0u8 }
+}
+
 /// Services length-prefixed `SandboxFrame` requests over `WORKER_CHILD_FD` (fd 3)
 /// until `WorkerIn.Close`, EOF, or a fatal IPC error.
 pub fn worker_serve_ipc() -> u8 needs { WorkerProcess } {
     let st = RendererWorkerState.new()
-    let pending: Vec<u8> = []
+    let loop_state = WorkerIpcLoop.new()
     let buf: Vec<u8> = []
     let k: u64 = 0u64
-    while k < 4096u64 {
+    while k < WORKER_FRAME_CHUNK {
         buf.push(0u8)
         k += 1u64
     }
     while !st.closed {
         let n = worker_recv_msg(WORKER_CHILD_FD, mut buf, 30000i64)
         if n <= 0i64 { break }
+        let got: Vec<u8> = []
         let i: u64 = 0u64
         while i < n.to_u64() {
-            pending.push(buf[i])
+            got.push(buf[i])
             i += 1u64
         }
-        match sandbox_frame_decode_in(pending.view_of()) {
-            .Some((id, msg, consumed)) => {
-                let rem: Vec<u8> = []
-                let j = consumed
-                while j < pending.len() {
-                    rem.push(pending[j])
-                    j += 1u64
+        let frames = worker_ipc_ingest(mut loop_state, got.view_of())
+        if loop_state.failed {
+            let _ = worker_close_msg(WORKER_CHILD_FD)
+            break
+        }
+        let fi: u64 = 0u64
+        while fi < frames.len() && !st.closed {
+            let (id, msg) = frames[fi].clone()
+            let resp = worker_dispatch_frame(id, msg, mut st)
+            match resp {
+                .Out { id: rid, msg: out_msg } => {
+                    let wire = sandbox_frame_encode_out(rid, move out_msg)
+                    let _ = worker_send_msg(WORKER_CHILD_FD, wire.view_of())
                 }
-                pending = rem
-                let resp = worker_dispatch_frame(id, msg, mut st)
-                match resp {
-                    .Out { id: rid, msg: out_msg } => {
-                        let wire = sandbox_frame_encode_out(rid, move out_msg)
-                        let _ = worker_send_msg(WORKER_CHILD_FD, wire.view_of())
-                    }
-                    .In { id: _, msg: _ } => {},
-                }
+                .In { id: _, msg: _ } => {},
             }
-            .None => {},
+            fi += 1u64
         }
     }
-    0u8
+    worker_ipc_exit_code(loop_state)
 }

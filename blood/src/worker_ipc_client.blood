@@ -3,38 +3,108 @@ namespace cruor
 // Parent-side IPC client helpers for communicating with a spawned
 // `cruor --renderer-worker` child process over its AF_UNIX socket (`WorkerHandle`).
 
+/// Stateful receive buffer: reassembles frames split across recv calls, keeps
+/// trailing complete frames queued, and never drops bytes beyond 4 KiB.
+pub struct WorkerClient {
+    pending: Vec<u8>,
+    queue: Vec<(u64, WorkerOut)>,
+}
+
+pub fn WorkerClient.new() -> WorkerClient {
+    let pending: Vec<u8> = []
+    let queue: Vec<(u64, WorkerOut)> = []
+    WorkerClient { pending, queue }
+}
+
+pub fn WorkerClient.pending_len(c: WorkerClient) -> u64 { c.pending.len() }
+
+pub fn WorkerClient.queued_len(c: WorkerClient) -> u64 { c.queue.len() }
+
 /// Encodes a `WorkerIn` request and writes it to the worker socket.
 pub fn worker_client_send(h: WorkerHandle, id: u64, move msg: WorkerIn) -> bool needs { WorkerProcess } {
     let wire = sandbox_frame_encode_in(id, move msg)
     worker_send_msg(h.fd, wire.view_of()) == wire.len().to_i64()
 }
 
-/// Receives and decodes one `WorkerOut` response from the worker socket.
-pub fn worker_client_recv(h: WorkerHandle, timeout_ms: i64) -> Option<(u64, WorkerOut)> needs { WorkerProcess } {
-    let buf: Vec<u8> = []
-    let k: u64 = 0u64
-    while k < 4096u64 {
-        buf.push(0u8)
-        k += 1u64
-    }
-    let n = worker_recv_msg(h.fd, mut buf, timeout_ms)
-    if n <= 0i64 { return .None }
-    let slice: Vec<u8> = []
+/// Appends `chunk` bytes to the receive buffer, drains every complete frame
+/// into the queue, and keeps the partial tail for the next chunk. Invalid
+/// framing clears both buffers and returns false.
+pub fn worker_client_ingest(mut c: WorkerClient, chunk: [u8]) -> bool {
     let i: u64 = 0u64
-    while i < n.to_u64() {
-        slice.push(buf[i])
+    while i < chunk.len() {
+        c.pending.push(chunk[i])
         i += 1u64
     }
-    match sandbox_frame_decode_out(slice.view_of()) {
-        .Some((id, out, _)) => .Some((id, out)),
-        .None => .None,
+    let batch = worker_drain_out(c.pending.view_of())
+    if batch.invalid {
+        c.pending.clear()
+        c.queue.clear()
+        return false
+    }
+    let frames = batch.frames.clone()
+    let rest = batch.rest.clone()
+    c.pending = move rest
+    let fi: u64 = 0u64
+    while fi < frames.len() {
+        c.queue.push(frames[fi].clone())
+        fi += 1u64
+    }
+    true
+}
+
+/// Pops the oldest queued frame, or `.None` when the queue is empty.
+pub fn worker_client_pop(mut c: WorkerClient) -> Option<(u64, WorkerOut)> {
+    if c.queue.len() == 0u64 { return .None }
+    let popped: Option<(u64, WorkerOut)> = try {
+        Option.Some(c.queue.remove(0u64)?)
+    } catch { _ => .None }
+    popped
+}
+
+/// Receives and decodes one `WorkerOut` response, reassembling frames split
+/// across reads and draining every complete frame from each chunk. Closes the
+/// socket and discards buffered bytes on any framing/decode error.
+pub fn worker_client_recv_with(
+    h: WorkerHandle,
+    timeout_ms: i64,
+    mut c: WorkerClient,
+) -> Option<(u64, WorkerOut)> needs { WorkerProcess } {
+    let chunk: Vec<u8> = []
+    let k: u64 = 0u64
+    while k < WORKER_FRAME_CHUNK {
+        chunk.push(0u8)
+        k += 1u64
+    }
+    loop {
+        match worker_client_pop(mut c) {
+            .Some(item) => return .Some(item),
+            .None => {},
+        }
+        let n = worker_recv_msg(h.fd, mut chunk, timeout_ms)
+        if n <= 0i64 { return .None }
+        let got: Vec<u8> = []
+        let i: u64 = 0u64
+        while i < n.to_u64() {
+            got.push(chunk[i])
+            i += 1u64
+        }
+        if !worker_client_ingest(mut c, got.view_of()) {
+            let _ = worker_close_msg(h.fd)
+            return .None
+        }
     }
 }
 
 /// Sends `WorkerIn.Ping` and verifies a matching `WorkerOut.Pong`.
 pub fn worker_client_ping(h: WorkerHandle, id: u64, timeout_ms: i64) -> bool needs { WorkerProcess } {
+    let client = WorkerClient.new()
+    worker_client_ping_with(h, id, timeout_ms, mut client)
+}
+
+/// Like `worker_client_ping`, reusing a caller-owned stateful `WorkerClient`.
+pub fn worker_client_ping_with(h: WorkerHandle, id: u64, timeout_ms: i64, mut c: WorkerClient) -> bool needs { WorkerProcess } {
     if !worker_client_send(h, id, WorkerIn.Ping) { return false }
-    match worker_client_recv(h, timeout_ms) {
+    match worker_client_recv_with(h, timeout_ms, mut c) {
         .Some((rid, WorkerOut.Pong)) => rid == id,
         _ => false,
     }

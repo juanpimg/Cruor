@@ -1,0 +1,151 @@
+namespace cruor
+
+// Pure incremental framing for the worker IPC stream (sandbox_protocol.blood).
+// A stream may deliver several complete frames per read, split one frame over
+// reads, or carry an invalid length prefix; these helpers drain every complete
+// frame, keep the partial tail, cap the pending buffer and flag any decode
+// error so the caller can close instead of buffering invalid bytes.
+
+// Maximum bytes read from the worker socket in one recv call.
+pub const WORKER_FRAME_CHUNK: u64 = WORKER_MAX_MSG_U
+
+// Maximum bytes buffered while reassembling frames: one maximum frame plus one
+// receive chunk (a recv may overlap the next frame).
+pub const WORKER_MAX_PENDING_BYTES: u64 = SANDBOX_MAX_FRAME_BYTES + 4u64 + WORKER_FRAME_CHUNK
+
+pub enum WorkerFrameScan {
+    Incomplete
+    Frame { total: u64 }
+    Invalid
+}
+
+/// Scans the length prefix at `pos` without copying: tells whether a complete
+/// frame starts there, needs more bytes, or has an invalid/oversized length.
+pub fn worker_frame_scan_at(buf: [u8], pos: u64) -> WorkerFrameScan {
+    if pos >= buf.len() || buf.len() - pos < 4u64 { return .Incomplete }
+    let raw = buf[pos].to_u32()
+        | (buf[pos + 1].to_u32() << 8)
+        | (buf[pos + 2].to_u32() << 16)
+        | (buf[pos + 3].to_u32() << 24)
+    let n = raw.to_u64()
+    if n == 0u64 || n > SANDBOX_MAX_FRAME_BYTES { return .Invalid }
+    let total = 4u64 + n
+    if buf.len() - pos < total { return .Incomplete }
+    .Frame { total }
+}
+
+pub fn worker_frame_scan(buf: [u8]) -> WorkerFrameScan {
+    worker_frame_scan_at(buf, 0u64)
+}
+
+pub struct WorkerInBatch {
+    pub frames: Vec<(u64, WorkerIn)>,
+    pub rest: Vec<u8>,
+    pub invalid: bool,
+}
+
+pub struct WorkerOutBatch {
+    pub frames: Vec<(u64, WorkerOut)>,
+    pub rest: Vec<u8>,
+    pub invalid: bool,
+}
+
+priv fn worker_copy_range(buf: [u8], start: u64, end: u64) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let i = start
+    while i < end && i < buf.len() {
+        out.push(buf[i])
+        i += 1u64
+    }
+    out
+}
+
+/// Drains all complete `WorkerIn` frames from `buf`. Invalid framing or a
+/// malformed body sets `invalid` and leaves `rest` empty so the caller closes.
+pub fn worker_drain_in(buf: [u8]) -> WorkerInBatch {
+    let frames: Vec<(u64, WorkerIn)> = []
+    let invalid = false
+    let pos: u64 = 0u64
+    if buf.len() > WORKER_MAX_PENDING_BYTES {
+        invalid = true
+    } else {
+        let scanning = true
+        while scanning && pos < buf.len() {
+            match worker_frame_scan_at(buf, pos) {
+                .Incomplete => { scanning = false },
+                .Invalid => {
+                    invalid = true
+                    scanning = false
+                },
+                .Frame { total } => {
+                    let frame_bytes = worker_copy_range(buf, pos, pos + total)
+                    match sandbox_frame_decode_in(frame_bytes.view_of()) {
+                        .Some((id, msg, consumed)) => {
+                            if consumed != total {
+                                invalid = true
+                                scanning = false
+                            } else {
+                                frames.push((id, msg))
+                                pos += total
+                            }
+                        },
+                        .None => {
+                            invalid = true
+                            scanning = false
+                        },
+                    }
+                },
+            }
+        }
+    }
+    let rest: Vec<u8> = []
+    if !invalid {
+        rest = worker_copy_range(buf, pos, buf.len())
+    }
+    WorkerInBatch { frames, rest, invalid }
+}
+
+/// Drains all complete `WorkerOut` frames from `buf`. Invalid framing or a
+/// malformed body sets `invalid` and leaves `rest` empty so the caller closes.
+pub fn worker_drain_out(buf: [u8]) -> WorkerOutBatch {
+    let frames: Vec<(u64, WorkerOut)> = []
+    let invalid = false
+    let pos: u64 = 0u64
+    if buf.len() > WORKER_MAX_PENDING_BYTES {
+        invalid = true
+    } else {
+        let scanning = true
+        while scanning && pos < buf.len() {
+            match worker_frame_scan_at(buf, pos) {
+                .Incomplete => { scanning = false },
+                .Invalid => {
+                    invalid = true
+                    scanning = false
+                },
+                .Frame { total } => {
+                    let frame_bytes = worker_copy_range(buf, pos, pos + total)
+                    match sandbox_frame_decode_out(frame_bytes.view_of()) {
+                        .Some((id, msg, consumed)) => {
+                            if consumed != total {
+                                invalid = true
+                                scanning = false
+                            } else {
+                                frames.push((id, msg))
+                                pos += total
+                            }
+                        },
+                        .None => {
+                            invalid = true
+                            scanning = false
+                        },
+                    }
+                },
+            }
+        }
+    }
+    let rest: Vec<u8> = []
+    if !invalid {
+        rest = worker_copy_range(buf, pos, buf.len())
+    }
+    WorkerOutBatch { frames, rest, invalid }
+}

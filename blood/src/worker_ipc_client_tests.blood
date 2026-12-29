@@ -18,3 +18,67 @@ test "phase4_worker_client: argv and WorkerOut frame round-trip" {
         _ => assert false,
     }
 }
+
+test "worker client keeps partial frames and queued frames across chunks" {
+    let a = sandbox_frame_encode_out(1u64, WorkerOut.Pong)
+    let b = sandbox_frame_encode_out(2u64, WorkerOut.Ready)
+    let c = WorkerClient.new()
+    let chunk: Vec<u8> = []
+    for x in a { chunk.push(x) }
+    let cut: u64 = 3u64
+    let i: u64 = 0u64
+    while i < cut && i < b.len() {
+        chunk.push(b[i])
+        i += 1u64
+    }
+    assert worker_client_ingest(mut c, chunk.view_of())
+    assert c.queued_len() == 1u64
+    assert c.pending_len() == cut
+    match worker_client_pop(mut c) {
+        .Some((id, WorkerOut.Pong)) => assert id == 1u64,
+        _ => assert false,
+    }
+    assert c.queued_len() == 0u64
+    assert c.pending_len() == cut
+    let rest: Vec<u8> = []
+    let j = cut
+    while j < b.len() {
+        rest.push(b[j])
+        j += 1u64
+    }
+    assert worker_client_ingest(mut c, rest.view_of())
+    assert c.pending_len() == 0u64
+    match worker_client_pop(mut c) {
+        .Some((id, WorkerOut.Ready)) => assert id == 2u64,
+        _ => assert false,
+    }
+    assert worker_client_pop(mut c) is .None
+}
+
+test "worker client ingest rejects invalid framing and clears buffers" {
+    let c = WorkerClient.new()
+    let bad: Vec<u8> = [0u8, 0u8, 0u8, 0u8]
+    assert !worker_client_ingest(mut c, bad.view_of())
+    assert c.pending_len() == 0u64
+    assert c.queued_len() == 0u64
+}
+
+test "worker client framing reassembles large frames and drains all complete ones" {
+    // A payload larger than the old 4096-byte recv buffer still frames cleanly.
+    let big = std.text.repeat("x", 8000u64)
+    let wire = sandbox_frame_encode_out(77u64, WorkerOut.Result { value: big.clone() })
+    assert wire.len() > 4096u64
+    let client = WorkerClient.new()
+    assert client.pending_len() == 0u64
+    assert client.queued_len() == 0u64
+    let batch = worker_drain_out(wire.view_of())
+    assert !batch.invalid
+    assert batch.frames.len() == 1u64
+    assert batch.rest.len() == 0u64
+    let first = batch.frames[0].clone()
+    assert first.0 == 77u64
+    match first.1 {
+        WorkerOut.Result { value } => assert value == big,
+        _ => assert false,
+    }
+}

@@ -1,0 +1,91 @@
+namespace cruor
+
+// Pure regression tests for worker IPC stream framing (worker_framing.blood).
+
+priv fn append_frame(buf: Vec<u8>, wire: Vec<u8>) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for b in buf { out.push(b) }
+    for b in wire { out.push(b) }
+    out
+}
+
+test "worker framing drains all complete in frames and keeps partial tail" {
+    let a = sandbox_frame_encode_in(1u64, WorkerIn.Ping)
+    let b = sandbox_frame_encode_in(2u64, WorkerIn.Snapshot)
+    let c = sandbox_frame_encode_in(3u64, WorkerIn.Close)
+    let empty: Vec<u8> = []
+    let buf = append_frame(append_frame(empty, a), b)
+    let partial: Vec<u8> = []
+    let i: u64 = 0u64
+    while i < 5u64 && i < c.len() {
+        partial.push(c[i])
+        i += 1u64
+    }
+    let combined = append_frame(buf, partial)
+    let batch = worker_drain_in(combined.view_of())
+    assert !batch.invalid
+    assert batch.frames.len() == 2u64
+    assert batch.rest.len() == 5u64
+    let first = batch.frames[0].clone()
+    assert first.0 == 1u64
+    match first.1 {
+        WorkerIn.Ping => assert true,
+        _ => assert false,
+    }
+    let second = batch.frames[1].clone()
+    assert second.0 == 2u64
+    match second.1 {
+        WorkerIn.Snapshot => assert true,
+        _ => assert false,
+    }
+}
+
+test "worker framing rejects zero length, oversized length and bad body" {
+    let zero: Vec<u8> = [0u8, 0u8, 0u8, 0u8]
+    let z = worker_drain_in(zero.view_of())
+    assert z.invalid && z.frames.len() == 0u64 && z.rest.len() == 0u64
+
+    let over: Vec<u8> = []
+    let n = SANDBOX_MAX_FRAME_BYTES + 1u64
+    over.push((n & 0xFF).to_u8())
+    over.push(((n >> 8) & 0xFF).to_u8())
+    over.push(((n >> 16) & 0xFF).to_u8())
+    over.push(((n >> 24) & 0xFF).to_u8())
+    let o = worker_drain_in(over.view_of())
+    assert o.invalid && o.rest.len() == 0u64
+
+    let bad_body = sandbox_frame_encode_in(7u64, WorkerIn.Ping)
+    bad_body[5] = 0xFF
+    let m = worker_drain_in(bad_body.view_of())
+    assert m.invalid && m.frames.len() == 0u64 && m.rest.len() == 0u64
+}
+
+test "worker framing caps pending buffer" {
+    let huge = Vec.filled(WORKER_MAX_PENDING_BYTES + 1u64, 0u8)
+    let batch = worker_drain_in(huge.view_of())
+    assert batch.invalid
+    assert batch.frames.len() == 0u64
+    assert batch.rest.len() == 0u64
+}
+
+test "worker framing drains all complete out frames and scans partial" {
+    let a = sandbox_frame_encode_out(11u64, WorkerOut.Pong)
+    let b = sandbox_frame_encode_out(12u64, WorkerOut.Ready)
+    let empty: Vec<u8> = []
+    let buf = append_frame(append_frame(empty, a), b)
+    let batch = worker_drain_out(buf.view_of())
+    assert !batch.invalid
+    assert batch.frames.len() == 2u64
+    assert batch.rest.len() == 0u64
+    let last = batch.frames[1].clone()
+    assert last.0 == 12u64
+    match last.1 {
+        WorkerOut.Ready => assert true,
+        _ => assert false,
+    }
+    let scan = worker_frame_scan(buf[0..4])
+    match scan {
+        .Incomplete => assert true,
+        _ => assert false,
+    }
+}

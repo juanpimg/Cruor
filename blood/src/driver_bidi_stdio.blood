@@ -5,6 +5,9 @@ namespace cruor
 // dispatches it via `bidi_dispatch`, and writes non-empty JSON responses back
 // to stdout terminated with '\n'.
 
+// shortcut: 1 MiB NDJSON line cap, raise if larger input commands are needed.
+pub const BIDI_MAX_LINE_BYTES: u64 = 1024 * 1024
+
 fn bidi_find_byte(data: [u8], needle: u8, start: u64) -> u64 {
     let i = start
     while i < data.len() && data[i] != needle { i += 1 }
@@ -19,11 +22,73 @@ fn bidi_emit(line: str) needs { std.sys.Stdio } fails { std.sys.IoError } {
     }
 }
 
+/// Drains every complete newline-terminated line from `buf` in one pass,
+/// returning the incomplete tail in `rest` and flagging `overflow` when any
+/// line exceeds `max_line` bytes (which also bounds the pending buffer).
+pub struct BidiLineBatch {
+    pub lines: Vec<Vec<u8>>,
+    pub rest: Vec<u8>,
+    pub overflow: bool,
+}
+
+pub fn bidi_drain_lines_limited(buf: [u8], max_line: u64) -> BidiLineBatch {
+    let lines: Vec<Vec<u8>> = []
+    let overflow = false
+    let pos: u64 = 0u64
+    while pos < buf.len() {
+        let nl = bidi_find_byte(buf, 10u8, pos)
+        if nl >= buf.len() {
+            if buf.len() - pos > max_line {
+                overflow = true
+                pos = buf.len()
+            }
+            break
+        }
+        if nl - pos > max_line {
+            overflow = true
+            pos = buf.len()
+            break
+        }
+        let line: Vec<u8> = []
+        let j = pos
+        while j < nl {
+            line.push(buf[j])
+            j += 1u64
+        }
+        lines.push(line)
+        pos = nl + 1u64
+    }
+    let rest: Vec<u8> = []
+    if !overflow {
+        let k = pos
+        while k < buf.len() {
+            rest.push(buf[k])
+            k += 1u64
+        }
+    }
+    BidiLineBatch { lines, rest, overflow }
+}
+
+pub fn bidi_drain_lines(buf: [u8]) -> BidiLineBatch {
+    bidi_drain_lines_limited(buf, BIDI_MAX_LINE_BYTES)
+}
+
 fn bidi_handle_line(raw: str, mut state: BidiDriverState) needs { std.sys.Stdio } fails { std.sys.IoError } {
     if raw.trim().len() == 0 { return }
     match bidi_dispatch(raw, mut state) {
         .Some(resp) => bidi_emit(resp)?,
         .None => {},
+    }
+}
+
+fn bidi_handle_raw(raw: Vec<u8>, mut state: BidiDriverState) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let raw_opt: Option<str> = try { Option.Some(std.text.from_utf8_slice(raw.view_of())?) } catch { std.Malformed { .. } => Option.None }
+    match raw_opt {
+        .Some(s) => bidi_handle_line(s, mut state)?,
+        .None => {
+            let resp = bidi_err(Option.None, "invalid argument", "invalid utf-8")
+            bidi_emit(bidi_serialize_response(resp))?
+        },
     }
 }
 
@@ -33,36 +98,40 @@ pub fn bidi_serve_loop() -> u8
     fails { std.sys.IoError } {
     let state = BidiDriverState.new()
     let pending = std.bytes.Bytes.new()
+    let failed = false
     loop {
         let chunk = std.bytes.Bytes.new()
         let n = std.sys.Stdio.read_in(mut chunk)?
         if n == 0 { break }
         pending.push_bytes(chunk.view_of())
-        let view = pending.view_of()
-        let nl = bidi_find_byte(view, 10u8, 0)
-        if nl >= view.len() { continue }
-        let raw_opt: Option<str> = try { Option.Some(std.text.from_utf8_slice(view[0..nl])?) } catch { std.Malformed { .. } => Option.None }
-        match raw_opt {
-            .Some(s) => bidi_handle_line(s, mut state)?,
-            .None => {
-                let resp = bidi_err(Option.None, "invalid argument", "invalid utf-8")
-                bidi_emit(bidi_serialize_response(resp))?
-            }
+        let batch = bidi_drain_lines(pending.view_of())
+        let lines = batch.lines.clone()
+        let rest = batch.rest.clone()
+        let overflow = batch.overflow
+        pending = std.bytes.Bytes.from_vec(move rest)
+        let li: u64 = 0u64
+        while li < lines.len() {
+            bidi_handle_raw(lines[li].clone(), mut state)?
+            li += 1u64
         }
-        let rest = std.bytes.Bytes.new()
-        rest.push_bytes(view[nl + 1..view.len()])
-        pending = move rest
-    }
-    let tail = pending.view_of()
-    if tail.len() > 0 {
-        let tail_opt: Option<str> = try { Option.Some(std.text.from_utf8_slice(tail)?) } catch { std.Malformed { .. } => Option.None }
-        match tail_opt {
-            .Some(s) => bidi_handle_line(s, mut state)?,
-            .None => {
-                let resp = bidi_err(Option.None, "invalid argument", "invalid utf-8")
-                bidi_emit(bidi_serialize_response(resp))?
-            }
+        if overflow {
+            let resp = bidi_err(Option.None, "invalid argument", "line too long")
+            bidi_emit(bidi_serialize_response(resp))?
+            failed = true
+            break
         }
     }
-    0u8
+    if !failed {
+        let tail = pending.view_of()
+        if tail.len() > 0 {
+            let tail_vec: Vec<u8> = []
+            let ti: u64 = 0u64
+            while ti < tail.len() {
+                tail_vec.push(tail[ti])
+                ti += 1u64
+            }
+            bidi_handle_raw(tail_vec, mut state)?
+        }
+    }
+    if failed { 1u8 } else { 0u8 }
 }
