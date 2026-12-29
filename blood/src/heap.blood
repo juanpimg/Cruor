@@ -320,26 +320,70 @@ pub fn Interp.own_slot(ix: Interp, h: u64, k: str) -> Option<Prop> {
 
 // Own data value (getters are not invoked; accessors read as undefined).
 pub fn Interp.own_prop(ix: Interp, h: u64, k: str) -> Option<Value> {
-    match ix.own_slot(h, k) {
-        .Some(prop) => Option.Some(prop.value),
-        .None => Option.None,
+    let tag = ix.heap[h].tag
+    if tag == .Proxy {
+        match ix.heap[h].proxy_target {
+            .Some(t) => return ix.own_prop(t, k),
+            .None => return Option.None,
+        }
     }
+    if tag == .Array {
+        if k == "length" { return Option.Some(Value.Number(ix.heap[h].items.len().to_f64())) }
+        if parse_index(k) is .Some(idx) && idx < ix.heap[h].items.len() {
+            return Option.Some(ix.heap[h].items[idx].clone())
+        }
+    } else if tag == .Map && k == "size" {
+        return Option.Some(Value.Number((ix.heap[h].items.len() / 2).to_f64()))
+    } else if tag == .Set && k == "size" {
+        return Option.Some(Value.Number(ix.heap[h].items.len().to_f64()))
+    }
+    for i in 0..ix.heap[h].props.len() {
+        if ix.heap[h].props[i].key == k {
+            if ix.heap[h].props[i].getter.is_some() { return Option.Some(Value.Undefined) }
+            return Option.Some(ix.heap[h].props[i].value.clone())
+        }
+    }
+    Option.None
 }
 
 // Property read walking the prototype chain, invoking getters with the
-// original receiver as `this`.
+// original receiver as `this`. Scans slots directly without cloning Prop.
 pub fn Interp.lookup_prop(mut ix: Interp, start: u64, receiver: u64, k: str) -> Value fails { JsError } {
     let cur = start
     let depth: u64 = 0
     while depth < 64 {
-        match ix.own_slot(cur, k) {
-            .Some(prop) => {
-                match prop.getter.clone() {
-                    .Some(g) => return ix.call(g, Value.Obj(receiver), [])?,
-                    .None => return prop.value.clone(),
+        let tag = ix.heap[cur].tag
+        if tag == .Proxy {
+            match ix.own_slot(cur, k) {
+                .Some(prop) => {
+                    match prop.getter.clone() {
+                        .Some(g) => return ix.call(g, Value.Obj(receiver), [])?,
+                        .None => return prop.value.clone(),
+                    }
+                },
+                .None => {},
+            }
+        } else {
+            if tag == .Array {
+                if k == "length" { return Value.Number(ix.heap[cur].items.len().to_f64()) }
+                if parse_index(k) is .Some(idx) && idx < ix.heap[cur].items.len() {
+                    return ix.heap[cur].items[idx].clone()
                 }
-            },
-            .None => {},
+            } else if tag == .Map && k == "size" {
+                return Value.Number((ix.heap[cur].items.len() / 2).to_f64())
+            } else if tag == .Set && k == "size" {
+                return Value.Number(ix.heap[cur].items.len().to_f64())
+            }
+            let n = ix.heap[cur].props.len()
+            for i in 0..n {
+                if ix.heap[cur].props[i].key == k {
+                    let g = ix.heap[cur].props[i].getter.clone()
+                    if g is .Some(gg) {
+                        return ix.call(gg, Value.Obj(receiver), [])?
+                    }
+                    return ix.heap[cur].props[i].value.clone()
+                }
+            }
         }
         match ix.heap[cur].proto {
             .Some(parent) => cur = parent,
@@ -356,9 +400,28 @@ pub fn Interp.lookup_prop_data(ix: Interp, h: u64, k: str) -> Value {
     let cur = h
     let depth: u64 = 0
     while depth < 64 {
-        match ix.own_slot(cur, k) {
-            .Some(prop) => return prop.value,
-            .None => {},
+        let tag = ix.heap[cur].tag
+        if tag == .Proxy {
+            match ix.own_slot(cur, k) {
+                .Some(prop) => return prop.value,
+                .None => {},
+            }
+        } else {
+            if tag == .Array {
+                if k == "length" { return Value.Number(ix.heap[cur].items.len().to_f64()) }
+                if parse_index(k) is .Some(idx) && idx < ix.heap[cur].items.len() {
+                    return ix.heap[cur].items[idx].clone()
+                }
+            } else if tag == .Map && k == "size" {
+                return Value.Number((ix.heap[cur].items.len() / 2).to_f64())
+            } else if tag == .Set && k == "size" {
+                return Value.Number(ix.heap[cur].items.len().to_f64())
+            }
+            for i in 0..ix.heap[cur].props.len() {
+                if ix.heap[cur].props[i].key == k {
+                    return ix.heap[cur].props[i].value.clone()
+                }
+            }
         }
         match ix.heap[cur].proto {
             .Some(parent) => cur = parent,
@@ -370,16 +433,30 @@ pub fn Interp.lookup_prop_data(ix: Interp, h: u64, k: str) -> Value {
 }
 
 pub fn Interp.has_own_prop(ix: Interp, h: u64, k: str) -> bool {
-    ix.own_slot(h, k).is_some()
+    let tag = ix.heap[h].tag
+    if tag == .Proxy {
+        match ix.heap[h].proxy_target {
+            .Some(t) => return ix.has_own_prop(t, k),
+            .None => return false,
+        }
+    }
+    if tag == .Array {
+        if k == "length" { return true }
+        if parse_index(k) is .Some(idx) && idx < ix.heap[h].items.len() { return true }
+    } else if (tag == .Map || tag == .Set) && k == "size" {
+        return true
+    }
+    for i in 0..ix.heap[h].props.len() {
+        if ix.heap[h].props[i].key == k { return true }
+    }
+    false
 }
 
 pub fn Interp.has_prop(ix: Interp, h: u64, k: str) -> bool {
     let cur = h
     let depth: u64 = 0
     while depth < 64 {
-        if ix.own_slot(cur, k).is_some() {
-            return true
-        }
+        if ix.has_own_prop(cur, k) { return true }
         match ix.heap[cur].proto {
             .Some(parent) => cur = parent,
             .None => break,
