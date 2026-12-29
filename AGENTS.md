@@ -77,6 +77,7 @@ playbook: `docs/blood-port/PARALLEL-EXECUTION-PLAYBOOK.md`; soporte: `docs/SUPPO
     display (core + fonts) es el contrato de paint y raster.
     ui (core + css + display + fonts + layout + paint) es el framework de UI del shell (blood/src/ui, aún no creado).
     rune (core → webview → rune) era el shell temporal del árbol Rust (retirado).
+    worker (core + js + render + sandbox + ui) es la capa IPC/renderer (blood/src/worker_*.blood; worker_framing.blood pendiente).
 Prohibiciones clave:
 - `net` NUNCA importa `js` (usa providers).
 - `js` NUNCA importa `net`, `layout`, `paint` ni `render` (usa providers).
@@ -122,7 +123,7 @@ documenta nada; cada shortcut nuevo lleva un test que fija el límite observable
     tools/blood1 build -o out
     tools/check_sizes.sh ../blood/src
     python3 ../tools/check_docs_links.py
-    python3 ../tools/check_no_compile_gates.py   # gates puros Python; 44/44 activos, 17 históricos (#30)
+    python3 ../tools/check_no_compile_gates.py   # gates puros Python; 45/45 activos, 16 históricos (#30)
 Cero advertencias. Reporta cada comando con su código de salida. Nunca digas
 "verde" sin salida pegada. Desde `cd blood`, los scripts Python de la raíz del
 repo se invocan con `../tools/...` (no existen en `blood/tools/`).
@@ -160,7 +161,7 @@ caché/cookies/frames, usa los probes `--cache-probe` y `--frame-probe` de
 - Si el arreglo cruza capas, requiere PR de arquitectura y actualización del
   DAG (§3); no lo agrupes con otros cambios.
 - Con el disco justo, `python3 ../tools/check_no_compile_gates.py` ejecuta los
-  gates puros Python sin invocar `tools/blood1` (44/44 activos en verde; los 17
+  gates puros Python sin invocar `tools/blood1` (45/45 activos en verde; los 16
   gates históricos de Rust están excluidos en `HISTORICAL_GATES`, #30).
 
 ## 9. Recursos de Blood (todos los agentes)

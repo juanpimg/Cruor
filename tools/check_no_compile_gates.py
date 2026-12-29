@@ -37,7 +37,6 @@ BLOOD_VIEW = "@BLOOD_TOOL_VIEW@"
 # assert deleted Cargo.toml/crates/* files, the retired deslop/audit ledger, or
 # workflows from the Rust era. Documented here rather than deleting the tools.
 HISTORICAL_GATES: dict[str, str] = {
-    "check_arch": "Cargo.toml / crates/* DAG was replaced by blood/package.blood",
     "audit_coverage": "Rust audit ledger and tests/fixtures/render/OFL-OpenSans.txt were retired",
     "update_coverage": "Rust capability ledger (F1–F7 / X-*) is no longer generated",
     "deslop_doc": "deslop-please allowlist and doc were written for the Rust tree",
@@ -69,7 +68,6 @@ HISTORICAL_TEST_MODULES: dict[str, str] = {
     "test_audit_negative_matrix": "Rust negative-matrix workflow commands",
     "test_check_agent_index_refs": "Rust AGENT-INDEX.md counts",
     "test_check_agents_constraints": "Rust forbid(unsafe_code) rules in AGENTS.md",
-    "test_check_arch": "Cargo.toml / crates/* DAG",
     "test_check_changelog_version": "Cargo.toml version sync",
     "test_check_conformance_freshness": "Rust docs.yml gate freshness",
     "test_check_deslop_allowlist": "Rust deslop-please allowlist",
@@ -177,6 +175,7 @@ def build_blood_view(root: Path, dest: Path) -> Path:
 # carry unedited Rust-era paths such as `tools/check_sizes.sh`.
 GATES: tuple[tuple[str, tuple[str, ...]], ...] = (
     ("check_docs_links", (PY, "tools/check_docs_links.py")),
+    ("check_arch", (PY, "tools/check_arch.py")),
     ("check_sizes", ("bash", "blood/tools/check_sizes.sh", "blood/src")),
     ("native_hashes", (PY, "tools/check_native_hashes.py")),
     ("doc_tool_refs", (PY, "tools/check_doc_tool_refs.py", "--root", BLOOD_VIEW)),
