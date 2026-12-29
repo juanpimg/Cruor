@@ -39,6 +39,50 @@ pub fn nav_www_fallback_url(url: str) -> Option<str> {
     .Some("https://www.${host}${tail}".clone())
 }
 
+/// Symmetric TLS fallback: when `https://www.<host>/...` fails the TLS 1.3
+/// handshake (legacy www-only TLS 1.2 endpoint), try the apex host instead.
+pub fn nav_www_strip_fallback_url(url: str) -> Option<str> {
+    let u = url.trim().clone()
+    if !u.starts_with("https://") { return .None }
+    let rest = u[8..u.len()].clone()
+    let cut = rest.len()
+    for i in 0..rest.len() {
+        let b = rest.byte(i)
+        if b == 47u8 || b == 63u8 || b == 35u8 { cut = i; break }
+    }
+    let host = rest[0..cut].clone()
+    let low = cruor_css.to_ascii_lowercase(host.clone())
+    if !low.starts_with("www.") || low.len() <= 4u64 { return .None }
+    let stripped = host[4..host.len()].clone()
+    let tail = if cut < rest.len() { rest[cut..rest.len()].clone() } else { "".clone() }
+    .Some("https://${stripped}${tail}".clone())
+}
+
+/// Tries the existing apex->www TLS fallback, then www->apex, rebuilding
+/// cookies and stripping credentials on the host change (RFC 9110 §15.4).
+pub fn nav_tls_fallback_request(cur: http.ClientRequest, jar: CookieJar, now: u64, allow_private: bool) -> Option<http.ClientRequest> {
+    match nav_www_fallback_request(cur.clone(), jar.clone(), now, allow_private) {
+        .Some(r) => return .Some(r),
+        .None => {},
+    }
+    let www_url = match nav_www_strip_fallback_url(cur.url.clone()) {
+        .Some(u) => u,
+        .None => return .None,
+    }
+    let host = match (try http.parse_url(www_url.clone())) { .Ok(u) => u.host, .Err(_) => "" }
+    if !net_host_literal_policy(host, allow_private, allow_private) { return .None }
+    let target = http.ClientRequest {
+        method: cur.method,
+        url: www_url,
+        headers: cur.headers.clone(),
+        body: cur.body.clone(),
+        timeout: cur.timeout,
+        max_response_bytes: cur.max_response_bytes,
+    }
+    let (req, _) = CookieJar.headers_for_request(jar, target, now, true)
+    .Some(req)
+}
+
 /// True for well-known third-party ad/analytics hosts that stall initial page load.
 pub fn nav_is_tracker_host(url: str) -> bool {
     let low = cruor_css.to_ascii_lowercase(url.trim().clone())
