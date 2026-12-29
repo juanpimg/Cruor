@@ -31,6 +31,14 @@ pub struct InterpRun {
 // A script that keeps adding scripts cannot run forever.
 const MAX_SCRIPTS: u64 = 10000
 
+// External script execution budgets, consistent with the fetch budget in
+// nav_subresources.blood (SCRIPT_MAX_EACH_BYTES / SCRIPT_MAX_TOTAL_BYTES /
+// SCRIPT_MAX_EXTERNAL). Kept separate from the inline source-byte budget so a
+// small HTML page can still run its pre-fetched external scripts.
+pub const EXT_SCRIPT_MAX_EACH_BYTES: u64 = 262_144
+pub const EXT_SCRIPT_MAX_TOTAL_BYTES: u64 = 524_288
+pub const EXT_SCRIPT_MAX_COUNT: u64 = 8
+
 pub fn run_scripts(move d: cruor.Dom) -> ScriptRun {
     run_scripts_bounded(move d, MAX_SCRIPTS, std.u64.MAX)
 }
@@ -98,19 +106,42 @@ pub fn run_scripts_interp_with_externals(
     let errors: Vec<str> = []
     let executed: Vec<u64> = []
     let count = 0
-    let total_bytes = 0
+    let inline_bytes = 0
+    let external_bytes = 0
+    let external_count = 0
     while count < max_scripts {
         match next_script(ix.dom, executed) {
             .Some(id) => {
                 executed.push(id)
-                let src_opt: Option<str> = match cruor.Dom.attr(ix.dom, id, "src") {
+                let src_attr: Option<str> = cruor.Dom.attr(ix.dom, id, "src")
+                let is_external = match src_attr.clone() {
+                    .Some(_) => true,
+                    .None => false,
+                }
+                let src_opt: Option<str> = match src_attr {
                     .Some(raw_src) => lookup_external_script(external_sources.clone(), raw_src),
                     .None => .Some(node_text(ix.dom, id)),
                 }
                 match src_opt {
                     .Some(src) => {
-                        total_bytes += src.len()
-                        if total_bytes > max_source_bytes { break }
+                        let bytes = src.len()
+                        // An oversized script is skipped on its own; later
+                        // scripts still get their turn.
+                        if is_external {
+                            if bytes > EXT_SCRIPT_MAX_EACH_BYTES
+                                || external_bytes + bytes > EXT_SCRIPT_MAX_TOTAL_BYTES
+                                || external_count >= EXT_SCRIPT_MAX_COUNT {
+                                continue
+                            }
+                            external_bytes += bytes
+                            external_count += 1
+                        } else {
+                            if bytes > max_source_bytes
+                                || inline_bytes + bytes > max_source_bytes {
+                                continue
+                            }
+                            inline_bytes += bytes
+                        }
                         match ix.run_source(src) {
                             .Some(v) => {
                                 let text = ix.inspect(v)
