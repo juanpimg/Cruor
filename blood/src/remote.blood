@@ -239,3 +239,60 @@ pub fn materialize_remote(d: Dom, _base: str) -> u64 needs { std.sys.Fs, http.Cl
 pub fn materialize_remote_policy(d: Dom, _base: str, allow_private: bool) -> u64 needs { std.sys.Fs, http.Client } {
     materialize_remote_at_policy(d, "", 0, allow_private)
 }
+
+/// CSP-aware single-hop redirect loop for subresources (style/img): every
+/// Location target is checked against `directive` (style/img) and mixed
+/// content before following, so an allowed URL cannot redirect to a forbidden
+/// origin. Same egress and decoding policy as the wrapper above.
+pub fn fetch_remote_bytes_with_cookie_csp(
+    url: str, max_bytes: u64, cookie: str, allow_private: bool,
+    csp: Csp, page_url: str, directive: str,
+) -> Vec<u8> needs { http.Client } {
+    let empty: Vec<u8> = []
+    let cur = url.trim().clone()
+    let __host = match (try http.parse_url(cur.clone())) { .Ok(u) => u.host, .Err(_) => "" }
+    if !net_host_literal_policy(__host.clone(), allow_private, allow_private) { return empty }
+    loop (i: u32 = 0, target: str = cur.clone()) {
+        if i > REMOTE_MAX_REDIRECTS { break empty.clone() }
+        let base = http.ClientRequest.get(target.clone())
+            .with_timeout(remote_timeout())
+            .with_max_response_bytes(max_bytes)
+        let req = nav_with_header(base, "Cookie", cookie.clone())
+        let req = nav_with_header(req, "Accept-Encoding", http_accept_encoding())
+        let req = nav_with_header(req, "User-Agent", NAV_USER_AGENT)
+        let resp_opt: Option<http.ClientResponse> = try { .Some(http.Client.execute(req)?) } catch { _ => .None }
+        let resp = match resp_opt {
+            .Some(r) => r,
+            .None => break empty.clone(),
+        }
+        if http.is_redirect(resp.status) {
+            let locs = resp.headers.get_all("Location")
+            if locs.len() != 1u64 { break empty.clone() }
+            let loc = locs[0].trim().clone()
+            let next_opt: Option<str> = try {
+                let u = http.parse_url(target.clone())?
+                let n = http.resolve_location(u, loc.clone())?
+                .Some(http.url_text(n))
+            } catch { _ => .None }
+            let next_url = match next_opt {
+                .Some(n) => n,
+                .None => break empty.clone(),
+            }
+            if cookie_secure_from_url(target.clone()) && !cookie_secure_from_url(next_url.clone()) { break empty.clone() }
+            let host = match (try http.parse_url(next_url.clone())) { .Ok(u) => u.host, .Err(_) => "" }
+            if !net_host_literal_policy(host.clone(), allow_private, allow_private) { break empty.clone() }
+            if mixed_content_blocks(page_url.clone(), next_url.clone(), if directive == "style" { "style".clone() } else { "fetch".clone() }) { break empty.clone() }
+            if csp.policies.len() > 0 && !csp_allows(csp.clone(), directive.clone(), next_url.clone(), page_url.clone(), "".clone(), "".clone(), false) { break empty.clone() }
+            continue(i + 1u32, next_url)
+        }
+        if resp.status < 200 || resp.status >= 300 { break empty.clone() }
+        let raw = http.ClientResponse.bytes(resp.clone())
+        let ce = header_or_empty(resp.headers.clone(), "Content-Encoding")
+        let decoded_opt: Option<Vec<u8>> = try { .Some(http_decode_body(raw, ce)?) } catch { Bad { .. } => .None }
+        let decoded = match decoded_opt {
+            .Some(b) => b,
+            .None => empty.clone(),
+        }
+        break decoded
+    }
+}

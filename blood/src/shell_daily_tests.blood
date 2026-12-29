@@ -1,0 +1,140 @@
+namespace cruor
+
+// Pure tests for daily-driver shell logic: session restore, persistent history,
+// context menu, clipboard text, find fallback and new shortcuts.
+
+test "shell session round-trips tabs, active, zoom, theme and scroll" {
+    let sh = ShellState.new("https://a.test/x\ty".clone(), "A\tTitle\nLine".clone())
+    sh = ShellState.set_tab_scroll(move sh, 120)
+    sh = ShellState.new_tab(move sh, "https://b.test/".clone(), "B".clone())
+    sh = ShellState.zoom_in(move sh)
+    sh = ShellState.toggle_dark(move sh)
+    let raw = shell_session_serialize(sh.clone())
+    assert raw.starts_with("cruor-session-1")
+    let back = shell_session_parse(raw)
+    assert back.tabs.len() == 2u64 && back.active == 1u64
+    assert back.tabs[0].url == "https://a.test/x\ty"
+    assert back.tabs[0].title == "A\tTitle\nLine"
+    assert back.tabs[0].scroll == 120u64
+    assert back.tabs[1].url == "https://b.test/"
+    assert back.zoom > 1.0 && back.dark
+    assert shell_session_parse("bad".clone()).tabs.len() == 1u64
+    assert shell_session_parse("cruor-session-1\nactive\t9\n".clone()).tabs.len() == 1u64
+}
+
+test "shell session persists in data_dir and restores active tab" {
+    provide { std.sys.MemFs } {
+        let sh = ShellState.new("https://a.test/".clone(), "A".clone())
+        sh = ShellState.new_tab(move sh, "https://b.test/".clone(), "B".clone())
+        sh = ShellState.set_tab_scroll(move sh, 44)
+        assert shell_session_save("sdata".clone(), sh)
+        match shell_session_load("sdata".clone()) {
+            .Some(back) => {
+                assert back.tabs.len() == 2u64 && back.active == 1u64
+                assert ShellState.active_tab(back).url == "https://b.test/"
+                assert back.tabs[1].scroll == 44u64
+            }
+            .None => assert false,
+        }
+        assert shell_session_load("missing".clone()) is .None
+    }
+}
+
+test "shell history records newest first, deduplicates and persists" {
+    let v0: Vec<ShellVisit> = []
+    let v1 = shell_history_record(v0, "https://a.test/".clone(), "A".clone(), 10u64)
+    let v2 = shell_history_record(v1, "https://b.test/".clone(), "B".clone(), 20u64)
+    let v3 = shell_history_record(v2, "https://a.test/".clone(), "A2".clone(), 30u64)
+    assert v3.len() == 2u64 && v3[0].url == "https://a.test/" && v3[0].title == "A2"
+    assert v3[0].visited_at == 30u64 && v3[1].url == "https://b.test/"
+    assert shell_history_record(v3.clone(), "".clone(), "x".clone(), 40u64).len() == 2u64
+    let raw = shell_history_serialize(v3.clone())
+    let parsed = shell_history_parse(raw)
+    assert parsed.len() == 2u64 && parsed[0].url == "https://a.test/" && parsed[1].visited_at == 20u64
+    let many: Vec<ShellVisit> = []
+    for i in 0..SHELL_HISTORY_MAX + 10u64 {
+        many = shell_history_record(many, "https://e.test/${i}".clone(), "E".clone(), i)
+    }
+    assert many.len() == SHELL_HISTORY_MAX
+    provide { std.sys.MemFs } {
+        assert shell_history_save("hdata".clone(), v3)
+        let loaded = shell_history_load("hdata".clone())
+        assert loaded.len() == 2u64 && loaded[0].title == "A2"
+        assert shell_history_load("none".clone()).len() == 0u64
+    }
+}
+
+test "shell context menu opens, closes and lists daily actions" {
+    let s = State.empty()
+    s.shell = Option.Some(ShellState.new("https://a.test/".clone(), "A".clone()))
+    shell_open_context_menu(mut s, 12.0, 34.0)
+    let sh = match s.shell { .Some(v) => v, .None => ShellState.empty() }
+    assert sh.context_menu && sh.context_x == 12.0 && sh.context_y == 34.0
+    shell_close_context_menu(mut s)
+    assert !match s.shell { .Some(v) => v.context_menu, .None => true }
+    let actions = shell_context_actions()
+    assert actions.len() == 8u64
+    assert actions.contains("Copy") && actions.contains("Paste") && actions.contains("Reopen")
+}
+
+test "shell clipboard text strips controls and caps at 4096 bytes" {
+    assert shell_clipboard_text("a\r\nb\tc\x01".clone()) == "a  b c"
+    assert shell_clipboard_text("".clone()) == ""
+    let long = std.text.repeat("é", SHELL_CLIPBOARD_MAX)
+    let cut = shell_clipboard_text(long)
+    assert cut.len() <= SHELL_CLIPBOARD_MAX && cut.len() > 0u64
+    assert cut.len() % 2u64 == 0u64
+}
+
+test "shell new shortcuts Copy Paste Reload and F5 wiring" {
+    assert shell_command(test_key('c', true, false, false), false) is .Copy
+    assert shell_command(test_key('v', true, false, false), false) is .Paste
+    assert shell_command(test_key('r', true, true, false), false) is .Reload
+    let s = State.empty()
+    s.url = "https://a.test/".clone()
+    s.title = "A".clone()
+    s.shell = Option.Some(ShellState.new(s.url.clone(), s.title.clone()))
+    assert shell_run_command(mut s, .Reload)
+    assert s.pending is .Some(u) && u == "https://a.test/"
+    assert shell_run_command(mut s, .Copy)
+    let sh = match s.shell { .Some(v) => v, .None => ShellState.empty() }
+    assert sh.clipboard_copy
+    assert shell_run_command(mut s, .Paste)
+    let sh2 = match s.shell { .Some(v) => v, .None => ShellState.empty() }
+    assert sh2.clipboard_paste
+    let st = State.empty()
+    st.url = "https://a.test/".clone()
+    st.shell = Option.Some(ShellState.new(st.url.clone(), "A".clone()))
+    assert tab_handle_nav_key(mut st, ui.KeyIn.F { n: 5u8 }, ui.Mods {}, false)
+    assert st.pending is .Some(u) && u == "https://a.test/"
+    assert tab_handle_nav_key(mut st, ui.KeyIn.F { n: 10u8 }, ui.Mods { shift: true }, false)
+    assert match st.shell { .Some(v) => v.context_menu, .None => false }
+}
+
+test "shell find works from cached lines when no ScriptHost is present" {
+    let s = State.empty()
+    s.shell = Option.Some(ShellState.new("https://a.test/".clone(), "A".clone()))
+    shell_set_find_lines(mut s, ["Alpha beta".clone(), "alpha".clone()])
+    shell_set_find(mut s, "alpha".clone())
+    let sh = match s.shell { .Some(v) => v, .None => ShellState.empty() }
+    assert sh.find_matches.len() == 2u64 && sh.find_status == "1/2"
+    assert ShellState.active_find_text(sh) == "Alpha"
+}
+
+test "shell persist state saves session and history under data_dir" {
+    provide { std.sys.MemFs } {
+        let s = State.empty()
+        s.data_dir = "persist".clone()
+        s.url = "https://a.test/".clone()
+        s.title = "A".clone()
+        s.shell = Option.Some(ShellState.new(s.url.clone(), s.title.clone()))
+        shell_record_visit(mut s, s.url.clone(), s.title.clone(), 7u64)
+        shell_persist_state(s)
+        match shell_session_load("persist".clone()) {
+            .Some(sh) => assert sh.tabs.len() == 1u64 && sh.tabs[0].url == "https://a.test/",
+            .None => assert false,
+        }
+        let h = shell_history_load("persist".clone())
+        assert h.len() == 1u64 && h[0].visited_at == 7u64
+    }
+}

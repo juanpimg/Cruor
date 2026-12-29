@@ -1,0 +1,201 @@
+namespace cruor
+
+// Negative coverage: SameSite Strict/Lax/None on POST and cross-site redirects,
+// fetch credentials modes, mixed content after redirect, symlink escapes.
+
+fn neg_headers(pairs: Vec<(str, str)>) -> http.ClientHeaders {
+    let h = http.ClientHeaders.new()
+    for p in pairs { h.append(p.0.clone(), p.1.clone()) ?? () }
+    h
+}
+
+fn neg_cookie(req: http.ClientRequest) -> str {
+    match req.headers.get("Cookie") { .Some(v) => v.clone(), .None => "".clone() }
+}
+
+test "neg cookies: SameSite Strict/Lax/None in same-site vs cross-site POST" {
+    let cfg = http.ClientStubConfig.empty()
+        .with_route(http.StubRoute.text(http.Method.Post,
+            http.StubMatch.Url { url: "https://b.test/post".clone() }, 200, "<p>ok</p>"))
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, http.Client.Stub(move cfg), std.sys.Env.Empty } {
+        let jar = apply_set_cookie_headers(CookieJar.new(),
+            ["s=1; Path=/; SameSite=Strict".clone(),
+             "l=1; Path=/; SameSite=Lax".clone(),
+             "n=1; Path=/; SameSite=None; Secure".clone()],
+            "https://b.test/", 0)
+        // Same-site POST carries all three.
+        let s = State.empty()
+        s.url = "https://b.test/".clone()
+        s.page_url = "https://b.test/".clone()
+        s.jar = jar.clone()
+        s.pending_post = .Some(FormRequest { method: "POST".clone(), url: "https://b.test/post".clone(),
+            content_type: "application/x-www-form-urlencoded".clone(), body: "u=1".clone() })
+        assert flush_pending_post(mut s)
+        let sent = http.ClientStubCtrl.requests()
+        assert neg_cookie(sent[0].clone()) == "s=1; l=1; n=1"
+
+        // Cross-site POST with Strict/Lax only sends nothing.
+        let jar2 = apply_set_cookie_headers(CookieJar.new(),
+            ["s=1; Path=/; SameSite=Strict".clone(),
+             "l=1; Path=/; SameSite=Lax".clone()],
+            "https://b.test/", 0)
+        let s2 = State.empty()
+        s2.url = "https://a.test/".clone()
+        s2.page_url = "https://a.test/".clone()
+        s2.jar = jar2
+        s2.pending_post = .Some(FormRequest { method: "POST".clone(), url: "https://b.test/post".clone(),
+            content_type: "application/x-www-form-urlencoded".clone(), body: "u=1".clone() })
+        assert flush_pending_post(mut s2)
+        let sent2 = http.ClientStubCtrl.requests()
+        assert neg_cookie(sent2[1].clone()) == ""
+    }
+}
+
+test "neg cookies: cross-site redirect withholds Strict, same-site keeps it" {
+    let h0 = neg_headers([("Location", "https://b.test/final".clone())])
+    let cfg = http.ClientStubConfig.empty()
+        .with_route(http.StubRoute.ok(http.Method.Get,
+            http.StubMatch.Url { url: "https://b.test/start".clone() }, 302, h0.clone(), []))
+        .with_route(http.StubRoute.text(http.Method.Get,
+            http.StubMatch.Url { url: "https://b.test/final".clone() }, 200, "ok"))
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, http.Client.Stub(move cfg) } {
+        let jar = apply_set_cookie_headers(CookieJar.new(),
+            ["s=1; Path=/; SameSite=Strict".clone(),
+             "l=1; Path=/; SameSite=Lax".clone(),
+             "n=1; Path=/; SameSite=None; Secure".clone()],
+            "https://b.test/", 0)
+        let (_p, _j, _h) = fetch_page_cached_with_jar_context_policy(
+            "https://b.test/start".clone(), .None, 0, "".clone(), jar.clone(),
+            "https://a.test/".clone(), false)
+        let sent = http.ClientStubCtrl.requests()
+        assert sent.len() == 2u64
+        assert neg_cookie(sent[0].clone()) == "l=1; n=1"
+        assert neg_cookie(sent[1].clone()) == "l=1; n=1"
+    }
+    let h1 = neg_headers([("Location", "https://b.test/final".clone())])
+    let cfg2 = http.ClientStubConfig.empty()
+        .with_route(http.StubRoute.ok(http.Method.Get,
+            http.StubMatch.Url { url: "https://b.test/start".clone() }, 302, h1, []))
+        .with_route(http.StubRoute.text(http.Method.Get,
+            http.StubMatch.Url { url: "https://b.test/final".clone() }, 200, "ok"))
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, http.Client.Stub(move cfg2) } {
+        let jar = apply_set_cookie_headers(CookieJar.new(),
+            ["s=1; Path=/; SameSite=Strict".clone(),
+             "l=1; Path=/; SameSite=Lax".clone(),
+             "n=1; Path=/; SameSite=None; Secure".clone()],
+            "https://b.test/", 0)
+        let (_p, _j, _h) = fetch_page_cached_with_jar_context_policy(
+            "https://b.test/start".clone(), .None, 0, "".clone(), jar,
+            "https://b.test/page".clone(), false)
+        let sent = http.ClientStubCtrl.requests()
+        assert neg_cookie(sent[0].clone()) == "s=1; l=1; n=1"
+        assert neg_cookie(sent[1].clone()) == "s=1; l=1; n=1"
+    }
+}
+
+test "neg fetch credentials: same-origin cross-origin withholds, include needs CORS credentials" {
+    let cfg = http.ClientStubConfig.empty()
+        .with_route(http.StubRoute.ok(http.Method.Get,
+            http.StubMatch.Url { url: "https://api.test/pub".clone() }, 200,
+            neg_headers([("Access-Control-Allow-Origin", "*".clone())]), std.bytes.of_str("PUB")))
+        .with_route(http.StubRoute.ok(http.Method.Get,
+            http.StubMatch.Url { url: "https://api.test/priv".clone() }, 200,
+            neg_headers([("Access-Control-Allow-Origin", "*".clone())]), std.bytes.of_str("PRIV")))
+    provide { std.sys.MemFs, http.Client.Stub(move cfg) } {
+        let jar = apply_set_cookie_headers(CookieJar.new(),
+            ["n=1; Path=/; SameSite=None; Secure".clone()], "https://api.test/", 0)
+        // same-origin mode cross-origin: no cookie, wildcard CORS allows.
+        let html = "<html><body><div id='out'></div><script>fetch('https://api.test/pub').then(function (r) { return r.text(); }).then(function (t) { document.getElementById('out').textContent = t; });</script></body></html>"
+        let sh = ScriptHost.from_html(html, 0u64)
+        let s = State.empty()
+        s.page_url = "https://app.test/index.html".clone()
+        s.url = "https://app.test/index.html".clone()
+        s.jar = jar.clone()
+        s.script_host = .Some(sh)
+        tick_live_fetches(mut s, true)
+        let sent = http.ClientStubCtrl.requests()
+        assert neg_cookie(sent[0].clone()) == ""
+        match s.script_host.clone() {
+            .Some(host) => assert w5_text_of_id(host.ix.dom, "out") == "PUB",
+            .None => assert false,
+        }
+        // include mode with wildcard ACAO must be rejected by CORS even though cookie sent.
+        let html2 = "<html><body><div id='out'></div><script>fetch('https://api.test/priv', { credentials: 'include' }).then(function (r) { return r.text(); }).then(function (t) { document.getElementById('out').textContent = t; }, function (e) { document.getElementById('out').textContent = 'ERR:' + e.message; });</script></body></html>"
+        let sh2 = ScriptHost.from_html(html2, 0u64)
+        let s2 = State.empty()
+        s2.page_url = "https://app.test/index.html".clone()
+        s2.url = "https://app.test/index.html".clone()
+        s2.jar = jar
+        s2.script_host = .Some(sh2)
+        tick_live_fetches(mut s2, true)
+        let sent2 = http.ClientStubCtrl.requests()
+        assert neg_cookie(sent2[1].clone()) == "n=1"
+        match s2.script_host.clone() {
+            .Some(host) => assert w5_text_of_id(host.ix.dom, "out").contains("CORS"),
+            .None => assert false,
+        }
+    }
+}
+
+test "neg mixed content: redirect to http is blocked for fetch, script and style" {
+    let cfg = http.ClientStubConfig.empty()
+        .with_route(http.StubRoute.ok(http.Method.Get,
+            http.StubMatch.Url { url: "https://allowed.test/r".clone() }, 302,
+            neg_headers([("Location", "http://insecure.test/x".clone())]), []))
+        .with_route(http.StubRoute.text(http.Method.Get,
+            http.StubMatch.Url { url: "http://insecure.test/x".clone() }, 200, "LEAK"))
+    provide { std.sys.MemFs, http.Client.Stub(move cfg) } {
+        let html = "<html><body><div id='out'>wait</div><script>fetch('https://allowed.test/r').then(function (r) { return r.text(); }).then(function (t) { document.getElementById('out').textContent = t; }, function (e) { document.getElementById('out').textContent = 'ERR:' + e.message; });</script></body></html>"
+        let sh = ScriptHost.from_html(html, 0u64)
+        let s = State.empty()
+        s.page_url = "https://app.test/index.html".clone()
+        s.url = "https://app.test/index.html".clone()
+        s.script_host = .Some(sh)
+        tick_live_fetches(mut s, true)
+        match s.script_host.clone() {
+            .Some(host) => assert w5_text_of_id(host.ix.dom, "out").contains("ERR"),
+            .None => assert false,
+        }
+        assert http.ClientStubCtrl.request_count() == 1u64
+    }
+    let cfg2 = http.ClientStubConfig.empty()
+        .with_route(http.StubRoute.ok(http.Method.Get,
+            http.StubMatch.Url { url: "https://allowed.test/s.js".clone() }, 302,
+            neg_headers([("Location", "http://insecure.test/s.js".clone())]), []))
+        .with_route(http.StubRoute.text(http.Method.Get,
+            http.StubMatch.Url { url: "http://insecure.test/s.js".clone() }, 200, "window.EVIL=1;"))
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, http.Client.Stub(move cfg2) } {
+        let d = parse("<html><head><script src='https://allowed.test/s.js'></script></head></html>")
+        let scripts = fetch_external_scripts_budgeted(d, "https://site.test/page.html".clone(), true)
+        assert scripts.len() == 0u64
+        assert http.ClientStubCtrl.request_count() == 1u64
+    }
+    let cfg3 = http.ClientStubConfig.empty()
+        .with_route(http.StubRoute.ok(http.Method.Get,
+            http.StubMatch.Url { url: "https://allowed.test/a.css".clone() }, 302,
+            neg_headers([("Location", "http://insecure.test/a.css".clone())]), []))
+        .with_route(http.StubRoute.text(http.Method.Get,
+            http.StubMatch.Url { url: "http://insecure.test/a.css".clone() }, 200, "p{color:red}"))
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, http.Client.Stub(move cfg3) } {
+        let d = parse("<html><head><link rel='stylesheet' href='https://allowed.test/a.css'></head></html>")
+        let saved = materialize_page_remote_budgeted_policy(d, "https://site.test/page.html".clone(), "".clone(),
+            ".cruor-nav-cache/negmixed".clone(), CookieJar.new(), 0, true)
+        assert saved == 0u64
+        assert http.ClientStubCtrl.request_count() == 1u64
+    }
+}
+
+test "neg symlink: file and directory symlinks cannot escape document root" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("site".clone())?
+        std.sys.Fs.make_dir_all("outside".clone())?
+        std.sys.Fs.write("site/ok.txt", std.bytes.of_str("OK"))?
+        std.sys.Fs.write("outside/secret.txt", std.bytes.of_str("SECRET"))?
+        std.sys.Fs.symlink("../outside/secret.txt".clone(), "site/filelink.txt".clone())?
+        std.sys.Fs.symlink("../outside".clone(), "site/dirlink".clone())?
+        std.sys.Fs.symlink("ok.txt".clone(), "site/alias.txt".clone())?
+        assert load_text("site".clone(), "filelink.txt".clone()) == ""
+        assert load_text("site".clone(), "dirlink/secret.txt".clone()) == ""
+        assert load_text("site".clone(), "alias.txt".clone()) == "OK"
+    }
+}

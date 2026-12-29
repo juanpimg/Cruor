@@ -1,0 +1,157 @@
+namespace cruor
+
+// CSP3 edge cases: strongest hashes/policies, 'none', inline/on*/eval,
+// img-src CSS backgrounds and redirects from allowed to forbidden origins.
+
+fn cspt_headers(pairs: Vec<(str, str)>) -> http.ClientHeaders {
+    let h = http.ClientHeaders.new()
+    for p in pairs { h.append(p.0.clone(), p.1.clone()) ?? () }
+    h
+}
+
+fn cspt_pixel(c: Canvas, x: u64, y: u64) -> (u8, u8, u8) {
+    let px = Canvas.view(c)
+    let i = (y * Canvas.width(c) + x) * 4
+    (px[i], px[i + 1], px[i + 2])
+}
+
+test "csp: multiple policies intersect and header+meta both apply" {
+    let d = parse("<html><head><meta http-equiv='Content-Security-Policy' content=\"script-src 'none'\"></head><body></body></html>")
+    let both = csp_from_header_and_dom("script-src https://allowed.test".clone(), d)
+    assert !csp_allows(both.clone(), "script".clone(), "https://allowed.test/a.js".clone(), "https://site.test/".clone(), "".clone(), "".clone(), false)
+    assert !csp_allows(both, "script".clone(), "https://other.test/a.js".clone(), "https://site.test/".clone(), "".clone(), "".clone(), false)
+
+    let d2 = parse("<html><head><meta http-equiv='Content-Security-Policy' content=\"script-src https://allowed.test\"></head><body></body></html>")
+    let ok = csp_from_header_and_dom("script-src https://allowed.test".clone(), d2)
+    assert csp_allows(ok.clone(), "script".clone(), "https://allowed.test/a.js".clone(), "https://site.test/".clone(), "".clone(), "".clone(), false)
+    assert !csp_allows(ok, "script".clone(), "https://other.test/a.js".clone(), "https://site.test/".clone(), "".clone(), "".clone(), false)
+
+    let html = "<html><body><div id='x'>wait</div><script>document.getElementById('x').textContent='pwn';</script></body></html>"
+    provide { std.sys.MemFs } {
+        let (_r, sh) = render_document_hosted_with_externals_csp(html.clone(), 200, "".clone(), 0, [], "script-src 'none'".clone(), "https://site.test/".clone())
+        assert w5_text_of_id(sh.ix.dom, "x") == "wait"
+    }
+}
+
+test "csp: none blocks script/img/connect; inline needs unsafe-inline; on* blocked" {
+    let html = "<html><head><meta http-equiv='Content-Security-Policy' content=\"script-src 'unsafe-inline'\"></head><body><button id='b' onclick=\"document.getElementById('x').textContent='clicked'\">b</button><div id='x'>wait</div></body></html>"
+    let d = parse(html)
+    let csp_no = csp_from_header_and_dom("script-src 'none'".clone(), d.clone())
+    let d_no = csp_filter_dom(move d, csp_no, "https://site.test/".clone())
+    let btn = 0
+    for i in 0..d_no.len() {
+        if d_no.kind(i) == .Element && d_no.tag(i) == "button" { btn = i }
+    }
+    assert d_no.attr(btn, "onclick") is Option.None
+
+    let d2 = parse("<html><body><button id='b' onclick=\"x()\">b</button></body></html>")
+    let csp_yes = csp_from_header_and_dom("script-src 'unsafe-inline'".clone(), d2.clone())
+    let d_yes = csp_filter_dom(move d2, csp_yes, "https://site.test/".clone())
+    let btn2 = 0
+    for i in 0..d_yes.len() {
+        if d_yes.kind(i) == .Element && d_yes.tag(i) == "button" { btn2 = i }
+    }
+    assert d_yes.attr(btn2, "onclick") is Option.Some { .. }
+
+    // Inline script allowed only with unsafe-inline.
+    let h_ok = "<html><head><meta http-equiv='Content-Security-Policy' content=\"script-src 'unsafe-inline'\"></head><body><div id='x'>wait</div><script>document.getElementById('x').textContent='ok';</script></body></html>"
+    let sh_ok = ScriptHost.from_html(h_ok, 0u64)
+    assert w5_text_of_id(sh_ok.ix.dom, "x") == "ok"
+    let h_no = "<html><head><meta http-equiv='Content-Security-Policy' content=\"script-src 'none'\"></head><body><div id='x'>wait</div><script>document.getElementById('x').textContent='pwn';</script></body></html>"
+    let sh_no = ScriptHost.from_html(h_no, 0u64)
+    assert w5_text_of_id(sh_no.ix.dom, "x") == "wait"
+}
+
+test "csp: eval and new Function blocked without unsafe-eval" {
+    let code = "try { eval('1+1'); document.getElementById('x').textContent='EVAL_OK'; } catch (e) { document.getElementById('x').textContent=e.name; } try { new Function('return 1')(); document.getElementById('y').textContent='FN_OK'; } catch (e) { document.getElementById('y').textContent=e.name; }"
+    let h = "<html><head><meta http-equiv='Content-Security-Policy' content=\"script-src 'unsafe-inline'\"></head><body><div id='x'>wait</div><div id='y'>wait</div><script>${code}</script></body></html>"
+    let sh = ScriptHost.from_html(h, 0u64)
+    assert w5_text_of_id(sh.ix.dom, "x") == "EvalError"
+    assert w5_text_of_id(sh.ix.dom, "y") == "EvalError"
+
+    let h2 = "<html><head><meta http-equiv='Content-Security-Policy' content=\"script-src 'unsafe-inline' 'unsafe-eval'\"></head><body><div id='x'>wait</div><script>document.getElementById('x').textContent=String(eval('1+1'));</script></body></html>"
+    let sh2 = ScriptHost.from_html(h2, 0u64)
+    assert w5_text_of_id(sh2.ix.dom, "x") == "2"
+}
+
+test "csp: img-src covers CSS background images" {
+    let d = parse("<html><body></body></html>")
+    let csp_deny = csp_from_header_and_dom("img-src https://img.test".clone(), d.clone())
+    let filtered = csp_filter_css("body { background: url(https://evil.test/bg.png) }".clone(), csp_deny.clone(), "https://site.test/".clone())
+    assert !filtered.contains("evil.test")
+    assert filtered.contains("none")
+    let csp_allow = csp_from_header_and_dom("img-src https://evil.test".clone(), d)
+    let kept = csp_filter_css("body { background: url(https://evil.test/bg.png) }".clone(), csp_allow, "https://site.test/".clone())
+    assert kept.contains("https://evil.test/bg.png")
+
+    let css_ok = csp_filter_css("body{background:url(\"data:image/png;base64,AAAA\")}".clone(), csp_from_header_and_dom("img-src data:".clone(), parse("<html></html>")), "https://site.test/".clone())
+    assert css_ok.contains("data:image/png")
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("site".clone())?
+        let src = Canvas.new(2, 2)
+        src.fill_rect(0, 0, 2, 2, Color.hex(0xFF0000))
+        std.sys.Fs.write("site/bg.png", encode_png(2, 2, src.view()))?
+        let blocked_html = "<html><head><meta http-equiv='Content-Security-Policy' content=\"img-src 'none'\"><style>body{background:url(bg.png)}</style></head><body><p>x</p></body></html>"
+        let d1 = parse(blocked_html)
+        let body1 = 0
+        for i in 0..d1.len() { if d1.kind(i) == .Element && d1.tag(i) == "body" { body1 = i } }
+        let r1 = load_images_vp(d1, "site".clone(), Viewport.new(50, 50))
+        assert !r1.has_bg_image(body1)
+        let allowed_html = "<html><head><meta http-equiv='Content-Security-Policy' content=\"img-src *\"><style>body{background:url(bg.png)}</style></head><body><p>x</p></body></html>"
+        let d2 = parse(allowed_html)
+        let body2 = 0
+        for i in 0..d2.len() { if d2.kind(i) == .Element && d2.tag(i) == "body" { body2 = i } }
+        let r2 = load_images_vp(d2, "site".clone(), Viewport.new(50, 50))
+        assert r2.has_bg_image(body2)
+    }
+}
+
+test "csp: redirect from allowed to forbidden origin is blocked" {
+    let redir = cspt_headers([("Location", "https://evil.test/s.js".clone())])
+    let cfg = http.ClientStubConfig.empty()
+        .with_route(http.StubRoute.ok(http.Method.Get,
+            http.StubMatch.Url { url: "https://allowed.test/s.js".clone() }, 302, redir.clone(), []))
+        .with_route(http.StubRoute.text(http.Method.Get,
+            http.StubMatch.Url { url: "https://evil.test/s.js".clone() }, 200, "window.EVIL=1;"))
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, http.Client.Stub(move cfg) } {
+        let d = parse("<html><head><script src='https://allowed.test/s.js'></script></head></html>")
+        let scripts = fetch_external_scripts_budgeted(d, "https://site.test/page.html".clone(), true, "script-src https://allowed.test".clone())
+        assert scripts.len() == 0u64
+        assert http.ClientStubCtrl.request_count() == 1u64
+    }
+
+    let redir2 = cspt_headers([("Location", "https://evil.test/r".clone())])
+    let cfg2 = http.ClientStubConfig.empty()
+        .with_route(http.StubRoute.ok(http.Method.Get,
+            http.StubMatch.Url { url: "https://allowed.test/r".clone() }, 302, redir2, []))
+        .with_route(http.StubRoute.text(http.Method.Get,
+            http.StubMatch.Url { url: "https://evil.test/r".clone() }, 200, "LEAK"))
+    provide { std.sys.MemFs, http.Client.Stub(move cfg2) } {
+        let html = "<html><body><div id='out'>wait</div><script>fetch('https://allowed.test/r').then(function (r) { return r.text(); }).then(function (t) { document.getElementById('out').textContent = t; }, function (e) { document.getElementById('out').textContent = 'ERR:' + e.message; });</script></body></html>"
+        let mut_sh = ScriptHost.from_html(html, 0u64)
+        mut_sh.csp = "connect-src https://allowed.test".clone()
+        let s = State.empty()
+        s.page_url = "https://app.test/index.html".clone()
+        s.url = "https://app.test/index.html".clone()
+        s.script_host = .Some(mut_sh)
+        tick_live_fetches(mut s, true)
+        match s.script_host.clone() {
+            .Some(host) => assert w5_text_of_id(host.ix.dom, "out").contains("ERR"),
+            .None => assert false,
+        }
+        assert http.ClientStubCtrl.request_count() == 1u64
+    }
+
+    let redir3 = cspt_headers([("Location", "https://evil.test/a.css".clone())])
+    let cfg3 = http.ClientStubConfig.empty()
+        .with_route(http.StubRoute.ok(http.Method.Get,
+            http.StubMatch.Url { url: "https://allowed.test/a.css".clone() }, 302, redir3, []))
+        .with_route(http.StubRoute.text(http.Method.Get,
+            http.StubMatch.Url { url: "https://evil.test/a.css".clone() }, 200, "p{color:red}"))
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, http.Client.Stub(move cfg3) } {
+        let d = parse("<html><head><link rel='stylesheet' href='https://allowed.test/a.css'></head></html>")
+        let saved = materialize_page_remote_budgeted_policy(d, "https://site.test/page.html".clone(), "".clone(), ".cruor-nav-cache/cspredir".clone(), CookieJar.new(), 0, true, "style-src https://allowed.test".clone())
+        assert saved == 0u64
+        assert http.ClientStubCtrl.request_count() == 1u64
+    }
+}

@@ -1,0 +1,128 @@
+namespace cruor
+
+// Parent-side security policy helpers for resources served to the isolated
+// child: SameSite cookies, mixed content, SRI, CSP (including redirects), IP
+// validation and symlink-safe local reads. Shared by ui_isolation_res and
+// ui_load so the isolated path cannot bypass the normal browser policies.
+
+pub fn iso_kind_directive(kind: u32) -> str {
+    if kind == ISO_KIND_SCRIPT { "script".clone() }
+    else if kind == ISO_KIND_IMAGE { "img".clone() }
+    else { "style".clone() }
+}
+
+pub fn iso_kind_mixed(kind: u32) -> str {
+    if kind == ISO_KIND_SCRIPT { "script".clone() }
+    else if kind == ISO_KIND_IMAGE { "image".clone() }
+    else { "style".clone() }
+}
+
+pub fn iso_ip_policy_ok(url: str, allow_private: bool) -> bool {
+    let host = match (try http.parse_url(url.trim().clone())) { .Ok(u) => u.host, .Err(_) => return false }
+    if host.len() == 0 { return false }
+    net_host_literal_policy(host, allow_private, allow_private)
+}
+
+pub fn iso_resource_cookie_header(jar: CookieJar, resolved: str, page_url: str, now: u64) -> str {
+    cookie_header_for_request(jar, resolved, page_url, "GET".clone(), now, false)
+}
+
+pub fn iso_csp_allows_resource(kind: u32, resolved: str, page_url: str, csp: Csp, nonce: str) -> bool {
+    csp_allows(csp, iso_kind_directive(kind), resolved, page_url, nonce, "".clone(), false)
+}
+
+pub fn iso_resource_allowed(kind: u32, resolved: str, page_url: str, csp: Csp, nonce: str, allow_private: bool) -> bool {
+    if mixed_content_blocks(page_url.clone(), resolved.clone(), iso_kind_mixed(kind)) { return false }
+    if !iso_ip_policy_ok(resolved.clone(), allow_private) { return false }
+    iso_csp_allows_resource(kind, resolved, page_url, csp, nonce)
+}
+
+pub fn iso_sri_allows(integrity: str, body: Vec<u8>) -> bool {
+    sri_verify(integrity, body.view_of())
+}
+
+pub fn iso_local_read(base_dir: str, path: str, max_bytes: u64) -> Vec<u8> needs { std.sys.Fs } {
+    local_read_bytes(base_dir, path, max_bytes)
+}
+
+/// Collects `(resolved_url, integrity, nonce)` for script/stylesheet/img
+/// elements so the parent can enforce SRI and nonce-based CSP for requests
+/// coming from the isolated child (which only sends kind/context/url).
+pub fn iso_resource_meta_from_dom(d: Dom, page_url: str) -> Vec<(str, str, str)> {
+    let out: Vec<(str, str, str)> = []
+    for i in 0..d.len() {
+        if d.kind(i) != .Element { continue }
+        let tag = std.text.ascii_lower_str(d.tag(i))
+        let raw = if tag == "script" {
+            (d.attr(i, "src") ?? "").trim().clone()
+        } else if tag == "link" {
+            let rel = std.text.ascii_lower_str(d.attr(i, "rel") ?? "");
+            let is_sheet = rel.contains("stylesheet") && !rel.contains("alternate")
+            if !is_sheet { continue }
+            (d.attr(i, "href") ?? "").trim().clone()
+        } else if tag == "img" {
+            (d.attr(i, "src") ?? "").trim().clone()
+        } else {
+            continue
+        }
+        if raw.len() == 0 { continue }
+        let resolved = if is_navigable_url(page_url.clone()) {
+            match resolve_nav_strict(page_url.clone(), raw.clone()) {
+                .Some(u) => u,
+                .None => raw.clone(),
+            }
+        } else { raw.clone() }
+        let integrity = (d.attr(i, "integrity") ?? "").trim().clone()
+        let nonce = (d.attr(i, "nonce") ?? "").trim().clone()
+        out.push((resolved, integrity, nonce))
+    }
+    out
+}
+
+pub fn iso_lookup_meta(meta: Vec<(str, str, str)>, url: str) -> (str, str) {
+    for m in meta {
+        if m.0 == url { return (m.1.clone(), m.2.clone()) }
+    }
+    ("".clone(), "".clone())
+}
+
+pub fn iso_combined_csp(header: str, html: str) -> str {
+    let csp = csp_from_header_and_dom(header, parse(html))
+    let out = ""
+    for p in csp.policies {
+        if out.len() > 0 { out.push(", ") }
+        out.push(p.clone())
+    }
+    out
+}
+
+fn iso_escape_attr(s: str) -> str {
+    let out = ""
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b == 34 { out.push("&quot;") }
+        else { out.push_byte(b) }
+    }
+    out
+}
+
+/// Injects a meta Content-Security-Policy into the document sent to the child
+/// so inline scripts, event handlers, eval and CSS backgrounds are enforced
+/// there as well as on the parent-served network resources.
+pub fn csp_inject_meta(html: str, header: str) -> str {
+    let h = header.trim().clone()
+    if h.len() == 0 { return html.clone() }
+    let meta = "<meta http-equiv=\"Content-Security-Policy\" content=\"${iso_escape_attr(h)}\">"
+    let low = std.text.ascii_lower_str(html.clone())
+    let head_pos: u64 = low.find("<head") ?? low.len()
+    if head_pos < low.len() {
+        let gt: u64 = low.find_from(">", head_pos) ?? low.len()
+        if gt < low.len() {
+            let out = html[0..gt + 1].clone()
+            out.push(meta)
+            out.push(html[gt + 1..html.len()].clone())
+            return out
+        }
+    }
+    "${meta}${html}".clone()
+}

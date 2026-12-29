@@ -178,11 +178,81 @@ test "hostile child: parent fetch uses its own origin and enforces CORS" {
         .with_route(http.StubRoute.ok(http.Method.Get, http.StubMatch.Url { url: "https://evil.test/x".clone() }, 200u16, http.ClientHeaders.new(), std.bytes.of_str("NO")))
     provide { http.Client.Stub(move cfg) } {
         let jar = CookieJar.new()
-        let same = iso_parent_fetch("https://app.test/page".clone(), jar.clone(), 0u64, false, [], "https://app.test/api".clone(), "GET".clone(), [], [], "same-origin".clone())
+        let (same, _) = iso_parent_fetch("https://app.test/page".clone(), jar.clone(), 0u64, false, [], "https://app.test/api".clone(), "GET".clone(), [], [], "same-origin".clone(), csp_empty())
         assert same.ok && same.status == 200u16 && (std.text.from_utf8(same.body) ?? "") == "OK"
-        let cross = iso_parent_fetch("https://app.test/page".clone(), jar.clone(), 0u64, false, [], "https://evil.test/x".clone(), "GET".clone(), [], [], "same-origin".clone())
+        let (cross, _) = iso_parent_fetch("https://app.test/page".clone(), jar.clone(), 0u64, false, [], "https://evil.test/x".clone(), "GET".clone(), [], [], "same-origin".clone(), csp_empty())
         assert !cross.ok && cross.error.contains("CORS")
-        let bad_method = iso_parent_fetch("https://app.test/page".clone(), jar, 0u64, false, [], "https://app.test/api".clone(), "TRACE".clone(), [], [], "same-origin".clone())
+        let (bad_method, _) = iso_parent_fetch("https://app.test/page".clone(), jar, 0u64, false, [], "https://app.test/api".clone(), "TRACE".clone(), [], [], "same-origin".clone(), csp_empty())
         assert !bad_method.ok
+    }
+}
+
+fn isot_hdrs(pairs: Vec<(str, str)>) -> http.ClientHeaders {
+    let h = http.ClientHeaders.new()
+    for p in pairs { h.append(p.0.clone(), p.1.clone()) ?? () }
+    h
+}
+
+fn isot_req_cookie(req: http.ClientRequest) -> str {
+    match req.headers.get("Cookie") {
+        .Some(v) => v.clone(),
+        .None => "".clone(),
+    }
+}
+
+test "hostile child: fetch enforces mixed content, CSP connect-src and IP policy" {
+    let cfg = http.ClientStubConfig.empty()
+        .with_route(http.StubRoute.ok(http.Method.Get, http.StubMatch.Url { url: "http://127.0.0.1/ok".clone() }, 200u16, http.ClientHeaders.new(), std.bytes.of_str("OK")))
+    provide { http.Client.Stub(move cfg) } {
+        let jar = CookieJar.new()
+        let (mixed, _) = iso_parent_fetch("https://app.test/page".clone(), jar.clone(), 0u64, false, [], "http://app.test/x".clone(), "GET".clone(), [], [], "same-origin".clone(), csp_empty())
+        assert !mixed.ok && mixed.error.contains("Mixed Content")
+        let csp = csp_from_header_and_dom("connect-src 'self'".clone(), parse(""))
+        let (blocked, _) = iso_parent_fetch("https://app.test/page".clone(), jar.clone(), 0u64, false, [], "https://api.test/x".clone(), "GET".clone(), [], [], "same-origin".clone(), csp)
+        assert !blocked.ok && blocked.error.contains("CSP")
+        let (private_blocked, _) = iso_parent_fetch("http://app.test/page".clone(), jar.clone(), 0u64, false, [], "http://127.0.0.1/ok".clone(), "GET".clone(), [], [], "same-origin".clone(), csp_empty())
+        assert !private_blocked.ok && private_blocked.error.contains("Private")
+        let (private_ok, _) = iso_parent_fetch("http://app.test/page".clone(), jar.clone(), 0u64, true, [], "http://127.0.0.1/ok".clone(), "GET".clone(), [], [], "same-origin".clone(), csp_empty())
+        assert !private_ok.error.contains("Private")
+        let (meta_blocked, _) = iso_parent_fetch("http://app.test/page".clone(), jar, 0u64, true, [], "http://169.254.169.254/latest".clone(), "GET".clone(), [], [], "same-origin".clone(), csp_empty())
+        assert !meta_blocked.ok
+    }
+}
+
+test "hostile child: fetch credentials, Set-Cookie and HttpOnly isolation" {
+    let set_hdrs = isot_hdrs([
+        ("Set-Cookie", "sid=secret; Path=/; HttpOnly".clone()),
+        ("Content-Type", "text/plain".clone()),
+    ])
+    let cfg = http.ClientStubConfig.empty()
+        .with_route(http.StubRoute.ok(http.Method.Get, http.StubMatch.Url { url: "https://app.test/set".clone() }, 200u16, set_hdrs, std.bytes.of_str("set")))
+        .with_route(http.StubRoute.ok(http.Method.Get, http.StubMatch.Url { url: "https://app.test/check".clone() }, 200u16, http.ClientHeaders.new(), std.bytes.of_str("ok")))
+    provide { http.Client.Stub(move cfg) } {
+        let (first, jar1) = iso_parent_fetch("https://app.test/page".clone(), CookieJar.new(), 0u64, false, [], "https://app.test/set".clone(), "GET".clone(), [], [], "same-origin".clone(), csp_empty())
+        assert first.ok
+        assert !first.headers_json.contains("sid") && !first.headers_json.contains("set-cookie")
+        let has_sid = false
+        for c in jar1.cookies { if c.name == "sid" && c.value == "secret" { has_sid = true } }
+        assert has_sid
+        let (_, _) = iso_parent_fetch("https://app.test/page".clone(), jar1.clone(), 0u64, false, [], "https://app.test/check".clone(), "GET".clone(), [], [], "omit".clone(), csp_empty())
+        let (_, _) = iso_parent_fetch("https://app.test/page".clone(), jar1.clone(), 0u64, false, [], "https://app.test/check".clone(), "GET".clone(), [], [], "same-origin".clone(), csp_empty())
+        let sent = http.ClientStubCtrl.requests()
+        assert sent.len() == 3u64
+        assert isot_req_cookie(sent[1].clone()) == ""
+        assert isot_req_cookie(sent[2].clone()).contains("sid=secret")
+        let (_, jar_omit) = iso_parent_fetch("https://app.test/page".clone(), CookieJar.new(), 0u64, false, [], "https://app.test/set".clone(), "GET".clone(), [], [], "omit".clone(), csp_empty())
+        assert jar_omit.cookies.len() == 0u64
+    }
+}
+
+test "hostile child: fetch CORS preflight and response blocks false origins" {
+    let cfg = http.ClientStubConfig.empty()
+        .with_route(http.StubRoute.ok(http.Method.Get, http.StubMatch.Url { url: "https://api.test/data".clone() }, 200u16, http.ClientHeaders.new(), std.bytes.of_str("NO")))
+    provide { http.Client.Stub(move cfg) } {
+        let (cross, _) = iso_parent_fetch("https://app.test/page".clone(), CookieJar.new(), 0u64, false, [], "https://api.test/data".clone(), "PUT".clone(), [], [], "same-origin".clone(), csp_empty())
+        assert !cross.ok && (cross.error.contains("CORS") || cross.error.contains("preflight"))
+        let sent = http.ClientStubCtrl.requests()
+        assert sent.len() == 1u64
+        assert sent[0].method is http.Method.Options
     }
 }

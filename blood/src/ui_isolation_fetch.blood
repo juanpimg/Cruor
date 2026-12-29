@@ -71,16 +71,26 @@ pub fn iso_parent_fetch(
     headers_in: Vec<(str, str)>,
     body: Vec<u8>,
     credentials: str,
-) -> IsoFetchResult needs { http.Client } {
-    if !is_navigable_url(target.clone()) { return iso_fetch_fail("NetworkError".clone()) }
+    csp: Csp,
+) -> (IsoFetchResult, CookieJar) needs { http.Client } {
+    if !is_navigable_url(target.clone()) { return (iso_fetch_fail("NetworkError".clone()), jar.clone()) }
     if !agent_origin_allowed(agent_host_from_url(target.clone()), allowed_origins) {
-        return iso_fetch_fail("Origin policy blocked".clone())
+        return (iso_fetch_fail("Origin policy blocked".clone()), jar.clone())
+    }
+    if !iso_ip_policy_ok(target.clone(), allow_private) {
+        return (iso_fetch_fail("Private address blocked".clone()), jar.clone())
+    }
+    if mixed_content_blocks(page_url.clone(), target.clone(), "fetch".clone()) {
+        return (iso_fetch_fail("Mixed Content blocked".clone()), jar.clone())
+    }
+    if !csp_connect_allowed(csp.clone(), page_url.clone(), target.clone()) {
+        return (iso_fetch_fail("CSP blocked".clone()), jar.clone())
     }
     let method = match fetch_method_normalize(method_in.clone()) {
         .Some(mm) => if fetch_method_is_forbidden(mm) { "".clone() } else { fetch_method_name(mm) },
         .None => "".clone(),
     }
-    if method.len() == 0 { return iso_fetch_fail("NetworkError".clone()) }
+    if method.len() == 0 { return (iso_fetch_fail("NetworkError".clone()), jar.clone()) }
     let page_origin_raw = origin_from_url(page_url)
     let page_origin = if page_origin_raw.len() > 0 { page_origin_raw } else { "null".clone() }
     let target_origin_raw = origin_from_url(target.clone())
@@ -113,27 +123,26 @@ pub fn iso_parent_fetch(
             }
             .None => false,
         }
-        if !pre_ok { return iso_fetch_fail("CORS preflight blocked".clone()) }
+        if !pre_ok { return (iso_fetch_fail("CORS preflight blocked".clone()), jar.clone()) }
     }
-    let req = fetch_request_new(target.clone(), method.clone())
-    req.body = body.clone()
-    for pair in header_pairs {
-        req.headers.entries.push((pair.0.clone(), pair.1.clone()))
-    }
-    if cross { req.headers.entries.push(("origin".clone(), page_origin.clone())) }
-    let send_cookie = creds != "omit" && (!cross || with_creds)
-    if send_cookie {
-        let doc_site = cookie_site_for_url(page_url.clone())
-        let cross_site = doc_site.len() == 0u64 || cookie_site_for_url(target.clone()) != doc_site
-        let cookie = CookieJar.header_for_context(
-            jar, cookie_host_from_url(target.clone()), cookie_path_from_url(target.clone()),
-            cookie_secure_from_url(target.clone()), now, cross_site, false, true,
+    let fetched = if cross {
+        js_host_fetch_cors_with_credentials(
+            target.clone(), method.clone(), page_origin.clone(), header_pairs, body, allow_private,
+            jar.clone(), page_url.clone(), now, creds.clone(), csp.clone(), "connect".clone(),
         )
-        if cookie.len() > 0u64 { req.headers.entries.push(("cookie".clone(), cookie)) }
+    } else {
+        js_host_fetch_with_credentials(
+            target.clone(), method.clone(), header_pairs, body, allow_private,
+            jar.clone(), page_url.clone(), now, creds.clone(), csp.clone(), "connect".clone(),
+        )
     }
-    let resp = match fetch_host_execute(req, allow_private) {
+    let next_jar = fetched.1.clone()
+    let resp = match fetched.0 {
         .Some(r) => r,
-        .None => return iso_fetch_fail("NetworkError".clone()),
+        .None => return (iso_fetch_fail("NetworkError".clone()), next_jar),
+    }
+    if mixed_content_blocks(page_url.clone(), resp.url.clone(), "fetch".clone()) {
+        return (iso_fetch_fail("Mixed Content blocked".clone()), next_jar)
     }
     let resp_origin_raw = origin_from_url(resp.url.clone())
     let resp_origin = if resp_origin_raw.len() > 0 { resp_origin_raw } else { "null".clone() }
@@ -143,15 +152,16 @@ pub fn iso_parent_fetch(
         let acac = iso_fetch_header(resp.headers.clone(), "access-control-allow-credentials")
         cors_check_response(page_origin.clone(), acao, acac, with_creds)
     } else { true }
-    if !cors_ok { return iso_fetch_fail("CORS blocked".clone()) }
+    if !cors_ok { return (iso_fetch_fail("CORS blocked".clone()), next_jar) }
     let hdrs_json = if needs_cors {
         let expose = iso_fetch_header(resp.headers.clone(), "access-control-expose-headers")
         iso_fetch_headers_json(resp.headers.clone(), expose, with_creds)
     } else {
         iso_fetch_headers_json(resp.headers.clone(), "".clone(), with_creds)
     }
-    IsoFetchResult {
+    let result = IsoFetchResult {
         ok: true, status: resp.status, status_text: resp.status_text.clone(), url: resp.url.clone(),
         headers_json: hdrs_json, body: resp.body.clone(), error: "".clone(),
     }
+    (result, next_jar)
 }

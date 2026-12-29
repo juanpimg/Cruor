@@ -22,10 +22,11 @@ pub enum Msg {
     ShellFind(str),
     /// Select a tab by index from the tab strip.
     ShellSelect(u64),
+    ContextMenu(f32, f32),
+    ContextClose,
+    Tick,
 }
-
 pub const VIEW_H: u64 = 560
-
 pub struct State {
     pub url: str,
     pub history: History,
@@ -126,9 +127,7 @@ pub struct Rendered {
     pub controls: Vec<PageControl> = [],
     pub hit_boxes: Vec<HitBox> = [],
 }
-/// Pure render: no filesystem, so inline styles and CSS from the document only.
 ///
-/// Used by tests and by callers that already have the document bytes.
 pub fn render_document_pure(html: str, width: u64, base: str) -> Rendered {
     let d = parse(html)
     let (d, scripts_run, script_error) = run_document_scripts(move d, html.clone())
@@ -156,7 +155,6 @@ pub fn render_document_pure(html: str, width: u64, base: str) -> Rendered {
         hit_boxes: page_hit_boxes(d, tree),
     }
 }
-
 /// Lays out and paints `html` at `width` CSS px with the document's own
 /// stylesheets (inline, linked and remote-cached) and images. The pure clock
 /// path (now_ms=0) keeps the existing test signature; the browser shell uses
@@ -166,16 +164,16 @@ pub fn render_document(html: str, width: u64, base: str) -> Rendered needs { std
     let (d, scripts_run, script_error) = run_document_scripts(move d, html.clone())
     finish_render(d, width, base, scripts_run, script_error)
 }
-
-/// Paints a parsed document whose inline scripts have already been executed.
 /// Shared by `render_document` and `render_document_hosted`.
-pub fn finish_render(d: Dom, width: u64, base: str, scripts_run: u64, script_error: str) -> Rendered needs { std.sys.Fs } {
+pub fn finish_render(d: Dom, width: u64, base: str, scripts_run: u64, script_error: str, csp_header: str = "", page_url: str = "") -> Rendered needs { std.sys.Fs } {
     let vp = Viewport.new(width, 600)
+    let csp = csp_from_header_and_dom(csp_header, d.clone())
+    let css_url = if page_url.len() > 0 { page_url } else { base.clone() }
     let sheet_text = load_sheet_with_imports(d, base.clone(), vp)
-    let rules = parse_stylesheet(sheet_text.clone())
+    let rules = parse_stylesheet(csp_filter_css(sheet_text.clone(), csp, css_url))
     let styles = compute_all_vp(d, rules.clone(), vp)
     let res = load_images_with_styles(d, base.clone(), vp, rules, styles.clone())
-    let fonts = load_font_db_css(base.clone(), sheet_text)
+    let fonts = load_font_db_styles(base.clone(), sheet_text, styles.clone())
     let tree = layout_res_fonts(d, styles, width, move res, move fonts)
     let height = Layout.height(tree)
     let canvas = Canvas.new(width, height)
@@ -235,7 +233,9 @@ pub fn ui_draw(s: State, mut v: ui.View<Msg>) {
 fn page_input(s: State, move e: ui.InputEvent) -> ui.Reply<Msg> {
     match e.kind {
         .Down { button, .. } => {
-            if button is .Left { .Send(Msg.Click(e.x, e.y)) } else { .Pass }
+            if button is .Left { .Send(Msg.Click(e.x, e.y)) }
+            else if button is .Right { .Send(Msg.ContextMenu(e.x, e.y)) }
+            else { .Pass }
         }
         .Wheel { dy, .. } => .Send(Msg.Wheel(dy)),
         _ => shell_key_reply(e),
