@@ -208,11 +208,15 @@ pub fn resolve_nav_strict(base: str, reference: str) -> Option<str> {
     let dest = navres_strip_fragment(reference.trim().clone())
     let origin = navres_url_origin(b)
     let base_scheme = navres_scheme(b)
-    // A non-http(s) base scheme (file:, data:, javascript:, ...) is invalid.
-    if base_scheme.len() > 0 && origin.len() == 0 { return .None }
+    let ref_scheme = navres_scheme(dest)
+    // A non-http(s) base scheme (file:, data:, javascript:, ...) is invalid,
+    // except `about:blank`, which may still follow absolute http(s) references
+    // (New Tab links) while relative/file/local targets stay blocked.
+    let blank_base = navres_lower_ascii(b.clone()) == "about:blank"
+    let absolute_http = ref_scheme == "http" || ref_scheme == "https"
+    if base_scheme.len() > 0 && origin.len() == 0 && !(blank_base && absolute_http) { return .None }
 
     // Reference with an explicit scheme: allow only http(s) and data:.
-    let ref_scheme = navres_scheme(dest)
     if ref_scheme.len() > 0 {
         if ref_scheme == "data" { return .Some(dest) }
         if ref_scheme != "http" && ref_scheme != "https" { return .None }
@@ -276,6 +280,28 @@ pub fn resolve_click_nav(base: str, reference: str) -> Option<str> {
     let r = reference.trim()
     if r.starts_with("#") || navres_scheme(r) == "data" { return .None }
     resolve_nav_strict(base, r)
+}
+
+/// Builds the apex->www TLS fallback request: only eligible single-dot hosts,
+/// after the egress host policy accepts the new host, with cookies rebuilt
+/// from `jar` for the new host and credentials dropped on the host change.
+pub fn nav_www_fallback_request(cur: http.ClientRequest, jar: CookieJar, now: u64, allow_private: bool) -> Option<http.ClientRequest> {
+    let www_url = match nav_www_fallback_url(cur.url.clone()) {
+        .Some(u) => u,
+        .None => return .None,
+    }
+    let host = match (try http.parse_url(www_url.clone())) { .Ok(u) => u.host, .Err(_) => "" }
+    if !net_host_literal_policy(host, allow_private, allow_private) { return .None }
+    let target = http.ClientRequest {
+        method: cur.method,
+        url: www_url,
+        headers: cur.headers.clone(),
+        body: cur.body.clone(),
+        timeout: cur.timeout,
+        max_response_bytes: cur.max_response_bytes,
+    }
+    let (req, _) = CookieJar.headers_for_request(jar, target, now, true)
+    .Some(req)
 }
 
 /// Page y of a link whose href ends with `#fragment`, using the link boxes

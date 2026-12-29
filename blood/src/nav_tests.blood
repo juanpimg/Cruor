@@ -163,3 +163,61 @@ test "history commit helpers move the cursor only on success" {
     assert fwd.index == 1 && nav_eq(fwd.entries[1].clone(), "https://a.test/2")
     assert history_commit_push(h.clone(), "").index == h.index
 }
+
+test "resolve_nav_strict allows absolute http(s) links from about:blank only" {
+    let u = resolve_nav_strict("about:blank", "https://example.com/a#frag")
+    assert u is .Some(v) && nav_eq(v, "https://example.com/a")
+    let c = resolve_click_nav("about:blank", "http://example.com/b")
+    assert c is .Some(v) && nav_eq(v, "http://example.com/b")
+    assert resolve_nav_strict("about:blank", "file:///etc/passwd") is .None
+    assert resolve_nav_strict("about:blank", "/etc/passwd") is .None
+    assert resolve_nav_strict("about:blank", "../secret") is .None
+    assert resolve_nav_strict("about:blank", "javascript:alert(1)") is .None
+    assert resolve_click_nav("about:blank", "file:///etc/passwd") is .None
+    // Web pages still cannot reach local files.
+    assert resolve_click_nav("https://example.com/p", "file:///etc/passwd") is .None
+}
+
+test "nav tls fallback: handshake error retries www with rebuilt cookies and no credentials" {
+    let cfg = http.ClientStubConfig.empty()
+        .with_route(http.StubRoute.err(http.Method.Get,
+            http.StubMatch.Url { url: "https://hola.com/".clone() },
+            http.RequestError.Tls { kind: http.TlsErrorKind.Handshake, detail: "handshake".clone() }))
+        .with_route(http.StubRoute.text(http.Method.Get,
+            http.StubMatch.Url { url: "https://www.hola.com/".clone() }, 200, "<p>ok</p>"))
+    provide { http.Client.Stub(move cfg) } {
+        let now = 1_700_000_000u64
+        let jar = apply_set_cookies(CookieJar.new(), ["apex=1; Path=/".clone()], "https://hola.com/", now)
+        let jar = apply_set_cookies(jar, ["www=2; Path=/".clone()], "https://www.hola.com/", now)
+        let base_req = http.ClientRequest.get("https://hola.com/")
+        let tagged = base_req.clone()
+        let req = try { tagged.with_header("Authorization", "Bearer secret")? } catch { _ => base_req.clone() }
+        let fetched = nav_execute_hops_policy(req, jar, now, false)
+        assert fetched.error == ""
+        assert fetched.resp.status == 200
+        let sent = http.ClientStubCtrl.requests()
+        assert sent.len() == 2u64
+        assert sent[0].headers.get("Authorization") == Option.Some("Bearer secret".clone())
+        assert sent[0].headers.get("Cookie") == Option.Some("apex=1".clone())
+        assert sent[1].url == "https://www.hola.com/"
+        assert sent[1].headers.get("Authorization") is Option.None
+        assert sent[1].headers.get("Proxy-Authorization") is Option.None
+        assert sent[1].headers.get("Cookie") == Option.Some("www=2".clone())
+    }
+}
+
+test "nav tls fallback: certificate errors never retry www" {
+    let cfg = http.ClientStubConfig.empty()
+        .with_route(http.StubRoute.err(http.Method.Get,
+            http.StubMatch.Url { url: "https://hola.com/".clone() },
+            http.RequestError.Tls { kind: http.TlsErrorKind.BadCert, detail: "bad cert".clone() }))
+        .with_route(http.StubRoute.text(http.Method.Get,
+            http.StubMatch.Url { url: "https://www.hola.com/".clone() }, 200, "<p>ok</p>"))
+    provide { http.Client.Stub(move cfg) } {
+        let fetched = nav_execute_hops_policy(http.ClientRequest.get("https://hola.com/"), CookieJar.new(), 0, false)
+        assert fetched.error.len() > 0
+        let sent = http.ClientStubCtrl.requests()
+        assert sent.len() == 1u64
+        assert sent[0].url == "https://hola.com/"
+    }
+}

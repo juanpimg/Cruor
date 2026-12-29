@@ -84,8 +84,9 @@ fn materialize_one_subresource(
     max_bytes: u64,
     jar: CookieJar,
     now: u64,
+    allow_private: bool,
 ) -> bool needs { std.sys.Fs, http.Client } {
-    let url = match resolve_nav_strict(base, reference.clone()) {
+    let url = match resolve_nav_strict(base.clone(), reference.clone()) {
         .Some(u) => u,
         .None => return false,
     }
@@ -99,14 +100,22 @@ fn materialize_one_subresource(
     if exists && now > 0 && cache_entry_fresh(stored_at, now, REMOTE_CACHE_TTL_SECS) {
         return false
     }
-    let cookie = CookieJar.header_for(
+    // RFC 6265bis §5.8.3: subresource requests are not top-level navigations;
+    // compare the document and subresource sites so cross-site Lax/Strict
+    // cookies are withheld.
+    let doc_site = cookie_site_for_url(base.clone())
+    let cross_site = doc_site.len() == 0 || cookie_site_for_url(url.clone()) != doc_site
+    let cookie = CookieJar.header_for_context(
         jar,
         cookie_host_from_url(url.clone()),
         cookie_path_from_url(url.clone()),
         cookie_secure_from_url(url.clone()),
         now,
+        cross_site,
+        false,
+        true,
     )
-    let bytes = fetch_remote_bytes_with_cookie(url, max_bytes, cookie)
+    let bytes = fetch_remote_bytes_with_cookie_policy(url, max_bytes, cookie, allow_private)
     if bytes.len() == 0 { return false }
     let dir = dir_name(local.clone())
     try {
@@ -121,7 +130,7 @@ fn materialize_one_subresource(
 
 /// Budgeted subresource materializer: fetches stylesheets first, then images,
 /// bounded by per-kind counts and a strict wall-clock budget so large pages
-/// never hang the UI.
+/// never hang the UI. Defaults to the deny-private egress policy.
 pub fn materialize_page_remote_budgeted(
     d: Dom,
     doc_url: str,
@@ -129,6 +138,19 @@ pub fn materialize_page_remote_budgeted(
     base_dir: str,
     jar: CookieJar,
     now: u64,
+) -> u64 needs { std.sys.Fs, http.Client, std.sys.Clock } {
+    materialize_page_remote_budgeted_policy(d, doc_url, base_href, base_dir, jar, now, false)
+}
+
+/// Like `materialize_page_remote_budgeted`, with an explicit egress policy.
+pub fn materialize_page_remote_budgeted_policy(
+    d: Dom,
+    doc_url: str,
+    base_href: str,
+    base_dir: str,
+    jar: CookieJar,
+    now: u64,
+    allow_private: bool,
 ) -> u64 needs { std.sys.Fs, http.Client, std.sys.Clock } {
     let base = resolve_doc_base(doc_url, base_href)
     let seen = Map.new<str, bool>()
@@ -144,7 +166,7 @@ pub fn materialize_page_remote_budgeted(
         if reference.len() == 0 || reference.starts_with("data:") || seen.contains(reference) { continue }
         seen.insert(reference.clone(), true)
         css_count += 1
-        if materialize_one_subresource(base.clone(), base_dir.clone(), reference, REMOTE_MAX_STYLESHEET_BYTES, jar.clone(), now) {
+        if materialize_one_subresource(base.clone(), base_dir.clone(), reference, REMOTE_MAX_STYLESHEET_BYTES, jar.clone(), now, allow_private) {
             saved += 1
         }
     }
@@ -157,7 +179,7 @@ pub fn materialize_page_remote_budgeted(
         if reference.len() == 0 || reference.starts_with("data:") || seen.contains(reference) { continue }
         seen.insert(reference.clone(), true)
         img_count += 1
-        if materialize_one_subresource(base.clone(), base_dir.clone(), reference, REMOTE_MAX_IMAGE_BYTES, jar.clone(), now) {
+        if materialize_one_subresource(base.clone(), base_dir.clone(), reference, REMOTE_MAX_IMAGE_BYTES, jar.clone(), now, allow_private) {
             saved += 1
         }
     }

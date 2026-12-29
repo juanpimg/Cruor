@@ -88,14 +88,18 @@ fn remote_redirects() -> http.RedirectConfig {
 /// `Content-Encoding` and returns the (decoded) 2xx body. `max_bytes` bounds
 /// the wire body; decompression is additionally capped at 64 MiB.
 /// Any failure (including a corrupt gzip body) returns no bytes; it never traps.
+/// Private/loopback literals are denied by default; callers with an explicit
+/// egress policy use `fetch_remote_bytes_with_cookie_policy`.
 pub fn fetch_remote_bytes_with_cookie(url: str, max_bytes: u64, cookie: str) -> Vec<u8> needs { http.Client } {
+    fetch_remote_bytes_with_cookie_policy(url, max_bytes, cookie, false)
+}
+
+/// Like `fetch_remote_bytes_with_cookie`, with an explicit `allow_private`
+/// egress policy applied to private and loopback host literals.
+pub fn fetch_remote_bytes_with_cookie_policy(url: str, max_bytes: u64, cookie: str, allow_private: bool) -> Vec<u8> needs { http.Client } {
     let empty: Vec<u8> = []
     let __host = match (try http.parse_url(url.trim().clone())) { .Ok(u) => u.host, .Err(_) => "" }
-    // shortcut: remote hard-blocks only metadata/malformed literals; private/loopback
-    // rely on http.ClientFetchConfig.allow_private_ips (the real transport) because
-    // materialize_page_remote (ui.blood) has no Env/args access. Raise when
-    // materialize_page_remote passes policy flags.
-    if !net_host_literal_policy(__host.clone(), true, true) {
+    if !net_host_literal_policy(__host.clone(), allow_private, allow_private) {
         return empty
     }
     let base = http.ClientRequest.get(url.clone())
@@ -117,9 +121,14 @@ pub fn fetch_remote_bytes_with_cookie(url: str, max_bytes: u64, cookie: str) -> 
     }
 }
 
-/// Fetches `url` without credentials.
+/// Fetches `url` without credentials (deny-private default policy).
 pub fn fetch_remote_bytes(url: str, max_bytes: u64) -> Vec<u8> needs { http.Client } {
-    fetch_remote_bytes_with_cookie(url, max_bytes, "".clone())
+    fetch_remote_bytes_policy(url, max_bytes, false)
+}
+
+/// Fetches `url` without credentials under an explicit egress policy.
+pub fn fetch_remote_bytes_policy(url: str, max_bytes: u64, allow_private: bool) -> Vec<u8> needs { http.Client } {
+    fetch_remote_bytes_with_cookie_policy(url, max_bytes, "".clone(), allow_private)
 }
 
 /// Text form of `fetch_remote_bytes`; "" on failure or invalid UTF-8.
@@ -163,7 +172,7 @@ pub fn remote_stamp_write(cache_path: str, now: u64) -> bool needs { std.sys.Fs 
     ok
 }
 
-fn cache_remote(reference: str, max_bytes: u64, now: u64) -> bool needs { std.sys.Fs, http.Client } {
+fn cache_remote(reference: str, max_bytes: u64, now: u64, allow_private: bool) -> bool needs { std.sys.Fs, http.Client } {
     if !is_remote_ref(reference) { return false }
     let path = remote_cache_path("", reference)
     if path.len() == 0 { return false }
@@ -173,7 +182,7 @@ fn cache_remote(reference: str, max_bytes: u64, now: u64) -> bool needs { std.sy
         && (try { std.sys.Fs.exists(path.clone())? } catch { std.sys.IoError { .. } => false }) {
         return true
     }
-    let bytes = fetch_remote_bytes(reference.trim(), max_bytes)
+    let bytes = fetch_remote_bytes_policy(reference.trim(), max_bytes, allow_private)
     if bytes.len() == 0 { return false }
     try {
         std.sys.Fs.make_dir_all(dir_name(path.clone()))?
@@ -185,10 +194,16 @@ fn cache_remote(reference: str, max_bytes: u64, now: u64) -> bool needs { std.sy
     }
 }
 
-/// Like `materialize_remote`, with a wall-clock `now` for TTL enforcement.
+/// Like `materialize_remote`, with a wall-clock `now` for TTL enforcement and
+/// the default deny-private egress policy.
 /// `base` is kept for API compatibility and ignored (P0.3): the cache lives in
 /// the app data dir, never in the document tree.
 pub fn materialize_remote_at(d: Dom, _base: str, now: u64) -> u64 needs { std.sys.Fs, http.Client } {
+    materialize_remote_at_policy(d, _base, now, false)
+}
+
+/// Like `materialize_remote_at`, with an explicit `allow_private` egress policy.
+pub fn materialize_remote_at_policy(d: Dom, _base: str, now: u64, allow_private: bool) -> u64 needs { std.sys.Fs, http.Client } {
     let seen = Map.new<str, bool>()
     let saved: u64 = 0
     for i in 0..d.len() {
@@ -206,7 +221,7 @@ pub fn materialize_remote_at(d: Dom, _base: str, now: u64) -> u64 needs { std.sy
         if !is_remote_ref(reference) { continue }
         if seen.contains(reference) { continue }
         seen.insert(reference.clone(), true)
-        if cache_remote(reference, max_bytes, now) { saved += 1 }
+        if cache_remote(reference, max_bytes, now, allow_private) { saved += 1 }
     }
     saved
 }
@@ -217,5 +232,10 @@ pub fn materialize_remote_at(d: Dom, _base: str, now: u64) -> u64 needs { std.sy
 /// silently. Without a clock (`now = 0`), existing cache files are re-fetched
 /// so the legacy callers keep their previous behavior.
 pub fn materialize_remote(d: Dom, _base: str) -> u64 needs { std.sys.Fs, http.Client } {
-    materialize_remote_at(d, "", 0)
+    materialize_remote_at_policy(d, "", 0, false)
+}
+
+/// Like `materialize_remote`, with an explicit `allow_private` egress policy.
+pub fn materialize_remote_policy(d: Dom, _base: str, allow_private: bool) -> u64 needs { std.sys.Fs, http.Client } {
+    materialize_remote_at_policy(d, "", 0, allow_private)
 }
