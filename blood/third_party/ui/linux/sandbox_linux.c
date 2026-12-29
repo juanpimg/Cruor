@@ -211,22 +211,26 @@ static const struct cruor_nr_pair cruor_base_nrs[] = {
     {0, 63}, {1, 64}, {3, 57}, {5, 80}, {8, 62}, {9, 222}, {10, 226},
     {11, 215}, {12, 214}, {13, 134}, {14, 135}, {15, 139}, {17, 67},
     {18, 68}, {19, 65}, {20, 66}, {24, 124}, {25, 216}, {28, 233},
-    {32, 23}, {33, 24}, {35, 101}, {39, 172}, {60, 93}, {62, 129},
-    {63, 160}, {72, 25}, {74, 82}, {75, 83}, {95, 166}, {96, 169}, {98, 165}, {99, 179},
-    {102, 174}, {104, 176}, {107, 175}, {108, 177}, {110, 173},
-    {131, 132}, {137, 43}, {138, 44}, {157, 167}, {158, CRUOR_NR_NONE},
-    {186, 178}, {202, 98}, {204, 123}, {217, 61}, {218, 96},
-    {228, 113}, {229, 114}, {230, 115}, {231, 94}, {232, 22},
-    {233, 21}, {234, 131}, {257, 56}, {262, 79}, {264, 38}, {267, 78}, {269, 48},
-    {270, 72}, {271, 73}, {273, 99}, {281, 22}, {291, 20}, {292, 24},
-    {293, 59}, {302, 261}, {316, 276}, {318, 278}, {332, 291}, {334, 293},
-    {437, 437}, {439, 439},
+    {32, 23}, {33, 24}, {35, 101}, {39, 172}, {44, 206}, {45, 207},
+    {60, 93}, {62, 129}, {63, 160}, {72, 25}, {74, 82}, {75, 83}, {95, 166},
+    {96, 169}, {98, 165}, {99, 179}, {102, 174}, {104, 176}, {107, 175},
+    {108, 177}, {110, 173}, {131, 132}, {137, 43}, {138, 44}, {157, 167},
+    {158, CRUOR_NR_NONE}, {186, 178}, {202, 98}, {204, 123}, {217, 61},
+    {218, 96}, {228, 113}, {229, 114}, {230, 115}, {231, 94}, {232, 22},
+    {233, 21}, {234, 131}, {257, 56}, {262, 79}, {264, 38}, {267, 78},
+    {269, 48}, {270, 72}, {271, 73}, {273, 99}, {281, 22}, {291, 20},
+    {292, 24}, {293, 59}, {302, 261}, {316, 276}, {318, 278}, {332, 291},
+    {334, 293}, {437, 437}, {439, 439},
 };
 
 /* Network syscalls: allowed as-is with allow_network != 0, rejected with
- * EACCES when the policy denies network (defense in depth over Landlock). */
+ * EACCES when the policy denies network (defense in depth over Landlock).
+ * sendto/recvfrom stay in the base allowlist because glibc implements
+ * send(2)/recv(2) with them for the inherited AF_UNIX worker socket; socket
+ * creation, connect, bind, listen, accept and socketpair remain denied, so no
+ * new network channel can be opened. */
 static const struct cruor_nr_pair cruor_net_nrs[] = {
-    {41, 198}, {42, 203}, {44, 206}, {45, 207}, {48, 210}, {49, 200},
+    {41, 198}, {42, 203}, {48, 210}, {49, 200},
     {50, 201}, {51, 204}, {52, 205}, {53, 199}, {54, 208}, {55, 209},
     {288, 242},
 };
@@ -383,8 +387,7 @@ int64_t blood_cruor_landlock_apply(uint64_t abi, const uint8_t *buf, uint64_t le
                            : create_fs_ruleset(handled);
     if (ruleset < 0) return -1;
 
-    uint64_t pos = 0;
-    int count = 0;
+    int64_t pos = 0;
     while (pos < len) {
         uint8_t flags = buf[pos++];
         uint64_t start = pos;
@@ -407,9 +410,9 @@ int64_t blood_cruor_landlock_apply(uint64_t abi, const uint8_t *buf, uint64_t le
         long rc = syscall(SYS_landlock_add_rule, ruleset, LANDLOCK_RULE_PATH_BENEATH, &pb, 0);
         close(fd);
         if (rc < 0) { close(ruleset); return -1; }
-        count++;
     }
-    if (count == 0) { close(ruleset); return -1; }
+    /* `len == 0` installs a valid zero-rule domain: the Blood caller only
+     * sends an empty buffer for an explicit deny-all-filesystem policy. */
     // Landlock requires no_new_privs (or CAP_SYS_ADMIN) to restrict itself;
     // fail closed if the kernel refuses it instead of rendering unsandboxed.
     if (prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0) { close(ruleset); return -1; }
@@ -567,7 +570,12 @@ int64_t blood_cruor_worker_recv(int recv_fd, uint8_t *out, int64_t cap, int64_t 
             if (errno == EINTR) continue;
             return CRUOR_WORKER_ERR_IO;
         }
-        if (pr == 0) return CRUOR_WORKER_ERR_TIMEOUT;
+        if (pr == 0) {
+            /* A poll slice expiring before the real deadline must keep
+             * waiting; only timeout_ms == 0 returns immediately. */
+            if (timeout_ms == 0) return CRUOR_WORKER_ERR_TIMEOUT;
+            continue;
+        }
         if ((pfd.revents & POLLIN) == 0) {
             if ((pfd.revents & POLLNVAL) != 0) return CRUOR_WORKER_ERR_INVALID;
             return CRUOR_WORKER_ERR_CLOSED;

@@ -8,7 +8,10 @@
  * the paths passed in `buf` (a sequence of [flags:uint8_t][path:NUL] records,
  * bit 0 = writable, bit 1 = executable, otherwise read-only) and then applies
  * process hardening (PR_SET_DUMPABLE=0, PR_SET_PDEATHSIG=SIGKILL, rlimits and
- * a deny-by-default seccomp-BPF filter). When `allow_network == 0` and ABI >= 4,
+ * a deny-by-default seccomp-BPF filter). An empty buffer (`len == 0`) installs
+ * a zero-rule domain that denies all handled filesystem access; callers must
+ * only pass it for an explicit deny-all-filesystem policy. When
+ * `allow_network == 0` and ABI >= 4,
  * `handled_access_net` handles TCP bind/connect with no allow rules and seccomp
  * additionally rejects network syscalls with EACCES; ABI < 4 fails closed with
  * -2 instead of installing a partial domain. When `allow_network != 0`,
