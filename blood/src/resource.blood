@@ -337,15 +337,12 @@ fn file_within_limit(path: str) -> bool needs { std.sys.Fs } {
     st.len <= RESOURCE_MAX_BYTES
 }
 
-fn read_text_file(path: str) -> str needs { std.sys.Fs } {
-    if !file_within_limit(path) { return "" }
-    try { std.sys.Fs.read_text(path)? } catch { std.sys.IoError { .. } => "", std.Malformed { .. } => "" }
+fn read_text_file(root: str, path: str) -> str needs { std.sys.Fs } {
+    local_read_text(root, path, RESOURCE_MAX_BYTES)
 }
 
-fn read_binary_file(path: str) -> Vec<u8> needs { std.sys.Fs } {
-    let empty: Vec<u8> = []
-    if !file_within_limit(path) { return empty }
-    try { std.sys.Fs.read(path)? } catch { std.sys.IoError { .. } => empty }
+fn read_binary_file(root: str, path: str) -> Vec<u8> needs { std.sys.Fs } {
+    local_read_bytes(root, path, RESOURCE_MAX_BYTES)
 }
 
 /// Text of a stylesheet reference: data: URI payload, remote cache text or
@@ -353,10 +350,19 @@ fn read_binary_file(path: str) -> Vec<u8> needs { std.sys.Fs } {
 pub fn load_text(base: str, reference: str) -> str needs { std.sys.Fs } {
     let r = reference.trim()
     if is_data_uri(r) { return data_uri_text(r) }
-    if is_remote_ref(r) || is_nav_cache_dir(base) { return read_text_file(nav_subres_cache_path(base, r)) }
+    if is_remote_ref(r) {
+        let path = nav_subres_cache_path(base.clone(), r)
+        if path.len() == 0 { return "" }
+        return read_text_file(remote_cache_root_default(), path)
+    }
+    if is_nav_cache_dir(base) {
+        let path = nav_subres_cache_path(base.clone(), r)
+        if path.len() == 0 { return "" }
+        return read_text_file(base.clone(), path)
+    }
     let path = resolve_ref(base, r)
     if path.len() == 0 { return "" }
-    read_text_file(path)
+    read_text_file(base.clone(), path)
 }
 
 /// Decodes an image reference (data: URI, remote cache or local file). A 0x0
@@ -366,12 +372,15 @@ pub fn load_image(base: str, reference: str) -> Image needs { std.sys.Fs } {
     let bytes: Vec<u8> = if is_data_uri(r) {
         data_uri_bytes(r)
     } else {
-        let path = if is_remote_ref(r) || is_nav_cache_dir(base) { nav_subres_cache_path(base, r) } else { resolve_ref(base, r) }
+        let remote = is_remote_ref(r)
+        let path = if remote || is_nav_cache_dir(base) { nav_subres_cache_path(base.clone(), r) } else { resolve_ref(base, r) }
         if path.len() == 0 {
             let none: Vec<u8> = []
             none
+        } else if remote {
+            read_binary_file(remote_cache_root_default(), path)
         } else {
-            read_binary_file(path)
+            read_binary_file(base.clone(), path)
         }
     }
     if bytes.len() == 0 { return empty_image() }
@@ -390,7 +399,8 @@ pub fn load_images(d: Dom, base: str) -> Resources needs { std.sys.Fs } {
 /// Viewport-aware image loading: @media rules in stylesheets, CSS backgrounds
 /// and list-style-image resolve against `vp` instead of a fixed 1024x600.
 pub fn load_images_vp(d: Dom, base: str, vp: Viewport) -> Resources needs { std.sys.Fs } {
-    let sheet = load_sheet_with_imports(d, base.clone(), vp)
+    let csp = csp_from_header_and_dom("".clone(), d.clone())
+    let sheet = csp_filter_css(load_sheet_with_imports(d, base.clone(), vp), csp, base.clone())
     let rules = parse_stylesheet(sheet)
     let styles = compute_all_vp(d, rules.clone(), vp)
     load_images_with_styles(d, base, vp, rules, styles)
