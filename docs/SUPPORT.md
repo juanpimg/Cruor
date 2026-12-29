@@ -38,7 +38,8 @@
 | WebGL / Canvas 2D | No implementado |
 | Pestañas del shell (`--ui`) | Hasta 32 pestañas con estado en memoria aislado por pestaña (`TabSnapshot`); render en hijo sandbox por documento |
 | Shell `--ui` aislado | Hijo por documento con Landlock deny-all + seccomp + rlimits; `--no-isolation` explícito con aviso |
-| Proceso por documento | Activo por defecto en `--ui` (IPC tipado, fuentes/fetch/storage/timers por IPC) |
+| Proceso por documento | Activo por defecto en `--ui` (IPC tipado, fuentes/fetch/storage/timers por IPC; fetch con credentials/CSP/SRI/mixed/IP y Set-Cookie HttpOnly) |
+| Shell diario | Sesión e historial persistentes, find/zoom, copiar/pegar, menú contextual, pestañas y atajos habituales |
 
 ## Comandos de verificación
 

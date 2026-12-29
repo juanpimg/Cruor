@@ -101,12 +101,18 @@ en trozos contiguos de 256 KiB con tope total de 128 MiB.
   (incluido POST y `<base href>`), JS vivo (timers, fetch/XHR y localStorage
   por IPC) y crash/recarga están cableadas. El fetch del padre tiene un único
   punto de llamada (`iso_parent_fetch`) para adaptar credentials/CSP/SRI.
-- **Origen**: el padre deriva página, cookies y almacenamiento de su propio
-  estado; rechaza contextos de recurso cross-origin y orígenes de fetch
-  declarados por el hijo.
+- **Origen y red**: el padre deriva página, cookies y almacenamiento de su
+  propio estado; rechaza contextos cross-origin y orígenes de fetch del hijo.
+  `iso_parent_fetch` aplica credentials/CORS/preflight, CSP connect-src,
+  mixed content, IP validada (`CruorLookup`) y Set-Cookie (HttpOnly nunca se
+  expone al hijo).
 - **Límites por shortcut**: documento/recurso 8 MiB (CSS 2 MiB, script
   512 KiB), frame 16 MiB, meta 500 KiB, bitmap 128 MiB, 256 peticiones y
   64 MiB totales por carga, timeout de carga 10 s y handshake 5 s. Tests en
   `ui_isolation_tests.blood`.
+- **Shell diario**: sesión persistente (`session.tsv`), historial persistente
+  (`history.tsv`), buscar/zoom, copiar/pegar, menú contextual (Shift+F10 y
+  botón derecho), cerrar/reabrir pestaña y atajos (Ctrl+C/V/R/Shift+R/F5,
+  Alt+←/→, Ctrl+1..9, PageUp/Down, Home/End). Tests en `shell_daily_tests.blood`.
 - **Pendiente conocido**: `--no-isolation` no aplica Landlock (comportamiento
   legado documentado); WOFF2 sigue fuera de alcance.
