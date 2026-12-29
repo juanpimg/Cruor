@@ -97,6 +97,58 @@ fn live_json_u64_field(v: JsonVal, key: str) -> u64 {
     }
 }
 
+fn live_json_header_pairs(v: JsonVal) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    match v {
+        .Arr(items) => {
+            for it in items {
+                match it {
+                    .Arr(pair) => {
+                        if pair.len() >= 2u64 {
+                            let k = match pair[0].clone() {
+                                .Str(s) => s.clone(),
+                                _ => "".clone(),
+                            }
+                            let val = match pair[1].clone() {
+                                .Str(s) => s.clone(),
+                                _ => "".clone(),
+                            }
+                            if k.len() > 0 { out.push((k, val)) }
+                        }
+                    }
+                    _ => {},
+                }
+            }
+        }
+        _ => {},
+    }
+    out
+}
+
+fn live_header_value(h: FetchHeaders, name: str) -> str {
+    match fetch_headers_get(h, name) {
+        .Some(v) => v,
+        .None => "".clone(),
+    }
+}
+
+fn live_json_headers_exposed(h: FetchHeaders, expose_hdr: str, with_credentials: bool) -> str {
+    let out = "{"
+    let first = true
+    for pair in h.entries {
+        if !cors_response_header_exposed(pair.0.clone(), expose_hdr.clone(), with_credentials) {
+            continue
+        }
+        if !first { out.push(",") }
+        out.push(agent_json_quote(pair.0.clone()))
+        out.push(":")
+        out.push(agent_json_quote(pair.1.clone()))
+        first = false
+    }
+    out.push("}")
+    out
+}
+
 /// Syncs `window.location` and imports origin-scoped `localStorage` from disk.
 pub fn host_sync_location_and_storage(mut sh: ScriptHost, data_dir: str, page_url: str) needs { std.sys.Fs } {
     let u = page_url.trim().clone()
@@ -113,28 +165,58 @@ pub fn host_sync_location_and_storage(mut sh: ScriptHost, data_dir: str, page_ur
         .Some(raw) => {
             if raw.len() > 0 && raw.len() <= LIVE_STORAGE_MAX_BYTES {
                 let _ = sh.ix.run_source("__cruor_import_storage(${agent_json_quote(raw)});")
+                let _ = sh.ix.run_source("__cruor_storage_mark_saved();")
             }
         }
         .None => {},
     }
 }
 
-/// Persists non-empty `localStorage` entries for `page_url`'s origin to disk.
-pub fn host_save_origin_storage(mut sh: ScriptHost, data_dir: str, page_url: str) needs { std.sys.Fs } {
+fn live_write_origin_storage(mut sh: ScriptHost, data_dir: str, page_url: str) -> bool needs { std.sys.Fs } {
     let origin = origin_from_url(page_url)
-    if data_dir.len() == 0 || origin.len() == 0 { return }
+    if data_dir.len() == 0 || origin.len() == 0 { return false }
     let raw = sh.ix.eval_str_expr("__cruor_export_storage()")
-    if raw.len() == 0 || raw == "{}" || raw.len() > LIVE_STORAGE_MAX_BYTES { return }
+    if raw.len() == 0 || raw.len() > LIVE_STORAGE_MAX_BYTES { return false }
     let _ = try { std.sys.Fs.make_dir_all(data_dir.clone())?; true } catch { _ => false }
     let path = live_storage_path(data_dir, origin)
-    let _ = try { std.sys.Fs.write(path, std.bytes.of_str(raw))?; true } catch { _ => false }
+    let ok = try { std.sys.Fs.write(path, std.bytes.of_str(raw))?; true } catch { _ => false }
+    ok
+}
+
+/// Persists `localStorage` entries (including the empty `{}` state left by
+/// `clear()`) for `page_url`'s origin to disk.
+pub fn host_save_origin_storage(mut sh: ScriptHost, data_dir: str, page_url: str) needs { std.sys.Fs } {
+    let ok = live_write_origin_storage(mut sh, data_dir, page_url)
+    if ok {
+        let _ = sh.ix.run_source("__cruor_storage_mark_saved();")
+    }
+}
+
+/// Cheap "save if changed": writes only when the page marked `localStorage`
+/// dirty (setItem/removeItem/clear), returning whether a write happened.
+pub fn host_save_origin_storage_if_changed(mut sh: ScriptHost, data_dir: str, page_url: str) -> bool needs { std.sys.Fs } {
+    let dirty = match sh.ix.lookup("__cruor_storage_dirty") {
+        .Bool(true) => true,
+        _ => false,
+    }
+    if !dirty { return false }
+    let ok = live_write_origin_storage(mut sh, data_dir, page_url)
+    if ok {
+        let _ = sh.ix.run_source("__cruor_storage_mark_saved();")
+    }
+    ok
 }
 
 /// Drains queued JS `fetch()` requests, executes them over `http.Client` with
 /// CORS enforcement, and settles their Promises (up to `LIVE_FETCH_MAX_ROUNDS`).
+// shortcut: fetch init mode/redirect/signal ignored (1 option each, credentials without cookie jar);
+// raise when shell --ui wires FetchRequest.mode/redirect/signal + CookieJar into host_pump_fetches_on.
 pub fn host_pump_fetches_on(mut sh: ScriptHost, page_url: str, allow_private: bool) -> u64 needs { http.Client } {
     let settled: u64 = 0u64
-    let page_origin = origin_from_url(page_url.clone())
+    let page_origin_raw = origin_from_url(page_url.clone())
+    // WHATWG Fetch §4.9: an opaque origin serializes as "null" and still needs
+    // an explicit CORS allow (fail closed).
+    let page_origin = if page_origin_raw.len() > 0 { page_origin_raw } else { "null".clone() }
     let round: u64 = 0u64
     while round < LIVE_FETCH_MAX_ROUNDS {
         let raw = sh.ix.eval_str_expr("__cruor_take_fetches_json()")
@@ -146,26 +228,98 @@ pub fn host_pump_fetches_on(mut sh: ScriptHost, page_url: str, allow_private: bo
         for item in items {
             let id = live_json_u64_field(item.clone(), "id")
             let raw_url = live_json_str_field(item.clone(), "url")
-            let method = live_json_str_field(item.clone(), "method")
+            let method_in = live_json_str_field(item.clone(), "method")
             let body_str = live_json_str_field(item.clone(), "body")
             let creds = live_json_str_field(item.clone(), "credentials")
+            let headers_val = json_get(item.clone(), "headers") ?? JsonVal.Null
             if id == 0u64 || raw_url.len() == 0 { continue }
             let resolved = live_resolve_fetch_url(page_url.clone(), raw_url)
+            let method = match fetch_method_normalize(method_in.clone()) {
+                .Some(mm) => if fetch_method_is_forbidden(mm) { "".clone() } else { fetch_method_name(mm) },
+                .None => "".clone(),
+            }
+            if method.len() == 0 {
+                let _ = sh.ix.run_source("__cruor_settle_fetch(${id}, false, 0, '', '', 'NetworkError', {});")
+                settled += 1u64
+                continue
+            }
+            let user_headers = live_json_header_pairs(headers_val)
+            let hdr_set = fetch_headers_new(FetchHeaderGuard.Request)
+            for pair in user_headers {
+                fetch_headers_append(mut hdr_set, pair.0.clone(), pair.1.clone())
+            }
+            let header_pairs: Vec<(str, str)> = []
+            let non_safelisted: Vec<str> = []
+            for pair in hdr_set.entries.clone() {
+                header_pairs.push((pair.0.clone(), pair.1.clone()))
+                if !cors_is_safelisted_request_header(pair.0.clone(), pair.1.clone()) {
+                    non_safelisted.push(pair.0.clone())
+                }
+            }
             let body_bytes: Vec<u8> = []
             if body_str.len() > 0 {
                 let b = std.bytes.Bytes.new()
                 b.push_bytes(std.bytes.of_str(body_str))
                 body_bytes = std.bytes.Bytes.into_vec(move b)
             }
-            let m = if method.len() > 0 { method } else { "GET".clone() }
-            match js_host_fetch_simple(resolved, m, body_bytes, allow_private) {
+            let target_origin_raw = origin_from_url(resolved.clone())
+            let target_origin = if target_origin_raw.len() > 0 { target_origin_raw } else { "null".clone() }
+            let cross = !cors_same_origin(page_origin.clone(), target_origin)
+            let with_creds = cruor_css.to_ascii_lowercase(creds) == "include"
+            if cross && cors_needs_preflight(method.clone(), non_safelisted.len()) {
+                let pre_opt = js_host_fetch_preflight(
+                    resolved.clone(),
+                    page_origin.clone(),
+                    method.clone(),
+                    non_safelisted.clone(),
+                    allow_private,
+                )
+                let pre_ok = match pre_opt {
+                    .Some(pre) => {
+                        let acao = live_header_value(pre.headers.clone(), "access-control-allow-origin")
+                        let acac = live_header_value(pre.headers.clone(), "access-control-allow-credentials")
+                        let acam = live_header_value(pre.headers.clone(), "access-control-allow-methods")
+                        let acah = live_header_value(pre.headers.clone(), "access-control-allow-headers")
+                        pre.status >= 200u16 && pre.status < 300u16
+                            && cors_check_preflight(
+                                page_origin.clone(),
+                                acao,
+                                acac,
+                                with_creds,
+                                acam,
+                                acah,
+                                method.clone(),
+                                non_safelisted.clone(),
+                            )
+                    }
+                    .None => false,
+                }
+                if !pre_ok {
+                    let _ = sh.ix.run_source("__cruor_settle_fetch(${id}, false, 0, '', '', 'CORS preflight blocked', {});")
+                    settled += 1u64
+                    continue
+                }
+            }
+            let fetch_opt = if cross {
+                js_host_fetch_cors(
+                    resolved,
+                    method,
+                    page_origin.clone(),
+                    header_pairs,
+                    body_bytes,
+                    allow_private,
+                )
+            } else {
+                js_host_fetch_with_headers(resolved, method, header_pairs, body_bytes, allow_private)
+            }
+            match fetch_opt {
                 .Some(resp) => {
-                    let resp_origin = origin_from_url(resp.url.clone())
-                    let cross = page_origin.len() > 0 && resp_origin.len() > 0 && !cors_same_origin(page_origin.clone(), resp_origin)
-                    let with_creds = cruor_css.to_ascii_lowercase(creds) == "include"
-                    let cors_ok = if cross {
-                        let acao = match fetch_headers_get(resp.headers.clone(), "access-control-allow-origin") { .Some(v) => v, .None => "".clone() }
-                        let acac = match fetch_headers_get(resp.headers.clone(), "access-control-allow-credentials") { .Some(v) => v, .None => "".clone() }
+                    let resp_origin_raw = origin_from_url(resp.url.clone())
+                    let resp_origin = if resp_origin_raw.len() > 0 { resp_origin_raw } else { "null".clone() }
+                    let needs_cors = cross || !cors_same_origin(page_origin.clone(), resp_origin)
+                    let cors_ok = if needs_cors {
+                        let acao = live_header_value(resp.headers.clone(), "access-control-allow-origin")
+                        let acac = live_header_value(resp.headers.clone(), "access-control-allow-credentials")
                         cors_check_response(page_origin.clone(), acao, acac, with_creds)
                     } else {
                         true
@@ -177,7 +331,12 @@ pub fn host_pump_fetches_on(mut sh: ScriptHost, page_url: str, allow_private: bo
                             Option.Some(std.text.from_utf8_slice(resp.body.view_of())?)
                         } catch { std.Malformed { .. } => Option.None }
                         let body_text = match body_text_opt { .Some(t) => t, .None => "".clone() }
-                        let hdrs_json = live_json_headers(resp.headers)
+                        let hdrs_json = if needs_cors {
+                            let expose = live_header_value(resp.headers.clone(), "access-control-expose-headers")
+                            live_json_headers_exposed(resp.headers.clone(), expose, with_creds)
+                        } else {
+                            live_json_headers(resp.headers.clone())
+                        }
                         let _ = sh.ix.run_source("__cruor_settle_fetch(${id}, true, ${resp.status}, ${agent_json_quote(resp.status_text)}, ${agent_json_quote(resp.url)}, ${agent_json_quote(body_text)}, ${hdrs_json});")
                     }
                 }
@@ -221,10 +380,14 @@ pub fn tick_live_fetches(mut s: State, allow_private: bool) needs { std.sys.Fs, 
         .Some(x) => x,
         .None => return,
     }
-    let settled = host_pump_fetches_on(mut sh, s.url.clone(), allow_private)
+    let page_url = if s.page_url.len() > 0 { s.page_url.clone() } else { s.url.clone() }
+    let settled = host_pump_fetches_on(mut sh, page_url.clone(), allow_private)
     if settled > 0u64 {
-        host_save_origin_storage(mut sh, s.data_dir.clone(), s.url.clone())
+        host_save_origin_storage(mut sh, s.data_dir.clone(), page_url)
         s.script_host = .Some(sh)
         relayout_script_dom(mut s)
+    } else {
+        let _ = host_save_origin_storage_if_changed(mut sh, s.data_dir.clone(), page_url)
+        s.script_host = .Some(sh)
     }
 }

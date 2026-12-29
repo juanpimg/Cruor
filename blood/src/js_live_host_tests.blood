@@ -22,3 +22,161 @@ test "live_host: localStorage export/import JSON round-trip and origin_from_url"
     let _ = sh2.ix.run_source("__cruor_import_storage(${agent_json_quote(exported)});")
     assert sh2.ix.eval_str_expr("localStorage.getItem('theme')") == "dark"
 }
+
+fn live_test_headers(pairs: Vec<(str, str)>) -> http.ClientHeaders {
+    let h = http.ClientHeaders.new()
+    for p in pairs {
+        h.append(p.0.clone(), p.1.clone()) ?? ()
+    }
+    h
+}
+
+fn live_test_route(method: http.Method, url: str, status: u16, headers: http.ClientHeaders, body: str) -> http.StubRoute {
+    http.StubRoute.ok(method, http.StubMatch.Url { url: url.clone() }, status, headers.clone(), std.bytes.of_str(body))
+}
+
+fn live_test_header(req: http.ClientRequest, name: str) -> str {
+    match req.headers.get(name) {
+        .Some(v) => v.clone(),
+        .None => "".clone(),
+    }
+}
+
+test "live_host: local page fetch fails closed without CORS allow and succeeds with wildcard" {
+    let cfg = http.ClientStubConfig.empty()
+        .with_route(live_test_route(http.Method.Get, "http://api.test/secret", 200, http.ClientHeaders.new(), "SECRET"))
+        .with_route(live_test_route(http.Method.Get, "http://api.test/public", 200, live_test_headers([("Access-Control-Allow-Origin", "*")]), "PUBLIC"))
+    provide { http.Client.Stub(move cfg) } {
+        let html = "<html><body><div id='out'>wait</div><script>"
+        html.push("fetch('http://api.test/secret').then(function (r) { document.getElementById('out').textContent = 'LEAK:' + r.status; }, function (e) { document.getElementById('out').textContent = 'ERR:' + e.message; });")
+        html.push("</script></body></html>")
+        let sh = ScriptHost.from_html(html, 0u64)
+        let settled = host_pump_fetches_on(mut sh, "file:///tmp/local.html".clone(), true)
+        assert settled == 1u64
+        assert w5_text_of_id(sh.ix.dom, "out").contains("CORS")
+        let sent = http.ClientStubCtrl.requests()
+        assert sent.len() == 1u64
+        assert live_test_header(sent[0].clone(), "Origin") == "null"
+
+        let html2 = "<html><body><div id='out'>wait</div><script>"
+        html2.push("fetch('http://api.test/public').then(function (r) { return r.text(); }).then(function (t) { document.getElementById('out').textContent = t; }, function (e) { document.getElementById('out').textContent = 'ERR:' + e.message; });")
+        html2.push("</script></body></html>")
+        let sh2 = ScriptHost.from_html(html2, 0u64)
+        let settled2 = host_pump_fetches_on(mut sh2, "file:///tmp/local.html".clone(), true)
+        assert settled2 == 1u64
+        assert w5_text_of_id(sh2.ix.dom, "out") == "PUBLIC"
+    }
+}
+
+test "live_host: cross-origin preflight, Origin, headers and exposed response headers" {
+    let pre_hdrs = live_test_headers([
+        ("Access-Control-Allow-Origin", "https://app.test"),
+        ("Access-Control-Allow-Methods", "PUT"),
+        ("Access-Control-Allow-Headers", "x-token, content-type"),
+    ])
+    let actual_hdrs = live_test_headers([
+        ("Access-Control-Allow-Origin", "https://app.test"),
+        ("Access-Control-Expose-Headers", "x-custom"),
+        ("Content-Type", "application/json"),
+        ("X-Custom", "yes"),
+        ("X-Hidden", "no"),
+    ])
+    let cfg = http.ClientStubConfig.empty()
+        .with_route(live_test_route(http.Method.Options, "https://api.test/data", 204, pre_hdrs, ""))
+        .with_route(live_test_route(http.Method.Put, "https://api.test/data", 200, actual_hdrs, "OK"))
+    provide { http.Client.Stub(move cfg) } {
+        let html = "<html><body><div id='out'></div><script>"
+        html.push("var out = document.getElementById('out');")
+        html.push("fetch('https://api.test/data', { method: 'PUT', headers: { 'X-Token': 'abc', 'Cookie': 'secret', 'Content-Type': 'application/json' }, body: 'payload' }).then(function (r) {")
+        html.push("out.setAttribute('ct', String(r.headers.get('content-type')));")
+        html.push("out.setAttribute('xc', String(r.headers.get('x-custom')));")
+        html.push("out.setAttribute('xh', String(r.headers.get('x-hidden')));")
+        html.push("return r.text(); }).then(function (t) { out.setAttribute('body', t); }, function (e) { out.setAttribute('err', e.message); });")
+        html.push("</script></body></html>")
+        let sh = ScriptHost.from_html(html, 0u64)
+        let settled = host_pump_fetches_on(mut sh, "https://app.test/index.html".clone(), true)
+        assert settled == 1u64
+        assert w5_attr_by_id(sh.ix.dom, "out", "err") == ""
+        assert w5_attr_by_id(sh.ix.dom, "out", "body") == "OK"
+        assert w5_attr_by_id(sh.ix.dom, "out", "ct") == "application/json"
+        assert w5_attr_by_id(sh.ix.dom, "out", "xc") == "yes"
+        assert w5_attr_by_id(sh.ix.dom, "out", "xh") == "null"
+        let sent = http.ClientStubCtrl.requests()
+        assert sent.len() == 2u64
+        assert sent[0].method == http.Method.Options
+        assert live_test_header(sent[0].clone(), "Origin") == "https://app.test"
+        assert live_test_header(sent[0].clone(), "Access-Control-Request-Method") == "PUT"
+        assert live_test_header(sent[0].clone(), "Access-Control-Request-Headers").contains("x-token")
+        assert live_test_header(sent[0].clone(), "Access-Control-Request-Headers").contains("content-type")
+        assert sent[1].method == http.Method.Put
+        assert live_test_header(sent[1].clone(), "Origin") == "https://app.test"
+        assert live_test_header(sent[1].clone(), "X-Token") == "abc"
+        assert live_test_header(sent[1].clone(), "Content-Type") == "application/json"
+        assert live_test_header(sent[1].clone(), "Cookie") == ""
+    }
+}
+
+test "live_host: failed CORS preflight rejects without sending the actual request" {
+    let pre_hdrs = live_test_headers([
+        ("Access-Control-Allow-Origin", "https://app.test"),
+    ])
+    let cfg = http.ClientStubConfig.empty()
+        .with_route(live_test_route(http.Method.Options, "https://api.test/data", 204, pre_hdrs, ""))
+        .with_route(live_test_route(http.Method.Delete, "https://api.test/data", 200, live_test_headers([("Access-Control-Allow-Origin", "https://app.test")]), "GONE"))
+    provide { http.Client.Stub(move cfg) } {
+        let html = "<html><body><div id='out'></div><script>"
+        html.push("fetch('https://api.test/data', { method: 'DELETE' }).then(function (r) { document.getElementById('out').textContent = 'LEAK'; }, function (e) { document.getElementById('out').textContent = e.message; });")
+        html.push("</script></body></html>")
+        let sh = ScriptHost.from_html(html, 0u64)
+        let settled = host_pump_fetches_on(mut sh, "https://app.test/index.html".clone(), true)
+        assert settled == 1u64
+        assert w5_text_of_id(sh.ix.dom, "out").contains("preflight")
+        assert http.ClientStubCtrl.request_count() == 1u64
+    }
+}
+
+test "live_host: tick_live_fetches uses page_url for fetch and storage origin" {
+    let cfg = http.ClientStubConfig.empty()
+        .with_route(live_test_route(http.Method.Get, "https://owner.test/api/hi", 200, http.ClientHeaders.new(), "OK"))
+    provide { std.sys.MemFs, http.Client.Stub(move cfg) } {
+        let html = "<html><body><div id='out'></div><script>localStorage.setItem('k', 'v'); fetch('/api/hi').then(function (r) { return r.text(); }).then(function (t) { document.getElementById('out').textContent = t; });</script></body></html>"
+        let sh = ScriptHost.from_html(html, 0u64)
+        let s = State.empty()
+        s.url = "https://dest.test/other".clone()
+        s.page_url = "https://owner.test/app/page.html".clone()
+        s.data_dir = "tickdata".clone()
+        s.script_host = .Some(sh)
+        tick_live_fetches(mut s, false)
+        match s.script_host.clone() {
+            .Some(host) => assert w5_text_of_id(host.ix.dom, "out") == "OK",
+            .None => assert false,
+        }
+        let sent = http.ClientStubCtrl.requests()
+        assert sent.len() == 1u64
+        assert sent[0].url == "https://owner.test/api/hi"
+        let owner_sh = ScriptHost.from_html("<html><body></body></html>", 0u64)
+        host_sync_location_and_storage(mut owner_sh, "tickdata".clone(), "https://owner.test/app/page.html".clone())
+        assert owner_sh.ix.eval_str_expr("localStorage.getItem('k')") == "v"
+        let dest_sh = ScriptHost.from_html("<html><body></body></html>", 0u64)
+        host_sync_location_and_storage(mut dest_sh, "tickdata".clone(), "https://dest.test/other".clone())
+        assert dest_sh.ix.eval_str_expr("String(localStorage.getItem('k'))") == "null"
+    }
+}
+
+test "live_host: localStorage clear persists empty state and save-if-changed tracks mutations" {
+    provide { std.sys.MemFs } {
+        let page = "https://storage.test/page.html".clone()
+        let sh = ScriptHost.from_html("<html><body><script>localStorage.setItem('theme', 'dark');</script></body></html>", 0u64)
+        host_save_origin_storage(mut sh, "livedata".clone(), page.clone())
+        let sh2 = ScriptHost.from_html("<html><body></body></html>", 0u64)
+        host_sync_location_and_storage(mut sh2, "livedata".clone(), page.clone())
+        assert sh2.ix.eval_str_expr("localStorage.getItem('theme')") == "dark"
+        let _ = sh2.ix.run_source("localStorage.clear();")
+        assert host_save_origin_storage_if_changed(mut sh2, "livedata".clone(), page.clone())
+        assert !host_save_origin_storage_if_changed(mut sh2, "livedata".clone(), page.clone())
+        let sh3 = ScriptHost.from_html("<html><body></body></html>", 0u64)
+        host_sync_location_and_storage(mut sh3, "livedata".clone(), page)
+        assert sh3.ix.eval_str_expr("String(localStorage.getItem('theme'))") == "null"
+        assert sh3.ix.eval_str_expr("String(localStorage.length)") == "0"
+    }
+}
