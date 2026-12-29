@@ -28,7 +28,7 @@
 > (hallazgo #33: `landlock: enforced` vía `third_party/ui/linux/sandbox_linux.c`); el shell
 > de una sola ventana `--ui` no está bajo Landlock. Caché HTTP y cookies persisten en disco
 > (`.cruor-data`) y están conectados a `--ui` ([`H6-CACHE-COOKIES-FRAMES.md`](docs/blood-port/H6-CACHE-COOKIES-FRAMES.md)).
-> Paridad medida vs Chrome: **93.57** en fixtures y **83.32** en sitios reales;
+> Paridad medida vs Chrome (2026-12-24, **8 fixtures y 3 páginas guardadas**; no re-medida): **93.57** en fixtures y **83.32** en sitios reales;
 > **H5 CERRADO CON RE-ESCOPO** (≥ 93 / ≥ 83) y **H6 CERRADO**
 > ([`H5-PARITY.md`](docs/blood-port/H5-PARITY.md),
 > [`H6-CACHE-COOKIES-FRAMES.md`](docs/blood-port/H6-CACHE-COOKIES-FRAMES.md)).
@@ -38,7 +38,7 @@
 Cruor es un motor de navegación web moderno, open source e independiente, construido desde cero en **Blood**. No es un fork ni contiene Rust activo: implementa el pipeline completo —HTML, CSS, layout, paint, raster, red, JavaScript y shell de escritorio— con las especificaciones **WHATWG/W3C** como contrato.
 
 - **Motor completo**: del tokenizador HTML al rasterizado, sin motores ajenos.
-- **Paridad medida, no prometida**: 93.57 en fixtures y 83.32 en sitios reales frente a Chrome ([`H5-PARITY.md`](docs/blood-port/H5-PARITY.md)); H5 cerrado con re-escopo (≥ 93 / ≥ 83) y H6 cerrado.
+- **Paridad medida, no prometida**: 93.57 en fixtures y 83.32 en sitios reales frente a Chrome (medición del 2026-12-24 sobre 8 fixtures y 3 páginas guardadas; no re-medida) ([`H5-PARITY.md`](docs/blood-port/H5-PARITY.md)); H5 cerrado con re-escopo (≥ 93 / ≥ 83) y H6 cerrado.
 - **Base Blood**: cero `unsafe`, arena de nodos con `NodeId`, DAG acíclico y pruebas deterministas.
 
 ## Estado del proyecto
@@ -109,9 +109,9 @@ graph TD
     render --> display["blood/src/display (Contrato de Display List)"]
     render --> raster["blood/src/raster (Rasterizador & PNG)"]
     render --> paint["blood/src/paint (Construcción de Display List)"]
-    render --> net["blood/src/net (HTTP/2, TLS & Cache)"]
+    render --> net["blood/src/net (HTTP/1.1, TLS & Cache)"]
     render --> js["blood/src/js (JS Runtime & DOM Bindings)"]
-    render --> fonts["blood/src/fonts (Tipografía & WOFF2)"]
+    render --> fonts["blood/src/fonts (Tipografía, atlas 16 px)"]
     render --> image["blood/src/image (PNG, JPEG, GIF, WebP)"]
     render --> svg["blood/src/svg (Parser & Rasterizer)"]
 
@@ -136,12 +136,12 @@ graph TD
 | `blood/src/raster` | Rasterizado 2D AA y codificación PNG determinista. | cero `unsafe` |
 | `blood/src/webview` | API embebible sin ventana: load/frame/eventos/hit-test. | cero `unsafe` |
 | `blood/src/image` | Decodificadores y codificador PNG, JPEG, GIF y WebP deterministas. | cero `unsafe` |
-| `blood/src/fonts` | Shaping de texto, fuentes del sistema y WOFF2. | cero `unsafe` |
+| `blood/src/fonts` | Atlas bitmap 16 px y carga de fuentes del sistema; sin shaping ni WOFF2. | cero `unsafe` |
 | `blood/src/svg` | Parser XML de SVG y rasterizador vectorial analítico scanline. | cero `unsafe` |
-| `blood/src/net` | URL WHATWG, HTTP/1.1, HTTP/2 multiplexado y TLS puro. | cero `unsafe` |
+| `blood/src/net` | URL WHATWG, HTTP/1.1 vía `pkg/http`, caché, cookies y TLS puro; sin HTTP/2. | cero `unsafe` |
 | `blood/src/js` | Motor ECMAScript nativo, bindings DOM y Web Workers. | cero `unsafe` |
 | `blood/src/main.blood` | Orquestador del pipeline completo de renderizado. | cero `unsafe` |
-| `blood/src/browser` | Ventana `--ui` con barra de direcciones y vista pintada (sin pestañas). | cero `unsafe` |
+| `blood/src/browser` | Ventana `--ui` con barra de direcciones, pestañas (máx. 32, estado en memoria por pestaña) y vista pintada. | cero `unsafe` |
 | `blood/src/sandbox` | Landlock FFI en `sandbox_landlock.blood` + `sandbox_linux.c`: **enforced** en renderer headless; `--ui` sin Landlock (#33). | cero `unsafe` |
 | `blood/lanes/bench-port` | Benchmarks reproducibles del pipeline. | cero `unsafe` |
 | `blood/lanes/harness-port` | Runner de conformidad frente a WPT. | cero `unsafe` |
