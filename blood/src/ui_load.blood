@@ -1,0 +1,246 @@
+namespace cruor
+
+// Document loading for the browser shell: cached/cookie-aware navigation and
+// the isolated renderer path. Loaded lives here so main.blood stays below cap.
+
+// One loaded document, already laid out and painted.
+struct Loaded {
+    url: str,
+    base: str,
+    status: str,
+    title: str,
+    scripted: bool,
+    width: u64,
+    height: u64,
+    pixels: Vec<u8>,
+    links: Vec<PageLink>,
+    /// Live JS interpreter, kept so `--ui` can run due timers (audit R2 #9).
+    script_host: Option<ScriptHost>,
+    controls: Vec<PageControl> = [],
+    hit_boxes: Vec<HitBox> = [],
+    /// Live isolated renderer child for this document (only with --isolated).
+    iso: Option<IsolationSession> = .None,
+}
+/// Loads a local document by path; remote navigation goes through
+/// `load_target_cached` so it can use the HTTP cache and cookie jar.
+fn load_target(target: str) -> Loaded needs { std.sys.Fs, std.sys.Clock } {
+    let width: u64 = 1000
+    let html = read_document(target.clone())
+    if html.len() == 0 {
+        return Loaded {
+            url: target.clone(),
+            base: target.clone(),
+            status: "could not read ${target}".clone(),
+            title: "Cruor".clone(),
+            scripted: false,
+            width: 0, height: 0, pixels: [], links: [], script_host: .None,
+        }
+    }
+    let (rendered, sh) = render_document_hosted(html, width, target.clone(), wall_secs() * 1000)
+    Loaded {
+        url: target.clone(),
+        base: target.clone(),
+        status: load_status(target.clone(), rendered, 200),
+        title: rendered.title.clone(),
+        scripted: rendered.has_scripts,
+        width: rendered.width,
+        height: rendered.height,
+        pixels: rendered.pixels,
+        links: rendered.links,
+        script_host: Option.Some(sh),
+        controls: rendered.controls,
+        hit_boxes: rendered.hit_boxes,
+    }
+}
+/// Loads `target` with the shell's HTTP cache and cookie jar, returning the
+/// updated state alongside the painted document.
+///
+/// `Loaded.url` is the final URL after redirects (`page.url`, WS-3.2 #8) and
+/// `Loaded.base` is the safe app-local directory where remote subresources are
+/// materialized (WS-3.2 #9). `State.url` keeps the final URL for link and
+/// cookie resolution; `State.doc_url` keeps the materialized base for rendering.
+pub fn load_target_cached_policy(mut s: State, target: str, allow_private: bool, allowed_origins: Vec<str>) -> (State, Loaded) needs { std.sys.Fs, http.Client, std.sys.Clock } {
+    let width: u64 = if s.view_w > 0 { s.view_w } else { 1000 }
+    let local_exists: bool = try { std.sys.Fs.exists(target.trim().clone())? } catch { std.sys.IoError { .. } => false }
+    let target = normalize_user_url(target, local_exists)
+    if !is_navigable_url(target.clone()) {
+        let loaded = load_target(target)
+        return (s.clone(), loaded)
+    }
+    let __oh = agent_host_from_url(target.clone()); if !agent_origin_allowed(__oh.clone(), allowed_origins.clone()) { return (s.clone(), Loaded { url: target.clone(), base: target.clone(), status: "blocked by origin policy: ${__oh}".clone(), title: "Cruor".clone(), scripted: false, width: 0, height: 0, pixels: [], links: [], script_host: .None }) }
+    let req_url = target.trim().clone()
+    let now = wall_secs()
+    let nav_initiator = if s.page_url.len() > 0 { s.page_url.clone() } else { s.url.clone() }
+    let cookie = cookie_header_for_request(s.jar.clone(), req_url.clone(), nav_initiator.clone(), "GET".clone(), now, true)
+    let cached = find_cache_entry_with_cookie(s.cache.clone(), req_url.clone(), cookie.clone())
+    // P3.1: commit Set-Cookie from every redirect hop, not just the final page.
+    let (page, next_jar, _hops) = fetch_page_cached_with_jar_context_policy(req_url.clone(), cached, now, cookie.clone(), s.jar.clone(), nav_initiator.clone(), allow_private)
+    let final_url = final_url_from_response(page.url.clone(), req_url.clone())
+    // Audit R2 #11: credentialed requests never read or write the shared cache.
+    s.cache = cache_response_with_cookie(s.cache.clone(), page.clone(), req_url.clone(), now, cookie.clone())
+    s.jar = next_jar
+    disk_persist_state(s.clone())
+    if page.error.len() > 0 {
+        return (s.clone(), Loaded {
+            url: final_url.clone(),
+            base: final_url.clone(),
+            status: page.error.clone(),
+            title: "Cruor".clone(),
+            scripted: false,
+            width: 0, height: 0, pixels: [], links: [], script_host: .None,
+        })
+    }
+    let base_dir = materialize_base_dir(final_url.clone())
+    let d = parse(page.html.clone())
+    let base_href = first_base_href(d)
+    let _ = materialize_page_remote_budgeted_policy(d, final_url.clone(), base_href, base_dir.clone(), s.jar.clone(), now, allow_private, page.csp.clone())
+    let ext_scripts = fetch_external_scripts_budgeted(d.clone(), final_url.clone(), allow_private, page.csp.clone())
+    let (rendered, sh) = render_document_hosted_with_externals_csp(page.html, width, base_dir.clone(), now * 1000, ext_scripts, page.csp.clone(), final_url.clone())
+    let (rendered, sh, next_jar) = finish_live_page_scripts(mut sh, rendered, width, base_dir.clone(), final_url.clone(), s.data_dir.clone(), allow_private, s.jar.clone(), now)
+    s.jar = next_jar
+    (s.clone(), Loaded {
+        url: final_url.clone(),
+        base: base_dir,
+        status: load_status(final_url.clone(), rendered, page.status),
+        title: rendered.title.clone(),
+        scripted: rendered.has_scripts,
+        width: rendered.width,
+        height: rendered.height,
+        pixels: rendered.pixels,
+        links: rendered.links,
+        script_host: Option.Some(sh),
+        controls: rendered.controls,
+        hit_boxes: rendered.hit_boxes,
+    })
+}
+
+fn iso_loaded_error(url: str, base: str, status: str, width: u64) -> Loaded {
+    let r = iso_error_page(width)
+    Loaded {
+        url: url.clone(),
+        base: base.clone(),
+        status: status.clone(),
+        title: r.title.clone(),
+        scripted: false,
+        width: r.width,
+        height: r.height,
+        pixels: r.pixels,
+        links: r.links,
+        script_host: Option.None,
+        controls: r.controls,
+        hit_boxes: r.hit_boxes,
+        iso: Option.None,
+    }
+}
+
+fn iso_build_loaded(url: str, base: str, http_status: u64, move il: IsoLoaded) -> Loaded {
+    let note = if il.script_error.len() > 0u64 { " · scripts: ${il.script_error}" }
+        else if il.has_scripts { " · ${il.scripts_run} scripts" } else { "" }
+    let status = "loaded ${url} · ${http_status} · ${il.width}x${il.height} · ${il.links.len()} links${note}".clone()
+    let title = il.title.clone()
+    let has_scripts = il.has_scripts
+    let width = il.width
+    let height = il.height
+    let pixels = il.pixels
+    let links = il.links
+    let controls = il.controls
+    let hit_boxes = il.hit_boxes
+    let session = il.session
+    Loaded {
+        url: url.clone(),
+        base: base.clone(),
+        status,
+        title,
+        scripted: has_scripts,
+        width,
+        height,
+        pixels,
+        links,
+        script_host: Option.None,
+        controls,
+        hit_boxes,
+        iso: session,
+    }
+}
+
+/// Loads `target` in the isolated child renderer (--isolated): the parent
+/// keeps network/cookies/cache/disk, the child does parse/style/JS/layout/paint.
+pub fn load_target_cached_isolated(mut s: State, target: str, allow_private: bool, allowed_origins: Vec<str>) -> (State, Loaded) needs { std.sys.Fs, http.Client, std.sys.Clock, WorkerProcess } {
+    let width: u64 = if s.view_w > 0 { s.view_w } else { 1000 }
+    let local_exists: bool = try { std.sys.Fs.exists(target.trim().clone())? } catch { std.sys.IoError { .. } => false }
+    let target = normalize_user_url(target, local_exists)
+    if !is_navigable_url(target.clone()) {
+        let html = read_document(target.clone())
+        let base_dir = dir_name(target.clone())
+        if html.len() == 0 {
+            return (s.clone(), Loaded {
+                url: target.clone(), base: base_dir, status: "could not read ${target}".clone(),
+                title: "Cruor".clone(), scripted: false, width: 0, height: 0, pixels: [],
+                links: [], script_host: .None, iso: .None,
+            })
+        }
+        let session = match iso_session_spawn(allow_private, allowed_origins.clone()) {
+            .Ok(x) => x,
+            .Err(e) => return (s.clone(), iso_loaded_error(target.clone(), base_dir, e, width)),
+        }
+        let now_ms = wall_secs() * 1000
+        let combined = iso_combined_csp("".clone(), html.clone())
+        let meta = iso_resource_meta_from_dom(parse(html.clone()), target.clone())
+        let child_html = csp_inject_meta(html, combined.clone())
+        let (il, err) = iso_load_document(move session, child_html, target.clone(), base_dir.clone(), width, now_ms, "".clone(), s.jar.clone(), allow_private, allowed_origins, combined, meta)
+        if err.len() > 0 {
+            return (s.clone(), iso_loaded_error(target.clone(), base_dir, err, width))
+        }
+        let loaded = iso_build_loaded(target.clone(), base_dir, 200u64, move il)
+        return (s.clone(), loaded)
+    }
+    let __oh = agent_host_from_url(target.clone())
+    if !agent_origin_allowed(__oh.clone(), allowed_origins.clone()) {
+        return (s.clone(), Loaded {
+            url: target.clone(), base: target.clone(), status: "blocked by origin policy: ${__oh}".clone(),
+            title: "Cruor".clone(), scripted: false, width: 0, height: 0, pixels: [],
+            links: [], script_host: .None, iso: .None,
+        })
+    }
+    let req_url = target.trim().clone()
+    let now = wall_secs()
+    let nav_initiator = if s.page_url.len() > 0 { s.page_url.clone() } else { s.url.clone() }
+    let cookie = cookie_header_for_request(s.jar.clone(), req_url.clone(), nav_initiator.clone(), "GET".clone(), now, true)
+    let cached = find_cache_entry_with_cookie(s.cache.clone(), req_url.clone(), cookie.clone())
+    let (page, next_jar, _hops) = fetch_page_cached_with_jar_context_policy(req_url.clone(), cached, now, cookie.clone(), s.jar.clone(), nav_initiator.clone(), allow_private)
+    let final_url = final_url_from_response(page.url.clone(), req_url.clone())
+    s.cache = cache_response_with_cookie(s.cache.clone(), page.clone(), req_url.clone(), now, cookie.clone())
+    s.jar = next_jar
+    disk_persist_state(s.clone())
+    if page.error.len() > 0 {
+        return (s.clone(), Loaded {
+            url: final_url.clone(), base: final_url.clone(), status: page.error.clone(),
+            title: "Cruor".clone(), scripted: false, width: 0, height: 0, pixels: [],
+            links: [], script_host: .None, iso: .None,
+        })
+    }
+    let base_dir = materialize_base_dir(final_url.clone())
+    let session = match iso_session_spawn(allow_private, allowed_origins.clone()) {
+        .Ok(x) => x,
+        .Err(e) => return (s.clone(), iso_loaded_error(final_url.clone(), base_dir.clone(), e, width)),
+    }
+    let combined = iso_combined_csp(page.csp.clone(), page.html.clone())
+    let meta = iso_resource_meta_from_dom(parse(page.html.clone()), final_url.clone())
+    let child_html = csp_inject_meta(page.html.clone(), combined.clone())
+    let (il, err) = iso_load_document(move session, child_html, final_url.clone(), base_dir.clone(), width, now * 1000, "".clone(), s.jar.clone(), allow_private, allowed_origins, combined, meta)
+    if err.len() > 0 {
+        return (s.clone(), iso_loaded_error(final_url.clone(), base_dir.clone(), err, width))
+    }
+    let loaded = iso_build_loaded(final_url.clone(), base_dir, page.status, move il)
+    (s.clone(), loaded)
+}
+
+fn load_target_cached(mut s: State, target: str) -> (State, Loaded) needs { std.sys.Fs, http.Client, std.sys.Clock, std.sys.Env, WorkerProcess } {
+    let allow_private = agent_args_allow_private(std.os.args())
+    let allowed_origins = agent_collect_allowed_origins(std.os.args())
+    if nav_has_arg(std.os.args(), "--isolated") {
+        return load_target_cached_isolated(mut s, target, allow_private, allowed_origins)
+    }
+    load_target_cached_policy(mut s, target, allow_private, allowed_origins)
+}
+

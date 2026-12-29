@@ -1,0 +1,84 @@
+namespace cruor
+
+// Builds the runtime FontDb: system sans/serif/mono variants, the fallback
+// face and CSS `@font-face` TTF/OTF sources resolved through the existing
+// document resource path (local file, data: URI, remote cache).
+// WOFF/WOFF2 are out of scope and skipped.
+
+fn font_loader_read_resource(base: str, reference: str) -> Vec<u8> needs { std.sys.Fs } {
+    let r = reference.trim()
+    if r.len() == 0 { return [] }
+    if is_data_uri(r) { return data_uri_bytes(r) }
+    let remote = is_remote_ref(r)
+    let path = if remote || is_nav_cache_dir(base) { nav_subres_cache_path(base, r) } else { resolve_ref(base, r) }
+    if path.len() == 0 { return [] }
+    if remote { return local_read_bytes(remote_cache_root_default(), path, RESOURCE_MAX_BYTES) }
+    local_read_bytes(base.clone(), path, RESOURCE_MAX_BYTES)
+}
+
+fn font_loader_weight_bold(weight: str) -> bool {
+    let n = std.num.parse_u64(weight.trim()) ?? 400
+    n >= 600
+}
+
+fn font_loader_style_italic(style: str) -> bool {
+    let s = cruor_css.to_ascii_lowercase(style.trim())
+    s.contains("italic") || s.contains("oblique")
+}
+
+fn font_loader_face_source(rule: cruor_css.FontFaceRule) -> Option<str> {
+    for entry in rule.sources {
+        let (url, format) = entry.clone()
+        let f = cruor_css.to_ascii_lowercase(format.trim())
+        if f.len() == 0 || f == "truetype" || f == "opentype" || f == "ttf" || f == "otf" {
+            if url.len() > 0 { return .Some(url.clone()) }
+        }
+    }
+    .None
+}
+
+/// Extracts `@font-face` rules from a stylesheet source.
+pub fn font_faces_from_css(css: str) -> Vec<cruor_css.FontFaceRule> {
+    let sheet = cruor_css.parse_stylesheet(css)
+    sheet.font_faces.clone()
+}
+
+/// Loads system faces plus the `@font-face` rules of a stylesheet source.
+pub fn load_font_db_css(base: str, css: str) -> FontDb needs { std.sys.Fs } {
+    load_font_db(base, font_faces_from_css(css))
+}
+
+/// Loads system faces and all valid `@font-face` rules into a FontDb.
+pub fn load_font_db(base: str, font_faces: Vec<cruor_css.FontFaceRule>) -> FontDb needs { std.sys.Fs } {
+    let db = FontDb.none()
+    let families: Vec<u64> = [FACE_SANS, FACE_SERIF, FACE_MONO]
+    for fam in families {
+        for bold in [false, true] {
+            for italic in [false, true] {
+                match font_load_system_variant(fam, bold, italic) {
+                    .Some(vf) => db.add_face(fam, bold, italic, vf),
+                    .None => {}
+                }
+            }
+        }
+    }
+    match font_load_system_fallback() {
+        .Some(vf) => db.add_fallback(vf),
+        .None => {}
+    }
+    for rule in font_faces {
+        let url = match font_loader_face_source(rule.clone()) { .Some(u) => u, .None => continue }
+        let bytes = font_loader_read_resource(base.clone(), url)
+        if bytes.len() == 0 { continue }
+        match font_load_vector(bytes.view_of()) {
+            .Some(vf) => {
+                let fam = font_family_hash(rule.family)
+                let bold = font_loader_weight_bold(rule.weight)
+                let italic = font_loader_style_italic(rule.style)
+                db.add_face(fam, bold, italic, vf)
+            }
+            .None => {}
+        }
+    }
+    db
+}
