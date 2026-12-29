@@ -1,0 +1,161 @@
+namespace cruor
+
+// Paint-time CSS effects: per-corner rounded rectangles, box-shadow layers
+// and 2D transform compositing (CSS Backgrounds 3 §5, CSS Transforms 1 §2).
+
+/// Filled rounded rectangle with independent corner radii (tl, tr, br, bl).
+pub fn paint_rounded_rect_corners(mut c: Canvas, x: u64, y: u64, w: u64, h: u64, rtl_in: u64, rtr_in: u64, rbr_in: u64, rbl_in: u64, color: Color) {
+    if w == 0 || h == 0 || color.a == 0u8 { return }
+    let max_r = if w / 2 < h / 2 { w / 2 } else { h / 2 }
+    let rtl = if rtl_in < max_r { rtl_in } else { max_r }
+    let rtr = if rtr_in < max_r { rtr_in } else { max_r }
+    let rbr = if rbr_in < max_r { rbr_in } else { max_r }
+    let rbl = if rbl_in < max_r { rbl_in } else { max_r }
+    if rtl == 0 && rtr == 0 && rbr == 0 && rbl == 0 {
+        c.fill_rect(x, y, w, h, color)
+        return
+    }
+    let (cx0, cy0, cx1, cy1) = c.clip_bounds()
+    let cw = Canvas.width(c)
+    let ch = Canvas.height(c)
+    let vx0 = cx0
+    let vy0 = cy0
+    let vx1 = if cx1 < cw { cx1 } else { cw }
+    let vy1 = if cy1 < ch { cy1 } else { ch }
+    if vx0 >= vx1 || vy0 >= vy1 { return }
+    let rect_x_end = std.u64.saturating_add(x, w)
+    if x >= vx1 || rect_x_end <= vx0 { return }
+    let rect_y_end = std.u64.saturating_add(y, h)
+    if y >= vy1 || rect_y_end <= vy0 { return }
+    let row_start = if vy0 > y { vy0 - y } else { 0 }
+    let vis_y_end = if vy1 < rect_y_end { vy1 } else { rect_y_end }
+    if vis_y_end <= y { return }
+    let row_end = vis_y_end - y
+    if row_start >= row_end { return }
+    let row = row_start
+    while row < row_end {
+        let left_inset: u64 = 0
+        let right_inset: u64 = 0
+        if row < rtl {
+            let dy = rtl - row
+            left_inset = paint_rounded_inset(rtl, dy)
+        } else if row >= h - rbl && rbl > 0 {
+            let dy = row - (h - rbl - 1)
+            left_inset = paint_rounded_inset(rbl, dy)
+        }
+        if row < rtr {
+            let dy = rtr - row
+            right_inset = paint_rounded_inset(rtr, dy)
+        } else if row >= h - rbr && rbr > 0 {
+            let dy = row - (h - rbr - 1)
+            right_inset = paint_rounded_inset(rbr, dy)
+        }
+        let span = if w > left_inset + right_inset { w - left_inset - right_inset } else { 0 }
+        if span > 0 {
+            c.fill_rect(std.u64.saturating_add(x, left_inset), std.u64.saturating_add(y, row), span, 1, color)
+        }
+        row += 1
+    }
+}
+
+fn fx_radius_of(b: LayoutBox) -> (u64, u64, u64, u64) {
+    let st = b.style
+    if st.radius_tl == 0 && st.radius_tr == 0 && st.radius_br == 0 && st.radius_bl == 0 && st.border_radius > 0 {
+        return (st.border_radius, st.border_radius, st.border_radius, st.border_radius)
+    }
+    (st.radius_tl, st.radius_tr, st.radius_br, st.radius_bl)
+}
+
+pub fn paint_box_background(mut c: Canvas, b: LayoutBox, clip: (u64, u64, u64, u64), color: Color) {
+    let (rtl, rtr, rbr, rbl) = fx_radius_of(b)
+    paint_rounded_rect_corners(mut c, clip.0, clip.1, clip.2, clip.3, rtl, rtr, rbr, rbl, color)
+}
+
+pub fn paint_box_shadow(mut c: Canvas, b: LayoutBox) {
+    let st = b.style
+    if !st.box_shadow || st.shadow_color.a == 0 { return }
+    shadow_box(mut c, b.x, b.y, b.width, b.height, st.shadow_blur, st.shadow_spread, st.shadow_dx, st.shadow_dy, st.shadow_color)
+}
+
+/// Paints a transformed subtree offscreen and composites it with the box's
+/// affine matrix around the border-box centre (CSS Transforms 1 §2).
+/// Returns false when the transform is identity or the canvas is too large.
+pub fn paint_transformed(mut c: Canvas, l: Layout, idx: u64, depth: u64, mut cache: GlyphCache, b: LayoutBox) -> bool {
+    let st = b.style
+    if !st.tf_set { return false }
+    let total = std.u64.saturating_mul(c.width, c.height)
+    if total == 0 || total > 4_000_000 { return false }
+    let m11 = st.tf_m11.to_f64() / 1000.0
+    let m12 = st.tf_m12.to_f64() / 1000.0
+    let m21 = st.tf_m21.to_f64() / 1000.0
+    let m22 = st.tf_m22.to_f64() / 1000.0
+    let det = m11 * m22 - m12 * m21
+    if det > -1e-9 && det < 1e-9 { return false }
+    let tmp = Canvas.new_transparent(c.width, c.height)
+    paint_box(l, mut tmp, idx, depth, mut cache, true)
+    let inv11 = m22 / det
+    let inv12 = 0.0 - m12 / det
+    let inv21 = 0.0 - m21 / det
+    let inv22 = m11 / det
+    let ox = b.x.to_f64() + b.width.to_f64() / 2.0
+    let oy = b.y.to_f64() + b.height.to_f64() / 2.0
+    let tx = st.tf_m31.to_f64()
+    let ty = st.tf_m32.to_f64()
+    // Destination bounds from the transformed box corners (plus 1 px margin).
+    let xs = [b.x.to_f64(), (b.x + b.width).to_f64(), b.x.to_f64(), (b.x + b.width).to_f64()]
+    let ys = [b.y.to_f64(), b.y.to_f64(), (b.y + b.height).to_f64(), (b.y + b.height).to_f64()]
+    let min_x = 1e18
+    let max_x = -1e18
+    let min_y = 1e18
+    let max_y = -1e18
+    for k in 0..4 {
+        let dx = xs[k] - ox
+        let dy = ys[k] - oy
+        let px = m11 * dx + m12 * dy + ox + tx
+        let py = m21 * dx + m22 * dy + oy + ty
+        if px < min_x { min_x = px }
+        if px > max_x { max_x = px }
+        if py < min_y { min_y = py }
+        if py > max_y { max_y = py }
+    }
+    let x0 = if min_x - 1.0 < 0.0 { 0u64 } else { (min_x - 1.0).to_u64() }
+    let y0 = if min_y - 1.0 < 0.0 { 0u64 } else { (min_y - 1.0).to_u64() }
+    let x1 = if max_x + 1.0 > c.width.to_f64() { c.width } else { (max_x + 1.0).ceil().to_u64() }
+    let y1 = if max_y + 1.0 > c.height.to_f64() { c.height } else { (max_y + 1.0).ceil().to_u64() }
+    let cw = c.width
+    let tw = tmp.width
+    let th = tmp.height
+    let y = y0
+    while y < y1 {
+        let x = x0
+        while x < x1 {
+            let ddx = x.to_f64() + 0.5 - ox
+            let ddy = y.to_f64() + 0.5 - oy
+            let sx = inv11 * (ddx - tx) + inv12 * (ddy - ty) + ox
+            let sy = inv21 * (ddx - tx) + inv22 * (ddy - ty) + oy
+            if sx >= 0.0 && sy >= 0.0 && sx < tw.to_f64() && sy < th.to_f64() {
+                let ix = sx.floor().to_u64()
+                let iy = sy.floor().to_u64()
+                let si = (iy * tw + ix) * 4
+                let sa = tmp.pixels[si + 3].to_u64()
+                if sa > 0 {
+                    let di = (y * cw + x) * 4
+                    let inv = 255 - sa
+                    let sr = tmp.pixels[si].to_u64()
+                    let sg = tmp.pixels[si + 1].to_u64()
+                    let sb = tmp.pixels[si + 2].to_u64()
+                    let dr = c.pixels[di].to_u64()
+                    let dg = c.pixels[di + 1].to_u64()
+                    let db = c.pixels[di + 2].to_u64()
+                    c.pixels[di] = ((sr * sa + dr * inv + 127) / 255).to_u8()
+                    c.pixels[di + 1] = ((sg * sa + dg * inv + 127) / 255).to_u8()
+                    c.pixels[di + 2] = ((sb * sa + db * inv + 127) / 255).to_u8()
+                    c.pixels[di + 3] = 255u8
+                }
+            }
+            x += 1
+        }
+        y += 1
+    }
+    true
+}
