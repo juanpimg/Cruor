@@ -187,9 +187,9 @@ caché/cookies/frames, usa los probes `--cache-probe` y `--frame-probe` de
   placeholder por la ruta local del wrapper):
   `BLOOD_CC="${BLOOD_CC:-/ruta/al/clang-wrap}" tools/blood1 build`.
 - **Almacenes bajo `/home`** (`~/.cache/blood`), nunca en `/tmp` (tmpfs de RAM).
-- **Subagentes**: preferido `opencode-go/beam-contributor`; si hay rate-limit,
-  fallback aprobado `opencode-go/hy4-flash` (Hy4.1 Flash). El orquestador
-  verifica `session_v2.model` de cada sesión hija:
-  `{"providerID":"opencode-go","id":"beam-contributor"}` o
-  `{"providerID":"opencode-go","id":"hy4-flash"}`.
+- **Subagentes**: todos usan exactamente `openkodo/deepseek-v4.1-flash-1214`
+  (DeepSeek V4.1 Flash 1214 vía OpenKodo), sin fallback; si no está disponible
+  o da rate-limit, el orquestador se detiene y pregunta al dueño. El
+  orquestador solo orquesta y verifica `session_v2.model` de cada sesión hija:
+  `{"id":"deepseek-v4.1-flash-1214","providerID":"openkodo"}`; otro modelo se descarta.
 

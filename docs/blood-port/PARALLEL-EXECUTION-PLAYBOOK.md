@@ -36,12 +36,13 @@
    refactor en verde. El orquestador solo arregla errores mecánicos triviales
    (`let mut`, `move`, `mut` en call-site, imports); todo lo demás vuelve al
    subagente dueño.
-8. **Modelo de subagentes:** preferido `opencode-go/beam-contributor`; con
-   rate-limit, fallback aprobado `opencode-go/hy4-flash` (Hy4.1 Flash). El
-   orquestador verifica `session_v2.model` antes de integrar: debe ser
-   `{"providerID":"opencode-go","id":"beam-contributor"}` o
-   `{"providerID":"opencode-go","id":"hy4-flash"}`. Otro modelo se descarta y
-   se relanza.
+8. **Modelo de subagentes:** todos usan exactamente
+   `openkodo/deepseek-v4.1-flash-1214` (DeepSeek V4.1 Flash 1214 vía OpenKodo),
+   sin fallback; si no está disponible o da rate-limit, el orquestador se
+   detiene y pregunta al dueño. El orquestador solo orquesta (reparte, compila,
+   verifica, hace commit) y verifica `session_v2.model` de cada sesión hija:
+   `{"id":"deepseek-v4.1-flash-1214","providerID":"openkodo"}`. Otro modelo se
+   descarta.
 
 ## 1. Roles
 
