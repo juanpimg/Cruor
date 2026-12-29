@@ -289,3 +289,93 @@ pub fn fetch_host_execute(req: FetchRequest, allow_private: bool) -> Option<Fetc
         })
     }
 }
+
+/// Executes `req` over `http.Client` while attaching cookies from `jar` on
+/// every hop according to `credentials_mode` (omit/same-origin/include) and
+/// SameSite context (RFC 6265bis §5.8.3). `top_level` is true for form
+/// navigations. Set-Cookie headers are stored unless credentials are omitted
+/// (or same-origin on a cross-origin hop). Returns the response and new jar.
+pub fn fetch_host_execute_with_cookie(
+    req: FetchRequest,
+    allow_private: bool,
+    jar: CookieJar,
+    initiator_url: str,
+    now: u64,
+    credentials_mode: str,
+    top_level: bool,
+) -> (Option<FetchResponse>, CookieJar) needs { http.Client } {
+    let first: http.ClientRequest = match fetch_host_request_desc(req.clone(), allow_private) {
+        .Some(r) => r,
+        .None => return (Option.None, jar.clone()),
+    }
+    let none_resp: Option<FetchResponse> = Option.None
+    loop (
+        cur: http.ClientRequest = first,
+        state: CookieJar = jar.clone(),
+        hops: u32 = 0u32,
+        redirected: bool = false,
+    ) {
+        let method_name = cookie_method_name(cur.method)
+        let cookie = if top_level {
+            cookie_header_for_request(state.clone(), cur.url.clone(), initiator_url.clone(), method_name, now, true)
+        } else {
+            cookie_header_for_fetch(state.clone(), cur.url.clone(), initiator_url.clone(), method_name, now, credentials_mode.clone())
+        }
+        let h = cur.headers.clone()
+        h.remove("Cookie")
+        if cookie.len() > 0 {
+            let _ = try { h.set("Cookie", cookie.clone())? } catch { _ => {} }
+        }
+        let wire = http.ClientRequest { method: cur.method, url: cur.url.clone(), headers: h,
+            body: cur.body.clone(), timeout: cur.timeout, max_response_bytes: cur.max_response_bytes }
+        let outcome: Result<http.ClientResponse, http.ClientError> = try { http.Client.execute(wire.clone())? }
+        let resp = match outcome {
+            .Ok(r) => r,
+            .Err(_) => break (none_resp.clone(), state.clone()),
+        }
+        let mode = std.text.ascii_lower_str(credentials_mode.trim().clone())
+        let store_ok = if top_level {
+            true
+        } else if mode == "omit" {
+            false
+        } else if mode == "include" {
+            true
+        } else {
+            cookie_origin_of(cur.url.clone()) == cookie_origin_of(initiator_url.clone())
+        }
+        if store_ok {
+            let sc = resp.headers.get_all("Set-Cookie")
+            if sc.len() > 0 { state = apply_set_cookie_headers(state, sc, cur.url.clone(), now) }
+        }
+        let body: Vec<u8> = match fetch_host_decode(resp.clone(), req.max_bytes) {
+            .Some(b) => b,
+            .None => break (none_resp.clone(), state.clone()),
+        }
+        let status = resp.status
+        let final_url = fetch_host_final_url(resp.url.clone(), cur.url.clone())
+        let locs = resp.headers.get_all("Location")
+        if locs.len() > 1u64 && http.is_redirect(status) {
+            break (none_resp.clone(), state.clone())
+        }
+        if req.redirect == FetchRedirect.Follow && http.is_redirect(status) && locs.len() == 1u64 {
+            if hops >= FETCH_HOST_MAX_REDIRECTS {
+                break (none_resp.clone(), state.clone())
+            }
+            let next_req: http.ClientRequest = match fetch_host_redirect(status, resp.clone(), wire.clone(), allow_private) {
+                .Some(r) => r,
+                .None => break (none_resp.clone(), state.clone()),
+            }
+            continue(next_req, state, hops + 1u32, true)
+        }
+        let out_headers = fetch_host_response_headers(resp.headers.clone())
+        break (Option.Some(FetchResponse {
+            url: final_url,
+            status,
+            status_text: http.reason(status),
+            headers: out_headers,
+            body,
+            redirected,
+            response_type: FetchResponseType.Default,
+        }), state)
+    }
+}

@@ -1,0 +1,98 @@
+namespace cruor
+
+// RFC 6265bis §5.8.3 request-context helpers shared by navigation, form POST,
+// redirect hops and JS fetch: compute the site for cookies from the initiator,
+// classify the method as safe/unsafe and build a request with the filtered
+// `Cookie` header (and cross-origin credential stripping, RFC 9110 §15.4).
+
+pub fn cookie_method_is_safe(method: str) -> bool {
+    let m = std.text.ascii_lower_str(method.trim().clone())
+    m == "get" || m == "head" || m == "options" || m == "trace"
+}
+
+pub fn cookie_origin_of(url: str) -> str {
+    match (try http.parse_url(url.trim().clone())) {
+        .Ok(u) => http.origin(u),
+        .Err(_) => "".clone(),
+    }
+}
+
+pub fn cookie_request_cross_site(initiator_url: str, target_url: str) -> bool {
+    let from = initiator_url.trim()
+    let to = target_url.trim()
+    if from.len() == 0 || to.len() == 0 { return false }
+    let a = cookie_site_for_url(from.clone())
+    let b = cookie_site_for_url(to.clone())
+    a.len() > 0 && b.len() > 0 && a != b
+}
+
+/// RFC 6265bis §5.8.3 `Cookie` header for one request. `initiator_url` is the
+/// document/page that caused the request ("" for a user-initiated navigation);
+/// `top_level` distinguishes navigations from subresources/fetch.
+pub fn cookie_header_for_request(
+    jar: CookieJar, target_url: str, initiator_url: str, method: str,
+    now: u64, top_level: bool,
+) -> str {
+    let cross = cookie_request_cross_site(initiator_url, target_url.clone())
+    let safe = cookie_method_is_safe(method)
+    CookieJar.header_for_context(
+        jar,
+        cookie_host_from_url(target_url.clone()),
+        cookie_path_from_url(target_url.clone()),
+        cookie_secure_from_url(target_url.clone()),
+        now, cross, top_level, safe,
+    )
+}
+
+/// Fetch credentials modes (WHATWG Fetch §2.2.2 / §5.1): `omit` never sends
+/// cookies, `same-origin` only for same-origin requests, `include` sends
+/// subject to the SameSite site-for-cookies rule (cross-site fetch is a
+/// non-top-level request, so only SameSite=None rides along).
+pub fn cookie_header_for_fetch(
+    jar: CookieJar, target_url: str, page_url: str, method: str,
+    now: u64, credentials_mode: str,
+) -> str {
+    let mode = std.text.ascii_lower_str(credentials_mode.trim().clone())
+    if mode == "omit" { return "".clone() }
+    if mode != "include" {
+        let a = cookie_origin_of(page_url.clone())
+        let b = cookie_origin_of(target_url.clone())
+        if a.len() == 0 || b.len() == 0 || a != b { return "".clone() }
+    }
+    cookie_header_for_request(jar, target_url, page_url, method, now, false)
+}
+
+pub fn cookie_method_name(m: http.Method) -> str {
+    match m {
+        http.Method.Get => "GET".clone(),
+        http.Method.Head => "HEAD".clone(),
+        http.Method.Post => "POST".clone(),
+        http.Method.Put => "PUT".clone(),
+        http.Method.Delete => "DELETE".clone(),
+        http.Method.Patch => "PATCH".clone(),
+        http.Method.Options => "OPTIONS".clone(),
+        http.Method.Connect => "CONNECT".clone(),
+        http.Method.Trace => "TRACE".clone(),
+        http.Method.Query => "QUERY".clone(),
+    }
+}
+
+/// Rebuilds `req` with the context-filtered `Cookie` header; cross-site hops
+/// also drop Authorization/Proxy-Authorization (RFC 9110 §15.4).
+pub fn cookie_request_with_context(
+    jar: CookieJar, req: http.ClientRequest, now: u64,
+    initiator_url: str, top_level: bool,
+) -> (http.ClientRequest, str) {
+    let method = cookie_method_name(req.method)
+    let value = cookie_header_for_request(jar, req.url.clone(), initiator_url.clone(), method, now, top_level)
+    let cross = cookie_request_cross_site(initiator_url, req.url.clone())
+    let h = req.headers.clone()
+    h.remove("Cookie")
+    if cross { h.remove("Authorization"); h.remove("Proxy-Authorization") }
+    if value.len() > 0 {
+        let _ = try { h.set("Cookie", value.clone())? } catch { _ => {} }
+    }
+    let out = http.ClientRequest { method: req.method, url: req.url.clone(), headers: h,
+        body: req.body.clone(), timeout: req.timeout, max_response_bytes: req.max_response_bytes }
+    (out, value)
+}

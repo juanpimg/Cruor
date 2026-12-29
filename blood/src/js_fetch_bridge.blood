@@ -4,11 +4,11 @@ namespace cruor
 // Clean-room from WHATWG HTML §4.12.1.1 (script processing model) and
 // WHATWG Fetch §5.4.
 
-/// Walks `d` in document order and returns resolved URLs for external
-/// `<script src="...">` elements, skipping empty and `javascript:` values.
-/// Capped at `W5_MAX_SCRIPTS`.
-pub fn script_extract_external_srcs(d: Dom, base_url: str) -> Vec<str> {
-    let out: Vec<str> = []
+/// Walks `d` in document order and returns `(url, integrity, nonce)` for
+/// external `<script src="...">` elements, skipping empty and `javascript:`
+/// values. Capped at `W5_MAX_SCRIPTS`.
+pub fn script_extract_external_srcs_meta(d: Dom, base_url: str) -> Vec<(str, str, str)> {
+    let out: Vec<(str, str, str)> = []
     let base_trimmed = base_url.trim().clone()
     for i in 0..d.len() {
         if out.len() >= W5_MAX_SCRIPTS { break }
@@ -22,6 +22,8 @@ pub fn script_extract_external_srcs(d: Dom, base_url: str) -> Vec<str> {
             }
             .None => {},
         }
+        let integrity = (d.attr(i, "integrity") ?? "").trim().clone()
+        let nonce = (d.attr(i, "nonce") ?? "").trim().clone()
         match d.attr(i, "src") {
             .Some(raw) => {
                 let src = raw.trim().clone()
@@ -29,7 +31,7 @@ pub fn script_extract_external_srcs(d: Dom, base_url: str) -> Vec<str> {
                 let low = cruor_css.to_ascii_lowercase(src.clone())
                 if low.starts_with("javascript:") { continue }
                 if low.starts_with("http://") || low.starts_with("https://") {
-                    out.push(src)
+                    out.push((src, integrity.clone(), nonce.clone()))
                 } else if base_trimmed.len() > 0 {
                     let resolved: Option<str> = try {
                         let base = http.parse_url(base_trimmed.clone())?
@@ -37,15 +39,24 @@ pub fn script_extract_external_srcs(d: Dom, base_url: str) -> Vec<str> {
                         Option.Some(http.url_text(next))
                     } catch { _ => Option.None }
                     match resolved {
-                        .Some(u) => out.push(u),
-                        .None => out.push(src),
+                        .Some(u) => out.push((u, integrity.clone(), nonce.clone())),
+                        .None => out.push((src, integrity.clone(), nonce.clone())),
                     }
                 } else {
-                    out.push(src)
+                    out.push((src, integrity.clone(), nonce.clone()))
                 }
             }
             .None => {},
         }
+    }
+    out
+}
+
+/// Resolved URLs of external scripts (compat wrapper).
+pub fn script_extract_external_srcs(d: Dom, base_url: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for meta in script_extract_external_srcs_meta(d, base_url) {
+        out.push(meta.0.clone())
     }
     out
 }
@@ -142,11 +153,16 @@ pub fn fetch_external_scripts(
     allow_private: bool,
 ) -> Vec<(str, str)> needs { http.Client } {
     let out: Vec<(str, str)> = []
-    let urls = script_extract_external_srcs(d, base_url)
-    for url in urls {
+    let csp = csp_from_header_and_dom("".clone(), d.clone())
+    let metas = script_extract_external_srcs_meta(d, base_url.clone())
+    for meta in metas {
+        let url = meta.0.clone()
+        if mixed_content_blocks(base_url.clone(), url.clone(), "script") { continue }
+        if !csp_script_allowed(csp.clone(), base_url.clone(), url.clone(), meta.2.clone(), "".clone(), false) { continue }
         match js_host_fetch_simple(url.clone(), "GET", [], allow_private) {
             .Some(resp) => {
-                if resp.status == 200u16 && resp.body.len() > 0u64 {
+                if resp.status == 200u16 && resp.body.len() > 0u64
+                    && sri_verify(meta.1.clone(), resp.body.view_of()) {
                     let src_opt: Option<str> = try {
                         Option.Some(std.text.from_utf8_slice(resp.body.view_of())?)
                     } catch { std.Malformed { .. } => Option.None }
@@ -201,4 +217,42 @@ pub fn subresource_cache_key(url: str, accept_encoding: str, vary_header: str) -
 pub fn js_fetch_response_to_json(resp: FetchResponse) -> str {
     let ok_s = if resp.status >= 200u16 && resp.status < 300u16 { "true" } else { "false" }
     "{\"url\":${agent_json_quote(resp.url.clone())},\"status\":${resp.status},\"ok\":${ok_s},\"statusText\":${agent_json_quote(resp.status_text.clone())},\"bytes\":${resp.body.len()}}"
+}
+
+/// Host-backed `fetch()` with credentials: sends cookies per
+/// omit/same-origin/include and returns the updated jar.
+pub fn js_host_fetch_with_credentials(
+    url: str, method: str, headers: Vec<(str, str)>, body: Vec<u8>,
+    allow_private: bool, jar: CookieJar, page_url: str, now: u64, creds_mode: str,
+) -> (Option<FetchResponse>, CookieJar) needs { http.Client } {
+    let req = fetch_request_new(url, method)
+    req.body = body.clone()
+    for pair in headers { fetch_headers_append(mut req.headers, pair.0.clone(), pair.1.clone()) }
+    fetch_host_execute_with_cookie(req, allow_private, jar, page_url, now, creds_mode, false)
+}
+
+/// Cross-origin `fetch()` with Origin header and credentials/cookies.
+pub fn js_host_fetch_cors_with_credentials(
+    url: str, method: str, origin: str, headers: Vec<(str, str)>, body: Vec<u8>,
+    allow_private: bool, jar: CookieJar, page_url: str, now: u64, creds_mode: str,
+) -> (Option<FetchResponse>, CookieJar) needs { http.Client } {
+    let req = fetch_request_new(url, method)
+    req.body = body.clone()
+    for pair in headers { fetch_headers_append(mut req.headers, pair.0.clone(), pair.1.clone()) }
+    if origin.len() > 0 { req.headers.entries.push(("origin".clone(), origin.clone())) }
+    fetch_host_execute_with_cookie(req, allow_private, jar, page_url, now, creds_mode, false)
+}
+
+/// Form submission (top-level navigation credentials + SameSite context).
+pub fn form_submit_execute_with_jar(
+    req: FormRequest, allow_private: bool, jar: CookieJar, page_url: str, now: u64,
+) -> (Option<FetchResponse>, CookieJar) needs { http.Client } {
+    let f = fetch_request_new(req.url.clone(), req.method.clone())
+    if req.method == "POST" {
+        fetch_headers_append(mut f.headers, "Content-Type", req.content_type.clone())
+        let b = std.bytes.Bytes.new()
+        b.push_bytes(std.bytes.of_str(req.body.clone()))
+        f.body = std.bytes.Bytes.into_vec(move b)
+    }
+    fetch_host_execute_with_cookie(f, allow_private, jar, page_url, now, "include".clone(), true)
 }
