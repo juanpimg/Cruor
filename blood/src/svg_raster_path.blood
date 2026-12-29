@@ -1,0 +1,214 @@
+namespace cruor
+
+// Scanline/vector primitive rasterizers and path/shape dispatch for `svg_raster.blood`.
+
+const SVG_MAX_PATH_SEGS: u64 = 8192
+
+@derive(Copy)
+struct SvgEdge { x0: f64, y0: f64, x1: f64, y1: f64 }
+
+fn svg_blend_ch(sc: u8, sa: u64, dc: u8, da: u64, out_a: u64) -> u8 {
+    ((sc.to_u64() * sa + dc.to_u64() * da * (255u64 - sa) / 255u64) / out_a).to_u8()
+}
+
+fn svg_blend_px(mut c: Canvas, x: i64, y: i64, col: Color) {
+    if x < 0 || y < 0 || col.a == 0u8 { return }
+    let ux = x.to_u64()
+    let uy = y.to_u64()
+    if ux >= c.width || uy >= c.height { return }
+    let i = (uy * c.width + ux) * 4
+    let sa = col.a.to_u64()
+    if sa == 255u64 {
+        c.pixels[i] = col.r; c.pixels[i + 1] = col.g; c.pixels[i + 2] = col.b; c.pixels[i + 3] = 255u8
+        return
+    }
+    let da = c.pixels[i + 3].to_u64()
+    let out_a = sa + da * (255u64 - sa) / 255u64
+    if out_a == 0u64 { return }
+    c.pixels[i] = svg_blend_ch(col.r, sa, c.pixels[i], da, out_a)
+    c.pixels[i + 1] = svg_blend_ch(col.g, sa, c.pixels[i + 1], da, out_a)
+    c.pixels[i + 2] = svg_blend_ch(col.b, sa, c.pixels[i + 2], da, out_a)
+    c.pixels[i + 3] = out_a.to_u8()
+}
+
+fn svg_line(mut c: Canvas, x0_in: i64, y0_in: i64, x1: i64, y1: i64, col: Color) {
+    if col.a == 0u8 { return }
+    let x0 = x0_in; let y0 = y0_in
+    let dx = if x1 >= x0 { x1 - x0 } else { x0 - x1 }
+    let dy = if y1 >= y0 { y0 - y1 } else { y1 - y0 }
+    let sx: i64 = if x0 < x1 { 1 } else { -1 }
+    let sy: i64 = if y0 < y1 { 1 } else { -1 }
+    let err = dx + dy
+    let steps: u64 = 0
+    while steps < 16384 {
+        svg_blend_px(mut c, x0, y0, col)
+        if x0 == x1 && y0 == y1 { break }
+        let e2 = 2 * err
+        if e2 >= dy { err += dy; x0 += sx }
+        if e2 <= dx { err += dx; y0 += sy }
+        steps += 1
+    }
+}
+
+fn svg_fill_edges(mut c: Canvas, edges: Vec<SvgEdge>, col: Color) {
+    if edges.len() == 0 || col.a == 0u8 || c.width == 0 || c.height == 0 { return }
+    let min_y = edges[0].y0
+    let max_y = edges[0].y0
+    for e in edges {
+        if e.y0 < min_y { min_y = e.y0 }
+        if e.y1 < min_y { min_y = e.y1 }
+        if e.y0 > max_y { max_y = e.y0 }
+        if e.y1 > max_y { max_y = e.y1 }
+    }
+    let y_start = if min_y < 0.0 { 0i64 } else { min_y.to_i64() }
+    let y_end = max_y.to_i64() + 1i64
+    let ch = c.height.to_i64()
+    if y_end >= ch { y_end = ch - 1i64 }
+    let cw = c.width.to_i64()
+    let y = y_start
+    while y <= y_end {
+        let sy = y.to_f64() + 0.5
+        let xs: Vec<f64> = []
+        for e in edges {
+            if (e.y0 <= sy && e.y1 > sy) || (e.y1 <= sy && e.y0 > sy) {
+                let t = (sy - e.y0) / (e.y1 - e.y0)
+                xs.push(e.x0 + t * (e.x1 - e.x0))
+            }
+        }
+        let i: u64 = 1
+        while i < xs.len() {
+            let key = xs[i]; let j = i
+            while j > 0 && xs[j - 1] > key { xs[j] = xs[j - 1]; j -= 1 }
+            xs[j] = key; i += 1
+        }
+        let k: u64 = 0
+        while k + 1 < xs.len() {
+            let x0 = svg_round_i64(xs[k])
+            let x1 = svg_round_i64(xs[k + 1])
+            if x0 < 0i64 { x0 = 0i64 }
+            if x1 > cw { x1 = cw }
+            let x = x0
+            while x < x1 { svg_blend_px(mut c, x, y, col); x += 1i64 }
+            k += 2
+        }
+        y += 1i64
+    }
+}
+
+fn svg_paint_ellipse(mut c: Canvas, cx: f64, cy: f64, rx: f64, ry: f64, fill_c: Option<Color>, stroke_c: Option<Color>) {
+    if rx <= 0.0 || ry <= 0.0 { return }
+    let y0 = svg_round_i64(cy - ry) - 1i64
+    let y1 = svg_round_i64(cy + ry) + 1i64
+    let x0 = svg_round_i64(cx - rx) - 1i64
+    let x1 = svg_round_i64(cx + rx) + 1i64
+    if y0 < 0i64 { y0 = 0i64 }
+    if x0 < 0i64 { x0 = 0i64 }
+    if y1 >= c.height.to_i64() { y1 = c.height.to_i64() - 1i64 }
+    if x1 >= c.width.to_i64() { x1 = c.width.to_i64() - 1i64 }
+    if fill_c is .Some(fc) {
+        let y = y0
+        while y <= y1 {
+            let dy = (y.to_f64() - cy) / ry
+            let x = x0
+            while x <= x1 {
+                let dx = (x.to_f64() - cx) / rx
+                if dx * dx + dy * dy <= 1.0 { svg_blend_px(mut c, x, y, fc) }
+                x += 1i64
+            }
+            y += 1i64
+        }
+    }
+    if stroke_c is .Some(sc) {
+        let y = y0
+        while y <= y1 {
+            let dy = (y.to_f64() - cy) / ry
+            let x = x0
+            while x <= x1 {
+                let dx = (x.to_f64() - cx) / rx
+                let d2 = dx * dx + dy * dy
+                if d2 >= 0.72 && d2 <= 1.12 { svg_blend_px(mut c, x, y, sc) }
+                x += 1i64
+            }
+            y += 1i64
+        }
+    }
+}
+
+fn svg_paint_rect(mut c: Canvas, d: Dom, ch: u64, cur: SvgState, fc: Option<Color>, sc: Option<Color>) {
+    let rw = svg_attr_num(d, ch, "width", 0.0) * cur.sx
+    let rh = svg_attr_num(d, ch, "height", 0.0) * cur.sy
+    if rw <= 0.0 || rh <= 0.0 { return }
+    let x0 = svg_round_i64(cur.ox + svg_attr_num(d, ch, "x", 0.0) * cur.sx)
+    let y0 = svg_round_i64(cur.oy + svg_attr_num(d, ch, "y", 0.0) * cur.sy)
+    let x1 = svg_round_i64(cur.ox + svg_attr_num(d, ch, "x", 0.0) * cur.sx + rw)
+    let y1 = svg_round_i64(cur.oy + svg_attr_num(d, ch, "y", 0.0) * cur.sy + rh)
+    if fc is .Some(col) {
+        let cy0 = if y0 < 0i64 { 0i64 } else { y0 }
+        let cx0 = if x0 < 0i64 { 0i64 } else { x0 }
+        let cy1 = if y1 > c.height.to_i64() { c.height.to_i64() } else { y1 }
+        let cx1 = if x1 > c.width.to_i64() { c.width.to_i64() } else { x1 }
+        let y = cy0
+        while y < cy1 {
+            let x = cx0
+            while x < cx1 { svg_blend_px(mut c, x, y, col); x += 1i64 }
+            y += 1i64
+        }
+    }
+    if sc is .Some(col) {
+        svg_line(mut c, x0, y0, x1 - 1i64, y0, col)
+        svg_line(mut c, x0, y1 - 1i64, x1 - 1i64, y1 - 1i64, col)
+        svg_line(mut c, x0, y0, x0, y1 - 1i64, col)
+        svg_line(mut c, x1 - 1i64, y0, x1 - 1i64, y1 - 1i64, col)
+    }
+}
+
+fn svg_paint_poly(mut c: Canvas, points: str, closed: bool, cur: SvgState, fc: Option<Color>, sc: Option<Color>) {
+    let nums = svg_parse_nums(points)
+    let edges: Vec<SvgEdge> = []
+    let k: u64 = 0
+    while k + 3 < nums.len() && edges.len() < SVG_MAX_PATH_SEGS {
+        edges.push(SvgEdge { x0: cur.ox + nums[k] * cur.sx, y0: cur.oy + nums[k + 1] * cur.sy, x1: cur.ox + nums[k + 2] * cur.sx, y1: cur.oy + nums[k + 3] * cur.sy })
+        k += 2
+    }
+    if closed && nums.len() >= 6 {
+        let last = nums.len() - 2
+        edges.push(SvgEdge { x0: cur.ox + nums[last] * cur.sx, y0: cur.oy + nums[last + 1] * cur.sy, x1: cur.ox + nums[0] * cur.sx, y1: cur.oy + nums[1] * cur.sy })
+    }
+    if closed {
+        if fc is .Some(col) { svg_fill_edges(mut c, edges, col) }
+    }
+    if sc is .Some(col) {
+        for e in edges {
+            svg_line(mut c, svg_round_i64(e.x0), svg_round_i64(e.y0), svg_round_i64(e.x1), svg_round_i64(e.y1), col)
+        }
+    }
+}
+
+fn svg_paint_path(mut c: Canvas, path_d: str, cur: SvgState, fc: Option<Color>, sc: Option<Color>) {
+    let segs = svgpath_parse(path_d)
+    let edges: Vec<SvgEdge> = []
+    let sub_x0 = 0i64; let sub_y0 = 0i64; let prev_x1 = 0i64; let prev_y1 = 0i64; let have_sub = false
+    let nseg = if segs.len() < SVG_MAX_PATH_SEGS { segs.len() } else { SVG_MAX_PATH_SEGS }
+    for k in 0..nseg {
+        let seg = segs[k]
+        if !have_sub { sub_x0 = seg.x0; sub_y0 = seg.y0; have_sub = true }
+        else if seg.x0 != prev_x1 || seg.y0 != prev_y1 {
+            if prev_x1 != sub_x0 || prev_y1 != sub_y0 {
+                edges.push(SvgEdge { x0: cur.ox + prev_x1.to_f64() * cur.sx, y0: cur.oy + prev_y1.to_f64() * cur.sy, x1: cur.ox + sub_x0.to_f64() * cur.sx, y1: cur.oy + sub_y0.to_f64() * cur.sy })
+            }
+            sub_x0 = seg.x0; sub_y0 = seg.y0
+        }
+        edges.push(SvgEdge { x0: cur.ox + seg.x0.to_f64() * cur.sx, y0: cur.oy + seg.y0.to_f64() * cur.sy, x1: cur.ox + seg.x1.to_f64() * cur.sx, y1: cur.oy + seg.y1.to_f64() * cur.sy })
+        prev_x1 = seg.x1; prev_y1 = seg.y1
+    }
+    if have_sub && (prev_x1 != sub_x0 || prev_y1 != sub_y0) {
+        edges.push(SvgEdge { x0: cur.ox + prev_x1.to_f64() * cur.sx, y0: cur.oy + prev_y1.to_f64() * cur.sy, x1: cur.ox + sub_x0.to_f64() * cur.sx, y1: cur.oy + sub_y0.to_f64() * cur.sy })
+    }
+    if fc is .Some(col) { svg_fill_edges(mut c, edges, col) }
+    if sc is .Some(col) {
+        for k in 0..nseg {
+            let seg = segs[k]
+            svg_line(mut c, svg_round_i64(cur.ox + seg.x0.to_f64() * cur.sx), svg_round_i64(cur.oy + seg.y0.to_f64() * cur.sy), svg_round_i64(cur.ox + seg.x1.to_f64() * cur.sx), svg_round_i64(cur.oy + seg.y1.to_f64() * cur.sy), col)
+        }
+    }
+}

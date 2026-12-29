@@ -1,0 +1,365 @@
+namespace cruor
+
+// SVG rasterizer for external `<img>` / `data:image/svg+xml` / CSS background
+// images and upgraded inline `<svg>` elements (`rect`, `circle`, `ellipse`,
+// `line`, `polygon`, `polyline`, `path`, `g`, `viewBox`, `transform`, `style`).
+// Keeps `image.blood` pure raster with zero DOM/HTML dependencies.
+
+const SVG_MAX_DIM: u64 = 512
+const SVG_MAX_DEPTH: u64 = 32
+
+struct SvgState {
+    ox: f64,
+    oy: f64,
+    sx: f64,
+    sy: f64,
+    fill: Option<Color>,
+    stroke: Option<Color>,
+    opacity: f64,
+    fill_opacity: f64,
+    stroke_opacity: f64,
+    current_color: Color,
+}
+
+fn svg_is_ws(b: u8) -> bool {
+    b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8 || b == 12u8
+}
+
+fn svg_lower(b: u8) -> u8 {
+    if b >= 65u8 && b <= 90u8 { b + 32u8 } else { b }
+}
+
+/// True when `data` begins (after optional UTF-8 BOM, whitespace, and XML
+/// prologues/comments/DOCTYPE) with an `<svg` root start tag.
+pub fn is_svg_bytes(data: [u8]) -> bool {
+    let n = data.len()
+    let i: u64 = 0
+    if n >= 3 && data[0] == 0xEFu8 && data[1] == 0xBBu8 && data[2] == 0xBFu8 {
+        i = 3
+    }
+    let guards: u64 = 0
+    while guards < 16 && i < n {
+        guards += 1
+        while i < n && svg_is_ws(data[i]) { i += 1 }
+        if i + 4 <= n && data[i] == 60u8 && data[i + 1] == 63u8 {
+            i += 2
+            while i + 1 < n && !(data[i] == 63u8 && data[i + 1] == 62u8) { i += 1 }
+            if i + 1 < n { i += 2 } else { return false }
+            continue
+        }
+        if i + 7 <= n && data[i] == 60u8 && data[i + 1] == 33u8 && data[i + 2] == 45u8 && data[i + 3] == 45u8 {
+            i += 4
+            while i + 2 < n && !(data[i] == 45u8 && data[i + 1] == 45u8 && data[i + 2] == 62u8) { i += 1 }
+            if i + 2 < n { i += 3 } else { return false }
+            continue
+        }
+        if i + 2 < n && data[i] == 60u8 && data[i + 1] == 33u8 {
+            i += 2
+            while i < n && data[i] != 62u8 { i += 1 }
+            if i < n { i += 1 } else { return false }
+            continue
+        }
+        break
+    }
+    if i + 5 > n { return false }
+    if data[i] != 60u8 || svg_lower(data[i + 1]) != 115u8 || svg_lower(data[i + 2]) != 118u8 || svg_lower(data[i + 3]) != 103u8 {
+        return false
+    }
+    let after = data[i + 4]
+    svg_is_ws(after) || after == 62u8 || after == 47u8
+}
+
+fn svg_zero_rgba(w: u64, h: u64) -> Vec<u8> {
+    let total = std.u64.saturating_mul(std.u64.saturating_mul(w, h), 4)
+    let buf = std.bytes.Bytes.with_capacity(total)
+    for _ in 0..total { buf.push_byte(0u8) }
+    buf.into_vec()
+}
+
+fn svg_clamp_f64(v: f64, lo: f64, hi: f64) -> f64 {
+    if v < lo { lo } else if v > hi { hi } else { v }
+}
+
+fn svg_round_i64(v: f64) -> i64 {
+    if v >= 0.0 { (v + 0.5).to_i64() } else { (v - 0.5).to_i64() }
+}
+
+fn svg_parse_f64(raw: str) -> Option<f64> {
+    let s = raw.trim()
+    if s.len() == 0 { return .None }
+    let end: u64 = 0
+    if s.byte(0) == 43u8 || s.byte(0) == 45u8 { end = 1 }
+    let saw_digit = false
+    let saw_dot = false
+    while end < s.len() {
+        let b = s.byte(end)
+        if b >= 48u8 && b <= 57u8 { saw_digit = true; end += 1 }
+        else if b == 46u8 && !saw_dot { saw_dot = true; end += 1 }
+        else { break }
+    }
+    if !saw_digit { return .None }
+    let tok = s[0..end].clone()
+    let v: Option<f64> = try { Option.Some(std.num.parse_f64(tok)?) } catch { _ => Option.None }
+    v
+}
+
+fn svg_parse_nums(raw: str) -> Vec<f64> {
+    let out: Vec<f64> = []
+    let n = raw.len()
+    let i: u64 = 0
+    while i < n && out.len() < 16384 {
+        while i < n {
+            let b = raw.byte(i)
+            if svg_is_ws(b) || b == 44u8 { i += 1 } else { break }
+        }
+        if i >= n { break }
+        let start = i
+        if raw.byte(i) == 43u8 || raw.byte(i) == 45u8 { i += 1 }
+        let saw_digit = false
+        let saw_dot = false
+        while i < n {
+            let b = raw.byte(i)
+            if b >= 48u8 && b <= 57u8 { saw_digit = true; i += 1 }
+            else if b == 46u8 && !saw_dot { saw_dot = true; i += 1 }
+            else { break }
+        }
+        if saw_digit && i < n && (raw.byte(i) == 101u8 || raw.byte(i) == 69u8) {
+            let ei = i + 1
+            if ei < n && (raw.byte(ei) == 43u8 || raw.byte(ei) == 45u8) { ei += 1 }
+            let ed = false
+            while ei < n && raw.byte(ei) >= 48u8 && raw.byte(ei) <= 57u8 { ed = true; ei += 1 }
+            if ed { i = ei }
+        }
+        if !saw_digit { i = start + 1; continue }
+        let tok = raw[start..i].clone()
+        let v: Option<f64> = try { Option.Some(std.num.parse_f64(tok)?) } catch { _ => Option.None }
+        if v is .Some(f) { out.push(f) }
+    }
+    out
+}
+
+fn svg_attr_num(d: Dom, node: u64, attr: str, fallback: f64) -> f64 {
+    match d.attr(node, attr) {
+        .Some(raw) => svg_parse_f64(raw) ?? fallback,
+        .None => fallback,
+    }
+}
+
+fn svg_style_prop(d: Dom, node: u64, prop: str) -> Option<str> {
+    let raw = d.attr(node, "style") ?? ""
+    if raw.len() == 0 { return .None }
+    let found: Option<str> = .None
+    for part in raw.split(";") {
+        let colon = part.find(":") ?? continue
+        let k = cruor_css.to_ascii_lowercase(part[0..colon].trim().clone())
+        if k == prop {
+            let val = part[colon + 1..part.len()].trim().clone()
+            if val.len() > 0 { found = .Some(val) }
+        }
+    }
+    found
+}
+
+fn svg_prop(d: Dom, node: u64, prop: str) -> Option<str> {
+    match svg_style_prop(d, node, prop) {
+        .Some(v) => .Some(v),
+        .None => match d.attr(node, prop) {
+            .Some(v) => { let t = v.trim().clone(); if t.len() > 0 { .Some(t) } else { .None } },
+            .None => .None,
+        },
+    }
+}
+
+fn svg_parse_paint(raw: str, current_color: Color) -> (bool, Option<Color>) {
+    let t = cruor_css.to_ascii_lowercase(raw.trim().clone())
+    if t.len() == 0 { return (false, .None) }
+    if t == "none" || t == "transparent" { return (true, .None) }
+    if t == "currentcolor" { return (true, .Some(current_color)) }
+    if t.starts_with("url(") { return (false, .None) }
+    match parse_color(t) {
+        .Some(col) => (true, .Some(col)),
+        .None => (false, .None),
+    }
+}
+
+fn svg_apply_style(st: SvgState, d: Dom, node: u64) -> SvgState {
+    let out = st
+    match svg_prop(d, node, "fill") {
+        .Some(v) => { let (ok, col) = svg_parse_paint(v, out.current_color); if ok { out.fill = col } },
+        .None => {},
+    }
+    match svg_prop(d, node, "stroke") {
+        .Some(v) => { let (ok, col) = svg_parse_paint(v, out.current_color); if ok { out.stroke = col } },
+        .None => {},
+    }
+    match svg_prop(d, node, "opacity") {
+        .Some(v) => if svg_parse_f64(v) is .Some(f) { out.opacity = out.opacity * svg_clamp_f64(f, 0.0, 1.0) },
+        .None => {},
+    }
+    match svg_prop(d, node, "fill-opacity") {
+        .Some(v) => if svg_parse_f64(v) is .Some(f) { out.fill_opacity = out.fill_opacity * svg_clamp_f64(f, 0.0, 1.0) },
+        .None => {},
+    }
+    match svg_prop(d, node, "stroke-opacity") {
+        .Some(v) => if svg_parse_f64(v) is .Some(f) { out.stroke_opacity = out.stroke_opacity * svg_clamp_f64(f, 0.0, 1.0) },
+        .None => {},
+    }
+    match d.attr(node, "transform") {
+        .Some(tr) => { out = svg_apply_transform(out, tr) },
+        .None => {},
+    }
+    out
+}
+
+fn svg_apply_transform(st: SvgState, raw: str) -> SvgState {
+    let out = st
+    let low = cruor_css.to_ascii_lowercase(raw.trim().clone())
+    let i: u64 = 0
+    while i < low.len() {
+        let open = low[i..low.len()].find("(") ?? break
+        let name = low[i..i + open].trim().clone()
+        let arg_start = i + open + 1
+        let close = low[arg_start..low.len()].find(")") ?? break
+        let nums = svg_parse_nums(low[arg_start..arg_start + close].clone())
+        if name.ends_with("translate") && nums.len() >= 1 {
+            let tx = nums[0]
+            let ty = if nums.len() >= 2 { nums[1] } else { 0.0 }
+            out.ox += tx * out.sx
+            out.oy += ty * out.sy
+        } else if name.ends_with("scale") && nums.len() >= 1 {
+            let kx = nums[0]
+            let ky = if nums.len() >= 2 { nums[1] } else { kx }
+            out.sx *= kx
+            out.sy *= ky
+        }
+        i = arg_start + close + 1
+    }
+    out
+}
+
+fn svg_with_alpha(col: Color, mult: f64) -> Color {
+    let a = svg_clamp_f64(col.a.to_f64() * mult, 0.0, 255.0).to_u8()
+    Color.rgba(col.r, col.g, col.b, a)
+}
+
+fn svg_skip_tag(tag: str) -> bool {
+    tag == "defs" || tag == "clippath" || tag == "mask" || tag == "title"
+        || tag == "desc" || tag == "metadata" || tag == "style"
+        || tag == "lineargradient" || tag == "radialgradient"
+        || tag == "pattern" || tag == "symbol"
+}
+
+fn svg_walk(d: Dom, node: u64, st: SvgState, mut c: Canvas, depth: u64) {
+    if depth >= SVG_MAX_DEPTH || node >= d.len() { return }
+    for i in 0..d.child_count(node) {
+        let ch = d.child(node, i)
+        if d.kind(ch) != .Element { continue }
+        let tag = cruor_css.to_ascii_lowercase(d.tag(ch))
+        if svg_skip_tag(tag) { continue }
+        let cur = svg_apply_style(st, d, ch)
+        let fc: Option<Color> = match cur.fill { .Some(col) => .Some(svg_with_alpha(col, cur.opacity * cur.fill_opacity)), .None => .None }
+        let sc: Option<Color> = match cur.stroke { .Some(col) => .Some(svg_with_alpha(col, cur.opacity * cur.stroke_opacity)), .None => .None }
+        if tag == "g" || tag == "a" || tag == "svg" {
+            svg_walk(d, ch, cur, mut c, depth + 1)
+        } else if tag == "rect" {
+            svg_paint_rect(mut c, d, ch, cur, fc, sc)
+        } else if tag == "circle" {
+            let r = svg_attr_num(d, ch, "r", 0.0)
+            svg_paint_ellipse(mut c, cur.ox + svg_attr_num(d, ch, "cx", 0.0) * cur.sx, cur.oy + svg_attr_num(d, ch, "cy", 0.0) * cur.sy, r * cur.sx, r * cur.sy, fc, sc)
+        } else if tag == "ellipse" {
+            svg_paint_ellipse(mut c, cur.ox + svg_attr_num(d, ch, "cx", 0.0) * cur.sx, cur.oy + svg_attr_num(d, ch, "cy", 0.0) * cur.sy, svg_attr_num(d, ch, "rx", 0.0) * cur.sx, svg_attr_num(d, ch, "ry", 0.0) * cur.sy, fc, sc)
+        } else if tag == "line" {
+            if sc is .Some(col) {
+                svg_line(mut c, svg_round_i64(cur.ox + svg_attr_num(d, ch, "x1", 0.0) * cur.sx), svg_round_i64(cur.oy + svg_attr_num(d, ch, "y1", 0.0) * cur.sy), svg_round_i64(cur.ox + svg_attr_num(d, ch, "x2", 0.0) * cur.sx), svg_round_i64(cur.oy + svg_attr_num(d, ch, "y2", 0.0) * cur.sy), col)
+            }
+        } else if tag == "polygon" || tag == "polyline" {
+            svg_paint_poly(mut c, d.attr(ch, "points") ?? "", tag == "polygon", cur, fc, sc)
+        } else if tag == "path" {
+            svg_paint_path(mut c, d.attr(ch, "d") ?? "", cur, fc, sc)
+        }
+    }
+}
+
+/// Paints the contents of `<svg>` element `svg_node` mapped into
+/// `(dst_x, dst_y, dst_w, dst_h)` on `c`.
+pub fn paint_svg_node(d: Dom, svg_node: u64, dst_x: f64, dst_y: f64, dst_w: u64, dst_h: u64, current_color: Color, mut c: Canvas) {
+    if svg_node >= d.len() || dst_w == 0 || dst_h == 0 { return }
+    let ox = dst_x; let oy = dst_y; let sx = 1.0; let sy = 1.0
+    match d.attr(svg_node, "viewbox") {
+        .Some(vb) => {
+            let nums = svg_parse_nums(vb)
+            if nums.len() >= 4 && nums[2] > 0.0 && nums[3] > 0.0 {
+                sx = dst_w.to_f64() / nums[2]
+                sy = dst_h.to_f64() / nums[3]
+                ox = dst_x - nums[0] * sx
+                oy = dst_y - nums[1] * sy
+            }
+        },
+        .None => {},
+    }
+    let root = SvgState {
+        ox, oy, sx, sy,
+        fill: .Some(Color.rgb(0u8, 0u8, 0u8)),
+        stroke: .None,
+        opacity: 1.0,
+        fill_opacity: 1.0,
+        stroke_opacity: 1.0,
+        current_color,
+    }
+    let styled = svg_apply_style(root, d, svg_node)
+    svg_walk(d, svg_node, styled, mut c, 0)
+}
+
+fn svg_clamp_dims(wf: f64, hf: f64) -> (u64, u64) {
+    let w = if wf > 0.0 { wf } else { 300.0 }
+    let h = if hf > 0.0 { hf } else { 150.0 }
+    let maxd = if w > h { w } else { h }
+    if maxd > SVG_MAX_DIM.to_f64() {
+        let s = SVG_MAX_DIM.to_f64() / maxd
+        w = w * s; h = h * s
+    }
+    let wi = svg_round_i64(w); let hi = svg_round_i64(h)
+    let wu: u64 = if wi < 1i64 { 1u64 } else { wi.to_u64() }
+    let hu: u64 = if hi < 1i64 { 1u64 } else { hi.to_u64() }
+    (wu, hu)
+}
+
+/// Decodes an SVG XML byte slice into a transparent RGBA8 `Image`.
+pub fn decode_svg_image(data: [u8]) -> Image fails { Bad } {
+    if !is_svg_bytes(data) { fail Bad { at: 0 } }
+    let text = try { std.text.from_utf8_slice(data)? } catch { _ => fail Bad { at: 0 } }
+    let d = parse(text)
+    let svg_node = NO_PARENT
+    for i in 0..d.len() {
+        if d.kind(i) == .Element && cruor_css.to_ascii_lowercase(d.tag(i)) == "svg" {
+            svg_node = i; break
+        }
+    }
+    if svg_node == NO_PARENT { fail Bad { at: 0 } }
+    let vb_w = 0.0; let vb_h = 0.0
+    match d.attr(svg_node, "viewbox") {
+        .Some(vb) => {
+            let nums = svg_parse_nums(vb)
+            if nums.len() >= 4 && nums[2] > 0.0 && nums[3] > 0.0 { vb_w = nums[2]; vb_h = nums[3] }
+        },
+        .None => {},
+    }
+    let rw = (d.attr(svg_node, "width") ?? "").trim().clone()
+    let rh = (d.attr(svg_node, "height") ?? "").trim().clone()
+    let wf = if rw.len() > 0 && !(rw.ends_with("%") && vb_w > 0.0) { svg_parse_f64(rw) ?? vb_w } else { vb_w }
+    let hf = if rh.len() > 0 && !(rh.ends_with("%") && vb_h > 0.0) { svg_parse_f64(rh) ?? vb_h } else { vb_h }
+    let (w, h) = svg_clamp_dims(wf, hf)
+    let canvas = Canvas { width: w, height: h, pixels: svg_zero_rgba(w, h) }
+    paint_svg_node(d, svg_node, 0.0, 0.0, w, h, Color.rgb(0u8, 0u8, 0u8), mut canvas)
+    Image { width: w, height: h, pixels: canvas.pixels }
+}
+
+/// Decodes raster formats (PNG/BMP/GIF/JPEG/WebP) or SVG XML into an `Image`.
+pub fn decode_resource_image(bytes: [u8]) -> Image {
+    let img = try { decode(bytes)? } catch { Bad { .. } => empty_image() }
+    if img.width > 0 && img.height > 0 { return img }
+    if is_svg_bytes(bytes) {
+        return try { decode_svg_image(bytes)? } catch { Bad { .. } => empty_image() }
+    }
+    empty_image()
+}
