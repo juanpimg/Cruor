@@ -23,6 +23,7 @@ const ACT_RESOLVE: u64 = 1
 const ACT_REJECT: u64 = 2
 const ACT_COLLECT: u64 = 3
 const ACT_QUEUE_MICROTASK: u64 = 4
+const ACT_ASYNC_RESUME: u64 = 5
 fn Interp.is_promise(ix: Interp, v: Value) -> Option<u64> {
     match v {
         .Obj(h) => {
@@ -155,7 +156,6 @@ fn Interp.promise_reject_builtin(mut ix: Interp, args: Vec<Value>) -> Value {
     ix.promise_settle(h, PROMISE_REJECTED, arg(args, 0))
     Value.Obj(h)
 }
-
 // Native callback object: no body, only the action fields read by
 // Interp.call. `collector` is stored in `env` for ACT_COLLECT.
 fn Interp.make_promise_cb(mut ix: Interp, action: u64, target: Option<u64>, index: u64, collector: u64) -> Value {
@@ -171,7 +171,6 @@ fn Interp.make_promise_cb(mut ix: Interp, action: u64, target: Option<u64>, inde
     }
     f
 }
-
 // new Promise(executor): the executor runs synchronously with resolve and
 // reject callbacks; a throw rejects the promise.
 fn Interp.promise_ctor(mut ix: Interp, args: Vec<Value>) -> Value fails { JsError } {
@@ -193,7 +192,6 @@ fn Interp.promise_ctor(mut ix: Interp, args: Vec<Value>) -> Value fails { JsErro
     }
     Value.Obj(h)
 }
-
 fn Interp.collect_item(mut ix: Interp, col: u64, idx: u64, v: Value) {
     if idx < ix.heap[col].items.len() {
         ix.heap[col].items[idx] = v.clone()
@@ -210,7 +208,6 @@ fn Interp.collect_item(mut ix: Interp, col: u64, idx: u64, v: Value) {
         }
     }
 }
-
 fn Interp.promise_all(mut ix: Interp, args: Vec<Value>) -> Value {
     let result = ix.alloc_promise()
     let items = ix.iter_values(arg(args, 0))
@@ -249,7 +246,6 @@ fn Interp.promise_all(mut ix: Interp, args: Vec<Value>) -> Value {
     }
     Value.Obj(result)
 }
-
 fn Interp.promise_race(mut ix: Interp, args: Vec<Value>) -> Value {
     let result = ix.alloc_promise()
     let items = ix.iter_values(arg(args, 0))
@@ -276,7 +272,6 @@ fn Interp.promise_race(mut ix: Interp, args: Vec<Value>) -> Value {
     }
     Value.Obj(result)
 }
-
 // Runs a native promise callback (resolve/reject/collect) instead of a body.
 fn Interp.run_promise_callback(mut ix: Interp, h: u64, v: Value) -> Value {
     let action = ix.heap[h].promise_action
@@ -297,10 +292,13 @@ fn Interp.run_promise_callback(mut ix: Interp, h: u64, v: Value) -> Value {
         ix.collect_item(col, idx, v)
     } else if action == ACT_QUEUE_MICROTASK {
         ix.queue_microtask_value(v)
+    } else if action == ACT_ASYNC_RESUME {
+        let task = match target { .Some(t) => t, .None => 0 }
+        let rejected = ix.heap[h].promise_index == 1
+        ix.async_resume_callback(task, rejected, v)
     }
     Value.Undefined
 }
-
 fn Interp.run_job(mut ix: Interp, job: Microtask) {
     ix.push_root(Value.Obj(job.child))
     ix.push_root(job.on_ok.clone())
@@ -347,7 +345,6 @@ fn Interp.run_job(mut ix: Interp, job: Microtask) {
     }
     ix.pop_roots(5)
 }
-
 // Drop the drained prefix, keeping pending jobs in FIFO order.
 fn Interp.compact_jobs(mut ix: Interp) {
     if ix.job_head == 0u64 { return }
@@ -355,7 +352,6 @@ fn Interp.compact_jobs(mut ix: Interp) {
     while i < ix.jobs.len() { kept.push(ix.jobs[i].clone()); i += 1 }
     ix.jobs = kept; ix.job_head = 0
 }
-
 // Run queued microtasks until empty; enqueued jobs run after existing ones.
 pub fn Interp.drain_jobs(mut ix: Interp) {
     while ix.job_head < ix.jobs.len() {
@@ -368,7 +364,6 @@ pub fn Interp.drain_jobs(mut ix: Interp) {
     }
     ix.compact_jobs()
 }
-
 // W18 / P3.3b: budgeted drain so a host can run a bounded number of
 // microtasks and resume later without starving the rest of the system.
 pub fn Interp.drain_jobs_budget(mut ix: Interp, budget: u64) -> u64 {

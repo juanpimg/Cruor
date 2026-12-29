@@ -1,9 +1,29 @@
 # Async functions and `await` — design
 
-Status: design only (no code). Target: ES2017 async functions in the Blood
-tree-walking interpreter.
+Status: implemented in the tree-walking interpreter (interp_async.blood).
+Target: ES2017 async functions in the Blood tree-walking interpreter.
 
-## Current state
+## VM vs interpreter decision (measured)
+
+Before implementing, both execution engines were compared with the existing
+small tests (`blood1 test -k vm_compile` and `-k js_vm`):
+
+- `js_vm.blood` (490 lines) is a 20-opcode stack VM covering numbers, strings,
+  arrays, plain objects and recursive calls. Its compiler rejects `try`/`catch`
+  and async/await (`vm_compile: bytecode VM rejects try/catch and async/await`),
+  and it has no closures, promises/microtasks, DOM bindings, module loader or
+  GC integration.
+- The tree-walking interpreter already implements all of those, plus the live
+  mark-and-sweep GC, DOM/timers/fetch and module hooks. Completing the VM would
+  mean re-porting the whole runtime before even starting async/await or ES
+  modules, with a much larger regression surface.
+
+Decision: **extend the tree-walking interpreter** (replay with an await journal
+below), not the bytecode VM. This keeps the four work items (heap limit, GC,
+await ordering, ES modules) on one runtime and leaves `js_vm*.blood` as the
+isolated prototype it is.
+
+## Current state (before this work)
 
 - `parser*.blood` parses `async function` / async arrows as ordinary
   functions; `await` is a unary operator (`Expr.Unary(.Await, _)`).
