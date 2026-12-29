@@ -1,0 +1,157 @@
+namespace cruor
+
+// Single parent-side call point for isolated JS fetch()/XHR requests. The page
+// origin always comes from the parent's own session page_url; the child only
+// supplies the request descriptor. Future credentials/CSP/SRI fetch policy is
+// adapted here without changing the IPC protocol.
+
+pub struct IsoFetchResult {
+    pub ok: bool,
+    pub status: u16,
+    pub status_text: str,
+    pub url: str,
+    pub headers_json: str,
+    pub body: Vec<u8>,
+    pub error: str,
+}
+
+fn iso_fetch_header(h: FetchHeaders, name: str) -> str {
+    match fetch_headers_get(h, name) {
+        .Some(v) => v,
+        .None => "".clone(),
+    }
+}
+
+fn iso_fetch_headers_json(h: FetchHeaders, expose: str, with_creds: bool) -> str {
+    let out = "{"
+    let first = true
+    for pair in h.entries {
+        if !cors_response_header_exposed(pair.0.clone(), expose.clone(), with_creds) { continue }
+        if !first { out.push(",") }
+        out.push(iso_json_quote(pair.0.clone()))
+        out.push(":")
+        out.push(iso_json_quote(pair.1.clone()))
+        first = false
+    }
+    out.push("}")
+    out
+}
+
+pub fn iso_resolve_fetch_url(base: str, raw: str) -> str {
+    let trimmed = raw.trim().clone()
+    let low = iso_lower_ascii(trimmed.clone())
+    if low.starts_with("http://") || low.starts_with("https://") { return trimmed }
+    if base.trim().len() == 0 { return trimmed }
+    let resolved: Option<str> = try {
+        let b = http.parse_url(base.trim().clone())?
+        let next = http.resolve_location(b, trimmed.clone())?
+        Option.Some(http.url_text(next))
+    } catch { _ => Option.None }
+    match resolved {
+        .Some(u) => u,
+        .None => trimmed,
+    }
+}
+
+fn iso_fetch_fail(error: str) -> IsoFetchResult {
+    IsoFetchResult {
+        ok: false, status: 0u16, status_text: "".clone(), url: "".clone(),
+        headers_json: "{}".clone(), body: [], error: error.clone(),
+    }
+}
+
+pub fn iso_parent_fetch(
+    page_url: str,
+    jar: CookieJar,
+    now: u64,
+    allow_private: bool,
+    allowed_origins: Vec<str>,
+    target: str,
+    method_in: str,
+    headers_in: Vec<(str, str)>,
+    body: Vec<u8>,
+    credentials: str,
+) -> IsoFetchResult needs { http.Client } {
+    if !is_navigable_url(target.clone()) { return iso_fetch_fail("NetworkError".clone()) }
+    if !agent_origin_allowed(agent_host_from_url(target.clone()), allowed_origins) {
+        return iso_fetch_fail("Origin policy blocked".clone())
+    }
+    let method = match fetch_method_normalize(method_in.clone()) {
+        .Some(mm) => if fetch_method_is_forbidden(mm) { "".clone() } else { fetch_method_name(mm) },
+        .None => "".clone(),
+    }
+    if method.len() == 0 { return iso_fetch_fail("NetworkError".clone()) }
+    let page_origin_raw = origin_from_url(page_url)
+    let page_origin = if page_origin_raw.len() > 0 { page_origin_raw } else { "null".clone() }
+    let target_origin_raw = origin_from_url(target.clone())
+    let target_origin = if target_origin_raw.len() > 0 { target_origin_raw } else { "null".clone() }
+    let cross = !cors_same_origin(page_origin.clone(), target_origin)
+    let creds = iso_lower_ascii(credentials.trim().clone())
+    let with_creds = creds == "include"
+    let hdr_set = fetch_headers_new(FetchHeaderGuard.Request)
+    for pair in headers_in {
+        fetch_headers_append(mut hdr_set, pair.0.clone(), pair.1.clone())
+    }
+    let header_pairs: Vec<(str, str)> = []
+    let non_safelisted: Vec<str> = []
+    for pair in hdr_set.entries.clone() {
+        header_pairs.push((pair.0.clone(), pair.1.clone()))
+        if !cors_is_safelisted_request_header(pair.0.clone(), pair.1.clone()) {
+            non_safelisted.push(pair.0.clone())
+        }
+    }
+    if cross && cors_needs_preflight(method.clone(), non_safelisted.len()) {
+        let pre_opt = js_host_fetch_preflight(target.clone(), page_origin.clone(), method.clone(), non_safelisted.clone(), allow_private)
+        let pre_ok = match pre_opt {
+            .Some(pre) => {
+                let acao = iso_fetch_header(pre.headers.clone(), "access-control-allow-origin")
+                let acac = iso_fetch_header(pre.headers.clone(), "access-control-allow-credentials")
+                let acam = iso_fetch_header(pre.headers.clone(), "access-control-allow-methods")
+                let acah = iso_fetch_header(pre.headers.clone(), "access-control-allow-headers")
+                pre.status >= 200u16 && pre.status < 300u16
+                    && cors_check_preflight(page_origin.clone(), acao, acac, with_creds, acam, acah, method.clone(), non_safelisted.clone())
+            }
+            .None => false,
+        }
+        if !pre_ok { return iso_fetch_fail("CORS preflight blocked".clone()) }
+    }
+    let req = fetch_request_new(target.clone(), method.clone())
+    req.body = body.clone()
+    for pair in header_pairs {
+        req.headers.entries.push((pair.0.clone(), pair.1.clone()))
+    }
+    if cross { req.headers.entries.push(("origin".clone(), page_origin.clone())) }
+    let send_cookie = creds != "omit" && (!cross || with_creds)
+    if send_cookie {
+        let doc_site = cookie_site_for_url(page_url.clone())
+        let cross_site = doc_site.len() == 0u64 || cookie_site_for_url(target.clone()) != doc_site
+        let cookie = CookieJar.header_for_context(
+            jar, cookie_host_from_url(target.clone()), cookie_path_from_url(target.clone()),
+            cookie_secure_from_url(target.clone()), now, cross_site, false, true,
+        )
+        if cookie.len() > 0u64 { req.headers.entries.push(("cookie".clone(), cookie)) }
+    }
+    let resp = match fetch_host_execute(req, allow_private) {
+        .Some(r) => r,
+        .None => return iso_fetch_fail("NetworkError".clone()),
+    }
+    let resp_origin_raw = origin_from_url(resp.url.clone())
+    let resp_origin = if resp_origin_raw.len() > 0 { resp_origin_raw } else { "null".clone() }
+    let needs_cors = cross || !cors_same_origin(page_origin.clone(), resp_origin)
+    let cors_ok = if needs_cors {
+        let acao = iso_fetch_header(resp.headers.clone(), "access-control-allow-origin")
+        let acac = iso_fetch_header(resp.headers.clone(), "access-control-allow-credentials")
+        cors_check_response(page_origin.clone(), acao, acac, with_creds)
+    } else { true }
+    if !cors_ok { return iso_fetch_fail("CORS blocked".clone()) }
+    let hdrs_json = if needs_cors {
+        let expose = iso_fetch_header(resp.headers.clone(), "access-control-expose-headers")
+        iso_fetch_headers_json(resp.headers.clone(), expose, with_creds)
+    } else {
+        iso_fetch_headers_json(resp.headers.clone(), "".clone(), with_creds)
+    }
+    IsoFetchResult {
+        ok: true, status: resp.status, status_text: resp.status_text.clone(), url: resp.url.clone(),
+        headers_json: hdrs_json, body: resp.body.clone(), error: "".clone(),
+    }
+}

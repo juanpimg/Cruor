@@ -21,19 +21,30 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Net,
         || nav_has_arg(args.clone(), "--allow-private-networks")
     let json = nav_has_arg(args.clone(), "--json")
     let pos_all = agent_strip_egress_flags(args.clone())
-    let pos = nav_args_without(pos_all, "--isolated")
+    let pos1 = nav_args_without(pos_all, "--isolated")
+    let pos = nav_args_without(pos1, "--no-isolation")
     // --once is accepted: the step runner is one-shot by design.
     if pos.len() > 0 && pos[0] == "--ui" {
         let start: str = if pos.len() > 1 { pos[1].clone() } else { "fixtures/01-simple-article.html".clone() }
+        if nav_has_arg(args.clone(), "--no-isolation") {
+            std.sys.Stdio.eprintln("warning: --no-isolation runs web content in the main process without a sandbox")
+        }
         provide { http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: allow_private }), http.DnsLookup, ui.WindowHost, WorkerProcess } {
             run_browser(start)?
         }
         return 0u8
     }
+    if pos.len() > 0 && pos[0] == "--isolation-compare" && pos.len() > 1 {
+        let cw: u64 = if pos.len() > 2 { std.num.parse_u64(pos[2].clone()) ?? 1000u64 } else { 1000u64 }
+        provide { http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: allow_private }), http.DnsLookup, WorkerProcess } {
+            return iso_compare_cli(pos[1].clone(), cw)
+        }
+    }
     if pos.len() > 0 && pos[0] == "--isolation-probe" {
         let page: str = if pos.len() > 1 { pos[1].clone() } else { "".clone() }
+        let probe_private = allow_private || (pos.len() > 2 && pos[2] == "--allow-private")
         provide { http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: allow_private }), http.DnsLookup, WorkerProcess } {
-            return iso_probe_cli(page)
+            return iso_probe_cli(page, probe_private)
         }
     }
     if pos.len() > 0 && pos[0] == "--frame-probe" {
@@ -167,6 +178,7 @@ pub fn run_browser(start: str) needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, s
         hit_boxes: first.hit_boxes,
         page_url: first.url.clone(),
         iso: first_iso,
+        iso_has_timers: first.has_timers,
     }
     let outcome = provide { ui.WindowHost } {
         browser_loop(move state)
@@ -197,6 +209,7 @@ fn navigate(mut s: State, target: str) needs { std.sys.Fs, http.Client, std.sys.
     }
     iso_close_opt(old_iso)
     s.iso = loaded.iso
+    s.iso_has_timers = loaded.has_timers
     s.script_host = loaded.script_host
     s.url = loaded.url.clone()
     s.page_url = loaded.url.clone()
@@ -238,6 +251,7 @@ fn browser_loop(move state: State) -> (u8, FrameBudget) needs { ui.WindowHost, s
         r.reconcile_windows()
         flush_pending(mut s)
         iso_check_alive(mut s)
+        iso_tick(mut s)
         // Audit R2 #8/#9: drive due JS timers with the same wall clock used to
         // start the page; a fired callback repaints and invalidates the frame.
         tick_script_timers(mut s, wall_secs() * 1000)
@@ -388,6 +402,11 @@ fn browser_update(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { s
 /// `http.Client` and `std.sys.Clock`; the message handlers cannot, so they
 /// only set `pending`.
 fn flush_pending(mut s: State) needs { std.sys.Fs, std.sys.Clock, http.Client, std.sys.Env, WorkerProcess } {
+    if s.iso is .Some(_) {
+        let ap = agent_args_allow_private(std.os.args())
+        let ao = agent_collect_allowed_origins(std.os.args())
+        if iso_flush_pending_post(mut s, ap, ao) { return }
+    }
     if flush_pending_post(mut s) { return }
     let target = match s.pending.clone() {
         .Some(t) => t,

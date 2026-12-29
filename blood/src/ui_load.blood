@@ -20,26 +20,27 @@ struct Loaded {
     hit_boxes: Vec<HitBox> = [],
     /// Live isolated renderer child for this document (only with --isolated).
     iso: Option<IsolationSession> = .None,
+    has_timers: bool = false,
 }
 /// Loads a local document by path; remote navigation goes through
 /// `load_target_cached` so it can use the HTTP cache and cookie jar.
-fn load_target(target: str) -> Loaded needs { std.sys.Fs, std.sys.Clock } {
-    let width: u64 = 1000
+fn load_target(target: str, width: u64) -> Loaded needs { std.sys.Fs, std.sys.Clock } {
     let html = read_document(target.clone())
+    let base_dir = dir_name(target.clone())
     if html.len() == 0 {
         return Loaded {
             url: target.clone(),
-            base: target.clone(),
+            base: base_dir.clone(),
             status: "could not read ${target}".clone(),
             title: "Cruor".clone(),
             scripted: false,
             width: 0, height: 0, pixels: [], links: [], script_host: .None,
         }
     }
-    let (rendered, sh) = render_document_hosted(html, width, target.clone(), wall_secs() * 1000)
+    let (rendered, sh) = render_document_hosted(html, width, base_dir.clone(), wall_secs() * 1000)
     Loaded {
         url: target.clone(),
-        base: target.clone(),
+        base: base_dir.clone(),
         status: load_status(target.clone(), rendered, 200),
         title: rendered.title.clone(),
         scripted: rendered.has_scripts,
@@ -64,7 +65,7 @@ pub fn load_target_cached_policy(mut s: State, target: str, allow_private: bool,
     let local_exists: bool = try { std.sys.Fs.exists(target.trim().clone())? } catch { std.sys.IoError { .. } => false }
     let target = normalize_user_url(target, local_exists)
     if !is_navigable_url(target.clone()) {
-        let loaded = load_target(target)
+        let loaded = load_target(target, width)
         return (s.clone(), loaded)
     }
     let __oh = agent_host_from_url(target.clone()); if !agent_origin_allowed(__oh.clone(), allowed_origins.clone()) { return (s.clone(), Loaded { url: target.clone(), base: target.clone(), status: "blocked by origin policy: ${__oh}".clone(), title: "Cruor".clone(), scripted: false, width: 0, height: 0, pixels: [], links: [], script_host: .None }) }
@@ -150,6 +151,7 @@ fn iso_build_loaded(url: str, base: str, http_status: u64, move il: IsoLoaded) -
     let controls = il.controls
     let hit_boxes = il.hit_boxes
     let session = il.session
+    let has_timers = il.has_timers
     Loaded {
         url: url.clone(),
         base: base.clone(),
@@ -164,7 +166,195 @@ fn iso_build_loaded(url: str, base: str, http_status: u64, move il: IsoLoaded) -
         controls,
         hit_boxes,
         iso: session,
+        has_timers: il.has_timers,
     }
+}
+
+
+/// Executes a queued POST form submission under isolation: the parent sends
+/// the request and hands the response document to a fresh sandboxed child.
+pub fn iso_flush_pending_post(
+    mut s: State,
+    allow_private: bool,
+    allowed_origins: Vec<str>,
+) -> bool needs { std.sys.Fs, std.sys.Clock, http.Client, std.sys.Env, WorkerProcess } {
+    let req = match s.pending_post.clone() {
+        .Some(r) => r,
+        .None => return false,
+    }
+    s.pending_post = Option.None
+    let old_iso = s.iso.clone()
+    s.iso = Option.None
+    s.status = "posting ${req.url}...".clone()
+    match form_submit_execute(req.clone(), allow_private) {
+        .Some(resp) => {
+            let html = match (try std.text.from_utf8_slice(resp.body.view_of())) {
+                .Ok(t) => t,
+                .Err(_) => "".clone(),
+            }
+            let final_url = if resp.url.len() > 0u64 { resp.url.clone() } else { req.url.clone() }
+            let width: u64 = if s.view_w > 0 { s.view_w } else { 1000 }
+            let base_dir = if is_navigable_url(final_url.clone()) { materialize_base_dir(final_url.clone()) } else { dir_name(final_url.clone()) }
+            let session = match iso_session_spawn(allow_private, allowed_origins.clone()) {
+                .Ok(x) => x,
+                .Err(e) => {
+                    iso_close_opt(old_iso)
+                    let err_loaded = iso_loaded_error(final_url.clone(), base_dir.clone(), e, width)
+                    s.title = err_loaded.title
+                    s.width = err_loaded.width
+                    s.height = err_loaded.height
+                    s.pixels = err_loaded.pixels
+                    s.links = err_loaded.links
+                    s.controls = err_loaded.controls
+                    s.hit_boxes = err_loaded.hit_boxes
+                    s.status = err_loaded.status
+                    s.budget = FrameBudget.invalidate(s.budget.clone())
+                    s.needs_upload = true
+                    return true
+                }
+            }
+            let storage_in = host_storage_read_origin(s.data_dir.clone(), final_url.clone())
+            let (il, err) = iso_load_document(move session, html, final_url.clone(), base_dir.clone(), width, wall_secs() * 1000, storage_in, s.jar.clone(), allow_private, allowed_origins)
+            if err.len() > 0u64 {
+                iso_close_opt(old_iso)
+                let err_loaded = iso_loaded_error(final_url.clone(), base_dir.clone(), err, width)
+                s.title = err_loaded.title
+                s.width = err_loaded.width
+                s.height = err_loaded.height
+                s.pixels = err_loaded.pixels
+                s.links = err_loaded.links
+                s.controls = err_loaded.controls
+                s.hit_boxes = err_loaded.hit_boxes
+                s.status = err_loaded.status
+                s.budget = FrameBudget.invalidate(s.budget.clone())
+                s.needs_upload = true
+                return true
+            }
+            if il.storage.len() > 0u64 {
+                let _ = host_storage_write_origin(s.data_dir.clone(), final_url.clone(), il.storage.clone())
+            }
+            let loaded = iso_build_loaded(final_url.clone(), base_dir, resp.status.to_u64(), move il)
+            iso_close_opt(old_iso)
+            s.iso = loaded.iso
+            s.iso_has_timers = loaded.has_timers
+            s.url = loaded.url.clone()
+            s.page_url = loaded.url.clone()
+            s.doc_url = loaded.base.clone()
+            s.title = loaded.title
+            s.width = loaded.width
+            s.height = loaded.height
+            s.pixels = loaded.pixels
+            s.links = loaded.links
+            s.controls = loaded.controls
+            s.hit_boxes = loaded.hit_boxes
+            s.focused_control = Option.None
+            s.script_host = Option.None
+            s.scroll = 0
+            s.dy_carry = 0.0
+            s.revision += 1u64
+            s.budget = FrameBudget.invalidate(s.budget.clone())
+            s.needs_upload = true
+            s.status = "POST ${resp.status} ${resp.url}".clone()
+        }
+        .None => {
+            s.iso = old_iso
+            s.status = "POST failed: ${req.url}".clone()
+            s.budget = FrameBudget.invalidate(s.budget.clone())
+        }
+    }
+    true
+}
+
+
+/// Compares the legacy in-process render with the isolated renderer for one
+/// local/remote document (pixels, metadata and a typing interaction).
+pub fn iso_compare_cli(page: str, width: u64) -> u8 needs { std.sys.Fs, std.sys.Clock, http.Client, WorkerProcess, std.sys.Stdio } {
+    let w: u64 = if width > 0u64 { width } else { 1000u64 }
+    let base_state = State.empty()
+    base_state.view_w = w
+    let (s1, a) = load_target_cached_policy(mut base_state.clone(), page.clone(), false, [])
+    let (s2, b) = load_target_cached_isolated(mut base_state.clone(), page.clone(), false, [])
+    let dims_ok = a.width == b.width && a.height == b.height && a.pixels.len() == b.pixels.len()
+    let changed = iso_pixel_diff(a.pixels.clone(), b.pixels.clone(), dims_ok)
+    let links_ok = a.links.len() == b.links.len()
+    let controls_ok = a.controls.len() == b.controls.len()
+    let hits_ok = a.hit_boxes.len() == b.hit_boxes.len()
+    let title_ok = a.title == b.title
+    let controls_a = a.controls.clone()
+    let sa = iso_state_from_loaded(base_state.clone(), move a)
+    let sb = iso_state_from_loaded(base_state.clone(), move b)
+    let _ = s1
+    let _ = s2
+    let inter_ok = true
+    let inter_note = "none".clone()
+    let typed = false
+    for ctrl in controls_a.clone() {
+        if (ctrl.tag == "input" || ctrl.tag == "textarea") && ctrl.kind != "checkbox" && ctrl.kind != "submit" && ctrl.kind != "button" {
+            sa.focused_control = Option.Some(ctrl.clone())
+            sb.focused_control = Option.Some(ctrl.clone())
+            let _ = handle_form_key(mut sa, ui.KeyIn.Char { ch: 97u32 }, ui.Mods {}, false)
+            if sa.needs_relayout {
+                sa.needs_relayout = false
+                relayout_script_dom(mut sa)
+            }
+            let jar = sb.jar.clone()
+            let _ = iso_browser_key(mut sb, ui.KeyIn.Char { ch: 97u32 }, ui.Mods {}, false, jar)
+            inter_ok = sa.width == sb.width && sa.height == sb.height && iso_pixel_diff(sa.pixels.clone(), sb.pixels.clone(), true) == 0u64
+            inter_note = "type".clone()
+            typed = true
+            break
+        }
+    }
+    for ctrl in controls_a {
+        if ctrl.tag == "button" && ctrl.kind == "button" {
+                let cx = (ctrl.x + ctrl.w / 2u64).to_f32()
+                let cy = (ctrl.y + ctrl.h / 2u64).to_f32()
+                browser_handle_click(mut sa, cx, cy)
+                if sa.needs_relayout {
+                    sa.needs_relayout = false
+                    relayout_script_dom(mut sa)
+                }
+                let jar = sb.jar.clone()
+                let _ = iso_browser_click(mut sb, cx, cy, jar)
+                inter_ok = inter_ok && sa.width == sb.width && sa.height == sb.height && iso_pixel_diff(sa.pixels.clone(), sb.pixels.clone(), true) == 0u64
+                inter_note = if typed { "type+click".clone() } else { "click".clone() }
+                break
+            }
+    }
+    iso_close_state(mut sa)
+    iso_close_state(mut sb)
+    let ok = dims_ok && changed == 0u64 && links_ok && controls_ok && hits_ok && title_ok && inter_ok
+    std.sys.Stdio.eprintln("isolation-compare: page=${page} legacy=${sa.width}x${sa.height} isolated=${sb.width}x${sb.height} bytes_changed=${changed} links=${links_ok} controls=${controls_ok} hits=${hits_ok} title=${title_ok} interact=${inter_note}/${inter_ok} ok=${ok}")
+    if ok { 0u8 } else { 1u8 }
+}
+
+fn iso_pixel_diff(a: Vec<u8>, b: Vec<u8>, dims_ok: bool) -> u64 {
+    if !dims_ok || a.len() != b.len() { return a.len() + b.len() + 1u64 }
+    let changed: u64 = 0u64
+    let i: u64 = 0u64
+    while i < a.len() {
+        if a[i] != b[i] { changed += 1u64 }
+        i += 1u64
+    }
+    changed
+}
+
+fn iso_state_from_loaded(base: State, move loaded: Loaded) -> State {
+    let h = History.push(History.new(), loaded.url.clone())
+    let first_iso = loaded.iso
+    let s = State {
+        url: loaded.url.clone(), history: h, status: loaded.status, title: loaded.title.clone(),
+        loading: false, doc_url: loaded.base.clone(), width: loaded.width, height: loaded.height,
+        pixels: loaded.pixels, links: loaded.links, page_image: ui.ImageId.none(), needs_upload: true,
+        pending: Option.None, scroll: 0, budget: FrameBudget.new(), cache: base.cache.clone(), jar: base.jar.clone(),
+        revision: 1, dy_carry: 0.0, history_before_pending: History.new(),
+        data_dir: base.data_dir.clone(), script_host: loaded.script_host,
+        shell: Option.Some(ShellState.new(loaded.url.clone(), loaded.title.clone())),
+        controls: loaded.controls, hit_boxes: loaded.hit_boxes, page_url: loaded.url.clone(),
+        iso: first_iso, iso_has_timers: loaded.has_timers,
+    }
+    s.view_w = base.view_w
+    s
 }
 
 /// Loads `target` in the isolated child renderer (--isolated): the parent
@@ -188,9 +378,13 @@ pub fn load_target_cached_isolated(mut s: State, target: str, allow_private: boo
             .Err(e) => return (s.clone(), iso_loaded_error(target.clone(), base_dir, e, width)),
         }
         let now_ms = wall_secs() * 1000
-        let (il, err) = iso_load_document(move session, html, target.clone(), base_dir.clone(), width, now_ms, "".clone(), s.jar.clone(), allow_private, allowed_origins)
+        let storage_in = host_storage_read_origin(s.data_dir.clone(), target.clone())
+        let (il, err) = iso_load_document(move session, html, target.clone(), base_dir.clone(), width, now_ms, storage_in, s.jar.clone(), allow_private, allowed_origins)
         if err.len() > 0 {
             return (s.clone(), iso_loaded_error(target.clone(), base_dir, err, width))
+        }
+        if il.storage.len() > 0u64 {
+            let _ = host_storage_write_origin(s.data_dir.clone(), target.clone(), il.storage.clone())
         }
         let loaded = iso_build_loaded(target.clone(), base_dir, 200u64, move il)
         return (s.clone(), loaded)
@@ -230,9 +424,13 @@ pub fn load_target_cached_isolated(mut s: State, target: str, allow_private: boo
         .Ok(x) => x,
         .Err(e) => return (s.clone(), iso_loaded_error(final_url.clone(), base_dir.clone(), e, width)),
     }
-    let (il, err) = iso_load_document(move session, page.html.clone(), final_url.clone(), base_dir.clone(), width, now * 1000, "".clone(), s.jar.clone(), allow_private, allowed_origins)
+    let storage_in = host_storage_read_origin(s.data_dir.clone(), final_url.clone())
+    let (il, err) = iso_load_document(move session, page.html.clone(), final_url.clone(), base_dir.clone(), width, now * 1000, storage_in, s.jar.clone(), allow_private, allowed_origins)
     if err.len() > 0 {
         return (s.clone(), iso_loaded_error(final_url.clone(), base_dir.clone(), err, width))
+    }
+    if il.storage.len() > 0u64 {
+        let _ = host_storage_write_origin(s.data_dir.clone(), final_url.clone(), il.storage.clone())
     }
     let loaded = iso_build_loaded(final_url.clone(), base_dir, page.status, move il)
     (s.clone(), loaded)
@@ -241,7 +439,7 @@ pub fn load_target_cached_isolated(mut s: State, target: str, allow_private: boo
 fn load_target_cached(mut s: State, target: str) -> (State, Loaded) needs { std.sys.Fs, http.Client, std.sys.Clock, std.sys.Env, WorkerProcess } {
     let allow_private = agent_args_allow_private(std.os.args())
     let allowed_origins = agent_collect_allowed_origins(std.os.args())
-    if nav_has_arg(std.os.args(), "--isolated") {
+    if !nav_has_arg(std.os.args(), "--no-isolation") {
         return load_target_cached_isolated(mut s, target, allow_private, allowed_origins)
     }
     load_target_cached_policy(mut s, target, allow_private, allowed_origins)
