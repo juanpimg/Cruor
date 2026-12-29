@@ -1,0 +1,154 @@
+namespace cruor
+
+// Primitive wire writers/readers shared by the worker IPC framing
+// (`sandbox_protocol.blood`). All readers take an explicit `[pos, end)` window
+// and bounds-check lengths against the protocol caps before allocating.
+
+pub fn frame_write_str(mut out: std.bytes.Bytes, s: str) {
+    let bytes = std.bytes.of_str(s)
+    out.push_u32_le(bytes.len().to_u32())
+    out.push_bytes(bytes.view_of())
+}
+
+pub fn frame_write_opt_str(mut out: std.bytes.Bytes, v: Option<str>) {
+    match v {
+        .None => out.push_byte(0),
+        .Some(s) => {
+            out.push_byte(1)
+            frame_write_str(mut out, s.clone())
+        },
+    }
+}
+
+pub fn frame_write_str_vec(mut out: std.bytes.Bytes, v: Vec<str>) {
+    out.push_u32_le(v.len().to_u32())
+    let i: u64 = 0
+    while i < v.len() {
+        frame_write_str(mut out, v[i].clone())
+        i += 1
+    }
+}
+
+pub fn frame_write_pairs(mut out: std.bytes.Bytes, v: Vec<(str, str)>) {
+    out.push_u32_le(v.len().to_u32())
+    let i: u64 = 0
+    while i < v.len() {
+        frame_write_str(mut out, v[i].0.clone())
+        frame_write_str(mut out, v[i].1.clone())
+        i += 1
+    }
+}
+
+pub fn frame_write_bytes(mut out: std.bytes.Bytes, v: Vec<u8>) {
+    out.push_u32_le(v.len().to_u32())
+    out.push_bytes(v.view_of())
+}
+
+pub fn frame_read_u8(buf: [u8], pos: u64, end: u64) -> Option<(u8, u64)> {
+    if pos >= end { return .None }
+    .Some((buf[pos], pos + 1))
+}
+
+pub fn frame_read_u32_le(buf: [u8], pos: u64, end: u64) -> Option<(u32, u64)> {
+    if pos + 4 > end { return .None }
+    let v = buf[pos].to_u32()
+        | (buf[pos + 1].to_u32() << 8)
+        | (buf[pos + 2].to_u32() << 16)
+        | (buf[pos + 3].to_u32() << 24)
+    .Some((v, pos + 4))
+}
+
+pub fn frame_read_u64_le(buf: [u8], pos: u64, end: u64) -> Option<(u64, u64)> {
+    if pos + 8 > end { return .None }
+    let v: u64 = 0
+    let i: u64 = 0
+    while i < 8 {
+        v = v | (buf[pos + i].to_u64() << (i * 8))
+        i += 1
+    }
+    .Some((v, pos + 8))
+}
+
+pub fn frame_read_i64_le(buf: [u8], pos: u64, end: u64) -> Option<(i64, u64)> {
+    match frame_read_u64_le(buf, pos, end) {
+        .Some((v, p)) => .Some((v.to_i64(), p)),
+        .None => .None,
+    }
+}
+
+pub fn frame_try_from_utf8(bytes: Vec<u8>) -> Option<str> {
+    try {
+        .Some(std.text.from_utf8(bytes)?)
+    } catch {
+        std.Malformed { .. } => .None
+    }
+}
+
+pub fn frame_read_str(buf: [u8], pos: u64, end: u64) -> Option<(str, u64)> {
+    let (n, p1) = match frame_read_u32_le(buf, pos, end) { .Some(x) => x, .None => return .None }
+    if n.to_u64() > SANDBOX_MAX_STRING_BYTES { return .None }
+    if p1 + n.to_u64() > end { return .None }
+    let bytes: Vec<u8> = Vec.with_capacity(n.to_u64())
+    let i: u64 = 0
+    while i < n.to_u64() {
+        bytes.push(buf[p1 + i])
+        i += 1
+    }
+    let s = match frame_try_from_utf8(bytes) {
+        .Some(s) => s,
+        .None => return .None,
+    }
+    .Some((s, p1 + n.to_u64()))
+}
+
+pub fn frame_read_opt_str(buf: [u8], pos: u64, end: u64) -> Option<(Option<str>, u64)> {
+    let (flag, p1) = match frame_read_u8(buf, pos, end) { .Some(x) => x, .None => return .None }
+    if flag == 0 { return .Some((.None, p1)) }
+    if flag != 1 { return .None }
+    let (s, p2) = match frame_read_str(buf, p1, end) { .Some(x) => x, .None => return .None }
+    .Some((.Some(s), p2))
+}
+
+pub fn frame_read_str_vec(buf: [u8], pos: u64, end: u64) -> Option<(Vec<str>, u64)> {
+    let (count, p0) = match frame_read_u32_le(buf, pos, end) { .Some(x) => x, .None => return .None }
+    if count.to_u64() > SANDBOX_MAX_VEC_ITEMS { return .None }
+    let out: Vec<str> = Vec.with_capacity(count.to_u64())
+    let cursor: u64 = p0
+    let i: u64 = 0
+    while i < count.to_u64() {
+        let (s, np) = match frame_read_str(buf, cursor, end) { .Some(x) => x, .None => return .None }
+        out.push(s)
+        cursor = np
+        i += 1
+    }
+    .Some((out, cursor))
+}
+
+pub fn frame_read_pairs(buf: [u8], pos: u64, end: u64) -> Option<(Vec<(str, str)>, u64)> {
+    let (count, p0) = match frame_read_u32_le(buf, pos, end) { .Some(x) => x, .None => return .None }
+    if count.to_u64() > SANDBOX_MAX_VEC_ITEMS { return .None }
+    let out: Vec<(str, str)> = Vec.with_capacity(count.to_u64())
+    let cursor: u64 = p0
+    let i: u64 = 0
+    while i < count.to_u64() {
+        let (a, p1) = match frame_read_str(buf, cursor, end) { .Some(x) => x, .None => return .None }
+        let (b, p2) = match frame_read_str(buf, p1, end) { .Some(x) => x, .None => return .None }
+        out.push((a, b))
+        cursor = p2
+        i += 1
+    }
+    .Some((out, cursor))
+}
+
+pub fn frame_read_bytes_vec(buf: [u8], pos: u64, end: u64) -> Option<(Vec<u8>, u64)> {
+    let (n, p1) = match frame_read_u32_le(buf, pos, end) { .Some(x) => x, .None => return .None }
+    if n.to_u64() > SANDBOX_MAX_FRAME_BYTES { return .None }
+    if p1 + n.to_u64() > end { return .None }
+    let out: Vec<u8> = Vec.with_capacity(n.to_u64())
+    let i: u64 = 0
+    while i < n.to_u64() {
+        out.push(buf[p1 + i])
+        i += 1
+    }
+    .Some((out, p1 + n.to_u64()))
+}

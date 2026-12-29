@@ -1,0 +1,142 @@
+namespace cruor
+
+// Isolated worker event handling: tick/click/key events mutate the child DOM
+// and re-render using the cached in-memory resources.
+
+fn iso_read_control_value(d: Dom, node: u64, tag: str) -> str {
+    if node >= d.len() { return "".clone() }
+    if tag == "input" {
+        match d.attr(node, "value") { .Some(v) => v, .None => "".clone() }
+    } else if tag == "textarea" {
+        let out = ""
+        for i in 0..d.child_count(node) {
+            let ch = d.child(node, i)
+            if d.kind(ch) == .Text { out.push(d.text(ch)) }
+        }
+        out
+    } else {
+        "".clone()
+    }
+}
+
+fn iso_pop_last_char(s: str) -> str {
+    if s.len() == 0u64 { return "".clone() }
+    let i: u64 = 0u64
+    let last_start: u64 = 0u64
+    while i < s.len() {
+        last_start = i
+        let (_, n) = char_at(s.clone(), i)
+        if n == 0u64 { break }
+        i += n
+    }
+    s[0..last_start].clone()
+}
+
+pub fn iso_find_control(controls: Vec<PageControl>, node: u64) -> Option<PageControl> {
+    for c in controls {
+        if c.node == node { return Option.Some(c.clone()) }
+    }
+    Option.None
+}
+
+pub fn iso_worker_event(
+    id: u64,
+    kind: str,
+    x: i64,
+    y: i64,
+    value: str,
+    now_ms: u64,
+    mut st: RendererWorkerState,
+) -> Vec<SandboxFrame> needs { WorkerProcess, std.sys.Fs, std.sys.Net } {
+    if value.len() > 256u64 { return iso_error_frames(id, 5u32, "event value too large".clone()) }
+    let doc_opt = match st.iso.clone() {
+        .Some(d) => d,
+        .None => return iso_error_frames(id, 5u32, "no document loaded".clone()),
+    }
+    let out: Vec<SandboxFrame> = []
+    provide { std.sys.MemFs } {
+        for pair in doc_opt.resources.clone() {
+            let _ = iso_mem_write(pair.0.clone(), pair.1.clone())
+        }
+        let doc = doc_opt.clone()
+        let sh = match doc.sh.clone() {
+            .Some(s) => s,
+            .None => return iso_error_frames(id, 5u32, "no script host".clone()),
+        }
+        doc.now_ms = now_ms
+        let sh2 = sh
+        let sh = sh2
+        if kind == "tick" {
+            let (next_sh, _fired) = sh.run_due(now_ms)
+            sh = next_sh
+        } else if kind == "click" {
+            let node = if x >= 0i64 { x.to_u64() } else { 0xFFFFFFFFFFFFFFFFu64 }
+            let (ran, prevented) = sh.ix.dispatch_node_click(node)
+            let _ = ran
+            if !prevented {
+                let _ = toggle_details_at(mut sh.ix.dom, node)
+                match iso_find_control(doc.controls.clone(), node) {
+                    .Some(ctrl) => {
+                        if ctrl.tag == "input" && ctrl.kind == "checkbox" {
+                            let _ = form_toggle_checkbox(mut sh.ix.dom, node)
+                        } else if ctrl.tag == "select" {
+                            let _ = cycle_select_option(mut sh.ix.dom, node)
+                        } else {
+                            match form_submit_for_control(sh.ix.dom.clone(), ctrl.clone(), doc.url.clone()) {
+                                .Some(req) => { doc.form = Option.Some(req) },
+                                .None => {},
+                            }
+                        }
+                    }
+                    .None => {},
+                }
+            }
+        } else if kind == "key" {
+            let node = if x >= 0i64 { x.to_u64() } else { 0xFFFFFFFFFFFFFFFFu64 }
+            let form_id = if y >= 0i64 { y.to_u64() } else { 0xFFFFFFFFFFFFFFFFu64 }
+            match iso_find_control(doc.controls.clone(), node) {
+                .Some(ctrl) => {
+                    if ctrl.tag == "input" || ctrl.tag == "textarea" {
+                        let cur = iso_read_control_value(sh.ix.dom.clone(), node, ctrl.tag.clone())
+                        if value == "enter" {
+                            if form_id != NO_PARENT && form_id < sh.ix.dom.len() {
+                                match form_submit_request(sh.ix.dom.clone(), form_id, doc.url.clone()) {
+                                    .Some(req) => { doc.form = Option.Some(req) },
+                                    .None => {},
+                                }
+                            }
+                        } else if value == "backspace" {
+                            let next = iso_pop_last_char(cur)
+                            let _ = form_set_input_value(mut sh.ix.dom, node, next)
+                        } else if value == "space" {
+                            let next = "${cur} "
+                            let _ = form_set_input_value(mut sh.ix.dom, node, next)
+                        } else {
+                            let next = "${cur}${value}"
+                            let _ = form_set_input_value(mut sh.ix.dom, node, next)
+                        }
+                    }
+                }
+                .None => {},
+            }
+        } else {
+            return iso_error_frames(id, 5u32, "unknown event kind".clone())
+        }
+        let rendered = finish_render(
+            sh.ix.dom.clone(), doc.width, doc.base.clone(), sh.scripts_run, sh.error.clone(),
+        )
+        let form_out = doc.form.clone()
+        doc.form = Option.None
+        let meta = iso_meta_encode_with_form(rendered.clone(), form_out)
+        out.push(SandboxFrame.Out { id, msg: WorkerOut.Doc { meta } })
+        let px = iso_pixel_frames(id, rendered.clone())
+        for f in px { out.push(f.clone()) }
+        doc.dom = sh.ix.dom.clone()
+        doc.sh = Option.Some(sh)
+        doc.controls = rendered.controls.clone()
+        doc.hit_boxes = rendered.hit_boxes.clone()
+        st.iso = Option.Some(doc)
+    }
+    out
+}
+
