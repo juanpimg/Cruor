@@ -1,0 +1,252 @@
+namespace js
+
+// Driver for the explicit-continuation evaluator used by async functions and
+// generators. Frames live in the heap object's `cont` stack; the engine runs
+// until the task completes, awaits a promise, or yields a value.
+
+pub fn expr_needs_frame(e: Expr) -> bool {
+    expr_has_await(e) || expr_has_yield(e)
+}
+
+pub fn stmt_needs_frame(s: Stmt) -> bool {
+    stmt_has_await(s) || stmt_has_yield(s)
+}
+
+pub fn Interp.async_sync_eval(mut ix: Interp, expr: Expr) -> AsyncSignal {
+    let outcome: Result<Value, Value> = try {
+        Result.Ok(ix.eval(expr.clone())?)
+    } catch {
+        JsError.Thrown { value } => Result.Err(value),
+    }
+    match outcome {
+        .Ok(v) => signal_normal(v),
+        .Err(e) => signal_throw(e),
+    }
+}
+
+pub fn Interp.async_sync_exec(mut ix: Interp, stmt: Stmt) -> AsyncSignal {
+    let outcome: Result<Flow, Value> = try {
+        Result.Ok(ix.exec(stmt.clone())?)
+    } catch {
+        JsError.Thrown { value } => Result.Err(value),
+    }
+    match outcome {
+        .Ok(flow) => match flow {
+            .Normal => signal_normal(Value.Undefined),
+            .Return(v) => AsyncSignal { kind: .Return, value: v },
+            .Break => AsyncSignal { kind: .Break, value: Value.Undefined },
+            .Continue => AsyncSignal { kind: .Continue, value: Value.Undefined },
+        },
+        .Err(e) => signal_throw(e),
+    }
+}
+
+fn Interp.async_attach_await(mut ix: Interp, task: u64, promise_h: u64) {
+    let ok = ix.make_promise_cb(ACT_ASYNC_RESUME, Option.Some(task), 0, 0)
+    let err = ix.make_promise_cb(ACT_ASYNC_RESUME, Option.Some(task), 1, 0)
+    let args: Vec<Value> = []
+    args.push(ok)
+    args.push(err)
+    let _ = try {
+        Option.Some(ix.promise_then(Value.Obj(promise_h), args)?)
+    } catch {
+        JsError.Thrown { value } => Option.Some(value)
+    }
+}
+
+// Run one task/generator step loop. mode 0 = async function task, 1 = generator.
+fn Interp.async_engine_run(mut ix: Interp, obj: u64, mode: u64, has_resume: bool, resume: AsyncSignal) -> EngineOutcome {
+    let saved_caller = ix.current
+    match ix.heap[obj].cont_frame {
+        .Some(f) => ix.current = f,
+        .None => {},
+    }
+    let has_child = has_resume
+    let child = resume.clone()
+    while true {
+        let depth = ix.heap[obj].cont.len()
+        if depth == 0 {
+            ix.current = saved_caller
+            if has_child {
+                return EngineOutcome.Done(child.clone())
+            }
+            return EngineOutcome.Done(signal_normal(Value.Undefined))
+        }
+        let top_idx = depth - 1
+        let top = ix.heap[obj].cont[top_idx].clone()
+        let step: Result<AsyncAction, Value> = try {
+            Result.Ok(ix.async_step_cont(obj, top, has_child, child.clone())?)
+        } catch {
+            JsError.Thrown { value } => Result.Err(value)
+        }
+        let action = match step {
+            .Ok(a) => a,
+            .Err(v) => AsyncAction.Complete(signal_throw(v)),
+        }
+        match action {
+            .Replace(c) => {
+                ix.heap[obj].cont[top_idx] = c
+                has_child = false
+                child = signal_normal(Value.Undefined)
+            },
+            .Push(parent, child_c) => {
+                ix.heap[obj].cont[top_idx] = parent
+                ix.heap[obj].cont.push(child_c)
+                has_child = false
+                child = signal_normal(Value.Undefined)
+            },
+            .Complete(sig) => {
+                let popped: Option<AsyncCont> = try { Option.Some(ix.heap[obj].cont.pop()?) } catch { std.NotFound { .. } => Option.None }
+                let _ = popped
+                has_child = true
+                child = sig
+            },
+            .Await(updated, promise_h) => {
+                ix.heap[obj].cont[top_idx] = updated
+                ix.heap[obj].cont_frame = Option.Some(ix.current)
+                ix.current = saved_caller
+                if mode == 0 {
+                    ix.async_attach_await(obj, promise_h)
+                    return EngineOutcome.Awaiting
+                }
+                return EngineOutcome.Yielded(Value.Undefined)
+            },
+            .Yield(updated, v) => {
+                ix.heap[obj].cont[top_idx] = updated
+                ix.heap[obj].cont_frame = Option.Some(ix.current)
+                ix.current = saved_caller
+                return EngineOutcome.Yielded(v)
+            },
+        }
+    }
+    EngineOutcome.Done(signal_normal(Value.Undefined))
+}
+
+fn Interp.async_finish_task(mut ix: Interp, task: u64, sig: AsyncSignal) {
+    let result = ix.heap[task].async_result
+    let mkey = ix.heap[task].async_module_key.clone()
+    ix.heap[task].cont = []
+    ix.heap[task].cont_frame = Option.None
+    match sig.kind {
+        .Throw => ix.promise_settle(result, PROMISE_REJECTED, sig.value.clone()),
+        .Return => ix.promise_resolve(result, sig.value.clone()),
+        _ => ix.promise_resolve(result, Value.Undefined),
+    }
+    if mkey != "" {
+        for i in 0..ix.module_cache.len() {
+            if ix.module_cache[i].key == mkey { ix.module_cache[i].status = 2 }
+        }
+        ix.module_refresh_namespaces()
+        if sig.kind == .Throw { ix.module_errors.push(sig.value.clone()) }
+    }
+}
+
+fn Interp.async_run_task(mut ix: Interp, task: u64, has_resume: bool, resume: AsyncSignal) {
+    if task >= ix.heap.len() || !ix.heap[task].async_task { return }
+    ix.push_root(Value.Obj(task))
+    let outcome = ix.async_engine_run(task, 0, has_resume, resume)
+    match outcome {
+        .Done(sig) => ix.async_finish_task(task, sig),
+        _ => {},
+    }
+    ix.pop_roots(1)
+}
+
+// Promise reaction callback: deliver the settled value/rejection to the
+// suspended await frame and continue from the exact saved instruction.
+pub fn Interp.async_resume_callback(mut ix: Interp, task: u64, rejected: bool, v: Value) {
+    if task >= ix.heap.len() || !ix.heap[task].async_task { return }
+    let sig = if rejected { signal_throw(v.clone()) } else { signal_normal(v.clone()) }
+    ix.async_run_task(task, true, sig)
+}
+
+// Bind parameters/this/arguments/super and hoist a function body into a fresh
+// frame for an async task. Returns the frame id.
+fn Interp.async_setup_function_frame(mut ix: Interp, h: u64, this_v: Value, args: Vec<Value>) -> u64 fails { JsError } {
+    let parent = ix.heap[h].env
+    let caller = ix.current
+    let id = ix.push_frame(parent, true)
+    ix.current = id
+    let params = ix.heap[h].params.clone()
+    let i = 0
+    while i < params.len() {
+        let prm = params[i].clone()
+        if prm.rest {
+            let restv: Vec<Value> = []
+            let j = i
+            while j < args.len() {
+                restv.push(args[j].clone())
+                j += 1
+            }
+            let arr = ix.alloc_array(restv)
+            ix.frames[id].vars.push(Binding { name: prm.name.clone(), value: Value.Obj(arr) })
+            break
+        }
+        let a = if i < args.len() { args[i].clone() } else { Value.Undefined }
+        let bound = match prm.default {
+            .Some(e) => match a {
+                .Undefined => ix.eval(e)?,
+                other => other,
+            },
+            .None => a,
+        }
+        ix.frames[id].vars.push(Binding { name: prm.name.clone(), value: bound })
+        i += 1
+    }
+    let fname = ix.heap[h].name.clone()
+    if fname != "" {
+        ix.frames[id].vars.push(Binding { name: fname, value: Value.Obj(h) })
+    }
+    if !ix.heap[h].arrow {
+        ix.frames[id].vars.push(Binding { name: "this", value: this_v.clone() })
+        let args_arr = ix.alloc_array(args.clone())
+        ix.frames[id].vars.push(Binding { name: "arguments", value: Value.Obj(args_arr) })
+        ix.frames[id].vars.push(Binding { name: "new.target", value: Value.Undefined })
+    }
+    match ix.heap[h].super_val.clone() {
+        .Some(sv) => ix.frames[id].vars.push(Binding { name: "super", value: sv }),
+        .None => {},
+    }
+    let body = ix.heap[h].body.clone()
+    ix.hoist(body.clone())
+    ix.hoist_lexical_tdz(body)
+    ix.current = caller
+    id
+}
+
+pub fn Interp.call_async_function(mut ix: Interp, h: u64, move this_v: Value, move args: Vec<Value>) -> Value {
+    let result = ix.alloc_promise()
+    let task = ix.alloc_object(Option.Some(OBJECT_PROTO))
+    ix.heap[task].async_task = true
+    ix.heap[task].async_fn = Value.Obj(h)
+    ix.heap[task].async_this = this_v.clone()
+    ix.heap[task].async_args = args.clone()
+    ix.heap[task].async_result = result
+    let setup: Result<u64, Value> = try {
+        Result.Ok(ix.async_setup_function_frame(h, this_v, args)?)
+    } catch {
+        JsError.Thrown { value } => Result.Err(value),
+    }
+    match setup {
+        .Err(e) => {
+            ix.promise_settle(result, PROMISE_REJECTED, e)
+            return Value.Obj(result)
+        },
+        .Ok(frame) => {
+            ix.heap[task].cont_frame = Option.Some(frame)
+            let body = ix.heap[h].body.clone()
+            ix.heap[task].cont.push(new_cont(AsyncContKind.Block(body, false)))
+        },
+    }
+    ix.async_run_task(task, false, signal_normal(Value.Undefined))
+    Value.Obj(result)
+}
+
+fn Interp.async_step_cont(mut ix: Interp, obj: u64, move cont: AsyncCont, has_child: bool, child: AsyncSignal) -> AsyncAction fails { JsError } {
+    match cont.kind.clone() {
+        .Expr(e) => ix.async_step_expr(cont, e, has_child, child)?,
+        .Stmt(s) => ix.async_step_stmt(cont, s, has_child, child)?,
+        .Block(_, _) | .Try(_, _, _, _) | .While(_, _) | .DoWhile(_, _) | .For(_, _, _, _) | .ForIn(_, _, _, _, _) | .Switch(_, _) => ix.async_step_control(cont, has_child, child)?,
+        .ModuleWait(deps) => ix.async_step_module_wait(obj, cont, deps, has_child, child)?,
+    }
+}

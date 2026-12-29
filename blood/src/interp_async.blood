@@ -1,23 +1,14 @@
 namespace js
 
-// ES2017 async functions and `await` via replay with an await journal.
-// The tree-walking interpreter has no continuations, so an async body replays
-// from the start on each resume (like generators): awaits before the cursor
-// return their journaled outcome without re-evaluating the operand, and the
-// next pending await suspends with a private sentinel that try/catch/finally
-// pass through untouched. Each settled awaited promise resumes via a normal
-// promise microtask job, preserving FIFO ordering with promises and timers.
+// Synchronous top-level `await` helper. Async functions and generators use the
+// explicit-continuation engine in async_step.blood; a top-level await outside
+// that engine keeps the historical synchronous unwrap for scripts.
 
 pub fn Interp.is_await_signal(ix: Interp, v: Value) -> bool {
-    match v {
-        .Obj(h) => h == ix.await_marker,
-        _ => false,
-    }
+    false
 }
 
-// `await` at script top level keeps the historical synchronous unwrap.
-fn Interp.eval_await_sync(mut ix: Interp, v: Value) -> Value fails { JsError } {
-    // ECMA-262 §27.7.5.3: drain pending microtasks so settled chains resolve.
+pub fn Interp.eval_await_sync(mut ix: Interp, v: Value) -> Value fails { JsError } {
     ix.drain_jobs()
     match ix.is_promise(v.clone()) {
         .Some(h) => {
@@ -34,215 +25,11 @@ fn Interp.eval_await_sync(mut ix: Interp, v: Value) -> Value fails { JsError } {
     }
 }
 
-// Suspend the current async task on a promise (wrapping non-promises like
-// `await 1` in an already-fulfilled promise so it still yields a microtask).
-fn Interp.await_value(mut ix: Interp, v: Value) -> Value fails { JsError } {
-    let ph = match ix.is_promise(v.clone()) {
-        .Some(h) => h,
-        .None => {
-            let h = ix.alloc_promise()
-            ix.promise_settle(h, PROMISE_FULFILLED, v)
-            h
-        },
-    }
-    ix.async_suspended = true
-    ix.async_suspended_promise = ph
-    fail JsError.Thrown { value: Value.Obj(ix.await_marker) }
-}
-
-// Await expression: replay journal first so the operand is not re-evaluated.
 pub fn Interp.eval_await_expr(mut ix: Interp, move e: Expr) -> Value fails { JsError } {
-    if ix.async_active {
-        let idx = ix.async_seen
-        ix.async_seen += 1
-        if idx < ix.async_skip {
-            let rejected = if idx < ix.async_journal_rejected.len() {
-                ix.async_journal_rejected[idx]
-            } else {
-                false
-            }
-            let val = if idx < ix.async_journal_values.len() {
-                ix.async_journal_values[idx].clone()
-            } else {
-                Value.Undefined
-            }
-            if rejected { fail JsError.Thrown { value: val } }
-            return val
-        }
-        let v = ix.eval(e)?
-        return ix.await_value(v)?
-    }
     let v = ix.eval(e)?
     ix.eval_await_sync(v)?
 }
 
 pub fn Interp.eval_await(mut ix: Interp, v: Value) -> Value fails { JsError } {
-    if ix.async_active {
-        return ix.await_value(v)?
-    }
     ix.eval_await_sync(v)?
-}
-
-// Calling an async function allocates its result promise and starts the body
-// synchronously until its first await.
-pub fn Interp.call_async_function(mut ix: Interp, h: u64, move this_v: Value, move args: Vec<Value>) -> Value {
-    let result = ix.alloc_promise()
-    let task = ix.alloc_object(Option.Some(OBJECT_PROTO))
-    ix.heap[task].async_task = true
-    ix.heap[task].async_fn = Value.Obj(h)
-    ix.heap[task].async_this = this_v
-    ix.heap[task].async_args = args
-    ix.heap[task].async_result = result
-    ix.heap[task].async_values = []
-    ix.heap[task].async_rejected = []
-    ix.async_resume_task(task)
-    Value.Obj(result)
-}
-
-// Attach resume callbacks to the awaited promise; promise_then marks it
-// handled and queues a microtask even when already settled.
-fn Interp.async_attach(mut ix: Interp, task: u64, promise_h: u64) {
-    let ok = ix.make_promise_cb(ACT_ASYNC_RESUME, Option.Some(task), 0, 0)
-    let err = ix.make_promise_cb(ACT_ASYNC_RESUME, Option.Some(task), 1, 0)
-    let args: Vec<Value> = []
-    args.push(ok)
-    args.push(err)
-    let _ = try {
-        Option.Some(ix.promise_then(Value.Obj(promise_h), args)?)
-    } catch {
-        JsError.Thrown { value } => Option.Some(value)
-    }
-}
-
-// Promise reaction callback: record the awaited outcome and replay the body.
-pub fn Interp.async_resume_callback(mut ix: Interp, task: u64, rejected: bool, v: Value) {
-    if task >= ix.heap.len() || !ix.heap[task].async_task { return }
-    ix.heap[task].async_values.push(v.clone())
-    ix.heap[task].async_rejected.push(rejected)
-    ix.async_resume_task(task)
-}
-
-fn Interp.async_resume_task(mut ix: Interp, task: u64) {
-    if task >= ix.heap.len() || !ix.heap[task].async_task { return }
-    let result = ix.heap[task].async_result
-    let fnv = ix.heap[task].async_fn.clone()
-    let fh = match fnv {
-        .Obj(x) => x,
-        _ => {
-            ix.promise_settle(result, PROMISE_REJECTED, Value.Undefined)
-            return
-        },
-    }
-    if ix.call_depth >= ix.max_call_depth {
-        let err = ix.make_error("RangeError", "Maximum call stack size exceeded")
-        ix.promise_settle(result, PROMISE_REJECTED, err)
-        return
-    }
-    ix.push_root(Value.Obj(task))
-    let parent = ix.heap[fh].env
-    let this_v = ix.heap[task].async_this.clone()
-    let args = ix.heap[task].async_args.clone()
-    let params = ix.heap[fh].params.clone()
-    let body = ix.heap[fh].body.clone()
-    let fname = ix.heap[fh].name.clone()
-    let arrow = ix.heap[fh].arrow
-    let super_val = ix.heap[fh].super_val.clone()
-    let caller = ix.current
-    ix.call_depth += 1
-    let id = ix.push_frame(parent, true)
-    ix.current = id
-
-    // Save outer replay state (nested async calls inside an async body).
-    let o_active = ix.async_active
-    let o_seen = ix.async_seen
-    let o_skip = ix.async_skip
-    let o_vals = ix.async_journal_values.clone()
-    let o_rej = ix.async_journal_rejected.clone()
-    let o_susp = ix.async_suspended
-    let o_prom = ix.async_suspended_promise
-    let o_task = ix.async_task
-    let saved_steps = ix.steps
-    ix.steps = 0
-    ix.async_active = true
-    ix.async_seen = 0
-    ix.async_skip = ix.heap[task].async_values.len()
-    ix.async_journal_values = ix.heap[task].async_values.clone()
-    ix.async_journal_rejected = ix.heap[task].async_rejected.clone()
-    ix.async_suspended = false
-    ix.async_suspended_promise = 0
-    ix.async_task = task
-
-    let outcome: Outcome = try {
-        let i = 0
-        while i < params.len() {
-            let prm = params[i].clone()
-            if prm.rest {
-                let restv: Vec<Value> = []
-                let j = i
-                while j < args.len() {
-                    restv.push(args[j].clone())
-                    j += 1
-                }
-                let arr = ix.alloc_array(restv)
-                ix.frames[id].vars.push(Binding { name: prm.name.clone(), value: Value.Obj(arr) })
-                break
-            }
-            let a = if i < args.len() { args[i].clone() } else { Value.Undefined }
-            let bound = match prm.default {
-                .Some(e) => match a {
-                    .Undefined => ix.eval(e)?,
-                    other => other,
-                },
-                .None => a,
-            }
-            ix.frames[id].vars.push(Binding { name: prm.name.clone(), value: bound })
-            i += 1
-        }
-        if fname != "" {
-            ix.frames[id].vars.push(Binding { name: fname, value: Value.Obj(fh) })
-        }
-        if !arrow {
-            ix.frames[id].vars.push(Binding { name: "this", value: this_v })
-            let args_arr = ix.alloc_array(args.clone())
-            ix.frames[id].vars.push(Binding { name: "arguments", value: Value.Obj(args_arr) })
-            ix.frames[id].vars.push(Binding { name: "new.target", value: Value.Undefined })
-        }
-        match super_val {
-            .Some(sv) => ix.frames[id].vars.push(Binding { name: "super", value: sv }),
-            .None => {},
-        }
-        ix.hoist(body.clone())
-        Outcome.Flow(ix.exec_body(body)?)
-    } catch {
-        JsError.Thrown { value } => Outcome.Thrown(value),
-    }
-
-    let suspended = ix.async_suspended
-    let pending_promise = ix.async_suspended_promise
-    ix.async_active = o_active
-    ix.async_seen = o_seen
-    ix.async_skip = o_skip
-    ix.async_journal_values = o_vals
-    ix.async_journal_rejected = o_rej
-    ix.async_suspended = o_susp
-    ix.async_suspended_promise = o_prom
-    ix.async_task = o_task
-    ix.steps = saved_steps
-    ix.current = caller
-    ix.call_depth -= 1
-
-    match outcome {
-        .Flow(flow) => match flow {
-            .Return(v) => ix.promise_resolve(result, v),
-            _ => ix.promise_resolve(result, Value.Undefined),
-        },
-        .Thrown(v) => {
-            if ix.is_await_signal(v.clone()) && suspended {
-                ix.async_attach(task, pending_promise)
-            } else {
-                ix.promise_settle(result, PROMISE_REJECTED, v)
-            }
-        },
-    }
-    ix.pop_roots(1)
 }

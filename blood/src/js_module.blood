@@ -40,6 +40,7 @@ pub struct ModuleEntry {
     pub stars: Vec<str>,
     pub deps: Vec<str>,
     pub namespace_obj: Option<u64>,
+    pub eval_promise: u64,
 }
 
 // --- module cache helpers ---------------------------------------------------
@@ -173,26 +174,6 @@ fn Interp.module_refresh_namespaces(mut ix: Interp) {
     }
 }
 
-fn Interp.module_instantiate_empty(mut ix: Interp, key: str) {
-    if ix.module_find(key.clone()) is .Some(_) { return }
-    let caller = ix.current
-    let frame = ix.push_frame(0, true)
-    ix.current = frame
-    ix.define("this", Value.Undefined)
-    ix.current = caller
-    ix.module_cache.push(ModuleEntry {
-        key: key.clone(),
-        base_key: key.clone(),
-        frame,
-        status: 2,
-        stmts: [],
-        export_map: [],
-        stars: [],
-        deps: [],
-        namespace_obj: Option.None,
-    })
-}
-
 fn Interp.module_instantiate(mut ix: Interp, key: str, source: str, base_key: str) -> () fails { JsError } {
     if ix.module_find(key.clone()) is .Some(_) { return }
     let tokens = tokenize(source)
@@ -227,6 +208,7 @@ fn Interp.module_instantiate(mut ix: Interp, key: str, source: str, base_key: st
         stars: [],
         deps: [],
         namespace_obj: Option.None,
+        eval_promise: 0,
     })
 
     let deps: Vec<str> = []
@@ -240,7 +222,10 @@ fn Interp.module_instantiate(mut ix: Interp, key: str, source: str, base_key: st
                 target_key = pair.0.clone()
                 ix.module_instantiate(pair.0.clone(), pair.1.clone(), pair.0.clone())?
             },
-            .None => ix.module_instantiate_empty(resolved.clone()),
+            .None => {
+                let err = ix.make_error("TypeError", "Failed to resolve module '${imp.spec}'")
+                fail JsError.Thrown { value: err }
+            },
         }
         deps.push(target_key.clone())
         if imp.default_local != "" {
@@ -280,7 +265,10 @@ fn Interp.module_instantiate(mut ix: Interp, key: str, source: str, base_key: st
                 target_key = pair.0.clone()
                 ix.module_instantiate(pair.0.clone(), pair.1.clone(), pair.0.clone())?
             },
-            .None => ix.module_instantiate_empty(resolved.clone()),
+            .None => {
+                let err = ix.make_error("TypeError", "Failed to resolve module '${re.spec}'")
+                fail JsError.Thrown { value: err }
+            },
         }
         deps.push(target_key.clone())
         if re.imported == "*" {
@@ -305,7 +293,10 @@ fn Interp.module_instantiate(mut ix: Interp, key: str, source: str, base_key: st
                 target_key = pair.0.clone()
                 ix.module_instantiate(pair.0.clone(), pair.1.clone(), pair.0.clone())?
             },
-            .None => ix.module_instantiate_empty(resolved.clone()),
+            .None => {
+                let err = ix.make_error("TypeError", "Failed to resolve module '${spec}'")
+                fail JsError.Thrown { value: err }
+            },
         }
         deps.push(target_key.clone())
         stars.push(target_key)
@@ -323,34 +314,67 @@ fn Interp.module_evaluate(mut ix: Interp, key: str) -> Option<Value> {
     }
     let status = ix.module_cache[idx].status
     if status == 2 || status == 1 { return Option.None }
-    ix.module_cache[idx].status = 1
     let entry = ix.module_cache[idx].clone()
+    let result = ix.alloc_promise()
+    ix.module_cache[idx].status = 1
+    ix.module_cache[idx].eval_promise = result
+    ix.module_eval_stack.push(key.clone())
+    let wait_deps: Vec<str> = []
     for dep in entry.deps.clone() {
-        match ix.module_evaluate(dep) {
-            .Some(err) => {
-                ix.module_cache[idx].status = 2
-                ix.module_refresh_namespaces()
-                return Option.Some(err)
+        let ancestor = false
+        for k in ix.module_eval_stack.clone() {
+            if k == dep { ancestor = true }
+        }
+        if !ancestor { wait_deps.push(dep.clone()) }
+    }
+    for dep in wait_deps.clone() {
+        match ix.module_find(dep.clone()) {
+            .Some(di) => {
+                if ix.module_cache[di].status == 0 {
+                    match ix.module_evaluate(dep) {
+                        .Some(err) => {
+                            let _ = ix.module_eval_stack.pop() ?? "".clone()
+                            ix.module_cache[idx].status = 2
+                            ix.module_refresh_namespaces()
+                            ix.promise_settle(result, PROMISE_REJECTED, err.clone())
+                            return Option.Some(err)
+                        },
+                        .None => {},
+                    }
+                }
             },
             .None => {},
         }
     }
-    let caller = ix.current
-    let saved_steps = ix.steps
-    ix.current = entry.frame
-    ix.steps = 0
-    let outcome: Outcome = try {
-        Outcome.Flow(ix.exec_body(entry.stmts.clone())?)
-    } catch {
-        JsError.Thrown { value } => Outcome.Thrown(value)
-    }
-    ix.steps = saved_steps
-    ix.current = caller
-    ix.module_cache[idx].status = 2
-    ix.module_refresh_namespaces()
+    let _ = ix.module_eval_stack.pop() ?? "".clone()
+    let task = ix.alloc_object(Option.Some(OBJECT_PROTO))
+    ix.heap[task].async_task = true
+    ix.heap[task].async_result = result
+    ix.heap[task].async_module_key = key.clone()
+    ix.heap[task].cont_frame = Option.Some(entry.frame)
+    ix.heap[task].cont = []
+    ix.heap[task].cont.push(new_cont(AsyncContKind.Block(entry.stmts.clone(), false)))
+    ix.heap[task].cont.push(new_cont(AsyncContKind.ModuleWait(wait_deps)))
+    ix.push_root(Value.Obj(task))
+    let outcome = ix.async_engine_run(task, 0, false, signal_normal(Value.Undefined))
+    ix.pop_roots(1)
     match outcome {
-        .Flow(_) => Option.None,
-        .Thrown(v) => Option.Some(v),
+        .Done(sig) => {
+            ix.heap[task].cont = []
+            ix.heap[task].cont_frame = Option.None
+            ix.module_cache[idx].status = 2
+            ix.module_refresh_namespaces()
+            match sig.kind {
+                .Throw => {
+                    ix.promise_settle(result, PROMISE_REJECTED, sig.value.clone())
+                    return Option.Some(sig.value)
+                },
+                .Return => ix.promise_resolve(result, sig.value.clone()),
+                _ => ix.promise_resolve(result, Value.Undefined),
+            }
+            Option.None
+        },
+        _ => Option.None,
     }
 }
 

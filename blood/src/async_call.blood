@@ -1,0 +1,123 @@
+namespace js
+
+// Function/method call expression frame split from async_expr.blood.
+
+fn Interp.async_step_call(mut ix: Interp, move cont: AsyncCont, callee: Expr, args: Vec<Expr>, optional: bool, has_child: bool, child: AsyncSignal) -> AsyncAction fails { JsError } {
+    // Stage layout:
+    // 0/1: evaluate receiver+key or plain callee; vals[0]=f, vals[1..]=args
+    // 2: arg loop / call; stage 2 is start of next arg; stage 3 consumes arg
+    match callee.clone() {
+        .Member(obj, key) => {
+            if cont.stage == 0 { return ix.expr_start_child(cont, obj) }
+            if cont.stage == 1 {
+                let pair = expr_take_child(cont, has_child, child.clone())
+                if !pair.1 { return AsyncAction.Complete(child.clone()) }
+                let c = pair.0
+                c.vals.push(c.pending_value.clone())
+                return ix.expr_start_child(c, key)
+            }
+            if cont.stage == 2 {
+                let pair = expr_take_child(cont, has_child, child.clone())
+                if !pair.1 { return AsyncAction.Complete(child.clone()) }
+                let c = pair.0
+                let base = c.vals[0].clone()
+                let f = ix.get_member(base.clone(), c.pending_value.clone())?
+                let cc = c
+                cc.vals = [f, base]
+                cc.index = 0
+                cc.stage = 3
+                return AsyncAction.Replace(cc)
+            }
+        },
+        .OptMember(obj, key) => {
+            if cont.stage == 0 { return ix.expr_start_child(cont, obj) }
+            if cont.stage == 1 {
+                let pair = expr_take_child(cont, has_child, child.clone())
+                if !pair.1 { return AsyncAction.Complete(child.clone()) }
+                let c = pair.0
+                if expr_nullish(c.pending_value.clone()) {
+                    return AsyncAction.Complete(signal_normal(Value.Undefined))
+                }
+                c.vals.push(c.pending_value.clone())
+                return ix.expr_start_child(c, key)
+            }
+            if cont.stage == 2 {
+                let pair = expr_take_child(cont, has_child, child.clone())
+                if !pair.1 { return AsyncAction.Complete(child.clone()) }
+                let c = pair.0
+                let base = c.vals[0].clone()
+                let f = ix.get_member(base.clone(), c.pending_value.clone())?
+                if optional && expr_nullish(f.clone()) {
+                    return AsyncAction.Complete(signal_normal(Value.Undefined))
+                }
+                let cc = c
+                cc.vals = [f, base]
+                cc.index = 0
+                cc.stage = 3
+                return AsyncAction.Replace(cc)
+            }
+        },
+        other => {
+            if cont.stage == 0 { return ix.expr_start_child(cont, other) }
+            if cont.stage == 1 {
+                let pair = expr_take_child(cont, has_child, child.clone())
+                if !pair.1 { return AsyncAction.Complete(child.clone()) }
+                let c = pair.0
+                if optional && expr_nullish(c.pending_value.clone()) {
+                    return AsyncAction.Complete(signal_normal(Value.Undefined))
+                }
+                let f = c.pending_value.clone()
+                let cc = c
+                cc.vals = [f, Value.Undefined]
+                cc.index = 0
+                cc.stage = 3
+                return AsyncAction.Replace(cc)
+            }
+        },
+    }
+    // Argument loop (stage 3 start, stage 4 consume).
+    if cont.stage == 3 {
+        let c = cont
+        if c.index >= args.len() {
+            let f = c.vals[0].clone()
+            let base = c.vals[1].clone()
+            let cargs: Vec<Value> = []
+            let i: u64 = 2
+            while i < c.vals.len() {
+                cargs.push(c.vals[i].clone())
+                i += 1
+            }
+            let r = ix.call(f, base, cargs)?
+            return AsyncAction.Complete(signal_normal(r))
+        }
+        let a = args[c.index].clone()
+        match a {
+            .Spread(inner) => {
+                let cc = c
+                cc.flag = true
+                return ix.expr_start_child(cc, inner)
+            },
+            other => {
+                let cc = c
+                cc.flag = false
+                return ix.expr_start_child(cc, other)
+            },
+        }
+    }
+    if cont.stage == 4 {
+        let pair = expr_take_child(cont, has_child, child.clone())
+        if !pair.1 { return AsyncAction.Complete(child.clone()) }
+        let c = pair.0
+        if c.flag {
+            let vals = ix.iter_values_checked(c.pending_value.clone())?
+            for v in vals { c.vals.push(v.clone()) }
+            c.flag = false
+        } else {
+            c.vals.push(c.pending_value.clone())
+        }
+        c.index += 1
+        c.stage = 3
+        return AsyncAction.Replace(c)
+    }
+    return AsyncAction.Complete(signal_normal(Value.Undefined))
+}

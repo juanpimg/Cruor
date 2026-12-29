@@ -1,0 +1,405 @@
+namespace js
+
+// Resumable statement and control-flow frames for the explicit-continuation
+// async/generator engine.
+
+fn Interp.stmt_enter_scope(mut ix: Interp, move cont: AsyncCont) -> AsyncCont {
+    let c = cont
+    if c.frame is .None {
+        let prev = ix.current
+        let id = ix.push_frame(prev, false)
+        ix.current = id
+        c.prev = Option.Some(prev)
+        c.frame = Option.Some(id)
+    }
+    c
+}
+
+fn Interp.stmt_exit_scope(mut ix: Interp, move cont: AsyncCont) -> AsyncCont {
+    let c = cont
+    match c.prev {
+        .Some(p) => ix.current = p,
+        .None => {},
+    }
+    c.frame = Option.None
+    c.prev = Option.None
+    c
+}
+
+fn sig_kind_code(k: AsyncSignalKind) -> u8 {
+    match k {
+        .Normal => 0,
+        .Return => 1,
+        .Break => 2,
+        .Continue => 3,
+        .Throw => 4,
+    }
+}
+
+fn pending_signal(cont: AsyncCont) -> AsyncSignal {
+    match cont.pending_kind {
+        1 => AsyncSignal { kind: .Return, value: cont.pending_value.clone() },
+        2 => AsyncSignal { kind: .Break, value: Value.Undefined },
+        3 => AsyncSignal { kind: .Continue, value: Value.Undefined },
+        4 => AsyncSignal { kind: .Throw, value: cont.pending_value.clone() },
+        _ => signal_normal(Value.Undefined),
+    }
+}
+
+fn set_pending(move cont: AsyncCont, sig: AsyncSignal) -> AsyncCont {
+    let c = cont
+    c.pending_kind = sig_kind_code(sig.kind)
+    c.pending_value = sig.value.clone()
+    c
+}
+
+fn for_init_lexical(init: Option<Stmt>) -> bool {
+    match init {
+        .Some(s) => match s {
+            .Var(_, _, lexical) => lexical,
+            .Destructure { names: _, init: _, from_object: _, lexical, rest: _ } => lexical,
+            _ => false,
+        },
+        .None => false,
+    }
+}
+
+fn Interp.stmt_bind_destructure(mut ix: Interp, names: Vec<str>, v: Value, from_object: bool, lexical: bool, rest: bool) -> () fails { JsError } {
+    for i in 0..names.len() {
+        let is_rest = rest && i + 1 == names.len()
+        let item = if is_rest {
+            ix.rest_of(v.clone(), from_object, names.clone(), i)?
+        } else {
+            let key = if from_object { Value.Str(names[i].clone()) } else { Value.Number(i.to_f64()) }
+            ix.get_member(v.clone(), key)?
+        }
+        if lexical {
+            ix.define(names[i].clone(), item)
+        } else {
+            ix.declare_var(names[i].clone(), item)
+        }
+    }
+}
+
+pub fn Interp.async_step_stmt(mut ix: Interp, move cont: AsyncCont, move s: Stmt, has_child: bool, child: AsyncSignal) -> AsyncAction fails { JsError } {
+    match move s {
+        .ExprStmt(e) => {
+            if cont.stage == 0 { return ix.expr_start_child(cont, e) }
+            let pair = expr_take_child(cont, has_child, child.clone())
+            if !pair.1 { return AsyncAction.Complete(child.clone()) }
+            ix.last = pair.0.pending_value.clone()
+            return AsyncAction.Complete(signal_normal(Value.Undefined))
+        },
+        .Var(name, init, lexical) => {
+            if cont.stage == 0 {
+                match init {
+                    .Some(e) => return ix.expr_start_child(cont, e),
+                    .None => {
+                        if lexical { ix.define(name, Value.Undefined) }
+                        return AsyncAction.Complete(signal_normal(Value.Undefined))
+                    },
+                }
+            }
+            let pair = expr_take_child(cont, has_child, child.clone())
+            if !pair.1 { return AsyncAction.Complete(child.clone()) }
+            let v = pair.0.pending_value.clone()
+            if lexical { ix.define(name, v) } else { ix.declare_var(name, v) }
+            return AsyncAction.Complete(signal_normal(Value.Undefined))
+        },
+        .VarGroup(inner) => {
+            if cont.stage == 0 {
+                let c = cont
+                c.stage = 1
+                return AsyncAction.Push(c, new_cont(AsyncContKind.Block(inner, false)))
+            }
+            return AsyncAction.Complete(child.clone())
+        },
+        .Block(stmts) => {
+            if cont.stage == 0 {
+                let c = cont
+                c.stage = 1
+                return AsyncAction.Push(c, new_cont(AsyncContKind.Block(stmts, true)))
+            }
+            return AsyncAction.Complete(child.clone())
+        },
+        .If(cond, then_s, else_s) => {
+            if cont.stage == 0 { return ix.expr_start_child(cont, cond) }
+            if cont.stage == 1 {
+                let pair = expr_take_child(cont, has_child, child.clone())
+                if !pair.1 { return AsyncAction.Complete(child.clone()) }
+                let c = pair.0
+                let branch = if Value.truthy(c.pending_value.clone()) { then_s } else { else_s }
+                c.stage = 2
+                return AsyncAction.Push(c, new_cont(AsyncContKind.Block(branch, true)))
+            }
+            return AsyncAction.Complete(child.clone())
+        },
+        .Return(opt) => {
+            if cont.stage == 0 {
+                match opt {
+                    .Some(e) => return ix.expr_start_child(cont, e),
+                    .None => return AsyncAction.Complete(AsyncSignal { kind: .Return, value: Value.Undefined }),
+                }
+            }
+            let pair = expr_take_child(cont, has_child, child.clone())
+            if !pair.1 { return AsyncAction.Complete(child.clone()) }
+            return AsyncAction.Complete(AsyncSignal { kind: .Return, value: pair.0.pending_value.clone() })
+        },
+        .Throw(e) => {
+            if cont.stage == 0 { return ix.expr_start_child(cont, e) }
+            let pair = expr_take_child(cont, has_child, child.clone())
+            if !pair.1 { return AsyncAction.Complete(child.clone()) }
+            return AsyncAction.Complete(signal_throw(pair.0.pending_value.clone()))
+        },
+        .Destructure { names, init, from_object, lexical, rest } => {
+            if cont.stage == 0 {
+                match init {
+                    .Some(e) => return ix.expr_start_child(cont, e),
+                    .None => {
+                        ix.stmt_bind_destructure(names, Value.Undefined, from_object, lexical, rest)?
+                        return AsyncAction.Complete(signal_normal(Value.Undefined))
+                    },
+                }
+            }
+            let pair = expr_take_child(cont, has_child, child.clone())
+            if !pair.1 { return AsyncAction.Complete(child.clone()) }
+            ix.stmt_bind_destructure(names, pair.0.pending_value.clone(), from_object, lexical, rest)?
+            return AsyncAction.Complete(signal_normal(Value.Undefined))
+        },
+        .While(cond, body) => {
+            if cont.stage == 0 {
+                let c = cont
+                c.stage = 1
+                return AsyncAction.Push(c, new_cont(AsyncContKind.While(cond, body)))
+            }
+            return AsyncAction.Complete(child.clone())
+        },
+        .DoWhile(body, cond) => {
+            if cont.stage == 0 {
+                let c = cont
+                c.stage = 1
+                return AsyncAction.Push(c, new_cont(AsyncContKind.DoWhile(body, cond)))
+            }
+            return AsyncAction.Complete(child.clone())
+        },
+        .For { init, cond, step, body } => {
+            if cont.stage == 0 {
+                let c = cont
+                c.stage = 1
+                return AsyncAction.Push(c, new_cont(AsyncContKind.For(init, cond, step, body)))
+            }
+            return AsyncAction.Complete(child.clone())
+        },
+        .ForIn { name, iterable, body, is_of, declare, lexical } => {
+            if cont.stage == 0 {
+                let c = cont
+                c.stage = 1
+                return AsyncAction.Push(c, new_cont(AsyncContKind.ForIn(name, iterable, is_of, declare, lexical, body)))
+            }
+            return AsyncAction.Complete(child.clone())
+        },
+        .Switch(subj, cases) => {
+            if cont.stage == 0 {
+                let c = cont
+                c.stage = 1
+                return AsyncAction.Push(c, new_cont(AsyncContKind.Switch(subj, cases)))
+            }
+            return AsyncAction.Complete(child.clone())
+        },
+        .Try { block, param, handler, finalizer } => {
+            if cont.stage == 0 {
+                let c = cont
+                c.stage = 1
+                return AsyncAction.Push(c, new_cont(AsyncContKind.Try(block, param, handler, finalizer)))
+            }
+            return AsyncAction.Complete(child.clone())
+        },
+        .Break => return AsyncAction.Complete(AsyncSignal { kind: .Break, value: Value.Undefined }),
+        .Continue => return AsyncAction.Complete(AsyncSignal { kind: .Continue, value: Value.Undefined }),
+        .Empty => return AsyncAction.Complete(signal_normal(Value.Undefined)),
+        other => {
+            let sig = ix.async_sync_exec(other)
+            return AsyncAction.Complete(sig)
+        },
+    }
+}
+
+pub fn Interp.async_step_control(mut ix: Interp, move cont: AsyncCont, has_child: bool, child: AsyncSignal) -> AsyncAction fails { JsError } {
+    let kind = cont.kind.clone()
+    match kind {
+        .Block(stmts, use_frame) => {
+            if cont.stage == 0 {
+                let c = cont
+                if use_frame {
+                    let cc = ix.stmt_enter_scope(c)
+                    ix.hoist_lexical_tdz(stmts.clone())
+                    ix.hoist_block_functions(stmts.clone())
+                    cc.stage = 1
+                    cc.index = 0
+                    return AsyncAction.Replace(cc)
+                }
+                c.stage = 1
+                c.index = 0
+                return AsyncAction.Replace(c)
+            }
+            if cont.stage == 1 {
+                if cont.index >= stmts.len() {
+                    let c = cont
+                    if use_frame { ix.stmt_exit_scope(c) }
+                    return AsyncAction.Complete(signal_normal(Value.Undefined))
+                }
+                let st = stmts[cont.index].clone()
+                let c = cont
+                if !stmt_needs_frame(st.clone()) {
+                    let sig = ix.async_sync_exec(st)
+                    if sig.kind == .Normal {
+                        c.index += 1
+                        return AsyncAction.Replace(c)
+                    }
+                    if use_frame { ix.stmt_exit_scope(c) }
+                    return AsyncAction.Complete(sig)
+                }
+                c.stage = 2
+                return AsyncAction.Push(c, new_cont(AsyncContKind.Stmt(st)))
+            }
+            // stage 2: child statement finished
+            let c = cont
+            if child.kind == .Normal {
+                c.index += 1
+                c.stage = 1
+                return AsyncAction.Replace(c)
+            }
+            if use_frame { ix.stmt_exit_scope(c) }
+            return AsyncAction.Complete(child.clone())
+        },
+        .Try(block, param, handler, finalizer) => {
+            if cont.stage == 0 {
+                let c = cont
+                c.stage = 1
+                return AsyncAction.Push(c, new_cont(AsyncContKind.Block(block, true)))
+            }
+            if cont.stage == 1 {
+                let c = cont
+                if child.kind == .Throw && handler.len() > 0 {
+                    let prev = ix.current
+                    let hf = ix.push_frame(prev, false)
+                    ix.current = hf
+                    match param {
+                        .Some(name) => ix.define(name, child.value.clone()),
+                        .None => {},
+                    }
+                    c.prev = Option.Some(prev)
+                    c.frame = Option.Some(hf)
+                    c.stage = 2
+                    return AsyncAction.Push(c, new_cont(AsyncContKind.Block(handler, false)))
+                }
+                let cp = set_pending(c, child)
+                if finalizer is .Some(_) {
+                    let cc = cp
+                    cc.stage = 3
+                    let fin = match finalizer { .Some(f) => f, .None => [] }
+                    return AsyncAction.Push(cc, new_cont(AsyncContKind.Block(fin, true)))
+                }
+                return AsyncAction.Complete(child.clone())
+            }
+            if cont.stage == 2 {
+                let c = cont
+                match c.prev {
+                    .Some(p) => ix.current = p,
+                    .None => {},
+                }
+                c.prev = Option.None
+                c.frame = Option.None
+                let cp = set_pending(c, child)
+                if finalizer is .Some(_) {
+                    let cc = cp
+                    cc.stage = 3
+                    let fin = match finalizer { .Some(f) => f, .None => [] }
+                    return AsyncAction.Push(cc, new_cont(AsyncContKind.Block(fin, true)))
+                }
+                return AsyncAction.Complete(pending_signal(cp))
+            }
+            // stage 3: finalizer finished
+            let c = cont
+            if child.kind == .Normal {
+                return AsyncAction.Complete(pending_signal(c))
+            }
+            return AsyncAction.Complete(child.clone())
+        },
+        .While(cond, body) => {
+            if cont.stage == 0 {
+                if !expr_needs_frame(cond.clone()) {
+                    let sig = ix.async_sync_eval(cond.clone())
+                    if sig.kind != .Normal { return AsyncAction.Complete(sig) }
+                    if !Value.truthy(sig.value) { return AsyncAction.Complete(signal_normal(Value.Undefined)) }
+                    let c = cont
+                    c.stage = 2
+                    return AsyncAction.Push(c, new_cont(AsyncContKind.Block(body, true)))
+                }
+                return ix.expr_start_child(cont, cond)
+            }
+            if cont.stage == 1 {
+                let pair = expr_take_child(cont, has_child, child.clone())
+                if !pair.1 { return AsyncAction.Complete(child.clone()) }
+                let c = pair.0
+                if !Value.truthy(c.pending_value.clone()) {
+                    return AsyncAction.Complete(signal_normal(Value.Undefined))
+                }
+                c.stage = 2
+                return AsyncAction.Push(c, new_cont(AsyncContKind.Block(body, true)))
+            }
+            // stage 2: body finished
+            let c = cont
+            if child.kind == .Normal || child.kind == .Continue {
+                c.stage = 0
+                return AsyncAction.Replace(c)
+            }
+            if child.kind == .Break { return AsyncAction.Complete(signal_normal(Value.Undefined)) }
+            return AsyncAction.Complete(child.clone())
+        },
+        .DoWhile(body, cond) => {
+            if cont.stage == 0 {
+                let c = cont
+                c.stage = 1
+                return AsyncAction.Push(c, new_cont(AsyncContKind.Block(body, true)))
+            }
+            if cont.stage == 1 {
+                if child.kind == .Break { return AsyncAction.Complete(signal_normal(Value.Undefined)) }
+                if child.kind == .Return || child.kind == .Throw { return AsyncAction.Complete(child.clone()) }
+                let c = cont
+                c.stage = 2
+                if !expr_needs_frame(cond.clone()) {
+                    let sig = ix.async_sync_eval(cond.clone())
+                    if sig.kind != .Normal { return AsyncAction.Complete(sig) }
+                    if Value.truthy(sig.value) {
+                        c.stage = 0
+                        return AsyncAction.Replace(c)
+                    }
+                    return AsyncAction.Complete(signal_normal(Value.Undefined))
+                }
+                return ix.expr_start_child(c, cond)
+            }
+            if cont.stage == 2 {
+                let pair = expr_take_child(cont, has_child, child.clone())
+                if !pair.1 { return AsyncAction.Complete(child.clone()) }
+                let c = pair.0
+                if Value.truthy(c.pending_value.clone()) {
+                    c.stage = 0
+                    return AsyncAction.Replace(c)
+                }
+                return AsyncAction.Complete(signal_normal(Value.Undefined))
+            }
+            return AsyncAction.Complete(signal_normal(Value.Undefined))
+        },
+        .For(init, cond, step, body) => {
+            return ix.async_step_for(cont, init, cond, step, body, has_child, child)?
+        },
+        .ForIn(name, iterable, is_of, declare, lexical, body) => {
+            return ix.async_step_for_in(cont, name, iterable, is_of, declare, lexical, body, has_child, child)?
+        },
+        .Switch(subj, cases) => {
+            return ix.async_step_switch(cont, subj, cases, has_child, child)?
+        },
+        _ => return AsyncAction.Complete(signal_normal(Value.Undefined)),
+    }
+}
