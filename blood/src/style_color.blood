@@ -15,6 +15,12 @@ fn parse_hex_color(v: str) -> Option<Color> {
         let g = hex_digit(v.byte(2))
         let b = hex_digit(v.byte(3))
         .Some(Color.rgb((r * 17).to_u8(), (g * 17).to_u8(), (b * 17).to_u8()))
+    } else if v.len() == 5 {
+        let r = hex_digit(v.byte(1))
+        let g = hex_digit(v.byte(2))
+        let b = hex_digit(v.byte(3))
+        let a = hex_digit(v.byte(4))
+        .Some(Color.rgba((r * 17).to_u8(), (g * 17).to_u8(), (b * 17).to_u8(), (a * 17).to_u8()))
     } else if v.len() == 7 {
         let r = hex_digit(v.byte(1)) * 16 + hex_digit(v.byte(2))
         let g = hex_digit(v.byte(3)) * 16 + hex_digit(v.byte(4))
@@ -111,31 +117,83 @@ fn alpha_component(v: str) -> u8 {
     }
 }
 
+fn parse_color_tokens(inner: str) -> (Vec<str>, Option<str>) {
+    let slash = inner.find("/") ?? inner.len()
+    let left = inner[0..slash].trim().clone()
+    let alpha_opt: Option<str> = if slash < inner.len() {
+        let a = inner[slash + 1..inner.len()].trim().clone()
+        if a.len() > 0 { .Some(a) } else { .None }
+    } else { .None }
+    let parts: Vec<str> = []
+    if left.contains(",") {
+        for p in left.split(",") {
+            let t = p.trim().clone()
+            if t.len() > 0 { parts.push(t) }
+        }
+    } else {
+        for p in left.split(" ") {
+            let t = p.trim().clone()
+            if t.len() > 0 { parts.push(t) }
+        }
+    }
+    (parts, alpha_opt)
+}
+
+fn hsl_to_rgb_ch(p: f64, q: f64, t_in: f64) -> u8 {
+    let t = t_in
+    if t < 0.0 { t += 1.0 }
+    if t > 1.0 { t -= 1.0 }
+    let v = if t < 1.0 / 6.0 { p + (q - p) * 6.0 * t }
+        else if t < 0.5 { q }
+        else if t < 2.0 / 3.0 { p + (q - p) * (2.0 / 3.0 - t) * 6.0 }
+        else { p }
+    let c = (v * 255.0 + 0.5).to_i64()
+    if c < 0i64 { 0u8 } else if c > 255i64 { 255u8 } else { c.to_u8() }
+}
+
+fn parse_hsl_color(inner: str) -> Option<Color> {
+    let (parts, slash_a) = parse_color_tokens(inner)
+    if parts.len() < 3 { return .None }
+    let h_raw = svg_parse_f64(parts[0]) ?? 0.0
+    let h_mod = h_raw - ((h_raw / 360.0).to_i64().to_f64() * 360.0)
+    if h_mod < 0.0 { h_mod += 360.0 }
+    let h = h_mod / 360.0
+    let s = svg_clamp_f64((svg_parse_f64(parts[1]) ?? 0.0) / 100.0, 0.0, 1.0)
+    let l = svg_clamp_f64((svg_parse_f64(parts[2]) ?? 0.0) / 100.0, 0.0, 1.0)
+    let a = if slash_a is .Some(av) { alpha_component(av) }
+        else if parts.len() >= 4 { alpha_component(parts[3]) }
+        else { 255u8 }
+    if s == 0.0 {
+        let g = (l * 255.0 + 0.5).to_i64()
+        let gu = if g < 0i64 { 0u8 } else if g > 255i64 { 255u8 } else { g.to_u8() }
+        return .Some(Color.rgba(gu, gu, gu, a))
+    }
+    let q = if l < 0.5 { l * (1.0 + s) } else { l + s - l * s }
+    let p = 2.0 * l - q
+    .Some(Color.rgba(hsl_to_rgb_ch(p, q, h + 1.0 / 3.0), hsl_to_rgb_ch(p, q, h), hsl_to_rgb_ch(p, q, h - 1.0 / 3.0), a))
+}
+
 pub fn parse_color(v: str) -> Option<Color> {
-    let t = v.trim()
+    let t = ascii_lower(v.trim())
     if t.starts_with("#") {
         parse_hex_color(t)
-    } else if t.starts_with("rgba(") {
+    } else if t.starts_with("rgba(") || t.starts_with("rgb(") {
         let open = t.find("(") ?? 0
-        if t.len() < open + 2 { return .None }
+        if t.len() < open + 2 || !t.ends_with(")") { return .None }
         let inner = t[open + 1..t.len() - 1].clone()
-        let parts = inner.split(",")
-        if parts.len() != 4 { return .None }
+        let (parts, slash_a) = parse_color_tokens(inner)
+        if parts.len() < 3 { return .None }
         let r = clamp_channel(rgb_component(parts[0]))
         let g = clamp_channel(rgb_component(parts[1]))
         let b = clamp_channel(rgb_component(parts[2]))
-        let a = alpha_component(parts[3])
+        let a = if slash_a is .Some(av) { alpha_component(av) }
+            else if parts.len() >= 4 { alpha_component(parts[3]) }
+            else { 255u8 }
         .Some(Color.rgba(r, g, b, a))
-    } else if t.starts_with("rgb(") {
+    } else if t.starts_with("hsla(") || t.starts_with("hsl(") {
         let open = t.find("(") ?? 0
-        if t.len() < open + 2 { return .None }
-        let inner = t[open + 1..t.len() - 1].clone()
-        let parts = inner.split(",")
-        if parts.len() != 3 { return .None }
-        let r = clamp_channel(rgb_component(parts[0]))
-        let g = clamp_channel(rgb_component(parts[1]))
-        let b = clamp_channel(rgb_component(parts[2]))
-        .Some(Color.rgb(r, g, b))
+        if t.len() < open + 2 || !t.ends_with(")") { return .None }
+        parse_hsl_color(t[open + 1..t.len() - 1].clone())
     } else {
         named_color(t)
     }
