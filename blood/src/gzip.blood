@@ -168,18 +168,41 @@ pub fn gzip_content_coding(header: str) -> GzipCoding {
 }
 
 /// Decodes an HTTP response body according to `Content-Encoding` (RFC 9110 §8.4).
-///
-/// Identity or unsupported codings return a copy of `raw` unchanged; a single
-/// `gzip`/`x-gzip` member goes through `gzip_decode` (CRC-32 and ISIZE checked,
-/// output capped at 64 MiB). Callers catch `Bad` and surface an error instead
-/// of trapping.
-// shortcut: un solo miembro gzip, sin multi-miembro ni brotli; subir con P3.3 Brotli.
+/// Multi-member gzip streams are decoded with a shared 64 MiB output cap.
 pub fn gzip_decode_body(raw: [u8], content_encoding: str) -> Vec<u8> fails { Bad } {
     match gzip_content_coding(content_encoding) {
-        .Gzip => gzip_decode(raw)?,
+        .Gzip => gzip_decode_multi(raw, gzip_max_out)?,
         .Identity => gzip_copy_bytes(raw),
         .Unsupported => gzip_copy_bytes(raw),
     }
+}
+
+/// Decodes a concatenated sequence of RFC 1952 gzip members, verifying every
+/// member's CRC-32/ISIZE and bounding the *total* output to `max_out` bytes
+/// (decompression-bomb cap). Trailing non-member bytes fail.
+pub fn gzip_decode_multi(bytes: [u8], max_out: u64) -> Vec<u8> fails { Bad } {
+    if bytes.len() == 0 { return [] }
+    let out: Vec<u8> = []
+    let pos: u64 = 0
+    while pos < bytes.len() {
+        let rest = bytes[pos..bytes.len()]
+        let start = gzip_header_len(rest) ?? fail Bad { at: pos }
+        let remaining = if out.len() >= max_out { 0u64 } else { max_out - out.len() }
+        let opts = std.compress.deflate.Options { max_out: remaining, max_blocks: std.u64.MAX, size_hint: 0u64 }
+        let inflated: std.compress.deflate.Inflated = try {
+            std.compress.deflate.inflate_consumed(rest[start..rest.len()], opts, std.compress.deflate.WINDOW)?
+        } catch { _ => fail Bad { at: pos + start } }
+        let member_end = start + inflated.consumed + gzip_trailer_size
+        if member_end > rest.len() { fail Bad { at: pos + start } }
+        let at = member_end - gzip_trailer_size
+        let raw = inflated.bytes
+        let stored_crc: u32 = rest[at].to_u32() | rest[at + 1].to_u32() << 8 | rest[at + 2].to_u32() << 16 | rest[at + 3].to_u32() << 24
+        let stored_size: u64 = rest[at + 4].to_u64() | rest[at + 5].to_u64() << 8 | rest[at + 6].to_u64() << 16 | rest[at + 7].to_u64() << 24
+        if stored_crc != gzip_crc(raw) || stored_size != (raw.len() & 0xFFFFFFFF) { fail Bad { at: pos + at } }
+        for b in raw { out.push(b) }
+        pos += member_end
+    }
+    out
 }
 
 /// Inflates one gzip member and verifies its 8-byte trailer: CRC-32 IEEE and

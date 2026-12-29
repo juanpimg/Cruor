@@ -1,0 +1,91 @@
+namespace cruor
+
+// CSP img-src enforcement for CSS image URLs: every url(...) token in an
+// allowed stylesheet is checked against img-src (falling back to default-src)
+// and replaced with `none` when disallowed.
+
+fn cspcss_lower(s: str) -> str {
+    std.text.ascii_lower_str(s.trim().clone())
+}
+
+fn cspcss_resolve(raw: str, page_url: str) -> str {
+    let r = raw.trim().clone()
+    let low = cspcss_lower(r.clone())
+    if low.starts_with("http://") || low.starts_with("https://") || low.starts_with("data:") { return r }
+    if low.starts_with("//") {
+        if page_url.trim().starts_with("https://") { return "https:${r}" }
+        if page_url.trim().starts_with("http://") { return "http:${r}" }
+        return r
+    }
+    let page = page_url.trim().clone()
+    if r.len() > 0 && r.byte(0) == 47 {
+        let scheme_end: u64 = page.find("://") ?? page.len()
+        if scheme_end < page.len() {
+            let rest = page[scheme_end + 3..page.len()].clone()
+            let slash: u64 = rest.find("/") ?? rest.len()
+            return "${page[0..scheme_end + 3]}${rest[0..slash]}${r}"
+        }
+        return r
+    }
+    if page.len() > 0 {
+        let scheme_end: u64 = page.find("://") ?? page.len()
+        if scheme_end < page.len() {
+            let rest = page[scheme_end + 3..page.len()].clone()
+            let slash: u64 = rest.find("/") ?? rest.len()
+            let authority = rest[0..slash].clone()
+            return "${page[0..scheme_end + 3]}${authority}/${r}"
+        }
+    }
+    r
+}
+
+fn cspcss_allowed(url: str, csp: Csp, page_url: str) -> bool {
+    if url.len() == 0 || url.starts_with("#") { return true }
+    let resolved = cspcss_resolve(url, page_url)
+    csp_img_allowed(csp.clone(), page_url.clone(), resolved)
+}
+
+/// Filters all CSS `url(...)` references through img-src. Non-CSS url()
+/// functions (e.g. inside custom properties) are also filtered; allowed
+/// values are preserved byte-for-byte.
+pub fn csp_filter_css(css: str, csp: Csp, page_url: str) -> str {
+    if csp.policies.len() == 0 || css.len() == 0 { return css.clone() }
+    let out = std.bytes.Bytes.new()
+    let i: u64 = 0
+    let n = css.len()
+    while i < n {
+        if i + 4 <= n {
+            let b0 = css.byte(i)
+            let b1 = css.byte(i + 1)
+            let b2 = css.byte(i + 2)
+            let b3 = css.byte(i + 3)
+            let is_url = (b0 == 117 || b0 == 85)
+                && (b1 == 114 || b1 == 82)
+                && (b2 == 108 || b2 == 76)
+                && b3 == 40
+            if is_url {
+                let end = i + 4
+                let close: u64 = loop (j: u64 = end) {
+                    if j >= n || css.byte(j) == 41 { break j }
+                    continue(j + 1)
+                }
+                let inner = css[end..close].trim().clone()
+                let unquoted = if inner.len() >= 2 && ((inner.byte(0) == 34 && inner.byte(inner.len() - 1) == 34) || (inner.byte(0) == 39 && inner.byte(inner.len() - 1) == 39)) {
+                    inner[1..inner.len() - 1].clone()
+                } else {
+                    inner.clone()
+                }
+                if cspcss_allowed(unquoted, csp.clone(), page_url.clone()) {
+                    out.push_str(css[i..close + 1].clone())
+                } else {
+                    out.push_str("none".clone())
+                }
+                i = close + 1
+                continue
+            }
+        }
+        out.push_byte(css.byte(i))
+        i += 1
+    }
+    out.to_str() ?? ""
+}

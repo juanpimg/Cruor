@@ -80,9 +80,9 @@ fn paint_borders(mut c: Canvas, b: LayoutBox) {
     paint_border_side(mut c, right_x, b.y, b.height, br, st.border_style.right, st.border_color, false)
 }
 
-// Draws one glyph run at `pen`, honouring the style's face, weight and
+// Draws one atlas glyph run at `pen`, honouring the style's face, weight and
 // italic. Returns the drawn advance.
-fn paint_glyph(mut c: Canvas, pen: u64, y: u64, ch: str, sz: u64, st: Style) -> u64 {
+fn paint_glyph_atlas(mut c: Canvas, pen: u64, y: u64, ch: str, sz: u64, st: Style) -> u64 {
     if st.font_style == FONT_STYLE_ITALIC {
         // Italic ink has its own advances; layout reserved the regular grid,
         // so the run is fitted back into it (never overprints the next run).
@@ -98,33 +98,55 @@ fn spacing_step(ch: str, st: Style) -> i64 {
     st.letter_spacing + (if ch == " " { st.word_spacing } else { 0 })
 }
 
-// Paints a run. font.blood draws whole runs at the face's fixed advances, so
-// when letter/word-spacing is set the run is drawn one character at a time
-// with the pen stepped by the extra spacing.
-fn paint_run(mut c: Canvas, x: u64, y: u64, text: str, sz: u64, st: Style) -> u64 {
-    if st.letter_spacing == 0 && st.word_spacing == 0 {
-        return paint_glyph(mut c, x, y, text, sz, st)
+// Paints a run. With a FontDb the real vector font draws with the shared
+// 1/1024 px advance grid (same metric layout used); otherwise the atlas path
+// draws whole runs at the face's fixed advances. When letter/word-spacing is
+// set the run is drawn one character at a time with the pen stepped by the
+// extra spacing.
+fn paint_run(mut c: Canvas, x: u64, y: u64, line_h: u64, text: str, sz: u64, st: Style, fonts: FontDb, mut cache: GlyphCache) -> u64 {
+    if fonts.is_loaded() {
+        let sfp = if st.font_size_fp > 0 { st.font_size_fp } else { sz * 100 }
+        let baseline = y.to_i64() + font_db_baseline_fp(fonts, line_h, sfp, st.font_family,
+            st.font_face_id, st.bold, st.font_style == FONT_STYLE_ITALIC).to_i64()
+        let italic = st.font_style == FONT_STYLE_ITALIC
+        if st.letter_spacing == 0 && st.word_spacing == 0 {
+            return font_db_draw_text(fonts, mut cache, mut c, x.to_i64(), baseline, text, sz,
+                st.color, st.font_family, st.font_face_id, st.bold, italic)
+        }
+        let pen: i64 = x.to_i64()
+        let i: u64 = 0
+        while i < text.len() {
+            let (ch, n) = char_at(text, i)
+            let adv = font_db_draw_text(fonts, mut cache, mut c, pen, baseline, ch, sz,
+                st.color, st.font_family, st.font_face_id, st.bold, italic)
+            pen += adv.to_i64() + spacing_step(ch, st)
+            i += n
+        }
+        if pen > 0 { pen.to_u64() } else { 0 }
+    } else if st.letter_spacing == 0 && st.word_spacing == 0 {
+        paint_glyph_atlas(mut c, x, y, text, sz, st)
+    } else {
+        let pen: i64 = x.to_i64()
+        let i: u64 = 0
+        while i < text.len() {
+            let (ch, n) = char_at(text, i)
+            let at = if pen > 0 { pen.to_u64() } else { 0 }
+            let adv = paint_glyph_atlas(mut c, at, y, ch, sz, st)
+            pen += adv.to_i64() + spacing_step(ch, st)
+            i += n
+        }
+        if pen > 0 { pen.to_u64() } else { 0 }
     }
-    let pen: i64 = x.to_i64()
-    let i: u64 = 0
-    while i < text.len() {
-        let (ch, n) = char_at(text, i)
-        let at = if pen > 0 { pen.to_u64() } else { 0 }
-        let adv = paint_glyph(mut c, at, y, ch, sz, st)
-        pen += adv.to_i64() + spacing_step(ch, st)
-        i += n
-    }
-    if pen > 0 { pen.to_u64() } else { 0 }
 }
 
-fn paint_text(mut c: Canvas, b: LayoutBox) {
+fn paint_text(mut c: Canvas, b: LayoutBox, fonts: FontDb, mut cache: GlyphCache) {
     let sz = if b.style.font_size < 1 { FONT_PX } else { b.style.font_size }
-    paint_run(mut c, b.x, b.y, b.text, sz, b.style)
+    paint_run(mut c, b.x, b.y, b.height, b.text, sz, b.style, fonts, mut cache)
     if b.style.underline {
         c.fill_rect(b.x, b.y + sz + 2, b.width, 1, b.style.color)
     }
     if b.style.line_through {
-        let ascent = text_ascent_face(sz, b.style.font_family)
+        let ascent = text_ascent_fonts(fonts, sz, b.style)
         let drop = sz * 5 / 16
         let strike = if ascent > drop { ascent - drop } else { ascent }
         c.fill_rect(b.x, b.y + strike, b.width, 1, b.style.color)
@@ -287,7 +309,7 @@ pub fn paint_rounded_rect(mut c: Canvas, x: u64, y: u64, w: u64, h: u64, r_in: u
     }
 }
 
-fn paint_box(l: Layout, mut c: Canvas, idx: u64, depth: u64) {
+fn paint_box(l: Layout, mut c: Canvas, idx: u64, depth: u64, mut cache: GlyphCache) {
     if depth >= MAX_DOM_DEPTH { return }
     let b = l.boxes[idx]
     if b.style.opacity == 0u8 || b.style.clipped_empty { return }
@@ -319,24 +341,24 @@ fn paint_box(l: Layout, mut c: Canvas, idx: u64, depth: u64) {
             if b_eff.image {
                 l.res.paint_image(mut c, b_eff.node, b_eff.x, b_eff.y, b_eff.width, b_eff.height)
             } else {
-                paint_text(mut c, b_eff)
+                paint_text(mut c, b_eff, l.fonts, mut cache)
             }
         }
     }
     let children = paint_sorted_children(l, b.children.clone())
-    if (b.block || b.inline_box) && (b.style.overflow == 1 || b.style.overflow == 4) {
+    if (b.block || b.inline_box) && (b.style.overflow == 1 || b.style.overflow == 2 || b.style.overflow == 3 || b.style.overflow == 4) {
         // CSS Overflow 3 §3.1: zero-copy clip rectangle intersection.
         let (ox0, oy0, ox1, oy1) = c.clip_bounds()
         c.intersect_clip(b.x, b.y, std.u64.saturating_add(b.x, b.width), std.u64.saturating_add(b.y, b.height))
         if c.clip_nonempty() {
             for ch in children {
-                paint_box(l, mut c, ch, depth + 1)
+                paint_box(l, mut c, ch, depth + 1, mut cache)
             }
         }
         c.set_clip(ox0, oy0, ox1, oy1)
     } else {
         for ch in children {
-            paint_box(l, mut c, ch, depth + 1)
+            paint_box(l, mut c, ch, depth + 1, mut cache)
         }
     }
 }
@@ -399,9 +421,11 @@ pub fn paint_summary_markers(d: Dom, l: Layout, mut c: Canvas) {
 }
 
 pub fn paint(l: Layout, mut c: Canvas) {
-    paint_box(l, mut c, l.root(), 0)
+    let cache = GlyphCache.new(FONT_GLYPH_CACHE_BYTES)
+    paint_box(l, mut c, l.root(), 0, mut cache)
 }
 
 pub fn paint_into(l: Layout, mut c: Canvas) {
-    paint_box(l, mut c, l.root(), 0)
+    let cache = GlyphCache.new(FONT_GLYPH_CACHE_BYTES)
+    paint_box(l, mut c, l.root(), 0, mut cache)
 }

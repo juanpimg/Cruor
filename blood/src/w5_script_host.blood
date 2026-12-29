@@ -31,6 +31,11 @@ pub struct ScriptHost {
     pub dcl_fired: u64,
     /// Audit R2 #22: DOMContentLoaded is dispatched at most once per host.
     pub dcl_dispatched: bool = false,
+    /// CSP header of the loaded document ("" when absent; meta policies are
+    /// read from the DOM by the CSP layer).
+    pub csp: str = "",
+    /// Final page URL for CSP 'self' / source matching.
+    pub page_url: str = "",
 }
 
 /// Parses nothing: runs the inline `<script>` elements already in `d` under
@@ -127,15 +132,30 @@ pub fn render_document_hosted_with_externals(
     now_ms: u64,
     external_sources: Vec<(str, str)>,
 ) -> (Rendered, ScriptHost) needs { std.sys.Fs } {
-    let d = parse(html)
+    render_document_hosted_with_externals_csp(html, width, base.clone(), now_ms, external_sources, "".clone(), base)
+}
+
+pub fn render_document_hosted_with_externals_csp(
+    html: str,
+    width: u64,
+    base: str,
+    now_ms: u64,
+    external_sources: Vec<(str, str)>,
+    csp_header: str,
+    page_url: str,
+) -> (Rendered, ScriptHost) needs { std.sys.Fs } {
+    let d0 = parse(html)
+    let csp = csp_from_header_and_dom(csp_header.clone(), d0.clone())
+    let d = csp_filter_dom(move d0, csp.clone(), page_url.clone())
     let cap = if html.len() < W5_MAX_SCRIPT_BYTES { html.len() } else { W5_MAX_SCRIPT_BYTES }
-    let out = js.run_scripts_interp_with_externals(move d, W5_MAX_SCRIPTS, cap, now_ms, external_sources)
+    let out = js.run_scripts_interp_with_externals(move d, W5_MAX_SCRIPTS, cap, now_ms, external_sources, csp_header.clone(), page_url.clone())
     let count = out.count
     let error = if out.errors.len() > 0 { out.errors[0].clone() } else { "" }
-    let sh = ScriptHost { ix: out.ix, scripts_run: count, error, dcl_fired: 0, dcl_dispatched: false }
+    let sh = ScriptHost { ix: out.ix, scripts_run: count, error, dcl_fired: 0, dcl_dispatched: false, csp: csp_header.clone(), page_url: page_url.clone() }
     let sh = sh.dispatch_dom_content_loaded()
-    let d = sh.ix.dom.clone()
-    let rendered = finish_render(d, width, base, sh.scripts_run, sh.error.clone())
+    let dom_after = sh.ix.dom.clone()
+    let d = csp_filter_dom(move dom_after, csp, page_url)
+    let rendered = finish_render(d, width, base, sh.scripts_run, sh.error.clone(), csp_header.clone(), page_url.clone())
     (rendered, sh)
 }
 
@@ -156,7 +176,7 @@ fn refresh_scripted_document(mut s: State, fired: u64) needs { std.sys.Fs } {
     }
     let d = sh.ix.dom.clone()
     let width = if s.view_w > 0 { s.view_w } else if s.width > 0 { s.width } else { 1000 }
-    let rendered = finish_render(d, width, s.doc_url.clone(), sh.scripts_run, sh.error.clone())
+    let rendered = finish_render(d, width, s.doc_url.clone(), sh.scripts_run, sh.error.clone(), sh.csp.clone(), sh.page_url.clone())
     s.width = rendered.width
     s.height = rendered.height
     s.pixels = rendered.pixels
@@ -178,7 +198,7 @@ pub fn relayout_script_dom(mut s: State) needs { std.sys.Fs } {
     }
     let d = sh.ix.dom.clone()
     let width = if s.view_w > 0 { s.view_w } else if s.width > 0 { s.width } else { 1000 }
-    let rendered = finish_render(d, width, s.doc_url.clone(), sh.scripts_run, sh.error.clone())
+    let rendered = finish_render(d, width, s.doc_url.clone(), sh.scripts_run, sh.error.clone(), sh.csp.clone(), sh.page_url.clone())
     s.width = rendered.width
     s.height = rendered.height
     s.pixels = rendered.pixels

@@ -77,51 +77,24 @@ pub fn nav_subres_cache_path(base_dir: str, reference: str) -> str {
     }
 }
 
-fn materialize_one_subresource(
-    base: str,
-    base_dir: str,
-    reference: str,
-    max_bytes: u64,
-    jar: CookieJar,
-    now: u64,
-    allow_private: bool,
-) -> bool needs { std.sys.Fs, http.Client } {
-    let url = match resolve_nav_strict(base.clone(), reference.clone()) {
-        .Some(u) => u,
-        .None => return false,
-    }
-    if !is_navigable_url(url.clone()) || nav_is_tracker_host(url.clone()) { return false }
-    let local = nav_subres_cache_path(base_dir, reference.clone())
+pub struct SubresWrite {
+    pub job: SubresJob,
+    pub local: str,
+}
+
+fn subres_cache_fresh(local: str, now: u64) -> bool needs { std.sys.Fs } {
     if local.len() == 0 { return false }
     let stored_at = remote_stamp_read(local.clone())
-    let exists: bool = try { std.sys.Fs.exists(local.clone())? } catch {
-        std.sys.IoError { .. } => false,
-    }
-    if exists && now > 0 && cache_entry_fresh(stored_at, now, REMOTE_CACHE_TTL_SECS) {
-        return false
-    }
-    // RFC 6265bis §5.8.3: subresource requests are not top-level navigations;
-    // compare the document and subresource sites so cross-site Lax/Strict
-    // cookies are withheld.
-    let doc_site = cookie_site_for_url(base.clone())
-    let cross_site = doc_site.len() == 0 || cookie_site_for_url(url.clone()) != doc_site
-    let cookie = CookieJar.header_for_context(
-        jar,
-        cookie_host_from_url(url.clone()),
-        cookie_path_from_url(url.clone()),
-        cookie_secure_from_url(url.clone()),
-        now,
-        cross_site,
-        false,
-        true,
-    )
-    let bytes = fetch_remote_bytes_with_cookie_policy(url, max_bytes, cookie, allow_private)
-    if bytes.len() == 0 { return false }
-    let dir = dir_name(local.clone())
+    let exists: bool = try { std.sys.Fs.exists(local.clone())? } catch { std.sys.IoError { .. } => false }
+    exists && now > 0 && cache_entry_fresh(stored_at, now, REMOTE_CACHE_TTL_SECS)
+}
+
+fn subres_write_result(w: SubresWrite, bytes: Vec<u8>, now: u64) -> bool needs { std.sys.Fs } {
+    let dir = dir_name(w.local.clone())
     try {
         if dir.len() > 0 { std.sys.Fs.make_dir_all(dir)? }
-        std.sys.Fs.write(local.clone(), bytes)?
-        if now > 0 { let _ = remote_stamp_write(local, now) }
+        std.sys.Fs.write(w.local.clone(), bytes)?
+        if now > 0 { let _ = remote_stamp_write(w.local, now) }
         true
     } catch {
         std.sys.IoError { .. } => false,
@@ -151,11 +124,13 @@ pub fn materialize_page_remote_budgeted_policy(
     jar: CookieJar,
     now: u64,
     allow_private: bool,
+    csp_header: str = "",
 ) -> u64 needs { std.sys.Fs, http.Client, std.sys.Clock } {
     let base = resolve_doc_base(doc_url, base_href)
+    let csp = csp_from_header_and_dom(csp_header, d.clone())
     let seen = Map.new<str, bool>()
     let start_s = wall_secs()
-    let saved: u64 = 0
+    let writes: Vec<SubresWrite> = []
     let css_count: u64 = 0
     for i in 0..d.len() {
         if css_count >= SUBRES_MAX_STYLESHEETS { break }
@@ -165,10 +140,16 @@ pub fn materialize_page_remote_budgeted_policy(
         let reference = (d.attr(i, "href") ?? "").trim().clone()
         if reference.len() == 0 || reference.starts_with("data:") || seen.contains(reference) { continue }
         seen.insert(reference.clone(), true)
+        let nonce = (d.attr(i, "nonce") ?? "").trim().clone()
+        let url = match resolve_nav_strict(base.clone(), reference.clone()) { .Some(u) => u, .None => continue }
+        if !is_navigable_url(url.clone()) || nav_is_tracker_host(url.clone()) { continue }
+        if mixed_content_blocks(doc_url.clone(), url.clone(), "style") { continue }
+        if !csp_style_allowed(csp.clone(), doc_url.clone(), url.clone(), nonce, "".clone(), false) { continue }
+        let local = nav_subres_cache_path(base_dir.clone(), reference.clone())
+        if local.len() == 0 || subres_cache_fresh(local.clone(), now) { continue }
         css_count += 1
-        if materialize_one_subresource(base.clone(), base_dir.clone(), reference, REMOTE_MAX_STYLESHEET_BYTES, jar.clone(), now, allow_private) {
-            saved += 1
-        }
+        let cookie = cookie_header_for_request(jar.clone(), url.clone(), doc_url.clone(), "GET".clone(), now, false)
+        writes.push(SubresWrite { job: SubresJob { url, max_bytes: REMOTE_MAX_STYLESHEET_BYTES, cookie, csp: csp.clone(), page_url: doc_url.clone(), directive: "style".clone() }, local })
     }
     let img_count: u64 = 0
     for i in 0..d.len() {
@@ -178,9 +159,25 @@ pub fn materialize_page_remote_budgeted_policy(
         let reference = (d.attr(i, "src") ?? "").trim().clone()
         if reference.len() == 0 || reference.starts_with("data:") || seen.contains(reference) { continue }
         seen.insert(reference.clone(), true)
+        let url = match resolve_nav_strict(base.clone(), reference.clone()) { .Some(u) => u, .None => continue }
+        if !is_navigable_url(url.clone()) || nav_is_tracker_host(url.clone()) { continue }
+        if !csp_img_allowed(csp.clone(), doc_url.clone(), url.clone()) { continue }
+        let local = nav_subres_cache_path(base_dir.clone(), reference.clone())
+        if local.len() == 0 || subres_cache_fresh(local.clone(), now) { continue }
         img_count += 1
-        if materialize_one_subresource(base.clone(), base_dir.clone(), reference, REMOTE_MAX_IMAGE_BYTES, jar.clone(), now, allow_private) {
-            saved += 1
+        let cookie = cookie_header_for_request(jar.clone(), url.clone(), doc_url.clone(), "GET".clone(), now, false)
+        writes.push(SubresWrite { job: SubresJob { url, max_bytes: REMOTE_MAX_IMAGE_BYTES, cookie, csp: csp.clone(), page_url: doc_url.clone(), directive: "img".clone() }, local })
+    }
+    let jobs: Vec<SubresJob> = []
+    for w in writes.clone() { jobs.push(w.job.clone()) }
+    let fetched = subres_execute_batch(jobs, allow_private)
+    let saved: u64 = 0
+    for i in 0..fetched.len() {
+        match fetched[i].clone() {
+            Option.Some(bytes) => {
+                if subres_write_result(writes[i].clone(), bytes, now) { saved += 1 }
+            },
+            Option.None => {},
         }
     }
     saved
@@ -192,32 +189,37 @@ pub fn fetch_external_scripts_budgeted(
     d: Dom,
     base_url: str,
     allow_private: bool,
+    csp_header: str = "",
 ) -> Vec<(str, str)> needs { http.Client, std.sys.Clock } {
     let out: Vec<(str, str)> = []
-    let urls = script_extract_external_srcs(d, base_url)
-    let queue: Vec<str> = urls
+    let metas = script_extract_external_srcs_meta(d.clone(), base_url.clone())
+    let csp = csp_from_header_and_dom(csp_header, d.clone())
     let seen: Vec<str> = []
     let start_s = wall_secs()
     let total_bytes: u64 = 0
     let fetched: u64 = 0
     let qi: u64 = 0
-    while qi < queue.len() {
+    while qi < metas.len() {
         if fetched >= SCRIPT_MAX_EXTERNAL || total_bytes >= SCRIPT_MAX_TOTAL_BYTES { break }
         if start_s > 0 && wall_secs() >= start_s + SCRIPT_BUDGET_SECS { break }
-        let url = queue[qi].clone()
+        let meta = metas[qi].clone()
         qi += 1
+        let url = meta.0.clone()
         let dup = false
         for old in seen.clone() { if old == url { dup = true } }
         if dup { continue }
         seen.push(url.clone())
         if nav_is_tracker_host(url.clone()) { continue }
+        if mixed_content_blocks(base_url.clone(), url.clone(), "script") { continue }
+        if !csp_script_allowed(csp.clone(), base_url.clone(), url.clone(), meta.2.clone(), "".clone(), false) { continue }
         fetched += 1
         let req = fetch_request_new(url.clone(), "GET")
         req.timeout_ms = SCRIPT_TIMEOUT_MS
         req.max_bytes = SCRIPT_MAX_EACH_BYTES
-        match fetch_host_execute(req, allow_private) {
+        match fetch_host_execute_csp(req, allow_private, csp.clone(), base_url.clone(), "script".clone()) {
             .Some(resp) => {
-                if resp.status == 200u16 && resp.body.len() > 0u64 && resp.body.len() <= SCRIPT_MAX_EACH_BYTES {
+                if resp.status == 200u16 && resp.body.len() > 0u64 && resp.body.len() <= SCRIPT_MAX_EACH_BYTES
+                    && sri_verify(meta.1.clone(), resp.body.view_of()) {
                     let src_opt: Option<str> = try {
                         Option.Some(std.text.from_utf8_slice(resp.body.view_of())?)
                     } catch { std.Malformed { .. } => Option.None }
@@ -227,9 +229,9 @@ pub fn fetch_external_scripts_budgeted(
                             for spec in module_source_specs(src.clone()) {
                                 let resolved = module_specifier_resolve(url.clone(), spec)
                                 let queued = false
-                                for old in queue.clone() { if old == resolved { queued = true } }
-                                if !queued && queue.len() < 64u64 {
-                                    queue.push(resolved)
+                                for old in metas.clone() { if old.0 == resolved { queued = true } }
+                                if !queued && metas.len() < 64u64 {
+                                    metas.push((resolved, "".clone(), "".clone()))
                                 }
                             }
                             out.push((url.clone(), src))

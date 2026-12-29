@@ -1,0 +1,45 @@
+namespace cruor
+
+// Cruor's DNS resolver for http.ClientFetch: resolves once, validates every
+// returned address with net_policy (metadata is always refused; private and
+// loopback only with --allow-private-ips), and hands that exact list to the
+// transport, which dials one of these IPs while keeping the URL hostname for
+// Host/SNI/certificate verification (pkg/http fetch_once_core).
+
+fn nl_unbracket(host: str) -> str {
+    if host.len() > 2 && host.byte(0) == 91 && host.byte(host.len() - 1) == 93 {
+        host[1..host.len() - 1].clone()
+    } else {
+        host.clone()
+    }
+}
+
+fn nl_check_addr(host: str, addr: str, allow_private: bool) -> bool {
+    match net_parse_ip(addr.clone()) {
+        Option.Some(ip) => net_policy_allows(ip, allow_private, allow_private),
+        Option.None => false,
+    }
+}
+
+pub layer CruorLookup(allow_private: bool): http.HostLookup needs { std.sys.Dns } {
+    fn resolve(host: str) -> Vec<str> fails { http.FetchError } {
+        let bare = nl_unbracket(host.clone())
+        let out: Vec<str> = []
+        if http.parse_ip(bare.clone()) is Option.Some { out.push(bare.clone()) } else {
+            let resolved: Vec<str> = try { std.sys.Dns.resolve(host.clone())? } catch {
+                _ => fail http.FetchError.NoAddress { host: host.clone() },
+            }
+            for a in resolved { out.push(a.clone()) }
+        }
+        if out.len() == 0 { fail http.FetchError.NoAddress { host: host.clone() } }
+        for a in out {
+            if http.parse_ip(a.clone()) is Option.None {
+                fail http.FetchError.BadAddress { addr: a.clone() }
+            }
+            if !nl_check_addr(host.clone(), a.clone(), allow_private) {
+                fail http.FetchError.PrivateAddress { host: host.clone(), addr: a.clone() }
+            }
+        }
+        out
+    }
+}

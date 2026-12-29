@@ -24,7 +24,6 @@ fn inset_pct_of(v: str) -> Option<i64> {
     let n = (std.num.parse_u64(body[0..body.len() - 1]) ?? 0).to_i64()
     if neg { .Some(0 - n) } else { .Some(n) }
 }
-
 fn set_inset(mut s: Style, side: str, px: i64, pct: i64) {
     if side == "top" {
         s.inset.top = px
@@ -72,7 +71,6 @@ fn first_token(v: str) -> str {
     while i < t.len() && !is_space(t.byte(i)) { i = i + 1 }
     t[0..i].clone()
 }
-
 fn apply_decl(mut s: Style, name: str, value: str, parent: Style, ctx: UnitCtx) {
     let base = s.font_size
     // CSS Syntax 3 §4.3.7 / CSS Values 4 §6.1: keywords are ASCII
@@ -82,8 +80,8 @@ fn apply_decl(mut s: Style, name: str, value: str, parent: Style, ctx: UnitCtx) 
     let key = ascii_lower(value.trim())
     if name == "border-collapse" {
         // CSS Tables 3 §4.1: collapse shares cell edges; separate uses spacing.
-        if key == "collapse" { s.border_spacing = 0 }
-        else if key == "separate" && s.border_spacing == 0 { s.border_spacing = 2 }
+        if key == "collapse" { s.border_spacing = 0; s.border_collapsed = true }
+        else if key == "separate" { s.border_collapsed = false; if s.border_spacing == 0 { s.border_spacing = 2 } }
     } else if name == "border-spacing" {
         // CSS Tables 3 §4.1: `border-spacing: <horizontal> <vertical>`.
         // Style has a single `border_spacing` field (used for both axes by
@@ -98,8 +96,10 @@ fn apply_decl(mut s: Style, name: str, value: str, parent: Style, ctx: UnitCtx) 
         else if key == "inline-block" { s.display = .InlineBlock }
         else if key == "flex" || key == "inline-flex" { s.display = .Flex }
     } else if name == "position" {
-        if key == "relative" || key == "sticky" { s.position = .Relative }
-        else if key == "absolute" || key == "fixed" { s.position = .Absolute }
+        if key == "relative" { s.position = .Relative }
+        else if key == "absolute" { s.position = .Absolute }
+        else if key == "fixed" { s.position = .Fixed }
+        else if key == "sticky" { s.position = .Sticky }
         else if key == "static" { s.position = .Static }
     } else if name == "overflow" || name == "overflow-x" || name == "overflow-y" {
         // CSS Overflow 3 §3.1: visible(0), hidden(1), scroll(2), auto(3), clip(4).
@@ -203,10 +203,19 @@ fn apply_decl(mut s: Style, name: str, value: str, parent: Style, ctx: UnitCtx) 
         let t = value.trim()
         if font_size_keyword(key, parent.font_size) is .Some(v) {
             s.font_size = v
+            s.font_size_fp = v * 100
         } else if key == "inherit" {
             s.font_size = parent.font_size
+            s.font_size_fp = parent.font_size_fp
         } else if t.len() > 0 && t.byte(0) >= 48 && t.byte(0) <= 57 {
             s.font_size = parse_len_ctx(t, parent.font_size, ctx)
+            if t.ends_with("%") {
+                let pct = std.num.parse_u64(t[0..t.len() - 1].trim()) ?? 100
+                let pf = if parent.font_size_fp > 0 { parent.font_size_fp } else { parent.font_size * 100 }
+                s.font_size_fp = pf * pct / 100
+            } else {
+                s.font_size_fp = s.font_size * 100
+            }
         }
     } else if name == "font-weight" {
         apply_font_weight(mut s, value)
@@ -216,10 +225,14 @@ fn apply_decl(mut s: Style, name: str, value: str, parent: Style, ctx: UnitCtx) 
     } else if name == "font-family" {
         if key == "inherit" || key == "unset" {
             s.font_family = parent.font_family
+            s.font_face_id = parent.font_face_id
         } else if key == "initial" {
             s.font_family = FACE_SANS
+            s.font_face_id = 0
         } else {
-            s.font_family = parse_font_family(value)
+            let (face, custom) = parse_font_family_detail(value)
+            s.font_family = face
+            s.font_face_id = custom
         }
     } else if name == "text-decoration" {
         // Overline is still unsupported; underline and line-through paint.
@@ -371,7 +384,6 @@ fn apply_spacing(mut s: Style, name: str, value: str, base: u64, ctx: UnitCtx) {
         s.padding_pct.left = pct.left
     }
 }
-
 fn pow10(n: u64) -> u64 {
     let p: u64 = 1
     for _ in 0..n {
@@ -393,7 +405,6 @@ fn parse_ratio_pct(v: str) -> u64 {
         whole * 100 + frac * 100 / pow10(frac_s.len())
     }
 }
-
 fn font_size_keyword(s: str, parent: u64) -> Option<u64> {
     let t = ascii_lower(s)
     if t == "xx-small" { .Some(9) }
@@ -452,12 +463,25 @@ fn family_face(name: str) -> Option<u64> {
 // render are skipped, as a browser falls through to the next one; a list with
 // no known family (or an empty value) ends on sans.
 pub fn parse_font_family(v: str) -> u64 {
+    let (face, _) = parse_font_family_detail(v)
+    face
+}
+
+// Resolves a font-family list to the generic face plus an optional @font-face
+// family id (the first unknown family name). The custom face wins when it is
+// loaded; otherwise the generic face (or sans) is the fallback.
+pub fn parse_font_family_detail(v: str) -> (u64, u64) {
+    let custom: u64 = 0
     for part in v.split(",") {
-        if family_face(unquote_family(part)) is .Some(face) {
-            return face
+        let name = unquote_family(part)
+        if family_face(name) is .Some(face) {
+            return (face, custom)
+        }
+        if custom == 0 && name.trim().len() > 0 {
+            custom = font_family_hash(name)
         }
     }
-    FACE_SANS
+    (FACE_SANS, custom)
 }
 
 fn apply_font_weight(mut s: Style, value: str) {

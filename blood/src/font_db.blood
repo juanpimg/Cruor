@@ -1,0 +1,315 @@
+namespace cruor
+
+// Runtime font database: system families (sans/serif/mono x weight/italic),
+// per-codepoint fallback, @font-face families and pair kerning. Pure metrics
+// and drawing over VectorFont; the loader lives in font_loader.blood.
+// Layout and paint share the same advance metric (1/1024 px fixed point).
+
+pub const FONT_FAMILY_FALLBACK: u64 = 0xFFFFFFFFFFFFFFFE
+// Bounded glyph-mask cache per paint pass (8 MiB).
+pub const FONT_GLYPH_CACHE_BYTES: u64 = 8_388_608
+
+// Stable id for a CSS font-family name (>= 3; 0..2 are the generic faces).
+pub fn font_family_hash(name: str) -> u64 {
+    let h: u64 = 1469598103934665603
+    for b in std.bytes.of_str(name.trim()) {
+        let lo = if b >= 'A' && b <= 'Z' { b + 32 } else { b }
+        if lo == ' ' || lo == '\t' || lo == '"' || lo == '\'' { continue }
+        h = std.u64.wrapping_mul(h ^ lo.to_u64(), 1099511628211u64)
+    }
+    (h & 0x3FFFFFFF) | 3
+}
+
+pub struct FontFaceEntry {
+    pub family: u64,
+    pub bold: bool,
+    pub italic: bool,
+    pub font: VectorFont,
+    pub kern: KernTable,
+}
+
+pub struct FontDb {
+    pub faces: Vec<FontFaceEntry>,
+}
+
+pub fn FontDb.none() -> FontDb {
+    FontDb { faces: [] }
+}
+
+pub fn FontDb.is_loaded(db: FontDb) -> bool {
+    db.faces.len() > 0
+}
+
+pub fn FontDb.add_face(mut db: FontDb, family: u64, bold: bool, italic: bool, font: VectorFont) {
+    let kern = sfnt_parse_kern(font.bytes, font.tables) ?? KernTable.none()
+    db.faces.push(FontFaceEntry { family, bold, italic, font: font.clone(), kern })
+}
+
+pub fn FontDb.add_fallback(mut db: FontDb, font: VectorFont) {
+    db.add_face(FONT_FAMILY_FALLBACK, false, false, font)
+}
+
+fn db_find_exact(db: FontDb, family: u64, bold: bool, italic: bool) -> Option<u64> {
+    for i in 0..db.faces.len() {
+        let f = db.faces[i]
+        if f.family == family && f.bold == bold && f.italic == italic { return .Some(i) }
+    }
+    .None
+}
+
+fn db_find_family(db: FontDb, family: u64, bold: bool, italic: bool) -> Option<u64> {
+    match db_find_exact(db, family, bold, italic) {
+        .Some(i) => return .Some(i),
+        .None => {},
+    }
+    // Nearest variant: keep weight/italic preference order.
+    if italic {
+        match db_find_exact(db, family, bold, false) { .Some(i) => return .Some(i), .None => {} }
+        match db_find_exact(db, family, false, true) { .Some(i) => return .Some(i), .None => {} }
+    } else {
+        match db_find_exact(db, family, false, italic) { .Some(i) => return .Some(i), .None => {} }
+        match db_find_exact(db, family, bold, !italic) { .Some(i) => return .Some(i), .None => {} }
+    }
+    db_find_exact(db, family, false, false)
+}
+
+/// Selects a face index: custom @font-face first (when loaded), then generic.
+pub fn font_db_select(db: FontDb, family: u64, custom: u64, bold: bool, italic: bool) -> Option<u64> {
+    if db.faces.len() == 0 { return .None }
+    if custom != 0 {
+        match db_find_family(db, custom, bold, italic) { .Some(i) => return .Some(i), .None => {} }
+    }
+    let fam = if family == FACE_SERIF || family == FACE_MONO { family } else { FACE_SANS }
+    match db_find_family(db, fam, bold, italic) { .Some(i) => return .Some(i), .None => {} }
+    if fam != FACE_SANS {
+        match db_find_family(db, FACE_SANS, bold, italic) { .Some(i) => return .Some(i), .None => {} }
+    }
+    db_find_exact(db, FONT_FAMILY_FALLBACK, false, false)
+}
+
+fn db_fallback_index(db: FontDb) -> Option<u64> {
+    db_find_exact(db, FONT_FAMILY_FALLBACK, false, false)
+}
+
+fn db_glyph_for(db: FontDb, face_idx: u64, cp: u32) -> Option<(u64, u64)> {
+    if face_idx < db.faces.len() {
+        let f = db.faces[face_idx]
+        match sfnt_cmap_lookup(f.font.cmap, cp) {
+            .Some(g) if g != 0 && g.to_u64() < f.font.num_glyphs => return .Some((face_idx, g.to_u64())),
+            _ => {}
+        }
+    }
+    match db_fallback_index(db) {
+        .Some(fb) if fb != face_idx => {
+            let f = db.faces[fb]
+            match sfnt_cmap_lookup(f.font.cmap, cp) {
+                .Some(g) if g != 0 && g.to_u64() < f.font.num_glyphs => .Some((fb, g.to_u64())),
+                _ => .None,
+            }
+        }
+        _ => .None,
+    }
+}
+
+fn db_advance_units(db: FontDb, face_idx: u64, gid: u64) -> u64 {
+    if face_idx >= db.faces.len() { return 0 }
+    let f = db.faces[face_idx]
+    let advs = f.font.hmtx.advances
+    if advs.len() == 0 { return 0 }
+    let idx = if gid < advs.len() { gid } else { advs.len() - 1 }
+    advs[idx].to_u64()
+}
+
+fn db_adv1024(db: FontDb, face_idx: u64, gid: u64, size: u64) -> i64 {
+    if face_idx >= db.faces.len() { return 0 }
+    let upem = db.faces[face_idx].font.units_per_em
+    if upem == 0 { return 0 }
+    let adv = db_advance_units(db, face_idx, gid)
+    ((adv * size * 1024) / upem).to_i64()
+}
+
+fn db_kern_pair(db: FontDb, face_idx: u64, left_gid: u64, right_gid: u64, size: u64) -> i64 {
+    if face_idx >= db.faces.len() { return 0 }
+    let f = db.faces[face_idx]
+    let k = kern_lookup(f.kern, left_gid, right_gid)
+    if k == 0 { return 0 }
+    let upem = f.font.units_per_em
+    if upem == 0 { return 0 }
+    (k * size.to_i64() * 1024) / upem.to_i64()
+}
+
+/// Total advance in 1/1024 px (the shared layout/paint metric).
+pub fn font_db_text_exact(db: FontDb, text: str, size_px: u64, family: u64, custom: u64, bold: bool, italic: bool) -> i64 {
+    if !db.is_loaded() || size_px == 0 { return 0 }
+    let face_idx = match font_db_select(db, family, custom, bold, italic) { .Some(i) => i, .None => return 0 }
+    let sz = if size_px < 1 { 1 } else { size_px }
+    let total: i64 = 0
+    let prev_face: u64 = 0xFFFFFFFFFFFFFFFF
+    let prev_gid: u64 = 0
+    for cp: u32 in text.chars() {
+        match db_glyph_for(db, face_idx, cp) {
+            .Some(pair) => {
+                let (fi, gid) = pair
+                if fi == prev_face {
+                    total = total.saturating_add(db_kern_pair(db, fi, prev_gid, gid, sz))
+                }
+                total = total.saturating_add(db_adv1024(db, fi, gid, sz))
+                prev_face = fi
+                prev_gid = gid
+            }
+            .None => {
+                prev_face = 0xFFFFFFFFFFFFFFFF
+            }
+        }
+    }
+    total
+}
+
+/// Advance width in whole px, rounded once per run like Chrome's fractional pen.
+pub fn font_db_text_width(db: FontDb, text: str, size_px: u64, family: u64, custom: u64, bold: bool, italic: bool) -> u64 {
+    let exact = font_db_text_exact(db, text, size_px, family, custom, bold, italic)
+    if exact <= 0 { 0 } else { ((exact + 512) / 1024).to_u64() }
+}
+
+fn db_line_h_fp(db: FontDb, face_idx: u64, size_px: u64) -> u64 {
+    if face_idx >= db.faces.len() { return 0 }
+    let f = db.faces[face_idx].font
+    if f.units_per_em == 0 { return 0 }
+    let sz = if size_px < 1 { 1 } else { size_px }
+    let total = f.ascender - f.descender + f.line_gap
+    if total <= 0 { return 0 }
+    let num = total * sz.to_i64() * 100
+    let den = f.units_per_em.to_i64()
+    ((num + den / 2) / den).to_u64()
+}
+
+pub fn font_db_line_h_fp(db: FontDb, size_px: u64, family: u64, custom: u64, bold: bool, italic: bool) -> u64 {
+    match font_db_select(db, family, custom, bold, italic) {
+        .Some(i) => db_line_h_fp(db, i, size_px),
+        .None => 0,
+    }
+}
+
+pub fn font_db_line_h(db: FontDb, size_px: u64, family: u64, custom: u64, bold: bool, italic: bool) -> u64 {
+    let fp = font_db_line_h_fp(db, size_px, family, custom, bold, italic)
+    if fp == 0 { 0 } else { (fp + 50) / 100 }
+}
+
+/// Line height in whole px from a 1/100 px font size (keeps fractional CSS
+/// percentage font sizes like 90% of 16 = 14.4 px accurate for line-height).
+pub fn font_db_line_h_px_fp(db: FontDb, size_fp: u64, family: u64, custom: u64, bold: bool, italic: bool) -> u64 {
+    let face_idx = match font_db_select(db, family, custom, bold, italic) { .Some(i) => i, .None => return 0 }
+    let f = db.faces[face_idx].font
+    if f.units_per_em == 0 { return 0 }
+    let sz_fp = if size_fp < 1 { 100 } else { size_fp }
+    let total = f.ascender - f.descender + f.line_gap
+    if total <= 0 { return 0 }
+    let num = total * sz_fp.to_i64()
+    let den = f.units_per_em.to_i64() * 100
+    if num <= 0 { return 0 }
+    ((num + den / 2) / den).to_u64()
+}
+
+/// Baseline offset using a 1/100 px font size.
+pub fn font_db_baseline_fp(db: FontDb, line_h: u64, size_fp: u64, family: u64, custom: u64, bold: bool, italic: bool) -> u64 {
+    let face_idx = match font_db_select(db, family, custom, bold, italic) { .Some(i) => i, .None => return 0 }
+    let f = db.faces[face_idx].font
+    let upem = f.units_per_em
+    if upem == 0 { return 0 }
+    let sz_fp = if size_fp < 1 { 100 } else { size_fp }
+    let asc1024 = (f.ascender * sz_fp.to_i64() * 1024) / (upem.to_i64() * 100)
+    let desc1024 = (-f.descender * sz_fp.to_i64() * 1024) / (upem.to_i64() * 100)
+    let content = asc1024 + desc1024
+    let line1024 = line_h.to_i64() * 1024
+    let half = (line1024 - content) / 2
+    let base = half + asc1024
+    if base <= 0 { 0 } else { (base / 1024).to_u64() }
+}
+
+/// Baseline offset from the top of a line box of height `line_h` px.
+pub fn font_db_baseline(db: FontDb, line_h: u64, size_px: u64, family: u64, custom: u64, bold: bool, italic: bool) -> u64 {
+    let face_idx = match font_db_select(db, family, custom, bold, italic) { .Some(i) => i, .None => return 0 }
+    let f = db.faces[face_idx].font
+    let upem = f.units_per_em
+    if upem == 0 { return 0 }
+    let sz = if size_px < 1 { 1 } else { size_px }
+    let asc1024 = (f.ascender * sz.to_i64() * 1024) / upem.to_i64()
+    let desc1024 = (-f.descender * sz.to_i64() * 1024) / upem.to_i64()
+    let content = asc1024 + desc1024
+    let line1024 = line_h.to_i64() * 1024
+    let half = (line1024 - content) / 2
+    let base = half + asc1024
+    // Floor to the pixel grid like Skia's baseline snap (rounding put 16 px
+    // sans text one pixel low vs Chrome).
+    if base <= 0 { 0 } else { (base / 1024).to_u64() }
+}
+
+/// Height from baseline to the top of the em box (broken-image icon sizing).
+pub fn font_db_ascent(db: FontDb, size_px: u64, family: u64, custom: u64, bold: bool, italic: bool) -> u64 {
+    let face_idx = match font_db_select(db, family, custom, bold, italic) { .Some(i) => i, .None => return 0 }
+    let f = db.faces[face_idx].font
+    if f.units_per_em == 0 || f.ascender <= 0 { return 0 }
+    let sz = if size_px < 1 { 1 } else { size_px }
+    let num = f.ascender * sz.to_i64()
+    let den = f.units_per_em.to_i64()
+    ((num + den / 2) / den).to_u64()
+}
+
+fn fd_floor_div(a: i64, b: i64) -> i64 {
+    if a >= 0 { a / b } else { -((-a + b - 1) / b) }
+}
+
+/// Draws `text` at baseline `(x, baseline)`; returns the drawn advance in px.
+pub fn font_db_draw_text(
+    db: FontDb,
+    mut cache: GlyphCache,
+    mut c: Canvas,
+    x: i64,
+    baseline: i64,
+    text: str,
+    size_px: u64,
+    color: Color,
+    family: u64,
+    custom: u64,
+    bold: bool,
+    italic: bool,
+) -> u64 {
+    if !db.is_loaded() || text.len() == 0 || size_px == 0 { return 0 }
+    let face_idx = match font_db_select(db, family, custom, bold, italic) { .Some(i) => i, .None => return 0 }
+    let sz = if size_px < 1 { 1 } else { size_px }
+    let start = x * 1024
+    let pen: i64 = start
+    let prev_face: u64 = 0xFFFFFFFFFFFFFFFF
+    let prev_gid: u64 = 0
+    for cp: u32 in text.chars() {
+        match db_glyph_for(db, face_idx, cp) {
+            .Some(pair) => {
+                let (fi, gid) = pair
+                if fi == prev_face {
+                    pen = pen.saturating_add(db_kern_pair(db, fi, prev_gid, gid, sz))
+                }
+                let pen_px = fd_floor_div(pen, 1024).to_i32()
+                let frac = pen - fd_floor_div(pen, 1024) * 1024
+                let qpx: u8 = (frac / 256).to_u8()
+                let f = db.faces[fi].font
+                match vector_face_mask_parts(mut cache, f.bytes, f.tables, f.loca, f.units_per_em,
+                    f.num_glyphs, f.face_id, gid, sz.to_u32(), qpx, 0u8) {
+                    .Some(mask) => {
+                        let gx = pen_px + mask.left
+                        let gy = baseline.to_i32() + mask.top
+                        let _ = c.blend_mask(mask, gx, gy, color)
+                    }
+                    .None => {}
+                }
+                pen = pen.saturating_add(db_adv1024(db, fi, gid, sz))
+                prev_face = fi
+                prev_gid = gid
+            }
+            .None => {
+                prev_face = 0xFFFFFFFFFFFFFFFF
+            }
+        }
+    }
+    let delta = pen - start
+    if delta <= 0 { 0 } else { ((delta + 512) / 1024).to_u64() }
+}

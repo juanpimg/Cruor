@@ -1,0 +1,431 @@
+namespace cruor
+
+// Parent-side isolation session: owns the per-document sandboxed child, sends
+// documents/events over framed IPC, validates every child message (the child
+// is treated as hostile) and serves resource requests under the parent's
+// network/cookie/origin policy.
+
+// // shortcut: 5 s sandbox handshake, raise with slow CI hosts.
+pub const ISO_HANDSHAKE_TIMEOUT_MS: i64 = 5000i64
+// // shortcut: 10 s document load deadline, raise with heavy pages/timers.
+pub const ISO_LOAD_TIMEOUT_MS: i64 = 10_000i64
+pub const ISO_MAX_REQUEST_URL: u64 = 2048u64
+pub const ISO_MAX_CONTEXT_BYTES: u64 = 4096u64
+pub const ISO_MAX_REPLY_PATH: u64 = 512u64
+
+pub struct IsolationSession {
+    pub handle: WorkerHandle,
+    pub client: WorkerClient,
+    pub next_id: u64,
+    pub page_url: str,
+    pub base_dir: str,
+    pub allow_private: bool,
+    pub allowed_origins: Vec<str>,
+    pub req_count: u64,
+    pub req_bytes: u64,
+    pub csp_header: str = "",
+    pub resource_meta: Vec<(str, str, str)> = [],
+}
+
+pub struct IsoLoaded {
+    pub title: str,
+    pub has_scripts: bool,
+    pub scripts_run: u64,
+    pub script_error: str,
+    pub width: u64,
+    pub height: u64,
+    pub pixels: Vec<u8>,
+    pub links: Vec<PageLink>,
+    pub controls: Vec<PageControl>,
+    pub hit_boxes: Vec<HitBox>,
+    pub session: Option<IsolationSession>,
+    pub form: Option<FormRequest> = .None,
+}
+
+pub fn IsoLoaded.empty() -> IsoLoaded {
+    IsoLoaded {
+        title: "Cruor".clone(),
+        has_scripts: false,
+        scripts_run: 0u64,
+        script_error: "".clone(),
+        width: 0u64,
+        height: 0u64,
+        pixels: [],
+        links: [],
+        controls: [],
+        hit_boxes: [],
+        session: Option.None,
+        form: Option.None,
+    }
+}
+
+fn iso_close_handle(h: WorkerHandle) needs { WorkerProcess } {
+    let _ = worker_close_msg(h.fd)
+    let rc = worker_wait_child(h.pid, 200i64)
+    if rc == 0i64 {
+        let _ = worker_kill_child(h.pid, 9i32)
+        let _ = worker_wait_child(h.pid, 1000i64)
+    }
+}
+
+pub fn iso_session_close(move session: IsolationSession) needs { WorkerProcess } {
+    let _ = worker_client_send(session.handle, session.next_id, WorkerIn.Close)
+    iso_close_handle(session.handle)
+}
+
+fn iso_abort_handle(h: WorkerHandle) needs { WorkerProcess } {
+    let _ = worker_kill_child(h.pid, 9i32)
+    let _ = worker_close_msg(h.fd)
+    let _ = worker_wait_child(h.pid, 1000i64)
+}
+
+/// Spawns the sandboxed renderer child and requires a successful Ping/Pong
+/// handshake (the child only serves IPC after installing Landlock+seccomp).
+pub fn iso_session_spawn(allow_private: bool, allowed_origins: Vec<str>) -> Result<IsolationSession, str> needs { WorkerProcess } {
+    let exe = "/proc/self/exe".clone()
+    let argv = worker_client_argv(exe.clone())
+    let env: Vec<(str, str)> = []
+    let h = match worker_spawn_validated(exe, argv, env) {
+        .Ok(x) => x,
+        .Err(code) => return Result.Err("sandbox spawn failed (${code})".clone()),
+    }
+    let session = IsolationSession {
+        handle: h,
+        client: WorkerClient.new(),
+        next_id: 2u64,
+        page_url: "".clone(),
+        base_dir: "".clone(),
+        allow_private,
+        allowed_origins: allowed_origins.clone(),
+        req_count: 0u64,
+        req_bytes: 0u64,
+    }
+    if !worker_client_send(h, 1u64, WorkerIn.Ping) {
+        iso_abort_handle(h)
+        return Result.Err("renderer sandbox handshake send failed".clone())
+    }
+    match worker_client_recv_with(h, ISO_HANDSHAKE_TIMEOUT_MS, mut session.client) {
+        .Some((id, WorkerOut.Pong)) => {
+            if id == 1u64 { return Result.Ok(session) }
+        }
+        _ => {},
+    }
+    iso_abort_handle(h)
+    Result.Err("renderer sandbox unavailable; refusing unsandboxed render".clone())
+}
+
+/// Collects one Doc + contiguous pixel chunks (and serves any resource
+/// requests) for `active_id`. Aborts the child and returns an error on any
+/// malformed, oversized or unexpected frame.
+pub fn iso_collect_response(
+    mut session: IsolationSession,
+    active_id: u64,
+    page_url: str,
+    base_dir: str,
+    jar: CookieJar,
+    now_secs: u64,
+) -> (IsoLoaded, str) needs { std.sys.Fs, http.Client, WorkerProcess } {
+    let meta: Option<IsoMeta> = Option.None
+    let pixels: Vec<u8> = []
+    let expected: u64 = 0u64
+    let complete = false
+    while !complete {
+        match worker_client_recv_with(session.handle, ISO_LOAD_TIMEOUT_MS, mut session.client) {
+            .None => {
+                let alive = worker_wait_child(session.handle.pid, 0i64) == 0i64
+                iso_abort_handle(session.handle)
+                let reason = if alive { "renderer timed out" } else { "renderer crashed" }
+                return (IsoLoaded.empty(), reason.clone())
+            }
+            .Some((id, msg)) => {
+                match msg {
+                    WorkerOut.Request { req_id, kind, context, url } => {
+                        if id != req_id || req_id == 0u64 {
+                            iso_abort_handle(session.handle)
+                            return (IsoLoaded.empty(), "renderer protocol error: request id".clone())
+                        }
+                        if !iso_handle_request(mut session, req_id, kind, context, url, page_url.clone(), base_dir.clone(), jar.clone(), now_secs) {
+                            iso_abort_handle(session.handle)
+                            return (IsoLoaded.empty(), "renderer protocol error: resource send".clone())
+                        }
+                    }
+                    WorkerOut.Doc { meta: raw_meta } => {
+                        if id != active_id || meta is .Some(_) {
+                            iso_abort_handle(session.handle)
+                            return (IsoLoaded.empty(), "renderer protocol error: duplicate doc".clone())
+                        }
+                        match iso_meta_decode(raw_meta) {
+                            .Some(m) => {
+                                let want = m.width * m.height * 4u64
+                                if want > ISO_MAX_PIXELS {
+                                    iso_abort_handle(session.handle)
+                                    return (IsoLoaded.empty(), "renderer bitmap exceeds cap".clone())
+                                }
+                                meta = Option.Some(m)
+                                expected = want
+                                if want == 0u64 { complete = true }
+                            }
+                            .None => {
+                                iso_abort_handle(session.handle)
+                                return (IsoLoaded.empty(), "renderer protocol error: invalid metadata".clone())
+                            }
+                        }
+                    }
+                    WorkerOut.Pixels { w, h, offset, total, bytes } => {
+                        let m = match meta.clone() {
+                            .Some(x) => x,
+                            .None => {
+                                iso_abort_handle(session.handle)
+                                return (IsoLoaded.empty(), "renderer protocol error: pixels before doc".clone())
+                            }
+                        }
+                        let bad = id != active_id
+                            || w.to_u64() != m.width || h.to_u64() != m.height
+                            || total.to_u64() != expected
+                            || offset.to_u64() != pixels.len()
+                            || bytes.len() == 0u64 || bytes.len() > ISO_PIXEL_CHUNK
+                            || pixels.len() + bytes.len() > expected
+                        if bad {
+                            iso_abort_handle(session.handle)
+                            return (IsoLoaded.empty(), "renderer protocol error: pixel chunk".clone())
+                        }
+                        for b in bytes { pixels.push(b) }
+                        if pixels.len() == expected { complete = true }
+                    }
+                    WorkerOut.Error { code: _, message: _ } => {
+                        iso_abort_handle(session.handle)
+                        return (IsoLoaded.empty(), "renderer error".clone())
+                    }
+                    WorkerOut.Storage { data: _ } => {
+                        if id != active_id {
+                            iso_abort_handle(session.handle)
+                            return (IsoLoaded.empty(), "renderer protocol error: storage id".clone())
+                        }
+                    }
+                    _ => {
+                        iso_abort_handle(session.handle)
+                        return (IsoLoaded.empty(), "renderer protocol error: unexpected frame".clone())
+                    }
+                }
+            }
+        }
+    }
+    let m = match meta.clone() {
+        .Some(x) => x,
+        .None => {
+            iso_abort_handle(session.handle)
+            return (IsoLoaded.empty(), "renderer protocol error: missing metadata".clone())
+        }
+    }
+    let loaded = IsoLoaded {
+        title: m.title.clone(),
+        has_scripts: m.has_scripts,
+        scripts_run: m.scripts_run,
+        script_error: m.script_error.clone(),
+        width: m.width,
+        height: m.height,
+        pixels: pixels.clone(),
+        links: m.links.clone(),
+        controls: m.controls.clone(),
+        hit_boxes: m.hit_boxes.clone(),
+        session: Option.None,
+        form: m.form.clone(),
+    }
+    (loaded, "".clone())
+}
+
+/// Loads one document in the isolated child. Returns the rendered result plus
+/// the still-open child session on success, or an empty result and an error
+/// message after aborting the child on any protocol/timeout violation.
+pub fn iso_load_document(
+    move session: IsolationSession,
+    html: str,
+    page_url: str,
+    base_dir: str,
+    width: u64,
+    now_ms: u64,
+    storage: str,
+    jar: CookieJar,
+    allow_private: bool,
+    allowed_origins: Vec<str>,
+    csp_header: str,
+    resource_meta: Vec<(str, str, str)>,
+) -> (IsoLoaded, str) needs { std.sys.Fs, http.Client, WorkerProcess } {
+    if html.len() > ISO_MAX_DOCUMENT_BYTES || width == 0u64 || width > ISO_MAX_WIDTH
+        || storage.len() > 65_536u64 || !iso_text_field_ok(page_url.clone(), ISO_MAX_REQUEST_URL)
+        || base_dir.len() > ISO_MAX_REPLY_PATH {
+        iso_session_close(move session)
+        return (IsoLoaded.empty(), "isolated renderer rejected input (size/origin)".clone())
+    }
+    session.page_url = page_url.clone()
+    session.base_dir = base_dir.clone()
+    session.allow_private = allow_private
+    session.allowed_origins = allowed_origins.clone()
+    session.csp_header = csp_header.clone()
+    session.resource_meta = resource_meta.clone()
+    let load_id = session.next_id
+    session.next_id += 1u64
+    let html_bytes = std.bytes.of_str(html.clone())
+    if !worker_client_send(session.handle, load_id, WorkerIn.Load {
+        html: html_bytes,
+        url: page_url.clone(),
+        base: base_dir.clone(),
+        width: width.to_u32(),
+        now_ms,
+        storage: storage.clone(),
+    }) {
+        iso_session_close(move session)
+        return (IsoLoaded.empty(), "renderer crashed or timed out".clone())
+    }
+    let now_secs = now_ms / 1000u64
+    let (loaded, err) = iso_collect_response(mut session, load_id, page_url.clone(), base_dir.clone(), jar.clone(), now_secs)
+    if err.len() > 0u64 {
+        return (IsoLoaded.empty(), err)
+    }
+    loaded.session = Option.Some(session)
+    (loaded, "".clone())
+}
+
+/// Detects an idle child crash and swaps the tab to the local error page.
+pub fn iso_check_alive(mut s: State) needs { WorkerProcess } {
+    let session = match s.iso.clone() {
+        .Some(x) => x,
+        .None => return,
+    }
+    let rc = worker_wait_child(session.handle.pid, 0i64)
+    if rc != 0i64 {
+        let _ = worker_close_msg(session.handle.fd)
+        let r = iso_error_page(s.width)
+        s.title = r.title
+        s.width = r.width
+        s.height = r.height
+        s.pixels = r.pixels
+        s.links = r.links
+        s.controls = r.controls
+        s.hit_boxes = r.hit_boxes
+        s.status = "renderer crashed".clone()
+        s.iso = Option.None
+        s.budget = FrameBudget.invalidate(s.budget.clone())
+        s.needs_upload = true
+    }
+}
+
+pub fn iso_close_opt(move o: Option<IsolationSession>) needs { WorkerProcess } {
+    match o {
+        .Some(session) => iso_session_close(move session),
+        .None => {},
+    }
+}
+
+pub fn iso_close_state(mut s: State) needs { WorkerProcess } {
+    let o = s.iso.clone()
+    s.iso = Option.None
+    iso_close_opt(o)
+}
+
+
+/// Real-process isolation probe used by `cruor --isolation-probe`:
+/// 1) child denies filesystem reads and socket creation, 2) static render via
+/// the child returns pixels/meta, 3) killing the child is detected and a fresh
+/// session still works (crash recovery).
+pub fn iso_probe_cli(page_path: str) -> u8 needs { std.sys.Fs, std.sys.Stdio, http.Client, WorkerProcess } {
+    let session = match iso_session_spawn(false, []) {
+        .Ok(x) => x,
+        .Err(e) => {
+            std.sys.Stdio.eprintln("isolation-probe: FAIL spawn: ${e}")
+            return 1u8
+        }
+    }
+    // 1) sandbox denial inside the child
+    if !worker_client_send(session.handle, 2u64, WorkerIn.Step { cmd: "sandbox-probe".clone(), target: "".clone(), value: "".clone() }) {
+        std.sys.Stdio.eprintln("isolation-probe: FAIL probe send")
+        iso_session_close(move session)
+        return 1u8
+    }
+    let probe_ok = false
+    match worker_client_recv_with(session.handle, ISO_HANDSHAKE_TIMEOUT_MS, mut session.client) {
+        .Some((2u64, WorkerOut.Result { value })) => {
+            if value.contains("\"fs_denied\":true") && value.contains("\"net_denied\":true") {
+                probe_ok = true
+            } else {
+                std.sys.Stdio.eprintln("isolation-probe: FAIL sandbox escape: ${value}")
+            }
+        }
+        _ => { std.sys.Stdio.eprintln("isolation-probe: FAIL probe reply") },
+    }
+    if !probe_ok {
+        iso_session_close(move session)
+        return 1u8
+    }
+    // 2) static document render through the sandboxed child
+    let html = if page_path.len() > 0u64 {
+        read_document(page_path.clone())
+    } else {
+        "<html><head><title>Isolation Probe</title><style>body{margin:8px;background:#eef}</style></head><body><h1>Isolated renderer</h1><p>static page via sandboxed child</p><form action=\"/s\"><input name=\"q\" type=\"text\"><button>Go</button></form></body></html>".clone()
+    }
+    let page_url = if page_path.len() > 0u64 { page_path.clone() } else { "probe.html".clone() }
+    let base_dir = if page_path.len() > 0u64 { dir_name(page_path.clone()) } else { ".".clone() }
+    let (il, err) = iso_load_document(move session, html, page_url, base_dir, 1000u64, 1000u64, "".clone(), CookieJar.new(), false, [], "".clone(), [])
+    if err.len() > 0u64 {
+        std.sys.Stdio.eprintln("isolation-probe: FAIL load: ${err}")
+        return 1u8
+    }
+    if il.width == 0u64 || il.height == 0u64 || il.pixels.len() != il.width * il.height * 4u64 {
+        std.sys.Stdio.eprintln("isolation-probe: FAIL render dimensions")
+        iso_close_opt(il.session)
+        return 1u8
+    }
+    let rendered_session = match il.session.clone() {
+        .Some(s) => s,
+        .None => {
+            std.sys.Stdio.eprintln("isolation-probe: FAIL missing session")
+            return 1u8
+        }
+    }
+    // 2b) input event round-trip on a focused form control (when present).
+    let probe_session = rendered_session.clone()
+    if il.controls.len() > 0u64 {
+        let ctrl = il.controls[0u64].clone()
+        let (ev, ev_err) = iso_send_event(mut probe_session, "key".clone(), ctrl.node.to_i64(), ctrl.form_id.to_i64(), "a".clone(), 1000u64, CookieJar.new())
+        if ev_err.len() > 0u64 || ev.width != il.width {
+            std.sys.Stdio.eprintln("isolation-probe: FAIL input event: ${ev_err}")
+            iso_close_opt(ev.session)
+            iso_close_opt(il.session)
+            return 1u8
+        }
+    }
+    // 3) kill the child and verify the parent detects the crash, then a fresh
+    // session still renders (reload path).
+    let _ = worker_kill_child(rendered_session.handle.pid, 9i32)
+    let _ = worker_wait_child(rendered_session.handle.pid, 1000i64)
+    let (dead, dead_err) = iso_load_document(move rendered_session, "<html><body>after kill</body></html>".clone(), "probe2.html".clone(), ".".clone(), 800u64, 1000u64, "".clone(), CookieJar.new(), false, [], "".clone(), [])
+    if dead_err.len() == 0u64 {
+        std.sys.Stdio.eprintln("isolation-probe: FAIL dead child not detected")
+        iso_close_opt(dead.session)
+        return 1u8
+    }
+    let fresh = match iso_session_spawn(false, []) {
+        .Ok(x) => x,
+        .Err(e) => {
+            std.sys.Stdio.eprintln("isolation-probe: FAIL respawn: ${e}")
+            return 1u8
+        }
+    }
+    let (ok2, err2) = iso_load_document(move fresh, "<html><head><title>Reloaded</title></head><body>ok</body></html>".clone(), "reload.html".clone(), ".".clone(), 800u64, 1000u64, "".clone(), CookieJar.new(), false, [], "".clone(), [])
+    if err2.len() > 0u64 || ok2.width == 0u64 {
+        std.sys.Stdio.eprintln("isolation-probe: FAIL reload: ${err2}")
+        iso_close_opt(ok2.session)
+        return 1u8
+    }
+    iso_close_opt(ok2.session)
+    std.sys.Stdio.eprintln("isolation-probe: ok fs_denied=true net_denied=true render=${il.width}x${il.height} crash=${dead_err} reload=ok")
+    0u8
+}
+
+/// Parent-generated error page shown when the child crashes, hangs or fails
+/// its sandbox handshake. It contains no untrusted document content.
+pub fn iso_error_page(width: u64) -> Rendered {
+    let w: u64 = if width > 0u64 && width <= ISO_MAX_WIDTH { width } else { 1000u64 }
+    let html = "<html><head><title>Cruor - renderer error</title></head><body><h1>Renderer unavailable</h1><p>The isolated renderer could not display this page. Press Reload to try again.</p></body></html>"
+    render_document_pure(html.clone(), w, "".clone())
+}

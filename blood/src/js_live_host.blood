@@ -209,10 +209,12 @@ pub fn host_save_origin_storage_if_changed(mut sh: ScriptHost, data_dir: str, pa
 
 /// Drains queued JS `fetch()` requests, executes them over `http.Client` with
 /// CORS enforcement, and settles their Promises (up to `LIVE_FETCH_MAX_ROUNDS`).
-// shortcut: fetch init mode/redirect/signal ignored (1 option each, credentials without cookie jar);
-// raise when shell --ui wires FetchRequest.mode/redirect/signal + CookieJar into host_pump_fetches_on.
-pub fn host_pump_fetches_on(mut sh: ScriptHost, page_url: str, allow_private: bool) -> u64 needs { http.Client } {
+// shortcut: fetch init mode/redirect/signal ignored (1 option each); credentials
+// (omit/same-origin/include), cookies, CSP connect-src and mixed content are wired.
+fn host_pump_fetches_impl(mut sh: ScriptHost, page_url: str, jar: CookieJar, now: u64, allow_private: bool) -> (u64, CookieJar) needs { http.Client } {
     let settled: u64 = 0u64
+    let state_jar = jar.clone()
+    let csp = csp_from_header_and_dom(sh.csp.clone(), sh.ix.dom.clone())
     let page_origin_raw = origin_from_url(page_url.clone())
     // WHATWG Fetch §4.9: an opaque origin serializes as "null" and still needs
     // an explicit CORS allow (fail closed).
@@ -265,7 +267,18 @@ pub fn host_pump_fetches_on(mut sh: ScriptHost, page_url: str, allow_private: bo
             let target_origin_raw = origin_from_url(resolved.clone())
             let target_origin = if target_origin_raw.len() > 0 { target_origin_raw } else { "null".clone() }
             let cross = !cors_same_origin(page_origin.clone(), target_origin)
-            let with_creds = cruor_css.to_ascii_lowercase(creds) == "include"
+            let creds_low = cruor_css.to_ascii_lowercase(creds.clone())
+            let with_creds = creds_low == "include"
+            if mixed_content_blocks(page_url.clone(), resolved.clone(), "fetch") {
+                let _ = sh.ix.run_source("__cruor_settle_fetch(${id}, false, 0, '', '', 'Mixed Content blocked', {});")
+                settled += 1u64
+                continue
+            }
+            if !csp_connect_allowed(csp.clone(), page_url.clone(), resolved.clone()) {
+                let _ = sh.ix.run_source("__cruor_settle_fetch(${id}, false, 0, '', '', 'CSP blocked', {});")
+                settled += 1u64
+                continue
+            }
             if cross && cors_needs_preflight(method.clone(), non_safelisted.len()) {
                 let pre_opt = js_host_fetch_preflight(
                     resolved.clone(),
@@ -300,18 +313,21 @@ pub fn host_pump_fetches_on(mut sh: ScriptHost, page_url: str, allow_private: bo
                     continue
                 }
             }
-            let fetch_opt = if cross {
-                js_host_fetch_cors(
-                    resolved,
-                    method,
-                    page_origin.clone(),
-                    header_pairs,
-                    body_bytes,
-                    allow_private,
+            let fetch_result = if cross {
+                js_host_fetch_cors_with_credentials(
+                    resolved, method, page_origin.clone(), header_pairs, body_bytes,
+                    allow_private, state_jar.clone(), page_url.clone(), now, creds_low.clone(),
+                    csp.clone(), "connect".clone(),
                 )
             } else {
-                js_host_fetch_with_headers(resolved, method, header_pairs, body_bytes, allow_private)
+                js_host_fetch_with_credentials(
+                    resolved, method, header_pairs, body_bytes,
+                    allow_private, state_jar.clone(), page_url.clone(), now, creds_low.clone(),
+                    csp.clone(), "connect".clone(),
+                )
             }
+            state_jar = fetch_result.1.clone()
+            let fetch_opt = fetch_result.0
             match fetch_opt {
                 .Some(resp) => {
                     let resp_origin_raw = origin_from_url(resp.url.clone())
@@ -348,7 +364,16 @@ pub fn host_pump_fetches_on(mut sh: ScriptHost, page_url: str, allow_private: bo
         }
         round += 1u64
     }
-    settled
+    (settled, state_jar)
+}
+
+pub fn host_pump_fetches_on(mut sh: ScriptHost, page_url: str, allow_private: bool) -> u64 needs { http.Client } {
+    let (n, _) = host_pump_fetches_impl(mut sh, page_url, CookieJar.new(), 0, allow_private)
+    n
+}
+
+pub fn host_pump_fetches_with_jar(mut sh: ScriptHost, page_url: str, jar: CookieJar, now: u64, allow_private: bool) -> (u64, CookieJar) needs { http.Client } {
+    host_pump_fetches_impl(mut sh, page_url, jar, now, allow_private)
 }
 
 /// Completes live page navigation: syncs `location` and `localStorage`, pumps
@@ -362,15 +387,17 @@ pub fn finish_live_page_scripts(
     page_url: str,
     data_dir: str,
     allow_private: bool,
-) -> (Rendered, ScriptHost) needs { std.sys.Fs, http.Client } {
+    jar: CookieJar,
+    now: u64,
+) -> (Rendered, ScriptHost, CookieJar) needs { std.sys.Fs, http.Client } {
     host_sync_location_and_storage(mut sh, data_dir.clone(), page_url.clone())
-    let settled = host_pump_fetches_on(mut sh, page_url.clone(), allow_private)
+    let (settled, next_jar) = host_pump_fetches_impl(mut sh, page_url.clone(), jar, now, allow_private)
     host_save_origin_storage(mut sh, data_dir, page_url)
     if settled > 0u64 {
         let next = finish_render(sh.ix.dom.clone(), width, base_dir, sh.scripts_run, sh.error.clone())
-        (next, sh.clone())
+        (next, sh.clone(), next_jar)
     } else {
-        (rendered.clone(), sh.clone())
+        (rendered.clone(), sh.clone(), next_jar)
     }
 }
 
@@ -381,7 +408,8 @@ pub fn tick_live_fetches(mut s: State, allow_private: bool) needs { std.sys.Fs, 
         .None => return,
     }
     let page_url = if s.page_url.len() > 0 { s.page_url.clone() } else { s.url.clone() }
-    let settled = host_pump_fetches_on(mut sh, page_url.clone(), allow_private)
+    let (settled, next_jar) = host_pump_fetches_impl(mut sh, page_url.clone(), s.jar.clone(), 0, allow_private)
+    s.jar = next_jar
     if settled > 0u64 {
         host_save_origin_storage(mut sh, s.data_dir.clone(), page_url)
         s.script_host = .Some(sh)

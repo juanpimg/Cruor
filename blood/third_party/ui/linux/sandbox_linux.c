@@ -208,7 +208,7 @@ static uint32_t cruor_nr(struct cruor_nr_pair p) {
  * // shortcut: allowlist headless-only, subir con P0.7 proceso por documento.
  */
 static const struct cruor_nr_pair cruor_base_nrs[] = {
-    {0, 63}, {1, 64}, {3, 57}, {5, 80}, {8, 62}, {9, 222}, {10, 226},
+    {0, 63}, {1, 64}, {3, 57}, {7, CRUOR_NR_NONE}, {5, 80}, {8, 62}, {9, 222}, {10, 226},
     {11, 215}, {12, 214}, {13, 134}, {14, 135}, {15, 139}, {17, 67},
     {18, 68}, {19, 65}, {20, 66}, {24, 124}, {25, 216}, {28, 233},
     {32, 23}, {33, 24}, {35, 101}, {39, 172}, {44, 206}, {45, 207},

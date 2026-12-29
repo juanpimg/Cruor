@@ -1,0 +1,55 @@
+namespace cruor
+
+// Multi-member gzip and decompression-bomb caps for gzip/Brotli.
+
+fn gzm_stored(payload: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = [0x1F, 0x8B, 0x08, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x03]
+    let n = payload.len()
+    out.push(0x01)
+    out.push((n & 0xFF).to_u8())
+    out.push(((n >> 8) & 0xFF).to_u8())
+    let nlen = n ^ 0xFFFF
+    out.push((nlen & 0xFF).to_u8())
+    out.push(((nlen >> 8) & 0xFF).to_u8())
+    for b in payload { out.push(b) }
+    let crc = gzip_crc(payload)
+    out.push((crc & 0xFF).to_u8())
+    out.push(((crc >> 8) & 0xFF).to_u8())
+    out.push(((crc >> 16) & 0xFF).to_u8())
+    out.push(((crc >> 24) & 0xFF).to_u8())
+    out.push((n & 0xFF).to_u8())
+    out.push(((n >> 8) & 0xFF).to_u8())
+    out.push(((n >> 16) & 0xFF).to_u8())
+    out.push(((n >> 24) & 0xFF).to_u8())
+    out
+}
+
+
+
+test "gzip multi-member decodes concatenated members and rejects corrupt tail" {
+    let two = gzm_stored(b"hello ")
+    for x in gzm_stored(b"world") { two.push(x) }
+    let decoded = http_decode_body(two.view_of(), "gzip")?
+    assert std.text.from_utf8(decoded)? == "hello world"
+    let bad = gzm_stored(b"bad")
+    bad[bad.len() - 8] = bad[bad.len() - 8] ^ 0x01
+    let broken = gzm_stored(b"ok")
+    for x in bad { broken.push(x) }
+    let caught = false
+    try { let _ = http_decode_body(broken.view_of(), "gzip")? } catch { Bad { .. } => caught = true }
+    assert caught
+}
+
+test "gzip and brotli decompression caps stop bombs" {
+    let big = gzm_stored(b"0123456789")
+    let caught = false
+    try { let _ = gzip_decode_multi(big.view_of(), 5u64)? } catch { Bad { .. } => caught = true }
+    assert caught
+    assert HTTP_MAX_DECOMPRESSED_BYTES == gzip_max_out
+    let br_hello: Vec<u8> = [0x8Bu8, 0x05u8, 0x80u8, 0x68u8, 0x65u8, 0x6Cu8, 0x6Cu8, 0x6Fu8, 0x20u8, 0x77u8, 0x6Fu8, 0x72u8, 0x6Cu8, 0x64u8, 0x0Au8, 0x03u8]
+    let br_caught = false
+    try { let _ = http_decode_body_limited(br_hello.view_of(), "br".clone(), 5u64)? } catch { Bad { .. } => br_caught = true }
+    assert br_caught
+    let ok = http_decode_body_limited(br_hello.view_of(), "br".clone(), 64u64)?
+    assert std.text.from_utf8(ok)? == "hello world\n"
+}

@@ -1,0 +1,154 @@
+namespace cruor
+
+// Downloads and network/TLS error pages (daily browsing UX). Pure helpers;
+// atomic writes use std.sys.Fs.write_atomic in the Downloads folder with
+// sanitized names and no overwrite, and downloaded bytes are never executed.
+
+pub fn downloads_dir_from_home(home: str) -> str {
+    let h = home.trim().clone()
+    if h.len() == 0 { return "Downloads".clone() }
+    "${h}/Downloads".clone()
+}
+
+fn ux_lower(s: str) -> str {
+    std.text.ascii_lower_str(s.trim().clone())
+}
+
+pub fn download_should_save(content_type: str, content_disposition: str) -> bool {
+    let cd = ux_lower(content_disposition.clone())
+    if cd.contains("attachment") { return true }
+    let ct = ux_lower(content_type.clone())
+    let semi: u64 = ct.find(";") ?? ct.len()
+    let mime = ct[0..semi].trim().clone()
+    if mime.len() == 0 { return false }
+    if mime == "text/html" || mime == "application/xhtml+xml" || mime == "text/plain"
+        || mime == "text/css" || mime == "application/xml" || mime == "text/xml"
+        || mime == "image/svg+xml" || mime.starts_with("image/") || mime.starts_with("text/") {
+        return false
+    }
+    true
+}
+
+fn ux_safe_byte(b: u8) -> bool {
+    (b >= 48 && b <= 57) || (b >= 65 && b <= 90) || (b >= 97 && b <= 122)
+        || b == 46 || b == 45 || b == 95
+}
+
+pub fn download_sanitize_filename(raw: str) -> str {
+    let base = raw.trim().clone()
+    let slash: u64 = base.rfind("/") ?? base.len()
+    let bslash: u64 = base.rfind("\\") ?? base.len()
+    let cut = if slash < bslash { slash } else { bslash }
+    let leaf = if cut < base.len() { base[cut + 1..base.len()].clone() } else { base.clone() }
+    let out = ""
+    let n = if leaf.len() > 128u64 { 128u64 } else { leaf.len() }
+    for i in 0..n {
+        let b = leaf.byte(i)
+        if ux_safe_byte(b) { out.push_byte(b) } else { out.push("_") }
+    }
+    let trimmed = out.trim().clone()
+    let start: u64 = 0
+    while start < trimmed.len() && trimmed.byte(start) == 46 { start += 1 }
+    let no_dot = trimmed[start..trimmed.len()].clone()
+    if no_dot.len() == 0 { return "download.bin".clone() }
+    if no_dot == "." || no_dot == ".." { return "download.bin".clone() }
+    no_dot
+}
+
+fn ux_filename_from_cd(cd: str) -> str {
+    let low = ux_lower(cd.clone())
+    let at: u64 = low.find("filename=") ?? low.len()
+    if at >= low.len() { return "".clone() }
+    let start = at + 9
+    let rest = cd[start..cd.len()].trim().clone()
+    if rest.len() == 0 { return "".clone() }
+    if rest.byte(0) == 34 || rest.byte(0) == 39 {
+        let q = rest.byte(0)
+        let end = rest.len()
+        let j: u64 = 1
+        while j < rest.len() {
+            if rest.byte(j) == q { end = j; break }
+            j += 1
+        }
+        if end > 1 { return rest[1..end].clone() }
+    }
+    let semi: u64 = rest.find(";") ?? rest.len()
+    rest[0..semi].trim().clone()
+}
+
+fn ux_filename_from_url(url: str) -> str {
+    let u = url.trim().clone()
+    let q: u64 = u.find("?") ?? u.len()
+    let h: u64 = u.find("#") ?? u.len()
+    let end = if q < h { q } else { h }
+    let clean = u[0..end].clone()
+    let slash: u64 = clean.rfind("/") ?? clean.len()
+    if slash < clean.len() { clean[slash + 1..clean.len()].clone() } else { clean.clone() }
+}
+
+pub fn download_filename(content_disposition: str, url: str) -> str {
+    let from_cd = download_sanitize_filename(ux_filename_from_cd(content_disposition))
+    if from_cd != "download.bin" { return from_cd }
+    let from_url = download_sanitize_filename(ux_filename_from_url(url))
+    if from_url.len() > 0 { return from_url }
+    "download.bin".clone()
+}
+
+pub fn download_unique_path(dir: str, filename: str) -> str needs { std.sys.Fs } {
+    let base = download_sanitize_filename(filename)
+    let d = if dir.len() == 0 { "Downloads".clone() } else { dir.clone() }
+    let first = join_path(d.clone(), base.clone())
+    let exists = try { std.sys.Fs.exists(first.clone())? } catch { _ => false }
+    if !exists { return first }
+    let dot: u64 = base.rfind(".") ?? base.len()
+    let stem = base[0..dot].clone()
+    let ext = if dot < base.len() { base[dot..base.len()].clone() } else { "".clone() }
+    let i: u64 = 1u64
+    while i < 10000u64 {
+        let cand = join_path(d.clone(), "${stem} (${i})${ext}")
+        let ex = try { std.sys.Fs.exists(cand.clone())? } catch { _ => false }
+        if !ex { return cand }
+        i += 1u64
+    }
+    join_path(d, "${base}.download")
+}
+
+pub fn download_write_atomic(dir: str, filename: str, bytes: Vec<u8>) -> Option<str> needs { std.sys.Fs } {
+    let d = if dir.len() == 0 { "Downloads".clone() } else { dir.clone() }
+    let _ = try { std.sys.Fs.make_dir_all(d.clone())?; true } catch { _ => false }
+    let path = download_unique_path(d, filename)
+    let ok = try { std.sys.Fs.write_atomic(path.clone(), bytes.view_of())?; true } catch { _ => false }
+    if ok { Option.Some(path) } else { Option.None }
+}
+
+fn ux_escape_html(s: str) -> str {
+    let out = std.bytes.Bytes.new()
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b == 38 { out.push_str("&amp;") }
+        else if b == 60 { out.push_str("&lt;") }
+        else if b == 62 { out.push_str("&gt;") }
+        else if b == 34 { out.push_str("&quot;") }
+        else { out.push_byte(b) }
+    }
+    out.to_str() ?? ""
+}
+
+pub fn net_error_rendered(error: str, width: u64) -> Rendered {
+    let w = if width > 0u64 { width } else { 1000u64 }
+    let raw = error.trim().clone()
+    let msg = if raw.len() > 300u64 { raw[0..raw.floor_char_boundary(300u64)].clone() } else { raw }
+    let low = ux_lower(msg.clone())
+    let title = if low.contains("tls") || low.contains("cert") { "Certificate error".clone() }
+        else if low.contains("dns") { "DNS error".clone() }
+        else if low.contains("timeout") { "Network timeout".clone() }
+        else { "Network error".clone() }
+    let html = "<html><head><title>${title}</title></head><body><h1>${title}</h1><p>Cruor could not load this page safely.</p><p>${ux_escape_html(msg)}</p><p>Check the address, connection and certificate, then reload.</p></body></html>"
+    render_document_pure(html, w, "".clone())
+}
+
+pub fn download_info_rendered(path: str, width: u64) -> Rendered {
+    let w = if width > 0u64 { width } else { 1000u64 }
+    let html = "<html><head><title>Download complete</title></head><body><h1>Download complete</h1><p>Saved to ${ux_escape_html(path)}</p></body></html>"
+    render_document_pure(html, w, "".clone())
+}
