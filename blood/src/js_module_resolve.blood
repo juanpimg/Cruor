@@ -1,0 +1,139 @@
+namespace js
+
+// --- pure specifier resolution and source provider lookup -----------------
+
+fn module_last_slash(s: str) -> Option<u64> {
+    let i = s.len()
+    while i > 0 {
+        i -= 1
+        if s.byte(i) == 47u8 { return Option.Some(i) }
+    }
+    Option.None
+}
+
+fn module_normalize_path(path: str) -> str {
+    let leading = path.starts_with("/")
+    let parts: Vec<str> = []
+    for seg in path.split("/") {
+        if seg.len() == 0 || seg == "." { continue }
+        if seg == ".." {
+            if parts.len() > 0 {
+                let popped: Option<str> = try { Option.Some(parts.pop()?) } catch { std.NotFound { .. } => Option.None }
+                let _ = popped
+            }
+            continue
+        }
+        parts.push(seg.clone())
+    }
+    let out = if leading { "/".clone() } else { "".clone() }
+    for i in 0..parts.len() {
+        if i > 0 { out.push("/") }
+        out.push(parts[i].clone())
+    }
+    if out.len() == 0 && leading { out.push("/") }
+    out
+}
+
+fn module_normalize_url(u: str) -> str {
+    let pos = try { u.find("://")? } catch { std.NotFound { .. } => return module_normalize_path(u) }
+    let after = pos + 3
+    let slash = try { u.find_from("/", after)? } catch { std.NotFound { .. } => return u.clone() }
+    let prefix = u[0..slash].clone()
+    let path = u[slash..u.len()].clone()
+    let out = prefix.clone()
+    out.push(module_normalize_path(path))
+    out
+}
+
+/// Resolve a module specifier relative to the importing module's URL/key.
+pub fn module_resolve_spec(base: str, spec: str) -> str {
+    let sp = spec.trim().clone()
+    if sp.starts_with("http://") || sp.starts_with("https://") { return sp }
+    if sp.starts_with("//") {
+        if base.starts_with("https://") { return "https:${sp}" }
+        if base.starts_with("http://") { return "http:${sp}" }
+        return sp
+    }
+    if base.starts_with("http://") || base.starts_with("https://") {
+        let scheme_end = try { base.find("://")? } catch { std.NotFound { .. } => 0 }
+        let after = scheme_end + 3
+        let slash = try { base.find_from("/", after)? } catch { std.NotFound { .. } => base.len() }
+        let prefix = if slash < base.len() { base[0..slash].clone() } else { base.clone() }
+        if sp.starts_with("/") { return module_normalize_url("${prefix}${sp}") }
+        let last = match module_last_slash(base) {
+            .Some(x) => if x >= after { x } else { slash },
+            .None => slash,
+        }
+        let base_dir = if last < base.len() && last >= after {
+            base[0..last + 1].clone()
+        } else {
+            "${prefix}/"
+        }
+        return module_normalize_url("${base_dir}${sp}")
+    }
+    if base.starts_with("/") {
+        if sp.starts_with("/") { return module_normalize_path(sp) }
+        let dir = match module_last_slash(base) {
+            .Some(x) => base[0..x + 1].clone(),
+            .None => "/".clone(),
+        }
+        return module_normalize_path("${dir}${sp}")
+    }
+    if base.contains("/") && (sp.starts_with("./") || sp.starts_with("../")) {
+        let dir = match module_last_slash(base) {
+            .Some(x) => base[0..x + 1].clone(),
+            .None => "".clone(),
+        }
+        return module_normalize_path("${dir}${sp}")
+    }
+    sp
+}
+
+/// Look up a module source in the host-provided `(url/key, source)` table.
+pub fn module_find_source(sources: Vec<(str, str)>, key: str, raw: str) -> Option<(str, str)> {
+    for pair in sources.clone() {
+        if pair.0 == key {
+            return Option.Some((pair.0.clone(), pair.1.clone()))
+        }
+    }
+    for pair in sources.clone() {
+        if pair.0 == raw {
+            return Option.Some((pair.0.clone(), pair.1.clone()))
+        }
+    }
+    let rel = if raw.starts_with("./") {
+        raw[2..raw.len()].clone()
+    } else if raw.starts_with("/") {
+        raw[1..raw.len()].clone()
+    } else {
+        raw.clone()
+    }
+    if rel.len() > 0 && !raw.starts_with("http://") && !raw.starts_with("https://") {
+        let suffix = "/".clone()
+        suffix.push(rel)
+        for pair in sources.clone() {
+            if pair.0 == rel || pair.0.ends_with(suffix) {
+                return Option.Some((pair.0.clone(), pair.1.clone()))
+            }
+        }
+    }
+    Option.None
+}
+
+/// Static module specifiers referenced by a source (host prefetch helper).
+pub fn module_specifiers(source: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let (ast, err) = parse_module_checked(tokenize(source))
+    if err is .Some(_) { return out }
+    for imp in ast.imports {
+        if imp.spec.len() > 0 { out.push(imp.spec.clone()) }
+    }
+    for re in ast.reexports {
+        if re.spec.len() > 0 { out.push(re.spec.clone()) }
+    }
+    for spec in ast.stars {
+        if spec.len() > 0 { out.push(spec.clone()) }
+    }
+    out
+}
+

@@ -1,0 +1,95 @@
+namespace js
+
+// ES module loader tests: static imports/exports, cycles, live bindings,
+// deferred <script type="module"> and the host-provided source table.
+
+fn module_find_node(d: cruor.Dom, id: str) -> u64 {
+    for i in 0..cruor.Dom.len(d) {
+        if cruor.Dom.kind(d, i) == .Element {
+            match cruor.Dom.attr(d, i, "id") {
+                .Some(v) => if v == id { return i },
+                .None => {},
+            }
+        }
+    }
+    cruor.NO_PARENT
+}
+
+fn module_attr(d: cruor.Dom, id: str, name: str) -> str {
+    let n = module_find_node(d, id)
+    if n == cruor.NO_PARENT { return "" }
+    match cruor.Dom.attr(d, n, name) {
+        .Some(v) => v,
+        .None => "",
+    }
+}
+
+test "module: static import/export with named, default and function hoisting" {
+    let html = "<html><body><div id=\"out\"></div><script type=\"module\" src=\"/main.js\"></script></body></html>"
+    let d = cruor.parse(html)
+    let exts: Vec<(str, str)> = [
+        ("/main.js", "import def, { add as plus, k } from './lib.js'; document.getElementById('out').setAttribute('v', def + ':' + plus(2, 3) + ':' + k);"),
+        ("/lib.js", "export function add(a, b) { return a + b; } export const k = 10; export default 'D';"),
+    ]
+    let run = js.run_scripts_interp_with_externals(move d, 10u64, 65536u64, 0u64, exts)
+    assert run.errors.len() == 0u64
+    assert run.count == 1u64
+    assert module_attr(run.ix.dom, "out", "v") == "D:5:10"
+}
+
+test "module: type=module is deferred after classic scripts and can import" {
+    let html = "<html><body><div id=\"out\"></div><script>document.getElementById('out').setAttribute('log', 'classic1');</script><script type=\"module\">import { x } from './lib.js'; document.getElementById('out').setAttribute('log', document.getElementById('out').getAttribute('log') + ':mod'); document.getElementById('out').setAttribute('x', String(x));</script><script>document.getElementById('out').setAttribute('log', document.getElementById('out').getAttribute('log') + ':classic2');</script></body></html>"
+    let d = cruor.parse(html)
+    let exts: Vec<(str, str)> = [("/lib.js", "export const x = 7;")]
+    let run = js.run_scripts_interp_with_externals(move d, 10u64, 65536u64, 0u64, exts)
+    assert run.errors.len() == 0u64
+    assert module_attr(run.ix.dom, "out", "log") == "classic1:classic2:mod"
+    assert module_attr(run.ix.dom, "out", "x") == "7"
+}
+
+test "module: cyclic imports resolve through hoisted functions and live bindings" {
+    let html = "<html><body><div id=\"out\"></div><script type=\"module\">import { a, fromA } from './a.js'; import { readA } from './b.js'; document.getElementById('out').setAttribute('v', a() + ':' + readA() + ':' + fromA);</script></body></html>"
+    let d = cruor.parse(html)
+    let exts: Vec<(str, str)> = [
+        ("/a.js", "import { b } from './b.js'; export let fromA = 'fa'; export function a() { return 'A' + b(); }"),
+        ("/b.js", "import { a, fromA } from './a.js'; export function b() { return 'B'; } export function readA() { return a() + ':' + fromA; }"),
+    ]
+    let run = js.run_scripts_interp_with_externals(move d, 10u64, 65536u64, 0u64, exts)
+    assert run.errors.len() == 0u64
+    assert module_attr(run.ix.dom, "out", "v") == "AB:AB:fa:fa"
+}
+
+test "module: imported bindings are live and read-only" {
+    let html = "<html><body><div id=\"out\"></div><script type=\"module\">import { count, inc, k } from './lib.js'; inc(); inc(); try { k = 5; } catch (e) { document.getElementById('out').setAttribute('ro', e instanceof TypeError ? 'type' : 'other'); } document.getElementById('out').setAttribute('v', String(count)); document.getElementById('out').setAttribute('k', String(k));</script></body></html>"
+    let d = cruor.parse(html)
+    let exts: Vec<(str, str)> = [("/lib.js", "export let count = 0; export function inc() { count = count + 1; } export const k = 10;")]
+    let run = js.run_scripts_interp_with_externals(move d, 10u64, 65536u64, 0u64, exts)
+    assert run.errors.len() == 0u64
+    assert module_attr(run.ix.dom, "out", "v") == "2"
+    assert module_attr(run.ix.dom, "out", "k") == "10"
+    assert module_attr(run.ix.dom, "out", "ro") == "type"
+}
+
+test "module: namespace imports, re-exports and star exports" {
+    let html = "<html><body><div id=\"out\"></div><script type=\"module\">import def, * as ns from './mid.js'; import { sum, k, add } from './mid.js'; document.getElementById('out').setAttribute('v', def + ':' + sum(1, 2) + ':' + ns.k + ':' + add(3, 4) + ':' + k);</script></body></html>"
+    let d = cruor.parse(html)
+    let exts: Vec<(str, str)> = [
+        ("/mid.js", "export { add as sum } from './lib.js'; export * from './lib.js'; export default 'mid';"),
+        ("/lib.js", "export const k = 10; export function add(a, b) { return a + b; }"),
+    ]
+    let run = js.run_scripts_interp_with_externals(move d, 10u64, 65536u64, 0u64, exts)
+    assert run.errors.len() == 0u64
+    assert module_attr(run.ix.dom, "out", "v") == "mid:3:10:7:10"
+}
+
+test "module: specifier resolution is pure and relative" {
+    assert module_resolve_spec("https://example.com/dir/a.js", "./b.js") == "https://example.com/dir/b.js"
+    assert module_resolve_spec("https://example.com/dir/a.js", "../c.js") == "https://example.com/c.js"
+    assert module_resolve_spec("/dir/a.js", "./b.js") == "/dir/b.js"
+    assert module_resolve_spec("", "./b.js") == "./b.js"
+    let specs = module_specifiers("import { a } from './a.js'; export * from './b.js'; export { c } from './c.js';")
+    assert specs.len() == 3
+    assert specs[0] == "./a.js"
+    assert specs[1] == "./c.js"
+    assert specs[2] == "./b.js"
+}

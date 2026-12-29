@@ -110,6 +110,7 @@ pub fn run_scripts_interp_with_externals_limits(
 ) -> InterpRun {
     let ix = Interp.new()
     ix.heap_limit = heap_limit
+    ix.module_sources = external_sources.clone()
     ix.dom = d
     ix.now = now_ms.to_f64()
     // Bound per-script work on real web pages so heavy webpack bundles cannot
@@ -119,18 +120,64 @@ pub fn run_scripts_interp_with_externals_limits(
     ix.install_promise_jobs()
     let errors: Vec<str> = []
     let executed: Vec<u64> = []
+    let deferred: Vec<(str, str, str)> = []
     let count = 0
     let inline_bytes = 0
     let external_bytes = 0
     let external_count = 0
-    while count < max_scripts {
+    while count + deferred.len() < max_scripts {
         match next_script(ix.dom, executed) {
             .Some(id) => {
                 executed.push(id)
+                let is_module = is_module_script(ix.dom, id)
                 let src_attr: Option<str> = cruor.Dom.attr(ix.dom, id, "src")
                 let is_external = match src_attr.clone() {
                     .Some(_) => true,
                     .None => false,
+                }
+                if is_module {
+                    let mod_key = ""
+                    let mod_base = ""
+                    let mod_src = ""
+                    let mut_found = false
+                    match src_attr.clone() {
+                        .Some(raw_src) => {
+                            match module_find_source(external_sources.clone(), raw_src.clone(), raw_src.clone()) {
+                                .Some(pair) => {
+                                    mod_key = pair.0.clone()
+                                    mod_base = pair.0.clone()
+                                    mod_src = pair.1.clone()
+                                    mut_found = true
+                                },
+                                .None => {},
+                            }
+                        },
+                        .None => {
+                            mod_src = node_text(ix.dom, id)
+                            mod_key = "inline:${id}:${count}:${deferred.len()}"
+                            mod_base = ""
+                            mut_found = true
+                        },
+                    }
+                    if !mut_found { continue }
+                    let bytes = mod_src.len()
+                    if is_external {
+                        if bytes > EXT_SCRIPT_MAX_EACH_BYTES
+                            || external_bytes + bytes > EXT_SCRIPT_MAX_TOTAL_BYTES
+                            || external_count >= EXT_SCRIPT_MAX_COUNT {
+                            continue
+                        }
+                        external_bytes += bytes
+                        external_count += 1
+                    } else {
+                        if bytes > max_source_bytes
+                            || inline_bytes + bytes > max_source_bytes {
+                            continue
+                        }
+                        inline_bytes += bytes
+                    }
+                    deferred.push((mod_key, mod_base, mod_src))
+                    continue
                 }
                 let src_opt: Option<str> = match src_attr {
                     .Some(raw_src) => lookup_external_script(external_sources.clone(), raw_src),
@@ -170,6 +217,19 @@ pub fn run_scripts_interp_with_externals_limits(
             },
             .None => break,
         }
+    }
+    // WHATWG HTML: module scripts are deferred until after parsing, then run
+    // in document order before DOMContentLoaded.
+    for mod in deferred {
+        if count >= max_scripts { break }
+        match ix.run_module_source(mod.2.clone(), mod.0.clone(), mod.1.clone()) {
+            .Some(v) => {
+                let text = ix.inspect(v)
+                errors.push(text)
+            },
+            .None => {},
+        }
+        count += 1
     }
     // ECMA-262 §9.5: drain Promise microtasks queued by scripts.
     ix.drain_jobs()
@@ -307,6 +367,17 @@ fn is_js_script_type(d: cruor.Dom, id: u64) -> bool {
         || mime == "text/javascript1.3"
         || mime == "text/javascript1.4"
         || mime == "text/javascript1.5"
+}
+
+fn is_module_script(d: cruor.Dom, id: u64) -> bool {
+    match cruor.Dom.attr(d, id, "type") {
+        .Some(t) => {
+            let low = ascii_case(t.trim().clone(), false)
+            let semi = low.find(";") ?? low.len()
+            low[0..semi].trim() == "module"
+        },
+        .None => false,
+    }
 }
 
 fn is_script(d: cruor.Dom, id: u64) -> bool {
