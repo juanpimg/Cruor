@@ -26,16 +26,43 @@ fn paint_border_side(mut c: Canvas, x: u64, y: u64, len: u64, t: u64, s: BorderS
     }
     // Dashed and dotted: a dash and an equal gap for vertical sides; the
     // horizontal sides use the twice-as-long dash Chrome draws there.
-    let dash = if s == .Dotted { t } else if horizontal { t * 2 } else { t }
+    let dash = if s == .Dotted { t } else if horizontal { std.u64.saturating_mul(t, 2) } else { t }
     // Chrome's gaps run slightly longer than the stroke width at thick
     // borders (4 px border: 5 px gap, whether the dash is 8 or 4 px long).
-    let gap = t + t / 4
-    let pos: u64 = 0
-    while pos < len {
+    let gap = std.u64.saturating_add(t, t / 4)
+    // Clip the loop to the canvas clip bounds, keeping the phase anchored at
+    // the start of the side (fill_rect clips the perpendicular axis).
+    let (cx0, cy0, cx1, cy1) = c.clip_bounds()
+    let cw = Canvas.width(c)
+    let ch = Canvas.height(c)
+    let vx0 = cx0
+    let vy0 = cy0
+    let vx1 = if cx1 < cw { cx1 } else { cw }
+    let vy1 = if cy1 < ch { cy1 } else { ch }
+    if vx0 >= vx1 || vy0 >= vy1 { return }
+    let start = if horizontal { x } else { y }
+    let perp = if horizontal { y } else { x }
+    let vperp0 = if horizontal { vy0 } else { vx0 }
+    let vperp1 = if horizontal { vy1 } else { vx1 }
+    if perp >= vperp1 || std.u64.saturating_add(perp, t) <= vperp0 { return }
+    let vaxis0 = if horizontal { vx0 } else { vy0 }
+    let vaxis1 = if horizontal { vx1 } else { vy1 }
+    if start >= vaxis1 { return }
+    let rel_start = if vaxis0 > start { vaxis0 - start } else { 0 }
+    let end_abs = std.u64.saturating_add(start, len)
+    let vis_end = if vaxis1 < end_abs { vaxis1 } else { end_abs }
+    if vis_end <= start { return }
+    let rel_end = vis_end - start
+    let period = std.u64.saturating_add(dash, gap)
+    if period == 0 { return }
+    let pos = (rel_start / period) * period
+    while pos < rel_end {
         let seg = if len - pos < dash { len - pos } else { dash }
-        if horizontal { c.fill_rect(x + pos, y, seg, t, color) }
-        else { c.fill_rect(x, y + pos, t, seg, color) }
-        pos += dash + gap
+        if horizontal { c.fill_rect(std.u64.saturating_add(x, pos), y, seg, t, color) }
+        else { c.fill_rect(x, std.u64.saturating_add(y, pos), t, seg, color) }
+        let next = std.u64.saturating_add(pos, period)
+        if next <= pos { break }
+        pos = next
     }
 }
 
@@ -192,6 +219,30 @@ fn apply_opacity(c: Color, opacity: u8) -> Color {
     Color.rgba(c.r, c.g, c.b, a)
 }
 
+// Largest `a` in [0, r] with a*a + dy*dy <= r*r, so the corner inset is
+// `r - a`. Avoids r*r overflow for hostile CSS radii.
+fn paint_rounded_inset(r: u64, dy: u64) -> u64 {
+    if dy >= r { return r }
+    if r <= 2_000_000_000u64 {
+        let lo: u64 = 0
+        let hi = r
+        while lo < hi {
+            let mid = lo + (hi - lo + 1) / 2
+            let lhs = mid * mid + dy * dy
+            let rhs = r * r
+            if lhs <= rhs { lo = mid } else { hi = mid - 1 }
+        }
+        return r - lo
+    }
+    let rf = r.to_f64()
+    let dyf = dy.to_f64()
+    let val = rf * rf - dyf * dyf
+    if val <= 0.0 { return r }
+    let a = std.f64.sqrt(val).to_u64()
+    let capped = if a > r { r } else { a }
+    r - capped
+}
+
 /// Paints a filled rounded rectangle using exact integer corner clipping.
 pub fn paint_rounded_rect(mut c: Canvas, x: u64, y: u64, w: u64, h: u64, r_in: u64, color: Color) {
     if w == 0 || h == 0 || color.a == 0u8 { return }
@@ -201,23 +252,37 @@ pub fn paint_rounded_rect(mut c: Canvas, x: u64, y: u64, w: u64, h: u64, r_in: u
         c.fill_rect(x, y, w, h, color)
         return
     }
-    let r2 = r * r
-    let row: u64 = 0
-    while row < h {
+    let (cx0, cy0, cx1, cy1) = c.clip_bounds()
+    let cw = Canvas.width(c)
+    let ch = Canvas.height(c)
+    let vx0 = cx0
+    let vy0 = cy0
+    let vx1 = if cx1 < cw { cx1 } else { cw }
+    let vy1 = if cy1 < ch { cy1 } else { ch }
+    if vx0 >= vx1 || vy0 >= vy1 { return }
+    let rect_x_end = std.u64.saturating_add(x, w)
+    if x >= vx1 || rect_x_end <= vx0 { return }
+    let rect_y_end = std.u64.saturating_add(y, h)
+    if y >= vy1 || rect_y_end <= vy0 { return }
+    let row_start = if vy0 > y { vy0 - y } else { 0 }
+    let vis_y_end = if vy1 < rect_y_end { vy1 } else { rect_y_end }
+    if vis_y_end <= y { return }
+    let row_end = vis_y_end - y
+    if row_start >= row_end { return }
+    let row = row_start
+    while row < row_end {
         let inset: u64 = 0
         if row < r {
             let dy = r - row
-            while inset < r && (r - inset) * (r - inset) + dy * dy > r2 {
-                inset += 1
-            }
+            inset = paint_rounded_inset(r, dy)
         } else if row >= h - r {
             let dy = row - (h - r - 1)
-            while inset < r && (r - inset) * (r - inset) + dy * dy > r2 {
-                inset += 1
-            }
+            inset = paint_rounded_inset(r, dy)
         }
         let span = if w > inset * 2 { w - inset * 2 } else { 0 }
-        if span > 0 { c.fill_rect(x + inset, y + row, span, 1, color) }
+        if span > 0 {
+            c.fill_rect(std.u64.saturating_add(x, inset), std.u64.saturating_add(y, row), span, 1, color)
+        }
         row += 1
     }
 }
