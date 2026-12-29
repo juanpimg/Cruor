@@ -99,7 +99,7 @@ histórica Rust y sus ADR viven en
 | Tipografía | `std` y `pkg/ui` (ventana); atlas generado por `tools/gen_font.py` | atlas bitmap 16 px y carga de fuentes del sistema; sin shaping ni WOFF2 |
 | Imagen | ninguna (`std`) | PNG/GIF/JPEG/WebP/BMP/ICO/TGA/PPM/QOI/HDR propios (sin AVIF) |
 | JavaScript | ninguna (`std`) | intérprete ECMAScript, bindings DOM, eventos, timers |
-| Aislamiento | `blood/third_party/ui/linux/sandbox_linux.c` + `ui.Landlock` | Landlock headless enforced; `--ui` sin Landlock |
+| Aislamiento | `blood/third_party/ui/linux/sandbox_linux.c` + `ui.Landlock` | Landlock headless enforced; `--ui` hijo por documento aislado por defecto (`--no-isolation` explícito) |
 
 Política PNG propia (decisión D3) y fuzzing como tooling separado: ver
 [`archive/ARCHITECTURE-RUST.md`](archive/ARCHITECTURE-RUST.md).
@@ -139,8 +139,10 @@ Reglas duras (gate `tools/check_caps_boundary.py`, pendiente):
   raíz de recursos y directorio de salida; seccomp-BPF + rlimits en el mismo
   proceso. Vía `blood/third_party/ui/linux/sandbox_linux.c`
   (`ui.Landlock`, `cruor_sandbox.apply_headless_sandbox`).
-- **Shell `--ui` de un solo proceso no aplica Landlock**: necesita
-  Wayland/GPU/fuentes del sistema. No se anuncia aislamiento donde no existe.
+- **Shell `--ui`**: por defecto cada documento se renderiza en un hijo con
+  Landlock deny-all + seccomp + rlimits; el padre conserva ventana/red/cookies
+  y le envía fuentes y recursos por IPC. `--no-isolation` ejecuta el legado de
+  un solo proceso con aviso explícito.
 - macOS Seatbelt y Windows Job Object: `Unsupported` hasta M5.
 - TLS pre-alpha sin auditar; no tratar Cruor como navegador seguro para
   producción.

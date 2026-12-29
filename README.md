@@ -26,7 +26,8 @@
 > `tools/blood1 check`, `tools/blood1 build` y `tools/blood1 test` (**2696** bloques `test` en
 > `blood/src/*.blood`; ver gate vigente). **Landlock FFI activo en el renderer headless**
 > (hallazgo #33: `landlock: enforced` vía `third_party/ui/linux/sandbox_linux.c`); el shell
-> de una sola ventana `--ui` no está bajo Landlock. Caché HTTP y cookies persisten en disco
+> `--ui` aísla por documento en un hijo con Landlock+seccomp por defecto
+> (`--no-isolation` vuelve al proceso único con aviso). Caché HTTP y cookies persisten en disco
 > (`.cruor-data`) y están conectados a `--ui` ([`H6-CACHE-COOKIES-FRAMES.md`](docs/blood-port/H6-CACHE-COOKIES-FRAMES.md)).
 > Paridad medida vs Chrome (2026-12-24, **8 fixtures y 3 páginas guardadas**; no re-medida): **93.57** en fixtures y **83.32** en sitios reales;
 > **H5 CERRADO CON RE-ESCOPO** (≥ 93 / ≥ 83) y **H6 CERRADO**
@@ -142,7 +143,7 @@ graph TD
 | `blood/src/js` | Motor ECMAScript nativo, bindings DOM y Web Workers. | cero `unsafe` |
 | `blood/src/main.blood` | Orquestador del pipeline completo de renderizado. | cero `unsafe` |
 | `blood/src/browser` | Ventana `--ui` con barra de direcciones, pestañas (máx. 32, estado en memoria por pestaña) y vista pintada. | cero `unsafe` |
-| `blood/src/sandbox` | Landlock FFI en `sandbox_landlock.blood` + `sandbox_linux.c`: **enforced** en renderer headless; `--ui` sin Landlock (#33). | cero `unsafe` |
+| `blood/src/sandbox` | Landlock FFI en `sandbox_landlock.blood` + `sandbox_linux.c`: **enforced** en renderer headless; `--ui` aislado por defecto en hijo sandbox; `--no-isolation` explícito (#33). | cero `unsafe` |
 | `blood/lanes/bench-port` | Benchmarks reproducibles del pipeline. | cero `unsafe` |
 | `blood/lanes/harness-port` | Runner de conformidad frente a WPT. | cero `unsafe` |
 
@@ -205,7 +206,7 @@ Para elegir trabajo: `python3 tools/wp_plan.py --board --profile light` (o `heav
 
 ## Seguridad / limitaciones
 
-**Sandbox (#33):** Landlock (ABI V11) está **enforced** en el renderer headless (`landlock: enforced`, deny-by-default salvo raíz de recursos y directorio de salida); el shell `--ui` de un solo proceso no aplica Landlock porque necesita acceso a Wayland/GPU/fuentes del sistema. macOS Seatbelt y Windows Job Object siguen `Unsupported`. TLS es pre-alpha sin auditar. No trates Cruor como un navegador seguro para navegación de producción.
+**Sandbox (#33):** Landlock (ABI V11) está **enforced** en el renderer headless (`landlock: enforced`, deny-by-default salvo raíz de recursos y directorio de salida) y en el hijo por documento del shell `--ui` por defecto (Landlock deny-all + seccomp + rlimits; fuentes enviadas por IPC). `--no-isolation` es explícito y avisa. macOS Seatbelt y Windows Job Object siguen `Unsupported`. TLS es pre-alpha sin auditar. No trates Cruor como un navegador seguro para navegación de producción.
 
 **Cadena de suministro FFI (#34):** `blood/third_party/ui/lib/libwgpu_native.so` es un binario **opcional de escritorio** (~9,7 MB, solo necesario para `--ui`). Su SHA-256 está registrado en `blood/third_party/ui/lib/libwgpu_native.so.sha256` y **verificado automáticamente** por `tools/check_native_hashes.py` (gate activo `native_hashes` en `tools/check_no_compile_gates.py`); `package.lock` no admite aún hashes de artefactos nativos. El hardening ELF (`RELRO`, `NOW`, stack protector) proviene de la **política de linker por defecto de Blood**. Ver [`REMEDIATION-PLAN.md`](docs/blood-port/REMEDIATION-PLAN.md).
 
