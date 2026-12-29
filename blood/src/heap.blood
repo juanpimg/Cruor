@@ -78,6 +78,15 @@ pub struct HeapObj {
     pub proxy_target: Option<u64>,
     pub proxy_handler: Option<u64>,
     pub proxy_revoked: bool,
+    // Async function flag and per-call async task state (interp_async.blood).
+    pub async: bool,
+    pub async_task: bool,
+    pub async_fn: Value,
+    pub async_this: Value,
+    pub async_args: Vec<Value>,
+    pub async_result: u64,
+    pub async_values: Vec<Value>,
+    pub async_rejected: Vec<bool>,
 }
 
 // Prototype handles are allocated first by Interp.install_prototypes.
@@ -155,51 +164,72 @@ fn blank(tag: ObjTag, proto: Option<u64>) -> HeapObj {
         proxy_target: Option.None,
         proxy_handler: Option.None,
         proxy_revoked: false,
+        async: false,
+        async_task: false,
+        async_fn: Value.Undefined,
+        async_this: Value.Undefined,
+        async_args: [],
+        async_result: 0,
+        async_values: [],
+        async_rejected: [],
     }
 }
 
-pub fn Interp.alloc_object(mut ix: Interp, proto: Option<u64>) -> u64 {
-    let h = ix.heap.len()
-    ix.heap.push(blank(.Object, proto))
+// Allocate a heap slot, reusing a swept slot when one is free. Tracks live
+// count for the configurable heap limit; allocation never traps, so a script
+// that crosses the limit stops with a RangeError at the next safe point.
+fn Interp.alloc_heap_slot(mut ix: Interp, move obj: HeapObj) -> u64 {
+    let h: u64 = 0
+    if ix.heap_free.len() > 0 {
+        let slot = ix.heap_free.pop() ?? 0
+        h = slot
+        ix.heap[h] = obj
+        if h < ix.heap_alive.len() { ix.heap_alive[h] = true }
+    } else {
+        h = ix.heap.len()
+        ix.heap.push(obj)
+        ix.heap_alive.push(true)
+    }
+    ix.heap_live += 1
+    if ix.heap_live > ix.heap_limit { ix.oom = true }
     h
 }
 
+pub fn gc_blank_obj() -> HeapObj {
+    blank(.Object, Option.None)
+}
+
+pub fn Interp.alloc_object(mut ix: Interp, proto: Option<u64>) -> u64 {
+    ix.alloc_heap_slot(blank(.Object, proto))
+}
+
 pub fn Interp.alloc_array(mut ix: Interp, move items: Vec<Value>) -> u64 {
-    let h = ix.heap.len()
-    ix.heap.push(blank(.Array, Option.Some(ARRAY_PROTO)))
+    let h = ix.alloc_heap_slot(blank(.Array, Option.Some(ARRAY_PROTO)))
     ix.heap[h].items = items
     h
 }
 
 pub fn Interp.alloc_map(mut ix: Interp) -> u64 {
-    let h = ix.heap.len()
-    ix.heap.push(blank(.Map, Option.Some(MAP_PROTO)))
-    h
+    ix.alloc_heap_slot(blank(.Map, Option.Some(MAP_PROTO)))
 }
 
 pub fn Interp.alloc_set(mut ix: Interp) -> u64 {
-    let h = ix.heap.len()
-    ix.heap.push(blank(.Set, Option.Some(SET_PROTO)))
-    h
+    ix.alloc_heap_slot(blank(.Set, Option.Some(SET_PROTO)))
 }
 
 pub fn Interp.alloc_date(mut ix: Interp, ms: f64) -> u64 {
-    let h = ix.heap.len()
-    ix.heap.push(blank(.Date, Option.Some(DATE_PROTO)))
+    let h = ix.alloc_heap_slot(blank(.Date, Option.Some(DATE_PROTO)))
     ix.heap[h].items.push(Value.Number(ms))
     h
 }
 
 pub fn Interp.alloc_promise(mut ix: Interp) -> u64 {
-    let h = ix.heap.len()
-    ix.heap.push(blank(.Promise, Option.Some(PROMISE_PROTO)))
-    h
+    ix.alloc_heap_slot(blank(.Promise, Option.Some(PROMISE_PROTO)))
 }
 
 pub fn Interp.alloc_function(mut ix: Interp, move params: Vec<Param>, move body: Vec<Stmt>, move name: str) -> u64 {
     let env = ix.current
-    let h = ix.heap.len()
-    ix.heap.push(blank(.Func, Option.Some(FUNCTION_PROTO)))
+    let h = ix.alloc_heap_slot(blank(.Func, Option.Some(FUNCTION_PROTO)))
     ix.heap[h].params = params
     ix.heap[h].body = body
     ix.heap[h].env = env

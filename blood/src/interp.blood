@@ -44,6 +44,37 @@ pub struct Interp {
     pub max_steps: u64 = 1_000_000,
     // Audit R2 #28: cumulative document.write byte budget.
     pub doc_write_bytes: u64 = 0,
+    // Configurable heap limit (objects) and GC bookkeeping. Collections run
+    // only at safe points: statement boundaries outside expression/builtin
+    // evaluation, plus job/timer/event boundaries.
+    pub heap_limit: u64 = 100_000,
+    pub heap_live: u64 = 0,
+    pub gc_threshold: u64 = 4096,
+    pub heap_free: Vec<u64> = [],
+    pub heap_alive: Vec<bool> = [],
+    pub frame_free: Vec<u64> = [],
+    pub frame_alive: Vec<bool> = [],
+    pub gc_freed: u64 = 0,
+    pub gc_collections: u64 = 0,
+    pub oom: bool = false,
+    pub eval_depth: u64 = 0,
+    pub stmt_depth: u64 = 0,
+    pub builtin_depth: u64 = 0,
+    pub gc_lock: u64 = 0,
+    pub root_stack: Vec<Value> = [],
+    // Async/await replay state (interp_async.blood).
+    pub await_marker: u64 = 0,
+    pub async_active: bool = false,
+    pub async_seen: u64 = 0,
+    pub async_skip: u64 = 0,
+    pub async_journal_values: Vec<Value> = [],
+    pub async_journal_rejected: Vec<bool> = [],
+    pub async_suspended: bool = false,
+    pub async_suspended_promise: u64 = 0,
+    pub async_task: u64 = 0,
+    // ES module cache and host-provided source map (js_module.blood).
+    pub module_cache: Vec<ModuleEntry> = [],
+    pub module_sources: Vec<(str, str)> = [],
 }
 
 pub enum Flow {
@@ -93,15 +124,43 @@ pub fn Interp.new() -> Interp {
         steps: 0,
         max_steps: 1_000_000,
         doc_write_bytes: 0,
+        heap_limit: 100_000,
+        heap_live: 0,
+        gc_threshold: 4096,
+        heap_free: [],
+        heap_alive: [],
+        frame_free: [],
+        frame_alive: [],
+        gc_freed: 0,
+        gc_collections: 0,
+        oom: false,
+        eval_depth: 0,
+        stmt_depth: 0,
+        builtin_depth: 0,
+        gc_lock: 0,
+        root_stack: [],
+        await_marker: 0,
+        async_active: false,
+        async_seen: 0,
+        async_skip: 0,
+        async_journal_values: [],
+        async_journal_rejected: [],
+        async_suspended: false,
+        async_suspended_promise: 0,
+        async_task: 0,
+        module_cache: [],
+        module_sources: [],
     }
     ix.frames.push(Frame { parent: 0, vars: [], function_scope: true })
+    ix.frame_alive.push(true)
     ix.install_globals()
     // Global-code `this` is the global object; the engine has no property
     // table for globals yet, so a plain object stands in.
     let global_this = ix.alloc_object(Option.Some(OBJECT_PROTO))
     ix.define("this", Value.Obj(global_this))
-    // A value no script can obtain: generator suspension returns it.
+    // Values no script can obtain: generator/await suspension markers.
     ix.gen_marker = ix.alloc_object(Option.Some(OBJECT_PROTO))
+    ix.await_marker = ix.alloc_object(Option.Some(OBJECT_PROTO))
     ix.install_bootstrap()
     ix
 }
@@ -109,6 +168,10 @@ pub fn Interp.new() -> Interp {
 // Audit R2 #8: charge one step against the budget of the current top-level
 // evaluation. A `while(true){}` or a chain of calls can never hang the shell.
 fn Interp.step(mut ix: Interp) -> () fails { JsError } {
+    if ix.oom {
+        let err = ix.make_error("RangeError", "Maximum heap size exceeded")
+        fail JsError.Thrown { value: err }
+    }
     if ix.steps >= ix.max_steps {
         let err = ix.make_error("RangeError", "Maximum step count exceeded")
         fail JsError.Thrown { value: err }
@@ -146,11 +209,16 @@ pub fn run_at(source: str, now: f64) -> Interp {
         JsError.Thrown { value } => Outcome.Thrown(value),
     }
     ix.error = match outcome {
-        .Flow(_) => Option.None,
+        .Flow(_) => if ix.oom {
+            Option.Some(ix.make_error("RangeError", "Maximum heap size exceeded"))
+        } else {
+            Option.None
+        },
         .Thrown(v) => Option.Some(v),
     }
     // The script's job is done: run queued Promise callbacks (breadth first).
     ix.drain_jobs()
+    ix.gc_collect()
     ix
 }
 
@@ -216,6 +284,10 @@ pub fn eval_bool(source: str) -> bool {
 // --- statements -----------------------------------------------------------
 
 fn Interp.exec(mut ix: Interp, move stmt: Stmt) -> Flow fails { JsError } {
+    let root_base = ix.root_stack.len()
+    ix.stmt_depth += 1
+    defer { ix.stmt_depth -= 1; ix.pop_roots_to(root_base) }
+    ix.gc_safe_point()?
     ix.step()?
     match move stmt {
         .Empty => Flow.Normal,
@@ -272,9 +344,11 @@ fn Interp.exec(mut ix: Interp, move stmt: Stmt) -> Flow fails { JsError } {
             }
         },
         .While(cond, body) => {
+            let loop_base = ix.root_stack.len()
             while Value.truthy(ix.eval(cond.clone())?) {
                 ix.step()?
                 let flow = ix.exec_block(body.clone())?
+                ix.pop_roots_to(loop_base)
                 match move flow {
                     .Normal => {},
                     .Continue => {},
@@ -285,9 +359,11 @@ fn Interp.exec(mut ix: Interp, move stmt: Stmt) -> Flow fails { JsError } {
             Flow.Normal
         },
         .DoWhile(body, cond) => {
+            let loop_base = ix.root_stack.len()
             while true {
                 ix.step()?
                 let flow = ix.exec_block(body.clone())?
+                ix.pop_roots_to(loop_base)
                 match move flow {
                     .Break => break,
                     .Return(v) => return Flow.Return(v),
@@ -296,6 +372,7 @@ fn Interp.exec(mut ix: Interp, move stmt: Stmt) -> Flow fails { JsError } {
                 if !Value.truthy(ix.eval(cond.clone())?) {
                     break
                 }
+                ix.pop_roots_to(loop_base)
             }
             Flow.Normal
         },

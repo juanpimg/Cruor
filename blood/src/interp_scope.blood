@@ -3,8 +3,9 @@ namespace js
 // Environments, scopes and hoisting.
 //
 // Frames form an arena: a frame is a parent link plus name/value bindings.
-// Every block, loop header and function call pushes a frame; frames are never
-// reclaimed (no GC yet), so closures keep working by holding a frame id.
+// Every block, loop header and function call pushes a frame; unreachable
+// frames are swept by gc_interp.blood and their slots reused, while closures
+// keep reachable frames alive by holding a frame id.
 //
 // `function_scope` marks the global frame and function call frames. `var`
 // declarations and function declarations hoist to the nearest function scope;
@@ -12,6 +13,9 @@ namespace js
 
 struct Frame {
     parent: u64,
+    // Dynamic caller link: active callers are roots even when the callee's
+    // lexical parent is a different frame.
+    caller: u64 = 0,
     vars: Vec<Binding>,
     function_scope: bool,
 }
@@ -23,11 +27,69 @@ struct Binding {
     // are in scope but not yet initialized (ECMA-262 §9.1.1.1.5, §13.15.1).
     is_const: bool = false,
     tdz: bool = false,
+    // ES module imports are live read-only aliases into the exporting frame.
+    alias_frame: Option<u64> = Option.None,
+    alias_name: str = "",
 }
 
 fn Interp.push_frame(mut ix: Interp, parent: u64, function_scope: bool) -> u64 {
-    ix.frames.push(Frame { parent, vars: [], function_scope })
-    ix.frames.len() - 1
+    let id: u64 = 0
+    let prev = ix.current
+    if ix.frame_free.len() > 0 {
+        let slot = ix.frame_free.pop() ?? 0
+        id = slot
+        ix.frames[id] = Frame { parent, caller: prev, vars: [], function_scope }
+        if id < ix.frame_alive.len() { ix.frame_alive[id] = true }
+    } else {
+        id = ix.frames.len()
+        ix.frames.push(Frame { parent, caller: prev, vars: [], function_scope })
+        ix.frame_alive.push(true)
+    }
+    id
+}
+
+// Resolve an import alias to the exporting frame's binding. Cycles or missing
+// targets fall back to the original slot (read as undefined).
+fn Interp.resolve_alias(ix: Interp, id: u64, i: u64) -> (u64, u64) {
+    let cf = id
+    let ci = i
+    let guard: u64 = 0
+    while guard < 64 {
+        if cf >= ix.frames.len() || ci >= ix.frames[cf].vars.len() { break }
+        let b = ix.frames[cf].vars[ci].clone()
+        match b.alias_frame {
+            .Some(tf) => {
+                let found: Option<u64> = Option.None
+                if tf < ix.frames.len() {
+                    for j in 0..ix.frames[tf].vars.len() {
+                        if ix.frames[tf].vars[j].name == b.alias_name {
+                            found = Option.Some(j)
+                            break
+                        }
+                    }
+                }
+                match found {
+                    .Some(ti) => {
+                        cf = tf
+                        ci = ti
+                    },
+                    .None => break,
+                }
+            },
+            .None => break,
+        }
+        guard += 1
+    }
+    (cf, ci)
+}
+
+fn Interp.binding_value(ix: Interp, id: u64, i: u64) -> Value {
+    let r = ix.resolve_alias(id, i)
+    if r.0 < ix.frames.len() && r.1 < ix.frames[r.0].vars.len() {
+        ix.frames[r.0].vars[r.1].value.clone()
+    } else {
+        Value.Undefined
+    }
 }
 
 // Nearest enclosing function (or global) frame.
@@ -60,7 +122,7 @@ fn Interp.find(ix: Interp, name: str) -> Option<(u64, u64)> {
 
 fn Interp.lookup(ix: Interp, name: str) -> Value {
     match ix.find(name) {
-        .Some((id, i)) => ix.frames[id].vars[i].value.clone(),
+        .Some((id, i)) => ix.binding_value(id, i),
         .None => Value.Undefined,
     }
 }
@@ -84,7 +146,7 @@ fn Interp.lookup_checked(mut ix: Interp, name: str) -> Value fails { JsError } {
     match ix.find(name.clone()) {
         .Some((id, i)) => {
             ix.check_not_tdz(name)?
-            ix.frames[id].vars[i].value.clone()
+            ix.binding_value(id, i)
         },
         .None => {
             match ix.global_object() {
@@ -154,7 +216,8 @@ pub fn Interp.declare_tdz(mut ix: Interp, name: str) {
 fn Interp.check_not_tdz(mut ix: Interp, name: str) -> () fails { JsError } {
     match ix.find(name.clone()) {
         .Some((id, i)) => {
-            if ix.frames[id].vars[i].tdz {
+            let r = ix.resolve_alias(id, i)
+            if r.0 < ix.frames.len() && r.1 < ix.frames[r.0].vars.len() && ix.frames[r.0].vars[r.1].tdz {
                 let err = ix.make_error("ReferenceError", "Cannot access '$name' before initialization")
                 fail JsError.Thrown { value: err }
             }
@@ -194,6 +257,10 @@ pub fn Interp.assign_checked(mut ix: Interp, name: str, move value: Value) -> ()
     if at is .Some(pair) {
         let id = pair.0
         let idx = pair.1
+        if ix.frames[id].vars[idx].alias_frame is .Some(_) {
+            let err = ix.make_error("TypeError", "Assignment to constant variable")
+            fail JsError.Thrown { value: err }
+        }
         if ix.frames[id].vars[idx].tdz {
             let err = ix.make_error("ReferenceError", "Cannot access '$name' before initialization")
             fail JsError.Thrown { value: err }
@@ -226,15 +293,16 @@ fn Interp.copy_frame(mut ix: Interp, from: u64) -> u64 {
     for i in 0..ix.frames[from].vars.len() {
         vars.push(ix.frames[from].vars[i].clone())
     }
-    ix.frames.push(Frame { parent, vars, function_scope: false })
-    ix.frames.len() - 1
+    let id = ix.push_frame(parent, false)
+    ix.frames[id].vars = vars
+    id
 }
 
 // --- hoisting -------------------------------------------------------------
 
 // Declare every `var` and function declaration reachable in this function
 // body (not inside nested functions) before it runs.
-fn Interp.hoist(mut ix: Interp, stmts: Vec<Stmt>) {
+pub fn Interp.hoist(mut ix: Interp, stmts: Vec<Stmt>) {
     for i in 0..stmts.len() {
         ix.hoist_stmt(stmts[i])
     }
@@ -301,7 +369,7 @@ fn Interp.hoist_stmt(mut ix: Interp, stmt: Stmt) {
 // Pre-declare lexical names of this flat statement list in TDZ before any
 // statement runs (ECMA-262 §9.1.1.1.5). Nested blocks get their own TDZ when
 // exec_block enters them.
-fn Interp.hoist_lexical_tdz(mut ix: Interp, stmts: Vec<Stmt>) {
+pub fn Interp.hoist_lexical_tdz(mut ix: Interp, stmts: Vec<Stmt>) {
     for i in 0..stmts.len() {
         match stmts[i] {
             .Var(name, _, true) => ix.declare_tdz(name.clone()),

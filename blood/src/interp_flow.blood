@@ -5,6 +5,7 @@ namespace js
 
 fn Interp.exec_switch(mut ix: Interp, move subject: Expr, move cases: Vec<SwitchCase>) -> Flow fails { JsError } {
     let subj = ix.eval(subject)?
+    ix.push_root(subj.clone())
     let start: Option<u64> = Option.None
     let default_at: Option<u64> = Option.None
     let i: u64 = 0
@@ -33,14 +34,15 @@ fn Interp.exec_switch(mut ix: Interp, move subject: Expr, move cases: Vec<Switch
                 let flow = ix.exec_block(cases[j].body.clone())?
                 match move flow {
                     .Normal => {},
-                    .Break => return Flow.Normal,
-                    other => return other,
+                    .Break => { ix.pop_roots(1); return Flow.Normal },
+                    other => { ix.pop_roots(1); return other },
                 }
                 j += 1
             }
         },
         .None => {},
     }
+    ix.pop_roots(1)
     Flow.Normal
 }
 
@@ -56,8 +58,8 @@ fn Interp.exec_try(
     let first: Outcome = try {
         Outcome.Flow(ix.exec_block(block)?)
     } catch {
-        // A generator suspension unwinds without running catch or finally.
-        JsError.Thrown { value } => if ix.is_yield_signal(value.clone()) {
+        // A generator/await suspension unwinds without running catch/finally.
+        JsError.Thrown { value } => if ix.is_yield_signal(value.clone()) || ix.is_await_signal(value.clone()) {
             fail JsError.Thrown { value }
         } else {
             Outcome.Thrown(value)
@@ -77,7 +79,7 @@ fn Interp.exec_try(
             },
         }
     } catch {
-        JsError.Thrown { value } => if ix.is_yield_signal(value.clone()) {
+        JsError.Thrown { value } => if ix.is_yield_signal(value.clone()) || ix.is_await_signal(value.clone()) {
             fail JsError.Thrown { value }
         } else {
             Outcome.Thrown(value)
@@ -91,16 +93,22 @@ fn Interp.exec_try(
         .Flow(f) => flow = f,
         .Thrown(v) => pending = Option.Some(v),
     }
+    let pending_root: u64 = 0
+    match pending.clone() {
+        .Some(v) => { ix.push_root(v); pending_root = 1 },
+        .None => {},
+    }
     match finalizer {
         .Some(fin) => {
             let fflow = ix.exec_block(fin)?
             match fflow {
                 .Normal => {},
-                other => return other,
+                other => { ix.pop_roots(pending_root); return other },
             }
         },
         .None => {},
     }
+    ix.pop_roots(pending_root)
     match pending {
         .Some(v) => fail JsError.Thrown { value: v },
         .None => {},
@@ -114,8 +122,7 @@ fn Interp.run_handler(mut ix: Interp, move param: Option<str>, move handler: Vec
         return Flow.Normal
     }
     let caller = ix.current
-    ix.frames.push(Frame { parent: caller, vars: [], function_scope: false })
-    let id = ix.frames.len() - 1
+    let id = ix.push_frame(caller, false)
     ix.current = id
     let outcome: Outcome = try {
         match param {
@@ -190,6 +197,7 @@ fn Interp.run_for(
         },
         .None => {},
     }
+    let loop_base = ix.root_stack.len()
     while true {
         ix.step()?
         let keep = match cond.clone() {
@@ -197,9 +205,11 @@ fn Interp.run_for(
             .None => true,
         }
         if !keep {
+            ix.pop_roots_to(loop_base)
             break
         }
         let flow = ix.exec_block(body.clone())?
+        ix.pop_roots_to(loop_base)
         let stop = false
         match move flow {
             .Break => stop = true,
@@ -221,6 +231,7 @@ fn Interp.run_for(
             },
             .None => {},
         }
+        ix.pop_roots_to(loop_base)
     }
     Flow.Normal
 }
@@ -241,6 +252,9 @@ fn Interp.exec_for_in(
     } else {
         ix.iter_keys(target)
     }
+    for x in values.clone() { ix.push_root(x.clone()) }
+    let root_n = values.len()
+    let loop_base = ix.root_stack.len()
     for v in move values {
         ix.step()?
         let flow = if declare && lexical {
@@ -253,13 +267,15 @@ fn Interp.exec_for_in(
             }
             ix.exec_block(body.clone())?
         }
+        ix.pop_roots_to(loop_base)
         match move flow {
             .Normal => {},
             .Continue => {},
             .Break => break,
-            .Return(v) => return Flow.Return(v),
+            .Return(v) => { ix.pop_roots(root_n); return Flow.Return(v) },
         }
     }
+    ix.pop_roots(root_n)
     Flow.Normal
 }
 

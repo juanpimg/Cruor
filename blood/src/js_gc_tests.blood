@@ -1,0 +1,95 @@
+namespace js
+
+// GC and heap-limit tests for the live tree-walking interpreter.
+
+test "gc: stress garbage stays bounded and reachable values survive" {
+    let src = "var keep = { v: 42 }; var dead = { v: 0 }; for (var i = 0; i < 50000; i++) { dead = { v: i }; } print(keep.v);"
+    let r = run(src)
+    assert r.error is .None
+    assert r.printed.len() == 1
+    assert r.printed[0] == "42"
+    assert r.gc_freed > 40000
+    assert r.heap.len() < 10000
+}
+
+test "gc: garbage inside function calls is collected and frames reused" {
+    let src = "function make(i) { var o = { v: i }; var b = { x: i + 1 }; return 0; } for (var i = 0; i < 20000; i++) { make(i); } print('ok');"
+    let r = run(src)
+    assert r.error is .None
+    assert r.printed[0] == "ok"
+    assert r.gc_freed > 10000
+    assert r.heap.len() < 10000
+    assert r.frames.len() < 5000
+}
+
+test "gc: closures and promise reactions keep their captured objects alive" {
+    let src = "var keep = { v: 7 }; var f = (function () { var captured = { v: 9 }; return function () { return captured.v; }; })(); Promise.resolve(3).then(function () { print(f() + ':' + keep.v); }); for (var i = 0; i < 30000; i++) { var junk = { x: i }; }"
+    let r = run(src)
+    assert r.error is .None
+    assert r.printed.len() == 1
+    assert r.printed[0] == "9:7"
+}
+
+test "gc: timers, listeners and DOM wrappers survive collection" {
+    let html = "<html><body><div id=\"app\"></div><script>var el = document.getElementById('app'); var seen = ''; el.addEventListener('click', function () { seen = seen + 'c'; }); setTimeout(function () { el.click(); seen = seen + 't'; el.setAttribute('seen', seen + ':' + el.id); }, 0); for (var i = 0; i < 30000; i++) { var junk = { x: i }; }</script></body></html>"
+    let sh = cruor.ScriptHost.from_html(html, 0u64)
+    assert sh.error == ""
+    let (sh2, fired) = sh.run_due(0u64)
+    assert fired.len() == 1
+    let d2 = sh2.dom()
+    let el = find_by_id(d2, "app")
+    assert el != cruor.NO_PARENT
+    assert attr_value(d2, el, "seen") == "ct:app"
+}
+
+test "gc: configurable heap limit stops the script with RangeError" {
+    let ix = Interp.new()
+    ix.heap_limit = 1500
+    let err = ix.run_source("var a = []; for (var i = 0; i < 5000; i++) { a.push({ v: i }); } print('never');")
+    assert err is .Some(_)
+    let msg = ix.inspect(err ?? Value.Undefined)
+    assert msg.contains("Maximum heap size exceeded")
+    assert ix.printed.len() == 0
+    // The interpreter still works after raising the limit (browser survives).
+    ix.heap_limit = 100000
+    let err2 = ix.run_source("print('still alive');")
+    assert err2 is .None
+    assert ix.printed[0] == "still alive"
+}
+
+test "gc: page heap limit reports an error without trapping the host" {
+    let html = "<html><body><div id=\"app\"></div><script>var a = []; for (var i = 0; i < 5000; i++) { a.push({ v: i }); }</script><script>document.getElementById('app').setAttribute('after', '1');</script></body></html>"
+    let d = cruor.parse(html)
+    let run = js.run_scripts_interp_with_externals_limits(move d, 10u64, 65536u64, 0u64, [], 1500u64)
+    assert run.errors.len() >= 1
+    assert run.errors[0].contains("Maximum heap size exceeded")
+    let d2 = run.ix.dom
+    let el = find_by_id(d2, "app")
+    assert el != cruor.NO_PARENT
+}
+
+fn find_by_id(d: cruor.Dom, id: str) -> u64 {
+    for i in 0..cruor.Dom.len(d) {
+        if cruor.Dom.kind(d, i) == .Element {
+            match cruor.Dom.attr(d, i, "id") {
+                .Some(v) => if v == id { return i },
+                .None => {},
+            }
+        }
+    }
+    cruor.NO_PARENT
+}
+
+fn attr_value(d: cruor.Dom, node: u64, name: str) -> str {
+    match cruor.Dom.attr(d, node, name) {
+        .Some(v) => v,
+        .None => "",
+    }
+}
+
+fn document_root_for_test(d: cruor.Dom) -> u64 {
+    for i in 0..cruor.Dom.len(d) {
+        if cruor.Dom.kind(d, i) == .Document { return i }
+    }
+    cruor.NO_PARENT
+}
