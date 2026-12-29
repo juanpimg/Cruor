@@ -1,0 +1,257 @@
+namespace cruor
+
+// Daily-driver browser UX: instant per-tab state isolation (`TabSnapshot`),
+// Cruor New Tab home page (`about:blank`), and keyboard navigation/scrolling
+// shortcuts (`Ctrl+R`, `Alt+Left/Right`, `PageUp/PageDown`, `Space`, `Up/Down`,
+// `Home/End`, `Ctrl+1..9`). Kept separate from `shell_view.blood` (498 lines).
+
+pub struct TabSnapshot {
+    pub url: str,
+    pub doc_url: str,
+    pub title: str,
+    pub status: str,
+    pub scroll: u64,
+    pub width: u64,
+    pub height: u64,
+    pub pixels: Vec<u8>,
+    pub links: Vec<PageLink>,
+    pub controls: Vec<PageControl>,
+    pub hit_boxes: Vec<HitBox>,
+    pub history: History,
+    pub script_host: Option<ScriptHost>,
+}
+
+fn tab_pad_slots(mut s: State, want: u64) {
+    while s.tab_pages.len() < want {
+        s.tab_pages.push(.None)
+    }
+}
+
+/// Saves the currently active tab's full state (pixels, scroll, links,
+/// controls, hit_boxes, history, script_host) into `s.tab_pages`.
+pub fn tab_save_active(mut s: State) {
+    let sh = match s.shell.clone() { .Some(x) => x, .None => return }
+    if sh.tabs.len() == 0 { return }
+    tab_pad_slots(mut s, sh.tabs.len())
+    if s.width == 0 && s.url.len() == 0 { return }
+    let idx = sh.active_index()
+    s.tab_pages[idx] = Option.Some(TabSnapshot {
+        url: s.url.clone(),
+        doc_url: s.doc_url.clone(),
+        title: s.title.clone(),
+        status: s.status.clone(),
+        scroll: s.scroll,
+        width: s.width,
+        height: s.height,
+        pixels: s.pixels.clone(),
+        links: s.links.clone(),
+        controls: s.controls.clone(),
+        hit_boxes: s.hit_boxes.clone(),
+        history: s.history.clone(),
+        script_host: s.script_host.clone(),
+    })
+}
+
+/// Inserts an empty slot at `at` in `s.tab_pages` (for NewTab / ReopenTab).
+pub fn tab_insert_slot(mut s: State, at: u64) {
+    let out: Vec<Option<TabSnapshot>> = []
+    let inserted = false
+    for i in 0..s.tab_pages.len() {
+        if i == at && !inserted {
+            out.push(.None)
+            inserted = true
+        }
+        out.push(s.tab_pages[i].clone())
+    }
+    if !inserted { out.push(.None) }
+    s.tab_pages = out
+}
+
+/// Removes the slot at `at` in `s.tab_pages` (for CloseTab).
+pub fn tab_remove_slot(mut s: State, at: u64) {
+    let out: Vec<Option<TabSnapshot>> = []
+    for i in 0..s.tab_pages.len() {
+        if i != at { out.push(s.tab_pages[i].clone()) }
+    }
+    s.tab_pages = out
+}
+
+fn cruor_home_html() -> str {
+    let h = "<!doctype html><html><head><title>New Tab - Cruor</title><style>".clone()
+    h.push("body{margin:0;padding:40px 24px;font-family:sans-serif;background:#f8fafc;color:#0f172a}")
+    h.push(".wrap{max-width:720px;margin:0 auto}")
+    h.push("h1{font-size:30px;margin:0 0 8px 0;color:#111827}")
+    h.push(".sub{color:#475569;margin:0 0 28px 0;font-size:15px}")
+    h.push(".grid{display:flex;flex-wrap:wrap;gap:12px;margin:0 0 32px 0}")
+    h.push(".card{display:block;width:200px;padding:14px 16px;background:#ffffff;border:1px solid #cbd5e1;border-radius:8px;color:#1d4ed8;text-decoration:none;font-weight:bold}")
+    h.push(".keys{background:#ffffff;border:1px solid #e2e8f0;border-radius:8px;padding:16px 20px;font-size:13px;color:#334155}")
+    h.push("h2{font-size:15px;margin:0 0 10px 0;color:#0f172a}")
+    h.push("p{margin:4px 0}")
+    h.push("</style></head><body><div class='wrap'>")
+    h.push("<h1>Cruor</h1>")
+    h.push("<p class='sub'>Fast 100% Blood web browser. Type a URL above or open a quick link:</p>")
+    h.push("<div class='grid'>")
+    h.push("<a class='card' href='https://en.wikipedia.org/wiki/Web_browser'>Wikipedia</a>")
+    h.push("<a class='card' href='https://news.ycombinator.com'>Hacker News</a>")
+    h.push("<a class='card' href='https://www.hola.com'>HOLA.com</a>")
+    h.push("<a class='card' href='https://github.com'>GitHub</a>")
+    h.push("<a class='card' href='https://example.com'>Example Domain</a>")
+    h.push("</div>")
+    h.push("<div class='keys'><h2>Keyboard Shortcuts</h2>")
+    h.push("<p>Ctrl+T new tab &nbsp;|&nbsp; Ctrl+W close tab &nbsp;|&nbsp; Ctrl+Shift+T reopen &nbsp;|&nbsp; Ctrl+Tab / Ctrl+1..9 switch</p>")
+    h.push("<p>Ctrl+R reload &nbsp;|&nbsp; Alt+Left / Alt+Right back/forward &nbsp;|&nbsp; Ctrl+F find</p>")
+    h.push("<p>Space / PageDown / PageUp / Up / Down / Home / End scroll &nbsp;|&nbsp; Ctrl+ / Ctrl- / Ctrl+0 zoom &nbsp;|&nbsp; Ctrl+Shift+D theme</p>")
+    h.push("</div></div></body></html>")
+    h
+}
+
+/// Renders the built-in clickable Cruor New Tab page into `s`.
+pub fn tab_render_home(mut s: State) {
+    let w = if s.view_w > 0 { s.view_w } else { 984 }
+    let r = render_document_pure(cruor_home_html(), w, "about:blank")
+    s.url = SHELL_BLANK_URL.clone()
+    s.doc_url = "about:blank".clone()
+    s.title = "New Tab".clone()
+    s.status = "new tab".clone()
+    s.scroll = 0
+    s.dy_carry = 0.0
+    s.width = r.width
+    s.height = r.height
+    s.pixels = r.pixels
+    s.links = r.links
+    s.controls = r.controls
+    s.hit_boxes = r.hit_boxes
+    s.focused_control = .None
+    s.script_host = .None
+    s.history = History.new()
+    s.pending = .None
+    s.revision += 1
+    s.needs_upload = true
+    s.budget = FrameBudget.invalidate(s.budget.clone())
+    shell_sync_tab(mut s)
+}
+
+/// Activates the currently selected tab: restores its cached `TabSnapshot`
+/// instantaneously (0 ms, no re-fetch), renders the Cruor New Tab page for
+/// `about:blank`, or queues a fetch when no snapshot exists yet.
+pub fn tab_activate_current(mut s: State) {
+    let sh = match s.shell.clone() { .Some(x) => x, .None => return }
+    let active = sh.active_index()
+    tab_pad_slots(mut s, sh.tabs.len())
+    if active < s.tab_pages.len() {
+        match s.tab_pages[active].clone() {
+            .Some(snap) => {
+                s.url = snap.url
+                s.doc_url = snap.doc_url
+                s.title = snap.title
+                s.status = snap.status
+                s.scroll = snap.scroll
+                s.dy_carry = 0.0
+                s.width = snap.width
+                s.height = snap.height
+                s.pixels = snap.pixels
+                s.links = snap.links
+                s.controls = snap.controls
+                s.hit_boxes = snap.hit_boxes
+                s.focused_control = .None
+                s.history = snap.history
+                s.script_host = snap.script_host
+                s.pending = .None
+                s.revision += 1
+                s.needs_upload = true
+                s.budget = FrameBudget.invalidate(s.budget.clone())
+                return
+            },
+            .None => {},
+        }
+    }
+    let url = ShellState.active_tab(sh).url
+    if url.len() == 0 || url == SHELL_BLANK_URL {
+        tab_render_home(mut s)
+        return
+    }
+    s.scroll = 0
+    s.dy_carry = 0.0
+    s.needs_upload = true
+    s.budget = FrameBudget.invalidate(s.budget.clone())
+    s.history_before_pending = s.history.clone()
+    s.url = url.clone()
+    s.status = "loading ${url}...".clone()
+    s.pending = .Some(url)
+}
+
+fn tab_scroll_to(mut s: State, next_raw: i64) {
+    let vh = if s.view_h > 0 { s.view_h } else { VIEW_H }
+    let next = clamp_scroll(s.height, vh, next_raw)
+    if next != s.scroll {
+        s.scroll = next
+        s.dy_carry = 0.0
+        s.needs_upload = true
+        s.budget = FrameBudget.invalidate(s.budget.clone())
+    }
+}
+
+/// Handles daily-driver navigation and scrolling keyboard shortcuts before
+/// forwarding keys to the page DOM. Returns `true` when consumed.
+pub fn tab_handle_nav_key(mut s: State, key: ui.KeyIn, mods: ui.Mods, up: bool) -> bool {
+    if up { return false }
+    let ctrl_cmd = mods.ctrl || mods.cmd
+    let no_mod = !mods.ctrl && !mods.cmd && !mods.opt
+    let vh = if s.view_h > 0 { s.view_h } else { VIEW_H }
+    let page_step = (vh * 4 / 5).to_i64()
+    if page_step < 60i64 { page_step = 400i64 }
+    if ctrl_cmd && !mods.shift {
+        match key {
+            .Char { ch } => {
+                if ch == 'r' || ch == 'R' {
+                    if s.url.len() > 0 && s.url != SHELL_BLANK_URL {
+                        s.history_before_pending = s.history.clone()
+                        s.pending = .Some(s.url.clone())
+                    }
+                    return true
+                }
+                if ch >= '1' && ch <= '9' {
+                    shell_select_tab(mut s, (ch - '1').to_u64())
+                    return true
+                }
+            },
+            _ => {},
+        }
+    }
+    if mods.opt && !mods.ctrl && !mods.cmd {
+        match key {
+            .Left => {
+                match history_peek_back(s.history.clone()) {
+                    .Some(u) => { s.history_before_pending = s.history.clone(); s.pending = .Some(u) },
+                    .None => { s.status = "no earlier page".clone() },
+                }
+                return true
+            },
+            .Right => {
+                match history_peek_forward(s.history.clone()) {
+                    .Some(u) => { s.history_before_pending = s.history.clone(); s.pending = .Some(u) },
+                    .None => { s.status = "no later page".clone() },
+                }
+                return true
+            },
+            _ => {},
+        }
+    }
+    if no_mod {
+        match key {
+            .PageDown => { tab_scroll_to(mut s, s.scroll.to_i64() + page_step); return true },
+            .PageUp => { tab_scroll_to(mut s, s.scroll.to_i64() - page_step); return true },
+            .Space => {
+                let d = if mods.shift { 0i64 - page_step } else { page_step }
+                tab_scroll_to(mut s, s.scroll.to_i64() + d)
+                return true
+            },
+            .Down => { tab_scroll_to(mut s, s.scroll.to_i64() + 60i64); return true },
+            .Up => { tab_scroll_to(mut s, s.scroll.to_i64() - 60i64); return true },
+            .Home => { tab_scroll_to(mut s, 0i64); return true },
+            .End => { tab_scroll_to(mut s, s.height.to_i64()); return true },
+            _ => {},
+        }
+    }
+    false
+}
