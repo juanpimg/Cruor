@@ -29,11 +29,11 @@ pub struct LayoutBox {
     children: Vec<u64>,
 }
 
-pub struct Layout { boxes: Vec<LayoutBox>, root: u64, res: Resources, depth: u64, measuring: bool = false }
+pub struct Layout { boxes: Vec<LayoutBox>, root: u64, res: Resources, depth: u64, measuring: bool = false, fonts: FontDb }
 
 pub fn Layout.new() -> Layout {
     let boxes: Vec<LayoutBox> = []
-    Layout { boxes, root: 0, res: Resources.none(), depth: 0 }
+    Layout { boxes, root: 0, res: Resources.none(), depth: 0, fonts: FontDb.none() }
 }
 
 fn max_u64(a: u64, b: u64) -> u64 {
@@ -54,8 +54,15 @@ fn spacing_extra(text: str, st: Style) -> i64 {
     st.letter_spacing * chars.to_i64() + st.word_spacing * spaces.to_i64()
 }
 
-fn run_width(text: str, st: Style) -> u64 {
-    let base = text_width_face(text, st.font_size, st.font_family, st.bold)
+// Vector-font aware metrics (same advance grid as paint). With no FontDb
+// loaded the 16 px atlas tables remain the fallback.
+fn run_width_fonts(fonts: FontDb, text: str, st: Style) -> u64 {
+    let base = if fonts.is_loaded() {
+        font_db_text_width(fonts, text, st.font_size, st.font_family, st.font_face_id,
+            st.bold, st.font_style == FONT_STYLE_ITALIC)
+    } else {
+        text_width_face(text, st.font_size, st.font_family, st.bold)
+    }
     let extra = spacing_extra(text, st)
     if extra >= 0 {
         std.u64.saturating_add(base, extra.to_u64())
@@ -63,6 +70,47 @@ fn run_width(text: str, st: Style) -> u64 {
         let m = (0 - extra).to_u64()
         if base > m { base - m } else { 0 }
     }
+}
+
+fn run_width(text: str, st: Style) -> u64 {
+    run_width_fonts(FontDb.none(), text, st)
+}
+
+fn line_h_fonts(fonts: FontDb, st: Style) -> u64 {
+    if fonts.is_loaded() && st.line_height_pct == 0 {
+        let lh = font_db_line_h(fonts, st.font_size, st.font_family, st.font_face_id,
+            st.bold, st.font_style == FONT_STYLE_ITALIC)
+        if lh > 0 { return lh }
+    }
+    st.line_h()
+}
+
+fn line_h_fp_fonts(fonts: FontDb, st: Style) -> u64 {
+    if fonts.is_loaded() && st.line_height_pct == 0 {
+        let fp = font_db_line_h_fp(fonts, st.font_size, st.font_family, st.font_face_id,
+            st.bold, st.font_style == FONT_STYLE_ITALIC)
+        if fp > 0 { return fp }
+    }
+    st.line_h_fp()
+}
+
+fn text_exact_fonts(fonts: FontDb, text: str, st: Style) -> i64 {
+    if fonts.is_loaded() {
+        let e = font_db_text_exact(fonts, text, st.font_size, st.font_family, st.font_face_id,
+            st.bold, st.font_style == FONT_STYLE_ITALIC)
+        if e > 0 { e } else { 0 }
+    } else {
+        text_width_exact(text, st.font_size, st.font_family, st.bold).to_i64()
+    }
+}
+
+fn text_ascent_fonts(fonts: FontDb, size: u64, st: Style) -> u64 {
+    if fonts.is_loaded() {
+        let a = font_db_ascent(fonts, size, st.font_family, st.font_face_id,
+            st.bold, st.font_style == FONT_STYLE_ITALIC)
+        if a > 0 { return a }
+    }
+    text_ascent_face(size, st.font_family)
 }
 
 fn add_box(mut l: Layout, node: u64, block: bool, x: u64, y: u64, w: u64, h: u64, style: Style, text: str) -> u64 {
@@ -153,7 +201,7 @@ pub fn layout(d: Dom, styles: Vec<Style>, viewport: u64) -> Layout {
 // viewport height stays available for layout-time decisions.
 pub fn layout_vp(d: Dom, styles: Vec<Style>, vp: Viewport) -> Layout {
     let res = Resources.none()
-    layout_res_vp(d, styles, vp, move res)
+    layout_res_vp_fonts(d, styles, vp, move res, FontDb.none())
 }
 
 /// Layout with external resources (decoded images) available to inline
@@ -162,10 +210,19 @@ pub fn layout_res(d: Dom, styles: Vec<Style>, viewport: u64, move res: Resources
     layout_res_vp(d, styles, Viewport.width_only(viewport), move res)
 }
 
+pub fn layout_res_fonts(d: Dom, styles: Vec<Style>, viewport: u64, move res: Resources, move fonts: FontDb) -> Layout {
+    layout_res_vp_fonts(d, styles, Viewport.width_only(viewport), move res, move fonts)
+}
+
 pub fn layout_res_vp(d: Dom, styles: Vec<Style>, vp: Viewport, move res: Resources) -> Layout {
+    layout_res_vp_fonts(d, styles, vp, move res, FontDb.none())
+}
+
+pub fn layout_res_vp_fonts(d: Dom, styles: Vec<Style>, vp: Viewport, move res: Resources, move fonts: FontDb) -> Layout {
     let viewport = vp.width
     let l = Layout.new()
     l.res = res
+    l.fonts = fonts
     let root_style = Style.default()
     let root = add_box(mut l, 0, true, 0, 0, viewport, 0, root_style, "")
     l.root = root
@@ -390,7 +447,7 @@ fn layout_grid(mut l: Layout, d: Dom, styles: Vec<Style>, node: u64, parent_box:
     while i < items.len() {
         let a = areas[i]
         let aw = grid_area_span(col_widths, gap_x, a.col, a.col_span)
-        let (_, mh) = measure_node(d, styles, items[i], aw, l.res)
+        let (_, mh) = measure_node(d, styles, items[i], aw, l.res, l.fonts)
         let hint = mh + styles[items[i]].margin.vertical()
         if a.row < row_hints.len() && hint > row_hints[a.row] { row_hints[a.row] = hint }
         i += 1

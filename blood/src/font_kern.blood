@@ -1,0 +1,83 @@
+namespace cruor
+
+// Legacy TrueType `kern` table (format 0) pair kerning lookup. OpenType GPOS
+// kerning is not parsed yet (out of scope for this step).
+// shortcut: kern table format 0 only; raise when GPOS PairPos is needed.
+
+pub const KERN_MAX_PAIRS: u64 = 65536
+
+pub struct KernTable {
+    // Packed keys (left_gid << 32 | right_gid), sorted ascending, with value
+    // in font units.
+    pub keys: Vec<u64> = []
+    pub values: Vec<i64> = []
+}
+
+pub fn KernTable.none() -> KernTable {
+    KernTable { keys: [], values: [] }
+}
+
+pub fn KernTable.is_empty(k: KernTable) -> bool {
+    k.keys.len() == 0
+}
+
+pub fn kern_lookup(k: KernTable, left_gid: u64, right_gid: u64) -> i64 {
+    if k.keys.len() == 0 { return 0 }
+    let key = (left_gid << 32) | (right_gid & 0xFFFFFFFF)
+    let lo: u64 = 0
+    let hi = k.keys.len()
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        let v = k.keys[mid]
+        if v == key { return k.values[mid] }
+        if v < key { lo = mid + 1 } else { hi = mid }
+    }
+    0
+}
+
+fn kern_pair_key(a: u64, b: u64) -> u64 { (a << 32) | (b & 0xFFFFFFFF) }
+
+/// Parses the first horizontal format-0 subtable of `kern` (version 0).
+pub fn sfnt_parse_kern(bytes: [u8], tables: SfntTables) -> Option<KernTable> {
+    let sp = tables.kern
+    if sp.length < 4 || sp.offset + sp.length > bytes.len() { return .None }
+    let version = match sfnt_read_u16(bytes, sp.offset) { .Some(v) => v, .None => return .None }
+    if version != 0 { return .None }
+    let n_tables = match sfnt_read_u16(bytes, sp.offset + 2) { .Some(v) => v.to_u64(), .None => return .None }
+    if n_tables == 0 || n_tables > 64 { return .None }
+    let pos = sp.offset + 4
+    let end = sp.offset + sp.length
+    let t: u64 = 0
+    while t < n_tables {
+        if pos + 6 > end { return .None }
+        let sub_len = match sfnt_read_u16(bytes, pos + 2) { .Some(v) => v.to_u64(), .None => return .None }
+        let coverage = match sfnt_read_u16(bytes, pos + 4) { .Some(v) => v, .None => return .None }
+        if sub_len < 6 || pos + sub_len > end { return .None }
+        let format = coverage >> 8
+        let horizontal = (coverage & 1) != 0
+        if format == 0 && horizontal && sub_len >= 14 {
+            let n_pairs = match sfnt_read_u16(bytes, pos + 6) { .Some(v) => v.to_u64(), .None => return .None }
+            if n_pairs > KERN_MAX_PAIRS || 14 + n_pairs * 6 > sub_len { return .None }
+            let pairs: Vec<(u64, i64)> = []
+            let i: u64 = 0
+            while i < n_pairs {
+                let at = pos + 14 + i * 6
+                let left = match sfnt_read_u16(bytes, at) { .Some(v) => v.to_u64(), .None => return .None }
+                let right = match sfnt_read_u16(bytes, at + 2) { .Some(v) => v.to_u64(), .None => return .None }
+                let val = match sfnt_read_i16(bytes, at + 4) { .Some(v) => v.to_i64(), .None => return .None }
+                pairs.push((kern_pair_key(left, right), val))
+                i += 1
+            }
+            pairs.sort_by { a, b => if a.0 < b.0 { .Less } else if a.0 > b.0 { .Greater } else { .Equal } }
+            let out = KernTable.none()
+            for p in pairs {
+                out.keys.push(p.0)
+                out.values.push(p.1)
+            }
+            return .Some(out)
+        }
+        pos += sub_len
+        t += 1
+    }
+    .None
+}
