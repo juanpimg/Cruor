@@ -15,7 +15,7 @@
 | CSS (syntax, selectores, cascada, valores) | `../blood/src/css.blood`, `../blood/src/css_tests.blood` |
 | Layout (block, inline, tablas, flex, grid básico) | `../blood/src/layout.blood`, `../blood/src/grid.blood`, `../blood/src/layout_tests.blood`, `../blood/src/grid_tests.blood` |
 | Paint / raster / PNG determinista | `../blood/src/paint.blood`, `../blood/src/raster.blood`, `../blood/src/paint_tests.blood` |
-| Paridad visual vs Chrome | **93.57** fixtures / **83.32** sitios reales; H5 cerrado con re-escopo (≥ 93 / ≥ 83) — [`blood-port/H5-PARITY.md`](blood-port/H5-PARITY.md) |
+| Paridad visual vs Chrome | **93.57** fixtures / **83.32** sitios reales (medición del 2026-12-24 sobre **8 fixtures y 3 páginas guardadas**; no re-medida); H5 cerrado con re-escopo (≥ 93 / ≥ 83) — [`blood-port/H5-PARITY.md`](blood-port/H5-PARITY.md) |
 | Landlock + seccomp en renderer headless | `../blood/src/sandbox_landlock.blood`, `../blood/third_party/ui/linux/sandbox_linux.c`; `landlock: enforced` (#33); detalles en [`../SECURITY.md`](../SECURITY.md) |
 | MCP (4 tools: `open`, `do`, `look`, `eval`) | `../blood/src/agent_mcp.blood`, `../blood/src/agent_mcp_tests.blood`; [`blood-port/MASTER-IMPROVEMENT-PLAN-2026-12-25.md`](blood-port/MASTER-IMPROVEMENT-PLAN-2026-12-25.md) |
 | Step runner (`--once`, `then`, `--json`) | `../blood/src/agent_cli.blood`, `../blood/src/agent_steps.blood`, `../blood/src/agent_cli_tests.blood` |
@@ -29,14 +29,14 @@
 
 | Capacidad | Estado |
 |---|---|
-| Fuentes vectoriales / web fonts (WOFF2) | No implementado; atlas bitmap 16 px; ver [`blood-port/H5-PARITY.md`](blood-port/H5-PARITY.md) y [`../SECURITY.md`](../SECURITY.md) |
+| Fuentes vectoriales / web fonts (WOFF2) | WOFF2 no implementado (sin decodificador); el render usa atlas bitmap 16 px y hay parser/rasterizador vectorial parcial (`font_vector_*.blood`) sin cablear al paint; ver [`blood-port/H5-PARITY.md`](blood-port/H5-PARITY.md) y [`../SECURITY.md`](../SECURITY.md) |
 | Grid completo / subgrid | Solo MVP (tracks fixed/%/fr/auto, gaps, auto-placement); subgrid y áreas avanzadas pendientes |
-| `fetch` API (JS), WASM, WebSocket, HTTP/2 | No implementado; red HTTP/1.1 vía `pkg/http` |
+| `fetch` API (JS), WASM, WebSocket, HTTP/2 | No implementado en producción; solo helpers de framing/HPACK en `blood/lanes/net-port` (fuera del pipeline); red HTTP/1.1 vía `pkg/http` |
 | CDP / WebDriver / BiDi | No implementado (BiDi de texto existe, no protocolo) |
 | Audio / video | Fuera de alcance actual |
 | PDF | No implementado |
 | WebGL / Canvas 2D | No implementado |
-| Pestañas del shell (`--ui`) | Limitadas (máx. 32, sin aislamiento por pestaña); ver [`../SECURITY.md`](../SECURITY.md) |
+| Pestañas del shell (`--ui`) | Hasta 32 pestañas con estado en memoria aislado por pestaña (`TabSnapshot`); sin aislamiento de proceso (P0.7); ver [`../SECURITY.md`](../SECURITY.md) |
 | Shell `--ui` sin sandbox | Un solo proceso; Landlock no aplicado (Wayland/GPU/fuentes) — #33 |
 | Proceso por documento | Pendiente (P0.7); página y shell comparten proceso en `--ui` |
 

@@ -37,7 +37,7 @@ Invariantes no negociables ([AGENTS.md](../AGENTS.md) §2):
 | Toolchain | `0.0.19` fijado en `blood/workspace.blood` y `blood/package.lock` | `blood/workspace.blood`, `.github/workflows/docs.yml` |
 | Motor | `blood/src`: **522 archivos / 101.478 líneas** (mediana 170, p90 381, tope 500) | [COMPARATIVE-AUDIT-HEMOGLOBIN-2026-12-25.md](blood-port/COMPARATIVE-AUDIT-HEMOGLOBIN-2026-12-25.md) §6 |
 | Tests Blood | **2519** bloques `test` tras W18-W20 batch G (2119 en W10) | `blood/src/*.blood`, commit batch G |
-| Gates Python | **44/44 activos**, **17 históricos** excluidos en `HISTORICAL_GATES` (#30) | `tools/check_no_compile_gates.py`, [REMEDIATION-PLAN.md](blood-port/REMEDIATION-PLAN.md) |
+| Gates Python | **45/45 activos**, **16 históricos** excluidos en `HISTORICAL_GATES` (#30) | `tools/check_no_compile_gates.py`, [REMEDIATION-PLAN.md](blood-port/REMEDIATION-PLAN.md) |
 | Paridad Chrome | **93.57** fixtures / **83.32** sitios reales; H5 cerrado con re-escopo (≥93/≥83), H6 cerrado | [H5-PARITY.md](blood-port/H5-PARITY.md), [H6-CACHE-COOKIES-FRAMES.md](blood-port/H6-CACHE-COOKIES-FRAMES.md) |
 | Seguridad | Landlock V11 `enforced` en renderer headless; `--ui` sin sandbox | [REMEDIATION-PLAN.md](blood-port/REMEDIATION-PLAN.md) (#33) |
 | FFI | 62 símbolos `ui`, `libwgpu_native.so` **9,3 MB** con SHA-256 verificado | [COMPARATIVE-AUDIT-HEMOGLOBIN-2026-12-25.md](blood-port/COMPARATIVE-AUDIT-HEMOGLOBIN-2026-12-25.md) §6 |
@@ -63,7 +63,7 @@ ligaduras ni CJK.
 | JS tree-walking sin `async/await`, `fetch`, `<script src>`, WASM | [COMPARATIVE-AUDIT-HEMOGLOBIN-2026-12-25.md](blood-port/COMPARATIVE-AUDIT-HEMOGLOBIN-2026-12-25.md) §5 | P3.3–P3.9 | Abierto |
 | 59 lanes con 308.515 líneas duplicadas | [COMPARATIVE-AUDIT-HEMOGLOBIN-2026-12-25.md](blood-port/COMPARATIVE-AUDIT-HEMOGLOBIN-2026-12-25.md) §6 | P4.1 | Abierto |
 | 17 candidatos a borrar y ~30 módulos sin callers | [DEAD-MODULES.md](blood-port/DEAD-MODULES.md) | P4.2 | Abierto |
-| 17 gates históricos y 327 tools | `tools/check_no_compile_gates.py` | P4.5 | Abierto (excluidos, no retirados) |
+| 16 gates históricos y 327 tools | `tools/check_no_compile_gates.py` | P4.5 | Abierto (excluidos, no retirados) |
 | `libwgpu_native.so` 9,3 MB y 62 símbolos FFI impiden binario libc-only | [COMPARATIVE-AUDIT-HEMOGLOBIN-2026-12-25.md](blood-port/COMPARATIVE-AUDIT-HEMOGLOBIN-2026-12-25.md) §6 | P4.6 | Abierto |
 | Atajos conocidos sin anotar en `blood/src` | AGENTS.md §5 | P4.4 | Convención **Hecha**; anotaciones en código pendientes |
 | `docs/AI-QUICKSTART.md`: «14 históricos» y «46 activos» | `docs/AI-QUICKSTART.md:50` | P4.3 | Pendiente (fuera de propiedad W11 B) |
@@ -112,7 +112,7 @@ qué cambió, comandos + códigos de salida, gate pegado y limitaciones por nomb
 | ADR-001 | Motor **100 % Blood**; árbol Rust retirado a `crates/_retired/` | [REMEDIATION-PLAN.md](blood-port/REMEDIATION-PLAN.md), [README.md](../README.md) |
 | ADR-002 | H5 **cerrado con re-escopo** ≥93 fixtures / ≥83 sitios; medido 93.57 / 83.32 | Techo del atlas bitmap 16 px; decisión del dueño 2026-12-24, [H5-PARITY.md](blood-port/H5-PARITY.md) |
 | ADR-003 | Landlock V11 **enforced** en renderer headless, con PR de arquitectura para el edge `ui.Landlock`; `--ui` sigue sin sandbox | #33, [REMEDIATION-PLAN.md](blood-port/REMEDIATION-PLAN.md) |
-| ADR-004 | 17 gates Rust-era excluidos en `HISTORICAL_GATES` (#30); 44 activos sin compilar | `tools/check_no_compile_gates.py`, AGENTS.md §6 |
+| ADR-004 | 16 gates Rust-era excluidos en `HISTORICAL_GATES` (#30); 45 activos sin compilar | `tools/check_no_compile_gates.py`, AGENTS.md §6 |
 | ADR-005 | Pin `toolchain: "0.0.19"` en `blood/workspace.blood`; CI deriva la versión del pin | `blood/package.lock` (v0.0.19), `.github/workflows/docs.yml`; la idea de pin en `workspace.blood` viene de Hemoglobin, no su valor `0.0.23` |
 | ADR-006 | Clean-room frente a Hemoglobin; **no** copiar código, comentarios, docs, tests ni assets | Ver §7 |
 | ADR-007 | Delegación CEO: subagentes sin compilar, un batch por ola | [MASTER-IMPROVEMENT-PLAN-2026-12-25.md](blood-port/MASTER-IMPROVEMENT-PLAN-2026-12-25.md) §4 |

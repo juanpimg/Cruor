@@ -4,6 +4,7 @@ name: Release Linux x86_64 binary
 #   cruor-<tag>-x86_64-unknown-linux-gnu.tar.gz
 #   cruor-<tag>-x86_64-unknown-linux-gnu.tar.gz.sha256
 # The tarball contains the Blood-built `cruor` binary, README and licenses.
+# Publication only runs after check, test and build have all passed.
 on:
   release:
     types: [published]
@@ -14,19 +15,104 @@ on:
         required: true
 
 permissions:
-  contents: write
+  contents: read
 
 concurrency:
   group: release-${{ github.ref }}
   cancel-in-progress: false
 
 jobs:
-  build_release:
+  check:
     runs-on: ubuntu-24.04
-    timeout-minutes: 45
+    timeout-minutes: 30
     env:
       # tools/blood1 sets BLOOD_JOBS=1; GitHub-hosted runners have no user D-Bus
       # session for its systemd-run --user cgroup wrapper.
+      BLOOD_NO_MEMCAP: "1"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+
+      - name: Install clang 19 (C23 #embed) and native headers
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y clang-19 libfreetype6-dev libharfbuzz-dev libfontconfig1-dev libwayland-dev libxkbcommon-dev libxcb1-dev libxcb-randr0-dev libdbus-1-dev
+          # Blood emits -fno-gnu-inline-asm; pkg/ui needs GNU inline asm.
+          printf '%s\n' '#!/bin/sh' 'args=""' 'for arg in "$@"; do' '    case "$arg" in' '        -fno-gnu-inline-asm|-fno-asm-blocks) ;;' '        *) args="$args $arg" ;;' '    esac' 'done' 'exec /usr/bin/clang-19 -fgnu-inline-asm -L"$GITHUB_WORKSPACE/blood/third_party/ui/lib" -Wl,-rpath,"$GITHUB_WORKSPACE/blood/third_party/ui/lib" $args' > "$RUNNER_TEMP/blood-cc-wrap"
+          chmod +x "$RUNNER_TEMP/blood-cc-wrap"
+          echo "BLOOD_CC=$RUNNER_TEMP/blood-cc-wrap" >> "$GITHUB_ENV"
+
+      # Pinned together with the installer in docs.yml (blood/workspace.blood).
+      - name: Install Blood pinned in workspace.blood
+        run: |
+          BLOOD_VERSION="$(sed -n 's/^[[:space:]]*toolchain: "\([0-9][0-9.]*\)".*/\1/p' blood/workspace.blood | head -1)"
+          test -n "$BLOOD_VERSION"
+          echo "Workspace toolchain pin: $BLOOD_VERSION"
+          curl -fsSLO "https://github.com/anomalyco/blood/raw/v${BLOOD_VERSION}/tools/install/install.sh"
+          sh install.sh --version "$BLOOD_VERSION"
+          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+      - name: Show Blood version
+        run: |
+          /usr/bin/clang-19 --version | head -1
+          blood --version
+
+      - name: Fetch official Blood packages
+        run: |
+          cd blood
+          blood pkg fetch
+
+      - name: Typecheck and ownership-check Blood
+        run: |
+          cd blood
+          tools/blood1 check
+
+  test:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    env:
+      BLOOD_NO_MEMCAP: "1"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+
+      - name: Install clang 19 (C23 #embed) and native headers
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y clang-19 libfreetype6-dev libharfbuzz-dev libfontconfig1-dev libwayland-dev libxkbcommon-dev libxcb1-dev libxcb-randr0-dev libdbus-1-dev
+          printf '%s\n' '#!/bin/sh' 'args=""' 'for arg in "$@"; do' '    case "$arg" in' '        -fno-gnu-inline-asm|-fno-asm-blocks) ;;' '        *) args="$args $arg" ;;' '    esac' 'done' 'exec /usr/bin/clang-19 -fgnu-inline-asm -L"$GITHUB_WORKSPACE/blood/third_party/ui/lib" -Wl,-rpath,"$GITHUB_WORKSPACE/blood/third_party/ui/lib" $args' > "$RUNNER_TEMP/blood-cc-wrap"
+          chmod +x "$RUNNER_TEMP/blood-cc-wrap"
+          echo "BLOOD_CC=$RUNNER_TEMP/blood-cc-wrap" >> "$GITHUB_ENV"
+
+      - name: Install Blood pinned in workspace.blood
+        run: |
+          BLOOD_VERSION="$(sed -n 's/^[[:space:]]*toolchain: "\([0-9][0-9.]*\)".*/\1/p' blood/workspace.blood | head -1)"
+          test -n "$BLOOD_VERSION"
+          echo "Workspace toolchain pin: $BLOOD_VERSION"
+          curl -fsSLO "https://github.com/anomalyco/blood/raw/v${BLOOD_VERSION}/tools/install/install.sh"
+          sh install.sh --version "$BLOOD_VERSION"
+          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+      - name: Show Blood version
+        run: |
+          /usr/bin/clang-19 --version | head -1
+          blood --version
+
+      - name: Fetch official Blood packages
+        run: |
+          cd blood
+          blood pkg fetch
+
+      - name: Run Blood tests
+        timeout-minutes: 30
+        run: |
+          cd blood
+          tools/blood1 test
+
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    env:
       BLOOD_NO_MEMCAP: "1"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
@@ -48,12 +134,10 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y clang-19 libfreetype6-dev libharfbuzz-dev libfontconfig1-dev libwayland-dev libxkbcommon-dev libxcb1-dev libxcb-randr0-dev libdbus-1-dev
-          # Blood emits -fno-gnu-inline-asm; pkg/ui needs GNU inline asm.
           printf '%s\n' '#!/bin/sh' 'args=""' 'for arg in "$@"; do' '    case "$arg" in' '        -fno-gnu-inline-asm|-fno-asm-blocks) ;;' '        *) args="$args $arg" ;;' '    esac' 'done' 'exec /usr/bin/clang-19 -fgnu-inline-asm -L"$GITHUB_WORKSPACE/blood/third_party/ui/lib" -Wl,-rpath,"$GITHUB_WORKSPACE/blood/third_party/ui/lib" $args' > "$RUNNER_TEMP/blood-cc-wrap"
           chmod +x "$RUNNER_TEMP/blood-cc-wrap"
           echo "BLOOD_CC=$RUNNER_TEMP/blood-cc-wrap" >> "$GITHUB_ENV"
 
-      # Pinned together with the installer in docs.yml (blood/workspace.blood).
       - name: Install Blood pinned in workspace.blood
         run: |
           BLOOD_VERSION="$(sed -n 's/^[[:space:]]*toolchain: "\([0-9][0-9.]*\)".*/\1/p' blood/workspace.blood | head -1)"
@@ -94,7 +178,7 @@ jobs:
           cat "${asset}.sha256"
 
       - name: Upload release assets as artifact
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: cruor-linux-x86_64
           path: |
@@ -102,12 +186,37 @@ jobs:
             ${{ steps.package.outputs.asset }}.sha256
           if-no-files-found: error
 
+  publish:
+    needs: [check, test, build]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - name: Resolve tag
+        id: tag
+        run: |
+          set -euo pipefail
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            tag="${{ github.event.inputs.tag }}"
+          else
+            tag="${{ github.event.release.tag_name }}"
+          fi
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+
+      - name: Download release assets
+        uses: actions/download-artifact@634f93cb2916e3fdff6788551b99b062d0335ce0 # v5
+        with:
+          name: cruor-linux-x86_64
+          path: dist
+
       - name: Attach assets to GitHub Release
-        if: github.event_name == 'release' || github.event_name == 'workflow_dispatch'
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           set -euo pipefail
           tag="${{ steps.tag.outputs.tag }}"
-          asset="${{ steps.package.outputs.asset }}"
-          gh release upload "$tag" "$asset" "${asset}.sha256" --clobber
+          asset="cruor-${tag}-x86_64-unknown-linux-gnu.tar.gz"
+          test -f "dist/${asset}"
+          test -f "dist/${asset}.sha256"
+          gh release upload "$tag" "dist/${asset}" "dist/${asset}.sha256" --clobber
