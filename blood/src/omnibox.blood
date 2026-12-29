@@ -1,0 +1,208 @@
+namespace cruor
+
+// Daily-driver omnibox input resolution (URL normalization + DuckDuckGo HTML
+// search fallback) and persistent bookmarks (`bookmarks.tsv`).
+
+pub const BOOKMARKS_MAX: u64 = 200
+
+pub struct Bookmark {
+    pub title: str,
+    pub url: str,
+}
+
+fn is_unreserved_byte(b: u8) -> bool {
+    (b >= 65u8 && b <= 90u8)
+        || (b >= 97u8 && b <= 122u8)
+        || (b >= 48u8 && b <= 57u8)
+        || b == 45u8
+        || b == 95u8
+        || b == 46u8
+        || b == 126u8
+}
+
+fn hex_upper(n: u8) -> str {
+    let digits = "0123456789ABCDEF"
+    let i = n.to_u64()
+    digits[i..i + 1].clone()
+}
+
+/// Percent-encodes a search query for `application/x-www-form-urlencoded` URLs.
+pub fn omnibox_encode_query(q: str) -> str {
+    let out = "".clone()
+    let i: u64 = 0
+    while i < q.len() {
+        let b = q.byte(i)
+        if b == 32u8 || b == 9u8 {
+            out.push("+")
+        } else if is_unreserved_byte(b) {
+            out.push(q[i..i + 1].clone())
+        } else {
+            out.push("%")
+            out.push(hex_upper(b >> 4u8))
+            out.push(hex_upper(b & 0x0Fu8))
+        }
+        i += 1
+    }
+    out
+}
+
+/// Resolves user input from the address bar into a navigable URL or path:
+/// - Empty input -> `about:blank`
+/// - Explicit schemes (`http:`, `https:`, `file:`, `about:`) or local paths -> kept as-is
+/// - `localhost` / `127.0.0.1` / `[::1]` without spaces -> `http://...`
+/// - Bare domains containing `.` without spaces -> `https://...`
+/// - Everything else -> DuckDuckGo HTML search URL
+pub fn resolve_omnibox_input(raw: str) -> str {
+    let t = raw.trim().clone()
+    if t.len() == 0 {
+        return SHELL_BLANK_URL.clone()
+    }
+    let low = cruor_css.to_ascii_lowercase(t.clone())
+    if low.starts_with("http://") || low.starts_with("https://")
+        || low.starts_with("file://") || low.starts_with("about:") {
+        return t
+    }
+    if t.starts_with("/") || t.starts_with("./") || t.starts_with("../") {
+        return t
+    }
+    let has_space = t.contains(" ") || t.contains("\t")
+    if !has_space {
+        if low.starts_with("localhost") || low.starts_with("127.0.0.1") || low.starts_with("[::1]") {
+            let u = "http://".clone()
+            u.push(t)
+            return u
+        }
+        if t.contains(".") && !t.starts_with(".") && !t.ends_with(".") {
+            let u = "https://".clone()
+            u.push(t)
+            return u
+        }
+    }
+    let u = "https://html.duckduckgo.com/html/?q=".clone()
+    u.push(omnibox_encode_query(t))
+    u
+}
+
+fn sanitize_tsv_field(raw: str) -> str {
+    raw.replace("\t", " ").replace("\r", " ").replace("\n", " ").trim().clone()
+}
+
+fn escape_html_text(raw: str) -> str {
+    raw.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;").replace("\"", "&quot;").replace("'", "&#39;")
+}
+
+/// Serializes bookmarks as tab-separated `url\ttitle\n` lines.
+pub fn bookmarks_serialize(items: Vec<Bookmark>) -> str {
+    let out = "".clone()
+    let count: u64 = 0
+    for bm in items {
+        if count >= BOOKMARKS_MAX { break }
+        let u = sanitize_tsv_field(bm.url.clone())
+        if u.len() == 0 { continue }
+        let title = sanitize_tsv_field(bm.title.clone())
+        if title.len() == 0 { title = u.clone() }
+        out.push(u)
+        out.push("\t")
+        out.push(title)
+        out.push("\n")
+        count += 1
+    }
+    out
+}
+
+/// Parses tab-separated `url\ttitle\n` bookmark lines (capped at `BOOKMARKS_MAX`).
+pub fn bookmarks_parse(raw: str) -> Vec<Bookmark> {
+    let out: Vec<Bookmark> = []
+    for line in raw.split("\n") {
+        if out.len() >= BOOKMARKS_MAX { break }
+        let t = line.trim().clone()
+        if t.len() == 0 { continue }
+        let tab_opt: Option<u64> = try { Option.Some(t.find("\t")?) } catch { _ => Option.None }
+        match tab_opt {
+            .Some(tab) => {
+                let url = t[0..tab].trim().clone()
+                let title = t[tab + 1..t.len()].trim().clone()
+                if url.len() > 0 {
+                    out.push(Bookmark { title: if title.len() > 0 { title } else { url.clone() }, url })
+                }
+            },
+            .None => {
+                out.push(Bookmark { title: t.clone(), url: t })
+            },
+        }
+    }
+    out
+}
+
+/// Toggles `url` in `items`. Returns `(updated_items, added)`.
+/// Empty URLs and `about:blank` are ignored.
+pub fn bookmarks_toggle(items: Vec<Bookmark>, url: str, title: str) -> (Vec<Bookmark>, bool) {
+    let u = sanitize_tsv_field(url)
+    if u.len() == 0 || u == SHELL_BLANK_URL {
+        return (items.clone(), false)
+    }
+    let kept: Vec<Bookmark> = []
+    let removed = false
+    for bm in items {
+        if bm.url == u {
+            removed = true
+        } else {
+            kept.push(bm.clone())
+        }
+    }
+    if removed {
+        return (kept, false)
+    }
+    if kept.len() < BOOKMARKS_MAX {
+        let t = sanitize_tsv_field(title)
+        kept.push(Bookmark { title: if t.len() > 0 { t } else { u.clone() }, url: u })
+    }
+    (kept, true)
+}
+
+/// Renders saved bookmarks as a clickable HTML section for the New Tab page.
+pub fn bookmarks_html_section(items: Vec<Bookmark>) -> str {
+    if items.len() == 0 { return "".clone() }
+    let h = "<h2>Bookmarks</h2><div class='grid'>".clone()
+    for bm in items {
+        h.push("<a class='card' href='")
+        h.push(escape_html_text(bm.url.clone()))
+        h.push("'>")
+        h.push(escape_html_text(bm.title.clone()))
+        h.push("</a>")
+    }
+    h.push("</div>")
+    h
+}
+
+pub fn bookmarks_path(data_dir: str) -> str {
+    if data_dir.len() == 0 { return "".clone() }
+    let p = data_dir.clone()
+    if !p.ends_with("/") { p.push("/") }
+    p.push("bookmarks.tsv")
+    p
+}
+
+pub fn bookmarks_save(data_dir: str, items: Vec<Bookmark>) -> bool needs { std.sys.Fs } {
+    let path = bookmarks_path(data_dir)
+    if path.len() == 0 { return false }
+    let data = bookmarks_serialize(items)
+    let ok: bool = try {
+        std.sys.Fs.write_file(path, std.bytes.of_str(data))?
+        true
+    } catch { _ => false }
+    ok
+}
+
+pub fn bookmarks_load(data_dir: str) -> Vec<Bookmark> needs { std.sys.Fs } {
+    let path = bookmarks_path(data_dir)
+    if path.len() == 0 { return [] }
+    let res: Option<str> = try {
+        let bytes = std.sys.Fs.read_file(path)?
+        Option.Some(std.text.from_utf8_slice(bytes.view_of())?)
+    } catch { _ => Option.None }
+    match res {
+        .Some(text) => bookmarks_parse(text),
+        .None => [],
+    }
+}
