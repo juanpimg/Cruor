@@ -70,8 +70,18 @@ pub fn base64_decode(s: str) -> Vec<u8> {
 /// while blocking `../../../../etc/passwd` and absolute paths. `@import` and
 /// all other reads stay confined to the document directory `root`.
 pub fn resource_root(base: str) -> str {
-    if base.len() == 0 || base == "/" { return base.clone() }
+    if base.len() == 0 || base == "/" || is_nav_cache_dir(base) { return base.clone() }
     normalize_path(join_path(base, "../../"))
+}
+
+/// Containment check for a candidate already resolved by `resolve_ref` /
+/// `resolve_ref_in`: an empty local-document root means the CWD, so reject
+/// absolute paths and any ascent above it (fail closed for `path_within`).
+fn root_within(root: str, candidate: str) -> bool {
+    if root.len() == 0 {
+        return candidate.len() > 0 && candidate != ".." && !candidate.starts_with("../") && !candidate.starts_with("/")
+    }
+    path_within(root, candidate)
 }
 
 /// Resolves a stylesheet-relative reference against `dir`, confining the final
@@ -82,6 +92,9 @@ pub fn resolve_ref_in(root: str, dir: str, reference: str) -> str {
     if r.len() == 0 || has_url_scheme(r) || is_data_uri(r) { return "" }
     let decoded = decode_ref_path(strip_query_fragment(r))
     if decoded.len() == 0 || decoded.byte(0) == '/' { return "" }
+    // Local document in the CWD: no base prefix exists, so confine ascent to
+    // the current directory with the strict same-root rule.
+    if root.len() == 0 { return confine_ref(dir, r) }
     let joined = normalize_path(join_path(dir, decoded))
     if joined.len() == 0 || !path_within(root, joined.clone()) { return "" }
     joined
@@ -133,7 +146,7 @@ fn bg_dirs_from_imports(move dirs: Vec<str>, root: str, dir: str, css: str, dept
     let sheet = cruor_css.parse_stylesheet(css)
     for imp in sheet.imports {
         let path = resolve_ref_in(root, dir, imp.url)
-        if path.len() == 0 || !path_within(root, path.clone()) { continue }
+        if path.len() == 0 || !root_within(root, path.clone()) { continue }
         let sd = dir_name(path.clone())
         dirs = bg_add_dir(move dirs, sd)
         dirs = bg_dirs_from_imports(move dirs, root, sd, read_text_file(path), depth + 1)
@@ -153,7 +166,7 @@ pub fn bg_base_dirs(d: Dom, base: str) -> Vec<str> needs { std.sys.Fs } {
         if d.kind(i) == .Element && d.tag(i) == "link" && link_is_stylesheet(d, i) {
             let href = d.attr(i, "href") ?? ""
             let f = resolve_ref(base, href)
-            if f.len() > 0 && path_within(base, f.clone()) {
+            if f.len() > 0 && root_within(base, f.clone()) {
                 let sd = dir_name(f.clone())
                 dirs = bg_add_dir(move dirs, sd)
                 dirs = bg_dirs_from_imports(move dirs, base, sd, read_text_file(f), 0)
@@ -167,7 +180,8 @@ pub fn bg_base_dirs(d: Dom, base: str) -> Vec<str> needs { std.sys.Fs } {
 /// Loads a background image, trying the document directory and each linked
 /// stylesheet directory in order (always confined to the document directory).
 pub fn load_bg_image(base: str, url: str, dirs: Vec<str>) -> Image needs { std.sys.Fs } {
-    if is_data_uri(url) || is_remote_ref(url) { return load_image(base, url) }
+    // Remote-page bases are nav-cache dirs: never fall back to local paths.
+    if is_data_uri(url) || is_remote_ref(url) || is_nav_cache_dir(base) { return load_image(base, url) }
     let root = resource_root(base)
     let first = load_image(base, url)
     if first.width > 0 && first.height > 0 { return first }
@@ -220,11 +234,19 @@ pub fn list_image_url_for_node(d: Dom, rules: Vec<Rule>, node: u64, vp: Viewport
 
 struct ImportBudget { read: u64, count: u64 }
 
+fn stack_has_path(stack: Vec<str>, path: str) -> bool {
+    for k in 0..stack.len() {
+        if stack[k] == path { return true }
+    }
+    false
+}
+
 /// Expands `@import` rules of one stylesheet, resolving each imported URL
 /// relative to `dir` inside the document `root` and gating on its media query
 /// (CSS Cascade 4 §6.4). Imported sheets are prepended before the importing
-/// sheet's own rules; total read bytes and import count are capped.
-fn expand_imports(css: str, root: str, dir: str, vp: Viewport, depth: u64, mut budget: ImportBudget) -> (str, ImportBudget) needs { std.sys.Fs } {
+/// sheet's own rules; active-stack cycle detection plus total read bytes and
+/// import count caps bound recursion.
+fn expand_imports(css: str, root: str, dir: str, vp: Viewport, depth: u64, mut budget: ImportBudget, active: Vec<str>) -> (str, ImportBudget) needs { std.sys.Fs } {
     if depth >= IMPORT_MAX_DEPTH || budget.read >= IMPORT_MAX_BYTES || budget.count >= IMPORT_MAX_COUNT {
         return ("", budget.clone())
     }
@@ -241,13 +263,16 @@ fn expand_imports(css: str, root: str, dir: str, vp: Viewport, depth: u64, mut b
         // resource_root (the widened two-level policy is for backgrounds only).
         let path = resolve_ref_in(root, dir, imp.url)
         if path.len() == 0 { continue }
-        let sub = read_text_file(path)
+        if stack_has_path(active.clone(), path.clone()) { continue }
+        let sub = read_text_file(path.clone())
         if sub.len() == 0 { continue }
         let next = budget.read.saturating_add(sub.len())
         if next > IMPORT_MAX_BYTES { break }
         budget.read = next
         budget.count += 1
-        let (expanded, b) = expand_imports(sub, root, dir_name(path), vp, depth + 1, mut budget)
+        let next_active = active.clone()
+        next_active.push(path.clone())
+        let (expanded, b) = expand_imports(sub, root, dir_name(path), vp, depth + 1, mut budget, next_active)
         budget = b
         imported.push(expanded)
     }
@@ -263,12 +288,12 @@ fn expand_imports(css: str, root: str, dir: str, vp: Viewport, depth: u64, mut b
 pub fn load_sheet_with_imports(d: Dom, root: str, vp: Viewport) -> str needs { std.sys.Fs } {
     let out = ""
     let budget = ImportBudget { read: 0, count: 0 }
-    let seen = Map.new<str, bool>()
-    sheet_collect_into(mut out, d, 0, root, vp, 0, mut budget, mut seen)
+    let cache = Map.new<str, str>()
+    sheet_collect_into(mut out, d, 0, root, vp, 0, mut budget, mut cache)
     out
 }
 
-fn sheet_collect_into(mut out: str, d: Dom, node: u64, root: str, vp: Viewport, depth: u64, mut budget: ImportBudget, mut seen: Map<str, bool>) needs { std.sys.Fs } {
+fn sheet_collect_into(mut out: str, d: Dom, node: u64, root: str, vp: Viewport, depth: u64, mut budget: ImportBudget, mut cache: Map<str, str>) needs { std.sys.Fs } {
     if depth >= MAX_DOM_DEPTH || out.len() >= IMPORT_MAX_BYTES { return }
     if d.kind(node) == .Element {
         let tag = d.tag(node)
@@ -278,22 +303,44 @@ fn sheet_collect_into(mut out: str, d: Dom, node: u64, root: str, vp: Viewport, 
                 let ch = d.child(node, i)
                 if d.kind(ch) == .Text { css.push(d.text(ch)) }
             }
-            let (expanded, b) = expand_imports(css, root, root, vp, 0, mut budget)
+            let active: Vec<str> = []
+            let (expanded, b) = expand_imports(css, root, root, vp, 0, mut budget, active)
             budget = b
             if expanded.len() <= IMPORT_MAX_BYTES - out.len() { out.push(expanded) }
         } else if tag == "link" && link_is_stylesheet(d, node) && !d.has_attr(node, "disabled") && link_media_applies(d, node, vp) {
             let href = (d.attr(node, "href") ?? "").trim().clone()
-            if href.len() > 0 && !seen.contains(href) {
-                seen.insert(href.clone(), true)
-                if is_data_uri(href) || is_remote_ref(href) || is_nav_cache_dir(root) {
-                    let (expanded, b) = expand_imports(load_text(root, href), root, root, vp, 0, mut budget)
-                    budget = b
-                    if expanded.len() <= IMPORT_MAX_BYTES - out.len() { out.push(expanded) }
-                } else {
-                    let f = resolve_ref(root, href)
-                    if f.len() > 0 && path_within(root, f.clone()) {
-                        let css = read_text_file(f.clone())
-                        let (expanded, b) = expand_imports(css, root, dir_name(f), vp, 0, mut budget)
+            if href.len() > 0 {
+                let remote_like = is_data_uri(href.clone()) || is_remote_ref(href.clone()) || is_nav_cache_dir(root.clone())
+                let dir = root.clone()
+                let local_path = ""
+                let ok = true
+                if !remote_like {
+                    local_path = resolve_ref(root.clone(), href.clone())
+                    if local_path.len() > 0 && root_within(root.clone(), local_path.clone()) {
+                        dir = dir_name(local_path.clone())
+                    } else {
+                        ok = false
+                    }
+                }
+                if ok {
+                    // Reuse bytes for a repeated href, but still append the sheet
+                    // at each link position so cascade order is preserved.
+                    let css = ""
+                    let cached = cache.lookup(href.clone())
+                    if cached is .Some(c) {
+                        css = c.clone()
+                    } else {
+                        if remote_like {
+                            css = load_text(root.clone(), href.clone())
+                        } else {
+                            css = read_text_file(local_path.clone())
+                        }
+                        cache.insert(href.clone(), css.clone())
+                    }
+                    if css.len() > 0 {
+                        let active: Vec<str> = []
+                        if local_path.len() > 0 { active.push(local_path.clone()) }
+                        let (expanded, b) = expand_imports(css, root, dir, vp, 0, mut budget, active)
                         budget = b
                         if expanded.len() <= IMPORT_MAX_BYTES - out.len() { out.push(expanded) }
                     }
@@ -302,7 +349,7 @@ fn sheet_collect_into(mut out: str, d: Dom, node: u64, root: str, vp: Viewport, 
         }
     }
     for i in 0..d.child_count(node) {
-        sheet_collect_into(mut out, d, d.child(node, i), root, vp, depth + 1, mut budget, mut seen)
+        sheet_collect_into(mut out, d, d.child(node, i), root, vp, depth + 1, mut budget, mut cache)
     }
 }
 
