@@ -104,10 +104,32 @@ fn bg_add_dir(move dirs: Vec<str>, sd: str) -> Vec<str> {
     dirs
 }
 
+// Fast byte scan for ASCII-case-insensitive `@import` so stylesheets without
+// any `@import` skip a full `cruor_css.parse_stylesheet` AST build.
+fn css_has_at_import(css: str) -> bool {
+    let n = css.len()
+    if n < 7 { return false }
+    let i: u64 = 0
+    while i + 6 < n {
+        if css.byte(i) == 64u8
+            && lower_byte(css.byte(i + 1)) == 105u8
+            && lower_byte(css.byte(i + 2)) == 109u8
+            && lower_byte(css.byte(i + 3)) == 112u8
+            && lower_byte(css.byte(i + 4)) == 111u8
+            && lower_byte(css.byte(i + 5)) == 114u8
+            && lower_byte(css.byte(i + 6)) == 116u8 {
+            return true
+        }
+        i += 1
+    }
+    false
+}
+
 // Directories of sheets pulled in by `@import`, recursively (CSS Cascade 4
 // §6.4), so their relative background URLs resolve properly.
 fn bg_dirs_from_imports(move dirs: Vec<str>, root: str, dir: str, css: str, depth: u64) -> Vec<str> needs { std.sys.Fs } {
     if depth >= IMPORT_MAX_DEPTH || css.len() == 0 { return dirs }
+    if !css_has_at_import(css) { return dirs }
     let sheet = cruor_css.parse_stylesheet(css)
     for imp in sheet.imports {
         let path = resolve_ref_in(root, dir, imp.url)
@@ -206,6 +228,7 @@ fn expand_imports(css: str, root: str, dir: str, vp: Viewport, depth: u64, mut b
     if depth >= IMPORT_MAX_DEPTH || budget.read >= IMPORT_MAX_BYTES || budget.count >= IMPORT_MAX_COUNT {
         return ("", budget.clone())
     }
+    if !css_has_at_import(css) { return (css.clone(), budget.clone()) }
     let sheet = cruor_css.parse_stylesheet(css)
     let ctx = cruor_css.MediaContext.with_viewport(vp.width.to_f32(), vp.height.to_f32())
     let imported = ""
@@ -300,4 +323,74 @@ pub fn bg_shorthand_slash(v: str) -> Option<u64> {
         i += 1
     }
     .None
+}
+
+/// Loads `<img>`, `list-style-image`, and CSS `background-image` resources
+/// using already-parsed stylesheet `rules` and already-computed `styles` so
+/// callers like `finish_render` avoid re-reading, re-parsing, and re-cascading.
+pub fn load_images_with_styles(
+    d: Dom,
+    base: str,
+    vp: Viewport,
+    rules: Vec<Rule>,
+    styles: Vec<Style>,
+) -> Resources needs { std.sys.Fs } {
+    let r = Resources { images: [], present: [], bg_images: [], bg_grads: [], bg_grad_angles: [], bg_grad_raws: [] }
+    let bg_dirs = bg_base_dirs(d, base.clone())
+    let bg_ix = build_bg_rule_index(rules.clone(), vp)
+    let list_ix = build_list_rule_index(rules, vp)
+    let root_font: u64 = 16
+    for i in 0..d.len() {
+        if d.kind(i) == .Element && d.parent(i) != NO_PARENT && d.kind(d.parent(i)) == .Document {
+            root_font = styles[i].font_size
+            break
+        }
+    }
+    let image_bytes: u64 = 0
+    for i in 0..d.len() {
+        let url_opt: Option<str> = .None
+        if d.kind(i) == .Element && d.tag(i) == "img" {
+            let src = d.attr(i, "src") ?? ""
+            if src.len() > 0 { url_opt = .Some(src) }
+        } else if d.kind(i) == .Element && d.tag(i) == "li" {
+            // CSS Lists 3 §3.1: list-style-image on the li replaces the marker.
+            url_opt = list_image_url_for_node(d, candidate_rules_vec(list_ix, d, i), i, vp)
+        }
+        let (next_bytes, img) = match url_opt {
+            .Some(url) => {
+                // Cap encoded data: URIs before decoding (<img>, list markers).
+                if url.starts_with("data:") && url.len() > DATA_URI_MAX_LEN {
+                    (image_bytes, empty_image())
+                } else {
+                    image_with_budget(image_bytes, load_bg_image(base, url, bg_dirs.clone()))
+                }
+            },
+            .None => (image_bytes, empty_image()),
+        }
+        image_bytes = next_bytes
+        let ok = img.width > 0 && img.height > 0
+        r.images.push(img)
+        r.present.push(ok)
+        let (layer, url, g_stops, g_angle, g_raw) = bg_resolve_for_node_vp(d, candidate_rules_vec(bg_ix, d, i), i, styles[i].font_size, root_font, vp)
+        let has_bg = match layer { .Some(l) => l.has_image, .None => false }
+        let (next_bytes, bg) = if has_bg && image_bytes < IMAGE_TOTAL_BUDGET {
+            match url {
+                .Some(url) => {
+                    // data: payloads are decoded by load_image; bound their size.
+                    if url.starts_with("data:") && url.len() > 262_144 {
+                        (image_bytes, empty_image())
+                    } else {
+                        image_with_budget(image_bytes, load_bg_image(base, url, bg_dirs.clone()))
+                    }
+                },
+                .None => (image_bytes, empty_image()),
+            }
+        } else { (image_bytes, empty_image()) }
+        image_bytes = next_bytes
+        r.bg_images.push(bg)
+        r.bg_grads.push(g_stops)
+        r.bg_grad_angles.push(g_angle)
+        r.bg_grad_raws.push(g_raw)
+    }
+    r
 }

@@ -17,7 +17,15 @@ fn first_summary(d: Dom, parent: u64) -> u64 {
     NO_PARENT
 }
 
-fn compute_one_indexed(d: Dom, ix: RuleIndex, node: u64, parent: Style, ctx: UnitCtx, inherited: VarEnv) -> (Style, VarEnv) {
+fn compute_one_indexed(
+    d: Dom,
+    ix: RuleIndex,
+    node: u64,
+    parent: Style,
+    ctx: UnitCtx,
+    mut env_pool: Vec<VarEnv>,
+    parent_env_id: u64,
+) -> (Style, u64) {
     let s = Style.default()
     inherit(mut s, parent)
     if d.kind(node) == .Element {
@@ -76,24 +84,38 @@ fn compute_one_indexed(d: Dom, ix: RuleIndex, node: u64, parent: Style, ctx: Uni
                 }
             }
         }
-        let raw = var_collect(decls.clone(), mut inherited.clone())
-        let own = var_collect(decls.clone(), mut var_env_new())
-        let computed = inherited.clone()
-        let k: u64 = 0
-        while k < own.names.len() {
-            let name = own.names[k].clone()
-            let val = var_substitute(own.values[k], raw, VAR_DEPTH)
-            var_env_set(mut computed, name, val)
-            k = k + 1
+        let has_custom = false
+        for decl in decls {
+            if decl.name.starts_with("--") { has_custom = true; break }
+        }
+        let env_id = parent_env_id
+        if has_custom {
+            let inherited = env_pool[parent_env_id].clone()
+            let raw = var_collect(decls.clone(), mut inherited.clone())
+            let own = var_collect(decls.clone(), mut var_env_new())
+            let computed = inherited
+            let k: u64 = 0
+            while k < own.names.len() {
+                let name = own.names[k].clone()
+                let val = var_substitute(own.values[k], raw, VAR_DEPTH)
+                var_env_set(mut computed, name, val)
+                k = k + 1
+            }
+            env_id = env_pool.len()
+            env_pool.push(computed)
         }
         for decl in decls {
             if decl.name.starts_with("--") { continue }
-            let val = var_substitute(decl.value, computed, VAR_DEPTH)
+            let val = if decl.value.contains("(") {
+                var_substitute(decl.value, env_pool[env_id], VAR_DEPTH)
+            } else {
+                decl.value
+            }
             apply_decl(mut s, decl.name, val, parent, ctx)
         }
-        return (s, computed)
+        return (s, env_id)
     }
-    (s, inherited.clone())
+    (s, parent_env_id)
 }
 
 // One Style per DOM node, in arena order (parents come before children).
@@ -107,7 +129,8 @@ pub fn compute_all(d: Dom, rules: Vec<Rule>) -> Vec<Style> {
 pub fn compute_all_vp(d: Dom, rules: Vec<Rule>, vp: Viewport) -> Vec<Style> {
     let ix = build_rule_index(rules, vp)
     let styles: Vec<Style> = []
-    let envs: Vec<VarEnv> = []
+    let env_pool: Vec<VarEnv> = [var_env_new()]
+    let node_env: Vec<u64> = []
     let root_font: u64 = 16
     let root_seen = false
     for i in 0..d.len() {
@@ -118,18 +141,13 @@ pub fn compute_all_vp(d: Dom, rules: Vec<Rule>, vp: Viewport) -> Vec<Style> {
             let st = Style.default()
             inherit(mut st, parent_style)
             styles.push(st)
-            if kind == .Text {
-                envs.push(var_env_new())
-            } else {
-                let parent_env = if parent == NO_PARENT { var_env_new() } else { envs[parent].clone() }
-                envs.push(parent_env)
-            }
+            node_env.push(if kind == .Text || parent == NO_PARENT { 0u64 } else { node_env[parent] })
             continue
         }
-        let parent_env = if parent == NO_PARENT { var_env_new() } else { envs[parent].clone() }
-        let (st, env) = compute_one_indexed(d, ix, i, parent_style, UnitCtx.new(root_font, vp), parent_env)
+        let parent_env_id = if parent == NO_PARENT { 0u64 } else { node_env[parent] }
+        let (st, env_id) = compute_one_indexed(d, ix, i, parent_style, UnitCtx.new(root_font, vp), mut env_pool, parent_env_id)
         styles.push(st)
-        envs.push(env)
+        node_env.push(env_id)
         if !root_seen && parent != NO_PARENT && d.kind(parent) == .Document {
             root_font = styles[i].font_size
             root_seen = true
