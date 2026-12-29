@@ -1,0 +1,96 @@
+namespace cruor
+
+// Parallel subresource fetching over http.Client.execute_all (Reactor pool:
+// keep-alive per origin, max 6 active connections per host configured by the
+// shell). Each request carries its own Cookie header (no credential mixing)
+// and is validated by net_host_literal_policy + CruorLookup before dialing.
+
+pub struct SubresJob {
+    pub url: str,
+    pub max_bytes: u64,
+    pub cookie: str,
+    pub csp: Csp,
+    pub page_url: str,
+    pub directive: str,
+}
+
+fn subres_timeout() -> http.ClientTimeout {
+    http.ClientTimeout { connect_ms: 2_000, headers_ms: 3_000, total_ms: 4_000, idle_ms: 2_000 }
+}
+
+fn subres_build_req(job: SubresJob, allow_private: bool) -> Option<http.ClientRequest> {
+    let host = match (try http.parse_url(job.url.clone())) { .Ok(u) => u.host, .Err(_) => return Option.None }
+    if !net_host_literal_policy(host, allow_private, allow_private) { return Option.None }
+    let base = http.ClientRequest.get(job.url.clone())
+        .with_timeout(subres_timeout())
+        .with_max_response_bytes(job.max_bytes)
+    let req = nav_with_header(base, "Cookie", job.cookie.clone())
+    let req = nav_with_header(req, "Accept-Encoding", http_accept_encoding())
+    nav_with_header(req, "User-Agent", NAV_USER_AGENT)
+    .Some(req)
+}
+
+fn subres_follow(job: SubresJob, resp: http.ClientResponse, allow_private: bool) -> Option<Vec<u8>> needs { http.Client } {
+    let locs = resp.headers.get_all("Location")
+    if locs.len() != 1u64 { return Option.None }
+    let loc = locs[0].trim().clone()
+    let next_opt: Option<str> = try {
+        let base = http.parse_url(job.url.clone())?
+        let next = http.resolve_location(base, loc)?
+        .Some(http.url_text(next))
+    } catch { _ => .None }
+    let next_url = match next_opt { .Some(u) => u, .None => return Option.None }
+    if cookie_secure_from_url(job.url.clone()) && !cookie_secure_from_url(next_url.clone()) { return Option.None }
+    let host = match (try http.parse_url(next_url.clone())) { .Ok(u) => u.host, .Err(_) => "" }
+    if !net_host_literal_policy(host, allow_private, allow_private) { return Option.None }
+    if mixed_content_blocks(job.page_url.clone(), next_url.clone(), if job.directive == "style" { "style".clone() } else if job.directive == "script" { "script".clone() } else { "fetch".clone() }) { return Option.None }
+    if job.csp.policies.len() > 0 && !csp_allows(job.csp.clone(), job.directive.clone(), next_url.clone(), job.page_url.clone(), "".clone(), "".clone(), false) { return Option.None }
+    let bytes = fetch_remote_bytes_with_cookie_csp(next_url, job.max_bytes, job.cookie, allow_private, job.csp, job.page_url, job.directive)
+    if bytes.len() == 0 || bytes.len() > job.max_bytes { Option.None } else { Option.Some(bytes) }
+}
+
+/// Executes a batch of subresource GETs. Returns one Option<Vec<u8>> per job
+/// in input order; None means blocked, failed, redirect blocked by CSP or too
+/// large. Redirects are re-checked against CSP/mixed content/IP before follow.
+pub fn subres_execute_batch(jobs: Vec<SubresJob>, allow_private: bool) -> Vec<Option<Vec<u8>>> needs { http.Client } {
+    let results: Vec<Option<Vec<u8>>> = []
+    let reqs: Vec<http.ClientRequest> = []
+    let idx_map: Vec<u64> = []
+    let j: u64 = 0
+    while j < jobs.len() {
+        match subres_build_req(jobs[j].clone(), allow_private) {
+            Option.Some(r) => { reqs.push(r); idx_map.push(j) }
+            Option.None => {},
+        }
+        j += 1u64
+    }
+    let raw: Vec<Option<Vec<u8>>> = []
+    for _ in 0..jobs.len() { raw.push(Option.None) }
+    if reqs.len() == 0 { return raw }
+    let batch: Vec<Result<http.ClientResponse, http.ClientError>> = http.Client.execute_all(reqs.view_of(), 24u64)
+    let k: u64 = 0
+    while k < batch.len() && k < idx_map.len() {
+        let ji = idx_map[k]
+        let job = jobs[ji].clone()
+        match batch[k].clone() {
+            .Ok(resp) => {
+                if http.is_redirect(resp.status) {
+                    raw[ji] = subres_follow(job, resp, allow_private)
+                } else if resp.status >= 200u16 && resp.status < 300u16 {
+                    let raw_body = http.ClientResponse.bytes(resp.clone())
+                    let ce = header_or_empty(resp.headers.clone(), "Content-Encoding")
+                    let decoded_opt: Option<Vec<u8>> = try {
+                        .Some(http_decode_body_limited(raw_body, ce, job.max_bytes)?)
+                    } catch { Bad { .. } => .None }
+                    match decoded_opt {
+                        Option.Some(b) => { if b.len() > 0u64 && b.len() <= job.max_bytes { raw[ji] = Option.Some(b) } },
+                        Option.None => {},
+                    }
+                }
+            },
+            .Err(_) => {},
+        }
+        k += 1u64
+    }
+    raw
+}
