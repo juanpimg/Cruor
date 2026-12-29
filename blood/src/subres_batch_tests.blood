@@ -1,0 +1,88 @@
+namespace cruor
+
+// Parallel subresource batch: per-request cookies, IP validation, CSP redirect
+// and multi-member gzip decoding.
+
+fn sb_headers(pairs: Vec<(str, str)>) -> http.ClientHeaders {
+    let h = http.ClientHeaders.new()
+    for p in pairs { h.append(p.0.clone(), p.1.clone()) ?? () }
+    h
+}
+
+
+fn sb_gzip_stored(payload: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = [0x1F, 0x8B, 0x08, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x03]
+    let n = payload.len()
+    out.push(0x01); out.push((n & 0xFF).to_u8()); out.push(((n >> 8) & 0xFF).to_u8())
+    let nlen = n ^ 0xFFFF
+    out.push((nlen & 0xFF).to_u8()); out.push(((nlen >> 8) & 0xFF).to_u8())
+    for b in payload { out.push(b) }
+    let crc = gzip_crc(payload)
+    out.push((crc & 0xFF).to_u8()); out.push(((crc >> 8) & 0xFF).to_u8())
+    out.push(((crc >> 16) & 0xFF).to_u8()); out.push(((crc >> 24) & 0xFF).to_u8())
+    out.push((n & 0xFF).to_u8()); out.push(((n >> 8) & 0xFF).to_u8())
+    out.push(((n >> 16) & 0xFF).to_u8()); out.push(((n >> 24) & 0xFF).to_u8())
+    out
+}
+
+fn sb_job(url: str, cookie: str) -> SubresJob {
+    SubresJob { url: url.clone(), max_bytes: 1024u64, cookie: cookie.clone(), csp: csp_empty(), page_url: "https://site.test/p".clone(), directive: "img".clone() }
+}
+
+test "subres batch: per-request cookies and IP validation" {
+    let cfg = http.ClientStubConfig.empty()
+        .with_route(http.StubRoute.text(http.Method.Get,
+            http.StubMatch.Url { url: "https://a.test/1.png".clone() }, 200, "A"))
+        .with_route(http.StubRoute.text(http.Method.Get,
+            http.StubMatch.Url { url: "https://a.test/2.png".clone() }, 200, "B"))
+    provide { http.Client.Stub(move cfg) } {
+        let jobs: Vec<SubresJob> = [sb_job("https://a.test/1.png".clone(), "sid=one".clone()), sb_job("https://a.test/2.png".clone(), "sid=two".clone())]
+        let res = subres_execute_batch(jobs, false)
+        assert res.len() == 2u64 && res[0] is .Some(_) && res[1] is .Some(_)
+        let sent = http.ClientStubCtrl.requests()
+        assert sent.len() == 2u64
+        assert sent[0].headers.get("Cookie") == Option.Some("sid=one".clone())
+        assert sent[1].headers.get("Cookie") == Option.Some("sid=two".clone())
+    }
+    let cfg2 = http.ClientStubConfig.empty()
+        .with_route(http.StubRoute.text(http.Method.Get,
+            http.StubMatch.Url { url: "http://127.0.0.1/x.png".clone() }, 200, "X"))
+    provide { http.Client.Stub(move cfg2) } {
+        let one: Vec<SubresJob> = [sb_job("http://127.0.0.1/x.png".clone(), "".clone())]
+        let res = subres_execute_batch(one, false)
+        assert res[0] is .None
+        assert http.ClientStubCtrl.request_count() == 0u64
+        let one2: Vec<SubresJob> = [sb_job("http://127.0.0.1/x.png".clone(), "".clone())]
+        let ok = subres_execute_batch(one2, true)
+        assert ok[0] is .Some(_)
+    }
+}
+
+test "subres batch: CSP redirect blocked and gzip multi-member decoded" {
+    let redir = sb_headers([("Location", "https://evil.test/x.png".clone())])
+    let cfg = http.ClientStubConfig.empty()
+        .with_route(http.StubRoute.ok(http.Method.Get,
+            http.StubMatch.Url { url: "https://allowed.test/x.png".clone() }, 302, redir, []))
+        .with_route(http.StubRoute.text(http.Method.Get,
+            http.StubMatch.Url { url: "https://evil.test/x.png".clone() }, 200, "EVIL"))
+    provide { http.Client.Stub(move cfg) } {
+        let csp = csp_from_header_and_dom("img-src https://allowed.test".clone(), parse(""))
+        let job = SubresJob { url: "https://allowed.test/x.png".clone(), max_bytes: 1024u64, cookie: "".clone(), csp, page_url: "https://site.test/p".clone(), directive: "img".clone() }
+        let one: Vec<SubresJob> = [job]
+        let res = subres_execute_batch(one, false)
+        assert res[0] is .None
+        assert http.ClientStubCtrl.request_count() == 1u64
+    }
+    let cfg2 = http.ClientStubConfig.empty()
+        .with_route(http.StubRoute.ok(http.Method.Get,
+            http.StubMatch.Url { url: "https://a.test/z.png".clone() }, 200,
+            sb_headers([("Content-Encoding", "gzip".clone())]), sb_gzip_stored(b"ab")))
+    provide { http.Client.Stub(move cfg2) } {
+        let one: Vec<SubresJob> = [sb_job("https://a.test/z.png".clone(), "".clone())]
+        let res = subres_execute_batch(one, false)
+        match res[0].clone() {
+            .Some(b) => assert std.text.from_utf8(b)? == "ab",
+            .None => assert false,
+        }
+    }
+}
