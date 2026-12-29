@@ -1,72 +1,145 @@
-# H5 — Fidelidad del motor: medición real (2026-12-24, tras W4/W5/W7/W8)
+# H5 — Fidelidad del motor: medición real (2026-12-29)
 
-> Método: `python3 /tmp/opencode/measure_h5.py`. Se renderiza el mismo fichero
-> con **Cruor** (`./cruor page.html out.png W`) y con **Google Chrome headless**
+> Método: `python3 tools/measure_h5.py` (script versionado; ya no vive en
+> `/tmp/opencode`). Se renderiza el mismo fichero con **Cruor**
+> (`./cruor page.html out.png W`) y con **Google Chrome headless**
 > (`/opt/google/chrome/chrome --headless=new --no-sandbox --disable-gpu
 > --hide-scrollbars --force-device-scale-factor=1 --window-size=W,H
 > --virtual-time-budget=2000 --screenshot=...`), usando **la altura exacta del
 > PNG de Cruor** para Chrome. Se compara píxel a píxel con
 > `tools/visual_parity.py` (diferencia máxima por canal > 16 cuenta como píxel
 > cambiado). Paridad = `100 - changed_pct`.
+>
+> Medición final: **2026-12-29**, Chrome **159.0.8154.112**, rama
+> `phase2/vector-fonts` sobre `d0f20133395d3acc53abb94d6f1705ab8f897b3f`.
+> Datos crudos versionados en
+> `docs/blood-port/measurements/parity-2026-12-29.json` (muestra antigua y nueva,
+> antes/después, criterio y lista de sitios).
 
-## Fixtures del motor (800 px; `showcase` a 1024 px)
+## Muestra antigua: fixtures del motor (800 px; `showcase` a 1024 px)
 
-| Fixture | Antes | Ahora | Cambiado | Media abs | Tamaño |
+| Fixture | Antes (W4) | Ahora | Cambiado | Media abs | Tamaño |
 |---|---:|---:|---:|---:|---|
-| `10-flex` | 99.29 | **99.29** | 0.71 % | 0.48 | 800×576 |
-| `02-colored-boxes` | 97.07 | **97.07** | 2.93 % | 2.04 | 800×402 |
-| `03-nested-lists` | 96.53 | **96.52** | 3.48 % | 3.94 | 800×400 |
-| `06-simple-table` | 95.15 | **95.15** | 4.85 % | 5.38 | 800×245 |
-| `04-links-and-headings` | 92.24 | **92.24** | 7.76 % | 8.87 | 800×469 |
-| `08-blog-page` | 90.99 | **90.99** | 9.01 % | 10.76 | 800×895 |
-| `01-simple-article` | 89.80 | **89.80** | 10.20 % | 11.90 | 800×326 |
-| `showcase` (complejo) | 25.05 | **87.53** | 12.47 % | 12.41 | 1024×809 |
+| `10-flex` | 99.29 | **96.17** | 3.83 % | 1.58 | 800×574 |
+| `02-colored-boxes` | 97.07 | **96.98** | 3.02 % | 2.11 | 800×402 |
+| `03-nested-lists` | 96.53 | **97.69** | 2.31 % | 1.72 | 800×399 |
+| `06-simple-table` | 95.15 | **95.87** | 4.13 % | 4.35 | 800×245 |
+| `04-links-and-headings` | 92.24 | **93.55** | 6.45 % | 7.01 | 800×468 |
+| `08-blog-page` | 90.99 | **91.37** | 8.63 % | 10.14 | 800×893 |
+| `01-simple-article` | 89.80 | **92.23** | 7.77 % | 8.18 | 800×326 |
+| `showcase` (complejo) | 25.05 | **85.71** | 14.29 % | 14.15 | 1024×807 |
 
-**Media de los 8 fixtures: 93.57** (antes de W4: **85.76**).
-Media sin el fixture complejo: **94.44** (sin cambios).
+**Media de los 8 fixtures: 93.70** (antes de W4: **85.76**; ronda anterior:
+93.57). Media sin el fixture complejo: **94.84**.
 
-`showcase` pasó de **25.05 → 61.69 → 73.26 → 80.14 → 86.23 → 87.53** al integrar:
-`float`/`clear`, `background-image` con resolución relativa a la hoja de estilos
-y `@import`, `var()`, `@media`, `list-style-image`, `<img>` en flujo de bloque,
-`border-collapse`/`border-spacing` y `th` centrado.
+`showcase` pasó de **25.05 → 61.69 → 73.26 → 80.14 → 86.23 → 87.53 → 85.71**
+al integrar `float`/`clear`, `background-image` relativo a la hoja y `@import`,
+`var()`, `@media`, `list-style-image`, `<img>` de bloque,
+`border-collapse`/`border-spacing`, `th` centrado y, en esta ronda, tamaño UA
+de `code`/`pre`/`small`/`big`, `blockquote`, celdas con padding 1 px y
+marcadores anidados.
 
-## Sitios reales (1024 px)
+## Muestra antigua: 3 sitios reales (1024 px)
+
+| Sitio | Antes (W4) | Ahora | Cambiado | Media abs | Tamaño |
+|---|---:|---:|---:|---:|---|
+| `arch_wiki` | 96.79 | **95.22** | 4.78 % | 6.56 | 1024×3543 |
+| `debian_intro` | 87.42 | **87.76** | 12.24 % | 15.86 | 1024×3910 |
+| `curl_se` | 54.24 | **71.14** | 28.86 % | 28.32 | 1024×1202 |
+
+**Media de los 3: 84.71** (antes de W4: **79.48**; ronda anterior: 83.32).
+
+## Muestra nueva (held-out): 20 sitios reales (1024 px)
+
+**Criterio fijado antes de medir** (2026-12-29): todos los `*.html` de
+`tests/fixtures/real-sites/` ordenados alfabéticamente, excluidos los 3 legacy
+(`arch_wiki`, `debian_intro`, `curl_se`), tomando cada 5.º (índices 0, 5, …, 95)
+hasta 20 páginas. Lista y datos en `tools/measure_h5.py` (`EXTENDED_SITES`) y en
+el JSON versionado; se reproduce con `python3 tools/measure_h5.py
+--extended-only`.
 
 | Sitio | Antes | Ahora | Cambiado | Media abs | Tamaño |
 |---|---:|---:|---:|---:|---|
-| `arch_wiki` | 96.79 | **95.62** | 4.38 % | 5.51 | 1024×3447 |
-| `debian_intro` | 87.42 | **83.33** | 16.67 % | 24.12 | 1024×3899 |
-| `curl_se` | 54.24 | **71.00** | 29.00 % | 29.27 | 1024×1207 |
+| `68k_news` | 85.86 | **85.85** | 14.15 % | 17.83 | 1024×6124 |
+| `fedora_docs` | 94.41 | **94.83** | 5.17 % | 7.47 | 1024×301 |
+| `libsdl_org` | 92.46 | **92.46** | 7.54 % | 10.80 | 1024×749 |
+| `nginx_docs` | 93.65 | **93.65** | 6.35 % | 7.47 | 1024×3781 |
+| `openbsd_org` | 92.76 | **93.79** | 6.21 % | 7.87 | 1024×1258 |
+| `postgres_docs` | 92.09 | **92.14** | 7.86 % | 9.64 | 1024×3085 |
+| `rust_async` | 65.63 | **67.95** | 32.05 % | 74.41 | 1024×2077 |
+| `rust_miri` | 72.11 | **71.65** | 28.35 % | 68.11 | 1024×1614 |
+| `rust_std` | 90.19 | **89.63** | 10.37 % | 15.51 | 1024×10846 |
+| `sqlite_atomic` | 78.67 | **78.64** | 21.36 % | 33.05 | 1024×14487 |
+| `sqlite_faq` | 79.85 | **80.80** | 19.20 % | 28.38 | 1024×7123 |
+| `sqlite_locking` | 77.92 | **77.71** | 22.29 % | 33.99 | 1024×5397 |
+| `sqlite_testing` | 79.91 | **79.64** | 20.36 % | 31.25 | 1024×11225 |
+| `torproject` | 90.03 | **90.03** | 9.97 % | 14.55 | 1024×2114 |
+| `wiki_git` | 88.46 | **88.71** | 11.29 % | 14.20 | 1024×12151 |
+| `wiki_jpeg` | 89.52 | **90.21** | 9.79 % | 13.72 | 1024×11466 |
+| `wiki_quic_en` | 82.14 | **82.69** | 17.31 % | 22.73 | 1024×12466 |
+| `wiki_tls` | 76.79 | **77.60** | 22.40 % | 21.83 | 1024×16384 |
+| `wiki_webassembly` | 91.85 | **91.74** | 8.26 % | 10.15 | 1024×4782 |
+| `zig_learn` | 89.21 | **89.28** | 10.72 % | 12.34 | 1024×16384 |
 
-**Media de los 3: 83.32** (antes de W4: **79.48**).
+**Media de los 20: 85.18 → 85.45** (+0.27). **Peor caso: `rust_async`
+65.63 → 67.95** (+2.32; sigue siendo el peor). Suben 10, bajan 7, empatan 3;
+las mejoras se concentran en `rust_async`/`rust_miri` (SVG inline pintado y
+placeholders de imagen rotos con width/height), `openbsd_org`/`sqlite_faq`
+(celdas UA 1 px) y `wiki_git`/`wiki_jpeg`/`wiki_quic_en`/`wiki_tls` (tamaño UA
+de `code`/`pre`/`small`, marcadores y padding de tabla). `rust_miri`,
+`rust_std`, `sqlite_atomic`/`locking`/`testing` y `wiki_webassembly` bajan
+décimas por antialiasing/altura de línea al cambiar el tamaño UA de mono.
+`wiki_tls` y `zig_learn` se recortan a 16384 px por el tope `MAX_PIXELS` del
+canvas (comportamiento aceptado, no un fallo de medición).
 
 ## Estado honesto de la puerta H5
 
 **H5 CERRADO CON RE-ESCOPO (decisión del dueño, 2026-12-24).** La barra
-re-escopada **≥ 93 fixtures / ≥ 83 sitios reales** está alcanzada con la
-medición final **93.57 / 83.32**. La barra original ≥ 97 / ≥ 85 no se alcanza
-por el techo medido del atlas tipográfico (causa #1 abajo); no se publica
-ningún «PASS» de 97/85.
+re-escopada **≥ 93 fixtures / ≥ 83 sitios reales** sigue alcanzada en la
+muestra antigua con la medición final **93.70 / 84.71**. La barra original
+≥ 97 / ≥ 85 no se alcanza por el techo del atlas tipográfico (causa #1). La
+muestra nueva held-out es diagnóstica: media **85.45** y peor caso **67.95**;
+no se declara ninguna puerta sobre ella.
 
 ### Causas restantes (con evidencia)
 
-1. **Rasterizado de texto (impacto global, ~5–10 % en los 7 fixtures simples)**:
-   `tools/gen_font.py` ya genera los atlas a 16 px desde las mismas fuentes que
-   resuelve Chrome en este sistema (Liberation Sans/Serif, Noto Sans Mono), pero
-   el alpha bitmap de FreeType a 16 px es ~13 % más denso y no coincide con el
-   antialiasing vectorial de Skia: las posiciones de tinta divergen progresivamente
-   dentro de cada palabra. No se puede cerrar sin un rasterizador vectorial por
-   tamaño (o por pares de adelantos con subpíxeles), fuera del veto de
-   dependencias de `AGENTS.md`.
-2. **Alineación fina de `curl_se` (71.00)**: tras cerrar `<details>` colapsado
-   (WHATWG HTML §4.11.1) y `@media (prefers-color-scheme: dark)` (Chrome headless
-   usa esquema claro), la estructura de dos columnas y la tabla ya coinciden;
-   queda el ajuste de filas/palabras (~29 % de píxeles) dominado por la causa #1
-   y por el triángulo de `<summary>`, aún no pintado.
-3. **Deriva vertical residual en `showcase` (~4 px al pie)**: tras corregir
-   `border-spacing`, patrón, `list-style-image` y `<img>` de bloque, el texto
-   escalado desde 16 px a 13/18/20/30 px acumula una pequeña diferencia de altura de
-   línea; es la misma causa #1.
+1. **Rasterizado de texto (impacto global, ~5–10 % en fixtures simples)**:
+   `tools/gen_font.py` genera atlas a 16 px desde Liberation Sans/Serif y Noto
+   Sans Mono, pero el alpha bitmap de FreeType a 16 px difiere del
+   antialiasing vectorial de Skia; las posiciones de tinta divergen dentro de
+   cada palabra. Se mitiga con fuentes vectoriales (`font_vector_*.blood`),
+   pero el atlas de 16 px sigue siendo el camino por defecto y los tamaños
+   intermedios escalan con redondeos propios.
+2. **SVG e imágenes rotas (`rust_async` 67.95, `rust_miri` 71.65)**: el CLI
+   pinta SVG inline (`paint_inline_svgs`), pero el layout de `<svg>` no reserva
+   caja de flujo (se revirtió el atom experimental que empeoraba la altura) y
+   las imágenes remotas/rotas sin dimensiones explícitas siguen sin caja.
+3. **Tablas wiki y `var(--…)`**: `rowspan`/`colspan` parciales, `@media` y
+   line-height fraccionario acumulan deriva vertical en `wiki_quic_en` (82.69),
+   `wiki_tls` (77.60) y `sqlite_*` (77–81).
+4. **Efectos CSS parciales**: `transform` 2D, `box-shadow` (primera capa),
+   `border-radius` por esquina, gradientes lineales y parseo de
+   `transition`/`animation`/`@keyframes` están cableados; radial/conic,
+   `transform-origin` distinto del centro, múltiples sombras, `inset` y
+   animaciones en tiempo real no se pintan todavía.
+
+### Ya cerrado en esta ronda (2026-12-29)
+
+- Sandbox headless: allowlist seccomp incluye `getcwd`/`readlink` (SIGSYS).
+- PNG de páginas altas: el alto usado al codificar es el del canvas ya
+  recortado por `safe_canvas_dims`.
+- CLI headless pinta SVG inline (`agent_outputs.blood`).
+- Placeholder de `<img>` rota con `width`/`height` explícitos (borde 1 px
+  `#c0c0c0` + icono + alt), padding UA de `td`/`th` a 1 px, marcadores
+  `disc → circle → square` por anidamiento y `list-style-type`, tamaños UA de
+  `code`/`kbd`/`samp`/`tt`/`pre` (13 px), `small` (13.33 px), `big` (19.2 px) y
+  márgenes de `blockquote`/`pre`.
+- Efectos: `transform` 2D (matriz + composición offscreen), `box-shadow`,
+  `border-radius` por esquina, gradientes lineales (ya existentes) y parseo de
+  duraciones/`@keyframes`.
+- Fuentes: WOFF2 con tablas sin transformar (Brotli de primera parte) y
+  OTF-CFF/Type2 con aplanado de cúbicas; tablas transformadas de WOFF2 se
+  rechazan de forma segura.
 
 ### Ya cerrado en W7 (no vuelve a aparecer como hueco)
 
@@ -80,18 +153,20 @@ ningún «PASS» de 97/85.
 ## Reproducir con el script versionado
 
 ```bash
-python3 tools/measure_h5.py                       # fixtures + sitios reales
+python3 tools/measure_h5.py                       # fixtures + 3 sitios legacy
 python3 tools/measure_h5.py --fixtures-only       # solo los 8 fixtures
-python3 tools/measure_h5.py --sites-only          # solo los 3 sitios reales
+python3 tools/measure_h5.py --sites-only          # solo los 3 sitios legacy
+python3 tools/measure_h5.py --extended-only       # solo los 20 sitios held-out
 python3 tools/measure_h5.py --out /tmp/measure-h5 --json report.json
 ```
 
 Campos de salida por entrada: `changed_pct`, `changed_pixels`, `mean_abs_diff`,
 `size`, `threshold`, `parity` (= `100 - changed_pct`). Agregados:
-`aggregates.fixtures.mean_parity` y `aggregates.sites.mean_parity`
-(medición válida actual: **93.57** y **83.32**). El comando sale con código 0
-si se produce una medición válida y con código distinto de 0 (con error claro)
-si falta el binario de Cruor, Chrome o algún fichero de entrada.
+`aggregates.fixtures.mean_parity`, `aggregates.sites.mean_parity` y
+`aggregates.extended_sites.mean_parity` (medición final: **93.70**, **84.71** y
+**85.45**). El comando sale con código 0 si se produce una medición válida y con
+código distinto de 0 (con error claro) si falta el binario de Cruor, Chrome o
+algún fichero de entrada.
 
 ## Reproducir
 
