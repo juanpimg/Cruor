@@ -1,0 +1,89 @@
+namespace js
+
+// Destructuring pattern helpers: bound names and recursive binding.
+
+pub fn pattern_names(p: Pattern) -> Vec<str> {
+    let out: Vec<str> = []
+    match p {
+        .Name(n) => if n != "" { out.push(n.clone()) },
+        .Default(inner, _) => for n in pattern_names(inner) { out.push(n.clone()) },
+        .Array(items, _) => for it in items { for n in pattern_names(it) { out.push(n.clone()) } },
+        .Object(entries, rest) => {
+            for pair in entries { for n in pattern_names(pair.1) { out.push(n.clone()) } }
+            match rest {
+                .Some(r) => if r != "" { out.push(r.clone()) },
+                .None => {},
+            }
+        },
+    }
+    out
+}
+
+fn Interp.pattern_define(mut ix: Interp, name: str, move v: Value, lexical: bool, is_const: bool) {
+    if name == "" { return }
+    if is_const {
+        ix.define_const(name, v)
+    } else if lexical {
+        ix.define(name, v)
+    } else {
+        ix.declare_var(name, v)
+    }
+}
+
+pub fn Interp.bind_pattern(mut ix: Interp, move p: Pattern, move v: Value, lexical: bool, is_const: bool) -> () fails { JsError } {
+    match p {
+        .Name(n) => ix.pattern_define(n.clone(), v.clone(), lexical, is_const),
+        .Default(inner, def) => {
+            if v is .Undefined {
+                let dv = ix.eval(def)?
+                ix.bind_pattern(inner, dv, lexical, is_const)?
+            } else {
+                ix.bind_pattern(inner, v, lexical, is_const)?
+            }
+        },
+        .Array(items, rest_last) => {
+            let vals = ix.iter_values_checked(v)?
+            for i in 0..items.len() {
+                let is_rest = rest_last && i + 1 == items.len()
+                if is_rest {
+                    let restv: Vec<Value> = []
+                    let j = i
+                    while j < vals.len() {
+                        restv.push(vals[j].clone())
+                        j += 1
+                    }
+                    let arr = ix.alloc_array(restv)
+                    ix.bind_pattern(items[i].clone(), Value.Obj(arr), lexical, is_const)?
+                } else {
+                    let item = if i < vals.len() { vals[i].clone() } else { Value.Undefined }
+                    ix.bind_pattern(items[i].clone(), item, lexical, is_const)?
+                }
+            }
+        },
+        .Object(entries, rest) => {
+            for pair in entries.clone() {
+                let item = ix.get_member(v.clone(), Value.Str(pair.0.clone()))?
+                ix.bind_pattern(pair.1.clone(), item, lexical, is_const)?
+            }
+            match rest {
+                .Some(r) => {
+                    let h = ix.alloc_object(Option.Some(OBJECT_PROTO))
+                    let keys = ix.iter_keys(v.clone())
+                    for k in keys {
+                        let ks = ix.key_of(k.clone())
+                        let taken = false
+                        for pair in entries.clone() {
+                            if pair.0 == ks { taken = true }
+                        }
+                        if !taken {
+                            let item = ix.get_member(v.clone(), k)?
+                            ix.define_data(h, ks, item)
+                        }
+                    }
+                    ix.pattern_define(r, Value.Obj(h), lexical, is_const)
+                },
+                .None => {},
+            }
+        },
+    }
+}

@@ -58,7 +58,17 @@ pub fn parse_error(source: str) -> Option<str> {
 
 fn Parser.fail(mut p: Parser, msg: str) {
     if p.error is .None {
-        p.error = Option.Some(msg.clone())
+        let ctx = ""
+        let a = if p.pos > 2u64 { p.pos - 2u64 } else { 0u64 }
+        let b = if p.pos + 2u64 < p.tokens.len() { p.pos + 2u64 } else { p.tokens.len() - 1u64 }
+        let i = a
+        while i <= b && i < p.tokens.len() {
+            if i == p.pos { ctx.push(">>") }
+            ctx.push(p.tokens[i].text.clone())
+            ctx.push(" ")
+            i += 1u64
+        }
+        p.error = Option.Some("${msg.clone()} [near: ${ctx.trim()}]")
     }
 }
 
@@ -132,6 +142,12 @@ fn Parser.parse_statement(mut p: Parser) -> Stmt {
     }
     if p.kind() == .Ident {
         let word = p.text()
+        if p.peek_kind(1) == .Colon {
+            p.pos += 2
+            let inner: Vec<Stmt> = []
+            inner.push(p.parse_statement())
+            return Stmt.Label(word, inner)
+        }
         if word == "var" || word == "let" || word == "const" {
             let s = p.parse_var_stmt()
             p.finish()
@@ -182,12 +198,24 @@ fn Parser.parse_statement(mut p: Parser) -> Stmt {
         }
         if word == "break" {
             p.pos += 1
+            let label = ""
+            if p.kind() == .Ident {
+                label = p.text()
+                p.pos += 1
+            }
             p.finish()
+            if label != "" { return Stmt.BreakLabel(label) }
             return Stmt.Break
         }
         if word == "continue" {
             p.pos += 1
+            let label = ""
+            if p.kind() == .Ident {
+                label = p.text()
+                p.pos += 1
+            }
             p.finish()
+            if label != "" { return Stmt.ContinueLabel(label) }
             return Stmt.Continue
         }
     }
@@ -227,30 +255,16 @@ fn Parser.parse_var_stmt(mut p: Parser) -> Stmt {
 // One binding in a var/let/const statement: a simple name or a pattern.
 fn Parser.parse_declarator(mut p: Parser, lexical: bool, is_const: bool) -> Stmt {
     if p.check(.LBracket) || p.check(.LBrace) {
-        let from_object = p.check(.LBrace)
-        let (names, rest) = p.parse_pattern()
+        let pat = p.parse_pattern()
         let init: Option<Expr> = if p.eat(.Assign) {
             Option.Some(p.parse_assignment())
         } else {
             Option.None
         }
-        if is_const {
-            // Audit R2 #26: const destructuring needs TDZ and const bindings;
-            // ast.blood is frozen so encode it via the AST extension.
-            let value: Expr = match init {
-                .Some(e) => e,
-                .None => {
-                    p.fail("Missing initializer in const declaration")
-                    Expr.Undefined
-                },
-            }
-            let name_exprs: Vec<Expr> = []
-            for n in names {
-                name_exprs.push(Expr.Str(n.clone()))
-            }
-            return Stmt.ExprStmt(js.make_const_destructure(move name_exprs, value, from_object, rest))
+        if is_const && init is .None {
+            p.fail("Missing initializer in const declaration")
         }
-        return Stmt.Destructure { names, init, from_object, lexical, rest }
+        return Stmt.DestructurePattern(pat, init, lexical, is_const)
     }
     let name = p.text()
     p.expect(.Ident)
@@ -272,37 +286,6 @@ fn Parser.parse_declarator(mut p: Parser, lexical: bool, is_const: bool) -> Stmt
         return Stmt.ExprStmt(make_const_decl(name, value))
     }
     Stmt.Var(name, init, lexical)
-}
-
-// Scan an array or object binding pattern, returning the bound names and
-// whether a `...rest` element was seen. Default values and nested patterns are
-// skipped token by token (only simple names are supported downstream).
-fn Parser.parse_pattern(mut p: Parser) -> (Vec<str>, bool) {
-    let from_object = p.check(.LBrace)
-    p.pos += 1
-    let close = if from_object { TokenKind.RBrace } else { TokenKind.RBracket }
-    let names: Vec<str> = []
-    let rest = false
-    let rest_pending = false
-    while !p.check(close) && !p.at_end() {
-        if p.check(.Dot) && p.peek_kind(1) == .Dot && p.peek_kind(2) == .Dot {
-            p.pos += 3
-            rest_pending = true
-        } else if p.kind() == .Ident {
-            names.push(p.text())
-            p.pos += 1
-            if rest_pending {
-                rest = true
-                rest_pending = false
-            }
-        } else if p.eat(.Comma) {
-            rest_pending = false
-        } else {
-            p.pos += 1
-        }
-    }
-    p.expect(close)
-    (names, rest)
 }
 
 fn Parser.parse_if(mut p: Parser) -> Stmt {

@@ -33,6 +33,8 @@ fn sig_kind_code(k: AsyncSignalKind) -> u8 {
         .Break => 2,
         .Continue => 3,
         .Throw => 4,
+        .BreakLabel => 5,
+        .ContinueLabel => 6,
     }
 }
 
@@ -42,6 +44,8 @@ fn pending_signal(cont: AsyncCont) -> AsyncSignal {
         2 => AsyncSignal { kind: .Break, value: Value.Undefined },
         3 => AsyncSignal { kind: .Continue, value: Value.Undefined },
         4 => AsyncSignal { kind: .Throw, value: cont.pending_value.clone() },
+        5 => AsyncSignal { kind: .BreakLabel, value: cont.pending_value.clone() },
+        6 => AsyncSignal { kind: .ContinueLabel, value: cont.pending_value.clone() },
         _ => signal_normal(Value.Undefined),
     }
 }
@@ -58,6 +62,7 @@ fn for_init_lexical(init: Option<Stmt>) -> bool {
         .Some(s) => match s {
             .Var(_, _, lexical) => lexical,
             .Destructure { names: _, init: _, from_object: _, lexical, rest: _ } => lexical,
+            .DestructurePattern(_, _, lexical, _) => lexical,
             _ => false,
         },
         .None => false,
@@ -166,11 +171,29 @@ pub fn Interp.async_step_stmt(mut ix: Interp, move cont: AsyncCont, move s: Stmt
             ix.stmt_bind_destructure(names, pair.0.pending_value.clone(), from_object, lexical, rest)?
             return AsyncAction.Complete(signal_normal(Value.Undefined))
         },
+        .DestructurePattern(pat, init, lexical, is_const) => {
+            if cont.stage == 0 {
+                match init {
+                    .Some(e) => return ix.expr_start_child(cont, e),
+                    .None => {
+                        ix.bind_pattern(pat, Value.Undefined, lexical, is_const)?
+                        return AsyncAction.Complete(signal_normal(Value.Undefined))
+                    },
+                }
+            }
+            let pair = expr_take_child(cont, has_child, child.clone())
+            if !pair.1 { return AsyncAction.Complete(child.clone()) }
+            ix.bind_pattern(pat, pair.0.pending_value.clone(), lexical, is_const)?
+            return AsyncAction.Complete(signal_normal(Value.Undefined))
+        },
         .While(cond, body) => {
             if cont.stage == 0 {
                 let c = cont
                 c.stage = 1
-                return AsyncAction.Push(c, new_cont(AsyncContKind.While(cond, body)))
+                let mut_ch = new_cont(AsyncContKind.While(cond, body))
+                mut_ch.label = ix.pending_label.clone()
+                ix.pending_label = ""
+                return AsyncAction.Push(c, mut_ch)
             }
             return AsyncAction.Complete(child.clone())
         },
@@ -178,7 +201,10 @@ pub fn Interp.async_step_stmt(mut ix: Interp, move cont: AsyncCont, move s: Stmt
             if cont.stage == 0 {
                 let c = cont
                 c.stage = 1
-                return AsyncAction.Push(c, new_cont(AsyncContKind.DoWhile(body, cond)))
+                let mut_ch = new_cont(AsyncContKind.DoWhile(body, cond))
+                mut_ch.label = ix.pending_label.clone()
+                ix.pending_label = ""
+                return AsyncAction.Push(c, mut_ch)
             }
             return AsyncAction.Complete(child.clone())
         },
@@ -186,7 +212,10 @@ pub fn Interp.async_step_stmt(mut ix: Interp, move cont: AsyncCont, move s: Stmt
             if cont.stage == 0 {
                 let c = cont
                 c.stage = 1
-                return AsyncAction.Push(c, new_cont(AsyncContKind.For(init, cond, step, body)))
+                let mut_ch = new_cont(AsyncContKind.For(init, cond, step, body))
+                mut_ch.label = ix.pending_label.clone()
+                ix.pending_label = ""
+                return AsyncAction.Push(c, mut_ch)
             }
             return AsyncAction.Complete(child.clone())
         },
@@ -194,7 +223,10 @@ pub fn Interp.async_step_stmt(mut ix: Interp, move cont: AsyncCont, move s: Stmt
             if cont.stage == 0 {
                 let c = cont
                 c.stage = 1
-                return AsyncAction.Push(c, new_cont(AsyncContKind.ForIn(name, iterable, is_of, declare, lexical, body)))
+                let mut_ch = new_cont(AsyncContKind.ForIn(name, iterable, is_of, declare, lexical, body))
+                mut_ch.label = ix.pending_label.clone()
+                ix.pending_label = ""
+                return AsyncAction.Push(c, mut_ch)
             }
             return AsyncAction.Complete(child.clone())
         },
@@ -216,6 +248,25 @@ pub fn Interp.async_step_stmt(mut ix: Interp, move cont: AsyncCont, move s: Stmt
         },
         .Break => return AsyncAction.Complete(AsyncSignal { kind: .Break, value: Value.Undefined }),
         .Continue => return AsyncAction.Complete(AsyncSignal { kind: .Continue, value: Value.Undefined }),
+        .BreakLabel(l) => return AsyncAction.Complete(AsyncSignal { kind: .BreakLabel, value: Value.Str(l) }),
+        .ContinueLabel(l) => return AsyncAction.Complete(AsyncSignal { kind: .ContinueLabel, value: Value.Str(l) }),
+        .Label(name, inner) => {
+            if cont.stage == 0 {
+                let c = cont
+                c.stage = 1
+                let is_loop = inner.len() == 1u64 && match inner[0] {
+                    .While(_, _) | .DoWhile(_, _) | .For { .. } | .ForIn { .. } => true,
+                    _ => false,
+                }
+                if is_loop { ix.pending_label = name.clone() }
+                return AsyncAction.Push(c, new_cont(AsyncContKind.Block(inner, true)))
+            }
+            if child.kind == .BreakLabel {
+                let lbl = ix.to_js_string(child.value.clone())
+                if lbl == name { return AsyncAction.Complete(signal_normal(Value.Undefined)) }
+            }
+            return AsyncAction.Complete(child.clone())
+        },
         .Empty => return AsyncAction.Complete(signal_normal(Value.Undefined)),
         other => {
             let sig = ix.async_sync_exec(other)
