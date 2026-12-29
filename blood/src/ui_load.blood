@@ -20,6 +20,8 @@ struct Loaded {
     hit_boxes: Vec<HitBox> = [],
     /// Live isolated renderer child for this document (only with --isolated).
     iso: Option<IsolationSession> = .None,
+    /// True when this Loaded is a network/TLS error page.
+    error: bool = false,
 }
 /// Loads a local document by path; remote navigation goes through
 /// `load_target_cached` so it can use the HTTP cache and cookie jar.
@@ -52,6 +54,34 @@ fn load_target(target: str) -> Loaded needs { std.sys.Fs, std.sys.Clock } {
         hit_boxes: rendered.hit_boxes,
     }
 }
+fn net_error_loaded(url: str, base: str, status: str, width: u64) -> Loaded {
+    let r = net_error_rendered(status.clone(), width)
+    Loaded {
+        url: url.clone(), base: base.clone(), status: status.clone(),
+        title: r.title.clone(), scripted: false, width: r.width, height: r.height,
+        pixels: r.pixels, links: r.links, script_host: Option.None,
+        controls: r.controls, hit_boxes: r.hit_boxes, iso: Option.None, error: true,
+    }
+}
+
+fn download_loaded(page: FetchedPage, final_url: str, width: u64, dl_dir: str) -> Option<Loaded> needs { std.sys.Fs } {
+    if !download_should_save(page.content_type.clone(), page.content_disposition.clone()) { return Option.None }
+    let bytes = if page.raw_body.len() > 0u64 { page.raw_body.clone() } else { std.bytes.of_str(page.html.clone()) }
+    let name = download_filename(page.content_disposition.clone(), final_url.clone())
+    match download_write_atomic(dl_dir, name, bytes) {
+        Option.Some(path) => {
+            let r = download_info_rendered(path.clone(), width)
+            Option.Some(Loaded {
+                url: final_url.clone(), base: final_url.clone(), status: "downloaded ${path}".clone(),
+                title: r.title.clone(), scripted: false, width: r.width, height: r.height,
+                pixels: r.pixels, links: r.links, script_host: Option.None,
+                controls: r.controls, hit_boxes: r.hit_boxes, iso: Option.None, error: false,
+            })
+        },
+        Option.None => Option.None,
+    }
+}
+
 /// Loads `target` with the shell's HTTP cache and cookie jar, returning the
 /// updated state alongside the painted document.
 ///
@@ -60,6 +90,10 @@ fn load_target(target: str) -> Loaded needs { std.sys.Fs, std.sys.Clock } {
 /// materialized (WS-3.2 #9). `State.url` keeps the final URL for link and
 /// cookie resolution; `State.doc_url` keeps the materialized base for rendering.
 pub fn load_target_cached_policy(mut s: State, target: str, allow_private: bool, allowed_origins: Vec<str>) -> (State, Loaded) needs { std.sys.Fs, http.Client, std.sys.Clock } {
+    load_target_cached_policy_dl(mut s, target, allow_private, allowed_origins, "Downloads".clone())
+}
+
+pub fn load_target_cached_policy_dl(mut s: State, target: str, allow_private: bool, allowed_origins: Vec<str>, dl_dir: str) -> (State, Loaded) needs { std.sys.Fs, http.Client, std.sys.Clock } {
     let width: u64 = if s.view_w > 0 { s.view_w } else { 1000 }
     let local_exists: bool = try { std.sys.Fs.exists(target.trim().clone())? } catch { std.sys.IoError { .. } => false }
     let target = normalize_user_url(target, local_exists)
@@ -81,14 +115,11 @@ pub fn load_target_cached_policy(mut s: State, target: str, allow_private: bool,
     s.jar = next_jar
     disk_persist_state(s.clone())
     if page.error.len() > 0 {
-        return (s.clone(), Loaded {
-            url: final_url.clone(),
-            base: final_url.clone(),
-            status: page.error.clone(),
-            title: "Cruor".clone(),
-            scripted: false,
-            width: 0, height: 0, pixels: [], links: [], script_host: .None,
-        })
+        return (s.clone(), net_error_loaded(final_url.clone(), final_url.clone(), page.error.clone(), width))
+    }
+    match download_loaded(page.clone(), final_url.clone(), width, dl_dir) {
+        Option.Some(dl) => return (s.clone(), dl),
+        Option.None => {},
     }
     let base_dir = materialize_base_dir(final_url.clone())
     let d = parse(page.html.clone())
@@ -165,7 +196,7 @@ fn iso_build_loaded(url: str, base: str, http_status: u64, move il: IsoLoaded) -
 
 /// Loads `target` in the isolated child renderer (--isolated): the parent
 /// keeps network/cookies/cache/disk, the child does parse/style/JS/layout/paint.
-pub fn load_target_cached_isolated(mut s: State, target: str, allow_private: bool, allowed_origins: Vec<str>) -> (State, Loaded) needs { std.sys.Fs, http.Client, std.sys.Clock, WorkerProcess } {
+pub fn load_target_cached_isolated(mut s: State, target: str, allow_private: bool, allowed_origins: Vec<str>, dl_dir: str) -> (State, Loaded) needs { std.sys.Fs, http.Client, std.sys.Clock, WorkerProcess } {
     let width: u64 = if s.view_w > 0 { s.view_w } else { 1000 }
     let local_exists: bool = try { std.sys.Fs.exists(target.trim().clone())? } catch { std.sys.IoError { .. } => false }
     let target = normalize_user_url(target, local_exists)
@@ -213,11 +244,11 @@ pub fn load_target_cached_isolated(mut s: State, target: str, allow_private: boo
     s.jar = next_jar
     disk_persist_state(s.clone())
     if page.error.len() > 0 {
-        return (s.clone(), Loaded {
-            url: final_url.clone(), base: final_url.clone(), status: page.error.clone(),
-            title: "Cruor".clone(), scripted: false, width: 0, height: 0, pixels: [],
-            links: [], script_host: .None, iso: .None,
-        })
+        return (s.clone(), net_error_loaded(final_url.clone(), final_url.clone(), page.error.clone(), width))
+    }
+    match download_loaded(page.clone(), final_url.clone(), width, dl_dir) {
+        Option.Some(dl) => return (s.clone(), dl),
+        Option.None => {},
     }
     let base_dir = materialize_base_dir(final_url.clone())
     let session = match iso_session_spawn(allow_private, allowed_origins.clone()) {
@@ -238,9 +269,10 @@ pub fn load_target_cached_isolated(mut s: State, target: str, allow_private: boo
 fn load_target_cached(mut s: State, target: str) -> (State, Loaded) needs { std.sys.Fs, http.Client, std.sys.Clock, std.sys.Env, WorkerProcess } {
     let allow_private = agent_args_allow_private(std.os.args())
     let allowed_origins = agent_collect_allowed_origins(std.os.args())
+    let dl_dir = downloads_dir_from_home(std.sys.Env.var("HOME") ?? "")
     if nav_has_arg(std.os.args(), "--isolated") {
-        return load_target_cached_isolated(mut s, target, allow_private, allowed_origins)
+        return load_target_cached_isolated(mut s, target, allow_private, allowed_origins, dl_dir)
     }
-    load_target_cached_policy(mut s, target, allow_private, allowed_origins)
+    load_target_cached_policy_dl(mut s, target, allow_private, allowed_origins, dl_dir)
 }
 
