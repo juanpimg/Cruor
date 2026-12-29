@@ -1,9 +1,6 @@
 namespace js
 
-// Promises: a microtask queue drained when the script finishes, with
-// resolve/reject/then/catch/finally and the Promise constructor plus
-// all/race. There are no timers, so callbacks run in FIFO order right after
-// the script, never mid-statement.
+// Promises: microtask queue drained after the script; resolve/reject/then/catch/finally, constructor, all/race.
 
 pub struct PromiseReaction {
     pub on_ok: Value,
@@ -61,16 +58,9 @@ fn Interp.promise_settle(mut ix: Interp, h: u64, state: u64, value: Value) {
     ix.heap[h].promise_value = value.clone()
     let reactions = ix.heap[h].promise_reactions.clone()
     if state == PROMISE_REJECTED {
-        // ECMA-262 §27.2.1.7 / HTML §8.1.6.2: a rejection with no attached
-        // error handler (or finally callback) is a candidate unhandled
-        // rejection at the next microtask checkpoint.
-        let has_handler: bool = false
-        for r in reactions {
-            if ix.is_callable(r.on_err.clone()) || ix.is_callable(r.finally_cb.clone()) {
-                has_handler = true
-            }
-        }
-        if !has_handler {
+        // ECMA-262 §27.2.5.4 / §27.2.1.7: any attached reaction marks the
+        // promise handled; the derived child is tracked separately on rejection.
+        if reactions.len() == 0u64 {
             ix.promise_track_rejection(h, value.clone())
         }
     }
@@ -107,6 +97,9 @@ fn Interp.promise_resolve(mut ix: Interp, h: u64, value: Value) {
                 ix.promise_settle(h, PROMISE_REJECTED, err)
                 return
             }
+            // Adoption performs then on the parent promise, so it is handled;
+            // a rejection is forwarded to h and tracked there.
+            let _ = ix.promise_handle_rejection(ph)
             let state = ix.heap[ph].promise_state
             if state == PROMISE_PENDING {
                 ix.heap[ph].promise_reactions.push(PromiseReaction { on_ok: Value.Undefined, on_err: Value.Undefined, child: h, finally_cb: Value.Undefined })
@@ -127,11 +120,9 @@ fn Interp.promise_then(mut ix: Interp, this_v: Value, args: Vec<Value>) -> Value
     let r = PromiseReaction { on_ok: arg(args, 0), on_err: arg(args, 1), child, finally_cb: Value.Undefined }
     let state = ix.heap[ph].promise_state
     ix.heap[ph].promise_reactions.push(r.clone())
-    if ix.is_callable(r.on_err.clone()) {
-        // HTML §8.1.6.2: attaching a rejection handler marks the rejection
-        // handled, even after the microtask checkpoint already reported it.
-        let _ = ix.promise_handle_rejection(ph)
-    }
+    // ECMA-262 §27.2.5.4 PerformPromiseThen: attaching any reaction sets
+    // [[PromiseIsHandled]]; the derived child is tracked on its own rejection.
+    let _ = ix.promise_handle_rejection(ph)
     if state != PROMISE_PENDING {
         ix.enqueue_reaction(r, state, ix.heap[ph].promise_value.clone())
     }
@@ -154,9 +145,8 @@ fn Interp.promise_finally(mut ix: Interp, this_v: Value, args: Vec<Value>) -> Va
     let r = PromiseReaction { on_ok: Value.Undefined, on_err: Value.Undefined, child, finally_cb: arg(args, 0) }
     let state = ix.heap[ph].promise_state
     ix.heap[ph].promise_reactions.push(r.clone())
-    if ix.is_callable(r.finally_cb.clone()) {
-        let _ = ix.promise_handle_rejection(ph)
-    }
+    // PerformPromiseThen marks the parent handled even without a callback.
+    let _ = ix.promise_handle_rejection(ph)
     if state != PROMISE_PENDING {
         ix.enqueue_reaction(r, state, ix.heap[ph].promise_value.clone())
     }
@@ -255,6 +245,7 @@ fn Interp.promise_all(mut ix: Interp, args: Vec<Value>) -> Value {
         let v = items[i].clone()
         match ix.is_promise(v.clone()) {
             .Some(ph) => {
+                let _ = ix.promise_handle_rejection(ph)
                 let state = ix.heap[ph].promise_state
                 if state == PROMISE_REJECTED {
                     ix.promise_settle(result, PROMISE_REJECTED, ix.heap[ph].promise_value.clone())
@@ -281,6 +272,7 @@ fn Interp.promise_race(mut ix: Interp, args: Vec<Value>) -> Value {
         let v = items[i].clone()
         match ix.is_promise(v.clone()) {
             .Some(ph) => {
+                let _ = ix.promise_handle_rejection(ph)
                 let ok = ix.make_promise_cb(ACT_RESOLVE, Option.Some(result), 0, 0)
                 let err = ix.make_promise_cb(ACT_REJECT, Option.Some(result), 0, 0)
                 let dummy = ix.alloc_promise()
@@ -363,14 +355,22 @@ fn Interp.run_job(mut ix: Interp, job: Microtask) {
     }
 }
 
-// Run queued microtasks until the queue is empty; jobs enqueued by a callback
-// run after the ones already queued (breadth first).
+// Drop the drained prefix, keeping pending jobs in FIFO order.
+fn Interp.compact_jobs(mut ix: Interp) {
+    if ix.job_head == 0u64 { return }
+    let kept: Vec<Microtask> = []; let i = ix.job_head
+    while i < ix.jobs.len() { kept.push(ix.jobs[i].clone()); i += 1 }
+    ix.jobs = kept; ix.job_head = 0
+}
+
+// Run queued microtasks until empty; enqueued jobs run after existing ones.
 pub fn Interp.drain_jobs(mut ix: Interp) {
     while ix.job_head < ix.jobs.len() {
         let job = ix.jobs[ix.job_head].clone()
         ix.job_head += 1
         ix.run_job(job)
     }
+    ix.compact_jobs()
 }
 
 // W18 / P3.3b: budgeted drain so a host can run a bounded number of
@@ -383,6 +383,7 @@ pub fn Interp.drain_jobs_budget(mut ix: Interp, budget: u64) -> u64 {
         ix.run_job(job)
         drained += 1
     }
+    ix.compact_jobs()
     drained
 }
 
