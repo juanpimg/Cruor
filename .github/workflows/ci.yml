@@ -4,7 +4,7 @@ name: CI
 # Job ids `gates` and `blood` are the required check names; keep them stable.
 on:
   push:
-    branches: [main]
+    branches: [main, next, "phase3/**", "phase4/**"]
   pull_request:
     branches: [main]
   workflow_dispatch:
@@ -12,13 +12,16 @@ on:
 permissions:
   contents: read
 
-# A new push to a PR cancels its previous run; runs on main are never cancelled.
+# A newer run of the same branch or PR cancels the previous one. The event is part
+# of the group so a PR run never cancels the push run of its branch.
 concurrency:
-  group: ci-${{ github.event.pull_request.number || github.sha }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+  group: ci-${{ github.event_name }}-${{ github.ref }}
+  cancel-in-progress: true
 
 jobs:
   gates:
+    name: ${{ github.event_name == 'pull_request' && github.head_ref == 'next' && github.event.pull_request.head.repo.full_name == github.repository && 'gates (run by push)' || 'gates' }}
+    if: ${{ !(github.event_name == 'pull_request' && github.head_ref == 'next' && github.event.pull_request.head.repo.full_name == github.repository) }}
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     steps:
@@ -35,6 +38,8 @@ jobs:
         run: python3 -m unittest tools.test_check_arch
 
   blood:
+    name: ${{ github.event_name == 'pull_request' && github.head_ref == 'next' && github.event.pull_request.head.repo.full_name == github.repository && 'blood (run by push)' || 'blood' }}
+    if: ${{ !(github.event_name == 'pull_request' && github.head_ref == 'next' && github.event.pull_request.head.repo.full_name == github.repository) }}
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     env:
@@ -75,22 +80,45 @@ jobs:
           /usr/bin/clang-19 --version | head -1
           blood --version
       - name: Fetch official Blood packages
+        id: fetch
         run: |
+          mkdir -p "$RUNNER_TEMP/ci-logs"
           cd blood
           blood pkg fetch
       - name: Typecheck and ownership-check Blood
+        shell: bash # pipefail: tee must not hide the exit code
         run: |
           cd blood
-          tools/blood1 check
+          tools/blood1 check 2>&1 | tee "$RUNNER_TEMP/ci-logs/check.log"
       - name: Run Blood tests
+        if: ${{ !cancelled() && steps.fetch.outcome == 'success' }}
         timeout-minutes: 30
+        shell: bash # pipefail: tee must not hide the exit code
         run: |
           cd blood
-          tools/blood1 test
+          tools/blood1 test 2>&1 | tee "$RUNNER_TEMP/ci-logs/test.log"
       - name: Build Blood binary
+        id: build
+        if: ${{ !cancelled() && steps.fetch.outcome == 'success' }}
+        shell: bash # pipefail: tee must not hide the exit code
         run: |
           cd blood
-          tools/blood1 build -o out
+          tools/blood1 build -o out 2>&1 | tee "$RUNNER_TEMP/ci-logs/build.log"
+      - name: Upload check, test and build logs
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: ci-logs
+          path: ${{ runner.temp }}/ci-logs/
+          retention-days: 5
+      - name: Upload binary
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: cruor-binary
+          path: blood/out
+          retention-days: 5
+          if-no-files-found: error
       # The renderer sandbox fails closed without Landlock ABI 4+. Only on such a
       # kernel is the probe skipped, with a warning.
       - name: Detect Landlock
