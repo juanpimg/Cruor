@@ -304,15 +304,31 @@ WebSocket.prototype._emit = function (type, ev) {
     for (var j = 0; j < copy.length; j++) { copy[j].call(this, ev); }
   }
 };
+// RFC 6455 §7.4.1: only 1000 and 3000-4999 are valid application close codes.
+function __cruor_ws_valid_code(code) {
+  // RFC 6455 §7.4.1/§7.4.2: 1000-1003, 1007-1011, 3000-4999.
+  return (code >= 1000 && code <= 1003) || (code >= 1007 && code <= 1011) || (code >= 3000 && code <= 4999);
+}
 WebSocket.prototype.send = function (data) {
   if (this.readyState !== 1) { throw new Error('WebSocket is not open'); }
-  __cruor_pending_ws_sends.push({ id: this._id, data: String(data) });
+  var isText = typeof data === 'string';
+  var payload = isText ? String(data) : [];
+  if (!isText && data && typeof data.length === 'number') {
+    for (var i = 0; i < data.length; i++) { payload.push(Number(data[i]) & 255); }
+  } else if (!isText) {
+    payload = String(data); isText = true;
+  }
+  __cruor_pending_ws_sends.push({ id: this._id, isText: isText, data: payload });
+  this.bufferedAmount += isText ? payload.length : payload.length;
 };
 WebSocket.prototype.close = function (code, reason) {
   if (this.readyState === 2 || this.readyState === 3) { return; }
+  var c = code === undefined ? 1000 : Number(code);
+  if (!__cruor_ws_valid_code(c)) { throw new Error('InvalidAccessError: invalid close code'); }
+  var r = String(reason === undefined ? '' : reason);
+  if (r.length > 123) { throw new Error('SyntaxError: close reason too long'); }
   this.readyState = 2;
-  __cruor_pending_ws_sends.push({ id: this._id, close: true, code: code === undefined ? 1000 : Number(code), reason: String(reason === undefined ? '' : reason) });
-  __cruor_websocket_close(this._id, code === undefined ? 1000 : Number(code), String(reason === undefined ? '' : reason));
+  __cruor_pending_ws_sends.push({ id: this._id, close: true, code: c, reason: r });
 };
 function __cruor_websocket_open(id, protocol) {
   var ws = __cruor_websockets[String(id)];
@@ -321,21 +337,28 @@ function __cruor_websocket_open(id, protocol) {
   ws.readyState = 1;
   ws._emit('open', {});
 }
-function __cruor_websocket_message(id, data) {
+function __cruor_websocket_message(id, data, isText) {
   var ws = __cruor_websockets[String(id)];
   if (!ws || ws.readyState !== 1) { return; }
-  ws._emit('message', { data: data });
+  if (ws.binaryType === 'arraybuffer' && isText === false) {
+    var arr = [];
+    var raw = typeof data === 'string' ? atob(data) : data;
+    for (var i = 0; i < raw.length; i++) { arr.push(raw.charCodeAt(i)); }
+    ws._emit('message', { data: arr });
+  } else {
+    ws._emit('message', { data: data });
+  }
 }
 function __cruor_websocket_error(id, message) {
   var ws = __cruor_websockets[String(id)];
   if (!ws) { return; }
   ws._emit('error', { message: String(message === undefined ? 'error' : message) });
 }
-function __cruor_websocket_close(id, code, reason) {
+function __cruor_websocket_close(id, code, reason, wasClean) {
   var ws = __cruor_websockets[String(id)];
   if (!ws) { return; }
   ws.readyState = 3;
-  ws._emit('close', { code: code === undefined ? 1000 : Number(code), reason: String(reason === undefined ? '' : reason), wasClean: true });
+  ws._emit('close', { code: code === undefined ? 1006 : Number(code), reason: String(reason === undefined ? '' : reason), wasClean: wasClean === undefined ? true : Boolean(wasClean) });
   delete __cruor_websockets[String(id)];
 }
 function __cruor_take_websockets_json() {
