@@ -1,27 +1,95 @@
 namespace cruor
 
-// Page dialogs queued by the renderer (js_web_apis_dialogs.blood) for the chrome.
+// Parent side of page dialogs. The sandboxed child blocks while the parent,
+// which stays responsive, shows the question; closing or reloading the tab
+// kills it. Time spent waiting for the user does not count against the
+// exchange deadline, and a page gets a bounded number of dialogs per gesture.
 
-pub const DIALOG_MAX: u64 = 4u64
+pub const ISO_KIND_DIALOG: u32 = 6u32
+// shortcut: 4 dialogs per document between two user gestures, raise with a
+// "let this page keep asking" control.
+pub const ISO_DIALOGS_PER_GESTURE: u64 = 4u64
+pub const DIALOG_ANSWERED: u32 = 0u32
+pub const DIALOG_CANCELLED: u32 = 1u32
+pub const DIALOG_MUTED: u32 = 2u32
 pub const DIALOG_MAX_CHARS: u64 = 512u64
+pub const DIALOG_MAX_ANSWER: u64 = 4096u64
 
-/// Splits the renderer's queued messages. The renderer is untrusted: count and
-/// length are bounded again here.
-pub fn dialog_messages(raw: str) -> Vec<str> {
-    let out: Vec<str> = []
-    for part in raw.split("\u{1}") {
-        if part.len() == 0u64 || out.len() >= DIALOG_MAX { continue }
-        let text = if part.len() > DIALOG_MAX_CHARS { part[0u64..part.floor_char_boundary(DIALOG_MAX_CHARS)].clone() } else { part.clone() }
-        out.push(display_url(text))
-    }
-    out
+/// A question the child is blocked on.
+pub struct DialogAsk {
+    pub req_id: u64,
+    pub active_id: u64,
+    pub kind: str,
+    pub text: str,
+    /// Exchange time already used, carried over to the resumed wait.
+    pub spent_ms: i64,
 }
 
-/// Queues the dialogs of one render for the chrome.
-pub fn extras_take_dialogs(mut s: State, raw: str) {
-    for m in dialog_messages(raw) {
-        if s.extras.dialogs.len() < DIALOG_MAX {
-            s.extras.dialogs.push("${display_url(s.page_url.clone())} says ${m}".clone())
-        }
+pub enum DialogStep {
+    Show
+    Refused
+    Invalid
+}
+
+fn dialog_cut(text: str, max: u64) -> str {
+    if text.len() > max { text[0u64..text.floor_char_boundary(max)].clone() } else { text.clone() }
+}
+
+/// Handles a dialog request from the (untrusted) child.
+pub fn iso_dialog_intercept(mut session: IsolationSession, req_id: u64, kind: str, text: str, active_id: u64, spent_ms: i64) -> DialogStep needs { WorkerProcess, std.sys.Clock } {
+    if kind != "alert" && kind != "confirm" && kind != "prompt" { return .Invalid }
+    if !session.interactive || session.dialogs_used >= ISO_DIALOGS_PER_GESTURE {
+        if !iso_send_resource(session.handle, req_id, ISO_KIND_DIALOG, DIALOG_MUTED, "", "", []) { return .Invalid }
+        return .Refused
     }
+    session.dialogs_used += 1u64
+    session.ask = .Some(DialogAsk {
+        req_id, active_id, kind: kind.clone(), text: display_url(dialog_cut(text, DIALOG_MAX_CHARS)), spent_ms,
+    })
+    .Show
+}
+
+/// The question the active tab is waiting on.
+pub fn iso_pending_ask(s: State) -> Option<DialogAsk> {
+    match s.iso.clone() {
+        .Some(session) => session.ask.clone(),
+        .None => .None,
+    }
+}
+
+/// Sends the user's answer and resumes the blocked exchange.
+pub fn iso_dialog_answer(mut s: State, ok: bool) needs { std.sys.Fs, std.sys.Clock, http.Client, WorkerProcess } {
+    let session = match s.iso.clone() { .Some(x) => x, .None => return }
+    let ask = match session.ask.clone() { .Some(a) => a, .None => return }
+    session.ask = .None
+    let answer = if ask.kind == "prompt" && ok { dialog_cut(s.extras.prompt_draft.clone(), DIALOG_MAX_ANSWER) } else { "".clone() }
+    s.extras.prompt_draft = ""
+    show_panel(mut s, PANEL_NONE)
+    let status = if ok { DIALOG_ANSWERED } else { DIALOG_CANCELLED }
+    let bytes = std.bytes.of_str(answer)
+    if !iso_send_resource(session.handle, ask.req_id, ISO_KIND_DIALOG, status, "", "", bytes) {
+        iso_close_opt(.Some(session))
+        iso_fail_page(mut s, "renderer crashed or timed out".clone())
+        return
+    }
+    session.spent_ms = ask.spent_ms
+    let (loaded, err) = iso_collect_response(mut session, ask.active_id, session.page_url.clone(), session.base_dir.clone(), s.jar.clone(), wall_secs())
+    if err.len() > 0u64 {
+        iso_fail_page(mut s, err)
+        return
+    }
+    loaded.gesture = session.ask_gesture
+    let link = session.ask_link.clone()
+    let waiting = loaded.suspended
+    let prevented = loaded.prevented
+    s.iso = .Some(session)
+    iso_apply_loaded(mut s, move loaded)
+    if !waiting && !prevented && link.len() > 0u64 { iso_follow_link(mut s, link) }
+}
+
+/// Closes the renderers of tabs that are gone.
+pub fn iso_reap(mut s: State) needs { WorkerProcess } {
+    let dead = s.extras.dead.clone()
+    s.extras.dead = []
+    for session in dead { iso_close_opt(.Some(session.clone())) }
 }

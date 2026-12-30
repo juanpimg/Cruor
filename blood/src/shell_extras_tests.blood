@@ -128,27 +128,125 @@ test "multipart body carries fields and the chosen file" {
     assert text.contains("DATA\r\n--B--")
 }
 
-test "text runs and dialogs cross the renderer metadata boundary" {
+test "text runs and prevented cross the renderer metadata boundary" {
     let r = render_document_pure("<p>hola</p>".clone(), 300u64, "".clone())
     assert r.runs.len() > 0u64
-    r.dialogs = "alert: hi".clone()
+    r.prevented = true
     match iso_meta_decode(iso_meta_encode(r)) {
         .Some(m) => {
             assert m.runs.len() > 0u64 && m.runs[0].text.contains("hola")
-            assert m.dialogs == "alert: hi"
+            assert m.prevented
         }
         .None => assert false,
     }
 }
 
-test "page dialogs are queued and permissions are denied" {
-    let html = "<p></p><script>alert('hi'); var r = confirm('sure?') + ',' + prompt('name?') + ',' + Notification.permission; document.querySelector('p').textContent = r;</script>".clone()
+fn sx_dialog_run(move answers: str) -> (str, str) {
+    let html = "<p></p><script>var r = confirm('sure?') + ',' + prompt('name?') + ',' + Notification.permission; document.querySelector('p').textContent = r;</script>".clone()
     let d = parse(html.clone())
+    let gate = DialogGate { answers }
     let out = js.run_scripts_interp_with_externals_init(
-        move d, 8u64, html.len(), 0u64, [], "".clone(), "".clone(), "".clone(),
+        move d, 8u64, html.len(), 0u64, [], iso_dialog_arm(gate), "".clone(), "".clone(),
     )
     let ix = out.ix
-    let queued = dialog_messages(ix.eval_str_expr("__cruor_take_dialogs()"))
-    assert queued.len() == 3u64
-    assert ix.eval_str_expr("document.querySelector('p').textContent") == "false,null,denied"
+    (ix.eval_str_expr("__cruor_ask"), ix.eval_str_expr("document.querySelector('p').textContent"))
+}
+
+test "dialog replay: the first unanswered question stops, answers replay in order" {
+    let (ask, _) = sx_dialog_run("".clone())
+    assert ask == "confirm\u{1}sure?"
+    let (next, _) = sx_dialog_run("true".clone())
+    assert next == "prompt\u{1}name?"
+    let (done, text) = sx_dialog_run("true,\"ana\"".clone())
+    assert done == ""
+    assert text == "true,ana,denied"
+}
+
+test "an inline handler returning false cancels the default action" {
+    let ix = js.run("1".clone())
+    ix.install_dialogs()
+    assert ix.run_inline_handler("return false".clone())
+    assert !ix.run_inline_handler("return true".clone())
+    assert !ix.run_inline_handler("var a = 1".clone())
+}
+
+fn sx_child(move script: str) -> Result<IsolationSession, i64> needs { WorkerProcess } {
+    let h = match worker_spawn_validated("/bin/sh".clone(), ["sh".clone(), "-c".clone(), script], []) {
+        .Ok(x) => x,
+        .Err(e) => return .Err(e),
+    }
+    let session = hc_session()
+    session.handle = h
+    session.interactive = true
+    .Ok(session)
+}
+
+fn sx_printf(move out: WorkerOut, id: u64) -> str {
+    "printf '${hc_octal(sandbox_frame_encode_out(id, move out))}' >&3; ".clone()
+}
+
+fn sx_ask(req_id: u64) -> str {
+    sx_printf(WorkerOut.Request { req_id, kind: ISO_KIND_DIALOG, context: "confirm".clone(), url: "sure?".clone() }, req_id)
+}
+
+test "dialog: the exchange suspends and the user's time is not on the deadline" {
+    provide { std.sys.MemFs, std.sys.Clock.Live, http.Client.Stub(http.ClientStubConfig.empty()), WorkerProcess } {
+        let meta = iso_meta_encode(Rendered { width: 0u64, height: 0u64, pixels: [], links: [], base: "".clone(), title: "t".clone(), has_scripts: false, scripts_run: 0u64, script_error: "".clone() })
+        let script = sx_ask(7u64)
+        script.push("/usr/bin/head -c 1 <&3 >/dev/null; ")
+        script.push(sx_printf(WorkerOut.Doc { meta }, 2u64))
+        script.push("/bin/sleep 8")
+        let session = match sx_child(script) {
+            .Ok(x) => x,
+            .Err(_) => { assert false; return },
+        }
+        session.total_timeout_ms = 1500i64
+        let (first, err) = iso_collect_response(mut session, 2u64, "a/p.html".clone(), "a".clone(), CookieJar.new(), 0u64)
+        assert err == "" && first.suspended
+        let ask = session.ask ?? DialogAsk { req_id: 0u64, active_id: 0u64, kind: "".clone(), text: "".clone(), spent_ms: 0i64 }
+        assert ask.kind == "confirm" && ask.text == "sure?"
+        std.sys.Clock.sleep(std.time.millis(2000))
+        session.ask = .None
+        session.spent_ms = ask.spent_ms
+        assert iso_send_resource(session.handle, ask.req_id, ISO_KIND_DIALOG, DIALOG_ANSWERED, "".clone(), "".clone(), [])
+        let (done, err2) = iso_collect_response(mut session, ask.active_id, "a/p.html".clone(), "a".clone(), CookieJar.new(), 0u64)
+        assert err2 == "" && !done.suspended && done.title == "t"
+        iso_session_close(move session)
+    }
+}
+
+test "dialog: a page over its allowance is cancelled without being shown" {
+    provide { std.sys.MemFs, std.sys.Clock.Live, http.Client.Stub(http.ClientStubConfig.empty()), WorkerProcess } {
+        let script = sx_ask(7u64)
+        script.push("/bin/sleep 8")
+        let session = match sx_child(script) {
+            .Ok(x) => x,
+            .Err(_) => { assert false; return },
+        }
+        session.total_timeout_ms = 1000i64
+        session.dialogs_used = ISO_DIALOGS_PER_GESTURE
+        let (loaded, err) = iso_collect_response(mut session, 2u64, "a/p.html".clone(), "a".clone(), CookieJar.new(), 0u64)
+        assert !loaded.suspended && session.ask is .None
+        assert err == "renderer timed out"
+    }
+}
+
+test "a renderer is parked with its tab and comes back with it" {
+    let s = State.empty()
+    let session = hc_session()
+    session.next_id = 77u64
+    s.iso = .Some(session)
+    s.tab_pages.push(.Some(TabSnapshot {
+        url: "u".clone(), doc_url: "".clone(), page_url: "u".clone(), title: "".clone(), status: "".clone(),
+        scroll: 0u64, width: 1u64, height: 1u64, pixels: [], links: [], controls: [], hit_boxes: [],
+        history: History.new(), script_host: .None,
+    }))
+    tab_park_iso(mut s, 0u64)
+    assert s.iso is .None
+    s.shell = .Some(ShellState.new("u".clone(), "".clone()))
+    tab_activate_current(mut s)
+    assert match s.iso.clone() { .Some(x) => x.next_id == 77u64, .None => false }
+    tab_park_iso(mut s, 0u64)
+    tab_drop_iso(mut s, 0u64)
+    assert s.extras.dead.len() == 1u64
 }

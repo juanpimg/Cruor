@@ -36,7 +36,8 @@ pub enum ExtraMsg {
     TogglePrivate,
     ChooseDir(str),
     ChooseFile(str),
-    DialogDismiss,
+    DialogInput(str),
+    DialogAnswer(bool),
 }
 
 pub struct Extras {
@@ -71,7 +72,9 @@ pub struct Extras {
     pub uploads: Vec<Upload> = [],
     pub submit_form: u64 = 0u64,
     // page dialogs
-    pub dialogs: Vec<str> = [],
+    pub prompt_draft: str = "",
+    /// Renderers of closed tabs, reaped by the window loop.
+    pub dead: Vec<IsolationSession> = [],
     /// `$HOME/.cruor-data`, known even when nothing is written there.
     pub app_dir: str = "",
 }
@@ -137,10 +140,8 @@ pub fn extra_update(mut s: State, move msg: ExtraMsg) needs { std.sys.Fs, std.sy
         .TogglePrivate => private_toggle(mut s),
         .ChooseDir(dir) => picker_open_dir(mut s, dir),
         .ChooseFile(path) => picker_choose(mut s, path),
-        .DialogDismiss => {
-            s.extras.dialogs = []
-            show_panel(mut s, PANEL_NONE)
-        }
+        .DialogInput(v) => { s.extras.prompt_draft = v }
+        .DialogAnswer(ok) => iso_dialog_answer(mut s, ok),
     }
     s.budget = FrameBudget.invalidate(s.budget.clone())
 }
@@ -171,15 +172,16 @@ pub fn extras_page_changed(mut s: State, move runs: Vec<TextRun>) {
 }
 
 /// Per-turn work that needs capabilities held only by the window loop.
-pub fn extras_tick(mut s: State) needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, http.Client } {
+pub fn extras_tick(mut s: State) needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, http.Client, WorkerProcess } {
+    iso_reap(mut s)
     downloads_step(mut s)
     if s.extras.open_folder {
         s.extras.open_folder = false
         open_folder(downloads_dir_for(s))
     }
-    if s.extras.panel == PANEL_NONE && s.extras.dialogs.len() > 0 {
-        show_panel(mut s, PANEL_DIALOGS)
-    }
+    let asking = iso_pending_ask(s) is .Some(_)
+    if asking && s.extras.panel == PANEL_NONE { show_panel(mut s, PANEL_DIALOGS) }
+    else if !asking && s.extras.panel == PANEL_DIALOGS { show_panel(mut s, PANEL_NONE) }
 }
 
 /// Settings and private-mode setup before the first navigation.
@@ -199,7 +201,7 @@ pub fn extras_init(mut s: State, private: bool) needs { std.sys.Fs, std.sys.Env 
 }
 
 /// Bookkeeping for a freshly loaded document.
-pub fn extras_loaded(mut s: State, move runs: Vec<TextRun>, mixed: bool, failed: bool, dialogs: str) {
+pub fn extras_loaded(mut s: State, move runs: Vec<TextRun>, mixed: bool, failed: bool) {
     extras_page_changed(mut s, runs)
     let page = s.page_url.clone()
     security_mark(mut s, page, if failed { MARK_BAD } else if mixed { MARK_MIXED } else { 0u8 })
@@ -207,7 +209,6 @@ pub fn extras_loaded(mut s: State, move runs: Vec<TextRun>, mixed: bool, failed:
     s.extras.typing = false
     s.extras.picker = .None
     if s.extras.panel == PANEL_FILES || s.extras.panel == PANEL_DIALOGS { s.extras.panel = PANEL_NONE }
-    extras_take_dialogs(mut s, dialogs)
 }
 
 /// Performs a queued navigation. Runs in the loop body, which holds `Fs`,

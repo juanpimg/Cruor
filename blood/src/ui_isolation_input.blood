@@ -14,6 +14,14 @@ pub fn iso_send_event(
     now_ms: u64,
     jar: CookieJar,
 ) -> (IsoLoaded, str) needs { std.sys.Fs, std.sys.Clock, http.Client, WorkerProcess } {
+    // A blocked child reads nothing but the answer it is waiting for.
+    if session.ask is .Some(_) {
+        return (IsoLoaded { suspended: true, jar: jar.clone(), ..IsoLoaded.empty() }, "".clone())
+    }
+    let gesture = kind == "click" || (kind == "key" && value == "enter")
+    if gesture { session.dialogs_used = 0u64 }
+    session.ask_gesture = gesture
+    session.ask_link = ""
     let id = session.next_id
     session.next_id += 1u64
     if !iso_send_bounded(session.handle, id, WorkerIn.Event {
@@ -34,7 +42,7 @@ pub fn iso_send_event(
         jar,
         now_ms / 1000u64,
     )
-    loaded.gesture = kind == "click" || (kind == "key" && value == "enter")
+    loaded.gesture = gesture
     (loaded, err)
 }
 
@@ -59,6 +67,10 @@ fn iso_abort_for_input(h: WorkerHandle) needs { WorkerProcess } {
 pub fn iso_apply_loaded(mut s: State, move loaded: IsoLoaded) needs { std.sys.Fs } {
     let form = loaded.form.clone()
     s.jar = loaded.jar.clone()
+    if loaded.suspended {
+        s.needs_upload = true
+        return
+    }
     if loaded.storage.len() > 0u64 {
         let page_url = if s.page_url.len() > 0u64 { s.page_url.clone() } else { s.url.clone() }
         let _ = host_storage_write_origin(s.data_dir.clone(), page_url, loaded.storage.clone())
@@ -73,7 +85,6 @@ pub fn iso_apply_loaded(mut s: State, move loaded: IsoLoaded) needs { std.sys.Fs
     s.iso_has_timers = loaded.has_timers
     s.extras.runs = loaded.runs
     if loaded.mixed { security_mark(mut s, s.page_url.clone(), MARK_MIXED) }
-    extras_take_dialogs(mut s, loaded.dialogs)
     s.budget = FrameBudget.invalidate(s.budget.clone())
     s.needs_upload = true
     let gesture = loaded.gesture
@@ -131,6 +142,21 @@ pub fn iso_tick(mut s: State) needs { std.sys.Fs, std.sys.Clock, http.Client, Wo
     iso_apply_loaded(mut s, move loaded)
 }
 
+pub fn iso_follow_link(mut s: State, href: str) {
+    s.focused_control = Option.None
+    if href.starts_with("#") {
+        jump_to_fragment(mut s, href)
+        return
+    }
+    match resolve_click_nav(s.url.clone(), href) {
+        .Some(u) => {
+            s.history_before_pending = s.history.clone()
+            s.pending = Option.Some(u)
+        }
+        .None => { s.status = "blocked link".clone() },
+    }
+}
+
 /// Click routing for `--isolated`: forwards the hit node to the child, then
 /// handles link navigation in the parent. Returns true when isolated.
 pub fn iso_browser_click(mut s: State, x: f32, y: f32, jar: CookieJar) -> bool needs { std.sys.Fs, std.sys.Clock, http.Client, WorkerProcess } {
@@ -162,8 +188,22 @@ pub fn iso_browser_click(mut s: State, x: f32, y: f32, jar: CookieJar) -> bool n
             }
             s.iso = Option.Some(session)
             let has_form = loaded.form is .Some(_)
+            let waiting = loaded.suspended
+            let prevented = loaded.prevented
             iso_apply_loaded(mut s, move loaded)
-            if has_form { return true }
+            if waiting {
+                // The link is followed after the answer, unless it is cancelled.
+                let link = s.link_at_point(vx, vy) ?? "".clone()
+                match s.iso.clone() {
+                    .Some(blocked) => {
+                        blocked.ask_link = link
+                        s.iso = .Some(blocked)
+                    }
+                    .None => {},
+                }
+                return true
+            }
+            if has_form || prevented { return true }
             let focus: Option<PageControl> = Option.None
             for c in s.controls.clone() {
                 if c.node == nid && (c.tag == "input" || c.tag == "textarea")
@@ -181,18 +221,7 @@ pub fn iso_browser_click(mut s: State, x: f32, y: f32, jar: CookieJar) -> bool n
     }
     match s.link_at_point(vx, vy) {
         .Some(href) => {
-            s.focused_control = Option.None
-            if href.starts_with("#") {
-                jump_to_fragment(mut s, href)
-            } else {
-                match resolve_click_nav(s.url.clone(), href) {
-                    .Some(u) => {
-                        s.history_before_pending = s.history.clone()
-                        s.pending = Option.Some(u)
-                    }
-                    .None => { s.status = "blocked link".clone() },
-                }
-            }
+            iso_follow_link(mut s, href)
             return true
         }
         .None => {},

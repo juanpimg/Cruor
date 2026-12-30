@@ -130,3 +130,17 @@ en trozos contiguos de 256 KiB con tope total de 128 MiB.
   Alt+←/→, Ctrl+1..9, PageUp/Down, Home/End). Tests en `shell_daily_tests.blood`.
 - **Pendiente conocido**: `--no-isolation` no aplica Landlock (comportamiento
   legado documentado); WOFF2 sigue fuera de alcance.
+
+## Page dialogs
+
+`alert`, `confirm` and `prompt` block the child. Script execution has no
+capabilities, so the child runs it on a copy of its state; on the first
+unanswered dialog it sends a `Request` of kind 6, waits for the parent (with no
+timeout while the parent lives), discards the copy and runs again with the
+answers so far. Only the last run is painted and only it can issue fetches.
+
+The parent stays responsive: it shows the question in chrome, excludes the
+waiting time from the exchange deadline, shows at most 4 dialogs per document
+between user gestures (further ones are cancelled) and kills the child when the
+tab is closed or reloaded. Headless runs cancel every dialog. Each tab owns its
+renderer, so input never reaches another tab's document.

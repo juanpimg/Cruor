@@ -1,18 +1,28 @@
 namespace js
 
-// Page dialogs and permissions. The renderer cannot block on the user, so
-// alert/confirm/prompt are queued for the chrome to show and confirm/prompt
-// answer as if cancelled. Every permission is denied.
+// Page dialogs and permissions. A script has no capabilities, so the renderer
+// runs it on a copy of its state: the first unanswered alert/confirm/prompt is
+// recorded, the host asks the user and re-runs the copy with the answers
+// (iso_dialog_worker.blood). Without a host, dialogs answer as cancelled.
+// Every permission is denied.
 
 pub const DIALOGS_BOOTSTRAP: str = r#"
-var __cruor_dialogs = [];
+var __cruor_answers = [];
+var __cruor_answer_at = 0;
+var __cruor_ask = '';
+var __cruor_mute = false;
 function __cruor_dialog(kind, text) {
-  if (__cruor_dialogs.length < 4) { __cruor_dialogs.push(kind + ': ' + String(text === undefined ? '' : text).slice(0, 400)); }
+  if (__cruor_answer_at < __cruor_answers.length) {
+    var a = __cruor_answers[__cruor_answer_at];
+    __cruor_answer_at = __cruor_answer_at + 1;
+    return a;
+  }
+  if (__cruor_ask === '' && !__cruor_mute) { __cruor_ask = kind + '\u0001' + String(text === undefined ? '' : text).slice(0, 400); }
+  return null;
 }
 function alert(m) { __cruor_dialog('alert', m); }
-function confirm(m) { __cruor_dialog('confirm (answered Cancel)', m); return false; }
-function prompt(m) { __cruor_dialog('prompt (answered Cancel)', m); return null; }
-function __cruor_take_dialogs() { var t = __cruor_dialogs.join('\u0001'); __cruor_dialogs.length = 0; return t; }
+function confirm(m) { return __cruor_dialog('confirm', m) === true; }
+function prompt(m) { var a = __cruor_dialog('prompt', m); return typeof a === 'string' ? a : null; }
 var Notification = { permission: 'denied', requestPermission: function (cb) { if (cb) { cb('denied'); } return Promise.resolve('denied'); } };
 if (typeof window === 'object') { window.alert = alert; window.confirm = confirm; window.prompt = prompt; window.Notification = Notification; }
 if (typeof navigator === 'object') {
@@ -29,4 +39,14 @@ if (typeof navigator === 'object') {
 
 pub fn Interp.install_dialogs(mut ix: Interp) {
     let _ = ix.run_source(DIALOGS_BOOTSTRAP)
+}
+
+/// Runs an inline handler attribute as a function body; true when it returned
+/// `false`, which cancels the default action.
+pub fn Interp.run_inline_handler(mut ix: Interp, code: str) -> bool {
+    let _ = ix.run_source("var __cruor_handled = 0;\n__cruor_handled = (function () {\n${code}\n}).call(this);")
+    match ix.lookup("__cruor_handled") {
+        .Bool(false) => true,
+        _ => false,
+    }
 }
