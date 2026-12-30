@@ -10,7 +10,7 @@ file to verify; the manifest checker still validates every name that is declared
 
 Usage:
     python3 tools/check_real_site_snapshots.py
-        [--manifest docs/status/real_sites.toml]
+        [--manifest tests/fixtures/real-sites/real_sites.toml]
         [--fixtures tests/fixtures/real-sites]
 """
 from __future__ import annotations
@@ -20,7 +20,7 @@ import sys
 import tomllib
 from pathlib import Path
 
-DEFAULT_MANIFEST = Path("docs/status/real_sites.toml")
+DEFAULT_MANIFEST = Path("tests/fixtures/real-sites/real_sites.toml")
 DEFAULT_FIXTURES = Path("tests/fixtures/real-sites")
 
 
