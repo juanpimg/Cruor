@@ -12,6 +12,8 @@
 #include <stdio.h>
 #include <string.h>
 #include <sys/ioctl.h>
+#include <sys/mman.h>
+#include <netinet/in.h>
 #include <sys/socket.h>
 #include <sys/syscall.h>
 #include <sys/wait.h>
@@ -55,7 +57,7 @@ static void probe(const char *name, uint64_t net, long nr) {
 }
 
 /* Calls that are filtered by argument. Exit 0: reached the kernel; 7: refused
- * by the filter with EPERM. */
+ * by the filter with EPERM; 6: refused by the filter with EACCES. */
 static void probe_argument(const char *name, uint64_t net, int which) {
     pid_t child = fork();
     if (child == 0) {
@@ -66,6 +68,7 @@ static void probe_argument(const char *name, uint64_t net, int which) {
         struct rlimit limit;
         long rc = 0;
         errno = 0;
+        void *mem = MAP_FAILED;
         switch (which) {
         /* FIOCLEX ignores its argument: an allowed value there must not count. */
         case 0: rc = syscall(SYS_ioctl, fd, FIOCLEX, (long)TCGETS); break;
@@ -78,8 +81,34 @@ static void probe_argument(const char *name, uint64_t net, int which) {
         case 7: rc = syscall(SYS_prlimit64, self, RLIMIT_NOFILE, (void *)0, &limit); break;
         case 8: rc = syscall(SYS_fcntl, fd, F_SETOWN, parent); break;
         case 9: rc = syscall(SYS_fcntl, fd, F_GETFD, F_SETOWN); break;
+        /* Executable memory: mmap/mprotect prot (args[2]) must reject PROT_EXEC. */
+        case 10: mem = mmap(0, 4096, PROT_READ | PROT_WRITE,
+                            MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+                 if (mem == MAP_FAILED) rc = -1; break;
+        case 11: mem = mmap(0, 4096, PROT_READ | PROT_WRITE | PROT_EXEC,
+                            MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+                 if (mem == MAP_FAILED) rc = -1;
+                 else munmap(mem, 4096);
+                 break;
+        case 12: mem = mmap(0, 4096, PROT_READ | PROT_WRITE,
+                            MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+                 if (mem == MAP_FAILED) rc = -1;
+                 else { rc = mprotect(mem, 4096, PROT_READ | PROT_WRITE); munmap(mem, 4096); }
+                 break;
+        case 13: mem = mmap(0, 4096, PROT_READ | PROT_WRITE,
+                            MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+                 if (mem == MAP_FAILED) rc = -1;
+                 else { rc = mprotect(mem, 4096, PROT_READ | PROT_EXEC); munmap(mem, 4096); }
+                 break;
+        /* socket(domain, type, protocol): only IP/UNIX stream/dgram in net=1. */
+        case 14: rc = socket(AF_INET, SOCK_STREAM, 0);
+                 if (rc >= 0) { close((int)rc); rc = 0; } break;
+        case 15: rc = socket(AF_PACKET, SOCK_RAW, 0);
+                 if (rc >= 0) { close((int)rc); rc = 0; } break;
+        case 16: rc = socket(AF_INET, SOCK_RAW, IPPROTO_RAW);
+                 if (rc >= 0) { close((int)rc); rc = 0; } break;
         }
-        _exit(rc < 0 && errno == EPERM ? 7 : 0);
+        _exit(rc < 0 && errno == EPERM ? 7 : (rc < 0 && errno == EACCES ? 6 : 0));
     }
     int status = 0;
     waitpid(child, &status, 0);
@@ -97,8 +126,10 @@ int main(void) {
         probe("process", net, -2);
     }
     static const char *const names[] = {"smuggled-ioctl", "tcgets", "kill-other", "kill-self",
-        "tgkill-other", "tgkill-self", "prlimit-other", "prlimit-self", "setown", "getfd"};
+        "tgkill-other", "tgkill-self", "prlimit-other", "prlimit-self", "setown", "getfd",
+        "mmap-rw", "mmap-rwx", "mprotect-rw", "mprotect-rx", "socket-inet", "socket-packet",
+        "socket-raw"};
     for (uint64_t net = 0; net < 2; net++)
-        for (int i = 0; i < 10; i++) probe_argument(names[i], net, i);
+        for (int i = 0; i < 17; i++) probe_argument(names[i], net, i);
     return 0;
 }

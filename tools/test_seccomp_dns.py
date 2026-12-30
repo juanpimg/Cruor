@@ -33,7 +33,12 @@ class SeccompDns(unittest.TestCase):
                              ("kill-other", "exit=7"), ("kill-self", "exit=0"),
                              ("tgkill-other", "exit=7"), ("tgkill-self", "exit=0"),
                              ("prlimit-other", "exit=7"), ("prlimit-self", "exit=0"),
-                             ("setown", "exit=7"), ("getfd", "exit=0"))])
+                             ("setown", "exit=7"), ("getfd", "exit=0"),
+                             ("mmap-rw", "exit=0"), ("mmap-rwx", "exit=7"),
+                             ("mprotect-rw", "exit=0"), ("mprotect-rx", "exit=7"),
+                             ("socket-inet", "exit=6" if net == 0 else "exit=0"),
+                             ("socket-packet", "exit=6" if net == 0 else "exit=7"),
+                             ("socket-raw", "exit=6" if net == 0 else "exit=7"))])
 
 
 if __name__ == "__main__":
