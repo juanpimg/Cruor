@@ -46,17 +46,19 @@ pub struct GlyphCacheEntry {
 
 pub struct GlyphCache {
     pub entries: Vec<GlyphCacheEntry>,
+    index: Map<u64, u64>, // glyph_key_hash -> position in `entries`
     pub bytes_used: u64,
     pub max_bytes: u64,
 }
 
 pub fn GlyphCache.new(max_bytes: u64) -> GlyphCache {
     let entries: Vec<GlyphCacheEntry> = []
-    GlyphCache { entries, bytes_used: 0, max_bytes }
+    GlyphCache { entries, index: Map.new<u64, u64>(), bytes_used: 0, max_bytes }
 }
 
 pub fn GlyphCache.cache_clear(mut c: GlyphCache) {
     c.entries = []
+    c.index = Map.new<u64, u64>()
     c.bytes_used = 0
 }
 
@@ -348,16 +350,27 @@ pub fn rasterize_glyph_mask_mapped(key: GlyphKey, outline: GlyphOutline, map: Gl
     }
 }
 
-/// Cache lookup without rasterising (no mutation, no move-to-back cost).
-pub fn GlyphCache.lookup(c: GlyphCache, key: GlyphKey) -> Option<GlyphMask> {
-    let i: u64 = 0
-    while i < c.entries.len() {
-        if c.entries[i].key == key {
-            return .Some(c.entries[i].mask.clone())
-        }
-        i += 1
+fn glyph_key_hash(k: GlyphKey) -> u64 {
+    let mix = |h: u64, v: u64| (h ^ v).wrapping_mul(0x100000001B3)
+    let h = mix(0xCBF29CE484222325, k.face)
+    let h = mix(h, k.glyph)
+    mix(h, k.size_fp.to_u64() * 4096 + k.quarter_px.to_u64() * 256 + k.contrast.to_u64())
+}
+
+// Position of `key`; a hash collision counts as a miss.
+fn glyph_cache_find(c: GlyphCache, key: GlyphKey) -> Option<u64> {
+    match c.index.lookup(glyph_key_hash(key)) {
+        .Some(at) if at < c.entries.len() && c.entries[at].key == key => .Some(at),
+        _ => .None,
     }
-    .None
+}
+
+/// Cache lookup without rasterising.
+pub fn GlyphCache.lookup(c: GlyphCache, key: GlyphKey) -> Option<GlyphMask> {
+    match glyph_cache_find(c, key) {
+        .Some(at) => .Some(c.entries[at].mask.clone()),
+        .None => .None,
+    }
 }
 
 pub fn GlyphCache.get_or_insert(mut c: GlyphCache, key: GlyphKey, outline: GlyphOutline) -> GlyphMask {
@@ -365,40 +378,17 @@ pub fn GlyphCache.get_or_insert(mut c: GlyphCache, key: GlyphKey, outline: Glyph
 }
 
 pub fn GlyphCache.get_or_insert_mapped(mut c: GlyphCache, key: GlyphKey, outline: GlyphOutline, map: GlyphMap) -> GlyphMask {
-    let i: u64 = 0
-    while i < c.entries.len() {
-        if c.entries[i].key == key {
-            let removed_opt = try { Option.Some(c.entries.remove(i)?) } catch { _ => .None }
-            match removed_opt {
-                .Some(e) => {
-                    let mask = e.mask.clone()
-                    c.entries.push(e)
-                    return mask
-                }
-                .None => {}
-            }
-        }
-        i += 1
-    }
+    if glyph_cache_find(c, key) is .Some(at) { return c.entries[at].mask.clone() }
     let mask = rasterize_glyph_mask_mapped(key, outline, map)
     let mask_bytes = mask.coverage.len()
     let rejected = mask_bytes > c.max_bytes
     if !rejected {
+        // A full cache starts over; no per-hit bookkeeping.
+        if c.bytes_used.saturating_add(mask_bytes) > c.max_bytes { c.cache_clear() }
         let entry = GlyphCacheEntry { key, mask: mask.clone(), bytes: mask_bytes }
+        c.index.insert(glyph_key_hash(key), c.entries.len())
         c.entries.push(entry)
         c.bytes_used = c.bytes_used.saturating_add(mask_bytes)
-        while c.bytes_used > c.max_bytes && c.entries.len() > 0 {
-            let removed_opt = try { Option.Some(c.entries.remove(0)?) } catch { _ => .None }
-            match removed_opt {
-                .Some(e) => {
-                    c.bytes_used = c.bytes_used.saturating_sub(e.bytes)
-                }
-                .None => break
-            }
-            if c.entries.len() == 0 {
-                break
-            }
-        }
     }
     mask
 }
