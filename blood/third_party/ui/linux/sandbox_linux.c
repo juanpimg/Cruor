@@ -41,6 +41,8 @@
 #include <unistd.h>
 #include <fcntl.h>
 #include <sys/syscall.h>
+#include <sys/stat.h>
+#include <linux/sched.h>
 #include <sys/types.h>
 #include "sandbox_linux.h"
 #ifdef __linux__
@@ -245,6 +247,18 @@ static const struct cruor_nr_pair cruor_net_nrs[] = {
     {288, 242},
 };
 
+/* Only the network profile (allow_network != 0), as seen on real page loads:
+ * sendmmsg and recvmsg (resolver and transport, with ioctl(FIONREAD)), eventfd2
+ * and epoll_pwait2 (async runtime), fchmod, mkdir, mkdirat and unlink (HTTP cache;
+ * aarch64 has only unlinkat). Without network they are not listed at all, so the renderer
+ * is still killed.
+ * The fetch thread pool also needs threads: clone(2) only with CLONE_THREAD
+ * (a new process is killed); clone3 returns ENOSYS because its flags live in
+ * memory the filter cannot read, and glibc then falls back to clone. */
+static const struct cruor_nr_pair cruor_net_profile_nrs[] = {
+    {307, 269}, {47, 212}, {290, 19}, {441, 441}, {91, 52}, {87, 35}, {258, 34}, {83, 34},
+};
+
 /* Installs a deny-by-default classic BPF filter (seccomp(2),
  * SECCOMP_SET_MODE_FILTER). Non-matching AUDIT_ARCH_* or any syscall outside
  * the allowlist is killed with SECCOMP_RET_KILL_PROCESS (SIGSYS, uncatchable).
@@ -263,19 +277,24 @@ static int64_t cruor_install_seccomp(uint64_t allow_network) {
     for (uint32_t i = 0; i < CRUOR_NR_LEN(cruor_net_nrs); i++) {
         net_n++;
     }
-    uint32_t allow_checks = base_n + (allow_network != 0u ? net_n : 0u);
+    uint32_t extra_n = allow_network != 0u ? (uint32_t)CRUOR_NR_LEN(cruor_net_profile_nrs) : 0u;
+    uint32_t fionread_n = allow_network != 0u ? 2u : 0u; /* load request, == */
+    uint32_t allow_checks = base_n + (allow_network != 0u ? net_n + extra_n : 0u);
     uint32_t net_checks = allow_network == 0u ? net_n : 0u;
     uint32_t check0 = 4u;
     /* kill, tgkill, prlimit64, fcntl, ioctl */
     uint32_t arg_check = check0 + allow_checks + net_checks;
-    uint32_t ioctl_block = arg_check + 5u;
-    uint32_t pid_block = ioctl_block + 5u;    /* 2: load pid, == self */
+    uint32_t thread_n = allow_network != 0u ? 2u : 0u; /* clone3, clone */
+    uint32_t ioctl_block = arg_check + 5u + thread_n;
+    uint32_t pid_block = ioctl_block + 5u + fionread_n; /* 2: load pid, == self */
     uint32_t rlimit_block = pid_block + 2u;   /* 3: load pid, == 0 or self */
     uint32_t fcntl_block = rlimit_block + 3u; /* 3: load cmd, != F_SETOWN[_EX] */
-    uint32_t deny_idx = fcntl_block + 3u;
+    uint32_t clone_block = fcntl_block + 3u;  /* 2: load flags, CLONE_THREAD */
+    uint32_t deny_idx = clone_block + thread_n;
     uint32_t eperm_idx = deny_idx + 1u;
-    uint32_t net_errno_idx = eperm_idx + 1u;
-    uint32_t allow_idx = net_errno_idx + (net_checks > 0u ? 1u : 0u);
+    /* One more verdict: EACCES without network, ENOSYS (clone3) with it. */
+    uint32_t errno_idx = eperm_idx + 1u;
+    uint32_t allow_idx = errno_idx + 1u;
     uint32_t total = allow_idx + 1u;
     if (total > CRUOR_BPF_MAX || allow_idx > 255u) return CRUOR_HARDEN_ERR_SECCOMP;
 
@@ -305,9 +324,12 @@ static int64_t cruor_install_seccomp(uint64_t allow_network) {
         for (uint32_t i = 0; i < CRUOR_NR_LEN(cruor_net_nrs); i++) {
             CRUOR_EQ_TO(cruor_nr(cruor_net_nrs[i]), allow_idx, 0u);
         }
+        for (uint32_t i = 0; i < extra_n; i++) {
+            CRUOR_EQ_TO(cruor_nr(cruor_net_profile_nrs[i]), allow_idx, 0u);
+        }
     } else {
         for (uint32_t i = 0; i < CRUOR_NR_LEN(cruor_net_nrs); i++) {
-            CRUOR_EQ_TO(cruor_nr(cruor_net_nrs[i]), net_errno_idx, 0u);
+            CRUOR_EQ_TO(cruor_nr(cruor_net_nrs[i]), errno_idx, 0u);
         }
     }
     /* ioctl(2): check the high half of args[2] is zero and the request is
@@ -319,9 +341,17 @@ static int64_t cruor_install_seccomp(uint64_t allow_network) {
     CRUOR_EQ_TO(CRUOR_NR(234, 131), pid_block, 0u);
     CRUOR_EQ_TO(CRUOR_NR(302, 261), rlimit_block, 0u);
     CRUOR_EQ_TO(CRUOR_NR(72, 25), fcntl_block, 0u);
+    if (thread_n != 0u) {
+        CRUOR_EQ_TO(CRUOR_NR(435, 435), errno_idx, 0u);
+        CRUOR_EQ_TO(CRUOR_NR(56, 220), clone_block, 0u);
+    }
     /* Anything that is not ioctl(2) here is outside the allowlist. */
     CRUOR_EQ_TO(CRUOR_NR(16, 29), ioctl_block, deny_idx);
     uint32_t args2 = (uint32_t)offsetof(struct seccomp_data, args) + 2u * sizeof(uint64_t);
+    if (fionread_n != 0u) {
+        prog[n++] = (struct sock_filter)BPF_STMT(BPF_LD | BPF_W | BPF_ABS, args1);
+        CRUOR_EQ_TO((uint32_t)FIONREAD, allow_idx, 0u);
+    }
     prog[n++] = (struct sock_filter)BPF_STMT(BPF_LD | BPF_W | BPF_ABS, args2 + 4u);
     CRUOR_EQ_TO(0u, 0u, deny_idx);
     prog[n++] = (struct sock_filter)BPF_STMT(BPF_LD | BPF_W | BPF_ABS, args2);
@@ -335,13 +365,18 @@ static int64_t cruor_install_seccomp(uint64_t allow_network) {
     prog[n++] = (struct sock_filter)BPF_STMT(BPF_LD | BPF_W | BPF_ABS, args1);
     CRUOR_EQ_TO((uint32_t)F_SETOWN, eperm_idx, 0u);
     CRUOR_EQ_TO((uint32_t)F_SETOWN_EX, eperm_idx, allow_idx);
+    if (thread_n != 0u) {
+        prog[n++] = (struct sock_filter)BPF_STMT(BPF_LD | BPF_W | BPF_ABS, args0);
+        uint32_t at = n++;
+        prog[at] = (struct sock_filter)BPF_JUMP(BPF_JMP | BPF_JSET | BPF_K, (uint32_t)CLONE_THREAD,
+            (uint8_t)(allow_idx - (at + 1u)), (uint8_t)(deny_idx - (at + 1u)));
+    }
 #undef CRUOR_EQ_TO
 
     prog[n++] = (struct sock_filter)BPF_STMT(BPF_RET | BPF_K, (uint32_t)SECCOMP_RET_KILL_PROCESS);
     prog[n++] = (struct sock_filter)BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ERRNO | (uint32_t)EPERM);
-    if (net_checks > 0u) {
-        prog[n++] = (struct sock_filter)BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ERRNO | (uint32_t)EACCES);
-    }
+    prog[n++] = (struct sock_filter)BPF_STMT(BPF_RET | BPF_K,
+        SECCOMP_RET_ERRNO | (uint32_t)(thread_n != 0u ? ENOSYS : EACCES));
     prog[n++] = (struct sock_filter)BPF_STMT(BPF_RET | BPF_K, (uint32_t)SECCOMP_RET_ALLOW);
     if (n != total) return CRUOR_HARDEN_ERR_SECCOMP;
 
@@ -440,6 +475,14 @@ int64_t blood_cruor_landlock_apply(uint64_t abi, const uint8_t *buf, uint64_t le
         memset(&pb, 0, sizeof pb);
         pb.allowed_access = access_for(flags, abi) & handled;
         pb.parent_fd = fd;
+        /* A rule on a single file may only carry file rights (else EINVAL). */
+        struct stat info;
+        if (fstat(fd, &info) == 0 && !S_ISDIR(info.st_mode)) {
+            uint64_t file_rights = LANDLOCK_ACCESS_FS_EXECUTE | LANDLOCK_ACCESS_FS_WRITE_FILE |
+                                   LANDLOCK_ACCESS_FS_READ_FILE;
+            if (abi >= 3) file_rights |= LANDLOCK_ACCESS_FS_TRUNCATE;
+            pb.allowed_access &= file_rights;
+        }
         long rc = syscall(SYS_landlock_add_rule, ruleset, LANDLOCK_RULE_PATH_BENEATH, &pb, 0);
         close(fd);
         if (rc < 0) { close(ruleset); return -1; }
