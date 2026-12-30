@@ -1,7 +1,6 @@
 # Cruor in Blood
 
-The engine, written in Blood. The code lives in `src/` (engine modules) and
-`lanes/*-port` (complete ports, one lane per subsystem).
+The engine, written in Blood. The code lives in `src/` (engine modules).
 
 ## Working rules on this machine
 
@@ -24,8 +23,6 @@ The engine, written in Blood. The code lives in `src/` (engine modules) and
   navigation, browser UI, main).
 - `fixtures/` - test pages.
 - `tools/` - the font generator, the comparison harness and `blood1`.
-- `lanes/` - isolated packages used to develop modules in parallel; their code
-  is integrated into `src/` when green.
 - `third_party/` - vendored `ui.*` packages (with the WebGPU headers and
   `libwgpu_native.so` the desktop window needs).
 
@@ -33,7 +30,7 @@ The engine, written in Blood. The code lives in `src/` (engine modules) and
 
 ```sh
 tools/blood1 check            # typecheck + ownership
-tools/blood1 test             # 1905 test blocks
+tools/blood1 test             # inline and *_tests.blood blocks
 tools/blood1 build -o out     # native binary
 tools/blood1 run -- fixtures/01-simple-article.html out.png 800
 ```
