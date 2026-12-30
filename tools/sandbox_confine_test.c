@@ -91,6 +91,25 @@ static void inherited_fds(void) {
     close(high);
 }
 
+/* A peer that never reads must not block the sender forever. */
+static void send_does_not_block(void) {
+    fflush(stdout);
+    pid_t p = fork();
+    if (p == 0) {
+        int sv[2];
+        if (socketpair(AF_UNIX, SOCK_STREAM, 0, sv) != 0) _exit(2);
+        static uint8_t chunk[CRUOR_WORKER_MAX_MSG];
+        alarm(20);
+        for (int i = 0; i < 256; i++) {
+            if (blood_cruor_worker_send(sv[0], chunk, sizeof chunk) != (int64_t)sizeof chunk) _exit(0);
+        }
+        _exit(1);
+    }
+    int st = 0;
+    waitpid(p, &st, 0);
+    CHECK(WIFEXITED(st) && WEXITSTATUS(st) == 0, "send to a stalled peer times out");
+}
+
 int main(void) {
     pid_t victim = fork();
     if (victim == 0) { pause(); _exit(0); }
@@ -106,6 +125,7 @@ int main(void) {
     st = in_child(landlock_scope_only, victim);
     CHECK(WIFEXITED(st) && WEXITSTATUS(st) == 0, "Landlock signal scope blocks signals without seccomp");
     inherited_fds();
+    send_does_not_block();
 
     kill(victim, SIGKILL);
     waitpid(victim, NULL, 0);

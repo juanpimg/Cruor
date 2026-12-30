@@ -75,6 +75,8 @@
 
 /* Landlock ABI v4 introduced handled_access_net and TCP bind/connect rights. */
 #define CRUOR_LANDLOCK_NET_ABI 4
+/* // shortcut: 5 s per 64 KiB chunk, raise for slow CI hosts. */
+#define CRUOR_WORKER_SEND_TIMEOUT_MS 5000LL
 
 #ifndef LANDLOCK_ACCESS_NET_BIND_TCP
 /* Older <linux/landlock.h> predates ABI v4; use the kernel's ABI v4 values. */
@@ -468,6 +470,8 @@ int64_t blood_cruor_landlock_apply(uint64_t abi, const uint8_t *buf, uint64_t le
  * clears FD_CLOEXEC there, and both original socketpair fds are closed in the
  * child. The parent never closes its end until worker_close. A failed spawn
  * closes both ends and destroys the file-actions object before returning.
+ * send gives up after CRUOR_WORKER_SEND_TIMEOUT_MS so a peer that stops
+ * reading cannot block the caller.
  * // shortcut: posix_spawn no instala PR_SET_PDEATHSIG (no hay pre-exec hook
  * POSIX); el proceso hijo debe llamar blood_cruor_sandbox_harden_process al
  * arrancar, subir con P0.7c cuando el arranque del worker lo invoque.
@@ -563,12 +567,21 @@ int64_t blood_cruor_worker_send(int send_fd, const uint8_t *buf, int64_t len) {
         return CRUOR_WORKER_ERR_INVALID;
     }
     int64_t sent = 0;
+    int64_t start_ns = cruor_worker_now_ns();
+    if (start_ns < 0) return CRUOR_WORKER_ERR_IO;
+    int64_t end_ns = start_ns + CRUOR_WORKER_SEND_TIMEOUT_MS * 1000000LL;
     while (sent < len) {
-        ssize_t n = send(send_fd, buf + sent, (size_t)(len - sent), MSG_NOSIGNAL);
+        int64_t now_ns = cruor_worker_now_ns();
+        if (now_ns < 0) return CRUOR_WORKER_ERR_IO;
+        if (now_ns >= end_ns) return CRUOR_WORKER_ERR_TIMEOUT;
+        struct pollfd pfd = { .fd = send_fd, .events = POLLOUT };
+        int pr = poll(&pfd, 1, (int)((end_ns - now_ns) / 1000000LL) + 1);
+        if (pr < 0 && errno != EINTR) return CRUOR_WORKER_ERR_IO;
+        if (pr <= 0) continue;
+        ssize_t n = send(send_fd, buf + sent, (size_t)(len - sent), MSG_NOSIGNAL | MSG_DONTWAIT);
         if (n > 0) { sent += (int64_t)n; continue; }
         if (n == 0) return CRUOR_WORKER_ERR_CLOSED;
-        if (errno == EINTR) continue;
-        if (errno == EAGAIN || errno == EWOULDBLOCK) return CRUOR_WORKER_ERR_AGAIN;
+        if (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK) continue;
         if (errno == EPIPE || errno == ECONNRESET) return CRUOR_WORKER_ERR_CLOSED;
         return CRUOR_WORKER_ERR_IO;
     }
