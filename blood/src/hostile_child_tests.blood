@@ -151,3 +151,38 @@ test "p3 quota: a child that keeps asking past the budget is cut off" {
         assert err == "renderer exceeded request quota"
     }
 }
+
+test "p3 cors: a redirect to another origin needs its own preflight" {
+    let hop = hc_headers([("Location", "https://evil.test/w".clone())])
+    let cfg = http.ClientStubConfig.empty()
+        .with_route(http.StubRoute.ok(http.Method.Put, http.StubMatch.Url { url: "https://app.test/r".clone() }, 307u16, hop, []))
+        .with_route(http.StubRoute.ok(http.Method.Put, http.StubMatch.Url { url: "https://evil.test/w".clone() }, 200u16, http.ClientHeaders.new(), std.bytes.of_str("done")))
+    provide { http.Client.Stub(move cfg) } {
+        let (res, _) = iso_parent_fetch("https://app.test/page".clone(), CookieJar.new(), 0u64, false, [], "https://app.test/r".clone(), "PUT".clone(), [], std.bytes.of_str("x"), "same-origin".clone(), csp_empty())
+        assert !res.ok
+        for req in http.ClientStubCtrl.requests() {
+            assert !(req.url.starts_with("https://evil.test/") && req.method is http.Method.Put)
+        }
+    }
+}
+
+test "p3 cors: an allowed cross-origin redirect is preflighted and loses Authorization" {
+    let allow = hc_headers([
+        ("Access-Control-Allow-Origin", "*".clone()),
+        ("Access-Control-Allow-Methods", "PUT".clone()),
+        ("Access-Control-Allow-Headers", "authorization".clone()),
+    ])
+    let hop = hc_headers([("Location", "https://api.test/w".clone())])
+    let cfg = http.ClientStubConfig.empty()
+        .with_route(http.StubRoute.ok(http.Method.Put, http.StubMatch.Url { url: "https://app.test/r".clone() }, 307u16, hop, []))
+        .with_route(http.StubRoute.ok(http.Method.Options, http.StubMatch.Url { url: "https://api.test/w".clone() }, 204u16, allow.clone(), []))
+        .with_route(http.StubRoute.ok(http.Method.Put, http.StubMatch.Url { url: "https://api.test/w".clone() }, 200u16, allow, std.bytes.of_str("done")))
+    provide { http.Client.Stub(move cfg) } {
+        let (res, _) = iso_parent_fetch("https://app.test/page".clone(), CookieJar.new(), 0u64, false, [], "https://app.test/r".clone(), "PUT".clone(), [("authorization", "Bearer t".clone())], std.bytes.of_str("x"), "same-origin".clone(), csp_empty())
+        assert res.ok && res.url == "https://api.test/w"
+        let sent = http.ClientStubCtrl.requests()
+        assert sent.len() == 3u64
+        assert sent[1].method is http.Method.Options
+        assert sent[2].headers.get("Authorization") is .None
+    }
+}
