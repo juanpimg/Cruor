@@ -41,6 +41,8 @@
 #include <unistd.h>
 #include <fcntl.h>
 #include <sys/syscall.h>
+#include <sys/stat.h>
+#include <linux/sched.h>
 #include <sys/types.h>
 #include "sandbox_linux.h"
 #ifdef __linux__
@@ -51,6 +53,7 @@
 #include <sys/prctl.h>
 #include <sys/resource.h>
 #include <sys/ioctl.h>
+#include <sys/mman.h>
 #include <sys/socket.h>
 #include <sys/wait.h>
 #include <signal.h>
@@ -213,11 +216,12 @@ static uint32_t cruor_nr(struct cruor_nr_pair p) {
  * <asm-generic/unistd.h> (aarch64). Only what the headless renderer needs:
  * file I/O, memory, signals, clocks, entropy and process bookkeeping.
  * fork/vfork/clone/clone3/ptrace/unshare/execve/mount/kexec are absent.
- * kill/tgkill/prlimit64/fcntl are filtered by argument below, not listed here.
+ * kill/tgkill/prlimit64/fcntl/mmap/mprotect/socket are filtered by argument
+ * below, not listed here.
  * // shortcut: allowlist headless-only, subir con P0.7 proceso por documento.
  */
 static const struct cruor_nr_pair cruor_base_nrs[] = {
-    {0, 63}, {1, 64}, {3, 57}, {7, CRUOR_NR_NONE}, {5, 80}, {8, 62}, {9, 222}, {10, 226},
+    {0, 63}, {1, 64}, {3, 57}, {7, CRUOR_NR_NONE}, {5, 80}, {8, 62},
     {11, 215}, {12, 214}, {13, 134}, {14, 135}, {15, 139}, {17, 67},
     {18, 68}, {19, 65}, {20, 66}, {24, 124}, {25, 216}, {28, 233},
     {32, 23}, {33, 24}, {35, 101}, {39, 172}, {44, 206}, {45, 207},
@@ -237,12 +241,24 @@ static const struct cruor_nr_pair cruor_base_nrs[] = {
  * EACCES when the policy denies network (defense in depth over Landlock).
  * sendto/recvfrom stay in the base allowlist because glibc implements
  * send(2)/recv(2) with them for the inherited AF_UNIX worker socket; socket
- * creation, connect, bind, listen, accept and socketpair remain denied, so no
- * new network channel can be opened. */
+ * creation is filtered by domain/type below, and connect, bind, listen, accept
+ * and socketpair remain denied, so no new network channel can be opened. */
 static const struct cruor_nr_pair cruor_net_nrs[] = {
-    {41, 198}, {42, 203}, {48, 210}, {49, 200},
+    {42, 203}, {48, 210}, {49, 200},
     {50, 201}, {51, 204}, {52, 205}, {53, 199}, {54, 208}, {55, 209},
     {288, 242},
+};
+
+/* Only the network profile (allow_network != 0), as seen on real page loads:
+ * sendmmsg and recvmsg (resolver and transport, with ioctl(FIONREAD)), eventfd2
+ * and epoll_pwait2 (async runtime), fchmod, mkdir, mkdirat and unlink (HTTP cache;
+ * aarch64 has only unlinkat). Without network they are not listed at all, so the renderer
+ * is still killed.
+ * The fetch thread pool also needs threads: clone(2) only with CLONE_THREAD
+ * (a new process is killed); clone3 returns ENOSYS because its flags live in
+ * memory the filter cannot read, and glibc then falls back to clone. */
+static const struct cruor_nr_pair cruor_net_profile_nrs[] = {
+    {307, 269}, {47, 212}, {290, 19}, {441, 441}, {91, 52}, {87, 35}, {258, 34}, {83, 34},
 };
 
 /* Installs a deny-by-default classic BPF filter (seccomp(2),
@@ -250,7 +266,11 @@ static const struct cruor_nr_pair cruor_net_nrs[] = {
  * the allowlist is killed with SECCOMP_RET_KILL_PROCESS (SIGSYS, uncatchable).
  * kill/tgkill/prlimit64 only reach the sandboxed process itself and fcntl may
  * not hand signal ownership to another process; both fail with EPERM.
- * // shortcut: ioctl(2) solo TCGETS/TIOCGWINSZ con argumento alto 0; subir si
+ * mmap/mprotect reject PROT_EXEC (the renderer is ahead-of-time compiled and
+ * has no JIT); socket with network allows only AF_UNIX/AF_INET/AF_INET6
+ * SOCK_STREAM/SOCK_DGRAM, while socket without network is already denied with
+ * EACCES. Argument denials fail with EPERM.
+ * // shortcut: ioctl(2) solo TCGETS/TIOCGWINSZ (petición en args[1]); subir si
  * el headless necesita más ioctls.
  * // shortcut: x32 ABI queda fuera por comparación exacta de nr; subir si se
  * compila un binario x32.
@@ -263,19 +283,27 @@ static int64_t cruor_install_seccomp(uint64_t allow_network) {
     for (uint32_t i = 0; i < CRUOR_NR_LEN(cruor_net_nrs); i++) {
         net_n++;
     }
-    uint32_t allow_checks = base_n + (allow_network != 0u ? net_n : 0u);
-    uint32_t net_checks = allow_network == 0u ? net_n : 0u;
+    uint32_t extra_n = allow_network != 0u ? (uint32_t)CRUOR_NR_LEN(cruor_net_profile_nrs) : 0u;
+    uint32_t fionread_n = allow_network != 0u ? 1u : 0u;
+    uint32_t allow_checks = base_n + (allow_network != 0u ? net_n + extra_n : 0u);
+    uint32_t net_checks = allow_network == 0u ? net_n + 1u : 0u; /* + socket */
     uint32_t check0 = 4u;
-    /* kill, tgkill, prlimit64, fcntl, ioctl */
     uint32_t arg_check = check0 + allow_checks + net_checks;
-    uint32_t ioctl_block = arg_check + 5u;
-    uint32_t pid_block = ioctl_block + 5u;    /* 2: load pid, == self */
+    uint32_t prot_block = arg_check + 2u + (allow_network != 0u ? 1u : 0u);
+    uint32_t socket_block = prot_block + 2u;
+    /* kill, tgkill, prlimit64, fcntl, ioctl */
+    uint32_t arg_chain = socket_block + (allow_network != 0u ? 8u : 0u);
+    uint32_t thread_n = allow_network != 0u ? 2u : 0u; /* clone3, clone */
+    uint32_t ioctl_block = arg_chain + 5u + thread_n;
+    uint32_t pid_block = ioctl_block + 5u + fionread_n; /* 2: load pid, == self */
     uint32_t rlimit_block = pid_block + 2u;   /* 3: load pid, == 0 or self */
     uint32_t fcntl_block = rlimit_block + 3u; /* 3: load cmd, != F_SETOWN[_EX] */
-    uint32_t deny_idx = fcntl_block + 3u;
+    uint32_t clone_block = fcntl_block + 3u;  /* 2: load flags, CLONE_THREAD */
+    uint32_t deny_idx = clone_block + thread_n;
     uint32_t eperm_idx = deny_idx + 1u;
-    uint32_t net_errno_idx = eperm_idx + 1u;
-    uint32_t allow_idx = net_errno_idx + (net_checks > 0u ? 1u : 0u);
+    /* One more verdict: EACCES without network, ENOSYS (clone3) with it. */
+    uint32_t errno_idx = eperm_idx + 1u;
+    uint32_t allow_idx = errno_idx + 1u;
     uint32_t total = allow_idx + 1u;
     if (total > CRUOR_BPF_MAX || allow_idx > 255u) return CRUOR_HARDEN_ERR_SECCOMP;
 
@@ -295,6 +323,8 @@ static int64_t cruor_install_seccomp(uint64_t allow_network) {
     CRUOR_EQ_TO(CRUOR_SECCOMP_ARCH, 3u, 2u);
     prog[n++] = (struct sock_filter)BPF_STMT(BPF_RET | BPF_K, (uint32_t)SECCOMP_RET_KILL_PROCESS);
     prog[n++] = (struct sock_filter)BPF_STMT(BPF_LD | BPF_W | BPF_ABS, (uint32_t)offsetof(struct seccomp_data, nr));
+    uint32_t args0 = (uint32_t)offsetof(struct seccomp_data, args);
+    uint32_t args1 = args0 + sizeof(uint64_t);
 
     for (uint32_t i = 0; i < CRUOR_NR_LEN(cruor_base_nrs); i++) {
         uint32_t nr = cruor_nr(cruor_base_nrs[i]);
@@ -305,27 +335,62 @@ static int64_t cruor_install_seccomp(uint64_t allow_network) {
         for (uint32_t i = 0; i < CRUOR_NR_LEN(cruor_net_nrs); i++) {
             CRUOR_EQ_TO(cruor_nr(cruor_net_nrs[i]), allow_idx, 0u);
         }
+        for (uint32_t i = 0; i < extra_n; i++) {
+            CRUOR_EQ_TO(cruor_nr(cruor_net_profile_nrs[i]), allow_idx, 0u);
+        }
     } else {
         for (uint32_t i = 0; i < CRUOR_NR_LEN(cruor_net_nrs); i++) {
-            CRUOR_EQ_TO(cruor_nr(cruor_net_nrs[i]), net_errno_idx, 0u);
+            CRUOR_EQ_TO(cruor_nr(cruor_net_nrs[i]), errno_idx, 0u);
         }
+        /* With network denied, no socket of any domain/type can be created. */
+        CRUOR_EQ_TO(CRUOR_NR(41, 198), errno_idx, 0u);
     }
-    /* ioctl(2): check the high half of args[2] is zero and the request is
-     * read-only terminal/winsize (TCGETS/TIOCGWINSZ, asm-generic/ioctls.h). */
+    /* mmap(addr, len, prot, ...) and mprotect(addr, len, prot): args[2] holds
+     * prot (PROT_EXEC = 0x4, asm-generic/mman-common.h). The Blood renderer is
+     * ahead-of-time compiled and has no JIT, so executable mappings are denied. */
+    CRUOR_EQ_TO(CRUOR_NR(9, 222), prot_block, 0u);
+    CRUOR_EQ_TO(CRUOR_NR(10, 226), prot_block, allow_network != 0u ? 0u : arg_chain);
+    if (allow_network != 0u) CRUOR_EQ_TO(CRUOR_NR(41, 198), socket_block, arg_chain);
+    prog[n++] = (struct sock_filter)BPF_STMT(BPF_LD | BPF_W | BPF_ABS,
+        args0 + 2u * sizeof(uint64_t));
+    {
+        uint32_t at = n++;
+        prog[at] = (struct sock_filter)BPF_JUMP(BPF_JMP | BPF_JSET | BPF_K, (uint32_t)PROT_EXEC,
+            (uint8_t)(eperm_idx - (at + 1u)), (uint8_t)(allow_idx - (at + 1u)));
+    }
+    if (allow_network != 0u) {
+        /* socket(domain, type, protocol): args[0] domain, args[1] type with
+         * SOCK_NONBLOCK/SOCK_CLOEXEC flag bits. Only TCP/UDP/IPC sockets. */
+        prog[n++] = (struct sock_filter)BPF_STMT(BPF_LD | BPF_W | BPF_ABS, args0);
+        CRUOR_EQ_TO(AF_UNIX, socket_block + 4u, 0u);
+        CRUOR_EQ_TO(AF_INET, socket_block + 4u, 0u);
+        CRUOR_EQ_TO(AF_INET6, socket_block + 4u, eperm_idx);
+        prog[n++] = (struct sock_filter)BPF_STMT(BPF_LD | BPF_W | BPF_ABS, args1);
+        prog[n++] = (struct sock_filter)BPF_STMT(BPF_ALU | BPF_AND | BPF_K, 0x7FFU);
+        CRUOR_EQ_TO(SOCK_STREAM, allow_idx, 0u);
+        CRUOR_EQ_TO(SOCK_DGRAM, allow_idx, eperm_idx);
+    }
+    /* ioctl(fd, request, arg): only the request, args[1], with a zero high
+     * half: read-only terminal/winsize (TCGETS/TIOCGWINSZ,
+     * asm-generic/ioctls.h), plus FIONREAD with network. */
     uint32_t self = (uint32_t)getpid();
-    uint32_t args0 = (uint32_t)offsetof(struct seccomp_data, args);
-    uint32_t args1 = args0 + sizeof(uint64_t);
     CRUOR_EQ_TO(CRUOR_NR(62, 129), pid_block, 0u);
     CRUOR_EQ_TO(CRUOR_NR(234, 131), pid_block, 0u);
     CRUOR_EQ_TO(CRUOR_NR(302, 261), rlimit_block, 0u);
     CRUOR_EQ_TO(CRUOR_NR(72, 25), fcntl_block, 0u);
+    if (thread_n != 0u) {
+        CRUOR_EQ_TO(CRUOR_NR(435, 435), errno_idx, 0u);
+        CRUOR_EQ_TO(CRUOR_NR(56, 220), clone_block, 0u);
+    }
     /* Anything that is not ioctl(2) here is outside the allowlist. */
     CRUOR_EQ_TO(CRUOR_NR(16, 29), ioctl_block, deny_idx);
-    uint32_t args2 = (uint32_t)offsetof(struct seccomp_data, args) + 2u * sizeof(uint64_t);
-    prog[n++] = (struct sock_filter)BPF_STMT(BPF_LD | BPF_W | BPF_ABS, args2 + 4u);
+    prog[n++] = (struct sock_filter)BPF_STMT(BPF_LD | BPF_W | BPF_ABS, args1 + 4u);
     CRUOR_EQ_TO(0u, 0u, deny_idx);
-    prog[n++] = (struct sock_filter)BPF_STMT(BPF_LD | BPF_W | BPF_ABS, args2);
+    prog[n++] = (struct sock_filter)BPF_STMT(BPF_LD | BPF_W | BPF_ABS, args1);
     CRUOR_EQ_TO((uint32_t)TCGETS, allow_idx, 0u);
+    if (fionread_n != 0u) {
+        CRUOR_EQ_TO((uint32_t)FIONREAD, allow_idx, 0u);
+    }
     CRUOR_EQ_TO((uint32_t)TIOCGWINSZ, allow_idx, deny_idx);
     prog[n++] = (struct sock_filter)BPF_STMT(BPF_LD | BPF_W | BPF_ABS, args0);
     CRUOR_EQ_TO(self, allow_idx, eperm_idx);
@@ -335,13 +400,18 @@ static int64_t cruor_install_seccomp(uint64_t allow_network) {
     prog[n++] = (struct sock_filter)BPF_STMT(BPF_LD | BPF_W | BPF_ABS, args1);
     CRUOR_EQ_TO((uint32_t)F_SETOWN, eperm_idx, 0u);
     CRUOR_EQ_TO((uint32_t)F_SETOWN_EX, eperm_idx, allow_idx);
+    if (thread_n != 0u) {
+        prog[n++] = (struct sock_filter)BPF_STMT(BPF_LD | BPF_W | BPF_ABS, args0);
+        uint32_t at = n++;
+        prog[at] = (struct sock_filter)BPF_JUMP(BPF_JMP | BPF_JSET | BPF_K, (uint32_t)CLONE_THREAD,
+            (uint8_t)(allow_idx - (at + 1u)), (uint8_t)(deny_idx - (at + 1u)));
+    }
 #undef CRUOR_EQ_TO
 
     prog[n++] = (struct sock_filter)BPF_STMT(BPF_RET | BPF_K, (uint32_t)SECCOMP_RET_KILL_PROCESS);
     prog[n++] = (struct sock_filter)BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ERRNO | (uint32_t)EPERM);
-    if (net_checks > 0u) {
-        prog[n++] = (struct sock_filter)BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ERRNO | (uint32_t)EACCES);
-    }
+    prog[n++] = (struct sock_filter)BPF_STMT(BPF_RET | BPF_K,
+        SECCOMP_RET_ERRNO | (uint32_t)(thread_n != 0u ? ENOSYS : EACCES));
     prog[n++] = (struct sock_filter)BPF_STMT(BPF_RET | BPF_K, (uint32_t)SECCOMP_RET_ALLOW);
     if (n != total) return CRUOR_HARDEN_ERR_SECCOMP;
 
@@ -440,6 +510,14 @@ int64_t blood_cruor_landlock_apply(uint64_t abi, const uint8_t *buf, uint64_t le
         memset(&pb, 0, sizeof pb);
         pb.allowed_access = access_for(flags, abi) & handled;
         pb.parent_fd = fd;
+        /* A rule on a single file may only carry file rights (else EINVAL). */
+        struct stat info;
+        if (fstat(fd, &info) == 0 && !S_ISDIR(info.st_mode)) {
+            uint64_t file_rights = LANDLOCK_ACCESS_FS_EXECUTE | LANDLOCK_ACCESS_FS_WRITE_FILE |
+                                   LANDLOCK_ACCESS_FS_READ_FILE;
+            if (abi >= 3) file_rights |= LANDLOCK_ACCESS_FS_TRUNCATE;
+            pb.allowed_access &= file_rights;
+        }
         long rc = syscall(SYS_landlock_add_rule, ruleset, LANDLOCK_RULE_PATH_BENEATH, &pb, 0);
         close(fd);
         if (rc < 0) { close(ruleset); return -1; }
