@@ -80,11 +80,12 @@
 /* Older <linux/landlock.h> predates ABI v4; use the kernel's ABI v4 values. */
 #define LANDLOCK_ACCESS_NET_BIND_TCP (1ULL << 0)
 #define LANDLOCK_ACCESS_NET_CONNECT_TCP (1ULL << 1)
-#define CRUOR_LANDLOCK_LEGACY_NET_HEADER 1
-struct cruor_landlock_ruleset_attr_v4 {
-    uint64_t handled_access_fs;
-    uint64_t handled_access_net;
-};
+#endif
+
+#define CRUOR_LANDLOCK_SCOPE_ABI 6
+#ifndef LANDLOCK_SCOPE_SIGNAL
+#define LANDLOCK_SCOPE_ABSTRACT_UNIX_SOCKET (1ULL << 0)
+#define LANDLOCK_SCOPE_SIGNAL (1ULL << 1)
 #endif
 
 #ifdef __linux__
@@ -154,26 +155,31 @@ static uint64_t access_for(uint8_t flags, uint64_t abi) {
     return r;
 }
 
-/* Ruleset that denies TCP bind/connect by default: handled_access_net is set
- * and no LANDLOCK_RULE_NET_PORT rule is ever added. */
-static int create_deny_net_ruleset(uint64_t handled_access_fs) {
-#ifdef CRUOR_LANDLOCK_LEGACY_NET_HEADER
-    struct cruor_landlock_ruleset_attr_v4 attr;
-#else
-    struct landlock_ruleset_attr attr;
-#endif
-    memset(&attr, 0, sizeof attr);
-    attr.handled_access_fs = handled_access_fs;
-    attr.handled_access_net = LANDLOCK_ACCESS_NET_BIND_TCP | LANDLOCK_ACCESS_NET_CONNECT_TCP;
-    return (int)syscall(SYS_landlock_create_ruleset, &attr, sizeof attr, 0);
-}
+/* Local copy of struct landlock_ruleset_attr so that older headers still build;
+ * the size passed to the kernel matches the ABI that introduced each field. */
+struct cruor_landlock_ruleset_attr {
+    uint64_t handled_access_fs;
+    uint64_t handled_access_net; /* ABI v4 */
+    uint64_t scoped;             /* ABI v6 */
+};
 
-/* Filesystem-only ruleset: handled_access_net remains 0 (network untouched). */
-static int create_fs_ruleset(uint64_t handled_access_fs) {
-    struct landlock_ruleset_attr attr;
+/* deny_net: handled_access_net is set and no LANDLOCK_RULE_NET_PORT rule is
+ * ever added. ABI v6+ also scopes signals and abstract AF_UNIX sockets to the
+ * sandbox domain (Landlock "IPC scoping"). */
+static int create_ruleset(uint64_t handled_access_fs, int deny_net, uint64_t abi) {
+    struct cruor_landlock_ruleset_attr attr;
     memset(&attr, 0, sizeof attr);
     attr.handled_access_fs = handled_access_fs;
-    return (int)syscall(SYS_landlock_create_ruleset, &attr, sizeof attr, 0);
+    size_t size = sizeof attr.handled_access_fs;
+    if (deny_net) {
+        attr.handled_access_net = LANDLOCK_ACCESS_NET_BIND_TCP | LANDLOCK_ACCESS_NET_CONNECT_TCP;
+        size = offsetof(struct cruor_landlock_ruleset_attr, scoped);
+    }
+    if (abi >= CRUOR_LANDLOCK_SCOPE_ABI) {
+        attr.scoped = LANDLOCK_SCOPE_ABSTRACT_UNIX_SOCKET | LANDLOCK_SCOPE_SIGNAL;
+        size = sizeof attr;
+    }
+    return (int)syscall(SYS_landlock_create_ruleset, &attr, size, 0);
 }
 
 /* --- WP P0.5: process hardening (prctl(2), setrlimit(2), seccomp(2)) ------ */
@@ -193,7 +199,7 @@ static int create_fs_ruleset(uint64_t handled_access_fs) {
 
 #define CRUOR_NR_NONE 0xFFFFFFFFU
 #define CRUOR_NR_LEN(a) (sizeof(a) / sizeof((a)[0]))
-#define CRUOR_BPF_MAX 112U
+#define CRUOR_BPF_MAX 160U
 
 struct cruor_nr_pair { uint32_t x86; uint32_t arm; };
 
@@ -205,6 +211,7 @@ static uint32_t cruor_nr(struct cruor_nr_pair p) {
  * <asm-generic/unistd.h> (aarch64). Only what the headless renderer needs:
  * file I/O, memory, signals, clocks, entropy and process bookkeeping.
  * fork/vfork/clone/clone3/ptrace/unshare/execve/mount/kexec are absent.
+ * kill/tgkill/prlimit64/fcntl are filtered by argument below, not listed here.
  * // shortcut: allowlist headless-only, subir con P0.7 proceso por documento.
  */
 static const struct cruor_nr_pair cruor_base_nrs[] = {
@@ -212,15 +219,15 @@ static const struct cruor_nr_pair cruor_base_nrs[] = {
     {11, 215}, {12, 214}, {13, 134}, {14, 135}, {15, 139}, {17, 67},
     {18, 68}, {19, 65}, {20, 66}, {24, 124}, {25, 216}, {28, 233},
     {32, 23}, {33, 24}, {35, 101}, {39, 172}, {44, 206}, {45, 207},
-    {60, 93}, {62, 129}, {63, 160}, {72, 25}, {74, 82}, {75, 83}, {79, 17},
+    {60, 93}, {63, 160}, {74, 82}, {75, 83}, {79, 17},
     {89, 78}, {95, 166},
     {96, 169}, {98, 165}, {99, 179}, {102, 174}, {104, 176}, {107, 175},
     {108, 177}, {110, 173}, {131, 132}, {137, 43}, {138, 44}, {157, 167},
     {158, CRUOR_NR_NONE}, {186, 178}, {202, 98}, {204, 123}, {217, 61},
     {218, 96}, {228, 113}, {229, 114}, {230, 115}, {231, 94}, {232, 22},
-    {233, 21}, {234, 131}, {257, 56}, {262, 79}, {264, 38}, {267, 78},
+    {233, 21}, {257, 56}, {262, 79}, {264, 38}, {267, 78},
     {269, 48}, {270, 72}, {271, 73}, {273, 99}, {281, 22}, {291, 20},
-    {292, 24}, {293, 59}, {302, 261}, {316, 276}, {318, 278}, {332, 291},
+    {292, 24}, {293, 59}, {316, 276}, {318, 278}, {332, 291},
     {334, 293}, {437, 437}, {439, 439},
 };
 
@@ -239,6 +246,8 @@ static const struct cruor_nr_pair cruor_net_nrs[] = {
 /* Installs a deny-by-default classic BPF filter (seccomp(2),
  * SECCOMP_SET_MODE_FILTER). Non-matching AUDIT_ARCH_* or any syscall outside
  * the allowlist is killed with SECCOMP_RET_KILL_PROCESS (SIGSYS, uncatchable).
+ * kill/tgkill/prlimit64 only reach the sandboxed process itself and fcntl may
+ * not hand signal ownership to another process; both fail with EPERM.
  * // shortcut: ioctl(2) solo TCGETS/TIOCGWINSZ con argumento alto 0; subir si
  * el headless necesita más ioctls.
  * // shortcut: x32 ABI queda fuera por comparación exacta de nr; subir si se
@@ -255,10 +264,15 @@ static int64_t cruor_install_seccomp(uint64_t allow_network) {
     uint32_t allow_checks = base_n + (allow_network != 0u ? net_n : 0u);
     uint32_t net_checks = allow_network == 0u ? net_n : 0u;
     uint32_t check0 = 4u;
-    uint32_t ioctl_check = check0 + allow_checks + net_checks;
-    uint32_t ioctl_block = ioctl_check + 1u;
-    uint32_t deny_idx = ioctl_block + 5u;
-    uint32_t net_errno_idx = deny_idx + 1u;
+    /* kill, tgkill, prlimit64, fcntl, ioctl */
+    uint32_t arg_check = check0 + allow_checks + net_checks;
+    uint32_t ioctl_block = arg_check + 5u;
+    uint32_t pid_block = ioctl_block + 5u;    /* 2: load pid, == self */
+    uint32_t rlimit_block = pid_block + 2u;   /* 3: load pid, == 0 or self */
+    uint32_t fcntl_block = rlimit_block + 3u; /* 3: load cmd, != F_SETOWN[_EX] */
+    uint32_t deny_idx = fcntl_block + 3u;
+    uint32_t eperm_idx = deny_idx + 1u;
+    uint32_t net_errno_idx = eperm_idx + 1u;
     uint32_t allow_idx = net_errno_idx + (net_checks > 0u ? 1u : 0u);
     uint32_t total = allow_idx + 1u;
     if (total > CRUOR_BPF_MAX || allow_idx > 255u) return CRUOR_HARDEN_ERR_SECCOMP;
@@ -296,16 +310,33 @@ static int64_t cruor_install_seccomp(uint64_t allow_network) {
     }
     /* ioctl(2): check the high half of args[2] is zero and the request is
      * read-only terminal/winsize (TCGETS/TIOCGWINSZ, asm-generic/ioctls.h). */
+    uint32_t self = (uint32_t)getpid();
+    uint32_t args0 = (uint32_t)offsetof(struct seccomp_data, args);
+    uint32_t args1 = args0 + sizeof(uint64_t);
+    CRUOR_EQ_TO(CRUOR_NR(62, 129), pid_block, 0u);
+    CRUOR_EQ_TO(CRUOR_NR(234, 131), pid_block, 0u);
+    CRUOR_EQ_TO(CRUOR_NR(302, 261), rlimit_block, 0u);
+    CRUOR_EQ_TO(CRUOR_NR(72, 25), fcntl_block, 0u);
+    /* Anything that is not ioctl(2) here is outside the allowlist. */
     CRUOR_EQ_TO(CRUOR_NR(16, 29), ioctl_block, deny_idx);
     uint32_t args2 = (uint32_t)offsetof(struct seccomp_data, args) + 2u * sizeof(uint64_t);
     prog[n++] = (struct sock_filter)BPF_STMT(BPF_LD | BPF_W | BPF_ABS, args2 + 4u);
     CRUOR_EQ_TO(0u, 0u, deny_idx);
     prog[n++] = (struct sock_filter)BPF_STMT(BPF_LD | BPF_W | BPF_ABS, args2);
     CRUOR_EQ_TO((uint32_t)TCGETS, allow_idx, 0u);
-    CRUOR_EQ_TO((uint32_t)TIOCGWINSZ, allow_idx, 0u);
+    CRUOR_EQ_TO((uint32_t)TIOCGWINSZ, allow_idx, deny_idx);
+    prog[n++] = (struct sock_filter)BPF_STMT(BPF_LD | BPF_W | BPF_ABS, args0);
+    CRUOR_EQ_TO(self, allow_idx, eperm_idx);
+    prog[n++] = (struct sock_filter)BPF_STMT(BPF_LD | BPF_W | BPF_ABS, args0);
+    CRUOR_EQ_TO(0u, allow_idx, 0u);
+    CRUOR_EQ_TO(self, allow_idx, eperm_idx);
+    prog[n++] = (struct sock_filter)BPF_STMT(BPF_LD | BPF_W | BPF_ABS, args1);
+    CRUOR_EQ_TO((uint32_t)F_SETOWN, eperm_idx, 0u);
+    CRUOR_EQ_TO((uint32_t)F_SETOWN_EX, eperm_idx, allow_idx);
 #undef CRUOR_EQ_TO
 
     prog[n++] = (struct sock_filter)BPF_STMT(BPF_RET | BPF_K, (uint32_t)SECCOMP_RET_KILL_PROCESS);
+    prog[n++] = (struct sock_filter)BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ERRNO | (uint32_t)EPERM);
     if (net_checks > 0u) {
         prog[n++] = (struct sock_filter)BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ERRNO | (uint32_t)EACCES);
     }
@@ -384,8 +415,7 @@ int64_t blood_cruor_landlock_apply(uint64_t abi, const uint8_t *buf, uint64_t le
     if (deny_net && abi < CRUOR_LANDLOCK_NET_ABI) return -2;
 
     uint64_t handled = access_for(1u, abi) | access_for(2u, abi);
-    int ruleset = deny_net ? create_deny_net_ruleset(handled)
-                           : create_fs_ruleset(handled);
+    int ruleset = create_ruleset(handled, deny_net, abi);
     if (ruleset < 0) return -1;
 
     int64_t pos = 0;
@@ -504,6 +534,11 @@ int64_t blood_cruor_spawn_worker(
     }
     if (rc == 0 && parent_end != CRUOR_WORKER_CHILD_FD) {
         rc = posix_spawn_file_actions_addclose(&fa, parent_end);
+    }
+    /* Everything above the IPC socket (GPU, Wayland, files, sockets opened by
+     * the parent without FD_CLOEXEC) is closed before exec (glibc 2.34+). */
+    if (rc == 0) {
+        rc = posix_spawn_file_actions_addclosefrom_np(&fa, CRUOR_WORKER_CHILD_FD + 1);
     }
     pid_t spawned = 0;
     int actions_done = 0;
