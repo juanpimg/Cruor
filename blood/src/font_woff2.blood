@@ -1,13 +1,9 @@
 namespace cruor
 
 // WOFF2 container decoder (W3C WOFF2 §5) over first-party pkg/brotli.
-// Reconstructs a plain sfnt (TTF/OTF) byte buffer from an untransformed WOFF2
-// directory. Transformed tables (glyf/loca transform or hmtx transform) are
-// rejected safely until a dedicated reconstructor exists.
-//
-// shortcut: WOFF2 only accepts null-transformed tables (glyf/loca xform
-// version 3); real-world fonts with the default glyf transform are rejected
-// until the glyf/loca reconstructor lands (task WOFF2-T1).
+// Reconstructs a plain sfnt (TTF/OTF) byte buffer, including the default
+// glyf/loca transform (font_woff2_glyf.blood). Transformed hmtx and font
+// collections are rejected safely.
 
 const WOFF2_MAX_SFNT_BYTES: u64 = 67108864
 
@@ -48,6 +44,7 @@ struct Woff2Entry {
     tag: u32 = 0
     offset: u64 = 0
     length: u64 = 0
+    transformed: bool = false
 }
 
 fn woff2_checksum(bytes: [u8], off: u64, len: u64) -> u32 {
@@ -115,25 +112,36 @@ pub fn woff2_to_sfnt(bytes: [u8]) -> Option<Vec<u8>> {
         }
         let (orig_len, p1) = match woff2_u128(bytes, pos) { .Some(x) => x, .None => return .None }
         pos = p1
+        // glyf/loca: version 0 is the transform, 3 is null. Others: 0 is null.
         let is_glyf = tag == 0x676C7966 || tag == 0x6C6F6361
-        let transformed = if is_glyf { xver != 3 } else { xver != 0 }
-        if transformed { return .None }
+        let transformed = if is_glyf { xver == 0 } else { xver != 0 }
+        if is_glyf && xver != 0 && xver != 3 { return .None }
+        if !is_glyf && transformed { return .None }
         if orig_len > WOFF2_MAX_SFNT_BYTES { return .None }
-        if std.u64.saturating_add(data_len, orig_len) > WOFF2_MAX_SFNT_BYTES { return .None }
-        entries.push(Woff2Entry { tag: tag, offset: data_len, length: orig_len })
-        data_len += orig_len
+        let stored = orig_len
+        if transformed {
+            let (n, p2) = match woff2_u128(bytes, pos) { .Some(x) => x, .None => return .None }
+            pos = p2
+            if tag == 0x6C6F6361 && n != 0 { return .None }
+            stored = n
+        }
+        if stored > WOFF2_MAX_SFNT_BYTES { return .None }
+        if std.u64.saturating_add(data_len, stored) > WOFF2_MAX_SFNT_BYTES { return .None }
+        entries.push(Woff2Entry { tag: tag, offset: data_len, length: stored, transformed: transformed })
+        data_len += stored
         t += 1
     }
     if comp_len == 0 || pos + comp_len > bytes.len() { return .None }
     let out: Vec<u8> = []
     let dec_ok = true
     try {
-        let _ = brotli.decompress_into(bytes[pos..pos + comp_len], total_sfnt, mut out)?
+        let _ = brotli.decompress_into(bytes[pos..pos + comp_len], std.num.max(total_sfnt, data_len), mut out)?
     } catch {
         _ => { dec_ok = false }
     }
     if !dec_ok { return .None }
     if out.len() != data_len { return .None }
+    if !woff2_untransform(mut entries, mut out) { return .None }
 
     // Sort directory records by tag (sfnt requires ascending tags).
     let order: Vec<u64> = []
@@ -197,6 +205,35 @@ pub fn woff2_to_sfnt(bytes: [u8]) -> Option<Vec<u8>> {
         while q < pad { sfnt.push(0u8); q += 1 }
         k3 += 1
     }
-    if sfnt.len() != cur || sfnt.len() > total_sfnt { return .None }
+    if sfnt.len() != cur || sfnt.len() > WOFF2_MAX_SFNT_BYTES { return .None }
     .Some(sfnt)
+}
+
+// Replaces the transformed glyf/loca payloads with reconstructed tables,
+// appended to `data`, and switches head.indexToLocFormat to long.
+fn woff2_untransform(mut entries: Vec<Woff2Entry>, mut data: Vec<u8>) -> bool {
+    let glyf: u64 = 64
+    let loca: u64 = 64
+    let head: u64 = 64
+    for i in 0..entries.len() {
+        if entries[i].tag == 0x676C7966 { glyf = i }
+        if entries[i].tag == 0x6C6F6361 { loca = i }
+        if entries[i].tag == 0x68656164 { head = i }
+    }
+    let gt = glyf < 64 && entries[glyf].transformed
+    let lt = loca < 64 && entries[loca].transformed
+    if !gt && !lt { return true }
+    if !gt || !lt || head >= 64 || entries[head].length < 54 { return false }
+    let start = entries[glyf].offset
+    let rebuilt = woff2_reconstruct_glyf(data[start..start + entries[glyf].length])
+    let (g, l, _) = match rebuilt { .Some(x) => x, .None => return false }
+    entries[glyf].offset = data.len()
+    entries[glyf].length = g.len()
+    for b in g { data.push(b) }
+    entries[loca].offset = data.len()
+    entries[loca].length = l.len()
+    for b in l { data.push(b) }
+    data[entries[head].offset + 50] = 0
+    data[entries[head].offset + 51] = 1
+    true
 }

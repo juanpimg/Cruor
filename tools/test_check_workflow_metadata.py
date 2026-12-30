@@ -81,6 +81,38 @@ class WorkflowPolicyTests(unittest.TestCase):
             self.assertNotRegex(self.workflows[name], r"(?m)^  (workflow_dispatch|release|push):", name)
 
 
+    def test_blood_output_is_used_as_a_file(self) -> None:
+        # `blood build -o out` writes the binary blood/out, not a directory.
+        root = Path(__file__).resolve().parent.parent
+        texts = dict(self.workflows)
+        for path in [*root.glob("packaging/**/*"), *root.glob("docs/*.md"), root / "tools/install.sh"]:
+            if path.is_file():
+                texts[str(path.relative_to(root))] = path.read_text(errors="replace")
+        for name, text in texts.items():
+            self.assertNotRegex(text, r"\bout/cruor\b", name)
+        self.assertIn("./out --isolation-probe", self.workflows["ci.yml"])
+        self.assertIn('blood/out "${stage}/cruor"', self.workflows["release.yml"])
+
+
+    def test_ci_runs_on_phase_branches_without_duplicating_next(self) -> None:
+        ci = self.workflows["ci.yml"]
+        self.assertIn('branches: [main, next, "phase3/**", "phase4/**"]', ci)
+        self.assertIn("group: ci-${{ github.event_name }}-${{ github.ref }}", ci)
+        self.assertIn("cancel-in-progress: true", ci)
+        self.assertEqual(ci.count("github.head_ref == 'next'"), 4)
+        self.assertIn("'gates (run by push)' || 'gates'", ci)
+        self.assertIn("'blood (run by push)' || 'blood'", ci)
+
+    def test_ci_keeps_logs_and_binary_for_five_days_read_only(self) -> None:
+        ci = self.workflows["ci.yml"]
+        self.assertRegex(ci, r"(?m)^permissions:\n  contents: read\n\n")
+        self.assertNotRegex(ci, r": write\b")
+        for log in ("check", "test", "build"):
+            self.assertIn(f'2>&1 | tee "$RUNNER_TEMP/ci-logs/{log}.log"', ci)
+        self.assertEqual(ci.count("shell: bash # pipefail"), 3)
+        self.assertEqual(ci.count("retention-days: 5"), 2)
+
+
 class CliTests(unittest.TestCase):
     def test_cli_accepts_the_real_workflows(self) -> None:
         result = subprocess.run([sys.executable, str(MODULE_PATH)], capture_output=True, text=True)

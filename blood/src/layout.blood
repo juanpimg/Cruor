@@ -27,6 +27,8 @@ pub struct LayoutBox {
     style: Style,
     text: str,
     children: Vec<u64>,
+    // Text runs: fraction of a pixel (1/1024) the pen sits right of `x`.
+    sub_x: i64 = 0,
 }
 
 pub struct Layout { boxes: Vec<LayoutBox>, root: u64, res: Resources, depth: u64, measuring: bool = false, fonts: FontDb }
@@ -54,11 +56,18 @@ fn spacing_extra(text: str, st: Style) -> i64 {
     st.letter_spacing * chars.to_i64() + st.word_spacing * spaces.to_i64()
 }
 
+// Font size in 1/100 px; the fraction only counts while it still describes
+// `font_size` (some paths override the integer size alone).
+fn style_size_fp(st: Style) -> u64 {
+    let px = std.u64.saturating_mul(st.font_size, 100)
+    if st.font_size_fp > 0 && st.font_size_fp < px + 100 && px < st.font_size_fp + 100 { st.font_size_fp } else { px }
+}
+
 // Vector-font aware metrics (same advance grid as paint). With no FontDb
 // loaded the 16 px atlas tables remain the fallback.
 fn run_width_fonts(fonts: FontDb, text: str, st: Style) -> u64 {
     let base = if fonts.is_loaded() {
-        font_db_text_width(fonts, text, st.font_size, st.font_family, st.font_face_id,
+        font_db_text_width_fp(fonts, text, style_size_fp(st), st.font_family, st.font_face_id,
             st.bold, st.font_style == FONT_STYLE_ITALIC)
     } else {
         text_width_face(text, st.font_size, st.font_family, st.bold)
@@ -107,7 +116,7 @@ fn width_from_exact_fonts(exact: i64, text: str, st: Style) -> u64 {
 
 fn text_exact_fonts(fonts: FontDb, text: str, st: Style) -> i64 {
     if fonts.is_loaded() {
-        let e = font_db_text_exact(fonts, text, st.font_size, st.font_family, st.font_face_id,
+        let e = font_db_text_exact_fp(fonts, text, style_size_fp(st), st.font_family, st.font_face_id,
             st.bold, st.font_style == FONT_STYLE_ITALIC)
         if e > 0 { e } else { 0 }
     } else {
@@ -193,13 +202,26 @@ fn is_block_level(s: Style) -> bool {
 fn is_block_node(d: Dom, styles: Vec<Style>, node: u64) -> bool {
     if d.kind(node) == .Element {
         let tag = d.tag(node)
+        // A <br> is a forced break inside a line; only `clear` needs a box.
+        if tag == "br" { return styles[node].clear != .None }
         if tag == "pre" || tag == "aside" || tag == "dl" || tag == "dt" || tag == "dd"
             || tag == "figure" || tag == "figcaption" || tag == "address"
             || tag == "details" || tag == "summary" {
             return true
         }
     }
-    is_block_level(styles[node])
+    if is_block_level(styles[node]) { return true }
+    // CSS 2.2 §9.2.1.1: an inline box holding a block is split around it.
+    // shortcut: the whole inline lays out as a block and only direct children
+    // are checked, raise with real fragmentation in layout_inline.blood.
+    if d.kind(node) != .Element || styles[node].display != .Inline || d.tag(node) == "td" || d.tag(node) == "th" { return false }
+    for i in 0..d.child_count(node) {
+        let c = d.child(node, i)
+        let cs = styles[c]
+        if d.kind(c) == .Element && is_block_level(cs) && cs.float == .None
+            && cs.position != .Absolute && cs.position != .Fixed { return true }
+    }
+    false
 }
 
 // ---------------------------------------------------------------------------
