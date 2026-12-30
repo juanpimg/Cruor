@@ -18,7 +18,7 @@ namespace js
 // WHATWG HTML §8.1.6 (timers), §13.2.6.4.7 / DOM §4.6 (DOMContentLoaded).
 
 /// Hard cap on simultaneously pending timers, one-shot and repeating alike.
-pub const MAX_TIMERS: u64 = 64
+pub const MAX_TIMERS: u64 = 10_000
 
 const TIMER_KEY_PREFIX: str = "__timer|"
 const TIMER_MAX_SAFE_MS: u64 = 9_007_199_254_740_992
@@ -200,25 +200,32 @@ function __timer_add(fn, delay, repeat) {
   if (!(ms >= 0) || ms === Infinity) { ms = 0; }
   else { ms = Math.floor(ms); }
   var ls = document.__listeners;
-  var active = 0;
-  var max_id = 0;
-  if (ls) {
-    for (var k in ls) {
-      if (k.indexOf('__timer|') === 0) {
-        active = active + 1;
-        var parts = k.split('|');
-        var n = Number(parts[1]);
-        if (n > max_id) { max_id = n; }
+  // O(1) counters on document.__listeners (not globals, so scripts cannot
+  // hijack the id sequence); fall back to a full key scan if absent.
+  var active = Number(document.__timer_active || 0);
+  var max_id = Number(document.__timer_seq || 0);
+  if (document.__timer_active === undefined || document.__timer_seq === undefined) {
+    active = 0; max_id = 0;
+    if (ls) {
+      for (var k in ls) {
+        if (k.indexOf('__timer|') === 0) {
+          active = active + 1;
+          var parts = k.split('|');
+          var n = Number(parts[1]);
+          if (n > max_id) { max_id = n; }
+        }
       }
     }
   }
-  if (active >= 64 || max_id >= 9007199254740991) { return 0; }
+  if (active >= @@MAX_TIMERS@@ || max_id >= 9007199254740991) { return 0; }
   var id = max_id + 1;
   var due = Number(Date.now()) + ms;
   var kind = '__timer|' + String(id) + '|' + String(due) + '|' + (repeat ? 1 : 0) + '|' + String(ms);
   if (!ls) { ls = {}; document.__listeners = ls; }
   ls[kind] = [fn];
   if (!ls[kind] || ls[kind].length !== 1) { return 0; }
+  document.__timer_seq = id;
+  document.__timer_active = active + 1;
   return id;
 }
 function setTimeout(fn, delay) { return __timer_add(fn, delay, false); }
@@ -227,8 +234,12 @@ function __timer_clear(id) {
   var ls = document.__listeners;
   if (!ls) { return; }
   var prefix = '__timer|' + String(id) + '|';
+  var removed = 0;
   for (var k in ls) {
-    if (k.indexOf(prefix) === 0) { delete ls[k]; }
+    if (k.indexOf(prefix) === 0) { delete ls[k]; removed = removed + 1; }
+  }
+  if (removed > 0 && document.__timer_active !== undefined) {
+    document.__timer_active = Math.max(0, Number(document.__timer_active) - removed);
   }
 }
 function clearTimeout(id) { __timer_clear(id); }
@@ -239,7 +250,7 @@ function clearInterval(id) { __timer_clear(id); }
 /// Audit R2 #23: there is no writable `__timer_next` global; ids are derived
 /// from live timer keys so page scripts cannot hijack the counter.
 pub fn Interp.timers_install(mut ix: Interp) {
-    let _ = ix.run_source(TIMERS_BOOTSTRAP)
+    let _ = ix.run_source(TIMERS_BOOTSTRAP.replace("@@MAX_TIMERS@@", u64_text(MAX_TIMERS)))
 }
 
 fn Interp.timer_doc(ix: Interp) -> Option<u64> {
@@ -351,6 +362,12 @@ pub fn Interp.timers_store(mut ix: Interp, q: TimerQueue) {
         let key = timer_key(e.id, e.due_ms, e.repeat, e.interval_ms)
         ix.push_prop(listeners, key, Value.Obj(arr))
     }
+    let max_id: u64 = 0
+    for e in q.entries {
+        if e.id > max_id { max_id = e.id }
+    }
+    ix.define_data(doc, "__timer_active", Value.Number(q.entries.len().to_f64()))
+    ix.define_data(doc, "__timer_seq", Value.Number(max_id.to_f64()))
     let _ = next_id
 }
 
