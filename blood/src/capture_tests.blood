@@ -1,0 +1,71 @@
+namespace cruor
+
+test "capture viewport pads short pages with white and crops long ones" {
+    let red: Vec<u8> = []
+    for _ in 0..CAPTURE_WIDTH { red.push(255u8); red.push(0u8); red.push(0u8); red.push(255u8) }
+    let out = capture_viewport_rgba(red.view_of(), CAPTURE_WIDTH, 1)
+    assert out.len() == CAPTURE_WIDTH * CAPTURE_HEIGHT * 4
+    assert out[1] == 0u8
+    assert out[CAPTURE_WIDTH * 4 + 1] == 255u8
+}
+
+test "capture records HTTP errors and transport errors as failed" {
+    assert capture_response_record("https://a.test/", 200, 1).outcome == .Sent
+    let r = capture_response_record("https://a.test/x", 404, 1)
+    assert r.outcome == .Failed
+    assert r.failure == "http 404"
+    assert capture_error_record("https://a.test/", "dns a.test: nxdomain", 1).outcome == .Failed
+}
+
+test "capture lists referenced resources never requested, with a reason" {
+    let d = parse("<link rel=stylesheet href=/a.css><script src=https://www.google-analytics.com/g.js></script><img src=/i.png><img src=/j.png>")
+    let rows: Vec<NetRecord> = []
+    rows.push(capture_response_record("https://a.test/i.png", 200, 1))
+    let out = capture_skipped(capture_refs(d, "https://a.test/"), "https://a.test/", csp_empty(), rows.clone())
+    assert out.len() == 3
+    assert out[0].reason == "not requested: count/time budget or inserted by script"
+    assert out[1].reason == "skipped: tracker host"
+    assert out[2].url == "https://a.test/j.png"
+    assert capture_document_status(rows, "https://a.test/i.png") == 200
+}
+
+test "capture child reply round-trips and rejects hostile shapes" {
+    let info = CaptureInfo { text: "héllo \"q\"".clone() }
+    info.errors.push("x is not defined".clone())
+    info.refs.push(("img".clone(), "https://a.test/i.png".clone()))
+    let back = match capture_info_decode(capture_info_encode(info)) {
+        .Some(x) => x,
+        .None => CaptureInfo {},
+    }
+    assert back.text == "héllo \"q\""
+    assert back.errors.len() == 1 && back.refs.len() == 1
+    assert capture_info_decode("{\"text\":1,\"errors\":[],\"refs\":[]}").is_none()
+    assert capture_info_decode("{\"text\":\"\",\"errors\":[],\"refs\":[[\"img\"]]}").is_none()
+}
+
+test "capture peak RSS reads VmHWM" {
+    assert capture_peak_rss_kb("Name:\tcruor\nVmHWM:\t  2048 kB\n") == 2048
+    assert capture_peak_rss_kb("Name:\tcruor\n") == 0
+}
+
+test "capture report JSON carries errors, requests and phases" {
+    let report = CaptureReport { url: "https://a.test/".clone(), error: "http 403".clone(), status: 403 }
+    report.js_errors.push("x \"y\"".clone())
+    report.phases.push(CapturePhase { name: "document".clone(), ms: 7 })
+    report.requests.push(capture_response_record("https://a.test/", 403, 7))
+    let json = capture_report_json(report)
+    assert json.contains("\"ok\":false")
+    assert json.contains("\"failed\":true,\"reason\":\"http 403\"")
+    assert json.contains("\"js_errors\":[\"x \\\"y\\\"\"]")
+    assert json.contains("\"phases_ms\":{\"document\":7}")
+}
+
+test "capture visible text skips script and display none" {
+    provide { std.sys.MemFs } {
+        let d = parse("<style>.h{display:none}</style><p>Hello</p><p class=h>secret</p><script>var q=1</script>")
+        let text = capture_visible_text(d, 1024, ".", "", "")
+        assert text.contains("Hello")
+        assert !text.contains("secret")
+        assert !text.contains("var q")
+    }
+}
