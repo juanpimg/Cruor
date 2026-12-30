@@ -1,0 +1,227 @@
+namespace cruor
+
+// Regression tests for the isolated parent: the renderer child is hostile.
+
+fn hc_headers(pairs: Vec<(str, str)>) -> http.ClientHeaders {
+    let h = http.ClientHeaders.new()
+    for p in pairs { h.append(p.0.clone(), p.1.clone()) ?? () }
+    h
+}
+
+fn hc_cookie(req: http.ClientRequest) -> str {
+    match req.headers.get("Cookie") {
+        .Some(v) => v.clone(),
+        .None => "".clone(),
+    }
+}
+
+test "p3 redirect: subresource cookie is not replayed to another origin" {
+    let hop = hc_headers([("Location", "https://evil.test/x.css".clone())])
+    let cfg = http.ClientStubConfig.empty()
+        .with_route(http.StubRoute.ok(http.Method.Get, http.StubMatch.Url { url: "https://a.test/x.css".clone() }, 302u16, hop, []))
+        .with_route(http.StubRoute.ok(http.Method.Get, http.StubMatch.Url { url: "https://evil.test/x.css".clone() }, 200u16, http.ClientHeaders.new(), std.bytes.of_str("p{}")))
+    provide { http.Client.Stub(move cfg) } {
+        let body = fetch_remote_bytes_with_cookie_csp(
+            "https://a.test/x.css".clone(), 1024u64, "sid=secret".clone(), false,
+            csp_empty(), "https://a.test/p".clone(), "style".clone(),
+        )
+        assert body.len() == 3u64
+        let sent = http.ClientStubCtrl.requests()
+        assert sent.len() == 2u64
+        assert hc_cookie(sent[0].clone()) == "sid=secret"
+        assert hc_cookie(sent[1].clone()) == ""
+    }
+}
+
+fn hc_session() -> IsolationSession {
+    IsolationSession {
+        handle: WorkerHandle { fd: -1i32, pid: 0i64 },
+        client: WorkerClient.new(),
+        next_id: 2u64,
+        page_url: "a/b/c/page.html".clone(),
+        base_dir: "a/b/c".clone(),
+        allow_private: false,
+        allowed_origins: [],
+        req_count: 0u64,
+        req_bytes: 0u64,
+    }
+}
+
+test "p3 context: the child cannot widen the local root with its own context" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, http.Client.Stub(http.ClientStubConfig.empty()), WorkerProcess } {
+        std.sys.Fs.make_dir_all("a/b/c/sub".clone())?
+        std.sys.Fs.write("a/secret.png".clone(), std.bytes.of_str("secret"))?
+        let session = hc_session()
+        let _ = iso_handle_request(mut session, 1u64, ISO_KIND_IMAGE, "a/b/c/sub/x.css".clone(), "../../../secret.png".clone(), "a/b/c/page.html".clone(), "a/b/c".clone(), 0u64)
+        assert session.req_bytes == 0u64
+    }
+}
+
+test "p3 gesture: the child cannot open a local path from a web page" {
+    let s = State.empty()
+    s.url = "https://a.test/p".clone()
+    s.page_url = "https://a.test/p".clone()
+    let loaded = IsoLoaded.empty()
+    loaded.form = Option.Some(FormRequest { method: "GET".clone(), url: "/etc/passwd".clone(), content_type: "".clone(), body: "".clone() })
+    provide { std.sys.MemFs } {
+        iso_apply_loaded(mut s, move loaded)
+        assert s.pending is .None
+    }
+}
+
+test "p3 gesture: http targets pass, local ones need a local page and an activation" {
+    let get = FormRequest { method: "GET".clone(), url: "https://b.test/s".clone(), content_type: "".clone(), body: "".clone() }
+    let local = FormRequest { method: "GET".clone(), url: "d/next.html?q=1".clone(), content_type: "".clone(), body: "".clone() }
+    let outside = FormRequest { method: "GET".clone(), url: "/etc/passwd".clone(), content_type: "".clone(), body: "".clone() }
+    let post = FormRequest { method: "POST".clone(), url: "d/next.html".clone(), content_type: "".clone(), body: "".clone() }
+    assert iso_form_target_allowed("https://a.test/p".clone(), get.clone(), false)
+    assert iso_form_target_allowed("d/p.html".clone(), get, false)
+    assert iso_form_target_allowed("d/p.html".clone(), local.clone(), true)
+    assert !iso_form_target_allowed("d/p.html".clone(), local.clone(), false)
+    assert !iso_form_target_allowed("https://a.test/p".clone(), local, true)
+    assert !iso_form_target_allowed("d/p.html".clone(), outside, true)
+    assert !iso_form_target_allowed("d/p.html".clone(), post, true)
+}
+
+test "p3 sri: integrity is found under the document base href" {
+    let html = "<html><head><base href=\"/static/\"><script src=\"a.js\" integrity=\"sha256-abc\"></script></head></html>"
+    let meta = iso_resource_meta_from_dom(parse(html), "https://a.test/dir/p".clone())
+    let (integrity, _) = iso_lookup_meta(meta, "https://a.test/static/a.js".clone())
+    assert integrity == "sha256-abc"
+}
+
+fn hc_octal(bytes: Vec<u8>) -> str {
+    let out = ""
+    for b in bytes {
+        out.push_byte(92u8)
+        out.push_byte(48u8 + (b >> 6u8))
+        out.push_byte(48u8 + ((b >> 3u8) & 7u8))
+        out.push_byte(48u8 + (b & 7u8))
+    }
+    out
+}
+
+/// A real hostile child: `/bin/sh` writing `count` resource requests on fd 3.
+fn hc_flood(count: str, pause: str) -> Result<IsolationSession, i64> needs { WorkerProcess } {
+    let wire = sandbox_frame_encode_out(1u64, WorkerOut.Request { req_id: 1u64, kind: 99u32, context: "".clone(), url: "x".clone() })
+    let script = r#"i=0; while [ $i -lt "#.clone()
+    script.push(count)
+    script.push(r#" ]; do printf '"#)
+    script.push(hc_octal(wire))
+    script.push(r#"' >&3; "#)
+    script.push(pause)
+    script.push(r#"i=$((i+1)); done; /bin/sleep 8"#)
+    let h = match worker_spawn_validated("/bin/sh".clone(), ["sh".clone(), "-c".clone(), script], []) {
+        .Ok(x) => x,
+        .Err(e) => return .Err(e),
+    }
+    let session = hc_session()
+    session.handle = h
+    .Ok(session)
+}
+
+test "p3 deadline: a child that keeps sending frames is cut off" {
+    provide { std.sys.MemFs, std.sys.Clock.Live, http.Client.Stub(http.ClientStubConfig.empty()), WorkerProcess } {
+        let session = match hc_flood("12".clone(), "/bin/sleep 1; ".clone()) {
+            .Ok(x) => x,
+            .Err(_) => { assert false; return },
+        }
+        session.total_timeout_ms = 2000i64
+        let start = std.sys.Clock.now()
+        let (_, err) = iso_collect_response(mut session, 2u64, "a/p.html".clone(), "a".clone(), CookieJar.new(), 0u64)
+        assert err == "renderer timed out"
+        assert std.sys.Clock.now() - start < 6_000_000_000u64
+    }
+}
+
+test "p3 quota: a child that keeps asking past the budget is cut off" {
+    provide { std.sys.MemFs, std.sys.Clock.Live, http.Client.Stub(http.ClientStubConfig.empty()), WorkerProcess } {
+        let session = match hc_flood("80".clone(), "".clone()) {
+            .Ok(x) => x,
+            .Err(_) => { assert false; return },
+        }
+        session.req_count = ISO_MAX_REQUESTS
+        let (_, err) = iso_collect_response(mut session, 2u64, "a/p.html".clone(), "a".clone(), CookieJar.new(), 0u64)
+        assert err == "renderer exceeded request quota"
+    }
+}
+
+test "p3 cors: a redirect to another origin needs its own preflight" {
+    let hop = hc_headers([("Location", "https://evil.test/w".clone())])
+    let cfg = http.ClientStubConfig.empty()
+        .with_route(http.StubRoute.ok(http.Method.Put, http.StubMatch.Url { url: "https://app.test/r".clone() }, 307u16, hop, []))
+        .with_route(http.StubRoute.ok(http.Method.Put, http.StubMatch.Url { url: "https://evil.test/w".clone() }, 200u16, http.ClientHeaders.new(), std.bytes.of_str("done")))
+    provide { http.Client.Stub(move cfg) } {
+        let (res, _) = iso_parent_fetch("https://app.test/page".clone(), CookieJar.new(), 0u64, false, [], "https://app.test/r".clone(), "PUT".clone(), [], std.bytes.of_str("x"), "same-origin".clone(), csp_empty())
+        assert !res.ok
+        for req in http.ClientStubCtrl.requests() {
+            assert !(req.url.starts_with("https://evil.test/") && req.method is http.Method.Put)
+        }
+    }
+}
+
+test "p3 cors: an allowed cross-origin redirect is preflighted and loses Authorization" {
+    let allow = hc_headers([
+        ("Access-Control-Allow-Origin", "*".clone()),
+        ("Access-Control-Allow-Methods", "PUT".clone()),
+        ("Access-Control-Allow-Headers", "authorization".clone()),
+    ])
+    let hop = hc_headers([("Location", "https://api.test/w".clone())])
+    let cfg = http.ClientStubConfig.empty()
+        .with_route(http.StubRoute.ok(http.Method.Put, http.StubMatch.Url { url: "https://app.test/r".clone() }, 307u16, hop, []))
+        .with_route(http.StubRoute.ok(http.Method.Options, http.StubMatch.Url { url: "https://api.test/w".clone() }, 204u16, allow.clone(), []))
+        .with_route(http.StubRoute.ok(http.Method.Put, http.StubMatch.Url { url: "https://api.test/w".clone() }, 200u16, allow, std.bytes.of_str("done")))
+    provide { http.Client.Stub(move cfg) } {
+        let (res, _) = iso_parent_fetch("https://app.test/page".clone(), CookieJar.new(), 0u64, false, [], "https://app.test/r".clone(), "PUT".clone(), [("authorization", "Bearer t".clone())], std.bytes.of_str("x"), "same-origin".clone(), csp_empty())
+        assert res.ok && res.url == "https://api.test/w"
+        let sent = http.ClientStubCtrl.requests()
+        assert sent.len() == 3u64
+        assert sent[1].method is http.Method.Options
+        assert sent[2].headers.get("Authorization") is .None
+    }
+}
+
+test "p3 storage: the file name is a SHA-256 of the origin" {
+    let digest = std.enc.hex_32(std.crypto.sha256(std.bytes.of_str("https://a.test")))
+    provide { std.sys.MemFs } {
+        assert host_storage_write_origin("d".clone(), "https://a.test/p".clone(), "{\"k\":\"v\"}".clone())
+        assert std.sys.Fs.exists("d/storage_${digest}.json".clone())?
+    }
+}
+
+test "p3 storage: legacy data migrates once and a foreign origin is ignored" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("d".clone())?
+        let legacy = "d/storage_${live_fnv1a_hex("https://a.test".clone())}.json"
+        std.sys.Fs.write(legacy.clone(), std.bytes.of_str("{\"k\":\"old\"}"))?
+        assert host_storage_read_origin("d".clone(), "https://a.test/p".clone()) == "{\"k\":\"old\"}"
+        assert !std.sys.Fs.exists(legacy)?
+        assert host_storage_read_origin("d".clone(), "https://a.test/p".clone()) == "{\"k\":\"old\"}"
+        let digest = std.enc.hex_32(std.crypto.sha256(std.bytes.of_str("https://b.test")))
+        std.sys.Fs.write("d/storage_${digest}.json".clone(), std.bytes.of_str("https://a.test\n{}"))?
+        assert host_storage_read_origin("d".clone(), "https://b.test/p".clone()) == ""
+    }
+}
+
+fn hc_csp_title(html: str, header: str) -> str needs { std.sys.Fs } {
+    let (rendered, _) = render_document_hosted_with_externals_init_csp(
+        html, 400u64, "".clone(), 0u64, [], "".clone(), header, "https://a.test/p".clone(),
+    )
+    rendered.title
+}
+
+test "p3 csp: the child enforces the header policy and combines it with meta" {
+    let script = "<script>document.getElementsByTagName('title')[0].textContent='ran';</script>"
+    let plain = "<title>kept</title>${script}"
+    let comment = "<!-- <head> --><html><head><title>kept</title></head><body>${script}</body></html>"
+    let header_tag = "<title>kept</title><header>x</header>${script}"
+    let meta_none = "<head><meta http-equiv=\"Content-Security-Policy\" content=\"script-src 'none'\"><title>kept</title></head>${script}"
+    let meta_inline = "<head><meta http-equiv=\"Content-Security-Policy\" content=\"script-src 'unsafe-inline'\"><title>kept</title></head>${script}"
+    provide { std.sys.MemFs } {
+        assert hc_csp_title(plain.clone(), "".clone()) == "ran"
+        assert hc_csp_title(comment, "script-src 'none'".clone()) == "kept"
+        assert hc_csp_title(header_tag, "script-src 'none'".clone()) == "kept"
+        assert hc_csp_title(meta_none, "script-src 'unsafe-inline'".clone()) == "kept"
+        assert hc_csp_title(meta_inline, "script-src 'none'".clone()) == "kept"
+    }
+}

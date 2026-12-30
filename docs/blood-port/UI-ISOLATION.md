@@ -40,12 +40,26 @@ hijo `cruor --renderer-worker`
   (generada por el padre, sin contenido web). El bucle de ventana sigue vivo y
   `Reload` relanza un hijo nuevo.
 
+### Reglas del padre frente a un hijo hostil
+
+- Contextos de recurso: sólo el documento y las hojas que el padre ha servido;
+  las lecturas locales no salen del directorio del documento.
+- Navegación pedida por el hijo: http(s) con las reglas normales; una ruta
+  local exige documento local, GET y una activación generada por el padre.
+- Cada carga o evento tiene un plazo total (30 s) y un tope de rechazos por
+  cuota; el envío al hijo no bloquea indefinidamente.
+- `fetch`: política, preflight y CORS en cada salto de redirección.
+- La CSP de cabecera viaja en el campo `csp` de `Load`.
+- Sandbox: señales y `prlimit` sólo sobre el propio proceso; el hijo hereda
+  únicamente stdio y el socket IPC. Prueba con procesos reales:
+  `tools/sandbox_confine_test.c`.
+
 ## 2. Protocolo (extensión compatible de `sandbox_protocol`)
 
 Se mantiene la versión 1 y los mensajes existentes (`Open`, `Snapshot`,
 `Eval`, `Close`, `Ping`, `SetPolicy`). Se añaden:
 
-- `In.Load { html: Vec<u8>, url, base, width, now_ms, storage }`
+- `In.Load { html: Vec<u8>, url, base, width, now_ms, storage, csp }`
 - `In.Resource { req_id, kind, status, url, local_path, bytes }`
 - `In.Event { kind, x, y, value, now_ms }` (entrada/ticks)
 - `Out.Request { req_id, kind, context, url }`
